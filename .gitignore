@@ -1,0 +1,17 @@
+build/
+build-*/
+out/
+*.o
+*.a
+*.so
+*.bin
+*.gguf
+*.bmodel
+*.log
+*.npy
+*.pt
+.cache/
+.vscode/
+.DS_Store
+__pycache__/
+*.pyc
