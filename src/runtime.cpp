@@ -124,6 +124,19 @@ void UploadedCmdBuffer::update_gdma(const MultiCoreCmdBuffer& cmd_buf) {
 }
 
 void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups) const {
+    if (!groups[0].empty()) {
+        int total_g = static_cast<int>(groups[0].size());
+        int ng = (active_groups < 0) ? total_g : active_groups;
+        if (ng <= 0 || ng > total_g) {
+            throw std::invalid_argument("UploadedCmdBuffer::fill_request invalid active_groups");
+        }
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            req.bdc_cmd_addrs[c] = bdc[c].device_addr();
+            req.gdma_cmd_addrs[c] = gdma[c].device_addr();
+            req.cmd_groups[c].assign(groups[c].begin(), groups[c].begin() + ng);
+        }
+        return;
+    }
     int ng = (active_groups < 0) ? repeat_groups : active_groups;
     if (ng <= 0 || ng > repeat_groups) {
         throw std::invalid_argument("UploadedCmdBuffer::fill_request invalid active_groups");
@@ -251,6 +264,47 @@ UploadedCmdBuffer BareRuntime::upload_cmd_buffer(const MultiCoreCmdBuffer& cmd_b
         up.gdma[c] = alloc_ion(gdma_rep.size());
         up.bdc[c].upload(bdc_rep.data(), bdc_rep.size());
         up.gdma[c].upload(gdma_rep.data(), gdma_rep.size());
+    }
+    return up;
+}
+
+UploadedCmdBuffer BareRuntime::upload_cmd_groups(
+    const std::vector<const MultiCoreCmdBuffer*>& cmd_list) {
+    if (cmd_list.empty()) {
+        throw std::invalid_argument("upload_cmd_groups: cmd_list cannot be empty");
+    }
+    UploadedCmdBuffer up;
+    up.repeat_groups = static_cast<int>(cmd_list.size());
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        size_t total_bdc = 0;
+        size_t total_gdma = 0;
+        up.groups[c].reserve(cmd_list.size());
+        for (const auto* cmd : cmd_list) {
+            const auto& bdc = cmd->core(c).bdc_bytes();
+            const auto& gdma = cmd->core(c).gdma_bytes();
+            up.groups[c].push_back(CmdGroupDesc{
+                static_cast<int32_t>(cmd->core(c).bdc_cmd_count()),
+                static_cast<int32_t>(cmd->core(c).gdma_cmd_count()),
+                static_cast<uint32_t>(bdc.size()),
+                static_cast<uint32_t>(gdma.size()),
+            });
+            total_bdc += bdc.size();
+            total_gdma += gdma.size();
+        }
+        std::vector<uint8_t> bdc_cat;
+        std::vector<uint8_t> gdma_cat;
+        bdc_cat.reserve(total_bdc);
+        gdma_cat.reserve(total_gdma);
+        for (const auto* cmd : cmd_list) {
+            const auto& bdc = cmd->core(c).bdc_bytes();
+            const auto& gdma = cmd->core(c).gdma_bytes();
+            bdc_cat.insert(bdc_cat.end(), bdc.begin(), bdc.end());
+            gdma_cat.insert(gdma_cat.end(), gdma.begin(), gdma.end());
+        }
+        up.bdc[c] = alloc_ion(bdc_cat.size());
+        up.gdma[c] = alloc_ion(gdma_cat.size());
+        up.bdc[c].upload(bdc_cat.data(), bdc_cat.size());
+        up.gdma[c].upload(gdma_cat.data(), gdma_cat.size());
     }
     return up;
 }

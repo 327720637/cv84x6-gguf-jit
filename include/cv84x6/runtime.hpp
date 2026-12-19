@@ -150,11 +150,12 @@ private:
     alignas(8) uint8_t mem_storage_[64] = {};
 };
 
-// Uploaded 4-core command buffer residing in ION
+// Uploaded 4-core command buffer residing in ION (supports 1 repeated group or N heterogeneous groups)
 struct UploadedCmdBuffer {
     std::array<IonBuffer, kCoreNum> bdc;
     std::array<IonBuffer, kCoreNum> gdma;
     std::array<CmdGroupDesc, kCoreNum> single_group;
+    std::array<std::vector<CmdGroupDesc>, kCoreNum> groups;
     int repeat_groups = 1;
 
     // Re-upload patched GDMA streams (for zero-regeneration PatchTable weight swapping)
@@ -178,6 +179,10 @@ public:
 
     // Upload a finalized MultiCoreCmdBuffer into ION (optionally tiled repeat_groups times for benchmarking)
     UploadedCmdBuffer upload_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf, int repeat_groups = 1);
+
+    // Upload multiple heterogeneous finalized MultiCoreCmdBuffers concatenated as sequential cmd_groups
+    // into ONE contiguous ION buffer per core (e.g., all 28 layers + output head in 1 MULTI_FULLNET!)
+    UploadedCmdBuffer upload_cmd_groups(const std::vector<const MultiCoreCmdBuffer*>& cmd_list);
 
     // Launch sg_api_multi_fullnet across all 4 cores
     void launch_async(const std::vector<uint8_t>& payload);

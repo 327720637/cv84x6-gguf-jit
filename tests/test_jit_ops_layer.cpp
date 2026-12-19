@@ -1,0 +1,251 @@
+#include "cv84x6/cpu_ref.hpp"
+#include "cv84x6/gguf.hpp"
+#include "cv84x6/jit_layer.hpp"
+#include "cv84x6/jit_ops.hpp"
+#include "cv84x6/runtime.hpp"
+#include "test_framework.hpp"
+
+#include <cmath>
+#include <cstring>
+#include <fstream>
+#include <vector>
+
+using namespace cv84x6;
+
+TEST_CASE(test_rmsnorm_swiglu_resadd_4core) {
+    for (uint32_t M : {1u, 17u, 64u}) {
+        MultiCoreCmdBuffer cmd;
+        RmsNormConfig rn;
+        rn.M = M;
+        rn.hidden = 1024;
+        rn.patch_slot_id = 1;
+        uint32_t lmem_rn = emit_rmsnorm_4core(cmd, rn);
+        ASSERT_TRUE(lmem_rn <= kLaneSize);
+
+        SwiGluConfig sg;
+        sg.M = M;
+        sg.ffn_size = 3072;
+        uint32_t lmem_sg = emit_swiglu_4core(cmd, sg);
+        ASSERT_TRUE(lmem_sg <= kLaneSize);
+
+        ResidualAddConfig add;
+        add.M = M;
+        add.hidden = 1024;
+        uint32_t lmem_add = emit_residual_add_4core(cmd, add);
+        ASSERT_TRUE(lmem_add <= kLaneSize);
+
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0u);
+            ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
+            ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+        }
+        // RMSNorm weight slot must be recorded in PatchTable
+        size_t w_slots = 0;
+        for (const auto& s : cmd.patch_table()) {
+            if (s.role == PatchRole::Weight && s.slot_id == 1) w_slots++;
+        }
+        ASSERT_TRUE(w_slots >= ((M == 1u) ? 1u : 4u));
+    }
+}
+
+TEST_CASE(test_gqa_flash_attention_decode_and_prefill) {
+    const std::pair<uint32_t, uint32_t> shapes[] = {
+        {1u, 64u}, {1u, 128u}, {1u, 512u}, {1u, 2048u},
+        {17u, 64u}, {64u, 64u}, {64u, 256u}, {64u, 512u},
+    };
+    for (auto [M, kv_bucket] : shapes) {
+        MultiCoreCmdBuffer cmd;
+        GqaAttentionConfig attn;
+        attn.M = M;
+        attn.kv_bucket = kv_bucket;
+        attn.max_seq = 2048;
+        attn.n_heads = 16;
+        attn.n_kv_heads = 8;
+        attn.head_dim = 128;
+        attn.has_qk_norm = true;
+        attn.slot_q_norm_w = kSlotQNormW;
+        attn.slot_k_norm_w = kSlotKNormW;
+        attn.slot_kv_k_read = kSlotKvKRead;
+        attn.slot_kv_v_read = kSlotKvVRead;
+        attn.slot_kv_k_write = kSlotKvKWrite;
+        attn.slot_kv_v_write = kSlotKvVWrite;
+
+        uint32_t lmem = emit_gqa_attention_4core(cmd, attn);
+        ASSERT_TRUE(lmem <= kLaneSize);
+        cmd.finalize();
+
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 10u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
+            ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
+            ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+        }
+    }
+}
+
+TEST_CASE(test_rope_and_causal_mask_buffer) {
+    const uint32_t M = 4, D = 128, kv = 64;
+    auto layout = plan_rope_mask_layout(M, D, kv);
+    std::vector<uint8_t> buf;
+    fill_rope_and_mask_buffer(buf, layout, /*start_pos=*/10, M, D, kv, 1000000.0f);
+    ASSERT_EQ(buf.size(), static_cast<size_t>(layout.total_bytes));
+
+    const auto* cos_p = reinterpret_cast<const float*>(buf.data() + layout.cos_off);
+    const auto* sin_p = reinterpret_cast<const float*>(buf.data() + layout.sin_off);
+    const auto* mask_p = reinterpret_cast<const float*>(buf.data() + layout.mask_off);
+
+    // Check trig identity cos^2 + sin^2 == 1 and exact freq_0 (pos=10 -> angle=10.0)
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t i = 0; i < D / 2; ++i) {
+            float c = cos_p[m * (D / 2) + i];
+            float s = sin_p[m * (D / 2) + i];
+            ASSERT_NEAR(c * c + s * s, 1.0f, 1e-5f);
+        }
+        ASSERT_NEAR(cos_p[m * (D / 2) + 0], std::cos(static_cast<float>(10 + m)), 1e-5f);
+        ASSERT_NEAR(sin_p[m * (D / 2) + 0], std::sin(static_cast<float>(10 + m)), 1e-5f);
+
+        // Causal mask: k <= 10 + m -> 0.0f, k > 10 + m -> -1e9f
+        for (uint32_t k = 0; k < kv; ++k) {
+            float expected = (k <= 10u + m) ? 0.0f : -1e9f;
+            ASSERT_EQ(mask_p[m * kv + k], expected);
+        }
+    }
+}
+
+TEST_CASE(test_28_layer_cmd_patching_and_multi_fullnet_payload) {
+    auto neuron = plan_neuron_layout(64, 1024, 3072, 16, 8, 128);
+    auto rm_dec = plan_rope_mask_layout(1, 128, 64);
+
+    // Template A (Q6_K v/down) & Template B (Q4_K v/down)
+    TransformerLayerConfig cfg;
+    cfg.M = 1;
+    cfg.kv_bucket = 64;
+    cfg.max_seq = 2048;
+    cfg.neuron = neuron;
+    cfg.rope_mask = rm_dec;
+    cfg.quant = LayerQuantSpec{4, 4, 8, 4, 4, 4, 8, 32};
+    auto tmpl_q6 = jit_transformer_layer_4core(cfg);
+
+    cfg.quant = LayerQuantSpec{4, 4, 4, 4, 4, 4, 4, 32};
+    auto tmpl_q4 = jit_transformer_layer_4core(cfg);
+
+    // Clone & patch across 28 layers and verify bit-exact rollback to 0!
+    std::vector<MultiCoreCmdBuffer> layers;
+    layers.reserve(28);
+    for (uint32_t l = 0; l < 28; ++l) {
+        bool is_q6 = (l % 2 == 0);
+        auto cmd = is_q6 ? tmpl_q6 : tmpl_q4;
+        LayerWeightOffsets w;
+        uint64_t base = static_cast<uint64_t>(l + 1) * 0x1000000ULL;
+        w.attn_norm_w = base + 0x100;
+        w.q_w = base + 0x2000; w.q_q = base + 0x102000;
+        w.k_w = base + 0x200000; w.k_q = base + 0x300000;
+        w.v_w = base + 0x400000; w.v_q = base + 0x500000;
+        w.q_norm_w = base + 0x600000;
+        w.k_norm_w = base + 0x601000;
+        w.o_w = base + 0x700000; w.o_q = base + 0x800000;
+        w.ffn_norm_w = base + 0x900000;
+        w.gate_w = base + 0xA00000; w.gate_q = base + 0xB00000;
+        w.up_w = base + 0xC00000; w.up_q = base + 0xD00000;
+        w.down_w = base + 0xE00000; w.down_q = base + 0xF00000;
+        uint64_t kv_off = static_cast<uint64_t>(l) * 0x800000ULL;
+
+        size_t patched = patch_layer_cmd_buffer(cmd, w, kv_off, kv_off);
+        ASSERT_TRUE(patched > 150u);
+
+        // Spot check patched addresses match expected offsets
+        for (const auto& s : cmd.patch_table()) {
+            uint64_t addr = cmd.read_patched_addr(s);
+            if (s.slot_id == kSlotAttnNormW) {
+                ASSERT_EQ(extract_tag(addr), kTagLayerWeights);
+                ASSERT_EQ(extract_offset(addr), extract_offset(s.base_addr45) + w.attn_norm_w);
+            } else if (s.slot_id == kSlotKvKWrite) {
+                ASSERT_EQ(extract_tag(addr), kTagKvKWrite);
+                ASSERT_EQ(extract_offset(addr), extract_offset(s.base_addr45) + kv_off);
+            } else if (s.slot_id == kSlotDownProj && s.role == PatchRole::Weight) {
+                ASSERT_EQ(extract_offset(addr), extract_offset(s.base_addr45) + w.down_w);
+            }
+        }
+
+        // Verify rollback to 0 restores exact template GDMA bytes!
+        if (l == 5) {
+            MultiCoreCmdBuffer rollback = cmd;
+            patch_layer_cmd_buffer(rollback, LayerWeightOffsets{}, 0, 0);
+            const auto& orig = is_q6 ? tmpl_q6 : tmpl_q4;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(rollback.core(c).gdma_bytes() == orig.core(c).gdma_bytes());
+            }
+        }
+        layers.push_back(std::move(cmd));
+    }
+
+    // Build output_norm + lm_head (vocab=151936, W8-g32)
+    OutputHeadConfig hcfg;
+    hcfg.vocab_size = 151936;
+    hcfg.lm_head_bits = 8;
+    hcfg.tag_input = 13;
+    auto head_cmd = jit_output_head_4core(hcfg);
+
+    // Pack all 29 cmd_groups (28 layers + output_head) into ONE MultiFullnetRequest!
+    MultiFullnetRequest req;
+    for (uint8_t t = 4; t <= 13; ++t) {
+        if (t == 12) continue;
+        req.inputs.push_back({0x100000000ULL + t * 0x1000000ULL, make_tagged_addr(t, 0), 4096});
+    }
+    req.outputs.push_back({0x200000000ULL, make_tagged_addr(12, 0), 151936 * 2});
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t l = 0; l < 28; ++l) {
+            req.cmd_groups[c].push_back(CmdGroupDesc{
+                static_cast<int32_t>(layers[l].core(c).bdc_cmd_count()),
+                static_cast<int32_t>(layers[l].core(c).gdma_cmd_count()),
+                static_cast<uint32_t>(layers[l].core(c).bdc_bytes().size()),
+                static_cast<uint32_t>(layers[l].core(c).gdma_bytes().size()),
+            });
+        }
+        req.cmd_groups[c].push_back(CmdGroupDesc{
+            static_cast<int32_t>(head_cmd.core(c).bdc_cmd_count()),
+            static_cast<int32_t>(head_cmd.core(c).gdma_cmd_count()),
+            static_cast<uint32_t>(head_cmd.core(c).bdc_bytes().size()),
+            static_cast<uint32_t>(head_cmd.core(c).gdma_bytes().size()),
+        });
+    }
+
+    auto payload = build_multi_fullnet_payload(req);
+    ASSERT_TRUE(payload.size() > 2000u);
+    ASSERT_TRUE(payload.size() <= kMaxMultiFullnetPayloadBytes);
+}
+
+TEST_CASE(test_parallel_repack_bit_exact_and_accuracy_helper) {
+    // Check parallel repacker matches single-threaded bit-for-bit on real Qwen3 GGUF if available
+    const std::string gguf_path = "/home/zzt/workspace/cv84x2/mys_gguf_research/gguf/Qwen3-0.6B-Q4_K_M.gguf";
+    std::ifstream probe(gguf_path);
+    if (probe.good()) {
+        GgufFile f;
+        ASSERT_TRUE(f.open(gguf_path));
+        const auto* t = f.find_tensor("blk.0.ffn_down.weight");
+        ASSERT_TRUE(t != nullptr);
+        auto single = repack_tensor_to_dq2(*t);
+        auto parallel = repack_tensor_to_dq2_parallel(*t, 4);
+        ASSERT_EQ(single.weights.size(), parallel.weights.size());
+        ASSERT_EQ(single.scale_zp.size(), parallel.scale_zp.size());
+        ASSERT_TRUE(single.weights == parallel.weights);
+        ASSERT_TRUE(single.scale_zp == parallel.scale_zp);
+
+        auto emb = cpu_ref_embed_token(f, 0);
+        ASSERT_EQ(emb.size(), static_cast<size_t>(f.model_config().hidden_size));
+    }
+
+    std::vector<float> a = {1.0f, -2.0f, 3.0f, 4.0f};
+    std::vector<float> b = {1.0f, -2.0f, 3.0f, 4.0f};
+    auto acc = compute_accuracy(a, b);
+    ASSERT_NEAR(acc.cosine, 1.0, 1e-7);
+    ASSERT_NEAR(acc.max_abs_err, 0.0f, 1e-7f);
+    ASSERT_EQ(acc.nan_count, 0u);
+    ASSERT_EQ(acc.inf_count, 0u);
+}
+
+int main() {
+    return test_fw::run_all("test_jit_ops_layer");
+}

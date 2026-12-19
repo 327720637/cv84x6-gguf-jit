@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <thread>
 #include <unistd.h>
 
 namespace cv84x6 {
@@ -225,6 +226,8 @@ GgufFile::GgufFile(GgufFile&& other) noexcept
       alignment_(other.alignment_),
       data_start_(other.data_start_),
       tokens_array_offset_(other.tokens_array_offset_),
+      merges_array_offset_(other.merges_array_offset_),
+      token_types_array_offset_(other.token_types_array_offset_),
       model_cfg_(std::move(other.model_cfg_)),
       tok_meta_(std::move(other.tok_meta_)),
       tensors_(std::move(other.tensors_)),
@@ -248,6 +251,8 @@ GgufFile& GgufFile::operator=(GgufFile&& other) noexcept {
         alignment_ = other.alignment_;
         data_start_ = other.data_start_;
         tokens_array_offset_ = other.tokens_array_offset_;
+        merges_array_offset_ = other.merges_array_offset_;
+        token_types_array_offset_ = other.token_types_array_offset_;
         model_cfg_ = std::move(other.model_cfg_);
         tok_meta_ = std::move(other.tok_meta_);
         tensors_ = std::move(other.tensors_);
@@ -279,6 +284,8 @@ void GgufFile::close() {
     alignment_ = 32;
     data_start_ = 0;
     tokens_array_offset_ = 0;
+    merges_array_offset_ = 0;
+    token_types_array_offset_ = 0;
     model_cfg_ = ModelConfig{};
     tok_meta_ = TokenizerMeta{};
 }
@@ -423,6 +430,7 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
             }
             handled = true;
         } else if (key == "tokenizer.ggml.merges" && vtype == static_cast<uint32_t>(GgufValType::Array)) {
+            merges_array_offset_ = r.pos();
             uint32_t etype = 0;
             uint64_t cnt = 0;
             if (!r.read_pod(etype) || !r.read_pod(cnt)) {
@@ -436,6 +444,20 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
                     if (err_msg) *err_msg = "Truncated tokenizer.ggml.merges element";
                     return false;
                 }
+            }
+            handled = true;
+        } else if (key == "tokenizer.ggml.token_type" && vtype == static_cast<uint32_t>(GgufValType::Array)) {
+            token_types_array_offset_ = r.pos();
+            uint32_t etype = 0;
+            uint64_t cnt = 0;
+            if (!r.read_pod(etype) || !r.read_pod(cnt)) {
+                if (err_msg) *err_msg = "Truncated tokenizer.ggml.token_type header";
+                return false;
+            }
+            size_t esz = scalar_byte_size(etype);
+            if (esz == 0 || cnt > r.remaining() / esz || !r.skip(static_cast<size_t>(cnt) * esz)) {
+                if (err_msg) *err_msg = "Truncated tokenizer.ggml.token_type elements";
+                return false;
             }
             handled = true;
         }
@@ -534,6 +556,54 @@ bool GgufFile::read_tokenizer_tokens(std::vector<std::string>& out_tokens,
             if (err_msg) *err_msg = "Truncated token string";
             return false;
         }
+    }
+    return true;
+}
+
+bool GgufFile::read_tokenizer_merges(std::vector<std::string>& out_merges,
+                                     std::string* err_msg) const {
+    if (!is_open() || !tok_meta_.has_merges || merges_array_offset_ == 0) {
+        if (err_msg) *err_msg = "No tokenizer.ggml.merges present";
+        return false;
+    }
+    BufReader r(data_ + merges_array_offset_, size_ - merges_array_offset_);
+    uint32_t etype = 0;
+    uint64_t cnt = 0;
+    if (!r.read_pod(etype) || !r.read_pod(cnt) ||
+        etype != static_cast<uint32_t>(GgufValType::String)) {
+        if (err_msg) *err_msg = "Invalid tokenizer.ggml.merges array";
+        return false;
+    }
+    out_merges.clear();
+    out_merges.resize(static_cast<size_t>(cnt));
+    for (uint64_t i = 0; i < cnt; ++i) {
+        if (!r.read_string(out_merges[static_cast<size_t>(i)])) {
+            if (err_msg) *err_msg = "Truncated merge string";
+            return false;
+        }
+    }
+    return true;
+}
+
+bool GgufFile::read_tokenizer_token_types(std::vector<int32_t>& out_types,
+                                          std::string* err_msg) const {
+    if (!is_open() || token_types_array_offset_ == 0) {
+        if (err_msg) *err_msg = "No tokenizer.ggml.token_type present";
+        return false;
+    }
+    BufReader r(data_ + token_types_array_offset_, size_ - token_types_array_offset_);
+    uint32_t etype = 0;
+    uint64_t cnt = 0;
+    if (!r.read_pod(etype) || !r.read_pod(cnt) ||
+        (etype != static_cast<uint32_t>(GgufValType::Int32) &&
+         etype != static_cast<uint32_t>(GgufValType::Uint32))) {
+        if (err_msg) *err_msg = "Invalid tokenizer.ggml.token_type array";
+        return false;
+    }
+    out_types.resize(static_cast<size_t>(cnt));
+    if (!r.read_bytes(out_types.data(), static_cast<size_t>(cnt) * sizeof(int32_t))) {
+        if (err_msg) *err_msg = "Truncated token_type array";
+        return false;
     }
     return true;
 }
@@ -795,13 +865,16 @@ Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_
                     dst_q[g] = 0;
                     std::memset(gw, 0, 32);
                 } else {
-                    float zp_f = -vmin / sc_hw;
+                    float inv_sc = 1.0f / sc_hw;
+                    float zp_f = -vmin * inv_sc;
                     uint16_t zp_bf16 = f32_to_bf16(zp_f);
                     float zp_hw = bf16_to_f32(zp_bf16);
                     dst_q[g] = pack_dq2_scale_zp(sc_bf16, zp_bf16);
                     for (int i = 0; i < 32; ++i) {
-                        int qi = static_cast<int>(std::lround(gv[i] / sc_hw + zp_hw));
-                        qi = std::max(0, std::min(255, qi));
+                        float xf = gv[i] * inv_sc + zp_hw;
+                        int qi = static_cast<int>(xf + 0.5f);
+                        if (qi < 0) qi = 0;
+                        else if (qi > 255) qi = 255;
                         gw[i] = static_cast<uint8_t>(qi);
                     }
                 }
@@ -938,6 +1011,58 @@ Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info) {
             throw std::invalid_argument("Unsupported GGML type for dq2 repacking: " +
                                         std::string(ggml_type_name(info.type)));
     }
+}
+
+Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int num_threads) {
+    if (info.ndim != 2) {
+        throw std::invalid_argument("repack_tensor_to_dq2_parallel requires a 2D weight tensor: " + info.name);
+    }
+    uint32_t N = static_cast<uint32_t>(info.shape[0]);
+    uint32_t K = static_cast<uint32_t>(info.shape[1]);
+    if (num_threads <= 0) {
+        num_threads = static_cast<int>(std::thread::hardware_concurrency());
+        if (num_threads <= 0) num_threads = 4;
+    }
+    if (num_threads == 1 || N < 1024) {
+        return repack_tensor_to_dq2(info);
+    }
+
+    size_t bs = 0, ts = 0;
+    ggml_type_block_info(info.type, bs, ts);
+    const size_t raw_row_bytes = (static_cast<size_t>(K) / bs) * ts;
+
+    const bool is_w4 = (info.type == GgmlType::Q4_K || info.type == GgmlType::Q4_0 || info.type == GgmlType::Q4_1);
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = is_w4 ? 4u : 8u;
+    out.weight_signed = false;
+    const size_t kb = out.k_bytes();
+    const size_t ng = out.num_groups();
+    out.weights.resize(static_cast<size_t>(N) * kb);
+    out.scale_zp.resize(static_cast<size_t>(N) * ng);
+
+    const uint32_t chunk = div_up(N, static_cast<uint32_t>(num_threads));
+    std::vector<std::thread> threads;
+    threads.reserve(static_cast<size_t>(num_threads));
+    for (int t = 0; t < num_threads; ++t) {
+        uint32_t r0 = static_cast<uint32_t>(t) * chunk;
+        uint32_t r1 = std::min(N, r0 + chunk);
+        if (r0 >= r1) continue;
+        threads.emplace_back([&, r0, r1]() {
+            GgufTensorInfo slice = info;
+            slice.shape = {r1 - r0, K};
+            slice.data = info.data + static_cast<size_t>(r0) * raw_row_bytes;
+            auto part = repack_tensor_to_dq2(slice);
+            std::memcpy(out.weights.data() + static_cast<size_t>(r0) * kb,
+                        part.weights.data(), part.weights.size());
+            std::memcpy(out.scale_zp.data() + static_cast<size_t>(r0) * ng,
+                        part.scale_zp.data(), part.scale_zp.size() * sizeof(uint32_t));
+        });
+    }
+    for (auto& th : threads) th.join();
+    return out;
 }
 
 std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
