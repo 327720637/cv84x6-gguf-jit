@@ -54,6 +54,15 @@ const ggml_tensor* unwrap_single_view(const ggml_tensor* t) {
     return t;
 }
 
+size_t total_view_offset(const ggml_tensor* t) {
+    size_t off = 0;
+    while (t != nullptr) {
+        off += t->view_offs;
+        t = t->view_src;
+    }
+    return off;
+}
+
 bool is_leaf_weight(const ggml_tensor* t) {
     if (!t) return false;
     const ggml_tensor* base = strip_views(t, /*strip_cont=*/false);
@@ -323,8 +332,8 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
 
     // 4. Must reach GGML_OP_FLASH_ATTN_EXT
     if (!fa_reshaped || fa_reshaped->op != GGML_OP_FLASH_ATTN_EXT) return false;
-    // Reject unsupported FA extensions (kv_rows, sinks, bias, alibi, softcap)
-    if (fa_reshaped->src[4] != nullptr || fa_reshaped->src[5] != nullptr) return false;
+    // Reject unsupported FA extensions (sinks, alibi bias, softcap); src[5] = optional kv_rows IS supported!
+    if (fa_reshaped->src[4] != nullptr) return false;
     const float fa_scale = op_param_f32(fa_reshaped, 0);
     const float fa_max_bias = op_param_f32(fa_reshaped, 1);
     const float fa_softcap = op_param_f32(fa_reshaped, 2);
@@ -332,6 +341,12 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
 
     layer.attn_scale = fa_scale;
     layer.kq_mask = fa_reshaped->src[3];
+    layer.kv_rows = fa_reshaped->src[5];
+    layer.k_cache_view = fa_reshaped->src[1];
+    if (fa_reshaped->src[0]) {
+        layer.fa_n_tps = static_cast<uint32_t>(std::max<int64_t>(1, fa_reshaped->src[0]->ne[1]));
+        layer.fa_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, fa_reshaped->src[0]->ne[3]));
+    }
 
     // 5. Trace Q: permute -> view -> ROPE -> [optional Q-Norm] -> [optional QG view] -> MUL_MAT(wq, norm_inp)
     const ggml_tensor* q_cur = unwrap_single_view(fa_reshaped->src[0]);
@@ -434,9 +449,16 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     return true;
 }
 
+struct GdnRsNodeMaps {
+    std::unordered_map<const ggml_tensor*, const ggml_tensor*> fill_node;
+    std::unordered_map<const ggml_tensor*, const ggml_tensor*> get_rows_node;
+    std::unordered_map<const ggml_tensor*, const ggml_tensor*> cpy_dst_node;
+};
+
 // Match GDN (Gated DeltaNet) Linear Attention branch ending at `attn_out` (before Residual Add 1)
 bool match_gdn_attention_branch(const ggml_tensor* attn_out,
                                 const ggml_tensor* norm_inp,
+                                const GdnRsNodeMaps& rs_maps,
                                 MatchedLlmLayer& layer,
                                 const ggml_tensor*& out_crop_ids) {
     const ggml_tensor* cur = unwrap_optional_crop(attn_out, out_crop_ids);
@@ -496,15 +518,39 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     layer.gdn_head_dim = static_cast<uint32_t>(q_l2->ne[0]);
     layer.gdn_num_k_heads = static_cast<uint32_t>(q_l2->ne[1]);
     layer.gdn_num_v_heads = static_cast<uint32_t>(v_conv->ne[1]);
-    if (q_l2->ne[3] != 1) return false; // Single sequence for Stage 2
+    layer.gdn_n_seq_tokens = static_cast<uint32_t>(std::max<int64_t>(1, q_l2->ne[2]));
+    layer.gdn_n_seqs = static_cast<uint32_t>(std::max<int64_t>(1, q_l2->ne[3]));
 
-    // 5. Trace ssm_states_all from s_node (GET_ROWS(ssm_states_all, rs_idxs) or view of ssm_states_all)
+    // 5. Trace ssm_states_all and multi-slot rs_head / rs_zero / s_copy / in_place metadata!
     const ggml_tensor* s_base = strip_views(s_node, /*strip_cont=*/true);
     if (s_base && s_base->op == GGML_OP_GET_ROWS) {
         s_base = strip_views(s_base->src[0], /*strip_cont=*/false);
     }
     if (!s_base || s_base->op != GGML_OP_NONE) return false;
     layer.gdn_ssm_states_all = s_base;
+
+    const size_t rec_row_bytes = static_cast<size_t>(s_base->nb[1]);
+    if (rec_row_bytes > 0) {
+        auto it_cpy = rs_maps.cpy_dst_node.find(s_base);
+        if (it_cpy != rs_maps.cpy_dst_node.end() && it_cpy->second->src[1]) {
+            layer.gdn_rs_head = static_cast<uint32_t>(total_view_offset(it_cpy->second->src[1]) / rec_row_bytes);
+        } else if (strip_views(s_node, /*strip_cont=*/false) == s_base) {
+            layer.gdn_rs_head = static_cast<uint32_t>(total_view_offset(s_node) / rec_row_bytes);
+        }
+
+        auto it_fill = rs_maps.fill_node.find(s_base);
+        if (it_fill != rs_maps.fill_node.end() && it_fill->second->src[0] &&
+            it_fill->second->src[0]->ne[0] > 0) {
+            layer.gdn_rs_zero = static_cast<int32_t>(total_view_offset(it_fill->second->src[0]) / rec_row_bytes);
+        }
+
+        auto it_gr = rs_maps.get_rows_node.find(s_base);
+        if (it_gr != rs_maps.get_rows_node.end() && it_gr->second->src[1]) {
+            const ggml_tensor* sc = it_gr->second->src[1];
+            layer.gdn_rs_in_place = (sc->ne[0] == 0);
+            layer.gdn_s_copy = strip_views(sc, /*strip_cont=*/false);
+        }
+    }
 
     // 6. Trace beta: SIGMOID(MUL_MAT(ssm_beta, norm_inp))
     if (b_node->op != GGML_OP_UNARY || ggml_get_unary_op(b_node) != GGML_UNARY_OP_SIGMOID) return false;
@@ -601,8 +647,11 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
     if (n_nodes < 16) return false;
 
-    // Build map: base_cache_tensor -> SET_ROWS node (for KV cache tracing)
+    // Build maps:
+    //   - base_cache_tensor -> SET_ROWS node (for KV cache tracing)
+    //   - base_state_tensor -> FILL / GET_ROWS / CPY nodes (for GDN multi-slot state sync)
     std::unordered_map<const ggml_tensor*, const ggml_tensor*> cache_set_rows;
+    GdnRsNodeMaps rs_maps;
     // Also track the index of every node in cgraph->nodes
     std::unordered_map<const ggml_tensor*, int> node_idx;
     node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
@@ -613,6 +662,24 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             const ggml_tensor* dst_base = strip_views(n->src[2], /*strip_cont=*/false);
             if (dst_base) {
                 cache_set_rows[dst_base] = n;
+            }
+        } else if (n->op == GGML_OP_FILL && n->src[0] != nullptr) {
+            const ggml_tensor* dst_base = strip_views(n->src[0], /*strip_cont=*/false);
+            if (dst_base && dst_base->op == GGML_OP_NONE) {
+                rs_maps.fill_node[dst_base] = n;
+            }
+        } else if (n->op == GGML_OP_GET_ROWS && n->src[0] != nullptr && n->src[1] != nullptr) {
+            const ggml_tensor* src_base = strip_views(n->src[0], /*strip_cont=*/false);
+            if (src_base && src_base->op == GGML_OP_NONE) {
+                rs_maps.get_rows_node[src_base] = n;
+            }
+        } else if (n->op == GGML_OP_CPY && n->src[0] != nullptr && n->src[1] != nullptr &&
+                   n->src[1] != n) {
+            const ggml_tensor* src_base = strip_views(n->src[0], /*strip_cont=*/false);
+            const ggml_tensor* dst_base = strip_views(n->src[1], /*strip_cont=*/false);
+            if (dst_base && dst_base->op == GGML_OP_NONE &&
+                src_base && src_base->op == GGML_OP_GATED_DELTA_NET) {
+                rs_maps.cpy_dst_node[dst_base] = n;
             }
         }
     }
@@ -808,7 +875,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             tmp.attn_norm_eps = attn_norm_eps;
 
             if (match_full_attention_branch(cand_attn, attn_norm_node, cache_set_rows, tmp, crop_attn) ||
-                match_gdn_attention_branch(cand_attn, attn_norm_node, tmp, crop_attn)) {
+                match_gdn_attention_branch(cand_attn, attn_norm_node, rs_maps, tmp, crop_attn)) {
                 if (crop_sa || crop_attn) {
                     if (!rev_layers.empty()) return false; // Crop only allowed on last layer
                     out.crop_before_last_ffn = true;
@@ -1156,6 +1223,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
                     cur_p = cur_p->src[1];
                 }
             }
+            // Detect 2x2 spatial-merge permute chain (cont_3d -> permute(0,2,1,3) -> reshape -> cont_4d)
             for (const ggml_tensor* walk = cur_p;
                  walk && (walk->op == GGML_OP_CONT || walk->op == GGML_OP_RESHAPE ||
                           walk->op == GGML_OP_VIEW || walk->op == GGML_OP_PERMUTE);

@@ -101,13 +101,36 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
     }
 }
 
+void IonBuffer::copy_from(const IonBuffer& src, size_t dst_offset, size_t src_offset, size_t bytes) {
+    if (!valid() || !src.valid()) throw std::runtime_error("IonBuffer::copy_from on empty buffer");
+    if (dst_offset + bytes > size_ || src_offset + bytes > src.size_) {
+        throw std::out_of_range("IonBuffer::copy_from exceeds allocated ION size");
+    }
+    if (bytes == 0) return;
+    bm_status_t st = bm_memcpy_d2d_byte_u64(
+        static_cast<bm_handle_t>(handle_),
+        as_bm_mem(mem_storage_), static_cast<unsigned long long>(dst_offset),
+        as_bm_mem(src.mem_storage_), static_cast<unsigned long long>(src_offset),
+        static_cast<unsigned long long>(bytes));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_memcpy_d2d_byte_u64 failed: status=" + std::to_string(st));
+    }
+}
+
 void IonBuffer::zero() {
-    if (!valid()) return;
+    zero_range(0, size_);
+}
+
+void IonBuffer::zero_range(size_t offset, size_t bytes) {
+    if (!valid() || bytes == 0) return;
+    if (offset + bytes > size_) {
+        throw std::out_of_range("IonBuffer::zero_range exceeds allocated ION size");
+    }
     // Chunked 256 MiB memset so > 4 GiB ION buffers never overflow 32-bit bm_device_mem_t size
     constexpr size_t kChunk = 256ULL * 1024ULL * 1024ULL;
-    for (size_t off = 0; off < size_; off += kChunk) {
-        size_t len = std::min(kChunk, size_ - off);
-        bm_device_mem_t slice = bm_mem_from_device(dev_addr_ + off, static_cast<unsigned int>(len));
+    for (size_t done = 0; done < bytes; done += kChunk) {
+        size_t len = std::min(kChunk, bytes - done);
+        bm_device_mem_t slice = bm_mem_from_device(dev_addr_ + offset + done, static_cast<unsigned int>(len));
         bm_status_t st = bm_memset_device(static_cast<bm_handle_t>(handle_), 0, slice);
         if (st != BM_SUCCESS) {
             throw std::runtime_error("bm_memset_device failed: status=" + std::to_string(st));
@@ -352,6 +375,13 @@ void BareRuntime::sync() {
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_thread_sync_from_core(0) failed: status=" +
                                  std::to_string(st));
+    }
+}
+
+void BareRuntime::sync_all() {
+    bm_status_t st = bm_thread_sync(static_cast<bm_handle_t>(handle_));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_thread_sync failed: status=" + std::to_string(st));
     }
 }
 

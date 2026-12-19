@@ -650,6 +650,10 @@ private:
     std::vector<PatchSlot> patch_slots_;
 };
 
+// Sentinel for patch_addresses(): preserve each descriptor's existing 5-bit tag
+// while adding offset_delta to its 40-bit offset (used for per-stream KV tags).
+constexpr uint8_t kKeepExistingTag = 0xFF;
+
 // 4-Core Command Buffer + unified PatchTable
 class MultiCoreCmdBuffer {
 public:

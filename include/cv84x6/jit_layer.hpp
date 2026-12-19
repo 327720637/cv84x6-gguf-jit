@@ -175,6 +175,17 @@ struct TransformerLayerConfig {
     uint32_t gdn_head_dim = 128;
     uint32_t gdn_conv_kernel = 4;
 
+    // Continuous Batching / Multi-Sequence configuration (backward compatible defaults = single stream)
+    uint32_t fa_n_streams = 1;
+    bool fa_per_token_kv_write = false;
+    bool fa_per_stream_kv_read = false;
+    uint8_t fa_kv_read_tags[GqaAttentionConfig::kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
+    uint8_t fa_kv_write_tags[GqaAttentionConfig::kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
+    std::vector<KvWriteRun> fa_kv_write_runs;
+    uint32_t gdn_n_seqs = 1;
+    uint64_t gdn_conv_slot_stride = 0;
+    uint64_t gdn_rec_slot_stride = 0;
+
     // Generic cross-architecture optimization flags (all enabled by default; toggleable for A/B ablation)
     bool use_multi_proj = true;          // Shared-input fused Q+K+V and GDN QKV+Z+alpha+beta
     bool use_fused_swiglu = true;        // In-LMEM fused gate+up+SwiGLU (zero gate/up DDR traffic)

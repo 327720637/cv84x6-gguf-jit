@@ -588,7 +588,8 @@ size_t MultiCoreCmdBuffer::patch_addresses(PatchRole role, uint8_t new_tag,
         auto& gbuf = cores_[s.core_id].mutable_gdma_bytes();
         assert(s.gdma_byte_offset + DmaTensorDesc::kSize <= gbuf.size());
         uint64_t new_off = extract_offset(s.base_addr45) + offset_delta;
-        uint64_t new_addr = make_tagged_addr(new_tag, new_off);
+        uint8_t tag = (new_tag == kKeepExistingTag) ? extract_tag(s.base_addr45) : new_tag;
+        uint64_t new_addr = make_tagged_addr(tag, new_off);
         size_t bit_off = s.is_dst ? DmaTensorDesc::kDstAddrBitOffset
                                   : DmaTensorDesc::kSrcAddrBitOffset;
         write_bits(gbuf.data() + s.gdma_byte_offset, DmaTensorDesc::kSize, bit_off, 45, new_addr);

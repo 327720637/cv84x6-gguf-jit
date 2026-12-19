@@ -719,7 +719,7 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg) {
     if (cfg.force_tn > 0) {
         tn_candidates.push_back(std::min(cfg.force_tn, max_core_n));
     } else {
-        uint32_t tn_cap = (cfg.M == 1) ? 320u : 128u;
+        uint32_t tn_cap = (cfg.M <= 16u) ? 320u : 128u;
         uint32_t target_tiles = (max_core_n >= 1024) ? 8u : 4u;
         uint32_t ideal_tn = align_up(div_up(max_core_n, target_tiles), kNpuNum);
         ideal_tn = std::max<uint32_t>(kNpuNum, std::min(ideal_tn, tn_cap));

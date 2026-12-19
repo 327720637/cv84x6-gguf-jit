@@ -138,7 +138,9 @@ public:
 
     void upload(const void* src, size_t bytes, size_t dst_offset = 0);
     void download(void* dst, size_t bytes, size_t src_offset = 0) const;
+    void copy_from(const IonBuffer& src, size_t dst_offset, size_t src_offset, size_t bytes);
     void zero();
+    void zero_range(size_t offset, size_t bytes);
 
 private:
     friend class BareRuntime;
@@ -189,6 +191,7 @@ public:
     void launch_async(const std::vector<uint8_t>& payload);
     void launch_async(const MultiFullnetRequest& req);
     void sync();
+    void sync_all();
     void launch_sync(const MultiFullnetRequest& req);
 
     int32_t multi_fullnet_func_id() const { return func_id_; }

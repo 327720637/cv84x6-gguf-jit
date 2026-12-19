@@ -53,9 +53,13 @@ struct MatchedLlmLayer {
     RopeOpSpec rope;
     const ggml_tensor* k_cache = nullptr; // Persistent KV cache K tensor
     const ggml_tensor* v_cache = nullptr; // Persistent KV cache V tensor
+    const ggml_tensor* k_cache_view = nullptr; // Optional view into k_cache (carries stream s0 offset)
     const ggml_tensor* k_idxs = nullptr;  // I64 KV write indices
     const ggml_tensor* v_idxs = nullptr;  // I64 KV write indices
     const ggml_tensor* kq_mask = nullptr; // F16 attention mask
+    const ggml_tensor* kv_rows = nullptr; // Optional I32 [n_kv_rows, n_slices] cell row list
+    uint32_t fa_n_streams = 1;            // Active FA streams / slices (q->ne[3])
+    uint32_t fa_n_tps = 1;                // Tokens per stream (q->ne[1])
     float attn_scale = 0.0f;
     uint32_t n_heads = 0;
     uint32_t n_kv_heads = 0;
@@ -75,6 +79,12 @@ struct MatchedLlmLayer {
     const ggml_tensor* gdn_wout = nullptr;
     const ggml_tensor* gdn_conv_states_all = nullptr;
     const ggml_tensor* gdn_ssm_states_all = nullptr;
+    const ggml_tensor* gdn_s_copy = nullptr; // Optional I32 [n_rs] rs_s_copy source-slot gather indices
+    uint32_t gdn_n_seqs = 1;                 // Active sequences in this ubatch (q->ne[3])
+    uint32_t gdn_n_seq_tokens = 1;           // Tokens per sequence (q->ne[2])
+    uint32_t gdn_rs_head = 0;                // Starting slot index in conv/ssm_states_all
+    int32_t gdn_rs_zero = -1;                // Slot index to zero before s_copy (-1 = none)
+    bool gdn_rs_in_place = true;             // True when active slots already live at [rs_head..+n_seqs)
     uint32_t gdn_num_k_heads = 0;
     uint32_t gdn_num_v_heads = 0;
     uint32_t gdn_head_dim = 0;
