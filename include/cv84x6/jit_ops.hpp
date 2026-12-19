@@ -203,6 +203,27 @@ struct ResidualAddConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+// Generic 4-Core 1D F32 Bias Add: out[m, n] = bf16(fp32(in[m, n]) + bias_f32[n])
+// Supports in-place (offset_input == offset_output) and arbitrary N (multiple of 16).
+struct BiasAddConfig {
+    uint32_t M = 1;
+    uint32_t N = 1024; // Multiple of 16
+
+    uint8_t tag_input = 4;
+    uint8_t tag_bias = 9;
+    uint8_t tag_output = 4;
+
+    uint64_t offset_input = 0;
+    uint64_t offset_bias = 0;
+    uint64_t offset_output = 0;
+
+    PatchRole bias_role = PatchRole::Bias;
+    uint32_t bias_slot_id = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
 // Fused 4-core QK-Norm + RoPE + KV Cache Write + GQA Online FlashAttention
 //
 // Core partitioning: each core owns (n_kv_heads / 4) KV heads and their
@@ -235,6 +256,8 @@ struct GqaAttentionConfig {
     uint32_t n_kv_heads = 8;
     uint32_t head_dim = 128;
     uint32_t rotary_dim = 0;   // 0 = full head_dim; Qwen3.5 = 64 (Partial RoPE on [0..63])
+    bool rope_interleaved = false; // false = NEOX half-split (Qwen2/3/3.5); true = adjacent pairs (Llama 3)
+    float attn_scale = 0.0f;   // 0.0 = 1/sqrt(head_dim)
     bool has_qk_norm = true;
     bool attn_output_gate = false; // Qwen3.5: q_proj outputs interleaved [Q, Gate] per head; out *= sigmoid(Gate)
     float rms_eps = 1e-6f;
@@ -402,6 +425,9 @@ uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg)
 
 // Emit 4-core Residual Add: out = a + b (FP32 internal accumulation, BF16 I/O)
 uint32_t emit_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualAddConfig& cfg);
+
+// Emit 4-core 1D F32 Bias Add: out[m, n] = bf16(fp32(in[m, n]) + bias_f32[n])
+uint32_t emit_bias_add_4core(MultiCoreCmdBuffer& cmd_buf, const BiasAddConfig& cfg);
 
 // Emit fused 4-core QK-Norm + (Partial) NEOX RoPE + KV Cache Write + GQA Online FlashAttention (+ Output Gate)
 uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentionConfig& cfg);

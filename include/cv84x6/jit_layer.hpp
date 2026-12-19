@@ -52,6 +52,11 @@ enum LayerPatchSlot : uint32_t {
     kSlotGdnConvState = 24,
     kSlotGdnRecState = 25,
     kSlotGdnOutProj = 26,
+    // Optional linear bias slots (e.g. Qwen2/Qwen2.5 Q/K/V biases, generic O/FFN biases)
+    kSlotQBias = 27,
+    kSlotKBias = 28,
+    kSlotVBias = 29,
+    kSlotOBias = 30,
 };
 
 struct LayerQuantSpec {
@@ -85,12 +90,12 @@ struct LayerQuantSpec {
 struct LayerWeightOffsets {
     uint64_t attn_norm_w = 0; // F32 [hidden]
     // Full Attention weights
-    uint64_t q_w = 0, q_q = 0;
-    uint64_t k_w = 0, k_q = 0;
-    uint64_t v_w = 0, v_q = 0;
+    uint64_t q_w = 0, q_q = 0, q_b = 0;
+    uint64_t k_w = 0, k_q = 0, k_b = 0;
+    uint64_t v_w = 0, v_q = 0, v_b = 0;
     uint64_t q_norm_w = 0;    // F32 [head_dim]
     uint64_t k_norm_w = 0;    // F32 [head_dim]
-    uint64_t o_w = 0, o_q = 0;
+    uint64_t o_w = 0, o_q = 0, o_b = 0;
     // GDN weights
     uint64_t qkv_w = 0, qkv_q = 0;
     uint64_t z_w = 0, z_q = 0;
@@ -152,8 +157,14 @@ struct TransformerLayerConfig {
     uint32_t n_kv_heads = 8;
     uint32_t head_dim = 128;
     uint32_t rotary_dim = 0; // 0 = full head_dim; Qwen3.5 = 64
+    bool rope_interleaved = false; // false = NEOX half-split (Qwen); true = adjacent pairs (Llama)
+    float attn_scale = 0.0f; // 0.0 = 1/sqrt(head_dim)
     float rms_eps = 1e-6f;
     bool has_qk_norm = true;
+    bool has_q_bias = false;
+    bool has_k_bias = false;
+    bool has_v_bias = false;
+    bool has_o_bias = false;
     bool attn_output_gate = false;
 
     // GDN layer configuration (when is_gdn == true)
@@ -181,14 +192,16 @@ struct TransformerLayerConfig {
 };
 
 struct OutputHeadConfig {
+    uint32_t M = 1;
     uint32_t hidden_size = 1024;
     uint32_t vocab_size = 151936;
     uint32_t lm_head_bits = 8;
     uint32_t group_size = 32;
     float rms_eps = 1e-6f;
+    bool has_output_bias = false;
 
     uint8_t tag_input = kTagActNeuron;
-    uint64_t offset_input = 0; // Points to token hidden state [1, hidden_size] BF16
+    uint64_t offset_input = 0; // Points to token hidden state [M, hidden_size] BF16
     uint8_t tag_norm_tmp = kTagActNeuron;
     uint64_t offset_norm_tmp = 0;
 
@@ -196,9 +209,10 @@ struct OutputHeadConfig {
     uint64_t offset_output_norm_w = 0; // F32 [hidden_size]
     uint64_t offset_lm_head_w = 0;
     uint64_t offset_lm_head_q = 0;
+    uint64_t offset_output_b = 0;      // Optional F32 [vocab_size]
 
     uint8_t tag_logits = kTagLogitsOut;
-    uint64_t offset_logits = 0; // [1, vocab_size] BF16
+    uint64_t offset_logits = 0; // [M, vocab_size] BF16
 };
 
 NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t ffn_size,

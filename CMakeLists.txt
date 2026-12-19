@@ -8,8 +8,13 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 option(CV84X6_ENABLE_BMLIB "Build bare libbmlib runtime and EVB tools (aarch64 EVB)" OFF)
 option(CV84X6_ENABLE_SANITIZERS "Enable ASan + UBSan + LSan for host unit tests" OFF)
 option(CV84X6_BUILD_TESTS "Build unit tests" ON)
+option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend plugin libggml-cv84x6.so" OFF)
 
 set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsophon installation on EVB")
+set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
+set(CV84X6_LLAMA_BUILD_DIR "" CACHE PATH "Path to llama.cpp build directory (containing bin/libggml-base.so)")
+
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
 # Core library: pure C++17, zero external dependencies (ISA encoder, GGUF parser/repacker, JIT generators)
 add_library(cv84x6_core STATIC
@@ -120,4 +125,77 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_vision_and_opt PRIVATE cv84x6_core)
     target_compile_options(test_vision_and_opt PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_vision_and_opt COMMAND test_vision_and_opt)
+endif()
+
+if(CV84X6_BUILD_GGML_BACKEND)
+    if(NOT CV84X6_LLAMA_CPP_DIR OR NOT EXISTS "${CV84X6_LLAMA_CPP_DIR}/ggml/include/ggml-backend.h")
+        message(FATAL_ERROR "CV84X6_BUILD_GGML_BACKEND=ON requires -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp")
+    endif()
+
+    set(CV84X6_GGML_INCLUDE_DIRS
+        ${CV84X6_LLAMA_CPP_DIR}/ggml/include
+        ${CV84X6_LLAMA_CPP_DIR}/ggml/src
+    )
+
+    # Pure graph pattern matcher & RoPE helper (zero bmlib dependency; testable on host + EVB)
+    add_library(cv84x6_ggml_plan STATIC
+        src/ggml_graph_plan.cpp
+    )
+    target_include_directories(cv84x6_ggml_plan PUBLIC
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CV84X6_GGML_INCLUDE_DIRS}
+    )
+    target_link_libraries(cv84x6_ggml_plan PUBLIC cv84x6_core)
+    target_compile_options(cv84x6_ggml_plan PRIVATE -Wall -Wextra -Wpedantic)
+
+    # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
+    # Loaded by unmodified llama.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
+    add_library(ggml-cv84x6 SHARED
+        src/ggml_backend_cv84x6.cpp
+    )
+    target_include_directories(ggml-cv84x6 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/include
+        ${CV84X6_GGML_INCLUDE_DIRS}
+    )
+    target_compile_definitions(ggml-cv84x6 PRIVATE
+        GGML_BACKEND_DL
+        GGML_BACKEND_SHARED
+        GGML_BACKEND_BUILD
+    )
+    target_compile_options(ggml-cv84x6 PRIVATE -Wall -Wextra -Wpedantic)
+    if(CV84X6_ENABLE_BMLIB)
+        target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
+        target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)
+        set_target_properties(ggml-cv84x6 PROPERTIES
+            BUILD_RPATH "${CV84X6_SOPHON_DIR}/lib"
+            INSTALL_RPATH "${CV84X6_SOPHON_DIR}/lib"
+        )
+    else()
+        target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_core)
+    endif()
+
+    if(CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+        target_link_libraries(ggml-cv84x6 PRIVATE "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+        set_property(TARGET ggml-cv84x6 APPEND PROPERTY BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin")
+    endif()
+
+    if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")
+        add_executable(test_ggml_backend tests/test_ggml_backend.cpp)
+        target_include_directories(test_ggml_backend PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CV84X6_GGML_INCLUDE_DIRS}
+        )
+        target_link_libraries(test_ggml_backend PRIVATE
+            cv84x6_ggml_plan
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
+        )
+        set_target_properties(test_ggml_backend PROPERTIES
+            BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin;${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME test_ggml_backend
+                 COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
+    endif()
 endif()
