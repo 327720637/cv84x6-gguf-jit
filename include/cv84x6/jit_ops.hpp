@@ -248,7 +248,15 @@ struct BiasAddConfig {
 //
 // Output tensor (BF16 in DDR):
 //   attn_out: [M, n_heads * head_dim]
+struct KvWriteRun {
+    uint32_t tok_start = 0;   // Starting token index in [0..M-1]
+    uint32_t tok_len = 0;     // Contiguous token count
+    uint64_t cell_offset = 0; // Starting physical cell index inside KV buffer (0-based from k_cache base)
+};
+
 struct GqaAttentionConfig {
+    static constexpr uint32_t kMaxTagStreams = 8;
+
     uint32_t M = 1;
     uint32_t kv_bucket = 64;   // Active KV window to attend over (multiple of 64)
     uint32_t max_seq = 2048;   // Stride between KV heads in persistent KV cache
@@ -261,6 +269,15 @@ struct GqaAttentionConfig {
     bool has_qk_norm = true;
     bool attn_output_gate = false; // Qwen3.5: q_proj outputs interleaved [Q, Gate] per head; out *= sigmoid(Gate)
     float rms_eps = 1e-6f;
+
+    // Continuous Batching / Multi-Sequence support (100% backward compatible when n_streams==1)
+    uint32_t n_streams = 1;            // Number of active query streams/slices (M % n_streams == 0)
+    bool per_token_kv_write = false;   // Use kv_write_tags[s] for stream/token s in [0..n_streams-1]
+    bool per_stream_kv_read = false;   // Use kv_read_tags[s] for stream s in [0..n_streams-1]
+    uint8_t kv_read_tags[kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
+    uint8_t kv_write_tags[kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
+    // Optional explicit scatter runs (for arbitrary mixed Prefill+Decode or B > 8 batches)
+    std::vector<KvWriteRun> kv_write_runs;
 
     // Activation buffers (BF16)
     uint8_t tag_q = 4;
@@ -350,7 +367,12 @@ struct GdnCoreConfig {
 
     // Chunkwise WY prefill constants (uploaded once into tag_act at offset_wy_const)
     uint64_t offset_wy_const = 0;
-    bool use_chunkwise_wy = true;   // Enabled automatically when use_chunkwise_wy && M > 8
+    bool use_chunkwise_wy = true;   // Enabled automatically when use_chunkwise_wy && n_seq_tokens > 8
+
+    // Continuous Batching / Multi-Slot persistent state indexing (M == n_seqs * n_seq_tokens)
+    uint32_t n_seqs = 1;
+    uint64_t conv_state_slot_stride = 0; // Byte stride between sequence slots in tag_conv_state
+    uint64_t rec_state_slot_stride = 0;  // Byte stride between sequence slots in tag_rec_state
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

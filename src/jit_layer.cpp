@@ -224,6 +224,9 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
             gdn.slot_rec_state = kSlotGdnRecState;
             gdn.offset_wy_const = cfg.neuron.gdn_wy_const;
             gdn.use_chunkwise_wy = cfg.gdn_chunkwise_wy;
+            gdn.n_seqs = cfg.gdn_n_seqs;
+            gdn.conv_state_slot_stride = cfg.gdn_conv_slot_stride;
+            gdn.rec_state_slot_stride = cfg.gdn_rec_slot_stride;
 
             gdn.emit_end_barrier = true;
             gdn.barrier_msg_id = next_msg();
@@ -334,6 +337,14 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
             attn.has_qk_norm = cfg.has_qk_norm;
             attn.attn_output_gate = cfg.attn_output_gate;
             attn.rms_eps = cfg.rms_eps;
+            attn.n_streams = cfg.fa_n_streams;
+            attn.per_token_kv_write = cfg.fa_per_token_kv_write;
+            attn.per_stream_kv_read = cfg.fa_per_stream_kv_read;
+            for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                attn.kv_read_tags[s] = cfg.fa_kv_read_tags[s];
+                attn.kv_write_tags[s] = cfg.fa_kv_write_tags[s];
+            }
+            attn.kv_write_runs = cfg.fa_kv_write_runs;
 
             attn.tag_q = kTagActNeuron;
             attn.tag_k = kTagActNeuron;
@@ -539,10 +550,10 @@ size_t patch_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
     n += cmd_buf.patch_addresses(PatchRole::Bias, kTagLayerWeights, w.v_b, kSlotVBias);
     n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.q_norm_w, kSlotQNormW);
     n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.k_norm_w, kSlotKNormW);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheK, kTagKvKRead, kv_k_layer_off, kSlotKvKRead);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheV, kTagKvVRead, kv_v_layer_off, kSlotKvVRead);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheK, kTagKvKWrite, kv_k_layer_off, kSlotKvKWrite);
-    n += cmd_buf.patch_addresses(PatchRole::KvCacheV, kTagKvVWrite, kv_v_layer_off, kSlotKvVWrite);
+    n += cmd_buf.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, kv_k_layer_off, kSlotKvKRead);
+    n += cmd_buf.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, kv_v_layer_off, kSlotKvVRead);
+    n += cmd_buf.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, kv_k_layer_off, kSlotKvKWrite);
+    n += cmd_buf.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, kv_v_layer_off, kSlotKvVWrite);
     n += cmd_buf.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.o_w, kSlotOProj);
     n += cmd_buf.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.o_q, kSlotOProj);
     n += cmd_buf.patch_addresses(PatchRole::Bias, kTagLayerWeights, w.o_b, kSlotOBias);

@@ -1,4 +1,5 @@
 #include "cv84x6/ggml_graph_plan.hpp"
+#include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "test_framework.hpp"
@@ -496,6 +497,452 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     ggml_backend_buffer_free(wbuf);
     ggml_free(ctx);
     ggml_backend_free(backend);
+}
+
+TEST_CASE(isa_patch_keep_existing_tag) {
+    // Emit a B=4 multi-stream GQA attention command buffer with distinct per-stream KV tags,
+    // then patch KV_CACHE_K / KV_CACHE_V with kKeepExistingTag and verify every descriptor
+    // kept its exact 5-bit tag while shifting its 40-bit byte offset!
+    MultiCoreCmdBuffer cmd;
+    GqaAttentionConfig gcfg;
+    gcfg.M = 4;
+    gcfg.kv_bucket = 64;
+    gcfg.max_seq = 128;
+    gcfg.n_heads = 8;
+    gcfg.n_kv_heads = 4;
+    gcfg.head_dim = 64;
+    gcfg.n_streams = 4;
+    gcfg.per_token_kv_write = true;
+    gcfg.per_stream_kv_read = true;
+    const uint8_t rtags[4] = {5, 6, 7, 8};
+    const uint8_t wtags[4] = {22, 23, 24, 25};
+    for (int s = 0; s < 4; ++s) {
+        gcfg.kv_read_tags[s] = rtags[s];
+        gcfg.kv_write_tags[s] = wtags[s];
+    }
+    uint32_t peak = emit_gqa_attention_4core(cmd, gcfg);
+    ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+    cmd.finalize();
+
+    const uint64_t k_delta = 0x10000;
+    const uint64_t v_delta = 0x20000;
+    const size_t nk = cmd.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, k_delta);
+    const size_t nv = cmd.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, v_delta);
+    ASSERT_TRUE(nk > 0);
+    ASSERT_TRUE(nv > 0);
+
+    bool seen_rtag = false;
+    bool seen_wtag = false;
+    for (const auto& slot : cmd.patch_table()) {
+        if (slot.role == PatchRole::KvCacheK || slot.role == PatchRole::KvCacheV) {
+            const uint64_t delta = (slot.role == PatchRole::KvCacheK) ? k_delta : v_delta;
+            const uint64_t patched = cmd.read_patched_addr(slot);
+            const uint8_t orig_tag = extract_tag(slot.base_addr45);
+            const uint64_t orig_off = extract_offset(slot.base_addr45);
+            ASSERT_EQ(extract_tag(patched), orig_tag);
+            ASSERT_EQ(extract_offset(patched), orig_off + delta);
+            for (uint8_t t : rtags) {
+                if (orig_tag == t) seen_rtag = true;
+            }
+            for (uint8_t t : wtags) {
+                if (orig_tag == t) seen_wtag = true;
+            }
+        }
+    }
+    ASSERT_TRUE(seen_rtag);
+    ASSERT_TRUE(seen_wtag);
+}
+
+TEST_CASE(match_multi_stream_fa_and_unified_kv_rows) {
+    // Test A: kv_unified=false, n_streams=4, n_tps=1 (B=4 decode) and n_tps=16 (perplexity 4x16)
+    for (int n_tps : {1, 16}) {
+        const int n_streams = 4;
+        const int M = n_streams * n_tps;
+        const int hidden = 512, ffn = 1024, vocab = 512;
+        const int n_heads = 8, n_kv_heads = 4, head_dim = 64, kv_size = 128;
+        const int q_dim = n_heads * head_dim, kv_dim = n_kv_heads * head_dim;
+
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ASSERT_TRUE(ctx != nullptr);
+
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, kv_size, n_tps, 1, n_streams);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_tensor* inpSA = inp;
+        ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inp, 1e-6f),
+                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        ggml_tensor* Q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, q_dim), cur),
+                                         head_dim, n_heads, M);
+        ggml_tensor* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, kv_dim), cur),
+                                         head_dim, n_kv_heads, M);
+        ggml_tensor* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, kv_dim), cur),
+                                         head_dim, n_kv_heads, M);
+        Q = ggml_rope_ext(ctx, Q, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, 500000.0f, 1, 0, 1, 32, 1);
+        K = ggml_rope_ext(ctx, K, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, 500000.0f, 1, 0, 1, 32, 1);
+
+        ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, kv_size, n_streams);
+        ggml_tensor* v_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, kv_size, n_streams);
+        ggml_tensor* k_flat_dst = ggml_view_2d(ctx, k_cache, kv_dim, kv_size * n_streams, k_cache->nb[1], 0);
+        ggml_tensor* v_flat_dst = ggml_view_2d(ctx, v_cache, kv_dim, kv_size * n_streams, v_cache->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_flat_dst, ggml_view_2d(ctx, K, kv_dim, M, K->nb[2], 0), k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_flat_dst, ggml_view_2d(ctx, V, kv_dim, M, V->nb[2], 0), k_idxs));
+
+        ggml_tensor* q_4d = ggml_reshape_4d(ctx, Q, head_dim, n_heads, n_tps, n_streams);
+        ggml_tensor* k_v = ggml_view_4d(ctx, k_cache, head_dim, n_kv_heads, kv_size, n_streams,
+                                        sizeof(uint16_t) * head_dim, k_cache->nb[1], k_cache->nb[2], 0);
+        ggml_tensor* v_v = ggml_view_4d(ctx, v_cache, head_dim, n_kv_heads, kv_size, n_streams,
+                                        sizeof(uint16_t) * head_dim, v_cache->nb[1], v_cache->nb[2], 0);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q_4d, 0, 2, 1, 3),
+                                              ggml_permute(ctx, k_v, 0, 2, 1, 3),
+                                              ggml_permute(ctx, v_v, 0, 2, 1, 3),
+                                              kq_mask, 1.0f / std::sqrt(static_cast<float>(head_dim)), 0.0f, 0.0f);
+        cur = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, q_dim, hidden), ggml_reshape_2d(ctx, fa, q_dim, M));
+        ggml_tensor* ffn_inp = ggml_add(ctx, cur, inpSA);
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        cur = ggml_swiglu_split(ctx,
+                                ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn), cur),
+                                ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn), cur));
+        ggml_tensor* inpL = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, ffn, hidden), cur), ffn_inp);
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab),
+                                           ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden)));
+        ggml_build_forward_expand(gf, logits);
+
+        MatchedLlmGraph matched;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
+        ASSERT_EQ(matched.layers.size(), 1u);
+        ASSERT_EQ(matched.M, static_cast<uint32_t>(M));
+        ASSERT_EQ(matched.layers[0].fa_n_streams, static_cast<uint32_t>(n_streams));
+        ASSERT_EQ(matched.layers[0].fa_n_tps, static_cast<uint32_t>(n_tps));
+        ASSERT_TRUE(matched.layers[0].k_cache_view != nullptr);
+        ASSERT_TRUE(matched.layers[0].kv_rows == nullptr);
+        ggml_free(ctx);
+    }
+
+    // Test B: kv_unified=true with ggml_flash_attn_ext_rows (src[5] = kv_rows)
+    {
+        const int M = 6, hidden = 512, ffn = 1024, vocab = 512;
+        const int n_heads = 8, n_kv_heads = 4, head_dim = 64, kv_size = 256, n_kv_active = 32;
+        const int q_dim = n_heads * head_dim, kv_dim = n_kv_heads * head_dim;
+
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ASSERT_TRUE(ctx != nullptr);
+
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv_active, M, 1, 1);
+        ggml_tensor* kv_rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv_active, 1);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_tensor* inpSA = inp;
+        ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inp, 1e-6f),
+                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        ggml_tensor* Q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, q_dim), cur),
+                                         head_dim, n_heads, M);
+        ggml_tensor* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, kv_dim), cur),
+                                         head_dim, n_kv_heads, M);
+        ggml_tensor* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, kv_dim), cur),
+                                         head_dim, n_kv_heads, M);
+        Q = ggml_rope_ext(ctx, Q, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, 500000.0f, 1, 0, 1, 32, 1);
+        K = ggml_rope_ext(ctx, K, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, 500000.0f, 1, 0, 1, 32, 1);
+
+        ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, kv_size, 1);
+        ggml_tensor* v_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, kv_size, 1);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, ggml_view_2d(ctx, K, kv_dim, M, K->nb[2], 0), k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, ggml_view_2d(ctx, V, kv_dim, M, V->nb[2], 0), k_idxs));
+
+        ggml_tensor* k_v = ggml_view_4d(ctx, k_cache, head_dim, n_kv_heads, kv_size, 1,
+                                        sizeof(uint16_t) * head_dim, k_cache->nb[1], k_cache->nb[2], 0);
+        ggml_tensor* v_v = ggml_view_4d(ctx, v_cache, head_dim, n_kv_heads, kv_size, 1,
+                                        sizeof(uint16_t) * head_dim, v_cache->nb[1], v_cache->nb[2], 0);
+        ggml_tensor* fa = ggml_flash_attn_ext_rows(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3),
+                                                   ggml_permute(ctx, k_v, 0, 2, 1, 3),
+                                                   ggml_permute(ctx, v_v, 0, 2, 1, 3),
+                                                   kq_mask, kv_rows,
+                                                   1.0f / std::sqrt(static_cast<float>(head_dim)), 0.0f, 0.0f);
+        cur = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, q_dim, hidden), ggml_reshape_2d(ctx, fa, q_dim, M));
+        ggml_tensor* ffn_inp = ggml_add(ctx, cur, inpSA);
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        cur = ggml_swiglu_split(ctx,
+                                ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn), cur),
+                                ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn), cur));
+        ggml_tensor* inpL = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, ffn, hidden), cur), ffn_inp);
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab),
+                                           ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden)));
+        ggml_build_forward_expand(gf, logits);
+
+        MatchedLlmGraph matched;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
+        ASSERT_EQ(matched.layers.size(), 1u);
+        ASSERT_EQ(matched.layers[0].fa_n_streams, 1u);
+        ASSERT_EQ(matched.layers[0].fa_n_tps, static_cast<uint32_t>(M));
+        ASSERT_EQ(matched.layers[0].kv_rows, kv_rows);
+        ggml_free(ctx);
+    }
+}
+
+TEST_CASE(match_multi_slot_gdn_and_rs_lifecycle) {
+    // Test GDN layer with n_seqs=4, n_seq_tokens=1, rs_head=2, rs_zero (FILL), s_copy (GET_ROWS+CPY)
+    for (bool in_place : {false, true}) {
+        const int hidden = 512, ffn = 1024, vocab = 512;
+        const int n_k_heads = 4, n_v_heads = 8, head_dim = 128;
+        const int qkv_dim = n_k_heads * head_dim * 2 + n_v_heads * head_dim; // 1024
+        const int v_dim = n_v_heads * head_dim;                              // 512
+        const int conv_k = 4;
+        const int n_seqs = 4, n_seq_tokens = 1, M = n_seqs * n_seq_tokens;
+        const int n_rows = 8;
+        const int rs_head = 2;
+
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ASSERT_TRUE(ctx != nullptr);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, M);
+        ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inp, 1e-6f),
+                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+
+        ggml_tensor* qkv = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, qkv_dim), cur);
+        ggml_tensor* z = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, v_dim), cur);
+        ggml_tensor* alpha = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hidden, n_v_heads), cur);
+        ggml_tensor* beta_lin = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hidden, n_v_heads), cur);
+
+        // Recurrent caches [slot_elems, n_rows]
+        ggml_tensor* r_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qkv_dim * (conv_k - 1), n_rows);
+        ggml_tensor* s_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, head_dim * head_dim * n_v_heads, n_rows);
+
+        ggml_tensor* s_copy_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_seqs);
+        if (!in_place) {
+            // rs_zero = 1 slot at row 5
+            ggml_tensor* z_view = ggml_view_2d(ctx, r_l, r_l->ne[0], 1, r_l->nb[1], 5 * r_l->nb[1]);
+            ggml_build_forward_expand(gf, ggml_fill_inplace(ctx, z_view, 0.0f));
+            ggml_tensor* sz_view = ggml_view_2d(ctx, s_l, s_l->ne[0], 1, s_l->nb[1], 5 * s_l->nb[1]);
+            ggml_build_forward_expand(gf, ggml_fill_inplace(ctx, sz_view, 0.0f));
+            // rs_s_copy: get_rows(r_l, s_copy_ids) -> cpy into r_l[rs_head..rs_head+n_seqs]
+            ggml_tensor* gathered_r = ggml_get_rows(ctx, r_l, s_copy_ids);
+            ggml_tensor* dst_r = ggml_view_2d(ctx, r_l, r_l->ne[0], n_seqs, r_l->nb[1], rs_head * r_l->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, gathered_r, dst_r));
+            ggml_tensor* gathered_s = ggml_get_rows(ctx, s_l, s_copy_ids);
+            ggml_tensor* dst_s = ggml_view_2d(ctx, s_l, s_l->ne[0], n_seqs, s_l->nb[1], rs_head * s_l->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, gathered_s, dst_s));
+        }
+
+        // Read conv state slice [conv_k-1, qkv_dim, n_seqs] at rs_head (matches llama.cpp build_conv_state)
+        ggml_tensor* conv_state = ggml_view_3d(ctx, r_l, conv_k - 1, qkv_dim, n_seqs,
+                                               sizeof(float) * (conv_k - 1), r_l->nb[1], rs_head * r_l->nb[1]);
+        ggml_tensor* qkv_3d = ggml_permute(ctx, ggml_reshape_3d(ctx, qkv, qkv_dim, n_seq_tokens, n_seqs), 1, 0, 2, 3);
+        ggml_tensor* conv_in = ggml_concat(ctx, conv_state, ggml_cont(ctx, qkv_3d), 0);
+        ggml_tensor* new_conv = ggml_view_3d(ctx, conv_in, conv_k - 1, qkv_dim, n_seqs,
+                                             conv_in->nb[1], conv_in->nb[2], sizeof(float) * n_seq_tokens);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_conv, conv_state));
+
+        ggml_tensor* conv_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, conv_k, qkv_dim);
+        ggml_tensor* conv_out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, conv_w));
+
+        ggml_tensor* q_s = ggml_l2_norm(ctx, ggml_view_4d(ctx, conv_out, head_dim, n_k_heads, n_seq_tokens, n_seqs,
+                                                          sizeof(float) * head_dim, conv_out->nb[1], conv_out->nb[2], 0), 1e-6f);
+        ggml_tensor* k_s = ggml_l2_norm(ctx, ggml_view_4d(ctx, conv_out, head_dim, n_k_heads, n_seq_tokens, n_seqs,
+                                                          sizeof(float) * head_dim, conv_out->nb[1], conv_out->nb[2],
+                                                          sizeof(float) * n_k_heads * head_dim), 1e-6f);
+        ggml_tensor* v_s = ggml_view_4d(ctx, conv_out, head_dim, n_v_heads, n_seq_tokens, n_seqs,
+                                        sizeof(float) * head_dim, conv_out->nb[1], conv_out->nb[2],
+                                        sizeof(float) * 2 * n_k_heads * head_dim);
+        ggml_tensor* dt_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_v_heads);
+        ggml_tensor* ssm_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_v_heads);
+        ggml_tensor* g = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt_b)), ssm_a),
+                                         1, n_v_heads, n_seq_tokens, n_seqs);
+        ggml_tensor* beta = ggml_reshape_4d(ctx, ggml_sigmoid(ctx, beta_lin), 1, n_v_heads, n_seq_tokens, n_seqs);
+        ggml_tensor* s_state = ggml_view_4d(ctx, s_l, head_dim, head_dim, n_v_heads, n_seqs,
+                                            sizeof(float) * head_dim, sizeof(float) * head_dim * head_dim,
+                                            s_l->nb[1], rs_head * s_l->nb[1]);
+
+        ggml_tensor* gdn_out = ggml_gated_delta_net_ext(ctx, q_s, k_s, v_s, g, beta, s_state,
+                                                        nullptr, nullptr, nullptr, nullptr, false);
+        ggml_tensor* attn = ggml_view_4d(ctx, gdn_out, head_dim, n_v_heads, n_seq_tokens, n_seqs,
+                                         sizeof(float) * head_dim, sizeof(float) * v_dim, sizeof(float) * v_dim * n_seq_tokens, 0);
+        ggml_tensor* new_s = ggml_view_4d(ctx, gdn_out, head_dim, head_dim, n_v_heads, n_seqs,
+                                          sizeof(float) * head_dim, sizeof(float) * head_dim * head_dim,
+                                          sizeof(float) * head_dim * head_dim * n_v_heads,
+                                          sizeof(float) * v_dim * M);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_s, s_state));
+
+        ggml_tensor* norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor* gated = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), norm_w),
+                                      ggml_silu(ctx, ggml_reshape_4d(ctx, z, head_dim, n_v_heads, n_seq_tokens, n_seqs)));
+        ggml_tensor* ssm_o = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, v_dim, hidden),
+                                          ggml_reshape_2d(ctx, gated, v_dim, M));
+
+        ggml_tensor* ffn_inp = ggml_add(ctx, ssm_o, inp);
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        cur = ggml_swiglu_split(ctx,
+                                ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn), cur),
+                                ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn), cur));
+        ggml_tensor* inpL = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, ffn, hidden), cur), ffn_inp);
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab),
+                                           ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden)));
+        ggml_build_forward_expand(gf, logits);
+
+        MatchedLlmGraph matched;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
+        ASSERT_EQ(matched.layers.size(), 1u);
+        ASSERT_TRUE(matched.layers[0].is_gdn);
+        ASSERT_EQ(matched.layers[0].gdn_n_seqs, static_cast<uint32_t>(n_seqs));
+        ASSERT_EQ(matched.layers[0].gdn_n_seq_tokens, static_cast<uint32_t>(n_seq_tokens));
+        ASSERT_EQ(matched.layers[0].gdn_rs_head, static_cast<uint32_t>(rs_head));
+        ASSERT_EQ(matched.layers[0].gdn_rs_in_place, in_place);
+        if (!in_place) {
+            ASSERT_EQ(matched.layers[0].gdn_rs_zero, 5);
+            ASSERT_EQ(matched.layers[0].gdn_s_copy, s_copy_ids);
+        } else {
+            ASSERT_EQ(matched.layers[0].gdn_rs_zero, -1);
+            ASSERT_TRUE(matched.layers[0].gdn_s_copy == nullptr);
+        }
+        ggml_free(ctx);
+    }
+}
+
+TEST_CASE(emit_multi_stream_gqa_and_gdn_lmem_bounds) {
+    // 1. B=8 multi-stream GQA batched decode (Qwen3.5-4B FA shape: 16Q/4KV, D=256)
+    {
+        MultiCoreCmdBuffer cmd;
+        GqaAttentionConfig gcfg;
+        gcfg.M = 8;
+        gcfg.kv_bucket = 128;
+        gcfg.max_seq = 512;
+        gcfg.n_heads = 16;
+        gcfg.n_kv_heads = 4;
+        gcfg.head_dim = 256;
+        gcfg.n_streams = 8;
+        gcfg.per_token_kv_write = true;
+        gcfg.per_stream_kv_read = true;
+        const uint8_t rtags[8] = {5, 6, 7, 8, 11, 13, 17, 18};
+        const uint8_t wtags[8] = {22, 23, 24, 25, 26, 27, 28, 29};
+        for (int s = 0; s < 8; ++s) {
+            gcfg.kv_read_tags[s] = rtags[s];
+            gcfg.kv_write_tags[s] = wtags[s];
+        }
+        uint32_t peak = emit_gqa_attention_4core(cmd, gcfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+        }
+    }
+
+    // 2. Mixed Prefill+Decode via kv_write_runs (128 prefill + 2 decode = 130 tokens)
+    {
+        MultiCoreCmdBuffer cmd;
+        GqaAttentionConfig gcfg;
+        gcfg.M = 130;
+        gcfg.kv_bucket = 256;
+        gcfg.max_seq = 1024;
+        gcfg.n_heads = 24;
+        gcfg.n_kv_heads = 8;
+        gcfg.head_dim = 128;
+        gcfg.n_streams = 1;
+        gcfg.kv_write_runs = {{0, 128, 0}, {128, 1, 256}, {129, 1, 512}};
+        uint32_t peak = emit_gqa_attention_4core(cmd, gcfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+        }
+    }
+
+    // 3. B=8 multi-slot GDN decode & 4x64 multi-slot GDN prefill (Qwen3.5-4B GDN shape)
+    for (auto [n_seqs, n_seq_tokens] : std::vector<std::pair<uint32_t, uint32_t>>{{8, 1}, {4, 64}}) {
+        MultiCoreCmdBuffer cmd;
+        GdnCoreConfig gcfg;
+        gcfg.M = n_seqs * n_seq_tokens;
+        gcfg.n_seqs = n_seqs;
+        gcfg.num_k_heads = 16;
+        gcfg.num_v_heads = 32;
+        gcfg.head_dim = 128;
+        gcfg.conv_kernel = 4;
+        gcfg.conv_state_slot_stride = 8192u * 4u * 2u;
+        gcfg.rec_state_slot_stride = 32u * 128u * 128u * 4u;
+        uint32_t peak = emit_gdn_core_4core(cmd, gcfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+        }
+    }
+}
+
+TEST_CASE(plugin_supports_multiseq_fa_gdn_and_raw_cpy) {
+    ASSERT_TRUE(!g_plugin_path.empty());
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    ASSERT_TRUE(dev != nullptr);
+
+    std::vector<uint8_t> ctx_mem(8 * 1024 * 1024, 0);
+    ggml_init_params p{ctx_mem.size(), ctx_mem.data(), true};
+    ggml_context* ctx = ggml_init(p);
+
+    // 1. supports_op: multi-stream FLASH_ATTN_EXT (ne[3]=4) & unified kv_rows (src[5])
+    ggml_tensor* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 1, 16, 4);
+    ggml_tensor* k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 64, 4, 4);
+    ggml_tensor* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 64, 4, 4);
+    ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 64, 1, 1, 4);
+    ggml_tensor* fa_ms = ggml_flash_attn_ext(ctx, q, k, v, mask, 0.1f, 0.0f, 0.0f);
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, fa_ms));
+
+    ggml_tensor* q1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 16, 1);
+    ggml_tensor* k1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 128, 4, 1);
+    ggml_tensor* v1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 128, 128, 4, 1);
+    ggml_tensor* mask1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 4, 1, 1);
+    ggml_tensor* kv_rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 32, 1);
+    ggml_tensor* fa_rows = ggml_flash_attn_ext_rows(ctx, q1, k1, v1, mask1, kv_rows, 0.1f, 0.0f, 0.0f);
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, fa_rows));
+
+    // 2. supports_op: multi-slot GATED_DELTA_NET (ne[3]=4, head_dim=128)
+    ggml_tensor* gq = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 4);
+    ggml_tensor* gk = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 4, 1, 4);
+    ggml_tensor* gv = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 8, 1, 4);
+    ggml_tensor* gg = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 8, 1, 4);
+    ggml_tensor* gb = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 8, 1, 4);
+    ggml_tensor* gs = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 128, 128, 8, 4);
+    ggml_tensor* gdn_ms = ggml_gated_delta_net_ext(ctx, gq, gk, gv, gg, gb, gs,
+                                                   nullptr, nullptr, nullptr, nullptr, false);
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, gdn_ms));
+
+    // 3. Raw-byte F16-to-F16 copy must preserve BF16 bit patterns (incl. F16 NaN patterns!)
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+    ggml_tensor* src = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 8);
+    ggml_tensor* dst = ggml_new_tensor_1d(ctx, GGML_TYPE_F16, 8);
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(
+        buft, ggml_backend_buft_get_alloc_size(buft, src) + ggml_backend_buft_get_alloc_size(buft, dst));
+    ASSERT_TRUE(buf != nullptr);
+    src->buffer = buf;
+    src->data = ggml_backend_buffer_get_base(buf);
+    dst->buffer = buf;
+    dst->data = static_cast<uint8_t*>(ggml_backend_buffer_get_base(buf)) +
+                ggml_backend_buft_get_alloc_size(buft, src);
+
+    const uint16_t raw_in[8] = {0x3F80, 0xBF80, 0x7FC1, 0x7FFF, 0xFFFF, 0x4049, 0x0001, 0x8000};
+    uint16_t raw_out[8] = {0};
+    ggml_backend_tensor_set(src, raw_in, 0, sizeof(raw_in));
+    ggml_backend_tensor_copy(src, dst);
+    ggml_backend_tensor_get(dst, raw_out, 0, sizeof(raw_out));
+    for (int i = 0; i < 8; ++i) {
+        ASSERT_EQ(raw_out[i], raw_in[i]);
+    }
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
 }
 
 int main(int argc, char** argv) {
