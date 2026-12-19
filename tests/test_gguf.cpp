@@ -1,0 +1,319 @@
+#include "cv84x6/gguf.hpp"
+#include "test_framework.hpp"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <random>
+#include <vector>
+
+using namespace cv84x6;
+
+namespace {
+
+void push_bytes(std::vector<uint8_t>& buf, const void* p, size_t n) {
+    const uint8_t* b = static_cast<const uint8_t*>(p);
+    buf.insert(buf.end(), b, b + n);
+}
+
+template <typename T>
+void push_pod(std::vector<uint8_t>& buf, T v) {
+    push_bytes(buf, &v, sizeof(T));
+}
+
+void push_gguf_str(std::vector<uint8_t>& buf, const std::string& s) {
+    push_pod<uint64_t>(buf, s.size());
+    push_bytes(buf, s.data(), s.size());
+}
+
+void pack_q4k_scales_mins(const uint8_t sc[8], const uint8_t m[8], uint8_t out[12]) {
+    std::memset(out, 0, 12);
+    for (int j = 0; j < 4; ++j) {
+        out[j] = sc[j] & 63u;
+        out[j + 4] = m[j] & 63u;
+    }
+    for (int j = 4; j < 8; ++j) {
+        out[j + 4] = static_cast<uint8_t>((sc[j] & 0x0Fu) | ((m[j] & 0x0Fu) << 4));
+        out[j - 4] |= static_cast<uint8_t>(((sc[j] >> 4) & 0x03u) << 6);
+        out[j]     |= static_cast<uint8_t>(((m[j] >> 4) & 0x03u) << 6);
+    }
+}
+
+double cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    ASSERT_EQ(a.size(), b.size());
+    double dot = 0.0, na = 0.0, nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(a[i]) && std::isfinite(b[i]));
+        dot += static_cast<double>(a[i]) * static_cast<double>(b[i]);
+        na += static_cast<double>(a[i]) * static_cast<double>(a[i]);
+        nb += static_cast<double>(b[i]) * static_cast<double>(b[i]);
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb) + 1e-12);
+}
+
+double rel_l2_err(const std::vector<float>& ref, const std::vector<float>& cand) {
+    ASSERT_EQ(ref.size(), cand.size());
+    double se = 0.0, sr = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        double d = static_cast<double>(cand[i]) - static_cast<double>(ref[i]);
+        se += d * d;
+        sr += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+    }
+    return std::sqrt(se / (sr + 1e-12));
+}
+
+} // namespace
+
+TEST_CASE(test_synthetic_gguf_v3_parse_and_tokenizer) {
+    std::vector<uint8_t> buf;
+    push_bytes(buf, "GGUF", 4);
+    push_pod<uint32_t>(buf, 3);  // version 3
+    push_pod<uint64_t>(buf, 2);  // n_tensors
+    push_pod<uint64_t>(buf, 11); // n_kv
+
+    // KVs
+    push_gguf_str(buf, "general.architecture"); push_pod<uint32_t>(buf, 8); push_gguf_str(buf, "qwen3");
+    push_gguf_str(buf, "general.name");         push_pod<uint32_t>(buf, 8); push_gguf_str(buf, "MiniQwen3");
+    push_gguf_str(buf, "qwen3.block_count");    push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 28);
+    push_gguf_str(buf, "qwen3.embedding_length"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 1024);
+    push_gguf_str(buf, "qwen3.feed_forward_length"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 3072);
+    push_gguf_str(buf, "qwen3.attention.head_count"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 16);
+    push_gguf_str(buf, "qwen3.attention.head_count_kv"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 8);
+    push_gguf_str(buf, "qwen3.rope.freq_base"); push_pod<uint32_t>(buf, 6); push_pod<float>(buf, 1000000.0f);
+    push_gguf_str(buf, "qwen3.attention.layer_norm_rms_epsilon"); push_pod<uint32_t>(buf, 6); push_pod<float>(buf, 1e-6f);
+    push_gguf_str(buf, "tokenizer.ggml.eos_token_id"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 151645);
+    // tokenizer.ggml.tokens array of 3 strings
+    push_gguf_str(buf, "tokenizer.ggml.tokens");
+    push_pod<uint32_t>(buf, 9); // Array
+    push_pod<uint32_t>(buf, 8); // String
+    push_pod<uint64_t>(buf, 3);
+    push_gguf_str(buf, "<unk>");
+    push_gguf_str(buf, "hello");
+    push_gguf_str(buf, "world");
+
+    // Tensor 0: F32 [4]
+    push_gguf_str(buf, "norm.weight");
+    push_pod<uint32_t>(buf, 1);
+    push_pod<uint64_t>(buf, 4);
+    push_pod<uint32_t>(buf, static_cast<uint32_t>(GgmlType::F32));
+    push_pod<uint64_t>(buf, 0);
+
+    // Tensor 1: BF16 [2, 4] (gguf dims [4, 2])
+    push_gguf_str(buf, "proj.weight");
+    push_pod<uint32_t>(buf, 2);
+    push_pod<uint64_t>(buf, 4);
+    push_pod<uint64_t>(buf, 2);
+    push_pod<uint32_t>(buf, static_cast<uint32_t>(GgmlType::BF16));
+    push_pod<uint64_t>(buf, 32);
+
+    // Align to 32 bytes
+    buf.resize(align_up_sz(buf.size(), 32), 0);
+    // Tensor 0 data (16B) + padding (16B)
+    float f32_vals[4] = {1.0f, -2.5f, 3.25f, 0.0f};
+    push_bytes(buf, f32_vals, sizeof(f32_vals));
+    buf.resize(buf.size() + 16, 0);
+    // Tensor 1 data (8 BF16 = 16B)
+    for (int i = 0; i < 8; ++i) push_pod<uint16_t>(buf, f32_to_bf16(static_cast<float>(i) * 0.5f));
+
+    GgufFile gf;
+    std::string err;
+    ASSERT_TRUE(gf.open_memory(buf, &err));
+    ASSERT_EQ(gf.version(), 3u);
+    ASSERT_EQ(gf.tensor_count(), 2u);
+    ASSERT_EQ(gf.model_config().architecture, "qwen3");
+    ASSERT_EQ(gf.model_config().n_layers, 28u);
+    ASSERT_EQ(gf.model_config().hidden_size, 1024u);
+    ASSERT_EQ(gf.model_config().ffn_size, 3072u);
+    ASSERT_EQ(gf.model_config().n_heads, 16u);
+    ASSERT_EQ(gf.model_config().n_kv_heads, 8u);
+    ASSERT_NEAR(gf.model_config().rope_theta, 1000000.0f, 1e-2);
+    ASSERT_EQ(gf.tokenizer_meta().vocab_size, 3u);
+    ASSERT_EQ(gf.tokenizer_meta().eos_token_id, 151645u);
+
+    std::vector<std::string> toks;
+    ASSERT_TRUE(gf.read_tokenizer_tokens(toks, &err));
+    ASSERT_EQ(toks.size(), 3u);
+    ASSERT_EQ(toks[1], "hello");
+
+    const auto* t0 = gf.find_tensor("norm.weight");
+    ASSERT_TRUE(t0 != nullptr);
+    auto d0 = dequantize_tensor_to_f32(*t0);
+    ASSERT_EQ(d0.size(), 4u);
+    ASSERT_NEAR(d0[1], -2.5f, 1e-6);
+
+    const auto* t1 = gf.find_tensor("proj.weight");
+    ASSERT_TRUE(t1 != nullptr);
+    ASSERT_EQ(t1->shape[0], 2u);
+    ASSERT_EQ(t1->shape[1], 4u);
+    auto d1 = dequantize_tensor_to_f32(*t1);
+    ASSERT_NEAR(d1[7], 3.5f, 1e-4);
+}
+
+TEST_CASE(test_q4k_repack_zero_requant_and_sc0_edge_cases) {
+    // 4 rows x 256 cols = 4 Q4_K blocks (144 bytes each)
+    const uint32_t N = 4, K = 256;
+    std::vector<uint8_t> raw(N * 144, 0);
+    std::mt19937 rng(12345);
+
+    for (uint32_t r = 0; r < N; ++r) {
+        uint8_t* blk = raw.data() + r * 144;
+        uint16_t d = f32_to_f16(0.025f * (r + 1));
+        uint16_t dmin = f32_to_f16(0.015f * (r + 1));
+        std::memcpy(blk, &d, 2);
+        std::memcpy(blk + 2, &dmin, 2);
+
+        uint8_t sc[8], m[8];
+        for (int g = 0; g < 8; ++g) {
+            sc[g] = static_cast<uint8_t>((rng() % 63) + 1);
+            m[g] = static_cast<uint8_t>(rng() % 64);
+        }
+        // Inject explicit edge cases in row 0:
+        //   group 0: sc == 0 && m == 0  (exact zero sub-block)
+        //   group 1: sc == 0 && m != 0  (exact non-zero constant -dmin*m!)
+        if (r == 0) {
+            sc[0] = 0; m[0] = 0;
+            sc[1] = 0; m[1] = 17;
+        }
+        pack_q4k_scales_mins(sc, m, blk + 4);
+        for (int i = 0; i < 128; ++i) {
+            blk[16 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+        }
+    }
+
+    auto ref = dequantize_raw_to_f32(raw.data(), N * K, GgmlType::Q4_K);
+    auto packed = repack_q4k_to_dq2_w4_g32(raw.data(), N, K);
+    auto sim = simulate_dq2_to_f32(packed);
+
+    // Check edge case group 0 (all zeros)
+    for (int i = 0; i < 32; ++i) {
+        ASSERT_EQ(ref[i], 0.0f);
+        ASSERT_EQ(sim[i], 0.0f);
+    }
+    // Check edge case group 1 (sc==0 && m==17 -> constant -dmin*17)
+    float expected_const = -f16_to_f32(f32_to_f16(0.015f)) * 17.0f;
+    for (int i = 32; i < 64; ++i) {
+        ASSERT_NEAR(ref[i], expected_const, 1e-6);
+        ASSERT_NEAR(sim[i], expected_const, std::fabs(expected_const) * 0.01);
+    }
+
+    double cos = cosine_sim(ref, sim);
+    double rel = rel_l2_err(ref, sim);
+    ASSERT_TRUE(cos >= 0.9999);
+    ASSERT_TRUE(rel <= 0.006);
+}
+
+TEST_CASE(test_q6k_repack_to_dq2_w8_g32) {
+    const uint32_t N = 8, K = 256;
+    std::vector<uint8_t> raw(N * 210, 0);
+    std::mt19937 rng(54321);
+
+    for (uint32_t r = 0; r < N; ++r) {
+        uint8_t* blk = raw.data() + r * 210;
+        for (int i = 0; i < 192; ++i) blk[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        for (int i = 0; i < 16; ++i) {
+            int8_t s = static_cast<int8_t>(static_cast<int>(rng() % 120) - 60);
+            if (r == 0 && (i == 0 || i == 1)) s = 0; // zero group edge case
+            blk[192 + i] = static_cast<uint8_t>(s);
+        }
+        uint16_t d = f32_to_f16(0.005f * (r + 1));
+        std::memcpy(blk + 208, &d, 2);
+    }
+
+    auto ref = dequantize_raw_to_f32(raw.data(), N * K, GgmlType::Q6_K);
+    auto packed = repack_q6k_to_dq2_w8_g32(raw.data(), N, K);
+    auto sim = simulate_dq2_to_f32(packed);
+
+    double cos = cosine_sim(ref, sim);
+    double rel = rel_l2_err(ref, sim);
+    ASSERT_TRUE(cos >= 0.9999);
+    ASSERT_TRUE(rel <= 0.008);
+}
+
+TEST_CASE(test_q4_0_q4_1_q8_0_repack_accuracy) {
+    std::mt19937 rng(999);
+    const uint32_t N = 4, K = 128;
+
+    // Q4_0
+    std::vector<uint8_t> raw_q40((N * K / 32) * 18, 0);
+    for (size_t b = 0; b < N * K / 32; ++b) {
+        uint16_t d = f32_to_f16(0.03f);
+        std::memcpy(raw_q40.data() + b * 18, &d, 2);
+        for (int i = 0; i < 16; ++i) raw_q40[b * 18 + 2 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    auto ref40 = dequantize_raw_to_f32(raw_q40.data(), N * K, GgmlType::Q4_0);
+    auto sim40 = simulate_dq2_to_f32(repack_q4_0_to_dq2_w4_g32(raw_q40.data(), N, K));
+    ASSERT_TRUE(cosine_sim(ref40, sim40) >= 0.9999);
+
+    // Q4_1 (including d==0 && m!=0 edge case on block 0)
+    std::vector<uint8_t> raw_q41((N * K / 32) * 20, 0);
+    for (size_t b = 0; b < N * K / 32; ++b) {
+        uint16_t d = f32_to_f16(b == 0 ? 0.0f : 0.04f);
+        uint16_t m = f32_to_f16(b == 0 ? 0.5f : -0.25f);
+        std::memcpy(raw_q41.data() + b * 20, &d, 2);
+        std::memcpy(raw_q41.data() + b * 20 + 2, &m, 2);
+        for (int i = 0; i < 16; ++i) raw_q41[b * 20 + 4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    auto ref41 = dequantize_raw_to_f32(raw_q41.data(), N * K, GgmlType::Q4_1);
+    auto sim41 = simulate_dq2_to_f32(repack_q4_1_to_dq2_w4_g32(raw_q41.data(), N, K));
+    ASSERT_TRUE(cosine_sim(ref41, sim41) >= 0.9999);
+
+    // Q8_0
+    std::vector<uint8_t> raw_q80((N * K / 32) * 34, 0);
+    for (size_t b = 0; b < N * K / 32; ++b) {
+        uint16_t d = f32_to_f16(0.01f);
+        std::memcpy(raw_q80.data() + b * 34, &d, 2);
+        for (int i = 0; i < 32; ++i) raw_q80[b * 34 + 2 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    auto ref80 = dequantize_raw_to_f32(raw_q80.data(), N * K, GgmlType::Q8_0);
+    auto sim80 = simulate_dq2_to_f32(repack_q8_0_to_dq2_w8_g32(raw_q80.data(), N, K));
+    ASSERT_TRUE(cosine_sim(ref80, sim80) >= 0.9999);
+}
+
+TEST_CASE(test_real_qwen3_06b_gguf_if_present) {
+    const char* env_path = std::getenv("CV84X6_TEST_GGUF_PATH");
+    std::string path = env_path
+                           ? std::string(env_path)
+                           : "/home/zzt/workspace/cv84x2/mys_gguf_research/gguf/Qwen3-0.6B-Q4_K_M.gguf";
+    std::ifstream probe(path);
+    if (!probe.good()) {
+        std::printf("    (skipping real GGUF check: %s not present)\n", path.c_str());
+        return;
+    }
+    probe.close();
+
+    GgufFile gf;
+    std::string err;
+    ASSERT_TRUE(gf.open(path, &err));
+    ASSERT_EQ(gf.version(), 3u);
+    ASSERT_EQ(gf.model_config().architecture, "qwen3");
+    ASSERT_EQ(gf.model_config().n_layers, 28u);
+    ASSERT_EQ(gf.model_config().hidden_size, 1024u);
+    ASSERT_EQ(gf.model_config().ffn_size, 3072u);
+    ASSERT_EQ(gf.model_config().n_heads, 16u);
+    ASSERT_EQ(gf.model_config().n_kv_heads, 8u);
+    ASSERT_EQ(gf.model_config().head_dim, 128u);
+    ASSERT_EQ(gf.tokenizer_meta().vocab_size, 151936u);
+
+    // Check real Q4_K and Q6_K layers
+    for (const char* tname : {"blk.0.attn_q.weight", "blk.0.ffn_gate.weight",
+                              "blk.0.attn_output.weight", "blk.0.attn_v.weight",
+                              "blk.0.ffn_down.weight"}) {
+        const auto* info = gf.find_tensor(tname);
+        ASSERT_TRUE(info != nullptr);
+        auto ref = dequantize_tensor_to_f32(*info);
+        auto packed = repack_tensor_to_dq2(*info);
+        auto sim = simulate_dq2_to_f32(packed);
+        double cos = cosine_sim(ref, sim);
+        double rel = rel_l2_err(ref, sim);
+        std::printf("    [Real GGUF] %-26s (%s %ux%u) -> dq2 W%u-g%u: cos=%.6f relL2=%.5f\n",
+                    tname, ggml_type_name(info->type), packed.N, packed.K,
+                    packed.weight_bits, packed.group_size, cos, rel);
+        ASSERT_TRUE(cos >= 0.9999);
+        ASSERT_TRUE(rel <= 0.008);
+    }
+}
+
+int main() {
+    return test_fw::run_all("test_gguf");
+}
