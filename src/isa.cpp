@@ -540,6 +540,58 @@ void CoreCmdStream::emit_msg_sync(uint16_t msg_id, uint8_t total_engines) {
     emit_dma_sys(DmaSysDesc::wait_msg(msg_id, total_engines, b_wait));
 }
 
+void CoreCmdStream::append_template(const CoreCmdTemplate& tpl,
+                                    const uint8_t* tags,
+                                    const uint64_t* bases) {
+    assert(!finalized_);
+    assert(!in_parallel_);
+    const uint32_t base_bdc_id = bdc_id_;
+    const uint32_t base_gdma_id = gdma_id_;
+
+    if (!tpl.bdc_bytes.empty()) {
+        const size_t b0 = bdc_buf_.size();
+        bdc_buf_.resize(b0 + tpl.bdc_bytes.size());
+        uint8_t* bp = bdc_buf_.data() + b0;
+        std::memcpy(bp, tpl.bdc_bytes.data(), tpl.bdc_bytes.size());
+        if (base_gdma_id != 0) {
+            constexpr uint64_t kDepMask = 0xFFFFFULL << 17;
+            for (uint32_t off : tpl.bdc_dep_offs) {
+                uint64_t w = 0;
+                std::memcpy(&w, bp + off, sizeof(w));
+                const uint32_t new_dep = (static_cast<uint32_t>((w >> 17) & 0xFFFFFu) + base_gdma_id) & 0xFFFFFu;
+                w = (w & ~kDepMask) | (static_cast<uint64_t>(new_dep) << 17);
+                std::memcpy(bp + off, &w, sizeof(w));
+            }
+        }
+        bdc_id_ += tpl.bdc_count;
+    }
+
+    if (!tpl.gdma_bytes.empty()) {
+        const size_t g0 = gdma_buf_.size();
+        gdma_buf_.resize(g0 + tpl.gdma_bytes.size());
+        uint8_t* gp = gdma_buf_.data() + g0;
+        std::memcpy(gp, tpl.gdma_bytes.data(), tpl.gdma_bytes.size());
+        if (base_bdc_id != 0) {
+            for (uint32_t off : tpl.gdma_dep_offs) {
+                uint32_t w = 0;
+                std::memcpy(&w, gp + off + 8u, sizeof(w));
+                const uint32_t new_dep = ((w & 0xFFFFFu) + base_bdc_id) & 0xFFFFFu;
+                w = (w & ~0xFFFFFu) | new_dep;
+                std::memcpy(gp + off + 8u, &w, sizeof(w));
+            }
+        }
+        for (const auto& r : tpl.relocs) {
+            const size_t addr_off = static_cast<size_t>(r.gdma_byte_off) + (r.is_dst ? 72u : 64u);
+            uint64_t w = 0;
+            std::memcpy(&w, gp + addr_off, sizeof(w));
+            const uint64_t addr = make_tagged_addr(tags[r.base_kind], bases[r.base_kind] + r.rel_off);
+            w = (w & ~kAddrMask45) | (addr & kAddrMask45);
+            std::memcpy(gp + addr_off, &w, sizeof(w));
+        }
+        gdma_id_ += tpl.gdma_count;
+    }
+}
+
 void CoreCmdStream::finalize() {
     if (finalized_) return;
     assert(!in_parallel_);

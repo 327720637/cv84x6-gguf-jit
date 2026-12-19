@@ -22,6 +22,7 @@ add_library(cv84x6_core STATIC
     src/gguf.cpp
     src/jit_matmul.cpp
     src/jit_ops.cpp
+    src/jit_moe.cpp
     src/jit_layer.cpp
     src/vision.cpp
     src/cpu_ref.cpp
@@ -125,6 +126,11 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_vision_and_opt PRIVATE cv84x6_core)
     target_compile_options(test_vision_and_opt PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_vision_and_opt COMMAND test_vision_and_opt)
+
+    add_executable(test_jit_moe tests/test_jit_moe.cpp)
+    target_link_libraries(test_jit_moe PRIVATE cv84x6_core)
+    target_compile_options(test_jit_moe PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_moe COMMAND test_jit_moe)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)

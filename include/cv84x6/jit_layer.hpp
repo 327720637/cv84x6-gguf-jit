@@ -161,6 +161,7 @@ struct TransformerLayerConfig {
     float attn_scale = 0.0f; // 0.0 = 1/sqrt(head_dim)
     float rms_eps = 1e-6f;
     bool has_qk_norm = true;
+    bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split (e.g. OLMoE)
     bool has_q_bias = false;
     bool has_k_bias = false;
     bool has_v_bias = false;
@@ -170,6 +171,9 @@ struct TransformerLayerConfig {
     // GDN layer configuration (when is_gdn == true)
     bool is_gdn = false;
     bool gdn_chunkwise_wy = true;
+    bool gdn_alpha_is_bf16 = false; // True when ssm_alpha.weight is BF16/F32 (converted to BF16)
+    bool gdn_beta_is_bf16 = false;  // True when ssm_beta.weight is BF16/F32 (converted to BF16)
+    uint8_t gdn_aux_bf16_tag = 16;  // Tag for BF16-converted GDN aux weights (alpha/beta/conv_w)
     uint32_t gdn_num_k_heads = 16;
     uint32_t gdn_num_v_heads = 32;
     uint32_t gdn_head_dim = 128;
@@ -250,6 +254,12 @@ RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_
 // Generate a complete finalized single-layer 4-core command buffer (1 cmd_group)
 // Dispatches automatically between Full Attention and GDN based on cfg.is_gdn!
 MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg);
+
+// Emit Attention (FA or GDN) + ResidualAdd1 + Post-Attention RMSNorm (without FFN or finalize).
+// Shared cleanly by Dense layers and MoE Attention+Router fusion!
+void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
+                                             const TransformerLayerConfig& cfg,
+                                             uint16_t& msg);
 
 // Patch a template FA layer command buffer (generated with weights=0, kv_layer_offset=0)
 size_t patch_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,

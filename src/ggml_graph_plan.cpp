@@ -288,6 +288,292 @@ bool match_swiglu_ffn(const ggml_tensor* ffn_out,
     return true;
 }
 
+// Helper: trace a leaf of an ADD tree collecting views of a single 3D `experts` tensor
+bool collect_moe_expert_views(const ggml_tensor* node,
+                              const ggml_tensor*& experts_3d,
+                              uint32_t& count) {
+    if (!node) return false;
+    if (node->op == GGML_OP_ADD && node->src[0] && node->src[1]) {
+        return collect_moe_expert_views(node->src[0], experts_3d, count) &&
+               collect_moe_expert_views(node->src[1], experts_3d, count);
+    }
+    const ggml_tensor* u = (node->op == GGML_OP_CONT && node->src[0]) ? node->src[0] : node;
+    if (u->op == GGML_OP_VIEW && u->src[0]) {
+        const ggml_tensor* base = u->src[0];
+        if (!experts_3d) {
+            experts_3d = base;
+        } else if (experts_3d != base) {
+            return false;
+        }
+        count++;
+        return true;
+    }
+    return false;
+}
+
+// Helper: match optional Gated or Ungated Shared Expert FFN consuming `expected_inp`
+bool match_shared_expert_branch(const ggml_tensor* node,
+                                const ggml_tensor* expected_inp,
+                                const ggml_tensor*& out_w_up,
+                                const ggml_tensor*& out_w_gate,
+                                const ggml_tensor*& out_w_down,
+                                const ggml_tensor*& out_w_gate_inp,
+                                uint32_t& out_ffn_shexp) {
+    out_w_gate_inp = nullptr;
+    const ggml_tensor* u = unwrap_single_view(node);
+    if (!u) return false;
+
+    // 1. Gated shared expert: MUL(shexp_ffn, SIGMOID(lin)) or MUL(shexp_ffn, DIV(SILU(lin), lin))
+    if (u->op == GGML_OP_MUL && u->src[0] && u->src[1]) {
+        auto try_gated = [&](const ggml_tensor* ffn_cand, const ggml_tensor* gate_cand) -> bool {
+            const ggml_tensor* g = unwrap_single_view(gate_cand);
+            const ggml_tensor* gate_lin = nullptr;
+            if (g && g->op == GGML_OP_UNARY && ggml_get_unary_op(g) == GGML_UNARY_OP_SIGMOID) {
+                gate_lin = g->src[0];
+            } else if (g && g->op == GGML_OP_DIV && g->src[0] && g->src[1]) {
+                // Qwen1.5/2-MoE style: silu(x) / x == sigmoid(x)
+                const ggml_tensor* num = unwrap_single_view(g->src[0]);
+                const ggml_tensor* den = unwrap_single_view(g->src[1]);
+                if (num && num->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(num) == GGML_UNARY_OP_SILU &&
+                    unwrap_single_view(num->src[0]) == den) {
+                    gate_lin = den;
+                }
+            }
+            if (!gate_lin) return false;
+            const ggml_tensor *wg = nullptr, *bg = nullptr, *xg = nullptr;
+            if (!match_linear(unwrap_single_view(gate_lin), wg, bg, xg)) return false;
+            if (bg != nullptr || wg->type != GGML_TYPE_F32 || wg->ne[1] != 1) return false;
+            if (unwrap_single_view(xg) != unwrap_single_view(expected_inp)) return false;
+            if (!match_swiglu_ffn(unwrap_single_view(ffn_cand), expected_inp,
+                                  out_w_up, out_w_gate, out_w_down, out_ffn_shexp)) {
+                return false;
+            }
+            out_w_gate_inp = wg;
+            return true;
+        };
+        if (try_gated(u->src[0], u->src[1]) || try_gated(u->src[1], u->src[0])) {
+            return true;
+        }
+    }
+
+    // 2. Ungated shared expert (DeepSeek-V2/V3 style)
+    return match_swiglu_ffn(u, expected_inp, out_w_up, out_w_gate, out_w_down, out_ffn_shexp);
+}
+
+// Pure topological matcher for GGML Sparse MoE FFN (+ optional Shared Expert)
+// Handles standard Sparse MoE (Qwen3-MoE, OLMoE, Mixtral) and Hybrid GDN+MoE (Qwen3.5/3.6-MoE),
+// separate or merged gate_up_exps, Softmax / Sigmoid / SoftmaxWeight routing, optional bias/renorm/scale.
+bool match_moe_ffn(const ggml_tensor* ffn_out,
+                   const ggml_tensor* expected_inp,
+                   MatchedMoeFfn& out) {
+    out = MatchedMoeFfn{};
+    if (!ffn_out || !expected_inp) return false;
+
+    // 1. Check optional Shared Expert ADD at output: ADD(moe_out, shexp_out)
+    const ggml_tensor* moe_node = unwrap_single_view(ffn_out);
+    if (moe_node && moe_node->op == GGML_OP_ADD && moe_node->src[0] && moe_node->src[1]) {
+        const ggml_tensor *su = nullptr, *sg = nullptr, *sd = nullptr, *sgi = nullptr;
+        uint32_t sffn = 0;
+        if (match_shared_expert_branch(moe_node->src[1], expected_inp, su, sg, sd, sgi, sffn)) {
+            out.has_shared_expert = true;
+            out.shexp_up_w = su;
+            out.shexp_gate_w = sg;
+            out.shexp_down_w = sd;
+            out.shexp_gate_inp_w = sgi;
+            out.ffn_shexp_size = sffn;
+            moe_node = unwrap_single_view(moe_node->src[0]);
+        } else if (match_shared_expert_branch(moe_node->src[0], expected_inp, su, sg, sd, sgi, sffn)) {
+            out.has_shared_expert = true;
+            out.shexp_up_w = su;
+            out.shexp_gate_w = sg;
+            out.shexp_down_w = sd;
+            out.shexp_gate_inp_w = sgi;
+            out.ffn_shexp_size = sffn;
+            moe_node = unwrap_single_view(moe_node->src[1]);
+        }
+    }
+
+    // 2. Collect expert aggregation ADD tree -> single 3D `experts` tensor [hidden, top_k, M]
+    const ggml_tensor* experts_3d = nullptr;
+    uint32_t view_cnt = 0;
+    if (!collect_moe_expert_views(moe_node, experts_3d, view_cnt) || !experts_3d || view_cnt == 0) {
+        return false;
+    }
+    if (static_cast<uint32_t>(experts_3d->ne[1]) != view_cnt) return false;
+    out.top_k = view_cnt;
+
+    // 3. Weighted multiply: experts_3d = MUL(down_out, weights)
+    if (experts_3d->op != GGML_OP_MUL || !experts_3d->src[0] || !experts_3d->src[1]) return false;
+    const ggml_tensor* down_node = nullptr;
+    const ggml_tensor* weights_node = nullptr;
+    if (experts_3d->src[0]->op == GGML_OP_MUL_MAT_ID) {
+        down_node = experts_3d->src[0];
+        weights_node = experts_3d->src[1];
+    } else if (experts_3d->src[1]->op == GGML_OP_MUL_MAT_ID) {
+        down_node = experts_3d->src[1];
+        weights_node = experts_3d->src[0];
+    } else {
+        return false;
+    }
+
+    // 4. Down projection: MUL_MAT_ID(down_exps_w, act, selected_experts)
+    if (!down_node->src[0] || !down_node->src[1] || !down_node->src[2]) return false;
+    const ggml_tensor* down_w = down_node->src[0];
+    const ggml_tensor* act = unwrap_single_view(down_node->src[1]);
+    const ggml_tensor* sel_ids = down_node->src[2];
+    if (!is_leaf_weight(down_w) || !is_quantized_mm_weight(down_w) || down_w->ne[2] < 2) return false;
+    out.down_exps_w = down_w;
+    out.n_experts = static_cast<uint32_t>(down_w->ne[2]);
+    if (out.top_k > out.n_experts) return false;
+
+    // 5. SwiGLU activation: GLU(gate, up, SWIGLU) or MUL(SILU(gate), up)
+    const ggml_tensor* gate_node = nullptr;
+    const ggml_tensor* up_node = nullptr;
+    if (act && act->op == GGML_OP_GLU && ggml_get_glu_op(act) == GGML_GLU_OP_SWIGLU &&
+        act->src[0] && act->src[1]) {
+        int32_t swapped = op_param_i32(act, 1);
+        gate_node = swapped ? act->src[1] : act->src[0];
+        up_node = swapped ? act->src[0] : act->src[1];
+    } else if (act && act->op == GGML_OP_MUL && act->src[0] && act->src[1]) {
+        if (act->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(act->src[0]) == GGML_UNARY_OP_SILU) {
+            gate_node = act->src[0]->src[0];
+            up_node = act->src[1];
+        } else if (act->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(act->src[1]) == GGML_UNARY_OP_SILU) {
+            gate_node = act->src[1]->src[0];
+            up_node = act->src[0];
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 6. Gate & Up projections (either separate MUL_MAT_ID or views of one merged gate_up MUL_MAT_ID)
+    const ggml_tensor* g_mm = unwrap_single_view(gate_node);
+    const ggml_tensor* u_mm = unwrap_single_view(up_node);
+    if (!g_mm || !u_mm || g_mm->op != GGML_OP_MUL_MAT_ID || u_mm->op != GGML_OP_MUL_MAT_ID) return false;
+    if (g_mm == u_mm) {
+        // Merged gate_up_exps [hidden, 2 * ffn_exp, n_experts]
+        const ggml_tensor* gu_w = g_mm->src[0];
+        if (!is_leaf_weight(gu_w) || !is_quantized_mm_weight(gu_w)) return false;
+        if (gu_w->ne[2] != down_w->ne[2] || (gu_w->ne[1] % 2) != 0 || gu_w->ne[1] / 2 != down_w->ne[0]) {
+            return false;
+        }
+        if (strip_views(g_mm->src[1], /*strip_cont=*/true) != unwrap_single_view(expected_inp)) return false;
+        if (g_mm->src[2] != sel_ids) return false;
+        out.gate_up_exps_w = gu_w;
+        out.ffn_exp_size = static_cast<uint32_t>(gu_w->ne[1] / 2);
+    } else {
+        const ggml_tensor* gw = g_mm->src[0];
+        const ggml_tensor* uw = u_mm->src[0];
+        if (!is_leaf_weight(gw) || !is_leaf_weight(uw) ||
+            !is_quantized_mm_weight(gw) || !is_quantized_mm_weight(uw)) {
+            return false;
+        }
+        if (gw->ne[2] != down_w->ne[2] || uw->ne[2] != down_w->ne[2]) return false;
+        if (gw->ne[1] != uw->ne[1] || gw->ne[1] != down_w->ne[0]) return false;
+        if (strip_views(g_mm->src[1], /*strip_cont=*/true) != unwrap_single_view(expected_inp)) return false;
+        if (strip_views(u_mm->src[1], /*strip_cont=*/true) != unwrap_single_view(expected_inp)) return false;
+        if (g_mm->src[2] != sel_ids || u_mm->src[2] != sel_ids) return false;
+        out.gate_exps_w = gw;
+        out.up_exps_w = uw;
+        out.ffn_exp_size = static_cast<uint32_t>(gw->ne[1]);
+    }
+
+    // 7. Trace routing weights backwards: [SCALE] -> [DIV(w, CLAMP/SCALE(SUM_ROWS(w)))] -> [SOFT_MAX] -> GET_ROWS(probs, sel_ids)
+    const ggml_tensor* wcur = unwrap_single_view(weights_node);
+    if (!wcur) return false;
+
+    if (wcur->op == GGML_OP_SCALE && wcur->src[0]) {
+        out.weights_scale = op_param_f32(wcur, 0);
+        wcur = unwrap_single_view(wcur->src[0]);
+    }
+    if (wcur && wcur->op == GGML_OP_DIV && wcur->src[0] && wcur->src[1]) {
+        const ggml_tensor* num = unwrap_single_view(wcur->src[0]);
+        const ggml_tensor* den = unwrap_single_view(wcur->src[1]);
+        const ggml_tensor* sum_node = nullptr;
+        if (den && den->op == GGML_OP_CLAMP && den->src[0]) {
+            out.clamp_min = op_param_f32(den, 0);
+            sum_node = unwrap_single_view(den->src[0]);
+        } else if (den && den->op == GGML_OP_SCALE && den->src[0]) {
+            out.norm_eps = op_param_f32(den, 1);
+            sum_node = unwrap_single_view(den->src[0]);
+        }
+        if (!sum_node || sum_node->op != GGML_OP_SUM_ROWS || unwrap_single_view(sum_node->src[0]) != num) {
+            return false;
+        }
+        out.normalize_weights = true;
+        wcur = num;
+    }
+
+    bool post_topk_softmax = false;
+    if (wcur && wcur->op == GGML_OP_SOFT_MAX && wcur->src[0]) {
+        post_topk_softmax = true;
+        wcur = unwrap_single_view(wcur->src[0]);
+    }
+
+    if (!wcur || wcur->op != GGML_OP_GET_ROWS || !wcur->src[0] || !wcur->src[1]) return false;
+    if (wcur->src[1] != sel_ids) return false;
+
+    const ggml_tensor* probs_node = unwrap_single_view(wcur->src[0]);
+    if (!probs_node) return false;
+
+    // 8. Verify sel_ids comes from ARGSORT(DESC) or TOP_K on selection_probs
+    const ggml_tensor* sel_op = unwrap_single_view(sel_ids);
+    const ggml_tensor* sel_probs = nullptr;
+    if (sel_op && sel_op->op == GGML_OP_ARGSORT && sel_op->src[0] &&
+        op_param_i32(sel_op, 0) == static_cast<int32_t>(GGML_SORT_ORDER_DESC)) {
+        sel_probs = unwrap_single_view(sel_op->src[0]);
+    } else if (sel_op && sel_op->op == GGML_OP_TOP_K && sel_op->src[0]) {
+        sel_probs = unwrap_single_view(sel_op->src[0]);
+    } else {
+        return false;
+    }
+
+    // Optional exp_probs_b: selection_probs = ADD(probs_node, exp_probs_b)
+    if (sel_probs != probs_node) {
+        if (sel_probs && sel_probs->op == GGML_OP_ADD && sel_probs->src[0] && sel_probs->src[1]) {
+            if (unwrap_single_view(sel_probs->src[0]) == probs_node && is_leaf_weight(sel_probs->src[1])) {
+                out.exp_probs_b = sel_probs->src[1];
+            } else if (unwrap_single_view(sel_probs->src[1]) == probs_node && is_leaf_weight(sel_probs->src[0])) {
+                out.exp_probs_b = sel_probs->src[0];
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+
+    // 9. Gating function: SOFT_MAX / SIGMOID / raw logits (for SoftmaxWeight)
+    const ggml_tensor* logits_node = nullptr;
+    if (post_topk_softmax) {
+        out.gating_func = MoeGatingFunc::SoftmaxWeight;
+        logits_node = probs_node;
+    } else if (probs_node->op == GGML_OP_SOFT_MAX && probs_node->src[0]) {
+        out.gating_func = MoeGatingFunc::Softmax;
+        logits_node = unwrap_single_view(probs_node->src[0]);
+    } else if (probs_node->op == GGML_OP_UNARY &&
+               ggml_get_unary_op(probs_node) == GGML_UNARY_OP_SIGMOID &&
+               probs_node->src[0]) {
+        out.gating_func = MoeGatingFunc::Sigmoid;
+        logits_node = unwrap_single_view(probs_node->src[0]);
+    } else {
+        return false;
+    }
+
+    // 10. Router linear: MUL_MAT(gate_inp_w, expected_inp)
+    const ggml_tensor *wg_inp = nullptr, *bg_inp = nullptr, *xg_inp = nullptr;
+    if (!match_linear(logits_node, wg_inp, bg_inp, xg_inp)) return false;
+    if (bg_inp != nullptr) return false;
+    if (unwrap_single_view(xg_inp) != unwrap_single_view(expected_inp)) return false;
+    if (static_cast<uint32_t>(wg_inp->ne[1]) != out.n_experts) return false;
+    out.gate_inp_w = wg_inp;
+
+    return true;
+}
+
 // Match Full Attention branch ending at `attn_out` (before Residual Add 1)
 bool match_full_attention_branch(const ggml_tensor* attn_out,
                                  const ggml_tensor* norm_inp,
@@ -411,6 +697,19 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         k_pre_rope = k_norm_in;
     }
     if ((layer.q_norm_w != nullptr) != (layer.k_norm_w != nullptr)) return false;
+    if (layer.q_norm_w != nullptr) {
+        const uint32_t qn_dim = static_cast<uint32_t>(layer.q_norm_w->ne[0]);
+        const uint32_t kn_dim = static_cast<uint32_t>(layer.k_norm_w->ne[0]);
+        if (qn_dim == layer.head_dim && kn_dim == layer.head_dim) {
+            layer.has_full_qk_norm = false;
+        } else if (qn_dim == layer.n_heads * layer.head_dim &&
+                   kn_dim == layer.n_kv_heads * layer.head_dim &&
+                   !layer.attn_output_gate) {
+            layer.has_full_qk_norm = true;
+        } else {
+            return false;
+        }
+    }
 
     const ggml_tensor* k_proj_node = strip_views(k_pre_rope, /*strip_cont=*/true);
     const ggml_tensor* v_proj_node = strip_views(set_v->src[0], /*strip_cont=*/true);
@@ -556,7 +855,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     if (b_node->op != GGML_OP_UNARY || ggml_get_unary_op(b_node) != GGML_UNARY_OP_SIGMOID) return false;
     const ggml_tensor *wb = nullptr, *bb = nullptr, *xb = nullptr;
     if (!match_linear(strip_views(b_node->src[0], /*strip_cont=*/true), wb, bb, xb)) return false;
-    if (bb != nullptr || !is_quantized_mm_weight(wb)) return false;
+    if (bb != nullptr || !is_supported_mm_weight_type(wb->type)) return false;
     if (unwrap_single_view(xb) != unwrap_single_view(norm_inp)) return false;
     layer.gdn_wbeta = wb;
 
@@ -594,7 +893,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor *wa = nullptr, *ba = nullptr, *xa = nullptr;
     if (!match_linear(strip_views(alpha_lin, /*strip_cont=*/true), wa, ba, xa)) return false;
-    if (ba != nullptr || !is_quantized_mm_weight(wa)) return false;
+    if (ba != nullptr || !is_supported_mm_weight_type(wa->type)) return false;
     if (unwrap_single_view(xa) != unwrap_single_view(norm_inp)) return false;
     layer.gdn_walpha = wa;
 
@@ -1251,37 +1550,52 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         float ffn_norm_eps = 1e-6f;
         const ggml_tensor *w_up = nullptr, *w_gate = nullptr, *w_down = nullptr;
         uint32_t ffn_size = 0;
+        bool is_moe_layer = false;
+        MatchedMoeFfn moe_ffn;
 
         auto try_ffn_side = [&](const ggml_tensor* cand_ffn, const ggml_tensor* cand_res) -> bool {
-            // cand_ffn must be SwiGLU FFN whose input is ffn_norm(cand_res)
-            // Trace down -> act -> gate/up -> ffn_norm_node -> cand_res
-            const ggml_tensor *wd = nullptr, *bd = nullptr, *din = nullptr;
-            if (!match_linear(cand_ffn, wd, bd, din)) return false;
-            const ggml_tensor* act = unwrap_single_view(din);
-            if (!act) return false;
-            const ggml_tensor* probe_proj = nullptr;
-            if (act->op == GGML_OP_GLU && act->src[0]) {
-                probe_proj = act->src[0];
-            } else if (act->op == GGML_OP_MUL && act->src[1]) {
-                probe_proj = (act->src[0]->op == GGML_OP_UNARY) ? act->src[1] : act->src[0];
-            } else {
-                return false;
-            }
-            const ggml_tensor *wp = nullptr, *bp = nullptr, *xp = nullptr;
-            if (!match_linear(unwrap_single_view(probe_proj), wp, bp, xp)) return false;
-            const ggml_tensor* rn_x = nullptr;
+            // Find Post-Attention RMSNorm consuming `cand_res` before `cur`
+            auto it_cur = node_idx.find(cur);
+            if (it_cur == node_idx.end()) return false;
+            const ggml_tensor* rn_node = nullptr;
             const ggml_tensor* rn_w = nullptr;
             float rn_eps = 1e-6f;
-            if (!match_rmsnorm_mul(unwrap_single_view(xp), rn_x, rn_w, rn_eps)) return false;
-            if (unwrap_single_view(rn_x) != unwrap_single_view(cand_res)) return false;
-            if (!match_swiglu_ffn(cand_ffn, xp, w_up, w_gate, w_down, ffn_size)) return false;
+            for (int k = it_cur->second - 1; k >= 0; --k) {
+                const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                const ggml_tensor* rx = nullptr;
+                const ggml_tensor* rw = nullptr;
+                float reps = 1e-6f;
+                if (match_rmsnorm_mul(nk, rx, rw, reps) &&
+                    unwrap_single_view(rx) == unwrap_single_view(cand_res)) {
+                    rn_node = nk;
+                    rn_w = rw;
+                    rn_eps = reps;
+                    break;
+                }
+            }
+            if (!rn_node) return false;
 
-            ffn_out = cand_ffn;
-            ffn_inp = cand_res;
-            ffn_norm_node = xp;
-            ffn_norm_w = rn_w;
-            ffn_norm_eps = rn_eps;
-            return true;
+            // 1. Try standard Dense SwiGLU FFN
+            if (match_swiglu_ffn(cand_ffn, rn_node, w_up, w_gate, w_down, ffn_size)) {
+                is_moe_layer = false;
+                ffn_out = cand_ffn;
+                ffn_inp = cand_res;
+                ffn_norm_node = rn_node;
+                ffn_norm_w = rn_w;
+                ffn_norm_eps = rn_eps;
+                return true;
+            }
+            // 2. Try Sparse MoE FFN (+ optional Shared Expert)
+            if (match_moe_ffn(cand_ffn, rn_node, moe_ffn)) {
+                is_moe_layer = true;
+                ffn_out = cand_ffn;
+                ffn_inp = cand_res;
+                ffn_norm_node = rn_node;
+                ffn_norm_w = rn_w;
+                ffn_norm_eps = rn_eps;
+                return true;
+            }
+            return false;
         };
 
         if (!try_ffn_side(cur->src[0], cur->src[1]) && !try_ffn_side(cur->src[1], cur->src[0])) {
@@ -1299,10 +1613,16 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         layer.layer_out = cur;
         layer.ffn_norm_w = ffn_norm_w;
         layer.ffn_norm_eps = ffn_norm_eps;
-        layer.w_up = w_up;
-        layer.w_gate = w_gate;
-        layer.w_down = w_down;
-        layer.ffn_size = ffn_size;
+        layer.is_moe = is_moe_layer;
+        if (is_moe_layer) {
+            layer.moe = moe_ffn;
+            layer.ffn_size = moe_ffn.ffn_exp_size;
+        } else {
+            layer.w_up = w_up;
+            layer.w_gate = w_gate;
+            layer.w_down = w_down;
+            layer.ffn_size = ffn_size;
+        }
 
         const ggml_tensor* prev_layer_out = nullptr;
         bool matched_attn = false;
@@ -1400,6 +1720,10 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     for (const auto& l : out.layers) {
         if ((l.ffn_size % 64u) != 0) return false;
         if (static_cast<uint32_t>(l.attn_norm_w->ne[0]) != out.hidden_size) return false;
+        if (l.is_moe) {
+            out.has_moe = true;
+            if (l.moe.has_shared_expert && (l.moe.ffn_shexp_size % 64u) != 0) return false;
+        }
     }
 
     // Compute structural hash (topology + weight pointers + dimensions) for O(1) Plan Cache lookup.
@@ -1408,13 +1732,21 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     uint64_t h = 0x517cc1b727220a95ULL;
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
+    hash_combine(h, out.has_moe ? 1ULL : 0ULL);
     hash_combine(h, out.has_output_norm ? reinterpret_cast<uintptr_t>(out.output_norm_w->data) : 0ULL);
     hash_combine(h, out.has_lm_head ? reinterpret_cast<uintptr_t>(out.lm_head_w->data) : 0ULL);
     hash_combine(h, (out.has_lm_head && out.lm_head_b) ? reinterpret_cast<uintptr_t>(out.lm_head_b->data) : 0ULL);
     for (const auto& l : out.layers) {
-        hash_combine(h, l.is_gdn ? 1ULL : 0ULL);
+        hash_combine(h, (l.is_gdn ? 1ULL : 0ULL) | (l.is_moe ? 2ULL : 0ULL) | (l.has_full_qk_norm ? 4ULL : 0ULL));
         hash_combine(h, reinterpret_cast<uintptr_t>(l.attn_norm_w->data));
-        hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
+        if (l.is_moe) {
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.down_exps_w->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.gate_inp_w->data));
+            hash_combine(h, static_cast<uint64_t>(l.moe.n_experts));
+            hash_combine(h, static_cast<uint64_t>(l.moe.top_k));
+        } else {
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
+        }
         if (l.is_gdn) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.gdn_wqkv->data));
             hash_combine(h, reinterpret_cast<uintptr_t>(l.gdn_ssm_states_all->data));

@@ -185,4 +185,11 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 MultiCoreCmdBuffer jit_dq2_matmul_4core(const Dq2MatMulConfig& cfg,
                                         Dq2MatMulTilingInfo* out_tiling = nullptr);
 
+// Low-level LMEM online bit-unpack + dq2 dequant for W4/W5/W6/W8 into BF16 dq_lmem [1, tn, 1, tk].
+// Shared by jit_matmul and jit_moe (for W5/W6, dq_lmem temporarily aliases unpack scratch).
+void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
+                                   uint32_t group_size, uint32_t weight_bits, bool weight_signed,
+                                   uint32_t w_lo_lmem, uint32_t w_hi_lmem,
+                                   uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem);
+
 } // namespace cv84x6

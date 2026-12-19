@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cv84x6/jit_moe.hpp"
 #include "ggml.h"
 
 #include <cstdint>
@@ -30,8 +31,36 @@ struct RopeOpSpec {
     const ggml_tensor* freq_factors = nullptr; // Optional F32 rope_freqs (e.g. Llama 3.1/3.2)
 };
 
+struct MatchedMoeFfn {
+    const ggml_tensor* gate_inp_w = nullptr;      // [hidden, n_experts] router weight
+    const ggml_tensor* exp_probs_b = nullptr;     // Optional [n_experts] F32 selection bias
+    const ggml_tensor* gate_exps_w = nullptr;     // [hidden, ffn_exp, n_experts] (when separate)
+    const ggml_tensor* up_exps_w = nullptr;       // [hidden, ffn_exp, n_experts] (when separate)
+    const ggml_tensor* gate_up_exps_w = nullptr;  // [hidden, 2*ffn_exp, n_experts] (when merged)
+    const ggml_tensor* down_exps_w = nullptr;     // [ffn_exp, hidden, n_experts]
+
+    uint32_t n_experts = 0;
+    uint32_t top_k = 0;
+    uint32_t ffn_exp_size = 0;
+    MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
+    bool normalize_weights = false;
+    float norm_eps = 0.0f;
+    float clamp_min = 6.103515625e-5f;
+    float weights_scale = 1.0f;
+
+    // Optional Shared Expert (gated or ungated SwiGLU FFN)
+    bool has_shared_expert = false;
+    const ggml_tensor* shexp_gate_w = nullptr;
+    const ggml_tensor* shexp_up_w = nullptr;
+    const ggml_tensor* shexp_down_w = nullptr;
+    const ggml_tensor* shexp_gate_inp_w = nullptr; // Optional [hidden] F32 scalar gate
+    uint32_t ffn_shexp_size = 0;
+};
+
 struct MatchedLlmLayer {
     bool is_gdn = false;
+    bool is_moe = false;
+    bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
 
     // Pre-attention RMSNorm
     const ggml_tensor* attn_norm_w = nullptr;
@@ -95,11 +124,14 @@ struct MatchedLlmLayer {
     const ggml_tensor* ffn_norm_w = nullptr;
     float ffn_norm_eps = 1e-6f;
 
-    // SwiGLU FFN
+    // SwiGLU FFN (when !is_moe)
     const ggml_tensor* w_up = nullptr;
     const ggml_tensor* w_gate = nullptr;
     const ggml_tensor* w_down = nullptr;
     uint32_t ffn_size = 0;
+
+    // Sparse MoE FFN (when is_moe)
+    MatchedMoeFfn moe;
 
     // Output tensor of this layer (after Residual Add 2)
     const ggml_tensor* layer_out = nullptr;
@@ -141,6 +173,7 @@ struct MatchedLlmGraph {
 
     const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
     bool crop_before_last_ffn = false;          // True when llama/qwen2/qwen3 crops before last residual+FFN
+    bool has_moe = false;                       // True when any layer is Sparse MoE
     uint32_t hidden_size = 0;
     uint32_t M = 0;                             // Number of input tokens in this cgraph
     uint32_t n_outputs = 0;                     // Number of output tokens produced by output head

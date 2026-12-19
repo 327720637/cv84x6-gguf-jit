@@ -2414,4 +2414,12 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     return lmem.total_bytes;
 }
 
+void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
+                                   uint32_t group_size, uint32_t weight_bits, bool weight_signed,
+                                   uint32_t w_lo_lmem, uint32_t w_hi_lmem,
+                                   uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem) {
+    emit_dequant_weight_tile(st, tn, tk, group_size, weight_bits, weight_signed,
+                             w_lo_lmem, w_hi_lmem, u8_q_lmem, q_lmem, dq_lmem);
+}
+
 } // namespace cv84x6

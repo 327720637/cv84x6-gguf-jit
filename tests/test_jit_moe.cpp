@@ -1,0 +1,459 @@
+#include "cv84x6/jit_moe.hpp"
+#include "test_framework.hpp"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <set>
+#include <vector>
+
+using namespace cv84x6;
+
+TEST_CASE(moe_route_tokens_softmax_sigmoid_bias_renorm_buckets) {
+    // 1. Softmax + renorm (Qwen3 / Qwen3.6 style)
+    {
+        MoeRoutingParams p;
+        p.n_experts = 8;
+        p.top_k = 2;
+        p.gating_func = MoeGatingFunc::Softmax;
+        p.normalize_weights = true;
+        p.weights_scale = 1.0f;
+
+        const float logits[16] = {
+            0.1f, 3.0f, -1.0f, 2.0f, 0.0f, 0.5f, -2.0f, 1.0f, // tok 0: top2 = 1, 3
+            -3.0f, -2.0f, 4.0f, 1.0f, 5.0f, 0.0f, -1.0f, 2.0f // tok 1: top2 = 4, 2
+        };
+        auto r = moe_route_tokens(logits, 2, p, false, nullptr, 64);
+        ASSERT_EQ(r.M, 2u);
+        ASSERT_EQ(r.top_k, 2u);
+        ASSERT_EQ(r.expert_ids[0], 1u);
+        ASSERT_EQ(r.expert_ids[1], 3u);
+        ASSERT_EQ(r.expert_ids[2], 4u);
+        ASSERT_EQ(r.expert_ids[3], 2u);
+        ASSERT_TRUE(std::fabs((r.expert_weights[0] + r.expert_weights[1]) - 1.0f) < 1e-5f);
+        ASSERT_TRUE(std::fabs((r.expert_weights[2] + r.expert_weights[3]) - 1.0f) < 1e-5f);
+        ASSERT_TRUE(r.expert_weights[0] > r.expert_weights[1]);
+        ASSERT_TRUE(r.expert_weights[2] > r.expert_weights[3]);
+        ASSERT_EQ(r.buckets.size(), 4u);
+        // Verify gather/scatter round-trip consistency
+        for (uint32_t m = 0; m < 2; ++m) {
+            for (uint32_t k = 0; k < 2; ++k) {
+                uint32_t pos = r.scatter_pos[m * 2 + k];
+                ASSERT_EQ(r.gather_tok[pos], m);
+            }
+        }
+    }
+
+    // 2. Softmax with norm_w = false (OLMoE style)
+    {
+        MoeRoutingParams p;
+        p.n_experts = 4;
+        p.top_k = 2;
+        p.gating_func = MoeGatingFunc::Softmax;
+        p.normalize_weights = false;
+        const float logits[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+        auto r = moe_route_tokens(logits, 1, p, false, nullptr, 64);
+        ASSERT_TRUE(std::fabs(r.expert_weights[0] - 0.25f) < 1e-6f);
+        ASSERT_TRUE(std::fabs(r.expert_weights[1] - 0.25f) < 1e-6f);
+    }
+
+    // 3. Sigmoid + exp_probs_b + weights_scale (DeepSeek-V3 style)
+    {
+        MoeRoutingParams p;
+        p.n_experts = 4;
+        p.top_k = 2;
+        p.gating_func = MoeGatingFunc::Sigmoid;
+        p.normalize_weights = true;
+        p.norm_eps = 1e-20f;
+        p.weights_scale = 2.5f;
+
+        const float logits[4] = {2.0f, 0.0f, 1.0f, -1.0f};
+        // Bias pushes expert 3 above expert 2 for selection, while weights still use unbiased sigmoid(logits)!
+        const float bias[4] = {0.0f, 0.0f, 0.0f, 5.0f};
+        auto r = moe_route_tokens(logits, 1, p, false, bias, 64);
+        ASSERT_EQ(r.expert_ids[0], 3u);
+        ASSERT_EQ(r.expert_ids[1], 0u);
+        const float p3 = 1.0f / (1.0f + std::exp(1.0f));
+        const float p0 = 1.0f / (1.0f + std::exp(-2.0f));
+        const float exp_w0 = (p3 / (p3 + p0)) * 2.5f;
+        const float exp_w1 = (p0 / (p3 + p0)) * 2.5f;
+        ASSERT_TRUE(std::fabs(r.expert_weights[0] - exp_w0) < 1e-5f);
+        ASSERT_TRUE(std::fabs(r.expert_weights[1] - exp_w1) < 1e-5f);
+    }
+
+    // 4. SoftmaxWeight (top-k on raw logits, then softmax over selected top-k)
+    {
+        MoeRoutingParams p;
+        p.n_experts = 4;
+        p.top_k = 2;
+        p.gating_func = MoeGatingFunc::SoftmaxWeight;
+        p.normalize_weights = false;
+        const float logits[4] = {1.0f, 3.0f, 2.0f, -10.0f};
+        auto r = moe_route_tokens(logits, 1, p, false, nullptr, 64);
+        ASSERT_EQ(r.expert_ids[0], 1u);
+        ASSERT_EQ(r.expert_ids[1], 2u);
+        const float e0 = 1.0f;
+        const float e1 = std::exp(-1.0f);
+        ASSERT_TRUE(std::fabs(r.expert_weights[0] - e0 / (e0 + e1)) < 1e-5f);
+        ASSERT_TRUE(std::fabs(r.expert_weights[1] - e1 / (e0 + e1)) < 1e-5f);
+    }
+
+    // 5. Bucket splitting when > max_bucket_tm tokens hit same expert
+    {
+        MoeRoutingParams p;
+        p.n_experts = 4;
+        p.top_k = 1;
+        p.gating_func = MoeGatingFunc::Softmax;
+        p.normalize_weights = true;
+        std::vector<float> logits(100 * 4, 0.0f);
+        for (uint32_t m = 0; m < 100; ++m) {
+            logits[m * 4 + 2] = 5.0f; // All 100 tokens choose expert 2
+        }
+        auto r = moe_route_tokens(logits.data(), 100, p, false, nullptr, 32);
+        ASSERT_EQ(r.buckets.size(), 4u); // 32 + 32 + 32 + 4 = 100
+        ASSERT_EQ(r.buckets[0].count, 32u);
+        ASSERT_EQ(r.buckets[1].count, 32u);
+        ASSERT_EQ(r.buckets[2].count, 32u);
+        ASSERT_EQ(r.buckets[3].count, 4u);
+        for (const auto& b : r.buckets) {
+            ASSERT_EQ(b.expert_id, 2u);
+        }
+    }
+}
+
+TEST_CASE(emit_moe_router_and_shared_gate_4core) {
+    // 1. BF16 Router + FP32 Softmax (Qwen3.6 E=256, M=1 & M=16)
+    for (uint32_t M : {1u, 16u}) {
+        MultiCoreCmdBuffer cmd;
+        MoeRouterConfig cfg;
+        cfg.M = M;
+        cfg.hidden_size = 2048;
+        cfg.n_experts = 256;
+        cfg.weight_is_quantized = false;
+        cfg.apply_gating_on_npu = true;
+        cfg.gating_func = MoeGatingFunc::Softmax;
+        uint32_t peak = emit_moe_router_4core(cmd, cfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+        }
+    }
+
+    // 2. Quantized W8 Router + FP32 Sigmoid (E=64, M=4)
+    {
+        MultiCoreCmdBuffer cmd;
+        MoeRouterConfig cfg;
+        cfg.M = 4;
+        cfg.hidden_size = 2048;
+        cfg.n_experts = 64;
+        cfg.weight_is_quantized = true;
+        cfg.weight_bits = 8;
+        cfg.group_size = 32;
+        cfg.apply_gating_on_npu = true;
+        cfg.gating_func = MoeGatingFunc::Sigmoid;
+        uint32_t peak = emit_moe_router_4core(cmd, cfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+        }
+    }
+
+    // 3. Shared Expert Scalar Gate (M=1 & M=32)
+    for (uint32_t M : {1u, 32u}) {
+        MultiCoreCmdBuffer cmd;
+        MoeSharedGateConfig cfg;
+        cfg.M = M;
+        cfg.hidden_size = 2048;
+        uint32_t peak = emit_moe_shared_gate_4core(cmd, cfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+        }
+    }
+}
+
+TEST_CASE(emit_moe_ffn_decode_4core_sparse_active_only) {
+    // 1. Qwen3.6-35B-A3B config: H=2048, ffn_exp=512, top_k=8, W4/W4/W5 + gated shared expert W8/W8/W8
+    {
+        MultiCoreCmdBuffer cmd;
+        MoeFfnDecodeConfig cfg;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 512;
+        cfg.group_size = 32;
+        cfg.gate_bits = 4;
+        cfg.up_bits = 4;
+        cfg.down_bits = 5;
+        cfg.has_shared_expert = true;
+        cfg.has_shared_gate = true;
+        cfg.ffn_shexp_size = 512;
+        cfg.shexp_gate_bits = 8;
+        cfg.shexp_up_bits = 8;
+        cfg.shexp_down_bits = 8;
+
+        const uint8_t gu_tags[8] = {16, 17, 18, 19, 20, 21, 22, 23};
+        const uint8_t dn_tags[8] = {24, 25, 26, 27, 28, 29, 5, 6};
+        cfg.slots.resize(8);
+        for (size_t k = 0; k < 8; ++k) {
+            cfg.slots[k].tag_gate_w = gu_tags[k];
+            cfg.slots[k].tag_gate_q = gu_tags[k];
+            cfg.slots[k].tag_up_w = gu_tags[k];
+            cfg.slots[k].tag_up_q = gu_tags[k];
+            cfg.slots[k].tag_down_w = dn_tags[k];
+            cfg.slots[k].tag_down_q = dn_tags[k];
+            cfg.slots[k].offset_up_w = 1024 * 512;
+            cfg.slots[k].offset_down_q = 1024 * 640;
+        }
+        auto scr = plan_moe_scratch_layout(1, cfg.hidden_size, cfg.ffn_exp_size, 8, cfg.ffn_shexp_size);
+        cfg.offset_moe_swiglu = scr.packed_swiglu;
+        cfg.offset_shexp_swiglu = scr.shexp_swiglu;
+
+        uint32_t peak = emit_moe_ffn_decode_4core(cmd, cfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 50);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 50);
+        }
+    }
+
+    // 2. OLMoE-1B-7B config: H=2048, ffn_exp=1024, top_k=8, W4/W4/W6, NO shared expert
+    {
+        MultiCoreCmdBuffer cmd;
+        MoeFfnDecodeConfig cfg;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 1024;
+        cfg.group_size = 32;
+        cfg.gate_bits = 4;
+        cfg.up_bits = 4;
+        cfg.down_bits = 6;
+        cfg.has_shared_expert = false;
+        cfg.has_shared_gate = false;
+        cfg.slots.resize(8);
+        for (size_t k = 0; k < 8; ++k) {
+            cfg.slots[k].tag_gate_w = static_cast<uint8_t>(16 + k);
+            cfg.slots[k].tag_gate_q = static_cast<uint8_t>(16 + k);
+            cfg.slots[k].tag_up_w = static_cast<uint8_t>(16 + k);
+            cfg.slots[k].tag_up_q = static_cast<uint8_t>(16 + k);
+            cfg.slots[k].tag_down_w = static_cast<uint8_t>(k < 6 ? 24 + k : 14 + (k - 6));
+            cfg.slots[k].tag_down_q = cfg.slots[k].tag_down_w;
+        }
+        uint32_t peak = emit_moe_ffn_decode_4core(cmd, cfg);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 50);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 50);
+        }
+    }
+}
+
+TEST_CASE(emit_moe_ffn_prefill_4core_bucketed_sparse) {
+    // 1. Qwen3.6-35B-A3B Prefill (M=32, E=256, top_k=8, W4/W4/W5 + gated shared expert)
+    {
+        MoeRoutingParams rp;
+        rp.n_experts = 256;
+        rp.top_k = 8;
+        rp.gating_func = MoeGatingFunc::Softmax;
+        rp.normalize_weights = true;
+
+        std::vector<float> logits(32 * 256, -1.0f);
+        for (uint32_t m = 0; m < 32; ++m) {
+            for (uint32_t k = 0; k < 8; ++k) {
+                uint32_t e = (m * 3 + k * 7) % 32; // Active subset of 32 out of 256 experts
+                logits[m * 256 + e] = 5.0f - static_cast<float>(k) * 0.2f;
+            }
+        }
+        auto route = moe_route_tokens(logits.data(), 32, rp, false, nullptr, 64);
+        ASSERT_TRUE(route.buckets.size() <= 32u); // Strictly skips inactive experts!
+
+        MultiCoreCmdBuffer cmd;
+        MoeFfnPrefillConfig cfg;
+        cfg.M = 32;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 512;
+        cfg.gate_bits = 4;
+        cfg.up_bits = 4;
+        cfg.down_bits = 5;
+        cfg.stride_gate = 1024 * 600;
+        cfg.stride_up = 1024 * 600;
+        cfg.stride_down = 1024 * 700;
+        cfg.has_shared_expert = true;
+        cfg.has_shared_gate = true;
+        cfg.ffn_shexp_size = 512;
+        cfg.shexp_gate_bits = 8;
+        cfg.shexp_up_bits = 8;
+        cfg.shexp_down_bits = 8;
+
+        auto scr = plan_moe_scratch_layout(cfg.M, cfg.hidden_size, cfg.ffn_exp_size, 8, cfg.ffn_shexp_size);
+        ASSERT_TRUE(scr.total_bytes > 0);
+        ASSERT_TRUE(scr.packed_in >= scr.packed_swiglu + static_cast<uint64_t>(cfg.M) * 8u * cfg.ffn_exp_size * 2ULL);
+        ASSERT_TRUE(scr.packed_out >= scr.packed_in + static_cast<uint64_t>(cfg.M) * 8u * cfg.hidden_size * 2ULL);
+        ASSERT_TRUE(scr.shexp_gate_f >= scr.shexp_out + static_cast<uint64_t>(cfg.M) * cfg.hidden_size * 2ULL);
+        cfg.offset_packed_in = scr.packed_in;
+        cfg.offset_packed_swiglu = scr.packed_swiglu;
+        cfg.offset_packed_out = scr.packed_out;
+        cfg.offset_shexp_swiglu = scr.shexp_swiglu;
+        cfg.offset_shexp_out = scr.shexp_out;
+        cfg.offset_shexp_gate_f = scr.shexp_gate_f;
+
+        uint32_t peak = emit_moe_ffn_prefill_4core(cmd, cfg, route);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 100);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 100);
+        }
+    }
+
+    // 2. OLMoE-1B-7B Prefill (M=16, E=64, top_k=8, W4/W4/W6, no shared expert)
+    {
+        MoeRoutingParams rp;
+        rp.n_experts = 64;
+        rp.top_k = 8;
+        rp.gating_func = MoeGatingFunc::Softmax;
+        rp.normalize_weights = false;
+
+        std::vector<float> logits(16 * 64, 0.0f);
+        for (uint32_t m = 0; m < 16; ++m) {
+            for (uint32_t k = 0; k < 8; ++k) {
+                logits[m * 64 + ((m + k) % 16)] = 2.0f;
+            }
+        }
+        auto route = moe_route_tokens(logits.data(), 16, rp, false, nullptr, 64);
+
+        MultiCoreCmdBuffer cmd;
+        MoeFfnPrefillConfig cfg;
+        cfg.M = 16;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 1024;
+        cfg.gate_bits = 4;
+        cfg.up_bits = 4;
+        cfg.down_bits = 6;
+        cfg.stride_gate = 1024 * 1200;
+        cfg.stride_up = 1024 * 1200;
+        cfg.stride_down = 1024 * 1600;
+        cfg.has_shared_expert = false;
+        cfg.has_shared_gate = false;
+
+        uint32_t peak = emit_moe_ffn_prefill_4core(cmd, cfg, route);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 50);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 50);
+        }
+    }
+}
+
+TEST_CASE(template_append_bit_exact_equivalence) {
+    // Verify CoreCmdStream::append_template matches direct emit byte-for-byte
+    // when starting from non-zero (bdc_id, gdma_id)!
+    const uint32_t M = 8, K = 256, N = 256;
+    constexpr uint64_t kShift = 34;
+    auto sbase = [](uint8_t k) { return static_cast<uint64_t>(k + 1u) << kShift; };
+
+    MultiCoreCmdBuffer tpl_buf;
+    for (uint32_t c = 0; c < kCoreNum; ++c) tpl_buf.core(c).set_record_cmd_offsets(true);
+    Dq2MatMulConfig tpl_cfg;
+    tpl_cfg.M = M;
+    tpl_cfg.K = K;
+    tpl_cfg.N = N;
+    tpl_cfg.group_size = 32;
+    tpl_cfg.weight_bits = 4;
+    tpl_cfg.tag_input = 4;
+    tpl_cfg.offset_input = sbase(0);
+    tpl_cfg.tag_output = 4;
+    tpl_cfg.offset_output = sbase(1);
+    tpl_cfg.tag_weight = 9;
+    tpl_cfg.tag_scale_zp = 9;
+    tpl_cfg.offset_weight = sbase(2);
+    tpl_cfg.offset_scale_zp = sbase(3);
+    tpl_cfg.allow_k_outer_resident_y = true;
+    tpl_cfg.emit_barriers = false;
+    emit_dq2_matmul_4core(tpl_buf, tpl_cfg);
+
+    // Extract per-core templates
+    std::array<CoreCmdTemplate, kCoreNum> tpls;
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        const auto& st = tpl_buf.core(c);
+        auto& out = tpls[c];
+        out.bdc_bytes = st.bdc_bytes();
+        out.gdma_bytes = st.gdma_bytes();
+        out.bdc_count = st.bdc_cmd_count();
+        out.gdma_count = st.gdma_cmd_count();
+        for (uint32_t off : st.bdc_cmd_offsets()) {
+            uint64_t w = 0;
+            std::memcpy(&w, out.bdc_bytes.data() + off, sizeof(w));
+            if (((w >> 17) & kCmdIdDepEnable) != 0) out.bdc_dep_offs.push_back(off);
+        }
+        const auto& g_offs = st.gdma_cmd_offsets();
+        for (size_t i = 0; i < g_offs.size(); ++i) {
+            uint32_t off = g_offs[i];
+            size_t sz = (i + 1 < g_offs.size()) ? (g_offs[i + 1] - off) : (out.gdma_bytes.size() - off);
+            uint32_t wd = 0;
+            std::memcpy(&wd, out.gdma_bytes.data() + off + 8u, sizeof(wd));
+            if ((wd & kCmdIdDepEnable) != 0) out.gdma_dep_offs.push_back(off);
+            if (sz == DmaTensorDesc::kSize) {
+                for (int side = 0; side < 2; ++side) {
+                    bool is_dst = (side == 1);
+                    uint64_t w = 0;
+                    std::memcpy(&w, out.gdma_bytes.data() + off + (is_dst ? 72u : 64u), sizeof(w));
+                    uint64_t a = w & kAddrMask45;
+                    if (extract_tag(a) != kTagLocalMem) {
+                        uint64_t ro = extract_offset(a);
+                        uint8_t k = static_cast<uint8_t>((ro >> kShift) - 1u);
+                        out.relocs.push_back(CoreCmdReloc{off, k, is_dst, ro - sbase(k)});
+                    }
+                }
+            }
+        }
+    }
+
+    // Build two streams starting from identical non-zero barrier state:
+    // direct emission vs append_template with distinct target offsets/tags!
+    MultiCoreCmdBuffer ref_cmd, fast_cmd;
+    ref_cmd.emit_all_cores_barrier(0x18);
+    fast_cmd.emit_all_cores_barrier(0x18);
+
+    Dq2MatMulConfig live_cfg = tpl_cfg;
+    live_cfg.tag_input = 5;
+    live_cfg.offset_input = 0x12000ULL;
+    live_cfg.tag_output = 6;
+    live_cfg.offset_output = 0x34000ULL;
+    live_cfg.tag_weight = 11;
+    live_cfg.offset_weight = 0x56000ULL;
+    live_cfg.tag_scale_zp = 12;
+    live_cfg.offset_scale_zp = 0x78000ULL;
+    emit_dq2_matmul_4core(ref_cmd, live_cfg);
+
+    const uint8_t tags[4] = {5, 6, 11, 12};
+    const uint64_t bases[4] = {0x12000ULL, 0x34000ULL, 0x56000ULL, 0x78000ULL};
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        fast_cmd.core(c).append_template(tpls[c], tags, bases);
+    }
+
+    ref_cmd.finalize();
+    fast_cmd.finalize();
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        ASSERT_EQ(fast_cmd.core(c).bdc_cmd_count(), ref_cmd.core(c).bdc_cmd_count());
+        ASSERT_EQ(fast_cmd.core(c).gdma_cmd_count(), ref_cmd.core(c).gdma_cmd_count());
+        ASSERT_EQ(fast_cmd.core(c).bdc_bytes().size(), ref_cmd.core(c).bdc_bytes().size());
+        ASSERT_EQ(fast_cmd.core(c).gdma_bytes().size(), ref_cmd.core(c).gdma_bytes().size());
+        ASSERT_EQ(std::memcmp(fast_cmd.core(c).bdc_bytes().data(),
+                              ref_cmd.core(c).bdc_bytes().data(),
+                              ref_cmd.core(c).bdc_bytes().size()), 0);
+        ASSERT_EQ(std::memcmp(fast_cmd.core(c).gdma_bytes().data(),
+                              ref_cmd.core(c).gdma_bytes().data(),
+                              ref_cmd.core(c).gdma_bytes().size()), 0);
+    }
+}
+
+int main() {
+    return test_fw::run_all("test_jit_moe");
+}
