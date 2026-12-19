@@ -1,0 +1,685 @@
+#pragma once
+
+#include "cv84x6/bitpack.hpp"
+#include "cv84x6/types.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <vector>
+
+namespace cv84x6 {
+
+// Bit 20 of cmd_id_dep enables hardware engine-to-engine dependency interlocking
+// on normal TIU and GDMA ops (SYS/sDMA_sys send/wait use raw dep id without bit 20).
+constexpr uint32_t kCmdIdDepEnable = 1u << 20;
+
+inline constexpr uint32_t make_op_dep(uint32_t other_engine_id) {
+    return kCmdIdDepEnable | (other_engine_id & 0xFFFFFu);
+}
+
+// ============================================================================
+// CV84X6 ISA Enums (from target_cv84x6/regdef.py & opdef.py)
+// ============================================================================
+
+enum class TiuPrec : uint8_t {
+    Int8 = 0,     // INT8 / UINT8 (sign controlled by opt_*_sign)
+    Bf16 = 1,     // CV84X6 hardware 16-bit float (BF16 in standard mode)
+    Fp32 = 2,
+    Int16 = 3,
+    Int32 = 4,
+    Fp4 = 5,
+    Int4 = 6,     // INT4 / UINT4
+    Fp8 = 7,
+};
+
+enum class DmaFormat : uint8_t {
+    Int8 = 0,     // 1B (INT8 / UINT8 / packed INT4 bytes)
+    Fp16 = 1,     // 2B FP16
+    Fp32 = 2,     // 4B FP32
+    Int16 = 3,    // 2B INT16 / UINT16
+    Int32 = 4,    // 4B INT32 / UINT32 (used for dq2 scale_zp u32)
+    Bf16 = 5,     // 2B BF16
+    Int4 = 6,     // 4-bit
+    Fp8 = 7,      // 1B FP8
+};
+
+enum class DmaSpFunc : uint8_t {
+    None = 0,
+    Transpose = 1,
+    Broadcast = 3,
+    Distribute = 4,
+};
+
+enum class DmaSysSpFunc : uint8_t {
+    ChainEnd = 0,
+    Nop = 1,
+    SysTrWr = 2,
+    SendMsg = 3,
+    WaitMsg = 4,
+};
+
+enum class SysEuType : uint8_t {
+    Spb = 1,
+    SendMsg = 8,
+    WaitMsg = 9,
+    RandSeed = 13,
+    End = 31,
+};
+
+enum class RqDqEuType : uint8_t {
+    Rq0 = 0,
+    Rq1 = 1,
+    Dq0 = 3,
+    Dq1 = 4,
+    Dq2 = 5,
+    Qt0 = 6,
+};
+
+enum class Mm2EuType : uint8_t {
+    NN = 4,
+    NT = 5,
+    TT = 6,
+    Tf32 = 7,
+};
+
+enum class CwBcEuType : uint8_t {
+    CwTs = 0,
+    WcTs = 1,
+    LCopy = 2,
+    LBc = 3,
+    SBc = 4,
+    SDistribute = 5,
+};
+
+enum class ArEuType : uint8_t {
+    Mul = 0,
+    Not = 1,
+    Add = 2,
+    Sub = 3,
+    Max = 4,
+    Min = 5,
+    LogicShift = 6,
+    And = 7,
+    Or = 8,
+    Xor = 9,
+    SelectGt = 10,
+    SelectEq = 11,
+    Div = 12,
+    SelectLt = 13,
+    Cast = 14,
+    AddSatu = 15,
+    SubSatu = 16,
+    Clamp = 17,
+    Mac = 18,
+    Copy = 19,
+    MulSatu = 20,
+    ArithShift = 21,
+    RotateShift = 22,
+    MulDhr = 23,
+    Abs = 26,
+    FsubAbs = 27,
+    CopyMb = 28,
+    GetFirstOne = 29,
+    GetFirstZero = 30,
+    FuseMulCast = 31,
+};
+
+enum class SfuEuType : uint8_t {
+    Taylor4x = 12,
+    Taylor = 13,
+    Normalize = 15,
+    Rsqrt = 17,
+};
+
+enum class ReduceEuType : uint8_t {
+    Max = 0,
+    AbsMax = 1,
+    Min = 2,
+    Sum = 3,
+    PowerSum = 4,
+};
+
+enum class ShortStride : uint8_t {
+    AlignEu = 0,
+    Compact = 1,
+    Offset = 2,
+    UserStride = 3,
+    AlignLine = 4,
+    T4 = 5,
+    T5 = 6,
+};
+
+// ============================================================================
+// Hardware Descriptors (Exact bitfield layouts from target_cv84x6/regdef.py)
+// ============================================================================
+
+// 1. DMA_tensor (96 bytes = 768 bits)
+struct DmaTensorDesc {
+    static constexpr size_t kSize = 96;
+    static constexpr size_t kSrcAddrBitOffset = 512; // byte 0x40, 45 bits (l32 + h13)
+    static constexpr size_t kDstAddrBitOffset = 576; // byte 0x48, 45 bits (l32 + h13)
+
+    uint8_t intr_en = 0;
+    uint8_t stride_enable = 1;
+    uint8_t nchw_copy = 0;
+    uint8_t cmd_short = 0;
+    uint8_t cmd_type = 0; // DMA_tensor opcode = 0
+    DmaSpFunc sp_func = DmaSpFunc::None;
+    uint8_t fill_constant_en = 0;
+    DmaFormat src_data_format = DmaFormat::Int8;
+    uint32_t cmd_id_dep = 0; // 21-bit (bit 20 = enable)
+    uint8_t break_point = 0;
+    uint32_t constant_value = 0;
+
+    uint32_t src_nstride = 0;
+    uint32_t src_cstride = 0;
+    uint32_t src_hstride = 0;
+    uint32_t src_wstride = 1;
+
+    uint32_t dst_nstride = 0;
+    uint32_t dst_cstride = 0;
+    uint32_t dst_hstride = 0;
+    uint32_t dst_wstride = 1;
+
+    uint16_t src_nsize = 1;
+    uint16_t src_csize = 1;
+    uint16_t src_hsize = 1;
+    uint16_t src_wsize = 1;
+
+    uint16_t dst_nsize = 1;
+    uint16_t dst_csize = 1;
+    uint16_t dst_hsize = 1;
+    uint16_t dst_wsize = 1;
+
+    uint64_t src_addr = 0; // 45-bit tagged address
+    uint64_t dst_addr = 0; // 45-bit tagged address
+
+    uint8_t reduce_enable = 0;
+    uint8_t reduce_opcode = 0;
+    uint8_t reduce_op_sum = 0;
+    uint16_t scale_const_val = 0;
+
+    uint32_t default_lanemask1 = 0xFFFFFFFFu;
+    uint32_t default_lanemask2 = 0xFFFFFFFFu;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 2. DMA_matrix (96 bytes = 768 bits)
+struct DmaMatrixDesc {
+    static constexpr size_t kSize = 96;
+    static constexpr size_t kSrcAddrBitOffset = 512;
+    static constexpr size_t kDstAddrBitOffset = 576;
+
+    uint8_t intr_en = 0;
+    uint8_t stride_enable = 1;
+    uint8_t nchw_copy = 0;
+    uint8_t cmd_short = 0;
+    uint8_t cmd_type = 1; // DMA_matrix opcode = 1
+    uint8_t sp_func = 0;  // 0: normal, 1: transpose
+    uint8_t fill_constant_en = 0;
+    DmaFormat src_data_format = DmaFormat::Bf16;
+    uint32_t cmd_id_dep = 0;
+    uint8_t break_point = 0;
+    uint32_t constant_value = 0;
+
+    uint32_t src_nstride = 0;
+    uint32_t src_cstride = 0;
+    uint32_t src_hstride = 0;
+    uint32_t src_wstride = 1;
+
+    uint32_t dst_nstride = 0;
+    uint32_t dst_cstride = 0;
+    uint32_t dst_hstride = 0;
+    uint32_t dst_wstride = 1;
+
+    uint16_t src_nsize = 1;
+    uint16_t src_csize = 1;
+    uint16_t src_hsize = 1;
+    uint16_t src_wsize = 1;
+
+    uint16_t dst_nsize = 1;
+    uint16_t dst_csize = 1;
+    uint16_t dst_hsize = 1;
+    uint16_t dst_wsize = 1;
+
+    uint64_t src_addr = 0;
+    uint64_t dst_addr = 0;
+
+    uint32_t default_lanemask1 = 0xFFFFFFFFu;
+    uint32_t default_lanemask2 = 0xFFFFFFFFu;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 3. sDMA_sys (16 bytes = 128 bits)
+struct DmaSysDesc {
+    static constexpr size_t kSize = 16;
+
+    uint8_t intr_en = 0;
+    uint8_t stride_enable = 0;
+    uint8_t nchw_copy = 0;
+    uint8_t cmd_short = 1;
+    uint8_t cmd_type = 6; // sDMA_sys opcode = 6
+    DmaSysSpFunc sp_func = DmaSysSpFunc::ChainEnd;
+    uint8_t fill_constant_en = 0;
+    uint8_t src_data_format = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t break_point = 0;
+    uint32_t constant_value = 0;
+
+    static DmaSysDesc send_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_bdc_id);
+    static DmaSysDesc wait_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_bdc_id);
+    static DmaSysDesc chain_end(uint32_t dep_bdc_id = 0);
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 4. sRQ_sDQ (48 bytes = 384 bits) — covers dq2 (tsk_eu_typ = 5)
+struct RqDqDesc {
+    static constexpr size_t kSize = 48;
+
+    uint8_t cmd_short = 1;
+    uint8_t sym_range = 0;
+    uint16_t op_code = 0;
+    uint32_t cmd_id_dep = 0; // 23-bit
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 4; // RQ&DQ opcode = 4
+    RqDqEuType tsk_eu_typ = RqDqEuType::Dq2;
+    uint8_t opt_opd0_sign = 0;
+    uint8_t opt_res0_sign = 1;
+    TiuPrec opt_res0_prec = TiuPrec::Bf16;
+    uint8_t short_opd0_str = 0;
+    uint8_t pwr_step = 0;
+    uint8_t opt_opd1_const = 0;
+    TiuPrec opt_opd0_prec = TiuPrec::Int4;
+    uint8_t opd2_n_str = 0; // For dq2: log2(gsize) - 5 (0=32, 1=64, 2=128, 3=256)
+    uint32_t res0_addr = 0; // 26-bit LMEM offset
+    uint32_t opd0_addr = 0; // 27-bit LMEM offset
+    uint8_t intr_en = 0;
+
+    uint16_t res0_n = 1;
+    uint16_t res0_c = 1;
+    uint16_t res0_h = 1;
+    uint16_t res0_w = 1;
+
+    uint32_t opd1_addr = 0; // LMEM offset of scale_zp (u32 packed [scale_bf16:16, zp_bf16:16])
+    uint32_t opd2_addr = 0;
+    uint32_t res1_addr = 0;
+
+    // Helper for dq2 group dequant: gsize in {32, 64, 128, 256}
+    static uint8_t encode_dq2_gsize(uint32_t gsize);
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 5. sMM2 (32 bytes = 256 bits) — BF16/FP16 matrix multiply
+struct Mm2Desc {
+    static constexpr size_t kSize = 32;
+
+    uint8_t cmd_short = 1;
+    uint8_t sym_range = 0;
+    uint8_t opt_opd4_const = 0;
+    uint8_t opt_opd5_const = 1;
+    uint8_t opt_relu = 0;
+    uint8_t opt_rq = 0;
+    TiuPrec opt_opd2_prec = TiuPrec::Fp32;
+    TiuPrec opt_opd1_prec = TiuPrec::Bf16;
+    uint8_t opt_opd2_sign = 0;
+    uint8_t op_code = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 2; // MM2 opcode = 2
+    Mm2EuType tsk_eu_typ = Mm2EuType::NT;
+    uint8_t opt_opd0_sign = 1;
+    uint8_t opt_opd1_sign = 1;
+    TiuPrec opt_res0_prec = TiuPrec::Bf16;
+    uint8_t opt_res0_sign = 1;
+    uint8_t opd2_n_str = 0;
+    uint8_t pwr_step = 0;
+    uint8_t opt_opd2_const = 1; // 1 = no bias (const 0)
+
+    uint16_t res0_c = 1;
+    uint16_t res0_w = 1;
+    uint16_t opd1_c = 1;
+    uint16_t opd1_w = 1;
+
+    TiuPrec opt_opd0_prec = TiuPrec::Bf16;
+    uint8_t opt_opd0_const = 0;
+    uint8_t opt_opd1_const = 0;
+    uint8_t opt_res_add = 0; // 1 = accumulate into res0_addr
+    uint32_t res0_addr = 0;  // 25-bit LMEM offset
+    uint8_t intr_en = 0;
+
+    uint32_t opd0_addr = 0;
+    uint32_t opd1_addr = 0;
+    uint32_t opd2_addr = 0;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 6. sCW_sBC (32 bytes = 256 bits) — CW/WC transpose & lane/static broadcast
+struct CwBcDesc {
+    static constexpr size_t kSize = 32;
+
+    uint8_t cmd_short = 1;
+    uint16_t op_code = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 5; // CW&BC opcode = 5
+    CwBcEuType tsk_eu_typ = CwBcEuType::WcTs;
+    TiuPrec opt_res0_prec = TiuPrec::Bf16;
+    uint8_t pwr_step = 0;
+    uint8_t intr_en = 0;
+
+    uint16_t res0_n = 1;
+    uint16_t res0_c = 1;
+    uint16_t res0_h = 1;
+    uint16_t res0_w = 1;
+    uint16_t opd0_c = 1;
+    uint16_t opd0_w = 1;
+
+    uint32_t res0_addr = 0;
+    uint32_t opd0_addr = 0;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 7. sAR (64 bytes = 512 bits) — Add/Mul/Sub/Shift/Bitwise/Cast/etc.
+struct ArDesc {
+    static constexpr size_t kSize = 64;
+
+    uint8_t cmd_short = 1;
+    uint16_t op_code = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 3; // AR opcode = 3
+    ArEuType tsk_eu_typ = ArEuType::Add;
+    uint8_t opt_opd0_const = 0;
+    uint8_t opt_opd1_const = 0;
+    uint8_t opt_opd2_const = 0;
+    uint8_t tsk_opd_num = 2;
+    uint8_t sym_range = 0;
+    uint8_t opt_res0_sign = 1;
+    uint8_t pwr_step = 0;
+    uint8_t intr_en = 0;
+
+    TiuPrec opt_res0_prec = TiuPrec::Bf16;
+    TiuPrec opt_opd0_prec = TiuPrec::Bf16;
+    TiuPrec opt_opd1_prec = TiuPrec::Bf16;
+    TiuPrec opt_opd2_prec = TiuPrec::Int8;
+    uint8_t opt_opd0_sign = 1;
+    uint8_t opt_opd1_sign = 1;
+    ShortStride short_res0_str = ShortStride::AlignEu;
+    ShortStride short_opd0_str = ShortStride::AlignEu;
+    ShortStride short_opd1_str = ShortStride::AlignEu;
+    uint8_t opd2_n_str = 0;
+
+    uint16_t res0_n = 1;
+    uint16_t res0_c = 1;
+    uint16_t res0_h = 1;
+    uint16_t res0_w = 1;
+
+    uint32_t res0_addr = 0;
+    uint32_t opd0_addr = 0;
+    uint32_t opd1_addr = 0;
+    uint32_t opd2_addr = 0;
+
+    uint32_t res0_n_str = 0; // 18-bit
+    uint32_t res0_c_str = 0;
+    uint32_t opd0_n_str = 0;
+    uint32_t opd0_c_str = 0;
+    uint32_t opd1_n_str = 0;
+    uint32_t opd1_c_str = 0;
+    uint32_t res0_h_str = 0;
+    uint32_t res0_w_str = 0;
+    uint32_t opd0_h_str = 0;
+    uint8_t opt_opd2_sign = 0;
+    uint32_t opd0_w_str = 0;
+    uint32_t opd1_h_str = 0;
+    uint32_t opd1_w_str = 0;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 8. sSFU (64 bytes = 512 bits) — RSQRT / Taylor (Exp) / Normalize
+struct SfuDesc {
+    static constexpr size_t kSize = 64;
+
+    uint8_t cmd_short = 1;
+    uint8_t sym_range = 0;
+    uint16_t op_code = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 9; // SFU opcode = 9
+    SfuEuType tsk_eu_typ = SfuEuType::Rsqrt;
+    uint8_t opt_res0_sign = 1;
+    uint8_t opt_opd0_sign = 1;
+    uint8_t pwr_step = 0;
+    uint8_t intr_en = 0;
+
+    TiuPrec opt_res0_prec = TiuPrec::Bf16;
+    TiuPrec opt_opd0_prec = TiuPrec::Bf16;
+    uint8_t opd2_n_str = 0; // For RSQRT: rsqrt_n - 1 (iterations)
+    uint8_t short_opd1_str = 0;
+    uint8_t opt_opd1_const = 0;
+
+    uint16_t res0_n = 1;
+    uint16_t res0_c = 1;
+    uint16_t res0_h = 1;
+    uint16_t res0_w = 1;
+    uint16_t opd1_n = 0; // Taylor table length
+
+    uint32_t res0_addr = 0;
+    uint32_t opd0_addr = 0;
+    uint32_t opd1_addr = 0;
+    uint32_t res1_addr = 0;
+    uint32_t opd2_addr = 0;
+
+    uint16_t opd1_n_str = 0;
+    uint16_t opd1_c_str = 0;
+    uint16_t opd1_h_str = 0;
+    uint16_t opd1_w_str = 0;
+
+    uint32_t opd3_addr = 0;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 9. sREDUCE (48 bytes = 384 bits) — Max/AbsMax/Min/Sum/PowerSum
+struct ReduceDesc {
+    static constexpr size_t kSize = 48;
+
+    uint8_t cmd_short = 1;
+    uint8_t sym_range = 0;
+    uint16_t op_code = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 11; // REDUCE opcode = 11
+    ReduceEuType tsk_eu_typ = ReduceEuType::Sum;
+    uint8_t opt_res0_sign = 1;
+    uint8_t pwr_step = 0;
+    uint8_t intr_en = 0;
+    uint8_t opt_relu = 0;
+    uint8_t opt_opd0_sign = 1;
+    TiuPrec opt_res0_prec = TiuPrec::Bf16;
+    TiuPrec opt_opd0_prec = TiuPrec::Bf16;
+    uint8_t opt_opd0_const = 0;
+    ShortStride short_res0_str = ShortStride::AlignEu;
+    ShortStride short_opd0_str = ShortStride::AlignEu;
+    uint64_t tsk_lane_num = 0xFFFFULL; // Active lane bitmask
+
+    uint16_t res0_n = 1;
+    uint16_t res0_c = 1;
+    uint16_t res0_h = 1;
+    uint16_t res0_w = 1;
+
+    uint16_t opd0_n = 1;
+    uint16_t opd0_c = 1;
+    uint16_t opd0_h = 1;
+    uint16_t opd0_w = 1;
+
+    uint32_t res0_addr = 0;
+    uint32_t opd0_addr = 0;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 10. SYS (16 bytes = 128 bits) — send_msg / wait_msg / end
+struct TiuSysDesc {
+    static constexpr size_t kSize = 16;
+
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 15; // SYS opcode = 15
+    SysEuType tsk_eu_typ = SysEuType::End;
+    uint8_t reg_vld = 0;
+    uint8_t reg_idx = 0;
+    uint8_t pwr_step = 0;
+    uint8_t intr_en = 0;
+    uint64_t imm = 0;
+
+    static TiuSysDesc send_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_gdma_id);
+    static TiuSysDesc wait_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_gdma_id);
+    static TiuSysDesc end(uint32_t dep_gdma_id = 0);
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// ============================================================================
+// PatchTable & Multi-Core Command Stream Builder
+// ============================================================================
+
+enum class PatchRole : uint8_t {
+    None = 0,
+    Input,
+    Output,
+    Weight,
+    ScaleZp,
+    Bias,
+    KvCacheK,
+    KvCacheV,
+    Neuron,
+    Custom,
+};
+
+struct PatchSlot {
+    uint8_t core_id = 0;
+    uint32_t gdma_byte_offset = 0; // Byte offset of DMA_tensor/DMA_matrix in core's gdma_buf
+    bool is_dst = false;           // false = src_addr (bit 512), true = dst_addr (bit 576)
+    PatchRole role = PatchRole::None;
+    uint32_t slot_id = 0;          // User-defined sub-slot (e.g. tensor/layer ID)
+    uint64_t base_addr45 = 0;      // Original 45-bit tagged address at generation time
+};
+
+class CoreCmdStream {
+public:
+    explicit CoreCmdStream(uint8_t core_id = 0) : core_id_(core_id) {}
+
+    // Parallel block: BDC and GDMA ops emitted between parallel_begin() and parallel_end()
+    // depend only on the pre-block command IDs, allowing hardware overlap!
+    void parallel_begin();
+    void parallel_end();
+
+    // Emit BDC (TIU) descriptors (auto-sets cmd_id_dep unless keep_dep == true)
+    uint32_t emit_rq_dq(RqDqDesc desc, bool keep_dep = false);
+    uint32_t emit_mm2(Mm2Desc desc, bool keep_dep = false);
+    uint32_t emit_cw_bc(CwBcDesc desc, bool keep_dep = false);
+    uint32_t emit_ar(ArDesc desc, bool keep_dep = false);
+    uint32_t emit_sfu(SfuDesc desc, bool keep_dep = false);
+    uint32_t emit_reduce(ReduceDesc desc, bool keep_dep = false);
+    uint32_t emit_tiu_sys(TiuSysDesc desc);
+
+    // Emit GDMA descriptors (auto-sets cmd_id_dep and records optional PatchSlots)
+    uint32_t emit_dma_tensor(DmaTensorDesc desc,
+                             PatchRole src_role = PatchRole::None,
+                             PatchRole dst_role = PatchRole::None,
+                             uint32_t slot_id = 0,
+                             bool keep_dep = false);
+    uint32_t emit_dma_matrix(DmaMatrixDesc desc,
+                             PatchRole src_role = PatchRole::None,
+                             PatchRole dst_role = PatchRole::None,
+                             uint32_t slot_id = 0,
+                             bool keep_dep = false);
+    uint32_t emit_dma_sys(DmaSysDesc desc);
+
+    // Emit synchronized send_msg + wait_msg pair on both BDC and GDMA engines
+    void emit_msg_sync(uint16_t msg_id, uint8_t total_engines);
+
+    // Emit SYS end + sDMA_sys chain_end and zero-pad buffers to kCmdAlignBytes (128B)
+    void finalize();
+
+    uint8_t core_id() const { return core_id_; }
+    uint32_t bdc_cmd_count() const { return bdc_id_; }
+    uint32_t gdma_cmd_count() const { return gdma_id_; }
+    const std::vector<uint8_t>& bdc_bytes() const { return bdc_buf_; }
+    const std::vector<uint8_t>& gdma_bytes() const { return gdma_buf_; }
+    std::vector<uint8_t>& mutable_gdma_bytes() { return gdma_buf_; }
+    const std::vector<PatchSlot>& patch_slots() const { return patch_slots_; }
+
+private:
+    template <size_t N>
+    void append_bdc(const std::array<uint8_t, N>& bytes) {
+        bdc_buf_.insert(bdc_buf_.end(), bytes.begin(), bytes.end());
+        bdc_id_++;
+    }
+    template <size_t N>
+    void append_gdma(const std::array<uint8_t, N>& bytes) {
+        gdma_buf_.insert(gdma_buf_.end(), bytes.begin(), bytes.end());
+        gdma_id_++;
+    }
+
+    uint32_t current_bdc_dep_for_gdma() const {
+        return in_parallel_ ? par_start_bdc_id_ : bdc_id_;
+    }
+    uint32_t current_gdma_dep_for_bdc() const {
+        return in_parallel_ ? par_start_gdma_id_ : gdma_id_;
+    }
+
+    uint8_t core_id_ = 0;
+    uint32_t bdc_id_ = 0;
+    uint32_t gdma_id_ = 0;
+    bool in_parallel_ = false;
+    uint32_t par_start_bdc_id_ = 0;
+    uint32_t par_start_gdma_id_ = 0;
+    bool finalized_ = false;
+
+    std::vector<uint8_t> bdc_buf_;
+    std::vector<uint8_t> gdma_buf_;
+    std::vector<PatchSlot> patch_slots_;
+};
+
+// 4-Core Command Buffer + unified PatchTable
+class MultiCoreCmdBuffer {
+public:
+    MultiCoreCmdBuffer();
+
+    CoreCmdStream& core(uint32_t c) { return cores_[c]; }
+    const CoreCmdStream& core(uint32_t c) const { return cores_[c]; }
+
+    // Emit 4-core (8-engine) hardware msg_sync barrier across all cores
+    void emit_all_cores_barrier(uint16_t msg_id);
+
+    // Finalize all 4 cores and aggregate patch table
+    void finalize();
+
+    const std::vector<PatchSlot>& patch_table() const { return patch_table_; }
+
+    // In-place patch all GDMA descriptors matching (role, slot_id_filter).
+    // Replaces each slot's 45-bit address with:
+    //   make_tagged_addr(new_tag, extract_offset(slot.base_addr45) + offset_delta)
+    // Returns number of descriptors patched.
+    size_t patch_addresses(PatchRole role, uint8_t new_tag, uint64_t offset_delta,
+                           int32_t slot_id_filter = -1);
+
+    // Read a 45-bit tagged address from a recorded patch slot (for verification/debugging)
+    uint64_t read_patched_addr(const PatchSlot& slot) const;
+
+private:
+    std::array<CoreCmdStream, kCoreNum> cores_;
+    std::vector<PatchSlot> patch_table_;
+    bool finalized_ = false;
+};
+
+} // namespace cv84x6

@@ -1,0 +1,294 @@
+#include "cv84x6/runtime.hpp"
+
+#include "bmlib_runtime.h"
+
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+// Bare libbmlib multi-core launch & per-core sync symbols (ZERO libbmrt dependency)
+extern "C" bm_status_t tpu_kernel_launch_from_multi_cores(
+    bm_handle_t handle, tpu_kernel_function_t function, void* args, size_t size,
+    int group_num, int block_num);
+
+extern "C" bm_status_t bm_thread_sync_from_core(bm_handle_t handle, int core_id);
+
+namespace cv84x6 {
+
+static_assert(sizeof(bm_device_mem_t) <= 64, "bm_device_mem_t exceeds IonBuffer inline storage");
+
+namespace {
+
+inline bm_device_mem_t& as_bm_mem(uint8_t storage[64]) {
+    return *reinterpret_cast<bm_device_mem_t*>(storage);
+}
+
+inline const bm_device_mem_t& as_bm_mem(const uint8_t storage[64]) {
+    return *reinterpret_cast<const bm_device_mem_t*>(storage);
+}
+
+} // namespace
+
+// ============================================================================
+// IonBuffer
+// ============================================================================
+
+IonBuffer::~IonBuffer() {
+    release();
+}
+
+IonBuffer::IonBuffer(IonBuffer&& other) noexcept
+    : handle_(other.handle_), dev_addr_(other.dev_addr_), size_(other.size_) {
+    std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
+    other.handle_ = nullptr;
+    other.dev_addr_ = 0;
+    other.size_ = 0;
+    std::memset(other.mem_storage_, 0, sizeof(other.mem_storage_));
+}
+
+IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
+    if (this != &other) {
+        release();
+        handle_ = other.handle_;
+        dev_addr_ = other.dev_addr_;
+        size_ = other.size_;
+        std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
+        other.handle_ = nullptr;
+        other.dev_addr_ = 0;
+        other.size_ = 0;
+        std::memset(other.mem_storage_, 0, sizeof(other.mem_storage_));
+    }
+    return *this;
+}
+
+void IonBuffer::release() {
+    if (handle_ != nullptr && size_ > 0) {
+        bm_free_device(static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_));
+    }
+    handle_ = nullptr;
+    dev_addr_ = 0;
+    size_ = 0;
+    std::memset(mem_storage_, 0, sizeof(mem_storage_));
+}
+
+void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
+    if (!valid()) throw std::runtime_error("IonBuffer::upload on empty buffer");
+    if (dst_offset + bytes > size_) {
+        throw std::out_of_range("IonBuffer::upload exceeds allocated ION size");
+    }
+    if (bytes == 0) return;
+    bm_status_t st = bm_memcpy_s2d_partial_offset(
+        static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_),
+        const_cast<void*>(src), static_cast<unsigned int>(bytes),
+        static_cast<unsigned int>(dst_offset));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_memcpy_s2d_partial_offset failed: status=" + std::to_string(st));
+    }
+}
+
+void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
+    if (!valid()) throw std::runtime_error("IonBuffer::download on empty buffer");
+    if (src_offset + bytes > size_) {
+        throw std::out_of_range("IonBuffer::download exceeds allocated ION size");
+    }
+    if (bytes == 0) return;
+    bm_status_t st = bm_memcpy_d2s_partial_offset(
+        static_cast<bm_handle_t>(handle_), dst, as_bm_mem(mem_storage_),
+        static_cast<unsigned int>(bytes), static_cast<unsigned int>(src_offset));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_memcpy_d2s_partial_offset failed: status=" + std::to_string(st));
+    }
+}
+
+// ============================================================================
+// UploadedCmdBuffer
+// ============================================================================
+
+void UploadedCmdBuffer::update_gdma(const MultiCoreCmdBuffer& cmd_buf) {
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        const auto& g = cmd_buf.core(c).gdma_bytes();
+        if (g.size() != single_group[c].gdma_cmd_bytes) {
+            throw std::invalid_argument("UploadedCmdBuffer::update_gdma byte size mismatch");
+        }
+        if (repeat_groups == 1) {
+            gdma[c].upload(g.data(), g.size(), 0);
+        } else {
+            std::vector<uint8_t> rep;
+            rep.reserve(g.size() * static_cast<size_t>(repeat_groups));
+            for (int r = 0; r < repeat_groups; ++r) {
+                rep.insert(rep.end(), g.begin(), g.end());
+            }
+            gdma[c].upload(rep.data(), rep.size(), 0);
+        }
+    }
+}
+
+void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups) const {
+    int ng = (active_groups < 0) ? repeat_groups : active_groups;
+    if (ng <= 0 || ng > repeat_groups) {
+        throw std::invalid_argument("UploadedCmdBuffer::fill_request invalid active_groups");
+    }
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        req.bdc_cmd_addrs[c] = bdc[c].device_addr();
+        req.gdma_cmd_addrs[c] = gdma[c].device_addr();
+        req.cmd_groups[c].assign(static_cast<size_t>(ng), single_group[c]);
+    }
+}
+
+// ============================================================================
+// BareRuntime
+// ============================================================================
+
+BareRuntime::BareRuntime(int dev_id, const std::string& fw_path) {
+    bm_handle_t h = nullptr;
+    bm_status_t st = bm_dev_request(&h, dev_id);
+    if (st != BM_SUCCESS || h == nullptr) {
+        throw std::runtime_error("bm_dev_request failed: status=" + std::to_string(st));
+    }
+    handle_ = h;
+
+    // Safe firmware key-table initialization via official d2d path (MYS-3626 discipline).
+    // NEVER call tpu_kernel_load_module_file or tpu_kernel_unload_module on libfirmware_core.so!
+    {
+        IonBuffer tmp0 = alloc_ion(4096);
+        IonBuffer tmp1 = alloc_ion(4096);
+        st = bm_memcpy_d2d_byte(h, as_bm_mem(tmp1.mem_storage_), 0,
+                                as_bm_mem(tmp0.mem_storage_), 0, 64);
+        if (st == BM_SUCCESS) {
+            st = bm_thread_sync(h);
+        }
+        if (st != BM_SUCCESS) {
+            bm_dev_free(h);
+            handle_ = nullptr;
+            throw std::runtime_error("Safe d2d warmup failed: status=" + std::to_string(st));
+        }
+    }
+
+    static constexpr const char kFwKey[] = "libfirmware_core.so";
+    static constexpr size_t kFwKeyLen = sizeof(kFwKey) - 1; // 19
+    static_assert(kFwKeyLen == 19, "libfirmware_core.so key length must be 19");
+
+    tpu_kernel_module_t mod =
+        tpu_kernel_load_module_file_key(h, fw_path.c_str(), kFwKey, kFwKeyLen);
+    if (mod == nullptr) {
+        bm_dev_free(h);
+        handle_ = nullptr;
+        throw std::runtime_error("tpu_kernel_load_module_file_key failed for: " + fw_path);
+    }
+    module_ = mod;
+
+    tpu_kernel_function_t fn = tpu_kernel_get_function(h, mod, "sg_api_multi_fullnet");
+    if (fn <= 0) {
+        tpu_kernel_free_module(h, mod);
+        bm_dev_free(h);
+        module_ = nullptr;
+        handle_ = nullptr;
+        throw std::runtime_error("tpu_kernel_get_function(sg_api_multi_fullnet) failed");
+    }
+    func_id_ = static_cast<int32_t>(fn);
+}
+
+BareRuntime::~BareRuntime() {
+    if (handle_ != nullptr) {
+        if (module_ != nullptr) {
+            // ONLY call tpu_kernel_free_module (NEVER tpu_kernel_unload_module!)
+            tpu_kernel_free_module(static_cast<bm_handle_t>(handle_),
+                                   static_cast<tpu_kernel_module_t>(module_));
+            module_ = nullptr;
+        }
+        bm_dev_free(static_cast<bm_handle_t>(handle_));
+        handle_ = nullptr;
+    }
+}
+
+IonBuffer BareRuntime::alloc_ion(size_t bytes) {
+    if (bytes == 0) {
+        throw std::invalid_argument("alloc_ion size must be > 0");
+    }
+    // Align allocation to 4096 bytes for safe DMA access
+    size_t alloc_sz = align_up_sz(bytes, 4096u);
+    IonBuffer buf;
+    bm_device_mem_t mem{};
+    bm_status_t st = bm_malloc_device_byte(static_cast<bm_handle_t>(handle_),
+                                           &mem, static_cast<unsigned int>(alloc_sz));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_malloc_device_byte(" + std::to_string(alloc_sz) +
+                                 ") failed: status=" + std::to_string(st));
+    }
+    buf.handle_ = handle_;
+    buf.size_ = alloc_sz;
+    buf.dev_addr_ = bm_mem_get_device_addr(mem);
+    std::memcpy(buf.mem_storage_, &mem, sizeof(mem));
+    return buf;
+}
+
+UploadedCmdBuffer BareRuntime::upload_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
+                                                 int repeat_groups) {
+    if (repeat_groups <= 0) {
+        throw std::invalid_argument("repeat_groups must be > 0");
+    }
+    UploadedCmdBuffer up;
+    up.repeat_groups = repeat_groups;
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        const auto& bdc = cmd_buf.core(c).bdc_bytes();
+        const auto& gdma = cmd_buf.core(c).gdma_bytes();
+        up.single_group[c] = CmdGroupDesc{
+            static_cast<int32_t>(cmd_buf.core(c).bdc_cmd_count()),
+            static_cast<int32_t>(cmd_buf.core(c).gdma_cmd_count()),
+            static_cast<uint32_t>(bdc.size()),
+            static_cast<uint32_t>(gdma.size()),
+        };
+
+        std::vector<uint8_t> bdc_rep;
+        std::vector<uint8_t> gdma_rep;
+        bdc_rep.reserve(bdc.size() * static_cast<size_t>(repeat_groups));
+        gdma_rep.reserve(gdma.size() * static_cast<size_t>(repeat_groups));
+        for (int r = 0; r < repeat_groups; ++r) {
+            bdc_rep.insert(bdc_rep.end(), bdc.begin(), bdc.end());
+            gdma_rep.insert(gdma_rep.end(), gdma.begin(), gdma.end());
+        }
+        up.bdc[c] = alloc_ion(bdc_rep.size());
+        up.gdma[c] = alloc_ion(gdma_rep.size());
+        up.bdc[c].upload(bdc_rep.data(), bdc_rep.size());
+        up.gdma[c].upload(gdma_rep.data(), gdma_rep.size());
+    }
+    return up;
+}
+
+void BareRuntime::launch_async(const std::vector<uint8_t>& payload) {
+    if (payload.empty() || payload.size() > kMaxMultiFullnetPayloadBytes) {
+        throw std::invalid_argument("Invalid MULTI_FULLNET payload size: " +
+                                    std::to_string(payload.size()));
+    }
+    bm_status_t st = tpu_kernel_launch_from_multi_cores(
+        static_cast<bm_handle_t>(handle_),
+        static_cast<tpu_kernel_function_t>(func_id_),
+        const_cast<uint8_t*>(payload.data()),
+        payload.size(),
+        /*group_num=*/1,
+        /*block_num=*/static_cast<int>(kCoreNum));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("tpu_kernel_launch_from_multi_cores failed: status=" +
+                                 std::to_string(st));
+    }
+}
+
+void BareRuntime::launch_async(const MultiFullnetRequest& req) {
+    auto payload = build_multi_fullnet_payload(req);
+    launch_async(payload);
+}
+
+void BareRuntime::sync() {
+    bm_status_t st = bm_thread_sync_from_core(static_cast<bm_handle_t>(handle_), 0);
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_thread_sync_from_core(0) failed: status=" +
+                                 std::to_string(st));
+    }
+}
+
+void BareRuntime::launch_sync(const MultiFullnetRequest& req) {
+    launch_async(req);
+    sync();
+}
+
+} // namespace cv84x6

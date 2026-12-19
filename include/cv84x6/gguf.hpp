@@ -1,0 +1,180 @@
+#pragma once
+
+#include "cv84x6/types.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace cv84x6 {
+
+// Standard GGML tensor quantization types (subset used by Qwen/Llama GGUFs)
+enum class GgmlType : uint32_t {
+    F32 = 0,
+    F16 = 1,
+    Q4_0 = 2,
+    Q4_1 = 3,
+    Q5_0 = 6,
+    Q5_1 = 7,
+    Q8_0 = 8,
+    Q2_K = 10,
+    Q3_K = 11,
+    Q4_K = 12,
+    Q5_K = 13,
+    Q6_K = 14,
+    IQ4_NL = 20,
+    IQ4_XS = 23,
+    BF16 = 30,
+};
+
+const char* ggml_type_name(GgmlType t);
+void ggml_type_block_info(GgmlType t, size_t& block_elems, size_t& block_bytes);
+
+struct ModelConfig {
+    std::string architecture;
+    std::string name;
+    uint32_t n_layers = 0;
+    uint32_t hidden_size = 0;
+    uint32_t ffn_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t context_length = 0;
+    float rope_theta = 10000.0f;
+    float rms_eps = 1e-6f;
+};
+
+struct TokenizerMeta {
+    std::string model;
+    std::string pre;
+    std::string chat_template;
+    uint32_t vocab_size = 0;
+    uint32_t eos_token_id = 0;
+    uint32_t bos_token_id = 0;
+    uint32_t pad_token_id = 0;
+    bool add_bos_token = false;
+    bool has_tokens = false;
+    bool has_merges = false;
+    uint64_t tokens_count = 0;
+    uint64_t merges_count = 0;
+};
+
+struct GgufTensorInfo {
+    std::string name;
+    uint32_t ndim = 0;
+    std::vector<uint64_t> gguf_dims;   // Native GGUF order: [ne0 (innermost), ne1, ...]
+    std::vector<uint64_t> shape;       // Row-major order: [out_dim, in_dim] (reversed gguf_dims)
+    GgmlType type = GgmlType::F32;
+    uint64_t data_offset = 0;          // Relative to data_start
+    uint64_t nbytes = 0;
+    const uint8_t* data = nullptr;     // Pointer into mmap / backing buffer
+};
+
+// Packed weight ready for CV84X6 hardware dq2 (W4-g32 or W8-g32, BF16 scale+zp)
+struct Dq2PackedWeight {
+    uint32_t N = 0;              // Output features (rows of W)
+    uint32_t K = 0;              // Input features (cols of W, multiple of group_size)
+    uint32_t group_size = 32;    // 32 / 64 / 128 / 256
+    uint32_t weight_bits = 4;    // 4 (uint4 packed 2/byte) or 8 (uint8 1/byte)
+    bool weight_signed = false;  // false = unsigned (uint4/uint8)
+
+    // Row-major [N, K_bytes], where K_bytes = (weight_bits == 4) ? K/2 : K
+    std::vector<uint8_t> weights;
+    // Row-major [N, K / group_size], each uint32 = (scale_bf16 << 16) | zp_bf16
+    std::vector<uint32_t> scale_zp;
+
+    uint32_t k_bytes() const { return (weight_bits == 4) ? (K / 2) : K; }
+    uint32_t num_groups() const { return K / group_size; }
+};
+
+class GgufFile {
+public:
+    GgufFile() = default;
+    ~GgufFile();
+
+    GgufFile(const GgufFile&) = delete;
+    GgufFile& operator=(const GgufFile&) = delete;
+    GgufFile(GgufFile&& other) noexcept;
+    GgufFile& operator=(GgufFile&& other) noexcept;
+
+    // Open a .gguf file via mmap (read-only)
+    bool open(const std::string& path, std::string* err_msg = nullptr);
+
+    // Parse from an in-memory buffer (caller must keep buffer alive or pass owned vector)
+    bool open_memory(std::vector<uint8_t> buffer, std::string* err_msg = nullptr);
+
+    void close();
+    bool is_open() const { return data_ != nullptr; }
+
+    uint32_t version() const { return version_; }
+    uint64_t tensor_count() const { return tensors_.size(); }
+    uint64_t kv_count() const { return kv_count_; }
+    uint32_t alignment() const { return alignment_; }
+    size_t file_size() const { return size_; }
+
+    const ModelConfig& model_config() const { return model_cfg_; }
+    const TokenizerMeta& tokenizer_meta() const { return tok_meta_; }
+
+    const GgufTensorInfo* find_tensor(const std::string& name) const;
+    const std::vector<GgufTensorInfo>& tensors() const { return tensors_; }
+
+    // Lazy extraction of tokenizer vocabulary strings (for Phase 2)
+    bool read_tokenizer_tokens(std::vector<std::string>& out_tokens,
+                               std::string* err_msg = nullptr) const;
+
+private:
+    bool parse_buffer(std::string* err_msg);
+
+    int fd_ = -1;
+    bool is_mmap_ = false;
+    std::vector<uint8_t> owned_buf_;
+    const uint8_t* data_ = nullptr;
+    size_t size_ = 0;
+
+    uint32_t version_ = 0;
+    uint64_t kv_count_ = 0;
+    uint32_t alignment_ = 32;
+    size_t data_start_ = 0;
+    size_t tokens_array_offset_ = 0;
+
+    ModelConfig model_cfg_;
+    TokenizerMeta tok_meta_;
+    std::vector<GgufTensorInfo> tensors_;
+    std::unordered_map<std::string, size_t> tensor_index_;
+};
+
+// ============================================================================
+// Pure FP32 Dequantization Reference (all Phase 1 supported GGML types)
+// ============================================================================
+
+std::vector<float> dequantize_tensor_to_f32(const GgufTensorInfo& info);
+std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlType type);
+
+// ============================================================================
+// Zero-Requantization Repackers to CV84X6 dq2 (W4-g32 & W8-g32)
+// ============================================================================
+
+// Repack Q4_K [N, K] -> CV84X6 dq2 W4-g32 (zero secondary quantization, exact sc==0 guard)
+Dq2PackedWeight repack_q4k_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q6_K [N, K] -> CV84X6 dq2 W8-g32 (lossless-grade uint8 asymmetric g32)
+Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q4_0 [N, K] -> CV84X6 dq2 W4-g32 (exact, zp=8.0)
+Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q4_1 [N, K] -> CV84X6 dq2 W4-g32 (exact, scale=d, zp=-m/d with d==0 guard)
+Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0)
+Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Dispatch helper: repacks any supported 2D quantized GGUF tensor into Dq2PackedWeight
+Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info);
+
+// Exact CPU simulator of CV84X6 hardware dq2: bf16((q - zp_bf16) * scale_bf16)
+std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed);
+
+} // namespace cv84x6

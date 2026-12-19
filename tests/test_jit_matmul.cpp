@@ -1,0 +1,256 @@
+#include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/runtime.hpp"
+#include "test_framework.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <vector>
+
+using namespace cv84x6;
+
+namespace {
+
+// Walk raw BDC stream and verify every instruction header & total command count
+uint32_t verify_bdc_stream(const std::vector<uint8_t>& buf) {
+    ASSERT_EQ(buf.size() % kCmdAlignBytes, 0u);
+    size_t off = 0;
+    uint32_t count = 0;
+    bool saw_end = false;
+    while (off + 16 <= buf.size()) {
+        uint64_t tsk_typ = read_bits(buf.data() + off, 16, 41, 4);
+        uint64_t tsk_eu = read_bits(buf.data() + off, 16, 45, 5);
+        uint64_t cmd_short = read_bits(buf.data() + off, 16, 0, 1);
+        size_t sz = 0;
+        if (tsk_typ == 15) {
+            sz = 16; // SYS
+            if (tsk_eu == static_cast<uint64_t>(SysEuType::End)) saw_end = true;
+        } else if (tsk_typ == 4 && cmd_short == 1) {
+            sz = 48; // sRQ_sDQ
+        } else if (tsk_typ == 2 && cmd_short == 1) {
+            sz = 32; // sMM2
+        } else if (tsk_typ == 5 && cmd_short == 1) {
+            sz = 32; // sCW_sBC
+        } else if (tsk_typ == 3 && cmd_short == 1) {
+            sz = 64; // sAR
+        } else {
+            ASSERT_TRUE(false && "Unexpected BDC opcode in generated stream");
+        }
+        ASSERT_TRUE(off + sz <= buf.size());
+        off += sz;
+        count++;
+        if (saw_end) break;
+    }
+    ASSERT_TRUE(saw_end);
+    // Remaining trailing bytes must be 0 padding
+    for (size_t i = off; i < buf.size(); ++i) {
+        ASSERT_EQ(buf[i], 0u);
+    }
+    return count;
+}
+
+// Walk raw GDMA stream and verify every instruction header & total command count
+uint32_t verify_gdma_stream(const std::vector<uint8_t>& buf) {
+    ASSERT_EQ(buf.size() % kCmdAlignBytes, 0u);
+    size_t off = 0;
+    uint32_t count = 0;
+    bool saw_end = false;
+    while (off + 16 <= buf.size()) {
+        uint64_t cmd_type = read_bits(buf.data() + off, 16, 32, 5);
+        uint64_t sp_func = read_bits(buf.data() + off, 16, 37, 3);
+        size_t sz = 0;
+        if (cmd_type == 6) {
+            sz = 16; // sDMA_sys
+            if (sp_func == static_cast<uint64_t>(DmaSysSpFunc::ChainEnd)) saw_end = true;
+        } else if (cmd_type == 0 || cmd_type == 1) {
+            sz = 96; // DMA_tensor / DMA_matrix
+        } else {
+            ASSERT_TRUE(false && "Unexpected GDMA cmd_type in generated stream");
+        }
+        ASSERT_TRUE(off + sz <= buf.size());
+        off += sz;
+        count++;
+        if (saw_end) break;
+    }
+    ASSERT_TRUE(saw_end);
+    for (size_t i = off; i < buf.size(); ++i) {
+        ASSERT_EQ(buf[i], 0u);
+    }
+    return count;
+}
+
+void verify_config(const Dq2MatMulConfig& cfg) {
+    Dq2MatMulTilingInfo tiling;
+    auto t0 = std::chrono::steady_clock::now();
+    MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, &tiling);
+    double us = std::chrono::duration<double, std::micro>(
+                    std::chrono::steady_clock::now() - t0)
+                    .count();
+
+    ASSERT_TRUE(tiling.peak_lmem_bytes_per_lane <= kLaneSize);
+#if defined(__SANITIZE_ADDRESS__)
+    ASSERT_TRUE(us < 50000.0); // Debug + ASan/UBSan (-O0) instrumentation overhead
+#else
+    ASSERT_TRUE(us < 5000.0);  // < 5 ms Release JIT target
+#endif
+
+    uint32_t sum_n = 0;
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        sum_n += tiling.core_n_len[c];
+        uint32_t bdc_n = verify_bdc_stream(cmd.core(c).bdc_bytes());
+        uint32_t gdma_n = verify_gdma_stream(cmd.core(c).gdma_bytes());
+        ASSERT_EQ(bdc_n, cmd.core(c).bdc_cmd_count());
+        ASSERT_EQ(gdma_n, cmd.core(c).gdma_cmd_count());
+    }
+    ASSERT_EQ(sum_n, cfg.N);
+
+    // Ensure all 4 roles are tracked in PatchTable
+    size_t n_in = 0, n_out = 0, n_w = 0, n_q = 0;
+    for (const auto& s : cmd.patch_table()) {
+        if (s.role == PatchRole::Input) n_in++;
+        if (s.role == PatchRole::Output) n_out++;
+        if (s.role == PatchRole::Weight) n_w++;
+        if (s.role == PatchRole::ScaleZp) n_q++;
+    }
+    ASSERT_TRUE(n_in >= kCoreNum);
+    ASSERT_TRUE(n_out >= kCoreNum);
+    ASSERT_TRUE(n_w >= kCoreNum);
+    ASSERT_TRUE(n_q >= kCoreNum);
+
+    // Verify MULTI_FULLNET payload builds cleanly within 8192B TPU coprocessor limit
+    MultiFullnetRequest req;
+    req.inputs = {
+        {0x100000000ULL, make_tagged_addr(cfg.tag_input, 0), cfg.M * cfg.K * 2},
+        {0x101000000ULL, make_tagged_addr(cfg.tag_scale_zp, 0), cfg.N * (cfg.K / cfg.group_size) * 4},
+        {0x102000000ULL, make_tagged_addr(cfg.tag_weight, 0), cfg.N * (cfg.weight_bits == 4 ? cfg.K / 2 : cfg.K)},
+    };
+    req.outputs = {
+        {0x104000000ULL, make_tagged_addr(cfg.tag_output, 0), cfg.M * cfg.N * 2},
+    };
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        req.bdc_cmd_addrs[c] = 0x105000000ULL + c * 0x10000ULL;
+        req.gdma_cmd_addrs[c] = 0x105100000ULL + c * 0x10000ULL;
+        req.cmd_groups[c] = {{
+            static_cast<int32_t>(cmd.core(c).bdc_cmd_count()),
+            static_cast<int32_t>(cmd.core(c).gdma_cmd_count()),
+            static_cast<uint32_t>(cmd.core(c).bdc_bytes().size()),
+            static_cast<uint32_t>(cmd.core(c).gdma_bytes().size()),
+        }};
+    }
+    auto payload = build_multi_fullnet_payload(req);
+    ASSERT_TRUE(payload.size() > 0 && payload.size() <= kMaxMultiFullnetPayloadBytes);
+}
+
+} // namespace
+
+TEST_CASE(test_qwen3_06b_and_large_shapes_w4_g32) {
+    struct Shape { uint32_t K, N; };
+    const Shape shapes[] = {
+        {1024, 2048},   // attn_q
+        {1024, 1024},   // attn_k / attn_v
+        {2048, 1024},   // attn_output
+        {1024, 3072},   // ffn_gate / ffn_up
+        {3072, 1024},   // ffn_down
+        {4096, 4096},   // large 4K
+        {4096, 12288},  // large 4K x 12K
+        {12288, 4096},  // large 12K x 4K
+    };
+    for (const auto& s : shapes) {
+        for (uint32_t M : {1u, 16u, 32u, 64u}) {
+            Dq2MatMulConfig cfg;
+            cfg.M = M;
+            cfg.K = s.K;
+            cfg.N = s.N;
+            cfg.group_size = 32;
+            cfg.weight_bits = 4;
+            verify_config(cfg);
+        }
+    }
+}
+
+TEST_CASE(test_w8_g32_q6k_shapes) {
+    struct Shape { uint32_t K, N; };
+    const Shape shapes[] = {
+        {1024, 1024},
+        {3072, 1024},
+        {2048, 1024},
+        {4096, 4096},
+    };
+    for (const auto& s : shapes) {
+        for (uint32_t M : {1u, 16u, 64u}) {
+            Dq2MatMulConfig cfg;
+            cfg.M = M;
+            cfg.K = s.K;
+            cfg.N = s.N;
+            cfg.group_size = 32;
+            cfg.weight_bits = 8;
+            verify_config(cfg);
+        }
+    }
+}
+
+TEST_CASE(test_multi_k_tiling_and_unaligned_shapes) {
+    // Forced multi-K-tiling for both M=1 and M=64
+    for (uint32_t M : {1u, 64u}) {
+        Dq2MatMulConfig cfg;
+        cfg.M = M;
+        cfg.K = 2048;
+        cfg.N = 1024;
+        cfg.force_tk = 512;
+        verify_config(cfg);
+    }
+
+    // Odd M and unaligned N
+    Dq2MatMulConfig odd;
+    odd.M = 7;
+    odd.K = 256;
+    odd.N = 100;
+    verify_config(odd);
+}
+
+TEST_CASE(test_patch_table_layer_weight_swap) {
+    Dq2MatMulConfig cfg;
+    cfg.M = 1;
+    cfg.K = 1024;
+    cfg.N = 2048;
+    cfg.tag_weight = 7;
+    cfg.tag_scale_zp = 6;
+
+    MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg);
+
+    // Snapshot original GDMA buffers
+    std::array<std::vector<uint8_t>, kCoreNum> orig;
+    for (uint32_t c = 0; c < kCoreNum; ++c) orig[c] = cmd.core(c).gdma_bytes();
+
+    // Swap weights to layer 1 offsets inside slab (delta = +0x100000 for Weight, +0x20000 for ScaleZp)
+    auto t0 = std::chrono::steady_clock::now();
+    size_t pw = cmd.patch_addresses(PatchRole::Weight, 7, 0x100000ULL);
+    size_t pq = cmd.patch_addresses(PatchRole::ScaleZp, 6, 0x20000ULL);
+    double patch_us = std::chrono::duration<double, std::micro>(
+                          std::chrono::steady_clock::now() - t0)
+                          .count();
+
+    ASSERT_TRUE(pw > 0 && pq > 0);
+    ASSERT_TRUE(patch_us < 1000.0);
+
+    for (const auto& s : cmd.patch_table()) {
+        uint64_t addr = cmd.read_patched_addr(s);
+        if (s.role == PatchRole::Weight) {
+            ASSERT_EQ(extract_offset(addr), extract_offset(s.base_addr45) + 0x100000ULL);
+        } else if (s.role == PatchRole::ScaleZp) {
+            ASSERT_EQ(extract_offset(addr), extract_offset(s.base_addr45) + 0x20000ULL);
+        } else {
+            ASSERT_EQ(addr, s.base_addr45);
+        }
+    }
+
+    // Patch back to delta 0 -> must restore original GDMA bytes BIT-FOR-BIT!
+    cmd.patch_addresses(PatchRole::Weight, 7, 0);
+    cmd.patch_addresses(PatchRole::ScaleZp, 6, 0);
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        ASSERT_TRUE(cmd.core(c).gdma_bytes() == orig[c]);
+    }
+}
+
+int main() {
+    return test_fw::run_all("test_jit_matmul");
+}
