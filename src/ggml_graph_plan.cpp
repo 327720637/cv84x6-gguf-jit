@@ -685,56 +685,401 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     }
 
     // Walk backwards from the final node in cgraph!
-    // Typical ending:
-    //   [optional GET_ROWS(candidates, ARGMAX) / ARGMAX (--backend-sampling greedy)] ->
-    //   [optional ADD(lm_head, output_b)] -> MUL_MAT(output, norm_or_cropped) ->
-    //   [optional GET_ROWS(norm, out_ids)] -> MUL(RMS_NORM(last_layer_out), output_norm) ->
-    //   last_layer_out -> ... -> layer_0_inp (input_embd)
-    const ggml_tensor* cur = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), n_nodes - 1);
-    // Skip trailing side-effect CPY nodes if any (e.g. state copies appended after logits)
-    for (int i = n_nodes - 1; i >= 0; --i) {
-        const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
-        if (cand->op == GGML_OP_ARGMAX ||
-            (cand->op == GGML_OP_GET_ROWS && cand->src[1] && cand->src[1]->op == GGML_OP_ARGMAX) ||
-            cand->op == GGML_OP_MUL_MAT || cand->op == GGML_OP_ADD || cand->op == GGML_OP_MUL) {
-            cur = cand;
-            out.last_node_idx = i;
-            break;
-        }
-    }
-    if (!cur) return false;
-
-    // 0. Optional upstream --backend-sampling greedy tail:
-    //    (a) pure greedy: ARGMAX(reshape(view(pad(logits)))) or GET_ROWS(candidates, ARGMAX)
-    //    (b) temp=0 + greedy chain: GET_ROWS(max_idx=ARGMAX(pad(logits)), ARGMAX(GET_ROWS(logits, max_idx)))
-    auto unwrap_view_or_pad = [&](const ggml_tensor* t) -> const ggml_tensor* {
+    // Supports:
+    //   1. Plain LLM (no sampling tail): ends at lm_head (or output_norm or last layer)
+    //   2. Fused --backend-sampling tail (greedy AND stochastic: top_k / top_p / min_p / temp / dist in any order!)
+    //   3. Unrecognized tail ops after lm_head (e.g. penalties / logit_bias / multi-row sampling):
+    //      fuses the full LLM body up to logits_tensor (last_node_idx = idx(logits)) so fallback runs the tail safely!
+    auto unwrap_view_or_pad = [&](const ggml_tensor* t, int32_t& out_row) -> const ggml_tensor* {
+        out_row = 0;
         while (t != nullptr) {
-            t = unwrap_single_view(t);
-            if (t != nullptr && t->op == GGML_OP_PAD) {
-                t = t->src[0];
-            } else {
-                break;
+            if (t->op == GGML_OP_VIEW && t->src[0] && t->src[0]->nb[1] > 0 && t->view_offs > 0) {
+                out_row = static_cast<int32_t>(t->view_offs / t->src[0]->nb[1]);
             }
+            if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+                t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+                t = t->src[0] ? t->src[0] : t->view_src;
+                continue;
+            }
+            if (t->op == GGML_OP_PAD) {
+                t = t->src[0];
+                continue;
+            }
+            break;
         }
         return t;
     };
-    if (cur->op == GGML_OP_GET_ROWS && cur->src[0] && cur->src[1] && cur->src[1]->op == GGML_OP_ARGMAX) {
-        const ggml_tensor* cand_base = unwrap_single_view(cur->src[0]);
-        if (cand_base && cand_base->op == GGML_OP_ARGMAX && cand_base->src[0]) {
-            // temp=0 + greedy chain
-            out.sampled_token_tensor = cur;
-            out.sampled_candidates = cand_base;
-            out.sampled_logits_tensor = unwrap_single_view(cur->src[1]->src[0]);
-            out.sampled_is_temp0_greedy = true;
-            cur = unwrap_view_or_pad(cand_base->src[0]);
-        } else {
-            out.sampled_token_tensor = cur;
-            out.sampled_candidates = cur->src[0];
-            cur = unwrap_view_or_pad(cur->src[1]->src[0]);
+
+    // Helper: match Dist index subgraph:
+    //   idx = CAST(SCALE(CLAMP(SUM(STEP(SUB(CUMSUM(SOFT_MAX(x)), inp_uniform))), 1, n), -1, n), I32)
+    auto match_dist_idx = [&](const ggml_tensor* idx_node,
+                              const ggml_tensor*& out_logits_in,
+                              const ggml_tensor*& out_probs,
+                              const ggml_tensor*& out_uniform,
+                              std::unordered_set<const ggml_tensor*>& visited) -> bool {
+        const ggml_tensor* cast_n = unwrap_single_view(idx_node);
+        if (!cast_n || cast_n->op != GGML_OP_CPY || cast_n->type != GGML_TYPE_I32 || !cast_n->src[0]) return false;
+        const ggml_tensor* sc = unwrap_single_view(cast_n->src[0]);
+        if (!sc || sc->op != GGML_OP_SCALE || !sc->src[0]) return false;
+        const ggml_tensor* cl = unwrap_single_view(sc->src[0]);
+        if (!cl || cl->op != GGML_OP_CLAMP || !cl->src[0]) return false;
+        const ggml_tensor* sm = unwrap_single_view(cl->src[0]);
+        if (!sm || sm->op != GGML_OP_SUM || !sm->src[0]) return false;
+        const ggml_tensor* st = unwrap_single_view(sm->src[0]);
+        if (!st || st->op != GGML_OP_UNARY || ggml_get_unary_op(st) != GGML_UNARY_OP_STEP || !st->src[0]) return false;
+        const ggml_tensor* sb = unwrap_single_view(st->src[0]);
+        if (!sb || sb->op != GGML_OP_SUB || !sb->src[0] || !sb->src[1]) return false;
+        const ggml_tensor* cs = unwrap_single_view(sb->src[0]);
+        if (!cs || cs->op != GGML_OP_CUMSUM || !cs->src[0]) return false;
+        const ggml_tensor* sfx = unwrap_single_view(cs->src[0]);
+        if (!sfx || sfx->op != GGML_OP_SOFT_MAX || !sfx->src[0] || sfx->src[1] != nullptr) return false;
+        const ggml_tensor* unif = sb->src[1];
+        if (!unif || unif->type != GGML_TYPE_F32 || ggml_nelements(unif) != 1) return false;
+
+        visited.insert(cast_n); visited.insert(sc); visited.insert(cl);
+        visited.insert(sm); visited.insert(st); visited.insert(sb);
+        visited.insert(cs); visited.insert(sfx);
+        out_logits_in = sfx->src[0];
+        out_probs = sfx;
+        out_uniform = unif;
+        return true;
+    };
+
+    // Helper: try matching one stochastic/greedy sampler stage backwards from `lcur`
+    auto try_peel_sampling_stage = [&](const ggml_tensor*& lcur,
+                                       const ggml_tensor*& cand_cur,
+                                       std::vector<SamplingStage>& rev_stages,
+                                       std::unordered_set<const ggml_tensor*>& visited) -> bool {
+        const ggml_tensor* n = unwrap_single_view(lcur);
+        if (!n) return false;
+
+        // 1. Temp: SCALE(x, inv_temp, bias == 0)
+        if (n->op == GGML_OP_SCALE && n->src[0] && op_param_f32(n, 1) == 0.0f) {
+            float inv_t = op_param_f32(n, 0);
+            if (inv_t > 0.0f && std::isfinite(inv_t)) {
+                visited.insert(n);
+                SamplingStage st;
+                st.kind = SamplingStage::Kind::Temp;
+                st.param = inv_t;
+                rev_stages.push_back(st);
+                lcur = n->src[0];
+                return true;
+            }
         }
-    } else if (cur->op == GGML_OP_ARGMAX && cur->src[0]) {
-        out.sampled_token_tensor = cur;
-        cur = unwrap_view_or_pad(cur->src[0]);
+
+        // 2. TopK: GET_ROWS(x, TOP_K(x, k))
+        if (n->op == GGML_OP_GET_ROWS && n->src[0] && n->src[1] && n->src[1]->op == GGML_OP_TOP_K) {
+            const ggml_tensor* tk = n->src[1];
+            const ggml_tensor* x0 = unwrap_single_view(n->src[0]);
+            const ggml_tensor* x1 = unwrap_single_view(tk->src[0]);
+            if (x0 && x0 == x1) {
+                // If cand_cur was propagated through top_k, also mark candidate GET_ROWS visited
+                if (cand_cur) {
+                    const ggml_tensor* cu = unwrap_single_view(cand_cur);
+                    if (cu == tk) {
+                        cand_cur = nullptr;
+                    } else if (cu && cu->op == GGML_OP_GET_ROWS && cu->src[1] == tk) {
+                        visited.insert(cu);
+                        cand_cur = cu->src[0];
+                    }
+                }
+                visited.insert(n);
+                visited.insert(tk);
+                SamplingStage st;
+                st.kind = SamplingStage::Kind::TopK;
+                st.k = static_cast<int32_t>(tk->ne[0]);
+                rev_stages.push_back(st);
+                lcur = x0;
+                return true;
+            }
+        }
+
+        // 3. TempZeroGreedy: GET_ROWS(x, ARGMAX(x))
+        if (n->op == GGML_OP_GET_ROWS && n->src[0] && n->src[1] && n->src[1]->op == GGML_OP_ARGMAX) {
+            const ggml_tensor* am = n->src[1];
+            const ggml_tensor* x0 = unwrap_single_view(n->src[0]);
+            const ggml_tensor* x1 = unwrap_single_view(am->src[0]);
+            if (x0 && x0 == x1) {
+                if (cand_cur) {
+                    const ggml_tensor* cu = unwrap_single_view(cand_cur);
+                    if (cu == am) {
+                        cand_cur = nullptr;
+                    } else if (cu && cu->op == GGML_OP_GET_ROWS && cu->src[1] == am) {
+                        visited.insert(cu);
+                        cand_cur = cu->src[0];
+                    }
+                }
+                visited.insert(n);
+                visited.insert(am);
+                SamplingStage st;
+                st.kind = SamplingStage::Kind::TempZeroGreedy;
+                rev_stages.push_back(st);
+                lcur = x0;
+                return true;
+            }
+        }
+
+        // 4. MinP or TopP: ADD(x_or_sorted, LOG(mask))
+        if (n->op == GGML_OP_ADD && n->src[0] && n->src[1]) {
+            const ggml_tensor* log_n = nullptr;
+            const ggml_tensor* val_n = nullptr;
+            if (n->src[1]->op == GGML_OP_LOG) {
+                log_n = n->src[1]; val_n = n->src[0];
+            } else if (n->src[0]->op == GGML_OP_LOG) {
+                log_n = n->src[0]; val_n = n->src[1];
+            }
+            if (log_n && val_n && log_n->src[0]) {
+                const ggml_tensor* mask_u = unwrap_single_view(log_n->src[0]);
+                // 4a. MinP: mask = STEP(SUB(x, SCALE(GET_ROWS(x, ARGMAX(x)), 1.0, log_p)))
+                if (mask_u && mask_u->op == GGML_OP_UNARY &&
+                    ggml_get_unary_op(mask_u) == GGML_UNARY_OP_STEP && mask_u->src[0]) {
+                    const ggml_tensor* sb = unwrap_single_view(mask_u->src[0]);
+                    if (sb && sb->op == GGML_OP_SUB && sb->src[0] && sb->src[1] &&
+                        unwrap_single_view(sb->src[0]) == unwrap_single_view(val_n)) {
+                        const ggml_tensor* th = unwrap_single_view(sb->src[1]);
+                        if (th && th->op == GGML_OP_SCALE && th->src[0] &&
+                            std::fabs(op_param_f32(th, 0) - 1.0f) < 1e-6f) {
+                            const ggml_tensor* ml = unwrap_single_view(th->src[0]);
+                            if (ml && ml->op == GGML_OP_GET_ROWS && ml->src[0] && ml->src[1] &&
+                                ml->src[1]->op == GGML_OP_ARGMAX &&
+                                unwrap_single_view(ml->src[0]) == unwrap_single_view(val_n) &&
+                                unwrap_single_view(ml->src[1]->src[0]) == unwrap_single_view(val_n)) {
+                                visited.insert(n); visited.insert(log_n); visited.insert(mask_u);
+                                visited.insert(sb); visited.insert(th); visited.insert(ml);
+                                visited.insert(ml->src[1]);
+                                SamplingStage st;
+                                st.kind = SamplingStage::Kind::MinP;
+                                st.param = op_param_f32(th, 1); // logf(p)
+                                rev_stages.push_back(st);
+                                lcur = val_n;
+                                return true;
+                            }
+                        }
+                    }
+                }
+                // 4b. TopP: val_n = GET_ROWS(x, sorted_idx=ARGSORT(x, DESC)),
+                //           mask = SET_ROWS(STEP(SCALE(CUMSUM(SOFT_MAX(val_n)), -1, p)), ones, CAST(CLAMP(SUM(STEP))))
+                const ggml_tensor* val_u = unwrap_single_view(val_n);
+                if (mask_u && mask_u->op == GGML_OP_SET_ROWS && mask_u->src[0] && mask_u->src[1] && mask_u->src[2] &&
+                    val_u && val_u->op == GGML_OP_GET_ROWS && val_u->src[0] && val_u->src[1] &&
+                    val_u->src[1]->op == GGML_OP_ARGSORT) {
+                    const ggml_tensor* sidx = val_u->src[1];
+                    const ggml_tensor* x0 = unwrap_single_view(val_u->src[0]);
+                    const ggml_tensor* x1 = unwrap_single_view(sidx->src[0]);
+                    const ggml_tensor* step_n = unwrap_single_view(mask_u->src[2]);
+                    if (x0 && x0 == x1 && step_n && step_n->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(step_n) == GGML_UNARY_OP_STEP && step_n->src[0]) {
+                        const ggml_tensor* cdf_sc = unwrap_single_view(step_n->src[0]);
+                        if (cdf_sc && cdf_sc->op == GGML_OP_SCALE && cdf_sc->src[0] &&
+                            std::fabs(op_param_f32(cdf_sc, 0) + 1.0f) < 1e-6f) {
+                            const ggml_tensor* cs = unwrap_single_view(cdf_sc->src[0]);
+                            if (cs && cs->op == GGML_OP_CUMSUM && cs->src[0]) {
+                                const ggml_tensor* sfx = unwrap_single_view(cs->src[0]);
+                                if (sfx && sfx->op == GGML_OP_SOFT_MAX && sfx->src[0] &&
+                                    unwrap_single_view(sfx->src[0]) == val_u) {
+                                    // Mark all auxiliary nodes of TopP visited (ones, idxf_cast, clamp, sum)
+                                    const ggml_tensor* ones_n = unwrap_single_view(mask_u->src[0]);
+                                    const ggml_tensor* cast_n = unwrap_single_view(mask_u->src[1]);
+                                    if (ones_n) visited.insert(ones_n);
+                                    if (cast_n) {
+                                        visited.insert(cast_n);
+                                        if (cast_n->src[0]) {
+                                            const ggml_tensor* cl = unwrap_single_view(cast_n->src[0]);
+                                            if (cl) {
+                                                visited.insert(cl);
+                                                if (cl->src[0]) visited.insert(unwrap_single_view(cl->src[0]));
+                                            }
+                                        }
+                                    }
+                                    if (cand_cur) {
+                                        const ggml_tensor* cu = unwrap_single_view(cand_cur);
+                                        if (cu == sidx) {
+                                            cand_cur = nullptr;
+                                        } else if (cu && cu->op == GGML_OP_GET_ROWS && cu->src[1] == sidx) {
+                                            visited.insert(cu);
+                                            cand_cur = cu->src[0];
+                                        }
+                                    }
+                                    visited.insert(n); visited.insert(log_n); visited.insert(mask_u);
+                                    visited.insert(step_n); visited.insert(cdf_sc); visited.insert(cs);
+                                    visited.insert(sfx); visited.insert(val_u); visited.insert(sidx);
+                                    SamplingStage st;
+                                    st.kind = SamplingStage::Kind::TopP;
+                                    st.param = op_param_f32(cdf_sc, 1); // p
+                                    rev_stages.push_back(st);
+                                    lcur = x0;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return false;
+    };
+
+    // Locate candidate terminal node (sampling tail OR lm_head / output_norm / layer)
+    const ggml_tensor* cur = nullptr;
+    out.last_node_idx = n_nodes - 1;
+
+    // Attempt 1: try matching a complete --backend-sampling tail (greedy or stochastic)
+    {
+        const ggml_tensor* term = nullptr;
+        for (int i = n_nodes - 1; i >= 0; --i) {
+            const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+            if (cand->op == GGML_OP_ARGMAX ||
+                (cand->op == GGML_OP_GET_ROWS && cand->src[1] &&
+                 (cand->src[1]->op == GGML_OP_ARGMAX ||
+                  (cand->src[1]->op == GGML_OP_CPY && cand->src[1]->type == GGML_TYPE_I32))) ||
+                (cand->op == GGML_OP_CPY && cand->type == GGML_TYPE_I32)) {
+                term = cand;
+                break;
+            }
+            // Stop searching if we already hit a quantized MUL_MAT (that's lm_head, no sampling tail)
+            if (cand->op == GGML_OP_MUL_MAT && cand->src[0] && is_quantized_mm_weight(cand->src[0])) {
+                break;
+            }
+        }
+
+        if (term != nullptr) {
+            std::unordered_set<const ggml_tensor*> tail_visited;
+            std::vector<SamplingStage> rev_stages;
+            const ggml_tensor* lcur = nullptr;
+            const ggml_tensor* cand_cur = nullptr;
+            const ggml_tensor* probs_out = nullptr;
+            const ggml_tensor* logits_out = nullptr;
+            const ggml_tensor* cands_out = nullptr;
+            bool ok_term = false;
+
+            if (term->op == GGML_OP_ARGMAX && term->src[0]) {
+                tail_visited.insert(term);
+                lcur = term->src[0];
+                logits_out = unwrap_single_view(lcur);
+                SamplingStage st;
+                st.kind = SamplingStage::Kind::Greedy;
+                rev_stages.push_back(st);
+                ok_term = true;
+            } else if (term->op == GGML_OP_GET_ROWS && term->src[0] && term->src[1] &&
+                       term->src[1]->op == GGML_OP_ARGMAX && term->src[1]->src[0]) {
+                tail_visited.insert(term);
+                tail_visited.insert(term->src[1]);
+                cand_cur = term->src[0];
+                cands_out = unwrap_single_view(cand_cur);
+                lcur = term->src[1]->src[0];
+                logits_out = unwrap_single_view(lcur);
+                SamplingStage st;
+                st.kind = SamplingStage::Kind::Greedy;
+                rev_stages.push_back(st);
+                ok_term = true;
+            } else {
+                const ggml_tensor* idx_n = term;
+                if (term->op == GGML_OP_GET_ROWS && term->src[0] && term->src[1]) {
+                    tail_visited.insert(term);
+                    cand_cur = term->src[0];
+                    cands_out = unwrap_single_view(cand_cur);
+                    idx_n = term->src[1];
+                }
+                const ggml_tensor *dl = nullptr, *dp = nullptr, *du = nullptr;
+                if (match_dist_idx(idx_n, dl, dp, du, tail_visited)) {
+                    lcur = dl;
+                    probs_out = dp;
+                    logits_out = unwrap_single_view(dl);
+                    SamplingStage st;
+                    st.kind = SamplingStage::Kind::Dist;
+                    st.inp_uniform = du;
+                    rev_stages.push_back(st);
+                    ok_term = true;
+                }
+            }
+
+            if (ok_term && lcur) {
+                while (try_peel_sampling_stage(lcur, cand_cur, rev_stages, tail_visited)) {
+                }
+                int32_t row = 0;
+                const ggml_tensor* base_logits = unwrap_view_or_pad(lcur, row);
+                const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
+                if (base_logits && row == 0 && base_logits->ne[1] == 1 &&
+                    match_linear(base_logits, lw, lb, lx) &&
+                    is_quantized_mm_weight(lw)) {
+                    // Verify no unrecognized ops appear AFTER term!
+                    auto it_t = node_idx.find(term);
+                    auto it_l = node_idx.find(base_logits);
+                    bool clean_tail = (it_t != node_idx.end() && it_l != node_idx.end());
+                    if (clean_tail) {
+                        for (int k = it_t->second + 1; k < n_nodes; ++k) {
+                            const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                            if (nk->op == GGML_OP_VIEW || nk->op == GGML_OP_RESHAPE ||
+                                nk->op == GGML_OP_PERMUTE || nk->op == GGML_OP_TRANSPOSE ||
+                                nk->op == GGML_OP_PAD || nk->op == GGML_OP_NONE) {
+                                continue;
+                            }
+                            if (tail_visited.find(nk) == tail_visited.end()) {
+                                clean_tail = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (clean_tail) {
+                        std::reverse(rev_stages.begin(), rev_stages.end());
+                        out.sampling_tail.valid = true;
+                        out.sampling_tail.stages = std::move(rev_stages);
+                        out.sampling_tail.sampled_token = term;
+                        out.sampling_tail.sampled_probs = probs_out;
+                        out.sampling_tail.sampled_logits = logits_out;
+                        out.sampling_tail.sampled_candidates = cands_out;
+                        out.sampling_tail.logits_row = row;
+
+                        // Maintain legacy greedy fields for compatibility with existing callers/tests
+                        out.sampled_token_tensor = term;
+                        out.sampled_candidates = cands_out;
+                        out.sampled_logits_tensor = logits_out;
+                        out.sampled_is_temp0_greedy =
+                            (out.sampling_tail.stages.size() == 2 &&
+                             out.sampling_tail.stages[0].kind == SamplingStage::Kind::TempZeroGreedy &&
+                             out.sampling_tail.stages[1].kind == SamplingStage::Kind::Greedy);
+                        cur = base_logits;
+                        out.last_node_idx = n_nodes - 1;
+                    } else {
+                        // Unrecognized or multi-row sampling tail: fuse LLM up to base_logits,
+                        // let fallback execute nodes [it_l->second + 1 .. n_nodes - 1]!
+                        cur = base_logits;
+                        out.last_node_idx = (it_l != node_idx.end()) ? it_l->second : (n_nodes - 1);
+                    }
+                }
+            }
+        }
+    }
+
+    // Attempt 2: no matched sampling tail — find the last lm_head / output_norm / layer node!
+    if (!cur) {
+        // First look backwards for a quantized lm_head linear (handles unrecognized sampler tails cleanly!)
+        for (int i = n_nodes - 1; i >= 0; --i) {
+            const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+            const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
+            if (match_linear(cand, lw, lb, lx) && is_quantized_mm_weight(lw)) {
+                // Only stop at a linear whose input is RMSNorm or cropped RMSNorm (i.e. lm_head!)
+                const ggml_tensor* dummy_ids = nullptr;
+                const ggml_tensor* pre_x = unwrap_single_view(unwrap_optional_crop(unwrap_single_view(lx), dummy_ids));
+                const ggml_tensor *rx = nullptr, *rw = nullptr;
+                float reps = 0.0f;
+                if (match_rmsnorm_mul(pre_x, rx, rw, reps)) {
+                    cur = cand;
+                    out.last_node_idx = i;
+                    break;
+                }
+            }
+        }
+        if (!cur) {
+            for (int i = n_nodes - 1; i >= 0; --i) {
+                const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+                if (cand->op == GGML_OP_MUL_MAT || cand->op == GGML_OP_ADD || cand->op == GGML_OP_MUL) {
+                    cur = cand;
+                    out.last_node_idx = i;
+                    break;
+                }
+            }
+        }
     }
     if (!cur) return false;
 
@@ -903,6 +1248,25 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     out.layers = std::move(rev_layers);
     out.input_embd = cur;
     if (!out.input_embd || out.input_embd->type != GGML_TYPE_F32) return false;
+
+    // Detect fused input GET_ROWS(tok_embd, inp_tokens) [* optional scale]
+    {
+        const ggml_tensor* emb_node = unwrap_single_view(out.input_embd);
+        float emb_scale = 1.0f;
+        if (emb_node && emb_node->op == GGML_OP_SCALE && emb_node->src[0] &&
+            op_param_f32(emb_node, 1) == 0.0f) {
+            emb_scale = op_param_f32(emb_node, 0);
+            emb_node = unwrap_single_view(emb_node->src[0]);
+        }
+        if (emb_node && emb_node->op == GGML_OP_GET_ROWS && emb_node->src[0] && emb_node->src[1] &&
+            emb_node->src[1]->type == GGML_TYPE_I32 &&
+            is_supported_mm_weight_type(emb_node->src[0]->type)) {
+            out.has_fused_get_rows = true;
+            out.tok_embd_weight = emb_node->src[0];
+            out.tok_embd_ids = emb_node->src[1];
+            out.tok_embd_scale = emb_scale;
+        }
+    }
 
     out.hidden_size = static_cast<uint32_t>(out.input_embd->ne[0]);
     out.M = static_cast<uint32_t>(out.input_embd->ne[1]);
@@ -1362,6 +1726,155 @@ inline void rope_yarn_eval(float theta_extrap, float freq_scale, const float cor
 }
 
 } // namespace
+
+bool RopeFreqTable::matches(const RopeOpSpec& s, uint32_t hd, const float* ff) const {
+    return valid && n_dims == s.n_dims && mode == s.mode && no_trunc == s.no_trunc &&
+           n_ctx_orig == s.n_ctx_orig && freq_base == s.freq_base &&
+           freq_scale == s.freq_scale && ext_factor == s.ext_factor &&
+           attn_factor == s.attn_factor && beta_fast == s.beta_fast &&
+           beta_slow == s.beta_slow && head_dim == hd &&
+           freq_factors_ptr == static_cast<const void*>(ff) &&
+           sections[0] == s.sections[0] && sections[1] == s.sections[1] &&
+           sections[2] == s.sections[2] && sections[3] == s.sections[3];
+}
+
+void build_rope_freq_table(const RopeOpSpec& spec, const float* freq_factors,
+                           uint32_t head_dim, RopeFreqTable& table) {
+    table = RopeFreqTable{};
+    table.valid = true;
+    table.n_dims = spec.n_dims;
+    table.mode = spec.mode;
+    table.no_trunc = spec.no_trunc;
+    table.n_ctx_orig = spec.n_ctx_orig;
+    table.freq_base = spec.freq_base;
+    table.freq_scale = spec.freq_scale;
+    table.ext_factor = spec.ext_factor;
+    table.attn_factor = spec.attn_factor;
+    table.beta_fast = spec.beta_fast;
+    table.beta_slow = spec.beta_slow;
+    for (int i = 0; i < 4; ++i) table.sections[i] = spec.sections[i];
+    table.head_dim = head_dim;
+    table.freq_factors_ptr = static_cast<const void*>(freq_factors);
+
+    const bool is_vision = (spec.mode == GGML_ROPE_TYPE_VISION);
+    const bool is_imrope = (spec.mode == GGML_ROPE_TYPE_IMROPE);
+    const bool mrope_used = (spec.mode & GGML_ROPE_TYPE_MROPE) != 0;
+
+    const int n_dims = is_vision ? static_cast<int>(head_dim / 2u)
+                                 : ((spec.n_dims > 0) ? spec.n_dims : static_cast<int>(head_dim));
+    const uint32_t out_pairs = is_vision ? (head_dim / 2u) : static_cast<uint32_t>(n_dims / 2);
+    table.out_pairs = out_pairs;
+    table.inv_freq.resize(out_pairs);
+    table.mrope_axis.assign(out_pairs, 0u);
+
+    const double theta_scale = std::pow(static_cast<double>(spec.freq_base), -2.0 / static_cast<double>(n_dims));
+    float corr_dims[2] = {0.0f, 0.0f};
+    if (spec.ext_factor != 0.0f && spec.n_ctx_orig > 0) {
+        yarn_corr_dims(n_dims, spec.n_ctx_orig, spec.freq_base,
+                       spec.beta_fast, spec.beta_slow, spec.no_trunc == 0, corr_dims);
+    }
+    table.eff_mscale = spec.attn_factor;
+    if (spec.ext_factor != 0.0f) {
+        table.eff_mscale *= 1.0f + 0.1f * std::log(1.0f / spec.freq_scale);
+    }
+
+    const int sect_dims = spec.sections[0] + spec.sections[1] + spec.sections[2] + spec.sections[3];
+    const int sec_w = spec.sections[0] + spec.sections[1];
+    const int sec_e = sec_w + spec.sections[2];
+
+    double pow_val[4] = {1.0, 1.0, 1.0, 1.0};
+    for (uint32_t i = 0; i < out_pairs; ++i) {
+        const float ff = freq_factors ? freq_factors[i] : 1.0f;
+        uint8_t axis = 0;
+        if (mrope_used) {
+            const int sector = (sect_dims > 0) ? (static_cast<int>(i) % sect_dims) : 0;
+            if (is_vision) {
+                if (sector == 0) pow_val[0] = 1.0;
+                else if (sector == spec.sections[0]) pow_val[1] = 1.0;
+                else if (sector == sec_w) pow_val[2] = 1.0;
+                else if (sector == sec_e) pow_val[3] = 1.0;
+            }
+            if (is_imrope) {
+                if (sector % 3 == 1 && sector < 3 * spec.sections[1]) axis = 1;
+                else if (sector % 3 == 2 && sector < 3 * spec.sections[2]) axis = 2;
+                else if (sector % 3 == 0 && sector < 3 * spec.sections[0]) axis = 0;
+                else axis = 3;
+            } else {
+                if (sector >= spec.sections[0] && sector < sec_w) axis = 1;
+                else if (sector >= sec_w && sector < sec_e) axis = 2;
+                else if (sector >= sec_e) axis = 3;
+                else axis = 0;
+            }
+        }
+        table.mrope_axis[i] = axis;
+        float base_f = static_cast<float>(pow_val[axis]) / ff;
+        float eff_f = spec.freq_scale * base_f;
+        if (spec.ext_factor != 0.0f) {
+            float ramp_mix = yarn_ramp(corr_dims[0], corr_dims[1], static_cast<int>(2u * i)) * spec.ext_factor;
+            eff_f = eff_f * (1.0f - ramp_mix) + base_f * ramp_mix;
+        }
+        table.inv_freq[i] = eff_f;
+        for (int a = 0; a < 4; ++a) pow_val[a] *= theta_scale;
+    }
+}
+
+void compute_ggml_rope_cos_sin_fast(const RopeFreqTable& table,
+                                    const int32_t* pos_data,
+                                    uint32_t M,
+                                    float* out_cos,
+                                    float* out_sin) {
+    const bool mrope_used = (table.mode & GGML_ROPE_TYPE_MROPE) != 0;
+    const uint32_t P = table.out_pairs;
+    const float ms = table.eff_mscale;
+    const bool unit_ms = (ms == 1.0f);
+    const float* invf = table.inv_freq.data();
+
+    if (!mrope_used) {
+        for (uint32_t m = 0; m < M; ++m) {
+            const float pos = static_cast<float>(pos_data[m]);
+            float* c_row = out_cos + static_cast<size_t>(m) * P;
+            float* s_row = out_sin + static_cast<size_t>(m) * P;
+            if (unit_ms) {
+                for (uint32_t i = 0; i < P; ++i) {
+                    const float th = pos * invf[i];
+                    c_row[i] = std::cos(th);
+                    s_row[i] = std::sin(th);
+                }
+            } else {
+                for (uint32_t i = 0; i < P; ++i) {
+                    const float th = pos * invf[i];
+                    c_row[i] = std::cos(th) * ms;
+                    s_row[i] = std::sin(th) * ms;
+                }
+            }
+        }
+    } else {
+        const uint8_t* axes = table.mrope_axis.data();
+        for (uint32_t m = 0; m < M; ++m) {
+            const float p4[4] = {
+                static_cast<float>(pos_data[m]),
+                static_cast<float>(pos_data[m + M]),
+                static_cast<float>(pos_data[m + 2u * M]),
+                static_cast<float>(pos_data[m + 3u * M]),
+            };
+            float* c_row = out_cos + static_cast<size_t>(m) * P;
+            float* s_row = out_sin + static_cast<size_t>(m) * P;
+            if (unit_ms) {
+                for (uint32_t i = 0; i < P; ++i) {
+                    const float th = p4[axes[i]] * invf[i];
+                    c_row[i] = std::cos(th);
+                    s_row[i] = std::sin(th);
+                }
+            } else {
+                for (uint32_t i = 0; i < P; ++i) {
+                    const float th = p4[axes[i]] * invf[i];
+                    c_row[i] = std::cos(th) * ms;
+                    s_row[i] = std::sin(th) * ms;
+                }
+            }
+        }
+    }
+}
 
 void compute_ggml_rope_cos_sin(const RopeOpSpec& spec,
                                const int32_t* pos_data,

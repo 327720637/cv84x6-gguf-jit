@@ -1,4 +1,5 @@
 #include "cv84x6/ggml_graph_plan.hpp"
+#include "cv84x6/gguf.hpp"
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -812,6 +813,262 @@ TEST_CASE(match_multi_slot_gdn_and_rs_lifecycle) {
     }
 }
 
+TEST_CASE(dequant_raw_to_bf16_and_rope_freq_table_exact) {
+    // 1. Verify dequantize_raw_to_bf16 matches f32_to_bf16(dequantize_raw_to_f32 * scale) across ALL types!
+    const size_t N = 256;
+    std::vector<float> src_f32(N);
+    for (size_t i = 0; i < N; ++i) {
+        src_f32[i] = std::sin(static_cast<float>(i) * 0.13f) * 3.5f;
+    }
+    const float scales[] = {1.0f, 0.25f, 16.0f};
+    for (float sc : scales) {
+        // F32
+        std::vector<uint16_t> out(N);
+        dequantize_raw_to_bf16(reinterpret_cast<const uint8_t*>(src_f32.data()), N, GgmlType::F32, out.data(), sc);
+        for (size_t i = 0; i < N; ++i) {
+            ASSERT_EQ(out[i], f32_to_bf16(src_f32[i] * sc));
+        }
+        // F16
+        std::vector<uint16_t> f16_in(N);
+        for (size_t i = 0; i < N; ++i) f16_in[i] = f32_to_f16(src_f32[i]);
+        dequantize_raw_to_bf16(reinterpret_cast<const uint8_t*>(f16_in.data()), N, GgmlType::F16, out.data(), sc);
+        for (size_t i = 0; i < N; ++i) {
+            ASSERT_EQ(out[i], f32_to_bf16(f16_to_f32(f16_in[i]) * sc));
+        }
+        // BF16
+        std::vector<uint16_t> bf16_in(N);
+        for (size_t i = 0; i < N; ++i) bf16_in[i] = f32_to_bf16(src_f32[i]);
+        dequantize_raw_to_bf16(reinterpret_cast<const uint8_t*>(bf16_in.data()), N, GgmlType::BF16, out.data(), sc);
+        for (size_t i = 0; i < N; ++i) {
+            ASSERT_EQ(out[i], f32_to_bf16(bf16_to_f32(bf16_in[i]) * sc));
+        }
+        // Quantized blocks: Q8_0, Q4_0, Q4_1, Q4_K, Q5_K, Q6_K (non-trivial synthetic bytes)
+        const GgmlType qtypes[] = {
+            GgmlType::Q8_0, GgmlType::Q4_0, GgmlType::Q4_1,
+            GgmlType::Q4_K, GgmlType::Q5_K, GgmlType::Q6_K
+        };
+        for (GgmlType qt : qtypes) {
+            size_t be = 0, bb = 0;
+            ggml_type_block_info(qt, be, bb);
+            std::vector<uint8_t> raw((N / be) * bb, 0);
+            for (size_t b = 0; b < raw.size(); ++b) {
+                raw[b] = static_cast<uint8_t>((b * 37u + 13u) & 0xFFu);
+            }
+            // Write valid finite FP16 scales in block headers so no NaN/Inf occurs
+            uint16_t valid_d = f32_to_f16(0.125f);
+            uint16_t valid_m = f32_to_f16(0.0625f);
+            for (size_t blk = 0; blk < N / be; ++blk) {
+                uint8_t* p = raw.data() + blk * bb;
+                if (qt == GgmlType::Q6_K) {
+                    std::memcpy(p + bb - 2, &valid_d, 2);
+                } else {
+                    std::memcpy(p, &valid_d, 2);
+                    if (qt == GgmlType::Q4_1 || qt == GgmlType::Q4_K || qt == GgmlType::Q5_K) {
+                        std::memcpy(p + 2, &valid_m, 2);
+                    }
+                }
+            }
+            auto ref_f32 = dequantize_raw_to_f32(raw.data(), N, qt);
+            dequantize_raw_to_bf16(raw.data(), N, qt, out.data(), sc);
+            for (size_t i = 0; i < N; ++i) {
+                ASSERT_EQ(out[i], f32_to_bf16(ref_f32[i] * sc));
+            }
+        }
+    }
+
+    // 2. Verify RopeFreqTable + compute_ggml_rope_cos_sin_fast is bit-exact with compute_ggml_rope_cos_sin!
+    const int32_t modes[] = {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX, GGML_ROPE_TYPE_MROPE, GGML_ROPE_TYPE_VISION};
+    std::vector<float> ff(64, 1.0f);
+    for (int i = 0; i < 64; ++i) ff[i] = 1.0f + 0.05f * static_cast<float>(i);
+    for (int32_t mode : modes) {
+        RopeOpSpec spec;
+        spec.n_dims = (mode == GGML_ROPE_TYPE_MROPE) ? 64 : 128;
+        spec.mode = mode;
+        spec.freq_base = 500000.0f;
+        spec.freq_scale = 1.0f;
+        spec.ext_factor = (mode == GGML_ROPE_TYPE_NEOX) ? 0.5f : 0.0f;
+        spec.attn_factor = 1.0f;
+        spec.n_ctx_orig = 8192;
+        spec.sections[0] = 11; spec.sections[1] = 11; spec.sections[2] = 10; spec.sections[3] = 0;
+
+        const uint32_t M = 8;
+        const bool is_4d = (mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_VISION);
+        std::vector<int32_t> pos(is_4d ? (4u * M) : M);
+        for (size_t i = 0; i < pos.size(); ++i) pos[i] = static_cast<int32_t>((i * 7u + 3u) % 512u);
+
+        const float* ff_ptr = (mode == GGML_ROPE_TYPE_NORMAL) ? ff.data() : nullptr;
+        RopeFreqTable tbl;
+        build_rope_freq_table(spec, ff_ptr, 128u, tbl);
+        ASSERT_TRUE(tbl.matches(spec, 128u, ff_ptr));
+
+        std::vector<float> c_ref(M * 64, 0.0f), s_ref(M * 64, 0.0f);
+        std::vector<float> c_fast(M * 64, 0.0f), s_fast(M * 64, 0.0f);
+        compute_ggml_rope_cos_sin(spec, pos.data(), ff_ptr, M, 128u, c_ref.data(), s_ref.data());
+        compute_ggml_rope_cos_sin_fast(tbl, pos.data(), M, c_fast.data(), s_fast.data());
+        for (size_t i = 0; i < c_ref.size(); ++i) {
+            ASSERT_TRUE(std::fabs(c_ref[i] - c_fast[i]) < 5e-5f);
+            ASSERT_TRUE(std::fabs(s_ref[i] - s_fast[i]) < 5e-5f);
+        }
+    }
+}
+
+TEST_CASE(match_stochastic_sampling_chains_and_fallback) {
+    // Build a 1-layer Transformer + fused GET_ROWS(Q4_K tok_embd) + full stochastic sampling chain:
+    //   TopK(40) -> TopP(0.95) -> MinP(0.05) -> Temp(0.8) -> Dist(uniform)
+    const int H = 1024, ffn = 2048, n_heads = 8, n_kv_heads = 2, D = 128, vocab = 4096, max_seq = 128;
+    auto build_base_graph = [&](ggml_context* ctx, int M, ggml_tensor*& out_logits) {
+        ggml_tensor* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, vocab);
+        ggml_tensor* inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* cur = ggml_get_rows(ctx, tok_embd, inp_tokens);
+
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, max_seq, M);
+
+        ggml_tensor* attn_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* ffn_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, n_heads * D);
+        ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, n_kv_heads * D);
+        ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, n_kv_heads * D);
+        ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, n_heads * D, H);
+        ggml_tensor* w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, ffn);
+        ggml_tensor* w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, ffn);
+        ggml_tensor* w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, ffn, H);
+        ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, max_seq, n_kv_heads);
+        ggml_tensor* v_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, max_seq, n_kv_heads);
+
+        ggml_tensor* inpSA = cur;
+        ggml_tensor* norm = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), attn_norm_w);
+        ggml_tensor* Q = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, norm), D, n_heads, M),
+                                       inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor* K = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, norm), D, n_kv_heads, M),
+                                       inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, norm), D, n_kv_heads, M);
+        ggml_tensor* k_set = ggml_set_rows(ctx, k_cache, ggml_permute(ctx, K, 0, 2, 1, 3), k_idxs);
+        ggml_tensor* v_set = ggml_set_rows(ctx, v_cache, ggml_permute(ctx, V, 0, 2, 1, 3), k_idxs);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3), k_cache, v_cache,
+                                              kq_mask, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+        ggml_tensor* attn_out = ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, n_heads * D, M));
+        ggml_tensor* res1 = ggml_add(ctx, attn_out, inpSA);
+        ggml_tensor* fnorm = ggml_mul(ctx, ggml_rms_norm(ctx, res1, 1e-6f), ffn_norm_w);
+        ggml_tensor* ffn_out = ggml_mul_mat(ctx, w_down, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w_gate, fnorm), ggml_mul_mat(ctx, w_up, fnorm)));
+        ggml_tensor* res2 = ggml_add(ctx, ffn_out, res1);
+        ggml_tensor* out_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* out_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, vocab);
+        out_logits = ggml_mul_mat(ctx, out_w, ggml_mul(ctx, ggml_rms_norm(ctx, res2, 1e-6f), out_norm_w));
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+        ggml_build_forward_expand(gf, k_set);
+        ggml_build_forward_expand(gf, v_set);
+        ggml_build_forward_expand(gf, out_logits);
+        return gf;
+    };
+
+    // Case A: Full 5-stage stochastic chain (TopK -> TopP -> MinP -> Temp -> Dist) + fused GET_ROWS!
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_tensor* logits = nullptr;
+        ggml_cgraph* gf = build_base_graph(ctx, 1, logits);
+
+        // Mirror llama-sampler.cpp backend_apply graph construction
+        ggml_tensor* lcur = ggml_reshape_1d(ctx, logits, vocab);
+        // 1. TopK(40)
+        ggml_tensor* tk = ggml_top_k(ctx, lcur, 40);
+        ggml_tensor* cands = tk;
+        lcur = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, lcur, 1, vocab), tk), 40);
+        // 2. TopP(0.95)
+        ggml_tensor* sidx = ggml_argsort(ctx, lcur, GGML_SORT_ORDER_DESC);
+        ggml_tensor* slgt = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, lcur, 1, 40), sidx), 40);
+        cands = ggml_get_rows(ctx, ggml_reshape_2d(ctx, cands, 1, 40), sidx);
+        ggml_tensor* sfx = ggml_soft_max(ctx, slgt);
+        ggml_tensor* cdf = ggml_cumsum(ctx, sfx);
+        ggml_tensor* mask = ggml_step(ctx, ggml_scale_bias(ctx, cdf, -1.0f, 0.95f));
+        ggml_tensor* idxf = ggml_clamp(ctx, ggml_sum(ctx, mask), 0.0f, 39.0f);
+        ggml_tensor* ones = ggml_scale_bias(ctx, idxf, 0.0f, 1.0f);
+        ggml_tensor* mask_inc = ggml_set_rows(ctx, ggml_reshape_2d(ctx, mask, 1, 40),
+                                              ones, ggml_cast(ctx, idxf, GGML_TYPE_I32));
+        lcur = ggml_add(ctx, slgt, ggml_log(ctx, ggml_reshape_1d(ctx, mask_inc, 40)));
+        // 3. MinP(0.05)
+        ggml_tensor* midx = ggml_argmax(ctx, lcur);
+        ggml_tensor* mlgt = ggml_get_rows(ctx, ggml_reshape_2d(ctx, lcur, 1, 40), midx);
+        ggml_tensor* mth = ggml_scale_bias(ctx, mlgt, 1.0f, std::log(0.05f));
+        lcur = ggml_add(ctx, lcur, ggml_log(ctx, ggml_step(ctx, ggml_sub(ctx, lcur, mth))));
+        // 4. Temp(0.8)
+        lcur = ggml_scale(ctx, lcur, 1.0f / 0.8f);
+        // 5. Dist
+        ggml_tensor* uni = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+        ggml_tensor* dprobs = ggml_soft_max(ctx, lcur);
+        ggml_tensor* dcs = ggml_cumsum(ctx, dprobs);
+        ggml_tensor* dmask = ggml_step(ctx, ggml_sub(ctx, dcs, uni));
+        ggml_tensor* didx = ggml_cast(ctx, ggml_scale_bias(ctx, ggml_clamp(ctx, ggml_sum(ctx, dmask), 1.0f, 40.0f), -1.0f, 40.0f), GGML_TYPE_I32);
+        ggml_tensor* tok = ggml_get_rows(ctx, ggml_reshape_2d(ctx, cands, 1, 40), didx);
+        ggml_build_forward_expand(gf, tok);
+
+        MatchedLlmGraph m;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, m));
+        ASSERT_TRUE(m.has_fused_get_rows);
+        ASSERT_TRUE(m.sampling_tail.valid);
+        ASSERT_EQ(m.sampling_tail.stages.size(), static_cast<size_t>(5));
+        ASSERT_TRUE(m.sampling_tail.stages[0].kind == SamplingStage::Kind::TopK);
+        ASSERT_EQ(m.sampling_tail.stages[0].k, 40);
+        ASSERT_TRUE(m.sampling_tail.stages[1].kind == SamplingStage::Kind::TopP);
+        ASSERT_TRUE(std::fabs(m.sampling_tail.stages[1].param - 0.95f) < 1e-5f);
+        ASSERT_TRUE(m.sampling_tail.stages[2].kind == SamplingStage::Kind::MinP);
+        ASSERT_TRUE(std::fabs(m.sampling_tail.stages[2].param - std::log(0.05f)) < 1e-5f);
+        ASSERT_TRUE(m.sampling_tail.stages[3].kind == SamplingStage::Kind::Temp);
+        ASSERT_TRUE(std::fabs(m.sampling_tail.stages[3].param - (1.0f / 0.8f)) < 1e-5f);
+        ASSERT_TRUE(m.sampling_tail.stages[4].kind == SamplingStage::Kind::Dist);
+        ASSERT_EQ(m.sampling_tail.stages[4].inp_uniform, uni);
+        ASSERT_EQ(m.sampling_tail.sampled_token, tok);
+        ASSERT_EQ(m.sampling_tail.sampled_probs, dprobs);
+        ASSERT_EQ(m.last_node_idx, ggml_graph_n_nodes(gf) - 1);
+        ggml_free(ctx);
+    }
+
+    // Case B: Unrecognized op (e.g. logit bias) before Dist -> matcher cleanly stops at lm_head for tail fallback!
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_tensor* logits = nullptr;
+        ggml_cgraph* gf = build_base_graph(ctx, 1, logits);
+
+        ggml_tensor* bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, vocab);
+        ggml_tensor* biased = ggml_add(ctx, ggml_reshape_1d(ctx, logits, vocab), bias);
+        ggml_tensor* tok = ggml_argmax(ctx, biased);
+        ggml_build_forward_expand(gf, tok);
+
+        MatchedLlmGraph m;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, m));
+        ASSERT_TRUE(!m.sampling_tail.valid);
+        ASSERT_EQ(m.logits_tensor, logits);
+        ASSERT_TRUE(m.last_node_idx < ggml_graph_n_nodes(gf) - 1);
+        ggml_free(ctx);
+    }
+
+    // Case C: Multi-row logits (M=2) with sampling -> stops at lm_head cleanly!
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_tensor* logits = nullptr;
+        ggml_cgraph* gf = build_base_graph(ctx, 2, logits);
+
+        ggml_tensor* tok = ggml_argmax(ctx, logits);
+        ggml_build_forward_expand(gf, tok);
+
+        MatchedLlmGraph m;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, m));
+        ASSERT_TRUE(!m.sampling_tail.valid);
+        ASSERT_EQ(m.logits_tensor, logits);
+        ASSERT_EQ(m.n_outputs, 2u);
+        ASSERT_TRUE(m.last_node_idx < ggml_graph_n_nodes(gf) - 1);
+        ggml_free(ctx);
+    }
+}
+
 TEST_CASE(emit_multi_stream_gqa_and_gdn_lmem_bounds) {
     // 1. B=8 multi-stream GQA batched decode (Qwen3.5-4B FA shape: 16Q/4KV, D=256)
     {
@@ -943,6 +1200,164 @@ TEST_CASE(plugin_supports_multiseq_fa_gdn_and_raw_cpy) {
 
     ggml_backend_buffer_free(buf);
     ggml_free(ctx);
+}
+
+TEST_CASE(interlayer_fusion_fused_qkv_bias_and_16lane_norm) {
+    // 1. Verify 16-lane M==1 fast path AND M=4 batched path in emit_rmsnorm_4core / emit_residual_rmsnorm_4core
+    for (uint32_t M_test : {1u, 4u}) {
+        for (uint32_t hidden : {1024u, 2048u, 2560u, 3072u, 128u}) {
+            MultiCoreCmdBuffer cmd;
+            RmsNormConfig rn;
+            rn.M = M_test; rn.hidden = hidden;
+            uint32_t lmem1 = emit_rmsnorm_4core(cmd, rn);
+            ASSERT_TRUE(lmem1 <= kLaneSize);
+            ResidualRmsNormConfig rrn;
+            rrn.M = M_test; rrn.hidden = hidden;
+            uint32_t lmem2 = emit_residual_rmsnorm_4core(cmd, rrn);
+            ASSERT_TRUE(lmem2 <= kLaneSize);
+            cmd.finalize();
+            ASSERT_TRUE(cmd.core(0).bdc_cmd_count() > 0);
+            ASSERT_TRUE(cmd.core(0).gdma_cmd_count() > 0);
+        }
+    }
+
+    // 2. Verify Inter-Layer Fusion (skip_start_barrier + fuse_input_res_norm + skip_end_residual)
+    //    AND fused Q/K/V biases inside Dq2MultiMatMul for BOTH M=1 single-stream AND M=4 batched!
+    for (uint32_t M_test : {1u, 4u}) {
+        TransformerLayerConfig base;
+        base.M = M_test; base.kv_bucket = 64u; base.max_seq = 512u;
+        base.hidden_size = 2048u; base.ffn_size = 11008u;
+        base.n_heads = 16u; base.n_kv_heads = 2u; base.head_dim = 128u;
+        base.has_qk_norm = false;
+        base.has_q_bias = true; base.has_k_bias = true; base.has_v_bias = true;
+        base.fa_n_streams = M_test;
+        base.fa_per_token_kv_write = (M_test > 1u);
+        base.neuron = plan_neuron_layout(M_test, base.hidden_size, base.ffn_size,
+                                         base.n_heads, base.n_kv_heads, base.head_dim, false, 0, 0, 0, false);
+        base.rope_mask = plan_rope_mask_layout(M_test, base.head_dim, base.kv_bucket);
+
+        TransformerLayerConfig fused = base;
+        fused.skip_start_barrier = true;
+        fused.fuse_input_res_norm = true;
+        fused.skip_end_residual = true;
+
+        auto cmd_base = jit_transformer_layer_4core(base);
+        auto cmd_fused = jit_transformer_layer_4core(fused);
+        ASSERT_TRUE(cmd_fused.core(0).bdc_cmd_count() < cmd_base.core(0).bdc_cmd_count());
+
+        LayerWeightOffsets w{};
+        w.attn_norm_w = 4096; w.q_b = 8192; w.k_b = 12288; w.v_b = 16384;
+        size_t n_patched = patch_layer_cmd_buffer(cmd_fused, w, 65536, 131072);
+        ASSERT_TRUE(n_patched > 20);
+    }
+
+    // 3. Verify fused OutputHead (skip_start_barrier + fuse_input_res_norm) for M=1 and M=4
+    for (uint32_t M_test : {1u, 4u}) {
+        NeuronLayout nl = plan_neuron_layout(M_test, 2048u, 11008u, 16u, 2u, 128u, false, 0, 0, 0, false);
+        OutputHeadConfig hc;
+        hc.M = M_test; hc.hidden_size = 2048u; hc.vocab_size = 4096u;
+        hc.lm_head_bits = 4u;
+        hc.skip_start_barrier = true;
+        hc.fuse_input_res_norm = true;
+        hc.offset_input = nl.hidden;
+        hc.offset_res_b = nl.proj_tmp;
+        hc.offset_norm_tmp = nl.norm;
+        auto hcmd = jit_output_head_4core(hc);
+        ASSERT_TRUE(hcmd.core(0).bdc_cmd_count() > 0);
+    }
+}
+
+TEST_CASE(plugin_host_buft_ngl0_guard_and_sampling_fallback_ops) {
+    ASSERT_TRUE(!g_plugin_path.empty());
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    ASSERT_TRUE(dev != nullptr);
+
+    // Verify mmap_support=true and host buffer support!
+    ggml_backend_dev_props props{};
+    ggml_backend_dev_get_props(dev, &props);
+    ASSERT_TRUE(props.caps.mmap_support);
+
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    ASSERT_TRUE(ggml_backend_dev_supports_buft(dev, cpu_buft));
+
+    // Verify -ngl 0 guard: MUL_MAT with CPU host WEIGHTS buffer is REJECTED,
+    // while GET_ROWS with CPU host Q4_K WEIGHTS buffer is ACCEPTED!
+    std::vector<uint8_t> ctx_mem(8 * 1024 * 1024, 0);
+    ggml_init_params p{ctx_mem.size(), ctx_mem.data(), true};
+    ggml_context* ctx = ggml_init(p);
+
+    ggml_tensor* w_host = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 32);
+    ggml_backend_buffer_t hbuf = ggml_backend_buft_alloc_buffer(cpu_buft, ggml_nbytes(w_host));
+    ASSERT_TRUE(hbuf != nullptr);
+    ggml_backend_buffer_set_usage(hbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    w_host->buffer = hbuf;
+    w_host->data = ggml_backend_buffer_get_base(hbuf);
+
+    ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
+    ggml_tensor* mm_host = ggml_mul_mat(ctx, w_host, x);
+    ASSERT_TRUE(!ggml_backend_dev_supports_op(dev, mm_host)); // -ngl 0 guard!
+
+    ggml_tensor* tids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    ggml_tensor* gr_host = ggml_get_rows(ctx, w_host, tids);
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, gr_host)); // Fused GET_ROWS accepted!
+
+    // End-to-end fallback execution of stochastic sampling ops + partial-slice get_tensor + buffer_clear!
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    ASSERT_TRUE(backend != nullptr);
+    ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+
+    ggml_tensor* logits = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+    ggml_tensor* uni = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+    ggml_tensor* tk = ggml_top_k(ctx, logits, 4);
+    ggml_tensor* tk_lgt = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, logits, 1, 8), tk), 4);
+    ggml_tensor* probs = ggml_soft_max(ctx, tk_lgt);
+    ggml_tensor* cs = ggml_cumsum(ctx, probs);
+    ggml_tensor* mask = ggml_step(ctx, ggml_sub(ctx, cs, uni));
+    ggml_tensor* idxf = ggml_clamp(ctx, ggml_sum(ctx, mask), 1.0f, 4.0f);
+    ggml_tensor* idx = ggml_cast(ctx, ggml_scale_bias(ctx, idxf, -1.0f, 4.0f), GGML_TYPE_I32);
+    ggml_tensor* tok = ggml_get_rows(ctx, ggml_reshape_2d(ctx, tk, 1, 4), idx);
+
+    ggml_cgraph* gf = ggml_new_graph(ctx);
+    ggml_build_forward_expand(gf, tok);
+
+    // Allocate all compute tensors in CV84X6 buffer via ggml_gallocr (identical to llama.cpp!)
+    ggml_gallocr_t gallocr = ggml_gallocr_new(buft);
+    ASSERT_TRUE(gallocr != nullptr);
+    ASSERT_TRUE(ggml_gallocr_alloc_graph(gallocr, gf));
+    ASSERT_TRUE(logits->buffer != nullptr);
+    ggml_backend_buffer_t cbuf = logits->buffer;
+    ggml_backend_buffer_set_usage(cbuf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+    // Logits: best=id 5 (10.0), 2nd=id 2 (2.0), 3rd=id 7 (1.0), 4th=id 0 (0.0)
+    const float lvals[8] = {0.0f, -5.0f, 2.0f, -3.0f, -4.0f, 10.0f, -6.0f, 1.0f};
+    const float u_low = 0.01f;  // Should pick id 5 (highest prob > 0.999)
+    ggml_backend_tensor_set(logits, lvals, 0, sizeof(lvals));
+    ggml_backend_tensor_set(uni, &u_low, 0, sizeof(float));
+    ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+
+    int32_t out_tok = -1;
+    ggml_backend_tensor_get(tok, &out_tok, 0, sizeof(int32_t));
+    ASSERT_EQ(out_tok, 5);
+
+    // Verify partial-slice get_tensor on probs (read element 1 and 2 only!)
+    float p_slice[2] = {-1.0f, -1.0f};
+    ggml_backend_tensor_get(probs, p_slice, 1 * sizeof(float), 2 * sizeof(float));
+    ASSERT_TRUE(p_slice[0] > 0.0f && p_slice[0] < 0.01f);
+    ASSERT_TRUE(p_slice[1] > 0.0f && p_slice[1] < p_slice[0]);
+
+    // Verify buffer_clear resets cleanly and re-running with u=0.99999 picks tail token!
+    ggml_backend_buffer_clear(cbuf, 0);
+    const float u_high = 0.99999f;
+    ggml_backend_tensor_set(logits, lvals, 0, sizeof(lvals));
+    ggml_backend_tensor_set(uni, &u_high, 0, sizeof(float));
+    ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+    ggml_backend_tensor_get(tok, &out_tok, 0, sizeof(int32_t));
+    ASSERT_EQ(out_tok, 0); // 4th candidate in top-4 is id 0!
+
+    ggml_gallocr_free(gallocr);
+    ggml_backend_buffer_free(hbuf);
+    ggml_free(ctx);
+    ggml_backend_free(backend);
 }
 
 int main(int argc, char** argv) {

@@ -225,6 +225,10 @@ private:
 std::vector<float> dequantize_tensor_to_f32(const GgufTensorInfo& info);
 std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlType type);
 
+// Direct raw-GGML-row -> BF16 dequantization (zero FP32 intermediate buffer, supports optional scale)
+void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
+                            uint16_t* dst, float scale = 1.0f);
+
 // ============================================================================
 // Zero-Requantization Repackers to CV84X6 dq2 (W4-g32 & W8-g32)
 // ============================================================================

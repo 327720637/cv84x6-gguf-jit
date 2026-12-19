@@ -142,6 +142,13 @@ public:
     void zero();
     void zero_range(size_t offset, size_t bytes);
 
+    // Cached ARM64 mmap + explicit cache coherency (zero-copy DMA on SoC ION buffers)
+    void* map();
+    void unmap();
+    bool is_mapped() const { return mapped_ptr_ != nullptr; }
+    void flush(size_t offset, size_t bytes);
+    void invalidate(size_t offset, size_t bytes) const;
+
 private:
     friend class BareRuntime;
     struct Impl;
@@ -149,6 +156,7 @@ private:
     void* handle_ = nullptr; // opaque bm_handle_t
     uint64_t dev_addr_ = 0;
     size_t size_ = 0;
+    void* mapped_ptr_ = nullptr;
     // Inline storage for bm_device_mem_t (32 bytes is more than enough on 64-bit Linux)
     alignas(8) uint8_t mem_storage_[64] = {};
 };
