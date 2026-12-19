@@ -178,6 +178,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ASSERT_EQ(matched.n_outputs, 1u);
         ASSERT_TRUE(matched.has_output_norm);
         ASSERT_TRUE(matched.has_lm_head);
+        ASSERT_TRUE(matched.sampled_token_tensor == nullptr);
         ASSERT_EQ(matched.vocab_size, static_cast<uint32_t>(vocab));
         ASSERT_TRUE(matched.crop_before_last_ffn);
         ASSERT_EQ(matched.layers[0].rope.mode, tc.rope_mode);
@@ -187,6 +188,32 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ASSERT_EQ(matched.layers[0].attn_output_gate, tc.has_out_gate);
         ASSERT_EQ(matched.layers[0].n_heads, static_cast<uint32_t>(tc.n_heads));
         ASSERT_EQ(matched.layers[0].n_kv_heads, static_cast<uint32_t>(tc.n_kv_heads));
+
+        // Also verify upstream --backend-sampling greedy tail (ARGMAX(reshape_1d(logits)))!
+        ggml_tensor* sampled = ggml_argmax(ctx, ggml_reshape_1d(ctx, logits, vocab));
+        ggml_build_forward_expand(gf, sampled);
+        MatchedLlmGraph matched_bs;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, matched_bs));
+        ASSERT_EQ(matched_bs.sampled_token_tensor, sampled);
+        ASSERT_EQ(matched_bs.logits_tensor, logits);
+        ASSERT_EQ(matched_bs.structural_hash, matched.structural_hash);
+
+        // Also verify llama-graph.cpp pad + temp=0 + greedy chain!
+        ggml_tensor* padded = ggml_pad(ctx, logits, 0, 1, 0, 0);
+        ggml_tensor* lseq = ggml_reshape_1d(ctx, ggml_view_1d(ctx, padded, vocab, 0), vocab);
+        ggml_tensor* max_idx = ggml_argmax(ctx, lseq);
+        ggml_tensor* max_lgt = ggml_get_rows(ctx, ggml_reshape_2d(ctx, lseq, 1, vocab), max_idx);
+        ggml_tensor* curl = ggml_argmax(ctx, ggml_reshape_1d(ctx, max_lgt, 1));
+        ggml_tensor* sampled2 = ggml_get_rows(ctx, ggml_reshape_2d(ctx, max_idx, 1, 1), curl);
+        ggml_build_forward_expand(gf, sampled2);
+        MatchedLlmGraph matched_t0;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, matched_t0));
+        ASSERT_TRUE(matched_t0.sampled_is_temp0_greedy);
+        ASSERT_EQ(matched_t0.sampled_token_tensor, sampled2);
+        ASSERT_EQ(matched_t0.sampled_candidates, max_idx);
+        ASSERT_EQ(matched_t0.sampled_logits_tensor, max_lgt);
+        ASSERT_EQ(matched_t0.logits_tensor, logits);
+        ASSERT_EQ(matched_t0.structural_hash, matched.structural_hash);
 
         ggml_free(ctx);
     }
@@ -199,7 +226,33 @@ TEST_CASE(match_qwen35_vit_graph) {
     ggml_context* ctx = ggml_init(p);
     ASSERT_TRUE(ctx != nullptr);
 
-    ggml_tensor* inpL = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, S, 1);
+    ggml_tensor* raw_img = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 128, 128, 3); // 8x8=64 patches (P=16)
+    ggml_tensor* pe_w0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 16, 3, H);
+    ggml_tensor* pe_w1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 16, 3, H);
+    ggml_tensor* pe_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+    ggml_tensor* pos_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, 16 * 16);
+
+    ggml_tensor* inp = ggml_add(ctx,
+                                ggml_conv_2d(ctx, pe_w0, raw_img, 16, 16, 0, 0, 1, 1),
+                                ggml_conv_2d(ctx, pe_w1, raw_img, 16, 16, 0, 0, 1, 1));
+    inp = ggml_permute(ctx, inp, 1, 2, 0, 3);
+    inp = ggml_cont_4d(ctx, inp, H * 2, 4, 8, 1);
+    inp = ggml_reshape_4d(ctx, inp, H * 2, 4, 2, 4);
+    inp = ggml_permute(ctx, inp, 0, 2, 1, 3);
+    inp = ggml_cont_3d(ctx, inp, H, S, 1);
+    inp = ggml_add(ctx, inp, pe_b);
+
+    ggml_tensor* lpe = ggml_reshape_3d(ctx, pos_embd, H, 16, 16);
+    lpe = ggml_permute(ctx, lpe, 2, 0, 1, 3);
+    lpe = ggml_interpolate(ctx, lpe, 8, 8, H, 1, GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+    lpe = ggml_permute(ctx, lpe, 1, 2, 0, 3);
+    lpe = ggml_cont_2d(ctx, lpe, H, S);
+    lpe = ggml_cont_4d(ctx, lpe, H * 2, 4, 8, 1);
+    lpe = ggml_reshape_4d(ctx, lpe, H * 2, 4, 2, 4);
+    lpe = ggml_permute(ctx, lpe, 0, 2, 1, 3);
+    lpe = ggml_cont_3d(ctx, lpe, H, S, 1);
+
+    ggml_tensor* inpL = ggml_add(ctx, inp, lpe);
     ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S * 4);
     int secs[4] = {D / 4, D / 4, D / 4, D / 4};
 
@@ -264,6 +317,17 @@ TEST_CASE(match_qwen35_vit_graph) {
     ASSERT_EQ(mv.n_patches, static_cast<uint32_t>(S));
     ASSERT_TRUE(mv.has_post_ln);
     ASSERT_TRUE(mv.has_merger);
+    ASSERT_TRUE(mv.has_patch_embed);
+    ASSERT_EQ(mv.raw_image, raw_img);
+    ASSERT_EQ(mv.patch_embd_0, pe_w0);
+    ASSERT_EQ(mv.patch_embd_1, pe_w1);
+    ASSERT_EQ(mv.patch_bias, pe_b);
+    ASSERT_EQ(mv.pos_embd, pos_embd);
+    ASSERT_EQ(mv.patch_size, 16u);
+    ASSERT_EQ(mv.grid_w, 8u);
+    ASSERT_EQ(mv.grid_h, 8u);
+    ASSERT_TRUE(mv.patch_spatial_merge_2x2);
+    ASSERT_TRUE(mv.pos_embd_align_corners);
     ASSERT_EQ(mv.projection_dim, static_cast<uint32_t>(proj_dim));
 
     ggml_free(ctx);
@@ -380,7 +444,19 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 64);
     ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
     ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+    ggml_tensor* am = ggml_argmax(ctx, y);
     ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, am));
+
+    // Verify supports_op for ViT conv2d (IM2COL + MUL_MAT) and bilinear UPSCALE!
+    ggml_tensor* kw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 16, 3, 64);
+    ggml_tensor* im = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 32, 3);
+    ggml_tensor* i2c = ggml_im2col(ctx, kw, im, 16, 16, 0, 0, 1, 1, true, GGML_TYPE_F16);
+    ggml_tensor* cmm = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, i2c, 768, 4), ggml_reshape_2d(ctx, kw, 768, 64));
+    ggml_tensor* up = ggml_interpolate(ctx, im, 16, 16, 3, 1, GGML_SCALE_MODE_BILINEAR | GGML_SCALE_FLAG_ALIGN_CORNERS);
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, i2c));
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, cmm));
+    ASSERT_TRUE(ggml_backend_dev_supports_op(dev, up));
 
     ggml_backend_buffer_t wbuf = ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, w));
     ASSERT_TRUE(wbuf != nullptr);

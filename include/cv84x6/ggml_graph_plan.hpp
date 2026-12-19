@@ -117,6 +117,12 @@ struct MatchedLlmGraph {
     const ggml_tensor* logits_tensor = nullptr; // res->t_logits / result_output
     uint32_t vocab_size = 0;
 
+    // Optional upstream --backend-sampling greedy argmax tail (GGML_OP_ARGMAX -> I32 token id)
+    const ggml_tensor* sampled_token_tensor = nullptr;
+    const ggml_tensor* sampled_candidates = nullptr;
+    const ggml_tensor* sampled_logits_tensor = nullptr;
+    bool sampled_is_temp0_greedy = false;
+
     // Index range in cgraph->nodes covered by this matched plan (all matched nodes)
     int first_node_idx = 0;
     int last_node_idx = -1;
@@ -154,9 +160,22 @@ struct MatchedVitLayer {
 };
 
 struct MatchedVitGraph {
-    const ggml_tensor* input_patches = nullptr; // [hidden, n_patches, 1] F32
+    const ggml_tensor* input_patches = nullptr; // [hidden, n_patches, 1] F32 (or raw_image when has_patch_embed)
     uint32_t hidden_size = 0;
     uint32_t n_patches = 0;
+
+    // Optional fused Patch-Embed (conv2d + bias) + Bilinear Pos-Embd prologue
+    bool has_patch_embed = false;
+    const ggml_tensor* raw_image = nullptr;        // [img_w, img_h, 3] F32 planar CHW
+    const ggml_tensor* patch_embd_0 = nullptr;     // [P, P, 3, H] F32/F16/BF16
+    const ggml_tensor* patch_embd_1 = nullptr;     // optional temporal frame 2 [P, P, 3, H]
+    const ggml_tensor* patch_bias = nullptr;       // optional [H] F32
+    const ggml_tensor* pos_embd = nullptr;         // optional [H, N*N] F32
+    uint32_t patch_size = 16;
+    uint32_t grid_w = 0;
+    uint32_t grid_h = 0;
+    bool patch_spatial_merge_2x2 = false;
+    bool pos_embd_align_corners = true;
 
     std::vector<MatchedVitLayer> layers;
 

@@ -619,6 +619,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
 
     // Walk backwards from the final node in cgraph!
     // Typical ending:
+    //   [optional GET_ROWS(candidates, ARGMAX) / ARGMAX (--backend-sampling greedy)] ->
     //   [optional ADD(lm_head, output_b)] -> MUL_MAT(output, norm_or_cropped) ->
     //   [optional GET_ROWS(norm, out_ids)] -> MUL(RMS_NORM(last_layer_out), output_norm) ->
     //   last_layer_out -> ... -> layer_0_inp (input_embd)
@@ -626,11 +627,47 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     // Skip trailing side-effect CPY nodes if any (e.g. state copies appended after logits)
     for (int i = n_nodes - 1; i >= 0; --i) {
         const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
-        if (cand->op == GGML_OP_MUL_MAT || cand->op == GGML_OP_ADD || cand->op == GGML_OP_MUL) {
+        if (cand->op == GGML_OP_ARGMAX ||
+            (cand->op == GGML_OP_GET_ROWS && cand->src[1] && cand->src[1]->op == GGML_OP_ARGMAX) ||
+            cand->op == GGML_OP_MUL_MAT || cand->op == GGML_OP_ADD || cand->op == GGML_OP_MUL) {
             cur = cand;
             out.last_node_idx = i;
             break;
         }
+    }
+    if (!cur) return false;
+
+    // 0. Optional upstream --backend-sampling greedy tail:
+    //    (a) pure greedy: ARGMAX(reshape(view(pad(logits)))) or GET_ROWS(candidates, ARGMAX)
+    //    (b) temp=0 + greedy chain: GET_ROWS(max_idx=ARGMAX(pad(logits)), ARGMAX(GET_ROWS(logits, max_idx)))
+    auto unwrap_view_or_pad = [&](const ggml_tensor* t) -> const ggml_tensor* {
+        while (t != nullptr) {
+            t = unwrap_single_view(t);
+            if (t != nullptr && t->op == GGML_OP_PAD) {
+                t = t->src[0];
+            } else {
+                break;
+            }
+        }
+        return t;
+    };
+    if (cur->op == GGML_OP_GET_ROWS && cur->src[0] && cur->src[1] && cur->src[1]->op == GGML_OP_ARGMAX) {
+        const ggml_tensor* cand_base = unwrap_single_view(cur->src[0]);
+        if (cand_base && cand_base->op == GGML_OP_ARGMAX && cand_base->src[0]) {
+            // temp=0 + greedy chain
+            out.sampled_token_tensor = cur;
+            out.sampled_candidates = cand_base;
+            out.sampled_logits_tensor = unwrap_single_view(cur->src[1]->src[0]);
+            out.sampled_is_temp0_greedy = true;
+            cur = unwrap_view_or_pad(cand_base->src[0]);
+        } else {
+            out.sampled_token_tensor = cur;
+            out.sampled_candidates = cur->src[0];
+            cur = unwrap_view_or_pad(cur->src[1]->src[0]);
+        }
+    } else if (cur->op == GGML_OP_ARGMAX && cur->src[0]) {
+        out.sampled_token_tensor = cur;
+        cur = unwrap_view_or_pad(cur->src[0]);
     }
     if (!cur) return false;
 
@@ -1033,10 +1070,174 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
         }
     }
 
+    // Optional Patch-Embed (conv2d + bias + 2x2 spatial merge) + Bilinear Pos-Embd prologue
+    {
+        auto match_conv2d_patch = [&](const ggml_tensor* node,
+                                      const ggml_tensor*& out_w,
+                                      const ggml_tensor*& out_img,
+                                      uint32_t& out_p,
+                                      uint32_t& out_gw,
+                                      uint32_t& out_gh) -> bool {
+            const ggml_tensor* mm = strip_views(node, /*strip_cont=*/true);
+            if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) return false;
+            const ggml_tensor* im2col = strip_views(mm->src[0], /*strip_cont=*/true);
+            const ggml_tensor* w = strip_views(mm->src[1], /*strip_cont=*/false);
+            if (!im2col || im2col->op != GGML_OP_IM2COL || !w || w->op != GGML_OP_NONE) return false;
+            if (!im2col->src[0] || !im2col->src[1]) return false;
+            if (strip_views(im2col->src[0], /*strip_cont=*/false) != w) return false;
+            const ggml_tensor* img = strip_views(im2col->src[1], /*strip_cont=*/false);
+            if (!img || img->type != GGML_TYPE_F32 || img->ne[2] != 3 || img->ne[3] != 1) return false;
+            const int32_t s0 = op_param_i32(im2col, 0);
+            const int32_t s1 = op_param_i32(im2col, 1);
+            const int32_t p0 = op_param_i32(im2col, 2);
+            const int32_t p1 = op_param_i32(im2col, 3);
+            const int32_t d0 = op_param_i32(im2col, 4);
+            const int32_t d1 = op_param_i32(im2col, 5);
+            if (s0 <= 0 || s0 != s1 || p0 != 0 || p1 != 0 || d0 != 1 || d1 != 1) return false;
+            if (w->ne[0] != s0 || w->ne[1] != s0 || w->ne[2] != 3 ||
+                static_cast<uint32_t>(w->ne[3]) != out.hidden_size) {
+                return false;
+            }
+            if ((img->ne[0] % s0) != 0 || (img->ne[1] % s0) != 0) return false;
+            out_w = w;
+            out_img = img;
+            out_p = static_cast<uint32_t>(s0);
+            out_gw = static_cast<uint32_t>(img->ne[0] / s0);
+            out_gh = static_cast<uint32_t>(img->ne[1] / s0);
+            return (out_gw * out_gh == out.n_patches);
+        };
+
+        auto match_pos_branch = [&](const ggml_tensor* node,
+                                    const ggml_tensor*& out_pos,
+                                    bool& out_align_corners) -> bool {
+            const ggml_tensor* n = strip_views(node, /*strip_cont=*/true);
+            if (!n) return false;
+            if (n->op == GGML_OP_NONE && static_cast<uint32_t>(n->ne[0]) == out.hidden_size &&
+                static_cast<uint32_t>(n->ne[1]) == out.n_patches) {
+                out_pos = n;
+                out_align_corners = true;
+                return true;
+            }
+            if (n->op == GGML_OP_UPSCALE && n->src[0]) {
+                const int32_t mode = op_param_i32(n, 0);
+                if ((mode & 0xFF) != static_cast<int32_t>(GGML_SCALE_MODE_BILINEAR)) return false;
+                out_align_corners = (mode & static_cast<int32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS)) != 0;
+                const ggml_tensor* base = strip_views(n->src[0], /*strip_cont=*/true);
+                if (!base || base->op != GGML_OP_NONE ||
+                    static_cast<uint32_t>(base->ne[0]) != out.hidden_size) {
+                    return false;
+                }
+                out_pos = base;
+                return true;
+            }
+            return false;
+        };
+
+        auto match_patch_branch = [&](const ggml_tensor* node,
+                                      const ggml_tensor*& out_img,
+                                      const ggml_tensor*& out_w0,
+                                      const ggml_tensor*& out_w1,
+                                      const ggml_tensor*& out_bias,
+                                      uint32_t& out_p,
+                                      uint32_t& out_gw,
+                                      uint32_t& out_gh,
+                                      bool& out_merge2x2) -> bool {
+            out_w0 = out_w1 = out_bias = out_img = nullptr;
+            out_merge2x2 = false;
+            const ggml_tensor* cur_p = unwrap_single_view(node);
+            if (cur_p && cur_p->op == GGML_OP_ADD && cur_p->src[0] && cur_p->src[1]) {
+                if (is_leaf_weight(cur_p->src[1]) && cur_p->src[1]->ne[1] == 1 &&
+                    static_cast<uint32_t>(cur_p->src[1]->ne[0]) == out.hidden_size) {
+                    out_bias = cur_p->src[1];
+                    cur_p = cur_p->src[0];
+                } else if (is_leaf_weight(cur_p->src[0]) && cur_p->src[0]->ne[1] == 1 &&
+                           static_cast<uint32_t>(cur_p->src[0]->ne[0]) == out.hidden_size) {
+                    out_bias = cur_p->src[0];
+                    cur_p = cur_p->src[1];
+                }
+            }
+            for (const ggml_tensor* walk = cur_p;
+                 walk && (walk->op == GGML_OP_CONT || walk->op == GGML_OP_RESHAPE ||
+                          walk->op == GGML_OP_VIEW || walk->op == GGML_OP_PERMUTE);
+                 walk = walk->src[0]) {
+                if (walk->op == GGML_OP_RESHAPE && walk->ne[0] == static_cast<int64_t>(out.hidden_size) * 2 &&
+                    walk->ne[2] == 2) {
+                    out_merge2x2 = true;
+                }
+            }
+            const ggml_tensor* conv_sum = strip_views(cur_p, /*strip_cont=*/true);
+            if (!conv_sum) return false;
+            if (conv_sum->op == GGML_OP_ADD && conv_sum->src[0] && conv_sum->src[1]) {
+                const ggml_tensor *w0 = nullptr, *img0 = nullptr;
+                const ggml_tensor *w1 = nullptr, *img1 = nullptr;
+                uint32_t p0 = 0, gw0 = 0, gh0 = 0, p1 = 0, gw1 = 0, gh1 = 0;
+                if (match_conv2d_patch(conv_sum->src[0], w0, img0, p0, gw0, gh0) &&
+                    match_conv2d_patch(conv_sum->src[1], w1, img1, p1, gw1, gh1) &&
+                    img0 == img1 && p0 == p1 && gw0 == gw1 && gh0 == gh1) {
+                    out_img = img0;
+                    out_w0 = w0;
+                    out_w1 = w1;
+                    out_p = p0;
+                    out_gw = gw0;
+                    out_gh = gh0;
+                    return true;
+                }
+            } else {
+                const ggml_tensor *w0 = nullptr, *img0 = nullptr;
+                uint32_t p0 = 0, gw0 = 0, gh0 = 0;
+                if (match_conv2d_patch(conv_sum, w0, img0, p0, gw0, gh0)) {
+                    out_img = img0;
+                    out_w0 = w0;
+                    out_p = p0;
+                    out_gw = gw0;
+                    out_gh = gh0;
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        const ggml_tensor* inp_node = unwrap_single_view(out.input_patches);
+        if (inp_node && inp_node->op == GGML_OP_ADD && inp_node->src[0] && inp_node->src[1]) {
+            const ggml_tensor *img = nullptr, *w0 = nullptr, *w1 = nullptr, *pb = nullptr, *pe = nullptr;
+            uint32_t p = 0, gw = 0, gh = 0;
+            bool m2 = false, ac = true;
+            bool ok = false;
+            if (match_patch_branch(inp_node->src[0], img, w0, w1, pb, p, gw, gh, m2) &&
+                match_pos_branch(inp_node->src[1], pe, ac)) {
+                ok = true;
+            } else if (match_patch_branch(inp_node->src[1], img, w0, w1, pb, p, gw, gh, m2) &&
+                       match_pos_branch(inp_node->src[0], pe, ac)) {
+                ok = true;
+            }
+            if (ok && ((p * p * 3u) % 16u == 0)) {
+                out.has_patch_embed = true;
+                out.raw_image = img;
+                out.patch_embd_0 = w0;
+                out.patch_embd_1 = w1;
+                out.patch_bias = pb;
+                out.pos_embd = pe;
+                out.patch_size = p;
+                out.grid_w = gw;
+                out.grid_h = gh;
+                out.patch_spatial_merge_2x2 = m2;
+                out.pos_embd_align_corners = ac;
+                out.input_patches = img;
+            }
+        }
+    }
+
     uint64_t h = 0x2545f4914f6cdd1dULL;
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
     hash_combine(h, out.n_patches);
+    hash_combine(h, out.has_patch_embed ? 1ULL : 0ULL);
+    if (out.has_patch_embed) {
+        hash_combine(h, reinterpret_cast<uintptr_t>(out.patch_embd_0->data));
+        hash_combine(h, out.patch_embd_1 ? reinterpret_cast<uintptr_t>(out.patch_embd_1->data) : 0ULL);
+        hash_combine(h, out.grid_w);
+        hash_combine(h, out.grid_h);
+    }
     hash_combine(h, out.has_post_ln ? reinterpret_cast<uintptr_t>(out.post_ln_w->data) : 0ULL);
     hash_combine(h, out.has_merger ? reinterpret_cast<uintptr_t>(out.mm0_w->data) : 0ULL);
     hash_combine(h, out.has_merger ? reinterpret_cast<uintptr_t>(out.mm1_w->data) : 0ULL);
