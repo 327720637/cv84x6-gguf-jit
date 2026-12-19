@@ -1,0 +1,202 @@
+#pragma once
+
+#include "ggml.h"
+
+#include <cstdint>
+#include <vector>
+
+namespace cv84x6 {
+
+// ============================================================================
+// Pure DAG Structural Pattern Matcher for GGML Compute Graphs
+// ZERO model-name / architecture-name switches — matches generic Transformer,
+// Hybrid Gated DeltaNet (GDN), and Vision Transformer (ViT) subgraphs solely
+// by GGML op topology, dataflow edges, shapes, and op_params.
+// ============================================================================
+
+struct RopeOpSpec {
+    int32_t n_dims = 0;
+    int32_t mode = 0;       // GGML_ROPE_TYPE_NORMAL / NEOX / MROPE / VISION / IMROPE
+    int32_t no_trunc = 0;
+    int32_t n_ctx_orig = 0;
+    float freq_base = 10000.0f;
+    float freq_scale = 1.0f;
+    float ext_factor = 0.0f;
+    float attn_factor = 1.0f;
+    float beta_fast = 32.0f;
+    float beta_slow = 1.0f;
+    int32_t sections[4] = {0, 0, 0, 0};
+    const ggml_tensor* pos = nullptr;          // I32 positions input
+    const ggml_tensor* freq_factors = nullptr; // Optional F32 rope_freqs (e.g. Llama 3.1/3.2)
+};
+
+struct MatchedLlmLayer {
+    bool is_gdn = false;
+
+    // Pre-attention RMSNorm
+    const ggml_tensor* attn_norm_w = nullptr;
+    float attn_norm_eps = 1e-6f;
+
+    // Full Attention fields (when !is_gdn)
+    const ggml_tensor* wq = nullptr;
+    const ggml_tensor* wq_b = nullptr;
+    const ggml_tensor* wk = nullptr;
+    const ggml_tensor* wk_b = nullptr;
+    const ggml_tensor* wv = nullptr;
+    const ggml_tensor* wv_b = nullptr;
+    const ggml_tensor* wqkv = nullptr;   // Optional fused QKV weight
+    const ggml_tensor* wqkv_b = nullptr; // Optional fused QKV bias
+    const ggml_tensor* q_norm_w = nullptr;
+    const ggml_tensor* k_norm_w = nullptr;
+    float qk_norm_eps = 1e-6f;
+    bool attn_output_gate = false;
+    RopeOpSpec rope;
+    const ggml_tensor* k_cache = nullptr; // Persistent KV cache K tensor
+    const ggml_tensor* v_cache = nullptr; // Persistent KV cache V tensor
+    const ggml_tensor* k_idxs = nullptr;  // I64 KV write indices
+    const ggml_tensor* v_idxs = nullptr;  // I64 KV write indices
+    const ggml_tensor* kq_mask = nullptr; // F16 attention mask
+    float attn_scale = 0.0f;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    const ggml_tensor* wo = nullptr;
+    const ggml_tensor* wo_b = nullptr;
+
+    // GDN Linear Attention fields (when is_gdn)
+    const ggml_tensor* gdn_wqkv = nullptr;
+    const ggml_tensor* gdn_wz = nullptr;
+    const ggml_tensor* gdn_walpha = nullptr;
+    const ggml_tensor* gdn_wbeta = nullptr;
+    const ggml_tensor* gdn_conv_w = nullptr;
+    const ggml_tensor* gdn_dt_bias = nullptr;
+    const ggml_tensor* gdn_ssm_a = nullptr;
+    const ggml_tensor* gdn_ssm_norm = nullptr;
+    const ggml_tensor* gdn_wout = nullptr;
+    const ggml_tensor* gdn_conv_states_all = nullptr;
+    const ggml_tensor* gdn_ssm_states_all = nullptr;
+    uint32_t gdn_num_k_heads = 0;
+    uint32_t gdn_num_v_heads = 0;
+    uint32_t gdn_head_dim = 0;
+    uint32_t gdn_conv_kernel = 0;
+    float gdn_norm_eps = 1e-6f;
+
+    // Post-attention / Pre-FFN RMSNorm
+    const ggml_tensor* ffn_norm_w = nullptr;
+    float ffn_norm_eps = 1e-6f;
+
+    // SwiGLU FFN
+    const ggml_tensor* w_up = nullptr;
+    const ggml_tensor* w_gate = nullptr;
+    const ggml_tensor* w_down = nullptr;
+    uint32_t ffn_size = 0;
+
+    // Output tensor of this layer (after Residual Add 2)
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedLlmGraph {
+    const ggml_tensor* input_embd = nullptr;    // [hidden, M] F32 (input to layer 0)
+    const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
+    bool crop_before_last_ffn = false;          // True when llama/qwen2/qwen3 crops before last residual+FFN
+    uint32_t hidden_size = 0;
+    uint32_t M = 0;                             // Number of input tokens in this cgraph
+    uint32_t n_outputs = 0;                     // Number of output tokens produced by output head
+
+    std::vector<MatchedLlmLayer> layers;
+
+    // Optional Output Head
+    bool has_output_norm = false;
+    const ggml_tensor* output_norm_w = nullptr;
+    float output_norm_eps = 1e-6f;
+    const ggml_tensor* output_norm_tensor = nullptr; // res->t_embd / result_norm
+
+    bool has_lm_head = false;
+    const ggml_tensor* lm_head_w = nullptr;
+    const ggml_tensor* lm_head_b = nullptr;
+    const ggml_tensor* logits_tensor = nullptr; // res->t_logits / result_output
+    uint32_t vocab_size = 0;
+
+    // Index range in cgraph->nodes covered by this matched plan (all matched nodes)
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+struct MatchedVitLayer {
+    const ggml_tensor* ln1_w = nullptr;
+    const ggml_tensor* ln1_b = nullptr;
+    float ln1_eps = 1e-6f;
+
+    const ggml_tensor* qkv_w = nullptr;
+    const ggml_tensor* qkv_b = nullptr;
+    RopeOpSpec rope;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    float attn_scale = 0.0f;
+
+    const ggml_tensor* o_w = nullptr;
+    const ggml_tensor* o_b = nullptr;
+
+    const ggml_tensor* ln2_w = nullptr;
+    const ggml_tensor* ln2_b = nullptr;
+    float ln2_eps = 1e-6f;
+
+    const ggml_tensor* fc1_w = nullptr;
+    const ggml_tensor* fc1_b = nullptr;
+    bool fc1_gelu_erf = false; // false = GELU tanh, true = GELU erf
+    uint32_t ffn_size = 0;
+
+    const ggml_tensor* fc2_w = nullptr;
+    const ggml_tensor* fc2_b = nullptr;
+
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedVitGraph {
+    const ggml_tensor* input_patches = nullptr; // [hidden, n_patches, 1] F32
+    uint32_t hidden_size = 0;
+    uint32_t n_patches = 0;
+
+    std::vector<MatchedVitLayer> layers;
+
+    // Optional Post-LayerNorm + 2x2 Spatial Merger (mm_0 + GELU + mm_1)
+    bool has_post_ln = false;
+    const ggml_tensor* post_ln_w = nullptr;
+    const ggml_tensor* post_ln_b = nullptr;
+    float post_ln_eps = 1e-6f;
+
+    bool has_merger = false;
+    uint32_t merge_factor = 4; // 2x2 = 4
+    const ggml_tensor* mm0_w = nullptr;
+    const ggml_tensor* mm0_b = nullptr;
+    bool mm0_gelu_erf = false;
+    const ggml_tensor* mm1_w = nullptr;
+    const ggml_tensor* mm1_b = nullptr;
+    uint32_t projection_dim = 0;
+
+    const ggml_tensor* output_tensor = nullptr;
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+// Match a contiguous Transformer / Hybrid-GDN LLM subgraph from a GGML cgraph.
+// Returns true iff the entire cgraph (from first_node_idx to cgraph->n_nodes-1) is
+// cleanly covered by matched Transformer layers + optional output head.
+bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out);
+
+// Match a contiguous Pre-LayerNorm BF16 Vision Transformer (ViT + Merger) subgraph.
+bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out);
+
+// Compute exact GGML-compatible RoPE cos/sin [M, rotary_dim/2] F32 for any RopeOpSpec
+// (NORMAL, NEOX, MROPE, IMROPE, VISION, optional freq_factors, YaRN/NTK scaling).
+void compute_ggml_rope_cos_sin(const RopeOpSpec& spec,
+                               const int32_t* pos_data,
+                               const float* freq_factors,
+                               uint32_t M,
+                               uint32_t head_dim,
+                               float* out_cos,
+                               float* out_sin);
+
+} // namespace cv84x6

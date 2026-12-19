@@ -192,6 +192,7 @@ public:
     void launch_sync(const MultiFullnetRequest& req);
 
     int32_t multi_fullnet_func_id() const { return func_id_; }
+    bool query_ion_memory(size_t& free_bytes, size_t& total_bytes) const;
 
 private:
     void* handle_ = nullptr; // bm_handle_t

@@ -2,6 +2,7 @@
 
 #include "bmlib_runtime.h"
 
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 #include <string>
@@ -15,16 +16,16 @@ extern "C" bm_status_t bm_thread_sync_from_core(bm_handle_t handle, int core_id)
 
 namespace cv84x6 {
 
-static_assert(sizeof(bm_device_mem_t) <= 64, "bm_device_mem_t exceeds IonBuffer inline storage");
+static_assert(sizeof(bm_device_mem_u64_t) <= 64, "bm_device_mem_u64_t exceeds IonBuffer inline storage");
 
 namespace {
 
-inline bm_device_mem_t& as_bm_mem(uint8_t storage[64]) {
-    return *reinterpret_cast<bm_device_mem_t*>(storage);
+inline bm_device_mem_u64_t& as_bm_mem(uint8_t storage[64]) {
+    return *reinterpret_cast<bm_device_mem_u64_t*>(storage);
 }
 
-inline const bm_device_mem_t& as_bm_mem(const uint8_t storage[64]) {
-    return *reinterpret_cast<const bm_device_mem_t*>(storage);
+inline const bm_device_mem_u64_t& as_bm_mem(const uint8_t storage[64]) {
+    return *reinterpret_cast<const bm_device_mem_u64_t*>(storage);
 }
 
 } // namespace
@@ -63,7 +64,7 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
 
 void IonBuffer::release() {
     if (handle_ != nullptr && size_ > 0) {
-        bm_free_device(static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_));
+        bm_free_device_u64(static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_));
     }
     handle_ = nullptr;
     dev_addr_ = 0;
@@ -77,12 +78,12 @@ void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
         throw std::out_of_range("IonBuffer::upload exceeds allocated ION size");
     }
     if (bytes == 0) return;
-    bm_status_t st = bm_memcpy_s2d_partial_offset(
+    bm_status_t st = bm_memcpy_s2d_partial_offset_u64(
         static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_),
-        const_cast<void*>(src), static_cast<unsigned int>(bytes),
-        static_cast<unsigned int>(dst_offset));
+        const_cast<void*>(src), static_cast<unsigned long long>(bytes),
+        static_cast<unsigned long long>(dst_offset));
     if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_memcpy_s2d_partial_offset failed: status=" + std::to_string(st));
+        throw std::runtime_error("bm_memcpy_s2d_partial_offset_u64 failed: status=" + std::to_string(st));
     }
 }
 
@@ -92,20 +93,25 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
         throw std::out_of_range("IonBuffer::download exceeds allocated ION size");
     }
     if (bytes == 0) return;
-    bm_status_t st = bm_memcpy_d2s_partial_offset(
+    bm_status_t st = bm_memcpy_d2s_partial_offset_u64(
         static_cast<bm_handle_t>(handle_), dst, as_bm_mem(mem_storage_),
-        static_cast<unsigned int>(bytes), static_cast<unsigned int>(src_offset));
+        static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(src_offset));
     if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_memcpy_d2s_partial_offset failed: status=" + std::to_string(st));
+        throw std::runtime_error("bm_memcpy_d2s_partial_offset_u64 failed: status=" + std::to_string(st));
     }
 }
 
 void IonBuffer::zero() {
     if (!valid()) return;
-    bm_status_t st = bm_memset_device(
-        static_cast<bm_handle_t>(handle_), 0, as_bm_mem(mem_storage_));
-    if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_memset_device failed: status=" + std::to_string(st));
+    // Chunked 256 MiB memset so > 4 GiB ION buffers never overflow 32-bit bm_device_mem_t size
+    constexpr size_t kChunk = 256ULL * 1024ULL * 1024ULL;
+    for (size_t off = 0; off < size_; off += kChunk) {
+        size_t len = std::min(kChunk, size_ - off);
+        bm_device_mem_t slice = bm_mem_from_device(dev_addr_ + off, static_cast<unsigned int>(len));
+        bm_status_t st = bm_memset_device(static_cast<bm_handle_t>(handle_), 0, slice);
+        if (st != BM_SUCCESS) {
+            throw std::runtime_error("bm_memset_device failed: status=" + std::to_string(st));
+        }
     }
 }
 
@@ -174,8 +180,8 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path) {
     {
         IonBuffer tmp0 = alloc_ion(4096);
         IonBuffer tmp1 = alloc_ion(4096);
-        st = bm_memcpy_d2d_byte(h, as_bm_mem(tmp1.mem_storage_), 0,
-                                as_bm_mem(tmp0.mem_storage_), 0, 64);
+        st = bm_memcpy_d2d_byte_u64(h, as_bm_mem(tmp1.mem_storage_), 0,
+                                    as_bm_mem(tmp0.mem_storage_), 0, 64);
         if (st == BM_SUCCESS) {
             st = bm_thread_sync(h);
         }
@@ -227,19 +233,19 @@ IonBuffer BareRuntime::alloc_ion(size_t bytes) {
     if (bytes == 0) {
         throw std::invalid_argument("alloc_ion size must be > 0");
     }
-    // Align allocation to 4096 bytes for safe DMA access
+    // Align allocation to 4096 bytes for safe DMA access (full 64-bit size for > 4 GiB KV/weight buffers!)
     size_t alloc_sz = align_up_sz(bytes, 4096u);
     IonBuffer buf;
-    bm_device_mem_t mem{};
-    bm_status_t st = bm_malloc_device_byte(static_cast<bm_handle_t>(handle_),
-                                           &mem, static_cast<unsigned int>(alloc_sz));
+    bm_device_mem_u64_t mem{};
+    bm_status_t st = bm_malloc_device_byte_u64(static_cast<bm_handle_t>(handle_),
+                                               &mem, static_cast<unsigned long long>(alloc_sz));
     if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_malloc_device_byte(" + std::to_string(alloc_sz) +
+        throw std::runtime_error("bm_malloc_device_byte_u64(" + std::to_string(alloc_sz) +
                                  ") failed: status=" + std::to_string(st));
     }
     buf.handle_ = handle_;
     buf.size_ = alloc_sz;
-    buf.dev_addr_ = bm_mem_get_device_addr(mem);
+    buf.dev_addr_ = static_cast<uint64_t>(bm_mem_get_device_addr_u64(mem));
     std::memcpy(buf.mem_storage_, &mem, sizeof(mem));
     return buf;
 }
@@ -352,6 +358,22 @@ void BareRuntime::sync() {
 void BareRuntime::launch_sync(const MultiFullnetRequest& req) {
     launch_async(req);
     sync();
+}
+
+bool BareRuntime::query_ion_memory(size_t& free_bytes, size_t& total_bytes) const {
+    if (!handle_) return false;
+    unsigned int n_heaps = 0;
+    if (bm_get_gmem_total_heap_num(static_cast<bm_handle_t>(handle_), &n_heaps) != BM_SUCCESS ||
+        n_heaps == 0) {
+        return false;
+    }
+    bm_heap_stat_byte_t st{};
+    if (bm_get_gmem_heap_stat_byte_by_id(static_cast<bm_handle_t>(handle_), &st, 0) != BM_SUCCESS) {
+        return false;
+    }
+    total_bytes = static_cast<size_t>(st.mem_total);
+    free_bytes = static_cast<size_t>(st.mem_avail);
+    return true;
 }
 
 } // namespace cv84x6
