@@ -430,6 +430,61 @@ TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
     ASSERT_TRUE(payload.size() <= kMaxMultiFullnetPayloadBytes);
 }
 
+TEST_CASE(test_gdn_bf16_state_and_multistream_fa_decode) {
+    // 1. GDN Core multi-seq decode with both rec_state_bf16=true and rec_state_bf16=false
+    for (bool bf16_state : {false, true}) {
+        for (uint32_t B : {1u, 2u, 4u, 8u}) {
+            MultiCoreCmdBuffer cmd;
+            GdnCoreConfig gdn;
+            gdn.M = B;
+            gdn.n_seqs = B;
+            gdn.num_k_heads = 16;
+            gdn.num_v_heads = 32;
+            gdn.head_dim = 128;
+            gdn.conv_kernel = 4;
+            gdn.conv_state_slot_stride = 8192u * 4u * 4u;
+            gdn.rec_state_slot_stride = 32u * 128u * 128u * 4u;
+            gdn.rec_state_bf16 = bf16_state;
+            uint32_t peak = emit_gdn_core_4core(cmd, gdn);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
+            }
+        }
+    }
+
+    // 2. Multi-stream FA decode across B=1/2/4/8, kv_bucket=64/256/512, gated & standard GQA
+    for (bool gated : {false, true}) {
+        for (uint32_t kv_b : {64u, 256u, 512u}) {
+            for (uint32_t B : {1u, 2u, 4u, 8u}) {
+                MultiCoreCmdBuffer cmd;
+                GqaAttentionConfig fa;
+                fa.M = B;
+                fa.n_streams = B;
+                fa.kv_bucket = kv_b;
+                fa.max_seq = 4096;
+                fa.n_heads = gated ? 16u : 24u;
+                fa.n_kv_heads = gated ? 4u : 8u;
+                fa.head_dim = gated ? 256u : 128u;
+                fa.rotary_dim = gated ? 64u : 128u;
+                fa.has_qk_norm = gated;
+                fa.attn_output_gate = gated;
+                fa.per_token_kv_write = (B > 1u);
+                fa.per_stream_kv_read = (B > 1u);
+                uint32_t peak = emit_gqa_attention_4core(cmd, fa);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < kCoreNum; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 10u);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 5u);
+                }
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_ops_layer");
 }

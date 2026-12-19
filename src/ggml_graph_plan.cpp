@@ -687,8 +687,9 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     // Walk backwards from the final node in cgraph!
     // Supports:
     //   1. Plain LLM (no sampling tail): ends at lm_head (or output_norm or last layer)
-    //   2. Fused --backend-sampling tail (greedy AND stochastic: top_k / top_p / min_p / temp / dist in any order!)
-    //   3. Unrecognized tail ops after lm_head (e.g. penalties / logit_bias / multi-row sampling):
+    //   2. Single-row full-stack --backend-sampling tail (greedy AND stochastic: top_k/top_p/min_p/temp/dist)
+    //   3. Multi-row continuous batching (B=1..N) parallel greedy --backend-sampling tails (sampled_rows)
+    //   4. Unrecognized tail ops after lm_head (e.g. penalties / logit_bias / multi-row stochastic):
     //      fuses the full LLM body up to logits_tensor (last_node_idx = idx(logits)) so fallback runs the tail safely!
     auto unwrap_view_or_pad = [&](const ggml_tensor* t, int32_t& out_row) -> const ggml_tensor* {
         out_row = 0;
@@ -1094,6 +1095,128 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             out.vocab_size = static_cast<uint32_t>(w->ne[1]);
             out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
             cur = unwrap_single_view(x);
+        }
+    }
+
+    // 1b. When single-row sampling_tail didn't claim the tail, scan ALL trailing nodes after
+    //     logits_tensor to collect every active greedy sampling row (multi-row B=1..N) or flag
+    //     any unhandled non-greedy tail for safe post-LLM fallback!
+    if (!out.sampling_tail.valid && out.has_lm_head && out.logits_tensor != nullptr) {
+        auto extract_logits_row = [&](const ggml_tensor* t, const ggml_tensor* target_logits,
+                                      uint32_t& out_row) -> bool {
+            if (!t || t->ne[1] != 1 || t->ne[2] != 1 || t->ne[3] != 1) return false;
+            out_row = 0;
+            bool got_row = false;
+            const ggml_tensor* w = t;
+            while (w != nullptr && w != target_logits) {
+                if (w->op == GGML_OP_VIEW && w->src[0] != nullptr) {
+                    const ggml_tensor* base = w->src[0];
+                    if (!got_row && (base == target_logits || (base->op == GGML_OP_PAD && base->src[0] == target_logits))) {
+                        const size_t row_stride = static_cast<size_t>(base->nb[1]);
+                        if (row_stride == 0 || (w->view_offs % row_stride) != 0) return false;
+                        out_row = static_cast<uint32_t>(w->view_offs / row_stride);
+                        got_row = true;
+                    }
+                    w = base;
+                } else if (w->op == GGML_OP_RESHAPE || w->op == GGML_OP_CONT || w->op == GGML_OP_PAD) {
+                    w = w->src[0];
+                } else {
+                    return false;
+                }
+            }
+            return w == target_logits;
+        };
+        auto it_l = node_idx.find(out.logits_tensor);
+        if (it_l != node_idx.end() && it_l->second + 1 < n_nodes) {
+            const int logits_idx = it_l->second;
+            std::unordered_map<const ggml_tensor*, bool> consumed;
+            bool all_tail_handled = true;
+
+            // Pass 1: Match compound temp=0 + greedy and GET_ROWS(cands_i32, ARGMAX) tails
+            for (int i = logits_idx + 1; i < n_nodes; ++i) {
+                const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+                if (n->op == GGML_OP_GET_ROWS && n->type == GGML_TYPE_I32 &&
+                    n->src[0] && n->src[1] && n->src[1]->op == GGML_OP_ARGMAX) {
+                    const ggml_tensor* cand_base = unwrap_single_view(n->src[0]);
+                    const ggml_tensor* inner_argm = n->src[1];
+                    if (cand_base && cand_base->op == GGML_OP_ARGMAX && cand_base->src[0]) {
+                        uint32_t row_idx = 0;
+                        if (extract_logits_row(cand_base->src[0], out.logits_tensor, row_idx)) {
+                            MatchedLlmGraph::SampledRowTarget tgt;
+                            tgt.row_idx = row_idx;
+                            tgt.token_tensor = n;
+                            tgt.candidates = cand_base;
+                            tgt.logits_tensor = unwrap_single_view(inner_argm->src[0]);
+                            tgt.is_temp0_greedy = true;
+                            out.sampled_rows.push_back(tgt);
+                            consumed[n] = true;
+                            consumed[cand_base] = true;
+                            consumed[inner_argm] = true;
+                            if (tgt.logits_tensor) consumed[tgt.logits_tensor] = true;
+                        }
+                    } else if (inner_argm->src[0]) {
+                        uint32_t row_idx = 0;
+                        if (extract_logits_row(inner_argm->src[0], out.logits_tensor, row_idx)) {
+                            MatchedLlmGraph::SampledRowTarget tgt;
+                            tgt.row_idx = row_idx;
+                            tgt.token_tensor = n;
+                            tgt.candidates = n->src[0];
+                            tgt.is_temp0_greedy = false;
+                            out.sampled_rows.push_back(tgt);
+                            consumed[n] = true;
+                            consumed[inner_argm] = true;
+                        }
+                    }
+                }
+            }
+
+            // Pass 2: Match standalone pure greedy ARGMAX nodes not consumed by Pass 1
+            for (int i = logits_idx + 1; i < n_nodes; ++i) {
+                const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+                if (n->op == GGML_OP_ARGMAX && n->src[0] && !consumed[n]) {
+                    uint32_t row_idx = 0;
+                    if (extract_logits_row(n->src[0], out.logits_tensor, row_idx)) {
+                        MatchedLlmGraph::SampledRowTarget tgt;
+                        tgt.row_idx = row_idx;
+                        tgt.token_tensor = n;
+                        tgt.is_temp0_greedy = false;
+                        out.sampled_rows.push_back(tgt);
+                        consumed[n] = true;
+                    }
+                }
+            }
+
+            // Sort matched sampling rows by cgraph node order so back() is always the final tail node
+            std::sort(out.sampled_rows.begin(), out.sampled_rows.end(),
+                      [&](const MatchedLlmGraph::SampledRowTarget& a,
+                          const MatchedLlmGraph::SampledRowTarget& b) {
+                          return node_idx[a.token_tensor] < node_idx[b.token_tensor];
+                      });
+
+            // Pass 3: Verify every trailing node is either a handled sampling node, view/pad/reshape, or state CPY
+            for (int i = logits_idx + 1; i < n_nodes; ++i) {
+                const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+                if (consumed[n]) continue;
+                if (n->op == GGML_OP_NONE || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
+                    n->op == GGML_OP_CONT || n->op == GGML_OP_PAD || n->op == GGML_OP_CPY) {
+                    continue;
+                }
+                all_tail_handled = false;
+                break;
+            }
+
+            if (all_tail_handled && !out.sampled_rows.empty()) {
+                const auto& last_row = out.sampled_rows.back();
+                out.sampled_token_tensor = last_row.token_tensor;
+                out.sampled_candidates = last_row.candidates;
+                out.sampled_logits_tensor = last_row.logits_tensor;
+                out.sampled_is_temp0_greedy = last_row.is_temp0_greedy;
+                out.last_node_idx = n_nodes - 1;
+            } else if (!all_tail_handled) {
+                out.sampled_rows.clear();
+                out.has_unhandled_tail = true;
+                out.last_node_idx = logits_idx;
+            }
         }
     }
 

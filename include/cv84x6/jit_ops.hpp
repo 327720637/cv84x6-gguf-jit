@@ -373,6 +373,7 @@ struct GdnCoreConfig {
     uint32_t n_seqs = 1;
     uint64_t conv_state_slot_stride = 0; // Byte stride between sequence slots in tag_conv_state
     uint64_t rec_state_slot_stride = 0;  // Byte stride between sequence slots in tag_rec_state
+    bool rec_state_bf16 = false;         // Store recurrent_state S_T in DDR as BF16 (compute stays pure FP32 in LMEM!)
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

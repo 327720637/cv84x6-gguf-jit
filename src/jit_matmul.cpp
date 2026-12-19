@@ -124,7 +124,8 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
         p.y_part_addr = cursor;
         cursor += y_one;
     } else if (decode_path) {
-        // Y_T: [1, tn, 1, 1] BF16 -> w_lanes * EU_BYTES
+        assert(tm <= kNpuNum);
+        // Y_T: [1, tn, 1, tm] BF16 -> for tm <= 16, bf16_eu_stride(tm)*2 == kEuBytes (32B)
         const uint32_t yt_one = align64(w_lanes * kEuBytes);
         p.y_t_addr = cursor;
         cursor += yt_one;
@@ -132,7 +133,7 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
             p.y_part_addr = cursor;
             cursor += yt_one;
         }
-        // Y_out: [1, 1, 1, tn] BF16 -> 1 lane * align_up(tn, 16) * 2
+        // Y_out: [1, tm, 1, tn] BF16 -> x_lanes == 1 * align_up(tn, 16) * 2
         const uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
         p.y_out_addr[0] = cursor;
         cursor += y_one;
@@ -378,18 +379,18 @@ Mm2Desc make_mm2_nt(uint32_t left_rows, uint32_t inner_k, uint32_t right_rows,
     return d;
 }
 
-CwBcDesc make_wc_ts_1d(uint32_t tn, uint32_t src_lmem, uint32_t dst_lmem) {
+CwBcDesc make_wc_ts_2d(uint32_t tm, uint32_t tn, uint32_t src_lmem, uint32_t dst_lmem) {
     CwBcDesc d;
     d.cmd_short = 1;
     d.tsk_typ = 5;
     d.tsk_eu_typ = CwBcEuType::WcTs;
     d.opt_res0_prec = TiuPrec::Bf16;
     d.res0_n = 1;
-    d.res0_c = 1;
+    d.res0_c = static_cast<uint16_t>(tm);
     d.res0_h = 1;
     d.res0_w = static_cast<uint16_t>(tn);
     d.opd0_c = static_cast<uint16_t>(tn);
-    d.opd0_w = 1;
+    d.opd0_w = static_cast<uint16_t>(tm);
     d.opd0_addr = src_lmem;
     d.res0_addr = dst_lmem;
     return d;
@@ -675,14 +676,15 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg) {
     Dq2MatMulTilingInfo info;
     partition_n_4core(cfg.N, info.core_n_start, info.core_n_len);
     uint32_t max_core_n = *std::max_element(info.core_n_len, info.core_n_len + kCoreNum);
-    info.use_decode_transpose_path = (cfg.M == 1);
+    info.use_decode_transpose_path =
+        (cfg.M <= kNpuNum) && (cfg.force_tm == 0 || cfg.force_tm <= kNpuNum);
 
-    // Choose candidate Tm values: 1 for decode; up to 512 for prefill (maximize weight reuse across M!)
+    // Choose candidate Tm values: full M (no M-splitting!) for small-batch decode M<=16; up to 512 for prefill
     std::vector<uint32_t> tm_candidates;
     if (cfg.force_tm > 0) {
         tm_candidates.push_back(std::min(cfg.force_tm, cfg.M));
-    } else if (cfg.M == 1) {
-        tm_candidates.push_back(1u);
+    } else if (info.use_decode_transpose_path) {
+        tm_candidates.push_back(cfg.M);
     } else {
         for (uint32_t c : {512u, 256u, 128u, 64u, 32u, 16u, 8u, 1u}) {
             uint32_t v = std::min(cfg.M, c);
@@ -720,7 +722,7 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg) {
         tn_candidates.push_back(std::min(cfg.force_tn, max_core_n));
     } else {
         uint32_t tn_cap = (cfg.M <= 16u) ? 320u : 128u;
-        uint32_t target_tiles = (max_core_n >= 1024) ? 8u : 4u;
+        uint32_t target_tiles = (cfg.M <= 16u) ? 8u : ((max_core_n >= 1024) ? 8u : 4u);
         uint32_t ideal_tn = align_up(div_up(max_core_n, target_tiles), kNpuNum);
         ideal_tn = std::max<uint32_t>(kNpuNum, std::min(ideal_tn, tn_cap));
 
@@ -946,10 +948,10 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                              lmem.w_addr[buf], lmem.w_hi_addr[buf],
                                              lmem.u8_q_addr, q_lmem, lmem.dq_addr);
                     if (tiling.use_decode_transpose_path) {
-                        st.emit_mm2(make_mm2_nt(tn, cfg.K, 1u,
+                        st.emit_mm2(make_mm2_nt(tn, cfg.K, tm,
                                                 lmem.dq_addr, lmem.x_addr[0],
                                                 lmem.y_t_addr, /*accumulate=*/false));
-                        st.emit_cw_bc(make_wc_ts_1d(tn, lmem.y_t_addr, lmem.y_out_addr[buf]));
+                        st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.y_t_addr, lmem.y_out_addr[buf]));
                     } else {
                         st.emit_mm2(make_mm2_nt(tm, cfg.K, tn,
                                                 lmem.x_addr[0], lmem.dq_addr,
@@ -1132,19 +1134,19 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                  lmem.u8_q_addr, lmem.q_addr[kb], lmem.dq_addr);
                         if (tiling.use_decode_transpose_path) {
                             if (!accum) {
-                                st.emit_mm2(make_mm2_nt(tn, tk, 1u,
+                                st.emit_mm2(make_mm2_nt(tn, tk, tm,
                                                         lmem.dq_addr, lmem.x_addr[kb],
                                                         lmem.y_t_addr, /*accumulate=*/false));
                             } else {
-                                st.emit_mm2(make_mm2_nt(tn, tk, 1u,
+                                st.emit_mm2(make_mm2_nt(tn, tk, tm,
                                                         lmem.dq_addr, lmem.x_addr[kb],
                                                         lmem.y_part_addr, /*accumulate=*/false));
-                                st.emit_ar(make_bf16_add_2d(tn, 1u,
+                                st.emit_ar(make_bf16_add_2d(tn, tm,
                                                             lmem.y_t_addr, lmem.y_t_addr,
                                                             lmem.y_part_addr));
                             }
                             if (k_idx + 1 == num_k_tiles) {
-                                st.emit_cw_bc(make_wc_ts_1d(tn, lmem.y_t_addr, lmem.y_out_addr[y_buf]));
+                                st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.y_t_addr, lmem.y_out_addr[y_buf]));
                             }
                         } else {
                             if (!accum) {
@@ -1314,7 +1316,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         return emit_dq2_matmul_4core(cmd_buf, single).peak_lmem_bytes_per_lane;
     }
 
-    const bool decode_path = (cfg.M == 1u);
+    const bool decode_path = (cfg.M <= kNpuNum);
     const size_t n_projs = cfg.projs.size();
 
     // Validate & partition each projection across 4 cores
@@ -1353,7 +1355,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     // Find unified single-K tiling (common tm, per-projection tn <= tn_cap)
     std::vector<uint32_t> tm_cands;
     if (decode_path) {
-        tm_cands.push_back(1u);
+        tm_cands.push_back(cfg.M);
     } else {
         for (uint32_t c : {512u, 256u, 128u, 64u, 32u, 16u, 8u, 1u}) {
             uint32_t v = std::min(cfg.M, c);
@@ -1418,7 +1420,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t b_one = align64(align_up(max_tn, kEuBytes / 4u) * 4u);
             b_a[0] = cur; cur += b_one;
             b_a[1] = cur; cur += b_one;
-            if (!decode_path) {
+            if (!decode_path || tm > 1u) {
                 b_bc_a = cur; cur += b_one; // [1, 16, 1, max_tn] occupies 1 lane-slice (same per-lane bytes!)
             } else {
                 b_bc_a = 0;
@@ -1435,25 +1437,29 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     uint32_t b_addr[2] = {0}, b_bc_addr = 0;
 
     uint32_t global_max_n = 0;
-    for (const auto& m : metas) global_max_n = std::max(global_max_n, m.max_core_n);
+    uint32_t total_core_n = 0;
+    for (const auto& m : metas) {
+        global_max_n = std::max(global_max_n, m.max_core_n);
+        total_core_n += m.max_core_n;
+    }
     std::vector<uint32_t> tn_caps;
     if (decode_path) {
-        // For M==1 decode, allow larger Tn up to 256 (balanced so large projs still have >= 4 tiles)
-        uint32_t target_tiles = (global_max_n >= 1024u) ? 8u : 4u;
-        uint32_t ideal_tn = align_up(div_up(global_max_n, target_tiles), kNpuNum);
-        ideal_tn = std::max<uint32_t>(kNpuNum, std::min<uint32_t>(ideal_tn, 256u));
-        for (uint32_t tc : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
-            if (tc > ideal_tn) continue;
+        // Keep >= ~10 tiles across all projections so prologue/epilogue bubble stays small
+        uint32_t ideal_tn = align_up(div_up(total_core_n, 10u), kNpuNum);
+        uint32_t max_cap = std::max<uint32_t>(128u, std::min<uint32_t>(320u, ideal_tn));
+        for (uint32_t tc : {320u, 256u, 192u, 160u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+            if (tc > max_cap) continue;
             uint32_t v = std::min(tc, align_up(global_max_n, kNpuNum));
             if (v > 0 && std::find(tn_caps.begin(), tn_caps.end(), v) == tn_caps.end()) {
                 tn_caps.push_back(v);
             }
         }
-    }
-    for (uint32_t tc : {128u, 96u, 64u, 48u, 32u, 16u}) {
-        uint32_t v = std::min(tc, align_up(global_max_n, kNpuNum));
-        if (v > 0 && std::find(tn_caps.begin(), tn_caps.end(), v) == tn_caps.end()) {
-            tn_caps.push_back(v);
+    } else {
+        for (uint32_t tc : {128u, 96u, 64u, 48u, 32u, 16u}) {
+            uint32_t v = std::min(tc, align_up(global_max_n, kNpuNum));
+            if (v > 0 && std::find(tn_caps.begin(), tn_caps.end(), v) == tn_caps.end()) {
+                tn_caps.push_back(v);
+            }
         }
     }
     if (tn_caps.empty()) tn_caps.push_back(std::max<uint32_t>(1u, global_max_n));
@@ -1595,13 +1601,18 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                          w_addr[buf], whi_addr[buf],
                                          u8q_addr, q_addr[buf], dq_addr);
                 if (decode_path) {
-                    st.emit_mm2(make_mm2_nt(ti.tn, cfg.K, 1u, dq_addr, x_addr, yt_addr, false));
-                    st.emit_cw_bc(make_wc_ts_1d(ti.tn, yt_addr, y_addr[buf]));
+                    st.emit_mm2(make_mm2_nt(ti.tn, cfg.K, tm, dq_addr, x_addr, yt_addr, false));
+                    st.emit_cw_bc(make_wc_ts_2d(tm, ti.tn, yt_addr, y_addr[buf]));
                     if (pr.has_bias) {
-                        // dq_addr is dead after mm2; reuse it for exact FP32 bias addition!
-                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, ti.tn, dq_addr, y_addr[buf]);
-                        emit_mm_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, 1u, ti.tn, dq_addr, dq_addr, b_addr[buf]);
-                        emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1u, ti.tn, y_addr[buf], dq_addr);
+                        // dq_addr is dead after mm2; reuse it for exact FP32 bias addition (M=1..16)!
+                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, ti.tn, dq_addr, y_addr[buf]);
+                        if (tm == 1u) {
+                            emit_mm_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, 1u, ti.tn, dq_addr, dq_addr, b_addr[buf]);
+                        } else {
+                            emit_mm_lane_bcast_f32(st, ti.tn, b_bc_addr, b_addr[buf]);
+                            emit_mm_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, ti.tn, dq_addr, dq_addr, b_bc_addr);
+                        }
+                        emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, ti.tn, y_addr[buf], dq_addr);
                     }
                 } else {
                     st.emit_mm2(make_mm2_nt(tm, cfg.K, ti.tn, x_addr, dq_addr, y_addr[buf], false));
@@ -1650,7 +1661,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
         validate_config(c1);
     }
 
-    const bool decode_path = (cfg.M == 1u);
+    const bool decode_path = (cfg.M <= kNpuNum);
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
     partition_n_4core(cfg.N, core_n_start, core_n_len);
     const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + kCoreNum);
@@ -1670,7 +1681,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     // SwiGLU FP32 scratch (6 x [sw_tm, tn] FP32) aliases dq_addr (dead once up sMM2 finishes)!
     std::vector<uint32_t> tm_cands;
     if (decode_path) {
-        tm_cands.push_back(1u);
+        tm_cands.push_back(cfg.M);
     } else {
         for (uint32_t c : {512u, 256u, 128u, 64u, 32u, 16u, 8u, 1u}) {
             uint32_t v = std::min(cfg.M, c);
@@ -1680,34 +1691,17 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
         }
     }
     std::vector<uint32_t> tn_cands;
-    if (decode_path) {
-        uint32_t target_tiles = (max_core_n >= 1024u) ? 8u : 4u;
-        uint32_t ideal_tn = align_up(div_up(max_core_n, target_tiles), kNpuNum);
-        ideal_tn = std::max<uint32_t>(kNpuNum, std::min<uint32_t>(ideal_tn, 256u));
-        for (uint32_t t : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
-            if (t > ideal_tn) continue;
-            uint32_t v = std::min(t, max_core_n);
-            if ((v % kNpuNum) == 0 && (max_core_n % v) == 0 &&
-                std::find(tn_cands.begin(), tn_cands.end(), v) == tn_cands.end()) {
-                tn_cands.push_back(v);
-            }
-        }
-        for (uint32_t t : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
-            if (t > ideal_tn) continue;
-            uint32_t v = std::min(t, max_core_n);
-            if (v > 0 && std::find(tn_cands.begin(), tn_cands.end(), v) == tn_cands.end()) {
-                tn_cands.push_back(v);
-            }
-        }
-    }
-    for (uint32_t t : {128u, 96u, 64u, 48u, 32u, 16u}) {
+    const std::vector<uint32_t> tn_order =
+        decode_path ? std::vector<uint32_t>{256u, 288u, 192u, 160u, 128u, 96u, 64u, 48u, 32u, 16u}
+                    : std::vector<uint32_t>{128u, 96u, 64u, 48u, 32u, 16u};
+    for (uint32_t t : tn_order) {
         uint32_t v = std::min(t, max_core_n);
         if ((v % kNpuNum) == 0 && (max_core_n % v) == 0 &&
             std::find(tn_cands.begin(), tn_cands.end(), v) == tn_cands.end()) {
             tn_cands.push_back(v);
         }
     }
-    for (uint32_t t : {128u, 96u, 64u, 48u, 32u, 16u}) {
+    for (uint32_t t : tn_order) {
         uint32_t v = std::min(t, max_core_n);
         if (v > 0 && std::find(tn_cands.begin(), tn_cands.end(), v) == tn_cands.end()) {
             tn_cands.push_back(v);
@@ -1755,7 +1749,9 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
         l.q_addr[1] = cur; cur += q_one;
 
         uint32_t dq_bytes = align64(w_lanes * bf16_eu_stride(cfg.K) * 2u);
-        uint32_t f32_one = align64(sw_lanes * align_up(tn, kEuBytes / 4u) * 4u);
+        uint32_t f32_one = decode_path
+                               ? align64(w_lanes * align_up(tm, kEuBytes / 4u) * 4u)
+                               : align64(sw_lanes * align_up(tn, kEuBytes / 4u) * 4u);
         l.sw_f32_stride = f32_one;
         // 6 FP32 buffers: gate_f, up_f, tmp0, tmp1, tmp2, tmp3 (sig)
         uint32_t sw_bytes = 6u * f32_one;
@@ -1763,10 +1759,13 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
         cur += std::max(dq_bytes, sw_bytes);
 
         if (decode_path) {
-            l.yt_addr = cur; cur += align64(w_lanes * kEuBytes);
+            // Keep gate_t and up_t in transposed [tn, tm] BF16 for 64-lane SwiGLU,
+            // then emit ONE single WcTs into y_out[tm, tn]!
+            const uint32_t yt_one = align64(w_lanes * kEuBytes);
+            l.gate_bf_addr = cur; cur += yt_one;
+            l.up_bf_addr = cur; cur += yt_one;
+            l.yt_addr = l.gate_bf_addr;
             uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
-            l.gate_bf_addr = cur; cur += y_one;
-            l.up_bf_addr = cur; cur += y_one;
             l.y_out_addr[0] = cur; cur += y_one;
             l.y_out_addr[1] = cur; cur += y_one;
         } else {
@@ -1896,9 +1895,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                          lmem.w_addr[0], lmem.whi_addr[0],
                                          lmem.u8q_addr, lmem.q_addr[0], lmem.dq_and_sw_addr);
                 if (decode_path) {
-                    st.emit_mm2(make_mm2_nt(tn, cfg.K, 1u, lmem.dq_and_sw_addr, lmem.x_addr,
-                                            lmem.yt_addr, false));
-                    st.emit_cw_bc(make_wc_ts_1d(tn, lmem.yt_addr, lmem.gate_bf_addr));
+                    st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
+                                            lmem.gate_bf_addr, false));
                 } else {
                     st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.dq_and_sw_addr,
                                             lmem.gate_bf_addr, false));
@@ -1915,29 +1913,36 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                          lmem.w_addr[1], lmem.whi_addr[1],
                                          lmem.u8q_addr, lmem.q_addr[1], lmem.dq_and_sw_addr);
                 if (decode_path) {
-                    st.emit_mm2(make_mm2_nt(tn, cfg.K, 1u, lmem.dq_and_sw_addr, lmem.x_addr,
-                                            lmem.yt_addr, false));
-                    st.emit_cw_bc(make_wc_ts_1d(tn, lmem.yt_addr, lmem.up_bf_addr));
+                    st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
+                                            lmem.up_bf_addr, false));
+                    // 64-lane in-LMEM FP32 SwiGLU directly on [tn, tm], followed by 1 single WcTs!
+                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, gate_f, lmem.gate_bf_addr);
+                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, lmem.up_bf_addr);
+                    emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+                    emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
+                    emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, up_f);
+                    emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tn, tm, lmem.gate_bf_addr, gate_f);
+                    st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.gate_bf_addr, lmem.y_out_addr[out_slot]));
                 } else {
                     st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.dq_and_sw_addr,
                                             lmem.up_bf_addr, false));
-                }
 
-                // In-LMEM FP32 SwiGLU: out = silu(gate) * up (exact parity with emit_swiglu_4core!)
-                const uint32_t tn_eu_bytes = bf16_eu_stride(tn) * 2u;
-                for (uint32_t r0 = 0; r0 < tm; r0 += chosen_sw_tm) {
-                    const uint32_t cur_r = std::min(chosen_sw_tm, tm - r0);
-                    const uint32_t slice_off = (r0 / kNpuNum) * tn_eu_bytes;
-                    const uint32_t g_bf = lmem.gate_bf_addr + slice_off;
-                    const uint32_t u_bf = lmem.up_bf_addr + slice_off;
-                    const uint32_t o_bf = lmem.y_out_addr[out_slot] + slice_off;
+                    // In-LMEM FP32 SwiGLU: out = silu(gate) * up (exact parity with emit_swiglu_4core!)
+                    const uint32_t tn_eu_bytes = bf16_eu_stride(tn) * 2u;
+                    for (uint32_t r0 = 0; r0 < tm; r0 += chosen_sw_tm) {
+                        const uint32_t cur_r = std::min(chosen_sw_tm, tm - r0);
+                        const uint32_t slice_off = (r0 / kNpuNum) * tn_eu_bytes;
+                        const uint32_t g_bf = lmem.gate_bf_addr + slice_off;
+                        const uint32_t u_bf = lmem.up_bf_addr + slice_off;
+                        const uint32_t o_bf = lmem.y_out_addr[out_slot] + slice_off;
 
-                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, gate_f, g_bf);
-                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, up_f, u_bf);
-                    emit_lmem_fp32_sigmoid(st, cur_r, tn, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
-                    emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, sig_f);
-                    emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, up_f);
-                    emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_r, tn, o_bf, gate_f);
+                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, gate_f, g_bf);
+                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, up_f, u_bf);
+                        emit_lmem_fp32_sigmoid(st, cur_r, tn, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+                        emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, sig_f);
+                        emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, up_f);
+                        emit_mm_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_r, tn, o_bf, gate_f);
+                    }
                 }
                 st.parallel_end();
             }
@@ -1963,8 +1968,8 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         throw std::invalid_argument("Bf16MatMulConfig: M>0 and K,N must be multiples of 16");
     }
 
-    const bool decode_path = (cfg.M == 1u);
     const bool has_post = cfg.has_bias || cfg.post_act != MatMulPostAct::None || cfg.fuse_residual;
+    const bool decode_path = (cfg.M == 1u) || (cfg.M <= kNpuNum && !has_post);
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
     partition_n_4core(cfg.N, core_n_start, core_n_len);
     const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + kCoreNum);
@@ -2098,7 +2103,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
     std::vector<uint32_t> tm_cands;
     if (decode_path) {
-        tm_cands.push_back(1u);
+        tm_cands.push_back(cfg.M);
     } else {
         for (uint32_t c : {512u, 256u, 192u, 128u, 64u, 32u, 16u, 1u}) {
             uint32_t v = std::min(cfg.M, c);
@@ -2316,9 +2321,9 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     if (t > 0 && !cfg.has_bias && !cfg.fuse_residual) store_y(t - 1);
 
                     if (decode_path) {
-                        st.emit_mm2(make_mm2_nt(tn, cfg.K, 1u, lmem.w_addr[buf], lmem.x_addr,
+                        st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.w_addr[buf], lmem.x_addr,
                                                 lmem.yt_addr, false));
-                        st.emit_cw_bc(make_wc_ts_1d(tn, lmem.yt_addr, lmem.y_out_addr[buf]));
+                        st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.yt_addr, lmem.y_out_addr[buf]));
                     } else if (has_post) {
                         st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.w_addr[buf],
                                                 lmem.y_f32_addr, false, TiuPrec::Fp32));

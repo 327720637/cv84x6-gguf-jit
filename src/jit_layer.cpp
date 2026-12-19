@@ -249,6 +249,7 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
             gdn.n_seqs = cfg.gdn_n_seqs;
             gdn.conv_state_slot_stride = cfg.gdn_conv_slot_stride;
             gdn.rec_state_slot_stride = cfg.gdn_rec_slot_stride;
+            gdn.rec_state_bf16 = cfg.gdn_rec_state_bf16;
 
             gdn.emit_end_barrier = true;
             gdn.barrier_msg_id = next_msg();

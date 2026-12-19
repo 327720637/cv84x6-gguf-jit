@@ -88,7 +88,7 @@ void verify_config(const Dq2MatMulConfig& cfg) {
 
     ASSERT_TRUE(tiling.peak_lmem_bytes_per_lane <= kLaneSize);
 #if defined(__SANITIZE_ADDRESS__)
-    ASSERT_TRUE(us < (cfg.N > 32768u ? 250000.0 : 50000.0)); // Debug + ASan/UBSan (-O0) overhead
+    ASSERT_TRUE(us < (cfg.N > 32768u ? 500000.0 : 250000.0)); // Debug + ASan/UBSan (-O0) overhead
 #else
     ASSERT_TRUE(us < (cfg.N > 32768u ? 50000.0 : 15000.0));  // Release JIT target
 #endif
@@ -327,6 +327,107 @@ TEST_CASE(test_w5_and_w6_compact_split_plane_jit_and_patching) {
         threw = true;
     }
     ASSERT_TRUE(threw);
+}
+
+TEST_CASE(test_small_batch_transposed_smm2_sweep) {
+    // 1. Single matmul sweep: M in {1,2,3,4,5,7,8,12,16}, W4/W5/W6/W8, odd/even N, multi-K-tile
+    const uint32_t ms[] = {1u, 2u, 3u, 4u, 5u, 7u, 8u, 12u, 16u};
+    const uint32_t bits_list[] = {4u, 5u, 6u, 8u};
+    const uint32_t ns[] = {256u, 320u, 2560u, 9216u};
+
+    for (uint32_t bits : bits_list) {
+        for (uint32_t M : ms) {
+            for (uint32_t N : ns) {
+                Dq2MatMulConfig cfg;
+                cfg.M = M;
+                cfg.K = 2560;
+                cfg.N = N;
+                cfg.group_size = 32;
+                cfg.weight_bits = bits;
+                auto plan = plan_dq2_matmul_tiling(cfg);
+                ASSERT_TRUE(plan.use_decode_transpose_path);
+                ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                verify_config(cfg);
+            }
+        }
+        // Forced multi-K-tile with transposed small-batch path (e.g. K=9216 ffn_down, force_tk=512)
+        for (uint32_t M : {1u, 3u, 8u, 16u}) {
+            Dq2MatMulConfig cfg;
+            cfg.M = M;
+            cfg.K = 2048;
+            cfg.N = 1024;
+            cfg.group_size = 32;
+            cfg.weight_bits = bits;
+            cfg.force_tk = 512;
+            auto plan = plan_dq2_matmul_tiling(cfg);
+            ASSERT_TRUE(plan.use_decode_transpose_path);
+            ASSERT_TRUE(plan.tk < cfg.K);
+            ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+            verify_config(cfg);
+        }
+    }
+
+    // M=17 must switch cleanly off decode_transpose_path to standard prefill tiling
+    {
+        Dq2MatMulConfig cfg17;
+        cfg17.M = 17;
+        cfg17.K = 2560;
+        cfg17.N = 2560;
+        cfg17.group_size = 32;
+        cfg17.weight_bits = 4;
+        auto plan17 = plan_dq2_matmul_tiling(cfg17);
+        ASSERT_TRUE(!plan17.use_decode_transpose_path);
+        ASSERT_TRUE(plan17.peak_lmem_bytes_per_lane <= kLaneSize);
+        verify_config(cfg17);
+    }
+
+    // 2. Multi-matmul (shared X) & Fused SwiGLU & BF16 matmul across M in {1,2,4,7,8,16}
+    for (uint32_t M : {1u, 2u, 4u, 7u, 8u, 16u}) {
+        {
+            MultiCoreCmdBuffer cmd;
+            Dq2MultiMatMulConfig mc;
+            mc.M = M;
+            mc.K = 2560;
+            Dq2MultiProjSpec t0; t0.N = 8192; t0.group_size = 32; t0.weight_bits = 5; t0.offset_output = 0x0;
+            Dq2MultiProjSpec t1; t1.N = 4096; t1.group_size = 32; t1.weight_bits = 4; t1.offset_output = 0x100000;
+            mc.projs = {t0, t1};
+            uint32_t peak = emit_dq2_multi_matmul_4core(cmd, mc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+        {
+            MultiCoreCmdBuffer cmd;
+            Dq2FusedSwiGluConfig sc;
+            sc.M = M;
+            sc.K = 2560;
+            sc.N = 9216;
+            sc.group_size = 32;
+            sc.gate_bits = 4;
+            sc.up_bits = 4;
+            uint32_t peak = emit_dq2_fused_swiglu_4core(cmd, sc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+        {
+            MultiCoreCmdBuffer cmd;
+            Bf16MatMulConfig bc;
+            bc.M = M;
+            bc.K = 1024;
+            bc.N = 3072;
+            uint32_t peak = emit_bf16_matmul_4core(cmd, bc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+    }
 }
 
 int main() {
