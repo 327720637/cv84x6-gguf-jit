@@ -10,7 +10,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
                                 bool attn_output_gate,
                                 uint32_t gdn_num_k_heads, uint32_t gdn_num_v_heads,
-                                uint32_t gdn_head_dim) {
+                                uint32_t gdn_head_dim,
+                                bool allocate_gate_up) {
     NeuronLayout l;
     uint64_t cur = 0;
     auto alloc_bf16 = [&](uint64_t elems) {
@@ -38,8 +39,10 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
     l.v = alloc_bf16(static_cast<uint64_t>(max_M) * kv_dim);
     l.attn_out = alloc_bf16(static_cast<uint64_t>(max_M) * attn_out_dim);
     l.proj_tmp = alloc_bf16(static_cast<uint64_t>(max_M) * hidden_size);
-    l.gate = alloc_bf16(static_cast<uint64_t>(max_M) * ffn_size);
-    l.up = alloc_bf16(static_cast<uint64_t>(max_M) * ffn_size);
+    if (allocate_gate_up) {
+        l.gate = alloc_bf16(static_cast<uint64_t>(max_M) * ffn_size);
+        l.up = alloc_bf16(static_cast<uint64_t>(max_M) * ffn_size);
+    }
     l.swiglu = alloc_bf16(static_cast<uint64_t>(max_M) * ffn_size);
 
     if (gdn_conv_dim > 0) {
@@ -133,6 +136,7 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
         mm.tag_scale_zp = kTagLayerWeights;
         mm.offset_scale_zp = q_off;
         mm.patch_slot_id = slot_id;
+        mm.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
         mm.emit_barriers = false;
         emit_dq2_matmul_4core(cmd, mm);
         if (end_barrier) {
@@ -141,19 +145,45 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
     };
 
     if (cfg.is_gdn) {
-        // 2. GDN input projections (all read `norm`)
-        emit_linear(cfg.hidden_size, gdn_conv_dim, cfg.quant.qkv_bits,
-                    cfg.neuron.norm, cfg.neuron.gdn_qkv,
-                    cfg.weights.qkv_w, cfg.weights.qkv_q, kSlotGdnQkvProj, /*end_barrier=*/false);
-        emit_linear(cfg.hidden_size, gdn_val_dim, cfg.quant.z_bits,
-                    cfg.neuron.norm, cfg.neuron.gdn_z,
-                    cfg.weights.z_w, cfg.weights.z_q, kSlotGdnZProj, /*end_barrier=*/false);
-        emit_linear(cfg.hidden_size, cfg.gdn_num_v_heads, cfg.quant.alpha_bits,
-                    cfg.neuron.norm, cfg.neuron.gdn_alpha,
-                    cfg.weights.alpha_w, cfg.weights.alpha_q, kSlotGdnAlphaProj, /*end_barrier=*/false);
-        emit_linear(cfg.hidden_size, cfg.gdn_num_v_heads, cfg.quant.beta_bits,
-                    cfg.neuron.norm, cfg.neuron.gdn_beta,
-                    cfg.weights.beta_w, cfg.weights.beta_q, kSlotGdnBetaProj, /*end_barrier=*/true);
+        // 2. GDN input projections (all read `norm` -> shared-input fused multi-projection!)
+        if (cfg.use_multi_proj) {
+            Dq2MultiMatMulConfig multi;
+            multi.M = cfg.M;
+            multi.K = cfg.hidden_size;
+            multi.tag_input = kTagActNeuron;
+            multi.offset_input = cfg.neuron.norm;
+            multi.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
+            multi.emit_barriers = false;
+            multi.projs = {
+                {gdn_conv_dim, cfg.quant.group_size, cfg.quant.qkv_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.gdn_qkv, cfg.weights.qkv_q, cfg.weights.qkv_w, kSlotGdnQkvProj},
+                {gdn_val_dim, cfg.quant.group_size, cfg.quant.z_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.gdn_z, cfg.weights.z_q, cfg.weights.z_w, kSlotGdnZProj},
+                {cfg.gdn_num_v_heads, cfg.quant.group_size, cfg.quant.alpha_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.gdn_alpha, cfg.weights.alpha_q, cfg.weights.alpha_w, kSlotGdnAlphaProj},
+                {cfg.gdn_num_v_heads, cfg.quant.group_size, cfg.quant.beta_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.gdn_beta, cfg.weights.beta_q, cfg.weights.beta_w, kSlotGdnBetaProj},
+            };
+            emit_dq2_multi_matmul_4core(cmd, multi);
+            cmd.emit_all_cores_barrier(next_msg());
+        } else {
+            emit_linear(cfg.hidden_size, gdn_conv_dim, cfg.quant.qkv_bits,
+                        cfg.neuron.norm, cfg.neuron.gdn_qkv,
+                        cfg.weights.qkv_w, cfg.weights.qkv_q, kSlotGdnQkvProj, /*end_barrier=*/false);
+            emit_linear(cfg.hidden_size, gdn_val_dim, cfg.quant.z_bits,
+                        cfg.neuron.norm, cfg.neuron.gdn_z,
+                        cfg.weights.z_w, cfg.weights.z_q, kSlotGdnZProj, /*end_barrier=*/false);
+            emit_linear(cfg.hidden_size, cfg.gdn_num_v_heads, cfg.quant.alpha_bits,
+                        cfg.neuron.norm, cfg.neuron.gdn_alpha,
+                        cfg.weights.alpha_w, cfg.weights.alpha_q, kSlotGdnAlphaProj, /*end_barrier=*/false);
+            emit_linear(cfg.hidden_size, cfg.gdn_num_v_heads, cfg.quant.beta_bits,
+                        cfg.neuron.norm, cfg.neuron.gdn_beta,
+                        cfg.weights.beta_w, cfg.weights.beta_q, kSlotGdnBetaProj, /*end_barrier=*/true);
+        }
 
         // 3. Full 4-core GDN Core (Conv1d + SiLU + exp(g)/beta + L2Norm + Delta Rule + RMSNormGated)
         {
@@ -205,16 +235,39 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                     cfg.neuron.attn_out, cfg.neuron.proj_tmp,
                     cfg.weights.ssm_out_w, cfg.weights.ssm_out_q, kSlotGdnOutProj, /*end_barrier=*/true);
     } else {
-        // 2. Q (or interleaved [Q, Gate]), K, V projections
-        emit_linear(cfg.hidden_size, q_proj_dim, cfg.quant.q_bits,
-                    cfg.neuron.norm, cfg.neuron.q,
-                    cfg.weights.q_w, cfg.weights.q_q, kSlotQProj, /*end_barrier=*/false);
-        emit_linear(cfg.hidden_size, kv_dim, cfg.quant.k_bits,
-                    cfg.neuron.norm, cfg.neuron.k,
-                    cfg.weights.k_w, cfg.weights.k_q, kSlotKProj, /*end_barrier=*/false);
-        emit_linear(cfg.hidden_size, kv_dim, cfg.quant.v_bits,
-                    cfg.neuron.norm, cfg.neuron.v,
-                    cfg.weights.v_w, cfg.weights.v_q, kSlotVProj, /*end_barrier=*/true);
+        // 2. Q (or interleaved [Q, Gate]), K, V projections (shared-input fused multi-projection!)
+        if (cfg.use_multi_proj) {
+            Dq2MultiMatMulConfig multi;
+            multi.M = cfg.M;
+            multi.K = cfg.hidden_size;
+            multi.tag_input = kTagActNeuron;
+            multi.offset_input = cfg.neuron.norm;
+            multi.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
+            multi.emit_barriers = false;
+            multi.projs = {
+                {q_proj_dim, cfg.quant.group_size, cfg.quant.q_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.q, cfg.weights.q_q, cfg.weights.q_w, kSlotQProj},
+                {kv_dim, cfg.quant.group_size, cfg.quant.k_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.k, cfg.weights.k_q, cfg.weights.k_w, kSlotKProj},
+                {kv_dim, cfg.quant.group_size, cfg.quant.v_bits, false,
+                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                 cfg.neuron.v, cfg.weights.v_q, cfg.weights.v_w, kSlotVProj},
+            };
+            emit_dq2_multi_matmul_4core(cmd, multi);
+            cmd.emit_all_cores_barrier(next_msg());
+        } else {
+            emit_linear(cfg.hidden_size, q_proj_dim, cfg.quant.q_bits,
+                        cfg.neuron.norm, cfg.neuron.q,
+                        cfg.weights.q_w, cfg.weights.q_q, kSlotQProj, /*end_barrier=*/false);
+            emit_linear(cfg.hidden_size, kv_dim, cfg.quant.k_bits,
+                        cfg.neuron.norm, cfg.neuron.k,
+                        cfg.weights.k_w, cfg.weights.k_q, kSlotKProj, /*end_barrier=*/false);
+            emit_linear(cfg.hidden_size, kv_dim, cfg.quant.v_bits,
+                        cfg.neuron.norm, cfg.neuron.v,
+                        cfg.weights.v_w, cfg.weights.v_q, kSlotVProj, /*end_barrier=*/true);
+        }
 
         // 3. Fused QK-Norm + (Partial) NEOX RoPE + KV Cache Write + GQA Online FlashAttention (+ Output Gate)
         {
@@ -274,51 +327,94 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                     cfg.weights.o_w, cfg.weights.o_q, kSlotOProj, /*end_barrier=*/true);
     }
 
-    // 5. Residual Add 1: hidden = hidden + proj_tmp
-    {
-        ResidualAddConfig add;
-        add.M = cfg.M;
-        add.hidden = cfg.hidden_size;
-        add.tag_a = kTagActNeuron;
-        add.tag_b = kTagActNeuron;
-        add.tag_output = kTagActNeuron;
-        add.offset_a = cfg.neuron.hidden;
-        add.offset_b = cfg.neuron.proj_tmp;
-        add.offset_output = cfg.neuron.hidden;
-        add.emit_end_barrier = true;
-        add.barrier_msg_id = next_msg();
-        emit_residual_add_4core(cmd, add);
+    // 5 + 6. Residual Add 1 + Post-Attention RMSNorm (fused when enabled!)
+    if (cfg.use_fused_res_norm) {
+        ResidualRmsNormConfig rrn;
+        rrn.M = cfg.M;
+        rrn.hidden = cfg.hidden_size;
+        rrn.eps = cfg.rms_eps;
+        rrn.tag_a = kTagActNeuron;
+        rrn.tag_b = kTagActNeuron;
+        rrn.tag_weight = kTagLayerWeights;
+        rrn.tag_hidden_out = kTagActNeuron;
+        rrn.tag_norm_out = kTagActNeuron;
+        rrn.offset_a = cfg.neuron.hidden;
+        rrn.offset_b = cfg.neuron.proj_tmp;
+        rrn.offset_weight = cfg.weights.ffn_norm_w;
+        rrn.offset_hidden_out = cfg.neuron.hidden;
+        rrn.offset_norm_out = cfg.neuron.norm;
+        rrn.weight_role = PatchRole::Weight;
+        rrn.patch_slot_id = kSlotFfnNormW;
+        rrn.emit_end_barrier = true;
+        rrn.barrier_msg_id = next_msg();
+        emit_residual_rmsnorm_4core(cmd, rrn);
+    } else {
+        {
+            ResidualAddConfig add;
+            add.M = cfg.M;
+            add.hidden = cfg.hidden_size;
+            add.tag_a = kTagActNeuron;
+            add.tag_b = kTagActNeuron;
+            add.tag_output = kTagActNeuron;
+            add.offset_a = cfg.neuron.hidden;
+            add.offset_b = cfg.neuron.proj_tmp;
+            add.offset_output = cfg.neuron.hidden;
+            add.emit_end_barrier = true;
+            add.barrier_msg_id = next_msg();
+            emit_residual_add_4core(cmd, add);
+        }
+        {
+            RmsNormConfig rn;
+            rn.M = cfg.M;
+            rn.hidden = cfg.hidden_size;
+            rn.eps = cfg.rms_eps;
+            rn.tag_input = kTagActNeuron;
+            rn.offset_input = cfg.neuron.hidden;
+            rn.tag_weight = kTagLayerWeights;
+            rn.offset_weight = cfg.weights.ffn_norm_w;
+            rn.tag_output = kTagActNeuron;
+            rn.offset_output = cfg.neuron.norm;
+            rn.weight_role = PatchRole::Weight;
+            rn.patch_slot_id = kSlotFfnNormW;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = next_msg();
+            emit_rmsnorm_4core(cmd, rn);
+        }
     }
 
-    // 6. Post-Attention RMSNorm: hidden -> norm
-    {
-        RmsNormConfig rn;
-        rn.M = cfg.M;
-        rn.hidden = cfg.hidden_size;
-        rn.eps = cfg.rms_eps;
-        rn.tag_input = kTagActNeuron;
-        rn.offset_input = cfg.neuron.hidden;
-        rn.tag_weight = kTagLayerWeights;
-        rn.offset_weight = cfg.weights.ffn_norm_w;
-        rn.tag_output = kTagActNeuron;
-        rn.offset_output = cfg.neuron.norm;
-        rn.weight_role = PatchRole::Weight;
-        rn.patch_slot_id = kSlotFfnNormW;
-        rn.emit_end_barrier = true;
-        rn.barrier_msg_id = next_msg();
-        emit_rmsnorm_4core(cmd, rn);
-    }
+    // 7 + 8. Gate & Up projections + SwiGLU (fused in-LMEM when enabled!)
+    if (cfg.use_fused_swiglu && (cfg.ffn_size % 64u) == 0) {
+        Dq2FusedSwiGluConfig fsg;
+        fsg.M = cfg.M;
+        fsg.K = cfg.hidden_size;
+        fsg.N = cfg.ffn_size;
+        fsg.group_size = cfg.quant.group_size;
+        fsg.gate_bits = cfg.quant.gate_bits;
+        fsg.up_bits = cfg.quant.up_bits;
+        fsg.weight_signed = false;
+        fsg.tag_input = kTagActNeuron;
+        fsg.tag_output = kTagActNeuron;
+        fsg.tag_weight = kTagLayerWeights;
+        fsg.tag_scale_zp = kTagLayerWeights;
+        fsg.offset_input = cfg.neuron.norm;
+        fsg.offset_output = cfg.neuron.swiglu;
+        fsg.offset_gate_w = cfg.weights.gate_w;
+        fsg.offset_gate_q = cfg.weights.gate_q;
+        fsg.offset_up_w = cfg.weights.up_w;
+        fsg.offset_up_q = cfg.weights.up_q;
+        fsg.slot_gate = kSlotGateProj;
+        fsg.slot_up = kSlotUpProj;
+        fsg.emit_barriers = false;
+        emit_dq2_fused_swiglu_4core(cmd, fsg);
+        cmd.emit_all_cores_barrier(next_msg());
+    } else {
+        emit_linear(cfg.hidden_size, cfg.ffn_size, cfg.quant.gate_bits,
+                    cfg.neuron.norm, cfg.neuron.gate,
+                    cfg.weights.gate_w, cfg.weights.gate_q, kSlotGateProj, /*end_barrier=*/false);
+        emit_linear(cfg.hidden_size, cfg.ffn_size, cfg.quant.up_bits,
+                    cfg.neuron.norm, cfg.neuron.up,
+                    cfg.weights.up_w, cfg.weights.up_q, kSlotUpProj, /*end_barrier=*/true);
 
-    // 7. Gate & Up projections: norm -> gate, up [M, ffn_size]
-    emit_linear(cfg.hidden_size, cfg.ffn_size, cfg.quant.gate_bits,
-                cfg.neuron.norm, cfg.neuron.gate,
-                cfg.weights.gate_w, cfg.weights.gate_q, kSlotGateProj, /*end_barrier=*/false);
-    emit_linear(cfg.hidden_size, cfg.ffn_size, cfg.quant.up_bits,
-                cfg.neuron.norm, cfg.neuron.up,
-                cfg.weights.up_w, cfg.weights.up_q, kSlotUpProj, /*end_barrier=*/true);
-
-    // 8. SwiGLU: silu(gate) * up -> swiglu [M, ffn_size]
-    {
         SwiGluConfig sg;
         sg.M = cfg.M;
         sg.ffn_size = cfg.ffn_size;
@@ -499,6 +595,72 @@ void fill_rope_and_mask_buffer(std::vector<uint8_t>& out_buf,
         uint32_t cur_pos = start_pos + m;
         for (uint32_t k = 0; k < kv_bucket; ++k) {
             mask_ptr[m * kv_bucket + k] = (k <= cur_pos) ? 0.0f : -1e9f;
+        }
+    }
+}
+
+void fill_mrope_and_mask_buffer(std::vector<uint8_t>& out_buf,
+                                const RopeMaskLayout& layout,
+                                const int32_t* pos3, uint32_t kv_start_pos, uint32_t M,
+                                uint32_t rotary_dim, uint32_t kv_bucket,
+                                float rope_theta,
+                                const uint32_t mrope_section[3],
+                                bool mrope_interleaved) {
+    if (!pos3) {
+        fill_rope_and_mask_buffer(out_buf, layout, kv_start_pos, M, rotary_dim, kv_bucket, rope_theta);
+        return;
+    }
+    out_buf.assign(static_cast<size_t>(layout.total_bytes), 0);
+    const uint32_t half_R = rotary_dim / 2u;
+
+    auto* cos_ptr = reinterpret_cast<float*>(out_buf.data() + layout.cos_off);
+    auto* sin_ptr = reinterpret_cast<float*>(out_buf.data() + layout.sin_off);
+    auto* mask_ptr = reinterpret_cast<float*>(out_buf.data() + layout.mask_off);
+
+    std::vector<double> inv_freq(half_R);
+    for (uint32_t i = 0; i < half_R; ++i) {
+        double exponent = static_cast<double>(2u * i) / static_cast<double>(rotary_dim);
+        inv_freq[i] = 1.0 / std::pow(static_cast<double>(rope_theta), exponent);
+    }
+
+    // Build axis mapping for each frequency bin i in [0, half_R)
+    std::vector<uint32_t> axis_of_bin(half_R, 0u);
+    if (mrope_interleaved) {
+        // Qwen3.5 interleaved M-RoPE:
+        //   dim 1 (H) -> indices 1, 4, 7, ..., 1 + 3*(section[1]-1)
+        //   dim 2 (W) -> indices 2, 5, 8, ..., 2 + 3*(section[2]-1)
+        //   dim 0 (T) -> all remaining indices
+        for (uint32_t dim = 1u; dim <= 2u; ++dim) {
+            uint32_t limit = std::min(half_R, mrope_section[dim] * 3u);
+            for (uint32_t idx = dim; idx < limit; idx += 3u) {
+                axis_of_bin[idx] = dim;
+            }
+        }
+    } else {
+        // Contiguous M-RoPE sections: [0..s0) -> T, [s0..s0+s1) -> H, [s0+s1..half_R) -> W
+        uint32_t s0 = mrope_section[0];
+        uint32_t s1 = mrope_section[1];
+        for (uint32_t i = 0; i < half_R; ++i) {
+            if (i < s0) axis_of_bin[i] = 0u;
+            else if (i < s0 + s1) axis_of_bin[i] = 1u;
+            else axis_of_bin[i] = 2u;
+        }
+    }
+
+    for (uint32_t m = 0; m < M; ++m) {
+        const double p[3] = {
+            static_cast<double>(pos3[m]),
+            static_cast<double>(pos3[M + m]),
+            static_cast<double>(pos3[2u * M + m]),
+        };
+        for (uint32_t i = 0; i < half_R; ++i) {
+            double ang = p[axis_of_bin[i]] * inv_freq[i];
+            cos_ptr[m * half_R + i] = static_cast<float>(std::cos(ang));
+            sin_ptr[m * half_R + i] = static_cast<float>(std::sin(ang));
+        }
+        uint32_t cur_kv = kv_start_pos + m;
+        for (uint32_t k = 0; k < kv_bucket; ++k) {
+            mask_ptr[m * kv_bucket + k] = (k <= cur_kv) ? 0.0f : -1e9f;
         }
     }
 }

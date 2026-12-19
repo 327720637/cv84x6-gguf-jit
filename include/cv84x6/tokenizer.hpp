@@ -36,6 +36,7 @@ public:
     uint32_t eos_token_id() const { return eos_id_; }
     uint32_t bos_token_id() const { return bos_id_; }
     bool is_eos(uint32_t token_id) const;
+    bool find_token_id(const std::string& tok, uint32_t& out_id) const;
 
     // Encode UTF-8 text to token IDs (recognizes special tokens when parse_special == true)
     std::vector<uint32_t> encode(const std::string& text, bool parse_special = true) const;

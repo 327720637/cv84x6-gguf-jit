@@ -35,6 +35,142 @@ struct RmsNormConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+struct LayerNormConfig {
+    uint32_t M = 1;           // Number of rows (tokens/patches)
+    uint32_t hidden = 1024;   // Hidden size (cols, multiple of 16)
+    float eps = 1e-6f;
+    bool has_bias = true;
+
+    uint8_t tag_input = 4;
+    uint8_t tag_weight = 9;   // F32 gamma [hidden]
+    uint8_t tag_bias = 9;     // F32 beta [hidden] (optional)
+    uint8_t tag_output = 4;
+
+    uint64_t offset_input = 0;
+    uint64_t offset_weight = 0;
+    uint64_t offset_bias = 0;
+    uint64_t offset_output = 0;
+
+    PatchRole input_role = PatchRole::None;
+    PatchRole weight_role = PatchRole::Weight;
+    PatchRole bias_role = PatchRole::Bias;
+    PatchRole output_role = PatchRole::None;
+    uint32_t patch_slot_id = 0;
+    uint32_t bias_slot_id = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic Fused ResidualAdd + RMSNorm:
+//   hidden_out = bf16(fp32(a) + fp32(b))
+//   norm_out   = rmsnorm(hidden_out, gamma, eps)
+// Eliminates 1 full DDR read of hidden + 1 4-core barrier per layer across all Pre-Norm LLMs.
+struct ResidualRmsNormConfig {
+    uint32_t M = 1;
+    uint32_t hidden = 1024;   // Multiple of 16
+    float eps = 1e-6f;
+
+    uint8_t tag_a = 4;
+    uint8_t tag_b = 4;
+    uint8_t tag_weight = 9;   // F32 gamma [hidden]
+    uint8_t tag_hidden_out = 4;
+    uint8_t tag_norm_out = 4;
+
+    uint64_t offset_a = 0;
+    uint64_t offset_b = 0;
+    uint64_t offset_weight = 0;
+    uint64_t offset_hidden_out = 0;
+    uint64_t offset_norm_out = 0;
+
+    PatchRole weight_role = PatchRole::Weight;
+    uint32_t patch_slot_id = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic Fused ResidualAdd + LayerNorm (for Pre-LayerNorm ViT / Whisper / Encoder blocks)
+struct ResidualLayerNormConfig {
+    uint32_t M = 1;
+    uint32_t hidden = 1024;   // Multiple of 16
+    float eps = 1e-6f;
+    bool has_bias = true;
+
+    uint8_t tag_a = 4;
+    uint8_t tag_b = 4;
+    uint8_t tag_weight = 9;
+    uint8_t tag_bias = 9;
+    uint8_t tag_hidden_out = 4;
+    uint8_t tag_norm_out = 4;
+
+    uint64_t offset_a = 0;
+    uint64_t offset_b = 0;
+    uint64_t offset_weight = 0;
+    uint64_t offset_bias = 0;
+    uint64_t offset_hidden_out = 0;
+    uint64_t offset_norm_out = 0;
+
+    PatchRole weight_role = PatchRole::Weight;
+    PatchRole bias_role = PatchRole::Bias;
+    uint32_t patch_slot_id = 0;
+    uint32_t bias_slot_id = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 4-Core 2D Learned Position Embedding Bilinear Interpolation + Residual Add
+// Computes separable bilinear interpolation from learned table [side, side, hidden] BF16
+// to target grid [grid_h, grid_w, hidden] in (spatial_merge_size=2) 2x2 merge-block order,
+// and adds it in-place into patch_emb [grid_h * grid_w, hidden] BF16.
+struct PosEmbedBilinearConfig {
+    uint32_t side = 48;         // Learned pos table grid per side (48 for 2304 embeddings)
+    uint32_t grid_h = 14;       // Target patch grid height (multiple of spatial_merge_size)
+    uint32_t grid_w = 14;       // Target patch grid width  (multiple of spatial_merge_size)
+    uint32_t hidden = 1024;     // Multiple of 64 (4 cores * 16)
+    uint32_t spatial_merge = 2; // 2x2 spatial merge block order
+
+    uint8_t tag_pos_table = 9;  // Learned [side, side, hidden] BF16
+    uint8_t tag_weights_hw = 10;// Dynamic B_h [grid_h, side], B_w_even/odd [grid_w/2, side] BF16
+    uint8_t tag_scratch = 4;    // Scratch T_h [grid_h, side, hidden] BF16
+    uint8_t tag_patch_emb = 4;  // In-place [grid_h * grid_w, hidden] BF16
+
+    uint64_t offset_pos_table = 0;
+    uint64_t offset_bh = 0;     // [grid_h, side] BF16
+    uint64_t offset_bw_even = 0;// [grid_w/2, side] BF16 (j = 0, 2, 4, ...)
+    uint64_t offset_bw_odd = 0; // [grid_w/2, side] BF16 (j = 1, 3, 5, ...)
+    uint64_t offset_th_scratch = 0;
+    uint64_t offset_patch_emb = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 4-Core Bidirectional Multi-Head Vision Attention (2D NEOX RoPE + Double-Buffered Online FlashAttention)
+// Supports arbitrary dynamic sequence length S (even non-multiples of 64) via exact tail masking.
+// Input QKV: [S, 3 * n_heads * head_dim] BF16 (Q at +0, K at +H, V at +2H)
+// Output:    [S, n_heads * head_dim] BF16
+struct VisionAttentionConfig {
+    uint32_t S = 196;           // Dynamic patch count (>= 1)
+    uint32_t n_heads = 16;      // Multiple of 4 (4 cores)
+    uint32_t head_dim = 64;     // Multiple of 16 (rotary_dim = head_dim)
+
+    uint8_t tag_act = 4;
+    uint64_t offset_qkv = 0;      // [S, 3 * H] BF16
+    uint64_t offset_k_rot = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
+    uint64_t offset_v_pad = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
+    uint64_t offset_out = 0;      // [S, H] BF16
+
+    uint8_t tag_rope_mask = 10;
+    uint64_t offset_rope_cos = 0;   // [S, head_dim / 2] F32
+    uint64_t offset_rope_sin = 0;   // [S, head_dim / 2] F32
+    uint64_t offset_tail_mask = 0;  // [1, B_kv_align] F32 (0 for valid tail slots, -1e9 for padded)
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
 struct SwiGluConfig {
     uint32_t M = 1;
     uint32_t ffn_size = 3072; // Multiple of 64 (4 cores * 16)
@@ -228,8 +364,38 @@ void emit_lmem_fp32_softplus(CoreCmdStream& st, uint32_t c, uint32_t w,
                              uint32_t tmp0, uint32_t tmp1, uint32_t tmp2,
                              uint32_t tmp3, uint32_t tmp4);
 
+// Low-level FP32 GELU(tanh) = x * sigmoid(sqrt(8/pi) * (x + 0.044715 * x^3)) (~2e-6 max error, 0 NaN/Inf)
+void emit_lmem_fp32_gelu_tanh(CoreCmdStream& st, uint32_t c, uint32_t w,
+                              uint32_t x_addr, uint32_t out_addr,
+                              uint32_t tmp0, uint32_t tmp1, uint32_t tmp2, uint32_t tmp3);
+
+// Low-level FP32 exact GELU(erf) = max(x, 0) - 0.5 * |x| * erfc(|x|/sqrt(2)) (~1.5e-7 max error, 0 NaN/Inf)
+void emit_lmem_fp32_gelu_erf(CoreCmdStream& st, uint32_t c, uint32_t w,
+                             uint32_t x_addr, uint32_t out_addr,
+                             uint32_t tmp0, uint32_t tmp1, uint32_t tmp2,
+                             uint32_t tmp3, uint32_t tmp4);
+
 // Emit 4-core RMSNorm (FP32 internal reduction & scale, BF16 I/O)
 uint32_t emit_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const RmsNormConfig& cfg);
+
+// Emit 4-core LayerNorm (FP32 internal mean/var/scale/bias, BF16 I/O)
+uint32_t emit_layernorm_4core(MultiCoreCmdBuffer& cmd_buf, const LayerNormConfig& cfg);
+
+// Emit 4-core Fused ResidualAdd + RMSNorm
+uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualRmsNormConfig& cfg);
+
+// Emit 4-core Fused ResidualAdd + LayerNorm
+uint32_t emit_residual_layernorm_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualLayerNormConfig& cfg);
+
+// Emit 4-core 2D Learned Position Embedding Bilinear Interpolation + Residual Add
+uint32_t emit_pos_embed_bilinear_4core(MultiCoreCmdBuffer& cmd_buf, const PosEmbedBilinearConfig& cfg);
+
+// Helper: query the padded KV stride S_pad and tail_mask length used by emit_vision_attention_4core
+void plan_vision_attention_scratch(uint32_t S, uint32_t head_dim,
+                                   uint32_t& out_s_pad, uint32_t& out_b_kv);
+
+// Emit 4-core 2D Vision RoPE + Bidirectional Multi-Head Online FlashAttention
+uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAttentionConfig& cfg);
 
 // Emit 4-core SwiGLU: out = silu(gate) * up (FP32 internal, BF16 I/O)
 uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg);

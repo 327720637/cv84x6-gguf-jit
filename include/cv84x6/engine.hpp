@@ -4,8 +4,10 @@
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/runtime.hpp"
 #include "cv84x6/tokenizer.hpp"
+#include "cv84x6/vision_encoder.hpp"
 
 #include <cstdint>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <string>
@@ -23,6 +25,10 @@ struct EngineOptions {
     bool enable_q5k_unpack = true;
     bool enable_q6k_unpack = true;
     bool enable_q6k_lmhead_unpack = true;
+    bool enable_multi_proj = true;          // Generic shared-input fused multi-projection MatMul
+    bool enable_fused_swiglu = true;        // Generic in-LMEM fused gate+up+SwiGLU
+    bool enable_fused_res_norm = true;      // Generic fused ResidualAdd + RMSNorm
+    bool enable_k_outer_resident_y = true;  // Generic K-outer resident-Y multi-K tiling
     int num_threads = 0; // 0 = auto-detect (8 on EVB Cortex-A55)
     int dev_id = 0;
     std::string fw_path = "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so";
@@ -79,8 +85,16 @@ public:
     bool load(const std::string& gguf_path, const EngineOptions& opts = {},
               std::string* err_msg = nullptr);
 
+    // Load multimodal vision projector (mmproj-BF16.gguf) onto shared BareRuntime
+    bool load_mmproj(const std::string& mmproj_path, std::string* err_msg = nullptr);
+    bool has_vision() const { return vision_ != nullptr && vision_->is_loaded(); }
+    VisionEncoder* vision_encoder() { return vision_.get(); }
+    const VisionEncoder* vision_encoder() const { return vision_.get(); }
+    BareRuntime* runtime() { return rt_.get(); }
+
     void reset_kv();
     uint32_t kv_pos() const { return cur_pos_; }
+    int32_t mrope_pos() const { return mrope_pos_; }
     uint32_t max_seq() const { return opts_.max_seq; }
 
     const GgufFile& gguf() const { return gguf_; }
@@ -88,10 +102,29 @@ public:
     const BpeTokenizer& tokenizer() const { return tokenizer_; }
     const LoadBreakdown& load_stats() const { return load_stats_; }
 
-    // Forward a batch of tokens starting at cur_pos_, advances cur_pos_ by tokens.size(),
+    // Forward a batch of tokens starting at cur_pos_, advances cur_pos_ & mrope_pos_ by tokens.size(),
     // and returns FP32 logits [vocab_size] for the LAST token.
     std::vector<float> forward_prefill(const std::vector<uint32_t>& tokens,
                                        uint32_t* out_launches = nullptr);
+
+    // Expand each single <|image_pad|> placeholder in `tokens` to `images[i].num_vis_tokens` copies
+    std::vector<uint32_t> expand_multimodal_tokens(
+        const std::vector<uint32_t>& tokens,
+        const std::vector<VisionEncodeResult>& images) const;
+
+    // Forward a multimodal prompt (text tokens + pre-encoded 4-core NPU vision embeddings) using 3D M-RoPE!
+    std::vector<float> forward_prefill_multimodal(
+        const std::vector<uint32_t>& expanded_tokens,
+        const std::vector<VisionEncodeResult>& images,
+        uint32_t* out_launches = nullptr);
+
+    // High-level multimodal generation (updates persistent KV/GDN cache + mrope_pos_ for multi-turn follow-ups!)
+    GenerationResult generate_multimodal(
+        const std::vector<uint32_t>& expanded_tokens,
+        const std::vector<VisionEncodeResult>& images,
+        uint32_t max_new_tokens,
+        const SamplingParams& sampling = {},
+        std::function<void(uint32_t, const std::string&)> on_token = nullptr);
 
     // Evaluate exact continuous causal perplexity (PPL = exp(mean NLL)) over a fixed token sequence.
     // Resets KV/GDN state, processes tokens[:-1] via prefill chunks, and scores every position i -> tokens[i+1].
@@ -135,14 +168,27 @@ private:
     const UploadedCmdBuffer& get_or_build_decode_plan(uint32_t kv_bucket);
     const UploadedCmdBuffer& get_or_build_prefill_plan(uint32_t M, uint32_t kv_bucket);
     void embed_tokens_bf16(const std::vector<uint32_t>& tokens, std::vector<uint16_t>& out) const;
+    void embed_single_token_bf16(uint32_t token_id, std::vector<uint16_t>& out) const;
+    void fill_decode_rope_and_mask_fast(int32_t logical_pos, uint32_t kv_pos,
+                                        uint32_t kv_bucket);
     void run_standalone_head(uint32_t last_token_index, std::vector<float>& out_logits);
+    GenerationResult finish_generation_from_logits(
+        const std::vector<uint32_t>& prompt_tokens,
+        const std::vector<float>& first_logits,
+        double prefill_ms,
+        uint32_t prefill_launches,
+        uint32_t max_new_tokens,
+        const SamplingParams& sampling,
+        std::function<void(uint32_t, const std::string&)> on_token);
 
     static uint32_t choose_decode_kv_bucket(uint32_t pos, uint32_t max_seq);
+    static uint32_t choose_prefill_kv_bucket(uint32_t pos, uint32_t max_seq);
 
     EngineOptions opts_;
     GgufFile gguf_;
     BpeTokenizer tokenizer_;
     std::unique_ptr<BareRuntime> rt_;
+    std::unique_ptr<VisionEncoder> vision_;
     LoadBreakdown load_stats_;
 
     // Per-layer quant spec, offsets, and hybrid FA/GDN indices
@@ -183,20 +229,31 @@ private:
     MultiCoreCmdBuffer head_cmd_raw_;
     UploadedCmdBuffer head_cmd_up_;
 
-    // Cached 29/33-group Decode plans keyed by kv_bucket
+    // Cached 29/33-group Decode plans keyed by kv_bucket (bounded LRU to keep long-ctx ION small!)
+    static constexpr size_t kMaxCachedDecodePlans = 2;
+    static constexpr size_t kMaxCachedPrefillPlans = 4;
+    // Cached patched GDN decode layers (kv_bucket-independent: reuse across bucket switches!)
+    std::vector<MultiCoreCmdBuffer> gdn_decode_layer_cmds_;
     std::unordered_map<uint32_t, UploadedCmdBuffer> decode_plans_;
+    std::deque<uint32_t> decode_plan_lru_;
     // Cached full-chunk Prefill plans (M == opts_.prefill_chunk) keyed by (uint64_t(M) << 32) | kv_bucket
     std::unordered_map<uint64_t, UploadedCmdBuffer> prefill_plans_;
+    std::deque<uint64_t> prefill_plan_lru_;
     // Single-slot cache for variable tail Prefill chunks (M != opts_.prefill_chunk) to bound ION usage
     uint64_t tail_prefill_key_ = 0;
     UploadedCmdBuffer tail_prefill_plan_;
 
-    // Reusable host scratch buffers (zero per-token heap allocation!)
+    // Precomputed RoPE inv_freq and reusable host scratch buffers (zero per-token heap allocation!)
+    std::vector<double> rope_inv_freq_;
     std::vector<uint8_t> rope_host_buf_;
     std::vector<uint16_t> logits_bf16_buf_;
     std::vector<uint16_t> embed_bf16_buf_;
+    uint32_t image_pad_id_ = 248056u;
+    uint32_t vision_start_id_ = 248053u;
+    uint32_t vision_end_id_ = 248054u;
 
     uint32_t cur_pos_ = 0;
+    int32_t mrope_pos_ = 0;
     size_t cached_cmd_ion_bytes_ = 0;
 };
 

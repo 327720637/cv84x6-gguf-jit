@@ -198,6 +198,13 @@ bool BpeTokenizer::is_eos(uint32_t token_id) const {
     return eos_id_set_.count(token_id) > 0;
 }
 
+bool BpeTokenizer::find_token_id(const std::string& tok, uint32_t& out_id) const {
+    auto it = token_to_id_.find(tok);
+    if (it == token_to_id_.end()) return false;
+    out_id = it->second;
+    return true;
+}
+
 std::string BpeTokenizer::bytes_to_bpe_str(const std::string& raw) const {
     std::string out;
     out.reserve(raw.size() * 2);
