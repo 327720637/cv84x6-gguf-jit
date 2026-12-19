@@ -387,6 +387,20 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
             handled = r.read_u32_like(vtype, model_cfg_.n_kv_heads);
         } else if (ends_with(key, ".attention.key_length")) {
             handled = r.read_u32_like(vtype, model_cfg_.head_dim);
+        } else if (ends_with(key, ".rope.dimension_count")) {
+            handled = r.read_u32_like(vtype, model_cfg_.rotary_dim);
+        } else if (ends_with(key, ".full_attention_interval")) {
+            handled = r.read_u32_like(vtype, model_cfg_.full_attention_interval);
+        } else if (ends_with(key, ".ssm.conv_kernel")) {
+            handled = r.read_u32_like(vtype, model_cfg_.ssm_conv_kernel);
+        } else if (ends_with(key, ".ssm.state_size")) {
+            handled = r.read_u32_like(vtype, model_cfg_.ssm_state_size);
+        } else if (ends_with(key, ".ssm.group_count")) {
+            handled = r.read_u32_like(vtype, model_cfg_.ssm_group_count);
+        } else if (ends_with(key, ".ssm.time_step_rank")) {
+            handled = r.read_u32_like(vtype, model_cfg_.ssm_time_step_rank);
+        } else if (ends_with(key, ".ssm.inner_size")) {
+            handled = r.read_u32_like(vtype, model_cfg_.ssm_inner_size);
         } else if (ends_with(key, ".context_length")) {
             handled = r.read_u32_like(vtype, model_cfg_.context_length);
         } else if (ends_with(key, ".rope.freq_base")) {
@@ -703,6 +717,36 @@ std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlT
             }
             return out;
         }
+        case GgmlType::Q5_K: {
+            const size_t nb = numel / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 176;
+                float d = f16_to_f32(read_u16_le(blk));
+                float dmin = f16_to_f32(read_u16_le(blk + 2));
+                uint8_t sc[8], m[8];
+                unpack_q4k_scales_mins(blk + 4, sc, m);
+                const uint8_t* qh = blk + 16;
+                const uint8_t* qs = blk + 48;
+                uint8_t u1 = 1u;
+                uint8_t u2 = 2u;
+                for (int j = 0; j < 4; ++j) {
+                    float d1 = d * static_cast<float>(sc[2 * j]);
+                    float m1 = dmin * static_cast<float>(m[2 * j]);
+                    float d2 = d * static_cast<float>(sc[2 * j + 1]);
+                    float m2 = dmin * static_cast<float>(m[2 * j + 1]);
+                    const uint8_t* q = qs + j * 32;
+                    for (int l = 0; l < 32; ++l) {
+                        uint8_t q_lo = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+                        uint8_t q_hi = static_cast<uint8_t>(((q[l] >> 4) & 0x0Fu) + ((qh[l] & u2) ? 16u : 0u));
+                        out[b * 256 + j * 64 + l] = d1 * static_cast<float>(q_lo) - m1;
+                        out[b * 256 + j * 64 + 32 + l] = d2 * static_cast<float>(q_hi) - m2;
+                    }
+                    u1 = static_cast<uint8_t>(u1 << 2);
+                    u2 = static_cast<uint8_t>(u2 << 2);
+                }
+            }
+            return out;
+        }
         case GgmlType::Q6_K: {
             const size_t nb = numel / 256;
             for (size_t b = 0; b < nb; ++b) {
@@ -799,6 +843,70 @@ Dq2PackedWeight repack_q4k_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_
                     std::memset(gw, 0, 16);
                 }
             }
+        }
+    }
+    return out;
+}
+
+Dq2PackedWeight repack_q5k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 256) != 0) {
+        throw std::invalid_argument("Q5_K K must be a positive multiple of 256");
+    }
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 8;
+    out.weight_signed = false;
+    out.weights.resize(static_cast<size_t>(N) * K, 0);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32), 0);
+
+    const size_t total_blocks = (static_cast<size_t>(N) * K) / 256;
+    for (size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* blk = raw + b * 176;
+        float d = f16_to_f32(read_u16_le(blk));
+        float dmin = f16_to_f32(read_u16_le(blk + 2));
+        uint8_t sc[8], m[8];
+        unpack_q4k_scales_mins(blk + 4, sc, m);
+        const uint8_t* qh = blk + 16;
+        const uint8_t* qs = blk + 48;
+
+        uint8_t* dst_w = out.weights.data() + b * 256;
+        uint32_t* dst_q = out.scale_zp.data() + b * 8;
+
+        uint8_t u1 = 1u;
+        uint8_t u2 = 2u;
+        for (int j = 0; j < 4; ++j) {
+            const uint8_t* q = qs + j * 32;
+            uint8_t sub_q[2][32];
+            for (int l = 0; l < 32; ++l) {
+                sub_q[0][l] = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+                sub_q[1][l] = static_cast<uint8_t>(((q[l] >> 4) & 0x0Fu) + ((qh[l] & u2) ? 16u : 0u));
+            }
+            for (int half = 0; half < 2; ++half) {
+                int g = 2 * j + half;
+                float eff_sc = d * static_cast<float>(sc[g]);
+                float eff_min = dmin * static_cast<float>(m[g]);
+                uint8_t* gw = dst_w + g * 32;
+
+                if (eff_sc != 0.0f) {
+                    // Zero secondary quantization: exact 5-bit [0..31] stored natively in uint8!
+                    uint16_t sc_bf16 = f32_to_bf16(eff_sc);
+                    uint16_t zp_bf16 = f32_to_bf16(eff_min / eff_sc);
+                    dst_q[g] = pack_dq2_scale_zp(sc_bf16, zp_bf16);
+                    std::memcpy(gw, sub_q[half], 32);
+                } else if (eff_min != 0.0f) {
+                    uint16_t sc_bf16 = f32_to_bf16(eff_min);
+                    uint16_t zp_bf16 = f32_to_bf16(1.0f);
+                    dst_q[g] = pack_dq2_scale_zp(sc_bf16, zp_bf16);
+                    std::memset(gw, 0, 32);
+                } else {
+                    dst_q[g] = 0;
+                    std::memset(gw, 0, 32);
+                }
+            }
+            u1 = static_cast<uint8_t>(u1 << 2);
+            u2 = static_cast<uint8_t>(u2 << 2);
         }
     }
     return out;
@@ -995,6 +1103,59 @@ Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32
     return out;
 }
 
+Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 32) != 0) {
+        throw std::invalid_argument("Float->dq2 K must be a positive multiple of 32");
+    }
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 8;
+    out.weight_signed = false;
+    out.weights.resize(static_cast<size_t>(N) * K, 0);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32), 0);
+
+    const size_t total_groups = (static_cast<size_t>(N) * K) / 32;
+    for (size_t g = 0; g < total_groups; ++g) {
+        const float* gv = data + g * 32;
+        uint8_t* gw = out.weights.data() + g * 32;
+        float vmin = gv[0], vmax = gv[0];
+        for (int i = 1; i < 32; ++i) {
+            if (gv[i] < vmin) vmin = gv[i];
+            if (gv[i] > vmax) vmax = gv[i];
+        }
+        float range = vmax - vmin;
+        if (range > 0.0f) {
+            float scale_f = range / 255.0f;
+            uint16_t sc_bf16 = f32_to_bf16(scale_f);
+            float sc_hw = bf16_to_f32(sc_bf16);
+            if (sc_hw == 0.0f) {
+                out.scale_zp[g] = 0;
+                std::memset(gw, 0, 32);
+            } else {
+                float inv_sc = 1.0f / sc_hw;
+                uint16_t zp_bf16 = f32_to_bf16(-vmin * inv_sc);
+                float zp_hw = bf16_to_f32(zp_bf16);
+                out.scale_zp[g] = pack_dq2_scale_zp(sc_bf16, zp_bf16);
+                for (int i = 0; i < 32; ++i) {
+                    int qi = static_cast<int>(gv[i] * inv_sc + zp_hw + 0.5f);
+                    if (qi < 0) qi = 0;
+                    else if (qi > 255) qi = 255;
+                    gw[i] = static_cast<uint8_t>(qi);
+                }
+            }
+        } else if (vmin != 0.0f) {
+            out.scale_zp[g] = pack_dq2_scale_zp(f32_to_bf16(vmin), f32_to_bf16(-1.0f));
+            std::memset(gw, 0, 32);
+        } else {
+            out.scale_zp[g] = 0;
+            std::memset(gw, 0, 32);
+        }
+    }
+    return out;
+}
+
 Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info) {
     if (info.ndim != 2) {
         throw std::invalid_argument("repack_tensor_to_dq2 requires a 2D weight tensor: " + info.name);
@@ -1003,10 +1164,17 @@ Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info) {
     uint32_t K = static_cast<uint32_t>(info.shape[1]);
     switch (info.type) {
         case GgmlType::Q4_K: return repack_q4k_to_dq2_w4_g32(info.data, N, K);
+        case GgmlType::Q5_K: return repack_q5k_to_dq2_w8_g32(info.data, N, K);
         case GgmlType::Q6_K: return repack_q6k_to_dq2_w8_g32(info.data, N, K);
         case GgmlType::Q4_0: return repack_q4_0_to_dq2_w4_g32(info.data, N, K);
         case GgmlType::Q4_1: return repack_q4_1_to_dq2_w4_g32(info.data, N, K);
         case GgmlType::Q8_0: return repack_q8_0_to_dq2_w8_g32(info.data, N, K);
+        case GgmlType::F32:
+        case GgmlType::F16:
+        case GgmlType::BF16: {
+            auto f = dequantize_tensor_to_f32(info);
+            return repack_float_to_dq2_w8_g32(f.data(), N, K);
+        }
         default:
             throw std::invalid_argument("Unsupported GGML type for dq2 repacking: " +
                                         std::string(ggml_type_name(info.type)));

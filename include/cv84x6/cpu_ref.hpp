@@ -16,6 +16,11 @@ struct CpuRefKvCache {
     // Layout: [layer][h_kv * max_seq * head_dim + pos * head_dim + d]
     std::vector<std::vector<float>> k;
     std::vector<std::vector<float>> v;
+    // GDN persistent states (lazily initialized per GDN layer):
+    //   gdn_conv[layer]: [conv_kernel * conv_dim] time-major [k, ch]
+    //   gdn_rec[layer]:  [num_v_heads * head_dim * head_dim] layout S_T[vh, v, k]
+    std::vector<std::vector<float>> gdn_conv;
+    std::vector<std::vector<float>> gdn_rec;
 
     void init(uint32_t nl, uint32_t nkv, uint32_t ms, uint32_t hd);
     void clear();

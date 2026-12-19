@@ -473,7 +473,8 @@ std::string BpeTokenizer::decode(const std::vector<uint32_t>& ids, bool skip_spe
 
 std::string BpeTokenizer::format_qwen3_chat(const std::vector<ChatMessage>& messages,
                                             bool add_generation_prompt,
-                                            bool enable_thinking) {
+                                            bool enable_thinking,
+                                            bool prefill_think_tag) {
     std::string out;
     for (const auto& m : messages) {
         out += "<|im_start|>";
@@ -486,6 +487,8 @@ std::string BpeTokenizer::format_qwen3_chat(const std::vector<ChatMessage>& mess
         out += "<|im_start|>assistant\n";
         if (!enable_thinking) {
             out += "<think>\n\n</think>\n\n";
+        } else if (prefill_think_tag) {
+            out += "<think>\n";
         }
     }
     return out;

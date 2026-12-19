@@ -138,6 +138,7 @@ public:
 
     void upload(const void* src, size_t bytes, size_t dst_offset = 0);
     void download(void* dst, size_t bytes, size_t src_offset = 0) const;
+    void zero();
 
 private:
     friend class BareRuntime;

@@ -5,9 +5,13 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <thread>
+#ifdef __aarch64__
+#include <arm_neon.h>
+#endif
 
 namespace cv84x6 {
 
@@ -27,8 +31,11 @@ struct PackedLayerStage {
 
 PackedLayerStage repack_single_layer(const GgufFile& gguf, uint32_t layer_idx) {
     PackedLayerStage out;
+    const auto& mc = gguf.model_config();
+    const bool is_gdn = mc.is_gdn_layer(layer_idx);
+    out.quant.is_gdn = is_gdn;
     const std::string pfx = "blk." + std::to_string(layer_idx) + ".";
-    out.blob.reserve(16 * 1024 * 1024);
+    out.blob.reserve(is_gdn ? 80 * 1024 * 1024 : 64 * 1024 * 1024);
 
     auto append_aligned = [&](const void* ptr, size_t nbytes) -> uint64_t {
         size_t off = align_up_sz(out.blob.size(), 256u);
@@ -54,15 +61,49 @@ PackedLayerStage repack_single_layer(const GgufFile& gguf, uint32_t layer_idx) {
     };
 
     out.rel_offsets.attn_norm_w = pack_norm(pfx + "attn_norm.weight");
-    pack_lin(pfx + "attn_q.weight", out.quant.q_bits, out.rel_offsets.q_w, out.rel_offsets.q_q);
-    pack_lin(pfx + "attn_k.weight", out.quant.k_bits, out.rel_offsets.k_w, out.rel_offsets.k_q);
-    pack_lin(pfx + "attn_v.weight", out.quant.v_bits, out.rel_offsets.v_w, out.rel_offsets.v_q);
-    if (gguf.find_tensor(pfx + "attn_q_norm.weight")) {
-        out.rel_offsets.q_norm_w = pack_norm(pfx + "attn_q_norm.weight");
-        out.rel_offsets.k_norm_w = pack_norm(pfx + "attn_k_norm.weight");
+
+    if (is_gdn) {
+        pack_lin(pfx + "attn_qkv.weight", out.quant.qkv_bits, out.rel_offsets.qkv_w, out.rel_offsets.qkv_q);
+        pack_lin(pfx + "attn_gate.weight", out.quant.z_bits, out.rel_offsets.z_w, out.rel_offsets.z_q);
+        pack_lin(pfx + "ssm_alpha.weight", out.quant.alpha_bits, out.rel_offsets.alpha_w, out.rel_offsets.alpha_q);
+        pack_lin(pfx + "ssm_beta.weight", out.quant.beta_bits, out.rel_offsets.beta_w, out.rel_offsets.beta_q);
+
+        // Repack ssm_conv1d.weight from [conv_dim, conv_k] -> time-major [conv_k, conv_dim] F32
+        const auto* conv_t = gguf.find_tensor(pfx + "ssm_conv1d.weight");
+        if (!conv_t || conv_t->shape.size() != 2) {
+            throw std::runtime_error("Missing or invalid tensor: " + pfx + "ssm_conv1d.weight");
+        }
+        auto conv_raw = dequantize_tensor_to_f32(*conv_t);
+        const size_t conv_dim = static_cast<size_t>(conv_t->shape[0]);
+        const size_t conv_k = static_cast<size_t>(conv_t->shape[1]);
+        std::vector<float> conv_tm(conv_k * conv_dim);
+        for (size_t ch = 0; ch < conv_dim; ++ch) {
+            for (size_t k = 0; k < conv_k; ++k) {
+                conv_tm[k * conv_dim + ch] = conv_raw[ch * conv_k + k];
+            }
+        }
+        out.rel_offsets.conv_w = append_aligned(conv_tm.data(), conv_tm.size() * sizeof(float));
+        out.rel_offsets.neg_a = pack_norm(pfx + "ssm_a");
+        out.rel_offsets.dt_bias = pack_norm(pfx + "ssm_dt.bias");
+        out.rel_offsets.ssm_norm_w = pack_norm(pfx + "ssm_norm.weight");
+        pack_lin(pfx + "ssm_out.weight", out.quant.ssm_out_bits,
+                 out.rel_offsets.ssm_out_w, out.rel_offsets.ssm_out_q);
+    } else {
+        pack_lin(pfx + "attn_q.weight", out.quant.q_bits, out.rel_offsets.q_w, out.rel_offsets.q_q);
+        pack_lin(pfx + "attn_k.weight", out.quant.k_bits, out.rel_offsets.k_w, out.rel_offsets.k_q);
+        pack_lin(pfx + "attn_v.weight", out.quant.v_bits, out.rel_offsets.v_w, out.rel_offsets.v_q);
+        if (gguf.find_tensor(pfx + "attn_q_norm.weight")) {
+            out.rel_offsets.q_norm_w = pack_norm(pfx + "attn_q_norm.weight");
+            out.rel_offsets.k_norm_w = pack_norm(pfx + "attn_k_norm.weight");
+        }
+        pack_lin(pfx + "attn_output.weight", out.quant.o_bits, out.rel_offsets.o_w, out.rel_offsets.o_q);
     }
-    pack_lin(pfx + "attn_output.weight", out.quant.o_bits, out.rel_offsets.o_w, out.rel_offsets.o_q);
-    out.rel_offsets.ffn_norm_w = pack_norm(pfx + "ffn_norm.weight");
+
+    if (gguf.find_tensor(pfx + "ffn_norm.weight")) {
+        out.rel_offsets.ffn_norm_w = pack_norm(pfx + "ffn_norm.weight");
+    } else {
+        out.rel_offsets.ffn_norm_w = pack_norm(pfx + "post_attention_norm.weight");
+    }
     pack_lin(pfx + "ffn_gate.weight", out.quant.gate_bits, out.rel_offsets.gate_w, out.rel_offsets.gate_q);
     pack_lin(pfx + "ffn_up.weight", out.quant.up_bits, out.rel_offsets.up_w, out.rel_offsets.up_q);
     pack_lin(pfx + "ffn_down.weight", out.quant.down_bits, out.rel_offsets.down_w, out.rel_offsets.down_q);
@@ -78,6 +119,15 @@ LayerWeightOffsets shift_offsets(const LayerWeightOffsets& r, uint64_t base) {
     o.q_norm_w += base;
     o.k_norm_w += base;
     o.o_w += base; o.o_q += base;
+    o.qkv_w += base; o.qkv_q += base;
+    o.z_w += base; o.z_q += base;
+    o.alpha_w += base; o.alpha_q += base;
+    o.beta_w += base; o.beta_q += base;
+    o.conv_w += base;
+    o.neg_a += base;
+    o.dt_bias += base;
+    o.ssm_norm_w += base;
+    o.ssm_out_w += base; o.ssm_out_q += base;
     o.ffn_norm_w += base;
     o.gate_w += base; o.gate_q += base;
     o.up_w += base; o.up_q += base;
@@ -126,6 +176,8 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
 
     decode_plans_.clear();
     prefill_plans_.clear();
+    tail_prefill_plan_ = UploadedCmdBuffer{};
+    tail_prefill_key_ = 0;
     cached_cmd_ion_bytes_ = 0;
     cur_pos_ = 0;
     load_stats_ = LoadBreakdown{};
@@ -300,28 +352,84 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
     lm_head_packed.scale_zp.clear();
     lm_head_packed.scale_zp.shrink_to_fit();
 
-    // Persistent KV Cache ION: [n_layers, n_kv_heads, max_seq, head_dim] BF16
+    // Detect hybrid FA/GDN layout, QK-Norm, and Gated Full Attention
+    fa_layer_index_.assign(mc.n_layers, -1);
+    gdn_layer_index_.assign(mc.n_layers, -1);
+    n_fa_layers_ = 0;
+    n_gdn_layers_ = 0;
+    has_qk_norm_ = false;
+    has_attn_output_gate_ = false;
+    for (uint32_t l = 0; l < mc.n_layers; ++l) {
+        if (mc.is_gdn_layer(l)) {
+            gdn_layer_index_[l] = static_cast<int32_t>(n_gdn_layers_++);
+        } else {
+            if (n_fa_layers_ == 0) {
+                std::string pfx = "blk." + std::to_string(l) + ".";
+                has_qk_norm_ = (gguf_.find_tensor(pfx + "attn_q_norm.weight") != nullptr);
+                if (const auto* qt = gguf_.find_tensor(pfx + "attn_q.weight")) {
+                    uint64_t q_dim = static_cast<uint64_t>(mc.n_heads) * mc.head_dim;
+                    has_attn_output_gate_ = (qt->shape[0] == q_dim * 2ULL);
+                }
+            }
+            fa_layer_index_[l] = static_cast<int32_t>(n_fa_layers_++);
+        }
+    }
+
+    // Persistent KV Cache ION: [n_fa_layers, n_kv_heads, max_seq, head_dim] BF16
+    // Always zero-initialize so masked KV slots (pos >= cur_pos+M) can never contain
+    // NaN/Inf leftovers from prior ION allocations (e.g. NaN-poisoned device memory).
     kv_layer_stride_bytes_ = static_cast<uint64_t>(mc.n_kv_heads) * opts_.max_seq * mc.head_dim * 2ULL;
-    size_t kv_half_bytes = static_cast<size_t>(mc.n_layers) * static_cast<size_t>(kv_layer_stride_bytes_);
+    size_t kv_half_bytes = static_cast<size_t>(std::max(1u, n_fa_layers_)) *
+                           static_cast<size_t>(kv_layer_stride_bytes_);
     kv_k_ion_ = rt_->alloc_ion(kv_half_bytes);
     kv_v_ion_ = rt_->alloc_ion(kv_half_bytes);
+    kv_k_ion_.zero();
+    kv_v_ion_.zero();
+
+    // Persistent GDN State ION (only for hybrid GDN models like Qwen3.5)
+    gdn_conv_ion_.release();
+    gdn_rec_ion_.release();
+    gdn_conv_layer_stride_bytes_ = 0;
+    gdn_rec_layer_stride_bytes_ = 0;
+    if (n_gdn_layers_ > 0) {
+        const uint64_t gdn_key_dim = static_cast<uint64_t>(mc.ssm_group_count) * mc.ssm_state_size;
+        const uint64_t gdn_val_dim = static_cast<uint64_t>(mc.ssm_time_step_rank) * mc.ssm_state_size;
+        const uint64_t gdn_conv_dim = 2ULL * gdn_key_dim + gdn_val_dim;
+        gdn_conv_layer_stride_bytes_ = static_cast<uint64_t>(mc.ssm_conv_kernel) * gdn_conv_dim * 4ULL;
+        gdn_rec_layer_stride_bytes_ = static_cast<uint64_t>(mc.ssm_time_step_rank) *
+                                      mc.ssm_state_size * mc.ssm_state_size * 4ULL;
+        gdn_conv_ion_ = rt_->alloc_ion(static_cast<size_t>(n_gdn_layers_) *
+                                       static_cast<size_t>(gdn_conv_layer_stride_bytes_));
+        gdn_rec_ion_ = rt_->alloc_ion(static_cast<size_t>(n_gdn_layers_) *
+                                      static_cast<size_t>(gdn_rec_layer_stride_bytes_));
+        gdn_conv_ion_.zero();
+        gdn_rec_ion_.zero();
+    }
 
     // Activation neuron scratch, dynamic RoPE/mask buffer, logits output buffer
-    neuron_layout_ = plan_neuron_layout(opts_.prefill_chunk, mc.hidden_size, mc.ffn_size,
-                                        mc.n_heads, mc.n_kv_heads, mc.head_dim);
+    neuron_layout_ = plan_neuron_layout(
+        opts_.prefill_chunk, mc.hidden_size, mc.ffn_size,
+        mc.n_heads, mc.n_kv_heads, mc.head_dim,
+        has_attn_output_gate_,
+        n_gdn_layers_ > 0 ? mc.ssm_group_count : 0u,
+        n_gdn_layers_ > 0 ? mc.ssm_time_step_rank : 0u,
+        n_gdn_layers_ > 0 ? mc.ssm_state_size : 0u);
     neuron_ion_ = rt_->alloc_ion(neuron_layout_.total_bytes);
+    neuron_ion_.zero();
 
-    auto max_rm = plan_rope_mask_layout(opts_.prefill_chunk, mc.head_dim, opts_.max_seq);
+    auto max_rm = plan_rope_mask_layout(opts_.prefill_chunk, mc.effective_rotary_dim(), opts_.max_seq);
     max_rope_mask_bytes_ = static_cast<size_t>(max_rm.total_bytes);
     rope_mask_ion_ = rt_->alloc_ion(max_rope_mask_bytes_);
+    rope_mask_ion_.zero();
 
     logits_ion_ = rt_->alloc_ion(static_cast<size_t>(vocab_size_) * 2u);
+    logits_ion_.zero();
     logits_bf16_buf_.resize(vocab_size_);
 
     auto t_up1 = Clock::now();
     load_stats_.upload_ms = ms_since(t_up0, t_up1);
 
-    // 4. JIT & 28-layer CMD Patching (OutputHead + Decode kv=64 29-group + Prefill M=64 kv=64 28-group)
+    // 4. JIT & Multi-Layer CMD Patching (OutputHead + Decode kv=64 + Prefill M=chunk kv=64)
     auto t_jit0 = Clock::now();
     {
         OutputHeadConfig hcfg;
@@ -346,7 +454,7 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
         cached_cmd_ion_bytes_ += uploaded_cmd_ion_size(head_cmd_up_);
     }
 
-    // Pre-build initial Decode (M=1, kv=64) 29-group plan and Prefill (M=prefill_chunk, kv=64) 28-group plan
+    // Pre-build initial Decode (M=1, kv=64) plan and Prefill (M=prefill_chunk, kv=64) plan
     get_or_build_decode_plan(64u);
     get_or_build_prefill_plan(opts_.prefill_chunk, 64u);
 
@@ -357,6 +465,7 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
     load_stats_.layer_weights_bytes = layers_weights_ion_.size();
     load_stats_.head_weights_bytes = head_weights_ion_.size();
     load_stats_.kv_cache_bytes = kv_k_ion_.size() + kv_v_ion_.size();
+    load_stats_.gdn_state_bytes = gdn_conv_ion_.size() + gdn_rec_ion_.size();
     load_stats_.cmd_buffers_bytes = cached_cmd_ion_bytes_;
     load_stats_.scratch_bytes = neuron_ion_.size() + rope_mask_ion_.size() + logits_ion_.size();
     load_stats_.total_static_ion_bytes = current_ion_bytes();
@@ -365,11 +474,16 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
 
 void GgufJitEngine::reset_kv() {
     cur_pos_ = 0;
+    if (n_gdn_layers_ > 0) {
+        gdn_conv_ion_.zero();
+        gdn_rec_ion_.zero();
+    }
 }
 
 size_t GgufJitEngine::current_ion_bytes() const {
     return layers_weights_ion_.size() + head_weights_ion_.size() +
            kv_k_ion_.size() + kv_v_ion_.size() +
+           gdn_conv_ion_.size() + gdn_rec_ion_.size() +
            neuron_ion_.size() + rope_mask_ion_.size() + logits_ion_.size() +
            cached_cmd_ion_bytes_;
 }
@@ -379,10 +493,9 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
     if (it != decode_plans_.end()) return it->second;
 
     const auto& mc = gguf_.model_config();
-    const bool has_qk_norm = (gguf_.find_tensor("blk.0.attn_q_norm.weight") != nullptr);
-    auto rm_layout = plan_rope_mask_layout(1u, mc.head_dim, kv_bucket);
+    auto rm_layout = plan_rope_mask_layout(1u, mc.effective_rotary_dim(), kv_bucket);
 
-    // Build only unique templates per LayerQuantSpec (only 2 for Qwen3-0.6B-Q4_K_M!)
+    // Build only unique templates per LayerQuantSpec (2-4 total even for 32-layer Qwen3.5!)
     std::vector<std::pair<LayerQuantSpec, MultiCoreCmdBuffer>> templates;
     auto find_or_jit_template = [&](const LayerQuantSpec& q) -> const MultiCoreCmdBuffer& {
         for (const auto& kv : templates) {
@@ -397,8 +510,15 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
         lcfg.n_heads = mc.n_heads;
         lcfg.n_kv_heads = mc.n_kv_heads;
         lcfg.head_dim = mc.head_dim;
+        lcfg.rotary_dim = mc.effective_rotary_dim();
         lcfg.rms_eps = mc.rms_eps;
-        lcfg.has_qk_norm = has_qk_norm;
+        lcfg.has_qk_norm = has_qk_norm_;
+        lcfg.attn_output_gate = has_attn_output_gate_;
+        lcfg.is_gdn = q.is_gdn;
+        lcfg.gdn_num_k_heads = mc.ssm_group_count;
+        lcfg.gdn_num_v_heads = mc.ssm_time_step_rank;
+        lcfg.gdn_head_dim = mc.ssm_state_size;
+        lcfg.gdn_conv_kernel = mc.ssm_conv_kernel;
         lcfg.quant = q;
         lcfg.neuron = neuron_layout_;
         lcfg.rope_mask = rm_layout;
@@ -406,7 +526,7 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
         return templates.back().second;
     };
 
-    // Clone & Patch all 28 layers, then append output_head as the 29th group!
+    // Clone & Patch all layers, then append output_head as the final group!
     std::vector<MultiCoreCmdBuffer> layer_cmds;
     layer_cmds.reserve(mc.n_layers);
     std::vector<const MultiCoreCmdBuffer*> ptrs;
@@ -414,8 +534,16 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
 
     for (uint32_t l = 0; l < mc.n_layers; ++l) {
         layer_cmds.push_back(find_or_jit_template(layer_quants_[l]));
-        uint64_t kv_off = static_cast<uint64_t>(l) * kv_layer_stride_bytes_;
-        patch_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l], kv_off, kv_off);
+        if (layer_quants_[l].is_gdn) {
+            uint64_t gidx = static_cast<uint64_t>(gdn_layer_index_[l]);
+            patch_gdn_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l],
+                                       gidx * gdn_conv_layer_stride_bytes_,
+                                       gidx * gdn_rec_layer_stride_bytes_);
+        } else {
+            uint64_t fidx = static_cast<uint64_t>(fa_layer_index_[l]);
+            uint64_t kv_off = fidx * kv_layer_stride_bytes_;
+            patch_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l], kv_off, kv_off);
+        }
         ptrs.push_back(&layer_cmds.back());
     }
     ptrs.push_back(&head_cmd_raw_);
@@ -428,12 +556,16 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
 
 const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, uint32_t kv_bucket) {
     uint64_t key = (static_cast<uint64_t>(M) << 32) | kv_bucket;
-    auto it = prefill_plans_.find(key);
-    if (it != prefill_plans_.end()) return it->second;
+    const bool is_full_chunk = (M == opts_.prefill_chunk);
+    if (is_full_chunk) {
+        auto it = prefill_plans_.find(key);
+        if (it != prefill_plans_.end()) return it->second;
+    } else if (tail_prefill_key_ == key && tail_prefill_plan_.repeat_groups > 0) {
+        return tail_prefill_plan_;
+    }
 
     const auto& mc = gguf_.model_config();
-    const bool has_qk_norm = (gguf_.find_tensor("blk.0.attn_q_norm.weight") != nullptr);
-    auto rm_layout = plan_rope_mask_layout(M, mc.head_dim, kv_bucket);
+    auto rm_layout = plan_rope_mask_layout(M, mc.effective_rotary_dim(), kv_bucket);
 
     std::vector<std::pair<LayerQuantSpec, MultiCoreCmdBuffer>> templates;
     auto find_or_jit_template = [&](const LayerQuantSpec& q) -> const MultiCoreCmdBuffer& {
@@ -449,8 +581,15 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, ui
         lcfg.n_heads = mc.n_heads;
         lcfg.n_kv_heads = mc.n_kv_heads;
         lcfg.head_dim = mc.head_dim;
+        lcfg.rotary_dim = mc.effective_rotary_dim();
         lcfg.rms_eps = mc.rms_eps;
-        lcfg.has_qk_norm = has_qk_norm;
+        lcfg.has_qk_norm = has_qk_norm_;
+        lcfg.attn_output_gate = has_attn_output_gate_;
+        lcfg.is_gdn = q.is_gdn;
+        lcfg.gdn_num_k_heads = mc.ssm_group_count;
+        lcfg.gdn_num_v_heads = mc.ssm_time_step_rank;
+        lcfg.gdn_head_dim = mc.ssm_state_size;
+        lcfg.gdn_conv_kernel = mc.ssm_conv_kernel;
         lcfg.quant = q;
         lcfg.neuron = neuron_layout_;
         lcfg.rope_mask = rm_layout;
@@ -465,15 +604,32 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, ui
 
     for (uint32_t l = 0; l < mc.n_layers; ++l) {
         layer_cmds.push_back(find_or_jit_template(layer_quants_[l]));
-        uint64_t kv_off = static_cast<uint64_t>(l) * kv_layer_stride_bytes_;
-        patch_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l], kv_off, kv_off);
+        if (layer_quants_[l].is_gdn) {
+            uint64_t gidx = static_cast<uint64_t>(gdn_layer_index_[l]);
+            patch_gdn_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l],
+                                       gidx * gdn_conv_layer_stride_bytes_,
+                                       gidx * gdn_rec_layer_stride_bytes_);
+        } else {
+            uint64_t fidx = static_cast<uint64_t>(fa_layer_index_[l]);
+            uint64_t kv_off = fidx * kv_layer_stride_bytes_;
+            patch_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l], kv_off, kv_off);
+        }
         ptrs.push_back(&layer_cmds.back());
     }
 
     auto up = rt_->upload_cmd_groups(ptrs);
+    if (is_full_chunk) {
+        cached_cmd_ion_bytes_ += uploaded_cmd_ion_size(up);
+        auto [ins_it, _] = prefill_plans_.emplace(key, std::move(up));
+        return ins_it->second;
+    }
+    if (tail_prefill_plan_.repeat_groups > 0) {
+        cached_cmd_ion_bytes_ -= uploaded_cmd_ion_size(tail_prefill_plan_);
+    }
     cached_cmd_ion_bytes_ += uploaded_cmd_ion_size(up);
-    auto [ins_it, _] = prefill_plans_.emplace(key, std::move(up));
-    return ins_it->second;
+    tail_prefill_plan_ = std::move(up);
+    tail_prefill_key_ = key;
+    return tail_prefill_plan_;
 }
 
 void GgufJitEngine::embed_tokens_bf16(const std::vector<uint32_t>& tokens,
@@ -549,7 +705,9 @@ std::vector<float> GgufJitEngine::forward_prefill(const std::vector<uint32_t>& t
     while (offset < tokens.size()) {
         uint32_t cm = static_cast<uint32_t>(
             std::min<size_t>(opts_.prefill_chunk, tokens.size() - offset));
-        uint32_t kv_bucket = align_up(cur_pos_ + cm, 64u);
+        uint32_t kv_bucket = (n_gdn_layers_ > 0)
+                                 ? choose_decode_kv_bucket(cur_pos_ + cm - 1u, opts_.max_seq)
+                                 : align_up(cur_pos_ + cm, 64u);
         if (kv_bucket > opts_.max_seq) kv_bucket = opts_.max_seq;
 
         std::vector<uint32_t> chunk_toks(tokens.begin() + static_cast<std::ptrdiff_t>(offset),
@@ -558,9 +716,9 @@ std::vector<float> GgufJitEngine::forward_prefill(const std::vector<uint32_t>& t
         neuron_ion_.upload(embed_bf16_buf_.data(), embed_bf16_buf_.size() * 2u,
                            static_cast<size_t>(neuron_layout_.hidden));
 
-        auto rm_layout = plan_rope_mask_layout(cm, D, kv_bucket);
-        fill_rope_and_mask_buffer(rope_host_buf_, rm_layout, cur_pos_, cm, D, kv_bucket,
-                                  mc.rope_theta);
+        auto rm_layout = plan_rope_mask_layout(cm, mc.effective_rotary_dim(), kv_bucket);
+        fill_rope_and_mask_buffer(rope_host_buf_, rm_layout, cur_pos_, cm,
+                                  mc.effective_rotary_dim(), kv_bucket, mc.rope_theta);
         rope_mask_ion_.upload(rope_host_buf_.data(), rope_host_buf_.size(), 0);
 
         const auto& plan = get_or_build_prefill_plan(cm, kv_bucket);
@@ -584,6 +742,12 @@ std::vector<float> GgufJitEngine::forward_prefill(const std::vector<uint32_t>& t
                               static_cast<uint32_t>(layers_weights_ion_.size())});
         req.inputs.push_back({rope_mask_ion_.device_addr(), make_tagged_addr(kTagRopeMask, 0),
                               static_cast<uint32_t>(rope_mask_ion_.size())});
+        if (n_gdn_layers_ > 0) {
+            req.inputs.push_back({gdn_conv_ion_.device_addr(), make_tagged_addr(kTagGdnConvState, 0),
+                                  static_cast<uint32_t>(gdn_conv_ion_.size())});
+            req.inputs.push_back({gdn_rec_ion_.device_addr(), make_tagged_addr(kTagGdnRecState, 0),
+                                  static_cast<uint32_t>(gdn_rec_ion_.size())});
+        }
         plan.fill_request(req);
         rt_->launch_sync(req);
         launches++;
@@ -602,6 +766,79 @@ std::vector<float> GgufJitEngine::forward_prefill(const std::vector<uint32_t>& t
     return logits;
 }
 
+uint32_t GgufJitEngine::sample_bf16_greedy(const uint16_t* logits_bf16, size_t vocab_size) {
+    if (vocab_size == 0) return 0;
+
+    auto bf16_key = [](uint16_t b) -> int16_t {
+        if ((b & 0x7FFFu) > 0x7F80u) return std::numeric_limits<int16_t>::min(); // NaN -> -32768
+        if (b == 0x8000u) return 0; // -0.0 == +0.0
+        uint16_t k = (b & 0x8000u) ? static_cast<uint16_t>(b ^ 0x7FFFu) : b;
+        return static_cast<int16_t>(k);
+    };
+
+#ifdef __aarch64__
+    int16x8_t vmax = vdupq_n_s16(std::numeric_limits<int16_t>::min());
+    const uint16x8_t mask_mag = vdupq_n_u16(0x7FFFu);
+    const uint16x8_t inf_mag = vdupq_n_u16(0x7F80u);
+    const uint16x8_t neg_zero = vdupq_n_u16(0x8000u);
+    const uint16x8_t zero_u = vdupq_n_u16(0u);
+    const int16x8_t zero_s = vdupq_n_s16(0);
+
+    size_t i = 0;
+    for (; i + 8 <= vocab_size; i += 8) {
+        uint16x8_t v = vld1q_u16(logits_bf16 + i);
+        uint16x8_t is_nz = vceqq_u16(v, neg_zero);
+        v = vbslq_u16(is_nz, zero_u, v);
+        uint16x8_t mag = vandq_u16(v, mask_mag);
+        uint16x8_t is_nan = vcgtq_u16(mag, inf_mag);
+        uint16x8_t is_neg = vcltq_s16(vreinterpretq_s16_u16(v), zero_s);
+        uint16x8_t ku = veorq_u16(v, vandq_u16(is_neg, mask_mag));
+        int16x8_t ks = vreinterpretq_s16_u16(vbslq_u16(is_nan, neg_zero, ku));
+        vmax = vmaxq_s16(vmax, ks);
+    }
+    int16_t best_k = vmaxvq_s16(vmax);
+    for (; i < vocab_size; ++i) {
+        int16_t k = bf16_key(logits_bf16[i]);
+        if (k > best_k) best_k = k;
+    }
+    const int16x8_t vbest = vdupq_n_s16(best_k);
+    size_t j = 0;
+    for (; j + 8 <= vocab_size; j += 8) {
+        uint16x8_t v = vld1q_u16(logits_bf16 + j);
+        uint16x8_t is_nz = vceqq_u16(v, neg_zero);
+        v = vbslq_u16(is_nz, zero_u, v);
+        uint16x8_t mag = vandq_u16(v, mask_mag);
+        uint16x8_t is_nan = vcgtq_u16(mag, inf_mag);
+        uint16x8_t is_neg = vcltq_s16(vreinterpretq_s16_u16(v), zero_s);
+        uint16x8_t ku = veorq_u16(v, vandq_u16(is_neg, mask_mag));
+        int16x8_t ks = vreinterpretq_s16_u16(vbslq_u16(is_nan, neg_zero, ku));
+        uint16x8_t eq = vceqq_s16(ks, vbest);
+        if (vmaxvq_u16(eq) != 0) {
+            for (size_t lane = 0; lane < 8; ++lane) {
+                if (bf16_key(logits_bf16[j + lane]) == best_k) {
+                    return static_cast<uint32_t>(j + lane);
+                }
+            }
+        }
+    }
+    for (; j < vocab_size; ++j) {
+        if (bf16_key(logits_bf16[j]) == best_k) return static_cast<uint32_t>(j);
+    }
+    return 0;
+#else
+    uint32_t best_id = 0;
+    int16_t best_k = bf16_key(logits_bf16[0]);
+    for (size_t i = 1; i < vocab_size; ++i) {
+        int16_t k = bf16_key(logits_bf16[i]);
+        if (k > best_k) {
+            best_k = k;
+            best_id = static_cast<uint32_t>(i);
+        }
+    }
+    return best_id;
+#endif
+}
+
 std::vector<float> GgufJitEngine::forward_decode(uint32_t token_id,
                                                  double* out_host_prep_ms,
                                                  double* out_npu_ms,
@@ -616,18 +853,18 @@ std::vector<float> GgufJitEngine::forward_decode(uint32_t token_id,
     const uint32_t D = mc.head_dim;
     const uint32_t kv_bucket = choose_decode_kv_bucket(cur_pos_, opts_.max_seq);
 
-    // 1. Embed token -> neuron_ion_.hidden (2 KiB)
+    // 1. Embed token -> neuron_ion_.hidden
     embed_tokens_bf16({token_id}, embed_bf16_buf_);
     neuron_ion_.upload(embed_bf16_buf_.data(), embed_bf16_buf_.size() * 2u,
                        static_cast<size_t>(neuron_layout_.hidden));
 
-    // 2. Fill dynamic RoPE cos/sin + decode mask (few hundred bytes!)
-    auto rm_layout = plan_rope_mask_layout(1u, D, kv_bucket);
-    fill_rope_and_mask_buffer(rope_host_buf_, rm_layout, cur_pos_, 1u, D, kv_bucket,
-                              mc.rope_theta);
+    // 2. Fill dynamic RoPE cos/sin + decode mask
+    auto rm_layout = plan_rope_mask_layout(1u, mc.effective_rotary_dim(), kv_bucket);
+    fill_rope_and_mask_buffer(rope_host_buf_, rm_layout, cur_pos_, 1u,
+                              mc.effective_rotary_dim(), kv_bucket, mc.rope_theta);
     rope_mask_ion_.upload(rope_host_buf_.data(), rope_host_buf_.size(), 0);
 
-    // 3. Get cached 29-group plan (all 28 layers + output_norm + lm_head in 1 launch!)
+    // 3. Get cached single-launch plan (all layers + output_norm + lm_head in 1 launch!)
     const auto& plan = get_or_build_decode_plan(kv_bucket);
     uint64_t kv_write_shift = static_cast<uint64_t>(cur_pos_) * D * 2ULL;
 
@@ -654,6 +891,12 @@ std::vector<float> GgufJitEngine::forward_decode(uint32_t token_id,
     req.inputs.push_back({neuron_ion_.device_addr() + neuron_layout_.hidden,
                           make_tagged_addr(kTagHeadInput, 0),
                           mc.hidden_size * 2u});
+    if (n_gdn_layers_ > 0) {
+        req.inputs.push_back({gdn_conv_ion_.device_addr(), make_tagged_addr(kTagGdnConvState, 0),
+                              static_cast<uint32_t>(gdn_conv_ion_.size())});
+        req.inputs.push_back({gdn_rec_ion_.device_addr(), make_tagged_addr(kTagGdnRecState, 0),
+                              static_cast<uint32_t>(gdn_rec_ion_.size())});
+    }
     req.outputs.push_back({logits_ion_.device_addr(), make_tagged_addr(kTagLogitsOut, 0),
                            static_cast<uint32_t>(logits_ion_.size())});
     plan.fill_request(req);
@@ -675,6 +918,81 @@ std::vector<float> GgufJitEngine::forward_decode(uint32_t token_id,
     if (out_npu_ms) *out_npu_ms = ms_since(t1, t2);
     if (out_d2s_ms) *out_d2s_ms = ms_since(t2, t3);
     return logits;
+}
+
+uint32_t GgufJitEngine::forward_decode_greedy(uint32_t token_id,
+                                              double* out_host_prep_ms,
+                                              double* out_npu_ms,
+                                              double* out_d2s_sample_ms) {
+    if (cur_pos_ >= opts_.max_seq) {
+        throw std::runtime_error("Decode position reached engine max_seq (" +
+                                 std::to_string(opts_.max_seq) + ")");
+    }
+
+    auto t0 = Clock::now();
+    const auto& mc = gguf_.model_config();
+    const uint32_t D = mc.head_dim;
+    const uint32_t kv_bucket = choose_decode_kv_bucket(cur_pos_, opts_.max_seq);
+
+    embed_tokens_bf16({token_id}, embed_bf16_buf_);
+    neuron_ion_.upload(embed_bf16_buf_.data(), embed_bf16_buf_.size() * 2u,
+                       static_cast<size_t>(neuron_layout_.hidden));
+
+    auto rm_layout = plan_rope_mask_layout(1u, mc.effective_rotary_dim(), kv_bucket);
+    fill_rope_and_mask_buffer(rope_host_buf_, rm_layout, cur_pos_, 1u,
+                              mc.effective_rotary_dim(), kv_bucket, mc.rope_theta);
+    rope_mask_ion_.upload(rope_host_buf_.data(), rope_host_buf_.size(), 0);
+
+    const auto& plan = get_or_build_decode_plan(kv_bucket);
+    uint64_t kv_write_shift = static_cast<uint64_t>(cur_pos_) * D * 2ULL;
+
+    MultiFullnetRequest req;
+    req.inputs.push_back({neuron_ion_.device_addr(), make_tagged_addr(kTagActNeuron, 0),
+                          static_cast<uint32_t>(neuron_ion_.size())});
+    req.inputs.push_back({kv_k_ion_.device_addr(), make_tagged_addr(kTagKvKRead, 0),
+                          static_cast<uint32_t>(kv_k_ion_.size())});
+    req.inputs.push_back({kv_v_ion_.device_addr(), make_tagged_addr(kTagKvVRead, 0),
+                          static_cast<uint32_t>(kv_v_ion_.size())});
+    req.inputs.push_back({kv_k_ion_.device_addr() + kv_write_shift,
+                          make_tagged_addr(kTagKvKWrite, 0),
+                          static_cast<uint32_t>(kv_k_ion_.size() - kv_write_shift)});
+    req.inputs.push_back({kv_v_ion_.device_addr() + kv_write_shift,
+                          make_tagged_addr(kTagKvVWrite, 0),
+                          static_cast<uint32_t>(kv_v_ion_.size() - kv_write_shift)});
+    req.inputs.push_back({layers_weights_ion_.device_addr(),
+                          make_tagged_addr(kTagLayerWeights, 0),
+                          static_cast<uint32_t>(layers_weights_ion_.size())});
+    req.inputs.push_back({rope_mask_ion_.device_addr(), make_tagged_addr(kTagRopeMask, 0),
+                          static_cast<uint32_t>(rope_mask_ion_.size())});
+    req.inputs.push_back({head_weights_ion_.device_addr(), make_tagged_addr(kTagHeadWeights, 0),
+                          static_cast<uint32_t>(head_weights_ion_.size())});
+    req.inputs.push_back({neuron_ion_.device_addr() + neuron_layout_.hidden,
+                          make_tagged_addr(kTagHeadInput, 0),
+                          mc.hidden_size * 2u});
+    if (n_gdn_layers_ > 0) {
+        req.inputs.push_back({gdn_conv_ion_.device_addr(), make_tagged_addr(kTagGdnConvState, 0),
+                              static_cast<uint32_t>(gdn_conv_ion_.size())});
+        req.inputs.push_back({gdn_rec_ion_.device_addr(), make_tagged_addr(kTagGdnRecState, 0),
+                              static_cast<uint32_t>(gdn_rec_ion_.size())});
+    }
+    req.outputs.push_back({logits_ion_.device_addr(), make_tagged_addr(kTagLogitsOut, 0),
+                           static_cast<uint32_t>(logits_ion_.size())});
+    plan.fill_request(req);
+
+    auto t1 = Clock::now();
+    rt_->launch_sync(req);
+    auto t2 = Clock::now();
+
+    logits_ion_.download(logits_bf16_buf_.data(), static_cast<size_t>(vocab_size_) * 2u, 0);
+    uint32_t next_tok = sample_bf16_greedy(logits_bf16_buf_.data(), vocab_size_);
+    auto t3 = Clock::now();
+
+    cur_pos_ += 1u;
+
+    if (out_host_prep_ms) *out_host_prep_ms = ms_since(t0, t1);
+    if (out_npu_ms) *out_npu_ms = ms_since(t1, t2);
+    if (out_d2s_sample_ms) *out_d2s_sample_ms = ms_since(t2, t3);
+    return next_tok;
 }
 
 uint32_t GgufJitEngine::sample_token(const std::vector<float>& logits,
@@ -775,14 +1093,20 @@ GenerationResult GgufJitEngine::generate_tokens(
             break;
         }
         double hp = 0.0, npu = 0.0, d2s = 0.0;
-        logits = forward_decode(next_tok, &hp, &npu, &d2s);
-        auto ts0 = Clock::now();
-        next_tok = sample_token(logits, sampling, rng);
-        auto ts1 = Clock::now();
-
-        res.decode_host_prep_ms += hp;
-        res.decode_npu_ms += npu;
-        res.decode_logits_sample_ms += d2s + ms_since(ts0, ts1);
+        if (sampling.temperature <= 0.0f) {
+            next_tok = forward_decode_greedy(next_tok, &hp, &npu, &d2s);
+            res.decode_host_prep_ms += hp;
+            res.decode_npu_ms += npu;
+            res.decode_logits_sample_ms += d2s;
+        } else {
+            logits = forward_decode(next_tok, &hp, &npu, &d2s);
+            auto ts0 = Clock::now();
+            next_tok = sample_token(logits, sampling, rng);
+            auto ts1 = Clock::now();
+            res.decode_host_prep_ms += hp;
+            res.decode_npu_ms += npu;
+            res.decode_logits_sample_ms += d2s + ms_since(ts0, ts1);
+        }
 
         if (tokenizer_.is_eos(next_tok)) {
             res.finish_reason = "stop";

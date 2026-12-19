@@ -20,6 +20,8 @@ constexpr uint8_t kTagLayerWeights = 9;  // All 28 layers' weights + scale_zp + 
 constexpr uint8_t kTagRopeMask = 10;     // Per-step dynamic RoPE cos/sin + Attention mask
 constexpr uint8_t kTagHeadWeights = 11;  // output_norm F32 + lm_head W8 + scale_zp
 constexpr uint8_t kTagLogitsOut = 12;    // [1, vocab_size] BF16 logits output
+constexpr uint8_t kTagGdnConvState = 14; // Persistent GDN conv1d state [n_gdn_layers, 4, conv_dim] F32
+constexpr uint8_t kTagGdnRecState = 15;  // Persistent GDN recurrent state [n_gdn_layers, 32, 128, 128] F32
 
 // PatchTable slot IDs inside a single-layer template
 enum LayerPatchSlot : uint32_t {
@@ -38,6 +40,18 @@ enum LayerPatchSlot : uint32_t {
     kSlotGateProj = 13,
     kSlotUpProj = 14,
     kSlotDownProj = 15,
+    // GDN-specific slots (Qwen3.5 linear attention layers)
+    kSlotGdnQkvProj = 16,
+    kSlotGdnZProj = 17,
+    kSlotGdnAlphaProj = 18,
+    kSlotGdnBetaProj = 19,
+    kSlotGdnConvW = 20,
+    kSlotGdnNegA = 21,
+    kSlotGdnDtBias = 22,
+    kSlotGdnSsmNorm = 23,
+    kSlotGdnConvState = 24,
+    kSlotGdnRecState = 25,
+    kSlotGdnOutProj = 26,
 };
 
 struct LayerQuantSpec {
@@ -49,41 +63,72 @@ struct LayerQuantSpec {
     uint32_t up_bits = 4;
     uint32_t down_bits = 4;
     uint32_t group_size = 32;
+    bool is_gdn = false;
+    // GDN linear projections
+    uint32_t qkv_bits = 8;
+    uint32_t z_bits = 4;
+    uint32_t alpha_bits = 8;
+    uint32_t beta_bits = 8;
+    uint32_t ssm_out_bits = 8;
 
     bool operator==(const LayerQuantSpec& o) const {
-        return q_bits == o.q_bits && k_bits == o.k_bits && v_bits == o.v_bits &&
-               o_bits == o.o_bits && gate_bits == o.gate_bits && up_bits == o.up_bits &&
-               down_bits == o.down_bits && group_size == o.group_size;
+        return is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
+               v_bits == o.v_bits && o_bits == o.o_bits && gate_bits == o.gate_bits &&
+               up_bits == o.up_bits && down_bits == o.down_bits &&
+               qkv_bits == o.qkv_bits && z_bits == o.z_bits &&
+               alpha_bits == o.alpha_bits && beta_bits == o.beta_bits &&
+               ssm_out_bits == o.ssm_out_bits && group_size == o.group_size;
     }
 };
 
-// Offsets of all weights for one Transformer layer inside kTagLayerWeights ION buffer
+// Offsets of all weights for one Transformer (FA or GDN) layer inside kTagLayerWeights ION buffer
 struct LayerWeightOffsets {
     uint64_t attn_norm_w = 0; // F32 [hidden]
+    // Full Attention weights
     uint64_t q_w = 0, q_q = 0;
     uint64_t k_w = 0, k_q = 0;
     uint64_t v_w = 0, v_q = 0;
     uint64_t q_norm_w = 0;    // F32 [head_dim]
     uint64_t k_norm_w = 0;    // F32 [head_dim]
     uint64_t o_w = 0, o_q = 0;
+    // GDN weights
+    uint64_t qkv_w = 0, qkv_q = 0;
+    uint64_t z_w = 0, z_q = 0;
+    uint64_t alpha_w = 0, alpha_q = 0;
+    uint64_t beta_w = 0, beta_q = 0;
+    uint64_t conv_w = 0;      // F32 [4, conv_dim] (time-major)
+    uint64_t neg_a = 0;       // F32 [num_v_heads] (-exp(A_log))
+    uint64_t dt_bias = 0;     // F32 [num_v_heads]
+    uint64_t ssm_norm_w = 0;  // F32 [head_dim]
+    uint64_t ssm_out_w = 0, ssm_out_q = 0;
+    // Shared FFN weights
     uint64_t ffn_norm_w = 0;  // F32 [hidden]
     uint64_t gate_w = 0, gate_q = 0;
     uint64_t up_w = 0, up_q = 0;
     uint64_t down_w = 0, down_q = 0;
 };
 
-// Activation scratch offsets inside kTagActNeuron ION buffer (all BF16, 4096B aligned)
+// Activation scratch offsets inside kTagActNeuron ION buffer (4096B aligned)
 struct NeuronLayout {
-    uint64_t hidden = 0;      // [M, hidden_size] (in-place input & output of each layer!)
-    uint64_t norm = 0;        // [M, hidden_size]
-    uint64_t q = 0;           // [M, n_heads * head_dim]
-    uint64_t k = 0;           // [M, n_kv_heads * head_dim]
-    uint64_t v = 0;           // [M, n_kv_heads * head_dim]
-    uint64_t attn_out = 0;    // [M, n_heads * head_dim]
-    uint64_t proj_tmp = 0;    // [M, hidden_size] (O-proj / Down-proj output before ResidualAdd)
-    uint64_t gate = 0;        // [M, ffn_size]
-    uint64_t up = 0;          // [M, ffn_size]
-    uint64_t swiglu = 0;      // [M, ffn_size]
+    uint64_t hidden = 0;      // [M, hidden_size] BF16 (in-place input & output of each layer!)
+    uint64_t norm = 0;        // [M, hidden_size] BF16
+    uint64_t q = 0;           // [M, q_proj_dim] BF16 (2*q_dim when attn_output_gate)
+    uint64_t k = 0;           // [M, n_kv_heads * head_dim] BF16
+    uint64_t v = 0;           // [M, n_kv_heads * head_dim] BF16
+    uint64_t attn_out = 0;    // [M, max(q_dim, gdn_val_dim)] BF16
+    uint64_t proj_tmp = 0;    // [M, hidden_size] BF16
+    uint64_t gate = 0;        // [M, ffn_size] BF16
+    uint64_t up = 0;          // [M, ffn_size] BF16
+    uint64_t swiglu = 0;      // [M, ffn_size] BF16
+    // GDN scratch buffers (allocated only when gdn_conv_dim > 0)
+    uint64_t gdn_qkv = 0;      // [M, conv_dim] BF16
+    uint64_t gdn_z = 0;        // [M, val_dim] BF16
+    uint64_t gdn_alpha = 0;    // [M, num_v_heads] BF16
+    uint64_t gdn_beta = 0;     // [M, num_v_heads] BF16
+    uint64_t gdn_conv_buf = 0; // [3 + M, conv_dim] FP32
+    uint64_t gdn_qkv_act = 0;  // [M, conv_dim] FP32
+    uint64_t gdn_gb_buf = 0;   // [2 * M, num_v_heads] FP32
+    uint64_t gdn_o_buf = 0;    // [M, val_dim] FP32
     uint64_t total_bytes = 0;
 };
 
@@ -105,8 +150,17 @@ struct TransformerLayerConfig {
     uint32_t n_heads = 16;
     uint32_t n_kv_heads = 8;
     uint32_t head_dim = 128;
+    uint32_t rotary_dim = 0; // 0 = full head_dim; Qwen3.5 = 64
     float rms_eps = 1e-6f;
     bool has_qk_norm = true;
+    bool attn_output_gate = false;
+
+    // GDN layer configuration (when is_gdn == true)
+    bool is_gdn = false;
+    uint32_t gdn_num_k_heads = 16;
+    uint32_t gdn_num_v_heads = 32;
+    uint32_t gdn_head_dim = 128;
+    uint32_t gdn_conv_kernel = 4;
 
     LayerQuantSpec quant;
     NeuronLayout neuron;
@@ -114,6 +168,8 @@ struct TransformerLayerConfig {
     LayerWeightOffsets weights; // Base offsets (0 for patchable template!)
     uint64_t kv_k_layer_offset = 0;
     uint64_t kv_v_layer_offset = 0;
+    uint64_t gdn_conv_layer_offset = 0;
+    uint64_t gdn_rec_layer_offset = 0;
 };
 
 struct OutputHeadConfig {
@@ -138,19 +194,28 @@ struct OutputHeadConfig {
 };
 
 NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t ffn_size,
-                                uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim);
+                                uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
+                                bool attn_output_gate = false,
+                                uint32_t gdn_num_k_heads = 0, uint32_t gdn_num_v_heads = 0,
+                                uint32_t gdn_head_dim = 0);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket);
 
 // Generate a complete finalized single-layer 4-core command buffer (1 cmd_group)
+// Dispatches automatically between Full Attention and GDN based on cfg.is_gdn!
 MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg);
 
-// Patch a template layer command buffer (generated with weights=0, kv_layer_offset=0)
-// in-place to target a specific layer's weights & KV cache slice!
+// Patch a template FA layer command buffer (generated with weights=0, kv_layer_offset=0)
 size_t patch_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                               const LayerWeightOffsets& w,
                               uint64_t kv_k_layer_off,
                               uint64_t kv_v_layer_off);
+
+// Patch a template GDN layer command buffer (generated with weights=0, state_offset=0)
+size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
+                                  const LayerWeightOffsets& w,
+                                  uint64_t conv_state_layer_off,
+                                  uint64_t rec_state_layer_off);
 
 // Generate finalized 4-core output_norm + lm_head command buffer (M=1)
 MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg);

@@ -67,11 +67,11 @@ void matmul_nt_f32(const float* X, const float* W, float* Y,
     for (auto& th : threads) th.join();
 }
 
-void apply_neox_rope_f32(float* vec, uint32_t head_dim, uint32_t pos, float rope_theta) {
-    uint32_t half = head_dim / 2u;
+void apply_neox_rope_f32(float* vec, uint32_t rotary_dim, uint32_t pos, float rope_theta) {
+    uint32_t half = rotary_dim / 2u;
     for (uint32_t i = 0; i < half; ++i) {
         double freq = 1.0 / std::pow(static_cast<double>(rope_theta),
-                                     static_cast<double>(2u * i) / static_cast<double>(head_dim));
+                                     static_cast<double>(2u * i) / static_cast<double>(rotary_dim));
         double ang = static_cast<double>(pos) * freq;
         float c = static_cast<float>(std::cos(ang));
         float s = static_cast<float>(std::sin(ang));
@@ -88,16 +88,201 @@ std::vector<float> get_tensor_f32(const GgufFile& gguf, const std::string& name)
     return dequantize_tensor_to_f32(*t);
 }
 
+std::vector<float> get_ffn_norm_f32(const GgufFile& gguf, const std::string& pfx) {
+    if (const auto* t = gguf.find_tensor(pfx + "ffn_norm.weight")) {
+        return dequantize_tensor_to_f32(*t);
+    }
+    return get_tensor_f32(gguf, pfx + "post_attention_norm.weight");
+}
+
+std::vector<float> run_gdn_layer_impl(const GgufFile& gguf, uint32_t layer_idx,
+                                      const std::vector<float>& hidden_in,
+                                      uint32_t M, CpuRefKvCache& kv_cache, int num_threads) {
+    const auto& cfg = gguf.model_config();
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t F = cfg.ffn_size;
+    const uint32_t n_k = cfg.ssm_group_count;
+    const uint32_t n_v = cfg.ssm_time_step_rank;
+    const uint32_t D = cfg.ssm_state_size;
+    const uint32_t conv_k = cfg.ssm_conv_kernel;
+    const uint32_t key_dim = n_k * D;
+    const uint32_t val_dim = n_v * D;
+    const uint32_t conv_dim = 2u * key_dim + val_dim;
+    const std::string pfx = "blk." + std::to_string(layer_idx) + ".";
+
+    if (kv_cache.gdn_conv.size() <= layer_idx) {
+        kv_cache.gdn_conv.resize(std::max<size_t>(cfg.n_layers, layer_idx + 1));
+        kv_cache.gdn_rec.resize(std::max<size_t>(cfg.n_layers, layer_idx + 1));
+    }
+    if (kv_cache.gdn_conv[layer_idx].empty()) {
+        kv_cache.gdn_conv[layer_idx].assign(static_cast<size_t>(conv_k) * conv_dim, 0.0f);
+    }
+    if (kv_cache.gdn_rec[layer_idx].empty()) {
+        kv_cache.gdn_rec[layer_idx].assign(static_cast<size_t>(n_v) * D * D, 0.0f);
+    }
+    auto& conv_state = kv_cache.gdn_conv[layer_idx];
+    auto& rec_state = kv_cache.gdn_rec[layer_idx];
+
+    // 1. Input RMSNorm
+    auto attn_norm_w = get_tensor_f32(gguf, pfx + "attn_norm.weight");
+    std::vector<float> norm(static_cast<size_t>(M) * H);
+    rmsnorm_f32(hidden_in.data(), attn_norm_w.data(), norm.data(), M, H, cfg.rms_eps);
+
+    // 2. GDN input projections: qkv, z, alpha, beta
+    auto w_qkv = get_tensor_f32(gguf, pfx + "attn_qkv.weight");
+    auto w_z = get_tensor_f32(gguf, pfx + "attn_gate.weight");
+    auto w_a = get_tensor_f32(gguf, pfx + "ssm_alpha.weight");
+    auto w_b = get_tensor_f32(gguf, pfx + "ssm_beta.weight");
+
+    std::vector<float> qkv(static_cast<size_t>(M) * conv_dim);
+    std::vector<float> z(static_cast<size_t>(M) * val_dim);
+    std::vector<float> alpha(static_cast<size_t>(M) * n_v);
+    std::vector<float> beta_in(static_cast<size_t>(M) * n_v);
+    matmul_nt_f32(norm.data(), w_qkv.data(), qkv.data(), M, H, conv_dim, num_threads);
+    matmul_nt_f32(norm.data(), w_z.data(), z.data(), M, H, val_dim, num_threads);
+    matmul_nt_f32(norm.data(), w_a.data(), alpha.data(), M, H, n_v, num_threads);
+    matmul_nt_f32(norm.data(), w_b.data(), beta_in.data(), M, H, n_v, num_threads);
+
+    // 3. Causal depthwise Conv1d (k=4) + SiLU + update conv_state
+    // GGUF ssm_conv1d.weight has dims [4, 8192] -> row-major shape [8192, 4]
+    auto conv_w_raw = get_tensor_f32(gguf, pfx + "ssm_conv1d.weight");
+    std::vector<float> qkv_act(static_cast<size_t>(M) * conv_dim, 0.0f);
+    for (uint32_t m = 0; m < M; ++m) {
+        // Shift conv_state[0..2] <- conv_state[1..3], conv_state[3] <- qkv[m]
+        for (uint32_t r = 0; r + 1 < conv_k; ++r) {
+            std::memcpy(conv_state.data() + static_cast<size_t>(r) * conv_dim,
+                        conv_state.data() + static_cast<size_t>(r + 1) * conv_dim,
+                        conv_dim * sizeof(float));
+        }
+        std::memcpy(conv_state.data() + static_cast<size_t>(conv_k - 1) * conv_dim,
+                    qkv.data() + static_cast<size_t>(m) * conv_dim,
+                    conv_dim * sizeof(float));
+        float* dst = qkv_act.data() + static_cast<size_t>(m) * conv_dim;
+        for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+            float acc = 0.0f;
+            for (uint32_t k = 0; k < conv_k; ++k) {
+                acc += conv_state[static_cast<size_t>(k) * conv_dim + ch] *
+                       conv_w_raw[static_cast<size_t>(ch) * conv_k + k];
+            }
+            dst[ch] = acc / (1.0f + std::exp(-acc)); // SiLU
+        }
+    }
+
+    // 4. L2-Norm Q (with 1/sqrt(D)) & K, compute exp(g) and beta, run Gated Delta Rule
+    auto ssm_a = get_tensor_f32(gguf, pfx + "ssm_a"); // GGUF stores -exp(A_log) directly
+    auto dt_bias = get_tensor_f32(gguf, pfx + "ssm_dt.bias");
+    auto ssm_norm_w = get_tensor_f32(gguf, pfx + "ssm_norm.weight");
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    std::vector<float> gdn_out(static_cast<size_t>(M) * val_dim, 0.0f);
+    for (uint32_t m = 0; m < M; ++m) {
+        float* q_ptr = qkv_act.data() + static_cast<size_t>(m) * conv_dim;
+        float* k_ptr = q_ptr + key_dim;
+        float* v_ptr = k_ptr + key_dim;
+
+        // L2-Norm Q (scaled by 1/sqrt(D)) & K
+        for (uint32_t kh = 0; kh < n_k; ++kh) {
+            float* qh = q_ptr + kh * D;
+            float* khp = k_ptr + kh * D;
+            double sq = 0.0, sk = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                sq += static_cast<double>(qh[d]) * qh[d];
+                sk += static_cast<double>(khp[d]) * khp[d];
+            }
+            float iq = static_cast<float>(1.0 / std::sqrt(sq + 1e-6)) * q_scale;
+            float ik = static_cast<float>(1.0 / std::sqrt(sk + 1e-6));
+            for (uint32_t d = 0; d < D; ++d) {
+                qh[d] *= iq;
+                khp[d] *= ik;
+            }
+        }
+
+        // Gated Delta Rule per value head (32 heads; GGUF permutes V-heads [16,2]->[2,16], so kh = vh % n_k)
+        for (uint32_t vh = 0; vh < n_v; ++vh) {
+            uint32_t kh = vh % n_k;
+            const float* qh = q_ptr + kh * D;
+            const float* khp = k_ptr + kh * D;
+            const float* vhp = v_ptr + vh * D;
+            float* S_T = rec_state.data() + static_cast<size_t>(vh) * D * D; // [v, k]
+
+            float a_val = alpha[static_cast<size_t>(m) * n_v + vh] + dt_bias[vh];
+            float sp = (a_val > 20.0f) ? a_val : std::log1p(std::exp(a_val));
+            float exp_g = std::exp(ssm_a[vh] * sp);
+            float b_val = beta_in[static_cast<size_t>(m) * n_v + vh];
+            float beta = 1.0f / (1.0f + std::exp(-b_val));
+
+            float* oh = gdn_out.data() + static_cast<size_t>(m) * val_dim + vh * D;
+            for (uint32_t v_i = 0; v_i < D; ++v_i) {
+                float* s_row = S_T + static_cast<size_t>(v_i) * D;
+                double kv_mem = 0.0;
+                for (uint32_t k_i = 0; k_i < D; ++k_i) {
+                    s_row[k_i] *= exp_g;
+                    kv_mem += static_cast<double>(s_row[k_i]) * khp[k_i];
+                }
+                float delta = (vhp[v_i] - static_cast<float>(kv_mem)) * beta;
+                double out_acc = 0.0;
+                for (uint32_t k_i = 0; k_i < D; ++k_i) {
+                    s_row[k_i] += delta * khp[k_i];
+                    out_acc += static_cast<double>(s_row[k_i]) * qh[k_i];
+                }
+                oh[v_i] = static_cast<float>(out_acc);
+            }
+
+            // RMSNormGated(oh, z_h) = rmsnorm(oh, ssm_norm_w) * silu(z_h)
+            rmsnorm_f32(oh, ssm_norm_w.data(), oh, 1, D, cfg.rms_eps);
+            const float* zh = z.data() + static_cast<size_t>(m) * val_dim + vh * D;
+            for (uint32_t d = 0; d < D; ++d) {
+                float zv = zh[d];
+                oh[d] *= (zv / (1.0f + std::exp(-zv)));
+            }
+        }
+    }
+
+    // 5. Out-proj + Residual Add
+    auto w_out = get_tensor_f32(gguf, pfx + "ssm_out.weight");
+    std::vector<float> o_proj(static_cast<size_t>(M) * H);
+    matmul_nt_f32(gdn_out.data(), w_out.data(), o_proj.data(), M, val_dim, H, num_threads);
+
+    std::vector<float> hidden(hidden_in);
+    for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += o_proj[i];
+
+    // 6. Post-Attention RMSNorm + SwiGLU MLP + Residual Add
+    auto ffn_norm_w = get_ffn_norm_f32(gguf, pfx);
+    rmsnorm_f32(hidden.data(), ffn_norm_w.data(), norm.data(), M, H, cfg.rms_eps);
+
+    auto wg = get_tensor_f32(gguf, pfx + "ffn_gate.weight");
+    auto wu = get_tensor_f32(gguf, pfx + "ffn_up.weight");
+    auto wd = get_tensor_f32(gguf, pfx + "ffn_down.weight");
+    std::vector<float> gate(static_cast<size_t>(M) * F);
+    std::vector<float> up(static_cast<size_t>(M) * F);
+    matmul_nt_f32(norm.data(), wg.data(), gate.data(), M, H, F, num_threads);
+    matmul_nt_f32(norm.data(), wu.data(), up.data(), M, H, F, num_threads);
+    for (size_t i = 0; i < gate.size(); ++i) {
+        float g = gate[i];
+        gate[i] = (g / (1.0f + std::exp(-g))) * up[i];
+    }
+    std::vector<float> down(static_cast<size_t>(M) * H);
+    matmul_nt_f32(gate.data(), wd.data(), down.data(), M, F, H, num_threads);
+    for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += down[i];
+
+    return hidden;
+}
+
 std::vector<float> run_layer_impl(const GgufFile& gguf, uint32_t layer_idx,
                                   const std::vector<float>& hidden_in,
                                   uint32_t M, uint32_t start_pos,
                                   CpuRefKvCache& kv_cache, int num_threads) {
     const auto& cfg = gguf.model_config();
+    if (cfg.is_gdn_layer(layer_idx)) {
+        return run_gdn_layer_impl(gguf, layer_idx, hidden_in, M, kv_cache, num_threads);
+    }
+
     const uint32_t H = cfg.hidden_size;
     const uint32_t F = cfg.ffn_size;
     const uint32_t n_q = cfg.n_heads;
     const uint32_t n_kv = cfg.n_kv_heads;
     const uint32_t D = cfg.head_dim;
+    const uint32_t R = cfg.effective_rotary_dim();
     const uint32_t gqa = n_q / n_kv;
     const uint32_t q_dim = n_q * D;
     const uint32_t kv_dim = n_kv * D;
@@ -108,18 +293,38 @@ std::vector<float> run_layer_impl(const GgufFile& gguf, uint32_t layer_idx,
     std::vector<float> norm(static_cast<size_t>(M) * H);
     rmsnorm_f32(hidden_in.data(), attn_norm_w.data(), norm.data(), M, H, cfg.rms_eps);
 
-    // 2. Q, K, V projections
-    auto wq = get_tensor_f32(gguf, pfx + "attn_q.weight");
+    // 2. Q (possibly 2x interleaved [Q, Gate]), K, V projections
+    const auto* wq_t = gguf.find_tensor(pfx + "attn_q.weight");
+    if (!wq_t) throw std::runtime_error("Missing tensor in GGUF: " + pfx + "attn_q.weight");
+    const bool has_attn_gate = (wq_t->shape[0] == static_cast<uint64_t>(q_dim) * 2ULL);
+    const uint32_t q_proj_dim = has_attn_gate ? (q_dim * 2u) : q_dim;
+
+    auto wq = dequantize_tensor_to_f32(*wq_t);
     auto wk = get_tensor_f32(gguf, pfx + "attn_k.weight");
     auto wv = get_tensor_f32(gguf, pfx + "attn_v.weight");
-    std::vector<float> Q(static_cast<size_t>(M) * q_dim);
+    std::vector<float> Q_raw(static_cast<size_t>(M) * q_proj_dim);
     std::vector<float> K(static_cast<size_t>(M) * kv_dim);
     std::vector<float> V(static_cast<size_t>(M) * kv_dim);
-    matmul_nt_f32(norm.data(), wq.data(), Q.data(), M, H, q_dim, num_threads);
+    matmul_nt_f32(norm.data(), wq.data(), Q_raw.data(), M, H, q_proj_dim, num_threads);
     matmul_nt_f32(norm.data(), wk.data(), K.data(), M, H, kv_dim, num_threads);
     matmul_nt_f32(norm.data(), wv.data(), V.data(), M, H, kv_dim, num_threads);
 
-    // 3. QK-Norm + NEOX RoPE + KV Cache write
+    std::vector<float> Q(static_cast<size_t>(M) * q_dim);
+    std::vector<float> attn_gate;
+    if (has_attn_gate) {
+        attn_gate.resize(static_cast<size_t>(M) * q_dim);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t h = 0; h < n_q; ++h) {
+                const float* src = Q_raw.data() + static_cast<size_t>(m) * q_proj_dim + h * (2u * D);
+                std::memcpy(Q.data() + static_cast<size_t>(m) * q_dim + h * D, src, D * sizeof(float));
+                std::memcpy(attn_gate.data() + static_cast<size_t>(m) * q_dim + h * D, src + D, D * sizeof(float));
+            }
+        }
+    } else {
+        Q = std::move(Q_raw);
+    }
+
+    // 3. QK-Norm + (Partial) NEOX RoPE + KV Cache write
     const auto* qn_t = gguf.find_tensor(pfx + "attn_q_norm.weight");
     const auto* kn_t = gguf.find_tensor(pfx + "attn_k_norm.weight");
     std::vector<float> qn_w, kn_w;
@@ -133,13 +338,13 @@ std::vector<float> run_layer_impl(const GgufFile& gguf, uint32_t layer_idx,
         for (uint32_t h = 0; h < n_q; ++h) {
             float* qh = Q.data() + static_cast<size_t>(m) * q_dim + h * D;
             if (!qn_w.empty()) rmsnorm_f32(qh, qn_w.data(), qh, 1, D, cfg.rms_eps);
-            apply_neox_rope_f32(qh, D, pos, cfg.rope_theta);
+            apply_neox_rope_f32(qh, R, pos, cfg.rope_theta);
         }
         for (uint32_t h = 0; h < n_kv; ++h) {
             float* kh = K.data() + static_cast<size_t>(m) * kv_dim + h * D;
             float* vh = V.data() + static_cast<size_t>(m) * kv_dim + h * D;
             if (!kn_w.empty()) rmsnorm_f32(kh, kn_w.data(), kh, 1, D, cfg.rms_eps);
-            apply_neox_rope_f32(kh, D, pos, cfg.rope_theta);
+            apply_neox_rope_f32(kh, R, pos, cfg.rope_theta);
 
             size_t dst_off = (static_cast<size_t>(h) * kv_cache.max_seq + pos) * D;
             std::memcpy(kv_cache.k[layer_idx].data() + dst_off, kh, D * sizeof(float));
@@ -184,6 +389,13 @@ std::vector<float> run_layer_impl(const GgufFile& gguf, uint32_t layer_idx,
         }
     }
 
+    // 4b. Optional Qwen3.5 Attention Output Gate: attn_out *= sigmoid(gate)
+    if (has_attn_gate) {
+        for (size_t i = 0; i < attn_out.size(); ++i) {
+            attn_out[i] *= (1.0f / (1.0f + std::exp(-attn_gate[i])));
+        }
+    }
+
     // 5. O-proj + Residual Add
     auto wo = get_tensor_f32(gguf, pfx + "attn_output.weight");
     std::vector<float> o_proj(static_cast<size_t>(M) * H);
@@ -193,7 +405,7 @@ std::vector<float> run_layer_impl(const GgufFile& gguf, uint32_t layer_idx,
     for (size_t i = 0; i < hidden.size(); ++i) hidden[i] += o_proj[i];
 
     // 6. Post-Attention RMSNorm
-    auto ffn_norm_w = get_tensor_f32(gguf, pfx + "ffn_norm.weight");
+    auto ffn_norm_w = get_ffn_norm_f32(gguf, pfx);
     rmsnorm_f32(hidden.data(), ffn_norm_w.data(), norm.data(), M, H, cfg.rms_eps);
 
     // 7. Gate / Up + SwiGLU + Down + Residual Add
@@ -230,6 +442,8 @@ void CpuRefKvCache::init(uint32_t nl, uint32_t nkv, uint32_t ms, uint32_t hd) {
 void CpuRefKvCache::clear() {
     for (auto& buf : k) std::fill(buf.begin(), buf.end(), 0.0f);
     for (auto& buf : v) std::fill(buf.begin(), buf.end(), 0.0f);
+    for (auto& buf : gdn_conv) std::fill(buf.begin(), buf.end(), 0.0f);
+    for (auto& buf : gdn_rec) std::fill(buf.begin(), buf.end(), 0.0f);
 }
 
 std::vector<float> cpu_ref_layer_forward(const GgufFile& gguf, uint32_t layer_idx,

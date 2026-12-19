@@ -35,6 +35,7 @@ struct LoadBreakdown {
     size_t layer_weights_bytes = 0;
     size_t head_weights_bytes = 0;
     size_t kv_cache_bytes = 0;
+    size_t gdn_state_bytes = 0;
     size_t cmd_buffers_bytes = 0;
     size_t scratch_bytes = 0;
     size_t total_static_ion_bytes = 0;
@@ -90,16 +91,26 @@ public:
 
     // Forward a single decode token at cur_pos_, advances cur_pos_ by 1,
     // and returns FP32 logits [vocab_size].
-    // Uses 1 single MULTI_FULLNET launch (all 28 layers + output_norm + lm_head)!
+    // Uses 1 single MULTI_FULLNET launch (all layers + output_norm + lm_head)!
     std::vector<float> forward_decode(uint32_t token_id,
                                       double* out_host_prep_ms = nullptr,
                                       double* out_npu_ms = nullptr,
                                       double* out_d2s_ms = nullptr);
 
+    // Fast greedy decode step: downloads BF16 logits directly into reusable buffer and runs
+    // SIMD/integer BF16 argmax with ZERO FP32 conversion or heap allocation!
+    uint32_t forward_decode_greedy(uint32_t token_id,
+                                   double* out_host_prep_ms = nullptr,
+                                   double* out_npu_ms = nullptr,
+                                   double* out_d2s_sample_ms = nullptr);
+
     // Sample a token from FP32 logits
     static uint32_t sample_token(const std::vector<float>& logits,
                                  const SamplingParams& params,
                                  uint64_t& rng_state);
+
+    // Ultra-fast Greedy Argmax directly on BF16 uint16_t logits (NEON SIMD on aarch64)
+    static uint32_t sample_bf16_greedy(const uint16_t* logits_bf16, size_t vocab_size);
 
     // High-level generation (updates persistent KV cache so multi-turn calls continue seamlessly!)
     GenerationResult generate_tokens(const std::vector<uint32_t>& prompt_tokens,
@@ -124,10 +135,18 @@ private:
     std::unique_ptr<BareRuntime> rt_;
     LoadBreakdown load_stats_;
 
-    // Per-layer quant spec and offsets in layers_weights_ion_
+    // Per-layer quant spec, offsets, and hybrid FA/GDN indices
     std::vector<LayerQuantSpec> layer_quants_;
     std::vector<LayerWeightOffsets> layer_offsets_;
+    std::vector<int32_t> fa_layer_index_;   // -1 for GDN layers; 0..n_fa-1 for FA layers
+    std::vector<int32_t> gdn_layer_index_;  // -1 for FA layers; 0..n_gdn-1 for GDN layers
+    uint32_t n_fa_layers_ = 0;
+    uint32_t n_gdn_layers_ = 0;
+    bool has_attn_output_gate_ = false;
+    bool has_qk_norm_ = false;
     uint64_t kv_layer_stride_bytes_ = 0;
+    uint64_t gdn_conv_layer_stride_bytes_ = 0;
+    uint64_t gdn_rec_layer_stride_bytes_ = 0;
 
     // Head weight offsets in head_weights_ion_
     uint64_t output_norm_off_ = 0;
@@ -141,6 +160,8 @@ private:
     IonBuffer head_weights_ion_;
     IonBuffer kv_k_ion_;
     IonBuffer kv_v_ion_;
+    IonBuffer gdn_conv_ion_;
+    IonBuffer gdn_rec_ion_;
     IonBuffer neuron_ion_;
     IonBuffer rope_mask_ion_;
     IonBuffer logits_ion_;
@@ -152,10 +173,13 @@ private:
     MultiCoreCmdBuffer head_cmd_raw_;
     UploadedCmdBuffer head_cmd_up_;
 
-    // Cached 29-group Decode plans keyed by kv_bucket
+    // Cached 29/33-group Decode plans keyed by kv_bucket
     std::unordered_map<uint32_t, UploadedCmdBuffer> decode_plans_;
-    // Cached 28-group Prefill plans keyed by (uint64_t(M) << 32) | kv_bucket
+    // Cached full-chunk Prefill plans (M == opts_.prefill_chunk) keyed by (uint64_t(M) << 32) | kv_bucket
     std::unordered_map<uint64_t, UploadedCmdBuffer> prefill_plans_;
+    // Single-slot cache for variable tail Prefill chunks (M != opts_.prefill_chunk) to bound ION usage
+    uint64_t tail_prefill_key_ = 0;
+    UploadedCmdBuffer tail_prefill_plan_;
 
     // Reusable host scratch buffers (zero per-token heap allocation!)
     std::vector<uint8_t> rope_host_buf_;

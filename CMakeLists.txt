@@ -85,6 +85,10 @@ endif()
 if(CV84X6_BUILD_TESTS)
     enable_testing()
 
+    add_executable(host_eval_ref tools/host_eval_ref.cpp)
+    target_link_libraries(host_eval_ref PRIVATE cv84x6_core)
+    target_compile_options(host_eval_ref PRIVATE -Wall -Wextra -Wpedantic)
+
     add_executable(test_isa tests/test_isa.cpp)
     target_link_libraries(test_isa PRIVATE cv84x6_core)
     target_compile_options(test_isa PRIVATE -Wall -Wextra -Wpedantic)
