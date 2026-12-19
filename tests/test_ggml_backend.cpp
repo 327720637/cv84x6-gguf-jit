@@ -1360,6 +1360,106 @@ TEST_CASE(plugin_host_buft_ngl0_guard_and_sampling_fallback_ops) {
     ggml_backend_free(backend);
 }
 
+TEST_CASE(match_multirow_backend_sampling_and_unhandled_tail) {
+    const int H = 256, F = 512, n_heads = 4, n_kv = 4, D = 64, vocab = 128, max_seq = 64;
+    const int B = 8;
+
+    // 1. Multi-row (B=8) temp=0 + greedy sampling tails (exact llama-server -np 8 --backend-sampling graph)
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* inp_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, B);
+        ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, B);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, B);
+        ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, max_seq, 1, 1, B);
+
+        ggml_tensor* attn_nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, n_heads * D);
+        ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, n_kv * D);
+        ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, n_kv * D);
+        ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, n_heads * D, H);
+        ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv * D, max_seq, B);
+        ggml_tensor* v_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv * D, max_seq, B);
+        ggml_tensor* ffn_nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, F);
+        ggml_tensor* w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, F);
+        ggml_tensor* w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, F, H);
+        ggml_tensor* out_nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* lm_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, vocab);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+
+        ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inp_embd, 1e-6f), attn_nw);
+        ggml_tensor* q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, cur), D, n_heads, B);
+        ggml_tensor* k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, cur), D, n_kv, B);
+        ggml_tensor* v = ggml_mul_mat(ctx, wv, cur);
+        q = ggml_rope_ext(ctx, q, pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        k = ggml_rope_ext(ctx, k, pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor* k_flat = ggml_reshape_2d(ctx, k, n_kv * D, B);
+        ggml_tensor* k_cache_2d = ggml_view_2d(ctx, k_cache, n_kv * D, max_seq * B, k_cache->nb[1], 0);
+        ggml_tensor* v_cache_2d = ggml_view_2d(ctx, v_cache, n_kv * D, max_seq * B, v_cache->nb[1], 0);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache_2d, k_flat, k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache_2d, v, k_idxs));
+
+        ggml_tensor* q4 = ggml_permute(ctx, ggml_reshape_4d(ctx, q, D, n_heads, 1, B), 0, 2, 1, 3);
+        ggml_tensor* k4 = ggml_permute(ctx, ggml_reshape_4d(ctx, k_cache, D, n_kv, max_seq, B), 0, 2, 1, 3);
+        ggml_tensor* v4 = ggml_permute(ctx, ggml_reshape_4d(ctx, v_cache, D, n_kv, max_seq, B), 0, 2, 1, 3);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, q4, k4, v4, kq_mask, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+        ggml_tensor* attn_out = ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, n_heads * D, B));
+        ggml_tensor* res1 = ggml_add(ctx, attn_out, inp_embd);
+
+        ggml_tensor* ffn_in = ggml_mul(ctx, ggml_rms_norm(ctx, res1, 1e-6f), ffn_nw);
+        ggml_tensor* ffn_act = ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w_gate, ffn_in), ggml_mul_mat(ctx, w_up, ffn_in));
+        ggml_tensor* res2 = ggml_add(ctx, ggml_mul_mat(ctx, w_down, ffn_act), res1);
+        ggml_tensor* normed = ggml_mul(ctx, ggml_rms_norm(ctx, res2, 1e-6f), out_nw);
+        ggml_tensor* logits = ggml_mul_mat(ctx, lm_w, normed);
+        ggml_build_forward_expand(gf, logits);
+
+        // Append B=8 temp=0 + greedy sampling tails
+        ggml_tensor* padded = ggml_pad(ctx, logits, 0, 1, 0, 0);
+        std::vector<ggml_tensor*> exp_toks(B), exp_cands(B), exp_lgts(B);
+        for (int r = 0; r < B; ++r) {
+            ggml_tensor* lseq = ggml_reshape_1d(ctx, ggml_view_1d(ctx, padded, vocab, static_cast<size_t>(r) * padded->nb[1]), vocab);
+            ggml_tensor* max_idx = ggml_argmax(ctx, lseq);
+            ggml_tensor* max_lgt = ggml_get_rows(ctx, ggml_reshape_2d(ctx, lseq, 1, vocab), max_idx);
+            ggml_tensor* curl = ggml_argmax(ctx, ggml_reshape_1d(ctx, max_lgt, 1));
+            ggml_tensor* sampled = ggml_get_rows(ctx, ggml_reshape_2d(ctx, max_idx, 1, 1), curl);
+            exp_toks[r] = sampled;
+            exp_cands[r] = max_idx;
+            exp_lgts[r] = max_lgt;
+            ggml_build_forward_expand(gf, sampled);
+            ggml_build_forward_expand(gf, max_lgt);
+            ggml_build_forward_expand(gf, max_idx);
+        }
+
+        MatchedLlmGraph m;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, m));
+        ASSERT_TRUE(!m.has_unhandled_tail);
+        ASSERT_EQ(m.M, static_cast<uint32_t>(B));
+        ASSERT_EQ(m.n_outputs, static_cast<uint32_t>(B));
+        ASSERT_EQ(m.sampled_rows.size(), static_cast<size_t>(B));
+        for (int r = 0; r < B; ++r) {
+            ASSERT_EQ(m.sampled_rows[r].row_idx, static_cast<uint32_t>(r));
+            ASSERT_EQ(m.sampled_rows[r].token_tensor, exp_toks[r]);
+            ASSERT_EQ(m.sampled_rows[r].candidates, exp_cands[r]);
+            ASSERT_EQ(m.sampled_rows[r].logits_tensor, exp_lgts[r]);
+            ASSERT_TRUE(m.sampled_rows[r].is_temp0_greedy);
+        }
+
+        // Now append a non-greedy tail op (SOFT_MAX) -> must flag has_unhandled_tail and leave sampled_rows empty!
+        ggml_tensor* sm = ggml_soft_max(ctx, logits);
+        ggml_build_forward_expand(gf, sm);
+        MatchedLlmGraph m_sm;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, m_sm));
+        ASSERT_TRUE(m_sm.has_unhandled_tail);
+        ASSERT_TRUE(m_sm.sampled_rows.empty());
+        ASSERT_EQ(m_sm.logits_tensor, logits);
+
+        ggml_free(ctx);
+    }
+}
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

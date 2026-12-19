@@ -159,7 +159,19 @@ struct MatchedLlmGraph {
     const ggml_tensor* logits_tensor = nullptr; // res->t_logits / result_output
     uint32_t vocab_size = 0;
 
-    // Optional upstream --backend-sampling tail (greedy AND stochastic: top_k/top_p/min_p/temp/dist)
+    // Optional upstream --backend-sampling tail:
+    //   - Single-row full-stack greedy & stochastic (top_k/top_p/min_p/temp/dist) via sampling_tail
+    //   - Multi-row continuous batching (M=1..N) parallel greedy argmax via sampled_rows
+    struct SampledRowTarget {
+        uint32_t row_idx = 0;
+        const ggml_tensor* token_tensor = nullptr;
+        const ggml_tensor* candidates = nullptr;
+        const ggml_tensor* logits_tensor = nullptr;
+        bool is_temp0_greedy = false;
+    };
+    std::vector<SampledRowTarget> sampled_rows;
+    bool has_unhandled_tail = false;
+
     const ggml_tensor* sampled_token_tensor = nullptr;
     const ggml_tensor* sampled_candidates = nullptr;
     const ggml_tensor* sampled_logits_tensor = nullptr;

@@ -185,6 +185,7 @@ struct TransformerLayerConfig {
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
+    bool gdn_rec_state_bf16 = false;
 
     // Generic cross-architecture optimization flags (all enabled by default; toggleable for A/B ablation)
     bool use_multi_proj = true;          // Shared-input fused Q+K+V and GDN QKV+Z+alpha+beta

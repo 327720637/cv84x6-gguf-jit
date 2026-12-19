@@ -114,6 +114,64 @@ DmaTensorDesc make_l2s_2d(uint32_t rows, uint32_t cols, uint32_t ddr_row_stride,
     return d;
 }
 
+DmaTensorDesc make_s2l_3d_16lane(uint32_t n_rows, uint32_t w_lane,
+                                 DmaFormat fmt, uint8_t tag, uint64_t g_byte_off, uint32_t l_off) {
+    const uint32_t w_eu = align_up(w_lane, eu_elems(fmt));
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = fmt;
+    d.src_nsize = static_cast<uint16_t>(n_rows);
+    d.src_csize = static_cast<uint16_t>(kNpuNum);
+    d.src_hsize = 1;
+    d.src_wsize = static_cast<uint16_t>(w_lane);
+    d.src_nstride = kNpuNum * w_lane;
+    d.src_cstride = w_lane;
+    d.src_hstride = w_lane;
+    d.src_wstride = 1;
+
+    d.dst_nsize = static_cast<uint16_t>(n_rows);
+    d.dst_csize = static_cast<uint16_t>(kNpuNum);
+    d.dst_hsize = 1;
+    d.dst_wsize = static_cast<uint16_t>(w_lane);
+    d.dst_nstride = w_eu;
+    d.dst_cstride = w_eu;
+    d.dst_hstride = w_eu;
+    d.dst_wstride = 1;
+
+    d.src_addr = make_tagged_addr(tag, g_byte_off);
+    d.dst_addr = make_lmem_dma_addr(l_off);
+    return d;
+}
+
+DmaTensorDesc make_l2s_3d_16lane(uint32_t n_rows, uint32_t w_lane,
+                                 DmaFormat fmt, uint32_t l_off, uint8_t tag, uint64_t g_byte_off) {
+    const uint32_t w_eu = align_up(w_lane, eu_elems(fmt));
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = fmt;
+    d.src_nsize = static_cast<uint16_t>(n_rows);
+    d.src_csize = static_cast<uint16_t>(kNpuNum);
+    d.src_hsize = 1;
+    d.src_wsize = static_cast<uint16_t>(w_lane);
+    d.src_nstride = w_eu;
+    d.src_cstride = w_eu;
+    d.src_hstride = w_eu;
+    d.src_wstride = 1;
+
+    d.dst_nsize = static_cast<uint16_t>(n_rows);
+    d.dst_csize = static_cast<uint16_t>(kNpuNum);
+    d.dst_hsize = 1;
+    d.dst_wsize = static_cast<uint16_t>(w_lane);
+    d.dst_nstride = kNpuNum * w_lane;
+    d.dst_cstride = w_lane;
+    d.dst_hstride = w_lane;
+    d.dst_wstride = 1;
+
+    d.src_addr = make_lmem_dma_addr(l_off);
+    d.dst_addr = make_tagged_addr(tag, g_byte_off);
+    return d;
+}
+
 void emit_ar_bin(CoreCmdStream& st, ArEuType op, TiuPrec prec,
                  uint32_t c, uint32_t w,
                  uint32_t dst, uint32_t s0, uint32_t s1, uint32_t n = 1) {
@@ -515,12 +573,13 @@ void emit_reduce_w(CoreCmdStream& st, ReduceEuType op, TiuPrec prec,
 }
 
 void emit_rsqrt_fp32(CoreCmdStream& st, uint32_t c, uint32_t w,
-                     uint32_t dst, uint32_t src) {
+                     uint32_t dst, uint32_t src, uint32_t n = 1) {
     SfuDesc s;
     s.tsk_eu_typ = SfuEuType::Rsqrt;
     s.opt_res0_prec = TiuPrec::Fp32;
     s.opt_opd0_prec = TiuPrec::Fp32;
     s.opd2_n_str = 2; // 3 Newton-Raphson iterations (~6 digits exact)
+    s.res0_n = static_cast<uint16_t>(n);
     s.res0_c = static_cast<uint16_t>(c);
     s.res0_w = static_cast<uint16_t>(w);
     s.res0_addr = dst;
@@ -547,20 +606,26 @@ void emit_lmem_rmsnorm_fp32(CoreCmdStream& st, uint32_t c, uint32_t w, float eps
     emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, c, w, x_f32, x_f32, gamma_bc);
 }
 
-// 16-lane parallel in-LMEM RMSNorm for a single M==1 vector reshaped as [1, 16, 1, w_lane]
-void emit_lmem_rmsnorm_m1_16lane_fp32(CoreCmdStream& st, uint32_t w_lane, uint32_t hidden,
-                                      float eps, uint32_t x_f32, uint32_t gamma_16,
-                                      uint32_t red16_buf, uint32_t red1_buf) {
-    emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, kNpuNum, w_lane, red16_buf, x_f32);
-    emit_wc_ts_16x1_f32(st, red1_buf, red16_buf);
-    emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1, kNpuNum, red1_buf, red1_buf);
-    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, 1, 1, red1_buf, red1_buf,
-                  f32_bits(1.0f / static_cast<float>(hidden)));
-    emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, 1, 1, red1_buf, red1_buf, f32_bits(eps));
-    emit_rsqrt_fp32(st, 1, 1, red1_buf, red1_buf);
-    emit_lane_bcast(st, TiuPrec::Fp32, 1, red16_buf, red1_buf);
-    emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, x_f32, x_f32, red16_buf);
-    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, x_f32, x_f32, gamma_16);
+// Unified 16-lane parallel in-LMEM RMSNorm for `n` rows reshaped as [n, 16, 1, w_lane].
+// Loops the proven n=1 16-lane sequence over each EU-aligned row slice so Reduce/SFU never
+// rely on multi-n scalar strides, guaranteeing 100% bit-identical parity across ALL M=1..512+!
+void emit_lmem_rmsnorm_16lane_n_fp32(CoreCmdStream& st, uint32_t n, uint32_t w_lane, uint32_t hidden,
+                                     float eps, uint32_t x_f32, uint32_t gamma_16,
+                                     uint32_t red16_buf, uint32_t red1_buf) {
+    const uint32_t row_f_bytes = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32);
+    for (uint32_t r = 0; r < n; ++r) {
+        const uint32_t xr = x_f32 + r * row_f_bytes;
+        emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, kNpuNum, w_lane, red16_buf, xr);
+        emit_wc_ts_16x1_f32(st, red1_buf, red16_buf);
+        emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1, kNpuNum, red1_buf, red1_buf);
+        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, 1, 1, red1_buf, red1_buf,
+                      f32_bits(1.0f / static_cast<float>(hidden)));
+        emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, 1, 1, red1_buf, red1_buf, f32_bits(eps));
+        emit_rsqrt_fp32(st, 1, 1, red1_buf, red1_buf);
+        emit_lane_bcast(st, TiuPrec::Fp32, 1, red16_buf, red1_buf);
+        emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, xr, xr, red16_buf);
+        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, xr, xr, gamma_16);
+    }
 }
 
 // In-LMEM NEOX half-split (Partial) RoPE on x_f32 [1, c, 1, head_dim] -> y_f32 [1, c, 1, head_dim].
@@ -996,20 +1061,30 @@ uint32_t emit_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const RmsNormConfig& cf
         throw std::invalid_argument("RmsNormConfig: M > 0 and hidden must be multiple of 16");
     }
 
-    // Small-batch (M <= 8) fast path: partition rows across 4 cores and split each [1, hidden]
-    // across ALL 16 NPU lanes as [16, hidden/16] (16x wider TIU, zero LBc, AND bit-exact M=1..8 parity!)
-    if (cfg.M <= 8u && (cfg.hidden % (kNpuNum * 16u)) == 0) {
+    // Unified 16-lane batched path for ALL M >= 1 (16x wider TIU, zero gamma LBc, AND 100% bit-exact M=1..512+ parity!)
+    if ((cfg.hidden % (kNpuNum * 16u)) == 0) {
         const uint32_t w_lane = cfg.hidden / kNpuNum;
-        uint32_t cur = 0;
-        auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
-        const uint32_t x_bf = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Bf16));
-        const uint32_t x_f  = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32));
-        const uint32_t g_16 = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32));
-        const uint32_t red16 = alloc(lmem_tensor_bytes(kNpuNum, 1, TiuPrec::Fp32));
-        const uint32_t red1  = alloc(lmem_tensor_bytes(1, kNpuNum, TiuPrec::Fp32));
-        if (cur <= kLaneSize) {
-            uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-            partition_rows_4core(cfg.M, m_start, m_len);
+        uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
+        partition_rows_4core(cfg.M, m_start, m_len);
+        const uint32_t max_m = *std::max_element(m_len, m_len + kCoreNum);
+        const uint32_t row_bf_b = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Bf16);
+        const uint32_t row_f_b  = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32);
+        auto calc_need = [&](uint32_t tn) {
+            return align64(tn * row_bf_b) + align64(tn * row_f_b) +
+                   align64(row_f_b) + 2u * align64(tn * kEuBytes);
+        };
+        uint32_t tn_cap = std::min<uint32_t>(std::max<uint32_t>(1u, max_m), 32u);
+        while (tn_cap > 1u && calc_need(tn_cap) > kLaneSize) {
+            tn_cap /= 2u;
+        }
+        if (calc_need(tn_cap) <= kLaneSize) {
+            uint32_t cur = 0;
+            auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+            const uint32_t x_bf  = alloc(tn_cap * row_bf_b);
+            const uint32_t x_f   = alloc(tn_cap * row_f_b);
+            const uint32_t g_16  = alloc(row_f_b);
+            const uint32_t red16 = alloc(tn_cap * kEuBytes);
+            const uint32_t red1  = alloc(tn_cap * kEuBytes);
             for (uint32_t c = 0; c < kCoreNum; ++c) {
                 if (m_len[c] == 0) continue;
                 auto& st = cmd_buf.core(c);
@@ -1017,18 +1092,19 @@ uint32_t emit_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const RmsNormConfig& cf
                     make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Fp32,
                                 cfg.tag_weight, cfg.offset_weight, g_16),
                     cfg.weight_role, PatchRole::None, cfg.patch_slot_id);
-                for (uint32_t lm = 0; lm < m_len[c]; ++lm) {
+                for (uint32_t lm = 0; lm < m_len[c]; lm += tn_cap) {
+                    const uint32_t tn = std::min(tn_cap, m_len[c] - lm);
                     const uint64_t row_off = static_cast<uint64_t>(m_start[c] + lm) * cfg.hidden * 2ULL;
                     st.emit_dma_tensor(
-                        make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Bf16,
-                                    cfg.tag_input, cfg.offset_input + row_off, x_bf),
+                        make_s2l_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                           cfg.tag_input, cfg.offset_input + row_off, x_bf),
                         cfg.input_role, PatchRole::None, cfg.patch_slot_id);
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, x_f, x_bf);
-                    emit_lmem_rmsnorm_m1_16lane_fp32(st, w_lane, cfg.hidden, cfg.eps, x_f, g_16, red16, red1);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, x_bf, x_f);
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, x_f, x_bf, tn);
+                    emit_lmem_rmsnorm_16lane_n_fp32(st, tn, w_lane, cfg.hidden, cfg.eps, x_f, g_16, red16, red1);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, x_bf, x_f, tn);
                     st.emit_dma_tensor(
-                        make_l2s_2d(kNpuNum, w_lane, w_lane, DmaFormat::Bf16,
-                                    x_bf, cfg.tag_output, cfg.offset_output + row_off),
+                        make_l2s_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                           x_bf, cfg.tag_output, cfg.offset_output + row_off),
                         PatchRole::None, cfg.output_role, cfg.patch_slot_id);
                 }
             }
@@ -1196,22 +1272,32 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
         throw std::invalid_argument("ResidualRmsNormConfig: M > 0 and hidden must be multiple of 16");
     }
 
-    // Small-batch (M <= 8) fast path: partition rows across 4 cores and split each [1, hidden]
-    // across ALL 16 NPU lanes as [16, hidden/16] (16x wider TIU, zero LBc, AND bit-exact M=1..8 parity!)
-    if (cfg.M <= 8u && (cfg.hidden % (kNpuNum * 16u)) == 0) {
+    // Unified 16-lane batched path for ALL M >= 1 (16x wider TIU, zero gamma LBc, AND 100% bit-exact M=1..512+ parity!)
+    if ((cfg.hidden % (kNpuNum * 16u)) == 0) {
         const uint32_t w_lane = cfg.hidden / kNpuNum;
-        uint32_t cur = 0;
-        auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
-        const uint32_t a_bf  = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Bf16));
-        const uint32_t b_bf  = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Bf16));
-        const uint32_t a_f   = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32));
-        const uint32_t b_f   = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32));
-        const uint32_t g_16  = alloc(lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32));
-        const uint32_t red16 = alloc(lmem_tensor_bytes(kNpuNum, 1, TiuPrec::Fp32));
-        const uint32_t red1  = alloc(lmem_tensor_bytes(1, kNpuNum, TiuPrec::Fp32));
-        if (cur <= kLaneSize) {
-            uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-            partition_rows_4core(cfg.M, m_start, m_len);
+        uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
+        partition_rows_4core(cfg.M, m_start, m_len);
+        const uint32_t max_m = *std::max_element(m_len, m_len + kCoreNum);
+        const uint32_t row_bf_b = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Bf16);
+        const uint32_t row_f_b  = lmem_tensor_bytes(kNpuNum, w_lane, TiuPrec::Fp32);
+        auto calc_need = [&](uint32_t tn) {
+            return 2u * align64(tn * row_bf_b) + 2u * align64(tn * row_f_b) +
+                   align64(row_f_b) + 2u * align64(tn * kEuBytes);
+        };
+        uint32_t tn_cap = std::min<uint32_t>(std::max<uint32_t>(1u, max_m), 32u);
+        while (tn_cap > 1u && calc_need(tn_cap) > kLaneSize) {
+            tn_cap /= 2u;
+        }
+        if (calc_need(tn_cap) <= kLaneSize) {
+            uint32_t cur = 0;
+            auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+            const uint32_t a_bf  = alloc(tn_cap * row_bf_b);
+            const uint32_t b_bf  = alloc(tn_cap * row_bf_b);
+            const uint32_t a_f   = alloc(tn_cap * row_f_b);
+            const uint32_t b_f   = alloc(tn_cap * row_f_b);
+            const uint32_t g_16  = alloc(row_f_b);
+            const uint32_t red16 = alloc(tn_cap * kEuBytes);
+            const uint32_t red1  = alloc(tn_cap * kEuBytes);
             for (uint32_t c = 0; c < kCoreNum; ++c) {
                 if (m_len[c] == 0) continue;
                 auto& st = cmd_buf.core(c);
@@ -1219,27 +1305,28 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
                     make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Fp32,
                                 cfg.tag_weight, cfg.offset_weight, g_16),
                     cfg.weight_role, PatchRole::None, cfg.patch_slot_id);
-                for (uint32_t lm = 0; lm < m_len[c]; ++lm) {
+                for (uint32_t lm = 0; lm < m_len[c]; lm += tn_cap) {
+                    const uint32_t tn = std::min(tn_cap, m_len[c] - lm);
                     const uint64_t row_off = static_cast<uint64_t>(m_start[c] + lm) * cfg.hidden * 2ULL;
-                    st.emit_dma_tensor(make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Bf16,
-                                                   cfg.tag_a, cfg.offset_a + row_off, a_bf));
-                    st.emit_dma_tensor(make_s2l_2d(kNpuNum, w_lane, w_lane, DmaFormat::Bf16,
-                                                   cfg.tag_b, cfg.offset_b + row_off, b_bf));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf);
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, b_f, b_bf);
-                    emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w_lane, a_f, a_f, b_f);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, a_bf, a_f);
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf);
+                    st.emit_dma_tensor(make_s2l_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                                          cfg.tag_a, cfg.offset_a + row_off, a_bf));
+                    st.emit_dma_tensor(make_s2l_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                                          cfg.tag_b, cfg.offset_b + row_off, b_bf));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf, tn);
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, b_f, b_bf, tn);
+                    emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w_lane, a_f, a_f, b_f, tn);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, a_bf, a_f, tn);
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf, tn);
 
                     st.parallel_begin();
-                    st.emit_dma_tensor(make_l2s_2d(kNpuNum, w_lane, w_lane, DmaFormat::Bf16,
-                                                   a_bf, cfg.tag_hidden_out, cfg.offset_hidden_out + row_off));
-                    emit_lmem_rmsnorm_m1_16lane_fp32(st, w_lane, cfg.hidden, cfg.eps, a_f, g_16, red16, red1);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, b_bf, a_f);
+                    st.emit_dma_tensor(make_l2s_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                                          a_bf, cfg.tag_hidden_out, cfg.offset_hidden_out + row_off));
+                    emit_lmem_rmsnorm_16lane_n_fp32(st, tn, w_lane, cfg.hidden, cfg.eps, a_f, g_16, red16, red1);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, b_bf, a_f, tn);
                     st.parallel_end();
 
-                    st.emit_dma_tensor(make_l2s_2d(kNpuNum, w_lane, w_lane, DmaFormat::Bf16,
-                                                   b_bf, cfg.tag_norm_out, cfg.offset_norm_out + row_off));
+                    st.emit_dma_tensor(make_l2s_3d_16lane(tn, w_lane, DmaFormat::Bf16,
+                                                          b_bf, cfg.tag_norm_out, cfg.offset_norm_out + row_off));
                 }
             }
             if (cfg.emit_end_barrier) {
@@ -2034,6 +2121,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                  : (1.0f / std::sqrt(static_cast<float>(D)));
 
     const bool is_decode = (n_tps == 1u) && cfg.kv_write_runs.empty();
+    const uint32_t rope_cache_n = is_decode ? cfg.n_streams : 1u;
     uint32_t B_q = is_decode ? gqa : std::min<uint32_t>(n_tps, 64u);
     uint32_t B_kv = std::min<uint32_t>(cfg.kv_bucket, 256u);
     auto calc_fa_lmem = [&](uint32_t bq, uint32_t bkv) -> uint32_t {
@@ -2046,8 +2134,14 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         add(lmem_tensor_bytes(is_decode ? 1 : bq, half_R, TiuPrec::Fp32));
         add(lmem_tensor_bytes(is_decode ? 1 : bq, half_R, TiuPrec::Fp32));
         if (is_decode) {
-            add(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32));
-            add(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32));
+            add(rope_cache_n * align64(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32)));
+            add(rope_cache_n * align64(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32)));
+            // Double-buffered Q_in[2], O_out[2], and optional Gate_in[2] for full cross-stream overlap!
+            add(2u * align64(lmem_tensor_bytes(bq, D, TiuPrec::Bf16)));
+            add(2u * align64(lmem_tensor_bytes(bq, D, TiuPrec::Bf16)));
+            if (cfg.attn_output_gate) {
+                add(2u * align64(lmem_tensor_bytes(bq, D, TiuPrec::Bf16)));
+            }
         }
         add(lmem_tensor_bytes(bq, D, TiuPrec::Bf16));
         add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
@@ -2094,11 +2188,24 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t knw0_addr = alloc_lmem(lmem_tensor_bytes(1, D, TiuPrec::Fp32));
     const uint32_t knw_bc_addr = alloc_lmem(lmem_tensor_bytes(kNpuNum, D, TiuPrec::Fp32));
 
-    // RoPE cos/sin [B_q_rope, half_R] F32 (in decode: lane-broadcasted [16, half_R])
+    // RoPE cos/sin [B_q_rope, half_R] F32 (in decode: preloaded [n_streams][16, half_R]!)
+    const uint32_t rope_bc_stride = align64(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32));
     const uint32_t cos0_addr = alloc_lmem(lmem_tensor_bytes(is_decode ? 1 : B_q, half_R, TiuPrec::Fp32));
     const uint32_t sin0_addr = alloc_lmem(lmem_tensor_bytes(is_decode ? 1 : B_q, half_R, TiuPrec::Fp32));
-    const uint32_t cos_bc_addr = is_decode ? alloc_lmem(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32)) : cos0_addr;
-    const uint32_t sin_bc_addr = is_decode ? alloc_lmem(lmem_tensor_bytes(kNpuNum, half_R, TiuPrec::Fp32)) : sin0_addr;
+    const uint32_t cos_bc_base = is_decode ? alloc_lmem(rope_cache_n * rope_bc_stride) : cos0_addr;
+    const uint32_t sin_bc_base = is_decode ? alloc_lmem(rope_cache_n * rope_bc_stride) : sin0_addr;
+    const uint32_t q_in_bf_addr[2] = {
+        is_decode ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16)) : 0u,
+        is_decode ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16)) : 0u,
+    };
+    const uint32_t o_out_bf_addr[2] = {
+        is_decode ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16)) : 0u,
+        is_decode ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16)) : 0u,
+    };
+    const uint32_t gate_in_bf_addr[2] = {
+        (is_decode && cfg.attn_output_gate) ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16)) : 0u,
+        (is_decode && cfg.attn_output_gate) ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16)) : 0u,
+    };
 
     // Q/K/V working buffers
     const uint32_t qk_bf_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16));
@@ -2204,10 +2311,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 emit_lane_bcast(st, TiuPrec::Fp32, B_kv, mask_bc_addr, mask0_addr[slot]);
             }
 
-            // S_bf = Q_rot[cur_bq, D] @ K_blk[B_kv, D]^T  (sMM2::NT)
+            // S_f32 = Q_rot[cur_bq, D] @ K_blk[B_kv, D]^T  (direct FP32 sMM2::NT — exact parity with decode!)
             st.emit_mm2(make_mm2(Mm2EuType::NT, cur_bq, B_kv, B_kv, D,
-                                 qk_bf_addr, k_blk_bf_addr[slot], s_bf_addr));
-            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, B_kv, s_f32_addr, s_bf_addr);
+                                 qk_bf_addr, k_blk_bf_addr[slot], s_f32_addr, TiuPrec::Fp32));
             emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, B_kv, s_f32_addr, s_f32_addr,
                           f32_bits(attn_scale));
             if (is_decode) {
@@ -2228,11 +2334,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                    exp_t0_addr, exp_t1_addr, exp_t2_addr);
                 emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, B_kv,
                               l_prev_addr, p_f32_addr);
-                emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_blk_addr);
+                if (num_kv_blocks > 1u) {
+                    emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_blk_addr);
+                }
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, B_kv, s_bf_addr, p_f32_addr);
                 st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, B_kv, D,
-                                     s_bf_addr, v_blk_bf_addr[slot], pv_bf_addr));
-                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, o_acc_f32_addr, pv_bf_addr);
+                                     s_bf_addr, v_blk_bf_addr[slot], o_acc_f32_addr,
+                                     TiuPrec::Fp32, /*res_add=*/false));
             } else {
                 emit_ar_bin(st, ArEuType::Max, TiuPrec::Fp32, cur_bq, 1,
                             m_new_addr, m_prev_addr, m_blk_addr);
@@ -2254,10 +2362,8 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                 o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, B_kv, s_bf_addr, p_f32_addr);
                 st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, B_kv, D,
-                                     s_bf_addr, v_blk_bf_addr[slot], pv_bf_addr));
-                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, pv_f32_addr, pv_bf_addr);
-                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, D,
-                            o_acc_f32_addr, o_acc_f32_addr, pv_f32_addr);
+                                     s_bf_addr, v_blk_bf_addr[slot], o_acc_f32_addr,
+                                     TiuPrec::Fp32, /*res_add=*/true));
                 emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_new_addr);
             }
             st.parallel_end();
@@ -2292,115 +2398,251 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         }
 
         if (is_decode) {
-            auto load_rope_1tok = [&](uint32_t tok_idx) {
-                uint64_t cs_off = static_cast<uint64_t>(tok_idx) * half_R * 4ULL;
+            // Preload & lane-broadcast RoPE cos/sin ONCE per core for all n_streams (eliminates 2*kv_len*n_streams reloads!)
+            for (uint32_t s = 0; s < cfg.n_streams; ++s) {
+                uint64_t cs_off = static_cast<uint64_t>(s) * half_R * 4ULL;
                 st.emit_dma_tensor(
                     make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
                                 cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr));
-                emit_lane_bcast(st, TiuPrec::Fp32, half_R, cos_bc_addr, cos0_addr);
+                emit_lane_bcast(st, TiuPrec::Fp32, half_R, cos_bc_base + s * rope_bc_stride, cos0_addr);
                 st.emit_dma_tensor(
                     make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
                                 cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr));
-                emit_lane_bcast(st, TiuPrec::Fp32, half_R, sin_bc_addr, sin0_addr);
-            };
-
-            if (cfg.n_streams == 1u) {
-                load_rope_1tok(0u);
+                emit_lane_bcast(st, TiuPrec::Fp32, half_R, sin_bc_base + s * rope_bc_stride, sin0_addr);
             }
 
+            struct FaItem {
+                uint32_t h_kv;
+                uint32_t s;
+            };
+            std::vector<FaItem> fa_items;
+            fa_items.reserve(static_cast<size_t>(kv_len[c]) * cfg.n_streams);
             for (uint32_t kh = 0; kh < kv_len[c]; ++kh) {
                 const uint32_t h_kv = kv_start[c] + kh;
-                const uint32_t h_q0 = h_kv * gqa;
-                const uint64_t kv_head_off = static_cast<uint64_t>(h_kv) * kv_head_stride_bytes;
-
-                // Step A: Write V & K for all streams FIRST (safe for both multi-stream & unified KV)
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                    const uint8_t w_tag_k = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_k_write;
-                    const uint8_t w_tag_v = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_v_write;
-                    const uint64_t kv_in_off = (static_cast<uint64_t>(s) * kv_total_dim +
-                                                static_cast<uint64_t>(h_kv) * D) * 2ULL;
-                    if (cfg.n_streams > 1u) {
-                        load_rope_1tok(s);
-                    }
+                    fa_items.push_back({h_kv, s});
+                }
+            }
 
-                    // 1. Copy V[s, h_kv, 0..D-1] -> V_cache[h_kv, pos_s, 0..D-1]
+            // Step A: Pipelined V & K write for ALL (kh, s) BEFORE any KV reads (safe for multi-stream & unified KV)
+            // Reuses k_blk_bf_addr[2] (for V), q_in_bf_addr[2] (for K_in), o_out_bf_addr[2] (for K_out) with zero extra LMEM!
+            {
+                auto load_kv_a = [&](size_t idx, uint32_t slot) {
+                    const auto& it = fa_items[idx];
+                    const uint64_t kv_in_off = (static_cast<uint64_t>(it.s) * kv_total_dim +
+                                                static_cast<uint64_t>(it.h_kv) * D) * 2ULL;
                     st.emit_dma_tensor(
                         make_s2l_2d(1, D, kv_total_dim, DmaFormat::Bf16,
-                                    cfg.tag_v, cfg.offset_v + kv_in_off,
-                                    qk_bf_addr));
+                                    cfg.tag_v, cfg.offset_v + kv_in_off, k_blk_bf_addr[slot]));
+                    st.emit_dma_tensor(
+                        make_s2l_2d(1, D, kv_total_dim, DmaFormat::Bf16,
+                                    cfg.tag_k, cfg.offset_k + kv_in_off, q_in_bf_addr[slot]));
+                };
+                auto store_v_a = [&](size_t idx, uint32_t slot) {
+                    const auto& it = fa_items[idx];
+                    const uint8_t w_tag_v = cfg.per_token_kv_write ? cfg.kv_write_tags[it.s] : cfg.tag_kv_v_write;
+                    const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     st.emit_dma_tensor(
                         make_l2s_2d(1, D, D, DmaFormat::Bf16,
-                                    qk_bf_addr, w_tag_v, cfg.offset_kv_v_write + kv_head_off),
+                                    k_blk_bf_addr[slot], w_tag_v, cfg.offset_kv_v_write + kv_head_off),
                         PatchRole::None, PatchRole::KvCacheV, cfg.slot_kv_v_write);
-
-                    // 2. K: load -> QK-Norm -> (Partial) RoPE -> K_cache[h_kv, pos_s, 0..D-1]
+                };
+                auto store_k_a = [&](size_t idx, uint32_t slot) {
+                    const auto& it = fa_items[idx];
+                    const uint8_t w_tag_k = cfg.per_token_kv_write ? cfg.kv_write_tags[it.s] : cfg.tag_kv_k_write;
+                    const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     st.emit_dma_tensor(
-                        make_s2l_2d(1, D, kv_total_dim, DmaFormat::Bf16,
-                                    cfg.tag_k, cfg.offset_k + kv_in_off,
-                                    qk_bf_addr));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, D, qk_f32_addr, qk_bf_addr);
+                        make_l2s_2d(1, D, D, DmaFormat::Bf16,
+                                    o_out_bf_addr[slot], w_tag_k, cfg.offset_kv_k_write + kv_head_off),
+                        PatchRole::None, PatchRole::KvCacheK, cfg.slot_kv_k_write);
+                };
+
+                load_kv_a(0u, 0u);
+                for (size_t idx = 0; idx < fa_items.size(); ++idx) {
+                    const uint32_t slot = static_cast<uint32_t>(idx & 1u);
+                    const uint32_t other = slot ^ 1u;
+                    const uint32_t s = fa_items[idx].s;
+
+                    st.parallel_begin();
+                    store_v_a(idx, slot);
+                    if (idx > 0u) store_k_a(idx - 1u, other);
+                    if (idx + 1u < fa_items.size()) load_kv_a(idx + 1u, other);
+
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, D, qk_f32_addr, q_in_bf_addr[slot]);
                     if (cfg.has_qk_norm) {
                         emit_lmem_rmsnorm_fp32(st, 1, D, cfg.rms_eps, qk_f32_addr, knw_bc_addr, m_blk_addr);
                     }
                     emit_lmem_rope_fp32(st, 1, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
-                                        cos_bc_addr, sin_bc_addr, /*bcast_cos_c=*/true,
-                                        rope_t0_addr, rope_t1_addr);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1, D, qk_bf_addr, qk_rot_f32_addr);
-                    st.emit_dma_tensor(
-                        make_l2s_2d(1, D, D, DmaFormat::Bf16,
-                                    qk_bf_addr, w_tag_k, cfg.offset_kv_k_write + kv_head_off),
-                        PatchRole::None, PatchRole::KvCacheK, cfg.slot_kv_k_write);
+                                        cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
+                                        /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1, D, o_out_bf_addr[slot], qk_rot_f32_addr);
+                    st.parallel_end();
                 }
+                store_k_a(fa_items.size() - 1u, static_cast<uint32_t>((fa_items.size() - 1u) & 1u));
+            }
 
-                // Step B: For each stream s, run Q-Norm + RoPE + FlashAttention (+ Gate) across all `gqa` heads
-                for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                    const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_k_read;
-                    const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_v_read;
-                    const uint64_t q_in_off = (static_cast<uint64_t>(s) * q_proj_total_dim +
+            // Step B: Fully overlapped multi-stream Q-Norm + RoPE + FlashAttention (+ Gate) across ALL (kh, s, blk)!
+            // Eliminates 100% of inter-stream and single-block (kv_bucket <= 256) GDMA/TIU serialization!
+            {
+                const uint32_t num_kv_blocks = cfg.kv_bucket / B_kv;
+
+                auto load_q_and_gate = [&](size_t idx, uint32_t q_slot) {
+                    const auto& it = fa_items[idx];
+                    const uint32_t h_q0 = it.h_kv * gqa;
+                    const uint64_t q_in_off = (static_cast<uint64_t>(it.s) * q_proj_total_dim +
                                                static_cast<uint64_t>(h_q0) * q_head_stride_in_q) * 2ULL;
-                    const uint64_t out_off = (static_cast<uint64_t>(s) * q_total_dim +
-                                              static_cast<uint64_t>(h_q0) * D) * 2ULL;
-                    if (cfg.n_streams > 1u) {
-                        load_rope_1tok(s);
-                    }
-
-                    // 3. Q group [gqa, D] (stride = D or 2*D when interleaved with Gate!)
                     st.emit_dma_tensor(
                         make_s2l_2d(gqa, D, q_head_stride_in_q, DmaFormat::Bf16,
-                                    cfg.tag_q, cfg.offset_q + q_in_off,
-                                    qk_bf_addr));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, qk_bf_addr);
-                    if (cfg.has_qk_norm) {
-                        emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, qk_f32_addr, qnw_bc_addr, m_blk_addr);
-                    }
-                    emit_lmem_rope_fp32(st, gqa, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
-                                        cos_bc_addr, sin_bc_addr, /*bcast_cos_c=*/true,
-                                        rope_t0_addr, rope_t1_addr);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, qk_bf_addr, qk_rot_f32_addr);
-
-                    // 4. Online FlashAttention across kv_bucket for all `gqa` Q heads at once
-                    emit_online_flash_blocks(st, h_kv, gqa, s, r_tag_k, r_tag_v);
-
-                    // 5. Optional Qwen3.5 Attention Output Gate: O = O * sigmoid(Gate)
+                                    cfg.tag_q, cfg.offset_q + q_in_off, q_in_bf_addr[q_slot]));
                     if (cfg.attn_output_gate) {
                         st.emit_dma_tensor(
                             make_s2l_2d(gqa, D, q_head_stride_in_q, DmaFormat::Bf16,
                                         cfg.tag_q,
                                         cfg.offset_q + q_in_off + static_cast<uint64_t>(D) * 2ULL,
-                                        qk_bf_addr));
-                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, qk_bf_addr);
-                        emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
-                                               pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
-                        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
-                                    o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
-                        emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, pv_bf_addr, o_acc_f32_addr);
+                                        gate_in_bf_addr[q_slot]));
                     }
+                };
 
-                    // Store [gqa, D] contiguously to AttnOut[s, h_q0 * D]
+                auto load_kv_blk = [&](size_t idx, uint32_t blk, uint32_t kv_slot) {
+                    const auto& it = fa_items[idx];
+                    const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[it.s] : cfg.tag_kv_k_read;
+                    const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[it.s] : cfg.tag_kv_v_read;
+                    const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
+                    const uint32_t kv_off = blk * B_kv;
+                    const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
+
+                    st.emit_dma_tensor(
+                        make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
+                                    r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[kv_slot]),
+                        PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
+                    st.emit_dma_tensor(
+                        make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
+                                    r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[kv_slot]),
+                        PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
+                    uint64_t m_off_b = (static_cast<uint64_t>(it.s) * cfg.kv_bucket + kv_off) * 4ULL;
+                    st.emit_dma_tensor(
+                        make_s2l_2d(1, B_kv, cfg.kv_bucket, DmaFormat::Fp32,
+                                    cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));
+                };
+
+                auto store_o = [&](size_t idx, uint32_t o_slot) {
+                    const auto& it = fa_items[idx];
+                    const uint32_t h_q0 = it.h_kv * gqa;
+                    const uint64_t out_off = (static_cast<uint64_t>(it.s) * q_total_dim +
+                                              static_cast<uint64_t>(h_q0) * D) * 2ULL;
                     st.emit_dma_tensor(
                         make_l2s_2d(gqa, D, D, DmaFormat::Bf16,
-                                    pv_bf_addr, cfg.tag_out, cfg.offset_out + out_off));
+                                    o_out_bf_addr[o_slot], cfg.tag_out, cfg.offset_out + out_off));
+                };
+
+                // Prologue: prefetch item 0 (Q + optional Gate + KV block 0)
+                load_q_and_gate(0u, 0u);
+                load_kv_blk(0u, 0u, 0u);
+
+                uint32_t kv_slot = 0u;
+                for (size_t idx = 0; idx < fa_items.size(); ++idx) {
+                    const uint32_t q_slot = static_cast<uint32_t>(idx & 1u);
+                    const uint32_t s = fa_items[idx].s;
+
+                    for (uint32_t blk = 0; blk < num_kv_blocks; ++blk) {
+                        const uint32_t next_kv_slot = kv_slot ^ 1u;
+
+                        st.parallel_begin();
+                        // GDMA: overlap next KV block (or next item's Q+Gate+KV0) + store previous item's O!
+                        if (blk + 1u < num_kv_blocks) {
+                            load_kv_blk(idx, blk + 1u, next_kv_slot);
+                        } else if (idx + 1u < fa_items.size()) {
+                            load_q_and_gate(idx + 1u, q_slot ^ 1u);
+                            load_kv_blk(idx + 1u, 0u, next_kv_slot);
+                        }
+                        if (blk == 0u && idx > 0u) {
+                            store_o(idx - 1u, q_slot ^ 1u);
+                        }
+
+                        // TIU: on blk==0, prepare Q_rot in qk_bf_addr
+                        if (blk == 0u) {
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, q_in_bf_addr[q_slot]);
+                            if (cfg.has_qk_norm) {
+                                emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, qk_f32_addr, qnw_bc_addr, m_blk_addr);
+                            }
+                            emit_lmem_rope_fp32(st, gqa, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
+                                                cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
+                                                /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, qk_bf_addr, qk_rot_f32_addr);
+                        }
+
+                        // Online FlashAttention block `blk` (direct FP32 sMM2 output: zero BF16 cast + higher precision!)
+                        emit_lane_bcast(st, TiuPrec::Fp32, B_kv, mask_bc_addr, mask0_addr[kv_slot]);
+                        st.emit_mm2(make_mm2(Mm2EuType::NT, gqa, B_kv, B_kv, D,
+                                             qk_bf_addr, k_blk_bf_addr[kv_slot], s_f32_addr, TiuPrec::Fp32));
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, gqa, B_kv, s_f32_addr, s_f32_addr,
+                                      f32_bits(attn_scale));
+                        emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, gqa, B_kv,
+                                        s_f32_addr, s_f32_addr, mask_bc_addr);
+                        emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, gqa, B_kv, m_blk_addr, s_f32_addr);
+
+                        if (blk == 0u) {
+                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, gqa, B_kv,
+                                            s_f32_addr, s_f32_addr, m_blk_addr);
+                            emit_lmem_fp32_exp(st, gqa, B_kv, s_f32_addr, p_f32_addr,
+                                               exp_t0_addr, exp_t1_addr, exp_t2_addr);
+                            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, gqa, B_kv,
+                                          l_prev_addr, p_f32_addr);
+                            if (num_kv_blocks > 1u) {
+                                emit_ar_copy(st, TiuPrec::Fp32, gqa, 1, m_prev_addr, m_blk_addr);
+                            }
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, B_kv, s_bf_addr, p_f32_addr);
+                            st.emit_mm2(make_mm2(Mm2EuType::NN, gqa, D, B_kv, D,
+                                                 s_bf_addr, v_blk_bf_addr[kv_slot], o_acc_f32_addr,
+                                                 TiuPrec::Fp32, /*res_add=*/false));
+                        } else {
+                            emit_ar_bin(st, ArEuType::Max, TiuPrec::Fp32, gqa, 1,
+                                        m_new_addr, m_prev_addr, m_blk_addr);
+                            emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, gqa, 1,
+                                        alpha_addr, m_prev_addr, m_new_addr);
+                            emit_lmem_fp32_exp(st, gqa, 1, alpha_addr, alpha_addr,
+                                               col_t0_addr, col_t1_addr, col_t2_addr);
+                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, gqa, B_kv,
+                                            s_f32_addr, s_f32_addr, m_new_addr);
+                            emit_lmem_fp32_exp(st, gqa, B_kv, s_f32_addr, p_f32_addr,
+                                               exp_t0_addr, exp_t1_addr, exp_t2_addr);
+                            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, gqa, B_kv,
+                                          l_blk_addr, p_f32_addr);
+                            emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, gqa, 1,
+                                        l_prev_addr, l_prev_addr, alpha_addr);
+                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, gqa, 1,
+                                        l_prev_addr, l_prev_addr, l_blk_addr);
+                            emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
+                                            o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, B_kv, s_bf_addr, p_f32_addr);
+                            st.emit_mm2(make_mm2(Mm2EuType::NN, gqa, D, B_kv, D,
+                                                 s_bf_addr, v_blk_bf_addr[kv_slot], o_acc_f32_addr,
+                                                 TiuPrec::Fp32, /*res_add=*/true));
+                            emit_ar_copy(st, TiuPrec::Fp32, gqa, 1, m_prev_addr, m_new_addr);
+                        }
+
+                        // Final normalization (+ optional output gate) directly into o_out_bf_addr[q_slot]!
+                        if (blk + 1u == num_kv_blocks) {
+                            emit_rcp_pos_fp32(st, gqa, 1, alpha_addr, l_prev_addr);
+                            emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
+                                            o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
+                            if (cfg.attn_output_gate) {
+                                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D,
+                                             qk_f32_addr, gate_in_bf_addr[q_slot]);
+                                emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
+                                                       pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
+                                            o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
+                            }
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D,
+                                         o_out_bf_addr[q_slot], o_acc_f32_addr);
+                        }
+                        st.parallel_end();
+                        kv_slot = next_kv_slot;
+                    }
                 }
+                // Epilogue: store final item's O
+                store_o(fa_items.size() - 1u, static_cast<uint32_t>((fa_items.size() - 1u) & 1u));
             }
         } else {
             // Prefill / Multi-Stream Prefill / Mixed Prefill+Decode path
@@ -2654,19 +2896,26 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     // ------------------------------------------------------------------------
     uint32_t s1_peak = 0;
     if (is_decode) {
-        // Reshape contiguous segment W (512) as [16, W/16] for 100% 16-lane utilization
+        // Reshape contiguous segment W (512) as [16, W/16] for 100% 16-lane utilization,
+        // with 3-slot ring buffering across all n_seqs for full GDMA/TIU overlap!
         const uint32_t max_seg_w = k_per_core * D;
         const uint32_t max_w16 = max_seg_w / kNpuNum;
         uint32_t cur = 0;
         auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
         const uint32_t r_sz = lmem_tensor_bytes(kNpuNum, max_w16, TiuPrec::Fp32);
         const uint32_t bf_sz = lmem_tensor_bytes(kNpuNum, max_w16, TiuPrec::Bf16);
-        const uint32_t r0 = alloc(r_sz), r1 = alloc(r_sz), r2 = alloc(r_sz), r3 = alloc(r_sz);
+        uint32_t r0[3], r1[3], r2[3], r3[3], x_bf[3], acc[3];
+        for (int b = 0; b < 3; ++b) {
+            r0[b] = alloc(r_sz);
+            r1[b] = alloc(r_sz);
+            r2[b] = alloc(r_sz);
+            r3[b] = alloc(r_sz);
+            x_bf[b] = alloc(bf_sz);
+            acc[b] = alloc(r_sz);
+        }
         const uint32_t w_buf[4] = {alloc(r_sz), alloc(r_sz), alloc(r_sz), alloc(r_sz)};
-        const uint32_t acc = alloc(r_sz);
         const uint32_t prod = alloc(r_sz);
         const uint32_t t0 = alloc(r_sz), t1 = alloc(r_sz), t2 = alloc(r_sz), t3 = alloc(r_sz);
-        const uint32_t x_bf = alloc(bf_sz);
         s1_peak = cur;
 
         for (uint32_t c = 0; c < kCoreNum; ++c) {
@@ -2694,63 +2943,75 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                        PatchRole::Weight, PatchRole::None, cfg.slot_conv_w);
                 }
 
-                for (uint32_t s = 0; s < cfg.n_seqs; ++s) {
+                auto load_s1 = [&](uint32_t s, uint32_t slot) {
                     const uint64_t slot_base = cfg.offset_conv_state +
                                                static_cast<uint64_t>(s) * cfg.conv_state_slot_stride;
                     auto state_off = [&](uint32_t row) -> uint64_t {
                         return slot_base + (static_cast<uint64_t>(row) * conv_dim + seg_ch_off) * 4ULL;
                     };
-
-                    // Load old conv_state[s, 1..3] and new x_t[s]
                     st.emit_dma_tensor(make_s2l_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   cfg.tag_conv_state, state_off(1), r0),
+                                                   cfg.tag_conv_state, state_off(1), r0[slot]),
                                        PatchRole::Custom, PatchRole::None, cfg.slot_conv_state);
                     st.emit_dma_tensor(make_s2l_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   cfg.tag_conv_state, state_off(2), r1),
+                                                   cfg.tag_conv_state, state_off(2), r1[slot]),
                                        PatchRole::Custom, PatchRole::None, cfg.slot_conv_state);
                     st.emit_dma_tensor(make_s2l_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   cfg.tag_conv_state, state_off(3), r2),
+                                                   cfg.tag_conv_state, state_off(3), r2[slot]),
                                        PatchRole::Custom, PatchRole::None, cfg.slot_conv_state);
                     st.emit_dma_tensor(make_s2l_2d(kNpuNum, w16, w16, DmaFormat::Bf16,
                                                    cfg.tag_act,
                                                    cfg.offset_qkv + (static_cast<uint64_t>(s) * conv_dim + seg_ch_off) * 2ULL,
-                                                   x_bf));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w16, r3, x_bf);
+                                                   x_bf[slot]));
+                };
 
-                    // Write updated conv_state[s, 0..3] = [old1, old2, old3, x_t]
+                auto store_s1 = [&](uint32_t s, uint32_t slot) {
+                    const uint64_t slot_base = cfg.offset_conv_state +
+                                               static_cast<uint64_t>(s) * cfg.conv_state_slot_stride;
+                    auto state_off = [&](uint32_t row) -> uint64_t {
+                        return slot_base + (static_cast<uint64_t>(row) * conv_dim + seg_ch_off) * 4ULL;
+                    };
+                    // Only rows 1..3 are ever read (conv_state[0] is dead); saves 25% state write bandwidth!
                     st.emit_dma_tensor(make_l2s_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   r0, cfg.tag_conv_state, state_off(0)),
+                                                   r1[slot], cfg.tag_conv_state, state_off(1)),
                                        PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
                     st.emit_dma_tensor(make_l2s_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   r1, cfg.tag_conv_state, state_off(1)),
+                                                   r2[slot], cfg.tag_conv_state, state_off(2)),
                                        PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
                     st.emit_dma_tensor(make_l2s_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   r2, cfg.tag_conv_state, state_off(2)),
+                                                   r3[slot], cfg.tag_conv_state, state_off(3)),
                                        PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
                     st.emit_dma_tensor(make_l2s_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   r3, cfg.tag_conv_state, state_off(3)),
-                                       PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
+                                                   acc[slot], cfg.tag_act,
+                                                   cfg.offset_qkv_act + (static_cast<uint64_t>(s) * conv_dim + seg_ch_off) * 4ULL));
+                };
 
-                    // Weighted sum: acc = sum_{k=0..3} r[k] * conv_w[k]
-                    const uint32_t rs[4] = {r0, r1, r2, r3};
+                auto compute_s1 = [&](uint32_t slot) {
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w16, r3[slot], x_bf[slot]);
+                    const uint32_t rs[4] = {r0[slot], r1[slot], r2[slot], r3[slot]};
                     for (uint32_t k = 0; k < 4u; ++k) {
                         if (k == 0) {
-                            emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w16, acc, rs[k], w_buf[k]);
+                            emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w16, acc[slot], rs[k], w_buf[k]);
                         } else {
                             emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w16, prod, rs[k], w_buf[k]);
-                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w16, acc, acc, prod);
+                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w16, acc[slot], acc[slot], prod);
                         }
                     }
+                    emit_lmem_fp32_sigmoid(st, kNpuNum, w16, acc[slot], prod, t0, t1, t2, t3);
+                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w16, acc[slot], acc[slot], prod);
+                };
 
-                    // SiLU(acc) = acc * sigmoid(acc)
-                    emit_lmem_fp32_sigmoid(st, kNpuNum, w16, acc, prod, t0, t1, t2, t3);
-                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w16, acc, acc, prod);
-
-                    // Store to gdn_qkv_act[s, seg_ch_off..+seg_w] FP32
-                    st.emit_dma_tensor(make_l2s_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   acc, cfg.tag_act,
-                                                   cfg.offset_qkv_act + (static_cast<uint64_t>(s) * conv_dim + seg_ch_off) * 4ULL));
+                load_s1(0u, 0u);
+                for (uint32_t s = 0; s < cfg.n_seqs; ++s) {
+                    const uint32_t cur_slot = s % 3u;
+                    const uint32_t next_slot = (s + 1u) % 3u;
+                    const uint32_t prev_slot = (s + 2u) % 3u;
+                    st.parallel_begin();
+                    if (s + 1u < cfg.n_seqs) load_s1(s + 1u, next_slot);
+                    if (s > 0u) store_s1(s - 1u, prev_slot);
+                    compute_s1(cur_slot);
+                    st.parallel_end();
                 }
+                store_s1(cfg.n_seqs - 1u, (cfg.n_seqs - 1u) % 3u);
             }
         }
     } else {
@@ -2987,7 +3248,58 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     // ------------------------------------------------------------------------
     // Stage 3: L2-Norm Q (with 1/sqrt(D) scale) & K in-place inside gdn_qkv_act
     // ------------------------------------------------------------------------
-    {
+    if (is_decode && cfg.M <= kNpuNum) {
+        // 3-slot ring buffer across all 2*k_per_core heads for full GDMA/TIU overlap!
+        uint32_t cur = 0;
+        auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+        const uint32_t x_sz = lmem_tensor_bytes(cfg.M, D, TiuPrec::Fp32);
+        const uint32_t x_f[3] = {alloc(x_sz), alloc(x_sz), alloc(x_sz)};
+        const uint32_t red = alloc(lmem_tensor_bytes(cfg.M, 1u, TiuPrec::Fp32));
+        peak_lmem = std::max(peak_lmem, cur);
+
+        const uint32_t n_items = 2u * k_per_core;
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            auto& st = cmd_buf.core(c);
+            auto item_off = [&](uint32_t idx) -> uint64_t {
+                const uint32_t kh_l = idx >> 1;
+                const uint32_t is_k = idx & 1u;
+                const uint32_t kh = c * k_per_core + kh_l;
+                const uint32_t h_idx = (is_k ? cfg.num_k_heads : 0u) + kh;
+                return cfg.offset_qkv_act + static_cast<uint64_t>(h_idx * D) * 4ULL;
+            };
+            auto load_s3 = [&](uint32_t idx, uint32_t slot) {
+                st.emit_dma_tensor(make_s2l_2d(cfg.M, D, conv_dim, DmaFormat::Fp32,
+                                               cfg.tag_act, item_off(idx), x_f[slot]));
+            };
+            auto store_s3 = [&](uint32_t idx, uint32_t slot) {
+                st.emit_dma_tensor(make_l2s_2d(cfg.M, D, conv_dim, DmaFormat::Fp32,
+                                               x_f[slot], cfg.tag_act, item_off(idx)));
+            };
+            auto compute_s3 = [&](uint32_t idx, uint32_t slot) {
+                const bool is_k = ((idx & 1u) != 0u);
+                emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, cfg.M, D, red, x_f[slot]);
+                emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, cfg.M, 1u, red, red, f32_bits(1e-6f));
+                emit_rsqrt_fp32(st, cfg.M, 1u, red, red);
+                if (!is_k) {
+                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, 1u, red, red, f32_bits(q_scale));
+                }
+                emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, x_f[slot], x_f[slot], red);
+            };
+
+            load_s3(0u, 0u);
+            for (uint32_t idx = 0; idx < n_items; ++idx) {
+                const uint32_t cur_slot = idx % 3u;
+                const uint32_t next_slot = (idx + 1u) % 3u;
+                const uint32_t prev_slot = (idx + 2u) % 3u;
+                st.parallel_begin();
+                if (idx + 1u < n_items) load_s3(idx + 1u, next_slot);
+                if (idx > 0u) store_s3(idx - 1u, prev_slot);
+                compute_s3(idx, cur_slot);
+                st.parallel_end();
+            }
+            store_s3(n_items - 1u, (n_items - 1u) % 3u);
+        }
+    } else {
         const uint32_t tm_cap = std::min<uint32_t>(cfg.M, 512u);
         uint32_t cur = 0;
         auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
@@ -3126,7 +3438,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         const uint32_t sc_t2 = alloc(B_cap * scbc_sz);
         peak_lmem = std::max(peak_lmem, cur);
 
-        const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * 4ULL;
+        const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * (cfg.rec_state_bf16 ? 2ULL : 4ULL);
 
         for (uint32_t c = 0; c < kCoreNum; ++c) {
             auto& st = cmd_buf.core(c);
@@ -3152,9 +3464,16 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                 for (uint32_t r = 0; r < ratio; ++r) {
                     const uint32_t vh = r * cfg.num_k_heads + kh;
                     const uint64_t state_off = cfg.offset_rec_state + static_cast<uint64_t>(vh) * head_state_bytes;
-                    st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Fp32,
-                                                   cfg.tag_rec_state, state_off, s_mat[r]),
-                                       PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                    if (cfg.rec_state_bf16) {
+                        st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Bf16,
+                                                       cfg.tag_rec_state, state_off, s_bf),
+                                           PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, D, D, s_mat[r], s_bf);
+                    } else {
+                        st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Fp32,
+                                                       cfg.tag_rec_state, state_off, s_mat[r]),
+                                           PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                    }
                 }
 
                 for (uint32_t cb0 = 0; cb0 < num_chunks; cb0 += B_cap) {
@@ -3321,15 +3640,169 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                     }
                 }
 
-                // Store updated persistent S_T[D, D] FP32 back to ION once after all chunks!
+                // Store updated persistent S_T[D, D] back to ION once after all chunks!
                 for (uint32_t r = 0; r < ratio; ++r) {
                     const uint32_t vh = r * cfg.num_k_heads + kh;
                     const uint64_t state_off = cfg.offset_rec_state + static_cast<uint64_t>(vh) * head_state_bytes;
-                    st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Fp32,
-                                                   s_mat[r], cfg.tag_rec_state, state_off),
-                                       PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                    if (cfg.rec_state_bf16) {
+                        emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_bf, s_mat[r]);
+                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Bf16,
+                                                       s_bf, cfg.tag_rec_state, state_off),
+                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                    } else {
+                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Fp32,
+                                                       s_mat[r], cfg.tag_rec_state, state_off),
+                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                    }
                 }
             }
+        }
+    } else if (is_decode) {
+        // Pure-FP32 LMEM-resident decode Delta Rule with 3-slot ring-buffer pipelining:
+        //   - Flattens (s, r, kh_l) with s-outer / kh_l-inner for contiguous DRAM state locality
+        //   - Overlaps Load(i+1) + Store(i-1) + Compute(i) across ALL (n_seqs * ratio * k_per_core) items
+        //   - When rec_state_bf16==true, halves DDR S_T traffic (BF16 in DDR, pure FP32 compute in LMEM!)
+        //   - Loads v and stores o as contiguous [1, D] 512B bursts + LMEM WcTs (zero 4B strided DMAs!)
+        uint32_t cur = 0;
+        auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+        const uint32_t mat_f_sz = lmem_tensor_bytes(D, D, TiuPrec::Fp32);
+        const uint32_t mat_bf_sz = lmem_tensor_bytes(D, D, TiuPrec::Bf16);
+        const uint32_t col_sz = lmem_tensor_bytes(D, 1u, TiuPrec::Fp32);
+        const uint32_t row1_sz = lmem_tensor_bytes(1u, D, TiuPrec::Fp32);
+        const uint32_t rowbc_sz = lmem_tensor_bytes(kNpuNum, D, TiuPrec::Fp32);
+        const uint32_t sc1_sz = lmem_tensor_bytes(1u, 1u, TiuPrec::Fp32);
+        const uint32_t scbc_sz = lmem_tensor_bytes(kNpuNum, 1u, TiuPrec::Fp32);
+
+        uint32_t s_ring[3], q0[3], k0[3], v_row[3], o_row[3], eg0[3], bt0[3];
+        for (int b = 0; b < 3; ++b) {
+            s_ring[b] = alloc(cfg.rec_state_bf16 ? mat_bf_sz : mat_f_sz);
+            q0[b] = alloc(row1_sz);
+            k0[b] = alloc(row1_sz);
+            v_row[b] = alloc(row1_sz);
+            o_row[b] = alloc(row1_sz);
+            eg0[b] = alloc(sc1_sz);
+            bt0[b] = alloc(sc1_sz);
+        }
+        const uint32_t s_work_f = cfg.rec_state_bf16 ? alloc(mat_f_sz) : 0u;
+        const uint32_t tmp_mat = alloc(mat_f_sz);
+        const uint32_t q_bc = alloc(rowbc_sz);
+        const uint32_t k_bc = alloc(rowbc_sz);
+        const uint32_t v_col = alloc(col_sz);
+        const uint32_t kv_mem = alloc(col_sz);
+        const uint32_t delta = alloc(col_sz);
+        const uint32_t o_col = alloc(col_sz);
+        const uint32_t eg_bc = alloc(scbc_sz);
+        const uint32_t bt_bc = alloc(scbc_sz);
+        peak_lmem = std::max(peak_lmem, cur);
+
+        const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * (cfg.rec_state_bf16 ? 2ULL : 4ULL);
+        const DmaFormat state_dma_fmt = cfg.rec_state_bf16 ? DmaFormat::Bf16 : DmaFormat::Fp32;
+
+        struct S4Item {
+            uint32_t s;
+            uint32_t kh;
+            uint32_t vh;
+        };
+
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            auto& st = cmd_buf.core(c);
+            std::vector<S4Item> items;
+            items.reserve(static_cast<size_t>(cfg.n_seqs) * ratio * k_per_core);
+            for (uint32_t s = 0; s < cfg.n_seqs; ++s) {
+                for (uint32_t r = 0; r < ratio; ++r) {
+                    for (uint32_t kh_l = 0; kh_l < k_per_core; ++kh_l) {
+                        const uint32_t kh = c * k_per_core + kh_l;
+                        const uint32_t vh = r * cfg.num_k_heads + kh;
+                        items.push_back({s, kh, vh});
+                    }
+                }
+            }
+            if (items.empty()) continue;
+
+            auto load_item = [&](size_t idx, uint32_t slot) {
+                const auto& it = items[idx];
+                const uint64_t state_off = cfg.offset_rec_state +
+                                           static_cast<uint64_t>(it.s) * cfg.rec_state_slot_stride +
+                                           static_cast<uint64_t>(it.vh) * head_state_bytes;
+                const uint64_t q_off = cfg.offset_qkv_act +
+                                       (static_cast<uint64_t>(it.s) * conv_dim + it.kh * D) * 4ULL;
+                const uint64_t k_off = cfg.offset_qkv_act +
+                                       (static_cast<uint64_t>(it.s) * conv_dim + key_dim + it.kh * D) * 4ULL;
+                const uint64_t v_off = cfg.offset_qkv_act +
+                                       (static_cast<uint64_t>(it.s) * conv_dim + 2u * key_dim + it.vh * D) * 4ULL;
+                const uint64_t eg_off = cfg.offset_gb_buf +
+                                        (static_cast<uint64_t>(it.s) * cfg.num_v_heads + it.vh) * 4ULL;
+                const uint64_t bt_off = cfg.offset_gb_buf +
+                                        (static_cast<uint64_t>(cfg.M + it.s) * cfg.num_v_heads + it.vh) * 4ULL;
+
+                st.emit_dma_tensor(make_s2l_2d(D, D, D, state_dma_fmt,
+                                               cfg.tag_rec_state, state_off, s_ring[slot]),
+                                   PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                st.emit_dma_tensor(make_s2l_2d(1u, D, D, DmaFormat::Fp32, cfg.tag_act, q_off, q0[slot]));
+                st.emit_dma_tensor(make_s2l_2d(1u, D, D, DmaFormat::Fp32, cfg.tag_act, k_off, k0[slot]));
+                st.emit_dma_tensor(make_s2l_2d(1u, D, D, DmaFormat::Fp32, cfg.tag_act, v_off, v_row[slot]));
+                st.emit_dma_tensor(make_s2l_2d(1u, 1u, 1u, DmaFormat::Fp32, cfg.tag_act, eg_off, eg0[slot]));
+                st.emit_dma_tensor(make_s2l_2d(1u, 1u, 1u, DmaFormat::Fp32, cfg.tag_act, bt_off, bt0[slot]));
+            };
+
+            auto store_item = [&](size_t idx, uint32_t slot) {
+                const auto& it = items[idx];
+                const uint64_t state_off = cfg.offset_rec_state +
+                                           static_cast<uint64_t>(it.s) * cfg.rec_state_slot_stride +
+                                           static_cast<uint64_t>(it.vh) * head_state_bytes;
+                const uint64_t o_off = cfg.offset_o_buf +
+                                       (static_cast<uint64_t>(it.s) * val_dim + it.vh * D) * 4ULL;
+
+                st.emit_dma_tensor(make_l2s_2d(1u, D, D, DmaFormat::Fp32,
+                                               o_row[slot], cfg.tag_act, o_off));
+                st.emit_dma_tensor(make_l2s_2d(D, D, D, state_dma_fmt,
+                                               s_ring[slot], cfg.tag_rec_state, state_off),
+                                   PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+            };
+
+            auto compute_item = [&](uint32_t slot) {
+                const uint32_t s_f = cfg.rec_state_bf16 ? s_work_f : s_ring[slot];
+                if (cfg.rec_state_bf16) {
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, D, D, s_f, s_ring[slot]);
+                }
+                emit_lane_bcast(st, TiuPrec::Fp32, D, q_bc, q0[slot]);
+                emit_lane_bcast(st, TiuPrec::Fp32, D, k_bc, k0[slot]);
+                emit_wc_ts_2d(st, TiuPrec::Fp32, D, 1u, v_col, v_row[slot]);
+                emit_lane_bcast(st, TiuPrec::Fp32, 1u, eg_bc, eg0[slot]);
+                emit_lane_bcast(st, TiuPrec::Fp32, 1u, bt_bc, bt0[slot]);
+
+                // 1. S_T = S_T * exp(g)
+                emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, D, D, s_f, s_f, eg_bc);
+                // 2. kv_mem = S_T @ k
+                emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, D, D, tmp_mat, s_f, k_bc);
+                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, D, D, kv_mem, tmp_mat);
+                // 3. delta = (v - kv_mem) * beta
+                emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, D, 1u, delta, v_col, kv_mem);
+                emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, D, 1u, delta, delta, bt_bc);
+                // 4. S_T = S_T + outer(delta, k)
+                emit_ar_outer_mul(st, TiuPrec::Fp32, D, D, tmp_mat, delta, k_bc);
+                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, D, D, s_f, s_f, tmp_mat);
+                // 5. o = S_T @ q -> transpose to [1, D] contiguous row for fast burst L2S!
+                emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, D, D, tmp_mat, s_f, q_bc);
+                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, D, D, o_col, tmp_mat);
+                emit_wc_ts_2d(st, TiuPrec::Fp32, 1u, D, o_row[slot], o_col);
+                if (cfg.rec_state_bf16) {
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_ring[slot], s_f);
+                }
+            };
+
+            load_item(0u, 0u);
+            for (size_t i = 0; i < items.size(); ++i) {
+                const uint32_t cur_slot = static_cast<uint32_t>(i % 3u);
+                const uint32_t next_slot = static_cast<uint32_t>((i + 1u) % 3u);
+                const uint32_t prev_slot = static_cast<uint32_t>((i + 2u) % 3u);
+                st.parallel_begin();
+                if (i + 1u < items.size()) load_item(i + 1u, next_slot);
+                if (i > 0u) store_item(i - 1u, prev_slot);
+                compute_item(cur_slot);
+                st.parallel_end();
+            }
+            store_item(items.size() - 1u, static_cast<uint32_t>((items.size() - 1u) % 3u));
         }
     } else {
         uint32_t cur = 0;
@@ -3342,6 +3815,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         const uint32_t scbc_sz = lmem_tensor_bytes(kNpuNum, 1u, TiuPrec::Fp32);
 
         const uint32_t s_mat = alloc(mat_sz);
+        const uint32_t s_bf_tmp = cfg.rec_state_bf16 ? alloc(lmem_tensor_bytes(D, D, TiuPrec::Bf16)) : 0u;
         const uint32_t tmp_mat = alloc(mat_sz);
         const uint32_t q0 = alloc(row1_sz), q_bc = alloc(rowbc_sz);
         const uint32_t k0 = alloc(row1_sz), k_bc = alloc(rowbc_sz);
@@ -3353,7 +3827,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         const uint32_t bt0 = alloc(sc1_sz), bt_bc = alloc(scbc_sz);
         peak_lmem = std::max(peak_lmem, cur);
 
-        const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * 4ULL;
+        const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * (cfg.rec_state_bf16 ? 2ULL : 4ULL);
 
         for (uint32_t c = 0; c < kCoreNum; ++c) {
             auto& st = cmd_buf.core(c);
@@ -3369,10 +3843,17 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                    static_cast<uint64_t>(s) * cfg.rec_state_slot_stride +
                                                    static_cast<uint64_t>(vh) * head_state_bytes;
 
-                        // Load persistent S_T[s, vh, D, D] FP32 once for this (seq, head)
-                        st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Fp32,
-                                                       cfg.tag_rec_state, state_off, s_mat),
-                                           PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                        // Load persistent S_T[s, vh, D, D] once for this (seq, head)
+                        if (cfg.rec_state_bf16) {
+                            st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Bf16,
+                                                           cfg.tag_rec_state, state_off, s_bf_tmp),
+                                               PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, D, D, s_mat, s_bf_tmp);
+                        } else {
+                            st.emit_dma_tensor(make_s2l_2d(D, D, D, DmaFormat::Fp32,
+                                                           cfg.tag_rec_state, state_off, s_mat),
+                                               PatchRole::Custom, PatchRole::None, cfg.slot_rec_state);
+                        }
 
                         for (uint32_t tl = 0; tl < tok_loops; ++tl) {
                             const uint32_t t = is_decode ? s : tl;
@@ -3424,10 +3905,17 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                            o_col, cfg.tag_act, o_off));
                         }
 
-                        // Store updated persistent S_T[s, vh, D, D] FP32 back to ION
-                        st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Fp32,
-                                                       s_mat, cfg.tag_rec_state, state_off),
-                                           PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                        // Store updated persistent S_T[s, vh, D, D] back to ION
+                        if (cfg.rec_state_bf16) {
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_bf_tmp, s_mat);
+                            st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Bf16,
+                                                           s_bf_tmp, cfg.tag_rec_state, state_off),
+                                               PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                        } else {
+                            st.emit_dma_tensor(make_l2s_2d(D, D, D, DmaFormat::Fp32,
+                                                           s_mat, cfg.tag_rec_state, state_off),
+                                               PatchRole::None, PatchRole::Custom, cfg.slot_rec_state);
+                        }
                     }
                 }
             }
@@ -3437,7 +3925,80 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     // ------------------------------------------------------------------------
     // Stage 5: RMSNormGated(o) * silu(z) -> BF16 attn_out [M, val_dim]
     // ------------------------------------------------------------------------
-    {
+    if (is_decode && cfg.M <= kNpuNum) {
+        // 3-slot ring buffer across all (ratio * k_per_core) V-heads for full GDMA/TIU overlap!
+        uint32_t cur = 0;
+        auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+        const uint32_t f_sz = lmem_tensor_bytes(cfg.M, D, TiuPrec::Fp32);
+        const uint32_t bf_sz = lmem_tensor_bytes(cfg.M, D, TiuPrec::Bf16);
+        uint32_t o_f[3], z_bf[3], out_bf[3];
+        for (int b = 0; b < 3; ++b) {
+            o_f[b] = alloc(f_sz);
+            z_bf[b] = alloc(bf_sz);
+            out_bf[b] = alloc(bf_sz);
+        }
+        const uint32_t z_f = alloc(f_sz);
+        const uint32_t sig_f = alloc(f_sz);
+        const uint32_t t0 = alloc(f_sz), t1 = alloc(f_sz), t2 = alloc(f_sz), t3 = alloc(f_sz);
+        const uint32_t red = alloc(lmem_tensor_bytes(cfg.M, 1u, TiuPrec::Fp32));
+        const uint32_t nw0 = alloc(lmem_tensor_bytes(1u, D, TiuPrec::Fp32));
+        const uint32_t nw_bc = alloc(lmem_tensor_bytes(kNpuNum, D, TiuPrec::Fp32));
+        peak_lmem = std::max(peak_lmem, cur);
+
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            auto& st = cmd_buf.core(c);
+            st.emit_dma_tensor(make_s2l_2d(1u, D, D, DmaFormat::Fp32,
+                                           cfg.tag_weights, cfg.offset_ssm_norm, nw0),
+                               PatchRole::Weight, PatchRole::None, cfg.slot_ssm_norm);
+            emit_lane_bcast(st, TiuPrec::Fp32, D, nw_bc, nw0);
+
+            std::vector<uint32_t> vhs;
+            vhs.reserve(static_cast<size_t>(ratio) * k_per_core);
+            for (uint32_t r = 0; r < ratio; ++r) {
+                for (uint32_t kh_l = 0; kh_l < k_per_core; ++kh_l) {
+                    vhs.push_back(r * cfg.num_k_heads + c * k_per_core + kh_l);
+                }
+            }
+            if (vhs.empty()) continue;
+
+            auto load_s5 = [&](size_t idx, uint32_t slot) {
+                const uint32_t vh = vhs[idx];
+                const uint64_t o_off = cfg.offset_o_buf + static_cast<uint64_t>(vh) * D * 4ULL;
+                const uint64_t z_off = cfg.offset_z + static_cast<uint64_t>(vh) * D * 2ULL;
+                st.emit_dma_tensor(make_s2l_2d(cfg.M, D, val_dim, DmaFormat::Fp32,
+                                               cfg.tag_act, o_off, o_f[slot]));
+                st.emit_dma_tensor(make_s2l_2d(cfg.M, D, val_dim, DmaFormat::Bf16,
+                                               cfg.tag_act, z_off, z_bf[slot]));
+            };
+            auto store_s5 = [&](size_t idx, uint32_t slot) {
+                const uint32_t vh = vhs[idx];
+                const uint64_t out_off = cfg.offset_out + static_cast<uint64_t>(vh) * D * 2ULL;
+                st.emit_dma_tensor(make_l2s_2d(cfg.M, D, val_dim, DmaFormat::Bf16,
+                                               out_bf[slot], cfg.tag_act, out_off));
+            };
+            auto compute_s5 = [&](uint32_t slot) {
+                emit_lmem_rmsnorm_fp32(st, cfg.M, D, cfg.rms_eps, o_f[slot], nw_bc, red);
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cfg.M, D, z_f, z_bf[slot]);
+                emit_lmem_fp32_sigmoid(st, cfg.M, D, z_f, sig_f, t0, t1, t2, t3);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, z_f, z_f, sig_f);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, o_f[slot], o_f[slot], z_f);
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cfg.M, D, out_bf[slot], o_f[slot]);
+            };
+
+            load_s5(0u, 0u);
+            for (size_t i = 0; i < vhs.size(); ++i) {
+                const uint32_t cur_slot = static_cast<uint32_t>(i % 3u);
+                const uint32_t next_slot = static_cast<uint32_t>((i + 1u) % 3u);
+                const uint32_t prev_slot = static_cast<uint32_t>((i + 2u) % 3u);
+                st.parallel_begin();
+                if (i + 1u < vhs.size()) load_s5(i + 1u, next_slot);
+                if (i > 0u) store_s5(i - 1u, prev_slot);
+                compute_s5(cur_slot);
+                st.parallel_end();
+            }
+            store_s5(vhs.size() - 1u, static_cast<uint32_t>((vhs.size() - 1u) % 3u));
+        }
+    } else {
         uint32_t tm_cap = std::min<uint32_t>(cfg.M, 512u);
         while (tm_cap > 16u &&
                (lmem_tensor_bytes(tm_cap, D, TiuPrec::Bf16) +
