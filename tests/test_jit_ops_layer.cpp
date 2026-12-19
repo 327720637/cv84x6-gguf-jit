@@ -246,6 +246,178 @@ TEST_CASE(test_parallel_repack_bit_exact_and_accuracy_helper) {
     ASSERT_EQ(acc.inf_count, 0u);
 }
 
+TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
+    // Verify Qwen3.5-4B hybrid 32-layer architecture:
+    //   24 GDN layers (16 k-heads, 32 v-heads, d=128, conv_k=4, Q5_K qkv/out, Q8_0 a/b, Q4_K z)
+    //   + 8 Gated FA layers (n_q=16, n_kv=4, head_dim=256, rotary_dim=64, attn_output_gate=true)
+    //   + output_norm + lm_head (vocab=248,320) -> 33 cmd_groups in ONE MULTI_FULLNET (<= 8192B)!
+    const uint32_t H = 2560, F = 9216, n_q = 16, n_kv = 4, D = 256, R = 64;
+    auto neuron = plan_neuron_layout(64, H, F, n_q, n_kv, D, /*attn_output_gate=*/true, 16, 32, 128);
+    ASSERT_TRUE(neuron.gdn_conv_buf > 0 && neuron.gdn_o_buf > 0);
+
+    // 1. Test standalone GDN core M=1 and M=64 LMEM budget & patch slots
+    for (uint32_t M : {1u, 64u}) {
+        MultiCoreCmdBuffer cmd;
+        GdnCoreConfig gdn;
+        gdn.M = M;
+        gdn.num_k_heads = 16;
+        gdn.num_v_heads = 32;
+        gdn.head_dim = 128;
+        gdn.conv_kernel = 4;
+        gdn.offset_qkv = neuron.gdn_qkv;
+        gdn.offset_z = neuron.gdn_z;
+        gdn.offset_alpha = neuron.gdn_alpha;
+        gdn.offset_beta = neuron.gdn_beta;
+        gdn.offset_conv_buf = neuron.gdn_conv_buf;
+        gdn.offset_qkv_act = neuron.gdn_qkv_act;
+        gdn.offset_gb_buf = neuron.gdn_gb_buf;
+        gdn.offset_o_buf = neuron.gdn_o_buf;
+        gdn.offset_out = neuron.attn_out;
+        gdn.slot_conv_w = kSlotGdnConvW;
+        gdn.slot_neg_a = kSlotGdnNegA;
+        gdn.slot_dt_bias = kSlotGdnDtBias;
+        gdn.slot_ssm_norm = kSlotGdnSsmNorm;
+        gdn.slot_conv_state = kSlotGdnConvState;
+        gdn.slot_rec_state = kSlotGdnRecState;
+
+        uint32_t peak = emit_gdn_core_4core(cmd, gdn);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
+        }
+    }
+
+    // 2. Test standalone Gated FA + Partial RoPE M=1 and M=64
+    for (uint32_t M : {1u, 64u}) {
+        MultiCoreCmdBuffer cmd;
+        auto rm = plan_rope_mask_layout(M, R, 128);
+        GqaAttentionConfig attn;
+        attn.M = M;
+        attn.kv_bucket = 128;
+        attn.max_seq = 4096;
+        attn.n_heads = n_q;
+        attn.n_kv_heads = n_kv;
+        attn.head_dim = D;
+        attn.rotary_dim = R;
+        attn.has_qk_norm = true;
+        attn.attn_output_gate = true;
+        attn.offset_q = neuron.q;
+        attn.offset_k = neuron.k;
+        attn.offset_v = neuron.v;
+        attn.offset_out = neuron.attn_out;
+        attn.offset_rope_cos = rm.cos_off;
+        attn.offset_rope_sin = rm.sin_off;
+        attn.offset_attn_mask = rm.mask_off;
+        uint32_t peak = emit_gqa_attention_4core(cmd, attn);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+    }
+
+    // 3. Build 2 templates (GDN + Gated FA) for M=1, patch all 32 layers + output head -> 33 groups!
+    auto rm1 = plan_rope_mask_layout(1, R, 64);
+    TransformerLayerConfig gdn_cfg;
+    gdn_cfg.M = 1; gdn_cfg.kv_bucket = 64; gdn_cfg.max_seq = 4096;
+    gdn_cfg.hidden_size = H; gdn_cfg.ffn_size = F;
+    gdn_cfg.n_heads = n_q; gdn_cfg.n_kv_heads = n_kv;
+    gdn_cfg.head_dim = D; gdn_cfg.rotary_dim = R;
+    gdn_cfg.is_gdn = true;
+    gdn_cfg.gdn_num_k_heads = 16; gdn_cfg.gdn_num_v_heads = 32;
+    gdn_cfg.gdn_head_dim = 128; gdn_cfg.gdn_conv_kernel = 4;
+    gdn_cfg.quant.is_gdn = true;
+    gdn_cfg.quant.qkv_bits = 8; gdn_cfg.quant.z_bits = 4;
+    gdn_cfg.quant.alpha_bits = 8; gdn_cfg.quant.beta_bits = 8;
+    gdn_cfg.quant.ssm_out_bits = 8; gdn_cfg.quant.down_bits = 8;
+    gdn_cfg.neuron = neuron; gdn_cfg.rope_mask = rm1;
+
+    TransformerLayerConfig fa_cfg = gdn_cfg;
+    fa_cfg.is_gdn = false;
+    fa_cfg.quant.is_gdn = false;
+    fa_cfg.has_qk_norm = true;
+    fa_cfg.attn_output_gate = true;
+    fa_cfg.quant.v_bits = 8;
+
+    auto tmpl_gdn = jit_transformer_layer_4core(gdn_cfg);
+    auto tmpl_fa = jit_transformer_layer_4core(fa_cfg);
+
+    std::vector<MultiCoreCmdBuffer> layers;
+    layers.reserve(32);
+    for (uint32_t l = 0; l < 32u; ++l) {
+        bool is_gdn = ((l + 1u) % 4u != 0u);
+        MultiCoreCmdBuffer cmd = is_gdn ? tmpl_gdn : tmpl_fa;
+        LayerWeightOffsets w;
+        uint64_t base = static_cast<uint64_t>(l + 1u) * 0x4000000ULL;
+        w.attn_norm_w = base;
+        w.qkv_w = base + 0x1000; w.qkv_q = base + 0x2000;
+        w.z_w = base + 0x3000; w.z_q = base + 0x4000;
+        w.alpha_w = base + 0x5000; w.alpha_q = base + 0x6000;
+        w.beta_w = base + 0x7000; w.beta_q = base + 0x8000;
+        w.conv_w = base + 0x9000; w.neg_a = base + 0xA000;
+        w.dt_bias = base + 0xB000; w.ssm_norm_w = base + 0xC000;
+        w.ssm_out_w = base + 0xD000; w.ssm_out_q = base + 0xE000;
+        w.q_w = base + 0x1000; w.q_q = base + 0x2000;
+        w.k_w = base + 0x3000; w.k_q = base + 0x4000;
+        w.v_w = base + 0x5000; w.v_q = base + 0x6000;
+        w.q_norm_w = base + 0x7000; w.k_norm_w = base + 0x8000;
+        w.o_w = base + 0x9000; w.o_q = base + 0xA000;
+        w.ffn_norm_w = base + 0xF000;
+        w.gate_w = base + 0x10000; w.gate_q = base + 0x11000;
+        w.up_w = base + 0x12000; w.up_q = base + 0x13000;
+        w.down_w = base + 0x14000; w.down_q = base + 0x15000;
+
+        size_t np = is_gdn
+            ? patch_gdn_layer_cmd_buffer(cmd, w, l * 0x20000ULL, l * 0x200000ULL)
+            : patch_layer_cmd_buffer(cmd, w, l * 0x800000ULL, l * 0x800000ULL);
+        ASSERT_TRUE(np > 50u);
+
+        // Verify rollback restores original template GDMA bytes bit-for-bit!
+        if (l == 0 || l == 3) {
+            MultiCoreCmdBuffer rb = cmd;
+            if (is_gdn) patch_gdn_layer_cmd_buffer(rb, LayerWeightOffsets{}, 0, 0);
+            else patch_layer_cmd_buffer(rb, LayerWeightOffsets{}, 0, 0);
+            const auto& orig = is_gdn ? tmpl_gdn : tmpl_fa;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(rb.core(c).gdma_bytes() == orig.core(c).gdma_bytes());
+            }
+        }
+        layers.push_back(std::move(cmd));
+    }
+
+    OutputHeadConfig hcfg;
+    hcfg.hidden_size = H;
+    hcfg.vocab_size = 248320;
+    hcfg.lm_head_bits = 8;
+    hcfg.tag_input = 13;
+    auto head_cmd = jit_output_head_4core(hcfg);
+
+    MultiFullnetRequest req;
+    for (uint8_t t : {uint8_t(4), uint8_t(5), uint8_t(6), uint8_t(7), uint8_t(8),
+                      uint8_t(9), uint8_t(10), uint8_t(11), uint8_t(13), uint8_t(14), uint8_t(15)}) {
+        req.inputs.push_back({0x100000000ULL + t * 0x1000000ULL, make_tagged_addr(t, 0), 4096});
+    }
+    req.outputs.push_back({0x200000000ULL, make_tagged_addr(12, 0), 248320 * 2});
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t l = 0; l < 32u; ++l) {
+            req.cmd_groups[c].push_back(CmdGroupDesc{
+                static_cast<int32_t>(layers[l].core(c).bdc_cmd_count()),
+                static_cast<int32_t>(layers[l].core(c).gdma_cmd_count()),
+                static_cast<uint32_t>(layers[l].core(c).bdc_bytes().size()),
+                static_cast<uint32_t>(layers[l].core(c).gdma_bytes().size()),
+            });
+        }
+        req.cmd_groups[c].push_back(CmdGroupDesc{
+            static_cast<int32_t>(head_cmd.core(c).bdc_cmd_count()),
+            static_cast<int32_t>(head_cmd.core(c).gdma_cmd_count()),
+            static_cast<uint32_t>(head_cmd.core(c).bdc_bytes().size()),
+            static_cast<uint32_t>(head_cmd.core(c).gdma_bytes().size()),
+        });
+    }
+    auto payload = build_multi_fullnet_payload(req);
+    ASSERT_TRUE(payload.size() > 3000u);
+    ASSERT_TRUE(payload.size() <= kMaxMultiFullnetPayloadBytes);
+}
+
 int main() {
     return test_fw::run_all("test_jit_ops_layer");
 }

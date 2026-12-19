@@ -41,9 +41,29 @@ struct ModelConfig {
     uint32_t n_heads = 0;
     uint32_t n_kv_heads = 0;
     uint32_t head_dim = 0;
+    uint32_t rotary_dim = 0;               // 0 = full head_dim; Qwen3.5 = 64 (Partial RoPE)
     uint32_t context_length = 0;
     float rope_theta = 10000.0f;
     float rms_eps = 1e-6f;
+
+    // Hybrid Gated DeltaNet (GDN / SSM) architecture metadata (Qwen3.5)
+    uint32_t full_attention_interval = 0;  // 0 = all full attention; Qwen3.5 = 4
+    uint32_t ssm_conv_kernel = 0;          // Qwen3.5 = 4
+    uint32_t ssm_state_size = 0;           // Qwen3.5 = 128 (head_k_dim = head_v_dim)
+    uint32_t ssm_group_count = 0;          // Qwen3.5 = 16 (linear_num_key_heads)
+    uint32_t ssm_time_step_rank = 0;       // Qwen3.5 = 32 (linear_num_value_heads)
+    uint32_t ssm_inner_size = 0;           // Qwen3.5 = 4096 (linear_value_dim)
+
+    bool is_qwen35() const {
+        return architecture == "qwen35" || ssm_inner_size > 0;
+    }
+    uint32_t effective_rotary_dim() const {
+        return (rotary_dim > 0 && rotary_dim <= head_dim) ? rotary_dim : head_dim;
+    }
+    bool is_gdn_layer(uint32_t layer_idx) const {
+        return ssm_inner_size > 0 && full_attention_interval > 0 &&
+               ((layer_idx + 1u) % full_attention_interval != 0u);
+    }
 };
 
 struct TokenizerMeta {
@@ -165,6 +185,9 @@ std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlT
 // Repack Q4_K [N, K] -> CV84X6 dq2 W4-g32 (zero secondary quantization, exact sc==0 guard)
 Dq2PackedWeight repack_q4k_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
+// Repack Q5_K [N, K] -> CV84X6 dq2 W8-g32 (zero secondary quantization: exact 5-bit [0..31] in u8)
+Dq2PackedWeight repack_q5k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
 // Repack Q6_K [N, K] -> CV84X6 dq2 W8-g32 (lossless-grade uint8 asymmetric g32)
 Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
@@ -176,6 +199,9 @@ Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
 
 // Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0)
 Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack FP32/FP16/BF16 [N, K] -> CV84X6 dq2 W8-g32 (high-precision uint8 asymmetric g32)
+Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32_t K);
 
 // Dispatch helper: repacks any supported 2D quantized GGUF tensor into Dq2PackedWeight
 Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info);

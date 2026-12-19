@@ -268,6 +268,100 @@ TEST_CASE(test_q4_0_q4_1_q8_0_repack_accuracy) {
     auto ref80 = dequantize_raw_to_f32(raw_q80.data(), N * K, GgmlType::Q8_0);
     auto sim80 = simulate_dq2_to_f32(repack_q8_0_to_dq2_w8_g32(raw_q80.data(), N, K));
     ASSERT_TRUE(cosine_sim(ref80, sim80) >= 0.9999);
+
+    // Q5_K (including sc==0 && m!=0 edge case on sub-block 0 of block 0)
+    const uint32_t K5 = 256;
+    const size_t n_q5k_blks = (N * K5) / 256;
+    std::vector<uint8_t> raw_q5k(n_q5k_blks * 176, 0);
+    for (size_t b = 0; b < n_q5k_blks; ++b) {
+        uint8_t* blk = raw_q5k.data() + b * 176;
+        uint16_t d = f32_to_f16(0.025f);
+        uint16_t dmin = f32_to_f16(0.015f);
+        std::memcpy(blk, &d, 2);
+        std::memcpy(blk + 2, &dmin, 2);
+        for (int i = 0; i < 12; ++i) blk[4 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+        if (b == 0) {
+            // Force sc[0]=0, m[0]=17
+            blk[4] = static_cast<uint8_t>(blk[4] & 0xC0u);
+            blk[8] = static_cast<uint8_t>((blk[8] & 0xC0u) | 17u);
+        }
+        for (int i = 0; i < 32 + 128; ++i) blk[16 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    auto ref5k = dequantize_raw_to_f32(raw_q5k.data(), N * K5, GgmlType::Q5_K);
+    auto packed5k = repack_q5k_to_dq2_w8_g32(raw_q5k.data(), N, K5);
+    ASSERT_EQ(packed5k.weight_bits, 8u);
+    ASSERT_EQ(packed5k.group_size, 32u);
+    auto sim5k = simulate_dq2_to_f32(packed5k);
+    ASSERT_TRUE(cosine_sim(ref5k, sim5k) >= 0.9999);
+    ASSERT_TRUE(rel_l2_err(ref5k, sim5k) <= 0.005);
+
+    // Float -> dq2 W8-g32
+    std::vector<float> fdata(N * K);
+    for (size_t i = 0; i < fdata.size(); ++i) {
+        fdata[i] = (static_cast<float>(rng() % 2000u) - 1000.0f) * 1e-3f;
+    }
+    auto sim_f = simulate_dq2_to_f32(repack_float_to_dq2_w8_g32(fdata.data(), N, K));
+    ASSERT_TRUE(cosine_sim(fdata, sim_f) >= 0.9998);
+}
+
+TEST_CASE(test_qwen35_real_gguf_if_present) {
+    const std::string path = "/tmp/cv84x6_gguf_q35/Qwen3.5-4B-Q4_K_M.gguf";
+    std::ifstream probe(path);
+    if (!probe.good()) {
+        std::printf("    (skipping real Qwen3.5-4B GGUF check: %s not present)\n", path.c_str());
+        return;
+    }
+    probe.close();
+
+    GgufFile gf;
+    std::string err;
+    ASSERT_TRUE(gf.open(path, &err));
+    const auto& mc = gf.model_config();
+    ASSERT_EQ(mc.architecture, "qwen35");
+    ASSERT_TRUE(mc.is_qwen35());
+    ASSERT_EQ(mc.n_layers, 32u);
+    ASSERT_EQ(mc.hidden_size, 2560u);
+    ASSERT_EQ(mc.ffn_size, 9216u);
+    ASSERT_EQ(mc.n_heads, 16u);
+    ASSERT_EQ(mc.n_kv_heads, 4u);
+    ASSERT_EQ(mc.head_dim, 256u);
+    ASSERT_EQ(mc.effective_rotary_dim(), 64u);
+    ASSERT_EQ(mc.full_attention_interval, 4u);
+    ASSERT_EQ(mc.ssm_conv_kernel, 4u);
+    ASSERT_EQ(mc.ssm_state_size, 128u);
+    ASSERT_EQ(mc.ssm_group_count, 16u);
+    ASSERT_EQ(mc.ssm_time_step_rank, 32u);
+    ASSERT_EQ(mc.ssm_inner_size, 4096u);
+    ASSERT_EQ(gf.tokenizer_meta().vocab_size, 248320u);
+
+    uint32_t gdn_cnt = 0, fa_cnt = 0;
+    for (uint32_t l = 0; l < 32u; ++l) {
+        if (mc.is_gdn_layer(l)) gdn_cnt++;
+        else fa_cnt++;
+    }
+    ASSERT_EQ(gdn_cnt, 24u);
+    ASSERT_EQ(fa_cnt, 8u);
+    ASSERT_TRUE(mc.is_gdn_layer(0));
+    ASSERT_TRUE(!mc.is_gdn_layer(3));
+
+    // Check Q5_K, Q4_K, Q6_K, Q8_0 repacking accuracy on real Qwen3.5-4B tensors
+    for (const char* tname : {"blk.0.attn_qkv.weight", "blk.0.attn_gate.weight",
+                              "blk.0.ssm_alpha.weight", "blk.0.ssm_out.weight",
+                              "blk.3.attn_q.weight", "blk.3.attn_v.weight",
+                              "blk.0.ffn_down.weight"}) {
+        const auto* info = gf.find_tensor(tname);
+        ASSERT_TRUE(info != nullptr);
+        auto ref = dequantize_tensor_to_f32(*info);
+        auto packed = repack_tensor_to_dq2(*info);
+        auto sim = simulate_dq2_to_f32(packed);
+        double cos = cosine_sim(ref, sim);
+        double rel = rel_l2_err(ref, sim);
+        std::printf("    [Qwen3.5 GGUF] %-26s (%s %ux%u) -> dq2 W%u-g%u: cos=%.6f relL2=%.5f\n",
+                    tname, ggml_type_name(info->type), packed.N, packed.K,
+                    packed.weight_bits, packed.group_size, cos, rel);
+        ASSERT_TRUE(cos >= 0.9999);
+        ASSERT_TRUE(rel <= 0.008);
+    }
 }
 
 TEST_CASE(test_real_qwen3_06b_gguf_if_present) {

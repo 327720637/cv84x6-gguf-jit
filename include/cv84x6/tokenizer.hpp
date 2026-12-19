@@ -44,10 +44,11 @@ public:
     std::string decode(const std::vector<uint32_t>& ids, bool skip_special = false) const;
     std::string decode_token(uint32_t id, bool skip_special = false) const;
 
-    // Format multi-turn conversation using Qwen3 chat template (<|im_start|> / <|im_end|>)
+    // Format multi-turn conversation using Qwen3/Qwen3.5 chat template (<|im_start|> / <|im_end|>)
     static std::string format_qwen3_chat(const std::vector<ChatMessage>& messages,
                                          bool add_generation_prompt = true,
-                                         bool enable_thinking = false);
+                                         bool enable_thinking = false,
+                                         bool prefill_think_tag = false);
 
 private:
     void init_byte_tables();

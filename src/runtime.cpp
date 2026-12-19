@@ -100,6 +100,15 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
     }
 }
 
+void IonBuffer::zero() {
+    if (!valid()) return;
+    bm_status_t st = bm_memset_device(
+        static_cast<bm_handle_t>(handle_), 0, as_bm_mem(mem_storage_));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_memset_device failed: status=" + std::to_string(st));
+    }
+}
+
 // ============================================================================
 // UploadedCmdBuffer
 // ============================================================================
