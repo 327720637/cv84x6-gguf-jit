@@ -229,6 +229,7 @@ GgufFile::GgufFile(GgufFile&& other) noexcept
       merges_array_offset_(other.merges_array_offset_),
       token_types_array_offset_(other.token_types_array_offset_),
       model_cfg_(std::move(other.model_cfg_)),
+      vision_cfg_(std::move(other.vision_cfg_)),
       tok_meta_(std::move(other.tok_meta_)),
       tensors_(std::move(other.tensors_)),
       tensor_index_(std::move(other.tensor_index_)) {
@@ -254,6 +255,7 @@ GgufFile& GgufFile::operator=(GgufFile&& other) noexcept {
         merges_array_offset_ = other.merges_array_offset_;
         token_types_array_offset_ = other.token_types_array_offset_;
         model_cfg_ = std::move(other.model_cfg_);
+        vision_cfg_ = std::move(other.vision_cfg_);
         tok_meta_ = std::move(other.tok_meta_);
         tensors_ = std::move(other.tensors_);
         tensor_index_ = std::move(other.tensor_index_);
@@ -287,6 +289,7 @@ void GgufFile::close() {
     merges_array_offset_ = 0;
     token_types_array_offset_ = 0;
     model_cfg_ = ModelConfig{};
+    vision_cfg_ = VisionConfig{};
     tok_meta_ = TokenizerMeta{};
 }
 
@@ -375,6 +378,68 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
             handled = r.read_string(model_cfg_.architecture);
         } else if (key == "general.name" && vtype == static_cast<uint32_t>(GgufValType::String)) {
             handled = r.read_string(model_cfg_.name);
+        } else if (key == "clip.has_vision_encoder" && vtype == static_cast<uint32_t>(GgufValType::Bool)) {
+            uint8_t b = 0;
+            if (r.read_pod(b)) { vision_cfg_.has_vision_encoder = (b != 0); handled = true; }
+        } else if (key == "clip.projector_type" && vtype == static_cast<uint32_t>(GgufValType::String)) {
+            handled = r.read_string(vision_cfg_.projector_type);
+        } else if (key == "clip.use_gelu" && vtype == static_cast<uint32_t>(GgufValType::Bool)) {
+            uint8_t b = 0;
+            if (r.read_pod(b)) { vision_cfg_.use_gelu = (b != 0); handled = true; }
+        } else if (key == "clip.vision.block_count") {
+            handled = r.read_u32_like(vtype, vision_cfg_.n_layers);
+        } else if (key == "clip.vision.embedding_length") {
+            handled = r.read_u32_like(vtype, vision_cfg_.hidden_size);
+        } else if (key == "clip.vision.feed_forward_length") {
+            handled = r.read_u32_like(vtype, vision_cfg_.ffn_size);
+        } else if (key == "clip.vision.attention.head_count") {
+            handled = r.read_u32_like(vtype, vision_cfg_.n_heads);
+        } else if (key == "clip.vision.patch_size") {
+            handled = r.read_u32_like(vtype, vision_cfg_.patch_size);
+        } else if (key == "clip.vision.spatial_merge_size") {
+            handled = r.read_u32_like(vtype, vision_cfg_.spatial_merge_size);
+        } else if (key == "clip.vision.projection_dim") {
+            handled = r.read_u32_like(vtype, vision_cfg_.projection_dim);
+        } else if (key == "clip.vision.image_size") {
+            handled = r.read_u32_like(vtype, vision_cfg_.image_size);
+        } else if (key == "clip.vision.attention.layer_norm_epsilon") {
+            handled = r.read_f32_like(vtype, vision_cfg_.ln_eps);
+        } else if ((key == "clip.vision.image_mean" || key == "clip.vision.image_std") &&
+                   vtype == static_cast<uint32_t>(GgufValType::Array)) {
+            uint32_t etype = 0;
+            uint64_t cnt = 0;
+            if (!r.read_pod(etype) || !r.read_pod(cnt)) {
+                if (err_msg) *err_msg = "Truncated vision mean/std array";
+                return false;
+            }
+            float* dst = (key == "clip.vision.image_mean") ? vision_cfg_.image_mean : vision_cfg_.image_std;
+            for (uint64_t k = 0; k < cnt; ++k) {
+                float fv = 0.5f;
+                if (!r.read_f32_like(etype, fv)) {
+                    if (!r.skip_value(etype)) return false;
+                } else if (k < 3) {
+                    dst[k] = fv;
+                }
+            }
+            handled = true;
+        } else if (ends_with(key, ".rope.dimension_sections") &&
+                   vtype == static_cast<uint32_t>(GgufValType::Array)) {
+            uint32_t etype = 0;
+            uint64_t cnt = 0;
+            if (!r.read_pod(etype) || !r.read_pod(cnt)) {
+                if (err_msg) *err_msg = "Truncated rope.dimension_sections array";
+                return false;
+            }
+            for (uint64_t k = 0; k < cnt; ++k) {
+                uint32_t sv = 0;
+                if (!r.read_u32_like(etype, sv)) {
+                    if (!r.skip_value(etype)) return false;
+                } else if (k < 3) {
+                    model_cfg_.mrope_section[k] = sv;
+                }
+            }
+            model_cfg_.mrope_interleaved = true;
+            handled = true;
         } else if (ends_with(key, ".block_count")) {
             handled = r.read_u32_like(vtype, model_cfg_.n_layers);
         } else if (ends_with(key, ".embedding_length")) {
@@ -487,6 +552,15 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
     if (model_cfg_.head_dim == 0 && model_cfg_.n_heads > 0 && model_cfg_.hidden_size > 0) {
         model_cfg_.head_dim = model_cfg_.hidden_size / model_cfg_.n_heads;
     }
+    if (vision_cfg_.head_dim == 0 && vision_cfg_.n_heads > 0 && vision_cfg_.hidden_size > 0) {
+        vision_cfg_.head_dim = vision_cfg_.hidden_size / vision_cfg_.n_heads;
+    }
+    if (model_cfg_.is_qwen35() && !model_cfg_.has_mrope()) {
+        model_cfg_.mrope_section[0] = 11;
+        model_cfg_.mrope_section[1] = 11;
+        model_cfg_.mrope_section[2] = 10;
+        model_cfg_.mrope_interleaved = true;
+    }
 
     tensors_.reserve(static_cast<size_t>(n_tensors));
     for (uint64_t i = 0; i < n_tensors; ++i) {
@@ -539,6 +613,9 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
             return false;
         }
         info.data = data_ + data_start_ + info.data_offset;
+    }
+    if (const auto* pe = find_tensor("v.position_embd.weight"); pe && !pe->shape.empty()) {
+        vision_cfg_.num_position_embeddings = static_cast<uint32_t>(pe->shape[0]);
     }
     return true;
 }

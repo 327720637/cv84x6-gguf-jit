@@ -41,6 +41,14 @@ void print_usage(const char* prog) {
         "  --no-q5k-unpack       Disable Q5_K compact 5-bit LMEM unpack (fallback to W8-g32)\n"
         "  --no-q6k-unpack       Disable Q6_K compact 6-bit LMEM unpack on layer weights (fallback to W8-g32)\n"
         "  --no-q6k-lmhead       Disable Q6_K compact 6-bit LMEM unpack on lm_head (fallback to W8-g32)\n"
+        "  --no-multi-proj       Disable generic shared-input multi-projection MatMul fusion\n"
+        "  --no-fused-swiglu     Disable generic in-LMEM fused gate+up+SwiGLU\n"
+        "  --no-fused-res-norm   Disable generic fused ResidualAdd+RMSNorm\n"
+        "  --no-k-outer          Disable generic K-outer resident-Y multi-K tiling\n"
+        "  --mmproj <path.gguf>  Load multimodal vision projector (e.g. mmproj-BF16.gguf)\n"
+        "  --image <path>        Input image for multimodal prompt (repeatable for multi-image)\n"
+        "  --dump-vit <img.png> <out.bin>  Encode image on 4-core NPU and dump FP32 embeddings [N, D]\n"
+        "  --poison-ion <MiB>    Pre-poison <MiB> of ION with 0x7FFF7FFF NaN pattern before loading\n"
         "  --temp <F>            Sampling temperature, 0 = greedy (default: 0.0)\n"
         "  --top-p <F>           Top-p nucleus threshold (default: 1.0)\n"
         "  --seed <N>            PRNG seed (default: 42)\n"
@@ -442,6 +450,10 @@ int main(int argc, char** argv) {
     std::string eval_pos_in, eval_pos_out;
     std::string eval_ppl_file;
     std::string batch_eval_in, batch_eval_out;
+    std::string mmproj_path;
+    std::vector<std::string> image_paths;
+    std::vector<std::pair<std::string, std::string>> dump_vit_jobs;
+    uint32_t poison_ion_mib = 0;
     bool max_seq_set = false;
     uint32_t max_tokens = 128;
     uint32_t verify_steps = 16;
@@ -482,6 +494,26 @@ int main(int argc, char** argv) {
             opts.enable_q6k_unpack = false;
         } else if (arg == "--no-q6k-lmhead") {
             opts.enable_q6k_lmhead_unpack = false;
+        } else if (arg == "--no-multi-proj") {
+            opts.enable_multi_proj = false;
+        } else if (arg == "--no-fused-swiglu") {
+            opts.enable_fused_swiglu = false;
+        } else if (arg == "--fused-res-norm") {
+            opts.enable_fused_res_norm = true;
+        } else if (arg == "--no-fused-res-norm") {
+            opts.enable_fused_res_norm = false;
+        } else if (arg == "--no-k-outer") {
+            opts.enable_k_outer_resident_y = false;
+        } else if (arg == "--mmproj") {
+            mmproj_path = need_val("--mmproj");
+        } else if (arg == "--image") {
+            image_paths.push_back(need_val("--image"));
+        } else if (arg == "--dump-vit") {
+            std::string ip = need_val("--dump-vit <img_path>");
+            std::string op = need_val("--dump-vit <out.bin>");
+            dump_vit_jobs.emplace_back(std::move(ip), std::move(op));
+        } else if (arg == "--poison-ion") {
+            poison_ion_mib = static_cast<uint32_t>(std::stoul(need_val("--poison-ion")));
         } else if (arg == "--temp") {
             sampling.temperature = std::stof(need_val("--temp"));
         } else if (arg == "--top-p") {
@@ -521,6 +553,27 @@ int main(int argc, char** argv) {
         }
     }
 
+    // Optional 0x7FFF7FFF NaN-poison stress test prior to loading model + mmproj
+    if (poison_ion_mib > 0) {
+        std::printf("=== ION NaN-Poison Pre-Test (%u MiB of 0x7FFF7FFF) ===\n", poison_ion_mib);
+        BareRuntime poison_rt(opts.dev_id, opts.fw_path);
+        const size_t chunk_bytes = 64ULL * 1024ULL * 1024ULL;
+        std::vector<uint32_t> pattern(chunk_bytes / 4u, 0x7FFF7FFFu);
+        std::vector<IonBuffer> slabs;
+        size_t total_bytes = static_cast<size_t>(poison_ion_mib) * 1024ULL * 1024ULL;
+        size_t remaining = total_bytes;
+        while (remaining > 0) {
+            size_t sz = std::min(chunk_bytes, remaining);
+            IonBuffer b = poison_rt.alloc_ion(sz);
+            b.upload(pattern.data(), sz, 0);
+            slabs.push_back(std::move(b));
+            remaining -= sz;
+        }
+        slabs.clear(); // Release poisoned slabs back to ION allocator!
+        std::printf("  Poisoned & released %u MiB ION with 0x7FFF7FFF.\n\n", poison_ion_mib);
+        std::fflush(stdout);
+    }
+
     GgufJitEngine engine;
     std::string err;
     if (!engine.load(gguf_path, opts, &err)) {
@@ -528,6 +581,65 @@ int main(int argc, char** argv) {
         return 1;
     }
     print_load_summary(engine);
+
+    if (!mmproj_path.empty()) {
+        if (!engine.load_mmproj(mmproj_path, &err)) {
+            std::fprintf(stderr, "Vision mmproj load failed: %s\n", err.c_str());
+            return 1;
+        }
+        const auto& vc = engine.vision_encoder()->vision_config();
+        const auto& vls = engine.vision_encoder()->load_stats();
+        std::printf("=== Vision Projector (mmproj) Loaded ===\n"
+                    "  layers=%u hidden=%u ffn=%u heads=%u head_dim=%u patch=%u merge=%u proj_dim=%u\n"
+                    "  load=%.2f ms (parse=%.2f ms, pack+upload=%.2f ms) | static_ION=%.2f MiB\n\n",
+                    vc.n_layers, vc.hidden_size, vc.ffn_size, vc.n_heads, vc.head_dim,
+                    vc.patch_size, vc.spatial_merge_size, vc.projection_dim,
+                    vls.total_ms, vls.parse_ms, vls.pack_upload_ms,
+                    vls.static_weights_ion_bytes / (1024.0 * 1024.0));
+        std::fflush(stdout);
+    }
+
+    if (!dump_vit_jobs.empty()) {
+        if (!engine.has_vision()) {
+            std::fprintf(stderr, "--dump-vit requires --mmproj <mmproj-BF16.gguf>\n");
+            return 1;
+        }
+        for (const auto& job : dump_vit_jobs) {
+            VisionEncodeResult vres;
+            if (!engine.vision_encoder()->encode_image_file(job.first, vres, 65536ULL, 16777216ULL, &err)) {
+                std::fprintf(stderr, "Vision encode failed for %s: %s\n", job.first.c_str(), err.c_str());
+                return 1;
+            }
+            // Convert BF16 embeddings to FP32 and count any NaN/Inf
+            std::vector<float> f32(vres.embeds_bf16.size());
+            uint32_t nan_cnt = 0, inf_cnt = 0;
+            for (size_t i = 0; i < vres.embeds_bf16.size(); ++i) {
+                float v = bf16_to_f32(vres.embeds_bf16[i]);
+                if (std::isnan(v)) nan_cnt++;
+                else if (std::isinf(v)) inf_cnt++;
+                f32[i] = v;
+            }
+            std::ofstream ofs(job.second, std::ios::binary);
+            if (!ofs) {
+                std::fprintf(stderr, "Failed to open dump output: %s\n", job.second.c_str());
+                return 1;
+            }
+            ofs.write(reinterpret_cast<const char*>(f32.data()),
+                      static_cast<std::streamsize>(f32.size() * sizeof(float)));
+            const auto& st = vres.stats;
+            std::printf("[ViT] %s (%ux%u -> grid %ux%u, patches=%u, vis_toks=%u, out_dim=%u) | "
+                        "total=%.2f ms (prep=%.2f jit=%.2f up=%.2f npu=%.2f dl=%.2f, hit=%d) | "
+                        "ViT_ION=%.2f MiB (total_ION=%.2f MiB) | nan=%u inf=%u -> %s\n",
+                        job.first.c_str(), st.orig_w, st.orig_h, st.grid_h, st.grid_w,
+                        st.num_patches, st.num_vis_tokens, vres.out_dim,
+                        st.total_ms, st.preprocess_ms, st.jit_ms, st.upload_ms, st.npu_ms, st.download_ms,
+                        st.plan_cache_hit ? 1 : 0,
+                        st.total_ion_bytes / (1024.0 * 1024.0),
+                        engine.current_ion_bytes() / (1024.0 * 1024.0),
+                        nan_cnt, inf_cnt, job.second.c_str());
+            std::fflush(stdout);
+        }
+    }
 
     if (!eval_pos_in.empty()) {
         int rc = run_eval_positions(engine, eval_pos_in, eval_pos_out);
@@ -557,36 +669,86 @@ int main(int argc, char** argv) {
         engine.reset_kv();
         const auto& tok = engine.tokenizer();
         const bool is_q35 = engine.model_config().is_qwen35();
+
+        // Pre-encode any --image inputs on 4-core NPU before Turn 0
+        std::vector<VisionEncodeResult> encoded_images;
+        double total_vit_ms = 0.0;
+        if (!image_paths.empty()) {
+            if (!engine.has_vision()) {
+                std::fprintf(stderr, "--image requires --mmproj <mmproj-BF16.gguf>\n");
+                return 1;
+            }
+            for (const auto& ip : image_paths) {
+                VisionEncodeResult vres;
+                if (!engine.vision_encoder()->encode_image_file(ip, vres, 65536ULL, 16777216ULL, &err)) {
+                    std::fprintf(stderr, "Vision encode failed for %s: %s\n", ip.c_str(), err.c_str());
+                    return 1;
+                }
+                const auto& st = vres.stats;
+                total_vit_ms += st.total_ms;
+                std::printf("[ViT Encoded] %s (%ux%u -> grid %ux%u, vis_toks=%u) | "
+                            "total=%.2f ms (prep=%.2f jit=%.2f npu=%.2f) | Peak_ION=%.2f MiB\n",
+                            ip.c_str(), st.orig_w, st.orig_h, st.grid_h, st.grid_w,
+                            st.num_vis_tokens, st.total_ms, st.preprocess_ms, st.jit_ms, st.npu_ms,
+                            engine.current_ion_bytes() / (1024.0 * 1024.0));
+                std::fflush(stdout);
+                encoded_images.push_back(std::move(vres));
+            }
+        }
+
         for (size_t t = 0; t < turns.size(); ++t) {
+            std::string user_text = turns[t];
+            const bool use_images_this_turn = (t == 0 && !encoded_images.empty());
+            if (use_images_this_turn) {
+                const std::string marker = "<|vision_start|><|image_pad|><|vision_end|>";
+                size_t replaced = 0;
+                size_t pos = 0;
+                while ((pos = user_text.find("<image>", pos)) != std::string::npos) {
+                    user_text.replace(pos, 7, marker);
+                    pos += marker.size();
+                    replaced++;
+                }
+                if (replaced == 0) {
+                    std::string prefix;
+                    for (size_t i = 0; i < encoded_images.size(); ++i) prefix += marker;
+                    user_text = prefix + user_text;
+                }
+            }
+
             std::string prompt_str;
             if (raw_mode) {
-                prompt_str = turns[t];
+                prompt_str = user_text;
             } else if (t == 0) {
                 std::vector<ChatMessage> msgs;
                 if (!system_prompt.empty()) msgs.push_back({"system", system_prompt});
-                msgs.push_back({"user", turns[t]});
+                msgs.push_back({"user", user_text});
                 prompt_str = BpeTokenizer::format_qwen3_chat(
                     msgs, true, enable_thinking, is_q35 && enable_thinking);
             } else {
-                // Multi-turn incremental suffix (continues directly on persisted ION KV/GDN cache!)
-                prompt_str = "<|im_end|>\n<|im_start|>user\n" + turns[t] +
+                // Multi-turn incremental suffix (continues directly on persisted ION KV/GDN cache + mrope_pos!)
+                prompt_str = "<|im_end|>\n<|im_start|>user\n" + user_text +
                              "<|im_end|>\n<|im_start|>assistant\n";
                 if (!enable_thinking) prompt_str += "<think>\n\n</think>\n\n";
                 else if (is_q35) prompt_str += "<think>\n";
             }
 
-            auto ids = tok.encode(prompt_str, /*parse_special=*/!raw_mode);
-            std::printf("=== Turn %zu (new_prompt_toks=%zu, kv_pos_before=%u) ===\n",
-                        t + 1, ids.size(), engine.kv_pos());
+            auto raw_ids = tok.encode(prompt_str, /*parse_special=*/!raw_mode);
+            auto ids = use_images_this_turn
+                           ? engine.expand_multimodal_tokens(raw_ids, encoded_images)
+                           : raw_ids;
+
+            std::printf("=== Turn %zu (new_prompt_toks=%zu, kv_pos_before=%u, mrope_pos_before=%d) ===\n",
+                        t + 1, ids.size(), engine.kv_pos(), engine.mrope_pos());
             std::printf("User: %s\nAssistant: ", turns[t].c_str());
             std::fflush(stdout);
 
-            auto res = engine.generate_tokens(
-                ids, max_tokens, sampling,
-                [](uint32_t, const std::string& piece) {
-                    std::fwrite(piece.data(), 1, piece.size(), stdout);
-                    std::fflush(stdout);
-                });
+            auto on_tok = [](uint32_t, const std::string& piece) {
+                std::fwrite(piece.data(), 1, piece.size(), stdout);
+                std::fflush(stdout);
+            };
+            auto res = use_images_this_turn
+                           ? engine.generate_multimodal(ids, encoded_images, max_tokens, sampling, on_tok)
+                           : engine.generate_tokens(ids, max_tokens, sampling, on_tok);
 
             double dec_toks = (res.generated_tokens.size() > 1)
                                   ? static_cast<double>(res.generated_tokens.size() - 1)
@@ -594,15 +756,19 @@ int main(int argc, char** argv) {
             double dec_tps = (res.decode_total_ms > 0.0 && dec_toks > 0.0)
                                  ? (dec_toks / (res.decode_total_ms / 1000.0))
                                  : 0.0;
-            std::printf("\n[Stats] generated=%zu toks | finish_reason=%s | TTFT=%.2f ms | "
+            double vit_ms = use_images_this_turn ? total_vit_ms : 0.0;
+            double e2e_ttft_ms = res.ttft_ms + vit_ms;
+            std::printf("\n[Stats] generated=%zu toks | finish_reason=%s | E2E_TTFT=%.2f ms (ViT=%.2f ms + prefill=%.2f ms) | "
                         "Decode=%.2f tok/s (npu=%.2f ms/tok, host=%.2f ms/tok, d2s+smp=%.2f ms/tok) | "
-                        "kv_pos_after=%u\n\n",
-                        res.generated_tokens.size(), res.finish_reason.c_str(), res.ttft_ms,
+                        "kv_pos_after=%u mrope_pos_after=%d | Peak_ION=%.2f MiB\n\n",
+                        res.generated_tokens.size(), res.finish_reason.c_str(), e2e_ttft_ms,
+                        vit_ms, res.ttft_ms,
                         dec_tps,
                         dec_toks > 0 ? res.decode_npu_ms / dec_toks : 0.0,
                         dec_toks > 0 ? res.decode_host_prep_ms / dec_toks : 0.0,
                         dec_toks > 0 ? res.decode_logits_sample_ms / dec_toks : 0.0,
-                        engine.kv_pos());
+                        engine.kv_pos(), engine.mrope_pos(),
+                        engine.current_ion_bytes() / (1024.0 * 1024.0));
         }
     }
 

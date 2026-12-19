@@ -164,6 +164,12 @@ struct TransformerLayerConfig {
     uint32_t gdn_head_dim = 128;
     uint32_t gdn_conv_kernel = 4;
 
+    // Generic cross-architecture optimization flags (all enabled by default; toggleable for A/B ablation)
+    bool use_multi_proj = true;          // Shared-input fused Q+K+V and GDN QKV+Z+alpha+beta
+    bool use_fused_swiglu = true;        // In-LMEM fused gate+up+SwiGLU (zero gate/up DDR traffic)
+    bool use_fused_res_norm = true;      // Fused ResidualAdd + RMSNorm
+    bool use_k_outer_resident_y = true;  // K-outer resident-Y multi-K tiling (down_proj 1x weight pass)
+
     LayerQuantSpec quant;
     NeuronLayout neuron;
     RopeMaskLayout rope_mask;
@@ -199,7 +205,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 uint32_t n_heads, uint32_t n_kv_heads, uint32_t head_dim,
                                 bool attn_output_gate = false,
                                 uint32_t gdn_num_k_heads = 0, uint32_t gdn_num_v_heads = 0,
-                                uint32_t gdn_head_dim = 0);
+                                uint32_t gdn_head_dim = 0,
+                                bool allocate_gate_up = true);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket);
 
@@ -222,11 +229,21 @@ size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
 // Generate finalized 4-core output_norm + lm_head command buffer (M=1)
 MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg);
 
-// Fill host buffer with NEOX RoPE cos/sin [M, head_dim/2] F32 and causal/decode mask [M, kv_bucket] F32
+// Fill host buffer with NEOX RoPE cos/sin [M, rotary_dim/2] F32 and causal/decode mask [M, kv_bucket] F32
 void fill_rope_and_mask_buffer(std::vector<uint8_t>& out_buf,
                                const RopeMaskLayout& layout,
                                uint32_t start_pos, uint32_t M,
                                uint32_t head_dim, uint32_t kv_bucket,
                                float rope_theta);
+
+// Fill host buffer with 3D Interleaved M-RoPE cos/sin [M, rotary_dim/2] F32 and causal mask [M, kv_bucket] F32.
+// pos3 has layout [3, M] (row 0 = T, row 1 = H, row 2 = W); kv_start_pos is physical KV index for causal mask.
+void fill_mrope_and_mask_buffer(std::vector<uint8_t>& out_buf,
+                                const RopeMaskLayout& layout,
+                                const int32_t* pos3, uint32_t kv_start_pos, uint32_t M,
+                                uint32_t rotary_dim, uint32_t kv_bucket,
+                                float rope_theta,
+                                const uint32_t mrope_section[3],
+                                bool mrope_interleaved = true);
 
 } // namespace cv84x6

@@ -18,6 +18,7 @@ add_library(cv84x6_core STATIC
     src/jit_matmul.cpp
     src/jit_ops.cpp
     src/jit_layer.cpp
+    src/vision.cpp
     src/cpu_ref.cpp
     src/tokenizer.cpp
 )
@@ -38,6 +39,7 @@ endif()
 if(CV84X6_ENABLE_BMLIB)
     add_library(cv84x6_runtime STATIC
         src/runtime.cpp
+        src/vision_encoder.cpp
         src/engine.cpp
     )
     target_include_directories(cv84x6_runtime PUBLIC
@@ -113,4 +115,9 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_tokenizer PRIVATE cv84x6_core)
     target_compile_options(test_tokenizer PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_tokenizer COMMAND test_tokenizer)
+
+    add_executable(test_vision_and_opt tests/test_vision_and_opt.cpp)
+    target_link_libraries(test_vision_and_opt PRIVATE cv84x6_core)
+    target_compile_options(test_vision_and_opt PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_vision_and_opt COMMAND test_vision_and_opt)
 endif()

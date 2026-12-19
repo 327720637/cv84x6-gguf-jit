@@ -4,6 +4,7 @@
 #include "cv84x6/types.hpp"
 
 #include <cstdint>
+#include <vector>
 
 namespace cv84x6 {
 
@@ -34,6 +35,9 @@ struct Dq2MatMulConfig {
     uint32_t force_tk = 0;
     uint32_t force_tn = 0;
 
+    // Enable generic K-outer resident-Y multi-K tiling when it increases Tm (reduces weight passes & X reloads)
+    bool allow_k_outer_resident_y = true;
+
     // Barrier message IDs (default 0x18 start, 0x18 end — matches hardware convention)
     bool emit_barriers = true;
     uint16_t start_msg_id = 0x18;
@@ -45,19 +49,131 @@ struct Dq2MatMulTilingInfo {
     uint32_t tk = 0;
     uint32_t tn = 0;
     bool use_decode_transpose_path = false; // M == 1: W_dq @ X^T + wc_ts
+    bool use_k_outer_resident_y = false;    // K-outer, N-inner with Y[tm, n_len] resident in LMEM
     bool preload_all_scale_zp = false;
     uint32_t peak_lmem_bytes_per_lane = 0;
     uint32_t core_n_start[kCoreNum] = {0, 0, 0, 0};
     uint32_t core_n_len[kCoreNum] = {0, 0, 0, 0};
 };
 
+// Generic Multi-Projection Shared-Input Quantized MatMul (e.g. Q+K+V, GDN QKV+Z+alpha+beta)
+// Loads shared X[tm, K] ONCE into LMEM and streams all projections continuously with zero inter-proj drain bubbles.
+struct Dq2MultiProjSpec {
+    uint32_t N = 1024;
+    uint32_t group_size = 32;
+    uint32_t weight_bits = 4;
+    bool weight_signed = false;
+
+    uint8_t tag_output = 4;
+    uint8_t tag_scale_zp = 9;
+    uint8_t tag_weight = 9;
+
+    uint64_t offset_output = 0;
+    uint64_t offset_scale_zp = 0;
+    uint64_t offset_weight = 0;
+    uint32_t patch_slot_id = 0;
+};
+
+struct Dq2MultiMatMulConfig {
+    uint32_t M = 1;
+    uint32_t K = 1024;
+    uint8_t tag_input = 4;
+    uint64_t offset_input = 0;
+    std::vector<Dq2MultiProjSpec> projs;
+    bool allow_k_outer_resident_y = true;
+    bool emit_barriers = false;
+    uint16_t start_msg_id = 0x18;
+    uint16_t end_msg_id = 0x18;
+};
+
+// Generic Fused Dual-Projection + SwiGLU: out = silu(X @ W_gate^T) * (X @ W_up^T)
+// Computed directly in LMEM per (tm, tn) tile — zero gate/up DDR traffic, zero SwiGLU barrier,
+// bit-exact with unfused gate(BF16) + up(BF16) + FP32 SwiGLU -> BF16.
+// Reusable across Qwen3.5, Qwen3, Llama 3, Qwen2.5, Mistral, DeepSeek, and MoE FFN experts.
+struct Dq2FusedSwiGluConfig {
+    uint32_t M = 1;
+    uint32_t K = 1024;
+    uint32_t N = 3072; // ffn_size (multiple of 64)
+    uint32_t group_size = 32;
+    uint32_t gate_bits = 4;
+    uint32_t up_bits = 4;
+    bool weight_signed = false;
+
+    uint8_t tag_input = 4;
+    uint8_t tag_output = 4;
+    uint8_t tag_weight = 9;
+    uint8_t tag_scale_zp = 9;
+
+    uint64_t offset_input = 0;
+    uint64_t offset_output = 0;
+    uint64_t offset_gate_w = 0;
+    uint64_t offset_gate_q = 0;
+    uint64_t offset_up_w = 0;
+    uint64_t offset_up_q = 0;
+
+    uint32_t slot_gate = 0;
+    uint32_t slot_up = 0;
+
+    bool emit_barriers = false;
+    uint16_t start_msg_id = 0x18;
+    uint16_t end_msg_id = 0x18;
+};
+
+// Generic 4-Core BF16 Dense MatMul with optional F32 Bias, GELU(tanh)/GELU(erf), and Residual Add.
+// Reusable across ViT (patch_embed, qkv, attn_out, fc1+GELU, fc2, merger), CLIP, Whisper, and BF16 LLMs.
+enum class MatMulPostAct : uint8_t {
+    None = 0,
+    GeluTanh = 1, // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
+    GeluErf = 2,  // 0.5 * x * (1 + erf(x / sqrt(2)))
+};
+
+struct Bf16MatMulConfig {
+    uint32_t M = 1;
+    uint32_t K = 1024; // Multiple of 16
+    uint32_t N = 1024; // Multiple of 16
+
+    uint8_t tag_input = 4;
+    uint8_t tag_output = 4;
+    uint8_t tag_weight = 9;    // Row-major [N, K] BF16
+    uint8_t tag_bias = 9;      // [N] F32 (if has_bias)
+    uint8_t tag_residual = 4;  // [M, N] BF16 (if fuse_residual)
+
+    uint64_t offset_input = 0;
+    uint64_t offset_output = 0;
+    uint64_t offset_weight = 0;
+    uint64_t offset_bias = 0;
+    uint64_t offset_residual = 0;
+
+    bool has_bias = false;
+    MatMulPostAct post_act = MatMulPostAct::None;
+    bool fuse_residual = false; // If true: out = act(X @ W^T + bias) + residual (in FP32 -> BF16)
+
+    uint32_t patch_slot_id = 0;
+    uint32_t bias_slot_id = 0;
+
+    bool emit_barriers = false;
+    uint16_t start_msg_id = 0x18;
+    uint16_t end_msg_id = 0x18;
+};
+
 // Compute optimal 4-core LMEM double-buffered tiling for any (M, K, N)
 Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg);
 
-// Emit a complete 4-core dq2 W4/W8 BF16 MatMul into an existing MultiCoreCmdBuffer
-// (does NOT call finalize(), so Phase 2 can chain multiple ops into a single cmd_group!)
+// Emit a complete 4-core dq2 W4/W5/W6/W8 BF16 MatMul into an existing MultiCoreCmdBuffer
 Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const Dq2MatMulConfig& cfg);
+
+// Emit a fused multi-projection shared-input 4-core quantized MatMul (returns peak LMEM bytes/lane)
+uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
+                                     const Dq2MultiMatMulConfig& cfg);
+
+// Emit a fused 4-core Dual-Proj (gate + up) + SwiGLU directly in LMEM (returns peak LMEM bytes/lane)
+uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
+                                     const Dq2FusedSwiGluConfig& cfg);
+
+// Emit a generic 4-core BF16 Dense MatMul with optional Bias, GELU(tanh/erf), and Residual Add
+uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
+                                const Bf16MatMulConfig& cfg);
 
 // Convenience helper: generate and finalize a standalone 4-core MultiCoreCmdBuffer
 MultiCoreCmdBuffer jit_dq2_matmul_4core(const Dq2MatMulConfig& cfg,

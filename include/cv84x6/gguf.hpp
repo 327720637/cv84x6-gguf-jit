@@ -54,8 +54,15 @@ struct ModelConfig {
     uint32_t ssm_time_step_rank = 0;       // Qwen3.5 = 32 (linear_num_value_heads)
     uint32_t ssm_inner_size = 0;           // Qwen3.5 = 4096 (linear_value_dim)
 
+    // 3D M-RoPE section metadata (from *.rope.dimension_sections, e.g. [11, 11, 10])
+    uint32_t mrope_section[3] = {0, 0, 0};
+    bool mrope_interleaved = false;
+
     bool is_qwen35() const {
         return architecture == "qwen35" || ssm_inner_size > 0;
+    }
+    bool has_mrope() const {
+        return (mrope_section[0] + mrope_section[1] + mrope_section[2]) > 0;
     }
     uint32_t effective_rotary_dim() const {
         return (rotary_dim > 0 && rotary_dim <= head_dim) ? rotary_dim : head_dim;
@@ -64,6 +71,26 @@ struct ModelConfig {
         return ssm_inner_size > 0 && full_attention_interval > 0 &&
                ((layer_idx + 1u) % full_attention_interval != 0u);
     }
+};
+
+struct VisionConfig {
+    bool has_vision_encoder = false;
+    std::string projector_type;
+    uint32_t n_layers = 0;
+    uint32_t hidden_size = 0;
+    uint32_t ffn_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t patch_size = 16;
+    uint32_t temporal_patch_size = 2;
+    uint32_t spatial_merge_size = 2;
+    uint32_t projection_dim = 0;
+    uint32_t image_size = 0;
+    uint32_t num_position_embeddings = 0; // Derived from v.position_embd.weight shape[0]
+    float ln_eps = 1e-6f;
+    float image_mean[3] = {0.5f, 0.5f, 0.5f};
+    float image_std[3] = {0.5f, 0.5f, 0.5f};
+    bool use_gelu = true;
 };
 
 struct TokenizerMeta {
@@ -153,6 +180,7 @@ public:
     size_t file_size() const { return size_; }
 
     const ModelConfig& model_config() const { return model_cfg_; }
+    const VisionConfig& vision_config() const { return vision_cfg_; }
     const TokenizerMeta& tokenizer_meta() const { return tok_meta_; }
 
     const GgufTensorInfo* find_tensor(const std::string& name) const;
@@ -184,6 +212,7 @@ private:
     size_t token_types_array_offset_ = 0;
 
     ModelConfig model_cfg_;
+    VisionConfig vision_cfg_;
     TokenizerMeta tok_meta_;
     std::vector<GgufTensorInfo> tensors_;
     std::unordered_map<std::string, size_t> tensor_index_;
