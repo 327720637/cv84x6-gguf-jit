@@ -497,6 +497,95 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     ggml_backend_buffer_free(cbuf);
     ggml_backend_buffer_free(wbuf);
     ggml_free(ctx);
+
+    // Also verify 3D expert tensor repacking & MUL_MAT_ID / MoE ops support!
+    {
+        std::vector<uint8_t> ctx2_mem(8 * 1024 * 1024, 0);
+        ggml_init_params p2{ctx2_mem.size(), ctx2_mem.data(), true};
+        ggml_context* ctx2 = ggml_init(p2);
+        ASSERT_TRUE(ctx2 != nullptr);
+
+        // 4 experts, K=256, N=64 (Q8_0 for clean exact check), M=2, top_k=2
+        ggml_tensor* exps = ggml_new_tensor_3d(ctx2, GGML_TYPE_Q8_0, 256, 64, 4);
+        ggml_tensor* x2 = ggml_new_tensor_3d(ctx2, GGML_TYPE_F32, 256, 1, 2);
+        ggml_tensor* ids = ggml_new_tensor_2d(ctx2, GGML_TYPE_I32, 2, 2);
+        ggml_tensor* mmid = ggml_mul_mat_id(ctx2, exps, x2, ids);
+        ggml_tensor* sm = ggml_soft_max(ctx2, x2);
+        ggml_tensor* tk = ggml_top_k(ctx2, sm, 2);
+        ggml_tensor* sr = ggml_sum_rows(ctx2, sm);
+        ggml_tensor* cl = ggml_clamp(ctx2, sr, 1e-5f, 1e9f);
+        ggml_tensor* dv = ggml_div(ctx2, sm, cl);
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, mmid));
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, sm));
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, tk));
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, sr));
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, cl));
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, dv));
+
+        // Upload 3D Q8_0 experts where expert e has all weights = (e + 1)
+        ggml_backend_buffer_t ebuf =
+            ggml_backend_buft_alloc_buffer(buft, ggml_backend_buft_get_alloc_size(buft, exps));
+        ASSERT_TRUE(ebuf != nullptr);
+        ggml_backend_buffer_set_usage(ebuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        exps->buffer = ebuf;
+        exps->data = ggml_backend_buffer_get_base(ebuf);
+
+        // Build raw Q8_0 data: each block (32 vals) is fp16 scale d + 32 int8 qs
+        std::vector<uint8_t> raw_q8(ggml_nbytes(exps), 0);
+        const size_t blk_sz = 34; // sizeof(block_q8_0) = 2 + 32
+        const size_t blks_per_row = 256 / 32;
+        for (size_t e = 0; e < 4; ++e) {
+            for (size_t r = 0; r < 64; ++r) {
+                for (size_t b = 0; b < blks_per_row; ++b) {
+                    size_t off = ((e * 64 + r) * blks_per_row + b) * blk_sz;
+                    uint16_t one_f16 = 0x3C00; // 1.0 in IEEE fp16
+                    std::memcpy(raw_q8.data() + off, &one_f16, 2);
+                    std::memset(raw_q8.data() + off + 2, static_cast<int8_t>(e + 1), 32);
+                }
+            }
+        }
+        ggml_backend_tensor_set(exps, raw_q8.data(), 0, raw_q8.size());
+
+        size_t csz = ggml_backend_buft_get_alloc_size(buft, x2) +
+                     ggml_backend_buft_get_alloc_size(buft, ids) +
+                     ggml_backend_buft_get_alloc_size(buft, mmid);
+        ggml_backend_buffer_t cbuf2 = ggml_backend_buft_alloc_buffer(buft, csz);
+        ASSERT_TRUE(cbuf2 != nullptr);
+        ggml_backend_buffer_set_usage(cbuf2, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+        uint8_t* base = static_cast<uint8_t*>(ggml_backend_buffer_get_base(cbuf2));
+        x2->buffer = cbuf2;
+        x2->data = base;
+        base += ggml_backend_buft_get_alloc_size(buft, x2);
+        ids->buffer = cbuf2;
+        ids->data = base;
+        base += ggml_backend_buft_get_alloc_size(buft, ids);
+        mmid->buffer = cbuf2;
+        mmid->data = base;
+
+        std::vector<float> x2_vals(256 * 2, 1.0f);
+        for (size_t i = 0; i < 256; ++i) x2_vals[256 + i] = 2.0f;
+        int32_t id_vals[4] = {0, 3, 2, 1}; // tok0: exp 0 & 3; tok1: exp 2 & 1
+        ggml_backend_tensor_set(x2, x2_vals.data(), 0, x2_vals.size() * sizeof(float));
+        ggml_backend_tensor_set(ids, id_vals, 0, sizeof(id_vals));
+
+        ggml_cgraph* gf2 = ggml_new_graph(ctx2);
+        ggml_build_forward_expand(gf2, mmid);
+        ASSERT_EQ(ggml_backend_graph_compute(backend, gf2), GGML_STATUS_SUCCESS);
+
+        std::vector<float> out_vals(64 * 2 * 2, 0.0f);
+        ggml_backend_tensor_get(mmid, out_vals.data(), 0, out_vals.size() * sizeof(float));
+        // tok0 slot0 (exp0 -> w=1, x=1): 256.0; tok0 slot1 (exp3 -> w=4, x=1): 1024.0
+        // tok1 slot0 (exp2 -> w=3, x=2): 1536.0; tok1 slot1 (exp1 -> w=2, x=2): 1024.0
+        ASSERT_TRUE(std::fabs(out_vals[0] - 256.0f) < 1e-3f);
+        ASSERT_TRUE(std::fabs(out_vals[64] - 1024.0f) < 1e-3f);
+        ASSERT_TRUE(std::fabs(out_vals[128] - 1536.0f) < 1e-3f);
+        ASSERT_TRUE(std::fabs(out_vals[192] - 1024.0f) < 1e-3f);
+
+        ggml_backend_buffer_free(cbuf2);
+        ggml_backend_buffer_free(ebuf);
+        ggml_free(ctx2);
+    }
+
     ggml_backend_free(backend);
 }
 
@@ -1460,6 +1549,255 @@ TEST_CASE(match_multirow_backend_sampling_and_unhandled_tail) {
         ggml_free(ctx);
     }
 }
+
+// Helper: build a MoE FFN subgraph matching llama.cpp's build_moe_ffn() topology
+static ggml_tensor* build_synthetic_moe_ffn(ggml_context* ctx,
+                                            ggml_tensor* cur,
+                                            int hidden,
+                                            int ffn_exp,
+                                            int n_experts,
+                                            int top_k,
+                                            MoeGatingFunc gating_func,
+                                            bool norm_w,
+                                            bool has_probs_bias,
+                                            float w_scale,
+                                            bool merged_gate_up,
+                                            bool has_shared_expert,
+                                            int ffn_shexp,
+                                            bool has_shared_gate,
+                                            bool shared_gate_silu_div) {
+    const int M = static_cast<int>(cur->ne[1]);
+    ggml_tensor* w_router = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, n_experts);
+    ggml_tensor* logits = ggml_mul_mat(ctx, w_router, cur);
+
+    ggml_tensor* probs = nullptr;
+    if (gating_func == MoeGatingFunc::Softmax) {
+        probs = ggml_soft_max(ctx, logits);
+    } else if (gating_func == MoeGatingFunc::Sigmoid) {
+        probs = ggml_sigmoid(ctx, logits);
+    } else {
+        probs = logits;
+    }
+
+    ggml_tensor* sel_in = probs;
+    if (has_probs_bias) {
+        ggml_tensor* bias = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, n_experts);
+        sel_in = ggml_add(ctx, probs, bias);
+    }
+    ggml_tensor* sel = ggml_top_k(ctx, sel_in, top_k);
+
+    ggml_tensor* weights = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, n_experts, M), sel);
+    weights = ggml_reshape_2d(ctx, weights, top_k, M);
+    if (gating_func == MoeGatingFunc::SoftmaxWeight) {
+        weights = ggml_soft_max(ctx, weights);
+    }
+    if (norm_w) {
+        ggml_tensor* wsum = ggml_sum_rows(ctx, weights);
+        wsum = ggml_clamp(ctx, wsum, 6.103515625e-5f, 1e9f);
+        weights = ggml_div(ctx, weights, wsum);
+    }
+    if (w_scale != 1.0f) {
+        weights = ggml_scale(ctx, weights, w_scale);
+    }
+    weights = ggml_reshape_3d(ctx, weights, 1, top_k, M);
+
+    ggml_tensor* cur_3d = ggml_reshape_3d(ctx, cur, hidden, 1, M);
+    ggml_tensor* exp_out = nullptr;
+    if (merged_gate_up) {
+        ggml_tensor* w_gu = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, hidden, 2 * ffn_exp, n_experts);
+        ggml_tensor* gu = ggml_mul_mat_id(ctx, w_gu, cur_3d, sel);
+        ggml_tensor* gt = ggml_view_3d(ctx, gu, ffn_exp, top_k, M, gu->nb[1], gu->nb[2], 0);
+        ggml_tensor* up = ggml_view_3d(ctx, gu, ffn_exp, top_k, M, gu->nb[1], gu->nb[2],
+                                       static_cast<size_t>(ffn_exp) * sizeof(float));
+        exp_out = ggml_swiglu_split(ctx, gt, up);
+    } else {
+        ggml_tensor* w_up = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, hidden, ffn_exp, n_experts);
+        ggml_tensor* w_gt = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, hidden, ffn_exp, n_experts);
+        ggml_tensor* up = ggml_mul_mat_id(ctx, w_up, cur_3d, sel);
+        ggml_tensor* gt = ggml_mul_mat_id(ctx, w_gt, cur_3d, sel);
+        exp_out = ggml_swiglu_split(ctx, gt, up);
+    }
+    ggml_tensor* w_dn = ggml_new_tensor_3d(ctx, GGML_TYPE_Q5_K, ffn_exp, hidden, n_experts);
+    exp_out = ggml_mul_mat_id(ctx, w_dn, exp_out, sel);
+    exp_out = ggml_mul(ctx, exp_out, weights);
+
+    // Weighted sum across top_k rows (mirrors llama.cpp build_moe_ffn accumulation chain)
+    ggml_tensor* acc = ggml_view_2d(ctx, exp_out, hidden, M, exp_out->nb[2], 0);
+    for (int k = 1; k < top_k; ++k) {
+        ggml_tensor* vk = ggml_view_2d(ctx, exp_out, hidden, M, exp_out->nb[2],
+                                       static_cast<size_t>(k) * exp_out->nb[1]);
+        acc = ggml_add(ctx, acc, vk);
+    }
+
+    if (has_shared_expert) {
+        ggml_tensor* sh_up = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hidden, ffn_shexp), cur);
+        ggml_tensor* sh_gt = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hidden, ffn_shexp), cur);
+        ggml_tensor* sh = ggml_swiglu_split(ctx, sh_gt, sh_up);
+        sh = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, ffn_shexp, hidden), sh);
+        if (has_shared_gate) {
+            ggml_tensor* sh_g = ggml_mul_mat(ctx, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden), cur);
+            if (shared_gate_silu_div) {
+                sh_g = ggml_div(ctx, ggml_silu(ctx, sh_g), sh_g);
+            } else {
+                sh_g = ggml_sigmoid(ctx, sh_g);
+            }
+            sh = ggml_mul(ctx, sh, sh_g);
+        }
+        acc = ggml_add(ctx, acc, sh);
+    }
+    return acc;
+}
+
+TEST_CASE(match_moe_and_hybrid_gdn_moe_graphs) {
+    struct Case {
+        const char* name;
+        bool full_qk_norm;
+        bool has_out_gate;
+        MoeGatingFunc gating_func;
+        bool norm_w;
+        bool has_probs_bias;
+        float w_scale;
+        bool merged_gate_up;
+        bool has_shared_expert;
+        bool has_shared_gate;
+        bool shared_gate_silu_div;
+    };
+    const Case cases[] = {
+        {"Qwen3-MoE",      false, false, MoeGatingFunc::Softmax, true,  false, 1.0f, false, false, false, false},
+        {"OLMoE-1B-7B",    true,  false, MoeGatingFunc::Softmax, false, false, 1.0f, false, false, false, false},
+        {"Qwen3.6-35B-FA", false, true,  MoeGatingFunc::Softmax, true,  false, 1.0f, false, true,  true,  false},
+        {"DSv3-Sigmoid",   false, false, MoeGatingFunc::Sigmoid, true,  true,  2.5f, true,  true,  true,  true},
+    };
+
+    for (const auto& tc : cases) {
+        const int hidden = 1024;
+        const int ffn_exp = 512;
+        const int n_experts = 16;
+        const int top_k = 4;
+        const int n_heads = 8;
+        const int n_kv_heads = 4;
+        const int head_dim = 128;
+        const int q_dim = n_heads * head_dim;
+        const int kv_dim = n_kv_heads * head_dim;
+        const int vocab = 1024;
+        const int M = 2;
+        const int n_kv = 64;
+
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ASSERT_TRUE(ctx != nullptr);
+
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, M, 1, 1);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_tensor* inpL = inp;
+
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor* inpSA = inpL;
+            ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+            const int q_proj_dim = tc.has_out_gate ? (2 * q_dim) : q_dim;
+            ggml_tensor* Q = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, q_proj_dim), cur);
+            ggml_tensor* K = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, kv_dim), cur);
+            ggml_tensor* V = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, kv_dim), cur);
+
+            ggml_tensor* gate = nullptr;
+            if (tc.full_qk_norm) {
+                Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, 1e-5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, q_dim));
+                K = ggml_mul(ctx, ggml_rms_norm(ctx, K, 1e-5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, kv_dim));
+                Q = ggml_reshape_3d(ctx, Q, head_dim, n_heads, M);
+                K = ggml_reshape_3d(ctx, K, head_dim, n_kv_heads, M);
+            } else if (tc.has_out_gate) {
+                ggml_tensor* Qfull = Q;
+                Q = ggml_view_3d(ctx, Qfull, head_dim, n_heads, M,
+                                 sizeof(float) * head_dim * 2, sizeof(float) * head_dim * 2 * n_heads, 0);
+                gate = ggml_view_3d(ctx, Qfull, head_dim, n_heads, M,
+                                    sizeof(float) * head_dim * 2, sizeof(float) * head_dim * 2 * n_heads,
+                                    sizeof(float) * head_dim);
+                gate = ggml_cont_2d(ctx, gate, q_dim, M);
+                K = ggml_reshape_3d(ctx, K, head_dim, n_kv_heads, M);
+                Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim));
+                K = ggml_mul(ctx, ggml_rms_norm(ctx, K, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim));
+            } else {
+                Q = ggml_reshape_3d(ctx, Q, head_dim, n_heads, M);
+                K = ggml_reshape_3d(ctx, K, head_dim, n_kv_heads, M);
+                Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim));
+                K = ggml_mul(ctx, ggml_rms_norm(ctx, K, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim));
+            }
+            V = ggml_reshape_3d(ctx, V, head_dim, n_kv_heads, M);
+
+            Q = ggml_rope_ext(ctx, Q, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1, 0, 1, 32, 1);
+            K = ggml_rope_ext(ctx, K, inp_pos, nullptr, head_dim, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1, 0, 1, 32, 1);
+
+            ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, n_kv, 1);
+            ggml_tensor* v_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, n_kv, 1);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, ggml_view_2d(ctx, K, kv_dim, M, K->nb[2], 0), k_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, ggml_view_2d(ctx, V, kv_dim, M, V->nb[2], 0), k_idxs));
+
+            ggml_tensor* k_v = ggml_view_4d(ctx, k_cache, head_dim, n_kv_heads, n_kv, 1,
+                                            sizeof(uint16_t) * head_dim, k_cache->nb[1], k_cache->nb[2], 0);
+            ggml_tensor* v_v = ggml_view_4d(ctx, v_cache, head_dim, n_kv_heads, n_kv, 1,
+                                            sizeof(uint16_t) * head_dim, v_cache->nb[1], v_cache->nb[2], 0);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3),
+                                                  ggml_permute(ctx, k_v, 0, 2, 1, 3),
+                                                  ggml_permute(ctx, v_v, 0, 2, 1, 3),
+                                                  kq_mask, 1.0f / std::sqrt(static_cast<float>(head_dim)), 0, 0);
+            cur = ggml_reshape_2d(ctx, fa, q_dim, M);
+            if (tc.has_out_gate) {
+                cur = ggml_mul(ctx, cur, ggml_sigmoid(ctx, gate));
+            }
+            cur = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, q_dim, hidden), cur);
+            ggml_tensor* ffn_inp = ggml_add(ctx, cur, inpSA);
+            ggml_tensor* ffn_norm = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f),
+                                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+            ggml_tensor* moe_out = build_synthetic_moe_ffn(
+                ctx, ffn_norm, hidden, ffn_exp, n_experts, top_k,
+                tc.gating_func, tc.norm_w, tc.has_probs_bias, tc.w_scale,
+                tc.merged_gate_up, tc.has_shared_expert, 512,
+                tc.has_shared_gate, tc.shared_gate_silu_div);
+            inpL = ggml_add(ctx, moe_out, ffn_inp);
+        }
+
+        ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                         ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab), out_norm);
+        ggml_build_forward_expand(gf, logits);
+
+        MatchedLlmGraph matched;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
+        ASSERT_TRUE(matched.has_moe);
+        ASSERT_EQ(matched.layers.size(), 2u);
+        for (size_t il = 0; il < 2; ++il) {
+            const auto& L = matched.layers[il];
+            ASSERT_TRUE(L.is_moe);
+            ASSERT_EQ(L.has_full_qk_norm, tc.full_qk_norm);
+            ASSERT_EQ(L.attn_output_gate, tc.has_out_gate);
+            ASSERT_EQ(L.moe.n_experts, static_cast<uint32_t>(n_experts));
+            ASSERT_EQ(L.moe.top_k, static_cast<uint32_t>(top_k));
+            ASSERT_EQ(L.moe.ffn_exp_size, static_cast<uint32_t>(ffn_exp));
+            ASSERT_EQ(static_cast<int>(L.moe.gating_func), static_cast<int>(tc.gating_func));
+            ASSERT_EQ(L.moe.normalize_weights, tc.norm_w);
+            ASSERT_EQ(L.moe.exp_probs_b != nullptr, tc.has_probs_bias);
+            ASSERT_TRUE(std::fabs(L.moe.weights_scale - tc.w_scale) < 1e-5f);
+            ASSERT_EQ(L.moe.gate_up_exps_w != nullptr, tc.merged_gate_up);
+            ASSERT_EQ(L.moe.has_shared_expert, tc.has_shared_expert);
+            ASSERT_EQ(L.moe.shexp_gate_inp_w != nullptr, tc.has_shared_gate);
+            ASSERT_TRUE(L.moe.down_exps_w != nullptr);
+            if (tc.merged_gate_up) {
+                ASSERT_TRUE(L.moe.gate_up_exps_w != nullptr);
+            } else {
+                ASSERT_TRUE(L.moe.gate_exps_w != nullptr);
+                ASSERT_TRUE(L.moe.up_exps_w != nullptr);
+            }
+        }
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

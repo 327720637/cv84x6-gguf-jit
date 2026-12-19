@@ -6,6 +6,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace cv84x6 {
@@ -573,9 +574,82 @@ struct PatchSlot {
     uint64_t base_addr45 = 0;      // Original 45-bit tagged address at generation time
 };
 
+struct CoreCmdReloc {
+    uint32_t gdma_byte_off = 0; // Byte offset of 96B DMA_tensor/DMA_matrix in template gdma_bytes
+    uint8_t base_kind = 0;      // Index into caller's tags[] / bases[] arrays
+    bool is_dst = false;        // false = src_addr (byte +64), true = dst_addr (byte +72)
+    uint64_t rel_off = 0;       // Byte offset relative to the base
+};
+
+struct CoreCmdTemplate {
+    std::vector<uint8_t> bdc_bytes;
+    std::vector<uint8_t> gdma_bytes;
+    uint32_t bdc_count = 0;
+    uint32_t gdma_count = 0;
+    std::vector<uint32_t> bdc_dep_offs;  // Byte offsets of BDC cmds whose dep_enable == 1
+    std::vector<uint32_t> gdma_dep_offs; // Byte offsets of GDMA cmds whose dep_enable == 1
+    std::vector<CoreCmdReloc> relocs;
+};
+
 class CoreCmdStream {
 public:
     explicit CoreCmdStream(uint8_t core_id = 0) : core_id_(core_id) {}
+
+    // Enable recording per-command byte offsets (only needed when building a CoreCmdTemplate)
+    void set_record_cmd_offsets(bool en) { record_cmd_offsets_ = en; }
+    const std::vector<uint32_t>& bdc_cmd_offsets() const { return bdc_cmd_offsets_; }
+    const std::vector<uint32_t>& gdma_cmd_offsets() const { return gdma_cmd_offsets_; }
+
+    // Reset stream counters & lengths while retaining allocated buffer capacity
+    void reset() {
+        bdc_id_ = 0;
+        gdma_id_ = 0;
+        in_parallel_ = false;
+        par_start_bdc_id_ = 0;
+        par_start_gdma_id_ = 0;
+        finalized_ = false;
+        bdc_buf_.clear();
+        gdma_buf_.clear();
+        bdc_cmd_offsets_.clear();
+        gdma_cmd_offsets_.clear();
+        patch_slots_.clear();
+    }
+
+    // Pre-reserve byte buffers to avoid reallocations when assembling large multi-bucket streams
+    void reserve_bytes(size_t bdc_cap, size_t gdma_cap) {
+        bdc_buf_.reserve(bdc_cap);
+        gdma_buf_.reserve(gdma_cap);
+    }
+
+    // Fast bit-exact append of a pre-encoded CoreCmdTemplate with cmd_id_dep & address relocation
+    void append_template(const CoreCmdTemplate& tpl,
+                         const uint8_t* tags,
+                         const uint64_t* bases);
+
+    // Fast raw emit of a pre-encoded BDC/GDMA descriptor, auto-stamping current cmd_id_dep
+    void emit_raw_bdc_dep(const uint8_t* bytes, size_t size) {
+        const size_t off = bdc_buf_.size();
+        bdc_buf_.resize(off + size);
+        uint8_t* dst = bdc_buf_.data() + off;
+        std::memcpy(dst, bytes, size);
+        uint64_t w = 0;
+        std::memcpy(&w, dst, sizeof(w));
+        const uint64_t dep = static_cast<uint64_t>(make_op_dep(current_gdma_dep_for_bdc()));
+        w = (w & ~(0x7FFFFFULL << 17)) | (dep << 17);
+        std::memcpy(dst, &w, sizeof(w));
+        bdc_id_++;
+    }
+    void emit_raw_gdma_dep(const uint8_t* bytes, size_t size) {
+        const size_t off = gdma_buf_.size();
+        gdma_buf_.resize(off + size);
+        uint8_t* dst = gdma_buf_.data() + off;
+        std::memcpy(dst, bytes, size);
+        uint32_t w = 0;
+        std::memcpy(&w, dst + 8u, sizeof(w));
+        w = (w & ~0x1FFFFFu) | make_op_dep(current_bdc_dep_for_gdma());
+        std::memcpy(dst + 8u, &w, sizeof(w));
+        gdma_id_++;
+    }
 
     // Parallel block: BDC and GDMA ops emitted between parallel_begin() and parallel_end()
     // depend only on the pre-block command IDs, allowing hardware overlap!
@@ -621,11 +695,17 @@ public:
 private:
     template <size_t N>
     void append_bdc(const std::array<uint8_t, N>& bytes) {
+        if (record_cmd_offsets_) {
+            bdc_cmd_offsets_.push_back(static_cast<uint32_t>(bdc_buf_.size()));
+        }
         bdc_buf_.insert(bdc_buf_.end(), bytes.begin(), bytes.end());
         bdc_id_++;
     }
     template <size_t N>
     void append_gdma(const std::array<uint8_t, N>& bytes) {
+        if (record_cmd_offsets_) {
+            gdma_cmd_offsets_.push_back(static_cast<uint32_t>(gdma_buf_.size()));
+        }
         gdma_buf_.insert(gdma_buf_.end(), bytes.begin(), bytes.end());
         gdma_id_++;
     }
@@ -644,9 +724,12 @@ private:
     uint32_t par_start_bdc_id_ = 0;
     uint32_t par_start_gdma_id_ = 0;
     bool finalized_ = false;
+    bool record_cmd_offsets_ = false;
 
     std::vector<uint8_t> bdc_buf_;
     std::vector<uint8_t> gdma_buf_;
+    std::vector<uint32_t> bdc_cmd_offsets_;
+    std::vector<uint32_t> gdma_cmd_offsets_;
     std::vector<PatchSlot> patch_slots_;
 };
 
@@ -661,6 +744,12 @@ public:
 
     CoreCmdStream& core(uint32_t c) { return cores_[c]; }
     const CoreCmdStream& core(uint32_t c) const { return cores_[c]; }
+
+    void reset() {
+        for (uint32_t c = 0; c < kCoreNum; ++c) cores_[c].reset();
+        patch_table_.clear();
+        finalized_ = false;
+    }
 
     // Emit 4-core (8-engine) hardware msg_sync barrier across all cores
     void emit_all_cores_barrier(uint16_t msg_id);
