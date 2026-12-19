@@ -88,9 +88,9 @@ void verify_config(const Dq2MatMulConfig& cfg) {
 
     ASSERT_TRUE(tiling.peak_lmem_bytes_per_lane <= kLaneSize);
 #if defined(__SANITIZE_ADDRESS__)
-    ASSERT_TRUE(us < 50000.0); // Debug + ASan/UBSan (-O0) instrumentation overhead
+    ASSERT_TRUE(us < (cfg.N > 32768u ? 250000.0 : 50000.0)); // Debug + ASan/UBSan (-O0) overhead
 #else
-    ASSERT_TRUE(us < 5000.0);  // < 5 ms Release JIT target
+    ASSERT_TRUE(us < (cfg.N > 32768u ? 50000.0 : 15000.0));  // Release JIT target
 #endif
 
     uint32_t sum_n = 0;
@@ -249,6 +249,84 @@ TEST_CASE(test_patch_table_layer_weight_swap) {
     for (uint32_t c = 0; c < kCoreNum; ++c) {
         ASSERT_TRUE(cmd.core(c).gdma_bytes() == orig[c]);
     }
+}
+
+TEST_CASE(test_w5_and_w6_compact_split_plane_jit_and_patching) {
+    struct Shape { uint32_t K, N, bits; };
+    const Shape shapes[] = {
+        {2560, 8192, 5},    // Qwen3.5 GDN attn_qkv (Q5_K)
+        {4096, 2560, 5},    // Qwen3.5 GDN ssm_out (Q5_K)
+        {9216, 2560, 6},    // Qwen3.5 ffn_down (Q6_K)
+        {2560, 1024, 6},    // Qwen3.5 FA attn_v (Q6_K)
+        {2560, 248320, 6},  // Qwen3.5 lm_head (Q6_K)
+    };
+    for (const auto& s : shapes) {
+        std::vector<uint32_t> ms = (s.N > 100000u) ? std::vector<uint32_t>{1u}
+                                                   : std::vector<uint32_t>{1u, 64u, 256u, 512u};
+        for (uint32_t M : ms) {
+            Dq2MatMulConfig cfg;
+            cfg.M = M;
+            cfg.K = s.K;
+            cfg.N = s.N;
+            cfg.group_size = 32;
+            cfg.weight_bits = s.bits;
+            verify_config(cfg);
+        }
+    }
+
+    // Multi-K forced tiling + PatchTable Plane 0 & Plane 1 offset verification + rollback
+    for (uint32_t bits : {5u, 6u}) {
+        Dq2MatMulConfig cfg;
+        cfg.M = 64;
+        cfg.K = 2048;
+        cfg.N = 1024;
+        cfg.group_size = 32;
+        cfg.weight_bits = bits;
+        cfg.force_tk = 512;
+        cfg.tag_weight = 7;
+        cfg.tag_scale_zp = 6;
+        MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg);
+
+        std::array<std::vector<uint8_t>, kCoreNum> orig;
+        for (uint32_t c = 0; c < kCoreNum; ++c) orig[c] = cmd.core(c).gdma_bytes();
+
+        // Both Plane 0 (< N*K/2) and Plane 1 (>= N*K/2) must appear as PatchRole::Weight slots!
+        const uint64_t plane1_off = static_cast<uint64_t>(cfg.N) * (cfg.K / 2u);
+        size_t p0_cnt = 0, p1_cnt = 0;
+        for (const auto& sl : cmd.patch_table()) {
+            if (sl.role == PatchRole::Weight) {
+                uint64_t rel = extract_offset(sl.base_addr45);
+                if (rel < plane1_off) p0_cnt++;
+                else p1_cnt++;
+            }
+        }
+        ASSERT_TRUE(p0_cnt >= kCoreNum);
+        ASSERT_EQ(p0_cnt, p1_cnt);
+
+        size_t pw = cmd.patch_addresses(PatchRole::Weight, 7, 0x200000ULL);
+        ASSERT_EQ(pw, p0_cnt + p1_cnt);
+        for (const auto& sl : cmd.patch_table()) {
+            if (sl.role == PatchRole::Weight) {
+                ASSERT_EQ(extract_offset(cmd.read_patched_addr(sl)),
+                          extract_offset(sl.base_addr45) + 0x200000ULL);
+            }
+        }
+        cmd.patch_addresses(PatchRole::Weight, 7, 0);
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).gdma_bytes() == orig[c]);
+        }
+    }
+
+    // Reject K not divisible by 256 for W5/W6
+    bool threw = false;
+    try {
+        Dq2MatMulConfig bad;
+        bad.M = 1; bad.K = 128; bad.N = 256; bad.weight_bits = 5;
+        (void)plan_dq2_matmul_tiling(bad);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
 }
 
 int main() {

@@ -18,7 +18,11 @@ constexpr uint8_t kTagHeadInput = 13; // Points to final token hidden state for 
 
 struct EngineOptions {
     uint32_t max_seq = 2048;
-    uint32_t prefill_chunk = 64;
+    uint32_t prefill_chunk = 0; // 0 = auto (512 for hybrid GDN WY, 64 for Qwen3 FA)
+    bool enable_wy_prefill = true;
+    bool enable_q5k_unpack = true;
+    bool enable_q6k_unpack = true;
+    bool enable_q6k_lmhead_unpack = true;
     int num_threads = 0; // 0 = auto-detect (8 on EVB Cortex-A55)
     int dev_id = 0;
     std::string fw_path = "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so";
@@ -88,6 +92,12 @@ public:
     // and returns FP32 logits [vocab_size] for the LAST token.
     std::vector<float> forward_prefill(const std::vector<uint32_t>& tokens,
                                        uint32_t* out_launches = nullptr);
+
+    // Evaluate exact continuous causal perplexity (PPL = exp(mean NLL)) over a fixed token sequence.
+    // Resets KV/GDN state, processes tokens[:-1] via prefill chunks, and scores every position i -> tokens[i+1].
+    double eval_ppl_tokens(const std::vector<uint32_t>& tokens,
+                           double* out_mean_nll = nullptr,
+                           size_t* out_steps = nullptr);
 
     // Forward a single decode token at cur_pos_, advances cur_pos_ by 1,
     // and returns FP32 logits [vocab_size].

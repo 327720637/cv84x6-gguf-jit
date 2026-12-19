@@ -11,8 +11,8 @@ struct Dq2MatMulConfig {
     uint32_t M = 1;               // Batch / sequence tokens (>= 1)
     uint32_t K = 1024;            // Input hidden dim (multiple of group_size)
     uint32_t N = 1024;            // Output dim (>= 1)
-    uint32_t group_size = 32;     // 32 / 64 / 128 / 256
-    uint32_t weight_bits = 4;     // 4 (W4) or 8 (W8)
+    uint32_t group_size = 32;     // 32 / 64 / 128 / 256 (for W6, each u32 holds 2 packed BF16 g=16 scales)
+    uint32_t weight_bits = 4;     // 4 (W4), 5 (compact Q5_K), 6 (compact Q6_K), or 8 (W8)
     bool weight_signed = false;   // false = uint4/uint8 (standard dq2)
 
     // Tagged DDR addressing (defaults to Weight-as-Input Tags 4..7)

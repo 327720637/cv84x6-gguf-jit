@@ -848,6 +848,74 @@ Dq2PackedWeight repack_q4k_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_
     return out;
 }
 
+Dq2PackedWeight repack_q5k_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 256) != 0) {
+        throw std::invalid_argument("Q5_K K must be a positive multiple of 256");
+    }
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 5;
+    out.weight_signed = false;
+    const size_t plane0_bytes = static_cast<size_t>(N) * (K / 2u);
+    const size_t plane1_bytes = static_cast<size_t>(N) * (K / 8u);
+    out.weights.resize(plane0_bytes + plane1_bytes, 0);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32u), 0);
+
+    uint8_t* p0_base = out.weights.data();
+    uint8_t* p1_base = out.weights.data() + plane0_bytes;
+    const size_t total_blocks = (static_cast<size_t>(N) * K) / 256u;
+
+    for (size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* blk = raw + b * 176u;
+        float d = f16_to_f32(read_u16_le(blk));
+        float dmin = f16_to_f32(read_u16_le(blk + 2));
+        uint8_t sc[8], m[8];
+        unpack_q4k_scales_mins(blk + 4, sc, m);
+        const uint8_t* qh = blk + 16;
+        const uint8_t* qs = blk + 48;
+
+        uint8_t* dst_lo = p0_base + b * 128u;
+        uint8_t* dst_hi = p1_base + b * 32u;
+        uint32_t* dst_q = out.scale_zp.data() + b * 8u;
+
+        // Native GGUF Q5_K qs[128] and qh[32] are ALREADY in 32-byte EU-aligned layout!
+        std::memcpy(dst_lo, qs, 128u);
+        std::memcpy(dst_hi, qh, 32u);
+
+        uint8_t clear_hi_mask = 0u;
+        for (int g = 0; g < 8; ++g) {
+            float eff_sc = d * static_cast<float>(sc[g]);
+            float eff_min = dmin * static_cast<float>(m[g]);
+            if (eff_sc != 0.0f) {
+                dst_q[g] = pack_dq2_scale_zp(f32_to_bf16(eff_sc), f32_to_bf16(eff_min / eff_sc));
+            } else {
+                // Exact sc==0 guard: zero the 32 nibbles in W_lo4 and clear bit g in W_hi1!
+                int j = g >> 1;
+                uint8_t* q_chunk = dst_lo + j * 32;
+                uint8_t keep_mask = (g & 1) ? 0x0Fu : 0xF0u;
+                for (int l = 0; l < 32; ++l) {
+                    q_chunk[l] &= keep_mask;
+                }
+                clear_hi_mask |= static_cast<uint8_t>(1u << g);
+                if (eff_min != 0.0f) {
+                    dst_q[g] = pack_dq2_scale_zp(f32_to_bf16(eff_min), f32_to_bf16(1.0f));
+                } else {
+                    dst_q[g] = 0u;
+                }
+            }
+        }
+        if (clear_hi_mask != 0u) {
+            uint8_t keep_hi = static_cast<uint8_t>(~clear_hi_mask);
+            for (int l = 0; l < 32; ++l) {
+                dst_hi[l] &= keep_hi;
+            }
+        }
+    }
+    return out;
+}
+
 Dq2PackedWeight repack_q5k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
     if (K == 0 || (K % 256) != 0) {
         throw std::invalid_argument("Q5_K K must be a positive multiple of 256");
@@ -907,6 +975,47 @@ Dq2PackedWeight repack_q5k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_
             }
             u1 = static_cast<uint8_t>(u1 << 2);
             u2 = static_cast<uint8_t>(u2 << 2);
+        }
+    }
+    return out;
+}
+
+Dq2PackedWeight repack_q6k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 256) != 0) {
+        throw std::invalid_argument("Q6_K K must be a positive multiple of 256");
+    }
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32; // Each u32 in scale_zp packs 2 consecutive g=16 BF16 scales
+    out.weight_bits = 6;
+    out.weight_signed = false;
+    const size_t plane0_bytes = static_cast<size_t>(N) * (K / 2u);
+    const size_t plane1_bytes = static_cast<size_t>(N) * (K / 4u);
+    out.weights.resize(plane0_bytes + plane1_bytes, 0);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32u), 0);
+
+    uint8_t* p0_base = out.weights.data();
+    uint8_t* p1_base = out.weights.data() + plane0_bytes;
+    const size_t total_blocks = (static_cast<size_t>(N) * K) / 256u;
+
+    for (size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* blk = raw + b * 210u;
+        const uint8_t* ql = blk;
+        const uint8_t* qh = blk + 128;
+        const int8_t* sc = reinterpret_cast<const int8_t*>(blk + 192);
+        float d = f16_to_f32(read_u16_le(blk + 208));
+
+        // Zero secondary quantization: copy raw ql[128] and qh[64] directly!
+        std::memcpy(p0_base + b * 128u, ql, 128u);
+        std::memcpy(p1_base + b * 64u, qh, 64u);
+
+        // Pack 16 native g=16 BF16 scales into 8 uint32_t words (lo16 = even g16, hi16 = odd g16)
+        uint32_t* dst_q = out.scale_zp.data() + b * 8u;
+        for (int g = 0; g < 8; ++g) {
+            uint16_t s0 = f32_to_bf16(d * static_cast<float>(sc[2 * g]));
+            uint16_t s1 = f32_to_bf16(d * static_cast<float>(sc[2 * g + 1]));
+            dst_q[g] = (static_cast<uint32_t>(s1) << 16) | static_cast<uint32_t>(s0);
         }
     }
     return out;
@@ -1156,7 +1265,7 @@ Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32
     return out;
 }
 
-Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info) {
+Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info, const RepackOptions& opts) {
     if (info.ndim != 2) {
         throw std::invalid_argument("repack_tensor_to_dq2 requires a 2D weight tensor: " + info.name);
     }
@@ -1164,8 +1273,12 @@ Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info) {
     uint32_t K = static_cast<uint32_t>(info.shape[1]);
     switch (info.type) {
         case GgmlType::Q4_K: return repack_q4k_to_dq2_w4_g32(info.data, N, K);
-        case GgmlType::Q5_K: return repack_q5k_to_dq2_w8_g32(info.data, N, K);
-        case GgmlType::Q6_K: return repack_q6k_to_dq2_w8_g32(info.data, N, K);
+        case GgmlType::Q5_K:
+            return opts.compact_q5k ? repack_q5k_to_dq2_w5_g32(info.data, N, K)
+                                    : repack_q5k_to_dq2_w8_g32(info.data, N, K);
+        case GgmlType::Q6_K:
+            return opts.compact_q6k ? repack_q6k_to_dq2_w6_g16(info.data, N, K)
+                                    : repack_q6k_to_dq2_w8_g32(info.data, N, K);
         case GgmlType::Q4_0: return repack_q4_0_to_dq2_w4_g32(info.data, N, K);
         case GgmlType::Q4_1: return repack_q4_1_to_dq2_w4_g32(info.data, N, K);
         case GgmlType::Q8_0: return repack_q8_0_to_dq2_w8_g32(info.data, N, K);
@@ -1181,7 +1294,8 @@ Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info) {
     }
 }
 
-Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int num_threads) {
+Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int num_threads,
+                                              const RepackOptions& opts) {
     if (info.ndim != 2) {
         throw std::invalid_argument("repack_tensor_to_dq2_parallel requires a 2D weight tensor: " + info.name);
     }
@@ -1192,23 +1306,33 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
         if (num_threads <= 0) num_threads = 4;
     }
     if (num_threads == 1 || N < 1024) {
-        return repack_tensor_to_dq2(info);
+        return repack_tensor_to_dq2(info, opts);
     }
 
     size_t bs = 0, ts = 0;
     ggml_type_block_info(info.type, bs, ts);
     const size_t raw_row_bytes = (static_cast<size_t>(K) / bs) * ts;
 
-    const bool is_w4 = (info.type == GgmlType::Q4_K || info.type == GgmlType::Q4_0 || info.type == GgmlType::Q4_1);
+    uint32_t wbits = 8u;
+    if (info.type == GgmlType::Q4_K || info.type == GgmlType::Q4_0 || info.type == GgmlType::Q4_1) {
+        wbits = 4u;
+    } else if (info.type == GgmlType::Q5_K && opts.compact_q5k) {
+        wbits = 5u;
+    } else if (info.type == GgmlType::Q6_K && opts.compact_q6k) {
+        wbits = 6u;
+    }
+
     Dq2PackedWeight out;
     out.N = N;
     out.K = K;
     out.group_size = 32;
-    out.weight_bits = is_w4 ? 4u : 8u;
+    out.weight_bits = wbits;
     out.weight_signed = false;
-    const size_t kb = out.k_bytes();
+    const size_t p0_kb = out.plane0_k_bytes();
+    const size_t p1_kb = out.plane1_k_bytes();
+    const size_t p1_off = out.plane1_byte_offset();
     const size_t ng = out.num_groups();
-    out.weights.resize(static_cast<size_t>(N) * kb);
+    out.weights.resize(static_cast<size_t>(N) * (p0_kb + p1_kb));
     out.scale_zp.resize(static_cast<size_t>(N) * ng);
 
     const uint32_t chunk = div_up(N, static_cast<uint32_t>(num_threads));
@@ -1222,9 +1346,14 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
             GgufTensorInfo slice = info;
             slice.shape = {r1 - r0, K};
             slice.data = info.data + static_cast<size_t>(r0) * raw_row_bytes;
-            auto part = repack_tensor_to_dq2(slice);
-            std::memcpy(out.weights.data() + static_cast<size_t>(r0) * kb,
-                        part.weights.data(), part.weights.size());
+            auto part = repack_tensor_to_dq2(slice, opts);
+            const size_t rows = static_cast<size_t>(r1 - r0);
+            std::memcpy(out.weights.data() + static_cast<size_t>(r0) * p0_kb,
+                        part.weights.data(), rows * p0_kb);
+            if (p1_kb > 0) {
+                std::memcpy(out.weights.data() + p1_off + static_cast<size_t>(r0) * p1_kb,
+                            part.weights.data() + rows * p0_kb, rows * p1_kb);
+            }
             std::memcpy(out.scale_zp.data() + static_cast<size_t>(r0) * ng,
                         part.scale_zp.data(), part.scale_zp.size() * sizeof(uint32_t));
         });
@@ -1236,7 +1365,86 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
 std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
     std::vector<float> out(static_cast<size_t>(packed.N) * packed.K, 0.0f);
     const uint32_t ng = packed.num_groups();
-    const uint32_t kb = packed.k_bytes();
+
+    if (packed.weight_bits == 5) {
+        const size_t p0_kb = packed.plane0_k_bytes();
+        const size_t p1_kb = packed.plane1_k_bytes();
+        const uint8_t* p0_base = packed.weights.data();
+        const uint8_t* p1_base = packed.weights.data() + packed.plane1_byte_offset();
+        const uint32_t nb = packed.K / 256u;
+        for (uint32_t n = 0; n < packed.N; ++n) {
+            const uint8_t* wlo = p0_base + static_cast<size_t>(n) * p0_kb;
+            const uint8_t* whi = p1_base + static_cast<size_t>(n) * p1_kb;
+            const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;
+            float* orow = out.data() + static_cast<size_t>(n) * packed.K;
+            for (uint32_t bk = 0; bk < nb; ++bk) {
+                const uint8_t* qs = wlo + bk * 128u;
+                const uint8_t* qh = whi + bk * 32u;
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t g0 = bk * 8u + static_cast<uint32_t>(2 * j);
+                    const uint32_t g1 = g0 + 1u;
+                    float zp0 = bf16_to_f32(static_cast<uint16_t>(qrow[g0] & 0xFFFFu));
+                    float sc0 = bf16_to_f32(static_cast<uint16_t>((qrow[g0] >> 16) & 0xFFFFu));
+                    float zp1 = bf16_to_f32(static_cast<uint16_t>(qrow[g1] & 0xFFFFu));
+                    float sc1 = bf16_to_f32(static_cast<uint16_t>((qrow[g1] >> 16) & 0xFFFFu));
+                    for (int l = 0; l < 32; ++l) {
+                        uint8_t q_lo = static_cast<uint8_t>((qs[j * 32 + l] & 0x0Fu) |
+                                                            (((qh[l] >> (2 * j)) & 1u) << 4));
+                        uint8_t q_hi = static_cast<uint8_t>(((qs[j * 32 + l] >> 4) & 0x0Fu) |
+                                                            (((qh[l] >> (2 * j + 1)) & 1u) << 4));
+                        float d0 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_lo) - zp0));
+                        float d1 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_hi) - zp1));
+                        orow[bk * 256u + j * 64u + l] = bf16_to_f32(f32_to_bf16(d0 * sc0));
+                        orow[bk * 256u + j * 64u + 32u + l] = bf16_to_f32(f32_to_bf16(d1 * sc1));
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    if (packed.weight_bits == 6) {
+        const size_t p0_kb = packed.plane0_k_bytes();
+        const size_t p1_kb = packed.plane1_k_bytes();
+        const uint8_t* p0_base = packed.weights.data();
+        const uint8_t* p1_base = packed.weights.data() + packed.plane1_byte_offset();
+        const uint32_t nb = packed.K / 256u;
+        for (uint32_t n = 0; n < packed.N; ++n) {
+            const uint8_t* wlo = p0_base + static_cast<size_t>(n) * p0_kb;
+            const uint8_t* whi = p1_base + static_cast<size_t>(n) * p1_kb;
+            const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;
+            float* orow = out.data() + static_cast<size_t>(n) * packed.K;
+            auto get_sc16 = [&](uint32_t g16) -> float {
+                uint32_t word = qrow[g16 >> 1];
+                uint16_t b = static_cast<uint16_t>((g16 & 1u) ? (word >> 16) : (word & 0xFFFFu));
+                return bf16_to_f32(b);
+            };
+            for (uint32_t bk = 0; bk < nb; ++bk) {
+                for (uint32_t h = 0; h < 2u; ++h) {
+                    const uint8_t* ql = wlo + bk * 128u + h * 64u;
+                    const uint8_t* qh = whi + bk * 64u + h * 32u;
+                    const uint32_t base_k = bk * 256u + h * 128u;
+                    for (uint32_t l = 0; l < 32u; ++l) {
+                        int q0 = static_cast<int>((ql[l] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                        int q1 = static_cast<int>((ql[l + 32u] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                        int q2 = static_cast<int>(((ql[l] >> 4) & 0x0Fu) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                        int q3 = static_cast<int>(((ql[l + 32u] >> 4) & 0x0Fu) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                        auto apply = [&](uint32_t k, int q) {
+                            float qf = bf16_to_f32(f32_to_bf16(static_cast<float>(q)));
+                            orow[k] = bf16_to_f32(f32_to_bf16(qf * get_sc16(k / 16u)));
+                        };
+                        apply(base_k + l, q0);
+                        apply(base_k + 32u + l, q1);
+                        apply(base_k + 64u + l, q2);
+                        apply(base_k + 96u + l, q3);
+                    }
+                }
+            }
+        }
+        return out;
+    }
+
+    const uint32_t kb = packed.plane0_k_bytes();
     for (uint32_t n = 0; n < packed.N; ++n) {
         const uint8_t* wrow = packed.weights.data() + static_cast<size_t>(n) * kb;
         const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;

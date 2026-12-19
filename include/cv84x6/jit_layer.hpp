@@ -129,6 +129,7 @@ struct NeuronLayout {
     uint64_t gdn_qkv_act = 0;  // [M, conv_dim] FP32
     uint64_t gdn_gb_buf = 0;   // [2 * M, num_v_heads] FP32
     uint64_t gdn_o_buf = 0;    // [M, val_dim] FP32
+    uint64_t gdn_wy_const = 0; // Static Chunkwise WY masks (FP32, uploaded once at load)
     uint64_t total_bytes = 0;
 };
 
@@ -157,6 +158,7 @@ struct TransformerLayerConfig {
 
     // GDN layer configuration (when is_gdn == true)
     bool is_gdn = false;
+    bool gdn_chunkwise_wy = true;
     uint32_t gdn_num_k_heads = 16;
     uint32_t gdn_num_v_heads = 32;
     uint32_t gdn_head_dim = 128;

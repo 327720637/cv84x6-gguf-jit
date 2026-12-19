@@ -36,6 +36,11 @@ void print_usage(const char* prog) {
         "  --no-think            Disable <think> reasoning mode (default)\n"
         "  --max-tokens <N>      Maximum tokens to generate per turn (default: 128)\n"
         "  --max-seq <N>         Maximum KV cache sequence length (default: 4096 for Qwen3.5, 2048 for Qwen3)\n"
+        "  --prefill-chunk <N>   Prefill chunk size (default: 512 for Qwen3.5 WY, 64 for Qwen3)\n"
+        "  --no-wy-prefill       Disable Chunkwise WY GDN Prefill (use sequential ablation baseline)\n"
+        "  --no-q5k-unpack       Disable Q5_K compact 5-bit LMEM unpack (fallback to W8-g32)\n"
+        "  --no-q6k-unpack       Disable Q6_K compact 6-bit LMEM unpack on layer weights (fallback to W8-g32)\n"
+        "  --no-q6k-lmhead       Disable Q6_K compact 6-bit LMEM unpack on lm_head (fallback to W8-g32)\n"
         "  --temp <F>            Sampling temperature, 0 = greedy (default: 0.0)\n"
         "  --top-p <F>           Top-p nucleus threshold (default: 1.0)\n"
         "  --seed <N>            PRNG seed (default: 42)\n"
@@ -43,7 +48,9 @@ void print_usage(const char* prog) {
         "  --bench               Run Prefill (64..2048) + Decode (kv=64/512/2048) + Roofline benchmark\n"
         "  --verify-ref          Verify full-model LogitCos & multi-step Greedy Top-1 vs FP32/GGUF ref\n"
         "  --verify-steps <N>    Greedy steps per prompt in --verify-ref (default: 16)\n"
-        "  --eval-pos <in.txt> <out.bin>  Dump FP32 logits [N, vocab] for space-separated token-ID lines\n",
+        "  --eval-pos <in.txt> <out.bin>  Dump FP32 logits [N, vocab] for space-separated token-ID lines\n"
+        "  --eval-ppl <tokens.txt>        Compute continuous causal Perplexity (PPL) on space-separated token IDs\n"
+        "  --batch-eval <in.tsv> <out.tsv> Run deterministic greedy generation on TSV (<id>\\t<max_tok>\\t<ids>)\n",
         prog);
 }
 
@@ -122,6 +129,81 @@ int run_eval_positions(GgufJitEngine& engine, const std::string& in_txt, const s
     }
     auto t1 = Clock::now();
     std::printf("Dumped %zu positions to %s in %.2f ms\n", seqs.size(), out_bin.c_str(), ms_since(t0, t1));
+    return 0;
+}
+
+int run_eval_ppl(GgufJitEngine& engine, const std::string& tok_file) {
+    std::ifstream ifs(tok_file);
+    if (!ifs) {
+        std::fprintf(stderr, "Failed to open PPL tokens file: %s\n", tok_file.c_str());
+        return 1;
+    }
+    std::vector<uint32_t> toks;
+    uint32_t v = 0;
+    while (ifs >> v) toks.push_back(v);
+    if (toks.size() < 2) {
+        std::fprintf(stderr, "PPL tokens file has fewer than 2 tokens\n");
+        return 1;
+    }
+    auto t0 = Clock::now();
+    double mean_nll = 0.0;
+    size_t steps = 0;
+    double ppl = engine.eval_ppl_tokens(toks, &mean_nll, &steps);
+    auto t1 = Clock::now();
+    std::printf("=== Continuous Corpus Perplexity (PPL) ===\n");
+    std::printf("  tokens=%zu (predicted_steps=%zu) | mean_NLL=%.6f | PPL=%.6f | elapsed=%.2f ms\n",
+                toks.size(), steps, mean_nll, ppl, ms_since(t0, t1));
+    std::fflush(stdout);
+    return 0;
+}
+
+int run_batch_eval(GgufJitEngine& engine, const std::string& in_tsv, const std::string& out_tsv,
+                   const SamplingParams& sampling) {
+    std::ifstream ifs(in_tsv);
+    if (!ifs) {
+        std::fprintf(stderr, "Failed to open batch-eval input: %s\n", in_tsv.c_str());
+        return 1;
+    }
+    std::ofstream ofs(out_tsv);
+    if (!ofs) {
+        std::fprintf(stderr, "Failed to open batch-eval output: %s\n", out_tsv.c_str());
+        return 1;
+    }
+
+    auto t0 = Clock::now();
+    std::string line;
+    size_t count = 0;
+    while (std::getline(ifs, line)) {
+        if (line.empty()) continue;
+        size_t t1 = line.find('\t');
+        size_t t2 = (t1 == std::string::npos) ? std::string::npos : line.find('\t', t1 + 1);
+        if (t1 == std::string::npos || t2 == std::string::npos) continue;
+        std::string item_id = line.substr(0, t1);
+        uint32_t max_new = static_cast<uint32_t>(std::stoul(line.substr(t1 + 1, t2 - t1 - 1)));
+        std::istringstream iss(line.substr(t2 + 1));
+        std::vector<uint32_t> prompt_ids;
+        uint32_t tid = 0;
+        while (iss >> tid) prompt_ids.push_back(tid);
+        if (prompt_ids.empty()) continue;
+
+        engine.reset_kv();
+        auto res = engine.generate_tokens(prompt_ids, max_new, sampling);
+        ofs << item_id << '\t' << res.finish_reason << '\t';
+        for (size_t i = 0; i < res.generated_tokens.size(); ++i) {
+            if (i > 0) ofs << ' ';
+            ofs << res.generated_tokens[i];
+        }
+        ofs << '\n';
+        ofs.flush();
+        count++;
+        std::printf("[batch %2zu] %-14s prompt=%4zu gen=%3zu reason=%-6s ttft=%.1fms\n",
+                    count, item_id.c_str(), prompt_ids.size(),
+                    res.generated_tokens.size(), res.finish_reason.c_str(), res.ttft_ms);
+        std::fflush(stdout);
+    }
+    auto t1 = Clock::now();
+    std::printf("Batch eval complete: %zu items in %.2f s -> %s\n",
+                count, ms_since(t0, t1) / 1000.0, out_tsv.c_str());
     return 0;
 }
 
@@ -358,6 +440,8 @@ int main(int argc, char** argv) {
     bool do_bench = false;
     bool do_verify_ref = false;
     std::string eval_pos_in, eval_pos_out;
+    std::string eval_ppl_file;
+    std::string batch_eval_in, batch_eval_out;
     bool max_seq_set = false;
     uint32_t max_tokens = 128;
     uint32_t verify_steps = 16;
@@ -388,6 +472,16 @@ int main(int argc, char** argv) {
         } else if (arg == "--max-seq") {
             opts.max_seq = static_cast<uint32_t>(std::stoul(need_val("--max-seq")));
             max_seq_set = true;
+        } else if (arg == "--prefill-chunk") {
+            opts.prefill_chunk = static_cast<uint32_t>(std::stoul(need_val("--prefill-chunk")));
+        } else if (arg == "--no-wy-prefill") {
+            opts.enable_wy_prefill = false;
+        } else if (arg == "--no-q5k-unpack") {
+            opts.enable_q5k_unpack = false;
+        } else if (arg == "--no-q6k-unpack") {
+            opts.enable_q6k_unpack = false;
+        } else if (arg == "--no-q6k-lmhead") {
+            opts.enable_q6k_lmhead_unpack = false;
         } else if (arg == "--temp") {
             sampling.temperature = std::stof(need_val("--temp"));
         } else if (arg == "--top-p") {
@@ -405,6 +499,11 @@ int main(int argc, char** argv) {
         } else if (arg == "--eval-pos") {
             eval_pos_in = need_val("--eval-pos <in.txt>");
             eval_pos_out = need_val("--eval-pos <out.bin>");
+        } else if (arg == "--eval-ppl") {
+            eval_ppl_file = need_val("--eval-ppl <tokens.txt>");
+        } else if (arg == "--batch-eval") {
+            batch_eval_in = need_val("--batch-eval <in.tsv>");
+            batch_eval_out = need_val("--batch-eval <out.tsv>");
         } else if (arg == "-h" || arg == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -432,6 +531,16 @@ int main(int argc, char** argv) {
 
     if (!eval_pos_in.empty()) {
         int rc = run_eval_positions(engine, eval_pos_in, eval_pos_out);
+        if (rc != 0) return rc;
+    }
+
+    if (!eval_ppl_file.empty()) {
+        int rc = run_eval_ppl(engine, eval_ppl_file);
+        if (rc != 0) return rc;
+    }
+
+    if (!batch_eval_in.empty()) {
+        int rc = run_batch_eval(engine, batch_eval_in, batch_eval_out, sampling);
         if (rc != 0) return rc;
     }
 

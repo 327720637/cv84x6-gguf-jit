@@ -1,0 +1,47 @@
+The history of modern computing is inseparable from advances in semiconductor fabrication and architectural parallelism. Early general-purpose machines executed scalar instructions sequentially from magnetic core memory, constrained primarily by cycle time and register count. Over the following decades, pipelining, out-of-order execution, and deep cache hierarchies unlocked orders-of-magnitude gains in single-thread throughput, while vector units and graphics processors opened the door to data-parallel numerical workloads.
+
+在大规模语言模型的端侧部署实践中，计算瓶颈与访存瓶颈往往呈现截然不同的特征。在预填充（Prefill）阶段，模型需要同时处理数百甚至数千个输入词元，矩阵乘法具有较高的算术强度，因此性能主要受限于张量计算单元的峰值算力与片上局部存储的分块调度效率；而在自回归解码（Decode）阶段，每生成一个新词元只需读取整张权重表完成一次矩阵向量乘，算术强度骤降，实际吞吐几乎完全由片外 DDR 内存的有效带宽决定。
+
+Quantization bridges the gap between high-precision training and resource-constrained inference. Uniform symmetric quantization maps floating-point weights onto equally spaced integer grids using a single scale factor per channel or per group, which simplifies hardware dequantization logic. By contrast, mixed-precision block formats such as K-quants allocate extra bits and finer group granularity to sensitive projections—such as down-projection matrices, value heads, and output embeddings—while keeping less sensitive layers at four bits per weight.
+
+混合注意力架构是近年来长上下文序列建模的重要演进方向。以 Qwen3.5 为代表的混合网络在大部分层中使用线性复杂度的门控 Delta 规则（Gated DeltaNet），仅以固定间隔保留少量具备完整键值缓存的全注意力层。这种设计在保持强长程检索与推理能力的同时，将键值缓存的显存占用压缩至传统纯 Transformer 模型的四分之一，使数万词元上下文的端侧常驻成为可能。
+
+From a numerical stability standpoint, matrixizing recurrent state updates into chunkwise forms requires careful attention to triangular inversions. When keys within a chunk are strongly correlated, naive Neumann series expansions can amplify high-order powers and overflow narrow floating-point formats such as bfloat16. Block-recursive inversion avoids this pitfall by expressing the inverse of a unit lower-triangular matrix through hierarchical Schur complements, keeping every intermediate submatrix well-conditioned and naturally suited to dense matrix-multiply hardware.
+
+在嵌入式人工智能芯片的软件栈设计中，消除离线静态编译与重型运行时依赖能够显著缩短新模型从开源发布到真机可用的交付周期。传统离线编译链路通常需要针对特定模型结构、序列长度和批大小分别生成庞大的二进制指令包，一旦上游社区推出新架构或调整词表规模，就必须重新经历数小时的图转换与编译验证。相比之下，运行时轻量即时指令生成架构直接解析标准权重容器，在设备端秒级完成多核指令拼装与地址重定位，实现了模型文件的即拿即跑。
+
+Operating systems manage shared physical accelerators through strict memory isolation and command-queue synchronization. On heterogeneous system-on-chip platforms, contiguous device buffers allocated through ION or DMA-BUF heaps allow host processors and neural processing units to exchange tensors without redundant page copies. However, because device memory may retain arbitrary bit patterns from previous processes—including signaling NaNs or infinities—production inference engines must deterministically initialize all recurrent states and masked cache regions before launching their first kernel.
+
+自然科学中的许多守恒定律都与时空对称性存在深刻联系。诺特定理指出，物理系统作用量的每一种连续对称性都对应一个守恒量：时间平移不变性导出能量守恒，空间平移不变性导出动量守恒，而空间旋转不变性则导出角动量守恒。这一简洁而优雅的数学框架不仅统一了经典力学与电动力学，也成为现代规范场论与粒子物理标准模型的基石。
+
+In software verification, distinguishing between representational error and numerical implementation error is essential when evaluating quantized inference engines. Comparing an on-device accelerator against its own upstream dequantized floating-point reference isolates compiler, rounding, and kernel bugs. Separately anchoring multiple quantized pipelines against the original bfloat16 teacher checkpoint reveals the true end-to-end quality trade-offs introduced by different calibration algorithms, bitwidth budgets, and group sizes.
+
+城市公共交通网络的规划需要综合考量人口密度、通勤流向、地形条件与财政可持续性。高运量轨道交通适合承担中心城区与大型居住区之间的主干客流，而地面快速公交与微循环接驳线路则负责填补“最后一公里”的覆盖空白。通过实时客流数据动态优化发车间隔与换乘衔接，可以在不增加基础设施投入的前提下显著提升整体出行效率与乘客满意度。
+
+Compiler engineers analyzing hardware bottlenecks rely heavily on the Roofline performance model. By plotting attainable operations per second against operational intensity (operations per byte transferred from external memory), the Roofline ceiling immediately reveals whether a kernel is memory-bound or compute-bound. Optimizing a memory-bound kernel requires reducing bytes moved—through tighter weight compression, activation fusion, or on-chip unpacking—whereas accelerating a compute-bound kernel demands larger tile dimensions, higher vector lane utilization, and careful overlap between DMA transfers and arithmetic units.
+
+海洋生态系统覆盖了地球表面超过百分之七十的面积，在全球碳循环与气候调节中发挥着不可替代的作用。表层浮游植物通过光合作用吸收大量二氧化碳，构成海洋食物网的初级生产力基础；深海热液喷口附近则存在着不依赖阳光、依靠化能合成细菌维系的独特生物群落。保护海洋生物多样性不仅关乎渔业资源的可持续利用，也直接影响全球气候系统的长期稳定。
+
+Modern BPE tokenizers encode arbitrary UTF-8 byte streams without out-of-vocabulary failures by starting from a base alphabet of 256 byte tokens and iteratively merging the most frequent adjacent pairs learned on a large multilingual training corpus. Special control tokens—such as conversation turn delimiters and reasoning mode markers—must be parsed atomically before regular merge rules are applied so that prompt templates remain exact across C++ and Python runtimes.
+
+工业质量管理体系强调“预防为主、数据驱动、闭环验证”。在复杂硬件与软件协同交付的项目中，仅凭主观体验或零散样例往往难以发现边界条件下的潜在缺陷。建立覆盖单元测试、内存安全消毒、长上下文压力测试以及客观自动化能力评测的多层门禁，能够以可复现、可量化的数据作为发布依据，大幅降低线上故障率与维护成本。
+
+Astronomy entered a new observational era with the deployment of space-based infrared observatories capable of peering through dense interstellar dust clouds. By capturing redshifted light emitted only a few hundred million years after the Big Bang, astronomers can measure the chemical enrichment of early galaxies, trace the assembly of supermassive black holes, and characterize atmospheric molecules on temperate exoplanets orbiting distant red dwarf stars.
+
+密码学是现代数字通信与电子商务信任体系的底层支柱。非对称加密算法利用大整数分解或椭圆曲线离散对数等计算难题，实现了开放网络环境下的安全密钥协商与数字签名；对称分组密码则以极高的吞吐量保护海量传输数据的机密性与完整性。随着量子计算研究的持续推进，抗量子密码标准的平滑迁移正成为全球信息安全工程的重要议题。
+
+Materials science explores how atomic-scale crystal structures govern macroscopic mechanical, thermal, and electrical properties. Alloying trace elements into pure metals introduces lattice distortions that impede dislocation motion, dramatically raising yield strength without sacrificing ductility. Meanwhile, two-dimensional layered materials such as graphene and transition-metal dichalcogenides exhibit tunable band structures that enable ultra-fast photodetectors and low-power flexible electronics.
+
+传统建筑技艺往往凝结了数代工匠对当地气候与材料的深刻理解。江南水乡的粉墙黛瓦配合深挑檐与天井布局，既能在梅雨季节有效防潮排水，又能在炎夏形成自然的拔风散热通道；而西北黄土高原的窑洞则充分利用厚重土层的热惰性，实现冬暖夏凉的低能耗居住体验。
+
+Distributed consensus protocols such as Raft and Paxos allow replicated state machines to remain consistent even when individual servers crash or network links suffer transient partitions. By electing a single leader per term and requiring a strict majority quorum before committing each log entry, these protocols prevent split-brain divergence and guarantee linearizable reads and writes for mission-critical metadata stores.
+
+农业科技的进步从良种选育、精准灌溉到病虫害绿色防控，全方位提升了粮食生产的抗风险能力。通过卫星遥感与田间传感器监测土壤墒情和作物长势，农户可以按需实施水肥一体化管理，在减少化肥流失、保护地下水环境的同时，实现单位面积产量与农产品品质的双重提升。
+
+Numerical linear algebra forms the backbone of scientific simulation, robotics, and machine learning. Factorizations such as QR, Cholesky, and singular value decomposition transform ill-conditioned linear systems into triangular or orthogonal forms that can be solved stably in floating-point arithmetic. Blocking these factorizations to operate on level-3 BLAS matrix-matrix primitives allows implementations to approach peak hardware throughput on both CPUs and specialized tensor cores.
+
+音乐声学研究表明，不同乐器之所以在演奏同一音高时呈现迥异的音色，关键在于泛音列的相对强弱分布以及起振瞬态的包络特征。弦乐器通过弓弦摩擦产生丰富的连续谐波，管乐器依靠空气柱驻波塑造明亮的共振峰，而打击乐器则往往带有非谐波频谱成分，为交响编配带来鲜明的节奏张力与空间层次。
+
+Modern power grids are transitioning from centralized fossil-fuel generation toward distributed renewable sources such as utility-scale solar arrays and offshore wind turbines. Because inverter-based resources lack the physical rotational inertia of synchronous steam turbines, grid operators increasingly deploy grid-forming inverters and utility battery storage systems to stabilize frequency fluctuations within milliseconds during transmission faults.
+
+在现代航空航天工程中，轻量化复合材料与精密热防护系统的结合极大拓展了飞行器的任务包线。碳纤维增强树脂基复合材料不仅具备优异的比强度和抗疲劳性能，还能通过铺层角度的定向设计精准控制机翼在气动载荷下的扭转耦合变形；而在再入大气层的极端气动加热环境中，陶瓷基防热瓦与烧蚀涂层则成为保障航天器结构安全的关键屏障。
