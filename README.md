@@ -13,5 +13,36 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎实验仓库：**不�
 
 ## PoC 阶段规划（目标模型：`Qwen3-0.6B-Q4_K_M.gguf`）
 
-- [ ] **Phase 1（M1）**：纯 C++17 CV84X6 ISA 编码器 + GGUF v3 解析与 `Q4_K`/`Q6_K` 权重重排 + 裸 `bmlib` `MULTI_FULLNET` 运行时 + 任意 `(M, K, N)` 4 核 `dq2 W4-g32`（及 `W8-g32`）指令流生成器；EVB 实测 `Qwen3-0.6B-Q4_K_M.gguf` 真实权重矩阵 `cos >= 0.9995`、带宽 `>= 90 GB/s`。
-- [ ] **Phase 2（M2 + M3）**：补齐单 Transformer Layer 全部 4 核算子生成器（RMSNorm/QK-Norm、RoPE、GQA FlashAttention + KV Cache、SwiGLU、Residual Add）→ 单次 `MULTI_FULLNET` 跑通第 0 层（`cos >= 0.999`）→ CMD Patching 展开 28 层 + `embed`/`lm_head` + 采样循环，EVB 端到端零 `tpu-mlir` 连续生成 128+ tokens（加载 `< 2 s`，与 `llama.cpp` Top-1 一致率 `>= 90%`，实测 tok/s 对比 `fused4` 基线）。
+- [x] **Phase 1（M1）**：纯 C++17 CV84X6 ISA 编码器 + GGUF v3 解析与 `Q4_K`/`Q6_K` 权重重排 + 裸 `bmlib` `MULTI_FULLNET` 运行时 + 任意 `(M, K, N)` 4 核 `dq2 W4-g32`（及 `W8-g32`）指令流生成器。
+- [x] **Phase 2（M2 + M3）**：4 核 `RMSNorm`（含 QK-Norm）、`NEOX RoPE`、`GQA Online FlashAttention` + 持久化 ION KV Cache、`SwiGLU`、`Residual Add` 单层单发射编排；8 核 ARM 并行重排、28 层 CMD Patching 融合单发射（29 groups / token）、纯 C++17 BPE Tokenizer 与端到端 CLI `cv84x6_gguf_run`。
+
+## 构建与运行
+
+### 宿主机单测（无 `bmlib` 依赖）
+
+```bash
+# Release
+cmake -S . -B build-host-release -DCMAKE_BUILD_TYPE=Release
+cmake --build build-host-release -j8
+ctest --test-dir build-host-release --output-on-failure
+
+# Debug + ASan / UBSan / LSan
+cmake -S . -B build-host-asan -DCMAKE_BUILD_TYPE=Debug -DCV84X6_ENABLE_SANITIZERS=ON
+cmake --build build-host-asan -j8
+ASAN_OPTIONS=detect_leaks=1:strict_string_checks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+  ctest --test-dir build-host-asan --output-on-failure
+```
+
+### EVB（aarch64，仅链接 `libbmlib.so.0`）
+
+```bash
+cmake -S . -B build-evb -DCMAKE_BUILD_TYPE=Release -DCV84X6_ENABLE_BMLIB=ON
+cmake --build build-evb -j8
+ctest --test-dir build-evb --output-on-failure
+
+# 端到端对话 / 多轮 / 基准 / 28 层精度对拍
+./build-evb/cv84x6_gguf_run Qwen3-0.6B-Q4_K_M.gguf --prompt "你好！" --max-tokens 128
+./build-evb/cv84x6_gguf_run Qwen3-0.6B-Q4_K_M.gguf --turn "第一轮" --turn "第二轮" --max-tokens 128
+./build-evb/cv84x6_gguf_run Qwen3-0.6B-Q4_K_M.gguf --bench
+./build-evb/cv84x6_gguf_run Qwen3-0.6B-Q4_K_M.gguf --verify-ref --verify-steps 16
+```

@@ -120,9 +120,13 @@ public:
     const GgufTensorInfo* find_tensor(const std::string& name) const;
     const std::vector<GgufTensorInfo>& tensors() const { return tensors_; }
 
-    // Lazy extraction of tokenizer vocabulary strings (for Phase 2)
+    // Lazy extraction of tokenizer vocabulary, merges, and token types
     bool read_tokenizer_tokens(std::vector<std::string>& out_tokens,
                                std::string* err_msg = nullptr) const;
+    bool read_tokenizer_merges(std::vector<std::string>& out_merges,
+                               std::string* err_msg = nullptr) const;
+    bool read_tokenizer_token_types(std::vector<int32_t>& out_types,
+                                    std::string* err_msg = nullptr) const;
 
 private:
     bool parse_buffer(std::string* err_msg);
@@ -138,6 +142,8 @@ private:
     uint32_t alignment_ = 32;
     size_t data_start_ = 0;
     size_t tokens_array_offset_ = 0;
+    size_t merges_array_offset_ = 0;
+    size_t token_types_array_offset_ = 0;
 
     ModelConfig model_cfg_;
     TokenizerMeta tok_meta_;
@@ -173,6 +179,9 @@ Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32
 
 // Dispatch helper: repacks any supported 2D quantized GGUF tensor into Dq2PackedWeight
 Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info);
+
+// Multi-threaded repacker for large 2D tensors (e.g., 151936x1024 token_embd -> lm_head)
+Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int num_threads = 0);
 
 // Exact CPU simulator of CV84X6 hardware dq2: bf16((q - zp_bf16) * scale_bf16)
 std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed);
