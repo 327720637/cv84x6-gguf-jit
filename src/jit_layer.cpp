@@ -94,11 +94,33 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
     const uint32_t gdn_val_dim = cfg.gdn_num_v_heads * cfg.gdn_head_dim;
     const uint32_t gdn_conv_dim = 2u * gdn_key_dim + gdn_val_dim;
 
-    // Initial 4-core barrier ensures clean start across all cores
-    cmd.emit_all_cores_barrier(next_msg());
+    // Initial 4-core barrier ensures clean start across all cores (skipped when previous layer ended with barrier)
+    if (!cfg.skip_start_barrier) {
+        cmd.emit_all_cores_barrier(next_msg());
+    }
 
-    // 1. Input RMSNorm: hidden -> norm
-    {
+    // 1. Input RMSNorm (or fused previous-layer ResidualAdd 2 + Input RMSNorm!): hidden (+ proj_tmp) -> norm
+    if (cfg.fuse_input_res_norm) {
+        ResidualRmsNormConfig rrn;
+        rrn.M = cfg.M;
+        rrn.hidden = cfg.hidden_size;
+        rrn.eps = cfg.rms_eps;
+        rrn.tag_a = kTagActNeuron;
+        rrn.tag_b = kTagActNeuron;
+        rrn.tag_weight = kTagLayerWeights;
+        rrn.tag_hidden_out = kTagActNeuron;
+        rrn.tag_norm_out = kTagActNeuron;
+        rrn.offset_a = cfg.neuron.hidden;
+        rrn.offset_b = cfg.neuron.proj_tmp;
+        rrn.offset_weight = cfg.weights.attn_norm_w;
+        rrn.offset_hidden_out = cfg.neuron.hidden;
+        rrn.offset_norm_out = cfg.neuron.norm;
+        rrn.weight_role = PatchRole::Weight;
+        rrn.patch_slot_id = kSlotAttnNormW;
+        rrn.emit_end_barrier = true;
+        rrn.barrier_msg_id = next_msg();
+        emit_residual_rmsnorm_4core(cmd, rrn);
+    } else {
         RmsNormConfig rn;
         rn.M = cfg.M;
         rn.hidden = cfg.hidden_size;
@@ -238,7 +260,8 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                     cfg.neuron.attn_out, cfg.neuron.proj_tmp,
                     cfg.weights.ssm_out_w, cfg.weights.ssm_out_q, kSlotGdnOutProj, /*end_barrier=*/true);
     } else {
-        // 2. Q (or interleaved [Q, Gate]), K, V projections (shared-input fused multi-projection!)
+        // 2. Q (or interleaved [Q, Gate]), K, V projections (shared-input fused multi-projection + fused bias!)
+        bool qkv_bias_fused = false;
         if (cfg.use_multi_proj) {
             Dq2MultiMatMulConfig multi;
             multi.M = cfg.M;
@@ -250,16 +273,20 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
             multi.projs = {
                 {q_proj_dim, cfg.quant.group_size, cfg.quant.q_bits, false,
                  kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
-                 cfg.neuron.q, cfg.weights.q_q, cfg.weights.q_w, kSlotQProj},
+                 cfg.neuron.q, cfg.weights.q_q, cfg.weights.q_w, kSlotQProj,
+                 cfg.has_q_bias, kTagLayerWeights, cfg.weights.q_b, kSlotQBias},
                 {kv_dim, cfg.quant.group_size, cfg.quant.k_bits, false,
                  kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
-                 cfg.neuron.k, cfg.weights.k_q, cfg.weights.k_w, kSlotKProj},
+                 cfg.neuron.k, cfg.weights.k_q, cfg.weights.k_w, kSlotKProj,
+                 cfg.has_k_bias, kTagLayerWeights, cfg.weights.k_b, kSlotKBias},
                 {kv_dim, cfg.quant.group_size, cfg.quant.v_bits, false,
                  kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
-                 cfg.neuron.v, cfg.weights.v_q, cfg.weights.v_w, kSlotVProj},
+                 cfg.neuron.v, cfg.weights.v_q, cfg.weights.v_w, kSlotVProj,
+                 cfg.has_v_bias, kTagLayerWeights, cfg.weights.v_b, kSlotVBias},
             };
             emit_dq2_multi_matmul_4core(cmd, multi);
             cmd.emit_all_cores_barrier(next_msg());
+            qkv_bias_fused = true;
         } else {
             emit_linear(cfg.hidden_size, q_proj_dim, cfg.quant.q_bits,
                         cfg.neuron.norm, cfg.neuron.q,
@@ -272,8 +299,8 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                         cfg.weights.v_w, cfg.weights.v_q, kSlotVProj, /*end_barrier=*/true);
         }
 
-        // 2b. Optional Q/K/V F32 biases (e.g. Qwen2 / Qwen2.5)
-        if (cfg.has_q_bias || cfg.has_k_bias || cfg.has_v_bias) {
+        // 2b. Optional Q/K/V F32 biases (fallback when multi_proj is disabled)
+        if (!qkv_bias_fused && (cfg.has_q_bias || cfg.has_k_bias || cfg.has_v_bias)) {
             if (cfg.has_q_bias) {
                 BiasAddConfig bq;
                 bq.M = cfg.M;
@@ -513,8 +540,8 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                 cfg.neuron.swiglu, cfg.neuron.proj_tmp,
                 cfg.weights.down_w, cfg.weights.down_q, kSlotDownProj, /*end_barrier=*/true);
 
-    // 10. Residual Add 2: hidden = hidden + proj_tmp
-    {
+    // 10. Residual Add 2: hidden = hidden + proj_tmp (skipped when fused into next layer's / head's RMSNorm!)
+    if (!cfg.skip_end_residual) {
         ResidualAddConfig add;
         add.M = cfg.M;
         add.hidden = cfg.hidden_size;
@@ -601,10 +628,31 @@ size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
 
 MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg) {
     MultiCoreCmdBuffer cmd;
-    cmd.emit_all_cores_barrier(0x18);
+    if (!cfg.skip_start_barrier) {
+        cmd.emit_all_cores_barrier(0x18);
+    }
 
-    // 1. Final output_norm: [M, hidden] -> norm_tmp [M, hidden]
-    {
+    // 1. Final output_norm (or fused last-layer ResidualAdd 2 + output_norm!): [M, hidden] -> norm_tmp
+    if (cfg.fuse_input_res_norm) {
+        ResidualRmsNormConfig rrn;
+        rrn.M = cfg.M;
+        rrn.hidden = cfg.hidden_size;
+        rrn.eps = cfg.rms_eps;
+        rrn.tag_a = cfg.tag_input;
+        rrn.tag_b = cfg.tag_input;
+        rrn.tag_weight = cfg.tag_head_weights;
+        rrn.tag_hidden_out = cfg.tag_input;
+        rrn.tag_norm_out = cfg.tag_norm_tmp;
+        rrn.offset_a = cfg.offset_input;
+        rrn.offset_b = cfg.offset_res_b;
+        rrn.offset_weight = cfg.offset_output_norm_w;
+        rrn.offset_hidden_out = cfg.offset_input;
+        rrn.offset_norm_out = cfg.offset_norm_tmp;
+        rrn.weight_role = PatchRole::None;
+        rrn.emit_end_barrier = true;
+        rrn.barrier_msg_id = 0x19;
+        emit_residual_rmsnorm_4core(cmd, rrn);
+    } else {
         RmsNormConfig rn;
         rn.M = cfg.M;
         rn.hidden = cfg.hidden_size;

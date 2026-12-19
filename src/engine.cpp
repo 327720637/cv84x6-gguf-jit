@@ -597,10 +597,23 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
     auto rm_layout = plan_rope_mask_layout(1u, mc.effective_rotary_dim(), kv_bucket);
 
     // Build only unique templates per LayerQuantSpec (2-4 total even for 32-layer Qwen3.5!)
-    std::vector<std::pair<LayerQuantSpec, MultiCoreCmdBuffer>> templates;
-    auto find_or_jit_template = [&](const LayerQuantSpec& q) -> const MultiCoreCmdBuffer& {
+    struct DecTmplKey {
+        LayerQuantSpec q;
+        bool skip_start = false;
+        bool fuse_in_res = false;
+        bool skip_end_res = false;
+        bool operator==(const DecTmplKey& o) const {
+            return q == o.q && skip_start == o.skip_start &&
+                   fuse_in_res == o.fuse_in_res && skip_end_res == o.skip_end_res;
+        }
+    };
+    std::vector<std::pair<DecTmplKey, MultiCoreCmdBuffer>> templates;
+    auto find_or_jit_template = [&](uint32_t layer_idx, const LayerQuantSpec& q) -> const MultiCoreCmdBuffer& {
+        const bool do_inter = opts_.enable_fused_res_norm && (mc.n_layers > 1u);
+        DecTmplKey tk{q, do_inter && (layer_idx > 0u), do_inter && (layer_idx > 0u),
+                      do_inter && (layer_idx + 1u < mc.n_layers)};
         for (const auto& kv : templates) {
-            if (kv.first == q) return kv.second;
+            if (kv.first == tk) return kv.second;
         }
         TransformerLayerConfig lcfg;
         lcfg.M = 1u;
@@ -625,10 +638,13 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
         lcfg.use_fused_swiglu = opts_.enable_fused_swiglu;
         lcfg.use_fused_res_norm = opts_.enable_fused_res_norm;
         lcfg.use_k_outer_resident_y = opts_.enable_k_outer_resident_y;
+        lcfg.skip_start_barrier = tk.skip_start;
+        lcfg.fuse_input_res_norm = tk.fuse_in_res;
+        lcfg.skip_end_residual = tk.skip_end_res;
         lcfg.quant = q;
         lcfg.neuron = neuron_layout_;
         lcfg.rope_mask = rm_layout;
-        templates.emplace_back(q, jit_transformer_layer_4core(lcfg));
+        templates.emplace_back(tk, jit_transformer_layer_4core(lcfg));
         return templates.back().second;
     };
 
@@ -647,7 +663,7 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
     for (uint32_t l = 0; l < mc.n_layers; ++l) {
         if (layer_quants_[l].is_gdn) {
             if (need_init_gdn_cache) {
-                gdn_decode_layer_cmds_[l] = find_or_jit_template(layer_quants_[l]);
+                gdn_decode_layer_cmds_[l] = find_or_jit_template(l, layer_quants_[l]);
                 uint64_t gidx = static_cast<uint64_t>(gdn_layer_index_[l]);
                 patch_gdn_layer_cmd_buffer(gdn_decode_layer_cmds_[l], layer_offsets_[l],
                                            gidx * gdn_conv_layer_stride_bytes_,
@@ -655,7 +671,7 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
             }
             ptrs.push_back(&gdn_decode_layer_cmds_[l]);
         } else {
-            fa_layer_cmds.push_back(find_or_jit_template(layer_quants_[l]));
+            fa_layer_cmds.push_back(find_or_jit_template(l, layer_quants_[l]));
             uint64_t fidx = static_cast<uint64_t>(fa_layer_index_[l]);
             uint64_t kv_off = fidx * kv_layer_stride_bytes_;
             patch_layer_cmd_buffer(fa_layer_cmds.back(), layer_offsets_[l], kv_off, kv_off);
@@ -694,10 +710,23 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, ui
     const auto& mc = gguf_.model_config();
     auto rm_layout = plan_rope_mask_layout(M, mc.effective_rotary_dim(), kv_bucket);
 
-    std::vector<std::pair<LayerQuantSpec, MultiCoreCmdBuffer>> templates;
-    auto find_or_jit_template = [&](const LayerQuantSpec& q) -> const MultiCoreCmdBuffer& {
+    struct PpTmplKey {
+        LayerQuantSpec q;
+        bool skip_start = false;
+        bool fuse_in_res = false;
+        bool skip_end_res = false;
+        bool operator==(const PpTmplKey& o) const {
+            return q == o.q && skip_start == o.skip_start &&
+                   fuse_in_res == o.fuse_in_res && skip_end_res == o.skip_end_res;
+        }
+    };
+    std::vector<std::pair<PpTmplKey, MultiCoreCmdBuffer>> templates;
+    auto find_or_jit_template = [&](uint32_t layer_idx, const LayerQuantSpec& q) -> const MultiCoreCmdBuffer& {
+        const bool do_inter = opts_.enable_fused_res_norm && (mc.n_layers > 1u);
+        PpTmplKey tk{q, do_inter && (layer_idx > 0u), do_inter && (layer_idx > 0u),
+                     do_inter && (layer_idx + 1u < mc.n_layers)};
         for (const auto& kv : templates) {
-            if (kv.first == q) return kv.second;
+            if (kv.first == tk) return kv.second;
         }
         TransformerLayerConfig lcfg;
         lcfg.M = M;
@@ -722,10 +751,13 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, ui
         lcfg.use_fused_swiglu = opts_.enable_fused_swiglu;
         lcfg.use_fused_res_norm = opts_.enable_fused_res_norm;
         lcfg.use_k_outer_resident_y = opts_.enable_k_outer_resident_y;
+        lcfg.skip_start_barrier = tk.skip_start;
+        lcfg.fuse_input_res_norm = tk.fuse_in_res;
+        lcfg.skip_end_residual = tk.skip_end_res;
         lcfg.quant = q;
         lcfg.neuron = neuron_layout_;
         lcfg.rope_mask = rm_layout;
-        templates.emplace_back(q, jit_transformer_layer_4core(lcfg));
+        templates.emplace_back(tk, jit_transformer_layer_4core(lcfg));
         return templates.back().second;
     };
 
@@ -735,7 +767,7 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, ui
     ptrs.reserve(mc.n_layers);
 
     for (uint32_t l = 0; l < mc.n_layers; ++l) {
-        layer_cmds.push_back(find_or_jit_template(layer_quants_[l]));
+        layer_cmds.push_back(find_or_jit_template(l, layer_quants_[l]));
         if (layer_quants_[l].is_gdn) {
             uint64_t gidx = static_cast<uint64_t>(gdn_layer_index_[l]);
             patch_gdn_layer_cmd_buffer(layer_cmds.back(), layer_offsets_[l],

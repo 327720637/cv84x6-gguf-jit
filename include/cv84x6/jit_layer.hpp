@@ -192,6 +192,12 @@ struct TransformerLayerConfig {
     bool use_fused_res_norm = true;      // Fused ResidualAdd + RMSNorm
     bool use_k_outer_resident_y = true;  // K-outer resident-Y multi-K tiling (down_proj 1x weight pass)
 
+    // Inter-layer fusion controls (fuse ResidualAdd 2 of layer i with Input RMSNorm of layer i+1
+    // and eliminate redundant layer-start barrier; default false for standalone single-layer callers)
+    bool skip_start_barrier = false;
+    bool fuse_input_res_norm = false;
+    bool skip_end_residual = false;
+
     LayerQuantSpec quant;
     NeuronLayout neuron;
     RopeMaskLayout rope_mask;
@@ -215,6 +221,11 @@ struct OutputHeadConfig {
     uint64_t offset_input = 0; // Points to token hidden state [M, hidden_size] BF16
     uint8_t tag_norm_tmp = kTagActNeuron;
     uint64_t offset_norm_tmp = 0;
+
+    // Optional inter-layer fusion with last layer's down_proj output (proj_tmp)
+    bool skip_start_barrier = false;
+    bool fuse_input_res_norm = false;
+    uint64_t offset_res_b = 0; // Points to last layer's proj_tmp [M, hidden_size] BF16
 
     uint8_t tag_head_weights = kTagHeadWeights;
     uint64_t offset_output_norm_w = 0; // F32 [hidden_size]

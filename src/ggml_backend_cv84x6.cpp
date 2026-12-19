@@ -18,11 +18,13 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -64,9 +66,143 @@ inline int env_int(const char* name, int def_val) {
     return std::atoi(v);
 }
 
+static std::atomic<uint64_t> g_prof_set_calls{0};
+static std::atomic<uint64_t> g_prof_set_ns{0};
+static std::atomic<uint64_t> g_prof_set_bytes{0};
+static bool g_prof_enabled_global = false;
+
 #ifdef CV84X6_ENABLE_BMLIB
-// Fast F32 <-> BF16 conversion (NEON-accelerated on aarch64 EVB)
-void f32_to_bf16_vec(const float* src, uint16_t* dst, size_t n) {
+// ============================================================================
+// Lightweight 4-Worker C++17 Thread Pool (zero extra .so dep, RAII clean exit)
+// ============================================================================
+
+class SimpleThreadPool {
+public:
+    SimpleThreadPool() = default;
+    ~SimpleThreadPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_work_.notify_all();
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    SimpleThreadPool(const SimpleThreadPool&) = delete;
+    SimpleThreadPool& operator=(const SimpleThreadPool&) = delete;
+
+    void parallel_for(size_t total, size_t min_chunk, const std::function<void(size_t, size_t)>& fn) {
+        if (total == 0) return;
+        const size_t max_threads = std::min<size_t>(4u, std::max<size_t>(1u, std::thread::hardware_concurrency()));
+        if (max_threads <= 1u || total < min_chunk * 2u) {
+            fn(0, total);
+            return;
+        }
+        const size_t n_chunks = std::min<size_t>(max_threads, (total + min_chunk - 1u) / min_chunk);
+        if (n_chunks <= 1u) {
+            fn(0, total);
+            return;
+        }
+
+        std::lock_guard<std::mutex> call_lk(call_mu_);
+        ensure_started(max_threads - 1u);
+
+        const size_t base = total / n_chunks;
+        const size_t rem = total % n_chunks;
+        auto range_of = [&](size_t idx, size_t& b, size_t& e) {
+            b = idx * base + std::min(idx, rem);
+            e = b + base + (idx < rem ? 1u : 0u);
+        };
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cur_fn_ = &fn;
+            cur_total_ = total;
+            cur_n_chunks_ = n_chunks;
+            pending_ = n_chunks - 1u;
+            ++gen_;
+        }
+        cv_work_.notify_all();
+
+        // Calling thread executes chunk 0 while worker threads execute chunks 1..n_chunks-1
+        size_t b0 = 0, e0 = 0;
+        range_of(0, b0, e0);
+        fn(b0, e0);
+
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&]() { return pending_ == 0; });
+        cur_fn_ = nullptr;
+    }
+
+private:
+    void ensure_started(size_t n_bg) {
+        if (!workers_.empty()) return;
+        workers_.reserve(n_bg);
+        for (size_t wi = 0; wi < n_bg; ++wi) {
+            workers_.emplace_back([this, wi]() { worker_loop(wi + 1u); });
+        }
+    }
+
+    void worker_loop(size_t chunk_idx) {
+        uint64_t seen_gen = 0;
+        for (;;) {
+            const std::function<void(size_t, size_t)>* fn = nullptr;
+            size_t total = 0;
+            size_t n_chunks = 0;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
+                if (stop_) return;
+                seen_gen = gen_;
+                if (chunk_idx >= cur_n_chunks_) continue;
+                fn = cur_fn_;
+                total = cur_total_;
+                n_chunks = cur_n_chunks_;
+            }
+            const size_t base = total / n_chunks;
+            const size_t rem = total % n_chunks;
+            const size_t b = chunk_idx * base + std::min(chunk_idx, rem);
+            const size_t e = b + base + (chunk_idx < rem ? 1u : 0u);
+            (*fn)(b, e);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                if (--pending_ == 0) {
+                    cv_done_.notify_one();
+                }
+            }
+        }
+    }
+
+    std::mutex call_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_work_;
+    std::condition_variable cv_done_;
+    std::vector<std::thread> workers_;
+    const std::function<void(size_t, size_t)>* cur_fn_ = nullptr;
+    size_t cur_total_ = 0;
+    size_t cur_n_chunks_ = 0;
+    size_t pending_ = 0;
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+};
+
+SimpleThreadPool& g_thread_pool() {
+    static SimpleThreadPool pool;
+    return pool;
+}
+
+// Order-preserving signed int16 key for bit-exact BF16 comparisons (-0.0 == +0.0, NaN -> INT16_MIN)
+inline int16_t bf16_order_key(uint16_t b) {
+    if ((b & 0x7FFFu) > 0x7F80u) return std::numeric_limits<int16_t>::min();
+    if (b == 0x8000u) return 0;
+    uint16_t k = (b & 0x8000u) ? static_cast<uint16_t>(b ^ 0x7FFFu) : b;
+    return static_cast<int16_t>(k);
+}
+
+// Fast F32 <-> BF16 conversion (NEON-accelerated + 4-thread pool for large vectors)
+void f32_to_bf16_range(const float* src, uint16_t* dst, size_t n) {
     size_t i = 0;
 #if defined(__aarch64__)
     const uint32x4_t bias_base = vdupq_n_u32(0x7FFFu);
@@ -88,18 +224,27 @@ void f32_to_bf16_vec(const float* src, uint16_t* dst, size_t n) {
     }
 }
 
-void bf16_to_f32_vec(const uint16_t* src, float* dst, size_t n) {
-#if defined(__aarch64__)
-    const size_t n4 = n & ~static_cast<size_t>(3u);
-#if defined(_OPENMP)
-    #pragma omp parallel for schedule(static) if(n4 >= 65536)
-#endif
-    for (size_t i = 0; i < n4; i += 4) {
-        uint16x4_t b = vld1_u16(src + i);
-        uint32x4_t u = vshll_n_u16(b, 16);
-        vst1q_u32(reinterpret_cast<uint32_t*>(dst + i), u);
+void f32_to_bf16_vec(const float* src, uint16_t* dst, size_t n) {
+    if (n >= 65536u) {
+        g_thread_pool().parallel_for(n, 16384u, [&](size_t b, size_t e) {
+            f32_to_bf16_range(src + b, dst + b, e - b);
+        });
+    } else {
+        f32_to_bf16_range(src, dst, n);
     }
-    for (size_t i = n4; i < n; ++i) {
+}
+
+void bf16_to_f32_range(const uint16_t* src, float* dst, size_t n) {
+#if defined(__aarch64__)
+    const size_t n8 = n & ~static_cast<size_t>(7u);
+    for (size_t i = 0; i < n8; i += 8) {
+        uint16x8_t b = vld1q_u16(src + i);
+        uint32x4_t lo = vshll_n_u16(vget_low_u16(b), 16);
+        uint32x4_t hi = vshll_n_u16(vget_high_u16(b), 16);
+        vst1q_u32(reinterpret_cast<uint32_t*>(dst + i), lo);
+        vst1q_u32(reinterpret_cast<uint32_t*>(dst + i + 4), hi);
+    }
+    for (size_t i = n8; i < n; ++i) {
         dst[i] = bf16_to_f32(src[i]);
     }
 #else
@@ -109,15 +254,19 @@ void bf16_to_f32_vec(const uint16_t* src, float* dst, size_t n) {
 #endif
 }
 
+void bf16_to_f32_vec(const uint16_t* src, float* dst, size_t n) {
+    if (n >= 32768u) {
+        g_thread_pool().parallel_for(n, 8192u, [&](size_t b, size_t e) {
+            bf16_to_f32_range(src + b, dst + b, e - b);
+        });
+    } else {
+        bf16_to_f32_range(src, dst, n);
+    }
+}
+
 // Bit-exact BF16 argmax matching FP32 order (handles -0.0 == +0.0 and NaN) without FP32 conversion!
 uint32_t argmax_bf16_neon(const uint16_t* logits_bf16, size_t vocab_size) {
     if (vocab_size == 0) return 0;
-    auto bf16_key = [](uint16_t b) -> int16_t {
-        if ((b & 0x7FFFu) > 0x7F80u) return std::numeric_limits<int16_t>::min(); // NaN -> lowest
-        if (b == 0x8000u) return 0; // -0.0 == +0.0
-        uint16_t k = (b & 0x8000u) ? static_cast<uint16_t>(b ^ 0x7FFFu) : b;
-        return static_cast<int16_t>(k);
-    };
 #if defined(__aarch64__)
     int16x8_t vmax = vdupq_n_s16(std::numeric_limits<int16_t>::min());
     const uint16x8_t mask_mag = vdupq_n_u16(0x7FFFu);
@@ -140,7 +289,7 @@ uint32_t argmax_bf16_neon(const uint16_t* logits_bf16, size_t vocab_size) {
     }
     int16_t best_k = vmaxvq_s16(vmax);
     for (; i < vocab_size; ++i) {
-        int16_t k = bf16_key(logits_bf16[i]);
+        int16_t k = bf16_order_key(logits_bf16[i]);
         if (k > best_k) best_k = k;
     }
     const int16x8_t vbest = vdupq_n_s16(best_k);
@@ -157,21 +306,21 @@ uint32_t argmax_bf16_neon(const uint16_t* logits_bf16, size_t vocab_size) {
         uint16x8_t eq = vceqq_s16(ks, vbest);
         if (vmaxvq_u16(eq) != 0) {
             for (size_t lane = 0; lane < 8; ++lane) {
-                if (bf16_key(logits_bf16[j + lane]) == best_k) {
+                if (bf16_order_key(logits_bf16[j + lane]) == best_k) {
                     return static_cast<uint32_t>(j + lane);
                 }
             }
         }
     }
     for (; j < vocab_size; ++j) {
-        if (bf16_key(logits_bf16[j]) == best_k) return static_cast<uint32_t>(j);
+        if (bf16_order_key(logits_bf16[j]) == best_k) return static_cast<uint32_t>(j);
     }
     return 0;
 #else
     uint32_t best_id = 0;
-    int16_t best_k = bf16_key(logits_bf16[0]);
+    int16_t best_k = bf16_order_key(logits_bf16[0]);
     for (size_t i = 1; i < vocab_size; ++i) {
-        int16_t k = bf16_key(logits_bf16[i]);
+        int16_t k = bf16_order_key(logits_bf16[i]);
         if (k > best_k) {
             best_k = k;
             best_id = static_cast<uint32_t>(i);
@@ -179,6 +328,142 @@ uint32_t argmax_bf16_neon(const uint16_t* logits_bf16, size_t vocab_size) {
     }
     return best_id;
 #endif
+}
+
+// Fast NEON BF16 Top-K scan (extracts top-K candidates in descending order, tie-break by smaller id)
+struct SampleCand {
+    int32_t id = 0;
+    float logit = 0.0f;
+};
+
+void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
+                    std::vector<SampleCand>& out) {
+    out.clear();
+    if (vocab_size == 0 || k == 0) return;
+    k = std::min(k, vocab_size);
+
+    struct HeapItem {
+        int16_t key;
+        int32_t id;
+    };
+    // Min-heap where top() is the WORST kept candidate: smaller key, or equal key with LARGER id
+    auto heap_better = [](const HeapItem& a, const HeapItem& b) -> bool {
+        return (a.key != b.key) ? (a.key > b.key) : (a.id < b.id);
+    };
+    std::vector<HeapItem> heap;
+    heap.reserve(k);
+
+    auto push_cand = [&](int16_t key, int32_t id) {
+        if (heap.size() < k) {
+            heap.push_back({key, id});
+            if (heap.size() == k) {
+                std::make_heap(heap.begin(), heap.end(), heap_better);
+            }
+            return;
+        }
+        const HeapItem cand{key, id};
+        if (heap_better(cand, heap.front())) {
+            std::pop_heap(heap.begin(), heap.end(), heap_better);
+            heap.back() = cand;
+            std::push_heap(heap.begin(), heap.end(), heap_better);
+        }
+    };
+
+    size_t i = 0;
+    for (; i < k; ++i) {
+        push_cand(bf16_order_key(logits_bf16[i]), static_cast<int32_t>(i));
+    }
+
+#if defined(__aarch64__)
+    const uint16x8_t mask_mag = vdupq_n_u16(0x7FFFu);
+    const uint16x8_t inf_mag = vdupq_n_u16(0x7F80u);
+    const uint16x8_t neg_zero = vdupq_n_u16(0x8000u);
+    const uint16x8_t zero_u = vdupq_n_u16(0u);
+    const int16x8_t zero_s = vdupq_n_s16(0);
+
+    int16_t thresh = heap.front().key;
+    int16x8_t vthresh = vdupq_n_s16(thresh);
+    for (; i + 8 <= vocab_size; i += 8) {
+        uint16x8_t v = vld1q_u16(logits_bf16 + i);
+        uint16x8_t is_nz = vceqq_u16(v, neg_zero);
+        v = vbslq_u16(is_nz, zero_u, v);
+        uint16x8_t mag = vandq_u16(v, mask_mag);
+        uint16x8_t is_nan = vcgtq_u16(mag, inf_mag);
+        uint16x8_t is_neg = vcltq_s16(vreinterpretq_s16_u16(v), zero_s);
+        uint16x8_t ku = veorq_u16(v, vandq_u16(is_neg, mask_mag));
+        int16x8_t ks = vreinterpretq_s16_u16(vbslq_u16(is_nan, neg_zero, ku));
+        // Since future ids are strictly larger than all ids in heap, only key > thresh can replace!
+        uint16x8_t gt = vcgtq_s16(ks, vthresh);
+        if (vmaxvq_u16(gt) != 0) {
+            for (size_t lane = 0; lane < 8; ++lane) {
+                int16_t key = bf16_order_key(logits_bf16[i + lane]);
+                if (key > thresh) {
+                    push_cand(key, static_cast<int32_t>(i + lane));
+                    thresh = heap.front().key;
+                    vthresh = vdupq_n_s16(thresh);
+                }
+            }
+        }
+    }
+#endif
+    for (; i < vocab_size; ++i) {
+        int16_t key = bf16_order_key(logits_bf16[i]);
+        if (key > heap.front().key) {
+            push_cand(key, static_cast<int32_t>(i));
+        }
+    }
+
+    std::sort(heap.begin(), heap.end(), heap_better);
+    out.resize(heap.size());
+    for (size_t j = 0; j < heap.size(); ++j) {
+        out[j] = {heap[j].id, bf16_to_f32(logits_bf16[heap[j].id])};
+    }
+}
+
+// Fast NEON BF16 threshold filter (extracts all elements strictly greater than cutoff_f32)
+void bf16_filter_gt_neon(const uint16_t* logits_bf16, size_t vocab_size, float cutoff_f32,
+                         std::vector<SampleCand>& out) {
+    out.clear();
+    if (vocab_size == 0) return;
+    // Floor BF16 order key for conservative NEON prefilter, then exact float > cutoff check
+    int16_t pre_key = bf16_order_key(f32_to_bf16(cutoff_f32));
+    if (pre_key > std::numeric_limits<int16_t>::min()) pre_key = static_cast<int16_t>(pre_key - 1);
+
+    size_t i = 0;
+#if defined(__aarch64__)
+    const uint16x8_t mask_mag = vdupq_n_u16(0x7FFFu);
+    const uint16x8_t inf_mag = vdupq_n_u16(0x7F80u);
+    const uint16x8_t neg_zero = vdupq_n_u16(0x8000u);
+    const uint16x8_t zero_u = vdupq_n_u16(0u);
+    const int16x8_t zero_s = vdupq_n_s16(0);
+    const int16x8_t vpre = vdupq_n_s16(pre_key);
+
+    for (; i + 8 <= vocab_size; i += 8) {
+        uint16x8_t v = vld1q_u16(logits_bf16 + i);
+        uint16x8_t is_nz = vceqq_u16(v, neg_zero);
+        v = vbslq_u16(is_nz, zero_u, v);
+        uint16x8_t mag = vandq_u16(v, mask_mag);
+        uint16x8_t is_nan = vcgtq_u16(mag, inf_mag);
+        uint16x8_t is_neg = vcltq_s16(vreinterpretq_s16_u16(v), zero_s);
+        uint16x8_t ku = veorq_u16(v, vandq_u16(is_neg, mask_mag));
+        int16x8_t ks = vreinterpretq_s16_u16(vbslq_u16(is_nan, neg_zero, ku));
+        uint16x8_t ge = vcgeq_s16(ks, vpre);
+        if (vmaxvq_u16(ge) != 0) {
+            for (size_t lane = 0; lane < 8; ++lane) {
+                float val = bf16_to_f32(logits_bf16[i + lane]);
+                if (val > cutoff_f32) {
+                    out.push_back({static_cast<int32_t>(i + lane), val});
+                }
+            }
+        }
+    }
+#endif
+    for (; i < vocab_size; ++i) {
+        float val = bf16_to_f32(logits_bf16[i]);
+        if (val > cutoff_f32) {
+            out.push_back({static_cast<int32_t>(i), val});
+        }
+    }
 }
 #endif // CV84X6_ENABLE_BMLIB
 
@@ -794,7 +1079,17 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE &&
          (tensor->type == GGML_TYPE_I32 || tensor->type == GGML_TYPE_I64));
     if (!skip_ion_upload) {
-        ctx->write_raw(base_off + offset, data, size);
+        if (g_prof_enabled_global && buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            auto t0 = std::chrono::steady_clock::now();
+            ctx->write_raw(base_off + offset, data, size);
+            auto dt = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - t0).count();
+            g_prof_set_calls.fetch_add(1, std::memory_order_relaxed);
+            g_prof_set_ns.fetch_add(static_cast<uint64_t>(dt), std::memory_order_relaxed);
+            g_prof_set_bytes.fetch_add(size, std::memory_order_relaxed);
+        } else {
+            ctx->write_raw(base_off + offset, data, size);
+        }
     }
 }
 
@@ -1095,7 +1390,45 @@ struct FusionStats {
     uint64_t lazy_head_skipped = 0;
     uint64_t lazy_head_materialized = 0;
     uint64_t backend_argmax_hits = 0;
+    uint64_t backend_stoch_hits = 0;
+    uint64_t fused_get_rows_hits = 0;
 };
+
+struct ProfileAccum {
+    uint64_t dec_calls = 0;
+    double dec_match_us = 0.0;
+    double dec_meta_us = 0.0;
+    double dec_embd_us = 0.0;
+    double dec_rope_us = 0.0;
+    double dec_plan_us = 0.0;
+    double dec_npu_us = 0.0;
+    double dec_post_us = 0.0;
+    double dec_get_us = 0.0;
+    uint64_t dec_get_calls = 0;
+
+    uint64_t pp_calls = 0;
+    double pp_meta_us = 0.0;
+    double pp_embd_us = 0.0;
+    double pp_rope_us = 0.0;
+    double pp_plan_us = 0.0;
+    double pp_npu_us = 0.0;
+    double pp_post_us = 0.0;
+    double pp_head_us = 0.0;
+
+    uint64_t vit_calls = 0;
+    double vit_plan_us = 0.0;
+    double vit_pre_us = 0.0;
+    double vit_npu_us = 0.0;
+    double vit_post_us = 0.0;
+
+    uint64_t set_compute_calls = 0;
+    double set_compute_us = 0.0;
+    uint64_t set_compute_bytes = 0;
+};
+
+inline double us_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+}
 
 struct CachedCgraphLlmEntry {
     const ggml_cgraph* cgraph = nullptr;
@@ -1165,16 +1498,28 @@ struct Cv84x6BackendContext {
     bool opt_fused_swiglu = true;
     bool opt_fused_res_norm = true;
     bool opt_k_outer = true;
+    bool opt_fused_get_rows = true;
+    bool opt_mmap_ion = true;
+    bool opt_incr_rope = true;
+    bool opt_stoch_sampling = true;
+    bool opt_vit_template = true;
+    bool opt_interlayer_fusion = true;
     bool debug = false;
     bool print_stats = false;
+    bool profile = false;
     FusionStats stats;
+    ProfileAccum prof;
 
     // O(1) cgraph structural match cache (avoids re-traversing ~1,000+ nodes per decode token!)
     static constexpr size_t kMaxCgraphCache = 8;
     std::vector<CachedCgraphLlmEntry> cgraph_llm_cache;
 
+    // Cached RoPE inverse frequency tables (eliminates per-step std::pow!)
+    RopeFreqTable llm_rope_table;
+    RopeFreqTable vit_rope_table;
+
 #ifdef CV84X6_ENABLE_BMLIB
-    // Reusable scratch ION buffers (grown on demand, freed cleanly on backend destruction)
+    // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;
     IonBuffer rope_mask_ion;
     IonBuffer logits_ion;
@@ -1182,6 +1527,15 @@ struct Cv84x6BackendContext {
     IonBuffer gdn_sync_rec_scratch;
     IonBuffer gdn_sync_conv_scratch;
     bool gdn_wy_uploaded = false;
+    uint64_t gdn_wy_ion_addr = 0;
+    uint64_t gdn_wy_offset = 0;
+    std::vector<uint8_t> cached_gdn_wy_bytes;
+
+    // Incremental decode causal mask state (4-byte mask update per decode step!)
+    uint64_t last_mask_ion_addr = 0;
+    uint64_t last_mask_kv_epoch = 0;
+    uint32_t last_mask_kv_bucket = 0;
+    uint32_t last_mask_pos = 0;
 
     // Lazy logits generation & deferred prefill hidden buffer
     uint64_t pending_logits_gen = 0;
@@ -1215,6 +1569,7 @@ struct Cv84x6BackendContext {
     std::vector<float> host_f32_out;
     std::vector<uint8_t> host_rope_buf;
     std::vector<int32_t> host_pos_buf;
+    std::vector<int32_t> host_tok_ids_buf;
     std::vector<int64_t> host_kidxs_buf;
     std::vector<int32_t> host_outids_buf;
     std::vector<float> host_freq_factors;
@@ -1234,7 +1589,8 @@ struct Cv84x6BackendContext {
             std::fprintf(stderr,
                          "[cv84x6-ggml-stats] graphs=%llu llm_fused=%llu vit_fused=%llu "
                          "fallback=%llu plan_hits=%llu plan_misses=%llu multi_fullnet=%llu "
-                         "cgraph_hits=%llu lazy_head_skip=%llu lazy_head_run=%llu argmax_bf16=%llu\n",
+                         "cgraph_hits=%llu lazy_head_skip=%llu lazy_head_run=%llu argmax_bf16=%llu "
+                         "stoch_bf16=%llu fused_get_rows=%llu\n",
                          static_cast<unsigned long long>(stats.graph_calls),
                          static_cast<unsigned long long>(stats.llm_fused_calls),
                          static_cast<unsigned long long>(stats.vit_fused_calls),
@@ -1245,7 +1601,47 @@ struct Cv84x6BackendContext {
                          static_cast<unsigned long long>(stats.cgraph_cache_hits),
                          static_cast<unsigned long long>(stats.lazy_head_skipped),
                          static_cast<unsigned long long>(stats.lazy_head_materialized),
-                         static_cast<unsigned long long>(stats.backend_argmax_hits));
+                         static_cast<unsigned long long>(stats.backend_argmax_hits),
+                         static_cast<unsigned long long>(stats.backend_stoch_hits),
+                         static_cast<unsigned long long>(stats.fused_get_rows_hits));
+        }
+        if (profile && (prof.dec_calls > 0 || prof.pp_calls > 0 || prof.vit_calls > 0)) {
+            const uint64_t sc = g_prof_set_calls.exchange(0);
+            const double sus = static_cast<double>(g_prof_set_ns.exchange(0)) / 1000.0;
+            const uint64_t sb = g_prof_set_bytes.exchange(0);
+            if (prof.dec_calls > 0) {
+                double n = static_cast<double>(prof.dec_calls);
+                double gn = prof.dec_get_calls ? static_cast<double>(prof.dec_get_calls) : 1.0;
+                std::fprintf(stderr,
+                             "[cv84x6-prof-dec] calls=%llu | avg_us: match=%.1f meta=%.1f embd=%.1f "
+                             "rope=%.1f plan=%.1f npu=%.1f post=%.1f | get_logits=%.1f (n=%llu) | "
+                             "set_compute_total=%.1fus (n=%llu, bytes=%llu)\n",
+                             static_cast<unsigned long long>(prof.dec_calls),
+                             prof.dec_match_us / n, prof.dec_meta_us / n, prof.dec_embd_us / n,
+                             prof.dec_rope_us / n, prof.dec_plan_us / n, prof.dec_npu_us / n,
+                             prof.dec_post_us / n, prof.dec_get_us / gn,
+                             static_cast<unsigned long long>(prof.dec_get_calls),
+                             sus, static_cast<unsigned long long>(sc), static_cast<unsigned long long>(sb));
+            }
+            if (prof.pp_calls > 0) {
+                double n = static_cast<double>(prof.pp_calls);
+                std::fprintf(stderr,
+                             "[cv84x6-prof-pp] calls=%llu | avg_us: meta=%.1f embd=%.1f rope=%.1f "
+                             "plan=%.1f npu=%.1f post=%.1f head=%.1f | "
+                             "set_compute_total=%.1fus (n=%llu, bytes=%llu)\n",
+                             static_cast<unsigned long long>(prof.pp_calls),
+                             prof.pp_meta_us / n, prof.pp_embd_us / n, prof.pp_rope_us / n,
+                             prof.pp_plan_us / n, prof.pp_npu_us / n, prof.pp_post_us / n,
+                             prof.pp_head_us / n, sus,
+                             static_cast<unsigned long long>(sc), static_cast<unsigned long long>(sb));
+            }
+            if (prof.vit_calls > 0) {
+                std::fprintf(stderr,
+                             "[cv84x6-prof-vit] calls=%llu | total_ms: plan=%.2f pre=%.2f npu=%.2f post=%.2f\n",
+                             static_cast<unsigned long long>(prof.vit_calls),
+                             prof.vit_plan_us / 1000.0, prof.vit_pre_us / 1000.0,
+                             prof.vit_npu_us / 1000.0, prof.vit_post_us / 1000.0);
+            }
         }
     }
 };
@@ -1406,25 +1802,68 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_CONT:
         case GGML_OP_DUP:
         case GGML_OP_CPY: {
-            if (node->src[0] && node->src[0]->type == node->type &&
-                ggml_is_contiguous(node->src[0]) && ggml_is_contiguous(node) &&
-                ggml_nbytes(node->src[0]) == ggml_nbytes(node)) {
-                if (cv84x6_buffer_cpy_tensor(node->buffer, node->src[0], const_cast<ggml_tensor*>(node))) {
+            const ggml_tensor* s = node->src[0];
+            if (s && s->type == node->type &&
+                ggml_is_contiguous(s) && ggml_is_contiguous(node) &&
+                ggml_nbytes(s) == ggml_nbytes(node)) {
+                if (cv84x6_buffer_cpy_tensor(node->buffer, s, const_cast<ggml_tensor*>(node))) {
                     return GGML_STATUS_SUCCESS;
                 }
                 const size_t nb = ggml_nbytes(node);
                 std::vector<uint8_t> raw(nb);
-                if (read_tensor_to_host(node->src[0], raw.data(), nb)) {
+                if (read_tensor_to_host(s, raw.data(), nb)) {
                     write_tensor_from_host(node, raw.data(), nb);
                     return GGML_STATUS_SUCCESS;
                 }
             }
-            auto src = fetch_tensor_as_f32_flat(node->src[0]);
+            const size_t ne = static_cast<size_t>(ggml_nelements(node));
+            if (node->type == GGML_TYPE_I32 || node->type == GGML_TYPE_I64 ||
+                s->type == GGML_TYPE_I32 || s->type == GGML_TYPE_I64) {
+                std::vector<double> vals(ne, 0.0);
+                if (s->type == GGML_TYPE_I32) {
+                    std::vector<int32_t> tmp(ne);
+                    read_tensor_to_host(s, tmp.data(), ne * sizeof(int32_t));
+                    for (size_t i = 0; i < ne; ++i) vals[i] = static_cast<double>(tmp[i]);
+                } else if (s->type == GGML_TYPE_I64) {
+                    std::vector<int64_t> tmp(ne);
+                    read_tensor_to_host(s, tmp.data(), ne * sizeof(int64_t));
+                    for (size_t i = 0; i < ne; ++i) vals[i] = static_cast<double>(tmp[i]);
+                } else {
+                    auto tmp = fetch_tensor_as_f32_flat(s);
+                    for (size_t i = 0; i < ne; ++i) vals[i] = static_cast<double>(tmp[i]);
+                }
+                if (node->type == GGML_TYPE_I32) {
+                    std::vector<int32_t> out(ne);
+                    for (size_t i = 0; i < ne; ++i) out[i] = static_cast<int32_t>(vals[i]);
+                    write_tensor_from_host(node, out.data(), ne * sizeof(int32_t), /*cache_only=*/true);
+                } else if (node->type == GGML_TYPE_I64) {
+                    std::vector<int64_t> out(ne);
+                    for (size_t i = 0; i < ne; ++i) out[i] = static_cast<int64_t>(vals[i]);
+                    write_tensor_from_host(node, out.data(), ne * sizeof(int64_t), /*cache_only=*/true);
+                } else {
+                    std::vector<float> out(ne);
+                    for (size_t i = 0; i < ne; ++i) out[i] = static_cast<float>(vals[i]);
+                    store_f32_to_tensor(node, out);
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+            auto src = fetch_tensor_as_f32_flat(s);
             store_f32_to_tensor(node, src);
             return GGML_STATUS_SUCCESS;
         }
 
+        case GGML_OP_LOG: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            std::vector<float> out(x.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                out[i] = (x[i] <= 0.0f) ? -std::numeric_limits<float>::infinity() : std::log(x[i]);
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
         case GGML_OP_ADD:
+        case GGML_OP_SUB:
         case GGML_OP_MUL: {
             auto a = fetch_tensor_as_f32_flat(node->src[0]);
             auto b = fetch_tensor_as_f32_flat(node->src[1]);
@@ -1432,14 +1871,15 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             const int64_t b0 = node->src[1]->ne[0], b1 = node->src[1]->ne[1],
                           b2 = node->src[1]->ne[2], b3 = node->src[1]->ne[3];
             std::vector<float> out(static_cast<size_t>(ne0 * ne1 * ne2 * ne3));
-            const bool is_add = (node->op == GGML_OP_ADD);
             size_t idx = 0;
             for (int64_t i3 = 0; i3 < ne3; ++i3) {
                 for (int64_t i2 = 0; i2 < ne2; ++i2) {
                     for (int64_t i1 = 0; i1 < ne1; ++i1) {
                         for (int64_t i0 = 0; i0 < ne0; ++i0) {
                             size_t bi = static_cast<size_t>((((i3 % b3) * b2 + (i2 % b2)) * b1 + (i1 % b1)) * b0 + (i0 % b0));
-                            out[idx] = is_add ? (a[idx] + b[bi]) : (a[idx] * b[bi]);
+                            if (node->op == GGML_OP_ADD) out[idx] = a[idx] + b[bi];
+                            else if (node->op == GGML_OP_SUB) out[idx] = a[idx] - b[bi];
+                            else out[idx] = a[idx] * b[bi];
                             ++idx;
                         }
                     }
@@ -1520,6 +1960,9 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                     }
                     case GGML_UNARY_OP_GELU_ERF:
                         out[i] = 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+                        break;
+                    case GGML_UNARY_OP_STEP:
+                        out[i] = (v > 0.0f) ? 1.0f : 0.0f;
                         break;
                     default:
                         out[i] = v;
@@ -1616,15 +2059,155 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             return GGML_STATUS_SUCCESS;
         }
 
+        case GGML_OP_TOP_K: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const size_t cols = static_cast<size_t>(node->src[0]->ne[0]);
+            const size_t k = static_cast<size_t>(node->ne[0]);
+            const size_t rows = (cols > 0) ? (x.size() / cols) : 0;
+            std::vector<int32_t> out(rows * k, 0);
+            std::vector<int32_t> idxs(cols);
+            for (size_t r = 0; r < rows; ++r) {
+                const float* xr = x.data() + r * cols;
+                for (size_t c = 0; c < cols; ++c) idxs[c] = static_cast<int32_t>(c);
+                const size_t kk = std::min(k, cols);
+                std::partial_sort(idxs.begin(), idxs.begin() + static_cast<ptrdiff_t>(kk), idxs.end(),
+                                  [xr](int32_t a, int32_t b) {
+                                      if (xr[a] != xr[b]) return xr[a] > xr[b];
+                                      return a < b;
+                                  });
+                for (size_t j = 0; j < kk; ++j) out[r * k + j] = idxs[j];
+            }
+            write_tensor_from_host(node, out.data(), out.size() * sizeof(int32_t), /*cache_only=*/true);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_ARGSORT: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const size_t cols = static_cast<size_t>(node->src[0]->ne[0]);
+            const size_t rows = (cols > 0) ? (x.size() / cols) : 0;
+            const bool desc = (op_param_i32(node, 0) == static_cast<int32_t>(GGML_SORT_ORDER_DESC));
+            std::vector<int32_t> out(rows * cols, 0);
+            for (size_t r = 0; r < rows; ++r) {
+                const float* xr = x.data() + r * cols;
+                int32_t* orow = out.data() + r * cols;
+                for (size_t c = 0; c < cols; ++c) orow[c] = static_cast<int32_t>(c);
+                std::stable_sort(orow, orow + cols, [xr, desc](int32_t a, int32_t b) {
+                    return desc ? (xr[a] > xr[b]) : (xr[a] < xr[b]);
+                });
+            }
+            write_tensor_from_host(node, out.data(), out.size() * sizeof(int32_t), /*cache_only=*/true);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_SOFT_MAX: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            std::vector<float> mask;
+            if (node->src[1]) mask = fetch_tensor_as_f32_flat(node->src[1]);
+            float scale = op_param_f32(node, 0);
+            if (scale == 0.0f) scale = 1.0f;
+            const size_t cols = static_cast<size_t>(node->ne[0]);
+            const size_t rows = (cols > 0) ? (x.size() / cols) : 0;
+            std::vector<float> out(x.size(), 0.0f);
+            for (size_t r = 0; r < rows; ++r) {
+                const float* xr = x.data() + r * cols;
+                float* yr = out.data() + r * cols;
+                float max_v = -std::numeric_limits<float>::infinity();
+                for (size_t c = 0; c < cols; ++c) {
+                    float v = xr[c] * scale + (!mask.empty() ? mask[(r * cols + c) % mask.size()] : 0.0f);
+                    yr[c] = v;
+                    if (v > max_v) max_v = v;
+                }
+                double sum = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    float e = std::isfinite(yr[c]) ? std::exp(yr[c] - max_v) : 0.0f;
+                    yr[c] = e;
+                    sum += e;
+                }
+                if (sum > 0.0) {
+                    float inv = static_cast<float>(1.0 / sum);
+                    for (size_t c = 0; c < cols; ++c) yr[c] *= inv;
+                }
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_CUMSUM: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const size_t cols = static_cast<size_t>(node->ne[0]);
+            const size_t rows = (cols > 0) ? (x.size() / cols) : 0;
+            std::vector<float> out(x.size(), 0.0f);
+            for (size_t r = 0; r < rows; ++r) {
+                double acc = 0.0;
+                for (size_t c = 0; c < cols; ++c) {
+                    acc += static_cast<double>(x[r * cols + c]);
+                    out[r * cols + c] = static_cast<float>(acc);
+                }
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_SUM: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            double s = 0.0;
+            for (float v : x) s += static_cast<double>(v);
+            std::vector<float> out(1, static_cast<float>(s));
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_CLAMP: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const float lo = op_param_f32(node, 0);
+            const float hi = op_param_f32(node, 1);
+            std::vector<float> out(x.size());
+            for (size_t i = 0; i < x.size(); ++i) {
+                out[i] = std::max(lo, std::min(hi, x[i]));
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_SET_ROWS: {
+            // node = set_rows(src=src[0], row_idxs=src[1], dst=src[2])
+            auto vals = fetch_tensor_as_f32_flat(node->src[0]);
+            auto dst = fetch_tensor_as_f32_flat(node->src[2]);
+            const size_t D = static_cast<size_t>(node->src[0]->ne[0]);
+            const size_t n_rows = static_cast<size_t>(ggml_nelements(node->src[1]));
+            const size_t dst_rows = (D > 0) ? (dst.size() / D) : 0;
+            std::vector<int64_t> idxs(n_rows, 0);
+            if (node->src[1]->type == GGML_TYPE_I64) {
+                read_tensor_to_host(node->src[1], idxs.data(), n_rows * sizeof(int64_t));
+            } else {
+                std::vector<int32_t> i32(n_rows, 0);
+                read_tensor_to_host(node->src[1], i32.data(), n_rows * sizeof(int32_t));
+                for (size_t i = 0; i < n_rows; ++i) idxs[i] = i32[i];
+            }
+            for (size_t r = 0; r < n_rows; ++r) {
+                int64_t ri = idxs[r];
+                if (ri >= 0 && static_cast<size_t>(ri) < dst_rows) {
+                    std::memcpy(dst.data() + static_cast<size_t>(ri) * D,
+                                vals.data() + r * D, D * sizeof(float));
+                }
+            }
+            store_f32_to_tensor(node->src[2], dst);
+            if (node != node->src[2] && node->view_src == nullptr) {
+                store_f32_to_tensor(node, dst);
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+
         case GGML_OP_GET_ROWS: {
             std::vector<int32_t> idxs(static_cast<size_t>(ggml_nelements(node->src[1])));
             read_tensor_to_host(node->src[1], idxs.data(), idxs.size() * sizeof(int32_t));
             const size_t D = static_cast<size_t>(node->ne[0]);
-            if (node->src[0]->type == GGML_TYPE_I32) {
-                auto raw = fetch_tensor_bytes(node->src[0]);
+            const ggml_tensor* src_t = node->src[0];
+            const size_t max_rows = static_cast<size_t>(src_t->ne[1]);
+            if (src_t->type == GGML_TYPE_I32) {
+                auto raw = fetch_tensor_bytes(src_t);
                 const auto* src = reinterpret_cast<const int32_t*>(
-                    raw.data() + (node->src[0]->view_src ? node->src[0]->view_offs : 0u));
-                const size_t max_rows = static_cast<size_t>(ggml_nelements(node->src[0])) / D;
+                    raw.data() + (src_t->view_src ? src_t->view_offs : 0u));
                 std::vector<int32_t> out(idxs.size() * D, 0);
                 for (size_t r = 0; r < idxs.size(); ++r) {
                     int32_t ri = idxs[r];
@@ -1635,9 +2218,35 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                 write_tensor_from_host(node, out.data(), out.size() * sizeof(int32_t), /*cache_only=*/true);
                 return GGML_STATUS_SUCCESS;
             }
-            auto src = fetch_tensor_as_f32_flat(node->src[0]);
+            // Fast row-only read for quantized / F16 / BF16 / F32 tables (never dequantize full 248K vocab!)
+            const bool is_host = (src_t->buffer == nullptr || ggml_backend_buffer_is_host(src_t->buffer));
+            GgmlType gt{};
+            const bool is_q = map_ggml_quant_type(src_t->type, gt);
+            if (is_host && src_t->data != nullptr &&
+                (src_t->type == GGML_TYPE_F32 || src_t->type == GGML_TYPE_F16 ||
+                 src_t->type == GGML_TYPE_BF16 || is_q)) {
+                const uint8_t* base_p = static_cast<const uint8_t*>(src_t->data);
+                const size_t row_stride = static_cast<size_t>(src_t->nb[1]);
+                std::vector<float> out(idxs.size() * D, 0.0f);
+                for (size_t r = 0; r < idxs.size(); ++r) {
+                    int32_t ri = idxs[r];
+                    if (ri < 0 || static_cast<size_t>(ri) >= max_rows) continue;
+                    const uint8_t* rp = base_p + static_cast<size_t>(ri) * row_stride;
+                    float* dst_r = out.data() + r * D;
+                    if (src_t->type == GGML_TYPE_F32) {
+                        std::memcpy(dst_r, rp, D * sizeof(float));
+                    } else if (src_t->type == GGML_TYPE_F16 || src_t->type == GGML_TYPE_BF16) {
+                        for (size_t c = 0; c < D; ++c) dst_r[c] = read_elem_as_f32(rp, src_t->type, c);
+                    } else {
+                        auto dq = dequantize_raw_to_f32(rp, D, gt);
+                        std::memcpy(dst_r, dq.data(), D * sizeof(float));
+                    }
+                }
+                store_f32_to_tensor(node, out);
+                return GGML_STATUS_SUCCESS;
+            }
+            auto src = fetch_tensor_as_f32_flat(src_t);
             std::vector<float> out(idxs.size() * D, 0.0f);
-            const size_t max_rows = src.size() / D;
             for (size_t r = 0; r < idxs.size(); ++r) {
                 int32_t ri = idxs[r];
                 if (ri >= 0 && static_cast<size_t>(ri) < max_rows) {
@@ -1781,23 +2390,47 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
     if (offset + size > total_f32_bytes) return false;
 
     if (entry.kind == PendingLogitsKind::ReadyIon) {
-        // Direct zero-copy download of BF16 logits -> NEON BF16-to-FP32 straight into caller's dst!
+        auto tp0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        // Direct zero-copy read of BF16 logits -> NEON BF16-to-FP32 straight into caller's dst!
+        const uint16_t* mapped_logits = ctx.opt_mmap_ion
+                                            ? static_cast<const uint16_t*>(ctx.logits_ion.map())
+                                            : nullptr;
         if ((offset % 4u) == 0 && (size % 4u) == 0) {
             const size_t elem_off = offset / 4u;
             const size_t elem_cnt = size / 4u;
-            ctx.host_bf16_out.resize(elem_cnt);
-            ctx.logits_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t),
-                                    elem_off * sizeof(uint16_t));
-            bf16_to_f32_vec(ctx.host_bf16_out.data(), static_cast<float*>(dst), elem_cnt);
+            if (mapped_logits) {
+                ctx.logits_ion.invalidate(elem_off * sizeof(uint16_t), elem_cnt * sizeof(uint16_t));
+                bf16_to_f32_vec(mapped_logits + elem_off, static_cast<float*>(dst), elem_cnt);
+            } else {
+                ctx.host_bf16_out.resize(elem_cnt);
+                ctx.logits_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t),
+                                        elem_off * sizeof(uint16_t));
+                bf16_to_f32_vec(ctx.host_bf16_out.data(), static_cast<float*>(dst), elem_cnt);
+            }
+            if (ctx.profile) {
+                ctx.prof.dec_get_us += us_since(tp0);
+                ctx.prof.dec_get_calls++;
+            }
             return true;
         }
-        ctx.host_bf16_out.resize(total_elems);
         ctx.host_f32_out.resize(total_elems);
-        ctx.logits_ion.download(ctx.host_bf16_out.data(), total_elems * sizeof(uint16_t), 0);
-        bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), total_elems);
+        if (mapped_logits) {
+            ctx.logits_ion.invalidate(0, total_elems * sizeof(uint16_t));
+            bf16_to_f32_vec(mapped_logits, ctx.host_f32_out.data(), total_elems);
+        } else {
+            ctx.host_bf16_out.resize(total_elems);
+            ctx.logits_ion.download(ctx.host_bf16_out.data(), total_elems * sizeof(uint16_t), 0);
+            bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), total_elems);
+        }
         std::memcpy(dst, reinterpret_cast<const uint8_t*>(ctx.host_f32_out.data()) + offset, size);
+        if (ctx.profile) {
+            ctx.prof.dec_get_us += us_since(tp0);
+            ctx.prof.dec_get_calls++;
+        }
         return true;
     }
+
+    auto tp_head0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
     // DeferredHead: materialize output_norm + lm_head on NPU on demand!
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
@@ -1868,16 +2501,30 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
         rt->launch_sync(hreq);
         ctx.stats.multi_fullnet_launches++;
 
-        ctx.host_bf16_out.resize(static_cast<size_t>(cur_o) * entry.vocab_size);
-        ctx.logits_ion.download(ctx.host_bf16_out.data(),
-                                ctx.host_bf16_out.size() * sizeof(uint16_t), 0);
-        bf16_to_f32_vec(ctx.host_bf16_out.data(),
-                        dst_f32_base + static_cast<size_t>(o0) * entry.vocab_size,
-                        ctx.host_bf16_out.size());
+        const uint16_t* mapped_logits = ctx.opt_mmap_ion
+                                            ? static_cast<const uint16_t*>(ctx.logits_ion.map())
+                                            : nullptr;
+        const size_t chunk_elems = static_cast<size_t>(cur_o) * entry.vocab_size;
+        if (mapped_logits) {
+            ctx.logits_ion.invalidate(0, chunk_elems * sizeof(uint16_t));
+            bf16_to_f32_vec(mapped_logits,
+                            dst_f32_base + static_cast<size_t>(o0) * entry.vocab_size,
+                            chunk_elems);
+        } else {
+            ctx.host_bf16_out.resize(chunk_elems);
+            ctx.logits_ion.download(ctx.host_bf16_out.data(),
+                                    chunk_elems * sizeof(uint16_t), 0);
+            bf16_to_f32_vec(ctx.host_bf16_out.data(),
+                            dst_f32_base + static_cast<size_t>(o0) * entry.vocab_size,
+                            chunk_elems);
+        }
     }
 
     ctx.pending_head_unconsumed = false;
     ctx.stats.lazy_head_materialized++;
+    if (ctx.profile) {
+        ctx.prof.pp_head_us += us_since(tp_head0);
+    }
 
     if (!full_direct) {
         std::memcpy(dst, reinterpret_cast<const uint8_t*>(ctx.host_f32_out.data()) + offset, size);
@@ -1902,9 +2549,15 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
     return true;
 }
 
-uint32_t choose_kv_bucket(uint32_t max_pos_plus_1, uint32_t max_seq) {
+uint32_t choose_kv_bucket(uint32_t max_pos_plus_1, uint32_t max_seq, bool is_prefill = false) {
     uint32_t need = std::max<uint32_t>(64u, align_up(max_pos_plus_1, 64u));
-    // Power-of-2 buckets for small/medium KV (minimizes JIT bucket churn!)
+    if (is_prefill) {
+        // Fine-grained 256-aligned prefill KV buckets eliminate 25-33% wasted masked attention
+        // (e.g. chunk at pos 1024..1535 runs at kv=1536 instead of 2048!).
+        uint32_t b = (need <= 64u) ? 64u : (need <= 128u) ? 128u : align_up(need, 256u);
+        return std::min(b, align_up(max_seq, 64u));
+    }
+    // Power-of-2 buckets for decode (minimizes JIT bucket churn during token-by-token generation!)
     uint32_t b = 64u;
     while (b < need && b < 4096u) b *= 2u;
     if (b < need) b = align_up(need, 512u);
@@ -1912,8 +2565,15 @@ uint32_t choose_kv_bucket(uint32_t max_pos_plus_1, uint32_t max_seq) {
 }
 
 uint32_t choose_prefill_chunk(const MatchedLlmGraph& g) {
-    // Match llama.cpp default ubatch=512 so an entire 512-token prefill ubatch fuses into 1 launch
-    return std::min<uint32_t>(g.M, 512u);
+    // Structural chunk selection:
+    // - Hybrid GDN graphs (O(M) linear attention + state load/store amortization) prefer 512-token chunks.
+    // - Pure Full-Attention graphs (O(M * kv) quadratic attention + LMEM tm=256 fit) run faster at 256-token chunks!
+    bool has_gdn = false;
+    for (const auto& l : g.layers) {
+        if (l.is_gdn) { has_gdn = true; break; }
+    }
+    const uint32_t cap = has_gdn ? 512u : 256u;
+    return std::min<uint32_t>(g.M, cap);
 }
 
 bool resolve_weight_meta(const ggml_tensor* t, Cv84x6BufferContext*& out_buf,
@@ -2029,12 +2689,17 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         LayerQuantSpec q;
         bool has_q_bias = false, has_k_bias = false, has_v_bias = false, has_o_bias = false;
         bool has_qk_norm = false, attn_gate = false, rope_interleaved = false;
+        bool skip_start_barrier = false, fuse_input_res_norm = false, skip_end_residual = false;
         uint32_t ffn_size = 0;
         bool operator==(const TemplateKey& o) const {
             return q == o.q && has_q_bias == o.has_q_bias && has_k_bias == o.has_k_bias &&
                    has_v_bias == o.has_v_bias && has_o_bias == o.has_o_bias &&
                    has_qk_norm == o.has_qk_norm && attn_gate == o.attn_gate &&
-                   rope_interleaved == o.rope_interleaved && ffn_size == o.ffn_size;
+                   rope_interleaved == o.rope_interleaved &&
+                   skip_start_barrier == o.skip_start_barrier &&
+                   fuse_input_res_norm == o.fuse_input_res_norm &&
+                   skip_end_residual == o.skip_end_residual &&
+                   ffn_size == o.ffn_size;
         }
     };
     std::vector<std::pair<TemplateKey, MultiCoreCmdBuffer>> templates;
@@ -2048,9 +2713,13 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         return templates.back().second;
     };
 
+    const bool do_interlayer_key = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
+    const bool fuse_head_key = fuse_head && g.has_output_norm && g.has_lm_head;
     const uint64_t gdn_cache_key = g.structural_hash ^
                                    (static_cast<uint64_t>(M) << 32) ^
                                    (static_cast<uint64_t>(pcfg.gdn_n_seqs) << 20) ^
+                                   (static_cast<uint64_t>(do_interlayer_key ? 1u : 0u) << 18) ^
+                                   (static_cast<uint64_t>(fuse_head_key ? 1u : 0u) << 19) ^
                                    (pcfg.gdn_conv_slot_stride * 0x9e3779b97f4a7c15ULL) ^
                                    (pcfg.gdn_rec_slot_stride * 0xbf58476d1ce4e5b9ULL);
     const bool can_cache_gdn_decode = (gdn_nk > 0 && pcfg.gdn_n_seqs == M && M <= GqaAttentionConfig::kMaxTagStreams);
@@ -2131,11 +2800,20 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.use_fused_swiglu = ctx.opt_fused_swiglu;
         tcfg.use_fused_res_norm = ctx.opt_fused_res_norm;
         tcfg.use_k_outer_resident_y = ctx.opt_k_outer;
+        const bool do_interlayer = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
+        const bool fuse_head_active = fuse_head && g.has_output_norm && g.has_lm_head;
+        const bool is_last_layer = (i + 1u == g.layers.size());
+        tcfg.skip_start_barrier = do_interlayer && (i > 0u);
+        tcfg.fuse_input_res_norm = do_interlayer && (i > 0u);
+        tcfg.skip_end_residual = do_interlayer && (!is_last_layer || fuse_head_active);
         tcfg.neuron = nlayout;
         tcfg.rope_mask = rlayout;
 
         TemplateKey tk;
         tk.ffn_size = l.ffn_size;
+        tk.skip_start_barrier = tcfg.skip_start_barrier;
+        tk.fuse_input_res_norm = tcfg.fuse_input_res_norm;
+        tk.skip_end_residual = tcfg.skip_end_residual;
 
         if (l.is_gdn) {
             bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits);
@@ -2235,6 +2913,11 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         hc.offset_input = nlayout.hidden;
         hc.tag_norm_tmp = kTagActNeuron;
         hc.offset_norm_tmp = nlayout.norm;
+        if (ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm) {
+            hc.skip_start_barrier = true;
+            hc.fuse_input_res_norm = true;
+            hc.offset_res_b = nlayout.proj_tmp;
+        }
         hc.tag_head_weights = kTagLayerWeights;
         hc.offset_output_norm_w = wbuf0->offset_of(g.output_norm_w);
         hc.offset_lm_head_w = hmeta.w_offset;
@@ -2257,8 +2940,308 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     return plan;
 }
 
+bool map_ggml_embd_type(ggml_type tp, GgmlType& out) {
+    if (map_ggml_quant_type(tp, out)) return true;
+    switch (tp) {
+        case GGML_TYPE_F32: out = GgmlType::F32; return true;
+        case GGML_TYPE_F16: out = GgmlType::F16; return true;
+        case GGML_TYPE_BF16: out = GgmlType::BF16; return true;
+        default: return false;
+    }
+}
+
+void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w,
+                               GgmlType gt,
+                               const int32_t* tok_ids,
+                               uint32_t n_rows,
+                               uint32_t hidden_size,
+                               float scale,
+                               uint16_t* dst_bf16) {
+    const uint8_t* base_p = static_cast<const uint8_t*>(embd_w->data);
+    const size_t row_stride = static_cast<size_t>(embd_w->nb[1]);
+    const uint64_t max_rows = static_cast<uint64_t>(embd_w->ne[1]);
+    auto run_range = [&](size_t r_begin, size_t r_end) {
+        for (size_t r = r_begin; r < r_end; ++r) {
+            int32_t tid = tok_ids[r];
+            uint16_t* out_row = dst_bf16 + r * hidden_size;
+            if (tid < 0 || static_cast<uint64_t>(tid) >= max_rows) {
+                std::memset(out_row, 0, static_cast<size_t>(hidden_size) * sizeof(uint16_t));
+                continue;
+            }
+            const uint8_t* row_p = base_p + static_cast<size_t>(tid) * row_stride;
+            dequantize_raw_to_bf16(row_p, hidden_size, gt, out_row, scale);
+        }
+    };
+    if (n_rows >= 32u) {
+        g_thread_pool().parallel_for(n_rows, 16u, run_range);
+    } else {
+        run_range(0, n_rows);
+    }
+}
+
+// Fast NEON BF16 backend sampling chain (Greedy + Stochastic: TopK / MinP / TopP / Temp / Dist in ANY order)
+void execute_bf16_sampling_chain(Cv84x6BackendContext& ctx,
+                                 const MatchedLlmGraph& g,
+                                 const uint16_t* bf16_logits,
+                                 uint32_t vocab_size) {
+    const auto& tail = g.sampling_tail;
+    if (!tail.valid || !tail.sampled_token) return;
+
+    // Pure Greedy / TempZeroGreedy ultra-fast path: single NEON BF16 scan!
+    const bool is_pure_greedy =
+        (tail.stages.size() == 1 && tail.stages[0].kind == SamplingStage::Kind::Greedy) ||
+        (tail.stages.size() == 2 &&
+         tail.stages[0].kind == SamplingStage::Kind::TempZeroGreedy &&
+         tail.stages[1].kind == SamplingStage::Kind::Greedy);
+    if (is_pure_greedy) {
+        uint32_t best = argmax_bf16_neon(bf16_logits, vocab_size);
+        int32_t tok = static_cast<int32_t>(best);
+        float max_logit = (best < vocab_size) ? bf16_to_f32(bf16_logits[best]) : 0.0f;
+        if (tail.stages[0].kind == SamplingStage::Kind::TempZeroGreedy) {
+            if (tail.sampled_candidates != nullptr) {
+                write_tensor_from_host(tail.sampled_candidates, &tok, sizeof(int32_t), /*cache_only=*/true);
+            }
+            if (tail.sampled_logits != nullptr && tail.sampled_logits != g.logits_tensor) {
+                write_tensor_from_host(tail.sampled_logits, &max_logit, sizeof(float), /*cache_only=*/true);
+            }
+        } else if (tail.sampled_candidates != nullptr) {
+            size_t nc = static_cast<size_t>(ggml_nelements(tail.sampled_candidates));
+            std::vector<int32_t> cands(nc, 0);
+            if (read_tensor_to_host(tail.sampled_candidates, cands.data(), nc * sizeof(int32_t)) &&
+                best < nc) {
+                tok = cands[best];
+            }
+        }
+        write_tensor_from_host(tail.sampled_token, &tok, sizeof(int32_t), /*cache_only=*/true);
+        ctx.stats.backend_argmax_hits++;
+        return;
+    }
+
+    // Stochastic / multi-stage sampling chain: prune full vocab directly in BF16 via NEON whenever possible!
+    std::vector<SampleCand> cands;
+    size_t stage_idx = 0;
+
+    // Fast BF16 entry: TopK first, or MinP first, or Temp -> TopK/MinP!
+    if (!tail.stages.empty() && tail.stages[0].kind == SamplingStage::Kind::TopK) {
+        size_t k = static_cast<size_t>(std::max<int32_t>(1, tail.stages[0].k));
+        bf16_topk_neon(bf16_logits, vocab_size, k, cands);
+        stage_idx = 1;
+    } else if (!tail.stages.empty() && tail.stages[0].kind == SamplingStage::Kind::MinP) {
+        uint32_t best = argmax_bf16_neon(bf16_logits, vocab_size);
+        float max_l = (best < vocab_size) ? bf16_to_f32(bf16_logits[best]) : 0.0f;
+        float cutoff = max_l + tail.stages[0].param;
+        bf16_filter_gt_neon(bf16_logits, vocab_size, cutoff, cands);
+        if (cands.empty() && vocab_size > 0) {
+            cands.push_back({static_cast<int32_t>(best), max_l});
+        }
+        stage_idx = 1;
+    } else if (tail.stages.size() >= 2 &&
+               tail.stages[0].kind == SamplingStage::Kind::Temp &&
+               tail.stages[0].param > 0.0f &&
+               tail.stages[1].kind == SamplingStage::Kind::TopK) {
+        const float inv_t = tail.stages[0].param;
+        size_t k = static_cast<size_t>(std::max<int32_t>(1, tail.stages[1].k));
+        bf16_topk_neon(bf16_logits, vocab_size, k, cands);
+        for (auto& c : cands) c.logit *= inv_t;
+        stage_idx = 2;
+    } else if (tail.stages.size() >= 2 &&
+               tail.stages[0].kind == SamplingStage::Kind::Temp &&
+               tail.stages[0].param > 0.0f &&
+               tail.stages[1].kind == SamplingStage::Kind::MinP) {
+        const float inv_t = tail.stages[0].param;
+        uint32_t best = argmax_bf16_neon(bf16_logits, vocab_size);
+        float max_l = (best < vocab_size) ? bf16_to_f32(bf16_logits[best]) : 0.0f;
+        // x * inv_t > max_l * inv_t + log_p  <=>  x > max_l + log_p / inv_t
+        float cutoff_raw = max_l + tail.stages[1].param / inv_t;
+        bf16_filter_gt_neon(bf16_logits, vocab_size, cutoff_raw, cands);
+        if (cands.empty() && vocab_size > 0) {
+            cands.push_back({static_cast<int32_t>(best), max_l});
+        }
+        for (auto& c : cands) c.logit *= inv_t;
+        stage_idx = 2;
+    } else {
+        // Generic fallback for full-vocab first stage (e.g. TopP or Dist directly on full vocab)
+        cands.resize(vocab_size);
+        for (uint32_t i = 0; i < vocab_size; ++i) {
+            cands[i] = {static_cast<int32_t>(i), bf16_to_f32(bf16_logits[i])};
+        }
+    }
+
+    auto compute_softmax = [](const std::vector<SampleCand>& cs, std::vector<float>& probs) {
+        const size_t n = cs.size();
+        probs.assign(n, 0.0f);
+        if (n == 0) return;
+        float max_v = -std::numeric_limits<float>::infinity();
+        for (size_t i = 0; i < n; ++i) {
+            if (cs[i].logit > max_v) max_v = cs[i].logit;
+        }
+        double sum = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            float e = std::isfinite(cs[i].logit) ? std::exp(cs[i].logit - max_v) : 0.0f;
+            probs[i] = e;
+            sum += e;
+        }
+        if (sum > 0.0) {
+            float inv = static_cast<float>(1.0 / sum);
+            for (size_t i = 0; i < n; ++i) probs[i] *= inv;
+        }
+    };
+
+    std::vector<float> final_probs;
+    int32_t sampled_tok = cands.empty() ? 0 : cands[0].id;
+
+    for (; stage_idx < tail.stages.size(); ++stage_idx) {
+        const auto& st = tail.stages[stage_idx];
+        switch (st.kind) {
+            case SamplingStage::Kind::TopK: {
+                const size_t k = std::min<size_t>(cands.size(), static_cast<size_t>(std::max<int32_t>(1, st.k)));
+                std::partial_sort(cands.begin(), cands.begin() + static_cast<ptrdiff_t>(k), cands.end(),
+                                  [](const SampleCand& a, const SampleCand& b) {
+                                      if (a.logit != b.logit) return a.logit > b.logit;
+                                      return a.id < b.id;
+                                  });
+                cands.resize(k);
+                break;
+            }
+            case SamplingStage::Kind::Temp: {
+                const float inv_t = st.param;
+                for (auto& c : cands) {
+                    if (std::isfinite(c.logit)) c.logit *= inv_t;
+                }
+                break;
+            }
+            case SamplingStage::Kind::TempZeroGreedy: {
+                if (!cands.empty()) {
+                    size_t best_i = 0;
+                    for (size_t i = 1; i < cands.size(); ++i) {
+                        if (cands[i].logit > cands[best_i].logit) best_i = i;
+                    }
+                    cands = {cands[best_i]};
+                }
+                break;
+            }
+            case SamplingStage::Kind::MinP: {
+                if (!cands.empty()) {
+                    float max_v = -std::numeric_limits<float>::infinity();
+                    for (const auto& c : cands) {
+                        if (c.logit > max_v) max_v = c.logit;
+                    }
+                    const float thresh = max_v + st.param;
+                    for (auto& c : cands) {
+                        if (!(c.logit - thresh > 0.0f)) {
+                            c.logit = -std::numeric_limits<float>::infinity();
+                        }
+                    }
+                }
+                break;
+            }
+            case SamplingStage::Kind::TopP: {
+                if (!cands.empty()) {
+                    std::stable_sort(cands.begin(), cands.end(),
+                                     [](const SampleCand& a, const SampleCand& b) {
+                                         return a.logit > b.logit;
+                                     });
+                    std::vector<float> probs;
+                    compute_softmax(cands, probs);
+                    float cdf = 0.0f;
+                    size_t n_before = 0;
+                    for (size_t i = 0; i < probs.size(); ++i) {
+                        cdf += probs[i];
+                        if ((st.param - cdf) > 0.0f) {
+                            ++n_before;
+                        }
+                    }
+                    const size_t keep_last = std::min<size_t>(n_before, cands.size() - 1u);
+                    for (size_t i = keep_last + 1u; i < cands.size(); ++i) {
+                        cands[i].logit = -std::numeric_limits<float>::infinity();
+                    }
+                }
+                break;
+            }
+            case SamplingStage::Kind::Greedy: {
+                if (!cands.empty()) {
+                    size_t best_i = 0;
+                    for (size_t i = 1; i < cands.size(); ++i) {
+                        if (cands[i].logit > cands[best_i].logit) best_i = i;
+                    }
+                    sampled_tok = cands[best_i].id;
+                }
+                break;
+            }
+            case SamplingStage::Kind::Dist: {
+                if (!cands.empty()) {
+                    float u = 0.0f;
+                    if (st.inp_uniform != nullptr) {
+                        read_tensor_to_host(st.inp_uniform, &u, sizeof(float));
+                    }
+                    compute_softmax(cands, final_probs);
+                    // Exact match to llama_sampler_dist_backend_apply:
+                    // cumsum -> diff = cumsum - u -> mask = step(diff) -> idxf = clamp(sum(mask), 1, n) -> idx = n - idxf
+                    double cs = 0.0;
+                    size_t count_gt = 0;
+                    for (size_t i = 0; i < final_probs.size(); ++i) {
+                        cs += static_cast<double>(final_probs[i]);
+                        if (static_cast<float>(cs) - u > 0.0f) {
+                            ++count_gt;
+                        }
+                    }
+                    const size_t n = cands.size();
+                    const size_t clamped = std::max<size_t>(1u, std::min<size_t>(n, count_gt));
+                    const size_t chosen = n - clamped;
+                    sampled_tok = cands[chosen].id;
+                }
+                break;
+            }
+        }
+    }
+
+    write_tensor_from_host(tail.sampled_token, &sampled_tok, sizeof(int32_t), /*cache_only=*/true);
+
+    // Populate optional sampled_candidates / sampled_logits / sampled_probs if llama.cpp reads them
+    if (tail.sampled_candidates != nullptr) {
+        const size_t ne = static_cast<size_t>(ggml_nelements(tail.sampled_candidates));
+        if (ne == cands.size()) {
+            std::vector<int32_t> ids(ne);
+            for (size_t i = 0; i < ne; ++i) ids[i] = cands[i].id;
+            write_tensor_from_host(tail.sampled_candidates, ids.data(), ne * sizeof(int32_t), /*cache_only=*/true);
+        }
+    }
+    if (tail.sampled_logits != nullptr && tail.sampled_logits != g.logits_tensor) {
+        const size_t ne = static_cast<size_t>(ggml_nelements(tail.sampled_logits));
+        if (ne == cands.size()) {
+            std::vector<float> ls(ne);
+            for (size_t i = 0; i < ne; ++i) ls[i] = cands[i].logit;
+            write_tensor_from_host(tail.sampled_logits, ls.data(), ne * sizeof(float), /*cache_only=*/true);
+        } else if (ne == vocab_size) {
+            std::vector<float> ls(vocab_size, -std::numeric_limits<float>::infinity());
+            for (const auto& c : cands) {
+                if (c.id >= 0 && static_cast<uint32_t>(c.id) < vocab_size) ls[c.id] = c.logit;
+            }
+            write_tensor_from_host(tail.sampled_logits, ls.data(), ne * sizeof(float), /*cache_only=*/true);
+        }
+    }
+    if (tail.sampled_probs != nullptr && !final_probs.empty()) {
+        const size_t ne = static_cast<size_t>(ggml_nelements(tail.sampled_probs));
+        if (ne == final_probs.size()) {
+            write_tensor_from_host(tail.sampled_probs, final_probs.data(), ne * sizeof(float), /*cache_only=*/true);
+        } else if (ne == vocab_size) {
+            std::vector<float> ps(vocab_size, 0.0f);
+            for (size_t i = 0; i < cands.size(); ++i) {
+                if (cands[i].id >= 0 && static_cast<uint32_t>(cands[i].id) < vocab_size) {
+                    ps[cands[i].id] = final_probs[i];
+                }
+            }
+            write_tensor_from_host(tail.sampled_probs, ps.data(), ne * sizeof(float), /*cache_only=*/true);
+        }
+    }
+    ctx.stats.backend_stoch_hits++;
+}
+
 enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                            const MatchedLlmGraph& g) {
+    const bool prof = ctx.profile;
+    const bool is_dec_fast = (g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u);
+    auto tp0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
@@ -2459,12 +3442,21 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         }
     };
 
-    // Ensure neuron / rope / logits scratch ION buffers are large enough (zero-initialized for NaN-poison safety)
+    // Ensure neuron / rope / logits scratch ION buffers are large enough (mmap + zero-initialized for NaN-poison safety)
     auto ensure_ion = [&](IonBuffer& buf, size_t need) {
         if (!buf.valid() || buf.size() < need) {
             buf = rt->alloc_ion(need);
+            if (ctx.opt_mmap_ion) buf.map();
             buf.zero();
             rt->sync_all();
+            if (&buf == &ctx.neuron_ion) {
+                ctx.gdn_wy_ion_addr = 0;
+            }
+            if (&buf == &ctx.rope_mask_ion) {
+                ctx.last_mask_kv_bucket = 0;
+            }
+        } else if (ctx.opt_mmap_ion && !buf.is_mapped()) {
+            buf.map();
         }
     };
 
@@ -2491,7 +3483,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             std::lock_guard<std::mutex> lk(rec_buf->mu);
             if (!rec_buf->gdn_conv4_shadow.valid() || rec_buf->gdn_conv4_shadow.size() < total_conv4) {
                 rec_buf->gdn_conv4_shadow = rt->alloc_ion(total_conv4);
+                if (ctx.opt_mmap_ion) rec_buf->gdn_conv4_shadow.map();
                 rec_buf->gdn_conv4_shadow.zero();
+            } else if (ctx.opt_mmap_ion && !rec_buf->gdn_conv4_shadow.is_mapped()) {
+                rec_buf->gdn_conv4_shadow.map();
             }
             gdn_conv4_base = rec_buf->gdn_conv4_shadow.device_addr();
             size_t gi = 0;
@@ -2632,14 +3627,57 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         }
     }
 
-    // Read input_embd [M, hidden_size] F32 and convert to BF16
-    const size_t inp_elems = static_cast<size_t>(g.M) * g.hidden_size;
-    ctx.host_f32_in.resize(inp_elems);
-    ctx.host_bf16_in.resize(inp_elems);
-    if (!read_tensor_to_host(g.input_embd, ctx.host_f32_in.data(), inp_elems * sizeof(float))) {
-        return GGML_STATUS_FAILED;
+    if (prof) {
+        double dt = us_since(tp0);
+        if (is_dec_fast) ctx.prof.dec_meta_us += dt;
+        else ctx.prof.pp_meta_us += dt;
+        tp0 = std::chrono::steady_clock::now();
     }
-    f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), inp_elems);
+
+    // Decide whether to execute fused direct-to-BF16 GET_ROWS on tok_embd (zero F32 intermediate!)
+    GgmlType embd_gt{};
+    const bool use_fused_get_rows =
+        ctx.opt_fused_get_rows && g.has_fused_get_rows &&
+        g.tok_embd_weight != nullptr && g.tok_embd_ids != nullptr &&
+        (g.tok_embd_weight->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_weight->buffer)) &&
+        g.tok_embd_weight->data != nullptr &&
+        ggml_is_contiguous(g.tok_embd_weight) &&
+        map_ggml_embd_type(g.tok_embd_weight->type, embd_gt);
+
+    const int32_t* tok_ids_ptr = nullptr;
+    if (use_fused_get_rows) {
+        if ((g.tok_embd_ids->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_ids->buffer)) &&
+            g.tok_embd_ids->data != nullptr) {
+            tok_ids_ptr = static_cast<const int32_t*>(g.tok_embd_ids->data);
+        } else {
+            ctx.host_tok_ids_buf.resize(g.M);
+            if (!read_tensor_to_host(g.tok_embd_ids, ctx.host_tok_ids_buf.data(), g.M * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            tok_ids_ptr = ctx.host_tok_ids_buf.data();
+        }
+        ctx.stats.fused_get_rows_hits++;
+    } else {
+        // Fallback path: read F32 input_embd [M, hidden_size] and convert to BF16
+        const size_t inp_elems = static_cast<size_t>(g.M) * g.hidden_size;
+        ctx.host_bf16_in.resize(inp_elems);
+        if ((g.input_embd->buffer == nullptr || ggml_backend_buffer_is_host(g.input_embd->buffer)) &&
+            g.input_embd->data != nullptr) {
+            f32_to_bf16_vec(static_cast<const float*>(g.input_embd->data), ctx.host_bf16_in.data(), inp_elems);
+        } else {
+            ctx.host_f32_in.resize(inp_elems);
+            if (!read_tensor_to_host(g.input_embd, ctx.host_f32_in.data(), inp_elems * sizeof(float))) {
+                return GGML_STATUS_FAILED;
+            }
+            f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), inp_elems);
+        }
+    }
+
+    if (prof) {
+        double dt = us_since(tp0);
+        if (is_dec_fast) ctx.prof.dec_embd_us += dt;
+        else ctx.prof.pp_embd_us += dt;
+    }
 
     // Optional inp_out_ids
     ctx.host_outids_buf.clear();
@@ -2668,6 +3706,17 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     const uint64_t gdn_rec_run_base =
         (rec_buf ? rec_buf->base_addr : 0ULL) + static_cast<uint64_t>(gdn_rs_head) * gdn_rec_slot_bytes;
 
+    // Ensure cached RoPE inverse frequency table is built once per model config
+    const uint32_t rotary_dim_fa = (first_fa->rope.n_dims > 0)
+                                       ? static_cast<uint32_t>(first_fa->rope.n_dims)
+                                       : first_fa->head_dim;
+    const uint32_t half_R = rotary_dim_fa / 2u;
+    if (ctx.opt_incr_rope) {
+        if (!ctx.llm_rope_table.matches(first_fa->rope, first_fa->head_dim, freq_factors_ptr)) {
+            build_rope_freq_table(first_fa->rope, freq_factors_ptr, first_fa->head_dim, ctx.llm_rope_table);
+        }
+    }
+
     // Invalidate any prior unconsumed lazy logits from this backend context
     if (ctx.pending_head_unconsumed) {
         ctx.stats.lazy_head_skipped++;
@@ -2687,27 +3736,17 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         lb->pending_logits[loff] = std::move(e);
     };
 
-    auto finish_backend_greedy_argmax = [&](const uint16_t* bf16_logits, uint32_t vocab) {
-        uint32_t best = argmax_bf16_neon(bf16_logits, vocab);
-        int32_t tok = static_cast<int32_t>(best);
-        float max_logit = (best < vocab) ? bf16_to_f32(bf16_logits[best]) : 0.0f;
-        if (g.sampled_is_temp0_greedy) {
-            if (g.sampled_candidates != nullptr) {
-                write_tensor_from_host(g.sampled_candidates, &tok, sizeof(int32_t), /*cache_only=*/true);
-            }
-            if (g.sampled_logits_tensor != nullptr) {
-                write_tensor_from_host(g.sampled_logits_tensor, &max_logit, sizeof(float), /*cache_only=*/true);
-            }
-        } else if (g.sampled_candidates != nullptr) {
-            size_t nc = static_cast<size_t>(ggml_nelements(g.sampled_candidates));
-            std::vector<int32_t> cands(nc, 0);
-            if (read_tensor_to_host(g.sampled_candidates, cands.data(), nc * sizeof(int32_t)) &&
-                best < nc) {
-                tok = cands[best];
-            }
+    auto run_sampling_if_needed = [&](const uint16_t* bf16_logits_ptr) {
+        if (!g.sampling_tail.valid || !g.sampling_tail.sampled_token) return;
+        if (!ctx.opt_stoch_sampling) {
+            // Ablation mode: only handle legacy pure greedy
+            const bool is_greedy =
+                (g.sampling_tail.stages.size() == 1 &&
+                 g.sampling_tail.stages[0].kind == SamplingStage::Kind::Greedy) ||
+                g.sampled_is_temp0_greedy;
+            if (!is_greedy) return;
         }
-        write_tensor_from_host(g.sampled_token_tensor, &tok, sizeof(int32_t), /*cache_only=*/true);
-        ctx.stats.backend_argmax_hits++;
+        execute_bf16_sampling_chain(ctx, g, bf16_logits_ptr, g.vocab_size);
     };
 
     // ------------------------------------------------------------------------
@@ -2715,7 +3754,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     //   1 SINGLE MULTI_FULLNET LAUNCH for ALL N layers + output_norm + lm_head!
     //   Zero GDMA patching, zero CMD re-upload, 100% Plan Cache HIT via tag relocation!
     //   Covers:
-    //     - Single-stream decode (M=1)
+    //     - Single-stream decode (M=1, with mapped ION + fused GET_ROWS + 4B incremental mask + BF16 sampling)
     //     - Multi-stream decode (kv_unified=false, B=2..8, n_tps=1)
     //     - Unified-KV batched decode (kv_unified=true, B=2..8, arbitrary k_idxs)
     // ------------------------------------------------------------------------
@@ -2726,6 +3765,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && outids_identity;
 
     if (eligible_batched_decode) {
+        auto tp_plan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::vector<uint32_t> all_toks(g.M);
         for (uint32_t m = 0; m < g.M; ++m) all_toks[m] = m;
         const uint32_t max_active_col = compute_max_active_kv_for_tokens(all_toks);
@@ -2772,25 +3812,115 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             ctx.decode_lru.push_back(plan_key);
             plan = &ins.first->second;
         }
+        if (prof) ctx.prof.dec_plan_us += us_since(tp_plan);
 
+        auto tp_up = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
         ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
 
-        // Upload BF16 hidden states [B, hidden_size]
-        ctx.neuron_ion.upload(ctx.host_bf16_in.data(),
-                              static_cast<size_t>(g.M) * g.hidden_size * sizeof(uint16_t),
-                              plan->neuron_layout.hidden);
+        // Write BF16 hidden states [B, hidden_size] directly into mapped neuron_ion (zero S2D ioctl!)
+        const size_t tok_bytes = static_cast<size_t>(g.M) * g.hidden_size * sizeof(uint16_t);
+        uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (mapped_neuron) {
+            auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
+            if (use_fused_get_rows) {
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, g.M,
+                                          g.hidden_size, g.tok_embd_scale, dst_bf16);
+            } else {
+                std::memcpy(dst_bf16, ctx.host_bf16_in.data(), tok_bytes);
+            }
+            ctx.neuron_ion.flush(plan->neuron_layout.hidden, tok_bytes);
+        } else {
+            if (use_fused_get_rows) {
+                ctx.host_bf16_in.resize(static_cast<size_t>(g.M) * g.hidden_size);
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, g.M,
+                                          g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
+            }
+            ctx.neuron_ion.upload(ctx.host_bf16_in.data(), tok_bytes, plan->neuron_layout.hidden);
+        }
+        if (prof && is_dec_fast) {
+            ctx.prof.dec_embd_us += us_since(tp_up);
+            tp_up = std::chrono::steady_clock::now();
+        }
 
-        // Fill RoPE cos/sin [B, half_R] + exact per-sequence attention mask [B, kv_bucket]
-        ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
-        auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
-        auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
-        auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
-        compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
-                                  g.M, first_fa->head_dim, cos_p, sin_p);
-        fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
-        ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+        // Fill RoPE cos/sin [B, half_R] + attention mask [B, kv_bucket] directly in mapped rope_mask_ion!
+        const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
+        const uint32_t k0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
+        bool simple_causal_m1 = false;
+        if (g.M == 1u && n_kv_streams == 1u && !has_kv_rows) {
+            if (!has_kq_mask) {
+                simple_causal_m1 = true;
+            } else if (k0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && k0 < mask_cols) {
+                simple_causal_m1 = true;
+                const uint16_t* mr = ctx.host_mask_f16.data();
+                for (uint32_t c = 0; c <= k0; ++c) {
+                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
+                }
+                if (simple_causal_m1) {
+                    for (uint32_t c = k0 + 1u; c < mask_cols; ++c) {
+                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
+                    }
+                }
+            }
+        }
+
+        uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
+        if (mapped_rope) {
+            auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
+            auto* sin_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.sin_off);
+            auto* mask_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.mask_off);
+            if (ctx.opt_incr_rope) {
+                compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), g.M, cos_p, sin_p);
+            } else {
+                compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
+                                          g.M, first_fa->head_dim, cos_p, sin_p);
+            }
+            if (simple_causal_m1) {
+                const bool can_incr_mask =
+                    ctx.opt_incr_rope &&
+                    ctx.last_mask_ion_addr == ctx.rope_mask_ion.device_addr() &&
+                    ctx.last_mask_kv_epoch == kv_epoch &&
+                    ctx.last_mask_kv_bucket == kv_bucket &&
+                    k0 == ctx.last_mask_pos + 1u &&
+                    k0 < kv_bucket;
+                if (can_incr_mask) {
+                    mask_p[k0] = 0.0f;
+                    ctx.rope_mask_ion.flush(plan->rope_layout.cos_off, static_cast<size_t>(half_R) * sizeof(float));
+                    ctx.rope_mask_ion.flush(plan->rope_layout.sin_off, static_cast<size_t>(half_R) * sizeof(float));
+                    ctx.rope_mask_ion.flush(plan->rope_layout.mask_off + static_cast<size_t>(k0) * sizeof(float),
+                                            sizeof(float));
+                } else {
+                    for (uint32_t k = 0; k < kv_bucket; ++k) {
+                        mask_p[k] = (k <= k0) ? 0.0f : -1e9f;
+                    }
+                    ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
+                }
+                ctx.last_mask_ion_addr = ctx.rope_mask_ion.device_addr();
+                ctx.last_mask_kv_epoch = kv_epoch;
+                ctx.last_mask_kv_bucket = kv_bucket;
+                ctx.last_mask_pos = k0;
+            } else {
+                fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+                ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
+                ctx.last_mask_kv_bucket = 0;
+            }
+        } else {
+            ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
+            auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
+            auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
+            auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
+            if (ctx.opt_incr_rope) {
+                compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), g.M, cos_p, sin_p);
+            } else {
+                compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
+                                          g.M, first_fa->head_dim, cos_p, sin_p);
+            }
+            fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+            ctx.last_mask_kv_bucket = 0;
+        }
+        if (prof && is_dec_fast) ctx.prof.dec_rope_us += us_since(tp_up);
 
         MultiFullnetRequest req;
         req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -2831,9 +3961,12 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
         plan->cmd.fill_request(req);
 
+        auto tp_npu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         rt->launch_sync(req);
         ctx.stats.multi_fullnet_launches++;
+        if (prof) ctx.prof.dec_npu_us += us_since(tp_npu);
 
+        auto tp_post = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Attach zero-copy ReadyIon hook on logits_tensor (BF16->FP32 directly into caller dst on get_tensor!)
         PendingLogitsEntry pe;
         pe.kind = PendingLogitsKind::ReadyIon;
@@ -2843,11 +3976,23 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         pe.structural_hash = g.structural_hash;
         attach_pending_logits(g.logits_tensor, std::move(pe));
 
-        // If upstream --backend-sampling greedy is active for M==1: NEON BF16 argmax directly!
-        if (g.sampled_token_tensor != nullptr && g.M == 1u) {
-            ctx.host_bf16_out.resize(g.vocab_size);
-            ctx.logits_ion.download(ctx.host_bf16_out.data(), g.vocab_size * sizeof(uint16_t), 0);
-            finish_backend_greedy_argmax(ctx.host_bf16_out.data(), g.vocab_size);
+        // If upstream --backend-sampling is active for M==1 (greedy OR stochastic!): run directly on mapped BF16 logits!
+        if (g.M == 1u && g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr) {
+            const uint16_t* mapped_logits = ctx.opt_mmap_ion
+                                                ? static_cast<const uint16_t*>(ctx.logits_ion.map())
+                                                : nullptr;
+            if (mapped_logits) {
+                ctx.logits_ion.invalidate(0, static_cast<size_t>(g.vocab_size) * sizeof(uint16_t));
+                run_sampling_if_needed(mapped_logits);
+            } else {
+                ctx.host_bf16_out.resize(g.vocab_size);
+                ctx.logits_ion.download(ctx.host_bf16_out.data(), g.vocab_size * sizeof(uint16_t), 0);
+                run_sampling_if_needed(ctx.host_bf16_out.data());
+            }
+        }
+        if (prof && is_dec_fast) {
+            ctx.prof.dec_post_us += us_since(tp_post);
+            ctx.prof.dec_calls++;
         }
 
         ctx.stats.llm_fused_calls++;
@@ -2857,10 +4002,14 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // ------------------------------------------------------------------------
     // GENERAL PREFILL / MULTI-STREAM PREFILL / MIXED PREFILL+DECODE PATH:
     //   Supports:
-    //     1. Single-stream prefill (contiguous k_idxs, chunked <= 512)
+    //     1. Single-stream prefill (contiguous k_idxs, structural chunk 256/512 + 256-aligned bucket)
     //     2. Equal multi-stream prefill (n_kv_streams > 1, 1..8 streams, e.g. llama-perplexity default 4x128)
-    //     3. Arbitrary mixed Prefill+Decode / non-contiguous k_idxs (kv_write_runs)
+    //     3. Unified-KV + Multi-Seq GDN prefill (M > 512)
+    //     4. Arbitrary mixed Prefill+Decode / non-contiguous k_idxs (kv_write_runs)
     // ------------------------------------------------------------------------
+    // Prefill overwrites rope_mask_ion with multi-row mask -> invalidate decode incremental mask cache!
+    ctx.last_mask_kv_bucket = 0;
+
     const bool want_all_outputs = (g.inp_out_ids == nullptr);
     if (g.has_output_norm || g.has_lm_head) {
         ctx.pending_hidden_bf16.assign(static_cast<size_t>(g.n_outputs) * g.hidden_size, 0);
@@ -2882,6 +4031,211 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             if (!is_equal_multistream) break;
         }
     }
+
+    // Shared prefill helpers (cached GDN WY constants, mapped ION + fused GET_ROWS, 4-thread RoPE & Mask)
+    auto upload_gdn_wy_if_needed = [&](const CachedLlmPlan* plan) {
+        if (n_gdn_layers == 0) return;
+        if (ctx.cached_gdn_wy_bytes.empty()) {
+            fill_gdn_wy_constants(ctx.cached_gdn_wy_bytes, kGdnWyChunkSize);
+        }
+        if (ctx.gdn_wy_ion_addr != ctx.neuron_ion.device_addr() ||
+            ctx.gdn_wy_offset != plan->neuron_layout.gdn_wy_const) {
+            ctx.neuron_ion.upload(ctx.cached_gdn_wy_bytes.data(), ctx.cached_gdn_wy_bytes.size(),
+                                  plan->neuron_layout.gdn_wy_const);
+            ctx.gdn_wy_ion_addr = ctx.neuron_ion.device_addr();
+            ctx.gdn_wy_offset = plan->neuron_layout.gdn_wy_const;
+        }
+    };
+
+    auto write_chunk_hidden_contiguous = [&](const CachedLlmPlan* plan, uint32_t c0, uint32_t cur_M) {
+        const size_t chunk_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
+        uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (mapped_neuron) {
+            auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
+            if (use_fused_get_rows) {
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr + c0, cur_M,
+                                          g.hidden_size, g.tok_embd_scale, dst_bf16);
+            } else {
+                std::memcpy(dst_bf16, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * g.hidden_size,
+                            chunk_bytes);
+            }
+            ctx.neuron_ion.flush(plan->neuron_layout.hidden, chunk_bytes);
+        } else {
+            if (use_fused_get_rows) {
+                ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * g.hidden_size);
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr + c0, cur_M,
+                                          g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
+                ctx.neuron_ion.upload(ctx.host_bf16_in.data(), chunk_bytes, plan->neuron_layout.hidden);
+            } else {
+                ctx.neuron_ion.upload(ctx.host_bf16_in.data() + static_cast<size_t>(c0) * g.hidden_size,
+                                      chunk_bytes, plan->neuron_layout.hidden);
+            }
+        }
+    };
+
+    auto write_chunk_hidden_gathered = [&](const CachedLlmPlan* plan, const std::vector<uint32_t>& tok_list) {
+        const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
+        const size_t chunk_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
+        std::vector<int32_t> gathered_ids;
+        if (use_fused_get_rows) {
+            gathered_ids.resize(cur_M);
+            for (uint32_t idx = 0; idx < cur_M; ++idx) gathered_ids[idx] = tok_ids_ptr[tok_list[idx]];
+        }
+        uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (mapped_neuron) {
+            auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
+            if (use_fused_get_rows) {
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, gathered_ids.data(), cur_M,
+                                          g.hidden_size, g.tok_embd_scale, dst_bf16);
+            } else {
+                for (uint32_t idx = 0; idx < cur_M; ++idx) {
+                    std::memcpy(dst_bf16 + static_cast<size_t>(idx) * g.hidden_size,
+                                ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[idx]) * g.hidden_size,
+                                g.hidden_size * sizeof(uint16_t));
+                }
+            }
+            ctx.neuron_ion.flush(plan->neuron_layout.hidden, chunk_bytes);
+        } else {
+            std::vector<uint16_t> chunk_bf16_in(static_cast<size_t>(cur_M) * g.hidden_size);
+            if (use_fused_get_rows) {
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, gathered_ids.data(), cur_M,
+                                          g.hidden_size, g.tok_embd_scale, chunk_bf16_in.data());
+            } else {
+                for (uint32_t idx = 0; idx < cur_M; ++idx) {
+                    std::memcpy(chunk_bf16_in.data() + static_cast<size_t>(idx) * g.hidden_size,
+                                ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[idx]) * g.hidden_size,
+                                g.hidden_size * sizeof(uint16_t));
+                }
+            }
+            ctx.neuron_ion.upload(chunk_bf16_in.data(), chunk_bytes, plan->neuron_layout.hidden);
+        }
+    };
+
+    auto write_chunk_rope_and_mask = [&](const CachedLlmPlan* plan,
+                                         const int32_t* chunk_pos_ptr,
+                                         const std::vector<uint32_t>& tok_list,
+                                         uint32_t cur_M,
+                                         uint32_t kv_bucket) {
+        auto fill_into = [&](uint8_t* base_buf) {
+            auto* cos_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.cos_off);
+            auto* sin_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.sin_off);
+            auto* mask_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.mask_off);
+            if (ctx.opt_incr_rope) {
+                if (cur_M >= 64u) {
+                    const uint32_t out_pairs = ctx.llm_rope_table.out_pairs;
+                    g_thread_pool().parallel_for(cur_M, 32u, [&](size_t mb, size_t me) {
+                        const uint32_t sub_M = static_cast<uint32_t>(me - mb);
+                        if (!mrope_used) {
+                            compute_ggml_rope_cos_sin_fast(
+                                ctx.llm_rope_table, chunk_pos_ptr + mb, sub_M,
+                                cos_p + mb * out_pairs, sin_p + mb * out_pairs);
+                        } else {
+                            std::vector<int32_t> sub_pos(4u * sub_M);
+                            for (uint32_t ax = 0; ax < 4u; ++ax) {
+                                std::memcpy(sub_pos.data() + ax * sub_M,
+                                            chunk_pos_ptr + ax * cur_M + mb,
+                                            sub_M * sizeof(int32_t));
+                            }
+                            compute_ggml_rope_cos_sin_fast(
+                                ctx.llm_rope_table, sub_pos.data(), sub_M,
+                                cos_p + mb * out_pairs, sin_p + mb * out_pairs);
+                        }
+                    });
+                } else {
+                    compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, chunk_pos_ptr, cur_M, cos_p, sin_p);
+                }
+            } else {
+                compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
+                                          cur_M, first_fa->head_dim, cos_p, sin_p);
+            }
+            if (cur_M >= 64u && kv_bucket >= 256u) {
+                g_thread_pool().parallel_for(cur_M, 32u, [&](size_t mb, size_t me) {
+                    std::vector<uint32_t> sub_toks(tok_list.begin() + mb, tok_list.begin() + me);
+                    fill_mask_rows_for_tokens(sub_toks, kv_bucket, mask_p + mb * kv_bucket);
+                });
+            } else {
+                fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
+            }
+        };
+
+        uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
+        if (mapped_rope) {
+            fill_into(mapped_rope);
+            ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
+        } else {
+            ctx.host_rope_buf.resize(plan->rope_layout.total_bytes);
+            fill_into(ctx.host_rope_buf.data());
+            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+        }
+    };
+
+    auto collect_chunk_hidden = [&](const CachedLlmPlan* plan,
+                                    const std::vector<uint32_t>& tok_list,
+                                    bool contiguous,
+                                    uint32_t c0,
+                                    uint32_t cur_M) {
+        if (!(g.has_output_norm || g.has_lm_head)) return;
+        const size_t row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
+        const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (contiguous && want_all_outputs) {
+            const size_t nbytes = static_cast<size_t>(cur_M) * row_bytes;
+            if (m_neu) {
+                ctx.neuron_ion.invalidate(plan->neuron_layout.hidden, nbytes);
+                std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(c0) * g.hidden_size,
+                            m_neu + plan->neuron_layout.hidden, nbytes);
+            } else {
+                ctx.neuron_ion.download(
+                    ctx.pending_hidden_bf16.data() + static_cast<size_t>(c0) * g.hidden_size,
+                    nbytes, plan->neuron_layout.hidden);
+            }
+        } else if (contiguous) {
+            for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
+                int32_t tok = ctx.host_outids_buf[oi];
+                if (tok >= static_cast<int32_t>(c0) && tok < static_cast<int32_t>(c0 + cur_M)) {
+                    uint32_t local_idx = static_cast<uint32_t>(tok) - c0;
+                    const size_t src_off = plan->neuron_layout.hidden + static_cast<size_t>(local_idx) * row_bytes;
+                    if (m_neu) {
+                        ctx.neuron_ion.invalidate(src_off, row_bytes);
+                        std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size,
+                                    m_neu + src_off, row_bytes);
+                    } else {
+                        ctx.neuron_ion.download(
+                            ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size,
+                            row_bytes, src_off);
+                    }
+                }
+            }
+        } else {
+            const size_t nbytes = static_cast<size_t>(cur_M) * row_bytes;
+            std::vector<uint16_t> chunk_bf16_out;
+            const uint16_t* src_rows = nullptr;
+            if (m_neu) {
+                ctx.neuron_ion.invalidate(plan->neuron_layout.hidden, nbytes);
+                src_rows = reinterpret_cast<const uint16_t*>(m_neu + plan->neuron_layout.hidden);
+            } else {
+                chunk_bf16_out.resize(static_cast<size_t>(cur_M) * g.hidden_size);
+                ctx.neuron_ion.download(chunk_bf16_out.data(), nbytes, plan->neuron_layout.hidden);
+                src_rows = chunk_bf16_out.data();
+            }
+            if (want_all_outputs) {
+                for (uint32_t idx = 0; idx < cur_M; ++idx) {
+                    std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(tok_list[idx]) * g.hidden_size,
+                                src_rows + static_cast<size_t>(idx) * g.hidden_size, row_bytes);
+                }
+            } else {
+                for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
+                    int32_t target_tok = ctx.host_outids_buf[oi];
+                    for (uint32_t idx = 0; idx < cur_M; ++idx) {
+                        if (static_cast<int32_t>(tok_list[idx]) == target_tok) {
+                            std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size,
+                                        src_rows + static_cast<size_t>(idx) * g.hidden_size, row_bytes);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    };
 
     // Helper: defer Output Head (output_norm + lm_head) until llama.cpp actually reads logits_tensor!
     auto run_output_head = [&]() -> enum ggml_status {
@@ -2906,7 +4260,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         pe.has_output_bias = (g.lm_head_b != nullptr);
         if (g.lm_head_b) pe.output_b_off = wbuf0->offset_of(g.lm_head_b);
 
-        if (g.sampled_token_tensor != nullptr && g.n_outputs == 1u) {
+        if (g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr && g.n_outputs == 1u) {
+            // Prefill with --backend-sampling (greedy OR stochastic!): run 1-token head + BF16 sampler directly!
             const size_t in_bytes = align_up_sz(static_cast<size_t>(g.hidden_size) * sizeof(uint16_t), 4096u);
             ensure_ion(ctx.neuron_ion, in_bytes * 2u);
             ensure_ion(ctx.logits_ion, static_cast<size_t>(g.vocab_size) * sizeof(uint16_t));
@@ -2946,9 +4301,17 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             ctx.head_plan.cmd.fill_request(hreq);
             rt->launch_sync(hreq);
             ctx.stats.multi_fullnet_launches++;
-            ctx.host_bf16_out.resize(g.vocab_size);
-            ctx.logits_ion.download(ctx.host_bf16_out.data(), g.vocab_size * sizeof(uint16_t), 0);
-            finish_backend_greedy_argmax(ctx.host_bf16_out.data(), g.vocab_size);
+            const uint16_t* mapped_logits = ctx.opt_mmap_ion
+                                                ? static_cast<const uint16_t*>(ctx.logits_ion.map())
+                                                : nullptr;
+            if (mapped_logits) {
+                ctx.logits_ion.invalidate(0, static_cast<size_t>(g.vocab_size) * sizeof(uint16_t));
+                run_sampling_if_needed(mapped_logits);
+            } else {
+                ctx.host_bf16_out.resize(g.vocab_size);
+                ctx.logits_ion.download(ctx.host_bf16_out.data(), g.vocab_size * sizeof(uint16_t), 0);
+                run_sampling_if_needed(ctx.host_bf16_out.data());
+            }
             pe.kind = PendingLogitsKind::ReadyIon;
             attach_pending_logits(g.logits_tensor, std::move(pe));
         } else {
@@ -2964,11 +4327,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         const uint32_t chunk_tps_cap = std::min(graph_fa_tps, max_tps_chunk);
         const bool per_stream_tags = (graph_fa_streams > 1u);
 
-        std::vector<uint16_t> chunk_bf16_in;
-        std::vector<uint16_t> chunk_bf16_out;
         std::vector<int32_t> chunk_pos;
 
         for (uint32_t t0 = 0; t0 < graph_fa_tps; t0 += chunk_tps_cap) {
+            auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint32_t cur_tps = std::min(chunk_tps_cap, graph_fa_tps - t0);
             const uint32_t cur_M = graph_fa_streams * cur_tps;
 
@@ -3035,24 +4397,17 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 return &ctx.tail_prefill_plan;
             };
             plan = lookup_or_build(cur_tps == chunk_tps_cap);
+            if (prof) ctx.prof.pp_plan_us += us_since(tp_pplan);
 
+            auto tp_prope = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
             ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
+            upload_gdn_wy_if_needed(plan);
+            write_chunk_hidden_gathered(plan, tok_list);
 
-            if (n_gdn_layers > 0) {
-                std::vector<uint8_t> wy_buf;
-                fill_gdn_wy_constants(wy_buf, kGdnWyChunkSize);
-                ctx.neuron_ion.upload(wy_buf.data(), wy_buf.size(), plan->neuron_layout.gdn_wy_const);
-            }
-
-            // Pack BF16 hidden inputs & RoPE positions in stream-major order for this chunk
-            chunk_bf16_in.resize(static_cast<size_t>(cur_M) * g.hidden_size);
             chunk_pos.resize(mrope_used ? (4u * cur_M) : cur_M);
             for (uint32_t idx = 0; idx < cur_M; ++idx) {
                 uint32_t m = tok_list[idx];
-                std::memcpy(chunk_bf16_in.data() + static_cast<size_t>(idx) * g.hidden_size,
-                            ctx.host_bf16_in.data() + static_cast<size_t>(m) * g.hidden_size,
-                            g.hidden_size * sizeof(uint16_t));
                 if (!mrope_used) {
                     chunk_pos[idx] = ctx.host_pos_buf[m];
                 } else {
@@ -3061,18 +4416,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
             }
-            ctx.neuron_ion.upload(chunk_bf16_in.data(),
-                                  chunk_bf16_in.size() * sizeof(uint16_t),
-                                  plan->neuron_layout.hidden);
-
-            ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
-            auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
-            auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
-            auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
-            compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos.data(), freq_factors_ptr,
-                                      cur_M, first_fa->head_dim, cos_p, sin_p);
-            fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
-            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+            write_chunk_rope_and_mask(plan, chunk_pos.data(), tok_list, cur_M, kv_bucket);
+            if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
             MultiFullnetRequest req;
             req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -3099,40 +4444,19 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             }
             plan->cmd.fill_request(req);
 
+            auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             rt->launch_sync(req);
             ctx.stats.multi_fullnet_launches++;
+            if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
-            // Collect output hidden states for this chunk
-            if (g.has_output_norm || g.has_lm_head) {
-                chunk_bf16_out.resize(static_cast<size_t>(cur_M) * g.hidden_size);
-                ctx.neuron_ion.download(chunk_bf16_out.data(),
-                                        chunk_bf16_out.size() * sizeof(uint16_t),
-                                        plan->neuron_layout.hidden);
-                if (want_all_outputs) {
-                    for (uint32_t idx = 0; idx < cur_M; ++idx) {
-                        uint32_t m = tok_list[idx];
-                        std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(m) * g.hidden_size,
-                                    chunk_bf16_out.data() + static_cast<size_t>(idx) * g.hidden_size,
-                                    g.hidden_size * sizeof(uint16_t));
-                    }
-                } else {
-                    for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
-                        int32_t target_tok = ctx.host_outids_buf[oi];
-                        for (uint32_t idx = 0; idx < cur_M; ++idx) {
-                            if (static_cast<int32_t>(tok_list[idx]) == target_tok) {
-                                std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size,
-                                            chunk_bf16_out.data() + static_cast<size_t>(idx) * g.hidden_size,
-                                            g.hidden_size * sizeof(uint16_t));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            collect_chunk_hidden(plan, tok_list, /*contiguous=*/false, 0u, cur_M);
+            if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
         }
 
         auto st = run_output_head();
         if (st != GGML_STATUS_SUCCESS) return st;
+        if (prof) ctx.prof.pp_calls++;
         ctx.stats.llm_fused_calls++;
         return GGML_STATUS_SUCCESS;
     }
@@ -3147,11 +4471,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     if (n_gdn_layers > 0 && gdn_n_seqs > 1u && g.M > 512u) {
         const uint32_t gdn_tps = g.M / gdn_n_seqs;
         const uint32_t chunk_tps_cap = std::max<uint32_t>(1u, 512u / gdn_n_seqs);
-        std::vector<uint16_t> chunk_bf16_in;
-        std::vector<uint16_t> chunk_bf16_out;
         std::vector<int32_t> chunk_pos;
 
         for (uint32_t t0 = 0; t0 < gdn_tps; t0 += chunk_tps_cap) {
+            auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const uint32_t cur_tps = std::min(chunk_tps_cap, gdn_tps - t0);
             const uint32_t cur_M = gdn_n_seqs * cur_tps;
             std::vector<uint32_t> tok_list;
@@ -3194,20 +4517,17 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 ctx, *rt, g, pcfg, gdn_conv4_layer_offs, gdn_conv_w_offs, need_ext);
             ctx.tail_prefill_key = 0;
             CachedLlmPlan* plan = &ctx.tail_prefill_plan;
+            if (prof) ctx.prof.pp_plan_us += us_since(tp_pplan);
 
+            auto tp_prope = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
             ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-            std::vector<uint8_t> wy_buf;
-            fill_gdn_wy_constants(wy_buf, kGdnWyChunkSize);
-            ctx.neuron_ion.upload(wy_buf.data(), wy_buf.size(), plan->neuron_layout.gdn_wy_const);
+            upload_gdn_wy_if_needed(plan);
+            write_chunk_hidden_gathered(plan, tok_list);
 
-            chunk_bf16_in.resize(static_cast<size_t>(cur_M) * g.hidden_size);
             chunk_pos.resize(mrope_used ? (4u * cur_M) : cur_M);
             for (uint32_t idx = 0; idx < cur_M; ++idx) {
                 uint32_t m = tok_list[idx];
-                std::memcpy(chunk_bf16_in.data() + static_cast<size_t>(idx) * g.hidden_size,
-                            ctx.host_bf16_in.data() + static_cast<size_t>(m) * g.hidden_size,
-                            g.hidden_size * sizeof(uint16_t));
                 if (!mrope_used) {
                     chunk_pos[idx] = ctx.host_pos_buf[m];
                 } else {
@@ -3216,17 +4536,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
             }
-            ctx.neuron_ion.upload(chunk_bf16_in.data(), chunk_bf16_in.size() * sizeof(uint16_t),
-                                  plan->neuron_layout.hidden);
-
-            ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
-            auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
-            auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
-            auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
-            compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos.data(), freq_factors_ptr,
-                                      cur_M, first_fa->head_dim, cos_p, sin_p);
-            fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
-            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+            write_chunk_rope_and_mask(plan, chunk_pos.data(), tok_list, cur_M, kv_bucket);
+            if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
             MultiFullnetRequest req;
             req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -3241,37 +4552,19 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             req.inputs.push_back({gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
             plan->cmd.fill_request(req);
 
+            auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             rt->launch_sync(req);
             ctx.stats.multi_fullnet_launches++;
+            if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
-            if (g.has_output_norm || g.has_lm_head) {
-                chunk_bf16_out.resize(static_cast<size_t>(cur_M) * g.hidden_size);
-                ctx.neuron_ion.download(chunk_bf16_out.data(), chunk_bf16_out.size() * sizeof(uint16_t),
-                                        plan->neuron_layout.hidden);
-                if (want_all_outputs) {
-                    for (uint32_t idx = 0; idx < cur_M; ++idx) {
-                        std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(tok_list[idx]) * g.hidden_size,
-                                    chunk_bf16_out.data() + static_cast<size_t>(idx) * g.hidden_size,
-                                    g.hidden_size * sizeof(uint16_t));
-                    }
-                } else {
-                    for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
-                        int32_t target_tok = ctx.host_outids_buf[oi];
-                        for (uint32_t idx = 0; idx < cur_M; ++idx) {
-                            if (static_cast<int32_t>(tok_list[idx]) == target_tok) {
-                                std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size,
-                                            chunk_bf16_out.data() + static_cast<size_t>(idx) * g.hidden_size,
-                                            g.hidden_size * sizeof(uint16_t));
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            collect_chunk_hidden(plan, tok_list, /*contiguous=*/false, 0u, cur_M);
+            if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
         }
 
         auto st = run_output_head();
         if (st != GGML_STATUS_SUCCESS) return st;
+        if (prof) ctx.prof.pp_calls++;
         ctx.stats.llm_fused_calls++;
         return GGML_STATUS_SUCCESS;
     }
@@ -3279,6 +4572,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // Check if k_idxs is one contiguous run (standard fast prefill) or multiple runs (mixed Prefill+Decode)
     const uint32_t chunk_cap = choose_prefill_chunk(g);
     for (uint32_t c0 = 0; c0 < g.M; c0 += chunk_cap) {
+        auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const uint32_t cur_M = std::min(chunk_cap, g.M - c0);
         std::vector<uint32_t> tok_list(cur_M);
         for (uint32_t i = 0; i < cur_M; ++i) tok_list[i] = c0 + i;
@@ -3303,7 +4597,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
 
         const bool single_contiguous = (runs.size() == 1u);
         const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
+        const bool use_256_prefill_bucket = single_contiguous && !has_kv_rows && gdn_n_seqs == 1u;
+        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, use_256_prefill_bucket);
 
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
@@ -3369,19 +4664,13 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 plan = &ctx.tail_prefill_plan;
             }
         }
+        if (prof) ctx.prof.pp_plan_us += us_since(tp_pplan);
 
+        auto tp_prope = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-
-        if (n_gdn_layers > 0) {
-            std::vector<uint8_t> wy_buf;
-            fill_gdn_wy_constants(wy_buf, kGdnWyChunkSize);
-            ctx.neuron_ion.upload(wy_buf.data(), wy_buf.size(), plan->neuron_layout.gdn_wy_const);
-        }
-
-        ctx.neuron_ion.upload(ctx.host_bf16_in.data() + static_cast<size_t>(c0) * g.hidden_size,
-                              static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t),
-                              plan->neuron_layout.hidden);
+        upload_gdn_wy_if_needed(plan);
+        write_chunk_hidden_contiguous(plan, c0, cur_M);
 
         std::vector<int32_t> chunk_pos;
         const int32_t* chunk_pos_ptr = nullptr;
@@ -3396,15 +4685,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             }
             chunk_pos_ptr = chunk_pos.data();
         }
-
-        ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
-        auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
-        auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
-        auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
-        compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
-                                  cur_M, first_fa->head_dim, cos_p, sin_p);
-        fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
-        ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+        write_chunk_rope_and_mask(plan, chunk_pos_ptr, tok_list, cur_M, kv_bucket);
+        if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
         const uint64_t kv_write_shift =
             single_contiguous ? (runs[0].cell_offset * first_fa->head_dim * 2ULL) : 0ULL;
@@ -3423,38 +4705,28 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         }
         plan->cmd.fill_request(req);
 
+        auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         rt->launch_sync(req);
         ctx.stats.multi_fullnet_launches++;
+        if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
-        if (g.has_output_norm || g.has_lm_head) {
-            if (want_all_outputs) {
-                ctx.neuron_ion.download(
-                    ctx.pending_hidden_bf16.data() + static_cast<size_t>(c0) * g.hidden_size,
-                    static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t),
-                    plan->neuron_layout.hidden);
-            } else {
-                for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
-                    int32_t tok = ctx.host_outids_buf[oi];
-                    if (tok >= static_cast<int32_t>(c0) && tok < static_cast<int32_t>(c0 + cur_M)) {
-                        uint32_t local_idx = static_cast<uint32_t>(tok) - c0;
-                        ctx.neuron_ion.download(
-                            ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size,
-                            g.hidden_size * sizeof(uint16_t),
-                            plan->neuron_layout.hidden + static_cast<size_t>(local_idx) * g.hidden_size * sizeof(uint16_t));
-                    }
-                }
-            }
-        }
+        auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        collect_chunk_hidden(plan, tok_list, /*contiguous=*/true, c0, cur_M);
+        if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
     }
 
     auto st = run_output_head();
     if (st != GGML_STATUS_SUCCESS) return st;
+    (void)half_R;
+    if (prof) ctx.prof.pp_calls++;
     ctx.stats.llm_fused_calls++;
     return GGML_STATUS_SUCCESS;
 }
 
 enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                                            const MatchedVitGraph& g) {
+    const bool prof = ctx.profile;
+    auto tp_vplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
@@ -3560,7 +4832,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         const uint64_t off_tmask = alloc_f32(b_kv);
         const uint64_t dyn_total = align_up_sz(static_cast<size_t>(dcur), 4096u);
 
-        // Emit optional Patch-Embed + all ViT blocks + optional post_ln & merger as ONE MULTI_FULLNET!
+        // Emit optional Patch-Embed + all ViT blocks (1-template + PatchTable!) + optional post_ln & merger
         std::vector<MultiCoreCmdBuffer> cmds;
         cmds.reserve(g.layers.size() + (g.has_patch_embed ? 2u : 1u));
 
@@ -3590,8 +4862,40 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
             cmds.push_back(std::move(prolog));
         }
 
-        for (size_t i = 0; i < g.layers.size(); ++i) {
-            const auto& l = g.layers[i];
+        constexpr uint32_t kVitSlotLn1W = 1u;
+        constexpr uint32_t kVitSlotLn1B = 2u;
+        constexpr uint32_t kVitSlotQkvW = 3u;
+        constexpr uint32_t kVitSlotQkvB = 4u;
+        constexpr uint32_t kVitSlotOW   = 5u;
+        constexpr uint32_t kVitSlotOB   = 6u;
+        constexpr uint32_t kVitSlotLn2W = 7u;
+        constexpr uint32_t kVitSlotLn2B = 8u;
+        constexpr uint32_t kVitSlotFc1W = 9u;
+        constexpr uint32_t kVitSlotFc1B = 10u;
+        constexpr uint32_t kVitSlotFc2W = 11u;
+        constexpr uint32_t kVitSlotFc2B = 12u;
+
+        struct VitTemplateKey {
+            uint32_t ffn_size = 0;
+            float ln1_eps = 1e-6f;
+            float ln2_eps = 1e-6f;
+            bool has_ln1_b = false;
+            bool has_qkv_b = false;
+            bool has_o_b = false;
+            bool has_ln2_b = false;
+            bool has_fc1_b = false;
+            bool has_fc2_b = false;
+            bool fc1_gelu_erf = false;
+            bool operator==(const VitTemplateKey& o) const {
+                return ffn_size == o.ffn_size && ln1_eps == o.ln1_eps && ln2_eps == o.ln2_eps &&
+                       has_ln1_b == o.has_ln1_b && has_qkv_b == o.has_qkv_b && has_o_b == o.has_o_b &&
+                       has_ln2_b == o.has_ln2_b && has_fc1_b == o.has_fc1_b && has_fc2_b == o.has_fc2_b &&
+                       fc1_gelu_erf == o.fc1_gelu_erf;
+            }
+        };
+        std::vector<std::pair<VitTemplateKey, MultiCoreCmdBuffer>> vit_templates;
+
+        auto build_vit_block_cmd = [&](const MatchedVitLayer& l, bool as_template, bool emit_start_barrier) -> MultiCoreCmdBuffer {
             MultiCoreCmdBuffer cmd;
             uint16_t msg = 0x18;
             auto next_msg = [&]() -> uint16_t {
@@ -3599,7 +4903,9 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
                 return m;
             };
-            cmd.emit_all_cores_barrier(next_msg());
+            if (emit_start_barrier) {
+                cmd.emit_all_cores_barrier(next_msg());
+            }
 
             // 1. LayerNorm 1: hidden -> norm
             {
@@ -3611,13 +4917,15 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 ln.tag_input = kTagActNeuron;
                 ln.offset_input = off_hidden;
                 ln.tag_weight = kTagLayerWeights;
-                ln.offset_weight = wbuf->offset_of(l.ln1_w);
+                ln.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln1_w);
                 ln.tag_bias = kTagLayerWeights;
-                ln.offset_bias = l.ln1_b ? wbuf->offset_of(l.ln1_b) : 0ULL;
+                ln.offset_bias = (as_template || !l.ln1_b) ? 0ULL : wbuf->offset_of(l.ln1_b);
                 ln.tag_output = kTagActNeuron;
                 ln.offset_output = off_norm;
-                ln.weight_role = PatchRole::None;
-                ln.bias_role = PatchRole::None;
+                ln.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
+                ln.bias_role = as_template ? PatchRole::Bias : PatchRole::None;
+                ln.patch_slot_id = kVitSlotLn1W;
+                ln.bias_slot_id = kVitSlotLn1B;
                 ln.emit_end_barrier = true;
                 ln.barrier_msg_id = next_msg();
                 emit_layernorm_4core(cmd, ln);
@@ -3634,10 +4942,12 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_qkv;
                 mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = wbuf->offset_of(l.qkv_w);
+                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.qkv_w);
                 mm.has_bias = (l.qkv_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = l.qkv_b ? wbuf->offset_of(l.qkv_b) : 0ULL;
+                mm.offset_bias = (as_template || !l.qkv_b) ? 0ULL : wbuf->offset_of(l.qkv_b);
+                mm.patch_slot_id = kVitSlotQkvW;
+                mm.bias_slot_id = kVitSlotQkvB;
                 mm.emit_barriers = false;
                 emit_bf16_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(next_msg());
@@ -3674,13 +4984,15 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_hidden;
                 mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = wbuf->offset_of(l.o_w);
+                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.o_w);
                 mm.has_bias = (l.o_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = l.o_b ? wbuf->offset_of(l.o_b) : 0ULL;
+                mm.offset_bias = (as_template || !l.o_b) ? 0ULL : wbuf->offset_of(l.o_b);
                 mm.fuse_residual = true;
                 mm.tag_residual = kTagActNeuron;
                 mm.offset_residual = off_hidden;
+                mm.patch_slot_id = kVitSlotOW;
+                mm.bias_slot_id = kVitSlotOB;
                 mm.emit_barriers = false;
                 emit_bf16_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(next_msg());
@@ -3696,13 +5008,15 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 ln.tag_input = kTagActNeuron;
                 ln.offset_input = off_hidden;
                 ln.tag_weight = kTagLayerWeights;
-                ln.offset_weight = wbuf->offset_of(l.ln2_w);
+                ln.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln2_w);
                 ln.tag_bias = kTagLayerWeights;
-                ln.offset_bias = l.ln2_b ? wbuf->offset_of(l.ln2_b) : 0ULL;
+                ln.offset_bias = (as_template || !l.ln2_b) ? 0ULL : wbuf->offset_of(l.ln2_b);
                 ln.tag_output = kTagActNeuron;
                 ln.offset_output = off_norm;
-                ln.weight_role = PatchRole::None;
-                ln.bias_role = PatchRole::None;
+                ln.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
+                ln.bias_role = as_template ? PatchRole::Bias : PatchRole::None;
+                ln.patch_slot_id = kVitSlotLn2W;
+                ln.bias_slot_id = kVitSlotLn2B;
                 ln.emit_end_barrier = true;
                 ln.barrier_msg_id = next_msg();
                 emit_layernorm_4core(cmd, ln);
@@ -3719,11 +5033,13 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_ffn_h;
                 mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = wbuf->offset_of(l.fc1_w);
+                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.fc1_w);
                 mm.has_bias = (l.fc1_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = l.fc1_b ? wbuf->offset_of(l.fc1_b) : 0ULL;
+                mm.offset_bias = (as_template || !l.fc1_b) ? 0ULL : wbuf->offset_of(l.fc1_b);
                 mm.post_act = l.fc1_gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh;
+                mm.patch_slot_id = kVitSlotFc1W;
+                mm.bias_slot_id = kVitSlotFc1B;
                 mm.emit_barriers = false;
                 emit_bf16_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(next_msg());
@@ -3740,26 +5056,77 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_hidden;
                 mm.tag_weight = kTagLayerWeights;
-                mm.offset_weight = wbuf->offset_of(l.fc2_w);
+                mm.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.fc2_w);
                 mm.has_bias = (l.fc2_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = l.fc2_b ? wbuf->offset_of(l.fc2_b) : 0ULL;
+                mm.offset_bias = (as_template || !l.fc2_b) ? 0ULL : wbuf->offset_of(l.fc2_b);
                 mm.fuse_residual = true;
                 mm.tag_residual = kTagActNeuron;
                 mm.offset_residual = off_hidden;
+                mm.patch_slot_id = kVitSlotFc2W;
+                mm.bias_slot_id = kVitSlotFc2B;
                 mm.emit_barriers = false;
                 emit_bf16_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(next_msg());
             }
 
             cmd.finalize();
+            return cmd;
+        };
+
+        for (size_t i = 0; i < g.layers.size(); ++i) {
+            const auto& l = g.layers[i];
+            const bool need_start = (!g.has_patch_embed && i == 0u);
+            if (!ctx.opt_vit_template) {
+                cmds.push_back(build_vit_block_cmd(l, /*as_template=*/false, need_start));
+                continue;
+            }
+            VitTemplateKey tk;
+            tk.ffn_size = l.ffn_size;
+            tk.ln1_eps = l.ln1_eps;
+            tk.ln2_eps = l.ln2_eps;
+            tk.has_ln1_b = (l.ln1_b != nullptr);
+            tk.has_qkv_b = (l.qkv_b != nullptr);
+            tk.has_o_b = (l.o_b != nullptr);
+            tk.has_ln2_b = (l.ln2_b != nullptr);
+            tk.has_fc1_b = (l.fc1_b != nullptr);
+            tk.has_fc2_b = (l.fc2_b != nullptr);
+            tk.fc1_gelu_erf = l.fc1_gelu_erf;
+
+            if (need_start) {
+                cmds.push_back(build_vit_block_cmd(l, /*as_template=*/false, /*emit_start_barrier=*/true));
+                continue;
+            }
+            const MultiCoreCmdBuffer* tmpl = nullptr;
+            for (const auto& kv : vit_templates) {
+                if (kv.first == tk) {
+                    tmpl = &kv.second;
+                    break;
+                }
+            }
+            if (!tmpl) {
+                vit_templates.emplace_back(tk, build_vit_block_cmd(l, /*as_template=*/true, /*emit_start_barrier=*/false));
+                tmpl = &vit_templates.back().second;
+            }
+            MultiCoreCmdBuffer cmd = *tmpl;
+            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln1_w), kVitSlotLn1W);
+            if (l.ln1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln1_b), kVitSlotLn1B);
+            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.qkv_w), kVitSlotQkvW);
+            if (l.qkv_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.qkv_b), kVitSlotQkvB);
+            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.o_w), kVitSlotOW);
+            if (l.o_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.o_b), kVitSlotOB);
+            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln2_w), kVitSlotLn2W);
+            if (l.ln2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln2_b), kVitSlotLn2B);
+            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.fc1_w), kVitSlotFc1W);
+            if (l.fc1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc1_b), kVitSlotFc1B);
+            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.fc2_w), kVitSlotFc2W);
+            if (l.fc2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc2_b), kVitSlotFc2B);
             cmds.push_back(std::move(cmd));
         }
 
-        // Optional Post-LN + 2x2 Spatial Merger group
+        // Optional Post-LN + 2x2 Spatial Merger group (previous ViT block ended with all-cores barrier)
         if (g.has_post_ln || g.has_merger) {
             MultiCoreCmdBuffer tail;
-            tail.emit_all_cores_barrier(0x18);
             uint64_t cur_off = off_hidden;
             if (g.has_post_ln) {
                 LayerNormConfig ln;
@@ -3846,6 +5213,11 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         built.act_ion = rt->alloc_ion(act_total);
         built.dyn_ion = rt->alloc_ion(dyn_total);
         built.out_ion = rt->alloc_ion(static_cast<size_t>(out_tokens) * out_dim * sizeof(uint16_t));
+        if (ctx.opt_mmap_ion) {
+            built.act_ion.map();
+            built.dyn_ion.map();
+            built.out_ion.map();
+        }
         built.cmd = rt->upload_cmd_groups(ptrs);
         built.n_groups = static_cast<uint32_t>(ptrs.size());
         auto ins = ctx.vit_plans.emplace(vit_key, std::move(built));
@@ -3855,52 +5227,70 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         vplan = &vit_it->second;
         ctx.stats.plan_cache_hits++;
     }
+    if (prof) ctx.prof.vit_plan_us += us_since(tp_vplan);
+    auto tp_vpre = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+
+    uint8_t* act_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->act_ion.map()) : nullptr;
+    uint8_t* dyn_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->dyn_ion.map()) : nullptr;
 
     if (g.has_patch_embed) {
-        // 1. Extract patches directly from raw_image [img_w, img_h, 3] F32 into BF16 [S, 3*P*P]
+        // 1. Extract patches directly from raw_image [img_w, img_h, 3] F32 into BF16 [S, 3*P*P] (4-thread NEON!)
         const uint32_t P = g.patch_size;
         const uint32_t img_w = g.grid_w * P;
         const uint32_t img_h = g.grid_h * P;
         const size_t raw_elems = static_cast<size_t>(3u) * img_h * img_w;
-        ctx.host_f32_in.resize(raw_elems);
-        if (!read_tensor_to_host(g.raw_image, ctx.host_f32_in.data(), raw_elems * sizeof(float))) {
-            return GGML_STATUS_FAILED;
-        }
-        ctx.host_bf16_in.resize(static_cast<size_t>(S) * patch_k);
-        const float* raw_p = ctx.host_f32_in.data();
-        uint16_t* dst_p = ctx.host_bf16_in.data();
-#if defined(_OPENMP)
-        #pragma omp parallel for schedule(static)
-#endif
-        for (uint32_t s = 0; s < S; ++s) {
-            uint32_t gy = 0, gx = 0;
-            if (g.patch_spatial_merge_2x2) {
-                uint32_t blk = s >> 2;
-                uint32_t sub = s & 3u;
-                uint32_t by = blk / (g.grid_w / 2u);
-                uint32_t bx = blk % (g.grid_w / 2u);
-                gy = by * 2u + (sub >> 1);
-                gx = bx * 2u + (sub & 1u);
-            } else {
-                gy = s / g.grid_w;
-                gx = s % g.grid_w;
+        const float* raw_p = nullptr;
+        if ((g.raw_image->buffer == nullptr || ggml_backend_buffer_is_host(g.raw_image->buffer)) &&
+            g.raw_image->data != nullptr) {
+            raw_p = static_cast<const float*>(g.raw_image->data);
+        } else {
+            ctx.host_f32_in.resize(raw_elems);
+            if (!read_tensor_to_host(g.raw_image, ctx.host_f32_in.data(), raw_elems * sizeof(float))) {
+                return GGML_STATUS_FAILED;
             }
-            uint16_t* row = dst_p + static_cast<size_t>(s) * patch_k;
-            size_t k_idx = 0;
-            for (uint32_t c = 0; c < 3u; ++c) {
-                const float* ch_plane = raw_p + static_cast<size_t>(c) * img_h * img_w;
-                for (uint32_t py = 0; py < P; ++py) {
-                    const float* src_row = ch_plane + static_cast<size_t>(gy * P + py) * img_w + gx * P;
-                    for (uint32_t px = 0; px < P; ++px) {
-                        row[k_idx++] = f32_to_bf16(src_row[px]);
+            raw_p = ctx.host_f32_in.data();
+        }
+        const size_t patch_elems = static_cast<size_t>(S) * patch_k;
+        uint16_t* dst_p = nullptr;
+        if (act_mapped) {
+            dst_p = reinterpret_cast<uint16_t*>(act_mapped + vplan->act_patch_in_off);
+        } else {
+            ctx.host_bf16_in.resize(patch_elems);
+            dst_p = ctx.host_bf16_in.data();
+        }
+        g_thread_pool().parallel_for(S, 16u, [&](size_t s_begin, size_t s_end) {
+            for (size_t s = s_begin; s < s_end; ++s) {
+                uint32_t gy = 0, gx = 0;
+                if (g.patch_spatial_merge_2x2) {
+                    uint32_t blk = static_cast<uint32_t>(s) >> 2;
+                    uint32_t sub = static_cast<uint32_t>(s) & 3u;
+                    uint32_t by = blk / (g.grid_w / 2u);
+                    uint32_t bx = blk % (g.grid_w / 2u);
+                    gy = by * 2u + (sub >> 1);
+                    gx = bx * 2u + (sub & 1u);
+                } else {
+                    gy = static_cast<uint32_t>(s) / g.grid_w;
+                    gx = static_cast<uint32_t>(s) % g.grid_w;
+                }
+                uint16_t* row = dst_p + s * patch_k;
+                size_t k_idx = 0;
+                for (uint32_t c = 0; c < 3u; ++c) {
+                    const float* ch_plane = raw_p + static_cast<size_t>(c) * img_h * img_w;
+                    for (uint32_t py = 0; py < P; ++py) {
+                        const float* src_row = ch_plane + static_cast<size_t>(gy * P + py) * img_w + gx * P;
+                        f32_to_bf16_range(src_row, row + k_idx, P);
+                        k_idx += P;
                     }
                 }
             }
+        });
+        if (act_mapped) {
+            vplan->act_ion.flush(vplan->act_patch_in_off, patch_elems * sizeof(uint16_t));
+        } else {
+            vplan->act_ion.upload(dst_p, patch_elems * sizeof(uint16_t), vplan->act_patch_in_off);
         }
-        vplan->act_ion.upload(ctx.host_bf16_in.data(), ctx.host_bf16_in.size() * sizeof(uint16_t),
-                              vplan->act_patch_in_off);
 
-        // 2. Bilinear interpolate learned position embeddings into BF16 [S, H] (cached source on host!)
+        // 2. Bilinear interpolate learned position embeddings into BF16 [S, H] (4-thread NEON, cached source!)
         // NOTE: unlock wbuf->mu before fetch_tensor_as_f32_flat() to avoid self-deadlock.
         if (g.pos_embd != nullptr) {
             const uint64_t pe_key = reinterpret_cast<uintptr_t>(g.pos_embd->data);
@@ -3919,8 +5309,14 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 pe_src = &it->second;
             }
             const uint32_t n_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(g.pos_embd->ne[1]))));
-            ctx.host_bf16_pos.resize(static_cast<size_t>(S) * H);
-            uint16_t* pos_dst = ctx.host_bf16_pos.data();
+            const size_t pos_elems = static_cast<size_t>(S) * H;
+            uint16_t* pos_dst = nullptr;
+            if (act_mapped) {
+                pos_dst = reinterpret_cast<uint16_t*>(act_mapped + vplan->act_pos_res_off);
+            } else {
+                ctx.host_bf16_pos.resize(pos_elems);
+                pos_dst = ctx.host_bf16_pos.data();
+            }
             const float* pe_data = pe_src->data();
             const bool ac = g.pos_embd_align_corners;
             const float sx = ac
@@ -3929,65 +5325,88 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
             const float sy = ac
                                  ? ((g.grid_h > 1) ? static_cast<float>(n_side - 1) / static_cast<float>(g.grid_h - 1) : 0.0f)
                                  : (static_cast<float>(n_side) / static_cast<float>(g.grid_h));
-#if defined(_OPENMP)
-            #pragma omp parallel for schedule(static)
+            g_thread_pool().parallel_for(S, 16u, [&](size_t s_begin, size_t s_end) {
+                std::vector<float> tmp_row(H);
+                for (size_t s = s_begin; s < s_end; ++s) {
+                    uint32_t gy = 0, gx = 0;
+                    if (g.patch_spatial_merge_2x2) {
+                        uint32_t blk = static_cast<uint32_t>(s) >> 2;
+                        uint32_t sub = static_cast<uint32_t>(s) & 3u;
+                        uint32_t by = blk / (g.grid_w / 2u);
+                        uint32_t bx = blk % (g.grid_w / 2u);
+                        gy = by * 2u + (sub >> 1);
+                        gx = bx * 2u + (sub & 1u);
+                    } else {
+                        gy = static_cast<uint32_t>(s) / g.grid_w;
+                        gx = static_cast<uint32_t>(s) % g.grid_w;
+                    }
+                    uint16_t* out_row = pos_dst + s * H;
+                    if (g.grid_w == n_side && g.grid_h == n_side) {
+                        const float* r = pe_data + static_cast<size_t>(gy * n_side + gx) * H;
+                        f32_to_bf16_range(r, out_row, H);
+                    } else {
+                        float fy = ac ? (gy * sy) : ((gy + 0.5f) * sy - 0.5f);
+                        float fx = ac ? (gx * sx) : ((gx + 0.5f) * sx - 0.5f);
+                        fy = std::max(0.0f, std::min(fy, static_cast<float>(n_side - 1)));
+                        fx = std::max(0.0f, std::min(fx, static_cast<float>(n_side - 1)));
+                        uint32_t y0 = static_cast<uint32_t>(std::floor(fy));
+                        uint32_t x0 = static_cast<uint32_t>(std::floor(fx));
+                        uint32_t y1 = std::min(y0 + 1u, n_side - 1u);
+                        uint32_t x1 = std::min(x0 + 1u, n_side - 1u);
+                        float wy = fy - static_cast<float>(y0);
+                        float wx = fx - static_cast<float>(x0);
+                        float w00 = (1.0f - wy) * (1.0f - wx);
+                        float w01 = (1.0f - wy) * wx;
+                        float w10 = wy * (1.0f - wx);
+                        float w11 = wy * wx;
+                        const float* p00 = pe_data + static_cast<size_t>(y0 * n_side + x0) * H;
+                        const float* p01 = pe_data + static_cast<size_t>(y0 * n_side + x1) * H;
+                        const float* p10 = pe_data + static_cast<size_t>(y1 * n_side + x0) * H;
+                        const float* p11 = pe_data + static_cast<size_t>(y1 * n_side + x1) * H;
+                        uint32_t h = 0;
+#if defined(__aarch64__)
+                        const float32x4_t vw00 = vdupq_n_f32(w00);
+                        const float32x4_t vw01 = vdupq_n_f32(w01);
+                        const float32x4_t vw10 = vdupq_n_f32(w10);
+                        const float32x4_t vw11 = vdupq_n_f32(w11);
+                        for (; h + 4 <= H; h += 4) {
+                            float32x4_t acc = vmulq_f32(vld1q_f32(p00 + h), vw00);
+                            acc = vmlaq_f32(acc, vld1q_f32(p01 + h), vw01);
+                            acc = vmlaq_f32(acc, vld1q_f32(p10 + h), vw10);
+                            acc = vmlaq_f32(acc, vld1q_f32(p11 + h), vw11);
+                            vst1q_f32(tmp_row.data() + h, acc);
+                        }
 #endif
-            for (uint32_t s = 0; s < S; ++s) {
-                uint32_t gy = 0, gx = 0;
-                if (g.patch_spatial_merge_2x2) {
-                    uint32_t blk = s >> 2;
-                    uint32_t sub = s & 3u;
-                    uint32_t by = blk / (g.grid_w / 2u);
-                    uint32_t bx = blk % (g.grid_w / 2u);
-                    gy = by * 2u + (sub >> 1);
-                    gx = bx * 2u + (sub & 1u);
-                } else {
-                    gy = s / g.grid_w;
-                    gx = s % g.grid_w;
-                }
-                uint16_t* out_row = pos_dst + static_cast<size_t>(s) * H;
-                if (g.grid_w == n_side && g.grid_h == n_side) {
-                    const float* r = pe_data + static_cast<size_t>(gy * n_side + gx) * H;
-                    for (uint32_t h = 0; h < H; ++h) out_row[h] = f32_to_bf16(r[h]);
-                } else {
-                    float fy = ac ? (gy * sy) : ((gy + 0.5f) * sy - 0.5f);
-                    float fx = ac ? (gx * sx) : ((gx + 0.5f) * sx - 0.5f);
-                    fy = std::max(0.0f, std::min(fy, static_cast<float>(n_side - 1)));
-                    fx = std::max(0.0f, std::min(fx, static_cast<float>(n_side - 1)));
-                    uint32_t y0 = static_cast<uint32_t>(std::floor(fy));
-                    uint32_t x0 = static_cast<uint32_t>(std::floor(fx));
-                    uint32_t y1 = std::min(y0 + 1u, n_side - 1u);
-                    uint32_t x1 = std::min(x0 + 1u, n_side - 1u);
-                    float wy = fy - static_cast<float>(y0);
-                    float wx = fx - static_cast<float>(x0);
-                    float w00 = (1.0f - wy) * (1.0f - wx);
-                    float w01 = (1.0f - wy) * wx;
-                    float w10 = wy * (1.0f - wx);
-                    float w11 = wy * wx;
-                    const float* p00 = pe_data + static_cast<size_t>(y0 * n_side + x0) * H;
-                    const float* p01 = pe_data + static_cast<size_t>(y0 * n_side + x1) * H;
-                    const float* p10 = pe_data + static_cast<size_t>(y1 * n_side + x0) * H;
-                    const float* p11 = pe_data + static_cast<size_t>(y1 * n_side + x1) * H;
-                    for (uint32_t h = 0; h < H; ++h) {
-                        float val = w00 * p00[h] + w01 * p01[h] + w10 * p10[h] + w11 * p11[h];
-                        out_row[h] = f32_to_bf16(val);
+                        for (; h < H; ++h) {
+                            tmp_row[h] = w00 * p00[h] + w01 * p01[h] + w10 * p10[h] + w11 * p11[h];
+                        }
+                        f32_to_bf16_range(tmp_row.data(), out_row, H);
                     }
                 }
+            });
+            if (act_mapped) {
+                vplan->act_ion.flush(vplan->act_pos_res_off, pos_elems * sizeof(uint16_t));
+            } else {
+                vplan->act_ion.upload(pos_dst, pos_elems * sizeof(uint16_t), vplan->act_pos_res_off);
             }
-            vplan->act_ion.upload(ctx.host_bf16_pos.data(), ctx.host_bf16_pos.size() * sizeof(uint16_t),
-                                  vplan->act_pos_res_off);
         }
     } else {
         // Read pre-embedded input patches F32 -> BF16 and upload
         const size_t in_elems = static_cast<size_t>(S) * H;
         ctx.host_f32_in.resize(in_elems);
-        ctx.host_bf16_in.resize(in_elems);
         if (!read_tensor_to_host(g.input_patches, ctx.host_f32_in.data(), in_elems * sizeof(float))) {
             return GGML_STATUS_FAILED;
         }
-        f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), in_elems);
-        vplan->act_ion.upload(ctx.host_bf16_in.data(), in_elems * sizeof(uint16_t),
-                              vplan->act_hidden_off);
+        if (act_mapped) {
+            f32_to_bf16_vec(ctx.host_f32_in.data(),
+                            reinterpret_cast<uint16_t*>(act_mapped + vplan->act_hidden_off), in_elems);
+            vplan->act_ion.flush(vplan->act_hidden_off, in_elems * sizeof(uint16_t));
+        } else {
+            ctx.host_bf16_in.resize(in_elems);
+            f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), in_elems);
+            vplan->act_ion.upload(ctx.host_bf16_in.data(), in_elems * sizeof(uint16_t),
+                                  vplan->act_hidden_off);
+        }
     }
 
     // Compute exact 2D Vision RoPE cos/sin + tail mask from positions tensor
@@ -3995,17 +5414,28 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
     if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), 4u * S * sizeof(int32_t))) {
         return GGML_STATUS_FAILED;
     }
-    ctx.host_rope_buf.assign(vplan->dyn_ion.size(), 0);
-    auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + vplan->dyn_cos_off);
-    auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + vplan->dyn_sin_off);
-    auto* tmask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + vplan->dyn_tmask_off);
-    compute_ggml_rope_cos_sin(g.layers[0].rope, ctx.host_pos_buf.data(), nullptr, S, D, cos_p, sin_p);
-
-    const uint32_t valid_tail = S % vplan->b_kv;
-    for (uint32_t k = 0; k < vplan->b_kv; ++k) {
-        tmask_p[k] = (valid_tail == 0 || k < valid_tail) ? 0.0f : -1e9f;
+    if (!ctx.vit_rope_table.matches(g.layers[0].rope, D, nullptr)) {
+        build_rope_freq_table(g.layers[0].rope, nullptr, D, ctx.vit_rope_table);
     }
-    vplan->dyn_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+    auto fill_vit_dyn = [&](uint8_t* base_buf) {
+        auto* cos_p = reinterpret_cast<float*>(base_buf + vplan->dyn_cos_off);
+        auto* sin_p = reinterpret_cast<float*>(base_buf + vplan->dyn_sin_off);
+        auto* tmask_p = reinterpret_cast<float*>(base_buf + vplan->dyn_tmask_off);
+        compute_ggml_rope_cos_sin_fast(ctx.vit_rope_table, ctx.host_pos_buf.data(), S, cos_p, sin_p);
+        const uint32_t valid_tail = S % vplan->b_kv;
+        for (uint32_t k = 0; k < vplan->b_kv; ++k) {
+            tmask_p[k] = (valid_tail == 0 || k < valid_tail) ? 0.0f : -1e9f;
+        }
+    };
+    if (dyn_mapped) {
+        fill_vit_dyn(dyn_mapped);
+        vplan->dyn_ion.flush(0, vplan->dyn_ion.size());
+    } else {
+        ctx.host_rope_buf.assign(vplan->dyn_ion.size(), 0);
+        fill_vit_dyn(ctx.host_rope_buf.data());
+        vplan->dyn_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+    }
+    if (prof) ctx.prof.vit_pre_us += us_since(tp_vpre);
 
     // Launch ONE single MULTI_FULLNET for Patch-Embed + all 24 ViT blocks + post_ln + merger!
     MultiFullnetRequest req;
@@ -4018,21 +5448,42 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
     req.outputs.push_back({vplan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     vplan->cmd.fill_request(req);
 
+    auto tp_vnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     rt->launch_sync(req);
     ctx.stats.multi_fullnet_launches++;
+    if (prof) ctx.prof.vit_npu_us += us_since(tp_vnpu);
 
+    auto tp_vpost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const size_t out_elems = static_cast<size_t>(out_tokens) * out_dim;
-    ctx.host_bf16_out.resize(out_elems);
     ctx.host_f32_out.resize(out_elems);
     if (g.has_merger) {
-        vplan->out_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t), 0);
+        const uint16_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(vplan->out_ion.map()) : nullptr;
+        if (m_out) {
+            vplan->out_ion.invalidate(0, out_elems * sizeof(uint16_t));
+            bf16_to_f32_vec(m_out, ctx.host_f32_out.data(), out_elems);
+        } else {
+            ctx.host_bf16_out.resize(out_elems);
+            vplan->out_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t), 0);
+            bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), out_elems);
+        }
     } else {
-        vplan->act_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t),
-                                vplan->act_out_off);
+        if (act_mapped) {
+            vplan->act_ion.invalidate(vplan->act_out_off, out_elems * sizeof(uint16_t));
+            bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(act_mapped + vplan->act_out_off),
+                            ctx.host_f32_out.data(), out_elems);
+        } else {
+            ctx.host_bf16_out.resize(out_elems);
+            vplan->act_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t),
+                                    vplan->act_out_off);
+            bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), out_elems);
+        }
     }
-    bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), out_elems);
     write_tensor_from_host(g.output_tensor, ctx.host_f32_out.data(),
                            out_elems * sizeof(float), /*cache_only=*/true);
+    if (prof) {
+        ctx.prof.vit_post_us += us_since(tp_vpost);
+        ctx.prof.vit_calls++;
+    }
 
     ctx.stats.vit_fused_calls++;
     return GGML_STATUS_SUCCESS;
@@ -4152,14 +5603,32 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
 #ifdef CV84X6_ENABLE_BMLIB
     // 1. Try generic Transformer / Hybrid-GDN LLM Graph-Level Super-Fusion (O(1) cached match!)
     {
+        auto tp_m = ctx->profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const CachedCgraphLlmEntry* cached = lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
         if (!cached) {
             MatchedLlmGraph llm;
             if (match_transformer_llm_graph(cgraph, llm)) {
                 int prefix_end = 0;
+                const bool skip_get_rows =
+                    ctx->opt_fused_get_rows && llm.has_fused_get_rows &&
+                    llm.tok_embd_weight != nullptr &&
+                    (llm.tok_embd_weight->buffer == nullptr ||
+                     ggml_backend_buffer_is_host(llm.tok_embd_weight->buffer)) &&
+                    llm.tok_embd_weight->data != nullptr &&
+                    ggml_is_contiguous(llm.tok_embd_weight);
+                const ggml_tensor* stop_target = llm.input_embd;
+                if (skip_get_rows) {
+                    // Stop prefix BEFORE the GET_ROWS(tok_embd, inp_tokens) node!
+                    const ggml_tensor* cur_e = llm.input_embd;
+                    while (cur_e && (cur_e->op == GGML_OP_VIEW || cur_e->op == GGML_OP_RESHAPE ||
+                                     cur_e->op == GGML_OP_SCALE)) {
+                        cur_e = cur_e->src[0];
+                    }
+                    stop_target = cur_e ? cur_e : llm.input_embd;
+                }
                 for (int i = 0; i < n_nodes; ++i) {
-                    if (ggml_graph_node(cgraph, i) == llm.input_embd) {
-                        prefix_end = i + 1;
+                    if (ggml_graph_node(cgraph, i) == stop_target) {
+                        prefix_end = skip_get_rows ? i : (i + 1);
                         break;
                     }
                 }
@@ -4172,15 +5641,42 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                 auto st = execute_single_op_fallback(ggml_graph_node(cgraph, i));
                 if (st != GGML_STATUS_SUCCESS) return st;
             }
+            if (ctx->profile && llm.M == 1u) {
+                ctx->prof.dec_match_us += us_since(tp_m);
+            }
             if (ctx->debug && ctx->stats.llm_fused_calls == 0) {
                 std::fprintf(stderr,
-                             "[cv84x6-ggml] FUSED LLM graph: layers=%zu hidden=%u M=%u n_out=%u vocab=%u argmax=%d\n",
+                             "[cv84x6-ggml] FUSED LLM graph: layers=%zu hidden=%u M=%u n_out=%u vocab=%u "
+                             "fused_get_rows=%d sample_stages=%zu tail_fallback=%d\n",
                              llm.layers.size(), llm.hidden_size, llm.M, llm.n_outputs, llm.vocab_size,
-                             llm.sampled_token_tensor ? 1 : 0);
+                             llm.has_fused_get_rows ? 1 : 0, llm.sampling_tail.stages.size(),
+                             (llm.last_node_idx < n_nodes - 1) ? 1 : 0);
             }
             try {
                 auto st = execute_matched_llm_graph(*ctx, llm);
-                if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+                if (st == GGML_STATUS_SUCCESS) {
+                    int tail_start = llm.last_node_idx + 1;
+                    // If stochastic BF16 sampling is disabled via ablation flag, execute tail ops via fallback!
+                    if (llm.sampling_tail.valid && !ctx->opt_stoch_sampling) {
+                        const bool is_greedy =
+                            (llm.sampling_tail.stages.size() == 1 &&
+                             llm.sampling_tail.stages[0].kind == SamplingStage::Kind::Greedy) ||
+                            llm.sampled_is_temp0_greedy;
+                        if (!is_greedy && llm.logits_tensor != nullptr) {
+                            for (int i = 0; i < n_nodes; ++i) {
+                                if (ggml_graph_node(cgraph, i) == llm.logits_tensor) {
+                                    tail_start = i + 1;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    for (int i = tail_start; i < n_nodes; ++i) {
+                        auto tst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
+                        if (tst != GGML_STATUS_SUCCESS) return tst;
+                    }
+                    return GGML_STATUS_SUCCESS;
+                }
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "[cv84x6-ggml] fused LLM execution error: %s\n", e.what());
                 return GGML_STATUS_FAILED;
@@ -4319,7 +5815,7 @@ void cv84x6_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
     props->caps.host_buffer = false;
     props->caps.buffer_from_host_ptr = false;
     props->caps.events = false;
-    props->caps.mmap_support = false;
+    props->caps.mmap_support = true;
     props->caps.fast_async_host_input = false;
 }
 
@@ -4343,8 +5839,16 @@ ggml_backend_t cv84x6_dev_init_backend(ggml_backend_dev_t dev, const char* param
     bctx->opt_fused_swiglu = !env_flag("CV84X6_NO_FUSED_SWIGLU");
     bctx->opt_fused_res_norm = !env_flag("CV84X6_NO_FUSED_RES_NORM");
     bctx->opt_k_outer = !env_flag("CV84X6_NO_K_OUTER");
+    bctx->opt_fused_get_rows = !env_flag("CV84X6_NO_FUSED_GET_ROWS");
+    bctx->opt_mmap_ion = !env_flag("CV84X6_NO_MMAP_ION");
+    bctx->opt_incr_rope = !env_flag("CV84X6_NO_INCR_ROPE");
+    bctx->opt_stoch_sampling = !env_flag("CV84X6_NO_STOCH_SAMPLING");
+    bctx->opt_vit_template = !env_flag("CV84X6_NO_VIT_TEMPLATE");
+    bctx->opt_interlayer_fusion = !env_flag("CV84X6_NO_INTERLAYER_FUSION");
     bctx->debug = env_flag("CV84X6_GGML_DEBUG");
     bctx->print_stats = env_flag("CV84X6_GGML_STATS");
+    bctx->profile = env_flag("CV84X6_GGML_PROFILE");
+    if (bctx->profile) g_prof_enabled_global = true;
 
     auto* backend = new ggml_backend{
         /* .guid    = */ const_cast<ggml_guid_t>(&kCv84x6Guid),
@@ -4356,12 +5860,41 @@ ggml_backend_t cv84x6_dev_init_backend(ggml_backend_dev_t dev, const char* param
 }
 
 bool cv84x6_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
-    return buft == cv84x6_dev_get_buffer_type(dev);
+    if (buft == cv84x6_dev_get_buffer_type(dev)) return true;
+    if (!env_flag("CV84X6_NO_HOST_BUFT") && buft != nullptr && ggml_backend_buft_is_host(buft)) {
+        return true;
+    }
+    return false;
 }
 
 bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
     (void)dev;
     if (!op) return false;
+
+    auto is_host_buf = [](const ggml_tensor* t) -> bool {
+        if (!t) return false;
+        const ggml_tensor* b = t->view_src ? t->view_src : t;
+        return b->buffer != nullptr && ggml_backend_buffer_is_host(b->buffer);
+    };
+    auto has_host_weight_src = [&]() -> bool {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            const ggml_tensor* s = op->src[i];
+            if (!s) continue;
+            const ggml_tensor* b = s->view_src ? s->view_src : s;
+            if (b->buffer != nullptr &&
+                b->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                ggml_backend_buffer_is_host(b->buffer)) {
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Preserve -ngl 0 and partial CPU offload: never hijack ops whose weights live in CPU host buffers
+    // (EXCEPT GET_ROWS for fused zero-copy token_embd lookup and ROPE for tiny host rope_freqs).
+    if (op->op != GGML_OP_GET_ROWS && op->op != GGML_OP_ROPE && has_host_weight_src()) {
+        return false;
+    }
 
     switch (op->op) {
         case GGML_OP_NONE:
@@ -4376,6 +5909,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return true;
 
         case GGML_OP_ADD:
+        case GGML_OP_SUB:
         case GGML_OP_MUL:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
@@ -4417,6 +5951,24 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_ARGMAX:
             return op->type == GGML_TYPE_I32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
 
+        case GGML_OP_TOP_K:
+        case GGML_OP_ARGSORT:
+            return op->type == GGML_TYPE_I32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_nrows(op->src[0]) == 1;
+
+        case GGML_OP_SOFT_MAX:
+            // Restrict to 1D backend-sampling softmax (no mask, no sinks, no ALiBi)
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1] == nullptr && op->src[2] == nullptr &&
+                   op_param_f32(op, 1) == 0.0f && ggml_nrows(op->src[0]) == 1;
+
+        case GGML_OP_CUMSUM:
+        case GGML_OP_SUM:
+        case GGML_OP_CLAMP:
+        case GGML_OP_LOG:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_nrows(op->src[0]) == 1;
+
         case GGML_OP_PAD:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
                    op_param_i32(op, 8) == 0; // zero-padding only (not circular)
@@ -4434,6 +5986,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
 
         case GGML_OP_FLASH_ATTN_EXT: {
             if (!op->src[0] || !op->src[1] || !op->src[2]) return false;
+            if (is_host_buf(op->src[1]) || is_host_buf(op->src[2])) return false; // -ngl 0 host KV guard
             if (op->src[4] != nullptr) return false; // No sinks; src[5] = optional kv_rows supported
             if (op->src[5] != nullptr && op->src[5]->type != GGML_TYPE_I32) return false;
             float max_bias = op_param_f32(op, 1);
@@ -4443,19 +5996,30 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_BF16;
         }
 
-        case GGML_OP_SET_ROWS:
-            return op->src[0] && op->src[1] && op->src[2] &&
-                   op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1]->type == GGML_TYPE_I64 &&
-                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16 ||
-                    op->src[2]->type == GGML_TYPE_F32);
+        case GGML_OP_SET_ROWS: {
+            if (!op->src[0] || !op->src[1] || !op->src[2]) return false;
+            if (is_host_buf(op->src[2])) return false; // Never hijack -ngl 0 host KV cache!
+            if (op->src[0]->type != GGML_TYPE_F32) return false;
+            if (op->src[1]->type == GGML_TYPE_I64) {
+                return op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16 ||
+                       op->src[2]->type == GGML_TYPE_F32;
+            }
+            // TopP backend sampler uses SET_ROWS with I32 index on a compute F32 mask tensor
+            return op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_F32 &&
+                   op->src[2]->buffer == nullptr;
+        }
 
-        case GGML_OP_GET_ROWS:
-            // Keep quantized/F16/BF16 token_embd lookup on CPU!
-            // Support F32/I32 GET_ROWS for last-layer inp_out_ids crop, GDN state gather & greedy candidates.
-            return op->src[0] && op->src[1] &&
-                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_I32) &&
-                   op->src[1]->type == GGML_TYPE_I32;
+        case GGML_OP_GET_ROWS: {
+            if (!op->src[0] || !op->src[1] || op->src[1]->type != GGML_TYPE_I32) return false;
+            if (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_I32) {
+                return true;
+            }
+            if (env_flag("CV84X6_NO_FUSED_GET_ROWS")) return false;
+            // Support direct-to-BF16 fused token_embd lookup on host quantized / F16 / BF16 tables!
+            GgmlType gt{};
+            return op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
+                   map_ggml_quant_type(op->src[0]->type, gt);
+        }
 
         case GGML_OP_GLU:
             return ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU &&
@@ -4467,15 +6031,17 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             auto uop = ggml_get_unary_op(op);
             return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID ||
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
-                   uop == GGML_UNARY_OP_GELU_ERF;
+                   uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_STEP;
         }
 
         case GGML_OP_SSM_CONV:
+            if (is_host_buf(op->src[0])) return false;
             return op->src[0] && op->src[1] &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    op->src[1]->ne[0] == 4;
 
         case GGML_OP_GATED_DELTA_NET:
+            if (op->src[5] && is_host_buf(op->src[5])) return false;
             return op_param_i32(op, 1) == 0 && // non-replay only
                    op->src[0] && op->src[0]->ne[0] == 128 && op->src[0]->ne[3] >= 1;
 

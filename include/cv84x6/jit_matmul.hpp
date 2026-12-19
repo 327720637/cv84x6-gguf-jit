@@ -72,6 +72,12 @@ struct Dq2MultiProjSpec {
     uint64_t offset_scale_zp = 0;
     uint64_t offset_weight = 0;
     uint32_t patch_slot_id = 0;
+
+    // Optional fused F32 bias (eliminates separate bias_add DDR pass & barrier!)
+    bool has_bias = false;
+    uint8_t tag_bias = 9;
+    uint64_t offset_bias = 0;
+    uint32_t bias_slot_id = 0;
 };
 
 struct Dq2MultiMatMulConfig {

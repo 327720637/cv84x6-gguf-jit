@@ -39,12 +39,14 @@ IonBuffer::~IonBuffer() {
 }
 
 IonBuffer::IonBuffer(IonBuffer&& other) noexcept
-    : handle_(other.handle_), dev_addr_(other.dev_addr_), size_(other.size_) {
+    : handle_(other.handle_), dev_addr_(other.dev_addr_), size_(other.size_),
+      mapped_ptr_(other.mapped_ptr_) {
     std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
     other.handle_ = nullptr;
     other.dev_addr_ = 0;
     other.size_ = 0;
-    std::memset(other.mem_storage_, 0, sizeof(other.mem_storage_));
+    other.mapped_ptr_ = nullptr;
+    std::memset(other.mem_storage_, 0, sizeof(mem_storage_));
 }
 
 IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
@@ -53,23 +55,82 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
         handle_ = other.handle_;
         dev_addr_ = other.dev_addr_;
         size_ = other.size_;
+        mapped_ptr_ = other.mapped_ptr_;
         std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
         other.handle_ = nullptr;
         other.dev_addr_ = 0;
         other.size_ = 0;
-        std::memset(other.mem_storage_, 0, sizeof(other.mem_storage_));
+        other.mapped_ptr_ = nullptr;
+        std::memset(other.mem_storage_, 0, sizeof(mem_storage_));
     }
     return *this;
 }
 
 void IonBuffer::release() {
+    unmap();
     if (handle_ != nullptr && size_ > 0) {
         bm_free_device_u64(static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_));
     }
     handle_ = nullptr;
     dev_addr_ = 0;
     size_ = 0;
+    mapped_ptr_ = nullptr;
     std::memset(mem_storage_, 0, sizeof(mem_storage_));
+}
+
+void* IonBuffer::map() {
+    if (!valid()) return nullptr;
+    if (mapped_ptr_ != nullptr) return mapped_ptr_;
+    unsigned long long vaddr = 0;
+    bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
+    bm_status_t st = bm_mem_mmap_device_mem_u64(static_cast<bm_handle_t>(handle_), &mem, &vaddr);
+    if (st != BM_SUCCESS || vaddr == 0) {
+        return nullptr;
+    }
+    mapped_ptr_ = reinterpret_cast<void*>(static_cast<uintptr_t>(vaddr));
+    return mapped_ptr_;
+}
+
+void IonBuffer::unmap() {
+    if (mapped_ptr_ != nullptr && handle_ != nullptr && size_ > 0) {
+        bm_mem_unmap_device_mem_u64(static_cast<bm_handle_t>(handle_), mapped_ptr_,
+                                    static_cast<unsigned long long>(size_));
+    }
+    mapped_ptr_ = nullptr;
+}
+
+void IonBuffer::flush(size_t offset, size_t bytes) {
+    if (!valid() || mapped_ptr_ == nullptr || bytes == 0) return;
+    if (offset >= size_) return;
+    size_t start = offset & ~static_cast<size_t>(63u);
+    size_t end = std::min(size_, align_up_sz(offset + bytes, 64u));
+    size_t len = end - start;
+    if (len == 0) return;
+    bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
+    bm_status_t st = bm_mem_flush_partial_device_mem_u64(
+        static_cast<bm_handle_t>(handle_), &mem,
+        static_cast<unsigned long long>(start),
+        static_cast<unsigned long long>(len));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_mem_flush_partial_device_mem_u64 failed: status=" + std::to_string(st));
+    }
+}
+
+void IonBuffer::invalidate(size_t offset, size_t bytes) const {
+    if (!valid() || mapped_ptr_ == nullptr || bytes == 0) return;
+    if (offset >= size_) return;
+    size_t start = offset & ~static_cast<size_t>(63u);
+    size_t end = std::min(size_, align_up_sz(offset + bytes, 64u));
+    size_t len = end - start;
+    if (len == 0) return;
+    bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
+    bm_status_t st = bm_mem_invalidate_partial_device_mem_u64(
+        static_cast<bm_handle_t>(handle_), &mem,
+        static_cast<unsigned long long>(start),
+        static_cast<unsigned long long>(len));
+    if (st != BM_SUCCESS) {
+        throw std::runtime_error("bm_mem_invalidate_partial_device_mem_u64 failed: status=" + std::to_string(st));
+    }
 }
 
 void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
@@ -78,6 +139,11 @@ void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
         throw std::out_of_range("IonBuffer::upload exceeds allocated ION size");
     }
     if (bytes == 0) return;
+    if (mapped_ptr_ != nullptr) {
+        std::memcpy(static_cast<uint8_t*>(mapped_ptr_) + dst_offset, src, bytes);
+        flush(dst_offset, bytes);
+        return;
+    }
     bm_status_t st = bm_memcpy_s2d_partial_offset_u64(
         static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_),
         const_cast<void*>(src), static_cast<unsigned long long>(bytes),
@@ -93,6 +159,11 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
         throw std::out_of_range("IonBuffer::download exceeds allocated ION size");
     }
     if (bytes == 0) return;
+    if (mapped_ptr_ != nullptr) {
+        invalidate(src_offset, bytes);
+        std::memcpy(dst, static_cast<const uint8_t*>(mapped_ptr_) + src_offset, bytes);
+        return;
+    }
     bm_status_t st = bm_memcpy_d2s_partial_offset_u64(
         static_cast<bm_handle_t>(handle_), dst, as_bm_mem(mem_storage_),
         static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(src_offset));
@@ -115,6 +186,9 @@ void IonBuffer::copy_from(const IonBuffer& src, size_t dst_offset, size_t src_of
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_memcpy_d2d_byte_u64 failed: status=" + std::to_string(st));
     }
+    if (mapped_ptr_ != nullptr) {
+        invalidate(dst_offset, bytes);
+    }
 }
 
 void IonBuffer::zero() {
@@ -126,6 +200,11 @@ void IonBuffer::zero_range(size_t offset, size_t bytes) {
     if (offset + bytes > size_) {
         throw std::out_of_range("IonBuffer::zero_range exceeds allocated ION size");
     }
+    if (mapped_ptr_ != nullptr && bytes <= 64ULL * 1024ULL * 1024ULL) {
+        std::memset(static_cast<uint8_t*>(mapped_ptr_) + offset, 0, bytes);
+        flush(offset, bytes);
+        return;
+    }
     // Chunked 256 MiB memset so > 4 GiB ION buffers never overflow 32-bit bm_device_mem_t size
     constexpr size_t kChunk = 256ULL * 1024ULL * 1024ULL;
     for (size_t done = 0; done < bytes; done += kChunk) {
@@ -135,6 +214,9 @@ void IonBuffer::zero_range(size_t offset, size_t bytes) {
         if (st != BM_SUCCESS) {
             throw std::runtime_error("bm_memset_device failed: status=" + std::to_string(st));
         }
+    }
+    if (mapped_ptr_ != nullptr) {
+        invalidate(offset, bytes);
     }
 }
 

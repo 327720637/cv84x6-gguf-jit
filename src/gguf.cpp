@@ -856,6 +856,176 @@ std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlT
     }
 }
 
+void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
+                            uint16_t* dst, float scale) {
+    const bool has_scale = (scale != 1.0f);
+    switch (type) {
+        case GgmlType::F32: {
+            const auto* src = reinterpret_cast<const float*>(raw);
+            if (!has_scale) {
+                for (size_t i = 0; i < numel; ++i) dst[i] = f32_to_bf16(src[i]);
+            } else {
+                for (size_t i = 0; i < numel; ++i) dst[i] = f32_to_bf16(src[i] * scale);
+            }
+            return;
+        }
+        case GgmlType::BF16: {
+            if (!has_scale) {
+                std::memcpy(dst, raw, numel * sizeof(uint16_t));
+            } else {
+                for (size_t i = 0; i < numel; ++i) {
+                    dst[i] = f32_to_bf16(bf16_to_f32(read_u16_le(raw + i * 2)) * scale);
+                }
+            }
+            return;
+        }
+        case GgmlType::F16: {
+            for (size_t i = 0; i < numel; ++i) {
+                float v = f16_to_f32(read_u16_le(raw + i * 2));
+                dst[i] = f32_to_bf16(has_scale ? (v * scale) : v);
+            }
+            return;
+        }
+        case GgmlType::Q8_0: {
+            const size_t nb = numel / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 34;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                uint16_t* out = dst + b * 32;
+                for (size_t i = 0; i < 32; ++i) {
+                    out[i] = f32_to_bf16(d * static_cast<float>(qs[i]));
+                }
+            }
+            return;
+        }
+        case GgmlType::Q4_0: {
+            const size_t nb = numel / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 18;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const uint8_t* qs = blk + 2;
+                uint16_t* out = dst + b * 32;
+                for (size_t i = 0; i < 16; ++i) {
+                    int lo = static_cast<int>(qs[i] & 0x0Fu) - 8;
+                    int hi = static_cast<int>((qs[i] >> 4) & 0x0Fu) - 8;
+                    out[i] = f32_to_bf16(d * static_cast<float>(lo));
+                    out[16 + i] = f32_to_bf16(d * static_cast<float>(hi));
+                }
+            }
+            return;
+        }
+        case GgmlType::Q4_1: {
+            const size_t nb = numel / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 20;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const float m = f16_to_f32(read_u16_le(blk + 2)) * scale;
+                const uint8_t* qs = blk + 4;
+                uint16_t* out = dst + b * 32;
+                for (size_t i = 0; i < 16; ++i) {
+                    out[i] = f32_to_bf16(d * static_cast<float>(qs[i] & 0x0Fu) + m);
+                    out[16 + i] = f32_to_bf16(d * static_cast<float>((qs[i] >> 4) & 0x0Fu) + m);
+                }
+            }
+            return;
+        }
+        case GgmlType::Q4_K: {
+            const size_t nb = numel / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 144;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const float dmin = f16_to_f32(read_u16_le(blk + 2)) * scale;
+                uint8_t sc[8], m[8];
+                unpack_q4k_scales_mins(blk + 4, sc, m);
+                const uint8_t* qs = blk + 16;
+                uint16_t* out = dst + b * 256;
+                for (int j = 0; j < 4; ++j) {
+                    const float d1 = d * static_cast<float>(sc[2 * j]);
+                    const float m1 = dmin * static_cast<float>(m[2 * j]);
+                    const float d2 = d * static_cast<float>(sc[2 * j + 1]);
+                    const float m2 = dmin * static_cast<float>(m[2 * j + 1]);
+                    const uint8_t* q = qs + j * 32;
+                    uint16_t* o1 = out + j * 64;
+                    uint16_t* o2 = o1 + 32;
+                    for (int l = 0; l < 32; ++l) {
+                        o1[l] = f32_to_bf16(d1 * static_cast<float>(q[l] & 0x0Fu) - m1);
+                        o2[l] = f32_to_bf16(d2 * static_cast<float>((q[l] >> 4) & 0x0Fu) - m2);
+                    }
+                }
+            }
+            return;
+        }
+        case GgmlType::Q5_K: {
+            const size_t nb = numel / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 176;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const float dmin = f16_to_f32(read_u16_le(blk + 2)) * scale;
+                uint8_t sc[8], m[8];
+                unpack_q4k_scales_mins(blk + 4, sc, m);
+                const uint8_t* qh = blk + 16;
+                const uint8_t* qs = blk + 48;
+                uint8_t u1 = 1u, u2 = 2u;
+                uint16_t* out = dst + b * 256;
+                for (int j = 0; j < 4; ++j) {
+                    const float d1 = d * static_cast<float>(sc[2 * j]);
+                    const float m1 = dmin * static_cast<float>(m[2 * j]);
+                    const float d2 = d * static_cast<float>(sc[2 * j + 1]);
+                    const float m2 = dmin * static_cast<float>(m[2 * j + 1]);
+                    const uint8_t* q = qs + j * 32;
+                    uint16_t* o1 = out + j * 64;
+                    uint16_t* o2 = o1 + 32;
+                    for (int l = 0; l < 32; ++l) {
+                        uint8_t q_lo = static_cast<uint8_t>((q[l] & 0x0Fu) + ((qh[l] & u1) ? 16u : 0u));
+                        uint8_t q_hi = static_cast<uint8_t>(((q[l] >> 4) & 0x0Fu) + ((qh[l] & u2) ? 16u : 0u));
+                        o1[l] = f32_to_bf16(d1 * static_cast<float>(q_lo) - m1);
+                        o2[l] = f32_to_bf16(d2 * static_cast<float>(q_hi) - m2);
+                    }
+                    u1 = static_cast<uint8_t>(u1 << 2);
+                    u2 = static_cast<uint8_t>(u2 << 2);
+                }
+            }
+            return;
+        }
+        case GgmlType::Q6_K: {
+            const size_t nb = numel / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 210;
+                const uint8_t* ql = blk;
+                const uint8_t* qh = blk + 128;
+                const auto* sc = reinterpret_cast<const int8_t*>(blk + 192);
+                const float d = f16_to_f32(read_u16_le(blk + 208)) * scale;
+                uint16_t* out = dst + b * 256;
+                for (int n = 0; n < 2; ++n) {
+                    const uint8_t* ql_c = ql + n * 64;
+                    const uint8_t* qh_c = qh + n * 32;
+                    const int8_t* sc_c = sc + n * 8;
+                    uint16_t* o = out + n * 128;
+                    for (int l = 0; l < 32; ++l) {
+                        int is = l / 16;
+                        const float s0 = d * static_cast<float>(sc_c[is + 0]);
+                        const float s2 = d * static_cast<float>(sc_c[is + 2]);
+                        const float s4 = d * static_cast<float>(sc_c[is + 4]);
+                        const float s6 = d * static_cast<float>(sc_c[is + 6]);
+                        int q1 = static_cast<int>((ql_c[l] & 0x0Fu) | (((qh_c[l] >> 0) & 3u) << 4)) - 32;
+                        int q2 = static_cast<int>((ql_c[l + 32] & 0x0Fu) | (((qh_c[l] >> 2) & 3u) << 4)) - 32;
+                        int q3 = static_cast<int>((ql_c[l] >> 4) | (((qh_c[l] >> 4) & 3u) << 4)) - 32;
+                        int q4 = static_cast<int>((ql_c[l + 32] >> 4) | (((qh_c[l] >> 6) & 3u) << 4)) - 32;
+                        o[l + 0]  = f32_to_bf16(s0 * static_cast<float>(q1));
+                        o[l + 32] = f32_to_bf16(s2 * static_cast<float>(q2));
+                        o[l + 64] = f32_to_bf16(s4 * static_cast<float>(q3));
+                        o[l + 96] = f32_to_bf16(s6 * static_cast<float>(q4));
+                    }
+                }
+            }
+            return;
+        }
+        default:
+            throw std::invalid_argument("Unsupported GGML type for BF16 dequantization");
+    }
+}
+
 // ============================================================================
 // Zero-Requantization Repackers to CV84X6 dq2 (W4-g32 & W8-g32)
 // ============================================================================

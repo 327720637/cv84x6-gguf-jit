@@ -105,8 +105,40 @@ struct MatchedLlmLayer {
     const ggml_tensor* layer_out = nullptr;
 };
 
+struct SamplingStage {
+    enum class Kind : uint8_t {
+        TopK = 0,
+        TopP = 1,
+        MinP = 2,
+        Temp = 3,
+        TempZeroGreedy = 4,
+        Greedy = 5,
+        Dist = 6,
+    };
+    Kind kind = Kind::Greedy;
+    int32_t k = 0;                       // TopK: k
+    float param = 1.0f;                  // TopP: p | MinP: log(p) | Temp: 1/temp
+    const ggml_tensor* inp_uniform = nullptr; // Dist: [1] F32 uniform random draw
+};
+
+struct MatchedSamplingTail {
+    bool valid = false;
+    std::vector<SamplingStage> stages;   // Ordered from logits -> sampled_token
+    const ggml_tensor* sampled_token = nullptr;
+    const ggml_tensor* sampled_probs = nullptr;
+    const ggml_tensor* sampled_logits = nullptr;
+    const ggml_tensor* sampled_candidates = nullptr;
+    int32_t logits_row = 0;              // Row inside logits_tensor selected for sampling
+};
+
 struct MatchedLlmGraph {
     const ggml_tensor* input_embd = nullptr;    // [hidden, M] F32 (input to layer 0)
+    // Optional fused input GET_ROWS(tok_embd_weight, tok_embd_ids) [* tok_embd_scale]
+    bool has_fused_get_rows = false;
+    const ggml_tensor* tok_embd_weight = nullptr;
+    const ggml_tensor* tok_embd_ids = nullptr;
+    float tok_embd_scale = 1.0f;
+
     const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
     bool crop_before_last_ffn = false;          // True when llama/qwen2/qwen3 crops before last residual+FFN
     uint32_t hidden_size = 0;
@@ -127,11 +159,12 @@ struct MatchedLlmGraph {
     const ggml_tensor* logits_tensor = nullptr; // res->t_logits / result_output
     uint32_t vocab_size = 0;
 
-    // Optional upstream --backend-sampling greedy argmax tail (GGML_OP_ARGMAX -> I32 token id)
+    // Optional upstream --backend-sampling tail (greedy AND stochastic: top_k/top_p/min_p/temp/dist)
     const ggml_tensor* sampled_token_tensor = nullptr;
     const ggml_tensor* sampled_candidates = nullptr;
     const ggml_tensor* sampled_logits_tensor = nullptr;
     bool sampled_is_temp0_greedy = false;
+    MatchedSamplingTail sampling_tail;
 
     // Index range in cgraph->nodes covered by this matched plan (all matched nodes)
     int first_node_idx = 0;
@@ -217,6 +250,40 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
 
 // Match a contiguous Pre-LayerNorm BF16 Vision Transformer (ViT + Merger) subgraph.
 bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out);
+
+// Precomputed RoPE inverse frequencies (eliminates per-step std::pow & yarn_corr_dims!)
+struct RopeFreqTable {
+    bool valid = false;
+    int32_t n_dims = 0;
+    int32_t mode = 0;
+    int32_t no_trunc = 0;
+    int32_t n_ctx_orig = 0;
+    float freq_base = 0.0f;
+    float freq_scale = 0.0f;
+    float ext_factor = 0.0f;
+    float attn_factor = 0.0f;
+    float beta_fast = 0.0f;
+    float beta_slow = 0.0f;
+    int32_t sections[4] = {0, 0, 0, 0};
+    uint32_t head_dim = 0;
+    const void* freq_factors_ptr = nullptr;
+    uint32_t out_pairs = 0;
+    float eff_mscale = 1.0f;
+    std::vector<float> inv_freq; // [out_pairs]: effective angle multiplier per position!
+    std::vector<uint8_t> mrope_axis; // [out_pairs]: 0=T, 1=H, 2=W, 3=E
+
+    bool matches(const RopeOpSpec& s, uint32_t hd, const float* ff) const;
+};
+
+void build_rope_freq_table(const RopeOpSpec& spec, const float* freq_factors,
+                           uint32_t head_dim, RopeFreqTable& table);
+
+// Compute exact GGML-compatible RoPE cos/sin [M, rotary_dim/2] F32 using cached RopeFreqTable
+void compute_ggml_rope_cos_sin_fast(const RopeFreqTable& table,
+                                    const int32_t* pos_data,
+                                    uint32_t M,
+                                    float* out_cos,
+                                    float* out_sin);
 
 // Compute exact GGML-compatible RoPE cos/sin [M, rotary_dim/2] F32 for any RopeOpSpec
 // (NORMAL, NEOX, MROPE, IMROPE, VISION, optional freq_factors, YaRN/NTK scaling).
