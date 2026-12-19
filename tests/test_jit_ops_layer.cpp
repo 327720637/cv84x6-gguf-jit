@@ -255,8 +255,18 @@ TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
     auto neuron = plan_neuron_layout(64, H, F, n_q, n_kv, D, /*attn_output_gate=*/true, 16, 32, 128);
     ASSERT_TRUE(neuron.gdn_conv_buf > 0 && neuron.gdn_o_buf > 0);
 
-    // 1. Test standalone GDN core M=1 and M=64 LMEM budget & patch slots
-    for (uint32_t M : {1u, 64u}) {
+    // 1. Test standalone GDN core M=1, M=37 (partial), M=64, M=256, M=512 (Chunkwise WY) LMEM budget & patch slots
+    auto neuron512 = plan_neuron_layout(512, H, F, n_q, n_kv, D, /*attn_output_gate=*/true, 16, 32, 128);
+    std::vector<uint8_t> wy_consts;
+    fill_gdn_wy_constants(wy_consts, kGdnWyChunkSize);
+    auto wy_lay = plan_gdn_wy_const_layout(kGdnWyChunkSize);
+    ASSERT_EQ(wy_consts.size(), static_cast<size_t>(wy_lay.total_bytes));
+    const auto* eye_f32 = reinterpret_cast<const float*>(wy_consts.data() + wy_lay.eye_off);
+    ASSERT_NEAR(eye_f32[0], 1.0f, 1e-6f);
+    ASSERT_NEAR(eye_f32[1], 0.0f, 1e-6f);
+    ASSERT_NEAR(eye_f32[kGdnWyChunkSize + 1], 1.0f, 1e-6f);
+
+    for (uint32_t M : {1u, 37u, 64u, 256u, 512u}) {
         MultiCoreCmdBuffer cmd;
         GdnCoreConfig gdn;
         gdn.M = M;
@@ -264,15 +274,17 @@ TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
         gdn.num_v_heads = 32;
         gdn.head_dim = 128;
         gdn.conv_kernel = 4;
-        gdn.offset_qkv = neuron.gdn_qkv;
-        gdn.offset_z = neuron.gdn_z;
-        gdn.offset_alpha = neuron.gdn_alpha;
-        gdn.offset_beta = neuron.gdn_beta;
-        gdn.offset_conv_buf = neuron.gdn_conv_buf;
-        gdn.offset_qkv_act = neuron.gdn_qkv_act;
-        gdn.offset_gb_buf = neuron.gdn_gb_buf;
-        gdn.offset_o_buf = neuron.gdn_o_buf;
-        gdn.offset_out = neuron.attn_out;
+        gdn.use_chunkwise_wy = (M > 1u);
+        gdn.offset_qkv = neuron512.gdn_qkv;
+        gdn.offset_z = neuron512.gdn_z;
+        gdn.offset_alpha = neuron512.gdn_alpha;
+        gdn.offset_beta = neuron512.gdn_beta;
+        gdn.offset_conv_buf = neuron512.gdn_conv_buf;
+        gdn.offset_qkv_act = neuron512.gdn_qkv_act;
+        gdn.offset_gb_buf = neuron512.gdn_gb_buf;
+        gdn.offset_o_buf = neuron512.gdn_o_buf;
+        gdn.offset_wy_const = neuron512.gdn_wy_const;
+        gdn.offset_out = neuron512.attn_out;
         gdn.slot_conv_w = kSlotGdnConvW;
         gdn.slot_neg_a = kSlotGdnNegA;
         gdn.slot_dt_bias = kSlotGdnDtBias;

@@ -295,6 +295,45 @@ TEST_CASE(test_q4_0_q4_1_q8_0_repack_accuracy) {
     ASSERT_TRUE(cosine_sim(ref5k, sim5k) >= 0.9999);
     ASSERT_TRUE(rel_l2_err(ref5k, sim5k) <= 0.005);
 
+    // Compact Q5_K -> W5-g32 split-plane (zero secondary quantization, bit-exact match vs W8-g32 sim!)
+    auto packed5k_w5 = repack_q5k_to_dq2_w5_g32(raw_q5k.data(), N, K5);
+    ASSERT_EQ(packed5k_w5.weight_bits, 5u);
+    ASSERT_EQ(packed5k_w5.group_size, 32u);
+    ASSERT_EQ(packed5k_w5.plane0_k_bytes(), K5 / 2u);
+    ASSERT_EQ(packed5k_w5.plane1_k_bytes(), K5 / 8u);
+    ASSERT_EQ(packed5k_w5.weights.size(), static_cast<size_t>(N) * (K5 / 2u + K5 / 8u));
+    auto sim5k_w5 = simulate_dq2_to_f32(packed5k_w5);
+    ASSERT_TRUE(cosine_sim(ref5k, sim5k_w5) >= 0.9999);
+    ASSERT_TRUE(rel_l2_err(ref5k, sim5k_w5) <= 0.005);
+    for (size_t i = 0; i < sim5k.size(); ++i) {
+        ASSERT_NEAR(sim5k[i], sim5k_w5[i], 1e-6f);
+    }
+
+    // Compact Q6_K -> W6-g16 split-plane (zero secondary quantization, native g16 BF16 scales!)
+    const size_t n_q6k_blks = (N * K5) / 256;
+    std::vector<uint8_t> raw_q6k(n_q6k_blks * 210, 0);
+    for (size_t b = 0; b < n_q6k_blks; ++b) {
+        uint8_t* blk = raw_q6k.data() + b * 210;
+        for (int i = 0; i < 192; ++i) blk[i] = static_cast<uint8_t>(rng() & 0xFFu);
+        for (int i = 0; i < 16; ++i) {
+            int8_t s = static_cast<int8_t>(static_cast<int>(rng() % 120) - 60);
+            if (b == 0 && i == 3) s = 0;
+            blk[192 + i] = static_cast<uint8_t>(s);
+        }
+        uint16_t d = f32_to_f16(0.01f * (b + 1));
+        std::memcpy(blk + 208, &d, 2);
+    }
+    auto ref6k = dequantize_raw_to_f32(raw_q6k.data(), N * K5, GgmlType::Q6_K);
+    auto packed6k_w6 = repack_q6k_to_dq2_w6_g16(raw_q6k.data(), N, K5);
+    ASSERT_EQ(packed6k_w6.weight_bits, 6u);
+    ASSERT_EQ(packed6k_w6.group_size, 32u);
+    ASSERT_EQ(packed6k_w6.plane0_k_bytes(), K5 / 2u);
+    ASSERT_EQ(packed6k_w6.plane1_k_bytes(), K5 / 4u);
+    ASSERT_EQ(packed6k_w6.weights.size(), static_cast<size_t>(N) * (K5 / 2u + K5 / 4u));
+    auto sim6k_w6 = simulate_dq2_to_f32(packed6k_w6);
+    ASSERT_TRUE(cosine_sim(ref6k, sim6k_w6) >= 0.99995);
+    ASSERT_TRUE(rel_l2_err(ref6k, sim6k_w6) <= 0.004);
+
     // Float -> dq2 W8-g32
     std::vector<float> fdata(N * K);
     for (size_t i = 0; i < fdata.size(); ++i) {

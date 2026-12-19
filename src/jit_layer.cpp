@@ -51,6 +51,9 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
         l.gdn_qkv_act = alloc_f32(static_cast<uint64_t>(max_M) * gdn_conv_dim);
         l.gdn_gb_buf = alloc_f32(static_cast<uint64_t>(2u * max_M) * gdn_num_v_heads);
         l.gdn_o_buf = alloc_f32(static_cast<uint64_t>(max_M) * gdn_val_dim);
+        auto wy_layout = plan_gdn_wy_const_layout(kGdnWyChunkSize);
+        l.gdn_wy_const = cur;
+        cur += align_up_sz(static_cast<size_t>(wy_layout.total_bytes), 4096u);
     }
 
     l.total_bytes = cur;
@@ -189,6 +192,8 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
             gdn.offset_rec_state = cfg.gdn_rec_layer_offset;
             gdn.slot_conv_state = kSlotGdnConvState;
             gdn.slot_rec_state = kSlotGdnRecState;
+            gdn.offset_wy_const = cfg.neuron.gdn_wy_const;
+            gdn.use_chunkwise_wy = cfg.gdn_chunkwise_wy;
 
             gdn.emit_end_barrier = true;
             gdn.barrier_msg_id = next_msg();

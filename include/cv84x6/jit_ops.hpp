@@ -189,9 +189,27 @@ struct GdnCoreConfig {
     uint32_t slot_conv_state = 0;
     uint32_t slot_rec_state = 0;
 
+    // Chunkwise WY prefill constants (uploaded once into tag_act at offset_wy_const)
+    uint64_t offset_wy_const = 0;
+    bool use_chunkwise_wy = true;   // Enabled automatically when use_chunkwise_wy && M > 8
+
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
 };
+
+constexpr uint32_t kGdnWyChunkSize = 64u;
+
+struct GdnWyConstLayout {
+    uint64_t tril_off = 0;      // [C, C] FP32: 1 if i >= j else 0
+    uint64_t stril_off = 0;     // [C, C] FP32: 1 if i > j else 0
+    uint64_t eye_off = 0;       // [C, C] FP32: 1 if i == j else 0
+    uint64_t mb_off[6] = {0};   // 6 x [C, C] FP32: block-doubling masks for b = 1,2,4,8,16,32
+    uint64_t last_mask_off = 0; // [1, C] FP32: 1 at index C-1, 0 elsewhere
+    uint64_t total_bytes = 0;
+};
+
+GdnWyConstLayout plan_gdn_wy_const_layout(uint32_t C = kGdnWyChunkSize);
+void fill_gdn_wy_constants(std::vector<uint8_t>& out_buf, uint32_t C = kGdnWyChunkSize);
 
 // Low-level FP32 exp(x) emitted directly on a single core's LMEM
 // Range-clamped to [-87, +87] for guaranteed 0 NaN/Inf and ~1.9e-6 max error.

@@ -92,21 +92,39 @@ struct GgufTensorInfo {
     const uint8_t* data = nullptr;     // Pointer into mmap / backing buffer
 };
 
-// Packed weight ready for CV84X6 hardware dq2 (W4-g32 or W8-g32, BF16 scale+zp)
+// Packed weight ready for CV84X6 hardware dq2 (W4-g32, W8-g32) or LMEM bit-unpack (W5-g32, W6-g16)
 struct Dq2PackedWeight {
     uint32_t N = 0;              // Output features (rows of W)
-    uint32_t K = 0;              // Input features (cols of W, multiple of group_size)
-    uint32_t group_size = 32;    // 32 / 64 / 128 / 256
-    uint32_t weight_bits = 4;    // 4 (uint4 packed 2/byte) or 8 (uint8 1/byte)
+    uint32_t K = 0;              // Input features (cols of W, multiple of group_size; multiple of 256 for W5/W6)
+    uint32_t group_size = 32;    // 32 / 64 / 128 / 256 (for W6, each u32 holds 2 packed BF16 g=16 scales)
+    uint32_t weight_bits = 4;    // 4 (W4), 5 (compact Q5_K), 6 (compact Q6_K), or 8 (W8)
     bool weight_signed = false;  // false = unsigned (uint4/uint8)
 
-    // Row-major [N, K_bytes], where K_bytes = (weight_bits == 4) ? K/2 : K
+    // Weight bytes:
+    //   - W4: row-major [N, K/2]
+    //   - W8: row-major [N, K]
+    //   - W5 (split-plane): Plane 0 W_lo4 [N, K/2] at +0, Plane 1 W_hi1 [N, K/8] at +N*(K/2)
+    //   - W6 (split-plane): Plane 0 W_lo4 [N, K/2] at +0, Plane 1 W_hi2 [N, K/4] at +N*(K/2)
     std::vector<uint8_t> weights;
-    // Row-major [N, K / group_size], each uint32 = (scale_bf16 << 16) | zp_bf16
+    // Row-major [N, K / group_size]:
+    //   - W4/W5/W8: each uint32 = (scale_bf16 << 16) | zp_bf16
+    //   - W6:       each uint32 = (scale_g16_odd_bf16 << 16) | scale_g16_even_bf16
     std::vector<uint32_t> scale_zp;
 
-    uint32_t k_bytes() const { return (weight_bits == 4) ? (K / 2) : K; }
+    uint32_t plane0_k_bytes() const { return (weight_bits == 8) ? K : (K / 2u); }
+    uint32_t plane1_k_bytes() const {
+        if (weight_bits == 5) return K / 8u;
+        if (weight_bits == 6) return K / 4u;
+        return 0u;
+    }
+    uint32_t k_bytes() const { return plane0_k_bytes() + plane1_k_bytes(); }
+    size_t plane1_byte_offset() const { return static_cast<size_t>(N) * plane0_k_bytes(); }
     uint32_t num_groups() const { return K / group_size; }
+};
+
+struct RepackOptions {
+    bool compact_q5k = true;  // true -> 5-bit split-plane (weight_bits=5); false -> W8-g32
+    bool compact_q6k = true;  // true -> 6-bit split-plane (weight_bits=6); false -> W8-g32
 };
 
 class GgufFile {
@@ -185,8 +203,14 @@ std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlT
 // Repack Q4_K [N, K] -> CV84X6 dq2 W4-g32 (zero secondary quantization, exact sc==0 guard)
 Dq2PackedWeight repack_q4k_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
+// Repack Q5_K [N, K] -> compact 5-bit split-plane (W_lo4 + W_hi1, zero secondary quantization)
+Dq2PackedWeight repack_q5k_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
 // Repack Q5_K [N, K] -> CV84X6 dq2 W8-g32 (zero secondary quantization: exact 5-bit [0..31] in u8)
 Dq2PackedWeight repack_q5k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q6_K [N, K] -> compact 6-bit split-plane (W_lo4 + W_hi2 + native g16 BF16 scales, zero secondary quantization)
+Dq2PackedWeight repack_q6k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_t K);
 
 // Repack Q6_K [N, K] -> CV84X6 dq2 W8-g32 (lossless-grade uint8 asymmetric g32)
 Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
@@ -204,10 +228,12 @@ Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32
 Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32_t K);
 
 // Dispatch helper: repacks any supported 2D quantized GGUF tensor into Dq2PackedWeight
-Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info);
+Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info,
+                                     const RepackOptions& opts = {});
 
-// Multi-threaded repacker for large 2D tensors (e.g., 151936x1024 token_embd -> lm_head)
-Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int num_threads = 0);
+// Multi-threaded repacker for large 2D tensors (e.g., 248320x2560 token_embd -> lm_head)
+Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int num_threads = 0,
+                                              const RepackOptions& opts = {});
 
 // Exact CPU simulator of CV84X6 hardware dq2: bf16((q - zp_bf16) * scale_bf16)
 std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed);

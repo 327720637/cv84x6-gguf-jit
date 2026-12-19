@@ -161,6 +161,12 @@ bool verify_layer(BareRuntime& rt, const GgufFile& gguf, uint32_t layer_idx,
     auto up = rt.upload_cmd_buffer(cmd, 1);
     auto neuron_ion = rt.alloc_ion(neuron.total_bytes);
     auto rope_ion = rt.alloc_ion(rope_mask.total_bytes);
+    neuron_ion.zero();
+    if (is_gdn) {
+        std::vector<uint8_t> wy_const;
+        fill_gdn_wy_constants(wy_const, kGdnWyChunkSize);
+        neuron_ion.upload(wy_const.data(), wy_const.size(), static_cast<size_t>(neuron.gdn_wy_const));
+    }
 
     // Prepare real token embeddings as input hidden states
     std::vector<float> hidden_f32(static_cast<size_t>(M) * H);
@@ -218,6 +224,16 @@ bool verify_layer(BareRuntime& rt, const GgufFile& gguf, uint32_t layer_idx,
     auto ref_f32 = cpu_ref_layer_forward(gguf, layer_idx, hidden_f32, M, start_pos, ref_kv);
     auto acc = compute_accuracy(ref_f32, got_f32);
 
+    // For GDN layers, also compare final persistent recurrent_state [32, 128, 128] FP32 vs CPU ref!
+    decltype(acc) state_acc{};
+    bool check_state = (is_gdn && gdn_rec_ion != nullptr &&
+                        ref_kv.gdn_rec.size() > layer_idx && !ref_kv.gdn_rec[layer_idx].empty());
+    if (check_state) {
+        std::vector<float> got_state(ref_kv.gdn_rec[layer_idx].size());
+        gdn_rec_ion->download(got_state.data(), got_state.size() * sizeof(float), 0);
+        state_acc = compute_accuracy(ref_kv.gdn_rec[layer_idx], got_state);
+    }
+
     double p50_g1 = elapsed_us(r0, r1);
     double pure_npu = 0.0;
     if (bench_latency) {
@@ -248,14 +264,20 @@ bool verify_layer(BareRuntime& rt, const GgufFile& gguf, uint32_t layer_idx,
     }
 
     bool pass = (acc.cosine >= 0.999) && (acc.nan_count == 0) && (acc.inf_count == 0);
-    std::printf("[M2 Layer %u (%s)] M=%2u pos=%2u kv=%3u | jit=%.0fus patch=%.0fus(%zu slots) | "
-                "G=1=%.1fus pure_npu=%.1fus launch_oh=%.1fus | cos=%.6f max_err=%.5f nan=%u inf=%u -> %s\n",
+    if (check_state) {
+        pass &= (state_acc.cosine >= 0.9999) && (state_acc.nan_count == 0) && (state_acc.inf_count == 0);
+    }
+    std::printf("[M2 Layer %u (%s)] M=%3u pos=%2u kv=%3u | jit=%.0fus patch=%.0fus(%zu slots) | "
+                "G=1=%.1fus pure_npu=%.1fus launch_oh=%.1fus | cos=%.6f max_err=%.5f nan=%u inf=%u",
                 layer_idx, is_gdn ? "GDN" : (has_attn_gate ? "GatedFA" : "FA"),
                 M, start_pos, kv_bucket,
                 elapsed_us(t0, t1), elapsed_us(t1, t2), patched,
                 p50_g1, pure_npu, (bench_latency ? (p50_g1 - pure_npu) : 0.0),
-                acc.cosine, acc.max_abs_err, acc.nan_count, acc.inf_count,
-                pass ? "PASS" : "FAIL");
+                acc.cosine, acc.max_abs_err, acc.nan_count, acc.inf_count);
+    if (check_state) {
+        std::printf(" | state_cos=%.6f state_max=%.5f", state_acc.cosine, state_acc.max_abs_err);
+    }
+    std::printf(" -> %s\n", pass ? "PASS" : "FAIL");
     return pass;
 }
 
@@ -335,6 +357,17 @@ int main(int argc, char** argv) {
                                  mc.is_qwen35() ? &gdn_conv_ion : nullptr,
                                  mc.is_qwen35() ? &gdn_rec_ion : nullptr,
                                  ref_kv, max_seq, true);
+
+        if (mc.is_qwen35()) {
+            for (uint32_t wy_m : {256u, 512u}) {
+                kv_k.zero(); kv_v.zero();
+                gdn_conv_ion.zero(); gdn_rec_ion.zero();
+                ref_kv.clear();
+                all_pass &= verify_layer(rt, gguf, 0, wy_m, wy_m, 0, blob0, w_ion, kv_k, kv_v,
+                                         &gdn_conv_ion, &gdn_rec_ion,
+                                         ref_kv, max_seq, true);
+            }
+        }
     }
 
     // 2. Layer 3 (Qwen3: all-Q4_K FA; Qwen3.5: Gated FA + Partial RoPE): M=64 Prefill + M=1 Decode pos=64 + fresh M=1/64
