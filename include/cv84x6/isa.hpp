@@ -737,24 +737,41 @@ private:
 // while adding offset_delta to its 40-bit offset (used for per-stream KV tags).
 constexpr uint8_t kKeepExistingTag = 0xFF;
 
-// 4-Core Command Buffer + unified PatchTable
+// Multi-Core Command Buffer (1, 2, or 4 active cores) + unified PatchTable
 class MultiCoreCmdBuffer {
 public:
-    MultiCoreCmdBuffer();
+    explicit MultiCoreCmdBuffer(uint32_t num_cores = kCoreNum, uint32_t core_start = 0);
+    explicit MultiCoreCmdBuffer(const CoreTopology& topo);
+
+    uint32_t num_cores() const { return topo_.num_cores; }
+    uint32_t core_start() const { return topo_.core_start; }
+    const CoreTopology& topology() const { return topo_; }
+    uint8_t total_engines() const { return topo_.total_engines(); }
+
+    // Map a logical barrier msg_id into the hardware-safe per-core-group MsgSync window.
+    // On CV84X6, firmware sg_api_multi_fullnet programs hardware base_msg_id = core_start * 48
+    // on TIU (0x24410154) and GDMA (0x24511268), giving each physical core a 48-slot slice.
+    //   - 4-core: [0x18..0x2F] (24 slots, strictly < 48)
+    //   - 2-core: [0x1A..0x2F] (22 slots, strictly < 48 AND disjoint from tpu-mlir's 0x18..0x19)
+    //   - 1-core: unused (emit_all_cores_barrier emits 0 MsgSync instructions)
+    uint16_t map_msg_id(uint16_t raw_msg_id) const;
 
     CoreCmdStream& core(uint32_t c) { return cores_[c]; }
     const CoreCmdStream& core(uint32_t c) const { return cores_[c]; }
 
     void reset() {
-        for (uint32_t c = 0; c < kCoreNum; ++c) cores_[c].reset();
+        for (uint32_t c = 0; c < topo_.num_cores; ++c) cores_[c].reset();
         patch_table_.clear();
         finalized_ = false;
     }
 
-    // Emit 4-core (8-engine) hardware msg_sync barrier across all cores
+    // Emit cross-core hardware MsgSync barrier across all active cores.
+    //   - num_cores == 1: no-op (zero global MsgSync slots touched; intra-core cmd_id_dep orders BDC<->GDMA)
+    //   - num_cores == 2: 4-engine MsgSync using mapped msg_id in [0x1A..0x2F]
+    //   - num_cores == 4: 8-engine MsgSync using mapped msg_id in [0x18..0x2F]
     void emit_all_cores_barrier(uint16_t msg_id);
 
-    // Finalize all 4 cores and aggregate patch table
+    // Finalize all active cores and aggregate patch table
     void finalize();
 
     const std::vector<PatchSlot>& patch_table() const { return patch_table_; }
@@ -770,6 +787,7 @@ public:
     uint64_t read_patched_addr(const PatchSlot& slot) const;
 
 private:
+    CoreTopology topo_;
     std::array<CoreCmdStream, kCoreNum> cores_;
     std::vector<PatchSlot> patch_table_;
     bool finalized_ = false;

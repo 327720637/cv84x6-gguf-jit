@@ -85,23 +85,28 @@ inline uint32_t lmem_bytes(uint32_t c, uint32_t w, TiuPrec p) {
     return align64(div_up(c, kNpuNum) * w_eu * eb);
 }
 
-void partition_4core(uint32_t total, uint32_t start[kCoreNum], uint32_t len[kCoreNum],
+void partition_cores(uint32_t total, uint32_t num_cores,
+                     uint32_t start[kCoreNum], uint32_t len[kCoreNum],
                      bool prefer_multiple_16 = true) {
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        start[c] = 0;
+        len[c] = 0;
+    }
     uint32_t pos = 0;
-    if (prefer_multiple_16 && total >= kCoreNum * kNpuNum && (total % kNpuNum) == 0) {
+    if (prefer_multiple_16 && total >= num_cores * kNpuNum && (total % kNpuNum) == 0) {
         uint32_t blocks = total / kNpuNum;
-        uint32_t base = blocks / kCoreNum;
-        uint32_t rem = blocks % kCoreNum;
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        uint32_t base = blocks / num_cores;
+        uint32_t rem = blocks % num_cores;
+        for (uint32_t c = 0; c < num_cores; ++c) {
             uint32_t l = (base + (c < rem ? 1u : 0u)) * kNpuNum;
             start[c] = pos;
             len[c] = l;
             pos += l;
         }
     } else {
-        uint32_t base = total / kCoreNum;
-        uint32_t rem = total % kCoreNum;
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        uint32_t base = total / num_cores;
+        uint32_t rem = total % num_cores;
+        for (uint32_t c = 0; c < num_cores; ++c) {
             uint32_t l = base + (c < rem ? 1u : 0u);
             start[c] = pos;
             len[c] = l;
@@ -558,14 +563,15 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     const uint32_t ng_total = cfg.weight_is_quantized ? (K / cfg.group_size) : 0u;
     const uint64_t p1_off = cfg.offset_weight + static_cast<uint64_t>(E) * p0_k;
 
+    const uint32_t num_cores = cmd_buf.num_cores();
     uint32_t peak_lmem = 0;
 
-    // Case 1: M == 1 (Decode) -> partition E across 4 cores for 4x parallel MatMul!
+    // Case 1: M == 1 (Decode) -> partition E across active cores!
     // Uses sMM2_NT(tn, K, 1, W_bf, X_bf, yt_f32, Fp32) -> direct contiguous L2S [1, tn] F32!
     if (M == 1u) {
         uint32_t e_start[kCoreNum] = {0}, e_len[kCoreNum] = {0};
-        partition_4core(E, e_start, e_len, /*prefer_multiple_16=*/true);
-        const uint32_t max_e = *std::max_element(e_len, e_len + kCoreNum);
+        partition_cores(E, num_cores, e_start, e_len, /*prefer_multiple_16=*/true);
+        const uint32_t max_e = *std::max_element(e_len, e_len + num_cores);
 
         // Choose tk & tn that fit easily in 256 KiB/lane
         uint32_t tk = K;
@@ -629,7 +635,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         }
         peak_lmem = cur;
 
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t c = 0; c < num_cores; ++c) {
             CoreCmdStream& st = cmd_buf.core(c);
             const uint32_t n_base = e_start[c];
             const uint32_t n_len = e_len[c];
@@ -738,10 +744,10 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         return peak_lmem;
     }
 
-    // Case 2: M > 1 (Prefill) -> partition M across 4 cores so Softmax/Sigmoid fuse in LMEM with ZERO barrier!
+    // Case 2: M > 1 (Prefill) -> partition M across active cores so Softmax/Sigmoid fuse in LMEM with ZERO barrier!
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-    partition_4core(M, m_start, m_len, /*prefer_multiple_16=*/false);
-    const uint32_t max_m = *std::max_element(m_len, m_len + kCoreNum);
+    partition_cores(M, num_cores, m_start, m_len, /*prefer_multiple_16=*/false);
+    const uint32_t max_m = *std::max_element(m_len, m_len + num_cores);
 
     uint32_t tk = K;
     while (tk > 2048u && (tk % 2u) == 0) tk /= 2u;
@@ -820,7 +826,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     }
     peak_lmem = cur;
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t m_base = m_start[c];
         const uint32_t m_cnt = m_len[c];
@@ -964,9 +970,10 @@ uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeShared
     const uint32_t K = cfg.hidden_size;
     const uint32_t tk = std::min<uint32_t>(K, 2048u);
 
+    const uint32_t num_cores = cmd_buf.num_cores();
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-    partition_4core(M, m_start, m_len, /*prefer_multiple_16=*/false);
-    const uint32_t max_m = *std::max_element(m_len, m_len + kCoreNum);
+    partition_cores(M, num_cores, m_start, m_len, /*prefer_multiple_16=*/false);
+    const uint32_t max_m = *std::max_element(m_len, m_len + num_cores);
     const uint32_t tm_cap = std::min<uint32_t>(max_m, 64u);
 
     uint32_t cur = 0;
@@ -984,7 +991,7 @@ uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeShared
         throw std::runtime_error("emit_moe_shared_gate_4core: LMEM overflow");
     }
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t m_base = m_start[c];
         const uint32_t m_cnt = m_len[c];
@@ -1037,13 +1044,15 @@ uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeShared
 // ============================================================================
 
 uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDecodeConfig& cfg) {
-    if (cfg.hidden_size == 0 || (cfg.hidden_size % 64u) != 0 ||
-        cfg.ffn_exp_size == 0 || (cfg.ffn_exp_size % 64u) != 0 ||
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const uint32_t dim_align = num_cores * 16u;
+    if (cfg.hidden_size == 0 || (cfg.hidden_size % dim_align) != 0 ||
+        cfg.ffn_exp_size == 0 || (cfg.ffn_exp_size % dim_align) != 0 ||
         cfg.slots.empty()) {
-        throw std::invalid_argument("MoeFfnDecodeConfig: hidden/ffn_exp must be multiples of 64 and slots non-empty");
+        throw std::invalid_argument("MoeFfnDecodeConfig: hidden/ffn_exp must be multiples of (num_cores*16) and slots non-empty");
     }
-    if (cfg.has_shared_expert && (cfg.ffn_shexp_size == 0 || (cfg.ffn_shexp_size % 64u) != 0)) {
-        throw std::invalid_argument("MoeFfnDecodeConfig: ffn_shexp_size must be a multiple of 64");
+    if (cfg.has_shared_expert && (cfg.ffn_shexp_size == 0 || (cfg.ffn_shexp_size % dim_align) != 0)) {
+        throw std::invalid_argument("MoeFfnDecodeConfig: ffn_shexp_size must be a multiple of (num_cores*16)");
     }
 
     uint16_t msg = cfg.base_msg_id;
@@ -1121,8 +1130,8 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
     //        + Optional Gated Shared Expert DownProj + ResidualAdd2!
     // ------------------------------------------------------------------------
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
-    partition_4core(cfg.hidden_size, core_n_start, core_n_len, /*prefer_multiple_16=*/true);
-    const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + kCoreNum);
+    partition_cores(cfg.hidden_size, num_cores, core_n_start, core_n_len, /*prefer_multiple_16=*/true);
+    const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
 
     const uint32_t max_k = cfg.has_shared_expert
                                ? std::max(cfg.ffn_exp_size, cfg.ffn_shexp_size)
@@ -1205,7 +1214,7 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
         throw std::runtime_error("emit_moe_ffn_decode_4core: Phase 2 LMEM exceeds 256 KiB/lane");
     }
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t n_base = core_n_start[c];
         const uint32_t n_len = core_n_len[c];
@@ -1347,6 +1356,7 @@ namespace {
 
 struct BucketTplKey {
     uint8_t kind = 0; // 0 = FusedSwiGLU, 1 = DownProj (Dq2MatMul)
+    uint32_t num_cores = kCoreNum;
     uint32_t M = 0;
     uint32_t K = 0;
     uint32_t N = 0;
@@ -1355,7 +1365,7 @@ struct BucketTplKey {
     uint32_t bits_b = 4; // up_bits or 0
 
     bool operator==(const BucketTplKey& o) const {
-        return kind == o.kind && M == o.M && K == o.K && N == o.N &&
+        return kind == o.kind && num_cores == o.num_cores && M == o.M && K == o.K && N == o.N &&
                group_size == o.group_size && bits_a == o.bits_a && bits_b == o.bits_b;
     }
 };
@@ -1366,6 +1376,7 @@ struct BucketTplKeyHash {
         auto mix = [&](uint64_t v) {
             h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         };
+        mix(k.num_cores);
         mix(k.M);
         mix(k.K);
         mix(k.N);
@@ -1447,8 +1458,8 @@ const BucketTemplate4Core& get_or_build_bucket_template(const BucketTplKey& key)
     }
 
     auto built = std::make_unique<BucketTemplate4Core>();
-    MultiCoreCmdBuffer tmp;
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    MultiCoreCmdBuffer tmp(key.num_cores);
+    for (uint32_t c = 0; c < key.num_cores; ++c) {
         tmp.core(c).set_record_cmd_offsets(true);
     }
 
@@ -1500,7 +1511,7 @@ const BucketTemplate4Core& get_or_build_bucket_template(const BucketTplKey& key)
         built->peak_lmem = tinfo.peak_lmem_bytes_per_lane;
     }
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < key.num_cores; ++c) {
         extract_core_template(tmp.core(c), num_kinds, built->cores[c]);
     }
 
@@ -1521,12 +1532,15 @@ public:
                     cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
                     if (stop_) return;
                     my_gen = gen_;
+                    const uint32_t active = active_cores_;
                     auto fn = fn_;
                     lk.unlock();
-                    fn(idx + 1u);
-                    if (pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                        std::lock_guard<std::mutex> dlk(done_mu_);
-                        done_cv_.notify_one();
+                    if (idx + 1u < active) {
+                        fn(idx + 1u);
+                        if (pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                            std::lock_guard<std::mutex> dlk(done_mu_);
+                            done_cv_.notify_one();
+                        }
                     }
                 }
             });
@@ -1544,12 +1558,17 @@ public:
         }
     }
 
-    void run_4core(const std::function<void(uint32_t)>& fn) {
+    void run_ncore(uint32_t num_cores, const std::function<void(uint32_t)>& fn) {
+        if (num_cores <= 1u) {
+            fn(0u);
+            return;
+        }
         std::lock_guard<std::mutex> run_lk(run_mu_);
         {
             std::lock_guard<std::mutex> lk(mu_);
             fn_ = fn;
-            pending_.store(kCoreNum - 1u, std::memory_order_release);
+            active_cores_ = num_cores;
+            pending_.store(num_cores - 1u, std::memory_order_release);
             ++gen_;
         }
         cv_.notify_all();
@@ -1567,6 +1586,7 @@ private:
     std::mutex done_mu_;
     std::condition_variable done_cv_;
     std::function<void(uint32_t)> fn_;
+    uint32_t active_cores_ = kCoreNum;
     std::atomic<uint32_t> pending_{0};
     uint64_t gen_ = 0;
     bool stop_ = false;
@@ -1600,12 +1620,14 @@ inline void patch_dma_addr64(uint8_t* desc96, bool is_dst, uint64_t addr45) {
 uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
                                     const MoeFfnPrefillConfig& cfg,
                                     const MoeRouteResult& route) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const uint32_t dim_align = num_cores * 16u;
     if (cfg.M == 0 || cfg.M != route.M || route.top_k == 0 ||
-        (cfg.hidden_size % 64u) != 0 || (cfg.ffn_exp_size % 64u) != 0) {
+        (cfg.hidden_size % dim_align) != 0 || (cfg.ffn_exp_size % dim_align) != 0) {
         throw std::invalid_argument("MoeFfnPrefillConfig: invalid dimensions or route mismatch");
     }
-    if (cfg.has_shared_expert && (cfg.ffn_shexp_size == 0 || (cfg.ffn_shexp_size % 64u) != 0)) {
-        throw std::invalid_argument("MoeFfnPrefillConfig: ffn_shexp_size must be multiple of 64");
+    if (cfg.has_shared_expert && (cfg.ffn_shexp_size == 0 || (cfg.ffn_shexp_size % dim_align) != 0)) {
+        throw std::invalid_argument("MoeFfnPrefillConfig: ffn_shexp_size must be multiple of (num_cores*16)");
     }
 
     uint16_t msg = cfg.base_msg_id;
@@ -1620,7 +1642,7 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint16_t msg_after_swiglu = next_msg();
     const uint16_t msg_after_down = next_msg();
     const uint16_t msg_end = cfg.emit_end_barrier ? next_msg() : 0u;
-    constexpr uint8_t kTotalEngines = static_cast<uint8_t>(kCoreNum * 2u);
+    const uint8_t total_engines = cmd_buf.total_engines();
 
     uint32_t peak_lmem = 0;
     const uint32_t H = cfg.hidden_size;
@@ -1632,22 +1654,22 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
     for (size_t bi = 0; bi < route.buckets.size(); ++bi) {
         const auto& bk = route.buckets[bi];
         swiglu_tpls[bi] = &get_or_build_bucket_template(
-            BucketTplKey{0, bk.count, H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits});
+            BucketTplKey{0, num_cores, bk.count, H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits});
         down_tpls[bi] = &get_or_build_bucket_template(
-            BucketTplKey{1, bk.count, cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, 0});
+            BucketTplKey{1, num_cores, bk.count, cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, 0});
         peak_lmem = std::max(peak_lmem, swiglu_tpls[bi]->peak_lmem);
         peak_lmem = std::max(peak_lmem, down_tpls[bi]->peak_lmem);
     }
 
     const BucketTemplate4Core* sh_swiglu_tpl = nullptr;
     const BucketTemplate4Core* sh_down_tpl = nullptr;
-    MultiCoreCmdBuffer sh_gate_cmd;
+    MultiCoreCmdBuffer sh_gate_cmd(num_cores);
     if (cfg.has_shared_expert) {
         sh_swiglu_tpl = &get_or_build_bucket_template(
-            BucketTplKey{0, cfg.M, H, cfg.ffn_shexp_size, cfg.group_size,
+            BucketTplKey{0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.group_size,
                          cfg.shexp_gate_bits, cfg.shexp_up_bits});
         sh_down_tpl = &get_or_build_bucket_template(
-            BucketTplKey{1, cfg.M, cfg.ffn_shexp_size, H, cfg.group_size, cfg.shexp_down_bits, 0});
+            BucketTplKey{1, num_cores, cfg.M, cfg.ffn_shexp_size, H, cfg.group_size, cfg.shexp_down_bits, 0});
         peak_lmem = std::max(peak_lmem, sh_swiglu_tpl->peak_lmem);
         peak_lmem = std::max(peak_lmem, sh_down_tpl->peak_lmem);
     }
@@ -1659,7 +1681,7 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
     peak_lmem = std::max(peak_lmem, batch_rows * row_bytes);
 
     uint32_t p_start[kCoreNum] = {0}, p_len[kCoreNum] = {0};
-    partition_4core(P, p_start, p_len, /*prefer_multiple_16=*/false);
+    partition_cores(P, num_cores, p_start, p_len, /*prefer_multiple_16=*/false);
 
     const uint32_t w_tile = std::min<uint32_t>(H, 2048u);
     uint32_t sr_cur = 0;
@@ -1670,12 +1692,12 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
     peak_lmem = std::max(peak_lmem, sr_cur);
 
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-    partition_4core(cfg.M, m_start, m_len, /*prefer_multiple_16=*/false);
+    partition_cores(cfg.M, num_cores, m_start, m_len, /*prefer_multiple_16=*/false);
 
     // Pre-build tiny shared-gate stream once (if needed) as a template per core
     std::array<CoreCmdTemplate, kCoreNum> sh_gate_tpls;
     if (cfg.has_shared_expert && cfg.has_shared_gate) {
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t c = 0; c < num_cores; ++c) {
             sh_gate_cmd.core(c).set_record_cmd_offsets(true);
         }
         MoeSharedGateConfig sg;
@@ -1689,7 +1711,7 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         sg.offset_output = cfg.offset_shexp_gate_f;
         sg.emit_end_barrier = false;
         peak_lmem = std::max(peak_lmem, emit_moe_shared_gate_4core(sh_gate_cmd, sg));
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t c = 0; c < num_cores; ++c) {
             extract_core_template(sh_gate_cmd.core(c), /*num_kinds=*/0, sh_gate_tpls[c]);
         }
     }
@@ -1795,8 +1817,14 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         }
         st.reserve_bytes(st.bdc_bytes().size() + est_bdc, st.gdma_bytes().size() + est_gdma);
 
+        auto emit_core_barrier = [&](uint16_t raw_msg) {
+            if (num_cores > 1u) {
+                st.emit_msg_sync(cmd_buf.map_msg_id(raw_msg), total_engines);
+            }
+        };
+
         if (cfg.emit_start_barrier) {
-            st.emit_msg_sync(msg_start, kTotalEngines);
+            emit_core_barrier(msg_start);
         }
 
         // Stage 1: Gather (fast pre-encoded descriptors!)
@@ -1820,7 +1848,7 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
                                               cfg.offset_packed_in + static_cast<uint64_t>(pb + off) * H * 2ULL));
             st.emit_raw_gdma_dep(l2s_raw.data(), DmaTensorDesc::kSize);
         }
-        st.emit_msg_sync(msg_after_gather, kTotalEngines);
+        emit_core_barrier(msg_after_gather);
 
         // Stage 2: Barrier-free FusedSwiGLU via cached bit-exact templates!
         const uint8_t sw_tags[6] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
@@ -1852,7 +1880,7 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
                 st.append_template(sh_gate_tpls[c], nullptr, nullptr);
             }
         }
-        st.emit_msg_sync(msg_after_swiglu, kTotalEngines);
+        emit_core_barrier(msg_after_swiglu);
 
         // Stage 3: Barrier-free DownProj via cached bit-exact templates!
         const uint8_t dn_tags[4] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights};
@@ -1876,7 +1904,7 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             };
             st.append_template(sh_down_tpl->cores[c], dn_tags, sh_dn_bases);
         }
-        st.emit_msg_sync(msg_after_down, kTotalEngines);
+        emit_core_barrier(msg_after_down);
 
         // Stage 4: FP32 Weighted Scatter-Reduce + Shared Expert + ResidualAdd2
         //   Fast pre-encoded descriptors (zero BitWriter inside token loop!)
@@ -1939,14 +1967,14 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         }
 
         if (cfg.emit_end_barrier) {
-            st.emit_msg_sync(msg_end, kTotalEngines);
+            emit_core_barrier(msg_end);
         }
     };
 
-    if (route.buckets.size() >= 8u || cfg.M >= 32u) {
-        get_moe_4core_pool().run_4core(assemble_core);
+    if (num_cores > 1u && (route.buckets.size() >= 8u || cfg.M >= 32u)) {
+        get_moe_4core_pool().run_ncore(num_cores, assemble_core);
     } else {
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t c = 0; c < num_cores; ++c) {
             assemble_core(c);
         }
     }

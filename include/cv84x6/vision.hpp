@@ -172,19 +172,23 @@ void fill_vit_dynamic_buffer(std::vector<uint8_t>& out_buf,
                              const PreprocessedImage& prep,
                              const VisionConfig& vcfg);
 
-// 1. Stem: PatchEmbed (BF16 MatMul + Bias) + 4-Core NPU 2D Bilinear PosEmbed Add -> hidden [S, H]
+// 1. Stem: PatchEmbed (BF16 MatMul + Bias) + 1/2/4-Core NPU 2D Bilinear PosEmbed Add -> hidden [S, H]
 MultiCoreCmdBuffer jit_vit_stem_4core(uint32_t grid_h, uint32_t grid_w,
                                       const VisionConfig& vcfg,
                                       const VitActLayout& act,
                                       const VitDynamicLayout& dyn,
-                                      const VitWeightOffsets& w);
+                                      const VitWeightOffsets& w,
+                                      uint32_t num_cores = kCoreNum,
+                                      uint32_t core_start = 0);
 
 // 2. Patchable ViT Block Template (pass zeroed VitBlockWeightOffsets, then patch 24x via patch_vit_block_cmd_buffer!)
 MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
                                        const VisionConfig& vcfg,
                                        const VitActLayout& act,
                                        const VitDynamicLayout& dyn,
-                                       const VitBlockWeightOffsets& w = {});
+                                       const VitBlockWeightOffsets& w = {},
+                                       uint32_t num_cores = kCoreNum,
+                                       uint32_t core_start = 0);
 
 size_t patch_vit_block_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                                   const VitBlockWeightOffsets& w);
@@ -194,7 +198,9 @@ MultiCoreCmdBuffer jit_vit_merger_4core(uint32_t S,
                                         const VisionConfig& vcfg,
                                         const VitActLayout& act,
                                         const VitWeightOffsets& w,
-                                        bool merger_use_erf_gelu = true);
+                                        bool merger_use_erf_gelu = true,
+                                        uint32_t num_cores = kCoreNum,
+                                        uint32_t core_start = 0);
 
 // Pure FP32 CPU reference for full Qwen3.5 ViT (used in host unit tests & verification)
 std::vector<float> cpu_ref_vit_forward(const GgufFile& mmproj,

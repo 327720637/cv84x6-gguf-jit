@@ -580,8 +580,10 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
     }
 }
 
-MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg) {
-    MultiCoreCmdBuffer cmd;
+MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg,
+                                               uint32_t num_cores,
+                                               uint32_t core_start) {
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
     uint16_t msg = 0x18;
     auto next_msg = [&]() -> uint16_t {
         uint16_t m = msg;
@@ -757,8 +759,10 @@ size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
     return n;
 }
 
-MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg) {
-    MultiCoreCmdBuffer cmd;
+MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg,
+                                         uint32_t num_cores,
+                                         uint32_t core_start) {
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
     if (!cfg.skip_start_barrier) {
         cmd.emit_all_cores_barrier(0x18);
     }

@@ -152,7 +152,7 @@ bool verify_layer(BareRuntime& rt, const GgufFile& gguf, uint32_t layer_idx,
     lcfg.rope_mask = rope_mask;
     // Generate template at offset 0 and patch to blob.offsets!
     auto t0 = Clock::now();
-    auto cmd = jit_transformer_layer_4core(lcfg);
+    auto cmd = jit_transformer_layer_4core(lcfg, rt.num_cores(), rt.core_start());
     auto t1 = Clock::now();
     size_t patched = is_gdn ? patch_gdn_layer_cmd_buffer(cmd, blob.offsets, 0, 0)
                             : patch_layer_cmd_buffer(cmd, blob.offsets, 0, 0);

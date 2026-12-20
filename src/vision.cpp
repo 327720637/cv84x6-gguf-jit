@@ -579,8 +579,10 @@ MultiCoreCmdBuffer jit_vit_stem_4core(uint32_t grid_h, uint32_t grid_w,
                                       const VisionConfig& vcfg,
                                       const VitActLayout& act,
                                       const VitDynamicLayout& dyn,
-                                      const VitWeightOffsets& w) {
-    MultiCoreCmdBuffer cmd;
+                                      const VitWeightOffsets& w,
+                                      uint32_t num_cores,
+                                      uint32_t core_start) {
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
     const uint32_t S = grid_h * grid_w;
     const uint32_t p = vcfg.patch_size ? vcfg.patch_size : 16u;
     const uint32_t tc = vcfg.temporal_patch_size ? vcfg.temporal_patch_size : 2u;
@@ -641,8 +643,10 @@ MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
                                        const VisionConfig& vcfg,
                                        const VitActLayout& act,
                                        const VitDynamicLayout& dyn,
-                                       const VitBlockWeightOffsets& w) {
-    MultiCoreCmdBuffer cmd;
+                                       const VitBlockWeightOffsets& w,
+                                       uint32_t num_cores,
+                                       uint32_t core_start) {
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
     uint16_t msg = 0x18;
     auto next_msg = [&]() -> uint16_t {
         uint16_t m = msg;
@@ -842,8 +846,10 @@ MultiCoreCmdBuffer jit_vit_merger_4core(uint32_t S,
                                         const VisionConfig& vcfg,
                                         const VitActLayout& act,
                                         const VitWeightOffsets& w,
-                                        bool merger_use_erf_gelu) {
-    MultiCoreCmdBuffer cmd;
+                                        bool merger_use_erf_gelu,
+                                        uint32_t num_cores,
+                                        uint32_t core_start) {
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
     const uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size; // 4
     const uint32_t S_merged = S / m2;
     const uint32_t merge_dim = vcfg.hidden_size * m2; // 4096

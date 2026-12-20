@@ -138,7 +138,7 @@ LayerWeightOffsets shift_offsets(const LayerWeightOffsets& r, uint64_t base) {
 
 size_t uploaded_cmd_ion_size(const UploadedCmdBuffer& up) {
     size_t s = 0;
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < up.num_cores; ++c) {
         s += up.bdc[c].size() + up.gdma[c].size();
     }
     return s;
@@ -533,7 +533,7 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
         hcfg.tag_logits = kTagLogitsOut;
         hcfg.offset_logits = 0;
 
-        head_cmd_raw_ = jit_output_head_4core(hcfg);
+        head_cmd_raw_ = jit_output_head_4core(hcfg, rt_->num_cores(), rt_->core_start());
         head_cmd_up_ = rt_->upload_cmd_buffer(head_cmd_raw_, 1);
         cached_cmd_ion_bytes_ += uploaded_cmd_ion_size(head_cmd_up_);
     }
@@ -644,7 +644,7 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_decode_plan(uint32_t kv_buc
         lcfg.quant = q;
         lcfg.neuron = neuron_layout_;
         lcfg.rope_mask = rm_layout;
-        templates.emplace_back(tk, jit_transformer_layer_4core(lcfg));
+        templates.emplace_back(tk, jit_transformer_layer_4core(lcfg, rt_->num_cores(), rt_->core_start()));
         return templates.back().second;
     };
 
@@ -757,7 +757,7 @@ const UploadedCmdBuffer& GgufJitEngine::get_or_build_prefill_plan(uint32_t M, ui
         lcfg.quant = q;
         lcfg.neuron = neuron_layout_;
         lcfg.rope_mask = rm_layout;
-        templates.emplace_back(tk, jit_transformer_layer_4core(lcfg));
+        templates.emplace_back(tk, jit_transformer_layer_4core(lcfg, rt_->num_cores(), rt_->core_start()));
         return templates.back().second;
     };
 

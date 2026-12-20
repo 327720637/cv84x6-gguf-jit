@@ -406,6 +406,215 @@ TEST_CASE(test_multi_fullnet_wire_payload) {
     ASSERT_EQ(in0_user, 0x100000000ULL);
 }
 
+TEST_CASE(test_core_topology_and_env_parsing) {
+    struct ValidCase {
+        const char* spec;
+        uint32_t start;
+        uint32_t count;
+        const char* canonical;
+    };
+    const ValidCase valid_cases[] = {
+        {"0", 0, 1, "[0]"},
+        {"1", 1, 1, "[1]"},
+        {"2", 2, 1, "[2]"},
+        {"3", 3, 1, "[3]"},
+        {"0,1", 0, 2, "[0,1]"},
+        {"1,2", 1, 2, "[1,2]"},
+        {"2,3", 2, 2, "[2,3]"},
+        {"0,1,2,3", 0, 4, "[0,1,2,3]"},
+        {"[2,3]", 2, 2, "[2,3]"},
+        {" 0 , 1 ", 0, 2, "[0,1]"},
+        {" [ 3 ] ", 3, 1, "[3]"},
+    };
+    for (const auto& vc : valid_cases) {
+        CoreTopology t = parse_core_list(vc.spec);
+        ASSERT_EQ(t.core_start, vc.start);
+        ASSERT_EQ(t.num_cores, vc.count);
+        ASSERT_TRUE(t.explicit_binding);
+        ASSERT_TRUE(t.valid());
+        ASSERT_EQ(t.hw_base_msg_id(), vc.start * 48u);
+        ASSERT_EQ(t.total_engines(), static_cast<uint8_t>(vc.count * 2u));
+        ASSERT_EQ(t.to_string(), std::string(vc.canonical));
+    }
+
+    const char* invalid_cases[] = {
+        "", "   ", "[]", "[ ]",
+        "0,2", "1,3", "0,3",
+        "0,1,2", "1,2,3",
+        "3,2", "1,0", "2,1,0",
+        "0,0", "1,1", "2,2",
+        "4", "-1", "0,1,2,3,4",
+        "0,a", "a", "0,1,", ",0,1", "[0,1", "0,1]", "0,,1", "0 1",
+    };
+    for (const char* bad : invalid_cases) {
+        bool threw = false;
+        try {
+            (void)parse_core_list(bad);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
+
+    for (CoreTopology bad_t : {CoreTopology{0, 0, true}, CoreTopology{0, 3, true},
+                               CoreTopology{3, 2, true}, CoreTopology{4, 1, true},
+                               CoreTopology{1, 4, true}}) {
+        ASSERT_TRUE(!bad_t.valid());
+        bool threw = false;
+        try {
+            validate_core_topology(bad_t);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
+}
+
+TEST_CASE(test_ncore_cmd_buffer_and_msgsync_encoding) {
+    // 1-core: emit_all_cores_barrier must be a complete NO-OP (0 MsgSync instructions)
+    {
+        MultiCoreCmdBuffer buf(CoreTopology{3u, 1u, true});
+        ASSERT_EQ(buf.num_cores(), 1u);
+        ASSERT_EQ(buf.core_start(), 3u);
+        ASSERT_EQ(buf.total_engines(), 2u);
+        for (uint16_t m = 0x18; m <= 0x40; ++m) {
+            buf.emit_all_cores_barrier(m);
+        }
+        ASSERT_EQ(buf.core(0).bdc_cmd_count(), 0u);
+        ASSERT_EQ(buf.core(0).gdma_cmd_count(), 0u);
+        buf.finalize();
+        // Only ChainEnd (1 BDC + 1 GDMA) on core 0; cores 1..3 remain untouched
+        ASSERT_EQ(buf.core(0).bdc_cmd_count(), 1u);
+        ASSERT_EQ(buf.core(0).gdma_cmd_count(), 1u);
+        for (uint32_t c = 1; c < kCoreNum; ++c) {
+            ASSERT_EQ(buf.core(c).bdc_cmd_count(), 0u);
+            ASSERT_EQ(buf.core(c).gdma_cmd_count(), 0u);
+        }
+    }
+
+    // 2-core: cnt == 4, core_start-partitioned high msg_id pools strictly <= 255 and
+    // 100% disjoint from tpu-mlir [0..63] AND from each other under both current EVB fw
+    // (base=0 on [2,3]) and future fixed fw (base=96 on [2,3])!
+    {
+        MultiCoreCmdBuffer buf01(CoreTopology{0u, 2u, true});
+        MultiCoreCmdBuffer buf12(CoreTopology{1u, 2u, true});
+        MultiCoreCmdBuffer buf23(CoreTopology{2u, 2u, true});
+        ASSERT_EQ(buf23.num_cores(), 2u);
+        ASSERT_EQ(buf23.core_start(), 2u);
+        ASSERT_EQ(buf23.total_engines(), 4u);
+        for (uint16_t raw = 0x18; raw <= 0x57; ++raw) {
+            uint16_t m01 = buf01.map_msg_id(raw);
+            uint16_t m12 = buf12.map_msg_id(raw);
+            uint16_t m23 = buf23.map_msg_id(raw);
+            ASSERT_TRUE(m01 >= 192u && m01 <= 215u);
+            ASSERT_TRUE(m12 >= 168u && m12 <= 187u);
+            ASSERT_TRUE(m23 >= 136u && m23 <= 155u);
+            // Verify <= 255 even with firmware base_msg_id offsets (0/3 on [0,1], 48 on [1,2], 0 or 96 on [2,3])
+            ASSERT_TRUE(m01 + 3u <= 255u);
+            ASSERT_TRUE(m12 + 48u <= 255u);
+            ASSERT_TRUE(m23 + 96u <= 255u);
+            // Pairwise disjointness between concurrent [0,1] and [2,3] under both fw base=0 and fw base=96
+            ASSERT_TRUE((m01 + 0u) != (m23 + 0u) && (m01 + 3u) != (m23 + 0u));
+            ASSERT_TRUE((m01 + 0u) != (m23 + 96u) && (m01 + 3u) != (m23 + 96u));
+            // Disjoint from tpu-mlir BModel [0..63]
+            ASSERT_TRUE(m01 > 63u && m12 > 63u && m23 > 63u);
+        }
+        buf23.emit_all_cores_barrier(0x18);
+        buf23.emit_all_cores_barrier(0x19);
+        buf23.finalize();
+        for (uint32_t c = 0; c < 2u; ++c) {
+            // 2 barriers * 2 sys ops + 1 ChainEnd = 5
+            ASSERT_EQ(buf23.core(c).bdc_cmd_count(), 5u);
+            ASSERT_EQ(buf23.core(c).gdma_cmd_count(), 5u);
+            const auto& bdc = buf23.core(c).bdc_bytes();
+            const auto& gdma = buf23.core(c).gdma_bytes();
+            // Verify first barrier BDC SendMsg (offset 0) & WaitMsg (offset 16): cnt=4, msg_id=136 (0x88)
+            ASSERT_EQ(read_bits(bdc.data(), 16, 41, 4), 15u);
+            ASSERT_EQ(read_bits(bdc.data(), 16, 45, 5), 8u); // SendMsg
+            ASSERT_EQ(read_bits(bdc.data(), 16, 64, 10), 136u);
+            ASSERT_EQ(read_bits(bdc.data(), 16, 80, 7), 4u);
+            ASSERT_EQ(read_bits(bdc.data() + 16, 16, 45, 5), 9u); // WaitMsg
+            ASSERT_EQ(read_bits(bdc.data() + 16, 16, 64, 10), 136u);
+            ASSERT_EQ(read_bits(bdc.data() + 16, 16, 80, 7), 4u);
+            // Verify first barrier GDMA SendMsg (offset 0) & WaitMsg (offset 16): cnt=4, msg_id=136 (0x88)
+            ASSERT_EQ(read_bits(gdma.data(), 16, 32, 5), 6u);
+            ASSERT_EQ(read_bits(gdma.data(), 16, 37, 3), 3u); // SendMsg
+            ASSERT_EQ(read_bits(gdma.data(), 16, 96, 10), 136u);
+            ASSERT_EQ(read_bits(gdma.data(), 16, 112, 7), 4u);
+            ASSERT_EQ(read_bits(gdma.data() + 16, 16, 37, 3), 4u); // WaitMsg
+            ASSERT_EQ(read_bits(gdma.data() + 16, 16, 96, 10), 136u);
+            ASSERT_EQ(read_bits(gdma.data() + 16, 16, 112, 7), 4u);
+        }
+        for (uint32_t c = 2; c < kCoreNum; ++c) {
+            ASSERT_EQ(buf23.core(c).bdc_cmd_count(), 0u);
+            ASSERT_EQ(buf23.core(c).gdma_cmd_count(), 0u);
+        }
+    }
+
+    // 4-core: cnt == 8, mapped msg_id strictly in [0x18, 0x2F] (< 48)
+    {
+        MultiCoreCmdBuffer buf(4u);
+        ASSERT_EQ(buf.total_engines(), 8u);
+        for (uint16_t raw = 0x18; raw <= 0x57; ++raw) {
+            uint16_t mapped = buf.map_msg_id(raw);
+            ASSERT_TRUE(mapped >= 0x18u && mapped <= 0x2Fu);
+            ASSERT_TRUE(mapped < 48u);
+        }
+        buf.emit_all_cores_barrier(0x18);
+        buf.finalize();
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const auto& bdc = buf.core(c).bdc_bytes();
+            ASSERT_EQ(read_bits(bdc.data(), 16, 64, 10), 0x18u);
+            ASSERT_EQ(read_bits(bdc.data(), 16, 80, 7), 8u);
+        }
+    }
+
+    // Reject invalid width 3
+    bool threw = false;
+    try {
+        MultiCoreCmdBuffer bad(3u);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+}
+
+TEST_CASE(test_multi_fullnet_wire_payload_ncores) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiFullnetRequest req;
+        req.num_cores = nc;
+        req.inputs = {
+            {0x100000000ULL, make_tagged_addr(4, 0), 8192},
+            {0x100100000ULL, make_tagged_addr(6, 0), 2097152},
+            {0x100400000ULL, make_tagged_addr(7, 0), 8388608},
+        };
+        req.outputs = {
+            {0x100C00000ULL, make_tagged_addr(5, 0), 8192},
+        };
+        for (uint32_t c = 0; c < nc; ++c) {
+            req.bdc_cmd_addrs[c] = 0x101000000ULL + c * 0x1000ULL;
+            req.gdma_cmd_addrs[c] = 0x101100000ULL + c * 0x1000ULL;
+            req.cmd_groups[c] = {{28, 24, 0x380, 0x700}};
+        }
+        auto pay = build_multi_fullnet_payload(req);
+        ASSERT_EQ(pay.size(), nc * 184u);
+    }
+
+    // Reject unsupported num_cores=3
+    bool threw = false;
+    try {
+        MultiFullnetRequest bad;
+        bad.num_cores = 3;
+        bad.inputs = {{0x1000ULL, make_tagged_addr(4, 0), 64}};
+        bad.outputs = {{0x2000ULL, make_tagged_addr(5, 0), 64}};
+        for (uint32_t c = 0; c < 3; ++c) bad.cmd_groups[c] = {{1, 1, 128, 128}};
+        (void)build_multi_fullnet_payload(bad);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+}
+
 int main() {
     return test_fw::run_all("test_isa");
 }

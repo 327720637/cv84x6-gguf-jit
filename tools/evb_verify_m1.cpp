@@ -132,7 +132,7 @@ bool verify_gguf_layer(BareRuntime& rt, const GgufFile& gf,
 
     Dq2MatMulTilingInfo tiling;
     double t_jit0 = now_us();
-    MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, &tiling);
+    MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, &tiling, rt.num_cores(), rt.core_start());
     double jit_us = now_us() - t_jit0;
 
     auto h_x = make_det_input_bf16(M, K, M + N);
@@ -216,7 +216,7 @@ bool verify_patch_table_swap(BareRuntime& rt, const GgufFile& gf) {
         cfg.group_size = 32;
         cfg.weight_bits = 4;
 
-        MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg);
+        MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, nullptr, rt.num_cores(), rt.core_start());
         UploadedCmdBuffer up = rt.upload_cmd_buffer(cmd, 1);
 
         auto h_x = make_det_input_bf16(M, K, 77 + M);
@@ -302,7 +302,7 @@ bool bench_large_matrix(BareRuntime& rt, uint32_t M, uint32_t K, uint32_t N,
 
     Dq2MatMulTilingInfo tiling;
     double t_jit0 = now_us();
-    MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, &tiling);
+    MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, &tiling, rt.num_cores(), rt.core_start());
     double jit_us = now_us() - t_jit0;
 
     auto h_x = make_det_input_bf16(M, K, 42);

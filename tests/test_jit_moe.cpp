@@ -454,6 +454,97 @@ TEST_CASE(template_append_bit_exact_equivalence) {
     }
 }
 
+TEST_CASE(ncore_moe_decode_and_prefill_1_2_4_cores) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        // 1. Router
+        {
+            MultiCoreCmdBuffer cmd(nc);
+            MoeRouterConfig rc;
+            rc.M = 16;
+            rc.hidden_size = 2048;
+            rc.n_experts = 64;
+            rc.gating_func = MoeGatingFunc::Softmax;
+            uint32_t peak = emit_moe_router_4core(cmd, rc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+            }
+            for (uint32_t c = nc; c < kCoreNum; ++c) {
+                ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+            }
+        }
+        // 2. Decode (with shared expert)
+        {
+            MultiCoreCmdBuffer cmd(nc);
+            MoeFfnDecodeConfig dc;
+            dc.hidden_size = 2048;
+            dc.ffn_exp_size = 512;
+            dc.group_size = 32;
+            dc.gate_bits = 4; dc.up_bits = 4; dc.down_bits = 6;
+            dc.slots.resize(8);
+            for (uint32_t s = 0; s < 8; ++s) {
+                dc.slots[s].tag_gate_w = static_cast<uint8_t>(16 + s);
+                dc.slots[s].tag_gate_q = static_cast<uint8_t>(16 + s);
+                dc.slots[s].tag_up_w = static_cast<uint8_t>(16 + s);
+                dc.slots[s].tag_up_q = static_cast<uint8_t>(16 + s);
+                dc.slots[s].tag_down_w = static_cast<uint8_t>(24 + s);
+                dc.slots[s].tag_down_q = static_cast<uint8_t>(24 + s);
+            }
+            dc.has_shared_expert = true;
+            dc.has_shared_gate = true;
+            dc.ffn_shexp_size = 512;
+            uint32_t peak = emit_moe_ffn_decode_4core(cmd, dc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20u);
+            }
+            for (uint32_t c = nc; c < kCoreNum; ++c) {
+                ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+            }
+        }
+        // 3. Prefill (OLMoE shape)
+        {
+            MoeRoutingParams rp;
+            rp.n_experts = 64;
+            rp.top_k = 8;
+            rp.gating_func = MoeGatingFunc::Softmax;
+            rp.normalize_weights = false;
+            std::vector<float> logits(16 * 64, 0.0f);
+            for (uint32_t m = 0; m < 16; ++m) {
+                for (uint32_t k = 0; k < 8; ++k) logits[m * 64 + ((m + k) % 16)] = 2.0f;
+            }
+            auto route = moe_route_tokens(logits.data(), 16, rp, false, nullptr, 64);
+
+            MultiCoreCmdBuffer cmd(nc);
+            MoeFfnPrefillConfig pc;
+            pc.M = 16;
+            pc.hidden_size = 2048;
+            pc.ffn_exp_size = 1024;
+            pc.gate_bits = 4; pc.up_bits = 4; pc.down_bits = 6;
+            pc.stride_gate = 1024 * 1200;
+            pc.stride_up = 1024 * 1200;
+            pc.stride_down = 1024 * 1600;
+            pc.has_shared_expert = false;
+            uint32_t peak = emit_moe_ffn_prefill_4core(cmd, pc, route);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 50u);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 50u);
+            }
+            for (uint32_t c = nc; c < kCoreNum; ++c) {
+                ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_moe");
 }

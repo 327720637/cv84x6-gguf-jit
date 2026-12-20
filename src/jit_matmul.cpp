@@ -176,23 +176,28 @@ void validate_config(const Dq2MatMulConfig& cfg) {
     }
 }
 
-void partition_n_4core(uint32_t N, uint32_t out_start[kCoreNum], uint32_t out_len[kCoreNum]) {
+void partition_n_cores(uint32_t N, uint32_t num_cores,
+                       uint32_t out_start[kCoreNum], uint32_t out_len[kCoreNum]) {
+    for (uint32_t c = 0; c < kCoreNum; ++c) {
+        out_start[c] = 0;
+        out_len[c] = 0;
+    }
     uint32_t pos = 0;
-    if (N >= kCoreNum * kNpuNum && (N % kNpuNum) == 0) {
+    if (N >= num_cores * kNpuNum && (N % kNpuNum) == 0) {
         // Keep each core's N slice a multiple of 16 (NPU_NUM) for 100% lane efficiency
         uint32_t blocks = N / kNpuNum;
-        uint32_t base = blocks / kCoreNum;
-        uint32_t rem = blocks % kCoreNum;
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        uint32_t base = blocks / num_cores;
+        uint32_t rem = blocks % num_cores;
+        for (uint32_t c = 0; c < num_cores; ++c) {
             uint32_t len = (base + (c < rem ? 1u : 0u)) * kNpuNum;
             out_start[c] = pos;
             out_len[c] = len;
             pos += len;
         }
     } else {
-        uint32_t base = N / kCoreNum;
-        uint32_t rem = N % kCoreNum;
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        uint32_t base = N / num_cores;
+        uint32_t rem = N % num_cores;
+        for (uint32_t c = 0; c < num_cores; ++c) {
             uint32_t len = base + (c < rem ? 1u : 0u);
             out_start[c] = pos;
             out_len[c] = len;
@@ -670,12 +675,16 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
 
 } // namespace
 
-Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg) {
+Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
+                                           uint32_t num_cores) {
     validate_config(cfg);
+    if (!CoreTopology::is_supported_width(num_cores)) {
+        throw std::invalid_argument("plan_dq2_matmul_tiling: unsupported num_cores");
+    }
 
     Dq2MatMulTilingInfo info;
-    partition_n_4core(cfg.N, info.core_n_start, info.core_n_len);
-    uint32_t max_core_n = *std::max_element(info.core_n_len, info.core_n_len + kCoreNum);
+    partition_n_cores(cfg.N, num_cores, info.core_n_start, info.core_n_len);
+    uint32_t max_core_n = *std::max_element(info.core_n_len, info.core_n_len + num_cores);
     info.use_decode_transpose_path =
         (cfg.M <= kNpuNum) && (cfg.force_tm == 0 || cfg.force_tm <= kNpuNum);
 
@@ -846,8 +855,9 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg) {
 
 Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const Dq2MatMulConfig& cfg) {
-    Dq2MatMulTilingInfo tiling = plan_dq2_matmul_tiling(cfg);
-    uint32_t max_core_n = *std::max_element(tiling.core_n_len, tiling.core_n_len + kCoreNum);
+    const uint32_t num_cores = cmd_buf.num_cores();
+    Dq2MatMulTilingInfo tiling = plan_dq2_matmul_tiling(cfg, num_cores);
+    uint32_t max_core_n = *std::max_element(tiling.core_n_len, tiling.core_n_len + num_cores);
     LmemPlan lmem = layout_lmem(tiling.tm, tiling.tk, tiling.tn, max_core_n, cfg.K,
                                 cfg.group_size, cfg.weight_bits,
                                 tiling.use_decode_transpose_path,
@@ -865,7 +875,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         cmd_buf.emit_all_cores_barrier(cfg.start_msg_id);
     }
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t n_base = tiling.core_n_start[c];
         const uint32_t n_len = tiling.core_n_len[c];
@@ -1187,8 +1197,10 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 }
 
 MultiCoreCmdBuffer jit_dq2_matmul_4core(const Dq2MatMulConfig& cfg,
-                                        Dq2MatMulTilingInfo* out_tiling) {
-    MultiCoreCmdBuffer buf;
+                                        Dq2MatMulTilingInfo* out_tiling,
+                                        uint32_t num_cores,
+                                        uint32_t core_start) {
+    MultiCoreCmdBuffer buf(num_cores, core_start);
     Dq2MatMulTilingInfo t = emit_dq2_matmul_4core(buf, cfg);
     buf.finalize();
     if (out_tiling) *out_tiling = t;
@@ -1316,10 +1328,11 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         return emit_dq2_matmul_4core(cmd_buf, single).peak_lmem_bytes_per_lane;
     }
 
+    const uint32_t num_cores = cmd_buf.num_cores();
     const bool decode_path = (cfg.M <= kNpuNum);
     const size_t n_projs = cfg.projs.size();
 
-    // Validate & partition each projection across 4 cores
+    // Validate & partition each projection across active cores
     struct ProjMeta {
         uint32_t core_n_start[kCoreNum] = {0};
         uint32_t core_n_len[kCoreNum] = {0};
@@ -1340,8 +1353,8 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         check.M = cfg.M; check.K = cfg.K; check.N = pr.N;
         check.group_size = pr.group_size; check.weight_bits = pr.weight_bits;
         validate_config(check);
-        partition_n_4core(pr.N, metas[p].core_n_start, metas[p].core_n_len);
-        metas[p].max_core_n = *std::max_element(metas[p].core_n_len, metas[p].core_n_len + kCoreNum);
+        partition_n_cores(pr.N, num_cores, metas[p].core_n_start, metas[p].core_n_len);
+        metas[p].max_core_n = *std::max_element(metas[p].core_n_len, metas[p].core_n_len + num_cores);
         metas[p].K_p0 = plane0_k_bytes_for(cfg.K, pr.weight_bits);
         metas[p].K_p1 = plane1_k_bytes_for(cfg.K, pr.weight_bits);
         metas[p].plane1_off = pr.offset_weight + static_cast<uint64_t>(pr.N) * metas[p].K_p0;
@@ -1519,7 +1532,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         uint32_t tn;
     };
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
 
         // Flatten all projections' N-tiles on core c into one continuous pipeline
@@ -1649,8 +1662,9 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
 uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                      const Dq2FusedSwiGluConfig& cfg) {
-    if (cfg.M == 0 || cfg.K == 0 || cfg.N == 0 || (cfg.N % (kCoreNum * kNpuNum)) != 0) {
-        throw std::invalid_argument("Dq2FusedSwiGluConfig: M>0, K>0, N multiple of 64 required");
+    const uint32_t num_cores = cmd_buf.num_cores();
+    if (cfg.M == 0 || cfg.K == 0 || cfg.N == 0 || (cfg.N % (num_cores * kNpuNum)) != 0) {
+        throw std::invalid_argument("Dq2FusedSwiGluConfig: M>0, K>0, N multiple of (num_cores*16) required");
     }
     {
         Dq2MatMulConfig c1;
@@ -1663,8 +1677,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
 
     const bool decode_path = (cfg.M <= kNpuNum);
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
-    partition_n_4core(cfg.N, core_n_start, core_n_len);
-    const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + kCoreNum);
+    partition_n_cores(cfg.N, num_cores, core_n_start, core_n_len);
+    const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
 
     const uint32_t gate_p0 = plane0_k_bytes_for(cfg.K, cfg.gate_bits);
     const uint32_t gate_p1 = plane1_k_bytes_for(cfg.K, cfg.gate_bits);
@@ -1817,7 +1831,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t tmp2 = tmp1 + lmem.sw_f32_stride;
     const uint32_t sig_f = tmp2 + lmem.sw_f32_stride;
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t n_base = core_n_start[c];
         const uint32_t n_len = core_n_len[c];
@@ -1968,11 +1982,12 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         throw std::invalid_argument("Bf16MatMulConfig: M>0 and K,N must be multiples of 16");
     }
 
+    const uint32_t num_cores = cmd_buf.num_cores();
     const bool has_post = cfg.has_bias || cfg.post_act != MatMulPostAct::None || cfg.fuse_residual;
     const bool decode_path = (cfg.M == 1u) || (cfg.M <= kNpuNum && !has_post);
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
-    partition_n_4core(cfg.N, core_n_start, core_n_len);
-    const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + kCoreNum);
+    partition_n_cores(cfg.N, num_cores, core_n_start, core_n_len);
+    const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
 
     struct Bf16Lmem {
         uint32_t x_addr = 0;
@@ -2278,7 +2293,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         cmd_buf.emit_all_cores_barrier(cfg.start_msg_id);
     }
 
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t n_base = core_n_start[c];
         const uint32_t n_len = core_n_len[c];
