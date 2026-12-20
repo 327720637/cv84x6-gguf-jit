@@ -414,6 +414,34 @@ std::array<uint8_t, TiuSysDesc::kSize> TiuSysDesc::encode() const {
 // CoreCmdStream
 // ============================================================================
 
+uint8_t* CoreCmdStream::alloc_bdc_bytes(size_t n) {
+    if (ext_bdc_ != nullptr) {
+        if (ext_bdc_len_ + n > ext_bdc_cap_) {
+            throw std::out_of_range("CoreCmdStream: external BDC buffer overflow");
+        }
+        uint8_t* dst = ext_bdc_ + ext_bdc_len_;
+        ext_bdc_len_ += n;
+        return dst;
+    }
+    const size_t off = bdc_buf_.size();
+    bdc_buf_.resize(off + n);
+    return bdc_buf_.data() + off;
+}
+
+uint8_t* CoreCmdStream::alloc_gdma_bytes(size_t n) {
+    if (ext_gdma_ != nullptr) {
+        if (ext_gdma_len_ + n > ext_gdma_cap_) {
+            throw std::out_of_range("CoreCmdStream: external GDMA buffer overflow");
+        }
+        uint8_t* dst = ext_gdma_ + ext_gdma_len_;
+        ext_gdma_len_ += n;
+        return dst;
+    }
+    const size_t off = gdma_buf_.size();
+    gdma_buf_.resize(off + n);
+    return gdma_buf_.data() + off;
+}
+
 void CoreCmdStream::parallel_begin() {
     assert(!in_parallel_ && "Nested parallel_begin() is not supported");
     assert(!finalized_);
@@ -482,7 +510,7 @@ uint32_t CoreCmdStream::emit_dma_tensor(DmaTensorDesc desc,
                                         bool keep_dep) {
     assert(!finalized_);
     if (!keep_dep) desc.cmd_id_dep = make_op_dep(current_bdc_dep_for_gdma());
-    uint32_t byte_off = static_cast<uint32_t>(gdma_buf_.size());
+    uint32_t byte_off = static_cast<uint32_t>(gdma_size());
     if (src_role != PatchRole::None) {
         patch_slots_.push_back(PatchSlot{
             core_id_, byte_off, /*is_dst=*/false, src_role, slot_id, desc.src_addr & kAddrMask45
@@ -504,7 +532,7 @@ uint32_t CoreCmdStream::emit_dma_matrix(DmaMatrixDesc desc,
                                         bool keep_dep) {
     assert(!finalized_);
     if (!keep_dep) desc.cmd_id_dep = make_op_dep(current_bdc_dep_for_gdma());
-    uint32_t byte_off = static_cast<uint32_t>(gdma_buf_.size());
+    uint32_t byte_off = static_cast<uint32_t>(gdma_size());
     if (src_role != PatchRole::None) {
         patch_slots_.push_back(PatchSlot{
             core_id_, byte_off, /*is_dst=*/false, src_role, slot_id, desc.src_addr & kAddrMask45
@@ -549,9 +577,7 @@ void CoreCmdStream::append_template(const CoreCmdTemplate& tpl,
     const uint32_t base_gdma_id = gdma_id_;
 
     if (!tpl.bdc_bytes.empty()) {
-        const size_t b0 = bdc_buf_.size();
-        bdc_buf_.resize(b0 + tpl.bdc_bytes.size());
-        uint8_t* bp = bdc_buf_.data() + b0;
+        uint8_t* bp = alloc_bdc_bytes(tpl.bdc_bytes.size());
         std::memcpy(bp, tpl.bdc_bytes.data(), tpl.bdc_bytes.size());
         if (base_gdma_id != 0) {
             constexpr uint64_t kDepMask = 0xFFFFFULL << 17;
@@ -567,9 +593,7 @@ void CoreCmdStream::append_template(const CoreCmdTemplate& tpl,
     }
 
     if (!tpl.gdma_bytes.empty()) {
-        const size_t g0 = gdma_buf_.size();
-        gdma_buf_.resize(g0 + tpl.gdma_bytes.size());
-        uint8_t* gp = gdma_buf_.data() + g0;
+        uint8_t* gp = alloc_gdma_bytes(tpl.gdma_bytes.size());
         std::memcpy(gp, tpl.gdma_bytes.data(), tpl.gdma_bytes.size());
         if (base_bdc_id != 0) {
             for (uint32_t off : tpl.gdma_dep_offs) {
@@ -598,10 +622,18 @@ void CoreCmdStream::finalize() {
     emit_tiu_sys(TiuSysDesc::end(0));
     emit_dma_sys(DmaSysDesc::chain_end(0));
 
-    size_t padded_bdc = align_up_sz(bdc_buf_.size(), kCmdAlignBytes);
-    bdc_buf_.resize(padded_bdc, 0);
-    size_t padded_gdma = align_up_sz(gdma_buf_.size(), kCmdAlignBytes);
-    gdma_buf_.resize(padded_gdma, 0);
+    const size_t cur_bdc = bdc_size();
+    const size_t padded_bdc = align_up_sz(cur_bdc, kCmdAlignBytes);
+    if (padded_bdc > cur_bdc) {
+        uint8_t* pad = alloc_bdc_bytes(padded_bdc - cur_bdc);
+        std::memset(pad, 0, padded_bdc - cur_bdc);
+    }
+    const size_t cur_gdma = gdma_size();
+    const size_t padded_gdma = align_up_sz(cur_gdma, kCmdAlignBytes);
+    if (padded_gdma > cur_gdma) {
+        uint8_t* pad = alloc_gdma_bytes(padded_gdma - cur_gdma);
+        std::memset(pad, 0, padded_gdma - cur_gdma);
+    }
     finalized_ = true;
 }
 
