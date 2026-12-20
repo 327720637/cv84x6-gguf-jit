@@ -109,6 +109,10 @@ bool is_quantized_mm_weight(const ggml_tensor* w) {
     }
 }
 
+bool is_llm_mm_weight(const ggml_tensor* w) {
+    return is_quantized_mm_weight(w) || (w && w->type == GGML_TYPE_BF16);
+}
+
 void hash_combine(uint64_t& h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
 }
@@ -284,7 +288,7 @@ bool match_swiglu_ffn(const ggml_tensor* ffn_out,
     if (b_gate != nullptr || b_up != nullptr) return false;
     if (unwrap_single_view(x_gate) != unwrap_single_view(expected_inp)) return false;
     if (unwrap_single_view(x_up) != unwrap_single_view(expected_inp)) return false;
-    if (!is_quantized_mm_weight(w_gate) || !is_quantized_mm_weight(w_up) || !is_quantized_mm_weight(w_down)) {
+    if (!is_llm_mm_weight(w_gate) || !is_llm_mm_weight(w_up) || !is_llm_mm_weight(w_down)) {
         return false;
     }
     if (w_gate->ne[1] != w_up->ne[1] || w_down->ne[0] != w_gate->ne[1]) return false;
@@ -1058,7 +1062,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     // 2. O-proj: MUL_MAT(wo, pre_o) (+ optional wo_b)
     const ggml_tensor *wo = nullptr, *wo_b = nullptr, *pre_o = nullptr;
     if (!match_linear(cur, wo, wo_b, pre_o)) return false;
-    if (!is_quantized_mm_weight(wo)) return false;
+    if (!is_llm_mm_weight(wo)) return false;
     layer.wo = wo;
     layer.wo_b = wo_b;
 
@@ -1137,7 +1141,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor *wq = nullptr, *wq_b = nullptr, *x_q = nullptr;
     if (!match_linear(q_proj_node, wq, wq_b, x_q)) return false;
-    if (!is_quantized_mm_weight(wq)) return false;
+    if (!is_llm_mm_weight(wq)) return false;
     if (unwrap_single_view(x_q) != unwrap_single_view(norm_inp)) return false;
 
     // 6. Trace K_cache & V_cache via cache_set_rows map
@@ -1192,7 +1196,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const ggml_tensor *wv = nullptr, *wv_b = nullptr, *x_v = nullptr;
     if (!match_linear(k_proj_node, wk, wk_b, x_k)) return false;
     if (!match_linear(v_proj_node, wv, wv_b, x_v)) return false;
-    if (!is_quantized_mm_weight(wk) || !is_quantized_mm_weight(wv)) return false;
+    if (!is_llm_mm_weight(wk) || !is_llm_mm_weight(wv)) return false;
     if (unwrap_single_view(x_k) != unwrap_single_view(norm_inp)) return false;
     if (unwrap_single_view(x_v) != unwrap_single_view(norm_inp)) return false;
 
@@ -1242,7 +1246,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     // 1. ssm_out projection: MUL_MAT(ssm_out, final_output)
     const ggml_tensor *wout = nullptr, *bout = nullptr, *out_in = nullptr;
     if (!match_linear(cur, wout, bout, out_in)) return false;
-    if (bout != nullptr || !is_quantized_mm_weight(wout)) return false;
+    if (bout != nullptr || !is_llm_mm_weight(wout)) return false;
     layer.gdn_wout = wout;
 
     // 2. Gated RMSNorm: MUL(MUL(RMS_NORM(gdn_out), ssm_norm), SILU/SIGMOID(z_2d))
@@ -1282,7 +1286,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     const ggml_tensor *wz = nullptr, *bz = nullptr, *xz = nullptr;
     const ggml_tensor* z_mm = strip_views(gate_z->src[0], /*strip_cont=*/true);
     if (!match_linear(z_mm, wz, bz, xz)) return false;
-    if (bz != nullptr || !is_quantized_mm_weight(wz)) return false;
+    if (bz != nullptr || !is_llm_mm_weight(wz)) return false;
     if (unwrap_single_view(xz) != unwrap_single_view(norm_inp)) return false;
     layer.gdn_wz = wz;
 
@@ -1446,7 +1450,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor *wqkv = nullptr, *bqkv = nullptr, *xqkv = nullptr;
     if (!match_linear(strip_views(conv_in->src[1], /*strip_cont=*/true), wqkv, bqkv, xqkv)) return false;
-    if (bqkv != nullptr || !is_quantized_mm_weight(wqkv)) return false;
+    if (bqkv != nullptr || !is_llm_mm_weight(wqkv)) return false;
     if (unwrap_single_view(xqkv) != unwrap_single_view(norm_inp)) return false;
     const uint32_t conv_dim = layer.gdn_head_dim * layer.gdn_num_k_heads * 2u +
                               layer.gdn_head_dim * layer.gdn_num_v_heads;
@@ -1902,11 +1906,14 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
 
     // Attempt 2: no matched sampling tail — find the last lm_head / output_norm / layer node!
     if (!cur) {
-        // First look backwards for a quantized lm_head linear (handles unrecognized sampler tails cleanly!)
+        // Scan backwards from n_nodes - 1. Stop at a valid quantized lm_head linear (ne[1] % 64 == 0)
+        // whose input is RMSNorm/HC, OR stop immediately if we hit final output_norm (RMSNorm * w)
+        // first (no lm_head — e.g. embedding LAST/CLS/MEAN or reranker RANK with small cls_out).
         for (int i = n_nodes - 1; i >= 0; --i) {
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
             const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
-            if (match_linear(cand, lw, lb, lx) && is_quantized_mm_weight(lw)) {
+            if (match_linear(cand, lw, lb, lx) && is_quantized_mm_weight(lw) &&
+                lw->ne[1] > 0 && (lw->ne[1] % 64) == 0) {
                 // Only stop at a linear whose input is RMSNorm, cropped RMSNorm, or HC head mixer (i.e. lm_head!)
                 const ggml_tensor* dummy_ids = nullptr;
                 const ggml_tensor* pre_x = unwrap_single_view(unwrap_optional_crop(unwrap_single_view(lx), dummy_ids));
@@ -1920,6 +1927,13 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                     out.last_node_idx = i;
                     break;
                 }
+            }
+            const ggml_tensor *rx = nullptr, *rw = nullptr;
+            float reps = 0.0f;
+            if (match_rmsnorm_mul(cand, rx, rw, reps)) {
+                cur = cand;
+                out.last_node_idx = i;
+                break;
             }
         }
         if (!cur) {
@@ -2513,15 +2527,18 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
     out.output_tensor = cur;
 
     // 1. Optional 2x2 Spatial Merger at tail: mm1(GELU(mm0(reshape(post_ln(last_layer)))))
+    auto is_vit_w_type = [](ggml_type tp) -> bool {
+        return tp == GGML_TYPE_BF16 || tp == GGML_TYPE_F16;
+    };
     {
         const ggml_tensor *w1 = nullptr, *b1 = nullptr, *x1 = nullptr;
-        if (match_linear(cur, w1, b1, x1) && w1->type == GGML_TYPE_BF16) {
+        if (match_linear(cur, w1, b1, x1) && is_vit_w_type(w1->type)) {
             const ggml_tensor* act = unwrap_single_view(x1);
             bool is_gelu_tanh = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU);
             bool is_gelu_erf = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU_ERF);
             if (is_gelu_tanh || is_gelu_erf) {
                 const ggml_tensor *w0 = nullptr, *b0 = nullptr, *x0 = nullptr;
-                if (match_linear(unwrap_single_view(act->src[0]), w0, b0, x0) && w0->type == GGML_TYPE_BF16) {
+                if (match_linear(unwrap_single_view(act->src[0]), w0, b0, x0) && is_vit_w_type(w0->type)) {
                     const ggml_tensor* pre_merge = unwrap_single_view(x0);
                     // Check 2x2 spatial merge: pre_merge has ne[0] * 4 == x0->ne[0]
                     if (pre_merge && x0->ne[0] == pre_merge->ne[0] * 4) {
@@ -2563,13 +2580,13 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
         const ggml_tensor* ffn_inp = nullptr;
         auto try_vit_ffn = [&](const ggml_tensor* cand_ffn, const ggml_tensor* cand_res) -> bool {
             const ggml_tensor *w2 = nullptr, *b2 = nullptr, *x2 = nullptr;
-            if (!match_linear(cand_ffn, w2, b2, x2) || w2->type != GGML_TYPE_BF16) return false;
+            if (!match_linear(cand_ffn, w2, b2, x2) || !is_vit_w_type(w2->type)) return false;
             const ggml_tensor* act = unwrap_single_view(x2);
             bool g_tanh = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU);
             bool g_erf = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU_ERF);
             if (!g_tanh && !g_erf) return false;
             const ggml_tensor *w1 = nullptr, *b1 = nullptr, *x1 = nullptr;
-            if (!match_linear(unwrap_single_view(act->src[0]), w1, b1, x1) || w1->type != GGML_TYPE_BF16) {
+            if (!match_linear(unwrap_single_view(act->src[0]), w1, b1, x1) || !is_vit_w_type(w1->type)) {
                 return false;
             }
             const ggml_tensor *lx = nullptr, *lw = nullptr, *lb = nullptr;
@@ -2600,7 +2617,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
         const ggml_tensor* prev_inpL = nullptr;
         auto try_vit_attn = [&](const ggml_tensor* cand_attn, const ggml_tensor* cand_inpL) -> bool {
             const ggml_tensor *wo = nullptr, *bo = nullptr, *xo = nullptr;
-            if (!match_linear(cand_attn, wo, bo, xo) || wo->type != GGML_TYPE_BF16) return false;
+            if (!match_linear(cand_attn, wo, bo, xo) || !is_vit_w_type(wo->type)) return false;
 
             // Trace attention: either FLASH_ATTN_EXT or MUL_MAT(v, SOFT_MAX(MUL_MAT(k, q)))
             const ggml_tensor* attn_node = strip_views(xo, /*strip_cont=*/true);
@@ -2647,7 +2664,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
             }
 
             const ggml_tensor *wqkv = nullptr, *bqkv = nullptr, *xqkv = nullptr;
-            if (!match_linear(qkv_node, wqkv, bqkv, xqkv) || wqkv->type != GGML_TYPE_BF16) return false;
+            if (!match_linear(qkv_node, wqkv, bqkv, xqkv) || !is_vit_w_type(wqkv->type)) return false;
 
             const ggml_tensor *l1x = nullptr, *l1w = nullptr, *l1b = nullptr;
             float l1eps = 1e-6f;

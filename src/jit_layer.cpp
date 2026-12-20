@@ -138,10 +138,36 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
         emit_rmsnorm_4core(cmd, rn);
     }
 
+    auto emit_bf16_linear = [&](uint32_t K, uint32_t N,
+                                uint64_t in_off, uint64_t out_off,
+                                uint8_t w_tag, uint64_t w_off,
+                                uint32_t slot_id, bool end_barrier) {
+        Bf16MatMulConfig bm;
+        bm.M = cfg.M;
+        bm.K = K;
+        bm.N = N;
+        bm.tag_input = kTagActNeuron;
+        bm.offset_input = in_off;
+        bm.tag_output = kTagActNeuron;
+        bm.offset_output = out_off;
+        bm.tag_weight = w_tag;
+        bm.offset_weight = w_off;
+        bm.patch_slot_id = slot_id;
+        bm.emit_barriers = false;
+        emit_bf16_matmul_4core(cmd, bm);
+        if (end_barrier) {
+            cmd.emit_all_cores_barrier(next_msg());
+        }
+    };
+
     auto emit_linear = [&](uint32_t K, uint32_t N, uint32_t bits, uint16_t sym_zp,
                            uint64_t in_off, uint64_t out_off,
                            uint64_t w_off, uint64_t q_off,
                            uint32_t slot_id, bool end_barrier) {
+        if (bits == 16u) {
+            emit_bf16_linear(K, N, in_off, out_off, kTagLayerWeights, w_off, slot_id, end_barrier);
+            return;
+        }
         Dq2MatMulConfig mm;
         mm.M = cfg.M;
         mm.K = K;
@@ -167,32 +193,14 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
         }
     };
 
-    auto emit_bf16_linear = [&](uint32_t K, uint32_t N,
-                                uint64_t in_off, uint64_t out_off,
-                                uint8_t w_tag, uint64_t w_off,
-                                uint32_t slot_id, bool end_barrier) {
-        Bf16MatMulConfig bm;
-        bm.M = cfg.M;
-        bm.K = K;
-        bm.N = N;
-        bm.tag_input = kTagActNeuron;
-        bm.offset_input = in_off;
-        bm.tag_output = kTagActNeuron;
-        bm.offset_output = out_off;
-        bm.tag_weight = w_tag;
-        bm.offset_weight = w_off;
-        bm.patch_slot_id = slot_id;
-        bm.emit_barriers = false;
-        emit_bf16_matmul_4core(cmd, bm);
-        if (end_barrier) {
-            cmd.emit_all_cores_barrier(next_msg());
-        }
-    };
-
     if (cfg.is_gdn) {
         // 2. GDN input projections (all read `norm` -> shared-input fused multi-projection!)
         const bool all_quant_gdn = !cfg.gdn_alpha_is_bf16 && !cfg.gdn_beta_is_bf16;
-        if (cfg.use_multi_proj) {
+        const bool gdn_can_multi = cfg.use_multi_proj &&
+                                   cfg.quant.qkv_bits != 16u && cfg.quant.z_bits != 16u &&
+                                   (cfg.gdn_alpha_is_bf16 || cfg.quant.alpha_bits != 16u) &&
+                                   (cfg.gdn_beta_is_bf16 || cfg.quant.beta_bits != 16u);
+        if (gdn_can_multi) {
             Dq2MultiMatMulConfig multi;
             multi.M = cfg.M;
             multi.K = cfg.hidden_size;
@@ -343,7 +351,9 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
     } else {
         // 2. Q (or interleaved [Q, Gate]), K, V projections (shared-input fused multi-projection + fused bias!)
         bool qkv_bias_fused = false;
-        if (cfg.use_multi_proj) {
+        const bool qkv_can_multi = cfg.use_multi_proj &&
+                                   cfg.quant.q_bits != 16u && cfg.quant.k_bits != 16u && cfg.quant.v_bits != 16u;
+        if (qkv_can_multi) {
             Dq2MultiMatMulConfig multi;
             multi.M = cfg.M;
             multi.K = cfg.hidden_size;
@@ -621,6 +631,25 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                            uint64_t in_off, uint64_t out_off,
                            uint64_t w_off, uint64_t q_off,
                            uint32_t slot_id, bool end_barrier) {
+        if (bits == 16u) {
+            Bf16MatMulConfig bm;
+            bm.M = cfg.M;
+            bm.K = K;
+            bm.N = N;
+            bm.tag_input = kTagActNeuron;
+            bm.offset_input = in_off;
+            bm.tag_output = kTagActNeuron;
+            bm.offset_output = out_off;
+            bm.tag_weight = kTagLayerWeights;
+            bm.offset_weight = w_off;
+            bm.patch_slot_id = slot_id;
+            bm.emit_barriers = false;
+            emit_bf16_matmul_4core(cmd, bm);
+            if (end_barrier) {
+                cmd.emit_all_cores_barrier(next_msg());
+            }
+            return;
+        }
         Dq2MatMulConfig mm;
         mm.M = cfg.M;
         mm.K = K;
@@ -647,7 +676,8 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
     };
 
     // 7 + 8. Gate & Up projections + SwiGLU (fused in-LMEM when enabled!)
-    if (cfg.use_fused_swiglu && (cfg.ffn_size % 64u) == 0) {
+    if (cfg.use_fused_swiglu && (cfg.ffn_size % 64u) == 0 &&
+        cfg.quant.gate_bits != 16u && cfg.quant.up_bits != 16u) {
         Dq2FusedSwiGluConfig fsg;
         fsg.M = cfg.M;
         fsg.K = cfg.hidden_size;
