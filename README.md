@@ -1,12 +1,13 @@
 # cv84x6-gguf-jit
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零侵入外置动态后端插件（`libggml-cv84x6.so`）** 实验仓库：**不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、不修改上游 `llama.cpp` 源码**，在板端直接读取原生 `.gguf` 与多模态 `mmproj-BF16.gguf`，现场生成 4 核 TIU/GDMA 硬件指令流并通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零侵入外置动态后端插件（`libggml-cv84x6.so`）** 实验仓库：**不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、不修改上游 `llama.cpp` 源码**，在板端直接读取原生 `.gguf` 与多模态 `mmproj-BF16.gguf`，现场生成 `1/2/4` 核 TIU/GDMA 硬件指令流并通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 本仓库为独立探索项目，与 `zzttzzmyswy/cv84x6-llm-server` 及 `zzttzzmyswy/tpu-mlir` 完全隔离。
 
 ## 核心技术路线（Route D1 + 树外 `llama.cpp` 动态插件）
 
-- **零改动对接上游 `ggml-org/llama.cpp v1.2.0`**：通过上游原生 `GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so` 机制动态加载 GGML Backend API v3 插件，原生 `llama-cli` / `llama-bench` / `llama-batched-bench` / `llama-perplexity` / `llama-mtmd-cli` / `llama-server -np 8 -cb` **0 行源码改动**直跑 4 核 CV84X6 NPU。
+- **零改动对接上游 `ggml-org/llama.cpp v1.2.0`**：通过上游原生 `GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so` 机制动态加载 GGML Backend API v3 插件，原生 `llama-cli` / `llama-bench` / `llama-batched-bench` / `llama-perplexity` / `llama-mtmd-cli` / `llama-server -np 8 -cb` **0 行源码改动**直跑 CV84X6 NPU。
+- **`1/2/4-Core` 运行时核宽与 `CV84X6_CORE_LIST` 物理绑核共存（PR #21）**：同一份 `.gguf` 无需离线编译多套 BModel，启动时通过 `CV84X6_CORE_LIST`（如 `3`、`0,1`、`2,3`、`0,1,2,3`，未设默认 4 核；非法值 `rc=1` 强报错绝不静默降级 CPU）现场 JIT 切换 `1/2/4` 核并经 `bm_set_core_affinity(start, count)` + `bm_thread_sync_from_core(start)` 物理绑核；1 核零全局 `MsgSync`，2 核按 `core_start` 分配专属高段 `MsgSync` 槽位（`[0,1]->[192..215]`、`[1,2]->[168..187]`、`[2,3]->[136..155]`），彻底规避 SophonSDK 2.4 固件 `set_tpu_groupset_info` `[2,3]` `base_msg_id=0` 冲突，实现与 `tpu-mlir` BModel 同板满载零死锁、零算力干扰共存。
 - **全链路零拷贝 Host Buffer + Cached `mmap` ION + 全栈 NEON BF16 采样（PR #15 / #18）**：启用 `supports_buft(host)` 零拷贝输入（`set_compute_total` `23–27 MB → 0 B`）、4 线程融合直出 BF16 `GET_ROWS`、Cached ARM64 `mmap` ION（带 `copy_from`/`zero_range` DMA 缓存一致性守卫）、预计算 `RopeFreqTable` + 4B 增量因果 Mask、全栈任意顺序单行 NEON BF16 随机/贪心采样（`TopK/TopP/MinP/Temp/Dist`）+ 多行并行 `B=1..8` 贪心 `argmax`、以及 1-Template PatchTable ViT，使零改动 `llama.cpp` 在单流与高并发下全面超越独立引擎与 `tpu-mlir v0.6.76`。
 - **高权重复用跨架构连续合批（Continuous Batching，`B = 1..8`，PR #13 / #18）**：
   - 16 个严格互斥的每流 KV 读写硬件 Tag（读 `{5,6,7,8,11,13,17,18}`、写 `{22..29}`）+ 保 Tag `PatchTable`（`kKeepExistingTag`）；
@@ -19,7 +20,28 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 ## EVB（64GB CV84X6）真机实测结果
 
-### 1. 零改动 `llama.cpp v1.2.0` 4 核 Sparse MoE 真机实测（Stage 3C / PR #17 四线合流 `98c4464`）
+### 1. `1/2/4-Core` 动态物理绑核与 `tpu-mlir` BModel 同板满载共存压测（PR #21）
+
+同一份 GGUF 零转换直切 `4/2/1` 核在 64GB EVB（`10.42.0.63`）实测全过程 **`fallback=0`**，默认 4 核相对 `main@33953e7` 零回归，`2-core` 仅用一半算力即可达到 4 核 Decode 吞吐的 **`79.7%`（`Qwen3.5-4B`）/ `92.1%`（`OLMoE`）**，且 1,024 MiB NaN 投毒逐位一致：
+
+| 模型（同一份 GGUF） | 核心配置 | `pp512` (t/s) | `tg128` (t/s) | CB `B=4 / B=8` (t/s) | `ppl_corpus.txt` PPL (`-c 512 -b 512`) | ViT (`384²`) |
+|---|---|---:|---:|---:|---:|---:|
+| **`Qwen3.5-4B-Q4_K_M`** | 4-core (unset) / **2-core (`2,3`)** / **1-core (`3`)** | `2,043.4` / **`1,255.0`** / **`672.2`** | `34.80` / **`27.74`** / **`15.61`** | `116.3/203.3` / **`94.9/160.0`** / **`54.8/94.6`** | `13.1260` / **`13.1488`** / **`13.1371`** | `136` / **`161`** / **`235 ms`** |
+| **`Llama-3.2-3B-Q4_K_M`** | 4-core / **2-core (`2,3`)** / **1-core (`3`)** | `2,776.8` / **`1,704.7`** / **`929.1`** | `47.75` / **`38.49`** / **`22.17`** | — | `25.9666` / **`25.9666`** / **`25.9584`** | — |
+| **`OLMoE-1B-7B-Q4_K_M`** | 4-core / **2-core (`2,3`)** / **1-core (`3`)** | `2,022.4` / **`1,516.1`** / **`1,000.5`** | `67.83` / **`62.45`** / **`44.18`** | — | `10.6270` / **`10.6270`** / **`10.6270`** | — |
+
+**双进程 65 秒持续满载共存压测（EVB `10.42.0.63`，全量 FNV-1a 64-bit 输出校验 + 贪心逐 token 校验 + `mbox_info` 硬件计数）**：
+
+| 共存场景 | 进程 1（`tpu-mlir` BModel / JIT） | 进程 2（`llama.cpp` `Qwen3.5-4B`） | 进程 1 吞吐 | 进程 1 延迟 P50 / P99 / **Max** (ms) | 进程 2 `pp512` / `tg128` (t/s) | 精度防串扰与硬件计数 |
+|---|---|---|---:|---|---|---|
+| **Solo CV** | `ppyoloe_m_int8_1core_b4` `[0]` | — | `130.93 img/s` (`100%`) | `26.69 / 26.97 / 27.14` | — | 25/25 0 mismatch, `fails=0` |
+| **场景 C（对照：4 核分时）** | `ppyoloe` `[0]` (1,434 iters) | `UNSET` (4-core) | `88.14 img/s` (`67.3%`) | `41.79 / 55.39 /` **`255.99`** | `1,787–1,791` / **`19.18–19.26`** | CV 72/72, LLM 2/2 exact, `fails=0` |
+| **场景 A1（物理绑核隔离）** | `ppyoloe` `[0]` (1,893 iters) | **`CV84X6_CORE_LIST=2,3`** | **`116.35 img/s`** (`88.9%`, **`+32.0%`**) | `28.26 /` **`35.80`** (`-35.4%`) / **`38.64`** (**`6.6×` 收敛**) | `1,203–1,215` / **`24.89–24.92`** (**`+29.4%`**) | CV 95/95, LLM 3/3 exact, `fails=0` |
+| **场景 A2（物理绑核隔离）** | `ppyoloe` `[0]` (1,938 iters) | **`CV84X6_CORE_LIST=3`** | **`119.13 img/s`** (`91.0%`, **`+35.2%`**) | `31.08 /` **`32.20`** / **`32.68`** | `661.2–661.5` / `14.87–15.10` | CV 97/97, LLM 2/2 exact, `fails=0` |
+| **场景 B（双 2 核 `MsgSync`）** | `qwen3.5-9b-2core` `[0,1]` (1,966 iters) | **`CV84X6_CORE_LIST=2,3`** | **`30.23 iter/s`** (`75.0%` of `40.28`) | `27.16 / 37.85 / 45.17` | `704.8–1,240.7` / `17.20–20.64` | BModel **984/984** 0 mismatch, LLM 3/3 exact, `fails=0` |
+| **双 2 核 GGUF-JIT 并行** | `Qwen3.5-4B` `CV84X6_CORE_LIST=0,1` | `Qwen3.5-4B` `CV84X6_CORE_LIST=2,3` | 聚合 `pp512` **`2,261.6`** / `tg128` **`34.22`** | — | `[0,1]` `1,131.0/17.12`；`[2,3]` `1,130.6/17.10` | 对称偏差 `<0.05%`, `fails=0` |
+
+### 2. 零改动 `llama.cpp v1.2.0` 4 核 Sparse MoE 真机实测（Stage 3C / PR #17 四线合流 `98c4464`）
 
 同一套零改动 `llama.cpp v1.2.0` + `libggml-cv84x6.so` 在 64GB CV84X6（`10155`）免离线编译开箱直跑两款不同架构族 MoE（`fallback=0`）：
 
@@ -30,7 +52,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 - **Roofline 说明**：`Qwen3.6-35B-A3B-UD-Q4_K_M` 因 Unsloth 保留全部 GDN/FA/SharedExp 为 `Q8_0` 且 `down_exps`/`lm_head` 为 `Q5_K`/`Q6_K`，单 token 活跃读权 ~`2.74 GB`（比统一 W4 静态图 ~`1.75 GB` 多 56%），实测有效 DDR 活跃带宽达 **`~63 GB/s`**（全专家扫描物理上限 `<3.5 tok/s`）；免去数小时离线编译、**27.7 秒开箱直启**，且 `llama-cli` / `llama-server /v1/chat/completions` 均正常 `finish_reason="stop"` 收口。
 
-### 2. 零改动 `llama.cpp v1.2.0` 多会话连续合批——全档位反超 `tpu-mlir v0.6.76`（Stage 3A+ / PR #18 + PR #15 合流）
+### 3. 零改动 `llama.cpp v1.2.0` 多会话连续合批——全档位反超 `tpu-mlir v0.6.76`（Stage 3A+ / PR #18 + PR #15 合流）
 
 64GB CV84X6 真机实测原生 `llama-batched-bench`（`pp=128, tg=64, -c 4096 -b 512 -ub 512 -fa on -ngl 99`），全过程 **`fallback=0`**、每次批解码稳定 **`1.00 次 MULTI_FULLNET`**：
 
@@ -44,7 +66,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 - **零串扰、逐位等价与 1,024 MiB NaN 投毒门禁**：`Qwen3.5-4B`（`--cache-ram` ON 默认与 `--backend-sampling`）与 `Llama-3.2-3B`（+ `1,024 MiB` 投毒）均 **8/8 `EXACT_MATCH`**；错峰混合 4+4 **4/4 `EXACT_MATCH`**；256 位 logprob **`top1=256/256, max_abs_err=0.000000, nan=0`**；默认 `llama-perplexity`（`n_seq=4`）+ `1,024 MiB` 投毒零退化（`fallback=0`）。
 
-### 3. 零改动 `llama.cpp v1.2.0` 单流、多模态与跨架构 4 模型实测（Stage 3B + 3A+ 合流）
+### 4. 零改动 `llama.cpp v1.2.0` 单流、多模态与跨架构 4 模型实测（Stage 3B + 3A+ 合流）
 
 同一套**零改动上游 `llama.cpp v1.2.0`**（commit `7b923e60`）+ `libggml-cv84x6.so` 直接加载 4 款不同架构族社区 GGUF（**零模型特化代码、`fallback=0`、全部 `1.00 MULTI_FULLNET/decode tok`**）：
 
@@ -69,7 +91,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 | `CV84X6_NO_STOCH_SAMPLING=1` | 随机 `-bs`: `39.6 → 46.1 t/s` (`+16.4%`) | `Qwen3-0.6B`: `82.2 → 129.4 t/s` (`+57.4%`) | 全栈 NEON BF16 随机采样（零 FP32 词表转换） |
 | `CV84X6_NO_VIT_TEMPLATE=1` | — | `Qwen3.5-4B` ViT `384²` Cold: `471 → 134 ms` (**`3.51×`**) | ViT 1-Template PatchTable 消除冷启 JIT 耗时 |
 
-### 4. 独立引擎 `cv84x6_gguf_run`：`Qwen3.5-4B` 纯文本、多模态 ViT 与双源评测（Stage 1 / Phase 4）
+### 5. 独立引擎 `cv84x6_gguf_run`：`Qwen3.5-4B` 纯文本、多模态 ViT 与双源评测（Stage 1 / Phase 4）
 
 - **纯文本性能（`cap=4096`，EVB 同板对比 `v0.6.76 fused4`）**：冷加载 **`2.466 s`**（`-31.5%`）、Static/Peak ION **`3,200 / 3,467 MiB`**（`-38.0%`）、Prefill `64..2048` 达 **`1,352 / 2,015 / 2,085 / 2,056 / 1,994 tok/s`**、Decode 获通用 NPU 内核反哺升至 **`34.22 tok/s`**。
 - **多模态 ViT（`mmproj-BF16.gguf`，动态无分桶 5 档分辨率 × 10 组图）**：纯 NPU 耗时 `23.1–428.7 ms`（`224²–1024×768`），中位单 token 余弦 **`0.99971–0.99986`**（0 NaN/Inf），5 项端到端图文问答与 Colab L4 官方 BF16 GT 100% 一致。
@@ -79,9 +101,9 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
-| **ISA 编码器** | `include/cv84x6/{types,bitpack,isa}.hpp`, `src/isa.cpp` | CV84X6 全 10 类硬件描述符编码、`bd_id/gdma_id` 互锁、4 核 `MsgSync`、保 Tag 45-bit `PatchTable` 与 `append_template` |
+| **ISA 编码器** | `include/cv84x6/{types,bitpack,isa}.hpp`, `src/isa.cpp` | CV84X6 全 10 类硬件描述符编码、`CoreTopology`/`CV84X6_CORE_LIST` 解析、`bd_id/gdma_id` 互锁、`1/2/4` 核高段分区 `MsgSync`、保 Tag 45-bit `PatchTable` 与 `append_template` |
 | **GGUF 加载与重排** | `include/cv84x6/gguf.hpp`, `src/gguf.cpp` | `mmap` GGUF v2/v3 解析、8 核无损分面重排与通用 `dequantize_raw_to_bf16` |
-| **裸 `bmlib` 运行时** | `include/cv84x6/runtime.hpp`, `src/runtime.cpp` | 64 位 `_u64` `IonBuffer` RAII（Cached `mmap` + `flush/invalidate` + `copy_from/zero_range` DMA 一致性）、`sg_api_multi_fullnet` 4 核协议帧打包 |
+| **裸 `bmlib` 运行时** | `include/cv84x6/runtime.hpp`, `src/runtime.cpp` | 64 位 `_u64` `IonBuffer` RAII（Cached `mmap` + DMA 一致性）、`bm_set_core_affinity` 物理绑核、`bm_thread_sync_from_core` 与 `1/2/4` 核 `sg_api_multi_fullnet` 协议帧打包 |
 | **通用算子与层 JIT** | `include/cv84x6/jit_{matmul,ops,layer}.hpp`, `src/jit_{matmul,ops,layer}.cpp` | 小批量 `M<=16` 转置 `sMM2`、`MultiProj`（融合 QKV Bias）、64-Lane `FusedSwiGLU`、全批量 16-Lane RMSNorm、层间融合、多流全重叠 FP32 `sMM2` FA、3-Slot 环缓 + BF16 持久态 GDN |
 | **4 核稀疏 MoE 算子族** | `include/cv84x6/jit_moe.hpp`, `src/jit_moe.cpp` | 4 核 Router + Softmax/Sigmoid 门控、Decode 动态 Tag 稀疏 Top-K `MUL_MAT_ID` + SharedExp 融合、Prefill 4 核 Gather/分桶模板缓存/FP32 Weighted Scatter-Reduce |
 | **`llama.cpp` 外置后端** | `include/cv84x6/{ggml_backend,ggml_graph_plan}.hpp`, `src/{ggml_backend_cv84x6,ggml_graph_plan}.cpp` | GGML Backend API v3 动态插件 `libggml-cv84x6.so`、零拷贝 Host Buffer、融合 BF16 `GET_ROWS`、全栈单行随机 + 多行贪心 NEON 采样、1-Template ViT、`--cache-ram` 布局同步、3D 专家零重定量化重排与纯拓扑 DAG 图融合 |
@@ -97,6 +119,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 - [x] **Stage 3B（普适性能全面超越独立引擎）**：零拷贝 Host Buffer、融合 BF16 `GET_ROWS`、Cached `mmap` ION、全栈 NEON BF16 随机/贪心采样、1-Template ViT 与层间融合/16-Lane RMSNorm（PR #15）。
 - [x] **Stage 3A+（并发合批权重复用深度优化，全面反超 `tpu-mlir v0.6.76`）**：`M<=16` 转置 `sMM2` 满载 64 Lanes、GDN 3-Slot 环缓 + BF16 持久态、多流 FA FP32 全重叠与多行并行 `--backend-sampling`，`Qwen3.5-4B` `B=8` 达 **`204.65 tok/s`**（HTTP `-bs` `199.42 tok/s`）、单流 `tg128 35.28 tok/s`、`Llama-3.2-3B` `309.36 tok/s`、`Qwen2.5-3B` `320.28 tok/s`（PR #18）。
 - [x] **Stage 3C（4 核 Sparse MoE 全栈支持）**：纯拓扑 `GGML_OP_MUL_MAT_ID` 稀疏路由、3D 专家零重定量化重排与 4 核分桶模板缓存，`Qwen3.6-35B-A3B` 免编译 `27.7 s` 开箱直跑 **`22.91 tok/s`**（PPL `8.0156`）、`OLMoE-1B-7B` **`69.80 tok/s` / `pp1024 2,209 tok/s`**（PR #17）。
+- [x] **1/2/4-Core 物理绑核与 CV/BModel 零算力干扰共存**：`CV84X6_CORE_LIST` + `bm_set_core_affinity` + 高段 `MsgSync` 硬件分区，同一份 GGUF 现场直切 `1/2/4` 核；与 1-core CV BModel 满载混跑 CV Max 尾延迟收敛 `6.6×`（`255.99 → 38.64 ms`）且双双提速，与 2-core BModel 双 2 核并发 65s 0 死锁、984/984 零误差（PR #21）。
 
 ## 构建与运行
 
@@ -138,4 +161,8 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
 # 多模态图文问答与全栈 NEON BF16 贪心/随机后端采样
 ./build-llama/bin/llama-mtmd-cli -m Qwen3.5-4B-Q4_K_M.gguf --mmproj mmproj-BF16.gguf -ngl 99 --image test.png -p "描述图中内容"
 ./build-llama/bin/llama-cli -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 --backend-sampling --temp 0.8 --top-k 40 --top-p 0.95 --min-p 0.05 -p "你好"
+
+# CV/BModel + llama.cpp 物理绑核共存（同一份 GGUF 免重编，通过 CV84X6_CORE_LIST 现场切 1/2/4 核）
+CV84X6_CORE_LIST=2,3 ./build-llama/bin/llama-server -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa on -c 8192 -np 4 -cb --backend-sampling --port 18080
+CV84X6_CORE_LIST=3   ./build-llama/bin/llama-cli    -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa on -p "你好"
 ```
