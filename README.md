@@ -17,6 +17,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 - **纯拓扑 DAG 图级 CMD 融合 + `O(1)` 缓存（零模型名硬编码）**：`src/ggml_graph_plan.cpp` 纯按 GGML 算子拓扑、数据流边与 `op_params` 识别通用 Transformer、混合 GDN、Sparse MoE 与 24-block ViT 子图；结合 32 槽加固探针 `cgraph` 结构指纹缓存、16 槽 Plan LRU 与 Lazy `lm_head`，稳定 **`fallback=0`**。
 - **零改动原生 MTP 投机解码（`--spec-type draft-mtp`）+ GDN `rs_replay` 片上无损回滚（PR #25）**：通过 `ggml_backend_event` + 设备常驻 `h_nextn_dev`、纯 DAG `match_mtp_graph`（兼容 `-md` 外挂与内嵌 MTP、融合 `GET_ROWS`、可选 `d2t` 词表裁剪与 `top_k` 尾）实现单次 launch 4 核 NPU `graph_mtp`（`12.1 ms / step`）与 `K+1` 批量 Verify（`fallback=0`）；全部 48 层 GDN 状态在 LMEM 内完成读先于写 `rs_replay` 回滚（仅 `~1.40–1.58 ms / replay token`），实现 `draft-max = 1..4` **100.0% 逐 token 无损等价（`3,072/3,072`）**与最高 **`2.13×`** 净加速；同步支持 `Q3_K`/`IQ3_S`/`IQ4_NL`/`IQ4_XS` 零二次量化重排及 ViT `head_dim=72`（`D % 8 == 0`）split-half EU 对齐 2D NEOX RoPE。
 - **零改动 `Qwen4` 通用原语族：Hyper-Connections + QSA 压缩索引 + PLE Engram（Stage 5 / PR #27）**：纯 GGML 拓扑匹配（0 模型名硬编码，兼容 `1/2/4-core`）：① Hyper-Connections（`HcInit`/`HcMix` 支持 `Q5_K`/`Q6_K` 分平面切片 + `HcCombine` 跨层融合 `grouped_rmsnorm`）；② QSA Compressed Indexer（增量 `O(1)` `kpool_packed_ion` + 缓存 `qsa_post_cmds` + `<=4096` 单次发射折叠）；③ PLE Engram（`10.73 GiB` `IQ4_NL` `per_layer_token_embd` 常驻 Host/mmap 零分配稀疏查表，**0 B NPU ION**，1/2/4-core NPU 执行 Grouped RMSNorm + Signed-Sqrt-Sigmoid 门控 + 扩张因果 Conv1d + SiLU），支持官方 `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M`（`32.76 GiB`）零编译开箱直跑，`fallback=0`。
+- **4 核 NPU Embedding / Reranking 池化与原生 BF16 LLM / F16 ViT（PR #32）**：支持无 `lm_head` 的 `LAST`/`CLS`/`MEAN`/`RANK` 池化模型（`output_norm` 截止直出 F32 供尾节点池化/重排，0 图回退）、原生 `GGML_TYPE_BF16` 线性权重零额外 ION 绑定及 `GGML_TYPE_F16` ViT 权重按需转 BF16 缓存，开箱跑通 `Qwen3-Embedding-0.6B`（`cos_mean=0.999586`）、`Qwen3-Reranker-0.6B`（BF16 `Pearson=0.999990 / Spearman=1.0`）与 `WeMM-Embedding-Omni-0.9B`（文本 `cos_mean=0.999854` + 4 核 `FUSED ViT`）。
 - **零二次量化直通 + 通用 4 核 NPU 内核**：自定义 `CV84X6` ION 权重 buffer 8 核并行无损重排，原生直通 `Q3_K`/`IQ3_S`/`IQ4_NL`/`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`/`Q4_1`/`BF16`/`F32`；全批量（`M=1..512+`）统一 16-Lane RMSNorm、层间 `ResidualAdd2 + InputRMSNorm` 融合、64 位 `_u64` ION API。
 - **依赖极简**：`cv84x6_gguf_run` 仅链 `libbmlib.so.0`；`libggml-cv84x6.so` 仅链 `libggml-base.so.1` + `libbmlib.so.0` + 系统标准库（0 `libbmrt.so`，0 `tpu-mlir`，0 `libgomp.so`）。
 
@@ -33,7 +34,8 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 | **`Qwen3.6-35B-A3B UD-Q4_K_M`** | `24.00 t/s` (`41.67 ms`) | `24.41` (`+1.7%`) | `33.31` (`+38.8%`) | **`34.07 t/s`** (`29.35 ms`, **`+42.0%`**) | **`26.87 ms`** (`37.2 t/s`) | `1,043.4` / **`186.24 t/s`** | PPL **`8.0200 == 8.0200`**（零退化） |
 | **`OLMoE-1B-7B Q4_K_M`**（4/2/1-core） | `73.69 t/s` (`17/tok`) | — | — | **`113.78`** (`+54.4%`) / **`83.88`** / **`52.62 t/s`** | `1.00 launch/tok` | `2,883.5` / `685.28 t/s` | PPL **`10.6250 == 10.6250`**，8 路 CB **`8/8 EXACT_MATCH`** |
 
-- **微秒瀑布（`pure-W4-Q4_0` `M=1` 1-Launch `18.72 ms`）**：`attn+gdn 9.17 ms` | `router+topk 0.42 ms` (`10.6 µs × 40`) | `moe_gather_routed 5.72 ms` (`142.9 µs × 40`) | `shexp 0.75 ms` | `lm_head 2.43 ms` | `launch_ovh 0.23 ms × 1`；Dense `Qwen3.5-4B` 同板零回归（`pp512 2,068.2 / tg128 34.34 t/s`）。
+- **微秒瀑布（`pure-W4-Q4_0` `M=1` 1-Launch `18.72 ms`）**：`attn+gdn 9.17 ms` | `router+topk 0.42 ms` (`10.6 µs × 40`) | `moe_gather_routed 5.72 ms` (`142.9 µs × 40`) | `shexp 0.75 ms` | `lm_head 2.43 ms` | `launch_ovh 0.23 ms × 1`；同套 1-Launch `GDMA_gather` 零改动覆盖 `MiniCPM-V-4.7-35B-A3B` 达 **`tg128 40.40 t/s`（反超 `v0.6.76` `37.08` `+9.0%`、`pp512 1,084.7 t/s`、`cap70 64/70`）**；Dense `Qwen3.5-9B` 达 **`tg128 19.31 t/s` / `CB B=8 125.25 t/s` / `Top-1 32/32`（KL 低 `4.08×`）**、`Qwen3.5-4B` 同板零回归（`pp512 2,067.9 / tg128 34.46 t/s`）。
+- **Embedding & Reranking 4 核 NPU 实测（PR #32 合流 `9db26e5`，`fallback=0`）**：`Qwen3-Embedding-0.6B (Q8_0)` `32/512/2048 tok = 18.1 / 92.3 / 511.4 ms`、`b=8 36.25 items/s`（`cos_mean=0.999586`）；`Qwen3-Reranker-0.6B` `Q8_0 47.00 pairs/s` / `BF16 36.71 pairs/s`（`rank_eq=4/4, Spearman=1.0, Pearson=0.999990`）；`WeMM-Embedding-Omni-0.9B` `32/512/2048 = 26.4 / 112.5 / 482.0 ms`、`cos_mean=0.999854`（含 4 核 `FUSED ViT`）。
 
 ### 2. 零改动 `llama.cpp v1.2.0` `Qwen4-35B-A3B` 通用原语（Hyper-Connections / QSA / PLE Engram）全栈实测（Stage 5 / PR #27 合流 `97a1a87`）
 
@@ -175,6 +177,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 - [x] **`Qwen3.8-27B` 全栈验证与零改动原生 MTP 投机解码（`--spec-type draft-mtp`）**：新增 `Q3_K`/`IQ3_S`/`IQ4_NL`/`IQ4_XS` 零二次量化直通、48 层 GDN `rs_replay` 原生片上回滚（`~1.4–1.6 ms/tok`）、4 核 NPU `graph_mtp`（`12.1 ms/step`）及 ViT `head_dim=72`；`draft-max=1..4` 实现 **`3,072/3,072` 100% 逐 token 无损等价**，净 Decode 提速至 **`8.15–12.50 t/s`（`1.41×–2.13×`）**，CB `B=8` 达 **`40.19 t/s`（`6.91×`）**（PR #25）。
 - [x] **Stage 5（`Qwen4-35B-A3B` 通用原语：Hyper-Connections + QSA Compressed Indexer + PLE Engram）**：零改动直跑官方 `UD-Q4_K_M` 双分片（`32.76 GiB`），`10.73 GiB` PLE 表 **0 B NPU ION**、总 NPU ION `24.39 / 24.47 GiB`、`pp512 803.1 t/s`（`+10.1%` 超 `v0.6.76`）、`tg128 18.96 t/s`（`local-Q4_K_M 23.93 t/s`）、PPL `6.9164`（优于官方 BF16）、1,024 MiB 投毒逐位一致与 `-np 4` 并发全通（PR #27）。
 - [x] **1-Launch 片上 Top-K + 硬件 `GDMA_gather` MoE Decode + 2B 对称 Scale 无损压缩**：将 MoE 41 次 Host-Route `MULTI_FULLNET` 同步发射压至 **1 次**（`launch_ovh 9.35 ms → 0.23 ms`），叠加 `Q4_0`/`Q8_0` 2B 对称 Scale 无损 DDR 压缩，`Qwen3.6-35B-A3B pure-W4-Q4_0` 飙升至 **`47.48 t/s`（`+63.4%`，反超 `tpu-mlir v0.6.76` `+24.9%`）**、`UD-Q4_K_S/M` 达 **`34.90 / 34.07 t/s`（`+42%–44%`）**、`OLMoE-1B-7B` 达 **`113.78 t/s`（`+54.4%`）**，PPL 与 `1,024 MiB` 投毒全线逐位一致（PR #29）。
+- [x] **全系 Embedding / Reranking 4 核 NPU 支持与 6+3 模型双方案大评测**：新增无 `lm_head` 池化截断、原生 `BF16` 线性权重直绑及 `F16` ViT 转 BF16 缓存，4 核 NPU 零回退跑通 `Qwen3-Embedding-0.6B`、`Qwen3-Reranker-0.6B` 与 `WeMM-Embedding-Omni-0.9B`，并完成 6 款 Chat/VLM + 3 类 Embedding/Rerank 对标 `v0.6.76` 与 Colab BF16/FP32 真值评测（PR #32）。
 
 ## 构建与运行
 
@@ -229,4 +232,9 @@ CV84X6_CORE_LIST=3   ./build-llama/bin/llama-cli    -m Qwen3.5-4B-Q4_K_M.gguf -n
 # Qwen4-35B-A3B 官方双分片开箱直跑（PLE 10.73 GiB 0 B NPU ION，支持 QSA 长上下文与 -np 4 并发）
 ./build-llama/bin/llama-server -m Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
   -ngl 99 -fa on -c 8192 -np 4 -cb --port 18080
+
+# Embedding / Reranking 4 核 NPU（零改动原生 /v1/embeddings 与 /v1/rerank，PR #32）
+./build-llama/bin/llama-server -m Qwen3-Embedding-0.6B-Q8_0.gguf -ngl 99 --embeddings --pooling last --port 18080
+./build-llama/bin/llama-server -m Qwen3-Reranker-0.6B-bf16.gguf -ngl 99 --embeddings --pooling rank --port 18080
+./build-llama/bin/llama-server -m language-Q8_0.gguf --mmproj mmproj.gguf -ngl 99 --embeddings --port 18080
 ```
