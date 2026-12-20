@@ -1302,16 +1302,19 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                 if (base_logits && row == 0 && base_logits->ne[1] == 1 &&
                     match_linear(base_logits, lw, lb, lx) &&
                     is_quantized_mm_weight(lw)) {
-                    // Verify no unrecognized ops appear AFTER term!
+                    // Verify EVERY non-trivial node after base_logits belongs to this single sampling tail!
+                    // (Prevents multi-slot -np N graphs with n_outputs==1 from matching only the last
+                    // inactive slot's sampler chain while skipping slot 0..N-2!)
                     auto it_t = node_idx.find(term);
                     auto it_l = node_idx.find(base_logits);
                     bool clean_tail = (it_t != node_idx.end() && it_l != node_idx.end());
                     if (clean_tail) {
-                        for (int k = it_t->second + 1; k < n_nodes; ++k) {
+                        for (int k = it_l->second + 1; k < n_nodes; ++k) {
                             const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
                             if (nk->op == GGML_OP_VIEW || nk->op == GGML_OP_RESHAPE ||
                                 nk->op == GGML_OP_PERMUTE || nk->op == GGML_OP_TRANSPOSE ||
-                                nk->op == GGML_OP_PAD || nk->op == GGML_OP_NONE) {
+                                nk->op == GGML_OP_PAD || nk->op == GGML_OP_NONE ||
+                                nk->op == GGML_OP_CONT || nk->op == GGML_OP_CPY) {
                                 continue;
                             }
                             if (tail_visited.find(nk) == tail_visited.end()) {

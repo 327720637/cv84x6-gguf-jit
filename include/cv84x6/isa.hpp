@@ -608,15 +608,57 @@ public:
         par_start_bdc_id_ = 0;
         par_start_gdma_id_ = 0;
         finalized_ = false;
-        bdc_buf_.clear();
-        gdma_buf_.clear();
+        if (ext_bdc_ != nullptr) {
+            ext_bdc_len_ = 0;
+            ext_gdma_len_ = 0;
+        } else {
+            bdc_buf_.clear();
+            gdma_buf_.clear();
+        }
         bdc_cmd_offsets_.clear();
         gdma_cmd_offsets_.clear();
         patch_slots_.clear();
     }
 
+    // Bind external pre-allocated buffers (e.g., cached mmap ION) for zero-copy assembly.
+    // Call unbind_external_buffers() before reusing this stream in heap vector mode.
+    void bind_external_buffers(uint8_t* bdc_ptr, size_t bdc_cap,
+                               uint8_t* gdma_ptr, size_t gdma_cap) {
+        ext_bdc_ = bdc_ptr;
+        ext_bdc_cap_ = bdc_cap;
+        ext_bdc_len_ = 0;
+        ext_gdma_ = gdma_ptr;
+        ext_gdma_cap_ = gdma_cap;
+        ext_gdma_len_ = 0;
+        bdc_id_ = 0;
+        gdma_id_ = 0;
+        in_parallel_ = false;
+        par_start_bdc_id_ = 0;
+        par_start_gdma_id_ = 0;
+        finalized_ = false;
+        bdc_cmd_offsets_.clear();
+        gdma_cmd_offsets_.clear();
+        patch_slots_.clear();
+    }
+
+    void unbind_external_buffers() {
+        ext_bdc_ = nullptr;
+        ext_bdc_cap_ = 0;
+        ext_bdc_len_ = 0;
+        ext_gdma_ = nullptr;
+        ext_gdma_cap_ = 0;
+        ext_gdma_len_ = 0;
+    }
+
+    bool has_external_buffers() const { return ext_bdc_ != nullptr; }
+    const uint8_t* bdc_data() const { return ext_bdc_ ? ext_bdc_ : bdc_buf_.data(); }
+    size_t bdc_size() const { return ext_bdc_ ? ext_bdc_len_ : bdc_buf_.size(); }
+    const uint8_t* gdma_data() const { return ext_gdma_ ? ext_gdma_ : gdma_buf_.data(); }
+    size_t gdma_size() const { return ext_gdma_ ? ext_gdma_len_ : gdma_buf_.size(); }
+
     // Pre-reserve byte buffers to avoid reallocations when assembling large multi-bucket streams
     void reserve_bytes(size_t bdc_cap, size_t gdma_cap) {
+        if (ext_bdc_ != nullptr) return;
         bdc_buf_.reserve(bdc_cap);
         gdma_buf_.reserve(gdma_cap);
     }
@@ -628,9 +670,7 @@ public:
 
     // Fast raw emit of a pre-encoded BDC/GDMA descriptor, auto-stamping current cmd_id_dep
     void emit_raw_bdc_dep(const uint8_t* bytes, size_t size) {
-        const size_t off = bdc_buf_.size();
-        bdc_buf_.resize(off + size);
-        uint8_t* dst = bdc_buf_.data() + off;
+        uint8_t* dst = alloc_bdc_bytes(size);
         std::memcpy(dst, bytes, size);
         uint64_t w = 0;
         std::memcpy(&w, dst, sizeof(w));
@@ -639,10 +679,24 @@ public:
         std::memcpy(dst, &w, sizeof(w));
         bdc_id_++;
     }
+    // Fast raw emit of a pre-encoded multi-command BDC block where every command shares current_gdma_dep_for_bdc()
+    void emit_raw_bdc_block_dep(const uint8_t* bytes, size_t size,
+                                const std::vector<uint32_t>& cmd_offsets) {
+        if (size == 0) return;
+        uint8_t* dst = alloc_bdc_bytes(size);
+        std::memcpy(dst, bytes, size);
+        const uint64_t dep = static_cast<uint64_t>(make_op_dep(current_gdma_dep_for_bdc()));
+        constexpr uint64_t kMask = 0x7FFFFFULL << 17;
+        for (uint32_t off : cmd_offsets) {
+            uint64_t w = 0;
+            std::memcpy(&w, dst + off, sizeof(w));
+            w = (w & ~kMask) | (dep << 17);
+            std::memcpy(dst + off, &w, sizeof(w));
+        }
+        bdc_id_ += static_cast<uint32_t>(cmd_offsets.size());
+    }
     void emit_raw_gdma_dep(const uint8_t* bytes, size_t size) {
-        const size_t off = gdma_buf_.size();
-        gdma_buf_.resize(off + size);
-        uint8_t* dst = gdma_buf_.data() + off;
+        uint8_t* dst = alloc_gdma_bytes(size);
         std::memcpy(dst, bytes, size);
         uint32_t w = 0;
         std::memcpy(&w, dst + 8u, sizeof(w));
@@ -693,20 +747,25 @@ public:
     const std::vector<PatchSlot>& patch_slots() const { return patch_slots_; }
 
 private:
+    uint8_t* alloc_bdc_bytes(size_t n);
+    uint8_t* alloc_gdma_bytes(size_t n);
+
     template <size_t N>
     void append_bdc(const std::array<uint8_t, N>& bytes) {
         if (record_cmd_offsets_) {
-            bdc_cmd_offsets_.push_back(static_cast<uint32_t>(bdc_buf_.size()));
+            bdc_cmd_offsets_.push_back(static_cast<uint32_t>(bdc_size()));
         }
-        bdc_buf_.insert(bdc_buf_.end(), bytes.begin(), bytes.end());
+        uint8_t* dst = alloc_bdc_bytes(N);
+        std::memcpy(dst, bytes.data(), N);
         bdc_id_++;
     }
     template <size_t N>
     void append_gdma(const std::array<uint8_t, N>& bytes) {
         if (record_cmd_offsets_) {
-            gdma_cmd_offsets_.push_back(static_cast<uint32_t>(gdma_buf_.size()));
+            gdma_cmd_offsets_.push_back(static_cast<uint32_t>(gdma_size()));
         }
-        gdma_buf_.insert(gdma_buf_.end(), bytes.begin(), bytes.end());
+        uint8_t* dst = alloc_gdma_bytes(N);
+        std::memcpy(dst, bytes.data(), N);
         gdma_id_++;
     }
 
@@ -725,6 +784,13 @@ private:
     uint32_t par_start_gdma_id_ = 0;
     bool finalized_ = false;
     bool record_cmd_offsets_ = false;
+
+    uint8_t* ext_bdc_ = nullptr;
+    size_t ext_bdc_cap_ = 0;
+    size_t ext_bdc_len_ = 0;
+    uint8_t* ext_gdma_ = nullptr;
+    size_t ext_gdma_cap_ = 0;
+    size_t ext_gdma_len_ = 0;
 
     std::vector<uint8_t> bdc_buf_;
     std::vector<uint8_t> gdma_buf_;

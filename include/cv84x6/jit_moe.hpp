@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace cv84x6 {
@@ -144,11 +145,19 @@ struct MoeDecodeExpertSlot {
     uint64_t offset_down_q = 0;
 };
 
+// Decode execution mode for emit_moe_ffn_decode_4core (all bit-exact FP32 accum)
+enum class MoeDecodeMode : uint8_t {
+    ZeroBubble = 0,     // Cross-expert flattened continuous ping-pong (4-core N-sharded, 16-lane FP32 accum)
+    ExpertParallel = 1, // Each core owns k/4 complete experts (SwiGLU stays in LMEM -> zero DDR intermediate)
+    Legacy = 2,         // Original per-expert loop (kept for A/B ablation)
+};
+
 // 4-Core Sparse MoE FFN for Decode (M=1):
 //   Strictly reads ONLY the `slots.size()` active experts (zero full-expert scan!).
-//   Runs all active experts' FusedSwiGLU (+ optional shared expert) barrier-free,
-//   then all DownProjs with in-LMEM FP32 weighted accumulation + optional gated
-//   shared expert + optional ResidualAdd2 into `hidden_out`.
+//   Supports:
+//     - ZeroBubble: flattened cross-expert continuous ping-pong queue + 16-lane FP32 accum
+//     - ExpertParallel: each core owns k/4 complete experts, SwiGLU stays in LMEM (0 DDR intermediate)
+//     - Legacy: per-expert Phase 1 / Phase 2 baseline
 struct MoeFfnDecodeConfig {
     uint32_t hidden_size = 2048; // Multiple of 64
     uint32_t ffn_exp_size = 512; // Multiple of 64
@@ -159,9 +168,12 @@ struct MoeFfnDecodeConfig {
 
     std::vector<MoeDecodeExpertSlot> slots; // Active expert slots (typically top_k = 8)
 
-    // Dynamic routing weights [slots.size()] FP32 at (tag_routing_w, offset_routing_w)
+    // Dynamic routing weights at (tag_routing_w, offset_routing_w):
+    //   - routing_w_eu_padded == false: [slots.size()] FP32 (stride 4B)
+    //   - routing_w_eu_padded == true:  [slots.size() * 8] FP32 (each slot replicated/aligned to 32B EU!)
     uint8_t tag_routing_w = 10;
     uint64_t offset_routing_w = 0;
+    bool routing_w_eu_padded = false;
 
     // Optional Shared Expert (all in tag_shexp_weights)
     bool has_shared_expert = false;
@@ -181,11 +193,16 @@ struct MoeFfnDecodeConfig {
 
     // Activation scratch buffers in tag_act
     uint8_t tag_act = 4;
-    uint64_t offset_norm_x = 0;     // Input [1, hidden_size] BF16
-    uint64_t offset_hidden = 0;     // Residual in/out [1, hidden_size] BF16
-    uint64_t offset_moe_swiglu = 0; // Scratch [slots.size(), ffn_exp_size] BF16
-    uint64_t offset_shexp_swiglu = 0; // Scratch [1, ffn_shexp_size] BF16 (if has_shared_expert)
-    bool fuse_residual_add = true;  // If true: hidden = hidden + moe_out (+ shexp_out)
+    uint64_t offset_norm_x = 0;      // Input [1, hidden_size] BF16
+    uint64_t offset_hidden = 0;      // Residual in/out [1, hidden_size] BF16
+    uint64_t offset_out = UINT64_MAX;// Output offset (UINT64_MAX -> write to offset_hidden)
+    uint64_t offset_moe_swiglu = 0;  // Scratch [slots.size(), ffn_exp_size] BF16
+    uint64_t offset_shexp_swiglu = 0;// Scratch [1, ffn_shexp_size] BF16 (if has_shared_expert)
+    uint64_t offset_ep_partial = 0;  // Scratch [4, hidden_size] FP32 (for ExpertParallel mode)
+    bool fuse_residual_add = true;   // If true: out = hidden + moe_out (+ shexp_out)
+
+    MoeDecodeMode decode_mode = MoeDecodeMode::ZeroBubble;
+    uint32_t max_phase2_tn = 256;    // Unlock Phase 2 tile N up to 256 (or 512)
 
     bool emit_start_barrier = true;
     bool emit_end_barrier = true;
@@ -195,11 +212,12 @@ struct MoeFfnDecodeConfig {
 // Emit 4-core Sparse MoE FFN Decode (M=1) into an existing MultiCoreCmdBuffer
 uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDecodeConfig& cfg);
 
-// 4-Core Bucketed Sparse MoE FFN for Prefill (M >= 1):
-//   1. 4-core on-NPU Gather: norm_x[M, hidden] -> packed_in[M * top_k, hidden]
-//   2. Optional Shared Expert (FusedSwiGLU + DownProj + optional Sigmoid scalar gate)
-//   3. All active expert buckets' barrier-free FusedSwiGLU -> 1 barrier -> barrier-free DownProj
-//   4. 4-core FP32 Weighted Scatter-Reduce + optional gated Shared Expert + ResidualAdd2
+// 4-Core Bucketed Sparse MoE FFN for Prefill & Continuous Batching (M >= 1):
+//   1. 4-core on-NPU 16-lane Gather: norm_x[M, hidden] -> packed_in[M * top_k, hidden]
+//   2. Optional Shared Expert (FusedSwiGLU + DownProj + optional Sigmoid scalar gate; can be pre-emitted statically!)
+//   3. All active expert buckets' barrier-free FusedSwiGLU (with cross-bucket zero-bubble for count<=16)
+//      -> 1 barrier -> barrier-free DownProj (with cross-bucket zero-bubble for count<=16)
+//   4. 4-core 64-lane Vectorized Double-Buffered FP32 Weighted Scatter-Reduce + Shared Expert + ResidualAdd2
 struct MoeFfnPrefillConfig {
     uint32_t M = 64;
     uint32_t hidden_size = 2048; // Multiple of 64
@@ -246,6 +264,16 @@ struct MoeFfnPrefillConfig {
     uint64_t offset_shexp_swiglu = 0; // Scratch [M, ffn_shexp_size] BF16
     uint64_t offset_shexp_out = 0;    // Scratch [M, hidden] BF16
     uint64_t offset_shexp_gate_f = 0; // Scratch [M] F32
+    uint64_t offset_routing_w_t = UINT64_MAX; // Optional [top_k, M] F32 transposed routing weights for N-batched Stage 4!
+
+    // Wave-split & optimization toggles (defaults = full single-wave with all opts ON)
+    uint32_t bucket_begin = 0;         // Inclusive start index into route.buckets
+    uint32_t bucket_end = UINT32_MAX;  // Exclusive end index into route.buckets
+    bool emit_stage1_gather = true;    // Run Stage 1 Gather in this wave
+    bool emit_shared_expert = true;    // Run Shared Expert SwiGLU+Gate+Down in this wave
+    bool emit_stage4_scatter = true;   // Run Stage 4 Scatter-Reduce in this wave
+    bool vectorize_scatter_64lane = true;  // 16-lane/core (64-lane total) double-buffered Scatter-Reduce
+    bool cross_bucket_zero_bubble = true;  // Cross-bucket zero-bubble ping-pong for count<=16 buckets
 
     bool fuse_residual_add = true;
     bool emit_start_barrier = true;
@@ -253,19 +281,38 @@ struct MoeFfnPrefillConfig {
     uint16_t base_msg_id = 0x18;
 };
 
-// Emit 4-core Bucketed Sparse MoE FFN Prefill into an existing MultiCoreCmdBuffer
-uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
-                                    const MoeFfnPrefillConfig& cfg,
-                                    const MoeRouteResult& route);
+// Emit static Shared Expert Prefill/CB command buffer (FusedSwiGLU + SharedGate + DownProj).
+// Independent of routing so NPU can launch it immediately while CPU routes & builds Wave 1!
+uint32_t emit_moe_shared_expert_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
+                                              const MoeFfnPrefillConfig& cfg);
+
+// Estimate conservative per-core BDC/GDMA byte upper bounds for pre-sizing external mapped ION buffers.
+void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
+                                    const MoeRouteResult& route,
+                                    std::array<size_t, kCoreNum>& out_bdc_cap,
+                                    std::array<size_t, kCoreNum>& out_gdma_cap,
+                                    uint32_t num_cores = kCoreNum);
+
+// Emit 4-core Bucketed Sparse MoE FFN Prefill/CB into an existing MultiCoreCmdBuffer.
+// If `finalize_in_workers` is true, each worker thread finalizes its core and invokes
+// `on_core_finalized(core_id, bdc_bytes, gdma_bytes)` (ideal for parallel mapped-ION flush!).
+uint32_t emit_moe_ffn_prefill_4core(
+    MultiCoreCmdBuffer& cmd_buf,
+    const MoeFfnPrefillConfig& cfg,
+    const MoeRouteResult& route,
+    bool finalize_in_workers = false,
+    const std::function<void(uint32_t, size_t, size_t)>& on_core_finalized = nullptr);
 
 // Plan scratch byte offsets inside a dedicated MoE scratch buffer (or neuron tail)
 struct MoeScratchLayout {
     uint64_t packed_in = 0;     // [M * top_k, hidden] BF16 (M > 1)
     uint64_t packed_swiglu = 0; // [M * top_k, ffn_exp] BF16
-    uint64_t packed_out = 0;    // [M * top_k, hidden] BF16 (M > 1)
+    uint64_t packed_out = 0;    // max([M * top_k, hidden] BF16, [4, hidden] FP32 for EP partial)
+    uint64_t ep_partial = 0;    // [4, hidden] FP32 (aliases packed_out during M=1 decode)
     uint64_t shexp_swiglu = 0;  // [M, ffn_shexp] BF16
     uint64_t shexp_out = 0;     // [M, hidden] BF16 (M > 1)
     uint64_t shexp_gate_f = 0;  // [M] F32
+    uint64_t routing_w_t = 0;   // [top_k, M] F32 transposed routing weights for batched Stage 4
     uint64_t total_bytes = 0;
 };
 

@@ -340,6 +340,103 @@ void emit_ar_bcast_c(CoreCmdStream& st, ArEuType op, TiuPrec prec,
     st.emit_ar(a);
 }
 
+void emit_ar_bcast_cw(CoreCmdStream& st, ArEuType op, TiuPrec prec,
+                      uint32_t c, uint32_t w,
+                      uint32_t dst, uint32_t s0, uint32_t s1_scalar_bc) {
+    ArDesc a;
+    a.tsk_eu_typ = op;
+    a.tsk_opd_num = 2;
+    a.opt_res0_prec = prec;
+    a.opt_opd0_prec = prec;
+    a.opt_opd1_prec = prec;
+    a.short_opd1_str = ShortStride::UserStride;
+    a.res0_c = static_cast<uint16_t>(c);
+    a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst;
+    a.opd0_addr = s0;
+    a.opd1_addr = s1_scalar_bc;
+    a.opd1_n_str = 0;
+    a.opd1_c_str = 0;
+    a.opd1_h_str = 0;
+    a.opd1_w_str = 0;
+    st.emit_ar(a);
+}
+
+CwBcDesc make_wc_ts_2d(uint32_t tm, uint32_t tn, uint32_t src_lmem, uint32_t dst_lmem) {
+    CwBcDesc d;
+    d.cmd_short = 1;
+    d.tsk_typ = 5;
+    d.tsk_eu_typ = CwBcEuType::WcTs;
+    d.opt_res0_prec = TiuPrec::Bf16;
+    d.res0_n = 1;
+    d.res0_c = static_cast<uint16_t>(tm);
+    d.res0_h = 1;
+    d.res0_w = static_cast<uint16_t>(tn);
+    d.opd0_c = static_cast<uint16_t>(tn);
+    d.opd0_w = static_cast<uint16_t>(tm);
+    d.opd0_addr = src_lmem;
+    d.res0_addr = dst_lmem;
+    return d;
+}
+
+DmaTensorDesc make_s2l_3d_16lane(uint32_t n_rows, uint32_t w_lane,
+                                 DmaFormat fmt, uint8_t tag, uint64_t g_off, uint32_t l_off) {
+    const uint32_t w_eu = align_up(w_lane, eu_elems(fmt));
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = fmt;
+    d.src_nsize = static_cast<uint16_t>(n_rows);
+    d.src_csize = static_cast<uint16_t>(kNpuNum);
+    d.src_hsize = 1;
+    d.src_wsize = static_cast<uint16_t>(w_lane);
+    d.src_nstride = kNpuNum * w_lane;
+    d.src_cstride = w_lane;
+    d.src_hstride = w_lane;
+    d.src_wstride = 1;
+
+    d.dst_nsize = static_cast<uint16_t>(n_rows);
+    d.dst_csize = static_cast<uint16_t>(kNpuNum);
+    d.dst_hsize = 1;
+    d.dst_wsize = static_cast<uint16_t>(w_lane);
+    d.dst_nstride = w_eu;
+    d.dst_cstride = w_eu;
+    d.dst_hstride = w_eu;
+    d.dst_wstride = 1;
+
+    d.src_addr = make_tagged_addr(tag, g_off);
+    d.dst_addr = make_lmem_dma_addr(l_off);
+    return d;
+}
+
+DmaTensorDesc make_l2s_3d_16lane(uint32_t n_rows, uint32_t w_lane,
+                                 DmaFormat fmt, uint32_t l_off, uint8_t tag, uint64_t g_off) {
+    const uint32_t w_eu = align_up(w_lane, eu_elems(fmt));
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = fmt;
+    d.src_nsize = static_cast<uint16_t>(n_rows);
+    d.src_csize = static_cast<uint16_t>(kNpuNum);
+    d.src_hsize = 1;
+    d.src_wsize = static_cast<uint16_t>(w_lane);
+    d.src_nstride = w_eu;
+    d.src_cstride = w_eu;
+    d.src_hstride = w_eu;
+    d.src_wstride = 1;
+
+    d.dst_nsize = static_cast<uint16_t>(n_rows);
+    d.dst_csize = static_cast<uint16_t>(kNpuNum);
+    d.dst_hsize = 1;
+    d.dst_wsize = static_cast<uint16_t>(w_lane);
+    d.dst_nstride = kNpuNum * w_lane;
+    d.dst_cstride = w_lane;
+    d.dst_hstride = w_lane;
+    d.dst_wstride = 1;
+
+    d.src_addr = make_lmem_dma_addr(l_off);
+    d.dst_addr = make_tagged_addr(tag, g_off);
+    return d;
+}
+
 void emit_lane_bcast_f32(CoreCmdStream& st, uint32_t w, uint32_t dst_bc, uint32_t src_lane0) {
     CwBcDesc bc;
     bc.tsk_eu_typ = CwBcEuType::LBc;
@@ -406,6 +503,88 @@ void emit_lmem_fp32_softmax(CoreCmdStream& st, uint32_t c, uint32_t w,
     emit_ar_bcast_w(st, ArEuType::Div, TiuPrec::Fp32, c, w, out_addr, out_addr, red_col);
 }
 
+// Persistent 3-worker pool (+ calling thread for core 0) for zero thread-spawn overhead
+class Moe4CorePool {
+public:
+    Moe4CorePool() {
+        for (uint32_t i = 0; i < kCoreNum - 1u; ++i) {
+            workers_[i] = std::thread([this, idx = i]() {
+                uint64_t my_gen = 0;
+                for (;;) {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
+                    if (stop_) return;
+                    my_gen = gen_;
+                    const uint32_t active = active_cores_;
+                    auto fn = fn_;
+                    lk.unlock();
+                    if (idx + 1u < active) {
+                        fn(idx + 1u);
+                        if (pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
+                            std::lock_guard<std::mutex> dlk(done_mu_);
+                            done_cv_.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    ~Moe4CorePool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            cv_.notify_all();
+        }
+        for (auto& t : workers_) {
+            if (t.joinable()) t.join();
+        }
+    }
+
+    void run_ncore(uint32_t num_cores, const std::function<void(uint32_t)>& fn) {
+        if (num_cores <= 1u) {
+            fn(0u);
+            return;
+        }
+        std::lock_guard<std::mutex> run_lk(run_mu_);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = fn;
+            active_cores_ = num_cores;
+            pending_.store(num_cores - 1u, std::memory_order_release);
+            ++gen_;
+        }
+        cv_.notify_all();
+        fn(0u);
+        if (pending_.load(std::memory_order_acquire) != 0u) {
+            std::unique_lock<std::mutex> dlk(done_mu_);
+            done_cv_.wait(dlk, [&]() { return pending_.load(std::memory_order_acquire) == 0u; });
+        }
+    }
+
+    void run_4core(const std::function<void(uint32_t)>& fn) {
+        run_ncore(kCoreNum, fn);
+    }
+
+private:
+    std::mutex run_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::mutex done_mu_;
+    std::condition_variable done_cv_;
+    std::function<void(uint32_t)> fn_;
+    uint32_t active_cores_ = kCoreNum;
+    std::atomic<uint32_t> pending_{0};
+    uint64_t gen_ = 0;
+    bool stop_ = false;
+    std::array<std::thread, kCoreNum - 1u> workers_;
+};
+
+Moe4CorePool& get_moe_4core_pool() {
+    static Moe4CorePool pool;
+    return pool;
+}
+
 } // namespace
 
 // ============================================================================
@@ -431,113 +610,168 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
     res.expert_ids.resize(static_cast<size_t>(M) * K);
     res.expert_weights.resize(static_cast<size_t>(M) * K);
 
-    std::vector<float> probs(E);
-    std::vector<float> sel(E);
-    std::vector<uint32_t> order(E);
+    auto process_range = [&](uint32_t m_beg, uint32_t m_end) {
+        if (m_beg >= m_end) return;
+        std::vector<float> probs(E);
+        std::vector<float> sel(E);
+        std::vector<uint32_t> order;
+        if (K > 16u) order.resize(E);
 
-    // Per-expert token lists for contiguous bucketing
-    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> exp_lists(E);
-
-    for (uint32_t m = 0; m < M; ++m) {
-        const float* row = scores_f32 + static_cast<size_t>(m) * E;
-        if (scores_are_probs) {
-            std::memcpy(probs.data(), row, static_cast<size_t>(E) * sizeof(float));
-        } else if (params.gating_func == MoeGatingFunc::Softmax) {
-            float max_v = row[0];
-            for (uint32_t e = 1; e < E; ++e) {
-                if (row[e] > max_v) max_v = row[e];
+        for (uint32_t m = m_beg; m < m_end; ++m) {
+            const float* row = scores_f32 + static_cast<size_t>(m) * E;
+            const float* probs_ptr = row;
+            if (!scores_are_probs) {
+                if (params.gating_func == MoeGatingFunc::Softmax) {
+                    float max_v = row[0];
+                    for (uint32_t e = 1; e < E; ++e) {
+                        if (row[e] > max_v) max_v = row[e];
+                    }
+                    double sum = 0.0;
+                    for (uint32_t e = 0; e < E; ++e) {
+                        float v = std::exp(row[e] - max_v);
+                        probs[e] = v;
+                        sum += static_cast<double>(v);
+                    }
+                    float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+                    for (uint32_t e = 0; e < E; ++e) probs[e] *= inv;
+                    probs_ptr = probs.data();
+                } else if (params.gating_func == MoeGatingFunc::Sigmoid) {
+                    for (uint32_t e = 0; e < E; ++e) {
+                        probs[e] = 1.0f / (1.0f + std::exp(-row[e]));
+                    }
+                    probs_ptr = probs.data();
+                }
             }
-            double sum = 0.0;
-            for (uint32_t e = 0; e < E; ++e) {
-                float v = std::exp(row[e] - max_v);
-                probs[e] = v;
-                sum += static_cast<double>(v);
+
+            const float* sel_ptr = probs_ptr;
+            if (exp_probs_bias != nullptr) {
+                for (uint32_t e = 0; e < E; ++e) sel[e] = probs_ptr[e] + exp_probs_bias[e];
+                sel_ptr = sel.data();
             }
-            float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
-            for (uint32_t e = 0; e < E; ++e) probs[e] *= inv;
-        } else if (params.gating_func == MoeGatingFunc::Sigmoid) {
-            for (uint32_t e = 0; e < E; ++e) {
-                probs[e] = 1.0f / (1.0f + std::exp(-row[e]));
+
+            uint32_t* id_out = res.expert_ids.data() + static_cast<size_t>(m) * K;
+            float* w_out = res.expert_weights.data() + static_cast<size_t>(m) * K;
+
+            if (K <= 16u) {
+                // Fast exact insertion-maintained top-K (zero indirect partial_sort, identical tie-break!)
+                float tv[16];
+                uint32_t ti[16];
+                for (uint32_t k = 0; k < K; ++k) {
+                    float v = sel_ptr[k];
+                    uint32_t pos = k;
+                    while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && k < ti[pos - 1]))) {
+                        tv[pos] = tv[pos - 1];
+                        ti[pos] = ti[pos - 1];
+                        --pos;
+                    }
+                    tv[pos] = v;
+                    ti[pos] = k;
+                }
+                float min_v = tv[K - 1];
+                for (uint32_t e = K; e < E; ++e) {
+                    float v = sel_ptr[e];
+                    if (v > min_v) {
+                        uint32_t pos = K - 1;
+                        while (pos > 0 && (v > tv[pos - 1] || (v == tv[pos - 1] && e < ti[pos - 1]))) {
+                            tv[pos] = tv[pos - 1];
+                            ti[pos] = ti[pos - 1];
+                            --pos;
+                        }
+                        tv[pos] = v;
+                        ti[pos] = e;
+                        min_v = tv[K - 1];
+                    }
+                }
+                for (uint32_t k = 0; k < K; ++k) {
+                    id_out[k] = ti[k];
+                    w_out[k] = probs_ptr[ti[k]];
+                }
+            } else {
+                std::iota(order.begin(), order.end(), 0u);
+                std::partial_sort(order.begin(), order.begin() + K, order.end(),
+                                  [&](uint32_t a, uint32_t b) {
+                                      if (sel_ptr[a] != sel_ptr[b]) return sel_ptr[a] > sel_ptr[b];
+                                      return a < b;
+                                  });
+                for (uint32_t k = 0; k < K; ++k) {
+                    id_out[k] = order[k];
+                    w_out[k] = probs_ptr[order[k]];
+                }
             }
-        } else {
-            // SoftmaxWeight: top-k on raw logits, then softmax over selected top-k
-            std::memcpy(probs.data(), row, static_cast<size_t>(E) * sizeof(float));
-        }
 
-        if (exp_probs_bias != nullptr) {
-            for (uint32_t e = 0; e < E; ++e) sel[e] = probs[e] + exp_probs_bias[e];
-        } else {
-            std::memcpy(sel.data(), probs.data(), static_cast<size_t>(E) * sizeof(float));
-        }
-
-        std::iota(order.begin(), order.end(), 0u);
-        std::partial_sort(order.begin(), order.begin() + K, order.end(),
-                          [&](uint32_t a, uint32_t b) {
-                              if (sel[a] != sel[b]) return sel[a] > sel[b];
-                              return a < b;
-                          });
-
-        uint32_t* id_out = res.expert_ids.data() + static_cast<size_t>(m) * K;
-        float* w_out = res.expert_weights.data() + static_cast<size_t>(m) * K;
-        for (uint32_t k = 0; k < K; ++k) {
-            id_out[k] = order[k];
-            w_out[k] = probs[order[k]];
-        }
-
-        if (params.gating_func == MoeGatingFunc::SoftmaxWeight) {
-            float max_v = w_out[0];
-            for (uint32_t k = 1; k < K; ++k) {
-                if (w_out[k] > max_v) max_v = w_out[k];
+            if (params.gating_func == MoeGatingFunc::SoftmaxWeight) {
+                float max_v = w_out[0];
+                for (uint32_t k = 1; k < K; ++k) {
+                    if (w_out[k] > max_v) max_v = w_out[k];
+                }
+                double sum = 0.0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    float v = std::exp(w_out[k] - max_v);
+                    w_out[k] = v;
+                    sum += static_cast<double>(v);
+                }
+                float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+                for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
             }
-            double sum = 0.0;
-            for (uint32_t k = 0; k < K; ++k) {
-                float v = std::exp(w_out[k] - max_v);
-                w_out[k] = v;
-                sum += static_cast<double>(v);
+
+            if (params.normalize_weights) {
+                double sum = 0.0;
+                for (uint32_t k = 0; k < K; ++k) sum += static_cast<double>(w_out[k]);
+                double denom = (params.norm_eps > 0.0f)
+                                   ? (sum + static_cast<double>(params.norm_eps))
+                                   : std::max(sum, static_cast<double>(params.clamp_min));
+                float inv = static_cast<float>(1.0 / denom);
+                for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
             }
-            float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
-            for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
-        }
 
-        if (params.normalize_weights) {
-            double sum = 0.0;
-            for (uint32_t k = 0; k < K; ++k) sum += static_cast<double>(w_out[k]);
-            double denom = (params.norm_eps > 0.0f)
-                               ? (sum + static_cast<double>(params.norm_eps))
-                               : std::max(sum, static_cast<double>(params.clamp_min));
-            float inv = static_cast<float>(1.0 / denom);
-            for (uint32_t k = 0; k < K; ++k) w_out[k] *= inv;
+            if (params.weights_scale != 0.0f && params.weights_scale != 1.0f) {
+                for (uint32_t k = 0; k < K; ++k) w_out[k] *= params.weights_scale;
+            }
         }
+    };
 
-        if (params.weights_scale != 0.0f && params.weights_scale != 1.0f) {
-            for (uint32_t k = 0; k < K; ++k) w_out[k] *= params.weights_scale;
-        }
-
-        for (uint32_t k = 0; k < K; ++k) {
-            exp_lists[id_out[k]].emplace_back(m, k);
-        }
+    if (M >= 64u) {
+        uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
+        partition_cores(M, kCoreNum, m_start, m_len, false);
+        get_moe_4core_pool().run_4core([&](uint32_t c) {
+            process_range(m_start[c], m_start[c] + m_len[c]);
+        });
+    } else {
+        process_range(0u, M);
     }
 
+    // Flat 2-pass counting sort bucketing (zero per-expert vector heap allocations!)
     const size_t total_pairs = static_cast<size_t>(M) * K;
-    res.gather_tok.resize(total_pairs);
-    res.scatter_pos.resize(total_pairs);
+    std::vector<uint32_t> counts(E, 0u);
+    for (size_t i = 0; i < total_pairs; ++i) {
+        counts[res.expert_ids[i]]++;
+    }
+    std::vector<uint32_t> cursors(E, 0u);
     uint32_t row_cursor = 0;
+    res.buckets.reserve(std::min<size_t>(E, total_pairs));
     for (uint32_t e = 0; e < E; ++e) {
-        const auto& lst = exp_lists[e];
-        if (lst.empty()) continue;
-        for (size_t off = 0; off < lst.size(); off += cap_tm) {
-            uint32_t cnt = static_cast<uint32_t>(std::min<size_t>(cap_tm, lst.size() - off));
-            res.buckets.push_back(MoeExpertBucket{e, row_cursor, cnt});
-            for (uint32_t r = 0; r < cnt; ++r) {
-                uint32_t m = lst[off + r].first;
-                uint32_t k = lst[off + r].second;
-                res.gather_tok[row_cursor + r] = m;
-                res.scatter_pos[static_cast<size_t>(m) * K + k] = row_cursor + r;
-            }
-            row_cursor += cnt;
+        cursors[e] = row_cursor;
+        uint32_t cnt_e = counts[e];
+        if (cnt_e == 0) continue;
+        for (uint32_t off = 0; off < cnt_e; off += cap_tm) {
+            uint32_t cnt = std::min(cap_tm, cnt_e - off);
+            res.buckets.push_back(MoeExpertBucket{e, row_cursor + off, cnt});
         }
+        row_cursor += cnt_e;
     }
     assert(row_cursor == total_pairs);
+
+    res.gather_tok.resize(total_pairs);
+    res.scatter_pos.resize(total_pairs);
+    for (uint32_t m = 0; m < M; ++m) {
+        const size_t base = static_cast<size_t>(m) * K;
+        for (uint32_t k = 0; k < K; ++k) {
+            const uint32_t e = res.expert_ids[base + k];
+            const uint32_t pos = cursors[e]++;
+            res.gather_tok[pos] = m;
+            res.scatter_pos[base + k] = pos;
+        }
+    }
     return res;
 }
 
@@ -1038,10 +1272,1087 @@ uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeShared
 
 // ============================================================================
 // 4-Core Sparse MoE FFN Decode (M = 1):
-//   Phase 1: All active experts + optional Shared Expert FusedSwiGLU (barrier-free!)
-//   Phase 2: All active experts' DownProj + In-LMEM FP32 Weighted Accum +
-//            optional Gated Shared Expert DownProj + ResidualAdd2 (ONLY 2 barriers total!)
+//   Mode 0 (ZeroBubble): Cross-expert flattened continuous ping-pong queue for
+//     Phase 1 (X loaded once, zero inter-expert bubbles) & Phase 2 (1-DMA EU-aligned
+//     routing_w, 1-DMA packed x_swiglu, direct FP32 sMM2_NT, 16-lane transposed FP32
+//     accum, unlocked tn up to max_phase2_tn, zero inter-expert bubbles).
+//   Mode 1 (ExpertParallel): Each core owns k/4 complete routed experts — SwiGLU
+//     output [1, ffn_exp] stays in LMEM feeding directly into DownProj (ZERO DDR
+//     intermediate & ZERO mid-barrier for routed experts), then 1 barrier + 4-core
+//     lightweight partial reduction + optional Shared Expert DownProj.
+//   Mode 2 (Legacy): Original per-expert Phase 1 / Phase 2 baseline for ablation.
 // ============================================================================
+
+namespace {
+
+// Helper: emit inline shared-expert scalar gate sigmoid(norm_x . w_gate_inp) -> dst_scalar_lmem (lane 0 F32)
+void emit_inline_shexp_gate_m1(CoreCmdStream& st,
+                               uint32_t hidden_size,
+                               uint8_t tag_act, uint64_t off_norm_x,
+                               uint8_t tag_w, uint64_t off_gate_inp,
+                               uint32_t sg_tk,
+                               uint32_t sg_xbf, uint32_t sg_xf, uint32_t sg_wf,
+                               uint32_t dst_scalar, uint32_t sg_part,
+                               uint32_t sg_t0, uint32_t sg_t1, uint32_t sg_t2, uint32_t sg_t3) {
+    for (uint32_t k_off = 0; k_off < hidden_size; k_off += sg_tk) {
+        const uint32_t cur_tk = std::min(sg_tk, hidden_size - k_off);
+        st.emit_dma_tensor(
+            make_s2l_2d(1u, cur_tk, hidden_size, DmaFormat::Bf16,
+                        tag_act, off_norm_x + static_cast<uint64_t>(k_off) * 2ULL,
+                        sg_xbf));
+        st.emit_dma_tensor(
+            make_s2l_2d(1u, cur_tk, hidden_size, DmaFormat::Fp32,
+                        tag_w, off_gate_inp + static_cast<uint64_t>(k_off) * 4ULL,
+                        sg_wf));
+        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, cur_tk, sg_xf, sg_xbf);
+        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, 1u, cur_tk, sg_xf, sg_xf, sg_wf);
+        if (k_off == 0) {
+            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1u, cur_tk, dst_scalar, sg_xf);
+        } else {
+            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1u, cur_tk, sg_part, sg_xf);
+            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, 1u, 1u, dst_scalar, dst_scalar, sg_part);
+        }
+    }
+    emit_lmem_fp32_sigmoid(st, 1u, 1u, dst_scalar, dst_scalar, sg_t0, sg_t1, sg_t2, sg_t3);
+}
+
+// Helper: 64-lane in-LMEM FP32 SwiGLU on transposed [tn, tm] BF16 -> [tm, tn] BF16 via 1 WcTs
+void emit_lmem_swiglu_transposed(CoreCmdStream& st,
+                                 uint32_t tn, uint32_t tm,
+                                 uint32_t gate_bf, uint32_t up_bf,
+                                 uint32_t sw_scratch_base, uint32_t sw_f32_stride,
+                                 uint32_t y_out_bf) {
+    const uint32_t gate_f = sw_scratch_base;
+    const uint32_t up_f = gate_f + sw_f32_stride;
+    const uint32_t tmp0 = up_f + sw_f32_stride;
+    const uint32_t tmp1 = tmp0 + sw_f32_stride;
+    const uint32_t tmp2 = tmp1 + sw_f32_stride;
+    const uint32_t sig_f = tmp2 + sw_f32_stride;
+
+    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, gate_f, gate_bf);
+    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, up_bf);
+    emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
+    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, up_f);
+    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tn, tm, gate_bf, gate_f);
+    st.emit_cw_bc(make_wc_ts_2d(tm, tn, gate_bf, y_out_bf));
+}
+
+uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
+                                              const MoeFfnDecodeConfig& cfg,
+                                              std::function<uint16_t()>& next_msg) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t ng_h = H / cfg.group_size;
+    const uint64_t out_ddr_off = (cfg.offset_out == UINT64_MAX) ? cfg.offset_hidden : cfg.offset_out;
+    uint32_t peak_lmem = 0;
+
+    // ------------------------------------------------------------------------
+    // Phase 1: Flattened Cross-Expert Zero-Bubble FusedSwiGLU Queue!
+    //   X[1, H] loaded ONCE per core; continuous ping-pong across ALL (k + shared) experts!
+    // ------------------------------------------------------------------------
+    {
+        uint32_t exp_n_start[kCoreNum] = {0}, exp_n_len[kCoreNum] = {0};
+        partition_cores(cfg.ffn_exp_size, num_cores, exp_n_start, exp_n_len, /*prefer_multiple_16=*/true);
+        uint32_t sh_n_start[kCoreNum] = {0}, sh_n_len[kCoreNum] = {0};
+        if (cfg.has_shared_expert) {
+            partition_cores(cfg.ffn_shexp_size, num_cores, sh_n_start, sh_n_len, /*prefer_multiple_16=*/true);
+        }
+        const uint32_t max_core_n = std::max(
+            *std::max_element(exp_n_len, exp_n_len + num_cores),
+            cfg.has_shared_expert ? *std::max_element(sh_n_len, sh_n_len + num_cores) : 0u);
+
+        uint32_t max_p0 = std::max(plane0_k_bytes(H, cfg.gate_bits), plane0_k_bytes(H, cfg.up_bits));
+        uint32_t max_p1 = std::max(plane1_k_bytes(H, cfg.gate_bits), plane1_k_bytes(H, cfg.up_bits));
+        if (cfg.has_shared_expert) {
+            max_p0 = std::max(max_p0, std::max(plane0_k_bytes(H, cfg.shexp_gate_bits),
+                                               plane0_k_bytes(H, cfg.shexp_up_bits)));
+            max_p1 = std::max(max_p1, std::max(plane1_k_bytes(H, cfg.shexp_gate_bits),
+                                               plane1_k_bytes(H, cfg.shexp_up_bits)));
+        }
+        const bool any_split = (max_p1 > 0);
+
+        auto calc_p1_lmem = [&](uint32_t tn) -> uint32_t {
+            uint32_t cur = 0;
+            cur += lmem_bytes(1u, H, TiuPrec::Bf16);                   // x_addr
+            cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);         // w[2]
+            if (any_split) {
+                cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);     // whi[2]
+                cur += lmem_bytes(tn, H, TiuPrec::Int8);               // u8q
+            }
+            cur += 2u * align64(div_up(tn, kNpuNum) * ng_h * 4u);      // q[2]
+            uint32_t dq_b = lmem_bytes(tn, H, TiuPrec::Bf16);
+            uint32_t sw_one = align64(div_up(tn, kNpuNum) * kEuBytes);
+            cur += std::max(dq_b, 6u * sw_one);                        // dq / swiglu scratch
+            cur += 2u * align64(div_up(tn, kNpuNum) * kEuBytes);       // gate_bf, up_bf
+            cur += 2u * align64(bf16_eu_stride(tn) * 2u);              // y_out[2]
+            return cur;
+        };
+
+        uint32_t chosen_tn = 0;
+        for (uint32_t cand : {256u, 192u, 160u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+            uint32_t tn = std::min(cand, max_core_n);
+            if (tn == 0 || (tn % kNpuNum) != 0) continue;
+            if ((max_core_n % tn) == 0 && calc_p1_lmem(tn) <= kLaneSize) {
+                chosen_tn = tn;
+                break;
+            }
+        }
+        if (chosen_tn == 0) {
+            for (uint32_t cand : {256u, 192u, 160u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+                uint32_t tn = std::min(cand, max_core_n);
+                if (tn == 0 || (tn % kNpuNum) != 0) continue;
+                if (calc_p1_lmem(tn) <= kLaneSize) {
+                    chosen_tn = tn;
+                    break;
+                }
+            }
+        }
+        if (chosen_tn == 0) {
+            throw std::runtime_error("emit_moe_ffn_decode_zerobubble_4core: Phase 1 LMEM overflow");
+        }
+
+        uint32_t cur = 0;
+        const uint32_t x_addr = cur; cur += lmem_bytes(1u, H, TiuPrec::Bf16);
+        const uint32_t w_one = lmem_bytes(chosen_tn, max_p0, TiuPrec::Int8);
+        const uint32_t w_addr[2] = {cur, cur + w_one}; cur += 2u * w_one;
+        uint32_t whi_addr[2] = {0, 0}, u8q_addr = 0;
+        if (any_split) {
+            uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
+            whi_addr[0] = cur; cur += hi_one;
+            whi_addr[1] = cur; cur += hi_one;
+            u8q_addr = cur; cur += lmem_bytes(chosen_tn, H, TiuPrec::Int8);
+        }
+        const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * ng_h * 4u);
+        const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
+        const uint32_t dq_b = lmem_bytes(chosen_tn, H, TiuPrec::Bf16);
+        const uint32_t sw_one = align64(div_up(chosen_tn, kNpuNum) * kEuBytes);
+        const uint32_t dq_sw_addr = cur; cur += std::max(dq_b, 6u * sw_one);
+        const uint32_t yt_one = align64(div_up(chosen_tn, kNpuNum) * kEuBytes);
+        const uint32_t gate_bf = cur; cur += yt_one;
+        const uint32_t up_bf = cur;   cur += yt_one;
+        const uint32_t y_one = align64(bf16_eu_stride(chosen_tn) * 2u);
+        const uint32_t y_out[2] = {cur, cur + y_one}; cur += 2u * y_one;
+        peak_lmem = std::max(peak_lmem, cur);
+
+        struct P1Job {
+            uint8_t tag_w, tag_q;
+            uint64_t off_gw, off_gq, off_uw, off_uq, off_out;
+            uint32_t N_out, n_abs, tn, g_bits, u_bits;
+        };
+
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            CoreCmdStream& st = cmd_buf.core(c);
+            std::vector<P1Job> jobs;
+            jobs.reserve((cfg.slots.size() + 1u) * div_up(max_core_n, chosen_tn));
+
+            for (size_t s = 0; s < cfg.slots.size(); ++s) {
+                const auto& sl = cfg.slots[s];
+                if (sl.tag_gate_w != sl.tag_up_w || sl.tag_gate_q != sl.tag_up_q) {
+                    throw std::invalid_argument("MoeFfnDecodeConfig: gate and up tags must match per slot");
+                }
+                const uint64_t dst_row = cfg.offset_moe_swiglu + static_cast<uint64_t>(s) * cfg.ffn_exp_size * 2ULL;
+                for (uint32_t ln = 0; ln < exp_n_len[c]; ln += chosen_tn) {
+                    uint32_t tn = std::min(chosen_tn, exp_n_len[c] - ln);
+                    jobs.push_back(P1Job{
+                        sl.tag_gate_w, sl.tag_gate_q,
+                        sl.offset_gate_w, sl.offset_gate_q,
+                        sl.offset_up_w, sl.offset_up_q,
+                        dst_row, cfg.ffn_exp_size, exp_n_start[c] + ln, tn,
+                        cfg.gate_bits, cfg.up_bits
+                    });
+                }
+            }
+            if (cfg.has_shared_expert) {
+                for (uint32_t ln = 0; ln < sh_n_len[c]; ln += chosen_tn) {
+                    uint32_t tn = std::min(chosen_tn, sh_n_len[c] - ln);
+                    jobs.push_back(P1Job{
+                        cfg.tag_shexp_weights, cfg.tag_shexp_weights,
+                        cfg.offset_shexp_gate_w, cfg.offset_shexp_gate_q,
+                        cfg.offset_shexp_up_w, cfg.offset_shexp_up_q,
+                        cfg.offset_shexp_swiglu, cfg.ffn_shexp_size, sh_n_start[c] + ln, tn,
+                        cfg.shexp_gate_bits, cfg.shexp_up_bits
+                    });
+                }
+            }
+            if (jobs.empty()) continue;
+
+            // Load X[1, H] ONCE across ALL routed + shared experts!
+            st.emit_dma_tensor(make_s2l_2d(1u, H, H, DmaFormat::Bf16, cfg.tag_act, cfg.offset_norm_x, x_addr));
+
+            auto load_half = [&](const P1Job& jb, bool is_up, uint32_t buf) {
+                const uint32_t bits = is_up ? jb.u_bits : jb.g_bits;
+                const uint64_t off_w = is_up ? jb.off_uw : jb.off_gw;
+                const uint64_t off_q = is_up ? jb.off_uq : jb.off_gq;
+                const uint32_t p0 = plane0_k_bytes(H, bits);
+                const uint32_t p1 = plane1_k_bytes(H, bits);
+                st.emit_dma_tensor(make_s2l_2d(jb.tn, p0, p0, DmaFormat::Int8,
+                                               jb.tag_w, off_w + static_cast<uint64_t>(jb.n_abs) * p0,
+                                               w_addr[buf]));
+                if (p1 > 0) {
+                    const uint64_t p1_base = off_w + static_cast<uint64_t>(jb.N_out) * p0;
+                    st.emit_dma_tensor(make_s2l_2d(jb.tn, p1, p1, DmaFormat::Int8,
+                                                   jb.tag_w, p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
+                                                   whi_addr[buf]));
+                }
+                st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, jb.tag_q, off_q,
+                                                     jb.n_abs, 0, q_addr[buf]));
+            };
+            auto store_job = [&](const P1Job& jb, uint32_t slot) {
+                st.emit_dma_tensor(make_l2s_2d(1u, jb.tn, jb.N_out, DmaFormat::Bf16,
+                                               y_out[slot], cfg.tag_act,
+                                               jb.off_out + static_cast<uint64_t>(jb.n_abs) * 2ULL));
+            };
+
+            // Prologue: prefetch W_gate(job 0) into buf 0
+            load_half(jobs[0], /*is_up=*/false, 0);
+
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                const auto& jb = jobs[j];
+                const uint32_t out_slot = static_cast<uint32_t>(j & 1u);
+
+                // Phase A: compute gate(j) from buf 0 || prefetch W_up(j) into buf 1 + store out(j-1)
+                st.parallel_begin();
+                load_half(jb, /*is_up=*/true, 1);
+                if (j > 0) store_job(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
+
+                emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.g_bits, false,
+                                              w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr);
+                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, gate_bf, false, TiuPrec::Bf16));
+                st.parallel_end();
+
+                // Phase B: compute up(j) + 64-lane SwiGLU + WcTs || prefetch W_gate(j+1) into buf 0!
+                st.parallel_begin();
+                if (j + 1 < jobs.size()) load_half(jobs[j + 1], /*is_up=*/false, 0);
+
+                emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.u_bits, false,
+                                              w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr);
+                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, up_bf, false, TiuPrec::Bf16));
+                emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot]);
+                st.parallel_end();
+            }
+
+            // Epilogue: store final tile
+            store_job(jobs.back(), static_cast<uint32_t>((jobs.size() - 1) & 1u));
+        }
+    }
+
+    // Single barrier between Phase 1 (all SwiGLUs) and Phase 2 (all DownProjs)!
+    cmd_buf.emit_all_cores_barrier(next_msg());
+
+    // ------------------------------------------------------------------------
+    // Phase 2: Flattened Cross-Expert Zero-Bubble DownProj Queue!
+    //   - 1-DMA EU-aligned routing weights + 1 LBc across all 16 lanes
+    //   - 1-DMA contiguous x_swiglu preload for all experts
+    //   - Direct FP32 sMM2_NT + 16-lane transposed FP32 accumulation (ZERO per-expert WcTs/Cast!)
+    //   - Unlocked tn up to cfg.max_phase2_tn (default 256)
+    // ------------------------------------------------------------------------
+    {
+        uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
+        partition_cores(H, num_cores, core_n_start, core_n_len, /*prefer_multiple_16=*/true);
+        const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
+
+        const uint32_t max_k = cfg.has_shared_expert
+                                   ? std::max(cfg.ffn_exp_size, cfg.ffn_shexp_size)
+                                   : cfg.ffn_exp_size;
+        const uint32_t max_p0 = std::max(
+            plane0_k_bytes(cfg.ffn_exp_size, cfg.down_bits),
+            cfg.has_shared_expert ? plane0_k_bytes(cfg.ffn_shexp_size, cfg.shexp_down_bits) : 0u);
+        const uint32_t max_p1 = std::max(
+            plane1_k_bytes(cfg.ffn_exp_size, cfg.down_bits),
+            cfg.has_shared_expert ? plane1_k_bytes(cfg.ffn_shexp_size, cfg.shexp_down_bits) : 0u);
+        const bool any_split = (max_p1 > 0);
+        const uint32_t max_ng = max_k / cfg.group_size;
+        const uint32_t n_slots = static_cast<uint32_t>(cfg.slots.size());
+        const uint32_t n_ws_entries = n_slots + (cfg.has_shared_expert ? 1u : 0u);
+        const uint32_t x_all_routed_bytes = align64(n_slots * cfg.ffn_exp_size * 2u);
+        const bool preload_all_x = (x_all_routed_bytes <= 32u * 1024u);
+        const uint32_t sg_tk = std::min<uint32_t>(H, 2048u);
+
+        auto calc_p2_lmem = [&](uint32_t tn) -> uint32_t {
+            uint32_t cur = 0;
+            cur += lmem_bytes(max_core_n, 1u, TiuPrec::Fp32);            // acc_t_f32 [n_len, 1]
+            cur += lmem_bytes(max_core_n, 1u, TiuPrec::Bf16);            // res_t_bf [n_len, 1]
+            cur += lmem_bytes(1u, max_core_n, TiuPrec::Bf16);            // out_row_bf [1, n_len]
+            cur += lmem_bytes(1u, n_ws_entries * 8u, TiuPrec::Fp32);     // ws_eu_row
+            cur += lmem_bytes(kNpuNum, n_ws_entries * 8u, TiuPrec::Fp32);// ws_eu_bc
+            if (preload_all_x) {
+                cur += x_all_routed_bytes;
+                if (cfg.has_shared_expert) cur += lmem_bytes(1u, cfg.ffn_shexp_size, TiuPrec::Bf16);
+            } else {
+                cur += lmem_bytes(1u, max_k, TiuPrec::Bf16);
+            }
+            uint32_t work_base = cur;
+            uint32_t pipe_sz = 0;
+            pipe_sz += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);
+            if (any_split) {
+                pipe_sz += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+                pipe_sz += lmem_bytes(tn, max_k, TiuPrec::Int8);
+            }
+            pipe_sz += 2u * align64(div_up(tn, kNpuNum) * max_ng * 4u);
+            pipe_sz += lmem_bytes(tn, max_k, TiuPrec::Bf16);             // dq
+            pipe_sz += lmem_bytes(tn, 1u, TiuPrec::Bf16);                // yt_bf
+            pipe_sz += lmem_bytes(tn, 1u, TiuPrec::Fp32);                // yt_f32
+            uint32_t sg_sz = 0;
+            if (cfg.has_shared_expert && cfg.has_shared_gate) {
+                sg_sz = lmem_bytes(1u, sg_tk, TiuPrec::Bf16) +
+                        2u * lmem_bytes(1u, sg_tk, TiuPrec::Fp32) +
+                        5u * lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            }
+            return work_base + std::max(pipe_sz, sg_sz);
+        };
+
+        const uint32_t tn_cap = std::max<uint32_t>(16u, cfg.max_phase2_tn);
+        uint32_t chosen_tn = 0;
+        for (uint32_t cand : {512u, 256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+            if (cand > tn_cap) continue;
+            uint32_t tn = std::min(cand, max_core_n);
+            if (tn == 0 || (tn % kNpuNum) != 0) continue;
+            if ((max_core_n % tn) == 0 && calc_p2_lmem(tn) <= kLaneSize) {
+                chosen_tn = tn;
+                break;
+            }
+        }
+        if (chosen_tn == 0) {
+            for (uint32_t cand : {512u, 256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+                if (cand > tn_cap) continue;
+                uint32_t tn = std::min(cand, max_core_n);
+                if (tn == 0 || (tn % kNpuNum) != 0) continue;
+                if (calc_p2_lmem(tn) <= kLaneSize) {
+                    chosen_tn = tn;
+                    break;
+                }
+            }
+        }
+        if (chosen_tn == 0) {
+            throw std::runtime_error("emit_moe_ffn_decode_zerobubble_4core: Phase 2 LMEM overflow");
+        }
+
+        uint32_t cur = 0;
+        const uint32_t acc_t_f32 = cur;   cur += lmem_bytes(max_core_n, 1u, TiuPrec::Fp32);
+        const uint32_t res_t_bf = cur;    cur += lmem_bytes(max_core_n, 1u, TiuPrec::Bf16);
+        const uint32_t out_row_bf = cur;  cur += lmem_bytes(1u, max_core_n, TiuPrec::Bf16);
+        const uint32_t ws_eu_row = cur;   cur += lmem_bytes(1u, n_ws_entries * 8u, TiuPrec::Fp32);
+        const uint32_t ws_eu_bc = cur;    cur += lmem_bytes(kNpuNum, n_ws_entries * 8u, TiuPrec::Fp32);
+        const uint32_t x_all_base = cur;
+        uint32_t x_shexp_lmem = 0;
+        if (preload_all_x) {
+            cur += x_all_routed_bytes;
+            if (cfg.has_shared_expert) {
+                x_shexp_lmem = cur;
+                cur += lmem_bytes(1u, cfg.ffn_shexp_size, TiuPrec::Bf16);
+            }
+        } else {
+            cur += lmem_bytes(1u, max_k, TiuPrec::Bf16);
+        }
+
+        // Work area: aliases shared-expert gate prologue (runs BEFORE DownProj loop) and DownProj ping-pong!
+        const uint32_t work_base = cur;
+        uint32_t pcur = work_base;
+        const uint32_t w_one = lmem_bytes(chosen_tn, max_p0, TiuPrec::Int8);
+        const uint32_t w_lmem[2] = {pcur, pcur + w_one}; pcur += 2u * w_one;
+        uint32_t whi_lmem[2] = {0, 0}, u8q_lmem = 0;
+        if (any_split) {
+            uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
+            whi_lmem[0] = pcur; pcur += hi_one;
+            whi_lmem[1] = pcur; pcur += hi_one;
+            u8q_lmem = pcur; pcur += lmem_bytes(chosen_tn, max_k, TiuPrec::Int8);
+        }
+        const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * max_ng * 4u);
+        const uint32_t q_lmem[2] = {pcur, pcur + q_one}; pcur += 2u * q_one;
+        const uint32_t dq_lmem = pcur; pcur += lmem_bytes(chosen_tn, max_k, TiuPrec::Bf16);
+        const uint32_t yt_bf = pcur;   pcur += lmem_bytes(chosen_tn, 1u, TiuPrec::Bf16);
+        const uint32_t yt_f32 = pcur;  pcur += lmem_bytes(chosen_tn, 1u, TiuPrec::Fp32);
+
+        uint32_t sg_xbf = 0, sg_xf = 0, sg_wf = 0, sg_part = 0, sg_t0 = 0, sg_t1 = 0, sg_t2 = 0, sg_t3 = 0;
+        uint32_t scur = work_base;
+        if (cfg.has_shared_expert && cfg.has_shared_gate) {
+            sg_xbf = scur;  scur += lmem_bytes(1u, sg_tk, TiuPrec::Bf16);
+            sg_xf = scur;   scur += lmem_bytes(1u, sg_tk, TiuPrec::Fp32);
+            sg_wf = scur;   scur += lmem_bytes(1u, sg_tk, TiuPrec::Fp32);
+            sg_part = scur; scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            sg_t0 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            sg_t1 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            sg_t2 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            sg_t3 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+        }
+        peak_lmem = std::max(peak_lmem, std::max(pcur, scur));
+
+        struct P2Job {
+            uint8_t tag_w, tag_q;
+            uint64_t off_w, off_q, x_ddr_off;
+            uint32_t K_in, bits, local_n, n_abs, tn;
+            uint32_t x_lmem;
+            uint32_t ws_bc_addr;
+            bool apply_ws;
+            bool need_x_dma;
+        };
+
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            CoreCmdStream& st = cmd_buf.core(c);
+            const uint32_t n_base = core_n_start[c];
+            const uint32_t n_len = core_n_len[c];
+            if (n_len == 0) continue;
+
+            // 1. Load ALL routing weights in 1 burst (when EU-padded) + optional inline shared gate!
+            if (cfg.routing_w_eu_padded) {
+                st.emit_dma_tensor(make_s2l_2d(1u, n_slots * 8u, n_slots * 8u, DmaFormat::Fp32,
+                                               cfg.tag_routing_w, cfg.offset_routing_w, ws_eu_row));
+            } else {
+                for (uint32_t s = 0; s < n_slots; ++s) {
+                    st.emit_dma_tensor(make_s2l_2d(1u, 1u, 1u, DmaFormat::Fp32,
+                                                   cfg.tag_routing_w,
+                                                   cfg.offset_routing_w + static_cast<uint64_t>(s) * 4ULL,
+                                                   ws_eu_row + s * kEuBytes));
+                }
+            }
+            if (cfg.has_shared_expert && cfg.has_shared_gate) {
+                emit_inline_shexp_gate_m1(st, H, cfg.tag_act, cfg.offset_norm_x,
+                                          cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp,
+                                          sg_tk, sg_xbf, sg_xf, sg_wf,
+                                          ws_eu_row + n_slots * kEuBytes,
+                                          sg_part, sg_t0, sg_t1, sg_t2, sg_t3);
+            }
+            // Broadcast all (n_slots [+1]) EU-aligned scalar weights across all 16 lanes in 1 LBc!
+            emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
+
+            // 2. Preload ALL x_swiglu[0..k-1] (+ shexp_swiglu) & init acc_t_f32 from hidden (exact order as CB!)
+            if (preload_all_x) {
+                st.emit_dma_tensor(make_s2l_2d(1u, n_slots * cfg.ffn_exp_size,
+                                               n_slots * cfg.ffn_exp_size, DmaFormat::Bf16,
+                                               cfg.tag_act, cfg.offset_moe_swiglu, x_all_base));
+                if (cfg.has_shared_expert) {
+                    st.emit_dma_tensor(make_s2l_2d(1u, cfg.ffn_shexp_size, cfg.ffn_shexp_size,
+                                                   DmaFormat::Bf16, cfg.tag_act, cfg.offset_shexp_swiglu,
+                                                   x_shexp_lmem));
+                }
+            }
+            if (cfg.fuse_residual_add) {
+                st.emit_dma_tensor(make_s2l_2d(n_len, 1u, 1u, DmaFormat::Bf16,
+                                               cfg.tag_act,
+                                               cfg.offset_hidden + static_cast<uint64_t>(n_base) * 2ULL,
+                                               res_t_bf));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, n_len, 1u, acc_t_f32, res_t_bf);
+            } else {
+                emit_ar_zero_f32(st, n_len, 1u, acc_t_f32);
+            }
+
+            // 3. Build flat cross-expert DownProj job queue
+            std::vector<P2Job> jobs;
+            jobs.reserve((n_slots + 1u) * div_up(n_len, chosen_tn));
+            for (uint32_t s = 0; s < n_slots; ++s) {
+                const auto& sl = cfg.slots[s];
+                const uint64_t x_off = cfg.offset_moe_swiglu + static_cast<uint64_t>(s) * cfg.ffn_exp_size * 2ULL;
+                const uint32_t xl = preload_all_x ? (x_all_base + s * cfg.ffn_exp_size * 2u) : x_all_base;
+                for (uint32_t ln = 0; ln < n_len; ln += chosen_tn) {
+                    uint32_t tn = std::min(chosen_tn, n_len - ln);
+                    jobs.push_back(P2Job{
+                        sl.tag_down_w, sl.tag_down_q, sl.offset_down_w, sl.offset_down_q, x_off,
+                        cfg.ffn_exp_size, cfg.down_bits, ln, n_base + ln, tn,
+                        xl, ws_eu_bc + s * kEuBytes, /*apply_ws=*/true,
+                        /*need_x_dma=*/(!preload_all_x && ln == 0)
+                    });
+                }
+            }
+            if (cfg.has_shared_expert) {
+                const uint32_t xl = preload_all_x ? x_shexp_lmem : x_all_base;
+                for (uint32_t ln = 0; ln < n_len; ln += chosen_tn) {
+                    uint32_t tn = std::min(chosen_tn, n_len - ln);
+                    jobs.push_back(P2Job{
+                        cfg.tag_shexp_weights, cfg.tag_shexp_weights,
+                        cfg.offset_shexp_down_w, cfg.offset_shexp_down_q, cfg.offset_shexp_swiglu,
+                        cfg.ffn_shexp_size, cfg.shexp_down_bits, ln, n_base + ln, tn,
+                        xl, ws_eu_bc + n_slots * kEuBytes, /*apply_ws=*/cfg.has_shared_gate,
+                        /*need_x_dma=*/(!preload_all_x && ln == 0)
+                    });
+                }
+            }
+
+            auto load_p2_w = [&](const P2Job& jb, uint32_t buf) {
+                const uint32_t p0 = plane0_k_bytes(jb.K_in, jb.bits);
+                const uint32_t p1 = plane1_k_bytes(jb.K_in, jb.bits);
+                const uint32_t ng = jb.K_in / cfg.group_size;
+                st.emit_dma_tensor(make_s2l_2d(jb.tn, p0, p0, DmaFormat::Int8,
+                                               jb.tag_w, jb.off_w + static_cast<uint64_t>(jb.n_abs) * p0,
+                                               w_lmem[buf]));
+                if (p1 > 0) {
+                    const uint64_t p1_base = jb.off_w + static_cast<uint64_t>(H) * p0;
+                    st.emit_dma_tensor(make_s2l_2d(jb.tn, p1, p1, DmaFormat::Int8,
+                                                   jb.tag_w, p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
+                                                   whi_lmem[buf]));
+                }
+                st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng, ng, jb.tag_q, jb.off_q,
+                                                     jb.n_abs, 0, q_lmem[buf]));
+            };
+
+            // Prologue: prefetch W_down(job 0) into buf 0
+            load_p2_w(jobs[0], 0);
+            for (size_t j = 0; j < jobs.size(); ++j) {
+                const auto& jb = jobs[j];
+                const uint32_t buf = static_cast<uint32_t>(j & 1u);
+                if (jb.need_x_dma) {
+                    st.emit_dma_tensor(make_s2l_2d(1u, jb.K_in, jb.K_in, DmaFormat::Bf16,
+                                                   cfg.tag_act, jb.x_ddr_off, jb.x_lmem));
+                }
+
+                st.parallel_begin();
+                if (j + 1 < jobs.size()) {
+                    load_p2_w(jobs[j + 1], static_cast<uint32_t>((j + 1) & 1u));
+                }
+
+                emit_dequant_weight_tile_lmem(st, jb.tn, jb.K_in, cfg.group_size, jb.bits, false,
+                                              w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem);
+                // Match CB/Prefill DownProj BF16 rounding + 16-lane FP32 weighted accum -> bit-exact vs B=2..8!
+                st.emit_mm2(make_mm2_nt(jb.tn, jb.K_in, 1u, dq_lmem, jb.x_lmem, yt_bf, false, TiuPrec::Bf16));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, jb.tn, 1u, yt_f32, yt_bf);
+                if (jb.apply_ws) {
+                    emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, jb.tn, 1u, yt_f32, yt_f32, jb.ws_bc_addr);
+                }
+                const uint32_t acc_tile = acc_t_f32 + (jb.local_n / kNpuNum) * kEuBytes;
+                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, jb.tn, 1u, acc_tile, acc_tile, yt_f32);
+                st.parallel_end();
+            }
+
+            // 4. 16-lane Cast BF16 + Single WcTs + 1 contiguous L2S store!
+            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, n_len, 1u, res_t_bf, acc_t_f32);
+            st.emit_cw_bc(make_wc_ts_1d(n_len, res_t_bf, out_row_bf, TiuPrec::Bf16));
+            st.emit_dma_tensor(make_l2s_2d(1u, n_len, H, DmaFormat::Bf16,
+                                           out_row_bf, cfg.tag_act,
+                                           out_ddr_off + static_cast<uint64_t>(n_base) * 2ULL));
+        }
+    }
+
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(next_msg());
+    }
+    return peak_lmem;
+}
+
+uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
+                                      const MoeFfnDecodeConfig& cfg,
+                                      std::function<uint16_t()>& next_msg) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const uint32_t n_slots = static_cast<uint32_t>(cfg.slots.size());
+    if (num_cores <= 1u || (n_slots % num_cores) != 0 || cfg.offset_ep_partial == 0) {
+        return emit_moe_ffn_decode_zerobubble_4core(cmd_buf, cfg, next_msg);
+    }
+
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t E_ffn = cfg.ffn_exp_size;
+    const uint32_t e_per_core = n_slots / num_cores;
+    const uint32_t ng_h = H / cfg.group_size;
+    const uint32_t ng_e = E_ffn / cfg.group_size;
+    const uint64_t out_ddr_off = (cfg.offset_out == UINT64_MAX) ? cfg.offset_hidden : cfg.offset_out;
+
+    // Verify all routed slots have matching gate/up tags
+    for (const auto& sl : cfg.slots) {
+        if (sl.tag_gate_w != sl.tag_up_w || sl.tag_gate_q != sl.tag_up_q) {
+            throw std::invalid_argument("MoeFfnDecodeConfig: gate and up tags must match per slot");
+        }
+    }
+
+    // Check Stage A LMEM fit (SwiGLU stays in LMEM -> zero DDR intermediate for routed experts!)
+    uint32_t sw_p0 = std::max(plane0_k_bytes(H, cfg.gate_bits), plane0_k_bytes(H, cfg.up_bits));
+    uint32_t sw_p1 = std::max(plane1_k_bytes(H, cfg.gate_bits), plane1_k_bytes(H, cfg.up_bits));
+    if (cfg.has_shared_expert) {
+        sw_p0 = std::max(sw_p0, std::max(plane0_k_bytes(H, cfg.shexp_gate_bits),
+                                         plane0_k_bytes(H, cfg.shexp_up_bits)));
+        sw_p1 = std::max(sw_p1, std::max(plane1_k_bytes(H, cfg.shexp_gate_bits),
+                                         plane1_k_bytes(H, cfg.shexp_up_bits)));
+    }
+    const uint32_t dn_p0 = plane0_k_bytes(E_ffn, cfg.down_bits);
+    const uint32_t dn_p1 = plane1_k_bytes(E_ffn, cfg.down_bits);
+
+    uint32_t sh_n_start[kCoreNum] = {0}, sh_n_len[kCoreNum] = {0};
+    uint32_t max_sh_n = 0;
+    if (cfg.has_shared_expert) {
+        partition_cores(cfg.ffn_shexp_size, num_cores, sh_n_start, sh_n_len, /*prefer_multiple_16=*/true);
+        max_sh_n = *std::max_element(sh_n_len, sh_n_len + num_cores);
+    }
+
+    auto calc_ep_a = [&](uint32_t tn_sw, uint32_t tn_dn) -> uint32_t {
+        uint32_t cur = 0;
+        cur += lmem_bytes(1u, H, TiuPrec::Bf16);                 // x_norm [1, H]
+        cur += lmem_bytes(1u, E_ffn, TiuPrec::Bf16);             // swiglu_lmem [1, E_ffn]
+        cur += lmem_bytes(1u, n_slots * 8u, TiuPrec::Fp32);      // ws_eu_row
+        cur += lmem_bytes(kNpuNum, n_slots * 8u, TiuPrec::Fp32); // ws_eu_bc
+        cur += lmem_bytes(H, 1u, TiuPrec::Fp32);                 // acc_t_f32 [H, 1]
+        cur += lmem_bytes(1u, H, TiuPrec::Fp32);                 // part_row_f32 [1, H]
+        uint32_t w_one = std::max(lmem_bytes(tn_sw, sw_p0, TiuPrec::Int8),
+                                  lmem_bytes(tn_dn, dn_p0, TiuPrec::Int8));
+        cur += 2u * w_one;
+        uint32_t hi_one = std::max(sw_p1 ? lmem_bytes(tn_sw, sw_p1, TiuPrec::Int8) : 0u,
+                                   dn_p1 ? lmem_bytes(tn_dn, dn_p1, TiuPrec::Int8) : 0u);
+        if (hi_one > 0) {
+            cur += 2u * hi_one;
+            cur += std::max(sw_p1 ? lmem_bytes(tn_sw, H, TiuPrec::Int8) : 0u,
+                            dn_p1 ? lmem_bytes(tn_dn, E_ffn, TiuPrec::Int8) : 0u);
+        }
+        uint32_t q_one = std::max(align64(div_up(tn_sw, kNpuNum) * ng_h * 4u),
+                                  align64(div_up(tn_dn, kNpuNum) * ng_e * 4u));
+        cur += 2u * q_one;
+        uint32_t dq_sw = std::max(lmem_bytes(tn_sw, H, TiuPrec::Bf16),
+                                  6u * align64(div_up(tn_sw, kNpuNum) * kEuBytes));
+        uint32_t dq_dn = lmem_bytes(tn_dn, E_ffn, TiuPrec::Bf16);
+        cur += std::max(dq_sw, dq_dn);
+        cur += 2u * align64(div_up(tn_sw, kNpuNum) * kEuBytes);  // gate_bf, up_bf
+        cur += lmem_bytes(tn_dn, 1u, TiuPrec::Bf16);             // yt_bf
+        cur += lmem_bytes(tn_dn, 1u, TiuPrec::Fp32);             // yt_f32
+        if (cfg.has_shared_expert) {
+            cur += 2u * align64(bf16_eu_stride(tn_sw) * 2u);     // sh_y_out[2]
+        }
+        return cur;
+    };
+
+    uint32_t tn_sw = 0, tn_dn = 0;
+    const uint32_t dn_cap = std::max<uint32_t>(16u, cfg.max_phase2_tn);
+    for (uint32_t csw : {256u, 192u, 128u, 96u, 64u, 32u, 16u}) {
+        if (csw > E_ffn || (E_ffn % csw) != 0) continue;
+        if (cfg.has_shared_expert && max_sh_n > 0 && csw > max_sh_n && (max_sh_n % kNpuNum) == 0) continue;
+        for (uint32_t cdn : {512u, 256u, 128u, 64u, 32u, 16u}) {
+            if (cdn > dn_cap || cdn > H || (H % cdn) != 0) continue;
+            // Prefer even tile count for clean zero-bubble handoff into next expert's W_gate[0]
+            if (calc_ep_a(csw, cdn) <= kLaneSize) {
+                tn_sw = csw;
+                tn_dn = cdn;
+                break;
+            }
+        }
+        if (tn_sw > 0) break;
+    }
+    if (tn_sw == 0 || tn_dn == 0) {
+        return emit_moe_ffn_decode_zerobubble_4core(cmd_buf, cfg, next_msg);
+    }
+
+    uint32_t peak_lmem = 0;
+
+    // ------------------------------------------------------------------------
+    // Stage A: Each core runs its own k/4 complete routed experts (SwiGLU in LMEM -> DownProj)
+    //          + stores part_c[H] FP32 overlapped with optional Shared Expert SwiGLU!
+    // ------------------------------------------------------------------------
+    {
+        uint32_t cur = 0;
+        const uint32_t x_norm = cur;       cur += lmem_bytes(1u, H, TiuPrec::Bf16);
+        const uint32_t swiglu_lmem = cur;  cur += lmem_bytes(1u, E_ffn, TiuPrec::Bf16);
+        const uint32_t ws_eu_row = cur;    cur += lmem_bytes(1u, n_slots * 8u, TiuPrec::Fp32);
+        const uint32_t ws_eu_bc = cur;     cur += lmem_bytes(kNpuNum, n_slots * 8u, TiuPrec::Fp32);
+        const uint32_t acc_t_f32 = cur;    cur += lmem_bytes(H, 1u, TiuPrec::Fp32);
+        const uint32_t part_row_f32 = cur; cur += lmem_bytes(1u, H, TiuPrec::Fp32);
+        const uint32_t w_one = std::max(lmem_bytes(tn_sw, sw_p0, TiuPrec::Int8),
+                                        lmem_bytes(tn_dn, dn_p0, TiuPrec::Int8));
+        const uint32_t w_lmem[2] = {cur, cur + w_one}; cur += 2u * w_one;
+        uint32_t whi_lmem[2] = {0, 0}, u8q_lmem = 0;
+        const uint32_t hi_one = std::max(sw_p1 ? lmem_bytes(tn_sw, sw_p1, TiuPrec::Int8) : 0u,
+                                         dn_p1 ? lmem_bytes(tn_dn, dn_p1, TiuPrec::Int8) : 0u);
+        if (hi_one > 0) {
+            whi_lmem[0] = cur; cur += hi_one;
+            whi_lmem[1] = cur; cur += hi_one;
+            u8q_lmem = cur;
+            cur += std::max(sw_p1 ? lmem_bytes(tn_sw, H, TiuPrec::Int8) : 0u,
+                            dn_p1 ? lmem_bytes(tn_dn, E_ffn, TiuPrec::Int8) : 0u);
+        }
+        const uint32_t q_one = std::max(align64(div_up(tn_sw, kNpuNum) * ng_h * 4u),
+                                        align64(div_up(tn_dn, kNpuNum) * ng_e * 4u));
+        const uint32_t q_lmem[2] = {cur, cur + q_one}; cur += 2u * q_one;
+        const uint32_t sw_one = align64(div_up(tn_sw, kNpuNum) * kEuBytes);
+        const uint32_t dq_sw_addr = cur;
+        cur += std::max(std::max(lmem_bytes(tn_sw, H, TiuPrec::Bf16), 6u * sw_one),
+                        lmem_bytes(tn_dn, E_ffn, TiuPrec::Bf16));
+        const uint32_t yt_sw_one = align64(div_up(tn_sw, kNpuNum) * kEuBytes);
+        const uint32_t gate_bf = cur; cur += yt_sw_one;
+        const uint32_t up_bf = cur;   cur += yt_sw_one;
+        const uint32_t yt_bf = cur;   cur += lmem_bytes(tn_dn, 1u, TiuPrec::Bf16);
+        const uint32_t yt_f32 = cur;  cur += lmem_bytes(tn_dn, 1u, TiuPrec::Fp32);
+        uint32_t sh_y_out[2] = {0, 0};
+        if (cfg.has_shared_expert) {
+            uint32_t sy = align64(bf16_eu_stride(tn_sw) * 2u);
+            sh_y_out[0] = cur; cur += sy;
+            sh_y_out[1] = cur; cur += sy;
+        }
+        peak_lmem = std::max(peak_lmem, cur);
+
+        const uint32_t num_sw_tiles = E_ffn / tn_sw;
+        const uint32_t num_dn_tiles = H / tn_dn;
+        const bool even_dn_tiles = ((num_dn_tiles & 1u) == 0);
+
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            CoreCmdStream& st = cmd_buf.core(c);
+            const uint32_t s_begin = c * e_per_core;
+
+            // Load X[1, H] ONCE + routing weights ONCE + zero acc_t_f32[H, 1]!
+            st.emit_dma_tensor(make_s2l_2d(1u, H, H, DmaFormat::Bf16, cfg.tag_act, cfg.offset_norm_x, x_norm));
+            if (cfg.routing_w_eu_padded) {
+                st.emit_dma_tensor(make_s2l_2d(1u, n_slots * 8u, n_slots * 8u, DmaFormat::Fp32,
+                                               cfg.tag_routing_w, cfg.offset_routing_w, ws_eu_row));
+            } else {
+                for (uint32_t s = 0; s < n_slots; ++s) {
+                    st.emit_dma_tensor(make_s2l_2d(1u, 1u, 1u, DmaFormat::Fp32,
+                                                   cfg.tag_routing_w,
+                                                   cfg.offset_routing_w + static_cast<uint64_t>(s) * 4ULL,
+                                                   ws_eu_row + s * kEuBytes));
+                }
+            }
+            emit_lane_bcast_f32(st, n_slots * 8u, ws_eu_bc, ws_eu_row);
+            emit_ar_zero_f32(st, H, 1u, acc_t_f32);
+
+            auto load_sw_w = [&](uint8_t tag_w, uint8_t tag_q, uint64_t off_w, uint64_t off_q,
+                                 uint32_t N_tot, uint32_t n_abs, uint32_t tn, uint32_t bits, uint32_t buf) {
+                const uint32_t p0 = plane0_k_bytes(H, bits);
+                const uint32_t p1 = plane1_k_bytes(H, bits);
+                st.emit_dma_tensor(make_s2l_2d(tn, p0, p0, DmaFormat::Int8,
+                                               tag_w, off_w + static_cast<uint64_t>(n_abs) * p0,
+                                               w_lmem[buf]));
+                if (p1 > 0) {
+                    const uint64_t p1_base = off_w + static_cast<uint64_t>(N_tot) * p0;
+                    st.emit_dma_tensor(make_s2l_2d(tn, p1, p1, DmaFormat::Int8,
+                                                   tag_w, p1_base + static_cast<uint64_t>(n_abs) * p1,
+                                                   whi_lmem[buf]));
+                }
+                st.emit_dma_tensor(make_s2l_scale_zp(tn, ng_h, ng_h, tag_q, off_q, n_abs, 0, q_lmem[buf]));
+            };
+            auto load_dn_w = [&](const MoeDecodeExpertSlot& sl, uint32_t n_abs, uint32_t tn, uint32_t buf) {
+                st.emit_dma_tensor(make_s2l_2d(tn, dn_p0, dn_p0, DmaFormat::Int8,
+                                               sl.tag_down_w,
+                                               sl.offset_down_w + static_cast<uint64_t>(n_abs) * dn_p0,
+                                               w_lmem[buf]));
+                if (dn_p1 > 0) {
+                    const uint64_t p1_base = sl.offset_down_w + static_cast<uint64_t>(H) * dn_p0;
+                    st.emit_dma_tensor(make_s2l_2d(tn, dn_p1, dn_p1, DmaFormat::Int8,
+                                                   sl.tag_down_w, p1_base + static_cast<uint64_t>(n_abs) * dn_p1,
+                                                   whi_lmem[buf]));
+                }
+                st.emit_dma_tensor(make_s2l_scale_zp(tn, ng_e, ng_e, sl.tag_down_q, sl.offset_down_q,
+                                                     n_abs, 0, q_lmem[buf]));
+            };
+
+            bool gate0_prefetched = false;
+            for (uint32_t le = 0; le < e_per_core; ++le) {
+                const uint32_t s = s_begin + le;
+                const auto& sl = cfg.slots[s];
+
+                if (!gate0_prefetched) {
+                    load_sw_w(sl.tag_gate_w, sl.tag_gate_q, sl.offset_gate_w, sl.offset_gate_q,
+                              E_ffn, 0, tn_sw, cfg.gate_bits, 0);
+                }
+                gate0_prefetched = false;
+
+                // 1. Complete Expert `s` FusedSwiGLU -> writes DIRECTLY into swiglu_lmem[1, E_ffn]!
+                for (uint32_t t = 0; t < num_sw_tiles; ++t) {
+                    const uint32_t n_off = t * tn_sw;
+                    st.parallel_begin();
+                    load_sw_w(sl.tag_up_w, sl.tag_up_q, sl.offset_up_w, sl.offset_up_q,
+                              E_ffn, n_off, tn_sw, cfg.up_bits, 1);
+                    emit_dequant_weight_tile_lmem(st, tn_sw, H, cfg.group_size, cfg.gate_bits, false,
+                                                  w_lmem[0], whi_lmem[0], u8q_lmem, q_lmem[0], dq_sw_addr);
+                    st.emit_mm2(make_mm2_nt(tn_sw, H, 1u, dq_sw_addr, x_norm, gate_bf, false, TiuPrec::Bf16));
+                    st.parallel_end();
+
+                    st.parallel_begin();
+                    if (t + 1 < num_sw_tiles) {
+                        load_sw_w(sl.tag_gate_w, sl.tag_gate_q, sl.offset_gate_w, sl.offset_gate_q,
+                                  E_ffn, (t + 1) * tn_sw, tn_sw, cfg.gate_bits, 0);
+                    } else {
+                        // Zero-bubble handoff: prefetch W_down(s, tile 0) into w_lmem[0]!
+                        load_dn_w(sl, 0, tn_dn, 0);
+                    }
+                    emit_dequant_weight_tile_lmem(st, tn_sw, H, cfg.group_size, cfg.up_bits, false,
+                                                  w_lmem[1], whi_lmem[1], u8q_lmem, q_lmem[1], dq_sw_addr);
+                    st.emit_mm2(make_mm2_nt(tn_sw, H, 1u, dq_sw_addr, x_norm, up_bf, false, TiuPrec::Bf16));
+                    emit_lmem_swiglu_transposed(st, tn_sw, 1u, gate_bf, up_bf, dq_sw_addr, sw_one,
+                                                swiglu_lmem + n_off * 2u);
+                    st.parallel_end();
+                }
+
+                // 2. Complete Expert `s` DownProj reading directly from swiglu_lmem -> acc_t_f32[H, 1]!
+                for (uint32_t t = 0; t < num_dn_tiles; ++t) {
+                    const uint32_t n_off = t * tn_dn;
+                    const uint32_t buf = t & 1u;
+
+                    st.parallel_begin();
+                    if (t + 1 < num_dn_tiles) {
+                        load_dn_w(sl, (t + 1) * tn_dn, tn_dn, (t + 1) & 1u);
+                    } else if (even_dn_tiles && le + 1 < e_per_core) {
+                        const auto& nsl = cfg.slots[s + 1];
+                        load_sw_w(nsl.tag_gate_w, nsl.tag_gate_q, nsl.offset_gate_w, nsl.offset_gate_q,
+                                  E_ffn, 0, tn_sw, cfg.gate_bits, 0);
+                        gate0_prefetched = true;
+                    } else if (even_dn_tiles && cfg.has_shared_expert && sh_n_len[c] > 0) {
+                        uint32_t stn = std::min(tn_sw, sh_n_len[c]);
+                        load_sw_w(cfg.tag_shexp_weights, cfg.tag_shexp_weights,
+                                  cfg.offset_shexp_gate_w, cfg.offset_shexp_gate_q,
+                                  cfg.ffn_shexp_size, sh_n_start[c], stn, cfg.shexp_gate_bits, 0);
+                        gate0_prefetched = true;
+                    }
+
+                    emit_dequant_weight_tile_lmem(st, tn_dn, E_ffn, cfg.group_size, cfg.down_bits, false,
+                                                  w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_sw_addr);
+                    st.emit_mm2(make_mm2_nt(tn_dn, E_ffn, 1u, dq_sw_addr, swiglu_lmem, yt_bf, false, TiuPrec::Bf16));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn_dn, 1u, yt_f32, yt_bf);
+                    emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, tn_dn, 1u,
+                                     yt_f32, yt_f32, ws_eu_bc + s * kEuBytes);
+                    const uint32_t acc_tile = acc_t_f32 + (n_off / kNpuNum) * kEuBytes;
+                    emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tn_dn, 1u, acc_tile, acc_tile, yt_f32);
+                    st.parallel_end();
+                }
+            }
+
+            // Convert Core `c`'s partial sum [H, 1] -> [1, H] FP32
+            st.emit_cw_bc(make_wc_ts_1d(H, acc_t_f32, part_row_f32, TiuPrec::Fp32));
+            const uint64_t part_ddr = cfg.offset_ep_partial + static_cast<uint64_t>(c) * H * 4ULL;
+
+            if (cfg.has_shared_expert && sh_n_len[c] > 0) {
+                const uint32_t num_sh_tiles = div_up(sh_n_len[c], tn_sw);
+                if (!gate0_prefetched) {
+                    uint32_t stn = std::min(tn_sw, sh_n_len[c]);
+                    load_sw_w(cfg.tag_shexp_weights, cfg.tag_shexp_weights,
+                              cfg.offset_shexp_gate_w, cfg.offset_shexp_gate_q,
+                              cfg.ffn_shexp_size, sh_n_start[c], stn, cfg.shexp_gate_bits, 0);
+                }
+                for (uint32_t t = 0; t < num_sh_tiles; ++t) {
+                    const uint32_t ln = t * tn_sw;
+                    const uint32_t stn = std::min(tn_sw, sh_n_len[c] - ln);
+                    const uint32_t n_abs = sh_n_start[c] + ln;
+                    const uint32_t oslot = t & 1u;
+
+                    st.parallel_begin();
+                    if (t == 0) {
+                        // Overlap storing Core `c`'s 8 KiB partial sum with SharedExp gate(0)!
+                        st.emit_dma_tensor(make_l2s_2d(1u, H, H, DmaFormat::Fp32,
+                                                       part_row_f32, cfg.tag_act, part_ddr));
+                    } else {
+                        uint32_t pln = (t - 1) * tn_sw;
+                        uint32_t pstn = std::min(tn_sw, sh_n_len[c] - pln);
+                        st.emit_dma_tensor(make_l2s_2d(1u, pstn, cfg.ffn_shexp_size, DmaFormat::Bf16,
+                                                       sh_y_out[(t - 1) & 1u], cfg.tag_act,
+                                                       cfg.offset_shexp_swiglu +
+                                                           static_cast<uint64_t>(sh_n_start[c] + pln) * 2ULL));
+                    }
+                    load_sw_w(cfg.tag_shexp_weights, cfg.tag_shexp_weights,
+                              cfg.offset_shexp_up_w, cfg.offset_shexp_up_q,
+                              cfg.ffn_shexp_size, n_abs, stn, cfg.shexp_up_bits, 1);
+
+                    emit_dequant_weight_tile_lmem(st, stn, H, cfg.group_size, cfg.shexp_gate_bits, false,
+                                                  w_lmem[0], whi_lmem[0], u8q_lmem, q_lmem[0], dq_sw_addr);
+                    st.emit_mm2(make_mm2_nt(stn, H, 1u, dq_sw_addr, x_norm, gate_bf, false, TiuPrec::Bf16));
+                    st.parallel_end();
+
+                    st.parallel_begin();
+                    if (t + 1 < num_sh_tiles) {
+                        uint32_t nln = (t + 1) * tn_sw;
+                        uint32_t nstn = std::min(tn_sw, sh_n_len[c] - nln);
+                        load_sw_w(cfg.tag_shexp_weights, cfg.tag_shexp_weights,
+                                  cfg.offset_shexp_gate_w, cfg.offset_shexp_gate_q,
+                                  cfg.ffn_shexp_size, sh_n_start[c] + nln, nstn, cfg.shexp_gate_bits, 0);
+                    }
+                    emit_dequant_weight_tile_lmem(st, stn, H, cfg.group_size, cfg.shexp_up_bits, false,
+                                                  w_lmem[1], whi_lmem[1], u8q_lmem, q_lmem[1], dq_sw_addr);
+                    st.emit_mm2(make_mm2_nt(stn, H, 1u, dq_sw_addr, x_norm, up_bf, false, TiuPrec::Bf16));
+                    emit_lmem_swiglu_transposed(st, stn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, sh_y_out[oslot]);
+                    st.parallel_end();
+                }
+                const uint32_t lln = (num_sh_tiles - 1) * tn_sw;
+                const uint32_t lstn = std::min(tn_sw, sh_n_len[c] - lln);
+                st.emit_dma_tensor(make_l2s_2d(1u, lstn, cfg.ffn_shexp_size, DmaFormat::Bf16,
+                                               sh_y_out[(num_sh_tiles - 1) & 1u], cfg.tag_act,
+                                               cfg.offset_shexp_swiglu +
+                                                   static_cast<uint64_t>(sh_n_start[c] + lln) * 2ULL));
+            } else {
+                st.emit_dma_tensor(make_l2s_2d(1u, H, H, DmaFormat::Fp32,
+                                               part_row_f32, cfg.tag_act, part_ddr));
+            }
+        }
+    }
+
+    // SINGLE 4-core barrier before lightweight partial reduction (+ optional SharedExp DownProj)!
+    cmd_buf.emit_all_cores_barrier(next_msg());
+
+    // ------------------------------------------------------------------------
+    // Stage B: N-Core Partial Sum Reduction (+ optional Gated SharedExp DownProj + ResidualAdd2)
+    // ------------------------------------------------------------------------
+    {
+        uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
+        partition_cores(H, num_cores, core_n_start, core_n_len, /*prefer_multiple_16=*/true);
+        const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
+
+        const uint32_t sh_k = cfg.has_shared_expert ? cfg.ffn_shexp_size : 64u;
+        const uint32_t sh_p0 = cfg.has_shared_expert ? plane0_k_bytes(sh_k, cfg.shexp_down_bits) : 0u;
+        const uint32_t sh_p1 = cfg.has_shared_expert ? plane1_k_bytes(sh_k, cfg.shexp_down_bits) : 0u;
+        const uint32_t sh_ng = sh_k / cfg.group_size;
+        const uint32_t sg_tk = std::min<uint32_t>(H, 2048u);
+
+        uint32_t sh_tn = std::min<uint32_t>(max_core_n, std::max<uint32_t>(16u, cfg.max_phase2_tn));
+        if (cfg.has_shared_expert) {
+            for (uint32_t cand : {512u, 256u, 128u, 64u, 32u, 16u}) {
+                if (cand > cfg.max_phase2_tn || cand > max_core_n || (max_core_n % cand) != 0) continue;
+                uint32_t est = 3u * lmem_bytes(1u, max_core_n, TiuPrec::Fp32) +
+                               lmem_bytes(1u, max_core_n, TiuPrec::Bf16) +
+                               lmem_bytes(1u, sh_k, TiuPrec::Bf16) +
+                               2u * lmem_bytes(cand, sh_p0, TiuPrec::Int8) +
+                               (sh_p1 ? (2u * lmem_bytes(cand, sh_p1, TiuPrec::Int8) +
+                                         lmem_bytes(cand, sh_k, TiuPrec::Int8)) : 0u) +
+                               2u * align64(div_up(cand, kNpuNum) * sh_ng * 4u) +
+                               lmem_bytes(cand, sh_k, TiuPrec::Bf16) +
+                               lmem_bytes(cand, 1u, TiuPrec::Fp32) +
+                               lmem_bytes(1u, cand, TiuPrec::Fp32) +
+                               lmem_bytes(1u, sg_tk, TiuPrec::Bf16) +
+                               2u * lmem_bytes(1u, sg_tk, TiuPrec::Fp32) +
+                               8u * lmem_bytes(kNpuNum, 1u, TiuPrec::Fp32);
+                if (est <= kLaneSize) {
+                    sh_tn = cand;
+                    break;
+                }
+            }
+        }
+
+        uint32_t cur = 0;
+        const uint32_t acc_row = cur; cur += lmem_bytes(1u, max_core_n, TiuPrec::Fp32);
+        const uint32_t tmp_row = cur; cur += lmem_bytes(1u, max_core_n, TiuPrec::Fp32);
+        const uint32_t res_bf = cur;  cur += lmem_bytes(1u, max_core_n, TiuPrec::Bf16);
+        uint32_t sh_x = 0, sh_ws_row = 0, sh_ws_bc = 0;
+        uint32_t sh_w[2] = {0, 0}, sh_whi[2] = {0, 0}, sh_u8q = 0, sh_q[2] = {0, 0};
+        uint32_t sh_dq = 0, sh_yt_bf = 0, sh_yt_f = 0, sh_acc_t = 0;
+        uint32_t sg_xbf = 0, sg_xf = 0, sg_wf = 0, sg_part = 0, sg_t0 = 0, sg_t1 = 0, sg_t2 = 0, sg_t3 = 0;
+        if (cfg.has_shared_expert) {
+            sh_x = cur;      cur += lmem_bytes(1u, sh_k, TiuPrec::Bf16);
+            sh_ws_row = cur; cur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            sh_ws_bc = cur;  cur += lmem_bytes(kNpuNum, 1u, TiuPrec::Fp32);
+            sh_acc_t = cur;  cur += lmem_bytes(max_core_n, 1u, TiuPrec::Fp32);
+            const uint32_t wbase = cur;
+            uint32_t pcur = wbase;
+            uint32_t w1 = lmem_bytes(sh_tn, sh_p0, TiuPrec::Int8);
+            sh_w[0] = pcur; pcur += w1;
+            sh_w[1] = pcur; pcur += w1;
+            if (sh_p1 > 0) {
+                uint32_t h1 = lmem_bytes(sh_tn, sh_p1, TiuPrec::Int8);
+                sh_whi[0] = pcur; pcur += h1;
+                sh_whi[1] = pcur; pcur += h1;
+                sh_u8q = pcur; pcur += lmem_bytes(sh_tn, sh_k, TiuPrec::Int8);
+            }
+            uint32_t q1 = align64(div_up(sh_tn, kNpuNum) * sh_ng * 4u);
+            sh_q[0] = pcur; pcur += q1;
+            sh_q[1] = pcur; pcur += q1;
+            sh_dq = pcur;    pcur += lmem_bytes(sh_tn, sh_k, TiuPrec::Bf16);
+            sh_yt_bf = pcur; pcur += lmem_bytes(sh_tn, 1u, TiuPrec::Bf16);
+            sh_yt_f = pcur;  pcur += lmem_bytes(sh_tn, 1u, TiuPrec::Fp32);
+
+            uint32_t scur = wbase;
+            if (cfg.has_shared_gate) {
+                sg_xbf = scur;  scur += lmem_bytes(1u, sg_tk, TiuPrec::Bf16);
+                sg_xf = scur;   scur += lmem_bytes(1u, sg_tk, TiuPrec::Fp32);
+                sg_wf = scur;   scur += lmem_bytes(1u, sg_tk, TiuPrec::Fp32);
+                sg_part = scur; scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+                sg_t0 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+                sg_t1 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+                sg_t2 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+                sg_t3 = scur;   scur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+            }
+            cur = std::max(pcur, scur);
+        }
+        peak_lmem = std::max(peak_lmem, cur);
+
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            CoreCmdStream& st = cmd_buf.core(c);
+            const uint32_t n_base = core_n_start[c];
+            const uint32_t n_len = core_n_len[c];
+            if (n_len == 0) continue;
+
+            // Reduce part_0 + ... + part_{num_cores-1} (+ hidden if fuse_residual_add)
+            st.emit_dma_tensor(make_s2l_2d(1u, n_len, H, DmaFormat::Fp32, cfg.tag_act,
+                                           cfg.offset_ep_partial + static_cast<uint64_t>(n_base) * 4ULL,
+                                           acc_row));
+            for (uint32_t pc = 1u; pc < num_cores; ++pc) {
+                st.emit_dma_tensor(make_s2l_2d(1u, n_len, H, DmaFormat::Fp32, cfg.tag_act,
+                                               cfg.offset_ep_partial +
+                                                   (static_cast<uint64_t>(pc) * H + n_base) * 4ULL,
+                                               tmp_row));
+                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, 1u, n_len, acc_row, acc_row, tmp_row);
+            }
+            if (cfg.fuse_residual_add) {
+                st.emit_dma_tensor(make_s2l_2d(1u, n_len, H, DmaFormat::Bf16, cfg.tag_act,
+                                               cfg.offset_hidden + static_cast<uint64_t>(n_base) * 2ULL,
+                                               res_bf));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, n_len, tmp_row, res_bf);
+                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, 1u, n_len, acc_row, acc_row, tmp_row);
+            }
+
+            if (cfg.has_shared_expert) {
+                if (cfg.has_shared_gate) {
+                    emit_inline_shexp_gate_m1(st, H, cfg.tag_act, cfg.offset_norm_x,
+                                              cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp,
+                                              sg_tk, sg_xbf, sg_xf, sg_wf,
+                                              sh_ws_row, sg_part, sg_t0, sg_t1, sg_t2, sg_t3);
+                    emit_lane_bcast_f32(st, 1u, sh_ws_bc, sh_ws_row);
+                }
+                st.emit_dma_tensor(make_s2l_2d(1u, sh_k, sh_k, DmaFormat::Bf16,
+                                               cfg.tag_act, cfg.offset_shexp_swiglu, sh_x));
+
+                const uint32_t n_tiles = div_up(n_len, sh_tn);
+                auto load_sh_dn = [&](uint32_t t_idx) {
+                    const uint32_t ln = t_idx * sh_tn;
+                    const uint32_t tn = std::min(sh_tn, n_len - ln);
+                    const uint32_t buf = t_idx & 1u;
+                    st.emit_dma_tensor(make_s2l_2d(tn, sh_p0, sh_p0, DmaFormat::Int8,
+                                                   cfg.tag_shexp_weights,
+                                                   cfg.offset_shexp_down_w +
+                                                       static_cast<uint64_t>(n_base + ln) * sh_p0,
+                                                   sh_w[buf]));
+                    if (sh_p1 > 0) {
+                        const uint64_t p1_base = cfg.offset_shexp_down_w + static_cast<uint64_t>(H) * sh_p0;
+                        st.emit_dma_tensor(make_s2l_2d(tn, sh_p1, sh_p1, DmaFormat::Int8,
+                                                       cfg.tag_shexp_weights,
+                                                       p1_base + static_cast<uint64_t>(n_base + ln) * sh_p1,
+                                                       sh_whi[buf]));
+                    }
+                    st.emit_dma_tensor(make_s2l_scale_zp(tn, sh_ng, sh_ng, cfg.tag_shexp_weights,
+                                                         cfg.offset_shexp_down_q, n_base + ln, 0, sh_q[buf]));
+                };
+
+                load_sh_dn(0);
+                for (uint32_t t = 0; t < n_tiles; ++t) {
+                    const uint32_t ln = t * sh_tn;
+                    const uint32_t tn = std::min(sh_tn, n_len - ln);
+                    const uint32_t buf = t & 1u;
+                    st.parallel_begin();
+                    if (t + 1 < n_tiles) load_sh_dn(t + 1);
+                    emit_dequant_weight_tile_lmem(st, tn, sh_k, cfg.group_size, cfg.shexp_down_bits, false,
+                                                  sh_w[buf], sh_whi[buf], sh_u8q, sh_q[buf], sh_dq);
+                    const uint32_t dst_t = sh_acc_t + (ln / kNpuNum) * kEuBytes;
+                    st.emit_mm2(make_mm2_nt(tn, sh_k, 1u, sh_dq, sh_x, sh_yt_bf, false, TiuPrec::Bf16));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, 1u, sh_yt_f, sh_yt_bf);
+                    if (cfg.has_shared_gate) {
+                        emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, tn, 1u, dst_t, sh_yt_f, sh_ws_bc);
+                    } else {
+                        ArDesc cp;
+                        cp.tsk_eu_typ = ArEuType::Copy;
+                        cp.tsk_opd_num = 1;
+                        cp.opt_res0_prec = TiuPrec::Fp32;
+                        cp.opt_opd0_prec = TiuPrec::Fp32;
+                        cp.res0_c = static_cast<uint16_t>(tn);
+                        cp.res0_w = 1;
+                        cp.res0_addr = dst_t;
+                        cp.opd0_addr = sh_yt_f;
+                        st.emit_ar(cp);
+                    }
+                    st.parallel_end();
+                }
+                st.emit_cw_bc(make_wc_ts_1d(n_len, sh_acc_t, tmp_row, TiuPrec::Fp32));
+                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, 1u, n_len, acc_row, acc_row, tmp_row);
+            }
+
+            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1u, n_len, res_bf, acc_row);
+            st.emit_dma_tensor(make_l2s_2d(1u, n_len, H, DmaFormat::Bf16,
+                                           res_bf, cfg.tag_act,
+                                           out_ddr_off + static_cast<uint64_t>(n_base) * 2ULL));
+        }
+    }
+
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(next_msg());
+    }
+    return peak_lmem;
+}
+
+} // namespace
 
 uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDecodeConfig& cfg) {
     const uint32_t num_cores = cmd_buf.num_cores();
@@ -1056,7 +2367,7 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
     }
 
     uint16_t msg = cfg.base_msg_id;
-    auto next_msg = [&]() -> uint16_t {
+    std::function<uint16_t()> next_msg = [&]() -> uint16_t {
         uint16_t m = msg;
         msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
         return m;
@@ -1066,6 +2377,15 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
         cmd_buf.emit_all_cores_barrier(next_msg());
     }
 
+    if (cfg.decode_mode == MoeDecodeMode::ZeroBubble) {
+        return emit_moe_ffn_decode_zerobubble_4core(cmd_buf, cfg, next_msg);
+    }
+    if (cfg.decode_mode == MoeDecodeMode::ExpertParallel) {
+        return emit_moe_ffn_decode_ep_4core(cmd_buf, cfg, next_msg);
+    }
+
+    // Legacy per-expert Phase 1 / Phase 2 baseline (kept for A/B ablation)
+    const uint64_t out_ddr_off = (cfg.offset_out == UINT64_MAX) ? cfg.offset_hidden : cfg.offset_out;
     uint32_t peak_lmem = 0;
 
     // ------------------------------------------------------------------------
@@ -1339,7 +2659,7 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1u, n_len, res_bf, acc_f32);
         st.emit_dma_tensor(
             make_l2s_2d(1u, n_len, cfg.hidden_size, DmaFormat::Bf16,
-                        res_bf, cfg.tag_act, cfg.offset_hidden + static_cast<uint64_t>(n_base) * 2ULL));
+                        res_bf, cfg.tag_act, out_ddr_off + static_cast<uint64_t>(n_base) * 2ULL));
     }
 
     if (cfg.emit_end_barrier) {
@@ -1445,18 +2765,25 @@ void extract_core_template(const CoreCmdStream& st, uint8_t num_kinds, CoreCmdTe
     }
 }
 
-const BucketTemplate4Core& get_or_build_bucket_template(const BucketTplKey& key) {
+const BucketTemplate4Core* find_bucket_template_cached(const BucketTplKey& key);
+
+std::unordered_map<BucketTplKey, std::unique_ptr<BucketTemplate4Core>, BucketTplKeyHash>&
+get_bucket_tpl_map(std::mutex*& out_mu) {
     static std::mutex g_mu;
     static std::unordered_map<BucketTplKey, std::unique_ptr<BucketTemplate4Core>, BucketTplKeyHash> g_cache;
+    out_mu = &g_mu;
+    return g_cache;
+}
 
-    {
-        std::lock_guard<std::mutex> lk(g_mu);
-        auto it = g_cache.find(key);
-        if (it != g_cache.end()) {
-            return *it->second;
-        }
-    }
+const BucketTemplate4Core* find_bucket_template_cached(const BucketTplKey& key) {
+    std::mutex* mu = nullptr;
+    auto& cache = get_bucket_tpl_map(mu);
+    std::lock_guard<std::mutex> lk(*mu);
+    auto it = cache.find(key);
+    return (it != cache.end()) ? it->second.get() : nullptr;
+}
 
+std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const BucketTplKey& key) {
     auto built = std::make_unique<BucketTemplate4Core>();
     MultiCoreCmdBuffer tmp(key.num_cores);
     for (uint32_t c = 0; c < key.num_cores; ++c) {
@@ -1514,88 +2841,55 @@ const BucketTemplate4Core& get_or_build_bucket_template(const BucketTplKey& key)
     for (uint32_t c = 0; c < key.num_cores; ++c) {
         extract_core_template(tmp.core(c), num_kinds, built->cores[c]);
     }
+    return built;
+}
 
-    std::lock_guard<std::mutex> lk(g_mu);
-    auto [it, ins] = g_cache.try_emplace(key, std::move(built));
+const BucketTemplate4Core& get_or_build_bucket_template(const BucketTplKey& key) {
+    if (const auto* hit = find_bucket_template_cached(key)) {
+        return *hit;
+    }
+    auto built = build_bucket_template_uncached(key);
+    std::mutex* mu = nullptr;
+    auto& cache = get_bucket_tpl_map(mu);
+    std::lock_guard<std::mutex> lk(*mu);
+    auto [it, ins] = cache.try_emplace(key, std::move(built));
     return *it->second;
 }
 
-// Persistent 3-worker pool (+ calling thread for core 0) for zero thread-spawn overhead
-class Moe4CorePool {
-public:
-    Moe4CorePool() {
-        for (uint32_t i = 0; i < kCoreNum - 1u; ++i) {
-            workers_[i] = std::thread([this, idx = i]() {
-                uint64_t my_gen = 0;
-                for (;;) {
-                    std::unique_lock<std::mutex> lk(mu_);
-                    cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
-                    if (stop_) return;
-                    my_gen = gen_;
-                    const uint32_t active = active_cores_;
-                    auto fn = fn_;
-                    lk.unlock();
-                    if (idx + 1u < active) {
-                        fn(idx + 1u);
-                        if (pending_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                            std::lock_guard<std::mutex> dlk(done_mu_);
-                            done_cv_.notify_one();
-                        }
-                    }
+void prewarm_bucket_templates_parallel(const std::vector<BucketTplKey>& keys) {
+    if (keys.empty()) return;
+    std::vector<BucketTplKey> missing;
+    {
+        std::mutex* mu = nullptr;
+        auto& cache = get_bucket_tpl_map(mu);
+        std::lock_guard<std::mutex> lk(*mu);
+        for (const auto& k : keys) {
+            if (cache.find(k) == cache.end()) {
+                bool dup = false;
+                for (const auto& m : missing) {
+                    if (m == k) { dup = true; break; }
                 }
-            });
+                if (!dup) missing.push_back(k);
+            }
         }
     }
-
-    ~Moe4CorePool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-            cv_.notify_all();
-        }
-        for (auto& t : workers_) {
-            if (t.joinable()) t.join();
-        }
+    if (missing.empty()) return;
+    if (missing.size() == 1u) {
+        (void)get_or_build_bucket_template(missing[0]);
+        return;
     }
-
-    void run_ncore(uint32_t num_cores, const std::function<void(uint32_t)>& fn) {
-        if (num_cores <= 1u) {
-            fn(0u);
-            return;
+    std::vector<std::unique_ptr<BucketTemplate4Core>> built(missing.size());
+    get_moe_4core_pool().run_4core([&](uint32_t c) {
+        for (size_t i = c; i < missing.size(); i += kCoreNum) {
+            built[i] = build_bucket_template_uncached(missing[i]);
         }
-        std::lock_guard<std::mutex> run_lk(run_mu_);
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            fn_ = fn;
-            active_cores_ = num_cores;
-            pending_.store(num_cores - 1u, std::memory_order_release);
-            ++gen_;
-        }
-        cv_.notify_all();
-        fn(0u);
-        if (pending_.load(std::memory_order_acquire) != 0u) {
-            std::unique_lock<std::mutex> dlk(done_mu_);
-            done_cv_.wait(dlk, [&]() { return pending_.load(std::memory_order_acquire) == 0u; });
-        }
+    });
+    std::mutex* mu = nullptr;
+    auto& cache = get_bucket_tpl_map(mu);
+    std::lock_guard<std::mutex> lk(*mu);
+    for (size_t i = 0; i < missing.size(); ++i) {
+        if (built[i]) cache.try_emplace(missing[i], std::move(built[i]));
     }
-
-private:
-    std::mutex run_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::mutex done_mu_;
-    std::condition_variable done_cv_;
-    std::function<void(uint32_t)> fn_;
-    uint32_t active_cores_ = kCoreNum;
-    std::atomic<uint32_t> pending_{0};
-    uint64_t gen_ = 0;
-    bool stop_ = false;
-    std::array<std::thread, kCoreNum - 1u> workers_;
-};
-
-Moe4CorePool& get_moe_4core_pool() {
-    static Moe4CorePool pool;
-    return pool;
 }
 
 inline void patch_dma_addr64(uint8_t* desc96, bool is_dst, uint64_t addr45) {
@@ -1609,17 +2903,694 @@ inline void patch_dma_addr64(uint8_t* desc96, bool is_dst, uint64_t addr45) {
 } // namespace
 
 // ============================================================================
-// 4-Core Bucketed Sparse MoE FFN Prefill (M >= 1):
-//   Stage 1: 4-core on-NPU Gather (norm_x[M, H] -> packed_in[M*K, H])
-//   Stage 2: Barrier-free FusedSwiGLU across all active buckets + optional Shared Expert
-//   Stage 3: Barrier-free DownProj across all active buckets + optional Shared Expert
-//   Stage 4: 4-core FP32 Weighted Scatter-Reduce + optional Gated Shared Expert + ResidualAdd2
-//   Uses bit-exact cached bucket templates + 4-core parallel host assembly!
+// Static Shared Expert Prefill/CB Helper (independent of routing -> launch async
+// immediately after Router while ARM 4 cores route & build Wave 1!)
 // ============================================================================
 
-uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
-                                    const MoeFfnPrefillConfig& cfg,
-                                    const MoeRouteResult& route) {
+uint32_t emit_moe_shared_expert_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
+                                              const MoeFfnPrefillConfig& cfg) {
+    if (!cfg.has_shared_expert) return 0u;
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const uint32_t dim_align = num_cores * 16u;
+    if (cfg.M == 0 || (cfg.hidden_size % dim_align) != 0 || (cfg.ffn_shexp_size % dim_align) != 0) {
+        throw std::invalid_argument("emit_moe_shared_expert_prefill_4core: invalid dimensions");
+    }
+
+    uint16_t msg = cfg.base_msg_id;
+    auto next_msg = [&]() -> uint16_t {
+        uint16_t m = msg;
+        msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+        return m;
+    };
+
+    if (cfg.emit_start_barrier) {
+        cmd_buf.emit_all_cores_barrier(next_msg());
+    }
+
+    uint32_t peak_lmem = 0;
+    {
+        Dq2FusedSwiGluConfig fsg;
+        fsg.M = cfg.M;
+        fsg.K = cfg.hidden_size;
+        fsg.N = cfg.ffn_shexp_size;
+        fsg.group_size = cfg.group_size;
+        fsg.gate_bits = cfg.shexp_gate_bits;
+        fsg.up_bits = cfg.shexp_up_bits;
+        fsg.weight_signed = false;
+        fsg.tag_input = cfg.tag_act;
+        fsg.offset_input = cfg.offset_norm_x;
+        fsg.tag_output = cfg.tag_act;
+        fsg.offset_output = cfg.offset_shexp_swiglu;
+        fsg.tag_weight = cfg.tag_weights;
+        fsg.tag_scale_zp = cfg.tag_weights;
+        fsg.offset_gate_w = cfg.offset_shexp_gate_w;
+        fsg.offset_gate_q = cfg.offset_shexp_gate_q;
+        fsg.offset_up_w = cfg.offset_shexp_up_w;
+        fsg.offset_up_q = cfg.offset_shexp_up_q;
+        fsg.emit_barriers = false;
+        peak_lmem = std::max(peak_lmem, emit_dq2_fused_swiglu_4core(cmd_buf, fsg));
+    }
+    if (cfg.has_shared_gate) {
+        MoeSharedGateConfig sg;
+        sg.M = cfg.M;
+        sg.hidden_size = cfg.hidden_size;
+        sg.tag_input = cfg.tag_act;
+        sg.offset_input = cfg.offset_norm_x;
+        sg.tag_weight = cfg.tag_weights;
+        sg.offset_weight = cfg.offset_shexp_gate_inp;
+        sg.tag_output = cfg.tag_act;
+        sg.offset_output = cfg.offset_shexp_gate_f;
+        sg.emit_end_barrier = false;
+        peak_lmem = std::max(peak_lmem, emit_moe_shared_gate_4core(cmd_buf, sg));
+    }
+    cmd_buf.emit_all_cores_barrier(next_msg());
+
+    {
+        Dq2MatMulConfig dm;
+        dm.M = cfg.M;
+        dm.K = cfg.ffn_shexp_size;
+        dm.N = cfg.hidden_size;
+        dm.group_size = cfg.group_size;
+        dm.weight_bits = cfg.shexp_down_bits;
+        dm.weight_signed = false;
+        dm.tag_input = cfg.tag_act;
+        dm.offset_input = cfg.offset_shexp_swiglu;
+        dm.tag_output = cfg.tag_act;
+        dm.offset_output = cfg.offset_shexp_out;
+        dm.tag_weight = cfg.tag_weights;
+        dm.tag_scale_zp = cfg.tag_weights;
+        dm.offset_weight = cfg.offset_shexp_down_w;
+        dm.offset_scale_zp = cfg.offset_shexp_down_q;
+        dm.allow_k_outer_resident_y = true;
+        dm.emit_barriers = false;
+        auto ti = emit_dq2_matmul_4core(cmd_buf, dm);
+        peak_lmem = std::max(peak_lmem, ti.peak_lmem_bytes_per_lane);
+    }
+
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(next_msg());
+    }
+    return peak_lmem;
+}
+
+namespace {
+
+// Helper: Cross-bucket zero-bubble FusedSwiGLU for small buckets (1 <= bk.count <= 16) on one core!
+// Double-buffers X[2], W[2], Q[2], Y[2] across all small buckets so W_gate(next) & X(next)
+// overlap with up+SwiGLU of current bucket!
+bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
+                             uint32_t g_bits, uint32_t u_bits,
+                             uint32_t num_cores,
+                             uint32_t& out_tn, uint32_t& out_peak) {
+    uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
+    partition_cores(ffn_exp, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
+    const uint32_t max_n = *std::max_element(n_len, n_len + num_cores);
+    const uint32_t max_p0 = std::max(plane0_k_bytes(H, g_bits), plane0_k_bytes(H, u_bits));
+    const uint32_t max_p1 = std::max(plane1_k_bytes(H, g_bits), plane1_k_bytes(H, u_bits));
+    const uint32_t ng = H / gs;
+
+    for (uint32_t cand : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+        uint32_t tn = std::min(cand, max_n);
+        if (tn == 0 || (tn % kNpuNum) != 0) continue;
+        bool all_div = true;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            if ((n_len[c] % tn) != 0) { all_div = false; break; }
+        }
+        if (!all_div) continue;
+        uint32_t cur = 0;
+        cur += 2u * lmem_bytes(kNpuNum, H, TiuPrec::Bf16);                 // x[2] ([<=16, H] = 1 slice)
+        cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);                 // w[2]
+        if (max_p1 > 0) {
+            cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+            cur += lmem_bytes(tn, H, TiuPrec::Int8);
+        }
+        cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
+        uint32_t sw_one = align64(div_up(tn, kNpuNum) * f32_eu_stride(kNpuNum) * 4u);
+        cur += std::max(lmem_bytes(tn, H, TiuPrec::Bf16), 6u * sw_one);    // dq / swiglu
+        cur += 2u * align64(div_up(tn, kNpuNum) * kEuBytes);               // gate_bf, up_bf
+        cur += 2u * align64(bf16_eu_stride(tn) * 2u);                      // y_out[2]
+        if (cur <= kLaneSize) {
+            out_tn = tn;
+            out_peak = cur;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
+                           uint32_t d_bits, uint32_t num_cores,
+                           uint32_t& out_tn, uint32_t& out_peak) {
+    uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
+    partition_cores(H, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
+    const uint32_t max_n = *std::max_element(n_len, n_len + num_cores);
+    const uint32_t p0 = plane0_k_bytes(ffn_exp, d_bits);
+    const uint32_t p1 = plane1_k_bytes(ffn_exp, d_bits);
+    const uint32_t ng = ffn_exp / gs;
+
+    for (uint32_t cand : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+        uint32_t tn = std::min(cand, max_n);
+        if (tn == 0 || (tn % kNpuNum) != 0) continue;
+        bool all_div = true;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            if ((n_len[c] % tn) != 0) { all_div = false; break; }
+        }
+        if (!all_div) continue;
+        uint32_t cur = 0;
+        cur += 2u * lmem_bytes(kNpuNum, ffn_exp, TiuPrec::Bf16);           // x[2]
+        cur += 2u * lmem_bytes(tn, p0, TiuPrec::Int8);                     // w[2]
+        if (p1 > 0) {
+            cur += 2u * lmem_bytes(tn, p1, TiuPrec::Int8);
+            cur += lmem_bytes(tn, ffn_exp, TiuPrec::Int8);
+        }
+        cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
+        cur += lmem_bytes(tn, ffn_exp, TiuPrec::Bf16);                     // dq
+        cur += align64(div_up(tn, kNpuNum) * kEuBytes);                    // y_t
+        cur += 2u * align64(bf16_eu_stride(tn) * 2u);                      // y_out[2]
+        if (cur <= kLaneSize) {
+            out_tn = tn;
+            out_peak = cur;
+            return true;
+        }
+    }
+    return false;
+}
+
+struct CbBdcBlock {
+    std::vector<uint8_t> bytes;
+    std::vector<uint32_t> cmd_offs;
+};
+
+struct CbSwigluMicroKey {
+    uint32_t H = 0, ffn_exp = 0, gs = 0, g_bits = 0, u_bits = 0, tn = 0;
+    bool operator==(const CbSwigluMicroKey& o) const {
+        return H == o.H && ffn_exp == o.ffn_exp && gs == o.gs &&
+               g_bits == o.g_bits && u_bits == o.u_bits && tn == o.tn;
+    }
+};
+struct CbSwigluMicroKeyHash {
+    size_t operator()(const CbSwigluMicroKey& k) const noexcept {
+        uint64_t h = k.H * 0x9e3779b97f4a7c15ULL;
+        auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix(k.ffn_exp); mix(k.gs); mix(k.g_bits); mix(k.u_bits); mix(k.tn);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct CbSwigluMicroSet {
+    CbBdcBlock phase_a[kNpuNum][2];    // [tm-1][x_buf]
+    CbBdcBlock phase_b[kNpuNum][2][2]; // [tm-1][x_buf][oslot]
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kNpuNum][2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kNpuNum][2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_gw_p0{}, dma_gw_p1{}, dma_gq{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_uw_p0{}, dma_uw_p1{}, dma_uq{};
+};
+
+const CbSwigluMicroSet& get_or_build_cb_swiglu_micro(const CbSwigluMicroKey& key) {
+    static std::mutex g_mu;
+    static std::unordered_map<CbSwigluMicroKey, std::unique_ptr<CbSwigluMicroSet>, CbSwigluMicroKeyHash> g_cache;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_cache.find(key);
+        if (it != g_cache.end()) return *it->second;
+    }
+
+    auto ms = std::make_unique<CbSwigluMicroSet>();
+    const uint32_t H = key.H, ffn_exp = key.ffn_exp, gs = key.gs;
+    const uint32_t g_bits = key.g_bits, u_bits = key.u_bits, tn = key.tn;
+    const uint32_t ng = H / gs;
+    const uint32_t g_p0 = plane0_k_bytes(H, g_bits);
+    const uint32_t g_p1 = plane1_k_bytes(H, g_bits);
+    const uint32_t u_p0 = plane0_k_bytes(H, u_bits);
+    const uint32_t u_p1 = plane1_k_bytes(H, u_bits);
+    const uint32_t max_p0 = std::max(g_p0, u_p0);
+    const uint32_t max_p1 = std::max(g_p1, u_p1);
+
+    uint32_t cur = 0;
+    const uint32_t x_one = lmem_bytes(kNpuNum, H, TiuPrec::Bf16);
+    const uint32_t x_addr[2] = {cur, cur + x_one}; cur += 2u * x_one;
+    const uint32_t w_one = lmem_bytes(tn, max_p0, TiuPrec::Int8);
+    const uint32_t w_addr[2] = {cur, cur + w_one}; cur += 2u * w_one;
+    uint32_t whi_addr[2] = {0, 0}, u8q_addr = 0;
+    if (max_p1 > 0) {
+        uint32_t h1 = lmem_bytes(tn, max_p1, TiuPrec::Int8);
+        whi_addr[0] = cur; cur += h1;
+        whi_addr[1] = cur; cur += h1;
+        u8q_addr = cur; cur += lmem_bytes(tn, H, TiuPrec::Int8);
+    }
+    const uint32_t q_one = align64(div_up(tn, kNpuNum) * ng * 4u);
+    const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
+    const uint32_t sw_one = align64(div_up(tn, kNpuNum) * f32_eu_stride(kNpuNum) * 4u);
+    const uint32_t dq_sw = cur; cur += std::max(lmem_bytes(tn, H, TiuPrec::Bf16), 6u * sw_one);
+    const uint32_t yt_one = align64(div_up(tn, kNpuNum) * kEuBytes);
+    const uint32_t gate_bf = cur; cur += yt_one;
+    const uint32_t up_bf = cur;   cur += yt_one;
+    const uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
+    const uint32_t y_out[2] = {cur, cur + y_one};
+
+    ms->dma_gw_p0 = make_s2l_2d(tn, g_p0, g_p0, DmaFormat::Int8, 0, 0, w_addr[0]).encode();
+    if (g_p1 > 0) ms->dma_gw_p1 = make_s2l_2d(tn, g_p1, g_p1, DmaFormat::Int8, 0, 0, whi_addr[0]).encode();
+    ms->dma_gq = make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[0]).encode();
+    ms->dma_uw_p0 = make_s2l_2d(tn, u_p0, u_p0, DmaFormat::Int8, 0, 0, w_addr[1]).encode();
+    if (u_p1 > 0) ms->dma_uw_p1 = make_s2l_2d(tn, u_p1, u_p1, DmaFormat::Int8, 0, 0, whi_addr[1]).encode();
+    ms->dma_uq = make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[1]).encode();
+
+    for (uint32_t tm = 1u; tm <= kNpuNum; ++tm) {
+        for (uint32_t xb = 0u; xb < 2u; ++xb) {
+            ms->dma_x[tm - 1u][xb] = make_s2l_2d(tm, H, H, DmaFormat::Bf16, 0, 0, x_addr[xb]).encode();
+            ms->dma_y[tm - 1u][xb] = make_l2s_2d(tm, tn, ffn_exp, DmaFormat::Bf16, y_out[xb], 0, 0).encode();
+
+            CoreCmdStream ca(0);
+            ca.set_record_cmd_offsets(true);
+            emit_dequant_weight_tile_lmem(ca, tn, H, gs, g_bits, false,
+                                          w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw);
+            ca.emit_mm2(make_mm2_nt(tn, H, tm, dq_sw, x_addr[xb], gate_bf, false, TiuPrec::Bf16));
+            ms->phase_a[tm - 1u][xb].bytes = ca.bdc_bytes();
+            ms->phase_a[tm - 1u][xb].cmd_offs = ca.bdc_cmd_offsets();
+
+            for (uint32_t os = 0u; os < 2u; ++os) {
+                CoreCmdStream cb(0);
+                cb.set_record_cmd_offsets(true);
+                emit_dequant_weight_tile_lmem(cb, tn, H, gs, u_bits, false,
+                                              w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw);
+                cb.emit_mm2(make_mm2_nt(tn, H, tm, dq_sw, x_addr[xb], up_bf, false, TiuPrec::Bf16));
+                emit_lmem_swiglu_transposed(cb, tn, tm, gate_bf, up_bf, dq_sw, sw_one, y_out[os]);
+                ms->phase_b[tm - 1u][xb][os].bytes = cb.bdc_bytes();
+                ms->phase_b[tm - 1u][xb][os].cmd_offs = cb.bdc_cmd_offsets();
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto [it, ins] = g_cache.try_emplace(key, std::move(ms));
+    return *it->second;
+}
+
+struct CbDownMicroKey {
+    uint32_t K = 0, H = 0, gs = 0, d_bits = 0, tn = 0;
+    bool operator==(const CbDownMicroKey& o) const {
+        return K == o.K && H == o.H && gs == o.gs && d_bits == o.d_bits && tn == o.tn;
+    }
+};
+struct CbDownMicroKeyHash {
+    size_t operator()(const CbDownMicroKey& k) const noexcept {
+        uint64_t h = k.K * 0x9e3779b97f4a7c15ULL;
+        auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
+        mix(k.H); mix(k.gs); mix(k.d_bits); mix(k.tn);
+        return static_cast<size_t>(h);
+    }
+};
+
+struct CbDownMicroSet {
+    CbBdcBlock bdc_down[kNpuNum][2][2]; // [tm-1][x_buf][w_buf]
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kNpuNum][2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kNpuNum][2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_w_p0[2]{}, dma_w_p1[2]{}, dma_q[2]{};
+};
+
+const CbDownMicroSet& get_or_build_cb_down_micro(const CbDownMicroKey& key) {
+    static std::mutex g_mu;
+    static std::unordered_map<CbDownMicroKey, std::unique_ptr<CbDownMicroSet>, CbDownMicroKeyHash> g_cache;
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        auto it = g_cache.find(key);
+        if (it != g_cache.end()) return *it->second;
+    }
+
+    auto ms = std::make_unique<CbDownMicroSet>();
+    const uint32_t K = key.K, H = key.H, gs = key.gs, d_bits = key.d_bits, tn = key.tn;
+    const uint32_t ng = K / gs;
+    const uint32_t p0 = plane0_k_bytes(K, d_bits);
+    const uint32_t p1 = plane1_k_bytes(K, d_bits);
+
+    uint32_t cur = 0;
+    const uint32_t x_one = lmem_bytes(kNpuNum, K, TiuPrec::Bf16);
+    const uint32_t x_addr[2] = {cur, cur + x_one}; cur += 2u * x_one;
+    const uint32_t w_one = lmem_bytes(tn, p0, TiuPrec::Int8);
+    const uint32_t w_addr[2] = {cur, cur + w_one}; cur += 2u * w_one;
+    uint32_t whi_addr[2] = {0, 0}, u8q_addr = 0;
+    if (p1 > 0) {
+        uint32_t h1 = lmem_bytes(tn, p1, TiuPrec::Int8);
+        whi_addr[0] = cur; cur += h1;
+        whi_addr[1] = cur; cur += h1;
+        u8q_addr = cur; cur += lmem_bytes(tn, K, TiuPrec::Int8);
+    }
+    const uint32_t q_one = align64(div_up(tn, kNpuNum) * ng * 4u);
+    const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
+    const uint32_t dq_addr = cur; cur += lmem_bytes(tn, K, TiuPrec::Bf16);
+    const uint32_t yt_addr = cur; cur += align64(div_up(tn, kNpuNum) * kEuBytes);
+    const uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
+    const uint32_t y_out[2] = {cur, cur + y_one};
+
+    for (uint32_t b = 0u; b < 2u; ++b) {
+        ms->dma_w_p0[b] = make_s2l_2d(tn, p0, p0, DmaFormat::Int8, 0, 0, w_addr[b]).encode();
+        if (p1 > 0) ms->dma_w_p1[b] = make_s2l_2d(tn, p1, p1, DmaFormat::Int8, 0, 0, whi_addr[b]).encode();
+        ms->dma_q[b] = make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[b]).encode();
+    }
+
+    for (uint32_t tm = 1u; tm <= kNpuNum; ++tm) {
+        for (uint32_t xb = 0u; xb < 2u; ++xb) {
+            ms->dma_x[tm - 1u][xb] = make_s2l_2d(tm, K, K, DmaFormat::Bf16, 0, 0, x_addr[xb]).encode();
+            ms->dma_y[tm - 1u][xb] = make_l2s_2d(tm, tn, H, DmaFormat::Bf16, y_out[xb], 0, 0).encode();
+            for (uint32_t wb = 0u; wb < 2u; ++wb) {
+                CoreCmdStream cd(0);
+                cd.set_record_cmd_offsets(true);
+                emit_dequant_weight_tile_lmem(cd, tn, K, gs, d_bits, false,
+                                              w_addr[wb], whi_addr[wb], u8q_addr, q_addr[wb], dq_addr);
+                cd.emit_mm2(make_mm2_nt(tn, K, tm, dq_addr, x_addr[xb], yt_addr, false, TiuPrec::Bf16));
+                cd.emit_cw_bc(make_wc_ts_2d(tm, tn, yt_addr, y_out[wb]));
+                ms->bdc_down[tm - 1u][xb][wb].bytes = cd.bdc_bytes();
+                ms->bdc_down[tm - 1u][xb][wb].cmd_offs = cd.bdc_cmd_offsets();
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(g_mu);
+    auto [it, ins] = g_cache.try_emplace(key, std::move(ms));
+    return *it->second;
+}
+
+void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
+                                       uint32_t c,
+                                       uint32_t num_cores,
+                                       const MoeFfnPrefillConfig& cfg,
+                                       const std::vector<MoeExpertBucket>& small_bks,
+                                       uint32_t chosen_tn,
+                                       const CbSwigluMicroSet& ms) {
+    if (small_bks.empty()) return;
+    uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
+    partition_cores(cfg.ffn_exp_size, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
+    const uint32_t n_base = n_start[c];
+    const uint32_t my_n = n_len[c];
+    if (my_n == 0) return;
+
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t ng = H / cfg.group_size;
+    const uint32_t g_p0 = plane0_k_bytes(H, cfg.gate_bits);
+    const uint32_t g_p1 = plane1_k_bytes(H, cfg.gate_bits);
+    const uint32_t u_p0 = plane0_k_bytes(H, cfg.up_bits);
+    const uint32_t u_p1 = plane1_k_bytes(H, cfg.up_bits);
+
+    struct Job {
+        uint32_t bk_idx;
+        uint32_t n_abs;
+        bool is_first_of_bk;
+    };
+    const uint32_t tiles_per_bk = my_n / chosen_tn;
+    std::vector<Job> jobs;
+    jobs.reserve(small_bks.size() * tiles_per_bk);
+    for (uint32_t bi = 0; bi < small_bks.size(); ++bi) {
+        for (uint32_t ln = 0; ln < my_n; ln += chosen_tn) {
+            jobs.push_back(Job{bi, n_base + ln, ln == 0});
+        }
+    }
+
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_tmp{};
+    auto load_x = [&](uint32_t bi) {
+        const auto& bk = small_bks[bi];
+        dma_tmp = ms.dma_x[bk.count - 1u][bi & 1u];
+        patch_dma_addr64(dma_tmp.data(), false,
+                         make_tagged_addr(cfg.tag_act,
+                                          cfg.offset_packed_in + static_cast<uint64_t>(bk.row_offset) * H * 2ULL));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+    };
+    auto load_half = [&](const Job& jb, bool is_up) {
+        const uint64_t e = small_bks[jb.bk_idx].expert_id;
+        const uint32_t p0 = is_up ? u_p0 : g_p0;
+        const uint32_t p1 = is_up ? u_p1 : g_p1;
+        const uint64_t off_w = is_up ? (cfg.base_up_w + e * cfg.stride_up) : (cfg.base_gate_w + e * cfg.stride_gate);
+        const uint64_t off_q = is_up ? (cfg.base_up_q + e * cfg.stride_up) : (cfg.base_gate_q + e * cfg.stride_gate);
+        dma_tmp = is_up ? ms.dma_uw_p0 : ms.dma_gw_p0;
+        patch_dma_addr64(dma_tmp.data(), false,
+                         make_tagged_addr(cfg.tag_weights, off_w + static_cast<uint64_t>(jb.n_abs) * p0));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        if (p1 > 0) {
+            const uint64_t p1_base = off_w + static_cast<uint64_t>(cfg.ffn_exp_size) * p0;
+            dma_tmp = is_up ? ms.dma_uw_p1 : ms.dma_gw_p1;
+            patch_dma_addr64(dma_tmp.data(), false,
+                             make_tagged_addr(cfg.tag_weights, p1_base + static_cast<uint64_t>(jb.n_abs) * p1));
+            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        }
+        dma_tmp = is_up ? ms.dma_uq : ms.dma_gq;
+        patch_dma_addr64(dma_tmp.data(), false,
+                         make_tagged_addr(cfg.tag_weights,
+                                          off_q + static_cast<uint64_t>(jb.n_abs) * ng * 4ULL));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+    };
+    auto store_y = [&](const Job& jb, uint32_t slot) {
+        const auto& bk = small_bks[jb.bk_idx];
+        dma_tmp = ms.dma_y[bk.count - 1u][slot];
+        patch_dma_addr64(dma_tmp.data(), true,
+                         make_tagged_addr(cfg.tag_act,
+                                          cfg.offset_packed_swiglu +
+                                              (static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size + jb.n_abs) * 2ULL));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+    };
+
+    // Prologue: load X(0) + W_gate(0)
+    load_x(0);
+    load_half(jobs[0], /*is_up=*/false);
+
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        const auto& jb = jobs[j];
+        const uint32_t tm_idx = small_bks[jb.bk_idx].count - 1u;
+        const uint32_t xb = jb.bk_idx & 1u;
+        const uint32_t oslot = static_cast<uint32_t>(j & 1u);
+
+        // Phase A: gate(j) || load W_up(j) + store y(j-1)
+        st.parallel_begin();
+        load_half(jb, /*is_up=*/true);
+        if (j > 0) store_y(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
+        const auto& ba = ms.phase_a[tm_idx][xb];
+        st.emit_raw_bdc_block_dep(ba.bytes.data(), ba.bytes.size(), ba.cmd_offs);
+        st.parallel_end();
+
+        // Phase B: up(j) + SwiGLU + WcTs || load W_gate(j+1) (+ X(next_bk) if switching bucket!)
+        st.parallel_begin();
+        if (j + 1 < jobs.size()) {
+            load_half(jobs[j + 1], /*is_up=*/false);
+            if (jobs[j + 1].is_first_of_bk) {
+                load_x(jobs[j + 1].bk_idx);
+            }
+        }
+        const auto& bb = ms.phase_b[tm_idx][xb][oslot];
+        st.emit_raw_bdc_block_dep(bb.bytes.data(), bb.bytes.size(), bb.cmd_offs);
+        st.parallel_end();
+    }
+    store_y(jobs.back(), static_cast<uint32_t>((jobs.size() - 1) & 1u));
+}
+
+void emit_cb_small_buckets_down_core(CoreCmdStream& st,
+                                     uint32_t c,
+                                     uint32_t num_cores,
+                                     const MoeFfnPrefillConfig& cfg,
+                                     const std::vector<MoeExpertBucket>& small_bks,
+                                     uint32_t chosen_tn,
+                                     const CbDownMicroSet& ms) {
+    if (small_bks.empty()) return;
+    uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
+    partition_cores(cfg.hidden_size, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
+    const uint32_t n_base = n_start[c];
+    const uint32_t my_n = n_len[c];
+    if (my_n == 0) return;
+
+    const uint32_t K = cfg.ffn_exp_size;
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t ng = K / cfg.group_size;
+    const uint32_t p0 = plane0_k_bytes(K, cfg.down_bits);
+    const uint32_t p1 = plane1_k_bytes(K, cfg.down_bits);
+
+    struct Job {
+        uint32_t bk_idx;
+        uint32_t n_abs;
+        bool is_first_of_bk;
+    };
+    std::vector<Job> jobs;
+    jobs.reserve(small_bks.size() * (my_n / chosen_tn));
+    for (uint32_t bi = 0; bi < small_bks.size(); ++bi) {
+        for (uint32_t ln = 0; ln < my_n; ln += chosen_tn) {
+            jobs.push_back(Job{bi, n_base + ln, ln == 0});
+        }
+    }
+
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_tmp{};
+    auto load_x = [&](uint32_t bi) {
+        const auto& bk = small_bks[bi];
+        dma_tmp = ms.dma_x[bk.count - 1u][bi & 1u];
+        patch_dma_addr64(dma_tmp.data(), false,
+                         make_tagged_addr(cfg.tag_act,
+                                          cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * K * 2ULL));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+    };
+    auto load_w = [&](const Job& jb, uint32_t buf) {
+        const uint64_t e = small_bks[jb.bk_idx].expert_id;
+        const uint64_t off_w = cfg.base_down_w + e * cfg.stride_down;
+        const uint64_t off_q = cfg.base_down_q + e * cfg.stride_down;
+        dma_tmp = ms.dma_w_p0[buf];
+        patch_dma_addr64(dma_tmp.data(), false,
+                         make_tagged_addr(cfg.tag_weights, off_w + static_cast<uint64_t>(jb.n_abs) * p0));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        if (p1 > 0) {
+            const uint64_t p1_base = off_w + static_cast<uint64_t>(H) * p0;
+            dma_tmp = ms.dma_w_p1[buf];
+            patch_dma_addr64(dma_tmp.data(), false,
+                             make_tagged_addr(cfg.tag_weights, p1_base + static_cast<uint64_t>(jb.n_abs) * p1));
+            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        }
+        dma_tmp = ms.dma_q[buf];
+        patch_dma_addr64(dma_tmp.data(), false,
+                         make_tagged_addr(cfg.tag_weights,
+                                          off_q + static_cast<uint64_t>(jb.n_abs) * ng * 4ULL));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+    };
+    auto store_y = [&](const Job& jb, uint32_t slot) {
+        const auto& bk = small_bks[jb.bk_idx];
+        dma_tmp = ms.dma_y[bk.count - 1u][slot];
+        patch_dma_addr64(dma_tmp.data(), true,
+                         make_tagged_addr(cfg.tag_act,
+                                          cfg.offset_packed_out +
+                                              (static_cast<uint64_t>(bk.row_offset) * H + jb.n_abs) * 2ULL));
+        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+    };
+
+    load_x(0);
+    load_w(jobs[0], 0);
+    for (size_t j = 0; j < jobs.size(); ++j) {
+        const auto& jb = jobs[j];
+        const uint32_t tm_idx = small_bks[jb.bk_idx].count - 1u;
+        const uint32_t xb = jb.bk_idx & 1u;
+        const uint32_t buf = static_cast<uint32_t>(j & 1u);
+
+        st.parallel_begin();
+        if (j + 1 < jobs.size()) {
+            load_w(jobs[j + 1], static_cast<uint32_t>((j + 1) & 1u));
+            if (jobs[j + 1].is_first_of_bk) {
+                load_x(jobs[j + 1].bk_idx);
+            }
+        }
+        if (j > 0) {
+            store_y(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
+        }
+        const auto& bd = ms.bdc_down[tm_idx][xb][buf];
+        st.emit_raw_bdc_block_dep(bd.bytes.data(), bd.bytes.size(), bd.cmd_offs);
+        st.parallel_end();
+    }
+    store_y(jobs.back(), static_cast<uint32_t>((jobs.size() - 1) & 1u));
+}
+
+} // namespace
+
+void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
+                                    const MoeRouteResult& route,
+                                    std::array<size_t, kCoreNum>& out_bdc_cap,
+                                    std::array<size_t, kCoreNum>& out_gdma_cap,
+                                    uint32_t num_cores) {
+    if (!CoreTopology::is_supported_width(num_cores)) {
+        throw std::invalid_argument("estimate_moe_ffn_prefill_bytes: unsupported num_cores");
+    }
+    out_bdc_cap.fill(0u);
+    out_gdma_cap.fill(0u);
+    const uint32_t H = cfg.hidden_size;
+    const uint32_t P = cfg.M * route.top_k;
+    const size_t b_beg = std::min<size_t>(cfg.bucket_begin, route.buckets.size());
+    const size_t b_end = std::min<size_t>(cfg.bucket_end, route.buckets.size());
+
+    uint32_t p_start[kCoreNum] = {0}, p_len[kCoreNum] = {0};
+    partition_cores(P, num_cores, p_start, p_len, false);
+    uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
+    partition_cores(cfg.M, num_cores, m_start, m_len, false);
+
+    uint32_t cb_sw_tn = 0, cb_sw_pk = 0, cb_dn_tn = 0, cb_dn_pk = 0;
+    const bool use_cb_sw = cfg.cross_bucket_zero_bubble &&
+                           try_plan_cb_swiglu_lmem(H, cfg.ffn_exp_size, cfg.group_size,
+                                                   cfg.gate_bits, cfg.up_bits, num_cores, cb_sw_tn, cb_sw_pk);
+    const bool use_cb_dn = cfg.cross_bucket_zero_bubble &&
+                           try_plan_cb_down_lmem(cfg.ffn_exp_size, H, cfg.group_size,
+                                                 cfg.down_bits, num_cores, cb_dn_tn, cb_dn_pk);
+
+    // Parallel prewarm any missing bucket templates across 4 ARM cores (3.8x faster cold/random M!)
+    {
+        std::vector<BucketTplKey> need_keys;
+        need_keys.reserve((b_end - b_beg) * 2u + 2u);
+        for (size_t bi = b_beg; bi < b_end; ++bi) {
+            const auto& bk = route.buckets[bi];
+            if (!(bk.count <= kNpuNum && use_cb_sw && use_cb_dn)) {
+                need_keys.push_back(BucketTplKey{0, num_cores, bk.count, H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits});
+                need_keys.push_back(BucketTplKey{1, num_cores, bk.count, cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, 0});
+            }
+        }
+        if (cfg.has_shared_expert && cfg.emit_shared_expert) {
+            need_keys.push_back(BucketTplKey{0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.group_size,
+                                             cfg.shexp_gate_bits, cfg.shexp_up_bits});
+            need_keys.push_back(BucketTplKey{1, num_cores, cfg.M, cfg.ffn_shexp_size, H, cfg.group_size, cfg.shexp_down_bits, 0});
+        }
+        prewarm_bucket_templates_parallel(need_keys);
+    }
+
+    const uint32_t s4_ntiles = cfg.vectorize_scatter_64lane ? 1u : div_up(H, 2048u);
+    const size_t sw_tiles_est = div_up(div_up(cfg.ffn_exp_size, num_cores), std::max<uint32_t>(16u, cb_sw_tn));
+    const size_t dn_tiles_est = div_up(div_up(H, num_cores), std::max<uint32_t>(16u, cb_dn_tn));
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        size_t eb = 8192u;
+        size_t eg = 8192u;
+        if (cfg.emit_stage1_gather) {
+            eg += static_cast<size_t>(p_len[c]) * 128u + 4096u;
+        }
+        if (cfg.emit_stage4_scatter) {
+            eb += static_cast<size_t>(m_len[c]) * s4_ntiles * (route.top_k * 4u + 10u) * 64u;
+            eg += static_cast<size_t>(m_len[c]) * s4_ntiles * (route.top_k + 6u) * 96u;
+        }
+        for (size_t bi = b_beg; bi < b_end; ++bi) {
+            const auto& bk = route.buckets[bi];
+            if (bk.count <= kNpuNum && use_cb_sw) {
+                eb += sw_tiles_est * 3200u;
+                eg += sw_tiles_est * 1024u + 256u;
+            } else {
+                const BucketTplKey k0{0, num_cores, bk.count, H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits};
+                const auto* t = &get_or_build_bucket_template(k0);
+                eb += t->cores[c].bdc_bytes.size();
+                eg += t->cores[c].gdma_bytes.size();
+            }
+            if (bk.count <= kNpuNum && use_cb_dn) {
+                eb += dn_tiles_est * 2048u;
+                eg += dn_tiles_est * 768u + 256u;
+            } else {
+                const BucketTplKey k1{1, num_cores, bk.count, cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, 0};
+                const auto* t = &get_or_build_bucket_template(k1);
+                eb += t->cores[c].bdc_bytes.size();
+                eg += t->cores[c].gdma_bytes.size();
+            }
+        }
+        if (cfg.has_shared_expert && cfg.emit_shared_expert) {
+            const BucketTplKey ks{0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.group_size,
+                                  cfg.shexp_gate_bits, cfg.shexp_up_bits};
+            const BucketTplKey kd{1, num_cores, cfg.M, cfg.ffn_shexp_size, H, cfg.group_size, cfg.shexp_down_bits, 0};
+            const auto* stpl = &get_or_build_bucket_template(ks);
+            const auto* dtpl = &get_or_build_bucket_template(kd);
+            eb += stpl->cores[c].bdc_bytes.size() + dtpl->cores[c].bdc_bytes.size() + 16384u;
+            eg += stpl->cores[c].gdma_bytes.size() + dtpl->cores[c].gdma_bytes.size() + 16384u;
+        }
+        out_bdc_cap[c] = align_up_sz(eb + 16384u, 4096u);
+        out_gdma_cap[c] = align_up_sz(eg + 16384u, 4096u);
+    }
+}
+
+// ============================================================================
+// N-Core Bucketed Sparse MoE FFN Prefill & Continuous Batching (M >= 1):
+//   Stage 1: N-core on-NPU 16-lane Gather (norm_x[M, H] -> packed_in[M*K, H])
+//   Stage 2: Barrier-free FusedSwiGLU (cross-bucket zero-bubble for count<=16 + templates)
+//   Stage 3: Barrier-free DownProj (cross-bucket zero-bubble for count<=16 + templates)
+//   Stage 4: N-core 16-lane/core Vectorized Double-Buffered FP32 Weighted Scatter-Reduce
+//   Supports wave-splitting, zero-copy external mapped ION buffers, and parallel flush!
+// ============================================================================
+
+uint32_t emit_moe_ffn_prefill_4core(
+    MultiCoreCmdBuffer& cmd_buf,
+    const MoeFfnPrefillConfig& cfg,
+    const MoeRouteResult& route,
+    bool finalize_in_workers,
+    const std::function<void(uint32_t, size_t, size_t)>& on_core_finalized) {
     const uint32_t num_cores = cmd_buf.num_cores();
     const uint32_t dim_align = num_cores * 16u;
     if (cfg.M == 0 || cfg.M != route.M || route.top_k == 0 ||
@@ -1638,33 +3609,88 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
     };
 
     const uint16_t msg_start = cfg.emit_start_barrier ? next_msg() : 0u;
-    const uint16_t msg_after_gather = next_msg();
+    const uint16_t msg_after_gather = cfg.emit_stage1_gather ? next_msg() : 0u;
     const uint16_t msg_after_swiglu = next_msg();
-    const uint16_t msg_after_down = next_msg();
+    const uint16_t msg_after_down = cfg.emit_stage4_scatter ? next_msg() : 0u;
     const uint16_t msg_end = cfg.emit_end_barrier ? next_msg() : 0u;
     const uint8_t total_engines = cmd_buf.total_engines();
 
     uint32_t peak_lmem = 0;
     const uint32_t H = cfg.hidden_size;
     const uint32_t P = cfg.M * route.top_k;
+    const size_t b_beg = std::min<size_t>(cfg.bucket_begin, route.buckets.size());
+    const size_t b_end = std::min<size_t>(cfg.bucket_end, route.buckets.size());
 
-    // Pre-lookup cached templates for all active buckets (+ optional shared expert)
-    std::vector<const BucketTemplate4Core*> swiglu_tpls(route.buckets.size(), nullptr);
-    std::vector<const BucketTemplate4Core*> down_tpls(route.buckets.size(), nullptr);
-    for (size_t bi = 0; bi < route.buckets.size(); ++bi) {
+    // Split active wave buckets into small (count<=16, cross-bucket zero-bubble) vs large (cached templates)
+    uint32_t cb_sw_tn = 0, cb_sw_pk = 0, cb_dn_tn = 0, cb_dn_pk = 0;
+    const bool can_cb_sw = cfg.cross_bucket_zero_bubble &&
+                           try_plan_cb_swiglu_lmem(H, cfg.ffn_exp_size, cfg.group_size,
+                                                   cfg.gate_bits, cfg.up_bits, num_cores, cb_sw_tn, cb_sw_pk);
+    const bool can_cb_dn = cfg.cross_bucket_zero_bubble &&
+                           try_plan_cb_down_lmem(cfg.ffn_exp_size, H, cfg.group_size,
+                                                 cfg.down_bits, num_cores, cb_dn_tn, cb_dn_pk);
+
+    std::vector<MoeExpertBucket> small_bks;
+    std::vector<MoeExpertBucket> large_sw_bks;
+    std::vector<MoeExpertBucket> large_dn_bks;
+    small_bks.reserve(b_end - b_beg);
+    for (size_t bi = b_beg; bi < b_end; ++bi) {
         const auto& bk = route.buckets[bi];
+        if (bk.count <= kNpuNum && can_cb_sw && can_cb_dn) {
+            small_bks.push_back(bk);
+        } else {
+            large_sw_bks.push_back(bk);
+            large_dn_bks.push_back(bk);
+        }
+    }
+    const CbSwigluMicroSet* cb_sw_ms = nullptr;
+    const CbDownMicroSet* cb_dn_ms = nullptr;
+    if (!small_bks.empty()) {
+        peak_lmem = std::max(peak_lmem, std::max(cb_sw_pk, cb_dn_pk));
+        const CbSwigluMicroKey swk{H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits, cb_sw_tn};
+        const CbDownMicroKey dnk{cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, cb_dn_tn};
+        cb_sw_ms = &get_or_build_cb_swiglu_micro(swk);
+        cb_dn_ms = &get_or_build_cb_down_micro(dnk);
+    }
+
+    // Pre-lookup cached templates for large buckets (+ optional inline shared expert), parallel-building misses!
+    {
+        std::vector<BucketTplKey> need_keys;
+        need_keys.reserve(large_sw_bks.size() + large_dn_bks.size() + 2u);
+        for (const auto& bk : large_sw_bks) {
+            need_keys.push_back(BucketTplKey{0, num_cores, bk.count, H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits});
+        }
+        for (const auto& bk : large_dn_bks) {
+            need_keys.push_back(BucketTplKey{1, num_cores, bk.count, cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, 0});
+        }
+        if (cfg.has_shared_expert && cfg.emit_shared_expert) {
+            need_keys.push_back(BucketTplKey{0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.group_size,
+                                             cfg.shexp_gate_bits, cfg.shexp_up_bits});
+            need_keys.push_back(BucketTplKey{1, num_cores, cfg.M, cfg.ffn_shexp_size, H, cfg.group_size, cfg.shexp_down_bits, 0});
+        }
+        prewarm_bucket_templates_parallel(need_keys);
+    }
+    std::vector<const BucketTemplate4Core*> swiglu_tpls(large_sw_bks.size(), nullptr);
+    for (size_t bi = 0; bi < large_sw_bks.size(); ++bi) {
+        const auto& bk = large_sw_bks[bi];
         swiglu_tpls[bi] = &get_or_build_bucket_template(
             BucketTplKey{0, num_cores, bk.count, H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits});
+        peak_lmem = std::max(peak_lmem, swiglu_tpls[bi]->peak_lmem);
+    }
+    std::vector<const BucketTemplate4Core*> down_tpls(large_dn_bks.size(), nullptr);
+    for (size_t bi = 0; bi < large_dn_bks.size(); ++bi) {
+        const auto& bk = large_dn_bks[bi];
         down_tpls[bi] = &get_or_build_bucket_template(
             BucketTplKey{1, num_cores, bk.count, cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, 0});
-        peak_lmem = std::max(peak_lmem, swiglu_tpls[bi]->peak_lmem);
         peak_lmem = std::max(peak_lmem, down_tpls[bi]->peak_lmem);
     }
 
+    const bool do_inline_shared = cfg.has_shared_expert && cfg.emit_shared_expert;
     const BucketTemplate4Core* sh_swiglu_tpl = nullptr;
     const BucketTemplate4Core* sh_down_tpl = nullptr;
-    MultiCoreCmdBuffer sh_gate_cmd(num_cores);
-    if (cfg.has_shared_expert) {
+    MultiCoreCmdBuffer sh_gate_cmd(cmd_buf.topology());
+    std::array<CoreCmdTemplate, kCoreNum> sh_gate_tpls;
+    if (do_inline_shared) {
         sh_swiglu_tpl = &get_or_build_bucket_template(
             BucketTplKey{0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.group_size,
                          cfg.shexp_gate_bits, cfg.shexp_up_bits});
@@ -1672,79 +3698,278 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             BucketTplKey{1, num_cores, cfg.M, cfg.ffn_shexp_size, H, cfg.group_size, cfg.shexp_down_bits, 0});
         peak_lmem = std::max(peak_lmem, sh_swiglu_tpl->peak_lmem);
         peak_lmem = std::max(peak_lmem, sh_down_tpl->peak_lmem);
+        if (cfg.has_shared_gate) {
+            for (uint32_t c = 0; c < num_cores; ++c) {
+                sh_gate_cmd.core(c).set_record_cmd_offsets(true);
+            }
+            MoeSharedGateConfig sg;
+            sg.M = cfg.M;
+            sg.hidden_size = H;
+            sg.tag_input = cfg.tag_act;
+            sg.offset_input = cfg.offset_norm_x;
+            sg.tag_weight = cfg.tag_weights;
+            sg.offset_weight = cfg.offset_shexp_gate_inp;
+            sg.tag_output = cfg.tag_act;
+            sg.offset_output = cfg.offset_shexp_gate_f;
+            sg.emit_end_barrier = false;
+            peak_lmem = std::max(peak_lmem, emit_moe_shared_gate_4core(sh_gate_cmd, sg));
+            for (uint32_t c = 0; c < num_cores; ++c) {
+                extract_core_template(sh_gate_cmd.core(c), /*num_kinds=*/0, sh_gate_tpls[c]);
+            }
+        }
     }
 
-    // Gather & Scatter-Reduce layout parameters
-    const uint32_t h_eu = bf16_eu_stride(H);
-    const uint32_t row_bytes = align64(h_eu * 2u);
-    const uint32_t batch_rows = std::max<uint32_t>(1u, std::min<uint32_t>(32u, kLaneSize / row_bytes));
-    peak_lmem = std::max(peak_lmem, batch_rows * row_bytes);
+    // Stage 1 Gather: 16-lane reshaped [batch_rows, 16, 1, H/16] (8x deeper batching than lane-0!)
+    const uint32_t w_lane = H / kNpuNum;
+    const uint32_t w_lane_bf_eu = bf16_eu_stride(w_lane);
+    const uint32_t row_lane_bytes = align64(w_lane_bf_eu * 2u);
+    const uint32_t s1_batch_rows =
+        std::max<uint32_t>(1u, std::min<uint32_t>(128u, (kLaneSize / 2u) / row_lane_bytes));
+    if (cfg.emit_stage1_gather) {
+        peak_lmem = std::max(peak_lmem, s1_batch_rows * row_lane_bytes);
+    }
 
     uint32_t p_start[kCoreNum] = {0}, p_len[kCoreNum] = {0};
     partition_cores(P, num_cores, p_start, p_len, /*prefer_multiple_16=*/false);
 
+    uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
+    partition_cores(cfg.M, num_cores, m_start, m_len, /*prefer_multiple_16=*/false);
+
+    // Pre-encode Stage 1 16-lane micro-descriptors ONCE
+    const auto s1_s2l_16 = make_s2l_3d_16lane(1u, w_lane, DmaFormat::Bf16, cfg.tag_act, 0u, 0u).encode();
+    auto make_s1_l2s_16_raw = [&](uint32_t cur_b) {
+        DmaTensorDesc d;
+        d.stride_enable = 1;
+        d.src_data_format = DmaFormat::Bf16;
+        d.src_nsize = static_cast<uint16_t>(cur_b);
+        d.src_csize = static_cast<uint16_t>(kNpuNum);
+        d.src_hsize = 1;
+        d.src_wsize = static_cast<uint16_t>(w_lane);
+        d.src_nstride = row_lane_bytes / 2u;
+        d.src_cstride = w_lane_bf_eu;
+        d.src_hstride = w_lane_bf_eu;
+        d.src_wstride = 1;
+        d.dst_nsize = static_cast<uint16_t>(cur_b);
+        d.dst_csize = static_cast<uint16_t>(kNpuNum);
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(w_lane);
+        d.dst_nstride = H;
+        d.dst_cstride = w_lane;
+        d.dst_hstride = w_lane;
+        d.dst_wstride = 1;
+        d.src_addr = make_lmem_dma_addr(0u);
+        d.dst_addr = make_tagged_addr(cfg.tag_act, 0u);
+        return d.encode();
+    };
+    const auto s1_l2s_full = make_s1_l2s_16_raw(s1_batch_rows);
+
+    // Stage 4 Scatter-Reduce pre-encoded descriptors:
+    //   - vectorize_scatter_64lane == true: 16-lane/core (64-lane total!) double-buffered tmp_bf[2]
+    //     + overlapped out_bf[2] L2S!
+    //   - vectorize_scatter_64lane == false: legacy lane-0 path (for ablation)
+    const bool use_vec_s4 = cfg.vectorize_scatter_64lane &&
+                            (lmem_bytes(kNpuNum, w_lane, TiuPrec::Fp32) * 2u +
+                             lmem_bytes(kNpuNum, w_lane, TiuPrec::Bf16) * 4u + 1024u <= kLaneSize);
+    auto cap_ar = [](auto&& emit_fn) {
+        CoreCmdStream cs(0);
+        emit_fn(cs);
+        std::array<uint8_t, ArDesc::kSize> out{};
+        std::memcpy(out.data(), cs.bdc_bytes().data(), ArDesc::kSize);
+        return out;
+    };
+    auto cap_bc = [](auto&& emit_fn) {
+        CoreCmdStream cs(0);
+        emit_fn(cs);
+        std::array<uint8_t, CwBcDesc::kSize> out{};
+        std::memcpy(out.data(), cs.bdc_bytes().data(), CwBcDesc::kSize);
+        return out;
+    };
+
+    // Vectorized 64-lane Stage 4 (Batched N<=64 when offset_routing_w_t provided -> 64x fewer BDC cmds!)
+    const uint32_t w_lane_f32_bytes = align64(f32_eu_stride(w_lane) * 4u);
+    const uint32_t w_lane_bf_bytes = w_lane_bf_eu * 2u;
+    uint32_t s4_nb = 0;
+    if (cfg.emit_stage4_scatter && use_vec_s4 && cfg.offset_routing_w_t != UINT64_MAX && cfg.M >= 8u) {
+        const uint32_t max_core_m = *std::max_element(m_len, m_len + num_cores);
+        for (uint32_t cand : {64u, 32u, 16u, 8u}) {
+            uint32_t nb = std::min(cand, max_core_m);
+            if (nb < 4u) continue;
+            uint32_t est = 2u * nb * w_lane_f32_bytes +
+                           4u * align64(nb * w_lane_bf_bytes) +
+                           4u * align64(f32_eu_stride(nb) * 4u) + 512u;
+            if (est <= kLaneSize) {
+                s4_nb = nb;
+                break;
+            }
+        }
+    }
+    const bool use_batched_s4 = (s4_nb >= 4u);
+
+    // Pre-encoded descriptors for Batched N-token 64-lane Stage 4
+    struct BatchedS4Raw {
+        uint32_t nb = 0;
+        uint32_t v_tmpbf[2] = {0, 0};
+        std::array<uint8_t, DmaTensorDesc::kSize> s2l_row[2]{};
+        std::array<uint8_t, DmaTensorDesc::kSize> s2l_blk[2]{};
+        std::array<uint8_t, DmaTensorDesc::kSize> l2s_out[2]{};
+        std::array<uint8_t, DmaTensorDesc::kSize> s2l_w[2]{};
+        std::array<uint8_t, CwBcDesc::kSize> lbc_w[2]{};
+        std::array<uint8_t, ArDesc::kSize> cast_bf_to_acc[2]{};
+        std::array<uint8_t, ArDesc::kSize> zero_acc{};
+        std::array<uint8_t, ArDesc::kSize> cast_bf_to_tmp[2]{};
+        std::array<uint8_t, ArDesc::kSize> mul_tmp_w[2]{};
+        std::array<uint8_t, ArDesc::kSize> add_acc_tmp{};
+        std::array<uint8_t, ArDesc::kSize> cast_acc_to_out[2]{};
+    };
+    auto build_batched_s4_raw = [&](uint32_t nb, uint32_t& out_peak) -> BatchedS4Raw {
+        BatchedS4Raw r;
+        r.nb = nb;
+        uint32_t sc = 0;
+        const uint32_t v_acc = sc;  sc += align64(nb * w_lane_f32_bytes);
+        const uint32_t v_tmpf = sc; sc += align64(nb * w_lane_f32_bytes);
+        const uint32_t bf_sz = align64(nb * w_lane_bf_bytes);
+        r.v_tmpbf[0] = sc; sc += bf_sz;
+        r.v_tmpbf[1] = sc; sc += bf_sz;
+        const uint32_t v_outbf[2] = {sc, sc + bf_sz}; sc += 2u * bf_sz;
+        const uint32_t w_sz = align64(f32_eu_stride(nb) * 4u);
+        const uint32_t v_w0[2] = {sc, sc + w_sz}; sc += 2u * w_sz;
+        const uint32_t v_wbc[2] = {sc, sc + w_sz}; sc += 2u * w_sz;
+        out_peak = std::max(out_peak, sc);
+
+        auto emit_ar_n = [&](ArEuType op, TiuPrec dp, TiuPrec sp, uint8_t opd_num,
+                             uint32_t dst, uint32_t s0, uint32_t s1, bool bcast_n_w) {
+            return cap_ar([&](CoreCmdStream& cs) {
+                ArDesc a;
+                a.tsk_eu_typ = op;
+                a.tsk_opd_num = opd_num;
+                a.opt_res0_prec = dp;
+                a.opt_opd0_prec = sp;
+                a.opt_opd1_prec = sp;
+                a.res0_n = static_cast<uint16_t>(nb);
+                a.res0_c = static_cast<uint16_t>(kNpuNum);
+                a.res0_w = static_cast<uint16_t>(w_lane);
+                a.res0_addr = dst;
+                a.opd0_addr = s0;
+                a.opd1_addr = s1;
+                if (bcast_n_w) {
+                    a.short_opd1_str = ShortStride::UserStride;
+                    a.opd1_n_str = 1;
+                    a.opd1_c_str = 0;
+                    a.opd1_h_str = 0;
+                    a.opd1_w_str = 0;
+                }
+                cs.emit_ar(a);
+            });
+        };
+
+        for (int b = 0; b < 2; ++b) {
+            r.s2l_row[b] = make_s2l_3d_16lane(1u, w_lane, DmaFormat::Bf16, cfg.tag_act, 0u, r.v_tmpbf[b]).encode();
+            r.s2l_blk[b] = make_s2l_3d_16lane(nb, w_lane, DmaFormat::Bf16, cfg.tag_act, 0u, r.v_tmpbf[b]).encode();
+            r.l2s_out[b] = make_l2s_3d_16lane(nb, w_lane, DmaFormat::Bf16, v_outbf[b], cfg.tag_act, 0u).encode();
+            r.s2l_w[b] = make_s2l_2d(1u, nb, cfg.M, DmaFormat::Fp32, cfg.tag_act, 0u, v_w0[b]).encode();
+            r.lbc_w[b] = cap_bc([&](CoreCmdStream& cs) {
+                emit_lane_bcast_f32(cs, nb, v_wbc[b], v_w0[b]);
+            });
+            r.cast_bf_to_acc[b] = emit_ar_n(ArEuType::Cast, TiuPrec::Fp32, TiuPrec::Bf16, 1, v_acc, r.v_tmpbf[b], 0, false);
+            r.cast_bf_to_tmp[b] = emit_ar_n(ArEuType::Cast, TiuPrec::Fp32, TiuPrec::Bf16, 1, v_tmpf, r.v_tmpbf[b], 0, false);
+            r.mul_tmp_w[b] = emit_ar_n(ArEuType::Mul, TiuPrec::Fp32, TiuPrec::Fp32, 2, v_tmpf, v_tmpf, v_wbc[b], true);
+            r.cast_acc_to_out[b] = emit_ar_n(ArEuType::Cast, TiuPrec::Bf16, TiuPrec::Fp32, 1, v_outbf[b], v_acc, 0, false);
+        }
+        r.zero_acc = cap_ar([&](CoreCmdStream& cs) {
+            ArDesc a;
+            a.tsk_eu_typ = ArEuType::And;
+            a.tsk_opd_num = 2;
+            a.opt_opd1_const = 1;
+            a.opt_res0_prec = TiuPrec::Int32;
+            a.opt_opd0_prec = TiuPrec::Int32;
+            a.opt_opd1_prec = TiuPrec::Int32;
+            a.opt_res0_sign = 0; a.opt_opd0_sign = 0; a.opt_opd1_sign = 0;
+            a.res0_n = static_cast<uint16_t>(nb);
+            a.res0_c = static_cast<uint16_t>(kNpuNum);
+            a.res0_w = static_cast<uint16_t>(w_lane);
+            a.res0_addr = v_acc;
+            a.opd0_addr = v_acc;
+            a.opd1_addr = 0u;
+            cs.emit_ar(a);
+        });
+        r.add_acc_tmp = emit_ar_n(ArEuType::Add, TiuPrec::Fp32, TiuPrec::Fp32, 2, v_acc, v_acc, v_tmpf, false);
+        return r;
+    };
+
+    BatchedS4Raw bs4_full;
+    std::array<BatchedS4Raw, kCoreNum> bs4_tail;
+    if (use_batched_s4) {
+        bs4_full = build_batched_s4_raw(s4_nb, peak_lmem);
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            uint32_t rem = m_len[c] % s4_nb;
+            if (rem > 0) bs4_tail[c] = build_batched_s4_raw(rem, peak_lmem);
+        }
+    }
+
+    // Per-token Vectorized 64-lane Stage 4 raw descriptors (fallback when offset_routing_w_t not provided)
+    struct VecS4Raw {
+        std::array<uint8_t, DmaTensorDesc::kSize> s2l_tmp[2]{};
+        std::array<uint8_t, DmaTensorDesc::kSize> l2s_out[2]{};
+        std::array<uint8_t, DmaTensorDesc::kSize> s2l_sg{};
+        std::array<uint8_t, CwBcDesc::kSize> lbc_sg{};
+        std::array<uint8_t, ArDesc::kSize> cast_bf_to_acc[2]{};
+        std::array<uint8_t, ArDesc::kSize> zero_acc{};
+        std::array<uint8_t, ArDesc::kSize> cast_bf_to_tmp[2]{};
+        std::array<uint8_t, ArDesc::kSize> mul_tmp_const{};
+        std::array<uint8_t, ArDesc::kSize> mul_tmp_sg{};
+        std::array<uint8_t, ArDesc::kSize> add_acc_tmp{};
+        std::array<uint8_t, ArDesc::kSize> cast_acc_to_out[2]{};
+    } vs4;
+
+    if (cfg.emit_stage4_scatter && use_vec_s4 && !use_batched_s4) {
+        uint32_t sc = 0;
+        const uint32_t v_acc = sc;    sc += lmem_bytes(kNpuNum, w_lane, TiuPrec::Fp32);
+        const uint32_t v_tmpf = sc;   sc += lmem_bytes(kNpuNum, w_lane, TiuPrec::Fp32);
+        const uint32_t v_bf_sz = lmem_bytes(kNpuNum, w_lane, TiuPrec::Bf16);
+        const uint32_t v_tmpbf[2] = {sc, sc + v_bf_sz}; sc += 2u * v_bf_sz;
+        const uint32_t v_outbf[2] = {sc, sc + v_bf_sz}; sc += 2u * v_bf_sz;
+        const uint32_t v_sg0 = sc;    sc += lmem_bytes(1u, 1u, TiuPrec::Fp32);
+        const uint32_t v_sgbc = sc;   sc += lmem_bytes(kNpuNum, 1u, TiuPrec::Fp32);
+        peak_lmem = std::max(peak_lmem, sc);
+
+        vs4.s2l_sg = make_s2l_2d(1u, 1u, 1u, DmaFormat::Fp32, cfg.tag_act, 0u, v_sg0).encode();
+        vs4.lbc_sg = cap_bc([&](CoreCmdStream& cs) {
+            emit_lane_bcast_f32(cs, 1u, v_sgbc, v_sg0);
+        });
+        for (int b = 0; b < 2; ++b) {
+            vs4.s2l_tmp[b] = make_s2l_3d_16lane(1u, w_lane, DmaFormat::Bf16, cfg.tag_act, 0u, v_tmpbf[b]).encode();
+            vs4.l2s_out[b] = make_l2s_3d_16lane(1u, w_lane, DmaFormat::Bf16, v_outbf[b], cfg.tag_act, 0u).encode();
+            vs4.cast_bf_to_acc[b] = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, v_acc, v_tmpbf[b]);
+            });
+            vs4.cast_bf_to_tmp[b] = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, v_tmpf, v_tmpbf[b]);
+            });
+            vs4.cast_acc_to_out[b] = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_cast(cs, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, v_outbf[b], v_acc);
+            });
+        }
+        vs4.zero_acc = cap_ar([&](CoreCmdStream& cs) {
+            emit_ar_zero_f32(cs, kNpuNum, w_lane, v_acc);
+        });
+        vs4.mul_tmp_const = cap_ar([&](CoreCmdStream& cs) {
+            emit_ar_const(cs, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, v_tmpf, v_tmpf, 0u);
+        });
+        vs4.mul_tmp_sg = cap_ar([&](CoreCmdStream& cs) {
+            emit_ar_bcast_cw(cs, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, v_tmpf, v_tmpf, v_sgbc);
+        });
+        vs4.add_acc_tmp = cap_ar([&](CoreCmdStream& cs) {
+            emit_ar_bin(cs, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w_lane, v_acc, v_acc, v_tmpf);
+        });
+    }
+
+    // Legacy lane-0 Stage 4 raw descriptors (only built when !use_vec_s4)
     const uint32_t w_tile = std::min<uint32_t>(H, 2048u);
     uint32_t sr_cur = 0;
     const uint32_t acc_f = sr_cur;  sr_cur += lmem_bytes(1u, w_tile, TiuPrec::Fp32);
     const uint32_t tmp_bf = sr_cur; sr_cur += lmem_bytes(1u, w_tile, TiuPrec::Bf16);
     const uint32_t tmp_f = sr_cur;  sr_cur += lmem_bytes(1u, w_tile, TiuPrec::Fp32);
     const uint32_t sg_s = sr_cur;   sr_cur += lmem_bytes(1u, 1u, TiuPrec::Fp32);
-    peak_lmem = std::max(peak_lmem, sr_cur);
-
-    uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-    partition_cores(cfg.M, num_cores, m_start, m_len, /*prefer_multiple_16=*/false);
-
-    // Pre-build tiny shared-gate stream once (if needed) as a template per core
-    std::array<CoreCmdTemplate, kCoreNum> sh_gate_tpls;
-    if (cfg.has_shared_expert && cfg.has_shared_gate) {
-        for (uint32_t c = 0; c < num_cores; ++c) {
-            sh_gate_cmd.core(c).set_record_cmd_offsets(true);
-        }
-        MoeSharedGateConfig sg;
-        sg.M = cfg.M;
-        sg.hidden_size = H;
-        sg.tag_input = cfg.tag_act;
-        sg.offset_input = cfg.offset_norm_x;
-        sg.tag_weight = cfg.tag_weights;
-        sg.offset_weight = cfg.offset_shexp_gate_inp;
-        sg.tag_output = cfg.tag_act;
-        sg.offset_output = cfg.offset_shexp_gate_f;
-        sg.emit_end_barrier = false;
-        peak_lmem = std::max(peak_lmem, emit_moe_shared_gate_4core(sh_gate_cmd, sg));
-        for (uint32_t c = 0; c < num_cores; ++c) {
-            extract_core_template(sh_gate_cmd.core(c), /*num_kinds=*/0, sh_gate_tpls[c]);
-        }
-    }
-
-    // Pre-encode Stage 1 (Gather) & Stage 4 (Scatter-Reduce) micro-descriptors ONCE
-    // so the inner token loops do zero BitWriter work (memcpy + 1-word patch only!).
-    const auto s1_s2l_base = make_s2l_2d(1u, H, H, DmaFormat::Bf16, cfg.tag_act, 0u, 0u).encode();
-    auto make_s1_l2s_raw = [&](uint32_t cur_b) {
-        DmaTensorDesc d;
-        d.stride_enable = 1;
-        d.src_data_format = DmaFormat::Bf16;
-        d.src_nsize = static_cast<uint16_t>(cur_b);
-        d.src_csize = 1;
-        d.src_hsize = 1;
-        d.src_wsize = static_cast<uint16_t>(H);
-        d.src_nstride = row_bytes / 2u;
-        d.src_cstride = h_eu;
-        d.src_hstride = h_eu;
-        d.src_wstride = 1;
-        d.dst_nsize = static_cast<uint16_t>(cur_b);
-        d.dst_csize = 1;
-        d.dst_hsize = 1;
-        d.dst_wsize = static_cast<uint16_t>(H);
-        d.dst_nstride = H;
-        d.dst_cstride = H;
-        d.dst_hstride = H;
-        d.dst_wstride = 1;
-        d.src_addr = make_lmem_dma_addr(0u);
-        d.dst_addr = make_tagged_addr(cfg.tag_act, 0u);
-        return d.encode();
-    };
-    const auto s1_l2s_full = make_s1_l2s_raw(batch_rows);
-
     const auto s4_sg_s2l = make_s2l_2d(1u, 1u, 1u, DmaFormat::Fp32, cfg.tag_act, 0u, sg_s).encode();
     struct Stage4TileRaw {
         uint32_t w_off = 0;
@@ -1759,63 +3984,62 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         std::array<uint8_t, ArDesc::kSize> cast_acc_to_bf{};
     };
     std::vector<Stage4TileRaw> s4_tiles;
-    for (uint32_t w_off = 0; w_off < H; w_off += w_tile) {
-        const uint32_t wt = std::min(w_tile, H - w_off);
-        Stage4TileRaw tr;
-        tr.w_off = w_off;
-        tr.s2l_bf = make_s2l_2d(1u, wt, H, DmaFormat::Bf16, cfg.tag_act, 0u, tmp_bf).encode();
-        tr.l2s_bf = make_l2s_2d(1u, wt, H, DmaFormat::Bf16, tmp_bf, cfg.tag_act, 0u).encode();
-        auto cap_ar = [](auto&& emit_fn) {
-            CoreCmdStream cs(0);
-            emit_fn(cs);
-            std::array<uint8_t, ArDesc::kSize> out{};
-            std::memcpy(out.data(), cs.bdc_bytes().data(), ArDesc::kSize);
-            return out;
-        };
-        tr.cast_bf_to_acc = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, 1u, wt, acc_f, tmp_bf);
-        });
-        tr.zero_acc = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_zero_f32(cs, 1u, wt, acc_f);
-        });
-        tr.cast_bf_to_tmp = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, 1u, wt, tmp_f, tmp_bf);
-        });
-        tr.mul_tmp_const = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_const(cs, ArEuType::Mul, TiuPrec::Fp32, 1u, wt, tmp_f, tmp_f, 0u);
-        });
-        tr.mul_tmp_sg = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_bcast_w(cs, ArEuType::Mul, TiuPrec::Fp32, 1u, wt, tmp_f, tmp_f, sg_s);
-        });
-        tr.add_acc_tmp = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_bin(cs, ArEuType::Add, TiuPrec::Fp32, 1u, wt, acc_f, acc_f, tmp_f);
-        });
-        tr.cast_acc_to_bf = cap_ar([&](CoreCmdStream& cs) {
-            emit_ar_cast(cs, TiuPrec::Bf16, TiuPrec::Fp32, 1u, wt, tmp_bf, acc_f);
-        });
-        s4_tiles.push_back(tr);
+    if (cfg.emit_stage4_scatter && !use_vec_s4) {
+        peak_lmem = std::max(peak_lmem, sr_cur);
+        for (uint32_t w_off = 0; w_off < H; w_off += w_tile) {
+            const uint32_t wt = std::min(w_tile, H - w_off);
+            Stage4TileRaw tr;
+            tr.w_off = w_off;
+            tr.s2l_bf = make_s2l_2d(1u, wt, H, DmaFormat::Bf16, cfg.tag_act, 0u, tmp_bf).encode();
+            tr.l2s_bf = make_l2s_2d(1u, wt, H, DmaFormat::Bf16, tmp_bf, cfg.tag_act, 0u).encode();
+            tr.cast_bf_to_acc = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, 1u, wt, acc_f, tmp_bf);
+            });
+            tr.zero_acc = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_zero_f32(cs, 1u, wt, acc_f);
+            });
+            tr.cast_bf_to_tmp = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, 1u, wt, tmp_f, tmp_bf);
+            });
+            tr.mul_tmp_const = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_const(cs, ArEuType::Mul, TiuPrec::Fp32, 1u, wt, tmp_f, tmp_f, 0u);
+            });
+            tr.mul_tmp_sg = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_bcast_w(cs, ArEuType::Mul, TiuPrec::Fp32, 1u, wt, tmp_f, tmp_f, sg_s);
+            });
+            tr.add_acc_tmp = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_bin(cs, ArEuType::Add, TiuPrec::Fp32, 1u, wt, acc_f, acc_f, tmp_f);
+            });
+            tr.cast_acc_to_bf = cap_ar([&](CoreCmdStream& cs) {
+                emit_ar_cast(cs, TiuPrec::Bf16, TiuPrec::Fp32, 1u, wt, tmp_bf, acc_f);
+            });
+            s4_tiles.push_back(tr);
+        }
     }
 
     auto assemble_core = [&](uint32_t c) {
         CoreCmdStream& st = cmd_buf.core(c);
 
-        // Pre-reserve exact byte capacities for zero reallocation!
-        size_t est_bdc = 4096u + static_cast<size_t>(m_len[c]) * s4_tiles.size() * (route.top_k * 3u + 6u) * 64u;
-        size_t est_gdma = 4096u + static_cast<size_t>(p_len[c]) * 112u +
-                          static_cast<size_t>(m_len[c]) * s4_tiles.size() * (route.top_k + 4u) * 96u;
-        for (size_t bi = 0; bi < route.buckets.size(); ++bi) {
-            est_bdc += swiglu_tpls[bi]->cores[c].bdc_bytes.size() +
-                       down_tpls[bi]->cores[c].bdc_bytes.size();
-            est_gdma += swiglu_tpls[bi]->cores[c].gdma_bytes.size() +
-                        down_tpls[bi]->cores[c].gdma_bytes.size();
+        if (!st.has_external_buffers()) {
+            size_t est_bdc = 4096u + static_cast<size_t>(m_len[c]) * (route.top_k * 4u + 8u) * 64u;
+            size_t est_gdma = 4096u + static_cast<size_t>(p_len[c]) * 112u +
+                              static_cast<size_t>(m_len[c]) * (route.top_k + 6u) * 96u;
+            for (size_t bi = 0; bi < large_sw_bks.size(); ++bi) {
+                est_bdc += swiglu_tpls[bi]->cores[c].bdc_bytes.size();
+                est_gdma += swiglu_tpls[bi]->cores[c].gdma_bytes.size();
+            }
+            for (size_t bi = 0; bi < large_dn_bks.size(); ++bi) {
+                est_bdc += down_tpls[bi]->cores[c].bdc_bytes.size();
+                est_gdma += down_tpls[bi]->cores[c].gdma_bytes.size();
+            }
+            if (sh_swiglu_tpl) {
+                est_bdc += sh_swiglu_tpl->cores[c].bdc_bytes.size() + sh_down_tpl->cores[c].bdc_bytes.size() +
+                           sh_gate_tpls[c].bdc_bytes.size();
+                est_gdma += sh_swiglu_tpl->cores[c].gdma_bytes.size() + sh_down_tpl->cores[c].gdma_bytes.size() +
+                            sh_gate_tpls[c].gdma_bytes.size();
+            }
+            st.reserve_bytes(st.bdc_size() + est_bdc, st.gdma_size() + est_gdma);
         }
-        if (sh_swiglu_tpl) {
-            est_bdc += sh_swiglu_tpl->cores[c].bdc_bytes.size() + sh_down_tpl->cores[c].bdc_bytes.size() +
-                       sh_gate_tpls[c].bdc_bytes.size();
-            est_gdma += sh_swiglu_tpl->cores[c].gdma_bytes.size() + sh_down_tpl->cores[c].gdma_bytes.size() +
-                        sh_gate_tpls[c].gdma_bytes.size();
-        }
-        st.reserve_bytes(st.bdc_bytes().size() + est_bdc, st.gdma_bytes().size() + est_gdma);
 
         auto emit_core_barrier = [&](uint16_t raw_msg) {
             if (num_cores > 1u) {
@@ -1827,34 +4051,40 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             emit_core_barrier(msg_start);
         }
 
-        // Stage 1: Gather (fast pre-encoded descriptors!)
-        const uint32_t pb = p_start[c];
-        const uint32_t pl = p_len[c];
         std::array<uint8_t, DmaTensorDesc::kSize> dma_tmp{};
-        for (uint32_t off = 0; off < pl; off += batch_rows) {
-            const uint32_t cur_b = std::min(batch_rows, pl - off);
-            dma_tmp = s1_s2l_base;
-            for (uint32_t r = 0; r < cur_b; ++r) {
-                const uint32_t tok = route.gather_tok[pb + off + r];
-                patch_dma_addr64(dma_tmp.data(), false,
-                                 make_tagged_addr(cfg.tag_act,
-                                                  cfg.offset_norm_x + static_cast<uint64_t>(tok) * H * 2ULL));
-                patch_dma_addr64(dma_tmp.data(), true, make_lmem_dma_addr(r * row_bytes));
-                st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
-            }
-            auto l2s_raw = (cur_b == batch_rows) ? s1_l2s_full : make_s1_l2s_raw(cur_b);
-            patch_dma_addr64(l2s_raw.data(), true,
-                             make_tagged_addr(cfg.tag_act,
-                                              cfg.offset_packed_in + static_cast<uint64_t>(pb + off) * H * 2ULL));
-            st.emit_raw_gdma_dep(l2s_raw.data(), DmaTensorDesc::kSize);
-        }
-        emit_core_barrier(msg_after_gather);
 
-        // Stage 2: Barrier-free FusedSwiGLU via cached bit-exact templates!
+        // Stage 1: 16-lane reshaped Gather (8x deeper batching, zero BitWriter!)
+        if (cfg.emit_stage1_gather) {
+            const uint32_t pb = p_start[c];
+            const uint32_t pl = p_len[c];
+            for (uint32_t off = 0; off < pl; off += s1_batch_rows) {
+                const uint32_t cur_b = std::min(s1_batch_rows, pl - off);
+                dma_tmp = s1_s2l_16;
+                for (uint32_t r = 0; r < cur_b; ++r) {
+                    const uint32_t tok = route.gather_tok[pb + off + r];
+                    patch_dma_addr64(dma_tmp.data(), false,
+                                     make_tagged_addr(cfg.tag_act,
+                                                      cfg.offset_norm_x + static_cast<uint64_t>(tok) * H * 2ULL));
+                    patch_dma_addr64(dma_tmp.data(), true, make_lmem_dma_addr(r * row_lane_bytes));
+                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                }
+                auto l2s_raw = (cur_b == s1_batch_rows) ? s1_l2s_full : make_s1_l2s_16_raw(cur_b);
+                patch_dma_addr64(l2s_raw.data(), true,
+                                 make_tagged_addr(cfg.tag_act,
+                                                  cfg.offset_packed_in + static_cast<uint64_t>(pb + off) * H * 2ULL));
+                st.emit_raw_gdma_dep(l2s_raw.data(), DmaTensorDesc::kSize);
+            }
+            emit_core_barrier(msg_after_gather);
+        }
+
+        // Stage 2: Barrier-free FusedSwiGLU (cross-bucket zero-bubble for small buckets + cached templates!)
+        if (!small_bks.empty()) {
+            emit_cb_small_buckets_swiglu_core(st, c, num_cores, cfg, small_bks, cb_sw_tn, *cb_sw_ms);
+        }
         const uint8_t sw_tags[6] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
                                     cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
-        for (size_t bi = 0; bi < route.buckets.size(); ++bi) {
-            const auto& bk = route.buckets[bi];
+        for (size_t bi = 0; bi < large_sw_bks.size(); ++bi) {
+            const auto& bk = large_sw_bks[bi];
             const uint64_t e = bk.expert_id;
             const uint64_t sw_bases[6] = {
                 cfg.offset_packed_in + static_cast<uint64_t>(bk.row_offset) * H * 2ULL,
@@ -1882,10 +4112,13 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         }
         emit_core_barrier(msg_after_swiglu);
 
-        // Stage 3: Barrier-free DownProj via cached bit-exact templates!
+        // Stage 3: Barrier-free DownProj (cross-bucket zero-bubble for small buckets + cached templates!)
+        if (!small_bks.empty()) {
+            emit_cb_small_buckets_down_core(st, c, num_cores, cfg, small_bks, cb_dn_tn, *cb_dn_ms);
+        }
         const uint8_t dn_tags[4] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights};
-        for (size_t bi = 0; bi < route.buckets.size(); ++bi) {
-            const auto& bk = route.buckets[bi];
+        for (size_t bi = 0; bi < large_dn_bks.size(); ++bi) {
+            const auto& bk = large_dn_bks[bi];
             const uint64_t e = bk.expert_id;
             const uint64_t dn_bases[4] = {
                 cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size * 2ULL,
@@ -1904,74 +4137,295 @@ uint32_t emit_moe_ffn_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             };
             st.append_template(sh_down_tpl->cores[c], dn_tags, sh_dn_bases);
         }
-        emit_core_barrier(msg_after_down);
-
         // Stage 4: FP32 Weighted Scatter-Reduce + Shared Expert + ResidualAdd2
-        //   Fast pre-encoded descriptors (zero BitWriter inside token loop!)
-        const uint32_t mb = m_start[c];
-        const uint32_t ml = m_len[c];
-        std::array<uint8_t, ArDesc::kSize> ar_tmp{};
-        for (uint32_t lm = 0; lm < ml; ++lm) {
-            const uint32_t m = mb + lm;
-            if (cfg.has_shared_expert && cfg.has_shared_gate) {
-                dma_tmp = s4_sg_s2l;
-                patch_dma_addr64(dma_tmp.data(), false,
-                                 make_tagged_addr(cfg.tag_act,
-                                                  cfg.offset_shexp_gate_f + static_cast<uint64_t>(m) * 4ULL));
-                st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
-            }
-            for (const auto& tr : s4_tiles) {
-                const uint64_t h_off = (static_cast<uint64_t>(m) * H + tr.w_off) * 2ULL;
+        if (cfg.emit_stage4_scatter) {
+            emit_core_barrier(msg_after_down);
+            const uint32_t mb = m_start[c];
+            const uint32_t ml = m_len[c];
+            std::array<uint8_t, ArDesc::kSize> ar_tmp{};
 
-                if (cfg.fuse_residual_add) {
-                    dma_tmp = tr.s2l_bf;
-                    patch_dma_addr64(dma_tmp.data(), false, make_tagged_addr(cfg.tag_act, cfg.offset_hidden + h_off));
-                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
-                    st.emit_raw_bdc_dep(tr.cast_bf_to_acc.data(), ArDesc::kSize);
-                } else {
-                    st.emit_raw_bdc_dep(tr.zero_acc.data(), ArDesc::kSize);
-                }
+            if (use_batched_s4) {
+                // Batched N<=64 64-Lane Vectorized Double-Buffered Scatter-Reduce:
+                // 64x fewer BDC commands + contiguous hidden/shexp/out DMAs + overlapped S2L/L2S!
+                const uint32_t n_terms = route.top_k + (cfg.has_shared_expert ? 1u : 0u);
+                uint32_t blk_idx = 0;
+                uint32_t prev_mb = 0;
+                const BatchedS4Raw* prev_br = nullptr;
 
-                dma_tmp = tr.s2l_bf;
-                ar_tmp = tr.mul_tmp_const;
-                for (uint32_t k = 0; k < route.top_k; ++k) {
-                    const uint32_t p = route.scatter_pos[static_cast<size_t>(m) * route.top_k + k];
-                    const uint32_t wk_bits = f32_bits(route.expert_weights[static_cast<size_t>(m) * route.top_k + k]);
-                    const uint64_t p_off = (static_cast<uint64_t>(p) * H + tr.w_off) * 2ULL;
-                    patch_dma_addr64(dma_tmp.data(), false,
-                                     make_tagged_addr(cfg.tag_act, cfg.offset_packed_out + p_off));
-                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
-                    st.emit_raw_bdc_dep(tr.cast_bf_to_tmp.data(), ArDesc::kSize);
-                    std::memcpy(ar_tmp.data() + 28u, &wk_bits, sizeof(wk_bits));
-                    st.emit_raw_bdc_dep(ar_tmp.data(), ArDesc::kSize);
-                    st.emit_raw_bdc_dep(tr.add_acc_tmp.data(), ArDesc::kSize);
-                }
+                for (uint32_t lm = 0; lm < ml; lm += s4_nb, ++blk_idx) {
+                    const uint32_t cur_nb = std::min(s4_nb, ml - lm);
+                    const BatchedS4Raw& br = (cur_nb == s4_nb) ? bs4_full : bs4_tail[c];
+                    const uint32_t m_abs = mb + lm;
+                    const uint64_t h_off = static_cast<uint64_t>(m_abs) * H * 2ULL;
+                    const uint32_t out_slot = blk_idx & 1u;
 
-                if (cfg.has_shared_expert) {
-                    dma_tmp = tr.s2l_bf;
-                    patch_dma_addr64(dma_tmp.data(), false,
-                                     make_tagged_addr(cfg.tag_act, cfg.offset_shexp_out + h_off));
-                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
-                    st.emit_raw_bdc_dep(tr.cast_bf_to_tmp.data(), ArDesc::kSize);
-                    if (cfg.has_shared_gate) {
-                        st.emit_raw_bdc_dep(tr.mul_tmp_sg.data(), ArDesc::kSize);
+                    auto load_term_batch = [&](uint32_t term_idx, uint32_t buf) {
+                        if (term_idx < route.top_k) {
+                            dma_tmp = br.s2l_row[buf];
+                            for (uint32_t r = 0; r < cur_nb; ++r) {
+                                const uint32_t p =
+                                    route.scatter_pos[static_cast<size_t>(m_abs + r) * route.top_k + term_idx];
+                                patch_dma_addr64(dma_tmp.data(), false,
+                                                 make_tagged_addr(cfg.tag_act,
+                                                                  cfg.offset_packed_out +
+                                                                      static_cast<uint64_t>(p) * H * 2ULL));
+                                patch_dma_addr64(dma_tmp.data(), true,
+                                                 make_lmem_dma_addr(br.v_tmpbf[buf] + r * w_lane_bf_bytes));
+                                st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            }
+                            dma_tmp = br.s2l_w[buf];
+                            patch_dma_addr64(dma_tmp.data(), false,
+                                             make_tagged_addr(cfg.tag_act,
+                                                              cfg.offset_routing_w_t +
+                                                                  (static_cast<uint64_t>(term_idx) * cfg.M + m_abs) * 4ULL));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        } else {
+                            dma_tmp = br.s2l_blk[buf];
+                            patch_dma_addr64(dma_tmp.data(), false,
+                                             make_tagged_addr(cfg.tag_act, cfg.offset_shexp_out + h_off));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            if (cfg.has_shared_gate) {
+                                dma_tmp = br.s2l_w[buf];
+                                patch_dma_addr64(dma_tmp.data(), false,
+                                                 make_tagged_addr(cfg.tag_act,
+                                                                  cfg.offset_shexp_gate_f +
+                                                                      static_cast<uint64_t>(m_abs) * 4ULL));
+                                st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            }
+                        }
+                    };
+
+                    if (cfg.fuse_residual_add) {
+                        dma_tmp = br.s2l_blk[0];
+                        patch_dma_addr64(dma_tmp.data(), false,
+                                         make_tagged_addr(cfg.tag_act, cfg.offset_hidden + h_off));
+                        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        st.parallel_begin();
+                        load_term_batch(0, 1);
+                        if (prev_br != nullptr) {
+                            dma_tmp = prev_br->l2s_out[(blk_idx - 1u) & 1u];
+                            patch_dma_addr64(dma_tmp.data(), true,
+                                             make_tagged_addr(cfg.tag_act,
+                                                              cfg.offset_hidden +
+                                                                  static_cast<uint64_t>(prev_mb) * H * 2ULL));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        }
+                        st.emit_raw_bdc_dep(br.cast_bf_to_acc[0].data(), ArDesc::kSize);
+                        st.parallel_end();
+                    } else {
+                        st.parallel_begin();
+                        load_term_batch(0, 1);
+                        if (prev_br != nullptr) {
+                            dma_tmp = prev_br->l2s_out[(blk_idx - 1u) & 1u];
+                            patch_dma_addr64(dma_tmp.data(), true,
+                                             make_tagged_addr(cfg.tag_act,
+                                                              cfg.offset_hidden +
+                                                                  static_cast<uint64_t>(prev_mb) * H * 2ULL));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        }
+                        st.emit_raw_bdc_dep(br.zero_acc.data(), ArDesc::kSize);
+                        st.parallel_end();
                     }
-                    st.emit_raw_bdc_dep(tr.add_acc_tmp.data(), ArDesc::kSize);
-                }
 
-                st.emit_raw_bdc_dep(tr.cast_acc_to_bf.data(), ArDesc::kSize);
-                dma_tmp = tr.l2s_bf;
-                patch_dma_addr64(dma_tmp.data(), true, make_tagged_addr(cfg.tag_act, cfg.offset_hidden + h_off));
-                st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                    for (uint32_t ti = 0; ti < n_terms; ++ti) {
+                        const uint32_t cur_buf = (ti + 1u) & 1u;
+                        const uint32_t nxt_buf = ti & 1u;
+
+                        st.parallel_begin();
+                        if (ti + 1u < n_terms) {
+                            load_term_batch(ti + 1u, nxt_buf);
+                        }
+                        st.emit_raw_bdc_dep(br.cast_bf_to_tmp[cur_buf].data(), ArDesc::kSize);
+                        if (ti < route.top_k || cfg.has_shared_gate) {
+                            st.emit_raw_bdc_dep(br.lbc_w[cur_buf].data(), CwBcDesc::kSize);
+                            st.emit_raw_bdc_dep(br.mul_tmp_w[cur_buf].data(), ArDesc::kSize);
+                        }
+                        st.emit_raw_bdc_dep(br.add_acc_tmp.data(), ArDesc::kSize);
+                        st.parallel_end();
+                    }
+                    st.emit_raw_bdc_dep(br.cast_acc_to_out[out_slot].data(), ArDesc::kSize);
+                    prev_mb = m_abs;
+                    prev_br = &br;
+                }
+                if (prev_br != nullptr) {
+                    dma_tmp = prev_br->l2s_out[(blk_idx - 1u) & 1u];
+                    patch_dma_addr64(dma_tmp.data(), true,
+                                     make_tagged_addr(cfg.tag_act,
+                                                      cfg.offset_hidden +
+                                                          static_cast<uint64_t>(prev_mb) * H * 2ULL));
+                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                }
+            } else if (use_vec_s4) {
+                // 64-Lane Vectorized Double-Buffered Scatter-Reduce (16 lanes/core × 4 cores!)
+                // Overlaps S2L(k+1) with 16-lane Cast+Mul+Add(k), AND overlaps L2S(m-1) with token m!
+                const uint32_t n_terms = route.top_k + (cfg.has_shared_expert ? 1u : 0u);
+                ar_tmp = vs4.mul_tmp_const;
+                for (uint32_t lm = 0; lm < ml; ++lm) {
+                    const uint32_t m = mb + lm;
+                    const uint64_t h_off = static_cast<uint64_t>(m) * H * 2ULL;
+                    const uint32_t out_slot = lm & 1u;
+
+                    // Prologue for token m: load hidden (if residual) + optional shexp_gate_f + term 0
+                    auto load_term = [&](uint32_t term_idx, uint32_t buf) {
+                        dma_tmp = vs4.s2l_tmp[buf];
+                        if (term_idx < route.top_k) {
+                            const uint32_t p = route.scatter_pos[static_cast<size_t>(m) * route.top_k + term_idx];
+                            patch_dma_addr64(dma_tmp.data(), false,
+                                             make_tagged_addr(cfg.tag_act,
+                                                              cfg.offset_packed_out + static_cast<uint64_t>(p) * H * 2ULL));
+                        } else {
+                            patch_dma_addr64(dma_tmp.data(), false,
+                                             make_tagged_addr(cfg.tag_act, cfg.offset_shexp_out + h_off));
+                        }
+                        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                    };
+
+                    if (cfg.has_shared_expert && cfg.has_shared_gate) {
+                        dma_tmp = vs4.s2l_sg;
+                        patch_dma_addr64(dma_tmp.data(), false,
+                                         make_tagged_addr(cfg.tag_act,
+                                                          cfg.offset_shexp_gate_f + static_cast<uint64_t>(m) * 4ULL));
+                        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                    }
+                    if (cfg.fuse_residual_add) {
+                        dma_tmp = vs4.s2l_tmp[0];
+                        patch_dma_addr64(dma_tmp.data(), false,
+                                         make_tagged_addr(cfg.tag_act, cfg.offset_hidden + h_off));
+                        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        // Overlap casting hidden -> acc_f with loading term 0 into buf 1 + storing prev token!
+                        st.parallel_begin();
+                        load_term(0, 1);
+                        if (lm > 0) {
+                            dma_tmp = vs4.l2s_out[(lm - 1) & 1u];
+                            patch_dma_addr64(dma_tmp.data(), true,
+                                             make_tagged_addr(cfg.tag_act,
+                                                              cfg.offset_hidden + static_cast<uint64_t>(m - 1) * H * 2ULL));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        }
+                        st.emit_raw_bdc_dep(vs4.cast_bf_to_acc[0].data(), ArDesc::kSize);
+                        if (cfg.has_shared_expert && cfg.has_shared_gate) {
+                            st.emit_raw_bdc_dep(vs4.lbc_sg.data(), CwBcDesc::kSize);
+                        }
+                        st.parallel_end();
+                    } else {
+                        st.parallel_begin();
+                        load_term(0, 1);
+                        if (lm > 0) {
+                            dma_tmp = vs4.l2s_out[(lm - 1) & 1u];
+                            patch_dma_addr64(dma_tmp.data(), true,
+                                             make_tagged_addr(cfg.tag_act,
+                                                              cfg.offset_hidden + static_cast<uint64_t>(m - 1) * H * 2ULL));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                        }
+                        st.emit_raw_bdc_dep(vs4.zero_acc.data(), ArDesc::kSize);
+                        if (cfg.has_shared_expert && cfg.has_shared_gate) {
+                            st.emit_raw_bdc_dep(vs4.lbc_sg.data(), CwBcDesc::kSize);
+                        }
+                        st.parallel_end();
+                    }
+
+                    // Double-buffered ping-pong over all (top_k [+ shared]) terms!
+                    for (uint32_t ti = 0; ti < n_terms; ++ti) {
+                        const uint32_t cur_buf = (ti + 1u) & 1u;
+                        const uint32_t nxt_buf = ti & 1u;
+
+                        st.parallel_begin();
+                        if (ti + 1u < n_terms) {
+                            load_term(ti + 1u, nxt_buf);
+                        }
+                        st.emit_raw_bdc_dep(vs4.cast_bf_to_tmp[cur_buf].data(), ArDesc::kSize);
+                        if (ti < route.top_k) {
+                            const uint32_t wk_bits =
+                                f32_bits(route.expert_weights[static_cast<size_t>(m) * route.top_k + ti]);
+                            std::memcpy(ar_tmp.data() + 28u, &wk_bits, sizeof(wk_bits));
+                            st.emit_raw_bdc_dep(ar_tmp.data(), ArDesc::kSize);
+                        } else if (cfg.has_shared_gate) {
+                            st.emit_raw_bdc_dep(vs4.mul_tmp_sg.data(), ArDesc::kSize);
+                        }
+                        st.emit_raw_bdc_dep(vs4.add_acc_tmp.data(), ArDesc::kSize);
+                        st.parallel_end();
+                    }
+                    st.emit_raw_bdc_dep(vs4.cast_acc_to_out[out_slot].data(), ArDesc::kSize);
+                }
+                if (ml > 0) {
+                    const uint32_t last_m = mb + ml - 1u;
+                    dma_tmp = vs4.l2s_out[(ml - 1u) & 1u];
+                    patch_dma_addr64(dma_tmp.data(), true,
+                                     make_tagged_addr(cfg.tag_act,
+                                                      cfg.offset_hidden + static_cast<uint64_t>(last_m) * H * 2ULL));
+                    st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                }
+            } else {
+                // Legacy Lane-0 Scatter-Reduce (kept for A/B ablation)
+                for (uint32_t lm = 0; lm < ml; ++lm) {
+                    const uint32_t m = mb + lm;
+                    if (cfg.has_shared_expert && cfg.has_shared_gate) {
+                        dma_tmp = s4_sg_s2l;
+                        patch_dma_addr64(dma_tmp.data(), false,
+                                         make_tagged_addr(cfg.tag_act,
+                                                          cfg.offset_shexp_gate_f + static_cast<uint64_t>(m) * 4ULL));
+                        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                    }
+                    for (const auto& tr : s4_tiles) {
+                        const uint64_t h_off = (static_cast<uint64_t>(m) * H + tr.w_off) * 2ULL;
+
+                        if (cfg.fuse_residual_add) {
+                            dma_tmp = tr.s2l_bf;
+                            patch_dma_addr64(dma_tmp.data(), false, make_tagged_addr(cfg.tag_act, cfg.offset_hidden + h_off));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            st.emit_raw_bdc_dep(tr.cast_bf_to_acc.data(), ArDesc::kSize);
+                        } else {
+                            st.emit_raw_bdc_dep(tr.zero_acc.data(), ArDesc::kSize);
+                        }
+
+                        dma_tmp = tr.s2l_bf;
+                        ar_tmp = tr.mul_tmp_const;
+                        for (uint32_t k = 0; k < route.top_k; ++k) {
+                            const uint32_t p = route.scatter_pos[static_cast<size_t>(m) * route.top_k + k];
+                            const uint32_t wk_bits = f32_bits(route.expert_weights[static_cast<size_t>(m) * route.top_k + k]);
+                            const uint64_t p_off = (static_cast<uint64_t>(p) * H + tr.w_off) * 2ULL;
+                            patch_dma_addr64(dma_tmp.data(), false,
+                                             make_tagged_addr(cfg.tag_act, cfg.offset_packed_out + p_off));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            st.emit_raw_bdc_dep(tr.cast_bf_to_tmp.data(), ArDesc::kSize);
+                            std::memcpy(ar_tmp.data() + 28u, &wk_bits, sizeof(wk_bits));
+                            st.emit_raw_bdc_dep(ar_tmp.data(), ArDesc::kSize);
+                            st.emit_raw_bdc_dep(tr.add_acc_tmp.data(), ArDesc::kSize);
+                        }
+
+                        if (cfg.has_shared_expert) {
+                            dma_tmp = tr.s2l_bf;
+                            patch_dma_addr64(dma_tmp.data(), false,
+                                             make_tagged_addr(cfg.tag_act, cfg.offset_shexp_out + h_off));
+                            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                            st.emit_raw_bdc_dep(tr.cast_bf_to_tmp.data(), ArDesc::kSize);
+                            if (cfg.has_shared_gate) {
+                                st.emit_raw_bdc_dep(tr.mul_tmp_sg.data(), ArDesc::kSize);
+                            }
+                            st.emit_raw_bdc_dep(tr.add_acc_tmp.data(), ArDesc::kSize);
+                        }
+
+                        st.emit_raw_bdc_dep(tr.cast_acc_to_bf.data(), ArDesc::kSize);
+                        dma_tmp = tr.l2s_bf;
+                        patch_dma_addr64(dma_tmp.data(), true, make_tagged_addr(cfg.tag_act, cfg.offset_hidden + h_off));
+                        st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+                    }
+                }
             }
         }
 
         if (cfg.emit_end_barrier) {
             emit_core_barrier(msg_end);
         }
+        if (finalize_in_workers) {
+            st.finalize();
+            if (on_core_finalized) {
+                on_core_finalized(c, st.bdc_size(), st.gdma_size());
+            }
+        }
     };
 
-    if (num_cores > 1u && (route.buckets.size() >= 8u || cfg.M >= 32u)) {
+    if (num_cores > 1u && ((b_end - b_beg) >= 8u || cfg.M >= 16u || finalize_in_workers)) {
         get_moe_4core_pool().run_ncore(num_cores, assemble_core);
     } else {
         for (uint32_t c = 0; c < num_cores; ++c) {
@@ -1989,25 +4443,24 @@ MoeScratchLayout plan_moe_scratch_layout(uint32_t M,
                                          uint32_t ffn_shexp_size) {
     MoeScratchLayout l;
     uint64_t cur = 0;
-    auto alloc_bf16 = [&](uint64_t elems) {
+    auto alloc_bytes = [&](size_t bytes) {
         uint64_t off = cur;
-        cur += align_up_sz(static_cast<size_t>(elems * 2ULL), 4096u);
-        return off;
-    };
-    auto alloc_f32 = [&](uint64_t elems) {
-        uint64_t off = cur;
-        cur += align_up_sz(static_cast<size_t>(elems * 4ULL), 4096u);
+        cur += align_up_sz(bytes, 4096u);
         return off;
     };
     const uint64_t P = static_cast<uint64_t>(M) * top_k;
-    l.packed_swiglu = alloc_bf16(P * ffn_exp_size);
-    l.packed_in = alloc_bf16(P * hidden_size);
-    l.packed_out = alloc_bf16(P * hidden_size);
+    l.packed_swiglu = alloc_bytes(static_cast<size_t>(P * ffn_exp_size * 2ULL));
+    l.packed_in = alloc_bytes(static_cast<size_t>(P * hidden_size * 2ULL));
+    const size_t ep_bytes = static_cast<size_t>(kCoreNum) * hidden_size * sizeof(float);
+    const size_t pout_bytes = std::max(static_cast<size_t>(P * hidden_size * 2ULL), ep_bytes);
+    l.packed_out = alloc_bytes(pout_bytes);
+    l.ep_partial = l.packed_out; // Unused during M=1 decode -> safe alias for ExpertParallel partial sum
     if (ffn_shexp_size > 0) {
-        l.shexp_swiglu = alloc_bf16(static_cast<uint64_t>(M) * ffn_shexp_size);
-        l.shexp_out = alloc_bf16(static_cast<uint64_t>(M) * hidden_size);
-        l.shexp_gate_f = alloc_f32(M);
+        l.shexp_swiglu = alloc_bytes(static_cast<size_t>(M) * ffn_shexp_size * 2ULL);
+        l.shexp_out = alloc_bytes(static_cast<size_t>(M) * hidden_size * 2ULL);
+        l.shexp_gate_f = alloc_bytes(static_cast<size_t>(M) * sizeof(float));
     }
+    l.routing_w_t = alloc_bytes(static_cast<size_t>(P) * sizeof(float));
     l.total_bytes = cur;
     return l;
 }
