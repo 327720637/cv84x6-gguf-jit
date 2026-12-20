@@ -306,6 +306,24 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
             gdn.conv_state_slot_stride = cfg.gdn_conv_slot_stride;
             gdn.rec_state_slot_stride = cfg.gdn_rec_slot_stride;
             gdn.rec_state_bf16 = cfg.gdn_rec_state_bf16;
+            gdn.gdn_is_replay = cfg.gdn_is_replay;
+            gdn.gdn_replay_keep = cfg.gdn_replay_keep;
+            gdn.gdn_replay_n_pend = cfg.gdn_replay_n_pend;
+            for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                gdn.gdn_replay_n_rep[s] = cfg.gdn_replay_n_rep[s];
+            }
+            gdn.tag_replay_spk = kTagGdnSpk;
+            gdn.tag_replay_spv = kTagGdnSpv;
+            gdn.tag_replay_spgb = kTagGdnSpgb;
+            gdn.offset_spk = cfg.gdn_spk_layer_offset;
+            gdn.offset_spv = cfg.gdn_spv_layer_offset;
+            gdn.offset_spgb = cfg.gdn_spgb_layer_offset;
+            gdn.spk_slot_stride = cfg.gdn_spk_slot_stride;
+            gdn.spv_slot_stride = cfg.gdn_spv_slot_stride;
+            gdn.spgb_slot_stride = cfg.gdn_spgb_slot_stride;
+            gdn.slot_spk = kSlotGdnSpk;
+            gdn.slot_spv = kSlotGdnSpv;
+            gdn.slot_spgb = kSlotGdnSpgb;
 
             gdn.emit_end_barrier = true;
             gdn.barrier_msg_id = next_msg();

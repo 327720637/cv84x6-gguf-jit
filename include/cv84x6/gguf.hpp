@@ -25,6 +25,7 @@ enum class GgmlType : uint32_t {
     Q5_K = 13,
     Q6_K = 14,
     IQ4_NL = 20,
+    IQ3_S = 21,
     IQ4_XS = 23,
     BF16 = 30,
 };
@@ -256,6 +257,18 @@ Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
 
 // Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0)
 Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q3_K [N, K] -> compact 6-bit split-plane (exact g16 BF16 scales + 3-bit signed quants, zero requantization)
+Dq2PackedWeight repack_q3k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack IQ3_S [N, K] -> CV84X6 dq2 W4-g32 (exact 16 odd grid levels +-1..+-15 -> [0..15], zp=7.5, zero requantization)
+Dq2PackedWeight repack_iq3s_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack IQ4_NL [N, K] -> compact 5-bit split-plane W5-g32 (K % 256 == 0) or W8-g32
+Dq2PackedWeight repack_iq4nl_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack IQ4_XS [N, K] -> compact 5-bit split-plane W5-g32 (K % 256 == 0)
+Dq2PackedWeight repack_iq4xs_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
 // Repack FP32/FP16/BF16 [N, K] -> CV84X6 dq2 W8-g32 (high-precision uint8 asymmetric g32)
 Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32_t K);

@@ -120,6 +120,16 @@ struct MatchedLlmLayer {
     uint32_t gdn_conv_kernel = 0;
     float gdn_norm_eps = 1e-6f;
 
+    // Native llama.cpp rs_replay speculative rollback tensors (when gdn_is_replay == true)
+    bool gdn_is_replay = false;
+    bool gdn_replay_keep = false;
+    uint32_t gdn_replay_n_pend = 0;
+    const ggml_tensor* gdn_spk = nullptr;      // Persistent spk_l [S_k*H_k*n_pend, n_cells]
+    const ggml_tensor* gdn_spv = nullptr;      // Persistent spv_l [S_v*H_v*n_pend, n_cells]
+    const ggml_tensor* gdn_spgb = nullptr;     // Persistent spgb_l [H_v*2*n_pend, n_cells]
+    const ggml_tensor* gdn_rep_n = nullptr;    // Input I32 [n_seqs] pending tokens to replay
+    const ggml_tensor* gdn_rep_cols = nullptr; // Input I32 [3, n_seqs] conv hist window cols
+
     // Post-attention / Pre-FFN RMSNorm
     const ggml_tensor* ffn_norm_w = nullptr;
     float ffn_norm_eps = 1e-6f;
@@ -184,7 +194,12 @@ struct MatchedLlmGraph {
     bool has_output_norm = false;
     const ggml_tensor* output_norm_w = nullptr;
     float output_norm_eps = 1e-6f;
-    const ggml_tensor* output_norm_tensor = nullptr; // res->t_embd / result_norm
+    const ggml_tensor* output_norm_tensor = nullptr; // res->t_embd / result_norm / t_h_nextn
+
+    // Optional MTP hidden-state capture (build_h_nextn_dev or Host embeddings_nextn)
+    const ggml_tensor* h_nextn_tensor = nullptr;     // Pre-crop output_norm tensor (res->t_h_nextn)
+    const ggml_tensor* h_nextn_dev = nullptr;        // Persistent h_nextn_dev [H, n_batch+n_seq_max] F32 on device
+    const ggml_tensor* h_nextn_dev_idxs = nullptr;   // I64 [M] batch_idxs for h_nextn_dev scatter
 
     bool has_lm_head = false;
     const ggml_tensor* lm_head_w = nullptr;
@@ -289,9 +304,9 @@ struct MatchedVitGraph {
 };
 
 // Match a contiguous Transformer / Hybrid-GDN LLM subgraph from a GGML cgraph.
-// Returns true iff the entire cgraph (from first_node_idx to cgraph->n_nodes-1) is
+// Returns true iff the entire cgraph (from first_node_idx to max_node_idx) is
 // cleanly covered by matched Transformer layers + optional output head.
-bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out);
+bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx = -1);
 
 // Match a contiguous Pre-LayerNorm BF16 Vision Transformer (ViT + Merger) subgraph.
 bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out);

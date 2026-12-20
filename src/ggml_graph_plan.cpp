@@ -71,12 +71,16 @@ bool is_leaf_weight(const ggml_tensor* t) {
 
 bool is_supported_mm_weight_type(ggml_type tp) {
     switch (tp) {
+        case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:
@@ -89,12 +93,16 @@ bool is_supported_mm_weight_type(ggml_type tp) {
 bool is_quantized_mm_weight(const ggml_tensor* w) {
     if (!w) return false;
     switch (w->type) {
+        case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q4_K:
         case GGML_TYPE_Q5_K:
         case GGML_TYPE_Q6_K:
         case GGML_TYPE_Q8_0:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_IQ4_XS:
             return true;
         default:
             return false;
@@ -801,11 +809,35 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     if (unwrap_single_view(xz) != unwrap_single_view(norm_inp)) return false;
     layer.gdn_wz = wz;
 
-    // 4. GATED_DELTA_NET node
+    // 4. GATED_DELTA_NET node (both standard n_pend == 0 and native rs_replay n_pend > 0!)
     const ggml_tensor* gdn = unwrap_single_view(gdn_o_view);
     if (!gdn || gdn->op != GGML_OP_GATED_DELTA_NET) return false;
-    // Only non-replay (n_pend == 0) is supported on NPU
-    if (op_param_i32(gdn, 1) != 0) return false;
+    const int32_t replay_n_pend = op_param_i32(gdn, 1);
+    if (replay_n_pend < 0) return false;
+    if (replay_n_pend > 0) {
+        if (!gdn->src[6] || !gdn->src[7] || !gdn->src[8] || !gdn->src[9]) return false;
+        auto unwrap_rs_base = [](const ggml_tensor* t) -> const ggml_tensor* {
+            const ggml_tensor* b = strip_views(t, /*strip_cont=*/true);
+            if (b && b->op == GGML_OP_GET_ROWS) {
+                b = strip_views(b->src[0], /*strip_cont=*/false);
+            }
+            return (b && b->op == GGML_OP_NONE) ? b : nullptr;
+        };
+        const ggml_tensor* spk_b = unwrap_rs_base(gdn->src[6]);
+        const ggml_tensor* spv_b = unwrap_rs_base(gdn->src[7]);
+        const ggml_tensor* spgb_b = unwrap_rs_base(gdn->src[8]);
+        const ggml_tensor* rep_n_t = strip_views(gdn->src[9], /*strip_cont=*/false);
+        if (!spk_b || !spv_b || !spgb_b || !rep_n_t || rep_n_t->type != GGML_TYPE_I32) {
+            return false;
+        }
+        layer.gdn_is_replay = true;
+        layer.gdn_replay_n_pend = static_cast<uint32_t>(replay_n_pend);
+        layer.gdn_replay_keep = (op_param_i32(gdn, 2) != 0);
+        layer.gdn_spk = spk_b;
+        layer.gdn_spv = spv_b;
+        layer.gdn_spgb = spgb_b;
+        layer.gdn_rep_n = rep_n_t;
+    }
 
     const ggml_tensor* q_l2 = gdn->src[0];
     const ggml_tensor* v_conv = gdn->src[2];
@@ -911,12 +943,18 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     layer.gdn_conv_kernel = static_cast<uint32_t>(layer.gdn_conv_w->ne[0]);
     if (layer.gdn_conv_kernel != 4u) return false;
 
-    // ssm_conv->src[0] = CONCAT(conv_states, TRANSPOSE(qkv_mixed), dim=0)
+    // ssm_conv->src[0]:
+    //   - Standard: CONCAT(conv_states, TRANSPOSE(qkv_mixed), dim=0)
+    //   - rs_replay: CONT(TRANSPOSE(CONCAT(GET_ROWS(hist, rep_cols_r), qkv_mixed, dim=1)))
     const ggml_tensor* conv_in = strip_views(ssm_conv->src[0], /*strip_cont=*/true);
     if (!conv_in || conv_in->op != GGML_OP_CONCAT || !conv_in->src[0] || !conv_in->src[1]) {
         return false;
     }
     const ggml_tensor* cs_base = strip_views(conv_in->src[0], /*strip_cont=*/true);
+    if (layer.gdn_is_replay && cs_base && cs_base->op == GGML_OP_GET_ROWS && cs_base->src[1]) {
+        layer.gdn_rep_cols = strip_views(cs_base->src[1], /*strip_cont=*/false);
+        cs_base = strip_views(cs_base->src[0], /*strip_cont=*/true);
+    }
     if (cs_base && cs_base->op == GGML_OP_GET_ROWS) {
         cs_base = strip_views(cs_base->src[0], /*strip_cont=*/false);
     }
@@ -941,9 +979,10 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
 
 } // namespace
 
-bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out) {
+bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx) {
     out = MatchedLlmGraph{};
-    const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
+    const int total_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
+    const int n_nodes = (max_node_idx >= 0 && max_node_idx < total_nodes) ? (max_node_idx + 1) : total_nodes;
     if (n_nodes < 16) return false;
 
     // Build maps:
@@ -1222,9 +1261,14 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     // Locate candidate terminal node (sampling tail OR lm_head / output_norm / layer)
     const ggml_tensor* cur = nullptr;
     out.last_node_idx = n_nodes - 1;
+    if (max_node_idx >= 0 && max_node_idx < total_nodes) {
+        // Explicit prefix slice (e.g. from match_mtp_graph): anchor directly at max_node_idx!
+        cur = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), max_node_idx);
+        out.last_node_idx = max_node_idx;
+    }
 
     // Attempt 1: try matching a complete --backend-sampling tail (greedy or stochastic)
-    {
+    if (!cur) {
         const ggml_tensor* term = nullptr;
         for (int i = n_nodes - 1; i >= 0; --i) {
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
@@ -1316,6 +1360,10 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                                 nk->op == GGML_OP_PAD || nk->op == GGML_OP_NONE ||
                                 nk->op == GGML_OP_CONT || nk->op == GGML_OP_CPY) {
                                 continue;
+                            }
+                            if (nk->op == GGML_OP_SET_ROWS && nk->src[0] && nk->src[1] && nk->src[2] &&
+                                nk->src[1]->type == GGML_TYPE_I64 && nk->src[2]->type == GGML_TYPE_F32) {
+                                continue; // Trailing build_h_nextn_dev() SET_ROWS verified in step 3b
                             }
                             if (tail_visited.find(nk) == tail_visited.end()) {
                                 clean_tail = false;
@@ -1495,12 +1543,17 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                           return node_idx[a.token_tensor] < node_idx[b.token_tensor];
                       });
 
-            // Pass 3: Verify every trailing node is either a handled sampling node, view/pad/reshape, or state CPY
+            // Pass 3: Verify every trailing node is either a handled sampling node, view/pad/reshape,
+            // state CPY, or trailing build_h_nextn_dev() SET_ROWS
             for (int i = logits_idx + 1; i < n_nodes; ++i) {
                 const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
                 if (consumed[n]) continue;
                 if (n->op == GGML_OP_NONE || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
                     n->op == GGML_OP_CONT || n->op == GGML_OP_PAD || n->op == GGML_OP_CPY) {
+                    continue;
+                }
+                if (n->op == GGML_OP_SET_ROWS && n->src[0] && n->src[1] && n->src[2] &&
+                    n->src[1]->type == GGML_TYPE_I64 && n->src[2]->type == GGML_TYPE_F32) {
                     continue;
                 }
                 all_tail_handled = false;
@@ -1535,10 +1588,44 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             out.output_norm_w = w;
             out.output_norm_eps = eps;
             out.output_norm_tensor = cur;
+            out.h_nextn_tensor = cur;
             if (out.n_outputs == 0) {
                 out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
             }
             cur = unwrap_single_view(x);
+        }
+    }
+
+    // 3b. Detect optional build_h_nextn_dev() trailing SET_ROWS(h_nextn_dev, reshape_2d(output_norm), batch_idxs)
+    if (out.has_output_norm && out.output_norm_tensor != nullptr) {
+        auto it_on = node_idx.find(out.output_norm_tensor);
+        if (it_on != node_idx.end()) {
+            for (int i = it_on->second + 1; i < n_nodes; ++i) {
+                const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+                if (n->op == GGML_OP_SET_ROWS && n->src[0] && n->src[1] && n->src[2] &&
+                    n->src[1]->type == GGML_TYPE_I64 && n->src[2]->type == GGML_TYPE_F32 &&
+                    strip_views(n->src[0], /*strip_cont=*/true) == out.output_norm_tensor) {
+                    out.h_nextn_dev = strip_views(n->src[2], /*strip_cont=*/false);
+                    out.h_nextn_dev_idxs = n->src[1];
+                    // If only views/reshapes/this SET_ROWS follow out.last_node_idx, absorb them cleanly!
+                    if (out.last_node_idx < n_nodes - 1 && !out.has_unhandled_tail) {
+                        bool only_hnextn_tail = true;
+                        for (int k = out.last_node_idx + 1; k < n_nodes; ++k) {
+                            const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                            if (nk == n || nk->op == GGML_OP_NONE || nk->op == GGML_OP_VIEW ||
+                                nk->op == GGML_OP_RESHAPE || nk->op == GGML_OP_CONT) {
+                                continue;
+                            }
+                            only_hnextn_tail = false;
+                            break;
+                        }
+                        if (only_hnextn_tail) {
+                            out.last_node_idx = n_nodes - 1;
+                        }
+                    }
+                    break;
+                }
+            }
         }
     }
 
@@ -1951,9 +2038,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
     if (out.hidden_size == 0 || (out.hidden_size % 64u) != 0 || out.n_patches == 0) return false;
     if (out.has_merger && (out.n_patches % out.merge_factor) != 0) return false;
 
-    // Verify all ViT layers match VisionAttention constraints (n_heads % 4 == 0, head_dim % 16 == 0)
+    // Verify all ViT layers match VisionAttention constraints (n_heads % 4 == 0, head_dim % 8 == 0, e.g. 64/72/128)
     for (const auto& l : out.layers) {
-        if ((l.n_heads % 4u) != 0 || (l.head_dim % 16u) != 0 ||
+        if ((l.n_heads % 4u) != 0 || (l.head_dim % 8u) != 0 ||
             l.n_heads * l.head_dim != out.hidden_size) {
             return false;
         }

@@ -25,6 +25,7 @@ struct RmsNormConfig {
     uint64_t offset_input = 0;
     uint64_t offset_weight = 0;
     uint64_t offset_output = 0;
+    uint32_t out_row_stride_elems = 0; // 0 = hidden; >0 = custom row stride (e.g. 2*H for fused MTP concat)
 
     PatchRole input_role = PatchRole::None;
     PatchRole weight_role = PatchRole::Weight;
@@ -374,6 +375,29 @@ struct GdnCoreConfig {
     uint64_t conv_state_slot_stride = 0; // Byte stride between sequence slots in tag_conv_state
     uint64_t rec_state_slot_stride = 0;  // Byte stride between sequence slots in tag_rec_state
     bool rec_state_bf16 = false;         // Store recurrent_state S_T in DDR as BF16 (compute stays pure FP32 in LMEM!)
+
+    // Native llama.cpp rs_replay speculative rollback support (zero checkpoint copy!)
+    // When gdn_is_replay == true:
+    //   - tag_conv_state points to native r_l [n_hist, conv_dim] F32 (n_hist = 3 + n_pend)
+    //   - tag_replay_spk/spv/spgb point to native spk_l/spv_l/spgb_l F32 pending buffers
+    //   - Replays gdn_replay_n_rep[s] pending tokens into S_T before running new tokens;
+    //     if gdn_replay_keep == true, saves committed S_T (post-replay, pre-new) + new pending k/v/g/b + conv_hist!
+    bool gdn_is_replay = false;
+    bool gdn_replay_keep = false;
+    uint32_t gdn_replay_n_pend = 0;
+    uint32_t gdn_replay_n_rep[GqaAttentionConfig::kMaxTagStreams] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t tag_replay_spk = 19;
+    uint8_t tag_replay_spv = 20;
+    uint8_t tag_replay_spgb = 21;
+    uint64_t offset_spk = 0;
+    uint64_t offset_spv = 0;
+    uint64_t offset_spgb = 0;
+    uint64_t spk_slot_stride = 0;
+    uint64_t spv_slot_stride = 0;
+    uint64_t spgb_slot_stride = 0;
+    uint32_t slot_spk = 0;
+    uint32_t slot_spv = 0;
+    uint32_t slot_spgb = 0;
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

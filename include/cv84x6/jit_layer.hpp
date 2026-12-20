@@ -22,6 +22,9 @@ constexpr uint8_t kTagHeadWeights = 11;  // output_norm F32 + lm_head W8 + scale
 constexpr uint8_t kTagLogitsOut = 12;    // [1, vocab_size] BF16 logits output
 constexpr uint8_t kTagGdnConvState = 14; // Persistent GDN conv1d state [n_gdn_layers, 4, conv_dim] F32
 constexpr uint8_t kTagGdnRecState = 15;  // Persistent GDN recurrent state [n_gdn_layers, 32, 128, 128] F32
+constexpr uint8_t kTagGdnSpk = 19;       // Native rs_replay pending K [n_pend, num_k_heads, head_dim] F32
+constexpr uint8_t kTagGdnSpv = 20;       // Native rs_replay pending V [n_pend, num_v_heads, head_dim] F32
+constexpr uint8_t kTagGdnSpgb = 21;      // Native rs_replay pending g/beta [2*n_pend, num_v_heads] F32
 
 // PatchTable slot IDs inside a single-layer template
 enum LayerPatchSlot : uint32_t {
@@ -57,6 +60,10 @@ enum LayerPatchSlot : uint32_t {
     kSlotKBias = 28,
     kSlotVBias = 29,
     kSlotOBias = 30,
+    // Native rs_replay pending state buffer slots (MTP / speculative GDN rollback)
+    kSlotGdnSpk = 31,
+    kSlotGdnSpv = 32,
+    kSlotGdnSpgb = 33,
 };
 
 struct LayerQuantSpec {
@@ -190,6 +197,18 @@ struct TransformerLayerConfig {
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
     bool gdn_rec_state_bf16 = false;
+
+    // Native rs_replay GDN rollback config (for speculative decoding / MTP)
+    bool gdn_is_replay = false;
+    bool gdn_replay_keep = false;
+    uint32_t gdn_replay_n_pend = 0;
+    uint32_t gdn_replay_n_rep[GqaAttentionConfig::kMaxTagStreams] = {0, 0, 0, 0, 0, 0, 0, 0};
+    uint64_t gdn_spk_layer_offset = 0;
+    uint64_t gdn_spv_layer_offset = 0;
+    uint64_t gdn_spgb_layer_offset = 0;
+    uint64_t gdn_spk_slot_stride = 0;
+    uint64_t gdn_spv_slot_stride = 0;
+    uint64_t gdn_spgb_slot_stride = 0;
 
     // Generic cross-architecture optimization flags (all enabled by default; toggleable for A/B ablation)
     bool use_multi_proj = true;          // Shared-input fused Q+K+V and GDN QKV+Z+alpha+beta

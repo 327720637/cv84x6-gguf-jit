@@ -143,9 +143,10 @@ if(CV84X6_BUILD_GGML_BACKEND)
         ${CV84X6_LLAMA_CPP_DIR}/ggml/src
     )
 
-    # Pure graph pattern matcher & RoPE helper (zero bmlib dependency; testable on host + EVB)
+    # Pure graph pattern matcher, MTP JIT & RoPE helper (zero bmlib dependency; testable on host + EVB)
     add_library(cv84x6_ggml_plan STATIC
         src/ggml_graph_plan.cpp
+        src/jit_mtp.cpp
     )
     target_include_directories(cv84x6_ggml_plan PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
@@ -203,5 +204,23 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME test_ggml_backend
                  COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
+
+        add_executable(test_jit_mtp tests/test_jit_mtp.cpp)
+        target_include_directories(test_jit_mtp PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CV84X6_GGML_INCLUDE_DIRS}
+        )
+        target_link_libraries(test_jit_mtp PRIVATE
+            cv84x6_ggml_plan
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
+        )
+        set_target_properties(test_jit_mtp PROPERTIES
+            BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin;${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        target_compile_options(test_jit_mtp PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME test_jit_mtp
+                 COMMAND test_jit_mtp "$<TARGET_FILE:ggml-cv84x6>")
     endif()
 endif()
