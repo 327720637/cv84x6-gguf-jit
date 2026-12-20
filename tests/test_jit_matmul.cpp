@@ -430,6 +430,105 @@ TEST_CASE(test_small_batch_transposed_smm2_sweep) {
     }
 }
 
+TEST_CASE(test_ncore_matmul_1_2_4_cores) {
+    struct Shape { uint32_t K, N, bits; };
+    const Shape shapes[] = {
+        {2560, 2560, 4},
+        {2560, 9216, 4},
+        {9216, 2560, 6},
+        {2560, 8192, 5},
+        {2560, 100, 8},
+        {2560, 248320, 6},
+    };
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (const auto& s : shapes) {
+            std::vector<uint32_t> ms = (s.N > 100000u)
+                                           ? std::vector<uint32_t>{1u}
+                                           : std::vector<uint32_t>{1u, 4u, 64u, 512u};
+            for (uint32_t M : ms) {
+                Dq2MatMulConfig cfg;
+                cfg.M = M;
+                cfg.K = s.K;
+                cfg.N = s.N;
+                cfg.group_size = 32;
+                cfg.weight_bits = s.bits;
+                Dq2MatMulTilingInfo plan;
+                MultiCoreCmdBuffer cmd = jit_dq2_matmul_4core(cfg, &plan, nc);
+                ASSERT_EQ(cmd.num_cores(), nc);
+                ASSERT_TRUE(plan.peak_lmem_bytes_per_lane > 0 &&
+                            plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                uint32_t sum_n = 0;
+                for (uint32_t c = 0; c < nc; ++c) {
+                    sum_n += plan.core_n_len[c];
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0u);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0u);
+                    ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+                }
+                ASSERT_EQ(sum_n, s.N);
+                for (uint32_t c = nc; c < kCoreNum; ++c) {
+                    ASSERT_EQ(plan.core_n_len[c], 0u);
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                }
+            }
+        }
+
+        // Multi-matmul, Fused SwiGLU, and BF16 MatMul on 1/2/4 cores
+        for (uint32_t M : {1u, 8u, 64u}) {
+            {
+                MultiCoreCmdBuffer cmd(nc);
+                Dq2MultiMatMulConfig mc;
+                mc.M = M; mc.K = 2560;
+                Dq2MultiProjSpec t0; t0.N = 8192; t0.group_size = 32; t0.weight_bits = 5; t0.offset_output = 0x0;
+                Dq2MultiProjSpec t1; t1.N = 4096; t1.group_size = 32; t1.weight_bits = 4; t1.offset_output = 0x100000;
+                mc.projs = {t0, t1};
+                uint32_t peak = emit_dq2_multi_matmul_4core(cmd, mc);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+                }
+                for (uint32_t c = nc; c < kCoreNum; ++c) {
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                }
+            }
+            {
+                MultiCoreCmdBuffer cmd(nc);
+                Dq2FusedSwiGluConfig sc;
+                sc.M = M; sc.K = 2560; sc.N = 9216;
+                sc.group_size = 32; sc.gate_bits = 4; sc.up_bits = 4;
+                uint32_t peak = emit_dq2_fused_swiglu_4core(cmd, sc);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+                }
+                for (uint32_t c = nc; c < kCoreNum; ++c) {
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                }
+            }
+            {
+                MultiCoreCmdBuffer cmd(nc);
+                Bf16MatMulConfig bc;
+                bc.M = M; bc.K = 1024; bc.N = 3072;
+                uint32_t peak = emit_bf16_matmul_4core(cmd, bc);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0 && cmd.core(c).gdma_cmd_count() > 0);
+                }
+                for (uint32_t c = nc; c < kCoreNum; ++c) {
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                }
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_matmul");
 }

@@ -7,12 +7,14 @@
 #include <stdexcept>
 #include <string>
 
-// Bare libbmlib multi-core launch & per-core sync symbols (ZERO libbmrt dependency)
+// Bare libbmlib multi-core launch, core affinity & per-core sync symbols (ZERO libbmrt dependency)
 extern "C" bm_status_t tpu_kernel_launch_from_multi_cores(
     bm_handle_t handle, tpu_kernel_function_t function, void* args, size_t size,
     int group_num, int block_num);
 
 extern "C" bm_status_t bm_thread_sync_from_core(bm_handle_t handle, int core_id);
+
+extern "C" bm_status_t bm_set_core_affinity(bm_handle_t handle, int core_start, int core_num);
 
 namespace cv84x6 {
 
@@ -225,7 +227,10 @@ void IonBuffer::zero_range(size_t offset, size_t bytes) {
 // ============================================================================
 
 void UploadedCmdBuffer::update_gdma(const MultiCoreCmdBuffer& cmd_buf) {
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    if (cmd_buf.num_cores() != num_cores) {
+        throw std::invalid_argument("UploadedCmdBuffer::update_gdma core count mismatch");
+    }
+    for (uint32_t c = 0; c < num_cores; ++c) {
         const auto& g = cmd_buf.core(c).gdma_bytes();
         if (g.size() != single_group[c].gdma_cmd_bytes) {
             throw std::invalid_argument("UploadedCmdBuffer::update_gdma byte size mismatch");
@@ -244,13 +249,14 @@ void UploadedCmdBuffer::update_gdma(const MultiCoreCmdBuffer& cmd_buf) {
 }
 
 void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups) const {
+    req.num_cores = num_cores;
     if (!groups[0].empty()) {
         int total_g = static_cast<int>(groups[0].size());
         int ng = (active_groups < 0) ? total_g : active_groups;
         if (ng <= 0 || ng > total_g) {
             throw std::invalid_argument("UploadedCmdBuffer::fill_request invalid active_groups");
         }
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
+        for (uint32_t c = 0; c < num_cores; ++c) {
             req.bdc_cmd_addrs[c] = bdc[c].device_addr();
             req.gdma_cmd_addrs[c] = gdma[c].device_addr();
             req.cmd_groups[c].assign(groups[c].begin(), groups[c].begin() + ng);
@@ -261,7 +267,7 @@ void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups
     if (ng <= 0 || ng > repeat_groups) {
         throw std::invalid_argument("UploadedCmdBuffer::fill_request invalid active_groups");
     }
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < num_cores; ++c) {
         req.bdc_cmd_addrs[c] = bdc[c].device_addr();
         req.gdma_cmd_addrs[c] = gdma[c].device_addr();
         req.cmd_groups[c].assign(static_cast<size_t>(ng), single_group[c]);
@@ -272,13 +278,29 @@ void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups
 // BareRuntime
 // ============================================================================
 
-BareRuntime::BareRuntime(int dev_id, const std::string& fw_path) {
+BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopology& topo)
+    : topo_(topo) {
+    validate_core_topology(topo_);
+
     bm_handle_t h = nullptr;
     bm_status_t st = bm_dev_request(&h, dev_id);
     if (st != BM_SUCCESS || h == nullptr) {
         throw std::runtime_error("bm_dev_request failed: status=" + std::to_string(st));
     }
     handle_ = h;
+
+    // Bind physical core affinity [core_start, core_start + num_cores) BEFORE d2d warmup
+    // so even single-core d2d warmup executes strictly inside the assigned core slice and
+    // never disturbs concurrent CV/BModel processes on other cores.
+    st = bm_set_core_affinity(h, static_cast<int>(topo_.core_start),
+                              static_cast<int>(topo_.num_cores));
+    if (st != BM_SUCCESS) {
+        bm_dev_free(h);
+        handle_ = nullptr;
+        throw std::runtime_error("bm_set_core_affinity(" + std::to_string(topo_.core_start) +
+                                 ", " + std::to_string(topo_.num_cores) +
+                                 ") failed: status=" + std::to_string(st));
+    }
 
     // Safe firmware key-table initialization via official d2d path (MYS-3626 discipline).
     // NEVER call tpu_kernel_load_module_file or tpu_kernel_unload_module on libfirmware_core.so!
@@ -288,7 +310,7 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path) {
         st = bm_memcpy_d2d_byte_u64(h, as_bm_mem(tmp1.mem_storage_), 0,
                                     as_bm_mem(tmp0.mem_storage_), 0, 64);
         if (st == BM_SUCCESS) {
-            st = bm_thread_sync(h);
+            st = bm_thread_sync_from_core(h, static_cast<int>(topo_.core_start));
         }
         if (st != BM_SUCCESS) {
             bm_dev_free(h);
@@ -360,9 +382,15 @@ UploadedCmdBuffer BareRuntime::upload_cmd_buffer(const MultiCoreCmdBuffer& cmd_b
     if (repeat_groups <= 0) {
         throw std::invalid_argument("repeat_groups must be > 0");
     }
+    if (cmd_buf.num_cores() != topo_.num_cores) {
+        throw std::invalid_argument("upload_cmd_buffer core count mismatch: cmd=" +
+                                    std::to_string(cmd_buf.num_cores()) + " runtime=" +
+                                    std::to_string(topo_.num_cores));
+    }
     UploadedCmdBuffer up;
+    up.num_cores = topo_.num_cores;
     up.repeat_groups = repeat_groups;
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < topo_.num_cores; ++c) {
         const auto& bdc = cmd_buf.core(c).bdc_bytes();
         const auto& gdma = cmd_buf.core(c).gdma_bytes();
         up.single_group[c] = CmdGroupDesc{
@@ -393,9 +421,15 @@ UploadedCmdBuffer BareRuntime::upload_cmd_groups(
     if (cmd_list.empty()) {
         throw std::invalid_argument("upload_cmd_groups: cmd_list cannot be empty");
     }
+    for (const auto* cmd : cmd_list) {
+        if (!cmd || cmd->num_cores() != topo_.num_cores) {
+            throw std::invalid_argument("upload_cmd_groups core count mismatch with BareRuntime");
+        }
+    }
     UploadedCmdBuffer up;
+    up.num_cores = topo_.num_cores;
     up.repeat_groups = static_cast<int>(cmd_list.size());
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < topo_.num_cores; ++c) {
         size_t total_bdc = 0;
         size_t total_gdma = 0;
         up.groups[c].reserve(cmd_list.size());
@@ -440,7 +474,7 @@ void BareRuntime::launch_async(const std::vector<uint8_t>& payload) {
         const_cast<uint8_t*>(payload.data()),
         payload.size(),
         /*group_num=*/1,
-        /*block_num=*/static_cast<int>(kCoreNum));
+        /*block_num=*/static_cast<int>(topo_.num_cores));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("tpu_kernel_launch_from_multi_cores failed: status=" +
                                  std::to_string(st));
@@ -448,23 +482,28 @@ void BareRuntime::launch_async(const std::vector<uint8_t>& payload) {
 }
 
 void BareRuntime::launch_async(const MultiFullnetRequest& req) {
+    if (req.num_cores != topo_.num_cores) {
+        throw std::invalid_argument("launch_async MultiFullnetRequest num_cores mismatch: req=" +
+                                    std::to_string(req.num_cores) + " runtime=" +
+                                    std::to_string(topo_.num_cores));
+    }
     auto payload = build_multi_fullnet_payload(req);
     launch_async(payload);
 }
 
 void BareRuntime::sync() {
-    bm_status_t st = bm_thread_sync_from_core(static_cast<bm_handle_t>(handle_), 0);
+    bm_status_t st = bm_thread_sync_from_core(
+        static_cast<bm_handle_t>(handle_), static_cast<int>(topo_.core_start));
     if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_thread_sync_from_core(0) failed: status=" +
-                                 std::to_string(st));
+        throw std::runtime_error("bm_thread_sync_from_core(" + std::to_string(topo_.core_start) +
+                                 ") failed: status=" + std::to_string(st));
     }
 }
 
 void BareRuntime::sync_all() {
-    bm_status_t st = bm_thread_sync(static_cast<bm_handle_t>(handle_));
-    if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_thread_sync failed: status=" + std::to_string(st));
-    }
+    // Never use global bm_thread_sync(0) on hot path; CV84X6 BMDEV_THREAD_SYNC_API
+    // completes all in-flight APIs for this thread via core_start_.
+    sync();
 }
 
 void BareRuntime::launch_sync(const MultiFullnetRequest& req) {

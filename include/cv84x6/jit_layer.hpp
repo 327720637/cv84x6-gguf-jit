@@ -251,9 +251,11 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket);
 
-// Generate a complete finalized single-layer 4-core command buffer (1 cmd_group)
+// Generate a complete finalized single-layer 1/2/4-core command buffer (1 cmd_group)
 // Dispatches automatically between Full Attention and GDN based on cfg.is_gdn!
-MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg);
+MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg,
+                                               uint32_t num_cores = kCoreNum,
+                                               uint32_t core_start = 0);
 
 // Emit Attention (FA or GDN) + ResidualAdd1 + Post-Attention RMSNorm (without FFN or finalize).
 // Shared cleanly by Dense layers and MoE Attention+Router fusion!
@@ -273,8 +275,10 @@ size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                                   uint64_t conv_state_layer_off,
                                   uint64_t rec_state_layer_off);
 
-// Generate finalized 4-core output_norm + lm_head command buffer (M=1)
-MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg);
+// Generate finalized 1/2/4-core output_norm + lm_head command buffer (M=1)
+MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg,
+                                         uint32_t num_cores = kCoreNum,
+                                         uint32_t core_start = 0);
 
 // Fill host buffer with NEOX RoPE cos/sin [M, rotary_dim/2] F32 and causal/decode mask [M, kv_bucket] F32
 void fill_rope_and_mask_buffer(std::vector<uint8_t>& out_buf,

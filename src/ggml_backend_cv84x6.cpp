@@ -538,6 +538,9 @@ void calc_repacked_layout(const ggml_tensor* t,
 
 struct Cv84x6DeviceContext {
     std::mutex mu;
+    CoreTopology topo;
+    bool topo_resolved = false;
+    std::string desc_str;
 #ifdef CV84X6_ENABLE_BMLIB
     std::unique_ptr<BareRuntime> rt;
     bool rt_init_failed = false;
@@ -545,12 +548,44 @@ struct Cv84x6DeviceContext {
 #endif
     std::atomic<size_t> active_ion_bytes{0};
 
+    const CoreTopology& resolve_topology_locked() {
+        if (!topo_resolved) {
+            try {
+                topo = parse_core_list_env();
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
+                std::fflush(stderr);
+                std::exit(1);
+            }
+            desc_str = "Sophgo CV84X6 " + std::to_string(topo.num_cores) + "-Core NPU";
+            if (topo.explicit_binding) {
+                desc_str += " " + topo.to_string();
+            }
+            desc_str += " (GGUF-JIT)";
+            topo_resolved = true;
+        }
+        return topo;
+    }
+
+    const char* description() {
+        std::lock_guard<std::mutex> lk(mu);
+        resolve_topology_locked();
+        return desc_str.c_str();
+    }
+
 #ifdef CV84X6_ENABLE_BMLIB
     BareRuntime* ensure_runtime() {
         std::lock_guard<std::mutex> lk(mu);
         if (!rt && !rt_init_failed) {
+            const CoreTopology t = resolve_topology_locked();
             try {
-                rt = std::make_unique<BareRuntime>(0);
+                rt = std::make_unique<BareRuntime>(
+                    0, "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so", t);
+                if (env_flag("CV84X6_GGML_DEBUG")) {
+                    std::fprintf(stderr,
+                                 "[cv84x6-ggml] initialized BareRuntime cores=[%s] (start=%u count=%u hw_base_msg_id=%u)\n",
+                                 t.to_string().c_str(), t.core_start, t.num_cores, t.hw_base_msg_id());
+                }
                 // Optional NaN poison stress test before any model allocation
                 int poison_mib = env_int("CV84X6_POISON_ION_MIB", 0);
                 if (poison_mib > 0 && !poison_done) {
@@ -2816,7 +2851,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
             if (entry.has_output_bias) hc.offset_output_b = entry.output_b_off;
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
-            auto hcmd = jit_output_head_4core(hc);
+            auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
             ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
             ctx.head_plan.M = cur_o;
             ctx.head_plan.hidden_size = entry.hidden_size;
@@ -3044,7 +3079,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         for (const auto& kv : templates) {
             if (kv.first == tk) return kv.second;
         }
-        templates.emplace_back(tk, jit_transformer_layer_4core(tcfg));
+        templates.emplace_back(tk, jit_transformer_layer_4core(tcfg, rt.num_cores(), rt.core_start()));
         return templates.back().second;
     };
 
@@ -3231,7 +3266,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         }
     }
 
-    MultiCoreCmdBuffer head_cmd;
+    MultiCoreCmdBuffer head_cmd(rt.topology());
     if (fuse_head && g.has_output_norm && g.has_lm_head) {
         Cv84x6BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
@@ -3262,7 +3297,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
         hc.tag_logits = kTagLogitsOut;
         hc.offset_logits = 0;
-        head_cmd = jit_output_head_4core(hc);
+        head_cmd = jit_output_head_4core(hc, rt.num_cores(), rt.core_start());
         cmd_ptrs.push_back(&head_cmd);
     }
 
@@ -4176,7 +4211,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 
             // Launch 0: Attn_0 + ResNorm_0 + Router_0
             {
-                MultiCoreCmdBuffer cmd;
+                MultiCoreCmdBuffer cmd(rt->topology());
                 uint16_t msg = 0x18;
                 TransformerLayerConfig tcfg;
                 fill_moe_attn_layer_cfg(ctx, g, 0, 1u, kv_bucket, max_seq,
@@ -4207,7 +4242,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 built.down_tags[step] = dn_t;
 
                 // Group 0: MoE_FFN_{prev_l}
-                MultiCoreCmdBuffer moe_cmd;
+                MultiCoreCmdBuffer moe_cmd(rt->topology());
                 {
                     const auto& pl = g.layers[prev_l];
                     const auto& mw = moe_w[prev_l];
@@ -4264,7 +4299,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 }
 
                 // Group 1: Attn_{step} + ResNorm_{step} + Router_{step} OR OutputHead
-                MultiCoreCmdBuffer tail_cmd;
+                MultiCoreCmdBuffer tail_cmd(rt->topology());
                 if (has_next_attn) {
                     uint16_t msg = 0x18;
                     TransformerLayerConfig tcfg;
@@ -4303,7 +4338,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
                     hc.tag_logits = kTagLogitsOut;
                     hc.offset_logits = 0;
-                    tail_cmd = jit_output_head_4core(hc);
+                    tail_cmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                 }
 
                 std::vector<const MultiCoreCmdBuffer*> grp_ptrs = {&moe_cmd, &tail_cmd};
@@ -4480,7 +4515,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         p.attn_router_cmds.resize(n_layers);
 
         for (size_t i = 0; i < n_layers; ++i) {
-            MultiCoreCmdBuffer cmd;
+            MultiCoreCmdBuffer cmd(rt->topology());
             uint16_t msg = 0x18;
             TransformerLayerConfig tcfg;
             fill_moe_attn_layer_cfg(ctx, g, i, cur_M, kv_bucket, max_seq,
@@ -4619,7 +4654,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         }
 
         // Reuse one MultiCoreCmdBuffer across all layers (zero heap alloc / page-fault churn!)
-        MultiCoreCmdBuffer moe_cmd;
+        MultiCoreCmdBuffer moe_cmd(rt->topology());
 
         for (size_t i = 0; i < n_layers; ++i) {
             const double tj0 = do_prof ? now_ms() : 0.0;
@@ -4698,12 +4733,14 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const double tj1 = do_prof ? now_ms() : 0.0;
             if (do_prof) tp_jit += tj1 - tj0;
 
-            // Upload into persistent reusable prefill cmd ION buffers (4-core parallel S2D!)
+            // Upload into persistent reusable prefill cmd ION buffers (N-core parallel S2D!)
+            const uint32_t nc = rt->num_cores();
             MultiFullnetRequest mreq;
+            mreq.num_cores = nc;
             mreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
             mreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
             size_t layer_cmd_bytes = 0;
-            for (uint32_t c = 0; c < kCoreNum; ++c) {
+            for (uint32_t c = 0; c < nc; ++c) {
                 const auto& bdc = moe_cmd.core(c).bdc_bytes();
                 const auto& gdma = moe_cmd.core(c).gdma_bytes();
                 tot_bdc_bytes += bdc.size();
@@ -4720,10 +4757,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     static_cast<uint32_t>(gdma.size()),
                 });
             }
-            if (layer_cmd_bytes >= 512u * 1024u) {
-                std::array<std::thread, kCoreNum - 1u> uworkers;
-                for (uint32_t c = 1; c < kCoreNum; ++c) {
-                    uworkers[c - 1u] = std::thread([&, c]() {
+            if (nc > 1u && layer_cmd_bytes >= 512u * 1024u) {
+                std::vector<std::thread> uworkers;
+                uworkers.reserve(nc - 1u);
+                for (uint32_t c = 1; c < nc; ++c) {
+                    uworkers.emplace_back([&, c]() {
                         const auto& bdc = moe_cmd.core(c).bdc_bytes();
                         const auto& gdma = moe_cmd.core(c).gdma_bytes();
                         ctx.moe_prefill_bdc[c].upload(bdc.data(), bdc.size(), 0);
@@ -4736,7 +4774,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                                moe_cmd.core(0).gdma_bytes().size(), 0);
                 for (auto& t : uworkers) t.join();
             } else {
-                for (uint32_t c = 0; c < kCoreNum; ++c) {
+                for (uint32_t c = 0; c < nc; ++c) {
                     const auto& bdc = moe_cmd.core(c).bdc_bytes();
                     const auto& gdma = moe_cmd.core(c).gdma_bytes();
                     ctx.moe_prefill_bdc[c].upload(bdc.data(), bdc.size(), 0);
@@ -4836,7 +4874,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
-                auto hcmd = jit_output_head_4core(hc);
+                auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                 ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
                 ctx.head_plan.M = 1u;
                 ctx.head_plan.hidden_size = g.hidden_size;
@@ -5999,7 +6037,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
-                auto hcmd = jit_output_head_4core(hc);
+                auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                 ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
                 ctx.head_plan.M = cur_o;
                 ctx.head_plan.hidden_size = g.hidden_size;
@@ -6555,7 +6593,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         cmds.reserve(g.layers.size() + (g.has_patch_embed ? 2u : 1u));
 
         if (g.has_patch_embed) {
-            MultiCoreCmdBuffer prolog;
+            MultiCoreCmdBuffer prolog(rt->topology());
             prolog.emit_all_cores_barrier(0x18);
             Bf16MatMulConfig pm;
             pm.M = S;
@@ -6614,7 +6652,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         std::vector<std::pair<VitTemplateKey, MultiCoreCmdBuffer>> vit_templates;
 
         auto build_vit_block_cmd = [&](const MatchedVitLayer& l, bool as_template, bool emit_start_barrier) -> MultiCoreCmdBuffer {
-            MultiCoreCmdBuffer cmd;
+            MultiCoreCmdBuffer cmd(rt->topology());
             uint16_t msg = 0x18;
             auto next_msg = [&]() -> uint16_t {
                 uint16_t m = msg;
@@ -6844,7 +6882,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
 
         // Optional Post-LN + 2x2 Spatial Merger group (previous ViT block ended with all-cores barrier)
         if (g.has_post_ln || g.has_merger) {
-            MultiCoreCmdBuffer tail;
+            MultiCoreCmdBuffer tail(rt->topology());
             uint64_t cur_off = off_hidden;
             if (g.has_post_ln) {
                 LayerNormConfig ln;
@@ -7531,8 +7569,8 @@ const char* cv84x6_dev_get_name(ggml_backend_dev_t dev) {
 }
 
 const char* cv84x6_dev_get_description(ggml_backend_dev_t dev) {
-    (void)dev;
-    return "Sophgo CV84X6 4-Core NPU (GGUF-JIT)";
+    auto* dev_ctx = static_cast<Cv84x6DeviceContext*>(dev->context);
+    return dev_ctx->description();
 }
 
 void cv84x6_dev_get_memory(ggml_backend_dev_t dev, size_t* free_bytes, size_t* total_bytes) {

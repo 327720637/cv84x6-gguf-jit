@@ -16,7 +16,7 @@ double ms_since(Clock::time_point t0, Clock::time_point t1) {
 
 size_t uploaded_cmd_bytes(const UploadedCmdBuffer& up) {
     size_t s = 0;
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < up.num_cores; ++c) {
         s += up.bdc[c].size() + up.gdma[c].size();
     }
     return s;
@@ -197,9 +197,11 @@ bool VisionEncoder::ensure_plan(uint32_t grid_h, uint32_t grid_w,
     //   group 0:      Stem (PatchEmbed + 4-core NPU 2D Bilinear PosEmbed)
     //   groups 1..24: 24 ViT blocks cloned & patched from ONE single template!
     //   group 25:     Post-LN + 2x2 Spatial Merger (mm.0 + GELU + mm.2)
-    MultiCoreCmdBuffer stem_cmd = jit_vit_stem_4core(grid_h, grid_w, vc, cached_act_, cached_dyn_, w_off_);
-    MultiCoreCmdBuffer blk_tmpl = jit_vit_block_4core(S, vc, cached_act_, cached_dyn_);
-    MultiCoreCmdBuffer merger_cmd = jit_vit_merger_4core(S, vc, cached_act_, w_off_, /*merger_use_erf_gelu=*/true);
+    const uint32_t nc = rt_->num_cores();
+    const uint32_t cs = rt_->core_start();
+    MultiCoreCmdBuffer stem_cmd = jit_vit_stem_4core(grid_h, grid_w, vc, cached_act_, cached_dyn_, w_off_, nc, cs);
+    MultiCoreCmdBuffer blk_tmpl = jit_vit_block_4core(S, vc, cached_act_, cached_dyn_, {}, nc, cs);
+    MultiCoreCmdBuffer merger_cmd = jit_vit_merger_4core(S, vc, cached_act_, w_off_, /*merger_use_erf_gelu=*/true, nc, cs);
 
     std::vector<MultiCoreCmdBuffer> blk_cmds;
     blk_cmds.reserve(vc.n_layers);

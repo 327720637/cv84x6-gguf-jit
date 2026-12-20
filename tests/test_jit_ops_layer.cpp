@@ -485,6 +485,110 @@ TEST_CASE(test_gdn_bf16_state_and_multistream_fa_decode) {
     }
 }
 
+TEST_CASE(test_ncore_ops_and_layers_1_2_4_cores) {
+    const uint32_t H = 2560, F = 9216, n_q = 16, n_kv = 4, D = 256, R = 64;
+
+    // 1. Standalone column-tiled ops on 1-core (largest width F=9216) must fit within 256 KiB/lane LMEM
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        {
+            MultiCoreCmdBuffer cmd(nc);
+            SwiGluConfig sc;
+            sc.M = 64; sc.ffn_size = F;
+            uint32_t peak = emit_swiglu_4core(cmd, sc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = nc; c < kCoreNum; ++c) ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+        }
+        {
+            MultiCoreCmdBuffer cmd(nc);
+            ResidualAddConfig rc;
+            rc.M = 64; rc.hidden = F;
+            uint32_t peak = emit_residual_add_4core(cmd, rc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = nc; c < kCoreNum; ++c) ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+        }
+        {
+            MultiCoreCmdBuffer cmd(nc);
+            PosEmbedBilinearConfig pc;
+            pc.grid_h = 16; pc.grid_w = 16; pc.hidden = 1024;
+            uint32_t peak = emit_pos_embed_bilinear_4core(cmd, pc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = nc; c < kCoreNum; ++c) ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+        }
+    }
+
+    // 2. Full Qwen3.5-4B hybrid layers (GDN + Gated FA) + OutputHead across 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t M : {1u, 4u, 64u, 512u}) {
+            auto neuron = plan_neuron_layout(M, H, F, n_q, n_kv, D, true, 16, 32, 128);
+            auto rm = plan_rope_mask_layout(M, R, (M <= 4u) ? 256u : 512u);
+
+            for (bool is_gdn : {false, true}) {
+                TransformerLayerConfig cfg;
+                cfg.M = M;
+                cfg.kv_bucket = (M <= 4u) ? 256u : 512u;
+                cfg.max_seq = 4096;
+                cfg.hidden_size = H;
+                cfg.ffn_size = F;
+                cfg.n_heads = n_q;
+                cfg.n_kv_heads = n_kv;
+                cfg.head_dim = D;
+                cfg.rotary_dim = R;
+                cfg.is_gdn = is_gdn;
+                cfg.gdn_chunkwise_wy = (M > 1u);
+                cfg.gdn_num_k_heads = 16;
+                cfg.gdn_num_v_heads = 32;
+                cfg.gdn_head_dim = 128;
+                cfg.gdn_conv_kernel = 4;
+                cfg.has_qk_norm = !is_gdn;
+                cfg.attn_output_gate = !is_gdn;
+                cfg.quant.is_gdn = is_gdn;
+                cfg.neuron = neuron;
+                cfg.rope_mask = rm;
+                if (M == 4u) {
+                    cfg.fa_n_streams = 4u;
+                    cfg.fa_per_token_kv_write = true;
+                    cfg.fa_per_stream_kv_read = true;
+                    cfg.gdn_n_seqs = 4u;
+                    cfg.gdn_conv_slot_stride = 8192u * 4u * 4u;
+                    cfg.gdn_rec_slot_stride = 32u * 128u * 128u * 4u;
+                }
+
+                MultiCoreCmdBuffer cmd = jit_transformer_layer_4core(cfg, nc);
+                ASSERT_EQ(cmd.num_cores(), nc);
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
+                    ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+                }
+                for (uint32_t c = nc; c < kCoreNum; ++c) {
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                }
+            }
+        }
+
+        OutputHeadConfig hcfg;
+        hcfg.hidden_size = H;
+        hcfg.vocab_size = 248320;
+        hcfg.lm_head_bits = 6;
+        hcfg.tag_input = 13;
+        MultiCoreCmdBuffer head = jit_output_head_4core(hcfg, nc);
+        ASSERT_EQ(head.num_cores(), nc);
+        for (uint32_t c = 0; c < nc; ++c) {
+            ASSERT_TRUE(head.core(c).bdc_cmd_count() > 0u);
+            ASSERT_TRUE(head.core(c).gdma_cmd_count() > 0u);
+        }
+        for (uint32_t c = nc; c < kCoreNum; ++c) {
+            ASSERT_EQ(head.core(c).bdc_cmd_count(), 0u);
+            ASSERT_EQ(head.core(c).gdma_cmd_count(), 0u);
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_ops_layer");
 }

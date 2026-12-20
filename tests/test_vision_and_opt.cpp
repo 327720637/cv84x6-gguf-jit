@@ -371,6 +371,70 @@ TEST_CASE(mmproj_gguf_metadata_parsing) {
     ASSERT_TRUE(mm.find_tensor("mm.2.weight") != nullptr);
 }
 
+TEST_CASE(vit_and_transformer_1_2_4_cores) {
+    VisionConfig vc;
+    vc.has_vision_encoder = true;
+    vc.n_layers = 24;
+    vc.hidden_size = 1024;
+    vc.ffn_size = 4096;
+    vc.n_heads = 16;
+    vc.head_dim = 64;
+    vc.patch_size = 16;
+    vc.spatial_merge_size = 2;
+    vc.projection_dim = 2560;
+    vc.num_position_embeddings = 2304;
+
+    const uint32_t gh = 16, gw = 16;
+    const uint32_t S = gh * gw;
+    auto act = plan_vit_act_layout(gh, gw, vc);
+    auto dyn = plan_vit_dynamic_layout(gh, gw, vc);
+    VitWeightOffsets w{};
+    w.blocks.resize(vc.n_layers);
+    w.patch_w = 0; w.patch_b = 4096; w.pos_emb_w = 8192;
+    w.post_ln_w = 16384; w.post_ln_b = 20480;
+    w.mm0_w = 24576; w.mm0_b = 28672; w.mm2_w = 32768; w.mm2_b = 36864;
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer stem = jit_vit_stem_4core(gh, gw, vc, act, dyn, w, nc);
+        MultiCoreCmdBuffer blk = jit_vit_block_4core(S, vc, act, dyn, {}, nc);
+        MultiCoreCmdBuffer merger = jit_vit_merger_4core(S, vc, act, w, true, nc);
+
+        for (const auto* m : {&stem, &blk, &merger}) {
+            ASSERT_EQ(m->num_cores(), nc);
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(m->core(c).bdc_cmd_count() > 0u);
+                ASSERT_TRUE(m->core(c).gdma_cmd_count() > 0u);
+            }
+            for (uint32_t c = nc; c < kCoreNum; ++c) {
+                ASSERT_EQ(m->core(c).bdc_cmd_count(), 0u);
+                ASSERT_EQ(m->core(c).gdma_cmd_count(), 0u);
+            }
+        }
+
+        MultiFullnetRequest req;
+        req.num_cores = nc;
+        req.inputs.push_back({0x100000000ULL, make_tagged_addr(kTagVitAct, 0), 1024});
+        req.inputs.push_back({0x110000000ULL, make_tagged_addr(kTagVitWeights, 0), 1024});
+        req.inputs.push_back({0x120000000ULL, make_tagged_addr(kTagVitDynamic, 0), 1024});
+        req.outputs.push_back({0x130000000ULL, make_tagged_addr(kTagVitOut, 0), 1024});
+        for (uint32_t c = 0; c < nc; ++c) {
+            auto push_g = [&](const MultiCoreCmdBuffer& m) {
+                req.cmd_groups[c].push_back({
+                    static_cast<int32_t>(m.core(c).bdc_cmd_count()),
+                    static_cast<int32_t>(m.core(c).gdma_cmd_count()),
+                    static_cast<uint32_t>(m.core(c).bdc_bytes().size()),
+                    static_cast<uint32_t>(m.core(c).gdma_bytes().size()),
+                });
+            };
+            push_g(stem);
+            for (uint32_t l = 0; l < vc.n_layers; ++l) push_g(blk);
+            push_g(merger);
+        }
+        auto payload = build_multi_fullnet_payload(req);
+        ASSERT_TRUE(payload.size() > 0u && payload.size() <= kMaxMultiFullnetPayloadBytes);
+    }
+}
+
 } // namespace
 
 int main() {

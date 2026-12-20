@@ -31,6 +31,7 @@ struct CmdGroupDesc {
 };
 
 struct MultiFullnetRequest {
+    uint32_t num_cores = kCoreNum; // 1, 2, or 4 active cores
     std::vector<TensorBinding> inputs;
     std::vector<TensorBinding> outputs;
     std::array<uint64_t, kCoreNum> bdc_cmd_addrs = {0, 0, 0, 0};
@@ -45,8 +46,12 @@ struct MultiFullnetRequest {
 // Pure C++17 wire serializer for CV84X6 sg_api_multi_fullnet (mirrors libsophon/tpu-runtime CV84X6.cpp).
 // Header-inline so host unit tests can verify exact byte framing without libbmlib!
 inline std::vector<uint8_t> build_multi_fullnet_payload(const MultiFullnetRequest& req) {
+    if (!CoreTopology::is_supported_width(req.num_cores)) {
+        throw std::invalid_argument("MultiFullnetRequest invalid num_cores: " +
+                                    std::to_string(req.num_cores));
+    }
     std::vector<uint8_t> merged;
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < req.num_cores; ++c) {
         const auto& groups = req.cmd_groups[c];
         if (groups.empty()) {
             throw std::invalid_argument("MultiFullnetRequest core cmd_groups cannot be empty");
@@ -161,8 +166,9 @@ private:
     alignas(8) uint8_t mem_storage_[64] = {};
 };
 
-// Uploaded 4-core command buffer residing in ION (supports 1 repeated group or N heterogeneous groups)
+// Uploaded 1/2/4-core command buffer residing in ION (supports 1 repeated group or N heterogeneous groups)
 struct UploadedCmdBuffer {
+    uint32_t num_cores = kCoreNum;
     std::array<IonBuffer, kCoreNum> bdc;
     std::array<IonBuffer, kCoreNum> gdma;
     std::array<CmdGroupDesc, kCoreNum> single_group;
@@ -172,7 +178,7 @@ struct UploadedCmdBuffer {
     // Re-upload patched GDMA streams (for zero-regeneration PatchTable weight swapping)
     void update_gdma(const MultiCoreCmdBuffer& cmd_buf);
 
-    // Populate bdc/gdma addresses and cmd_groups in a MultiFullnetRequest
+    // Populate num_cores, bdc/gdma addresses and cmd_groups in a MultiFullnetRequest
     void fill_request(MultiFullnetRequest& req, int active_groups = -1) const;
 };
 
@@ -180,11 +186,16 @@ class BareRuntime {
 public:
     explicit BareRuntime(int dev_id = 0,
                          const std::string& fw_path =
-                             "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so");
+                             "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so",
+                         const CoreTopology& topo = parse_core_list_env());
     ~BareRuntime();
 
     BareRuntime(const BareRuntime&) = delete;
     BareRuntime& operator=(const BareRuntime&) = delete;
+
+    const CoreTopology& topology() const { return topo_; }
+    uint32_t num_cores() const { return topo_.num_cores; }
+    uint32_t core_start() const { return topo_.core_start; }
 
     IonBuffer alloc_ion(size_t bytes);
 
@@ -195,7 +206,7 @@ public:
     // into ONE contiguous ION buffer per core (e.g., all 28 layers + output head in 1 MULTI_FULLNET!)
     UploadedCmdBuffer upload_cmd_groups(const std::vector<const MultiCoreCmdBuffer*>& cmd_list);
 
-    // Launch sg_api_multi_fullnet across all 4 cores
+    // Launch sg_api_multi_fullnet across the configured physical core range [core_start, core_start + num_cores)
     void launch_async(const std::vector<uint8_t>& payload);
     void launch_async(const MultiFullnetRequest& req);
     void sync();
@@ -206,6 +217,7 @@ public:
     bool query_ion_memory(size_t& free_bytes, size_t& total_bytes) const;
 
 private:
+    CoreTopology topo_;
     void* handle_ = nullptr; // bm_handle_t
     void* module_ = nullptr; // tpu_kernel_module_t
     int32_t func_id_ = 0;    // tpu_kernel_function_t

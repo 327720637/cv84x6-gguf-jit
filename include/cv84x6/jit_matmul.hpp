@@ -162,28 +162,31 @@ struct Bf16MatMulConfig {
     uint16_t end_msg_id = 0x18;
 };
 
-// Compute optimal 4-core LMEM double-buffered tiling for any (M, K, N)
-Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg);
+// Compute optimal 1/2/4-core LMEM double-buffered tiling for any (M, K, N)
+Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
+                                           uint32_t num_cores = kCoreNum);
 
-// Emit a complete 4-core dq2 W4/W5/W6/W8 BF16 MatMul into an existing MultiCoreCmdBuffer
+// Emit a complete 1/2/4-core dq2 W4/W5/W6/W8 BF16 MatMul into an existing MultiCoreCmdBuffer
 Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const Dq2MatMulConfig& cfg);
 
-// Emit a fused multi-projection shared-input 4-core quantized MatMul (returns peak LMEM bytes/lane)
+// Emit a fused multi-projection shared-input 1/2/4-core quantized MatMul (returns peak LMEM bytes/lane)
 uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                      const Dq2MultiMatMulConfig& cfg);
 
-// Emit a fused 4-core Dual-Proj (gate + up) + SwiGLU directly in LMEM (returns peak LMEM bytes/lane)
+// Emit a fused 1/2/4-core Dual-Proj (gate + up) + SwiGLU directly in LMEM (returns peak LMEM bytes/lane)
 uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                      const Dq2FusedSwiGluConfig& cfg);
 
-// Emit a generic 4-core BF16 Dense MatMul with optional Bias, GELU(tanh/erf), and Residual Add
+// Emit a generic 1/2/4-core BF16 Dense MatMul with optional Bias, GELU(tanh/erf), and Residual Add
 uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                 const Bf16MatMulConfig& cfg);
 
-// Convenience helper: generate and finalize a standalone 4-core MultiCoreCmdBuffer
+// Convenience helper: generate and finalize a standalone 1/2/4-core MultiCoreCmdBuffer
 MultiCoreCmdBuffer jit_dq2_matmul_4core(const Dq2MatMulConfig& cfg,
-                                        Dq2MatMulTilingInfo* out_tiling = nullptr);
+                                        Dq2MatMulTilingInfo* out_tiling = nullptr,
+                                        uint32_t num_cores = kCoreNum,
+                                        uint32_t core_start = 0);
 
 // Low-level LMEM online bit-unpack + dq2 dequant for W4/W5/W6/W8 into BF16 dq_lmem [1, tn, 1, tk].
 // Shared by jit_matmul and jit_moe (for W5/W6, dq_lmem temporarily aliases unpack scratch).

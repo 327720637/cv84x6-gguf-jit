@@ -609,20 +609,61 @@ void CoreCmdStream::finalize() {
 // MultiCoreCmdBuffer
 // ============================================================================
 
-MultiCoreCmdBuffer::MultiCoreCmdBuffer()
-    : cores_{CoreCmdStream(0), CoreCmdStream(1), CoreCmdStream(2), CoreCmdStream(3)} {}
+MultiCoreCmdBuffer::MultiCoreCmdBuffer(uint32_t num_cores, uint32_t core_start)
+    : MultiCoreCmdBuffer(CoreTopology{core_start, num_cores, false}) {}
+
+MultiCoreCmdBuffer::MultiCoreCmdBuffer(const CoreTopology& topo)
+    : topo_(topo),
+      cores_{CoreCmdStream(0), CoreCmdStream(1), CoreCmdStream(2), CoreCmdStream(3)} {
+    validate_core_topology(topo_);
+}
+
+uint16_t MultiCoreCmdBuffer::map_msg_id(uint16_t raw_msg_id) const {
+    const uint16_t idx = (raw_msg_id >= 0x18u)
+                             ? static_cast<uint16_t>(raw_msg_id - 0x18u)
+                             : raw_msg_id;
+    if (topo_.num_cores == 2u) {
+        // CV84X6 hardware MsgSync table has 256 slots [0..255] (hw_id = base_msg_id + cmd_msg_id).
+        // Real silicon findings on CV84X6 EVB (SophonSDK 2.4):
+        //   1. tpu-mlir static BModels (e.g., qwen3.5-9b-2core with embedded libbm1684x2_kernel_module.so)
+        //      use logical msg_ids [24..25] with base_msg_id=0 or 3 (hw [24..28] on [0,1]).
+        //   2. libsophon's libfirmware_core.so (set_tpu_groupset_info) has a loop-bound bug
+        //      (for i = start; i < block_num*group_num) that sets base_msg_id=0 on [2,3] instead of 96!
+        // Partition each 2-core slice into a dedicated high-range slot pool that stays strictly <= 255
+        // AND stays 100% disjoint from tpu-mlir [0..63] AND from every other concurrent 2-core slice
+        // under BOTH current EVB firmware (base=0 on [2,3]) and future fixed firmware (base=96 on [2,3]):
+        //   - core_start == 0 ([0,1]): [192..215] (24 slots) -> hw [192..218]
+        //   - core_start == 1 ([1,2]): [168..187] (20 slots) -> hw [216..235] (base=48) or [168..193]
+        //   - core_start == 2 ([2,3]): [136..155] (20 slots) -> hw [136..155] (base=0) or [232..251] (base=96)
+        if (topo_.core_start == 0u) {
+            return static_cast<uint16_t>(192u + (idx % 24u));
+        }
+        if (topo_.core_start == 1u) {
+            return static_cast<uint16_t>(168u + (idx % 20u));
+        }
+        return static_cast<uint16_t>(136u + (idx % 20u));
+    }
+    // 4-core (or 1-core fallback): keep logical msg_id strictly within [0x18..0x2F] (24..47, 24 slots, < 48)
+    return static_cast<uint16_t>(0x18u + (idx % 24u));
+}
 
 void MultiCoreCmdBuffer::emit_all_cores_barrier(uint16_t msg_id) {
-    constexpr uint8_t kTotalEngines = static_cast<uint8_t>(kCoreNum * 2); // 4 BDC + 4 GDMA = 8
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
-        cores_[c].emit_msg_sync(msg_id, kTotalEngines);
+    if (topo_.num_cores == 1u) {
+        // Single-core mode: emit ZERO global MsgSync instructions (0 hardware slots touched).
+        // Intra-core BDC<->GDMA ordering is fully enforced by hardware cmd_id_dep interlocking.
+        return;
+    }
+    const uint8_t engines = topo_.total_engines(); // 4 for 2-core, 8 for 4-core
+    const uint16_t mapped_id = map_msg_id(msg_id);
+    for (uint32_t c = 0; c < topo_.num_cores; ++c) {
+        cores_[c].emit_msg_sync(mapped_id, engines);
     }
 }
 
 void MultiCoreCmdBuffer::finalize() {
     if (finalized_) return;
     patch_table_.clear();
-    for (uint32_t c = 0; c < kCoreNum; ++c) {
+    for (uint32_t c = 0; c < topo_.num_cores; ++c) {
         cores_[c].finalize();
         const auto& slots = cores_[c].patch_slots();
         patch_table_.insert(patch_table_.end(), slots.begin(), slots.end());
