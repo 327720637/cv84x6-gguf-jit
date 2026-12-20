@@ -14,6 +14,7 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -213,6 +214,7 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
     };
     const MtpCase cases[] = {
         {false, false, true,  false, 1, 1}, // Draft step (Host mtp_h_input + top_k(10))
+        {true,  false, false, true,  4, 0}, // No logits, keep persistent hidden rows
         {true,  false, false, false, 4, 1}, // Catch-up step (device h_nextn_src + inp_out_ids)
         {false, true,  true,  true,  1, 1}, // Draft step with d2t trim + top_k + h_nextn_dev out
         {true,  true,  false, true,  3, 3}, // Multi-token with d2t + h_nextn_dev
@@ -463,6 +465,61 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
 // ============================================================================
 // 5. Trunk GDN rs_replay Speculative Rollback JIT & h_nextn_dev Capture
 // ============================================================================
+
+TEST_CASE(routed_draft_rows_and_core_groups) {
+    for (uint32_t n : {1u, 3u, 8u, 23u, 32u}) {
+        MtpGraphConfig cfg;
+        cfg.is_moe = true;
+        cfg.fuse_lm_head = n == 1;
+        cfg.lm_head_vocab = 32768;
+        cfg.lm_head_bits = 6;
+        cfg.prologue.M = cfg.layer.M = cfg.router.M = n;
+        cfg.prologue.hidden_size = cfg.layer.hidden_size = 2048;
+        cfg.layer.ffn_size = 512;
+        cfg.layer.kv_bucket = 128;
+        cfg.layer.max_seq = 4096;
+        cfg.layer.n_heads = 16;
+        cfg.layer.n_kv_heads = 2;
+        cfg.layer.head_dim = 256;
+        cfg.layer.rotary_dim = 64;
+        cfg.layer.has_qk_norm = cfg.layer.attn_output_gate = true;
+        auto nl = plan_mtp_neuron_layout(n, 2048, 512, 16, 2, 256);
+        cfg.layer.neuron = nl.layer_neuron;
+        cfg.layer.rope_mask = plan_rope_mask_layout(n, 64, 128);
+        cfg.prologue.offset_e_in = nl.e_in;
+        cfg.prologue.offset_h_in = nl.h_in;
+        cfg.prologue.offset_eh_concat = nl.eh_concat;
+        auto& ffn = cfg.experts;
+        ffn.shared_gate_bf16 = n > 1;
+        ffn.fuse_residual_add = ffn.has_shared_expert = ffn.has_shared_gate = true;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 256, 4, 32, 0, ffn.gate_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 256, 4, 32, 0, ffn.up_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(2048, 512, 256, 5, 32, 0, ffn.down_sliced));
+        const auto scratch = plan_moe_scratch_layout(n, 2048, 512, 8, 512);
+        ffn.offset_hidden = nl.layer_neuron.hidden;
+        ffn.offset_norm_x = cfg.router.offset_input = nl.layer_neuron.norm;
+        ffn.offset_moe_swiglu = nl.total_bytes + scratch.packed_swiglu;
+        ffn.offset_shexp_swiglu = nl.total_bytes + scratch.shexp_swiglu;
+        cfg.router.offset_router_scores = nl.total_bytes + scratch.total_bytes;
+        cfg.router.offset_top_idx_eu = nl.total_bytes + scratch.packed_in;
+        cfg.router.offset_top_w_eu = cfg.router.offset_router_scores + n * 256 * sizeof(float);
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            auto cmd = jit_mtp_graph_4core(cfg, nc, 4 - nc);
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20);
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20);
+            }
+        }
+        cfg.router.M = n + 1;
+        bool rejected = false;
+        try {
+            jit_mtp_graph_4core(cfg);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+    }
+}
 
 TEST_CASE(gdn_rs_replay_jit_and_patch_slots) {
     // Test Qwen3.8-27B GDN dimensions (num_k=16, num_v=48, head_dim=128) across:

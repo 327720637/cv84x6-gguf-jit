@@ -47,6 +47,7 @@ void print_usage(const char* prog) {
         "  --no-k-outer          Disable generic K-outer resident-Y multi-K tiling\n"
         "  --mmproj <path.gguf>  Load multimodal vision projector (e.g. mmproj-BF16.gguf)\n"
         "  --image <path>        Input image for multimodal prompt (repeatable for multi-image)\n"
+        "  --vit-batch <1..4>    Pack equal-grid --image inputs in order (default 1)\n"
         "  --dump-vit <img.png> <out.bin>  Encode image on 4-core NPU and dump FP32 embeddings [N, D]\n"
         "  --poison-ion <MiB>    Pre-poison <MiB> of ION with 0x7FFF7FFF NaN pattern before loading\n"
         "  --temp <F>            Sampling temperature, 0 = greedy (default: 0.0)\n"
@@ -452,6 +453,7 @@ int main(int argc, char** argv) {
     std::string batch_eval_in, batch_eval_out;
     std::string mmproj_path;
     std::vector<std::string> image_paths;
+    size_t vit_batch = 1;
     std::vector<std::pair<std::string, std::string>> dump_vit_jobs;
     uint32_t poison_ion_mib = 0;
     bool max_seq_set = false;
@@ -508,6 +510,13 @@ int main(int argc, char** argv) {
             mmproj_path = need_val("--mmproj");
         } else if (arg == "--image") {
             image_paths.push_back(need_val("--image"));
+        } else if (arg == "--vit-batch") {
+            const std::string size = need_val("--vit-batch");
+            if (size.size() != 1 || size[0] < '1' || size[0] > '0' + int(kMaxVisionImages)) {
+                std::fprintf(stderr, "--vit-batch must be between 1 and %u\n", kMaxVisionImages);
+                return 1;
+            }
+            vit_batch = size[0] - '0';
         } else if (arg == "--dump-vit") {
             std::string ip = need_val("--dump-vit <img_path>");
             std::string op = need_val("--dump-vit <out.bin>");
@@ -678,21 +687,34 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "--image requires --mmproj <mmproj-BF16.gguf>\n");
                 return 1;
             }
-            for (const auto& ip : image_paths) {
-                VisionEncodeResult vres;
-                if (!engine.vision_encoder()->encode_image_file(ip, vres, 65536ULL, 16777216ULL, &err)) {
-                    std::fprintf(stderr, "Vision encode failed for %s: %s\n", ip.c_str(), err.c_str());
+            for (size_t start = 0; start < image_paths.size(); start += vit_batch) {
+                const size_t count = std::min(vit_batch, image_paths.size() - start);
+                std::vector<ImageRgb> images(count);
+                for (size_t i = 0; i < count; ++i) {
+                    if (!load_image_rgb(image_paths[start + i], images[i], &err)) {
+                        std::fprintf(stderr, "Image load failed: %s\n", err.c_str());
+                        return 1;
+                    }
+                }
+                std::vector<VisionEncodeResult> batch;
+                if (!engine.vision_encoder()->encode_batch(images, batch, 65536ULL, 16777216ULL, &err)) {
+                    std::fprintf(stderr, "Vision encode failed for %s: %s\n", image_paths[start].c_str(), err.c_str());
                     return 1;
                 }
+                for (auto& result : batch) encoded_images.push_back(std::move(result));
+            }
+            for (size_t i = 0; i < encoded_images.size(); ++i) {
+                const auto& ip = image_paths[i];
+                const auto& vres = encoded_images[i];
                 const auto& st = vres.stats;
                 total_vit_ms += st.total_ms;
-                std::printf("[ViT Encoded] %s (%ux%u -> grid %ux%u, vis_toks=%u) | "
+                std::printf("[ViT Encoded] %s (%ux%u -> grid %ux%u, vis_toks=%u, batch=%u) | "
                             "total=%.2f ms (prep=%.2f jit=%.2f npu=%.2f) | Peak_ION=%.2f MiB\n",
                             ip.c_str(), st.orig_w, st.orig_h, st.grid_h, st.grid_w,
-                            st.num_vis_tokens, st.total_ms, st.preprocess_ms, st.jit_ms, st.npu_ms,
-                            engine.current_ion_bytes() / (1024.0 * 1024.0));
+                        st.num_vis_tokens, st.batch_size, st.total_ms, st.preprocess_ms, st.jit_ms, st.npu_ms,
+                        (engine.current_ion_bytes() - engine.vision_encoder()->current_ion_bytes() +
+                         st.total_ion_bytes) / (1024.0 * 1024.0));
                 std::fflush(stdout);
-                encoded_images.push_back(std::move(vres));
             }
         }
 

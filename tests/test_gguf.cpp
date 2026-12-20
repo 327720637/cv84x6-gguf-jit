@@ -1,4 +1,6 @@
 #include "cv84x6/gguf.hpp"
+#include "../src/embedding_rows.hpp"
+#include "../src/lookup_warmup.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -9,6 +11,80 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(lazy_lookup_warmup_is_bounded_and_optional) {
+    detail::LookupWarmup warm;
+    std::vector<uint8_t> table(1u << 20);
+    auto* base = table.data() + 7;
+    const uintptr_t start = reinterpret_cast<uintptr_t>(base);
+    const auto bytes = table.size() - 7;
+    uintptr_t next = start & ~uintptr_t(4095);
+    size_t calls = 0;
+    auto hint = [&](uintptr_t addr, size_t span) {
+        ASSERT_EQ(addr, next);
+        ASSERT_EQ(addr % 4096, 0u);
+        ASSERT_TRUE(span <= (128u << 10));
+        next = addr + span;
+        ++calls;
+        return true;
+    };
+    ASSERT_EQ(warm.request(base, bytes, 0, 4096, hint), 0u);
+    ASSERT_EQ(warm.request(base, bytes, bytes - 1, 4096, hint), 0u);
+    ASSERT_EQ(warm.request(base, bytes, bytes, 0, hint), 0u);
+    ASSERT_EQ(calls, 0u);
+    ASSERT_EQ(warm.request(base, bytes, bytes, 4096, hint), bytes);
+    ASSERT_EQ(next, start + bytes);
+    ASSERT_TRUE(calls >= 8u);
+    ASSERT_EQ(warm.request(base, bytes, bytes, 4096, hint), 0u);
+    size_t failed = 0;
+    ASSERT_EQ(warm.request(base, bytes - 1, bytes, 4096, [&](uintptr_t, size_t) {
+        ++failed;
+        return false;
+    }), 0u);
+    ASSERT_EQ(failed, 1u);
+}
+
+TEST_CASE(lookup_rows_keep_rne_scaling_padding_and_original_order) {
+    detail::WorkerPool workers;
+    std::mt19937 rng(3645);
+    constexpr uint32_t width = 128, rows = 353;
+    for (auto type : {GgmlType::Q4_0, GgmlType::Q8_0, GgmlType::IQ4_NL}) {
+        size_t elems, bytes;
+        ggml_type_block_info(type, elems, bytes);
+        const size_t stride = width / elems * bytes + 8;
+        std::vector<uint8_t> table(rows * stride, 0xff);
+        for (size_t row = 0; row < rows; ++row) {
+            for (size_t b = 0; b < width / elems; ++b) {
+                auto* block = table.data() + row * stride + b * bytes;
+                // Include signed zeros and subnormal scales.
+                uint16_t h = uint16_t((rng() % 0x7c00u) | ((b & 1u) << 15));
+                if (row < 2) h = uint16_t(row | ((b & 1u) << 15));
+                std::memcpy(block, &h, 2);
+                for (size_t i = 2; i < bytes; ++i) block[i] = uint8_t(i + row + b);
+            }
+        }
+        for (uint32_t len : {1u, 17u, 32u, 95u, 96u, 2049u}) {
+            std::vector<int32_t> ids(len);
+            for (uint32_t i = 0; i < len; ++i)
+                ids[i] = i % 5 == 0 ? 1 : (i % 5 == 1 ? 0 : int32_t(rng() % (rows + 30)) - 15);
+            for (float scale : {1.0f, -0.03125f}) {
+                std::vector<uint16_t> out(size_t(len) * width, 0x7fff);
+                detail::gather_embedding_rows(workers, table.data(), rows, stride, type,
+                                              ids.data(), len, width, scale, out.data());
+                for (size_t i = 0; i < len; ++i) {
+                    const bool ok = ids[i] >= 0 && uint32_t(ids[i]) < rows;
+                    if (ok) {
+                        const auto ref = dequantize_raw_to_f32(table.data() + ids[i] * stride, width, type);
+                        for (uint32_t j = 0; j < width; ++j)
+                            ASSERT_EQ(out[i * width + j], f32_to_bf16(ref[j] * scale));
+                    } else {
+                        for (uint32_t j = 0; j < width; ++j) ASSERT_EQ(out[i * width + j], 0u);
+                    }
+                }
+            }
+        }
+    }
+}
 
 namespace {
 
@@ -539,6 +615,34 @@ TEST_CASE(test_sym_scale_2b_q4_0_q8_0_bit_exact) {
     ASSERT_EQ(par80.sym_zp_bf16, kSymZpQ8_0);
     ASSERT_TRUE(par80.scale_bf16 == ref80_p.scale_bf16);
     ASSERT_TRUE(par80.weights == ref80_p.weights);
+}
+
+TEST_CASE(test_g128_exact_source_bits_and_simulation) {
+    for (auto type : {GgmlType::Q4_0, GgmlType::Q8_0}) {
+        const size_t stride = type == GgmlType::Q4_0 ? 18u : 34u;
+        std::vector<uint8_t> bytes(16 * stride);
+        for (size_t b = 0; b < 16; ++b) {
+            const uint16_t scale = 0x3c00u + (b / 4) * 16u;
+            std::memcpy(bytes.data() + b * stride, &scale, 2);
+            for (size_t i = 2; i < stride; ++i) bytes[b * stride + i] = uint8_t(i + b);
+        }
+        ASSERT_TRUE(has_exact_g128_scales(type, bytes.data(), bytes.size(), 256));
+        auto packed = type == GgmlType::Q4_0
+            ? repack_q4_0_to_dq2_w4_g32(bytes.data(), 2, 256, true)
+            : repack_q8_0_to_dq2_w8_g32(bytes.data(), 2, 256, true);
+        auto reference = simulate_dq2_to_f32(packed);
+        compact_g128_scales(packed.scale_bf16.data(), packed.scale_bf16.size());
+        packed.scale_bf16.resize(4);
+        packed.group_size = 128;
+        auto folded = simulate_dq2_to_f32(packed);
+        ASSERT_TRUE(std::memcmp(reference.data(), folded.data(), reference.size() * sizeof(float)) == 0);
+        // Even a difference that rounds away in BF16 must reject the whole tensor.
+        bytes[15 * stride] ^= 1;
+        ASSERT_TRUE(!has_exact_g128_scales(type, bytes.data(), bytes.size(), 256));
+        ASSERT_TRUE(!has_exact_g128_scales(type, bytes.data(), bytes.size() - 1, 256));
+        ASSERT_TRUE(!has_exact_g128_scales(type, bytes.data(), bytes.size(), 64));
+        ASSERT_TRUE(!has_exact_g128_scales(GgmlType::Q4_K, bytes.data(), bytes.size(), 256));
+    }
 }
 
 int main() {

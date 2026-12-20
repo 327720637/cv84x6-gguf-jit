@@ -58,6 +58,7 @@ struct HcMixConfig {
     uint32_t up_bits = 8;
     uint32_t inject_bits = 8;
     uint32_t group_size = 32;
+    uint16_t up_sym_zp = 0, down_sym_zp = 0, inject_sym_zp = 0;
     bool has_inject = true;          // False for final head_mix
     bool skip_grouped_rmsnorm = false; // True when previous HcCombine fused next_rmsnorm into offset_xn
 
@@ -84,6 +85,7 @@ struct HcMixConfig {
 
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    bool group_streams = true;
 };
 
 // Hyper-Connections Post-Combiner (dsv4_hc_post, identity comb) + optional fused next Grouped RMSNorm:
@@ -147,6 +149,7 @@ struct QsaIndexerPrepConfig {
     uint32_t q_bits = 8;
     uint32_t k_bits = 8;
     uint32_t group_size = 32;
+    uint16_t q_sym_zp = 0, k_sym_zp = 0;
 
     uint8_t tag_act = 4;
     uint64_t offset_input = 0;   // [M, hidden_size] BF16
@@ -191,6 +194,7 @@ struct QsaIndexerScoreConfig {
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+    bool group_heads = true;
 };
 
 // Coalesced contiguous KV cell run for sparse NPU GDMA gather
@@ -249,6 +253,10 @@ struct QsaSparseGatherKvConfig {
 uint32_t emit_qsa_indexer_prep_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndexerPrepConfig& cfg);
 uint32_t emit_qsa_indexer_score_4core(MultiCoreCmdBuffer& cmd_buf, const QsaIndexerScoreConfig& cfg);
 uint32_t emit_qsa_sparse_gather_kv_4core(MultiCoreCmdBuffer& cmd_buf, const QsaSparseGatherKvConfig& cfg);
+// Head-major BF16 S2S gather. The caller supplies dst_max_seq physical
+// uint32 row indices, padding with src_max_seq to request zero-filled rows.
+void emit_qsa_indexed_gather_kv(MultiCoreCmdBuffer& cmd, const QsaSparseGatherKvConfig& cfg,
+                               uint8_t index_tag, uint64_t index_offset);
 
 // Pure C++17 CPU reference for Lightning Indexer scoring
 void qsa_indexer_score_ref_f32(const float* q_idx, const float* k_pool, const float* pool_mask,
@@ -291,6 +299,7 @@ struct PleLayerConfig {
     uint32_t key_bits = 8;
     uint32_t val_bits = 8;
     uint32_t group_size = 32;
+    uint16_t key_sym_zp = 0, val_sym_zp = 0;
 
     // Activations in tag_act (BF16 except conv_buf FP32)
     uint8_t tag_act = 4;

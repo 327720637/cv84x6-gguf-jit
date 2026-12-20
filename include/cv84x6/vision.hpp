@@ -136,6 +136,7 @@ struct VitWeightOffsets {
 };
 
 struct VitActLayout {
+    uint32_t images = 1;
     uint64_t hidden = 0;      // [S, hidden] BF16 (in-place residual stream across 24 blocks)
     uint64_t norm = 0;        // [S, hidden] BF16 (also aliases post_ln output = merger input [S/4, 4*hidden]!)
     uint64_t qkv = 0;         // [S, 3*hidden] BF16
@@ -151,6 +152,7 @@ struct VitActLayout {
 };
 
 struct VitDynamicLayout {
+    uint32_t images = 1;
     uint64_t pixels_off = 0;    // [S, patch_dim] BF16
     uint64_t bh_off = 0;        // [grid_h, side] BF16
     uint64_t bw_even_off = 0;   // [grid_w/2, side] BF16
@@ -161,16 +163,25 @@ struct VitDynamicLayout {
     uint64_t total_bytes = 0;
 };
 
+// Grids are per image. Linear operators consume images * grid_h * grid_w rows.
+// Only per-image K/V scratch and one set of RoPE/mask tables are required.
+constexpr uint32_t kMaxVisionImages = 4;
+constexpr uint32_t kMaxPackedPatches = 4096;
+
 VitActLayout plan_vit_act_layout(uint32_t grid_h, uint32_t grid_w,
-                                 const VisionConfig& vcfg);
+                                 const VisionConfig& vcfg, uint32_t images = 1);
 
 VitDynamicLayout plan_vit_dynamic_layout(uint32_t grid_h, uint32_t grid_w,
-                                         const VisionConfig& vcfg);
+                                         const VisionConfig& vcfg, uint32_t images = 1);
 
 void fill_vit_dynamic_buffer(std::vector<uint8_t>& out_buf,
                              const VitDynamicLayout& dyn,
                              const PreprocessedImage& prep,
                              const VisionConfig& vcfg);
+
+void fill_vit_dynamic_batch(std::vector<uint8_t>& out_buf, const VitDynamicLayout& dyn,
+                            const PreprocessedImage* items, uint32_t count,
+                            const VisionConfig& vcfg);
 
 // 1. Stem: PatchEmbed (BF16 MatMul + Bias) + 1/2/4-Core NPU 2D Bilinear PosEmbed Add -> hidden [S, H]
 MultiCoreCmdBuffer jit_vit_stem_4core(uint32_t grid_h, uint32_t grid_w,

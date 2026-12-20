@@ -5,6 +5,7 @@
 #include "cv84x6/runtime.hpp"
 #include "cv84x6/vision.hpp"
 #include "test_framework.hpp"
+#include "../src/vision_device.hpp"
 
 #include <cmath>
 #include <cstring>
@@ -237,6 +238,57 @@ TEST_CASE(generic_k_outer_multi_proj_fused_swiglu_and_bf16) {
     }
 }
 
+TEST_CASE(vit_batch_keeps_independent_coordinates_and_tail_masks) {
+    auto vc = make_qwen35_vcfg();
+    std::vector<PreprocessedImage> items(4);
+    for (size_t i = 0; i < items.size(); ++i) {
+        auto img = make_synthetic_image(224, 224);
+        img.rgb[0] = uint8_t(i * 50);
+        ASSERT_TRUE(preprocess_qwen35_image(img, vc, items[i], 1));
+        PreprocessedImage device;
+        ASSERT_TRUE(detail::prepare_vision_input(img, vc, device, 1, 16777216u, nullptr));
+        ASSERT_TRUE(device.pixels_f32.empty());
+        ASSERT_TRUE(device.pixels_bf16 == items[i].pixels_bf16);
+        ASSERT_TRUE(device.rope_cos == items[i].rope_cos && device.rope_sin == items[i].rope_sin);
+    }
+    for (unsigned b : {2u, 3u, 4u}) {
+        auto act = plan_vit_act_layout(14, 14, vc, b);
+        auto dyn = plan_vit_dynamic_layout(14, 14, vc, b);
+        ASSERT_EQ(act.s_pad, 256u);
+        std::vector<uint8_t> buf;
+        fill_vit_dynamic_batch(buf, dyn, items.data(), b, vc);
+        std::vector<uint8_t> mapped(dyn.total_bytes);
+        detail::write_vision_inputs(mapped.data(), mapped.size(), dyn, items.data(), b, vc);
+        ASSERT_TRUE(buf == mapped);
+        const auto* mask = reinterpret_cast<const float*>(buf.data() + dyn.tail_mask_off);
+        ASSERT_EQ(mask[195], 0.f);
+        ASSERT_TRUE(mask[196] < -1e8f);
+        for (size_t i = 0; i < b; ++i) {
+            const auto& px = items[i].pixels_bf16;
+            const size_t bytes = px.size() * sizeof(uint16_t);
+            ASSERT_EQ(std::memcmp(buf.data() + dyn.pixels_off + bytes * i, px.data(), bytes), 0);
+        }
+        for (unsigned nc : {1u, 2u, 4u}) {
+            auto stem = jit_vit_stem_4core(14, 14, vc, act, dyn, {}, nc);
+            auto blk = jit_vit_block_4core(196 * b, vc, act, dyn, {}, nc);
+            auto merge = jit_vit_merger_4core(196 * b, vc, act, {}, true, nc);
+            ASSERT_TRUE(stem.core(0).gdma_size() && merge.core(0).gdma_size());
+            ASSERT_TRUE(patch_vit_block_cmd_buffer(blk, {}) > 0);
+        }
+    }
+    auto dyn = plan_vit_dynamic_layout(14, 14, vc, 2);
+    items[1].grid_h = 16;
+    std::vector<uint8_t> buf;
+    bool rejected = false;
+    try { fill_vit_dynamic_batch(buf, dyn, items.data(), 2, vc); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    ASSERT_TRUE(rejected);
+    rejected = false;
+    try { plan_vit_act_layout(64, 64, vc, 2); }
+    catch (const std::invalid_argument&) { rejected = true; }
+    ASSERT_TRUE(rejected);
+}
+
 TEST_CASE(vit_full_26group_jit_and_payload_budget) {
     VisionConfig vc = make_qwen35_vcfg();
 
@@ -263,6 +315,14 @@ TEST_CASE(vit_full_26group_jit_and_payload_budget) {
         bw0.down_w = 36864; bw0.down_b = 40960;
         size_t patched = patch_vit_block_cmd_buffer(blk0, bw0);
         ASSERT_TRUE(patched > 48u);
+        size_t bound = 0;
+        for (uint32_t c = 0; c < blk_tmpl.num_cores(); ++c) {
+            const auto& core = blk_tmpl.core(c);
+            auto dst = core.gdma_bytes();
+            bound += detail::bind_vision_block(core, dst.data(), bw0);
+            ASSERT_TRUE(dst == blk0.core(c).gdma_bytes());
+        }
+        ASSERT_EQ(patched, bound);
 
         // Verify 26-group MULTI_FULLNET payload stays well within TPU coprocessor 8192B limit!
         MultiFullnetRequest req;

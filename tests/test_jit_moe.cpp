@@ -1,6 +1,13 @@
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/gguf.hpp"
 #include "test_framework.hpp"
+#include "../src/bounded_cache.hpp"
+#include "../src/expert_gather.hpp"
+#include "../src/moe_program.hpp"
+#include "../src/parallel.hpp"
+
+#include <atomic>
+#include <limits>
 
 #include <cmath>
 #include <cstdint>
@@ -9,6 +16,97 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(contiguous_expert_views_preserve_full_byte_strides) {
+    using namespace cv84x6::detail;
+    std::array<ExpertProjection, 3> p{{
+        {512, 2048, 4, kSymZpQ4_0, 0, 1048576, 1179648},
+        {512, 2048, 4, kSymZpQ4_0, 524288, 1114112, 1179648},
+        {2048, 512, 6, 0, 1ull<<32, (1ull<<32)+786432, 917504},
+    }};
+    ExpertGatherView v;
+    ASSERT_TRUE(ExpertGatherView::plan(p, 256, 32, v));
+    ASSERT_EQ(v.scale, 16u);
+    for (size_t i = 0; i < p.size(); ++i) {
+        auto& s = v.projections[i];
+        ASSERT_TRUE(s.q_exp_stride / s.q_elem_bytes <= 65535u);
+        ASSERT_TRUE(s.w0_exp_stride / 4 <= 65535u);
+        for (uint32_t e = 0; e < 256; ++e) {
+            const uint32_t id = e * v.scale;
+            ASSERT_TRUE(id < s.n_experts);
+            ASSERT_EQ(s.w0_base + id*s.w0_exp_stride, p[i].w + e*p[i].stride);
+            ASSERT_EQ(s.q_base + id*s.q_exp_stride, p[i].q + e*p[i].stride);
+            if (s.p1_kb) ASSERT_EQ(s.w1_base + id*s.w1_exp_stride,
+                                   p[i].w + e*p[i].stride + p[i].n*s.p0_kb);
+        }
+    }
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 4096, 32, v));
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 256, 0, v));
+    p[1].stride += 4;
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 256, 32, v));
+    p[1].stride -= 4;
+    p[0].q = kAddrMask40 - 1;
+    ASSERT_TRUE(!ExpertGatherView::plan(p, 256, 32, v));
+}
+
+TEST_CASE(moe_prefill_tag_rebasing_preserves_addresses_and_shape) {
+    using namespace cv84x6::detail;
+    auto key = [](uint64_t delta, bool recurrent, bool multi, bool change_weight, bool change_eps) {
+        TransformerLayerConfig c;
+        c.is_gdn = c.quant.is_gdn = recurrent;
+        c.fa_per_stream_kv_read = multi;
+        c.rms_eps = change_eps ? 1e-5f : 1e-6f;
+        auto& w = c.weights;
+        w.attn_norm_w = delta;
+        w.ffn_norm_w = delta + 128;
+        w.q_w = w.k_w = w.v_w = w.o_w = w.qkv_w = w.z_w = w.ssm_out_w = delta + 4096;
+        w.q_q = w.k_q = w.v_q = w.o_q = w.qkv_q = w.z_q = w.ssm_out_q = delta + 8192;
+        w.q_norm_w = w.k_norm_w = w.ssm_norm_w = w.neg_a = w.dt_bias = delta + 512;
+        w.alpha_w = w.alpha_q = w.beta_w = w.beta_q = delta + 1024;
+        if (change_weight) w.ffn_norm_w += 64;
+        c.gdn_conv_layer_offset = delta + 256;
+        c.gdn_rec_layer_offset = delta + 768;
+        c.kv_k_layer_offset = delta + 256;
+        c.kv_v_layer_offset = delta + 768;
+        MoeRouterConfig r;
+        r.tag_weight = 13;
+        r.offset_weight = delta * 2 + 96;
+        uint64_t conv = delta * 2;
+        MoeProgramBases shifts;
+        const auto k = MoeProgramKey::attention(c, r, conv, shifts);
+        MultiFullnetRequest req;
+        for (uint8_t tag = 4; tag < 24; ++tag) {
+            req.inputs.push_back({0x800000000ULL, make_tagged_addr(tag, 0), 0});
+        }
+        shifts.bind(req);
+        const auto base = [&](uint8_t tag) { return req.inputs[tag - 4].user_addr - 0x800000000ULL; };
+        ASSERT_EQ(base(kTagActNeuron), 0u);
+        ASSERT_EQ(base(23), 0u);
+        ASSERT_EQ(base(kTagLayerWeights) + w.attn_norm_w, delta);
+        ASSERT_EQ(base(13) + r.offset_weight, delta * 2 + 96);
+        if (recurrent) {
+            ASSERT_EQ(base(13) + conv, delta * 2);
+            ASSERT_EQ(base(kTagGdnRecState) + c.gdn_rec_layer_offset, delta + 768);
+        } else {
+            ASSERT_EQ(base(kTagKvKWrite) + c.kv_k_layer_offset, delta + 256);
+            ASSERT_EQ(base(kTagKvVRead) + c.kv_v_layer_offset, delta + 768);
+            if (multi) ASSERT_EQ(base(kTagKvVRead), 0u);
+        }
+        return k;
+    };
+    for (bool gdn : {false, true}) {
+        auto initial = key(0, gdn, false, false, false);
+        ASSERT_TRUE(initial == key(0x100010000ULL, gdn, false, false, false));
+        ASSERT_TRUE(!(initial == key(4096, gdn, false, true, false)));
+        ASSERT_TRUE(!(initial == key(4096, gdn, false, false, true)));
+    }
+    ASSERT_TRUE(!(key(0, false, true, false, false) == key(4096, false, true, false, false)));
+    MoeFfnPrefillConfig shared;
+    uint64_t shift = 0;
+    auto k = MoeProgramKey::shared(shared, shift);
+    shared.shexp_up_bits = 4;
+    ASSERT_TRUE(!(k == MoeProgramKey::shared(shared, shift)));
+}
 
 TEST_CASE(moe_route_tokens_softmax_sigmoid_bias_renorm_buckets) {
     // 1. Softmax + renorm (Qwen3 / Qwen3.6 style)
@@ -163,12 +261,13 @@ TEST_CASE(emit_moe_router_and_shared_gate_4core) {
         }
     }
 
-    // 3. Shared Expert Scalar Gate (M=1 & M=32)
-    for (uint32_t M : {1u, 32u}) {
+    // 3. Shared gate with a scalar broadcast and a multi-tile reduction.
+    for (uint32_t M : {1u, 32u, 257u}) {
         MultiCoreCmdBuffer cmd;
         MoeSharedGateConfig cfg;
         cfg.M = M;
-        cfg.hidden_size = 2048;
+        cfg.hidden_size = M > 32 ? 5104 : 2048;
+        cfg.weight_bf16 = M != 32;
         uint32_t peak = emit_moe_shared_gate_4core(cmd, cfg);
         ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
         cmd.finalize();
@@ -250,6 +349,117 @@ TEST_CASE(emit_moe_ffn_decode_4core_sparse_active_only) {
         for (uint32_t c = 0; c < kCoreNum; ++c) {
             ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 50);
             ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 50);
+        }
+    }
+}
+
+TEST_CASE(scatter_tail_does_not_move_weight_dma_into_previous_output) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        // 64 + 48 rows. A compact tail placed the weight DMA at 96 KiB,
+        // which was still live as the first block's output.
+        MoeRouteResult rows;
+        rows.M = nc * 112u;
+        rows.top_k = 2;
+        MoeFfnPrefillConfig cfg;
+        cfg.M = rows.M;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 512;
+        cfg.emit_stage1_gather = false;
+        cfg.vectorize_scatter_64lane = true;
+        cfg.offset_routing_w_t = 64ull << 20;
+        cfg.offset_scatter_t = 65ull << 20;
+        MultiCoreCmdBuffer cmd(nc);
+        ASSERT_TRUE(emit_moe_ffn_prefill_4core(cmd, cfg, rows) <= kLaneSize);
+        for (uint32_t c = 0; c < nc; ++c) {
+            const auto& bytes = cmd.core(c).gdma_bytes();
+            std::vector<uint64_t> weight_dst;
+            for (size_t pos = 0; pos < bytes.size();) {
+                const auto* d = bytes.data() + pos;
+                if (d[0] & 8u) { pos += DmaSysDesc::kSize; continue; }
+                pos += DmaTensorDesc::kSize;
+                uint64_t src, dst;
+                std::memcpy(&src, d + 64, sizeof(src));
+                std::memcpy(&dst, d + 72, sizeof(dst));
+                src &= kAddrMask45;
+                const uint64_t begin = make_tagged_addr(cfg.tag_act, cfg.offset_routing_w_t);
+                if (src >= begin && src < begin + rows.M * rows.top_k * 4u)
+                    weight_dst.push_back(dst & kAddrMask45);
+            }
+            ASSERT_EQ(weight_dst.size(), 4u);
+            ASSERT_EQ(weight_dst[0], weight_dst[2]);
+            ASSERT_EQ(weight_dst[1], weight_dst[3]);
+        }
+    }
+}
+
+TEST_CASE(prefill_indexed_rows_keep_compute_while_removing_token_dmas) {
+    for (const uint32_t m : {32u, 67u}) {
+        MoeRoutingParams rp;
+        rp.n_experts = 16;
+        rp.top_k = 4;
+        std::vector<float> logits(m * rp.n_experts);
+        for (uint32_t i = 0; i < logits.size(); ++i) logits[i] = static_cast<float>((i * 17) % 13);
+        auto route = moe_route_tokens(logits.data(), m, rp, false, nullptr, 64);
+        MoeFfnPrefillConfig cfg;
+        cfg.M = m;
+        cfg.hidden_size = 2048;
+        cfg.ffn_exp_size = 512;
+        cfg.vectorize_scatter_64lane = true;
+        const auto s = plan_moe_scratch_layout(m, 2048, 512, rp.top_k);
+        const auto reused = plan_moe_scratch_layout(m, 2048, 512, rp.top_k, 0, true);
+        ASSERT_EQ(reused.packed_in, reused.packed_out);
+        ASSERT_EQ(s.total_bytes - reused.total_bytes, uint64_t(m) * 2048u * rp.top_k * 2u);
+        ASSERT_TRUE(s.gather_tok >= s.routing_w_t + m * rp.top_k * sizeof(float));
+        ASSERT_TRUE(s.scatter_t >= s.gather_tok + m * rp.top_k * sizeof(uint32_t));
+        ASSERT_TRUE(s.router_scores >= s.scatter_t + m * rp.top_k * sizeof(uint32_t));
+        cfg.offset_packed_in = s.packed_in;
+        cfg.offset_packed_swiglu = s.packed_swiglu;
+        cfg.offset_packed_out = s.packed_out;
+        cfg.offset_routing_w_t = s.routing_w_t;
+        for (uint32_t width : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer ref(width), indexed(width);
+            emit_moe_ffn_prefill_4core(ref, cfg, route);
+            auto via_rows = cfg;
+            via_rows.offset_gather_tok = s.gather_tok;
+            via_rows.offset_scatter_t = s.scatter_t;
+            emit_moe_ffn_prefill_4core(indexed, via_rows, route);
+            via_rows.direct_gather = true;
+            via_rows.offset_norm_x = (1ull << 33) + 512;
+            via_rows.offset_gather_tok += (1ull << 34);
+            MultiCoreCmdBuffer direct(width);
+            std::array<size_t,kCoreNum> bdc{}, gdma{};
+            estimate_moe_ffn_prefill_bytes(via_rows, route, bdc, gdma, width);
+            emit_moe_ffn_prefill_4core(direct, via_rows, route);
+            for (uint32_t c = 0; c < width; ++c) {
+                ASSERT_EQ(indexed.core(c).bdc_cmd_count(), ref.core(c).bdc_cmd_count());
+                ASSERT_TRUE(indexed.core(c).gdma_cmd_count() + m * rp.top_k / width < ref.core(c).gdma_cmd_count());
+                ASSERT_TRUE(direct.core(c).gdma_cmd_count() < indexed.core(c).gdma_cmd_count());
+                ASSERT_TRUE(direct.core(c).bdc_size() <= bdc[c]);
+                const auto& raw = direct.core(c).gdma_bytes();
+                ASSERT_TRUE(raw.size() <= gdma[c]);
+                std::set<uint64_t> indices;
+                for (size_t off = 0; off < raw.size();) {
+                    const auto* d = raw.data() + off;
+                    if (d[0] & 8u) {
+                        off += DmaSysDesc::kSize;
+                        continue;
+                    }
+                    off += DmaTensorDesc::kSize;
+                    auto read = [d](uint32_t byte) {
+                        uint64_t w;
+                        std::memcpy(&w, d + byte, sizeof(w));
+                        return w & kAddrMask45;
+                    };
+                    if ((d[4] & 31u) == DmaGatherDesc{}.cmd_type &&
+                        read(64) == make_tagged_addr(cfg.tag_act, via_rows.offset_norm_x)) {
+                        ASSERT_EQ(extract_tag(read(72)), kTagLocalMem);
+                        indices.insert(read(80));
+                    }
+                }
+                for (const auto& bucket : route.buckets)
+                    ASSERT_TRUE(indices.count(make_tagged_addr(cfg.tag_act,
+                        via_rows.offset_gather_tok + uint64_t(bucket.row_offset) * 4)) == 1);
+            }
         }
     }
 }
@@ -908,6 +1118,12 @@ TEST_CASE(emit_moe_prefill_wave_split_shexp_and_cb_bucketing) {
 }
 
 TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
+    MoeSlicedWeightLayout invalid;
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 65536, 4, 32, 0, invalid));
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 256, 3, 32, 0, invalid));
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 256, 4, 0, 0, invalid));
+    ASSERT_TRUE(!plan_moe_sliced_weight_layout(512, 2048, 256, 6, 32, kSymZpQ4_0, invalid));
+    ASSERT_TRUE(!invalid.enabled());
     // 1. plan_moe_sliced_weight_layout across Qwen3.6 (W4/W5/W6/W8, 4B & 2B scale) & OLMoE
     struct Shape { uint32_t E, N, K, bits; uint16_t zp; };
     const Shape shapes[] = {
@@ -943,27 +1159,30 @@ TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
     for (uint32_t nc : {1u, 2u, 4u}) {
         for (MoeGatingFunc gf : {MoeGatingFunc::Softmax, MoeGatingFunc::Sigmoid, MoeGatingFunc::SoftmaxWeight}) {
             for (bool bias : {false, true}) {
-                MultiCoreCmdBuffer cmd(nc);
-                MoeRouterTopKConfig rcfg;
-                rcfg.hidden_size = 2048;
-                rcfg.n_experts = (gf == MoeGatingFunc::Sigmoid) ? 64u : 256u;
-                rcfg.top_k = 8;
-                rcfg.gating_func = gf;
-                rcfg.normalize_weights = (gf != MoeGatingFunc::SoftmaxWeight);
-                rcfg.has_exp_probs_bias = bias;
-                rcfg.weights_scale = (gf == MoeGatingFunc::Sigmoid) ? 2.5f : 1.0f;
-                rcfg.norm_eps = 1e-20f;
-                uint16_t msg = 0x18;
-                uint32_t peak = emit_moe_router_topk_4core(cmd, rcfg, msg);
-                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
-                cmd.finalize();
-                for (uint32_t c = 0; c < nc; ++c) {
-                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
-                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
-                }
-                for (uint32_t c = nc; c < kCoreNum; ++c) {
-                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
-                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                for (uint32_t width : {1u, 2u, 3u, 4u, 8u}) {
+                    MultiCoreCmdBuffer cmd(nc);
+                    MoeRouterTopKConfig rcfg;
+                    rcfg.M = width;
+                    rcfg.hidden_size = 2048;
+                    rcfg.n_experts = (gf == MoeGatingFunc::Sigmoid) ? 64u : 256u;
+                    rcfg.top_k = 8;
+                    rcfg.gating_func = gf;
+                    rcfg.normalize_weights = (gf != MoeGatingFunc::SoftmaxWeight);
+                    rcfg.has_exp_probs_bias = bias;
+                    rcfg.weights_scale = (gf == MoeGatingFunc::Sigmoid) ? 2.5f : 1.0f;
+                    rcfg.norm_eps = 1e-20f;
+                    uint16_t msg = 0x18;
+                    uint32_t peak = emit_moe_router_topk_4core(cmd, rcfg, msg);
+                    ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                    cmd.finalize();
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                        ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                    }
+                    for (uint32_t c = nc; c < kCoreNum; ++c) {
+                        ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                        ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                    }
                 }
             }
         }
@@ -1053,6 +1272,157 @@ TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
             ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
         }
     }
+}
+
+namespace {
+template<class Exception, class F>
+void expect_failure(F fn) {
+    bool caught = false;
+    try {
+        fn();
+    } catch (const Exception&) {
+        caught = true;
+    }
+    ASSERT_TRUE(caught);
+}
+}
+
+TEST_CASE(prefill_selected_rows_preserve_dense_normalization_and_ties) {
+    constexpr uint32_t M = 65, E = 128;
+    std::vector<float> scores(M*E);
+    for (size_t i = E; i < scores.size(); ++i) scores[i] = float((i / 2 + i / E) % 31) / 64.0f;
+    for (uint32_t j = 0; j < E; ++j) scores[j] = 1.0f / E;
+    for (uint32_t k : {1u, 4u, 8u, 16u}) {
+        MoeRoutingParams rp;
+        rp.n_experts = E;
+        rp.top_k = k;
+        rp.normalize_weights = false;
+        auto raw = moe_route_tokens(scores.data(), M, rp, true);
+        std::vector<uint32_t> rows(M * (2*k+1));
+        for (size_t m = 0; m < M; ++m) {
+            auto* p = rows.data() + m * (2*k+1);
+            std::memcpy(p, raw.expert_ids.data() + m*k, 4*k);
+            std::memcpy(p+k, raw.expert_weights.data() + m*k, 4*k);
+            p[2*k] = 0x3f800000;
+        }
+        for (float eps : {0.0f, 1e-6f}) {
+            rp.normalize_weights = true;
+            rp.norm_eps = eps;
+            rp.weights_scale = 1.25f;
+            auto ref = moe_route_tokens(scores.data(), M, rp, true, nullptr, 17);
+            auto fast = moe_route_selected(rows.data(), M, rp, 17);
+            ASSERT_TRUE(fast.expert_ids == ref.expert_ids);
+            ASSERT_TRUE(fast.expert_weights == ref.expert_weights);
+            ASSERT_TRUE(fast.gather_tok == ref.gather_tok && fast.scatter_pos == ref.scatter_pos);
+            ASSERT_EQ(fast.buckets.size(), ref.buckets.size());
+        }
+        for (uint32_t off : {0u, k, 2*k}) {
+            const uint32_t orig = rows[off];
+            rows[off] = 0x7fc00000;
+            expect_failure<std::domain_error>([&] { moe_route_selected(rows.data(), M, rp, 17); });
+            rows[off] = orig;
+        }
+        if (k > 1) {
+            std::swap(rows[0], rows[1]);
+            expect_failure<std::domain_error>([&] { moe_route_selected(rows.data(), M, rp, 17); });
+        }
+    }
+}
+
+TEST_CASE(worker_pool_joins_failures_and_recovers) {
+    detail::WorkerPool pool;
+    std::atomic<unsigned> done{0};
+    for (uint32_t failing : {0u, 3u}) {
+        done = 0;
+        expect_failure<std::domain_error>([&] {
+            pool.run_4core([&](uint32_t slot) {
+                if (slot == failing) throw std::domain_error("injected");
+                ++done;
+            });
+        });
+        ASSERT_EQ(done.load(), 3u);
+        pool.run_ncore(2, [&](uint32_t) { ++done; });
+        ASSERT_EQ(done.load(), 5u);
+    }
+    expect_failure<std::domain_error>([&] {
+        pool.run_4core([](uint32_t slot) {
+            if (slot == 0) throw std::domain_error("first");
+            throw std::runtime_error("later");
+        });
+    });
+    done = 0;
+    pool.parallel_for(41, 4, [&](size_t b, size_t e) { done += e - b; });
+    ASSERT_EQ(done.load(), 41u);
+    expect_failure<std::invalid_argument>([&] { pool.run_ncore(0, [](uint32_t) {}); });
+}
+
+TEST_CASE(template_cache_counts_bytes_and_pins_active_plans) {
+    detail::BoundedCache<int, int> cache(2, 10);
+    auto put = [&](int key, size_t bytes) {
+        return cache.insert(key, std::make_shared<int>(key), bytes);
+    };
+    auto a = put(1, 4);
+    auto b = put(2, 4);
+    ASSERT_TRUE(put(1, 4) == a);
+    put(3, 1);
+    ASSERT_TRUE(!cache.find(2) && cache.find(1) == a);
+    ASSERT_EQ(*b, 2);
+    put(4, 10);
+    ASSERT_TRUE(!cache.find(1) && !cache.find(3));
+    ASSERT_EQ(*put(5, 11), 5);
+    ASSERT_TRUE(!cache.find(5) && cache.find(4));
+    ASSERT_EQ(*a, 1);
+}
+
+TEST_CASE(moe_invalid_scores_worker_and_partial_sort) {
+    MoeRoutingParams rp;
+    rp.n_experts = 32;
+    rp.normalize_weights = true;
+    std::vector<float> rows(64 * rp.n_experts, 1.0f);
+    std::vector<float> bias(rp.n_experts, 0.0f);
+    for (uint32_t k : {2u, 17u}) {
+        rp.top_k = k;
+        for (size_t idx : {size_t(0), rows.size() - 1}) {
+            for (float bad : {INFINITY, -INFINITY, std::numeric_limits<float>::quiet_NaN()}) {
+                rows[idx] = bad;
+                expect_failure<std::domain_error>([&] { moe_route_tokens(rows.data(), 64, rp, false); });
+                rows[idx] = 1.0f;
+                bias.back() = bad;
+                expect_failure<std::domain_error>([&] { moe_route_tokens(rows.data(), 1, rp, true, bias.data()); });
+                bias.back() = 0.0f;
+            }
+        }
+        const auto ok = moe_route_tokens(rows.data(), 64, rp, false);
+        ASSERT_EQ(ok.expert_ids.back(), k - 1);
+    }
+    expect_failure<std::invalid_argument>([&] { moe_route_tokens(nullptr, 1, rp, false); });
+    rp.clamp_min = rp.norm_eps = 0;
+    std::fill(rows.begin(), rows.end(), 0.0f);
+    expect_failure<std::domain_error>([&] { moe_route_tokens(rows.data(), 1, rp, true); });
+}
+
+TEST_CASE(moe_eu_padded_batched_routing) {
+    const float rows[] = {0.125f, 0.25f, 0.625f, 0.5f, 0.125f, 0.375f};
+    MoeRoutingParams rp;
+    rp.n_experts = 3;
+    rp.top_k = 2;
+    const auto reference = moe_route_tokens(rows, 2, rp, true, nullptr, 16);
+    constexpr size_t stride = kEuBytes / 4;
+    std::vector<uint32_t> ids(4 * stride, UINT32_MAX);
+    std::vector<float> weights(4 * stride, NAN);
+    for (size_t i = 0; i < 4; ++i) {
+        ids[i * stride] = reference.expert_ids[i];
+        weights[i * stride] = reference.expert_weights[i];
+    }
+    auto bucket = [&] { return moe_bucket_topk(ids.data(), weights.data(), 2, 3, 2, 16); };
+    auto got = bucket();
+    ASSERT_TRUE(reference.expert_ids == got.expert_ids && reference.expert_weights == got.expert_weights);
+    ASSERT_TRUE(reference.scatter_pos == got.scatter_pos && reference.gather_tok == got.gather_tok);
+    ids[stride] = 3;
+    expect_failure<std::domain_error>(bucket);
+    ids[stride] = reference.expert_ids[1];
+    weights[3 * stride] = NAN;
+    expect_failure<std::domain_error>(bucket);
 }
 
 int main() {

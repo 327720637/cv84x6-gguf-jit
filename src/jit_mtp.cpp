@@ -184,12 +184,6 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
     if (n_nodes < 12) return false;
 
-    std::unordered_map<const ggml_tensor*, int> node_idx;
-    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
-    for (int i = 0; i < n_nodes; ++i) {
-        node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
-    }
-
     // Fast pre-filter: an MTP graph MUST contain CONCAT(dim=0) feeding a linear (eh_proj).
     // Regular LLM/ViT graphs never have this prologue, so non-MTP cgraphs exit in O(N) ns.
     bool has_concat_dim0 = false;
@@ -307,6 +301,12 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     }
     if (!last_layer_out || last_layer_out->op != GGML_OP_ADD) return false;
 
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
+    }
+
     auto it_last_layer = node_idx.find(last_layer_out);
     if (it_last_layer == node_idx.end()) return false;
 
@@ -315,9 +315,9 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     MatchedLlmGraph body;
     {
         if (!match_transformer_llm_graph(cgraph, body, it_last_layer->second)) return false;
-        if (body.layers.empty() || body.has_moe) return false;
+        if (body.layers.size() != 1 || body.has_hc || body.has_ple) return false;
         for (const auto& l : body.layers) {
-            if (l.is_gdn || l.is_moe) return false;
+            if (l.is_gdn || (l.is_moe && l.moe.top_k > 8u)) return false;
         }
         out.layers = std::move(body.layers);
     }
@@ -368,7 +368,8 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
 
     out.hidden_size = H;
     out.M = M;
-    if (out.n_outputs == 0) out.n_outputs = M;
+    if (!out.has_lm_head) out.n_outputs = M;
+    if (out.inp_out_ids && ggml_nelements(out.inp_out_ids) < out.n_outputs) return false;
 
     // 4a. Check fused GET_ROWS on e_input (tok_embd lookup)
     {
@@ -409,6 +410,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
                 if (n->op == GGML_OP_SET_ROWS && n->src[0] && n->src[1] && n->src[2] &&
                     n->src[1]->type == GGML_TYPE_I64 && n->src[2]->type == GGML_TYPE_F32 &&
                     unwrap_views(n->src[0], true) == out.h_nextn_tensor) {
+                    out.h_nextn_write_idx = i;
                     out.h_nextn_dev = unwrap_views(n->src[2], false);
                     out.h_nextn_dev_idxs = n->src[1];
                     break;
@@ -429,7 +431,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
             }
         }
 
-        if (out.has_lm_head && out.logits_tensor != nullptr) {
+        if (out.has_lm_head && out.n_outputs > 0 && out.logits_tensor != nullptr) {
             // Pass 1: Match TopK-only chains: GET_ROWS(logits_row, TOP_K(logits_row, k))
             //         (used by llama.cpp common_speculative_impl_draft_mtp!)
             for (int i = anchor_idx + 1; i < n_nodes; ++i) {
@@ -546,7 +548,11 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     for (const auto& l : out.layers) {
         hash_combine(h, reinterpret_cast<uintptr_t>(l.attn_norm_w->data));
         hash_combine(h, reinterpret_cast<uintptr_t>(l.wq->data));
-        hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
+        if (l.is_moe) {
+            hash_combine(h, body.structural_hash);
+        } else {
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
+        }
         hash_combine(h, reinterpret_cast<uintptr_t>(l.k_cache->data));
         hash_combine(h, static_cast<uint64_t>(l.rope.mode));
         hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));
@@ -725,103 +731,128 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
 
     emit_transformer_attn_and_resnorm_4core(cmd, lc, msg);
 
-    // 2b. SwiGLU FFN (in-LMEM fused gate+up+SwiGLU when enabled)
-    if (lc.use_fused_swiglu) {
-        Dq2FusedSwiGluConfig fsg;
-        fsg.M = lc.M;
-        fsg.K = lc.hidden_size;
-        fsg.N = lc.ffn_size;
-        fsg.group_size = lc.quant.group_size;
-        fsg.gate_bits = lc.quant.gate_bits;
-        fsg.up_bits = lc.quant.up_bits;
-        fsg.weight_signed = false;
-        fsg.gate_sym_zp_bf16 = lc.quant.gate_sym_zp;
-        fsg.up_sym_zp_bf16 = lc.quant.up_sym_zp;
-        fsg.tag_input = kTagActNeuron;
-        fsg.offset_input = lc.neuron.norm;
-        fsg.tag_output = kTagActNeuron;
-        fsg.offset_output = lc.neuron.swiglu;
-        fsg.tag_weight = kTagLayerWeights;
-        fsg.tag_scale_zp = kTagLayerWeights;
-        fsg.offset_gate_w = lc.weights.gate_w;
-        fsg.offset_gate_q = lc.weights.gate_q;
-        fsg.offset_up_w = lc.weights.up_w;
-        fsg.offset_up_q = lc.weights.up_q;
-        fsg.slot_gate = kSlotGateProj;
-        fsg.slot_up = kSlotUpProj;
-        fsg.emit_barriers = false;
-        emit_dq2_fused_swiglu_4core(cmd, fsg);
-        cmd.emit_all_cores_barrier(next_msg());
+    if (cfg.is_moe) {
+        // This emitter includes the second residual. Only RMSNorm remains.
+        if (cfg.router.M != lc.M || !cfg.experts.fuse_residual_add) {
+            throw std::invalid_argument("invalid routed draft layer");
+        }
+        // Share the prologue, KV writes and attention across catch-up
+        // rows. The FFN still uses the same eight-row router and one
+        // scratch area. Do not shift scratch or expert weights per row.
+        for (uint32_t i = 0; i < lc.M; i += 8) {
+            auto r = cfg.router;
+            auto e = cfg.experts;
+            const uint64_t act = uint64_t(i) * lc.hidden_size * sizeof(uint16_t);
+            const uint64_t sel = uint64_t(i) * r.top_k * kEuBytes;
+            r.M = std::min<uint32_t>(8, lc.M - i);
+            r.offset_input += act;
+            r.offset_router_scores += uint64_t(i) * r.n_experts * sizeof(float);
+            r.offset_top_idx_eu += sel;
+            r.offset_top_w_eu += sel;
+            e.offset_norm_x += act;
+            e.offset_hidden += act;
+            if (e.offset_out != UINT64_MAX) e.offset_out += act;
+            emit_moe_routed_rows(cmd, r, e, msg);
+        }
     } else {
-        Dq2MatMulConfig mg;
-        mg.M = lc.M;
-        mg.K = lc.hidden_size;
-        mg.N = lc.ffn_size;
-        mg.group_size = lc.quant.group_size;
-        mg.weight_bits = lc.quant.gate_bits;
-        mg.sym_zp_bf16 = lc.quant.gate_sym_zp;
-        mg.tag_input = kTagActNeuron;
-        mg.offset_input = lc.neuron.norm;
-        mg.tag_output = kTagActNeuron;
-        mg.offset_output = lc.neuron.gate;
-        mg.tag_weight = kTagLayerWeights;
-        mg.offset_weight = lc.weights.gate_w;
-        mg.tag_scale_zp = kTagLayerWeights;
-        mg.offset_scale_zp = lc.weights.gate_q;
-        mg.allow_k_outer_resident_y = lc.use_k_outer_resident_y;
-        mg.emit_barriers = false;
-        emit_dq2_matmul_4core(cmd, mg);
+        // SwiGLU FFN (in-LMEM fused gate+up+SwiGLU when enabled)
+        if (lc.use_fused_swiglu) {
+            Dq2FusedSwiGluConfig fsg;
+            fsg.M = lc.M;
+            fsg.K = lc.hidden_size;
+            fsg.N = lc.ffn_size;
+            fsg.group_size = lc.quant.group_size;
+            fsg.gate_bits = lc.quant.gate_bits;
+            fsg.up_bits = lc.quant.up_bits;
+            fsg.weight_signed = false;
+            fsg.gate_sym_zp_bf16 = lc.quant.gate_sym_zp;
+            fsg.up_sym_zp_bf16 = lc.quant.up_sym_zp;
+            fsg.tag_input = kTagActNeuron;
+            fsg.offset_input = lc.neuron.norm;
+            fsg.tag_output = kTagActNeuron;
+            fsg.offset_output = lc.neuron.swiglu;
+            fsg.tag_weight = kTagLayerWeights;
+            fsg.tag_scale_zp = kTagLayerWeights;
+            fsg.offset_gate_w = lc.weights.gate_w;
+            fsg.offset_gate_q = lc.weights.gate_q;
+            fsg.offset_up_w = lc.weights.up_w;
+            fsg.offset_up_q = lc.weights.up_q;
+            fsg.slot_gate = kSlotGateProj;
+            fsg.slot_up = kSlotUpProj;
+            fsg.emit_barriers = false;
+            emit_dq2_fused_swiglu_4core(cmd, fsg);
+            cmd.emit_all_cores_barrier(next_msg());
+        } else {
+            Dq2MatMulConfig mg;
+            mg.M = lc.M;
+            mg.K = lc.hidden_size;
+            mg.N = lc.ffn_size;
+            mg.group_size = lc.quant.group_size;
+            mg.weight_bits = lc.quant.gate_bits;
+            mg.sym_zp_bf16 = lc.quant.gate_sym_zp;
+            mg.tag_input = kTagActNeuron;
+            mg.offset_input = lc.neuron.norm;
+            mg.tag_output = kTagActNeuron;
+            mg.offset_output = lc.neuron.gate;
+            mg.tag_weight = kTagLayerWeights;
+            mg.offset_weight = lc.weights.gate_w;
+            mg.tag_scale_zp = kTagLayerWeights;
+            mg.offset_scale_zp = lc.weights.gate_q;
+            mg.allow_k_outer_resident_y = lc.use_k_outer_resident_y;
+            mg.emit_barriers = false;
+            emit_dq2_matmul_4core(cmd, mg);
 
-        Dq2MatMulConfig mu = mg;
-        mu.weight_bits = lc.quant.up_bits;
-        mu.sym_zp_bf16 = lc.quant.up_sym_zp;
-        mu.offset_output = lc.neuron.up;
-        mu.offset_weight = lc.weights.up_w;
-        mu.offset_scale_zp = lc.weights.up_q;
-        emit_dq2_matmul_4core(cmd, mu);
-        cmd.emit_all_cores_barrier(next_msg());
+            Dq2MatMulConfig mu = mg;
+            mu.weight_bits = lc.quant.up_bits;
+            mu.sym_zp_bf16 = lc.quant.up_sym_zp;
+            mu.offset_output = lc.neuron.up;
+            mu.offset_weight = lc.weights.up_w;
+            mu.offset_scale_zp = lc.weights.up_q;
+            emit_dq2_matmul_4core(cmd, mu);
+            cmd.emit_all_cores_barrier(next_msg());
 
-        SwiGluConfig sg;
-        sg.M = lc.M;
-        sg.ffn_size = lc.ffn_size;
-        sg.tag_gate = kTagActNeuron;
-        sg.offset_gate = lc.neuron.gate;
-        sg.tag_up = kTagActNeuron;
-        sg.offset_up = lc.neuron.up;
-        sg.tag_output = kTagActNeuron;
-        sg.offset_output = lc.neuron.swiglu;
-        sg.emit_end_barrier = true;
-        sg.barrier_msg_id = next_msg();
-        emit_swiglu_4core(cmd, sg);
-    }
+            SwiGluConfig sg;
+            sg.M = lc.M;
+            sg.ffn_size = lc.ffn_size;
+            sg.tag_gate = kTagActNeuron;
+            sg.offset_gate = lc.neuron.gate;
+            sg.tag_up = kTagActNeuron;
+            sg.offset_up = lc.neuron.up;
+            sg.tag_output = kTagActNeuron;
+            sg.offset_output = lc.neuron.swiglu;
+            sg.emit_end_barrier = true;
+            sg.barrier_msg_id = next_msg();
+            emit_swiglu_4core(cmd, sg);
+        }
 
-    // 2c. FFN down_proj: swiglu -> proj_tmp
-    {
-        Dq2MatMulConfig md;
-        md.M = lc.M;
-        md.K = lc.ffn_size;
-        md.N = lc.hidden_size;
-        md.group_size = lc.quant.group_size;
-        md.weight_bits = lc.quant.down_bits;
-        md.weight_signed = false;
-        md.sym_zp_bf16 = lc.quant.down_sym_zp;
-        md.tag_input = kTagActNeuron;
-        md.offset_input = lc.neuron.swiglu;
-        md.tag_output = kTagActNeuron;
-        md.offset_output = lc.neuron.proj_tmp;
-        md.tag_weight = kTagLayerWeights;
-        md.offset_weight = lc.weights.down_w;
-        md.tag_scale_zp = kTagLayerWeights;
-        md.offset_scale_zp = lc.weights.down_q;
-        md.allow_k_outer_resident_y = lc.use_k_outer_resident_y;
-        md.emit_barriers = false;
-        emit_dq2_matmul_4core(cmd, md);
-        cmd.emit_all_cores_barrier(next_msg());
+        // FFN down_proj: swiglu -> proj_tmp
+        {
+            Dq2MatMulConfig md;
+            md.M = lc.M;
+            md.K = lc.ffn_size;
+            md.N = lc.hidden_size;
+            md.group_size = lc.quant.group_size;
+            md.weight_bits = lc.quant.down_bits;
+            md.weight_signed = false;
+            md.sym_zp_bf16 = lc.quant.down_sym_zp;
+            md.tag_input = kTagActNeuron;
+            md.offset_input = lc.neuron.swiglu;
+            md.tag_output = kTagActNeuron;
+            md.offset_output = lc.neuron.proj_tmp;
+            md.tag_weight = kTagLayerWeights;
+            md.offset_weight = lc.weights.down_w;
+            md.tag_scale_zp = kTagLayerWeights;
+            md.offset_scale_zp = lc.weights.down_q;
+            md.allow_k_outer_resident_y = lc.use_k_outer_resident_y;
+            md.emit_barriers = false;
+            emit_dq2_matmul_4core(cmd, md);
+            cmd.emit_all_cores_barrier(next_msg());
+        }
     }
 
     // 3. Shared Head Norm (fused with ResidualAdd 2 when skip_end_residual!)
     //    Outputs t_h_nextn [M, H] BF16 into lc.neuron.norm!
-    if (lc.skip_end_residual) {
+    if (lc.skip_end_residual && !cfg.is_moe) {
         ResidualRmsNormConfig rrn;
         rrn.M = lc.M;
         rrn.hidden = lc.hidden_size;
@@ -841,18 +872,20 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
         rrn.barrier_msg_id = next_msg();
         emit_residual_rmsnorm_4core(cmd, rrn);
     } else {
-        ResidualAddConfig ra;
-        ra.M = lc.M;
-        ra.hidden = lc.hidden_size;
-        ra.tag_a = kTagActNeuron;
-        ra.offset_a = lc.neuron.hidden;
-        ra.tag_b = kTagActNeuron;
-        ra.offset_b = lc.neuron.proj_tmp;
-        ra.tag_output = kTagActNeuron;
-        ra.offset_output = lc.neuron.hidden;
-        ra.emit_end_barrier = true;
-        ra.barrier_msg_id = next_msg();
-        emit_residual_add_4core(cmd, ra);
+        if (!cfg.is_moe) {
+            ResidualAddConfig ra;
+            ra.M = lc.M;
+            ra.hidden = lc.hidden_size;
+            ra.tag_a = kTagActNeuron;
+            ra.offset_a = lc.neuron.hidden;
+            ra.tag_b = kTagActNeuron;
+            ra.offset_b = lc.neuron.proj_tmp;
+            ra.tag_output = kTagActNeuron;
+            ra.offset_output = lc.neuron.hidden;
+            ra.emit_end_barrier = true;
+            ra.barrier_msg_id = next_msg();
+            emit_residual_add_4core(cmd, ra);
+        }
 
         RmsNormConfig rn;
         rn.M = lc.M;

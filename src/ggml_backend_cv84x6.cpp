@@ -1,3 +1,17 @@
+#include "attention_plan.hpp"
+#include "bounded_cache.hpp"
+#include "parallel.hpp"
+#include "bf16_neon.hpp"
+#include "embedding_rows.hpp"
+#include "lookup_warmup.hpp"
+#include "qsa_pool.hpp"
+#include "static_program.hpp"
+#include "layer_bindings.hpp"
+#include "half_pair.hpp"
+#include "moe_program.hpp"
+#include "expert_gather.hpp"
+#include "recurrent_move.hpp"
+#include "sampling_prefix.hpp"
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
@@ -32,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <future>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -79,120 +94,8 @@ static bool g_prof_enabled_global = false;
 // Lightweight 4-Worker C++17 Thread Pool (zero extra .so dep, RAII clean exit)
 // ============================================================================
 
-class SimpleThreadPool {
-public:
-    SimpleThreadPool() = default;
-    ~SimpleThreadPool() {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            stop_ = true;
-        }
-        cv_work_.notify_all();
-        for (auto& t : workers_) {
-            if (t.joinable()) t.join();
-        }
-    }
-
-    SimpleThreadPool(const SimpleThreadPool&) = delete;
-    SimpleThreadPool& operator=(const SimpleThreadPool&) = delete;
-
-    void parallel_for(size_t total, size_t min_chunk, const std::function<void(size_t, size_t)>& fn) {
-        if (total == 0) return;
-        const size_t max_threads = std::min<size_t>(4u, std::max<size_t>(1u, std::thread::hardware_concurrency()));
-        if (max_threads <= 1u || total < min_chunk * 2u) {
-            fn(0, total);
-            return;
-        }
-        const size_t n_chunks = std::min<size_t>(max_threads, (total + min_chunk - 1u) / min_chunk);
-        if (n_chunks <= 1u) {
-            fn(0, total);
-            return;
-        }
-
-        std::lock_guard<std::mutex> call_lk(call_mu_);
-        ensure_started(max_threads - 1u);
-
-        const size_t base = total / n_chunks;
-        const size_t rem = total % n_chunks;
-        auto range_of = [&](size_t idx, size_t& b, size_t& e) {
-            b = idx * base + std::min(idx, rem);
-            e = b + base + (idx < rem ? 1u : 0u);
-        };
-
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            cur_fn_ = &fn;
-            cur_total_ = total;
-            cur_n_chunks_ = n_chunks;
-            pending_ = n_chunks - 1u;
-            ++gen_;
-        }
-        cv_work_.notify_all();
-
-        // Calling thread executes chunk 0 while worker threads execute chunks 1..n_chunks-1
-        size_t b0 = 0, e0 = 0;
-        range_of(0, b0, e0);
-        fn(b0, e0);
-
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_done_.wait(lk, [&]() { return pending_ == 0; });
-        cur_fn_ = nullptr;
-    }
-
-private:
-    void ensure_started(size_t n_bg) {
-        if (!workers_.empty()) return;
-        workers_.reserve(n_bg);
-        for (size_t wi = 0; wi < n_bg; ++wi) {
-            workers_.emplace_back([this, wi]() { worker_loop(wi + 1u); });
-        }
-    }
-
-    void worker_loop(size_t chunk_idx) {
-        uint64_t seen_gen = 0;
-        for (;;) {
-            const std::function<void(size_t, size_t)>* fn = nullptr;
-            size_t total = 0;
-            size_t n_chunks = 0;
-            {
-                std::unique_lock<std::mutex> lk(mu_);
-                cv_work_.wait(lk, [&]() { return stop_ || gen_ != seen_gen; });
-                if (stop_) return;
-                seen_gen = gen_;
-                if (chunk_idx >= cur_n_chunks_) continue;
-                fn = cur_fn_;
-                total = cur_total_;
-                n_chunks = cur_n_chunks_;
-            }
-            const size_t base = total / n_chunks;
-            const size_t rem = total % n_chunks;
-            const size_t b = chunk_idx * base + std::min(chunk_idx, rem);
-            const size_t e = b + base + (chunk_idx < rem ? 1u : 0u);
-            (*fn)(b, e);
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                if (--pending_ == 0) {
-                    cv_done_.notify_one();
-                }
-            }
-        }
-    }
-
-    std::mutex call_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_work_;
-    std::condition_variable cv_done_;
-    std::vector<std::thread> workers_;
-    const std::function<void(size_t, size_t)>* cur_fn_ = nullptr;
-    size_t cur_total_ = 0;
-    size_t cur_n_chunks_ = 0;
-    size_t pending_ = 0;
-    uint64_t gen_ = 0;
-    bool stop_ = false;
-};
-
-SimpleThreadPool& g_thread_pool() {
-    static SimpleThreadPool pool;
+detail::WorkerPool& g_thread_pool() {
+    static detail::WorkerPool pool;
     return pool;
 }
 
@@ -208,18 +111,8 @@ inline int16_t bf16_order_key(uint16_t b) {
 void f32_to_bf16_range(const float* src, uint16_t* dst, size_t n) {
     size_t i = 0;
 #if defined(__aarch64__)
-    const uint32x4_t bias_base = vdupq_n_u32(0x7FFFu);
-    const uint32x4_t one = vdupq_n_u32(1u);
-    const uint32x4_t abs_mask = vdupq_n_u32(0x7FFFFFFFu);
-    const uint32x4_t inf_bits = vdupq_n_u32(0x7F800000u);
     for (; i + 4 <= n; i += 4) {
-        uint32x4_t u = vld1q_u32(reinterpret_cast<const uint32_t*>(src + i));
-        uint32x4_t is_nan = vcgtq_u32(vandq_u32(u, abs_mask), inf_bits);
-        uint32x4_t lsb = vandq_u32(vshrq_n_u32(u, 16), one);
-        uint32x4_t rounded = vshrq_n_u32(vaddq_u32(u, vaddq_u32(bias_base, lsb)), 16);
-        uint32x4_t nan_val = vorrq_u32(vshrq_n_u32(u, 16), vdupq_n_u32(0x0040u));
-        uint32x4_t res32 = vbslq_u32(is_nan, nan_val, rounded);
-        vst1_u16(dst + i, vmovn_u32(res32));
+        vst1_u16(dst + i, detail::round_bf16(vld1q_f32(src + i)));
     }
 #endif
     for (; i < n; ++i) {
@@ -339,10 +232,11 @@ struct SampleCand {
     float logit = 0.0f;
 };
 
-void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
+template<bool RejectNaN = false>
+bool bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
                     std::vector<SampleCand>& out) {
     out.clear();
-    if (vocab_size == 0 || k == 0) return;
+    if (vocab_size == 0 || k == 0) return false;
     k = std::min(k, vocab_size);
 
     struct HeapItem {
@@ -374,6 +268,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
 
     size_t i = 0;
     for (; i < k; ++i) {
+        if (RejectNaN && (logits_bf16[i] & 0x7fffu) > 0x7f80u) return false;
         push_cand(bf16_order_key(logits_bf16[i]), static_cast<int32_t>(i));
     }
 
@@ -392,6 +287,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
         v = vbslq_u16(is_nz, zero_u, v);
         uint16x8_t mag = vandq_u16(v, mask_mag);
         uint16x8_t is_nan = vcgtq_u16(mag, inf_mag);
+        if (RejectNaN && vmaxvq_u16(is_nan)) return false;
         uint16x8_t is_neg = vcltq_s16(vreinterpretq_s16_u16(v), zero_s);
         uint16x8_t ku = veorq_u16(v, vandq_u16(is_neg, mask_mag));
         int16x8_t ks = vreinterpretq_s16_u16(vbslq_u16(is_nan, neg_zero, ku));
@@ -410,6 +306,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
     }
 #endif
     for (; i < vocab_size; ++i) {
+        if (RejectNaN && (logits_bf16[i] & 0x7fffu) > 0x7f80u) return false;
         int16_t key = bf16_order_key(logits_bf16[i]);
         if (key > heap.front().key) {
             push_cand(key, static_cast<int32_t>(i));
@@ -421,6 +318,7 @@ void bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
     for (size_t j = 0; j < heap.size(); ++j) {
         out[j] = {heap[j].id, bf16_to_f32(logits_bf16[heap[j].id])};
     }
+    return true;
 }
 
 // Fast NEON BF16 threshold filter (extracts all elements strictly greater than cutoff_f32)
@@ -529,8 +427,15 @@ void calc_repacked_layout(const ggml_tensor* t,
             out_bits = 4u;
             out_w_bytes = N * (K / 2u);
             break;
-        case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_NL:
+            // The split-plane packer falls back to W8 for partial 256-element tiles.
+            if (K % 256u != 0) {
+                out_bits = 8u;
+                out_w_bytes = N * K;
+                break;
+            }
+            [[fallthrough]];
+        case GGML_TYPE_Q5_K:
         case GGML_TYPE_IQ4_XS:
             out_bits = 5u;
             out_w_bytes = N * (K / 2u) + N * (K / 8u);
@@ -558,7 +463,7 @@ void calc_repacked_layout(const ggml_tensor* t,
         if (plan_moe_sliced_weight_layout(static_cast<uint32_t>(N), static_cast<uint32_t>(K),
                                           static_cast<uint32_t>(E), out_bits, out_group_size,
                                           sym_zp, sl)) {
-            out_total_bytes = static_cast<size_t>(sl.total_bytes);
+            out_total_bytes = std::max(out_total_bytes, static_cast<size_t>(sl.total_bytes));
         }
     }
 }
@@ -663,6 +568,7 @@ struct RepackedTensorInfo {
     uint32_t weight_bits = 4;
     uint32_t group_size = 32;
     uint16_t sym_zp_bf16 = 0;   // 0 = 4B scale_zp; 0x4100/0x4300 = 2B symmetric scale_bf16
+    bool exact_g128 = false;
     ggml_type orig_type = GGML_TYPE_Q4_K;
     MoeSlicedWeightLayout moe_sliced; // Populated when E > 1 uses Expert-Major N-Sliced GDMA_gather layout
     // Only kept on host mock mode (non-bmlib) for exact CPU simulation tests
@@ -754,6 +660,17 @@ struct GdnRecTensorLayout {
     uint32_t n_rows = 0;
 };
 
+#ifdef CV84X6_ENABLE_BMLIB
+struct HalfProjection {
+    uint64_t source, dest;
+    uint32_t rows, width;
+    bool operator==(const HalfProjection& b) const {
+        return source == b.source && dest == b.dest && rows == b.rows && width == b.width;
+    }
+    uint64_t end(bool pair = true) const { return dest + uint64_t(rows) * width * (pair ? 4u : 2u); }
+};
+#endif
+
 struct Cv84x6BufferContext {
     Cv84x6DeviceContext* dev_ctx = nullptr;
     size_t size = 0;
@@ -762,6 +679,14 @@ struct Cv84x6BufferContext {
 
 #ifdef CV84X6_ENABLE_BMLIB
     IonBuffer ion;
+    // GGML registers the tensor set before uploading weights. A fused layer
+    // currently has one group_size, so commit the scale change as a unit.
+    struct ScaleGroup {
+        std::vector<uint64_t> offsets;
+        size_t eligible = 0;
+    };
+    std::unordered_map<std::string, ScaleGroup> scale_groups;
+    bool needs_expert_stride = false;
 #else
     std::vector<uint8_t> host_mem;
     size_t host_align_pad = 0;
@@ -771,11 +696,28 @@ struct Cv84x6BufferContext {
     // Keyed by byte offset inside this buffer
     std::unordered_map<uint64_t, RepackedTensorInfo> repacked_map;
     // Partial staging for chunked set_tensor on repacked weights (if ever used)
-    std::unordered_map<uint64_t, std::vector<uint8_t>> partial_staging;
+    struct Staging {
+        std::vector<uint8_t> bytes;
+        std::vector<std::pair<size_t, size_t>> ranges;
+    };
+    std::unordered_map<uint64_t, Staging> partial_staging;
     // Host shadow for small compute inputs/outputs (zero D2S/S2D bounce!)
     std::unordered_map<uint64_t, HostShadowEntry> host_shadows;
     // Registered KV cache head-major layouts for transparent llama-server prompt-cache state save/restore
     std::unordered_map<uint64_t, KvTensorLayout> kv_layouts;
+    // Positions belong to the physical cache, not to a particular graph,
+    // slot or backend instance. State imported via GGML has no such map.
+    detail::KvPositions kv_positions;
+    bool remember_positions(uint32_t capacity, const std::vector<int64_t>& writes,
+                            const std::vector<int32_t>& positions) {
+        std::lock_guard<std::mutex> lk(mu);
+        return kv_positions.update(capacity, writes, positions);
+    }
+    void order_rows(detail::DecodeRows& view, std::vector<uint32_t>* columns = nullptr) {
+        if (!view.rows) return;
+        std::lock_guard<std::mutex> lk(mu);
+        view.chronological(kv_positions.at, columns);
+    }
     // Registered GDN conv_states_all (r_l) layouts for transparent 4-row shadow state save/restore
     std::unordered_map<uint64_t, GdnConvTensorLayout> gdn_conv_layouts;
     // Registered PLE conv_states_all (p_l) layouts for shadow zeroing on memory clear/reset
@@ -793,12 +735,67 @@ struct Cv84x6BufferContext {
     std::unordered_map<uint64_t, std::vector<float>> vit_pos_embd_host;
     // Cached BF16-converted weights (e.g. F16 MTP eh_proj/lm_head) on ION
     std::unordered_map<uint64_t, IonBuffer> bf16_converted_weights;
-    // Cached packed BF16 conversion for F16 ViT linear weights (keyed by ViT structural_hash)
-    struct PackedVitF16Weights {
-        IonBuffer ion;
-        std::unordered_map<const ggml_tensor*, uint64_t> offsets;
-    };
-    std::unordered_map<uint64_t, PackedVitF16Weights> vit_f16_bf16_weights;
+    // Weight layout is independent of the input grid and of graph tensor
+    // descriptors. The shared handle keeps an in-flight launch valid if the
+    // next graph replaces the one-entry per-buffer cache.
+    std::vector<HalfProjection> half_layout;
+    std::shared_ptr<IonBuffer> half_terms;
+    bool half_paired = false;
+    std::shared_ptr<IonBuffer> pack_half(BareRuntime& rt, const std::vector<HalfProjection>& parts,
+                                         bool pair, bool mmap) {
+        std::lock_guard<std::mutex> lk(mu);
+        if (half_terms && half_paired == pair && half_layout == parts) return half_terms;
+        for (const auto& p : parts) {
+            if (!p.width || !p.rows || p.source > size || p.source % 2 ||
+                uint64_t(p.rows) * p.width > (size - p.source) / 2 ||
+                uint64_t(p.rows) * p.width > (SIZE_MAX - p.dest) / (pair ? 4 : 2))
+                throw std::out_of_range("invalid FP16 source range");
+        }
+        half_terms.reset();
+        auto packed = std::make_shared<IonBuffer>(rt.alloc_ion(parts.back().end(pair)));
+        const auto* src = mmap ? static_cast<const uint16_t*>(ion.map()) : nullptr;
+        auto* dst = mmap ? static_cast<uint16_t*>(packed->map()) : nullptr;
+        auto convert = [pair](const HalfProjection& p, const uint16_t* x, uint16_t* y, uint32_t rows) {
+            if (pair) {
+                for (uint32_t row = 0; row < rows; ++row) {
+                    const size_t off = size_t(row) * p.width;
+                    detail::split_half_row(x + off, y + off * 2, p.width);
+                }
+            } else {
+                detail::round_half_weights(x, y, size_t(rows) * p.width);
+            }
+        };
+        if (src && dst) {
+            g_thread_pool().parallel_for(parts.size(), 1, [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    const auto& p = parts[i];
+                    ion.invalidate(p.source, uint64_t(p.rows) * p.width * 2);
+                    convert(p, src + p.source / 2, dst + p.dest / 2, p.rows);
+                    packed->flush(p.dest, p.end(pair) - p.dest);
+                }
+            });
+        } else {
+            // Bounded staging when the runtime cannot map either allocation.
+            std::vector<uint16_t> input, output;
+            const size_t terms = pair ? 2 : 1;
+            for (const auto& p : parts) {
+                for (uint32_t start = 0; start < p.rows;) {
+                    const uint32_t rows = std::min(p.rows - start, std::max(1u, 65536u / p.width));
+                    const uint64_t off = uint64_t(start) * p.width * 2;
+                    input.resize(size_t(rows) * p.width);
+                    output.resize(input.size() * terms);
+                    ion.download(input.data(), input.size() * 2, p.source + off);
+                    convert(p, input.data(), output.data(), rows);
+                    packed->upload(output.data(), output.size() * 2, p.dest + off * terms);
+                    start += rows;
+                }
+            }
+        }
+        half_layout = parts;
+        half_paired = pair;
+        half_terms = packed;
+        return packed;
+    }
     // Cached host I32 d2t draft-to-target vocab mapping
     std::unordered_map<uint64_t, std::vector<int32_t>> d2t_host_cache;
     // Shadow 4-row [4, conv_dim] F32 conv state buffer (llama.cpp allocates 3 rows)
@@ -819,7 +816,7 @@ struct Cv84x6BufferContext {
         vit_patch_weights.clear();
         vit_pos_embd_host.clear();
         bf16_converted_weights.clear();
-        vit_f16_bf16_weights.clear();
+        half_terms.reset();
         d2t_host_cache.clear();
         moe_aux_packs.clear();
         ple_conv_shadow.release();
@@ -978,9 +975,34 @@ void* cv84x6_buffer_get_base(ggml_backend_buffer_t buffer) {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->base_addr));
 }
 
+#ifdef CV84X6_ENABLE_BMLIB
+// Use GGUF block boundaries, independent of architecture. Unnamed / custom
+// tensors retain g32. A tied output weight is also a standalone projection.
+std::string scale_group_key(const ggml_tensor* t) {
+    const std::string name(t->name);
+    if (name == "output.weight" || name == "token_embd.weight") return name;
+    if (name.compare(0, 4, "blk.") != 0) return {};
+    const auto end = name.find('.', 4);
+    return end == std::string::npos ? std::string{} : name.substr(0, end);
+}
+#endif
+
 enum ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor) {
+#ifdef CV84X6_ENABLE_BMLIB
+    if (!tensor->view_src && is_repackable_weight(tensor)) {
+        auto* ctx = static_cast<Cv84x6BufferContext*>(buffer->context);
+        std::lock_guard<std::mutex> lock(ctx->mu);
+        // HC decode patches the expert base address, requiring contiguous
+        // per-expert layout. Do not mix sliced and strided addressing.
+        if (std::strstr(tensor->name, ".hc_attn_") ||
+            std::strstr(tensor->name, ".ffn_gate_up_exps.")) ctx->needs_expert_stride = true;
+        const auto key = scale_group_key(tensor);
+        if (!key.empty()) ctx->scale_groups[key].offsets.push_back(ctx->offset_of(tensor));
+    }
+#else
     (void)buffer;
     (void)tensor;
+#endif
     return GGML_STATUS_SUCCESS;
 }
 
@@ -989,6 +1011,12 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     auto* ctx = static_cast<Cv84x6BufferContext*>(buffer->context);
     uint64_t off = ctx->offset_of(tensor) + offset;
     if (size == 0) return;
+#ifdef CV84X6_ENABLE_BMLIB
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->half_terms.reset();
+    }
+#endif
     std::vector<uint8_t> zeros(std::min<size_t>(size, 4ULL * 1024ULL * 1024ULL), value);
     size_t rem = size;
     uint64_t cur = off;
@@ -1001,6 +1029,7 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->host_shadows.erase(ctx->offset_of(tensor));
+        ctx->kv_positions.clear();
 #ifdef CV84X6_ENABLE_BMLIB
         if (ctx->gdn_conv4_shadow.valid() && value == 0) {
             bool cleared_slice = false;
@@ -1050,6 +1079,113 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     ctx->clear_epoch.fetch_add(1);
 }
 
+#ifdef CV84X6_ENABLE_BMLIB
+// Called under the buffer lock while loading. Keep the g32 allocation and
+// plane starts. Only the scale row and expert pitch shrink, never the weights.
+// Before promotion each offset must have been seen once and passed the raw
+// FP16 check. No multi-K reduction changes are allowed for large projections.
+void finish_scale_group(Cv84x6BufferContext& ctx, const ggml_tensor* tensor) {
+    const auto it = ctx.scale_groups.find(scale_group_key(tensor));
+    if (it == ctx.scale_groups.end()) return;
+    auto& group = it->second;
+    if (++group.eligible != group.offsets.size()) return;
+    for (const auto off : group.offsets) {
+        const auto mi = ctx.repacked_map.find(off);
+        if (mi == ctx.repacked_map.end() || !mi->second.exact_g128 ||
+            mi->second.group_size != 32u) return;
+    }
+    auto* data = static_cast<uint8_t*>(ctx.ion.map());
+    for (const auto off : group.offsets) {
+        auto& m = ctx.repacked_map.at(off);
+        auto& sl = m.moe_sliced;
+        const size_t count = sl.enabled() ? sl.n_slices : m.E;
+        const size_t stride = sl.enabled() ? sl.q_slice_stride : m.expert_stride;
+        const size_t base = sl.enabled() ? sl.q_base : m.q_offset;
+        const size_t ng = static_cast<size_t>(m.N) * m.E * (m.K / 32u) / count;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t q = base + i * stride;
+            compact_g128_scales(reinterpret_cast<uint16_t*>(data + q), ng);
+            ctx.ion.flush(q, ng / 4u * sizeof(uint16_t));
+        }
+        if (sl.enabled()) {
+            sl.ng /= 4;
+            sl.q_exp_stride /= 4;
+        }
+        m.group_size = 128;
+    }
+    if (env_flag("CV84X6_GGML_DEBUG")) {
+        std::fprintf(stderr, "[cv84x6-ggml] lossless g128 %s (%zu tensors)\n",
+                     it->first.c_str(), group.offsets.size());
+    }
+    ctx.scale_groups.erase(it);
+}
+
+// Write disjoint row ranges straight into the final planes. A single flush publishes
+// the tensor after the workers have joined. Keep the allocation layout independent
+// of mmap availability so an unmappable heap can still use staged uploads.
+bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type,
+                        const RepackOptions& options, RepackedTensorInfo& meta,
+                        size_t total, bool sliced) {
+    const uint32_t K = meta.K, N = meta.N, E = meta.E;
+    const size_t base = meta.w_offset;
+    if (base > ion.size() || total > ion.size() - base) {
+        throw std::out_of_range("repacked tensor exceeds weight buffer");
+    }
+    auto* dst = static_cast<uint8_t*>(ion.map());
+    if (!dst) return false;
+
+    size_t bs = 0, ts = 0;
+    ggml_type_block_info(type, bs, ts);
+    const size_t row_bytes = (K / bs) * ts;
+    auto& sl = meta.moe_sliced;
+    if (sliced) {
+        sl.w0_base += base;
+        if (sl.p1_kb) sl.w1_base += base;
+        sl.q_base += base;
+    }
+
+    // Bound temporary decoded weights even for vocabulary-sized projections.
+    const uint32_t rows = std::max(1u, (512u * 1024u) / K);
+    const uint32_t slice_rows = sliced ? sl.slice_n : N;
+    const uint32_t tiles = div_up(slice_rows, rows);
+    const size_t jobs = static_cast<size_t>(E) * (N / slice_rows) * tiles;
+    g_thread_pool().parallel_for(jobs, 1u, [&](size_t begin, size_t end) {
+        GgufTensorInfo info;
+        info.ndim = 2;
+        info.type = type;
+        for (size_t job = begin; job < end; ++job) {
+            const size_t e = job / tiles % E, slice = job / tiles / E;
+            const uint32_t r = (job % tiles) * rows;
+            const uint32_t nr = std::min(rows, slice_rows - r);
+            info.shape = {nr, K};
+            info.gguf_dims = {K, nr};
+            info.nbytes = nr * row_bytes;
+            info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+            const auto part = repack_tensor_to_dq2(info, options);
+            if (part.weight_bits != meta.weight_bits || part.sym_zp_bf16 != meta.sym_zp_bf16) {
+                throw std::logic_error("repacked weight layout mismatch");
+            }
+            const size_t p0 = part.plane0_k_bytes(), p1 = part.plane1_k_bytes();
+            const size_t qb = part.num_groups() * part.scale_elem_bytes();
+            const size_t off = e * meta.expert_stride;
+            const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
+                                     : base + off;
+            const size_t w1 = sliced ? sl.w1_base + slice * sl.w1_slice_stride + e * sl.w1_exp_stride
+                                     : w0 + N * p0;
+            const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
+                                    : meta.q_offset + off;
+            std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
+            if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
+            const void* scales = part.has_sym_scale_2b() ? static_cast<const void*>(part.scale_bf16.data())
+                                                        : static_cast<const void*>(part.scale_zp.data());
+            std::memcpy(dst + q + r * qb, scales, nr * qb);
+        }
+    });
+    ion.flush(base, total);
+    return true;
+}
+#endif
+
 void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, const uint8_t* raw_data) {
     GgmlType gt{};
     map_ggml_quant_type(tensor->type, gt);
@@ -1082,6 +1218,22 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
     meta.sym_zp_bf16 = sym_zp;
     meta.orig_type = tensor->type;
 
+#ifdef CV84X6_ENABLE_BMLIB
+    if (ggml_is_contiguous(tensor) && !env_flag("CV84X6_NO_DIRECT_PACK") &&
+        !env_flag("CV84X6_NO_MMAP_ION")) {
+        const bool sliced = E > 1u && !ctx->needs_expert_stride && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced);
+        if (pack_mapped_weight(ctx->ion, raw_data, gt, ropts, meta, exp_tot, sliced)) {
+            const bool fold = sym_zp && K <= 4096u && !env_flag("CV84X6_NO_G128") &&
+                has_exact_g128_scales(gt, raw_data, ggml_nbytes(tensor), K);
+            meta.exact_g128 = fold;
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->repacked_map[base_off] = std::move(meta);
+            if (fold) finish_scale_group(*ctx, tensor);
+            return;
+        }
+    }
+#endif
     if (E == 1u) {
         GgufTensorInfo info;
         info.name = tensor->name;
@@ -1112,6 +1264,9 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
         const uint32_t chunk_e = std::min<uint32_t>(E, 16u);
         MoeSlicedWeightLayout sl;
         const bool use_sliced =
+#ifdef CV84X6_ENABLE_BMLIB
+            !ctx->needs_expert_stride &&
+#endif
             !env_flag("CV84X6_MOE_HOST_ROUTE") &&
             plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl);
 #ifndef CV84X6_ENABLE_BMLIB
@@ -1127,10 +1282,10 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                 const uint32_t cur_e = std::min(chunk_e, E - e0);
                 std::atomic<uint32_t> next_idx{0};
                 const uint32_t workers = std::min<uint32_t>(static_cast<uint32_t>(n_threads), cur_e);
-                std::vector<std::thread> pool;
+                std::vector<std::future<void>> pool;
                 pool.reserve(workers);
                 for (uint32_t t = 0; t < workers; ++t) {
-                    pool.emplace_back([&]() {
+                    pool.emplace_back(std::async(std::launch::async, [&]() {
                         while (true) {
                             uint32_t le = next_idx.fetch_add(1u);
                             if (le >= cur_e) break;
@@ -1169,9 +1324,9 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                             meta.host_packed_exps[e] = std::move(packed);
 #endif
                         }
-                    });
+                    }));
                 }
-                for (auto& th : pool) th.join();
+                for (auto& job : pool) job.get();
                 for (uint32_t s = 0; s < sl.n_slices; ++s) {
                     ctx->write_raw(base_off + sl.w0_base + static_cast<uint64_t>(s) * sl.w0_slice_stride +
                                        static_cast<uint64_t>(e0) * sl.w0_exp_stride,
@@ -1199,10 +1354,10 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                 const uint32_t cur_e = std::min(chunk_e, E - e0);
                 std::atomic<uint32_t> next_idx{0};
                 const uint32_t workers = std::min<uint32_t>(static_cast<uint32_t>(n_threads), cur_e);
-                std::vector<std::thread> pool;
+                std::vector<std::future<void>> pool;
                 pool.reserve(workers);
                 for (uint32_t t = 0; t < workers; ++t) {
-                    pool.emplace_back([&]() {
+                    pool.emplace_back(std::async(std::launch::async, [&]() {
                         while (true) {
                             uint32_t le = next_idx.fetch_add(1u);
                             if (le >= cur_e) break;
@@ -1229,9 +1384,9 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
                             meta.host_packed_exps[e] = std::move(packed);
 #endif
                         }
-                    });
+                    }));
                 }
-                for (auto& th : pool) th.join();
+                for (auto& job : pool) job.get();
                 ctx->write_raw(base_off + static_cast<uint64_t>(e0) * exp_stride,
                                chunk_buf.data(), static_cast<size_t>(cur_e) * exp_stride);
             }
@@ -1251,10 +1406,23 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
 
     const uint64_t base_off = ctx->offset_of(tensor);
 
+#ifdef CV84X6_ENABLE_BMLIB
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && tensor->type == GGML_TYPE_F16) {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->half_terms.reset();
+    }
+#endif
     // Zero-requantization parallel repack for 2D & 3D quantized weights!
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && is_repackable_weight(tensor)) {
         const size_t full_bytes = ggml_nbytes(tensor);
+        if (offset > full_bytes || size > full_bytes - offset) {
+            throw std::out_of_range("weight upload exceeds source tensor");
+        }
         if (offset == 0 && size == full_bytes) {
+            {
+                std::lock_guard<std::mutex> lk(ctx->mu);
+                ctx->partial_staging.erase(base_off);
+            }
             repack_and_upload_tensor(ctx, tensor, static_cast<const uint8_t*>(data));
             return;
         }
@@ -1263,11 +1431,23 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
         {
             std::lock_guard<std::mutex> lk(ctx->mu);
             auto& stg = ctx->partial_staging[base_off];
-            if (stg.size() < full_bytes) stg.resize(full_bytes, 0);
-            std::memcpy(stg.data() + offset, data, size);
-            if (offset + size >= full_bytes) {
-                completed = std::move(stg);
+            stg.bytes.resize(full_bytes);
+            std::memcpy(stg.bytes.data() + offset, data, size);
+            // The tail can arrive first. Coalesce overlapping / repeated writes
+            // before committing a complete tensor to the scale eligibility check.
+            size_t lo = offset, hi = offset + size;
+            auto it = stg.ranges.begin();
+            while (it != stg.ranges.end() && it->second < lo) ++it;
+            while (it != stg.ranges.end() && it->first <= hi) {
+                lo = std::min(lo, it->first);
+                hi = std::max(hi, it->second);
+                it = stg.ranges.erase(it);
+            }
+            if (lo == 0 && hi == full_bytes) {
+                completed = std::move(stg.bytes);
                 ctx->partial_staging.erase(base_off);
+            } else {
+                stg.ranges.emplace(it, lo, hi);
             }
         }
         if (!completed.empty()) {
@@ -1286,6 +1466,7 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
             for (const auto& kv : ctx->kv_layouts) {
                 if (abs_off >= kv.second.base_off && abs_off + size <= kv.second.end_off) {
                     kvl = kv.second;
+                    ctx->kv_positions.clear();
                     found_kv = true;
                     break;
                 }
@@ -1634,6 +1815,10 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     const uint64_t doff = dctx->offset_of(dst);
 #ifdef CV84X6_ENABLE_BMLIB
     if (!sctx->ion.valid() || !dctx->ion.valid()) return false;
+    if (dst->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        std::lock_guard<std::mutex> lk(dctx->mu);
+        dctx->half_terms.reset();
+    }
     dctx->ion.copy_from(sctx->ion, static_cast<size_t>(doff), static_cast<size_t>(soff), nbytes);
     if (sctx->gdn_conv4_shadow.valid() && dctx->gdn_conv4_shadow.valid()) {
         GdnConvTensorLayout sgcl{}, dgcl{};
@@ -1687,6 +1872,7 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     {
         std::lock_guard<std::mutex> lk(dctx->mu);
         dctx->host_shadows.erase(doff);
+        dctx->kv_positions.clear();
     }
     return true;
 }
@@ -1711,6 +1897,8 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->host_shadows.clear();
         ctx->pending_logits.clear();
+        ctx->half_terms.reset();
+        ctx->kv_positions.clear();
         if (ctx->gdn_conv4_shadow.valid()) {
             ctx->gdn_conv4_shadow.zero();
         }
@@ -1849,6 +2037,8 @@ struct FusionStats {
     uint64_t backend_argmax_hits = 0;
     uint64_t backend_stoch_hits = 0;
     uint64_t fused_get_rows_hits = 0;
+    uint64_t bias_topk_rows = 0;
+    uint64_t bias_mapped_rows = 0;
 };
 
 struct ProfileAccum {
@@ -1943,8 +2133,133 @@ struct CachedCgraphMtpEntry {
 };
 
 #ifdef CV84X6_ENABLE_BMLIB
+// Reuse immutable, unbound recurrent layer templates across attention buckets.
+// Per-layer tensor addresses and replay state never enter this cache.
+using detail::LayerPart;
+
+struct DenseLayerTemplate {
+    LayerPart part = LayerPart::Whole;
+    TransformerLayerConfig cfg;
+    MultiCoreCmdBuffer code;
+    detail::LayerBindings::Usage used{};
+
+    // Widths, tag selection, scratch layout and replay are common to one
+    // build. Recurrent templates retained across builds also check the owner.
+    bool matches(const TransformerLayerConfig& b, LayerPart requested) const {
+        if (part != requested) return false;
+        const auto& a = cfg;
+        if (a.n_heads != b.n_heads || a.n_kv_heads != b.n_kv_heads || a.head_dim != b.head_dim ||
+            a.hidden_size != b.hidden_size || a.rotary_dim != b.rotary_dim) return false;
+        // Share only the arithmetic actually emitted by this part. In
+        // particular a change in projection precision does not change the
+        // FFN, and two different FFNs can use the same attention program.
+        if (part == LayerPart::Ffn) {
+            const auto& x = a.quant;
+            const auto& y = b.quant;
+            return a.ffn_size == b.ffn_size && a.skip_end_residual == b.skip_end_residual &&
+                   a.use_fused_swiglu == b.use_fused_swiglu && a.use_k_outer_resident_y == b.use_k_outer_resident_y &&
+                   x.group_size == y.group_size && x.half_pair_slots == y.half_pair_slots &&
+                   x.gate_bits == y.gate_bits && x.gate_sym_zp == y.gate_sym_zp &&
+                   x.up_bits == y.up_bits && x.up_sym_zp == y.up_sym_zp &&
+                   x.down_bits == y.down_bits && x.down_sym_zp == y.down_sym_zp;
+        }
+        if (part == LayerPart::OutputNorm)
+            return a.quant.o_bits == b.quant.o_bits && a.quant.o_sym_zp == b.quant.o_sym_zp &&
+                   a.quant.group_size == b.quant.group_size && a.quant.half_pair_slots == b.quant.half_pair_slots &&
+                   a.has_o_bias == b.has_o_bias && a.rms_eps == b.rms_eps &&
+                   a.use_fused_res_norm == b.use_fused_res_norm && a.use_k_outer_resident_y == b.use_k_outer_resident_y;
+        // All calls for an attention stage belong to this build (same KV
+        // layout, flags, stream and mask). No projection weights are read.
+        if (part == LayerPart::Attention)
+            return a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
+                   a.attn_output_gate == b.attn_output_gate && a.rope_interleaved == b.rope_interleaved &&
+                   a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps;
+        auto quant = [&](LayerQuantSpec q) {
+            if (part == LayerPart::Qkv || part == LayerPart::Recurrent) {
+                q.gate_bits = q.up_bits = q.down_bits = q.o_bits = 0;
+                q.gate_sym_zp = q.up_sym_zp = q.down_sym_zp = q.o_sym_zp = 0;
+            }
+            return q;
+        };
+        return a.is_gdn == b.is_gdn && quant(a.quant) == quant(b.quant) && a.ffn_size == b.ffn_size &&
+               a.has_q_bias == b.has_q_bias && a.has_k_bias == b.has_k_bias &&
+               a.has_v_bias == b.has_v_bias && a.has_o_bias == b.has_o_bias &&
+               a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
+               a.attn_output_gate == b.attn_output_gate && a.rope_interleaved == b.rope_interleaved &&
+               a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps &&
+               a.gdn_num_k_heads == b.gdn_num_k_heads && a.gdn_num_v_heads == b.gdn_num_v_heads &&
+               a.gdn_head_dim == b.gdn_head_dim && a.gdn_conv_kernel == b.gdn_conv_kernel &&
+               a.gdn_rec_state_bf16 == b.gdn_rec_state_bf16 &&
+               a.gdn_serial_short == b.gdn_serial_short &&
+               a.use_multi_proj == b.use_multi_proj && a.use_fused_swiglu == b.use_fused_swiglu &&
+               a.use_fused_res_norm == b.use_fused_res_norm && a.use_k_outer_resident_y == b.use_k_outer_resident_y &&
+               a.skip_start_barrier == b.skip_start_barrier &&
+               a.fuse_input_res_norm == b.fuse_input_res_norm && a.skip_end_residual == b.skip_end_residual;
+    }
+};
+
+// A recurrent run is independent of the attention window. Keep its exact
+// template identity (including quantization) and relative tensor bindings.
+// Execution always supplies the current bases, including recurrent state.
+using ProgramPtr = std::shared_ptr<const detail::StaticProgram>;
+struct RecurrentRun {
+    std::vector<const MultiCoreCmdBuffer*> code;
+    std::vector<detail::LayerBindings> bindings;
+    ProgramPtr image;
+};
+
+struct RecurrentTemplates {
+    using Key = std::array<uint64_t, 14 + GqaAttentionConfig::kMaxTagStreams>;
+    Key owner{};
+    std::vector<std::shared_ptr<const DenseLayerTemplate>> layers;
+    std::vector<RecurrentRun> runs; // pointers owned by layers
+};
+
 struct CachedLlmPlan {
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
+    std::vector<ProgramPtr> runs;
+    std::vector<detail::LayerBindings::Bases> layer_bases;
+    std::vector<HalfProjection> half_projections;
+
+    // Keep one launch for decode and verification.
+    // Submit prefill spans to the same ordered queue, bounding outstanding
+    // requests. On submission failure drain earlier work before returning.
+    size_t launch_prefill(BareRuntime& rt, MultiFullnetRequest& req, Cv84x6BufferContext& weights) const {
+        std::shared_ptr<IonBuffer> packed;
+        if (!half_projections.empty()) {
+            // The embedding graph has no logits output. Reuse its reserved
+            // tag; even eight KV streams leave this address available.
+            packed = weights.pack_half(rt, half_projections, true, true);
+            req.inputs.push_back({packed->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        }
+        if (runs.empty()) {
+            cmd.fill_request(req);
+            rt.launch_sync(req);
+            return 1;
+        }
+        size_t pending = 0;
+        const auto inputs = req.inputs;
+        try {
+            for (size_t i = 0; i < runs.size(); ++i) {
+                if (!layer_bases.empty()) {
+                    const auto& base = layer_bases.at(i);
+                    for (size_t j = 0; j < inputs.size(); ++j)
+                        req.inputs[j].user_addr = inputs[j].user_addr + base[extract_tag(inputs[j].compiled_addr)];
+                }
+                runs[i]->fill_request(req);
+                rt.launch_async(req);
+                if (++pending == 8) {
+                    pending = 0;
+                    rt.sync();
+                }
+            }
+        } catch (...) {
+            if (pending) rt.sync();
+            throw;
+        }
+        if (pending) rt.sync();
+        return runs.size();
+    }
     NeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
     uint32_t chunk_M = 1;
@@ -1954,7 +2269,7 @@ struct CachedLlmPlan {
 };
 
 struct CachedHeadPlan {
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
     uint32_t M = 1;
     uint32_t hidden_size = 0;
     uint32_t vocab_size = 0;
@@ -1962,7 +2277,10 @@ struct CachedHeadPlan {
 };
 
 struct CachedMtpPlan {
-    UploadedCmdBuffer cmd;
+    uint64_t score_offset = 0;
+    size_t score_bytes = 0;
+    size_t guard_bytes = 0;
+    detail::StaticProgram cmd;
     MtpNeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
     uint32_t chunk_M = 1;
@@ -1988,7 +2306,7 @@ struct CachedVitPlan {
     IonBuffer act_ion;
     IonBuffer dyn_ion;
     IonBuffer out_ion;
-    UploadedCmdBuffer cmd;
+    detail::StaticProgram cmd;
     uint32_t n_groups = 0;
 };
 
@@ -2005,7 +2323,7 @@ struct CachedMoeDecodePlan {
     // launch_cmds[0] = Attn_0 + Router_0
     // launch_cmds[i] (1..L-1) = MoE_FFN_{i-1} + Attn_i + Router_i (1 single cmd_group!)
     // launch_cmds[L] = MoE_FFN_{L-1} + OutputNorm + LM_Head
-    std::vector<UploadedCmdBuffer> launch_cmds;
+    std::vector<detail::StaticProgram> launch_cmds;
     std::vector<std::array<uint8_t, 8>> gu_tags;
     std::vector<std::array<uint8_t, 8>> down_tags;
     // Prebuilt zero-alloc MULTI_FULLNET payload templates per step
@@ -2016,7 +2334,8 @@ struct CachedMoeDecodePlan {
     std::vector<int32_t> payload_kv_w_idx; // input index of kTagKvKWrite (-1 if GDN/head)
     std::vector<int32_t> payload_exp_idx;  // input index of first expert binding (-1 for step 0)
     // Cached QSA long-context O(1) sparse post-gather FA + wo + HC + Router cmds per layer
-    std::vector<UploadedCmdBuffer> qsa_post_cmds;
+    std::vector<detail::StaticProgram> q4_stages;
+    std::vector<detail::StaticProgram> qsa_post_cmds;
     uint32_t qsa_sparse_kv_bucket = 0;
 };
 
@@ -2026,7 +2345,7 @@ struct CachedMoeOnChipPlan {
     RopeMaskLayout rope_layout;
     uint32_t kv_bucket = 64;
     uint32_t max_experts = 0;
-    UploadedCmdBuffer cmd; // 1 SINGLE chained command buffer for all L layers + OutputHead!
+    detail::StaticProgram cmd; // 1 SINGLE chained command buffer for all L layers + OutputHead!
     uint64_t payload_addrs_hash = 0;
     std::vector<uint8_t> payload_tpl;
     size_t payload_per_core_sz = 0;
@@ -2045,17 +2364,34 @@ struct CachedMoePrefillAttnPlan {
     bool fa_per_stream_kv_read = false;
     bool fa_per_token_kv_write = false;
     bool has_head = false;
-    std::vector<UploadedCmdBuffer> attn_router_cmds;
-    std::vector<UploadedCmdBuffer> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
-    UploadedCmdBuffer head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
-    UploadedCmdBuffer q4_hc_init_cmd;          // Optional Qwen4 HcInit
-    UploadedCmdBuffer q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
-    UploadedCmdBuffer q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
+    // Only ordinary prefill sets this owner. CB, HC and decode use different
+    // router outputs and cannot lend their programs to a prefill request.
+    using Owner = std::array<uint64_t, 13>;
+    Owner prefill_owner{};
+    std::vector<uint32_t> prefill_selection;
+    uint64_t prefill_iota_offset = 0;
+    using Program = std::shared_ptr<const detail::StaticProgram>;
+    std::vector<Program> attn_router_cmds;
+    std::vector<detail::MoeProgramBases> attn_bases;
+    std::vector<uint64_t> shared_bases;
+    void bind_prefill(size_t li, MultiFullnetRequest& req) const {
+        attn_bases[li].bind(req);
+        attn_router_cmds[li]->fill_request(req);
+    }
+    std::vector<MultiCoreCmdBuffer> cb_tails;
+    std::vector<Program> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
+    detail::StaticProgram head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
+    std::vector<std::shared_ptr<const detail::StaticProgram>> q4_gdn_cmds;
+    detail::StaticProgram q4_hc_init_cmd;          // Optional Qwen4 HcInit
+    detail::StaticProgram q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
+    detail::StaticProgram q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
 };
 #endif
 
 struct Cv84x6BackendContext {
     Cv84x6DeviceContext* dev_ctx = nullptr;
+    detail::LookupWarmup lookup_warmup;
+    uint64_t lookup_warmup_bytes = uint64_t(std::max(0, env_int("CV84X6_LOOKUP_WARM_MIB", 0))) << 20;
     bool opt_multi_proj = true;
     bool opt_fused_swiglu = true;
     bool opt_fused_res_norm = true;
@@ -2069,6 +2405,8 @@ struct Cv84x6BackendContext {
     bool debug = false;
     bool print_stats = false;
     bool profile = false;
+    bool probed_onchip = false;
+    bool probed_host = false;
     FusionStats stats;
     ProfileAccum prof;
 
@@ -2093,7 +2431,23 @@ struct Cv84x6BackendContext {
         uint32_t kpool_packed_cap = 0;
     };
     std::unordered_map<const ggml_tensor*, QsaIdxMirror> qsa_idx_mirrors;
-    std::unordered_map<uint64_t, UploadedCmdBuffer> qsa_score_cmd_cache;
+    IonBuffer qsa_mask_ion;
+    using ScoreKey = std::array<uint64_t, 5>;
+    struct ShapeHash {
+        template<size_t N>
+        size_t operator()(const std::array<uint64_t, N>& key) const noexcept {
+            size_t hash = 0;
+            for (const auto field : key) hash = (hash ^ field) * 1099511628211ULL;
+            return hash;
+        }
+    };
+    detail::BoundedCache<ScoreKey, detail::StaticProgram, ShapeHash> qsa_score_cmd_cache{32, 16u << 20};
+
+    // Sparse prefill changes physical indices every group, but not the operation shape.
+    using SparseKey = std::array<uint64_t, 12>;
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_gdn_plans{64, 128u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_stage_plans{64, 96u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_fa_plans{96, 96u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;
@@ -2107,8 +2461,6 @@ struct Cv84x6BackendContext {
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_bdc;
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_gdma;
     IonBuffer gdn_wy_const_ion;
-    IonBuffer gdn_sync_rec_scratch;
-    IonBuffer gdn_sync_conv_scratch;
     bool gdn_wy_uploaded = false;
     uint64_t gdn_wy_ion_addr = 0;
     uint64_t gdn_wy_offset = 0;
@@ -2141,9 +2493,8 @@ struct Cv84x6BackendContext {
     std::deque<uint64_t> moe_prefill_lru;
     uint64_t tail_moe_prefill_key = 0;
     CachedMoePrefillAttnPlan tail_moe_prefill_plan;
-    // Cached GDN decode layer commands keyed by (model_hash, M, n_seqs, rec_stride)
-    uint64_t gdn_decode_owner_hash = 0;
-    std::vector<MultiCoreCmdBuffer> gdn_decode_layers;
+    // One working set per phase. Never keep a full copy per layer.
+    RecurrentTemplates recurrent_decode, recurrent_prefill;
     // Single-slot tail prefill & output head & LRU ViT/MTP plan caches
     uint64_t tail_prefill_key = 0;
     CachedLlmPlan tail_prefill_plan;
@@ -2192,7 +2543,7 @@ struct Cv84x6BackendContext {
                          "[cv84x6-ggml-stats] graphs=%llu llm_fused=%llu mtp_fused=%llu vit_fused=%llu "
                          "fallback=%llu plan_hits=%llu plan_misses=%llu multi_fullnet=%llu "
                          "cgraph_hits=%llu lazy_head_skip=%llu lazy_head_run=%llu argmax_bf16=%llu "
-                         "stoch_bf16=%llu fused_get_rows=%llu\n",
+                         "stoch_bf16=%llu fused_get_rows=%llu bias_topk_rows=%llu bias_mapped_rows=%llu\n",
                          static_cast<unsigned long long>(stats.graph_calls),
                          static_cast<unsigned long long>(stats.llm_fused_calls),
                          static_cast<unsigned long long>(stats.mtp_fused_calls),
@@ -2206,7 +2557,9 @@ struct Cv84x6BackendContext {
                          static_cast<unsigned long long>(stats.lazy_head_materialized),
                          static_cast<unsigned long long>(stats.backend_argmax_hits),
                          static_cast<unsigned long long>(stats.backend_stoch_hits),
-                         static_cast<unsigned long long>(stats.fused_get_rows_hits));
+                         static_cast<unsigned long long>(stats.fused_get_rows_hits),
+                         static_cast<unsigned long long>(stats.bias_topk_rows),
+                         static_cast<unsigned long long>(stats.bias_mapped_rows));
         }
         if (profile && (prof.dec_calls > 0 || prof.verify_calls > 0 || prof.mtp_calls > 0 ||
                         prof.pp_calls > 0 || prof.vit_calls > 0)) {
@@ -3346,7 +3699,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
             auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-            ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+            ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
             ctx.head_plan.M = cur_o;
             ctx.head_plan.hidden_size = entry.hidden_size;
             ctx.head_plan.vocab_size = entry.vocab_size;
@@ -3411,6 +3764,17 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
         bctx->pending_logits.erase(base_off);
     }
     return true;
+}
+
+static detail::DecodeRows compact_decode_rows(const Cv84x6BackendContext& ctx, uint32_t batch,
+                                              uint32_t streams, uint32_t max_seq, uint32_t cols,
+                                              bool mapped, uint32_t slices, bool shifted) {
+    if (streams != 1 || !cols ||
+        (batch == 1 && !shifted && (!mapped || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), cols))) ||
+        env_flag("CV84X6_NO_COMPACT_KV")) return {};
+    return detail::DecodeRows::make(batch, max_seq, ctx.host_kidxs_buf.data(),
+                                    ctx.host_mask_f16.data(), cols,
+                                    mapped ? ctx.host_kv_rows_buf.data() : nullptr, slices);
 }
 
 uint32_t choose_kv_bucket(uint32_t max_pos_plus_1, uint32_t max_seq, bool is_prefill = false) {
@@ -3493,7 +3857,10 @@ struct LlmPlanExecConfig {
     uint32_t fa_n_streams = 1;
     bool fa_per_token_kv_write = false;
     bool fa_per_stream_kv_read = false;
+    uint32_t index_streams = 0;
     std::vector<KvWriteRun> fa_kv_write_runs;
+    bool fa_causal_suffix = false;
+    bool share_recurrent_runs = false;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
@@ -3507,7 +3874,23 @@ struct LlmPlanExecConfig {
     uint64_t gdn_spgb_slot_stride = 0;
 };
 
-// Compile and upload an N-layer (+ optional batched output head) MULTI_FULLNET plan!
+// With several live slots the scheduler may split a short prompt around
+// someone else's decode. Select by capacity, not by the number of active
+// slots in this particular graph. A late arrival can have a graph of its own.
+static bool consistent_short_gdn(const MatchedLlmGraph& g) {
+    if (std::getenv("CV84X6_GDN_SERIAL_SHORT")) return env_flag("CV84X6_GDN_SERIAL_SHORT");
+    // A pooled embedding has no interleaved decode. Increasing slot
+    // capacity must not change a 9..32 token request from WY to recurrent
+    // evaluation, which rounds its state after each token.
+    if (g.embedding_output) return false;
+    for (const auto& l : g.layers) {
+        if (l.is_gdn)
+            return !l.gdn_is_replay && l.gdn_ssm_states_all && l.gdn_ssm_states_all->ne[1] > 1;
+    }
+    return false;
+}
+
+// Compile and upload an N-layer plan, including the optional output head.
 CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
                              BareRuntime& rt,
                              const MatchedLlmGraph& g,
@@ -3521,6 +3904,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     const uint32_t max_seq = pcfg.max_seq;
     const bool fuse_head = pcfg.fuse_head;
 
+    CachedLlmPlan plan;
     // Inspect dimensions across layers
     uint32_t max_ffn = 0, n_heads = 0, n_kv_heads = 0, head_dim = 0;
     uint32_t gdn_nk = 0, gdn_nv = 0, gdn_hd = 0;
@@ -3539,15 +3923,14 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         }
     }
 
-    bool any_bf16_ffn = false;
-    for (const auto& l : g.layers) {
-        if ((l.w_gate && l.w_gate->type == GGML_TYPE_BF16) ||
-            (l.w_up && l.w_up->type == GGML_TYPE_BF16)) {
-            any_bf16_ffn = true;
-            break;
-        }
-    }
-    const bool alloc_gate_up = !ctx.opt_fused_swiglu || any_bf16_ffn;
+    // Fused SwiGLU dequantizes gate/up in local memory. Native BF16
+    // projections need separate output tensors for the pointwise stage.
+    const bool fused_swiglu = ctx.opt_fused_swiglu &&
+            std::all_of(g.layers.begin(), g.layers.end(), [](const auto& l) {
+                return l.w_gate && l.w_up && ggml_is_quantized(l.w_gate->type) &&
+                       ggml_is_quantized(l.w_up->type);
+            });
+    const bool alloc_gate_up = !fused_swiglu;
     NeuronLayout nlayout = plan_neuron_layout(M, g.hidden_size, max_ffn,
                                               n_heads ? n_heads : 16u,
                                               n_kv_heads ? n_kv_heads : 4u,
@@ -3562,63 +3945,53 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             break;
         }
     }
-    RopeMaskLayout rlayout = plan_rope_mask_layout(M, rotary_dim, kv_bucket);
+    RopeMaskLayout rlayout = plan_rope_mask_layout(M, rotary_dim, kv_bucket, pcfg.fa_causal_suffix, pcfg.index_streams);
 
-    // Build layer templates keyed by (LayerQuantSpec + structural flags) and PatchTable-patch each layer!
-    struct TemplateKey {
-        LayerQuantSpec q;
-        bool has_q_bias = false, has_k_bias = false, has_v_bias = false, has_o_bias = false;
-        bool has_qk_norm = false, attn_gate = false, rope_interleaved = false;
-        bool skip_start_barrier = false, fuse_input_res_norm = false, skip_end_residual = false;
-        uint32_t ffn_size = 0;
-        bool operator==(const TemplateKey& o) const {
-            return q == o.q && has_q_bias == o.has_q_bias && has_k_bias == o.has_k_bias &&
-                   has_v_bias == o.has_v_bias && has_o_bias == o.has_o_bias &&
-                   has_qk_norm == o.has_qk_norm && attn_gate == o.attn_gate &&
-                   rope_interleaved == o.rope_interleaved &&
-                   skip_start_barrier == o.skip_start_barrier &&
-                   fuse_input_res_norm == o.fuse_input_res_norm &&
-                   skip_end_residual == o.skip_end_residual &&
-                   ffn_size == o.ffn_size;
+    // Compile each distinct shape once. A later pass binds tensor addresses
+    // while copying the per-core streams straight into their final allocation.
+    auto& cache = M == pcfg.gdn_n_seqs ? ctx.recurrent_decode : ctx.recurrent_prefill;
+    const bool long_chunk = pcfg.share_recurrent_runs && M >= 256 && !fuse_head && pcfg.gdn_n_seqs == 1 &&
+                            !pcfg.fa_per_token_kv_write && !pcfg.fa_per_stream_kv_read &&
+                            pcfg.fa_n_streams == 1 && pcfg.fa_kv_write_runs.empty();
+    const bool per_layer = long_chunk && !env_flag("CV84X6_NO_DENSE_LAYER_REBASE");
+    const bool split_fa = per_layer && !env_flag("CV84X6_NO_FA_PARTS");
+    const bool split_ffn = split_fa && !env_flag("CV84X6_NO_FFN_PARTS");
+    RecurrentTemplates::Key owner{g.structural_hash, M, pcfg.gdn_n_seqs,
+        pcfg.gdn_conv_slot_stride, pcfg.gdn_rec_slot_stride, nlayout.total_bytes,
+        nlayout.attn_out, nlayout.gdn_qkv, pcfg.gdn_is_replay, pcfg.gdn_replay_keep, pcfg.gdn_replay_n_pend,
+        pcfg.gdn_spk_slot_stride, pcfg.gdn_spv_slot_stride, pcfg.gdn_spgb_slot_stride};
+    std::copy_n(pcfg.gdn_replay_n_rep, GqaAttentionConfig::kMaxTagStreams, owner.begin() + 14);
+    const bool use_cache = (gdn_nk || split_fa) && (!pcfg.gdn_is_replay || (long_chunk && !env_flag("CV84X6_NO_REPLAY_CACHE")));
+    std::vector<std::shared_ptr<DenseLayerTemplate>> pending;
+    std::vector<std::shared_ptr<const DenseLayerTemplate>> recurrent;
+    auto get_template = [&](const TransformerLayerConfig& cfg, LayerPart part,
+                            bool invariant) -> const MultiCoreCmdBuffer* {
+        if (invariant && use_cache && owner == cache.owner) {
+            for (const auto& t : cache.layers) {
+                if (t->matches(cfg, part)) {
+                    if (std::find(recurrent.begin(), recurrent.end(), t) == recurrent.end())
+                        recurrent.push_back(t);
+                    return &t->code;
+                }
+            }
         }
+        for (const auto& t : pending) {
+            if (t->matches(cfg, part)) return &t->code;
+        }
+        auto t = std::make_shared<DenseLayerTemplate>();
+        t->cfg = cfg;
+        t->part = part;
+        pending.push_back(t);
+        if (invariant && use_cache) recurrent.push_back(t);
+        return &t->code;
     };
-    std::vector<std::pair<TemplateKey, MultiCoreCmdBuffer>> templates;
-
-    auto find_or_build_template = [&](const TemplateKey& tk, const TransformerLayerConfig& tcfg)
-        -> const MultiCoreCmdBuffer& {
-        for (const auto& kv : templates) {
-            if (kv.first == tk) return kv.second;
-        }
-        templates.emplace_back(tk, jit_transformer_layer_4core(tcfg, rt.num_cores(), rt.core_start()));
-        return templates.back().second;
-    };
-
-    const bool do_interlayer_key = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
-    const bool fuse_head_key = fuse_head && g.has_output_norm && g.has_lm_head;
-    uint64_t replay_key = 0;
-    if (pcfg.gdn_is_replay) {
-        replay_key = 0x5245504CULL ^
-                     (static_cast<uint64_t>(pcfg.gdn_replay_keep ? 1u : 0u) << 33) ^
-                     (static_cast<uint64_t>(pcfg.gdn_replay_n_pend) << 36);
-        for (uint32_t s = 0; s < std::min<uint32_t>(pcfg.gdn_n_seqs, GqaAttentionConfig::kMaxTagStreams); ++s) {
-            replay_key ^= static_cast<uint64_t>(pcfg.gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-        }
-    }
-    const uint64_t gdn_cache_key = g.structural_hash ^
-                                   (static_cast<uint64_t>(M) << 32) ^
-                                   (static_cast<uint64_t>(pcfg.gdn_n_seqs) << 20) ^
-                                   (static_cast<uint64_t>(do_interlayer_key ? 1u : 0u) << 18) ^
-                                   (static_cast<uint64_t>(fuse_head_key ? 1u : 0u) << 19) ^
-                                   (pcfg.gdn_conv_slot_stride * 0x9e3779b97f4a7c15ULL) ^
-                                   (pcfg.gdn_rec_slot_stride * 0xbf58476d1ce4e5b9ULL) ^
-                                   replay_key;
-    const bool can_cache_gdn_decode =
-        (gdn_nk > 0 && !pcfg.gdn_is_replay && pcfg.gdn_n_seqs == M && M <= GqaAttentionConfig::kMaxTagStreams);
-    const bool reuse_gdn_decode = (can_cache_gdn_decode && ctx.gdn_decode_owner_hash == gdn_cache_key &&
-                                   ctx.gdn_decode_layers.size() == g.layers.size());
-    std::vector<MultiCoreCmdBuffer> layer_cmds(g.layers.size());
+    std::vector<detail::LayerBindings> bindings;
+    std::vector<bool> invariant;
     std::vector<const MultiCoreCmdBuffer*> cmd_ptrs;
-    cmd_ptrs.reserve(g.layers.size() + (fuse_head ? 1u : 0u));
+    const size_t max_parts = g.layers.size() * (split_ffn ? 4u : split_fa ? 3u : 1u);
+    bindings.reserve(max_parts);
+    invariant.reserve(max_parts);
+    cmd_ptrs.reserve(max_parts + (fuse_head ? 1u : 0u));
 
     Cv84x6BufferContext* wbuf0 = g_buf_reg().find(g.layers[0].attn_norm_w->buffer);
     Cv84x6BufferContext* kv_buf = nullptr;
@@ -3631,12 +4004,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
     size_t gdn_idx = 0;
     for (size_t i = 0; i < g.layers.size(); ++i) {
         const auto& l = g.layers[i];
-        if (l.is_gdn && reuse_gdn_decode && !ctx.gdn_decode_layers[i].core(0).bdc_bytes().empty()) {
-            cmd_ptrs.push_back(&ctx.gdn_decode_layers[i]);
-            ++gdn_idx;
-            continue;
-        }
-
+        detail::LayerBindings layer;
         LayerQuantSpec qs;
         qs.is_gdn = l.is_gdn;
         LayerWeightOffsets woff;
@@ -3645,9 +4013,19 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
 
         Cv84x6BufferContext* tmp_b = nullptr;
         RepackedTensorInfo mi;
-        auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits, uint16_t& sym_zp) {
-            if (t && t->type == GGML_TYPE_BF16) {
+        auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq, uint32_t& bits,
+                          uint16_t& sym_zp, LayerPatchSlot slot) {
+            if (t && t->buffer == g.layers.front().attn_norm_w->buffer &&
+                (t->type == GGML_TYPE_BF16 ||
+                 (t->type == GGML_TYPE_F16 && g.has_output_norm && !g.has_lm_head))) {
                 ow = wbuf0->offset_of(t);
+                if (t->type == GGML_TYPE_F16) {
+                    auto& parts = plan.half_projections;
+                    const uint64_t dest = parts.empty() ? 0 : parts.back().end();
+                    parts.push_back({ow, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
+                    ow = dest;
+                    qs.half_pair_slots |= uint64_t(1) << slot;
+                }
                 oq = 0;
                 bits = 16u;
                 sym_zp = 0;
@@ -3663,9 +4041,9 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             qs.group_size = mi.group_size;
         };
 
-        bind_q(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp);
-        bind_q(l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.up_sym_zp);
-        bind_q(l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.down_sym_zp);
+        bind_q(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp, kSlotGateProj);
+        bind_q(l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.up_sym_zp, kSlotUpProj);
+        bind_q(l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.down_sym_zp, kSlotDownProj);
 
         TransformerLayerConfig tcfg;
         tcfg.M = M;
@@ -3680,6 +4058,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.rms_eps = l.attn_norm_eps;
         tcfg.is_gdn = l.is_gdn;
         tcfg.gdn_chunkwise_wy = true;
+        tcfg.gdn_serial_short = l.is_gdn && consistent_short_gdn(g);
         tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
         tcfg.gdn_num_v_heads = l.gdn_num_v_heads;
         tcfg.gdn_head_dim = l.gdn_head_dim;
@@ -3692,6 +4071,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             tcfg.fa_kv_write_tags[s] = pcfg.fa_per_token_kv_write ? kMultiKvWriteTags[s] : kTagKvKWrite;
         }
         tcfg.fa_kv_write_runs = pcfg.fa_kv_write_runs;
+        tcfg.fa_causal_suffix = pcfg.fa_causal_suffix;
         tcfg.gdn_n_seqs = pcfg.gdn_n_seqs;
         tcfg.gdn_conv_slot_stride = pcfg.gdn_conv_slot_stride;
         tcfg.gdn_rec_slot_stride = pcfg.gdn_rec_slot_stride;
@@ -3706,7 +4086,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.gdn_spv_slot_stride = pcfg.gdn_spv_slot_stride;
         tcfg.gdn_spgb_slot_stride = pcfg.gdn_spgb_slot_stride;
         tcfg.use_multi_proj = ctx.opt_multi_proj;
-        tcfg.use_fused_swiglu = ctx.opt_fused_swiglu;
+        tcfg.use_fused_swiglu = fused_swiglu;
         tcfg.use_fused_res_norm = ctx.opt_fused_res_norm;
         tcfg.use_k_outer_resident_y = ctx.opt_k_outer;
         const bool do_interlayer = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
@@ -3718,18 +4098,12 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.neuron = nlayout;
         tcfg.rope_mask = rlayout;
 
-        TemplateKey tk;
-        tk.ffn_size = l.ffn_size;
-        tk.skip_start_barrier = tcfg.skip_start_barrier;
-        tk.fuse_input_res_norm = tcfg.fuse_input_res_norm;
-        tk.skip_end_residual = tcfg.skip_end_residual;
-
         if (l.is_gdn) {
-            bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits, qs.qkv_sym_zp);
-            bind_q(l.gdn_wz, woff.z_w, woff.z_q, qs.z_bits, qs.z_sym_zp);
-            bind_q(l.gdn_walpha, woff.alpha_w, woff.alpha_q, qs.alpha_bits, qs.alpha_sym_zp);
-            bind_q(l.gdn_wbeta, woff.beta_w, woff.beta_q, qs.beta_bits, qs.beta_sym_zp);
-            bind_q(l.gdn_wout, woff.ssm_out_w, woff.ssm_out_q, qs.ssm_out_bits, qs.ssm_out_sym_zp);
+            bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits, qs.qkv_sym_zp, kSlotGdnQkvProj);
+            bind_q(l.gdn_wz, woff.z_w, woff.z_q, qs.z_bits, qs.z_sym_zp, kSlotGdnZProj);
+            bind_q(l.gdn_walpha, woff.alpha_w, woff.alpha_q, qs.alpha_bits, qs.alpha_sym_zp, kSlotGdnAlphaProj);
+            bind_q(l.gdn_wbeta, woff.beta_w, woff.beta_q, qs.beta_bits, qs.beta_sym_zp, kSlotGdnBetaProj);
+            bind_q(l.gdn_wout, woff.ssm_out_w, woff.ssm_out_q, qs.ssm_out_bits, qs.ssm_out_sym_zp, kSlotGdnOutProj);
             woff.neg_a = wbuf0->offset_of(l.gdn_ssm_a);
             woff.dt_bias = wbuf0->offset_of(l.gdn_dt_bias);
             woff.ssm_norm_w = wbuf0->offset_of(l.gdn_ssm_norm);
@@ -3739,31 +4113,27 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             woff.conv_w = 0;
 
             tcfg.quant = qs;
-            tk.q = qs;
-            const MultiCoreCmdBuffer& tmpl = find_or_build_template(tk, tcfg);
-            layer_cmds[i] = tmpl;
-
             uint64_t conv_st_off = pcfg.gdn_is_replay ? rec_buf->offset_of(l.gdn_conv_states_all)
                                                       : gdn_conv4_layer_offs[gdn_idx];
             uint64_t rec_st_off = rec_buf->offset_of(l.gdn_ssm_states_all);
-            patch_gdn_layer_cmd_buffer(layer_cmds[i], woff, conv_st_off, rec_st_off);
+            layer = detail::LayerBindings::recurrent(woff, conv_st_off, rec_st_off);
             if (pcfg.gdn_is_replay) {
-                layer_cmds[i].patch_addresses(PatchRole::Custom, kTagGdnSpk,
-                                              rec_buf->offset_of(l.gdn_spk), kSlotGdnSpk);
-                layer_cmds[i].patch_addresses(PatchRole::Custom, kTagGdnSpv,
-                                              rec_buf->offset_of(l.gdn_spv), kSlotGdnSpv);
-                layer_cmds[i].patch_addresses(PatchRole::Custom, kTagGdnSpgb,
-                                              rec_buf->offset_of(l.gdn_spgb), kSlotGdnSpgb);
+                layer.set(PatchRole::Custom, kTagGdnSpk,
+                                rec_buf->offset_of(l.gdn_spk), kSlotGdnSpk);
+                layer.set(PatchRole::Custom, kTagGdnSpv,
+                                rec_buf->offset_of(l.gdn_spv), kSlotGdnSpv);
+                layer.set(PatchRole::Custom, kTagGdnSpgb,
+                                rec_buf->offset_of(l.gdn_spgb), kSlotGdnSpgb);
             }
-            layer_cmds[i].patch_addresses(PatchRole::Weight, /*tag=*/16u,
-                                          gdn_conv_w_offs_in_wbuf_or_rel[gdn_idx], kSlotGdnConvW);
+            layer.set(PatchRole::Weight, /*tag=*/16u,
+                            gdn_conv_w_offs_in_wbuf_or_rel[gdn_idx], kSlotGdnConvW);
             out_need_gdn_conv_w_ext_tag = true;
             ++gdn_idx;
         } else {
-            bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp);
-            bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp);
-            bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp);
-            bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp);
+            bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, kSlotQProj);
+            bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, kSlotKProj);
+            bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, kSlotVProj);
+            bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp, kSlotOProj);
             if (l.q_norm_w) woff.q_norm_w = wbuf0->offset_of(l.q_norm_w);
             if (l.k_norm_w) woff.k_norm_w = wbuf0->offset_of(l.k_norm_w);
             if (l.wq_b) woff.q_b = wbuf0->offset_of(l.wq_b);
@@ -3782,36 +4152,36 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
             tcfg.has_o_bias = (l.wo_b != nullptr);
             tcfg.quant = qs;
 
-            tk.q = qs;
-            tk.has_q_bias = tcfg.has_q_bias;
-            tk.has_k_bias = tcfg.has_k_bias;
-            tk.has_v_bias = tcfg.has_v_bias;
-            tk.has_o_bias = tcfg.has_o_bias;
-            tk.has_qk_norm = tcfg.has_qk_norm;
-            tk.attn_gate = tcfg.attn_output_gate;
-            tk.rope_interleaved = tcfg.rope_interleaved;
-
-            const MultiCoreCmdBuffer& tmpl = find_or_build_template(tk, tcfg);
-            layer_cmds[i] = tmpl;
-
             uint64_t kv_k_off = kv_buf->offset_of(l.k_cache);
             uint64_t kv_v_off = kv_buf->offset_of(l.v_cache);
-            patch_layer_cmd_buffer(layer_cmds[i], woff, kv_k_off, kv_v_off);
+            layer = detail::LayerBindings::attention(woff, kv_k_off, kv_v_off);
         }
 
-        cmd_ptrs.push_back(&layer_cmds[i]);
+        if (qs.half_pair_slots)
+            layer.use_weight_tag(qs.half_pair_slots, kTagLogitsOut);
+        auto append = [&](LayerPart part) {
+            const bool fixed = l.is_gdn || (part != LayerPart::Whole && part != LayerPart::Attention);
+            cmd_ptrs.push_back(get_template(tcfg, part, fixed));
+            bindings.push_back(layer);
+            invariant.push_back(fixed);
+        };
+        if (split_fa && !l.is_gdn) {
+            append(LayerPart::Qkv);
+            append(LayerPart::Attention);
+            append(split_ffn ? LayerPart::OutputNorm : LayerPart::Output);
+        } else {
+            append(split_ffn ? LayerPart::Recurrent : LayerPart::Whole);
+        }
+        if (split_ffn) append(LayerPart::Ffn);
     }
 
-    // Cache GDN decode layers across kv_bucket switches!
-    if (can_cache_gdn_decode && !reuse_gdn_decode) {
-        ctx.gdn_decode_owner_hash = gdn_cache_key;
-        ctx.gdn_decode_layers.resize(g.layers.size());
-        for (size_t i = 0; i < g.layers.size(); ++i) {
-            if (g.layers[i].is_gdn) {
-                ctx.gdn_decode_layers[i] = layer_cmds[i];
-            }
+    g_thread_pool().parallel_for(pending.size(), 1, [&](size_t begin, size_t end) {
+        for (size_t i = begin; i < end; ++i) {
+            auto& t = *pending[i];
+            t.code = detail::jit_layer_part_4core(t.cfg, t.part, rt.num_cores(), rt.core_start());
+            if (per_layer || t.cfg.is_gdn) t.used = detail::LayerBindings::usage(t.code);
         }
-    }
+    });
 
     MultiCoreCmdBuffer head_cmd(rt.topology());
     if (fuse_head && g.has_output_norm && g.has_lm_head) {
@@ -3849,8 +4219,88 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         cmd_ptrs.push_back(&head_cmd);
     }
 
-    CachedLlmPlan plan;
-    plan.cmd = rt.upload_cmd_groups(cmd_ptrs);
+    auto upload = [&](const auto& groups, size_t offset) {
+        return detail::StaticProgram::upload_groups(
+            rt, groups, ctx.opt_mmap_ion, g_thread_pool(),
+            [&](size_t i, const CoreCmdStream& core, uint8_t* gdma) {
+                if (offset + i < bindings.size()) bindings[offset + i].apply(core, gdma);
+            });
+    };
+    std::vector<RecurrentRun> next;
+    if (per_layer) {
+        // Reuse a single immutable image only when every live displacement
+        // agrees, including norms, scale planes, KV and pending replay state.
+        std::vector<RecurrentRun> attention;
+        size_t unique = 0, bytes = 0;
+        for (size_t i = 0; i < cmd_ptrs.size(); ++i) {
+            const auto* code = cmd_ptrs[i];
+            auto bind_relative = [&](const auto& layers) {
+                for (const auto& t : layers) {
+                    if (&t->code != code) continue;
+                    plan.layer_bases.push_back(bindings[i].rebase(t->used));
+                    return true;
+                }
+                return false;
+            };
+            if (!bind_relative(pending) && !bind_relative(recurrent))
+                throw std::logic_error("unbound prefill template");
+            const auto match = [&](const auto& r) {
+                return r.code.size() == 1 && r.code[0] == code && r.bindings[0] == bindings[i];
+            };
+            auto& current = invariant[i] ? next : attention;
+            const auto hit = std::find_if(current.begin(), current.end(), match);
+            if (hit != current.end()) {
+                plan.runs.push_back(hit->image);
+                continue;
+            }
+            RecurrentRun run{{code}, {bindings[i]}, nullptr};
+            if (invariant[i] && owner == cache.owner) {
+                const auto prev = std::find_if(cache.runs.begin(), cache.runs.end(), match);
+                if (prev != cache.runs.end()) run.image = prev->image;
+            }
+            if (!run.image) {
+                run.image = std::make_shared<detail::StaticProgram>(upload(run.code, i));
+                ++unique;
+                bytes += run.image->storage.size();
+            }
+            plan.runs.push_back(run.image);
+            current.push_back(std::move(run));
+        }
+        if (ctx.profile) {
+            std::fprintf(stderr, "[cv84x6-dense-plan] M=%u kv=%u new=%zu reused=%zu bytes=%zu\n",
+                         M, kv_bucket, unique, cmd_ptrs.size() - unique, bytes);
+        }
+    } else if (use_cache && pcfg.share_recurrent_runs && !fuse_head && M >= 256 &&
+        pcfg.gdn_n_seqs == 1 && !env_flag("CV84X6_NO_GDN_RUN_CACHE")) {
+        // Previous templates live until comparison and upload have succeeded.
+        for (size_t first = 0, end; first < g.layers.size(); first = end) {
+            const bool is_gdn = g.layers[first].is_gdn;
+            end = first + 1;
+            while (end < g.layers.size() && g.layers[end].is_gdn == is_gdn) ++end;
+            std::vector<const MultiCoreCmdBuffer*> groups(cmd_ptrs.begin() + first, cmd_ptrs.begin() + end);
+            if (!is_gdn) {
+                plan.runs.push_back(std::make_shared<detail::StaticProgram>(upload(groups, first)));
+                continue;
+            }
+            RecurrentRun run;
+            run.code = std::move(groups);
+            run.bindings.assign(bindings.begin() + first, bindings.begin() + end);
+            if (owner == cache.owner && next.size() < cache.runs.size()) {
+                const auto& prev = cache.runs[next.size()];
+                if (prev.code == run.code && prev.bindings == run.bindings) run.image = prev.image;
+            }
+            if (!run.image) run.image = std::make_shared<detail::StaticProgram>(upload(run.code, first));
+            plan.runs.push_back(run.image);
+            next.push_back(std::move(run));
+        }
+    } else {
+        plan.cmd = upload(cmd_ptrs, 0);
+    }
+    if (use_cache) {
+        cache.runs = std::move(next);
+        cache.layers = std::move(recurrent);
+        cache.owner = owner;
+    }
     plan.neuron_layout = nlayout;
     plan.rope_layout = rlayout;
     plan.chunk_M = M;
@@ -3878,26 +4328,9 @@ void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w,
                                uint32_t hidden_size,
                                float scale,
                                uint16_t* dst_bf16) {
-    const uint8_t* base_p = static_cast<const uint8_t*>(embd_w->data);
-    const size_t row_stride = static_cast<size_t>(embd_w->nb[1]);
-    const uint64_t max_rows = static_cast<uint64_t>(embd_w->ne[1]);
-    auto run_range = [&](size_t r_begin, size_t r_end) {
-        for (size_t r = r_begin; r < r_end; ++r) {
-            int32_t tid = tok_ids[r];
-            uint16_t* out_row = dst_bf16 + r * hidden_size;
-            if (tid < 0 || static_cast<uint64_t>(tid) >= max_rows) {
-                std::memset(out_row, 0, static_cast<size_t>(hidden_size) * sizeof(uint16_t));
-                continue;
-            }
-            const uint8_t* row_p = base_p + static_cast<size_t>(tid) * row_stride;
-            dequantize_raw_to_bf16(row_p, hidden_size, gt, out_row, scale);
-        }
-    };
-    if (n_rows >= 32u) {
-        g_thread_pool().parallel_for(n_rows, 16u, run_range);
-    } else {
-        run_range(0, n_rows);
-    }
+    detail::gather_embedding_rows(g_thread_pool(), static_cast<const uint8_t*>(embd_w->data),
+                                  embd_w->ne[1], embd_w->nb[1], gt, tok_ids, n_rows, hidden_size,
+                                  scale, dst_bf16, n_rows < 96 || !env_flag("CV84X6_NO_ROW_REUSE"));
 }
 
 // Fast NEON BF16 backend sampling chain (Greedy + Stochastic: TopK / MinP / TopP / Temp / Dist in ANY order)
@@ -4178,6 +4611,7 @@ struct ResolvedMoeWeights {
     uint64_t sh_up_w = 0, sh_up_q = 0;
     uint64_t sh_down_w = 0, sh_down_q = 0;
     uint64_t sh_gate_inp = 0;
+    bool sh_gate_bf16 = false;
     uint32_t sh_gate_bits = 8, sh_up_bits = 8, sh_down_bits = 8;
     uint16_t sh_gate_sym_zp = 0, sh_up_sym_zp = 0, sh_down_sym_zp = 0;
 };
@@ -4186,85 +4620,95 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l,
                                Cv84x6BufferContext* wbuf0,
                                ResolvedMoeWeights& out) {
     out = ResolvedMoeWeights{};
-    Cv84x6BufferContext* tmp_b = nullptr;
-    RepackedTensorInfo dm;
-    if (!resolve_weight_meta(l.moe.down_exps_w, tmp_b, dm)) return false;
-    out.down_w = dm.w_offset;
-    out.down_q = dm.q_offset;
-    out.stride_down = dm.expert_stride;
-    out.down_bits = dm.weight_bits;
-    out.down_sym_zp = dm.sym_zp_bf16;
-    out.down_sliced = dm.moe_sliced;
-    out.group_size = dm.group_size;
+    // All projections are addressed relative to one weight tag. Resolve
+    // their offsets under one lock without copying the packed metadata.
+    std::lock_guard<std::mutex> lock(wbuf0->mu);
+    auto lookup = [&](const ggml_tensor* t) -> const RepackedTensorInfo* {
+        if (!t || t->buffer != l.attn_norm_w->buffer) return nullptr;
+        auto it = wbuf0->repacked_map.find(wbuf0->offset_of(t));
+        return it == wbuf0->repacked_map.end() ? nullptr : &it->second;
+    };
+    const auto* dm = lookup(l.moe.down_exps_w);
+    if (!dm) return false;
+    out.down_w = dm->w_offset;
+    out.down_q = dm->q_offset;
+    out.stride_down = dm->expert_stride;
+    out.down_bits = dm->weight_bits;
+    out.down_sym_zp = dm->sym_zp_bf16;
+    out.down_sliced = dm->moe_sliced;
+    out.group_size = dm->group_size;
 
     if (l.moe.gate_up_exps_w != nullptr) {
-        RepackedTensorInfo gum;
-        if (!resolve_weight_meta(l.moe.gate_up_exps_w, tmp_b, gum)) return false;
-        if (gum.weight_bits == 5u || gum.weight_bits == 6u) return false; // split-plane merged unsupported
-        const uint32_t p0 = (gum.weight_bits == 8u) ? gum.K : (gum.K / 2u);
-        const uint32_t ng = gum.K / gum.group_size;
-        const uint64_t q_eb = (gum.sym_zp_bf16 != 0) ? 2ULL : 4ULL;
-        out.gate_w = gum.w_offset;
-        out.gate_q = gum.q_offset;
-        out.stride_gate = gum.expert_stride;
-        out.up_w = gum.w_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * p0;
-        out.up_q = gum.q_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * ng * q_eb;
-        out.stride_up = gum.expert_stride;
-        out.gate_bits = gum.weight_bits;
-        out.up_bits = gum.weight_bits;
-        out.gate_sym_zp = gum.sym_zp_bf16;
-        out.up_sym_zp = gum.sym_zp_bf16;
-        if (gum.moe_sliced.enabled() && (gum.moe_sliced.n_slices % 2u) == 0 &&
-            ((gum.moe_sliced.n_slices / 2u) % kCoreNum) == 0) {
-            const uint32_t half_s = gum.moe_sliced.n_slices / 2u;
-            out.gate_sliced = gum.moe_sliced;
+        const auto* gum = lookup(l.moe.gate_up_exps_w);
+        if (!gum || gum->group_size != dm->group_size) return false;
+        if (gum->weight_bits == 5u || gum->weight_bits == 6u) return false; // split-plane merged unsupported
+        const uint32_t p0 = (gum->weight_bits == 8u) ? gum->K : (gum->K / 2u);
+        const uint32_t ng = gum->K / gum->group_size;
+        const uint64_t q_eb = (gum->sym_zp_bf16 != 0) ? 2ULL : 4ULL;
+        out.gate_w = gum->w_offset;
+        out.gate_q = gum->q_offset;
+        out.stride_gate = gum->expert_stride;
+        out.up_w = gum->w_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * p0;
+        out.up_q = gum->q_offset + static_cast<uint64_t>(l.moe.ffn_exp_size) * ng * q_eb;
+        out.stride_up = gum->expert_stride;
+        out.gate_bits = gum->weight_bits;
+        out.up_bits = gum->weight_bits;
+        out.gate_sym_zp = gum->sym_zp_bf16;
+        out.up_sym_zp = gum->sym_zp_bf16;
+        if (gum->moe_sliced.enabled() && (gum->moe_sliced.n_slices % 2u) == 0 &&
+            ((gum->moe_sliced.n_slices / 2u) % kCoreNum) == 0) {
+            const uint32_t half_s = gum->moe_sliced.n_slices / 2u;
+            out.gate_sliced = gum->moe_sliced;
             out.gate_sliced.n_slices = half_s;
-            out.up_sliced = gum.moe_sliced;
+            out.up_sliced = gum->moe_sliced;
             out.up_sliced.n_slices = half_s;
-            out.up_sliced.w0_base += static_cast<uint64_t>(half_s) * gum.moe_sliced.w0_slice_stride;
-            if (gum.moe_sliced.p1_kb > 0) {
-                out.up_sliced.w1_base += static_cast<uint64_t>(half_s) * gum.moe_sliced.w1_slice_stride;
+            out.up_sliced.w0_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.w0_slice_stride;
+            if (gum->moe_sliced.p1_kb > 0) {
+                out.up_sliced.w1_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.w1_slice_stride;
             }
-            out.up_sliced.q_base += static_cast<uint64_t>(half_s) * gum.moe_sliced.q_slice_stride;
+            out.up_sliced.q_base += static_cast<uint64_t>(half_s) * gum->moe_sliced.q_slice_stride;
         }
     } else {
-        RepackedTensorInfo gm, um;
-        if (!resolve_weight_meta(l.moe.gate_exps_w, tmp_b, gm)) return false;
-        if (!resolve_weight_meta(l.moe.up_exps_w, tmp_b, um)) return false;
-        out.gate_w = gm.w_offset;
-        out.gate_q = gm.q_offset;
-        out.stride_gate = gm.expert_stride;
-        out.gate_bits = gm.weight_bits;
-        out.gate_sym_zp = gm.sym_zp_bf16;
-        out.gate_sliced = gm.moe_sliced;
-        out.up_w = um.w_offset;
-        out.up_q = um.q_offset;
-        out.stride_up = um.expert_stride;
-        out.up_bits = um.weight_bits;
-        out.up_sym_zp = um.sym_zp_bf16;
-        out.up_sliced = um.moe_sliced;
+        const auto* gm = lookup(l.moe.gate_exps_w);
+        const auto* um = lookup(l.moe.up_exps_w);
+        if (!gm || gm->group_size != dm->group_size || !um || um->group_size != dm->group_size) return false;
+        out.gate_w = gm->w_offset;
+        out.gate_q = gm->q_offset;
+        out.stride_gate = gm->expert_stride;
+        out.gate_bits = gm->weight_bits;
+        out.gate_sym_zp = gm->sym_zp_bf16;
+        out.gate_sliced = gm->moe_sliced;
+        out.up_w = um->w_offset;
+        out.up_q = um->q_offset;
+        out.stride_up = um->expert_stride;
+        out.up_bits = um->weight_bits;
+        out.up_sym_zp = um->sym_zp_bf16;
+        out.up_sliced = um->moe_sliced;
     }
 
     if (l.moe.has_shared_expert) {
-        RepackedTensorInfo sgm, sum, sdm;
-        if (!resolve_weight_meta(l.moe.shexp_gate_w, tmp_b, sgm)) return false;
-        if (!resolve_weight_meta(l.moe.shexp_up_w, tmp_b, sum)) return false;
-        if (!resolve_weight_meta(l.moe.shexp_down_w, tmp_b, sdm)) return false;
+        const auto* sgm = lookup(l.moe.shexp_gate_w);
+        const auto* sum = lookup(l.moe.shexp_up_w);
+        const auto* sdm = lookup(l.moe.shexp_down_w);
+        if (!sgm || !sum || !sdm || sgm->group_size != dm->group_size ||
+            sum->group_size != dm->group_size || sdm->group_size != dm->group_size) return false;
         out.has_shared = true;
-        out.sh_gate_w = sgm.w_offset;
-        out.sh_gate_q = sgm.q_offset;
-        out.sh_gate_bits = sgm.weight_bits;
-        out.sh_gate_sym_zp = sgm.sym_zp_bf16;
-        out.sh_up_w = sum.w_offset;
-        out.sh_up_q = sum.q_offset;
-        out.sh_up_bits = sum.weight_bits;
-        out.sh_up_sym_zp = sum.sym_zp_bf16;
-        out.sh_down_w = sdm.w_offset;
-        out.sh_down_q = sdm.q_offset;
-        out.sh_down_bits = sdm.weight_bits;
-        out.sh_down_sym_zp = sdm.sym_zp_bf16;
+        out.sh_gate_w = sgm->w_offset;
+        out.sh_gate_q = sgm->q_offset;
+        out.sh_gate_bits = sgm->weight_bits;
+        out.sh_gate_sym_zp = sgm->sym_zp_bf16;
+        out.sh_up_w = sum->w_offset;
+        out.sh_up_q = sum->q_offset;
+        out.sh_up_bits = sum->weight_bits;
+        out.sh_up_sym_zp = sum->sym_zp_bf16;
+        out.sh_down_w = sdm->w_offset;
+        out.sh_down_q = sdm->q_offset;
+        out.sh_down_bits = sdm->weight_bits;
+        out.sh_down_sym_zp = sdm->sym_zp_bf16;
         if (l.moe.shexp_gate_inp_w != nullptr) {
+            if (l.moe.shexp_gate_inp_w->buffer != l.attn_norm_w->buffer) return false;
             out.has_shared_gate = true;
+            out.sh_gate_bf16 = l.moe.shexp_gate_inp_w->type == GGML_TYPE_BF16;
             out.sh_gate_inp = wbuf0->offset_of(l.moe.shexp_gate_inp_w);
         }
     }
@@ -4386,7 +4830,12 @@ const MoeAuxPack& ensure_moe_aux_pack(Cv84x6BufferContext* wbuf0,
             if (o.router_is_bf16) upload_float_as_bf16(l.moe.gate_inp_w, o.router_w_bf16_off);
             if (l.moe.exp_probs_b != nullptr) {
                 o.exp_probs_b_host = fetch_tensor_as_f32_flat(l.moe.exp_probs_b);
-                if (o.has_exp_probs_b && o.exp_probs_b_host.size() >= l.moe.n_experts) {
+                if (o.exp_probs_b_host.size() < l.moe.n_experts ||
+                    !std::all_of(o.exp_probs_b_host.begin(), o.exp_probs_b_host.end(),
+                                 [](float v) { return std::isfinite(v); })) {
+                    throw std::domain_error("invalid MoE router bias");
+                }
+                if (o.has_exp_probs_b) {
                     aux_ion.upload(o.exp_probs_b_host.data(),
                                    static_cast<size_t>(l.moe.n_experts) * sizeof(float),
                                    static_cast<size_t>(o.exp_probs_b_off));
@@ -4405,8 +4854,8 @@ const MoeAuxPack& ensure_moe_aux_pack(Cv84x6BufferContext* wbuf0,
     return it->second;
 }
 
-// Collision-free 16-tag KV layout for MoE CB / Multi-Stream (avoids tag 11=router_ion, tag 13=aux_ion!)
-constexpr uint8_t kMoeMultiKvReadTags[GqaAttentionConfig::kMaxTagStreams]  = {5, 6, 7, 8, 14, 15, 16, 17};
+// Keep the KV rows distinct from router (11), aux (13) and GDN (14,15) even in a single launch.
+constexpr uint8_t kMoeMultiKvReadTags[GqaAttentionConfig::kMaxTagStreams]  = {5, 6, 7, 8, 16, 17, 18, 19};
 constexpr uint8_t kMoeMultiKvWriteTags[GqaAttentionConfig::kMaxTagStreams] = {22, 23, 24, 25, 26, 27, 28, 29};
 
 MoeDecodeMode parse_moe_decode_mode() {
@@ -4421,11 +4870,96 @@ MoeDecodeMode parse_moe_decode_mode() {
     return MoeDecodeMode::ZeroBubble;
 }
 
+// One permutation describes the gather into expert-major order, the
+// inverse permutation and the FP32 weights are token-major per output term.
+void upload_moe_routes(Cv84x6BackendContext& ctx, const MoeRouteResult& route, uint64_t base,
+                       const MoeScratchLayout& layout, MoeFfnPrefillConfig& pc) {
+    const uint32_t M = route.M, K = route.top_k;
+    const size_t bytes = static_cast<size_t>(M) * K * sizeof(float);
+    const bool mapped = ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped();
+    const bool gather = mapped && M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_GATHER");
+    const bool scatter = mapped && M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_SCATTER");
+    auto* mem = mapped ? static_cast<uint8_t*>(ctx.neuron_ion.map()) + base : nullptr;
+    std::vector<float> host;
+    if (!mapped) host.resize(static_cast<size_t>(M) * K);
+    auto* weights = mapped ? reinterpret_cast<float*>(mem + layout.routing_w_t) : host.data();
+    auto* rows = scatter ? reinterpret_cast<uint32_t*>(mem + layout.scatter_t) : nullptr;
+    for (uint32_t k = 0; k < K; ++k) {
+        for (uint32_t m = 0; m < M; ++m) {
+            const size_t out = static_cast<size_t>(k) * M + m;
+            const size_t in = static_cast<size_t>(m) * K + k;
+            weights[out] = route.expert_weights[in];
+            if (rows) rows[out] = route.scatter_pos[in];
+        }
+    }
+    pc.offset_routing_w_t = base + layout.routing_w_t;
+    if (gather) {
+        std::memcpy(mem + layout.gather_tok, route.gather_tok.data(), bytes);
+        pc.offset_gather_tok = base + layout.gather_tok;
+        pc.direct_gather = M >= 64 && pc.hidden_size <= UINT16_MAX && pc.hidden_size % (kEuBytes / 2) == 0 &&
+                           !env_flag("CV84X6_MOE_NO_DIRECT_INPUT");
+    }
+    if (scatter) pc.offset_scatter_t = base + layout.scatter_t;
+    if (mapped) {
+        const size_t last = scatter ? layout.scatter_t : (gather ? layout.gather_tok : layout.routing_w_t);
+        ctx.neuron_ion.flush(pc.offset_routing_w_t, last - layout.routing_w_t + bytes);
+    } else {
+        ctx.neuron_ion.upload(host.data(), bytes, pc.offset_routing_w_t);
+    }
+}
+
+// Shared experts use the same weight planes and scratch addresses for
+// batched decode, ordinary prefill and HC/QSA graphs.
+MoeFfnPrefillConfig shared_expert_config(const MatchedLlmGraph& g, size_t i,
+                                         const ResolvedMoeWeights& mw, uint32_t rows,
+                                         const NeuronLayout& nlayout,
+                                         const MoeScratchLayout& mscratch) {
+    const uint64_t moe_base = nlayout.total_bytes;
+    const auto& l = g.layers[i];
+    MoeFfnPrefillConfig sc;
+    sc.M = rows;
+    sc.hidden_size = g.hidden_size;
+    sc.ffn_exp_size = l.moe.ffn_exp_size;
+    sc.group_size = mw.group_size;
+    sc.tag_weights = kTagLayerWeights;
+    sc.has_shared_expert = true;
+    sc.has_shared_gate = mw.has_shared_gate;
+    sc.ffn_shexp_size = l.moe.ffn_shexp_size;
+    sc.shexp_gate_bits = mw.sh_gate_bits;
+    sc.shexp_up_bits = mw.sh_up_bits;
+    sc.shexp_down_bits = mw.sh_down_bits;
+    sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
+    sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
+    sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
+    sc.offset_shexp_gate_w = mw.sh_gate_w;
+    sc.offset_shexp_gate_q = mw.sh_gate_q;
+    sc.offset_shexp_up_w = mw.sh_up_w;
+    sc.offset_shexp_up_q = mw.sh_up_q;
+    sc.offset_shexp_down_w = mw.sh_down_w;
+    sc.offset_shexp_down_q = mw.sh_down_q;
+    sc.offset_shexp_gate_inp = mw.sh_gate_inp;
+    sc.shared_gate_bf16 = mw.sh_gate_bf16;
+    sc.tag_act = kTagActNeuron;
+    sc.offset_norm_x = nlayout.norm;
+    sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
+    sc.offset_shexp_out = moe_base + mscratch.shexp_out;
+    sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
+    sc.emit_start_barrier = false;
+    sc.emit_end_barrier = true;
+    return sc;
+}
+
 struct MoeAttnCbParams {
+    // A verify batch can have M KV writes but just one recurrent sequence.
+    std::array<uint32_t, GqaAttentionConfig::kMaxTagStreams> accepted{};
+    bool keep = false;
+    uint64_t replay_key = 0;
+    uint32_t index_streams = 0;
     uint32_t fa_n_streams = 1;
     bool fa_per_stream_kv_read = false;
     bool fa_per_token_kv_write = false;
     std::vector<KvWriteRun> fa_kv_write_runs;
+    bool fa_causal_suffix = false;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
@@ -4493,6 +5027,7 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.rms_eps = l.attn_norm_eps;
     tcfg.is_gdn = l.is_gdn;
     tcfg.gdn_chunkwise_wy = true;
+    tcfg.gdn_serial_short = l.is_gdn && consistent_short_gdn(g);
     tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
     tcfg.gdn_num_v_heads = l.gdn_num_v_heads;
     tcfg.gdn_head_dim = l.gdn_head_dim;
@@ -4508,6 +5043,7 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.fa_per_stream_kv_read = cb.fa_per_stream_kv_read;
     tcfg.fa_per_token_kv_write = cb.fa_per_token_kv_write;
     tcfg.fa_kv_write_runs = cb.fa_kv_write_runs;
+    tcfg.fa_causal_suffix = cb.fa_causal_suffix;
     for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
         tcfg.fa_kv_read_tags[s] = cb.fa_per_stream_kv_read ? kMoeMultiKvReadTags[s] : kTagKvKRead;
         tcfg.fa_kv_write_tags[s] = cb.fa_per_token_kv_write ? kMoeMultiKvWriteTags[s] : kTagKvKWrite;
@@ -4540,6 +5076,18 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
         woff.ssm_norm_w = wbuf0->offset_of(l.gdn_ssm_norm);
         tcfg.gdn_conv_layer_offset = gdn_conv4_layer_off;
         tcfg.gdn_rec_layer_offset = rec_buf->offset_of(l.gdn_ssm_states_all);
+        if (l.gdn_is_replay) {
+            tcfg.gdn_is_replay = true;
+            tcfg.gdn_replay_keep = cb.keep;
+            tcfg.gdn_replay_n_pend = l.gdn_replay_n_pend;
+            std::copy(cb.accepted.begin(), cb.accepted.end(), tcfg.gdn_replay_n_rep);
+            tcfg.gdn_spk_slot_stride = l.gdn_spk->nb[1];
+            tcfg.gdn_spv_slot_stride = l.gdn_spv->nb[1];
+            tcfg.gdn_spgb_slot_stride = l.gdn_spgb->nb[1];
+            tcfg.gdn_spk_layer_offset = rec_buf->offset_of(l.gdn_spk);
+            tcfg.gdn_spv_layer_offset = rec_buf->offset_of(l.gdn_spv);
+            tcfg.gdn_spgb_layer_offset = rec_buf->offset_of(l.gdn_spgb);
+        }
     } else {
         bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp);
         bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp);
@@ -4567,13 +5115,8 @@ void fill_moe_attn_layer_cfg(const Cv84x6BackendContext& ctx,
     tcfg.weights = woff;
 }
 
-void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
-                                const MatchedLlmGraph& g,
-                                size_t i,
-                                uint32_t M,
-                                const NeuronLayout& nlayout,
-                                const MoeAuxPack& aux,
-                                uint16_t& msg) {
+MoeRouterConfig moe_router_config(const MatchedLlmGraph& g, size_t i, uint32_t M,
+                                    const NeuronLayout& nlayout, const MoeAuxPack& aux) {
     const auto& l = g.layers[i];
     const auto& ao = aux.layers[i];
     MoeRouterConfig rc;
@@ -4607,10 +5150,492 @@ void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
         rc.offset_scale_zp = rm.q_offset;
     }
     rc.emit_end_barrier = true;
+    return rc;
+}
+
+MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack& aux,
+                                     size_t i, const NeuronLayout& nlayout) {
+    const auto& moe = g.layers[i].moe;
+    const auto src = moe_router_config(g, i, 1, nlayout, aux);
+    MoeRouterTopKConfig r;
+    r.hidden_size = src.hidden_size;
+    r.n_experts = src.n_experts;
+    r.top_k = moe.top_k;
+    r.gating_func = src.gating_func;
+    r.normalize_weights = moe.normalize_weights;
+    r.norm_eps = moe.norm_eps;
+    r.clamp_min = moe.clamp_min;
+    r.weights_scale = moe.weights_scale;
+    r.has_exp_probs_bias = aux.layers[i].has_exp_probs_b;
+    r.compensated_norm = r.normalize_weights && !r.has_exp_probs_bias &&
+        r.gating_func == MoeGatingFunc::Softmax && r.norm_eps == 0.0f &&
+        r.clamp_min * r.n_experts <= 0.5f && consistent_short_gdn(g);
+    r.tag_input = src.tag_input;
+    r.offset_input = src.offset_input;
+    r.weight_is_quantized = src.weight_is_quantized;
+    r.weight_bits = src.weight_bits;
+    r.group_size = src.group_size;
+    r.sym_zp_bf16 = src.sym_zp_bf16;
+    r.tag_weight = src.tag_weight;
+    r.tag_scale_zp = src.tag_scale_zp;
+    r.offset_weight = src.offset_weight;
+    r.offset_scale_zp = src.offset_scale_zp;
+    r.tag_aux = 13u;
+    r.offset_iota_u32 = aux.iota_u32_off;
+    r.offset_exp_probs_bias = aux.layers[i].exp_probs_b_off;
+    return r;
+}
+
+MoeFfnOnChipDecodeConfig make_gather_ffn(const MatchedLlmGraph& g, size_t i,
+                                         const ResolvedMoeWeights& mw, const NeuronLayout& nlayout,
+                                         const MoeScratchLayout& mscratch, const MoeRouterTopKConfig& rtk,
+                                         uint32_t p2_tn, bool fuse_residual) {
+    const auto& l = g.layers[i];
+    const uint64_t moe_base = nlayout.total_bytes;
+    MoeFfnOnChipDecodeConfig omc;
+    omc.hidden_size = g.hidden_size;
+    omc.ffn_exp_size = l.moe.ffn_exp_size;
+    omc.n_experts = l.moe.n_experts;
+    omc.top_k = l.moe.top_k;
+    omc.group_size = mw.group_size;
+    omc.gate_bits = mw.gate_bits;
+    omc.up_bits = mw.up_bits;
+    omc.down_bits = mw.down_bits;
+    omc.gate_sym_zp = mw.gate_sym_zp;
+    omc.up_sym_zp = mw.up_sym_zp;
+    omc.down_sym_zp = mw.down_sym_zp;
+    omc.tag_weights = kTagLayerWeights;
+    omc.gate_sliced = mw.gate_sliced;
+    omc.up_sliced = mw.up_sliced;
+    omc.down_sliced = mw.down_sliced;
+    omc.tag_routing = kTagActNeuron;
+    omc.has_shared_expert = mw.has_shared;
+    omc.has_shared_gate = mw.has_shared_gate;
+    omc.ffn_shexp_size = l.moe.ffn_shexp_size;
+    omc.shexp_gate_bits = mw.sh_gate_bits;
+    omc.shexp_up_bits = mw.sh_up_bits;
+    omc.shexp_down_bits = mw.sh_down_bits;
+    omc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
+    omc.shexp_up_sym_zp = mw.sh_up_sym_zp;
+    omc.shexp_down_sym_zp = mw.sh_down_sym_zp;
+    omc.tag_shexp_weights = kTagLayerWeights;
+    omc.offset_shexp_gate_w = mw.sh_gate_w;
+    omc.offset_shexp_gate_q = mw.sh_gate_q;
+    omc.offset_shexp_up_w = mw.sh_up_w;
+    omc.offset_shexp_up_q = mw.sh_up_q;
+    omc.offset_shexp_down_w = mw.sh_down_w;
+    omc.offset_shexp_down_q = mw.sh_down_q;
+    omc.offset_shexp_gate_inp = mw.sh_gate_inp;
+    omc.shared_gate_bf16 = mw.sh_gate_bf16;
+    omc.tag_act = kTagActNeuron;
+    omc.offset_moe_swiglu = moe_base + mscratch.packed_swiglu;
+    omc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
+    omc.fuse_residual_add = fuse_residual;
+    omc.max_phase2_tn = p2_tn;
+    omc.emit_start_barrier = false;
+    omc.emit_end_barrier = true;
+    omc.offset_top_idx_eu = rtk.offset_top_idx_eu;
+    omc.offset_top_w_eu = rtk.offset_top_w_eu;
+    omc.offset_norm_x = nlayout.norm;
+    omc.offset_hidden = nlayout.hidden;
+    return omc;
+}
+
+void check_route_guard(const MatchedLlmGraph& g, const float* guard,
+                       size_t score_bytes, size_t guard_stride) {
+    const auto finite = [](float v) { return std::isfinite(v); };
+    for (const auto& layer : g.layers) {
+        const float* weights = guard + score_bytes / sizeof(float);
+        if (!std::all_of(guard, guard + g.M * layer.moe.n_experts, finite) ||
+            !std::all_of(weights, weights + g.M * layer.moe.top_k * (kEuBytes / sizeof(float)), finite)) {
+            throw std::domain_error("non-finite on-chip MoE route");
+        }
+        guard += guard_stride / sizeof(float);
+    }
+}
+
+void emit_moe_layer_router_step(MultiCoreCmdBuffer& cmd,
+                                const MatchedLlmGraph& g,
+                                size_t i,
+                                uint32_t M,
+                                const NeuronLayout& nlayout,
+                                const MoeAuxPack& aux,
+                                uint16_t& msg) {
+    MoeRouterConfig rc = moe_router_config(g, i, M, nlayout, aux);
     rc.barrier_msg_id = msg;
     msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
     emit_moe_router_4core(cmd, rc);
 }
+
+// Apply the same recurrent permutation to S, convolution history, optional
+// replay tensors and the embedding convolution. The normal decode path with
+// rows already in place allocates nothing and submits nothing.
+static bool sync_recurrent_states(Cv84x6BackendContext& ctx, BareRuntime& rt, Cv84x6BufferContext& buf,
+                                  const MatchedLlmGraph& g, const MatchedLlmLayer& first,
+                                  uint32_t rows, uint64_t conv_pitch, bool replay,
+                                  uint64_t ple_pitch = 0) {
+    uint32_t count = 0;
+    if (!first.gdn_rs_in_place && first.gdn_s_copy) {
+        if (first.gdn_s_copy->ne[0] < 0 || first.gdn_s_copy->ne[0] > rows) return false;
+        count = static_cast<uint32_t>(first.gdn_s_copy->ne[0]);
+        ctx.host_scopy_buf.resize(count);
+        if (count && !read_tensor_to_host(first.gdn_s_copy, ctx.host_scopy_buf.data(),
+                                          size_t(count) * sizeof(int32_t))) return false;
+    }
+    if (!count && first.gdn_rs_zero < 0) {
+        // Synthetic graphs without build_rs may start from cell zero.
+        // A physical cell number never licenses clearing other live slots.
+        if (!replay && !first.gdn_s_copy && rows == 1 && ctx.host_kidxs_buf[0] == 0) {
+            buf.gdn_conv4_shadow.zero();
+            if (ple_pitch) buf.ple_conv_shadow.zero();
+        }
+        return true;
+    }
+    const detail::RecurrentMove move(rows, first.gdn_rs_zero, first.gdn_rs_head,
+                                    ctx.host_scopy_buf.data(), count);
+    if (move.writes.empty()) return true;
+    MultiCoreCmdBuffer cmd(rt.topology());
+    cmd.emit_all_cores_barrier(0x18);
+    const bool packed = !env_flag("CV84X6_GDN_FP32_STATE");
+    auto tensor = [&](const ggml_tensor* t, bool half = false) {
+        const uint64_t pitch = t->nb[1];
+        move.emit(cmd, 4, buf.offset_of(t), buf.ion.size(), pitch, half ? pitch / 2 : pitch);
+    };
+    uint64_t conv_offset = 0;
+    for (const auto& layer : g.layers) {
+        if (!layer.is_gdn) continue;
+        tensor(layer.gdn_ssm_states_all, packed);
+        if (replay) {
+            tensor(layer.gdn_conv_states_all);
+            tensor(layer.gdn_spk);
+            tensor(layer.gdn_spv);
+            tensor(layer.gdn_spgb);
+        } else {
+            move.emit(cmd, 5, conv_offset, buf.gdn_conv4_shadow.size(), conv_pitch, conv_pitch);
+            conv_offset += rows * conv_pitch;
+        }
+    }
+    if (ple_pitch) move.emit(cmd, 6, 0, buf.ple_conv_shadow.size(), ple_pitch, ple_pitch);
+    cmd.emit_all_cores_barrier(0x19);
+    cmd.finalize();
+    const auto program = detail::StaticProgram::upload(rt, cmd, ctx.opt_mmap_ion);
+    MultiFullnetRequest req;
+    req.inputs.push_back({buf.ion.device_addr(), make_tagged_addr(4, 0), 0});
+    if (!replay) req.inputs.push_back({buf.gdn_conv4_shadow.device_addr(), make_tagged_addr(5, 0), 0});
+    if (ple_pitch) req.inputs.push_back({buf.ple_conv_shadow.device_addr(), make_tagged_addr(6, 0), 0});
+    program.fill_request(req);
+    rt.launch_sync(req);
+    ctx.stats.multi_fullnet_launches++;
+    return true;
+}
+
+// Dense and routed blocks must own the same recurrent history, including
+// partially accepted speculative steps. Addresses are rebound per graph.
+// Layer offsets below are in recurrent-layer order, excluding FA layers.
+struct RecurrentBatch {
+    std::vector<uint64_t> gdn_conv4_layer_offs;
+    uint64_t gdn_conv4_base = 0;
+    uint32_t gdn_n_seqs = 1;
+    uint32_t gdn_rs_head = 0;
+    uint64_t gdn_conv4_slot_bytes = 0;
+    uint64_t gdn_rec_slot_bytes = 0;
+    bool gdn_is_replay = false;
+    bool gdn_replay_keep = false;
+    uint32_t gdn_replay_n_pend = 0;
+    uint32_t gdn_replay_n_rep[GqaAttentionConfig::kMaxTagStreams] = {};
+    uint64_t gdn_spk_slot_bytes = 0;
+    uint64_t gdn_spv_slot_bytes = 0;
+    uint64_t gdn_spgb_slot_bytes = 0;
+
+    bool prepare(Cv84x6BackendContext& ctx, BareRuntime* rt, Cv84x6BufferContext* rec_buf,
+                 const MatchedLlmGraph& g, const MatchedLlmLayer* first_gdn,
+                 size_t n_gdn_layers, uint32_t gdn_conv_dim) {
+        if (!n_gdn_layers) return true;
+        if (!first_gdn || !rec_buf) return false;
+        gdn_is_replay = first_gdn->gdn_is_replay;
+        gdn_replay_keep = gdn_is_replay && first_gdn->gdn_replay_keep;
+        gdn_replay_n_pend = gdn_is_replay ? first_gdn->gdn_replay_n_pend : 0u;
+        gdn_n_seqs = first_gdn->gdn_n_seqs;
+        gdn_rs_head = first_gdn->gdn_rs_head;
+        const uint32_t gdn_n_rows = static_cast<uint32_t>(std::max<int64_t>(1, first_gdn->gdn_ssm_states_all->ne[1]));
+        gdn_rec_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_ssm_states_all->nb[1]);
+        if (!gdn_n_seqs || gdn_n_seqs > gdn_n_rows || gdn_rs_head > gdn_n_rows - gdn_n_seqs) return false;
+
+        if (gdn_is_replay) {
+            if (!first_gdn->gdn_spk || !first_gdn->gdn_spv || !first_gdn->gdn_spgb || !first_gdn->gdn_rep_n) {
+                return false;
+            }
+            if (gdn_n_seqs > GqaAttentionConfig::kMaxTagStreams) return false;
+            ctx.host_rep_n_buf.resize(gdn_n_seqs);
+            if (!read_tensor_to_host(first_gdn->gdn_rep_n, ctx.host_rep_n_buf.data(),
+                                     gdn_n_seqs * sizeof(int32_t))) {
+                return false;
+            }
+            for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
+                if (ctx.host_rep_n_buf[s] < 0 ||
+                    static_cast<uint32_t>(ctx.host_rep_n_buf[s]) > gdn_replay_n_pend) {
+                    return false;
+                }
+                gdn_replay_n_rep[s] = static_cast<uint32_t>(ctx.host_rep_n_buf[s]);
+            }
+            gdn_conv4_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_conv_states_all->nb[1]);
+            gdn_spk_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spk->nb[1]);
+            gdn_spv_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spv->nb[1]);
+            gdn_spgb_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spgb->nb[1]);
+            gdn_conv4_base = rec_buf->base_addr;
+            {
+                std::lock_guard<std::mutex> lk(rec_buf->mu);
+                if (ctx.opt_mmap_ion && !rec_buf->ion.is_mapped()) {
+                    rec_buf->ion.map();
+                }
+                for (const auto& l : g.layers) {
+                    if (!l.is_gdn) continue;
+                    if (!l.gdn_is_replay || l.gdn_replay_keep != gdn_replay_keep ||
+                        l.gdn_replay_n_pend != gdn_replay_n_pend || l.gdn_n_seqs != gdn_n_seqs ||
+                        !l.gdn_spk || !l.gdn_spv || !l.gdn_spgb ||
+                        l.gdn_spk->nb[1] != gdn_spk_slot_bytes || l.gdn_spv->nb[1] != gdn_spv_slot_bytes ||
+                        l.gdn_spgb->nb[1] != gdn_spgb_slot_bytes) return false;
+                    gdn_conv4_layer_offs.push_back(rec_buf->offset_of(l.gdn_conv_states_all));
+                    if (!env_flag("CV84X6_GDN_FP32_STATE")) {
+                        const uint64_t s_boff = rec_buf->offset_of(l.gdn_ssm_states_all);
+                        if (rec_buf->gdn_rec_layouts.find(s_boff) == rec_buf->gdn_rec_layouts.end()) {
+                            GdnRecTensorLayout grl;
+                            grl.base_off = s_boff;
+                            grl.r_row_bytes = gdn_rec_slot_bytes;
+                            grl.end_off = s_boff + static_cast<uint64_t>(gdn_n_rows) * gdn_rec_slot_bytes;
+                            grl.n_rows = gdn_n_rows;
+                            rec_buf->gdn_rec_layouts[s_boff] = grl;
+                        }
+                    }
+                }
+            }
+        } else {
+            gdn_conv4_slot_bytes = align_up_sz(4ULL * gdn_conv_dim * sizeof(float), 4096u);
+            const size_t per_layer_conv4 = static_cast<size_t>(gdn_n_rows) * gdn_conv4_slot_bytes;
+            const size_t total_conv4 = n_gdn_layers * per_layer_conv4;
+
+            std::lock_guard<std::mutex> lk(rec_buf->mu);
+            if (ctx.opt_mmap_ion && !rec_buf->ion.is_mapped()) {
+                rec_buf->ion.map();
+            }
+            if (!rec_buf->gdn_conv4_shadow.valid() || rec_buf->gdn_conv4_shadow.size() < total_conv4) {
+                rec_buf->gdn_conv4_shadow = rt->alloc_ion(total_conv4);
+                if (ctx.opt_mmap_ion) rec_buf->gdn_conv4_shadow.map();
+                rec_buf->gdn_conv4_shadow.zero();
+            } else if (ctx.opt_mmap_ion && !rec_buf->gdn_conv4_shadow.is_mapped()) {
+                rec_buf->gdn_conv4_shadow.map();
+            }
+            gdn_conv4_base = rec_buf->gdn_conv4_shadow.device_addr();
+            size_t gi = 0;
+            for (const auto& l : g.layers) {
+                if (l.is_gdn) {
+                    uint64_t off = gi * per_layer_conv4;
+                    gdn_conv4_layer_offs.push_back(off);
+                    const uint64_t r_boff = rec_buf->offset_of(l.gdn_conv_states_all);
+                    rec_buf->gdn_conv4_offsets[r_boff] = off;
+                    if (rec_buf->gdn_conv_layouts.find(r_boff) == rec_buf->gdn_conv_layouts.end()) {
+                        GdnConvTensorLayout gcl;
+                        gcl.base_off = r_boff;
+                        gcl.r_row_bytes = static_cast<uint64_t>(l.gdn_conv_states_all->nb[1]);
+                        gcl.end_off = r_boff + static_cast<uint64_t>(gdn_n_rows) * gcl.r_row_bytes;
+                        gcl.shadow_base_off = off;
+                        gcl.shadow_slot_bytes = gdn_conv4_slot_bytes;
+                        gcl.conv_dim = gdn_conv_dim;
+                        gcl.n_rows = gdn_n_rows;
+                        rec_buf->gdn_conv_layouts[r_boff] = gcl;
+                    }
+                    if (!env_flag("CV84X6_GDN_FP32_STATE")) {
+                        const uint64_t s_boff = rec_buf->offset_of(l.gdn_ssm_states_all);
+                        if (rec_buf->gdn_rec_layouts.find(s_boff) == rec_buf->gdn_rec_layouts.end()) {
+                            GdnRecTensorLayout grl;
+                            grl.base_off = s_boff;
+                            grl.r_row_bytes = gdn_rec_slot_bytes;
+                            grl.end_off = s_boff + static_cast<uint64_t>(gdn_n_rows) * gdn_rec_slot_bytes;
+                            grl.n_rows = gdn_n_rows;
+                            rec_buf->gdn_rec_layouts[s_boff] = grl;
+                        }
+                    }
+                    ++gi;
+                }
+            }
+        }
+
+        if (!sync_recurrent_states(ctx, *rt, *rec_buf, g, *first_gdn, gdn_n_rows,
+                                   gdn_conv4_slot_bytes, gdn_is_replay)) return false;
+        return true;
+    }
+
+    void bind_pending(MultiFullnetRequest& req) const {
+        if (!gdn_is_replay) return;
+        auto bind = [&](uint8_t tag, uint64_t stride) {
+            req.inputs.push_back({gdn_conv4_base + gdn_rs_head * stride, make_tagged_addr(tag, 0), 0});
+        };
+        bind(kTagGdnSpk, gdn_spk_slot_bytes);
+        bind(kTagGdnSpv, gdn_spv_slot_bytes);
+        bind(kTagGdnSpgb, gdn_spgb_slot_bytes);
+    }
+};
+
+// The normalized target state is consumed by the draft even when the
+// caller requests only a subset of logits. Scatter before cropping rows.
+struct NextTokenRows {
+    Cv84x6BackendContext& ctx;
+    const MatchedLlmGraph& g;
+    Cv84x6BufferContext* wbuf0;
+
+    void attach_pending_logits(const ggml_tensor* lt, PendingLogitsEntry&& e) {
+        if (!lt || !lt->buffer) return;
+        auto* lb = g_buf_reg().find(lt->buffer);
+        if (!lb) return;
+        const uint64_t loff = lb->offset_of(lt);
+        e.backend_ctx = &ctx;
+        e.gen = ctx.pending_logits_gen;
+        std::lock_guard<std::mutex> lk(lb->mu);
+        lb->host_shadows.erase(loff);
+        lb->pending_logits[loff] = std::move(e);
+    }
+
+    // Helper: scatter FP32 normed hidden rows [n_rows, hidden_size] to h_nextn_dev and/or h_nextn_tensor
+    void scatter_h_nextn_f32(const float* norm_f32, uint32_t n_rows) {
+        if (n_rows == 0) return;
+        const size_t row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(float);
+        if (g.h_nextn_dev != nullptr && g.h_nextn_dev_idxs != nullptr) {
+            ctx.host_h_idxs_buf.resize(n_rows);
+            if (ggml_nelements(g.h_nextn_dev_idxs) != n_rows ||
+                !read_tensor_to_host(g.h_nextn_dev_idxs, ctx.host_h_idxs_buf.data(), n_rows * sizeof(int64_t))) {
+                throw std::runtime_error("invalid target hidden row indices");
+            }
+            {
+                auto* hbuf = g.h_nextn_dev->buffer ? g_buf_reg().find(g.h_nextn_dev->buffer) : nullptr;
+                const uint64_t max_rows = static_cast<uint64_t>(g.h_nextn_dev->ne[1]);
+                if (hbuf) {
+                    const uint64_t base_off = hbuf->offset_of(g.h_nextn_dev);
+                    const uint64_t stride_b = static_cast<uint64_t>(g.h_nextn_dev->nb[1]);
+                    uint8_t* hmap = ctx.opt_mmap_ion ? static_cast<uint8_t*>(hbuf->ion.map()) : nullptr;
+                    if (hmap) {
+                        for (uint32_t r = 0; r < n_rows; ++r) {
+                            const int64_t dst_r = ctx.host_h_idxs_buf[r];
+                            if (dst_r < 0 || static_cast<uint64_t>(dst_r) >= max_rows) continue;
+                            const uint64_t doff = base_off + static_cast<uint64_t>(dst_r) * stride_b;
+                            std::memcpy(hmap + doff, norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
+                            hbuf->ion.flush(doff, row_bytes);
+                        }
+                    } else {
+                        for (uint32_t r = 0; r < n_rows; ++r) {
+                            const int64_t dst_r = ctx.host_h_idxs_buf[r];
+                            if (dst_r < 0 || static_cast<uint64_t>(dst_r) >= max_rows) continue;
+                            const uint64_t doff = base_off + static_cast<uint64_t>(dst_r) * stride_b;
+                            hbuf->write_raw(doff, norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
+                        }
+                    }
+                    std::lock_guard<std::mutex> lk(hbuf->mu);
+                    hbuf->host_shadows.erase(base_off);
+                } else if (g.h_nextn_dev->data != nullptr) {
+                    auto* dst_base = static_cast<uint8_t*>(g.h_nextn_dev->data);
+                    const uint64_t stride_b = static_cast<uint64_t>(g.h_nextn_dev->nb[1]);
+                    for (uint32_t r = 0; r < n_rows; ++r) {
+                        const int64_t dst_r = ctx.host_h_idxs_buf[r];
+                        if (dst_r < 0 || static_cast<uint64_t>(dst_r) >= max_rows) continue;
+                        std::memcpy(dst_base + static_cast<uint64_t>(dst_r) * stride_b,
+                                    norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
+                    }
+                } else {
+                    throw std::runtime_error("missing target hidden row destination");
+                }
+            }
+        }
+        if (g.h_nextn_tensor != nullptr && g.h_nextn_dev == nullptr &&
+            static_cast<uint32_t>(g.h_nextn_tensor->ne[1]) == n_rows) {
+            write_tensor_from_host(g.h_nextn_tensor, norm_f32, n_rows * row_bytes, /*cache_only=*/true);
+        }
+    }
+
+    void materialize_h_nextn_from_ion_norm(const NeuronLayout& nl, uint32_t n_rows) {
+        if (g.h_nextn_dev == nullptr && g.h_nextn_tensor == nullptr) return;
+        const size_t n_elems = static_cast<size_t>(n_rows) * g.hidden_size;
+        ctx.host_f32_hnextn.resize(n_elems);
+        const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (m_neu) {
+            ctx.neuron_ion.invalidate(nl.norm, n_elems * sizeof(uint16_t));
+            bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(m_neu + nl.norm),
+                            ctx.host_f32_hnextn.data(), n_elems);
+        } else {
+            ctx.host_bf16_out.resize(n_elems);
+            ctx.neuron_ion.download(ctx.host_bf16_out.data(), n_elems * sizeof(uint16_t), nl.norm);
+            bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_hnextn.data(), n_elems);
+        }
+        scatter_h_nextn_f32(ctx.host_f32_hnextn.data(), n_rows);
+    }
+
+    void materialize_h_nextn_from_hidden_bf16(const uint16_t* hidden_bf16, uint32_t n_rows) {
+        if (g.h_nextn_dev == nullptr && g.h_nextn_tensor == nullptr) return;
+        if (!g.has_output_norm || !g.output_norm_w) return;
+        const uint32_t H = g.hidden_size;
+        std::vector<float> gamma(H);
+        wbuf0->read_raw(wbuf0->offset_of(g.output_norm_w), gamma.data(), H * sizeof(float));
+        ctx.host_f32_hnextn.resize(static_cast<size_t>(n_rows) * H);
+        auto run_rows = [&](size_t rb, size_t re) {
+            for (size_t r = rb; r < re; ++r) {
+                const uint16_t* src_r = hidden_bf16 + r * H;
+                float* dst_r = ctx.host_f32_hnextn.data() + r * H;
+                bf16_to_f32_range(src_r, dst_r, H);
+                double sum2 = 0.0;
+                for (uint32_t k = 0; k < H; ++k) {
+                    const double v = static_cast<double>(dst_r[k]);
+                    sum2 += v * v;
+                }
+                const float inv = 1.0f / std::sqrt(static_cast<float>(sum2 / H) + g.output_norm_eps);
+                for (uint32_t k = 0; k < H; ++k) {
+                    dst_r[k] = bf16_to_f32(f32_to_bf16(dst_r[k] * inv * gamma[k]));
+                }
+            }
+        };
+        if (n_rows >= 8u) {
+            g_thread_pool().parallel_for(n_rows, 4u, run_rows);
+        } else {
+            run_rows(0u, n_rows);
+        }
+        scatter_h_nextn_f32(ctx.host_f32_hnextn.data(), n_rows);
+    }
+
+    void publish(const NeuronLayout& layout) {
+        // Materialize h_nextn_dev eagerly ONLY when MTP dev buffer is active; otherwise attach zero-cost lazy hook!
+        if (g.h_nextn_dev != nullptr) {
+            materialize_h_nextn_from_ion_norm(layout, g.M);
+        } else if (g.h_nextn_tensor != nullptr && g.h_nextn_tensor->buffer != nullptr) {
+            PendingLogitsEntry hpe;
+            hpe.kind = PendingLogitsKind::ReadyNormIon;
+            hpe.n_outputs = g.M;
+            hpe.hidden_size = g.hidden_size;
+            hpe.vocab_size = g.hidden_size;
+            hpe.norm_ion_off = layout.norm;
+            hpe.structural_hash = g.structural_hash;
+            attach_pending_logits(g.h_nextn_tensor, std::move(hpe));
+        }
+    }
+
+    void prefill(bool need_h_nextn_all) {
+        if (need_h_nextn_all) {
+            materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.M);
+            if (g.inp_out_ids != nullptr && (g.has_output_norm || g.has_lm_head)) {
+                std::vector<uint16_t> gathered(static_cast<size_t>(g.n_outputs) * g.hidden_size, 0);
+                const size_t row_b = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
+                for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
+                    const int32_t tok = ctx.host_outids_buf[oi];
+                    if (tok >= 0 && static_cast<uint32_t>(tok) < g.M) {
+                        std::memcpy(gathered.data() + static_cast<size_t>(oi) * g.hidden_size,
+                                    ctx.pending_hidden_bf16.data() + static_cast<size_t>(tok) * g.hidden_size,
+                                    row_b);
+                    }
+                }
+                ctx.pending_hidden_bf16 = std::move(gathered);
+            }
+        }
+        if (g.has_output_norm && !g.has_lm_head && !need_h_nextn_all && g.n_outputs) {
+            materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.n_outputs);
+        }
+    }
+};
 
 enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                                const MatchedLlmGraph& g) {
@@ -4653,6 +5678,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         max_experts = std::max(max_experts, l.moe.n_experts);
         if (l.moe.top_k > 8u || moe_w[i].stride_gate != moe_w[i].stride_up) {
             all_fast_tag_shift = false;
+        }
+        if (moe_w[i].gate_sliced.enabled() || moe_w[i].up_sliced.enabled() || moe_w[i].down_sliced.enabled()) {
+            all_fast_tag_shift = false; // A strided tag cannot address even one sliced projection.
         }
         if (!moe_w[i].gate_sliced.enabled() || !moe_w[i].up_sliced.enabled() || !moe_w[i].down_sliced.enabled()) {
             all_moe_sliced = false;
@@ -4753,6 +5781,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     }
     if (has_kv_rows) {
         kv_rows_slices = static_cast<uint32_t>(std::max<int64_t>(1, first_fa->kv_rows->ne[1]));
+        if (first_fa->kv_rows->ne[0] != mask_cols || g.M % kv_rows_slices) return GGML_STATUS_FAILED;
         const size_t r_elems = static_cast<size_t>(first_fa->kv_rows->ne[0]) * kv_rows_slices;
         ctx.host_kv_rows_buf.resize(r_elems);
         if (!read_tensor_to_host(first_fa->kv_rows, ctx.host_kv_rows_buf.data(),
@@ -4760,83 +5789,18 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             return GGML_STATUS_FAILED;
         }
     }
+    const bool shifted = n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO") &&
+        kv_buf->remember_positions(max_seq, ctx.host_kidxs_buf, ctx.host_pos_buf);
 
-    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tok_list) -> uint32_t {
-        uint32_t max_col = 0;
-        for (uint32_t m : tok_list) {
-            uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[m] % max_seq);
-            max_col = std::max(max_col, local_c);
-        }
-        if (has_kq_mask && has_kv_rows) {
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (uint32_t m : tok_list) {
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && f16_to_f32(mrow[j]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(cell));
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            for (uint32_t m : tok_list) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                for (int c = static_cast<int>(mask_cols) - 1; c > static_cast<int>(max_col); --c) {
-                    if (f16_to_f32(mrow[c]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(c));
-                        break;
-                    }
-                }
-            }
-        }
-        return std::min(max_col, max_seq - 1u);
+    const detail::AttentionMask mask_view(ctx.host_kidxs_buf.data(),
+                                          has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+                                          has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr,
+                                          max_seq, mask_cols, g.M, kv_rows_slices);
+    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tokens) {
+        return mask_view.last(tokens.size(), [&](size_t i) { return tokens[i]; });
     };
-
-    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tok_list,
-                                         uint32_t kv_bucket, float* mask_out) {
-        const size_t total = tok_list.size() * kv_bucket;
-        if (has_kq_mask && has_kv_rows) {
-            std::fill(mask_out, mask_out + total, -1e9f);
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < kv_bucket) {
-                        float v = f16_to_f32(mrow[j]);
-                        dst[cell] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            const uint32_t copy_c = std::min(mask_cols, kv_bucket);
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < copy_c; ++c) {
-                    float v = f16_to_f32(mrow[c]);
-                    dst[c] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                }
-                for (uint32_t c = copy_c; c < kv_bucket; ++c) {
-                    dst[c] = -1e9f;
-                }
-            }
-        } else {
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                uint32_t local_p = static_cast<uint32_t>(ctx.host_kidxs_buf[tok_list[idx]] % max_seq);
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < kv_bucket; ++c) {
-                    dst[c] = (c <= local_p) ? 0.0f : -1e9f;
-                }
-            }
-        }
+    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tokens, uint32_t bucket, float* out) {
+        for (size_t i = 0; i < tokens.size(); ++i) mask_view.fill(tokens[i], bucket, out + i * bucket);
     };
 
     auto ensure_ion = [&](IonBuffer& buf, size_t need) {
@@ -4856,147 +5820,19 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     const MoeAuxPack& aux = ensure_moe_aux_pack(wbuf0, *rt, g);
     const uint64_t aux_base = aux.aux_ion.device_addr();
 
-    // Prepare multi-slot GDN 4-row conv state shadow + BF16 rec state registration + atomic slot sync!
-    std::vector<uint64_t> gdn_conv4_layer_offs(g.layers.size(), 0);
-    uint64_t gdn_conv4_base = 0;
-    uint32_t gdn_n_seqs = 1;
-    uint32_t gdn_rs_head = 0;
-    uint64_t gdn_conv4_slot_bytes = 0;
-    uint64_t gdn_rec_slot_bytes = 0;
-    if (n_gdn_layers > 0) {
-        gdn_n_seqs = first_gdn->gdn_n_seqs;
-        gdn_rs_head = first_gdn->gdn_rs_head;
-        const uint32_t gdn_n_rows = static_cast<uint32_t>(std::max<int64_t>(1, first_gdn->gdn_ssm_states_all->ne[1]));
-        gdn_rec_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_ssm_states_all->nb[1]);
-        gdn_conv4_slot_bytes = align_up_sz(4ULL * gdn_conv_dim * sizeof(float), 4096u);
-        const size_t per_layer_conv4 = static_cast<size_t>(gdn_n_rows) * gdn_conv4_slot_bytes;
-        const size_t total_conv4 = n_gdn_layers * per_layer_conv4;
-        if (gdn_rs_head + gdn_n_seqs > gdn_n_rows) return GGML_STATUS_FAILED;
-
-        {
-            std::lock_guard<std::mutex> lk(rec_buf->mu);
-            if (!rec_buf->gdn_conv4_shadow.valid() || rec_buf->gdn_conv4_shadow.size() < total_conv4) {
-                rec_buf->gdn_conv4_shadow = rt->alloc_ion(total_conv4);
-                if (ctx.opt_mmap_ion) rec_buf->gdn_conv4_shadow.map();
-                rec_buf->gdn_conv4_shadow.zero();
-            } else if (ctx.opt_mmap_ion && !rec_buf->gdn_conv4_shadow.is_mapped()) {
-                rec_buf->gdn_conv4_shadow.map();
-            }
-            gdn_conv4_base = rec_buf->gdn_conv4_shadow.device_addr();
-            size_t gi = 0;
-            for (size_t i = 0; i < g.layers.size(); ++i) {
-                if (!g.layers[i].is_gdn) continue;
-                const auto& l = g.layers[i];
-                uint64_t off = gi * per_layer_conv4;
-                gdn_conv4_layer_offs[i] = off;
-                const uint64_t r_boff = rec_buf->offset_of(l.gdn_conv_states_all);
-                rec_buf->gdn_conv4_offsets[r_boff] = off;
-                if (rec_buf->gdn_conv_layouts.find(r_boff) == rec_buf->gdn_conv_layouts.end()) {
-                    GdnConvTensorLayout gcl;
-                    gcl.base_off = r_boff;
-                    gcl.r_row_bytes = static_cast<uint64_t>(l.gdn_conv_states_all->nb[1]);
-                    gcl.end_off = r_boff + static_cast<uint64_t>(gdn_n_rows) * gcl.r_row_bytes;
-                    gcl.shadow_base_off = off;
-                    gcl.shadow_slot_bytes = gdn_conv4_slot_bytes;
-                    gcl.conv_dim = gdn_conv_dim;
-                    gcl.n_rows = gdn_n_rows;
-                    rec_buf->gdn_conv_layouts[r_boff] = gcl;
-                }
-                if (!env_flag("CV84X6_GDN_FP32_STATE")) {
-                    const uint64_t s_boff = rec_buf->offset_of(l.gdn_ssm_states_all);
-                    if (rec_buf->gdn_rec_layouts.find(s_boff) == rec_buf->gdn_rec_layouts.end()) {
-                        GdnRecTensorLayout grl;
-                        grl.base_off = s_boff;
-                        grl.r_row_bytes = gdn_rec_slot_bytes;
-                        grl.end_off = s_boff + static_cast<uint64_t>(gdn_n_rows) * gdn_rec_slot_bytes;
-                        grl.n_rows = gdn_n_rows;
-                        rec_buf->gdn_rec_layouts[s_boff] = grl;
-                    }
-                }
-                ++gi;
-            }
-        }
-
-        // Exact llama_memory_recurrent slot sync (rs_zero + s_copy -> rs_head) before GDN!
-        const int32_t rs_zero = first_gdn->gdn_rs_zero;
-        const bool need_zero = (rs_zero >= 0 && static_cast<uint32_t>(rs_zero) < gdn_n_rows);
-        bool need_copy = false;
-        uint32_t n_rs = 0;
-        if (!first_gdn->gdn_rs_in_place && first_gdn->gdn_s_copy != nullptr) {
-            n_rs = static_cast<uint32_t>(first_gdn->gdn_s_copy->ne[0]);
-            if (n_rs > 0 && gdn_rs_head + n_rs <= gdn_n_rows) {
-                ctx.host_scopy_buf.resize(n_rs);
-                if (!read_tensor_to_host(first_gdn->gdn_s_copy, ctx.host_scopy_buf.data(),
-                                         n_rs * sizeof(int32_t))) {
-                    return GGML_STATUS_FAILED;
-                }
-                for (uint32_t k = 0; k < n_rs; ++k) {
-                    if (ctx.host_scopy_buf[k] != static_cast<int32_t>(gdn_rs_head + k)) {
-                        need_copy = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (need_zero || need_copy) {
-            if (need_copy) {
-                ensure_ion(ctx.gdn_sync_rec_scratch, static_cast<size_t>(n_rs) * gdn_rec_slot_bytes);
-                ensure_ion(ctx.gdn_sync_conv_scratch, static_cast<size_t>(n_rs) * gdn_conv4_slot_bytes);
-            }
-            for (size_t i = 0; i < g.layers.size(); ++i) {
-                const auto& l = g.layers[i];
-                if (!l.is_gdn) continue;
-                const uint64_t rec_layer_off = rec_buf->offset_of(l.gdn_ssm_states_all);
-                const uint64_t conv_layer_off = gdn_conv4_layer_offs[i];
-                if (need_zero) {
-                    rec_buf->ion.zero_range(rec_layer_off + static_cast<size_t>(rs_zero) * gdn_rec_slot_bytes,
-                                            static_cast<size_t>(gdn_rec_slot_bytes));
-                    rec_buf->gdn_conv4_shadow.zero_range(
-                        conv_layer_off + static_cast<size_t>(rs_zero) * gdn_conv4_slot_bytes,
-                        static_cast<size_t>(gdn_conv4_slot_bytes));
-                }
-                if (need_copy) {
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            ctx.gdn_sync_rec_scratch.copy_from(
-                                rec_buf->ion, static_cast<size_t>(k) * gdn_rec_slot_bytes,
-                                rec_layer_off + static_cast<size_t>(src_slot) * gdn_rec_slot_bytes,
-                                static_cast<size_t>(gdn_rec_slot_bytes));
-                            ctx.gdn_sync_conv_scratch.copy_from(
-                                rec_buf->gdn_conv4_shadow, static_cast<size_t>(k) * gdn_conv4_slot_bytes,
-                                conv_layer_off + static_cast<size_t>(src_slot) * gdn_conv4_slot_bytes,
-                                static_cast<size_t>(gdn_conv4_slot_bytes));
-                        }
-                    }
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            rec_buf->ion.copy_from(
-                                ctx.gdn_sync_rec_scratch,
-                                rec_layer_off + static_cast<size_t>(dst_slot) * gdn_rec_slot_bytes,
-                                static_cast<size_t>(k) * gdn_rec_slot_bytes,
-                                static_cast<size_t>(gdn_rec_slot_bytes));
-                            rec_buf->gdn_conv4_shadow.copy_from(
-                                ctx.gdn_sync_conv_scratch,
-                                conv_layer_off + static_cast<size_t>(dst_slot) * gdn_conv4_slot_bytes,
-                                static_cast<size_t>(k) * gdn_conv4_slot_bytes,
-                                static_cast<size_t>(gdn_conv4_slot_bytes));
-                        }
-                    }
-                }
-            }
-            rt->sync_all();
-        } else if (g.M >= 1u && n_kv_streams == 1u && ctx.host_kidxs_buf[0] == 0 && gdn_n_seqs == 1u &&
-                   first_gdn->gdn_s_copy == nullptr) {
-            rec_buf->gdn_conv4_shadow.zero();
-        }
+    RecurrentBatch state;
+    if (!state.prepare(ctx, rt, rec_buf, g, first_gdn, n_gdn_layers, gdn_conv_dim)) {
+        return GGML_STATUS_FAILED;
     }
-
+    const auto gdn_n_seqs = state.gdn_n_seqs;
+    const auto gdn_rs_head = state.gdn_rs_head;
+    const auto gdn_conv4_base = state.gdn_conv4_base;
+    const auto gdn_conv4_slot_bytes = state.gdn_conv4_slot_bytes;
+    const auto gdn_rec_slot_bytes = state.gdn_rec_slot_bytes;
+    std::vector<uint64_t> gdn_conv4_layer_offs(g.layers.size(), 0);
+    for (size_t i = 0, gi = 0; i < g.layers.size(); ++i) {
+        if (g.layers[i].is_gdn) gdn_conv4_layer_offs[i] = state.gdn_conv4_layer_offs[gi++];
+    }
     const uint64_t gdn_conv4_run_base = gdn_conv4_base + static_cast<uint64_t>(gdn_rs_head) * gdn_conv4_slot_bytes;
     const uint64_t gdn_rec_run_base =
         (rec_buf ? rec_buf->base_addr : 0ULL) + static_cast<uint64_t>(gdn_rs_head) * gdn_rec_slot_bytes;
@@ -5041,7 +5877,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 
     ctx.host_outids_buf.clear();
     bool outids_identity = (g.n_outputs == g.M);
-    if (g.inp_out_ids != nullptr) {
+    if (g.inp_out_ids != nullptr && g.n_outputs != 0) {
         ctx.host_outids_buf.resize(g.n_outputs);
         if (!read_tensor_to_host(g.inp_out_ids, ctx.host_outids_buf.data(), g.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -5074,18 +5910,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     }
     ctx.pending_logits_gen++;
 
-    auto attach_pending_logits = [&](const ggml_tensor* lt, PendingLogitsEntry&& e) {
-        if (!lt || !lt->buffer) return;
-        auto* lb = g_buf_reg().find(lt->buffer);
-        if (!lb) return;
-        const uint64_t loff = lb->offset_of(lt);
-        e.backend_ctx = &ctx;
-        e.gen = ctx.pending_logits_gen;
-        std::lock_guard<std::mutex> lk(lb->mu);
-        lb->host_shadows.erase(loff);
-        lb->pending_logits[loff] = std::move(e);
-    };
-
+    NextTokenRows nextn{ctx, g, wbuf0};
     auto run_moe_sampling_tail = [&](uint32_t n_rows_avail) {
         if (!g.sampling_tail.valid || g.sampling_tail.sampled_token == nullptr || n_rows_avail == 0) return;
         const uint32_t r = std::min<uint32_t>(
@@ -5178,7 +6003,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                          double& out_up_ms,
                                          size_t& out_bdc_b,
                                          size_t& out_gdma_b,
-                                         bool do_prof) {
+                                         bool do_prof,
+                                         const MultiCoreCmdBuffer* tail = nullptr) {
         auto now_ms = []() {
             return std::chrono::duration<double, std::milli>(
                        std::chrono::steady_clock::now().time_since_epoch())
@@ -5199,15 +6025,29 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             std::array<size_t, kCoreNum> bdc_cap{}, gdma_cap{};
             estimate_moe_ffn_prefill_bytes(pc, route, bdc_cap, gdma_cap, nc);
             for (uint32_t c = 0; c < nc; ++c) {
-                ensure_ion(bdc_pool[c], std::max<size_t>(bdc_cap[c], 65536u));
-                ensure_ion(gdma_pool[c], std::max<size_t>(gdma_cap[c], 65536u));
+                ensure_ion(bdc_pool[c], std::max<size_t>(bdc_cap[c], 65536u) + (tail ? tail->core(c).bdc_size() : 0));
+                ensure_ion(gdma_pool[c], std::max<size_t>(gdma_cap[c], 65536u) + (tail ? tail->core(c).gdma_size() : 0));
                 uint8_t* bp = static_cast<uint8_t*>(bdc_pool[c].map());
                 uint8_t* gp = static_cast<uint8_t*>(gdma_pool[c].map());
-                cmd_tmp.core(c).bind_external_buffers(bp, bdc_pool[c].size(), gp, gdma_pool[c].size());
+                cmd_tmp.core(c).bind_external_buffers(
+                    bp, bdc_pool[c].size() - (tail ? tail->core(c).bdc_size() : 0),
+                    gp, gdma_pool[c].size() - (tail ? tail->core(c).gdma_size() : 0));
             }
             emit_moe_ffn_prefill_4core(
                 cmd_tmp, pc, route, /*finalize_in_workers=*/true,
                 [&](uint32_t c, size_t b_sz, size_t g_sz) {
+                    // The CB attention stage uses the same activation/weight tags.
+                    // Append it as an independent command group before flushing,
+                    // preserving all intra-group dependencies and end barriers.
+                    if (tail) {
+                        const auto& next = tail->core(c);
+                        std::memcpy(static_cast<uint8_t*>(bdc_pool[c].map()) + b_sz,
+                                    next.bdc_data(), next.bdc_size());
+                        std::memcpy(static_cast<uint8_t*>(gdma_pool[c].map()) + g_sz,
+                                    next.gdma_data(), next.gdma_size());
+                        b_sz += next.bdc_size();
+                        g_sz += next.gdma_size();
+                    }
                     bdc_pool[c].flush(0, b_sz);
                     gdma_pool[c].flush(0, g_sz);
                 });
@@ -5224,6 +6064,14 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     static_cast<uint32_t>(b_sz),
                     static_cast<uint32_t>(g_sz),
                 });
+                if (tail) {
+                    const auto& next = tail->core(c);
+                    out_req.cmd_groups[c].push_back(CmdGroupDesc{
+                        static_cast<int32_t>(next.bdc_cmd_count()), static_cast<int32_t>(next.gdma_cmd_count()),
+                        static_cast<uint32_t>(next.bdc_size()), static_cast<uint32_t>(next.gdma_size())});
+                    out_bdc_b += next.bdc_size();
+                    out_gdma_b += next.gdma_size();
+                }
                 cmd_tmp.core(c).unbind_external_buffers();
             }
             if (do_prof) out_jit_ms += now_ms() - t0;
@@ -5256,24 +6104,66 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     };
 
     // ========================================================================
-    // FAST PATH 1A: 1-Launch On-Chip Iterative Top-K + GDMA_gather MoE Decode (M == 1)!
+    // The pending history is applied once at the start of a request,
+    // then retained only by its final chunk. Separate-stream read tag 19
+    // aliases the K replay tag at B=8, so use layer-local prefill there.
+    auto make_cb = [&](bool first = true, bool last = true) {
+        MoeAttnCbParams params;
+        if (state.gdn_is_replay) {
+            params.keep = state.gdn_replay_keep && last;
+            if (first) std::copy_n(state.gdn_replay_n_rep, gdn_n_seqs, params.accepted.begin());
+            params.replay_key = detail::recurrent_plan_key(gdn_n_seqs, 0, state.gdn_replay_n_pend,
+                                                           params.keep, params.accepted.data());
+        }
+        return params;
+    };
+    const bool verify = state.gdn_is_replay && gdn_n_seqs == 1 && n_kv_streams == 1 &&
+                        g.M >= 2 && g.M <= GqaAttentionConfig::kMaxTagStreams &&
+                        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && outids_identity;
+    const bool eligible_moe_cb_decode = !state.gdn_is_replay &&
+        (g.M >= 2u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
+        (n_kv_streams == 1u || graph_fa_tps == 1u) &&
+        (n_gdn_layers == 0 || gdn_n_seqs == g.M) &&
+        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && outids_identity;
+
+    // FAST PATH 1A: 1-Launch On-Chip Iterative Top-K + GDMA_gather MoE Decode.
     //   - Chains ALL N layers (Attn/GDN + RouterTopK + OnChip GDMA_gather MoE) + OutputHead
     //     into ONE SINGLE MULTI_FULLNET launch (eliminates 40x launch wall & Host route!)
     //   - 100% compatible with 1/2/4-core & CV84X6_CORE_LIST; set CV84X6_MOE_HOST_ROUTE=1 to disable.
     // ========================================================================
-    if (g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u &&
+    // At high occupancy grouping equal experts wins over repeated reads.
+    // Use the one-launch route only for sparse small batches by default.
+    const bool cb_gather = verify || (eligible_moe_cb_decode && !env_flag("CV84X6_MOE_CB_HOST_TOPK") &&
+        !env_flag("CV84X6_MOE_NO_CB_GATHER") && (env_flag("CV84X6_MOE_CB_GATHER") ||
+        (g.M <= 4 && std::all_of(g.layers.begin(), g.layers.end(), [&](const auto& l) {
+            return uint64_t(g.M) * l.moe.top_k * 2 < l.moe.n_experts;
+        }))));
+    if (((g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u) || cb_gather) &&
         all_moe_sliced && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
-        const std::vector<uint32_t> tok0 = {0u};
-        const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok0);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
+        // Keep each layer's raw scores and selected weights until the single
+        // sync. A shared scratch row would only let us validate the last layer.
+        const size_t score_bytes = align_up_sz(g.M * max_experts * sizeof(float), 64u);
+        const size_t guard_stride = score_bytes + align_up_sz(g.M * max_top_k * kEuBytes, 64u);
+        const size_t guard_bytes = n_layers * guard_stride;
+        std::vector<uint32_t> tokens(g.M);
+        for (uint32_t row = 0; row < g.M; ++row) tokens[row] = row;
+        const bool per_stream_read = cb_gather && n_kv_streams > 1u;
+        auto compact = compact_decode_rows(ctx, g.M, n_kv_streams, max_seq, mask_cols,
+                                           has_kv_rows, kv_rows_slices, shifted);
+        if (shifted) kv_buf->order_rows(compact);
+        const uint32_t need = compact.longest ? compact.longest : compute_max_active_kv_for_tokens(tokens) + 1u;
+        const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
         const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
         const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
 
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
+                            (static_cast<uint64_t>(g.M) << 32) ^
+                            (static_cast<uint64_t>(per_stream_read) << 38) ^
                             (static_cast<uint64_t>(p2_tn) << 44) ^
                             (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 57) ^
-                            0x4D4F4547ULL; // "MOEG"
+                            0x4D4F4547ULL ^ make_cb().replay_key; // "MOEG"
+        plan_key ^= (static_cast<uint64_t>(compact.rows != 0) << 60);
 
         CachedMoeOnChipPlan* plan = nullptr;
         auto it = ctx.moe_onchip_plans.find(plan_key);
@@ -5290,22 +6180,30 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             }
 
             NeuronLayout nlayout = plan_neuron_layout(
-                1u, g.hidden_size, max_ffn_exp,
+                g.M, g.hidden_size, max_ffn_exp,
                 n_heads ? n_heads : 16u, n_kv_heads ? n_kv_heads : 4u, head_dim ? head_dim : 128u,
                 any_attn_gate, gdn_nk, gdn_nv, gdn_hd, /*allocate_gate_up=*/false);
             MoeScratchLayout mscratch = plan_moe_scratch_layout(
-                1u, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
-            RopeMaskLayout rlayout = plan_rope_mask_layout(1u, rotary_dim, kv_bucket);
+                g.M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
+            RopeMaskLayout rlayout = plan_rope_mask_layout(g.M, rotary_dim, kv_bucket, false, compact.rows);
             const uint64_t moe_base = nlayout.total_bytes;
 
-            MultiCoreCmdBuffer cmd(rt->topology());
-            uint16_t msg = 0x18;
-            MoeAttnCbParams cb0;
-            cb0.gdn_n_seqs = 1u;
-            cb0.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
-            cb0.gdn_rec_slot_stride = gdn_rec_slot_bytes;
+            // Workers emit contiguous layer groups. The residual barrier
+            // at each layer boundary makes the groups independent at JIT
+            // time. The firmware consumes them in order in one submission.
+            const size_t parts = std::min<size_t>(4, n_layers);
+            std::vector<MultiCoreCmdBuffer> fragments;
+            fragments.reserve(parts);
+            for (size_t i = 0; i < parts; ++i) fragments.emplace_back(rt->topology());
 
-            for (size_t i = 0; i < n_layers; ++i) {
+            auto emit_layer = [&](MultiCoreCmdBuffer& cmd, uint16_t& msg, size_t i) {
+                auto cb0 = make_cb();
+                cb0.fa_n_streams = g.M;
+                cb0.fa_per_stream_kv_read = per_stream_read;
+                cb0.fa_per_token_kv_write = cb_gather;
+                cb0.gdn_n_seqs = gdn_n_seqs;
+                cb0.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
+                cb0.gdn_rec_slot_stride = gdn_rec_slot_bytes;
                 const auto& l = g.layers[i];
                 const auto& ao = aux.layers[i];
                 const auto& mw = moe_w[i];
@@ -5313,7 +6211,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 // 1. Attention (FA or GDN) + ResidualAdd1 + Post-Attn RMSNorm
                 cb0.skip_start_barrier = (i > 0u);
                 TransformerLayerConfig tcfg;
-                fill_moe_attn_layer_cfg(ctx, g, i, 1u, kv_bucket, max_seq,
+                fill_moe_attn_layer_cfg(ctx, g, i, g.M, kv_bucket, max_seq,
                                         n_heads, n_kv_heads, head_dim, rotary_dim,
                                         nlayout, rlayout, wbuf0, kv_buf, rec_buf,
                                         aux, gdn_conv4_layer_offs[i], cb0, tcfg);
@@ -5324,105 +6222,27 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
 
                 // 2. On-Chip Router + Gating + Exact Iterative Top-K + Renorm -> scratch
-                MoeRouterTopKConfig rtk;
-                rtk.hidden_size = g.hidden_size;
-                rtk.n_experts = l.moe.n_experts;
-                rtk.top_k = l.moe.top_k;
-                rtk.gating_func = l.moe.gating_func;
-                rtk.normalize_weights = l.moe.normalize_weights;
-                rtk.norm_eps = l.moe.norm_eps;
-                rtk.clamp_min = l.moe.clamp_min;
-                rtk.weights_scale = l.moe.weights_scale;
-                rtk.has_exp_probs_bias = ao.has_exp_probs_b;
-                rtk.tag_input = kTagActNeuron;
-                rtk.offset_input = nlayout.norm;
-                if (ao.router_is_bf16) {
-                    rtk.weight_is_quantized = false;
-                    rtk.tag_weight = 13u;
-                    rtk.offset_weight = ao.router_w_bf16_off;
-                } else {
-                    Cv84x6BufferContext* tb = nullptr;
-                    RepackedTensorInfo rm;
-                    if (!resolve_weight_meta(l.moe.gate_inp_w, tb, rm)) {
-                        throw std::runtime_error("cv84x6-ggml-moe: missing router weight meta");
-                    }
-                    rtk.weight_is_quantized = true;
-                    rtk.weight_bits = rm.weight_bits;
-                    rtk.group_size = rm.group_size;
-                    rtk.sym_zp_bf16 = rm.sym_zp_bf16;
-                    rtk.tag_weight = kTagLayerWeights;
-                    rtk.tag_scale_zp = kTagLayerWeights;
-                    rtk.offset_weight = rm.w_offset;
-                    rtk.offset_scale_zp = rm.q_offset;
-                }
-                rtk.tag_aux = 13u;
-                rtk.offset_iota_u32 = aux.iota_u32_off;
-                rtk.offset_exp_probs_bias = ao.exp_probs_b_off;
+                auto rtk = make_router_topk(g, aux, i, nlayout);
+                rtk.M = g.M;
                 rtk.tag_scratch = kTagActNeuron;
-                rtk.offset_router_scores = moe_base + mscratch.router_scores;
-                rtk.offset_top_idx_eu = moe_base + mscratch.top_idx_eu;
-                rtk.offset_top_w_eu = moe_base + mscratch.top_w_eu;
+                rtk.offset_router_scores = moe_base + mscratch.total_bytes + i * guard_stride;
+                // No packed input is needed for GDMA gather. Reuse its
+                // [M,K,H] BF16 storage for [M,K,8] u32 index vectors.
+                rtk.offset_top_idx_eu = moe_base + mscratch.packed_in;
+                rtk.offset_top_w_eu = rtk.offset_router_scores + score_bytes;
                 rtk.emit_end_barrier = true;
-                emit_moe_router_topk_4core(cmd, rtk, msg);
+                auto omc = make_gather_ffn(g, i, mw, nlayout, mscratch, rtk, p2_tn, true);
+                emit_moe_routed_rows(cmd, rtk, omc, msg);
+            };
 
-                // 3. On-Chip GDMA_gather ZeroBubble Sparse MoE FFN + Shared Expert + ResidualAdd2
-                MoeFfnOnChipDecodeConfig omc;
-                omc.hidden_size = g.hidden_size;
-                omc.ffn_exp_size = l.moe.ffn_exp_size;
-                omc.n_experts = l.moe.n_experts;
-                omc.top_k = l.moe.top_k;
-                omc.group_size = mw.group_size;
-                omc.gate_bits = mw.gate_bits;
-                omc.up_bits = mw.up_bits;
-                omc.down_bits = mw.down_bits;
-                omc.gate_sym_zp = mw.gate_sym_zp;
-                omc.up_sym_zp = mw.up_sym_zp;
-                omc.down_sym_zp = mw.down_sym_zp;
-                omc.tag_weights = kTagLayerWeights;
-                omc.gate_sliced = mw.gate_sliced;
-                omc.up_sliced = mw.up_sliced;
-                omc.down_sliced = mw.down_sliced;
-                omc.tag_routing = kTagActNeuron;
-                omc.offset_top_idx_eu = moe_base + mscratch.top_idx_eu;
-                omc.offset_top_w_eu = moe_base + mscratch.top_w_eu;
-                omc.has_shared_expert = mw.has_shared;
-                omc.has_shared_gate = mw.has_shared_gate;
-                omc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                omc.shexp_gate_bits = mw.sh_gate_bits;
-                omc.shexp_up_bits = mw.sh_up_bits;
-                omc.shexp_down_bits = mw.sh_down_bits;
-                omc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                omc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                omc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                omc.tag_shexp_weights = kTagLayerWeights;
-                omc.offset_shexp_gate_w = mw.sh_gate_w;
-                omc.offset_shexp_gate_q = mw.sh_gate_q;
-                omc.offset_shexp_up_w = mw.sh_up_w;
-                omc.offset_shexp_up_q = mw.sh_up_q;
-                omc.offset_shexp_down_w = mw.sh_down_w;
-                omc.offset_shexp_down_q = mw.sh_down_q;
-                omc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                omc.tag_act = kTagActNeuron;
-                omc.offset_norm_x = nlayout.norm;
-                omc.offset_hidden = nlayout.hidden;
-                omc.offset_moe_swiglu = moe_base + mscratch.packed_swiglu;
-                omc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                omc.fuse_residual_add = true;
-                omc.max_phase2_tn = p2_tn;
-                omc.emit_start_barrier = false;
-                omc.emit_end_barrier = true;
-                emit_moe_ffn_decode_onchip_4core(cmd, omc, msg);
-            }
-
-            // 4. Final OutputNorm + lm_head (chained in the SAME single cmd_group!)
-            {
+            auto emit_head = [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
                 Cv84x6BufferContext* hb = nullptr;
                 RepackedTensorInfo hmeta;
                 if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
                     throw std::runtime_error("cv84x6-ggml-moe: missing lm_head repacked meta");
                 }
                 OutputHeadConfig hc;
-                hc.M = 1u;
+                hc.M = g.M;
                 hc.hidden_size = g.hidden_size;
                 hc.vocab_size = g.vocab_size;
                 hc.lm_head_bits = hmeta.weight_bits;
@@ -5443,8 +6263,19 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
                 emit_output_head_4core(cmd, hc, msg);
-            }
-            cmd.finalize();
+            };
+            g_thread_pool().parallel_for(parts, 1, [&](size_t begin, size_t end) {
+                for (size_t part = begin; part < end; ++part) {
+                    auto& cmd = fragments[part];
+                    uint16_t msg = 0x18;
+                    for (size_t i = n_layers * part / parts; i < n_layers * (part + 1) / parts; ++i)
+                        emit_layer(cmd, msg, i);
+                    if (part + 1 == parts) emit_head(cmd, msg);
+                    cmd.finalize();
+                }
+            });
+            std::vector<const MultiCoreCmdBuffer*> groups;
+            for (const auto& cmd : fragments) groups.push_back(&cmd);
 
             CachedMoeOnChipPlan built;
             built.neuron_layout = nlayout;
@@ -5452,7 +6283,23 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             built.rope_layout = rlayout;
             built.kv_bucket = kv_bucket;
             built.max_experts = max_experts;
-            built.cmd = rt->upload_cmd_buffer(cmd, 1);
+            // Unrolled expert gathers grow with batch size. Bound completed
+            // images by bytes as well as count, retaining at least the active
+            // plan. No previous submission is in flight here.
+            constexpr size_t budget = 512u * 1024u * 1024u;
+            size_t total = detail::StaticProgramLayout(groups).bytes;
+            for (const auto& entry : ctx.moe_onchip_plans) total += entry.second.cmd.storage.size();
+            while (total > budget && !ctx.moe_onchip_lru.empty()) {
+                auto evict = ctx.moe_onchip_plans.find(ctx.moe_onchip_lru.front());
+                ctx.moe_onchip_lru.pop_front();
+                if (evict != ctx.moe_onchip_plans.end()) {
+                    total -= evict->second.cmd.storage.size();
+                    ctx.moe_onchip_plans.erase(evict);
+                }
+            }
+            built.cmd = detail::StaticProgram::upload_groups(
+                *rt, groups, ctx.opt_mmap_ion, g_thread_pool(),
+                [](size_t, const CoreCmdStream&, uint8_t*) {});
 
             auto ins = ctx.moe_onchip_plans.emplace(plan_key, std::move(built));
             ctx.moe_onchip_lru.push_back(plan_key);
@@ -5460,17 +6307,17 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         }
 
         const size_t need_neuron = static_cast<size_t>(plan->neuron_layout.total_bytes + plan->moe_scratch.total_bytes);
-        ensure_ion(ctx.neuron_ion, need_neuron);
+        ensure_ion(ctx.neuron_ion, need_neuron + guard_bytes);
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-        ensure_ion(ctx.logits_ion, static_cast<size_t>(g.vocab_size) * sizeof(uint16_t));
+        ensure_ion(ctx.logits_ion, static_cast<size_t>(g.vocab_size) * g.M * sizeof(uint16_t));
 
-        // Write single-token BF16 hidden state directly into mapped neuron_ion
-        const size_t tok_bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
+        // Write BF16 hidden state directly into mapped neuron_ion
+        const size_t tok_bytes = static_cast<size_t>(g.hidden_size) * g.M * sizeof(uint16_t);
         uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
         if (mapped_neuron) {
             auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
             if (use_fused_get_rows) {
-                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, 1u,
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, g.M,
                                           g.hidden_size, g.tok_embd_scale, dst_bf16);
             } else {
                 std::memcpy(dst_bf16, ctx.host_bf16_in.data(), tok_bytes);
@@ -5478,44 +6325,28 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             ctx.neuron_ion.flush(plan->neuron_layout.hidden, tok_bytes);
         } else {
             if (use_fused_get_rows) {
-                ctx.host_bf16_in.resize(g.hidden_size);
-                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, 1u,
+                ctx.host_bf16_in.resize(g.hidden_size * g.M);
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, embd_gt, tok_ids_ptr, g.M,
                                           g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
             }
             ctx.neuron_ion.upload(ctx.host_bf16_in.data(), tok_bytes, plan->neuron_layout.hidden);
         }
 
         // Fill RoPE cos/sin + causal mask directly in mapped rope_mask_ion
-        const uint32_t strm0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] / max_seq);
         const uint32_t local_c0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
         const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
-        bool simple_causal_m1 = false;
-        if (n_kv_streams == 1u && !has_kv_rows) {
-            if (!has_kq_mask) {
-                simple_causal_m1 = true;
-            } else if (local_c0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && local_c0 < mask_cols) {
-                simple_causal_m1 = true;
-                const uint16_t* mr = ctx.host_mask_f16.data();
-                for (uint32_t c = 0; c <= local_c0; ++c) {
-                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
-                }
-                if (simple_causal_m1) {
-                    for (uint32_t c = local_c0 + 1u; c < mask_cols; ++c) {
-                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
-                    }
-                }
-            }
-        }
+        const bool simple_causal_m1 = g.M == 1u && !compact.rows && n_kv_streams == 1u &&
+            mask_view.simple_decode(local_c0, ctx.host_pos_buf[0]);
         uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
         if (mapped_rope) {
             auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
             auto* sin_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.sin_off);
             auto* mask_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.mask_off);
             if (ctx.opt_incr_rope) {
-                compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), 1u, cos_p, sin_p);
+                compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), g.M, cos_p, sin_p);
             } else {
                 compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
-                                          1u, first_fa->head_dim, cos_p, sin_p);
+                                          g.M, first_fa->head_dim, cos_p, sin_p);
             }
             if (simple_causal_m1) {
                 const bool can_incr_mask =
@@ -5542,7 +6373,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 ctx.last_mask_kv_bucket = kv_bucket;
                 ctx.last_mask_pos = local_c0;
             } else {
-                fill_mask_rows_for_tokens(tok0, kv_bucket, mask_p);
+                if (compact.rows) {
+                    compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                        mapped_rope + plan->rope_layout.kv_rows_off));
+                } else {
+                    fill_mask_rows_for_tokens(tokens, kv_bucket, mask_p);
+                }
                 ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
                 ctx.last_mask_kv_bucket = 0;
             }
@@ -5552,18 +6388,20 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
             auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
             if (ctx.opt_incr_rope) {
-                compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), 1u, cos_p, sin_p);
+                compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), g.M, cos_p, sin_p);
             } else {
                 compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
-                                          1u, first_fa->head_dim, cos_p, sin_p);
+                                          g.M, first_fa->head_dim, cos_p, sin_p);
             }
-            fill_mask_rows_for_tokens(tok0, kv_bucket, mask_p);
+            if (compact.rows) {
+                compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                    ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
+            } else {
+                fill_mask_rows_for_tokens(tokens, kv_bucket, mask_p);
+            }
             ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
             ctx.last_mask_kv_bucket = 0;
         }
-
-        const uint64_t kv_read_base = kv_buf->base_addr + static_cast<uint64_t>(strm0) * kv_stream_bytes;
-        const uint64_t kv_write_base = kv_read_base + static_cast<uint64_t>(local_c0) * first_fa->head_dim * 2ULL;
 
         const uint64_t addrs_hash =
             ctx.neuron_ion.device_addr() ^ (ctx.rope_mask_ion.device_addr() * 0x9e3779b97f4a7c15ULL) ^
@@ -5577,14 +6415,25 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
             req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
             plan->payload_kv_r_idx = static_cast<int32_t>(req.inputs.size());
-            req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
-            req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+            if (per_stream_read) {
+                for (uint32_t row = 0; row < g.M; ++row)
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kMoeMultiKvReadTags[row], 0), 0});
+            } else {
+                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
+                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+            }
             plan->payload_kv_w_idx = static_cast<int32_t>(req.inputs.size());
-            req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
-            req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+            if (cb_gather) {
+                for (uint32_t row = 0; row < g.M; ++row)
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kMoeMultiKvWriteTags[row], 0), 0});
+            } else {
+                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
+                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+            }
             if (n_gdn_layers > 0) {
                 req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                 req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                state.bind_pending(req);
             }
             req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
             plan->cmd.fill_request(req);
@@ -5601,10 +6450,21 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                             &val, sizeof(val));
             }
         };
-        patch_u64(plan->payload_kv_r_idx, kv_read_base);
-        patch_u64(plan->payload_kv_r_idx + 1, kv_read_base);
-        patch_u64(plan->payload_kv_w_idx, kv_write_base);
-        patch_u64(plan->payload_kv_w_idx + 1, kv_write_base);
+        for (uint32_t row = 0; row < g.M; ++row) {
+            const uint64_t stream = ctx.host_kidxs_buf[row] / max_seq;
+            const uint64_t cell = ctx.host_kidxs_buf[row] % max_seq;
+            const uint64_t read = kv_buf->base_addr + stream * kv_stream_bytes;
+            const uint64_t write = read + cell * first_fa->head_dim * 2ULL;
+            if (!cb_gather) {
+                patch_u64(plan->payload_kv_r_idx, read);
+                patch_u64(plan->payload_kv_r_idx + 1, read);
+                patch_u64(plan->payload_kv_w_idx, write);
+                patch_u64(plan->payload_kv_w_idx + 1, write);
+            } else {
+                if (per_stream_read) patch_u64(plan->payload_kv_r_idx + row, read);
+                patch_u64(plan->payload_kv_w_idx + row, write);
+            }
+        }
 
         const bool do_prof = env_flag("CV84X6_MOE_PROFILE");
         const bool do_wf = env_flag("CV84X6_MOE_WATERFALL");
@@ -5619,20 +6479,32 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         ctx.stats.multi_fullnet_launches++;
         const double total_ms = (do_prof || do_wf) ? (now_ms() - t0) : 0.0;
 
+        const float* guard;
+        if (mapped_neuron) {
+            ctx.neuron_ion.invalidate(need_neuron, guard_bytes);
+            guard = reinterpret_cast<const float*>(mapped_neuron + need_neuron);
+        } else {
+            host_router_scores.resize(guard_bytes / sizeof(float));
+            ctx.neuron_ion.download(host_router_scores.data(), guard_bytes, need_neuron);
+            guard = host_router_scores.data();
+        }
+        check_route_guard(g, guard, score_bytes, guard_stride);
+
         if (do_prof || do_wf) {
             std::fprintf(stderr,
-                         "[cv84x6-moe-prof] decode M=1 ONCHIP-1LAUNCH p2tn=%u bf16_gdn=%d sym2b=%d: "
+                         "[cv84x6-moe-prof] decode M=%u ONCHIP-1LAUNCH p2tn=%u bf16_gdn=%d sym2b=%d: "
                          "1-launch total=%.3fms (%.2f tok/s)\n",
-                         p2_tn, gdn_fp32 ? 0 : 1, env_flag("CV84X6_DISABLE_SYM_SCALE_2B") ? 0 : 1,
-                         total_ms, (total_ms > 0.0) ? (1000.0 / total_ms) : 0.0);
+                         g.M, p2_tn, gdn_fp32 ? 0 : 1, env_flag("CV84X6_DISABLE_SYM_SCALE_2B") ? 0 : 1,
+                         total_ms, (total_ms > 0.0) ? (g.M * 1000.0 / total_ms) : 0.0);
         }
 
         // One-shot isolated microsecond silicon waterfall probe when CV84X6_MOE_WATERFALL=2
-        static bool g_wf_onchip_done = false;
-        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !g_wf_onchip_done && local_c0 >= 8u) {
-            g_wf_onchip_done = true;
+        if (!state.gdn_is_replay && g.M == 1 && env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_onchip && local_c0 >= 8u) {
+            const uint64_t kv_read_base = kv_buf->base_addr + (ctx.host_kidxs_buf[0] / max_seq) * kv_stream_bytes;
+            const uint64_t kv_write_base = kv_read_base + uint64_t(local_c0) * first_fa->head_dim * 2ULL;
+            ctx.probed_onchip = true;
             auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
-                UploadedCmdBuffer up = rt->upload_cmd_buffer(cbuf, 1);
+                detail::StaticProgram up = detail::StaticProgram::upload(*rt, cbuf, ctx.opt_mmap_ion);
                 MultiFullnetRequest rq = base_req;
                 up.fill_request(rq);
                 rt->launch_sync(rq);
@@ -5654,7 +6526,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 brq.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                 brq.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             }
-            brq.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+            // A probe reruns lm_head with synthetic activations. Keep the
+            // pending graph result intact until GGML materializes its logits.
+            auto probe_logits = rt->alloc_ion(ctx.logits_ion.size());
+            brq.outputs.push_back({probe_logits.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
 
             const uint64_t moe_base = plan->neuron_layout.total_bytes;
             double launch_ovh_us = 0.0, rtk_us = 0.0, moe_full_us = 0.0, moe_routed_us = 0.0, head_us = 0.0;
@@ -5719,6 +6594,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     omc.offset_shexp_up_w = mw.sh_up_w;     omc.offset_shexp_up_q = mw.sh_up_q;
                     omc.offset_shexp_down_w = mw.sh_down_w; omc.offset_shexp_down_q = mw.sh_down_q;
                     omc.offset_shexp_gate_inp = mw.sh_gate_inp;
+                    omc.shared_gate_bf16 = mw.sh_gate_bf16;
                     omc.tag_act = kTagActNeuron;
                     omc.offset_norm_x = plan->neuron_layout.norm;
                     omc.offset_hidden = plan->neuron_layout.proj_tmp;
@@ -5772,18 +6648,19 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                          pure_head_us, launch_ovh_us, launch_ovh_us / 1000.0);
         }
 
+        if (state.gdn_is_replay || g.h_nextn_dev) nextn.publish(plan->neuron_layout);
         PendingLogitsEntry pe;
         pe.kind = PendingLogitsKind::ReadyIon;
-        pe.n_outputs = 1u;
+        pe.n_outputs = g.M;
         pe.hidden_size = g.hidden_size;
         pe.vocab_size = g.vocab_size;
         pe.structural_hash = g.structural_hash;
-        attach_pending_logits(g.logits_tensor, std::move(pe));
+        nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
 
         if (g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr) {
-            run_moe_sampling_tail(1u);
+            run_moe_sampling_tail(g.M);
         } else if (!g.sampled_rows.empty()) {
-            finish_moe_greedy_argmax_rows(1u, g.vocab_size);
+            finish_moe_greedy_argmax_rows(g.M, g.vocab_size);
         }
 
         ctx.stats.llm_fused_calls++;
@@ -5794,7 +6671,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     // FAST PATH 1B: Decode (M == 1) Legacy Host-Route Tag-Shifted Sparse MoE!
     //   (Fallback when CV84X6_MOE_HOST_ROUTE=1 or 3D weights are not N-sliced)
     // ========================================================================
-    if (g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u && all_fast_tag_shift && !all_moe_sliced) {
+    if (!state.gdn_is_replay && g.M == 1u && g.has_output_norm && g.has_lm_head &&
+        g.n_outputs == 1u && all_fast_tag_shift && !all_moe_sliced) {
         const std::vector<uint32_t> tok0 = {0u};
         const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok0);
         const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
@@ -5871,7 +6749,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.layers[0].is_gdn) {
                     cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[0].gdn_conv_w_off, kSlotGdnConvW);
                 }
-                built.launch_cmds[0] = rt->upload_cmd_buffer(cmd, 1);
+                built.launch_cmds[0] = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
             }
 
             // Launches 1 .. n_layers-1: MoE_FFN_{step-1} + Attn_{step} + ResNorm_{step} + Router_{step}
@@ -5937,6 +6815,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 mc.offset_shexp_down_w = mw.sh_down_w;
                 mc.offset_shexp_down_q = mw.sh_down_q;
                 mc.offset_shexp_gate_inp = mw.sh_gate_inp;
+                mc.shared_gate_bf16 = mw.sh_gate_bf16;
                 mc.tag_act = kTagActNeuron;
                 mc.offset_norm_x = nlayout.norm;
                 mc.offset_hidden = nlayout.hidden;
@@ -5968,7 +6847,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     if (g.layers[step].is_gdn) {
                         merged.patch_addresses(PatchRole::Weight, 13u, aux.layers[step].gdn_conv_w_off, kSlotGdnConvW);
                     }
-                    built.launch_cmds[step] = rt->upload_cmd_buffer(merged, 1);
+                    built.launch_cmds[step] = detail::StaticProgram::upload(*rt, merged, ctx.opt_mmap_ion);
                 } else {
                     MultiCoreCmdBuffer moe_cmd(rt->topology());
                     emit_moe_ffn_decode_4core(moe_cmd, mc);
@@ -6018,7 +6897,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                         tail_cmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                     }
                     std::vector<const MultiCoreCmdBuffer*> grp_ptrs = {&moe_cmd, &tail_cmd};
-                    built.launch_cmds[step] = rt->upload_cmd_groups(grp_ptrs);
+                    built.launch_cmds[step] = detail::StaticProgram::upload(*rt, grp_ptrs, ctx.opt_mmap_ion);
                 }
             }
 
@@ -6062,24 +6941,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const uint32_t strm0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] / max_seq);
         const uint32_t local_c0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
         const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
-        bool simple_causal_m1 = false;
-        if (n_kv_streams == 1u && !has_kv_rows) {
-            if (!has_kq_mask) {
-                simple_causal_m1 = true;
-            } else if (local_c0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && local_c0 < mask_cols) {
-                simple_causal_m1 = true;
-                const uint16_t* mr = ctx.host_mask_f16.data();
-                for (uint32_t c = 0; c <= local_c0; ++c) {
-                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
-                }
-                if (simple_causal_m1) {
-                    for (uint32_t c = local_c0 + 1u; c < mask_cols; ++c) {
-                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
-                    }
-                }
-            }
-        }
-
+        const bool simple_causal_m1 = n_kv_streams == 1u &&
+            mask_view.simple_decode(local_c0, ctx.host_pos_buf[0]);
         uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
         if (mapped_rope) {
             auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
@@ -6335,11 +7198,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         // One-shot isolated microsecond silicon waterfall probe when CV84X6_MOE_WATERFALL=2
         // (times isolated GDN, FA, Router, MoE-Routed-P1, MoE-Routed-P2, SharedExp, LM-Head safely
         //  on dummy scratch outputs without disturbing real KV/GDN state!)
-        static bool g_wf_isolated_done = false;
-        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !g_wf_isolated_done && local_c0 >= 8u) {
-            g_wf_isolated_done = true;
+        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_host && local_c0 >= 8u) {
+            ctx.probed_host = true;
             auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
-                UploadedCmdBuffer up = rt->upload_cmd_buffer(cbuf, 1);
+                detail::StaticProgram up = detail::StaticProgram::upload(*rt, cbuf, ctx.opt_mmap_ion);
                 MultiFullnetRequest rq = base_req;
                 up.fill_request(rq);
                 rt->launch_sync(rq); // warmup
@@ -6362,7 +7224,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 base_rq.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             }
             base_rq.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            base_rq.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+            // A probe reruns lm_head with synthetic activations. Keep the
+            // pending graph result intact until GGML materializes its logits.
+            auto probe_logits = rt->alloc_ion(ctx.logits_ion.size());
+            base_rq.outputs.push_back({probe_logits.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
 
             // 1. Router only
             double router_us = 0.0;
@@ -6423,6 +7288,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     mc.offset_shexp_up_w = mw.sh_up_w;     mc.offset_shexp_up_q = mw.sh_up_q;
                     mc.offset_shexp_down_w = mw.sh_down_w; mc.offset_shexp_down_q = mw.sh_down_q;
                     mc.offset_shexp_gate_inp = mw.sh_gate_inp;
+                    mc.shared_gate_bf16 = mw.sh_gate_bf16;
                     mc.tag_act = kTagActNeuron;
                     mc.offset_norm_x = plan->neuron_layout.norm;
                     mc.offset_hidden = plan->neuron_layout.proj_tmp; // scratch, doesn't touch real hidden!
@@ -6499,13 +7365,14 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                          launch_ovh_us, n_layers + 1u, launch_ovh_us * (n_layers + 1u) / 1000.0);
         }
 
+        if (state.gdn_is_replay || g.h_nextn_dev) nextn.publish(plan->neuron_layout);
         PendingLogitsEntry pe;
         pe.kind = PendingLogitsKind::ReadyIon;
         pe.n_outputs = 1u;
         pe.hidden_size = g.hidden_size;
         pe.vocab_size = g.vocab_size;
         pe.structural_hash = g.structural_hash;
-        attach_pending_logits(g.logits_tensor, std::move(pe));
+        nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
 
         if (g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr) {
             run_moe_sampling_tail(1u);
@@ -6524,23 +7391,29 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     //   - Static pre-uploaded SharedExp launched async while ARM 4 cores route & build routed MoE!
     //   - 16 collision-free KV tags + Multi-slot BF16 GDN + Multi-row --backend-sampling!
     // ========================================================================
-    const bool eligible_moe_cb_decode =
-        (g.M >= 2u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
-        (n_kv_streams == 1u || graph_fa_tps == 1u) &&
-        (n_gdn_layers == 0 || gdn_n_seqs == g.M) &&
-        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && outids_identity;
-
     if (eligible_moe_cb_decode) {
         std::vector<uint32_t> all_toks(g.M);
         for (uint32_t m = 0; m < g.M; ++m) all_toks[m] = m;
-        const uint32_t max_active_col = compute_max_active_kv_for_tokens(all_toks);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
+        auto compact = compact_decode_rows(ctx, g.M, n_kv_streams, max_seq, mask_cols,
+                                           has_kv_rows, kv_rows_slices, shifted);
+        if (shifted) kv_buf->order_rows(compact);
+        const uint32_t need = compact.longest ? compact.longest : compute_max_active_kv_for_tokens(all_toks) + 1u;
+        const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
         const bool per_stream_read = (n_kv_streams > 1u);
         const bool per_token_write = true;
         const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
         // In CB decode (B<=8), static pre-uploaded SharedExp launched async right after Router
         // overlaps NPU SharedExp execution with ARM route + Wave-0 JIT (measured -4.5ms/step on Qwen3.6 B=8)!
         const bool static_shexp = !env_flag("CV84X6_MOE_CB_NO_STATIC_SHEXP");
+        // At larger B the extra command-copy traffic can cost more than the
+        // submission it replaces. Preserve FIFO overlap for those batches.
+        const bool device_topk = all_moe_sliced && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+                                 !env_flag("CV84X6_MOE_CB_HOST_TOPK");
+        const size_t id_base = align_up_sz(static_cast<size_t>(g.M) * max_experts * sizeof(float), 64u);
+        const size_t weight_base = id_base + static_cast<size_t>(g.M) * max_top_k * kEuBytes;
+        const size_t route_bytes = device_topk ? weight_base + (weight_base - id_base) : id_base;
+        const bool pair_cb = g.M <= 4u && ctx.opt_mmap_ion && !env_flag("CV84X6_MOE_NO_MMAP_CMD") &&
+                             !env_flag("CV84X6_MOE_NO_CB_PAIR");
 
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
@@ -6548,7 +7421,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                             (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48) ^
                             (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 50) ^
                             (static_cast<uint64_t>(static_shexp ? 1u : 0u) << 51) ^
+                            (static_cast<uint64_t>(pair_cb) << 52) ^
+                            (static_cast<uint64_t>(device_topk) << 53) ^
                             0x4D4F4543ULL;
+        plan_key ^= (static_cast<uint64_t>(compact.rows != 0) << 60);
 
         CachedMoePrefillAttnPlan* plan = nullptr;
         auto it = ctx.moe_prefill_plans.find(plan_key);
@@ -6570,8 +7446,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 any_attn_gate, gdn_nk, gdn_nv, gdn_hd, /*allocate_gate_up=*/false);
             MoeScratchLayout mscratch = plan_moe_scratch_layout(
                 g.M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
-            RopeMaskLayout rlayout = plan_rope_mask_layout(g.M, rotary_dim, kv_bucket);
-            const uint64_t moe_base = nlayout.total_bytes;
+            RopeMaskLayout rlayout = plan_rope_mask_layout(g.M, rotary_dim, kv_bucket, false, compact.rows);
 
             CachedMoePrefillAttnPlan built;
             built.neuron_layout = nlayout;
@@ -6604,49 +7479,32 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                         nlayout, rlayout, wbuf0, kv_buf, rec_buf,
                                         aux, gdn_conv4_layer_offs[i], cb, tcfg);
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-                emit_moe_layer_router_step(cmd, g, i, g.M, nlayout, aux, msg);
+                if (device_topk) {
+                    auto rtk = make_router_topk(g, aux, i, nlayout);
+                    rtk.M = g.M;
+                    rtk.tag_scratch = 11u;
+                    rtk.offset_top_idx_eu = id_base;
+                    rtk.offset_top_w_eu = weight_base;
+                    emit_moe_router_topk_4core(cmd, rtk, msg);
+                } else {
+                    emit_moe_layer_router_step(cmd, g, i, g.M, nlayout, aux, msg);
+                }
                 cmd.finalize();
                 if (g.layers[i].is_gdn) {
                     cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
                 }
-                built.attn_router_cmds[i] = rt->upload_cmd_buffer(cmd, 1);
+                if (pair_cb && i > 0) {
+                    built.cb_tails.push_back(std::move(cmd));
+                } else {
+                    built.attn_router_cmds[i] = detail::StaticProgram::share(*rt, cmd, ctx.opt_mmap_ion);
+                }
 
                 if (static_shexp && moe_w[i].has_shared) {
-                    const auto& l = g.layers[i];
-                    const auto& mw = moe_w[i];
-                    MoeFfnPrefillConfig sc;
-                    sc.M = g.M;
-                    sc.hidden_size = g.hidden_size;
-                    sc.ffn_exp_size = l.moe.ffn_exp_size;
-                    sc.group_size = mw.group_size;
-                    sc.tag_weights = kTagLayerWeights;
-                    sc.has_shared_expert = true;
-                    sc.has_shared_gate = mw.has_shared_gate;
-                    sc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                    sc.shexp_gate_bits = mw.sh_gate_bits;
-                    sc.shexp_up_bits = mw.sh_up_bits;
-                    sc.shexp_down_bits = mw.sh_down_bits;
-                    sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                    sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                    sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                    sc.offset_shexp_gate_w = mw.sh_gate_w;
-                    sc.offset_shexp_gate_q = mw.sh_gate_q;
-                    sc.offset_shexp_up_w = mw.sh_up_w;
-                    sc.offset_shexp_up_q = mw.sh_up_q;
-                    sc.offset_shexp_down_w = mw.sh_down_w;
-                    sc.offset_shexp_down_q = mw.sh_down_q;
-                    sc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                    sc.tag_act = kTagActNeuron;
-                    sc.offset_norm_x = nlayout.norm;
-                    sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                    sc.offset_shexp_out = moe_base + mscratch.shexp_out;
-                    sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-                    sc.emit_start_barrier = false;
-                    sc.emit_end_barrier = true;
+                    const auto sc = shared_expert_config(g, i, moe_w[i], g.M, nlayout, mscratch);
                     MultiCoreCmdBuffer shc(rt->topology());
                     emit_moe_shared_expert_prefill_4core(shc, sc);
                     shc.finalize();
-                    built.shexp_cmds[i] = rt->upload_cmd_buffer(shc, 1);
+                    built.shexp_cmds[i] = detail::StaticProgram::share(*rt, shc, ctx.opt_mmap_ion);
                 }
             }
 
@@ -6676,7 +7534,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
             MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-            built.head_cmd = rt->upload_cmd_buffer(hcmd, 1);
+            built.head_cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
 
             auto ins = ctx.moe_prefill_plans.emplace(plan_key, std::move(built));
             ctx.moe_prefill_lru.push_back(plan_key);
@@ -6686,7 +7544,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         const uint64_t moe_base = plan->neuron_layout.total_bytes;
         ensure_ion(ctx.neuron_ion, static_cast<size_t>(moe_base + plan->moe_scratch.total_bytes));
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-        ensure_ion(ctx.router_ion, static_cast<size_t>(g.M) * plan->max_experts * sizeof(float));
+        ensure_ion(ctx.router_ion, route_bytes);
         ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
         ctx.last_mask_kv_bucket = 0;
 
@@ -6723,7 +7581,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
                                           g.M, first_fa->head_dim, cos_p, sin_p);
             }
-            fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            if (compact.rows) {
+                compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                    mapped_rope + plan->rope_layout.kv_rows_off));
+            } else {
+                fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            }
             ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
         } else {
             ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
@@ -6732,7 +7595,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
             compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
                                       g.M, first_fa->head_dim, cos_p, sin_p);
-            fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            if (compact.rows) {
+                compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                    ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
+            } else {
+                fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            }
             ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
         }
 
@@ -6766,7 +7634,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 }
             }
             req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            plan->attn_router_cmds[li].fill_request(req);
+            if (li == 0 || !pair_cb) plan->attn_router_cmds[li]->fill_request(req);
             return req;
         };
 
@@ -6799,19 +7667,19 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const uint32_t E = l.moe.n_experts;
 
             // Overlap: launch static SharedExp_i on NPU IMMEDIATELY while CPU routes & builds routed buckets!
-            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].bdc[0].size() > 0);
+            const bool launched_static_sh = static_shexp && mw.has_shared && plan->shexp_cmds[i];
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
                 sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-                plan->shexp_cmds[i].fill_request(sreq);
+                plan->shexp_cmds[i]->fill_request(sreq);
                 rt->launch_async(sreq);
                 ctx.stats.multi_fullnet_launches++;
             }
 
             const double tr0 = do_prof ? now_ms() : 0.0;
             const float* scores_ptr = nullptr;
-            const size_t sc_cnt = static_cast<size_t>(g.M) * E;
+            const size_t sc_cnt = route_bytes / sizeof(float);
             if (mapped_router) {
                 ctx.router_ion.invalidate(0, sc_cnt * sizeof(float));
                 scores_ptr = mapped_router;
@@ -6821,22 +7689,32 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 scores_ptr = host_router_scores.data();
             }
 
-            MoeRoutingParams rp;
-            rp.n_experts = E;
-            rp.top_k = l.moe.top_k;
-            rp.gating_func = l.moe.gating_func;
-            rp.normalize_weights = l.moe.normalize_weights;
-            rp.norm_eps = l.moe.norm_eps;
-            rp.clamp_min = l.moe.clamp_min;
-            rp.weights_scale = l.moe.weights_scale;
-            const bool npu_gated = (rp.gating_func == MoeGatingFunc::Softmax ||
-                                    rp.gating_func == MoeGatingFunc::Sigmoid);
-            const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
-                                        ? nullptr
-                                        : aux.layers[i].exp_probs_b_host.data();
-            MoeRouteResult route = moe_route_tokens(scores_ptr, g.M, rp,
-                                                    /*scores_are_probs=*/npu_gated, bias_ptr,
-                                                    /*max_bucket_tm=*/16u);
+            MoeRouteResult route;
+            if (device_topk) {
+                if (!std::all_of(scores_ptr, scores_ptr + static_cast<size_t>(g.M) * E,
+                                 [](float v) { return std::isfinite(v); })) {
+                    throw std::domain_error("non-finite batched MoE route");
+                }
+                const auto* data = reinterpret_cast<const uint8_t*>(scores_ptr);
+                route = moe_bucket_topk(data + id_base, data + weight_base, g.M, E, l.moe.top_k, 16u);
+            } else {
+                MoeRoutingParams rp;
+                rp.n_experts = E;
+                rp.top_k = l.moe.top_k;
+                rp.gating_func = l.moe.gating_func;
+                rp.normalize_weights = l.moe.normalize_weights;
+                rp.norm_eps = l.moe.norm_eps;
+                rp.clamp_min = l.moe.clamp_min;
+                rp.weights_scale = l.moe.weights_scale;
+                const bool npu_gated = (rp.gating_func == MoeGatingFunc::Softmax ||
+                                        rp.gating_func == MoeGatingFunc::Sigmoid);
+                const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
+                                            ? nullptr
+                                            : aux.layers[i].exp_probs_b_host.data();
+                route = moe_route_tokens(scores_ptr, g.M, rp,
+                                                        /*scores_are_probs=*/npu_gated, bias_ptr,
+                                                        /*max_bucket_tm=*/16u);
+            }
             tot_buckets += route.buckets.size();
             if (do_prof) tp_jit += now_ms() - tr0;
 
@@ -6880,6 +7758,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_down_w = mw.sh_down_w;
             pc.offset_shexp_down_q = mw.sh_down_q;
             pc.offset_shexp_gate_inp = mw.sh_gate_inp;
+            pc.shared_gate_bf16 = mw.sh_gate_bf16;
             pc.tag_act = kTagActNeuron;
             pc.offset_norm_x = plan->neuron_layout.norm;
             pc.offset_hidden = plan->neuron_layout.hidden;
@@ -6899,15 +7778,21 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.emit_end_barrier = true;
             pc.base_msg_id = 0x18;
 
-            // TPU coprocessor hardware FIFO async pipelining: static SharedExp_i already running on NPU overlaps
-            // ARM route+JIT; then queue MoE_i async + Attn_{i+1}/Head sync directly onto TPU coprocessor FIFO ring.
-            // (Negative-control ablations confirmed both host memcpy-merge and small-B cb wave-split regress!)
+            // Static shared expert work can overlap host routing in either mode.
+            // Pair with the next attention group, leaving the large head resident.
+            const auto* tail = pair_cb && i + 1u < n_layers ? &plan->cb_tails[i] : nullptr;
             MultiFullnetRequest mreq;
             assemble_and_make_moe_req(static_cast<int>(i & 1u), pc, route, moe_cmd, mreq,
-                                      tp_jit, tp_up, tot_bdc_b, tot_gdma_b, do_prof);
+                                      tp_jit, tp_up, tot_bdc_b, tot_gdma_b, do_prof, tail);
 
             const double tn0 = do_prof ? now_ms() : 0.0;
-            if (i + 1u < n_layers) {
+            if (tail) {
+                auto bindings = make_cb_attn_req(i + 1u);
+                mreq.inputs = std::move(bindings.inputs);
+                mreq.outputs = std::move(bindings.outputs);
+                rt->launch_sync(mreq);
+                ctx.stats.multi_fullnet_launches++;
+            } else if (i + 1u < n_layers) {
                 rt->launch_async(mreq);
                 rt->launch_sync(make_cb_attn_req(i + 1u));
                 ctx.stats.multi_fullnet_launches += 2;
@@ -6932,13 +7817,14 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                          tot_bdc_b / 1e6, tot_gdma_b / 1e6);
         }
 
+        if (state.gdn_is_replay || g.h_nextn_dev) nextn.publish(plan->neuron_layout);
         PendingLogitsEntry pe;
         pe.kind = PendingLogitsKind::ReadyIon;
         pe.n_outputs = g.M;
         pe.hidden_size = g.hidden_size;
         pe.vocab_size = g.vocab_size;
         pe.structural_hash = g.structural_hash;
-        attach_pending_logits(g.logits_tensor, std::move(pe));
+        nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
 
         if (g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr) {
             run_moe_sampling_tail(g.M);
@@ -6958,14 +7844,17 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     //   - Supports single-stream, equal multi-stream (llama-perplexity n_seq=4!), & mixed batches!
     // ========================================================================
     ctx.last_mask_kv_bucket = 0;
-    const bool want_all_outputs = (g.inp_out_ids == nullptr);
+    const bool need_h_nextn_all = g.h_nextn_dev || (state.gdn_is_replay && g.h_nextn_tensor);
+    const bool want_all_outputs = !g.inp_out_ids || need_h_nextn_all;
     if (g.has_output_norm || g.has_lm_head) {
-        ctx.pending_hidden_bf16.assign(static_cast<size_t>(g.n_outputs) * g.hidden_size, 0);
+        const size_t rows = want_all_outputs ? g.M : g.n_outputs;
+        ctx.pending_hidden_bf16.assign(rows * g.hidden_size, 0);
     }
 
     const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
     const bool static_shexp = !env_flag("CV84X6_MOE_NO_STATIC_SHEXP");
     const bool wave_split_en = !env_flag("CV84X6_MOE_NO_WAVE_SPLIT");
+    const size_t wave_div = static_cast<size_t>(std::clamp(env_int("CV84X6_MOE_WAVE_DIV", 4), 2, 16));
     const bool vec_s4 = !env_flag("CV84X6_MOE_NO_VEC_SCATTER");
     const bool cb_zb = !env_flag("CV84X6_MOE_NO_CB_ZEROBUBBLE");
 
@@ -6987,7 +7876,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     }
 
     // Check single-stream contiguous layout
-    bool is_single_contiguous = (n_kv_streams == 1u);
+    bool is_single_contiguous = n_kv_streams == 1u &&
+        (!has_kv_rows || (!shifted && !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols)) ||
+         env_flag("CV84X6_NO_COMPACT_KV"));
     if (is_single_contiguous) {
         const int64_t k0 = ctx.host_kidxs_buf[0];
         for (uint32_t m = 1; m < g.M; ++m) {
@@ -7005,9 +7896,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             n_heads ? n_heads : 16u, n_kv_heads ? n_kv_heads : 4u, head_dim ? head_dim : 128u,
             any_attn_gate, gdn_nk, gdn_nv, gdn_hd, /*allocate_gate_up=*/false);
         MoeScratchLayout mscratch = plan_moe_scratch_layout(
-            cur_M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp);
-        RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket);
-        const uint64_t moe_base = nlayout.total_bytes;
+            cur_M, g.hidden_size, max_ffn_exp, max_top_k, max_ffn_shexp, /*reuse_input_rows=*/true);
+        RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket, cb.fa_causal_suffix, cb.index_streams);
 
         CachedMoePrefillAttnPlan p;
         p.neuron_layout = nlayout;
@@ -7021,60 +7911,135 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         p.fa_per_token_kv_write = cb.fa_per_token_kv_write;
         p.attn_router_cmds.resize(n_layers);
         p.shexp_cmds.resize(n_layers);
+        p.attn_bases.resize(n_layers);
+        p.shared_bases.resize(n_layers);
 
-        for (size_t i = 0; i < n_layers; ++i) {
-            MultiCoreCmdBuffer cmd(rt->topology());
-            uint16_t msg = 0x18;
-            TransformerLayerConfig tcfg;
+        // This layout describes the bytes written by a program. Compute it
+        // also for layers borrowed from a previous KV window, which skip JIT.
+        p.prefill_selection.resize(n_layers);
+        if (cur_M >= 64 && g.hidden_size >= 1024 && !env_flag("CV84X6_MOE_NO_SELECT_ROWS")) {
+            for (size_t i = 0; i < n_layers; ++i) {
+                const auto& moe = g.layers[i].moe;
+                if ((moe.gating_func == MoeGatingFunc::Softmax || moe.gating_func == MoeGatingFunc::Sigmoid) &&
+                    aux.layers[i].exp_probs_b_host.empty() && moe.top_k && moe.top_k <= 16 &&
+                    moe.n_experts >= 64 && moe.n_experts <= 1024) {
+                    p.prefill_selection[i] = moe.top_k;
+                    p.prefill_iota_offset = align_up_sz(size_t(cur_M) * max_experts * 4, 64);
+                }
+            }
+        }
+
+        // Recurrent layers and shared experts have no dependency on the KV
+        // window. Share their immutable programs with a live, compatible plan.
+        // No separate cache holds ION after the last referencing plan expires.
+        p.prefill_owner = {g.structural_hash, cur_M, cb.gdn_n_seqs,
+            cb.gdn_conv_slot_stride, cb.gdn_rec_slot_stride, gdn_fp32, static_shexp,
+            cb.skip_start_barrier, nlayout.total_bytes, mscratch.total_bytes,
+            aux.aux_ion.device_addr(), gdn_conv4_base, cb.replay_key};
+        for (const auto& kv : ctx.moe_prefill_plans) {
+            const auto& other = kv.second;
+            if (other.prefill_owner != p.prefill_owner || other.attn_router_cmds.size() != n_layers ||
+                other.prefill_selection != p.prefill_selection || other.prefill_iota_offset != p.prefill_iota_offset)
+                continue;
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (g.layers[i].is_gdn) {
+                    p.attn_router_cmds[i] = other.attn_router_cmds[i];
+                    p.attn_bases[i] = other.attn_bases[i];
+                }
+            }
+            p.shexp_cmds = other.shexp_cmds;
+            p.shared_bases = other.shared_bases;
+            break;
+        }
+        // An attention/router or shared-expert submission has independent
+        // address tags. Compile and upload once per distinct relative layout.
+        // A layer with even one different offset gets its own program.
+        const bool rebase = !env_flag("CV84X6_MOE_NO_REBASE");
+        using Key = detail::MoeProgramKey;
+        using Program = CachedMoePrefillAttnPlan::Program;
+        struct Attn {
+            TransformerLayerConfig t;
+            MoeRouterConfig r;
+            uint64_t conv;
+        };
+        std::vector<Attn> attn(n_layers);
+        std::vector<MoeFfnPrefillConfig> shared(n_layers);
+        auto compile = [&](std::vector<Program>& programs, auto prepare, auto emit) {
+            std::vector<Key> keys;
+            std::vector<size_t> unique, owner(n_layers, n_layers);
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (programs[i]) continue;
+                Key key;
+                if (!prepare(i, key)) continue;
+                const auto it = rebase ? std::find(keys.begin(), keys.end(), key) : keys.end();
+                if (it == keys.end()) {
+                    keys.push_back(std::move(key));
+                    unique.push_back(i);
+                } else {
+                    owner[i] = unique[it - keys.begin()];
+                }
+            }
+            // Bound host memory in the heterogeneous case. bmlib uploads
+            // stay serialized on the submitting thread.
+            size_t bytes = 0;
+            for (size_t base = 0; base < unique.size(); base += kCoreNum) {
+                const size_t count = std::min<size_t>(kCoreNum, unique.size() - base);
+                std::array<MultiCoreCmdBuffer, kCoreNum> cmds;
+                g_thread_pool().parallel_for(count, 1, [&](size_t begin, size_t end) {
+                    for (size_t j = begin; j < end; ++j) {
+                        cmds[j] = MultiCoreCmdBuffer(rt->topology());
+                        emit(unique[base + j], cmds[j]);
+                    }
+                });
+                for (size_t j = 0; j < count; ++j) {
+                    auto& prog = programs[unique[base + j]];
+                    prog = detail::StaticProgram::share(*rt, cmds[j], ctx.opt_mmap_ion);
+                    bytes += prog->storage.size();
+                }
+            }
+            size_t reused = 0;
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (owner[i] == n_layers) continue;
+                programs[i] = programs[owner[i]];
+                ++reused;
+            }
+            if (env_flag("CV84X6_MOE_PROFILE") && !unique.empty()) {
+                std::fprintf(stderr, "[cv84x6-moe-plan] %s M=%u kv=%u unique=%zu reused=%zu bytes=%zu\n",
+                             &programs == &p.shexp_cmds ? "shared" : "attn", cur_M, kv_bucket,
+                             unique.size(), reused, bytes);
+            }
+        };
+        compile(p.attn_router_cmds, [&](size_t i, Key& key) {
+            auto& x = attn[i];
             fill_moe_attn_layer_cfg(ctx, g, i, cur_M, kv_bucket, max_seq,
                                     n_heads, n_kv_heads, head_dim, rotary_dim,
                                     nlayout, rlayout, wbuf0, kv_buf, rec_buf,
-                                    aux, gdn_conv4_layer_offs[i], cb, tcfg);
-            emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-            emit_moe_layer_router_step(cmd, g, i, cur_M, nlayout, aux, msg);
+                                    aux, gdn_conv4_layer_offs[i], cb, x.t);
+            x.r = moe_router_config(g, i, cur_M, nlayout, aux);
+            x.r.select_k = p.prefill_selection[i];
+            x.r.offset_iota_u32 = p.prefill_iota_offset;
+            x.conv = aux.layers[i].gdn_conv_w_off;
+            if (rebase) key = Key::attention(x.t, x.r, x.conv, p.attn_bases[i]);
+            return true;
+        }, [&](size_t i, MultiCoreCmdBuffer& cmd) {
+            auto& x = attn[i];
+            uint16_t msg = 0x18;
+            emit_transformer_attn_and_resnorm_4core(cmd, x.t, msg);
+            x.r.barrier_msg_id = msg;
+            emit_moe_router_4core(cmd, x.r);
             cmd.finalize();
-            if (g.layers[i].is_gdn) {
-                cmd.patch_addresses(PatchRole::Weight, 13u, aux.layers[i].gdn_conv_w_off, kSlotGdnConvW);
-            }
-            p.attn_router_cmds[i] = rt->upload_cmd_buffer(cmd, 1);
-
-            if (static_shexp && moe_w[i].has_shared) {
-                const auto& l = g.layers[i];
-                const auto& mw = moe_w[i];
-                MoeFfnPrefillConfig sc;
-                sc.M = cur_M;
-                sc.hidden_size = g.hidden_size;
-                sc.ffn_exp_size = l.moe.ffn_exp_size;
-                sc.group_size = mw.group_size;
-                sc.tag_weights = kTagLayerWeights;
-                sc.has_shared_expert = true;
-                sc.has_shared_gate = mw.has_shared_gate;
-                sc.ffn_shexp_size = l.moe.ffn_shexp_size;
-                sc.shexp_gate_bits = mw.sh_gate_bits;
-                sc.shexp_up_bits = mw.sh_up_bits;
-                sc.shexp_down_bits = mw.sh_down_bits;
-                sc.shexp_gate_sym_zp = mw.sh_gate_sym_zp;
-                sc.shexp_up_sym_zp = mw.sh_up_sym_zp;
-                sc.shexp_down_sym_zp = mw.sh_down_sym_zp;
-                sc.offset_shexp_gate_w = mw.sh_gate_w;
-                sc.offset_shexp_gate_q = mw.sh_gate_q;
-                sc.offset_shexp_up_w = mw.sh_up_w;
-                sc.offset_shexp_up_q = mw.sh_up_q;
-                sc.offset_shexp_down_w = mw.sh_down_w;
-                sc.offset_shexp_down_q = mw.sh_down_q;
-                sc.offset_shexp_gate_inp = mw.sh_gate_inp;
-                sc.tag_act = kTagActNeuron;
-                sc.offset_norm_x = nlayout.norm;
-                sc.offset_shexp_swiglu = moe_base + mscratch.shexp_swiglu;
-                sc.offset_shexp_out = moe_base + mscratch.shexp_out;
-                sc.offset_shexp_gate_f = moe_base + mscratch.shexp_gate_f;
-                sc.emit_start_barrier = false;
-                sc.emit_end_barrier = true;
-                MultiCoreCmdBuffer shc(rt->topology());
-                emit_moe_shared_expert_prefill_4core(shc, sc);
-                shc.finalize();
-                p.shexp_cmds[i] = rt->upload_cmd_buffer(shc, 1);
-            }
+            if (x.t.is_gdn) cmd.patch_addresses(PatchRole::Weight, 13u, x.conv, kSlotGdnConvW);
+        });
+        if (static_shexp) {
+            compile(p.shexp_cmds, [&](size_t i, Key& key) {
+                if (!moe_w[i].has_shared) return false;
+                shared[i] = shared_expert_config(g, i, moe_w[i], cur_M, nlayout, mscratch);
+                if (rebase) key = Key::shared(shared[i], p.shared_bases[i]);
+                return true;
+            }, [&](size_t i, MultiCoreCmdBuffer& cmd) {
+                emit_moe_shared_expert_prefill_4core(cmd, shared[i]);
+                cmd.finalize();
+            });
         }
         return p;
     };
@@ -7082,13 +8047,21 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     // Execute one prefill chunk of tokens `tok_list` (length cur_M) with a given plan and attn_req builder
     auto run_moe_prefill_chunk = [&](const std::vector<uint32_t>& tok_list,
                                      CachedMoePrefillAttnPlan* plan,
-                                     const std::function<MultiFullnetRequest(size_t)>& make_attn_req) {
+                                     const std::function<MultiFullnetRequest(size_t)>& make_attn_req,
+                                     const detail::PrefillRows* packed = nullptr) {
         const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
         const uint32_t kv_bucket = plan->kv_bucket;
         const uint64_t moe_base = plan->neuron_layout.total_bytes;
         ensure_ion(ctx.neuron_ion, static_cast<size_t>(moe_base + plan->moe_scratch.total_bytes));
         ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-        ensure_ion(ctx.router_ion, static_cast<size_t>(cur_M) * plan->max_experts * sizeof(float));
+        if (plan->prefill_iota_offset) {
+            std::vector<uint32_t> iota(plan->max_experts);
+            for (uint32_t e = 0; e < iota.size(); ++e) iota[e] = e;
+            ensure_ion(ctx.router_ion, plan->prefill_iota_offset + iota.size() * sizeof(uint32_t));
+            ctx.router_ion.upload(iota.data(), iota.size() * sizeof(uint32_t), plan->prefill_iota_offset);
+        } else {
+            ensure_ion(ctx.router_ion, static_cast<size_t>(cur_M) * plan->max_experts * sizeof(float));
+        }
 
         if (n_gdn_layers > 0) {
             if (ctx.cached_gdn_wy_bytes.empty()) {
@@ -7179,7 +8152,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                           cur_M, first_fa->head_dim, cos_p, sin_p);
             }
-            fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
+            if (packed) {
+                packed->fill(tok_list, ctx.host_mask_f16.data(), mask_p, kv_bucket,
+                             reinterpret_cast<uint32_t*>(mapped_rope + plan->rope_layout.kv_rows_off));
+            } else if (plan->rope_layout.diagonal_mask) detail::fill_diagonal_mask(mask_p);
+            else fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
             ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
         } else {
             ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
@@ -7188,7 +8165,11 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
             compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                       cur_M, first_fa->head_dim, cos_p, sin_p);
-            fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
+            if (packed) {
+                packed->fill(tok_list, ctx.host_mask_f16.data(), mask_p, kv_bucket,
+                             reinterpret_cast<uint32_t*>(ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
+            } else if (plan->rope_layout.diagonal_mask) detail::fill_diagonal_mask(mask_p);
+            else fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
             ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
         }
 
@@ -7219,12 +8200,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const uint32_t E = l.moe.n_experts;
 
             // 1. Launch static SharedExp_i on NPU IMMEDIATELY (overlaps with CPU routing + Wave 0 assembly!)
-            const bool launched_static_sh = static_shexp && mw.has_shared && (plan->shexp_cmds[i].bdc[0].size() > 0);
+            const bool launched_static_sh = static_shexp && mw.has_shared && plan->shexp_cmds[i];
             if (launched_static_sh) {
                 MultiFullnetRequest sreq;
                 sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-                sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-                plan->shexp_cmds[i].fill_request(sreq);
+                sreq.inputs.push_back({wbuf0->base_addr + plan->shared_bases[i], make_tagged_addr(kTagLayerWeights, 0), 0});
+                plan->shexp_cmds[i]->fill_request(sreq);
                 rt->launch_async(sreq);
                 ctx.stats.multi_fullnet_launches++;
             }
@@ -7232,7 +8213,8 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             // 2. Host Top-K routing + bucketing
             const double tr0 = do_prof ? now_ms() : 0.0;
             const float* scores_ptr = nullptr;
-            const size_t sc_cnt = static_cast<size_t>(cur_M) * E;
+            const uint32_t select_k = plan->prefill_selection[i];
+            const size_t sc_cnt = static_cast<size_t>(cur_M) * (select_k ? 2 * select_k + 1 : E);
             if (mapped_router) {
                 ctx.router_ion.invalidate(0, sc_cnt * sizeof(float));
                 scores_ptr = mapped_router;
@@ -7255,9 +8237,9 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             const float* bias_ptr = aux.layers[i].exp_probs_b_host.empty()
                                         ? nullptr
                                         : aux.layers[i].exp_probs_b_host.data();
-            MoeRouteResult route = moe_route_tokens(scores_ptr, cur_M, rp,
-                                                    /*scores_are_probs=*/npu_gated, bias_ptr,
-                                                    /*max_bucket_tm=*/2048u);
+            MoeRouteResult route = select_k
+                ? moe_route_selected(scores_ptr, cur_M, rp, 2048u)
+                : moe_route_tokens(scores_ptr, cur_M, rp, npu_gated, bias_ptr, 2048u);
             tot_buckets += route.buckets.size();
             if (do_prof) tp_route += now_ms() - tr0;
 
@@ -7301,6 +8283,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_down_w = mw.sh_down_w;
             pc.offset_shexp_down_q = mw.sh_down_q;
             pc.offset_shexp_gate_inp = mw.sh_gate_inp;
+            pc.shared_gate_bf16 = mw.sh_gate_bf16;
             pc.tag_act = kTagActNeuron;
             pc.offset_norm_x = plan->neuron_layout.norm;
             pc.offset_hidden = plan->neuron_layout.hidden;
@@ -7311,28 +8294,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.offset_shexp_out = moe_base + plan->moe_scratch.shexp_out;
             pc.offset_shexp_gate_f = moe_base + plan->moe_scratch.shexp_gate_f;
             if (vec_s4 && cur_M >= 8u && !env_flag("CV84X6_MOE_NO_BATCH_SCATTER")) {
-                const uint64_t rwt_off = moe_base + plan->moe_scratch.routing_w_t;
-                const size_t rwt_bytes = static_cast<size_t>(cur_M) * route.top_k * sizeof(float);
-                if (mapped_neuron) {
-                    auto* dst = reinterpret_cast<float*>(mapped_neuron + rwt_off);
-                    for (uint32_t k = 0; k < route.top_k; ++k) {
-                        float* row_k = dst + static_cast<size_t>(k) * cur_M;
-                        for (uint32_t m = 0; m < cur_M; ++m) {
-                            row_k[m] = route.expert_weights[static_cast<size_t>(m) * route.top_k + k];
-                        }
-                    }
-                    ctx.neuron_ion.flush(rwt_off, rwt_bytes);
-                } else {
-                    std::vector<float> rwt_host(static_cast<size_t>(cur_M) * route.top_k);
-                    for (uint32_t k = 0; k < route.top_k; ++k) {
-                        for (uint32_t m = 0; m < cur_M; ++m) {
-                            rwt_host[static_cast<size_t>(k) * cur_M + m] =
-                                route.expert_weights[static_cast<size_t>(m) * route.top_k + k];
-                        }
-                    }
-                    ctx.neuron_ion.upload(rwt_host.data(), rwt_bytes, rwt_off);
-                }
-                pc.offset_routing_w_t = rwt_off;
+                upload_moe_routes(ctx, route, moe_base, plan->moe_scratch, pc);
             }
             pc.emit_shared_expert = !launched_static_sh;
             pc.vectorize_scatter_64lane = vec_s4;
@@ -7343,13 +8305,13 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             pc.base_msg_id = 0x18;
 
             // 3. Wave-split CPU/NPU async overlap when >= 16 buckets:
-            //    Wave 0 (slot 0): Gather + first 1/4 buckets -> launch_async IMMEDIATELY!
-            //    Wave 1 (slot 1): remaining 3/4 buckets + 64-lane Batched Scatter-Reduce built WHILE NPU runs Wave 0!
+            //    Wave 0 (slot 0): Gather + first 1/4 buckets by default -> launch_async IMMEDIATELY!
+            //    Wave 1 (slot 1): remaining buckets + 64-lane Batched Scatter-Reduce built WHILE NPU runs Wave 0!
             //    Next layer Attn_{i+1}+Router_{i+1} is queued directly onto TPU coprocessor FIFO ring behind Wave 1!
             const bool do_wave_split = wave_split_en && (route.buckets.size() >= 16u);
             if (do_wave_split) {
                 const uint32_t split_idx = static_cast<uint32_t>(
-                    std::max<size_t>(2u, route.buckets.size() / 4u));
+                    std::max<size_t>(2u, route.buckets.size() / wave_div));
                 MoeFfnPrefillConfig w0 = pc;
                 w0.bucket_begin = 0u;
                 w0.bucket_end = split_idx;
@@ -7465,7 +8427,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                                       (static_cast<uint64_t>(graph_fa_streams) << 44) ^
                                       (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                                       (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 56) ^
-                                      0x4D4F454DULL;
+                                      0x4D4F454DULL ^ make_cb(t0 == 0, t0 + cur_tps == graph_fa_tps).replay_key;
             CachedMoePrefillAttnPlan* plan = nullptr;
             auto it = ctx.moe_prefill_plans.find(plan_key);
             if (it != ctx.moe_prefill_plans.end()) {
@@ -7479,7 +8441,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     ctx.moe_prefill_lru.pop_front();
                     ctx.moe_prefill_plans.erase(ev);
                 }
-                MoeAttnCbParams cb;
+                auto cb = make_cb(t0 == 0, t0 + cur_tps == graph_fa_tps);
                 cb.fa_n_streams = graph_fa_streams;
                 cb.fa_per_stream_kv_read = true;
                 cb.fa_per_token_kv_write = true;
@@ -7499,6 +8461,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.layers[li].is_gdn) {
                     req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                     req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                    state.bind_pending(req);
                 } else {
                     for (uint32_t s = 0; s < graph_fa_streams; ++s) {
                         const int64_t k_first = ctx.host_kidxs_buf[tok_list[s * cur_tps]];
@@ -7511,12 +8474,12 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
                 req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                plan->attn_router_cmds[li].fill_request(req);
+                plan->bind_prefill(li, req);
                 return req;
             };
             run_moe_prefill_chunk(tok_list, plan, make_ms_req);
         }
-    } else if (is_single_contiguous && (n_gdn_layers == 0 || gdn_n_seqs == 1u)) {
+    } else if (is_single_contiguous && kv_rows_slices == 1u && (n_gdn_layers == 0 || gdn_n_seqs == 1u)) {
         // Single-Stream Contiguous Prefill (pp64 / pp256 / pp512 / pp1024 / pp2048!)
         const uint32_t chunk_cap = std::min<uint32_t>(g.M, 2048u);
         const uint32_t start_pos = static_cast<uint32_t>(ctx.host_kidxs_buf[0]);
@@ -7526,16 +8489,20 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
             std::vector<uint32_t> tok_list(cur_M);
             for (uint32_t i = 0; i < cur_M; ++i) tok_list[i] = c0 + i;
             const uint32_t max_col = compute_max_active_kv_for_tokens(tok_list);
-            const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq);
+            const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq, cur_M >= 256u && !has_kv_rows);
+            const bool causal = !has_kv_rows && detail::causal_suffix(cur_M, cur_kv_start, kv_bucket,
+                has_kq_mask ? ctx.host_mask_f16.data() + static_cast<size_t>(c0) * mask_cols : nullptr, mask_cols);
             const uint64_t plan_key = g.structural_hash ^
                                       (static_cast<uint64_t>(cur_M) << 32) ^
                                       (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                                       (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 56) ^
                                       (static_cast<uint64_t>(static_shexp ? 1u : 0u) << 57) ^
-                                      0x4D4F4550ULL;
+                                      (static_cast<uint64_t>(causal) << 58) ^
+                                      0x4D4F4550ULL ^ make_cb(c0 == 0, c0 + cur_M == g.M).replay_key;
 
             CachedMoePrefillAttnPlan* plan = nullptr;
-            MoeAttnCbParams cb;
+            auto cb = make_cb(c0 == 0, c0 + cur_M == g.M);
+            cb.fa_causal_suffix = causal;
             cb.gdn_n_seqs = 1u;
             cb.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
             cb.gdn_rec_slot_stride = gdn_rec_slot_bytes;
@@ -7578,6 +8545,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.layers[li].is_gdn) {
                     req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                     req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                    state.bind_pending(req);
                 } else {
                     req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
                     req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
@@ -7585,62 +8553,78 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                     req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
                 }
                 req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-                plan->attn_router_cmds[li].fill_request(req);
+                plan->bind_prefill(li, req);
                 return req;
             };
             run_moe_prefill_chunk(tok_list, plan, make_attn_req);
         }
-    } else if (n_kv_streams == 1u && (n_gdn_layers == 0 || gdn_n_seqs == 1u || gdn_n_seqs == g.M)) {
-        // Unified-KV arbitrary mixed Prefill+Decode / non-contiguous k_idxs (kv_write_runs!)
-        std::vector<uint32_t> tok_list(g.M);
-        for (uint32_t m = 0; m < g.M; ++m) tok_list[m] = m;
-        const uint32_t max_col = compute_max_active_kv_for_tokens(tok_list);
-        const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, max_seq);
-
-        std::vector<KvWriteRun> runs;
-        uint32_t m = 0;
-        while (m < g.M) {
-            uint32_t k0 = static_cast<uint32_t>(ctx.host_kidxs_buf[m]);
-            uint32_t len = 1;
-            while (m + len < g.M && static_cast<uint32_t>(ctx.host_kidxs_buf[m + len]) == k0 + len) {
-                ++len;
+    } else if (n_kv_streams == 1u) {
+        // A shared KV address space does not imply a single recurrent state.
+        // Slice along time, keeping the same GDN slots in each chunk.
+        // Explicit write runs stay physical even with compacted KV reads.
+        const uint32_t nseq = n_gdn_layers ? gdn_n_seqs : kv_rows_slices;
+        if (!nseq || g.M % nseq != 0u) return GGML_STATUS_FAILED;
+        const uint32_t tps = g.M / nseq;
+        const uint32_t step = nseq == 1u ? tps : std::max(1u, 1024u / nseq);
+        for (uint32_t t = 0; t < tps; t += step) {
+            const uint32_t count = std::min(tps - t, step);
+            const uint32_t cur_M = nseq * count;
+            std::vector<uint32_t> tok_list(cur_M);
+            for (uint32_t seq = 0; seq < nseq; ++seq) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    tok_list[seq * count + i] = seq * tps + t + i;
+                }
             }
-            runs.push_back(KvWriteRun{m, k0, len});
-            m += len;
+            auto packed = has_kv_rows && kv_rows_slices == nseq &&
+                          !env_flag("CV84X6_NO_COMPACT_KV")
+                ? detail::PrefillRows::make(nseq, g.M, max_seq, tok_list,
+                                            ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(), mask_cols)
+                : detail::PrefillRows{};
+            if (shifted) kv_buf->order_rows(packed.view, &packed.columns);
+            const uint32_t need = packed.view.rows ? packed.view.longest
+                                                   : compute_max_active_kv_for_tokens(tok_list) + 1u;
+            const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
+            const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+                return ctx.host_kidxs_buf[tok_list[i]];
+            });
+            auto cb = make_cb(t == 0, t + count == tps);
+            cb.index_streams = packed.view.rows;
+            cb.fa_n_streams = std::max(1u, cb.index_streams);
+            cb.fa_kv_write_runs = runs;
+            cb.gdn_n_seqs = n_gdn_layers ? nseq : 1u;
+            cb.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
+            cb.gdn_rec_slot_stride = gdn_rec_slot_bytes;
+            CachedMoePrefillAttnPlan tmp_plan = build_prefill_attn_plan(cur_M, kv_bucket, cb);
+            auto make_mixed_req = [&](size_t li) {
+                MultiFullnetRequest req;
+                req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+                req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
+                if (g.layers[li].is_gdn) {
+                    req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                    req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                    state.bind_pending(req);
+                } else {
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
+                    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+                }
+                req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+                tmp_plan.bind_prefill(li, req);
+                return req;
+            };
+            run_moe_prefill_chunk(tok_list, &tmp_plan, make_mixed_req, packed.view.rows ? &packed : nullptr);
         }
-        MoeAttnCbParams cb;
-        cb.fa_n_streams = 1u;
-        cb.fa_kv_write_runs = runs;
-        cb.gdn_n_seqs = (n_gdn_layers > 0) ? gdn_n_seqs : 1u;
-        cb.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
-        cb.gdn_rec_slot_stride = gdn_rec_slot_bytes;
-        CachedMoePrefillAttnPlan tmp_plan = build_prefill_attn_plan(g.M, kv_bucket, cb);
-        auto make_mixed_req = [&](size_t li) {
-            MultiFullnetRequest req;
-            req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-            req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-            req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
-            if (g.layers[li].is_gdn) {
-                req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-                req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-            } else {
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
-                req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
-            }
-            req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            tmp_plan.attn_router_cmds[li].fill_request(req);
-            return req;
-        };
-        run_moe_prefill_chunk(tok_list, &tmp_plan, make_mixed_req);
     } else {
         return GGML_STATUS_FAILED;
     }
 
+    nextn.prefill(need_h_nextn_all);
+
     // Lazy Output Head (supports single-row stochastic & multi-row --backend-sampling!)
-    if (g.has_output_norm && g.has_lm_head) {
+    if (g.has_output_norm && g.has_lm_head && g.n_outputs > 0) {
         Cv84x6BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) return GGML_STATUS_FAILED;
@@ -7693,7 +8677,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-                ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+                ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
                 ctx.head_plan.M = n_out;
                 ctx.head_plan.hidden_size = g.hidden_size;
                 ctx.head_plan.vocab_size = g.vocab_size;
@@ -7714,10 +8698,10 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 finish_moe_greedy_argmax_rows(n_out, g.vocab_size);
             }
             pe.kind = PendingLogitsKind::ReadyIon;
-            attach_pending_logits(g.logits_tensor, std::move(pe));
+            nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
         } else {
             ctx.pending_head_unconsumed = true;
-            attach_pending_logits(g.logits_tensor, std::move(pe));
+            nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
         }
     }
 
@@ -7851,6 +8835,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     }
     if (has_kv_rows) {
         kv_rows_slices = static_cast<uint32_t>(std::max<int64_t>(1, first_fa->kv_rows->ne[1]));
+        if (first_fa->kv_rows->ne[0] != mask_cols || g.M % kv_rows_slices) return GGML_STATUS_FAILED;
         const size_t r_elems = static_cast<size_t>(first_fa->kv_rows->ne[0]) * kv_rows_slices;
         ctx.host_kv_rows_buf.resize(r_elems);
         if (!read_tensor_to_host(first_fa->kv_rows, ctx.host_kv_rows_buf.data(),
@@ -7858,84 +8843,19 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             return GGML_STATUS_FAILED;
         }
     }
+    const bool shifted = n_kv_streams == 1u && !env_flag("CV84X6_NO_KV_CHRONO") &&
+        kv_buf->remember_positions(max_seq, ctx.host_kidxs_buf, ctx.host_pos_buf);
 
     // Helper: compute active max KV cell and fill exact F32 attention mask [row_count, kv_bucket]
-    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tok_list) -> uint32_t {
-        uint32_t max_col = 0;
-        for (uint32_t m : tok_list) {
-            uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[m] % max_seq);
-            max_col = std::max(max_col, local_c);
-        }
-        if (has_kq_mask && has_kv_rows) {
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (uint32_t m : tok_list) {
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && f16_to_f32(mrow[j]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(cell));
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            for (uint32_t m : tok_list) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                for (int c = static_cast<int>(mask_cols) - 1; c > static_cast<int>(max_col); --c) {
-                    if (f16_to_f32(mrow[c]) > -1e4f) {
-                        max_col = static_cast<uint32_t>(c);
-                        break;
-                    }
-                }
-            }
-        }
-        return std::min(max_col, max_seq - 1u);
+    const detail::AttentionMask mask_view(ctx.host_kidxs_buf.data(),
+                                          has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+                                          has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr,
+                                          max_seq, mask_cols, g.M, kv_rows_slices);
+    auto compute_max_active_kv_for_tokens = [&](const std::vector<uint32_t>& tokens) {
+        return mask_view.last(tokens.size(), [&](size_t i) { return tokens[i]; });
     };
-
-    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tok_list,
-                                         uint32_t kv_bucket, float* mask_out) {
-        const size_t total = tok_list.size() * kv_bucket;
-        if (has_kq_mask && has_kv_rows) {
-            std::fill(mask_out, mask_out + total, -1e9f);
-            const uint32_t n_tps_r = g.M / kv_rows_slices;
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint32_t s = m / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < kv_bucket) {
-                        float v = f16_to_f32(mrow[j]);
-                        dst[cell] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            const uint32_t copy_c = std::min(mask_cols, kv_bucket);
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                const uint32_t m = tok_list[idx];
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(m) * mask_cols;
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < copy_c; ++c) {
-                    float v = f16_to_f32(mrow[c]);
-                    dst[c] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                }
-                for (uint32_t c = copy_c; c < kv_bucket; ++c) {
-                    dst[c] = -1e9f;
-                }
-            }
-        } else {
-            for (size_t idx = 0; idx < tok_list.size(); ++idx) {
-                uint32_t local_p = static_cast<uint32_t>(ctx.host_kidxs_buf[tok_list[idx]] % max_seq);
-                float* dst = mask_out + idx * kv_bucket;
-                for (uint32_t c = 0; c < kv_bucket; ++c) {
-                    dst[c] = (c <= local_p) ? 0.0f : -1e9f;
-                }
-            }
-        }
+    auto fill_mask_rows_for_tokens = [&](const std::vector<uint32_t>& tokens, uint32_t bucket, float* out) {
+        for (size_t i = 0; i < tokens.size(); ++i) mask_view.fill(tokens[i], bucket, out + i * bucket);
     };
 
     // Ensure neuron / rope / logits scratch ION buffers are large enough (mmap + zero-initialized for NaN-poison safety)
@@ -7956,214 +8876,26 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         }
     };
 
-    // Ensure multi-slot GDN 4-row conv state shadow (or native rs_replay buffers), packed conv_w, and atomic slot sync!
-    std::vector<uint64_t> gdn_conv4_layer_offs;
+    RecurrentBatch state;
+    if (!state.prepare(ctx, rt, rec_buf, g, first_gdn, n_gdn_layers, gdn_conv_dim)) {
+        return GGML_STATUS_FAILED;
+    }
+    const auto& gdn_conv4_layer_offs = state.gdn_conv4_layer_offs;
+    const auto& gdn_conv4_base = state.gdn_conv4_base;
+    const auto& gdn_n_seqs = state.gdn_n_seqs;
+    const auto& gdn_rs_head = state.gdn_rs_head;
+    const auto& gdn_conv4_slot_bytes = state.gdn_conv4_slot_bytes;
+    const auto& gdn_rec_slot_bytes = state.gdn_rec_slot_bytes;
+    const auto& gdn_is_replay = state.gdn_is_replay;
+    const auto& gdn_replay_keep = state.gdn_replay_keep;
+    const auto& gdn_replay_n_pend = state.gdn_replay_n_pend;
+    const auto& gdn_replay_n_rep = state.gdn_replay_n_rep;
+    const auto& gdn_spk_slot_bytes = state.gdn_spk_slot_bytes;
+    const auto& gdn_spv_slot_bytes = state.gdn_spv_slot_bytes;
+    const auto& gdn_spgb_slot_bytes = state.gdn_spgb_slot_bytes;
     std::vector<uint64_t> gdn_conv_w_offs;
-    uint64_t gdn_conv4_base = 0;
     uint64_t gdn_conv_w_base = 0;
-    uint32_t gdn_n_seqs = 1;
-    uint32_t gdn_rs_head = 0;
-    uint64_t gdn_conv4_slot_bytes = 0;
-    uint64_t gdn_rec_slot_bytes = 0;
-    const bool gdn_is_replay = (n_gdn_layers > 0 && first_gdn->gdn_is_replay);
-    const bool gdn_replay_keep = gdn_is_replay ? first_gdn->gdn_replay_keep : false;
-    const uint32_t gdn_replay_n_pend = gdn_is_replay ? first_gdn->gdn_replay_n_pend : 0u;
-    uint32_t gdn_replay_n_rep[GqaAttentionConfig::kMaxTagStreams] = {0, 0, 0, 0, 0, 0, 0, 0};
-    uint64_t gdn_spk_slot_bytes = 0;
-    uint64_t gdn_spv_slot_bytes = 0;
-    uint64_t gdn_spgb_slot_bytes = 0;
-    uint64_t gdn_replay_key_base = 0;
     if (n_gdn_layers > 0) {
-        gdn_n_seqs = first_gdn->gdn_n_seqs;
-        gdn_rs_head = first_gdn->gdn_rs_head;
-        const uint32_t gdn_n_rows = static_cast<uint32_t>(std::max<int64_t>(1, first_gdn->gdn_ssm_states_all->ne[1]));
-        gdn_rec_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_ssm_states_all->nb[1]);
-        if (gdn_rs_head + gdn_n_seqs > gdn_n_rows) return GGML_STATUS_FAILED;
-
-        if (gdn_is_replay) {
-            if (!first_gdn->gdn_spk || !first_gdn->gdn_spv || !first_gdn->gdn_spgb || !first_gdn->gdn_rep_n) {
-                return GGML_STATUS_FAILED;
-            }
-            if (gdn_n_seqs > GqaAttentionConfig::kMaxTagStreams) return GGML_STATUS_FAILED;
-            ctx.host_rep_n_buf.resize(gdn_n_seqs);
-            if (!read_tensor_to_host(first_gdn->gdn_rep_n, ctx.host_rep_n_buf.data(),
-                                     gdn_n_seqs * sizeof(int32_t))) {
-                return GGML_STATUS_FAILED;
-            }
-            for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                if (ctx.host_rep_n_buf[s] < 0 ||
-                    static_cast<uint32_t>(ctx.host_rep_n_buf[s]) > gdn_replay_n_pend) {
-                    return GGML_STATUS_FAILED;
-                }
-                gdn_replay_n_rep[s] = static_cast<uint32_t>(ctx.host_rep_n_buf[s]);
-            }
-            gdn_conv4_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_conv_states_all->nb[1]);
-            gdn_spk_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spk->nb[1]);
-            gdn_spv_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spv->nb[1]);
-            gdn_spgb_slot_bytes = static_cast<uint64_t>(first_gdn->gdn_spgb->nb[1]);
-            gdn_conv4_base = rec_buf->base_addr;
-            gdn_replay_key_base = 0x5245504CULL ^
-                                  (static_cast<uint64_t>(gdn_replay_keep ? 1u : 0u) << 33) ^
-                                  (static_cast<uint64_t>(gdn_replay_n_pend) << 36);
-            for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                gdn_replay_key_base ^= static_cast<uint64_t>(gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-            }
-            {
-                std::lock_guard<std::mutex> lk(rec_buf->mu);
-                if (ctx.opt_mmap_ion && !rec_buf->ion.is_mapped()) {
-                    rec_buf->ion.map();
-                }
-                for (const auto& l : g.layers) {
-                    if (!l.is_gdn) continue;
-                    gdn_conv4_layer_offs.push_back(rec_buf->offset_of(l.gdn_conv_states_all));
-                    if (!env_flag("CV84X6_GDN_FP32_STATE")) {
-                        const uint64_t s_boff = rec_buf->offset_of(l.gdn_ssm_states_all);
-                        if (rec_buf->gdn_rec_layouts.find(s_boff) == rec_buf->gdn_rec_layouts.end()) {
-                            GdnRecTensorLayout grl;
-                            grl.base_off = s_boff;
-                            grl.r_row_bytes = gdn_rec_slot_bytes;
-                            grl.end_off = s_boff + static_cast<uint64_t>(gdn_n_rows) * gdn_rec_slot_bytes;
-                            grl.n_rows = gdn_n_rows;
-                            rec_buf->gdn_rec_layouts[s_boff] = grl;
-                        }
-                    }
-                }
-            }
-        } else {
-            gdn_conv4_slot_bytes = align_up_sz(4ULL * gdn_conv_dim * sizeof(float), 4096u);
-            const size_t per_layer_conv4 = static_cast<size_t>(gdn_n_rows) * gdn_conv4_slot_bytes;
-            const size_t total_conv4 = n_gdn_layers * per_layer_conv4;
-
-            std::lock_guard<std::mutex> lk(rec_buf->mu);
-            if (ctx.opt_mmap_ion && !rec_buf->ion.is_mapped()) {
-                rec_buf->ion.map();
-            }
-            if (!rec_buf->gdn_conv4_shadow.valid() || rec_buf->gdn_conv4_shadow.size() < total_conv4) {
-                rec_buf->gdn_conv4_shadow = rt->alloc_ion(total_conv4);
-                if (ctx.opt_mmap_ion) rec_buf->gdn_conv4_shadow.map();
-                rec_buf->gdn_conv4_shadow.zero();
-            } else if (ctx.opt_mmap_ion && !rec_buf->gdn_conv4_shadow.is_mapped()) {
-                rec_buf->gdn_conv4_shadow.map();
-            }
-            gdn_conv4_base = rec_buf->gdn_conv4_shadow.device_addr();
-            size_t gi = 0;
-            for (const auto& l : g.layers) {
-                if (l.is_gdn) {
-                    uint64_t off = gi * per_layer_conv4;
-                    gdn_conv4_layer_offs.push_back(off);
-                    const uint64_t r_boff = rec_buf->offset_of(l.gdn_conv_states_all);
-                    rec_buf->gdn_conv4_offsets[r_boff] = off;
-                    if (rec_buf->gdn_conv_layouts.find(r_boff) == rec_buf->gdn_conv_layouts.end()) {
-                        GdnConvTensorLayout gcl;
-                        gcl.base_off = r_boff;
-                        gcl.r_row_bytes = static_cast<uint64_t>(l.gdn_conv_states_all->nb[1]);
-                        gcl.end_off = r_boff + static_cast<uint64_t>(gdn_n_rows) * gcl.r_row_bytes;
-                        gcl.shadow_base_off = off;
-                        gcl.shadow_slot_bytes = gdn_conv4_slot_bytes;
-                        gcl.conv_dim = gdn_conv_dim;
-                        gcl.n_rows = gdn_n_rows;
-                        rec_buf->gdn_conv_layouts[r_boff] = gcl;
-                    }
-                    if (!env_flag("CV84X6_GDN_FP32_STATE")) {
-                        const uint64_t s_boff = rec_buf->offset_of(l.gdn_ssm_states_all);
-                        if (rec_buf->gdn_rec_layouts.find(s_boff) == rec_buf->gdn_rec_layouts.end()) {
-                            GdnRecTensorLayout grl;
-                            grl.base_off = s_boff;
-                            grl.r_row_bytes = gdn_rec_slot_bytes;
-                            grl.end_off = s_boff + static_cast<uint64_t>(gdn_n_rows) * gdn_rec_slot_bytes;
-                            grl.n_rows = gdn_n_rows;
-                            rec_buf->gdn_rec_layouts[s_boff] = grl;
-                        }
-                    }
-                    ++gi;
-                }
-            }
-        }
-
-        // Execute exact llama_memory_recurrent slot sync (rs_zero + s_copy -> rs_head) before GDN!
-        // In steady-state decode (rs_in_place == true && rs_zero < 0), this is a 0.000 ms no-op!
-        const int32_t rs_zero = first_gdn->gdn_rs_zero;
-        const bool need_zero = (rs_zero >= 0 && static_cast<uint32_t>(rs_zero) < gdn_n_rows);
-        bool need_copy = false;
-        uint32_t n_rs = 0;
-        if (!first_gdn->gdn_rs_in_place && first_gdn->gdn_s_copy != nullptr) {
-            n_rs = static_cast<uint32_t>(first_gdn->gdn_s_copy->ne[0]);
-            if (n_rs > 0 && gdn_rs_head + n_rs <= gdn_n_rows) {
-                ctx.host_scopy_buf.resize(n_rs);
-                if (!read_tensor_to_host(first_gdn->gdn_s_copy, ctx.host_scopy_buf.data(),
-                                         n_rs * sizeof(int32_t))) {
-                    return GGML_STATUS_FAILED;
-                }
-                for (uint32_t k = 0; k < n_rs; ++k) {
-                    if (ctx.host_scopy_buf[k] != static_cast<int32_t>(gdn_rs_head + k)) {
-                        need_copy = true;
-                        break;
-                    }
-                }
-            }
-        }
-        if (need_zero || need_copy) {
-            const uint64_t max_aux_slot =
-                gdn_is_replay ? std::max({gdn_conv4_slot_bytes, gdn_spk_slot_bytes,
-                                          gdn_spv_slot_bytes, gdn_spgb_slot_bytes})
-                              : gdn_conv4_slot_bytes;
-            if (need_copy) {
-                ensure_ion(ctx.gdn_sync_rec_scratch, static_cast<size_t>(n_rs) * gdn_rec_slot_bytes);
-                ensure_ion(ctx.gdn_sync_conv_scratch, static_cast<size_t>(n_rs) * max_aux_slot);
-            }
-            auto sync_ion_slots = [&](IonBuffer& buf, IonBuffer& scratch, uint64_t layer_off, uint64_t slot_b) {
-                if (need_zero) {
-                    buf.zero_range(layer_off + static_cast<size_t>(rs_zero) * slot_b, static_cast<size_t>(slot_b));
-                }
-                if (need_copy) {
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            scratch.copy_from(buf, static_cast<size_t>(k) * slot_b,
-                                              layer_off + static_cast<size_t>(src_slot) * slot_b,
-                                              static_cast<size_t>(slot_b));
-                        }
-                    }
-                    for (uint32_t k = 0; k < n_rs; ++k) {
-                        int32_t src_slot = ctx.host_scopy_buf[k];
-                        uint32_t dst_slot = gdn_rs_head + k;
-                        if (src_slot >= 0 && static_cast<uint32_t>(src_slot) < gdn_n_rows &&
-                            static_cast<uint32_t>(src_slot) != dst_slot) {
-                            buf.copy_from(scratch, layer_off + static_cast<size_t>(dst_slot) * slot_b,
-                                          static_cast<size_t>(k) * slot_b, static_cast<size_t>(slot_b));
-                        }
-                    }
-                }
-            };
-            size_t gi = 0;
-            for (const auto& l : g.layers) {
-                if (!l.is_gdn) continue;
-                sync_ion_slots(rec_buf->ion, ctx.gdn_sync_rec_scratch,
-                               rec_buf->offset_of(l.gdn_ssm_states_all), gdn_rec_slot_bytes);
-                if (gdn_is_replay) {
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_conv_states_all), gdn_conv4_slot_bytes);
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_spk), gdn_spk_slot_bytes);
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_spv), gdn_spv_slot_bytes);
-                    sync_ion_slots(rec_buf->ion, ctx.gdn_sync_conv_scratch,
-                                   rec_buf->offset_of(l.gdn_spgb), gdn_spgb_slot_bytes);
-                } else {
-                    sync_ion_slots(rec_buf->gdn_conv4_shadow, ctx.gdn_sync_conv_scratch,
-                                   gdn_conv4_layer_offs[gi], gdn_conv4_slot_bytes);
-                }
-                ++gi;
-            }
-            rt->sync_all();
-        } else if (!gdn_is_replay && g.M >= 1u && n_kv_streams == 1u && ctx.host_kidxs_buf[0] == 0 &&
-                   gdn_n_seqs == 1u && first_gdn->gdn_s_copy == nullptr) {
-            // Fallback for synthetic tests without build_rs metadata
-            rec_buf->gdn_conv4_shadow.zero();
-        }
-
         // Pack all GDN transposed conv_w [4, conv_dim] into one contiguous ION buffer (Tag 16)
         const uint64_t pack_key = 0xCAFEBABE00000000ULL ^ g.structural_hash;
         {
@@ -8252,7 +8984,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // Optional inp_out_ids
     ctx.host_outids_buf.clear();
     bool outids_identity = (g.n_outputs == g.M);
-    if (g.inp_out_ids != nullptr) {
+    if (g.inp_out_ids != nullptr && g.n_outputs != 0) {
         ctx.host_outids_buf.resize(g.n_outputs);
         if (!read_tensor_to_host(g.inp_out_ids, ctx.host_outids_buf.data(), g.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -8282,103 +9014,6 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     const uint64_t gdn_spgb_run_base =
         (gdn_is_replay && rec_buf) ? (rec_buf->base_addr + static_cast<uint64_t>(gdn_rs_head) * gdn_spgb_slot_bytes) : 0ULL;
 
-    // Helper: scatter FP32 normed hidden rows [n_rows, hidden_size] to h_nextn_dev and/or h_nextn_tensor
-    auto scatter_h_nextn_f32 = [&](const float* norm_f32, uint32_t n_rows) {
-        if (n_rows == 0) return;
-        const size_t row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(float);
-        if (g.h_nextn_dev != nullptr && g.h_nextn_dev_idxs != nullptr) {
-            ctx.host_h_idxs_buf.resize(n_rows);
-            if (read_tensor_to_host(g.h_nextn_dev_idxs, ctx.host_h_idxs_buf.data(), n_rows * sizeof(int64_t))) {
-                auto* hbuf = g.h_nextn_dev->buffer ? g_buf_reg().find(g.h_nextn_dev->buffer) : nullptr;
-                const uint64_t max_rows = static_cast<uint64_t>(g.h_nextn_dev->ne[1]);
-                if (hbuf) {
-                    const uint64_t base_off = hbuf->offset_of(g.h_nextn_dev);
-                    const uint64_t stride_b = static_cast<uint64_t>(g.h_nextn_dev->nb[1]);
-                    uint8_t* hmap = ctx.opt_mmap_ion ? static_cast<uint8_t*>(hbuf->ion.map()) : nullptr;
-                    if (hmap) {
-                        for (uint32_t r = 0; r < n_rows; ++r) {
-                            const int64_t dst_r = ctx.host_h_idxs_buf[r];
-                            if (dst_r < 0 || static_cast<uint64_t>(dst_r) >= max_rows) continue;
-                            const uint64_t doff = base_off + static_cast<uint64_t>(dst_r) * stride_b;
-                            std::memcpy(hmap + doff, norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
-                            hbuf->ion.flush(doff, row_bytes);
-                        }
-                    } else {
-                        for (uint32_t r = 0; r < n_rows; ++r) {
-                            const int64_t dst_r = ctx.host_h_idxs_buf[r];
-                            if (dst_r < 0 || static_cast<uint64_t>(dst_r) >= max_rows) continue;
-                            const uint64_t doff = base_off + static_cast<uint64_t>(dst_r) * stride_b;
-                            hbuf->write_raw(doff, norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
-                        }
-                    }
-                    std::lock_guard<std::mutex> lk(hbuf->mu);
-                    hbuf->host_shadows.erase(base_off);
-                } else if (g.h_nextn_dev->data != nullptr) {
-                    auto* dst_base = static_cast<uint8_t*>(g.h_nextn_dev->data);
-                    const uint64_t stride_b = static_cast<uint64_t>(g.h_nextn_dev->nb[1]);
-                    for (uint32_t r = 0; r < n_rows; ++r) {
-                        const int64_t dst_r = ctx.host_h_idxs_buf[r];
-                        if (dst_r < 0 || static_cast<uint64_t>(dst_r) >= max_rows) continue;
-                        std::memcpy(dst_base + static_cast<uint64_t>(dst_r) * stride_b,
-                                    norm_f32 + static_cast<size_t>(r) * g.hidden_size, row_bytes);
-                    }
-                }
-            }
-        }
-        if (g.h_nextn_tensor != nullptr && g.h_nextn_dev == nullptr &&
-            static_cast<uint32_t>(g.h_nextn_tensor->ne[1]) == n_rows) {
-            write_tensor_from_host(g.h_nextn_tensor, norm_f32, n_rows * row_bytes, /*cache_only=*/true);
-        }
-    };
-
-    auto materialize_h_nextn_from_ion_norm = [&](const NeuronLayout& nl, uint32_t n_rows) {
-        if (g.h_nextn_dev == nullptr && g.h_nextn_tensor == nullptr) return;
-        const size_t n_elems = static_cast<size_t>(n_rows) * g.hidden_size;
-        ctx.host_f32_hnextn.resize(n_elems);
-        const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-        if (m_neu) {
-            ctx.neuron_ion.invalidate(nl.norm, n_elems * sizeof(uint16_t));
-            bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(m_neu + nl.norm),
-                            ctx.host_f32_hnextn.data(), n_elems);
-        } else {
-            ctx.host_bf16_out.resize(n_elems);
-            ctx.neuron_ion.download(ctx.host_bf16_out.data(), n_elems * sizeof(uint16_t), nl.norm);
-            bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_hnextn.data(), n_elems);
-        }
-        scatter_h_nextn_f32(ctx.host_f32_hnextn.data(), n_rows);
-    };
-
-    auto materialize_h_nextn_from_hidden_bf16 = [&](const uint16_t* hidden_bf16, uint32_t n_rows) {
-        if (g.h_nextn_dev == nullptr && g.h_nextn_tensor == nullptr) return;
-        if (!g.has_output_norm || !g.output_norm_w) return;
-        const uint32_t H = g.hidden_size;
-        std::vector<float> gamma(H);
-        wbuf0->read_raw(wbuf0->offset_of(g.output_norm_w), gamma.data(), H * sizeof(float));
-        ctx.host_f32_hnextn.resize(static_cast<size_t>(n_rows) * H);
-        auto run_rows = [&](size_t rb, size_t re) {
-            for (size_t r = rb; r < re; ++r) {
-                const uint16_t* src_r = hidden_bf16 + r * H;
-                float* dst_r = ctx.host_f32_hnextn.data() + r * H;
-                bf16_to_f32_range(src_r, dst_r, H);
-                double sum2 = 0.0;
-                for (uint32_t k = 0; k < H; ++k) {
-                    const double v = static_cast<double>(dst_r[k]);
-                    sum2 += v * v;
-                }
-                const float inv = 1.0f / std::sqrt(static_cast<float>(sum2 / H) + g.output_norm_eps);
-                for (uint32_t k = 0; k < H; ++k) {
-                    dst_r[k] = bf16_to_f32(f32_to_bf16(dst_r[k] * inv * gamma[k]));
-                }
-            }
-        };
-        if (n_rows >= 8u) {
-            g_thread_pool().parallel_for(n_rows, 4u, run_rows);
-        } else {
-            run_rows(0u, n_rows);
-        }
-        scatter_h_nextn_f32(ctx.host_f32_hnextn.data(), n_rows);
-    };
-
     // Ensure cached RoPE inverse frequency table is built once per model config
     const uint32_t rotary_dim_fa = (first_fa->rope.n_dims > 0)
                                        ? static_cast<uint32_t>(first_fa->rope.n_dims)
@@ -8397,18 +9032,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     }
     ctx.pending_logits_gen++;
 
-    auto attach_pending_logits = [&](const ggml_tensor* lt, PendingLogitsEntry&& e) {
-        if (!lt || !lt->buffer) return;
-        auto* lb = g_buf_reg().find(lt->buffer);
-        if (!lb) return;
-        const uint64_t loff = lb->offset_of(lt);
-        e.backend_ctx = &ctx;
-        e.gen = ctx.pending_logits_gen;
-        std::lock_guard<std::mutex> lk(lb->mu);
-        lb->host_shadows.erase(loff);
-        lb->pending_logits[loff] = std::move(e);
-    };
-
+    NextTokenRows nextn{ctx, g, wbuf0};
     auto run_sampling_if_needed = [&](const uint16_t* bf16_logits_ptr) {
         if (!g.sampling_tail.valid || !g.sampling_tail.sampled_token) return;
         if (!ctx.opt_stoch_sampling) {
@@ -8510,8 +9134,11 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         auto tp_plan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         std::vector<uint32_t> all_toks(g.M);
         for (uint32_t m = 0; m < g.M; ++m) all_toks[m] = m;
-        const uint32_t max_active_col = compute_max_active_kv_for_tokens(all_toks);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
+        auto compact = compact_decode_rows(ctx, g.M, n_kv_streams, max_seq, mask_cols,
+                                           has_kv_rows, kv_rows_slices, shifted);
+        if (shifted) kv_buf->order_rows(compact);
+        const uint32_t need = compact.longest ? compact.longest : compute_max_active_kv_for_tokens(all_toks) + 1u;
+        const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
 
         const bool use_multi_tags = (g.M > 1u);
         const bool per_stream_read = (n_kv_streams > 1u);
@@ -8520,10 +9147,10 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         uint64_t plan_key = g.structural_hash;
         plan_key ^= static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL;
         plan_key ^= (static_cast<uint64_t>(g.M) << 32);
-        plan_key ^= (static_cast<uint64_t>(gdn_n_seqs) << 40);
         plan_key ^= (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48);
         plan_key ^= (static_cast<uint64_t>(per_token_write ? 1u : 0u) << 49);
-        plan_key ^= gdn_replay_key_base;
+        plan_key ^= detail::recurrent_plan_key(gdn_n_seqs, compact.rows, gdn_replay_n_pend,
+                                              gdn_replay_keep, gdn_replay_n_rep);
 
         CachedLlmPlan* plan = nullptr;
         auto it = ctx.decode_plans.find(plan_key);
@@ -8542,6 +9169,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             pcfg.kv_bucket = kv_bucket;
             pcfg.max_seq = max_seq;
             pcfg.fuse_head = true;
+            pcfg.index_streams = compact.rows;
             pcfg.fa_n_streams = g.M;
             pcfg.fa_per_token_kv_write = per_token_write;
             pcfg.fa_per_stream_kv_read = per_stream_read;
@@ -8600,24 +9228,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         // Fill RoPE cos/sin [B, half_R] + attention mask [B, kv_bucket] directly in mapped rope_mask_ion!
         const uint64_t kv_epoch = kv_buf->clear_epoch.load(std::memory_order_relaxed);
         const uint32_t k0 = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % max_seq);
-        bool simple_causal_m1 = false;
-        if (g.M == 1u && n_kv_streams == 1u && !has_kv_rows) {
-            if (!has_kq_mask) {
-                simple_causal_m1 = true;
-            } else if (k0 == static_cast<uint32_t>(ctx.host_pos_buf[0]) && k0 < mask_cols) {
-                simple_causal_m1 = true;
-                const uint16_t* mr = ctx.host_mask_f16.data();
-                for (uint32_t c = 0; c <= k0; ++c) {
-                    if (mr[c] != 0x0000u) { simple_causal_m1 = false; break; }
-                }
-                if (simple_causal_m1) {
-                    for (uint32_t c = k0 + 1u; c < mask_cols; ++c) {
-                        if (mr[c] != 0xFC00u) { simple_causal_m1 = false; break; }
-                    }
-                }
-            }
-        }
-
+        const bool simple_causal_m1 = g.M == 1u && !compact.rows && n_kv_streams == 1u &&
+            mask_view.simple_decode(k0, ctx.host_pos_buf[0]);
         uint8_t* mapped_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
         if (mapped_rope) {
             auto* cos_p = reinterpret_cast<float*>(mapped_rope + plan->rope_layout.cos_off);
@@ -8654,7 +9266,12 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 ctx.last_mask_kv_bucket = kv_bucket;
                 ctx.last_mask_pos = k0;
             } else {
-                fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+                if (compact.rows) {
+                    compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                        mapped_rope + plan->rope_layout.kv_rows_off));
+                } else {
+                    fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+                }
                 ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
                 ctx.last_mask_kv_bucket = 0;
             }
@@ -8669,7 +9286,12 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, ctx.host_pos_buf.data(), freq_factors_ptr,
                                           g.M, first_fa->head_dim, cos_p, sin_p);
             }
-            fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            if (compact.rows) {
+                compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                    ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
+            } else {
+                fill_mask_rows_for_tokens(all_toks, kv_bucket, mask_p);
+            }
             ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
             ctx.last_mask_kv_bucket = 0;
         }
@@ -8736,19 +9358,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         }
 
         auto tp_post = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        // Materialize h_nextn_dev eagerly ONLY when MTP dev buffer is active; otherwise attach zero-cost lazy hook!
-        if (g.h_nextn_dev != nullptr) {
-            materialize_h_nextn_from_ion_norm(plan->neuron_layout, g.M);
-        } else if (g.h_nextn_tensor != nullptr && g.h_nextn_tensor->buffer != nullptr) {
-            PendingLogitsEntry hpe;
-            hpe.kind = PendingLogitsKind::ReadyNormIon;
-            hpe.n_outputs = g.M;
-            hpe.hidden_size = g.hidden_size;
-            hpe.vocab_size = g.hidden_size;
-            hpe.norm_ion_off = plan->neuron_layout.norm;
-            hpe.structural_hash = g.structural_hash;
-            attach_pending_logits(g.h_nextn_tensor, std::move(hpe));
-        }
+        nextn.publish(plan->neuron_layout);
 
         // Attach zero-copy ReadyIon hook on logits_tensor (BF16->FP32 directly into caller dst on get_tensor!)
         PendingLogitsEntry pe;
@@ -8757,7 +9367,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         pe.hidden_size = g.hidden_size;
         pe.vocab_size = g.vocab_size;
         pe.structural_hash = g.structural_hash;
-        attach_pending_logits(g.logits_tensor, std::move(pe));
+        nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
 
         // If upstream --backend-sampling is active:
         //   - Single-row (at logits_row) full-stack (greedy OR stochastic top_k/top_p/min_p/temp/dist): run_sampling_if_needed
@@ -8914,7 +9524,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                          const int32_t* chunk_pos_ptr,
                                          const std::vector<uint32_t>& tok_list,
                                          uint32_t cur_M,
-                                         uint32_t kv_bucket) {
+                                         uint32_t kv_bucket,
+                                         const detail::PrefillRows* packed = nullptr) {
         auto fill_into = [&](uint8_t* base_buf) {
             auto* cos_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.cos_off);
             auto* sin_p = reinterpret_cast<float*>(base_buf + plan->rope_layout.sin_off);
@@ -8947,10 +9558,15 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 compute_ggml_rope_cos_sin(first_fa->rope, chunk_pos_ptr, freq_factors_ptr,
                                           cur_M, first_fa->head_dim, cos_p, sin_p);
             }
-            if (cur_M >= 64u && kv_bucket >= 256u) {
+            if (packed && packed->view.rows) {
+                packed->fill(tok_list, ctx.host_mask_f16.data(), mask_p, kv_bucket,
+                             reinterpret_cast<uint32_t*>(base_buf + plan->rope_layout.kv_rows_off));
+            } else if (plan->rope_layout.diagonal_mask) {
+                detail::fill_diagonal_mask(mask_p);
+            } else if (cur_M >= 64u && kv_bucket >= 256u) {
                 g_thread_pool().parallel_for(cur_M, 32u, [&](size_t mb, size_t me) {
-                    std::vector<uint32_t> sub_toks(tok_list.begin() + mb, tok_list.begin() + me);
-                    fill_mask_rows_for_tokens(sub_toks, kv_bucket, mask_p + mb * kv_bucket);
+                    for (size_t i = mb; i < me; ++i)
+                        mask_view.fill(tok_list[i], kv_bucket, mask_p + i * kv_bucket);
                 });
             } else {
                 fill_mask_rows_for_tokens(tok_list, kv_bucket, mask_p);
@@ -9039,52 +9655,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     // Helper: materialize optional h_nextn_dev (all M rows), gather inp_out_ids if needed,
     // and defer Output Head (output_norm + lm_head) until llama.cpp actually reads logits_tensor!
     auto run_output_head = [&]() -> enum ggml_status {
-        if (need_h_nextn_all) {
-            materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.M);
-            if (g.inp_out_ids != nullptr && (g.has_output_norm || g.has_lm_head)) {
-                std::vector<uint16_t> gathered(static_cast<size_t>(g.n_outputs) * g.hidden_size, 0);
-                const size_t row_b = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
-                for (uint32_t oi = 0; oi < g.n_outputs; ++oi) {
-                    const int32_t tok = ctx.host_outids_buf[oi];
-                    if (tok >= 0 && static_cast<uint32_t>(tok) < g.M) {
-                        std::memcpy(gathered.data() + static_cast<size_t>(oi) * g.hidden_size,
-                                    ctx.pending_hidden_bf16.data() + static_cast<size_t>(tok) * g.hidden_size,
-                                    row_b);
-                    }
-                }
-                ctx.pending_hidden_bf16 = std::move(gathered);
-            }
-        }
-        if (g.has_output_norm && !g.has_lm_head && g.output_norm_tensor != nullptr) {
-            // Embedding / Reranking pooling models (no lm_head): materialize final RMSNorm(pending_hidden_bf16)
-            // directly into g.output_norm_tensor (F32) so trailing pooling nodes (LAST/CLS GET_ROWS, MEAN,
-            // RANK cls_out + SOFT_MAX) execute with zero graph fallback.
-            auto nw = fetch_tensor_as_f32_flat(g.output_norm_w);
-            const uint32_t H = g.hidden_size;
-            const uint32_t R = g.n_outputs;
-            if (nw.size() < H || ctx.pending_hidden_bf16.size() < static_cast<size_t>(R) * H) {
-                return GGML_STATUS_FAILED;
-            }
-            std::vector<float> out_f32(static_cast<size_t>(R) * H);
-            for (uint32_t r = 0; r < R; ++r) {
-                const uint16_t* src_row = ctx.pending_hidden_bf16.data() + static_cast<size_t>(r) * H;
-                float* dst_row = out_f32.data() + static_cast<size_t>(r) * H;
-                double sum_sq = 0.0;
-                for (uint32_t j = 0; j < H; ++j) {
-                    const float v = bf16_to_f32(src_row[j]);
-                    dst_row[j] = v;
-                    sum_sq += static_cast<double>(v) * static_cast<double>(v);
-                }
-                const float inv_rms =
-                    1.0f / std::sqrt(static_cast<float>(sum_sq / static_cast<double>(H)) + g.output_norm_eps);
-                for (uint32_t j = 0; j < H; ++j) {
-                    dst_row[j] *= inv_rms * nw[j];
-                }
-            }
-            write_tensor_from_host(g.output_norm_tensor, out_f32.data(), out_f32.size() * sizeof(float));
-            return GGML_STATUS_SUCCESS;
-        }
-        if (!(g.has_output_norm && g.has_lm_head)) return GGML_STATUS_SUCCESS;
+        nextn.prefill(need_h_nextn_all);
+        if (!g.has_output_norm || !g.has_lm_head || !g.n_outputs) return GGML_STATUS_SUCCESS;
         Cv84x6BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) return GGML_STATUS_FAILED;
@@ -9140,7 +9712,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-                ctx.head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+                ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
                 ctx.head_plan.M = cur_o;
                 ctx.head_plan.hidden_size = g.hidden_size;
                 ctx.head_plan.vocab_size = g.vocab_size;
@@ -9175,17 +9747,17 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 finish_backend_greedy_argmax_rows(cur_o, g.vocab_size);
             }
             pe.kind = PendingLogitsKind::ReadyIon;
-            attach_pending_logits(g.logits_tensor, std::move(pe));
+            nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
         } else {
             ctx.pending_head_unconsumed = true;
-            attach_pending_logits(g.logits_tensor, std::move(pe));
+            nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
         }
         return GGML_STATUS_SUCCESS;
     };
 
     if (is_equal_multistream) {
         // Equal multi-stream prefill (e.g., llama-perplexity default 4x128 or batched-bench 4x128)
-        const uint32_t max_tps_chunk = std::max<uint32_t>(1u, 512u / graph_fa_streams);
+        const uint32_t max_tps_chunk = detail::prefill_time_cap(graph_fa_streams, n_gdn_layers > 0, max_seq);
         const uint32_t chunk_tps_cap = std::min(graph_fa_tps, max_tps_chunk);
         const bool per_stream_tags = (graph_fa_streams > 1u);
 
@@ -9209,17 +9781,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
 
             const bool chunk_rep_first = (t0 == 0u);
             const bool chunk_rep_last = (t0 + cur_tps >= graph_fa_tps);
-            uint64_t chunk_rep_key = 0;
-            if (gdn_is_replay) {
-                chunk_rep_key = 0x5245504CULL ^
-                                (static_cast<uint64_t>((gdn_replay_keep && chunk_rep_last) ? 1u : 0u) << 33) ^
-                                (static_cast<uint64_t>(gdn_replay_n_pend) << 36);
-                if (chunk_rep_first) {
-                    for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                        chunk_rep_key ^= static_cast<uint64_t>(gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-                    }
-                }
-            }
+            const uint64_t chunk_rep_key = detail::recurrent_plan_key(
+                gdn_n_seqs, 0, gdn_replay_n_pend, gdn_replay_keep && chunk_rep_last,
+                chunk_rep_first ? gdn_replay_n_rep : nullptr);
             uint64_t plan_key = g.structural_hash ^
                                 (static_cast<uint64_t>(cur_M) << 32) ^
                                 (static_cast<uint64_t>(graph_fa_streams) << 44) ^
@@ -9334,11 +9898,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
                 }
             }
-            plan->cmd.fill_request(req);
-
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            rt->launch_sync(req);
-            ctx.stats.multi_fullnet_launches++;
+            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -9358,42 +9919,44 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         return GGML_STATUS_FAILED; // Fallback only if > 8 streams with non-contiguous multi-stream KV
     }
 
-    // Unified-KV + Multi-Seq GDN prefill when M > 512: chunk along per-sequence time axis
-    // so every chunk keeps all gdn_n_seqs sequences aligned with their exact GDN state slots!
-    if (n_gdn_layers > 0 && gdn_n_seqs > 1u && g.M > 512u) {
-        const uint32_t gdn_tps = g.M / gdn_n_seqs;
-        const uint32_t chunk_tps_cap = std::max<uint32_t>(1u, 512u / gdn_n_seqs);
+    // The physical write runs are independent of the columns read by
+    // each logical stream. Keep their source order and omit only columns
+    // that the entire stream masks out, as in the MoE prefill path.
+    auto packed_prefill = [&](const std::vector<uint32_t>& tokens) {
+        if (!has_kv_rows || (n_gdn_layers && kv_rows_slices != gdn_n_seqs) ||
+            (kv_rows_slices == 1 && !shifted && !detail::displaced_slice(ctx.host_kv_rows_buf.data(), mask_cols)) ||
+            env_flag("CV84X6_NO_COMPACT_KV")) return detail::PrefillRows{};
+        auto packed = detail::PrefillRows::make(kv_rows_slices, g.M, max_seq, tokens,
+                                               ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(), mask_cols);
+        if (shifted) kv_buf->order_rows(packed.view, &packed.columns);
+        return packed;
+    };
+    // Slice a multi-sequence prompt in time, even without recurrent
+    // layers. Cutting a [streams, time] pack at a flat 256-token boundary
+    // drops the KV slice mapping and can change the projection K reduction.
+    const auto chunk_streams = detail::prefill_streams(n_gdn_layers ? gdn_n_seqs : 0u, kv_rows_slices);
+    const auto chunk_tps_cap = detail::prefill_time_cap(chunk_streams, n_gdn_layers > 0, max_seq);
+    if (chunk_streams > 1u && g.M / chunk_streams > chunk_tps_cap) {
+        const uint32_t tps = g.M / chunk_streams;
         std::vector<int32_t> chunk_pos;
 
-        for (uint32_t t0 = 0; t0 < gdn_tps; t0 += chunk_tps_cap) {
+        for (uint32_t t0 = 0; t0 < tps; t0 += chunk_tps_cap) {
             auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            const uint32_t cur_tps = std::min(chunk_tps_cap, gdn_tps - t0);
-            const uint32_t cur_M = gdn_n_seqs * cur_tps;
+            const uint32_t cur_tps = std::min(chunk_tps_cap, tps - t0);
+            const uint32_t cur_M = chunk_streams * cur_tps;
             std::vector<uint32_t> tok_list;
             tok_list.reserve(cur_M);
-            for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
+            for (uint32_t s = 0; s < chunk_streams; ++s) {
                 for (uint32_t ii = 0; ii < cur_tps; ++ii) {
-                    tok_list.push_back(s * gdn_tps + t0 + ii);
+                    tok_list.push_back(s * tps + t0 + ii);
                 }
             }
-            std::vector<KvWriteRun> runs;
-            {
-                uint32_t r_start = 0;
-                int64_t r_cell = ctx.host_kidxs_buf[tok_list[0]];
-                for (uint32_t i = 1; i <= cur_M; ++i) {
-                    bool cont = (i < cur_M) &&
-                                (ctx.host_kidxs_buf[tok_list[i]] == r_cell + static_cast<int64_t>(i - r_start));
-                    if (!cont) {
-                        runs.push_back(KvWriteRun{r_start, i - r_start, static_cast<uint64_t>(r_cell)});
-                        if (i < cur_M) {
-                            r_start = i;
-                            r_cell = ctx.host_kidxs_buf[tok_list[i]];
-                        }
-                    }
-                }
-            }
-            const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
-            const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq);
+            const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+                return ctx.host_kidxs_buf[tok_list[i]];
+            });
+            const auto packed = packed_prefill(tok_list);
+            const uint32_t need = packed.view.rows ? packed.view.longest : compute_max_active_kv_for_tokens(tok_list) + 1u;
+            const uint32_t kv_bucket = choose_kv_bucket(need, max_seq);
 
             LlmPlanExecConfig pcfg;
             pcfg.M = cur_M;
@@ -9401,11 +9964,13 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             pcfg.max_seq = max_seq;
             pcfg.fuse_head = false;
             pcfg.fa_kv_write_runs = runs;
+            pcfg.index_streams = packed.view.rows;
+            pcfg.fa_n_streams = std::max(1u, pcfg.index_streams);
             pcfg.gdn_n_seqs = gdn_n_seqs;
             pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
             pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
             pcfg.gdn_is_replay = gdn_is_replay;
-            pcfg.gdn_replay_keep = gdn_replay_keep && (t0 + cur_tps >= gdn_tps);
+            pcfg.gdn_replay_keep = gdn_replay_keep && (t0 + cur_tps >= tps);
             pcfg.gdn_replay_n_pend = gdn_replay_n_pend;
             if (t0 == 0u) {
                 for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
@@ -9439,7 +10004,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     }
                 }
             }
-            write_chunk_rope_and_mask(plan, chunk_pos.data(), tok_list, cur_M, kv_bucket);
+            write_chunk_rope_and_mask(plan, chunk_pos.data(), tok_list, cur_M, kv_bucket, &packed);
             if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
             MultiFullnetRequest req;
@@ -9450,19 +10015,18 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
             req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
             req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-            req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-            req.inputs.push_back({gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
-            if (gdn_is_replay) {
-                req.inputs.push_back({gdn_spk_run_base, make_tagged_addr(kTagGdnSpk, 0), 0});
-                req.inputs.push_back({gdn_spv_run_base, make_tagged_addr(kTagGdnSpv, 0), 0});
-                req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
+            if (n_gdn_layers) {
+                req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+                req.inputs.push_back({gdn_conv_w_base, make_tagged_addr(16u, 0), 0});
+                if (gdn_is_replay) {
+                    req.inputs.push_back({gdn_spk_run_base, make_tagged_addr(kTagGdnSpk, 0), 0});
+                    req.inputs.push_back({gdn_spv_run_base, make_tagged_addr(kTagGdnSpv, 0), 0});
+                    req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
+                }
             }
-            plan->cmd.fill_request(req);
-
             auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            rt->launch_sync(req);
-            ctx.stats.multi_fullnet_launches++;
+            ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -9478,59 +10042,71 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     }
 
     // Check if k_idxs is one contiguous run (standard fast prefill) or multiple runs (mixed Prefill+Decode)
-    const uint32_t chunk_cap = choose_prefill_chunk(g);
-    for (uint32_t c0 = 0; c0 < g.M; c0 += chunk_cap) {
+    const uint32_t chunk_cap = chunk_streams > 1u ? g.M : choose_prefill_chunk(g);
+    std::vector<detail::PrefillGroup> mixed;
+    if (!n_gdn_layers && has_kv_rows && kv_rows_slices == 1 && !env_flag("CV84X6_NO_COMPACT_KV")) {
+        mixed = detail::independent_prefill(g.M, g.n_outputs, ctx.host_kidxs_buf.data(),
+                                           ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(),
+                                           mask_cols, max_seq);
+    }
+    for (uint32_t c0 = 0, group = 0; c0 < g.M; ++group) {
         auto tp_pplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const uint32_t cur_M = std::min(chunk_cap, g.M - c0);
+        const uint32_t cur_M = mixed.empty() ? std::min(chunk_cap, g.M - c0) : mixed[group].rows;
         std::vector<uint32_t> tok_list(cur_M);
         for (uint32_t i = 0; i < cur_M; ++i) tok_list[i] = c0 + i;
 
         // Decompose this chunk's k_idxs into contiguous runs
-        std::vector<KvWriteRun> runs;
-        {
-            uint32_t r_start = 0;
-            int64_t r_cell = ctx.host_kidxs_buf[c0];
-            for (uint32_t i = 1; i <= cur_M; ++i) {
-                bool cont = (i < cur_M) &&
-                            (ctx.host_kidxs_buf[c0 + i] == r_cell + static_cast<int64_t>(i - r_start));
-                if (!cont) {
-                    runs.push_back(KvWriteRun{r_start, i - r_start, static_cast<uint64_t>(r_cell)});
-                    if (i < cur_M) {
-                        r_start = i;
-                        r_cell = ctx.host_kidxs_buf[c0 + i];
-                    }
-                }
-            }
-        }
+        const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+            return ctx.host_kidxs_buf[c0 + i];
+        });
 
         const bool single_contiguous = (runs.size() == 1u);
-        const uint32_t max_active_col = compute_max_active_kv_for_tokens(tok_list);
+        auto packed = mixed.empty() ? packed_prefill(tok_list) :
+            detail::PrefillRows::make(mixed[group].streams, g.M, max_seq, tok_list,
+                                      ctx.host_kv_rows_buf.data(), ctx.host_mask_f16.data(),
+                                      mask_cols, /*shared_map=*/true);
+        if (!mixed.empty() && shifted) kv_buf->order_rows(packed.view, &packed.columns);
+        const uint32_t need = packed.view.rows ? packed.view.longest : compute_max_active_kv_for_tokens(tok_list) + 1u;
         const bool use_256_prefill_bucket = single_contiguous && !has_kv_rows && gdn_n_seqs == 1u;
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, use_256_prefill_bucket);
+        const uint32_t kv_bucket = choose_kv_bucket(need, max_seq, use_256_prefill_bucket);
 
+        const bool causal = use_256_prefill_bucket &&
+                            (!gdn_is_replay || (has_kq_mask && cur_M >= 256 && !env_flag("CV84X6_NO_REPLAY_CACHE"))) &&
+                            detail::causal_suffix(cur_M, runs.front().cell_offset, kv_bucket,
+                                has_kq_mask ? ctx.host_mask_f16.data() + static_cast<size_t>(c0) * mask_cols : nullptr,
+                                mask_cols);
         const bool chunk_rep_first = (c0 == 0u);
         const bool chunk_rep_last = (c0 + cur_M >= g.M);
-        uint64_t chunk_rep_key = 0;
-        if (gdn_is_replay) {
-            chunk_rep_key = 0x5245504CULL ^
-                            (static_cast<uint64_t>((gdn_replay_keep && chunk_rep_last) ? 1u : 0u) << 33) ^
-                            (static_cast<uint64_t>(gdn_replay_n_pend) << 36);
-            if (chunk_rep_first) {
-                for (uint32_t s = 0; s < gdn_n_seqs; ++s) {
-                    chunk_rep_key ^= static_cast<uint64_t>(gdn_replay_n_rep[s]) << (40u + (s & 3u) * 5u);
-                }
+        // Eight single-token streams and a single eight-token stream can
+        // have the same M, KV span and physical write run. Their recurrent
+        // state programs have different slot counts.
+        const uint32_t chunk_seqs = n_gdn_layers && cur_M == g.M ? gdn_n_seqs : 1u;
+        auto bind_streams = [&](LlmPlanExecConfig& pcfg) {
+            pcfg.gdn_n_seqs = chunk_seqs;
+            pcfg.index_streams = packed.view.rows;
+            pcfg.fa_n_streams = std::max(1u, pcfg.index_streams);
+            if (!single_contiguous) {
+                pcfg.fa_kv_write_runs = runs;
+            } else if (pcfg.fa_n_streams > 1) {
+                // The contiguous base has already been shifted to the
+                // first cell. One run spans all the query streams.
+                pcfg.fa_kv_write_runs = {{0, cur_M, 0}};
             }
-        }
+        };
         uint64_t plan_key = g.structural_hash ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
-                            chunk_rep_key;
+                            (static_cast<uint64_t>(causal) << 58) ^
+                            detail::recurrent_plan_key(chunk_seqs, packed.view.rows, gdn_replay_n_pend,
+                                                       gdn_replay_keep && chunk_rep_last,
+                                                       chunk_rep_first ? gdn_replay_n_rep : nullptr);
         if (!single_contiguous) {
             plan_key ^= 0x52554E53ULL;
             for (const auto& r : runs) {
-                plan_key ^= (static_cast<uint64_t>(r.tok_start) << 1) ^
-                            (static_cast<uint64_t>(r.tok_len) << 17) ^
-                            (r.cell_offset * 0xbf58476d1ce4e5b9ULL);
+                // Run order matters when a slot is reclaimed or the
+                // circular cache wraps during a mixed chunk.
+                plan_key = (plan_key ^ (uint64_t(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
+                plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
             }
         }
 
@@ -9548,11 +10124,13 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                     ctx.prefill_plans.erase(evict);
                 }
                 LlmPlanExecConfig pcfg;
+                pcfg.share_recurrent_runs = true;
                 pcfg.M = cur_M;
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = max_seq;
                 pcfg.fuse_head = false;
-                pcfg.gdn_n_seqs = (n_gdn_layers > 0 && cur_M == g.M) ? gdn_n_seqs : 1u;
+                pcfg.fa_causal_suffix = causal;
+                bind_streams(pcfg);
                 pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
                 pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
                 pcfg.gdn_is_replay = gdn_is_replay;
@@ -9584,10 +10162,8 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = max_seq;
                 pcfg.fuse_head = false;
-                if (!single_contiguous) {
-                    pcfg.fa_kv_write_runs = runs;
-                }
-                pcfg.gdn_n_seqs = (n_gdn_layers > 0 && cur_M == g.M) ? gdn_n_seqs : 1u;
+                pcfg.fa_causal_suffix = causal;
+                bind_streams(pcfg);
                 pcfg.gdn_conv_slot_stride = gdn_conv4_slot_bytes;
                 pcfg.gdn_rec_slot_stride = gdn_rec_slot_bytes;
                 pcfg.gdn_is_replay = gdn_is_replay;
@@ -9629,7 +10205,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
             }
             chunk_pos_ptr = chunk_pos.data();
         }
-        write_chunk_rope_and_mask(plan, chunk_pos_ptr, tok_list, cur_M, kv_bucket);
+        write_chunk_rope_and_mask(plan, chunk_pos_ptr, tok_list, cur_M, kv_bucket, &packed);
         if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
         const uint64_t kv_write_shift =
@@ -9652,16 +10228,14 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 req.inputs.push_back({gdn_spgb_run_base, make_tagged_addr(kTagGdnSpgb, 0), 0});
             }
         }
-        plan->cmd.fill_request(req);
-
         auto tp_pnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        rt->launch_sync(req);
-        ctx.stats.multi_fullnet_launches++;
+        ctx.stats.multi_fullnet_launches += plan->launch_prefill(*rt, req, *wbuf0);
         if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
         auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         collect_chunk_hidden(plan, tok_list, /*contiguous=*/true, c0, cur_M);
         if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
+        c0 += cur_M;
     }
 
     auto st = run_output_head();
@@ -9737,79 +10311,41 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         }
     }
 
-    // Pre-pack F16 ViT linear weights as BF16 on ION (Tag 17) once per model so F16 mmproj (e.g. WeMM-Omni) runs 4-core fused!
-    bool vit_has_f16_w = false;
+    // Only the command plan depends on S. Reuse the converted F16 weights
+    // (tag 17) across all resolutions of this model, including fresh views.
+    std::vector<HalfProjection> vit_parts;
+    std::unordered_map<uint64_t, size_t> vit_indices;
+    auto add_projection = [&](const ggml_tensor* t) {
+        if (!t || t->buffer != g.layers.front().qkv_w->buffer ||
+            !ggml_is_matrix(t) || !ggml_is_contiguous(t) || ggml_is_empty(t)) return false;
+        if (t->type != GGML_TYPE_F16) return t->type == GGML_TYPE_BF16;
+        const uint64_t src = wbuf->offset_of(t);
+        if (t->ne[0] > UINT32_MAX || t->ne[1] > UINT32_MAX) return false;
+        const uint64_t dest = vit_parts.empty() ? 0 : align_up_sz(vit_parts.back().end(false), 256u);
+        const auto [it, inserted] = vit_indices.emplace(src, vit_parts.size());
+        if (inserted)
+            vit_parts.push_back({src, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
+        else {
+            const auto& prior = vit_parts[it->second];
+            if (prior.width != t->ne[0] || prior.rows != t->ne[1]) return false;
+        }
+        return true;
+    };
     for (const auto& l : g.layers) {
-        if (l.qkv_w->type == GGML_TYPE_F16 || l.o_w->type == GGML_TYPE_F16 ||
-            l.fc1_w->type == GGML_TYPE_F16 || l.fc2_w->type == GGML_TYPE_F16) {
-            vit_has_f16_w = true;
-            break;
-        }
+        if (!add_projection(l.qkv_w) || !add_projection(l.o_w) ||
+            !add_projection(l.fc1_w) || !add_projection(l.fc2_w)) return GGML_STATUS_FAILED;
     }
-    if (!vit_has_f16_w && g.has_merger &&
-        (g.mm0_w->type == GGML_TYPE_F16 || g.mm1_w->type == GGML_TYPE_F16)) {
-        vit_has_f16_w = true;
-    }
-    uint64_t vit_f16_base_dev_addr = 0;
-    const std::unordered_map<const ggml_tensor*, uint64_t>* vit_f16_offs = nullptr;
-    if (vit_has_f16_w) {
-        bool found_f16 = false;
-        {
-            std::lock_guard<std::mutex> lk(wbuf->mu);
-            auto it = wbuf->vit_f16_bf16_weights.find(g.structural_hash);
-            if (it != wbuf->vit_f16_bf16_weights.end()) {
-                vit_f16_base_dev_addr = it->second.ion.device_addr();
-                vit_f16_offs = &it->second.offsets;
-                found_f16 = true;
-            }
-        }
-        if (!found_f16) {
-            std::vector<const ggml_tensor*> f16_tensors;
-            auto maybe_add = [&](const ggml_tensor* t) {
-                if (t && t->type == GGML_TYPE_F16) f16_tensors.push_back(t);
-            };
-            for (const auto& l : g.layers) {
-                maybe_add(l.qkv_w);
-                maybe_add(l.o_w);
-                maybe_add(l.fc1_w);
-                maybe_add(l.fc2_w);
-            }
-            if (g.has_merger) {
-                maybe_add(g.mm0_w);
-                maybe_add(g.mm1_w);
-            }
-            Cv84x6BufferContext::PackedVitF16Weights pack;
-            uint64_t cur_off = 0;
-            std::vector<uint8_t> staged;
-            for (const ggml_tensor* t : f16_tensors) {
-                if (pack.offsets.count(t)) continue;
-                auto wf32 = fetch_tensor_as_f32_flat(t);
-                const size_t nbytes = wf32.size() * sizeof(uint16_t);
-                const uint64_t off = align_up_sz(static_cast<size_t>(cur_off), 256u);
-                pack.offsets[t] = off;
-                staged.resize(static_cast<size_t>(off) + nbytes, 0);
-                f32_to_bf16_vec(wf32.data(), reinterpret_cast<uint16_t*>(staged.data() + off), wf32.size());
-                cur_off = off + nbytes;
-            }
-            pack.ion = rt->alloc_ion(align_up_sz(staged.size(), 4096u));
-            if (!staged.empty()) {
-                pack.ion.upload(staged.data(), staged.size(), 0);
-            }
-            std::lock_guard<std::mutex> lk(wbuf->mu);
-            auto [it, inserted] = wbuf->vit_f16_bf16_weights.try_emplace(g.structural_hash, std::move(pack));
-            vit_f16_base_dev_addr = it->second.ion.device_addr();
-            vit_f16_offs = &it->second.offsets;
-        }
-    }
-    auto vit_w_tag = [&](const ggml_tensor* t) -> uint8_t {
-        return (t && t->type == GGML_TYPE_F16 && vit_f16_offs) ? 17u : kTagLayerWeights;
+    if (g.has_merger && (!add_projection(g.mm0_w) || !add_projection(g.mm1_w)))
+        return GGML_STATUS_FAILED;
+    std::shared_ptr<IonBuffer> vit_pack;
+    if (!vit_parts.empty())
+        vit_pack = wbuf->pack_half(*rt, vit_parts, false, ctx.opt_mmap_ion);
+    auto vit_w_tag = [](const ggml_tensor* t) -> uint8_t {
+        return t->type == GGML_TYPE_F16 ? 17u : kTagLayerWeights;
     };
     auto vit_w_off = [&](const ggml_tensor* t) -> uint64_t {
-        if (t && t->type == GGML_TYPE_F16 && vit_f16_offs) {
-            auto it = vit_f16_offs->find(t);
-            if (it != vit_f16_offs->end()) return it->second;
-        }
-        return wbuf->offset_of(t);
+        const uint64_t src = wbuf->offset_of(t);
+        return t->type == GGML_TYPE_F16 ? vit_parts[vit_indices.at(src)].dest : src;
     };
 
     const uint64_t vit_key = g.structural_hash ^ (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
@@ -10242,7 +10778,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
             built.dyn_ion.map();
             built.out_ion.map();
         }
-        built.cmd = rt->upload_cmd_groups(ptrs);
+        built.cmd = detail::StaticProgram::upload(*rt, ptrs, ctx.opt_mmap_ion);
         built.n_groups = static_cast<uint32_t>(ptrs.size());
         auto ins = ctx.vit_plans.emplace(vit_key, std::move(built));
         ctx.vit_lru.push_back(vit_key);
@@ -10469,8 +11005,8 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
     if (g.has_patch_embed) {
         req.inputs.push_back({patch_w_dev_addr, make_tagged_addr(16u, 0), 0});
     }
-    if (vit_has_f16_w && vit_f16_base_dev_addr != 0) {
-        req.inputs.push_back({vit_f16_base_dev_addr, make_tagged_addr(17u, 0), 0});
+    if (vit_pack) {
+        req.inputs.push_back({vit_pack->device_addr(), make_tagged_addr(17u, 0), 0});
     }
     req.outputs.push_back({vplan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     vplan->cmd.fill_request(req);
@@ -10522,7 +11058,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
 
 enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
                                            const MatchedMtpGraph& m) {
-    if (m.layers.size() != 1u || m.layers[0].is_gdn || m.layers[0].is_moe) {
+    if (m.layers.size() != 1u || m.layers[0].is_gdn) {
         return GGML_STATUS_FAILED;
     }
     const bool prof = ctx.profile;
@@ -10538,7 +11074,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     if (m.hnorm_w->buffer != m.enorm_w->buffer ||
         m.eh_proj_w->buffer != m.enorm_w->buffer ||
         l.attn_norm_w->buffer != m.enorm_w->buffer ||
-        l.w_down->buffer != m.enorm_w->buffer) {
+        (l.is_moe ? l.moe.down_exps_w : l.w_down)->buffer != m.enorm_w->buffer) {
         return GGML_STATUS_FAILED;
     }
 
@@ -10546,6 +11082,21 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     if (!head_wbuf) return GGML_STATUS_FAILED;
     if (m.has_lm_head && m.lm_head_w->buffer != m.shared_head_norm_w->buffer) {
         return GGML_STATUS_FAILED;
+    }
+
+    // Treat the speculative head as a separate one-layer graph. Its
+    // weights, including the router, may reside outside the target buffer.
+    MatchedLlmGraph draft;
+    ResolvedMoeWeights experts;
+    const MoeAuxPack* aux = nullptr;
+    if (l.is_moe) {
+        if (!resolve_moe_layer_weights(l, wbuf0, experts) || !experts.gate_sliced.enabled() ||
+            !experts.up_sliced.enabled() || !experts.down_sliced.enabled()) return GGML_STATUS_FAILED;
+        draft.layers = m.layers;
+        draft.hidden_size = m.hidden_size;
+        draft.has_moe = true;
+        draft.structural_hash = m.structural_hash;
+        aux = &ensure_moe_aux_pack(wbuf0, *rt, draft);
     }
 
     // Resolve eh_proj weight format (quantized dq2 OR dense BF16)
@@ -10655,6 +11206,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     }
     if (has_kv_rows) {
         kv_rows_slices = static_cast<uint32_t>(std::max<int64_t>(1, l.kv_rows->ne[1]));
+        if (!has_kq_mask || l.kv_rows->ne[0] != mask_cols || m.M % kv_rows_slices) return GGML_STATUS_FAILED;
         const size_t r_elems = static_cast<size_t>(l.kv_rows->ne[0]) * kv_rows_slices;
         ctx.host_kv_rows_buf.resize(r_elems);
         if (!read_tensor_to_host(l.kv_rows, ctx.host_kv_rows_buf.data(), r_elems * sizeof(int32_t))) {
@@ -10665,7 +11217,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     // Read optional inp_out_ids
     ctx.host_outids_buf.clear();
     bool outids_identity = (m.n_outputs == m.M);
-    if (m.inp_out_ids != nullptr) {
+    if (m.inp_out_ids != nullptr && m.n_outputs != 0) {
         ctx.host_outids_buf.resize(m.n_outputs);
         if (!read_tensor_to_host(m.inp_out_ids, ctx.host_outids_buf.data(), m.n_outputs * sizeof(int32_t))) {
             return GGML_STATUS_FAILED;
@@ -10852,76 +11404,15 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         }
     };
 
-    // Mask helpers (same exact semantics as execute_matched_llm_graph)
-    auto compute_max_active_kv = [&](uint32_t c0, uint32_t cur_M) -> uint32_t {
-        uint32_t max_col = 0;
-        for (uint32_t i = 0; i < cur_M; ++i) {
-            max_col = std::max(max_col, static_cast<uint32_t>(ctx.host_kidxs_buf[c0 + i] % max_seq));
-        }
-        if (has_kq_mask && has_kv_rows) {
-            const uint32_t n_tps_r = m.M / kv_rows_slices;
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint32_t tm = c0 + i;
-                const uint32_t s = tm / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(tm) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && f16_to_f32(mrow[j]) > -1e4f) {
-                        max_col = std::max(max_col, static_cast<uint32_t>(cell));
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(c0 + i) * mask_cols;
-                for (int c = static_cast<int>(mask_cols) - 1; c > static_cast<int>(max_col); --c) {
-                    if (f16_to_f32(mrow[c]) > -1e4f) {
-                        max_col = static_cast<uint32_t>(c);
-                        break;
-                    }
-                }
-            }
-        }
-        return std::min(max_col, max_seq - 1u);
+    const detail::AttentionMask mask_view(ctx.host_kidxs_buf.data(),
+                                          has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+                                          has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr,
+                                          max_seq, mask_cols, m.M, kv_rows_slices);
+    auto compute_max_active_kv = [&](uint32_t start, uint32_t count) {
+        return mask_view.last(count, [&](uint32_t i) { return start + i; });
     };
-
-    auto fill_mask_rows = [&](uint32_t c0, uint32_t cur_M, uint32_t kv_bucket, float* mask_out) {
-        if (has_kq_mask && has_kv_rows) {
-            std::fill(mask_out, mask_out + static_cast<size_t>(cur_M) * kv_bucket, -1e9f);
-            const uint32_t n_tps_r = m.M / kv_rows_slices;
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint32_t tm = c0 + i;
-                const uint32_t s = tm / n_tps_r;
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(tm) * mask_cols;
-                const int32_t* rrow = ctx.host_kv_rows_buf.data() + static_cast<size_t>(s) * mask_cols;
-                float* dst = mask_out + static_cast<size_t>(i) * kv_bucket;
-                for (uint32_t j = 0; j < mask_cols; ++j) {
-                    int32_t cell = rrow[j];
-                    if (cell >= 0 && static_cast<uint32_t>(cell) < kv_bucket) {
-                        float v = f16_to_f32(mrow[j]);
-                        dst[cell] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                    }
-                }
-            }
-        } else if (has_kq_mask) {
-            const uint32_t copy_c = std::min(mask_cols, kv_bucket);
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                const uint16_t* mrow = ctx.host_mask_f16.data() + static_cast<size_t>(c0 + i) * mask_cols;
-                float* dst = mask_out + static_cast<size_t>(i) * kv_bucket;
-                for (uint32_t c = 0; c < copy_c; ++c) {
-                    float v = f16_to_f32(mrow[c]);
-                    dst[c] = std::isfinite(v) ? std::max(v, -1e9f) : -1e9f;
-                }
-                for (uint32_t c = copy_c; c < kv_bucket; ++c) dst[c] = -1e9f;
-            }
-        } else {
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                uint32_t local_p = static_cast<uint32_t>(ctx.host_kidxs_buf[c0 + i] % max_seq);
-                float* dst = mask_out + static_cast<size_t>(i) * kv_bucket;
-                for (uint32_t c = 0; c < kv_bucket; ++c) dst[c] = (c <= local_p) ? 0.0f : -1e9f;
-            }
-        }
+    auto fill_mask_rows = [&](uint32_t start, uint32_t count, uint32_t bucket, float* out) {
+        for (uint32_t i = 0; i < count; ++i) mask_view.fill(start + i, bucket, out + size_t(i) * bucket);
     };
 
     // Build helper for a single-launch MTP plan
@@ -10974,9 +11465,31 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp);
         bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp);
         bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp);
-        bind_q(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp);
-        bind_q(l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.up_sym_zp);
-        bind_q(l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.down_sym_zp);
+        if (l.is_moe) {
+            // The two embedding inputs and the concat workspace are dead
+            // after the prologue barrier. Reuse these bytes for expert work.
+            draft.M = cur_M;
+            const auto& nl = mnl.layer_neuron;
+            auto scratch = plan_moe_scratch_layout(cur_M, m.hidden_size, l.moe.ffn_exp_size,
+                                                   l.moe.top_k, l.moe.ffn_shexp_size);
+            gcfg.is_moe = true;
+            auto& router = gcfg.router;
+            router = make_router_topk(draft, *aux, 0, nl);
+            router.M = cur_M;
+            router.tag_scratch = kTagActNeuron;
+            router.offset_router_scores = nl.total_bytes + scratch.total_bytes;
+            router.offset_top_idx_eu = nl.total_bytes + scratch.packed_in;
+            router.offset_top_w_eu = router.offset_router_scores +
+                align_up_sz(size_t(cur_M) * l.moe.n_experts * sizeof(float), 64);
+            router.emit_end_barrier = true;
+            mnl.total_bytes = std::max<uint64_t>(mnl.total_bytes,
+                router.offset_top_w_eu + align_up_sz(size_t(cur_M) * l.moe.top_k * kEuBytes, 64));
+            gcfg.experts = make_gather_ffn(draft, 0, experts, nl, scratch, router, 512, true);
+        } else {
+            bind_q(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp);
+            bind_q(l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.up_sym_zp);
+            bind_q(l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.down_sym_zp);
+        }
         if (l.q_norm_w) woff.q_norm_w = wbuf0->offset_of(l.q_norm_w);
         if (l.k_norm_w) woff.k_norm_w = wbuf0->offset_of(l.k_norm_w);
         if (l.wq_b) woff.q_b = wbuf0->offset_of(l.wq_b);
@@ -11037,12 +11550,17 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
 
         MultiCoreCmdBuffer cmd = jit_mtp_graph_4core(gcfg, rt->num_cores(), rt->core_start());
         CachedMtpPlan plan;
-        plan.cmd = rt->upload_cmd_buffer(cmd, 1);
+        plan.cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
         plan.neuron_layout = mnl;
         plan.rope_layout = rlayout;
         plan.chunk_M = cur_M;
         plan.kv_bucket = kv_bucket;
         plan.includes_lm_head = gcfg.fuse_lm_head;
+        if (l.is_moe) {
+            plan.score_offset = gcfg.router.offset_router_scores;
+            plan.score_bytes = gcfg.router.offset_top_w_eu - plan.score_offset;
+            plan.guard_bytes = mnl.total_bytes - plan.score_offset;
+        }
         return plan;
     };
 
@@ -11055,7 +11573,9 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
     ctx.last_mask_kv_bucket = 0;
 
     // Collect full-sequence h_nextn BF16 rows across chunks (for M=1, directly from neuron_ion!)
-    const uint32_t chunk_cap = std::min<uint32_t>(m.M, 256u);
+    // Limit the unrolled expert command size while amortizing large input projections.
+    const uint32_t routed_rows = env_flag("CV84X6_MTP_SMALL_CHUNK") ? 8u : 32u;
+    const uint32_t chunk_cap = std::min(m.M, l.is_moe ? routed_rows : 256u);
     const bool single_launch_draft = (m.M <= 8u && m.has_lm_head && outids_identity);
     std::vector<uint16_t> collected_norm_bf16;
     if (!single_launch_draft) {
@@ -11068,25 +11588,12 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
 
     for (uint32_t c0 = 0; c0 < m.M; c0 += chunk_cap) {
         const uint32_t cur_M = std::min(chunk_cap, m.M - c0);
-        std::vector<KvWriteRun> runs;
-        {
-            uint32_t r_start = 0;
-            int64_t r_cell = ctx.host_kidxs_buf[c0];
-            for (uint32_t i = 1; i <= cur_M; ++i) {
-                bool cont = (i < cur_M) &&
-                            (ctx.host_kidxs_buf[c0 + i] == r_cell + static_cast<int64_t>(i - r_start));
-                if (!cont) {
-                    runs.push_back(KvWriteRun{r_start, i - r_start, static_cast<uint64_t>(r_cell)});
-                    if (i < cur_M) {
-                        r_start = i;
-                        r_cell = ctx.host_kidxs_buf[c0 + i];
-                    }
-                }
-            }
-        }
+        const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+            return ctx.host_kidxs_buf[c0 + i];
+        });
         const bool single_contiguous = (runs.size() == 1u);
         const uint32_t max_active_col = compute_max_active_kv(c0, cur_M);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u);
+        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u && !l.is_moe);
         const bool fuse_lm_here = (c0 == 0u && cur_M == m.M && single_launch_draft);
 
         uint64_t plan_key = m.structural_hash ^
@@ -11096,9 +11603,10 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         if (!single_contiguous) {
             plan_key ^= 0x52554E53ULL;
             for (const auto& r : runs) {
-                plan_key ^= (static_cast<uint64_t>(r.tok_start) << 1) ^
-                            (static_cast<uint64_t>(r.tok_len) << 17) ^
-                            (r.cell_offset * 0xbf58476d1ce4e5b9ULL);
+                // Run order matters when a slot is reclaimed or the
+                // circular cache wraps during a mixed chunk.
+                plan_key = (plan_key ^ (uint64_t(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
+                plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
             }
         }
 
@@ -11217,6 +11725,9 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
         req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
         req.inputs.push_back({head_wbuf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
+        if (aux) {
+            req.inputs.push_back({aux->aux_ion.device_addr(), make_tagged_addr(13u, 0), 0});
+        }
         if (plan->includes_lm_head) {
             req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
             fused_lm_ran = true;
@@ -11227,6 +11738,18 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
         rt->launch_sync(req);
         ctx.stats.multi_fullnet_launches++;
         if (prof) mtp_npu_us_acc += us_since(tp_npu);
+        if (l.is_moe) {
+            draft.M = cur_M;
+            if (m_neu) {
+                ctx.neuron_ion.invalidate(plan->score_offset, plan->guard_bytes);
+                check_route_guard(draft, reinterpret_cast<const float*>(m_neu + plan->score_offset),
+                                  plan->score_bytes, plan->guard_bytes);
+            } else {
+                std::vector<float> guard(plan->guard_bytes / sizeof(float));
+                ctx.neuron_ion.download(guard.data(), plan->guard_bytes, plan->score_offset);
+                check_route_guard(draft, guard.data(), plan->score_bytes, plan->guard_bytes);
+            }
+        }
 
         if (!single_launch_draft) {
             const uint8_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
@@ -11363,7 +11886,7 @@ enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
                 }
             }
             hcmd.finalize();
-            ctx.mtp_head_plan.cmd = rt->upload_cmd_buffer(hcmd, 1);
+            ctx.mtp_head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
             ctx.mtp_head_plan.M = cur_o;
             ctx.mtp_head_plan.hidden_size = m.hidden_size;
             ctx.mtp_head_plan.vocab_size = m.draft_vocab_size;
@@ -11577,6 +12100,7 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(Cv84x6BackendContext& ctx,
     add_probe(0);
     if (prefix_end > 0) add_probe(prefix_end - 1);
     add_probe(n_nodes - 1);
+    add_probe(e.matched.h_nextn_write_idx);
     if (e.matched.last_node_idx >= 0) add_probe(e.matched.last_node_idx);
     // Probe first FA, GDN, SSM_CONV, FILL, state CPY, and non-embedding GET_ROWS nodes so
     // rs_head/rs_zero/rs_in_place/n_streams changes NEVER alias across slots!
@@ -11686,6 +12210,88 @@ const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(Cv84x6BackendContext& ctx,
 // ggml_backend_i implementation
 // ============================================================================
 
+#ifdef CV84X6_ENABLE_BMLIB
+struct HostSamplerRows {
+    struct Selected {
+        std::vector<int32_t> ids;
+        std::vector<float> values;
+    };
+    detail::SamplingPrefix plan;
+    std::vector<Selected> selected;
+
+    // Only read the mapped device result when its owner, generation and
+    // shape still match. A deferred output head uses the ordinary reader.
+    static const uint16_t* mapped_logits(Cv84x6BackendContext& ctx, const ggml_tensor* logits) {
+        if (!ctx.opt_mmap_ion || !logits->buffer || ggml_is_empty(logits) ||
+            env_flag("CV84X6_NO_BIAS_SHORTLIST")) return nullptr;
+        auto* buf = g_buf_reg().find(logits->buffer);
+        if (!buf) return nullptr;
+        const uint64_t off = buf->offset_of(logits);
+        {
+            std::lock_guard<std::mutex> lock(buf->mu);
+            const auto it = buf->pending_logits.find(off);
+            if (it == buf->pending_logits.end()) return nullptr;
+            const auto& entry = it->second;
+            if (entry.backend_ctx != &ctx || entry.gen != ctx.pending_logits_gen ||
+                entry.kind != PendingLogitsKind::ReadyIon || entry.n_outputs != logits->ne[1] ||
+                entry.vocab_size != logits->ne[0]) return nullptr;
+        }
+        auto* base = static_cast<const uint16_t*>(ctx.logits_ion.map());
+        if (base) ctx.logits_ion.invalidate(0, ggml_nelements(logits) * sizeof(uint16_t));
+        return base;
+    }
+
+    bool prepare(Cv84x6BackendContext& ctx, ggml_cgraph* graph, int first, const ggml_tensor* logits) {
+        plan = detail::SamplingPrefix::match(graph, first, logits);
+        if (plan.rows.empty()) return false;
+        const size_t width = logits->ne[0];
+        const bool sparse = std::all_of(plan.rows.begin(), plan.rows.end(), [](const auto& row) {
+            return ggml_nelements(row.ids) <= 64;
+        });
+        const auto* mapped = sparse ? mapped_logits(ctx, logits) : nullptr;
+        std::vector<float> source, scores;
+        if (!mapped && !ggml_is_empty(logits)) {
+            source.resize(ggml_nelements(logits));
+            if (!read_tensor_to_host(logits, source.data(), source.size() * sizeof(float))) return false;
+        }
+        std::vector<int32_t> order;
+        std::vector<SampleCand> best;
+        selected.reserve(plan.rows.size());
+        for (const auto& row : plan.rows) {
+            const size_t count = ggml_nelements(row.ids);
+            const size_t k = row.top->ne[0];
+            std::vector<float> bias(count);
+            std::vector<int32_t> ids(count);
+            if (!read_tensor_to_host(row.bias, bias.data(), count * sizeof(float)) ||
+                !read_tensor_to_host(row.ids, ids.data(), count * sizeof(int32_t))) return false;
+            const bool pad = row.index == static_cast<size_t>(logits->ne[1]);
+            auto& out = selected.emplace_back();
+            if (mapped || (sparse && pad)) {
+                const size_t prefix = std::min(width, k + count);
+                const auto* src = pad ? nullptr : mapped + row.index * width;
+                order.resize(prefix);
+                if (src) {
+                    if (!bf16_topk_neon<true>(src, width, prefix, best)) return false;
+                    for (size_t i = 0; i < prefix; ++i) order[i] = best[i].id;
+                } else {
+                    std::iota(order.begin(), order.end(), 0);
+                }
+                auto read = [src](int32_t id) { return src ? bf16_to_f32(src[id]) : 0.0f; };
+                if (!detail::SamplingPrefix::merge(width, k, order, bias.data(), ids.data(),
+                                                   count, read, out.ids, out.values)) return false;
+                if (src) ++ctx.stats.bias_mapped_rows;
+            } else {
+                const float* src = pad ? nullptr : source.data() + row.index * width;
+                if (!detail::SamplingPrefix::select(src, width, k, bias.data(), ids.data(),
+                                                    count, order, out.values, scores)) return false;
+                out.ids.assign(order.begin(), order.end());
+            }
+        }
+        return true;
+    }
+};
+#endif
+
 const char* cv84x6_backend_get_name(ggml_backend_t backend) {
     (void)backend;
     return "CV84X6";
@@ -11711,10 +12317,14 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     }
 
 #ifdef CV84X6_ENABLE_BMLIB
+    // Both caches validate their probes. Skip the full MTP DAG search on
+    // repeated ordinary decode graphs, preserving MTP priority on misses.
+    const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(*ctx, cgraph, n_nodes);
+    const CachedCgraphLlmEntry* cached = mcached ? nullptr : lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
+
     // 0. Try Pure-DAG MTP (LLM_GRAPH_TYPE_DECODER_MTP) Single-Launch 4-Core Super-Fusion FIRST!
     {
-        const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(*ctx, cgraph, n_nodes);
-        if (!mcached) {
+        if (!mcached && !cached) {
             MatchedMtpGraph mtp;
             if (match_mtp_graph(cgraph, mtp)) {
                 int prefix_end = 0;
@@ -11756,6 +12366,7 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                 auto st = execute_matched_mtp_graph(*ctx, mtp);
                 if (st == GGML_STATUS_SUCCESS) {
                     for (int i = mtp.last_node_idx + 1; i < n_nodes; ++i) {
+                        if (i == mtp.h_nextn_write_idx) continue;
                         auto tst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
                         if (tst != GGML_STATUS_SUCCESS) return tst;
                     }
@@ -11771,7 +12382,6 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     // 1. Try generic Transformer / Hybrid-GDN LLM Graph-Level Super-Fusion (O(1) cached match!)
     {
         auto tp_m = ctx->profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        const CachedCgraphLlmEntry* cached = lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
         if (!cached) {
             MatchedLlmGraph llm;
             if (match_transformer_llm_graph(cgraph, llm)) {
@@ -11842,13 +12452,42 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                             }
                         }
                     }
-                    for (int i = tail_start; i < n_nodes; ++i) {
+                    // Materialize only the selected ids/scores, at their
+                    // original point of use. The allocator may recycle
+                    // the same addresses for successive sequences.
+                    HostSamplerRows samples;
+                    const bool folded = tail_start < n_nodes && !env_flag("CV84X6_NO_BIAS_TOPK") &&
+                        samples.prepare(*ctx, cgraph, tail_start, llm.logits_tensor);
+                    if (folded) ctx->stats.bias_topk_rows += samples.selected.size();
+                    size_t row = 0;
+                    for (int i = tail_start + int(folded); i < n_nodes; ++i) {
+                        if (folded && row < samples.plan.rows.size() && i == samples.plan.rows[row].first) {
+                            const auto& spec = samples.plan.rows[row];
+                            const auto& data = samples.selected[row++];
+                            write_tensor_from_host(spec.top, data.ids.data(), data.ids.size() * sizeof(int32_t), true);
+                            store_f32_to_tensor(spec.values, data.values);
+                            i += 10;
+                            continue;
+                        }
+                        // A sampler can leave part of the tail on the host. The
+                        // target already scattered the normalized rows. Replaying
+                        // this SET_ROWS from a virtual reshape overwrites them.
+                        if (i == llm.h_nextn_write_idx && !llm.has_hc && !llm.has_ple) continue;
                         auto tst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
                         if (tst != GGML_STATUS_SUCCESS) return tst;
                     }
                     return GGML_STATUS_SUCCESS;
                 }
             } catch (const std::exception& e) {
+                // Routing or JIT can fail while a shared expert is in flight.
+                // Drain it before ggml may reuse the buffers on the error path.
+                if (ctx->dev_ctx->rt) {
+                    try {
+                        ctx->dev_ctx->rt->sync();
+                    } catch (const std::exception& sync_error) {
+                        std::fprintf(stderr, "[cv84x6-ggml] drain failed: %s\n", sync_error.what());
+                    }
+                }
                 std::fprintf(stderr, "[cv84x6-ggml] fused LLM execution error: %s\n", e.what());
                 return GGML_STATUS_FAILED;
             }
@@ -12191,7 +12830,10 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (op->src[2] != nullptr || op->src[3] != nullptr) return false; // No ext scales
             if (op->src[1]->type != GGML_TYPE_F32) return false;
             if (op->src[0]->type == GGML_TYPE_BF16) {
-                return (op->src[0]->ne[0] % 16) == 0 && (op->src[0]->ne[1] % 16) == 0;
+                const auto* w = op->src[0];
+                const bool scalar_gate = w->op == GGML_OP_NONE && w->ne[1] == 1 &&
+                                         w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w);
+                return (w->ne[0] % 16) == 0 && (scalar_gate || (w->ne[1] % 16) == 0);
             }
             if (op->src[0]->type == GGML_TYPE_F32 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&

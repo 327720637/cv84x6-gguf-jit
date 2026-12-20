@@ -677,7 +677,7 @@ struct PatchSlot {
 struct CoreCmdReloc {
     uint32_t gdma_byte_off = 0; // Byte offset of 96B DMA_tensor/DMA_matrix in template gdma_bytes
     uint8_t base_kind = 0;      // Index into caller's tags[] / bases[] arrays
-    bool is_dst = false;        // false = src_addr (byte +64), true = dst_addr (byte +72)
+    uint8_t address_word = 0;   // 0 = src (+64), 1 = dst (+72), 2 = gather indices (+80)
     uint64_t rel_off = 0;       // Byte offset relative to the base
 };
 

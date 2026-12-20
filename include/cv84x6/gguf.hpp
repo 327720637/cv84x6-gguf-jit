@@ -159,6 +159,11 @@ struct Dq2PackedWeight {
     uint32_t num_groups() const { return K / group_size; }
 };
 
+// All four FP16 scale bit patterns must match before conversion to BF16.
+// Q4_0 and Q8_0 have a tensor-wide constant zero point.
+bool has_exact_g128_scales(GgmlType type, const uint8_t* raw, size_t bytes, uint32_t K);
+void compact_g128_scales(uint16_t* scales, size_t groups);
+
 struct RepackOptions {
     bool compact_q5k = true;        // true -> 5-bit split-plane (weight_bits=5); false -> W8-g32
     bool compact_q6k = true;        // true -> 6-bit split-plane (weight_bits=6); false -> W8-g32

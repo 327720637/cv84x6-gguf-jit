@@ -18,6 +18,8 @@ struct VisionLoadStats {
 };
 
 struct VisionEncodeStats {
+    // Batched calls report amortized times per image and peak memory per batch.
+    uint32_t batch_size = 1;
     uint32_t orig_w = 0;
     uint32_t orig_h = 0;
     uint32_t grid_h = 0;
@@ -75,13 +77,22 @@ public:
                            uint64_t min_pixels = 65536ULL, uint64_t max_pixels = 16777216ULL,
                            std::string* err_msg = nullptr);
 
+    // Encode 1..kMaxVisionImages same-grid RGB images in one submission.
+    // Preserves order and per-image coordinates. On error out is unchanged.
+    bool encode_batch(const std::vector<ImageRgb>& images, std::vector<VisionEncodeResult>& out,
+                      uint64_t min_pixels = 65536ULL, uint64_t max_pixels = 16777216ULL,
+                      std::string* err_msg = nullptr);
+
     // Release temporary dynamic buffers (act/dyn/cmd/out) while keeping static weights loaded
     void release_dynamic_cache();
 
     size_t current_ion_bytes() const;
 
 private:
-    bool ensure_plan(uint32_t grid_h, uint32_t grid_w, double& out_jit_ms, bool& out_cache_hit);
+    bool ensure_plan(uint32_t grid_h, uint32_t grid_w, uint32_t images,
+                     double& out_jit_ms, bool& out_cache_hit);
+    bool encode_impl(const ImageRgb* images, uint32_t count, VisionEncodeResult* outputs,
+                     uint64_t min_pixels, uint64_t max_pixels, std::string* err_msg);
 
     bool loaded_ = false;
     BareRuntime* rt_ = nullptr;
@@ -100,8 +111,8 @@ private:
     IonBuffer act_ion_;
     IonBuffer dyn_ion_;
     IonBuffer out_ion_;
-    UploadedCmdBuffer plan_cmd_;
-    size_t plan_cmd_ion_bytes_ = 0;
+    MultiFullnetRequest plan_cmd_;
+    IonBuffer plan_storage_;
     std::vector<uint8_t> dyn_host_buf_;
 };
 

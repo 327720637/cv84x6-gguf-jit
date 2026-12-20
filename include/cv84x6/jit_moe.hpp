@@ -71,6 +71,15 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
                                 const float* exp_probs_bias = nullptr,
                                 uint32_t max_bucket_tm = 64u);
 
+// EU-padded device selections. Each slot occupies eight 32-bit words.
+// Only the first word of an index slot is defined.
+MoeRouteResult moe_bucket_topk(const void* ids, const void* weights, uint32_t M,
+                               uint32_t n_experts, uint32_t top_k, uint32_t max_bucket_tm);
+
+// Dense row [K u32 IDs, K unnormalized FP32 probabilities, FP32 sum over E].
+MoeRouteResult moe_route_selected(const void* rows, uint32_t M, const MoeRoutingParams& params,
+                                  uint32_t max_bucket_tm);
+
 // 4-Core Router Linear + Optional Softmax / Sigmoid Gating:
 //   Input:  X [M, hidden] BF16 at (tag_input, offset_input)
 //   Weight: W_router [n_experts, hidden] BF16 (when !weight_is_quantized) or dq2 quantized
@@ -103,6 +112,10 @@ struct MoeRouterConfig {
     uint32_t patch_slot_id = 0;
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+
+    // Optional unbiased prefill. Instead of M*E scores write M*(2K+1) words.
+    uint32_t select_k = 0;
+    uint64_t offset_iota_u32 = 0; // [E] consecutive uint32_t in tag_output
 };
 
 // Emit 1/2/4-core Router MatMul (+ optional FP32 Softmax/Sigmoid) into an existing MultiCoreCmdBuffer
@@ -144,9 +157,9 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
                                    uint16_t sym_zp_bf16,
                                    MoeSlicedWeightLayout& out);
 
-// On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1):
-//   Eliminates Host D2S/Top-K/S2D round-trip completely!
-//   Outputs EU-padded top_idx_eu [top_k * 8] U32 and top_w_eu [top_k * 8] F32 directly to DDR scratch.
+// On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1..8):
+//   Single-token decode consumes selections on chip. CB reads them to bucket experts.
+//   Outputs EU-padded top_idx_eu [M, top_k * 8] U32 and top_w_eu [M, top_k * 8] F32 directly to DDR scratch.
 struct MoeRouterTopKConfig {
     uint32_t hidden_size = 2048; // Multiple of 16
     uint32_t n_experts = 256;    // >= 4
@@ -181,6 +194,9 @@ struct MoeRouterTopKConfig {
 
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    uint32_t index_scale = 1; // Scale selected IDs only after selection for strided gather views.
+    bool compensated_norm = false; // Match routes previously normalized by FP64 host accumulation.
+    uint32_t M = 1; // Each row owns E scores and K EU-aligned index and weight slots.
 };
 
 uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
@@ -194,7 +210,7 @@ struct MoeSharedGateConfig {
     uint32_t hidden_size = 2048; // Multiple of 16
 
     uint8_t tag_input = 4;
-    uint8_t tag_weight = 9; // F32 [hidden_size]
+    uint8_t tag_weight = 9; // F32 or BF16 [hidden_size]
     uint8_t tag_output = 4; // F32 [M]
 
     uint64_t offset_input = 0;
@@ -204,6 +220,7 @@ struct MoeSharedGateConfig {
     uint32_t patch_slot_id = 0;
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+    bool weight_bf16 = false;
 };
 
 uint32_t emit_moe_shared_gate_4core(MultiCoreCmdBuffer& cmd_buf, const MoeSharedGateConfig& cfg);
@@ -275,7 +292,7 @@ struct MoeFfnDecodeConfig {
     uint64_t offset_shexp_up_q = 0;
     uint64_t offset_shexp_down_w = 0;
     uint64_t offset_shexp_down_q = 0;
-    uint64_t offset_shexp_gate_inp = 0; // F32 [hidden_size] (if has_shared_gate)
+    uint64_t offset_shexp_gate_inp = 0; // F32 or BF16 [hidden_size] (if has_shared_gate)
 
     // Activation scratch buffers in tag_act
     uint8_t tag_act = 4;
@@ -293,6 +310,7 @@ struct MoeFfnDecodeConfig {
     bool emit_start_barrier = true;
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    bool shared_gate_bf16 = false;
 };
 
 // Emit 1/2/4-core Sparse MoE FFN Decode (M=1, host-routed) into an existing MultiCoreCmdBuffer
@@ -355,17 +373,23 @@ struct MoeFfnOnChipDecodeConfig {
 
     bool emit_start_barrier = false;
     bool emit_end_barrier = true;
+    bool shared_gate_bf16 = false;
 };
 
 uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const MoeFfnOnChipDecodeConfig& cfg,
                                           uint16_t& msg);
 
+// Route up to eight rows together. Each row consumes its own EU-padded
+// expert ids and weights, reusing the intermediate FFN scratch after a fence.
+void emit_moe_routed_rows(MultiCoreCmdBuffer& cmd, const MoeRouterTopKConfig& router,
+                          const MoeFfnOnChipDecodeConfig& ffn, uint16_t& msg);
+
 // 4-Core Bucketed Sparse MoE FFN for Prefill & Continuous Batching (M >= 1):
 //   1. 4-core on-NPU 16-lane Gather: norm_x[M, hidden] -> packed_in[M * top_k, hidden]
 //   2. Optional Shared Expert (FusedSwiGLU + DownProj + optional Sigmoid scalar gate; can be pre-emitted statically!)
-//   3. All active expert buckets' barrier-free FusedSwiGLU (with cross-bucket zero-bubble for count<=16)
-//      -> 1 barrier -> barrier-free DownProj (with cross-bucket zero-bubble for count<=16)
+//   3. All active expert buckets' barrier-free FusedSwiGLU (with cross-bucket pipelining for small buckets)
+//      -> 1 barrier -> barrier-free DownProj (with cross-bucket pipelining for small buckets)
 //   4. 4-core 64-lane Vectorized Double-Buffered FP32 Weighted Scatter-Reduce + Shared Expert + ResidualAdd2
 struct MoeFfnPrefillConfig {
     uint32_t M = 64;
@@ -424,6 +448,9 @@ struct MoeFfnPrefillConfig {
     uint64_t offset_shexp_swiglu = 0; // Scratch [M, ffn_shexp_size] BF16
     uint64_t offset_shexp_out = 0;    // Scratch [M, hidden] BF16
     uint64_t offset_shexp_gate_f = 0; // Scratch [M] F32
+    uint64_t offset_gather_tok = UINT64_MAX; // [M * top_k] U32 -> token in norm_x
+    bool direct_gather = false; // Read normalized rows into the SwiGLU input tile without staging in DDR.
+    uint64_t offset_scatter_t = UINT64_MAX;  // [top_k, M] U32 -> row in packed_out
     uint64_t offset_routing_w_t = UINT64_MAX; // Optional [top_k, M] F32 transposed routing weights for N-batched Stage 4!
 
     // Wave-split & optimization toggles (defaults = full single-wave with all opts ON)
@@ -433,12 +460,13 @@ struct MoeFfnPrefillConfig {
     bool emit_shared_expert = true;    // Run Shared Expert SwiGLU+Gate+Down in this wave
     bool emit_stage4_scatter = true;   // Run Stage 4 Scatter-Reduce in this wave
     bool vectorize_scatter_64lane = true;  // 16-lane/core (64-lane total) double-buffered Scatter-Reduce
-    bool cross_bucket_zero_bubble = true;  // Cross-bucket zero-bubble ping-pong for count<=16 buckets
+    bool cross_bucket_zero_bubble = true;  // Pipeline small buckets across expert boundaries
 
     bool fuse_residual_add = true;
     bool emit_start_barrier = true;
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
+    bool shared_gate_bf16 = false;
 };
 
 // Emit static Shared Expert Prefill/CB command buffer (FusedSwiGLU + SharedGate + DownProj).
@@ -472,6 +500,8 @@ struct MoeScratchLayout {
     uint64_t shexp_swiglu = 0;  // [M, ffn_shexp] BF16
     uint64_t shexp_out = 0;     // [M, hidden] BF16 (M > 1)
     uint64_t shexp_gate_f = 0;  // [M] F32
+    uint64_t gather_tok = 0;    // [M * top_k] U32
+    uint64_t scatter_t = 0;     // [top_k, M] U32
     uint64_t routing_w_t = 0;   // [top_k, M] F32 transposed routing weights for batched Stage 4
     uint64_t router_scores = 0; // [max_E] F32 on-chip router scores (M=1 1-launch)
     uint64_t top_idx_eu = 0;    // [top_k * 8] U32 on-chip Top-K indices (M=1 1-launch)
@@ -483,6 +513,7 @@ MoeScratchLayout plan_moe_scratch_layout(uint32_t M,
                                          uint32_t hidden_size,
                                          uint32_t ffn_exp_size,
                                          uint32_t top_k,
-                                         uint32_t ffn_shexp_size = 0);
+                                         uint32_t ffn_shexp_size = 0,
+                                         bool reuse_input_rows = false);
 
 } // namespace cv84x6

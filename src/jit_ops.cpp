@@ -1,9 +1,11 @@
 #include "cv84x6/jit_ops.hpp"
+#include "pointwise.hpp"
 
 #include <algorithm>
 #include <cassert>
 #include <cmath>
 #include <cstring>
+#include <numeric>
 #include <stdexcept>
 #include <string>
 
@@ -112,6 +114,40 @@ DmaTensorDesc make_l2s_2d(uint32_t rows, uint32_t cols, uint32_t ddr_row_stride,
     d.src_addr = make_lmem_dma_addr(l_off);
     d.dst_addr = make_tagged_addr(tag, g_byte_off);
     return d;
+}
+
+// A row tile consists of [heads, tokens, width]. On the device a
+// channel is a lane, not a contiguous DRAM row. Repeat the DMA in N
+// whenever the next head starts on the same lane, including zero-stride
+// broadcast of masks and positions. Never change the width of a dot product.
+template<bool Store = false>
+static void transfer_heads(CoreCmdStream& st, uint32_t tokens, uint32_t heads,
+                           uint32_t width, uint32_t row_stride, uint32_t head_stride,
+                           DmaFormat fmt, uint8_t tag, uint64_t off, uint32_t local) {
+    auto emit = [&](uint32_t rows, uint64_t addr, uint32_t dst, uint32_t count,
+                    uint32_t ddr_step, uint32_t local_step) {
+        DmaTensorDesc d = Store ? make_l2s_2d(rows, width, row_stride, fmt, dst, tag, addr)
+                                : make_s2l_2d(rows, width, row_stride, fmt, tag, addr, dst);
+        if (count > 1) {
+            d.src_nsize = d.dst_nsize = static_cast<uint16_t>(count);
+            d.src_nstride = Store ? local_step : ddr_step;
+            d.dst_nstride = Store ? ddr_step : local_step;
+        }
+        st.emit_dma_tensor(d);
+    };
+    if (heads == 1) {
+        emit(tokens, off, local, 1, 0, 0);
+        return;
+    }
+    const uint32_t period = kNpuNum / std::gcd(tokens, kNpuNum);
+    const uint32_t pitch = align_up(width, eu_elems(fmt));
+    const uint32_t bytes = elem_bytes(fmt);
+    for (uint32_t h = 0; h < std::min(period, heads); ++h) {
+        const uint32_t row = h * tokens;
+        const uint32_t dst = local + (row % kNpuNum) * kLaneSize + (row / kNpuNum) * pitch * bytes;
+        emit(tokens, off + uint64_t(h) * head_stride * bytes, dst, div_up(heads - h, period),
+             period * head_stride, (period * tokens / kNpuNum) * pitch);
+    }
 }
 
 DmaTensorDesc make_s2l_3d_16lane(uint32_t n_rows, uint32_t w_lane,
@@ -849,17 +885,31 @@ Mm2Desc make_mm2(Mm2EuType eu, uint32_t res_c, uint32_t res_w,
 void emit_lmem_fp32_exp_n(CoreCmdStream& st, uint32_t n, uint32_t c, uint32_t w,
                           uint32_t x_addr, uint32_t out_addr,
                           uint32_t tmp0, uint32_t tmp1, uint32_t tmp2) {
-    emit_ar_const(st, ArEuType::Max, TiuPrec::Fp32, c, w, tmp0, x_addr, f32_bits(-87.0f), n);
-    emit_ar_const(st, ArEuType::Min, TiuPrec::Fp32, c, w, tmp0, tmp0, f32_bits(87.0f), n);
+    ArDesc clamp;
+    clamp.tsk_eu_typ = ArEuType::Clamp;
+    clamp.tsk_opd_num = 3;
+    clamp.opt_opd1_const = clamp.opt_opd2_const = 1;
+    clamp.opt_opd2_sign = 1;
+    clamp.opt_opd0_prec = clamp.opt_opd1_prec = clamp.opt_opd2_prec = TiuPrec::Fp32;
+    clamp.opt_res0_prec = TiuPrec::Fp32;
+    clamp.res0_n = static_cast<uint16_t>(n);
+    clamp.res0_c = static_cast<uint16_t>(c);
+    clamp.res0_w = static_cast<uint16_t>(w);
+    clamp.res0_addr = tmp0;
+    clamp.opd0_addr = x_addr;
+    clamp.opd1_addr = f32_bits(-87.0f);
+    clamp.opd2_addr = f32_bits(87.0f);
+    st.emit_ar(clamp);
 
     emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, c, w, tmp1, tmp0,
                   f32_bits(1.4426950408889634f), n);
     emit_ar_cast(st, TiuPrec::Int32, TiuPrec::Fp32, c, w, tmp2, tmp1, n);
     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Int32, c, w, tmp1, tmp2, n);
 
-    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, c, w, tmp1, tmp1,
-                  f32_bits(0.6931471805599453f), n);
-    emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, c, w, tmp0, tmp0, tmp1, n);
+    // The CV84X6 sAR MAC rounds the product before accumulating it
+    // into the existing destination. Preserve the original range reduction.
+    emit_ar_const(st, ArEuType::Mac, TiuPrec::Fp32, c, w, tmp0, tmp1,
+                  f32_bits(-0.6931471805599453f), n);
 
     emit_ar_const(st, ArEuType::Add, TiuPrec::Int32, c, w, tmp2, tmp2, 127u, n);
     {
@@ -1882,28 +1932,31 @@ uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAt
                                         s_f32_addr, s_f32_addr, tmask_bc_addr);
                     }
 
-                    emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, cur_bq, B_kv, m_blk_addr, s_f32_addr);
+                    // Alternate the running maximum instead of copying it after each block.
+                    const auto prev_max = blk & 1u ? m_new_addr : m_prev_addr;
+                    const auto next_max = blk & 1u ? m_prev_addr : m_new_addr;
+                    const auto block_max = blk ? m_blk_addr : next_max;
+                    emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, cur_bq, B_kv, block_max, s_f32_addr);
 
                     if (blk == 0) {
                         emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, B_kv,
-                                        s_f32_addr, s_f32_addr, m_blk_addr);
+                                        s_f32_addr, s_f32_addr, block_max);
                         emit_lmem_fp32_exp(st, cur_bq, B_kv, s_f32_addr, p_f32_addr,
                                            exp_t0_addr, exp_t1_addr, exp_t2_addr);
                         emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, B_kv,
                                       l_prev_addr, p_f32_addr);
-                        emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_blk_addr);
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, B_kv, s_bf_addr, p_f32_addr);
                         st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, B_kv, D,
                                              s_bf_addr, v_blk_bf[slot], o_acc_addr, TiuPrec::Fp32));
                     } else {
                         emit_ar_bin(st, ArEuType::Max, TiuPrec::Fp32, cur_bq, 1,
-                                    m_new_addr, m_prev_addr, m_blk_addr);
+                                    next_max, prev_max, m_blk_addr);
                         emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, 1,
-                                    alpha_addr, m_prev_addr, m_new_addr);
+                                    alpha_addr, prev_max, next_max);
                         emit_lmem_fp32_exp(st, cur_bq, 1, alpha_addr, alpha_addr,
                                            col_t0_addr, col_t1_addr, col_t2_addr);
                         emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, B_kv,
-                                        s_f32_addr, s_f32_addr, m_new_addr);
+                                        s_f32_addr, s_f32_addr, next_max);
                         emit_lmem_fp32_exp(st, cur_bq, B_kv, s_f32_addr, p_f32_addr,
                                            exp_t0_addr, exp_t1_addr, exp_t2_addr);
                         emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, B_kv,
@@ -1919,7 +1972,6 @@ uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAt
                                              s_bf_addr, v_blk_bf[slot], pv_f32_addr, TiuPrec::Fp32));
                         emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, D,
                                     o_acc_addr, o_acc_addr, pv_f32_addr);
-                        emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_new_addr);
                     }
                     st.parallel_end();
                 }
@@ -2010,8 +2062,7 @@ uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg)
 
                 // silu(gate) * up = (gate * sigmoid) * up
                 emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, wt, gate_f, gate_f, tmp0);
-                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, wt, gate_f, gate_f, up_f);
-                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, wt, gate_bf, gate_f);
+                detail::multiply_to_bf16(st, tm, wt, gate_bf, gate_f, up_f);
 
                 st.emit_dma_tensor(make_l2s_2d(tm, wt, cfg.ffn_size, DmaFormat::Bf16,
                                                gate_bf, cfg.tag_output, cfg.offset_output + byte_off));
@@ -2187,6 +2238,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     if (cfg.n_streams == 0 || (cfg.M % cfg.n_streams) != 0) {
         throw std::invalid_argument("GqaAttentionConfig: n_streams must be > 0 and divide M");
     }
+    for (const auto& run : cfg.kv_write_runs) {
+        if (!run.tok_len || run.tok_start >= cfg.M || run.tok_len > cfg.M - run.tok_start ||
+            run.cell_offset >= cfg.max_seq || run.tok_len > cfg.max_seq - run.cell_offset) {
+            throw std::invalid_argument("GqaAttentionConfig: KV write outside token pack or cache");
+        }
+    }
     if ((cfg.per_token_kv_write || cfg.per_stream_kv_read) &&
         cfg.n_streams > GqaAttentionConfig::kMaxTagStreams) {
         throw std::invalid_argument("GqaAttentionConfig: per-stream tag count exceeds kMaxTagStreams");
@@ -2207,6 +2264,15 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t num_cores = cmd_buf.num_cores();
     const uint32_t half_R = R / 2u;
     const uint32_t gqa = cfg.n_heads / cfg.n_kv_heads;
+    // Split independent Q heads across idle cores. Each Q head keeps its
+    // complete KV range and reduction order. Exactly one writer per group.
+    // Decode already computes all Q heads for a KV head in a single MM2.
+    const bool share_kv = (cfg.skip_kv_write || cfg.kv_ready_msg_id) && cfg.can_shard_queries(num_cores);
+    // A single decode query already uses all GQA rows in one MM2.
+    // Instead distribute complete (KV head, stream) pairs when some
+    // cores would otherwise idle. Never split a softmax reduction.
+    const bool stream_split = cfg.kv_ready_msg_id && cfg.can_shard_streams(num_cores);
+    const uint32_t q_shards = (share_kv || stream_split) ? num_cores / cfg.n_kv_heads : 1u;
     uint32_t kv_start[kCoreNum] = {0, 0, 0, 0};
     uint32_t kv_len[kCoreNum] = {0, 0, 0, 0};
     {
@@ -2214,6 +2280,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         uint32_t rem = cfg.n_kv_heads % num_cores;
         uint32_t pos = 0;
         for (uint32_t c = 0; c < num_cores; ++c) {
+            if (q_shards > 1u) {
+                kv_start[c] = c / q_shards;
+                kv_len[c] = 1u;
+                continue;
+            }
             kv_start[c] = pos;
             kv_len[c] = base + (c < rem ? 1u : 0u);
             pos += kv_len[c];
@@ -2232,6 +2303,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t rope_cache_n = is_decode ? cfg.n_streams : 1u;
     uint32_t B_q = is_decode ? gqa : std::min<uint32_t>(n_tps, 64u);
     uint32_t B_kv = std::min<uint32_t>(cfg.kv_bucket, 256u);
+    // The prefill phases run serially: QK norm + RoPE, then online
+    // attention, then the optional gate. A wider tile can use the five
+    // FP32 score/exp buffers for norm and gate scratch between phases.
+    // Keep every DMA ping-pong buffer, the query and the accumulator live.
+    auto shared_scratch = [&](uint32_t bq, uint32_t bkv) {
+        return !is_decode && bq > 64u && bkv >= D;
+    };
     auto calc_fa_lmem = [&](uint32_t bq, uint32_t bkv) -> uint32_t {
         uint32_t cur = 0;
         auto add = [&](uint32_t sz) { cur += align64(sz); };
@@ -2252,8 +2330,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             }
         }
         add(lmem_tensor_bytes(bq, D, TiuPrec::Bf16));
-        add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
-        add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+        if (!shared_scratch(bq, bkv)) {
+            add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+            add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+        }
         add(lmem_tensor_bytes(bq, half_R, TiuPrec::Fp32));
         add(lmem_tensor_bytes(bq, half_R, TiuPrec::Fp32));
         // Double-buffered K_blk[2], V_blk[2], mask0[2] for full GDMA/BDC overlap!
@@ -2269,10 +2349,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         if (is_decode) add(lmem_tensor_bytes(kNpuNum, bkv, TiuPrec::Fp32));
         add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
         add(lmem_tensor_bytes(bq, D, TiuPrec::Bf16));
-        add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
-        if (cfg.attn_output_gate) {
+        if (!shared_scratch(bq, bkv)) {
             add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
-            add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+            if (cfg.attn_output_gate) {
+                add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+                add(lmem_tensor_bytes(bq, D, TiuPrec::Fp32));
+            }
         }
         for (int i = 0; i < 9; ++i) add(lmem_tensor_bytes(bq, 1, TiuPrec::Fp32));
         return cur;
@@ -2281,6 +2363,42 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     if (!is_decode) {
         while (calc_fa_lmem(B_q, B_kv) > kLaneSize && B_q > 16u) B_q = std::max<uint32_t>(16u, B_q / 2u);
     }
+
+    // Pick the original KV block width first. Widen only along independent
+    // queries, keeping dot products, softmax reductions and tail widths intact.
+    if (!is_decode && n_tps > 64u) {
+        for (uint32_t limit : {256u, 128u}) {
+            uint32_t rows = std::min(n_tps, limit);
+            if (rows > cfg.prefill_query_tile || rows <= B_q || !shared_scratch(rows, B_kv)) continue;
+            if (calc_fa_lmem(rows, B_kv) <= kLaneSize) {
+                B_q = rows;
+                break;
+            }
+        }
+    }
+    uint32_t heads_per_tile = 1;
+    if (!is_decode && !cfg.kv_write_only && !cfg.causal_suffix && !cfg.diagonal_mask &&
+        n_tps <= B_q && n_tps <= 32 && cfg.prefill_head_tile > 1) {
+        // Keep the original K/V tile and the same per-query reduction order.
+        uint32_t count = std::min({cfg.prefill_head_tile, div_up(gqa, q_shards),
+                                   std::min(64u, cfg.prefill_query_tile) / n_tps});
+        while (count > 1 && calc_fa_lmem(n_tps * count, B_kv) > kLaneSize) --count;
+        if (count > 1) {
+            heads_per_tile = count;
+            B_q = count * n_tps;
+        }
+    }
+    constexpr auto tile = GqaAttentionConfig::kMaskTile;
+    if (cfg.diagonal_mask && (!cfg.causal_suffix || cfg.n_streams != 1u ||
+        !GqaAttentionConfig::can_tile_mask(cfg.M, cfg.kv_bucket) || tile % B_q || tile % B_kv)) {
+        throw std::invalid_argument("GqaAttentionConfig: unaligned diagonal mask");
+    }
+    const uint8_t mask_tag = cfg.tag_attn_mask ? cfg.tag_attn_mask : cfg.tag_rope_mask;
+    const bool indexed = cfg.offset_kv_rows || cfg.tag_kv_rows;
+    if (indexed && (cfg.diagonal_mask || cfg.causal_suffix || D > UINT16_MAX || B_kv % kNpuNum ||
+                    cfg.kv_bucket % kNpuNum || cfg.offset_kv_rows % sizeof(uint32_t)))
+        throw std::invalid_argument("GqaAttentionConfig: invalid gathered KV block");
+    const bool share = shared_scratch(B_q, B_kv);
 
     // Unified LMEM layout (verify <= 256 KiB/lane)
     uint32_t cursor = 0;
@@ -2317,8 +2435,8 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
     // Q/K/V working buffers
     const uint32_t qk_bf_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16));
-    const uint32_t qk_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
-    const uint32_t qk_rot_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
+    const uint32_t qk_f32_addr_storage = share ? 0u : alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
+    const uint32_t qk_rot_f32_addr_storage = share ? 0u : alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
     const uint32_t rope_t0_addr = alloc_lmem(lmem_tensor_bytes(B_q, half_R, TiuPrec::Fp32));
     const uint32_t rope_t1_addr = alloc_lmem(lmem_tensor_bytes(B_q, half_R, TiuPrec::Fp32));
 
@@ -2347,9 +2465,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
     const uint32_t o_acc_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
     const uint32_t pv_bf_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Bf16));
-    const uint32_t pv_f32_addr = alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
-    const uint32_t gate_t0_addr = cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
-    const uint32_t gate_t1_addr = cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
+    const uint32_t qk_f32_addr = share ? s_f32_addr : qk_f32_addr_storage;
+    const uint32_t qk_rot_f32_addr = share ? p_f32_addr : qk_rot_f32_addr_storage;
+    const uint32_t pv_f32_addr = share ? exp_t0_addr : alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32));
+    const uint32_t gate_t0_addr = share ? exp_t1_addr :
+            cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
+    const uint32_t gate_t1_addr = share ? exp_t2_addr :
+            cfg.attn_output_gate ? alloc_lmem(lmem_tensor_bytes(B_q, D, TiuPrec::Fp32)) : 0u;
 
     // Online softmax scalars [B_q, 1] F32
     const uint32_t col_sz = lmem_tensor_bytes(B_q, 1, TiuPrec::Fp32);
@@ -2369,98 +2491,154 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                  std::to_string(peak_lmem));
     }
 
+    // QSA unions and partial context windows are 64-aligned, not necessarily
+    // a multiple of the LMEM tile. Use the same live width in DMA, softmax
+    // and both MM2s. Preserve the row stride and the order of full tiles.
+    const uint32_t num_kv_blocks = 1u + (cfg.kv_bucket - 1u) / B_kv;
+    const auto block_width = [&](uint32_t blk) {
+        return std::min(B_kv, cfg.kv_bucket - blk * B_kv);
+    };
+
+    auto load_kv = [&](CoreCmdStream& st, uint32_t stream, uint64_t kv_head_off,
+                       uint32_t kv_off, uint32_t width, uint32_t kv_slot,
+                       uint8_t r_tag_k, uint8_t r_tag_v) {
+        const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
+        if (indexed) {
+            // One channel per lane. A single gather per block reads
+            // consecutive indices within each channel.
+            auto gather = [&](uint8_t tag, uint64_t offset, uint32_t dst,
+                              PatchRole role, uint32_t slot) {
+                DmaGatherDesc d;
+                d.src_data_format = DmaFormat::Bf16;
+                d.src_csize = d.dst_csize = d.index_csize = kNpuNum;
+                d.dst_hsize = d.index_hsize = width / kNpuNum;
+                d.src_hsize = cfg.max_seq;
+                d.src_hstride = d.src_wsize = d.dst_wsize = D;
+                d.dst_hstride = align_up(D, eu_elems(DmaFormat::Bf16));
+                d.dst_cstride = d.dst_hstride * d.dst_hsize;
+                d.index_cstride = cfg.kv_bucket / kNpuNum;
+                // A separate archive index can contain max_seq as a zero-row sentinel.
+                d.fill_constant_en = cfg.tag_kv_rows != 0;
+                d.src_addr = make_tagged_addr(tag, offset + kv_head_off);
+                d.dst_addr = make_lmem_dma_addr(dst);
+                d.index_addr = make_tagged_addr(cfg.tag_kv_rows ? cfg.tag_kv_rows : cfg.tag_rope_mask, cfg.offset_kv_rows +
+                    (uint64_t(stream) * cfg.kv_bucket + kv_off / kNpuNum) * 4);
+                st.emit_dma_gather(d, role, PatchRole::None, slot);
+            };
+            gather(r_tag_k, cfg.offset_kv_k_read, k_blk_bf_addr[kv_slot],
+                   PatchRole::KvCacheK, cfg.slot_kv_k_read);
+            gather(r_tag_v, cfg.offset_kv_v_read, v_blk_bf_addr[kv_slot],
+                   PatchRole::KvCacheV, cfg.slot_kv_v_read);
+        } else {
+            st.emit_dma_tensor(
+                make_s2l_2d(width, D, D, DmaFormat::Bf16,
+                            r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[kv_slot]),
+                PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
+            st.emit_dma_tensor(
+                make_s2l_2d(width, D, D, DmaFormat::Bf16,
+                            r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[kv_slot]),
+                PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
+        }
+    };
+
     auto emit_online_flash_blocks = [&](CoreCmdStream& st, uint32_t h_kv,
-                                        uint32_t cur_bq, uint32_t q_row_off,
+                                        uint32_t cur_bq, uint32_t q_row_off, uint32_t heads,
                                         uint8_t r_tag_k, uint8_t r_tag_v) {
         const uint64_t kv_head_off = static_cast<uint64_t>(h_kv) * kv_head_stride_bytes;
-        const uint32_t num_kv_blocks = cfg.kv_bucket / B_kv;
+
+        // Preserve the original tile width and online reduction order.
+        // Only boundary tiles need a mask. Never read a fully hidden tile.
+        const bool causal = cfg.causal_suffix && cfg.n_streams == 1u &&
+                            !is_decode && cfg.M <= cfg.kv_bucket;
+        const uint32_t past = causal ? cfg.kv_bucket - cfg.M + q_row_off : 0u;
+        const uint32_t blocks = causal ? div_up(past + cur_bq, B_kv) : num_kv_blocks;
+        const uint32_t visible_blocks = causal ? (past + 1u) / B_kv : 0u;
 
         auto load_kv_and_mask = [&](uint32_t blk) {
             const uint32_t slot = blk & 1u;
             const uint32_t kv_off = blk * B_kv;
-            const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
+            const uint32_t width = block_width(blk);
+            load_kv(st, q_row_off / n_tps, kv_head_off, kv_off, width, slot, r_tag_k, r_tag_v);
 
-            st.emit_dma_tensor(
-                make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
-                            r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[slot]),
-                PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
-            st.emit_dma_tensor(
-                make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
-                            r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[slot]),
-                PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
-
+            if (blk < visible_blocks) return;
             if (is_decode) {
                 uint64_t m_off_b = (static_cast<uint64_t>(q_row_off) * cfg.kv_bucket + kv_off) * 4ULL;
                 st.emit_dma_tensor(
-                    make_s2l_2d(1, B_kv, cfg.kv_bucket, DmaFormat::Fp32,
-                                cfg.tag_rope_mask,
+                    make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
+                                mask_tag,
                                 cfg.offset_attn_mask + m_off_b,
                                 mask0_addr[slot]));
             } else {
-                uint64_t m_off_b = (static_cast<uint64_t>(q_row_off) * cfg.kv_bucket + kv_off) * 4ULL;
-                st.emit_dma_tensor(
-                    make_s2l_2d(cur_bq, B_kv, cfg.kv_bucket, DmaFormat::Fp32,
-                                cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[slot]));
+                // With both tile dimensions dividing kMaskTile, neither
+                // query nor key tiles can cross a diagonal-block boundary.
+                const uint32_t stride = cfg.diagonal_mask ? tile : cfg.kv_bucket;
+                const uint32_t row = cfg.diagonal_mask ? q_row_off % tile : q_row_off;
+                const uint32_t col = cfg.diagonal_mask ? kv_off % tile : kv_off;
+                const uint64_t m_off_b = (static_cast<uint64_t>(row) * stride + col) * 4ULL;
+                transfer_heads(st, cur_bq / heads, heads, width, stride, 0, DmaFormat::Fp32,
+                               mask_tag, cfg.offset_attn_mask + m_off_b, mask0_addr[slot]);
             }
         };
 
         // Prologue: prefetch block 0
         load_kv_and_mask(0);
 
-        for (uint32_t blk = 0; blk < num_kv_blocks; ++blk) {
+        for (uint32_t blk = 0; blk < blocks; ++blk) {
+            const uint32_t width = block_width(blk);
             const uint32_t slot = blk & 1u;
 
             st.parallel_begin();
-            if (blk + 1 < num_kv_blocks) {
+            if (blk + 1 < blocks) {
                 load_kv_and_mask(blk + 1);
             }
 
             if (is_decode) {
-                emit_lane_bcast(st, TiuPrec::Fp32, B_kv, mask_bc_addr, mask0_addr[slot]);
+                emit_lane_bcast(st, TiuPrec::Fp32, width, mask_bc_addr, mask0_addr[slot]);
             }
 
-            // S_f32 = Q_rot[cur_bq, D] @ K_blk[B_kv, D]^T  (direct FP32 sMM2::NT — exact parity with decode!)
-            st.emit_mm2(make_mm2(Mm2EuType::NT, cur_bq, B_kv, B_kv, D,
+            // S_f32 = Q_rot[cur_bq, D] @ K_blk[width, D]^T  (direct FP32 sMM2::NT — exact parity with decode!)
+            st.emit_mm2(make_mm2(Mm2EuType::NT, cur_bq, width, width, D,
                                  qk_bf_addr, k_blk_bf_addr[slot], s_f32_addr, TiuPrec::Fp32));
-            emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, B_kv, s_f32_addr, s_f32_addr,
+            emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, width, s_f32_addr, s_f32_addr,
                           f32_bits(attn_scale));
             if (is_decode) {
-                emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, B_kv,
+                emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, width,
                                 s_f32_addr, s_f32_addr, mask_bc_addr);
-            } else {
-                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, B_kv,
+            } else if (blk >= visible_blocks) {
+                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, width,
                             s_f32_addr, s_f32_addr, mask0_addr[slot]);
             }
 
             // m_blk = max_w(S_f32)
-            emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, cur_bq, B_kv, m_blk_addr, s_f32_addr);
+            // Alternate the running maximum instead of copying it after each block.
+            const auto prev_max = blk & 1u ? m_new_addr : m_prev_addr;
+            const auto next_max = blk & 1u ? m_prev_addr : m_new_addr;
+            const auto block_max = blk ? m_blk_addr : next_max;
+            emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, cur_bq, width, block_max, s_f32_addr);
 
             if (blk == 0) {
-                emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, B_kv,
-                                s_f32_addr, s_f32_addr, m_blk_addr);
-                emit_lmem_fp32_exp(st, cur_bq, B_kv, s_f32_addr, p_f32_addr,
+                emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, width,
+                                s_f32_addr, s_f32_addr, block_max);
+                emit_lmem_fp32_exp(st, cur_bq, width, s_f32_addr, p_f32_addr,
                                    exp_t0_addr, exp_t1_addr, exp_t2_addr);
-                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, B_kv,
+                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, width,
                               l_prev_addr, p_f32_addr);
-                if (num_kv_blocks > 1u) {
-                    emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_blk_addr);
-                }
-                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, B_kv, s_bf_addr, p_f32_addr);
-                st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, B_kv, D,
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, width, s_bf_addr, p_f32_addr);
+                st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, width, D,
                                      s_bf_addr, v_blk_bf_addr[slot], o_acc_f32_addr,
                                      TiuPrec::Fp32, /*res_add=*/false));
             } else {
                 emit_ar_bin(st, ArEuType::Max, TiuPrec::Fp32, cur_bq, 1,
-                            m_new_addr, m_prev_addr, m_blk_addr);
+                            next_max, prev_max, m_blk_addr);
                 emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, 1,
-                            alpha_addr, m_prev_addr, m_new_addr);
+                            alpha_addr, prev_max, next_max);
                 emit_lmem_fp32_exp(st, cur_bq, 1, alpha_addr, alpha_addr,
                                    col_t0_addr, col_t1_addr, col_t2_addr);
-                emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, B_kv,
-                                s_f32_addr, s_f32_addr, m_new_addr);
-                emit_lmem_fp32_exp(st, cur_bq, B_kv, s_f32_addr, p_f32_addr,
+                emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, width,
+                                s_f32_addr, s_f32_addr, next_max);
+                emit_lmem_fp32_exp(st, cur_bq, width, s_f32_addr, p_f32_addr,
                                    exp_t0_addr, exp_t1_addr, exp_t2_addr);
-                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, B_kv,
+                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, cur_bq, width,
                               l_blk_addr, p_f32_addr);
                 emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, 1,
                             l_prev_addr, l_prev_addr, alpha_addr);
@@ -2468,11 +2646,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             l_prev_addr, l_prev_addr, l_blk_addr);
                 emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, D,
                                 o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
-                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, B_kv, s_bf_addr, p_f32_addr);
-                st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, B_kv, D,
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, width, s_bf_addr, p_f32_addr);
+                st.emit_mm2(make_mm2(Mm2EuType::NN, cur_bq, D, width, D,
                                      s_bf_addr, v_blk_bf_addr[slot], o_acc_f32_addr,
                                      TiuPrec::Fp32, /*res_add=*/true));
-                emit_ar_copy(st, TiuPrec::Fp32, cur_bq, 1, m_prev_addr, m_new_addr);
             }
             st.parallel_end();
         }
@@ -2508,6 +2685,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
         if (is_decode) {
             // Preload & lane-broadcast RoPE cos/sin ONCE per core for all n_streams (eliminates 2*kv_len*n_streams reloads!)
             for (uint32_t s = 0; s < cfg.n_streams; ++s) {
+                if (stream_split && s % q_shards != c % q_shards) continue;
                 uint64_t cs_off = static_cast<uint64_t>(s) * half_R * 4ULL;
                 st.emit_dma_tensor(
                     make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
@@ -2528,7 +2706,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             for (uint32_t kh = 0; kh < kv_len[c]; ++kh) {
                 const uint32_t h_kv = kv_start[c] + kh;
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                    fa_items.push_back({h_kv, s});
+                    if (!stream_split || s % q_shards == c % q_shards) fa_items.push_back({h_kv, s});
                 }
             }
 
@@ -2589,10 +2767,15 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 store_k_a(fa_items.size() - 1u, static_cast<uint32_t>((fa_items.size() - 1u) & 1u));
             }
 
+            // Unified caches allow peers to read cells written by this
+            // stream (notably during speculative verification).
+            if (stream_split && !cfg.skip_kv_write) {
+                st.emit_msg_sync(cmd_buf.map_msg_id(cfg.kv_ready_msg_id), cmd_buf.total_engines());
+            }
+
             // Step B: Fully overlapped multi-stream Q-Norm + RoPE + FlashAttention (+ Gate) across ALL (kh, s, blk)!
             // Eliminates 100% of inter-stream and single-block (kv_bucket <= 256) GDMA/TIU serialization!
             if (!cfg.kv_write_only) {
-                const uint32_t num_kv_blocks = cfg.kv_bucket / B_kv;
 
                 auto load_q_and_gate = [&](size_t idx, uint32_t q_slot) {
                     const auto& it = fa_items[idx];
@@ -2617,20 +2800,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[it.s] : cfg.tag_kv_v_read;
                     const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     const uint32_t kv_off = blk * B_kv;
-                    const uint64_t kv_blk_byte_off = kv_head_off + static_cast<uint64_t>(kv_off) * D * 2ULL;
-
-                    st.emit_dma_tensor(
-                        make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
-                                    r_tag_k, cfg.offset_kv_k_read + kv_blk_byte_off, k_blk_bf_addr[kv_slot]),
-                        PatchRole::KvCacheK, PatchRole::None, cfg.slot_kv_k_read);
-                    st.emit_dma_tensor(
-                        make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
-                                    r_tag_v, cfg.offset_kv_v_read + kv_blk_byte_off, v_blk_bf_addr[kv_slot]),
-                        PatchRole::KvCacheV, PatchRole::None, cfg.slot_kv_v_read);
+                    const uint32_t width = block_width(blk);
                     uint64_t m_off_b = (static_cast<uint64_t>(it.s) * cfg.kv_bucket + kv_off) * 4ULL;
+                    load_kv(st, it.s, kv_head_off, kv_off, width, kv_slot, r_tag_k, r_tag_v);
                     st.emit_dma_tensor(
-                        make_s2l_2d(1, B_kv, cfg.kv_bucket, DmaFormat::Fp32,
-                                    cfg.tag_rope_mask, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));
+                        make_s2l_2d(1, width, cfg.kv_bucket, DmaFormat::Fp32,
+                                    mask_tag, cfg.offset_attn_mask + m_off_b, mask0_addr[kv_slot]));
                 };
 
                 auto store_o = [&](size_t idx, uint32_t o_slot) {
@@ -2653,6 +2828,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     const uint32_t s = fa_items[idx].s;
 
                     for (uint32_t blk = 0; blk < num_kv_blocks; ++blk) {
+                        const uint32_t width = block_width(blk);
                         const uint32_t next_kv_slot = kv_slot ^ 1u;
 
                         st.parallel_begin();
@@ -2680,41 +2856,42 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                         }
 
                         // Online FlashAttention block `blk` (direct FP32 sMM2 output: zero BF16 cast + higher precision!)
-                        emit_lane_bcast(st, TiuPrec::Fp32, B_kv, mask_bc_addr, mask0_addr[kv_slot]);
-                        st.emit_mm2(make_mm2(Mm2EuType::NT, gqa, B_kv, B_kv, D,
+                        emit_lane_bcast(st, TiuPrec::Fp32, width, mask_bc_addr, mask0_addr[kv_slot]);
+                        st.emit_mm2(make_mm2(Mm2EuType::NT, gqa, width, width, D,
                                              qk_bf_addr, k_blk_bf_addr[kv_slot], s_f32_addr, TiuPrec::Fp32));
-                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, gqa, B_kv, s_f32_addr, s_f32_addr,
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, gqa, width, s_f32_addr, s_f32_addr,
                                       f32_bits(attn_scale));
-                        emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, gqa, B_kv,
+                        emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, gqa, width,
                                         s_f32_addr, s_f32_addr, mask_bc_addr);
-                        emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, gqa, B_kv, m_blk_addr, s_f32_addr);
+                        // Alternate the running maximum instead of copying it after each block.
+                        const auto prev_max = blk & 1u ? m_new_addr : m_prev_addr;
+                        const auto next_max = blk & 1u ? m_prev_addr : m_new_addr;
+                        const auto block_max = blk ? m_blk_addr : next_max;
+                        emit_reduce_w(st, ReduceEuType::Max, TiuPrec::Fp32, gqa, width, block_max, s_f32_addr);
 
                         if (blk == 0u) {
-                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, gqa, B_kv,
-                                            s_f32_addr, s_f32_addr, m_blk_addr);
-                            emit_lmem_fp32_exp(st, gqa, B_kv, s_f32_addr, p_f32_addr,
+                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, gqa, width,
+                                            s_f32_addr, s_f32_addr, block_max);
+                            emit_lmem_fp32_exp(st, gqa, width, s_f32_addr, p_f32_addr,
                                                exp_t0_addr, exp_t1_addr, exp_t2_addr);
-                            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, gqa, B_kv,
+                            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, gqa, width,
                                           l_prev_addr, p_f32_addr);
-                            if (num_kv_blocks > 1u) {
-                                emit_ar_copy(st, TiuPrec::Fp32, gqa, 1, m_prev_addr, m_blk_addr);
-                            }
-                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, B_kv, s_bf_addr, p_f32_addr);
-                            st.emit_mm2(make_mm2(Mm2EuType::NN, gqa, D, B_kv, D,
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, width, s_bf_addr, p_f32_addr);
+                            st.emit_mm2(make_mm2(Mm2EuType::NN, gqa, D, width, D,
                                                  s_bf_addr, v_blk_bf_addr[kv_slot], o_acc_f32_addr,
                                                  TiuPrec::Fp32, /*res_add=*/false));
                         } else {
                             emit_ar_bin(st, ArEuType::Max, TiuPrec::Fp32, gqa, 1,
-                                        m_new_addr, m_prev_addr, m_blk_addr);
+                                        next_max, prev_max, m_blk_addr);
                             emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, gqa, 1,
-                                        alpha_addr, m_prev_addr, m_new_addr);
+                                        alpha_addr, prev_max, next_max);
                             emit_lmem_fp32_exp(st, gqa, 1, alpha_addr, alpha_addr,
                                                col_t0_addr, col_t1_addr, col_t2_addr);
-                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, gqa, B_kv,
-                                            s_f32_addr, s_f32_addr, m_new_addr);
-                            emit_lmem_fp32_exp(st, gqa, B_kv, s_f32_addr, p_f32_addr,
+                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, gqa, width,
+                                            s_f32_addr, s_f32_addr, next_max);
+                            emit_lmem_fp32_exp(st, gqa, width, s_f32_addr, p_f32_addr,
                                                exp_t0_addr, exp_t1_addr, exp_t2_addr);
-                            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, gqa, B_kv,
+                            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, gqa, width,
                                           l_blk_addr, p_f32_addr);
                             emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, gqa, 1,
                                         l_prev_addr, l_prev_addr, alpha_addr);
@@ -2722,11 +2899,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                         l_prev_addr, l_prev_addr, l_blk_addr);
                             emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
                                             o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
-                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, B_kv, s_bf_addr, p_f32_addr);
-                            st.emit_mm2(make_mm2(Mm2EuType::NN, gqa, D, B_kv, D,
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, width, s_bf_addr, p_f32_addr);
+                            st.emit_mm2(make_mm2(Mm2EuType::NN, gqa, D, width, D,
                                                  s_bf_addr, v_blk_bf_addr[kv_slot], o_acc_f32_addr,
                                                  TiuPrec::Fp32, /*res_add=*/true));
-                            emit_ar_copy(st, TiuPrec::Fp32, gqa, 1, m_prev_addr, m_new_addr);
                         }
 
                         // Final normalization (+ optional output gate) directly into o_out_bf_addr[q_slot]!
@@ -2739,11 +2915,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                              qk_f32_addr, gate_in_bf_addr[q_slot]);
                                 emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
                                                        pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
-                                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
-                                            o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
+                                detail::multiply_to_bf16(st, gqa, D, o_out_bf_addr[q_slot],
+                                                          o_acc_f32_addr, qk_rot_f32_addr);
+                            } else {
+                                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D,
+                                             o_out_bf_addr[q_slot], o_acc_f32_addr);
                             }
-                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D,
-                                         o_out_bf_addr[q_slot], o_acc_f32_addr);
                         }
                         st.parallel_end();
                         kv_slot = next_kv_slot;
@@ -2798,7 +2975,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 };
 
                 // Step A: Process K & V for all M tokens and write to KV cache
-                if (!cfg.skip_kv_write) {
+                if (!cfg.skip_kv_write && c % q_shards == 0u) {
                     if (!cfg.kv_write_runs.empty()) {
                         for (const auto& run : cfg.kv_write_runs) {
                             for (uint32_t local = 0; local < run.tok_len; local += B_q) {
@@ -2823,14 +3000,24 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 }
                 if (cfg.kv_write_only) continue;
 
+                // share_kv implies kv_len == 1 for every core, including
+                // non-writers. Each stream of instructions reaches this once.
+                if (share_kv && !cfg.skip_kv_write) {
+                    st.emit_msg_sync(cmd_buf.map_msg_id(cfg.kv_ready_msg_id), cmd_buf.total_engines());
+                }
                 // Step B: For each stream & Q head in this GQA group, run Q-Norm + RoPE + FlashAttention (+ Gate)
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
                     const uint8_t r_tag_k = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_k_read;
                     const uint8_t r_tag_v = cfg.per_stream_kv_read ? cfg.kv_read_tags[s] : cfg.tag_kv_v_read;
-                    for (uint32_t g = 0; g < gqa; ++g) {
+                    const uint32_t shard = c % q_shards;
+                    const uint32_t begin = gqa * shard / q_shards;
+                    const uint32_t end = gqa * (shard + 1u) / q_shards;
+                    for (uint32_t g = begin; g < end; g += heads_per_tile) {
+                        const uint32_t heads = std::min(heads_per_tile, end - g);
                         const uint32_t h_q = h_kv * gqa + g;
                         for (uint32_t q_local = 0; q_local < n_tps; q_local += B_q) {
-                            uint32_t cur_bq = std::min(B_q, n_tps - q_local);
+                            const uint32_t tokens = std::min(B_q, n_tps - q_local);
+                            const uint32_t cur_bq = tokens * heads;
                             uint32_t q_off = s * n_tps + q_local;
                             uint64_t cs_off = static_cast<uint64_t>(q_off) * half_R * 4ULL;
                             uint64_t q_in_off = (static_cast<uint64_t>(q_off) * q_proj_total_dim +
@@ -2838,16 +3025,12 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             uint64_t out_off = (static_cast<uint64_t>(q_off) * q_total_dim +
                                                 static_cast<uint64_t>(h_q) * D) * 2ULL;
 
-                            st.emit_dma_tensor(
-                                make_s2l_2d(cur_bq, half_R, half_R, DmaFormat::Fp32,
-                                            cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr));
-                            st.emit_dma_tensor(
-                                make_s2l_2d(cur_bq, half_R, half_R, DmaFormat::Fp32,
-                                            cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr));
-
-                            st.emit_dma_tensor(
-                                make_s2l_2d(cur_bq, D, q_proj_total_dim, DmaFormat::Bf16,
-                                            cfg.tag_q, cfg.offset_q + q_in_off, qk_bf_addr));
+                            transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
+                                           cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr);
+                            transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
+                                           cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr);
+                            transfer_heads(st, tokens, heads, D, q_proj_total_dim, q_head_stride_in_q,
+                                           DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + q_in_off, qk_bf_addr);
                             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, qk_f32_addr, qk_bf_addr);
                             if (cfg.has_qk_norm) {
                                 emit_lmem_rmsnorm_fp32(st, cur_bq, D, cfg.rms_eps,
@@ -2859,27 +3042,22 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D,
                                          qk_bf_addr, qk_rot_f32_addr);
 
-                            emit_online_flash_blocks(st, h_kv, cur_bq, q_off, r_tag_k, r_tag_v);
+                            emit_online_flash_blocks(st, h_kv, cur_bq, q_off, heads, r_tag_k, r_tag_v);
 
                             if (cfg.attn_output_gate) {
                                 uint64_t gate_in_off = q_in_off + static_cast<uint64_t>(D) * 2ULL;
-                                st.emit_dma_tensor(
-                                    make_s2l_2d(cur_bq, D, q_proj_total_dim, DmaFormat::Bf16,
-                                                cfg.tag_q, cfg.offset_q + gate_in_off, qk_bf_addr));
+                                transfer_heads(st, tokens, heads, D, q_proj_total_dim, q_head_stride_in_q,
+                                               DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + gate_in_off, qk_bf_addr);
                                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D,
                                              qk_f32_addr, qk_bf_addr);
                                 emit_lmem_fp32_sigmoid(st, cur_bq, D, qk_f32_addr, qk_rot_f32_addr,
                                                        pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
-                                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, D,
-                                            o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
-                                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D,
-                                             pv_bf_addr, o_acc_f32_addr);
+                                detail::multiply_to_bf16(st, cur_bq, D, pv_bf_addr,
+                                                          o_acc_f32_addr, qk_rot_f32_addr);
                             }
 
-                            // Store [cur_bq, D] into AttnOut[q_off..q_off+cur_bq-1, h_q, 0..D-1]
-                            st.emit_dma_tensor(
-                                make_l2s_2d(cur_bq, D, q_total_dim, DmaFormat::Bf16,
-                                            pv_bf_addr, cfg.tag_out, cfg.offset_out + out_off));
+                            transfer_heads<true>(st, tokens, heads, D, q_total_dim, D, DmaFormat::Bf16,
+                                                 cfg.tag_out, cfg.offset_out + out_off, pv_bf_addr);
                         }
                     }
                 }
@@ -2984,6 +3162,10 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             sub.M = n_seq_tokens;
             sub.n_seqs = 1u;
             sub.offset_qkv = cfg.offset_qkv + static_cast<uint64_t>(s) * n_seq_tokens * conv_dim * 2ULL;
+            // This stream can reuse the previous stream's last three rows:
+            // each core owns the same channels and those rows are dead.
+            if (cfg.offset_qkv == cfg.offset_conv_buf + 3ULL * conv_dim * 2)
+                sub.offset_conv_buf = sub.offset_qkv - 3ULL * conv_dim * 2;
             sub.offset_z = cfg.offset_z + static_cast<uint64_t>(s) * n_seq_tokens * val_dim * 2ULL;
             sub.offset_alpha = cfg.offset_alpha + static_cast<uint64_t>(s) * n_seq_tokens * cfg.num_v_heads * 2ULL;
             sub.offset_beta = cfg.offset_beta + static_cast<uint64_t>(s) * n_seq_tokens * cfg.num_v_heads * 2ULL;
@@ -3007,7 +3189,11 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     const uint32_t replay_n_rep = cfg.gdn_is_replay ? cfg.gdn_replay_n_rep[0] : 0u;
     const bool replay_keep = cfg.gdn_is_replay && cfg.gdn_replay_keep;
     const uint32_t replay_n_pend = cfg.gdn_is_replay ? cfg.gdn_replay_n_pend : 0u;
-    const bool use_wy = cfg.use_chunkwise_wy && (n_seq_tokens > 8u) && !replay_keep;
+    // In continuous batching a short prompt may be split at different
+    // checkpoints. Match a chain of M=1 calls, including the state round
+    // trip at every step. Bound the unrolled program and leave MTP alone.
+    const bool serial = cfg.serial_short && n_seq_tokens <= 32u && !cfg.gdn_is_replay;
+    const bool use_wy = !serial && cfg.use_chunkwise_wy && (n_seq_tokens > 8u) && !replay_keep;
 
     uint32_t peak_lmem = 0;
 
@@ -3138,27 +3324,29 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         }
     } else {
         // Prefill (M > 1) path: assemble [3 + M, tw] in gdn_conv_buf, update conv_state, run causal k=4 conv + SiLU
-        const uint32_t tw_cap = std::min<uint32_t>(k_per_core * D, 512u);
+        // Keep complete heads per tile to normalize Q/K before storing.
+        const uint32_t tw_cap = std::min(k_per_core, std::max(1u, 512u / D)) * D;
         uint32_t tm_cap = std::min<uint32_t>(cfg.M, 256u);
         auto calc_s1_lmem = [&](uint32_t tm) -> uint32_t {
             uint32_t f = lmem_tensor_bytes(tm, tw_cap, TiuPrec::Fp32);
             uint32_t bf = lmem_tensor_bytes(tm, tw_cap, TiuPrec::Bf16);
-            return bf + 7u * f + lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32) +
+            return 4u * bf + 7u * f + lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32) +
                    4u * lmem_tensor_bytes(kNpuNum, tw_cap, TiuPrec::Fp32) +
                    lmem_tensor_bytes(4u, tw_cap, TiuPrec::Fp32);
         };
-        while (tm_cap > 16u && calc_s1_lmem(tm_cap) > kLaneSize) {
-            tm_cap = std::max<uint32_t>(16u, tm_cap / 2u);
-        }
+        while (tm_cap > kNpuNum && calc_s1_lmem(tm_cap) > kLaneSize)
+            tm_cap = ((tm_cap - 1) / kNpuNum) * kNpuNum;
+        if (calc_s1_lmem(tm_cap) > kLaneSize)
+            throw std::invalid_argument("GdnCoreConfig: convolution exceeds LMEM");
         uint32_t cur = 0;
         auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
         const uint32_t f_sz = lmem_tensor_bytes(tm_cap, tw_cap, TiuPrec::Fp32);
         const uint32_t bf_sz = lmem_tensor_bytes(tm_cap, tw_cap, TiuPrec::Bf16);
-        const uint32_t x_bf = alloc(bf_sz);
-        const uint32_t x_f = alloc(f_sz);
-        const uint32_t acc = alloc(f_sz);
-        const uint32_t prod = alloc(f_sz);
+        const uint32_t x_bf = alloc(4u * bf_sz);
+        // Four converted taps become temporary sigmoid scratch after the MACs.
         const uint32_t t0 = alloc(f_sz), t1 = alloc(f_sz), t2 = alloc(f_sz), t3 = alloc(f_sz);
+        const uint32_t accum[2] = {alloc(f_sz), alloc(f_sz)};
+        const uint32_t prod = alloc(f_sz);
         const uint32_t w0 = alloc(lmem_tensor_bytes(1u, tw_cap, TiuPrec::Fp32));
         uint32_t w_bc[4];
         for (uint32_t k = 0; k < 4u; ++k) w_bc[k] = alloc(lmem_tensor_bytes(kNpuNum, tw_cap, TiuPrec::Fp32));
@@ -3207,8 +3395,10 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                    x_bf, cfg.tag_act,
                                                    cfg.offset_conv_buf + static_cast<uint64_t>(ch) * 2ULL));
 
-                    // 2. Copy qkv[0..M-1, ch] BF16 -> conv_buf[3..M+2, ch] BF16 (half DDR traffic!)
-                    for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
+                    // 2. The layer projects straight into rows 3..M+2. Keep
+                    // the copy for standalone users with disjoint buffers.
+                    const bool staged = cfg.offset_qkv == cfg.offset_conv_buf + 3ULL * conv_dim * 2;
+                    for (uint32_t m_off = 0; !staged && m_off < cfg.M; m_off += tm_cap) {
                         uint32_t tm = std::min(tm_cap, cfg.M - m_off);
                         st.emit_dma_tensor(make_s2l_2d(tm, tw, conv_dim, DmaFormat::Bf16,
                                                        cfg.tag_act,
@@ -3250,56 +3440,59 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                            PatchRole::None, PatchRole::Custom, cfg.slot_conv_state);
                     }
 
-                    // 4. Causal depthwise conv1d + SiLU over M tokens (reads BF16 conv_buf at 2x speed!)
-                    for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
-                        uint32_t tm = std::min(tm_cap, cfg.M - m_off);
-                        for (uint32_t k = 0; k < 4u; ++k) {
-                            st.emit_dma_tensor(make_s2l_2d(tm, tw, conv_dim, DmaFormat::Bf16,
-                                                           cfg.tag_act,
-                                                           cfg.offset_conv_buf + (static_cast<uint64_t>(m_off + k) * conv_dim + ch) * 2ULL,
-                                                           x_bf));
-                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, x_f, x_bf);
-                            if (k == 0) {
-                                emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, acc, x_f, w_bc[k]);
-                            } else {
-                                emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, prod, x_f, w_bc[k]);
-                                emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, acc, acc, prod);
-                            }
+                    // 4. GDMA materializes the four shifted windows using its
+                    // N stride. The current TIU work overlaps the previous
+                    // output store and the next BF16 input load.
+                    auto load = [&](uint32_t start) {
+                        const auto tm = std::min(tm_cap, cfg.M - start);
+                        auto d = make_s2l_2d(tm, tw, conv_dim, DmaFormat::Bf16, cfg.tag_act,
+                            cfg.offset_conv_buf + (uint64_t(start) * conv_dim + ch) * 2, x_bf);
+                        d.src_nsize = d.dst_nsize = 4;
+                        d.src_nstride = conv_dim;
+                        st.emit_dma_tensor(d);
+                    };
+                    auto store = [&](uint32_t start, uint32_t slot) {
+                        const auto tm = std::min(tm_cap, cfg.M - start);
+                        auto d = make_l2s_2d(tm, D, D, DmaFormat::Fp32, accum[slot], cfg.tag_act,
+                            cfg.offset_qkv_act + (uint64_t(ch) * cfg.M + uint64_t(start) * D) * 4);
+                        d.src_nsize = d.dst_nsize = static_cast<uint16_t>(tw / D);
+                        d.src_nstride = D;
+                        d.src_cstride = tw;
+                        d.dst_nstride = cfg.M * D;
+                        st.emit_dma_tensor(d);
+                    };
+                    load(0);
+                    uint32_t slot = 0;
+                    for (uint32_t start = 0; start < cfg.M; start += tm_cap, slot ^= 1u) {
+                        const auto tm = std::min(tm_cap, cfg.M - start);
+                        const auto acc = accum[slot];
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, t0, x_bf, 4);
+                        st.parallel_begin();
+                        if (start > 0) store(start - tm_cap, slot ^ 1u);
+                        if (cfg.M - start > tm_cap) load(start + tm_cap);
+                        const uint32_t pitch = div_up(tm, kNpuNum) * tw * 4;
+                        for (uint32_t k = 0; k < 4; ++k) {
+                            emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw,
+                                            k == 0 ? acc : prod, t0 + k * pitch, w_bc[k]);
+                            if (k) emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, acc, acc, prod);
                         }
                         emit_lmem_fp32_sigmoid(st, tm, tw, acc, prod, t0, t1, t2, t3);
                         emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, acc, acc, prod);
-                        // Store directly into head-major contiguous [total_heads, M, D] FP32
-                        // so Stages 3 & 4 read Q/K/V at 100% contiguous LPDDR5X burst bandwidth!
-                        const uint32_t head_base = ch / D;
-                        const uint32_t n_heads_tile = tw / D;
-                        for (uint32_t hl = 0; hl < n_heads_tile; ++hl) {
-                            const uint32_t h_idx = head_base + hl;
-                            DmaTensorDesc d;
-                            d.stride_enable = 1;
-                            d.src_data_format = DmaFormat::Fp32;
-                            d.src_nsize = 1;
-                            d.src_csize = static_cast<uint16_t>(tm);
-                            d.src_hsize = 1;
-                            d.src_wsize = static_cast<uint16_t>(D);
-                            d.src_nstride = div_up(tm, kNpuNum) * tw;
-                            d.src_cstride = tw;
-                            d.src_hstride = tw;
-                            d.src_wstride = 1;
-                            d.dst_nsize = 1;
-                            d.dst_csize = static_cast<uint16_t>(tm);
-                            d.dst_hsize = 1;
-                            d.dst_wsize = static_cast<uint16_t>(D);
-                            d.dst_nstride = tm * D;
-                            d.dst_cstride = D;
-                            d.dst_hstride = D;
-                            d.dst_wstride = 1;
-                            d.src_addr = make_lmem_dma_addr(acc + hl * D * 4u);
-                            uint64_t hm_off = cfg.offset_qkv_act +
-                                              (static_cast<uint64_t>(h_idx) * cfg.M + m_off) * D * 4ULL;
-                            d.dst_addr = make_tagged_addr(cfg.tag_act, hm_off);
-                            st.emit_dma_tensor(d);
+                        if (ch < 2u * key_dim) {
+                            // Each contiguous D-element piece is one whole
+                            // head, even in a partial last lane group. Inactive
+                            // lanes are reduced independently and never stored.
+                            const uint32_t rows = div_up(tm, kNpuNum) * kNpuNum * (tw / D);
+                            emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, rows, D, t0, acc);
+                            emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(1e-6f));
+                            emit_rsqrt_fp32(st, rows, 1, t0, t0);
+                            if (ch < key_dim)
+                                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, rows, 1, t0, t0, f32_bits(q_scale));
+                            emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, rows, D, acc, acc, t0);
                         }
+                        st.parallel_end();
                     }
+                    store((cfg.M - 1) / tm_cap * tm_cap, slot ^ 1u);
                 }
             }
         }
@@ -3396,7 +3589,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
     }
 
     // ------------------------------------------------------------------------
-    // Stage 3: L2-Norm Q (with 1/sqrt(D) scale) & K in-place inside gdn_qkv_act
+    // Stage 3: decode L2-Norm Q (1/sqrt(D)) & K. Prefill normalized in Stage 1.
     // ------------------------------------------------------------------------
     if (is_decode && cfg.M <= kNpuNum) {
         // 3-slot ring buffer across all 2*k_per_core heads for full GDMA/TIU overlap!
@@ -3449,7 +3642,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
             store_s3(n_items - 1u, (n_items - 1u) % 3u);
         }
-    } else {
+    } else if (is_decode) {
         const uint32_t tm_cap = std::min<uint32_t>(cfg.M, 512u);
         uint32_t cur = 0;
         auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
@@ -3466,10 +3659,8 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                     const uint32_t ch = h_idx * D;
                     for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
                         uint32_t tm = std::min(tm_cap, cfg.M - m_off);
-                        uint32_t row_stride = is_decode ? conv_dim : D;
-                        uint64_t off = is_decode
-                                           ? (cfg.offset_qkv_act + (static_cast<uint64_t>(m_off) * conv_dim + ch) * 4ULL)
-                                           : (cfg.offset_qkv_act + (static_cast<uint64_t>(h_idx) * cfg.M + m_off) * D * 4ULL);
+                        uint32_t row_stride = conv_dim;
+                        uint64_t off = cfg.offset_qkv_act + (uint64_t(m_off) * conv_dim + ch) * 4ULL;
                         st.emit_dma_tensor(make_s2l_2d(tm, D, row_stride, DmaFormat::Fp32,
                                                        cfg.tag_act, off, x_f));
                         emit_reduce_w(st, ReduceEuType::PowerSum, TiuPrec::Fp32, tm, D, red, x_f);
@@ -3522,7 +3713,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             // Batched [B, C, C]: qk_f, cc_l, cc_a, cc_edg, cc_t0, cc_t1, cc_t2 (7 FP32) + cc_bf0, cc_bf1 (2 BF16)
             total += B * (7u * cc_f_sz + 2u * cc_bf_sz);
             // Batched vectors
-            total += B * (8u * col_sz + row1_sz + rowbc_sz + sc1_sz + 4u * scbc_sz);
+            total += B * (3u * col_sz + row1_sz + rowbc_sz + sc1_sz + scbc_sz);
             return total;
         };
         uint32_t B_cap = std::min(num_chunks, 8u);
@@ -3572,20 +3763,15 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         const uint32_t cc_bf0 = alloc(B_cap * cc_bf_sz);
         const uint32_t cc_bf1 = alloc(B_cap * cc_bf_sz);
 
-        const uint32_t G_col = alloc(B_cap * col_sz);
+        // Adjacent [B,C,1], [B,C,1] and [B,16,1] vectors have
+        // identical 1-EU strides. Run the same FP32 exp on all three.
+        const uint32_t G_col = alloc(B_cap * (2u * col_sz + scbc_sz));
         const uint32_t bt_col = alloc(B_cap * col_sz);
-        const uint32_t exp_G_col = alloc(B_cap * col_sz);
-        const uint32_t exp_rel_g_col = alloc(B_cap * col_sz);
-        const uint32_t col_t0 = alloc(B_cap * col_sz);
-        const uint32_t col_t1 = alloc(B_cap * col_sz);
-        const uint32_t col_t2 = alloc(B_cap * col_sz);
         const uint32_t row1_f = alloc(B_cap * row1_sz);
         const uint32_t rowbc_f = alloc(B_cap * rowbc_sz);
         const uint32_t sc1_f = alloc(B_cap * sc1_sz);
-        const uint32_t scbc_f = alloc(B_cap * scbc_sz);
-        const uint32_t sc_t0 = alloc(B_cap * scbc_sz);
-        const uint32_t sc_t1 = alloc(B_cap * scbc_sz);
-        const uint32_t sc_t2 = alloc(B_cap * scbc_sz);
+        const uint32_t scbc_f = G_col + 2u * B_cap * col_sz;
+        const uint32_t sc_t0 = cc_t0, sc_t1 = cc_t1, sc_t2 = cc_t2;
         peak_lmem = std::max(peak_lmem, cur);
 
         const uint64_t head_state_bytes = static_cast<uint64_t>(D) * D * (cfg.rec_state_bf16 ? 2ULL : 4ULL);
@@ -3676,6 +3862,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                     const uint32_t batch_tok_off = cb0 * C;
                     const uint32_t batch_tok_len = std::min(B * C, cfg.M - batch_tok_off);
                     const bool has_partial = (batch_tok_len < B * C);
+                    const uint32_t exp_G_col = G_col;
+                    const uint32_t exp_rel_g_col = G_col + B * col_sz;
+                    const uint32_t exp_last = exp_rel_g_col + B * col_sz;
 
                     // 1. Load Q & K for all B chunks in 1 contiguous LPDDR5X burst (head-major [H, M, D])!
                     if (has_partial) {
@@ -3732,14 +3921,14 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                         emit_lmem_fp32_exp_n(st, B, C, C, cc_t0, cc_edg, cc_t0, cc_t1, cc_t2);
                         emit_ar_bcast_n(st, ArEuType::Mul, TiuPrec::Fp32, B, C, C, cc_edg, cc_edg, m_tril);
 
-                        emit_lmem_fp32_exp_n(st, B, C, 1u, G_col, exp_G_col, col_t0, col_t1, col_t2);
-
                         emit_ar_bcast_n(st, ArEuType::Mul, TiuPrec::Fp32, B, 1u, C, row1_f, row1_f, m_last);
                         emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1u, C, sc1_f, row1_f, B);
-                        emit_lane_bcast(st, TiuPrec::Fp32, 1u, scbc_f, sc1_f, B);
-                        emit_ar_rev_bcast_cw_sub(st, TiuPrec::Fp32, C, 1u, col_t0, scbc_f, G_col, B);
-                        emit_lmem_fp32_exp_n(st, B, C, 1u, col_t0, exp_rel_g_col, col_t0, col_t1, col_t2);
-                        emit_lmem_fp32_exp_n(st, B, kNpuNum, 1u, scbc_f, scbc_f, sc_t0, sc_t1, sc_t2);
+                        emit_lane_bcast(st, TiuPrec::Fp32, 1u, exp_last, sc1_f, B);
+                        emit_ar_rev_bcast_cw_sub(st, TiuPrec::Fp32, C, 1u, exp_rel_g_col, exp_last, G_col, B);
+                        // cc_t* are dead after exp_dG. The total vector length
+                        // is a multiple of the lane count, including the tail.
+                        emit_lmem_fp32_exp_n(st, 1u, B * (2u * C + kNpuNum), 1u,
+                                             G_col, G_col, cc_t0, cc_t1, cc_t2);
 
                         // 4. Batched K_beta, V_beta (in-place in v_f) & L = ((K_beta @ K^T) * exp_dG) * stril
                         emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, C, D, kb_f, k_f, bt_col, B);
@@ -3819,7 +4008,8 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                  cc_bf0 + b * cc_bf_sz, cd_bf0 + b * cd_bf_sz,
                                                  w_f + b * cd_f_sz, TiuPrec::Fp32));
                             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, C, D, o_f, o_f, w_f + b * cd_f_sz);
-                            // Store O[vh, coff..+clen] contiguously (head-major [num_v_heads, M, D]!)
+                            // O is final. Overlap its write with the state update.
+                            st.parallel_begin();
                             st.emit_dma_tensor(make_l2s_2d(clen, D, D, DmaFormat::Fp32, o_f, cfg.tag_act, o_off));
 
                             // S_T = exp(G_last[b]) * S_T + U_eff_bf^T @ K_w_bf[b]
@@ -3829,8 +4019,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                             st.emit_mm2(make_mm2(Mm2EuType::NN, D, D, C, D,
                                                  dc_bf, cd_bf1 + b * cd_bf_sz, ds_f, TiuPrec::Fp32));
                             emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, D, D,
-                                             s_mat[r], s_mat[r], scbc_f + b * kEuBytes);
+                                             s_mat[r], s_mat[r], exp_last + b * kEuBytes);
                             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, D, D, s_mat[r], s_mat[r], ds_f);
+                            st.parallel_end();
                         }
                     }
                 }
@@ -4162,7 +4353,7 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                            o_col, cfg.tag_act, o_off));
 
                             // Bit-exact BF16 round-trip between K+1 verify tokens matching M=1 decode!
-                            if (cfg.rec_state_bf16 && cfg.gdn_is_replay && tl + 1u < tok_loops) {
+                            if (cfg.rec_state_bf16 && (cfg.gdn_is_replay || serial) && tl + 1u < tok_loops) {
                                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_bf_tmp, s_mat);
                                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, D, D, s_mat, s_bf_tmp);
                             }
@@ -4310,11 +4501,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                 emit_lmem_fp32_sigmoid(st, cfg.M, D, z_f, sig_f, t0, t1, t2, t3);
                 if (!cfg.output_gate_sigmoid) {
                     emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, z_f, z_f, sig_f);
-                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, o_f[slot], o_f[slot], z_f);
-                } else {
-                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, o_f[slot], o_f[slot], sig_f);
                 }
-                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cfg.M, D, out_bf[slot], o_f[slot]);
+                detail::multiply_to_bf16(st, cfg.M, D, out_bf[slot], o_f[slot],
+                                          cfg.output_gate_sigmoid ? sig_f : z_f);
             };
 
             load_s5(0u, 0u);

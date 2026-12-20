@@ -1,4 +1,5 @@
 #include "cv84x6/vision.hpp"
+#include "vision_device.hpp"
 
 #include <algorithm>
 #include <cassert>
@@ -242,7 +243,8 @@ void pil_resize_bicubic(const uint8_t* src, uint32_t src_w, uint32_t src_h,
     }
 }
 
-bool preprocess_qwen35_image(const ImageRgb& img,
+template<bool keep_f32>
+static bool preprocess_image(const ImageRgb& img,
                              const VisionConfig& vcfg,
                              PreprocessedImage& out,
                              uint64_t min_pixels,
@@ -253,13 +255,22 @@ bool preprocess_qwen35_image(const ImageRgb& img,
     const uint32_t tc = vcfg.temporal_patch_size ? vcfg.temporal_patch_size : 2u;
     const uint32_t factor = p * m;
 
+    if (!img.width || !img.height || uint64_t(img.width) * img.height > img.rgb.size() / 3u) {
+        if (err_msg) *err_msg = "Invalid RGB dimensions or short pixel buffer";
+        return false;
+    }
     uint32_t rh = 0, rw = 0;
     if (!smart_resize(img.height, img.width, min_pixels, max_pixels, factor, rh, rw, err_msg)) {
         return false;
     }
 
-    std::vector<uint8_t> resized(static_cast<size_t>(rh) * rw * 3u);
-    pil_resize_bicubic(img.rgb.data(), img.width, img.height, resized.data(), rw, rh);
+    std::vector<uint8_t> resized;
+    const auto* pixels = img.rgb.data();
+    if (rw != img.width || rh != img.height) {
+        resized.resize(static_cast<size_t>(rh) * rw * 3u);
+        pil_resize_bicubic(img.rgb.data(), img.width, img.height, resized.data(), rw, rh);
+        pixels = resized.data();
+    }
 
     const uint32_t gh = rh / p;
     const uint32_t gw = rw / p;
@@ -274,8 +285,21 @@ bool preprocess_qwen35_image(const ImageRgb& img,
     out.num_patches = S;
     out.num_vis_tokens = S / (m * m);
     out.patch_dim = patch_dim;
-    out.pixels_f32.resize(static_cast<size_t>(S) * patch_dim);
+    if constexpr (keep_f32) out.pixels_f32.resize(static_cast<size_t>(S) * patch_dim);
     out.pixels_bf16.resize(static_cast<size_t>(S) * patch_dim);
+
+    // Keep the scalar conversion and rounding sequence, but normalize
+    // each of the 256 possible channel values just once per image.
+    float table[3][256];
+    uint16_t table_bf[3][256];
+    for (uint32_t c = 0; c < 3; ++c) {
+        const float inv_std = 1.0f / vcfg.image_std[c];
+        for (uint32_t x = 0; x < 256; ++x) {
+            const float scaled = static_cast<float>(double(x) * (1.0 / 255.0));
+            table[c][x] = (scaled - vcfg.image_mean[c]) * inv_std;
+            table_bf[c][x] = f32_to_bf16(table[c][x]);
+        }
+    }
 
     // Pack patches in 2x2 spatial merge-block order (i_blk, j_blk, i2, j2).
     // Each patch row stores [t=0: (C, pH, pW), t=1: (C, pH, pW)] matching
@@ -287,29 +311,25 @@ bool preprocess_qwen35_image(const ImageRgb& img,
                 for (uint32_t j2 = 0; j2 < m; ++j2) {
                     const uint32_t y0 = (i_blk * m + i2) * p;
                     const uint32_t x0 = (j_blk * m + j2) * p;
-                    float* dst_f = out.pixels_f32.data() + row_idx * patch_dim;
+                    float* dst_f = keep_f32 ? out.pixels_f32.data() + row_idx * patch_dim : nullptr;
                     uint16_t* dst_b = out.pixels_bf16.data() + row_idx * patch_dim;
 
                     size_t k = 0;
                     for (uint32_t c = 0; c < 3u; ++c) {
-                        const float mean_c = vcfg.image_mean[c];
-                        const float inv_std_c = 1.0f / vcfg.image_std[c];
                         for (uint32_t py = 0; py < p; ++py) {
-                            const uint8_t* srow = resized.data() +
+                            const uint8_t* srow = pixels +
                                                   (static_cast<size_t>(y0 + py) * rw + x0) * 3u;
                             for (uint32_t px = 0; px < p; ++px) {
-                                float scaled = static_cast<float>(
-                                    static_cast<double>(srow[px * 3u + c]) * (1.0 / 255.0));
-                                float norm_v = (scaled - mean_c) * inv_std_c;
-                                dst_f[k] = norm_v;
-                                dst_b[k] = f32_to_bf16(norm_v);
+                                const uint8_t x = srow[px * 3u + c];
+                                if constexpr (keep_f32) dst_f[k] = table[c][x];
+                                dst_b[k] = table_bf[c][x];
                                 ++k;
                             }
                         }
                     }
                     // Repeat frame 0 for temporal slices t = 1..tc-1 (still image)
                     for (uint32_t ti = 1; ti < tc; ++ti) {
-                        std::memcpy(dst_f + ti * frame_elems, dst_f, frame_elems * sizeof(float));
+                        if constexpr (keep_f32) std::memcpy(dst_f + ti * frame_elems, dst_f, frame_elems * sizeof(float));
                         std::memcpy(dst_b + ti * frame_elems, dst_b, frame_elems * sizeof(uint16_t));
                     }
                     ++row_idx;
@@ -327,6 +347,16 @@ bool preprocess_qwen35_image(const ImageRgb& img,
         inv_freq[i] = 1.0 / std::pow(10000.0, static_cast<double>(2u * i) / static_cast<double>(half_D));
     }
 
+    // Use each position on each axis many times, but evaluate sin/cos once.
+    const uint32_t side_max = std::max(gh, gw);
+    std::vector<float> cs(size_t(side_max) * quarter_D), sn(cs.size());
+    for (uint32_t t = 0; t < side_max; ++t) {
+        for (uint32_t i = 0; i < quarter_D; ++i) {
+            const double a = static_cast<double>(t) * inv_freq[i];
+            cs[size_t(t) * quarter_D + i] = static_cast<float>(std::cos(a));
+            sn[size_t(t) * quarter_D + i] = static_cast<float>(std::sin(a));
+        }
+    }
     out.rope_cos.resize(static_cast<size_t>(S) * half_D);
     out.rope_sin.resize(static_cast<size_t>(S) * half_D);
     row_idx = 0;
@@ -334,18 +364,14 @@ bool preprocess_qwen35_image(const ImageRgb& img,
         for (uint32_t j_blk = 0; j_blk < gw / m; ++j_blk) {
             for (uint32_t i2 = 0; i2 < m; ++i2) {
                 for (uint32_t j2 = 0; j2 < m; ++j2) {
-                    const double h_pos = static_cast<double>(i_blk * m + i2);
-                    const double w_pos = static_cast<double>(j_blk * m + j2);
+                    const auto y = size_t(i_blk * m + i2) * quarter_D;
+                    const auto x = size_t(j_blk * m + j2) * quarter_D;
                     float* cp = out.rope_cos.data() + row_idx * half_D;
                     float* sp = out.rope_sin.data() + row_idx * half_D;
-                    for (uint32_t i = 0; i < quarter_D; ++i) {
-                        double ah = h_pos * inv_freq[i];
-                        double aw = w_pos * inv_freq[i];
-                        cp[i] = static_cast<float>(std::cos(ah));
-                        sp[i] = static_cast<float>(std::sin(ah));
-                        cp[quarter_D + i] = static_cast<float>(std::cos(aw));
-                        sp[quarter_D + i] = static_cast<float>(std::sin(aw));
-                    }
+                    std::copy_n(cs.data() + y, quarter_D, cp);
+                    std::copy_n(cs.data() + x, quarter_D, cp + quarter_D);
+                    std::copy_n(sn.data() + y, quarter_D, sp);
+                    std::copy_n(sn.data() + x, quarter_D, sp + quarter_D);
                     ++row_idx;
                 }
             }
@@ -405,6 +431,16 @@ bool preprocess_qwen35_image(const ImageRgb& img,
     }
 
     return true;
+}
+
+bool preprocess_qwen35_image(const ImageRgb& img, const VisionConfig& vcfg, PreprocessedImage& out,
+                             uint64_t min_pixels, uint64_t max_pixels, std::string* err_msg) {
+    return preprocess_image<true>(img, vcfg, out, min_pixels, max_pixels, err_msg);
+}
+
+bool detail::prepare_vision_input(const ImageRgb& img, const VisionConfig& vcfg, PreprocessedImage& out,
+                                  uint64_t min_pixels, uint64_t max_pixels, std::string* err_msg) {
+    return preprocess_image<false>(img, vcfg, out, min_pixels, max_pixels, err_msg);
 }
 
 int32_t build_mrope_position_ids(const std::vector<uint32_t>& token_ids,
@@ -483,17 +519,26 @@ int32_t build_mrope_position_ids(const std::vector<uint32_t>& token_ids,
 // 4-Core NPU ViT Layouts & JIT Builders
 // ============================================================================
 
+static uint32_t packed_patches(uint32_t h, uint32_t w, uint32_t images) {
+    if (!h || !w || !images || images > kMaxVisionImages ||
+        uint64_t(h) * w > (images == 1 ? UINT32_MAX : kMaxPackedPatches / images) ||
+        (images > 1 && ((h | w) & 1u || h * w <= 4)))
+        throw std::invalid_argument("invalid packed vision grid");
+    return h * w * images;
+}
+
 VitActLayout plan_vit_act_layout(uint32_t grid_h, uint32_t grid_w,
-                                 const VisionConfig& vcfg) {
+                                 const VisionConfig& vcfg, uint32_t images) {
     VitActLayout l;
-    const uint32_t S = grid_h * grid_w;
+    l.images = images;
+    const uint32_t S = packed_patches(grid_h, grid_w, images);
     const uint32_t H = vcfg.hidden_size;
     const uint32_t F = vcfg.ffn_size;
     const uint32_t D = vcfg.head_dim;
     const uint32_t npos = vcfg.num_position_embeddings ? vcfg.num_position_embeddings : 2304u;
     const uint32_t side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(npos))));
 
-    plan_vision_attention_scratch(S, D, l.s_pad, l.b_kv);
+    plan_vision_attention_scratch(S / images, D, l.s_pad, l.b_kv);
 
     uint64_t cur = 0;
     auto alloc_bytes = [&](uint64_t bytes) {
@@ -511,7 +556,7 @@ VitActLayout plan_vit_act_layout(uint32_t grid_h, uint32_t grid_w,
     l.proj_tmp = alloc_bytes(static_cast<uint64_t>(S) * H * 2ULL);
 
     uint64_t ffn_bytes = static_cast<uint64_t>(S) * F * 2ULL;
-    uint64_t th_bytes = static_cast<uint64_t>(grid_h) * side * H * 2ULL;
+    uint64_t th_bytes = static_cast<uint64_t>(grid_h) * images * side * H * 2ULL;
     uint64_t merge_bytes = static_cast<uint64_t>(S / 4u) * (4ULL * H) * 2ULL;
     l.ffn_mid = alloc_bytes(std::max({ffn_bytes, th_bytes, merge_bytes}));
     l.th_scratch = l.ffn_mid; // Disjoint lifetime (stem only vs blocks/merger)
@@ -520,9 +565,10 @@ VitActLayout plan_vit_act_layout(uint32_t grid_h, uint32_t grid_w,
 }
 
 VitDynamicLayout plan_vit_dynamic_layout(uint32_t grid_h, uint32_t grid_w,
-                                         const VisionConfig& vcfg) {
+                                         const VisionConfig& vcfg, uint32_t images) {
     VitDynamicLayout l;
-    const uint32_t S = grid_h * grid_w;
+    l.images = images;
+    const uint32_t S = packed_patches(grid_h, grid_w, images) / images;
     const uint32_t p = vcfg.patch_size ? vcfg.patch_size : 16u;
     const uint32_t tc = vcfg.temporal_patch_size ? vcfg.temporal_patch_size : 2u;
     const uint32_t patch_dim = 3u * tc * p * p;
@@ -539,8 +585,8 @@ VitDynamicLayout plan_vit_dynamic_layout(uint32_t grid_h, uint32_t grid_w,
         return off;
     };
 
-    l.pixels_off = alloc_bytes(static_cast<uint64_t>(S) * patch_dim * 2ULL);
-    l.bh_off = alloc_bytes(static_cast<uint64_t>(grid_h) * side * 2ULL);
+    l.pixels_off = alloc_bytes(static_cast<uint64_t>(S) * images * patch_dim * 2ULL);
+    l.bh_off = alloc_bytes(static_cast<uint64_t>(grid_h) * images * side * 2ULL);
     l.bw_even_off = alloc_bytes(static_cast<uint64_t>(grid_w / 2u) * side * 2ULL);
     l.bw_odd_off = alloc_bytes(static_cast<uint64_t>(grid_w / 2u) * side * 2ULL);
     l.rope_cos_off = alloc_bytes(static_cast<uint64_t>(S) * (D / 2u) * 4ULL);
@@ -554,12 +600,38 @@ void fill_vit_dynamic_buffer(std::vector<uint8_t>& out_buf,
                              const VitDynamicLayout& dyn,
                              const PreprocessedImage& prep,
                              const VisionConfig& vcfg) {
+    fill_vit_dynamic_batch(out_buf, dyn, &prep, 1, vcfg);
+}
+
+void fill_vit_dynamic_batch(std::vector<uint8_t>& out_buf, const VitDynamicLayout& dyn,
+                            const PreprocessedImage* items, uint32_t count,
+                            const VisionConfig& vcfg) {
     out_buf.assign(static_cast<size_t>(dyn.total_bytes), 0);
+    detail::write_vision_inputs(out_buf.data(), out_buf.size(), dyn, items, count, vcfg);
+}
+
+void detail::write_vision_inputs(uint8_t* dst, size_t capacity, const VitDynamicLayout& dyn,
+                                 const PreprocessedImage* items, uint32_t count, const VisionConfig& vcfg) {
+    if (!dst || capacity < dyn.total_bytes) throw std::invalid_argument("short vision buffer");
+    if (!items || !count || count != dyn.images || count > kMaxVisionImages)
+        throw std::invalid_argument("invalid number of vision inputs");
+    const auto& prep = items[0];
+
     auto copy_at = [&](uint64_t off, const void* src, size_t nbytes) {
-        if (nbytes > 0) std::memcpy(out_buf.data() + off, src, nbytes);
+        if (off > capacity || nbytes > capacity - off)
+            throw std::invalid_argument("vision input exceeds dynamic buffer");
+        if (nbytes > 0) std::memcpy(dst + off, src, nbytes);
     };
-    copy_at(dyn.pixels_off, prep.pixels_bf16.data(), prep.pixels_bf16.size() * sizeof(uint16_t));
-    copy_at(dyn.bh_off, prep.bh_bf16.data(), prep.bh_bf16.size() * sizeof(uint16_t));
+    const auto pixels = prep.pixels_bf16.size() * sizeof(uint16_t);
+    const auto bh = prep.bh_bf16.size() * sizeof(uint16_t);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (items[i].grid_h != prep.grid_h || items[i].grid_w != prep.grid_w ||
+            items[i].pixels_bf16.size() != prep.pixels_bf16.size() ||
+            items[i].bh_bf16.size() != prep.bh_bf16.size())
+            throw std::invalid_argument("vision batch requires equal grids");
+        copy_at(dyn.pixels_off + i * pixels, items[i].pixels_bf16.data(), pixels);
+        copy_at(dyn.bh_off + i * bh, items[i].bh_bf16.data(), bh);
+    }
     copy_at(dyn.bw_even_off, prep.bw_even_bf16.data(), prep.bw_even_bf16.size() * sizeof(uint16_t));
     copy_at(dyn.bw_odd_off, prep.bw_odd_bf16.data(), prep.bw_odd_bf16.size() * sizeof(uint16_t));
     copy_at(dyn.rope_cos_off, prep.rope_cos.data(), prep.rope_cos.size() * sizeof(float));
@@ -567,9 +639,11 @@ void fill_vit_dynamic_buffer(std::vector<uint8_t>& out_buf,
 
     uint32_t s_pad = 0, b_kv = 0;
     plan_vision_attention_scratch(prep.num_patches, vcfg.head_dim, s_pad, b_kv);
+    if (dyn.tail_mask_off > capacity || b_kv * sizeof(float) > capacity - dyn.tail_mask_off)
+        throw std::invalid_argument("vision mask exceeds dynamic buffer");
     uint32_t rem = prep.num_patches % b_kv;
     if (rem == 0) rem = b_kv;
-    auto* mask = reinterpret_cast<float*>(out_buf.data() + dyn.tail_mask_off);
+    auto* mask = reinterpret_cast<float*>(dst + dyn.tail_mask_off);
     for (uint32_t k = 0; k < b_kv; ++k) {
         mask[k] = (k < rem) ? 0.0f : -1e9f;
     }
@@ -583,7 +657,8 @@ MultiCoreCmdBuffer jit_vit_stem_4core(uint32_t grid_h, uint32_t grid_w,
                                       uint32_t num_cores,
                                       uint32_t core_start) {
     MultiCoreCmdBuffer cmd(num_cores, core_start);
-    const uint32_t S = grid_h * grid_w;
+    const uint32_t S = packed_patches(grid_h, grid_w, act.images);
+    if (act.images != dyn.images) throw std::invalid_argument("inconsistent vision batch");
     const uint32_t p = vcfg.patch_size ? vcfg.patch_size : 16u;
     const uint32_t tc = vcfg.temporal_patch_size ? vcfg.temporal_patch_size : 2u;
     const uint32_t patch_dim = 3u * tc * p * p;
@@ -596,6 +671,7 @@ MultiCoreCmdBuffer jit_vit_stem_4core(uint32_t grid_h, uint32_t grid_w,
     {
         Bf16MatMulConfig mm;
         mm.M = S;
+        mm.rows_per_item = S / act.images;
         mm.K = patch_dim;
         mm.N = vcfg.hidden_size;
         mm.tag_input = kTagVitDynamic;
@@ -616,7 +692,7 @@ MultiCoreCmdBuffer jit_vit_stem_4core(uint32_t grid_h, uint32_t grid_w,
     {
         PosEmbedBilinearConfig pe;
         pe.side = side;
-        pe.grid_h = grid_h;
+        pe.grid_h = grid_h * act.images;
         pe.grid_w = grid_w;
         pe.hidden = vcfg.hidden_size;
         pe.spatial_merge = vcfg.spatial_merge_size;
@@ -647,6 +723,9 @@ MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
                                        uint32_t num_cores,
                                        uint32_t core_start) {
     MultiCoreCmdBuffer cmd(num_cores, core_start);
+    if (!act.images || act.images != dyn.images || act.images > kMaxVisionImages || S % act.images)
+        throw std::invalid_argument("inconsistent vision batch");
+    const uint32_t per_image = S / act.images;
     uint16_t msg = 0x18;
     auto next_msg = [&]() -> uint16_t {
         uint16_t m = msg;
@@ -684,6 +763,7 @@ MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
     {
         Bf16MatMulConfig mm;
         mm.M = S;
+        mm.rows_per_item = per_image;
         mm.K = vcfg.hidden_size;
         mm.N = 3u * vcfg.hidden_size;
         mm.tag_input = kTagVitAct;
@@ -705,27 +785,33 @@ MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
     // 3. 4-Core 2D Vision RoPE + Bidirectional Multi-Head Online FlashAttention
     {
         VisionAttentionConfig va;
-        va.S = S;
+        va.S = per_image;
         va.n_heads = vcfg.n_heads;
         va.head_dim = vcfg.head_dim;
         va.tag_act = kTagVitAct;
-        va.offset_qkv = act.qkv;
         va.offset_k_rot = act.k_rot;
         va.offset_v_pad = act.v_pad;
-        va.offset_out = act.attn_out;
         va.tag_rope_mask = kTagVitDynamic;
         va.offset_rope_cos = dyn.rope_cos_off;
         va.offset_rope_sin = dyn.rope_sin_off;
         va.offset_tail_mask = dyn.tail_mask_off;
         va.emit_end_barrier = true;
-        va.barrier_msg_id = next_msg();
-        emit_vision_attention_4core(cmd, va);
+        // Isolate each bidirectional attention. The barrier permits reuse
+        // of K/V scratch, and every image restarts at RoPE position zero.
+        const uint64_t stride = uint64_t(per_image) * vcfg.hidden_size * 2;
+        for (uint32_t i = 0; i < act.images; ++i) {
+            va.offset_qkv = act.qkv + i * 3 * stride;
+            va.offset_out = act.attn_out + i * stride;
+            va.barrier_msg_id = next_msg();
+            emit_vision_attention_4core(cmd, va);
+        }
     }
 
     // 4. Attn Out Proj + Bias: attn_out [S, H] -> proj_tmp [S, H]
     {
         Bf16MatMulConfig mm;
         mm.M = S;
+        mm.rows_per_item = per_image;
         mm.K = vcfg.hidden_size;
         mm.N = vcfg.hidden_size;
         mm.tag_input = kTagVitAct;
@@ -776,6 +862,7 @@ MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
     {
         Bf16MatMulConfig mm;
         mm.M = S;
+        mm.rows_per_item = per_image;
         mm.K = vcfg.hidden_size;
         mm.N = vcfg.ffn_size;
         mm.tag_input = kTagVitAct;
@@ -799,6 +886,7 @@ MultiCoreCmdBuffer jit_vit_block_4core(uint32_t S,
     {
         Bf16MatMulConfig mm;
         mm.M = S;
+        mm.rows_per_item = per_image;
         mm.K = vcfg.ffn_size;
         mm.N = vcfg.hidden_size;
         mm.tag_input = kTagVitAct;
@@ -851,6 +939,8 @@ MultiCoreCmdBuffer jit_vit_merger_4core(uint32_t S,
                                         uint32_t core_start) {
     MultiCoreCmdBuffer cmd(num_cores, core_start);
     const uint32_t m2 = vcfg.spatial_merge_size * vcfg.spatial_merge_size; // 4
+    if (!act.images || act.images > kMaxVisionImages || !m2 || S % act.images || (S / act.images) % m2)
+        throw std::invalid_argument("incomplete vision merge group");
     const uint32_t S_merged = S / m2;
     const uint32_t merge_dim = vcfg.hidden_size * m2; // 4096
 
@@ -883,6 +973,7 @@ MultiCoreCmdBuffer jit_vit_merger_4core(uint32_t S,
     {
         Bf16MatMulConfig mm;
         mm.M = S_merged;
+        mm.rows_per_item = S_merged / act.images;
         mm.K = merge_dim;
         mm.N = merge_dim;
         mm.tag_input = kTagVitAct;
@@ -904,6 +995,7 @@ MultiCoreCmdBuffer jit_vit_merger_4core(uint32_t S,
     {
         Bf16MatMulConfig mm;
         mm.M = S_merged;
+        mm.rows_per_item = S_merged / act.images;
         mm.K = merge_dim;
         mm.N = vcfg.projection_dim;
         mm.tag_input = kTagVitAct;

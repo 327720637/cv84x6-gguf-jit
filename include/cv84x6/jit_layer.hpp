@@ -95,9 +95,12 @@ struct LayerQuantSpec {
     uint16_t alpha_sym_zp = 0;
     uint16_t beta_sym_zp = 0;
     uint16_t ssm_out_sym_zp = 0;
+    // Native embedding projections with two BF16 terms per FP16 weight.
+    uint64_t half_pair_slots = 0;
 
     bool operator==(const LayerQuantSpec& o) const {
-        return is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
+        return half_pair_slots == o.half_pair_slots &&
+               is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
                v_bits == o.v_bits && o_bits == o.o_bits && gate_bits == o.gate_bits &&
                up_bits == o.up_bits && down_bits == o.down_bits &&
                qkv_bits == o.qkv_bits && z_bits == o.z_bits &&
@@ -156,7 +159,7 @@ struct NeuronLayout {
     uint64_t gdn_z = 0;        // [M, val_dim] BF16
     uint64_t gdn_alpha = 0;    // [M, num_v_heads] BF16
     uint64_t gdn_beta = 0;     // [M, num_v_heads] BF16
-    uint64_t gdn_conv_buf = 0; // [3 + M, conv_dim] FP32
+    uint64_t gdn_conv_buf = 0; // [3 + M, conv_dim] BF16, row 3 aliases gdn_qkv
     uint64_t gdn_qkv_act = 0;  // [M, conv_dim] FP32
     uint64_t gdn_gb_buf = 0;   // [2 * M, num_v_heads] FP32
     uint64_t gdn_o_buf = 0;    // [M, val_dim] FP32
@@ -168,8 +171,10 @@ struct NeuronLayout {
 struct RopeMaskLayout {
     uint64_t cos_off = 0;     // [M, head_dim / 2] F32
     uint64_t sin_off = 0;     // [M, head_dim / 2] F32
-    uint64_t mask_off = 0;    // [M, kv_bucket] F32
+    uint64_t mask_off = 0;    // [M, kv_bucket] F32 or one lower triangle
     uint64_t total_bytes = 0;
+    bool diagonal_mask = false;
+    uint64_t kv_rows_off = 0; // Nonzero for compacted unified cache
 };
 
 struct TransformerLayerConfig {
@@ -197,6 +202,7 @@ struct TransformerLayerConfig {
     // GDN layer configuration (when is_gdn == true)
     bool is_gdn = false;
     bool gdn_chunkwise_wy = true;
+    bool gdn_serial_short = false;
     bool gdn_alpha_is_bf16 = false; // True when ssm_alpha.weight is BF16/F32 (converted to BF16)
     bool gdn_beta_is_bf16 = false;  // True when ssm_beta.weight is BF16/F32 (converted to BF16)
     uint8_t gdn_aux_bf16_tag = 16;  // Tag for BF16-converted GDN aux weights (alpha/beta/conv_w)
@@ -209,6 +215,7 @@ struct TransformerLayerConfig {
     // Continuous Batching / Multi-Sequence configuration (backward compatible defaults = single stream)
     uint32_t fa_n_streams = 1;
     bool fa_per_token_kv_write = false;
+    bool fa_causal_suffix = false;
     bool fa_per_stream_kv_read = false;
     uint8_t fa_kv_read_tags[GqaAttentionConfig::kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
     uint8_t fa_kv_write_tags[GqaAttentionConfig::kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
@@ -289,7 +296,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 uint32_t gdn_head_dim = 0,
                                 bool allocate_gate_up = true);
 
-RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket);
+RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
+                                     bool causal_suffix = false, uint32_t index_streams = 0);
 
 // Generate a complete finalized single-layer 1/2/4-core command buffer (1 cmd_group)
 // Dispatches automatically between Full Attention and GDN based on cfg.is_gdn!

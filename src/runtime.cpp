@@ -105,7 +105,7 @@ void IonBuffer::flush(size_t offset, size_t bytes) {
     if (!valid() || mapped_ptr_ == nullptr || bytes == 0) return;
     if (offset >= size_) return;
     size_t start = offset & ~static_cast<size_t>(63u);
-    size_t end = std::min(size_, align_up_sz(offset + bytes, 64u));
+    size_t end = std::min(size_, align_up_sz(offset + std::min(bytes, size_ - offset), 64u));
     size_t len = end - start;
     if (len == 0) return;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
@@ -122,7 +122,7 @@ void IonBuffer::invalidate(size_t offset, size_t bytes) const {
     if (!valid() || mapped_ptr_ == nullptr || bytes == 0) return;
     if (offset >= size_) return;
     size_t start = offset & ~static_cast<size_t>(63u);
-    size_t end = std::min(size_, align_up_sz(offset + bytes, 64u));
+    size_t end = std::min(size_, align_up_sz(offset + std::min(bytes, size_ - offset), 64u));
     size_t len = end - start;
     if (len == 0) return;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
@@ -137,7 +137,7 @@ void IonBuffer::invalidate(size_t offset, size_t bytes) const {
 
 void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
     if (!valid()) throw std::runtime_error("IonBuffer::upload on empty buffer");
-    if (dst_offset + bytes > size_) {
+    if (dst_offset > size_ || bytes > size_ - dst_offset) {
         throw std::out_of_range("IonBuffer::upload exceeds allocated ION size");
     }
     if (bytes == 0) return;
@@ -157,7 +157,7 @@ void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
 
 void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
     if (!valid()) throw std::runtime_error("IonBuffer::download on empty buffer");
-    if (src_offset + bytes > size_) {
+    if (src_offset > size_ || bytes > size_ - src_offset) {
         throw std::out_of_range("IonBuffer::download exceeds allocated ION size");
     }
     if (bytes == 0) return;
@@ -176,7 +176,7 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
 
 void IonBuffer::copy_from(const IonBuffer& src, size_t dst_offset, size_t src_offset, size_t bytes) {
     if (!valid() || !src.valid()) throw std::runtime_error("IonBuffer::copy_from on empty buffer");
-    if (dst_offset + bytes > size_ || src_offset + bytes > src.size_) {
+    if (dst_offset > size_ || bytes > size_ - dst_offset || src_offset > src.size_ || bytes > src.size_ - src_offset) {
         throw std::out_of_range("IonBuffer::copy_from exceeds allocated ION size");
     }
     if (bytes == 0) return;
@@ -199,7 +199,7 @@ void IonBuffer::zero() {
 
 void IonBuffer::zero_range(size_t offset, size_t bytes) {
     if (!valid() || bytes == 0) return;
-    if (offset + bytes > size_) {
+    if (offset > size_ || bytes > size_ - offset) {
         throw std::out_of_range("IonBuffer::zero_range exceeds allocated ION size");
     }
     if (mapped_ptr_ != nullptr && bytes <= 64ULL * 1024ULL * 1024ULL) {
@@ -400,6 +400,13 @@ UploadedCmdBuffer BareRuntime::upload_cmd_buffer(const MultiCoreCmdBuffer& cmd_b
             static_cast<uint32_t>(gdma.size()),
         };
 
+        if (repeat_groups == 1) {
+            up.bdc[c] = alloc_ion(bdc.size());
+            up.gdma[c] = alloc_ion(gdma.size());
+            up.bdc[c].upload(bdc.data(), bdc.size());
+            up.gdma[c].upload(gdma.data(), gdma.size());
+            continue;
+        }
         std::vector<uint8_t> bdc_rep;
         std::vector<uint8_t> gdma_rep;
         bdc_rep.reserve(bdc.size() * static_cast<size_t>(repeat_groups));

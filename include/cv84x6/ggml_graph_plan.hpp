@@ -259,6 +259,7 @@ struct MatchedLlmGraph {
 
     // Optional Output Head
     bool has_output_norm = false;
+    bool embedding_output = false; // terminal normalized embeddings, no generation head or draft
     const ggml_tensor* output_norm_w = nullptr;
     float output_norm_eps = 1e-6f;
     const ggml_tensor* output_norm_tensor = nullptr; // res->t_embd / result_norm / t_h_nextn
@@ -267,6 +268,7 @@ struct MatchedLlmGraph {
     const ggml_tensor* h_nextn_tensor = nullptr;     // Pre-crop output_norm tensor (res->t_h_nextn)
     const ggml_tensor* h_nextn_dev = nullptr;        // Persistent h_nextn_dev [H, n_batch+n_seq_max] F32 on device
     const ggml_tensor* h_nextn_dev_idxs = nullptr;   // I64 [M] batch_idxs for h_nextn_dev scatter
+    int h_nextn_write_idx = -1; // SET_ROWS already executed by the fused target, even with a sampler tail
 
     bool has_lm_head = false;
     const ggml_tensor* lm_head_w = nullptr;

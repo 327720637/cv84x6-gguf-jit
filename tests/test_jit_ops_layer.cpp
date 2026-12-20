@@ -3,6 +3,10 @@
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/runtime.hpp"
+#include "../src/layer_bindings.hpp"
+#include "../src/attention_plan.hpp"
+#include "../src/recurrent_move.hpp"
+#include "../src/pointwise.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -11,6 +15,742 @@
 #include <vector>
 
 using namespace cv84x6;
+
+TEST_CASE(exp_range_reduction_and_terminal_gate_keep_fp32_sources) {
+    CoreCmdStream st;
+    emit_lmem_fp32_exp(st, 7, 127, 0, 1024, 2048, 3072, 4096);
+    detail::multiply_to_bf16(st, 7, 127, 5120, 1024, 6144);
+    const auto count = st.bdc_cmd_count();
+    ASSERT_TRUE(count >= 6u);
+    ASSERT_EQ(st.bdc_size(), count * ArDesc::kSize);
+    auto field = [&](size_t i, size_t bit, size_t width) {
+        return read_bits(st.bdc_data() + i * ArDesc::kSize, ArDesc::kSize, bit, width);
+    };
+    ASSERT_EQ(field(0, 45, 5), uint32_t(ArEuType::Clamp));
+    ASSERT_EQ(field(0, 51, 2), 3u);
+    ASSERT_EQ(field(0, 224, 32), 0xc2ae0000u); // -87
+    ASSERT_EQ(field(0, 256, 32), 0x42ae0000u);
+    ASSERT_EQ(field(4, 45, 5), uint32_t(ArEuType::Mac));
+    ASSERT_EQ(field(4, 160, 32), 2048u); // Accumulate into the clamped input.
+    ASSERT_EQ(field(4, 224, 32), 0xbf317218u);
+    ASSERT_EQ(field(count - 1, 45, 5), uint32_t(ArEuType::FuseMulCast));
+    ASSERT_EQ(field(count - 1, 64, 3), uint32_t(TiuPrec::Bf16));
+    ASSERT_EQ(field(count - 1, 67, 3), uint32_t(TiuPrec::Fp32));
+    ASSERT_EQ(field(count - 1, 70, 3), uint32_t(TiuPrec::Fp32));
+}
+
+TEST_CASE(recurrent_plans_distinguish_stream_counts_and_eight_replay_slots) {
+    using detail::recurrent_plan_key;
+    const auto single = recurrent_plan_key(1, 0, 0, false, nullptr);
+    const auto batch = recurrent_plan_key(8, 0, 0, false, nullptr);
+    ASSERT_TRUE(single != batch);
+    ASSERT_TRUE(batch != recurrent_plan_key(8, 8, 0, false, nullptr));
+    uint32_t counts[8]{};
+    for (uint32_t i = 0; i < 4; ++i) {
+        counts[i] = 3;
+        auto first = recurrent_plan_key(8, 8, 4, true, counts);
+        counts[i] = 0;
+        counts[i + 4] = 3;
+        ASSERT_TRUE(first != recurrent_plan_key(8, 8, 4, true, counts));
+        counts[i + 4] = 0;
+    }
+    ASSERT_EQ(recurrent_plan_key(8, 0, 3, true, counts), recurrent_plan_key(8, 0, 3, true, nullptr));
+}
+
+TEST_CASE(archive_attention_rows_include_partial_lane_and_empty_groups) {
+    constexpr uint32_t rows = 2112;
+    std::vector<uint32_t> src(rows), indices(rows);
+    for (uint32_t j = 0; j < rows; ++j) src[j] = j * 11 + 3;
+    for (uint32_t count : {0u, 1u, 17u, 63u, 2048u, 2055u, rows}) {
+        detail::stripe_kv_rows(src.data(), count, rows, 65536, indices.data());
+        for (uint32_t j = 0; j < rows; ++j)
+            ASSERT_EQ(indices[(j % kNpuNum) * (rows / kNpuNum) + j / kNpuNum],
+                      j < count ? src[j] : 65536u);
+    }
+    for (uint32_t bad : {rows - 1, rows + 1}) {
+        bool rejected = false;
+        try {
+            detail::stripe_kv_rows(src.data(), rows, bad, 0, indices.data());
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+    }
+}
+
+TEST_CASE(layer_bindings_match_independent_descriptor_rewrites) {
+    for (uint32_t width : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer original(width, 4 - width);
+        for (uint32_t c = 0; c < width; ++c) {
+            auto& st = original.core(c);
+            DmaTensorDesc d;
+            d.src_addr = make_tagged_addr(5 + c, 0x123450u);
+            d.dst_addr = make_tagged_addr(22 + c, 0x9abcu);
+            st.emit_dma_tensor(d, PatchRole::Weight, PatchRole::None, kSlotQProj);
+            st.emit_dma_tensor(d, PatchRole::ScaleZp, PatchRole::None, kSlotQProj);
+            st.emit_dma_tensor(d, PatchRole::KvCacheK, PatchRole::None, kSlotKvKRead);
+            st.emit_dma_tensor(d, PatchRole::None, PatchRole::KvCacheV, kSlotKvVWrite);
+            st.emit_dma_tensor(d, PatchRole::Input, PatchRole::None, kSlotQProj);
+            st.emit_dma_tensor(d, PatchRole::Custom, PatchRole::None, kSlotGdnSpgb + 1);
+            st.emit_dma_tensor(d, PatchRole::Weight, PatchRole::None, kSlotGdnConvW);
+        }
+        original.finalize();
+        LayerWeightOffsets w;
+        w.q_w = 0x100001000ULL;
+        w.q_q = 0x300008000ULL;
+        auto bindings = detail::LayerBindings::attention(w, 0x20000, 0x40000);
+        bindings.set(PatchRole::Weight, 16, 0x50000, kSlotGdnConvW);
+        auto expected = original;
+        expected.patch_addresses(PatchRole::Weight, kTagLayerWeights, w.q_w, kSlotQProj);
+        expected.patch_addresses(PatchRole::ScaleZp, kTagLayerWeights, w.q_q, kSlotQProj);
+        expected.patch_addresses(PatchRole::KvCacheK, kKeepExistingTag, 0x20000, kSlotKvKRead);
+        expected.patch_addresses(PatchRole::KvCacheV, kKeepExistingTag, 0x40000, kSlotKvVWrite);
+        expected.patch_addresses(PatchRole::Weight, 16, 0x50000, kSlotGdnConvW);
+        for (uint32_t c = 0; c < width; ++c) {
+            const auto& src = original.core(c);
+            auto bytes = src.gdma_bytes();
+            ASSERT_EQ(bindings.apply(src, bytes.data()), 5u);
+            ASSERT_TRUE(bytes == expected.core(c).gdma_bytes());
+            ASSERT_EQ(bindings.apply(src, bytes.data()), 5u);
+            ASSERT_TRUE(bytes == expected.core(c).gdma_bytes());
+            ASSERT_TRUE(bytes != src.gdma_bytes());
+        }
+    }
+}
+
+TEST_CASE(recurrent_image_keys_include_state_weights_scales_and_tags) {
+    LayerWeightOffsets w;
+    const auto a = detail::LayerBindings::recurrent(w, 10, 20);
+    ASSERT_TRUE(a == detail::LayerBindings::recurrent(w, 10, 20));
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 11, 20)));
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 10, 21)));
+    w.down_w = 1;
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 10, 20)));
+    w.down_w = 0;
+    w.down_q = 1;
+    ASSERT_TRUE(!(a == detail::LayerBindings::recurrent(w, 10, 20)));
+    auto b = a;
+    b.set(PatchRole::Weight, 17, 0, kSlotGdnConvW);
+    ASSERT_TRUE(!(a == b));
+}
+
+TEST_CASE(rebased_dense_images_preserve_active_offsets_and_ignore_unused_bias) {
+    using Bindings = detail::LayerBindings;
+    MultiCoreCmdBuffer program(2, 2);
+    DmaTensorDesc desc;
+    desc.src_addr = make_tagged_addr(kTagLayerWeights, 0x303u);
+    desc.dst_addr = make_tagged_addr(kTagKvVWrite, 0x204u);
+    program.core(0).emit_dma_tensor(desc, PatchRole::Weight, PatchRole::None, kSlotQProj);
+    program.core(0).emit_dma_tensor(desc, PatchRole::ScaleZp, PatchRole::None, kSlotQProj);
+    program.core(1).emit_dma_tensor(desc, PatchRole::None, PatchRole::KvCacheV, kSlotKvVWrite);
+    desc.src_addr = make_tagged_addr(kTagKvKRead, 0x401u);
+    program.core(1).emit_dma_tensor(desc, PatchRole::KvCacheK, PatchRole::None, kSlotKvKRead);
+    desc.src_addr = make_tagged_addr(kTagGdnSpgb, 0x80u);
+    program.core(1).emit_dma_tensor(desc, PatchRole::Custom, PatchRole::None, kSlotGdnSpgb);
+    program.finalize();
+    const auto used = Bindings::usage(program);
+    auto make = [](uint64_t origin) {
+        LayerWeightOffsets w;
+        w.q_w = origin + 33;
+        w.q_q = origin + 0x100000104ULL;
+        auto b = Bindings::attention(w, origin + 0x704u, origin + 0x829u);
+        b.set(PatchRole::Custom, kTagGdnSpgb, origin + 0x223u, kSlotGdnSpgb);
+        return b;
+    };
+    auto canonical = make(0);
+    canonical.rebase(used);
+    for (const uint64_t origin : {0ULL, 0xffffffc0ULL, 0x200000000ULL}) {
+        auto b = make(origin);
+        const auto bases = b.rebase(used);
+        ASSERT_TRUE(b == canonical);
+        ASSERT_EQ(bases[kTagLayerWeights], origin);
+        ASSERT_EQ(bases[kTagKvKRead], origin + 0x700);
+        ASSERT_EQ(bases[kTagKvVWrite], origin + 0x800);
+        ASSERT_EQ(bases[kTagGdnSpgb], origin + 0x200);
+        ASSERT_EQ(bases[kTagKvKWrite], 0u);
+        auto full = program, relative = program;
+        ASSERT_EQ(make(origin).apply(full), 5u);
+        ASSERT_EQ(b.apply(relative), 5u);
+        for (uint32_t c = 0; c < program.num_cores(); ++c) {
+            for (const auto& s : program.core(c).patch_slots()) {
+                auto read = [&](const MultiCoreCmdBuffer& buf) {
+                    const auto bit = s.is_dst ? DmaTensorDesc::kDstAddrBitOffset : DmaTensorDesc::kSrcAddrBitOffset;
+                    uint64_t data;
+                    std::memcpy(&data, buf.core(c).gdma_data() + s.gdma_byte_offset + bit / 8, sizeof(data));
+                    return data & kAddrMask45;
+                };
+                ASSERT_EQ(read(full), read(relative) + bases[extract_tag(read(relative))]);
+            }
+        }
+        b = make(origin);
+        b.set(PatchRole::ScaleZp, kTagLayerWeights, origin + 0x100000108ULL, kSlotQProj);
+        b.rebase(used);
+        ASSERT_TRUE(!(b == canonical));
+    }
+}
+
+TEST_CASE(test_noncontiguous_kv_write_ranges) {
+    const int64_t cells[] = {0, 1, 2, 509, 510, 8, 511};
+    auto runs = detail::kv_write_runs(7, [&](uint32_t i) { return cells[i]; });
+    ASSERT_EQ(runs.size(), 4u);
+    uint32_t row = 0;
+    for (auto run : runs) {
+        ASSERT_EQ(run.tok_start, row);
+        for (uint32_t i = 0; i < run.tok_len; ++i) {
+            ASSERT_TRUE(row < 7);
+            ASSERT_EQ(run.cell_offset + i, static_cast<uint64_t>(cells[row]));
+            ++row;
+        }
+    }
+    ASSERT_EQ(row, 7u);
+    GqaAttentionConfig a;
+    a.M = 7;
+    a.max_seq = a.kv_bucket = 512;
+    a.kv_write_runs = runs;
+    MultiCoreCmdBuffer cmd;
+    emit_gqa_attention_4core(cmd, a);
+    for (const auto& bad : {KvWriteRun{3, 509, 2}, KvWriteRun{2, 2, 511}, KvWriteRun{0, 1, UINT64_MAX}}) {
+        a.kv_write_runs = {bad};
+        bool rejected = false;
+        try {
+            emit_gqa_attention_4core(cmd, a);
+        } catch (const std::invalid_argument&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+    }
+}
+
+TEST_CASE(test_decode_rows_require_disjoint_writes_and_literal_masks) {
+    int32_t contiguous[] = {0, 1, 2, -1};
+    ASSERT_TRUE(!detail::displaced_slice(contiguous, 4));
+    ASSERT_TRUE(!detail::displaced_slice(contiguous, 3));
+    ASSERT_TRUE(!detail::displaced_slice(contiguous + 3, 1));
+    ASSERT_TRUE(detail::displaced_slice(contiguous + 1, 3));
+    contiguous[2] = 7;
+    ASSERT_TRUE(detail::displaced_slice(contiguous, 4));
+    constexpr uint16_t off = 0xfc00u;
+    int64_t dst[] = {4, 3};
+    uint16_t mask[] = {0, off, 0, off, 0, off, 0, 0, off, 0, off, off};
+    const auto make = [&] { return detail::DecodeRows::make(2, 8, dst, mask, 6); };
+    auto plan = make();
+    ASSERT_EQ(plan.rows, 2u);
+    ASSERT_EQ(plan.longest, 3u);
+    uint32_t ids[64]{};
+    float out[64]{};
+    plan.fill(out, 32, ids);
+    uint32_t expected[] = {0, 2, 4, 0, 1, 3};
+    for (size_t i = 0; i < 64; ++i) {
+        const size_t row = i / 32, col = i % 32;
+        ASSERT_EQ(ids[row * 32 + (col % 16) * 2 + col / 16],
+                  expected[row * 3 + (col < 3 ? col : 0)]);
+        ASSERT_TRUE(out[i] == (col < 3 ? 0.0f : -1e9f));
+    }
+    int32_t rows[] = {0, -1, 2, -1, 4, -1, 0, 1, -1, 3, -1, -1};
+    auto mapped = [&] { return detail::DecodeRows::make(2, 8, dst, mask, 6, rows, 2); };
+    ASSERT_TRUE(mapped().cells == plan.cells);
+    rows[4] = 2;
+    ASSERT_EQ(mapped().rows, 0u);
+    rows[4] = 8;
+    ASSERT_EQ(mapped().rows, 0u);
+    mask[3] = 0;
+    ASSERT_EQ(make().rows, 0u); // one row can see the other's write
+    mask[3] = off;
+    mask[5] = 0x8001u;
+    ASSERT_EQ(make().rows, 0u); // preserve even subnormal bias
+    mask[5] = off;
+    dst[0] = 6;
+    ASSERT_EQ(make().rows, 0u);
+    dst[0] = -1;
+    ASSERT_EQ(make().rows, 0u);
+    dst[0] = 4;
+    ASSERT_EQ(detail::DecodeRows::make(2, 4, dst, mask, 6).rows, 0u);
+    ASSERT_EQ(detail::DecodeRows::make(2, 8, dst, nullptr, 6).rows, 0u);
+}
+
+TEST_CASE(test_unified_kv_dense_permutation_after_slot_reuse) {
+    detail::KvPositions pos;
+    ASSERT_TRUE(!pos.update(16, {0, 1}, {0, 1}));
+    ASSERT_TRUE(pos.update(16, {2, 3}, {0, 1}));
+    ASSERT_TRUE(pos.update(16, {0, 1}, {2, 3}));
+    const int64_t dst[] = {4};
+    const uint16_t mask[] = {0, 0, 0, 0, 0};
+    const int32_t cells[] = {0, 1, 2, 3, 4};
+    ASSERT_TRUE(!detail::displaced_slice(cells, 5));
+    // The latest append is in order but the prefix still needs gathering.
+    ASSERT_TRUE(pos.update(16, {4}, {4}));
+    auto plan = detail::DecodeRows::make(1, 16, dst, mask, 5, cells, 1);
+    plan.chronological(pos.at);
+    ASSERT_TRUE(plan.cells == std::vector<uint32_t>({2, 3, 0, 1, 4}));
+    ASSERT_TRUE(!pos.update(16, {0, 1, 2, 3}, {0, 1, 2, 3}));
+    ASSERT_TRUE(pos.update(16, {1}, {3}));
+    ASSERT_TRUE(!pos.update(8, {2}, {2}));
+    ASSERT_EQ(pos.at[1], -1);
+    pos.clear();
+    ASSERT_TRUE(pos.at.empty());
+    ASSERT_EQ(pos.shifted, 0u);
+}
+
+TEST_CASE(test_unified_kv_holes_keep_logical_order_and_mask) {
+    constexpr uint16_t z = 0xfc00u;
+    const int32_t map[] = {2, 3, 7, 8, 0, 1, 9, -1};
+    const uint16_t mask[] = {0, z, 0, 0, 0, 0, 0, 0,
+                             0, z, 0, z, 0, 0, 0, z};
+    const std::vector<uint32_t> toks{0, 1, 2, 3};
+    auto make = [&] { return detail::PrefillRows::make(2, 4, 16, toks, map, mask, 4); };
+    auto p = make();
+    ASSERT_EQ(p.view.rows, 2u);
+    // The first request appended two tokens in lower cells. The second
+    // contains a repeated temporal coordinate and keeps physical order.
+    std::vector<int32_t> pos{1, 2, 2, 3, -1, -1, -1, 0, 1, 1};
+    p.view.chronological(pos, &p.columns);
+    ASSERT_TRUE(p.view.cells == std::vector<uint32_t>({7, 8, 2, 3, 0, 1, 9}));
+    ASSERT_TRUE(p.columns == std::vector<uint32_t>({2, 3, 0, 1, 0, 1, 2}));
+    float weights[256]{};
+    uint32_t indices[128]{};
+    p.fill(toks, mask, weights, 64, indices);
+    ASSERT_EQ(indices[0], 7u);
+    ASSERT_EQ(indices[12], 3u);
+    for (size_t r = 0; r < 4; ++r) {
+        for (size_t c = 0; c < 64; ++c) {
+            const bool visible = r < 2 ? c < 3 + r : (c < 3 && (c != 1 || r == 3));
+            ASSERT_TRUE(weights[r * 64 + c] == (visible ? 0.f : -1e9f));
+        }
+    }
+    auto original = make();
+    for (int32_t v : {-1, 2, 4, 100}) {
+        auto q = original;
+        pos[3] = v;
+        q.view.chronological(pos, &q.columns);
+        ASSERT_TRUE(q.view.cells == original.view.cells);
+        ASSERT_TRUE(q.columns == original.columns);
+    }
+    pos.resize(2);
+    auto q = original;
+    q.view.chronological(pos);
+    ASSERT_TRUE(q.view.cells == original.view.cells);
+}
+
+TEST_CASE(test_unified_kv_chunk_keeps_stream_columns_and_masks) {
+    constexpr uint16_t z = 0xfc00u;
+    int32_t map[] = {3, 4, 10, -1, 2, 6, 9, 15};
+    uint16_t mask[] = {0, z, z, z, 0, 0, z, z, 0, 0, 0, z,
+                       0, 0, z, z, 0, 0, 0, z, 0, 0, 0, 0};
+    std::vector<uint32_t> toks{0, 1, 3, 4};
+    auto make = [&] { return detail::PrefillRows::make(2, 6, 16, toks, map, mask, 4); };
+    const auto rows = make();
+    ASSERT_EQ(rows.view.rows, 2u);
+    ASSERT_EQ(rows.view.longest, 3u);
+    ASSERT_TRUE(rows.view.cells == std::vector<uint32_t>({3, 4, 2, 6, 9}));
+    float weights[256]{};
+    uint32_t indices[128]{};
+    rows.fill(toks, mask, weights, 64, indices);
+    ASSERT_EQ(indices[0], 3u);
+    ASSERT_EQ(indices[4], 4u);
+    ASSERT_EQ(indices[64], 2u);
+    ASSERT_EQ(indices[72], 9u);
+    for (size_t r = 0; r < 4; ++r) {
+        for (size_t c = 0; c < 64; ++c) {
+            const auto active = c < 4 && !mask[toks[r] * 4 + c];
+            ASSERT_TRUE(weights[r * 64 + c] == (active ? 0.f : -1e9f));
+        }
+    }
+    map[7] = 16;
+    ASSERT_EQ(make().view.rows, 0u);
+    map[7] = 15;
+    mask[0] = 0x3c00u;
+    ASSERT_EQ(make().view.rows, 0u);
+    mask[0] = 0;
+    toks[1] = 3;
+    ASSERT_EQ(make().view.rows, 0u);
+}
+
+TEST_CASE(test_mixed_prefill_shared_slice_requires_isolated_writes) {
+    // Two old slots resume as two fresh two-token prompts enter.
+    const int64_t writes[] = {4, 5, 6, 7, 8, 9};
+    int32_t map[] = {0, 1, 4, 5, 6, 7, 8, 9, -1};
+    std::vector<uint16_t> mask(6 * 9, 0xfc00u);
+    for (uint32_t i = 0; i < 6; ++i) mask[i * 9 + i + 2] = 0;
+    mask[0] = mask[10] = mask[3 * 9 + 4] = mask[5 * 9 + 6] = 0;
+    const auto group = [&] {
+        return detail::independent_prefill(6, 4, writes, map, mask.data(), 9, 64);
+    };
+    const auto parts = group();
+    ASSERT_EQ(parts.size(), 2u);
+    ASSERT_EQ(parts[0].rows, 2u);
+    ASSERT_EQ(parts[0].streams, 2u);
+    ASSERT_EQ(parts[1].rows, 4u);
+    ASSERT_EQ(parts[1].streams, 2u);
+    const auto packed = detail::PrefillRows::make(2, 6, 64, {2, 3, 4, 5}, map, mask.data(), 9, true);
+    ASSERT_EQ(packed.view.rows, 2u);
+    ASSERT_EQ(packed.view.longest, 2u);
+    ASSERT_TRUE(packed.view.cells == std::vector<uint32_t>({6, 7, 8, 9}));
+    mask[2 * 9 + 2] = 0;
+    ASSERT_TRUE(group().empty());  // cross-request dependency
+    mask[2 * 9 + 2] = 0xfc00u;
+    mask[5 * 9 + 6] = 0x3c00u;
+    ASSERT_TRUE(group().empty());  // additive bias
+    mask[5 * 9 + 6] = 0;
+    map[4] = 5;
+    ASSERT_TRUE(group().empty());  // repeated cell
+}
+
+TEST_CASE(test_plain_prefill_slices_survive_flat_chunk_boundaries) {
+    ASSERT_EQ(detail::prefill_streams(0, 0), 1u);
+    ASSERT_EQ(detail::prefill_streams(0, 9), 1u);
+    ASSERT_EQ(detail::prefill_streams(4, 1), 4u);
+    ASSERT_EQ(detail::prefill_streams(1, 8), 1u);
+    ASSERT_EQ(detail::prefill_time_cap(8, false, 16384), 256u);
+    ASSERT_EQ(detail::prefill_time_cap(8, false, 16385), 64u);
+    ASSERT_EQ(detail::prefill_time_cap(8, true, 128), 64u);
+    ASSERT_EQ(detail::prefill_time_cap(5, true, 4096), 102u);
+    for (uint32_t batch : {5u, 6u, 7u, 8u}) {
+        const auto streams = detail::prefill_streams(0, batch);
+        ASSERT_EQ(streams, batch);
+        constexpr uint32_t width = 64;
+        std::vector<int32_t> map;
+        std::vector<uint32_t> tokens;
+        std::vector<uint16_t> mask;
+        for (uint32_t i = 0; i < width * batch; ++i) {
+            map.push_back(i);
+            tokens.push_back(i);
+            for (uint32_t j = 0; j < width; ++j)
+                mask.push_back(j <= i % width ? 0 : 0xfc00u);
+        }
+        const auto make = [&] {
+            return detail::PrefillRows::make(streams, width * batch, width * batch,
+                tokens, map.data(), mask.data(), width);
+        };
+        const auto whole = make();
+        ASSERT_EQ(whole.view.rows, batch);
+        ASSERT_EQ(whole.view.longest, width);
+        tokens.resize(256);
+        ASSERT_EQ(make().view.rows, 0u);
+    }
+}
+
+TEST_CASE(test_compact_prefill_checks_each_stream_including_padding_and_late_bias) {
+    constexpr uint32_t width = 128, n = 9;
+    std::vector<uint32_t> tokens;
+    std::vector<int32_t> map;
+    std::vector<uint16_t> mask;
+    for (uint32_t s = 0; s < 2; ++s) {
+        for (uint32_t j = 0; j < width; ++j)
+            map.push_back(j >= width - 3u || (s && j == 7u) ? -1 : int32_t(2 * j + s));
+        for (uint32_t i = 0; i < n; ++i) {
+            tokens.push_back(s * n + i);
+            for (uint32_t j = 0; j < width; ++j) {
+                const bool visible = j <= 100 + i && (!s || j != 24);
+                mask.push_back(map[s * width + j] == -1 ? 0x7e00u : visible ? 0 : 0xfc00u);
+            }
+        }
+    }
+    const auto plan = [&] {
+        return detail::PrefillRows::make(2, n * 2, width * 2, tokens, map.data(), mask.data(), width);
+    };
+    auto p = plan();
+    ASSERT_EQ(p.view.rows, 2u);
+    ASSERT_EQ(p.view.offsets[1], 109u);
+    ASSERT_EQ(p.view.offsets[2], 216u);
+    std::vector<float> out(2 * n * width);
+    std::vector<uint32_t> idx(2 * width);
+    for (unsigned trial = 0; trial < 2; ++trial) {
+        if (trial) {
+            std::swap(p.columns[23], p.columns[104]);
+            std::swap(p.view.cells[23], p.view.cells[104]);
+        }
+        p.fill(tokens, mask.data(), out.data(), width, idx.data());
+        for (uint32_t t = 0; t < n * 2; ++t) {
+            const auto start = p.view.offsets[t / n];
+            const auto count = p.view.offsets[t / n + 1] - start;
+            for (uint32_t j = 0; j < width; ++j) {
+                const bool show = j < count && !mask[t * width + p.columns[start + j]];
+                ASSERT_TRUE(out[t * width + j] == (show ? 0.f : -1e9f));
+            }
+        }
+    }
+    // A column can be visible in one row but carry a bias in a later row.
+    mask[(n * 2 - 1) * width + 12] = 0x8000u;
+    ASSERT_EQ(plan().view.rows, 0u);
+}
+
+TEST_CASE(test_kv_mask_matches_scalar_for_every_half_value) {
+    constexpr uint32_t n = 65536;
+    std::vector<uint16_t> mask(n);
+    std::vector<int32_t> map(n);
+    std::vector<float> expected(n), actual(n);
+    const int64_t write = 15;
+    for (unsigned mode : {0u, 1u, 2u}) {
+        uint32_t last = uint32_t(write);
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t cell = mode == 2 ? (i * 3203u) % n : i;
+            map[i] = int32_t(cell);
+            mask[i] = uint16_t(i);
+            const float f = f16_to_f32(mask[i]);
+            expected[cell] = std::isfinite(f) ? std::max(f, -1e9f) : -1e9f;
+            if (f > -1e4f) last = std::max(last, cell);
+        }
+        detail::AttentionMask view(&write, mask.data(), mode ? map.data() : nullptr, n, n, 1, 1);
+        ASSERT_EQ(view.last(1, [](size_t) { return 0u; }), last);
+        ASSERT_TRUE(!view.simple_decode(15, 15));
+        view.fill(0, n, actual.data());
+        ASSERT_TRUE(std::memcmp(expected.data(), actual.data(), n * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE(test_kv_mask_respects_padding_scatter_and_subsets) {
+    constexpr uint16_t z = 0xfc00u;
+    const int64_t writes[] = {1, 2, 17, 18};
+    const int32_t map[] = {0, 1, 2, -1, 5, 1, -1, 6};
+    uint16_t mask[] = {0, 0, z, 0, 0, 0, 0, 0,
+                       z, 0, 0, 0x8000u, 0, 0x3c00u, z, z};
+    detail::AttentionMask first(writes, mask, map, 16, 4, 2, 1);
+    ASSERT_TRUE(first.simple_decode(1, 1));
+    ASSERT_TRUE(!first.simple_decode(1, 0));
+    ASSERT_TRUE(!first.simple_decode(3, 3));
+    ASSERT_EQ(first.last(2, [](size_t j) { return 1u - j; }), 2u);
+    float out[8]{};
+    first.fill(1, 8, out);
+    for (int i = 0; i < 8; ++i) ASSERT_EQ(out[i], i < 3 ? 0.f : -1e9f);
+    detail::AttentionMask split(writes, mask, map, 16, 4, 4, 2);
+    ASSERT_EQ(split.last(1, [](size_t) { return 3u; }), 5u);
+    ASSERT_EQ(split.last(1, [](size_t) { return 2u; }), 6u);
+    split.fill(2, 8, out);
+    ASSERT_TRUE(std::signbit(out[6]) && out[6] == 0.f);
+    ASSERT_EQ(out[1], 0.f);
+    ASSERT_EQ(out[5], -1e9f);
+    split.fill(3, 8, out);
+    ASSERT_EQ(out[1], 1.f);
+    ASSERT_EQ(out[5], 0.f);
+    ASSERT_EQ(out[6], -1e9f);
+    detail::AttentionMask implicit(writes, nullptr, nullptr, 16, 0, 4, 1);
+    implicit.fill(3, 8, out);
+    for (int i = 0; i < 8; ++i) ASSERT_EQ(out[i], i < 3 ? 0.f : -1e9f);
+}
+
+TEST_CASE(test_causal_suffix_requires_an_exact_mask) {
+    std::vector<uint16_t> mask(6 * 10, 0xfc00);
+    for (uint32_t r = 0; r < 6; ++r) {
+        for (uint32_t c = 0; c <= 2 + r; ++c) mask[r * 10 + c] = 0;
+    }
+    ASSERT_TRUE(detail::causal_suffix(6, 2, 8, mask.data(), 10));
+    ASSERT_TRUE(detail::causal_suffix(6, 2, 8, nullptr, 0));
+    ASSERT_TRUE(!detail::causal_suffix(6, 0, 8, mask.data(), 10));
+    ASSERT_TRUE(!detail::causal_suffix(6, 2, 8, mask.data(), 7));
+    ASSERT_TRUE(!detail::causal_suffix(6, 0, 4, nullptr, 0));
+    mask[3] = 0;
+    ASSERT_TRUE(!detail::causal_suffix(6, 2, 8, mask.data(), 10));
+    mask[3] = 0xfc00;
+    mask[54] = 0xbc00;
+    ASSERT_TRUE(!detail::causal_suffix(6, 2, 8, mask.data(), 10));
+
+    GqaAttentionConfig a;
+    a.M = 512;
+    a.kv_bucket = a.max_seq = 1024;
+    a.n_heads = a.n_kv_heads = 4;
+    MultiCoreCmdBuffer full, causal;
+    emit_gqa_attention_4core(full, a);
+    a.causal_suffix = true;
+    emit_gqa_attention_4core(causal, a);
+    for (uint32_t c = 0; c < 4; ++c) {
+        ASSERT_TRUE(causal.core(c).gdma_cmd_count() < full.core(c).gdma_cmd_count());
+        ASSERT_TRUE(causal.core(c).bdc_cmd_count() < full.core(c).bdc_cmd_count());
+    }
+}
+
+TEST_CASE(test_only_exact_aligned_causal_masks_are_compact) {
+    const auto full = plan_rope_mask_layout(512, 128, 32768);
+    const auto slim = plan_rope_mask_layout(512, 128, 32768, true);
+    ASSERT_TRUE(!full.diagonal_mask && slim.diagonal_mask);
+    ASSERT_EQ(slim.mask_off, full.mask_off);
+    ASSERT_EQ(slim.total_bytes, slim.mask_off + 256u * 256u * 4u);
+    ASSERT_TRUE(!plan_rope_mask_layout(384, 128, 1024, true).diagonal_mask);
+    ASSERT_TRUE(!plan_rope_mask_layout(512, 128, 1088, true).diagonal_mask);
+    ASSERT_TRUE(!plan_rope_mask_layout(512, 128, 256, true).diagonal_mask);
+    std::vector<float> mask(256 * 256 + 1, 7.f);
+    detail::fill_diagonal_mask(mask.data());
+    ASSERT_EQ(mask.back(), 7.f);
+    for (uint32_t i = 0; i < 256; ++i) {
+        for (uint32_t j = 0; j < 256; ++j) {
+            ASSERT_EQ(mask[256 * i + j], j > i ? -1e9f : 0.f);
+        }
+    }
+    GqaAttentionConfig a;
+    a.M = 512;
+    a.kv_bucket = a.max_seq = 1024;
+    a.n_heads = a.n_kv_heads = 4;
+    a.diagonal_mask = true;
+    MultiCoreCmdBuffer cmd;
+    bool rejected = false;
+    try {
+        emit_gqa_attention_4core(cmd, a);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    ASSERT_TRUE(rejected);
+    a.causal_suffix = true;
+    emit_gqa_attention_4core(cmd, a);
+}
+
+TEST_CASE(test_gqa_partial_kv_tile) {
+    for (uint32_t m : {1u, 8u}) {
+        uint32_t full = 0, extra = 0;
+        for (uint32_t rows : {2048u, 2112u, 2176u, 2240u, 2304u}) {
+            MultiCoreCmdBuffer cmd(1);
+            GqaAttentionConfig a;
+            a.prefill_head_tile = 1; // Count transfers per head.
+            a.M = m;
+            a.kv_bucket = a.max_seq = rows;
+            a.n_heads = 16;
+            a.n_kv_heads = 2;
+            a.head_dim = 256;
+            a.skip_kv_write = true;
+            emit_gqa_attention_4core(cmd, a);
+            const auto n = cmd.core(0).gdma_cmd_count();
+            if (rows == 2048u) full = n;
+            else if (rows == 2112u) {
+                // One more K, V and mask transfer for each attention sweep.
+                extra = n - full;
+                ASSERT_EQ(extra, 3u * (m == 1u ? a.n_kv_heads : a.n_heads));
+            } else {
+                ASSERT_EQ(n, full + extra);
+            }
+        }
+    }
+}
+
+TEST_CASE(short_gqa_uses_one_kv_sweep_per_head_tile) {
+    for (uint32_t cores : {1u, 2u, 4u}) {
+        for (uint32_t tokens : {2u, 3u, 5u, 8u, 16u, 17u, 31u, 32u}) {
+            GqaAttentionConfig a;
+            a.M = tokens;
+            a.n_heads = 16;
+            a.n_kv_heads = 2;
+            a.head_dim = 256;
+            a.skip_kv_write = true;
+            a.attn_output_gate = true;
+            a.emit_end_barrier = false;
+            auto transfers = [&](uint32_t rows, uint32_t heads) {
+                a.prefill_head_tile = heads;
+                a.kv_bucket = a.max_seq = rows;
+                MultiCoreCmdBuffer cmd(cores, 4 - cores);
+                ASSERT_TRUE(emit_gqa_attention_4core(cmd, a) <= kLaneSize);
+                uint32_t total = 0;
+                for (uint32_t i = 0; i < cores; ++i) {
+                    ASSERT_TRUE(cmd.core(i).gdma_cmd_count() > 0u);
+                    total += cmd.core(i).gdma_cmd_count();
+                }
+                return total;
+            };
+            const auto packed = transfers(2112u, 8u);
+            ASSERT_TRUE(packed < transfers(2112u, 1u));
+            if (tokens == 8u) {
+                // Tail consumes two KV commands and two mask broadcasts
+                // (8 lanes each), per reader of a physical KV head.
+                ASSERT_EQ(packed - transfers(2048u, 8u), 4u * std::max(2u, cores));
+            }
+        }
+    }
+}
+
+TEST_CASE(test_read_only_gqa_splits_query_heads) {
+    for (uint32_t heads : {6u, 16u}) {
+        MultiCoreCmdBuffer cmd(4);
+        GqaAttentionConfig a;
+        a.prefill_head_tile = 1; // Isolate the sharding schedule.
+        a.M = 8;
+        a.kv_bucket = a.max_seq = 2112;
+        a.n_heads = heads;
+        a.n_kv_heads = 2;
+        a.head_dim = 256;
+        a.skip_kv_write = true;
+        a.emit_end_barrier = false;
+        a.has_qk_norm = false;
+        emit_gqa_attention_4core(cmd, a);
+        uint32_t total = 0;
+        for (uint32_t c = 0; c < 4; ++c) {
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0u);
+            total += cmd.core(c).gdma_cmd_count();
+        }
+        MultiCoreCmdBuffer serial(1);
+        emit_gqa_attention_4core(serial, a);
+        ASSERT_EQ(total, serial.core(0).gdma_cmd_count());
+    }
+}
+
+TEST_CASE(test_gqa_decode_shares_work_by_stream) {
+    for (uint32_t cores : {2u, 4u}) {
+        for (uint32_t count : {2u, 3u, 4u, 8u}) {
+            GqaAttentionConfig a;
+            a.M = a.n_streams = count;
+            a.kv_bucket = a.max_seq = 576;
+            a.n_heads = 8;
+            a.n_kv_heads = cores / 2;
+            a.has_qk_norm = false;
+            a.emit_end_barrier = false;
+            ASSERT_TRUE(!a.can_shard_streams(cores));
+            a.per_token_kv_write = true;
+            for (uint32_t i = 0; i < count; ++i) a.kv_write_tags[i] = 11 + i;
+            ASSERT_TRUE(a.can_shard_streams(cores));
+            MultiCoreCmdBuffer reference(cores, 4 - cores), split(cores, 4 - cores);
+            emit_gqa_attention_4core(reference, a);
+            a.kv_ready_msg_id = 0x19;
+            emit_gqa_attention_4core(split, a);
+            for (uint32_t k = 0; k < a.n_kv_heads; ++k) {
+                const auto& even = split.core(2 * k);
+                const auto& odd = split.core(2 * k + 1);
+                ASSERT_TRUE(even.gdma_cmd_count() > 2 && odd.gdma_cmd_count() > 2);
+                // Disjoint streams including RoPE. Both cores add one fence.
+                ASSERT_EQ(even.gdma_cmd_count() + odd.gdma_cmd_count(),
+                          reference.core(k).gdma_cmd_count() + 4);
+                ASSERT_EQ(even.bdc_cmd_count() + odd.bdc_cmd_count(),
+                          reference.core(k).bdc_cmd_count() + 4);
+            }
+            a.kv_write_runs = {{0, count, 0}};
+            ASSERT_TRUE(!a.can_shard_streams(cores));
+        }
+    }
+}
+
+TEST_CASE(test_gqa_one_writer_per_sharded_head) {
+    for (uint32_t cores : {2u, 4u}) {
+        for (uint32_t kv : {1u, 2u}) {
+            GqaAttentionConfig a;
+            a.prefill_head_tile = 1; // Same work per reader before folding.
+            a.M = 18;
+            a.n_streams = 2;
+            a.kv_bucket = a.max_seq = 320;
+            a.n_heads = 6;
+            a.n_kv_heads = kv;
+            a.head_dim = 128;
+            a.has_qk_norm = false;
+            a.emit_end_barrier = false;
+            a.kv_ready_msg_id = 0x19;
+            a.kv_write_runs = {{0, 9, 4}, {9, 9, 21}};
+            const bool split = kv < cores;
+            ASSERT_EQ(a.can_shard_queries(cores), split);
+            MultiCoreCmdBuffer parallel(cores, 4 - cores);
+            MultiCoreCmdBuffer serial(1);
+            emit_gqa_attention_4core(parallel, a);
+            emit_gqa_attention_4core(serial, a);
+            uint32_t bdc = 0, gdma = 0;
+            for (uint32_t c = 0; c < cores; ++c) {
+                ASSERT_TRUE(parallel.core(c).gdma_cmd_count() > 2);
+                bdc += parallel.core(c).bdc_cmd_count();
+                gdma += parallel.core(c).gdma_cmd_count();
+            }
+            // The same Q and KV work, plus one send/wait pair per engine.
+            const uint32_t fence = split ? cores * 2u : 0;
+            ASSERT_EQ(gdma, serial.core(0).gdma_cmd_count() + fence);
+            ASSERT_EQ(bdc, serial.core(0).bdc_cmd_count() + fence);
+            a.kv_write_only = true;
+            ASSERT_TRUE(!a.can_shard_queries(cores));
+            a.kv_write_only = false;
+            a.M = a.n_streams;
+            ASSERT_TRUE(!a.can_shard_queries(cores));
+        }
+    }
+}
 
 TEST_CASE(test_rmsnorm_swiglu_resadd_4core) {
     for (uint32_t M : {1u, 17u, 64u}) {
@@ -81,6 +821,34 @@ TEST_CASE(test_gqa_flash_attention_decode_and_prefill) {
             ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
             ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
             ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+        }
+    }
+}
+
+TEST_CASE(prefill_flash_shares_scratch_without_retiling_kv) {
+    for (uint32_t cores : {1u, 2u, 4u}) {
+        for (uint32_t width : {128u, 256u}) {
+            for (bool causal : {false, true}) {
+                GqaAttentionConfig cfg;
+                cfg.M = 513;       // final Q row must run independently
+                cfg.head_dim = width;
+                cfg.n_heads = 4;
+                cfg.n_kv_heads = 2;
+                cfg.max_seq = 2048;
+                cfg.kv_bucket = 1088; // four full blocks and a 64-column tail
+                cfg.attn_output_gate = width == 256;
+                cfg.rotary_dim = cfg.attn_output_gate ? 64 : width;
+                cfg.causal_suffix = causal;
+                cfg.kv_ready_msg_id = 0x1b;
+                MultiCoreCmdBuffer compact(cores), original(cores);
+                ASSERT_TRUE(emit_gqa_attention_4core(compact, cfg) <= kLaneSize);
+                cfg.prefill_query_tile = 64;
+                ASSERT_TRUE(emit_gqa_attention_4core(original, cfg) <= kLaneSize);
+                for (uint32_t c = 0; c < cores; ++c) {
+                    ASSERT_TRUE(compact.core(c).gdma_cmd_count() < original.core(c).gdma_cmd_count());
+                    ASSERT_TRUE(compact.core(c).bdc_cmd_count() < original.core(c).bdc_cmd_count());
+                }
+            }
         }
     }
 }
@@ -244,6 +1012,37 @@ TEST_CASE(test_parallel_repack_bit_exact_and_accuracy_helper) {
     ASSERT_NEAR(acc.max_abs_err, 0.0f, 1e-7f);
     ASSERT_EQ(acc.nan_count, 0u);
     ASSERT_EQ(acc.inf_count, 0u);
+}
+
+TEST_CASE(gdn_history_aliases_projection_without_overwriting_the_next_sequence) {
+    for (auto nc : {1u, 2u, 4u}) {
+        for (auto d : {64u, 96u, 128u}) {
+            constexpr unsigned m = 2 * 129, k = 8, v = 16;
+            const unsigned channels = (2 * k + v) * d;
+            const auto layout = plan_neuron_layout(m, 1024, 1536, 8, 4, 128, false, k, v, d);
+            ASSERT_EQ(layout.gdn_conv_buf + 3ull * channels * 2, layout.gdn_qkv);
+            ASSERT_EQ(layout.gdn_qkv % 4096, 0u);
+            ASSERT_TRUE(layout.gdn_qkv + uint64_t(m) * channels * 2 <= layout.gdn_z);
+            GdnCoreConfig cfg;
+            cfg.M = m;
+            cfg.n_seqs = 2;
+            cfg.num_k_heads = k;
+            cfg.num_v_heads = v;
+            cfg.head_dim = d;
+            cfg.offset_qkv = layout.gdn_qkv;
+            cfg.offset_conv_buf = layout.gdn_conv_buf;
+            cfg.conv_state_slot_stride = 4ull * channels * 4;
+            cfg.rec_state_slot_stride = uint64_t(v) * d * d * 4;
+            MultiCoreCmdBuffer aliased(nc, 4 - nc), separate(nc, 4 - nc);
+            ASSERT_TRUE(emit_gdn_core_4core(aliased, cfg) <= kLaneSize);
+            cfg.offset_conv_buf = layout.total_bytes;
+            ASSERT_TRUE(emit_gdn_core_4core(separate, cfg) <= kLaneSize);
+            for (unsigned c = 0; c < nc; ++c) {
+                ASSERT_TRUE(aliased.core(c).gdma_cmd_count() < separate.core(c).gdma_cmd_count());
+                ASSERT_EQ(aliased.core(c).bdc_cmd_count(), separate.core(c).bdc_cmd_count());
+            }
+        }
+    }
 }
 
 TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
@@ -430,6 +1229,55 @@ TEST_CASE(test_qwen35_gdn_and_gated_fa_32layer_patch_and_single_launch) {
     ASSERT_TRUE(payload.size() <= kMaxMultiFullnetPayloadBytes);
 }
 
+TEST_CASE(test_recurrent_moves_snapshot_cycles_before_updating_zero_and_tail) {
+    const int32_t src[] = {0, 1, 5, 2, 3, 4};
+    const detail::RecurrentMove ring(8, -1, 0, src, 6);
+    ASSERT_EQ(ring.sources.size(), 4u);
+    ASSERT_EQ(ring.sources.front(), 5u);
+    ASSERT_EQ(ring.writes.front().row, 2u);
+    ASSERT_EQ(ring.writes.back().row, 5u);
+    const int32_t dup[] = {1, 3, 1, 3};
+    const detail::RecurrentMove copy(8, 3, 4, dup, 4);
+    ASSERT_EQ(copy.sources.size(), 1u);
+    ASSERT_EQ(copy.writes.size(), 5u);
+    ASSERT_EQ(copy.writes[0].scratch, 0);
+    ASSERT_EQ(copy.writes[1].scratch, -1);
+    ASSERT_EQ(copy.writes[2].scratch, 0);
+    ASSERT_EQ(copy.writes[4].row, 3u);
+    const detail::RecurrentMove idle(8, -1, 0, src, 2);
+    ASSERT_TRUE(idle.writes.empty());
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer cmd(nc);
+        ring.emit(cmd, 4, 0, 16u << 20, 2u << 20, 1u << 20);
+        for (uint32_t c = 0; c < nc; ++c) ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 8u);
+    }
+    bool invalid = false;
+    try { detail::RecurrentMove bad(4, -1, 0, src + 2, 1); }
+    catch (const std::invalid_argument&) { invalid = true; }
+    ASSERT_TRUE(invalid);
+}
+
+TEST_CASE(test_short_gdn_matches_decode_state_round_trips_only_within_bound) {
+    auto ops = [](uint32_t m, bool serial, bool bf16) {
+        MultiCoreCmdBuffer cmd;
+        GdnCoreConfig cfg;
+        cfg.M = m;
+        cfg.num_k_heads = cfg.num_v_heads = 4;
+        cfg.head_dim = 128;
+        cfg.conv_kernel = 4;
+        cfg.serial_short = serial;
+        cfg.rec_state_bf16 = bf16;
+        ASSERT_TRUE(emit_gdn_core_4core(cmd, cfg) <= kLaneSize);
+        return cmd.core(0).bdc_cmd_count();
+    };
+    for (bool bf16 : {false, true}) {
+        ASSERT_EQ(ops(1, false, bf16), ops(1, true, bf16));
+        ASSERT_EQ(ops(33, false, bf16), ops(33, true, bf16));
+        ASSERT_EQ(ops(4, true, bf16), ops(4, false, bf16) + (bf16 ? 6u : 0u));
+        ASSERT_TRUE(ops(13, true, bf16) != ops(13, false, bf16));
+    }
+}
+
 TEST_CASE(test_gdn_bf16_state_and_multistream_fa_decode) {
     // 1. GDN Core multi-seq decode with both rec_state_bf16=true and rec_state_bf16=false
     for (bool bf16_state : {false, true}) {
@@ -558,6 +1406,67 @@ TEST_CASE(test_ncore_ops_and_layers_1_2_4_cores) {
 
                 MultiCoreCmdBuffer cmd = jit_transformer_layer_4core(cfg, nc);
                 ASSERT_EQ(cmd.num_cores(), nc);
+                if (M == 512u) {
+                    using detail::LayerPart;
+                    const auto ffn = detail::jit_layer_part_4core(cfg, LayerPart::Ffn, nc, 0);
+                    auto other = cfg;
+                    other.is_gdn = other.quant.is_gdn = !cfg.is_gdn;
+                    other.quant.q_bits = other.quant.qkv_bits = 6;
+                    other.quant.o_bits = other.quant.ssm_out_bits = 5;
+                    const auto alternate = detail::jit_layer_part_4core(other, LayerPart::Ffn, nc, 0);
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(ffn.core(c).gdma_bytes() == alternate.core(c).gdma_bytes());
+                        ASSERT_TRUE(ffn.core(c).bdc_bytes() == alternate.core(c).bdc_bytes());
+                    }
+                    if (is_gdn) {
+                        const auto gdn = detail::jit_layer_part_4core(cfg, LayerPart::Recurrent, nc, 0);
+                        ASSERT_EQ(cmd.patch_table().size(), gdn.patch_table().size() + ffn.patch_table().size());
+                    } else {
+                        const auto out = detail::jit_layer_part_4core(cfg, LayerPart::Output, nc, 0);
+                        const auto norm = detail::jit_layer_part_4core(cfg, LayerPart::OutputNorm, nc, 0);
+                        ASSERT_EQ(out.patch_table().size(), norm.patch_table().size() + ffn.patch_table().size());
+                    }
+                }
+                if (!is_gdn && M == 512u) {
+                    using detail::LayerPart;
+                    const auto qkv = detail::jit_layer_part_4core(cfg, LayerPart::Qkv, nc, 0);
+                    const auto fa = detail::jit_layer_part_4core(cfg, LayerPart::Attention, nc, 0);
+                    const auto out = detail::jit_layer_part_4core(cfg, LayerPart::Output, nc, 0);
+                    // Neither projection may depend on max_seq, mask shape or KV span.
+                    auto wide = cfg;
+                    wide.kv_bucket = 2048;
+                    wide.max_seq *= 2;
+                    wide.fa_causal_suffix = true;
+                    wide.rope_mask = plan_rope_mask_layout(M, R, wide.kv_bucket, true);
+                    const auto q2 = detail::jit_layer_part_4core(wide, LayerPart::Qkv, nc, 0);
+                    const auto o2 = detail::jit_layer_part_4core(wide, LayerPart::Output, nc, 0);
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(qkv.core(c).gdma_bytes() == q2.core(c).gdma_bytes());
+                        ASSERT_TRUE(qkv.core(c).bdc_bytes() == q2.core(c).bdc_bytes());
+                        ASSERT_TRUE(out.core(c).gdma_bytes() == o2.core(c).gdma_bytes());
+                        ASSERT_TRUE(out.core(c).bdc_bytes() == o2.core(c).bdc_bytes());
+                        ASSERT_EQ(cmd.core(c).patch_slots().size(), qkv.core(c).patch_slots().size() +
+                                  fa.core(c).patch_slots().size() + out.core(c).patch_slots().size());
+                    }
+                }
+                if (M == 64u) {
+                    auto native = cfg;
+                    native.use_multi_proj = true;
+                    native.use_fused_swiglu = false;
+                    auto& q = native.quant;
+                    q.q_bits = q.k_bits = q.v_bits = q.o_bits = 16;
+                    q.qkv_bits = q.z_bits = q.ssm_out_bits = q.alpha_bits = q.beta_bits = 16;
+                    q.gate_bits = q.up_bits = q.down_bits = 16;
+                    const auto bf = jit_transformer_layer_4core(native, nc);
+                    bool gate = false, input = false;
+                    for (const auto& slot : bf.patch_table()) {
+                        ASSERT_TRUE(slot.role != PatchRole::ScaleZp);
+                        if (slot.role != PatchRole::Weight) continue;
+                        gate |= slot.slot_id == kSlotGateProj;
+                        input |= slot.slot_id == (is_gdn ? kSlotGdnAlphaProj : kSlotQProj);
+                    }
+                    ASSERT_TRUE(input && gate);
+                }
                 for (uint32_t c = 0; c < nc; ++c) {
                     ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
                     ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);

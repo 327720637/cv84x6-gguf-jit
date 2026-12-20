@@ -3,6 +3,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "../src/sampling_prefix.hpp"
 #include "test_framework.hpp"
 
 #include "ggml-backend.h"
@@ -31,12 +32,18 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         int n_kv_heads;
         int head_dim;
         int rotary_dim;
+        bool native_bf16 = false;
+        bool native_half = false;
+        bool empty_crop = false;
     };
     const Case cases[] = {
         {"Llama-3.2-3B", GGML_ROPE_TYPE_NORMAL, true,  false, false, false, 24, 8, 128, 128},
         {"Qwen2.5-3B",   GGML_ROPE_TYPE_NEOX,   false, true,  false, false, 16, 2, 128, 128},
         {"Qwen3-0.6B",   GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128},
         {"Qwen3.5-FA",   GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64},
+        {"No-output",    GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64, false, false, true},
+        {"BF16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, true},
+        {"FP16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, false, true},
     };
 
     for (const auto& tc : cases) {
@@ -75,7 +82,9 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             ggml_tensor* an_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
             ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f), an_w);
 
-            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, q_proj_dim);
+            const auto weight = tc.native_half ? GGML_TYPE_F16 :
+                                (tc.native_bf16 ? GGML_TYPE_BF16 : GGML_TYPE_Q4_K);
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, weight, hidden, q_proj_dim);
             ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, kv_dim);
             ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, kv_dim);
             ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, q_dim, hidden);
@@ -149,7 +158,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             }
             cur = ggml_mul_mat(ctx, wo, cur);
 
-            if (il == n_layers - 1) {
+            if (il == n_layers - 1 && !tc.empty_crop) {
                 cur = ggml_get_rows(ctx, cur, out_ids);
                 inpSA = ggml_get_rows(ctx, inpSA, out_ids);
             }
@@ -157,7 +166,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             ggml_tensor* fn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
             cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), fn_w);
 
-            ggml_tensor* w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, hidden, ffn);
+            ggml_tensor* w_up = ggml_new_tensor_2d(ctx, weight, hidden, ffn);
             ggml_tensor* w_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_Q5_K, hidden, ffn);
             ggml_tensor* w_down = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, ffn, hidden);
             ggml_tensor* up = ggml_mul_mat(ctx, w_up, cur);
@@ -169,10 +178,55 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
 
         ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
                                          ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
+        ggml_build_forward_expand(gf, out_norm);
+        if (tc.empty_crop) {
+            auto* empty = ggml_graph_dup(ctx, gf, false);
+            auto* ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 0);
+            auto* rows = ggml_get_rows(ctx, out_norm, ids);
+            auto* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab);
+            auto* scores = ggml_mul_mat(ctx, w, rows);
+            ggml_build_forward_expand(empty, ggml_argmax(ctx, ggml_pad(ctx, scores, 0, 1, 0, 0)));
+            MatchedLlmGraph zero;
+            ASSERT_TRUE(match_transformer_llm_graph(empty, zero));
+            ASSERT_TRUE(zero.has_lm_head);
+            ASSERT_EQ(zero.n_outputs, 0u);
+            ASSERT_EQ(zero.inp_out_ids, ids);
+            ASSERT_EQ(zero.M, static_cast<uint32_t>(M));
+            ASSERT_EQ(ggml_graph_node(empty, zero.last_node_idx), scores);
+            ggml_free(ctx);
+            continue;
+        }
+        {
+            MatchedLlmGraph emb;
+            ASSERT_TRUE(match_transformer_llm_graph(gf, emb));
+            ASSERT_EQ(emb.layers.size(), static_cast<size_t>(n_layers));
+            ASSERT_EQ(emb.h_nextn_tensor, out_norm);
+            ASSERT_TRUE(emb.has_output_norm && !emb.has_lm_head);
+            const int end = ggml_graph_n_nodes(gf) - 1;
+            auto* pool = ggml_graph_dup(ctx, gf, false);
+            auto* rows = ggml_get_rows(ctx, out_norm, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1));
+            ggml_build_forward_expand(pool, rows);
+            MatchedLlmGraph pooled;
+            ASSERT_TRUE(match_transformer_llm_graph(pool, pooled));
+            ASSERT_EQ(pooled.last_node_idx, end);
+            ASSERT_EQ(pooled.h_nextn_tensor, out_norm);
+            auto* cls = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, hidden, 2);
+            ggml_build_forward_expand(pool, ggml_soft_max(ctx, ggml_mul_mat(ctx, cls, rows)));
+            MatchedLlmGraph rank;
+            ASSERT_TRUE(match_transformer_llm_graph(pool, rank));
+            ASSERT_EQ(rank.last_node_idx, end);
+            ASSERT_TRUE(rank.has_output_norm && !rank.has_lm_head);
+        }
         ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, hidden, vocab), out_norm);
         ggml_build_forward_expand(gf, logits);
 
         MatchedLlmGraph matched;
+        if (tc.native_half) {
+            // Only pooling models use two-term binary16 projections.
+            ASSERT_TRUE(!match_transformer_llm_graph(gf, matched));
+            ggml_free(ctx);
+            continue;
+        }
         ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
         ASSERT_EQ(matched.layers.size(), static_cast<size_t>(n_layers));
         ASSERT_EQ(matched.hidden_size, static_cast<uint32_t>(hidden));
@@ -443,6 +497,9 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     std::vector<uint8_t> ctx_mem(4 * 1024 * 1024, 0);
     ggml_init_params p{ctx_mem.size(), ctx_mem.data(), true};
     ggml_context* ctx = ggml_init(p);
+    // IQ4_NL with a non-256 K is packed as W8, plus 4 bytes per group.
+    auto* narrow = ggml_new_tensor_2d(ctx, GGML_TYPE_IQ4_NL, 128, 1024);
+    ASSERT_TRUE(ggml_backend_buft_get_alloc_size(buft, narrow) >= 1024u * (128u + 16u));
     ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, 256, 64);
     ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 256, 2);
     ggml_tensor* y = ggml_mul_mat(ctx, w, x);
@@ -544,7 +601,13 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
                 }
             }
         }
-        ggml_backend_tensor_set(exps, raw_q8.data(), 0, raw_q8.size());
+        // Deliver the tail first, twice, then overlap it from the head. The
+        // verified expert values below require the whole upload to be present.
+        const size_t half = raw_q8.size() / 2;
+        for (int repeat = 0; repeat < 2; ++repeat) {
+            ggml_backend_tensor_set(exps, raw_q8.data() + half, half, half);
+        }
+        ggml_backend_tensor_set(exps, raw_q8.data(), 0, half + blk_sz);
 
         size_t csz = ggml_backend_buft_get_alloc_size(buft, x2) +
                      ggml_backend_buft_get_alloc_size(buft, ids) +
@@ -1545,6 +1608,21 @@ TEST_CASE(match_multirow_backend_sampling_and_unhandled_tail) {
         ASSERT_TRUE(m_sm.has_unhandled_tail);
         ASSERT_TRUE(m_sm.sampled_rows.empty());
         ASSERT_EQ(m_sm.logits_tensor, logits);
+        ASSERT_EQ(m_sm.h_nextn_write_idx, -1);
+
+        // A mixed sampler tail must preserve the exact hidden-state write
+        // (and leave the remaining sampling nodes for normal execution).
+        auto* dev = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, normed->ne[0], B + 1);
+        auto* idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, B);
+        auto* scatter = ggml_set_rows(ctx, dev, ggml_reshape_2d(ctx, normed, normed->ne[0], B), idxs);
+        ggml_build_forward_expand(gf, scatter);
+        MatchedLlmGraph mixed;
+        ASSERT_TRUE(match_transformer_llm_graph(gf, mixed));
+        ASSERT_TRUE(mixed.has_unhandled_tail);
+        ASSERT_TRUE(mixed.h_nextn_write_idx > mixed.last_node_idx);
+        ASSERT_EQ(ggml_graph_node(gf, mixed.h_nextn_write_idx), scatter);
+        ASSERT_EQ(mixed.h_nextn_dev, dev);
+        ASSERT_EQ(mixed.h_nextn_dev_idxs, idxs);
 
         ggml_free(ctx);
     }
@@ -2365,6 +2443,90 @@ TEST_CASE(match_qwen4_hc_qsa_ple_gdn_topology) {
     ggml_free(ctx);
 }
 
+TEST_CASE(sampling_prefix_matches_full_sort) {
+    std::vector<float> x(983), bias(37), delta(x.size()), values, scores;
+    std::vector<int32_t> ids(37), expected(x.size()), order;
+    for (int round = 0; round < 32; ++round) {
+        for (size_t i = 0; i < x.size(); ++i) x[i] = static_cast<float>((i * 31 + round) % 41);
+        std::fill(delta.begin(), delta.end(), 0.0f);
+        for (size_t i = 0; i < ids.size(); ++i) {
+            ids[i] = static_cast<int32_t>(((i % 24) * 53 + round * 97) % x.size());
+            bias[i] = i % 6 == 0 ? -INFINITY : static_cast<float>(i) - 9;
+            delta[ids[i]] = bias[i];
+        }
+        for (bool pad : {false, true}) {
+            auto score = [&](int a) { return (pad ? 0.0f : x[a]) + delta[a]; };
+            std::iota(expected.begin(), expected.end(), 0);
+            std::stable_sort(expected.begin(), expected.end(), [&](int a, int b) { return score(a) > score(b); });
+            for (int k : {1, 2, 16, 40, 128}) {
+                std::vector<int32_t> best(x.size());
+                std::iota(best.begin(), best.end(), 0);
+                auto read = [&](int a) { return pad ? 0.0f : x[a]; };
+                std::stable_sort(best.begin(), best.end(), [&](int a, int b) { return read(a) > read(b); });
+                best.resize(k + ids.size());
+                std::vector<int32_t> merged;
+                std::vector<float> changed;
+                ASSERT_TRUE(detail::SamplingPrefix::merge(x.size(), k, best, bias.data(), ids.data(),
+                                                          ids.size(), read, merged, changed));
+                ASSERT_TRUE(detail::SamplingPrefix::select(pad ? nullptr : x.data(), x.size(), k,
+                            bias.data(), ids.data(), ids.size(), order, values, scores));
+                ASSERT_TRUE(merged == order && values == changed);
+                for (int j = 0; j < k; ++j) {
+                    ASSERT_EQ(order[j], expected[j]);
+                    ASSERT_EQ(values[j], score(expected[j]));
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(sampling_prefix_bias_and_padding) {
+    using Plan = detail::SamplingPrefix;
+    const float logits[] = {4, 3, 2, 1};
+    const float bias[] = {-10, 8, 1, 2};
+    const int32_t ids[] = {0, 2, 2, 3};
+    std::vector<int32_t> order;
+    std::vector<float> values, scores;
+    ASSERT_TRUE(Plan::select(logits, 4, 3, bias, ids, 4, order, values, scores));
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_EQ(order[i], i + 1);
+        ASSERT_EQ(values[i], 3.0f);
+    }
+    ASSERT_TRUE(Plan::select(nullptr, 4, 1, bias, ids, 4, order, values, scores));
+    ASSERT_EQ(order[0], 3);
+    ASSERT_EQ(values[0], 2.0f);
+    int32_t outside = 4;
+    ASSERT_TRUE(!Plan::select(logits, 4, 1, bias, &outside, 1, order, values, scores));
+
+    std::vector<uint8_t> arena(2 << 20);
+    auto* ctx = ggml_init({arena.size(), arena.data(), true});
+    ASSERT_TRUE(ctx != nullptr);
+    auto* graph = ggml_new_graph(ctx);
+    auto* src = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 128, 2);
+    auto* pad = ggml_pad(ctx, src, 0, 1, 0, 0);
+    ggml_tensor* extra = nullptr;
+    for (int r : {1, 0, 2}) {
+        auto* view = ggml_view_1d(ctx, pad, 128, r * pad->nb[1]);
+        auto* buf = ggml_reshape_2d(ctx, ggml_fill(ctx, view, 0.0f), 1, 128);
+        auto* delta = ggml_set_rows(ctx, buf, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 3),
+                                    ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3));
+        auto* add = ggml_add(ctx, view, ggml_reshape_1d(ctx, delta, 128));
+        auto* row = ggml_reshape_1d(ctx, add, 128);
+        auto* top = ggml_top_k(ctx, row, 4);
+        ggml_build_forward_expand(graph, ggml_reshape_1d(ctx, top, 4));
+        ggml_build_forward_expand(graph, ggml_get_rows(ctx, ggml_reshape_2d(ctx, row, 1, 128), top));
+        extra = add;
+    }
+    auto plan = Plan::match(graph, 0, src);
+    ASSERT_EQ(plan.rows.size(), 3u);
+    ASSERT_EQ(plan.rows[0].index, 1u);
+    ASSERT_EQ(plan.rows[1].index, 0u);
+    ASSERT_EQ(plan.rows[2].index, 2u);
+    ggml_build_forward_expand(graph, ggml_soft_max(ctx, extra));
+    ASSERT_TRUE(Plan::match(graph, 0, src).rows.empty());
+    ggml_free(ctx);
+}
+
 TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
     // 1. Embedding (LAST pooling) + Reranker (RANK pooling with small cls_out + SOFT_MAX) + mixed BF16 attention weights!
     const int H = 1024, ffn = 3072, n_heads = 16, n_kv_heads = 8, D = 128, M = 4, max_seq = 64;
@@ -2435,6 +2597,7 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
         MatchedLlmGraph m;
         ASSERT_TRUE(match_transformer_llm_graph(gf, m));
         ASSERT_TRUE(m.has_output_norm);
+        ASSERT_TRUE(m.embedding_output);
         ASSERT_TRUE(!m.has_lm_head);
         ASSERT_EQ(m.output_norm_tensor, out_norm);
         ASSERT_EQ(m.layers.size(), static_cast<size_t>(1));
@@ -2454,6 +2617,7 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
         MatchedLlmGraph m;
         ASSERT_TRUE(match_transformer_llm_graph(gf, m));
         ASSERT_TRUE(m.has_output_norm);
+        ASSERT_TRUE(m.embedding_output);
         ASSERT_TRUE(!m.has_lm_head);
         ASSERT_EQ(m.output_norm_tensor, out_norm);
         ASSERT_EQ(m.layers.size(), static_cast<size_t>(1));
@@ -2555,6 +2719,14 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
         ASSERT_TRUE(mv.has_merger);
         ASSERT_EQ(mv.mm0_w->type, GGML_TYPE_F16);
         ASSERT_EQ(mv.projection_dim, static_cast<uint32_t>(PROJ));
+        const auto key = mv.structural_hash;
+        for (auto* t : {o_w, fc2_w, mm1_w}) {
+            t->type = GGML_TYPE_BF16;
+            MatchedVitGraph changed;
+            ASSERT_TRUE(match_vision_vit_graph(gf, changed));
+            ASSERT_TRUE(key != changed.structural_hash);
+            t->type = GGML_TYPE_F16;
+        }
         ggml_free(ctx);
     }
 }

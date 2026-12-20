@@ -723,7 +723,7 @@ void CoreCmdStream::append_template(const CoreCmdTemplate& tpl,
             }
         }
         for (const auto& r : tpl.relocs) {
-            const size_t addr_off = static_cast<size_t>(r.gdma_byte_off) + (r.is_dst ? 72u : 64u);
+            const size_t addr_off = static_cast<size_t>(r.gdma_byte_off) + 64u + 8u * r.address_word;
             uint64_t w = 0;
             std::memcpy(&w, gp + addr_off, sizeof(w));
             const uint64_t addr = make_tagged_addr(tags[r.base_kind], bases[r.base_kind] + r.rel_off);

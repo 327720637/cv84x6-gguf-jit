@@ -1,4 +1,5 @@
 #include "cv84x6/gguf.hpp"
+#include "bf16_neon.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -7,6 +8,7 @@
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <future>
 #include <thread>
 #include <unistd.h>
 
@@ -1086,9 +1088,14 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                 const float d = f16_to_f32(read_u16_le(blk)) * scale;
                 const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
                 uint16_t* out = dst + b * 32;
+#if defined(__aarch64__)
+                detail::scaled_s8_to_bf16(out, vld1q_s8(qs), d);
+                detail::scaled_s8_to_bf16(out + 16, vld1q_s8(qs + 16), d);
+#else
                 for (size_t i = 0; i < 32; ++i) {
                     out[i] = f32_to_bf16(d * static_cast<float>(qs[i]));
                 }
+#endif
             }
             return;
         }
@@ -1099,12 +1106,20 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                 const float d = f16_to_f32(read_u16_le(blk)) * scale;
                 const uint8_t* qs = blk + 2;
                 uint16_t* out = dst + b * 32;
+#if defined(__aarch64__)
+                const auto packed = vld1q_u8(qs);
+                const auto lo = vandq_u8(packed, vdupq_n_u8(15));
+                const auto hi = vshrq_n_u8(packed, 4);
+                detail::scaled_s8_to_bf16(out, vsubq_s8(vreinterpretq_s8_u8(lo), vdupq_n_s8(8)), d);
+                detail::scaled_s8_to_bf16(out + 16, vsubq_s8(vreinterpretq_s8_u8(hi), vdupq_n_s8(8)), d);
+#else
                 for (size_t i = 0; i < 16; ++i) {
                     int lo = static_cast<int>(qs[i] & 0x0Fu) - 8;
                     int hi = static_cast<int>((qs[i] >> 4) & 0x0Fu) - 8;
                     out[i] = f32_to_bf16(d * static_cast<float>(lo));
                     out[16 + i] = f32_to_bf16(d * static_cast<float>(hi));
                 }
+#endif
             }
             return;
         }
@@ -1235,10 +1250,19 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                 const float d = f16_to_f32(read_u16_le(blk)) * scale;
                 const uint8_t* qs = blk + 2;
                 uint16_t* o = dst + b * 32;
+#if defined(__aarch64__)
+                const auto packed = vld1q_u8(qs);
+                const auto lut = vld1q_s8(kIq4Nl);
+                const auto lo = vqtbl1q_s8(lut, vandq_u8(packed, vdupq_n_u8(15)));
+                const auto hi = vqtbl1q_s8(lut, vshrq_n_u8(packed, 4));
+                detail::scaled_s8_to_bf16(o, lo, d);
+                detail::scaled_s8_to_bf16(o + 16, hi, d);
+#else
                 for (int j = 0; j < 16; ++j) {
                     o[j]      = f32_to_bf16(d * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu]));
                     o[j + 16] = f32_to_bf16(d * static_cast<float>(kIq4Nl[qs[j] >> 4]));
                 }
+#endif
             }
             return;
         }
@@ -1603,6 +1627,25 @@ Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_
         }
     }
     return out;
+}
+
+bool has_exact_g128_scales(GgmlType type, const uint8_t* raw, size_t bytes, uint32_t K) {
+    if (!raw || !K || K % 128u || !bytes ||
+        (type != GgmlType::Q4_0 && type != GgmlType::Q8_0)) return false;
+    const size_t stride = type == GgmlType::Q4_0 ? 18u : 34u;
+    if (bytes % ((K / 32u) * stride)) return false;
+    for (size_t off = 0; off < bytes; off += 4 * stride) {
+        const uint8_t* p = raw + off;
+        const auto d = read_u16_le(p);
+        if (read_u16_le(p + stride) != d || read_u16_le(p + 2 * stride) != d ||
+            read_u16_le(p + 3 * stride) != d) return false;
+    }
+    return true;
+}
+
+void compact_g128_scales(uint16_t* scales, size_t groups) {
+    if (!scales || groups % 4u) throw std::invalid_argument("invalid g128 scale plane");
+    for (size_t i = 0; i < groups / 4; ++i) scales[i] = scales[4 * i];
 }
 
 Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K,
@@ -2195,13 +2238,13 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
     }
 
     const uint32_t chunk = div_up(N, static_cast<uint32_t>(num_threads));
-    std::vector<std::thread> threads;
+    std::vector<std::future<void>> threads;
     threads.reserve(static_cast<size_t>(num_threads));
     for (int t = 0; t < num_threads; ++t) {
         uint32_t r0 = static_cast<uint32_t>(t) * chunk;
         uint32_t r1 = std::min(N, r0 + chunk);
         if (r0 >= r1) continue;
-        threads.emplace_back([&, r0, r1]() {
+        threads.emplace_back(std::async(std::launch::async, [&, r0, r1]() {
             GgufTensorInfo slice = info;
             slice.shape = {r1 - r0, K};
             slice.data = info.data + static_cast<size_t>(r0) * raw_row_bytes;
@@ -2220,9 +2263,9 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
                 std::memcpy(out.scale_zp.data() + static_cast<size_t>(r0) * ng,
                             part.scale_zp.data(), part.scale_zp.size() * sizeof(uint32_t));
             }
-        });
+        }));
     }
-    for (auto& th : threads) th.join();
+    for (auto& job : threads) job.get();
     return out;
 }
 

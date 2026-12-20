@@ -49,6 +49,7 @@ if(CV84X6_ENABLE_BMLIB)
         src/vision_encoder.cpp
         src/engine.cpp
     )
+    target_compile_definitions(cv84x6_runtime PRIVATE CV84X6_ENABLE_BMLIB)
     target_include_directories(cv84x6_runtime PUBLIC
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CV84X6_SOPHON_DIR}/include

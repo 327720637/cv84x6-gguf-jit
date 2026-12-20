@@ -282,6 +282,38 @@ struct GqaAttentionConfig {
     // QSA sparse attention support: allow splitting KV-cache write from sparse-KV attention read
     bool skip_kv_write = false;
     bool kv_write_only = false;
+    // Nonzero reserves a separate fence between a single writer for each KV
+    // head and all of its query readers. Read-only attention needs no fence.
+    uint16_t kv_ready_msg_id = 0;
+
+    bool can_shard_streams(uint32_t cores) const {
+        return (skip_kv_write || per_token_kv_write) && !kv_write_only &&
+               M == n_streams && n_streams > 1 && kv_write_runs.empty() &&
+               n_kv_heads && n_kv_heads < cores && cores % n_kv_heads == 0 &&
+               n_streams >= cores / n_kv_heads;
+    }
+    // Verified on every invocation: row r sees [0, kv_bucket - M + r].
+    bool causal_suffix = false;
+    // For an aligned causal suffix, every partially visible tile lies
+    // on the block diagonal. All diagonal blocks share this same mask.
+    static constexpr uint32_t kMaskTile = 256u;
+    bool diagonal_mask = false;
+
+    static bool can_tile_mask(uint32_t rows, uint32_t bucket) {
+        return rows && rows <= bucket && rows % kMaskTile == 0 && bucket % kMaskTile == 0;
+    }
+    // Maximum number of independent query rows to process per KV load.
+    // 64 uses the original layout. Does not change the reduction tile.
+    uint32_t prefill_query_tile = 256;
+    // Fold independent query heads into the row dimension on short
+    // prompts. Set to 1 to compare with the one-head-per-tile schedule.
+    uint32_t prefill_head_tile = 8;
+
+    bool can_shard_queries(uint32_t cores) const {
+        return !kv_write_only && n_streams && M / n_streams > 1u &&
+               n_kv_heads && n_kv_heads < cores && cores % n_kv_heads == 0u &&
+               n_heads >= cores;
+    }
 
     // Activation buffers (BF16)
     uint8_t tag_q = 4;
@@ -319,6 +351,9 @@ struct GqaAttentionConfig {
     uint64_t offset_rope_cos = 0;  // [M, head_dim / 2] F32
     uint64_t offset_rope_sin = 0;  // [M, head_dim / 2] F32
     uint64_t offset_attn_mask = 0; // [M, kv_bucket] F32
+    uint64_t offset_kv_rows = 0;   // Optional U32 [streams, lanes, kv_bucket/lanes]
+    uint8_t tag_attn_mask = 0;     // Zero shares the RoPE binding.
+    uint8_t tag_kv_rows = 0;       // Optional separate index buffer, including offset zero.
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
@@ -344,7 +379,7 @@ struct GdnCoreConfig {
     uint64_t offset_z = 0;        // Input [M, val_dim] BF16
     uint64_t offset_alpha = 0;    // Input [M, num_v_heads] BF16
     uint64_t offset_beta = 0;     // Input [M, num_v_heads] BF16
-    uint64_t offset_conv_buf = 0; // Scratch [3 + M, conv_dim] FP32 (used for M > 1)
+    uint64_t offset_conv_buf = 0; // [3 + M, conv_dim] BF16. Row 3 may alias QKV (consumed in stream order).
     uint64_t offset_qkv_act = 0;  // Scratch [M, conv_dim] FP32
     uint64_t offset_gb_buf = 0;   // Scratch [2 * M, num_v_heads] FP32 (exp_g, beta)
     uint64_t offset_o_buf = 0;    // Scratch [M, val_dim] FP32
@@ -373,6 +408,7 @@ struct GdnCoreConfig {
     // Chunkwise WY prefill constants (uploaded once into tag_act at offset_wy_const)
     uint64_t offset_wy_const = 0;
     bool use_chunkwise_wy = true;   // Enabled automatically when use_chunkwise_wy && n_seq_tokens > 8
+    bool serial_short = false;      // Match single-token recurrence on short interactive tails
 
     // Continuous Batching / Multi-Slot persistent state indexing (M == n_seqs * n_seq_tokens)
     uint32_t n_seqs = 1;

@@ -52,6 +52,9 @@ struct Dq2MatMulConfig {
     uint64_t scale_core_stride = 0;
     uint32_t out_n_stride = 0;     // 0 = cfg.N; >0 = full output DDR row stride
     uint32_t out_n_offset = 0;     // Starting column offset in output DDR row
+    // Equal-length, independent sequences share weight loads, but their
+    // reduction order must remain the same as in a single request.
+    uint32_t rows_per_sequence = 0;
 };
 
 struct Dq2MatMulTilingInfo {
@@ -150,6 +153,9 @@ struct Dq2FusedSwiGluConfig {
     bool emit_barriers = false;
     uint16_t start_msg_id = 0x18;
     uint16_t end_msg_id = 0x18;
+
+    uint32_t input_rows = 0;    // Nonzero selects rows of a shared matrix using U32 indices.
+    uint64_t offset_input_indices = 0;
 };
 
 // Generic 4-Core BF16 Dense MatMul with optional F32 Bias, GELU(tanh)/GELU(erf), and Residual Add.
@@ -187,6 +193,12 @@ struct Bf16MatMulConfig {
     bool emit_barriers = false;
     uint16_t start_msg_id = 0x18;
     uint16_t end_msg_id = 0x18;
+
+    // Row-concatenated inputs retain the reduction order of a single item.
+    uint32_t rows_per_item = 0;
+    // [X,X] @ [high,low]^T with K = 2 * input_width. The input row
+    // is replicated by the DMA descriptor without allocating a copy.
+    bool repeat_input = false;
 };
 
 // Compute optimal 1/2/4-core LMEM double-buffered tiling for any (M, K, N)

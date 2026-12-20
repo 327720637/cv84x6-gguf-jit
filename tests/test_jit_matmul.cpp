@@ -1,3 +1,4 @@
+#include "../src/half_pair.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/runtime.hpp"
@@ -143,6 +144,42 @@ void verify_config(const Dq2MatMulConfig& cfg) {
 
 } // namespace
 
+
+TEST_CASE(vision_binary16_rounding_matches_two_step_conversion) {
+    std::vector<uint16_t> src(65539), dst(src.size());
+    for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint16_t>(i);
+    detail::round_half_weights(src.data(), dst.data(), src.size());
+    for (size_t i = 0; i < src.size(); ++i)
+        ASSERT_EQ(dst[i], f32_to_bf16(f16_to_f32(src[i])));
+}
+
+TEST_CASE(binary16_embedding_weights_reconstruct_exactly_including_subnormals) {
+    uint16_t dst[2];
+    for (uint32_t i = 0; i <= UINT16_MAX; ++i) {
+        const uint16_t src = static_cast<uint16_t>(i);
+        if ((i & 0x7c00u) == 0x7c00u) {
+            bool rejected = false;
+            try { detail::split_half_row(&src, dst, 1); }
+            catch (const std::domain_error&) { rejected = true; }
+            ASSERT_TRUE(rejected);
+        } else {
+            detail::split_half_row(&src, dst, 1);
+            ASSERT_EQ(bf16_to_f32(dst[0]) + bf16_to_f32(dst[1]), f16_to_f32(src));
+        }
+    }
+    for (auto m : {1u, 9u, 19u, 227u, 512u}) {
+        for (auto k : {1024u, 2048u, 3072u, 4096u}) {
+            Bf16MatMulConfig cfg;
+            cfg.M = m;
+            cfg.N = 1024;
+            cfg.K = 2 * k;
+            cfg.repeat_input = true;
+            MultiCoreCmdBuffer cmd(4);
+            ASSERT_TRUE(emit_bf16_matmul_4core(cmd, cfg) <= kLaneSize);
+        }
+    }
+}
+
 TEST_CASE(test_qwen3_06b_and_large_shapes_w4_g32) {
     struct Shape { uint32_t K, N; };
     const Shape shapes[] = {
@@ -249,6 +286,20 @@ TEST_CASE(test_patch_table_layer_weight_swap) {
     cmd.patch_addresses(PatchRole::ScaleZp, 6, 0);
     for (uint32_t c = 0; c < kCoreNum; ++c) {
         ASSERT_TRUE(cmd.core(c).gdma_bytes() == orig[c]);
+    }
+}
+
+TEST_CASE(test_high_planes_are_masked_in_one_pass) {
+    for (uint32_t bits : {5u, 6u}) {
+        for (uint32_t k : {256u, 2048u, 9216u}) {
+            CoreCmdStream st;
+            emit_dequant_weight_tile_lmem(st, 16, k, 32, bits, false,
+                                          0, 8192, 16384, 32768, 65536);
+            // Low split, high slices, one common mask and OR, then DQ2
+            // (Q5_K) or signed offset, BF16 cast and scale (Q6_K).
+            ASSERT_EQ(st.bdc_cmd_count(), bits == 5 ? 13u : 11u);
+            ASSERT_EQ(st.gdma_cmd_count(), 0u);
+        }
     }
 }
 
@@ -431,6 +482,105 @@ TEST_CASE(test_small_batch_transposed_smm2_sweep) {
     }
 }
 
+TEST_CASE(test_short_k_prefill_widens_only_the_output_stripe) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t bits : {4u, 5u, 6u, 8u}) {
+            for (uint32_t k : {512u, 1024u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = 64;
+                cfg.K = k;
+                cfg.N = nc * 512;
+                cfg.weight_bits = bits;
+                auto plan = plan_dq2_matmul_tiling(cfg, nc);
+                ASSERT_EQ(plan.tn, k == 512u ? 256u : 160u);
+                ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                cfg.force_tn = 128;
+                auto forced = plan_dq2_matmul_tiling(cfg, nc);
+                ASSERT_EQ(forced.tn, 128u);
+                ASSERT_EQ(plan.tm, forced.tm);
+                ASSERT_EQ(plan.tk, forced.tk);
+            }
+        }
+    }
+}
+
+TEST_CASE(test_parallel_requests_keep_their_reduction_order) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t k : {4096u, 9216u, 12288u}) {
+            for (uint32_t rows : {8u, 64u, 128u, 256u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = rows;
+                cfg.N = 2048;
+                cfg.K = k;
+                const auto ref = plan_dq2_matmul_tiling(cfg, nc);
+                cfg.rows_per_sequence = rows;
+                for (uint32_t count : {2u, 5u, 7u, 8u}) {
+                    cfg.M = count * rows;
+                    auto plan = plan_dq2_matmul_tiling(cfg, nc);
+                    ASSERT_EQ(plan.tk, ref.tk);
+                    ASSERT_EQ(plan.use_k_outer_resident_y, ref.use_k_outer_resident_y);
+                    ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(test_wide_prefill_stripes_preserve_k_partition) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t bits : {4u, 5u, 6u, 8u}) {
+            for (uint32_t k : {512u, 1024u, 2048u, 2560u, 4096u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = 64;
+                cfg.K = k;
+                cfg.N = nc * 2048u;
+                cfg.weight_bits = bits;
+                auto plan = plan_dq2_matmul_tiling(cfg, nc);
+                ASSERT_EQ(plan.tm, cfg.M);
+                ASSERT_EQ(plan.tk, cfg.K);
+                ASSERT_TRUE(plan.tn >= 128u && plan.tn <= 768u);
+                if (k <= 1024u) {
+                    ASSERT_EQ(plan.tn, nc == 4 ? 768u : (k == 512 ? 256u : 160u));
+                }
+                ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+                cfg.force_tn = 128;
+                auto forced = plan_dq2_matmul_tiling(cfg, nc);
+                ASSERT_EQ(forced.tn, 128u);
+                ASSERT_EQ(plan.tm, forced.tm);
+                ASSERT_EQ(plan.tk, forced.tk);
+            }
+        }
+    }
+}
+
+TEST_CASE(test_bf16_epilogue_odd_rows_and_batched_images) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t m : {1u, 97u, 577u, 784u}) {
+            for (auto act : {MatMulPostAct::None, MatMulPostAct::GeluErf, MatMulPostAct::GeluTanh}) {
+                Bf16MatMulConfig cfg;
+                cfg.M = m;
+                cfg.rows_per_item = m == 784u ? 196u : 0u;
+                cfg.K = 1024;
+                cfg.N = 1152;
+                cfg.has_bias = true;
+                cfg.fuse_residual = true;
+                cfg.post_act = act;
+                cfg.offset_bias = uint64_t(cfg.N) * cfg.K * 2;
+                cfg.offset_residual = uint64_t(m) * cfg.K * 2;
+                cfg.offset_output = cfg.offset_residual + uint64_t(m) * cfg.N * 2;
+                MultiCoreCmdBuffer cmd(nc);
+                const uint32_t peak = emit_bf16_matmul_4core(cmd, cfg);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                }
+            }
+        }
+    }
+}
+
 TEST_CASE(test_ncore_matmul_1_2_4_cores) {
     struct Shape { uint32_t K, N, bits; };
     const Shape shapes[] = {
@@ -551,7 +701,11 @@ TEST_CASE(test_sym_scale_2b_and_per_core_sliced_jit) {
             cfg.weight_bits = c.bits;
             cfg.sym_zp_bf16 = c.zp;
             auto plan = plan_dq2_matmul_tiling(cfg, nc);
-            ASSERT_TRUE(!plan.preload_all_scale_zp);
+            if (c.K <= 512) ASSERT_TRUE(plan.preload_all_scale_zp);
+            if (plan.preload_all_scale_zp) {
+                ASSERT_EQ(plan.tk, cfg.K);
+                ASSERT_EQ(plan.tm, cfg.M);
+            }
             ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
             emit_dq2_matmul_4core(cmd, cfg);
             cmd.finalize();
@@ -580,6 +734,27 @@ TEST_CASE(test_sym_scale_2b_and_per_core_sliced_jit) {
             cmd.finalize();
             for (uint32_t core = 0; core < nc; ++core) {
                 ASSERT_TRUE(cmd.core(core).bdc_cmd_count() > 0);
+            }
+        }
+    }
+}
+
+TEST_CASE(swiglu_prefill_scratch_and_tail_rows) {
+    for (uint32_t cores : {1u, 2u, 4u}) {
+        for (uint32_t rows : {17u, 127u, 319u, 512u, 601u}) {
+            Dq2FusedSwiGluConfig cfg;
+            cfg.M = rows;
+            cfg.K = 2560;
+            cfg.N = 1152;
+            cfg.gate_bits = 4;
+            cfg.up_bits = 6;
+            MultiCoreCmdBuffer cmd(cores);
+            const auto peak = emit_dq2_fused_swiglu_4core(cmd, cfg);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < cores; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
             }
         }
     }

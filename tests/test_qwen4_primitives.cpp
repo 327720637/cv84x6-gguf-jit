@@ -1,4 +1,6 @@
 #include "test_framework.hpp"
+#include "../src/qsa_pool.hpp"
+#include "../src/static_program.hpp"
 
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -8,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <vector>
 
@@ -163,6 +166,7 @@ TEST_CASE(hc_primitives_emit_1_2_4_cores_and_ref_math) {
                 mc.down_bits = 8;
                 mc.up_bits = 8;
                 mc.inject_bits = 8;
+                if (skip_norm) mc.up_sym_zp = mc.down_sym_zp = mc.inject_sym_zp = kSymZpQ8_0;
                 uint32_t peak = emit_hc_mix_4core(cmd, mc);
                 verify_cmd_valid(cmd, peak);
             }
@@ -213,6 +217,172 @@ TEST_CASE(hc_primitives_emit_1_2_4_cores_and_ref_math) {
 // 3. QSA Compressed Indexer (1/2/4 cores), Top-K Selection & Run Coalescing
 // ============================================================================
 
+TEST_CASE(qsa_indexed_kv_gather_is_shape_only) {
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer cmd(topo);
+        QsaSparseGatherKvConfig gc;
+        gc.n_kv_heads = 2;
+        gc.head_dim = 256;
+        gc.src_max_seq = 8192;
+        gc.dst_max_seq = 513;
+        gc.emit_end_barrier = false;
+        emit_qsa_indexed_gather_kv(cmd, gc, 12u, 4096u);
+        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+            ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 2u * gc.n_kv_heads);
+        }
+        bool rejected = false;
+        try {
+            emit_qsa_indexed_gather_kv(cmd, gc, 12u, 3u);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        ASSERT_TRUE(rejected);
+        cmd.finalize();
+    }
+}
+
+TEST_CASE(qsa_batch_preserves_rows_tails_and_effective_width) {
+    std::vector<QsaGroupSelection> groups;
+    for (uint32_t w : {2112u, 3072u, 2112u, 3200u, 2112u, 2048u, 2048u, 2048u, 2048u, 2048u}) {
+        QsaGroupSelection g{};
+        g.tok_begin = groups.size() * 8u;
+        g.tok_count = g.tok_begin == 72 ? 3u : 8u;
+        g.n_sel_aligned = w;
+        g.cells = {g.tok_begin + 9u};
+        groups.push_back(g);
+    }
+    auto simple = detail::batch_qsa_groups(groups, 4096, false);
+    ASSERT_EQ(simple.size(), groups.size());
+    for (auto b : simple) ASSERT_EQ(groups[b.first].tok_begin, b.first * 8u);
+    const auto batches = detail::batch_qsa_groups(groups, 4096, true);
+    ASSERT_EQ(batches.size(), 5u);
+    uint32_t seen = 0;
+    for (auto b : batches) {
+        ASSERT_TRUE(b.count == 1 || b.count == 2 || b.count == 4);
+        for (uint32_t j = 0; j < b.count; ++j) {
+            const auto& g = groups.at(b.first + j);
+            ASSERT_EQ(g.tok_count, groups[b.first].tok_count);
+            ASSERT_EQ(b.indexed, g.n_sel_aligned < 3072);
+            ASSERT_EQ(b.width, b.indexed ? g.n_sel_aligned : 4096u);
+            ASSERT_EQ(g.cells.at(0), g.tok_begin + 9u);
+            seen |= 1u << (g.tok_begin / 8);
+        }
+    }
+    ASSERT_EQ(seen, 1023u);
+}
+
+TEST_CASE(folded_hc_and_index_scores_need_fewer_descriptors) {
+    for (const auto& topo : all_topologies()) {
+        HcMixConfig hc;
+        hc.skip_grouped_rmsnorm = true;
+        hc.up_sym_zp = hc.down_sym_zp = hc.inject_sym_zp = kSymZpQ8_0;
+        MultiCoreCmdBuffer base(topo), fast(topo);
+        hc.group_streams = false;
+        verify_cmd_valid(base, emit_hc_mix_4core(base, hc));
+        hc.group_streams = true;
+        verify_cmd_valid(fast, emit_hc_mix_4core(fast, hc));
+        for (uint32_t c = 0; c < fast.num_cores(); ++c) {
+            ASSERT_TRUE(fast.core(c).bdc_cmd_count() < base.core(c).bdc_cmd_count());
+            ASSERT_TRUE(fast.core(c).gdma_cmd_count() < base.core(c).gdma_cmd_count());
+        }
+        for (uint32_t rows : {1u, 16u, 64u, 137u}) {
+            QsaIndexerScoreConfig score;
+            score.M = rows;
+            score.n_pool = 2048;
+            MultiCoreCmdBuffer single(topo), folded(topo);
+            score.group_heads = false;
+            verify_cmd_valid(single, emit_qsa_indexer_score_4core(single, score));
+            score.group_heads = true;
+            verify_cmd_valid(folded, emit_qsa_indexer_score_4core(folded, score));
+            for (uint32_t c = 0; c < folded.num_cores(); ++c) {
+                ASSERT_TRUE(folded.core(c).gdma_cmd_count() < single.core(c).gdma_cmd_count());
+                ASSERT_TRUE(folded.core(c).bdc_cmd_count() < single.core(c).bdc_cmd_count());
+            }
+        }
+    }
+}
+
+TEST_CASE(score_can_join_an_independent_projection_only) {
+    std::vector<int32_t> ids{4, 8, 12, 10, 10};
+    ASSERT_TRUE(detail::qsa_pool_settled(ids, {}));
+    ASSERT_TRUE(detail::qsa_pool_settled(ids, {0, 6, 17}));
+    ASSERT_TRUE(!detail::qsa_pool_settled(ids, {11, 12}));
+    ASSERT_TRUE(!detail::qsa_pool_settled(ids, {10}));
+    ASSERT_TRUE(!detail::qsa_pool_settled(ids, std::vector<int64_t>(9, 0)));
+}
+
+TEST_CASE(dense_qsa_columns_match_compaction_and_clipped_runs) {
+    detail::WorkerPool workers;
+    constexpr uint32_t rows = 75, pools = 127, k = 4, cap = 405;
+    std::mt19937 gen(337);
+    std::vector<float> scores(rows * pools);
+    std::vector<int32_t> ids(pools * k), tail(rows * (k - 1));
+    for (auto& v : scores) v = gen() % 7 ? float(int(gen() % 5) - 2) : -INFINITY;
+    for (auto& v : ids) v = int(gen() % (cap + 24)) - 4;
+    for (auto& v : tail) v = int(gen() % (cap + 24)) - 4;
+    for (const uint32_t k_tokens : {0u, 69u, 512u}) {
+        const auto groups = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(),
+                                                     rows, pools, k, k_tokens, cap, 8);
+        for (const uint32_t w : {1u, 128u, cap, 512u}) {
+            std::vector<float> want(rows * w, -1e9f);
+            std::vector<float> scatter(want.size()), direct(want.size());
+            for (const auto& g : groups) {
+                detail::expand_qsa_mask(g, w, scatter.data() + g.tok_begin * w);
+                for (size_t t = 0; t < g.tok_count; ++t) {
+                    for (size_t j = 0; j < g.cells.size(); ++j)
+                        if (g.cells[j] < w)
+                            want[(g.tok_begin + t) * w + g.cells[j]] = g.local_mask[t * g.n_sel_aligned + j];
+                }
+            }
+            detail::qsa_dense_mask(workers, scores.data(), ids.data(), tail.data(),
+                                   rows, pools, k, k_tokens, cap, w, direct.data());
+            ASSERT_TRUE(scatter == want);
+            ASSERT_TRUE(direct == want);
+        }
+    }
+}
+
+TEST_CASE(qsa_compact_membership_matches_sort) {
+    std::mt19937 rand(3645);
+    constexpr uint32_t m = 17, pools = 39, k = 4, cap = 173;
+    std::vector<float> scores(m * pools);
+    std::vector<int32_t> ids(pools * k), tail(m * (k - 1));
+    for (auto& v : scores) v = (rand() % 5) ? float(rand() % 7) : -INFINITY;
+    for (auto& v : ids) v = int(rand() % cap) - 1;
+    for (auto& v : tail) v = int(rand() % cap) - 1;
+    for (uint32_t count : {1u, 2u, 8u}) {
+        const auto compact = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(),
+                                                     m, pools, k, 68, cap, count);
+        // No valid input reaches cap. A larger sentinel selects the sort fallback.
+        const auto sorted = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(),
+                                                    m, pools, k, 68, 1u << 24, count);
+        ASSERT_EQ(compact.size(), sorted.size());
+        for (size_t i = 0; i < compact.size(); ++i) {
+            ASSERT_TRUE(compact[i].cells == sorted[i].cells);
+            ASSERT_TRUE(compact[i].local_mask == sorted[i].local_mask);
+            ASSERT_EQ(compact[i].n_sel_aligned, sorted[i].n_sel_aligned);
+        }
+    }
+}
+
+TEST_CASE(qsa_orders_finite_scores_and_signed_zeros_by_original_index) {
+    constexpr uint32_t k = 2, pools = 11;
+    const float scores[pools] = {-1e9f, -1e6f, -0.0f, 0.f, -1.f, 1.f, -INFINITY,
+                                -0.f, 1.f, std::nextafter(1.f, 2.f), -2.f};
+    const int32_t cells[pools * k] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, -1, 0,
+                                      14, 15, 16, 17, 18, 19, 20, 21};
+    for (uint32_t capacity : {22u, 65536u, 1u << 20, 1u << 21}) {
+        auto selected = [&](uint32_t count) {
+            return qsa_select_top_k_groups(scores, cells, nullptr, 1, pools, k, k * count, capacity, 1)
+                    .at(0).cells;
+        };
+        ASSERT_TRUE(selected(1) == std::vector<uint32_t>({18, 19}));
+        ASSERT_TRUE(selected(2) == std::vector<uint32_t>({10, 11, 18, 19}));
+        ASSERT_TRUE(selected(4) == std::vector<uint32_t>({4, 5, 10, 11, 16, 17, 18, 19}));
+        ASSERT_TRUE(selected(5) == std::vector<uint32_t>({4, 5, 6, 7, 10, 11, 16, 17, 18, 19}));
+        ASSERT_TRUE(selected(8) == std::vector<uint32_t>({4, 5, 6, 7, 8, 9, 10, 11, 14, 15, 16, 17, 18, 19, 20, 21}));
+        ASSERT_EQ(selected(pools).size(), 18u);
+    }
+}
+
 TEST_CASE(qsa_indexer_emit_and_topk_selection) {
     for (const auto& topo : all_topologies()) {
         // Prep (M=1 and M=16, IMRoPE rotary_dim=64)
@@ -225,6 +395,10 @@ TEST_CASE(qsa_indexer_emit_and_topk_selection) {
             pc.idx_head_dim = 128;
             pc.rotary_dim = 64;
             pc.rope_interleaved = false;
+            if (M == 1) {
+                pc.weights_are_bf16 = false;
+                pc.q_sym_zp = pc.k_sym_zp = kSymZpQ8_0;
+            }
             uint32_t peak = emit_qsa_indexer_prep_4core(cmd, pc);
             verify_cmd_valid(cmd, peak);
         }
@@ -278,6 +452,18 @@ TEST_CASE(qsa_indexer_emit_and_topk_selection) {
         20, 24, 24,
         20, 21, 24,
     };
+    for (float bad : {NAN, INFINITY}) {
+        scores.back() = bad;
+        bool rejected = false;
+        try {
+            qsa_select_top_k_groups(scores.data(), pool_idxs.data(), tail_idxs.data(),
+                                    M, n_pool, kpool, top_k_tokens, n_kv, 2);
+        } catch (const std::domain_error&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+    }
+    scores.back() = -INFINITY;
     auto groups = qsa_select_top_k_groups(scores.data(), pool_idxs.data(), tail_idxs.data(),
                                           M, n_pool, kpool, top_k_tokens, n_kv, /*n_group=*/2);
     ASSERT_EQ(groups.size(), static_cast<size_t>(1));
@@ -355,7 +541,8 @@ TEST_CASE(ple_lookup_and_layer_emit_and_state_continuity) {
             pc.conv_kernel = 4;
             pc.conv_dilation = 3;
             pc.n_seqs = 1;
-            pc.kv_weights_are_bf16 = true;
+            pc.kv_weights_are_bf16 = M != 1;
+            if (!pc.kv_weights_are_bf16) pc.key_sym_zp = pc.val_sym_zp = kSymZpQ8_0;
             uint32_t peak = emit_ple_layer_4core(cmd, pc);
             verify_cmd_valid(cmd, peak);
         }
@@ -441,6 +628,175 @@ TEST_CASE(qwen4_gdn_sigmoid_and_split_gqa_emit) {
             ac.skip_kv_write = true;
             uint32_t p2 = emit_gqa_attention_4core(cmd_r, ac);
             verify_cmd_valid(cmd_r, p2);
+        }
+    }
+}
+
+TEST_CASE(qsa_packed_pool_updates_preserve_aliases_padding_and_rewrites) {
+    // A different dummy id on every step used to force a full repack.
+    std::vector<int32_t> cells(2112, 7);
+    std::iota(cells.begin(), cells.begin() + 2048, 0);
+    auto next = cells;
+    std::fill(next.begin() + 2048, next.end(), 17);
+    auto span = detail::qsa_pool_update(cells, next, {}, 2112);
+    ASSERT_EQ(span.begin, 2048u);
+    ASSERT_EQ(span.end, 2112u);
+    span = detail::qsa_pool_update(next, next, {17}, 2112);
+    ASSERT_EQ(span.begin, 17u);
+    ASSERT_EQ(span.end, 2112u);
+    span = detail::qsa_pool_update(next, next, {}, 2112);
+    ASSERT_EQ(span.begin, span.end);
+
+    // Compare a sequence of incremental writes to rebuilding every row.
+    std::mt19937 rng(231);
+    std::vector<int32_t> prev;
+    std::vector<int> keys(200), packed(256, -1);
+    std::iota(keys.begin(), keys.end(), 1);
+    for (int it = 0; it < 500; ++it) {
+        auto cur = prev;
+        if (it % 5 == 0) cur.resize(1 + rng() % 200, 13);
+        cur[rng() % cur.size()] = static_cast<int>(rng() % 201) - 1;
+        std::vector<int64_t> changed;
+        for (int i = 0; i < it % 12; ++i) {
+            changed.push_back(rng() % keys.size());
+            ++keys[changed.back()];
+        }
+        if (it % 41 == 0) prev.clear(); // intervening prefill
+        const size_t padded = (cur.size() + 63u) / 64u * 64u;
+        const auto dirty = detail::qsa_pool_update(prev, cur, changed, padded);
+        ASSERT_TRUE(dirty.begin <= dirty.end && dirty.end <= padded);
+        auto ref = [&](size_t p) { return p < cur.size() && cur[p] >= 0 ? keys[cur[p]] : 0; };
+        for (size_t p = dirty.begin; p < dirty.end; ++p) packed[p] = ref(p);
+        for (size_t p = 0; p < padded; ++p) ASSERT_EQ(packed[p], ref(p));
+        prev = cur;
+    }
+}
+
+TEST_CASE(qsa_parallel_groups_match_serial_including_partial_last_group) {
+    constexpr uint32_t m = 139, pools = 81, k = 4, cap = 303;
+    std::vector<float> scores(m * pools);
+    std::vector<int32_t> ids(pools * k), tail(m * (k - 1));
+    std::mt19937 rng(192);
+    for (auto& v : scores) v = (rng() % 5) ? static_cast<float>(rng() % 7) : -1e9f;
+    for (auto& v : ids) v = rng() % (cap + 3);
+    for (auto& v : tail) v = rng() % (cap + 3);
+    detail::WorkerPool workers;
+    for (uint32_t count : {1u, 8u, 32u}) {
+        auto ref = qsa_select_top_k_groups(scores.data(), ids.data(), tail.data(), m, pools, k, 80, cap, count);
+        auto got = detail::select_qsa_groups(workers, scores.data(), ids.data(), tail.data(),
+                                              m, pools, k, 80, cap, count);
+        ASSERT_EQ(got.size(), ref.size());
+        for (size_t i = 0; i < got.size(); ++i) {
+            ASSERT_EQ(got[i].tok_begin, ref[i].tok_begin);
+            ASSERT_EQ(got[i].tok_count, ref[i].tok_count);
+            ASSERT_EQ(got[i].n_selected, ref[i].n_selected);
+            ASSERT_EQ(got[i].n_sel_aligned, ref[i].n_sel_aligned);
+            ASSERT_TRUE(got[i].cells == ref[i].cells);
+            ASSERT_TRUE(got[i].local_mask == ref[i].local_mask);
+            ASSERT_EQ(got[i].runs.size(), ref[i].runs.size());
+            for (size_t j = 0; j < got[i].runs.size(); ++j) {
+                ASSERT_EQ(got[i].runs[j].cell_start, ref[i].runs[j].cell_start);
+                ASSERT_EQ(got[i].runs[j].cell_len, ref[i].runs[j].cell_len);
+                ASSERT_EQ(got[i].runs[j].dst_offset, ref[i].runs[j].dst_offset);
+            }
+        }
+    }
+}
+
+TEST_CASE(immutable_program_preserves_independent_command_streams) {
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer cmd(topo);
+        GqaAttentionConfig ac;
+        ac.M = 8;
+        ac.kv_bucket = 2112;
+        ac.max_seq = 4096;
+        ac.n_heads = 16;
+        ac.n_kv_heads = 2;
+        ac.head_dim = 256;
+        ac.rotary_dim = 64;
+        ac.has_qk_norm = true;
+        ac.skip_kv_write = true;
+        verify_cmd_valid(cmd, emit_gqa_attention_4core(cmd, ac));
+
+        const detail::StaticProgramLayout layout(cmd);
+        std::vector<uint8_t> image(layout.bytes, 0xa5);
+        layout.copy_to(cmd, image.data());
+        const auto& req = layout.request;
+        ASSERT_EQ(req.num_cores, cmd.num_cores());
+        size_t end = 0;
+        for (uint32_t i = 0; i < req.num_cores; ++i) {
+            ASSERT_EQ(req.cmd_groups[i].size(), 1u);
+            const auto& desc = req.cmd_groups[i][0];
+            const auto& core = cmd.core(i);
+            ASSERT_EQ(desc.bdc_cmd_bytes, core.bdc_size());
+            ASSERT_EQ(desc.gdma_cmd_bytes, core.gdma_size());
+            ASSERT_EQ(desc.bdc_cmd_num, static_cast<int32_t>(core.bdc_cmd_count()));
+            ASSERT_EQ(desc.gdma_cmd_num, static_cast<int32_t>(core.gdma_cmd_count()));
+            auto check = [&](size_t off, const uint8_t* data, size_t len) {
+                ASSERT_TRUE(off >= end && off % 4096 == 0 && off + len <= image.size());
+                ASSERT_TRUE(!len || std::memcmp(image.data() + off, data, len) == 0);
+                end = off + len;
+            };
+            check(req.bdc_cmd_addrs[i], core.bdc_data(), core.bdc_size());
+            check(req.gdma_cmd_addrs[i], core.gdma_data(), core.gdma_size());
+        }
+    }
+}
+
+TEST_CASE(immutable_program_groups_are_contiguous_and_independently_sized) {
+    using Groups = std::vector<const MultiCoreCmdBuffer*>;
+    auto rejected = [](const Groups& groups) {
+        try {
+            detail::StaticProgramLayout layout(groups);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    ASSERT_TRUE(rejected({}));
+    ASSERT_TRUE(rejected({nullptr}));
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer a(topo), b(topo);
+        GqaAttentionConfig ac;
+        ac.M = 8;
+        ac.kv_bucket = 320;
+        ac.max_seq = 4096;
+        ac.n_heads = 16;
+        ac.n_kv_heads = 2;
+        ac.head_dim = 256;
+        ac.rotary_dim = 64;
+        ac.has_qk_norm = true;
+        ac.skip_kv_write = true;
+        verify_cmd_valid(a, emit_gqa_attention_4core(a, ac));
+        ac.kv_bucket = 2112;
+        verify_cmd_valid(b, emit_gqa_attention_4core(b, ac));
+        ASSERT_TRUE(rejected({&a, nullptr}));
+        MultiCoreCmdBuffer other(topo.num_cores == 4 ? 2 : 4);
+        ASSERT_TRUE(rejected({&a, &other}));
+        const Groups groups{&a, &b, &a};
+        const detail::StaticProgramLayout layout(groups);
+        std::vector<uint8_t> image(layout.bytes, 0xa5);
+        layout.copy_to(groups, image.data());
+        const auto& r = layout.request;
+        size_t end = 0;
+        for (uint32_t c = 0; c < r.num_cores; ++c) {
+            ASSERT_EQ(r.cmd_groups[c].size(), groups.size());
+            for (bool bdc : {true, false}) {
+                size_t offset = bdc ? r.bdc_cmd_addrs[c] : r.gdma_cmd_addrs[c];
+                ASSERT_TRUE(offset >= end && offset % 4096 == 0);
+                for (size_t i = 0; i < groups.size(); ++i) {
+                    const auto& core = groups[i]->core(c);
+                    const auto& desc = r.cmd_groups[c][i];
+                    const auto& data = bdc ? core.bdc_bytes() : core.gdma_bytes();
+                    ASSERT_EQ(bdc ? desc.bdc_cmd_bytes : desc.gdma_cmd_bytes, data.size());
+                    ASSERT_EQ(bdc ? desc.bdc_cmd_num : desc.gdma_cmd_num,
+                              static_cast<int32_t>(bdc ? core.bdc_cmd_count() : core.gdma_cmd_count()));
+                    ASSERT_TRUE(offset + data.size() <= image.size());
+                    ASSERT_TRUE(std::equal(data.begin(), data.end(), image.begin() + offset));
+                    offset += data.size();
+                }
+                end = offset;
+            }
         }
     }
 }
