@@ -42,6 +42,7 @@ struct Dq2MatMulConfig {
     bool emit_barriers = true;
     uint16_t start_msg_id = 0x18;
     uint16_t end_msg_id = 0x18;
+    uint64_t offset_weight_hi = 0; // Optional explicit Plane-1 base for sliced W5/W6 merged weights
 };
 
 struct Dq2MatMulTilingInfo {
@@ -78,6 +79,7 @@ struct Dq2MultiProjSpec {
     uint8_t tag_bias = 9;
     uint64_t offset_bias = 0;
     uint32_t bias_slot_id = 0;
+    uint64_t offset_weight_hi = 0; // Optional explicit Plane-1 base for sliced W5/W6 merged weights
 };
 
 struct Dq2MultiMatMulConfig {

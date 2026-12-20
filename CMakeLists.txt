@@ -23,6 +23,7 @@ add_library(cv84x6_core STATIC
     src/jit_matmul.cpp
     src/jit_ops.cpp
     src/jit_moe.cpp
+    src/jit_qwen4_primitives.cpp
     src/jit_layer.cpp
     src/vision.cpp
     src/cpu_ref.cpp
@@ -131,6 +132,11 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_jit_moe PRIVATE cv84x6_core)
     target_compile_options(test_jit_moe PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_jit_moe COMMAND test_jit_moe)
+
+    add_executable(test_qwen4_primitives tests/test_qwen4_primitives.cpp)
+    target_link_libraries(test_qwen4_primitives PRIVATE cv84x6_core)
+    target_compile_options(test_qwen4_primitives PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_qwen4_primitives COMMAND test_qwen4_primitives)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)

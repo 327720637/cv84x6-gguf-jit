@@ -1215,14 +1215,57 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
             return;
         }
         case GgmlType::Q3_K:
-        case GgmlType::IQ3_S:
-        case GgmlType::IQ4_NL:
-        case GgmlType::IQ4_XS: {
+        case GgmlType::IQ3_S: {
             auto f = dequantize_raw_to_f32(raw, numel, type);
             if (!has_scale) {
                 for (size_t i = 0; i < numel; ++i) dst[i] = f32_to_bf16(f[i]);
             } else {
                 for (size_t i = 0; i < numel; ++i) dst[i] = f32_to_bf16(f[i] * scale);
+            }
+            return;
+        }
+        case GgmlType::IQ4_NL: {
+            static constexpr int8_t kIq4Nl[16] = {
+                -127, -104, -83, -65, -49, -35, -22, -10,
+                1, 13, 25, 38, 53, 69, 89, 113
+            };
+            const size_t nb = numel / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 18;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const uint8_t* qs = blk + 2;
+                uint16_t* o = dst + b * 32;
+                for (int j = 0; j < 16; ++j) {
+                    o[j]      = f32_to_bf16(d * static_cast<float>(kIq4Nl[qs[j] & 0x0Fu]));
+                    o[j + 16] = f32_to_bf16(d * static_cast<float>(kIq4Nl[qs[j] >> 4]));
+                }
+            }
+            return;
+        }
+        case GgmlType::IQ4_XS: {
+            static constexpr int8_t kIq4Nl[16] = {
+                -127, -104, -83, -65, -49, -35, -22, -10,
+                1, 13, 25, 38, 53, 69, 89, 113
+            };
+            const size_t nb = numel / 256;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 136;
+                const float d = f16_to_f32(read_u16_le(blk)) * scale;
+                const uint16_t scales_h = read_u16_le(blk + 2);
+                const uint8_t* scales_l = blk + 4;
+                const uint8_t* qs = blk + 8;
+                uint16_t* out = dst + b * 256;
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                                   (((scales_h >> (2 * ib)) & 0x03) << 4);
+                    const float dl = d * static_cast<float>(ls - 32);
+                    const uint8_t* q = qs + ib * 16;
+                    uint16_t* o = out + ib * 32;
+                    for (int j = 0; j < 16; ++j) {
+                        o[j]      = f32_to_bf16(dl * static_cast<float>(kIq4Nl[q[j] & 0x0Fu]));
+                        o[j + 16] = f32_to_bf16(dl * static_cast<float>(kIq4Nl[q[j] >> 4]));
+                    }
+                }
             }
             return;
         }
@@ -1889,6 +1932,105 @@ Dq2PackedWeight repack_iq4nl_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint3
 Dq2PackedWeight repack_iq4xs_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
     const auto vals = dequantize_raw_to_f32(raw, static_cast<size_t>(N) * K, GgmlType::IQ4_XS);
     return repack_f32_to_dq2_w5_g32_impl(vals.data(), N, K);
+}
+
+Dq2PackedWeight repack_iq4nl_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 32) != 0) {
+        throw std::invalid_argument("IQ4_NL K must be a positive multiple of 32");
+    }
+    static constexpr uint8_t kIq4NlU8[16] = {
+        0, 23, 44, 62, 78, 92, 105, 117,
+        128, 140, 152, 165, 180, 196, 216, 240
+    };
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 8;
+    out.weight_signed = false;
+    out.weights.resize(static_cast<size_t>(N) * K, 0);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32), 0);
+
+    const uint16_t zp127 = f32_to_bf16(127.0f);
+    const size_t total_blocks = (static_cast<size_t>(N) * K) / 32;
+    for (size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* blk = raw + b * 18;
+        const float d = f16_to_f32(read_u16_le(blk));
+        const uint8_t* qs = blk + 2;
+        uint8_t* dst_w = out.weights.data() + b * 32;
+        if (d > 0.0f) {
+            out.scale_zp[b] = pack_dq2_scale_zp(f32_to_bf16(d), zp127);
+            for (int j = 0; j < 16; ++j) {
+                dst_w[j]      = kIq4NlU8[qs[j] & 0x0Fu];
+                dst_w[j + 16] = kIq4NlU8[qs[j] >> 4];
+            }
+        } else if (d < 0.0f) {
+            out.scale_zp[b] = pack_dq2_scale_zp(f32_to_bf16(-d), zp127);
+            for (int j = 0; j < 16; ++j) {
+                dst_w[j]      = static_cast<uint8_t>(254u - kIq4NlU8[qs[j] & 0x0Fu]);
+                dst_w[j + 16] = static_cast<uint8_t>(254u - kIq4NlU8[qs[j] >> 4]);
+            }
+        } else {
+            out.scale_zp[b] = 0;
+            std::memset(dst_w, 0, 32);
+        }
+    }
+    return out;
+}
+
+Dq2PackedWeight repack_iq4xs_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 256) != 0) {
+        throw std::invalid_argument("IQ4_XS K must be a positive multiple of 256");
+    }
+    static constexpr uint8_t kIq4NlU8[16] = {
+        0, 23, 44, 62, 78, 92, 105, 117,
+        128, 140, 152, 165, 180, 196, 216, 240
+    };
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 8;
+    out.weight_signed = false;
+    out.weights.resize(static_cast<size_t>(N) * K, 0);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32), 0);
+
+    const uint16_t zp127 = f32_to_bf16(127.0f);
+    const size_t total_blocks = (static_cast<size_t>(N) * K) / 256;
+    for (size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* blk = raw + b * 136;
+        const float d = f16_to_f32(read_u16_le(blk));
+        const uint16_t scales_h = read_u16_le(blk + 2);
+        const uint8_t* scales_l = blk + 4;
+        const uint8_t* qs = blk + 8;
+        uint8_t* dst_b = out.weights.data() + b * 256;
+        uint32_t* dst_q = out.scale_zp.data() + b * 8;
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
+                           (((scales_h >> (2 * ib)) & 0x03) << 4);
+            const float dl = d * static_cast<float>(ls - 32);
+            const uint8_t* q = qs + ib * 16;
+            uint8_t* gw = dst_b + ib * 32;
+            if (dl > 0.0f) {
+                dst_q[ib] = pack_dq2_scale_zp(f32_to_bf16(dl), zp127);
+                for (int j = 0; j < 16; ++j) {
+                    gw[j]      = kIq4NlU8[q[j] & 0x0Fu];
+                    gw[j + 16] = kIq4NlU8[q[j] >> 4];
+                }
+            } else if (dl < 0.0f) {
+                // Keep dq2 scale strictly positive: (-dl) * ((127 - k) - 127) == dl * k
+                dst_q[ib] = pack_dq2_scale_zp(f32_to_bf16(-dl), zp127);
+                for (int j = 0; j < 16; ++j) {
+                    gw[j]      = static_cast<uint8_t>(254u - kIq4NlU8[q[j] & 0x0Fu]);
+                    gw[j + 16] = static_cast<uint8_t>(254u - kIq4NlU8[q[j] >> 4]);
+                }
+            } else {
+                dst_q[ib] = 0;
+                std::memset(gw, 0, 32);
+            }
+        }
+    }
+    return out;
 }
 
 Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32_t K) {

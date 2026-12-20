@@ -867,7 +867,9 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
     const uint32_t K_p0 = plane0_k_bytes_for(cfg.K, cfg.weight_bits);
     const uint32_t K_p1 = plane1_k_bytes_for(cfg.K, cfg.weight_bits);
-    const uint64_t plane1_base_off = cfg.offset_weight + static_cast<uint64_t>(cfg.N) * K_p0;
+    const uint64_t plane1_base_off = cfg.offset_weight_hi
+                                         ? cfg.offset_weight_hi
+                                         : (cfg.offset_weight + static_cast<uint64_t>(cfg.N) * K_p0);
     const uint32_t ng_total = cfg.K / cfg.group_size;
     const bool single_k = (tiling.tk == cfg.K);
 
@@ -1320,6 +1322,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         single.offset_scale_zp = cfg.projs[0].offset_scale_zp;
         single.tag_weight = cfg.projs[0].tag_weight;
         single.offset_weight = cfg.projs[0].offset_weight;
+        single.offset_weight_hi = cfg.projs[0].offset_weight_hi;
         single.patch_slot_id = cfg.projs[0].patch_slot_id;
         single.allow_k_outer_resident_y = cfg.allow_k_outer_resident_y;
         single.emit_barriers = cfg.emit_barriers;
@@ -1357,7 +1360,9 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         metas[p].max_core_n = *std::max_element(metas[p].core_n_len, metas[p].core_n_len + num_cores);
         metas[p].K_p0 = plane0_k_bytes_for(cfg.K, pr.weight_bits);
         metas[p].K_p1 = plane1_k_bytes_for(cfg.K, pr.weight_bits);
-        metas[p].plane1_off = pr.offset_weight + static_cast<uint64_t>(pr.N) * metas[p].K_p0;
+        metas[p].plane1_off = pr.offset_weight_hi
+                                  ? pr.offset_weight_hi
+                                  : (pr.offset_weight + static_cast<uint64_t>(pr.N) * metas[p].K_p0);
         metas[p].ng_total = cfg.K / pr.group_size;
         if (metas[p].K_p1 > 0) any_split_plane = true;
         max_p0 = std::max(max_p0, metas[p].K_p0);
@@ -1508,6 +1513,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             mm.tag_output = pr.tag_output; mm.offset_output = pr.offset_output;
             mm.tag_scale_zp = pr.tag_scale_zp; mm.offset_scale_zp = pr.offset_scale_zp;
             mm.tag_weight = pr.tag_weight; mm.offset_weight = pr.offset_weight;
+            mm.offset_weight_hi = pr.offset_weight_hi;
             mm.patch_slot_id = pr.patch_slot_id;
             mm.allow_k_outer_resident_y = cfg.allow_k_outer_resident_y;
             mm.emit_barriers = false;

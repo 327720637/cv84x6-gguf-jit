@@ -279,6 +279,9 @@ struct GqaAttentionConfig {
     uint8_t kv_write_tags[kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
     // Optional explicit scatter runs (for arbitrary mixed Prefill+Decode or B > 8 batches)
     std::vector<KvWriteRun> kv_write_runs;
+    // QSA sparse attention support: allow splitting KV-cache write from sparse-KV attention read
+    bool skip_kv_write = false;
+    bool kv_write_only = false;
 
     // Activation buffers (BF16)
     uint8_t tag_q = 4;
@@ -375,6 +378,7 @@ struct GdnCoreConfig {
     uint64_t conv_state_slot_stride = 0; // Byte stride between sequence slots in tag_conv_state
     uint64_t rec_state_slot_stride = 0;  // Byte stride between sequence slots in tag_rec_state
     bool rec_state_bf16 = false;         // Store recurrent_state S_T in DDR as BF16 (compute stays pure FP32 in LMEM!)
+    bool output_gate_sigmoid = false;    // False = silu(z) (Qwen3.5/3.6); True = sigmoid(z) (Qwen4/qwen4exp)
 
     // Native llama.cpp rs_replay speculative rollback support (zero checkpoint copy!)
     // When gdn_is_replay == true:

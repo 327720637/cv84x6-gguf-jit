@@ -57,14 +57,67 @@ struct MatchedMoeFfn {
     uint32_t ffn_shexp_size = 0;
 };
 
+struct MatchedHcMix {
+    bool active = false;
+    const ggml_tensor* w_norm = nullptr;        // [n_embd, hc] F32
+    const ggml_tensor* w_down = nullptr;        // [hc_dim, hc_lr] (when separate)
+    const ggml_tensor* w_inject = nullptr;      // [hc_dim, hc]    (when separate)
+    const ggml_tensor* w_down_inject = nullptr; // [hc_dim, hc_lr + hc] (when merged)
+    const ggml_tensor* w_up = nullptr;          // [hc_lr, hc_dim]
+    float rms_eps = 1e-6f;
+    uint32_t hc_mult = 0;
+    uint32_t hc_low_rank = 0;
+};
+
+struct MatchedQsaIndexer {
+    bool active = false;
+    const ggml_tensor* index_q_proj = nullptr;
+    const ggml_tensor* index_q_norm = nullptr;
+    const ggml_tensor* index_k_proj = nullptr;
+    const ggml_tensor* index_k_norm = nullptr;
+    const ggml_tensor* idx_cache = nullptr;     // Persistent indexer K cache base tensor
+    const ggml_tensor* idx_k_idxs = nullptr;    // I64 [M]
+    const ggml_tensor* pool_cells = nullptr;    // I32 [n_pool]
+    const ggml_tensor* pool_idxs = nullptr;     // I32 [kpool, n_pool]
+    const ggml_tensor* pool_mask = nullptr;     // F16 [n_pool, M]
+    const ggml_tensor* tail_idxs = nullptr;     // I32 [kpool - 1, M]
+    const ggml_tensor* new_pool_idxs = nullptr; // I32 [kpool, n_new] or [kpool*n_new]
+    const ggml_tensor* new_pool_rep = nullptr;  // I64 [n_new]
+    const ggml_tensor* new_pool_pos = nullptr;  // I32 [4*n_new]
+    uint32_t idx_n_heads = 0;
+    uint32_t idx_head_dim = 0;
+    uint32_t kpool = 0;
+    uint32_t top_k_tokens = 0;
+    float qk_norm_eps = 1e-6f;
+    RopeOpSpec rope;
+};
+
+struct MatchedPleLayer {
+    bool active = false;
+    const ggml_tensor* ple_key = nullptr;
+    const ggml_tensor* ple_value = nullptr;
+    const ggml_tensor* ple_norm_key = nullptr;
+    const ggml_tensor* ple_norm_query = nullptr;
+    const ggml_tensor* ple_norm_conv = nullptr;
+    const ggml_tensor* ple_conv1d = nullptr;
+    const ggml_tensor* ple_conv_states_all = nullptr;
+    uint32_t conv_kernel = 0;
+    uint32_t conv_dilation = 0;
+    float rms_eps = 1e-6f;
+};
+
 struct MatchedLlmLayer {
     bool is_gdn = false;
     bool is_moe = false;
+    bool is_hc = false;
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
 
-    // Pre-attention RMSNorm
+    // Pre-attention RMSNorm (standard Pre-Norm) OR Hyper-Connections Mixers (when is_hc)
     const ggml_tensor* attn_norm_w = nullptr;
     float attn_norm_eps = 1e-6f;
+    MatchedHcMix hc_attn;
+    MatchedHcMix hc_ffn;
+    MatchedPleLayer ple;
 
     // Full Attention fields (when !is_gdn)
     const ggml_tensor* wq = nullptr;
@@ -95,12 +148,16 @@ struct MatchedLlmLayer {
     uint32_t head_dim = 0;
     const ggml_tensor* wo = nullptr;
     const ggml_tensor* wo_b = nullptr;
+    MatchedQsaIndexer qsa;
 
     // GDN Linear Attention fields (when is_gdn)
     const ggml_tensor* gdn_wqkv = nullptr;
     const ggml_tensor* gdn_wz = nullptr;
+    const ggml_tensor* gdn_wqkv_z = nullptr;     // Optional merged [hidden, conv_dim + val_dim]
     const ggml_tensor* gdn_walpha = nullptr;
     const ggml_tensor* gdn_wbeta = nullptr;
+    const ggml_tensor* gdn_wbeta_alpha = nullptr;// Optional merged [hidden, 2 * num_v_heads]
+    bool gdn_output_gate_sigmoid = false;        // False = silu(z), True = sigmoid(z)
     const ggml_tensor* gdn_conv_w = nullptr;
     const ggml_tensor* gdn_dt_bias = nullptr;
     const ggml_tensor* gdn_ssm_a = nullptr;
@@ -184,6 +241,16 @@ struct MatchedLlmGraph {
     const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
     bool crop_before_last_ffn = false;          // True when llama/qwen2/qwen3 crops before last residual+FFN
     bool has_moe = false;                       // True when any layer is Sparse MoE
+    bool has_hc = false;                        // True when layers use Hyper-Connections wide residuals
+    uint32_t hc_mult = 1;
+    uint32_t hc_low_rank = 0;
+    MatchedHcMix hc_head;                       // Final Hyper-Connections mixer (replaces output_norm)
+    bool has_ple = false;                       // True when any layer has PLE N-gram embeddings
+    const ggml_tensor* ple_table_w = nullptr;   // Host lazy-mmap per_layer_tok_embd table
+    const ggml_tensor* ple_rows_ids = nullptr;  // I32 [ple_n_heads * M] row indices
+    float ple_table_scale = 1.0f;
+    uint32_t ple_head_dim = 0;
+    uint32_t ple_n_heads = 0;
     uint32_t hidden_size = 0;
     uint32_t M = 0;                             // Number of input tokens in this cgraph
     uint32_t n_outputs = 0;                     // Number of output tokens produced by output head

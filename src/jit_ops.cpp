@@ -2534,7 +2534,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
             // Step A: Pipelined V & K write for ALL (kh, s) BEFORE any KV reads (safe for multi-stream & unified KV)
             // Reuses k_blk_bf_addr[2] (for V), q_in_bf_addr[2] (for K_in), o_out_bf_addr[2] (for K_out) with zero extra LMEM!
-            {
+            if (!cfg.skip_kv_write) {
                 auto load_kv_a = [&](size_t idx, uint32_t slot) {
                     const auto& it = fa_items[idx];
                     const uint64_t kv_in_off = (static_cast<uint64_t>(it.s) * kv_total_dim +
@@ -2591,7 +2591,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
             // Step B: Fully overlapped multi-stream Q-Norm + RoPE + FlashAttention (+ Gate) across ALL (kh, s, blk)!
             // Eliminates 100% of inter-stream and single-block (kv_bucket <= 256) GDMA/TIU serialization!
-            {
+            if (!cfg.kv_write_only) {
                 const uint32_t num_kv_blocks = cfg.kv_bucket / B_kv;
 
                 auto load_q_and_gate = [&](size_t idx, uint32_t q_slot) {
@@ -2798,27 +2798,30 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 };
 
                 // Step A: Process K & V for all M tokens and write to KV cache
-                if (!cfg.kv_write_runs.empty()) {
-                    for (const auto& run : cfg.kv_write_runs) {
-                        for (uint32_t local = 0; local < run.tok_len; local += B_q) {
-                            uint32_t tm = std::min(B_q, run.tok_len - local);
-                            uint64_t kv_dst_off = kv_head_off +
-                                                  (run.cell_offset + static_cast<uint64_t>(local)) * D * 2ULL;
-                            emit_kv_write_chunk(run.tok_start + local, tm, kv_dst_off,
-                                                cfg.tag_kv_k_write, cfg.tag_kv_v_write);
+                if (!cfg.skip_kv_write) {
+                    if (!cfg.kv_write_runs.empty()) {
+                        for (const auto& run : cfg.kv_write_runs) {
+                            for (uint32_t local = 0; local < run.tok_len; local += B_q) {
+                                uint32_t tm = std::min(B_q, run.tok_len - local);
+                                uint64_t kv_dst_off = kv_head_off +
+                                                      (run.cell_offset + static_cast<uint64_t>(local)) * D * 2ULL;
+                                emit_kv_write_chunk(run.tok_start + local, tm, kv_dst_off,
+                                                    cfg.tag_kv_k_write, cfg.tag_kv_v_write);
+                            }
                         }
-                    }
-                } else {
-                    for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                        const uint8_t w_tag_k = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_k_write;
-                        const uint8_t w_tag_v = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_v_write;
-                        for (uint32_t local = 0; local < n_tps; local += B_q) {
-                            uint32_t tm = std::min(B_q, n_tps - local);
-                            uint64_t kv_dst_off = kv_head_off + static_cast<uint64_t>(local) * D * 2ULL;
-                            emit_kv_write_chunk(s * n_tps + local, tm, kv_dst_off, w_tag_k, w_tag_v);
+                    } else {
+                        for (uint32_t s = 0; s < cfg.n_streams; ++s) {
+                            const uint8_t w_tag_k = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_k_write;
+                            const uint8_t w_tag_v = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_v_write;
+                            for (uint32_t local = 0; local < n_tps; local += B_q) {
+                                uint32_t tm = std::min(B_q, n_tps - local);
+                                uint64_t kv_dst_off = kv_head_off + static_cast<uint64_t>(local) * D * 2ULL;
+                                emit_kv_write_chunk(s * n_tps + local, tm, kv_dst_off, w_tag_k, w_tag_v);
+                            }
                         }
                     }
                 }
+                if (cfg.kv_write_only) continue;
 
                 // Step B: For each stream & Q head in this GQA group, run Q-Norm + RoPE + FlashAttention (+ Gate)
                 for (uint32_t s = 0; s < cfg.n_streams; ++s) {
@@ -4303,8 +4306,12 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                 emit_lmem_rmsnorm_fp32(st, cfg.M, D, cfg.rms_eps, o_f[slot], nw_bc, red);
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cfg.M, D, z_f, z_bf[slot]);
                 emit_lmem_fp32_sigmoid(st, cfg.M, D, z_f, sig_f, t0, t1, t2, t3);
-                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, z_f, z_f, sig_f);
-                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, o_f[slot], o_f[slot], z_f);
+                if (!cfg.output_gate_sigmoid) {
+                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, z_f, z_f, sig_f);
+                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, o_f[slot], o_f[slot], z_f);
+                } else {
+                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cfg.M, D, o_f[slot], o_f[slot], sig_f);
+                }
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cfg.M, D, out_bf[slot], o_f[slot]);
             };
 
@@ -4374,8 +4381,12 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                                                        cfg.tag_act, z_off, z_bf));
                         emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, z_f, z_bf);
                         emit_lmem_fp32_sigmoid(st, tm, D, z_f, sig_f, t0, t1, t2, t3);
-                        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, D, z_f, z_f, sig_f);
-                        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, D, o_f, o_f, z_f);
+                        if (!cfg.output_gate_sigmoid) {
+                            emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, D, z_f, z_f, sig_f);
+                            emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, D, o_f, o_f, z_f);
+                        } else {
+                            emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, D, o_f, o_f, sig_f);
+                        }
 
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, D, z_bf, o_f);
                         st.emit_dma_tensor(make_l2s_2d(tm, D, val_dim, DmaFormat::Bf16,

@@ -270,6 +270,12 @@ Dq2PackedWeight repack_iq4nl_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint3
 // Repack IQ4_XS [N, K] -> compact 5-bit split-plane W5-g32 (K % 256 == 0)
 Dq2PackedWeight repack_iq4xs_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
+// Repack IQ4_NL [N, K] -> CV84X6 dq2 W8-g32 (exact non-linear LUT mapping, zp=127.0)
+Dq2PackedWeight repack_iq4nl_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack IQ4_XS [N, K] -> CV84X6 dq2 W8-g32 (exact non-linear LUT mapping, zp=127.0)
+Dq2PackedWeight repack_iq4xs_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
 // Repack FP32/FP16/BF16 [N, K] -> CV84X6 dq2 W8-g32 (high-precision uint8 asymmetric g32)
 Dq2PackedWeight repack_float_to_dq2_w8_g32(const float* data, uint32_t N, uint32_t K);
 

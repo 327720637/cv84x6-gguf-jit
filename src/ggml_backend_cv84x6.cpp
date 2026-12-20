@@ -6,6 +6,7 @@
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_mtp.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "cv84x6/jit_qwen4_primitives.hpp"
 #include "cv84x6/types.hpp"
 #include "cv84x6/vision.hpp"
 
@@ -687,6 +688,7 @@ struct PendingLogitsEntry {
 };
 struct MoeAuxLayerOffsets {
     uint64_t gdn_conv_w_off = 0;
+    uint64_t ple_conv_w_off = 0;
     uint64_t gdn_alpha_bf16_off = 0;
     uint64_t gdn_beta_bf16_off = 0;
     uint64_t router_w_bf16_off = 0;
@@ -752,6 +754,8 @@ struct Cv84x6BufferContext {
     std::unordered_map<uint64_t, KvTensorLayout> kv_layouts;
     // Registered GDN conv_states_all (r_l) layouts for transparent 4-row shadow state save/restore
     std::unordered_map<uint64_t, GdnConvTensorLayout> gdn_conv_layouts;
+    // Registered PLE conv_states_all (p_l) layouts for shadow zeroing on memory clear/reset
+    std::unordered_map<uint64_t, GdnConvTensorLayout> ple_conv_layouts;
     // Registered GDN ssm_states_all layouts for transparent BF16 <-> F32 prompt-cache save/restore
     std::unordered_map<uint64_t, GdnRecTensorLayout> gdn_rec_layouts;
 #ifdef CV84X6_ENABLE_BMLIB
@@ -769,6 +773,7 @@ struct Cv84x6BufferContext {
     std::unordered_map<uint64_t, std::vector<int32_t>> d2t_host_cache;
     // Shadow 4-row [4, conv_dim] F32 conv state buffer (llama.cpp allocates 3 rows)
     IonBuffer gdn_conv4_shadow;
+    IonBuffer ple_conv_shadow;
     std::unordered_map<uint64_t, uint64_t> gdn_conv4_offsets;
     // Unified MoE + GDN auxiliary ION pack (Tag 13: transposed conv_w, BF16 alpha/beta/router)
     std::unordered_map<uint64_t, MoeAuxPack> moe_aux_packs;
@@ -786,6 +791,7 @@ struct Cv84x6BufferContext {
         bf16_converted_weights.clear();
         d2t_host_cache.clear();
         moe_aux_packs.clear();
+        ple_conv_shadow.release();
         gdn_conv4_shadow.release();
         ion.release();
 #endif
@@ -989,6 +995,22 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
                     if (offset == 0 && size == ggml_nbytes(tensor)) {
                         ctx->gdn_conv4_shadow.zero();
                     }
+                }
+            }
+        }
+        if (ctx->ple_conv_shadow.valid() && value == 0) {
+            for (const auto& kv : ctx->ple_conv_layouts) {
+                const auto& pcl = kv.second;
+                if (off >= pcl.base_off && off + size <= pcl.end_off && pcl.r_row_bytes > 0) {
+                    const uint64_t rel = off - pcl.base_off;
+                    if ((rel % pcl.r_row_bytes) == 0 && (size % pcl.r_row_bytes) == 0) {
+                        const uint64_t row0 = rel / pcl.r_row_bytes;
+                        const uint64_t cnt = size / pcl.r_row_bytes;
+                        ctx->ple_conv_shadow.zero_range(
+                            static_cast<size_t>(pcl.shadow_base_off + row0 * pcl.shadow_slot_bytes),
+                            static_cast<size_t>(cnt * pcl.shadow_slot_bytes));
+                    }
+                    break;
                 }
             }
         }
@@ -1565,6 +1587,9 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         if (ctx->gdn_conv4_shadow.valid()) {
             ctx->gdn_conv4_shadow.zero();
         }
+        if (ctx->ple_conv_shadow.valid()) {
+            ctx->ple_conv_shadow.zero();
+        }
     }
 #else
     std::memset(ctx->host_mem.data(), value, ctx->host_mem.size());
@@ -1863,6 +1888,9 @@ struct CachedMoeDecodePlan {
     std::vector<int32_t> payload_kv_r_idx; // input index of kTagKvKRead (-1 if GDN/head)
     std::vector<int32_t> payload_kv_w_idx; // input index of kTagKvKWrite (-1 if GDN/head)
     std::vector<int32_t> payload_exp_idx;  // input index of first expert binding (-1 for step 0)
+    // Cached QSA long-context O(1) sparse post-gather FA + wo + HC + Router cmds per layer
+    std::vector<UploadedCmdBuffer> qsa_post_cmds;
+    uint32_t qsa_sparse_kv_bucket = 0;
 };
 
 struct CachedMoePrefillAttnPlan {
@@ -1879,6 +1907,9 @@ struct CachedMoePrefillAttnPlan {
     std::vector<UploadedCmdBuffer> attn_router_cmds;
     std::vector<UploadedCmdBuffer> shexp_cmds; // Static per-layer SharedExp (launched async before routing!)
     UploadedCmdBuffer head_cmd;                // Optional M=B batched OutputNorm + lm_head (for CB B=2..8)
+    UploadedCmdBuffer q4_hc_init_cmd;          // Optional Qwen4 HcInit
+    UploadedCmdBuffer q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
+    UploadedCmdBuffer q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
 };
 #endif
 
@@ -1909,13 +1940,28 @@ struct Cv84x6BackendContext {
     RopeFreqTable llm_rope_table;
     RopeFreqTable mtp_rope_table;
     RopeFreqTable vit_rope_table;
+    RopeFreqTable qsa_rope_table;
 
 #ifdef CV84X6_ENABLE_BMLIB
+    struct QsaIdxMirror {
+        std::vector<uint16_t> raw_k_bf16;
+        std::vector<uint16_t> pooled_k_bf16;
+        std::vector<int32_t> last_pool_cells;
+        std::vector<float> k_norm_f32;
+        IonBuffer kpool_packed_ion;
+        uint32_t kpool_packed_cap = 0;
+    };
+    std::unordered_map<const ggml_tensor*, QsaIdxMirror> qsa_idx_mirrors;
+    std::unordered_map<uint64_t, UploadedCmdBuffer> qsa_score_cmd_cache;
+
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;
     IonBuffer rope_mask_ion;
     IonBuffer logits_ion;
     IonBuffer router_ion;
+    IonBuffer qsa_kpool_ion;
+    IonBuffer qsa_scores_ion;
+    IonBuffer qsa_sparse_kv_ion;
     // Double-buffered mapped ION command pools for zero-copy MoE Prefill/CB wave pipelining!
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_bdc;
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_gdma;
@@ -3627,6 +3673,7 @@ bool map_ggml_embd_type(ggml_type tp, GgmlType& out) {
         case GGML_TYPE_F32: out = GgmlType::F32; return true;
         case GGML_TYPE_F16: out = GgmlType::F16; return true;
         case GGML_TYPE_BF16: out = GgmlType::BF16; return true;
+        case GGML_TYPE_IQ4_NL: out = GgmlType::IQ4_NL; return true;
         default: return false;
     }
 }
@@ -4033,16 +4080,22 @@ const MoeAuxPack& ensure_moe_aux_pack(Cv84x6BufferContext* wbuf0,
         if (l.is_gdn) {
             const uint32_t conv_dim = static_cast<uint32_t>(l.gdn_conv_w->ne[1]);
             o.gdn_conv_w_off = reserve(4ULL * conv_dim * sizeof(float));
-            if (is_float_w(l.gdn_walpha)) {
-                o.gdn_alpha_is_bf16 = true;
-                o.gdn_alpha_bf16_off = reserve(static_cast<size_t>(l.gdn_walpha->ne[0]) *
-                                               static_cast<size_t>(l.gdn_walpha->ne[1]) * sizeof(uint16_t));
+            if (l.gdn_wbeta_alpha == nullptr) {
+                if (is_float_w(l.gdn_walpha)) {
+                    o.gdn_alpha_is_bf16 = true;
+                    o.gdn_alpha_bf16_off = reserve(static_cast<size_t>(l.gdn_walpha->ne[0]) *
+                                                   static_cast<size_t>(l.gdn_walpha->ne[1]) * sizeof(uint16_t));
+                }
+                if (is_float_w(l.gdn_wbeta)) {
+                    o.gdn_beta_is_bf16 = true;
+                    o.gdn_beta_bf16_off = reserve(static_cast<size_t>(l.gdn_wbeta->ne[0]) *
+                                                  static_cast<size_t>(l.gdn_wbeta->ne[1]) * sizeof(uint16_t));
+                }
             }
-            if (is_float_w(l.gdn_wbeta)) {
-                o.gdn_beta_is_bf16 = true;
-                o.gdn_beta_bf16_off = reserve(static_cast<size_t>(l.gdn_wbeta->ne[0]) *
-                                              static_cast<size_t>(l.gdn_wbeta->ne[1]) * sizeof(uint16_t));
-            }
+        }
+        if (l.ple.active && l.ple.ple_conv1d != nullptr) {
+            const size_t hc_dim = static_cast<size_t>(g.hc_mult) * g.hidden_size;
+            o.ple_conv_w_off = reserve(static_cast<size_t>(l.ple.conv_kernel) * hc_dim * sizeof(float));
         }
         if (l.is_moe && is_float_w(l.moe.gate_inp_w)) {
             o.router_is_bf16 = true;
@@ -4076,6 +4129,21 @@ const MoeAuxPack& ensure_moe_aux_pack(Cv84x6BufferContext* wbuf0,
             aux_ion.upload(tmaj.data(), tmaj.size() * sizeof(float), static_cast<size_t>(o.gdn_conv_w_off));
             if (o.gdn_alpha_is_bf16) upload_float_as_bf16(l.gdn_walpha, o.gdn_alpha_bf16_off);
             if (o.gdn_beta_is_bf16) upload_float_as_bf16(l.gdn_wbeta, o.gdn_beta_bf16_off);
+        }
+        if (l.ple.active && l.ple.ple_conv1d != nullptr) {
+            const uint32_t K = l.ple.conv_kernel;
+            const size_t hc_dim = static_cast<size_t>(g.hc_mult) * g.hidden_size;
+            auto raw = fetch_tensor_as_f32_flat(l.ple.ple_conv1d);
+            std::vector<float> tmaj(static_cast<size_t>(K) * hc_dim, 0.0f);
+            for (size_t c = 0; c < hc_dim; ++c) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    const size_t src_idx = c * K + k;
+                    if (src_idx < raw.size()) {
+                        tmaj[static_cast<size_t>(k) * hc_dim + c] = raw[src_idx];
+                    }
+                }
+            }
+            aux_ion.upload(tmaj.data(), tmaj.size() * sizeof(float), static_cast<size_t>(o.ple_conv_w_off));
         }
         if (l.is_moe) {
             if (o.router_is_bf16) upload_float_as_bf16(l.moe.gate_inp_w, o.router_w_bf16_off);
@@ -6829,8 +6897,13 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
     return GGML_STATUS_SUCCESS;
 }
 
+#include "ggml_backend_qwen4_exec.inl"
+
 enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                            const MatchedLlmGraph& g) {
+    if (g.has_hc) {
+        return execute_matched_qwen4_llm_graph(ctx, g);
+    }
     if (g.has_moe) {
         return execute_matched_moe_llm_graph(ctx, g);
     }
@@ -10785,6 +10858,10 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                         break;
                     }
                 }
+                if (llm.has_hc && skip_get_rows &&
+                    (!llm.has_ple || (llm.ple_table_w && llm.ple_table_w->data != nullptr))) {
+                    prefix_end = 0;
+                }
                 cached = &insert_cgraph_llm_cache(*ctx, cgraph, n_nodes, prefix_end, std::move(llm));
             }
         }
@@ -11180,6 +11257,10 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 (op->src[0]->ne[0] % 16) == 0) {
                 return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta weights
             }
+            if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE &&
+                op->src[0]->ne[0] <= 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[3] == 1) {
+                return true; // Tiny F16 depthwise conv1d kernels (e.g. PLE conv1d [K, 1, hc_dim])
+            }
             // Accept ggml_conv_2d's mul_mat(reshape(IM2COL), patch_w) for fused ViT patch embedding!
             if ((op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
                 (op->src[0]->op == GGML_OP_IM2COL ||
@@ -11263,10 +11344,49 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 return true;
             }
             if (env_flag("CV84X6_NO_FUSED_GET_ROWS")) return false;
-            // Support direct-to-BF16 fused token_embd lookup on host quantized / F16 / BF16 tables!
+            // Support direct-to-BF16 fused token_embd / per_layer_token_embd lookup on host tables!
             GgmlType gt{};
             return op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
+                   op->src[0]->type == GGML_TYPE_IQ4_NL ||
                    map_ggml_quant_type(op->src[0]->type, gt);
+        }
+
+        case GGML_OP_REPEAT:
+            return op->src[0] && op->src[0]->type == op->type &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16 ||
+                    op->type == GGML_TYPE_BF16 || op->type == GGML_TYPE_I32);
+
+        case GGML_OP_SQRT:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
+
+        case GGML_OP_DSV4_HC_PRE:
+        case GGML_OP_DSV4_HC_POST:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
+
+        case GGML_OP_LIGHTNING_INDEXER:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
+                   op->src[0]->type == GGML_TYPE_F32;
+
+        case GGML_OP_TOP_K_MASK:
+            return op->src[0] && op->src[1] &&
+                   (op->type == GGML_TYPE_F32 || op->type == GGML_TYPE_F16);
+
+        case GGML_OP_CONV_2D_DW:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32 ||
+                    op->src[0]->type == GGML_TYPE_BF16) &&
+                   op->src[1]->type == GGML_TYPE_F32;
+
+        case GGML_OP_CUSTOM: {
+            struct CustomOpParamsView {
+                ggml_custom_op_t fun;
+                int n_tasks;
+                void* userdata;
+            };
+            CustomOpParamsView p{};
+            std::memcpy(&p, op->op_params, sizeof(p));
+            const char* id = (p.fun == nullptr) ? static_cast<const char*>(p.userdata) : nullptr;
+            return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0;
         }
 
         case GGML_OP_GLU:
@@ -11279,7 +11399,8 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             auto uop = ggml_get_unary_op(op);
             return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID ||
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
-                   uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_STEP;
+                   uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_STEP ||
+                   uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN;
         }
 
         case GGML_OP_SSM_CONV:
@@ -11299,23 +11420,38 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    (op_param_i32(op, 0) == 0 || op_param_i32(op, 0) == 1);
 
         default:
+            if (env_flag("CV84X6_GGML_DEBUG")) {
+                std::fprintf(stderr, "[cv84x6-ggml] supports_op=false op=%s type=%s src0=%s(%s) src1=%s(%s)\n",
+                             ggml_op_name(op->op), ggml_type_name(op->type),
+                             op->src[0] ? op->src[0]->name : "null",
+                             op->src[0] ? ggml_type_name(op->src[0]->type) : "-",
+                             op->src[1] ? op->src[1]->name : "null",
+                             op->src[1] ? ggml_type_name(op->src[1]->type) : "-");
+            }
             return false;
     }
 }
 
 bool cv84x6_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
-    (void)dev;
     if (!op) return false;
+    auto* dev_ctx = static_cast<Cv84x6DeviceContext*>(dev->context);
     auto on_dev = [](const ggml_tensor* t) {
         if (!t) return false;
         const ggml_tensor* b = t->view_src ? t->view_src : t;
         return b->buffer != nullptr && !ggml_backend_buffer_is_host(b->buffer);
     };
-    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID) {
+    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_CONV_2D_DW) {
         return on_dev(op->src[0]);
     }
     if (op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_GATED_DELTA_NET) {
         return on_dev(op->src[0]) || on_dev(op->src[1]);
+    }
+    if (op->op == GGML_OP_GET_ROWS && !env_flag("CV84X6_NO_FUSED_GET_ROWS") &&
+        dev_ctx && dev_ctx->active_ion_bytes.load() > 0 &&
+        op->src[0] && op->src[0]->buffer &&
+        op->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        ggml_backend_buffer_is_host(op->src[0]->buffer)) {
+        return true;
     }
     return false;
 }
