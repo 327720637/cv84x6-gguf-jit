@@ -85,6 +85,7 @@ struct MoeRouterConfig {
     bool weight_is_quantized = false;
     uint32_t weight_bits = 8;
     uint32_t group_size = 32;
+    uint16_t sym_zp_bf16 = 0;
 
     bool apply_gating_on_npu = true;
     MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
@@ -104,8 +105,87 @@ struct MoeRouterConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
-// Emit 4-core Router MatMul (+ optional FP32 Softmax/Sigmoid) into an existing MultiCoreCmdBuffer
+// Emit 1/2/4-core Router MatMul (+ optional FP32 Softmax/Sigmoid) into an existing MultiCoreCmdBuffer
 uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfig& cfg);
+
+// Expert-Major N-Sliced 3D MoE Weight Layout for hardware GDMA_gather (cmd_type=7, src_hstride <= 65535)
+// Stores W0 as [n_slices][E][slice_n, p0_kb], optional W1 as [n_slices][E][slice_n, p1_kb],
+// and Q as [n_slices][E][slice_n, ng * q_elem_bytes], where n_slices is a multiple of kCoreNum (4)
+// and slice_n = N / n_slices is a multiple of kNpuNum (16). Compatible with 1/2/4-core & Prefill/CB.
+struct MoeSlicedWeightLayout {
+    uint32_t n_slices = 0;        // 0 = legacy per-expert contiguous; >0 = N-sliced expert-major
+    uint32_t slice_n = 0;         // Rows per slice (N / n_slices, multiple of 16)
+    uint32_t n_experts = 0;       // E
+    uint32_t p0_kb = 0;           // Plane 0 bytes per row
+    uint32_t p1_kb = 0;           // Plane 1 bytes per row (W5/W6; 0 for W4/W8)
+    uint32_t ng = 0;              // K / group_size
+    uint32_t q_elem_bytes = 4;    // 4 (scale_zp) or 2 (compact sym scale_bf16)
+
+    uint64_t w0_base = 0;         // Offset of Plane 0 inside owning ION buffer
+    uint64_t w0_slice_stride = 0; // align256(E * w0_exp_stride)
+    uint64_t w0_exp_stride = 0;   // slice_n * p0_kb
+
+    uint64_t w1_base = 0;         // Offset of Plane 1 (if p1_kb > 0)
+    uint64_t w1_slice_stride = 0; // align256(E * w1_exp_stride)
+    uint64_t w1_exp_stride = 0;   // slice_n * p1_kb
+
+    uint64_t q_base = 0;          // Offset of scale(_zp)
+    uint64_t q_slice_stride = 0;  // align256(E * q_exp_stride)
+    uint64_t q_exp_stride = 0;    // slice_n * ng * q_elem_bytes
+
+    uint64_t total_bytes = 0;     // align4096 total ION size
+
+    bool enabled() const { return n_slices > 0; }
+};
+
+// Plan universal Expert-Major N-Sliced layout for any 3D MoE tensor [N, K, E] (returns false if ineligible).
+bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
+                                   uint32_t weight_bits, uint32_t group_size,
+                                   uint16_t sym_zp_bf16,
+                                   MoeSlicedWeightLayout& out);
+
+// On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1):
+//   Eliminates Host D2S/Top-K/S2D round-trip completely!
+//   Outputs EU-padded top_idx_eu [top_k * 8] U32 and top_w_eu [top_k * 8] F32 directly to DDR scratch.
+struct MoeRouterTopKConfig {
+    uint32_t hidden_size = 2048; // Multiple of 16
+    uint32_t n_experts = 256;    // >= 4
+    uint32_t top_k = 8;          // 1 <= top_k <= n_experts
+
+    bool weight_is_quantized = false;
+    uint32_t weight_bits = 8;
+    uint32_t group_size = 32;
+    uint16_t sym_zp_bf16 = 0;
+
+    MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
+    bool normalize_weights = true;
+    float norm_eps = 0.0f;
+    float clamp_min = 6.103515625e-5f;
+    float weights_scale = 1.0f;
+    bool has_exp_probs_bias = false;
+
+    uint8_t tag_input = 4;
+    uint8_t tag_weight = 9;
+    uint8_t tag_scale_zp = 9;
+    uint8_t tag_aux = 13;        // Holds static iota_u32 [E] and optional exp_probs_bias [E] F32
+    uint8_t tag_scratch = 4;     // Holds router_scores [E] F32, top_idx_eu [K*8] U32, top_w_eu [K*8] F32
+
+    uint64_t offset_input = 0;
+    uint64_t offset_weight = 0;
+    uint64_t offset_scale_zp = 0;
+    uint64_t offset_iota_u32 = 0;
+    uint64_t offset_exp_probs_bias = 0;
+    uint64_t offset_router_scores = 0;
+    uint64_t offset_top_idx_eu = 0;
+    uint64_t offset_top_w_eu = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t base_msg_id = 0x18;
+};
+
+uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
+                                    const MoeRouterTopKConfig& cfg,
+                                    uint16_t& msg);
 
 // 4-Core Shared Expert Scalar Gate:
 //   gate_out[m] = sigmoid(sum_k(fp32(X[m, k]) * w_gate[k]))  (FP32 [M])
@@ -165,6 +245,9 @@ struct MoeFfnDecodeConfig {
     uint32_t gate_bits = 4;
     uint32_t up_bits = 4;
     uint32_t down_bits = 5;
+    uint16_t gate_sym_zp = 0;
+    uint16_t up_sym_zp = 0;
+    uint16_t down_sym_zp = 0;
 
     std::vector<MoeDecodeExpertSlot> slots; // Active expert slots (typically top_k = 8)
 
@@ -182,6 +265,9 @@ struct MoeFfnDecodeConfig {
     uint32_t shexp_gate_bits = 8;
     uint32_t shexp_up_bits = 8;
     uint32_t shexp_down_bits = 8;
+    uint16_t shexp_gate_sym_zp = 0;
+    uint16_t shexp_up_sym_zp = 0;
+    uint16_t shexp_down_sym_zp = 0;
     uint8_t tag_shexp_weights = 9;
     uint64_t offset_shexp_gate_w = 0;
     uint64_t offset_shexp_gate_q = 0;
@@ -209,8 +295,71 @@ struct MoeFfnDecodeConfig {
     uint16_t base_msg_id = 0x18;
 };
 
-// Emit 4-core Sparse MoE FFN Decode (M=1) into an existing MultiCoreCmdBuffer
+// Emit 1/2/4-core Sparse MoE FFN Decode (M=1, host-routed) into an existing MultiCoreCmdBuffer
 uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDecodeConfig& cfg);
+
+// On-Chip GDMA_gather Sparse MoE FFN Decode (M=1, Zero Host-Route & 1-Launch Chaining!):
+//   Reads active expert indices from DDR (top_idx_eu) into LMEM and uses hardware DMA_gather (cmd_type=7)
+//   directly on Expert-Major N-Sliced DDR tensors (100% contiguous bandwidth, 0 tag-shifting).
+struct MoeFfnOnChipDecodeConfig {
+    uint32_t hidden_size = 2048; // Multiple of 64
+    uint32_t ffn_exp_size = 512; // Multiple of 64
+    uint32_t n_experts = 256;
+    uint32_t top_k = 8;
+    uint32_t group_size = 32;
+    uint32_t gate_bits = 4;
+    uint32_t up_bits = 4;
+    uint32_t down_bits = 5;
+    uint16_t gate_sym_zp = 0;
+    uint16_t up_sym_zp = 0;
+    uint16_t down_sym_zp = 0;
+
+    uint8_t tag_weights = 9;
+    MoeSlicedWeightLayout gate_sliced;
+    MoeSlicedWeightLayout up_sliced;
+    MoeSlicedWeightLayout down_sliced;
+
+    // On-chip Top-K outputs (written by emit_moe_router_topk_4core into tag_act scratch)
+    uint8_t tag_routing = 4;
+    uint64_t offset_top_idx_eu = 0; // [top_k * 8] U32 (32B aligned per slot)
+    uint64_t offset_top_w_eu = 0;   // [top_k * 8] F32 (32B aligned per slot)
+
+    // Optional Shared Expert (all in tag_shexp_weights)
+    bool has_shared_expert = false;
+    bool has_shared_gate = false;
+    uint32_t ffn_shexp_size = 512;
+    uint32_t shexp_gate_bits = 8;
+    uint32_t shexp_up_bits = 8;
+    uint32_t shexp_down_bits = 8;
+    uint16_t shexp_gate_sym_zp = 0;
+    uint16_t shexp_up_sym_zp = 0;
+    uint16_t shexp_down_sym_zp = 0;
+    uint8_t tag_shexp_weights = 9;
+    uint64_t offset_shexp_gate_w = 0;
+    uint64_t offset_shexp_gate_q = 0;
+    uint64_t offset_shexp_up_w = 0;
+    uint64_t offset_shexp_up_q = 0;
+    uint64_t offset_shexp_down_w = 0;
+    uint64_t offset_shexp_down_q = 0;
+    uint64_t offset_shexp_gate_inp = 0;
+
+    // Activation scratch buffers in tag_act
+    uint8_t tag_act = 4;
+    uint64_t offset_norm_x = 0;
+    uint64_t offset_hidden = 0;
+    uint64_t offset_out = UINT64_MAX;
+    uint64_t offset_moe_swiglu = 0;
+    uint64_t offset_shexp_swiglu = 0;
+    bool fuse_residual_add = true;
+    uint32_t max_phase2_tn = 256;
+
+    bool emit_start_barrier = false;
+    bool emit_end_barrier = true;
+};
+
+uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
+                                          const MoeFfnOnChipDecodeConfig& cfg,
+                                          uint16_t& msg);
 
 // 4-Core Bucketed Sparse MoE FFN for Prefill & Continuous Batching (M >= 1):
 //   1. 4-core on-NPU 16-lane Gather: norm_x[M, hidden] -> packed_in[M * top_k, hidden]
@@ -226,8 +375,11 @@ struct MoeFfnPrefillConfig {
     uint32_t gate_bits = 4;
     uint32_t up_bits = 4;
     uint32_t down_bits = 5;
+    uint16_t gate_sym_zp = 0;
+    uint16_t up_sym_zp = 0;
+    uint16_t down_sym_zp = 0;
 
-    // 3D Expert Weight Bases & Uniform Per-Expert Strides in tag_weights
+    // 3D Expert Weight Bases & Uniform Per-Expert Strides in tag_weights (legacy contiguous layout)
     uint8_t tag_weights = 9;
     uint64_t base_gate_w = 0;
     uint64_t base_gate_q = 0;
@@ -239,6 +391,11 @@ struct MoeFfnPrefillConfig {
     uint64_t base_down_q = 0;
     uint64_t stride_down = 0;
 
+    // Optional Expert-Major N-Sliced layouts (when enabled(), overrides base_* / stride_* above)
+    MoeSlicedWeightLayout gate_sliced;
+    MoeSlicedWeightLayout up_sliced;
+    MoeSlicedWeightLayout down_sliced;
+
     // Optional Shared Expert (in tag_weights)
     bool has_shared_expert = false;
     bool has_shared_gate = false;
@@ -246,6 +403,9 @@ struct MoeFfnPrefillConfig {
     uint32_t shexp_gate_bits = 8;
     uint32_t shexp_up_bits = 8;
     uint32_t shexp_down_bits = 8;
+    uint16_t shexp_gate_sym_zp = 0;
+    uint16_t shexp_up_sym_zp = 0;
+    uint16_t shexp_down_sym_zp = 0;
     uint64_t offset_shexp_gate_w = 0;
     uint64_t offset_shexp_gate_q = 0;
     uint64_t offset_shexp_up_w = 0;
@@ -313,6 +473,9 @@ struct MoeScratchLayout {
     uint64_t shexp_out = 0;     // [M, hidden] BF16 (M > 1)
     uint64_t shexp_gate_f = 0;  // [M] F32
     uint64_t routing_w_t = 0;   // [top_k, M] F32 transposed routing weights for batched Stage 4
+    uint64_t router_scores = 0; // [max_E] F32 on-chip router scores (M=1 1-launch)
+    uint64_t top_idx_eu = 0;    // [top_k * 8] U32 on-chip Top-K indices (M=1 1-launch)
+    uint64_t top_w_eu = 0;      // [top_k * 8] F32 on-chip Top-K weights (M=1 1-launch)
     uint64_t total_bytes = 0;
 };
 

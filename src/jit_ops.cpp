@@ -3058,9 +3058,10 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                            (static_cast<uint64_t>(row) * conv_dim + seg_ch_off) * 4ULL;
                 };
                 // Load conv_w[0..3] ONCE per segment and reuse across all n_seqs slots!
+                const uint8_t conv_w_tag = (cfg.tag_conv_w != 0) ? cfg.tag_conv_w : cfg.tag_weights;
                 for (uint32_t k = 0; k < 4u; ++k) {
                     st.emit_dma_tensor(make_s2l_2d(kNpuNum, w16, w16, DmaFormat::Fp32,
-                                                   cfg.tag_weights, weight_off(k), w_buf[k]),
+                                                   conv_w_tag, weight_off(k), w_buf[k]),
                                        PatchRole::Weight, PatchRole::None, cfg.slot_conv_w);
                 }
 
@@ -3182,9 +3183,10 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
                     const uint32_t ch = seg_ch_off + local_ch;
 
                     // Load & lane-broadcast all 4 conv_w rows ONCE per segment!
+                    const uint8_t conv_w_tag = (cfg.tag_conv_w != 0) ? cfg.tag_conv_w : cfg.tag_weights;
                     for (uint32_t k = 0; k < 4u; ++k) {
                         st.emit_dma_tensor(make_s2l_2d(1u, tw, conv_dim, DmaFormat::Fp32,
-                                                       cfg.tag_weights,
+                                                       conv_w_tag,
                                                        cfg.offset_conv_w + (static_cast<uint64_t>(k) * conv_dim + ch) * 4ULL,
                                                        w0),
                                            PatchRole::Weight, PatchRole::None, cfg.slot_conv_w);

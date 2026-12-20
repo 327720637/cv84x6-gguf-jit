@@ -615,6 +615,99 @@ TEST_CASE(test_multi_fullnet_wire_payload_ncores) {
     ASSERT_TRUE(threw);
 }
 
+TEST_CASE(test_dma_gather_and_cmp_desc_encoding) {
+    // 1. DmaGatherDesc (cmd_type=7, 96B, silicon-verified BM1684X2 regdef.py layout)
+    DmaGatherDesc g;
+    g.stride_enable = 1;
+    g.cmd_id_dep = 42;
+    g.src_data_format = DmaFormat::Int32;
+    g.src_hstride = 1024;
+    g.src_cstride = 256;
+    g.dst_cstride = 256;
+    g.dst_hstride = 256;
+    g.src_csize = 128;
+    g.src_hsize = 256;
+    g.src_wsize = 256;
+    g.dst_csize = 128;
+    g.dst_hsize = 1;
+    g.dst_wsize = 256;
+    g.index_csize = 1;
+    g.index_hsize = 1;
+    g.src_addr = make_tagged_addr(7, 0x123400ULL);
+    g.dst_addr = 0x10000ULL;   // LMEM dst
+    g.index_addr = 0x2000ULL;  // LMEM index
+    auto gb = g.encode();
+    ASSERT_EQ(gb.size(), 96u);
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 1, 1), 1u);       // stride_enable
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 32, 5), 7u);      // cmd_type = DMA_gather
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 41, 4), static_cast<uint64_t>(DmaFormat::Int32));
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 64, 21), 42u);    // cmd_id_dep
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 128, 32), 256u);  // src_cstride
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 160, 16), 1024u); // src_hstride
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 192, 32), 256u);  // dst_cstride
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 224, 16), 256u);  // dst_hstride
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 336, 16), 128u);  // src_csize l16
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 352, 32), 256u);  // src_hsize
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 384, 16), 256u);  // src_wsize
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 400, 16), 128u);  // dst_csize l16
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 416, 32), 1u);    // dst_hsize
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 448, 16), 256u);  // dst_wsize
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 464, 16), 1u);    // index_csize l16
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 480, 32), 1u);    // index_hsize
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 512, 45), make_tagged_addr(7, 0x123400ULL));
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 576, 45), 0x10000ULL);
+    ASSERT_EQ(read_bits(gb.data(), gb.size(), 640, 45), 0x2000ULL);
+
+    // CoreCmdStream::emit_dma_gather registers PatchRole::Weight slot and increments cmd_id
+    CoreCmdStream cs;
+    uint32_t gid = cs.emit_dma_gather(g, PatchRole::Weight, PatchRole::None, 7);
+    ASSERT_EQ(gid, 1u);
+    ASSERT_EQ(cs.gdma_cmd_count(), 1u);
+    ASSERT_EQ(cs.patch_slots().size(), 1u);
+    ASSERT_TRUE(cs.patch_slots()[0].role == PatchRole::Weight);
+    ASSERT_EQ(cs.patch_slots()[0].slot_id, 7u);
+    ASSERT_EQ(cs.patch_slots()[0].is_dst, false);
+    ASSERT_EQ(cs.patch_slots()[0].base_addr45, make_tagged_addr(7, 0x123400ULL));
+
+    // 2. CmpDesc (tsk_typ=13, CMP_SE=24, 64B)
+    CmpDesc cmp;
+    cmp.cmd_short = 1;
+    cmp.cmd_id_dep = make_op_dep(3);
+    cmp.tsk_eu_typ = CmpEuType::Se;
+    cmp.opt_opd0_prec = TiuPrec::Fp32;
+    cmp.opt_opd2_prec = TiuPrec::Fp32;
+    cmp.opt_opd2_const = 1;
+    cmp.opt_opd3_const = 0;
+    cmp.opt_opd0_sign = 1;
+    cmp.res0_n = 1;
+    cmp.res0_c = 1;
+    cmp.res0_h = 1;
+    cmp.res0_w = 256;
+    cmp.res0_addr = 0x1000;
+    cmp.res1_addr = 0x1400;
+    cmp.opd0_addr = 0x2000;
+    cmp.opd1_addr = 0x3000;
+    cmp.opd2_addr = 0xFF7FFFFFu; // -FLT_MAX
+    cmp.opd3_addr = 0x4000;
+    auto cb = cmp.encode();
+    ASSERT_EQ(cb.size(), 64u);
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 41, 4), 13u);     // tsk_typ = CMP
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 45, 5), 24u);     // tsk_eu_typ = SE
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 52, 1), 1u);      // opt_opd2_const
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 53, 1), 0u);      // opt_opd3_const
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 176, 16), 256u);  // res0_w
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 192, 32), 0x1000u);
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 224, 32), 0x1400u);
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 256, 32), 0x2000u);
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 288, 32), 0x3000u);
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 320, 32), 0xFF7FFFFFu);
+    ASSERT_EQ(read_bits(cb.data(), cb.size(), 352, 32), 0x4000u);
+
+    uint32_t bid = cs.emit_cmp(cmp);
+    ASSERT_EQ(bid, 1u);
+    ASSERT_EQ(cs.bdc_cmd_count(), 1u);
+}
+
 int main() {
     return test_fw::run_all("test_isa");
 }

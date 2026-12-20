@@ -141,6 +141,14 @@ enum class ReduceEuType : uint8_t {
     PowerSum = 4,
 };
 
+enum class CmpEuType : uint8_t {
+    GtAndSg = 22,
+    Sg = 23,
+    Se = 24,
+    LtAndSl = 25,
+    Sl = 26,
+};
+
 enum class ShortStride : uint8_t {
     AlignEu = 0,
     Compact = 1,
@@ -247,6 +255,53 @@ struct DmaMatrixDesc {
 
     uint64_t src_addr = 0;
     uint64_t dst_addr = 0;
+
+    uint32_t default_lanemask1 = 0xFFFFFFFFu;
+    uint32_t default_lanemask2 = 0xFFFFFFFFu;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 2b. DMA_gather (96 bytes = 768 bits) — hardware indirect gather along H (cmd_type = 7)
+struct DmaGatherDesc {
+    static constexpr size_t kSize = 96;
+    static constexpr size_t kSrcAddrBitOffset = 512;
+    static constexpr size_t kDstAddrBitOffset = 576;
+    static constexpr size_t kIndexAddrBitOffset = 640;
+
+    uint8_t intr_en = 0;
+    uint8_t stride_enable = 1;
+    uint8_t nchw_copy = 0;
+    uint8_t cmd_short = 0;
+    uint8_t cmd_type = 7;          // DMA_gather opcode = 0x7
+    uint8_t sp_func = 0;           // 0 = gdma.gather
+    uint8_t fill_constant_en = 0;  // 1 = fill constant_value for out-of-range index
+    DmaFormat src_data_format = DmaFormat::Int32;
+    uint32_t cmd_id_dep = 0;       // 21-bit (bit 20 = enable)
+    uint8_t break_point = 0;
+    uint32_t constant_value = 0;
+
+    uint32_t src_cstride = 0;      // in elements
+    uint16_t src_hstride = 0;      // in elements (16-bit hardware field, <= 65535)
+    uint32_t dst_cstride = 0;      // in elements
+    uint16_t dst_hstride = 0;      // in elements (16-bit hardware field, <= 65535)
+    uint32_t index_cstride = 0;    // in uint32 elements
+    uint32_t start_point = 0;      // index base offset
+
+    uint32_t src_csize = 1;        // 32-bit split: l16 @ 336, h16 @ 176
+    uint32_t src_hsize = 1;        // 32-bit @ 352
+    uint16_t src_wsize = 1;        // 16-bit @ 384
+
+    uint32_t dst_csize = 1;        // 32-bit split: l16 @ 400, h16 @ 240
+    uint32_t dst_hsize = 1;        // 32-bit @ 416
+    uint16_t dst_wsize = 1;        // 16-bit @ 448
+
+    uint32_t index_csize = 1;      // 32-bit split: l16 @ 464, h16 @ 320
+    uint32_t index_hsize = 1;      // 32-bit @ 480
+
+    uint64_t src_addr = 0;         // 45-bit tagged address @ 512
+    uint64_t dst_addr = 0;         // 45-bit tagged address @ 576
+    uint64_t index_addr = 0;       // 45-bit tagged address @ 640
 
     uint32_t default_lanemask1 = 0xFFFFFFFFu;
     uint32_t default_lanemask2 = 0xFFFFFFFFu;
@@ -527,6 +582,51 @@ struct ReduceDesc {
     std::array<uint8_t, kSize> encode() const;
 };
 
+// 9b. sCMP (64 bytes = 512 bits) — Compare & Select (CMP_SE/SG/SL, tsk_typ = 13)
+struct CmpDesc {
+    static constexpr size_t kSize = 64;
+
+    uint8_t cmd_short = 1;
+    uint8_t sym_range = 0;
+    uint16_t op_code = 0;
+    uint32_t cmd_id_dep = 0;
+    uint8_t dbg_mode = 0;
+    uint8_t tsk_typ = 13; // CMP opcode = 13
+    CmpEuType tsk_eu_typ = CmpEuType::Se;
+    uint8_t opt_opd0_const = 0;
+    uint8_t opt_opd1_const = 0;
+    uint8_t opt_opd2_const = 0;
+    uint8_t opt_opd3_const = 0;
+    uint8_t pwr_step = 0;
+    uint8_t intr_en = 0;
+
+    TiuPrec opt_opd0_prec = TiuPrec::Fp32;
+    TiuPrec opt_opd2_prec = TiuPrec::Int32;
+    ShortStride short_opd0_str = ShortStride::AlignEu;
+    ShortStride short_opd1_str = ShortStride::AlignEu;
+    uint8_t opt_opd2_sign = 1;
+    uint8_t opt_opd0_sign = 1;
+
+    uint16_t res0_n = 1;
+    uint16_t res0_c = 1;
+    uint16_t res0_h = 1;
+    uint16_t res0_w = 1;
+
+    uint32_t res0_addr = 0;
+    uint32_t res1_addr = 0;
+    uint32_t opd0_addr = 0;
+    uint32_t opd1_addr = 0;
+    uint32_t opd2_addr = 0;
+    uint32_t opd3_addr = 0;
+
+    uint16_t opd1_n_str = 0;
+    uint16_t opd1_c_str = 0;
+    uint16_t opd1_h_str = 0;
+    uint16_t opd1_w_str = 0;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
 // 10. SYS (16 bytes = 128 bits) — send_msg / wait_msg / end
 struct TiuSysDesc {
     static constexpr size_t kSize = 16;
@@ -717,6 +817,7 @@ public:
     uint32_t emit_ar(ArDesc desc, bool keep_dep = false);
     uint32_t emit_sfu(SfuDesc desc, bool keep_dep = false);
     uint32_t emit_reduce(ReduceDesc desc, bool keep_dep = false);
+    uint32_t emit_cmp(CmpDesc desc, bool keep_dep = false);
     uint32_t emit_tiu_sys(TiuSysDesc desc);
 
     // Emit GDMA descriptors (auto-sets cmd_id_dep and records optional PatchSlots)
@@ -726,6 +827,11 @@ public:
                              uint32_t slot_id = 0,
                              bool keep_dep = false);
     uint32_t emit_dma_matrix(DmaMatrixDesc desc,
+                             PatchRole src_role = PatchRole::None,
+                             PatchRole dst_role = PatchRole::None,
+                             uint32_t slot_id = 0,
+                             bool keep_dep = false);
+    uint32_t emit_dma_gather(DmaGatherDesc desc,
                              PatchRole src_role = PatchRole::None,
                              PatchRole dst_role = PatchRole::None,
                              uint32_t slot_id = 0,

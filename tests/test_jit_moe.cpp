@@ -1,4 +1,5 @@
 #include "cv84x6/jit_moe.hpp"
+#include "cv84x6/gguf.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
@@ -903,6 +904,154 @@ TEST_CASE(emit_moe_prefill_wave_split_shexp_and_cb_bucketing) {
         }
         ASSERT_EQ(total_assigned, 64u);
         ASSERT_EQ(max_bucket_m, 8u); // hot experts 0..3 hit by all 8 tokens -> read weight ONCE!
+    }
+}
+
+TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
+    // 1. plan_moe_sliced_weight_layout across Qwen3.6 (W4/W5/W6/W8, 4B & 2B scale) & OLMoE
+    struct Shape { uint32_t E, N, K, bits; uint16_t zp; };
+    const Shape shapes[] = {
+        {256,  512, 2048, 4, 0},          // Qwen3.6 gate/up W4 4B
+        {256,  512, 2048, 4, kSymZpQ4_0}, // Qwen3.6 gate/up W4 2B sym
+        {256,  512, 2048, 5, 0},          // Qwen3.6 gate/up W5
+        {256,  512, 2048, 6, 0},          // Qwen3.6 gate/up W6
+        {256,  512, 2048, 8, kSymZpQ8_0}, // Qwen3.6 gate/up W8 2B sym
+        {256, 2048,  512, 4, kSymZpQ4_0}, // Qwen3.6 down W4 2B sym
+        {256, 2048,  512, 5, 0},          // Qwen3.6 down W5
+        { 64, 1024, 2048, 4, 0},          // OLMoE gate/up W4
+        { 64, 2048, 1024, 6, 0},          // OLMoE down W6
+    };
+    for (const auto& s : shapes) {
+        MoeSlicedWeightLayout lay;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(s.N, s.K, s.E, s.bits, 32, s.zp, lay));
+        ASSERT_TRUE(lay.enabled());
+        ASSERT_EQ(lay.n_slices % 4u, 0u);
+        ASSERT_EQ(lay.slice_n % 16u, 0u);
+        ASSERT_EQ(lay.n_slices * lay.slice_n, s.N);
+        // Hardware DMA_gather 16-bit src_hstride <= 65535 (INT32 elements => <= 256 KiB per expert slice)
+        ASSERT_TRUE(lay.w0_exp_stride / 4u <= 65535u);
+        ASSERT_TRUE(lay.q_exp_stride / 4u <= 65535u);
+        if (lay.w1_exp_stride > 0) {
+            ASSERT_TRUE(lay.w1_exp_stride / 4u <= 65535u);
+        }
+        const uint32_t expected_qb = (s.zp != 0) ? 2u : 4u;
+        ASSERT_EQ(lay.q_elem_bytes, expected_qb);
+        ASSERT_EQ(lay.q_exp_stride, static_cast<uint64_t>(lay.slice_n) * (s.K / 32u) * expected_qb);
+    }
+
+    // 2. On-Chip Iterative Top-K Router across Softmax/Sigmoid/SoftmaxWeight, bias, and 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (MoeGatingFunc gf : {MoeGatingFunc::Softmax, MoeGatingFunc::Sigmoid, MoeGatingFunc::SoftmaxWeight}) {
+            for (bool bias : {false, true}) {
+                MultiCoreCmdBuffer cmd(nc);
+                MoeRouterTopKConfig rcfg;
+                rcfg.hidden_size = 2048;
+                rcfg.n_experts = (gf == MoeGatingFunc::Sigmoid) ? 64u : 256u;
+                rcfg.top_k = 8;
+                rcfg.gating_func = gf;
+                rcfg.normalize_weights = (gf != MoeGatingFunc::SoftmaxWeight);
+                rcfg.has_exp_probs_bias = bias;
+                rcfg.weights_scale = (gf == MoeGatingFunc::Sigmoid) ? 2.5f : 1.0f;
+                rcfg.norm_eps = 1e-20f;
+                uint16_t msg = 0x18;
+                uint32_t peak = emit_moe_router_topk_4core(cmd, rcfg, msg);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                }
+                for (uint32_t c = nc; c < kCoreNum; ++c) {
+                    ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                }
+            }
+        }
+    }
+
+    // 3. On-Chip GDMA_gather 1-Launch MoE Decode across 1/2/4 cores, W4/W5/W6/W8, 4B/2B sym scale, shared expert
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t bits : {4u, 5u, 6u, 8u}) {
+            const uint16_t zp = (bits == 4u) ? kSymZpQ4_0 : (bits == 8u ? kSymZpQ8_0 : 0u);
+            MultiCoreCmdBuffer cmd(nc);
+            MoeFfnOnChipDecodeConfig cfg;
+            cfg.hidden_size = 2048;
+            cfg.ffn_exp_size = 512;
+            cfg.n_experts = 256;
+            cfg.top_k = 8;
+            cfg.group_size = 32;
+            cfg.gate_bits = bits;
+            cfg.up_bits = bits;
+            cfg.down_bits = bits;
+            cfg.gate_sym_zp = zp;
+            cfg.up_sym_zp = zp;
+            cfg.down_sym_zp = zp;
+            ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 256, bits, 32, zp, cfg.gate_sliced));
+            ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 256, bits, 32, zp, cfg.up_sliced));
+            ASSERT_TRUE(plan_moe_sliced_weight_layout(2048, 512, 256, bits, 32, zp, cfg.down_sliced));
+            cfg.has_shared_expert = true;
+            cfg.has_shared_gate = true;
+            cfg.ffn_shexp_size = 512;
+            cfg.shexp_gate_bits = 8;
+            cfg.shexp_up_bits = 8;
+            cfg.shexp_down_bits = 8;
+            cfg.shexp_gate_sym_zp = kSymZpQ8_0;
+            cfg.shexp_up_sym_zp = kSymZpQ8_0;
+            cfg.shexp_down_sym_zp = kSymZpQ8_0;
+            uint16_t msg = 0x18;
+            uint32_t peak = emit_moe_ffn_decode_onchip_4core(cmd, cfg, msg);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20);
+            }
+            for (uint32_t c = nc; c < kCoreNum; ++c) {
+                ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+            }
+        }
+    }
+
+    // 4. N-sliced Prefill & CB small-bucket emission on 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MoeRoutingParams rp;
+        rp.n_experts = 64;
+        rp.top_k = 8;
+        rp.gating_func = MoeGatingFunc::Softmax;
+        rp.normalize_weights = true;
+        std::vector<float> logits(8 * 64, -3.0f);
+        for (uint32_t m = 0; m < 8; ++m) {
+            for (uint32_t k = 0; k < 8; ++k) {
+                logits[m * 64 + ((m * 3 + k) % 16)] = 5.0f - 0.2f * static_cast<float>(k);
+            }
+        }
+        auto route = moe_route_tokens(logits.data(), 8, rp, false, nullptr, 64);
+
+        MoeFfnPrefillConfig pc;
+        pc.M = 8;
+        pc.hidden_size = 2048;
+        pc.ffn_exp_size = 512;
+        pc.gate_bits = 4; pc.up_bits = 4; pc.down_bits = 4;
+        pc.gate_sym_zp = kSymZpQ4_0; pc.up_sym_zp = kSymZpQ4_0; pc.down_sym_zp = kSymZpQ4_0;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 64, 4, 32, kSymZpQ4_0, pc.gate_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(512, 2048, 64, 4, 32, kSymZpQ4_0, pc.up_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(2048, 512, 64, 4, 32, kSymZpQ4_0, pc.down_sliced));
+        auto scr = plan_moe_scratch_layout(8, 2048, 512, 8, 0);
+        pc.offset_packed_in = scr.packed_in;
+        pc.offset_packed_swiglu = scr.packed_swiglu;
+        pc.offset_packed_out = scr.packed_out;
+        pc.offset_routing_w_t = scr.routing_w_t;
+        MultiCoreCmdBuffer cmd(nc);
+        uint32_t peak = emit_moe_ffn_prefill_4core(cmd, pc, route);
+        ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < nc; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20);
+        }
+        for (uint32_t c = nc; c < kCoreNum; ++c) {
+            ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+        }
     }
 }
 

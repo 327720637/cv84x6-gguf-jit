@@ -82,6 +82,19 @@ struct LayerQuantSpec {
     uint32_t alpha_bits = 8;
     uint32_t beta_bits = 8;
     uint32_t ssm_out_bits = 8;
+    // Optional 2B symmetric scale zero-point (0 = 4B scale_zp; 0x4100=Q4_0, 0x4300=Q8_0)
+    uint16_t q_sym_zp = 0;
+    uint16_t k_sym_zp = 0;
+    uint16_t v_sym_zp = 0;
+    uint16_t o_sym_zp = 0;
+    uint16_t gate_sym_zp = 0;
+    uint16_t up_sym_zp = 0;
+    uint16_t down_sym_zp = 0;
+    uint16_t qkv_sym_zp = 0;
+    uint16_t z_sym_zp = 0;
+    uint16_t alpha_sym_zp = 0;
+    uint16_t beta_sym_zp = 0;
+    uint16_t ssm_out_sym_zp = 0;
 
     bool operator==(const LayerQuantSpec& o) const {
         return is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
@@ -89,7 +102,13 @@ struct LayerQuantSpec {
                up_bits == o.up_bits && down_bits == o.down_bits &&
                qkv_bits == o.qkv_bits && z_bits == o.z_bits &&
                alpha_bits == o.alpha_bits && beta_bits == o.beta_bits &&
-               ssm_out_bits == o.ssm_out_bits && group_size == o.group_size;
+               ssm_out_bits == o.ssm_out_bits && group_size == o.group_size &&
+               q_sym_zp == o.q_sym_zp && k_sym_zp == o.k_sym_zp &&
+               v_sym_zp == o.v_sym_zp && o_sym_zp == o.o_sym_zp &&
+               gate_sym_zp == o.gate_sym_zp && up_sym_zp == o.up_sym_zp &&
+               down_sym_zp == o.down_sym_zp && qkv_sym_zp == o.qkv_sym_zp &&
+               z_sym_zp == o.z_sym_zp && alpha_sym_zp == o.alpha_sym_zp &&
+               beta_sym_zp == o.beta_sym_zp && ssm_out_sym_zp == o.ssm_out_sym_zp;
     }
 };
 
@@ -181,6 +200,7 @@ struct TransformerLayerConfig {
     bool gdn_alpha_is_bf16 = false; // True when ssm_alpha.weight is BF16/F32 (converted to BF16)
     bool gdn_beta_is_bf16 = false;  // True when ssm_beta.weight is BF16/F32 (converted to BF16)
     uint8_t gdn_aux_bf16_tag = 16;  // Tag for BF16-converted GDN aux weights (alpha/beta/conv_w)
+    uint8_t gdn_conv_w_tag = 0;     // 0 = kTagLayerWeights (legacy); non-zero = explicit tag (e.g. Tag 13)
     uint32_t gdn_num_k_heads = 16;
     uint32_t gdn_num_v_heads = 32;
     uint32_t gdn_head_dim = 128;
@@ -238,6 +258,7 @@ struct OutputHeadConfig {
     uint32_t vocab_size = 151936;
     uint32_t lm_head_bits = 8;
     uint32_t group_size = 32;
+    uint16_t lm_head_sym_zp = 0;
     float rms_eps = 1e-6f;
     bool has_output_bias = false;
 
@@ -293,6 +314,9 @@ size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                                   const LayerWeightOffsets& w,
                                   uint64_t conv_state_layer_off,
                                   uint64_t rec_state_layer_off);
+
+// Emit output_norm + lm_head (+ optional output bias) into an existing MultiCoreCmdBuffer
+void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg, uint16_t& msg);
 
 // Generate finalized 1/2/4-core output_norm + lm_head command buffer (M=1)
 MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg,

@@ -447,6 +447,100 @@ TEST_CASE(test_real_qwen3_06b_gguf_if_present) {
     }
 }
 
+TEST_CASE(test_sym_scale_2b_q4_0_q8_0_bit_exact) {
+    std::mt19937 rng(20261220);
+    const uint32_t N = 16, K = 512;
+
+    // 1. Q4_0: 2B compact symmetric scale must match 4B scale_zp bit-for-bit
+    std::vector<uint8_t> raw_q40((N * K / 32) * 18, 0);
+    for (size_t b = 0; b < N * K / 32; ++b) {
+        uint16_t d = f32_to_f16(0.01f + 0.0007f * static_cast<float>(b % 37));
+        std::memcpy(raw_q40.data() + b * 18, &d, 2);
+        for (int i = 0; i < 16; ++i) raw_q40[b * 18 + 2 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    auto p40_4b = repack_q4_0_to_dq2_w4_g32(raw_q40.data(), N, K, false);
+    auto p40_2b = repack_q4_0_to_dq2_w4_g32(raw_q40.data(), N, K, true);
+    ASSERT_TRUE(!p40_4b.has_sym_scale_2b());
+    ASSERT_EQ(p40_4b.scale_elem_bytes(), 4u);
+    ASSERT_TRUE(p40_2b.has_sym_scale_2b());
+    ASSERT_EQ(p40_2b.sym_zp_bf16, kSymZpQ4_0);
+    ASSERT_EQ(p40_2b.scale_elem_bytes(), 2u);
+    ASSERT_EQ(p40_2b.scale_bf16.size(), static_cast<size_t>(N) * (K / 32));
+    ASSERT_TRUE(p40_2b.scale_zp.empty());
+    ASSERT_TRUE(p40_2b.weights == p40_4b.weights);
+    auto sim40_4b = simulate_dq2_to_f32(p40_4b);
+    auto sim40_2b = simulate_dq2_to_f32(p40_2b);
+    ASSERT_EQ(sim40_4b.size(), sim40_2b.size());
+    for (size_t i = 0; i < sim40_4b.size(); ++i) {
+        ASSERT_EQ(sim40_4b[i], sim40_2b[i]);
+    }
+
+    // 2. Q8_0: 2B compact symmetric scale must match 4B scale_zp bit-for-bit
+    std::vector<uint8_t> raw_q80((N * K / 32) * 34, 0);
+    for (size_t b = 0; b < N * K / 32; ++b) {
+        uint16_t d = f32_to_f16(0.005f + 0.0003f * static_cast<float>(b % 29));
+        std::memcpy(raw_q80.data() + b * 34, &d, 2);
+        for (int i = 0; i < 32; ++i) raw_q80[b * 34 + 2 + i] = static_cast<uint8_t>(rng() & 0xFFu);
+    }
+    auto p80_4b = repack_q8_0_to_dq2_w8_g32(raw_q80.data(), N, K, false);
+    auto p80_2b = repack_q8_0_to_dq2_w8_g32(raw_q80.data(), N, K, true);
+    ASSERT_TRUE(p80_2b.has_sym_scale_2b());
+    ASSERT_EQ(p80_2b.sym_zp_bf16, kSymZpQ8_0);
+    ASSERT_EQ(p80_2b.scale_elem_bytes(), 2u);
+    ASSERT_EQ(p80_2b.scale_bf16.size(), static_cast<size_t>(N) * (K / 32));
+    ASSERT_TRUE(p80_2b.scale_zp.empty());
+    ASSERT_TRUE(p80_2b.weights == p80_4b.weights);
+    auto sim80_4b = simulate_dq2_to_f32(p80_4b);
+    auto sim80_2b = simulate_dq2_to_f32(p80_2b);
+    for (size_t i = 0; i < sim80_4b.size(); ++i) {
+        ASSERT_EQ(sim80_4b[i], sim80_2b[i]);
+    }
+
+    // 3. Parallel repack API with RepackOptions{compact_sym_scale=true} (N=1024 exercises multi-thread path)
+    const uint32_t Np = 1024, Kp = 256;
+    std::vector<uint8_t> raw_q40_p((Np * Kp / 32) * 18, 0);
+    std::vector<uint8_t> raw_q80_p((Np * Kp / 32) * 34, 0);
+    for (size_t b = 0; b < Np * Kp / 32; ++b) {
+        uint16_t d4 = f32_to_f16(0.02f + 0.0005f * static_cast<float>(b % 31));
+        std::memcpy(raw_q40_p.data() + b * 18, &d4, 2);
+        for (int i = 0; i < 16; ++i) raw_q40_p[b * 18 + 2 + i] = static_cast<uint8_t>((b * 13 + i * 7) & 0xFFu);
+        uint16_t d8 = f32_to_f16(0.01f + 0.0002f * static_cast<float>(b % 23));
+        std::memcpy(raw_q80_p.data() + b * 34, &d8, 2);
+        for (int i = 0; i < 32; ++i) raw_q80_p[b * 34 + 2 + i] = static_cast<uint8_t>((b * 17 + i * 5) & 0xFFu);
+    }
+    auto ref40_p = repack_q4_0_to_dq2_w4_g32(raw_q40_p.data(), Np, Kp, true);
+    auto ref80_p = repack_q8_0_to_dq2_w8_g32(raw_q80_p.data(), Np, Kp, true);
+    RepackOptions opt;
+    opt.compact_sym_scale = true;
+    GgufTensorInfo info40;
+    info40.name = "test.q4_0";
+    info40.ndim = 2;
+    info40.gguf_dims = {Kp, Np};
+    info40.shape = {Np, Kp};
+    info40.type = GgmlType::Q4_0;
+    info40.data = raw_q40_p.data();
+    info40.nbytes = raw_q40_p.size();
+    auto par40 = repack_tensor_to_dq2_parallel(info40, 4, opt);
+    ASSERT_TRUE(par40.has_sym_scale_2b());
+    ASSERT_EQ(par40.sym_zp_bf16, kSymZpQ4_0);
+    ASSERT_TRUE(par40.scale_bf16 == ref40_p.scale_bf16);
+    ASSERT_TRUE(par40.weights == ref40_p.weights);
+
+    GgufTensorInfo info80;
+    info80.name = "test.q8_0";
+    info80.ndim = 2;
+    info80.gguf_dims = {Kp, Np};
+    info80.shape = {Np, Kp};
+    info80.type = GgmlType::Q8_0;
+    info80.data = raw_q80_p.data();
+    info80.nbytes = raw_q80_p.size();
+    auto par80 = repack_tensor_to_dq2_parallel(info80, 4, opt);
+    ASSERT_TRUE(par80.has_sym_scale_2b());
+    ASSERT_EQ(par80.sym_zp_bf16, kSymZpQ8_0);
+    ASSERT_TRUE(par80.scale_bf16 == ref80_p.scale_bf16);
+    ASSERT_TRUE(par80.weights == ref80_p.weights);
+}
+
 int main() {
     return test_fw::run_all("test_gguf");
 }

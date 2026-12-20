@@ -15,6 +15,7 @@ struct Dq2MatMulConfig {
     uint32_t group_size = 32;     // 32 / 64 / 128 / 256 (for W6, each u32 holds 2 packed BF16 g=16 scales)
     uint32_t weight_bits = 4;     // 4 (W4), 5 (compact Q5_K), 6 (compact Q6_K), or 8 (W8)
     bool weight_signed = false;   // false = uint4/uint8 (standard dq2)
+    uint16_t sym_zp_bf16 = 0;     // 0 = 4B scale_zp; non-zero (e.g. 0x4100/0x4300) = 2B scale_bf16 + LMEM expand
 
     // Tagged DDR addressing (defaults to Weight-as-Input Tags 4..7)
     uint8_t tag_input = 4;
@@ -43,6 +44,14 @@ struct Dq2MatMulConfig {
     uint16_t start_msg_id = 0x18;
     uint16_t end_msg_id = 0x18;
     uint64_t offset_weight_hi = 0; // Optional explicit Plane-1 base for sliced W5/W6 merged weights
+
+    // Optional per-core N-sliced weight addressing (for MoE expert-major sliced tensors)
+    bool weight_per_core_sliced = false; // If true: core c reads from offset_* + c*core_stride + local_n
+    uint64_t weight_core_stride = 0;
+    uint64_t weight_hi_core_stride = 0;
+    uint64_t scale_core_stride = 0;
+    uint32_t out_n_stride = 0;     // 0 = cfg.N; >0 = full output DDR row stride
+    uint32_t out_n_offset = 0;     // Starting column offset in output DDR row
 };
 
 struct Dq2MatMulTilingInfo {
@@ -80,6 +89,7 @@ struct Dq2MultiProjSpec {
     uint64_t offset_bias = 0;
     uint32_t bias_slot_id = 0;
     uint64_t offset_weight_hi = 0; // Optional explicit Plane-1 base for sliced W5/W6 merged weights
+    uint16_t sym_zp_bf16 = 0;      // 0 = 4B scale_zp; non-zero = 2B symmetric scale_bf16
 };
 
 struct Dq2MultiMatMulConfig {
@@ -106,6 +116,8 @@ struct Dq2FusedSwiGluConfig {
     uint32_t gate_bits = 4;
     uint32_t up_bits = 4;
     bool weight_signed = false;
+    uint16_t gate_sym_zp_bf16 = 0;
+    uint16_t up_sym_zp_bf16 = 0;
 
     uint8_t tag_input = 4;
     uint8_t tag_output = 4;
@@ -115,12 +127,25 @@ struct Dq2FusedSwiGluConfig {
     uint64_t offset_input = 0;
     uint64_t offset_output = 0;
     uint64_t offset_gate_w = 0;
+    uint64_t offset_gate_w_hi = 0;
     uint64_t offset_gate_q = 0;
     uint64_t offset_up_w = 0;
+    uint64_t offset_up_w_hi = 0;
     uint64_t offset_up_q = 0;
 
     uint32_t slot_gate = 0;
     uint32_t slot_up = 0;
+
+    // Optional per-core N-sliced weight addressing (for MoE expert-major sliced tensors)
+    bool weight_per_core_sliced = false;
+    uint64_t gate_w_core_stride = 0;
+    uint64_t gate_whi_core_stride = 0;
+    uint64_t gate_q_core_stride = 0;
+    uint64_t up_w_core_stride = 0;
+    uint64_t up_whi_core_stride = 0;
+    uint64_t up_q_core_stride = 0;
+    uint32_t out_n_stride = 0;
+    uint32_t out_n_offset = 0;
 
     bool emit_barriers = false;
     uint16_t start_msg_id = 0x18;
@@ -192,9 +217,12 @@ MultiCoreCmdBuffer jit_dq2_matmul_4core(const Dq2MatMulConfig& cfg,
 
 // Low-level LMEM online bit-unpack + dq2 dequant for W4/W5/W6/W8 into BF16 dq_lmem [1, tn, 1, tk].
 // Shared by jit_matmul and jit_moe (for W5/W6, dq_lmem temporarily aliases unpack scratch).
+// When sym_zp_bf16 != 0 (W4/W8 symmetric 2B scale mode), q_lmem holds compact [tn, tk/group_size]
+// uint16_t scale_bf16 which is expanded in-place to uint32_t (scale_bf16 << 16 | sym_zp_bf16) before dq2.
 void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                                    uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                                    uint32_t w_lo_lmem, uint32_t w_hi_lmem,
-                                   uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem);
+                                   uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem,
+                                   uint16_t sym_zp_bf16 = 0);
 
 } // namespace cv84x6

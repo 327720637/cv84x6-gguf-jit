@@ -1605,7 +1605,8 @@ Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_
     return out;
 }
 
-Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K,
+                                          bool compact_sym_scale) {
     if (K == 0 || (K % 32) != 0) {
         throw std::invalid_argument("Q4_0 K must be a positive multiple of 32");
     }
@@ -1616,14 +1617,24 @@ Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
     out.weight_bits = 4;
     out.weight_signed = false;
     out.weights.resize(static_cast<size_t>(N) * (K / 2), 0);
-    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32), 0);
-
-    const uint16_t zp8 = f32_to_bf16(8.0f);
     const size_t nb = (static_cast<size_t>(N) * K) / 32;
+    if (compact_sym_scale) {
+        out.sym_zp_bf16 = kSymZpQ4_0;
+        out.scale_bf16.resize(nb, 0);
+    } else {
+        out.scale_zp.resize(nb, 0);
+    }
+
+    const uint16_t zp8 = kSymZpQ4_0;
     for (size_t b = 0; b < nb; ++b) {
         const uint8_t* blk = raw + b * 18;
         float d = f16_to_f32(read_u16_le(blk));
-        out.scale_zp[b] = pack_dq2_scale_zp(f32_to_bf16(d), zp8);
+        const uint16_t d_bf16 = f32_to_bf16(d);
+        if (compact_sym_scale) {
+            out.scale_bf16[b] = d_bf16;
+        } else {
+            out.scale_zp[b] = pack_dq2_scale_zp(d_bf16, zp8);
+        }
         const uint8_t* qs = blk + 2;
         uint8_t q[32];
         for (int i = 0; i < 16; ++i) {
@@ -1679,7 +1690,8 @@ Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
     return out;
 }
 
-Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K,
+                                          bool compact_sym_scale) {
     if (K == 0 || (K % 32) != 0) {
         throw std::invalid_argument("Q8_0 K must be a positive multiple of 32");
     }
@@ -1690,14 +1702,24 @@ Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32
     out.weight_bits = 8;
     out.weight_signed = false;
     out.weights.resize(static_cast<size_t>(N) * K, 0);
-    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32), 0);
-
-    const uint16_t zp128 = f32_to_bf16(128.0f);
     const size_t nb = (static_cast<size_t>(N) * K) / 32;
+    if (compact_sym_scale) {
+        out.sym_zp_bf16 = kSymZpQ8_0;
+        out.scale_bf16.resize(nb, 0);
+    } else {
+        out.scale_zp.resize(nb, 0);
+    }
+
+    const uint16_t zp128 = kSymZpQ8_0;
     for (size_t b = 0; b < nb; ++b) {
         const uint8_t* blk = raw + b * 34;
         float d = f16_to_f32(read_u16_le(blk));
-        out.scale_zp[b] = pack_dq2_scale_zp(f32_to_bf16(d), zp128);
+        const uint16_t d_bf16 = f32_to_bf16(d);
+        if (compact_sym_scale) {
+            out.scale_bf16[b] = d_bf16;
+        } else {
+            out.scale_zp[b] = pack_dq2_scale_zp(d_bf16, zp128);
+        }
         const int8_t* qs = reinterpret_cast<const int8_t*>(blk + 2);
         uint8_t* dst_w = out.weights.data() + b * 32;
         for (int i = 0; i < 32; ++i) {
@@ -2104,9 +2126,9 @@ Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info, const RepackOpt
         case GgmlType::Q6_K:
             return opts.compact_q6k ? repack_q6k_to_dq2_w6_g16(info.data, N, K)
                                     : repack_q6k_to_dq2_w8_g32(info.data, N, K);
-        case GgmlType::Q4_0: return repack_q4_0_to_dq2_w4_g32(info.data, N, K);
+        case GgmlType::Q4_0: return repack_q4_0_to_dq2_w4_g32(info.data, N, K, opts.compact_sym_scale);
         case GgmlType::Q4_1: return repack_q4_1_to_dq2_w4_g32(info.data, N, K);
-        case GgmlType::Q8_0: return repack_q8_0_to_dq2_w8_g32(info.data, N, K);
+        case GgmlType::Q8_0: return repack_q8_0_to_dq2_w8_g32(info.data, N, K, opts.compact_sym_scale);
         case GgmlType::F32:
         case GgmlType::F16:
         case GgmlType::BF16: {
@@ -2162,7 +2184,15 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
     const size_t p1_off = out.plane1_byte_offset();
     const size_t ng = out.num_groups();
     out.weights.resize(static_cast<size_t>(N) * (p0_kb + p1_kb));
-    out.scale_zp.resize(static_cast<size_t>(N) * ng);
+    if (opts.compact_sym_scale && info.type == GgmlType::Q4_0) {
+        out.sym_zp_bf16 = kSymZpQ4_0;
+        out.scale_bf16.resize(static_cast<size_t>(N) * ng);
+    } else if (opts.compact_sym_scale && info.type == GgmlType::Q8_0) {
+        out.sym_zp_bf16 = kSymZpQ8_0;
+        out.scale_bf16.resize(static_cast<size_t>(N) * ng);
+    } else {
+        out.scale_zp.resize(static_cast<size_t>(N) * ng);
+    }
 
     const uint32_t chunk = div_up(N, static_cast<uint32_t>(num_threads));
     std::vector<std::thread> threads;
@@ -2183,8 +2213,13 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
                 std::memcpy(out.weights.data() + p1_off + static_cast<size_t>(r0) * p1_kb,
                             part.weights.data() + rows * p0_kb, rows * p1_kb);
             }
-            std::memcpy(out.scale_zp.data() + static_cast<size_t>(r0) * ng,
-                        part.scale_zp.data(), part.scale_zp.size() * sizeof(uint32_t));
+            if (out.has_sym_scale_2b()) {
+                std::memcpy(out.scale_bf16.data() + static_cast<size_t>(r0) * ng,
+                            part.scale_bf16.data(), part.scale_bf16.size() * sizeof(uint16_t));
+            } else {
+                std::memcpy(out.scale_zp.data() + static_cast<size_t>(r0) * ng,
+                            part.scale_zp.data(), part.scale_zp.size() * sizeof(uint32_t));
+            }
         });
     }
     for (auto& th : threads) th.join();
@@ -2274,13 +2309,15 @@ std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
     }
 
     const uint32_t kb = packed.plane0_k_bytes();
+    const bool sym2b = packed.has_sym_scale_2b();
     for (uint32_t n = 0; n < packed.N; ++n) {
         const uint8_t* wrow = packed.weights.data() + static_cast<size_t>(n) * kb;
-        const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;
+        const uint32_t* qrow = sym2b ? nullptr : (packed.scale_zp.data() + static_cast<size_t>(n) * ng);
+        const uint16_t* srow = sym2b ? (packed.scale_bf16.data() + static_cast<size_t>(n) * ng) : nullptr;
         float* orow = out.data() + static_cast<size_t>(n) * packed.K;
         for (uint32_t g = 0; g < ng; ++g) {
-            uint16_t zp_bf16 = static_cast<uint16_t>(qrow[g] & 0xFFFFu);
-            uint16_t sc_bf16 = static_cast<uint16_t>((qrow[g] >> 16) & 0xFFFFu);
+            uint16_t zp_bf16 = sym2b ? packed.sym_zp_bf16 : static_cast<uint16_t>(qrow[g] & 0xFFFFu);
+            uint16_t sc_bf16 = sym2b ? srow[g] : static_cast<uint16_t>((qrow[g] >> 16) & 0xFFFFu);
             float zp = bf16_to_f32(zp_bf16);
             float sc = bf16_to_f32(sc_bf16);
             for (uint32_t i = 0; i < packed.group_size; ++i) {

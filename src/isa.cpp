@@ -102,6 +102,57 @@ std::array<uint8_t, DmaMatrixDesc::kSize> DmaMatrixDesc::encode() const {
     return w.bytes();
 }
 
+std::array<uint8_t, DmaGatherDesc::kSize> DmaGatherDesc::encode() const {
+    BitWriter<kSize> w;
+    w.set<0, 1>(intr_en);
+    w.set<1, 1>(stride_enable);
+    w.set<2, 1>(nchw_copy);
+    w.set<3, 1>(cmd_short);
+    w.set<32, 5>(cmd_type);
+    w.set<37, 3>(sp_func);
+    w.set<40, 1>(fill_constant_en);
+    w.set<41, 4>(static_cast<uint64_t>(src_data_format));
+    w.set<64, 21>(cmd_id_dep);
+    w.set<87, 1>(break_point);
+    w.set<96, 32>(constant_value);
+
+    w.set<128, 32>(src_cstride);
+    const uint32_t src_hs_word =
+        (static_cast<uint32_t>(src_hstride) & 0xFFFFu) | (src_csize & 0xFFFF0000u);
+    w.set<160, 32>(src_hs_word);
+
+    w.set<192, 32>(dst_cstride);
+    const uint32_t dst_hs_word =
+        (static_cast<uint32_t>(dst_hstride) & 0xFFFFu) | (dst_csize & 0xFFFF0000u);
+    w.set<224, 32>(dst_hs_word);
+
+    w.set<256, 32>(index_cstride);
+    w.set<288, 32>(start_point);
+
+    w.set<320, 16>((index_csize >> 16) & 0xFFFFu);
+    w.set<336, 16>(src_csize & 0xFFFFu);
+    w.set<352, 32>(src_hsize);
+    w.set<384, 16>(src_wsize);
+
+    w.set<400, 16>(dst_csize & 0xFFFFu);
+    w.set<416, 32>(dst_hsize);
+    w.set<448, 16>(dst_wsize);
+
+    w.set<464, 16>(index_csize & 0xFFFFu);
+    w.set<480, 32>(index_hsize);
+
+    w.set<512, 32>(src_addr & 0xFFFFFFFFULL);
+    w.set<544, 13>((src_addr >> 32) & 0x1FFFULL);
+    w.set<576, 32>(dst_addr & 0xFFFFFFFFULL);
+    w.set<608, 13>((dst_addr >> 32) & 0x1FFFULL);
+    w.set<640, 32>(index_addr & 0xFFFFFFFFULL);
+    w.set<672, 13>((index_addr >> 32) & 0x1FFFULL);
+
+    w.set<704, 32>(default_lanemask1);
+    w.set<736, 32>(default_lanemask2);
+    return w.bytes();
+}
+
 DmaSysDesc DmaSysDesc::send_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_bdc_id) {
     DmaSysDesc d;
     d.cmd_short = 1;
@@ -369,6 +420,44 @@ std::array<uint8_t, ReduceDesc::kSize> ReduceDesc::encode() const {
     return w.bytes();
 }
 
+std::array<uint8_t, CmpDesc::kSize> CmpDesc::encode() const {
+    BitWriter<kSize> w;
+    w.set<0, 1>(cmd_short);
+    w.set<1, 1>(sym_range);
+    w.set<2, 15>(op_code);
+    w.set<17, 23>(cmd_id_dep);
+    w.set<40, 1>(dbg_mode);
+    w.set<41, 4>(tsk_typ);
+    w.set<45, 5>(static_cast<uint64_t>(tsk_eu_typ));
+    w.set<50, 1>(opt_opd0_const);
+    w.set<51, 1>(opt_opd1_const);
+    w.set<52, 1>(opt_opd2_const);
+    w.set<53, 1>(opt_opd3_const);
+    w.set<59, 4>(pwr_step);
+    w.set<63, 1>(intr_en);
+    w.set<64, 3>(static_cast<uint64_t>(opt_opd0_prec));
+    w.set<67, 3>(static_cast<uint64_t>(opt_opd2_prec));
+    w.set<70, 3>(static_cast<uint64_t>(short_opd0_str));
+    w.set<73, 3>(static_cast<uint64_t>(short_opd1_str));
+    w.set<126, 1>(opt_opd2_sign);
+    w.set<127, 1>(opt_opd0_sign);
+    w.set<128, 16>(res0_n);
+    w.set<144, 16>(res0_c);
+    w.set<160, 16>(res0_h);
+    w.set<176, 16>(res0_w);
+    w.set<192, 32>(res0_addr);
+    w.set<224, 32>(res1_addr);
+    w.set<256, 32>(opd0_addr);
+    w.set<288, 32>(opd1_addr);
+    w.set<320, 32>(opd2_addr);
+    w.set<352, 32>(opd3_addr);
+    w.set<384, 16>(opd1_n_str);
+    w.set<400, 16>(opd1_c_str);
+    w.set<416, 16>(opd1_h_str);
+    w.set<432, 16>(opd1_w_str);
+    return w.bytes();
+}
+
 TiuSysDesc TiuSysDesc::send_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_gdma_id) {
     TiuSysDesc d;
     d.tsk_typ = 15;
@@ -497,6 +586,13 @@ uint32_t CoreCmdStream::emit_reduce(ReduceDesc desc, bool keep_dep) {
     return bdc_id_;
 }
 
+uint32_t CoreCmdStream::emit_cmp(CmpDesc desc, bool keep_dep) {
+    assert(!finalized_);
+    if (!keep_dep) desc.cmd_id_dep = make_op_dep(current_gdma_dep_for_bdc());
+    append_bdc(desc.encode());
+    return bdc_id_;
+}
+
 uint32_t CoreCmdStream::emit_tiu_sys(TiuSysDesc desc) {
     assert(!finalized_);
     append_bdc(desc.encode());
@@ -526,6 +622,28 @@ uint32_t CoreCmdStream::emit_dma_tensor(DmaTensorDesc desc,
 }
 
 uint32_t CoreCmdStream::emit_dma_matrix(DmaMatrixDesc desc,
+                                        PatchRole src_role,
+                                        PatchRole dst_role,
+                                        uint32_t slot_id,
+                                        bool keep_dep) {
+    assert(!finalized_);
+    if (!keep_dep) desc.cmd_id_dep = make_op_dep(current_bdc_dep_for_gdma());
+    uint32_t byte_off = static_cast<uint32_t>(gdma_size());
+    if (src_role != PatchRole::None) {
+        patch_slots_.push_back(PatchSlot{
+            core_id_, byte_off, /*is_dst=*/false, src_role, slot_id, desc.src_addr & kAddrMask45
+        });
+    }
+    if (dst_role != PatchRole::None) {
+        patch_slots_.push_back(PatchSlot{
+            core_id_, byte_off, /*is_dst=*/true, dst_role, slot_id, desc.dst_addr & kAddrMask45
+        });
+    }
+    append_gdma(desc.encode());
+    return gdma_id_;
+}
+
+uint32_t CoreCmdStream::emit_dma_gather(DmaGatherDesc desc,
                                         PatchRole src_role,
                                         PatchRole dst_role,
                                         uint32_t slot_id,

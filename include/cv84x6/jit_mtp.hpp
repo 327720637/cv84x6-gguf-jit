@@ -113,6 +113,7 @@ struct MtpPrologueConfig {
     bool eh_is_bf16 = false;
     uint32_t eh_bits = 4;
     uint32_t eh_group_size = 32;
+    uint16_t eh_sym_zp = 0;
     bool has_eh_bias = false;
 
     uint8_t tag_act = kTagActNeuron;
@@ -171,6 +172,7 @@ struct MtpGraphConfig {
     bool lm_head_is_bf16 = false;
     uint32_t lm_head_bits = 4;
     uint32_t lm_head_group_size = 32;
+    uint16_t lm_head_sym_zp = 0;
     bool has_lm_head_bias = false;
     uint64_t offset_lm_head_w = 0;
     uint64_t offset_lm_head_q = 0;

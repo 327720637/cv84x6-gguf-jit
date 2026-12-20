@@ -661,6 +661,7 @@ uint32_t emit_mtp_prologue_4core(MultiCoreCmdBuffer& cmd_buf,
         mm.group_size = cfg.eh_group_size;
         mm.weight_bits = cfg.eh_bits;
         mm.weight_signed = false;
+        mm.sym_zp_bf16 = cfg.eh_sym_zp;
         mm.tag_input = cfg.tag_act;
         mm.offset_input = cfg.offset_eh_concat;
         mm.tag_output = cfg.tag_act;
@@ -734,6 +735,8 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
         fsg.gate_bits = lc.quant.gate_bits;
         fsg.up_bits = lc.quant.up_bits;
         fsg.weight_signed = false;
+        fsg.gate_sym_zp_bf16 = lc.quant.gate_sym_zp;
+        fsg.up_sym_zp_bf16 = lc.quant.up_sym_zp;
         fsg.tag_input = kTagActNeuron;
         fsg.offset_input = lc.neuron.norm;
         fsg.tag_output = kTagActNeuron;
@@ -756,6 +759,7 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
         mg.N = lc.ffn_size;
         mg.group_size = lc.quant.group_size;
         mg.weight_bits = lc.quant.gate_bits;
+        mg.sym_zp_bf16 = lc.quant.gate_sym_zp;
         mg.tag_input = kTagActNeuron;
         mg.offset_input = lc.neuron.norm;
         mg.tag_output = kTagActNeuron;
@@ -770,6 +774,7 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
 
         Dq2MatMulConfig mu = mg;
         mu.weight_bits = lc.quant.up_bits;
+        mu.sym_zp_bf16 = lc.quant.up_sym_zp;
         mu.offset_output = lc.neuron.up;
         mu.offset_weight = lc.weights.up_w;
         mu.offset_scale_zp = lc.weights.up_q;
@@ -799,6 +804,7 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
         md.group_size = lc.quant.group_size;
         md.weight_bits = lc.quant.down_bits;
         md.weight_signed = false;
+        md.sym_zp_bf16 = lc.quant.down_sym_zp;
         md.tag_input = kTagActNeuron;
         md.offset_input = lc.neuron.swiglu;
         md.tag_output = kTagActNeuron;
@@ -890,6 +896,7 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
             lm.group_size = cfg.lm_head_group_size;
             lm.weight_bits = cfg.lm_head_bits;
             lm.weight_signed = false;
+            lm.sym_zp_bf16 = cfg.lm_head_sym_zp;
             lm.tag_input = kTagActNeuron;
             lm.offset_input = lc.neuron.norm;
             lm.tag_output = cfg.tag_logits;

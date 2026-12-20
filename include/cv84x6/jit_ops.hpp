@@ -352,6 +352,7 @@ struct GdnCoreConfig {
 
     // Weights in kTagLayerWeights (all FP32, patchable via PatchTable)
     uint8_t tag_weights = 9;
+    uint8_t tag_conv_w = 0;       // 0 = use tag_weights; non-zero overrides tag for conv_w (e.g. Tag 13 aux)
     uint64_t offset_conv_w = 0;   // [conv_kernel, conv_dim] FP32 (time-major)
     uint64_t offset_neg_a = 0;    // [num_v_heads] FP32 (-exp(A_log))
     uint64_t offset_dt_bias = 0;  // [num_v_heads] FP32

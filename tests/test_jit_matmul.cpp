@@ -1,4 +1,5 @@
 #include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/gguf.hpp"
 #include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
 
@@ -524,6 +525,61 @@ TEST_CASE(test_ncore_matmul_1_2_4_cores) {
                     ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
                     ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
                 }
+            }
+        }
+    }
+}
+
+TEST_CASE(test_sym_scale_2b_and_per_core_sliced_jit) {
+    // Test 2B symmetric scale LMEM expansion across AlignEu (ng%16==0: K=512, 2048)
+    // and UserStride (ng%16!=0: K=256 -> ng=8) for W4 (Q4_0) and W8 (Q8_0), 1/2/4 cores.
+    struct Case { uint32_t M, K, N, bits; uint16_t zp; };
+    const Case cases[] = {
+        {1,  256,  512, 4, kSymZpQ4_0},
+        {1,  512,  512, 4, kSymZpQ4_0},
+        {1, 2048, 2048, 4, kSymZpQ4_0},
+        {8, 2048, 2048, 8, kSymZpQ8_0},
+        {64, 512, 2048, 4, kSymZpQ4_0},
+        {64, 256, 1024, 8, kSymZpQ8_0},
+    };
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (const auto& c : cases) {
+            MultiCoreCmdBuffer cmd(nc);
+            Dq2MatMulConfig cfg;
+            cfg.M = c.M; cfg.K = c.K; cfg.N = c.N;
+            cfg.group_size = 32;
+            cfg.weight_bits = c.bits;
+            cfg.sym_zp_bf16 = c.zp;
+            auto plan = plan_dq2_matmul_tiling(cfg, nc);
+            ASSERT_TRUE(!plan.preload_all_scale_zp);
+            ASSERT_TRUE(plan.peak_lmem_bytes_per_lane <= kLaneSize);
+            emit_dq2_matmul_4core(cmd, cfg);
+            cmd.finalize();
+            for (uint32_t core = 0; core < nc; ++core) {
+                ASSERT_TRUE(cmd.core(core).bdc_cmd_count() > 0);
+                ASSERT_TRUE(cmd.core(core).gdma_cmd_count() > 0);
+            }
+            for (uint32_t core = nc; core < kCoreNum; ++core) {
+                ASSERT_EQ(cmd.core(core).bdc_cmd_count(), 0u);
+                ASSERT_EQ(cmd.core(core).gdma_cmd_count(), 0u);
+            }
+        }
+        // Per-core sliced weight addressing + Fused SwiGLU with 2B sym scale
+        {
+            MultiCoreCmdBuffer cmd(nc);
+            Dq2FusedSwiGluConfig sc;
+            sc.M = 16; sc.K = 2048; sc.N = 512;
+            sc.group_size = 32; sc.gate_bits = 4; sc.up_bits = 4;
+            sc.gate_sym_zp_bf16 = kSymZpQ4_0;
+            sc.up_sym_zp_bf16 = kSymZpQ4_0;
+            sc.weight_per_core_sliced = true;
+            sc.out_n_stride = 512;
+            sc.out_n_offset = 0;
+            uint32_t peak = emit_dq2_fused_swiglu_4core(cmd, sc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t core = 0; core < nc; ++core) {
+                ASSERT_TRUE(cmd.core(core).bdc_cmd_count() > 0);
             }
         }
     }

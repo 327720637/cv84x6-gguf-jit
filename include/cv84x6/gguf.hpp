@@ -121,6 +121,9 @@ struct GgufTensorInfo {
 };
 
 // Packed weight ready for CV84X6 hardware dq2 (W4-g32, W8-g32) or LMEM bit-unpack (W5-g32, W6-g16)
+constexpr uint16_t kSymZpQ4_0 = 0x4100u; // bf16(8.0f)
+constexpr uint16_t kSymZpQ8_0 = 0x4300u; // bf16(128.0f)
+
 struct Dq2PackedWeight {
     uint32_t N = 0;              // Output features (rows of W)
     uint32_t K = 0;              // Input features (cols of W, multiple of group_size; multiple of 256 for W5/W6)
@@ -135,10 +138,16 @@ struct Dq2PackedWeight {
     //   - W6 (split-plane): Plane 0 W_lo4 [N, K/2] at +0, Plane 1 W_hi2 [N, K/4] at +N*(K/2)
     std::vector<uint8_t> weights;
     // Row-major [N, K / group_size]:
-    //   - W4/W5/W8: each uint32 = (scale_bf16 << 16) | zp_bf16
-    //   - W6:       each uint32 = (scale_g16_odd_bf16 << 16) | scale_g16_even_bf16
+    //   - W4/W5/W8 (sym_zp_bf16 == 0): each uint32 = (scale_bf16 << 16) | zp_bf16
+    //   - W6:                          each uint32 = (scale_g16_odd_bf16 << 16) | scale_g16_even_bf16
     std::vector<uint32_t> scale_zp;
+    // Compact 2B symmetric scale mode (sym_zp_bf16 != 0, e.g. Q4_0=0x4100 or Q8_0=0x4300):
+    //   Row-major [N, K / group_size] of uint16_t scale_bf16 (expanded to u32 in LMEM before dq2, 0 precision loss)
+    std::vector<uint16_t> scale_bf16;
+    uint16_t sym_zp_bf16 = 0;
 
+    bool has_sym_scale_2b() const { return sym_zp_bf16 != 0; }
+    size_t scale_elem_bytes() const { return has_sym_scale_2b() ? sizeof(uint16_t) : sizeof(uint32_t); }
     uint32_t plane0_k_bytes() const { return (weight_bits == 8) ? K : (K / 2u); }
     uint32_t plane1_k_bytes() const {
         if (weight_bits == 5) return K / 8u;
@@ -151,8 +160,9 @@ struct Dq2PackedWeight {
 };
 
 struct RepackOptions {
-    bool compact_q5k = true;  // true -> 5-bit split-plane (weight_bits=5); false -> W8-g32
-    bool compact_q6k = true;  // true -> 6-bit split-plane (weight_bits=6); false -> W8-g32
+    bool compact_q5k = true;        // true -> 5-bit split-plane (weight_bits=5); false -> W8-g32
+    bool compact_q6k = true;        // true -> 6-bit split-plane (weight_bits=6); false -> W8-g32
+    bool compact_sym_scale = false; // true -> 2B BF16 scale for symmetric Q4_0/Q8_0 (0 precision loss)
 };
 
 class GgufFile {
@@ -249,14 +259,16 @@ Dq2PackedWeight repack_q6k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_
 // Repack Q6_K [N, K] -> CV84X6 dq2 W8-g32 (lossless-grade uint8 asymmetric g32)
 Dq2PackedWeight repack_q6k_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
-// Repack Q4_0 [N, K] -> CV84X6 dq2 W4-g32 (exact, zp=8.0)
-Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+// Repack Q4_0 [N, K] -> CV84X6 dq2 W4-g32 (exact, zp=8.0; optional 2B symmetric scale)
+Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K,
+                                          bool compact_sym_scale = false);
 
 // Repack Q4_1 [N, K] -> CV84X6 dq2 W4-g32 (exact, scale=d, zp=-m/d with d==0 guard)
 Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
-// Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0)
-Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+// Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0; optional 2B symmetric scale)
+Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K,
+                                          bool compact_sym_scale = false);
 
 // Repack Q3_K [N, K] -> compact 6-bit split-plane (exact g16 BF16 scales + 3-bit signed quants, zero requantization)
 Dq2PackedWeight repack_q3k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_t K);
