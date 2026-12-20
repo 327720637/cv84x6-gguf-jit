@@ -17,11 +17,32 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 - **纯拓扑 DAG 图级 CMD 融合 + `O(1)` 缓存（零模型名硬编码）**：`src/ggml_graph_plan.cpp` 纯按 GGML 算子拓扑、数据流边与 `op_params` 识别通用 Transformer、混合 GDN、Sparse MoE 与 24-block ViT 子图；结合 32 槽加固探针 `cgraph` 结构指纹缓存、16 槽 Plan LRU 与 Lazy `lm_head`，稳定 **`fallback=0`**。
 - **零改动原生 MTP 投机解码（`--spec-type draft-mtp`）+ GDN `rs_replay` 片上无损回滚（PR #25）**：通过 `ggml_backend_event` + 设备常驻 `h_nextn_dev`、纯 DAG `match_mtp_graph`（兼容 `-md` 外挂与内嵌 MTP、融合 `GET_ROWS`、可选 `d2t` 词表裁剪与 `top_k` 尾）实现单次 launch 4 核 NPU `graph_mtp`（`12.1 ms / step`）与 `K+1` 批量 Verify（`fallback=0`）；全部 48 层 GDN 状态在 LMEM 内完成读先于写 `rs_replay` 回滚（仅 `~1.40–1.58 ms / replay token`），实现 `draft-max = 1..4` **100.0% 逐 token 无损等价（`3,072/3,072`）**与最高 **`2.13×`** 净加速；同步支持 `Q3_K`/`IQ3_S`/`IQ4_NL`/`IQ4_XS` 零二次量化重排及 ViT `head_dim=72`（`D % 8 == 0`）split-half EU 对齐 2D NEOX RoPE。
 - **零改动 `Qwen4` 通用原语族：Hyper-Connections + QSA 压缩索引 + PLE Engram（Stage 5 / PR #27）**：纯 GGML 拓扑匹配（0 模型名硬编码，兼容 `1/2/4-core`）：① Hyper-Connections（`HcInit`/`HcMix` 支持 `Q5_K`/`Q6_K` 分平面切片 + `HcCombine` 跨层融合 `grouped_rmsnorm`）；② QSA Compressed Indexer（增量 `O(1)` `kpool_packed_ion` + 缓存 `qsa_post_cmds` + `<=4096` 单次发射折叠）；③ PLE Engram（`10.73 GiB` `IQ4_NL` `per_layer_token_embd` 常驻 Host/mmap 零分配稀疏查表，**0 B NPU ION**，1/2/4-core NPU 执行 Grouped RMSNorm + Signed-Sqrt-Sigmoid 门控 + 扩张因果 Conv1d + SiLU），支持官方 `unsloth/Qwen4-35B-A3B-GGUF` `UD-Q4_K_M`（`32.76 GiB`）零编译开箱直跑，`fallback=0`。
+- **跨架构静态命令复用、注意力/MoE 调度、ViT 同网格合批与并发正确性加固（PR #31）**：将 `cv84x6-llm-server` / `tpu-mlir` 中可迁移的静态分档、共享系数、按依赖栅栏提交、专家输入直取与多流 GQA 分核迁移至零改动外置后端（新增 `static_program.hpp`、`layer_bindings.hpp`、`moe_program.hpp`、`attention_plan.hpp`、`qsa_pool.hpp`、`sampling_prefix.hpp` 等模块化头文件），同时修复了 `Qwen4` 2B Scale 路径、MoE 末片 scatter 覆写、Unified KV 空洞回收与混合到达切分、MTP 草稿隐藏行覆写、以及短池化随槽数变化等 6 项核心正确性问题；同板 11 种配置 55 对测点 TTFT 中位加速 **`2.32×`**、解码中位加速 **`1.14×`**，同网格 ViT 支持 **`B=4`**（每图提速 **`1.16×–1.29×`**、峰值 RSS 减半），Unified KV `Qwen3-Embedding` B=8 达 **`248.4 vec/s`**（反超 `v0.6.76` 目录 `226.6 vec/s`）；详见 [docs/cross-architecture-performance.md](docs/cross-architecture-performance.md) 与 [docs/lossless-performance.md](docs/lossless-performance.md)。
 - **4 核 NPU Embedding / Reranking 池化与原生 BF16 LLM / F16 ViT（PR #32）**：支持无 `lm_head` 的 `LAST`/`CLS`/`MEAN`/`RANK` 池化模型（`output_norm` 截止直出 F32 供尾节点池化/重排，0 图回退）、原生 `GGML_TYPE_BF16` 线性权重零额外 ION 绑定及 `GGML_TYPE_F16` ViT 权重按需转 BF16 缓存，开箱跑通 `Qwen3-Embedding-0.6B`（`cos_mean=0.999586`）、`Qwen3-Reranker-0.6B`（BF16 `Pearson=0.999990 / Spearman=1.0`）与 `WeMM-Embedding-Omni-0.9B`（文本 `cos_mean=0.999854` + 4 核 `FUSED ViT`）。
 - **零二次量化直通 + 通用 4 核 NPU 内核**：自定义 `CV84X6` ION 权重 buffer 8 核并行无损重排，原生直通 `Q3_K`/`IQ3_S`/`IQ4_NL`/`IQ4_XS`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q4_0`/`Q4_1`/`BF16`/`F32`；全批量（`M=1..512+`）统一 16-Lane RMSNorm、层间 `ResidualAdd2 + InputRMSNorm` 融合、64 位 `_u64` ION API。
 - **依赖极简**：`cv84x6_gguf_run` 仅链 `libbmlib.so.0`；`libggml-cv84x6.so` 仅链 `libggml-base.so.1` + `libbmlib.so.0` + 系统标准库（0 `libbmrt.so`，0 `tpu-mlir`，0 `libgomp.so`）。
 
 ## EVB（64GB CV84X6）真机实测结果
+
+### 0. 全架构静态命令复用、注意力/MoE 调度与 ViT B=4 同板 A/B（PR #31 合流 `4173660`）
+
+64GB EVB（`10.42.0.63`）在 `CV84X6_POISON_ION_MIB=1024` 投毒门禁下覆盖 11 种文本配置 × 5 档上下文（`64..8192`，55/55 全词表 FP32 哈希逐位一致），相对基线 `16c5e43`（`Qwen4` 相对已修复投毒基线 `7cfd48c`），**TTFT 中位提速 `2.32×`、Decode 中位提速 `1.14×`**；全部 11 配置经 Colab T4 CUDA 同源对照（PPL 相对差最大 `0.73%`，Top-1 `675/704`），`llama-server -np 8 -cb` 含延迟到达与混合批次 `415/415` 零串扰，MTP 重复回放 `4,096/4,096` 精确一致：
+
+| 模型配置（4-core，1 GiB 投毒） | 2K TTFT (s，旧 → 新) | **8K TTFT (s，旧 → 新)** | 2K TG32 (t/s，旧 → 新) | **8K TG32 (t/s，旧 → 新)** | 独立热测 `PP2K` / `TG96` | 相对 `v0.6.76` 目录 8K TG |
+|---|---:|---:|---:|---:|---:|---:|
+| **`Qwen3.5-4B` (`Q4_K_M`)** | `2.38 → 1.05` | **`14.98 → 4.40`** (`3.40×`) | `29.69 → 30.22` | **`26.86 → 29.90`** | `2,064.1` / `34.80` | `0.98×` |
+| **`Qwen3.5-9B` (`Q4_K_M`)** | `2.89 → 1.66` | **`17.47 → 6.74`** (`2.59×`) | `17.66 → 17.96` | **`16.96 → 17.65`** | `1,303.7` / `19.38` | `0.97×` |
+| **`Qwen3.6-35B-A3B` (`pure-W4`)** | `4.70 → 2.12` | **`26.71 → 7.24`** (`3.69×`) | `35.97 → 42.47` | **`33.42 → 39.96`** | `1,729.5` / **`50.77`** | **`1.07×`** |
+| **`Qwen3.6-35B-A3B` (`UD-S / UD-M`)** | `5.25 → 2.49` / `5.33 → 1.88` | **`24.83 → 7.70`** / **`25.15 → 7.94`** | `27.87 → 32.39` / `27.55 → 31.76` | **`26.67 → 28.82`** / **`25.83 → 30.19`** | `1,672.5` / `1,607.8` | `0.77× / 0.81×` |
+| **`MiniCPM-V-4.7` 文本 (`Q4_K_M`)** | `4.85 → 2.29` | **`26.03 → 7.69`** (`3.38×`) | `30.86 → 36.87` | **`29.42 → 34.35`** | `1,671.9` / **`42.72`** | **`1.56×`** (`2K 1.62×`) |
+| **`Qwen3.8-27B` (`UD-Q4_K_M`)** | `24.17 → 5.14` | **`123.66 → 20.77`** (**`5.95×`**) | `5.30 → 5.71` | **`5.12 → 5.55`**（MTP-6 代码 **`14.10`**） | `423.5` / `5.93` | `0.79×`（MTP-6 超目录 MTP-2） |
+| **`Qwen4-35B-A3B` (`UD-Q4_K_M`)** | `5.76 → 4.61` | **`19.95 → 13.65`** (`1.46×`) | `16.07 → 21.27` | **`16.41 → 21.40`** (`+30.4%`) | 8K 48 图提交 `10,056 → 5,179` | `0.76×`（修复 PR #29 NaN 回归） |
+| **`Qwen2.5-3B` / `Llama-3.2-3B`** | `3.10 → 0.96` / `2.25 → 0.89` | **`22.94 → 4.65`** / **`20.92 → 4.74`** | `38.09 → 40.38` / `39.23 → 40.08` | **`33.67 → 35.82`** / **`29.81 → 31.99`** | `2,211.7` / `2,269.1` | 跨架构普适验证 |
+| **`OLMoE-1B-7B` (`Q4_K_M`)** | `2.10 → 0.74` | **`18.75 → 3.30`** (`5.69×`) | `64.58 → 78.05` | **`34.23 → 45.09`** | `3,465.5` / **`117.24`** | 跨架构普适验证 |
+
+- **多模态 ViT 同网格合批（`B=4`）与流式加载**：5 款投影器（`Qwen3.5-4B/9B`、`Qwen3.6`、`Qwen3.8`、`WeMM 0.9B`）在 `224²/256²/384²` 下 `B=4` 与单图参考逐元素一致（`190,796,800` BF16 零差异），`224²` 每图吞吐提速 **`1.16×–1.29×`**，流式直写 ION 使加载峰值 RSS 下降 **`~50%`**（如 `Qwen3.5-9B 1,758 → 887 MiB`）。
+- **Embedding Unified KV 吞吐突破与 WEMM 池化等价**：`Qwen3-Embedding-0.6B Q8_0`（32 tok, `B=8`）启用统一 KV 后热测由 `87.49 ms` 降至 **`32.20 ms`（`248.4 vec/s`，反超 `v0.6.76` 目录 `226.6 vec/s`）**；修复 `WeMM-0.9B` 短输入多槽位池化偏差后 `309/309` 向量与 `B=1` 逐位一致。
+- **物理带宽边界与 `gs=32→128` 实证**：CV84X6 理论峰宽 `136.53 GB/s` 下，无损单步串行解码若追 `1.5× bmodel`，`Qwen3.5-4B/9B`、`Qwen3.6 UD-S/M`、`Qwen3.8-27B` 所需带宽分别达峰宽的 `105.6% / 115.5% / 112–114% / 151.0%`；扫描 1,838 个满足形状条件的真实 `Q4_0/Q8_0` 矩阵，`0` 个可整张无损四合一折叠 scale，故保留原分组确保零精度损失。完整消融、微秒分解与审计见 [docs/cross-architecture-performance.md](docs/cross-architecture-performance.md)。
 
 ### 1. 零改动 `llama.cpp v1.2.0` 1-Launch `GDMA_gather` MoE Decode + 2B 对称 Scale 无损压缩——单流全面反超 `tpu-mlir v0.6.76`（PR #29 合流 `a6e04c6`）
 
@@ -148,7 +169,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 - **多模态 ViT（`mmproj-BF16.gguf`，动态无分桶 5 档分辨率 × 10 组图）**：纯 NPU 耗时 `23.1–428.7 ms`（`224²–1024×768`），中位单 token 余弦 **`0.99971–0.99986`**（0 NaN/Inf），5 项端到端图文问答与 Colab L4 官方 BF16 GT 100% 一致。
 - **双维度精度与 70 题客观能力评测**：维度 1（vs Unsloth FP32）`Cos=0.999885 / KL=0.000450 / Top-1=32/32`；维度 2（vs 官方 `Qwen/Qwen3.5-4B` BF16 GT）2,048-token 双语 PPL **`11.649`**（优于 `fused4` `11.807`）、70 题客观自动化评测 **`66/70 (94.3%)` 且与官方 BF16 答案一致率 `70/70 (100.0%)`**。
 
-## 代码架构一览（~58.2k 行纯 C++17 + `stb_image.h` + 评测套件）
+## 代码架构一览（~64.5k 行纯 C++17 + `stb_image.h` + 评测与审计文档）
 
 | 模块 | 文件 | 职责 |
 |---|---|---|
@@ -161,7 +182,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 | **Qwen4 通用原语族** | `include/cv84x6/jit_qwen4_primitives.hpp`, `src/jit_qwen4_primitives.cpp`, `src/ggml_backend_qwen4_exec.inl` | `1/2/4` 核 Hyper-Connections（`HcInit`/`HcMix`/`HcCombine`）、QSA Compressed Indexer（增量 `kpool_packed_ion` + 稀疏 KV Gather）与 PLE Engram（0 B NPU ION 稀疏查表 + Grouped RMSNorm + Signed-Sqrt-Sigmoid + 扩张因果 Conv1d） |
 | **`llama.cpp` 外置后端** | `include/cv84x6/{ggml_backend,ggml_graph_plan}.hpp`, `src/{ggml_backend_cv84x6,ggml_graph_plan}.cpp` | GGML Backend API v3 动态插件 `libggml-cv84x6.so`、`ggml_backend_event` + MTP 执行器 + `K+1` Verify 快路径、零拷贝 Host Buffer、融合 BF16 `GET_ROWS`、全栈单行随机 + 多行贪心 NEON 采样、1-Template ViT（含 `D=72`）、`--cache-ram` 布局同步、3D 专家零重定量化重排与纯拓扑 DAG 图融合 |
 | **视觉编码与独立引擎** | `include/cv84x6/{vision,vision_encoder,tokenizer,engine}.hpp`, `src/{vision,vision_encoder,tokenizer,engine}.cpp` | 零依赖图像解码与 Pillow 等价 Bicubic 缩放、单次 26-group ViT、独立 CLI 引擎 |
-| **单测与评测套件** | `tools/*.cpp`, `tests/test_*.cpp`, `tools/eval/*` | 10 组宿主机/板端 CTest（含 `test_jit_moe`、`test_qwen4_primitives`、`test_ggml_backend` 与 `test_jit_mtp`）、32 位点 + PPL + 70 题可复现评测套件 |
+| **单测与评测/审计文档** | `tools/*.cpp`, `tests/test_*.cpp`, `tools/eval/*`, `docs/*.md` | 10 组宿主机/板端 CTest（含 `test_jit_moe`、`test_qwen4_primitives`、`test_ggml_backend` 与 `test_jit_mtp`）、32 位点 + PPL + 70 题 + 并发复核套件，及 [跨架构性能与边界报告](docs/cross-architecture-performance.md) / [量化布局审计](docs/lossless-performance.md) / [QSA 复用分析](docs/qsa-program-reuse.md) |
 
 ## 里程碑状态
 
@@ -178,6 +199,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 - [x] **Stage 5（`Qwen4-35B-A3B` 通用原语：Hyper-Connections + QSA Compressed Indexer + PLE Engram）**：零改动直跑官方 `UD-Q4_K_M` 双分片（`32.76 GiB`），`10.73 GiB` PLE 表 **0 B NPU ION**、总 NPU ION `24.39 / 24.47 GiB`、`pp512 803.1 t/s`（`+10.1%` 超 `v0.6.76`）、`tg128 18.96 t/s`（`local-Q4_K_M 23.93 t/s`）、PPL `6.9164`（优于官方 BF16）、1,024 MiB 投毒逐位一致与 `-np 4` 并发全通（PR #27）。
 - [x] **1-Launch 片上 Top-K + 硬件 `GDMA_gather` MoE Decode + 2B 对称 Scale 无损压缩**：将 MoE 41 次 Host-Route `MULTI_FULLNET` 同步发射压至 **1 次**（`launch_ovh 9.35 ms → 0.23 ms`），叠加 `Q4_0`/`Q8_0` 2B 对称 Scale 无损 DDR 压缩，`Qwen3.6-35B-A3B pure-W4-Q4_0` 飙升至 **`47.48 t/s`（`+63.4%`，反超 `tpu-mlir v0.6.76` `+24.9%`）**、`UD-Q4_K_S/M` 达 **`34.90 / 34.07 t/s`（`+42%–44%`）**、`OLMoE-1B-7B` 达 **`113.78 t/s`（`+54.4%`）**，PPL 与 `1,024 MiB` 投毒全线逐位一致（PR #29）。
 - [x] **全系 Embedding / Reranking 4 核 NPU 支持与 6+3 模型双方案大评测**：新增无 `lm_head` 池化截断、原生 `BF16` 线性权重直绑及 `F16` ViT 转 BF16 缓存，4 核 NPU 零回退跑通 `Qwen3-Embedding-0.6B`、`Qwen3-Reranker-0.6B` 与 `WeMM-Embedding-Omni-0.9B`，并完成 6 款 Chat/VLM + 3 类 Embedding/Rerank 对标 `v0.6.76` 与 Colab BF16/FP32 真值评测（PR #32）。
+- [x] **全栈 Code Review 与跨架构无损极限性能优化**：静态 ION 命令打包与层级地址重定位、跨窗口 GDN/MoE/QSA 复用、多流 GQA 分核与硬件专家直取、ViT 同网格 `B=4`（`1.16×–1.29×` + RSS 减半）、Unified KV Embedding `248.4 vec/s`，修复 `Qwen4` PR #29 回归与 6 项并发/MTP/池化/MoE 边界缺陷；11 配置 55 测点 TTFT 中位提速 **`2.32×`**、解码中位提速 **`1.14×`**（`Qwen3.6 pure-W4` `TG96 50.77 t/s`、`MiniCPM 8K 34.35 t/s / 1.56× bmodel`、`Qwen3.8` MTP-6 `14.10 t/s`、`Qwen4 8K +30.4%`），`415/415` 并发与 `4,096/4,096` MTP 零偏差（PR #31）。
 
 ## 构建与运行
 
