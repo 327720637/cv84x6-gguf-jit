@@ -1534,6 +1534,39 @@ TEST_CASE(moe_topk16_160_experts_sigmoid_bias_scale_and_shared_expert) {
     }
 }
 
+TEST_CASE(test_shared_expert_batched_gate_scale_124_cores) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t M : {2u, 4u, 8u}) {
+            MultiCoreCmdBuffer cmd(nc, 0u);
+            MoeFfnPrefillConfig sc;
+            sc.M = M;
+            sc.hidden_size = 2048;
+            sc.ffn_exp_size = 512;
+            sc.ffn_shexp_size = 512;
+            sc.group_size = 32;
+            sc.has_shared_expert = true;
+            sc.has_shared_gate = true;
+            sc.apply_shared_gate_to_out = true;
+            sc.shexp_gate_bits = 8;
+            sc.shexp_up_bits = 8;
+            sc.shexp_down_bits = 8;
+            sc.emit_start_barrier = false;
+            sc.emit_end_barrier = true;
+            auto scr = plan_moe_scratch_layout(M, 2048, 512, 8, 512);
+            sc.offset_shexp_swiglu = scr.shexp_swiglu;
+            sc.offset_shexp_out = scr.shexp_out;
+            sc.offset_shexp_gate_f = scr.shexp_gate_f;
+            uint32_t peak = emit_moe_shared_expert_prefill_4core(cmd, sc);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 10u);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_moe");
 }

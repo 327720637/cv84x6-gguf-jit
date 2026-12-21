@@ -1912,7 +1912,158 @@ Dq2PackedWeight repack_iq3s_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
 }
 
 namespace {
-Dq2PackedWeight repack_f32_to_dq2_w5_g32_impl(const float* vals, uint32_t N, uint32_t K) {
+void pack_iq4_group_w5(const uint8_t* q, float dl, uint32_t& dst_q, uint8_t dst_q5[32]) {
+    static constexpr float kIq4NlF[16] = {
+        -127.0f, -104.0f, -83.0f, -65.0f, -49.0f, -35.0f, -22.0f, -10.0f,
+        1.0f, 13.0f, 25.0f, 38.0f, 53.0f, 69.0f, 89.0f, 113.0f
+    };
+    if (dl == 0.0f) {
+        dst_q = 0;
+        std::memset(dst_q5, 0, 32u);
+        return;
+    }
+    if (!std::isfinite(dl)) {
+        float gv[32];
+        for (int j = 0; j < 16; ++j) {
+            gv[j]      = dl * kIq4NlF[q[j] & 0x0Fu];
+            gv[j + 16] = dl * kIq4NlF[(q[j] >> 4) & 0x0Fu];
+        }
+        float vmin = gv[0], vmax = gv[0];
+        for (int i = 1; i < 32; ++i) {
+            if (gv[i] < vmin) vmin = gv[i];
+            if (gv[i] > vmax) vmax = gv[i];
+        }
+        const float range = vmax - vmin;
+        if (range > 0.0f) {
+            const uint16_t sc_bf16 = f32_to_bf16(range / 31.0f);
+            const float sc_hw = bf16_to_f32(sc_bf16);
+            if (sc_hw == 0.0f) {
+                dst_q = 0;
+                std::memset(dst_q5, 0, 32u);
+            } else {
+                const float inv_sc = 1.0f / sc_hw;
+                const uint16_t zp_bf16 = f32_to_bf16(-vmin * inv_sc);
+                const float zp_hw = bf16_to_f32(zp_bf16);
+                dst_q = pack_dq2_scale_zp(sc_bf16, zp_bf16);
+                for (int i = 0; i < 32; ++i) {
+                    int qi = static_cast<int>(gv[i] * inv_sc + zp_hw + 0.5f);
+                    if (qi < 0) qi = 0;
+                    else if (qi > 31) qi = 31;
+                    dst_q5[i] = static_cast<uint8_t>(qi);
+                }
+            }
+        } else if (vmin != 0.0f) {
+            dst_q = pack_dq2_scale_zp(f32_to_bf16(vmin), f32_to_bf16(-1.0f));
+            std::memset(dst_q5, 0, 32u);
+        } else {
+            dst_q = 0;
+            std::memset(dst_q5, 0, 32u);
+        }
+        return;
+    }
+
+    // kIq4NlF is strictly increasing: bitmask finds exact min/max nibble in O(1)
+    // and builds an exact per-nibble LUT with zero intermediate float buffer.
+    uint32_t mask = 0;
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t b = q[j];
+        mask |= (1u << (b & 0x0Fu)) | (1u << (b >> 4));
+    }
+    const int lo_idx = __builtin_ctz(mask);
+    const int hi_idx = 31 - __builtin_clz(mask);
+    const float vmin = (dl > 0.0f) ? (dl * kIq4NlF[lo_idx]) : (dl * kIq4NlF[hi_idx]);
+    const float vmax = (dl > 0.0f) ? (dl * kIq4NlF[hi_idx]) : (dl * kIq4NlF[lo_idx]);
+    const float range = vmax - vmin;
+    if (range > 0.0f) {
+        const uint16_t sc_bf16 = f32_to_bf16(range / 31.0f);
+        const float sc_hw = bf16_to_f32(sc_bf16);
+        if (sc_hw == 0.0f) {
+            dst_q = 0;
+            std::memset(dst_q5, 0, 32u);
+            return;
+        }
+        const float inv_sc = 1.0f / sc_hw;
+        const uint16_t zp_bf16 = f32_to_bf16(-vmin * inv_sc);
+        const float zp_hw = bf16_to_f32(zp_bf16);
+        dst_q = pack_dq2_scale_zp(sc_bf16, zp_bf16);
+        uint8_t lut[16];
+        for (uint32_t m = mask; m; m &= m - 1u) {
+            const int idx = __builtin_ctz(m);
+            const float v = dl * kIq4NlF[idx];
+            int qi = static_cast<int>(v * inv_sc + zp_hw + 0.5f);
+            if (qi < 0) qi = 0;
+            else if (qi > 31) qi = 31;
+            lut[idx] = static_cast<uint8_t>(qi);
+        }
+        for (int j = 0; j < 16; ++j) {
+            const uint8_t b = q[j];
+            dst_q5[j]      = lut[b & 0x0Fu];
+            dst_q5[j + 16] = lut[b >> 4];
+        }
+    } else if (vmin != 0.0f) {
+        dst_q = pack_dq2_scale_zp(f32_to_bf16(vmin), f32_to_bf16(-1.0f));
+        std::memset(dst_q5, 0, 32u);
+    } else {
+        dst_q = 0;
+        std::memset(dst_q5, 0, 32u);
+    }
+}
+
+inline void pack_w5_block_planes(const uint8_t q5[8][32], uint8_t* dst_lo, uint8_t* dst_hi) {
+    for (int l = 0; l < 32; ++l) {
+        const uint8_t a0 = q5[0][l], c0 = q5[1][l];
+        const uint8_t a1 = q5[2][l], c1 = q5[3][l];
+        const uint8_t a2 = q5[4][l], c2 = q5[5][l];
+        const uint8_t a3 = q5[6][l], c3 = q5[7][l];
+        dst_lo[l]      = static_cast<uint8_t>((a0 & 0x0Fu) | ((c0 & 0x0Fu) << 4));
+        dst_lo[32 + l] = static_cast<uint8_t>((a1 & 0x0Fu) | ((c1 & 0x0Fu) << 4));
+        dst_lo[64 + l] = static_cast<uint8_t>((a2 & 0x0Fu) | ((c2 & 0x0Fu) << 4));
+        dst_lo[96 + l] = static_cast<uint8_t>((a3 & 0x0Fu) | ((c3 & 0x0Fu) << 4));
+        dst_hi[l] = static_cast<uint8_t>(
+            ((a0 >> 4) & 1u) | (((c0 >> 4) & 1u) << 1) |
+            (((a1 >> 4) & 1u) << 2) | (((c1 >> 4) & 1u) << 3) |
+            (((a2 >> 4) & 1u) << 4) | (((c2 >> 4) & 1u) << 5) |
+            (((a3 >> 4) & 1u) << 6) | (((c3 >> 4) & 1u) << 7));
+    }
+}
+} // namespace
+
+Dq2PackedWeight repack_iq4nl_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 32u) != 0) {
+        throw std::invalid_argument("IQ4_NL K must be a positive multiple of 32");
+    }
+    if ((K % 256u) != 0) {
+        const auto vals = dequantize_raw_to_f32(raw, static_cast<size_t>(N) * K, GgmlType::IQ4_NL);
+        return repack_float_to_dq2_w8_g32(vals.data(), N, K);
+    }
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 5;
+    out.weight_signed = false;
+    const size_t plane0_bytes = static_cast<size_t>(N) * (K / 2u);
+    const size_t plane1_bytes = static_cast<size_t>(N) * (K / 8u);
+    out.weights.resize(plane0_bytes + plane1_bytes);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32u));
+
+    uint8_t* p0_base = out.weights.data();
+    uint8_t* p1_base = out.weights.data() + plane0_bytes;
+    const size_t total_blocks = (static_cast<size_t>(N) * K) / 256u;
+    uint8_t q5[8][32];
+    for (size_t b = 0; b < total_blocks; ++b) {
+        uint32_t* dst_q = out.scale_zp.data() + b * 8u;
+        for (int g = 0; g < 8; ++g) {
+            const uint8_t* blk = raw + (b * 8u + static_cast<size_t>(g)) * 18u;
+            const float d = f16_to_f32(read_u16_le(blk));
+            pack_iq4_group_w5(blk + 2u, d, dst_q[g], q5[g]);
+        }
+        pack_w5_block_planes(q5, p0_base + b * 128u, p1_base + b * 32u);
+    }
+    return out;
+}
+
+Dq2PackedWeight repack_iq4xs_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
     if (K == 0 || (K % 256u) != 0) {
         throw std::invalid_argument("W5-g32 repack requires K to be a positive multiple of 256");
     }
@@ -1924,79 +2075,29 @@ Dq2PackedWeight repack_f32_to_dq2_w5_g32_impl(const float* vals, uint32_t N, uin
     out.weight_signed = false;
     const size_t plane0_bytes = static_cast<size_t>(N) * (K / 2u);
     const size_t plane1_bytes = static_cast<size_t>(N) * (K / 8u);
-    out.weights.resize(plane0_bytes + plane1_bytes, 0);
-    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32u), 0);
+    out.weights.resize(plane0_bytes + plane1_bytes);
+    out.scale_zp.resize(static_cast<size_t>(N) * (K / 32u));
 
     uint8_t* p0_base = out.weights.data();
     uint8_t* p1_base = out.weights.data() + plane0_bytes;
     const size_t total_blocks = (static_cast<size_t>(N) * K) / 256u;
-
     uint8_t q5[8][32];
     for (size_t b = 0; b < total_blocks; ++b) {
+        const uint8_t* blk = raw + b * 136u;
+        const float d = f16_to_f32(read_u16_le(blk));
+        const uint16_t scales_h = read_u16_le(blk + 2u);
+        const uint8_t* scales_l = blk + 4u;
+        const uint8_t* qs = blk + 8u;
         uint32_t* dst_q = out.scale_zp.data() + b * 8u;
-        for (int g = 0; g < 8; ++g) {
-            const float* gv = vals + b * 256u + static_cast<size_t>(g) * 32u;
-            float vmin = gv[0], vmax = gv[0];
-            for (int i = 1; i < 32; ++i) {
-                if (gv[i] < vmin) vmin = gv[i];
-                if (gv[i] > vmax) vmax = gv[i];
-            }
-            const float range = vmax - vmin;
-            if (range > 0.0f) {
-                const uint16_t sc_bf16 = f32_to_bf16(range / 31.0f);
-                const float sc_hw = bf16_to_f32(sc_bf16);
-                if (sc_hw == 0.0f) {
-                    dst_q[g] = 0;
-                    std::memset(q5[g], 0, 32u);
-                } else {
-                    const float inv_sc = 1.0f / sc_hw;
-                    const uint16_t zp_bf16 = f32_to_bf16(-vmin * inv_sc);
-                    const float zp_hw = bf16_to_f32(zp_bf16);
-                    dst_q[g] = pack_dq2_scale_zp(sc_bf16, zp_bf16);
-                    for (int i = 0; i < 32; ++i) {
-                        int qi = static_cast<int>(gv[i] * inv_sc + zp_hw + 0.5f);
-                        if (qi < 0) qi = 0;
-                        else if (qi > 31) qi = 31;
-                        q5[g][i] = static_cast<uint8_t>(qi);
-                    }
-                }
-            } else if (vmin != 0.0f) {
-                dst_q[g] = pack_dq2_scale_zp(f32_to_bf16(vmin), f32_to_bf16(-1.0f));
-                std::memset(q5[g], 0, 32u);
-            } else {
-                dst_q[g] = 0;
-                std::memset(q5[g], 0, 32u);
-            }
+        for (int ib = 0; ib < 8; ++ib) {
+            const int ls = ((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0Fu) |
+                           (((scales_h >> (2 * ib)) & 3u) << 4);
+            const float dl = d * static_cast<float>(ls - 32);
+            pack_iq4_group_w5(qs + ib * 16u, dl, dst_q[ib], q5[ib]);
         }
-        // Pack into Q5_K split-plane layout expected by hardware W5 kernel
-        uint8_t* dst_lo = p0_base + b * 128u;
-        uint8_t* dst_hi = p1_base + b * 32u;
-        std::memset(dst_hi, 0, 32u);
-        for (int j = 0; j < 4; ++j) {
-            for (int l = 0; l < 32; ++l) {
-                const uint8_t a = q5[2 * j][l];
-                const uint8_t c = q5[2 * j + 1][l];
-                dst_lo[j * 32 + l] = static_cast<uint8_t>((a & 0x0Fu) | ((c & 0x0Fu) << 4));
-                if (a & 16u) dst_hi[l] |= static_cast<uint8_t>(1u << (2 * j));
-                if (c & 16u) dst_hi[l] |= static_cast<uint8_t>(1u << (2 * j + 1));
-            }
-        }
+        pack_w5_block_planes(q5, p0_base + b * 128u, p1_base + b * 32u);
     }
     return out;
-}
-} // namespace
-
-Dq2PackedWeight repack_iq4nl_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
-    const auto vals = dequantize_raw_to_f32(raw, static_cast<size_t>(N) * K, GgmlType::IQ4_NL);
-    if ((K % 256u) == 0) {
-        return repack_f32_to_dq2_w5_g32_impl(vals.data(), N, K);
-    }
-    return repack_float_to_dq2_w8_g32(vals.data(), N, K);
-}
-
-Dq2PackedWeight repack_iq4xs_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
-    const auto vals = dequantize_raw_to_f32(raw, static_cast<size_t>(N) * K, GgmlType::IQ4_XS);
-    return repack_f32_to_dq2_w5_g32_impl(vals.data(), N, K);
 }
 
 Dq2PackedWeight repack_iq4nl_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K) {

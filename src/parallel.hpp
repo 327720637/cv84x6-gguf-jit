@@ -19,6 +19,15 @@ class WorkerPool {
 public:
     using Task = std::function<void(uint32_t)>;
 
+    static constexpr uint32_t kMaxWorkers = 8u;
+    static_assert(kMaxWorkers >= kCoreNum, "kMaxWorkers must be >= kCoreNum");
+
+    static uint32_t host_workers() noexcept {
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (hw == 0u) return kCoreNum;
+        return std::max<uint32_t>(kCoreNum, std::min<uint32_t>(kMaxWorkers, hw));
+    }
+
     WorkerPool() = default;
     WorkerPool(const WorkerPool&) = delete;
     WorkerPool& operator=(const WorkerPool&) = delete;
@@ -35,7 +44,7 @@ public:
     }
 
     void run_ncore(uint32_t count, const Task& task) {
-        if (!count || count > kCoreNum) throw std::invalid_argument("invalid worker count");
+        if (!count || count > kMaxWorkers) throw std::invalid_argument("invalid worker count");
         if (count == 1) return task(0);
         std::lock_guard<std::mutex> serial(submit_);
         {
@@ -66,10 +75,12 @@ public:
 
     void run_4core(const Task& task) { run_ncore(kCoreNum, task); }
 
-    void parallel_for(size_t total, size_t grain, const std::function<void(size_t, size_t)>& fn) {
+    void parallel_for(size_t total, size_t grain, const std::function<void(size_t, size_t)>& fn,
+                      uint32_t max_workers = kCoreNum) {
         if (!total) return;
         if (!grain) throw std::invalid_argument("invalid worker grain");
-        const auto count = static_cast<uint32_t>(std::min<size_t>(kCoreNum, total / grain));
+        const uint32_t limit = std::clamp<uint32_t>(max_workers, 1u, kMaxWorkers);
+        const auto count = static_cast<uint32_t>(std::min<size_t>(limit, total / grain));
         if (count <= 1) return fn(0, total);
         const size_t width = total / count, extra = total % count;
         run_ncore(count, [&](uint32_t slot) {
@@ -104,8 +115,8 @@ private:
 
     std::mutex submit_, mu_;
     std::condition_variable work_, done_;
-    std::array<std::thread, kCoreNum - 1> workers_;
-    std::array<std::exception_ptr, kCoreNum> errors_{};
+    std::array<std::thread, kMaxWorkers - 1> workers_;
+    std::array<std::exception_ptr, kMaxWorkers> errors_{};
     const Task* task_ = nullptr;
     uint64_t generation_ = 0;
     uint32_t count_ = 0, pending_ = 0;

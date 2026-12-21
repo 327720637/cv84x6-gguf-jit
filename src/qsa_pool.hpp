@@ -108,10 +108,11 @@ inline void select_qsa_row(const float* scores_f32, const int32_t* pool_idxs, co
         for (uint32_t j = 0; j < n_pool; ++j) {
             const float score = row[j];
             if (score < -1e6f) continue;
-            if (!std::isfinite(score)) throw std::domain_error("invalid QSA score");
             uint32_t bits = 0;
-            if (score != 0.0f) std::memcpy(&bits, row + j, sizeof(bits));
-            const uint32_t rank = bits & 0x80000000u ? bits : ~bits ^ 0x80000000u;
+            std::memcpy(&bits, row + j, sizeof(bits));
+            if ((bits & 0x7F800000u) == 0x7F800000u) throw std::domain_error("invalid QSA score");
+            if (bits == 0x80000000u) bits = 0u;
+            const uint32_t rank = (bits & 0x80000000u) ? bits : (~bits ^ 0x80000000u);
             order[valid++] = (uint64_t(rank) << 32) | j;
         }
         const uint32_t count = std::min(valid, top_k_pools);
@@ -146,7 +147,28 @@ inline void qsa_dense_mask(WorkerPool& workers, const float* scores, const int32
                 if (id >= 0 && uint32_t(id) < limit) row[id] = 0.0f;
             });
         }
+    }, WorkerPool::host_workers());
+}
+
+// Fast zero-alloc single-row QSA top-K selection for M=1 decode (direct_archive).
+// Produces the exact sorted, deduplicated physical cell list matching qsa_select_top_k_groups.
+inline void select_qsa_single_row(const float* scores, const int32_t* pool, const int32_t* tail,
+                                  uint32_t pools, uint32_t kpool, uint32_t top_k, uint32_t capacity,
+                                  std::vector<uint64_t>& order, std::vector<uint32_t>& out_cells) {
+    if (kpool < 2u || (pools && (!scores || !pool))) {
+        throw std::invalid_argument("invalid single-row QSA selection");
+    }
+    const uint32_t top_k_pools = std::min<uint32_t>(pools, top_k / kpool);
+    if (order.size() < pools) order.resize(pools);
+    out_cells.clear();
+    out_cells.reserve(static_cast<size_t>(top_k_pools) * kpool + (kpool - 1u));
+    select_qsa_row(scores, pool, tail, 0u, pools, kpool, top_k_pools, order, [&](int32_t id) {
+        if (id >= 0 && static_cast<uint32_t>(id) < capacity) {
+            out_cells.push_back(static_cast<uint32_t>(id));
+        }
     });
+    std::sort(out_cells.begin(), out_cells.end());
+    out_cells.erase(std::unique(out_cells.begin(), out_cells.end()), out_cells.end());
 }
 
 inline void expand_qsa_mask(const QsaGroupSelection& group, uint32_t width, float* mask) {
@@ -182,7 +204,7 @@ inline std::vector<QsaGroupSelection> select_qsa_groups(
             gs.tok_begin += static_cast<uint32_t>(first);
             result[begin++] = std::move(gs);
         }
-    });
+    }, WorkerPool::host_workers());
     return result;
 }
 

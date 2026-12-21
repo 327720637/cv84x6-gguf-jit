@@ -647,6 +647,157 @@ TEST_CASE(test_g128_exact_source_bits_and_simulation) {
     }
 }
 
+TEST_CASE(test_iq4_direct_w5_repack_bit_exact) {
+    auto ref_f32_to_w5 = [](const std::vector<float>& vals, uint32_t N, uint32_t K) {
+        Dq2PackedWeight out;
+        out.N = N;
+        out.K = K;
+        out.group_size = 32;
+        out.weight_bits = 5;
+        out.weight_signed = false;
+        const size_t p0 = static_cast<size_t>(N) * (K / 2u);
+        const size_t p1 = static_cast<size_t>(N) * (K / 8u);
+        out.weights.assign(p0 + p1, 0);
+        out.scale_zp.assign(static_cast<size_t>(N) * (K / 32u), 0);
+        const size_t nb = (static_cast<size_t>(N) * K) / 256u;
+        uint8_t q5[8][32];
+        for (size_t b = 0; b < nb; ++b) {
+            uint32_t* dst_q = out.scale_zp.data() + b * 8u;
+            for (int g = 0; g < 8; ++g) {
+                const float* gv = vals.data() + b * 256u + static_cast<size_t>(g) * 32u;
+                float vmin = gv[0], vmax = gv[0];
+                for (int i = 1; i < 32; ++i) {
+                    if (gv[i] < vmin) vmin = gv[i];
+                    if (gv[i] > vmax) vmax = gv[i];
+                }
+                const float range = vmax - vmin;
+                if (range > 0.0f) {
+                    const uint16_t sc_bf16 = f32_to_bf16(range / 31.0f);
+                    const float sc_hw = bf16_to_f32(sc_bf16);
+                    if (sc_hw == 0.0f) {
+                        dst_q[g] = 0;
+                        std::memset(q5[g], 0, 32u);
+                    } else {
+                        const float inv_sc = 1.0f / sc_hw;
+                        const uint16_t zp_bf16 = f32_to_bf16(-vmin * inv_sc);
+                        const float zp_hw = bf16_to_f32(zp_bf16);
+                        dst_q[g] = pack_dq2_scale_zp(sc_bf16, zp_bf16);
+                        for (int i = 0; i < 32; ++i) {
+                            int qi = static_cast<int>(gv[i] * inv_sc + zp_hw + 0.5f);
+                            if (qi < 0) qi = 0;
+                            else if (qi > 31) qi = 31;
+                            q5[g][i] = static_cast<uint8_t>(qi);
+                        }
+                    }
+                } else if (vmin != 0.0f) {
+                    dst_q[g] = pack_dq2_scale_zp(f32_to_bf16(vmin), f32_to_bf16(-1.0f));
+                    std::memset(q5[g], 0, 32u);
+                } else {
+                    dst_q[g] = 0;
+                    std::memset(q5[g], 0, 32u);
+                }
+            }
+            uint8_t* dst_lo = out.weights.data() + b * 128u;
+            uint8_t* dst_hi = out.weights.data() + p0 + b * 32u;
+            std::memset(dst_hi, 0, 32u);
+            for (int j = 0; j < 4; ++j) {
+                for (int l = 0; l < 32; ++l) {
+                    const uint8_t a = q5[2 * j][l];
+                    const uint8_t c = q5[2 * j + 1][l];
+                    dst_lo[j * 32 + l] = static_cast<uint8_t>((a & 0x0Fu) | ((c & 0x0Fu) << 4));
+                    if (a & 16u) dst_hi[l] |= static_cast<uint8_t>(1u << (2 * j));
+                    if (c & 16u) dst_hi[l] |= static_cast<uint8_t>(1u << (2 * j + 1));
+                }
+            }
+        }
+        return out;
+    };
+
+    std::mt19937 rng(424242);
+    const uint32_t N = 8, K = 512;
+    // IQ4_XS: positive, negative, zero, constant-nibble, subnormal scales
+    {
+        const size_t nb = (size_t(N) * K) / 256u;
+        std::vector<uint8_t> raw(nb * 136u);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = raw.data() + b * 136u;
+            uint16_t d = uint16_t(rng() % 0x7000u);
+            if (b == 0) d = 0x0000u;           // +0
+            else if (b == 1) d = 0x8000u;      // -0
+            else if (b == 2) d = 0x0001u;      // smallest subnormal
+            else if (b == 3) d = 0xbc00u;      // -1.0
+            else if (b == 4) d = 0x3c00u;      // +1.0
+            std::memcpy(blk, &d, 2);
+            for (size_t i = 2; i < 136u; ++i) blk[i] = uint8_t(rng() & 0xFFu);
+            if (b == 4) {
+                // Force sub-block 0 to constant nibble (range==0, vmin!=0) and sub-block 1 to ls==32 (dl==0)
+                std::memset(blk + 8u, 0x77u, 16u);
+                blk[4] = uint8_t((blk[4] & 0x0Fu) | (0x00u << 4));
+                blk[2] = uint8_t((blk[2] & ~0x0Cu) | 0x08u); // ls = 32 -> dl = 0
+            }
+        }
+        const auto f32 = dequantize_raw_to_f32(raw.data(), size_t(N) * K, GgmlType::IQ4_XS);
+        const auto ref = ref_f32_to_w5(f32, N, K);
+        const auto got = repack_iq4xs_to_dq2_w5_g32(raw.data(), N, K);
+        ASSERT_TRUE(got.scale_zp == ref.scale_zp);
+        ASSERT_TRUE(got.weights == ref.weights);
+    }
+    // IQ4_NL (K % 256 == 0)
+    {
+        const size_t nb = (size_t(N) * K) / 32u;
+        std::vector<uint8_t> raw(nb * 18u);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = raw.data() + b * 18u;
+            uint16_t d = uint16_t(rng() % 0x7000u);
+            if (b == 0) d = 0x0000u;
+            else if (b == 1) d = 0x0001u;
+            else if (b == 2) d = 0xbc00u;
+            std::memcpy(blk, &d, 2);
+            for (size_t i = 2; i < 18u; ++i) blk[i] = uint8_t(rng() & 0xFFu);
+            if (b == 3) std::memset(blk + 2u, 0xAAu, 16u);
+        }
+        const auto f32 = dequantize_raw_to_f32(raw.data(), size_t(N) * K, GgmlType::IQ4_NL);
+        const auto ref = ref_f32_to_w5(f32, N, K);
+        const auto got = repack_iq4nl_to_dq2_w5_g32(raw.data(), N, K);
+        ASSERT_TRUE(got.scale_zp == ref.scale_zp);
+        ASSERT_TRUE(got.weights == ref.weights);
+    }
+}
+
+TEST_CASE(lookup_rows_sorted_large_table_matches_unsorted) {
+    detail::WorkerPool workers;
+    std::mt19937 rng(777);
+    constexpr uint32_t width = 128, rows = 257;
+    size_t elems, bytes;
+    ggml_type_block_info(GgmlType::IQ4_NL, elems, bytes);
+    const size_t stride = width / elems * bytes;
+    std::vector<uint8_t> table(rows * stride);
+    for (size_t i = 0; i < table.size(); ++i) table[i] = uint8_t(rng() & 0xFFu);
+    for (size_t r = 0; r < rows; ++r) {
+        for (size_t b = 0; b < width / elems; ++b) {
+            uint16_t h = uint16_t(0x3800u + (rng() % 0x0800u));
+            std::memcpy(table.data() + r * stride + b * bytes, &h, 2);
+        }
+    }
+    for (uint32_t len : {1u, 2u, 16u, 32u, 128u, 513u}) {
+        std::vector<int32_t> ids(len);
+        for (uint32_t i = 0; i < len; ++i) {
+            ids[i] = (i % 7 == 0) ? -1 : ((i % 7 == 1) ? int32_t(rows) : int32_t(rng() % rows));
+        }
+        std::vector<uint16_t> ref(size_t(len) * width, 0x5555);
+        std::vector<uint16_t> got_reuse(size_t(len) * width, 0xAAAA);
+        std::vector<uint16_t> got_noreuse(size_t(len) * width, 0xBBBB);
+        detail::gather_embedding_rows(workers, table.data(), rows, stride, GgmlType::IQ4_NL,
+                                      ids.data(), len, width, 0.25f, ref.data(), true, SIZE_MAX);
+        detail::gather_embedding_rows(workers, table.data(), rows, stride, GgmlType::IQ4_NL,
+                                      ids.data(), len, width, 0.25f, got_reuse.data(), true, 0u);
+        detail::gather_embedding_rows(workers, table.data(), rows, stride, GgmlType::IQ4_NL,
+                                      ids.data(), len, width, 0.25f, got_noreuse.data(), false, 0u);
+        ASSERT_TRUE(got_reuse == ref);
+        ASSERT_TRUE(got_noreuse == ref);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_gguf");
 }

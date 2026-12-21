@@ -467,6 +467,7 @@ struct MoeFfnPrefillConfig {
     bool emit_end_barrier = true;
     uint16_t base_msg_id = 0x18;
     bool shared_gate_bf16 = false;
+    bool apply_shared_gate_to_out = false; // Multiply shexp_out [M, H] by shexp_gate_f [M] in-place
 };
 
 // Emit static Shared Expert Prefill/CB command buffer (FusedSwiGLU + SharedGate + DownProj).
