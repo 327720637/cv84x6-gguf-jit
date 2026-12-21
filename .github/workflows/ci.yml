@@ -40,7 +40,7 @@ jobs:
           path: |
             ${{ runner.temp }}/llama.cpp
             ${{ runner.temp }}/llama-build-host
-          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}
+          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}-v2
 
       - name: Fetch and build unmodified upstream llama.cpp (host)
         if: steps.cache-llama-host.outputs.cache-hit != 'true'
@@ -60,14 +60,15 @@ jobs:
             -DGGML_OPENMP=OFF \
             -DLLAMA_OPENSSL=ON \
             -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
             -DLLAMA_BUILD_APP=OFF \
             -DLLAMA_CONNECT=OFF
           cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target \
             ggml ggml-base ggml-cpu llama llama-common mtmd \
-            llama-cli llama-server llama-bench
+            llama-cli llama-server llama-bench \
+            llama-batched-bench llama-embedding
 
       - name: GCC Release (-Wall -Wextra -Werror) + CTest
         run: |
