@@ -100,6 +100,14 @@ if(CV84X6_ENABLE_BMLIB)
         BUILD_RPATH "${CV84X6_SOPHON_DIR}/lib"
         INSTALL_RPATH "${CV84X6_SOPHON_DIR}/lib"
     )
+
+    add_executable(cv84x6_silicon_fuzz tools/cv84x6_silicon_fuzz.cpp)
+    target_link_libraries(cv84x6_silicon_fuzz PRIVATE cv84x6_runtime)
+    target_compile_options(cv84x6_silicon_fuzz PRIVATE -Wall -Wextra -Wpedantic)
+    set_target_properties(cv84x6_silicon_fuzz PROPERTIES
+        BUILD_RPATH "${CV84X6_SOPHON_DIR}/lib"
+        INSTALL_RPATH "${CV84X6_SOPHON_DIR}/lib"
+    )
 endif()
 
 if(CV84X6_BUILD_TESTS)
@@ -148,6 +156,16 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_qwen4_primitives PRIVATE cv84x6_core)
     target_compile_options(test_qwen4_primitives PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_qwen4_primitives COMMAND test_qwen4_primitives)
+
+    add_executable(test_isa_verifier_emu
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_isa_verifier_emu.cpp
+    )
+    target_include_directories(test_isa_verifier_emu PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_isa_verifier_emu PRIVATE cv84x6_core)
+    target_compile_options(test_isa_verifier_emu PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_isa_verifier_emu COMMAND test_isa_verifier_emu)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)
@@ -171,6 +189,15 @@ if(CV84X6_BUILD_GGML_BACKEND)
     )
     target_link_libraries(cv84x6_ggml_plan PUBLIC cv84x6_core)
     target_compile_options(cv84x6_ggml_plan PRIVATE -Wall -Wextra -Wpedantic)
+
+    if(TARGET test_isa_verifier_emu AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+        target_compile_definitions(test_isa_verifier_emu PRIVATE CV84X6_HAS_GGML_PLAN)
+        target_link_libraries(test_isa_verifier_emu PRIVATE
+            cv84x6_ggml_plan
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+        )
+        set_property(TARGET test_isa_verifier_emu APPEND PROPERTY BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin")
+    endif()
 
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
     # Loaded by unmodified llama.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
