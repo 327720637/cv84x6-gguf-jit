@@ -188,13 +188,14 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
 
 ```text
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT JIT、GGML 后端接口）
-src/              纯 C++17 核心实现与模块化优化头文件（~64.5k 行）
-tests/            10 组宿主机/板端 CTest 回归测试（含 test_ggml_backend、test_jit_moe 等）
-tools/            独立 CLI、板端微验证与精度/并发评测脚本（tools/eval/）
-docs/             深度性能消融、量化布局审计与 QSA 复用技术报告
+src/              纯 C++17 核心实现与模块化优化头文件
+tests/            11 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计与 G3 开源软件 ISA 仿真器）
+tools/            独立 CLI、G4 合成 GGUF E2E CI、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具（tools/eval/）
+docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
+.github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 打包流水线（release-gate.yml）
 VERSION           唯一版本源（SemVer，当前 1.0.0）
-packaging/        双 arm64 .deb 可复现打包与静态审计脚本（build_debs.sh）
-AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线与 Release 规范
+packaging/        双 arm64 .deb 打包（build_debs.sh）、22 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
+AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线与 Release 测试/发版规范
 MODELS.md         已测开源社区模型源链接、性能（单路 + 1-8 路并发）与精度总表
 LICENSE / NOTICE  Apache-2.0 开源协议与第三方许可声明
 ```
