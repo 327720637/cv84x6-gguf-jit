@@ -35,6 +35,7 @@
 | **Qwen4 通用原语** | `src/jit_qwen4_primitives.cpp`, `src/ggml_backend_qwen4_exec.inl`, `src/{qsa_pool,lookup_warmup}.hpp` | Hyper-Connections、QSA 压缩索引（Dense/Sparse 严格排除 `sentinel == qsa_n_kv`）、0-ION Host PLE Engram + 扩张因果 Conv1d |
 | **MTP 与多模态 ViT** | `src/jit_mtp.cpp`, `src/vision.cpp`, `src/vision_encoder.cpp`, `src/vision_device.hpp` | `match_mtp_graph`、48L GDN `rs_replay` 片上无损回滚、动态分辨率 1-Template ViT（含同网格 `B=4` 合批与流式 ION 加载） |
 | **GGML 后端插件入口** | `src/ggml_graph_plan.cpp`, `src/ggml_backend_cv84x6.cpp`, `src/{sampling_prefix,bf16_neon,bounded_cache,embedding_rows,parallel}.hpp` | GGML Backend API v3 插件注册、纯拓扑图匹配与 32 槽指纹缓存、Embedding/Rerank 池化截断、全栈 NEON BF16 采样、多流调度与 `--cache-ram` 同步 |
+| **发版与双 `.deb` 打包** | `VERSION`, `packaging/build_debs.sh` | 唯一版本源、上游 `llama.cpp` + `libggml-cv84x6.so` 双 `arm64` `.deb` 隔离打包、全局环境与冲突拦截脚本、ELF/`RUNPATH`/`SHA256SUMS` 静态审计门禁 |
 | **回归单测套件** | `tests/test_*.cpp` | 10 组 CTest（覆盖 ISA 位域、GGUF 重排、MatMul/Ops/Layer、MoE、Qwen4 原语、ViT、GGML 后端与 MTP） |
 
 ---
@@ -111,3 +112,60 @@ readelf -d build-evb/libggml-cv84x6.so | grep NEEDED
 3. **提交与文档规范**：
    - 代码修复/功能 PR 聚焦源码与对应回归单测（`tests/`），严禁删除或跳过已有单测；每项核心 bug 修复必须附最小可复现单测。
    - `README.md` 保持简洁实用；模型源链接、性能与精度统一维护在 `MODELS.md`；深度消融与审计报告归档至 `docs/`。
+
+---
+
+## 6. Release 发版与双 `.deb` 打包规范（`v1.0.0` 起执行）
+
+本仓库正式发行采用 **Debian `.deb` 双包模式**，所有发版必须严格遵守以下规范：
+
+### 6.1 唯一版本源与不可覆盖原则
+- 仓库根目录 **`VERSION`** 为唯一版本源（SemVer，自 `1.0.0` 起步），`CMakeLists.txt` 与 `packaging/build_debs.sh` 统一从此文件读取，**严禁在源码、脚本或控制文件中多处硬编码版本号**。
+- Git Tag 与 GitHub Release 统一命名为 **`v<VERSION>`**（例如 `v1.0.0`）。每次影响发布产物的新版本必须递增 `VERSION` 并创建新 Tag，**严禁使用 `gh release upload --clobber` 覆盖已发布版本的资产或重打已公开 Tag**。
+
+### 6.2 双 `arm64` `.deb` 包职责拆分
+
+| 产物文件名 | 包名与依赖 | 包含内容与许可 |
+|---|---|---|
+| `cv84x6-llama-cpp_<VERSION>_arm64.deb` | `cv84x6-llama-cpp`（`Depends: libc6 (>= 2.34), libstdc++6 (>= 11), libgcc-s1 (>= 3.0), libssl3 (>= 3.0.0)`） | 零改动上游 `ggml-org/llama.cpp v1.2.0`（`GGML_BACKEND_DL=ON`, `GGML_BACKEND_DIR=/opt/sophon/cv84x6-llama-cpp/lib`, `GGML_NATIVE=OFF`, `GGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod`, `LLAMA_OPENSSL=ON`）交叉编译的 11 个 `llama-*` 可执行文件与私有共享库；附上游 MIT `LICENSE` 与 `README.upstream` |
+| `libggml-cv84x6_<VERSION>_arm64.deb` | `libggml-cv84x6`（`Depends: cv84x6-llama-cpp (>= <VERSION>), sophon-soc-libsophon, libc6 (>= 2.34), libstdc++6 (>= 11)`） | 原生 CV84X6 4 核 NPU 外置插件 `libggml-cv84x6.so`（0 `libbmrt.so`、0 `libgomp.so`）；附 Apache-2.0 `LICENSE` 与 `NOTICE` |
+
+- 每次 Release 必须同时附带 `SHA256SUMS`（覆盖上述两个 `.deb` 文件）。
+
+### 6.3 目录隔离、全局环境与冲突互斥红线
+1. **统一隔离安装根目录**：全部可执行文件与私有共享库统一安装到 **`/opt/sophon/cv84x6-llama-cpp/{bin,lib}`**。
+   - 可执行文件设置 `RUNPATH=$ORIGIN/../lib`，上游共享库设置 `RUNPATH=$ORIGIN`，插件 `libggml-cv84x6.so` 设置 `RUNPATH=$ORIGIN:/opt/sophon/libsophon-current/lib`（严禁使用 `RPATH`）。
+   - **严禁向 `/usr/bin`、`/usr/lib`、`/etc/ld.so.conf.d/` 写入任何文件**，避免污染系统级 `libggml` / `libllama` 或同板 `cv84x6-llm-server`。
+   - **严禁打包任何无 `llama-*` 前缀的通用名命令**（如 `main`、`server`、`bench`、`quantize`、`test-*`）。
+2. **全局环境变量（均为 `conffiles`）**：
+   - `cv84x6-llama-cpp` 写入 `/etc/profile.d/cv84x6-llama-cpp.sh` 与 `/etc/environment.d/90-cv84x6-llama-cpp.conf`：去重将 `/opt/sophon/cv84x6-llama-cpp/bin` 加入 `PATH`，并默认设置 **`export LLAMA_CACHE="${LLAMA_CACHE:-/data/llama-data}"`**（使 `-hf` / `-mu` 自动拉取 GGUF 默认落盘到 `/data/llama-data`）。
+   - `libggml-cv84x6` 写入 `/etc/profile.d/cv84x6-gguf-jit.sh` 与 `/etc/environment.d/90-cv84x6-gguf-jit.conf`：全局配置 **`export GGML_BACKEND_PATH="/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so"`**。
+   - **`postinst` / `postrm` 数据安全约束**：`postinst` 自动创建 `/data/llama-data`（`chmod 1777`）；`postrm purge` 仅允许 `rmdir /data/llama-data 2>/dev/null || true` 清理空目录，**严禁 `rm -rf /data/llama-data` 删除用户已下载模型**。
+3. **Ubuntu 镜像与命令冲突互斥**：
+   - 两个包均声明 APT `Conflicts` 与 `Breaks`（覆盖 `llama.cpp`、`llama-cpp`、`llama.cpp-tools`、`llama-cpp-tools`、`llama.cpp-examples`、`llama-cpp-server`、`libllama0`、`libllama-dev`、`libggml0`、`libggml-dev`、`libggml-cpu`、`sophon-llama-cpp`）。
+   - `cv84x6-llama-cpp` 的 `DEBIAN/preinst` 在 `install|upgrade` 前扫描 `/usr/bin`、`/usr/local/bin`、`/bin`、`/sbin`、`/usr/sbin`，若检测到指向本安装目录之外的同名 `llama-*` 命令，必须明确列出冲突路径并中止安装（仅允许用户显式设置 `CV84X6_ALLOW_CMD_SHADOW=1` 绕过）。
+
+### 6.4 标准构建与发版验收流程
+```bash
+# 1. 在交叉编译环境构建上游 llama.cpp (零改动) 与本仓库 libggml-cv84x6.so
+#    上游 CMake 关键参数：
+#      -DGGML_BACKEND_DL=ON -DGGML_BACKEND_DIR=/opt/sophon/cv84x6-llama-cpp/lib
+#      -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DLLAMA_OPENSSL=ON
+#
+# 2. 使用仓库脚本打包并执行全部静态门禁（ELF / RUNPATH / NEEDED / OpenSSL / 隔离 / dpkg-deb / SHA256SUMS）
+LLAMA_CPP_DIR=/path/to/llama.cpp \
+LLAMA_BUILD_DIR=/path/to/llama-build-aarch64 \
+CV84X6_BUILD_DIR=/path/to/cv84x6-build-aarch64 \
+OUT_DIR=/path/to/release-out/v1.0.0 \
+bash packaging/build_debs.sh
+```
+
+**正式发版前必须逐项确认以下门禁全部通过**：
+1. 更新 `VERSION`，三套 `-Werror` CTest（Host Release、Host Debug ASan/UBSan/LSan、板端/交叉编译）全部 10/10 PASS。
+2. `packaging/build_debs.sh` 静态门禁全绿，且 `sha256sum -c SHA256SUMS` 通过。
+3. 在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）上依次实测通过：
+   - `preinst` 同名命令冲突拦截（存在 `/usr/local/bin/llama-cli` 时拒绝安装）；
+   - `sudo apt-get install ./cv84x6-llama-cpp_<VER>_arm64.deb ./libggml-cv84x6_<VER>_arm64.deb` 正常安装且不影响既有 `:8000` 服务；
+   - 新开登录 shell（`bash -lc`）**零手动环境变量**下验证 `which llama-cli`、`GGML_BACKEND_PATH`、`LLAMA_CACHE=/data/llama-data`、`libssl.so.3` 链接、`llama-cli --list-devices` 发现 `CV84X6` 及 `Qwen3.5-4B` `fallback=0` 端到端 NPU 冒烟；
+   - `sudo apt-get purge -y libggml-cv84x6 cv84x6-llama-cpp` 彻底清除 `/opt/sophon/cv84x6-llama-cpp` 与 `/etc/{profile.d,environment.d}` 配置，同时验证 `/data/llama-data` 内用户文件完好保留；最后清场回读 `ION=0 B`、`mbox fails=0`。
+4. 合并发版与文档 PR 至 `main`，打 `v<VERSION>` Git Tag 并发布 GitHub Release（上传双 `.deb` 与 `SHA256SUMS`），最后公网回下载复核 SHA-256。

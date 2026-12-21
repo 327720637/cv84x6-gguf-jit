@@ -22,7 +22,37 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 ---
 
-## 快速构建
+## 快速安装（推荐：Release 双 `.deb` 包，开箱即用）
+
+在 CV84X6 开发板（Ubuntu 22.04 `arm64`，已预装 `sophon-soc-libsophon`）上，可直接从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 下载对应版本的两个 `arm64` `.deb` 安装包与 `SHA256SUMS`：
+
+- `cv84x6-llama-cpp_<VERSION>_arm64.deb`：零改动上游 `llama.cpp v1.2.0` 的 `llama-*` 可执行文件与私有共享库（已开启 `ARMv8.2-A + FP16 + DotProd` 与 OpenSSL HTTPS `-hf` 自动拉取）。
+- `libggml-cv84x6_<VERSION>_arm64.deb`：CV84X6 4 核 NPU 外置插件 `libggml-cv84x6.so` 及全局环境配置。
+
+```bash
+# 1. 校验安装包完整性
+sha256sum -c SHA256SUMS
+
+# 2. 使用 apt 一次性安装两个包（自动处理依赖与冲突检查）
+sudo apt-get install -y \
+  ./cv84x6-llama-cpp_1.0.0_arm64.deb \
+  ./libggml-cv84x6_1.0.0_arm64.deb
+
+# 3. 生效全局环境变量（或重新打开登录终端）
+source /etc/profile
+
+# 4. 零手动环境变量即可直接发现 CV84X6 4 核 NPU 并推理
+llama-cli --list-devices
+llama-cli -hf unsloth/Qwen3.5-4B-GGUF:Q4_K_M -ngl 99 -fa on --single-turn -p "你好"
+```
+
+- **隔离安装路径**：所有文件独立安装在 `/opt/sophon/cv84x6-llama-cpp/{bin,lib}`（私有 `$ORIGIN` `RUNPATH`，不写入 `/usr/bin`、`/usr/lib` 或 `/etc/ld.so.conf.d/`），与系统库及同板既有服务互不干扰。
+- **自动全局配置**：安装后自动通过 `/etc/profile.d/` 与 `/etc/environment.d/` 配置 `PATH`、`GGML_BACKEND_PATH=/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so` 与 **`LLAMA_CACHE=/data/llama-data`**（自动拉取的 GGUF 默认缓存在 `/data/llama-data`）。
+- **冲突保护**：通过 APT `Conflicts`/`Breaks` 与 `preinst` 自动拦截系统中可能命令重合的其他 `llama.cpp` 包或同名 `llama-*` 文件；卸载命令 `sudo apt-get purge -y libggml-cv84x6 cv84x6-llama-cpp` 会清理安装目录与全局配置，同时**安全保留 `/data/llama-data` 中用户已下载的模型文件**。
+
+---
+
+## 从源码构建
 
 ### 1. 构建上游 `llama.cpp v1.2.0`（EVB aarch64，0 行源码改动）
 
@@ -74,7 +104,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 
 ## 使用说明
 
-所有上游 `llama.cpp` 可执行程序只需通过环境变量指定插件路径即可自动启用 CV84X6 NPU 后端：
+若通过上文 Release `.deb` 包安装，重新登录（或 `source /etc/profile`）后 `PATH`、`GGML_BACKEND_PATH` 与 `LLAMA_CACHE=/data/llama-data` 均已自动配置，可直接执行 `llama-server` / `llama-cli` / `llama-bench` 等命令。若从源码自行构建，请先指定插件路径：
 
 ```bash
 export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
@@ -144,7 +174,8 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `GGML_BACKEND_PATH` | — | 指向 `libggml-cv84x6.so` 的绝对路径（`llama.cpp` 加载插件必填） |
+| `GGML_BACKEND_PATH` | `.deb` 安装后默认 `/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so` | 指向 `libggml-cv84x6.so` 的绝对路径（源码构建时需手动指定） |
+| `LLAMA_CACHE` | `.deb` 安装后默认 `/data/llama-data` | `llama.cpp` 使用 `-hf` / `-mu` 自动拉取 GGUF 模型的默认本地缓存目录 |
 | `CV84X6_CORE_LIST` | 未设（4 核 `0,1,2,3`） | 运行时指定物理绑核与核宽，如 `3`（1 核）、`0,1` / `2,3`（2 核）、`0,1,2,3`（4 核）；非法配置强报错不静默回退 CPU |
 | `CV84X6_POISON_ION_MIB` | `0`（关闭） | 开发/验收期脏显存投毒自检（如设 `1024` 在分配 ION 前写入 NaN 载荷验证零未初始化读取）；生产基准测试保持关闭 |
 | `CV84X6_GDN_FP32_STATE` | `0`（BF16 持久态） | 设为 `1` 将 GDN 持久 DDR 状态强制切回 FP32（用于精度对照排查） |
@@ -161,7 +192,9 @@ src/              纯 C++17 核心实现与模块化优化头文件（~64.5k 行
 tests/            10 组宿主机/板端 CTest 回归测试（含 test_ggml_backend、test_jit_moe 等）
 tools/            独立 CLI、板端微验证与精度/并发评测脚本（tools/eval/）
 docs/             深度性能消融、量化布局审计与 QSA 复用技术报告
-AGENTS.md         给 Code Agent 的仓库开发提示词与工程红线
+VERSION           唯一版本源（SemVer，当前 1.0.0）
+packaging/        双 arm64 .deb 可复现打包与静态审计脚本（build_debs.sh）
+AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线与 Release 规范
 MODELS.md         已测开源社区模型源链接、性能（单路 + 1-8 路并发）与精度总表
 LICENSE / NOTICE  Apache-2.0 开源协议与第三方许可声明
 ```
