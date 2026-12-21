@@ -64,6 +64,10 @@ enum LayerPatchSlot : uint32_t {
     kSlotGdnSpk = 31,
     kSlotGdnSpv = 32,
     kSlotGdnSpgb = 33,
+    // Separate attention output gate projection slots
+    kSlotAttnGateProj = 34,
+    kSlotAttnGateBias = 35,
+    kSlotMax = kSlotAttnGateBias,
 };
 
 struct LayerQuantSpec {
@@ -97,16 +101,21 @@ struct LayerQuantSpec {
     uint16_t ssm_out_sym_zp = 0;
     // Native embedding projections with two BF16 terms per FP16 weight.
     uint64_t half_pair_slots = 0;
+    // Separate attention output gate projection (appended to keep aggregate init compatible)
+    uint32_t attn_gate_bits = 4;
+    uint16_t attn_gate_sym_zp = 0;
 
     bool operator==(const LayerQuantSpec& o) const {
         return half_pair_slots == o.half_pair_slots &&
-               is_gdn == o.is_gdn && q_bits == o.q_bits && k_bits == o.k_bits &&
+               is_gdn == o.is_gdn && q_bits == o.q_bits && attn_gate_bits == o.attn_gate_bits &&
+               k_bits == o.k_bits &&
                v_bits == o.v_bits && o_bits == o.o_bits && gate_bits == o.gate_bits &&
                up_bits == o.up_bits && down_bits == o.down_bits &&
                qkv_bits == o.qkv_bits && z_bits == o.z_bits &&
                alpha_bits == o.alpha_bits && beta_bits == o.beta_bits &&
                ssm_out_bits == o.ssm_out_bits && group_size == o.group_size &&
-               q_sym_zp == o.q_sym_zp && k_sym_zp == o.k_sym_zp &&
+               q_sym_zp == o.q_sym_zp && attn_gate_sym_zp == o.attn_gate_sym_zp &&
+               k_sym_zp == o.k_sym_zp &&
                v_sym_zp == o.v_sym_zp && o_sym_zp == o.o_sym_zp &&
                gate_sym_zp == o.gate_sym_zp && up_sym_zp == o.up_sym_zp &&
                down_sym_zp == o.down_sym_zp && qkv_sym_zp == o.qkv_sym_zp &&
@@ -120,6 +129,7 @@ struct LayerWeightOffsets {
     uint64_t attn_norm_w = 0; // F32 [hidden]
     // Full Attention weights
     uint64_t q_w = 0, q_q = 0, q_b = 0;
+    uint64_t attn_gate_w = 0, attn_gate_q = 0, attn_gate_b = 0;
     uint64_t k_w = 0, k_q = 0, k_b = 0;
     uint64_t v_w = 0, v_q = 0, v_b = 0;
     uint64_t q_norm_w = 0;    // F32 [head_dim]
@@ -146,7 +156,8 @@ struct LayerWeightOffsets {
 struct NeuronLayout {
     uint64_t hidden = 0;      // [M, hidden_size] BF16 (in-place input & output of each layer!)
     uint64_t norm = 0;        // [M, hidden_size] BF16
-    uint64_t q = 0;           // [M, q_proj_dim] BF16 (2*q_dim when attn_output_gate)
+    uint64_t q = 0;           // [M, q_proj_dim] BF16 (2*q_dim when interleaved attn_output_gate)
+    uint64_t attn_gate = 0;   // [M, q_dim] BF16 (when separate attn_output_gate)
     uint64_t k = 0;           // [M, n_kv_heads * head_dim] BF16
     uint64_t v = 0;           // [M, n_kv_heads * head_dim] BF16
     uint64_t attn_out = 0;    // [M, max(q_dim, gdn_val_dim)] BF16
@@ -198,6 +209,8 @@ struct TransformerLayerConfig {
     bool has_v_bias = false;
     bool has_o_bias = false;
     bool attn_output_gate = false;
+    bool attn_output_gate_separate = false;
+    bool has_attn_gate_bias = false;
 
     // GDN layer configuration (when is_gdn == true)
     bool is_gdn = false;
@@ -294,7 +307,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 bool attn_output_gate = false,
                                 uint32_t gdn_num_k_heads = 0, uint32_t gdn_num_v_heads = 0,
                                 uint32_t gdn_head_dim = 0,
-                                bool allocate_gate_up = true);
+                                bool allocate_gate_up = true,
+                                bool separate_attn_gate = false);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
                                      bool causal_suffix = false, uint32_t index_streams = 0);
@@ -310,6 +324,12 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
 void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
                                              const TransformerLayerConfig& cfg,
                                              uint16_t& msg);
+
+// Emit Dense SwiGLU FFN + DownProj + ResidualAdd2 (without finalize).
+// Shared cleanly by standalone Dense layers and leading/mixed Dense layers in MoE graphs!
+void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
+                                const TransformerLayerConfig& cfg,
+                                uint16_t& msg);
 
 // Patch a template FA layer command buffer (generated with weights=0, kv_layer_offset=0)
 size_t patch_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,

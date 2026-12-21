@@ -132,6 +132,8 @@ struct MatchedLlmLayer {
     const ggml_tensor* k_norm_w = nullptr;
     float qk_norm_eps = 1e-6f;
     bool attn_output_gate = false;
+    const ggml_tensor* attn_gate_w = nullptr; // Optional separate attention output gate weight [hidden, q_dim]
+    const ggml_tensor* attn_gate_b = nullptr; // Optional separate attention output gate bias [q_dim]
     RopeOpSpec rope;
     const ggml_tensor* k_cache = nullptr; // Persistent KV cache K tensor
     const ggml_tensor* v_cache = nullptr; // Persistent KV cache V tensor
@@ -306,8 +308,16 @@ struct MatchedVitLayer {
     const ggml_tensor* ln1_b = nullptr;
     float ln1_eps = 1e-6f;
 
+    bool has_rope = true;
+    bool separate_qkv = false;
     const ggml_tensor* qkv_w = nullptr;
     const ggml_tensor* qkv_b = nullptr;
+    const ggml_tensor* q_w = nullptr;
+    const ggml_tensor* q_b = nullptr;
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
     RopeOpSpec rope;
     uint32_t n_heads = 0;
     uint32_t head_dim = 0;
@@ -372,13 +382,89 @@ struct MatchedVitGraph {
     uint64_t structural_hash = 0;
 };
 
+// Generic Pre-LN BF16/F16 Vision MLP block:
+//   [optional LayerNorm(in)] -> FC1(+b) -> GELU(tanh/erf) -> FC2(+b) [+ optional residual]
+struct MatchedVisionMlp {
+    const ggml_tensor* input_tensor = nullptr;
+    const ggml_tensor* residual_tensor = nullptr; // Optional residual add after FC2
+    const ggml_tensor* ln_w = nullptr;
+    const ggml_tensor* ln_b = nullptr;
+    float ln_eps = 1e-6f;
+    const ggml_tensor* fc1_w = nullptr;
+    const ggml_tensor* fc1_b = nullptr;
+    bool gelu_erf = false;
+    const ggml_tensor* fc2_w = nullptr;
+    const ggml_tensor* fc2_b = nullptr;
+    const ggml_tensor* output_tensor = nullptr;
+    uint32_t M = 0;
+    uint32_t in_dim = 0;
+    uint32_t hidden_dim = 0;
+    uint32_t out_dim = 0;
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+// Generic BF16/F16 Cross-Attention Resampler block:
+//   Q = linear(q_in)+b, K = linear(k_in)+b, V = linear(v_in)+b
+//   -> CrossAttn(Q, K, V) -> O = linear(attn)+b -> [optional LayerNorm] -> [optional final proj]
+struct MatchedVisionResampler {
+    const ggml_tensor* q_in = nullptr;
+    const ggml_tensor* k_in = nullptr;
+    const ggml_tensor* v_in = nullptr;
+    const ggml_tensor* q_w = nullptr;
+    const ggml_tensor* q_b = nullptr;
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
+    const ggml_tensor* o_w = nullptr;
+    const ggml_tensor* o_b = nullptr;
+    const ggml_tensor* post_ln_w = nullptr;
+    const ggml_tensor* post_ln_b = nullptr;
+    float post_ln_eps = 1e-6f;
+    const ggml_tensor* proj_w = nullptr;
+    const ggml_tensor* proj_b = nullptr;
+    const ggml_tensor* output_tensor = nullptr;
+    uint32_t num_queries = 0;
+    uint32_t num_kv = 0;
+    uint32_t embed_dim = 0;
+    uint32_t out_dim = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    float attn_scale = 0.0f;
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+struct VisionGraphSegment {
+    enum class Kind : uint8_t {
+        VitStack = 0,
+        VisionMlp = 1,
+        VisionResampler = 2,
+    };
+    Kind kind = Kind::VitStack;
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    std::vector<int> owned_nodes; // Exact cgraph node indices absorbed by this segment (ascending, ends at last_node_idx)
+    MatchedVitGraph vit;
+    MatchedVisionMlp mlp;
+    MatchedVisionResampler resampler;
+};
+
 // Match a contiguous Transformer / Hybrid-GDN LLM subgraph from a GGML cgraph.
 // Returns true iff the entire cgraph (from first_node_idx to max_node_idx) is
 // cleanly covered by matched Transformer layers + optional output head.
 bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx = -1);
 
-// Match a contiguous Pre-LayerNorm BF16 Vision Transformer (ViT + Merger) subgraph.
-bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out);
+// Match a contiguous Pre-LayerNorm BF16/F16 Vision Transformer (ViT + optional Merger) subgraph
+// ending at `max_node_idx` (default: last node of cgraph).
+bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int max_node_idx = -1);
+
+// Match a multi-stage Vision cgraph (e.g. ViT stages + mid/tail spatial-merge MLPs + Cross-Attention Resampler)
+// into non-overlapping, DAG-sound 4-core NPU segments. Returns true iff at least one ViT stack is matched.
+bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGraphSegment>& out_segments);
 
 // Precomputed RoPE inverse frequencies (eliminates per-step std::pow & yarn_corr_dims!)
 struct RopeFreqTable {

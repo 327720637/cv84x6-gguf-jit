@@ -1147,7 +1147,14 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
 
     const ggml_tensor* q_proj_node = strip_views(q_pre_rope, /*strip_cont=*/true);
     if (layer.attn_output_gate && gate_view_src != q_proj_node) {
-        return false; // Gate must come from the same QG projection!
+        // Support independent attention output gate projection: gate = linear(w_attn_gate, norm_inp)
+        const ggml_tensor *wg = nullptr, *wgb = nullptr, *xg = nullptr;
+        if (!match_linear(gate_view_src, wg, wgb, xg)) return false;
+        if (!is_dense_projection(wg, native_projection)) return false;
+        if (unwrap_single_view(xg) != unwrap_single_view(norm_inp)) return false;
+        if (static_cast<uint32_t>(wg->ne[1]) != layer.n_heads * layer.head_dim) return false;
+        layer.attn_gate_w = wg;
+        layer.attn_gate_b = wgb;
     }
 
     const ggml_tensor *wq = nullptr, *wq_b = nullptr, *x_q = nullptr;
@@ -1193,7 +1200,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
             layer.has_full_qk_norm = false;
         } else if (qn_dim == layer.n_heads * layer.head_dim &&
                    kn_dim == layer.n_kv_heads * layer.head_dim &&
-                   !layer.attn_output_gate) {
+                   (!layer.attn_output_gate || layer.attn_gate_w != nullptr)) {
             layer.has_full_qk_norm = true;
         } else {
             return false;
@@ -1229,7 +1236,8 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const uint32_t R = (layer.rope.n_dims > 0) ? static_cast<uint32_t>(layer.rope.n_dims) : layer.head_dim;
     if (R == 0 || R > layer.head_dim || (R % 16u) != 0) return false;
     // Check Q projection output dim matches expected
-    const uint32_t expect_q_out = layer.n_heads * layer.head_dim * (layer.attn_output_gate ? 2u : 1u);
+    const uint32_t expect_q_out =
+        layer.n_heads * layer.head_dim * ((layer.attn_output_gate && layer.attn_gate_w == nullptr) ? 2u : 1u);
     if (static_cast<uint32_t>(wq->ne[1]) != expect_q_out) return false;
     if (static_cast<uint32_t>(wk->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
     if (static_cast<uint32_t>(wv->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
@@ -1954,7 +1962,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
             const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
             if (match_linear(cand, lw, lb, lx) && is_quantized_mm_weight(lw) &&
-                lw->ne[1] > 0 && (lw->ne[1] % kNpuNum) == 0) {
+                lw->ne[1] >= kNpuNum) {
                 // Only stop at a linear whose input is RMSNorm, cropped RMSNorm, or HC head mixer (i.e. lm_head!)
                 const ggml_tensor* dummy_ids = nullptr;
                 const ggml_tensor* pre_x = unwrap_single_view(unwrap_optional_crop(unwrap_single_view(lx), dummy_ids));
@@ -2571,6 +2579,8 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             hash_combine(h, reinterpret_cast<uintptr_t>(l.gdn_ssm_states_all->data));
         } else {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.wq->data));
+            hash_combine(h, l.attn_gate_w ? reinterpret_cast<uintptr_t>(l.attn_gate_w->data) : 0ULL);
+            hash_combine(h, l.attn_gate_b ? reinterpret_cast<uintptr_t>(l.attn_gate_b->data) : 0ULL);
             hash_combine(h, reinterpret_cast<uintptr_t>(l.k_cache->data));
             hash_combine(h, static_cast<uint64_t>(l.rope.mode));
             hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));
@@ -2580,10 +2590,12 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     return true;
 }
 
-bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
+bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int max_node_idx) {
     out = MatchedVitGraph{};
     const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
     if (n_nodes < 16) return false;
+    if (max_node_idx < 0 || max_node_idx >= n_nodes) max_node_idx = n_nodes - 1;
+    if (max_node_idx < 8) return false;
 
     std::unordered_map<const ggml_tensor*, int> node_idx;
     node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
@@ -2591,9 +2603,11 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
         node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
     }
 
-    const ggml_tensor* cur = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), n_nodes - 1);
-    out.last_node_idx = n_nodes - 1;
+    const ggml_tensor* cur = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), max_node_idx);
+    out.last_node_idx = max_node_idx;
     out.output_tensor = cur;
+    // Allow trailing shape-only view/reshape wrapping the ViT output (e.g. build_vit's 3D reshape)
+    cur = unwrap_single_view(cur);
 
     // 1. Optional 2x2 Spatial Merger at tail: mm1(GELU(mm0(reshape(post_ln(last_layer)))))
     auto is_vit_w_type = [](ggml_type tp) -> bool {
@@ -2690,17 +2704,19 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
 
             // Trace attention: either FLASH_ATTN_EXT or MUL_MAT(v, SOFT_MAX(MUL_MAT(k, q)))
             const ggml_tensor* attn_node = strip_views(xo, /*strip_cont=*/true);
-            const ggml_tensor* q_rope = nullptr;
-            const ggml_tensor* k_rope = nullptr;
+            const ggml_tensor* q_raw = nullptr;
+            const ggml_tensor* k_raw = nullptr;
             const ggml_tensor* v_src = nullptr;
+            const ggml_tensor* q_attn_in = nullptr;
 
             if (attn_node && attn_node->op == GGML_OP_FLASH_ATTN_EXT) {
                 if (attn_node->src[3] != nullptr || attn_node->src[4] != nullptr || attn_node->src[5] != nullptr) {
                     return false;
                 }
                 blk.attn_scale = op_param_f32(attn_node, 0);
-                q_rope = strip_views(attn_node->src[0], /*strip_cont=*/true);
-                k_rope = strip_views(attn_node->src[1], /*strip_cont=*/true);
+                q_attn_in = attn_node->src[0];
+                q_raw = strip_views(attn_node->src[0], /*strip_cont=*/true);
+                k_raw = strip_views(attn_node->src[1], /*strip_cont=*/true);
                 v_src = strip_views(attn_node->src[2], /*strip_cont=*/true);
             } else if (attn_node && attn_node->op == GGML_OP_MUL_MAT && attn_node->src[0] && attn_node->src[1]) {
                 // Non-FA path: kqv = MUL_MAT(v_t, SOFT_MAX(MUL_MAT(k, q)))
@@ -2710,41 +2726,78 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
                 blk.attn_scale = op_param_f32(sm, 0);
                 const ggml_tensor* kq = strip_views(sm->src[0], /*strip_cont=*/true);
                 if (!kq || kq->op != GGML_OP_MUL_MAT || !kq->src[0] || !kq->src[1]) return false;
-                k_rope = strip_views(kq->src[0], /*strip_cont=*/true);
-                q_rope = strip_views(kq->src[1], /*strip_cont=*/true);
+                q_attn_in = kq->src[1];
+                k_raw = strip_views(kq->src[0], /*strip_cont=*/true);
+                q_raw = strip_views(kq->src[1], /*strip_cont=*/true);
                 v_src = strip_views(attn_node->src[0], /*strip_cont=*/true);
             } else {
                 return false;
             }
 
-            if (!q_rope || q_rope->op != GGML_OP_ROPE || !k_rope || k_rope->op != GGML_OP_ROPE) {
+            const ggml_tensor* q_proj_node = nullptr;
+            const ggml_tensor* k_proj_node = nullptr;
+            if (q_raw && q_raw->op == GGML_OP_ROPE && k_raw && k_raw->op == GGML_OP_ROPE) {
+                blk.has_rope = true;
+                parse_rope_params(q_raw, blk.rope);
+                if (blk.rope.mode != GGML_ROPE_TYPE_VISION) return false;
+                blk.head_dim = static_cast<uint32_t>(q_raw->src[0]->ne[0]);
+                blk.n_heads = static_cast<uint32_t>(q_raw->src[0]->ne[1]);
+                q_proj_node = strip_views(q_raw->src[0], /*strip_cont=*/true);
+                k_proj_node = strip_views(k_raw->src[0], /*strip_cont=*/true);
+            } else if (q_raw && k_raw && q_raw->op != GGML_OP_ROPE && k_raw->op != GGML_OP_ROPE &&
+                       q_attn_in != nullptr) {
+                // Generic non-RoPE ViT attention (e.g. discrete learned pos embd)
+                blk.has_rope = false;
+                blk.head_dim = static_cast<uint32_t>(q_attn_in->ne[0]);
+                blk.n_heads = static_cast<uint32_t>(q_attn_in->ne[2]);
+                q_proj_node = q_raw;
+                k_proj_node = k_raw;
+            } else {
                 return false;
             }
-            parse_rope_params(q_rope, blk.rope);
-            if (blk.rope.mode != GGML_ROPE_TYPE_VISION) return false;
 
-            blk.head_dim = static_cast<uint32_t>(q_rope->src[0]->ne[0]);
-            blk.n_heads = static_cast<uint32_t>(q_rope->src[0]->ne[1]);
-
-            // Fused QKV projection: q_rope->src[0], k_rope->src[0], v_src all view the same qkv linear!
-            const ggml_tensor* qkv_node = strip_views(q_rope->src[0], /*strip_cont=*/true);
-            if (strip_views(k_rope->src[0], /*strip_cont=*/true) != qkv_node || v_src != qkv_node) {
-                return false;
+            const ggml_tensor* ln1_out = nullptr;
+            if (q_proj_node == k_proj_node && k_proj_node == v_src) {
+                // Fused QKV projection
+                const ggml_tensor *wqkv = nullptr, *bqkv = nullptr, *xqkv = nullptr;
+                if (!match_linear(q_proj_node, wqkv, bqkv, xqkv) || !is_vit_w_type(wqkv->type)) return false;
+                blk.separate_qkv = false;
+                blk.qkv_w = wqkv;
+                blk.qkv_b = bqkv;
+                ln1_out = unwrap_single_view(xqkv);
+            } else {
+                // Separate Q, K, V projections sharing the same LN1 output
+                const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
+                const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
+                const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
+                if (!match_linear(q_proj_node, wq, bq, xq) || !is_vit_w_type(wq->type)) return false;
+                if (!match_linear(k_proj_node, wk, bk, xk) || !is_vit_w_type(wk->type)) return false;
+                if (!match_linear(v_src, wv, bv, xv) || !is_vit_w_type(wv->type)) return false;
+                if (unwrap_single_view(xq) != unwrap_single_view(xk) ||
+                    unwrap_single_view(xq) != unwrap_single_view(xv)) {
+                    return false;
+                }
+                const uint32_t expect_h = blk.n_heads * blk.head_dim;
+                if (static_cast<uint32_t>(wq->ne[1]) != expect_h ||
+                    static_cast<uint32_t>(wk->ne[1]) != expect_h ||
+                    static_cast<uint32_t>(wv->ne[1]) != expect_h) {
+                    return false;
+                }
+                blk.separate_qkv = true;
+                blk.q_w = wq; blk.q_b = bq;
+                blk.k_w = wk; blk.k_b = bk;
+                blk.v_w = wv; blk.v_b = bv;
+                ln1_out = unwrap_single_view(xq);
             }
-
-            const ggml_tensor *wqkv = nullptr, *bqkv = nullptr, *xqkv = nullptr;
-            if (!match_linear(qkv_node, wqkv, bqkv, xqkv) || !is_vit_w_type(wqkv->type)) return false;
 
             const ggml_tensor *l1x = nullptr, *l1w = nullptr, *l1b = nullptr;
             float l1eps = 1e-6f;
-            if (!match_layernorm_affine(unwrap_single_view(xqkv), l1x, l1w, l1b, l1eps)) return false;
+            if (!match_layernorm_affine(ln1_out, l1x, l1w, l1b, l1eps)) return false;
             if (unwrap_single_view(l1x) != unwrap_single_view(cand_inpL)) return false;
 
             blk.ln1_w = l1w;
             blk.ln1_b = l1b;
             blk.ln1_eps = l1eps;
-            blk.qkv_w = wqkv;
-            blk.qkv_b = bqkv;
             blk.o_w = wo;
             blk.o_b = bo;
             prev_inpL = cand_inpL;
@@ -2770,10 +2823,12 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
     if (out.hidden_size == 0 || (out.hidden_size % 64u) != 0 || out.n_patches == 0) return false;
     if (out.has_merger && (out.n_patches % out.merge_factor) != 0) return false;
 
-    // Verify all ViT layers match VisionAttention constraints (n_heads % 4 == 0, head_dim % 8 == 0, e.g. 64/72/128)
+    // Verify all ViT layers match VisionAttention constraints (n_heads % 4 == 0, head_dim % 8 == 0, consistent has_rope)
+    const bool first_rope = out.layers[0].has_rope;
     for (const auto& l : out.layers) {
         if ((l.n_heads % 4u) != 0 || (l.head_dim % 8u) != 0 ||
-            l.n_heads * l.head_dim != out.hidden_size) {
+            l.n_heads * l.head_dim != out.hidden_size ||
+            l.has_rope != first_rope) {
             return false;
         }
     }
@@ -2974,9 +3029,11 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
     weight(out.mm1_b);
     hash_combine(h, out.mm0_gelu_erf);
     for (const auto& l : out.layers) {
-        for (auto* t : {l.ln1_w, l.ln1_b, l.qkv_w, l.qkv_b, l.o_w, l.o_b,
-                        l.ln2_w, l.ln2_b, l.fc1_w, l.fc1_b, l.fc2_w, l.fc2_b})
+        for (auto* t : {l.ln1_w, l.ln1_b, l.qkv_w, l.qkv_b, l.q_w, l.q_b, l.k_w, l.k_b, l.v_w, l.v_b,
+                        l.o_w, l.o_b, l.ln2_w, l.ln2_b, l.fc1_w, l.fc1_b, l.fc2_w, l.fc2_b})
             weight(t);
+        hash_combine(h, l.has_rope ? 1ULL : 0ULL);
+        hash_combine(h, l.separate_qkv ? 1ULL : 0ULL);
         hash_combine(h, l.n_heads);
         hash_combine(h, l.head_dim);
         hash_combine(h, l.fc1_gelu_erf);
@@ -2985,6 +3042,377 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out) {
         scalar(l.attn_scale);
     }
     out.structural_hash = h;
+    return true;
+}
+
+bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGraphSegment>& out_segments) {
+    out_segments.clear();
+    const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
+    if (n_nodes < 16) return false;
+
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
+    std::vector<std::vector<int>> consumers(static_cast<size_t>(n_nodes));
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+        node_idx[n] = i;
+    }
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (!n->src[s]) continue;
+            auto it = node_idx.find(n->src[s]);
+            if (it != node_idx.end()) consumers[static_cast<size_t>(it->second)].push_back(i);
+        }
+        if (n->view_src) {
+            auto it = node_idx.find(n->view_src);
+            if (it != node_idx.end()) consumers[static_cast<size_t>(it->second)].push_back(i);
+        }
+    }
+
+    auto is_vit_w_type = [](ggml_type tp) -> bool {
+        return tp == GGML_TYPE_BF16 || tp == GGML_TYPE_F16;
+    };
+
+    // Helper: collect all cgraph nodes strictly between external_stops and root_idx,
+    // and verify DAG isolation (no outside node consumes any owned node other than root_idx)
+    // and no overlap with already claimed nodes.
+    std::vector<uint8_t> claimed(static_cast<size_t>(n_nodes), 0u);
+    auto collect_and_verify = [&](int root_idx,
+                                  const std::unordered_set<const ggml_tensor*>& stop_set,
+                                  std::vector<int>& out_owned) -> bool {
+        out_owned.clear();
+        const ggml_tensor* root = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), root_idx);
+        if (!root || claimed[static_cast<size_t>(root_idx)]) return false;
+        std::unordered_set<int> visited;
+        std::vector<const ggml_tensor*> stack;
+        stack.push_back(root);
+        visited.insert(root_idx);
+
+        while (!stack.empty()) {
+            const ggml_tensor* t = stack.back();
+            stack.pop_back();
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                const ggml_tensor* src = t->src[s];
+                if (!src || stop_set.count(src)) continue;
+                auto it = node_idx.find(src);
+                if (it == node_idx.end()) continue;
+                if (claimed[static_cast<size_t>(it->second)]) return false;
+                if (visited.insert(it->second).second) stack.push_back(src);
+            }
+            if (t->view_src && !stop_set.count(t->view_src)) {
+                auto it = node_idx.find(t->view_src);
+                if (it != node_idx.end()) {
+                    if (claimed[static_cast<size_t>(it->second)]) return false;
+                    if (visited.insert(it->second).second) stack.push_back(t->view_src);
+                }
+            }
+        }
+        // Check DAG isolation: every consumer of every interior owned node must also be in visited!
+        for (int idx : visited) {
+            if (idx == root_idx) continue;
+            for (int c_idx : consumers[static_cast<size_t>(idx)]) {
+                if (!visited.count(c_idx)) return false;
+            }
+        }
+        out_owned.assign(visited.begin(), visited.end());
+        std::sort(out_owned.begin(), out_owned.end());
+        return !out_owned.empty() && out_owned.back() == root_idx;
+    };
+
+    auto hash_tensor = [](uint64_t& h, const ggml_tensor* t) {
+        hash_combine(h, t ? uint64_t(t->type) + 1 : 0);
+        if (!t) return;
+        hash_combine(h, reinterpret_cast<uintptr_t>(t->data));
+        hash_combine(h, t->ne[0]);
+        hash_combine(h, t->ne[1]);
+    };
+
+    // Match generic Vision MLP ending at node idx:
+    //   [optional LayerNorm(in)] -> FC1(+b) -> GELU(tanh/erf) -> FC2(+b) [+ optional residual]
+    auto try_match_mlp = [&](int idx, MatchedVisionMlp& out_mlp,
+                             std::unordered_set<const ggml_tensor*>& stops) -> bool {
+        out_mlp = MatchedVisionMlp{};
+        stops.clear();
+        const ggml_tensor* root = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), idx);
+        if (!root || root->type != GGML_TYPE_F32) return false;
+
+        auto match_core = [&](const ggml_tensor* core, const ggml_tensor* res_cand) -> bool {
+            const ggml_tensor *w2 = nullptr, *b2 = nullptr, *x2 = nullptr;
+            if (!match_linear(core, w2, b2, x2) || !is_vit_w_type(w2->type)) return false;
+            const ggml_tensor* act = unwrap_single_view(x2);
+            const bool g_tanh = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU);
+            const bool g_erf = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU_ERF);
+            if (!g_tanh && !g_erf) return false;
+            const ggml_tensor *w1 = nullptr, *b1 = nullptr, *x1 = nullptr;
+            if (!match_linear(unwrap_single_view(act->src[0]), w1, b1, x1) || !is_vit_w_type(w1->type)) {
+                return false;
+            }
+            const ggml_tensor* inp = unwrap_single_view(x1);
+            const ggml_tensor *lx = nullptr, *lw = nullptr, *lb = nullptr;
+            float leps = 1e-6f;
+            if (match_layernorm_affine(inp, lx, lw, lb, leps)) {
+                inp = unwrap_single_view(lx);
+            } else {
+                lw = lb = nullptr;
+            }
+            if (!inp || inp->type != GGML_TYPE_F32) return false;
+            const uint32_t M = static_cast<uint32_t>(inp->ne[1]);
+            const uint32_t in_dim = static_cast<uint32_t>(w1->ne[0]);
+            const uint32_t hid_dim = static_cast<uint32_t>(w1->ne[1]);
+            const uint32_t out_dim = static_cast<uint32_t>(w2->ne[1]);
+            if (M == 0 || in_dim == 0 || hid_dim == 0 || out_dim == 0 ||
+                (in_dim % 16u) != 0 || (hid_dim % 16u) != 0 || (out_dim % 16u) != 0) {
+                return false;
+            }
+            if (lw && (in_dim % 64u) != 0) return false;
+            if (res_cand && (static_cast<uint32_t>(res_cand->ne[0]) != out_dim ||
+                             static_cast<uint32_t>(res_cand->ne[1]) != M ||
+                             res_cand->type != GGML_TYPE_F32)) {
+                return false;
+            }
+
+            out_mlp.input_tensor = inp;
+            out_mlp.residual_tensor = res_cand;
+            out_mlp.ln_w = lw;
+            out_mlp.ln_b = lb;
+            out_mlp.ln_eps = leps;
+            out_mlp.fc1_w = w1;
+            out_mlp.fc1_b = b1;
+            out_mlp.gelu_erf = g_erf;
+            out_mlp.fc2_w = w2;
+            out_mlp.fc2_b = b2;
+            out_mlp.output_tensor = root;
+            out_mlp.M = M;
+            out_mlp.in_dim = in_dim;
+            out_mlp.hidden_dim = hid_dim;
+            out_mlp.out_dim = out_dim;
+            out_mlp.last_node_idx = idx;
+
+            uint64_t h = 0x564D4C50ULL;
+            hash_combine(h, M); hash_combine(h, in_dim); hash_combine(h, hid_dim); hash_combine(h, out_dim);
+            hash_combine(h, g_erf ? 1ULL : 0ULL);
+            hash_combine(h, res_cand ? 1ULL : 0ULL);
+            hash_tensor(h, lw); hash_tensor(h, lb);
+            hash_tensor(h, w1); hash_tensor(h, b1);
+            hash_tensor(h, w2); hash_tensor(h, b2);
+            out_mlp.structural_hash = h;
+
+            stops.insert(inp);
+            if (res_cand) stops.insert(res_cand);
+            return true;
+        };
+
+        if (root->op == GGML_OP_ADD && root->src[0] && root->src[1]) {
+            if (match_core(root->src[0], root->src[1]) || match_core(root->src[1], root->src[0])) {
+                return true;
+            }
+        }
+        return match_core(root, nullptr);
+    };
+
+    // Match generic Cross-Attention Resampler ending at node idx:
+    //   [optional proj] <- [optional post_ln] <- O_proj <- CrossAttn(Q_proj(q_in), K_proj(k_in), V_proj(v_in))
+    auto try_match_resampler = [&](int idx, MatchedVisionResampler& out_r,
+                                   std::unordered_set<const ggml_tensor*>& stops) -> bool {
+        out_r = MatchedVisionResampler{};
+        stops.clear();
+        const ggml_tensor* root = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), idx);
+        if (!root || root->type != GGML_TYPE_F32) return false;
+        const ggml_tensor* cur = unwrap_single_view(root);
+
+        // Optional final projection: proj(post_ln(attn_out))
+        const ggml_tensor *pw = nullptr, *pb = nullptr, *px = nullptr;
+        if (match_linear(cur, pw, pb, px) && is_vit_w_type(pw->type)) {
+            const ggml_tensor* cand_ln = unwrap_single_view(px);
+            const ggml_tensor *plx = nullptr, *plw = nullptr, *plb = nullptr;
+            float pleps = 1e-6f;
+            if (match_layernorm_affine(cand_ln, plx, plw, plb, pleps)) {
+                out_r.proj_w = pw;
+                out_r.proj_b = pb;
+                out_r.post_ln_w = plw;
+                out_r.post_ln_b = plb;
+                out_r.post_ln_eps = pleps;
+                cur = unwrap_single_view(plx);
+            }
+        }
+
+        // O-proj: linear(o_w, attn) + o_b
+        const ggml_tensor *wo = nullptr, *bo = nullptr, *xo = nullptr;
+        if (!match_linear(cur, wo, bo, xo) || !is_vit_w_type(wo->type)) return false;
+
+        const ggml_tensor* attn_node = strip_views(xo, /*strip_cont=*/true);
+        const ggml_tensor *q_raw = nullptr, *k_raw = nullptr, *v_raw = nullptr, *q_attn = nullptr, *k_attn = nullptr;
+        if (attn_node && attn_node->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (attn_node->src[3] != nullptr || attn_node->src[4] != nullptr || attn_node->src[5] != nullptr) {
+                return false;
+            }
+            out_r.attn_scale = op_param_f32(attn_node, 0);
+            q_attn = attn_node->src[0];
+            k_attn = attn_node->src[1];
+            auto unwrap_qkv = [](const ggml_tensor* t) -> const ggml_tensor* {
+                while (t) {
+                    t = strip_views(t, /*strip_cont=*/true);
+                    if (t && t->op == GGML_OP_CPY && t->src[0]) {
+                        t = t->src[0];
+                    } else {
+                        break;
+                    }
+                }
+                return t;
+            };
+            q_raw = unwrap_qkv(attn_node->src[0]);
+            k_raw = unwrap_qkv(attn_node->src[1]);
+            v_raw = unwrap_qkv(attn_node->src[2]);
+        } else {
+            return false;
+        }
+        if (!q_raw || !k_raw || !v_raw || q_raw->op == GGML_OP_ROPE || k_raw->op == GGML_OP_ROPE) return false;
+        if (!q_attn || !k_attn) return false;
+
+        const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
+        const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
+        const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
+        if (!match_linear(q_raw, wq, bq, xq) || !is_vit_w_type(wq->type)) return false;
+        if (!match_linear(k_raw, wk, bk, xk) || !is_vit_w_type(wk->type)) return false;
+        if (!match_linear(v_raw, wv, bv, xv) || !is_vit_w_type(wv->type)) return false;
+
+        const uint32_t d_head = static_cast<uint32_t>(q_attn->ne[0]);
+        const uint32_t n_q = static_cast<uint32_t>(q_attn->ne[1]);
+        const uint32_t n_heads = static_cast<uint32_t>(q_attn->ne[2]);
+        const uint32_t n_kv = static_cast<uint32_t>(k_attn->ne[1]);
+        const uint32_t embd = n_heads * d_head;
+        if (n_q == 0 || n_kv == 0 || embd == 0 || (embd % 64u) != 0 ||
+            (n_heads % 4u) != 0 || (d_head % 8u) != 0) {
+            return false;
+        }
+        if (static_cast<uint32_t>(wq->ne[0]) != embd || static_cast<uint32_t>(wq->ne[1]) != embd ||
+            static_cast<uint32_t>(wk->ne[0]) != embd || static_cast<uint32_t>(wk->ne[1]) != embd ||
+            static_cast<uint32_t>(wv->ne[0]) != embd || static_cast<uint32_t>(wv->ne[1]) != embd ||
+            static_cast<uint32_t>(wo->ne[0]) != embd || static_cast<uint32_t>(wo->ne[1]) != embd) {
+            return false;
+        }
+        const uint32_t out_dim = out_r.proj_w ? static_cast<uint32_t>(out_r.proj_w->ne[1]) : embd;
+        if ((out_dim % 16u) != 0) return false;
+
+        out_r.q_in = unwrap_single_view(xq);
+        out_r.k_in = unwrap_single_view(xk);
+        out_r.v_in = unwrap_single_view(xv);
+        out_r.q_w = wq; out_r.q_b = bq;
+        out_r.k_w = wk; out_r.k_b = bk;
+        out_r.v_w = wv; out_r.v_b = bv;
+        out_r.o_w = wo; out_r.o_b = bo;
+        out_r.output_tensor = root;
+        out_r.num_queries = n_q;
+        out_r.num_kv = n_kv;
+        out_r.embed_dim = embd;
+        out_r.out_dim = out_dim;
+        out_r.n_heads = n_heads;
+        out_r.head_dim = d_head;
+        out_r.last_node_idx = idx;
+
+        uint64_t h = 0x5652534DULL;
+        hash_combine(h, n_q); hash_combine(h, n_kv); hash_combine(h, embd); hash_combine(h, out_dim);
+        hash_combine(h, n_heads); hash_combine(h, d_head);
+        hash_tensor(h, wq); hash_tensor(h, bq);
+        hash_tensor(h, wk); hash_tensor(h, bk);
+        hash_tensor(h, wv); hash_tensor(h, bv);
+        hash_tensor(h, wo); hash_tensor(h, bo);
+        hash_tensor(h, out_r.post_ln_w); hash_tensor(h, out_r.post_ln_b);
+        hash_tensor(h, out_r.proj_w); hash_tensor(h, out_r.proj_b);
+        out_r.structural_hash = h;
+
+        stops.insert(out_r.q_in);
+        stops.insert(out_r.k_in);
+        stops.insert(out_r.v_in);
+        return true;
+    };
+
+    // Pass 1: Scan backwards for all maximal non-overlapping ViT stacks (>= 2 layers)
+    size_t vit_count = 0;
+    for (int idx = n_nodes - 1; idx >= 8; --idx) {
+        if (claimed[static_cast<size_t>(idx)]) continue;
+        MatchedVitGraph vit;
+        if (!match_vision_vit_graph(cgraph, vit, idx)) continue;
+        if (vit.layers.size() < 2u) continue;
+
+        std::unordered_set<const ggml_tensor*> stops;
+        stops.insert(vit.input_patches);
+        if (vit.layers[0].has_rope && vit.layers[0].rope.pos) {
+            stops.insert(vit.layers[0].rope.pos);
+        }
+        std::vector<int> owned;
+        if (!collect_and_verify(idx, stops, owned)) continue;
+
+        vit.first_node_idx = owned.front();
+        vit.last_node_idx = idx;
+        for (int oi : owned) claimed[static_cast<size_t>(oi)] = 1u;
+
+        VisionGraphSegment seg;
+        seg.kind = VisionGraphSegment::Kind::VitStack;
+        seg.first_node_idx = owned.front();
+        seg.last_node_idx = idx;
+        seg.owned_nodes = std::move(owned);
+        seg.vit = std::move(vit);
+        out_segments.push_back(std::move(seg));
+        ++vit_count;
+    }
+
+    // Pass 2: Scan backwards for Cross-Attention Resamplers & Vision MLPs outside ViT stacks
+    size_t resampler_count = 0;
+    for (int idx = n_nodes - 1; idx >= 0; --idx) {
+        if (claimed[static_cast<size_t>(idx)]) continue;
+
+        MatchedVisionResampler res;
+        std::unordered_set<const ggml_tensor*> stops;
+        if (try_match_resampler(idx, res, stops)) {
+            std::vector<int> owned;
+            if (collect_and_verify(idx, stops, owned)) {
+                res.first_node_idx = owned.front();
+                res.last_node_idx = idx;
+                for (int oi : owned) claimed[static_cast<size_t>(oi)] = 1u;
+                VisionGraphSegment seg;
+                seg.kind = VisionGraphSegment::Kind::VisionResampler;
+                seg.first_node_idx = owned.front();
+                seg.last_node_idx = idx;
+                seg.owned_nodes = std::move(owned);
+                seg.resampler = std::move(res);
+                out_segments.push_back(std::move(seg));
+                ++resampler_count;
+                continue;
+            }
+        }
+
+        if (vit_count == 0) continue; // Only fuse standalone MLPs when part of a ViT vision graph
+
+        MatchedVisionMlp mlp;
+        if (try_match_mlp(idx, mlp, stops)) {
+            std::vector<int> owned;
+            if (collect_and_verify(idx, stops, owned)) {
+                mlp.first_node_idx = owned.front();
+                mlp.last_node_idx = idx;
+                for (int oi : owned) claimed[static_cast<size_t>(oi)] = 1u;
+                VisionGraphSegment seg;
+                seg.kind = VisionGraphSegment::Kind::VisionMlp;
+                seg.first_node_idx = owned.front();
+                seg.last_node_idx = idx;
+                seg.owned_nodes = std::move(owned);
+                seg.mlp = std::move(mlp);
+                out_segments.push_back(std::move(seg));
+                continue;
+            }
+        }
+    }
+
+    if (vit_count == 0 && resampler_count == 0) {
+        out_segments.clear();
+        return false;
+    }
+
+    std::sort(out_segments.begin(), out_segments.end(),
+              [](const VisionGraphSegment& a, const VisionGraphSegment& b) {
+                  return a.last_node_idx < b.last_node_idx;
+              });
     return true;
 }
 

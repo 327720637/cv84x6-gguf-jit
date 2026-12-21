@@ -29,7 +29,7 @@ struct LayerBindings {
     bool operator==(const LayerBindings& other) const { return entries == other.entries; }
 
     void use_weight_tag(uint64_t mask, uint8_t tag) {
-        for (uint32_t i = 0; i <= kSlotGdnSpgb; ++i) {
+        for (uint32_t i = 0; i <= kSlotMax; ++i) {
             if (!(mask & (uint64_t(1) << i))) continue;
             auto& entry = entries[index(PatchRole::Weight, i)];
             if (entry.role != PatchRole::Weight) throw std::logic_error("invalid projection slot");
@@ -39,7 +39,7 @@ struct LayerBindings {
 
     // Used only by the contiguous single-stream plan. Its K/V tags are
     // distinct, unlike the multiplexed stream tags in continuous batching.
-    using Usage = std::array<uint16_t, kSlotGdnSpgb + 1>;
+    using Usage = std::array<uint16_t, kSlotMax + 1>;
     using Bases = std::array<uint64_t, 32>;
     static Usage usage(const MultiCoreCmdBuffer& cmd) {
         Usage used{};
@@ -84,7 +84,7 @@ struct LayerBindings {
     size_t apply(const CoreCmdStream& core, uint8_t* dst) const {
         size_t count = 0;
         for (const auto& s : core.patch_slots()) {
-            if (s.role == PatchRole::None || s.slot_id > kSlotGdnSpgb) continue;
+            if (s.role == PatchRole::None || s.slot_id > kSlotMax) continue;
             const auto& e = entries[index(s.role, s.slot_id)];
             if (e.role != s.role) continue;
             bind_dma(core, dst, s, e.tag, e.offset);
@@ -114,7 +114,7 @@ private:
     static size_t index(PatchRole role, uint32_t slot) {
         return size_t(slot) * 2 + (role == PatchRole::ScaleZp);
     }
-    std::array<Entry, (kSlotGdnSpgb + 1) * 2> entries{};
+    std::array<Entry, (kSlotMax + 1) * 2> entries{};
 };
 
 } // namespace cv84x6::detail

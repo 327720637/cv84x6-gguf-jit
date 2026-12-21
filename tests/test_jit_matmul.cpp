@@ -1,5 +1,6 @@
 #include "../src/half_pair.hpp"
 #include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/jit_ops.hpp"
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
@@ -755,6 +756,76 @@ TEST_CASE(swiglu_prefill_scratch_and_tail_rows) {
             for (uint32_t c = 0; c < cores; ++c) {
                 ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
                 ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+    }
+}
+
+TEST_CASE(unaligned_n_tail_dq2_bf16_and_bias_1_2_4_cores) {
+    for (uint32_t N : {190u, 270u}) {
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            for (uint32_t M : {1u, 4u, 32u}) {
+                for (uint32_t bits : {4u, 5u, 6u, 8u}) {
+                    Dq2MatMulConfig cfg;
+                    cfg.M = M;
+                    cfg.K = 256;
+                    cfg.N = N;
+                    cfg.group_size = 32;
+                    cfg.weight_bits = bits;
+                    cfg.sym_zp_bf16 = (bits == 4u) ? 0x4100u : ((bits == 8u) ? 0x4300u : 0u);
+                    MultiCoreCmdBuffer cmd(nc);
+                    auto info = emit_dq2_matmul_4core(cmd, cfg);
+                    uint32_t sum_n = 0;
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_EQ(info.core_n_start[c], sum_n);
+                        if (c + 1u < nc) {
+                            ASSERT_EQ(info.core_n_len[c] % kNpuNum, 0u);
+                        }
+                        sum_n += info.core_n_len[c];
+                    }
+                    ASSERT_EQ(sum_n, N);
+                    cmd.finalize();
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                        ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                        ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
+                        ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+                    }
+                    for (uint32_t c = nc; c < kCoreNum; ++c) {
+                        ASSERT_EQ(cmd.core(c).bdc_cmd_count(), 0u);
+                        ASSERT_EQ(cmd.core(c).gdma_cmd_count(), 0u);
+                    }
+                }
+                // BF16 dense matmul with unaligned N
+                {
+                    Bf16MatMulConfig bcfg;
+                    bcfg.M = M;
+                    bcfg.K = 256;
+                    bcfg.N = N;
+                    bcfg.has_bias = true;
+                    MultiCoreCmdBuffer cmd(nc);
+                    uint32_t peak = emit_bf16_matmul_4core(cmd, bcfg);
+                    ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                    cmd.finalize();
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                        ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                    }
+                }
+                // BiasAdd with unaligned N
+                {
+                    BiasAddConfig acfg;
+                    acfg.M = M;
+                    acfg.N = N;
+                    MultiCoreCmdBuffer cmd(nc);
+                    uint32_t peak = emit_bias_add_4core(cmd, acfg);
+                    ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                    cmd.finalize();
+                    for (uint32_t c = 0; c < nc; ++c) {
+                        ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                        ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                    }
+                }
             }
         }
     }
