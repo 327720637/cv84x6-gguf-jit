@@ -35,8 +35,9 @@
 | **Qwen4 通用原语** | `src/jit_qwen4_primitives.cpp`, `src/ggml_backend_qwen4_exec.inl`, `src/{qsa_pool,lookup_warmup}.hpp` | Hyper-Connections、QSA 压缩索引（Dense/Sparse 严格排除 `sentinel == qsa_n_kv`）、0-ION Host PLE Engram + 扩张因果 Conv1d |
 | **MTP 与多模态 ViT** | `src/jit_mtp.cpp`, `src/vision.cpp`, `src/vision_encoder.cpp`, `src/vision_device.hpp` | `match_mtp_graph`、48L GDN `rs_replay` 片上无损回滚、动态分辨率 1-Template ViT（含同网格 `B=4` 合批与流式 ION 加载） |
 | **GGML 后端插件入口** | `src/ggml_graph_plan.cpp`, `src/ggml_backend_cv84x6.cpp`, `src/{sampling_prefix,bf16_neon,bounded_cache,embedding_rows,parallel}.hpp` | GGML Backend API v3 插件注册、纯拓扑图匹配与 32 槽指纹缓存、Embedding/Rerank 池化截断、全栈 NEON BF16 采样、多流调度与 `--cache-ram` 同步 |
-| **发版与双 `.deb` 打包** | `VERSION`, `packaging/build_debs.sh` | 唯一版本源、上游 `llama.cpp` + `libggml-cv84x6.so` 双 `arm64` `.deb` 隔离打包、全局环境与冲突拦截脚本、ELF/`RUNPATH`/`SHA256SUMS` 静态审计门禁 |
-| **回归单测套件** | `tests/test_*.cpp` | 10 组 CTest（覆盖 ISA 位域、GGUF 重排、MatMul/Ops/Layer、MoE、Qwen4 原语、ViT、GGML 后端与 MTP） |
+| **发版与双 `.deb` 打包** | `VERSION`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、双 `arm64` `.deb` 隔离打包与静态审计、22 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器双 `.deb` 验收 |
+| **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/QEMU `.deb`/22 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
+| **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 11 组 CTest（含 G2 离线硬件描述符静态审计器 + G3 开源软件 ISA 功能仿真器与虚拟 NaN 投毒 `test_isa_verifier_emu`，覆盖 ISA/GGUF/MatMul/Ops/Layer/MoE/Qwen4/ViT/GGML 后端/MTP） |
 
 ---
 
@@ -64,10 +65,12 @@
 
 ## 4. 构建、交叉编译与必过测试门禁
 
-**所有代码改动提交 PR 前必须通过以下三套 `-Werror` CTest（10/10 全绿，0 警告、0 泄漏）**：
+完整七层发布质量门禁（G1–G6 无实机 CI + G7 极简真机终审）见 **[docs/release-testing.md](docs/release-testing.md)**。
+
+**所有代码改动提交 PR 前必须通过以下三套 `-Werror` CTest（11/11 全绿，0 警告、0 泄漏）以及 G4/G6 宿主机无实机门禁**：
 
 ```bash
-# 1. Host Release (-Werror)
+# 1. Host Release (-Werror)（含 G2/G3 test_isa_verifier_emu）
 cmake -S . -B build-rel -DCMAKE_BUILD_TYPE=Release \
   -DCV84X6_BUILD_GGML_BACKEND=ON \
   -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp \
@@ -87,7 +90,12 @@ cmake --build build-asan -j"$(nproc)"
 ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
   ctest --test-dir build-asan --output-on-failure
 
-# 3. Board Release (aarch64 EVB 或交叉编译推板复测)
+# 3. G4 零硬件上游 llama.cpp 合成 GGUF 端到端回归 + G6 合规/ABI 门禁
+LLAMA_BUILD_DIR=/path/to/llama-build-host CV84X6_BUILD_DIR=./build-rel \
+  bash tools/run_llama_e2e_ci.sh
+bash tools/ci_compliance_check.sh --mode pr
+
+# 4. Board Release (aarch64 EVB 或使用 22 符号 CI stub 交叉编译复测)
 cmake -S . -B build-evb -DCMAKE_BUILD_TYPE=Release \
   -DCV84X6_ENABLE_BMLIB=ON \
   -DCV84X6_BUILD_GGML_BACKEND=ON \
@@ -96,7 +104,7 @@ cmake -S . -B build-evb -DCMAKE_BUILD_TYPE=Release \
   -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
 cmake --build build-evb -j8
 ctest --test-dir build-evb --output-on-failure
-readelf -d build-evb/libggml-cv84x6.so | grep NEEDED
+bash tools/ci_compliance_check.sh --mode pr --plugin build-evb/libggml-cv84x6.so
 ```
 
 ---
@@ -160,12 +168,12 @@ OUT_DIR=/path/to/release-out/v1.0.0 \
 bash packaging/build_debs.sh
 ```
 
-**正式发版前必须逐项确认以下门禁全部通过**：
-1. 更新 `VERSION`，三套 `-Werror` CTest（Host Release、Host Debug ASan/UBSan/LSan、板端/交叉编译）全部 10/10 PASS。
-2. `packaging/build_debs.sh` 静态门禁全绿，且 `sha256sum -c SHA256SUMS` 通过。
-3. 在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）上依次实测通过：
-   - `preinst` 同名命令冲突拦截（存在 `/usr/local/bin/llama-cli` 时拒绝安装）；
-   - `sudo apt-get install ./cv84x6-llama-cpp_<VER>_arm64.deb ./libggml-cv84x6_<VER>_arm64.deb` 正常安装且不影响既有 `:8000` 服务；
-   - 新开登录 shell（`bash -lc`）**零手动环境变量**下验证 `which llama-cli`、`GGML_BACKEND_PATH`、`LLAMA_CACHE=/data/llama-data`、`libssl.so.3` 链接、`llama-cli --list-devices` 发现 `CV84X6` 及 `Qwen3.5-4B` `fallback=0` 端到端 NPU 冒烟；
-   - `sudo apt-get purge -y libggml-cv84x6 cv84x6-llama-cpp` 彻底清除 `/opt/sophon/cv84x6-llama-cpp` 与 `/etc/{profile.d,environment.d}` 配置，同时验证 `/data/llama-data` 内用户文件完好保留；最后清场回读 `ION=0 B`、`mbox fails=0`。
-4. 合并发版与文档 PR 至 `main`，打 `v<VERSION>` Git Tag 并发布 GitHub Release（上传双 `.deb` 与 `SHA256SUMS`），最后公网回下载复核 SHA-256。
+**正式发版前必须逐项确认以下 G1–G7 门禁全部通过（完整流程见 [docs/release-testing.md](docs/release-testing.md)）**：
+1. **无实机 CI 自动门禁（G1–G6）全绿**：
+   - 更新 `VERSION` 合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **11/11 CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + AArch64 交叉编译 + G6 22 符号 ABI 白名单与合规检查）；
+   - 推送 `v<VERSION>` Git Tag 自动触发 `.github/workflows/release-gate.yml`：自动完成 Ubuntu 22.04 `arm64` multiarch 双 `.deb` 打包、`packaging/build_debs.sh` 静态门禁、G6 `--mode release` 校验、G5 `packaging/test_debs_qemu.sh`（ARM64 QEMU 容器内 `preinst` 冲突拦截 + `apt-get install` + 零 env + `dlopen` + 保数据 `apt-get purge`），并生成非覆盖 **Draft GitHub Release**。
+2. **板端极简终审（G7，1–5 分钟）全绿**：
+   - 在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）执行 `tools/release_evb_smoke.sh`：
+     - **G7-A**：`cv84x6_silicon_fuzz`（确定性种子随机算子组合实硅 Fuzz，覆盖 4 大算子族 × 5 种核宽拓扑 + 1024 MiB 投毒，`Cos >= 0.999`、`0 NaN/Inf`、`ION leak = 0 B`、`mbox fails = 0`）；
+     - **G7-B**：双 `.deb` 真机安装、零 env 探活、双架构轻量复杂真机模型（Hybrid GDN+FA + 64-Expert Sparse MoE）1024 MiB 投毒 100% 逐字节一致 + PPL + `pp512`/`tg128` + `CB B=8` `fallback=0`、同板 `:8000` 共存、保数据 `apt-get purge` 及板端清场归零。
+3. **审阅发布与公网复核**：确认 G1–G7 全绿后，将 Draft GitHub Release 补充 Release Notes 并正式 Publish，最后公网回下载验证 `sha256sum -c SHA256SUMS`。
