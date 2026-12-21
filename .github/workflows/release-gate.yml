@@ -1,0 +1,348 @@
+name: Release Gate
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Optional tag to validate in release mode (leave empty for dry-run)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_CPP_REPO: https://github.com/ggml-org/llama.cpp.git
+  LLAMA_CPP_TAG: v1.2.0
+  LLAMA_CPP_COMMIT: 7b923e60af99239b876f33c192b736623ab573cf
+  INSTALL_PREFIX: /opt/sophon/cv84x6-llama-cpp
+
+jobs:
+  host-gates:
+    name: G1–G4 + G6 Host Build, Sanitizers & Compliance
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ clang libssl-dev python3
+
+      - name: Run G6 compliance gate (pre-build)
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            bash tools/ci_compliance_check.sh --mode release --tag "${GITHUB_REF_NAME}"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            bash tools/ci_compliance_check.sh --mode release --tag "${{ inputs.tag }}"
+          else
+            bash tools/ci_compliance_check.sh --mode pr
+          fi
+
+      - name: Cache upstream llama.cpp host build
+        id: cache-llama-host
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/llama.cpp
+            ${{ runner.temp }}/llama-build-host
+          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}
+
+      - name: Fetch and build unmodified upstream llama.cpp (host)
+        if: steps.cache-llama-host.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP}/llama.cpp"
+          LLAMA_BUILD="${RUNNER_TEMP}/llama-build-host"
+          rm -rf "${LLAMA_DIR}" "${LLAMA_BUILD}"
+          git init "${LLAMA_DIR}"
+          git -C "${LLAMA_DIR}" remote add origin "${LLAMA_CPP_REPO}"
+          git -C "${LLAMA_DIR}" fetch --depth 1 origin "${LLAMA_CPP_COMMIT}"
+          git -C "${LLAMA_DIR}" checkout --detach FETCH_HEAD
+          cmake -S "${LLAMA_DIR}" -B "${LLAMA_BUILD}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_CONNECT=OFF
+          cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu llama llama-common mtmd \
+            llama-cli llama-server llama-bench
+
+      - name: GCC Release (-Wall -Wextra -Werror) + CTest
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-gcc-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-gcc-rel -j"$(nproc)"
+          ctest --test-dir build-gcc-rel --output-on-failure
+
+      - name: Clang Release (-Wall -Wextra -Werror) + CTest
+        run: |
+          set -euo pipefail
+          # Note: -Wno-error=unused-function avoids failing on bmlib-only anonymous-namespace
+          # helpers when building host mode without CV84X6_ENABLE_BMLIB.
+          cmake -S . -B build-clang-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror -Wno-error=unused-function"
+          cmake --build build-clang-rel -j"$(nproc)"
+          ctest --test-dir build-clang-rel --output-on-failure
+
+      - name: GCC Debug ASan + UBSan + LSan (-Wall -Wextra -Werror) + CTest
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-gcc-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCV84X6_ENABLE_SANITIZERS=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-gcc-asan -j"$(nproc)"
+          ASAN_OPTIONS=detect_leaks=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-gcc-asan --output-on-failure
+
+      - name: G4 Synthetic GGUF E2E regression (when present)
+        run: |
+          set -euo pipefail
+          if [ -f tools/run_llama_e2e_ci.sh ]; then
+            LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            CV84X6_BUILD_DIR="${PWD}/build-gcc-rel" \
+            GGML_BACKEND_PATH="${PWD}/build-gcc-rel/libggml-cv84x6.so" \
+              bash tools/run_llama_e2e_ci.sh
+          else
+            echo "INFO: tools/run_llama_e2e_ci.sh not present yet; skipping optional G4 hook"
+          fi
+
+  package-and-qemu-gate:
+    name: G5/G6 AArch64 Dual-.deb Build, QEMU Container Gate & Draft Release
+    needs: [host-gates]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Reject overwrite of existing published release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" --json isDraft >/tmp/release_info.json 2>/dev/null; then
+            IS_DRAFT="$(python3 -c 'import json; print(json.load(open("/tmp/release_info.json"))["isDraft"])')"
+            if [ "${IS_DRAFT}" = "False" ]; then
+              echo "ERROR: Published non-draft release '${TAG}' already exists; overwriting is forbidden." >&2
+              exit 1
+            fi
+            echo "ERROR: Draft release '${TAG}' already exists; delete it manually rather than clobbering assets." >&2
+            exit 1
+          fi
+          echo "PASS: No existing release for tag '${TAG}'"
+
+      - name: Configure Ubuntu 22.04 arm64 multiarch APT & cross-toolchain
+        run: |
+          set -euo pipefail
+          sudo dpkg --add-architecture arm64
+          # Pin existing amd64 APT entries to arch=amd64 (including entries with [signed-by=...])
+          for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
+            [ -f "$f" ] || continue
+            sudo sed -i -E \
+              -e 's|^([[:space:]]*deb(-src)?[[:space:]]+)(https?://)|\1[arch=amd64] \3|g' \
+              -e '/arch=/! s|^([[:space:]]*deb(-src)?[[:space:]]+\[)([^]]+\][[:space:]]+https?://)|\1arch=amd64 \3|g' \
+              "$f"
+          done
+          sudo tee /etc/apt/sources.list.d/ubuntu-arm64-ports.list >/dev/null <<'EOF'
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse
+          deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-security main restricted universe multiverse
+          EOF
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu patchelf dpkg-dev python3 \
+            libssl-dev:arm64
+
+      - name: Cache upstream llama.cpp arm64 release build
+        id: cache-llama-arm64
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/llama.cpp
+            ${{ runner.temp }}/llama-build-aarch64
+          key: ${{ runner.os }}-ubuntu2204-llama-arm64-openssl-${{ env.LLAMA_CPP_COMMIT }}
+
+      - name: Fetch and cross-compile unmodified upstream llama.cpp (arm64 + OpenSSL)
+        if: steps.cache-llama-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP}/llama.cpp"
+          LLAMA_BUILD="${RUNNER_TEMP}/llama-build-aarch64"
+          rm -rf "${LLAMA_DIR}" "${LLAMA_BUILD}"
+          git init "${LLAMA_DIR}"
+          git -C "${LLAMA_DIR}" remote add origin "${LLAMA_CPP_REPO}"
+          git -C "${LLAMA_DIR}" fetch --depth 1 origin "${LLAMA_CPP_COMMIT}"
+          git -C "${LLAMA_DIR}" checkout --detach FETCH_HEAD
+          cmake -S "${LLAMA_DIR}" -B "${LLAMA_BUILD}" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_BACKEND_DIR="${INSTALL_PREFIX}/lib" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR=/usr \
+            -DOPENSSL_INCLUDE_DIR=/usr/include \
+            -DOPENSSL_SSL_LIBRARY=/usr/lib/aarch64-linux-gnu/libssl.so \
+            -DOPENSSL_CRYPTO_LIBRARY=/usr/lib/aarch64-linux-gnu/libcrypto.so \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_CONNECT=OFF
+          cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu llama llama-common mtmd \
+            llama-cli llama-server llama-bench llama-batched-bench \
+            llama-completion llama-embedding llama-mtmd-cli \
+            llama-perplexity llama-quantize llama-gguf-split llama-tokenize
+
+      - name: Build 22-symbol link-only libbmlib.so.0 ABI stub
+        run: |
+          bash packaging/ci_bmlib_stub/build_stub.sh \
+            --out-dir "${RUNNER_TEMP}/ci-bmlib-stub"
+
+      - name: Cross-compile libggml-cv84x6.so (arm64, -Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-aarch64 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCV84X6_ENABLE_BMLIB=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_TESTS=OFF \
+            -DCV84X6_SOPHON_DIR="${RUNNER_TEMP}/ci-bmlib-stub" \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-aarch64" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-aarch64 -j"$(nproc)" --target ggml-cv84x6
+
+      - name: Build dual arm64 .deb packages & SHA256SUMS (static ELF/RUNPATH gates)
+        run: |
+          set -euo pipefail
+          LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+          LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-aarch64" \
+          CV84X6_BUILD_DIR="${PWD}/build-aarch64" \
+          OUT_DIR="${PWD}/out/deb" \
+          UPSTREAM_LLAMA_TAG="${LLAMA_CPP_TAG}" \
+          UPSTREAM_LLAMA_COMMIT="${LLAMA_CPP_COMMIT:0:8}" \
+            bash packaging/build_debs.sh
+
+      - name: Run G6 compliance, 22-symbol ABI allowlist & stub-isolation gate
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            bash tools/ci_compliance_check.sh \
+              --mode release \
+              --tag "${GITHUB_REF_NAME}" \
+              --plugin build-aarch64/libggml-cv84x6.so \
+              --deb-dir out/deb
+          elif [ -n "${{ inputs.tag }}" ]; then
+            bash tools/ci_compliance_check.sh \
+              --mode release \
+              --tag "${{ inputs.tag }}" \
+              --plugin build-aarch64/libggml-cv84x6.so \
+              --deb-dir out/deb
+          else
+            bash tools/ci_compliance_check.sh \
+              --mode pr \
+              --plugin build-aarch64/libggml-cv84x6.so \
+              --deb-dir out/deb
+          fi
+
+      - name: Set up QEMU arm64 binfmt for Docker
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Run G5 Ubuntu 22.04 arm64 QEMU dual-.deb container acceptance
+        run: |
+          bash packaging/test_debs_qemu.sh \
+            --deb-dir out/deb \
+            --stub-lib "${RUNNER_TEMP}/ci-bmlib-stub/lib/libbmlib.so.0"
+
+      - name: Upload dual-.deb and SHA256SUMS workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-debs-${{ github.ref_name }}
+          path: |
+            out/deb/*.deb
+            out/deb/SHA256SUMS
+          if-no-files-found: error
+
+      - name: Create Draft GitHub Release (tag pushes only, no clobber)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "ERROR: Release '${TAG}' already exists; refusing to overwrite." >&2
+            exit 1
+          fi
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          cat > "${NOTES_FILE}" <<EOF
+          Automated hardware-free Release Gate (G1–G6) passed for \`${TAG}\`.
+
+          - Host GCC/Clang Release (\`-Werror\`) + ASan/UBSan/LSan: PASS
+          - AArch64 cross-compile + 22-symbol \`libbmlib.so.0\` ABI allowlist: PASS
+          - Dual \`arm64\` \`.deb\` static ELF/RUNPATH/OpenSSL/isolation gates: PASS
+          - Ubuntu 22.04 \`linux/arm64\` QEMU container install/conflict/zero-env/\`dlopen\`/purge-preserve gate: PASS
+
+          **Next step**: Complete the G7 on-device smoke check (\`tools/release_evb_smoke.sh\`) before publishing this draft release.
+
+          ### SHA256SUMS
+          \`\`\`
+          $(cat out/deb/SHA256SUMS)
+          \`\`\`
+          EOF
+          gh release create "${TAG}" \
+            out/deb/*.deb \
+            out/deb/SHA256SUMS \
+            --draft \
+            --title "${TAG}" \
+            --notes-file "${NOTES_FILE}"

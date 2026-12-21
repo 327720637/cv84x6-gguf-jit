@@ -1,0 +1,209 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  LLAMA_CPP_REPO: https://github.com/ggml-org/llama.cpp.git
+  LLAMA_CPP_TAG: v1.2.0
+  LLAMA_CPP_COMMIT: 7b923e60af99239b876f33c192b736623ab573cf
+
+jobs:
+  host-gcc-clang-sanitizers:
+    name: G1/G2/G3/G4 Host GCC + Clang + Sanitizers
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ clang libssl-dev python3
+
+      - name: Cache upstream llama.cpp host build
+        id: cache-llama-host
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/llama.cpp
+            ${{ runner.temp }}/llama-build-host
+          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}
+
+      - name: Fetch and build unmodified upstream llama.cpp (host)
+        if: steps.cache-llama-host.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP}/llama.cpp"
+          LLAMA_BUILD="${RUNNER_TEMP}/llama-build-host"
+          rm -rf "${LLAMA_DIR}" "${LLAMA_BUILD}"
+          git init "${LLAMA_DIR}"
+          git -C "${LLAMA_DIR}" remote add origin "${LLAMA_CPP_REPO}"
+          git -C "${LLAMA_DIR}" fetch --depth 1 origin "${LLAMA_CPP_COMMIT}"
+          git -C "${LLAMA_DIR}" checkout --detach FETCH_HEAD
+          cmake -S "${LLAMA_DIR}" -B "${LLAMA_BUILD}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_CONNECT=OFF
+          cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu llama llama-common mtmd \
+            llama-cli llama-server llama-bench
+
+      - name: GCC Release (-Wall -Wextra -Werror) + CTest
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-gcc-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-gcc-rel -j"$(nproc)"
+          ctest --test-dir build-gcc-rel --output-on-failure
+
+      - name: Clang Release (-Wall -Wextra -Werror) + CTest
+        run: |
+          set -euo pipefail
+          # Note: -Wno-error=unused-function avoids failing on bmlib-only anonymous-namespace
+          # helpers when building host mode without CV84X6_ENABLE_BMLIB.
+          cmake -S . -B build-clang-rel -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=clang++ \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror -Wno-error=unused-function"
+          cmake --build build-clang-rel -j"$(nproc)"
+          ctest --test-dir build-clang-rel --output-on-failure
+
+      - name: GCC Debug ASan + UBSan + LSan (-Wall -Wextra -Werror) + CTest
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-gcc-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCV84X6_ENABLE_SANITIZERS=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-gcc-asan -j"$(nproc)"
+          ASAN_OPTIONS=detect_leaks=1 \
+          UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
+            ctest --test-dir build-gcc-asan --output-on-failure
+
+      - name: G4 Synthetic GGUF E2E regression (when present)
+        run: |
+          set -euo pipefail
+          if [ -f tools/run_llama_e2e_ci.sh ]; then
+            LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            CV84X6_BUILD_DIR="${PWD}/build-gcc-rel" \
+            GGML_BACKEND_PATH="${PWD}/build-gcc-rel/libggml-cv84x6.so" \
+              bash tools/run_llama_e2e_ci.sh
+          else
+            echo "INFO: tools/run_llama_e2e_ci.sh not present yet; skipping optional G4 hook"
+          fi
+
+  aarch64-cross-and-compliance:
+    name: G1/G6 AArch64 Cross-Compile (-Werror) + ABI & Compliance Gate
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install AArch64 cross-toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
+            binutils-aarch64-linux-gnu patchelf python3
+
+      - name: Cache upstream llama.cpp aarch64 ggml-base build
+        id: cache-llama-aarch64-base
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/llama.cpp
+            ${{ runner.temp }}/llama-build-aarch64-base
+          key: ${{ runner.os }}-ubuntu2204-llama-aarch64-base-${{ env.LLAMA_CPP_COMMIT }}
+
+      - name: Fetch and cross-compile upstream ggml-base (aarch64)
+        if: steps.cache-llama-aarch64-base.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP}/llama.cpp"
+          LLAMA_BUILD="${RUNNER_TEMP}/llama-build-aarch64-base"
+          rm -rf "${LLAMA_DIR}" "${LLAMA_BUILD}"
+          git init "${LLAMA_DIR}"
+          git -C "${LLAMA_DIR}" remote add origin "${LLAMA_CPP_REPO}"
+          git -C "${LLAMA_DIR}" fetch --depth 1 origin "${LLAMA_CPP_COMMIT}"
+          git -C "${LLAMA_DIR}" checkout --detach FETCH_HEAD
+          cmake -S "${LLAMA_DIR}" -B "${LLAMA_BUILD}" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=OFF \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=OFF \
+            -DLLAMA_BUILD_SERVER=OFF \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_CONNECT=OFF
+          cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target ggml-base
+
+      - name: Build 22-symbol link-only libbmlib.so.0 ABI stub
+        run: |
+          bash packaging/ci_bmlib_stub/build_stub.sh \
+            --out-dir "${RUNNER_TEMP}/ci-bmlib-stub"
+
+      - name: Cross-compile libggml-cv84x6.so (aarch64, -Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-aarch64 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCV84X6_ENABLE_BMLIB=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_TESTS=OFF \
+            -DCV84X6_SOPHON_DIR="${RUNNER_TEMP}/ci-bmlib-stub" \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-aarch64-base" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-aarch64 -j"$(nproc)" --target ggml-cv84x6
+
+      - name: Run G6 compliance & 22-symbol ABI allowlist gate
+        run: |
+          bash tools/ci_compliance_check.sh \
+            --mode pr \
+            --plugin build-aarch64/libggml-cv84x6.so
