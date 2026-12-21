@@ -1,5 +1,15 @@
 cmake_minimum_required(VERSION 3.16)
-project(cv84x6_gguf_jit VERSION 0.1.0 LANGUAGES CXX)
+
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/VERSION")
+    file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" CV84X6_VERSION_RAW)
+    string(STRIP "${CV84X6_VERSION_RAW}" CV84X6_PROJECT_VERSION)
+    string(REGEX REPLACE "[^0-9.].*$" "" CV84X6_CMAKE_VERSION "${CV84X6_PROJECT_VERSION}")
+else()
+    set(CV84X6_PROJECT_VERSION "0.1.0")
+    set(CV84X6_CMAKE_VERSION "0.1.0")
+endif()
+
+project(cv84x6_gguf_jit VERSION ${CV84X6_CMAKE_VERSION} LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -182,7 +192,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)
         set_target_properties(ggml-cv84x6 PROPERTIES
             BUILD_RPATH "${CV84X6_SOPHON_DIR}/lib"
-            INSTALL_RPATH "${CV84X6_SOPHON_DIR}/lib"
+            INSTALL_RPATH "\$ORIGIN:/opt/sophon/libsophon-current/lib"
         )
     else()
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_core)
