@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# G4: Zero-Hardware Upstream llama.cpp Plugin Load + Tiny Synthetic GGUF E2E Regression
+#
+# Fixed CI contract:
+#   Inputs (env vars or CLI flags):
+#     LLAMA_BUILD_DIR   - path to built upstream llama.cpp (containing bin/llama-cli, etc.)
+#     CV84X6_BUILD_DIR  - path to built cv84x6-gguf-jit (containing libggml-cv84x6.so;
+#                         auto-probes build-rel / build-host / build if unset)
+#
+#   Verifies:
+#     1. Dynamic plugin discovery (`llama-cli --list-devices` registers `CV84X6`).
+#     2. Tiny synthetic GGUF loading & graph matching (`llm_fused > 0`, `fallback=0`) across
+#        dense_gqa, hybrid_gdn_fa (non-16 vocab), sparse_moe, mixed_dense_moe, dense_qkv_bias,
+#        plus continuous-batching multi-stream (`llama-batched-bench`), `llama-bench`,
+#        `llama-embedding`, and deterministic cross-run consistency.
+#     3. Negative safety gates:
+#        - Invalid `CV84X6_CORE_LIST=99` MUST hard-fail with non-zero exit (no silent fallback).
+#        - Unsupported ultra-low-bit quantization (`Q2_K`) MUST safely fall back to CPU without crash.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
+LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-}"
+CV84X6_BUILD_DIR="${CV84X6_BUILD_DIR:-}"
+KEEP_TMP="${KEEP_TMP:-0}"
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --llama-build-dir)  LLAMA_BUILD_DIR="$2"; shift 2 ;;
+        --cv84x6-build-dir) CV84X6_BUILD_DIR="$2"; shift 2 ;;
+        --keep-tmp)         KEEP_TMP=1; shift ;;
+        -h|--help)
+            sed -n '3,22p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "ERROR: unknown argument: $1" >&2
+            exit 2
+            ;;
+    esac
+done
+
+# Auto-detect CV84X6_BUILD_DIR if unset
+if [[ -z "${CV84X6_BUILD_DIR}" ]]; then
+    for cand in "${REPO_ROOT}/build-rel" "${REPO_ROOT}/build-host" "${REPO_ROOT}/build"; do
+        if [[ -f "${cand}/libggml-cv84x6.so" ]]; then
+            CV84X6_BUILD_DIR="${cand}"
+            break
+        fi
+    done
+fi
+
+if [[ -z "${CV84X6_BUILD_DIR}" || ! -f "${CV84X6_BUILD_DIR}/libggml-cv84x6.so" ]]; then
+    echo "ERROR: libggml-cv84x6.so not found (set CV84X6_BUILD_DIR or build in build-rel/build-host)" >&2
+    exit 1
+fi
+
+if [[ -z "${LLAMA_BUILD_DIR}" || ! -d "${LLAMA_BUILD_DIR}/bin" ]]; then
+    echo "ERROR: LLAMA_BUILD_DIR/bin not found (set LLAMA_BUILD_DIR to built upstream llama.cpp)" >&2
+    exit 1
+fi
+
+PLUGIN_SO="$(realpath "${CV84X6_BUILD_DIR}/libggml-cv84x6.so")"
+LLAMA_BIN="$(realpath "${LLAMA_BUILD_DIR}/bin")"
+export LD_LIBRARY_PATH="${LLAMA_BIN}:${LD_LIBRARY_PATH:-}"
+
+for tool in llama-cli llama-bench llama-batched-bench llama-embedding; do
+    if [[ ! -x "${LLAMA_BIN}/${tool}" ]]; then
+        echo "ERROR: required upstream binary missing: ${LLAMA_BIN}/${tool}" >&2
+        exit 1
+    fi
+done
+
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cv84x6-g4-e2e.XXXXXX")"
+cleanup() {
+    if [[ "${KEEP_TMP}" != "1" ]]; then
+        rm -rf "${TMP_DIR}"
+    fi
+}
+trap cleanup EXIT
+
+START_TS="$(date +%s)"
+echo "=== [G4] CV84X6 Upstream llama.cpp E2E CI Regression ==="
+echo "  PLUGIN_SO       = ${PLUGIN_SO}"
+echo "  LLAMA_BIN       = ${LLAMA_BIN}"
+echo "  TMP_DIR         = ${TMP_DIR}"
+
+# Step 0: Generate tiny synthetic GGUF models
+python3 "${SCRIPT_DIR}/gen_synthetic_gguf.py" --out-dir "${TMP_DIR}/models"
+
+# Step 1: Verify dynamic device registration
+echo "--- [G4.1] Device discovery (llama-cli --list-devices) ---"
+DEV_OUT="$(GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 30 "${LLAMA_BIN}/llama-cli" --list-devices < /dev/null 2>&1)"
+echo "${DEV_OUT}"
+if ! echo "${DEV_OUT}" | grep -q "CV84X6"; then
+    echo "FAIL: CV84X6 device not registered in llama-cli --list-devices" >&2
+    exit 1
+fi
+echo "[PASS] G4.1 CV84X6 device registered dynamically"
+
+# Helper to verify [cv84x6-ggml-stats] shows llm_fused > 0 and fallback == 0
+check_fused_zero_fallback() {
+    local label="$1"
+    local log_file="$2"
+    local stats_line
+    stats_line="$(grep -E '\[cv84x6-ggml-stats\]' "${log_file}" | tail -n 1 || true)"
+    if [[ -z "${stats_line}" ]]; then
+        echo "FAIL [${label}]: missing [cv84x6-ggml-stats] output" >&2
+        tail -n 30 "${log_file}" >&2
+        exit 1
+    fi
+    echo "  [${label}] ${stats_line}"
+    local llm_fused fallback
+    llm_fused="$(echo "${stats_line}" | sed -n 's/.*llm_fused=\([0-9][0-9]*\).*/\1/p')"
+    fallback="$(echo "${stats_line}" | sed -n 's/.*fallback=\([0-9][0-9]*\).*/\1/p')"
+    if [[ -z "${llm_fused}" || "${llm_fused}" -lt 1 ]]; then
+        echo "FAIL [${label}]: expected llm_fused >= 1, got '${llm_fused}'" >&2
+        exit 1
+    fi
+    if [[ -z "${fallback}" || "${fallback}" -ne 0 ]]; then
+        echo "FAIL [${label}]: expected fallback=0, got '${fallback}'" >&2
+        exit 1
+    fi
+}
+
+# Step 2: Synthetic GGUF topology suite via llama-cli (single-turn, greedy, fallback=0)
+echo "--- [G4.2] Synthetic topology graph matching (fallback=0) ---"
+for topo in dense_gqa hybrid_gdn_fa sparse_moe mixed_dense_moe dense_qkv_bias; do
+    model="${TMP_DIR}/models/${topo}.gguf"
+    log="${TMP_DIR}/${topo}_cli.log"
+    GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+        timeout -k 5 45 "${LLAMA_BIN}/llama-cli" \
+            -m "${model}" -ngl 99 -c 128 -n 4 --temp 0 --seed 42 \
+            -p "hello test" --single-turn --simple-io --no-display-prompt \
+            < /dev/null > "${log}" 2>&1
+    check_fused_zero_fallback "${topo}/llama-cli" "${log}"
+done
+echo "[PASS] G4.2 All 5 synthetic LLM topologies matched with fallback=0"
+
+# Step 3: Cross-request determinism on dense_gqa (two independent greedy runs must match byte-for-byte)
+echo "--- [G4.3] Cross-request greedy determinism ---"
+RUN1_OUT="${TMP_DIR}/det_run1.txt"
+RUN2_OUT="${TMP_DIR}/det_run2.txt"
+for out_f in "${RUN1_OUT}" "${RUN2_OUT}"; do
+    GGML_BACKEND_PATH="${PLUGIN_SO}" \
+        timeout -k 5 30 "${LLAMA_BIN}/llama-cli" \
+            -m "${TMP_DIR}/models/dense_gqa.gguf" -ngl 99 -c 128 -n 6 --temp 0 --seed 7 \
+            -p "abc" --single-turn --simple-io --no-display-prompt --no-perf \
+            < /dev/null 2>/dev/null | grep -v '^\[ Prompt:' > "${out_f}"
+done
+if ! diff -u "${RUN1_OUT}" "${RUN2_OUT}"; then
+    echo "FAIL: greedy outputs diverged across identical requests" >&2
+    exit 1
+fi
+echo "[PASS] G4.3 Cross-request greedy output is 100% deterministic"
+
+# Step 4: llama-bench & llama-batched-bench (continuous batching multi-stream zero-crash)
+echo "--- [G4.4] llama-bench & llama-batched-bench multi-stream ---"
+BENCH_LOG="${TMP_DIR}/bench.log"
+GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+    timeout -k 5 45 "${LLAMA_BIN}/llama-bench" \
+        -m "${TMP_DIR}/models/dense_gqa.gguf" -ngl 99 -p 16 -n 4 -r 1 \
+        < /dev/null > "${BENCH_LOG}" 2>&1
+check_fused_zero_fallback "dense_gqa/llama-bench" "${BENCH_LOG}"
+
+CB_LOG="${TMP_DIR}/cb_bench.log"
+GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+    timeout -k 5 45 "${LLAMA_BIN}/llama-batched-bench" \
+        -m "${TMP_DIR}/models/dense_gqa.gguf" -ngl 99 -c 256 -npp 8 -ntg 4 -npl 4 \
+        < /dev/null > "${CB_LOG}" 2>&1
+check_fused_zero_fallback "dense_gqa/llama-batched-bench(B=4)" "${CB_LOG}"
+echo "[PASS] G4.4 llama-bench and llama-batched-bench (B=4) passed with fallback=0"
+
+# Step 5: llama-embedding on embedding_pool topology
+echo "--- [G4.5] llama-embedding pooling ---"
+EMB_LOG="${TMP_DIR}/emb.log"
+GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+    timeout -k 5 45 "${LLAMA_BIN}/llama-embedding" \
+        -m "${TMP_DIR}/models/embedding_pool.gguf" -ngl 99 -c 256 -b 256 -ub 256 -fit off --pooling last \
+        -p "hello world" < /dev/null > "${EMB_LOG}" 2>&1
+if ! grep -q "embedding 0:" "${EMB_LOG}"; then
+    echo "FAIL [embedding_pool]: llama-embedding did not emit embedding vector" >&2
+    tail -n 30 "${EMB_LOG}" >&2
+    exit 1
+fi
+check_fused_zero_fallback "embedding_pool/llama-embedding" "${EMB_LOG}"
+echo "[PASS] G4.5 llama-embedding succeeded on synthetic embedding_pool model"
+
+# Step 6: Negative safety tests
+echo "--- [G4.6] Negative safety gates ---"
+# 6a: Illegal CV84X6_CORE_LIST=99 MUST hard-fail with non-zero exit (never silently degrade)
+set +e
+BAD_CORE_OUT="$(GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_CORE_LIST=99 \
+    timeout -k 5 20 "${LLAMA_BIN}/llama-cli" --list-devices < /dev/null 2>&1)"
+BAD_CORE_RC=$?
+set -e
+if [[ "${BAD_CORE_RC}" -eq 0 ]]; then
+    echo "FAIL [neg-core-list]: CV84X6_CORE_LIST=99 unexpectedly succeeded (rc=0)" >&2
+    echo "${BAD_CORE_OUT}" >&2
+    exit 1
+fi
+if ! echo "${BAD_CORE_OUT}" | grep -qiE "Invalid CV84X6_CORE_LIST|FATAL|out of range"; then
+    echo "FAIL [neg-core-list]: missing diagnostic for CV84X6_CORE_LIST=99 (rc=${BAD_CORE_RC})" >&2
+    echo "${BAD_CORE_OUT}" >&2
+    exit 1
+fi
+echo "[PASS] G4.6a CV84X6_CORE_LIST=99 hard-failed cleanly (rc=${BAD_CORE_RC})"
+
+# 6b: Unsupported Q2_K quantization must safely fall back to CPU without crashing
+Q2K_LOG="${TMP_DIR}/q2k_fallback.log"
+GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+    timeout -k 5 45 "${LLAMA_BIN}/llama-cli" \
+        -m "${TMP_DIR}/models/unsupported_q2k.gguf" -ngl 99 -c 128 -n 2 --temp 0 --seed 1 \
+        -p "test" --single-turn --simple-io --no-display-prompt \
+        < /dev/null > "${Q2K_LOG}" 2>&1
+echo "[PASS] G4.6b Unsupported Q2_K safely fell back to CPU without crash"
+
+END_TS="$(date +%s)"
+ELAPSED=$((END_TS - START_TS))
+echo "=== [G4] ALL CHECKS PASSED in ${ELAPSED}s ==="

@@ -13874,38 +13874,52 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     }
 #else
     // Host mock mode: still exercise the MTP, LLM & ViT pattern matchers & O(1) cgraph cache in unit tests!
+    bool host_matched = false;
     {
         const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(*ctx, cgraph, n_nodes);
         if (mcached) {
             ctx->stats.mtp_fused_calls++;
+            host_matched = true;
         } else {
             MatchedMtpGraph mtp;
             if (match_mtp_graph(cgraph, mtp)) {
                 insert_cgraph_mtp_cache(*ctx, cgraph, n_nodes, 0, std::move(mtp));
                 ctx->stats.mtp_fused_calls++;
+                host_matched = true;
             } else {
                 const CachedCgraphLlmEntry* cached = lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
                 if (cached) {
                     ctx->stats.llm_fused_calls++;
+                    host_matched = true;
                 } else {
                     MatchedLlmGraph llm;
                     if (match_transformer_llm_graph(cgraph, llm)) {
                         insert_cgraph_llm_cache(*ctx, cgraph, n_nodes, 0, std::move(llm));
                         ctx->stats.llm_fused_calls++;
+                        host_matched = true;
                     } else {
                         MatchedVitGraph vit;
                         if (match_vision_vit_graph(cgraph, vit)) {
                             ctx->stats.vit_fused_calls++;
+                            host_matched = true;
                         } else {
                             std::vector<VisionGraphSegment> v_segs;
                             if (plan_vision_graph_segments(cgraph, v_segs)) {
                                 ctx->stats.vit_fused_calls += static_cast<uint64_t>(v_segs.size());
+                                host_matched = true;
                             }
                         }
                     }
                 }
             }
         }
+    }
+    if (host_matched) {
+        for (int i = 0; i < n_nodes; ++i) {
+            auto st = execute_single_op_fallback(ggml_graph_node(cgraph, i));
+            if (st != GGML_STATUS_SUCCESS) return st;
+        }
+        return GGML_STATUS_SUCCESS;
     }
 #endif
 
