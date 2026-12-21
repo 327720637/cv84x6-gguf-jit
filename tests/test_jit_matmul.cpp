@@ -831,6 +831,50 @@ TEST_CASE(unaligned_n_tail_dq2_bf16_and_bias_1_2_4_cores) {
     }
 }
 
+TEST_CASE(fused_geglu_and_bf16_out_clamp) {
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (GluAct act : {GluAct::GeluTanh, GluAct::GeluErf}) {
+            for (uint32_t M : {1u, 4u, 16u}) {
+                Dq2FusedSwiGluConfig cfg;
+                cfg.M = M;
+                cfg.K = 256;
+                cfg.N = 512;
+                cfg.group_size = 32;
+                cfg.gate_bits = 4;
+                cfg.up_bits = 4;
+                cfg.act = act;
+                MultiCoreCmdBuffer cmd(nc);
+                uint32_t peak = emit_dq2_fused_swiglu_4core(cmd, cfg);
+                ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+                cmd.finalize();
+                for (uint32_t c = 0; c < nc; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+                    ASSERT_EQ(cmd.core(c).bdc_bytes().size() % kCmdAlignBytes, 0u);
+                    ASSERT_EQ(cmd.core(c).gdma_bytes().size() % kCmdAlignBytes, 0u);
+                }
+            }
+        }
+        for (uint32_t M : {1u, 16u}) {
+            Bf16MatMulConfig bcfg;
+            bcfg.M = M;
+            bcfg.K = 256;
+            bcfg.N = 256;
+            bcfg.has_out_clamp = true;
+            bcfg.out_clamp_min = -6.0f;
+            bcfg.out_clamp_max = 6.0f;
+            MultiCoreCmdBuffer cmd(nc);
+            uint32_t peak = emit_bf16_matmul_4core(cmd, bcfg);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_matmul");
 }

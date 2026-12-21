@@ -47,21 +47,25 @@ struct MatchedMtpGraph {
     const ggml_tensor* h_rows_ids = nullptr;    // [M] I32 row indices inside h_nextn_src
 
     // MTP Prologue weights
-    const ggml_tensor* enorm_w = nullptr;       // [H] F32
+    bool has_enorm_hnorm = true;                // False when concat(e, h) feeds eh_proj directly without norms
+    const ggml_tensor* enorm_w = nullptr;       // [H_in] F32 (optional)
     float enorm_eps = 1e-6f;
-    const ggml_tensor* hnorm_w = nullptr;       // [H] F32
+    const ggml_tensor* hnorm_w = nullptr;       // [H_in] F32 (optional)
     float hnorm_eps = 1e-6f;
-    const ggml_tensor* eh_proj_w = nullptr;     // [2*H, H] quantized or BF16/F16
+    const ggml_tensor* eh_proj_w = nullptr;     // [2*H_in, H] quantized or BF16/F16
     const ggml_tensor* eh_proj_b = nullptr;     // Optional [H] F32 bias
 
-    // Core MTP Transformer layer(s) (Full Attention + SwiGLU)
+    // Core MTP Transformer layer(s) (Full Attention + SwiGLU/GEGLU, optional KV sharing)
     std::vector<MatchedLlmLayer> layers;
+    bool crop_before_last_ffn = false;
 
-    // Shared Head Norm -> produces t_h_nextn [H, M] F32 (for autoregressive multi-step MTP!)
+    // Shared Head Norm -> produces t_h_nextn (or feeds optional post_proj -> t_h_nextn)
     const ggml_tensor* shared_head_norm_w = nullptr;
     float shared_head_norm_eps = 1e-6f;
-    const ggml_tensor* h_nextn_tensor = nullptr;   // res->t_h_nextn ([H, M] F32)
-    const ggml_tensor* h_nextn_dev = nullptr;      // Persistent h_nextn_dev [H, max_rows] F32 (optional)
+    const ggml_tensor* post_proj_w = nullptr;   // Optional [H, H_in] projection producing t_h_nextn
+    const ggml_tensor* post_proj_b = nullptr;
+    const ggml_tensor* h_nextn_tensor = nullptr;   // res->t_h_nextn ([H_in, M/n_outputs] F32)
+    const ggml_tensor* h_nextn_dev = nullptr;      // Persistent h_nextn_dev [H_in, max_rows] F32 (optional)
     const ggml_tensor* h_nextn_dev_idxs = nullptr; // I64 [M] batch_idxs for h_nextn_dev scatter
 
     // Optional output row crop (inp_out_ids)
@@ -88,7 +92,8 @@ struct MatchedMtpGraph {
     std::vector<MtpTopKTarget> topk_rows;
     bool has_unhandled_tail = false;
 
-    uint32_t hidden_size = 0;
+    uint32_t hidden_size = 0;          // Draft layer hidden width (eh_proj output dim)
+    uint32_t backbone_hidden_size = 0; // Input embedding / target state width (== hidden_size when non-bottleneck)
     uint32_t M = 0;
     uint32_t n_outputs = 0;
 
@@ -107,7 +112,9 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out);
 
 struct MtpPrologueConfig {
     uint32_t M = 1;
-    uint32_t hidden_size = 5120; // Multiple of 64
+    uint32_t hidden_size = 5120; // Output width (multiple of 64)
+    uint32_t in_hidden_size = 0; // Per-branch input width (0 -> defaults to hidden_size)
+    bool has_enorm_hnorm = true; // False: skip RMSNorms and read pre-concatenated [M, 2*in_hidden_size] at offset_eh_concat
     float enorm_eps = 1e-6f;
     float hnorm_eps = 1e-6f;
 

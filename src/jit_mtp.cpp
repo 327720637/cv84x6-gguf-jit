@@ -186,20 +186,22 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
 
     // Fast pre-filter: an MTP graph MUST contain CONCAT(dim=0) feeding a linear (eh_proj).
     // Regular LLM/ViT graphs never have this prologue, so non-MTP cgraphs exit in O(N) ns.
-    bool has_concat_dim0 = false;
+    uint32_t prologue_in_h = 0;
     for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
         if (n->op == GGML_OP_CONCAT && op_param_i32(n, 0) == 0 && n->src[0] && n->src[1] &&
             n->src[0]->ne[0] == n->src[1]->ne[0] && n->src[0]->ne[1] == n->src[1]->ne[1]) {
-            has_concat_dim0 = true;
+            prologue_in_h = static_cast<uint32_t>(n->src[0]->ne[0]);
             break;
         }
     }
-    if (!has_concat_dim0) return false;
+    if (prologue_in_h == 0) return false;
 
-    // Step 1: Locate final logits / d2t / shared_head_norm anchor from the tail.
+    // Step 1: Locate final logits / post_proj / d2t / shared_head_norm anchor from the tail.
     const ggml_tensor* logits_node = nullptr;
+    const ggml_tensor* post_proj_node = nullptr;
     int logits_idx = -1;
+    int post_proj_idx = -1;
 
     // 1a. Check if a d2t scatter sits near the tail (produced from lm_head MUL_MAT)
     for (int i = n_nodes - 1; i >= 0; --i) {
@@ -226,8 +228,19 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         }
     }
 
-    // 1b. Otherwise look backwards for lm_head linear consuming (optional crop of) shared_head_norm
+    // 1b. Otherwise look backwards for head linear(s) consuming (optional crop of) shared_head_norm.
+    //     Supports both single-head (lm_head only) and dual-head (lm_head + bottleneck post_proj).
     if (!logits_node) {
+        struct HeadCand {
+            int idx = -1;
+            const ggml_tensor* node = nullptr;
+            const ggml_tensor* w = nullptr;
+            const ggml_tensor* b = nullptr;
+            const ggml_tensor* norm_node = nullptr;
+            uint32_t out_dim = 0;
+        };
+        std::vector<HeadCand> head_cands;
+        const ggml_tensor* shared_norm_ref = nullptr;
         for (int i = n_nodes - 1; i >= 0; --i) {
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
             const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
@@ -240,31 +253,86 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
                 const ggml_tensor *rx = nullptr, *rw = nullptr;
                 float reps = 0.0f;
                 if (match_rmsnorm_mul_mtp(pre_x, rx, rw, reps)) {
-                    // Make sure rx is a layer output (ADD) rather than e_in/h_in
+                    // Make sure rx is a layer output (ADD or out_scale MUL) rather than e_in/h_in
                     const ggml_tensor* rx_u = unwrap_views(rx, false);
-                    if (rx_u && rx_u->op == GGML_OP_ADD) {
-                        logits_node = cand;
-                        logits_idx = i;
-                        out.has_lm_head = true;
-                        out.lm_head_w = lw;
-                        out.lm_head_b = lb;
-                        out.raw_logits_tensor = cand;
-                        out.logits_tensor = cand;
-                        out.draft_vocab_size = static_cast<uint32_t>(lw->ne[1]);
-                        out.full_vocab_size = out.draft_vocab_size;
-                        out.n_outputs = static_cast<uint32_t>(cand->ne[1]);
-                        break;
+                    if (rx_u && (rx_u->op == GGML_OP_ADD || rx_u->op == GGML_OP_MUL)) {
+                        if (shared_norm_ref == nullptr) {
+                            shared_norm_ref = pre_x;
+                        }
+                        if (pre_x == shared_norm_ref) {
+                            HeadCand hc;
+                            hc.idx = i;
+                            hc.node = cand;
+                            hc.w = lw;
+                            hc.b = lb;
+                            hc.norm_node = pre_x;
+                            hc.out_dim = static_cast<uint32_t>(lw->ne[1]);
+                            head_cands.push_back(hc);
+                            if (head_cands.size() >= 2u) break;
+                        }
                     }
                 }
             }
         }
+        if (head_cands.size() == 2u) {
+            // Dual-head bottleneck MTP: smaller/backbone-matching linear is post_proj, other is lm_head
+            const HeadCand* pp = nullptr;
+            const HeadCand* lm = nullptr;
+            if (head_cands[0].out_dim == prologue_in_h && head_cands[1].out_dim > prologue_in_h) {
+                pp = &head_cands[0];
+                lm = &head_cands[1];
+            } else if (head_cands[1].out_dim == prologue_in_h && head_cands[0].out_dim > prologue_in_h) {
+                pp = &head_cands[1];
+                lm = &head_cands[0];
+            }
+            if (pp && lm) {
+                post_proj_node = pp->node;
+                post_proj_idx = pp->idx;
+                out.post_proj_w = pp->w;
+                out.post_proj_b = pp->b;
+                logits_node = lm->node;
+                logits_idx = lm->idx;
+                out.has_lm_head = true;
+                out.lm_head_w = lm->w;
+                out.lm_head_b = lm->b;
+                out.raw_logits_tensor = lm->node;
+                out.logits_tensor = lm->node;
+                out.draft_vocab_size = lm->out_dim;
+                out.full_vocab_size = lm->out_dim;
+                out.n_outputs = static_cast<uint32_t>(lm->node->ne[1]);
+            }
+        } else if (head_cands.size() == 1u) {
+            const auto& hc = head_cands[0];
+            // Check whether this single head is a bottleneck post_proj (no lm_head expanded) vs lm_head
+            const bool is_post_only = (hc.out_dim == prologue_in_h &&
+                                       static_cast<uint32_t>(hc.w->ne[0]) != prologue_in_h);
+            if (is_post_only) {
+                post_proj_node = hc.node;
+                post_proj_idx = hc.idx;
+                out.post_proj_w = hc.w;
+                out.post_proj_b = hc.b;
+                out.n_outputs = static_cast<uint32_t>(hc.node->ne[1]);
+            } else {
+                logits_node = hc.node;
+                logits_idx = hc.idx;
+                out.has_lm_head = true;
+                out.lm_head_w = hc.w;
+                out.lm_head_b = hc.b;
+                out.raw_logits_tensor = hc.node;
+                out.logits_tensor = hc.node;
+                out.draft_vocab_size = hc.out_dim;
+                out.full_vocab_size = hc.out_dim;
+                out.n_outputs = static_cast<uint32_t>(hc.node->ne[1]);
+            }
+        }
     }
 
-    // Step 2: Walk backwards from lm_head (or tail if no lm_head) through optional crop + shared_head_norm.
+    // Step 2: Walk backwards from lm_head / post_proj (or tail if neither) through optional crop + shared_head_norm.
     const ggml_tensor* cur = nullptr;
-    if (out.has_lm_head) {
+    const ggml_tensor* head_anchor = out.has_lm_head ? out.raw_logits_tensor : post_proj_node;
+    if (head_anchor) {
         const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
-        if (!match_linear_mtp(out.raw_logits_tensor, lw, lb, lx)) return false;
+        if (!match_linear_mtp(head_anchor, lw, lb, lx)) return false;
         cur = unwrap_views(lx, false);
         if (cur && cur->op == GGML_OP_GET_ROWS && cur->src[0] && cur->src[1] &&
             cur->src[1]->type == GGML_TYPE_I32) {
@@ -272,14 +340,14 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
             cur = unwrap_views(cur->src[0], false);
         }
     } else {
-        // No lm_head (e.g. embeddings-only MTP catch-up): find the last RMSNorm on an ADD node
+        // No lm_head (e.g. embeddings-only MTP catch-up): find the last RMSNorm on a layer output node
         for (int i = n_nodes - 1; i >= 0; --i) {
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
             const ggml_tensor *rx = nullptr, *rw = nullptr;
             float reps = 0.0f;
             if (match_rmsnorm_mul_mtp(cand, rx, rw, reps)) {
                 const ggml_tensor* rx_u = unwrap_views(rx, false);
-                if (rx_u && rx_u->op == GGML_OP_ADD) {
+                if (rx_u && (rx_u->op == GGML_OP_ADD || rx_u->op == GGML_OP_MUL)) {
                     cur = cand;
                     break;
                 }
@@ -296,10 +364,12 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         if (!match_rmsnorm_mul_mtp(cur, rx, rw, reps)) return false;
         out.shared_head_norm_w = rw;
         out.shared_head_norm_eps = reps;
-        out.h_nextn_tensor = cur;
+        out.h_nextn_tensor = post_proj_node ? post_proj_node : cur;
         last_layer_out = unwrap_views(rx, false);
     }
-    if (!last_layer_out || last_layer_out->op != GGML_OP_ADD) return false;
+    if (!last_layer_out || (last_layer_out->op != GGML_OP_ADD && last_layer_out->op != GGML_OP_MUL)) {
+        return false;
+    }
 
     std::unordered_map<const ggml_tensor*, int> node_idx;
     node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
@@ -315,15 +385,19 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     MatchedLlmGraph body;
     {
         if (!match_transformer_llm_graph(cgraph, body, it_last_layer->second)) return false;
-        if (body.layers.size() != 1 || body.has_hc || body.has_ple) return false;
+        if (body.layers.empty() || body.has_hc || body.has_ple || body.has_gated_ple) return false;
         for (const auto& l : body.layers) {
             if (l.is_gdn || (l.is_moe && l.moe.top_k > 8u)) return false;
         }
         out.layers = std::move(body.layers);
+        out.crop_before_last_ffn = body.crop_before_last_ffn;
+        if (out.inp_out_ids == nullptr && body.inp_out_ids != nullptr) {
+            out.inp_out_ids = body.inp_out_ids;
+        }
     }
 
     // Step 4: Match MTP Prologue backwards from body.input_embd:
-    //   body.input_embd == eh_proj(CONCAT(enorm(e_in), hnorm(h_in), dim=0))
+    //   body.input_embd == eh_proj(CONCAT(enorm?(e_in), hnorm?(h_in), dim=0))
     const ggml_tensor* eh_proj_out = unwrap_views(body.input_embd, false);
     const ggml_tensor* concat_node = nullptr;
     if (!match_linear_mtp(eh_proj_out, out.eh_proj_w, out.eh_proj_b, concat_node)) {
@@ -340,11 +414,15 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
 
     const ggml_tensor* e_norm_node = unwrap_views(concat_node->src[0], false);
     const ggml_tensor* h_norm_node = unwrap_views(concat_node->src[1], false);
-    if (!match_rmsnorm_mul_mtp(e_norm_node, out.e_input, out.enorm_w, out.enorm_eps)) {
-        return false;
-    }
-    if (!match_rmsnorm_mul_mtp(h_norm_node, out.h_input, out.hnorm_w, out.hnorm_eps)) {
-        return false;
+    if (match_rmsnorm_mul_mtp(e_norm_node, out.e_input, out.enorm_w, out.enorm_eps) &&
+        match_rmsnorm_mul_mtp(h_norm_node, out.h_input, out.hnorm_w, out.hnorm_eps)) {
+        out.has_enorm_hnorm = true;
+    } else {
+        out.has_enorm_hnorm = false;
+        out.enorm_w = nullptr;
+        out.hnorm_w = nullptr;
+        out.e_input = e_norm_node;
+        out.h_input = h_norm_node;
     }
 
     out.e_input = unwrap_views(out.e_input, false);
@@ -354,21 +432,30 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         return false;
     }
 
-    const uint32_t H = static_cast<uint32_t>(out.e_input->ne[0]);
+    const uint32_t H_in = static_cast<uint32_t>(out.e_input->ne[0]);
+    const uint32_t H_draft = static_cast<uint32_t>(out.eh_proj_w->ne[1]);
     const uint32_t M = static_cast<uint32_t>(out.e_input->ne[1]);
-    if (H == 0 || (H % 64u) != 0 || M == 0) return false;
-    if (static_cast<uint32_t>(out.h_input->ne[0]) != H ||
+    if (H_in == 0 || (H_in % 64u) != 0 || H_draft == 0 || (H_draft % 64u) != 0 || M == 0) return false;
+    if (static_cast<uint32_t>(out.h_input->ne[0]) != H_in ||
         static_cast<uint32_t>(out.h_input->ne[1]) != M) {
         return false;
     }
-    if (static_cast<uint32_t>(out.eh_proj_w->ne[0]) != 2u * H ||
-        static_cast<uint32_t>(out.eh_proj_w->ne[1]) != H) {
+    if (static_cast<uint32_t>(out.eh_proj_w->ne[0]) != 2u * H_in) {
+        return false;
+    }
+    if (out.has_enorm_hnorm && H_in != H_draft) {
+        return false;
+    }
+    if (out.post_proj_w != nullptr &&
+        (static_cast<uint32_t>(out.post_proj_w->ne[0]) != H_draft ||
+         static_cast<uint32_t>(out.post_proj_w->ne[1]) != H_in)) {
         return false;
     }
 
-    out.hidden_size = H;
+    out.hidden_size = H_draft;
+    out.backbone_hidden_size = H_in;
     out.M = M;
-    if (!out.has_lm_head) out.n_outputs = M;
+    if (!out.has_lm_head && post_proj_node == nullptr) out.n_outputs = M;
     if (out.inp_out_ids && ggml_nelements(out.inp_out_ids) < out.n_outputs) return false;
 
     // 4a. Check fused GET_ROWS on e_input (tok_embd lookup)
@@ -399,7 +486,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
 
     // Step 5: Match optional trailing build_h_nextn_dev() SET_ROWS and --backend-sampling tails
     //         (including top_k-only chains emitted by common_speculative_impl_draft_mtp!).
-    const int anchor_idx = (logits_idx >= 0) ? logits_idx : node_idx[out.h_nextn_tensor];
+    const int anchor_idx = std::max(logits_idx, (post_proj_idx >= 0) ? post_proj_idx : node_idx[out.h_nextn_tensor]);
     out.last_node_idx = anchor_idx;
 
     if (out.h_nextn_tensor != nullptr) {
@@ -419,10 +506,21 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         }
     }
 
-    if (anchor_idx + 1 < n_nodes) {
+    const int tail_start = (logits_idx >= 0 && post_proj_idx >= 0)
+                               ? std::min(logits_idx, post_proj_idx)
+                               : anchor_idx;
+    if (tail_start + 1 < n_nodes) {
         std::unordered_set<const ggml_tensor*> consumed;
+        if (logits_node) consumed.insert(logits_node);
+        if (post_proj_node) {
+            consumed.insert(post_proj_node);
+            if (post_proj_node->op == GGML_OP_ADD && post_proj_node->src[0]) {
+                consumed.insert(post_proj_node->src[0]);
+                if (post_proj_node->src[1]) consumed.insert(post_proj_node->src[1]);
+            }
+        }
         if (out.h_nextn_dev != nullptr) {
-            for (int i = anchor_idx + 1; i < n_nodes; ++i) {
+            for (int i = tail_start + 1; i < n_nodes; ++i) {
                 const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
                 if (n->op == GGML_OP_SET_ROWS && n->src[0] && n->src[1] && n->src[2] &&
                     unwrap_views(n->src[0], true) == out.h_nextn_tensor) {
@@ -434,8 +532,9 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         if (out.has_lm_head && out.n_outputs > 0 && out.logits_tensor != nullptr) {
             // Pass 1: Match TopK-only chains: GET_ROWS(logits_row, TOP_K(logits_row, k))
             //         (used by llama.cpp common_speculative_impl_draft_mtp!)
-            for (int i = anchor_idx + 1; i < n_nodes; ++i) {
+            for (int i = tail_start + 1; i < n_nodes; ++i) {
                 const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+                if (consumed.count(n)) continue;
                 if (n->op == GGML_OP_GET_ROWS && n->type == GGML_TYPE_F32 &&
                     n->src[0] && n->src[1] && n->src[1]->op == GGML_OP_TOP_K &&
                     n->src[1]->src[0]) {
@@ -457,7 +556,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
             }
 
             // Pass 2: Match standalone greedy ARGMAX / GET_ROWS(ARGMAX) tails
-            for (int i = anchor_idx + 1; i < n_nodes; ++i) {
+            for (int i = tail_start + 1; i < n_nodes; ++i) {
                 const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
                 if (consumed.count(n)) continue;
                 if (n->op == GGML_OP_GET_ROWS && n->type == GGML_TYPE_I32 &&
@@ -494,7 +593,7 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
                     }
                 }
             }
-            for (int i = anchor_idx + 1; i < n_nodes; ++i) {
+            for (int i = tail_start + 1; i < n_nodes; ++i) {
                 const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
                 if (consumed.count(n)) continue;
                 if (n->op == GGML_OP_ARGMAX && n->src[0]) {
@@ -511,9 +610,9 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
             }
         }
 
-        // Verify all remaining nodes after anchor_idx are benign views/reshapes/pads/consumed
+        // Verify all remaining nodes after tail_start are benign views/reshapes/pads/consumed
         bool all_handled = true;
-        for (int i = anchor_idx + 1; i < n_nodes; ++i) {
+        for (int i = tail_start + 1; i < n_nodes; ++i) {
             const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
             if (consumed.count(n)) continue;
             if (n->op == GGML_OP_NONE || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
@@ -537,11 +636,15 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
     uint64_t h = 0x736f6d6570736575ULL;
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
-    hash_combine(h, reinterpret_cast<uintptr_t>(out.enorm_w->data));
-    hash_combine(h, reinterpret_cast<uintptr_t>(out.hnorm_w->data));
+    hash_combine(h, out.backbone_hidden_size);
+    hash_combine(h, out.has_enorm_hnorm ? 1ULL : 0ULL);
+    hash_combine(h, out.enorm_w ? reinterpret_cast<uintptr_t>(out.enorm_w->data) : 0ULL);
+    hash_combine(h, out.hnorm_w ? reinterpret_cast<uintptr_t>(out.hnorm_w->data) : 0ULL);
     hash_combine(h, reinterpret_cast<uintptr_t>(out.eh_proj_w->data));
     hash_combine(h, out.eh_proj_b ? reinterpret_cast<uintptr_t>(out.eh_proj_b->data) : 0ULL);
     hash_combine(h, reinterpret_cast<uintptr_t>(out.shared_head_norm_w->data));
+    hash_combine(h, out.post_proj_w ? reinterpret_cast<uintptr_t>(out.post_proj_w->data) : 0ULL);
+    hash_combine(h, out.post_proj_b ? reinterpret_cast<uintptr_t>(out.post_proj_b->data) : 0ULL);
     hash_combine(h, out.has_lm_head ? reinterpret_cast<uintptr_t>(out.lm_head_w->data) : 0ULL);
     hash_combine(h, (out.has_lm_head && out.lm_head_b) ? reinterpret_cast<uintptr_t>(out.lm_head_b->data) : 0ULL);
     hash_combine(h, out.has_d2t ? reinterpret_cast<uintptr_t>(out.d2t_tensor->data) : 0ULL);
@@ -553,7 +656,15 @@ bool match_mtp_graph(const ggml_cgraph* cgraph, MatchedMtpGraph& out) {
         } else {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
         }
-        hash_combine(h, reinterpret_cast<uintptr_t>(l.k_cache->data));
+        hash_combine(h, l.k_cache ? reinterpret_cast<uintptr_t>(l.k_cache->data) : 0ULL);
+        hash_combine(h, l.v_cache ? reinterpret_cast<uintptr_t>(l.v_cache->data) : 0ULL);
+        hash_combine(h, l.kv_shared ? 1ULL : 0ULL);
+        hash_combine(h, static_cast<uint64_t>(l.head_dim));
+        hash_combine(h, static_cast<uint64_t>(l.ffn_size));
+        hash_combine(h, static_cast<uint64_t>(l.ffn_glu_act));
+        hash_combine(h, l.attn_post_norm_w ? reinterpret_cast<uintptr_t>(l.attn_post_norm_w->data) : 0ULL);
+        hash_combine(h, l.ffn_post_norm_w ? reinterpret_cast<uintptr_t>(l.ffn_post_norm_w->data) : 0ULL);
+        hash_combine(h, l.out_scale ? reinterpret_cast<uintptr_t>(l.out_scale->data) : 0ULL);
         hash_combine(h, static_cast<uint64_t>(l.rope.mode));
         hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));
     }
@@ -589,8 +700,10 @@ MtpNeuronLayout plan_mtp_neuron_layout(uint32_t max_M, uint32_t hidden_size, uin
 uint32_t emit_mtp_prologue_4core(MultiCoreCmdBuffer& cmd_buf,
                                  const MtpPrologueConfig& cfg,
                                  uint16_t& msg) {
-    if (cfg.M == 0 || cfg.hidden_size == 0 || (cfg.hidden_size % 64u) != 0) {
-        throw std::invalid_argument("MtpPrologueConfig: M > 0 and hidden_size must be multiple of 64");
+    const uint32_t in_h = (cfg.in_hidden_size > 0) ? cfg.in_hidden_size : cfg.hidden_size;
+    if (cfg.M == 0 || cfg.hidden_size == 0 || (cfg.hidden_size % 64u) != 0 ||
+        in_h == 0 || (in_h % 64u) != 0) {
+        throw std::invalid_argument("MtpPrologueConfig: M > 0 and hidden sizes must be multiple of 64");
     }
 
     auto next_msg = [&]() -> uint16_t {
@@ -605,48 +718,50 @@ uint32_t emit_mtp_prologue_4core(MultiCoreCmdBuffer& cmd_buf,
 
     uint32_t peak_lmem = 0;
 
-    // 1. Fused RMSNorm(e_in) -> eh_concat[:, 0:H] (stride 2*H, zero separate concat pass!)
-    {
-        RmsNormConfig rn_e;
-        rn_e.M = cfg.M;
-        rn_e.hidden = cfg.hidden_size;
-        rn_e.eps = cfg.enorm_eps;
-        rn_e.tag_input = cfg.tag_act;
-        rn_e.offset_input = cfg.offset_e_in;
-        rn_e.tag_weight = cfg.tag_weights;
-        rn_e.offset_weight = cfg.offset_enorm_w;
-        rn_e.tag_output = cfg.tag_act;
-        rn_e.offset_output = cfg.offset_eh_concat;
-        rn_e.out_row_stride_elems = 2u * cfg.hidden_size;
-        rn_e.weight_role = PatchRole::None;
-        rn_e.emit_end_barrier = false;
-        peak_lmem = std::max(peak_lmem, emit_rmsnorm_4core(cmd_buf, rn_e));
+    if (cfg.has_enorm_hnorm) {
+        // 1. Fused RMSNorm(e_in) -> eh_concat[:, 0:in_h] (stride 2*in_h, zero separate concat pass!)
+        {
+            RmsNormConfig rn_e;
+            rn_e.M = cfg.M;
+            rn_e.hidden = in_h;
+            rn_e.eps = cfg.enorm_eps;
+            rn_e.tag_input = cfg.tag_act;
+            rn_e.offset_input = cfg.offset_e_in;
+            rn_e.tag_weight = cfg.tag_weights;
+            rn_e.offset_weight = cfg.offset_enorm_w;
+            rn_e.tag_output = cfg.tag_act;
+            rn_e.offset_output = cfg.offset_eh_concat;
+            rn_e.out_row_stride_elems = 2u * in_h;
+            rn_e.weight_role = PatchRole::None;
+            rn_e.emit_end_barrier = false;
+            peak_lmem = std::max(peak_lmem, emit_rmsnorm_4core(cmd_buf, rn_e));
+        }
+
+        // 2. Fused RMSNorm(h_in) -> eh_concat[:, in_h:2*in_h] (stride 2*in_h) + 4-core barrier
+        {
+            RmsNormConfig rn_h;
+            rn_h.M = cfg.M;
+            rn_h.hidden = in_h;
+            rn_h.eps = cfg.hnorm_eps;
+            rn_h.tag_input = cfg.tag_act;
+            rn_h.offset_input = cfg.offset_h_in;
+            rn_h.tag_weight = cfg.tag_weights;
+            rn_h.offset_weight = cfg.offset_hnorm_w;
+            rn_h.tag_output = cfg.tag_act;
+            rn_h.offset_output = cfg.offset_eh_concat + static_cast<uint64_t>(in_h) * 2ULL;
+            rn_h.out_row_stride_elems = 2u * in_h;
+            rn_h.weight_role = PatchRole::None;
+            rn_h.emit_end_barrier = true;
+            rn_h.barrier_msg_id = next_msg();
+            peak_lmem = std::max(peak_lmem, emit_rmsnorm_4core(cmd_buf, rn_h));
+        }
     }
 
-    // 2. Fused RMSNorm(h_in) -> eh_concat[:, H:2*H] (stride 2*H) + 4-core barrier
-    {
-        RmsNormConfig rn_h;
-        rn_h.M = cfg.M;
-        rn_h.hidden = cfg.hidden_size;
-        rn_h.eps = cfg.hnorm_eps;
-        rn_h.tag_input = cfg.tag_act;
-        rn_h.offset_input = cfg.offset_h_in;
-        rn_h.tag_weight = cfg.tag_weights;
-        rn_h.offset_weight = cfg.offset_hnorm_w;
-        rn_h.tag_output = cfg.tag_act;
-        rn_h.offset_output = cfg.offset_eh_concat + static_cast<uint64_t>(cfg.hidden_size) * 2ULL;
-        rn_h.out_row_stride_elems = 2u * cfg.hidden_size;
-        rn_h.weight_role = PatchRole::None;
-        rn_h.emit_end_barrier = true;
-        rn_h.barrier_msg_id = next_msg();
-        peak_lmem = std::max(peak_lmem, emit_rmsnorm_4core(cmd_buf, rn_h));
-    }
-
-    // 3. eh_proj: [M, 2*H] @ [H, 2*H]^T (+ optional bias) -> [M, H]
+    // 3. eh_proj: [M, 2*in_h] @ [hidden_size, 2*in_h]^T (+ optional bias) -> [M, hidden_size]
     if (cfg.eh_is_bf16) {
         Bf16MatMulConfig bm;
         bm.M = cfg.M;
-        bm.K = 2u * cfg.hidden_size;
+        bm.K = 2u * in_h;
         bm.N = cfg.hidden_size;
         bm.tag_input = cfg.tag_act;
         bm.offset_input = cfg.offset_eh_concat;
@@ -662,7 +777,7 @@ uint32_t emit_mtp_prologue_4core(MultiCoreCmdBuffer& cmd_buf,
     } else {
         Dq2MatMulConfig mm;
         mm.M = cfg.M;
-        mm.K = 2u * cfg.hidden_size;
+        mm.K = 2u * in_h;
         mm.N = cfg.hidden_size;
         mm.group_size = cfg.eh_group_size;
         mm.weight_bits = cfg.eh_bits;

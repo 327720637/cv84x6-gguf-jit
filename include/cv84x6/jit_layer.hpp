@@ -67,7 +67,16 @@ enum LayerPatchSlot : uint32_t {
     // Separate attention output gate projection slots
     kSlotAttnGateProj = 34,
     kSlotAttnGateBias = 35,
-    kSlotMax = kSlotAttnGateBias,
+    // 4-Norm sandwich & layer-end scalar scaling
+    kSlotAttnPostNormW = 36,
+    kSlotFfnPostNormW = 37,
+    kSlotLayerOutScale = 38,
+    // Gated per-layer residual input projection slots
+    kSlotGatedPleGateProj = 39,
+    kSlotGatedPleProj = 40,
+    kSlotGatedPlePostNormW = 41,
+    kSlotGatedPleInp = 42,
+    kSlotMax = kSlotGatedPleInp,
 };
 
 struct LayerQuantSpec {
@@ -104,6 +113,11 @@ struct LayerQuantSpec {
     // Separate attention output gate projection (appended to keep aggregate init compatible)
     uint32_t attn_gate_bits = 4;
     uint16_t attn_gate_sym_zp = 0;
+    // Gated per-layer residual input projections (appended to keep aggregate init compatible)
+    uint32_t ple_gate_bits = 4;
+    uint32_t ple_proj_bits = 4;
+    uint16_t ple_gate_sym_zp = 0;
+    uint16_t ple_proj_sym_zp = 0;
 
     bool operator==(const LayerQuantSpec& o) const {
         return half_pair_slots == o.half_pair_slots &&
@@ -120,7 +134,9 @@ struct LayerQuantSpec {
                gate_sym_zp == o.gate_sym_zp && up_sym_zp == o.up_sym_zp &&
                down_sym_zp == o.down_sym_zp && qkv_sym_zp == o.qkv_sym_zp &&
                z_sym_zp == o.z_sym_zp && alpha_sym_zp == o.alpha_sym_zp &&
-               beta_sym_zp == o.beta_sym_zp && ssm_out_sym_zp == o.ssm_out_sym_zp;
+               beta_sym_zp == o.beta_sym_zp && ssm_out_sym_zp == o.ssm_out_sym_zp &&
+               ple_gate_bits == o.ple_gate_bits && ple_proj_bits == o.ple_proj_bits &&
+               ple_gate_sym_zp == o.ple_gate_sym_zp && ple_proj_sym_zp == o.ple_proj_sym_zp;
     }
 };
 
@@ -150,6 +166,15 @@ struct LayerWeightOffsets {
     uint64_t gate_w = 0, gate_q = 0;
     uint64_t up_w = 0, up_q = 0;
     uint64_t down_w = 0, down_q = 0;
+    // 4-Norm sandwich & layer-end scalar scaling
+    uint64_t attn_post_norm_w = 0; // F32 [hidden]
+    uint64_t ffn_post_norm_w = 0;  // F32 [hidden]
+    uint64_t out_scale = 0;        // F32 [1]
+    // Gated per-layer residual input projection
+    uint64_t ple_gate_w = 0, ple_gate_q = 0;
+    uint64_t ple_proj_w = 0, ple_proj_q = 0;
+    uint64_t ple_post_norm_w = 0;  // F32 [hidden]
+    uint64_t ple_inp_off = 0;      // Byte offset of layer slice inside kTagActNeuron
 };
 
 // Activation scratch offsets inside kTagActNeuron ION buffer (4096B aligned)
@@ -175,6 +200,10 @@ struct NeuronLayout {
     uint64_t gdn_gb_buf = 0;   // [2 * M, num_v_heads] FP32
     uint64_t gdn_o_buf = 0;    // [M, val_dim] FP32
     uint64_t gdn_wy_const = 0; // Static Chunkwise WY masks (FP32, uploaded once at load)
+    // Gated per-layer residual input scratch (allocated only when ple_dim > 0)
+    uint64_t ple_tok_embd = 0; // [M, n_layers * ple_dim] BF16 (host-gathered + scaled token embd)
+    uint64_t ple_inp = 0;      // [M, n_layers * ple_dim] BF16 (projected + normed + ple_tok_embd)
+    uint64_t ple_gate = 0;     // [M, ple_dim] BF16 (per-layer gated projection scratch)
     uint64_t total_bytes = 0;
 };
 
@@ -203,7 +232,15 @@ struct TransformerLayerConfig {
     float attn_scale = 0.0f; // 0.0 = 1/sqrt(head_dim)
     float rms_eps = 1e-6f;
     bool has_qk_norm = true;
-    bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split (e.g. OLMoE)
+    bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
+    bool has_v_norm = false;       // Unweighted per-head RMSNorm on V before KV cache write
+    float v_norm_eps = 0.0f;       // 0.0 = use rms_eps
+    bool k_eq_v = false;           // Reuse K projection output as V input (wv == nullptr)
+    bool fa_skip_kv_write = false; // KV-shared layer: read existing KV cache without K/V proj or write
+    bool has_attn_post_norm = false;
+    bool has_ffn_post_norm = false;
+    bool has_out_scale = false;
+    GluAct ffn_glu_act = GluAct::Silu;
     bool has_q_bias = false;
     bool has_k_bias = false;
     bool has_v_bias = false;
@@ -211,6 +248,20 @@ struct TransformerLayerConfig {
     bool attn_output_gate = false;
     bool attn_output_gate_separate = false;
     bool has_attn_gate_bias = false;
+
+    // Optional explicit KV read/write tags (defaults preserve legacy Tags 5..8)
+    uint8_t fa_tag_kv_k_read = kTagKvKRead;
+    uint8_t fa_tag_kv_v_read = kTagKvVRead;
+    uint8_t fa_tag_kv_k_write = kTagKvKWrite;
+    uint8_t fa_tag_kv_v_write = kTagKvVWrite;
+
+    // Gated per-layer residual input projection
+    bool has_gated_ple = false;
+    uint32_t ple_dim = 0;
+    uint32_t ple_total_dim = 0;
+    GluAct ple_glu_act = GluAct::GeluTanh;
+    uint8_t ple_gate_tag = kTagLayerWeights;
+    uint8_t ple_proj_tag = kTagLayerWeights;
 
     // GDN layer configuration (when is_gdn == true)
     bool is_gdn = false;
@@ -230,6 +281,7 @@ struct TransformerLayerConfig {
     bool fa_per_token_kv_write = false;
     bool fa_causal_suffix = false;
     bool fa_per_stream_kv_read = false;
+    uint64_t fa_kv_read_stream_stride = 0;
     uint8_t fa_kv_read_tags[GqaAttentionConfig::kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
     uint8_t fa_kv_write_tags[GqaAttentionConfig::kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
     std::vector<KvWriteRun> fa_kv_write_runs;
@@ -300,6 +352,33 @@ struct OutputHeadConfig {
 
     uint8_t tag_logits = kTagLogitsOut;
     uint64_t offset_logits = 0; // [M, vocab_size] BF16
+    float logit_softcap = 0.0f; // > 0.0: emit cap * tanh(logits / cap) in-place after lm_head
+};
+
+struct GatedPlePrologueConfig {
+    uint32_t M = 1;
+    uint32_t hidden_size = 1536;
+    uint32_t ple_dim = 256;
+    uint32_t n_layers = 35;
+    uint32_t proj_bits = 16; // 16 = BF16, or 4/5/6/8 = DQ2
+    uint32_t group_size = 32;
+    uint16_t proj_sym_zp = 0;
+    float proj_eps = 1e-6f;
+    float proj_norm_scale = 1.0f;
+
+    uint8_t tag_act = kTagActNeuron;
+    uint64_t offset_hidden = 0;       // [M, hidden_size] BF16
+    uint64_t offset_ple_tok_embd = 0; // [M, n_layers * ple_dim] BF16 (host-uploaded, already scaled)
+    uint64_t offset_ple_inp = 0;      // [M, n_layers * ple_dim] BF16 (output)
+
+    uint8_t tag_proj_w = kTagLayerWeights;
+    uint8_t tag_proj_q = kTagLayerWeights;
+    uint8_t tag_norm_w = kTagLayerWeights;
+    uint64_t offset_proj_w = 0;
+    uint64_t offset_proj_q = 0;
+    uint64_t offset_norm_w = 0;       // F32 [ple_dim]
+
+    bool skip_start_barrier = false;
 };
 
 NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t ffn_size,
@@ -308,7 +387,9 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 uint32_t gdn_num_k_heads = 0, uint32_t gdn_num_v_heads = 0,
                                 uint32_t gdn_head_dim = 0,
                                 bool allocate_gate_up = true,
-                                bool separate_attn_gate = false);
+                                bool separate_attn_gate = false,
+                                uint32_t ple_dim = 0,
+                                uint32_t ple_n_layers = 0);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
                                      bool causal_suffix = false, uint32_t index_streams = 0);
@@ -343,8 +424,11 @@ size_t patch_gdn_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,
                                   uint64_t conv_state_layer_off,
                                   uint64_t rec_state_layer_off);
 
-// Emit output_norm + lm_head (+ optional output bias) into an existing MultiCoreCmdBuffer
+// Emit output_norm + lm_head (+ optional output bias + optional logit softcap) into an existing MultiCoreCmdBuffer
 void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg, uint16_t& msg);
+
+// Emit gated per-layer residual input prologue (model_proj + rmsnorm + add host-gathered token embd)
+void emit_gated_ple_prologue_4core(MultiCoreCmdBuffer& cmd, const GatedPlePrologueConfig& cfg, uint16_t& msg);
 
 // Generate finalized 1/2/4-core output_norm + lm_head command buffer (M=1)
 MultiCoreCmdBuffer jit_output_head_4core(const OutputHeadConfig& cfg,

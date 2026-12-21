@@ -235,6 +235,13 @@ void parse_rope_params(const ggml_tensor* rope_node, RopeOpSpec& spec) {
         spec.sections[i] = op_param_i32(rope_node, 11 + i);
     }
     spec.pos = rope_node->src[1];
+    spec.pos_prune_ids = nullptr;
+    const ggml_tensor* pos_u = unwrap_single_view(spec.pos);
+    if (pos_u && pos_u->op == GGML_OP_GET_ROWS && pos_u->src[0] && pos_u->src[1] &&
+        pos_u->src[1]->type == GGML_TYPE_I32) {
+        spec.pos_prune_ids = pos_u->src[1];
+        spec.pos = unwrap_single_view(pos_u->src[0]);
+    }
     spec.freq_factors = rope_node->src[2];
 }
 
@@ -249,15 +256,185 @@ const ggml_tensor* unwrap_optional_crop(const ggml_tensor* t, const ggml_tensor*
     return t;
 }
 
-// Match SwiGLU FFN ending at `ffn_out`:
-//   down = MUL_MAT(w_down, GLU(gate, up, SWIGLU)) or MUL_MAT(w_down, MUL(SILU(gate), up))
-bool match_swiglu_ffn(const ggml_tensor* ffn_out,
-                      const ggml_tensor* expected_inp,
-                      const ggml_tensor*& out_w_up,
-                      const ggml_tensor*& out_w_gate,
-                      const ggml_tensor*& out_w_down,
-                      uint32_t& out_ffn_size,
-                      bool native_projection = false) {
+// Match final logit softcapping: SCALE(TANH(SCALE(x, 1/c)), c)
+bool match_logit_softcap(const ggml_tensor* node,
+                         const ggml_tensor*& out_x,
+                         float& out_cap) {
+    const ggml_tensor* sc_out = unwrap_single_view(node);
+    if (!sc_out || sc_out->op != GGML_OP_SCALE || !sc_out->src[0] || op_param_f32(sc_out, 1) != 0.0f) {
+        return false;
+    }
+    const float cap = op_param_f32(sc_out, 0);
+    if (!(cap > 0.0f) || !std::isfinite(cap)) return false;
+    const ggml_tensor* th = unwrap_single_view(sc_out->src[0]);
+    if (!th || th->op != GGML_OP_UNARY || ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || !th->src[0]) {
+        return false;
+    }
+    const ggml_tensor* sc_in = unwrap_single_view(th->src[0]);
+    if (!sc_in || sc_in->op != GGML_OP_SCALE || !sc_in->src[0] || op_param_f32(sc_in, 1) != 0.0f) {
+        return false;
+    }
+    const float inv_cap = op_param_f32(sc_in, 0);
+    if (std::fabs(inv_cap * cap - 1.0f) > 1e-4f) return false;
+    out_x = unwrap_single_view(sc_in->src[0]);
+    out_cap = cap;
+    return out_x != nullptr;
+}
+
+bool is_gated_ple_weight(const ggml_tensor* w) {
+    if (!w || !is_supported_mm_weight_type(w->type)) return false;
+    if (is_quantized_mm_weight(w)) return true;
+    return ggml_is_matrix(w) && ggml_is_contiguous(w) && w->ne[0] % 16 == 0 && w->ne[1] % 16 == 0;
+}
+
+// Match Gated Per-Layer Residual Input block:
+//   ADD(pe_in, RMSNorm(MUL_MAT(w_proj, MUL(ACT(MUL_MAT(w_gate, pe_in)), slice_of(ple_root))), post_norm_w))
+bool match_gated_ple_block(const ggml_tensor* cand_ple,
+                           const ggml_tensor* cand_pe_in,
+                           const ggml_tensor*& out_w_gate,
+                           const ggml_tensor*& out_w_proj,
+                           const ggml_tensor*& out_post_norm_w,
+                           float& out_post_norm_eps,
+                           GluAct& out_act,
+                           const ggml_tensor*& out_ple_root,
+                           uint32_t& out_slice_idx,
+                           const ggml_tensor*& out_slice_crop_ids) {
+    const ggml_tensor* proj_node = nullptr;
+    const ggml_tensor* pn_w = nullptr;
+    float pn_eps = 1e-6f;
+    if (!match_rmsnorm_mul(unwrap_single_view(cand_ple), proj_node, pn_w, pn_eps)) return false;
+
+    const ggml_tensor *w_proj = nullptr, *b_proj = nullptr, *mul_node = nullptr;
+    if (!match_linear(unwrap_single_view(proj_node), w_proj, b_proj, mul_node)) return false;
+    if (b_proj != nullptr || !is_gated_ple_weight(w_proj)) return false;
+
+    const ggml_tensor* m = unwrap_single_view(mul_node);
+    if (!m || m->op != GGML_OP_MUL || !m->src[0] || !m->src[1]) return false;
+
+    auto try_mul_order = [&](const ggml_tensor* act_cand, const ggml_tensor* inp_cand) -> bool {
+        const ggml_tensor* a = unwrap_single_view(act_cand);
+        if (!a || a->op != GGML_OP_UNARY || !a->src[0]) return false;
+        GluAct gact = GluAct::GeluTanh;
+        const auto uop = ggml_get_unary_op(a);
+        if (uop == GGML_UNARY_OP_GELU) gact = GluAct::GeluTanh;
+        else if (uop == GGML_UNARY_OP_GELU_ERF) gact = GluAct::GeluErf;
+        else if (uop == GGML_UNARY_OP_SILU) gact = GluAct::Silu;
+        else return false;
+
+        const ggml_tensor *w_gate = nullptr, *b_gate = nullptr, *x_gate = nullptr;
+        if (!match_linear(unwrap_single_view(a->src[0]), w_gate, b_gate, x_gate)) return false;
+        if (b_gate != nullptr || !is_gated_ple_weight(w_gate)) return false;
+        if (unwrap_single_view(x_gate) != unwrap_single_view(cand_pe_in)) return false;
+        if (w_gate->ne[1] != w_proj->ne[0]) return false;
+
+        // inp_cand is VIEW_2D(ple_root, slice_idx) optionally wrapped in GET_ROWS(..., crop/prune_ids)
+        const ggml_tensor* slice_crop = nullptr;
+        const ggml_tensor* slice_v = unwrap_optional_crop(inp_cand, slice_crop);
+        if (!slice_v || slice_v->op != GGML_OP_VIEW || !slice_v->src[0]) return false;
+        const ggml_tensor* root = slice_v->src[0];
+        if (root->nb[2] == 0 || (slice_v->view_offs % root->nb[2]) != 0) return false;
+        const uint32_t sidx = static_cast<uint32_t>(slice_v->view_offs / root->nb[2]);
+        if (static_cast<int64_t>(sidx) >= root->ne[2]) return false;
+
+        out_w_gate = w_gate;
+        out_w_proj = w_proj;
+        out_post_norm_w = pn_w;
+        out_post_norm_eps = pn_eps;
+        out_act = gact;
+        out_ple_root = root;
+        out_slice_idx = sidx;
+        out_slice_crop_ids = slice_crop;
+        return true;
+    };
+
+    return try_mul_order(m->src[0], m->src[1]) || try_mul_order(m->src[1], m->src[0]);
+}
+
+// Match Gated Per-Layer Residual Input prologue:
+//   ple_root = PERMUTE(ADD(RMSNorm(RESHAPE(MUL_MAT(w_model_proj, input_embd))) * [SCALE(w_norm, s)],
+//                          RESHAPE([SCALE(]GET_ROWS(w_tok_embd, ids)[, tok_s)])))
+bool match_gated_ple_prologue(const ggml_tensor* ple_root,
+                              const ggml_tensor* input_embd,
+                              uint32_t n_layers,
+                              uint32_t ple_dim,
+                              const ggml_tensor*& out_tok_embd_w,
+                              const ggml_tensor*& out_tok_embd_ids,
+                              float& out_tok_embd_scale,
+                              const ggml_tensor*& out_model_proj_w,
+                              const ggml_tensor*& out_proj_norm_w,
+                              float& out_proj_norm_eps,
+                              float& out_proj_norm_scale) {
+    const ggml_tensor* add_n = unwrap_single_view(ple_root);
+    if (!add_n || add_n->op != GGML_OP_ADD || !add_n->src[0] || !add_n->src[1]) return false;
+
+    auto try_order = [&](const ggml_tensor* proj_side, const ggml_tensor* tok_side) -> bool {
+        // 1. proj_side: MUL(RMS_NORM(RESHAPE(MUL_MAT(w_mp, input_embd))), [SCALE(]w_pn[, s)])
+        const ggml_tensor* pmul = unwrap_single_view(proj_side);
+        if (!pmul || pmul->op != GGML_OP_MUL || !pmul->src[0] || !pmul->src[1]) return false;
+        const ggml_tensor* rn = nullptr;
+        const ggml_tensor* wn_node = nullptr;
+        if (pmul->src[0]->op == GGML_OP_RMS_NORM) {
+            rn = pmul->src[0];
+            wn_node = pmul->src[1];
+        } else if (pmul->src[1]->op == GGML_OP_RMS_NORM) {
+            rn = pmul->src[1];
+            wn_node = pmul->src[0];
+        } else {
+            return false;
+        }
+        float pn_scale = 1.0f;
+        const ggml_tensor* wn_u = unwrap_single_view(wn_node);
+        if (wn_u && wn_u->op == GGML_OP_SCALE && wn_u->src[0] && op_param_f32(wn_u, 1) == 0.0f) {
+            pn_scale = op_param_f32(wn_u, 0);
+            wn_u = unwrap_single_view(wn_u->src[0]);
+        }
+        if (!wn_u || !is_leaf_weight(wn_u) || wn_u->type != GGML_TYPE_F32 ||
+            static_cast<uint32_t>(wn_u->ne[0]) != ple_dim) {
+            return false;
+        }
+        const float pn_eps = op_param_f32(rn, 0);
+        const ggml_tensor *w_mp = nullptr, *b_mp = nullptr, *x_mp = nullptr;
+        if (!match_linear(unwrap_single_view(rn->src[0]), w_mp, b_mp, x_mp)) return false;
+        if (b_mp != nullptr || !is_gated_ple_weight(w_mp)) return false;
+        if (unwrap_single_view(x_mp) != unwrap_single_view(input_embd)) return false;
+        if (static_cast<uint32_t>(w_mp->ne[1]) != n_layers * ple_dim) return false;
+
+        // 2. tok_side: [SCALE]* RESHAPE([SCALE]* GET_ROWS(w_tok, ids))
+        const ggml_tensor* tcur = unwrap_single_view(tok_side);
+        float tok_scale = 1.0f;
+        while (tcur && tcur->op == GGML_OP_SCALE && tcur->src[0] && op_param_f32(tcur, 1) == 0.0f) {
+            tok_scale *= op_param_f32(tcur, 0);
+            tcur = unwrap_single_view(tcur->src[0]);
+        }
+        if (!tcur || tcur->op != GGML_OP_GET_ROWS || !tcur->src[0] || !tcur->src[1] ||
+            tcur->src[1]->type != GGML_TYPE_I32 || !is_supported_mm_weight_type(tcur->src[0]->type)) {
+            return false;
+        }
+        if (static_cast<uint32_t>(tcur->src[0]->ne[0]) != n_layers * ple_dim) return false;
+
+        out_tok_embd_w = tcur->src[0];
+        out_tok_embd_ids = tcur->src[1];
+        out_tok_embd_scale = tok_scale;
+        out_model_proj_w = w_mp;
+        out_proj_norm_w = wn_u;
+        out_proj_norm_eps = pn_eps;
+        out_proj_norm_scale = pn_scale;
+        return true;
+    };
+
+    return try_order(add_n->src[0], add_n->src[1]) || try_order(add_n->src[1], add_n->src[0]);
+}
+
+// Match GLU FFN (SwiGLU / GEGLU / GEGLU_ERF) ending at `ffn_out`:
+//   down = MUL_MAT(w_down, GLU(gate, up, op)) or MUL_MAT(w_down, MUL(ACT(gate), up))
+bool match_glu_ffn(const ggml_tensor* ffn_out,
+                   const ggml_tensor* expected_inp,
+                   const ggml_tensor*& out_w_up,
+                   const ggml_tensor*& out_w_gate,
+                   const ggml_tensor*& out_w_down,
+                   uint32_t& out_ffn_size,
+                   GluAct& out_glu_act,
+                   bool native_projection = false) {
     const ggml_tensor* w_down = nullptr;
     const ggml_tensor* b_down = nullptr;
     const ggml_tensor* down_in = nullptr;
@@ -269,19 +446,30 @@ bool match_swiglu_ffn(const ggml_tensor* ffn_out,
 
     const ggml_tensor* gate_node = nullptr;
     const ggml_tensor* up_node = nullptr;
-    if (act->op == GGML_OP_GLU && ggml_get_glu_op(act) == GGML_GLU_OP_SWIGLU &&
-        act->src[0] && act->src[1]) {
+    out_glu_act = GluAct::Silu;
+    if (act->op == GGML_OP_GLU && act->src[0] && act->src[1]) {
+        const auto gop = ggml_get_glu_op(act);
+        if (gop == GGML_GLU_OP_SWIGLU) out_glu_act = GluAct::Silu;
+        else if (gop == GGML_GLU_OP_GEGLU) out_glu_act = GluAct::GeluTanh;
+        else if (gop == GGML_GLU_OP_GEGLU_ERF) out_glu_act = GluAct::GeluErf;
+        else return false;
         int32_t swapped = op_param_i32(act, 1);
         gate_node = swapped ? act->src[1] : act->src[0];
         up_node = swapped ? act->src[0] : act->src[1];
     } else if (act->op == GGML_OP_MUL && act->src[0] && act->src[1]) {
-        if (act->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(act->src[0]) == GGML_UNARY_OP_SILU) {
-            gate_node = act->src[0]->src[0];
-            up_node = act->src[1];
-        } else if (act->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(act->src[1]) == GGML_UNARY_OP_SILU) {
-            gate_node = act->src[1]->src[0];
-            up_node = act->src[0];
-        } else {
+        auto match_unary_glu = [&](const ggml_tensor* gcand, const ggml_tensor* ucand) -> bool {
+            if (!gcand || gcand->op != GGML_OP_UNARY || !gcand->src[0]) return false;
+            const auto uop = ggml_get_unary_op(gcand);
+            if (uop == GGML_UNARY_OP_SILU) out_glu_act = GluAct::Silu;
+            else if (uop == GGML_UNARY_OP_GELU) out_glu_act = GluAct::GeluTanh;
+            else if (uop == GGML_UNARY_OP_GELU_ERF) out_glu_act = GluAct::GeluErf;
+            else return false;
+            gate_node = gcand->src[0];
+            up_node = ucand;
+            return true;
+        };
+        if (!match_unary_glu(act->src[0], act->src[1]) &&
+            !match_unary_glu(act->src[1], act->src[0])) {
             return false;
         }
     } else {
@@ -306,6 +494,19 @@ bool match_swiglu_ffn(const ggml_tensor* ffn_out,
     out_w_down = w_down;
     out_ffn_size = static_cast<uint32_t>(w_gate->ne[1]);
     return true;
+}
+
+bool match_swiglu_ffn(const ggml_tensor* ffn_out,
+                      const ggml_tensor* expected_inp,
+                      const ggml_tensor*& out_w_up,
+                      const ggml_tensor*& out_w_gate,
+                      const ggml_tensor*& out_w_down,
+                      uint32_t& out_ffn_size,
+                      bool native_projection = false) {
+    GluAct act = GluAct::Silu;
+    return match_glu_ffn(ffn_out, expected_inp, out_w_up, out_w_gate, out_w_down,
+                         out_ffn_size, act, native_projection) &&
+           act == GluAct::Silu;
 }
 
 // Helper: trace a leaf of an ADD tree collecting views of a single 3D `experts` tensor
@@ -1162,73 +1363,119 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     if (!is_dense_projection(wq, native_projection)) return false;
     if (unwrap_single_view(x_q) != unwrap_single_view(norm_inp)) return false;
 
-    // 6. Trace K_cache & V_cache via cache_set_rows map
+    // 6. Trace K_cache & V_cache via cache_set_rows map (supports both KV-owning and KV-shared layers!)
     const ggml_tensor* k_cache_base = strip_views(fa_reshaped->src[1], /*strip_cont=*/false);
     const ggml_tensor* v_cache_base = strip_views(fa_reshaped->src[2], /*strip_cont=*/false);
     if (!k_cache_base || !v_cache_base) return false;
-    auto it_k = cache_set_rows.find(k_cache_base);
-    auto it_v = cache_set_rows.find(v_cache_base);
-    if (it_k == cache_set_rows.end() || it_v == cache_set_rows.end()) return false;
-
-    const ggml_tensor* set_k = it_k->second; // GGML_OP_SET_ROWS(dst=k_cache, src=k_rot, idxs=k_idxs)
-    const ggml_tensor* set_v = it_v->second; // GGML_OP_SET_ROWS(dst=v_cache, src=v_cur, idxs=v_idxs)
     layer.k_cache = k_cache_base;
     layer.v_cache = v_cache_base;
-    layer.k_idxs = set_k->src[1];
-    layer.v_idxs = set_v->src[1];
 
-    // Trace K: set_k->src[0] -> view -> ROPE -> [optional K-Norm] -> MUL_MAT(wk, norm_inp)
-    const ggml_tensor* k_rot = unwrap_single_view(set_k->src[0]);
-    if (!k_rot || k_rot->op != GGML_OP_ROPE) return false;
-    const ggml_tensor* k_pre_rope = k_rot->src[0];
-    if (!k_pre_rope) return false;
-    if (static_cast<uint32_t>(k_pre_rope->ne[0]) != layer.head_dim) return false;
-    layer.n_kv_heads = static_cast<uint32_t>(k_pre_rope->ne[1]);
+    auto it_k = cache_set_rows.find(k_cache_base);
+    auto it_v = cache_set_rows.find(v_cache_base);
 
-    const ggml_tensor* k_norm_in = nullptr;
-    const ggml_tensor* k_norm_w = nullptr;
-    float k_norm_eps = 1e-6f;
-    if (match_rmsnorm_mul(unwrap_single_view(k_pre_rope), k_norm_in, k_norm_w, k_norm_eps)) {
-        layer.k_norm_w = k_norm_w;
-        k_pre_rope = k_norm_in;
-    }
-    if ((layer.q_norm_w != nullptr) != (layer.k_norm_w != nullptr)) return false;
-    if (layer.q_norm_w != nullptr) {
-        const uint32_t qn_dim = static_cast<uint32_t>(layer.q_norm_w->ne[0]);
-        const uint32_t kn_dim = static_cast<uint32_t>(layer.k_norm_w->ne[0]);
-        if (qn_dim == layer.head_dim && kn_dim == layer.head_dim) {
-            layer.has_full_qk_norm = false;
-        } else if (qn_dim == layer.n_heads * layer.head_dim &&
-                   kn_dim == layer.n_kv_heads * layer.head_dim &&
-                   (!layer.attn_output_gate || layer.attn_gate_w != nullptr)) {
-            layer.has_full_qk_norm = true;
-        } else {
-            return false;
+    // Check whether this layer owns its KV SET_ROWS (i.e. K linear consumes THIS layer's norm_inp)
+    bool owns_kv = false;
+    const ggml_tensor *wk = nullptr, *wk_b = nullptr, *x_k = nullptr;
+    const ggml_tensor *wv = nullptr, *wv_b = nullptr, *x_v = nullptr;
+    const ggml_tensor* k_proj_node = nullptr;
+    if (it_k != cache_set_rows.end() && it_v != cache_set_rows.end()) {
+        const ggml_tensor* set_k = it_k->second;
+        const ggml_tensor* k_rot = unwrap_single_view(set_k->src[0]);
+        if (k_rot && k_rot->op == GGML_OP_ROPE && k_rot->src[0]) {
+            const ggml_tensor* k_pre_rope = k_rot->src[0];
+            const ggml_tensor* k_norm_in = nullptr;
+            const ggml_tensor* k_norm_w = nullptr;
+            float k_norm_eps = 1e-6f;
+            if (match_rmsnorm_mul(unwrap_single_view(k_pre_rope), k_norm_in, k_norm_w, k_norm_eps)) {
+                k_pre_rope = k_norm_in;
+            }
+            const ggml_tensor* k_cand = strip_views(k_pre_rope, /*strip_cont=*/true);
+            if (match_linear(k_cand, wk, wk_b, x_k) &&
+                unwrap_single_view(x_k) == unwrap_single_view(norm_inp)) {
+                owns_kv = true;
+                k_proj_node = k_cand;
+                layer.k_idxs = set_k->src[1];
+                layer.v_idxs = it_v->second->src[1];
+                if (static_cast<uint32_t>(k_rot->src[0]->ne[0]) != layer.head_dim) return false;
+                layer.n_kv_heads = static_cast<uint32_t>(k_rot->src[0]->ne[1]);
+                layer.k_norm_w = k_norm_w;
+            }
         }
     }
 
-    const ggml_tensor* k_proj_node = strip_views(k_pre_rope, /*strip_cont=*/true);
-    const ggml_tensor* v_proj_node = strip_views(set_v->src[0], /*strip_cont=*/true);
+    if (owns_kv) {
+        const ggml_tensor* set_v = it_v->second;
+        if ((layer.q_norm_w != nullptr) != (layer.k_norm_w != nullptr)) return false;
+        if (layer.q_norm_w != nullptr) {
+            const uint32_t qn_dim = static_cast<uint32_t>(layer.q_norm_w->ne[0]);
+            const uint32_t kn_dim = static_cast<uint32_t>(layer.k_norm_w->ne[0]);
+            if (qn_dim == layer.head_dim && kn_dim == layer.head_dim) {
+                layer.has_full_qk_norm = false;
+            } else if (qn_dim == layer.n_heads * layer.head_dim &&
+                       kn_dim == layer.n_kv_heads * layer.head_dim &&
+                       (!layer.attn_output_gate || layer.attn_gate_w != nullptr)) {
+                layer.has_full_qk_norm = true;
+            } else {
+                return false;
+            }
+        }
 
-    const ggml_tensor *wk = nullptr, *wk_b = nullptr, *x_k = nullptr;
-    const ggml_tensor *wv = nullptr, *wv_b = nullptr, *x_v = nullptr;
-    if (!match_linear(k_proj_node, wk, wk_b, x_k)) return false;
-    if (!match_linear(v_proj_node, wv, wv_b, x_v)) return false;
-    if (!is_dense_projection(wk, native_projection) || !is_dense_projection(wv, native_projection)) return false;
-    if (unwrap_single_view(x_k) != unwrap_single_view(norm_inp)) return false;
-    if (unwrap_single_view(x_v) != unwrap_single_view(norm_inp)) return false;
+        // Optional unweighted V-RMSNorm: set_v->src[0] -> [view] -> RMS_NORM(v_raw, eps)
+        const ggml_tensor* v_src = strip_views(set_v->src[0], /*strip_cont=*/true);
+        if (v_src && v_src->op == GGML_OP_RMS_NORM && v_src->src[0]) {
+            layer.has_v_norm = true;
+            layer.v_norm_eps = op_param_f32(v_src, 0);
+            v_src = strip_views(v_src->src[0], /*strip_cont=*/true);
+        }
 
-    // Check fused QKV vs separate Q/K/V
-    if (wq == wk && wk == wv) {
-        // Fused QKV weight (not split yet)
-        return false;
+        if (!is_dense_projection(wk, native_projection)) return false;
+
+        // Optional k_eq_v (when wv == nullptr, V reuses K projection output directly!)
+        if (v_src == k_proj_node) {
+            layer.k_eq_v = true;
+            wv = nullptr;
+            wv_b = nullptr;
+        } else {
+            if (!match_linear(v_src, wv, wv_b, x_v)) return false;
+            if (!is_dense_projection(wv, native_projection)) return false;
+            if (unwrap_single_view(x_v) != unwrap_single_view(norm_inp)) return false;
+            // Check fused QKV vs separate Q/K/V
+            if (wq == wk && wk == wv) {
+                return false;
+            }
+        }
+        layer.wq = wq;
+        layer.wq_b = wq_b;
+        layer.wk = wk;
+        layer.wk_b = wk_b;
+        layer.wv = wv;
+        layer.wv_b = wv_b;
+        if (static_cast<uint32_t>(wk->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
+        if (wv && static_cast<uint32_t>(wv->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
+    } else {
+        // Cross-layer KV sharing: layer reads existing k_cache/v_cache without own K/V proj or SET_ROWS
+        if (!fa_reshaped->src[1] || static_cast<uint32_t>(fa_reshaped->src[1]->ne[0]) != layer.head_dim) {
+            return false;
+        }
+        layer.kv_shared = true;
+        layer.n_kv_heads = static_cast<uint32_t>(fa_reshaped->src[1]->ne[2]);
+        layer.wq = wq;
+        layer.wq_b = wq_b;
+        layer.wk = nullptr;
+        layer.wv = nullptr;
+        layer.k_norm_w = nullptr;
+        if (layer.q_norm_w != nullptr) {
+            const uint32_t qn_dim = static_cast<uint32_t>(layer.q_norm_w->ne[0]);
+            if (qn_dim == layer.head_dim) {
+                layer.has_full_qk_norm = false;
+            } else if (qn_dim == layer.n_heads * layer.head_dim &&
+                       (!layer.attn_output_gate || layer.attn_gate_w != nullptr)) {
+                layer.has_full_qk_norm = true;
+            } else {
+                return false;
+            }
+        }
     }
-    layer.wq = wq;
-    layer.wq_b = wq_b;
-    layer.wk = wk;
-    layer.wk_b = wk_b;
-    layer.wv = wv;
-    layer.wv_b = wv_b;
 
     // Validate dimensions against CV84X6 kernel constraints
     if (layer.head_dim == 0 || (layer.head_dim % 32u) != 0) return false;
@@ -1239,11 +1486,11 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const uint32_t expect_q_out =
         layer.n_heads * layer.head_dim * ((layer.attn_output_gate && layer.attn_gate_w == nullptr) ? 2u : 1u);
     if (static_cast<uint32_t>(wq->ne[1]) != expect_q_out) return false;
-    if (static_cast<uint32_t>(wk->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
-    if (static_cast<uint32_t>(wv->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
 
     // Optional QSA Compressed Indexer (when FA uses k-pool lightning indexer selection)
-    match_qsa_indexer(fa_reshaped, norm_inp, cache_set_rows, idx_scatter_rows, layer.qsa);
+    if (owns_kv) {
+        match_qsa_indexer(fa_reshaped, norm_inp, cache_set_rows, idx_scatter_rows, layer.qsa);
+    }
 
     return true;
 }
@@ -1614,8 +1861,13 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         const ggml_tensor* n = unwrap_single_view(lcur);
         if (!n) return false;
 
-        // 1. Temp: SCALE(x, inv_temp, bias == 0)
+        // 1. Temp: SCALE(x, inv_temp, bias == 0) — never peel final logit softcap as Temp!
         if (n->op == GGML_OP_SCALE && n->src[0] && op_param_f32(n, 1) == 0.0f) {
+            const ggml_tensor* dummy_sc_in = nullptr;
+            float dummy_cap = 0.0f;
+            if (match_logit_softcap(n, dummy_sc_in, dummy_cap)) {
+                return false;
+            }
             float inv_t = op_param_f32(n, 0);
             if (inv_t > 0.0f && std::isfinite(inv_t)) {
                 visited.insert(n);
@@ -1864,10 +2116,16 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                 }
                 int32_t row = 0;
                 const ggml_tensor* base_logits = unwrap_view_or_pad(lcur, row);
+                const ggml_tensor* linear_cand = base_logits;
+                const ggml_tensor* sc_inner = nullptr;
+                float sc_cap = 0.0f;
+                if (base_logits && match_logit_softcap(base_logits, sc_inner, sc_cap)) {
+                    linear_cand = sc_inner;
+                }
                 const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
                 if (base_logits && row == 0 && base_logits->ne[1] == 1 &&
-                    match_linear(base_logits, lw, lb, lx) &&
-                    is_quantized_mm_weight(lw)) {
+                    match_linear(linear_cand, lw, lb, lx) &&
+                    is_dense_projection(lw, false)) {
                     // Verify EVERY non-trivial node after base_logits belongs to this single sampling tail!
                     // (Prevents multi-slot -np N graphs with n_outputs==1 from matching only the last
                     // inactive slot's sampler chain while skipping slot 0..N-2!)
@@ -1960,8 +2218,14 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         // first (no lm_head — e.g. embedding LAST/CLS/MEAN or reranker RANK with small cls_out).
         for (int i = n_nodes - 1; i >= 0; --i) {
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+            const ggml_tensor* lin_cand = cand;
+            const ggml_tensor* sc_inner = nullptr;
+            float sc_cap = 0.0f;
+            if (match_logit_softcap(cand, sc_inner, sc_cap)) {
+                lin_cand = sc_inner;
+            }
             const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
-            if (match_linear(cand, lw, lb, lx) && is_quantized_mm_weight(lw) &&
+            if (match_linear(lin_cand, lw, lb, lx) && is_dense_projection(lw, false) &&
                 lw->ne[1] >= kNpuNum) {
                 // Only stop at a linear whose input is RMSNorm, cropped RMSNorm, or HC head mixer (i.e. lm_head!)
                 const ggml_tensor* dummy_ids = nullptr;
@@ -1998,16 +2262,25 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     }
     if (!cur) return false;
 
-    // 1. Optional LM Head: MUL_MAT(lm_head_w, cur) (+ optional output_b)
+    // 1. Optional Final Logit Softcapping + LM Head: [softcap(]MUL_MAT(lm_head_w, cur) (+ optional output_b)[)]
     {
+        const ggml_tensor* logits_out_node = cur;
+        const ggml_tensor* lin_cur = cur;
+        const ggml_tensor* sc_inner = nullptr;
+        float sc_cap = 0.0f;
+        const bool has_sc = match_logit_softcap(cur, sc_inner, sc_cap);
+        if (has_sc) {
+            lin_cur = sc_inner;
+        }
         const ggml_tensor *w = nullptr, *b = nullptr, *x = nullptr;
-        if (match_linear(cur, w, b, x) && is_quantized_mm_weight(w)) {
+        if (match_linear(lin_cur, w, b, x) && is_dense_projection(w, false)) {
             out.has_lm_head = true;
             out.lm_head_w = w;
             out.lm_head_b = b;
-            out.logits_tensor = cur;
+            out.logits_tensor = logits_out_node;
+            out.logit_softcap = has_sc ? sc_cap : 0.0f;
             out.vocab_size = static_cast<uint32_t>(w->ne[1]);
-            out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
+            out.n_outputs = static_cast<uint32_t>(logits_out_node->ne[1]);
             cur = unwrap_single_view(x);
         }
     }
@@ -2159,6 +2432,8 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                 out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
             }
             cur = unwrap_single_view(x);
+            // Optional pre-output_norm row selection (inp_prune_keep after mid-graph prune_shared)
+            cur = unwrap_single_view(unwrap_optional_crop(cur, out.inp_prune_keep));
         } else if (match_hc_mix(cur, nullptr, hc_head, res_hc)) {
             out.has_hc = true;
             out.hc_mult = hc_head.hc_mult;
@@ -2214,6 +2489,9 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
 
     // 4. Walk backwards through all Transformer layers (Standard Pre-Norm OR Hyper-Connections)!
     std::vector<MatchedLlmLayer> rev_layers;
+    const ggml_tensor* gated_ple_root = nullptr;
+    int32_t prune_before_rev_idx = -1;
+
     if (out.has_hc || (cur != nullptr && cur->op == GGML_OP_DSV4_HC_POST)) {
         out.has_hc = true;
         while (cur != nullptr) {
@@ -2339,14 +2617,65 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             cur = unwrap_single_view(cur->src[0]);
         }
     } else
-    while (cur != nullptr && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
-        // Residual Add 2: cur = ffn_out + ffn_inp (either operand order!)
+    while (cur != nullptr && (cur->op == GGML_OP_ADD || cur->op == GGML_OP_MUL) && cur->src[0] && cur->src[1]) {
+        const ggml_tensor* layer_out_node = cur;
+
+        // 4a. Optional layer-end scalar multiplier: cur = MUL(cur, out_scale_1)
+        const ggml_tensor* layer_out_scale = nullptr;
+        if (cur->op == GGML_OP_MUL) {
+            if (is_leaf_weight(cur->src[1]) && cur->src[1]->type == GGML_TYPE_F32 &&
+                ggml_nelements(cur->src[1]) == 1) {
+                layer_out_scale = cur->src[1];
+                cur = unwrap_single_view(cur->src[0]);
+            } else if (is_leaf_weight(cur->src[0]) && cur->src[0]->type == GGML_TYPE_F32 &&
+                       ggml_nelements(cur->src[0]) == 1) {
+                layer_out_scale = cur->src[0];
+                cur = unwrap_single_view(cur->src[1]);
+            } else {
+                break;
+            }
+        }
+        if (!cur || cur->op != GGML_OP_ADD || !cur->src[0] || !cur->src[1]) {
+            cur = layer_out_node;
+            break;
+        }
+
+        // 4b. Optional Gated Per-Layer Residual Input block: ADD(pe_in, ple_post_norm(ple_proj(...)))
+        bool has_gple = false;
+        const ggml_tensor *gple_gate_w = nullptr, *gple_proj_w = nullptr, *gple_post_norm_w = nullptr;
+        float gple_post_norm_eps = 1e-6f;
+        GluAct gple_act = GluAct::GeluTanh;
+        const ggml_tensor* gple_root_cand = nullptr;
+        uint32_t gple_slice_idx = 0;
+        const ggml_tensor* gple_slice_crop_ids = nullptr;
+        if (match_gated_ple_block(cur->src[1], cur->src[0], gple_gate_w, gple_proj_w,
+                                  gple_post_norm_w, gple_post_norm_eps, gple_act,
+                                  gple_root_cand, gple_slice_idx, gple_slice_crop_ids)) {
+            has_gple = true;
+            cur = unwrap_single_view(cur->src[0]);
+        } else if (match_gated_ple_block(cur->src[0], cur->src[1], gple_gate_w, gple_proj_w,
+                                         gple_post_norm_w, gple_post_norm_eps, gple_act,
+                                         gple_root_cand, gple_slice_idx, gple_slice_crop_ids)) {
+            has_gple = true;
+            cur = unwrap_single_view(cur->src[1]);
+        }
+        if (has_gple) {
+            if (!gated_ple_root) gated_ple_root = gple_root_cand;
+            else if (gated_ple_root != gple_root_cand) { cur = layer_out_node; break; }
+            if (!cur || cur->op != GGML_OP_ADD || !cur->src[0] || !cur->src[1]) { cur = layer_out_node; break; }
+        }
+        (void)gple_slice_crop_ids;
+
+        // Residual Add 2: cur = [ffn_post_norm(]ffn_out[)] + ffn_inp (either operand order!)
         const ggml_tensor* ffn_out = nullptr;
         const ggml_tensor* ffn_inp = nullptr;
         const ggml_tensor* ffn_norm_node = nullptr;
         const ggml_tensor* ffn_norm_w = nullptr;
         float ffn_norm_eps = 1e-6f;
+        const ggml_tensor* ffn_post_norm_w = nullptr;
+        float ffn_post_norm_eps = 1e-6f;
         const ggml_tensor *w_up = nullptr, *w_gate = nullptr, *w_down = nullptr;
+        GluAct ffn_glu_act = GluAct::Silu;
         uint32_t ffn_size = 0;
         bool is_moe_layer = false;
         MatchedMoeFfn moe_ffn;
@@ -2373,18 +2702,36 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             }
             if (!rn_node) return false;
 
-            // 1. Try standard Dense SwiGLU FFN
-            if (match_swiglu_ffn(cand_ffn, rn_node, w_up, w_gate, w_down, ffn_size, embedding)) {
+            // Optional post-FFN RMSNorm (4-Norm sandwich)
+            const ggml_tensor* ffn_core = cand_ffn;
+            const ggml_tensor* post_nw = nullptr;
+            float post_neps = 1e-6f;
+            {
+                const ggml_tensor *pn_x = nullptr, *pn_w = nullptr;
+                float pn_eps = 1e-6f;
+                if (match_rmsnorm_mul(unwrap_single_view(cand_ffn), pn_x, pn_w, pn_eps)) {
+                    ffn_core = pn_x;
+                    post_nw = pn_w;
+                    post_neps = pn_eps;
+                }
+            }
+
+            // 1. Try standard Dense GLU FFN (SwiGLU / GEGLU / GEGLU_ERF)
+            GluAct gact = GluAct::Silu;
+            if (match_glu_ffn(ffn_core, rn_node, w_up, w_gate, w_down, ffn_size, gact, embedding)) {
                 is_moe_layer = false;
+                ffn_glu_act = gact;
                 ffn_out = cand_ffn;
                 ffn_inp = cand_res;
                 ffn_norm_node = rn_node;
                 ffn_norm_w = rn_w;
                 ffn_norm_eps = rn_eps;
+                ffn_post_norm_w = post_nw;
+                ffn_post_norm_eps = post_neps;
                 return true;
             }
             // 2. Try Sparse MoE FFN (+ optional Shared Expert)
-            if (match_moe_ffn(cand_ffn, rn_node, moe_ffn)) {
+            if (!post_nw && match_moe_ffn(cand_ffn, rn_node, moe_ffn)) {
                 is_moe_layer = true;
                 ffn_out = cand_ffn;
                 ffn_inp = cand_res;
@@ -2397,20 +2744,32 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         };
 
         if (!try_ffn_side(cur->src[0], cur->src[1]) && !try_ffn_side(cur->src[1], cur->src[0])) {
+            cur = layer_out_node;
             break;
         }
         (void)ffn_norm_node;
 
-        // Now ffn_inp must be Residual Add 1: ffn_inp = attn_out + inpSA
+        // Now ffn_inp must be Residual Add 1: ffn_inp = [attn_post_norm(]attn_out[)] + inpSA
         const ggml_tensor* res1 = unwrap_single_view(ffn_inp);
         if (!res1 || res1->op != GGML_OP_ADD || !res1->src[0] || !res1->src[1]) {
+            cur = layer_out_node;
             break;
         }
 
         MatchedLlmLayer layer;
-        layer.layer_out = cur;
+        layer.layer_out = layer_out_node;
+        layer.out_scale = layer_out_scale;
         layer.ffn_norm_w = ffn_norm_w;
         layer.ffn_norm_eps = ffn_norm_eps;
+        layer.ffn_post_norm_w = ffn_post_norm_w;
+        layer.ffn_post_norm_eps = ffn_post_norm_eps;
+        layer.has_gated_ple = has_gple;
+        layer.gated_ple_gate_w = gple_gate_w;
+        layer.gated_ple_proj_w = gple_proj_w;
+        layer.gated_ple_post_norm_w = gple_post_norm_w;
+        layer.gated_ple_post_norm_eps = gple_post_norm_eps;
+        layer.gated_ple_glu_act = gple_act;
+        layer.gated_ple_slice_idx = gple_slice_idx;
         layer.is_moe = is_moe_layer;
         if (is_moe_layer) {
             layer.moe = moe_ffn;
@@ -2419,6 +2778,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             layer.w_up = w_up;
             layer.w_gate = w_gate;
             layer.w_down = w_down;
+            layer.ffn_glu_act = ffn_glu_act;
             layer.ffn_size = ffn_size;
         }
 
@@ -2426,49 +2786,95 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         bool matched_attn = false;
 
         auto try_attn_side = [&](const ggml_tensor* cand_attn, const ggml_tensor* cand_inpSA) -> bool {
-            const ggml_tensor* crop_sa = nullptr;
-            const ggml_tensor* inp_sa_uncropped = unwrap_optional_crop(cand_inpSA, crop_sa);
+            // Optional post-attention RMSNorm (4-Norm sandwich)
+            const ggml_tensor* attn_core = cand_attn;
+            const ggml_tensor* attn_post_nw = nullptr;
+            float attn_post_neps = 1e-6f;
+            {
+                const ggml_tensor *pn_x = nullptr, *pn_w = nullptr;
+                float pn_eps = 1e-6f;
+                if (match_rmsnorm_mul(unwrap_single_view(cand_attn), pn_x, pn_w, pn_eps)) {
+                    attn_core = pn_x;
+                    attn_post_nw = pn_w;
+                    attn_post_neps = pn_eps;
+                }
+            }
 
-            // Find Pre-Attn RMSNorm node consuming inp_sa_uncropped.
-            // We find it cleanly by scanning backwards from attn_out's O-proj or by scanning cgraph nodes
-            // whose RMS_NORM input is inp_sa_uncropped!
-            const ggml_tensor* attn_norm_node = nullptr;
-            const ggml_tensor* attn_norm_w = nullptr;
-            float attn_norm_eps = 1e-6f;
-
-            // Fast lookup: scan nodes before res1 for MUL(RMS_NORM(inp_sa_uncropped), w)
+            // Fast lookup: scan nodes before res1 for MUL(RMS_NORM(target_inp), w).
+            // Try direct cand_inpSA first (handles standard layers AND mid-graph prune_shared where
+            // attn_norm consumes the pruned inpL), then fall back to unwrapping crop_before_last_ffn!
             auto it_res1 = node_idx.find(res1);
             if (it_res1 == node_idx.end()) return false;
             int lim = it_res1->second;
-            for (int k = lim - 1; k >= 0; --k) {
-                const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
-                const ggml_tensor* rx = nullptr;
-                const ggml_tensor* rw = nullptr;
-                float reps = 1e-6f;
-                if (match_rmsnorm_mul(nk, rx, rw, reps) &&
-                    unwrap_single_view(rx) == unwrap_single_view(inp_sa_uncropped)) {
-                    attn_norm_node = nk;
-                    attn_norm_w = rw;
-                    attn_norm_eps = reps;
-                    break;
+            auto find_attn_norm = [&](const ggml_tensor* target_in,
+                                      const ggml_tensor*& out_node,
+                                      const ggml_tensor*& out_w,
+                                      float& out_eps) -> bool {
+                for (int k = lim - 1; k >= 0; --k) {
+                    const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                    const ggml_tensor* rx = nullptr;
+                    const ggml_tensor* rw = nullptr;
+                    float reps = 1e-6f;
+                    if (match_rmsnorm_mul(nk, rx, rw, reps) &&
+                        unwrap_single_view(rx) == unwrap_single_view(target_in)) {
+                        out_node = nk;
+                        out_w = rw;
+                        out_eps = reps;
+                        return true;
+                    }
                 }
+                return false;
+            };
+
+            const ggml_tensor* attn_norm_node = nullptr;
+            const ggml_tensor* attn_norm_w = nullptr;
+            float attn_norm_eps = 1e-6f;
+            const ggml_tensor* crop_sa = nullptr;
+            const ggml_tensor* inp_sa_for_prev = cand_inpSA;
+            bool direct_pruned_sa = false;
+
+            if (find_attn_norm(cand_inpSA, attn_norm_node, attn_norm_w, attn_norm_eps)) {
+                // Check if cand_inpSA itself is a mid-graph prune_shared GET_ROWS(prev_out, prune_ids)!
+                const ggml_tensor* pids = nullptr;
+                const ggml_tensor* unpruned = unwrap_optional_crop(cand_inpSA, pids);
+                if (pids != nullptr) {
+                    crop_sa = pids;
+                    inp_sa_for_prev = unpruned;
+                    direct_pruned_sa = true;
+                }
+            } else {
+                const ggml_tensor* inp_sa_uncropped = unwrap_optional_crop(cand_inpSA, crop_sa);
+                if (!crop_sa || !find_attn_norm(inp_sa_uncropped, attn_norm_node, attn_norm_w, attn_norm_eps)) {
+                    return false;
+                }
+                inp_sa_for_prev = inp_sa_uncropped;
             }
-            if (!attn_norm_node) return false;
 
             const ggml_tensor* crop_attn = nullptr;
             MatchedLlmLayer tmp = layer;
             tmp.attn_norm_w = attn_norm_w;
             tmp.attn_norm_eps = attn_norm_eps;
+            tmp.attn_post_norm_w = attn_post_nw;
+            tmp.attn_post_norm_eps = attn_post_neps;
 
-            if (match_full_attention_branch(cand_attn, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn, embedding) ||
-                match_gdn_attention_branch(cand_attn, attn_norm_node, rs_maps, tmp, crop_attn, embedding)) {
-                if (crop_sa || crop_attn) {
+            if (match_full_attention_branch(attn_core, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn, embedding) ||
+                match_gdn_attention_branch(attn_core, attn_norm_node, rs_maps, tmp, crop_attn, embedding)) {
+                if (direct_pruned_sa) {
+                    // Mid-graph prune_shared: only valid before KV-shared suffix (all layers at or after must be kv_shared)
+                    if (!tmp.kv_shared || out.prune_ids != nullptr) return false;
+                    for (const auto& rl : rev_layers) {
+                        if (!rl.kv_shared) return false;
+                    }
+                    out.prune_ids = crop_sa;
+                    out.post_prune_M = static_cast<uint32_t>(crop_sa->ne[0]);
+                    prune_before_rev_idx = static_cast<int32_t>(rev_layers.size());
+                } else if (crop_sa || crop_attn) {
                     if (!rev_layers.empty()) return false; // Crop only allowed on last layer
                     out.crop_before_last_ffn = true;
                     out.inp_out_ids = crop_sa ? crop_sa : crop_attn;
                 }
                 layer = tmp;
-                prev_layer_out = inp_sa_uncropped;
+                prev_layer_out = inp_sa_for_prev;
                 return true;
             }
             return false;
@@ -2477,6 +2883,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         matched_attn = try_attn_side(res1->src[0], res1->src[1]) ||
                        try_attn_side(res1->src[1], res1->src[0]);
         if (!matched_attn) {
+            cur = layer_out_node;
             break;
         }
 
@@ -2489,6 +2896,47 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     out.layers = std::move(rev_layers);
     out.input_embd = cur;
     if (!out.input_embd || out.input_embd->type != GGML_TYPE_F32) return false;
+
+    if (prune_before_rev_idx >= 0) {
+        out.prune_before_layer = static_cast<int32_t>(out.layers.size()) - 1 - prune_before_rev_idx;
+    }
+
+    // Resolve kv_owner_layer for any KV-shared layer
+    for (size_t i = 0; i < out.layers.size(); ++i) {
+        auto& l = out.layers[i];
+        if (!l.is_gdn && l.kv_shared) {
+            for (size_t j = 0; j < i; ++j) {
+                const auto& prev = out.layers[j];
+                if (!prev.is_gdn && !prev.kv_shared &&
+                    prev.k_cache == l.k_cache && prev.v_cache == l.v_cache) {
+                    l.kv_owner_layer = static_cast<int32_t>(j);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Match Gated Per-Layer Residual Input prologue if any layer uses gated PLE
+    if (gated_ple_root != nullptr) {
+        uint32_t ple_dim = 0;
+        for (const auto& l : out.layers) {
+            if (l.has_gated_ple) {
+                ple_dim = static_cast<uint32_t>(l.gated_ple_gate_w->ne[1]);
+                break;
+            }
+        }
+        if (ple_dim == 0 || (ple_dim % 64u) != 0) return false;
+        if (!match_gated_ple_prologue(gated_ple_root, out.input_embd,
+                                      static_cast<uint32_t>(out.layers.size()), ple_dim,
+                                      out.gated_ple_tok_embd_w, out.gated_ple_tok_embd_ids,
+                                      out.gated_ple_tok_embd_scale, out.gated_ple_model_proj_w,
+                                      out.gated_ple_proj_norm_w, out.gated_ple_proj_norm_eps,
+                                      out.gated_ple_proj_norm_scale)) {
+            return false;
+        }
+        out.has_gated_ple = true;
+        out.gated_ple_dim = ple_dim;
+    }
 
     // Detect fused input GET_ROWS(tok_embd, inp_tokens) [* optional scale]
     {
@@ -2555,7 +3003,16 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
     hash_combine(h, (out.has_moe ? 1ULL : 0ULL) | (out.has_hc ? 2ULL : 0ULL) |
-                    (out.has_ple ? 4ULL : 0ULL) | (out.embedding_output ? 8ULL : 0ULL));
+                    (out.has_ple ? 4ULL : 0ULL) | (out.embedding_output ? 8ULL : 0ULL) |
+                    (out.has_gated_ple ? 16ULL : 0ULL) | (out.prune_ids ? 32ULL : 0ULL) |
+                    (out.inp_prune_keep ? 64ULL : 0ULL));
+    hash_combine(h, static_cast<uint64_t>(out.gated_ple_dim));
+    hash_combine(h, static_cast<uint64_t>(out.prune_before_layer + 1));
+    {
+        uint32_t sc_bits = 0;
+        std::memcpy(&sc_bits, &out.logit_softcap, sizeof(sc_bits));
+        hash_combine(h, static_cast<uint64_t>(sc_bits));
+    }
     hash_combine(h, static_cast<uint64_t>(out.hc_mult));
     hash_combine(h, out.has_output_norm ? reinterpret_cast<uintptr_t>(out.output_norm_w->data)
                                         : (out.hc_head.active ? reinterpret_cast<uintptr_t>(out.hc_head.w_norm->data) : 0ULL));
@@ -2563,7 +3020,14 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     hash_combine(h, (out.has_lm_head && out.lm_head_b) ? reinterpret_cast<uintptr_t>(out.lm_head_b->data) : 0ULL);
     for (const auto& l : out.layers) {
         hash_combine(h, (l.is_gdn ? 1ULL : 0ULL) | (l.is_moe ? 2ULL : 0ULL) | (l.has_full_qk_norm ? 4ULL : 0ULL) |
-                        (l.is_hc ? 8ULL : 0ULL) | (l.qsa.active ? 16ULL : 0ULL) | (l.ple.active ? 32ULL : 0ULL));
+                        (l.is_hc ? 8ULL : 0ULL) | (l.qsa.active ? 16ULL : 0ULL) | (l.ple.active ? 32ULL : 0ULL) |
+                        (l.kv_shared ? 64ULL : 0ULL) | (l.k_eq_v ? 128ULL : 0ULL) |
+                        (l.has_v_norm ? 256ULL : 0ULL) | (l.attn_post_norm_w ? 512ULL : 0ULL) |
+                        (l.ffn_post_norm_w ? 1024ULL : 0ULL) | (l.out_scale ? 2048ULL : 0ULL) |
+                        (l.has_gated_ple ? 4096ULL : 0ULL) | (static_cast<uint64_t>(l.ffn_glu_act) << 13));
+        hash_combine(h, static_cast<uint64_t>(l.head_dim));
+        hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
+        hash_combine(h, static_cast<uint64_t>(l.ffn_size));
         hash_combine(h, reinterpret_cast<uintptr_t>(l.attn_norm_w->data));
         if (l.is_moe) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.down_exps_w->data));
@@ -2654,29 +3118,155 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
     }
 
     // 3. Walk backwards through ViT blocks!
+    auto match_vit_linear = [&](const ggml_tensor* node,
+                                const ggml_tensor*& out_w,
+                                const ggml_tensor*& out_b,
+                                const ggml_tensor*& out_x,
+                                MatchedVitClamp& out_clamp) -> bool {
+        out_clamp = MatchedVitClamp{};
+        const ggml_tensor* cur_n = unwrap_single_view(node);
+        if (cur_n && cur_n->op == GGML_OP_CLAMP && cur_n->src[0]) {
+            out_clamp.has_out = true;
+            out_clamp.out_min = op_param_f32(cur_n, 0);
+            out_clamp.out_max = op_param_f32(cur_n, 1);
+            cur_n = unwrap_single_view(cur_n->src[0]);
+        }
+        if (!match_linear(cur_n, out_w, out_b, out_x) || !is_vit_w_type(out_w->type)) {
+            return false;
+        }
+        const ggml_tensor* x_u = unwrap_single_view(out_x);
+        if (x_u && x_u->op == GGML_OP_CLAMP && x_u->src[0]) {
+            out_clamp.has_in = true;
+            out_clamp.in_min = op_param_f32(x_u, 0);
+            out_clamp.in_max = op_param_f32(x_u, 1);
+            out_x = x_u->src[0];
+        }
+        return true;
+    };
+    auto match_vit_norm = [&](const ggml_tensor* node,
+                              const ggml_tensor*& out_x,
+                              const ggml_tensor*& out_w,
+                              const ggml_tensor*& out_b,
+                              float& out_eps,
+                              bool& out_is_rms) -> bool {
+        out_b = nullptr;
+        if (match_layernorm_affine(node, out_x, out_w, out_b, out_eps)) {
+            out_is_rms = false;
+            return true;
+        }
+        if (match_rmsnorm_mul(node, out_x, out_w, out_eps)) {
+            out_is_rms = true;
+            return true;
+        }
+        return false;
+    };
+
     std::vector<MatchedVitLayer> rev_layers;
     while (cur != nullptr && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
         MatchedVitLayer blk;
         blk.layer_out = cur;
 
-        // Residual 2: cur = fc2(GELU(fc1(ln2(ffn_inp)))) + ffn_inp
+        // Residual 2: cur = [ffn_post_norm?](FFN(ln2(ffn_inp))) + ffn_inp
+        //   Supports both 2-layer MLP (fc2(GELU(fc1))) and gated GLU (down(GLU(gate, up))).
         const ggml_tensor* ffn_inp = nullptr;
         auto try_vit_ffn = [&](const ggml_tensor* cand_ffn, const ggml_tensor* cand_res) -> bool {
+            const ggml_tensor* ffn_core = unwrap_single_view(cand_ffn);
+            const ggml_tensor* ffn_pn_w = nullptr;
+            float ffn_pn_eps = 1e-6f;
+            {
+                const ggml_tensor *pnx = nullptr, *pnw = nullptr;
+                float pneps = 1e-6f;
+                if (match_rmsnorm_mul(ffn_core, pnx, pnw, pneps)) {
+                    ffn_core = unwrap_single_view(pnx);
+                    ffn_pn_w = pnw;
+                    ffn_pn_eps = pneps;
+                }
+            }
             const ggml_tensor *w2 = nullptr, *b2 = nullptr, *x2 = nullptr;
-            if (!match_linear(cand_ffn, w2, b2, x2) || !is_vit_w_type(w2->type)) return false;
+            MatchedVitClamp down_c;
+            if (!match_vit_linear(ffn_core, w2, b2, x2, down_c)) return false;
+
             const ggml_tensor* act = unwrap_single_view(x2);
-            bool g_tanh = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU);
-            bool g_erf = (act && act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU_ERF);
+            if (!act) return false;
+
+            // Try gated GLU FFN (GGML_OP_GLU or MUL(act(gate), up))
+            bool matched_glu = false;
+            const ggml_tensor *wg = nullptr, *bg = nullptr, *xg = nullptr;
+            const ggml_tensor *wu = nullptr, *bu = nullptr, *xu = nullptr;
+            MatchedVitClamp gate_c, up_c;
+            GluAct glu_act = GluAct::GeluTanh;
+            if (act->op == GGML_OP_GLU && act->src[0] && act->src[1]) {
+                const auto gop = ggml_get_glu_op(act);
+                if (gop == GGML_GLU_OP_SWIGLU) glu_act = GluAct::Silu;
+                else if (gop == GGML_GLU_OP_GEGLU) glu_act = GluAct::GeluTanh;
+                else if (gop == GGML_GLU_OP_GEGLU_ERF) glu_act = GluAct::GeluErf;
+                else return false;
+                if (match_vit_linear(act->src[0], wg, bg, xg, gate_c) &&
+                    match_vit_linear(act->src[1], wu, bu, xu, up_c) &&
+                    unwrap_single_view(xg) == unwrap_single_view(xu)) {
+                    matched_glu = true;
+                }
+            } else if (act->op == GGML_OP_MUL && act->src[0] && act->src[1]) {
+                auto try_mul_glu = [&](const ggml_tensor* a, const ggml_tensor* b) -> bool {
+                    const ggml_tensor* au = unwrap_single_view(a);
+                    if (!au || au->op != GGML_OP_UNARY || !au->src[0]) return false;
+                    const auto uop = ggml_get_unary_op(au);
+                    if (uop == GGML_UNARY_OP_SILU) glu_act = GluAct::Silu;
+                    else if (uop == GGML_UNARY_OP_GELU) glu_act = GluAct::GeluTanh;
+                    else if (uop == GGML_UNARY_OP_GELU_ERF) glu_act = GluAct::GeluErf;
+                    else return false;
+                    return match_vit_linear(au->src[0], wg, bg, xg, gate_c) &&
+                           match_vit_linear(b, wu, bu, xu, up_c) &&
+                           unwrap_single_view(xg) == unwrap_single_view(xu);
+                };
+                matched_glu = try_mul_glu(act->src[0], act->src[1]) || try_mul_glu(act->src[1], act->src[0]);
+            }
+
+            if (matched_glu) {
+                const ggml_tensor *lx = nullptr, *lw = nullptr, *lb = nullptr;
+                float leps = 1e-6f;
+                bool l_rms = false;
+                if (!match_vit_norm(unwrap_single_view(xg), lx, lw, lb, leps, l_rms)) return false;
+                if (unwrap_single_view(lx) != unwrap_single_view(cand_res)) return false;
+                blk.is_rmsnorm = l_rms;
+                blk.is_glu_ffn = true;
+                blk.ffn_glu_act = glu_act;
+                blk.ln2_w = lw;
+                blk.ln2_b = lb;
+                blk.ln2_eps = leps;
+                blk.ffn_gate_w = wg;
+                blk.ffn_gate_b = bg;
+                blk.fc1_w = wu;
+                blk.fc1_b = bu;
+                blk.ffn_size = static_cast<uint32_t>(wu->ne[1]);
+                blk.fc2_w = w2;
+                blk.fc2_b = b2;
+                blk.ffn_post_norm_w = ffn_pn_w;
+                blk.ffn_post_norm_eps = ffn_pn_eps;
+                blk.gate_clamp = gate_c;
+                blk.up_clamp = up_c;
+                blk.down_clamp = down_c;
+                ffn_inp = cand_res;
+                return true;
+            }
+
+            // Standard 2-layer MLP: fc2(GELU(fc1(ln2)))
+            bool g_tanh = (act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU);
+            bool g_erf = (act->op == GGML_OP_UNARY && ggml_get_unary_op(act) == GGML_UNARY_OP_GELU_ERF);
             if (!g_tanh && !g_erf) return false;
             const ggml_tensor *w1 = nullptr, *b1 = nullptr, *x1 = nullptr;
-            if (!match_linear(unwrap_single_view(act->src[0]), w1, b1, x1) || !is_vit_w_type(w1->type)) {
+            MatchedVitClamp up_c2;
+            if (!match_vit_linear(unwrap_single_view(act->src[0]), w1, b1, x1, up_c2)) {
                 return false;
             }
             const ggml_tensor *lx = nullptr, *lw = nullptr, *lb = nullptr;
             float leps = 1e-6f;
-            if (!match_layernorm_affine(unwrap_single_view(x1), lx, lw, lb, leps)) return false;
+            bool l_rms = false;
+            if (!match_vit_norm(unwrap_single_view(x1), lx, lw, lb, leps, l_rms)) return false;
             if (unwrap_single_view(lx) != unwrap_single_view(cand_res)) return false;
 
+            blk.is_rmsnorm = l_rms;
+            blk.is_glu_ffn = false;
             blk.ln2_w = lw;
             blk.ln2_b = lb;
             blk.ln2_eps = leps;
@@ -2686,6 +3276,10 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             blk.ffn_size = static_cast<uint32_t>(w1->ne[1]);
             blk.fc2_w = w2;
             blk.fc2_b = b2;
+            blk.ffn_post_norm_w = ffn_pn_w;
+            blk.ffn_post_norm_eps = ffn_pn_eps;
+            blk.up_clamp = up_c2;
+            blk.down_clamp = down_c;
             ffn_inp = cand_res;
             return true;
         };
@@ -2693,14 +3287,27 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             break;
         }
 
-        // Residual 1: ffn_inp = attn_out + inpL
+        // Residual 1: ffn_inp = [attn_post_norm?](attn_out) + inpL
         const ggml_tensor* res1 = unwrap_single_view(ffn_inp);
         if (!res1 || res1->op != GGML_OP_ADD || !res1->src[0] || !res1->src[1]) break;
 
         const ggml_tensor* prev_inpL = nullptr;
         auto try_vit_attn = [&](const ggml_tensor* cand_attn, const ggml_tensor* cand_inpL) -> bool {
+            const ggml_tensor* attn_core = unwrap_single_view(cand_attn);
+            const ggml_tensor* attn_pn_w = nullptr;
+            float attn_pn_eps = 1e-6f;
+            {
+                const ggml_tensor *pnx = nullptr, *pnw = nullptr;
+                float pneps = 1e-6f;
+                if (match_rmsnorm_mul(attn_core, pnx, pnw, pneps)) {
+                    attn_core = unwrap_single_view(pnx);
+                    attn_pn_w = pnw;
+                    attn_pn_eps = pneps;
+                }
+            }
             const ggml_tensor *wo = nullptr, *bo = nullptr, *xo = nullptr;
-            if (!match_linear(cand_attn, wo, bo, xo) || !is_vit_w_type(wo->type)) return false;
+            MatchedVitClamp o_c;
+            if (!match_vit_linear(attn_core, wo, bo, xo, o_c)) return false;
 
             // Trace attention: either FLASH_ATTN_EXT or MUL_MAT(v, SOFT_MAX(MUL_MAT(k, q)))
             const ggml_tensor* attn_node = strip_views(xo, /*strip_cont=*/true);
@@ -2734,16 +3341,48 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                 return false;
             }
 
+            // Optional unweighted V-RMSNorm
+            if (v_src && v_src->op == GGML_OP_RMS_NORM && v_src->src[0]) {
+                blk.has_v_norm = true;
+                blk.v_norm_eps = op_param_f32(v_src, 0);
+                v_src = strip_views(v_src->src[0], /*strip_cont=*/true);
+            }
+
             const ggml_tensor* q_proj_node = nullptr;
             const ggml_tensor* k_proj_node = nullptr;
             if (q_raw && q_raw->op == GGML_OP_ROPE && k_raw && k_raw->op == GGML_OP_ROPE) {
                 blk.has_rope = true;
-                parse_rope_params(q_raw, blk.rope);
-                if (blk.rope.mode != GGML_ROPE_TYPE_VISION) return false;
-                blk.head_dim = static_cast<uint32_t>(q_raw->src[0]->ne[0]);
-                blk.n_heads = static_cast<uint32_t>(q_raw->src[0]->ne[1]);
-                q_proj_node = strip_views(q_raw->src[0], /*strip_cont=*/true);
-                k_proj_node = strip_views(k_raw->src[0], /*strip_cont=*/true);
+                const int32_t q_offs = op_param_i32(q_raw, 15);
+                const int32_t q_mode = op_param_i32(q_raw, 2);
+                const int32_t q_ndims = op_param_i32(q_raw, 1);
+                if (q_offs > 0 && q_mode == GGML_ROPE_TYPE_NEOX &&
+                    q_raw->src[0] && q_raw->src[0]->op == GGML_OP_ROPE &&
+                    k_raw->src[0] && k_raw->src[0]->op == GGML_OP_ROPE &&
+                    op_param_i32(q_raw->src[0], 15) == 0 &&
+                    op_param_i32(q_raw->src[0], 2) == GGML_ROPE_TYPE_NEOX &&
+                    op_param_i32(q_raw->src[0], 1) == q_ndims &&
+                    q_offs == q_ndims) {
+                    // Split-half 2D NeoX RoPE: pos_x on [0..D/2), pos_y on [D/2..D)
+                    const ggml_tensor* q_rx = q_raw->src[0];
+                    const ggml_tensor* k_rx = k_raw->src[0];
+                    blk.rope_split_2d = true;
+                    blk.rope_pos_y = q_raw->src[1];
+                    parse_rope_params(q_rx, blk.rope);
+                    blk.head_dim = static_cast<uint32_t>(q_rx->src[0]->ne[0]);
+                    blk.n_heads = static_cast<uint32_t>(q_rx->src[0]->ne[1]);
+                    if (blk.head_dim != static_cast<uint32_t>(q_ndims) * 2u || (blk.head_dim % 64u) != 0) {
+                        return false;
+                    }
+                    q_proj_node = strip_views(q_rx->src[0], /*strip_cont=*/true);
+                    k_proj_node = strip_views(k_rx->src[0], /*strip_cont=*/true);
+                } else {
+                    parse_rope_params(q_raw, blk.rope);
+                    if (blk.rope.mode != GGML_ROPE_TYPE_VISION) return false;
+                    blk.head_dim = static_cast<uint32_t>(q_raw->src[0]->ne[0]);
+                    blk.n_heads = static_cast<uint32_t>(q_raw->src[0]->ne[1]);
+                    q_proj_node = strip_views(q_raw->src[0], /*strip_cont=*/true);
+                    k_proj_node = strip_views(k_raw->src[0], /*strip_cont=*/true);
+                }
             } else if (q_raw && k_raw && q_raw->op != GGML_OP_ROPE && k_raw->op != GGML_OP_ROPE &&
                        q_attn_in != nullptr) {
                 // Generic non-RoPE ViT attention (e.g. discrete learned pos embd)
@@ -2756,23 +3395,43 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                 return false;
             }
 
+            // Optional per-head Q/K RMSNorm before RoPE
+            {
+                const ggml_tensor *qnx = nullptr, *qnw = nullptr, *knx = nullptr, *knw = nullptr;
+                float qneps = 1e-6f, kneps = 1e-6f;
+                if (match_rmsnorm_mul(q_proj_node, qnx, qnw, qneps) &&
+                    match_rmsnorm_mul(k_proj_node, knx, knw, kneps) &&
+                    static_cast<uint32_t>(qnw->ne[0]) == blk.head_dim &&
+                    static_cast<uint32_t>(knw->ne[0]) == blk.head_dim) {
+                    blk.q_norm_w = qnw;
+                    blk.q_norm_eps = qneps;
+                    blk.k_norm_w = knw;
+                    blk.k_norm_eps = kneps;
+                    q_proj_node = strip_views(qnx, /*strip_cont=*/true);
+                    k_proj_node = strip_views(knx, /*strip_cont=*/true);
+                }
+            }
+
             const ggml_tensor* ln1_out = nullptr;
             if (q_proj_node == k_proj_node && k_proj_node == v_src) {
                 // Fused QKV projection
                 const ggml_tensor *wqkv = nullptr, *bqkv = nullptr, *xqkv = nullptr;
-                if (!match_linear(q_proj_node, wqkv, bqkv, xqkv) || !is_vit_w_type(wqkv->type)) return false;
+                MatchedVitClamp qkv_c;
+                if (!match_vit_linear(q_proj_node, wqkv, bqkv, xqkv, qkv_c)) return false;
                 blk.separate_qkv = false;
                 blk.qkv_w = wqkv;
                 blk.qkv_b = bqkv;
+                blk.q_clamp = qkv_c;
                 ln1_out = unwrap_single_view(xqkv);
             } else {
                 // Separate Q, K, V projections sharing the same LN1 output
                 const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
                 const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
                 const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
-                if (!match_linear(q_proj_node, wq, bq, xq) || !is_vit_w_type(wq->type)) return false;
-                if (!match_linear(k_proj_node, wk, bk, xk) || !is_vit_w_type(wk->type)) return false;
-                if (!match_linear(v_src, wv, bv, xv) || !is_vit_w_type(wv->type)) return false;
+                MatchedVitClamp qc, kc, vc;
+                if (!match_vit_linear(q_proj_node, wq, bq, xq, qc)) return false;
+                if (!match_vit_linear(k_proj_node, wk, bk, xk, kc)) return false;
+                if (!match_vit_linear(v_src, wv, bv, xv, vc)) return false;
                 if (unwrap_single_view(xq) != unwrap_single_view(xk) ||
                     unwrap_single_view(xq) != unwrap_single_view(xv)) {
                     return false;
@@ -2784,15 +3443,17 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                     return false;
                 }
                 blk.separate_qkv = true;
-                blk.q_w = wq; blk.q_b = bq;
-                blk.k_w = wk; blk.k_b = bk;
-                blk.v_w = wv; blk.v_b = bv;
+                blk.q_w = wq; blk.q_b = bq; blk.q_clamp = qc;
+                blk.k_w = wk; blk.k_b = bk; blk.k_clamp = kc;
+                blk.v_w = wv; blk.v_b = bv; blk.v_clamp = vc;
                 ln1_out = unwrap_single_view(xq);
             }
 
             const ggml_tensor *l1x = nullptr, *l1w = nullptr, *l1b = nullptr;
             float l1eps = 1e-6f;
-            if (!match_layernorm_affine(ln1_out, l1x, l1w, l1b, l1eps)) return false;
+            bool l1_rms = false;
+            if (!match_vit_norm(ln1_out, l1x, l1w, l1b, l1eps, l1_rms)) return false;
+            if (l1_rms != blk.is_rmsnorm) return false;
             if (unwrap_single_view(l1x) != unwrap_single_view(cand_inpL)) return false;
 
             blk.ln1_w = l1w;
@@ -2800,6 +3461,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             blk.ln1_eps = l1eps;
             blk.o_w = wo;
             blk.o_b = bo;
+            blk.o_clamp = o_c;
+            blk.attn_post_norm_w = attn_pn_w;
+            blk.attn_post_norm_eps = attn_pn_eps;
             prev_inpL = cand_inpL;
             return true;
         };
@@ -3028,18 +3692,39 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
     weight(out.mm1_w);
     weight(out.mm1_b);
     hash_combine(h, out.mm0_gelu_erf);
+    auto hash_clamp = [&](const MatchedVitClamp& c) {
+        hash_combine(h, (c.has_in ? 1ULL : 0ULL) | (c.has_out ? 2ULL : 0ULL));
+        if (c.has_in) { scalar(c.in_min); scalar(c.in_max); }
+        if (c.has_out) { scalar(c.out_min); scalar(c.out_max); }
+    };
     for (const auto& l : out.layers) {
         for (auto* t : {l.ln1_w, l.ln1_b, l.qkv_w, l.qkv_b, l.q_w, l.q_b, l.k_w, l.k_b, l.v_w, l.v_b,
-                        l.o_w, l.o_b, l.ln2_w, l.ln2_b, l.fc1_w, l.fc1_b, l.fc2_w, l.fc2_b})
+                        l.q_norm_w, l.k_norm_w, l.o_w, l.o_b, l.attn_post_norm_w,
+                        l.ln2_w, l.ln2_b, l.ffn_gate_w, l.ffn_gate_b, l.fc1_w, l.fc1_b, l.fc2_w, l.fc2_b,
+                        l.ffn_post_norm_w})
             weight(t);
-        hash_combine(h, l.has_rope ? 1ULL : 0ULL);
-        hash_combine(h, l.separate_qkv ? 1ULL : 0ULL);
+        hash_combine(h, (l.has_rope ? 1ULL : 0ULL) | (l.separate_qkv ? 2ULL : 0ULL) |
+                        (l.is_rmsnorm ? 4ULL : 0ULL) | (l.is_glu_ffn ? 8ULL : 0ULL) |
+                        (l.has_v_norm ? 16ULL : 0ULL) | (l.rope_split_2d ? 32ULL : 0ULL));
+        hash_combine(h, static_cast<uint64_t>(l.ffn_glu_act));
         hash_combine(h, l.n_heads);
         hash_combine(h, l.head_dim);
         hash_combine(h, l.fc1_gelu_erf);
         scalar(l.ln1_eps);
         scalar(l.ln2_eps);
         scalar(l.attn_scale);
+        scalar(l.q_norm_eps);
+        scalar(l.k_norm_eps);
+        scalar(l.v_norm_eps);
+        scalar(l.attn_post_norm_eps);
+        scalar(l.ffn_post_norm_eps);
+        hash_clamp(l.q_clamp);
+        hash_clamp(l.k_clamp);
+        hash_clamp(l.v_clamp);
+        hash_clamp(l.o_clamp);
+        hash_clamp(l.gate_clamp);
+        hash_clamp(l.up_clamp);
+        hash_clamp(l.down_clamp);
     }
     out.structural_hash = h;
     return true;

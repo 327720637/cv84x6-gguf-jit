@@ -62,6 +62,7 @@ struct LayerBindings {
                 e = {};
                 continue;
             }
+            if (e.tag == kTagActNeuron) continue;
             if (e.tag == kKeepExistingTag) {
                 switch (slot) {
                     case kSlotKvKRead: e.tag = kTagKvKRead; break;
@@ -74,7 +75,7 @@ struct LayerBindings {
             bases.at(e.tag) = std::min(bases.at(e.tag), e.offset & ~uint64_t(63));
         }
         for (auto& e : entries)
-            if (e.role != PatchRole::None) e.offset -= bases[e.tag];
+            if (e.role != PatchRole::None && e.tag != kTagActNeuron) e.offset -= bases[e.tag];
         for (auto& base : bases) if (base == UINT64_MAX) base = 0;
         return bases;
     }

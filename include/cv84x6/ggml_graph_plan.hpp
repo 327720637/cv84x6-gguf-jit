@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cv84x6/jit_moe.hpp"
+#include "cv84x6/jit_ops.hpp"
 #include "ggml.h"
 
 #include <cstdint>
@@ -28,7 +29,8 @@ struct RopeOpSpec {
     float beta_slow = 1.0f;
     int32_t sections[4] = {0, 0, 0, 0};
     const ggml_tensor* pos = nullptr;          // I32 positions input
-    const ggml_tensor* freq_factors = nullptr; // Optional F32 rope_freqs (e.g. Llama 3.1/3.2)
+    const ggml_tensor* freq_factors = nullptr; // Optional F32 rope_freqs
+    const ggml_tensor* pos_prune_ids = nullptr;// Optional I32 row-prune indices applied to pos
 };
 
 struct MatchedMoeFfn {
@@ -131,6 +133,11 @@ struct MatchedLlmLayer {
     const ggml_tensor* q_norm_w = nullptr;
     const ggml_tensor* k_norm_w = nullptr;
     float qk_norm_eps = 1e-6f;
+    bool has_v_norm = false;       // Unweighted per-head RMSNorm on V
+    float v_norm_eps = 1e-6f;
+    bool k_eq_v = false;           // V shares K projection output (wv == nullptr)
+    bool kv_shared = false;        // Layer reads upstream KV cache without own K/V projection or SET_ROWS
+    int32_t kv_owner_layer = -1;   // Upstream layer index owning k_cache/v_cache when kv_shared == true
     bool attn_output_gate = false;
     const ggml_tensor* attn_gate_w = nullptr; // Optional separate attention output gate weight [hidden, q_dim]
     const ggml_tensor* attn_gate_b = nullptr; // Optional separate attention output gate bias [q_dim]
@@ -150,6 +157,8 @@ struct MatchedLlmLayer {
     uint32_t head_dim = 0;
     const ggml_tensor* wo = nullptr;
     const ggml_tensor* wo_b = nullptr;
+    const ggml_tensor* attn_post_norm_w = nullptr; // Optional post-attention RMSNorm (4-Norm sandwich)
+    float attn_post_norm_eps = 1e-6f;
     MatchedQsaIndexer qsa;
 
     // GDN Linear Attention fields (when is_gdn)
@@ -193,11 +202,26 @@ struct MatchedLlmLayer {
     const ggml_tensor* ffn_norm_w = nullptr;
     float ffn_norm_eps = 1e-6f;
 
-    // SwiGLU FFN (when !is_moe)
+    // Dense GLU FFN (when !is_moe)
     const ggml_tensor* w_up = nullptr;
     const ggml_tensor* w_gate = nullptr;
     const ggml_tensor* w_down = nullptr;
+    GluAct ffn_glu_act = GluAct::Silu;
     uint32_t ffn_size = 0;
+    const ggml_tensor* ffn_post_norm_w = nullptr; // Optional post-FFN RMSNorm (4-Norm sandwich)
+    float ffn_post_norm_eps = 1e-6f;
+
+    // Optional Gated Per-Layer Residual Input block
+    bool has_gated_ple = false;
+    const ggml_tensor* gated_ple_gate_w = nullptr;
+    const ggml_tensor* gated_ple_proj_w = nullptr;
+    const ggml_tensor* gated_ple_post_norm_w = nullptr;
+    float gated_ple_post_norm_eps = 1e-6f;
+    GluAct gated_ple_glu_act = GluAct::GeluTanh;
+    uint32_t gated_ple_slice_idx = 0;
+
+    // Optional layer-end F32 scalar [1] multiplier
+    const ggml_tensor* out_scale = nullptr;
 
     // Sparse MoE FFN (when is_moe)
     MatchedMoeFfn moe;
@@ -241,7 +265,11 @@ struct MatchedLlmGraph {
     float tok_embd_scale = 1.0f;
 
     const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
-    bool crop_before_last_ffn = false;          // True when llama/qwen2/qwen3 crops before last residual+FFN
+    const ggml_tensor* prune_ids = nullptr;     // Optional mid-graph I32 row-prune indices before first KV-shared layer
+    const ggml_tensor* inp_prune_keep = nullptr;// Optional pre-output_norm I32 row-keep indices after mid-graph prune
+    int32_t prune_before_layer = -1;            // Layer index where prune_ids is applied (-1 = none)
+    uint32_t post_prune_M = 0;                  // Token rows after mid-graph prune (0 = unpruned == M)
+    bool crop_before_last_ffn = false;          // True when graph crops before last residual+FFN
     bool has_moe = false;                       // True when any layer is Sparse MoE
     bool has_hc = false;                        // True when layers use Hyper-Connections wide residuals
     uint32_t hc_mult = 1;
@@ -253,6 +281,16 @@ struct MatchedLlmGraph {
     float ple_table_scale = 1.0f;
     uint32_t ple_head_dim = 0;
     uint32_t ple_n_heads = 0;
+    // Optional Gated Per-Layer Residual Input prologue (model_proj + proj_norm + host tok_embd)
+    bool has_gated_ple = false;
+    uint32_t gated_ple_dim = 0;
+    const ggml_tensor* gated_ple_tok_embd_w = nullptr;
+    const ggml_tensor* gated_ple_tok_embd_ids = nullptr;
+    float gated_ple_tok_embd_scale = 1.0f;
+    const ggml_tensor* gated_ple_model_proj_w = nullptr;
+    const ggml_tensor* gated_ple_proj_norm_w = nullptr;
+    float gated_ple_proj_norm_eps = 1e-6f;
+    float gated_ple_proj_norm_scale = 1.0f;
     uint32_t hidden_size = 0;
     uint32_t M = 0;                             // Number of input tokens in this cgraph
     uint32_t n_outputs = 0;                     // Number of output tokens produced by output head
@@ -276,6 +314,7 @@ struct MatchedLlmGraph {
     const ggml_tensor* lm_head_w = nullptr;
     const ggml_tensor* lm_head_b = nullptr;
     const ggml_tensor* logits_tensor = nullptr; // res->t_logits / result_output
+    float logit_softcap = 0.0f;                 // > 0.0 when final logit softcapping c * tanh(x / c) is matched
     uint32_t vocab_size = 0;
 
     // Optional upstream --backend-sampling tail:
@@ -303,12 +342,25 @@ struct MatchedLlmGraph {
     uint64_t structural_hash = 0;
 };
 
+struct MatchedVitClamp {
+    bool has_in = false;
+    float in_min = 0.0f;
+    float in_max = 0.0f;
+    bool has_out = false;
+    float out_min = 0.0f;
+    float out_max = 0.0f;
+    bool any() const { return has_in || has_out; }
+};
+
 struct MatchedVitLayer {
+    bool is_rmsnorm = false;          // false = LayerNorm, true = RMSNorm
     const ggml_tensor* ln1_w = nullptr;
     const ggml_tensor* ln1_b = nullptr;
     float ln1_eps = 1e-6f;
 
     bool has_rope = true;
+    bool rope_split_2d = false;       // true = split-half 2D NeoX RoPE (pos_x [0..D/2), pos_y [D/2..D))
+    const ggml_tensor* rope_pos_y = nullptr;
     bool separate_qkv = false;
     const ggml_tensor* qkv_w = nullptr;
     const ggml_tensor* qkv_b = nullptr;
@@ -318,6 +370,12 @@ struct MatchedVitLayer {
     const ggml_tensor* k_b = nullptr;
     const ggml_tensor* v_w = nullptr;
     const ggml_tensor* v_b = nullptr;
+    const ggml_tensor* q_norm_w = nullptr;
+    float q_norm_eps = 1e-6f;
+    const ggml_tensor* k_norm_w = nullptr;
+    float k_norm_eps = 1e-6f;
+    bool has_v_norm = false;
+    float v_norm_eps = 1e-6f;
     RopeOpSpec rope;
     uint32_t n_heads = 0;
     uint32_t head_dim = 0;
@@ -325,11 +383,17 @@ struct MatchedVitLayer {
 
     const ggml_tensor* o_w = nullptr;
     const ggml_tensor* o_b = nullptr;
+    const ggml_tensor* attn_post_norm_w = nullptr;
+    float attn_post_norm_eps = 1e-6f;
 
     const ggml_tensor* ln2_w = nullptr;
     const ggml_tensor* ln2_b = nullptr;
     float ln2_eps = 1e-6f;
 
+    bool is_glu_ffn = false;          // true = gated GLU FFN (gate + up -> GLU -> down)
+    GluAct ffn_glu_act = GluAct::GeluTanh;
+    const ggml_tensor* ffn_gate_w = nullptr;
+    const ggml_tensor* ffn_gate_b = nullptr;
     const ggml_tensor* fc1_w = nullptr;
     const ggml_tensor* fc1_b = nullptr;
     bool fc1_gelu_erf = false; // false = GELU tanh, true = GELU erf
@@ -337,6 +401,16 @@ struct MatchedVitLayer {
 
     const ggml_tensor* fc2_w = nullptr;
     const ggml_tensor* fc2_b = nullptr;
+    const ggml_tensor* ffn_post_norm_w = nullptr;
+    float ffn_post_norm_eps = 1e-6f;
+
+    MatchedVitClamp q_clamp;
+    MatchedVitClamp k_clamp;
+    MatchedVitClamp v_clamp;
+    MatchedVitClamp o_clamp;
+    MatchedVitClamp gate_clamp;
+    MatchedVitClamp up_clamp;
+    MatchedVitClamp down_clamp;
 
     const ggml_tensor* layer_out = nullptr;
 };

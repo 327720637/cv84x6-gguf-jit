@@ -611,6 +611,7 @@ struct PendingLogitsEntry {
     uint16_t lm_head_sym_zp = 0;
     bool has_output_bias = false;
     uint64_t output_b_off = 0;
+    float logit_softcap = 0.0f;
 };
 struct MoeAuxLayerOffsets {
     uint64_t gdn_conv_w_off = 0;
@@ -2156,22 +2157,41 @@ struct DenseLayerTemplate {
         if (part == LayerPart::Ffn) {
             const auto& x = a.quant;
             const auto& y = b.quant;
-            return a.ffn_size == b.ffn_size && a.skip_end_residual == b.skip_end_residual &&
+            return a.ffn_size == b.ffn_size && a.ffn_glu_act == b.ffn_glu_act &&
+                   a.has_ffn_post_norm == b.has_ffn_post_norm &&
+                   a.has_out_scale == b.has_out_scale &&
+                   a.has_gated_ple == b.has_gated_ple &&
+                   a.ple_dim == b.ple_dim && a.ple_total_dim == b.ple_total_dim &&
+                   a.ple_glu_act == b.ple_glu_act &&
+                   a.ple_gate_tag == b.ple_gate_tag && a.ple_proj_tag == b.ple_proj_tag &&
+                   a.rms_eps == b.rms_eps &&
+                   a.skip_end_residual == b.skip_end_residual &&
                    a.use_fused_swiglu == b.use_fused_swiglu && a.use_k_outer_resident_y == b.use_k_outer_resident_y &&
                    x.group_size == y.group_size && x.half_pair_slots == y.half_pair_slots &&
                    x.gate_bits == y.gate_bits && x.gate_sym_zp == y.gate_sym_zp &&
                    x.up_bits == y.up_bits && x.up_sym_zp == y.up_sym_zp &&
-                   x.down_bits == y.down_bits && x.down_sym_zp == y.down_sym_zp;
+                   x.down_bits == y.down_bits && x.down_sym_zp == y.down_sym_zp &&
+                   x.ple_gate_bits == y.ple_gate_bits && x.ple_gate_sym_zp == y.ple_gate_sym_zp &&
+                   x.ple_proj_bits == y.ple_proj_bits && x.ple_proj_sym_zp == y.ple_proj_sym_zp;
         }
         if (part == LayerPart::OutputNorm)
             return a.quant.o_bits == b.quant.o_bits && a.quant.o_sym_zp == b.quant.o_sym_zp &&
                    a.quant.group_size == b.quant.group_size && a.quant.half_pair_slots == b.quant.half_pair_slots &&
-                   a.has_o_bias == b.has_o_bias && a.rms_eps == b.rms_eps &&
+                   a.has_o_bias == b.has_o_bias && a.has_attn_post_norm == b.has_attn_post_norm &&
+                   a.rms_eps == b.rms_eps &&
                    a.use_fused_res_norm == b.use_fused_res_norm && a.use_k_outer_resident_y == b.use_k_outer_resident_y;
         // All calls for an attention stage belong to this build (same KV
         // layout, flags, stream and mask). No projection weights are read.
         if (part == LayerPart::Attention)
             return a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
+                   a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
+                   a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&
+                   a.kv_bucket == b.kv_bucket && a.max_seq == b.max_seq &&
+                   a.fa_tag_kv_k_read == b.fa_tag_kv_k_read && a.fa_tag_kv_v_read == b.fa_tag_kv_v_read &&
+                   a.fa_tag_kv_k_write == b.fa_tag_kv_k_write && a.fa_tag_kv_v_write == b.fa_tag_kv_v_write &&
+                   a.fa_kv_read_stream_stride == b.fa_kv_read_stream_stride &&
+                   a.rope_mask.cos_off == b.rope_mask.cos_off && a.rope_mask.sin_off == b.rope_mask.sin_off &&
+                   a.rope_mask.mask_off == b.rope_mask.mask_off && a.rope_mask.kv_rows_off == b.rope_mask.kv_rows_off &&
                    a.attn_output_gate == b.attn_output_gate &&
                    a.attn_output_gate_separate == b.attn_output_gate_separate &&
                    a.rope_interleaved == b.rope_interleaved &&
@@ -2180,10 +2200,26 @@ struct DenseLayerTemplate {
             if (part == LayerPart::Qkv || part == LayerPart::Recurrent) {
                 q.gate_bits = q.up_bits = q.down_bits = q.o_bits = 0;
                 q.gate_sym_zp = q.up_sym_zp = q.down_sym_zp = q.o_sym_zp = 0;
+                q.ple_gate_bits = q.ple_proj_bits = 0;
+                q.ple_gate_sym_zp = q.ple_proj_sym_zp = 0;
             }
             return q;
         };
         return a.is_gdn == b.is_gdn && quant(a.quant) == quant(b.quant) && a.ffn_size == b.ffn_size &&
+               a.ffn_glu_act == b.ffn_glu_act &&
+               a.has_attn_post_norm == b.has_attn_post_norm && a.has_ffn_post_norm == b.has_ffn_post_norm &&
+               a.has_out_scale == b.has_out_scale &&
+               a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
+               a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&
+               a.kv_bucket == b.kv_bucket && a.max_seq == b.max_seq &&
+               a.fa_tag_kv_k_read == b.fa_tag_kv_k_read && a.fa_tag_kv_v_read == b.fa_tag_kv_v_read &&
+               a.fa_tag_kv_k_write == b.fa_tag_kv_k_write && a.fa_tag_kv_v_write == b.fa_tag_kv_v_write &&
+               a.fa_kv_read_stream_stride == b.fa_kv_read_stream_stride &&
+               a.rope_mask.cos_off == b.rope_mask.cos_off && a.rope_mask.sin_off == b.rope_mask.sin_off &&
+               a.rope_mask.mask_off == b.rope_mask.mask_off && a.rope_mask.kv_rows_off == b.rope_mask.kv_rows_off &&
+               a.has_gated_ple == b.has_gated_ple && a.ple_dim == b.ple_dim &&
+               a.ple_total_dim == b.ple_total_dim && a.ple_glu_act == b.ple_glu_act &&
+               a.ple_gate_tag == b.ple_gate_tag && a.ple_proj_tag == b.ple_proj_tag &&
                a.has_q_bias == b.has_q_bias && a.has_k_bias == b.has_k_bias &&
                a.has_v_bias == b.has_v_bias && a.has_o_bias == b.has_o_bias &&
                a.has_attn_gate_bias == b.has_attn_gate_bias &&
@@ -2267,6 +2303,8 @@ struct CachedLlmPlan {
     }
     NeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
+    std::vector<RopeMaskLayout> domain_rope_layouts;
+    uint64_t total_rope_bytes = 0;
     uint32_t chunk_M = 1;
     uint32_t kv_bucket = 64;
     bool includes_head = false;
@@ -2288,9 +2326,13 @@ struct CachedMtpPlan {
     detail::StaticProgram cmd;
     MtpNeuronLayout neuron_layout;
     RopeMaskLayout rope_layout;
+    std::vector<RopeMaskLayout> domain_rope_layouts;
+    uint64_t rope_total_bytes = 0;
+    uint64_t post_proj_out_off = 0;
     uint32_t chunk_M = 1;
     uint32_t kv_bucket = 64;
     bool includes_lm_head = false;
+    bool includes_post_proj = false;
 };
 
 struct CachedVitPlan {
@@ -3046,6 +3088,15 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                     case GGML_UNARY_OP_STEP:
                         out[i] = (v > 0.0f) ? 1.0f : 0.0f;
                         break;
+                    case GGML_UNARY_OP_TANH:
+                        out[i] = std::tanh(v);
+                        break;
+                    case GGML_UNARY_OP_ABS:
+                        out[i] = std::fabs(v);
+                        break;
+                    case GGML_UNARY_OP_SGN:
+                        out[i] = (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f);
+                        break;
                     default:
                         out[i] = v;
                         break;
@@ -3058,13 +3109,23 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_GLU: {
             auto a = fetch_tensor_as_f32_flat(node->src[0]);
             auto b = fetch_tensor_as_f32_flat(node->src[1]);
+            const auto gop = ggml_get_glu_op(node);
             int32_t swapped = op_param_i32(node, 1);
             const auto& g = swapped ? b : a;
             const auto& u = swapped ? a : b;
             std::vector<float> out(g.size());
+            constexpr float kC = 0.7978845608028654f;
             for (size_t i = 0; i < g.size(); ++i) {
-                float s = g[i] / (1.0f + std::exp(-g[i]));
-                out[i] = s * u[i];
+                const float v = g[i];
+                float act = v;
+                if (gop == GGML_GLU_OP_GEGLU) {
+                    act = 0.5f * v * (1.0f + std::tanh(kC * (v + 0.044715f * v * v * v)));
+                } else if (gop == GGML_GLU_OP_GEGLU_ERF) {
+                    act = 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+                } else {
+                    act = v / (1.0f + std::exp(-v));
+                }
+                out[i] = act * u[i];
             }
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
@@ -3281,6 +3342,78 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             std::vector<float> out(x.size());
             for (size_t i = 0; i < x.size(); ++i) {
                 out[i] = std::max(lo, std::min(hi, x[i]));
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_ROPE: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const int64_t ne0 = node->ne[0];
+            const int64_t ne1 = node->ne[1];
+            const int64_t ne2 = node->ne[2];
+            const int64_t ne3 = node->ne[3];
+            const int32_t n_dims = op_param_i32(node, 1);
+            const int32_t mode = op_param_i32(node, 2);
+            const int32_t n_offs = op_param_i32(node, 15);
+            const uint32_t M = static_cast<uint32_t>(ne2);
+            const bool is_multi_pos = (mode & (GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
+            const size_t pos_n = is_multi_pos ? (4u * M) : M;
+            std::vector<int32_t> pos(pos_n, 0);
+            if (!read_tensor_to_host(node->src[1], pos.data(), pos_n * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            std::vector<float> freq_factors;
+            const float* ff_ptr = nullptr;
+            if (node->src[2] != nullptr) {
+                freq_factors = fetch_tensor_as_f32_flat(node->src[2]);
+                ff_ptr = freq_factors.data();
+            }
+            RopeOpSpec spec{};
+            spec.n_dims = n_dims;
+            spec.mode = mode;
+            spec.n_ctx_orig = op_param_i32(node, 3);
+            spec.freq_base = op_param_f32(node, 4);
+            spec.freq_scale = op_param_f32(node, 5);
+            spec.ext_factor = op_param_f32(node, 6);
+            spec.attn_factor = op_param_f32(node, 7);
+            spec.beta_fast = op_param_f32(node, 8);
+            spec.beta_slow = op_param_f32(node, 9);
+            for (int k = 0; k < 4; ++k) spec.sections[k] = op_param_i32(node, 10 + k);
+            const uint32_t rot_dim = (n_dims > 0) ? static_cast<uint32_t>(n_dims) : static_cast<uint32_t>(ne0);
+            const uint32_t half_r = rot_dim / 2u;
+            std::vector<float> cos_v(static_cast<size_t>(M) * half_r, 1.0f);
+            std::vector<float> sin_v(static_cast<size_t>(M) * half_r, 0.0f);
+            compute_ggml_rope_cos_sin(spec, pos.data(), ff_ptr, M, rot_dim, cos_v.data(), sin_v.data());
+            const bool is_neox = (mode & (GGML_ROPE_TYPE_NEOX | GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
+            std::vector<float> out = x;
+            for (int64_t i3 = 0; i3 < ne3; ++i3) {
+                for (int64_t i2 = 0; i2 < ne2; ++i2) {
+                    const float* cr = cos_v.data() + static_cast<size_t>(i2) * half_r;
+                    const float* sr = sin_v.data() + static_cast<size_t>(i2) * half_r;
+                    for (int64_t i1 = 0; i1 < ne1; ++i1) {
+                        const size_t base = static_cast<size_t>(((i3 * ne2 + i2) * ne1 + i1) * ne0);
+                        if (is_neox) {
+                            for (uint32_t p = 0; p < half_r; ++p) {
+                                const size_t a = base + static_cast<size_t>(n_offs) + p;
+                                const size_t b = base + static_cast<size_t>(n_offs) + half_r + p;
+                                const float x0 = x[a];
+                                const float x1 = x[b];
+                                out[a] = x0 * cr[p] - x1 * sr[p];
+                                out[b] = x0 * sr[p] + x1 * cr[p];
+                            }
+                        } else {
+                            for (uint32_t p = 0; p < half_r; ++p) {
+                                const size_t a = base + static_cast<size_t>(n_offs) + 2u * p;
+                                const size_t b = a + 1u;
+                                const float x0 = x[a];
+                                const float x1 = x[b];
+                                out[a] = x0 * cr[p] - x1 * sr[p];
+                                out[b] = x0 * sr[p] + x1 * cr[p];
+                            }
+                        }
+                    }
+                }
             }
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
@@ -3838,6 +3971,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
             if (entry.has_output_bias) hc.offset_output_b = entry.output_b_off;
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
+            hc.logit_softcap = entry.logit_softcap;
             auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
             ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
             ctx.head_plan.M = cur_o;
@@ -4232,7 +4366,17 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         tcfg.use_fused_swiglu = fused_swiglu;
         tcfg.use_fused_res_norm = ctx.opt_fused_res_norm;
         tcfg.use_k_outer_resident_y = ctx.opt_k_outer;
-        const bool do_interlayer = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm;
+        tcfg.ffn_glu_act = l.ffn_glu_act;
+        tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
+        tcfg.has_ffn_post_norm = (l.ffn_post_norm_w != nullptr);
+        tcfg.has_out_scale = (l.out_scale != nullptr);
+        if (l.attn_post_norm_w) woff.attn_post_norm_w = wbuf0->offset_of(l.attn_post_norm_w);
+        if (l.ffn_post_norm_w) woff.ffn_post_norm_w = wbuf0->offset_of(l.ffn_post_norm_w);
+        if (l.out_scale) woff.out_scale = wbuf0->offset_of(l.out_scale);
+        const bool any_post_ffn_op = std::any_of(g.layers.begin(), g.layers.end(), [](const auto& xl) {
+            return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple;
+        });
+        const bool do_interlayer = ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm && !any_post_ffn_op;
         const bool fuse_head_active = fuse_head && g.has_output_norm && g.has_lm_head;
         const bool is_last_layer = (i + 1u == g.layers.size());
         tcfg.skip_start_barrier = do_interlayer && (i > 0u);
@@ -4280,7 +4424,9 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
                 if (l.attn_gate_b) woff.attn_gate_b = wbuf0->offset_of(l.attn_gate_b);
             }
             bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, kSlotKProj);
-            bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, kSlotVProj);
+            if (!l.k_eq_v) {
+                bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, kSlotVProj);
+            }
             bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp, kSlotOProj);
             if (l.q_norm_w) woff.q_norm_w = wbuf0->offset_of(l.q_norm_w);
             if (l.k_norm_w) woff.k_norm_w = wbuf0->offset_of(l.k_norm_w);
@@ -4291,6 +4437,9 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
 
             tcfg.has_qk_norm = (l.q_norm_w != nullptr);
             tcfg.has_full_qk_norm = l.has_full_qk_norm;
+            tcfg.has_v_norm = l.has_v_norm;
+            tcfg.v_norm_eps = l.v_norm_eps;
+            tcfg.k_eq_v = l.k_eq_v;
             tcfg.attn_output_gate = l.attn_output_gate;
             tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
             tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
@@ -4353,7 +4502,10 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         hc.offset_input = nlayout.hidden;
         hc.tag_norm_tmp = kTagActNeuron;
         hc.offset_norm_tmp = nlayout.norm;
-        if (ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm) {
+        const bool any_post_ffn_op_h = std::any_of(g.layers.begin(), g.layers.end(), [](const auto& xl) {
+            return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple;
+        });
+        if (ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm && !any_post_ffn_op_h) {
             hc.skip_start_barrier = true;
             hc.fuse_input_res_norm = true;
             hc.offset_res_b = nlayout.proj_tmp;
@@ -4365,6 +4517,7 @@ CachedLlmPlan build_llm_plan(Cv84x6BackendContext& ctx,
         if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
         hc.tag_logits = kTagLogitsOut;
         hc.offset_logits = 0;
+        hc.logit_softcap = g.logit_softcap;
         head_cmd = jit_output_head_4core(hc, rt.num_cores(), rt.core_start());
         cmd_ptrs.push_back(&head_cmd);
     }
@@ -8887,6 +9040,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
         pe.lm_head_sym_zp = hmeta.sym_zp_bf16;
         pe.has_output_bias = (g.lm_head_b != nullptr);
         if (g.lm_head_b) pe.output_b_off = wbuf0->offset_of(g.lm_head_b);
+        pe.logit_softcap = g.logit_softcap;
 
         const bool need_immediate_head =
             (g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr) ||
@@ -8918,6 +9072,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
+                hc.logit_softcap = g.logit_softcap;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                 ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
                 ctx.head_plan.M = n_out;
@@ -8952,6 +9107,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 }
 
 #include "ggml_backend_qwen4_exec.inl"
+#include "ggml_backend_multidomain_exec.inl"
 
 enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                            const MatchedLlmGraph& g) {
@@ -8960,6 +9116,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     }
     if (g.has_moe) {
         return execute_matched_moe_llm_graph(ctx, g);
+    }
+    if (is_multidomain_llm(g)) {
+        return execute_matched_multidomain_llm_graph(ctx, g);
     }
     const bool prof = ctx.profile;
     const bool is_dec_fast = (g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u);
@@ -9919,6 +10078,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
         pe.lm_head_sym_zp = hmeta.sym_zp_bf16;
         pe.has_output_bias = (g.lm_head_b != nullptr);
         if (g.lm_head_b) pe.output_b_off = wbuf0->offset_of(g.lm_head_b);
+        pe.logit_softcap = g.logit_softcap;
 
         const bool want_single_tail =
             (g.sampling_tail.valid && g.sampling_tail.sampled_token != nullptr && g.n_outputs >= 1u && g.n_outputs <= 256u);
@@ -9953,6 +10113,7 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                 if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
+                hc.logit_softcap = g.logit_softcap;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                 ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
                 ctx.head_plan.M = cur_o;
@@ -10586,6 +10747,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         } else {
             if (!add_projection(l.qkv_w)) return GGML_STATUS_FAILED;
         }
+        if (l.is_glu_ffn && !add_projection(l.ffn_gate_w)) return GGML_STATUS_FAILED;
         if (!add_projection(l.o_w) || !add_projection(l.fc1_w) || !add_projection(l.fc2_w))
             return GGML_STATUS_FAILED;
     }
@@ -10621,15 +10783,27 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
             cur += align_up_sz(static_cast<size_t>(elems * 2ULL), 4096u);
             return off;
         };
+        bool any_clamp_or_post = false;
+        bool any_glu_ffn = false;
+        for (const auto& l : g.layers) {
+            if (l.is_glu_ffn) any_glu_ffn = true;
+            if (l.attn_post_norm_w || l.ffn_post_norm_w ||
+                l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
+                l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() || l.down_clamp.any()) {
+                any_clamp_or_post = true;
+            }
+        }
         const uint64_t off_patch_in = g.has_patch_embed ? alloc_bf16(static_cast<uint64_t>(S) * patch_k) : 0ULL;
         const uint64_t off_pos_res = (g.has_patch_embed && g.pos_embd) ? alloc_bf16(static_cast<uint64_t>(S) * H) : 0ULL;
         const uint64_t off_hidden = alloc_bf16(static_cast<uint64_t>(S) * H);
         const uint64_t off_norm = alloc_bf16(static_cast<uint64_t>(S) * H);
+        const uint64_t off_clamp_tmp = any_clamp_or_post ? alloc_bf16(static_cast<uint64_t>(S) * H) : 0ULL;
         const uint64_t off_qkv = alloc_bf16(static_cast<uint64_t>(S) * 3u * H);
         const uint64_t off_k_rot = alloc_bf16(static_cast<uint64_t>(n_heads) * s_pad * D);
         const uint64_t off_v_pad = alloc_bf16(static_cast<uint64_t>(n_heads) * s_pad * D);
         const uint64_t off_attn_out = alloc_bf16(static_cast<uint64_t>(S) * H);
         const uint64_t off_ffn_h = alloc_bf16(static_cast<uint64_t>(S) * ffn);
+        const uint64_t off_ffn_up = any_glu_ffn ? alloc_bf16(static_cast<uint64_t>(S) * ffn) : 0ULL;
         const uint64_t off_merge_h = g.has_merger
                                          ? alloc_bf16(static_cast<uint64_t>(out_tokens) * static_cast<uint32_t>(g.mm0_w->ne[1]))
                                          : 0ULL;
@@ -10746,8 +10920,24 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 cmd.emit_all_cores_barrier(next_msg());
             }
 
-            // 1. LayerNorm 1: hidden -> norm
-            {
+            // 1. Pre-Attention Norm (LayerNorm or RMSNorm): hidden -> norm
+            if (l.is_rmsnorm) {
+                RmsNormConfig rn;
+                rn.M = S;
+                rn.hidden = H;
+                rn.eps = l.ln1_eps;
+                rn.tag_input = kTagActNeuron;
+                rn.offset_input = off_hidden;
+                rn.tag_weight = kTagLayerWeights;
+                rn.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln1_w);
+                rn.tag_output = kTagActNeuron;
+                rn.offset_output = off_norm;
+                rn.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
+                rn.patch_slot_id = kVitSlotLn1W;
+                rn.emit_end_barrier = true;
+                rn.barrier_msg_id = next_msg();
+                emit_rmsnorm_4core(cmd, rn);
+            } else {
                 LayerNormConfig ln;
                 ln.M = S;
                 ln.hidden = H;
@@ -10770,20 +10960,39 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 emit_layernorm_4core(cmd, ln);
             }
 
-            // 2. QKV BF16 MatMul + Bias: norm -> qkv (fused [S, 3H] or planar [3, S, H])
+            auto emit_in_clamp = [&](uint64_t src_off, uint64_t dst_off, uint32_t dim, const MatchedVitClamp& cl) -> uint64_t {
+                if (!cl.has_in) return src_off;
+                ClampConfig cc;
+                cc.M = S;
+                cc.N = dim;
+                cc.min_val = cl.in_min;
+                cc.max_val = cl.in_max;
+                cc.tag_input = kTagActNeuron;
+                cc.offset_input = src_off;
+                cc.tag_output = kTagActNeuron;
+                cc.offset_output = dst_off;
+                cc.emit_end_barrier = true;
+                cc.barrier_msg_id = next_msg();
+                emit_clamp_4core(cmd, cc);
+                return dst_off;
+            };
+
+            // 2. QKV BF16 MatMul + optional Clamp/Bias: norm -> qkv (fused [S, 3H] or planar [3, S, H])
             if (l.separate_qkv) {
                 const uint64_t plane_bytes = static_cast<uint64_t>(S) * H * 2ULL;
                 const ggml_tensor* ws[3] = {l.q_w, l.k_w, l.v_w};
                 const ggml_tensor* bs[3] = {l.q_b, l.k_b, l.v_b};
+                const MatchedVitClamp cs[3] = {l.q_clamp, l.k_clamp, l.v_clamp};
                 const uint32_t wslots[3] = {kVitSlotQW, kVitSlotKW, kVitSlotVW};
                 const uint32_t bslots[3] = {kVitSlotQB, kVitSlotKB, kVitSlotVB};
                 for (int p = 0; p < 3; ++p) {
+                    uint64_t in_off = emit_in_clamp(off_norm, off_clamp_tmp, H, cs[p]);
                     Bf16MatMulConfig mm;
                     mm.M = S;
                     mm.K = H;
                     mm.N = H;
                     mm.tag_input = kTagActNeuron;
-                    mm.offset_input = off_norm;
+                    mm.offset_input = in_off;
                     mm.tag_output = kTagActNeuron;
                     mm.offset_output = off_qkv + static_cast<uint64_t>(p) * plane_bytes;
                     mm.tag_weight = vit_w_tag(ws[p]);
@@ -10791,19 +11000,26 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                     mm.has_bias = (bs[p] != nullptr);
                     mm.tag_bias = kTagLayerWeights;
                     mm.offset_bias = (as_template || !bs[p]) ? 0ULL : wbuf->offset_of(bs[p]);
+                    mm.has_out_clamp = cs[p].has_out;
+                    mm.out_clamp_min = cs[p].out_min;
+                    mm.out_clamp_max = cs[p].out_max;
                     mm.patch_slot_id = wslots[p];
                     mm.bias_slot_id = bslots[p];
                     mm.emit_barriers = false;
                     emit_bf16_matmul_4core(cmd, mm);
+                    if (cs[p].has_in && p < 2) {
+                        cmd.emit_all_cores_barrier(next_msg());
+                    }
                 }
                 cmd.emit_all_cores_barrier(next_msg());
             } else {
+                uint64_t in_off = emit_in_clamp(off_norm, off_clamp_tmp, H, l.q_clamp);
                 Bf16MatMulConfig mm;
                 mm.M = S;
                 mm.K = H;
                 mm.N = 3u * H;
                 mm.tag_input = kTagActNeuron;
-                mm.offset_input = off_norm;
+                mm.offset_input = in_off;
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_qkv;
                 mm.tag_weight = vit_w_tag(l.qkv_w);
@@ -10811,6 +11027,9 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.has_bias = (l.qkv_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.qkv_b) ? 0ULL : wbuf->offset_of(l.qkv_b);
+                mm.has_out_clamp = l.q_clamp.has_out;
+                mm.out_clamp_min = l.q_clamp.out_min;
+                mm.out_clamp_max = l.q_clamp.out_max;
                 mm.patch_slot_id = kVitSlotQkvW;
                 mm.bias_slot_id = kVitSlotQkvB;
                 mm.emit_barriers = false;
@@ -10818,7 +11037,7 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 cmd.emit_all_cores_barrier(next_msg());
             }
 
-            // 3. Optional 2D Vision RoPE + Bidirectional FlashAttention: qkv -> attn_out
+            // 3. Optional Q/K/V-Norm + 2D Vision RoPE + Bidirectional FlashAttention: qkv -> attn_out
             {
                 VisionAttentionConfig va;
                 va.S = S;
@@ -10826,8 +11045,15 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 va.n_heads = n_heads;
                 va.head_dim = D;
                 va.apply_rope = l.has_rope;
+                va.rope_split_2d = l.rope_split_2d;
                 va.qkv_planar = l.separate_qkv;
                 va.attn_scale = l.attn_scale;
+                va.has_qk_norm = (l.q_norm_w != nullptr && l.k_norm_w != nullptr);
+                va.has_v_norm = l.has_v_norm;
+                va.rms_eps = l.q_norm_w ? l.q_norm_eps : l.v_norm_eps;
+                va.tag_qk_norm_w = kTagLayerWeights;
+                va.offset_q_norm_w = (as_template || !l.q_norm_w) ? 0ULL : wbuf->offset_of(l.q_norm_w);
+                va.offset_k_norm_w = (as_template || !l.k_norm_w) ? 0ULL : wbuf->offset_of(l.k_norm_w);
                 va.tag_act = kTagActNeuron;
                 va.offset_qkv = off_qkv;
                 va.offset_k_rot = off_k_rot;
@@ -10842,22 +11068,27 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 emit_vision_attention_4core(cmd, va);
             }
 
-            // 4. O-proj BF16 MatMul + Bias + Fused Residual Add: attn_out -> hidden
+            // 4. O-proj BF16 MatMul + optional Clamp/PostNorm + Residual Add -> hidden
             {
+                uint64_t o_in_off = emit_in_clamp(off_attn_out, off_clamp_tmp, H, l.o_clamp);
+                const bool post_attn = (l.attn_post_norm_w != nullptr);
                 Bf16MatMulConfig mm;
                 mm.M = S;
                 mm.K = H;
                 mm.N = H;
                 mm.tag_input = kTagActNeuron;
-                mm.offset_input = off_attn_out;
+                mm.offset_input = o_in_off;
                 mm.tag_output = kTagActNeuron;
-                mm.offset_output = off_hidden;
+                mm.offset_output = post_attn ? off_norm : off_hidden;
                 mm.tag_weight = vit_w_tag(l.o_w);
                 mm.offset_weight = as_template ? 0ULL : vit_w_off(l.o_w);
                 mm.has_bias = (l.o_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.o_b) ? 0ULL : wbuf->offset_of(l.o_b);
-                mm.fuse_residual = true;
+                mm.has_out_clamp = l.o_clamp.has_out;
+                mm.out_clamp_min = l.o_clamp.out_min;
+                mm.out_clamp_max = l.o_clamp.out_max;
+                mm.fuse_residual = !post_attn;
                 mm.tag_residual = kTagActNeuron;
                 mm.offset_residual = off_hidden;
                 mm.patch_slot_id = kVitSlotOW;
@@ -10865,10 +11096,55 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.emit_barriers = false;
                 emit_bf16_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(next_msg());
+                if (post_attn) {
+                    RmsNormConfig pn;
+                    pn.M = S;
+                    pn.hidden = H;
+                    pn.eps = l.attn_post_norm_eps;
+                    pn.tag_input = kTagActNeuron;
+                    pn.offset_input = off_norm;
+                    pn.tag_weight = kTagLayerWeights;
+                    pn.offset_weight = wbuf->offset_of(l.attn_post_norm_w);
+                    pn.tag_output = kTagActNeuron;
+                    pn.offset_output = off_clamp_tmp;
+                    pn.weight_role = PatchRole::None;
+                    pn.emit_end_barrier = true;
+                    pn.barrier_msg_id = next_msg();
+                    emit_rmsnorm_4core(cmd, pn);
+
+                    ResidualAddConfig ra;
+                    ra.M = S;
+                    ra.hidden = H;
+                    ra.tag_a = kTagActNeuron;
+                    ra.offset_a = off_hidden;
+                    ra.tag_b = kTagActNeuron;
+                    ra.offset_b = off_clamp_tmp;
+                    ra.tag_output = kTagActNeuron;
+                    ra.offset_output = off_hidden;
+                    ra.emit_end_barrier = true;
+                    ra.barrier_msg_id = next_msg();
+                    emit_residual_add_4core(cmd, ra);
+                }
             }
 
-            // 5. LayerNorm 2: hidden -> norm
-            {
+            // 5. Pre-FFN Norm (LayerNorm or RMSNorm): hidden -> norm
+            if (l.is_rmsnorm) {
+                RmsNormConfig rn;
+                rn.M = S;
+                rn.hidden = H;
+                rn.eps = l.ln2_eps;
+                rn.tag_input = kTagActNeuron;
+                rn.offset_input = off_hidden;
+                rn.tag_weight = kTagLayerWeights;
+                rn.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln2_w);
+                rn.tag_output = kTagActNeuron;
+                rn.offset_output = off_norm;
+                rn.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
+                rn.patch_slot_id = kVitSlotLn2W;
+                rn.emit_end_barrier = true;
+                rn.barrier_msg_id = next_msg();
+                emit_rmsnorm_4core(cmd, rn);
+            } else {
                 LayerNormConfig ln;
                 ln.M = S;
                 ln.hidden = H;
@@ -10891,14 +11167,71 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 emit_layernorm_4core(cmd, ln);
             }
 
-            // 6. FC1 BF16 MatMul + Bias + GELU: norm -> ffn_h
-            {
+            // 6. FFN Expansion (2-layer MLP or Gated GLU): norm -> ffn_h
+            if (l.is_glu_ffn) {
+                uint64_t g_in = emit_in_clamp(off_norm, off_clamp_tmp, H, l.gate_clamp);
+                Bf16MatMulConfig mg;
+                mg.M = S;
+                mg.K = H;
+                mg.N = l.ffn_size;
+                mg.tag_input = kTagActNeuron;
+                mg.offset_input = g_in;
+                mg.tag_output = kTagActNeuron;
+                mg.offset_output = off_ffn_h;
+                mg.tag_weight = vit_w_tag(l.ffn_gate_w);
+                mg.offset_weight = vit_w_off(l.ffn_gate_w);
+                mg.has_bias = (l.ffn_gate_b != nullptr);
+                mg.tag_bias = kTagLayerWeights;
+                mg.offset_bias = l.ffn_gate_b ? wbuf->offset_of(l.ffn_gate_b) : 0ULL;
+                mg.has_out_clamp = l.gate_clamp.has_out;
+                mg.out_clamp_min = l.gate_clamp.out_min;
+                mg.out_clamp_max = l.gate_clamp.out_max;
+                mg.emit_barriers = false;
+                emit_bf16_matmul_4core(cmd, mg);
+                if (l.up_clamp.has_in) cmd.emit_all_cores_barrier(next_msg());
+
+                uint64_t u_in = emit_in_clamp(off_norm, off_clamp_tmp, H, l.up_clamp);
+                Bf16MatMulConfig mu;
+                mu.M = S;
+                mu.K = H;
+                mu.N = l.ffn_size;
+                mu.tag_input = kTagActNeuron;
+                mu.offset_input = u_in;
+                mu.tag_output = kTagActNeuron;
+                mu.offset_output = off_ffn_up;
+                mu.tag_weight = vit_w_tag(l.fc1_w);
+                mu.offset_weight = vit_w_off(l.fc1_w);
+                mu.has_bias = (l.fc1_b != nullptr);
+                mu.tag_bias = kTagLayerWeights;
+                mu.offset_bias = l.fc1_b ? wbuf->offset_of(l.fc1_b) : 0ULL;
+                mu.has_out_clamp = l.up_clamp.has_out;
+                mu.out_clamp_min = l.up_clamp.out_min;
+                mu.out_clamp_max = l.up_clamp.out_max;
+                mu.emit_barriers = false;
+                emit_bf16_matmul_4core(cmd, mu);
+                cmd.emit_all_cores_barrier(next_msg());
+
+                SwiGluConfig sg;
+                sg.M = S;
+                sg.ffn_size = l.ffn_size;
+                sg.act = l.ffn_glu_act;
+                sg.tag_gate = kTagActNeuron;
+                sg.offset_gate = off_ffn_h;
+                sg.tag_up = kTagActNeuron;
+                sg.offset_up = off_ffn_up;
+                sg.tag_output = kTagActNeuron;
+                sg.offset_output = off_ffn_h;
+                sg.emit_end_barrier = true;
+                sg.barrier_msg_id = next_msg();
+                emit_swiglu_4core(cmd, sg);
+            } else {
+                uint64_t u_in = emit_in_clamp(off_norm, off_clamp_tmp, H, l.up_clamp);
                 Bf16MatMulConfig mm;
                 mm.M = S;
                 mm.K = H;
                 mm.N = l.ffn_size;
                 mm.tag_input = kTagActNeuron;
-                mm.offset_input = off_norm;
+                mm.offset_input = u_in;
                 mm.tag_output = kTagActNeuron;
                 mm.offset_output = off_ffn_h;
                 mm.tag_weight = vit_w_tag(l.fc1_w);
@@ -10907,6 +11240,9 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.fc1_b) ? 0ULL : wbuf->offset_of(l.fc1_b);
                 mm.post_act = l.fc1_gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh;
+                mm.has_out_clamp = l.up_clamp.has_out;
+                mm.out_clamp_min = l.up_clamp.out_min;
+                mm.out_clamp_max = l.up_clamp.out_max;
                 mm.patch_slot_id = kVitSlotFc1W;
                 mm.bias_slot_id = kVitSlotFc1B;
                 mm.emit_barriers = false;
@@ -10914,22 +11250,29 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 cmd.emit_all_cores_barrier(next_msg());
             }
 
-            // 7. FC2 BF16 MatMul + Bias + Fused Residual Add: ffn_h -> hidden
+            // 7. FC2/Down BF16 MatMul + optional Clamp/PostNorm + Residual Add -> hidden
             {
+                uint64_t d_in = l.down_clamp.has_in
+                                    ? emit_in_clamp(off_ffn_h, l.is_glu_ffn ? off_ffn_up : off_ffn_h, l.ffn_size, l.down_clamp)
+                                    : off_ffn_h;
+                const bool post_ffn = (l.ffn_post_norm_w != nullptr);
                 Bf16MatMulConfig mm;
                 mm.M = S;
                 mm.K = l.ffn_size;
                 mm.N = H;
                 mm.tag_input = kTagActNeuron;
-                mm.offset_input = off_ffn_h;
+                mm.offset_input = d_in;
                 mm.tag_output = kTagActNeuron;
-                mm.offset_output = off_hidden;
+                mm.offset_output = post_ffn ? off_norm : off_hidden;
                 mm.tag_weight = vit_w_tag(l.fc2_w);
                 mm.offset_weight = as_template ? 0ULL : vit_w_off(l.fc2_w);
                 mm.has_bias = (l.fc2_b != nullptr);
                 mm.tag_bias = kTagLayerWeights;
                 mm.offset_bias = (as_template || !l.fc2_b) ? 0ULL : wbuf->offset_of(l.fc2_b);
-                mm.fuse_residual = true;
+                mm.has_out_clamp = l.down_clamp.has_out;
+                mm.out_clamp_min = l.down_clamp.out_min;
+                mm.out_clamp_max = l.down_clamp.out_max;
+                mm.fuse_residual = !post_ffn;
                 mm.tag_residual = kTagActNeuron;
                 mm.offset_residual = off_hidden;
                 mm.patch_slot_id = kVitSlotFc2W;
@@ -10937,6 +11280,35 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
                 mm.emit_barriers = false;
                 emit_bf16_matmul_4core(cmd, mm);
                 cmd.emit_all_cores_barrier(next_msg());
+                if (post_ffn) {
+                    RmsNormConfig pn;
+                    pn.M = S;
+                    pn.hidden = H;
+                    pn.eps = l.ffn_post_norm_eps;
+                    pn.tag_input = kTagActNeuron;
+                    pn.offset_input = off_norm;
+                    pn.tag_weight = kTagLayerWeights;
+                    pn.offset_weight = wbuf->offset_of(l.ffn_post_norm_w);
+                    pn.tag_output = kTagActNeuron;
+                    pn.offset_output = off_clamp_tmp;
+                    pn.weight_role = PatchRole::None;
+                    pn.emit_end_barrier = true;
+                    pn.barrier_msg_id = next_msg();
+                    emit_rmsnorm_4core(cmd, pn);
+
+                    ResidualAddConfig ra;
+                    ra.M = S;
+                    ra.hidden = H;
+                    ra.tag_a = kTagActNeuron;
+                    ra.offset_a = off_hidden;
+                    ra.tag_b = kTagActNeuron;
+                    ra.offset_b = off_clamp_tmp;
+                    ra.tag_output = kTagActNeuron;
+                    ra.offset_output = off_hidden;
+                    ra.emit_end_barrier = true;
+                    ra.barrier_msg_id = next_msg();
+                    emit_residual_add_4core(cmd, ra);
+                }
             }
 
             cmd.finalize();
@@ -10946,7 +11318,13 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
         for (size_t i = 0; i < g.layers.size(); ++i) {
             const auto& l = g.layers[i];
             const bool need_start = (!g.has_patch_embed && i == 0u);
-            if (!ctx.opt_vit_template) {
+            const bool custom_block = l.is_rmsnorm || l.is_glu_ffn || l.q_norm_w != nullptr ||
+                                      l.has_v_norm || l.rope_split_2d ||
+                                      l.attn_post_norm_w != nullptr || l.ffn_post_norm_w != nullptr ||
+                                      l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
+                                      l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() ||
+                                      l.down_clamp.any();
+            if (!ctx.opt_vit_template || custom_block) {
                 cmds.push_back(build_vit_block_cmd(l, /*as_template=*/false, need_start));
                 continue;
             }
@@ -11302,20 +11680,49 @@ enum ggml_status execute_matched_vit_graph(Cv84x6BackendContext& ctx,
 
     // Compute optional 2D Vision RoPE cos/sin + tail mask
     const bool any_rope = g.layers[0].has_rope;
+    const bool split_2d_rope = g.layers[0].rope_split_2d;
+    std::vector<int32_t> pos_y_buf;
     if (any_rope) {
-        ctx.host_pos_buf.resize(4u * S);
-        if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), 4u * S * sizeof(int32_t))) {
-            return GGML_STATUS_FAILED;
-        }
-        if (!ctx.vit_rope_table.matches(g.layers[0].rope, D, nullptr)) {
-            build_rope_freq_table(g.layers[0].rope, nullptr, D, ctx.vit_rope_table);
+        if (split_2d_rope) {
+            ctx.host_pos_buf.resize(S);
+            pos_y_buf.resize(S);
+            if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), S * sizeof(int32_t)) ||
+                !read_tensor_to_host(g.layers[0].rope_pos_y, pos_y_buf.data(), S * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            if (!ctx.vit_rope_table.matches(g.layers[0].rope, D / 2u, nullptr)) {
+                build_rope_freq_table(g.layers[0].rope, nullptr, D / 2u, ctx.vit_rope_table);
+            }
+        } else {
+            ctx.host_pos_buf.resize(4u * S);
+            if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), 4u * S * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            if (!ctx.vit_rope_table.matches(g.layers[0].rope, D, nullptr)) {
+                build_rope_freq_table(g.layers[0].rope, nullptr, D, ctx.vit_rope_table);
+            }
         }
     }
     auto fill_vit_dyn = [&](uint8_t* base_buf) {
         if (any_rope) {
             auto* cos_p = reinterpret_cast<float*>(base_buf + vplan->dyn_cos_off);
             auto* sin_p = reinterpret_cast<float*>(base_buf + vplan->dyn_sin_off);
-            compute_ggml_rope_cos_sin_fast(ctx.vit_rope_table, ctx.host_pos_buf.data(), S, cos_p, sin_p);
+            if (split_2d_rope) {
+                const uint32_t q = D / 4u;
+                const uint32_t half_d = D / 2u;
+                std::vector<float> cx(static_cast<size_t>(S) * q), sx(static_cast<size_t>(S) * q);
+                std::vector<float> cy(static_cast<size_t>(S) * q), sy(static_cast<size_t>(S) * q);
+                compute_ggml_rope_cos_sin_fast(ctx.vit_rope_table, ctx.host_pos_buf.data(), S, cx.data(), sx.data());
+                compute_ggml_rope_cos_sin_fast(ctx.vit_rope_table, pos_y_buf.data(), S, cy.data(), sy.data());
+                for (uint32_t s = 0; s < S; ++s) {
+                    std::memcpy(cos_p + static_cast<size_t>(s) * half_d, cx.data() + static_cast<size_t>(s) * q, q * sizeof(float));
+                    std::memcpy(cos_p + static_cast<size_t>(s) * half_d + q, cy.data() + static_cast<size_t>(s) * q, q * sizeof(float));
+                    std::memcpy(sin_p + static_cast<size_t>(s) * half_d, sx.data() + static_cast<size_t>(s) * q, q * sizeof(float));
+                    std::memcpy(sin_p + static_cast<size_t>(s) * half_d + q, sy.data() + static_cast<size_t>(s) * q, q * sizeof(float));
+                }
+            } else {
+                compute_ggml_rope_cos_sin_fast(ctx.vit_rope_table, ctx.host_pos_buf.data(), S, cos_p, sin_p);
+            }
         }
         auto* tmask_p = reinterpret_cast<float*>(base_buf + vplan->dyn_tmask_off);
         const uint32_t valid_tail = S % vplan->b_kv;
@@ -11830,8 +12237,9 @@ bool try_execute_bf16_matmul_npu(Cv84x6BackendContext& ctx, const ggml_tensor* n
     const ggml_tensor* w = node->src[0];
     const ggml_tensor* x = node->src[1];
     if (!ggml_is_matrix(w) || !ggml_is_contiguous(w) || ggml_is_empty(w)) return false;
-    if (x->ne[2] != 1 || x->ne[3] != 1 || node->type != GGML_TYPE_F32) return false;
+    if (x->type != GGML_TYPE_F32 || x->ne[2] != 1 || x->ne[3] != 1 || node->type != GGML_TYPE_F32) return false;
     if (w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F16) return false;
+    if (!w->buffer || w->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
     const uint32_t K = static_cast<uint32_t>(w->ne[0]);
     const uint32_t N = static_cast<uint32_t>(w->ne[1]);
     const uint32_t M = static_cast<uint32_t>(x->ne[1]);
@@ -11935,6 +12343,10 @@ bool try_execute_bf16_matmul_npu(Cv84x6BackendContext& ctx, const ggml_tensor* n
 
 enum ggml_status execute_matched_mtp_graph(Cv84x6BackendContext& ctx,
                                            const MatchedMtpGraph& m) {
+    if (m.layers.empty()) return GGML_STATUS_FAILED;
+    if (!m.has_enorm_hnorm || m.post_proj_w != nullptr || m.layers.size() > 1u || m.layers[0].kv_shared) {
+        return execute_matched_assistant_mtp_graph(ctx, m);
+    }
     if (m.layers.size() != 1u || m.layers[0].is_gdn) {
         return GGML_STATUS_FAILED;
     }
@@ -12991,7 +13403,8 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(Cv84x6BackendContext& ctx,
         else if (!got_cpy && t->op == GGML_OP_CPY) { add_probe(i); got_cpy = true; }
         else if (!got_rs_gr && t->op == GGML_OP_GET_ROWS &&
                  t->src[0] != e.matched.tok_embd_weight &&
-                 t->src[0] != e.matched.ple_table_w) {
+                 t->src[0] != e.matched.ple_table_w &&
+                 t->src[0] != e.matched.gated_ple_tok_embd_w) {
             add_probe(i);
             got_rs_gr = true;
         }
@@ -13355,6 +13768,10 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                         if (tst != GGML_STATUS_SUCCESS) return tst;
                     }
                     return GGML_STATUS_SUCCESS;
+                }
+                if (ctx->debug && st != GGML_STATUS_SUCCESS) {
+                    std::fprintf(stderr, "[cv84x6-ggml] execute_matched_llm_graph returned %d (M=%u n_out=%u prune_M=%u)\n",
+                                 static_cast<int>(st), llm.M, llm.n_outputs, llm.post_prune_M);
                 }
             } catch (const std::exception& e) {
                 // Routing or JIT can fail while a shared expert is in flight.
@@ -13824,7 +14241,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_I32) return false;
             int32_t mode = op_param_i32(op, 2);
             int32_t n_offs = op_param_i32(op, 15);
-            if (n_offs != 0) return false;
+            if (n_offs < 0 || (n_offs % 2) != 0) return false;
             return mode == GGML_ROPE_TYPE_NORMAL || mode == GGML_ROPE_TYPE_NEOX ||
                    mode == GGML_ROPE_TYPE_MROPE || mode == GGML_ROPE_TYPE_IMROPE ||
                    mode == GGML_ROPE_TYPE_VISION;
@@ -13906,10 +14323,12 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return id != nullptr && std::strcmp(id, "ggml_internal_top_k_rows") == 0;
         }
 
-        case GGML_OP_GLU:
-            return ggml_get_glu_op(op) == GGML_GLU_OP_SWIGLU &&
+        case GGML_OP_GLU: {
+            const auto gop = ggml_get_glu_op(op);
+            return (gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU || gop == GGML_GLU_OP_GEGLU_ERF) &&
                    op->src[0] && op->src[1] &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+        }
 
         case GGML_OP_UNARY: {
             if (!op->src[0] || op->src[0]->type != GGML_TYPE_F32) return false;
@@ -13917,6 +14336,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID ||
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
                    uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_STEP ||
+                   uop == GGML_UNARY_OP_TANH ||
                    uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN;
         }
 
