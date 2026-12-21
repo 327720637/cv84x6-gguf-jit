@@ -13,7 +13,9 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 uint32_t gdn_num_k_heads, uint32_t gdn_num_v_heads,
                                 uint32_t gdn_head_dim,
                                 bool allocate_gate_up,
-                                bool separate_attn_gate) {
+                                bool separate_attn_gate,
+                                uint32_t ple_dim,
+                                uint32_t ple_n_layers) {
     NeuronLayout l;
     uint64_t cur = 0;
     auto alloc_bf16 = [&](uint64_t elems) {
@@ -66,6 +68,13 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
         auto wy_layout = plan_gdn_wy_const_layout(kGdnWyChunkSize);
         l.gdn_wy_const = cur;
         cur += align_up_sz(static_cast<size_t>(wy_layout.total_bytes), 4096u);
+    }
+
+    if (ple_dim > 0 && ple_n_layers > 0) {
+        const uint64_t ple_total = static_cast<uint64_t>(ple_n_layers) * ple_dim;
+        l.ple_tok_embd = alloc_bf16(static_cast<uint64_t>(max_M) * ple_total);
+        l.ple_inp = alloc_bf16(static_cast<uint64_t>(max_M) * ple_total);
+        l.ple_gate = alloc_bf16(static_cast<uint64_t>(max_M) * ple_dim);
     }
 
     l.total_bytes = cur;
@@ -348,10 +357,12 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
                     cfg.neuron.attn_out, cfg.neuron.proj_tmp,
                     cfg.weights.ssm_out_w, cfg.weights.ssm_out_q, kSlotGdnOutProj, /*end_barrier=*/true);
     } else {
-        // 2. Q (or interleaved [Q, Gate]), optional separate Gate, K, V projections
+        // 2. Q (or interleaved [Q, Gate]), optional separate Gate, and optional K, V projections
+        const bool need_k = !cfg.fa_skip_kv_write;
+        const bool need_v = !cfg.fa_skip_kv_write && !cfg.k_eq_v;
         bool qkv_bias_fused = false;
         if (cfg.use_multi_proj && cfg.quant.q_bits != 16u &&
-            cfg.quant.k_bits != 16u && cfg.quant.v_bits != 16u &&
+            (!need_k || cfg.quant.k_bits != 16u) && (!need_v || cfg.quant.v_bits != 16u) &&
             (!sep_gate || cfg.quant.attn_gate_bits != 16u)) {
             Dq2MultiMatMulConfig multi;
             multi.M = cfg.M;
@@ -360,20 +371,25 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             multi.offset_input = cfg.neuron.norm;
             multi.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
             multi.emit_barriers = false;
-            multi.projs = {
+            multi.projs.push_back(
                 {q_proj_dim, cfg.quant.group_size, cfg.quant.q_bits, false,
                  kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
                  cfg.neuron.q, cfg.weights.q_q, cfg.weights.q_w, kSlotQProj,
-                 cfg.has_q_bias, kTagLayerWeights, cfg.weights.q_b, kSlotQBias, 0, cfg.quant.q_sym_zp},
-                {kv_dim, cfg.quant.group_size, cfg.quant.k_bits, false,
-                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
-                 cfg.neuron.k, cfg.weights.k_q, cfg.weights.k_w, kSlotKProj,
-                 cfg.has_k_bias, kTagLayerWeights, cfg.weights.k_b, kSlotKBias, 0, cfg.quant.k_sym_zp},
-                {kv_dim, cfg.quant.group_size, cfg.quant.v_bits, false,
-                 kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
-                 cfg.neuron.v, cfg.weights.v_q, cfg.weights.v_w, kSlotVProj,
-                 cfg.has_v_bias, kTagLayerWeights, cfg.weights.v_b, kSlotVBias, 0, cfg.quant.v_sym_zp},
-            };
+                 cfg.has_q_bias, kTagLayerWeights, cfg.weights.q_b, kSlotQBias, 0, cfg.quant.q_sym_zp});
+            if (need_k) {
+                multi.projs.push_back(
+                    {kv_dim, cfg.quant.group_size, cfg.quant.k_bits, false,
+                     kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                     cfg.neuron.k, cfg.weights.k_q, cfg.weights.k_w, kSlotKProj,
+                     cfg.has_k_bias, kTagLayerWeights, cfg.weights.k_b, kSlotKBias, 0, cfg.quant.k_sym_zp});
+            }
+            if (need_v) {
+                multi.projs.push_back(
+                    {kv_dim, cfg.quant.group_size, cfg.quant.v_bits, false,
+                     kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                     cfg.neuron.v, cfg.weights.v_q, cfg.weights.v_w, kSlotVProj,
+                     cfg.has_v_bias, kTagLayerWeights, cfg.weights.v_b, kSlotVBias, 0, cfg.quant.v_sym_zp});
+            }
             if (sep_gate) {
                 multi.projs.push_back(
                     {q_dim, cfg.quant.group_size, cfg.quant.attn_gate_bits, false,
@@ -388,24 +404,29 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         } else {
             emit_linear(cfg.hidden_size, q_proj_dim, cfg.quant.q_bits, cfg.quant.q_sym_zp,
                         cfg.neuron.norm, cfg.neuron.q,
-                        cfg.weights.q_w, cfg.weights.q_q, kSlotQProj, /*end_barrier=*/false);
+                        cfg.weights.q_w, cfg.weights.q_q, kSlotQProj,
+                        /*end_barrier=*/(!sep_gate && !need_k && !need_v));
             if (sep_gate) {
                 emit_linear(cfg.hidden_size, q_dim, cfg.quant.attn_gate_bits, cfg.quant.attn_gate_sym_zp,
                             cfg.neuron.norm, cfg.neuron.attn_gate,
                             cfg.weights.attn_gate_w, cfg.weights.attn_gate_q, kSlotAttnGateProj,
-                            /*end_barrier=*/false);
+                            /*end_barrier=*/(!need_k && !need_v));
             }
-            emit_linear(cfg.hidden_size, kv_dim, cfg.quant.k_bits, cfg.quant.k_sym_zp,
-                        cfg.neuron.norm, cfg.neuron.k,
-                        cfg.weights.k_w, cfg.weights.k_q, kSlotKProj, /*end_barrier=*/false);
-            emit_linear(cfg.hidden_size, kv_dim, cfg.quant.v_bits, cfg.quant.v_sym_zp,
-                        cfg.neuron.norm, cfg.neuron.v,
-                        cfg.weights.v_w, cfg.weights.v_q, kSlotVProj, /*end_barrier=*/true);
+            if (need_k) {
+                emit_linear(cfg.hidden_size, kv_dim, cfg.quant.k_bits, cfg.quant.k_sym_zp,
+                            cfg.neuron.norm, cfg.neuron.k,
+                            cfg.weights.k_w, cfg.weights.k_q, kSlotKProj, /*end_barrier=*/!need_v);
+            }
+            if (need_v) {
+                emit_linear(cfg.hidden_size, kv_dim, cfg.quant.v_bits, cfg.quant.v_sym_zp,
+                            cfg.neuron.norm, cfg.neuron.v,
+                            cfg.weights.v_w, cfg.weights.v_q, kSlotVProj, /*end_barrier=*/true);
+            }
         }
 
         // 2b. Optional Q/Gate/K/V F32 biases (fallback when multi_proj is disabled)
         if (!qkv_bias_fused && (cfg.has_q_bias || (sep_gate && cfg.has_attn_gate_bias) ||
-                                cfg.has_k_bias || cfg.has_v_bias)) {
+                                (need_k && cfg.has_k_bias) || (need_v && cfg.has_v_bias))) {
             if (cfg.has_q_bias) {
                 BiasAddConfig bq;
                 bq.M = cfg.M;
@@ -436,7 +457,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
                 bg.emit_end_barrier = false;
                 emit_bias_add_4core(cmd, bg);
             }
-            if (cfg.has_k_bias) {
+            if (need_k && cfg.has_k_bias) {
                 BiasAddConfig bk;
                 bk.M = cfg.M;
                 bk.N = kv_dim;
@@ -451,7 +472,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
                 bk.emit_end_barrier = false;
                 emit_bias_add_4core(cmd, bk);
             }
-            if (cfg.has_v_bias) {
+            if (need_v && cfg.has_v_bias) {
                 BiasAddConfig bv;
                 bv.M = cfg.M;
                 bv.N = kv_dim;
@@ -469,7 +490,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             cmd.emit_all_cores_barrier(next_msg());
         }
 
-        // 2c. Optional full-width QK-Norm (applied across full q_dim/kv_dim before head split, e.g. OLMoE)
+        // 2c. Optional full-width QK-Norm (applied across full q_dim/kv_dim before head split)
         if (cfg.has_full_qk_norm) {
             RmsNormConfig rnq;
             rnq.M = cfg.M;
@@ -483,24 +504,27 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             rnq.offset_output = cfg.neuron.q;
             rnq.weight_role = PatchRole::Weight;
             rnq.patch_slot_id = kSlotQNormW;
-            rnq.emit_end_barrier = false;
+            rnq.emit_end_barrier = !need_k;
+            rnq.barrier_msg_id = need_k ? 0x18 : next_msg();
             emit_rmsnorm_4core(cmd, rnq);
 
-            RmsNormConfig rnk;
-            rnk.M = cfg.M;
-            rnk.hidden = kv_dim;
-            rnk.eps = cfg.rms_eps;
-            rnk.tag_input = kTagActNeuron;
-            rnk.offset_input = cfg.neuron.k;
-            rnk.tag_weight = kTagLayerWeights;
-            rnk.offset_weight = cfg.weights.k_norm_w;
-            rnk.tag_output = kTagActNeuron;
-            rnk.offset_output = cfg.neuron.k;
-            rnk.weight_role = PatchRole::Weight;
-            rnk.patch_slot_id = kSlotKNormW;
-            rnk.emit_end_barrier = true;
-            rnk.barrier_msg_id = next_msg();
-            emit_rmsnorm_4core(cmd, rnk);
+            if (need_k) {
+                RmsNormConfig rnk;
+                rnk.M = cfg.M;
+                rnk.hidden = kv_dim;
+                rnk.eps = cfg.rms_eps;
+                rnk.tag_input = kTagActNeuron;
+                rnk.offset_input = cfg.neuron.k;
+                rnk.tag_weight = kTagLayerWeights;
+                rnk.offset_weight = cfg.weights.k_norm_w;
+                rnk.tag_output = kTagActNeuron;
+                rnk.offset_output = cfg.neuron.k;
+                rnk.weight_role = PatchRole::Weight;
+                rnk.patch_slot_id = kSlotKNormW;
+                rnk.emit_end_barrier = true;
+                rnk.barrier_msg_id = next_msg();
+                emit_rmsnorm_4core(cmd, rnk);
+            }
         }
     }
 }
@@ -518,6 +542,9 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.rope_interleaved = cfg.rope_interleaved;
     attn.attn_scale = cfg.attn_scale;
     attn.has_qk_norm = cfg.has_qk_norm && !cfg.has_full_qk_norm;
+    attn.has_v_norm = cfg.has_v_norm;
+    attn.v_norm_eps = cfg.v_norm_eps;
+    attn.skip_kv_write = cfg.fa_skip_kv_write;
     attn.attn_output_gate = cfg.attn_output_gate;
     attn.attn_output_gate_separate = cfg.attn_output_gate_separate;
     attn.rms_eps = cfg.rms_eps;
@@ -526,6 +553,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.causal_suffix = cfg.fa_causal_suffix;
     attn.diagonal_mask = cfg.rope_mask.diagonal_mask;
     attn.per_stream_kv_read = cfg.fa_per_stream_kv_read;
+    attn.kv_read_stream_stride = cfg.fa_kv_read_stream_stride;
     for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
         attn.kv_read_tags[s] = cfg.fa_kv_read_tags[s];
         attn.kv_write_tags[s] = cfg.fa_kv_write_tags[s];
@@ -539,7 +567,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.offset_q = cfg.neuron.q;
     attn.offset_attn_gate = cfg.neuron.attn_gate;
     attn.offset_k = cfg.neuron.k;
-    attn.offset_v = cfg.neuron.v;
+    attn.offset_v = cfg.k_eq_v ? cfg.neuron.k : cfg.neuron.v;
     attn.offset_out = cfg.neuron.attn_out;
 
     attn.tag_qk_norm_w = kTagLayerWeights;
@@ -548,10 +576,10 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.slot_q_norm_w = kSlotQNormW;
     attn.slot_k_norm_w = kSlotKNormW;
 
-    attn.tag_kv_k_read = kTagKvKRead;
-    attn.tag_kv_v_read = kTagKvVRead;
-    attn.tag_kv_k_write = kTagKvKWrite;
-    attn.tag_kv_v_write = kTagKvVWrite;
+    attn.tag_kv_k_read = cfg.fa_tag_kv_k_read;
+    attn.tag_kv_v_read = cfg.fa_tag_kv_v_read;
+    attn.tag_kv_k_write = cfg.fa_tag_kv_k_write;
+    attn.tag_kv_v_write = cfg.fa_tag_kv_v_write;
     attn.offset_kv_k_read = cfg.kv_k_layer_offset;
     attn.offset_kv_v_read = cfg.kv_v_layer_offset;
     attn.offset_kv_k_write = cfg.kv_k_layer_offset;
@@ -599,6 +627,25 @@ static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             bo.barrier_msg_id = next_msg();
             emit_bias_add_4core(cmd, bo);
         }
+    }
+
+    // 4b. Optional post-attention RMSNorm (4-Norm sandwich): proj_tmp -> proj_tmp
+    if (cfg.has_attn_post_norm) {
+        RmsNormConfig rn;
+        rn.M = cfg.M;
+        rn.hidden = cfg.hidden_size;
+        rn.eps = cfg.rms_eps;
+        rn.tag_input = kTagActNeuron;
+        rn.offset_input = cfg.neuron.proj_tmp;
+        rn.tag_weight = kTagLayerWeights;
+        rn.offset_weight = cfg.weights.attn_post_norm_w;
+        rn.tag_output = kTagActNeuron;
+        rn.offset_output = cfg.neuron.proj_tmp;
+        rn.weight_role = PatchRole::Weight;
+        rn.patch_slot_id = kSlotAttnPostNormW;
+        rn.emit_end_barrier = true;
+        rn.barrier_msg_id = next_msg();
+        emit_rmsnorm_4core(cmd, rn);
     }
 
     // 5 + 6. Residual Add 1 + Post-Attention RMSNorm (fused when enabled!)
@@ -692,6 +739,7 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         fsg.group_size = cfg.quant.group_size;
         fsg.gate_bits = cfg.quant.gate_bits;
         fsg.up_bits = cfg.quant.up_bits;
+        fsg.act = cfg.ffn_glu_act;
         fsg.weight_signed = false;
         fsg.gate_sym_zp_bf16 = cfg.quant.gate_sym_zp;
         fsg.up_sym_zp_bf16 = cfg.quant.up_sym_zp;
@@ -721,6 +769,7 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         SwiGluConfig sg;
         sg.M = cfg.M;
         sg.ffn_size = cfg.ffn_size;
+        sg.act = cfg.ffn_glu_act;
         sg.tag_gate = kTagActNeuron;
         sg.tag_up = kTagActNeuron;
         sg.tag_output = kTagActNeuron;
@@ -737,8 +786,28 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
                 cfg.neuron.swiglu, cfg.neuron.proj_tmp,
                 cfg.weights.down_w, cfg.weights.down_q, kSlotDownProj, /*end_barrier=*/true);
 
-    // 10. Residual Add 2: hidden = hidden + proj_tmp (skipped when fused into next layer's / head's RMSNorm!)
-    if (!cfg.skip_end_residual) {
+    // 9b. Optional post-FFN RMSNorm (4-Norm sandwich): proj_tmp -> proj_tmp
+    if (cfg.has_ffn_post_norm) {
+        RmsNormConfig rn;
+        rn.M = cfg.M;
+        rn.hidden = cfg.hidden_size;
+        rn.eps = cfg.rms_eps;
+        rn.tag_input = kTagActNeuron;
+        rn.offset_input = cfg.neuron.proj_tmp;
+        rn.tag_weight = kTagLayerWeights;
+        rn.offset_weight = cfg.weights.ffn_post_norm_w;
+        rn.tag_output = kTagActNeuron;
+        rn.offset_output = cfg.neuron.proj_tmp;
+        rn.weight_role = PatchRole::Weight;
+        rn.patch_slot_id = kSlotFfnPostNormW;
+        rn.emit_end_barrier = true;
+        rn.barrier_msg_id = next_msg();
+        emit_rmsnorm_4core(cmd, rn);
+    }
+
+    // 10. Residual Add 2: hidden = (hidden + proj_tmp) [* out_scale]
+    // Can only be skipped when fused into next layer/head RMSNorm AND no gated PLE or out_scale follows!
+    if (cfg.has_gated_ple || cfg.has_out_scale || !cfg.skip_end_residual) {
         ResidualAddConfig add;
         add.M = cfg.M;
         add.hidden = cfg.hidden_size;
@@ -748,9 +817,84 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         add.offset_a = cfg.neuron.hidden;
         add.offset_b = cfg.neuron.proj_tmp;
         add.offset_output = cfg.neuron.hidden;
+        if (!cfg.has_gated_ple && cfg.has_out_scale) {
+            add.has_out_scale = true;
+            add.tag_out_scale = kTagLayerWeights;
+            add.offset_out_scale = cfg.weights.out_scale;
+            add.out_scale_role = PatchRole::Weight;
+            add.out_scale_slot_id = kSlotLayerOutScale;
+        }
         add.emit_end_barrier = true;
         add.barrier_msg_id = next_msg();
         emit_residual_add_4core(cmd, add);
+    }
+
+    // 11. Optional Gated Per-Layer Residual Input Projection (+ fused layer-end out_scale)
+    if (cfg.has_gated_ple) {
+        emit_linear(cfg.hidden_size, cfg.ple_dim, cfg.quant.ple_gate_bits, cfg.quant.ple_gate_sym_zp,
+                    cfg.neuron.hidden, cfg.neuron.ple_gate,
+                    cfg.weights.ple_gate_w, cfg.weights.ple_gate_q,
+                    kSlotGatedPleGateProj, /*end_barrier=*/true, cfg.ple_gate_tag);
+        {
+            SwiGluConfig pglu;
+            pglu.M = cfg.M;
+            pglu.ffn_size = cfg.ple_dim;
+            pglu.act = cfg.ple_glu_act;
+            pglu.tag_gate = kTagActNeuron;
+            pglu.tag_up = kTagActNeuron;
+            pglu.tag_output = kTagActNeuron;
+            pglu.offset_gate = cfg.neuron.ple_gate;
+            pglu.offset_up = cfg.neuron.ple_inp + cfg.weights.ple_inp_off;
+            pglu.offset_output = cfg.neuron.ple_gate;
+            pglu.up_row_stride = cfg.ple_total_dim;
+            pglu.up_role = PatchRole::Input;
+            pglu.up_slot_id = kSlotGatedPleInp;
+            pglu.emit_end_barrier = true;
+            pglu.barrier_msg_id = next_msg();
+            emit_swiglu_4core(cmd, pglu);
+        }
+        emit_linear(cfg.ple_dim, cfg.hidden_size, cfg.quant.ple_proj_bits, cfg.quant.ple_proj_sym_zp,
+                    cfg.neuron.ple_gate, cfg.neuron.proj_tmp,
+                    cfg.weights.ple_proj_w, cfg.weights.ple_proj_q,
+                    kSlotGatedPleProj, /*end_barrier=*/true, cfg.ple_proj_tag);
+        {
+            RmsNormConfig rn;
+            rn.M = cfg.M;
+            rn.hidden = cfg.hidden_size;
+            rn.eps = cfg.rms_eps;
+            rn.tag_input = kTagActNeuron;
+            rn.offset_input = cfg.neuron.proj_tmp;
+            rn.tag_weight = kTagLayerWeights;
+            rn.offset_weight = cfg.weights.ple_post_norm_w;
+            rn.tag_output = kTagActNeuron;
+            rn.offset_output = cfg.neuron.proj_tmp;
+            rn.weight_role = PatchRole::Weight;
+            rn.patch_slot_id = kSlotGatedPlePostNormW;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = next_msg();
+            emit_rmsnorm_4core(cmd, rn);
+        }
+        {
+            ResidualAddConfig add;
+            add.M = cfg.M;
+            add.hidden = cfg.hidden_size;
+            add.tag_a = kTagActNeuron;
+            add.tag_b = kTagActNeuron;
+            add.tag_output = kTagActNeuron;
+            add.offset_a = cfg.neuron.hidden;
+            add.offset_b = cfg.neuron.proj_tmp;
+            add.offset_output = cfg.neuron.hidden;
+            if (cfg.has_out_scale) {
+                add.has_out_scale = true;
+                add.tag_out_scale = kTagLayerWeights;
+                add.offset_out_scale = cfg.weights.out_scale;
+                add.out_scale_role = PatchRole::Weight;
+                add.out_scale_slot_id = kSlotLayerOutScale;
+            }
+            add.emit_end_barrier = true;
+            add.barrier_msg_id = next_msg();
+            emit_residual_add_4core(cmd, add);
+        }
     }
 }
 
@@ -838,6 +982,15 @@ detail::LayerBindings detail::LayerBindings::attention(
     out.set(PatchRole::ScaleZp, kTagLayerWeights, w.up_q, kSlotUpProj);
     out.set(PatchRole::Weight, kTagLayerWeights, w.down_w, kSlotDownProj);
     out.set(PatchRole::ScaleZp, kTagLayerWeights, w.down_q, kSlotDownProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.attn_post_norm_w, kSlotAttnPostNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ffn_post_norm_w, kSlotFfnPostNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.out_scale, kSlotLayerOutScale);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ple_gate_w, kSlotGatedPleGateProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.ple_gate_q, kSlotGatedPleGateProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ple_proj_w, kSlotGatedPleProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.ple_proj_q, kSlotGatedPleProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ple_post_norm_w, kSlotGatedPlePostNormW);
+    out.set(PatchRole::Input, kTagActNeuron, w.ple_inp_off, kSlotGatedPleInp);
     return out;
 }
 
@@ -875,6 +1028,15 @@ detail::LayerBindings detail::LayerBindings::recurrent(
     out.set(PatchRole::ScaleZp, kTagLayerWeights, w.up_q, kSlotUpProj);
     out.set(PatchRole::Weight, kTagLayerWeights, w.down_w, kSlotDownProj);
     out.set(PatchRole::ScaleZp, kTagLayerWeights, w.down_q, kSlotDownProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.attn_post_norm_w, kSlotAttnPostNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ffn_post_norm_w, kSlotFfnPostNormW);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.out_scale, kSlotLayerOutScale);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ple_gate_w, kSlotGatedPleGateProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.ple_gate_q, kSlotGatedPleGateProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ple_proj_w, kSlotGatedPleProj);
+    out.set(PatchRole::ScaleZp, kTagLayerWeights, w.ple_proj_q, kSlotGatedPleProj);
+    out.set(PatchRole::Weight, kTagLayerWeights, w.ple_post_norm_w, kSlotGatedPlePostNormW);
+    out.set(PatchRole::Input, kTagActNeuron, w.ple_inp_off, kSlotGatedPleInp);
     return out;
 }
 
@@ -936,7 +1098,20 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
     }
 
     // 2. 1/2/4-core lm_head: [M, hidden] @ [vocab_size, hidden]^T -> logits [M, vocab_size] BF16
-    {
+    if (cfg.lm_head_bits == 16u) {
+        Bf16MatMulConfig mm;
+        mm.M = cfg.M;
+        mm.K = cfg.hidden_size;
+        mm.N = cfg.vocab_size;
+        mm.tag_input = cfg.tag_norm_tmp;
+        mm.offset_input = cfg.offset_norm_tmp;
+        mm.tag_output = cfg.tag_logits;
+        mm.offset_output = cfg.offset_logits;
+        mm.tag_weight = cfg.tag_head_weights;
+        mm.offset_weight = cfg.offset_lm_head_w;
+        mm.emit_barriers = false;
+        emit_bf16_matmul_4core(cmd, mm);
+    } else {
         Dq2MatMulConfig mm;
         mm.M = cfg.M;
         mm.K = cfg.hidden_size;
@@ -974,6 +1149,99 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         emit_bias_add_4core(cmd, bo);
     } else {
         cmd.emit_all_cores_barrier(next_msg());
+    }
+
+    if (cfg.logit_softcap > 0.0f) {
+        LogitSoftcapConfig sc;
+        sc.M = cfg.M;
+        sc.N = cfg.vocab_size;
+        sc.cap = cfg.logit_softcap;
+        sc.tag_input = cfg.tag_logits;
+        sc.tag_output = cfg.tag_logits;
+        sc.offset_input = cfg.offset_logits;
+        sc.offset_output = cfg.offset_logits;
+        sc.emit_end_barrier = true;
+        sc.barrier_msg_id = next_msg();
+        emit_logit_softcap_4core(cmd, sc);
+    }
+}
+
+void emit_gated_ple_prologue_4core(MultiCoreCmdBuffer& cmd, const GatedPlePrologueConfig& cfg, uint16_t& msg) {
+    auto next_msg = [&]() -> uint16_t {
+        uint16_t m = msg;
+        msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+        return m;
+    };
+    if (!cfg.skip_start_barrier) {
+        cmd.emit_all_cores_barrier(next_msg());
+    }
+    const uint32_t total_ple_dim = cfg.n_layers * cfg.ple_dim;
+    if (cfg.proj_bits == 16u) {
+        Bf16MatMulConfig mm;
+        mm.M = cfg.M;
+        mm.K = cfg.hidden_size;
+        mm.N = total_ple_dim;
+        mm.tag_input = cfg.tag_act;
+        mm.offset_input = cfg.offset_hidden;
+        mm.tag_output = cfg.tag_act;
+        mm.offset_output = cfg.offset_ple_inp;
+        mm.tag_weight = cfg.tag_proj_w;
+        mm.offset_weight = cfg.offset_proj_w;
+        mm.emit_barriers = false;
+        emit_bf16_matmul_4core(cmd, mm);
+    } else {
+        Dq2MatMulConfig mm;
+        mm.M = cfg.M;
+        mm.K = cfg.hidden_size;
+        mm.N = total_ple_dim;
+        mm.group_size = cfg.group_size;
+        mm.weight_bits = cfg.proj_bits;
+        mm.weight_signed = false;
+        mm.sym_zp_bf16 = cfg.proj_sym_zp;
+        mm.tag_input = cfg.tag_act;
+        mm.offset_input = cfg.offset_hidden;
+        mm.tag_output = cfg.tag_act;
+        mm.offset_output = cfg.offset_ple_inp;
+        mm.tag_weight = cfg.tag_proj_w;
+        mm.offset_weight = cfg.offset_proj_w;
+        mm.tag_scale_zp = cfg.tag_proj_q;
+        mm.offset_scale_zp = cfg.offset_proj_q;
+        mm.emit_barriers = false;
+        emit_dq2_matmul_4core(cmd, mm);
+    }
+    cmd.emit_all_cores_barrier(next_msg());
+
+    {
+        RmsNormConfig rn;
+        rn.M = cfg.M * cfg.n_layers;
+        rn.hidden = cfg.ple_dim;
+        rn.eps = cfg.proj_eps;
+        rn.weight_scale = cfg.proj_norm_scale;
+        rn.tag_input = cfg.tag_act;
+        rn.offset_input = cfg.offset_ple_inp;
+        rn.tag_weight = cfg.tag_norm_w;
+        rn.offset_weight = cfg.offset_norm_w;
+        rn.tag_output = cfg.tag_act;
+        rn.offset_output = cfg.offset_ple_inp;
+        rn.weight_role = PatchRole::None;
+        rn.emit_end_barrier = true;
+        rn.barrier_msg_id = next_msg();
+        emit_rmsnorm_4core(cmd, rn);
+    }
+
+    {
+        ResidualAddConfig add;
+        add.M = cfg.M * cfg.n_layers;
+        add.hidden = cfg.ple_dim;
+        add.tag_a = cfg.tag_act;
+        add.tag_b = cfg.tag_act;
+        add.tag_output = cfg.tag_act;
+        add.offset_a = cfg.offset_ple_inp;
+        add.offset_b = cfg.offset_ple_tok_embd;
+        add.offset_output = cfg.offset_ple_inp;
+        add.emit_end_barrier = true;
+        add.barrier_msg_id = next_msg();
+        emit_residual_add_4core(cmd, add);
     }
 }
 

@@ -13,10 +13,18 @@ namespace cv84x6 {
 // calling finalize(), allowing full-layer / multi-layer single-launch fusion.
 // ============================================================================
 
+enum class GluAct : uint8_t {
+    Silu = 0,
+    GeluTanh = 1,
+    GeluErf = 2,
+};
+
 struct RmsNormConfig {
     uint32_t M = 1;           // Number of tokens (rows)
     uint32_t hidden = 1024;   // Hidden size (cols, multiple of 16)
     float eps = 1e-6f;
+    bool has_weight = true;   // False = unweighted RMSNorm (x * rsqrt(mean(x^2) + eps))
+    float weight_scale = 1.0f;// Optional scalar factor folded into gamma (or norm output)
 
     uint8_t tag_input = 4;
     uint8_t tag_weight = 9;   // F32 gamma [hidden]
@@ -158,8 +166,12 @@ struct VisionAttentionConfig {
     uint32_t n_heads = 16;      // Multiple of num_cores
     uint32_t head_dim = 64;     // Multiple of 8
     bool apply_rope = true;     // False skips 2D Vision RoPE (discrete pos embd / cross-attention)
+    bool rope_split_2d = false; // True = split-half 2D NEOX RoPE (pairs [0..D/4)+D/4 and [D/2..3D/4)+D/4)
     bool qkv_planar = false;    // True when Q/K/V are 3 contiguous planar slabs [S, H], [S_kv, H], [S_kv, H]
     float attn_scale = 0.0f;    // 0.0 = 1/sqrt(head_dim)
+    bool has_qk_norm = false;   // Optional per-head RMSNorm on Q and K before RoPE
+    bool has_v_norm = false;    // Optional unweighted per-head RMSNorm on V
+    float rms_eps = 1e-6f;
 
     uint8_t tag_act = 4;
     uint64_t offset_qkv = 0;      // [S, 3*H] BF16 (interleaved) or Q [S, H] BF16 (when qkv_planar)
@@ -168,6 +180,12 @@ struct VisionAttentionConfig {
     uint64_t offset_k_rot = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
     uint64_t offset_v_pad = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
     uint64_t offset_out = 0;      // [S, H] BF16
+
+    uint8_t tag_qk_norm_w = 9;
+    uint64_t offset_q_norm_w = 0; // F32 [head_dim] (when has_qk_norm)
+    uint64_t offset_k_norm_w = 0; // F32 [head_dim] (when has_qk_norm)
+    uint32_t slot_q_norm_w = 0;
+    uint32_t slot_k_norm_w = 0;
 
     uint8_t tag_rope_mask = 10;
     uint64_t offset_rope_cos = 0;   // [S, head_dim / 2] F32 (used when apply_rope == true)
@@ -180,7 +198,8 @@ struct VisionAttentionConfig {
 
 struct SwiGluConfig {
     uint32_t M = 1;
-    uint32_t ffn_size = 3072; // Multiple of 64 (4 cores * 16)
+    uint32_t ffn_size = 3072; // Multiple of (num_cores * 16)
+    GluAct act = GluAct::Silu;
 
     uint8_t tag_gate = 4;
     uint8_t tag_up = 4;
@@ -189,6 +208,9 @@ struct SwiGluConfig {
     uint64_t offset_gate = 0;
     uint64_t offset_up = 0;
     uint64_t offset_output = 0;
+    uint32_t up_row_stride = 0; // 0 = ffn_size; >0 = custom DDR row stride in elements for `up`
+    PatchRole up_role = PatchRole::None;
+    uint32_t up_slot_id = 0;
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
@@ -196,7 +218,7 @@ struct SwiGluConfig {
 
 struct ResidualAddConfig {
     uint32_t M = 1;
-    uint32_t hidden = 1024;   // Multiple of 64 (4 cores * 16)
+    uint32_t hidden = 1024;   // Multiple of (num_cores * 16)
 
     uint8_t tag_a = 4;
     uint8_t tag_b = 4;
@@ -204,6 +226,46 @@ struct ResidualAddConfig {
 
     uint64_t offset_a = 0;
     uint64_t offset_b = 0;
+    uint64_t offset_output = 0;
+
+    // Optional fused scalar multiply: out = (a + b) * (*out_scale_f32)
+    bool has_out_scale = false;
+    uint8_t tag_out_scale = 9;
+    uint64_t offset_out_scale = 0;
+    PatchRole out_scale_role = PatchRole::Weight;
+    uint32_t out_scale_slot_id = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 4-Core Logit Softcapping: out = cap * tanh(in / cap) (FP32 internal, BF16 I/O)
+struct LogitSoftcapConfig {
+    uint32_t M = 1;
+    uint32_t N = 1024;
+    float cap = 30.0f;
+
+    uint8_t tag_input = 12;
+    uint8_t tag_output = 12;
+
+    uint64_t offset_input = 0;
+    uint64_t offset_output = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 4-Core Elementwise Clamp: out = clamp(in, min_val, max_val) (FP32 internal, BF16 I/O)
+struct ClampConfig {
+    uint32_t M = 1;
+    uint32_t N = 1024;
+    float min_val = -1e9f;
+    float max_val = 1e9f;
+
+    uint8_t tag_input = 4;
+    uint8_t tag_output = 4;
+
+    uint64_t offset_input = 0;
     uint64_t offset_output = 0;
 
     bool emit_end_barrier = true;
@@ -274,6 +336,8 @@ struct GqaAttentionConfig {
     bool rope_interleaved = false; // false = NEOX half-split (Qwen2/3/3.5); true = adjacent pairs (Llama 3)
     float attn_scale = 0.0f;   // 0.0 = 1/sqrt(head_dim)
     bool has_qk_norm = true;
+    bool has_v_norm = false;                // Unweighted per-head RMSNorm on V before KV cache write
+    float v_norm_eps = 0.0f;                // 0.0 = use rms_eps
     bool attn_output_gate = false;          // out *= sigmoid(Gate) (interleaved in Q or separate attn_gate buffer)
     bool attn_output_gate_separate = false; // True when Gate lives in offset_attn_gate [M, q_dim] instead of interleaved in Q
     float rms_eps = 1e-6f;
@@ -282,6 +346,7 @@ struct GqaAttentionConfig {
     uint32_t n_streams = 1;            // Number of active query streams/slices (M % n_streams == 0)
     bool per_token_kv_write = false;   // Use kv_write_tags[s] for stream/token s in [0..n_streams-1]
     bool per_stream_kv_read = false;   // Use kv_read_tags[s] for stream s in [0..n_streams-1]
+    uint64_t kv_read_stream_stride = 0; // Optional byte stride per stream when !per_stream_kv_read (1 read tag)
     uint8_t kv_read_tags[kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
     uint8_t kv_write_tags[kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
     // Optional explicit scatter runs (for arbitrary mixed Prefill+Decode or B > 8 batches)
@@ -477,6 +542,11 @@ void emit_lmem_fp32_sigmoid(CoreCmdStream& st, uint32_t c, uint32_t w,
                             uint32_t x_addr, uint32_t out_addr,
                             uint32_t tmp0, uint32_t tmp1, uint32_t tmp2, uint32_t tmp3);
 
+// Low-level FP32 tanh(x) = 2 * sigmoid(2 * x) - 1 (~2e-6 max error, 0 NaN/Inf)
+void emit_lmem_fp32_tanh(CoreCmdStream& st, uint32_t c, uint32_t w,
+                         uint32_t x_addr, uint32_t out_addr,
+                         uint32_t tmp0, uint32_t tmp1, uint32_t tmp2, uint32_t tmp3);
+
 // Low-level FP32 softplus(x) = max(x, 0) + ln(1 + exp(-|x|)) (~2e-6 max error, 0 NaN/Inf, zero LUT)
 void emit_lmem_fp32_softplus(CoreCmdStream& st, uint32_t c, uint32_t w,
                              uint32_t x_addr, uint32_t out_addr,
@@ -519,8 +589,14 @@ uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAt
 // Emit 4-core SwiGLU: out = silu(gate) * up (FP32 internal, BF16 I/O)
 uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg);
 
-// Emit 4-core Residual Add: out = a + b (FP32 internal accumulation, BF16 I/O)
+// Emit 4-core Residual Add: out = a + b (with optional fused scalar multiply)
 uint32_t emit_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualAddConfig& cfg);
+
+// Emit 4-core Logit Softcapping: out = cap * tanh(in / cap) (FP32 internal, BF16 I/O)
+uint32_t emit_logit_softcap_4core(MultiCoreCmdBuffer& cmd_buf, const LogitSoftcapConfig& cfg);
+
+// Emit 4-core Elementwise Clamp: out = clamp(in, min_val, max_val) (FP32 internal, BF16 I/O)
+uint32_t emit_clamp_4core(MultiCoreCmdBuffer& cmd_buf, const ClampConfig& cfg);
 
 // Emit 4-core 1D F32 Bias Add: out[m, n] = bf16(fp32(in[m, n]) + bias_f32[n])
 uint32_t emit_bias_add_4core(MultiCoreCmdBuffer& cmd_buf, const BiasAddConfig& cfg);

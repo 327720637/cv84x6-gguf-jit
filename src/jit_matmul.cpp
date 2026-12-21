@@ -1890,9 +1890,9 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                ? align64(w_lanes * align_up(tm, kEuBytes / 4u) * 4u)
                                : align64(sw_lanes * align_up(tn, kEuBytes / 4u) * 4u);
         l.sw_f32_stride = f32_one;
-        // Widen up after sigmoid consumes tmp0. The other four
-        // buffers hold the gate, sigmoid result and two temporaries.
-        uint32_t sw_bytes = 5u * f32_one;
+        // Widen up after activation consumes tmp0. Silu and GeluTanh use 5 buffers; GeluErf uses 6.
+        const uint32_t sw_bufs = (cfg.act == GluAct::GeluErf) ? 6u : 5u;
+        uint32_t sw_bytes = sw_bufs * f32_one;
         l.dq_and_sw_addr = cur;
         cur += std::max(dq_bytes, sw_bytes);
 
@@ -1957,6 +1957,26 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t tmp1 = tmp0 + lmem.sw_f32_stride;
     const uint32_t tmp2 = tmp1 + lmem.sw_f32_stride;
     const uint32_t sig_f = tmp2 + lmem.sw_f32_stride;
+    const uint32_t tmp4 = sig_f + lmem.sw_f32_stride;
+
+    auto emit_glu_tile = [&](CoreCmdStream& st, uint32_t c_dim, uint32_t w_dim,
+                             uint32_t g_bf, uint32_t u_bf, uint32_t o_bf) {
+        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, gate_f, g_bf);
+        if (cfg.act == GluAct::GeluTanh) {
+            emit_lmem_fp32_gelu_tanh(st, c_dim, w_dim, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+            emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, sig_f, up_f);
+        } else if (cfg.act == GluAct::GeluErf) {
+            emit_lmem_fp32_gelu_erf(st, c_dim, w_dim, gate_f, gate_f, tmp0, tmp1, tmp2, sig_f, tmp4);
+            emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
+        } else {
+            emit_lmem_fp32_sigmoid(st, c_dim, w_dim, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+            emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, c_dim, w_dim, gate_f, gate_f, sig_f);
+            detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
+        }
+    };
 
     for (uint32_t c = 0; c < num_cores; ++c) {
         CoreCmdStream& st = cmd_buf.core(c);
@@ -2070,18 +2090,14 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                 if (decode_path) {
                     st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
                                             lmem.up_bf_addr, false));
-                    // 64-lane in-LMEM FP32 SwiGLU directly on [tn, tm], followed by 1 single WcTs!
-                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, gate_f, lmem.gate_bf_addr);
-                    emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
-                    emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, lmem.up_bf_addr);
-                    emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
-                    detail::multiply_to_bf16(st, tn, tm, lmem.gate_bf_addr, gate_f, up_f);
+                    // 64-lane in-LMEM FP32 GLU directly on [tn, tm], followed by 1 single WcTs!
+                    emit_glu_tile(st, tn, tm, lmem.gate_bf_addr, lmem.up_bf_addr, lmem.gate_bf_addr);
                     st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.gate_bf_addr, lmem.y_out_addr[out_slot]));
                 } else {
                     st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.dq_and_sw_addr,
                                             lmem.up_bf_addr, false));
 
-                    // In-LMEM FP32 SwiGLU: out = silu(gate) * up (exact parity with emit_swiglu_4core!)
+                    // In-LMEM FP32 GLU: out = act(gate) * up (exact parity with emit_swiglu_4core!)
                     const uint32_t tn_eu_bytes = bf16_eu_stride(tn) * 2u;
                     for (uint32_t r0 = 0; r0 < tm; r0 += chosen_sw_tm) {
                         const uint32_t cur_r = std::min(chosen_sw_tm, tm - r0);
@@ -2090,11 +2106,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                         const uint32_t u_bf = lmem.up_bf_addr + slice_off;
                         const uint32_t o_bf = lmem.y_out_addr[out_slot] + slice_off;
 
-                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, gate_f, g_bf);
-                        emit_lmem_fp32_sigmoid(st, cur_r, tn, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
-                        emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_r, tn, up_f, u_bf);
-                        emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, cur_r, tn, gate_f, gate_f, sig_f);
-                        detail::multiply_to_bf16(st, cur_r, tn, o_bf, gate_f, up_f);
+                        emit_glu_tile(st, cur_r, tn, g_bf, u_bf, o_bf);
                     }
                 }
                 st.parallel_end();
@@ -2122,7 +2134,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     }
 
     const uint32_t num_cores = cmd_buf.num_cores();
-    const bool has_post = cfg.has_bias || cfg.post_act != MatMulPostAct::None || cfg.fuse_residual;
+    const bool has_post = cfg.has_bias || cfg.has_out_clamp || cfg.post_act != MatMulPostAct::None || cfg.fuse_residual;
     const bool decode_path = (cfg.M == 1u) || (cfg.M <= kNpuNum && !has_post);
     const uint32_t rows = cfg.rows_per_item ? cfg.rows_per_item : cfg.M;
     if (cfg.repeat_input && (cfg.K % 32 || cfg.K > UINT16_MAX))
@@ -2440,7 +2452,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         }
         if (cfg.has_bias) {
             emit_mm_lane_bcast_f32(st, tn, lmem.bias_bc_addr, lmem.bias0_addr);
-            if (src_is_f32 && cfg.post_act == MatMulPostAct::None && !cfg.fuse_residual) {
+            if (src_is_f32 && !cfg.has_out_clamp && cfg.post_act == MatMulPostAct::None && !cfg.fuse_residual) {
                 // Last use of this accumulator. The whole panel can consume
                 // one broadcast and one narrowing, without strip scratch.
                 emit_mm_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, tn,
@@ -2477,6 +2489,28 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                 if (cfg.has_bias) {
                     emit_mm_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, cur_r, tn, f0, f0, lmem.bias_bc_addr);
                 }
+            }
+
+            if (cfg.has_out_clamp) {
+                auto f32_u = [](float v) { uint32_t u = 0; std::memcpy(&u, &v, sizeof(u)); return u; };
+                ArDesc cl;
+                cl.tsk_eu_typ = ArEuType::Clamp;
+                cl.tsk_opd_num = 3;
+                cl.opt_opd1_const = 1;
+                cl.opt_opd2_const = 1;
+                cl.opt_opd2_sign = 1;
+                cl.opt_res0_prec = TiuPrec::Fp32;
+                cl.opt_opd0_prec = TiuPrec::Fp32;
+                cl.opt_opd1_prec = TiuPrec::Fp32;
+                cl.opt_opd2_prec = TiuPrec::Fp32;
+                cl.res0_c = static_cast<uint16_t>(cur_r);
+                cl.res0_w = static_cast<uint16_t>(tn);
+                cl.res0_addr = f0;
+                cl.opd0_addr = cur_f;
+                cl.opd1_addr = f32_u(cfg.out_clamp_min);
+                cl.opd2_addr = f32_u(cfg.out_clamp_max);
+                st.emit_ar(cl);
+                cur_f = f0;
             }
 
             if (cfg.post_act == MatMulPostAct::GeluTanh) {

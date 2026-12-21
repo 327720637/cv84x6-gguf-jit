@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_ops.hpp"
 #include "cv84x6/types.hpp"
 
 #include <cstdint>
@@ -118,6 +119,7 @@ struct Dq2FusedSwiGluConfig {
     uint32_t group_size = 32;
     uint32_t gate_bits = 4;
     uint32_t up_bits = 4;
+    GluAct act = GluAct::Silu;
     bool weight_signed = false;
     uint16_t gate_sym_zp_bf16 = 0;
     uint16_t up_sym_zp_bf16 = 0;
@@ -184,8 +186,11 @@ struct Bf16MatMulConfig {
     uint64_t offset_residual = 0;
 
     bool has_bias = false;
+    bool has_out_clamp = false;
+    float out_clamp_min = -1e9f;
+    float out_clamp_max = 1e9f;
     MatMulPostAct post_act = MatMulPostAct::None;
-    bool fuse_residual = false; // If true: out = act(X @ W^T + bias) + residual (in FP32 -> BF16)
+    bool fuse_residual = false; // If true: out = act(clamp(X @ W^T + bias)) + residual (in FP32 -> BF16)
 
     uint32_t patch_slot_id = 0;
     uint32_t bias_slot_id = 0;

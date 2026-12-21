@@ -1589,6 +1589,159 @@ TEST_CASE(separate_attn_gate_and_non_rope_vision_attn_1_2_4_cores) {
     }
 }
 
+TEST_CASE(generic_geglu_4norm_ple_vnorm_softcap_jit) {
+    // 1. Logit softcap & Clamp primitives across 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t M : {1u, 4u}) {
+            MultiCoreCmdBuffer cmd(nc);
+            LogitSoftcapConfig sc;
+            sc.M = M;
+            sc.N = 512;
+            sc.cap = 20.0f;
+            uint32_t p0 = emit_logit_softcap_4core(cmd, sc);
+            ASSERT_TRUE(p0 > 0 && p0 <= kLaneSize);
+
+            ClampConfig cc;
+            cc.M = M;
+            cc.N = 256;
+            cc.min_val = -5.0f;
+            cc.max_val = 5.0f;
+            uint32_t p1 = emit_clamp_4core(cmd, cc);
+            ASSERT_TRUE(p1 > 0 && p1 <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0);
+            }
+        }
+    }
+
+    // 2. Unweighted RMSNorm + weighted scale + ResidualAdd with patchable scalar out_scale
+    {
+        MultiCoreCmdBuffer cmd(4u);
+        RmsNormConfig rn;
+        rn.M = 4;
+        rn.hidden = 256;
+        rn.has_weight = false;
+        rn.weight_scale = 0.70710678f;
+        ASSERT_TRUE(emit_rmsnorm_4core(cmd, rn) <= kLaneSize);
+
+        ResidualAddConfig ra;
+        ra.M = 4;
+        ra.hidden = 256;
+        ra.has_out_scale = true;
+        ra.out_scale_slot_id = kSlotLayerOutScale;
+        ASSERT_TRUE(emit_residual_add_4core(cmd, ra) <= kLaneSize);
+        cmd.finalize();
+        bool saw_scale_slot = false;
+        for (const auto& e : cmd.patch_table()) {
+            if (e.slot_id == kSlotLayerOutScale) saw_scale_slot = true;
+        }
+        ASSERT_TRUE(saw_scale_slot);
+    }
+
+    // 3. Gated PLE prologue + 4-Norm GEGLU + V-RMSNorm + Gated PLE + out_scale full layer + patch rollback
+    for (uint32_t M : {1u, 8u}) {
+        const uint32_t H = 256, FFN = 512, PLE = 128, NH = 4, NKV = 2, D = 64, L = 4;
+        NeuronLayout nl = plan_neuron_layout(M, H, FFN, NH, NKV, D, false, 0, 0, 0, false, false, PLE, L);
+        ASSERT_TRUE(nl.ple_inp > 0 && nl.ple_gate > 0);
+
+        MultiCoreCmdBuffer pcmd(4u);
+        GatedPlePrologueConfig pcfg;
+        pcfg.M = M;
+        pcfg.hidden_size = H;
+        pcfg.n_layers = L;
+        pcfg.ple_dim = PLE;
+        pcfg.proj_norm_scale = 0.70710678f;
+        pcfg.proj_bits = 16;
+        pcfg.offset_hidden = nl.hidden;
+        pcfg.offset_ple_tok_embd = nl.ple_tok_embd;
+        pcfg.offset_ple_inp = nl.ple_inp;
+        uint16_t pmsg = 0x18;
+        emit_gated_ple_prologue_4core(pcmd, pcfg, pmsg);
+        pcmd.finalize();
+        ASSERT_TRUE(pcmd.core(0).bdc_cmd_count() > 0);
+
+        for (bool skip_kv : {false, true}) {
+            TransformerLayerConfig cfg;
+            cfg.M = M;
+            cfg.kv_bucket = 64;
+            cfg.max_seq = 128;
+            cfg.hidden_size = H;
+            cfg.ffn_size = FFN;
+            cfg.n_heads = NH;
+            cfg.n_kv_heads = NKV;
+            cfg.head_dim = D;
+            cfg.rotary_dim = D;
+            cfg.has_qk_norm = true;
+            cfg.has_v_norm = !skip_kv;
+            cfg.fa_skip_kv_write = skip_kv;
+            cfg.k_eq_v = !skip_kv;
+            cfg.has_attn_post_norm = true;
+            cfg.has_ffn_post_norm = true;
+            cfg.has_out_scale = true;
+            cfg.ffn_glu_act = GluAct::GeluTanh;
+            cfg.has_gated_ple = true;
+            cfg.ple_dim = PLE;
+            cfg.ple_total_dim = L * PLE;
+            cfg.neuron = nl;
+            cfg.rope_mask = plan_rope_mask_layout(M, D, 64);
+
+            MultiCoreCmdBuffer cmd = jit_transformer_layer_4core(cfg, 4u);
+            LayerWeightOffsets w;
+            w.attn_norm_w = 0x1000; w.q_w = 0x2000; w.q_q = 0x3000;
+            w.k_w = 0x4000; w.k_q = 0x5000; w.v_w = 0x6000; w.v_q = 0x7000;
+            w.o_w = 0x8000; w.o_q = 0x9000; w.q_norm_w = 0xA000; w.k_norm_w = 0xB000;
+            w.attn_post_norm_w = 0xC000; w.ffn_norm_w = 0xD000;
+            w.gate_w = 0xE000; w.gate_q = 0xF000; w.up_w = 0x10000; w.up_q = 0x11000;
+            w.down_w = 0x12000; w.down_q = 0x13000; w.ffn_post_norm_w = 0x14000;
+            w.ple_gate_w = 0x15000; w.ple_gate_q = 0x16000;
+            w.ple_proj_w = 0x17000; w.ple_proj_q = 0x18000;
+            w.ple_post_norm_w = 0x19000; w.ple_inp_off = 0x4000;
+            w.out_scale = 0x1A000;
+            MultiCoreCmdBuffer patched = cmd;
+            ASSERT_TRUE(patch_layer_cmd_buffer(patched, w, 0x20000, 0x30000) > 20u);
+            patch_layer_cmd_buffer(patched, LayerWeightOffsets{}, 0, 0);
+            for (uint32_t c = 0; c < 4u; ++c) {
+                ASSERT_TRUE(patched.core(c).gdma_bytes() == cmd.core(c).gdma_bytes());
+            }
+        }
+    }
+
+    // 4. Split-2D NeoX RoPE + Q/K-Norm + unweighted V-Norm VisionAttention + Softcapped Output Head
+    {
+        VisionAttentionConfig va;
+        va.S = 64;
+        va.S_kv = 64;
+        va.n_heads = 8;
+        va.head_dim = 64;
+        va.apply_rope = true;
+        va.rope_split_2d = true;
+        va.qkv_planar = true;
+        va.has_qk_norm = true;
+        va.has_v_norm = true;
+        va.attn_scale = 1.0f;
+        va.offset_k_rot = 0x100000ULL;
+        va.offset_v_pad = 0x200000ULL;
+        va.offset_out = 0x300000ULL;
+        MultiCoreCmdBuffer vcmd(4u);
+        ASSERT_TRUE(emit_vision_attention_4core(vcmd, va) <= kLaneSize);
+        vcmd.finalize();
+        ASSERT_TRUE(vcmd.core(0).bdc_cmd_count() > 10u);
+
+        for (uint32_t bits : {4u, 16u}) {
+            OutputHeadConfig hc;
+            hc.M = 2;
+            hc.hidden_size = 256;
+            hc.vocab_size = 512;
+            hc.lm_head_bits = bits;
+            hc.logit_softcap = 20.0f;
+            auto hcmd = jit_output_head_4core(hc, 4u);
+            ASSERT_TRUE(hcmd.core(0).bdc_cmd_count() > 0);
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_ops_layer");
 }
