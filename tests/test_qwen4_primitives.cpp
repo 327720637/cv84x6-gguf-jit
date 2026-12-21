@@ -801,6 +801,94 @@ TEST_CASE(immutable_program_groups_are_contiguous_and_independently_sized) {
     }
 }
 
+TEST_CASE(qsa_sentinel_n_kv_strict_exclusion_and_256b_aligned_sparse_fa) {
+    // Regression for Qwen4 cross-request KV residue: llama_memory_hybrid_idx marks absent
+    // tail slots and padded pools with sentinel == n_kv (< max_seq). Both sparse group
+    // selection and dense QSA mask builders must strictly exclude sentinel == n_kv.
+    constexpr uint32_t M = 6;
+    constexpr uint32_t kpool = 4;
+    constexpr uint32_t n_pool = 4;
+    constexpr uint32_t top_k = 8; // 2 pools
+    constexpr uint32_t n_kv = 16; // live window [0, 16); sentinel == 16 (< max_seq=64)
+    constexpr uint32_t width = 64;
+
+    // 3 live pools covering [0..11] + 1 padded pool filled with sentinel n_kv
+    std::vector<int32_t> pool_idxs = {
+        0, 1, 2, 3,
+        4, 5, 6, 7,
+        8, 9, 10, 11,
+        int32_t(n_kv), int32_t(n_kv), int32_t(n_kv), int32_t(n_kv),
+    };
+    // Scores: pools 0..2 visible, pool 3 masked (-1e9)
+    std::vector<float> scores(M * n_pool, -1e9f);
+    for (uint32_t m = 0; m < M; ++m) {
+        scores[m * n_pool + 0] = 3.0f;
+        scores[m * n_pool + 1] = 1.0f;
+        scores[m * n_pool + 2] = 2.0f;
+    }
+    // Tail slots: valid cells [12..14] mixed with sentinel == n_kv (16)
+    std::vector<int32_t> tail_idxs(M * (kpool - 1u), int32_t(n_kv));
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t j = 0; j < (m % kpool); ++j) {
+            tail_idxs[m * (kpool - 1u) + j] = int32_t(12u + j);
+        }
+    }
+
+    auto groups = qsa_select_top_k_groups(
+        scores.data(), pool_idxs.data(), tail_idxs.data(),
+        M, n_pool, kpool, top_k, /*n_kv_sentinel=*/n_kv, /*n_group=*/2u);
+    ASSERT_EQ(groups.size(), size_t(3));
+    for (const auto& gs : groups) {
+        for (uint32_t cell : gs.cells) {
+            ASSERT_TRUE(cell < n_kv);
+        }
+    }
+
+    // Dense QSA mask must also exclude sentinel == n_kv (< width)
+    detail::WorkerPool workers;
+    std::vector<float> dmask(M * width, 0.0f);
+    detail::qsa_dense_mask(workers, scores.data(), pool_idxs.data(), tail_idxs.data(),
+                           M, n_pool, kpool, top_k, /*capacity=*/n_kv, width, dmask.data());
+    for (uint32_t m = 0; m < M; ++m) {
+        ASSERT_TRUE(dmask[m * width + n_kv] < -1e8f);
+        // Pools 0 and 2 ([0..3] and [8..11]) are top-2 -> visible (0.0f)
+        for (uint32_t c : {0u, 1u, 2u, 3u, 8u, 9u, 10u, 11u}) {
+            ASSERT_EQ(dmask[m * width + c], 0.0f);
+        }
+        // Pool 1 ([4..7]) was not top-2 -> masked
+        for (uint32_t c : {4u, 5u, 6u, 7u}) {
+            ASSERT_TRUE(dmask[m * width + c] < -1e8f);
+        }
+    }
+
+    // Regression for TPU coprocessor 256-byte tag-base alignment: sparse QSA FA with rotary_dim=64
+    // folds sub-256B remainder (+128B for odd token pos) into offset_rope_cos/sin & q_norm_w.
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer cmd(topo);
+        GqaAttentionConfig ac;
+        ac.M = 1;
+        ac.kv_bucket = 2112;
+        ac.max_seq = 10240;
+        ac.n_heads = 16;
+        ac.n_kv_heads = 2;
+        ac.head_dim = 256;
+        ac.rotary_dim = 64;
+        ac.has_qk_norm = true;
+        ac.attn_output_gate = true;
+        ac.skip_kv_write = true;
+        ac.offset_q_norm_w = 128u;
+        ac.offset_k_norm_w = 128u;
+        ac.offset_rope_cos = 128u;
+        ac.offset_rope_sin = 4096u + 128u;
+        ac.tag_rope_mask = 2u;
+        ac.tag_attn_mask = 2u;
+        ac.offset_attn_mask = 0u;
+        ac.tag_kv_rows = 12u;
+        ac.offset_kv_rows = 0u;
+        verify_cmd_valid(cmd, emit_gqa_attention_4core(cmd, ac));
+    }
+}
+
 int main() {
     return test_fw::run_all("test_qwen4_primitives");
 }

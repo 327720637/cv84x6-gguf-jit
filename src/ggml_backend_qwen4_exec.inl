@@ -951,7 +951,12 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     }
 
     // Determine active KV span, stream topology, & whether QSA sparse selection is triggered (context > top_k)
-    const uint64_t total_kv_cells = static_cast<uint64_t>(max_seq) * n_kv_streams;
+    // llama_memory_hybrid_idx writes stream-local cells in [0, n_kv) into pool_idxs/tail_idxs
+    // and marks padded/absent slots with sentinel == n_kv (k_cache_view->ne[1]).
+    const uint32_t qsa_n_kv =
+        (first_fa->k_cache_view != nullptr && first_fa->k_cache_view->ne[1] > 0)
+            ? std::min<uint32_t>(static_cast<uint32_t>(first_fa->k_cache_view->ne[1]), max_seq)
+            : max_seq;
     const uint32_t strm0 = static_cast<uint32_t>(static_cast<uint64_t>(ctx.host_kidxs_buf[0]) / max_seq);
     const uint64_t kv_stream_off0 = static_cast<uint64_t>(strm0) * kv_stream_bytes;
     bool all_same_stream = true;
@@ -980,8 +985,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     }
                     for (uint32_t j = 0; j < qsa_kpool; ++j) {
                         int32_t c = host_pool_idxs[static_cast<size_t>(p) * qsa_kpool + j];
-                        if (c >= 0 && static_cast<uint64_t>(c) < total_kv_cells) {
-                            max_active_col = std::max(max_active_col, static_cast<uint32_t>(static_cast<uint64_t>(c) % max_seq));
+                        if (c >= 0 && static_cast<uint32_t>(c) < qsa_n_kv) {
+                            max_active_col = std::max(max_active_col, static_cast<uint32_t>(c));
                         }
                     }
                 }
@@ -990,8 +995,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             const int32_t* trow = host_tail_idxs.data() + static_cast<size_t>(m) * (qsa_kpool - 1u);
             for (uint32_t j = 0; j < qsa_kpool - 1u; ++j) {
                 int32_t c = trow[j];
-                if (c >= 0 && static_cast<uint64_t>(c) < total_kv_cells) {
-                    max_active_col = std::max(max_active_col, static_cast<uint32_t>(static_cast<uint64_t>(c) % max_seq));
+                if (c >= 0 && static_cast<uint32_t>(c) < qsa_n_kv) {
+                    max_active_col = std::max(max_active_col, static_cast<uint32_t>(c));
                 }
             }
         }
@@ -1008,19 +1013,17 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     auto build_exact_qsa_dense_mask = [&](uint32_t m_start, uint32_t cur_m, uint32_t kv_b, float* dst) {
         std::fill(dst, dst + static_cast<size_t>(cur_m) * kv_b, -1e9f);
         if (n_qsa_layers > 0) {
+            const uint32_t col_limit = std::min(qsa_n_kv, kv_b);
             for (uint32_t i = 0; i < cur_m; ++i) {
                 const uint32_t m = m_start + i;
-                const uint32_t s_m = static_cast<uint32_t>(static_cast<uint64_t>(ctx.host_kidxs_buf[m]) / max_seq);
                 float* row = dst + static_cast<size_t>(i) * kv_b;
                 const uint16_t* pmrow = host_pool_mask_f16.data() + static_cast<size_t>(m) * n_pool;
                 for (uint32_t p = 0; p < n_pool; ++p) {
                     if (f16_to_f32(pmrow[p]) > -1e4f) {
                         for (uint32_t j = 0; j < qsa_kpool; ++j) {
                             int32_t c = host_pool_idxs[static_cast<size_t>(p) * qsa_kpool + j];
-                            if (c >= 0 && static_cast<uint64_t>(c) < total_kv_cells &&
-                                static_cast<uint32_t>(static_cast<uint64_t>(c) / max_seq) == s_m) {
-                                const uint32_t lc = static_cast<uint32_t>(static_cast<uint64_t>(c) % max_seq);
-                                if (lc < kv_b) row[lc] = 0.0f;
+                            if (c >= 0 && static_cast<uint32_t>(c) < col_limit) {
+                                row[static_cast<uint32_t>(c)] = 0.0f;
                             }
                         }
                     }
@@ -1028,10 +1031,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 const int32_t* trow = host_tail_idxs.data() + static_cast<size_t>(m) * (qsa_kpool - 1u);
                 for (uint32_t j = 0; j < qsa_kpool - 1u; ++j) {
                     int32_t c = trow[j];
-                    if (c >= 0 && static_cast<uint64_t>(c) < total_kv_cells &&
-                        static_cast<uint32_t>(static_cast<uint64_t>(c) / max_seq) == s_m) {
-                        const uint32_t lc = static_cast<uint32_t>(static_cast<uint64_t>(c) % max_seq);
-                        if (lc < kv_b) row[lc] = 0.0f;
+                    if (c >= 0 && static_cast<uint32_t>(c) < col_limit) {
+                        row[static_cast<uint32_t>(c)] = 0.0f;
                     }
                 }
             }
@@ -2155,7 +2156,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     auto scores_h = score_pool(st.kpool_packed_ion, joined);
                     auto groups = qsa_select_top_k_groups(
                         scores_h, host_pool_idxs.data(), host_tail_idxs.data(),
-                        1u, n_pool, qsa_kpool, qsa_top_k, max_seq, /*n_group=*/1u);
+                        1u, n_pool, qsa_kpool, qsa_top_k, qsa_n_kv, /*n_group=*/1u);
                     const auto& gs = groups[0];
                     const uint32_t fixed_kv_b = plan->qsa_sparse_kv_bucket;
                     const size_t gmask_bytes = static_cast<size_t>(fixed_kv_b) * sizeof(float);
@@ -3181,7 +3182,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                 if (!dense) {
                     groups = detail::select_qsa_groups(g_thread_pool(),
                         scores_h, host_pool_idxs.data(), host_tail_idxs.data(),
-                        M, n_pool, qsa_kpool, qsa_top_k, max_seq, n_group);
+                        M, n_pool, qsa_kpool, qsa_top_k, qsa_n_kv, n_group);
                 }
                 // Execute FlashAttention over the exact top-K selected cells.
                 const bool any_do_gather = kv_bucket_full > 4096u &&
@@ -3199,7 +3200,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         static_cast<uint8_t*>(buf.map()) + rlayout.mask_off) : copy.data();
                     if (dense) {
                         detail::qsa_dense_mask(g_thread_pool(), scores_h, host_pool_idxs.data(),
-                            host_tail_idxs.data(), M, n_pool, qsa_kpool, qsa_top_k, max_seq, kv_bucket_full, dst);
+                            host_tail_idxs.data(), M, n_pool, qsa_kpool, qsa_top_k, qsa_n_kv, kv_bucket_full, dst);
                     } else {
                         g_thread_pool().parallel_for(groups.size(), 4u, [&](size_t begin, size_t end) {
                             for (size_t j = begin; j < end; ++j)
@@ -3296,8 +3297,11 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             {kv + kv_buf->offset_of(l.k_cache), make_tagged_addr(kTagKvKRead, 0), 0},
                             {kv + kv_buf->offset_of(l.v_cache), make_tagged_addr(kTagKvVRead, 0), 0},
                         };
+                        uint32_t q_norm_sub = 0;
                         if (l.q_norm_w) {
-                            in.push_back({wbuf0->base_addr + wbuf0->offset_of(l.q_norm_w),
+                            const uint64_t qn_off = wbuf0->offset_of(l.q_norm_w);
+                            q_norm_sub = static_cast<uint32_t>(qn_off & 255ULL);
+                            in.push_back({wbuf0->base_addr + (qn_off & ~255ULL),
                                           make_tagged_addr(kTagLayerWeights, 0), 0});
                         }
                         if (!mapped && !queue) masks.resize(stride * batch.count);
@@ -3305,12 +3309,19 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + rlayout.mask_off) : masks.data();
                         dst += mask_pos;
                         if (!queue && do_gather && direct_archive) indices.resize(size_t(eff_kv_b) * batch.count);
+                        uint32_t rope_sub[4] = {0, 0, 0, 0};
+                        uint64_t rope_sub_bits = 0;
                         for (uint32_t j = 0; j < batch.count; ++j) {
                             const auto& part = groups[batch.first + j];
                             const uint64_t pos = part.tok_begin;
+                            // TPU coprocessor sg_api_multi_fullnet tag bases require 256-byte alignment;
+                            // fold any sub-256B remainder (e.g. rotary_dim=64, odd pos -> +128B) into cos/sin offsets.
+                            const uint64_t rope_byte_off = pos * half_R * sizeof(float);
+                            rope_sub[j] = static_cast<uint32_t>(rope_byte_off & 255ULL);
+                            rope_sub_bits |= (static_cast<uint64_t>(rope_sub[j]) << (8u * j));
                             in.push_back({q + pos * q_proj_dim * 2u, make_tagged_addr(q_tag(j), 0), 0});
                             in.push_back({out + pos * q_out_dim * 2u, make_tagged_addr(out_tag(j), 0), 0});
-                            in.push_back({rope + pos * half_R * sizeof(float), make_tagged_addr(rope_tag(j), 0), 0});
+                            in.push_back({rope + (rope_byte_off & ~255ULL), make_tagged_addr(rope_tag(j), 0), 0});
                             auto* mask = dst + j * stride;
                             if (do_gather) {
                                 std::memcpy(mask, part.local_mask.data(), gmask_bytes);
@@ -3342,8 +3353,9 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             M, gs.tok_count, eff_kv_b, max_seq, do_gather, l.n_heads, l.n_kv_heads,
                             l.head_dim, rotary_dim, uint64_t(l.rope.mode),
                             (uint64_t(scale_bits) << 32) | eps_bits,
-                            (l.q_norm_w ? 1u : 0u) | (l.attn_output_gate ? 2u : 0u) |
-                            (direct_archive && do_gather ? 4u : 0u) | (batch.count << 3)};
+                            uint64_t((l.q_norm_w ? 1u : 0u) | (l.attn_output_gate ? 2u : 0u) |
+                                     (direct_archive && do_gather ? 4u : 0u) | (batch.count << 3)) |
+                            (uint64_t(q_norm_sub) << 8) | (rope_sub_bits << 16)};
                         run_sparse_plan(ctx.sparse_fa_plans, key, in, [&](MultiCoreCmdBuffer& cmd) {
                             const bool staged = do_gather && !direct_archive;
                             if (staged) {
@@ -3379,6 +3391,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 ac.tag_q = q_tag(j);
                                 ac.tag_out = out_tag(j);
                                 ac.tag_qk_norm_w = kTagLayerWeights;
+                                ac.offset_q_norm_w = q_norm_sub;
+                                ac.offset_k_norm_w = q_norm_sub;
                                 ac.tag_kv_k_read = staged ? 12u : kTagKvKRead;
                                 ac.tag_kv_v_read = staged ? 12u : kTagKvVRead;
                                 ac.offset_kv_k_read = 0;
@@ -3387,8 +3401,8 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 ac.tag_rope_mask = rope_tag(j);
                                 ac.tag_attn_mask = kTagRopeMask;
                                 if (ac.tag_kv_rows) ac.offset_kv_rows = size_t(j) * eff_kv_b * sizeof(uint32_t);
-                                ac.offset_rope_cos = rlayout.cos_off;
-                                ac.offset_rope_sin = rlayout.sin_off;
+                                ac.offset_rope_cos = rlayout.cos_off + rope_sub[j];
+                                ac.offset_rope_sin = rlayout.sin_off + rope_sub[j];
                                 ac.offset_attn_mask = j * gmask_bytes;
                                 ac.emit_end_barrier = true;
                                 ac.barrier_msg_id = 0x19 + j;

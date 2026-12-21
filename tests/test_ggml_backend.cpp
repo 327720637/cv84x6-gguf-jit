@@ -2439,6 +2439,9 @@ TEST_CASE(match_qwen4_hc_qsa_ple_gdn_topology) {
     ASSERT_EQ(m.layers[1].qsa.kpool, static_cast<uint32_t>(kpool));
     ASSERT_EQ(m.layers[1].qsa.top_k_tokens, static_cast<uint32_t>(top_k_tok));
     ASSERT_TRUE(m.layers[1].attn_output_gate);
+    ASSERT_TRUE(m.layers[1].k_cache_view != nullptr);
+    ASSERT_EQ(m.layers[1].k_cache_view->ne[1], kv_size);
+    ASSERT_TRUE(m.ple_table_w != nullptr);
 
     ggml_free(ctx);
 }

@@ -12113,7 +12113,8 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(Cv84x6BackendContext& ctx,
         else if (!got_fill && t->op == GGML_OP_FILL) { add_probe(i); got_fill = true; }
         else if (!got_cpy && t->op == GGML_OP_CPY) { add_probe(i); got_cpy = true; }
         else if (!got_rs_gr && t->op == GGML_OP_GET_ROWS &&
-                 t->src[0] != e.matched.tok_embd_weight) {
+                 t->src[0] != e.matched.tok_embd_weight &&
+                 t->src[0] != e.matched.ple_table_w) {
             add_probe(i);
             got_rs_gr = true;
         }
