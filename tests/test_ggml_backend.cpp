@@ -2734,6 +2734,285 @@ TEST_CASE(match_pooling_embedding_rerank_bf16_and_f16_vit) {
     }
 }
 
+TEST_CASE(match_unaligned_lm_head_separate_attn_gate_mixed_moe_and_vision_segments) {
+    // 1. Unaligned lm_head (vocab=190, 270) matched BOTH without and with backend sampling,
+    //    combined with separate attention output gate projection AND mixed leading Dense + Sparse MoE (top_k=16, E=160)
+    for (int vocab : {190, 270}) {
+        for (bool with_sampling : {false, true}) {
+            const int H = 512, dense_ffn = 1024, exp_ffn = 256, E = 160, top_k = 16;
+            const int NH = 8, NKV = 2, D = 64, M = 1, max_seq = 64;
+            std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+            ggml_init_params p{mem.size(), mem.data(), true};
+            ggml_context* ctx = ggml_init(p);
+
+            ggml_tensor* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, vocab);
+            ggml_tensor* inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+            ggml_tensor* cur = ggml_get_rows(ctx, tok_embd, inp_tokens);
+            ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+            ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+            ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, max_seq, M);
+            ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+
+            for (int il = 0; il < 2; ++il) {
+                ggml_tensor* inpSA = cur;
+                ggml_tensor* attn_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                ggml_tensor* norm = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), attn_norm_w);
+
+                ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NH * D);
+                ggml_tensor* wgate_a = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NH * D);
+                ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NKV * D);
+                ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NKV * D);
+                ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, NH * D, H);
+
+                ggml_tensor* Q = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, norm), D, NH, M),
+                                               inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+                ggml_tensor* K = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, norm), D, NKV, M),
+                                               inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+                ggml_tensor* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, norm), D, NKV, M);
+                ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, max_seq, NKV);
+                ggml_tensor* v_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, max_seq, NKV);
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, ggml_permute(ctx, K, 0, 2, 1, 3), k_idxs));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, ggml_permute(ctx, V, 0, 2, 1, 3), k_idxs));
+
+                ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3), k_cache, v_cache,
+                                                      kq_mask, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+                ggml_tensor* fa_2d = ggml_reshape_2d(ctx, fa, NH * D, M);
+                // Separate attention output gate projection: gate = sigmoid(mul_mat(w_attn_gate, norm))
+                ggml_tensor* ag = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wgate_a, norm));
+                ggml_tensor* fa_gated = ggml_mul(ctx, fa_2d, ag);
+                ggml_tensor* ao = ggml_mul_mat(ctx, wo, fa_gated);
+                ggml_tensor* res1 = ggml_add(ctx, ao, inpSA);
+
+                ggml_tensor* ffn_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                ggml_tensor* fnorm = ggml_mul(ctx, ggml_rms_norm(ctx, res1, 1e-6f), ffn_norm_w);
+                ggml_tensor* ffn_out = nullptr;
+                if (il == 0) {
+                    // Layer 0: Dense SwiGLU
+                    ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, dense_ffn);
+                    ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, dense_ffn);
+                    ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, dense_ffn, H);
+                    ffn_out = ggml_mul_mat(ctx, wd, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, fnorm),
+                                                                      ggml_mul_mat(ctx, wu, fnorm)));
+                } else {
+                    // Layer 1: Sparse MoE (E=160, top_k=16, Sigmoid + exp_probs_b + scale=3.66 + ungated shared expert)
+                    ggml_tensor* gate_inp_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, E);
+                    ggml_tensor* exp_probs_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+                    ggml_tensor* logits_e = ggml_mul_mat(ctx, gate_inp_w, fnorm);
+                    ggml_tensor* probs = ggml_sigmoid(ctx, logits_e);
+                    ggml_tensor* sel_p = ggml_add(ctx, probs, exp_probs_b);
+                    ggml_tensor* sel_e = ggml_view_2d(ctx, ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC),
+                                                      top_k, M, sel_p->nb[1], 0);
+                    ggml_tensor* w_sel = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, E, M), sel_e);
+                    ggml_tensor* w_norm = ggml_div(ctx, w_sel, ggml_clamp(ctx, ggml_sum_rows(ctx, w_sel), 1e-6f, INFINITY));
+                    w_norm = ggml_scale(ctx, w_norm, 3.66f);
+
+                    ggml_tensor* ge = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, H, exp_ffn, E);
+                    ggml_tensor* ue = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, H, exp_ffn, E);
+                    ggml_tensor* de = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, exp_ffn, H, E);
+                    ggml_tensor* up_m = ggml_mul_mat_id(ctx, ue, ggml_reshape_3d(ctx, fnorm, H, 1, M), sel_e);
+                    ggml_tensor* ga_m = ggml_mul_mat_id(ctx, ge, ggml_reshape_3d(ctx, fnorm, H, 1, M), sel_e);
+                    ggml_tensor* sw_m = ggml_swiglu_split(ctx, ga_m, up_m);
+                    ggml_tensor* dn_m = ggml_mul_mat_id(ctx, de, sw_m, sel_e);
+                    ggml_tensor* wm = ggml_mul(ctx, dn_m, ggml_reshape_3d(ctx, w_norm, 1, top_k, M));
+                    ggml_tensor* moe_sum = nullptr;
+                    for (int k = 0; k < top_k; ++k) {
+                        ggml_tensor* sl = ggml_view_2d(ctx, wm, H, M, wm->nb[2], k * wm->nb[1]);
+                        moe_sum = moe_sum ? ggml_add(ctx, moe_sum, sl) : sl;
+                    }
+                    // Ungated shared expert
+                    ggml_tensor* sge = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, exp_ffn);
+                    ggml_tensor* sue = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, exp_ffn);
+                    ggml_tensor* sde = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, exp_ffn, H);
+                    ggml_tensor* shexp = ggml_mul_mat(ctx, sde, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, sge, fnorm),
+                                                                                  ggml_mul_mat(ctx, sue, fnorm)));
+                    ffn_out = ggml_add(ctx, moe_sum, shexp);
+                }
+                cur = ggml_add(ctx, ffn_out, res1);
+            }
+
+            ggml_tensor* out_norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), out_norm_w);
+            ggml_tensor* lm_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, vocab);
+            ggml_tensor* logits = ggml_mul_mat(ctx, lm_w, out_norm);
+            ggml_tensor* out_leaf = logits;
+            if (with_sampling) {
+                out_leaf = ggml_argmax(ctx, logits);
+            }
+            ggml_build_forward_expand(gf, out_leaf);
+
+            MatchedLlmGraph m;
+            ASSERT_TRUE(match_transformer_llm_graph(gf, m));
+            ASSERT_TRUE(m.has_lm_head);
+            ASSERT_EQ(m.vocab_size, static_cast<uint32_t>(vocab));
+            ASSERT_EQ(m.layers.size(), static_cast<size_t>(2));
+            ASSERT_TRUE(m.has_moe);
+            // Layer 0: Dense + separate attn_gate
+            ASSERT_TRUE(!m.layers[0].is_moe);
+            ASSERT_TRUE(m.layers[0].attn_output_gate);
+            ASSERT_TRUE(m.layers[0].attn_gate_w != nullptr);
+            // Layer 1: Sparse MoE (top_k=16, E=160) + separate attn_gate + shared expert
+            ASSERT_TRUE(m.layers[1].is_moe);
+            ASSERT_TRUE(m.layers[1].attn_output_gate);
+            ASSERT_TRUE(m.layers[1].attn_gate_w != nullptr);
+            ASSERT_EQ(m.layers[1].moe.n_experts, static_cast<uint32_t>(E));
+            ASSERT_EQ(m.layers[1].moe.top_k, static_cast<uint32_t>(top_k));
+            ASSERT_TRUE(m.layers[1].moe.gating_func == MoeGatingFunc::Sigmoid);
+            ASSERT_TRUE(m.layers[1].moe.exp_probs_b != nullptr);
+            ASSERT_NEAR(m.layers[1].moe.weights_scale, 3.66f, 1e-4f);
+            ASSERT_TRUE(m.layers[1].moe.has_shared_expert);
+            ASSERT_TRUE(m.layers[1].moe.shexp_gate_inp_w == nullptr);
+            if (with_sampling) {
+                ASSERT_TRUE(m.sampling_tail.valid);
+            }
+            ggml_free(ctx);
+        }
+    }
+
+    // 2. Multi-stage non-RoPE separate-QKV ViT + mid VisionMlp (with residual) + tail VisionMlp (GELU_ERF)
+    {
+        const int VH = 512, VFFN = 1024, NH = 8, D = 64, S0 = 64, S1 = 16, PROJ = 256;
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+
+        auto add_non_rope_vit_block = [&](ggml_tensor* x, int S) -> ggml_tensor* {
+            ggml_tensor* ln1_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* ln1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* n1 = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, 1e-6f), ln1_w), ln1_b);
+            ggml_tensor* qw = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH, VH);
+            ggml_tensor* qb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* kw = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH, VH);
+            ggml_tensor* kb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* vw = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH, VH);
+            ggml_tensor* vb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* ow = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH, VH);
+            ggml_tensor* ob = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* Q = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, qw, n1), qb), D, NH, S);
+            ggml_tensor* K = ggml_cast(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, kw, n1), kb), D, NH, S), GGML_TYPE_F16);
+            ggml_tensor* V = ggml_cast(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, vw, n1), vb), D, NH, S), GGML_TYPE_F16);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3),
+                                                  ggml_permute(ctx, K, 0, 2, 1, 3),
+                                                  ggml_permute(ctx, V, 0, 2, 1, 3),
+                                                  nullptr, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+            ggml_tensor* ao = ggml_add(ctx, ggml_mul_mat(ctx, ow, ggml_reshape_2d(ctx, fa, VH, S)), ob);
+            ggml_tensor* r1 = ggml_add(ctx, ao, x);
+            ggml_tensor* ln2_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* ln2_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* n2 = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, r1, 1e-6f), ln2_w), ln2_b);
+            ggml_tensor* fc1_w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH, VFFN);
+            ggml_tensor* fc1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VFFN);
+            ggml_tensor* fc2_w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VFFN, VH);
+            ggml_tensor* fc2_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH);
+            ggml_tensor* f1 = ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, fc1_w, n2), fc1_b));
+            ggml_tensor* f2 = ggml_add(ctx, ggml_mul_mat(ctx, fc2_w, f1), fc2_b);
+            return ggml_add(ctx, f2, r1);
+        };
+
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, VH, S0);
+        // Stage 1: 2 non-RoPE separate-QKV ViT blocks at S0
+        ggml_tensor* cur = add_non_rope_vit_block(add_non_rope_vit_block(inp, S0), S0);
+        // Mid 2x2 spatial gather + VisionMlp with residual
+        ggml_tensor* idx0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1);
+        ggml_tensor* idx1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1);
+        ggml_tensor* idx2 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1);
+        ggml_tensor* idx3 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1);
+        ggml_tensor* p0 = ggml_get_rows(ctx, cur, idx0);
+        ggml_tensor* p1 = ggml_get_rows(ctx, cur, idx1);
+        ggml_tensor* p2 = ggml_get_rows(ctx, cur, idx2);
+        ggml_tensor* p3 = ggml_get_rows(ctx, cur, idx3);
+        ggml_tensor* mean_res = ggml_scale(ctx, ggml_add(ctx, ggml_add(ctx, ggml_add(ctx, p0, p1), p2), p3), 0.25f);
+        ggml_tensor* cat = ggml_concat(ctx, ggml_concat(ctx, ggml_concat(ctx, p0, p1, 0), p2, 0), p3, 0);
+        ggml_tensor* ds_ln = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cat, 1e-6f),
+                                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH * 4)),
+                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH * 4));
+        ggml_tensor* ds_f1 = ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH * 4, VH * 4), ds_ln),
+                                                     ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH * 4)));
+        ggml_tensor* ds_f2 = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH * 4, VH), ds_f1),
+                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH));
+        cur = ggml_add(ctx, ds_f2, mean_res);
+        // Stage 2: 2 non-RoPE separate-QKV ViT blocks at S1
+        cur = add_non_rope_vit_block(add_non_rope_vit_block(cur, S1), S1);
+        // Post LN + final 2x2 gather + tail VisionMlp (GELU_ERF)
+        cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f),
+                                     ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH)),
+                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH));
+        ggml_tensor* ti0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1 / 4);
+        ggml_tensor* ti1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1 / 4);
+        ggml_tensor* ti2 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1 / 4);
+        ggml_tensor* ti3 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S1 / 4);
+        ggml_tensor* tcat = ggml_concat(ctx, ggml_concat(ctx, ggml_concat(ctx,
+                            ggml_get_rows(ctx, cur, ti0), ggml_get_rows(ctx, cur, ti1), 0),
+                            ggml_get_rows(ctx, cur, ti2), 0), ggml_get_rows(ctx, cur, ti3), 0);
+        ggml_tensor* m_ln = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, tcat, 1e-6f),
+                                                   ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH * 4)),
+                                     ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH * 4));
+        ggml_tensor* m_f1 = ggml_gelu_erf(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH * 4, VH * 2), m_ln),
+                                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, VH * 2)));
+        ggml_tensor* out = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, VH * 2, PROJ), m_f1),
+                                    ggml_new_tensor_1d(ctx, GGML_TYPE_F32, PROJ));
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+        ggml_build_forward_expand(gf, out);
+
+        std::vector<VisionGraphSegment> segs;
+        ASSERT_TRUE(plan_vision_graph_segments(gf, segs));
+        size_t n_vit = 0, n_mlp = 0;
+        for (const auto& s : segs) {
+            if (s.kind == VisionGraphSegment::Kind::VitStack) {
+                ++n_vit;
+                ASSERT_EQ(s.vit.layers.size(), static_cast<size_t>(2));
+                ASSERT_TRUE(!s.vit.layers[0].has_rope);
+                ASSERT_TRUE(s.vit.layers[0].separate_qkv);
+            } else if (s.kind == VisionGraphSegment::Kind::VisionMlp) {
+                ++n_mlp;
+            }
+        }
+        ASSERT_EQ(n_vit, static_cast<size_t>(2));
+        ASSERT_EQ(n_mlp, static_cast<size_t>(2));
+        ggml_free(ctx);
+    }
+
+    // 3. Cross-Attention VisionResampler segment matching
+    {
+        const int E = 512, NH = 8, D = 64, NQ = 32, NKV = 128, PROJ = 256;
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* q_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NQ);
+        ggml_tensor* kv_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, E, NKV);
+        ggml_tensor* Q = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, E, E), q_in),
+                                                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E)), D, NH, NQ);
+        ggml_tensor* K = ggml_cast(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, E, E), kv_in),
+                                                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E)), D, NH, NKV), GGML_TYPE_F16);
+        ggml_tensor* V = ggml_cast(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, E, E), kv_in),
+                                                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E)), D, NH, NKV), GGML_TYPE_F16);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3),
+                                              ggml_permute(ctx, K, 0, 2, 1, 3),
+                                              ggml_permute(ctx, V, 0, 2, 1, 3),
+                                              nullptr, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+        ggml_tensor* ao = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, E, E),
+                                                     ggml_reshape_2d(ctx, fa, E, NQ)),
+                                   ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E));
+        ggml_tensor* ln = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, ao, 1e-6f),
+                                                 ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E)),
+                                   ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E));
+        ggml_tensor* out = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, E, PROJ), ln);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 1024, false);
+        ggml_build_forward_expand(gf, out);
+
+        std::vector<VisionGraphSegment> segs;
+        ASSERT_TRUE(plan_vision_graph_segments(gf, segs));
+        ASSERT_EQ(segs.size(), static_cast<size_t>(1));
+        ASSERT_TRUE(segs[0].kind == VisionGraphSegment::Kind::VisionResampler);
+        ASSERT_EQ(segs[0].resampler.num_queries, static_cast<uint32_t>(NQ));
+        ASSERT_EQ(segs[0].resampler.num_kv, static_cast<uint32_t>(NKV));
+        ASSERT_EQ(segs[0].resampler.out_dim, static_cast<uint32_t>(PROJ));
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

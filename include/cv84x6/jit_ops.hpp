@@ -153,19 +153,25 @@ struct PosEmbedBilinearConfig {
 // Input QKV: [S, 3 * n_heads * head_dim] BF16 (Q at +0, K at +H, V at +2H)
 // Output:    [S, n_heads * head_dim] BF16
 struct VisionAttentionConfig {
-    uint32_t S = 196;           // Dynamic patch count (>= 1)
-    uint32_t n_heads = 16;      // Multiple of 4 (4 cores)
-    uint32_t head_dim = 64;     // Multiple of 16 (rotary_dim = head_dim)
+    uint32_t S = 196;           // Query sequence length (>= 1)
+    uint32_t S_kv = 0;          // KV sequence length (0 = self-attention == S; >0 = cross-attention)
+    uint32_t n_heads = 16;      // Multiple of num_cores
+    uint32_t head_dim = 64;     // Multiple of 8
+    bool apply_rope = true;     // False skips 2D Vision RoPE (discrete pos embd / cross-attention)
+    bool qkv_planar = false;    // True when Q/K/V are 3 contiguous planar slabs [S, H], [S_kv, H], [S_kv, H]
+    float attn_scale = 0.0f;    // 0.0 = 1/sqrt(head_dim)
 
     uint8_t tag_act = 4;
-    uint64_t offset_qkv = 0;      // [S, 3 * H] BF16
+    uint64_t offset_qkv = 0;      // [S, 3*H] BF16 (interleaved) or Q [S, H] BF16 (when qkv_planar)
+    uint64_t offset_k_in = 0;     // K [S_kv, H] BF16 when qkv_planar (0 -> offset_qkv + S*H*2)
+    uint64_t offset_v_in = 0;     // V [S_kv, H] BF16 when qkv_planar (0 -> offset_k_in + S_kv*H*2)
     uint64_t offset_k_rot = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
     uint64_t offset_v_pad = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
     uint64_t offset_out = 0;      // [S, H] BF16
 
     uint8_t tag_rope_mask = 10;
-    uint64_t offset_rope_cos = 0;   // [S, head_dim / 2] F32
-    uint64_t offset_rope_sin = 0;   // [S, head_dim / 2] F32
+    uint64_t offset_rope_cos = 0;   // [S, head_dim / 2] F32 (used when apply_rope == true)
+    uint64_t offset_rope_sin = 0;   // [S, head_dim / 2] F32 (used when apply_rope == true)
     uint64_t offset_tail_mask = 0;  // [1, B_kv_align] F32 (0 for valid tail slots, -1e9 for padded)
 
     bool emit_end_barrier = true;
@@ -205,10 +211,10 @@ struct ResidualAddConfig {
 };
 
 // Generic 4-Core 1D F32 Bias Add: out[m, n] = bf16(fp32(in[m, n]) + bias_f32[n])
-// Supports in-place (offset_input == offset_output) and arbitrary N (multiple of 16).
+// Supports in-place (offset_input == offset_output) and arbitrary N > 0.
 struct BiasAddConfig {
     uint32_t M = 1;
-    uint32_t N = 1024; // Multiple of 16
+    uint32_t N = 1024;
 
     uint8_t tag_input = 4;
     uint8_t tag_bias = 9;
@@ -268,7 +274,8 @@ struct GqaAttentionConfig {
     bool rope_interleaved = false; // false = NEOX half-split (Qwen2/3/3.5); true = adjacent pairs (Llama 3)
     float attn_scale = 0.0f;   // 0.0 = 1/sqrt(head_dim)
     bool has_qk_norm = true;
-    bool attn_output_gate = false; // Qwen3.5: q_proj outputs interleaved [Q, Gate] per head; out *= sigmoid(Gate)
+    bool attn_output_gate = false;          // out *= sigmoid(Gate) (interleaved in Q or separate attn_gate buffer)
+    bool attn_output_gate_separate = false; // True when Gate lives in offset_attn_gate [M, q_dim] instead of interleaved in Q
     float rms_eps = 1e-6f;
 
     // Continuous Batching / Multi-Sequence support (100% backward compatible when n_streams==1)
@@ -321,6 +328,7 @@ struct GqaAttentionConfig {
     uint8_t tag_v = 4;
     uint8_t tag_out = 4;
     uint64_t offset_q = 0;
+    uint64_t offset_attn_gate = 0; // [M, q_dim] BF16 in tag_q when attn_output_gate_separate
     uint64_t offset_k = 0;
     uint64_t offset_v = 0;
     uint64_t offset_out = 0;

@@ -1425,6 +1425,115 @@ TEST_CASE(moe_eu_padded_batched_routing) {
     expect_failure<std::domain_error>(bucket);
 }
 
+TEST_CASE(moe_topk16_160_experts_sigmoid_bias_scale_and_shared_expert) {
+    const uint32_t E = 160u;
+    const uint32_t K = 16u;
+    const uint32_t H = 2048u;
+    const uint32_t FFN_EXP = 512u;
+
+    // 1. Verify sliced on-chip gather layout fits 16-bit hardware stride
+    MoeSlicedWeightLayout gate_sl, down_sl;
+    ASSERT_TRUE(plan_moe_sliced_weight_layout(FFN_EXP, H, E, 4u, 32u, 0u, gate_sl));
+    ASSERT_TRUE(plan_moe_sliced_weight_layout(H, FFN_EXP, E, 4u, 32u, 0u, down_sl));
+    ASSERT_TRUE(gate_sl.enabled() && down_sl.enabled());
+    ASSERT_TRUE(gate_sl.w0_exp_stride / 4u <= 65535u);
+    ASSERT_TRUE(down_sl.w0_exp_stride / 4u <= 65535u);
+
+    // 2. Host routing check: Sigmoid + exp_probs_b + normalize + weights_scale
+    MoeRoutingParams rp;
+    rp.n_experts = E;
+    rp.top_k = K;
+    rp.gating_func = MoeGatingFunc::Sigmoid;
+    rp.normalize_weights = true;
+    rp.weights_scale = 3.66f;
+    std::vector<float> logits(4u * E);
+    std::vector<float> bias(E);
+    for (uint32_t i = 0; i < E; ++i) bias[i] = 0.005f * static_cast<float>(i % 17u);
+    for (uint32_t m = 0; m < 4u; ++m) {
+        for (uint32_t e = 0; e < E; ++e) {
+            logits[m * E + e] = -1.0f + 0.02f * static_cast<float>((e * 7u + m * 13u) % E);
+        }
+    }
+    auto route = moe_route_tokens(logits.data(), 4u, rp, true, bias.data(), 64u);
+    ASSERT_EQ(route.expert_ids.size(), 4u * K);
+    for (uint32_t m = 0; m < 4u; ++m) {
+        double wsum = 0.0;
+        for (uint32_t s = 0; s < K; ++s) {
+            ASSERT_TRUE(route.expert_ids[m * K + s] < E);
+            wsum += route.expert_weights[m * K + s];
+        }
+        ASSERT_NEAR(static_cast<float>(wsum), rp.weights_scale, 1e-3f);
+    }
+
+    // 3. On-chip Router Top-K=16 + On-chip Decode FFN (with ungated shared expert)
+    {
+        MultiCoreCmdBuffer cmd;
+        uint16_t msg = 0x18;
+        MoeRouterTopKConfig rcfg;
+        rcfg.M = 1;
+        rcfg.hidden_size = H;
+        rcfg.n_experts = E;
+        rcfg.top_k = K;
+        rcfg.gating_func = MoeGatingFunc::Sigmoid;
+        rcfg.has_exp_probs_bias = true;
+        rcfg.normalize_weights = true;
+        rcfg.weights_scale = 3.66f;
+        uint32_t rpeak = emit_moe_router_topk_4core(cmd, rcfg, msg);
+        ASSERT_TRUE(rpeak > 0 && rpeak <= kLaneSize);
+
+        MoeFfnOnChipDecodeConfig dcfg;
+        dcfg.hidden_size = H;
+        dcfg.ffn_exp_size = FFN_EXP;
+        dcfg.top_k = K;
+        dcfg.group_size = 32;
+        dcfg.gate_bits = 4; dcfg.up_bits = 4; dcfg.down_bits = 4;
+        dcfg.gate_sliced = gate_sl;
+        dcfg.up_sliced = gate_sl;
+        dcfg.down_sliced = down_sl;
+        dcfg.has_shared_expert = true;
+        dcfg.has_shared_gate = false;
+        dcfg.ffn_shexp_size = FFN_EXP;
+        dcfg.shexp_gate_bits = 4; dcfg.shexp_up_bits = 4; dcfg.shexp_down_bits = 4;
+        uint32_t dpeak = emit_moe_ffn_decode_onchip_4core(cmd, dcfg, msg);
+        ASSERT_TRUE(dpeak > 0 && dpeak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 50u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 50u);
+        }
+    }
+
+    // 4. Prefill FFN with top_k=16 + ungated shared expert
+    {
+        MultiCoreCmdBuffer cmd;
+        MoeFfnPrefillConfig pcfg;
+        pcfg.M = 4;
+        pcfg.hidden_size = H;
+        pcfg.ffn_exp_size = FFN_EXP;
+        pcfg.gate_bits = 4; pcfg.up_bits = 4; pcfg.down_bits = 4;
+        pcfg.stride_gate = FFN_EXP * 1152u;
+        pcfg.stride_up = FFN_EXP * 1152u;
+        pcfg.stride_down = H * 288u;
+        pcfg.has_shared_expert = true;
+        pcfg.has_shared_gate = false;
+        pcfg.ffn_shexp_size = FFN_EXP;
+        auto scr = plan_moe_scratch_layout(4u, H, FFN_EXP, K, FFN_EXP);
+        pcfg.offset_packed_in = scr.packed_in;
+        pcfg.offset_packed_swiglu = scr.packed_swiglu;
+        pcfg.offset_packed_out = scr.packed_out;
+        pcfg.offset_shexp_swiglu = scr.shexp_swiglu;
+        pcfg.offset_shexp_out = scr.shexp_out;
+        pcfg.offset_shexp_gate_f = scr.shexp_gate_f;
+        uint32_t ppeak = emit_moe_ffn_prefill_4core(cmd, pcfg, route);
+        ASSERT_TRUE(ppeak > 0 && ppeak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20u);
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_moe");
 }

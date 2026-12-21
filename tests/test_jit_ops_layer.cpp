@@ -1499,6 +1499,96 @@ TEST_CASE(test_ncore_ops_and_layers_1_2_4_cores) {
     }
 }
 
+TEST_CASE(separate_attn_gate_and_non_rope_vision_attn_1_2_4_cores) {
+    // 1. Separate attention output gate projection across Decode, CB, Prefill, 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        for (uint32_t M : {1u, 4u, 32u}) {
+            const uint32_t H = 512, FFN = 1024, NH = 8, NKV = 2, D = 64;
+            auto neuron = plan_neuron_layout(M, H, FFN, NH, NKV, D,
+                                             /*attn_output_gate=*/false, 0, 0, 0,
+                                             /*allocate_gate_up=*/true,
+                                             /*separate_attn_gate=*/true);
+            ASSERT_TRUE(neuron.attn_gate != 0u);
+            ASSERT_TRUE(neuron.k >= neuron.attn_gate + static_cast<uint64_t>(M) * NH * D * 2ULL);
+
+            TransformerLayerConfig cfg;
+            cfg.M = M;
+            cfg.hidden_size = H;
+            cfg.ffn_size = FFN;
+            cfg.n_heads = NH;
+            cfg.n_kv_heads = NKV;
+            cfg.head_dim = D;
+            cfg.kv_bucket = 64;
+            cfg.max_seq = 512;
+            cfg.attn_output_gate = true;
+            cfg.attn_output_gate_separate = true;
+            cfg.has_attn_gate_bias = (M == 1u);
+            cfg.neuron = neuron;
+            cfg.rope_mask = plan_rope_mask_layout(M, D, 64);
+
+            auto cmd = jit_transformer_layer_4core(cfg, nc);
+            bool saw_gate_w = false, saw_gate_b = false;
+            for (const auto& sl : cmd.patch_table()) {
+                if (sl.role == PatchRole::Weight && sl.slot_id == kSlotAttnGateProj) saw_gate_w = true;
+                if (sl.role == PatchRole::Bias && sl.slot_id == kSlotAttnGateBias) saw_gate_b = true;
+            }
+            ASSERT_TRUE(saw_gate_w);
+            ASSERT_EQ(saw_gate_b, cfg.has_attn_gate_bias);
+
+            LayerWeightOffsets w;
+            w.attn_norm_w = 0x1000; w.q_w = 0x2000; w.q_q = 0x3000;
+            w.attn_gate_w = 0x4000; w.attn_gate_q = 0x5000; w.attn_gate_b = 0x6000;
+            w.k_w = 0x7000; w.k_q = 0x8000; w.v_w = 0x9000; w.v_q = 0xA000;
+            w.o_w = 0xB000; w.o_q = 0xC000; w.ffn_norm_w = 0xD000;
+            w.gate_w = 0xE000; w.gate_q = 0xF000; w.up_w = 0x10000; w.up_q = 0x11000;
+            w.down_w = 0x12000; w.down_q = 0x13000;
+            MultiCoreCmdBuffer patched = cmd;
+            ASSERT_TRUE(patch_layer_cmd_buffer(patched, w, 0x20000, 0x30000) > 20u);
+            // Rollback bit-exact check
+            patch_layer_cmd_buffer(patched, LayerWeightOffsets{}, 0, 0);
+            for (uint32_t c = 0; c < nc; ++c) {
+                ASSERT_TRUE(patched.core(c).gdma_bytes() == cmd.core(c).gdma_bytes());
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+            }
+        }
+    }
+
+    // 2. Non-RoPE planar Q/K/V Vision Attention (self-attn & cross-attn S_kv != S, D=72 & D=64)
+    for (uint32_t D : {64u, 72u}) {
+        for (bool cross : {false, true}) {
+            const uint32_t S_q = cross ? 64u : 196u;
+            const uint32_t S_kv = 196u;
+            const uint32_t NH = 16u;
+            uint32_t s_kv_pad = 0, b_kv = 0;
+            plan_vision_attention_scratch(S_kv, D, s_kv_pad, b_kv);
+            ASSERT_TRUE(s_kv_pad >= S_kv && b_kv > 0);
+
+            MultiCoreCmdBuffer cmd;
+            VisionAttentionConfig va;
+            va.S = S_q;
+            va.S_kv = S_kv;
+            va.n_heads = NH;
+            va.head_dim = D;
+            va.apply_rope = false;
+            va.qkv_planar = true;
+            va.attn_scale = 1.0f / std::sqrt(static_cast<float>(D));
+            va.offset_qkv = 0;
+            va.offset_k_in = cross ? (static_cast<uint64_t>(S_q) * NH * D * 2ULL) : 0ULL;
+            va.offset_v_in = cross ? (va.offset_k_in + static_cast<uint64_t>(S_kv) * NH * D * 2ULL) : 0ULL;
+            va.offset_k_rot = 0x400000ULL;
+            va.offset_v_pad = 0x800000ULL;
+            va.offset_out = 0xC00000ULL;
+            uint32_t peak = emit_vision_attention_4core(cmd, va);
+            ASSERT_TRUE(peak > 0 && peak <= kLaneSize);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 10u);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 10u);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_ops_layer");
 }

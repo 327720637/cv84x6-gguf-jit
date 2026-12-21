@@ -185,13 +185,16 @@ void partition_n_cores(uint32_t N, uint32_t num_cores,
         out_len[c] = 0;
     }
     uint32_t pos = 0;
-    if (N >= num_cores * kNpuNum && (N % kNpuNum) == 0) {
-        // Keep each core's N slice a multiple of 16 (NPU_NUM) for 100% lane efficiency
+    if (N >= num_cores * kNpuNum) {
+        // Keep cores [0..num_cores-2] at full 16-lane multiples and place any unaligned
+        // N-tail (N % 16) on the final core so core start offsets remain 16-aligned.
         uint32_t blocks = N / kNpuNum;
+        uint32_t tail = N % kNpuNum;
         uint32_t base = blocks / num_cores;
         uint32_t rem = blocks % num_cores;
         for (uint32_t c = 0; c < num_cores; ++c) {
             uint32_t len = (base + (c < rem ? 1u : 0u)) * kNpuNum;
+            if (c + 1u == num_cores) len += tail;
             out_start[c] = pos;
             out_len[c] = len;
             pos += len;
@@ -2114,8 +2117,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
 
 uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                 const Bf16MatMulConfig& cfg) {
-    if (cfg.M == 0 || cfg.K == 0 || cfg.N == 0 || (cfg.K % 16u) != 0 || (cfg.N % 16u) != 0) {
-        throw std::invalid_argument("Bf16MatMulConfig: M>0 and K,N must be multiples of 16");
+    if (cfg.M == 0 || cfg.K == 0 || cfg.N == 0 || (cfg.K % 16u) != 0) {
+        throw std::invalid_argument("Bf16MatMulConfig: M,N>0 and K must be a multiple of 16");
     }
 
     const uint32_t num_cores = cmd_buf.num_cores();

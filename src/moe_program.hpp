@@ -58,7 +58,8 @@ struct MoeProgramKey {
         k.fields = {
             cfg.is_gdn, cfg.gdn_num_k_heads, cfg.gdn_num_v_heads, cfg.gdn_head_dim,
             cfg.gdn_conv_kernel, cfg.gdn_alpha_is_bf16, cfg.gdn_beta_is_bf16,
-            cfg.attn_output_gate, cfg.has_qk_norm, cfg.has_full_qk_norm, cfg.rope_interleaved,
+            cfg.attn_output_gate, cfg.attn_output_gate_separate, cfg.has_attn_gate_bias,
+            cfg.has_qk_norm, cfg.has_full_qk_norm, cfg.rope_interleaved,
             cfg.has_q_bias, cfg.has_k_bias, cfg.has_v_bias, cfg.has_o_bias,
             router.n_experts, router.weight_is_quantized, router.weight_bits,
             router.group_size, router.sym_zp_bf16, router.apply_gating_on_npu,
@@ -94,6 +95,10 @@ struct MoeProgramKey {
             }
         } else {
             weights.insert(weights.end(), {&w.q_w, &w.q_q, &w.k_w, &w.k_q, &w.v_w, &w.v_q, &w.o_w, &w.o_q});
+            if (cfg.attn_output_gate && cfg.attn_output_gate_separate) {
+                weights.insert(weights.end(), {&w.attn_gate_w, &w.attn_gate_q});
+                if (cfg.has_attn_gate_bias) weights.push_back(&w.attn_gate_b);
+            }
             if (cfg.has_qk_norm) weights.insert(weights.end(), {&w.q_norm_w, &w.k_norm_w});
             if (cfg.has_q_bias) weights.push_back(&w.q_b);
             if (cfg.has_k_bias) weights.push_back(&w.k_b);
