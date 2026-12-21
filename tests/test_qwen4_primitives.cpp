@@ -889,6 +889,66 @@ TEST_CASE(qsa_sentinel_n_kv_strict_exclusion_and_256b_aligned_sparse_fa) {
     }
 }
 
+TEST_CASE(hc_mix_and_combine_fused_124_cores_all_quants) {
+    for (const auto& topo : all_topologies()) {
+        for (uint32_t M : {1u, 4u, 32u, 512u}) {
+            for (uint32_t bits : {4u, 5u, 6u, 8u}) {
+                for (bool has_inj : {true, false}) {
+                    MultiCoreCmdBuffer cmd(topo);
+                    HcMixConfig mc;
+                    mc.M = M;
+                    mc.hidden_size = 2048;
+                    mc.hc_mult = 4;
+                    mc.hc_low_rank = 256;
+                    mc.group_size = 32;
+                    mc.down_bits = bits;
+                    mc.up_bits = bits;
+                    mc.inject_bits = bits;
+                    mc.down_sym_zp = (bits == 8u) ? kSymZpQ8_0 : 0u;
+                    mc.up_sym_zp = (bits == 8u) ? kSymZpQ8_0 : 0u;
+                    mc.inject_sym_zp = (bits == 8u) ? kSymZpQ8_0 : 0u;
+                    mc.has_inject = has_inj;
+                    mc.skip_grouped_rmsnorm = has_inj;
+                    mc.emit_end_barrier = true;
+                    verify_cmd_valid(cmd, emit_hc_mix_4core(cmd, mc));
+                }
+            }
+            for (bool fuse_norm : {true, false}) {
+                MultiCoreCmdBuffer cmd(topo);
+                HcCombineConfig cc;
+                cc.M = M;
+                cc.hidden_size = 2048;
+                cc.hc_mult = 4;
+                cc.fuse_next_rmsnorm = fuse_norm;
+                cc.emit_end_barrier = true;
+                verify_cmd_valid(cmd, emit_hc_combine_4core(cmd, cc));
+            }
+        }
+    }
+}
+
+TEST_CASE(qsa_single_row_selector_matches_group_selector) {
+    std::mt19937 rng(2026);
+    const uint32_t n_pool = 1024u, kpool = 4u, top_k = 2048u, capacity = 4096u;
+    std::vector<float> scores(n_pool);
+    std::vector<int32_t> pool_idxs(n_pool * kpool);
+    std::vector<int32_t> tail_idxs(kpool - 1u);
+    for (uint32_t p = 0; p < n_pool; ++p) {
+        scores[p] = (p % 17u == 0u) ? -1e9f : ((p % 11u == 0u) ? -0.0f : static_cast<float>(int32_t(rng() % 50) - 25) * 0.1f);
+        for (uint32_t k = 0; k < kpool; ++k) {
+            pool_idxs[p * kpool + k] = (k == 3u && p % 19u == 0u) ? int32_t(capacity) : int32_t((p * kpool + k) % capacity);
+        }
+    }
+    tail_idxs = {4093, 4094, int32_t(capacity)};
+    const auto ref = qsa_select_top_k_groups(scores.data(), pool_idxs.data(), tail_idxs.data(),
+                                             1u, n_pool, kpool, top_k, capacity, 1u);
+    std::vector<uint64_t> order;
+    std::vector<uint32_t> cells;
+    detail::select_qsa_single_row(scores.data(), pool_idxs.data(), tail_idxs.data(),
+                                  n_pool, kpool, top_k, capacity, order, cells);
+    ASSERT_TRUE(cells == ref[0].cells);
+}
+
 int main() {
     return test_fw::run_all("test_qwen4_primitives");
 }

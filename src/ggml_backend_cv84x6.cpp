@@ -1181,7 +1181,7 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type,
                                                         : static_cast<const void*>(part.scale_zp.data());
             std::memcpy(dst + q + r * qb, scales, nr * qb);
         }
-    });
+    }, detail::WorkerPool::host_workers());
     ion.flush(base, total);
     return true;
 }
@@ -2505,7 +2505,8 @@ struct Cv84x6BackendContext {
     // Sparse prefill changes physical indices every group, but not the operation shape.
     using SparseKey = std::array<uint64_t, 12>;
     detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_gdn_plans{64, 128u << 20};
-    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_stage_plans{64, 96u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_shexp_plans{128, 64u << 20};
+    detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_stage_plans{128, 128u << 20};
     detail::BoundedCache<SparseKey, detail::StaticProgram, ShapeHash> sparse_fa_plans{96, 96u << 20};
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)

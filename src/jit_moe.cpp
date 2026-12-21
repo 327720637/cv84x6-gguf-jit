@@ -938,11 +938,9 @@ MoeRouteResult moe_route_tokens(const float* scores_f32,
     };
 
     if (M >= 64u) {
-        uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
-        partition_cores(M, kCoreNum, m_start, m_len, false);
-        get_moe_4core_pool().run_4core([&](uint32_t c) {
-            process_range(m_start[c], m_start[c] + m_len[c]);
-        });
+        get_moe_4core_pool().parallel_for(M, 32u, [&](size_t b, size_t e) {
+            process_range(static_cast<uint32_t>(b), static_cast<uint32_t>(e));
+        }, detail::WorkerPool::host_workers());
     } else {
         process_range(0u, M);
     }
@@ -4204,6 +4202,52 @@ uint32_t emit_moe_shared_expert_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         dm.emit_barriers = false;
         auto ti = emit_dq2_matmul_4core(cmd_buf, dm);
         peak_lmem = std::max(peak_lmem, ti.peak_lmem_bytes_per_lane);
+    }
+
+    if (cfg.apply_shared_gate_to_out && cfg.has_shared_gate) {
+        cmd_buf.emit_all_cores_barrier(next_msg());
+        uint32_t h_start[kCoreNum] = {0}, h_len[kCoreNum] = {0};
+        partition_cores(cfg.hidden_size, num_cores, h_start, h_len, /*prefer_multiple_16=*/true);
+        const uint32_t max_h = *std::max_element(h_len, h_len + num_cores);
+        uint32_t tm_cap = std::min<uint32_t>(cfg.M, 64u);
+        auto calc_sz = [&](uint32_t tm) -> uint32_t {
+            return align64(div_up(tm, kNpuNum) * align_up(max_h, 16u) * 2u) +
+                   align64(div_up(tm, kNpuNum) * align_up(max_h, 8u) * 4u) +
+                   align64(div_up(tm, kNpuNum) * kEuBytes);
+        };
+        while (tm_cap > 16u && calc_sz(tm_cap) > kLaneSize) {
+            tm_cap = std::max<uint32_t>(16u, tm_cap / 2u);
+        }
+        const uint32_t y_bf = 0u;
+        const uint32_t y_f  = y_bf + align64(div_up(tm_cap, kNpuNum) * align_up(max_h, 16u) * 2u);
+        const uint32_t g_f  = y_f  + align64(div_up(tm_cap, kNpuNum) * align_up(max_h, 8u) * 4u);
+        const uint32_t end_a = g_f + align64(div_up(tm_cap, kNpuNum) * kEuBytes);
+        peak_lmem = std::max(peak_lmem, end_a);
+        if (end_a > kLaneSize) {
+            throw std::runtime_error("emit_moe_shared_expert_prefill_4core: gate scale LMEM overflow");
+        }
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            if (h_len[c] == 0) continue;
+            auto& st = cmd_buf.core(c);
+            const uint32_t hl = h_len[c];
+            const uint32_t h0 = h_start[c];
+            for (uint32_t m_off = 0; m_off < cfg.M; m_off += tm_cap) {
+                const uint32_t tm = std::min(tm_cap, cfg.M - m_off);
+                st.emit_dma_tensor(make_s2l_2d(tm, 1u, 1u, DmaFormat::Fp32,
+                                               cfg.tag_act,
+                                               cfg.offset_shexp_gate_f + static_cast<uint64_t>(m_off) * 4ULL,
+                                               g_f));
+                const uint64_t y_off = cfg.offset_shexp_out +
+                    (static_cast<uint64_t>(m_off) * cfg.hidden_size + h0) * 2ULL;
+                st.emit_dma_tensor(make_s2l_2d(tm, hl, cfg.hidden_size, DmaFormat::Bf16,
+                                               cfg.tag_act, y_off, y_bf));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, hl, y_f, y_bf);
+                emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, tm, hl, y_f, y_f, g_f);
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, hl, y_bf, y_f);
+                st.emit_dma_tensor(make_l2s_2d(tm, hl, cfg.hidden_size, DmaFormat::Bf16,
+                                               y_bf, cfg.tag_act, y_off));
+            }
+        }
     }
 
     if (cfg.emit_end_barrier) {
