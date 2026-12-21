@@ -46,7 +46,7 @@ TEST_CASE(test_synthetic_bpe_bytes_merges_and_special_tokens) {
     }
 
     // Add merged tokens: "he", "ll", "lo", "hello", "Ġworld"
-    std::string sp = b2u[' '];
+    std::string sp = b2u[static_cast<unsigned char>(' ')];
     vocab.push_back("he"); ttypes.push_back(1);
     vocab.push_back("ll"); ttypes.push_back(1);
     vocab.push_back("hel"); ttypes.push_back(1);
