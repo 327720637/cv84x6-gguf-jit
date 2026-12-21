@@ -3,7 +3,7 @@
 本文档统一收录 **`cv84x6-gguf-jit`**（零改动上游 `llama.cpp v1.2.0` + `libggml-cv84x6.so`）在 **CV84X6（BM1684X2）64GB 四核开发板**上已实测通过的**开源社区原版 GGUF 模型**，涵盖上游源链接、文件规格、单路 Release 服务性能（512–8K）、1–8 路并发合批性能（1K+128）、多模态 ViT、Embedding/Reranking 与官方精度基准。
 
 > **收录口径**：
-> - 代码基线：`zzttzzmyswy/cv84x6-gguf-jit` `origin/main@795dd50`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复）；上游 `llama.cpp v1.2.0`（`7b923e60`，0 改动）。
+> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复）；上游 `llama.cpp v1.2.0`（`7b923e60`，0 改动）。
 > - **仅收录公开开源社区原版权重**，可直接从对应 HuggingFace / ModelScope 仓库下载后零编译直跑。
 > - 全部性能数据均为 **Release 正式模式**（关闭 `CV84X6_POISON_ION_MIB`、关闭 dev 全词表校验、关闭跨请求前缀复用 `--cache-ram 0`、4 核满载、`fallback=0`）。
 
@@ -43,7 +43,7 @@
 
 ## 2. 主力对话模型单路 Release 服务性能（512 – 8K，128 token 输出）
 
-> 统一测试口径：CV84X6 4 核，Release 单路 `llama-server --backend-sampling --cache-ram 0`，模型已加载，输出 128 tokens，关闭 MTP 与跨请求提示复用。其中 `512/2K/4K/8K` 来自 `MYS-3645` 最新 Release 峰值复测（`Qwen4` 采用 PR #35 修复后全部 `4/4` 逐位一致的最新复测结果），`1K (1024)` 来自 `MYS-3658` Release `B=1` 实测。
+> 统一测试口径：CV84X6 4 核，Release 单路 `llama-server --backend-sampling --cache-ram 0`，模型已加载，输出 128 tokens，关闭 MTP 与跨请求提示复用。其中 `512/2K/4K/8K` 来自 PR #31 最新 Release 峰值复测（`Qwen4` 采用 PR #35 修复后全部 `4/4` 逐位一致的最新复测结果），`1K (1024)` 来自 PR #35 Release `B=1` 实测。
 
 ### 2.1 首词延迟 TTFT（秒，越低越好）
 

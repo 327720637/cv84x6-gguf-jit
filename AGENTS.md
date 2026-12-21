@@ -1,6 +1,6 @@
 # AGENTS.md — `cv84x6-gguf-jit` Code Agent 开发指南与工程红线
 
-本文件面向在 `zzttzzmyswy/cv84x6-gguf-jit` 仓库工作的自动化编码 Agent 与研发工程师。改动代码前请先通读本指南并严格遵守每条硬件、精度与仓库边界约束。
+本文件面向在 `zfsopv/cv84x6-gguf-jit` 仓库工作的自动化编码 Agent 与研发工程师。改动代码前请先通读本指南并严格遵守每条硬件、精度与仓库边界约束。
 
 ---
 

@@ -80,8 +80,8 @@ def fmt_row(name: str, m: dict) -> str:
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--bf16-gt", default="/tmp/cv84x6_gguf_q35/bf16_gt_32pos.npy")
-    ap.add_argument("--intel-fp32", default="/mnt/sda3/cv84x6_work_lossless_2a/pytorch_ref/qwen3.5-4b-128k/logits_ref_32pos.npy")
-    ap.add_argument("--fused4-npu", default="/mnt/sda3/cv84x6_work_lossless_2a/results/qwen3.5-4b-128k/logits_dev_32pos.npy")
+    ap.add_argument("--intel-fp32", default="")
+    ap.add_argument("--fused4-npu", default="")
     ap.add_argument("--gguf-fp32", default="/tmp/cv84x6_gguf_q35/gguf_fp32_32pos.bin")
     ap.add_argument("--gguf-jit-base", default="/tmp/cv84x6_gguf_q35/npu_32pos.bin")
     ap.add_argument("--gguf-jit-opt", default="/tmp/cv84x6_gguf_q35/npu_opt_32pos.bin")

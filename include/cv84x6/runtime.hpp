@@ -14,7 +14,7 @@
 
 namespace cv84x6 {
 
-// TPU coprocessor firmware msgfifo payload ceiling (observed in MYS-3626: 8192 B per 4-core call)
+// TPU coprocessor firmware msgfifo payload ceiling (8192 B per 4-core call)
 constexpr size_t kMaxMultiFullnetPayloadBytes = 8192;
 
 struct TensorBinding {

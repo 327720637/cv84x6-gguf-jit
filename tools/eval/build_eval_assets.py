@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate deterministic evaluation assets for MYS-3631:
+"""Generate deterministic evaluation assets for CV84X6 GGUF JIT:
   1. tools/eval/capability_suite.json (70 objective auto-graded items:
        24 Math + 28 EN/ZH MCQ + 12 Python Code with unit tests + 6 Long-Context NIAH 2K/4K)
   2. tools/eval/ppl_corpus.txt & tools/eval/ppl_tokens.txt (exact 2,048-token EN+ZH continuous corpus)
@@ -315,7 +315,7 @@ def main():
     all_items = math_items + mcq_items + code_items + niah_items
 
     suite = {
-        "name": "MYS-3631 Qwen3.5-4B Objective Capability Eval Suite",
+        "name": "CV84X6 Qwen3.5-4B Objective Capability Eval Suite",
         "total_items": len(all_items),
         "counts": {
             "math": len(math_items),

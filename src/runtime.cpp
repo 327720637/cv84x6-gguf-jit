@@ -302,7 +302,7 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
                                  ") failed: status=" + std::to_string(st));
     }
 
-    // Safe firmware key-table initialization via official d2d path (MYS-3626 discipline).
+    // Safe firmware key-table initialization via official d2d path.
     // NEVER call tpu_kernel_load_module_file or tpu_kernel_unload_module on libfirmware_core.so!
     {
         IonBuffer tmp0 = alloc_ion(4096);

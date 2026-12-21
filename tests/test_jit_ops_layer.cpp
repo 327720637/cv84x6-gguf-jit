@@ -987,7 +987,8 @@ TEST_CASE(test_28_layer_cmd_patching_and_multi_fullnet_payload) {
 
 TEST_CASE(test_parallel_repack_bit_exact_and_accuracy_helper) {
     // Check parallel repacker matches single-threaded bit-for-bit on real Qwen3 GGUF if available
-    const std::string gguf_path = "/home/zzt/workspace/cv84x2/mys_gguf_research/gguf/Qwen3-0.6B-Q4_K_M.gguf";
+    const char* env_path = std::getenv("CV84X6_TEST_GGUF_PATH");
+    const std::string gguf_path = env_path ? std::string(env_path) : std::string();
     std::ifstream probe(gguf_path);
     if (probe.good()) {
         GgufFile f;

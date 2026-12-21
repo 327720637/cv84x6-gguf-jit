@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Objective auto-grader for MYS-3631 Qwen3.5-4B 70-item capability suite.
+"""Objective auto-grader for CV84X6 Qwen3.5-4B 70-item capability suite.
 Grades Math (numeric), MCQ (A/B/C/D), Python Code (sandboxed subprocess assert execution),
 and Long-Context NIAH (2K/4K exact 6-digit passkey), plus per-item exact agreement vs Official BF16.
 """

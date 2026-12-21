@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host CPU PyTorch evaluator for MYS-3631:
+"""Host CPU PyTorch evaluator for CV84X6 GGUF JIT:
   1. Official Qwen/Qwen3.5-4B BF16: 2,048-token PPL + 70-item Greedy capability eval
   2. Intel/Qwen3.5-4B-int4-AutoRound (PyTorch FP32/BF16 dequant): 2,048-token PPL
   3. Unsloth Qwen3.5-4B-Q4_K_M.gguf (exact FP32 dequant in PyTorch): 2,048-token PPL
@@ -388,11 +388,13 @@ def main():
             # 2. Intel AutoRound INT4 (PyTorch dequant)
             print("=== Loading Intel/Qwen3.5-4B-int4-AutoRound ===", flush=True)
             m_int4 = load_intel_autoround(INTEL_INT4_DIR)
-            intel_ref0 = np.load("/mnt/sda3/cv84x6_work_lossless_2a/pytorch_ref/qwen3.5-4b-128k/logits_ref_32pos.npy")[0]
+            ref_npy = os.environ.get("CV84X6_INTEL_REF_32POS_NPY", "")
+            intel_ref0 = np.load(ref_npy)[0] if ref_npy and os.path.exists(ref_npy) else None
             with torch.no_grad():
                 lg_i0 = m_int4(input_ids=torch.tensor([pos0_toks]), use_cache=False).logits[0, -1].float().numpy()
-            cos_i0 = float(np.dot(intel_ref0, lg_i0) / (np.linalg.norm(intel_ref0) * np.linalg.norm(lg_i0)))
-            print(f"[Sanity] PyTorch Intel AutoRound vs logits_ref_32pos.npy pos0 cos={cos_i0:.6f}", flush=True)
+            if intel_ref0 is not None:
+                cos_i0 = float(np.dot(intel_ref0, lg_i0) / (np.linalg.norm(intel_ref0) * np.linalg.norm(lg_i0)))
+                print(f"[Sanity] PyTorch Intel AutoRound vs logits_ref_32pos.npy pos0 cos={cos_i0:.6f}", flush=True)
             ppl, nll, dt = eval_ppl_model(m_int4, toks)
             ppl_res["intel_autoround_fp32"] = {"ppl": ppl, "mean_nll": nll, "steps": len(toks) - 1, "sec": dt, "sanity_pos0_cos": cos_i0}
             print(f"[PPL] Intel AutoRound INT4 (PyTorch): PPL={ppl:.6f} mean_NLL={nll:.6f} ({dt:.1f}s)", flush=True)

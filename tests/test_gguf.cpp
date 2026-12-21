@@ -481,9 +481,11 @@ TEST_CASE(test_qwen35_real_gguf_if_present) {
 
 TEST_CASE(test_real_qwen3_06b_gguf_if_present) {
     const char* env_path = std::getenv("CV84X6_TEST_GGUF_PATH");
-    std::string path = env_path
-                           ? std::string(env_path)
-                           : "/home/zzt/workspace/cv84x2/mys_gguf_research/gguf/Qwen3-0.6B-Q4_K_M.gguf";
+    if (!env_path || env_path[0] == '\0') {
+        std::printf("    (skipping real GGUF check: set CV84X6_TEST_GGUF_PATH to enable)\n");
+        return;
+    }
+    std::string path(env_path);
     std::ifstream probe(path);
     if (!probe.good()) {
         std::printf("    (skipping real GGUF check: %s not present)\n", path.c_str());

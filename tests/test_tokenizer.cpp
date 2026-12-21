@@ -91,7 +91,8 @@ TEST_CASE(test_synthetic_bpe_bytes_merges_and_special_tokens) {
 }
 
 TEST_CASE(test_real_qwen3_gguf_tokenizer) {
-    const std::string gguf_path = "/home/zzt/workspace/cv84x2/mys_gguf_research/gguf/Qwen3-0.6B-Q4_K_M.gguf";
+    const char* env_path = std::getenv("CV84X6_TEST_GGUF_PATH");
+    const std::string gguf_path = env_path ? std::string(env_path) : std::string();
     std::ifstream probe(gguf_path);
     if (!probe.good()) return;
 

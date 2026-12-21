@@ -163,4 +163,11 @@ tools/            独立 CLI、板端微验证与精度/并发评测脚本（too
 docs/             深度性能消融、量化布局审计与 QSA 复用技术报告
 AGENTS.md         给 Code Agent 的仓库开发提示词与工程红线
 MODELS.md         已测开源社区模型源链接、性能（单路 + 1-8 路并发）与精度总表
+LICENSE / NOTICE  Apache-2.0 开源协议与第三方许可声明
 ```
+
+---
+
+## 开源协议
+
+本项目基于 **[Apache License 2.0](LICENSE)** 开源（Copyright 2026 zetao.zhang `<zetao.zhang@sophgo.com>`）。第三方组件许可声明见 [NOTICE](NOTICE)（含内嵌 `stb_image.h` MIT / Public Domain 声明与树外对接 `ggml-org/llama.cpp` MIT 说明）。

@@ -1,0 +1,16 @@
+cv84x6-gguf-jit
+Copyright 2026 zetao.zhang (zfsopv) <zetao.zhang@sophgo.com>
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party Components:
+
+1. stb_image.h (include/cv84x6/third_party/stb_image.h)
+   Copyright (c) 2017 Sean Barrett
+   Dual-licensed under the MIT License or Public Domain (Unlicense).
+
+2. ggml-org/llama.cpp (external out-of-tree build-time headers / dynamic plugin ABI)
+   Copyright (c) The ggml authors
+   Licensed under the MIT License.
+   This repository builds an out-of-tree GGML backend plugin without modifying
+   upstream llama.cpp source code.
