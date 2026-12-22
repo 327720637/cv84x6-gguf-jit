@@ -10,7 +10,7 @@
    - 严禁引入 `tpu-mlir`、`libbmrt.so`、`SAIL`、`PyTorch`、`libgomp.so`（OpenMP）或任何预编译二进制指令 blob。
    - `libggml-cv84x6.so` 的 `readelf -d` 直接 `NEEDED` 仅允许包含 `libggml-base.so.1`、`libbmlib.so.0`（板端）及系统 C/C++ 标准库。
 2. **零侵入上游 GGML 前端（`llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp`）**：
-   - 上游 `llama.cpp v1.2.0`（commit `7b923e60`）及其他 GGML 前端（`whisper.cpp`、`stable-diffusion.cpp`）保持 **0 行源码修改**，本仓库所有能力必须通过 GGML Backend API v3 外置插件 `libggml-cv84x6.so`（`GGML_BACKEND_PATH`）交付。
+   - 上游 `llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp` 均保持 **0 行源码修改**（正式发版锁定的上游 Release Tag 与精确 Commit 统一记录在 `packaging/upstream.env`），本仓库所有能力必须通过 GGML Backend API v3/v4 外置动态插件 `libggml-cv84x6.so`（`GGML_BACKEND_PATH`）交付。
    - 严禁触碰同机其他独立仓库（`cv84x6-llm-server`、`tpu-mlir`、`llama.cpp`）。
 3. **纯拓扑 DAG 图匹配（禁止模型名硬编码）**：
    - `src/ggml_graph_plan.cpp` 及所有执行器必须**仅根据 GGML 算子拓扑、张量形状、量化类型与 `op_params`** 判定快路径，严禁通过 GGUF 模型名/架构字符串写特化分支（`if (model == "qwen3.6")` 等）。
@@ -23,7 +23,7 @@
 
 ## 2. 整体架构框架与代码地图
 
-本仓库按 4 个 CMake 目标明确分层：**`cv84x6_core`**（纯无设备依赖 ISA/GGUF/JIT 原语）→ **`cv84x6_ggml_plan`**（纯拓扑 GGML 图匹配与 MTP 生成，无设备依赖）→ **`cv84x6_runtime`**（`CV84X6_ENABLE_BMLIB` 裸 `bmlib`/ION/提交同步）→ **`ggml-cv84x6`**（GGML Backend API v3 插件，薄 C ABI 入口 `src/ggml_backend_cv84x6.cpp` + 模块化实现目录 `src/backend/`）。
+本仓库按 4 个 CMake 目标明确分层：**`cv84x6_core`**（纯无设备依赖 ISA/GGUF/JIT 原语）→ **`cv84x6_ggml_plan`**（纯拓扑 GGML 图匹配与 MTP 生成，无设备依赖）→ **`cv84x6_runtime`**（`CV84X6_ENABLE_BMLIB` 裸 `bmlib`/ION/提交同步）→ **`ggml-cv84x6`**（GGML Backend API v3/v4 插件，薄 C ABI 入口 `src/ggml_backend_cv84x6.cpp` + 模块化实现目录 `src/backend/`）。
 
 > **强制阅读**：编写、拆分或审查任何 C++17 代码前，必读 **[`skills/coding-standards/SKILL.md`](skills/coding-standards/SKILL.md)**（编译目标依赖图、模块拆分与命名、资源所有权表、RAII/并发/错误传播与提交规范）；改动后端插件必读 **[`skills/coding-standards/references/ggml-backend.md`](skills/coding-standards/references/ggml-backend.md)**（新增算子、派发优先级、MoE 拆解与缓存失效反例）。
 
@@ -35,7 +35,7 @@
 | **纯拓扑图计划与 MTP** | `cv84x6_ggml_plan`: `src/ggml_graph_plan.cpp`, `src/jit_mtp.cpp` | 纯拓扑/形状/类型/`op_params` 图匹配（0 模型名分支、0 设备依赖）与 MTP 指令生成 |
 | **裸 `bmlib` 运行时** | `cv84x6_runtime`: `include/cv84x6/runtime.hpp`, `src/runtime.cpp`, `src/engine.cpp`, `src/vision_encoder.cpp` | 64 位 `_u64` `IonBuffer` RAII（Cached `mmap` + DMA 一致性守卫）、`bm_set_core_affinity`、`bm_thread_sync_from_core`、`sg_api_multi_fullnet` 协议打包与独立推理引擎 |
 | **GGML 后端插件模块** | `ggml-cv84x6`: `src/ggml_backend_cv84x6.cpp`（薄 C 入口）+ `src/backend/{registry,device,buffer,context,capabilities,dispatch,graph_cache,fallback*,logits,dense*,bidir*,whisper*,sd*,qwen4}.cpp`, `src/backend/{moe,hc}/` | GGML Backend API v3/v4 插件注册、设备/缓冲/实例分层所有权、纯拓扑派发与指纹缓存、延迟 logits 读回、单算子回退与各模态执行器（已彻底消除 `.inl` 文本包含） |
-| **发版与双 `.deb` 打包** | `VERSION`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、双 `arm64` `.deb` 隔离打包与静态审计、22 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器双 `.deb` 验收 |
+| **发版与单一整合 `.deb` 打包** | `VERSION`, `packaging/upstream.env`, `packaging/check_upstream_releases.sh`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、三上游最新正式 Release 锁定清单与自动探测脚本、单一隔离 `arm64` `.deb`（内含三大未改上游 + 双 ABI v3/v4 插件）打包与静态审计、22 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器 6 步全生命周期验收 |
 | **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/run_upstream_plugin_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/上游 6 套插件测试/QEMU `.deb`/22 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
 | **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 18 组 Host CTest（含 G2/G3 `test_isa_verifier_emu`、49-op `test_ggml_op_parity`、`test_runtime_fault_inject`、`test_ggml_logits_readback`、`test_sd_backend_graph` 与全栈 JIT/后端回归） |
 | **演进路线与经验库** | `TODO.md`, `skills/README.md`, `skills/*/SKILL.md` | P0/P1/P2/P3 多前端与全类别模型适配总表（`TODO.md`）以及面向 Code Agent 的代码编写规范、算子适配、性能优化与多前端对接知识库（`skills/`） |
@@ -124,59 +124,69 @@ bash tools/ci_compliance_check.sh --mode pr --plugin build-evb/libggml-cv84x6.so
 
 ---
 
-## 6. Release 发版与双 `.deb` 打包规范（`v1.0.0` 起执行）
+## 6. Release 发版与单一整合 `.deb` 打包规范
 
-本仓库正式发行采用 **Debian `.deb` 双包模式**，所有发版必须严格遵守以下规范：
+自当前主干（`v1.1.0+` 发行线；首个历史版本 `v1.0.0` 为早期双 `.deb` 模式）起，本仓库正式发行统一采用 **单一自包含 `arm64` `.deb` 包模式（`cv84x6-gguf-jit_<VERSION>_arm64.deb`）**，一次性内置零改动上游 `llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp` 与双 ABI（v3/v4）`libggml-cv84x6.so` 外置插件，并支持从旧双包通过 APT 平滑升级。所有发版必须严格遵守以下规范：
 
-### 6.1 唯一版本源与不可覆盖原则
-- 仓库根目录 **`VERSION`** 为唯一版本源（SemVer，自 `1.0.0` 起步），`CMakeLists.txt` 与 `packaging/build_debs.sh` 统一从此文件读取，**严禁在源码、脚本或控制文件中多处硬编码版本号**。
-- Git Tag 与 GitHub Release 统一命名为 **`v<VERSION>`**（例如 `v1.0.0`）。每次影响发布产物的新版本必须递增 `VERSION` 并创建新 Tag，**严禁使用 `gh release upload --clobber` 覆盖已发布版本的资产或重打已公开 Tag**。
+### 6.1 唯一版本源、上游清单锁定与不可覆盖原则
+- 仓库根目录 **`VERSION`** 为唯一版本源（SemVer），`CMakeLists.txt` 与 `packaging/build_debs.sh` 统一从此文件读取，**严禁在源码、脚本或控制文件中多处硬编码版本号**。
+- **`packaging/upstream.env`** 为三大零改动上游 Release（`ggml-org/llama.cpp`、`ggml-org/whisper.cpp`、`leejet/stable-diffusion.cpp`）的唯一版本锁定清单（含仓库 URL、正式 Release Tag 与精确 40 位 Commit SHA），由 `packaging/build_debs.sh` 与 `.github/workflows/release-gate.yml` 统一加载。
+  - 发版前通过 **`bash packaging/check_upstream_releases.sh`**（支持 `--json` / `--update`，纯 Python 标准库）自动对比三大上游最新正式 Release（`llama.cpp` / `whisper.cpp` 自动过滤 `pre-release` 并要求 `v*` 正式 Tag；`stable-diffusion.cpp` 跟踪官方 `master-*` 正式 Release）；如需升级上游，必须经由 PR 更新 `packaging/upstream.env` 并通过完整 CI 后再打 Tag，确保构建 100% 可复现。
+- Git Tag 与 GitHub Release 统一命名为 **`v<VERSION>`**（例如 `v1.1.0`）。每次影响发布产物的新版本必须递增 `VERSION` 并创建新 Tag，**严禁使用 `gh release upload --clobber` 覆盖已发布版本的资产或重打已公开 Tag**。
 
-### 6.2 双 `arm64` `.deb` 包职责拆分
+### 6.2 单一整合 `arm64` `.deb` 包结构与双 ABI 分流设计
 
-| 产物文件名 | 包名与依赖 | 包含内容与许可 |
+| 产物文件名 | 包名与运行依赖 | 包含内容与许可 |
 |---|---|---|
-| `cv84x6-llama-cpp_<VERSION>_arm64.deb` | `cv84x6-llama-cpp`（`Depends: libc6 (>= 2.34), libstdc++6 (>= 11), libgcc-s1 (>= 3.0), libssl3 (>= 3.0.0)`） | 零改动上游 `ggml-org/llama.cpp v1.2.0`（`GGML_BACKEND_DL=ON`, `GGML_BACKEND_DIR=/opt/sophon/cv84x6-llama-cpp/lib`, `GGML_NATIVE=OFF`, `GGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod`, `LLAMA_OPENSSL=ON`）交叉编译的 11 个 `llama-*` 可执行文件与私有共享库；附上游 MIT `LICENSE` 与 `README.upstream` |
-| `libggml-cv84x6_<VERSION>_arm64.deb` | `libggml-cv84x6`（`Depends: cv84x6-llama-cpp (>= <VERSION>), sophon-soc-libsophon, libc6 (>= 2.34), libstdc++6 (>= 11)`） | 原生 CV84X6 4 核 NPU 外置插件 `libggml-cv84x6.so`（0 `libbmrt.so`、0 `libgomp.so`）；附 Apache-2.0 `LICENSE` 与 `NOTICE` |
+| `cv84x6-gguf-jit_<VERSION>_arm64.deb` | `cv84x6-gguf-jit`（`Depends: sophon-soc-libsophon, libc6 (>= 2.34), libstdc++6 (>= 11), libgcc-s1 (>= 3.0), libssl3 (>= 3.0.0)`） | ① 零改动 `llama.cpp`（11 个 `llama-*` + 私有库 + ABI v3 `libggml-cv84x6.so`，开启 OpenSSL HTTPS）；② 零改动 `whisper.cpp`（3 个 `whisper-*` + 私有库 + ABI v3 插件）；③ 零改动 `stable-diffusion.cpp`（2 个 `sd-*` + 私有库 + ABI v4 `GGML_MAX_NAME=160` `libggml-cv84x6.so`）；④ `bin/` 下 16 个极简 POSIX `exec` 路由包装器；⑤ `/usr/share/doc/cv84x6-gguf-jit/` 内附本仓 Apache-2.0 `LICENSE` & `NOTICE`、三大上游 MIT `LICENSE.*` 及 `README.upstream` |
 
-- 每次 Release 必须同时附带 `SHA256SUMS`（覆盖上述两个 `.deb` 文件）。
+- 每次 Release 必须同时附带 `SHA256SUMS`（覆盖单一 `.deb` 文件）。
+- **双 ABI（v3 / v4）透明共存**：`llama.cpp` 与 `whisper.cpp` 共用 GGML Backend API v3（`GGML_MAX_NAME=64`，默认 `libexec/whisper/lib/libggml-cv84x6.so` 相对软链至 `../../llama/lib/libggml-cv84x6.so`）；`stable-diffusion.cpp` 配套独立编制的 GGML Backend API v4（`GGML_MAX_NAME=160`）插件位于 `libexec/sd/lib/libggml-cv84x6.so`。`bin/` 下的 16 个路由包装器在 `GGML_BACKEND_PATH` 未设置或指向另一套内置 ABI 插件时自动切换至本套件对应 ABI 插件；若用户显式指向外部自定义测试 `.so`，则原样透传不覆盖。
 
 ### 6.3 目录隔离、全局环境与冲突互斥红线
-1. **统一隔离安装根目录**：全部可执行文件与私有共享库统一安装到 **`/opt/sophon/cv84x6-llama-cpp/{bin,lib}`**。
-   - 可执行文件设置 `RUNPATH=$ORIGIN/../lib`，上游共享库设置 `RUNPATH=$ORIGIN`，插件 `libggml-cv84x6.so` 设置 `RUNPATH=$ORIGIN:/opt/sophon/libsophon-current/lib`（严禁使用 `RPATH`）。
-   - **严禁向 `/usr/bin`、`/usr/lib`、`/etc/ld.so.conf.d/` 写入任何文件**，避免污染系统级 `libggml` / `libllama` 或同板 `cv84x6-llm-server`。
-   - **严禁打包任何无 `llama-*` 前缀的通用名命令**（如 `main`、`server`、`bench`、`quantize`、`test-*`）。
+1. **统一隔离安装根目录**：全部可执行文件、私有共享库与双 ABI 插件统一安装到 **`/opt/sophon/cv84x6-gguf-jit`** 下：
+   - `bin/`：严格仅暴露 **16 个带前缀的路由包装器**（11 个 `llama-*`：`llama-cli`, `llama-server`, `llama-bench`, `llama-batched-bench`, `llama-completion`, `llama-embedding`, `llama-mtmd-cli`, `llama-perplexity`, `llama-quantize`, `llama-gguf-split`, `llama-tokenize`；3 个 `whisper-*`：`whisper-cli`, `whisper-server`, `whisper-bench`；2 个 `sd-*`：`sd-cli`, `sd-server`）。
+   - `libexec/{llama,whisper,sd}/{bin,lib}`：各上游套件独立二进制与私有共享库，避免同名 `libggml.so` / `libggml-base.so` 版本与 ABI 冲突。
+   - 各套件 ELF 二进制设置 `RUNPATH=$ORIGIN/../lib`，上游共享库设置 `RUNPATH=$ORIGIN`，双 ABI 插件 `libggml-cv84x6.so` 均设置 `RUNPATH=$ORIGIN:/opt/sophon/libsophon-current/lib`（严禁使用旧式 `RPATH`），`libggml.so` 静态校验已内嵌对应套件的 `GGML_BACKEND_DIR`；插件 `NEEDED` 严格限制为 0 `libbmrt.so`、0 `libgomp.so`、22/22 `libbmlib.so.0` 白名单符号。
+   - **严禁向 `/usr/bin`、`/usr/lib`、`/etc/ld.so.conf.d/` 写入任何文件**，避免污染系统库或同板 `cv84x6-llm-server`。
+   - **严禁打包任何无前缀通用名命令**（如 `main`、`server`、`bench`、`quantize`、`sd`、`test-*`）。
 2. **全局环境变量（均为 `conffiles`）**：
-   - `cv84x6-llama-cpp` 写入 `/etc/profile.d/cv84x6-llama-cpp.sh` 与 `/etc/environment.d/90-cv84x6-llama-cpp.conf`：去重将 `/opt/sophon/cv84x6-llama-cpp/bin` 加入 `PATH`，并默认设置 **`export LLAMA_CACHE="${LLAMA_CACHE:-/data/llama-data}"`**（使 `-hf` / `-mu` 自动拉取 GGUF 默认落盘到 `/data/llama-data`）。
-   - `libggml-cv84x6` 写入 `/etc/profile.d/cv84x6-gguf-jit.sh` 与 `/etc/environment.d/90-cv84x6-gguf-jit.conf`：全局配置 **`export GGML_BACKEND_PATH="/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so"`**。
+   - `/etc/profile.d/cv84x6-gguf-jit.sh` 与 `/etc/environment.d/90-cv84x6-gguf-jit.conf`：去重将 `/opt/sophon/cv84x6-gguf-jit/bin` 加入 `PATH`，默认设置 **`LLAMA_CACHE="${LLAMA_CACHE:-/data/llama-data}"`** 与 **`GGML_BACKEND_PATH="${GGML_BACKEND_PATH:-/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so}"`**（运行 `sd-*` 时包装器自动路由至 v4 插件）。
    - **`postinst` / `postrm` 数据安全约束**：`postinst` 自动创建 `/data/llama-data`（`chmod 1777`）；`postrm purge` 仅允许 `rmdir /data/llama-data 2>/dev/null || true` 清理空目录，**严禁 `rm -rf /data/llama-data` 删除用户已下载模型**。
-3. **Ubuntu 镜像与命令冲突互斥**：
-   - 两个包均声明 APT `Conflicts` 与 `Breaks`（覆盖 `llama.cpp`、`llama-cpp`、`llama.cpp-tools`、`llama-cpp-tools`、`llama.cpp-examples`、`llama-cpp-server`、`libllama0`、`libllama-dev`、`libggml0`、`libggml-dev`、`libggml-cpu`、`sophon-llama-cpp`）。
-   - `cv84x6-llama-cpp` 的 `DEBIAN/preinst` 在 `install|upgrade` 前扫描 `/usr/bin`、`/usr/local/bin`、`/bin`、`/sbin`、`/usr/sbin`，若检测到指向本安装目录之外的同名 `llama-*` 命令，必须明确列出冲突路径并中止安装（仅允许用户显式设置 `CV84X6_ALLOW_CMD_SHADOW=1` 绕过）。
+3. **Ubuntu 源互斥、旧双包平滑升级与命令覆盖防护**：
+   - `DEBIAN/control` 声明 **`Replaces: cv84x6-llama-cpp, libggml-cv84x6`**（从 `v1.0.0` 旧双包直接 `apt-get install ./cv84x6-gguf-jit_*.deb` 即可自动替换并保留 `/data/llama-data`），同时声明覆盖三大生态共 **25 个关联包**的 **`Conflicts` 与 `Breaks`**（`cv84x6-llama-cpp`, `libggml-cv84x6`, `llama.cpp`, `llama-cpp`, `llama.cpp-tools`, `llama-cpp-tools`, `llama.cpp-examples`, `llama-cpp-server`, `libllama0`, `libllama-dev`, `libggml0`, `libggml-dev`, `libggml-cpu`, `sophon-llama-cpp`, `whisper.cpp`, `whisper-cpp`, `whisper.cpp-tools`, `whisper-cpp-tools`, `libwhisper0`, `libwhisper-dev`, `sophon-whisper-cpp`, `stable-diffusion.cpp`, `stable-diffusion-cpp`, `sd-cpp`, `sophon-sd-cpp`）。
+   - `DEBIAN/preinst` 在 `install|upgrade` 前扫描 `/usr/bin`、`/usr/local/bin`、`/bin`、`/sbin`、`/usr/sbin`，若检测到指向 `/opt/sophon/cv84x6-gguf-jit/` 之外的任一同名 `llama-*` / `whisper-*` / `sd-*` 命令（覆盖全部 16 命令），必须明确列出冲突路径并中止安装（仅允许用户显式设置 `CV84X6_ALLOW_CMD_SHADOW=1` 绕过）。
 
 ### 6.4 标准构建与发版验收流程
 ```bash
-# 1. 在交叉编译环境构建上游 llama.cpp (零改动) 与本仓库 libggml-cv84x6.so
-#    上游 CMake 关键参数：
-#      -DGGML_BACKEND_DL=ON -DGGML_BACKEND_DIR=/opt/sophon/cv84x6-llama-cpp/lib
-#      -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod -DLLAMA_OPENSSL=ON
+# 0. 可选：探测三大上游是否有新正式 Release（仅查看，如需升级改 --update 并走 PR）
+bash packaging/check_upstream_releases.sh
+
+# 1. 按 packaging/upstream.env 锁定版本零改动交叉编译三大上游（arm64 + ARMv8.2-A+FP16+DotProd + GGML_BACKEND_DL=ON）
+#    以及本仓库双 ABI（v3: GGML_MAX_NAME=64；v4: -DCV84X6_GGML_MAX_NAME=160）libggml-cv84x6.so
+#    （完整 CMake 标志参见 .github/workflows/release-gate.yml）
 #
-# 2. 使用仓库脚本打包并执行全部静态门禁（ELF / RUNPATH / NEEDED / OpenSSL / 隔离 / dpkg-deb / SHA256SUMS）
+# 2. 使用仓库脚本打包并执行全部静态门禁（ELF / RUNPATH / NEEDED / OpenSSL / GGML_BACKEND_DIR / 隔离 / SHA256SUMS）
 LLAMA_CPP_DIR=/path/to/llama.cpp \
 LLAMA_BUILD_DIR=/path/to/llama-build-aarch64 \
-CV84X6_BUILD_DIR=/path/to/cv84x6-build-aarch64 \
-OUT_DIR=/path/to/release-out/v1.0.0 \
+WHISPER_CPP_DIR=/path/to/whisper.cpp \
+WHISPER_BUILD_DIR=/path/to/whisper-build-aarch64 \
+SD_CPP_DIR=/path/to/stable-diffusion.cpp \
+SD_BUILD_DIR=/path/to/sd-build-aarch64 \
+CV84X6_V3_BUILD_DIR=/path/to/build-aarch64-v3 \
+CV84X6_V4_BUILD_DIR=/path/to/build-aarch64-v4 \
+OUT_DIR=/path/to/release-out/v1.1.0 \
 bash packaging/build_debs.sh
 ```
 
 **正式发版前必须逐项确认以下 G1–G7 门禁全部通过（完整流程见 [docs/release-testing.md](docs/release-testing.md)）**：
 1. **无实机 CI 自动门禁（G1–G6）全绿**：
-   - 更新 `VERSION` 合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **18/18 Host CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh` + AArch64 交叉编译 + G6 22 符号 ABI 白名单与合规检查）；
-   - 推送 `v<VERSION>` Git Tag 自动触发 `.github/workflows/release-gate.yml`：自动完成 Ubuntu 22.04 `arm64` multiarch 双 `.deb` 打包、`packaging/build_debs.sh` 静态门禁、G6 `--mode release` 校验、G5 `packaging/test_debs_qemu.sh`（ARM64 QEMU 容器内 `preinst` 冲突拦截 + `apt-get install` + 零 env + `dlopen` + 保数据 `apt-get purge`），并生成非覆盖 **Draft GitHub Release**。
+   - 更新 `VERSION`（及按需更新 `packaging/upstream.env`）合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **18/18 Host CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh` + AArch64 交叉编译 + G6 22 符号 ABI 白名单与合规检查）；
+   - 推送 `v<VERSION>` Git Tag 自动触发 `.github/workflows/release-gate.yml`：读取 `packaging/upstream.env` 自动拉取并交叉编译三大零改动上游与双 ABI（v3/v4）插件，运行 `packaging/build_debs.sh` 生成单一 `cv84x6-gguf-jit_<VERSION>_arm64.deb` 与 `SHA256SUMS`，运行 G6 双 `--plugin`（v3 + v4）`--mode release` 合规校验与 G5 `packaging/test_debs_qemu.sh`（ARM64 QEMU 容器 6 步全生命周期：3 套件 `preinst` 冲突拦截 + 旧双包平滑替换升级 + 零 env 3 套件探活 + 双 ABI `dlopen`/路由切换 + 保数据 `apt-get purge`），并生成非覆盖 **Draft GitHub Release**。
 2. **板端极简终审（G7，1–5 分钟）全绿**：
    - 在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）执行 `tools/release_evb_smoke.sh`：
      - **G7-A**：`cv84x6_silicon_fuzz`（确定性种子随机算子组合实硅 Fuzz，覆盖 4 大算子族 × 5 种核宽拓扑 + 1024 MiB 投毒，`Cos >= 0.999`、`0 NaN/Inf`、`ION leak = 0 B`、`mbox fails = 0`）；
-     - **G7-B**：双 `.deb` 真机安装、零 env 探活、双架构轻量复杂真机模型（Hybrid GDN+FA + 64-Expert Sparse MoE）1024 MiB 投毒 100% 逐字节一致 + PPL + `pp512`/`tg128` + `CB B=8` `fallback=0`、同板 `:8000` 共存、保数据 `apt-get purge` 及板端清场归零。
+     - **G7-B**：单一整合 `.deb` 真机安装、零 env 三套件探活（`llama-cli --list-devices`、`whisper-cli --help`、`sd-cli --help`）与双 ABI ELF 审计、双架构轻量复杂真机模型（Hybrid GDN+FA + 64-Expert Sparse MoE）1024 MiB 投毒 100% 逐字节一致 + PPL + `pp512`/`tg128` + `CB B=8` `fallback=0`、同板 `:8000` 共存、保数据 `apt-get purge cv84x6-gguf-jit` 及板端清场归零。
 3. **审阅发布与公网复核**：确认 G1–G7 全绿后，将 Draft GitHub Release 补充 Release Notes 并正式 Publish，最后公网回下载验证 `sha256sum -c SHA256SUMS`。
 
 ---

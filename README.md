@@ -1,8 +1,8 @@
 # cv84x6-gguf-jit
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零侵入外置动态后端插件（`libggml-cv84x6.so`）**。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`** 与 **`stable-diffusion.cpp`**。
 
-**核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改上游 `llama.cpp v1.2.0` 源码**，在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`），现场 JIT 生成 `1/2/4` 核 TIU/GDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
+**核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**，在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重），现场 JIT 生成 `1/2/4` 核 TIU/GDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
 > - **演进路线图与 P0/P1/P2/P3 模型生态适配清单** → [TODO.md](TODO.md)
@@ -15,7 +15,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 ## 核心特性
 
-- **零改动对接上游 `llama.cpp`**：通过原生 `GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so` 动态加载 GGML Backend API v3 插件，直接运行上游 `llama-server` / `llama-cli` / `llama-bench` / `llama-batched-bench` / `llama-mtmd-cli` / `llama-perplexity`。
+- **零改动对接三大上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）与 `sd-*`（文生图 Diffusion/DiT）。
 - **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ ViT / Embedding & Rerank 池化图，稳定 `fallback=0`。
 - **零二次量化直通**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `BF16` / `F16` 原生无损重排，全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
 - **高并发连续合批与极速 MoE**：支持 `B=1..8` 跨架构 Continuous Batching（16 无冲突 KV Tag、小批量转置 64-Lane `sMM2`、Unified KV 零串扰），Sparse MoE 具备片上迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码与静态命令复用。
@@ -24,33 +24,34 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 
 ---
 
-## 快速安装（推荐：Release 双 `.deb` 包，开箱即用）
+## 快速安装（推荐：Release 单一整合 `.deb` 包，开箱即用）
 
-在 CV84X6 开发板（Ubuntu 22.04 `arm64`，已预装 `sophon-soc-libsophon`）上，可直接从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 下载对应版本的两个 `arm64` `.deb` 安装包与 `SHA256SUMS`：
+在 CV84X6 开发板（Ubuntu 22.04 `arm64`，已预装 `sophon-soc-libsophon`）上，可直接从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 下载对应版本的 `cv84x6-gguf-jit_<VERSION>_arm64.deb` 与 `SHA256SUMS`。
 
-- `cv84x6-llama-cpp_<VERSION>_arm64.deb`：零改动上游 `llama.cpp v1.2.0` 的 `llama-*` 可执行文件与私有共享库（已开启 `ARMv8.2-A + FP16 + DotProd` 与 OpenSSL HTTPS `-hf` 自动拉取）。
-- `libggml-cv84x6_<VERSION>_arm64.deb`：CV84X6 4 核 NPU 外置插件 `libggml-cv84x6.so` 及全局环境配置。
+单包已完整内置三大零改动上游正式 Release（锁定版本见 [`packaging/upstream.env`](packaging/upstream.env)：`llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp`）与配套双 ABI（GGML Backend API v3/v4）`libggml-cv84x6.so` 插件：
 
 ```bash
 # 1. 校验安装包完整性
 sha256sum -c SHA256SUMS
 
-# 2. 使用 apt 一次性安装两个包（自动处理依赖与冲突检查）
-sudo apt-get install -y \
-  ./cv84x6-llama-cpp_1.0.0_arm64.deb \
-  ./libggml-cv84x6_1.0.0_arm64.deb
+# 2. 一条命令安装单一整合包（自动处理依赖、互斥检查及旧双包平滑替换）
+sudo apt-get install -y ./cv84x6-gguf-jit_<VERSION>_arm64.deb
 
 # 3. 生效全局环境变量（或重新打开登录终端）
 source /etc/profile
 
-# 4. 零手动环境变量即可直接发现 CV84X6 4 核 NPU 并推理
+# 4. 零手动环境变量即可直接发现 CV84X6 4 核 NPU 并运行三大套件
 llama-cli --list-devices
 llama-cli -hf unsloth/Qwen3.5-4B-GGUF:Q4_K_M -ngl 99 -fa on --single-turn -p "你好"
+whisper-cli -m ggml-large-v3-turbo-q5_0.bin -f sample.wav
+sd-cli -m model.gguf -p "a photo of a mountain lake at sunrise" -o out.png
 ```
 
-- **隔离安装路径**：所有文件独立安装在 `/opt/sophon/cv84x6-llama-cpp/{bin,lib}`（私有 `$ORIGIN` `RUNPATH`，不写入 `/usr/bin`、`/usr/lib` 或 `/etc/ld.so.conf.d/`），与系统库及同板既有服务互不干扰。
-- **自动全局配置**：安装后自动通过 `/etc/profile.d/` 与 `/etc/environment.d/` 配置 `PATH`、`GGML_BACKEND_PATH=/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so` 与 **`LLAMA_CACHE=/data/llama-data`**（自动拉取的 GGUF 默认缓存在 `/data/llama-data`）。
-- **冲突保护**：通过 APT `Conflicts`/`Breaks` 与 `preinst` 自动拦截系统中可能命令重合的其他 `llama.cpp` 包或同名 `llama-*` 文件；卸载命令 `sudo apt-get purge -y libggml-cv84x6 cv84x6-llama-cpp` 会清理安装目录与全局配置，同时**安全保留 `/data/llama-data` 中用户已下载的模型文件**。
+> **版本说明**：首个历史发行版 `v1.0.0` 采用双 `.deb` 模式（`cv84x6-llama-cpp` + `libggml-cv84x6`）；自 `v1.1.0+` 起统一为上述单一整合包 `cv84x6-gguf-jit_<VERSION>_arm64.deb`。已装 `v1.0.0` 双包的设备直接 `apt-get install ./cv84x6-gguf-jit_*.deb` 即可自动平滑替换并保留 `/data/llama-data` 下的已有模型。
+
+- **隔离安装路径**：所有文件独立安装在 `/opt/sophon/cv84x6-gguf-jit`（`bin/` 下提供 16 个带前缀的 `llama-*` / `whisper-*` / `sd-*` 路由包装器，自动为每个套件切换对应 ABI v3/v4 插件；真实二进制与私有共享库隔离在 `libexec/{llama,whisper,sd}/{bin,lib}`，私有 `$ORIGIN` `RUNPATH`，不写入 `/usr/bin`、`/usr/lib` 或 `/etc/ld.so.conf.d/`）。
+- **自动全局配置**：安装后自动通过 `/etc/profile.d/cv84x6-gguf-jit.sh` 与 `/etc/environment.d/90-cv84x6-gguf-jit.conf` 配置 `PATH`、默认 `GGML_BACKEND_PATH=/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` 与 **`LLAMA_CACHE=/data/llama-data`**（自动拉取的 GGUF 默认缓存在 `/data/llama-data`）。
+- **冲突保护与保数据卸载**：通过 APT `Conflicts`/`Breaks`（覆盖三大生态 25 个关联包）与 `preinst` 自动拦截系统中可能命令重合的其他包或同名 `llama-*` / `whisper-*` / `sd-*` 文件；卸载命令 `sudo apt-get purge -y cv84x6-gguf-jit` 会彻底清理安装目录与全局配置，同时**安全保留 `/data/llama-data` 中用户已下载的模型文件**。
 
 ---
 
@@ -79,7 +80,7 @@ cmake --build build-evb -j8
 ctest --test-dir build-evb --output-on-failure
 ```
 
-### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 10 组单测）
+### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 18 组单测）
 
 ```bash
 # Release (-Werror)
@@ -106,7 +107,7 @@ ASAN_OPTIONS=detect_leaks=1 UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
 
 ## 使用说明
 
-若通过上文 Release `.deb` 包安装，重新登录（或 `source /etc/profile`）后 `PATH`、`GGML_BACKEND_PATH` 与 `LLAMA_CACHE=/data/llama-data` 均已自动配置，可直接执行 `llama-server` / `llama-cli` / `llama-bench` 等命令。若从源码自行构建，请先指定插件路径：
+若通过上文 Release `.deb` 包安装，重新登录（或 `source /etc/profile`）后 `PATH`、`GGML_BACKEND_PATH` 与 `LLAMA_CACHE=/data/llama-data` 均已自动配置，可直接执行 `llama-*` / `whisper-*` / `sd-*` 命令（包装器自动为各套件切换对应 ABI v3/v4 插件）。若从源码自行构建，请先指定插件路径：
 
 ```bash
 export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
@@ -176,7 +177,7 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
 
 | 环境变量 | 默认值 | 说明 |
 |---|---|---|
-| `GGML_BACKEND_PATH` | `.deb` 安装后默认 `/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so` | 指向 `libggml-cv84x6.so` 的绝对路径（源码构建时需手动指定） |
+| `GGML_BACKEND_PATH` | `.deb` 安装后默认 `/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` | 指向 `libggml-cv84x6.so` 的绝对路径（`.deb` 下 `sd-*` 包装器自动路由至 `libexec/sd/lib/libggml-cv84x6.so`；用户显式指定外部测试 `.so` 时原样透传） |
 | `LLAMA_CACHE` | `.deb` 安装后默认 `/data/llama-data` | `llama.cpp` 使用 `-hf` / `-mu` 自动拉取 GGUF 模型的默认本地缓存目录 |
 | `CV84X6_CORE_LIST` | 未设（4 核 `0,1,2,3`） | 运行时指定物理绑核与核宽，如 `3`（1 核）、`0,1` / `2,3`（2 核）、`0,1,2,3`（4 核）；非法配置强报错不静默回退 CPU |
 | `CV84X6_POISON_ION_MIB` | `0`（关闭） | 开发/验收期脏显存投毒自检（如设 `1024` 在分配 ION 前写入 NaN 载荷验证零未初始化读取）；生产基准测试保持关闭 |
@@ -189,17 +190,17 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
 ## 目录结构速览
 
 ```text
-include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT JIT、GGML 后端接口）
-src/              纯 C++17 核心实现与模块化优化头文件
-tests/            11 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计与 G3 开源软件 ISA 仿真器）
-tools/            独立 CLI、G4 合成 GGUF E2E CI、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具（tools/eval/）
+include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
+src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
+tests/            18 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器与 49-op 奇偶校验）
+tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
-.github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 打包流水线（release-gate.yml）
+.github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
 VERSION           唯一版本源（SemVer，当前 1.0.0）
-packaging/        双 arm64 .deb 打包（build_debs.sh）、22 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
+packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、22 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
 AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
-skills/           面向 Code Agent 的算子适配、性能优化与多 GGML 前端对接实战经验库（随 PR 持续自动沉淀）
+skills/           面向 Code Agent 的代码编写规范、算子适配、性能优化与多 GGML 前端对接实战经验库（随 PR 持续自动沉淀）
 MODELS.md         已测开源社区模型源链接、性能（单路 + 1-8 路并发）与精度总表
 LICENSE / NOTICE  Apache-2.0 开源协议与第三方许可声明
 ```
