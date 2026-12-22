@@ -9,8 +9,8 @@
 1. **零外部编译/运行框架依赖**：
    - 严禁引入 `tpu-mlir`、`libbmrt.so`、`SAIL`、`PyTorch`、`libgomp.so`（OpenMP）或任何预编译二进制指令 blob。
    - `libggml-cv84x6.so` 的 `readelf -d` 直接 `NEEDED` 仅允许包含 `libggml-base.so.1`、`libbmlib.so.0`（板端）及系统 C/C++ 标准库。
-2. **零侵入上游 `llama.cpp`**：
-   - 上游 `llama.cpp v1.2.0`（commit `7b923e60`）保持 **0 行源码修改**，本仓库所有能力必须通过 GGML Backend API v3 外置插件 `libggml-cv84x6.so`（`GGML_BACKEND_PATH`）交付。
+2. **零侵入上游 GGML 前端（`llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp`）**：
+   - 上游 `llama.cpp v1.2.0`（commit `7b923e60`）及其他 GGML 前端（`whisper.cpp`、`stable-diffusion.cpp`）保持 **0 行源码修改**，本仓库所有能力必须通过 GGML Backend API v3 外置插件 `libggml-cv84x6.so`（`GGML_BACKEND_PATH`）交付。
    - 严禁触碰同机其他独立仓库（`cv84x6-llm-server`、`tpu-mlir`、`llama.cpp`）。
 3. **纯拓扑 DAG 图匹配（禁止模型名硬编码）**：
    - `src/ggml_graph_plan.cpp` 及所有执行器必须**仅根据 GGML 算子拓扑、张量形状、量化类型与 `op_params`** 判定快路径，严禁通过 GGUF 模型名/架构字符串写特化分支（`if (model == "qwen3.6")` 等）。
@@ -38,6 +38,7 @@
 | **发版与双 `.deb` 打包** | `VERSION`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、双 `arm64` `.deb` 隔离打包与静态审计、22 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器双 `.deb` 验收 |
 | **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/QEMU `.deb`/22 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
 | **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 11 组 CTest（含 G2 离线硬件描述符静态审计器 + G3 开源软件 ISA 功能仿真器与虚拟 NaN 投毒 `test_isa_verifier_emu`，覆盖 ISA/GGUF/MatMul/Ops/Layer/MoE/Qwen4/ViT/GGML 后端/MTP） |
+| **演进路线与经验库** | `TODO.md`, `skills/README.md`, `skills/*/SKILL.md` | P0/P1/P2/P3 多前端与全类别模型适配总表（`TODO.md`）以及面向 Code Agent 的算子适配、性能优化与多前端对接实战经验库（`skills/`） |
 
 ---
 
@@ -177,3 +178,21 @@ bash packaging/build_debs.sh
      - **G7-A**：`cv84x6_silicon_fuzz`（确定性种子随机算子组合实硅 Fuzz，覆盖 4 大算子族 × 5 种核宽拓扑 + 1024 MiB 投毒，`Cos >= 0.999`、`0 NaN/Inf`、`ION leak = 0 B`、`mbox fails = 0`）；
      - **G7-B**：双 `.deb` 真机安装、零 env 探活、双架构轻量复杂真机模型（Hybrid GDN+FA + 64-Expert Sparse MoE）1024 MiB 投毒 100% 逐字节一致 + PPL + `pp512`/`tg128` + `CB B=8` `fallback=0`、同板 `:8000` 共存、保数据 `apt-get purge` 及板端清场归零。
 3. **审阅发布与公网复核**：确认 G1–G7 全绿后，将 Draft GitHub Release 补充 Release Notes 并正式 Publish，最后公网回下载验证 `sha256sum -c SHA256SUMS`。
+
+---
+
+## 7. `skills/` 经验沉淀与 `TODO.md` 持续进化契约（强制执行）
+
+本仓库通过 `TODO.md` 与 `skills/` 目录构建面向 Code Agent 的持续自进化工程知识库。所有在本仓库执行算子适配、性能优化、前端对接或核心排障的 Code Agent，必须遵守以下闭环流程：
+
+1. **动手前先读 `TODO.md` 与对应 `skills/*/SKILL.md`**：
+   - 算子/新架构原语适配前必读 [`skills/operator-adaptation/SKILL.md`](skills/operator-adaptation/SKILL.md)；
+   - 性能优化前必读 [`skills/performance-optimization/SKILL.md`](skills/performance-optimization/SKILL.md)（特别核对 Roofline 边界与负向避坑录，禁止重做已证伪方向）；
+   - 对接或升级 `llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp` 等 GGML 前端前必读 [`skills/ggml-frontend-integration/SKILL.md`](skills/ggml-frontend-integration/SKILL.md)。
+2. **交付时自动沉淀经验到 `skills/`（不得遗漏）**：
+   - 凡涉及**新增/改动算子原语、新架构拓扑支持、性能优化（包括实测有效与实测无效/反降速的负向对照）、新前端对接或实硅硬件缺陷修复**的 PR，Code Agent 必须在同一 PR 中自动将提炼后的经验追加到对应 `skills/*/SKILL.md` 的「增量实战记录」或对应章节；
+   - 若开拓全新独立专题（如 `audio-asr`、`diffusion-dit` 等），可按 `SKILL.md` 规范新建 `skills/<topic>/SKILL.md` 并在 `skills/README.md` 索引表登记；
+   - 每条新增经验必须满足 [`skills/README.md`](skills/README.md) 规定的 5 项质量标准：**有实测数据/源码依据（零臆想）、写清适用边界、保留负向对照、精炼去重、严格脱敏（0 未公开模型代号、0 本机路径、0 私网 IP、0 凭据、0 内部工单号）**。
+3. **同步更新 `TODO.md` 进度**：
+   - 每完成或推进 `TODO.md` 中的任一子项，在合入 PR 时同步更新对应勾选状态（`[ ]` -> `[-]` -> `[x]`）与简明实测结论，确保路线图与仓库代码状态始终一致。
+   - 提交前必须执行 `bash tools/ci_compliance_check.sh --mode pr`，确保 `skills/` 与 `TODO.md` 的所有新增内容 100% 通过合规与脱敏门禁。

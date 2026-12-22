@@ -1,0 +1,94 @@
+---
+name: operator-adaptation
+description: CV84X6 原生 ISA 算子与新架构拓扑原语适配经验库（硬件对齐、LMEM 布局、纯拓扑图匹配、量化无损解包、fallback 契约与多流隔离）
+---
+
+# CV84X6 算子与新架构原语适配指南
+
+本技能总结 `cv84x6-gguf-jit` 在 CV84X6（BM1684X2）4 核 NPU 上新增原生硬件算子、适配新模型拓扑以及修复实硅/回退缺陷的一手工程经验。
+
+---
+
+## 1. 纯拓扑图匹配设计原则（绝不硬编码模型名）
+
+- **只看图结构，不看架构字符串**：`src/ggml_graph_plan.cpp` 的所有模式识别必须完全基于 GGML 节点序列（`ggml_op`）、张量维度（`ne[0..3]`）、量化类型（`ggml_type`）与 `op_params`。严禁读取 `general.architecture` 或模型名做分支（G6 CI 会自动拦截）。
+- **指纹必须包含全部影响语义的参数**：图计划缓存（`32` 槽指纹缓存）键必须覆盖：
+  - 形状（`M, K, N, n_head, n_head_kv, n_kv`）、核宽拓扑（`core_start, num_cores`）；
+  - 全部非默认偏移余数（例如 256B 对齐向下取整后的 `off & 255ULL`）；
+  - 掩码/流序/写段标志（特别是 Unified KV 混批时的新旧流顺序，见 `src/attention_plan.hpp`）；
+  - 算子模式位（如 RoPE `mode`/`freq_base`/`sections`、是否因果掩码、归一化是否有 `weight`/`bias`、激活类型 `SiLU`/`GELU`/`GEGLU`）。
+- **安全回退优先于勉强匹配**：一旦检测到不支持的视图步长、非预期广播、罕见 `op_params` 或维度越界，必须干净退出模式匹配并交由通用路径或上游 CPU，绝不可静默丢弃参数导致算错。
+- **图缓存探针防漏检**：`insert_cgraph_llm_cache` 在筛选 `GET_ROWS` 状态节点时，必须显式排除 `tok_embd_weight` 与 `ple_table_w`，否则可能漏探需要复位的循环状态张量。
+
+---
+
+## 2. CV84X6 硬件描述符与运行时铁律
+
+### 2.1 TPU协处理器 `sg_api_multi_fullnet` 256B Tag 基址对齐
+- **现象**：传给 `TensorBinding::user_addr` 的任意 ION 物理基址若未满足 `(addr & 255ULL) == 0`，在实硅上不会报错而是触发 `mbox job timeout`，进而导致内核进入 `mailbox degraded`。
+- **通用解法**：对一切可能出现非 256B 对齐子切片的张量（例如 `rotary_dim=64` 奇数 `pos` 产生 `+128B` 偏移，或小权重切片 `q_norm_w`），统一将绑定基址向下对齐 `base_aligned = addr & ~255ULL`，把余数 `rem = addr & 255ULL` 折入描述符内嵌偏移，并将 `rem` 纳入指令缓存键（参考 `src/ggml_backend_qwen4_exec.inl` 与 `src/dma_binding.hpp`）。
+- **静态自检**：所有新发射指令流均需经过 G2 `tests/isa_verifier.cpp` 对齐/范围审计。
+
+### 2.2 `1/2/4-Core` `MsgSync` 高段分区与多核生命周期
+- **硬件坑**：SophonSDK 2.4 固件在 `[2,3]` 核组上可能内部占用低段 `msg_id=0`，若 JIT 随意从 `0` 开始分配跨核同步 ID，在双 2-core 共存时会死锁或串扰。
+- **通用解法**：严格通过 `CoreTopology` 映射同步槽位：
+  - `1-core`：**严禁发射跨核 `MsgSync`**（0 条同步指令）；
+  - `2-core`：按 `core_start` 隔离高段槽位（`[0,1] -> [192..215]`、`[1,2] -> [168..187]`、`[2,3] -> [136..155]`）；
+  - `4-core`：使用独立安全段位。
+- **提交与卸载**：多核统一调用 `bm_set_core_affinity(start, count)` -> `tpu_kernel_launch_from_multi_cores` -> `bm_thread_sync_from_core(start)`；释放句柄仅调用 `free_module`，**严禁调用 `unload`** 破坏 TPU协处理器固件驻留。
+
+### 2.3 64 位 ION 寻址与 Cached `mmap` DMA 一致性
+- **64 位寻址**：64GB EVB 上 ION 物理地址普遍大于 4GB，所有地址算术与 `PatchTable`（保 Tag 45-bit）必须使用 `uint64_t` 与 `bm_malloc_device_byte_u64`。
+- **DMA 一致性守卫**：使用 Cached `mmap` 加速 Host 读写时（`IonBuffer`）：
+  - Host 写入后、NPU 读取前必须调用 `bm_mem_flush_partial_device_mem`；
+  - NPU 写入后、Host 读取前必须调用 `bm_mem_invalidate_partial_device_mem`；
+  - 优先复用 `IonBuffer::copy_from` / `zero_range` 守卫方法，避免手写裸 `memcpy` 漏刷缓存。
+
+---
+
+## 3. LMEM 布局、无损量化与边界保护
+
+- **16-Lane × 256 KiB LMEM 规划**：
+  - 按 `NPU_NUM = 16` Lane 均衡切分，确保每个 tile 的权重 + 输入 + 累加器 + 临时缓冲严格落入 `256 KiB/lane` 且无 bank/overlap 冲突；
+  - 使用 G2 `isa_verifier` 校验所有 LMEM 读写区间，避免隐蔽覆盖。
+- **严格无损量化重排**：
+  - 保留 GGUF 原始量化块与精确去量化公式（`Q4_0`/`Q4_1`/`Q4_K`/`Q5_K`/`Q6_K`/`Q8_0`/`Q3_K`/`IQ3_S`/`IQ4_NL`/`IQ4_XS`/`BF16`/`F16`）；
+  - `Q5_K` / `Q6_K` 采用 LMEM 内在线 5/6-bit 位拆包，`Q4_0` / `Q8_0` 采用无损 2B 对称 Scale（去掉常量 zero-point 冗余，0 数值偏差）；
+  - **绝对禁止**为压带宽而跨分组强行合并不同 FP16 scale（例如把 `gs=32` 粗化为 `gs=128`），此类有损操作会导致 PPL 明显劣化。
+- **末片分配与越界写防护**：
+  - 向量化 scatter 或分块写出在末片 `M < tile` 时，仍须为输出区预留完整 tile 空间（参考 `src/jit_moe.cpp`），防止下一片权重 DMA 提前覆写正在回写的上一片输出。
+- **KV Cache 哨兵与跨请求隔离**：
+  - 上游混合/稀疏索引使用 `sentinel == n_kv`（`k_cache_view->ne[1]`，`n_kv < max_seq`）表示空位，**严禁用 `max_seq` 代替 `n_kv`** 做有效边界检查，否则会读到上一请求的残留 KV。
+
+---
+
+## 4. `supports_op()` 与单算子 Fallback 契约清单
+
+来自上游 `llama.cpp` 6 套后端插件自动测试（`test-backend-{tensor,sched,sampler,ops}`、`test-llama-archs`、`test-mtmd-model`）暴露的真实高频坑点，新增任何算子声明时必须逐项自查：
+
+1. **`op_params` 布局随上游版本对齐**：例如 `llama.cpp v1.2.0` 的 `GGML_OP_ROPE` 在 `op_params[3]` 新增了 `no_trunc` 字段，后续 `n_ctx_orig`/`freq_base`/`sections` 全部右移 1 格。融合路径与 `execute_single_op_fallback()` 必须共用同一解析结构体，杜绝两处手写偏移漂移。
+2. **多维度 / 多模式变体严禁一刀切放行**：
+   - `GGML_OP_IM2COL` 需明确区分 1D（`op_params[6] == 0`）与 2D（`op_params[6] == 1`），未实现 1D 之前必须在 `supports_op()` 拒绝，否则音频投影器触发越界 `SIGSEGV`；
+   - `GGML_OP_FLASH_ATTN_EXT` 需显式检查可选输入 `src[5]`（`kv_rows`）及掩码类型；
+   - `MUL_MAT` / `MUL_MAT_ID` / `GET_ROWS` / `SET_ROWS` 必须校验连续性（`ggml_is_contiguous`）与高维广播（`ne[2]/ne[3]`），`supports_op()` 只能对**真正实现且测试通过的输入形态**返回 `true`。
+3. **收紧 `supports_op()` 时守护 `fallback=0`**：任何 `supports_op()` 收紧后，必须立刻跑完 G4 合成端到端测试与全量 `test_ggml_backend`，确认全部既定融合拓扑仍保持 `llm_fused > 0, fallback = 0`。
+4. **Host Mock 指针语义**：`#ifndef CV84X6_ENABLE_BMLIB` 宿主机 mock 缓冲区不可对非零大小返回 `nullptr` 基址，否则上游调度器（`test-backend-sched`）会误判分配失败。
+
+---
+
+## 5. 新算子适配最小验收闭环
+
+每完成一个新算子或拓扑原语，必须走完以下 5 步再提 PR：
+1. **G2 静态 ISA 审计**：确保新生成指令通过 `tests/isa_verifier`（0 地址越界、0 256B 对齐违规、0 MsgSync 冲突）。
+2. **G3 开源软件 ISA 仿真 + 虚拟 NaN 投毒**：在 `tests/test_isa_verifier_emu.cpp` 补充指令语义仿真覆盖（先在宿主机零板卡捕获未初始化读/偏移错位）。
+3. **Host Release + ASan/UBSan/LSan（`-Wall -Wextra -Werror`）全绿**：在 `tests/` 中新增针对新原语的最小回归单测（含边界尺寸、非对齐偏移、`1/2/4-core`）。
+4. **实硅 `CV84X6_POISON_ION_MIB=1024` 逐位一致**：同一提示词在投毒开启与关闭下输出 100% 逐 bit 一致，对比 CPU/PyTorch FP32 参考余弦 `>= 0.999`、`ΔPPL <= 0.5%`。
+5. **跨架构零回归与经验回写**：验证既有代表架构无回退，并将本轮新发现的硬件/拓扑坑点补充到本文件。
+
+---
+
+## 6. 增量实战记录（由后续 PR 自动追加）
+
+> 新适配完成并合入 `main` 时，按 `- **[日期 / 主题]** 现象 -> 根因 -> 通用解法 -> 验证` 格式追加在下方。
+
+- **[初始基线沉淀]** 涵盖 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ 1-Template ViT / 因果 Embedding & Rerank / MTP 与 `1/2/4-core` 物理绑核全套实硅经验；详细模块索引见 [AGENTS.md](../AGENTS.md) 第 2 节。
