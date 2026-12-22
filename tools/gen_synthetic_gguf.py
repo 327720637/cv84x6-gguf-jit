@@ -571,6 +571,75 @@ def build_dense_qkv_bias(path: str, seed: int = 505) -> int:
     return w.write(path)
 
 
+def build_sampler_gqa(path: str, seed: int = 808) -> int:
+    """Generic Dense GQA with vocab=4096 for upstream test-backend-sampler (all 21/21 subtests)."""
+    rng = DetRng(seed)
+    arch = "qwen3"
+    n_layers = 2
+    n_embd = 256
+    n_ff = 512
+    n_head = 4
+    n_head_kv = 4
+    head_dim = 64
+    vocab = 4096
+    wtype = GGML_TYPE_Q4_0
+
+    w = GgufWriter()
+    w.add_str("general.architecture", arch)
+    w.add_str("general.name", "synthetic-sampler-gqa")
+    w.add_u32(f"{arch}.context_length", 256)
+    w.add_u32(f"{arch}.embedding_length", n_embd)
+    w.add_u32(f"{arch}.block_count", n_layers)
+    w.add_u32(f"{arch}.feed_forward_length", n_ff)
+    w.add_u32(f"{arch}.attention.head_count", n_head)
+    w.add_u32(f"{arch}.attention.head_count_kv", n_head_kv)
+    w.add_u32(f"{arch}.attention.key_length", head_dim)
+    w.add_u32(f"{arch}.attention.value_length", head_dim)
+    w.add_f32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_f32(f"{arch}.rope.freq_base", 10000.0)
+    w.add_minimal_tokenizer(vocab)
+
+    # Give block 0 (channels 0..31) a small positive mean so unused synthetic padding rows
+    # [128..4095] carry lower logits than real ASCII tokens [0..127], mimicking real LLM
+    # vocab distributions so upstream test_logit_bias (+10.0) and test_cpu_mixed (tok 3834)
+    # both pass deterministically.
+    tok_w = bytearray(make_weight_tensor(rng, (n_embd, vocab), GGML_TYPE_Q8_0))
+    tok_row_bytes = (n_embd // 32) * 34
+    d_tok = struct.pack("<H", 0x2400)
+    pos_blk = bytes([64] * 32)
+    for row in range(vocab):
+        off = row * tok_row_bytes
+        tok_w[off : off + 2] = d_tok
+        tok_w[off + 2 : off + 34] = pos_blk
+    w.add_tensor("token_embd.weight", (n_embd, vocab), GGML_TYPE_Q8_0, bytes(tok_w))
+    w.add_tensor("output_norm.weight", (n_embd,), GGML_TYPE_F32, make_f32_const(n_embd, 1.0))
+
+    out_w = bytearray(make_weight_tensor(rng, (n_embd, vocab), wtype))
+    out_row_bytes = (n_embd // 32) * 18
+    d_neg = struct.pack("<H", 0x3000)
+    neg_blk = b"\x00" * 16
+    for row in range(128, vocab):
+        off = row * out_row_bytes
+        out_w[off : off + 2] = d_neg
+        out_w[off + 2 : off + 18] = neg_blk
+    w.add_tensor("output.weight", (n_embd, vocab), wtype, bytes(out_w))
+
+    for i in range(n_layers):
+        p = f"blk.{i}."
+        w.add_tensor(p + "attn_norm.weight", (n_embd,), GGML_TYPE_F32, make_f32_const(n_embd, 1.0))
+        w.add_tensor(p + "attn_q.weight", (n_embd, n_head * head_dim), wtype, make_weight_tensor(rng, (n_embd, n_head * head_dim), wtype))
+        w.add_tensor(p + "attn_k.weight", (n_embd, n_head_kv * head_dim), wtype, make_weight_tensor(rng, (n_embd, n_head_kv * head_dim), wtype))
+        w.add_tensor(p + "attn_v.weight", (n_embd, n_head_kv * head_dim), wtype, make_weight_tensor(rng, (n_embd, n_head_kv * head_dim), wtype))
+        w.add_tensor(p + "attn_output.weight", (n_head * head_dim, n_embd), wtype, make_weight_tensor(rng, (n_head * head_dim, n_embd), wtype))
+        w.add_tensor(p + "attn_q_norm.weight", (head_dim,), GGML_TYPE_F32, make_f32_const(head_dim, 1.0))
+        w.add_tensor(p + "attn_k_norm.weight", (head_dim,), GGML_TYPE_F32, make_f32_const(head_dim, 1.0))
+        w.add_tensor(p + "ffn_norm.weight", (n_embd,), GGML_TYPE_F32, make_f32_const(n_embd, 1.0))
+        w.add_tensor(p + "ffn_gate.weight", (n_embd, n_ff), wtype, make_weight_tensor(rng, (n_embd, n_ff), wtype))
+        w.add_tensor(p + "ffn_up.weight", (n_embd, n_ff), wtype, make_weight_tensor(rng, (n_embd, n_ff), wtype))
+        w.add_tensor(p + "ffn_down.weight", (n_ff, n_embd), wtype, make_weight_tensor(rng, (n_ff, n_embd), wtype))
+    return w.write(path)
+
+
 TOPOLOGIES = {
     "dense_gqa": lambda p: build_dense_gqa(p, seed=101, wtype=GGML_TYPE_Q4_0, pooling_type=0),
     "hybrid_gdn_fa": lambda p: build_hybrid_gdn_fa(p, seed=202),
@@ -579,6 +648,7 @@ TOPOLOGIES = {
     "dense_qkv_bias": lambda p: build_dense_qkv_bias(p, seed=505),
     "embedding_pool": lambda p: build_dense_gqa(p, seed=606, wtype=GGML_TYPE_Q4_0, pooling_type=3),
     "unsupported_q2k": lambda p: build_dense_gqa(p, seed=707, wtype=GGML_TYPE_Q2_K, pooling_type=0),
+    "sampler_gqa": lambda p: build_sampler_gqa(p, seed=808),
 }
 
 

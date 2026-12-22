@@ -53,6 +53,8 @@
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <immintrin.h>
 #endif
 
 namespace {
@@ -89,7 +91,6 @@ static std::atomic<uint64_t> g_prof_set_ns{0};
 static std::atomic<uint64_t> g_prof_set_bytes{0};
 static bool g_prof_enabled_global = false;
 
-#ifdef CV84X6_ENABLE_BMLIB
 // ============================================================================
 // Lightweight 4-Worker C++17 Thread Pool (zero extra .so dep, RAII clean exit)
 // ============================================================================
@@ -98,6 +99,8 @@ detail::WorkerPool& g_thread_pool() {
     static detail::WorkerPool pool;
     return pool;
 }
+
+#ifdef CV84X6_ENABLE_BMLIB
 
 // Order-preserving signed int16 key for bit-exact BF16 comparisons (-0.0 == +0.0, NaN -> INT16_MIN)
 inline int16_t bf16_order_key(uint16_t b) {
@@ -1394,6 +1397,12 @@ void repack_and_upload_tensor(Cv84x6BufferContext* ctx, ggml_tensor* tensor, con
         }
     }
 
+#ifndef CV84X6_ENABLE_BMLIB
+    // In host mock mode, DQ2 simulation reads meta.host_packed_exps directly;
+    // keep raw GGML bytes in host_mem so ggml_backend_tensor_get() round-trips cleanly.
+    ctx->write_raw(base_off, raw_data, ggml_nbytes(tensor));
+#endif
+
     {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->repacked_map[base_off] = std::move(meta);
@@ -2087,9 +2096,11 @@ struct ProfileAccum {
     uint64_t set_compute_bytes = 0;
 };
 
+#ifdef CV84X6_ENABLE_BMLIB
 inline double us_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }
+#endif
 
 struct CachedCgraphLlmEntry {
     const ggml_cgraph* cgraph = nullptr;
@@ -2761,7 +2772,7 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
                      ? g_buf_reg().find(base->buffer)
                      : nullptr;
 
-    if (bctx && is_repackable_weight(base)) {
+    if (bctx && t->view_src == nullptr && ggml_is_contiguous(t) && is_repackable_weight(base)) {
         RepackedTensorInfo rmeta;
         bool has_repacked = false;
         {
@@ -2869,6 +2880,23 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
         return out;
     }
 
+    GgmlType gt{};
+    if (map_ggml_quant_type(t->type, gt) && t->nb[0] == ggml_type_size(t->type)) {
+        const size_t row_ne = static_cast<size_t>(t->ne[0]);
+        size_t out_off = 0;
+        for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+            for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+                for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                    const uint8_t* rp = ptr + i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1];
+                    auto dq = dequantize_raw_to_f32(rp, row_ne, gt);
+                    std::memcpy(out.data() + out_off, dq.data(), row_ne * sizeof(float));
+                    out_off += row_ne;
+                }
+            }
+        }
+        return out;
+    }
+
     size_t idx = 0;
     for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
         for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
@@ -2876,6 +2904,43 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
                 for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
                     const uint8_t* p = ptr + i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1] + i0 * t->nb[0];
                     out[idx++] = read_elem_as_f32(p, t->type, 0);
+                }
+            }
+        }
+    }
+    return out;
+}
+
+std::vector<int64_t> fetch_tensor_i64_flat(const ggml_tensor* t) {
+    const size_t ne = static_cast<size_t>(ggml_nelements(t));
+    std::vector<int64_t> out(ne, 0);
+    if (ne == 0) return out;
+    auto raw = fetch_tensor_bytes(t);
+    const uint8_t* ptr = raw.data() + (t->view_src ? t->view_offs : 0u);
+    if (ggml_is_contiguous(t)) {
+        if (t->type == GGML_TYPE_I64) {
+            std::memcpy(out.data(), ptr, ne * sizeof(int64_t));
+            return out;
+        }
+        const auto* src32 = reinterpret_cast<const int32_t*>(ptr);
+        for (size_t i = 0; i < ne; ++i) out[i] = static_cast<int64_t>(src32[i]);
+        return out;
+    }
+    size_t idx = 0;
+    for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
+        for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
+            for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
+                for (int64_t i0 = 0; i0 < t->ne[0]; ++i0) {
+                    const uint8_t* p = ptr + i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1] + i0 * t->nb[0];
+                    if (t->type == GGML_TYPE_I64) {
+                        int64_t v = 0;
+                        std::memcpy(&v, p, sizeof(int64_t));
+                        out[idx++] = v;
+                    } else {
+                        int32_t v = 0;
+                        std::memcpy(&v, p, sizeof(int32_t));
+                        out[idx++] = static_cast<int64_t>(v);
+                    }
                 }
             }
         }
@@ -2914,7 +2979,131 @@ void store_f32_to_tensor(const ggml_tensor* t, const std::vector<float>& vals) {
     write_tensor_from_host(base, raw.data(), raw.size());
 }
 
-enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+bool host_has_avx2_fma() noexcept {
+    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return supported;
+}
+
+__attribute__((target("avx2,fma")))
+float fa_dot_avx2(const float* __restrict__ a, const float* __restrict__ b, size_t n) noexcept {
+    __m256 v0 = _mm256_setzero_ps();
+    __m256 v1 = _mm256_setzero_ps();
+    size_t d = 0;
+    for (; d + 16 <= n; d += 16) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), v0);
+        v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8), v1);
+    }
+    v0 = _mm256_add_ps(v0, v1);
+    for (; d + 8 <= n; d += 8) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), v0);
+    }
+    const __m128 hi = _mm256_extractf128_ps(v0, 1);
+    const __m128 lo = _mm256_castps256_ps128(v0);
+    const __m128 s4 = _mm_add_ps(lo, hi);
+    alignas(16) float tmp[4];
+    _mm_store_ps(tmp, s4);
+    float acc = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    for (; d < n; ++d) acc += a[d] * b[d];
+    return acc;
+}
+
+__attribute__((target("avx2,fma")))
+void fa_axpy_avx2(float* __restrict__ dst_v, const float* __restrict__ vr, float p, size_t n) noexcept {
+    const __m256 vp = _mm256_set1_ps(p);
+    size_t d = 0;
+    for (; d + 8 <= n; d += 8) {
+        _mm256_storeu_ps(dst_v + d, _mm256_fmadd_ps(vp, _mm256_loadu_ps(vr + d), _mm256_loadu_ps(dst_v + d)));
+    }
+    for (; d < n; ++d) dst_v[d] += p * vr[d];
+}
+
+__attribute__((target("avx2,fma")))
+inline float fa_hsum256_avx2(const __m256 v) noexcept {
+    const __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    alignas(16) float t[4];
+    _mm_store_ps(t, s);
+    return (t[0] + t[1]) + (t[2] + t[3]);
+}
+
+__attribute__((target("avx2,fma")))
+void fa_q4_scores_avx2(const float* __restrict__ q0, const float* __restrict__ q1,
+                       const float* __restrict__ q2, const float* __restrict__ q3,
+                       const float* __restrict__ kb, size_t D, size_t n_cols, float scale,
+                       float* __restrict__ s0, float* __restrict__ s1,
+                       float* __restrict__ s2, float* __restrict__ s3,
+                       float max_s[4]) noexcept {
+    for (size_t ic = 0; ic < n_cols; ++ic) {
+        const float* __restrict__ kr = kb + ic * D;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        size_t d = 0;
+        for (; d + 8 <= D; d += 8) {
+            const __m256 vk = _mm256_loadu_ps(kr + d);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), vk, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), vk, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), vk, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), vk, a3);
+        }
+        float r0 = fa_hsum256_avx2(a0);
+        float r1 = fa_hsum256_avx2(a1);
+        float r2 = fa_hsum256_avx2(a2);
+        float r3 = fa_hsum256_avx2(a3);
+        for (; d < D; ++d) {
+            const float kv = kr[d];
+            r0 += q0[d] * kv;
+            r1 += q1[d] * kv;
+            r2 += q2[d] * kv;
+            r3 += q3[d] * kv;
+        }
+        r0 *= scale; r1 *= scale; r2 *= scale; r3 *= scale;
+        s0[ic] = r0; if (r0 > max_s[0]) max_s[0] = r0;
+        s1[ic] = r1; if (r1 > max_s[1]) max_s[1] = r1;
+        s2[ic] = r2; if (r2 > max_s[2]) max_s[2] = r2;
+        s3[ic] = r3; if (r3 > max_s[3]) max_s[3] = r3;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void fa_q4_pv_avx2(const float* __restrict__ s0, const float* __restrict__ s1,
+                   const float* __restrict__ s2, const float* __restrict__ s3,
+                   const float inv_sum[4], const float* __restrict__ vb,
+                   size_t D_v, size_t n_cols,
+                   float* __restrict__ d0, float* __restrict__ d1,
+                   float* __restrict__ d2, float* __restrict__ d3) noexcept {
+    for (size_t ic = 0; ic < n_cols; ++ic) {
+        const float p0 = s0[ic] * inv_sum[0];
+        const float p1 = s1[ic] * inv_sum[1];
+        const float p2 = s2[ic] * inv_sum[2];
+        const float p3 = s3[ic] * inv_sum[3];
+        if (p0 == 0.0f && p1 == 0.0f && p2 == 0.0f && p3 == 0.0f) continue;
+        const float* __restrict__ vr = vb + ic * D_v;
+        const __m256 vp0 = _mm256_set1_ps(p0);
+        const __m256 vp1 = _mm256_set1_ps(p1);
+        const __m256 vp2 = _mm256_set1_ps(p2);
+        const __m256 vp3 = _mm256_set1_ps(p3);
+        size_t d = 0;
+        for (; d + 8 <= D_v; d += 8) {
+            const __m256 vv = _mm256_loadu_ps(vr + d);
+            _mm256_storeu_ps(d0 + d, _mm256_fmadd_ps(vp0, vv, _mm256_loadu_ps(d0 + d)));
+            _mm256_storeu_ps(d1 + d, _mm256_fmadd_ps(vp1, vv, _mm256_loadu_ps(d1 + d)));
+            _mm256_storeu_ps(d2 + d, _mm256_fmadd_ps(vp2, vv, _mm256_loadu_ps(d2 + d)));
+            _mm256_storeu_ps(d3 + d, _mm256_fmadd_ps(vp3, vv, _mm256_loadu_ps(d3 + d)));
+        }
+        for (; d < D_v; ++d) {
+            const float vv = vr[d];
+            d0[d] += p0 * vv;
+            d1[d] += p1 * vv;
+            d2[d] += p2 * vv;
+            d3[d] += p3 * vv;
+        }
+    }
+}
+#endif
+
+ggml_status execute_single_op_fallback(const ggml_tensor* node) {
     if (!node) return GGML_STATUS_SUCCESS;
     switch (node->op) {
         case GGML_OP_NONE:
@@ -3360,10 +3549,12 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             const uint32_t M = static_cast<uint32_t>(ne2);
             const bool is_multi_pos = (mode & (GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
             const size_t pos_n = is_multi_pos ? (4u * M) : M;
-            std::vector<int32_t> pos(pos_n, 0);
-            if (!read_tensor_to_host(node->src[1], pos.data(), pos_n * sizeof(int32_t))) {
+            auto pos_i64 = fetch_tensor_i64_flat(node->src[1]);
+            if (pos_i64.size() < pos_n) {
                 return GGML_STATUS_FAILED;
             }
+            std::vector<int32_t> pos(pos_n, 0);
+            for (size_t i = 0; i < pos_n; ++i) pos[i] = static_cast<int32_t>(pos_i64[i]);
             std::vector<float> freq_factors;
             const float* ff_ptr = nullptr;
             if (node->src[2] != nullptr) {
@@ -3373,21 +3564,23 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             RopeOpSpec spec{};
             spec.n_dims = n_dims;
             spec.mode = mode;
-            spec.n_ctx_orig = op_param_i32(node, 3);
-            spec.freq_base = op_param_f32(node, 4);
-            spec.freq_scale = op_param_f32(node, 5);
-            spec.ext_factor = op_param_f32(node, 6);
-            spec.attn_factor = op_param_f32(node, 7);
-            spec.beta_fast = op_param_f32(node, 8);
-            spec.beta_slow = op_param_f32(node, 9);
-            for (int k = 0; k < 4; ++k) spec.sections[k] = op_param_i32(node, 10 + k);
-            const uint32_t rot_dim = (n_dims > 0) ? static_cast<uint32_t>(n_dims) : static_cast<uint32_t>(ne0);
+            spec.no_trunc = op_param_i32(node, 3);
+            spec.n_ctx_orig = op_param_i32(node, 4);
+            spec.freq_base = op_param_f32(node, 5);
+            spec.freq_scale = op_param_f32(node, 6);
+            spec.ext_factor = op_param_f32(node, 7);
+            spec.attn_factor = op_param_f32(node, 8);
+            spec.beta_fast = op_param_f32(node, 9);
+            spec.beta_slow = op_param_f32(node, 10);
+            for (int k = 0; k < 4; ++k) spec.sections[k] = op_param_i32(node, 11 + k);
+            const uint32_t rot_dim = (mode == GGML_ROPE_TYPE_VISION)
+                                         ? static_cast<uint32_t>(ne0)
+                                         : ((n_dims > 0) ? static_cast<uint32_t>(n_dims) : static_cast<uint32_t>(ne0));
             const uint32_t half_r = rot_dim / 2u;
             std::vector<float> cos_v(static_cast<size_t>(M) * half_r, 1.0f);
             std::vector<float> sin_v(static_cast<size_t>(M) * half_r, 0.0f);
             compute_ggml_rope_cos_sin(spec, pos.data(), ff_ptr, M, rot_dim, cos_v.data(), sin_v.data());
             const bool is_neox = (mode & (GGML_ROPE_TYPE_NEOX | GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
-            std::vector<float> out = x;
             for (int64_t i3 = 0; i3 < ne3; ++i3) {
                 for (int64_t i2 = 0; i2 < ne2; ++i2) {
                     const float* cr = cos_v.data() + static_cast<size_t>(i2) * half_r;
@@ -3400,8 +3593,8 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                                 const size_t b = base + static_cast<size_t>(n_offs) + half_r + p;
                                 const float x0 = x[a];
                                 const float x1 = x[b];
-                                out[a] = x0 * cr[p] - x1 * sr[p];
-                                out[b] = x0 * sr[p] + x1 * cr[p];
+                                x[a] = x0 * cr[p] - x1 * sr[p];
+                                x[b] = x0 * sr[p] + x1 * cr[p];
                             }
                         } else {
                             for (uint32_t p = 0; p < half_r; ++p) {
@@ -3409,14 +3602,14 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                                 const size_t b = a + 1u;
                                 const float x0 = x[a];
                                 const float x1 = x[b];
-                                out[a] = x0 * cr[p] - x1 * sr[p];
-                                out[b] = x0 * sr[p] + x1 * cr[p];
+                                x[a] = x0 * cr[p] - x1 * sr[p];
+                                x[b] = x0 * sr[p] + x1 * cr[p];
                             }
                         }
                     }
                 }
             }
-            store_f32_to_tensor(node, out);
+            store_f32_to_tensor(node, x);
             return GGML_STATUS_SUCCESS;
         }
 
@@ -3424,22 +3617,31 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             // node = set_rows(src=src[0], row_idxs=src[1], dst=src[2])
             auto vals = fetch_tensor_as_f32_flat(node->src[0]);
             auto dst = fetch_tensor_as_f32_flat(node->src[2]);
+            auto idxs = fetch_tensor_i64_flat(node->src[1]);
             const size_t D = static_cast<size_t>(node->src[0]->ne[0]);
-            const size_t n_rows = static_cast<size_t>(ggml_nelements(node->src[1]));
-            const size_t dst_rows = (D > 0) ? (dst.size() / D) : 0;
-            std::vector<int64_t> idxs(n_rows, 0);
-            if (node->src[1]->type == GGML_TYPE_I64) {
-                read_tensor_to_host(node->src[1], idxs.data(), n_rows * sizeof(int64_t));
-            } else {
-                std::vector<int32_t> i32(n_rows, 0);
-                read_tensor_to_host(node->src[1], i32.data(), n_rows * sizeof(int32_t));
-                for (size_t i = 0; i < n_rows; ++i) idxs[i] = i32[i];
-            }
-            for (size_t r = 0; r < n_rows; ++r) {
-                int64_t ri = idxs[r];
-                if (ri >= 0 && static_cast<size_t>(ri) < dst_rows) {
-                    std::memcpy(dst.data() + static_cast<size_t>(ri) * D,
-                                vals.data() + r * D, D * sizeof(float));
+            const size_t ne01 = static_cast<size_t>(node->src[0]->ne[1]);
+            const size_t ne02 = static_cast<size_t>(node->src[0]->ne[2]);
+            const size_t ne03 = static_cast<size_t>(node->src[0]->ne[3]);
+            const size_t ne10 = static_cast<size_t>(node->src[1]->ne[0]);
+            const size_t ne11 = static_cast<size_t>(node->src[1]->ne[1]);
+            const size_t ne12 = static_cast<size_t>(node->src[1]->ne[2]);
+            const size_t dst_ne1 = static_cast<size_t>(node->src[2]->ne[1]);
+            const size_t dst_ne2 = static_cast<size_t>(node->src[2]->ne[2]);
+            for (size_t i3 = 0; i3 < ne03; ++i3) {
+                const size_t i12 = (ne12 > 0) ? (i3 % ne12) : 0;
+                for (size_t i2 = 0; i2 < ne02; ++i2) {
+                    const size_t i11 = (ne11 > 0) ? (i2 % ne11) : 0;
+                    for (size_t i = 0; i < ne01; ++i) {
+                        const size_t idx_pos = (i12 * ne11 + i11) * ne10 + i;
+                        if (idx_pos >= idxs.size()) continue;
+                        const int64_t ri = idxs[idx_pos];
+                        if (ri >= 0 && static_cast<size_t>(ri) < dst_ne1) {
+                            const size_t dst_row = (i3 * dst_ne2 + i2) * dst_ne1 + static_cast<size_t>(ri);
+                            const size_t src_row = (i3 * ne02 + i2) * ne01 + i;
+                            std::memcpy(dst.data() + dst_row * D,
+                                        vals.data() + src_row * D, D * sizeof(float));
+                        }
+                    }
                 }
             }
             store_f32_to_tensor(node->src[2], dst);
@@ -3450,8 +3652,9 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         }
 
         case GGML_OP_GET_ROWS: {
-            std::vector<int32_t> idxs(static_cast<size_t>(ggml_nelements(node->src[1])));
-            read_tensor_to_host(node->src[1], idxs.data(), idxs.size() * sizeof(int32_t));
+            auto idxs_i64 = fetch_tensor_i64_flat(node->src[1]);
+            std::vector<int32_t> idxs(idxs_i64.size());
+            for (size_t i = 0; i < idxs_i64.size(); ++i) idxs[i] = static_cast<int32_t>(idxs_i64[i]);
             const size_t D = static_cast<size_t>(node->ne[0]);
             const ggml_tensor* src_t = node->src[0];
             const size_t n_idx = static_cast<size_t>(node->src[1]->ne[0]);
@@ -3464,8 +3667,7 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             const size_t ne2_idx = static_cast<size_t>(node->src[1]->ne[2]);
             if (src_t->type == GGML_TYPE_I32) {
                 auto raw = fetch_tensor_bytes(src_t);
-                const auto* src = reinterpret_cast<const int32_t*>(
-                    raw.data() + (src_t->view_src ? src_t->view_offs : 0u));
+                const uint8_t* src_base = raw.data() + (src_t->view_src ? src_t->view_offs : 0u);
                 std::vector<int32_t> out(static_cast<size_t>(ggml_nelements(node)), 0);
                 for (size_t i3 = 0; i3 < ne3_out; ++i3) {
                     const size_t s3 = i3 % ne3_src;
@@ -3477,8 +3679,15 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                             int32_t ri = idxs[(b3 * ne1_idx + b2) * n_idx + k];
                             size_t dst_row = ((i3 * ne2_out + i2) * n_idx + k);
                             if (ri >= 0 && static_cast<size_t>(ri) < ne1_src) {
-                                size_t src_row = (s3 * ne2_src + s2) * ne1_src + static_cast<size_t>(ri);
-                                std::memcpy(out.data() + dst_row * D, src + src_row * D, D * sizeof(int32_t));
+                                const uint8_t* rp = src_base + s3 * src_t->nb[3] + s2 * src_t->nb[2] +
+                                                    static_cast<size_t>(ri) * src_t->nb[1];
+                                if (src_t->nb[0] == sizeof(int32_t)) {
+                                    std::memcpy(out.data() + dst_row * D, rp, D * sizeof(int32_t));
+                                } else {
+                                    for (size_t c = 0; c < D; ++c) {
+                                        std::memcpy(&out[dst_row * D + c], rp + c * src_t->nb[0], sizeof(int32_t));
+                                    }
+                                }
                             }
                         }
                     }
@@ -3491,6 +3700,7 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             GgmlType gt{};
             const bool is_q = map_ggml_quant_type(src_t->type, gt);
             if (ne2_out == 1 && ne3_out == 1 && is_host && src_t->data != nullptr &&
+                src_t->nb[0] == ggml_type_size(src_t->type) &&
                 (src_t->type == GGML_TYPE_F32 || src_t->type == GGML_TYPE_F16 ||
                  src_t->type == GGML_TYPE_BF16 || is_q)) {
                 const uint8_t* base_p = static_cast<const uint8_t*>(src_t->data);
@@ -3513,30 +3723,165 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                 store_f32_to_tensor(node, out);
                 return GGML_STATUS_SUCCESS;
             }
-            auto src = fetch_tensor_as_f32_flat(src_t);
-            std::vector<float> out(static_cast<size_t>(ggml_nelements(node)), 0.0f);
-            for (size_t i3 = 0; i3 < ne3_out; ++i3) {
-                const size_t s3 = i3 % ne3_src;
-                const size_t b3 = i3 % ne2_idx;
-                for (size_t i2 = 0; i2 < ne2_out; ++i2) {
-                    const size_t s2 = i2 % ne2_src;
-                    const size_t b2 = i2 % ne1_idx;
-                    for (size_t k = 0; k < n_idx; ++k) {
-                        int32_t ri = idxs[(b3 * ne1_idx + b2) * n_idx + k];
-                        size_t dst_row = ((i3 * ne2_out + i2) * n_idx + k);
-                        if (ri >= 0 && static_cast<size_t>(ri) < ne1_src) {
-                            size_t src_row = (s3 * ne2_src + s2) * ne1_src + static_cast<size_t>(ri);
-                            std::memcpy(out.data() + dst_row * D, src.data() + src_row * D, D * sizeof(float));
-                        }
+            // Row-only gather when output rows <= source rows (avoids dequantizing huge tables
+            // while avoiding repeated dequant when a tiny table is indexed millions of times)
+            const ggml_tensor* base_t = src_t->view_src ? src_t->view_src : src_t;
+            const bool fewer_out_rows = (ne3_out * ne2_out * n_idx) <= (ne3_src * ne2_src * ne1_src);
+            bool use_raw_rows = fewer_out_rows && (src_t->nb[0] == ggml_type_size(src_t->type)) &&
+                                (src_t->type == GGML_TYPE_F32 || src_t->type == GGML_TYPE_F16 ||
+                                 src_t->type == GGML_TYPE_BF16 || is_q);
+#ifdef CV84X6_ENABLE_BMLIB
+            if (use_raw_rows && is_q && base_t->buffer && !ggml_backend_buffer_is_host(base_t->buffer)) {
+                if (auto* bctx_s = g_buf_reg().find(base_t->buffer)) {
+                    std::lock_guard<std::mutex> lk(bctx_s->mu);
+                    if (bctx_s->repacked_map.find(bctx_s->offset_of(base_t)) != bctx_s->repacked_map.end()) {
+                        use_raw_rows = false;
                     }
                 }
             }
-            store_f32_to_tensor(node, out);
+#else
+            (void)base_t;
+#endif
+            if (use_raw_rows) {
+                const size_t total_out_rows = ne3_out * ne2_out * n_idx;
+                std::vector<uint8_t> raw_owned;
+                const uint8_t* base_p = nullptr;
+#ifndef CV84X6_ENABLE_BMLIB
+                if (src_t->data != nullptr) {
+                    bool has_shadow = false;
+                    if (base_t->buffer && !ggml_backend_buffer_is_host(base_t->buffer)) {
+                        if (auto* bctx_s = g_buf_reg().find(base_t->buffer)) {
+                            std::lock_guard<std::mutex> lk(bctx_s->mu);
+                            has_shadow = (bctx_s->host_shadows.find(bctx_s->offset_of(base_t)) !=
+                                          bctx_s->host_shadows.end());
+                        }
+                    }
+                    if (!has_shadow) {
+                        base_p = static_cast<const uint8_t*>(src_t->data);
+                    }
+                }
+#endif
+                if (!base_p) {
+                    raw_owned = fetch_tensor_bytes(src_t);
+                    base_p = raw_owned.data() + (src_t->view_src ? src_t->view_offs : 0u);
+                }
+                float* direct_dst = nullptr;
+#ifndef CV84X6_ENABLE_BMLIB
+                Cv84x6BufferContext* dst_bctx =
+                    (node->buffer && !ggml_backend_buffer_is_host(node->buffer)) ? g_buf_reg().find(node->buffer) : nullptr;
+                if (node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && node->data != nullptr &&
+                    (dst_bctx != nullptr || node->buffer == nullptr || ggml_backend_buffer_is_host(node->buffer))) {
+                    direct_dst = static_cast<float*>(node->data);
+                    if (dst_bctx) {
+                        std::lock_guard<std::mutex> lk(dst_bctx->mu);
+                        dst_bctx->host_shadows.erase(dst_bctx->offset_of(node));
+                    }
+                }
+#endif
+                std::vector<float> out_buf;
+                float* out_ptr = direct_dst;
+                if (!out_ptr) {
+                    out_buf.resize(total_out_rows * D, 0.0f);
+                    out_ptr = out_buf.data();
+                }
+                auto gather_raw = [&](size_t r_begin, size_t r_end) {
+                    for (size_t dst_row = r_begin; dst_row < r_end; ++dst_row) {
+                        const size_t k = dst_row % n_idx;
+                        const size_t t23 = dst_row / n_idx;
+                        const size_t i2 = t23 % ne2_out;
+                        const size_t i3 = t23 / ne2_out;
+                        const size_t s3 = i3 % ne3_src;
+                        const size_t b3 = i3 % ne2_idx;
+                        const size_t s2 = i2 % ne2_src;
+                        const size_t b2 = i2 % ne1_idx;
+                        const int32_t ri = idxs[(b3 * ne1_idx + b2) * n_idx + k];
+                        float* dst_r = out_ptr + dst_row * D;
+                        if (ri < 0 || static_cast<size_t>(ri) >= ne1_src) {
+                            std::memset(dst_r, 0, D * sizeof(float));
+                            continue;
+                        }
+                        const uint8_t* rp = base_p + s3 * src_t->nb[3] + s2 * src_t->nb[2] +
+                                            static_cast<size_t>(ri) * src_t->nb[1];
+                        if (src_t->type == GGML_TYPE_F32) {
+                            std::memcpy(dst_r, rp, D * sizeof(float));
+                        } else if (src_t->type == GGML_TYPE_F16 || src_t->type == GGML_TYPE_BF16) {
+                            for (size_t c = 0; c < D; ++c) dst_r[c] = read_elem_as_f32(rp, src_t->type, c);
+                        } else {
+                            auto dq = dequantize_raw_to_f32(rp, D, gt);
+                            std::memcpy(dst_r, dq.data(), D * sizeof(float));
+                        }
+                    }
+                };
+                if (total_out_rows >= 4096u) {
+#ifdef CV84X6_ENABLE_BMLIB
+                    g_thread_pool().parallel_for(total_out_rows, 512u, gather_raw);
+#else
+                    g_thread_pool().parallel_for(total_out_rows, 512u, gather_raw,
+                                                 detail::WorkerPool::host_workers());
+#endif
+                } else {
+                    gather_raw(0u, total_out_rows);
+                }
+                if (!direct_dst) {
+                    store_f32_to_tensor(node, out_buf);
+                }
+                return GGML_STATUS_SUCCESS;
+            }
+            auto src = fetch_tensor_as_f32_flat(src_t);
+            const size_t total_out_rows = ne3_out * ne2_out * n_idx;
+            float* direct_dst = nullptr;
+#ifndef CV84X6_ENABLE_BMLIB
+            Cv84x6BufferContext* dst_bctx =
+                (node->buffer && !ggml_backend_buffer_is_host(node->buffer)) ? g_buf_reg().find(node->buffer) : nullptr;
+            if (node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && node->data != nullptr &&
+                (dst_bctx != nullptr || node->buffer == nullptr || ggml_backend_buffer_is_host(node->buffer))) {
+                direct_dst = static_cast<float*>(node->data);
+                if (dst_bctx) {
+                    std::lock_guard<std::mutex> lk(dst_bctx->mu);
+                    dst_bctx->host_shadows.erase(dst_bctx->offset_of(node));
+                }
+            }
+#endif
+            std::vector<float> out_buf;
+            float* out_ptr = direct_dst;
+            if (!out_ptr) {
+                out_buf.resize(total_out_rows * D);
+                out_ptr = out_buf.data();
+            }
+            auto gather_rows = [&](size_t r_begin, size_t r_end) {
+                for (size_t dst_row = r_begin; dst_row < r_end; ++dst_row) {
+                    const size_t k = dst_row % n_idx;
+                    const size_t t23 = dst_row / n_idx;
+                    const size_t i2 = t23 % ne2_out;
+                    const size_t i3 = t23 / ne2_out;
+                    const size_t s3 = i3 % ne3_src;
+                    const size_t b3 = i3 % ne2_idx;
+                    const size_t s2 = i2 % ne2_src;
+                    const size_t b2 = i2 % ne1_idx;
+                    const int32_t ri = idxs[(b3 * ne1_idx + b2) * n_idx + k];
+                    float* dst_p = out_ptr + dst_row * D;
+                    if (ri >= 0 && static_cast<size_t>(ri) < ne1_src) {
+                        const size_t src_row = (s3 * ne2_src + s2) * ne1_src + static_cast<size_t>(ri);
+                        std::memcpy(dst_p, src.data() + src_row * D, D * sizeof(float));
+                    } else {
+                        std::memset(dst_p, 0, D * sizeof(float));
+                    }
+                }
+            };
+            if (total_out_rows >= 65536u) {
+                g_thread_pool().parallel_for(total_out_rows, 16384u, gather_rows,
+                                             detail::WorkerPool::host_workers());
+            } else {
+                gather_rows(0u, total_out_rows);
+            }
+            if (!direct_dst) {
+                store_f32_to_tensor(node, out_buf);
+            }
             return GGML_STATUS_SUCCESS;
         }
 
         case GGML_OP_IM2COL: {
-            // Exact fallback for non-fused conv2d probes (s0, s1, p0, p1, d0, d1, is_2d)
+            // Exact fallback for 1D & batched 2D conv probes (s0, s1, p0, p1, d0, d1, is_2d)
             auto img = fetch_tensor_as_f32_flat(node->src[1]);
             const int32_t s0 = op_param_i32(node, 0);
             const int32_t s1 = op_param_i32(node, 1);
@@ -3544,27 +3889,32 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             const int32_t p1 = op_param_i32(node, 3);
             const int32_t d0 = op_param_i32(node, 4);
             const int32_t d1 = op_param_i32(node, 5);
-            const int64_t KW = node->src[0]->ne[0];
-            const int64_t KH = node->src[0]->ne[1];
-            const int64_t IC = node->src[0]->ne[2];
+            const bool is_2d = op_param_i32(node, 6) == 1;
+            const int64_t N = is_2d ? node->src[1]->ne[3] : node->src[1]->ne[2];
+            const int64_t IC = is_2d ? node->src[1]->ne[2] : node->src[1]->ne[1];
+            const int64_t IH = is_2d ? node->src[1]->ne[1] : 1;
             const int64_t IW = node->src[1]->ne[0];
-            const int64_t IH = node->src[1]->ne[1];
+            const int64_t KH = is_2d ? node->src[0]->ne[1] : 1;
+            const int64_t KW = node->src[0]->ne[0];
+            const int64_t OH = is_2d ? node->ne[2] : 1;
             const int64_t OW = node->ne[1];
-            const int64_t OH = node->ne[2];
             const int64_t CH = IC * KH * KW;
-            std::vector<float> out(static_cast<size_t>(CH * OW * OH), 0.0f);
-            for (int64_t oy = 0; oy < OH; ++oy) {
-                for (int64_t ox = 0; ox < OW; ++ox) {
-                    float* dst = out.data() + static_cast<size_t>((oy * OW + ox) * CH);
-                    size_t idx = 0;
-                    for (int64_t ic = 0; ic < IC; ++ic) {
-                        for (int64_t ky = 0; ky < KH; ++ky) {
-                            const int64_t iy = oy * s1 + ky * d1 - p1;
-                            for (int64_t kx = 0; kx < KW; ++kx) {
-                                const int64_t ix = ox * s0 + kx * d0 - p0;
-                                dst[idx++] = (iy >= 0 && iy < IH && ix >= 0 && ix < IW)
-                                                 ? img[static_cast<size_t>((ic * IH + iy) * IW + ix)]
-                                                 : 0.0f;
+            std::vector<float> out(static_cast<size_t>(N * OH * OW * CH), 0.0f);
+            for (int64_t in = 0; in < N; ++in) {
+                for (int64_t oy = 0; oy < OH; ++oy) {
+                    for (int64_t ox = 0; ox < OW; ++ox) {
+                        float* dst = out.data() + static_cast<size_t>(((in * OH + oy) * OW + ox) * CH);
+                        size_t idx = 0;
+                        for (int64_t ic = 0; ic < IC; ++ic) {
+                            const float* src_ic = img.data() + static_cast<size_t>((in * IC + ic) * IH * IW);
+                            for (int64_t ky = 0; ky < KH; ++ky) {
+                                const int64_t iy = is_2d ? (oy * s1 + ky * d1 - p1) : 0;
+                                for (int64_t kx = 0; kx < KW; ++kx) {
+                                    const int64_t ix = ox * s0 + kx * d0 - p0;
+                                    dst[idx++] = (iy >= 0 && iy < IH && ix >= 0 && ix < IW)
+                                                     ? src_ic[static_cast<size_t>(iy * IW + ix)]
+                                                     : 0.0f;
+                                }
                             }
                         }
                     }
@@ -3671,14 +4021,16 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                     const size_t b = row / M;
                     const size_t i2 = b % X2;
                     const size_t i3 = b / X2;
-                    const size_t w_i2 = (W2 > 0) ? (i2 % W2) : 0;
-                    const size_t w_i3 = (W3 > 0) ? (i3 % W3) : 0;
+                    const size_t r2 = (W2 > 0) ? std::max<size_t>(1, X2 / W2) : 1;
+                    const size_t r3 = (W3 > 0) ? std::max<size_t>(1, X3 / W3) : 1;
+                    const size_t w_i2 = (W2 > 0) ? (i2 / r2) : 0;
+                    const size_t w_i3 = (W3 > 0) ? (i3 / r3) : 0;
                     const float* xm = x.data() + ((i3 * X2 + i2) * M + m) * K;
                     const float* wb = w.data() + (w_i3 * W2 + w_i2) * N * K;
                     float* ym = out.data() + row * N;
                     for (size_t n = 0; n < N; ++n) {
-                        const float* wn = wb + n * K;
-                        float acc = 0.0f;
+                        const float* __restrict__ wn = wb + n * K;
+                        float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
                         size_t k = 0;
 #if defined(__aarch64__)
                         float32x4_t v0 = vdupq_n_f32(0.0f);
@@ -3687,8 +4039,33 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                             v0 = vfmaq_f32(v0, vld1q_f32(xm + k), vld1q_f32(wn + k));
                             v1 = vfmaq_f32(v1, vld1q_f32(xm + k + 4), vld1q_f32(wn + k + 4));
                         }
-                        acc = vaddvq_f32(vaddq_f32(v0, v1));
+                        acc0 = vaddvq_f32(vaddq_f32(v0, v1));
+#elif defined(__SSE2__)
+                        __m128 v0 = _mm_setzero_ps();
+                        __m128 v1 = _mm_setzero_ps();
+                        for (; k + 8 <= K; k += 8) {
+                            v0 = _mm_add_ps(v0, _mm_mul_ps(_mm_loadu_ps(xm + k), _mm_loadu_ps(wn + k)));
+                            v1 = _mm_add_ps(v1, _mm_mul_ps(_mm_loadu_ps(xm + k + 4), _mm_loadu_ps(wn + k + 4)));
+                        }
+                        v0 = _mm_add_ps(v0, v1);
+                        for (; k + 4 <= K; k += 4) {
+                            v0 = _mm_add_ps(v0, _mm_mul_ps(_mm_loadu_ps(xm + k), _mm_loadu_ps(wn + k)));
+                        }
+                        alignas(16) float tmp[4];
+                        _mm_store_ps(tmp, v0);
+                        acc0 = tmp[0];
+                        acc1 = tmp[1];
+                        acc2 = tmp[2];
+                        acc3 = tmp[3];
+#else
+                        for (; k + 4 <= K; k += 4) {
+                            acc0 += xm[k] * wn[k];
+                            acc1 += xm[k + 1] * wn[k + 1];
+                            acc2 += xm[k + 2] * wn[k + 2];
+                            acc3 += xm[k + 3] * wn[k + 3];
+                        }
 #endif
+                        float acc = (acc0 + acc1) + (acc2 + acc3);
                         for (; k < K; ++k) acc += xm[k] * wn[k];
                         ym[n] = acc;
                     }
@@ -3697,15 +4074,16 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
 #ifdef CV84X6_ENABLE_BMLIB
             g_thread_pool().parallel_for(total_rows, 4u, run_rows);
 #else
-            run_rows(0u, total_rows);
+            g_thread_pool().parallel_for(total_rows, 4u, run_rows, detail::WorkerPool::host_workers());
 #endif
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
         }
 
         case GGML_OP_FLASH_ATTN_EXT: {
-            // Exact FlashAttention fallback: Q [D, n_q, n_hq, B], K [D, n_kv, n_hkv, B],
-            // V [D_v, n_kv, n_hkv, B], optional mask [n_kv, n_q_mask, m2, m3] -> [D_v, n_hq, n_q, B].
+            // Exact FlashAttention fallback: Q [D, n_q, n_hq, B], K [D, n_kv, n_hkv, B_k],
+            // V [D_v, n_kv, n_hkv, B_v], optional mask [m0, n_q_mask, m2, m3],
+            // optional kv_rows [n_cols, kr1] -> [D_v, n_hq, n_q, B].
             // Skips masked keys (mask <= -1e8f) before dot product so block-diagonal window attention is O(S*W).
             auto q = fetch_tensor_as_f32_flat(node->src[0]);
             auto k = fetch_tensor_as_f32_flat(node->src[1]);
@@ -3713,82 +4091,517 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             std::vector<float> mask;
             const bool has_mask = (node->src[3] != nullptr);
             if (has_mask) mask = fetch_tensor_as_f32_flat(node->src[3]);
+            std::vector<int64_t> kv_rows;
+            const bool has_kv_rows = (node->src[5] != nullptr);
+            if (has_kv_rows) kv_rows = fetch_tensor_i64_flat(node->src[5]);
             const size_t D = static_cast<size_t>(node->src[0]->ne[0]);
             const size_t n_q = static_cast<size_t>(node->src[0]->ne[1]);
             const size_t n_hq = static_cast<size_t>(node->src[0]->ne[2]);
             const size_t B = static_cast<size_t>(node->src[0]->ne[3]);
             const size_t n_kv = static_cast<size_t>(node->src[1]->ne[1]);
             const size_t n_hkv = static_cast<size_t>(node->src[1]->ne[2]);
+            const size_t B_k = static_cast<size_t>(node->src[1]->ne[3]);
+            const size_t B_v = static_cast<size_t>(node->src[2]->ne[3]);
             const size_t D_v = static_cast<size_t>(node->src[2]->ne[0]);
             const size_t gqa = std::max<size_t>(1, n_hq / std::max<size_t>(1, n_hkv));
+            const size_t rk3 = std::max<size_t>(1, B / std::max<size_t>(1, B_k));
+            const size_t rv3 = std::max<size_t>(1, B / std::max<size_t>(1, B_v));
             float scale = op_param_f32(node, 0);
             if (scale == 0.0f) scale = 1.0f / std::sqrt(static_cast<float>(D));
+            const size_t n_cols = has_kv_rows ? static_cast<size_t>(node->src[5]->ne[0]) : n_kv;
+            const size_t kr1 = has_kv_rows ? static_cast<size_t>(std::max<int64_t>(1, node->src[5]->ne[1])) : 1;
+            const size_t m0 = has_mask ? static_cast<size_t>(node->src[3]->ne[0]) : n_cols;
             const size_t m1 = has_mask ? static_cast<size_t>(node->src[3]->ne[1]) : 1;
             const size_t m2 = has_mask ? static_cast<size_t>(node->src[3]->ne[2]) : 1;
             const size_t m3 = has_mask ? static_cast<size_t>(node->src[3]->ne[3]) : 1;
 
+            auto fast_exp_neg = [](float x) -> float {
+                // Exact to <2e-7 relative error for x in [-25, 0] (zero UB, no libm floorf call)
+                if (x <= -25.0f) return 0.0f;
+                constexpr float kInvLn2 = 1.44269504088896341f;
+                constexpr float kLn2Hi = 0.693359375f;
+                constexpr float kLn2Lo = -2.12194440e-4f;
+                const int32_t k = static_cast<int32_t>(x * kInvLn2 - 0.5f);
+                const float kf = static_cast<float>(k);
+                const float r = (x - kf * kLn2Hi) - kf * kLn2Lo;
+                const float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * 0.041666668f)));
+                const uint32_t exp_bits = static_cast<uint32_t>(k + 127) << 23u;
+                float pow2k = 0.0f;
+                std::memcpy(&pow2k, &exp_bits, sizeof(float));
+                return p * pow2k;
+            };
+            auto dot_f32 = [](const float* __restrict__ a, const float* __restrict__ b, size_t n) -> float {
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                if (host_has_avx2_fma()) return fa_dot_avx2(a, b, n);
+#endif
+                float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+                size_t d = 0;
+#if defined(__aarch64__)
+                float32x4_t vd = vdupq_n_f32(0.0f);
+                for (; d + 4 <= n; d += 4) {
+                    vd = vfmaq_f32(vd, vld1q_f32(a + d), vld1q_f32(b + d));
+                }
+                d0 = vaddvq_f32(vd);
+#elif defined(__SSE2__)
+                __m128 vd0 = _mm_setzero_ps();
+                __m128 vd1 = _mm_setzero_ps();
+                for (; d + 8 <= n; d += 8) {
+                    vd0 = _mm_add_ps(vd0, _mm_mul_ps(_mm_loadu_ps(a + d), _mm_loadu_ps(b + d)));
+                    vd1 = _mm_add_ps(vd1, _mm_mul_ps(_mm_loadu_ps(a + d + 4), _mm_loadu_ps(b + d + 4)));
+                }
+                vd0 = _mm_add_ps(vd0, vd1);
+                for (; d + 4 <= n; d += 4) {
+                    vd0 = _mm_add_ps(vd0, _mm_mul_ps(_mm_loadu_ps(a + d), _mm_loadu_ps(b + d)));
+                }
+                alignas(16) float tmp[4];
+                _mm_store_ps(tmp, vd0);
+                d0 = tmp[0];
+                d1 = tmp[1];
+                d2 = tmp[2];
+                d3 = tmp[3];
+#else
+                for (; d + 4 <= n; d += 4) {
+                    d0 += a[d] * b[d];
+                    d1 += a[d + 1] * b[d + 1];
+                    d2 += a[d + 2] * b[d + 2];
+                    d3 += a[d + 3] * b[d + 3];
+                }
+#endif
+                float dot = (d0 + d1) + (d2 + d3);
+                for (; d < n; ++d) dot += a[d] * b[d];
+                return dot;
+            };
+            auto axpy_f32 = [](float* __restrict__ dst_v, const float* __restrict__ vr, float p, size_t n) {
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                if (host_has_avx2_fma()) {
+                    fa_axpy_avx2(dst_v, vr, p, n);
+                    return;
+                }
+#endif
+                size_t d = 0;
+#if defined(__SSE2__)
+                const __m128 vp = _mm_set1_ps(p);
+                for (; d + 4 <= n; d += 4) {
+                    _mm_storeu_ps(dst_v + d, _mm_add_ps(_mm_loadu_ps(dst_v + d),
+                                                        _mm_mul_ps(vp, _mm_loadu_ps(vr + d))));
+                }
+#endif
+                for (; d < n; ++d) dst_v[d] += p * vr[d];
+            };
             std::vector<float> out(B * n_q * n_hq * D_v, 0.0f);
-            const size_t total_bh = B * n_hq;
-            auto run_bh = [&](size_t bh_begin, size_t bh_end) {
-                std::vector<float> scores(n_kv);
+            if (!has_mask && !has_kv_rows && n_q >= 4u) {
+                const size_t q_blocks = (n_q + 3u) / 4u;
+                const size_t total_blocks = B * n_hq * q_blocks;
+                auto run_blocks = [&](size_t w_begin, size_t w_end) {
+                    std::vector<float> scores(4u * n_cols);
+                    for (size_t wi = w_begin; wi < w_end; ++wi) {
+                        const size_t qb_idx = wi % q_blocks;
+                        const size_t bh = wi / q_blocks;
+                        const size_t b = bh / n_hq;
+                        const size_t hq = bh % n_hq;
+                        const size_t hkv = hq / gqa;
+                        const size_t bk = b / rk3;
+                        const size_t bv = b / rv3;
+                        const size_t iq0 = qb_idx * 4u;
+                        const size_t q_cnt = std::min<size_t>(4u, n_q - iq0);
+                        const float* __restrict__ kb = k.data() + (bk * n_hkv + hkv) * n_kv * D;
+                        const float* __restrict__ vb = v.data() + (bv * n_hkv + hkv) * n_kv * D_v;
+                        const float* qptrs[4] = {};
+                        float* dptrs[4] = {};
+                        float max_s[4];
+                        for (size_t qi = 0; qi < q_cnt; ++qi) {
+                            qptrs[qi] = q.data() + ((b * n_hq + hq) * n_q + (iq0 + qi)) * D;
+                            dptrs[qi] = out.data() + ((b * n_q + (iq0 + qi)) * n_hq + hq) * D_v;
+                            max_s[qi] = -std::numeric_limits<float>::infinity();
+                        }
+                        if (q_cnt == 4u) {
+                            const float* __restrict__ q0 = qptrs[0];
+                            const float* __restrict__ q1 = qptrs[1];
+                            const float* __restrict__ q2 = qptrs[2];
+                            const float* __restrict__ q3 = qptrs[3];
+                            float* __restrict__ s0 = scores.data();
+                            float* __restrict__ s1 = scores.data() + n_cols;
+                            float* __restrict__ s2 = scores.data() + 2u * n_cols;
+                            float* __restrict__ s3 = scores.data() + 3u * n_cols;
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                            if (host_has_avx2_fma()) {
+                                fa_q4_scores_avx2(q0, q1, q2, q3, kb, D, n_cols, scale, s0, s1, s2, s3, max_s);
+                            } else
+#endif
+                            for (size_t ic = 0; ic < n_cols; ++ic) {
+                                const float* __restrict__ kr = kb + ic * D;
+                                float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
+                                size_t d = 0;
+#if defined(__SSE2__)
+                                __m128 a0 = _mm_setzero_ps();
+                                __m128 a1 = _mm_setzero_ps();
+                                __m128 a2 = _mm_setzero_ps();
+                                __m128 a3 = _mm_setzero_ps();
+                                for (; d + 4 <= D; d += 4) {
+                                    const __m128 vk = _mm_loadu_ps(kr + d);
+                                    a0 = _mm_add_ps(a0, _mm_mul_ps(_mm_loadu_ps(q0 + d), vk));
+                                    a1 = _mm_add_ps(a1, _mm_mul_ps(_mm_loadu_ps(q1 + d), vk));
+                                    a2 = _mm_add_ps(a2, _mm_mul_ps(_mm_loadu_ps(q2 + d), vk));
+                                    a3 = _mm_add_ps(a3, _mm_mul_ps(_mm_loadu_ps(q3 + d), vk));
+                                }
+                                alignas(16) float t0[4], t1[4], t2[4], t3[4];
+                                _mm_store_ps(t0, a0);
+                                _mm_store_ps(t1, a1);
+                                _mm_store_ps(t2, a2);
+                                _mm_store_ps(t3, a3);
+                                r0 = (t0[0] + t0[1]) + (t0[2] + t0[3]);
+                                r1 = (t1[0] + t1[1]) + (t1[2] + t1[3]);
+                                r2 = (t2[0] + t2[1]) + (t2[2] + t2[3]);
+                                r3 = (t3[0] + t3[1]) + (t3[2] + t3[3]);
+#endif
+                                for (; d < D; ++d) {
+                                    const float kv = kr[d];
+                                    r0 += q0[d] * kv;
+                                    r1 += q1[d] * kv;
+                                    r2 += q2[d] * kv;
+                                    r3 += q3[d] * kv;
+                                }
+                                r0 *= scale; r1 *= scale; r2 *= scale; r3 *= scale;
+                                s0[ic] = r0; if (r0 > max_s[0]) max_s[0] = r0;
+                                s1[ic] = r1; if (r1 > max_s[1]) max_s[1] = r1;
+                                s2[ic] = r2; if (r2 > max_s[2]) max_s[2] = r2;
+                                s3[ic] = r3; if (r3 > max_s[3]) max_s[3] = r3;
+                            }
+                            float inv_sum[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                            for (size_t qi = 0; qi < 4u; ++qi) {
+                                if (!std::isfinite(max_s[qi])) continue;
+                                float* __restrict__ sq = scores.data() + qi * n_cols;
+                                double sum_exp = 0.0;
+                                for (size_t ic = 0; ic < n_cols; ++ic) {
+                                    const float w_e = fast_exp_neg(sq[ic] - max_s[qi]);
+                                    sq[ic] = w_e;
+                                    sum_exp += static_cast<double>(w_e);
+                                }
+                                inv_sum[qi] = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+                            }
+                            float* __restrict__ d0 = dptrs[0];
+                            float* __restrict__ d1 = dptrs[1];
+                            float* __restrict__ d2 = dptrs[2];
+                            float* __restrict__ d3 = dptrs[3];
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                            if (host_has_avx2_fma()) {
+                                fa_q4_pv_avx2(s0, s1, s2, s3, inv_sum, vb, D_v, n_cols, d0, d1, d2, d3);
+                            } else
+#endif
+                            for (size_t ic = 0; ic < n_cols; ++ic) {
+                                const float p0 = s0[ic] * inv_sum[0];
+                                const float p1 = s1[ic] * inv_sum[1];
+                                const float p2 = s2[ic] * inv_sum[2];
+                                const float p3 = s3[ic] * inv_sum[3];
+                                if (p0 == 0.0f && p1 == 0.0f && p2 == 0.0f && p3 == 0.0f) continue;
+                                const float* __restrict__ vr = vb + ic * D_v;
+                                size_t d = 0;
+#if defined(__SSE2__)
+                                const __m128 vp0 = _mm_set1_ps(p0);
+                                const __m128 vp1 = _mm_set1_ps(p1);
+                                const __m128 vp2 = _mm_set1_ps(p2);
+                                const __m128 vp3 = _mm_set1_ps(p3);
+                                for (; d + 4 <= D_v; d += 4) {
+                                    const __m128 vv = _mm_loadu_ps(vr + d);
+                                    _mm_storeu_ps(d0 + d, _mm_add_ps(_mm_loadu_ps(d0 + d), _mm_mul_ps(vp0, vv)));
+                                    _mm_storeu_ps(d1 + d, _mm_add_ps(_mm_loadu_ps(d1 + d), _mm_mul_ps(vp1, vv)));
+                                    _mm_storeu_ps(d2 + d, _mm_add_ps(_mm_loadu_ps(d2 + d), _mm_mul_ps(vp2, vv)));
+                                    _mm_storeu_ps(d3 + d, _mm_add_ps(_mm_loadu_ps(d3 + d), _mm_mul_ps(vp3, vv)));
+                                }
+#endif
+                                for (; d < D_v; ++d) {
+                                    const float vv = vr[d];
+                                    d0[d] += p0 * vv;
+                                    d1[d] += p1 * vv;
+                                    d2[d] += p2 * vv;
+                                    d3[d] += p3 * vv;
+                                }
+                            }
+                        } else {
+                            for (size_t qi = 0; qi < q_cnt; ++qi) {
+                                float* __restrict__ sq = scores.data();
+                                float ms = -std::numeric_limits<float>::infinity();
+                                for (size_t ic = 0; ic < n_cols; ++ic) {
+                                    const float s = dot_f32(qptrs[qi], kb + ic * D, D) * scale;
+                                    sq[ic] = s;
+                                    if (s > ms) ms = s;
+                                }
+                                if (!std::isfinite(ms)) continue;
+                                double sum_exp = 0.0;
+                                for (size_t ic = 0; ic < n_cols; ++ic) {
+                                    const float w_e = fast_exp_neg(sq[ic] - ms);
+                                    sq[ic] = w_e;
+                                    sum_exp += static_cast<double>(w_e);
+                                }
+                                const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+                                for (size_t ic = 0; ic < n_cols; ++ic) {
+                                    const float p = sq[ic] * inv_sum;
+                                    if (p == 0.0f) continue;
+                                    axpy_f32(dptrs[qi], vb + ic * D_v, p, D_v);
+                                }
+                            }
+                        }
+                    }
+                };
+#ifdef CV84X6_ENABLE_BMLIB
+                g_thread_pool().parallel_for(total_blocks, 1u, run_blocks);
+#else
+                g_thread_pool().parallel_for(total_blocks, (total_blocks >= 32u) ? 4u : 1u, run_blocks,
+                                             detail::WorkerPool::host_workers());
+#endif
+                store_f32_to_tensor(node, out);
+                return GGML_STATUS_SUCCESS;
+            }
+            const size_t total_work = B * n_hq * n_q;
+            auto run_work = [&](size_t w_begin, size_t w_end) {
+                std::vector<float> scores(n_cols);
                 std::vector<size_t> active_ks;
-                active_ks.reserve(n_kv);
-                for (size_t bh = bh_begin; bh < bh_end; ++bh) {
+                active_ks.reserve(n_cols);
+                for (size_t wi = w_begin; wi < w_end; ++wi) {
+                    const size_t iq = wi % n_q;
+                    const size_t bh = wi / n_q;
                     const size_t b = bh / n_hq;
                     const size_t hq = bh % n_hq;
                     const size_t hkv = hq / gqa;
-                    const float* qb = q.data() + (b * n_hq + hq) * n_q * D;
-                    const float* kb = k.data() + (b * n_hkv + hkv) * n_kv * D;
-                    const float* vb = v.data() + (b * n_hkv + hkv) * n_kv * D_v;
-                    const float* mb = has_mask
-                                          ? (mask.data() + ((b % m3) * m2 + (hq % m2)) * m1 * n_kv)
-                                          : nullptr;
-                    for (size_t iq = 0; iq < n_q; ++iq) {
-                        const float* qr = qb + iq * D;
-                        const float* mr = mb ? (mb + (iq % m1) * n_kv) : nullptr;
+                    const size_t bk = b / rk3;
+                    const size_t bv = b / rv3;
+                    const float* __restrict__ qr = q.data() + ((b * n_hq + hq) * n_q + iq) * D;
+                    const float* __restrict__ kb = k.data() + (bk * n_hkv + hkv) * n_kv * D;
+                    const float* __restrict__ vb = v.data() + (bv * n_hkv + hkv) * n_kv * D_v;
+                    const float* __restrict__ mr = has_mask
+                                                       ? (mask.data() + (((b % m3) * m2 + (hq % m2)) * m1 + (iq % m1)) * m0)
+                                                       : nullptr;
+                    const int64_t* krows = has_kv_rows
+                                               ? (kv_rows.data() + (b % kr1) * n_cols)
+                                               : nullptr;
+                    float* __restrict__ dst = out.data() + ((b * n_q + iq) * n_hq + hq) * D_v;
+
+                    if (!has_mask && !has_kv_rows) {
                         float max_s = -std::numeric_limits<float>::infinity();
-                        active_ks.clear();
-                        for (size_t ik = 0; ik < n_kv; ++ik) {
-                            float mv = mr ? mr[ik] : 0.0f;
-                            if (mr && (mv <= -1e8f || (std::isinf(mv) && mv < 0.0f))) continue;
-                            const float* kr = kb + ik * D;
-                            float dot = 0.0f;
-                            size_t d = 0;
-#if defined(__aarch64__)
-                            float32x4_t vd = vdupq_n_f32(0.0f);
-                            for (; d + 4 <= D; d += 4) {
-                                vd = vfmaq_f32(vd, vld1q_f32(qr + d), vld1q_f32(kr + d));
-                            }
-                            dot = vaddvq_f32(vd);
-#endif
-                            for (; d < D; ++d) dot += qr[d] * kr[d];
-                            float s = dot * scale + mv;
-                            scores[ik] = s;
-                            active_ks.push_back(ik);
+                        for (size_t ic = 0; ic < n_cols; ++ic) {
+                            const float s = dot_f32(qr, kb + ic * D, D) * scale;
+                            scores[ic] = s;
                             if (s > max_s) max_s = s;
                         }
-                        float* dst = out.data() + ((b * n_q + iq) * n_hq + hq) * D_v;
-                        if (active_ks.empty() || !std::isfinite(max_s)) continue;
+                        if (!std::isfinite(max_s)) continue;
                         double sum_exp = 0.0;
-                        for (size_t ik : active_ks) {
-                            float w_e = std::exp(scores[ik] - max_s);
-                            scores[ik] = w_e;
+                        for (size_t ic = 0; ic < n_cols; ++ic) {
+                            const float w_e = fast_exp_neg(scores[ic] - max_s);
+                            scores[ic] = w_e;
                             sum_exp += static_cast<double>(w_e);
                         }
                         const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
-                        for (size_t ik : active_ks) {
-                            const float p = scores[ik] * inv_sum;
-                            const float* vr = vb + ik * D_v;
-                            for (size_t d = 0; d < D_v; ++d) dst[d] += p * vr[d];
+                        for (size_t ic = 0; ic < n_cols; ++ic) {
+                            const float p = scores[ic] * inv_sum;
+                            if (p == 0.0f) continue;
+                            axpy_f32(dst, vb + ic * D_v, p, D_v);
                         }
+                        continue;
+                    }
+
+                    float max_s = -std::numeric_limits<float>::infinity();
+                    active_ks.clear();
+                    for (size_t ic = 0; ic < n_cols; ++ic) {
+                        const float mv = (mr && ic < m0) ? mr[ic] : 0.0f;
+                        if (mr && (mv <= -1e8f || (std::isinf(mv) && mv < 0.0f))) continue;
+                        const int64_t ik_i64 = krows ? krows[ic] : static_cast<int64_t>(ic);
+                        if (ik_i64 < 0 || static_cast<size_t>(ik_i64) >= n_kv) continue;
+                        const size_t ik = static_cast<size_t>(ik_i64);
+                        const float s = dot_f32(qr, kb + ik * D, D) * scale + mv;
+                        scores[active_ks.size()] = s;
+                        active_ks.push_back(ik);
+                        if (s > max_s) max_s = s;
+                    }
+                    if (active_ks.empty() || !std::isfinite(max_s)) continue;
+                    double sum_exp = 0.0;
+                    for (size_t j = 0; j < active_ks.size(); ++j) {
+                        const float w_e = fast_exp_neg(scores[j] - max_s);
+                        scores[j] = w_e;
+                        sum_exp += static_cast<double>(w_e);
+                    }
+                    const float inv_sum = (sum_exp > 0.0) ? static_cast<float>(1.0 / sum_exp) : 0.0f;
+                    for (size_t j = 0; j < active_ks.size(); ++j) {
+                        const float p = scores[j] * inv_sum;
+                        if (p == 0.0f) continue;
+                        axpy_f32(dst, vb + active_ks[j] * D_v, p, D_v);
                     }
                 }
             };
 #ifdef CV84X6_ENABLE_BMLIB
-            g_thread_pool().parallel_for(total_bh, 1u, run_bh);
+            g_thread_pool().parallel_for(total_work, 1u, run_work);
 #else
-            run_bh(0u, total_bh);
+            g_thread_pool().parallel_for(total_work, (total_work >= 64u) ? 8u : 1u, run_work,
+                                         detail::WorkerPool::host_workers());
 #endif
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_SSM_CONV: {
+            auto s0 = fetch_tensor_as_f32_flat(node->src[0]);
+            auto w1 = fetch_tensor_as_f32_flat(node->src[1]);
+            const int64_t nc = node->src[1]->ne[0];
+            const int64_t ncs = node->src[0]->ne[0];
+            const int64_t nr = node->src[0]->ne[1];
+            const int64_t n_t = node->ne[1];
+            const int64_t n_s = node->ne[2];
+            std::vector<float> out(static_cast<size_t>(nr * n_t * n_s), 0.0f);
+            for (int64_t i3 = 0; i3 < n_s; ++i3) {
+                for (int64_t i2 = 0; i2 < n_t; ++i2) {
+                    for (int64_t i1 = 0; i1 < nr; ++i1) {
+                        float sumf = 0.0f;
+                        const float* s_row = s0.data() + static_cast<size_t>((i3 * nr + i1) * ncs + i2);
+                        const float* c_row = w1.data() + static_cast<size_t>(i1 * nc);
+                        for (int64_t i0 = 0; i0 < nc; ++i0) {
+                            sumf += s_row[i0] * c_row[i0];
+                        }
+                        out[static_cast<size_t>((i3 * n_t + i2) * nr + i1)] = sumf;
+                    }
+                }
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_GATED_DELTA_NET: {
+            const ggml_tensor* src_q = node->src[0];
+            const ggml_tensor* src_k = node->src[1];
+            const ggml_tensor* src_v = node->src[2];
+            const ggml_tensor* src_g = node->src[3];
+            const ggml_tensor* src_beta = node->src[4];
+            const ggml_tensor* src_state = node->src[5];
+            const ggml_tensor* src_pk = node->src[6];
+            const ggml_tensor* src_pv = node->src[7];
+            const ggml_tensor* src_pgb = node->src[8];
+            const ggml_tensor* src_n_rep = node->src[9];
+
+            auto q_v = fetch_tensor_as_f32_flat(src_q);
+            auto k_v = fetch_tensor_as_f32_flat(src_k);
+            auto v_v = fetch_tensor_as_f32_flat(src_v);
+            auto g_v = fetch_tensor_as_f32_flat(src_g);
+            auto b_v = fetch_tensor_as_f32_flat(src_beta);
+            auto st_v = fetch_tensor_as_f32_flat(src_state);
+
+            const int64_t S_v = src_v->ne[0];
+            const int64_t H = src_v->ne[1];
+            const int64_t n_tokens = src_v->ne[2];
+            const int64_t n_seqs = src_v->ne[3];
+            const int64_t neq1 = src_q->ne[1];
+            const int64_t nek1 = src_k->ne[1];
+            const int64_t rq3 = std::max<int64_t>(1, n_seqs / std::max<int64_t>(1, src_q->ne[3]));
+            const int64_t rk3 = std::max<int64_t>(1, n_seqs / std::max<int64_t>(1, src_k->ne[3]));
+            const int64_t g_dim = src_g->ne[0];
+            const bool kda = (g_dim == S_v);
+            const int64_t K = std::max<int64_t>(1, op_param_i32(node, 0));
+            const int64_t n_pend = src_pk ? op_param_i32(node, 1) : 0;
+            const bool keep = src_pk != nullptr && op_param_i32(node, 2) != 0;
+
+            std::vector<float> pk_v, pv_v, pgb_v;
+            std::vector<int64_t> n_rep_v;
+            if (src_pk && src_pv && src_pgb && src_n_rep) {
+                pk_v = fetch_tensor_as_f32_flat(src_pk);
+                pv_v = fetch_tensor_as_f32_flat(src_pv);
+                pgb_v = fetch_tensor_as_f32_flat(src_pgb);
+                n_rep_v = fetch_tensor_i64_flat(src_n_rep);
+            }
+
+            const size_t attn_elems = static_cast<size_t>(S_v * H * n_tokens * n_seqs);
+            const size_t state_per_snap = static_cast<size_t>(S_v * S_v * H * n_seqs);
+            const size_t total_out = static_cast<size_t>(ggml_nelements(node));
+            std::vector<float> out(total_out, 0.0f);
+            float* attn_out = out.data();
+            float* state_out = out.data() + attn_elems;
+            const float scale = 1.0f / std::sqrt(static_cast<float>(S_v));
+
+            const size_t total_hs = static_cast<size_t>(n_seqs * H);
+            auto run_hs = [&](size_t hs_begin, size_t hs_end) {
+                std::vector<float> s_work(static_cast<size_t>(S_v * S_v));
+                std::vector<float> delta(static_cast<size_t>(S_v));
+                for (size_t ir = hs_begin; ir < hs_end; ++ir) {
+                    const int64_t iv1 = static_cast<int64_t>(ir) % H;
+                    const int64_t iv3 = static_cast<int64_t>(ir) / H;
+                    const int64_t iq1 = iv1 % neq1;
+                    const int64_t ik1 = iv1 % nek1;
+                    const int64_t iq3 = iv3 / rq3;
+                    const int64_t ik3 = iv3 / rk3;
+
+                    const float* s_in = st_v.data() + static_cast<size_t>((iv3 * H + iv1) * S_v * S_v);
+                    std::memcpy(s_work.data(), s_in, static_cast<size_t>(S_v * S_v) * sizeof(float));
+
+                    auto step_state = [&](const float* k_d, const float* v_d, const float* g_d, float beta_val) {
+                        if (kda) {
+                            for (int64_t i = 0; i < S_v; ++i) delta[static_cast<size_t>(i)] = std::exp(g_d[i]);
+                            for (int64_t j = 0; j < S_v; ++j) {
+                                float* row = s_work.data() + static_cast<size_t>(j * S_v);
+                                for (int64_t i = 0; i < S_v; ++i) row[i] *= delta[static_cast<size_t>(i)];
+                            }
+                        } else {
+                            const float eg = std::exp(g_d[0]);
+                            for (float& sv : s_work) sv *= eg;
+                        }
+                        for (int64_t j = 0; j < S_v; ++j) {
+                            const float* row = s_work.data() + static_cast<size_t>(j * S_v);
+                            float sum = 0.0f;
+                            for (int64_t i = 0; i < S_v; ++i) sum += row[i] * k_d[i];
+                            delta[static_cast<size_t>(j)] = (v_d[j] - sum) * beta_val;
+                        }
+                        for (int64_t j = 0; j < S_v; ++j) {
+                            float* row = s_work.data() + static_cast<size_t>(j * S_v);
+                            const float dj = delta[static_cast<size_t>(j)];
+                            for (int64_t i = 0; i < S_v; ++i) row[i] += dj * k_d[i];
+                        }
+                    };
+
+                    if (src_pk && !n_rep_v.empty()) {
+                        const int64_t n_r = n_rep_v[static_cast<size_t>(iv3)];
+                        const int64_t pk_t = src_pk->ne[2];
+                        const int64_t pv_t = src_pv->ne[2];
+                        const int64_t pgb_t = src_pgb->ne[2];
+                        const int64_t pgb_d = src_pgb->ne[0];
+                        for (int64_t t = 0; t < n_r; ++t) {
+                            const float* kd = pk_v.data() + static_cast<size_t>(((iv3 * pk_t + t) * src_pk->ne[1] + ik1) * S_v);
+                            const float* vd = pv_v.data() + static_cast<size_t>(((iv3 * pv_t + t) * H + iv1) * S_v);
+                            const float* gd = pgb_v.data() + static_cast<size_t>(((iv3 * pgb_t + t) * H + iv1) * pgb_d);
+                            const float bv = pgb_v[static_cast<size_t>(((iv3 * pgb_t + (n_pend + t)) * H + iv1) * pgb_d)];
+                            step_state(kd, vd, gd, bv);
+                        }
+                        if (keep) {
+                            std::memcpy(state_out + static_cast<size_t>((iv3 * H + iv1) * S_v * S_v),
+                                        s_work.data(), static_cast<size_t>(S_v * S_v) * sizeof(float));
+                        }
+                    }
+
+                    for (int64_t t = 0; t < n_tokens; ++t) {
+                        const float* q_d = q_v.data() + static_cast<size_t>(((iq3 * n_tokens + t) * neq1 + iq1) * S_v);
+                        const float* k_d = k_v.data() + static_cast<size_t>(((ik3 * n_tokens + t) * nek1 + ik1) * S_v);
+                        const float* v_d = v_v.data() + static_cast<size_t>(((iv3 * n_tokens + t) * H + iv1) * S_v);
+                        const float* g_d = g_v.data() + static_cast<size_t>(((iv3 * n_tokens + t) * H + iv1) * g_dim);
+                        const float beta_val = b_v[static_cast<size_t>((iv3 * n_tokens + t) * H + iv1)];
+                        step_state(k_d, v_d, g_d, beta_val);
+
+                        float* ao = attn_out + static_cast<size_t>(((iv3 * n_tokens + t) * H + iv1) * S_v);
+                        for (int64_t j = 0; j < S_v; ++j) {
+                            const float* row = s_work.data() + static_cast<size_t>(j * S_v);
+                            float sum = 0.0f;
+                            for (int64_t i = 0; i < S_v; ++i) sum += row[i] * q_d[i];
+                            ao[j] = sum * scale;
+                        }
+                        if (K > 1) {
+                            const int64_t target_slot = n_tokens - 1 - t;
+                            if (target_slot >= 0 && target_slot < K) {
+                                std::memcpy(state_out + static_cast<size_t>(target_slot) * state_per_snap +
+                                                static_cast<size_t>((iv3 * H + iv1) * S_v * S_v),
+                                            s_work.data(), static_cast<size_t>(S_v * S_v) * sizeof(float));
+                            }
+                        }
+                    }
+                    if (K == 1 && !keep) {
+                        std::memcpy(state_out + static_cast<size_t>((iv3 * H + iv1) * S_v * S_v),
+                                    s_work.data(), static_cast<size_t>(S_v * S_v) * sizeof(float));
+                    }
+                }
+            };
+            g_thread_pool().parallel_for(total_hs, 1u, run_hs);
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
         }
@@ -3827,6 +4640,16 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
         }
+
+#ifndef CV84X6_ENABLE_BMLIB
+        case GGML_OP_SLEEP: {
+            const int32_t sleep_us = op_param_i32(node, 0);
+            if (sleep_us > 0) {
+                std::this_thread::sleep_for(std::chrono::microseconds(sleep_us));
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+#endif
 
         default:
             return GGML_STATUS_SUCCESS;
@@ -14162,6 +14985,9 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_DUP:
         case GGML_OP_CPY:
         case GGML_OP_FILL:
+#ifndef CV84X6_ENABLE_BMLIB
+        case GGML_OP_SLEEP:
+#endif
             return true;
 
         case GGML_OP_ADD:
@@ -14220,13 +15046,16 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE) {
                 return (op->src[0]->ne[0] % 16) == 0 && (op->src[0]->ne[1] % 16) == 0;
             }
-            return is_repackable_weight(op->src[0]) && op->src[0]->ne[2] == 1;
+            return op->src[0]->view_src == nullptr && ggml_is_contiguous(op->src[0]) &&
+                   is_repackable_weight(op->src[0]) && op->src[0]->ne[2] == 1;
         }
 
         case GGML_OP_MUL_MAT_ID: {
             if (!op->src[0] || !op->src[1] || !op->src[2]) return false;
+            if (op->src[3] != nullptr || op->src[4] != nullptr) return false; // No ext scales
             if (op->src[1]->type != GGML_TYPE_F32 || op->src[2]->type != GGML_TYPE_I32) return false;
-            return is_repackable_weight(op->src[0]) && op->src[0]->ne[2] >= 2;
+            return op->src[0]->view_src == nullptr && ggml_is_contiguous(op->src[0]) &&
+                   is_repackable_weight(op->src[0]) && op->src[0]->ne[2] >= 2;
         }
 
         case GGML_OP_IM2COL:
@@ -14266,12 +15095,14 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (!op->src[0] || !op->src[1] || !op->src[2]) return false;
             if (is_host_buf(op->src[1]) || is_host_buf(op->src[2])) return false; // -ngl 0 host KV guard
             if (op->src[4] != nullptr) return false; // No sinks; src[5] = optional kv_rows supported
+            if (op->src[6] != nullptr || op->src[7] != nullptr) return false; // No ALiBi bias/bins
             if (op->src[5] != nullptr && op->src[5]->type != GGML_TYPE_I32) return false;
             float max_bias = op_param_f32(op, 1);
             float softcap = op_param_f32(op, 2);
             if (max_bias != 0.0f || softcap != 0.0f) return false;
             if (op->src[0]->ne[3] < 1) return false;
-            return op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_BF16;
+            return (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_BF16) &&
+                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16);
         }
 
         case GGML_OP_SET_ROWS: {
