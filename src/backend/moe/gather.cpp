@@ -200,10 +200,7 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
                 local_c0 < kv_bucket;
             if (can_incr_mask) {
                 mask_p[local_c0] = 0.0f;
-                ctx.rope_mask_ion.flush(plan->rope_layout.cos_off, static_cast<size_t>(batch.half_R) * sizeof(float));
-                ctx.rope_mask_ion.flush(plan->rope_layout.sin_off, static_cast<size_t>(batch.half_R) * sizeof(float));
-                ctx.rope_mask_ion.flush(plan->rope_layout.mask_off + static_cast<size_t>(local_c0) * sizeof(float),
-                                        sizeof(float));
+                flush_incr_rope_mask(ctx.rope_mask_ion, plan->rope_layout, batch.half_R, local_c0);
             } else {
                 for (uint32_t k = 0; k < kv_bucket; ++k) {
                     mask_p[k] = (k <= local_c0) ? 0.0f : -1e9f;
@@ -250,27 +247,45 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
         (ctx.logits_ion.device_addr() << 13) ^ (batch.kv_buf->base_addr << 3) ^
         (gdn_conv4_run_base << 5) ^ (gdn_rec_run_base << 11) ^
         (wbuf0->base_addr << 17) ^ aux_base;
-    if (plan->payload_addrs_hash != addrs_hash || plan->payload_tpl.empty()) {
-        MultiFullnetRequest req;
+    auto fill_gather_req = [&](MultiFullnetRequest& req, bool use_live_kv) {
+        req.reset_keep_capacity();
         req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
         req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
         req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
         req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
         plan->payload_kv_r_idx = static_cast<int32_t>(req.inputs.size());
         if (per_stream_read) {
-            for (uint32_t row = 0; row < g.M; ++row)
-                req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kMoeMultiKvReadTags[row], 0), 0});
+            for (uint32_t row = 0; row < g.M; ++row) {
+                const uint64_t read = use_live_kv
+                    ? (batch.kv_buf->base_addr + (ctx.host_kidxs_buf[row] / batch.max_seq) * batch.kv_stream_bytes)
+                    : batch.kv_buf->base_addr;
+                req.inputs.push_back({read, make_tagged_addr(kMoeMultiKvReadTags[row], 0), 0});
+            }
         } else {
-            req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
-            req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+            const uint64_t read = use_live_kv
+                ? (batch.kv_buf->base_addr + (ctx.host_kidxs_buf[0] / batch.max_seq) * batch.kv_stream_bytes)
+                : batch.kv_buf->base_addr;
+            req.inputs.push_back({read, make_tagged_addr(kTagKvKRead, 0), 0});
+            req.inputs.push_back({read, make_tagged_addr(kTagKvVRead, 0), 0});
         }
         plan->payload_kv_w_idx = static_cast<int32_t>(req.inputs.size());
         if (cb_gather) {
-            for (uint32_t row = 0; row < g.M; ++row)
-                req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kMoeMultiKvWriteTags[row], 0), 0});
+            for (uint32_t row = 0; row < g.M; ++row) {
+                const uint64_t stream = ctx.host_kidxs_buf[row] / batch.max_seq;
+                const uint64_t cell = ctx.host_kidxs_buf[row] % batch.max_seq;
+                const uint64_t write = use_live_kv
+                    ? (batch.kv_buf->base_addr + stream * batch.kv_stream_bytes + cell * batch.first_fa->head_dim * 2ULL)
+                    : batch.kv_buf->base_addr;
+                req.inputs.push_back({write, make_tagged_addr(kMoeMultiKvWriteTags[row], 0), 0});
+            }
         } else {
-            req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
-            req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+            const uint64_t stream = ctx.host_kidxs_buf[0] / batch.max_seq;
+            const uint64_t cell = ctx.host_kidxs_buf[0] % batch.max_seq;
+            const uint64_t write = use_live_kv
+                ? (batch.kv_buf->base_addr + stream * batch.kv_stream_bytes + cell * batch.first_fa->head_dim * 2ULL)
+                : batch.kv_buf->base_addr;
+            req.inputs.push_back({write, make_tagged_addr(kTagKvKWrite, 0), 0});
+            req.inputs.push_back({write, make_tagged_addr(kTagKvVWrite, 0), 0});
         }
         if (batch.n_gdn_layers > 0) {
             req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
@@ -279,39 +294,47 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
         }
         req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
         plan->cmd.fill_request(req);
-        plan->payload_tpl = build_multi_fullnet_payload(req);
-        plan->payload_per_core_sz = plan->payload_tpl.size() / rt->num_cores();
+    };
+
+    if (plan->payload_addrs_hash != addrs_hash || plan->prepared_launch.empty()) {
+        fill_gather_req(ctx.launch_req, /*use_live_kv=*/false);
+        rt->prepare_launch(ctx.launch_req, plan->prepared_launch);
         plan->payload_addrs_hash = addrs_hash;
     }
 
-    const uint32_t pl_nc = rt->num_cores();
-    auto patch_u64 = [&](int32_t idx, uint64_t val) {
-        const size_t rel = 4u + static_cast<size_t>(idx) * 20u;
-        for (uint32_t c = 0; c < pl_nc; ++c) {
-            std::memcpy(plan->payload_tpl.data() + static_cast<size_t>(c) * plan->payload_per_core_sz + rel,
-                        &val, sizeof(val));
-        }
-    };
+    bool patched_ok = true;
     for (uint32_t row = 0; row < g.M; ++row) {
         const uint64_t stream = ctx.host_kidxs_buf[row] / batch.max_seq;
         const uint64_t cell = ctx.host_kidxs_buf[row] % batch.max_seq;
         const uint64_t read = batch.kv_buf->base_addr + stream * batch.kv_stream_bytes;
         const uint64_t write = read + cell * batch.first_fa->head_dim * 2ULL;
         if (!cb_gather) {
-            patch_u64(plan->payload_kv_r_idx, read);
-            patch_u64(plan->payload_kv_r_idx + 1, read);
-            patch_u64(plan->payload_kv_w_idx, write);
-            patch_u64(plan->payload_kv_w_idx + 1, write);
+            patched_ok = patched_ok &&
+                plan->prepared_launch.patch_input_addr(plan->payload_kv_r_idx, read) &&
+                plan->prepared_launch.patch_input_addr(plan->payload_kv_r_idx + 1, read) &&
+                plan->prepared_launch.patch_input_addr(plan->payload_kv_w_idx, write) &&
+                plan->prepared_launch.patch_input_addr(plan->payload_kv_w_idx + 1, write);
         } else {
-            if (per_stream_read) patch_u64(plan->payload_kv_r_idx + row, read);
-            patch_u64(plan->payload_kv_w_idx + row, write);
+            if (per_stream_read) {
+                patched_ok = patched_ok &&
+                    plan->prepared_launch.patch_input_addr(
+                        plan->payload_kv_r_idx + static_cast<int32_t>(row), read);
+            }
+            patched_ok = patched_ok &&
+                plan->prepared_launch.patch_input_addr(
+                    plan->payload_kv_w_idx + static_cast<int32_t>(row), write);
         }
     }
 
     const bool do_prof = env_flag("CV84X6_MOE_PROFILE");
     const bool do_wf = env_flag("CV84X6_MOE_WATERFALL");
     const double t0 = (do_prof || do_wf) ? now_ms() : 0.0;
-    submit_payload(plan->payload_tpl);
+    if (patched_ok) {
+        submit_prepared(plan->prepared_launch);
+    } else {
+        fill_gather_req(ctx.launch_req, /*use_live_kv=*/true);
+        submit(ctx.launch_req);
+    }
     const double total_ms = (do_prof || do_wf) ? (now_ms() - t0) : 0.0;
 
     const float* guard;

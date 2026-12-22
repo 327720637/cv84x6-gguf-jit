@@ -479,6 +479,11 @@ ggml_status GraphDispatch::run() const {
 
 ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) try {
     auto& ctx = *static_cast<BackendContext*>(backend->context);
+#ifdef CV84X6_ENABLE_BMLIB
+    if (ctx.dev_ctx && ctx.dev_ctx->rt) {
+        ctx.dev_ctx->rt->sync_if_inflight();
+    }
+#endif
     ++ctx.stats.graph_calls;
     const int n_nodes = cgraph ? ggml_graph_n_nodes(cgraph) : 0;
     if (n_nodes == 0) return GGML_STATUS_SUCCESS;

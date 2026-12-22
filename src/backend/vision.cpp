@@ -363,7 +363,8 @@ bool VitRequest::stage_inputs() {
 
 ggml_status VitRequest::launch() {
     // Launch ONE single MULTI_FULLNET for Patch-Embed + all ViT blocks + post_ln + merger!
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({vplan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({vplan->dyn_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});

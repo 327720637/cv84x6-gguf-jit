@@ -138,10 +138,9 @@ struct CachedMoeDecodePlan {
     std::vector<detail::StaticProgram> launch_cmds;
     std::vector<std::array<uint8_t, 8>> gu_tags;
     std::vector<std::array<uint8_t, 8>> down_tags;
-    // Prebuilt zero-alloc MULTI_FULLNET payload templates per step
+    // Prebuilt zero-alloc launch templates per step (in-place patchable sg_api_multi_fullnet)
     uint64_t payload_addrs_hash = 0;
-    std::vector<std::vector<uint8_t>> payload_tpls;
-    std::vector<size_t> payload_per_core_sz;
+    std::vector<PreparedLaunch> prepared_launches;
     std::vector<int32_t> payload_kv_r_idx; // input index of kTagKvKRead (-1 if GDN/head)
     std::vector<int32_t> payload_kv_w_idx; // input index of kTagKvKWrite (-1 if GDN/head)
     std::vector<int32_t> payload_exp_idx;  // input index of first expert binding (-1 for step 0)
@@ -159,11 +158,33 @@ struct CachedMoeOnChipPlan {
     uint32_t max_experts = 0;
     detail::StaticProgram cmd; // 1 SINGLE chained command buffer for all L layers + OutputHead!
     uint64_t payload_addrs_hash = 0;
-    std::vector<uint8_t> payload_tpl;
-    size_t payload_per_core_sz = 0;
+    PreparedLaunch prepared_launch;
     int32_t payload_kv_r_idx = -1;
     int32_t payload_kv_w_idx = -1;
 };
+
+// Coalesced incremental RoPE+mask cache flush (dc cvac is non-destructive on contiguous read-only buffers).
+// Merges 3 split ioctls into 1 when span <= 8192 B, otherwise merges cos+sin + mask (3 -> 2).
+inline void flush_incr_rope_mask(IonBuffer& rope_mask_ion, const RopeMaskLayout& layout,
+                                 uint32_t half_R, uint32_t mask_idx) {
+    const size_t cos_off = static_cast<size_t>(layout.cos_off);
+    const size_t sin_off = static_cast<size_t>(layout.sin_off);
+    const size_t cs_bytes = static_cast<size_t>(half_R) * sizeof(float);
+    const size_t mask_off = static_cast<size_t>(layout.mask_off) + static_cast<size_t>(mask_idx) * sizeof(float);
+    const size_t mask_end = mask_off + sizeof(float);
+    if (mask_end > cos_off && (mask_end - cos_off) <= 8192u) {
+        rope_mask_ion.flush(cos_off, mask_end - cos_off);
+        return;
+    }
+    const size_t sin_end = sin_off + cs_bytes;
+    if (sin_off >= cos_off && sin_end > cos_off) {
+        rope_mask_ion.flush(cos_off, sin_end - cos_off);
+    } else {
+        rope_mask_ion.flush(cos_off, cs_bytes);
+        rope_mask_ion.flush(sin_off, cs_bytes);
+    }
+    rope_mask_ion.flush(mask_off, sizeof(float));
+}
 
 struct CachedMoePrefillAttnPlan {
     NeuronLayout neuron_layout;

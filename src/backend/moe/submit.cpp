@@ -11,6 +11,11 @@ void MoeRequest::submit_payload(const std::vector<uint8_t>& payload) {
     ctx.stats.multi_fullnet_launches++;
 }
 
+void MoeRequest::submit_prepared(const PreparedLaunch& prepared) {
+    rt->launch_sync(prepared);
+    ctx.stats.multi_fullnet_launches++;
+}
+
 void MoeRequest::submit(const MultiFullnetRequest& request) {
     rt->launch_sync(request);
     ctx.stats.multi_fullnet_launches++;

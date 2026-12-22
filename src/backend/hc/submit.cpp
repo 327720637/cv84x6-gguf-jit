@@ -10,7 +10,8 @@ namespace cv84x6::backend {
 void HcRequest::launch_ephemeral_cmd(MultiCoreCmdBuffer& cmd, const std::vector<TensorBinding>& inputs,
                                      int pool_slot) {
     cmd.finalize();
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.num_cores = nc;
     req.inputs = inputs;
     auto& bdc_pool = ctx.moe_prefill_bdc[pool_slot];

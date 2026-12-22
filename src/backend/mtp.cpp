@@ -313,11 +313,18 @@ void MtpRequest::execute_chunks() {
             } else {
                 std::memcpy(dst_e, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
             }
-            ctx.neuron_ion.flush(plan->neuron_layout.e_in, chunk_bytes);
-
             std::memcpy(m_neu + plan->neuron_layout.h_in,
                         ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
-            ctx.neuron_ion.flush(plan->neuron_layout.h_in, chunk_bytes);
+            const size_t e_off = static_cast<size_t>(plan->neuron_layout.e_in);
+            const size_t h_off = static_cast<size_t>(plan->neuron_layout.h_in);
+            const size_t lo = std::min(e_off, h_off);
+            const size_t hi = std::max(e_off, h_off) + chunk_bytes;
+            if (hi - lo <= 2u * chunk_bytes + 4096u) {
+                ctx.neuron_ion.flush(lo, hi - lo);
+            } else {
+                ctx.neuron_ion.flush(e_off, chunk_bytes);
+                ctx.neuron_ion.flush(h_off, chunk_bytes);
+            }
         } else {
             if (input.use_fused_e_get_rows) {
                 ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * m.hidden_size);
@@ -369,7 +376,8 @@ void MtpRequest::execute_chunks() {
         // Launch 1 SINGLE 4-core MULTI_FULLNET for the entire MTP step!
         const uint64_t kv_write_shift =
             single_contiguous ? (runs[0].cell_offset * l.head_dim * 2ULL) : 0ULL;
-        MultiFullnetRequest req;
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
         req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
         req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
         req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});

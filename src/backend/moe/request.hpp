@@ -104,6 +104,7 @@ struct MoeRequest {
                        double& out_up_ms, size_t& out_bdc_b, size_t& out_gdma_b, bool do_prof,
                        const MultiCoreCmdBuffer* tail = nullptr);
     void submit_payload(const std::vector<uint8_t>& payload);
+    void submit_prepared(const PreparedLaunch& prepared);
     void submit(const MultiFullnetRequest& request);
     void enqueue(const MultiFullnetRequest& request);
 

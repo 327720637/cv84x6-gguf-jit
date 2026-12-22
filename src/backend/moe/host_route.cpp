@@ -266,10 +266,7 @@ ggml_status MoeRequest::host_decode() {
                 local_c0 < kv_bucket;
             if (can_incr_mask) {
                 mask_p[local_c0] = 0.0f;
-                ctx.rope_mask_ion.flush(plan->rope_layout.cos_off, static_cast<size_t>(batch.half_R) * sizeof(float));
-                ctx.rope_mask_ion.flush(plan->rope_layout.sin_off, static_cast<size_t>(batch.half_R) * sizeof(float));
-                ctx.rope_mask_ion.flush(plan->rope_layout.mask_off + static_cast<size_t>(local_c0) * sizeof(float),
-                                        sizeof(float));
+                flush_incr_rope_mask(ctx.rope_mask_ion, plan->rope_layout, batch.half_R, local_c0);
             } else {
                 for (uint32_t k = 0; k < kv_bucket; ++k) {
                     mask_p[k] = (k <= local_c0) ? 0.0f : -1e9f;
@@ -310,57 +307,57 @@ ggml_status MoeRequest::host_decode() {
         (ctx.router_ion.device_addr() << 7) ^ (ctx.logits_ion.device_addr() << 13) ^
         (batch.kv_buf->base_addr << 3) ^ (gdn_conv4_run_base << 5) ^ (gdn_rec_run_base << 11) ^
         (wbuf0->base_addr << 17) ^ aux_base;
-    if (plan->payload_addrs_hash != addrs_hash || plan->payload_tpls.size() != n_layers + 1u) {
-        plan->payload_tpls.resize(n_layers + 1u);
-        plan->payload_per_core_sz.resize(n_layers + 1u);
+    auto fill_step_req = [&](size_t step, MultiFullnetRequest& req,
+                             const uint32_t* expert_ids, bool use_live_kv) {
+        req.reset_keep_capacity();
+        req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+        req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+        req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+        req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
+        if (step > 0) {
+            const auto& pl = g.layers[step - 1u];
+            const auto& mw = layers.moe_w[step - 1u];
+            plan->payload_exp_idx[step] = static_cast<int32_t>(req.inputs.size());
+            for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
+                const uint64_t eid = expert_ids ? static_cast<uint64_t>(expert_ids[s]) : 0ULL;
+                req.inputs.push_back({wbuf0->base_addr + eid * mw.stride_gate,
+                                      make_tagged_addr(plan->gu_tags[step][s], 0), 0});
+                req.inputs.push_back({wbuf0->base_addr + eid * mw.stride_down,
+                                      make_tagged_addr(plan->down_tags[step][s], 0), 0});
+            }
+        }
+        if (step < n_layers) {
+            if (g.layers[step].is_gdn) {
+                req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+            } else {
+                const uint64_t r_addr = use_live_kv ? kv_read_base : batch.kv_buf->base_addr;
+                const uint64_t w_addr = use_live_kv ? kv_write_base : batch.kv_buf->base_addr;
+                plan->payload_kv_r_idx[step] = static_cast<int32_t>(req.inputs.size());
+                req.inputs.push_back({r_addr, make_tagged_addr(kTagKvKRead, 0), 0});
+                req.inputs.push_back({r_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+                plan->payload_kv_w_idx[step] = static_cast<int32_t>(req.inputs.size());
+                req.inputs.push_back({w_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
+                req.inputs.push_back({w_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+            }
+            req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+        } else {
+            req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        }
+        plan->launch_cmds[step].fill_request(req);
+    };
+
+    if (plan->payload_addrs_hash != addrs_hash || plan->prepared_launches.size() != n_layers + 1u) {
+        plan->prepared_launches.resize(n_layers + 1u);
         plan->payload_kv_r_idx.assign(n_layers + 1u, -1);
         plan->payload_kv_w_idx.assign(n_layers + 1u, -1);
         plan->payload_exp_idx.assign(n_layers + 1u, -1);
         for (size_t step = 0; step <= n_layers; ++step) {
-            MultiFullnetRequest req;
-            req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-            req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-            req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-            req.inputs.push_back({aux_base, make_tagged_addr(13u, 0), 0});
-            if (step > 0) {
-                const auto& pl = g.layers[step - 1u];
-                plan->payload_exp_idx[step] = static_cast<int32_t>(req.inputs.size());
-                for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
-                    req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(plan->gu_tags[step][s], 0), 0});
-                    req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(plan->down_tags[step][s], 0), 0});
-                }
-            }
-            if (step < n_layers) {
-                if (g.layers[step].is_gdn) {
-                    req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-                    req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-                } else {
-                    plan->payload_kv_r_idx[step] = static_cast<int32_t>(req.inputs.size());
-                    req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
-                    req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
-                    plan->payload_kv_w_idx[step] = static_cast<int32_t>(req.inputs.size());
-                    req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
-                    req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
-                }
-                req.outputs.push_back({ctx.router_ion.device_addr(), make_tagged_addr(11u, 0), 0});
-            } else {
-                req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-            }
-            plan->launch_cmds[step].fill_request(req);
-            plan->payload_tpls[step] = build_multi_fullnet_payload(req);
-            plan->payload_per_core_sz[step] = plan->payload_tpls[step].size() / rt->num_cores();
+            fill_step_req(step, ctx.launch_req, nullptr, /*use_live_kv=*/false);
+            rt->prepare_launch(ctx.launch_req, plan->prepared_launches[step]);
         }
         plan->payload_addrs_hash = addrs_hash;
     }
-
-    const uint32_t pl_nc = rt->num_cores();
-    auto patch_payload_input_u64 = [pl_nc](std::vector<uint8_t>& pl_buf, size_t per_core_sz,
-                                           int32_t inp_idx, uint64_t val) {
-        const size_t rel = 4u + static_cast<size_t>(inp_idx) * 20u;
-        for (uint32_t c = 0; c < pl_nc; ++c) {
-            std::memcpy(pl_buf.data() + static_cast<size_t>(c) * per_core_sz + rel, &val, sizeof(val));
-        }
-    };
 
     const bool do_prof = env_flag("CV84X6_MOE_PROFILE");
     const bool do_wf = env_flag("CV84X6_MOE_WATERFALL");
@@ -370,14 +367,20 @@ ggml_status MoeRequest::host_decode() {
     // Launch 0: Attn_0 + ResNorm_0 + Router_0
     {
         const double t0 = (do_prof || do_wf) ? now_ms() : 0.0;
-        auto& p0 = plan->payload_tpls[0];
+        auto& p0 = plan->prepared_launches[0];
+        bool ok = true;
         if (plan->payload_kv_r_idx[0] >= 0) {
-            patch_payload_input_u64(p0, plan->payload_per_core_sz[0], plan->payload_kv_r_idx[0], kv_read_base);
-            patch_payload_input_u64(p0, plan->payload_per_core_sz[0], plan->payload_kv_r_idx[0] + 1, kv_read_base);
-            patch_payload_input_u64(p0, plan->payload_per_core_sz[0], plan->payload_kv_w_idx[0], kv_write_base);
-            patch_payload_input_u64(p0, plan->payload_per_core_sz[0], plan->payload_kv_w_idx[0] + 1, kv_write_base);
+            ok = p0.patch_input_addr(plan->payload_kv_r_idx[0], kv_read_base) &&
+                 p0.patch_input_addr(plan->payload_kv_r_idx[0] + 1, kv_read_base) &&
+                 p0.patch_input_addr(plan->payload_kv_w_idx[0], kv_write_base) &&
+                 p0.patch_input_addr(plan->payload_kv_w_idx[0] + 1, kv_write_base);
         }
-        submit_payload(p0);
+        if (ok) {
+            submit_prepared(p0);
+        } else {
+            fill_step_req(0, ctx.launch_req, nullptr, /*use_live_kv=*/true);
+            submit(ctx.launch_req);
+        }
         if (do_prof || do_wf) t_launch0_ms += now_ms() - t0;
     }
 
@@ -444,21 +447,23 @@ ggml_status MoeRequest::host_decode() {
                                      static_cast<size_t>(plan->routing_w_off));
         }
 
-        auto& pstep = plan->payload_tpls[step];
-        const size_t pcsz = plan->payload_per_core_sz[step];
+        auto& pstep = plan->prepared_launches[step];
         const int32_t exp_i0 = plan->payload_exp_idx[step];
+        bool ok = true;
         for (uint32_t s = 0; s < pl.moe.top_k; ++s) {
             const uint64_t eid = route.expert_ids[s];
-            patch_payload_input_u64(pstep, pcsz, exp_i0 + static_cast<int32_t>(2u * s),
-                                    wbuf0->base_addr + eid * mw.stride_gate);
-            patch_payload_input_u64(pstep, pcsz, exp_i0 + static_cast<int32_t>(2u * s + 1u),
-                                    wbuf0->base_addr + eid * mw.stride_down);
+            ok = ok &&
+                 pstep.patch_input_addr(exp_i0 + static_cast<int32_t>(2u * s),
+                                        wbuf0->base_addr + eid * mw.stride_gate) &&
+                 pstep.patch_input_addr(exp_i0 + static_cast<int32_t>(2u * s + 1u),
+                                        wbuf0->base_addr + eid * mw.stride_down);
         }
         if (plan->payload_kv_r_idx[step] >= 0) {
-            patch_payload_input_u64(pstep, pcsz, plan->payload_kv_r_idx[step], kv_read_base);
-            patch_payload_input_u64(pstep, pcsz, plan->payload_kv_r_idx[step] + 1, kv_read_base);
-            patch_payload_input_u64(pstep, pcsz, plan->payload_kv_w_idx[step], kv_write_base);
-            patch_payload_input_u64(pstep, pcsz, plan->payload_kv_w_idx[step] + 1, kv_write_base);
+            ok = ok &&
+                 pstep.patch_input_addr(plan->payload_kv_r_idx[step], kv_read_base) &&
+                 pstep.patch_input_addr(plan->payload_kv_r_idx[step] + 1, kv_read_base) &&
+                 pstep.patch_input_addr(plan->payload_kv_w_idx[step], kv_write_base) &&
+                 pstep.patch_input_addr(plan->payload_kv_w_idx[step] + 1, kv_write_base);
         }
         const double tr1 = (do_prof || do_wf) ? now_ms() : 0.0;
         if (do_prof || do_wf) {
@@ -466,7 +471,12 @@ ggml_status MoeRequest::host_decode() {
             if (do_wf) t_s2d_ms += tr1 - tr_topk;
         }
 
-        submit_payload(pstep);
+        if (ok) {
+            submit_prepared(pstep);
+        } else {
+            fill_step_req(step, ctx.launch_req, route.expert_ids.data(), /*use_live_kv=*/true);
+            submit(ctx.launch_req);
+        }
         if (do_prof || do_wf) {
             const double dt = now_ms() - tr1;
             t_steps_ms += dt;

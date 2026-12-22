@@ -347,10 +347,18 @@ void AssistantRequest::execute_chunks() {
                 } else {
                     std::memcpy(dst_e, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * H_in, chunk_bytes);
                 }
-                ctx.neuron_ion.flush(plan->neuron_layout.e_in, chunk_bytes);
                 std::memcpy(m_neu + plan->neuron_layout.h_in,
                             ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * H_in, chunk_bytes);
-                ctx.neuron_ion.flush(plan->neuron_layout.h_in, chunk_bytes);
+                const size_t e_off = static_cast<size_t>(plan->neuron_layout.e_in);
+                const size_t h_off = static_cast<size_t>(plan->neuron_layout.h_in);
+                const size_t lo = std::min(e_off, h_off);
+                const size_t hi = std::max(e_off, h_off) + chunk_bytes;
+                if (hi - lo <= 2u * chunk_bytes + 4096u) {
+                    ctx.neuron_ion.flush(lo, hi - lo);
+                } else {
+                    ctx.neuron_ion.flush(e_off, chunk_bytes);
+                    ctx.neuron_ion.flush(h_off, chunk_bytes);
+                }
             } else {
                 if (input.use_fused_e_get_rows) {
                     ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * H_in);
@@ -400,7 +408,8 @@ void AssistantRequest::execute_chunks() {
         }
 
         // Single 4-core NPU launch!
-        MultiFullnetRequest req;
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
         req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
         for (const auto& dom : domains) {
             req.inputs.push_back({dom.kv_buf->base_addr, make_tagged_addr(dom.tag_k_read, 0), 0});

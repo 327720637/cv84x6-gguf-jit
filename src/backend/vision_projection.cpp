@@ -143,13 +143,12 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
         ctx.stats.plan_cache_hits++;
     }
 
-    auto upload_f32_as_bf16 = [&](const ggml_tensor* src_t, size_t elems, uint64_t ion_off) -> bool {
+    uint8_t* mapped_act = ctx.opt_mmap_ion ? static_cast<uint8_t*>(plan->act_ion.map()) : nullptr;
+    auto stage_f32_as_bf16 = [&](const ggml_tensor* src_t, size_t elems, uint64_t ion_off) -> bool {
         ctx.host_f32_in.resize(elems);
         if (!read_tensor_to_host(src_t, ctx.host_f32_in.data(), elems * sizeof(float))) return false;
-        uint8_t* mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(plan->act_ion.map()) : nullptr;
-        if (mapped) {
-            f32_to_bf16_vec(ctx.host_f32_in.data(), reinterpret_cast<uint16_t*>(mapped + ion_off), elems);
-            plan->act_ion.flush(ion_off, elems * sizeof(uint16_t));
+        if (mapped_act) {
+            f32_to_bf16_vec(ctx.host_f32_in.data(), reinterpret_cast<uint16_t*>(mapped_act + ion_off), elems);
         } else {
             ctx.host_bf16_in.resize(elems);
             f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), elems);
@@ -157,15 +156,24 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
         }
         return true;
     };
-    if (!upload_f32_as_bf16(m.input_tensor, static_cast<size_t>(m.M) * m.in_dim, plan->off_in0)) {
+    const size_t in0_elems = static_cast<size_t>(m.M) * m.in_dim;
+    if (!stage_f32_as_bf16(m.input_tensor, in0_elems, plan->off_in0)) {
         return GGML_STATUS_FAILED;
     }
-    if (m.residual_tensor &&
-        !upload_f32_as_bf16(m.residual_tensor, static_cast<size_t>(m.M) * m.out_dim, plan->off_in1)) {
-        return GGML_STATUS_FAILED;
+    size_t flush_end = static_cast<size_t>(plan->off_in0) + in0_elems * sizeof(uint16_t);
+    if (m.residual_tensor) {
+        const size_t in1_elems = static_cast<size_t>(m.M) * m.out_dim;
+        if (!stage_f32_as_bf16(m.residual_tensor, in1_elems, plan->off_in1)) {
+            return GGML_STATUS_FAILED;
+        }
+        flush_end = std::max(flush_end, static_cast<size_t>(plan->off_in1) + in1_elems * sizeof(uint16_t));
+    }
+    if (mapped_act && flush_end > static_cast<size_t>(plan->off_in0)) {
+        plan->act_ion.flush(static_cast<size_t>(plan->off_in0), flush_end - static_cast<size_t>(plan->off_in0));
     }
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({plan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     if (half_pack) req.inputs.push_back({half_pack->device_addr(), make_tagged_addr(17u, 0), 0});
@@ -380,13 +388,12 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         ctx.stats.plan_cache_hits++;
     }
 
-    auto upload_f32_as_bf16 = [&](const ggml_tensor* src_t, size_t elems, uint64_t ion_off) -> bool {
+    uint8_t* mapped_act = ctx.opt_mmap_ion ? static_cast<uint8_t*>(plan->act_ion.map()) : nullptr;
+    auto stage_f32_as_bf16 = [&](const ggml_tensor* src_t, size_t elems, uint64_t ion_off) -> bool {
         ctx.host_f32_in.resize(elems);
         if (!read_tensor_to_host(src_t, ctx.host_f32_in.data(), elems * sizeof(float))) return false;
-        uint8_t* mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(plan->act_ion.map()) : nullptr;
-        if (mapped) {
-            f32_to_bf16_vec(ctx.host_f32_in.data(), reinterpret_cast<uint16_t*>(mapped + ion_off), elems);
-            plan->act_ion.flush(ion_off, elems * sizeof(uint16_t));
+        if (mapped_act) {
+            f32_to_bf16_vec(ctx.host_f32_in.data(), reinterpret_cast<uint16_t*>(mapped_act + ion_off), elems);
         } else {
             ctx.host_bf16_in.resize(elems);
             f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), elems);
@@ -394,10 +401,19 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         }
         return true;
     };
-    if (!upload_f32_as_bf16(r.q_in, static_cast<size_t>(r.num_queries) * q_in_dim, plan->off_in0) ||
-        !upload_f32_as_bf16(r.k_in, static_cast<size_t>(r.num_kv) * k_in_dim, plan->off_in1) ||
-        !upload_f32_as_bf16(r.v_in, static_cast<size_t>(r.num_kv) * v_in_dim, plan->off_in2)) {
+    const size_t q_elems = static_cast<size_t>(r.num_queries) * q_in_dim;
+    const size_t k_elems = static_cast<size_t>(r.num_kv) * k_in_dim;
+    const size_t v_elems = static_cast<size_t>(r.num_kv) * v_in_dim;
+    if (!stage_f32_as_bf16(r.q_in, q_elems, plan->off_in0) ||
+        !stage_f32_as_bf16(r.k_in, k_elems, plan->off_in1) ||
+        !stage_f32_as_bf16(r.v_in, v_elems, plan->off_in2)) {
         return GGML_STATUS_FAILED;
+    }
+    if (mapped_act) {
+        const size_t flush_end = static_cast<size_t>(plan->off_in2) + v_elems * sizeof(uint16_t);
+        if (flush_end > static_cast<size_t>(plan->off_in0)) {
+            plan->act_ion.flush(static_cast<size_t>(plan->off_in0), flush_end - static_cast<size_t>(plan->off_in0));
+        }
     }
     {
         const uint32_t valid_tail = r.num_kv % plan->b_kv;
@@ -413,7 +429,8 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         }
     }
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({plan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({plan->dyn_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});

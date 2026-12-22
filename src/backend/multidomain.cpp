@@ -466,7 +466,8 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
     upload_ple_tok_rows(plan->neuron_layout, all_toks);
     fill_all_domains_rope_mask(*plan, ctx.host_pos_buf.data(), all_toks, g.M, dom_bkts, false);
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     for (size_t d = 0; d < domains.size(); ++d) {
         const auto& dom = domains[d];

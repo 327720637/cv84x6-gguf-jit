@@ -128,10 +128,7 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
                 k0 < kv_bucket;
             if (can_incr_mask) {
                 mask_p[k0] = 0.0f;
-                ctx.rope_mask_ion.flush(plan->rope_layout.cos_off, static_cast<size_t>(batch.half_R) * sizeof(float));
-                ctx.rope_mask_ion.flush(plan->rope_layout.sin_off, static_cast<size_t>(batch.half_R) * sizeof(float));
-                ctx.rope_mask_ion.flush(plan->rope_layout.mask_off + static_cast<size_t>(k0) * sizeof(float),
-                                        sizeof(float));
+                flush_incr_rope_mask(ctx.rope_mask_ion, plan->rope_layout, batch.half_R, k0);
             } else {
                 for (uint32_t k = 0; k < kv_bucket; ++k) {
                     mask_p[k] = (k <= k0) ? 0.0f : -1e9f;
@@ -174,7 +171,8 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
     }
     if (prof && is_dec_fast) ctx.prof.dec_rope_us += us_since(tp_up);
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     if (per_stream_read) {
         for (uint32_t s = 0; s < g.M; ++s) {

@@ -25,7 +25,16 @@ void cv84x6_backend_free(ggml_backend_t backend) {
 }
 
 void cv84x6_backend_synchronize(ggml_backend_t backend) {
+#ifdef CV84X6_ENABLE_BMLIB
+    if (backend && backend->context) {
+        auto* bctx = static_cast<BackendContext*>(backend->context);
+        if (bctx->dev_ctx && bctx->dev_ctx->rt) {
+            bctx->dev_ctx->rt->sync_if_inflight();
+        }
+    }
+#else
     (void)backend;
+#endif
 }
 
 struct Cv84x6Event {
