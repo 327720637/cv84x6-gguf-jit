@@ -66,10 +66,7 @@ description: 零侵入对接多 GGML 上游前端（llama.cpp / whisper.cpp / st
 
 ### 后端模块与对象生存期
 
-- 新增执行器放在 `src/backend/` 的私有头文件和独立编译单元中。通过 `target_sources(ggml-cv84x6 PRIVATE ...)` 显式列出源文件，设备执行路径放在 `CV84X6_ENABLE_BMLIB` 条件内。`cv84x6_core` 和 `cv84x6_ggml_plan` 保持无设备依赖。
-- `DeviceContext` 持有运行时，`BufferContext` 持有 ION、重排权重和映射，`BackendContext` 持有各类计划、临时空间、计数及延迟 logits 代次。`buffer.cpp` 的注册表只借用指针。释放后端时清理其延迟读回，释放缓冲区时让各个 SD 实例的相关权重缓存失效。
-- `dispatch.cpp` 负责匹配优先级，`graph_cache.cpp` 校验图探针。执行器接收 `BackendContext&` 与只读匹配结果，返回 `ggml_status`。只在当前请求中保存批次视图。计划命中后仍需重绑本次 KV、掩码和输出地址。
-- LLM 依次尝试 HC、MoE、短卷积或嵌入归一化、多域、Dense。MoE 的设备 gather、单流主机路由、批量专家并集和分块预填充分别维护计划键。复用 `llm_batch.cpp`、`moe/submit.cpp`、`next_token.cpp` 与 `output_head.cpp`，保留每条路径的输出行数和同步规则。
+- 新增模块先按[代码编写规范](../coding-standards/SKILL.md)确认编译目标和对象生存期。执行器接口、派发优先级、MoE 路由、图探针与跨实例失效见[后端执行与扩展指南](../coding-standards/references/ggml-backend.md)。
 - `test_ggml_op_parity` 从 `capabilities.cpp` 提取支持清单。新增算子时同时检查 `fallback.cpp` 的节点入口和数值用例。会独立触发 SD 融合的卷积与 GQA 在设备上分别验证 FP32 回退和 BF16 融合。改动注册或布局后同时测试默认 ABI v3 和 SD ABI v4（`GGML_MAX_NAME=160`）。
 
 ### 区分图匹配、设备执行与节点回退

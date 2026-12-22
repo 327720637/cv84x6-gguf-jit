@@ -1,6 +1,6 @@
 # `skills/` — `cv84x6-gguf-jit` 工程经验与实战技能库
 
-本目录用于持续沉淀 `cv84x6-gguf-jit` 在 **算子与新架构原语适配、CV84X6 NPU 性能优化、多 GGML 前端零侵入对接** 过程中的一手实测经验、硬件铁律与避坑指南。
+编写或审查 C++ 代码时，先按[代码编写规范](coding-standards/SKILL.md)确定模块边界、资源归属和验证范围。改动插件时可直接查阅[后端执行与扩展指南](coding-standards/references/ggml-backend.md)。算子、性能与前端的实测经验见下表。
 
 所有在本仓库工作的 Code Agent 与工程师均须遵守 [AGENTS.md](../AGENTS.md) 第 7 节契约：**动手前先读对应 Skill，交付时自动把新验证的有效方法与负向对照结论沉淀回本目录。**
 
@@ -10,6 +10,7 @@
 
 | Skill 目录 | 覆盖主题 | 何时必须阅读 / 更新 |
 |---|---|---|
+| [`coding-standards/SKILL.md`](coding-standards/SKILL.md) | C++17 编写规范、编译目标依赖、模块拆分、所有权与错误传播、回归测试和提交要求 | 新增或拆分模块、调整接口、缓存或生命周期、审查 C++ 改动时 |
 | [`operator-adaptation/SKILL.md`](operator-adaptation/SKILL.md) | 算子与新架构原语适配、纯拓扑 DAG 识别、CV84X6 ISA/LMEM/256B 对齐/MsgSync 铁律、`supports_op` 契约与验证闭环 | 新增任何算子、量化格式、新架构拓扑（如双向 Encoder / ShortConv / Cross-Attention / DiT / Conv1d-2d）或修复硬件/精度 Bug 时 |
 | [`performance-optimization/SKILL.md`](performance-optimization/SKILL.md) | `136.53 GB/s` Roofline 建模、微秒级瀑布剖析、已验证的高效 4 核优化范式、**已证伪的负向对照避坑录** | 执行任何单流/多流合批/MoE/ViT/前端性能调优、消除发射开销或带宽瓶颈时 |
 | [`ggml-frontend-integration/SKILL.md`](ggml-frontend-integration/SKILL.md) | GGML Backend API v3 动态插件机制、零侵入对接 `llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp`、ABI 白名单与上游自动测试 | 对接新 GGML 前端、升级上游版本、排查图切分/回退或扩充跨前端共用原语时 |
