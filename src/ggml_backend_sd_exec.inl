@@ -2357,6 +2357,7 @@ inline bool try_execute_diffusion_2d_graph(Cv84x6BackendContext& ctx, ggml_cgrap
         if (seg_id >= 0) {
             const auto& seg = segs[static_cast<size_t>(seg_id)];
             if (i != seg.last_node_idx) continue;
+            if (seg.output && !(seg.output->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
             bool ok = false;
 #ifdef CV84X6_ENABLE_BMLIB
             try {
@@ -2379,7 +2380,7 @@ inline bool try_execute_diffusion_2d_graph(Cv84x6BackendContext& ctx, ggml_cgrap
             if (!ok) {
                 for (int oi : seg.owned_nodes) {
                     st.stats.cpu_fallback_ops++;
-                    auto fst = execute_single_op_fallback(ggml_graph_node(cgraph, oi));
+                    auto fst = execute_fallback_node(ctx.stats, ggml_graph_node(cgraph, oi));
                     if (fst != GGML_STATUS_SUCCESS) {
                         out_status = fst;
                         return true;
@@ -2388,7 +2389,7 @@ inline bool try_execute_diffusion_2d_graph(Cv84x6BackendContext& ctx, ggml_cgrap
             }
         } else {
             st.stats.cpu_fallback_ops++;
-            auto fst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
+            auto fst = execute_fallback_node(ctx.stats, ggml_graph_node(cgraph, i));
             if (fst != GGML_STATUS_SUCCESS) {
                 out_status = fst;
                 return true;
