@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 MODE="pr"
 TAG=""
-PLUGIN_SO=""
+PLUGIN_SOS=()
 DEB_DIR=""
 ALLOWLIST="${REPO_ROOT}/packaging/ci_bmlib_stub/allowed_bmlib_symbols.txt"
 
@@ -29,6 +29,7 @@ Options:
   --mode pr|release   Compliance check mode (default: pr)
   --tag TAG           Release Git tag (required in release mode, e.g. v1.0.0)
   --plugin PATH       Path to cross-compiled libggml-cv84x6.so for ABI audit
+                      (may be specified multiple times, e.g. ABI v3 and ABI v4)
   --deb-dir DIR       Directory containing built .deb archives to verify zero stub leakage
   --allowlist PATH    Path to allowed_bmlib_symbols.txt (default: ${ALLOWLIST})
   -h, --help          Show this help message
@@ -39,7 +40,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --mode)      MODE="$2"; shift 2 ;;
         --tag)       TAG="$2"; shift 2 ;;
-        --plugin)    PLUGIN_SO="$2"; shift 2 ;;
+        --plugin)    PLUGIN_SOS+=("$2"); shift 2 ;;
         --deb-dir)   DEB_DIR="$2"; shift 2 ;;
         --allowlist) ALLOWLIST="$2"; shift 2 ;;
         -h|--help)   usage; exit 0 ;;
@@ -307,59 +308,67 @@ fi
 # ==============================================================================
 # Check 5: Optional libggml-cv84x6.so NEEDED & 22-symbol libbmlib ABI allowlist
 # ==============================================================================
-if [ -n "${PLUGIN_SO}" ]; then
-    if [ ! -f "${PLUGIN_SO}" ]; then
-        fail "Specified --plugin file does not exist: ${PLUGIN_SO}"
-    elif [ ! -f "${ALLOWLIST}" ]; then
+if [ "${#PLUGIN_SOS[@]}" -gt 0 ]; then
+    if [ ! -f "${ALLOWLIST}" ]; then
         fail "Missing libbmlib symbol allowlist: ${ALLOWLIST}"
+    elif ! command -v readelf >/dev/null 2>&1; then
+        fail "readelf not found in PATH"
     else
-        command -v readelf >/dev/null 2>&1 || { fail "readelf not found in PATH"; exit 1; }
-
-        NEEDED_LIST="$(readelf -d "${PLUGIN_SO}" | sed -nE 's/.*\(NEEDED\).*Shared library: \[([^]]+)\].*/\1/p')"
-        ALLOWED_NEEDED_RE='^(libggml-base\.so\.1|libbmlib\.so\.0|libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-aarch64\.so\.1)$'
-        HAS_BMLIB=0
-        NEEDED_OK=1
-
-        while IFS= read -r lib; do
-            [ -n "${lib}" ] || continue
-            case "${lib}" in
-                libbmlib.so.0) HAS_BMLIB=1 ;;
-                libbmrt.so*|libgomp.so*)
-                    fail "Forbidden NEEDED library '${lib}' in ${PLUGIN_SO}"
-                    NEEDED_OK=0
-                    ;;
-            esac
-            if ! [[ "${lib}" =~ ${ALLOWED_NEEDED_RE} ]]; then
-                fail "Non-whitelisted NEEDED library '${lib}' in ${PLUGIN_SO}"
-                NEEDED_OK=0
-            fi
-        done <<< "${NEEDED_LIST}"
-
-        if [ "${HAS_BMLIB}" -ne 1 ]; then
-            fail "Plugin ${PLUGIN_SO} does not declare NEEDED libbmlib.so.0"
-            NEEDED_OK=0
-        fi
-        if [ "${NEEDED_OK}" -eq 1 ]; then
-            pass "Plugin NEEDED libraries strictly match whitelist (0 libbmrt, 0 libgomp)"
-        fi
-
         TMP_DIR="$(mktemp -d)"
         trap 'rm -rf "${TMP_DIR}"' EXIT
-
         grep -Ev '^[[:space:]]*(#|$)' "${ALLOWLIST}" | LC_ALL=C sort -u > "${TMP_DIR}/expected.txt"
-        readelf -Ws --dyn-syms "${PLUGIN_SO}" \
-            | awk '$7 == "UND" && ($8 ~ /^bm_/ || $8 ~ /^tpu_kernel_/) { print $8 }' \
-            | LC_ALL=C sort -u > "${TMP_DIR}/actual_raw.txt"
+        ALLOWED_NEEDED_RE='^(libggml-base\.so\.1|libbmlib\.so\.0|libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-aarch64\.so\.1)$'
 
-        if grep -q '@' "${TMP_DIR}/actual_raw.txt"; then
-            fail "Versioned libbmlib symbols detected in ${PLUGIN_SO} (must be unversioned):"
-            grep '@' "${TMP_DIR}/actual_raw.txt" >&2
-        elif diff -u "${TMP_DIR}/expected.txt" "${TMP_DIR}/actual_raw.txt"; then
-            CNT="$(wc -l < "${TMP_DIR}/actual_raw.txt" | tr -d '[:space:]')"
-            pass "Plugin libbmlib UND symbols (${CNT}/${CNT}) match ${ALLOWLIST} exactly"
-        else
-            fail "Plugin libbmlib UND symbols diverge from ${ALLOWLIST}"
-        fi
+        PLUGIN_IDX=0
+        for PLUGIN_SO in "${PLUGIN_SOS[@]}"; do
+            PLUGIN_IDX=$((PLUGIN_IDX + 1))
+            if [ ! -f "${PLUGIN_SO}" ]; then
+                fail "Specified --plugin file does not exist: ${PLUGIN_SO}"
+                continue
+            fi
+
+            NEEDED_LIST="$(readelf -d "${PLUGIN_SO}" | sed -nE 's/.*\(NEEDED\).*Shared library: \[([^]]+)\].*/\1/p')"
+            HAS_BMLIB=0
+            NEEDED_OK=1
+
+            while IFS= read -r lib; do
+                [ -n "${lib}" ] || continue
+                case "${lib}" in
+                    libbmlib.so.0) HAS_BMLIB=1 ;;
+                    libbmrt.so*|libgomp.so*)
+                        fail "Forbidden NEEDED library '${lib}' in ${PLUGIN_SO}"
+                        NEEDED_OK=0
+                        ;;
+                esac
+                if ! [[ "${lib}" =~ ${ALLOWED_NEEDED_RE} ]]; then
+                    fail "Non-whitelisted NEEDED library '${lib}' in ${PLUGIN_SO}"
+                    NEEDED_OK=0
+                fi
+            done <<< "${NEEDED_LIST}"
+
+            if [ "${HAS_BMLIB}" -ne 1 ]; then
+                fail "Plugin ${PLUGIN_SO} does not declare NEEDED libbmlib.so.0"
+                NEEDED_OK=0
+            fi
+            if [ "${NEEDED_OK}" -eq 1 ]; then
+                pass "Plugin #${PLUGIN_IDX} (${PLUGIN_SO}) NEEDED libraries strictly match whitelist (0 libbmrt, 0 libgomp)"
+            fi
+
+            ACTUAL_RAW="${TMP_DIR}/actual_raw_${PLUGIN_IDX}.txt"
+            readelf -Ws --dyn-syms "${PLUGIN_SO}" \
+                | awk '$7 == "UND" && ($8 ~ /^bm_/ || $8 ~ /^tpu_kernel_/) { print $8 }' \
+                | LC_ALL=C sort -u > "${ACTUAL_RAW}"
+
+            if grep -q '@' "${ACTUAL_RAW}"; then
+                fail "Versioned libbmlib symbols detected in ${PLUGIN_SO} (must be unversioned):"
+                grep '@' "${ACTUAL_RAW}" >&2
+            elif diff -u "${TMP_DIR}/expected.txt" "${ACTUAL_RAW}"; then
+                CNT="$(wc -l < "${ACTUAL_RAW}" | tr -d '[:space:]')"
+                pass "Plugin #${PLUGIN_IDX} (${PLUGIN_SO}) libbmlib UND symbols (${CNT}/${CNT}) match ${ALLOWLIST} exactly"
+            else
+                fail "Plugin #${PLUGIN_IDX} (${PLUGIN_SO}) libbmlib UND symbols diverge from ${ALLOWLIST}"
+            fi
+        done
     fi
 fi
 

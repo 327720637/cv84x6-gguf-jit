@@ -67,6 +67,60 @@ class SmokeTests(unittest.TestCase):
             stub.chmod(0o700)
             self.assertIn("inconsistent fuzz", self.rejected(script, "--fuzz-bin", stub, "--work-dir", work))
 
+    def test_single_deb_discovery_and_checksum_validation(self):
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            work = Path(root).resolve()
+            script = work / SMOKE.name
+            mbox = work / "mbox"
+            ion = work / "ion"
+            mbox.write_text("mbox: started=1 degraded=0 fails=0\n")
+            ion.write_text("npu heap size:100 bytes, used:0 bytes\n")
+            source = SMOKE.read_text().replace("/dev/bm-tpu* /dev/bm-sophon*", "/dev/null")
+            source = source.replace("run_sudo cat /proc/bmtpu/mbox_info", f'cat "{mbox}"')
+            source = source.replace("run_sudo cat /sys/kernel/debug/ion/cvi_npu_heap_dump/summary",
+                                    f'cat "{ion}"')
+            script.write_text(source)
+
+            deb_dir = work / "debs"
+            deb_dir.mkdir()
+            # Legacy dual-deb names must not satisfy unified single-deb discovery.
+            (deb_dir / "cv84x6-llama-cpp_1.0.0_arm64.deb").write_bytes(b"legacy1")
+            (deb_dir / "libggml-cv84x6_1.0.0_arm64.deb").write_bytes(b"legacy2")
+            self.assertIn(
+                "expected one cv84x6-gguf-jit_*_arm64.deb candidate",
+                self.rejected(script, "--allow-skip-g7a", "--deb-dir", deb_dir, "--work-dir", work),
+            )
+
+            # Single candidate without SHA256SUMS must fail.
+            cand = deb_dir / "cv84x6-gguf-jit_1.0.0_arm64.deb"
+            cand.write_bytes(b"unified-deb-placeholder")
+            self.assertIn(
+                "missing SHA256SUMS",
+                self.rejected(script, "--allow-skip-g7a", "--deb-dir", deb_dir, "--work-dir", work),
+            )
+
+            # SHA256SUMS present but omitting the unified candidate must fail.
+            other = deb_dir / "other.bin"
+            other.write_bytes(b"other")
+            other_sha = subprocess.check_output(["sha256sum", other.name], cwd=deb_dir, text=True)
+            (deb_dir / "SHA256SUMS").write_text(other_sha)
+            self.assertIn(
+                "candidate missing from SHA256SUMS",
+                self.rejected(script, "--allow-skip-g7a", "--deb-dir", deb_dir, "--work-dir", work),
+            )
+
+            # Confirm three-suite probe and unified install/purge paths are wired.
+            text = SMOKE.read_text()
+            for expected in (
+                "/opt/sophon/cv84x6-gguf-jit",
+                "libexec/llama/lib/libggml-cv84x6.so",
+                "libexec/sd/lib/libggml-cv84x6.so",
+                "whisper-cli --help",
+                "sd-cli --help",
+                "apt-get purge -y cv84x6-gguf-jit",
+            ):
+                self.assertIn(expected, text)
+
     def test_stats(self):
         record = ("[cv84x6-ggml-stats] graphs=1 llm_fused=1 mtp_fused=0 vit_fused=0 "
                   "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=2 multi_fullnet=1")

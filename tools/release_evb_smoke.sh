@@ -12,18 +12,20 @@ set -euo pipefail
 #     with 1024 MiB ION NaN poisoning (`cv84x6_silicon_fuzz`), checking Cos >= 0.999,
 #     0 NaN/Inf, 0 cross-slot leakage, ION == 0 B leak, and mbox fails == 0.
 #
-#   G7-B (Lightweight complex real models + dual .deb lifecycle, ~90-180s):
-#     1. Verify SHA256SUMS and install dual .deb candidates via apt-get.
-#     2. Verify zero-env fresh login shell (`bash -lc`): PATH, GGML_BACKEND_PATH,
+#   G7-B (Lightweight complex real models + unified single .deb lifecycle, ~90-180s):
+#     1. Verify SHA256SUMS and install unified cv84x6-gguf-jit arm64 .deb via apt-get.
+#     2. Verify zero-env fresh login shell (`bash -lc`): PATH for all 3 suites
+#        (`llama-cli`, `whisper-cli`, `sd-cli`), GGML_BACKEND_PATH,
 #        LLAMA_CACHE=/data/llama-data, `llama-cli --list-devices` -> CV84X6,
-#        and ELF zero libbmrt.so / zero libgomp.so.
+#        `whisper-cli --help`, `sd-cli --help`, and ELF zero libbmrt.so / zero libgomp.so
+#        on both ABI v3 and ABI v4 plugins.
 #     3. Run lightweight hybrid GDN+FA model (e.g. Qwen3.5-0.8B-Q4_K_M or Qwen3.5-4B)
 #        and/or sparse MoE model (e.g. OLMoE-1B-7B-Q4_K_M):
 #          - Clean vs CV84X6_POISON_ION_MIB=1024 bit-exact greedy consistency + fallback=0
 #          - Quick PPL sanity check (finite, below threshold)
 #          - pp512 / tg128 (`llama-bench`) and CB B=8 (`llama-batched-bench`) throughput gates
 #     4. Verify coexistence service endpoint (e.g. http://127.0.0.1:8000) remains healthy.
-#     5. Purge both .deb packages and verify `/data/llama-data` user files are preserved,
+#     5. Purge cv84x6-gguf-jit and verify `/data/llama-data` user files are preserved,
 #        clean work dir, and read back ION=0 B & mbox fails=0.
 
 usage() {
@@ -44,7 +46,7 @@ Options:
   --iters K                     Fuzz iteration budget (default: 20)
   --poison-mib M                ION poison size in MiB (default: 1024)
 
-  --deb-dir DIR                 Directory containing cv84x6-llama-cpp_*.deb, libggml-cv84x6_*.deb, SHA256SUMS
+  --deb-dir DIR                 Directory containing cv84x6-gguf-jit_*_arm64.deb and SHA256SUMS
   --model-hybrid PATH           Optional lightweight hybrid GDN+FA GGUF model path on EVB
   --model-moe PATH              Optional lightweight sparse MoE GGUF model path on EVB
   --ppl-file PATH               Optional short text corpus for PPL check (auto-generated if omitted)
@@ -270,44 +272,56 @@ else
 fi
 
 # ----------------------------------------------------------------------------
-# G7-B: Dual .deb Lifecycle + Lightweight Complex Real Models
+# G7-B: Unified Single .deb Lifecycle + Lightweight Complex Real Models
 # ----------------------------------------------------------------------------
 INSTALLED_DEBS=0
 if [[ "${SKIP_DEB_LIFECYCLE}" != "1" && -n "${DEB_DIR}" ]]; then
     echo ""
-    echo "--- [G7-B.1] Dual .deb SHA256 Verify & apt-get install ---"
+    echo "--- [G7-B.1] Single .deb SHA256 Verify & apt-get install ---"
     DEB_DIR="$(realpath "$DEB_DIR")"
-    cpp=("$DEB_DIR"/cv84x6-llama-cpp_*_arm64.deb)
-    jit=("$DEB_DIR"/libggml-cv84x6_*_arm64.deb)
-    [[ ${#cpp[@]} == 1 && ${#jit[@]} == 1 && -f "${cpp[0]}" && -f "${jit[0]}" ]] ||
-        fail "expected one candidate per package"
-    CPP_DEB="${cpp[0]}"
-    JIT_DEB="${jit[0]}"
+    shopt -s nullglob
+    pkgs=("$DEB_DIR"/cv84x6-gguf-jit_*_arm64.deb)
+    shopt -u nullglob
+    [[ ${#pkgs[@]} == 1 && -f "${pkgs[0]}" ]] ||
+        fail "expected one cv84x6-gguf-jit_*_arm64.deb candidate"
+    PKG_DEB="${pkgs[0]}"
+    [[ -f "$DEB_DIR/SHA256SUMS" ]] || fail "missing SHA256SUMS in $DEB_DIR"
     (cd "$DEB_DIR" && sha256sum --strict -c SHA256SUMS)
-    for deb in "$CPP_DEB" "$JIT_DEB"; do
-        grep -Fxq "$(cd "$DEB_DIR" && sha256sum "${deb##*/}")" "$DEB_DIR/SHA256SUMS" ||
-            fail "candidate missing from SHA256SUMS"
-    done
-    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "${CPP_DEB}" "${JIT_DEB}" < /dev/null
+    grep -Fxq "$(cd "$DEB_DIR" && sha256sum "${PKG_DEB##*/}")" "$DEB_DIR/SHA256SUMS" ||
+        fail "candidate missing from SHA256SUMS"
+    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --reinstall "${PKG_DEB}" < /dev/null
     INSTALLED_DEBS=1
 
-    echo "--- [G7-B.2] Zero-Env Login Shell & ELF Hygiene Check ---"
+    echo "--- [G7-B.2] Zero-Env Login Shell, Three-Suite Probe & Dual-ABI ELF Hygiene ---"
     # shellcheck disable=SC2016 # Expand in the clean login shell.
     run_zero_env_shell '
         set -euo pipefail
-        echo "which llama-cli       = $(which llama-cli)"
+        PREFIX="/opt/sophon/cv84x6-gguf-jit"
+        echo "which llama-cli       = $(command -v llama-cli)"
+        echo "which whisper-cli     = $(command -v whisper-cli)"
+        echo "which sd-cli          = $(command -v sd-cli)"
         echo "GGML_BACKEND_PATH     = ${GGML_BACKEND_PATH:-<unset>}"
         echo "LLAMA_CACHE           = ${LLAMA_CACHE:-<unset>}"
-        [[ "$(which llama-cli)" == "/opt/sophon/cv84x6-llama-cpp/bin/llama-cli" ]]
-        [[ "${GGML_BACKEND_PATH:-}" == "/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so" ]]
+        [[ "$(command -v llama-cli)" == "${PREFIX}/bin/llama-cli" ]]
+        [[ "$(command -v whisper-cli)" == "${PREFIX}/bin/whisper-cli" ]]
+        [[ "$(command -v sd-cli)" == "${PREFIX}/bin/sd-cli" ]]
+        [[ "${GGML_BACKEND_PATH:-}" == "${PREFIX}/libexec/llama/lib/libggml-cv84x6.so" ]]
         [[ "${LLAMA_CACHE:-}" == "/data/llama-data" ]]
-        readelf -d /opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so | grep NEEDED
-        if readelf -d /opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so | grep -E "libbmrt\.so|libgomp\.so"; then
-            exit 1
-        fi
+        for plugin in \
+            "${PREFIX}/libexec/llama/lib/libggml-cv84x6.so" \
+            "${PREFIX}/libexec/sd/lib/libggml-cv84x6.so"; do
+            [[ -f "${plugin}" ]]
+            echo "--- readelf -d ${plugin} ---"
+            readelf -d "${plugin}" | grep NEEDED
+            if readelf -d "${plugin}" | grep -E "libbmrt\.so|libgomp\.so"; then
+                exit 1
+            fi
+        done
         timeout -k 5 30 stdbuf -oL -eL llama-cli --list-devices 2>&1 | grep "CV84X6"
+        timeout -k 5 30 stdbuf -oL -eL whisper-cli --help >/dev/null
+        timeout -k 5 30 stdbuf -oL -eL sd-cli --help >/dev/null
     '
-    echo "[PASS] G7-B.2 zero-env login shell, CV84X6 discovery, and ELF checks passed"
+    echo "[PASS] G7-B.2 zero-env login shell, three-suite probe, CV84X6 discovery, and dual-ABI ELF checks passed"
 fi
 
 # Prepare short PPL corpus (~600 tokens, >= 2*ctx for llama-perplexity -c 256 --chunks 1)
@@ -441,13 +455,13 @@ if [[ "${INSTALLED_DEBS}" -eq 1 ]]; then
     echo "--- [G7-B.Purge] Data-Preserving apt-get purge & Cleanup ---"
     SENTINEL="$(mktemp /data/llama-data/.release_smoke_keep.XXXXXXXX)"
     printf 'keep-user-data\n' > "${SENTINEL}"
-    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y libggml-cv84x6 cv84x6-llama-cpp < /dev/null
-    if [[ -d /opt/sophon/cv84x6-llama-cpp ]]; then
-        echo "FAIL [purge]: /opt/sophon/cv84x6-llama-cpp still exists after purge" >&2
+    run_sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y cv84x6-gguf-jit < /dev/null
+    if [[ -d /opt/sophon/cv84x6-gguf-jit ]]; then
+        echo "FAIL [purge]: /opt/sophon/cv84x6-gguf-jit still exists after purge" >&2
         exit 1
     fi
-    if [[ -f /etc/profile.d/cv84x6-llama-cpp.sh || -f /etc/profile.d/cv84x6-gguf-jit.sh ]]; then
-        echo "FAIL [purge]: /etc/profile.d scripts still exist after purge" >&2
+    if [[ -f /etc/profile.d/cv84x6-gguf-jit.sh || -f /etc/environment.d/90-cv84x6-gguf-jit.conf ]]; then
+        echo "FAIL [purge]: /etc/{profile.d,environment.d} scripts still exist after purge" >&2
         exit 1
     fi
     if [[ ! -f "${SENTINEL}" || "$(<"$SENTINEL")" != keep-user-data ]]; then
@@ -465,7 +479,7 @@ MBOX_AFTER="$(check_mbox_fails)"
 ION_ALLOC="$(read_ion_alloc_bytes)"
 # Check process names (Linux comm is limited to 15 bytes). Never print
 # arbitrary command lines or match a parent SSH command containing our flags.
-LEFTOVER_PROCS="$(ps -eo pid=,comm= | awk '$2 ~ /^(llama-(cli|bench|batched-b|perplexit)|cv84x6_silicon_)/ {print $1, $2}')"
+LEFTOVER_PROCS="$(ps -eo pid=,comm= | awk '$2 ~ /^(llama-(cli|bench|batched-b|perplexit)|whisper-(cli|bench|ser)|sd-(cli|server)|cv84x6_silicon_)/ {print $1, $2}')"
 EXECUTED_GATES="${#GATES[@]}"
 
 END_TS="$(date +%s)"
