@@ -71,7 +71,7 @@
 - [x] **EVB 真机端到端验收与性能/精度闭环**：
   - [x] 验证 `ggml-tiny`（FP16/Q8_0）、`ggml-base`（FP16/Q8_0）、`ggml-large-v3-turbo`（Q5_0/Q8_0）实机推理，中英短/长音频与 CPU 参考逐词一致；`tiny`/`base` 编码器隐态与解码 logits 余弦相似度均 `> 0.999`（`0.9991–0.999999`），`large-v3-turbo` 32 层编码器 `0.971–0.973` / 解码首步 logits `0.99997`（`5/5` Top-1 一致、`0 NaN/Inf`）
   - [x] 完成 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致、`fallback=0`、`1/2/4-core` 绑核与 RTF 加速比记录（`whisper-bench` 较 8 核 ARM CPU 加速 **24x–56x**，`large-v3-turbo-q5_0` 编码加速 **202x**，稳态 30s 音频 `RTF ≈ 0.024`）
-  - [x] 评估 `.deb` 发行方案：因同一份 `libggml-cv84x6.so` 与 `whisper.cpp` 零重编 ABI 兼容，现有插件 `.deb` 可直接服务 `whisper.cpp`；独立 `whisper-cli`/`whisper-server` 打包可按需作为后续扩展发行项（本阶段不改 `packaging/*`）
+  - [x] 单一整合 `.deb` 发行：已与 `llama.cpp`、`stable-diffusion.cpp` 及双 ABI 插件统一整合至 `cv84x6-gguf-jit_<VERSION>_arm64.deb`（`v1.1.0+` 起随正式 Release 交付，含 `whisper-cli`/`whisper-server`/`whisper-bench` 自动路由包装器）
 
 ---
 
@@ -83,13 +83,13 @@
 - [x] 对齐上游 `stable-diffusion.cpp` 的 `ggml` 动态后端加载与 ABI 边界（零修改上游源码，支持 API v4 与 `GGML_MAX_NAME=160`）
 - [x] 补齐 DiT 通用原语：AdaLN-Zero（Timestep 调制 scale/shift/gate）、Gated Residual（含 `tanh` 门控）、Joint / MMDiT 双向多头与 GQA 注意力（含非 4 整除头数）、2D/3D 多轴 RoPE（交错/NeoX 半分）、RMSNorm/LayerNorm 融合（已通过 G2/G3 静默 NaN 仿真、ASan/UBSan/LSan 与实硅回归）
 - [x] 多步去噪（20–50 steps）静态硬件命令与权重常驻复用（`SdRuntimeState` 1024 槽 `StaticProgram` + 2048 槽 / 4 GiB 权重常驻缓存 + `buffer_free` 自动回收 + DQ2 权重常驻）
-- [x] 真机验证代表性 DiT 模型（`Z-Image-Turbo Q4_K_M` 6B DiT + `Qwen3-4B` TE + `Flux AE` VAE）：`256×256` 4-step 端到端 `5.36×`（DiT 稳态单步 `5.06×`、VAE `36.14×`、TE `2.18×`）、对比同板 8 核 ARM CPU `PSNR=27.31 dB / SSIM=0.9326 / Cos=0.9951`、`CV84X6_POISON_ION_MIB=1024` 逐位一致；`512×512` 4-step 全程 NPU 端到端 `275.85 s`
+- [x] 真机验证与 P0+P1 深度加速（`Z-Image-Turbo Q4_K_M` 6B DiT + `Qwen3-4B` TE + `Flux AE` VAE）：完成跨段片外 ION 常驻 BF16（98.0% 命中）、全 NPU 算子闭环（CPU 回退 `10310 -> 112`）、块级融合与异步流水后，4 核稳态 `256×256` 达 **`0.260 s/it`**（E2E `11.98 s`，`4c/1c=2.60×`）、`512×512` 达 **`0.840 s/it`**（4-step 采样 `6.32 s`，E2E **`12.75 s`**，`4c/1c=3.30×`），默认 `--attn-type auto` 自动开启 FlashAttention（0 告警，`max_diff=0`），`CV84X6_POISON_ION_MIB=1024` 全程逐字节一致
 
 ### P2-B VAE 与传统 UNet 通用 2D 原语（端到端零瓶颈出图）
 - [x] 4 核 NPU 通用 2D Convolution 原语（支持 `1x1` 免 IM2COL / `3x3` 有界分片、`stride=1/2`、非对称 padding、稠密 BF16 与量化 DQ2、`IM2COL` + 4 核 GEMM 融合）
 - [x] 通用 GroupNorm + SiLU/GELU 融合、2D Nearest/Bilinear Upsample、单发射 ResNet Block 残差融合与 UNet Cross-Attention
 - [x] 打通完整文生图管线（Text Encoder + DiT/UNet + VAE Decoder 全程 NPU 加速），覆盖 `Stable Diffusion 1.5 F16` 与 `Z-Image-Turbo Q4_K_M` + `Flux AE` VAE
-- [x] 完成端到端 PSNR / SSIM 与 CPU 参考对照（SD 1.5 `512×512` 4-step 端到端 `12.95×` / `60.95 s`、VAE `46.89×` / `5.14 s`、`PSNR=32.96 dB / SSIM=0.9200 / Cos=0.9988`）、`1024 MiB` 投毒逐位一致（双模型 `sha256` 100% 相同）及 `4-core / 2-core [0,1] / 1-core [0]` 全程实硅共存验收（SD 1.5 `60.95 s / 62.07 s / 65.31 s`，`PSNR=37.22 / 36.99 dB` vs 4c；Z-Image-Turbo `256×256` 2-core `93.46 s`，`PSNR=35.54 dB` vs 4c；`0` mailbox 超时）
+- [x] 完成端到端 PSNR / SSIM 与 P0+P1 空间 M-Sharding / 常驻加速验证（SD 1.5 `512×512` 4-step `cfg=7.5` UNet 稳态 **`0.568 s/it`**、`4c/1c=2.73×`、VAE `2.72 s`、E2E **`17.54 s`**，对比同板 8 核 ARM CPU **`PSNR=33.32 dB / SSIM=0.9228 / Cos=0.99894`**）、`1024 MiB` 投毒逐字节一致（`max_diff=0`）及 `4-core / 2-core [0,1] / 1-core [0]` 实硅共存验收（`0` mailbox 超时）
 
 ### P2-C 后续重点扩展验证目标
 - [ ] **`MiniMax-H3-Image`（文生图 / 图像编辑）**：基于 `stable-diffusion.cpp` 原生 `MiniMax-H3-Image` 管线，采用 20B 剪枝 DiT GGUF 量化权重 + 轻量 `Qwen3-VL-4B / 8B` 文本编码器与 Connector + ViT-VAE 分段加载策略，在 64GB EVB（30 GiB ION）完成端到端真机出图质量、耗时与峰值 ION 验收（按需补齐其 DiT 连接器/位置编码融合细节）
