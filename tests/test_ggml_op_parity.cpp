@@ -318,8 +318,8 @@ void copies(Suite& s) {
 
 void elementwise(Suite& s) {
     for (auto op : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_GELU,
-                    GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_STEP, GGML_UNARY_OP_TANH, GGML_UNARY_OP_ABS,
-                    GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU}) {
+                    GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_GELU_QUICK, GGML_UNARY_OP_STEP, GGML_UNARY_OP_TANH,
+                    GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU}) {
         s.check(ggml_unary_op_name(op), [=](Fixture& f) {
             return ggml_unary(f.ctx, f.f32({-30, -2, -0.25f, 0, 0.5f, 3, 24}), op);
         });
@@ -364,6 +364,13 @@ void elementwise(Suite& s) {
     s.check("L2_NORM", [](Fixture& f) { return ggml_l2_norm(f.ctx, f.values(GGML_TYPE_F32, 5, 2), 0.1f); });
     s.check("RMS_NORM", [](Fixture& f) { return ggml_rms_norm(f.ctx, f.slice(GGML_TYPE_F32), 1e-5f); });
     s.check("NORM", [](Fixture& f) { return ggml_norm(f.ctx, f.slice(GGML_TYPE_F32), 1e-5f); });
+    s.check("GROUP_NORM", [](Fixture& f) {
+        return ggml_group_norm(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 8, 2), 4, 1e-5f);
+    });
+    s.check("TIMESTEP_EMBEDDING", [](Fixture& f) {
+        return ggml_timestep_embedding(f.ctx, f.f32({0.0f, 12.5f, 999.0f}), 32, 10000);
+    });
+    s.check("ARANGE", [](Fixture& f) { return ggml_arange(f.ctx, -1.5f, 4.5f, 0.75f); });
     s.check("LOG signed", [](Fixture& f) { return ggml_log(f.ctx, f.f32({0, 1, 2, 3, -1})); });
     s.check("CUMSUM", [](Fixture& f) { return ggml_cumsum(f.ctx, f.values(GGML_TYPE_F32, 15)); });
     s.check("SUM", [](Fixture& f) { return ggml_sum(f.ctx, f.values(GGML_TYPE_F32, 15)); });
@@ -415,12 +422,23 @@ void convolution(Suite& s) {
                                1, 0, 1, 0, 1, 0, false, type);
         });
     }
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        s.check(std::string("CONV_2D ") + ggml_type_name(type), [=](Fixture& f) {
+            auto k = f.values(type, 3, 3, 4, 6, 3);
+            auto x = f.values(GGML_TYPE_F32, 7, 5, 4, 2, 1);
+            return ggml_conv_2d_direct(f.ctx, k, x, 1, 2, 1, 1, 1, 1);
+        });
+    }
     for (const uint32_t flag : {0u, uint32_t(GGML_SCALE_FLAG_ALIGN_CORNERS)}) {
         s.check(flag ? "UPSCALE align corners" : "UPSCALE bilinear", [=](Fixture& f) {
             return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 2, 2), 7, 5, 2, 2,
                                     uint32_t(GGML_SCALE_MODE_BILINEAR) | flag);
         });
     }
+    s.check("UPSCALE nearest", [](Fixture& f) {
+        return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 2, 2), 8, 6, 2, 2,
+                                uint32_t(GGML_SCALE_MODE_NEAREST));
+    });
     for (int width = 2; width <= 8; ++width) {
         s.check("SSM_CONV width " + std::to_string(width), [=](Fixture& f) {
             return ggml_ssm_conv(f.ctx, f.values(GGML_TYPE_F32, 12, 5, 2), f.values(GGML_TYPE_F32, width, 5));

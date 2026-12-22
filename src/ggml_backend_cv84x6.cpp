@@ -22,6 +22,7 @@
 #include "cv84x6/jit_mtp.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/jit_qwen4_primitives.hpp"
+#include "cv84x6/jit_diffusion_2d.hpp"
 #include "cv84x6/types.hpp"
 #include "cv84x6/vision.hpp"
 
@@ -989,7 +990,12 @@ void write_tensor_from_host(const ggml_tensor* t, const void* src, size_t nbytes
 // ggml_backend_buffer_i implementation
 // ============================================================================
 
+namespace sd_exec {
+void on_buffer_freed(ggml_backend_buffer_t buf);
+}
+
 void cv84x6_buffer_free(ggml_backend_buffer_t buffer) {
+    sd_exec::on_buffer_freed(buffer);
     g_buf_reg().remove(buffer);
     auto* ctx = static_cast<Cv84x6BufferContext*>(buffer->context);
     delete ctx;
@@ -3445,8 +3451,13 @@ struct TopSelection {
         score = dst->src[start + 1];
         blocks = dst->src[start + 2];
         extra = dst->src[start + 3];
-        cells = mask ? mask->ne[0] : op_param_i32(dst, GGML_INTERNAL_OP_PARAMS);
-        group = mask ? 1 : op_param_i32(dst, GGML_INTERNAL_OP_PARAMS + 1);
+#ifndef GGML_INTERNAL_OP_PARAMS
+        static constexpr int kInternalOpParams = 8;
+#else
+        static constexpr int kInternalOpParams = GGML_INTERNAL_OP_PARAMS;
+#endif
+        cells = mask ? mask->ne[0] : op_param_i32(dst, kInternalOpParams);
+        group = mask ? 1 : op_param_i32(dst, kInternalOpParams + 1);
         width = blocks ? blocks->ne[0] : 1;
         picks = blocks ? blocks->ne[1] : score ? score->ne[0] : cells;
         extras = extra ? extra->ne[0] : 0;
@@ -3624,8 +3635,16 @@ bool supports_gdn(const ggml_tensor* dst) {
            dst->src[9] && dst->src[9]->type == GGML_TYPE_I32 && ggml_nelements(dst->src[9]) == b;
 }
 
+namespace sd_exec {
+bool try_execute_sd_single_op_fallback(const ggml_tensor* node, enum ggml_status& out_status);
+}
+
 ggml_status execute_single_op_fallback(const ggml_tensor* node) {
     if (!node) return GGML_STATUS_FAILED;
+    {
+        enum ggml_status sd_st = GGML_STATUS_SUCCESS;
+        if (sd_exec::try_execute_sd_single_op_fallback(node, sd_st)) return sd_st;
+    }
     switch (node->op) {
         case GGML_OP_NONE:
         case GGML_OP_VIEW:
@@ -5155,7 +5174,7 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             return GGML_STATUS_SUCCESS;
         }
 
-#ifndef CV84X6_ENABLE_BMLIB
+#if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION < 4
         case GGML_OP_SLEEP: {
             const int32_t sleep_us = op_param_i32(node, 0);
             if (sleep_us > 0) {
@@ -5185,7 +5204,11 @@ ggml_status execute_fallback_node(Cv84x6Stats& stats, const ggml_tensor* node) {
     const auto status = execute_single_op_fallback(node);
     if (status == GGML_STATUS_SUCCESS && node && !ggml_is_empty(node) &&
         node->op != GGML_OP_NONE && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE &&
-        node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE && node->op != GGML_OP_SLEEP) {
+        node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE
+#if GGML_BACKEND_API_VERSION < 4
+        && node->op != GGML_OP_SLEEP
+#endif
+    ) {
         ++stats.cpu_fallback_ops;
     }
     return status;
@@ -14991,6 +15014,8 @@ struct HostSamplerRows {
 };
 #endif
 
+#include "ggml_backend_sd_exec.inl"
+
 const char* cv84x6_backend_get_name(ggml_backend_t backend) {
     (void)backend;
     return "CV84X6";
@@ -14998,6 +15023,7 @@ const char* cv84x6_backend_get_name(ggml_backend_t backend) {
 
 void cv84x6_backend_free(ggml_backend_t backend) {
     auto* ctx = static_cast<Cv84x6BackendContext*>(backend->context);
+    sd_exec::release_state(ctx, ctx->print_stats);
     delete ctx;
     delete backend;
 }
@@ -15369,6 +15395,14 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
             }
         }
     }
+
+    // 2d. Try Pure-Topological Diffusion / 2D Vision Segment Planner (DiT, UNet, VAE)
+    {
+        enum ggml_status sd_st = GGML_STATUS_SUCCESS;
+        if (sd_exec::try_execute_diffusion_2d_graph(*ctx, cgraph, sd_st)) {
+            return sd_st;
+        }
+    }
 #else
     // Host mock mode: still exercise the MTP, LLM & ViT pattern matchers & O(1) cgraph cache in unit tests!
     bool host_matched = false;
@@ -15428,6 +15462,12 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
             if (st != GGML_STATUS_SUCCESS) return st;
         }
         return GGML_STATUS_SUCCESS;
+    }
+    {
+        enum ggml_status sd_st = GGML_STATUS_SUCCESS;
+        if (sd_exec::try_execute_diffusion_2d_graph(*ctx, cgraph, sd_st)) {
+            return sd_st;
+        }
     }
 #endif
 
@@ -15555,6 +15595,11 @@ const ggml_backend_i g_cv84x6_backend_i = {
     /* .event_record        = */ cv84x6_backend_event_record,
     /* .event_wait          = */ cv84x6_backend_event_wait,
     /* .graph_optimize      = */ nullptr,
+#if GGML_BACKEND_API_VERSION >= 4
+    /* .event_query         = */ nullptr,
+    /* .ordered_execution   = */ false,
+    /* .device_event_wait   = */ false,
+#endif
 };
 
 // ============================================================================
@@ -15604,7 +15649,9 @@ void cv84x6_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
     props->caps.buffer_from_host_ptr = false;
     props->caps.events = true;
     props->caps.mmap_support = true;
+#if GGML_BACKEND_API_VERSION < 4
     props->caps.fast_async_host_input = false;
+#endif
 }
 
 ggml_backend_buffer_type_t cv84x6_dev_get_buffer_type(ggml_backend_dev_t dev);
@@ -15712,7 +15759,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_RESHAPE:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
-#ifndef CV84X6_ENABLE_BMLIB
+#if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION < 4
         case GGML_OP_SLEEP:
 #endif
             return true;
@@ -15775,7 +15822,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (op->src[0]->type == GGML_TYPE_F32 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
                 ((op->src[0]->ne[0] % 16) == 0 || op->src[0]->ne[1] <= 16)) {
-                return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta / tiny classifier heads
+                return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta / tiny classifier heads / SD F32 linear weights
             }
             // Accept F32 mean-pooling contraction: mul_mat(cont(transpose(embd)), inp_mean)
             if (op->src[0]->type == GGML_TYPE_F32 &&
@@ -15815,8 +15862,28 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32;
 
-        case GGML_OP_UPSCALE:
+        case GGML_OP_GROUP_NORM:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
+
+        case GGML_OP_CONV_2D:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
+                    op->src[0]->type == GGML_TYPE_F32) &&
+                   op->src[1]->type == GGML_TYPE_F32;
+
+        case GGML_OP_TIMESTEP_EMBEDDING:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
+
+        case GGML_OP_ARANGE:
+            return op->type == GGML_TYPE_F32;
+
+        case GGML_OP_UPSCALE: {
+            const int32_t sm = op_param_i32(op, 0) & 0xFF;
+            if (sm == static_cast<int32_t>(GGML_SCALE_MODE_NEAREST)) {
+                return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
+            }
             return supports_bilinear(op);
+        }
 
         case GGML_OP_ARGMAX:
             return op->type == GGML_TYPE_I32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
@@ -15893,8 +15960,8 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             auto uop = ggml_get_unary_op(op);
             return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID ||
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
-                   uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_STEP ||
-                   uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU ||
+                   uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_GELU_QUICK ||
+                   uop == GGML_UNARY_OP_STEP || uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU ||
                    uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN;
         }
 
@@ -15910,7 +15977,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_CONCAT:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                   (op_param_i32(op, 0) == 0 || op_param_i32(op, 0) == 1);
+                   op_param_i32(op, 0) >= 0 && op_param_i32(op, 0) <= 3;
 
         default:
             if (env_flag("CV84X6_GGML_DEBUG")) {
@@ -15933,10 +16000,19 @@ bool cv84x6_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         const ggml_tensor* b = t->view_src ? t->view_src : t;
         return b->buffer != nullptr && !ggml_backend_buffer_is_host(b->buffer);
     };
-    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID || op->op == GGML_OP_CONV_2D_DW) {
-        return on_dev(op->src[0]);
+    if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID ||
+        op->op == GGML_OP_CONV_2D_DW || op->op == GGML_OP_CONV_2D || op->op == GGML_OP_IM2COL) {
+        if (on_dev(op->src[0])) return true;
+        if (op->op == GGML_OP_MUL_MAT && op->src[0] &&
+            (op->src[0]->op == GGML_OP_IM2COL ||
+             (op->src[0]->op == GGML_OP_RESHAPE && op->src[0]->src[0] &&
+              op->src[0]->src[0]->op == GGML_OP_IM2COL))) {
+            return on_dev(op->src[1]);
+        }
+        return false;
     }
-    if (op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_GATED_DELTA_NET) {
+    if (op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_GATED_DELTA_NET ||
+        op->op == GGML_OP_GROUP_NORM || op->op == GGML_OP_UPSCALE) {
         return on_dev(op->src[0]) || on_dev(op->src[1]);
     }
     if (op->op == GGML_OP_GET_ROWS && !env_flag("CV84X6_NO_FUSED_GET_ROWS") &&
