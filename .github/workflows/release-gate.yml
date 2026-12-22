@@ -15,10 +15,7 @@ permissions:
   contents: read
 
 env:
-  LLAMA_CPP_REPO: https://github.com/ggml-org/llama.cpp.git
-  LLAMA_CPP_TAG: v1.2.0
-  LLAMA_CPP_COMMIT: 7b923e60af99239b876f33c192b736623ab573cf
-  INSTALL_PREFIX: /opt/sophon/cv84x6-llama-cpp
+  INSTALL_PREFIX: /opt/sophon/cv84x6-gguf-jit
 
 jobs:
   host-gates:
@@ -27,6 +24,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Load pinned upstream manifest
+        id: upstream
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source packaging/upstream.env
+          for var in \
+            LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT \
+            WHISPER_CPP_REPO WHISPER_CPP_TAG WHISPER_CPP_COMMIT \
+            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT; do
+            echo "${var}=${!var}" >> "${GITHUB_ENV}"
+            echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
+          done
 
       - name: Install host build toolchain
         run: |
@@ -52,7 +63,7 @@ jobs:
           path: |
             ${{ runner.temp }}/llama.cpp
             ${{ runner.temp }}/llama-build-host
-          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}-v3
+          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ steps.upstream.outputs.LLAMA_CPP_COMMIT }}-v3
 
       - name: Fetch and build unmodified upstream llama.cpp (host)
         if: steps.cache-llama-host.outputs.cache-hit != 'true'
@@ -147,7 +158,7 @@ jobs:
             bash tools/run_upstream_plugin_ci.sh
 
   package-and-qemu-gate:
-    name: G5/G6 AArch64 Dual-.deb Build, QEMU Container Gate & Draft Release
+    name: G5/G6 AArch64 Unified Single-.deb Build, QEMU Container Gate & Draft Release
     needs: [host-gates]
     runs-on: ubuntu-22.04
     permissions:
@@ -155,6 +166,20 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Load pinned upstream manifest
+        id: upstream
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source packaging/upstream.env
+          for var in \
+            LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT \
+            WHISPER_CPP_REPO WHISPER_CPP_TAG WHISPER_CPP_COMMIT \
+            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT; do
+            echo "${var}=${!var}" >> "${GITHUB_ENV}"
+            echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
+          done
 
       - name: Reject overwrite of existing published release
         if: github.ref_type == 'tag'
@@ -204,7 +229,7 @@ jobs:
           path: |
             ${{ runner.temp }}/llama.cpp
             ${{ runner.temp }}/llama-build-aarch64
-          key: ${{ runner.os }}-ubuntu2204-llama-arm64-openssl-${{ env.LLAMA_CPP_COMMIT }}
+          key: ${{ runner.os }}-ubuntu2204-llama-arm64-unified-${{ steps.upstream.outputs.LLAMA_CPP_COMMIT }}-v1
 
       - name: Fetch and cross-compile unmodified upstream llama.cpp (arm64 + OpenSSL)
         if: steps.cache-llama-arm64.outputs.cache-hit != 'true'
@@ -224,7 +249,7 @@ jobs:
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
             -DCMAKE_BUILD_TYPE=Release \
             -DGGML_BACKEND_DL=ON \
-            -DGGML_BACKEND_DIR="${INSTALL_PREFIX}/lib" \
+            -DGGML_BACKEND_DIR="${INSTALL_PREFIX}/libexec/llama/lib" \
             -DGGML_NATIVE=OFF \
             -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
             -DGGML_OPENMP=OFF \
@@ -245,15 +270,103 @@ jobs:
             llama-completion llama-embedding llama-mtmd-cli \
             llama-perplexity llama-quantize llama-gguf-split llama-tokenize
 
+      - name: Cache upstream whisper.cpp arm64 release build
+        id: cache-whisper-arm64
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/whisper.cpp
+            ${{ runner.temp }}/whisper-build-aarch64
+          key: ${{ runner.os }}-ubuntu2204-whisper-arm64-unified-${{ steps.upstream.outputs.WHISPER_CPP_COMMIT }}-v1
+
+      - name: Fetch and cross-compile unmodified upstream whisper.cpp (arm64)
+        if: steps.cache-whisper-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          WHISPER_DIR="${RUNNER_TEMP}/whisper.cpp"
+          WHISPER_BUILD="${RUNNER_TEMP}/whisper-build-aarch64"
+          rm -rf "${WHISPER_DIR}" "${WHISPER_BUILD}"
+          git init "${WHISPER_DIR}"
+          git -C "${WHISPER_DIR}" remote add origin "${WHISPER_CPP_REPO}"
+          git -C "${WHISPER_DIR}" fetch --depth 1 origin "${WHISPER_CPP_COMMIT}"
+          git -C "${WHISPER_DIR}" checkout --detach FETCH_HEAD
+          cmake -S "${WHISPER_DIR}" -B "${WHISPER_BUILD}" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_BACKEND_DIR="${INSTALL_PREFIX}/libexec/whisper/lib" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
+            -DGGML_OPENMP=OFF \
+            -DWHISPER_BUILD_TESTS=OFF \
+            -DWHISPER_BUILD_EXAMPLES=ON \
+            -DWHISPER_BUILD_SERVER=ON \
+            -DWHISPER_CURL=OFF \
+            -DWHISPER_SDL2=OFF
+          cmake --build "${WHISPER_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu whisper \
+            whisper-cli whisper-server whisper-bench
+
+      - name: Cache upstream stable-diffusion.cpp arm64 release build
+        id: cache-sd-arm64
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/stable-diffusion.cpp
+            ${{ runner.temp }}/sd-build-aarch64
+          key: ${{ runner.os }}-ubuntu2204-sd-arm64-unified-${{ steps.upstream.outputs.SD_CPP_COMMIT }}-v1
+
+      - name: Fetch and cross-compile unmodified upstream stable-diffusion.cpp (arm64)
+        if: steps.cache-sd-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          SD_DIR="${RUNNER_TEMP}/stable-diffusion.cpp"
+          SD_BUILD="${RUNNER_TEMP}/sd-build-aarch64"
+          rm -rf "${SD_DIR}" "${SD_BUILD}"
+          git init "${SD_DIR}"
+          git -C "${SD_DIR}" remote add origin "${SD_CPP_REPO}"
+          git -C "${SD_DIR}" fetch --depth 1 origin "${SD_CPP_COMMIT}"
+          git -C "${SD_DIR}" checkout --detach FETCH_HEAD
+          git -C "${SD_DIR}" submodule update --init --depth 1 ggml
+          cmake -S "${SD_DIR}" -B "${SD_BUILD}" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DBUILD_SHARED_LIBS=ON \
+            -DSD_BUILD_SHARED_GGML_LIB=ON \
+            -DSD_BUILD_SHARED_LIBS=OFF \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_BACKEND_DIR="${INSTALL_PREFIX}/libexec/sd/lib" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
+            -DGGML_OPENMP=OFF \
+            -DSD_BUILD_EXAMPLES=ON \
+            -DSD_SERVER_BUILD_FRONTEND=OFF \
+            -DSD_WEBP=OFF \
+            -DSD_WEBM=OFF \
+            -DSD_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR=/usr \
+            -DOPENSSL_INCLUDE_DIR=/usr/include \
+            -DOPENSSL_SSL_LIBRARY=/usr/lib/aarch64-linux-gnu/libssl.so \
+            -DOPENSSL_CRYPTO_LIBRARY=/usr/lib/aarch64-linux-gnu/libcrypto.so
+          cmake --build "${SD_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu sd-cli sd-server
+
       - name: Build 22-symbol link-only libbmlib.so.0 ABI stub
         run: |
           bash packaging/ci_bmlib_stub/build_stub.sh \
             --out-dir "${RUNNER_TEMP}/ci-bmlib-stub"
 
-      - name: Cross-compile libggml-cv84x6.so (arm64, -Wall -Wextra -Werror)
+      - name: Cross-compile ABI v3 libggml-cv84x6.so (arm64, -Wall -Wextra -Werror)
         run: |
           set -euo pipefail
-          cmake -S . -B build-aarch64 -G Ninja \
+          cmake -S . -B build-aarch64-v3 -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
             -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
@@ -266,38 +379,63 @@ jobs:
             -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
             -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-aarch64" \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
-          cmake --build build-aarch64 -j"$(nproc)" --target ggml-cv84x6
+          cmake --build build-aarch64-v3 -j"$(nproc)" --target ggml-cv84x6
 
-      - name: Build dual arm64 .deb packages & SHA256SUMS (static ELF/RUNPATH gates)
+      - name: Cross-compile ABI v4 libggml-cv84x6.so (arm64, -Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-aarch64-v4 -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCV84X6_ENABLE_BMLIB=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_TESTS=OFF \
+            -DCV84X6_SOPHON_DIR="${RUNNER_TEMP}/ci-bmlib-stub" \
+            -DCV84X6_GGML_DIR="${RUNNER_TEMP}/stable-diffusion.cpp/ggml" \
+            -DCV84X6_GGML_LIB_DIR="${RUNNER_TEMP}/sd-build-aarch64/bin" \
+            -DCV84X6_GGML_MAX_NAME=160 \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-aarch64-v4 -j"$(nproc)" --target ggml-cv84x6
+
+      - name: Build unified arm64 .deb package & SHA256SUMS (static ELF/RUNPATH gates)
         run: |
           set -euo pipefail
           LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
           LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-aarch64" \
-          CV84X6_BUILD_DIR="${PWD}/build-aarch64" \
+          WHISPER_CPP_DIR="${RUNNER_TEMP}/whisper.cpp" \
+          WHISPER_BUILD_DIR="${RUNNER_TEMP}/whisper-build-aarch64" \
+          SD_CPP_DIR="${RUNNER_TEMP}/stable-diffusion.cpp" \
+          SD_BUILD_DIR="${RUNNER_TEMP}/sd-build-aarch64" \
+          CV84X6_V3_BUILD_DIR="${PWD}/build-aarch64-v3" \
+          CV84X6_V4_BUILD_DIR="${PWD}/build-aarch64-v4" \
           OUT_DIR="${PWD}/out/deb" \
-          UPSTREAM_LLAMA_TAG="${LLAMA_CPP_TAG}" \
-          UPSTREAM_LLAMA_COMMIT="${LLAMA_CPP_COMMIT:0:8}" \
             bash packaging/build_debs.sh
 
-      - name: Run G6 compliance, 22-symbol ABI allowlist & stub-isolation gate
+      - name: Run G6 compliance, dual-ABI 22-symbol allowlist & stub-isolation gate
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             bash tools/ci_compliance_check.sh \
               --mode release \
               --tag "${GITHUB_REF_NAME}" \
-              --plugin build-aarch64/libggml-cv84x6.so \
+              --plugin build-aarch64-v3/libggml-cv84x6.so \
+              --plugin build-aarch64-v4/libggml-cv84x6.so \
               --deb-dir out/deb
           elif [ -n "${{ inputs.tag }}" ]; then
             bash tools/ci_compliance_check.sh \
               --mode release \
               --tag "${{ inputs.tag }}" \
-              --plugin build-aarch64/libggml-cv84x6.so \
+              --plugin build-aarch64-v3/libggml-cv84x6.so \
+              --plugin build-aarch64-v4/libggml-cv84x6.so \
               --deb-dir out/deb
           else
             bash tools/ci_compliance_check.sh \
               --mode pr \
-              --plugin build-aarch64/libggml-cv84x6.so \
+              --plugin build-aarch64-v3/libggml-cv84x6.so \
+              --plugin build-aarch64-v4/libggml-cv84x6.so \
               --deb-dir out/deb
           fi
 
@@ -306,16 +444,16 @@ jobs:
         with:
           platforms: arm64
 
-      - name: Run G5 Ubuntu 22.04 arm64 QEMU dual-.deb container acceptance
+      - name: Run G5 Ubuntu 22.04 arm64 QEMU unified-.deb container acceptance
         run: |
           bash packaging/test_debs_qemu.sh \
             --deb-dir out/deb \
             --stub-lib "${RUNNER_TEMP}/ci-bmlib-stub/lib/libbmlib.so.0"
 
-      - name: Upload dual-.deb and SHA256SUMS workflow artifacts
+      - name: Upload unified .deb and SHA256SUMS workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cv84x6-gguf-jit-debs-${{ github.ref_name }}
+          name: cv84x6-gguf-jit-deb-${{ github.ref_name }}
           path: |
             out/deb/*.deb
             out/deb/SHA256SUMS
@@ -337,9 +475,10 @@ jobs:
           Automated hardware-free Release Gate (G1–G6) passed for \`${TAG}\`.
 
           - Host GCC/Clang Release (\`-Werror\`) + ASan/UBSan/LSan: PASS
-          - AArch64 cross-compile + 22-symbol \`libbmlib.so.0\` ABI allowlist: PASS
-          - Dual \`arm64\` \`.deb\` static ELF/RUNPATH/OpenSSL/isolation gates: PASS
-          - Ubuntu 22.04 \`linux/arm64\` QEMU container install/conflict/zero-env/\`dlopen\`/purge-preserve gate: PASS
+          - Unmodified upstream frontends bundled: \`llama.cpp ${LLAMA_CPP_TAG}\`, \`whisper.cpp ${WHISPER_CPP_TAG}\`, \`stable-diffusion.cpp ${SD_CPP_TAG}\`
+          - AArch64 cross-compile + dual-ABI (v3 & v4) 22-symbol \`libbmlib.so.0\` allowlist: PASS
+          - Unified single \`arm64\` \`.deb\` (\`cv84x6-gguf-jit\`) static ELF/RUNPATH/OpenSSL/isolation gates: PASS
+          - Ubuntu 22.04 \`linux/arm64\` QEMU container install/conflict/upgrade/zero-env/dual-ABI \`dlopen\`/purge-preserve gate: PASS
 
           **Next step**: Complete the G7 on-device smoke check (\`tools/release_evb_smoke.sh\`) before publishing this draft release.
 
