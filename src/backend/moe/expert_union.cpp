@@ -139,8 +139,7 @@ ggml_status MoeRequest::union_decode() {
     const size_t id_base = align_up_sz(static_cast<size_t>(g.M) * layers.max_experts * sizeof(float), 64u);
     const size_t weight_base = id_base + static_cast<size_t>(g.M) * layers.max_top_k * kEuBytes;
     const size_t route_bytes = device_topk ? weight_base + (weight_base - id_base) : id_base;
-    const bool pair_cb = g.M <= 4u && ctx.opt_mmap_ion && !env_flag("CV84X6_MOE_NO_MMAP_CMD") &&
-                         !env_flag("CV84X6_MOE_NO_CB_PAIR");
+    const bool pair_cb = g.M <= 4u && !env_flag("CV84X6_MOE_NO_CB_PAIR");
 
     const UnionConfig config{kv_bucket, per_stream_read, gdn_fp32, static_shexp, pair_cb, device_topk,
                              id_base, weight_base};
@@ -180,8 +179,12 @@ ggml_status MoeRequest::union_decode() {
         auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
         auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
         auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
-        compute_ggml_rope_cos_sin(batch.first_fa->rope, ctx.host_pos_buf.data(), batch.freq_factors_ptr,
-                                  g.M, batch.first_fa->head_dim, cos_p, sin_p);
+        if (ctx.opt_incr_rope) {
+            compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, ctx.host_pos_buf.data(), g.M, cos_p, sin_p);
+        } else {
+            compute_ggml_rope_cos_sin(batch.first_fa->rope, ctx.host_pos_buf.data(), batch.freq_factors_ptr,
+                                      g.M, batch.first_fa->head_dim, cos_p, sin_p);
+        }
         if (compact.rows) {
             compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
                 ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));

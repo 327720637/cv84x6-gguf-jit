@@ -6,8 +6,10 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -172,6 +174,97 @@ struct PreparedLaunch {
 };
 
 // ============================================================================
+// Multi-Device Discovery & Selection (SoC + PCIe EP)
+// ============================================================================
+
+enum class DeviceMode : uint8_t {
+    Unknown = 0,
+    Soc = 1,
+    PcieEp = 2,
+};
+
+struct DeviceInfo {
+    int dev_id = 0;
+    DeviceMode mode = DeviceMode::Unknown;
+    uint32_t chip_id = 0;
+    uint32_t core_count = kCoreNum;
+    int domain_bdf = 0;
+    size_t heap0_total_bytes = 0;
+    size_t heap0_avail_bytes = 0;
+
+    bool is_pcie_ep() const noexcept { return mode == DeviceMode::PcieEp; }
+    bool supports_mmap() const noexcept { return mode != DeviceMode::PcieEp; }
+    const char* mode_label() const noexcept {
+        switch (mode) {
+            case DeviceMode::Soc: return "SoC";
+            case DeviceMode::PcieEp: return "PCIe EP";
+            default: return "Unknown";
+        }
+    }
+};
+
+// Parse CV84X6_DEVICE_ID string (non-negative integer). Throws std::invalid_argument on malformed input.
+inline int parse_device_id(const std::string& raw) {
+    size_t b = 0;
+    size_t e = raw.size();
+    auto is_ws = [](char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
+    while (b < e && is_ws(raw[b])) ++b;
+    while (e > b && is_ws(raw[e - 1])) --e;
+    if (b >= e) {
+        throw std::invalid_argument("CV84X6_DEVICE_ID cannot be empty");
+    }
+    int val = 0;
+    for (size_t i = b; i < e; ++i) {
+        const char ch = raw[i];
+        if (ch < '0' || ch > '9') {
+            throw std::invalid_argument("Invalid CV84X6_DEVICE_ID: '" + raw +
+                                        "' (expected non-negative integer)");
+        }
+        const int digit = ch - '0';
+        if (val > 1000000) {
+            throw std::invalid_argument("CV84X6_DEVICE_ID out of range: '" + raw + "'");
+        }
+        val = val * 10 + digit;
+    }
+    return val;
+}
+
+inline std::optional<int> parse_device_id_env() {
+    const char* raw = std::getenv("CV84X6_DEVICE_ID");
+    if (!raw || raw[0] == '\0') return std::nullopt;
+    return parse_device_id(raw);
+}
+
+// Select physical device indices from a host with `total_devices` devices.
+// Throws std::invalid_argument if `override_id` is out of [0, total_devices).
+inline std::vector<int> select_device_indices(int total_devices, std::optional<int> override_id) {
+    if (total_devices <= 0) {
+        if (override_id.has_value()) {
+            throw std::invalid_argument("CV84X6_DEVICE_ID=" + std::to_string(*override_id) +
+                                        " requested, but no CV84X6 devices detected");
+        }
+        return {};
+    }
+    if (override_id.has_value()) {
+        if (*override_id < 0 || *override_id >= total_devices) {
+            throw std::invalid_argument("CV84X6_DEVICE_ID=" + std::to_string(*override_id) +
+                                        " out of range [0.." + std::to_string(total_devices - 1) + "]");
+        }
+        return {*override_id};
+    }
+    std::vector<int> ids;
+    ids.reserve(static_cast<size_t>(total_devices));
+    for (int i = 0; i < total_devices; ++i) ids.push_back(i);
+    return ids;
+}
+
+// Enumerate all physical CV84X6 devices (lightweight probe: no firmware load, no ION allocation).
+std::vector<DeviceInfo> enumerate_devices();
+
+// Lightweight heap-0 memory query for a device without initializing firmware.
+bool query_device_ion_memory(int dev_id, size_t& free_bytes, size_t& total_bytes);
+
+// ============================================================================
 // Bare libbmlib Runtime (EVB aarch64 — ZERO libbmrt.so, ZERO tpu-mlir)
 // ============================================================================
 
@@ -252,6 +345,12 @@ public:
     const CoreTopology& topology() const { return topo_; }
     uint32_t num_cores() const { return topo_.num_cores; }
     uint32_t core_start() const { return topo_.core_start; }
+    int dev_id() const noexcept { return dev_id_; }
+    DeviceMode device_mode() const noexcept { return mode_; }
+    bool is_pcie_ep() const noexcept { return mode_ == DeviceMode::PcieEp; }
+    bool supports_mmap() const noexcept { return mode_ != DeviceMode::PcieEp; }
+    uint32_t chip_id() const noexcept { return chip_id_; }
+    int domain_bdf() const noexcept { return domain_bdf_; }
 
     IonBuffer alloc_ion(size_t bytes);
 
@@ -285,6 +384,10 @@ private:
     void launch_raw_async(int32_t fn_id, const void* args, size_t size);
 
     CoreTopology topo_;
+    int dev_id_ = 0;
+    DeviceMode mode_ = DeviceMode::Unknown;
+    uint32_t chip_id_ = 0;
+    int domain_bdf_ = 0;
     std::shared_ptr<RuntimeDevice> device_;
     int32_t func_id_ = 0;               // sg_api_multi_fullnet
     std::vector<uint8_t> launch_scratch_; // Reused serialization buffer (protected by device_->submit_mu)

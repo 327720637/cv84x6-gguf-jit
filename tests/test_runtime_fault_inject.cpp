@@ -35,7 +35,15 @@ struct Driver {
     size_t last_launch_size = 0;
     std::vector<uint8_t> last_launch_bytes;
     bool allow_launch = false;
+    bool allow_dma = false;
     bool fail_sync_on_launch_drain = false;
+    int dev_count = 1;
+    std::array<int, 4> dev_soc_mode = {1, 0, 1, 1};
+    std::array<int, 4> dev_bdf = {0, 0x100, 0, 0};
+    int last_dev_id = 0;
+    unsigned mmap_calls = 0;
+    unsigned s2d_calls = 0;
+    unsigned d2s_calls = 0;
     unsigned sync_before_unmap_count = 0;
     unsigned sync_before_free_count = 0;
     std::array<bool, 8> buffers{};
@@ -57,12 +65,31 @@ constexpr tpu_kernel_function_t kFnMultiFullnet = 1;
 } // namespace
 
 extern "C" {
-bm_status_t bm_dev_request(bm_handle_t* h, int) {
+bm_status_t bm_dev_getcount(int* count) {
+    if (!count) return BM_ERR_FAILURE;
+    *count = driver.dev_count;
+    return BM_SUCCESS;
+}
+
+bm_status_t bm_dev_request(bm_handle_t* h, int devid) {
     if (driver.fail == Fault::request) return BM_ERR_FAILURE;
     driver.check(!driver.live);
     driver.live = true;
+    driver.last_dev_id = devid;
     ++driver.requests;
     *h = &driver.context;
+    return BM_SUCCESS;
+}
+
+bm_status_t bm_get_misc_info(bm_handle_t h, struct bm_misc_info* info) {
+    driver.handle(h);
+    if (!info) return BM_ERR_FAILURE;
+    std::memset(info, 0, sizeof(*info));
+    const int idx = (driver.last_dev_id >= 0 && driver.last_dev_id < 4) ? driver.last_dev_id : 0;
+    info->pcie_soc_mode = driver.dev_soc_mode[static_cast<size_t>(idx)];
+    info->chipid = 0x1694u;
+    info->tpu_core_num = 4;
+    info->domain_bdf = driver.dev_bdf[static_cast<size_t>(idx)];
     return BM_SUCCESS;
 }
 
@@ -134,6 +161,7 @@ bm_status_t tpu_kernel_free_module(bm_handle_t h, tpu_kernel_module_t module) {
 
 bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t*, unsigned long long* ptr) {
     driver.handle(h);
+    ++driver.mmap_calls;
     driver.check(!driver.mapped);
     if (driver.fail == Fault::map) return BM_ERR_FAILURE;
     driver.mapped = true;
@@ -155,16 +183,40 @@ unsigned long long bm_mem_get_device_addr_u64(bm_device_mem_u64_t m) { return m.
 // the flush and invalidate failures below to exercise stack unwinding.
 bm_device_mem_t bm_mem_from_device(unsigned long long, unsigned int) { return {}; }
 bm_status_t bm_memset_device(bm_handle_t, int, bm_device_mem_t) { return BM_ERR_FAILURE; }
-bm_status_t bm_get_gmem_total_heap_num(bm_handle_t, unsigned*) { return BM_ERR_FAILURE; }
-bm_status_t bm_get_gmem_heap_stat_byte_by_id(bm_handle_t, bm_heap_stat_byte_t*, unsigned) { return BM_ERR_FAILURE; }
+bm_status_t bm_get_gmem_total_heap_num(bm_handle_t h, unsigned* n) {
+    driver.handle(h);
+    if (!driver.allow_dma || !n) return BM_ERR_FAILURE;
+    *n = 2;
+    return BM_SUCCESS;
+}
+bm_status_t bm_get_gmem_heap_stat_byte_by_id(bm_handle_t h, bm_heap_stat_byte_t* st, unsigned id) {
+    driver.handle(h);
+    if (!driver.allow_dma || !st || id > 1u) return BM_ERR_FAILURE;
+    std::memset(st, 0, sizeof(*st));
+    st->mem_total = (id == 0u) ? (24ULL << 30) : (4ULL << 30);
+    st->mem_avail = st->mem_total - (static_cast<uint64_t>(driver.last_dev_id) << 20);
+    return BM_SUCCESS;
+}
 bm_status_t bm_mem_flush_partial_device_mem_u64(bm_handle_t, bm_device_mem_u64_t*, unsigned long long,
                                                unsigned long long) { return BM_ERR_FAILURE; }
 bm_status_t bm_mem_invalidate_partial_device_mem_u64(bm_handle_t, bm_device_mem_u64_t*, unsigned long long,
                                                     unsigned long long) { return BM_ERR_FAILURE; }
-bm_status_t bm_memcpy_s2d_partial_offset_u64(bm_handle_t, bm_device_mem_u64_t, void*, unsigned long long,
-                                             unsigned long long) { return BM_ERR_FAILURE; }
-bm_status_t bm_memcpy_d2s_partial_offset_u64(bm_handle_t, void*, bm_device_mem_u64_t, unsigned long long,
-                                             unsigned long long) { return BM_ERR_FAILURE; }
+bm_status_t bm_memcpy_s2d_partial_offset_u64(bm_handle_t h, bm_device_mem_u64_t, void* src, unsigned long long size,
+                                             unsigned long long offset) {
+    driver.handle(h);
+    if (!driver.allow_dma || !src || offset + size > driver.page.size()) return BM_ERR_FAILURE;
+    ++driver.s2d_calls;
+    std::memcpy(driver.page.data() + offset, src, static_cast<size_t>(size));
+    return BM_SUCCESS;
+}
+bm_status_t bm_memcpy_d2s_partial_offset_u64(bm_handle_t h, void* dst, bm_device_mem_u64_t, unsigned long long size,
+                                             unsigned long long offset) {
+    driver.handle(h);
+    if (!driver.allow_dma || !dst || offset + size > driver.page.size()) return BM_ERR_FAILURE;
+    ++driver.d2s_calls;
+    std::memcpy(dst, driver.page.data() + offset, static_cast<size_t>(size));
+    return BM_SUCCESS;
+}
 bm_status_t tpu_kernel_launch_from_multi_cores(bm_handle_t h, tpu_kernel_function_t fn, void* args, size_t size,
                                               int group_num, int block_num) {
     driver.handle(h);
@@ -417,6 +469,115 @@ TEST_CASE(inflight_waterline_sync_and_ion_release_guard) {
         ASSERT_EQ(driver.sync_before_free_count, sync_before_rel + 1u);
     }
     driver.verify();
+}
+
+TEST_CASE(multi_device_enumerate_soc_and_pcie_ep) {
+    driver = {};
+    driver.dev_count = 2;
+    driver.allow_dma = true;
+    driver.dev_soc_mode = {1, 0, 1, 1};
+    driver.dev_bdf = {0, 0x100, 0, 0};
+
+    const auto devs = cv84x6::enumerate_devices();
+    ASSERT_EQ(devs.size(), 2u);
+    ASSERT_EQ(devs[0].dev_id, 0);
+    ASSERT_TRUE(devs[0].mode == cv84x6::DeviceMode::Soc);
+    ASSERT_TRUE(!devs[0].is_pcie_ep());
+    ASSERT_TRUE(devs[0].supports_mmap());
+    ASSERT_EQ(devs[0].chip_id, 0x1694u);
+    ASSERT_EQ(devs[0].heap0_total_bytes, 24ULL << 30);
+
+    ASSERT_EQ(devs[1].dev_id, 1);
+    ASSERT_TRUE(devs[1].mode == cv84x6::DeviceMode::PcieEp);
+    ASSERT_TRUE(devs[1].is_pcie_ep());
+    ASSERT_TRUE(!devs[1].supports_mmap());
+    ASSERT_EQ(devs[1].domain_bdf, 0x100);
+    ASSERT_EQ(devs[1].heap0_avail_bytes, (24ULL << 30) - (1ULL << 20));
+    ASSERT_EQ(driver.allocations, 0u);
+    driver.verify();
+}
+
+TEST_CASE(pcie_ep_disables_mmap_and_uses_dma) {
+    driver = {};
+    driver.dev_count = 2;
+    driver.allow_dma = true;
+    driver.dev_soc_mode = {1, 0, 1, 1};
+    {
+        cv84x6::BareRuntime rt(1, "fw.so", cv84x6::CoreTopology{0, 4});
+        ASSERT_EQ(rt.dev_id(), 1);
+        ASSERT_TRUE(rt.is_pcie_ep());
+        ASSERT_TRUE(!rt.supports_mmap());
+
+        auto buf = rt.alloc_ion(256);
+        ASSERT_TRUE(buf.map() == nullptr);
+        ASSERT_EQ(driver.mmap_calls, 0u); // PCIe EP must never call bm_mem_mmap_device_mem_u64
+
+        std::array<uint8_t, 64> src{};
+        std::array<uint8_t, 64> dst{};
+        for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<uint8_t>(i * 3u + 7u);
+        buf.upload(src.data(), src.size(), 16);
+        buf.download(dst.data(), dst.size(), 16);
+        ASSERT_EQ(driver.s2d_calls, 1u);
+        ASSERT_EQ(driver.d2s_calls, 1u);
+        ASSERT_TRUE(std::memcmp(src.data(), dst.data(), src.size()) == 0);
+    }
+    driver.verify();
+}
+
+TEST_CASE(query_device_ion_memory_lightweight) {
+    driver = {};
+    driver.dev_count = 2;
+    driver.allow_dma = true;
+    size_t free_b = 0, total_b = 0;
+    ASSERT_TRUE(cv84x6::query_device_ion_memory(1, free_b, total_b));
+    ASSERT_EQ(total_b, 24ULL << 30);
+    ASSERT_EQ(free_b, (24ULL << 30) - (1ULL << 20));
+    ASSERT_EQ(driver.allocations, 0u);
+    driver.verify();
+}
+
+TEST_CASE(device_id_parsing_and_selection) {
+    ASSERT_EQ(cv84x6::parse_device_id("0"), 0);
+    ASSERT_EQ(cv84x6::parse_device_id(" 1 "), 1);
+    ASSERT_EQ(cv84x6::parse_device_id("12"), 12);
+
+    for (const char* bad : {"", "   ", "-1", "abc", "1,2", "0a", "99999999"}) {
+        bool threw = false;
+        try {
+            (void)cv84x6::parse_device_id(bad);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
+
+    const auto all2 = cv84x6::select_device_indices(2, std::nullopt);
+    ASSERT_EQ(all2.size(), 2u);
+    ASSERT_EQ(all2[0], 0);
+    ASSERT_EQ(all2[1], 1);
+
+    const auto one1 = cv84x6::select_device_indices(2, 1);
+    ASSERT_EQ(one1.size(), 1u);
+    ASSERT_EQ(one1[0], 1);
+
+    const auto none0 = cv84x6::select_device_indices(0, std::nullopt);
+    ASSERT_TRUE(none0.empty());
+
+    bool oob_threw = false;
+    try {
+        (void)cv84x6::select_device_indices(2, 2);
+    } catch (const std::invalid_argument&) {
+        oob_threw = true;
+    }
+    ASSERT_TRUE(oob_threw);
+
+    bool empty_override_threw = false;
+    try {
+        (void)cv84x6::select_device_indices(0, 0);
+    } catch (const std::invalid_argument&) {
+        empty_override_threw = true;
+    }
+    ASSERT_TRUE(empty_override_threw);
 }
 
 int main() { return test_fw::run_all("runtime fault injection"); }

@@ -14,7 +14,10 @@ namespace cv84x6::backend {
 namespace {
 
 const char* cv84x6_backend_get_name(ggml_backend_t backend) {
-    (void)backend;
+    if (backend && backend->context) {
+        auto* bctx = static_cast<BackendContext*>(backend->context);
+        if (bctx->dev_ctx) return bctx->dev_ctx->name.c_str();
+    }
     return "CV84X6";
 }
 
@@ -137,7 +140,9 @@ const ggml_backend_i g_cv84x6_backend_i = {
 // ============================================================================
 
 const char* cv84x6_dev_get_name(ggml_backend_dev_t dev) {
-    (void)dev;
+    if (dev && dev->context) {
+        return static_cast<DeviceContext*>(dev->context)->name.c_str();
+    }
     return "CV84X6";
 }
 
@@ -148,19 +153,12 @@ const char* cv84x6_dev_get_description(ggml_backend_dev_t dev) {
 
 void cv84x6_dev_get_memory(ggml_backend_dev_t dev, size_t* free_bytes, size_t* total_bytes) {
     auto* dev_ctx = static_cast<DeviceContext*>(dev->context);
-#ifdef CV84X6_ENABLE_BMLIB
-    BareRuntime* rt = dev_ctx->ensure_runtime();
-    if (rt && rt->query_ion_memory(*free_bytes, *total_bytes)) {
+    if (dev_ctx->query_memory(*free_bytes, *total_bytes)) {
         return;
     }
     *total_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
     size_t used = dev_ctx->active_ion_bytes.load();
     *free_bytes = (*total_bytes > used) ? (*total_bytes - used) : 0ULL;
-#else
-    (void)dev_ctx;
-    *total_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
-    *free_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
-#endif
 }
 
 enum ggml_backend_dev_type cv84x6_dev_get_type(ggml_backend_dev_t dev) {
@@ -169,10 +167,11 @@ enum ggml_backend_dev_type cv84x6_dev_get_type(ggml_backend_dev_t dev) {
 }
 
 void cv84x6_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props) {
+    auto* dev_ctx = static_cast<DeviceContext*>(dev->context);
     props->name = cv84x6_dev_get_name(dev);
     props->description = cv84x6_dev_get_description(dev);
     props->type = cv84x6_dev_get_type(dev);
-    props->device_id = nullptr;
+    props->device_id = dev_ctx->pci_id_str.empty() ? nullptr : dev_ctx->pci_id_str.c_str();
     cv84x6_dev_get_memory(dev, &props->memory_free, &props->memory_total);
     props->caps.async = false;
     props->caps.host_buffer = false;
@@ -222,37 +221,138 @@ bool cv84x6_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t
 }
 
 // ============================================================================
-// Static Backend Registration Singletons (API v3 / v4)
+// Multi-Device Registry State (API v3 / v4)
 // ============================================================================
 
-DeviceContext& g_dev_ctx() {
-    static DeviceContext ctx;
-    return ctx;
+struct DeviceSlot {
+    DeviceContext dev_ctx;
+    ggml_backend_device dev_obj{};
+    ggml_backend_buffer_type buft_obj{};
+};
+
+#ifdef CV84X6_ENABLE_BMLIB
+std::string format_pci_bdf(int domain_bdf) {
+    const unsigned int domain = static_cast<unsigned int>((domain_bdf >> 16) & 0xFFFF);
+    const unsigned int bus = static_cast<unsigned int>((domain_bdf >> 8) & 0xFF);
+    const unsigned int dev = static_cast<unsigned int>((domain_bdf >> 3) & 0x1F);
+    const unsigned int fn = static_cast<unsigned int>(domain_bdf & 0x7);
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%04x:%02x:%02x.%x", domain, bus, dev, fn);
+    return buf;
 }
+#endif
 
-ggml_backend_device& g_dev_obj();
+const ggml_backend_device_i g_cv84x6_device_i = {
+    /* .get_name             = */ cv84x6_dev_get_name,
+    /* .get_description      = */ cv84x6_dev_get_description,
+    /* .get_memory           = */ cv84x6_dev_get_memory,
+    /* .get_type             = */ cv84x6_dev_get_type,
+    /* .get_props            = */ cv84x6_dev_get_props,
+    /* .init_backend         = */ cv84x6_dev_init_backend,
+    /* .get_buffer_type      = */ cv84x6_dev_get_buffer_type,
+    /* .get_host_buffer_type = */ nullptr,
+    /* .buffer_from_host_ptr = */ nullptr,
+    /* .supports_op          = */ cv84x6_dev_supports_op,
+    /* .supports_buft        = */ cv84x6_dev_supports_buft,
+    /* .offload_op           = */ cv84x6_dev_offload_op,
+    /* .event_new            = */ cv84x6_dev_event_new,
+    /* .event_free           = */ cv84x6_dev_event_free,
+    /* .event_synchronize    = */ cv84x6_dev_event_synchronize,
+};
 
-ggml_backend_buffer_type& g_buft_obj() {
-    static ggml_backend_buffer_type buft = {
-        /* .iface = */ {
-            /* .get_name         = */ cv84x6_buft_get_name,
-            /* .alloc_buffer     = */ cv84x6_buft_alloc_buffer,
-            /* .alloc_buffer_n   = */ nullptr,
-            /* .get_alignment    = */ cv84x6_buft_get_alignment,
-            /* .get_max_size     = */ cv84x6_buft_get_max_size,
-            /* .get_alloc_size   = */ cv84x6_buft_get_alloc_size,
-            /* .get_alloc_size_n = */ nullptr,
-            /* .is_host          = */ cv84x6_buft_is_host,
-        },
-        /* .device  = */ &g_dev_obj(),
-        /* .context = */ &g_dev_ctx(),
-    };
-    return buft;
+const ggml_backend_buffer_type_i g_cv84x6_buft_i = {
+    /* .get_name         = */ cv84x6_buft_get_name,
+    /* .alloc_buffer     = */ cv84x6_buft_alloc_buffer,
+    /* .alloc_buffer_n   = */ nullptr,
+    /* .get_alignment    = */ cv84x6_buft_get_alignment,
+    /* .get_max_size     = */ cv84x6_buft_get_max_size,
+    /* .get_alloc_size   = */ cv84x6_buft_get_alloc_size,
+    /* .get_alloc_size_n = */ nullptr,
+    /* .is_host          = */ cv84x6_buft_is_host,
+};
+
+struct RegistryState {
+    std::vector<std::unique_ptr<DeviceSlot>> slots;
+
+    RegistryState() {
+        std::optional<int> override_id;
+        try {
+            override_id = parse_device_id_env();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+
+#ifdef CV84X6_ENABLE_BMLIB
+        const std::vector<DeviceInfo> detected = enumerate_devices();
+        std::vector<int> selected;
+        try {
+            selected = select_device_indices(static_cast<int>(detected.size()), override_id);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+        const bool multi_exposed = selected.size() > 1u;
+        for (int idx : selected) {
+            const DeviceInfo& info = detected[static_cast<size_t>(idx)];
+            auto slot = std::make_unique<DeviceSlot>();
+            slot->dev_ctx.dev_id = info.dev_id;
+            slot->dev_ctx.mode = info.mode;
+            slot->dev_ctx.domain_bdf = info.domain_bdf;
+            slot->dev_ctx.name = multi_exposed
+                                     ? ("CV84X6:" + std::to_string(info.dev_id))
+                                     : std::string("CV84X6");
+            if (info.mode == DeviceMode::PcieEp && info.domain_bdf != 0) {
+                slot->dev_ctx.pci_id_str = format_pci_bdf(info.domain_bdf);
+            }
+            slot->dev_obj.iface = g_cv84x6_device_i;
+            slot->dev_obj.reg = &g_reg_obj();
+            slot->dev_obj.context = &slot->dev_ctx;
+
+            slot->buft_obj.iface = g_cv84x6_buft_i;
+            slot->buft_obj.device = &slot->dev_obj;
+            slot->buft_obj.context = &slot->dev_ctx;
+            slot->dev_ctx.buft = &slot->buft_obj;
+
+            slots.push_back(std::move(slot));
+        }
+#else
+        try {
+            (void)select_device_indices(1, override_id);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
+            std::fflush(stderr);
+            std::exit(1);
+        }
+        auto slot = std::make_unique<DeviceSlot>();
+        slot->dev_ctx.dev_id = 0;
+        slot->dev_ctx.mode = DeviceMode::Unknown;
+        slot->dev_ctx.name = "CV84X6";
+        slot->dev_obj.iface = g_cv84x6_device_i;
+        slot->dev_obj.reg = &g_reg_obj();
+        slot->dev_obj.context = &slot->dev_ctx;
+
+        slot->buft_obj.iface = g_cv84x6_buft_i;
+        slot->buft_obj.device = &slot->dev_obj;
+        slot->buft_obj.context = &slot->dev_ctx;
+        slot->dev_ctx.buft = &slot->buft_obj;
+        slots.push_back(std::move(slot));
+#endif
+    }
+};
+
+RegistryState& g_registry_state() {
+    static RegistryState state;
+    return state;
 }
 
 ggml_backend_buffer_type_t cv84x6_dev_get_buffer_type(ggml_backend_dev_t dev) {
-    (void)dev;
-    return &g_buft_obj();
+    if (dev && dev->context) {
+        return static_cast<DeviceContext*>(dev->context)->buft;
+    }
+    return nullptr;
 }
 
 const char* cv84x6_reg_get_name(ggml_backend_reg_t reg) {
@@ -262,12 +362,13 @@ const char* cv84x6_reg_get_name(ggml_backend_reg_t reg) {
 
 size_t cv84x6_reg_get_device_count(ggml_backend_reg_t reg) {
     (void)reg;
-    return 1;
+    return g_registry_state().slots.size();
 }
 
 ggml_backend_dev_t cv84x6_reg_get_device(ggml_backend_reg_t reg, size_t index) {
     (void)reg;
-    return (index == 0) ? &g_dev_obj() : nullptr;
+    auto& slots = g_registry_state().slots;
+    return (index < slots.size()) ? &slots[index]->dev_obj : nullptr;
 }
 
 } // namespace
@@ -281,43 +382,14 @@ ggml_backend_reg& g_reg_obj() {
             /* .get_device       = */ cv84x6_reg_get_device,
             /* .get_proc_address = */ nullptr,
         },
-        /* .context = */ &g_dev_ctx(),
+        /* .context = */ nullptr,
     };
     return reg;
 }
 
-namespace {
-
-ggml_backend_device& g_dev_obj() {
-    static ggml_backend_device dev = {
-        /* .iface = */ {
-            /* .get_name             = */ cv84x6_dev_get_name,
-            /* .get_description      = */ cv84x6_dev_get_description,
-            /* .get_memory           = */ cv84x6_dev_get_memory,
-            /* .get_type             = */ cv84x6_dev_get_type,
-            /* .get_props            = */ cv84x6_dev_get_props,
-            /* .init_backend         = */ cv84x6_dev_init_backend,
-            /* .get_buffer_type      = */ cv84x6_dev_get_buffer_type,
-            /* .get_host_buffer_type = */ nullptr,
-            /* .buffer_from_host_ptr = */ nullptr,
-            /* .supports_op          = */ cv84x6_dev_supports_op,
-            /* .supports_buft        = */ cv84x6_dev_supports_buft,
-            /* .offload_op           = */ cv84x6_dev_offload_op,
-            /* .event_new            = */ cv84x6_dev_event_new,
-            /* .event_free           = */ cv84x6_dev_event_free,
-            /* .event_synchronize    = */ cv84x6_dev_event_synchronize,
-        },
-        /* .reg     = */ &g_reg_obj(),
-        /* .context = */ &g_dev_ctx(),
-    };
-    return dev;
-}
-
-} // namespace
-
 int cv84x6_backend_score() {
 #ifdef CV84X6_ENABLE_BMLIB
-    return g_dev_ctx().ensure_runtime() ? 100 : 0;
+    return g_registry_state().slots.empty() ? 0 : 100;
 #else
     return 100;
 #endif

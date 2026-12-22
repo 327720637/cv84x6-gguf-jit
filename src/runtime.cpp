@@ -39,7 +39,9 @@ inline bm_device_mem_u64_t as_bm_mem(const uint8_t storage[64]) {
 struct RuntimeDevice {
     bm_handle_t handle = nullptr;
     tpu_kernel_module_t module = nullptr;
+    int dev_id = 0;
     int sync_core_start = 0;
+    bool supports_mmap = true;
     std::atomic<uint32_t> inflight{0};
     std::mutex submit_mu;
 
@@ -60,6 +62,68 @@ struct RuntimeDevice {
         if (handle) bm_dev_free(handle);
     }
 };
+
+// ============================================================================
+// Multi-Device Discovery (SoC + PCIe EP)
+// ============================================================================
+
+std::vector<DeviceInfo> enumerate_devices() {
+    std::vector<DeviceInfo> out;
+    int count = 0;
+    if (bm_dev_getcount(&count) != BM_SUCCESS || count <= 0) {
+        return out;
+    }
+    out.reserve(static_cast<size_t>(count));
+    for (int d = 0; d < count; ++d) {
+        bm_handle_t h = nullptr;
+        if (bm_dev_request(&h, d) != BM_SUCCESS || h == nullptr) {
+            continue;
+        }
+        DeviceInfo info;
+        info.dev_id = d;
+        struct bm_misc_info misc{};
+        if (bm_get_misc_info(h, &misc) == BM_SUCCESS) {
+            info.mode = (misc.pcie_soc_mode == 0) ? DeviceMode::PcieEp : DeviceMode::Soc;
+            info.chip_id = misc.chipid;
+            info.core_count = (misc.tpu_core_num > 0) ? static_cast<uint32_t>(misc.tpu_core_num) : kCoreNum;
+            info.domain_bdf = misc.domain_bdf;
+        }
+        unsigned int n_heaps = 0;
+        if (bm_get_gmem_total_heap_num(h, &n_heaps) == BM_SUCCESS && n_heaps > 0) {
+            bm_heap_stat_byte_t st{};
+            // Work around libsophon PCIe path bug where BMDEV_GET_HEAP_STAT_BYTE populates
+            // `st` on success but still returns BM_ERR_FAILURE due to a missing brace.
+            const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(h, &st, 0);
+            if (qst == BM_SUCCESS || (st.mem_total > 0 && st.mem_avail <= st.mem_total)) {
+                info.heap0_total_bytes = static_cast<size_t>(st.mem_total);
+                info.heap0_avail_bytes = static_cast<size_t>(st.mem_avail);
+            }
+        }
+        bm_dev_free(h);
+        out.push_back(info);
+    }
+    return out;
+}
+
+bool query_device_ion_memory(int dev_id, size_t& free_bytes, size_t& total_bytes) {
+    bm_handle_t h = nullptr;
+    if (bm_dev_request(&h, dev_id) != BM_SUCCESS || h == nullptr) {
+        return false;
+    }
+    bool ok = false;
+    unsigned int n_heaps = 0;
+    if (bm_get_gmem_total_heap_num(h, &n_heaps) == BM_SUCCESS && n_heaps > 0) {
+        bm_heap_stat_byte_t st{};
+        const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(h, &st, 0);
+        if (qst == BM_SUCCESS || (st.mem_total > 0 && st.mem_avail <= st.mem_total)) {
+            total_bytes = static_cast<size_t>(st.mem_total);
+            free_bytes = static_cast<size_t>(st.mem_avail);
+            ok = true;
+        }
+    }
+    bm_dev_free(h);
+    return ok;
+}
 
 // ============================================================================
 // IonBuffer
@@ -114,6 +178,7 @@ void IonBuffer::release() {
 
 void* IonBuffer::map() {
     if (!valid()) return nullptr;
+    if (!device_->supports_mmap) return nullptr;
     if (mapped_ptr_ != nullptr) return mapped_ptr_;
     unsigned long long vaddr = 0;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
@@ -311,16 +376,26 @@ void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups
 // ============================================================================
 
 BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopology& topo)
-    : topo_(topo), device_(std::make_shared<RuntimeDevice>()) {
+    : topo_(topo), dev_id_(dev_id), device_(std::make_shared<RuntimeDevice>()) {
     validate_core_topology(topo_);
 
     bm_handle_t h = nullptr;
     bm_status_t st = bm_dev_request(&h, dev_id);
     if (st != BM_SUCCESS || h == nullptr) {
-        throw std::runtime_error("bm_dev_request failed: status=" + std::to_string(st));
+        throw std::runtime_error("bm_dev_request(" + std::to_string(dev_id) +
+                                 ") failed: status=" + std::to_string(st));
     }
     device_->handle = h;
+    device_->dev_id = dev_id;
     device_->sync_core_start = static_cast<int>(topo_.core_start);
+
+    struct bm_misc_info misc{};
+    if (bm_get_misc_info(h, &misc) == BM_SUCCESS) {
+        mode_ = (misc.pcie_soc_mode == 0) ? DeviceMode::PcieEp : DeviceMode::Soc;
+        chip_id_ = misc.chipid;
+        domain_bdf_ = misc.domain_bdf;
+        device_->supports_mmap = (mode_ != DeviceMode::PcieEp);
+    }
 
     // Bind physical core affinity [core_start, core_start + num_cores) BEFORE d2d warmup
     // so even single-core d2d warmup executes strictly inside the assigned core slice and
@@ -609,7 +684,8 @@ bool BareRuntime::query_ion_memory(size_t& free_bytes, size_t& total_bytes) cons
         return false;
     }
     bm_heap_stat_byte_t st{};
-    if (bm_get_gmem_heap_stat_byte_by_id(device_->handle, &st, 0) != BM_SUCCESS) {
+    const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(device_->handle, &st, 0);
+    if (qst != BM_SUCCESS && !(st.mem_total > 0 && st.mem_avail <= st.mem_total)) {
         return false;
     }
     total_bytes = static_cast<size_t>(st.mem_total);

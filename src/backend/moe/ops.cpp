@@ -27,13 +27,20 @@ void upload_moe_routes(BackendContext& ctx, const MoeRouteResult& route, uint64_
     const uint32_t M = route.M, K = route.top_k;
     const size_t bytes = static_cast<size_t>(M) * K * sizeof(float);
     const bool mapped = ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped();
-    const bool gather = mapped && M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_GATHER");
-    const bool scatter = mapped && M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_SCATTER");
-    auto* mem = mapped ? static_cast<uint8_t*>(ctx.neuron_ion.map()) + base : nullptr;
-    std::vector<float> host;
-    if (!mapped) host.resize(static_cast<size_t>(M) * K);
-    auto* weights = mapped ? reinterpret_cast<float*>(mem + layout.routing_w_t) : host.data();
-    auto* rows = scatter ? reinterpret_cast<uint32_t*>(mem + layout.scatter_t) : nullptr;
+    const bool gather = M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_GATHER");
+    const bool scatter = M >= 8u && !env_flag("CV84X6_MOE_NO_INDEX_SCATTER");
+    const size_t last = scatter ? layout.scatter_t : (gather ? layout.gather_tok : layout.routing_w_t);
+    const size_t span_bytes = last - layout.routing_w_t + bytes;
+    uint8_t* mem_base = nullptr;
+    std::vector<uint8_t> host;
+    if (mapped) {
+        mem_base = static_cast<uint8_t*>(ctx.neuron_ion.map()) + base + layout.routing_w_t;
+    } else {
+        host.resize(span_bytes);
+        mem_base = host.data();
+    }
+    auto* weights = reinterpret_cast<float*>(mem_base);
+    auto* rows = scatter ? reinterpret_cast<uint32_t*>(mem_base + (layout.scatter_t - layout.routing_w_t)) : nullptr;
     for (uint32_t k = 0; k < K; ++k) {
         for (uint32_t m = 0; m < M; ++m) {
             const size_t out = static_cast<size_t>(k) * M + m;
@@ -44,17 +51,16 @@ void upload_moe_routes(BackendContext& ctx, const MoeRouteResult& route, uint64_
     }
     pc.offset_routing_w_t = base + layout.routing_w_t;
     if (gather) {
-        std::memcpy(mem + layout.gather_tok, route.gather_tok.data(), bytes);
+        std::memcpy(mem_base + (layout.gather_tok - layout.routing_w_t), route.gather_tok.data(), bytes);
         pc.offset_gather_tok = base + layout.gather_tok;
         pc.direct_gather = M >= 64 && pc.hidden_size <= UINT16_MAX && pc.hidden_size % (kEuBytes / 2) == 0 &&
                            !env_flag("CV84X6_MOE_NO_DIRECT_INPUT");
     }
     if (scatter) pc.offset_scatter_t = base + layout.scatter_t;
     if (mapped) {
-        const size_t last = scatter ? layout.scatter_t : (gather ? layout.gather_tok : layout.routing_w_t);
-        ctx.neuron_ion.flush(pc.offset_routing_w_t, last - layout.routing_w_t + bytes);
+        ctx.neuron_ion.flush(pc.offset_routing_w_t, span_bytes);
     } else {
-        ctx.neuron_ion.upload(host.data(), bytes, pc.offset_routing_w_t);
+        ctx.neuron_ion.upload(host.data(), span_bytes, pc.offset_routing_w_t);
     }
 }
 

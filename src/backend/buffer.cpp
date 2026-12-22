@@ -647,6 +647,7 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     auto* sctx = (src->buffer && !ggml_backend_buffer_is_host(src->buffer)) ? find_buffer(src->buffer) : nullptr;
     auto* dctx = (dst->buffer && !ggml_backend_buffer_is_host(dst->buffer)) ? find_buffer(dst->buffer) : nullptr;
     if (!sctx || !dctx) return false;
+    if (sctx->dev_ctx != dctx->dev_ctx) return false;
 
     const uint64_t soff = sctx->offset_of(src);
     const uint64_t doff = dctx->offset_of(dst);
@@ -798,7 +799,9 @@ const ggml_backend_buffer_i g_cv84x6_buffer_i = {
 // ============================================================================
 
 const char* cv84x6_buft_get_name(ggml_backend_buffer_type_t buft) {
-    (void)buft;
+    if (buft && buft->context) {
+        return static_cast<DeviceContext*>(buft->context)->name.c_str();
+    }
     return "CV84X6";
 }
 

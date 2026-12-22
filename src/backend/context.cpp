@@ -20,7 +20,7 @@ BackendContext::BackendContext(DeviceContext& device) : dev_ctx(&device) {
     opt_fused_res_norm = !env_flag("CV84X6_NO_FUSED_RES_NORM");
     opt_k_outer = !env_flag("CV84X6_NO_K_OUTER");
     opt_fused_get_rows = !env_flag("CV84X6_NO_FUSED_GET_ROWS");
-    opt_mmap_ion = !env_flag("CV84X6_NO_MMAP_ION");
+    opt_mmap_ion = !env_flag("CV84X6_NO_MMAP_ION") && device.supports_mmap();
     opt_incr_rope = !env_flag("CV84X6_NO_INCR_ROPE");
     opt_stoch_sampling = !env_flag("CV84X6_NO_STOCH_SAMPLING");
     opt_vit_template = !env_flag("CV84X6_NO_VIT_TEMPLATE");

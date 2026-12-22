@@ -4,7 +4,7 @@
 namespace cv84x6::backend {
 
 const uint16_t* HostSamplerRows::mapped_logits(BackendContext& ctx, const ggml_tensor* logits) {
-    if (!ctx.opt_mmap_ion || !logits->buffer || ggml_is_empty(logits) ||
+    if (!logits->buffer || ggml_is_empty(logits) ||
         env_flag("CV84X6_NO_BIAS_SHORTLIST")) return nullptr;
     auto* buf = find_buffer(logits->buffer);
     if (!buf) return nullptr;
@@ -18,9 +18,17 @@ const uint16_t* HostSamplerRows::mapped_logits(BackendContext& ctx, const ggml_t
             entry.kind != PendingLogitsKind::ReadyIon || entry.n_outputs != logits->ne[1] ||
             entry.vocab_size != logits->ne[0]) return nullptr;
     }
-    auto* base = static_cast<const uint16_t*>(ctx.logits_ion.map());
-    if (base) ctx.logits_ion.invalidate(0, ggml_nelements(logits) * sizeof(uint16_t));
-    return base;
+    const size_t n_elems = ggml_nelements(logits);
+    if (ctx.opt_mmap_ion) {
+        auto* base = static_cast<const uint16_t*>(ctx.logits_ion.map());
+        if (base) {
+            ctx.logits_ion.invalidate(0, n_elems * sizeof(uint16_t));
+            return base;
+        }
+    }
+    ctx.host_bf16_out.resize(n_elems);
+    ctx.logits_ion.download(ctx.host_bf16_out.data(), n_elems * sizeof(uint16_t), 0);
+    return ctx.host_bf16_out.data();
 }
 
 bool HostSamplerRows::prepare(BackendContext& ctx, ggml_cgraph* graph, int first, const ggml_tensor* logits) {
