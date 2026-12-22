@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 using namespace cv84x6;
 
@@ -651,6 +652,61 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     }
 
     ggml_backend_free(backend);
+}
+
+TEST_CASE(stats_distinguish_graph_fallback_from_cpu_nodes) {
+    auto dev = ggml_backend_dev_by_name("CV84X6");
+    ASSERT_TRUE(dev);
+    const char* old = std::getenv("CV84X6_GGML_STATS");
+    const std::string saved = old ? old : "";
+    setenv("CV84X6_GGML_STATS", "1", 1);
+    auto backend = ggml_backend_dev_init(dev, nullptr);
+    if (old) setenv("CV84X6_GGML_STATS", saved.c_str(), 1);
+    else unsetenv("CV84X6_GGML_STATS");
+    ASSERT_TRUE(backend);
+    auto* ctx = ggml_init({1024 * 1024, nullptr, true});
+    auto* src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
+    auto* view = ggml_view_1d(ctx, src, 4, sizeof(float));
+    auto* reshaped = ggml_reshape_2d(ctx, view, 2, 2);
+    auto* output = ggml_scale(ctx, ggml_sqrt(ctx, reshaped), 2.0f);
+    auto* graph = ggml_new_graph_custom(ctx, 16, false);
+    // A dormant embedding branch must not read or count its invalid index.
+    auto* inactive_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    auto* inactive = ggml_get_rows(ctx, reshaped, inactive_idx);
+    ggml_build_forward_order(graph, inactive);
+    ggml_build_forward_expand(graph, output);
+    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    ASSERT_TRUE(buffer);
+    ggml_backend_buffer_clear(buffer, 0);
+    const int32_t invalid = -1;
+    ggml_backend_tensor_set(inactive_idx, &invalid, 0, sizeof(invalid));
+    ASSERT_EQ(ggml_backend_graph_compute(backend, graph), GGML_STATUS_SUCCESS);
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+
+    // Only the destructor prints the final per-backend counters.
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    const int saved_err = dup(STDERR_FILENO);
+    ASSERT_TRUE(saved_err >= 0);
+    ASSERT_EQ(dup2(fds[1], STDERR_FILENO), STDERR_FILENO);
+    close(fds[1]);
+    ggml_backend_free(backend);
+    std::fflush(stderr);
+    ASSERT_EQ(dup2(saved_err, STDERR_FILENO), STDERR_FILENO);
+    close(saved_err);
+    char log[1024]{};
+    const auto count = read(fds[0], log, sizeof(log) - 1);
+    close(fds[0]);
+    ASSERT_TRUE(count > 0);
+    const std::string stats(log);
+    ASSERT_TRUE(stats.find("graphs=1 llm_fused=0 mtp_fused=0 vit_fused=0 fallback=1 ") != std::string::npos);
+    ASSERT_TRUE(stats.find(" host_mock_matched=0 cpu_fallback_ops=2 ") != std::string::npos);
+#ifdef CV84X6_ENABLE_BMLIB
+    ASSERT_TRUE(stats.find(" mode=npu ") != std::string::npos);
+#else
+    ASSERT_TRUE(stats.find(" mode=host_mock ") != std::string::npos);
+#endif
 }
 
 TEST_CASE(isa_patch_keep_existing_tag) {
@@ -1464,6 +1520,7 @@ TEST_CASE(plugin_host_buft_ngl0_guard_and_sampling_fallback_ops) {
     ggml_tensor* tk = ggml_top_k(ctx, logits, 4);
     ggml_tensor* tk_lgt = ggml_reshape_1d(ctx, ggml_get_rows(ctx, ggml_reshape_2d(ctx, logits, 1, 8), tk), 4);
     ggml_tensor* probs = ggml_soft_max(ctx, tk_lgt);
+    ggml_set_output(probs); // Keep the slice live across the entire graph.
     ggml_tensor* cs = ggml_cumsum(ctx, probs);
     ggml_tensor* mask = ggml_step(ctx, ggml_sub(ctx, cs, uni));
     ggml_tensor* idxf = ggml_clamp(ctx, ggml_sum(ctx, mask), 1.0f, 4.0f);
@@ -1495,8 +1552,10 @@ TEST_CASE(plugin_host_buft_ngl0_guard_and_sampling_fallback_ops) {
     // Verify partial-slice get_tensor on probs (read element 1 and 2 only!)
     float p_slice[2] = {-1.0f, -1.0f};
     ggml_backend_tensor_get(probs, p_slice, 1 * sizeof(float), 2 * sizeof(float));
-    ASSERT_TRUE(p_slice[0] > 0.0f && p_slice[0] < 0.01f);
-    ASSERT_TRUE(p_slice[1] > 0.0f && p_slice[1] < p_slice[0]);
+    // The pinned CPU TOP_K permutation is [2, 5, 7, 0].
+    const float z = std::exp(-8.0f) + 1.0f + std::exp(-9.0f) + std::exp(-10.0f);
+    ASSERT_NEAR(p_slice[0], 1.0f / z, 1e-6f);
+    ASSERT_NEAR(p_slice[1], std::exp(-9.0f) / z, 1e-7f);
 
     // Verify buffer_clear resets cleanly and re-running with u=0.99999 picks tail token!
     ggml_backend_buffer_clear(cbuf, 0);

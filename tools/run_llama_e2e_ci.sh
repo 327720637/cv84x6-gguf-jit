@@ -11,7 +11,7 @@ set -euo pipefail
 #
 #   Verifies:
 #     1. Dynamic plugin discovery (`llama-cli --list-devices` registers `CV84X6`).
-#     2. Tiny synthetic GGUF loading & graph matching (`llm_fused > 0`, `fallback=0`) across
+#     2. Tiny synthetic GGUF loading & graph matching (`host_mock_matched > 0`, `fallback=0`) across
 #        dense_gqa, hybrid_gdn_fa (non-16 vocab), sparse_moe, mixed_dense_moe, dense_qkv_bias,
 #        plus continuous-batching multi-stream (`llama-batched-bench`), `llama-bench`,
 #        `llama-embedding`, and deterministic cross-run consistency.
@@ -100,29 +100,10 @@ if ! echo "${DEV_OUT}" | grep -q "CV84X6"; then
 fi
 echo "[PASS] G4.1 CV84X6 device registered dynamically"
 
-# Helper to verify [cv84x6-ggml-stats] shows llm_fused > 0 and fallback == 0
-check_fused_zero_fallback() {
-    local label="$1"
-    local log_file="$2"
-    local stats_line
-    stats_line="$(grep -E '\[cv84x6-ggml-stats\]' "${log_file}" | tail -n 1 || true)"
-    if [[ -z "${stats_line}" ]]; then
-        echo "FAIL [${label}]: missing [cv84x6-ggml-stats] output" >&2
-        tail -n 30 "${log_file}" >&2
-        exit 1
-    fi
-    echo "  [${label}] ${stats_line}"
-    local llm_fused fallback
-    llm_fused="$(echo "${stats_line}" | sed -n 's/.*llm_fused=\([0-9][0-9]*\).*/\1/p')"
-    fallback="$(echo "${stats_line}" | sed -n 's/.*fallback=\([0-9][0-9]*\).*/\1/p')"
-    if [[ -z "${llm_fused}" || "${llm_fused}" -lt 1 ]]; then
-        echo "FAIL [${label}]: expected llm_fused >= 1, got '${llm_fused}'" >&2
-        exit 1
-    fi
-    if [[ -z "${fallback}" || "${fallback}" -ne 0 ]]; then
-        echo "FAIL [${label}]: expected fallback=0, got '${fallback}'" >&2
-        exit 1
-    fi
+# The host backend matches the graph but computes its nodes on the CPU.
+check_host_match() {
+    echo "  [$1]"
+    python3 "${SCRIPT_DIR}/check_ggml_stats.py" host_mock "$2"
 }
 
 # Step 2: Synthetic GGUF topology suite via llama-cli (single-turn, greedy, fallback=0)
@@ -135,7 +116,7 @@ for topo in dense_gqa hybrid_gdn_fa sparse_moe mixed_dense_moe dense_qkv_bias; d
             -m "${model}" -ngl 99 -c 128 -n 4 --temp 0 --seed 42 \
             -p "hello test" --single-turn --simple-io --no-display-prompt \
             < /dev/null > "${log}" 2>&1
-    check_fused_zero_fallback "${topo}/llama-cli" "${log}"
+    check_host_match "${topo}/llama-cli" "${log}"
 done
 echo "[PASS] G4.2 All 5 synthetic LLM topologies matched with fallback=0"
 
@@ -163,14 +144,14 @@ GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
     timeout -k 5 45 "${LLAMA_BIN}/llama-bench" \
         -m "${TMP_DIR}/models/dense_gqa.gguf" -ngl 99 -p 16 -n 4 -r 1 \
         < /dev/null > "${BENCH_LOG}" 2>&1
-check_fused_zero_fallback "dense_gqa/llama-bench" "${BENCH_LOG}"
+check_host_match "dense_gqa/llama-bench" "${BENCH_LOG}"
 
 CB_LOG="${TMP_DIR}/cb_bench.log"
 GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
     timeout -k 5 45 "${LLAMA_BIN}/llama-batched-bench" \
         -m "${TMP_DIR}/models/dense_gqa.gguf" -ngl 99 -c 256 -npp 8 -ntg 4 -npl 4 \
         < /dev/null > "${CB_LOG}" 2>&1
-check_fused_zero_fallback "dense_gqa/llama-batched-bench(B=4)" "${CB_LOG}"
+check_host_match "dense_gqa/llama-batched-bench(B=4)" "${CB_LOG}"
 echo "[PASS] G4.4 llama-bench and llama-batched-bench (B=4) passed with fallback=0"
 
 # Step 5: llama-embedding on embedding_pool topology
@@ -185,7 +166,7 @@ if ! grep -q "embedding 0:" "${EMB_LOG}"; then
     tail -n 30 "${EMB_LOG}" >&2
     exit 1
 fi
-check_fused_zero_fallback "embedding_pool/llama-embedding" "${EMB_LOG}"
+check_host_match "embedding_pool/llama-embedding" "${EMB_LOG}"
 echo "[PASS] G4.5 llama-embedding succeeded on synthetic embedding_pool model"
 
 # Step 6: Negative safety tests

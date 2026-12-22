@@ -302,6 +302,9 @@ if(CV84X6_BUILD_GGML_BACKEND)
 
     if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")
         add_executable(test_ggml_backend tests/test_ggml_backend.cpp)
+        if(CV84X6_ENABLE_BMLIB)
+            target_compile_definitions(test_ggml_backend PRIVATE CV84X6_ENABLE_BMLIB)
+        endif()
         target_include_directories(test_ggml_backend PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CV84X6_GGML_INCLUDE_DIRS}
@@ -318,6 +321,35 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME test_ggml_backend
                  COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
+
+        add_executable(test_ggml_op_parity tests/test_ggml_op_parity.cpp)
+        target_link_libraries(test_ggml_op_parity PRIVATE
+            cv84x6_ggml_plan
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
+        )
+        target_compile_options(test_ggml_op_parity PRIVATE -Wall -Wextra -Wpedantic)
+        # A new advertised op or sub-op must have a successful numerical case.
+        set(backend_source "${CMAKE_CURRENT_SOURCE_DIR}/src/ggml_backend_cv84x6.cpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${backend_source}")
+        file(READ "${backend_source}" backend_code)
+        string(FIND "${backend_code}" "bool cv84x6_dev_supports_op(" begin)
+        string(FIND "${backend_code}" "bool cv84x6_dev_offload_op(" end)
+        math(EXPR length "${end} - ${begin}")
+        string(SUBSTRING "${backend_code}" ${begin} ${length} support_code)
+        string(REGEX MATCHALL "case GGML_OP_[A-Z0-9_]+|GGML_(GLU|UNARY)_OP_[A-Z0-9_]+" advertised "${support_code}")
+        if(NOT advertised)
+            message(FATAL_ERROR "Cannot determine GGML operations for the parity test")
+        endif()
+        list(TRANSFORM advertised REPLACE "^case " "")
+        list(REMOVE_DUPLICATES advertised)
+        if(CV84X6_ENABLE_BMLIB)
+            list(REMOVE_ITEM advertised GGML_OP_SLEEP)
+            target_compile_definitions(test_ggml_op_parity PRIVATE CV84X6_ENABLE_BMLIB)
+        endif()
+        add_test(NAME test_ggml_op_parity
+                 COMMAND test_ggml_op_parity "$<TARGET_FILE:ggml-cv84x6>" ${advertised})
 
         add_executable(test_jit_mtp tests/test_jit_mtp.cpp)
         target_include_directories(test_jit_mtp PRIVATE
