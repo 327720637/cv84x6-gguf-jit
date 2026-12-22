@@ -3,8 +3,8 @@
 本文档统一收录 **`cv84x6-gguf-jit`**（零改动上游 `llama.cpp v1.2.0` + `libggml-cv84x6.so`）在 **CV84X6（BM1684X2）64GB 四核开发板**上已实测通过的**开源社区原版 GGUF 模型**，涵盖上游源链接、文件规格、单路 Release 服务性能（512–8K）、1–8 路并发合批性能（1K+128）、多模态 ViT、Embedding/Reranking 与官方精度基准。
 
 > **收录口径**：
-> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复、PR #45 Qwen4 1-Launch 并发 Decode/长上下文 QSA Prefill/LMEM 融合与冷启动优化）；上游 `llama.cpp v1.2.0`（`7b923e60`，0 改动）。
-> - **仅收录公开开源社区原版权重**，可直接从对应 HuggingFace / ModelScope 仓库下载后零编译直跑。
+> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复、PR #40 非对齐 `lm_head`/独立 `attn_gate`/Dense+MoE 混排与通用 ViT Resampler、PR #41 GEGLU/4-Norm/零 ION Gated PLE/异构多域 KV 共享与 MTP、PR #45 Qwen4 1-Launch 并发 Decode/长上下文 QSA Prefill/LMEM 融合与冷启动优化）；上游 `llama.cpp v1.2.0`（`7b923e60`，0 改动）。
+> - **仅收录公开开源社区原版权重**（或明确标注自官方开源权重按标准 `llama.cpp` 流程转制的 `Q4_K_M`），下载后零编译直跑。
 > - 全部性能数据均为 **Release 正式模式**（关闭 `CV84X6_POISON_ION_MIB`、关闭 dev 全词表校验、关闭跨请求前缀复用 `--cache-ram 0`、4 核满载、`fallback=0`）。
 
 ---
@@ -22,7 +22,20 @@
 | **`MiniCPM-V-4.7-35B-A3B`** | `qwen35moe` (30×GDN + 10×FA, E256/k8, 35B/A3B) | `Q4_K_M` | `MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf` | `19.713 GiB` (`21,166,255,008 B`) | `22.22 / 23.01 GiB` | [HF: openbmb/MiniCPM-V-4.7-35B-A3B-gguf](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) · [MS](https://www.modelscope.cn/models/OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf) |
 | **`Qwen4-35B-A3B`** | `qwen4exp` (HC + QSA + Host PLE + 30×GDN + 10×FA, 35B/A3B) | `UD-Q4_K_M` | `Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}-of-00002.gguf` | `32.768 GiB` (`22.04 + 10.73 GiB`, PLE 0 B NPU ION) | `24.58 / 26.12 GiB` | [HF: unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) |
 
-### 1.2 Embedding / Reranking 专项模型
+### 1.2 端侧轻量多模态、MoE 与全模态家族（MiniCPM5 / MiniCPM-V-4.7-1B / Gemma-4 E2B & E4B）
+
+| 模型 | 架构与核心特性 | 量化版本 | 确切 GGUF 文件名 | 文件大小 | NPU 权重 ION（Host 零 ION 节省） | 开源社区源链接（HuggingFace） |
+|---|---|---|---|---:|---:|---|
+| **`MiniCPM-V-4.7-1B`** | 混合 GDN+FA + 非对齐 `vocab=248094` + 非 RoPE ViT/Resampler | `Q4_K_M` + `F16` mmproj | `MiniCPM-V-4_7-1B-Q4_K_M.gguf` (+ `mmproj-model-f16.gguf`) | `640.9 MiB` (+ `1.03 GiB`) | `536.6 MiB`（+KV2K `24.0` + Compute `490.6 MiB`） | [HF: openbmb/MiniCPM-V-4.7-1B-gguf](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf) |
+| **`MiniCPM5-1B`** | Dense + 独立 `attn_gate` | `Q4_K_M`（官方权重转制） | `MiniCPM5-1B-Q4_K_M.gguf` | `656.2 MiB` | `594.1 MiB`（+KV2K `48.0` + Compute `264.0 MiB`） | [HF: openbmb/MiniCPM5-1B](https://huggingface.co/openbmb/MiniCPM5-1B) |
+| **`MiniCPM5-2B`** | Dense + 独立 `attn_gate` | `Q4_K_M`（官方权重转制） | `MiniCPM5-2B-Q4_K_M.gguf` | `1.454 GiB` | `1,470.7 MiB`（+KV2K `84.0` + Compute `267.0 MiB`） | [HF: openbmb/MiniCPM5-2B](https://huggingface.co/openbmb/MiniCPM5-2B) |
+| **`MiniCPM5-15B-A2.5B`** | Dense + Sparse MoE (`E=160, k=16`) 混排 + 独立 `attn_gate` | `Q4_K_M` | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` | `8.490 GiB` | `9,404.6 MiB`（+KV2K `56.0` + Compute `267.0 MiB`） | [HF: openbmb/MiniCPM5-15B-A2.5B](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) |
+| **`Gemma-4-E2B-it`** (`ggml-org`) | `gemma4` (GEGLU + 4-Norm + 零 ION Gated PLE + 异构 SWA/Full KV 共享 + Vision/Audio + MTP) | `Q4_0` / `Q8_0` (+ `BF16` mmproj, `Q4_0`/`Q8_0` MTP) | `gemma-4-E2B-it-Q4_0.gguf` / `-Q8_0.gguf` (+ `mmproj-gemma-4-E2B-it-BF16.gguf`, `mtp-gemma-4-E2B-it-{Q4_0,Q8_0}.gguf`) | `2.646 GiB` / `4.626 GiB` (+ `941.1 MiB` mmproj) | `1,435.4 MiB`（省 `1,668 MiB`） / `2,343.0 MiB`（省 `2,788 MiB`） | [HF: ggml-org/gemma-4-E2B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF) |
+| **`Gemma-4-E2B-it`** (`unsloth`) | 同上（兼容全部 `Q4_0`–`Q8_0` / `IQ3_S`–`IQ4_XS` / `UD-Q4..Q8_K_XL` 配方） | `Q4_K_M` | `gemma-4-E2B-it-Q4_K_M.gguf` | `2.893 GiB` | `1,541.0 MiB`（省 `1,756 MiB`） | [HF: unsloth/gemma-4-E2B-it-GGUF](https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF) |
+| **`Gemma-4-E4B-it`** (`ggml-org`) | 同上（4B 级全模态 + Assistant MTP） | `Q4_0` / `Q8_0` (+ `BF16` mmproj, `Q4_0`/`Q8_0` MTP) | `gemma-4-E4B-it-Q4_0.gguf` / `-Q8_0.gguf` (+ `mmproj-gemma-4-E4B-it-BF16.gguf`, `mtp-gemma-4-E4B-it-{Q4_0,Q8_0}.gguf`) | `4.276 GiB` / `7.480 GiB` (+ `945.6 MiB` mmproj) | `2,851.8 MiB`（省 `2,192 MiB`） / `4,788.9 MiB`（省 `3,536 MiB`） | [HF: ggml-org/gemma-4-E4B-it-GGUF](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF) |
+| **`Gemma-4-E4B-it`** (`unsloth`) | 同上（兼容全部 `Q4_0`–`Q8_0` / `IQ3_S`–`IQ4_XS` / `UD-Q4..Q8_K_XL` 配方） | `Q4_K_M` | `gemma-4-E4B-it-Q4_K_M.gguf` | `4.635 GiB` | `3,155.2 MiB`（省 `2,208 MiB`） | [HF: unsloth/gemma-4-E4B-it-GGUF](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) |
+
+### 1.3 Embedding / Reranking 专项模型
 
 | 模型 | 任务与池化 | 量化版本 | 确切 GGUF 文件名 | 文件大小 | 开源社区源链接 |
 |---|---|---|---|---:|---|
@@ -30,7 +43,7 @@
 | **`Qwen3-Reranker-0.6B`** | 语义重排 (`RANK`) | `Q8_0` / `BF16` | `Qwen3-Reranker-0.6B-Q8_0.gguf` / `-bf16.gguf` | `610 MiB` / `1.12 GiB` | [HF: Qwen/Qwen3-Reranker-0.6B](https://huggingface.co/Qwen/Qwen3-Reranker-0.6B) |
 | **`WeMM-Embedding-Omni-0.9B`** | 图文全能向量 (`LAST` + 4 核 ViT) | `Q8_0` + `F16` mmproj | `language-Q8_0.gguf` + `mmproj.gguf` | `1.18 GiB` + `195 MiB` | [HF: tencent/WeMM-Embedding-Omni-0.9B-GGUF](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B-GGUF) |
 
-### 1.3 跨架构通用性验证模型（零新算子直跑）
+### 1.4 跨架构通用性验证模型（零新算子直跑）
 
 | 模型 | 架构特点 | 量化版本 | 文件大小 | 开源社区源链接 |
 |---|---|---|---:|---|
@@ -149,3 +162,59 @@
 
 - **跨架构零改动直跑（4 核）**：`Llama-3.2-3B-Q4_K_M`（`pp2K 2,269.1 / tg96 47.87 / B8 309.36 t/s`）、`Qwen2.5-3B-Q4_K_M`（`pp2K 2,211.7 / tg96 47.85 / B8 320.28 t/s`）、`Qwen3-0.6B-Q4_K_M`（`pp512 7,372.8 / tg128 161.05 t/s`）、`OLMoE-1B-7B-Q4_K_M`（`pp2K 3,465.5 / tg96 117.24 / 1K+128 B8 176.96 t/s`）。
 - **`1/2/4-Core` 运行时切核共存（同一份 GGUF，`CV84X6_CORE_LIST`）**：`Qwen3.5-4B` `4/2/1` 核 Decode 分别达 **`34.80 / 27.74 / 15.61 t/s`**（2 核达 4 核 `79.7%`）；与 1-core CV BModel 满载混跑时，`CV84X6_CORE_LIST=2,3` 使 CV Max 尾延迟从 `255.99 ms` 收敛至 `38.64 ms`（`6.6×`），65 秒连续压测 0 死锁、0 错帧。
+
+---
+
+## 7. 端侧新家族全栈实测（MiniCPM5 / MiniCPM-V-4.7-1B / Gemma-4 E2B & E4B）
+
+> 全部文本与连续合批配置均在 64GB CV84X6 EVB 上 4 核 NPU 100% 融合（`fallback=0`），通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验与多槽零串扰核验。
+
+### 7.1 `MiniCPM5` 与 `MiniCPM-V-4.7-1B`（PR #40，单路 + `CB 1K+128` + 精度 + 多模态）
+
+| 模型（`Q4_K_M`） | 冷加载 | `pp64 / pp512 / pp2048` (t/s) | `tg128` (t/s) | `CB 1K+128` `B=1 / 2 / 4 / 8` TG (t/s) | WikiText-2 PPL (CPU vs NPU, `ΔPPL`) | 64 步 LogitCos / Top-1 | 1024 MiB 投毒 |
+|---|---:|---:|---:|---:|---|---:|:---:|
+| **`MiniCPM5-1B`** | `1.20 s` | `5,932.4 / 5,939.1 / 5,332.6` | **156.18** | `146.69 / 279.51 / 489.44 /` **`785.04`** | 64c: `30.1020` vs `29.9630` (**`-0.46%`**) | `0.999448` / `62/64` | **64/64 PASS** |
+| **`MiniCPM5-2B`** | `1.95 s` | `2,413.9 / 2,836.9 / 2,595.8` | **64.55** | `61.41 / 118.98 / 217.32 /` **`368.24`** | 16c: `16.6102` vs `16.5795` (**`-0.19%`**) | `0.999168` / `62/64` | **64/64 PASS** |
+| **`MiniCPM-V-4.7-1B`** | `1.50 s` | `4,151.2 / 7,097.2 / 6,615.7` | **130.65** | `136.14 / 240.27 / 406.14 /` **`624.91`** | 16c: `19.6838` vs `19.6345` (**`-0.25%`**) | `0.998403`（N-tail `0.9994–0.9999`） | **64/64 PASS** |
+| **`MiniCPM5-15B-A2.5B`** | `6.95 s` | `566.8 / 1,661.0 / 1,568.6` | **58.85** | `56.75 / 72.34 / 83.87 /` **`135.39`** | 32c: `8.6411` vs `8.5827` (**`-0.68%`**) | `0.994251` / `61/64`（片上 vs Host `0.99938`） | **64/64 PASS** |
+
+- **多模态视觉编码（`MiniCPM-V-4.7-1B` + `mmproj-model-f16.gguf`，输入 `616×336`）**：8 核 ARM CPU 需 `190,506.5 ms`（190.5 s），4 核 NPU 冷启 `951.3 ms` / 热态 **`659.2 ms`**（**`289.0×` 加速**），68,608 维特征对比 CPU 余弦 **`0.999816`**（`0 NaN`）。
+- **`1/2/4-Core` 动态切核**：`MiniCPM-V-4.7-1B`（`vocab=248094` 非对齐）`63.53 / 102.39 / 124.84 t/s`；`MiniCPM5-15B-A2.5B` `25.06 / 39.15 / 52.72 t/s`（全核宽 `fallback=0`）。
+
+### 7.2 `Gemma-4-E2B-it` 与 `Gemma-4-E4B-it`（PR #41，4 仓库全栈 + CB + Vision/Audio + MTP）
+
+#### 7.2.1 文本单路性能、零 ION Host PLE 省显存与精度（对比同源 CPU 基线）
+
+| 仓库与量化 | 冷加载 | NPU 权重 ION / Host 零 ION 节省 | `pp64 / pp512 / pp2048` (t/s) | `tg128` (t/s) | WikiText-2 PPL (NPU vs CPU, `ΔPPL`) | 64 步全 262K 词表 Cos / Top-1 | 1024 MiB 投毒 |
+|---|---:|---:|---:|---:|---|---:|:---:|
+| **`ggml-org` E2B (`Q4_0`)** | `2.87 s` | `1,435.4` / 省 `1,668 MiB` | `2,448.8 / 3,703.8 / 3,538.4` | **61.88** | `65.56` vs `65.36` (**`+0.30%`**) | **`0.999655`** / `63/64` | **PASS** |
+| **`ggml-org` E2B (`Q8_0`)** | `3.18 s` | `2,343.0` / 省 `2,788 MiB` | `1,871.7 / 4,076.4 / 3,947.5` | **41.16** | `205.78` vs `206.45` (**`-0.32%`**) | **`0.999932`** / `63/64` | — |
+| **`unsloth` E2B (`Q4_K_M`)** | `3.00 s` | `1,541.0` / 省 `1,756 MiB` | `2,410.1 / 4,271.6 / 4,100.2` | **60.68** | `208.19` vs `209.40` (**`-0.57%`**) | **`0.999812`** / `62/64` | — |
+| **`ggml-org` E4B (`Q4_0`)** | `4.13 s` | `2,851.8` / 省 `2,192 MiB` | `1,373.7 / 2,263.8 / 2,181.9` | **34.18** | `41.13` vs `41.02` (**`+0.27%`**) | **`0.999699`** / `62/64` | **PASS** |
+| **`ggml-org` E4B (`Q8_0`)** | `4.77 s` | `4,788.9` / 省 `3,536 MiB` | `1,007.1 / 2,158.3 / 2,152.1` | **21.73** | `77.50` vs `77.14` (**`+0.48%`**) | **`0.999812`** / **`64/64`** | **PASS** |
+| **`unsloth` E4B (`Q4_K_M`)** | `4.31 s` | `3,155.2` / 省 `2,208 MiB` | `1,323.4 / 2,233.6 / 2,157.2` | **32.07** | `80.05` vs `80.37` (**`-0.39%`**) | **`0.999506`** / `63/64` | **PASS** |
+
+> 注：以上四仓均为 instruct 对话版，在无对话模板的纯 WikiText-2 文本上 CPU 基线 PPL 处于 41–209 区间；NPU 与同源 CPU 相对误差全部收敛在 `<= 0.48%`（64 步全 262,144 词表余弦 `0.999506–0.999932`）。对于 `unsloth` 含 `Q2_K`/`IQ1_*`/`IQ2_*`/`TQ*` 的超低比特动态配方，后端自动安全回退 CPU 执行，绝不静默错算。
+
+#### 7.2.2 `Gemma-4` 连续批处理（`llama-batched-bench`，`1K+128`，`-c 10240`，1-Launch 4 核 NPU）
+
+| 模型 | `B=1` TG (t/s) | `B=2` TG (t/s) | `B=4` TG (t/s) | **`B=8` TG (t/s)** | `B=8` PP (t/s) | `B=8 / B=1` 扩展比 |
+|---|---:|---:|---:|---:|---:|---:|
+| **`ggml-org` E2B (`Q4_0`)** | 57.96 | 107.98 | 197.99 | **342.82** | 3,248.18 | **5.91×** |
+| **`unsloth` E2B (`Q4_K_M`)** | 56.92 | 105.07 | 194.89 | **335.99** | 3,130.42 | **5.90×** |
+| **`ggml-org` E4B (`Q4_0`)** | 32.39 | 62.24 | 110.84 | **188.20** | 1,614.33 | **5.81×** |
+| **`unsloth` E4B (`Q4_K_M`)** | 31.03 | 59.17 | 106.41 | **178.65** | 1,801.04 | **5.76×** |
+| **`ggml-org` E4B (`Q8_0`)** | 21.11 | 40.02 | 76.78 | **134.47** | 1,761.08 | **6.37×** |
+
+- **多槽零串扰 & `1/2/4-Core` 绑核**：`llama-server --parallel 4` 4 路并发独立提问 `4/4` 零串扰；`ggml-org` E2B `Q4_0` `1 / 2 / 4` 核 Decode 分别达 **`29.47 / 49.68 / 63.22 t/s`**（`pp512` `2,333 / 3,465 / 4,270 t/s`）。
+
+#### 7.2.3 `Gemma-4` 全模态（Vision `gemma4v` + Audio `gemma4a`）与 Assistant MTP（`--spec-type draft-mtp --spec-draft-n-max 4`）
+
+| 能力 | 组合 | 实测耗时 / 吞吐 | 加速比 / 接受率与核验说明 |
+|---|---|---|---|
+| **Vision (`gemma4v`)** | E2B / E4B `Q4_0` + `mmproj BF16` | 图像编码 **`2,715 ms`**（E2B） / **`2,814 ms`**（E4B） | 16 层 ViT 837 节点 100% 4 核 NPU 融合；相对 CPU（`>150 s`）**`>55×` 加速**，准确识别 IDE 源码截图 |
+| **Audio (`gemma4a`)** | E2B / E4B `Q4_0` + `mmproj BF16` | 5 s 语音编码 **`14,314 ms`**（E2B） / **`16,248 ms`**（E4B） | 相对 CPU（`32,233 ms`）**`2.25×` 加速**，准确转写中文语音 |
+| **Assistant MTP** | E2B `Q4_0` + MTP `Q4_0` | **`78.73 tok/s`**（`fallback=0`） | 较单模型 `61.88 t/s` **`+27.2%`**，接受率 `90/146 (61.6%)` |
+| **Assistant MTP** | E2B `Q8_0` + MTP `Q8_0` | **`68.19 tok/s`**（`fallback=0`） | 较单模型 `41.16 t/s` **`+65.7%`**，接受率 `92/134 (68.7%)` |
+| **Assistant MTP** | E4B `Q4_0` + MTP `Q4_0` | **`58.13 tok/s`**（`fallback=0`） | 较单模型 `34.18 t/s` **`+70.1%`**，接受率 `90/146 (61.6%)` |
+| **Assistant MTP** | E4B `Q8_0` + MTP `Q8_0` | **`44.57 tok/s`**（`fallback=0`） | 较单模型 `21.73 t/s` **`+105.1% (2.05×)`**，接受率 `90/140 (64.3%)` |
