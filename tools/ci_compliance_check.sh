@@ -7,7 +7,7 @@
 #   1. VERSION SemVer validity (and exact tag == "v<VERSION>" in release mode).
 #   2. Apache-2.0 LICENSE and NOTICE presence and non-emptiness.
 #   3. Zero hardcoded model-architecture / model-type branching in src/ and include/.
-#   4. Zero local-path, private-IP, secret-token, or internal-ticket leakage.
+#   4. Zero local-path, private-IP, secret-token, internal-ticket, or disallowed-term leakage.
 #   5. Optional libggml-cv84x6.so NEEDED & 22-symbol libbmlib ABI allowlist audit.
 #   6. Optional .deb directory audit confirming no CI stub files are bundled.
 set -euo pipefail
@@ -247,6 +247,7 @@ re_secret = re.compile(
     r")"
 )
 re_ticket = re.compile(r"\b([A-Z]{2,5})-([0-9]{3,})\b")
+re_forbidden_term = re.compile(r"[cC]90[6]")
 
 # Standard technical prefixes that match [A-Z]{2,5}-[0-9]{3,} legitimately.
 ALLOWED_TICKET_PREFIXES = {
@@ -292,6 +293,10 @@ for rel in sorted(files_to_scan):
                 violations.append(
                     f"{rel}:{lineno}: internal ticket identifier '{m.group(0)}' leaked"
                 )
+        if re_forbidden_term.search(line):
+            violations.append(
+                f"{rel}:{lineno}: disallowed coprocessor codename detected (use 'TPU协处理器' / 'TPU coprocessor')"
+            )
 
 if violations:
     print("Hygiene / leakage violations detected:", file=sys.stderr)
@@ -300,7 +305,7 @@ if violations:
     sys.exit(1)
 PY
 then
-    pass "Zero leaked local paths, private IPs, hardcoded credentials, or internal ticket IDs"
+    pass "Zero leaked local paths, private IPs, hardcoded credentials, internal ticket IDs, or disallowed codenames"
 else
     fail "Repository hygiene / secret / path leakage check failed"
 fi
