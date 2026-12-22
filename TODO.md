@@ -1,0 +1,99 @@
+# TODO.md — `cv84x6-gguf-jit` 演进路线图与模型生态适配清单
+
+本文件维护 `cv84x6-gguf-jit` 面向多 GGML 前端与全类别模型的适配路线图。所有适配严格遵循 [AGENTS.md](AGENTS.md) 红线：**零外部编译器依赖（0 `tpu-mlir` / 0 `libbmrt.so`）、零侵入上游前端源码、纯拓扑 DAG 通用融合（0 模型名硬编码）、严格无损精度**。
+
+> **状态图例**：`[x]` 已完成并合入 `main` · `[-]` 进行中 · `[ ]` 待启动 / 排期中 · `[~]` 暂缓（仅评估）
+> **经验沉淀约定**：每完成一项算子适配、性能优化或前端接入，执行者须同步勾选本表并将实测验证的经验沉淀至 [`skills/`](skills/README.md)。
+
+---
+
+## 总览：模型大类覆盖目标与优先级
+
+| 优先级 | 前端 / 生态 | 覆盖模型大类 | 目标状态 |
+|---|---|---|---|
+| **P0** | **`llama.cpp`** | 全 8 大模型类别（Dense LLM / Sparse MoE & Hybrid SSM-GDN / VLM 图像视频 / 因果与双向 Embedding & Rerank / 音频与 ASR 多模态 / 原生 LLM-TTS / Encoder-Decoder / Diffusion LLM） | **高优推进中** |
+| **P1** | **`whisper.cpp`** | 离线语音识别 ASR（Whisper Tiny / Base / Small / Medium / Large-v3-Turbo，与 P0 共享 1D Conv + 双向 Encoder + Cross-Attention 原语） | **高优推进中** |
+| **P2** | **`stable-diffusion.cpp`** | AIGC 文生图 / 图生图 / 视频生成（阶段 A：DiT Transformer 主干 Flux / SD 3.5 / Qwen-Image / Z-Image / Wan；阶段 B：VAE / UNet 2D Conv + GroupNorm + Upsample） | **排队接力** |
+| **P3** | **非 GGML 轻量固定形状小模型**（如 ONNX Runtime EP） | 轻量固定形状 CV 检测分割 / OCR / 非 LLM 轻量 TTS | **暂缓（仅做后续运行效率评估，动态 JIT 对极小固定形状模型收益预计偏弱）** |
+
+---
+
+## P0：`llama.cpp` 生态全类别模型深度覆盖
+
+### P0.1 后端健壮性基座、上游自动测试入 CI 与通用兼容雷达
+- [-] 修复 `execute_single_op_fallback()` 与 `supports_op()` 5 处上游单算子契约缺陷（`GGML_OP_ROPE` `op_params` 布局对齐、`GGML_OP_IM2COL` 1D 越界保护、`GGML_OP_FLASH_ATTN_EXT` `kv_rows` 校验、非连续视图/广播声明收紧、Host mock 非空虚拟基址）
+- [-] 将上游 `llama.cpp v1.2.0` 6 套后端插件自动测试（`test-backend-tensor` / `test-backend-sched` / `test-backend-sampler` / `test-backend-ops` / `test-llama-archs` / `test-mtmd-model`）正式并入 `.github/workflows/{ci,release-gate}.yml`
+- [-] 上游化纯标准库、脱敏通用的热门 GGUF 拓扑兼容扫描脚本 `tools/gguf_compat_radar.py`
+
+### P0.2 双向 Encoder 家族与首批高 ROI 通用拓扑原语
+- [-] **双向 Encoder（BERT / RoBERTa / BGE / ModernBERT / Nomic / Jina Embedding & Reranker）**：
+  - [ ] 非因果全注意力（Bidirectional Flash Attention）4 核融合与动态掩码
+  - [ ] 标准 LayerNorm（含可选 bias）+ Post-Norm / Pre-Norm 纯拓扑识别
+  - [ ] 句向量 `CLS` / `MEAN` / `LAST` / `RANK` 池化零回退闭环与真机余弦/吞吐验证
+- [-] **首批高 ROI 通用 LLM/Hybrid/MoE 原语补齐**：
+  - [ ] 门控短卷积原语（Gated `shortconv`，覆盖 LFM2 / LFM2-MoE / LFM3 等轻量混合架构，与因果 Conv1d 基础设施复用）
+  - [ ] 并行 Dense + Sparse MoE 双分支 FFN 融合原语（无架构名分支，纯 DAG 拓扑自动识别）
+  - [ ] 无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）双 RoPE 参数协同融合
+
+### P0.3 音频多模态、TTS、Encoder-Decoder、Diffusion LLM 与剩余量化类型
+- [ ] **音频 / ASR 多模态投影器（`llama-mtmd-cli` / `llama-server` 音频编码器）**：复用 P1 1D Conv + 双向 Transformer Encoder 原语，支持 Whisper-Audio / Qwen2-Audio / Ultravox 类音频前缀零回退编码
+- [ ] **原生 LLM-TTS 管线**：验证并补齐 OuteTTS / SparkTTS / Orpheus / Kokoro-GGUF 等音频 token 生成及声学解码拓扑缺口
+- [ ] **Encoder-Decoder（T5 / Flan-T5 / BART 类）**：复用 P1 Cross-Attention + 相对位置偏置（Relative Position Bias）原语，打通 `llama.cpp` 编解码器全图融合
+- [ ] **Diffusion LLM（双向去噪语言模型，如 LLaDA / Dream 类）**：复用 P0.2 非因果双向注意力与掩码迭代采样路径，实现多步去噪 4 核静态命令复用
+- [ ] **高频长尾量化无损支持**：按需补齐 `MXFP4`、`Q2_0`、`Q2_K` 无损在线解包与重排（遵循零二次量化原则）
+
+### P0 8 大模型类别当前覆盖进度表
+
+| # | 模型大类 | 代表架构 / 能力 | 状态 | 备注 |
+|---|---|---|---|---|
+| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 / Mistral / DeepSeek-R1-Distill | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批与 `1/2/4-core` 绑核 |
+| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B | `[x]` | 1-Launch `GDMA_gather` + GDN 环缓 + QSA/HC/0-ION Host PLE + MTP |
+| 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 |
+| 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni（已支持）；双向 BERT/BGE/ModernBERT/Nomic/Jina（适配中） | `[-]` | 因果与多模态向量已合入；双向 Encoder 在 P0.2 收口 |
+| 5 | 音频 / ASR 多模态 | Audio Encoder + Multimodal LLM | `[ ]` | 复用 P1 1D Conv + 双向 Encoder 原语 |
+| 6 | 原生 TTS | LLM-TTS 声学 token 与解码管线 | `[ ]` | 排入 P0.3 |
+| 7 | Encoder-Decoder | T5 / Flan-T5 等编解码器 | `[ ]` | 复用 P1 Cross-Attention 原语 |
+| 8 | Diffusion LLM | 非因果双向去噪 LLM | `[ ]` | 复用 P0.2 双向注意力原语 |
+
+---
+
+## P1：`whisper.cpp` 对接（离线语音识别 ASR）
+
+> 核心策略：与 `llama.cpp` 共享同一套 GGML Backend API v3 动态插件架构，**零修改上游 `whisper.cpp` 源码**，并将 1D Conv、双向 Encoder 与 Cross-Attention 沉淀为跨前端通用 JIT 原语。
+
+- [-] **上游 `whisper.cpp` 动态插件 ABI 对齐与零侵入加载**：
+  - [ ] 校验 `whisper.cpp` 所集成 `ggml` 版本与 `libggml-cv84x6.so` 的 Backend API ABI 兼容性，梳理单一编译配置或兼容胶水边界
+  - [ ] 实现零源码改动加载 `GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so`（`whisper-cli` / `whisper-bench` / `whisper-server`）
+- [-] **共享音频编码器与编解码器通用 JIT 原语**：
+  - [ ] 4 核 NPU 通用 1D Convolution 原语（`stride=1/2`、`padding=1`、GELU 融合、任意梅尔频谱长度）
+  - [ ] 双向 Transformer Encoder 全图融合（LayerNorm + 非因果 Multi-Head Self-Attention + GELU MLP）
+  - [ ] Decoder Masked Self-Attention + **Encoder-Decoder Cross-Attention**（Cross-KV 一次性计算并在自回归解码步全复用）
+- [ ] **EVB 真机端到端验收与性能/精度闭环**：
+  - [ ] 验证 `ggml-tiny` / `ggml-base` / `ggml-large-v3-turbo`（FP16 与 Q5_0/Q8_0 量化）实机推理，与 CPU 参考逐词对比（WER / 文本一致性）
+  - [ ] 完成 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致、`fallback=0`、`1/2/4-core` 绑核与 RTF 加速比记录
+  - [ ] 评估是否将 `whisper-cli` / `whisper-server` 纳入独立或扩展 `.deb` 发行方案
+
+---
+
+## P2：`stable-diffusion.cpp` 对接（AIGC 图像 / 视频生成）
+
+> 核心策略：分两阶段推进——**先打通高复用的 DiT（Diffusion Transformer）主干**（与现有 4 核 Transformer/RoPE/GEMM 复用率最高、算力占比最大），再补齐 VAE/UNet 所需的 2D 卷积与归一化原语，实现零 CPU 瓶颈端到端生成。
+
+### P2-A DiT Transformer 主干全图加速（Flux / SD 3.5 / Qwen-Image / Z-Image / Wan）
+- [ ] 对齐上游 `stable-diffusion.cpp` 的 `ggml` 动态后端加载与 ABI 边界（零修改上游源码）
+- [ ] 补齐 DiT 通用原语：AdaLN-Zero（Timestep 调制 scale/shift/gate）、Joint / MMDiT 双向多头注意力、2D/3D 多轴 RoPE、RMSNorm/LayerNorm 融合
+- [ ] 多步去噪（20–50 steps）静态硬件命令与权重常驻复用，将每步 Host 下发开销压至接近零
+- [ ] 真机验证代表性轻量/中量 DiT 模型（如 FLUX / Z-Image / Qwen-Image 量化 GGUF），完成与 CPU 参考 latent 余弦相似度与单步加速比测试
+
+### P2-B VAE 与传统 UNet 通用 2D 原语（端到端零瓶颈出图）
+- [ ] 4 核 NPU 通用 2D Convolution 原语（支持 `1x1` / `3x3`、`stride=1/2`、非对称 padding，`IM2COL` + 4 核 GEMM 融合或 LMEM 滑窗）
+- [ ] 通用 GroupNorm + SiLU 融合、2D Nearest/Bilinear Upsample、ResNet Block 残差融合与 UNet Cross-Attention
+- [ ] 打通完整文生图管线（Text Encoder + DiT/UNet + VAE Decoder 全程 NPU 加速），覆盖 SD 1.5 / SDXL / Flux VAE
+- [ ] 完成端到端 PSNR / SSIM 与 CPU 参考对照、`1024 MiB` 投毒自检、峰值 ION 内存审计与 `1/2/4-core` 共存验证
+
+---
+
+## P3：非 GGML 轻量固定形状小模型（暂缓 — 仅作后续效率评估）
+
+- [~] **定位说明**：面向轻量固定形状 CV（检测/分割/分类）、OCR、极小非 LLM TTS 等 ONNX 模型（例如 ONNX Runtime Execution Provider）。此类小模型通常算子碎片多、单层计算量小且输入形状固定，动态 JIT 的图分析与单次调度开销占比相对较高，**整体效率往往不如静态离线编译方案**。
+- [~] **后续动作**：暂不投入适配研发；待 P0–P2 主线完成后，择机选取 1–2 个典型小模型做一次轻量定量基准对比（端到端耗时、调度占比、首启延迟 vs 静态编译方案），根据实测数据决定是否立项。

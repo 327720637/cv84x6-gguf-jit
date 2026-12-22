@@ -1,0 +1,73 @@
+---
+name: ggml-frontend-integration
+description: 零侵入对接多 GGML 上游前端（llama.cpp / whisper.cpp / stable-diffusion.cpp）的动态插件 ABI、共享原语复用与上游测试接入经验
+---
+
+# 多 GGML 前端零侵入对接指南
+
+`cv84x6-gguf-jit` 的核心架构优势是：**面向 GGML Backend API 动态插件层编程，而非绑定某一个上层应用**。上游 `llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp` 均共用 GGML 张量计算图抽象，因此底层 4 核 NPU 原语可跨前端高度复用。
+
+---
+
+## 1. 零侵入动态插件接入标准
+
+1. **严禁修改上游源码**：
+   - 上游前端必须以 `-DGGML_BACKEND_DL=ON` 构建，运行时通过 `GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so` 动态 `dlopen` 加载插件（入口 `GGML_BACKEND_DL_IMPL`）。
+   - 若上游某版本在动态后端发现或算子接口上存在确凿 Bug，应先核实是否可在插件侧通过图匹配/安全回退解决；确实属于上游通用缺陷时，才按上游贡献指南向上游提独立合规 PR，本仓库仍保持零源码入侵。
+2. **严格遵守 22 符号 `libbmlib.so.0` ABI 白名单与 `RUNPATH` 隔离**：
+   - 插件直接 `NEEDED` 仅允许 `libggml-base.so.*`、`libbmlib.so.0` 及系统标准库（0 `libbmrt.so`、0 `libgomp.so`）；
+   - `packaging/ci_bmlib_stub/allowed_bmlib_symbols.txt` 锁定全部 22 个无版本 `libbmlib` 符号，每次构建均由 `tools/ci_compliance_check.sh --plugin ...` 强制审计；
+   - 发版路径严格隔离在 `/opt/sophon/cv84x6-llama-cpp/{bin,lib}`（`RUNPATH=$ORIGIN`），严禁写入系统 `/usr/lib` 或 `/etc/ld.so.conf.d/`。
+
+---
+
+## 2. 多 GGML 前端 ABI 对齐核查清单
+
+对接 `whisper.cpp` 或 `stable-diffusion.cpp` 时，不同上游仓嵌入的 `ggml` 提交版本可能略有差异，开工前**必须**先核查以下 5 项：
+
+1. **`GGML_BACKEND_API_VERSION` 与插件导出符号**：确认上游 `ggml-backend-impl.h` 中的注册结构体字段顺序与 `ggml_backend_reg_t` 版本号是否与当前 `src/ggml_backend_cv84x6.cpp` 一致。
+2. **`enum ggml_op` 与 `enum ggml_type` 枚举值**：绝不硬编码枚举整数，始终通过编译期头文件枚举名引用，并检查新前端是否使用尚未在 `supports_op()` 中显式处理的算子（如 `CONV_1D`、`CONV_2D`、`GROUP_NORM`、`UPSCALE`、`REL_POS`、`TIMESTEP_EMBEDDING`）。
+3. **`op_params` 字节布局**：不同 `ggml` 版本偶有调整 `op_params` 字段位置（典型案例：`llama.cpp v1.2.0` 的 `GGML_OP_ROPE` 新增 `op_params[3] = no_trunc`）。对接每个新前端必须对照目标 `ggml` 源码核验所用算子的 `op_params` 索引。
+4. **自定义 Buffer Type 与权重分面重排**：
+   - 在 `ggml_backend_buffer_type` 回调中透明完成权重重排（`set_tensor`），确保前端无需感知 CV84X6 私有 ION 分面布局；
+   - 若前端在权重加载后仍尝试通过 `get_tensor` 读回部分元张量，必须保证反向还原或仅对只读权重启用重排布局。
+5. **ARMv8.2-A CPU 回退编译标志**：CV84X6 5.10 内核 `/proc/cpuinfo` 的 `Features` 字段为空，编译任意上游前端（`llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp`）时均需显式传入：
+   ```bash
+   -DGGML_BACKEND_DL=ON -DGGML_NATIVE=OFF -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod
+   ```
+
+---
+
+## 3. 跨前端通用原语复用地图
+
+新增原语时应优先放入 `src/jit_*.cpp` 通用层，禁止写成某单个前端的私有逻辑：
+
+| 通用原语 | 复用前端与模型类别 |
+|---|---|
+| 4 核 `dq2`/BF16 矩阵乘 + 小批量转置 64-Lane `sMM2` | 全部前端（LLM / MoE / ViT / Whisper / DiT / VAE） |
+| 1D Convolution（`stride=1/2`, GELU/SiLU） | `whisper.cpp`（Mel 编码器）、`llama.cpp`（Audio 多模态编码器 / Mamba-GDN-LFM 短卷积） |
+| 双向 Transformer Encoder（非因果 FA + LayerNorm） | `llama.cpp`（BERT/BGE/ModernBERT Embedding & Rerank、Audio Encoder、Diffusion LLM）、`whisper.cpp`（Audio Encoder）、`stable-diffusion.cpp`（Text Encoder / DiT） |
+| Encoder-Decoder Cross-Attention + Cross-KV 复用 | `whisper.cpp`（ASR 解码器）、`llama.cpp`（T5 / Flan-T5）、`stable-diffusion.cpp`（UNet / DiT 文本条件注入） |
+| 2D Convolution（`IM2COL` + 4 核 GEMM）+ GroupNorm + Upsample | `stable-diffusion.cpp`（VAE / UNet）、`llama.cpp`（ViT Patch Embedding） |
+| AdaLN-Zero + 2D/3D 多轴 RoPE + 多步静态命令复用 | `stable-diffusion.cpp`（Flux / SD 3.5 / Qwen-Image / Z-Image / Wan DiT）、`llama.cpp`（多模态 2D/3D RoPE） |
+
+---
+
+## 4. 上游自动测试套件与无实机 CI 流水线
+
+- **`llama.cpp` 6 套原生后端插件测试**：
+  1. `test-backend-tensor`：Buffer 生命周期与张量读写契约；
+  2. `test-backend-sched`：多后端图切分与调度器协同；
+  3. `test-backend-sampler`：全栈后端采样链对齐；
+  4. `test-backend-ops`（`support` + `test`）：逐算子 `supports_op()` 与单算子数值一致性（抓 `op_params` 漂移与越界最有效）；
+  5. `test-llama-archs`：零权重假图验证核心架构全图匹配；
+  6. `test-mtmd-model`：多模态视觉/音频投影器图匹配验证。
+- **扩展到 `whisper.cpp` / `stable-diffusion.cpp` 时的推荐做法**：优先在宿主机借助零硬件合成微型模型（类似 `tools/gen_synthetic_gguf.py`）先验证 `fallback=0`、G2 ISA 审计与 G3 ISA 仿真，再上 EVB 做真实社区权重精读与性能验收。
+
+---
+
+## 5. 增量前端对接记录（由后续 PR 自动追加）
+
+> 每次完成新前端对接或上游版本升级，请按 `- **[日期 / 前端]** 上游提交/ABI 版本 -> 复用与新增原语 -> 踩坑与解决 -> 真机验证摘要` 追加在下方。
+
+- **[初始基线沉淀]** 已完成零改动对接上游 `ggml-org/llama.cpp v1.2.0`（commit `7b923e60`）与 `v1.0.0` 双 `arm64` `.deb` 发行流水线；下一步推进 `whisper.cpp`（P1）与 `stable-diffusion.cpp`（P2）。

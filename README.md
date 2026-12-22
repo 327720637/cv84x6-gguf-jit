@@ -5,8 +5,10 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **`llama.cpp` 零�
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改上游 `llama.cpp v1.2.0` 源码**，在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`），现场 JIT 生成 `1/2/4` 核 TIU/GDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
+> - **演进路线图与 P0/P1/P2/P3 模型生态适配清单** → [TODO.md](TODO.md)
 > - **已测社区模型源链接、单路 / 1–8 路并发性能与精度汇总** → [MODELS.md](MODELS.md)
-> - **给 Code Agent 的架构导览、硬件红线、构建测试与开发提示词** → [AGENTS.md](AGENTS.md)
+> - **给 Code Agent 的架构导览、硬件红线、构建测试与经验沉淀契约** → [AGENTS.md](AGENTS.md)
+> - **面向 Code Agent 的算子适配 / 性能优化 / 多前端对接实战经验库** → [skills/README.md](skills/README.md)
 > - **深度跨架构性能分析与带宽边界审计** → [docs/cross-architecture-performance.md](docs/cross-architecture-performance.md) · [docs/lossless-performance.md](docs/lossless-performance.md)
 
 ---
@@ -195,7 +197,9 @@ docs/             Release 测试与无实机 CI 流程手册（docs/release-test
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 打包流水线（release-gate.yml）
 VERSION           唯一版本源（SemVer，当前 1.0.0）
 packaging/        双 arm64 .deb 打包（build_debs.sh）、22 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
-AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线与 Release 测试/发版规范
+AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
+TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
+skills/           面向 Code Agent 的算子适配、性能优化与多 GGML 前端对接实战经验库（随 PR 持续自动沉淀）
 MODELS.md         已测开源社区模型源链接、性能（单路 + 1-8 路并发）与精度总表
 LICENSE / NOTICE  Apache-2.0 开源协议与第三方许可声明
 ```

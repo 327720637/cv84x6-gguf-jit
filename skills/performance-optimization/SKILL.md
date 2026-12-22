@@ -1,0 +1,77 @@
+---
+name: performance-optimization
+description: CV84X6 4 核 NPU 性能优化方法论、已验证正向提速范式与已证伪负向对照避坑录
+---
+
+# CV84X6 性能优化实战指南
+
+本技能沉淀 `cv84x6-gguf-jit` 在 CV84X6（BM1684X2）上达成单流、1–8 路连续合批、Sparse MoE、多模态 ViT 与 Hybrid 长上下文极致性能的实战打法，以及**实测无效/反降速的负向教训**。
+
+---
+
+## 1. 铁律：先算 Roofline，再看微秒瀑布，最后写代码
+
+1. **物理带宽上限**：CV84X6 理论 DDR 峰宽 **`136.53 GB/s`**（128-bit × 8533 MT/s）。
+2. **先算理论极限**：优化任意 Decode/Prefill 路径前，先按每步实际读取的权重字节 + KV 字节 + 激活读写字节计算理论带宽时间下限 `T_bw = Bytes / 136.53 GB/s`：
+   - 若实测带宽利用率已达 `75%–85%+`，继续压单算子微指令收益极低，应立刻把重心转向**降低每次发射的同步往返次数**、**提高小批量权重复用**或**减少无谓 DDR 中间落盘**；
+   - 若实测远低于带宽墙，用微秒级分段打点（Host 填指 / `MULTI_FULLNET` 发射同步 / 单层 Attention / FFN / MoE 路由 / 采样）定位真正大头，绝不拍脑袋盲改。
+3. **正式基准测试纪律**：
+   - 性能数据必须在**关闭 `CV84X6_POISON_ION_MIB`**、关闭调试回读探针、明确标注 `--cache-ram 0` 与原生二进制版本的前提下测得；
+   - 严禁以有损降精度换取吞吐数字。
+
+---
+
+## 2. 已验证的高收益通用正向优化范式
+
+### 2.1 消除 Host-NPU 同步发射往返（Launch Overhead 压榨）
+- **背景**：每次 `sg_api_multi_fullnet` 同步提交往返开销约 `~200–250 us`。在 40 层 MoE 模型上，若每层回 ARM 侧读取路由 ID 再重发一次，仅 41 次同步往返就会吃掉 `~9.35 ms/tok`（占整步 30%！）。
+- **通用解法**：
+  - **片上精确迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码**：在 NPU 侧直接完成路由器 Top-K 选择、专家地址查表与权重搬运，将整步发射次数从 `L+1` 次压降至 `1` 次（参见 `src/jit_moe.cpp`、`src/expert_gather.hpp`）；
+  - **静态命令复用（`PatchTable` + `StaticProgram`）**：多步/多层结构相同但仅变地址或步长的子图，预编一次指令模板，运行期仅 patch 45-bit 地址与偏移，将 Host JIT 准备时间趋近于 `0`（参见 `src/static_program.hpp`、`src/moe_program.hpp`）；
+  - **多步/长序列合并发射**：在 Qwen4 优化中将连续合批 NPU 发射次数压缩 **`8.08×`**，直接带来 `B=2/4/8` 连续合批 **`1.87× / 1.54× / 1.22×`** 净提速。
+
+### 2.2 小批量（`M = 2..16`）权重复用与 64-Lane 转置 `sMM2`
+- **背景**：Continuous Batching（`B=2..8`）或短窗口校验（MTP `K+1`）处于 Memory-Bound 到 Compute-Bound 的过渡区；若沿用 `M=1` 向量矩阵路径逐行循环，会重复读权重 `B` 次，吞吐几乎无法随并发线性放大。
+- **通用解法**：对 `M <= 16` 的小批量矩阵乘采用**转置 64-Lane `sMM2` 分块策略**，单次加载权重同时服务全部 `B` 条流，配合 16 无冲突 KV Tag 与多流全重叠 FP32 Flash Attention，让 `B=8` 总吞吐相比单流实现数倍放大。
+
+### 2.3 LMEM 原地融合与 DDR 往返消减
+- **层间与算子内融合**：将 `RMSNorm -> QKV/GateUp`、`Residual Add -> RMSNorm`、`SiLU * Up -> Down`、RoPE + KV 写入尽可能留在 LMEM 内闭环完成，消除中间张量回写 DDR 再读回的 2 倍带宽浪费。
+- **零 F32 往返输入与全栈 NEON BF16 采样**：直接承接 `GET_ROWS` 嵌入输出与采样链（`top_k`/`top_p`/`min_p`/`temp`/`dist`），避免 `llama.cpp` 在后端边界做多余的 `BF16 -> FP32 -> D2S -> S2D` 往返（参见 `src/sampling_prefix.hpp`、`src/bf16_neon.hpp`、`src/embedding_rows.hpp`）。
+- **循环态紧凑化**：GDN/SSM 持久状态采用 3-Slot 环缓 + BF16 持久态（保留环境变量 `CV84X6_GDN_FP32_STATE=1` 作精度对照开关），兼顾无损精度与状态读写带宽减半。
+
+### 2.4 量化无损压缩与多线程冷加载优化
+- **2B 对称 Scale（`Q4_0` / `Q8_0`）**：对称量化零点恒为 0，重排时省略冗余常量 zero-point，在不改变任何 1 bit 数学结果的前提下直接削减 DDR 带宽读取量。
+- **Prefill 零拷贝 + 64-Lane Scatter-Reduce（MoE）**：Prefill 阶段按激活专家分桶批处理，避免对每个 token 重复加载同一专家权重，同时在回写聚合时使用 64-Lane Scatter-Reduce。
+- **Host 侧 0-ION 查表与冷加载**：
+  - 超大低频嵌入表（如 PLE Engram）留在 Host 侧 `mmap` 0-ION 查表，使用 **8 线程排序去重查表 + 零分配 LUT 重排** 避免多线程随机页缺页竞争；
+  - 配合 `CV84X6_LOOKUP_WARM_MIB` 与多线程分面重排，可将 35B MoE 冷加载时间从 `~33.6s` 压降至 `~20.5s`。
+
+### 2.5 多模态 ViT 动态分辨率 1-Template 与同网格合批
+- 将任意分辨率 ViT 统一为单一可 Patch 指令模板（1-Template），避免分辨率变化触发反复重编译；
+- 多图同网格输入自动按 `B=4` 合批执行并流式加载 ION，显著压低多图 VLM 首字延迟。
+
+---
+
+## 3. 已验证负向对照避坑录（切勿重踩！）
+
+以下方向均已在 CV84X6 真机上实测并被数据证伪，后续开发请直接绕行：
+
+1. **SFU `Rsqrt` + 1-Step Newton-Raphson 替代现有归一化路径**：
+   - **实测结果**：单步反而**变慢 `+18.9 us`**，且增加指令链复杂度与数值微漂风险；
+   - **结论**：保留现有 16-Lane 精确 RMSNorm 融合实现，不改走 SFU 手写 NR。
+2. **MoE Wave 0 并行切分不均导致 `/8` 气泡**：
+   - **实测结果**：若专家分桶未按负载均衡调度或首波同步点设置过密，8 个激活专家在 4 核上会出现显著尾延迟气泡；
+   - **结论**：MoE 优化务必核查 4 核实际工作量均衡度与同步屏障密度，切勿把串行小算子夹在专家 GEMM 之间。
+3. **跨分组强行合并不同 FP16 Scale（如 `gs=32 -> gs=128` 有损折叠）**：
+   - **实测结果**：虽可减少 Scale 字节，但本质是有损二次量化，会破坏无损底线与 PPL；
+   - **结论**：**严格禁止**。仅允许零误差无损压缩（如对称格式省去常量零点）。
+4. **对极小固定形状模型硬套动态 JIT**：
+   - **架构判断**：当单模型计算量极小且固定形状时（例如极轻量 CV/OCR 小网络），图匹配 + 指令下发与同步往返占比远高于 NPU 实际计算收益；此类场景应先测算 Launch 占比再决定是否采用动态 JIT。
+
+---
+
+## 4. 增量性能优化记录（由后续 PR 自动追加）
+
+> 每次完成性能优化（无论正收益还是负向证伪），请按 `- **[日期 / 主题]** 瓶颈定位 -> 优化手段 -> 同板 A/B 实测结果（含精度/投毒校验） -> 适用范围` 追加在下方。
+
+- **[初始基线沉淀]** 汇总 PR #12–#45 跨 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4 / ViT / 连续合批的实硅 Roofline 与消融结论；完整历史数据见 [docs/cross-architecture-performance.md](../docs/cross-architecture-performance.md) 与 [docs/lossless-performance.md](../docs/lossless-performance.md)。
