@@ -1,5 +1,5 @@
 /*
- * Link-only 22-symbol ABI stub for libbmlib.so.0 (CI / QEMU dlopen check only).
+ * Link-only 24-symbol ABI stub for libbmlib.so.0 (CI / QEMU dlopen check only).
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -13,6 +13,13 @@
 
 #define STUB_EXPORT __attribute__((visibility("default")))
 
+STUB_EXPORT bm_status_t bm_dev_getcount(int *count) {
+    if (count != NULL) {
+        *count = 0;
+    }
+    return BM_ERR_FAILURE;
+}
+
 STUB_EXPORT bm_status_t bm_dev_request(bm_handle_t *handle, int devid) {
     (void)devid;
     if (handle != NULL) {
@@ -23,6 +30,13 @@ STUB_EXPORT bm_status_t bm_dev_request(bm_handle_t *handle, int devid) {
 
 STUB_EXPORT void bm_dev_free(bm_handle_t handle) {
     (void)handle;
+}
+
+STUB_EXPORT bm_status_t bm_get_misc_info(
+    bm_handle_t handle, struct bm_misc_info *pmisc_info) {
+    (void)handle;
+    (void)pmisc_info;
+    return BM_ERR_FAILURE;
 }
 
 STUB_EXPORT bm_status_t bm_malloc_device_byte_u64(

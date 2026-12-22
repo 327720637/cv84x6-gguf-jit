@@ -1,6 +1,6 @@
 /*
  * Clean-room minimal C ABI declarations for CI link-only cross-compilation
- * and symbol-resolution checks against libbmlib.so.0 (22 unversioned symbols).
+ * and symbol-resolution checks against libbmlib.so.0 (24 unversioned symbols).
  *
  * SPDX-License-Identifier: Apache-2.0
  *
@@ -48,8 +48,27 @@ typedef struct {
     uint64_t reserved[2];
 } bm_heap_stat_byte_t;
 
+struct bm_misc_info {
+    int pcie_soc_mode; /* 0: PCIe EP, 1: SoC */
+    int ddr_ecc_enable;
+    long long ddr0a_size;
+    long long ddr0b_size;
+    long long ddr1_size;
+    long long ddr2_size;
+    unsigned int chipid;
+    int tpu_core_num;
+    unsigned long chipid_bit_mask;
+    unsigned int driver_version;
+    int domain_bdf;
+    int board_version;
+    int a53_enable;
+    int dyn_enable;
+};
+
+bm_status_t bm_dev_getcount(int *count);
 bm_status_t bm_dev_request(bm_handle_t *handle, int devid);
 void bm_dev_free(bm_handle_t handle);
+bm_status_t bm_get_misc_info(bm_handle_t handle, struct bm_misc_info *pmisc_info);
 
 bm_status_t bm_malloc_device_byte_u64(
     bm_handle_t handle, bm_device_mem_u64_t *pmem, unsigned long long size);
