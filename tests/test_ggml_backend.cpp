@@ -7,6 +7,7 @@
 #include "test_framework.hpp"
 
 #include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "ggml.h"
 
 #include <cmath>
@@ -3204,6 +3205,254 @@ TEST_CASE(generic_geglu_4norm_kvshare_ple_prune_softcap_and_vit_match) {
         ASSERT_NEAR(vit.layers[0].down_clamp.in_max, 7.0f, 1e-5f);
         ggml_free(ctx);
     }
+}
+
+TEST_CASE(fallback_ops_and_supports_op_regression) {
+    ASSERT_TRUE(!g_plugin_path.empty());
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    if (!dev) {
+        ggml_backend_load(g_plugin_path.c_str());
+        dev = ggml_backend_dev_by_name("CV84X6");
+    }
+    ASSERT_TRUE(dev != nullptr);
+    ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+    ASSERT_TRUE(backend != nullptr);
+    ggml_backend_t cpu = ggml_backend_cpu_init();
+    ASSERT_TRUE(cpu != nullptr);
+
+    auto run_graph_and_get = [&](ggml_backend_t bk, ggml_context* ctx, ggml_tensor* out,
+                                 const std::vector<std::pair<ggml_tensor*, std::vector<uint8_t>>>& inputs) {
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, bk);
+        ASSERT_TRUE(buf != nullptr);
+        for (const auto& kv : inputs) {
+            ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size());
+        }
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ASSERT_EQ(ggml_backend_graph_compute(bk, gf), GGML_STATUS_SUCCESS);
+        std::vector<float> res(static_cast<size_t>(ggml_nelements(out)), 0.0f);
+        if (out->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(out, res.data(), 0, res.size() * sizeof(float));
+        } else if (out->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> tmp(res.size());
+            ggml_backend_tensor_get(out, tmp.data(), 0, tmp.size() * sizeof(ggml_fp16_t));
+            for (size_t i = 0; i < res.size(); ++i) res[i] = ggml_fp16_to_fp32(tmp[i]);
+        }
+        ggml_backend_buffer_free(buf);
+        return res;
+    };
+
+    auto to_bytes = [](const auto& vec) {
+        std::vector<uint8_t> b(vec.size() * sizeof(vec[0]));
+        std::memcpy(b.data(), vec.data(), b.size());
+        return b;
+    };
+
+    // 1. GGML_OP_ROPE v1.2.0 op_params[3] (no_trunc) + YaRN + VISION RoPE vs CPU reference
+    {
+        for (int mode : {GGML_ROPE_TYPE_NORMAL, GGML_ROPE_TYPE_NEOX}) {
+            std::vector<float> x_vals(32 * 2 * 3);
+            for (size_t i = 0; i < x_vals.size(); ++i) x_vals[i] = 0.1f * static_cast<float>(static_cast<int>(i % 13) - 6);
+            std::vector<int32_t> pos_vals = {0, 5, 17};
+
+            auto run_one = [&](ggml_backend_t bk) {
+                std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+                ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+                ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 2, 3, 1);
+                ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 3);
+                ggml_tensor* y = ggml_rope_ext(ctx, x, pos, nullptr, 32, mode, 128,
+                                               10000.0f, 0.5f, 1.0f, 1.0f, 32.0f, 1.0f);
+                ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+                auto res = run_graph_and_get(bk, ctx, y, {{x, to_bytes(x_vals)}, {pos, to_bytes(pos_vals)}});
+                ggml_free(ctx);
+                return res;
+            };
+            auto ref = run_one(cpu);
+            auto got = run_one(backend);
+            ASSERT_EQ(ref.size(), got.size());
+            for (size_t i = 0; i < ref.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(got[i]));
+                ASSERT_NEAR(got[i], ref[i], 1e-4f);
+            }
+        }
+    }
+
+    // 2. GGML_OP_IM2COL 1D (is_2d == 0) & batched 2D (N=2, is_2d == 1) vs CPU reference (zero SIGSEGV)
+    {
+        std::vector<float> k1d(3 * 4 * 2, 0.25f);
+        std::vector<float> x1d(10 * 4 * 2);
+        for (size_t i = 0; i < x1d.size(); ++i) x1d[i] = static_cast<float>(i) * 0.05f - 1.0f;
+
+        auto run_im2col_1d = [&](ggml_backend_t bk) {
+            std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+            ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+            ggml_tensor* kern = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 3, 4, 2);
+            ggml_tensor* img = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 10, 4, 2);
+            ggml_tensor* y = ggml_im2col(ctx, kern, img, 2, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+            auto res = run_graph_and_get(bk, ctx, y, {{kern, to_bytes(k1d)}, {img, to_bytes(x1d)}});
+            ggml_free(ctx);
+            return res;
+        };
+        auto ref1d = run_im2col_1d(cpu);
+        auto got1d = run_im2col_1d(backend);
+        ASSERT_EQ(ref1d.size(), got1d.size());
+        for (size_t i = 0; i < ref1d.size(); ++i) {
+            ASSERT_NEAR(got1d[i], ref1d[i], 1e-5f);
+        }
+
+        std::vector<float> k2d(3 * 3 * 2 * 2, 0.25f);
+        std::vector<float> x2d(8 * 8 * 2 * 2);
+        for (size_t i = 0; i < x2d.size(); ++i) x2d[i] = static_cast<float>(i % 19) * 0.1f;
+
+        auto run_im2col_2d = [&](ggml_backend_t bk) {
+            std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+            ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+            ggml_tensor* kern = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 3, 2, 2);
+            ggml_tensor* img = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 8, 8, 2, 2);
+            ggml_tensor* y = ggml_im2col(ctx, kern, img, 2, 2, 1, 1, 1, 1, true, GGML_TYPE_F32);
+            auto res = run_graph_and_get(bk, ctx, y, {{kern, to_bytes(k2d)}, {img, to_bytes(x2d)}});
+            ggml_free(ctx);
+            return res;
+        };
+        auto ref2d = run_im2col_2d(cpu);
+        auto got2d = run_im2col_2d(backend);
+        ASSERT_EQ(ref2d.size(), got2d.size());
+        for (size_t i = 0; i < ref2d.size(); ++i) {
+            ASSERT_NEAR(got2d[i], ref2d[i], 1e-5f);
+        }
+    }
+
+    // 3. GGML_OP_FLASH_ATTN_EXT with kv_rows (src[5], n_cols < n_kv) vs CPU reference (zero SIGSEGV)
+    {
+        const int64_t D = 16, n_q = 2, n_hq = 4, n_hkv = 2, n_kv = 32, n_cols = 6;
+        std::vector<float> q_v(D * n_q * n_hq);
+        for (size_t i = 0; i < q_v.size(); ++i) q_v[i] = 0.05f * static_cast<float>(static_cast<int>(i % 11) - 5);
+        std::vector<ggml_fp16_t> k_v(D * n_kv * n_hkv), v_v(D * n_kv * n_hkv);
+        for (size_t i = 0; i < k_v.size(); ++i) {
+            k_v[i] = ggml_fp32_to_fp16(0.05f * static_cast<float>(static_cast<int>(i % 7) - 3));
+            v_v[i] = ggml_fp32_to_fp16(0.08f * static_cast<float>(static_cast<int>(i % 9) - 4));
+        }
+        std::vector<ggml_fp16_t> m_v(n_cols * n_q, ggml_fp32_to_fp16(0.0f));
+        m_v[5] = ggml_fp32_to_fp16(-INFINITY);
+        std::vector<int32_t> kr_v = {0, 3, 7, 15, 29, 31};
+
+        auto run_fa = [&](ggml_backend_t bk) {
+            std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+            ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+            ggml_tensor* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, n_q, n_hq, 1);
+            ggml_tensor* k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
+            ggml_tensor* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, n_kv, n_hkv, 1);
+            ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_cols, n_q, 1, 1);
+            ggml_tensor* krows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_cols, 1);
+            ggml_tensor* y = ggml_flash_attn_ext_rows(ctx, q, k, v, mask, krows, 0.25f, 0.0f, 0.0f);
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+            auto res = run_graph_and_get(bk, ctx, y, {
+                {q, to_bytes(q_v)}, {k, to_bytes(k_v)}, {v, to_bytes(v_v)},
+                {mask, to_bytes(m_v)}, {krows, to_bytes(kr_v)},
+            });
+            ggml_free(ctx);
+            return res;
+        };
+        auto ref = run_fa(cpu);
+        auto got = run_fa(backend);
+        ASSERT_EQ(ref.size(), got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(got[i]));
+            ASSERT_NEAR(got[i], ref[i], 1e-3f);
+        }
+    }
+
+    // 4. GGML_OP_SET_ROWS multi-dim (ne[2]>1, ne[3]>1, broadcast + view idxs) vs CPU reference
+    {
+        const int64_t D = 8, dst_rows = 5, r = 4, d2 = 2, d3 = 2;
+        std::vector<float> dst_init(D * dst_rows * d2 * d3, -1.0f);
+        std::vector<float> src_init(D * r * d2 * d3);
+        for (size_t i = 0; i < src_init.size(); ++i) src_init[i] = static_cast<float>(i) * 0.25f;
+        std::vector<int64_t> idx_init = {1, 3, 0, 4, 2, 0, 1, 3}; // [r=4, ne2=1, ne3=2]
+
+        auto run_sr = [&](ggml_backend_t bk) {
+            std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+            ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+            ggml_tensor* dst = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, dst_rows, d2, d3);
+            ggml_tensor* src = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, r, d2, d3);
+            ggml_tensor* idxs = ggml_new_tensor_3d(ctx, GGML_TYPE_I64, r, 1, d3);
+            ggml_tensor* src_v = ggml_view_4d(ctx, src, D, r / 2, d2, d3, src->nb[1], src->nb[2], src->nb[3], 0);
+            ggml_tensor* idx_v = ggml_view_3d(ctx, idxs, r / 2, 1, d3, idxs->nb[1], idxs->nb[2], 0);
+            ggml_tensor* y = ggml_set_rows(ctx, dst, src_v, idx_v);
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+            auto res = run_graph_and_get(bk, ctx, y, {
+                {dst, to_bytes(dst_init)}, {src, to_bytes(src_init)}, {idxs, to_bytes(idx_init)},
+            });
+            ggml_free(ctx);
+            return res;
+        };
+        auto ref = run_sr(cpu);
+        auto got = run_sr(backend);
+        ASSERT_EQ(ref.size(), got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            ASSERT_NEAR(got[i], ref[i], 1e-5f);
+        }
+    }
+
+    // 5. GGML_OP_MUL_MAT dim-2/3 broadcast (i2 / (X2/W2)) + supports_op guards for quantized views
+    {
+        std::vector<ggml_fp16_t> w_v(32 * 16 * 3 * 2);
+        for (size_t i = 0; i < w_v.size(); ++i) w_v[i] = ggml_fp32_to_fp16(0.05f * static_cast<float>(static_cast<int>(i % 9) - 4));
+        std::vector<float> x_v(32 * 2 * 6 * 2);
+        for (size_t i = 0; i < x_v.size(); ++i) x_v[i] = 0.1f * static_cast<float>(static_cast<int>(i % 7) - 3);
+
+        auto run_mm = [&](ggml_backend_t bk) {
+            std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+            ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+            ggml_tensor* w = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 16, 3, 2);
+            ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 32, 2, 6, 2);
+            ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+            auto res = run_graph_and_get(bk, ctx, y, {{w, to_bytes(w_v)}, {x, to_bytes(x_v)}});
+            ggml_free(ctx);
+            return res;
+        };
+        auto ref = run_mm(cpu);
+        auto got = run_mm(backend);
+        ASSERT_EQ(ref.size(), got.size());
+        for (size_t i = 0; i < ref.size(); ++i) {
+            ASSERT_NEAR(got[i], ref[i], 1e-3f);
+        }
+
+        // Quantized non-contiguous views must be rejected by supports_op() for MUL_MAT and MUL_MAT_ID
+        std::vector<uint8_t> mem(2 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ggml_tensor* qw_base = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_0, 64, 32);
+        ggml_tensor* qw_view = ggml_view_2d(ctx, qw_base, 32, 32, qw_base->nb[1], 0);
+        ggml_tensor* qx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, 2);
+        ggml_tensor* qmm_view = ggml_mul_mat(ctx, qw_view, qx);
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(dev, qmm_view));
+
+        ggml_tensor* qm_base = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_0, 32, 32, 4);
+        ggml_tensor* qm_view = ggml_view_3d(ctx, qm_base, 32, 16, 4, qm_base->nb[1], qm_base->nb[2], 0);
+        ggml_tensor* qmx = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 32, 1, 2);
+        ggml_tensor* qmids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 2);
+        ggml_tensor* qmmid_view = ggml_mul_mat_id(ctx, qm_view, qmx, qmids);
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(dev, qmmid_view));
+        ggml_free(ctx);
+    }
+
+    // 6. Host virtual buffer base must be non-null and unique across buffers
+    {
+        ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+        ggml_backend_buffer_t b1 = ggml_backend_buft_alloc_buffer(buft, 4096);
+        ggml_backend_buffer_t b2 = ggml_backend_buft_alloc_buffer(buft, 4096);
+        ASSERT_TRUE(b1 != nullptr && b2 != nullptr);
+        ASSERT_TRUE(ggml_backend_buffer_get_base(b1) != nullptr);
+        ASSERT_TRUE(ggml_backend_buffer_get_base(b2) != nullptr);
+        ASSERT_TRUE(ggml_backend_buffer_get_base(b1) != ggml_backend_buffer_get_base(b2));
+        ggml_backend_buffer_free(b1);
+        ggml_backend_buffer_free(b2);
+    }
+
+    ggml_backend_free(cpu);
+    ggml_backend_free(backend);
 }
 
 int main(int argc, char** argv) {

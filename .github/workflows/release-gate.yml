@@ -52,7 +52,7 @@ jobs:
           path: |
             ${{ runner.temp }}/llama.cpp
             ${{ runner.temp }}/llama-build-host
-          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}-v2
+          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ env.LLAMA_CPP_COMMIT }}-v3
 
       - name: Fetch and build unmodified upstream llama.cpp (host)
         if: steps.cache-llama-host.outputs.cache-hit != 'true'
@@ -71,7 +71,7 @@ jobs:
             -DGGML_NATIVE=OFF \
             -DGGML_OPENMP=OFF \
             -DLLAMA_OPENSSL=ON \
-            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_TESTS=ON \
             -DLLAMA_BUILD_EXAMPLES=ON \
             -DLLAMA_BUILD_TOOLS=ON \
             -DLLAMA_BUILD_SERVER=ON \
@@ -80,7 +80,9 @@ jobs:
           cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target \
             ggml ggml-base ggml-cpu llama llama-common mtmd \
             llama-cli llama-server llama-bench \
-            llama-batched-bench llama-embedding
+            llama-batched-bench llama-embedding \
+            test-backend-tensor test-backend-sched test-backend-sampler \
+            test-backend-ops test-llama-archs test-mtmd-model
 
       - name: GCC Release (-Wall -Wextra -Werror) + CTest
         run: |
@@ -98,15 +100,13 @@ jobs:
       - name: Clang Release (-Wall -Wextra -Werror) + CTest
         run: |
           set -euo pipefail
-          # Note: -Wno-error=unused-function avoids failing on bmlib-only anonymous-namespace
-          # helpers when building host mode without CV84X6_ENABLE_BMLIB.
           cmake -S . -B build-clang-rel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=clang++ \
             -DCV84X6_BUILD_GGML_BACKEND=ON \
             -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
             -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
-            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror -Wno-error=unused-function"
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-clang-rel -j"$(nproc)"
           ctest --test-dir build-clang-rel --output-on-failure
 
@@ -138,6 +138,13 @@ jobs:
           else
             echo "INFO: tools/run_llama_e2e_ci.sh not present yet; skipping optional G4 hook"
           fi
+
+      - name: Upstream llama.cpp backend plugin tests (6 suites)
+        run: |
+          set -euo pipefail
+          LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+          CV84X6_BUILD_DIR="${PWD}/build-gcc-rel" \
+            bash tools/run_upstream_plugin_ci.sh
 
   package-and-qemu-gate:
     name: G5/G6 AArch64 Dual-.deb Build, QEMU Container Gate & Draft Release
