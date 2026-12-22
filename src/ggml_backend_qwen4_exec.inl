@@ -56,7 +56,7 @@ Qwen4ScratchLayout plan_qwen4_scratch_layout(uint32_t M,
 
 // Helper: bind HcMixConfig weights from MatchedHcMix
 void bind_hc_mix_weights(const MatchedHcMix& hm,
-                         Cv84x6BufferContext* wbuf0,
+                         BufferContext* wbuf0,
                          HcMixConfig& cfg) {
     cfg.hidden_size = static_cast<uint32_t>(hm.w_norm->ne[0]);
     cfg.hc_mult = hm.hc_mult;
@@ -66,7 +66,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm,
     cfg.tag_weights = kTagLayerWeights;
     cfg.offset_w_norm = wbuf0->offset_of(hm.w_norm);
 
-    Cv84x6BufferContext* tb = nullptr;
+    BufferContext* tb = nullptr;
     RepackedTensorInfo mi;
     if (!resolve_weight_meta(hm.w_up, tb, mi)) {
         throw std::runtime_error("cv84x6-qwen4: missing hc_up repacked meta");
@@ -125,8 +125,8 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
                                uint32_t M,
                                uint32_t hidden_size,
                                const NeuronLayout& nlayout,
-                               Cv84x6BufferContext* wbuf0,
-                               Cv84x6BufferContext* rec_buf,
+                               BufferContext* wbuf0,
+                               BufferContext* rec_buf,
                                const MoeAuxLayerOffsets& ao,
                                uint64_t gdn_conv4_layer_off,
                                uint32_t gdn_n_seqs,
@@ -144,7 +144,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd,
         return c;
     };
 
-    Cv84x6BufferContext* tb = nullptr;
+    BufferContext* tb = nullptr;
     RepackedTensorInfo mi;
 
     // 1. Shared-input multi-projection: qkv + z + beta + alpha
@@ -377,7 +377,7 @@ void emit_qwen4_fa_qkv_proj_4core(MultiCoreCmdBuffer& cmd,
                                   uint32_t hidden_size,
                                   const NeuronLayout& nlayout,
                                   uint16_t& msg) {
-    Cv84x6BufferContext* tb = nullptr;
+    BufferContext* tb = nullptr;
     RepackedTensorInfo mq, mk, mv;
     if (!resolve_weight_meta(l.wq, tb, mq) ||
         !resolve_weight_meta(l.wk, tb, mk) ||
@@ -421,7 +421,7 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd,
                                           const NeuronLayout& nlayout,
                                           const Qwen4ScratchLayout& q4,
                                           uint64_t q4_base,
-                                          Cv84x6BufferContext* wbuf0,
+                                          BufferContext* wbuf0,
                                           const MoeAuxPack& aux,
                                           bool emit_wo,
                                           uint16_t& msg,
@@ -434,7 +434,7 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd,
     };
 
     if (emit_wo) {
-        Cv84x6BufferContext* tb = nullptr;
+        BufferContext* tb = nullptr;
         RepackedTensorInfo mo;
         if (!resolve_weight_meta(l.wo, tb, mo)) {
             throw std::runtime_error("cv84x6-qwen4: missing FA wo meta");
@@ -508,7 +508,7 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd,
 }
 
 // Helper: update host QSA idx_cache mirror for a QSA layer from k_raw [M, idx_dim] BF16
-void update_qsa_idx_cache_layer(Cv84x6BackendContext& ctx,
+void update_qsa_idx_cache_layer(BackendContext& ctx,
                                 const MatchedLlmLayer& l,
                                 uint32_t M,
                                 uint32_t max_seq,
@@ -602,16 +602,16 @@ void update_qsa_idx_cache_layer(Cv84x6BackendContext& ctx,
     }
 }
 
-enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
+ggml_status execute_matched_qwen4_llm_graph(BackendContext& ctx,
                                                  const MatchedLlmGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     if (!g.has_hc || !g.has_moe || g.layers.empty()) return GGML_STATUS_FAILED;
-    Cv84x6BufferContext* wbuf0 = g_buf_reg().find(g.layers[0].attn_norm_w->buffer);
+    BufferContext* wbuf0 = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf0) return GGML_STATUS_FAILED;
 
-    Cv84x6BufferContext* kv_buf = nullptr;
-    Cv84x6BufferContext* rec_buf = nullptr;
+    BufferContext* kv_buf = nullptr;
+    BufferContext* rec_buf = nullptr;
     const MatchedLlmLayer* first_fa = nullptr;
     const MatchedLlmLayer* first_gdn = nullptr;
     const MatchedLlmLayer* first_ple = nullptr;
@@ -646,14 +646,14 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         if (l.is_gdn) {
             ++n_gdn_layers;
             if (!first_gdn) first_gdn = &l;
-            if (!rec_buf) rec_buf = g_buf_reg().find(l.gdn_ssm_states_all->buffer);
+            if (!rec_buf) rec_buf = find_buffer(l.gdn_ssm_states_all->buffer);
             gdn_conv_dim = static_cast<uint32_t>(l.gdn_conv_w->ne[1]);
             gdn_nk = l.gdn_num_k_heads;
             gdn_nv = l.gdn_num_v_heads;
             gdn_hd = l.gdn_head_dim;
         } else {
             if (!first_fa) first_fa = &l;
-            if (!kv_buf) kv_buf = g_buf_reg().find(l.k_cache->buffer);
+            if (!kv_buf) kv_buf = find_buffer(l.k_cache->buffer);
             n_heads = l.n_heads;
             n_kv_heads = l.n_kv_heads;
             head_dim = l.head_dim;
@@ -1375,7 +1375,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     std::vector<float> score_copy;
     auto score_pool = [&](const IonBuffer& keys, bool joined = false) -> const float* {
         if (!joined) {
-            const Cv84x6BackendContext::ScoreKey key{
+            const BackendContext::ScoreKey key{
                 M, score_width, idx_n_heads, idx_head_dim, q4_base + q4.qsa_qidx};
             std::vector<TensorBinding> in = {
                 {ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0}};
@@ -1490,7 +1490,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             };
             size_t total_decode_bytes = 0;
             for (const auto& kv : ctx.moe_decode_plans) total_decode_bytes += plan_bytes(kv.second);
-            while ((ctx.moe_decode_plans.size() >= Cv84x6BackendContext::kMaxDecodePlans ||
+            while ((ctx.moe_decode_plans.size() >= BackendContext::kMaxDecodePlans ||
                     total_decode_bytes > kDecodePlanBudget) &&
                    !ctx.moe_decode_lru.empty()) {
                 uint64_t ev = ctx.moe_decode_lru.front();
@@ -1591,7 +1591,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 qc.offset_q_proj_w = wbuf0->offset_of(l.qsa.index_q_proj);
                                 qc.offset_k_proj_w = wbuf0->offset_of(l.qsa.index_k_proj);
                             } else {
-                                Cv84x6BufferContext* tb = nullptr;
+                                BufferContext* tb = nullptr;
                                 RepackedTensorInfo mq, mk;
                                 if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
                                     !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
@@ -1629,7 +1629,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             mk.emit_barriers = false;
                             emit_bf16_matmul_4core(cmd, mk);
                         } else {
-                            Cv84x6BufferContext* tb = nullptr;
+                            BufferContext* tb = nullptr;
                             RepackedTensorInfo mk_m;
                             if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
                                 throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
@@ -1896,7 +1896,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             pc.offset_w_key = wbuf0->offset_of(ple.ple_key);
                             pc.offset_w_value = wbuf0->offset_of(ple.ple_value);
                         } else {
-                            Cv84x6BufferContext* tb = nullptr;
+                            BufferContext* tb = nullptr;
                             RepackedTensorInfo mk, mv;
                             if (!resolve_weight_meta(ple.ple_key, tb, mk) ||
                                 !resolve_weight_meta(ple.ple_value, tb, mv)) {
@@ -2002,7 +2002,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     bind_hc_mix_weights(g.hc_head, wbuf0, hmc);
                     emit_hc_mix_4core(merged, hmc);
 
-                    Cv84x6BufferContext* hb = nullptr;
+                    BufferContext* hb = nullptr;
                     RepackedTensorInfo hmeta;
                     if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
                         throw std::runtime_error("cv84x6-qwen4: missing lm_head meta");
@@ -2070,7 +2070,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         std::vector<float> host_router_scores(max_experts, 0.0f);
         std::vector<float> eu_rw(static_cast<size_t>(max_top_k) * 8u, 0.0f);
 
-        auto prepare_pool = [&](Cv84x6BackendContext::QsaIdxMirror& st) {
+        auto prepare_pool = [&](BackendContext::QsaIdxMirror& st) {
             const uint32_t n_pool_b = score_width;
             const size_t row_bytes = static_cast<size_t>(idx_head_dim) * sizeof(uint16_t);
             const size_t total_cells = static_cast<size_t>(max_seq) * n_kv_streams;
@@ -2470,7 +2470,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     // their exact command stream across dense buckets and sparse prefill.
     const bool gdn_fp32_p = env_flag("CV84X6_GDN_FP32_STATE");
     auto gdn_key = [&](size_t i) {
-        return Cv84x6BackendContext::SparseKey{
+        return BackendContext::SparseKey{
             g.structural_hash, i, M, gdn_n_seqs, gdn_conv4_slot_bytes, gdn_rec_slot_bytes,
             gdn_conv4_layer_offs[i], gdn_fp32_p, q4_base};
     };
@@ -2550,7 +2550,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         }
     }
     auto shexp_key = [&](size_t i) {
-        return Cv84x6BackendContext::SparseKey{
+        return BackendContext::SparseKey{
             g.structural_hash, i, M, nlayout.norm, moe_base + mscratch.shexp_swiglu,
             moe_base + mscratch.shexp_out, moe_base + mscratch.shexp_gate_f, 0x53484558ULL};
     };
@@ -2572,7 +2572,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
             ctx.stats.plan_cache_hits++;
         } else {
             ctx.stats.plan_cache_misses++;
-            if (ctx.moe_prefill_plans.size() >= Cv84x6BackendContext::kMaxPrefillPlans &&
+            if (ctx.moe_prefill_plans.size() >= BackendContext::kMaxPrefillPlans &&
                 !ctx.moe_prefill_lru.empty()) {
                 uint64_t ev = ctx.moe_prefill_lru.front();
                 ctx.moe_prefill_lru.pop_front();
@@ -2667,7 +2667,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     pc.offset_w_key = wbuf0->offset_of(l.ple.ple_key);
                     pc.offset_w_value = wbuf0->offset_of(l.ple.ple_value);
                 } else {
-                    Cv84x6BufferContext* tb = nullptr;
+                    BufferContext* tb = nullptr;
                     RepackedTensorInfo mk, mv;
                     if (!resolve_weight_meta(l.ple.ple_key, tb, mk) ||
                         !resolve_weight_meta(l.ple.ple_value, tb, mv)) {
@@ -2735,7 +2735,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 mk.emit_barriers = false;
                                 emit_bf16_matmul_4core(cmd, mk);
                             } else {
-                                Cv84x6BufferContext* tb = nullptr;
+                                BufferContext* tb = nullptr;
                                 RepackedTensorInfo mk_m;
                                 if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
                                     throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
@@ -3035,7 +3035,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     } else {
     // Sparse prefill or scattered multi-sequence KV writes.
     // Cache HcInit, PLE, LastCombine, and SharedExp across chunks and chain on TPU coprocessor FIFO.
-    auto get_cached_aux = [&](const Cv84x6BackendContext::SparseKey& key, auto&& emit) -> ProgramPtr {
+    auto get_cached_aux = [&](const BackendContext::SparseKey& key, auto&& emit) -> ProgramPtr {
         auto prog = ctx.sparse_shexp_plans.find(key);
         if (!prog) {
             MultiCoreCmdBuffer cmd(rt->topology());
@@ -3045,7 +3045,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         }
         return prog;
     };
-    const Cv84x6BackendContext::SparseKey hc_init_key{
+    const BackendContext::SparseKey hc_init_key{
         g.structural_hash, 0x50000000ULL, M, nlayout.hidden, q4_base + q4.hc_res};
     auto hc_init_prog = get_cached_aux(hc_init_key, [&](MultiCoreCmdBuffer& cmd) {
         HcInitConfig ic;
@@ -3075,7 +3075,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
     enum class SparseStage : uint64_t { Projection, Attention, Output };
     auto make_stage_key = [&](size_t layer_idx, SparseStage phase, uint32_t bucket) {
         const auto& sl = g.layers[layer_idx];
-        return Cv84x6BackendContext::SparseKey{
+        return BackendContext::SparseKey{
             g.structural_hash, layer_idx, M, gdn_n_seqs, q4_base, static_cast<uint64_t>(phase), bucket, max_seq,
             kv_buf->offset_of(sl.k_cache), kv_buf->offset_of(sl.v_cache), rlayout.mask_off};
     };
@@ -3157,7 +3157,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
         // A. Optional PLE layer (cached in sparse_shexp_plans, launched async before layer i's Attn!)
         ProgramPtr ple_keepalive;
         if (l.ple.active) {
-            const Cv84x6BackendContext::SparseKey ple_key{
+            const BackendContext::SparseKey ple_key{
                 g.structural_hash, 0x50000001ULL + i, M, gdn_n_seqs, ple_conv_slot_bytes,
                 q4_base + q4.ple_emb, q4_base + q4.hc_res, nlayout.norm};
             ple_keepalive = get_cached_aux(ple_key, [&](MultiCoreCmdBuffer& cmd) {
@@ -3199,7 +3199,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                     pc.offset_w_key = wbuf0->offset_of(l.ple.ple_key);
                     pc.offset_w_value = wbuf0->offset_of(l.ple.ple_value);
                 } else {
-                    Cv84x6BufferContext* tb = nullptr;
+                    BufferContext* tb = nullptr;
                     RepackedTensorInfo mk, mv;
                     if (!resolve_weight_meta(l.ple.ple_key, tb, mk) ||
                         !resolve_weight_meta(l.ple.ple_value, tb, mv)) {
@@ -3307,7 +3307,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                                 qc.offset_q_proj_w = wbuf0->offset_of(l.qsa.index_q_proj);
                                 qc.offset_k_proj_w = wbuf0->offset_of(l.qsa.index_k_proj);
                             } else {
-                                Cv84x6BufferContext* tb = nullptr;
+                                BufferContext* tb = nullptr;
                                 RepackedTensorInfo mq, mk;
                                 if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
                                     !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
@@ -3345,7 +3345,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             mk.emit_barriers = false;
                             emit_bf16_matmul_4core(cmd, mk);
                         } else {
-                            Cv84x6BufferContext* tb = nullptr;
+                            BufferContext* tb = nullptr;
                             RepackedTensorInfo mk_m;
                             if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
                                 throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
@@ -3643,7 +3643,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                         uint32_t scale_bits, eps_bits;
                         std::memcpy(&scale_bits, &l.attn_scale, sizeof(scale_bits));
                         std::memcpy(&eps_bits, &l.qk_norm_eps, sizeof(eps_bits));
-                        const Cv84x6BackendContext::SparseKey key{
+                        const BackendContext::SparseKey key{
                             M, gs.tok_count, eff_kv_b, max_seq, do_gather, l.n_heads, l.n_kv_heads,
                             l.head_dim, rotary_dim, uint64_t(l.rope.mode),
                             (uint64_t(scale_bits) << 32) | eps_bits,
@@ -3869,7 +3869,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
     // Complete last layer's HcCombine_ffn (cached in sparse_shexp_plans, syncs the FIFO tail!)
     {
-        const Cv84x6BackendContext::SparseKey last_comb_key{
+        const BackendContext::SparseKey last_comb_key{
             g.structural_hash, 0x50000002ULL, M, q4_base + q4.hc_res, nlayout.hidden, q4_base + q4.hc_inj};
         auto lc_prog = get_cached_aux(last_comb_key, [&](MultiCoreCmdBuffer& cmd) {
             HcCombineConfig cc;
@@ -3934,7 +3934,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
 
     // 4. Final HC Head Mixer + LM Head on n_out rows (cached across chunks!)
     if (g.hc_head.active && g.has_lm_head) {
-        const Cv84x6BackendContext::SparseKey head_key{
+        const BackendContext::SparseKey head_key{
             g.structural_hash, 0x40000000ULL, n_out, q4_base + q4.hc_res,
             q4_base + q4.hc_xn, q4_base + q4.hc_lo, q4_base + q4.hc_gate, nlayout.norm};
         run_sparse_plan(ctx.sparse_shexp_plans, head_key, make_base_inputs(false, false, false, false, true),
@@ -3954,7 +3954,7 @@ enum ggml_status execute_matched_qwen4_llm_graph(Cv84x6BackendContext& ctx,
                             bind_hc_mix_weights(g.hc_head, wbuf0, hmc);
                             emit_hc_mix_4core(cmd, hmc);
 
-                            Cv84x6BufferContext* hb = nullptr;
+                            BufferContext* hb = nullptr;
                             RepackedTensorInfo hmeta;
                             if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
                                 throw std::runtime_error("cv84x6-qwen4: missing lm_head meta");

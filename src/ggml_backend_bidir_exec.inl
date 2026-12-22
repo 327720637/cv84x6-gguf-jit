@@ -63,7 +63,7 @@ void fill_bidir_mask_f32_from_ggml(const ggml_tensor* kq_mask,
 
 // Helper: emit a single linear projection (DQ2 quantized or BF16/F16) + optional F32 bias
 bool emit_bidir_linear(MultiCoreCmdBuffer& cmd,
-                       Cv84x6BufferContext* wbuf0,
+                       BufferContext* wbuf0,
                        BareRuntime& rt,
                        const ggml_tensor* w,
                        const ggml_tensor* b,
@@ -78,7 +78,7 @@ bool emit_bidir_linear(MultiCoreCmdBuffer& cmd,
     const uint32_t N = static_cast<uint32_t>(w->ne[1]);
 
     RepackedTensorInfo rmeta{};
-    Cv84x6BufferContext* wb = nullptr;
+    BufferContext* wb = nullptr;
     if (resolve_weight_meta(w, wb, rmeta) && wb == wbuf0) {
         Dq2MatMulConfig mm;
         mm.M = M;
@@ -97,7 +97,7 @@ bool emit_bidir_linear(MultiCoreCmdBuffer& cmd,
         mm.offset_scale_zp = rmeta.q_offset;
         mm.emit_barriers = false;
         emit_dq2_matmul_4core(cmd, mm);
-    } else if (w->type == GGML_TYPE_BF16 && g_buf_reg().find(w->buffer) == wbuf0) {
+    } else if (w->type == GGML_TYPE_BF16 && find_buffer(w->buffer) == wbuf0) {
         Bf16MatMulConfig mm;
         mm.M = M;
         mm.K = K;
@@ -108,7 +108,7 @@ bool emit_bidir_linear(MultiCoreCmdBuffer& cmd,
         mm.offset_input = off_in;
         mm.offset_output = off_out;
         mm.offset_weight = wbuf0->offset_of(w);
-        if (b && g_buf_reg().find(b->buffer) == wbuf0) {
+        if (b && find_buffer(b->buffer) == wbuf0) {
             mm.has_bias = true;
             mm.tag_bias = tag_w;
             mm.offset_bias = wbuf0->offset_of(b);
@@ -122,7 +122,7 @@ bool emit_bidir_linear(MultiCoreCmdBuffer& cmd,
     }
 
     if (b != nullptr) {
-        if (g_buf_reg().find(b->buffer) != wbuf0) return false;
+        if (find_buffer(b->buffer) != wbuf0) return false;
         cmd.emit_all_cores_barrier(msg++);
         BiasAddConfig bc;
         bc.M = M;
@@ -144,7 +144,7 @@ bool emit_bidir_linear(MultiCoreCmdBuffer& cmd,
 
 // Helper: emit LayerNorm or RMSNorm into MultiCoreCmdBuffer
 void emit_bidir_norm(MultiCoreCmdBuffer& cmd,
-                     Cv84x6BufferContext* wbuf0,
+                     BufferContext* wbuf0,
                      BidirNormKind kind,
                      const ggml_tensor* w,
                      const ggml_tensor* b,
@@ -230,13 +230,13 @@ bool read_tensor_as_f32_host(const ggml_tensor* t, std::vector<float>& out) {
 // 1. Bidirectional Encoder 1/2/4-Core Single-Launch NPU Executor
 // ============================================================================
 
-static enum ggml_status execute_matched_bidir_encoder_graph(Cv84x6BackendContext& ctx,
+static ggml_status execute_matched_bidir_encoder_graph(BackendContext& ctx,
                                                             const MatchedBidirEncoderGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
     const ggml_tensor* ref_w = g.layers[0].wo;
-    Cv84x6BufferContext* wbuf0 = g_buf_reg().find(ref_w->buffer);
+    BufferContext* wbuf0 = find_buffer(ref_w->buffer);
     if (!wbuf0) return GGML_STATUS_FAILED;
 
     const uint32_t S = g.S;
@@ -547,7 +547,7 @@ static enum ggml_status execute_matched_bidir_encoder_graph(Cv84x6BackendContext
             } else {
                 // Separate GLU: try fused in-LMEM SwiGLU/GeGLU when both gate & up are quantized with no bias
                 RepackedTensorInfo gm{}, um{};
-                Cv84x6BufferContext *gb = nullptr, *ub = nullptr;
+                BufferContext *gb = nullptr, *ub = nullptr;
                 if (!l.ffn_gate_b && !l.ffn_up_b &&
                     resolve_weight_meta(l.ffn_gate_w, gb, gm) && gb == wbuf0 &&
                     resolve_weight_meta(l.ffn_up_w, ub, um) && ub == wbuf0 &&
@@ -700,7 +700,7 @@ static enum ggml_status execute_matched_bidir_encoder_graph(Cv84x6BackendContext
                 dequant_embd_rows_to_bf16(g.tok_embd_w, gt, tok_ids.data(), S, H, g.tok_embd_scale, inp_bf16.data());
                 bf16_to_f32_vec(inp_bf16.data(), emb_f32.data(), emb_f32.size());
             } else {
-                auto* tb = g_buf_reg().find(g.tok_embd_w->buffer);
+                auto* tb = find_buffer(g.tok_embd_w->buffer);
                 if (!tb) return GGML_STATUS_FAILED;
                 const uint64_t t_base = tb->offset_of(g.tok_embd_w);
                 const size_t row_b = g.tok_embd_w->nb[1];
@@ -739,7 +739,7 @@ static enum ggml_status execute_matched_bidir_encoder_graph(Cv84x6BackendContext
                 const bool pos_is_host = (g.pos_embd_w->buffer == nullptr || ggml_backend_buffer_is_host(g.pos_embd_w->buffer));
                 const size_t pos_row_b = g.pos_embd_w->nb[1];
                 std::vector<float> pos_row(H);
-                auto* pb = pos_is_host ? nullptr : g_buf_reg().find(g.pos_embd_w->buffer);
+                auto* pb = pos_is_host ? nullptr : find_buffer(g.pos_embd_w->buffer);
                 const uint64_t p_base = pb ? pb->offset_of(g.pos_embd_w) : 0ULL;
                 for (uint32_t i = 0; i < S; ++i) {
                     const uint64_t pr = static_cast<uint64_t>(std::max<int32_t>(0, pos_ids[i]));
@@ -979,12 +979,12 @@ static enum ggml_status execute_matched_bidir_encoder_graph(Cv84x6BackendContext
 // 2. Gated ShortConv / Parallel Dense+MoE / Weightless embd_norm + SWA Executor
 // ============================================================================
 
-static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext& ctx,
+static ggml_status execute_matched_shortconv_llm_graph(BackendContext& ctx,
                                                             const MatchedLlmGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
-    Cv84x6BufferContext* wbuf0 = g_buf_reg().find(g.layers[0].attn_norm_w->buffer);
+    BufferContext* wbuf0 = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf0) return GGML_STATUS_FAILED;
 
     const uint32_t H = g.hidden_size;
@@ -993,7 +993,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
 
     // 1. Discover KV / SWA / RoPE domains (strictly checking ALL RoPE & mask parameters to prevent collision!)
     struct ScKvDomain {
-        Cv84x6BufferContext* kv_buf = nullptr;
+        BufferContext* kv_buf = nullptr;
         uint32_t max_seq = 0;
         uint32_t n_kv_streams = 1;
         uint32_t n_kv_heads = 0;
@@ -1010,7 +1010,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
 
     std::vector<ScKvDomain> domains;
     std::vector<int32_t> layer_dom(g.layers.size(), -1);
-    Cv84x6BufferContext* rec_buf = nullptr;
+    BufferContext* rec_buf = nullptr;
     const MatchedLlmLayer* first_sc = nullptr;
     uint32_t max_ffn = 0, max_q_dim = H, max_kv_dim = H;
 
@@ -1027,7 +1027,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
         if (l.is_shortconv) {
             if (!first_sc) first_sc = &l;
             if (l.shortconv_states_all && !rec_buf) {
-                rec_buf = g_buf_reg().find(l.shortconv_states_all->buffer);
+                rec_buf = find_buffer(l.shortconv_states_all->buffer);
                 if (!rec_buf) return GGML_STATUS_FAILED;
             }
             continue;
@@ -1035,7 +1035,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
         max_q_dim = std::max(max_q_dim, l.n_heads * l.head_dim);
         max_kv_dim = std::max(max_kv_dim, l.n_kv_heads * l.head_dim);
 
-        Cv84x6BufferContext* lkv = g_buf_reg().find(l.k_cache->buffer);
+        BufferContext* lkv = find_buffer(l.k_cache->buffer);
         if (!lkv) return GGML_STATUS_FAILED;
         const uint32_t l_max_seq = static_cast<uint32_t>(l.k_cache->ne[1]);
         const uint32_t l_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, l.k_cache->ne[2]));
@@ -1257,7 +1257,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
     }
 
     // Resolve output head buffer (may differ from wbuf0 for tied output.weight)
-    Cv84x6BufferContext* head_buf = wbuf0;
+    BufferContext* head_buf = wbuf0;
     RepackedTensorInfo lm_meta{};
     if (g.has_lm_head) {
         if (!resolve_weight_meta(g.lm_head_w, head_buf, lm_meta)) return GGML_STATUS_FAILED;
@@ -1295,7 +1295,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
 
     auto run_chunk = [&](uint32_t tok_start, uint32_t cur_M, uint32_t sc_slot_idx,
                          bool fuse_head_here, uint32_t head_M,
-                         uint32_t head_row_start) -> enum ggml_status {
+                         uint32_t head_row_start) -> ggml_status {
         const bool is_m1_decode = (cur_M == 1u);
         // Compute kv_write_runs (prefill) or 256B-aligned base + sub-256B write offset (M=1 decode).
         // TPU coprocessor firmware requires every Tag user_addr to be 256-byte aligned; for head_dim=64 (128B/cell),
@@ -1492,7 +1492,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
 
                     // Q, K, V projections (multi-proj when all quantized)
                     RepackedTensorInfo qm{}, km{}, vm{};
-                    Cv84x6BufferContext *qb = nullptr, *kb = nullptr, *vb = nullptr;
+                    BufferContext *qb = nullptr, *kb = nullptr, *vb = nullptr;
                     if (resolve_weight_meta(l.wq, qb, qm) && qb == wbuf0 &&
                         resolve_weight_meta(l.wk, kb, km) && kb == wbuf0 &&
                         resolve_weight_meta(l.wv, vb, vm) && vb == wbuf0 &&
@@ -1621,7 +1621,7 @@ static enum ggml_status execute_matched_shortconv_llm_graph(Cv84x6BackendContext
                 // Dense GLU FFN (fused in-LMEM gate+up+act -> down)
                 {
                     RepackedTensorInfo gm{}, um{};
-                    Cv84x6BufferContext *gb = nullptr, *ub = nullptr;
+                    BufferContext *gb = nullptr, *ub = nullptr;
                     if (!resolve_weight_meta(l.w_gate, gb, gm) || gb != wbuf0 ||
                         !resolve_weight_meta(l.w_up, ub, um) || ub != wbuf0) {
                         return GGML_STATUS_FAILED;

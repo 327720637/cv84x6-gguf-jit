@@ -222,14 +222,14 @@ struct WhisperBackendState {
     }
 };
 
-inline WhisperBackendState& get_whisper_state(Cv84x6BackendContext& ctx) {
+inline WhisperBackendState& get_whisper_state(BackendContext& ctx) {
     if (!ctx.whisper_state_owner) {
         ctx.whisper_state_owner = std::make_shared<WhisperBackendState>();
     }
-    return *static_cast<WhisperBackendState*>(ctx.whisper_state_owner.get());
+    return *ctx.whisper_state_owner;
 }
 
-uint64_t whisper_buf_signature(const Cv84x6BufferContext* bctx, const ggml_tensor* t) {
+uint64_t whisper_buf_signature(const BufferContext* bctx, const ggml_tensor* t) {
     if (!bctx || !t) return 0;
     const size_t nbytes = ggml_nbytes(t);
     if (nbytes < 16u) return 0;
@@ -261,7 +261,7 @@ uint64_t whisper_vec_signature(const float* data, size_t n_floats) {
 // Supports F16/BF16/F32 -> BF16 and Q8_0/Q5_0/Q4_0/Q4_1/Q4_K/Q5_K/Q6_K -> lossless DQ2.
 bool build_whisper_weight_slab(BareRuntime& rt,
                                ggml_backend_buffer_t w_ggml_buf,
-                               Cv84x6BufferContext* wbuf,
+                               BufferContext* wbuf,
                                const std::vector<std::pair<const ggml_tensor*, uint32_t>>& reqs,
                                uint64_t slab_key,
                                WhisperPackedSlab& out_slab) {
@@ -424,7 +424,7 @@ bool build_whisper_weight_slab(BareRuntime& rt,
 }
 
 const WhisperPackedMat& find_whisper_mat(const WhisperPackedSlab& slab,
-                                         const Cv84x6BufferContext* wbuf,
+                                         const BufferContext* wbuf,
                                          const ggml_tensor* t,
                                          uint32_t n_pad_req = 0) {
     const uint32_t N = static_cast<uint32_t>(t->ne[1]);
@@ -439,7 +439,7 @@ void emit_whisper_linear(MultiCoreCmdBuffer& cmd,
                          uint64_t in_off,
                          uint8_t out_tag, uint64_t out_off,
                          const WhisperPackedMat& mat,
-                         const Cv84x6BufferContext* wbuf,
+                         const BufferContext* wbuf,
                          const ggml_tensor* bias_t,
                          MatMulPostAct post_act = MatMulPostAct::None) {
     if (!mat.is_dq2) {
@@ -534,7 +534,7 @@ void emit_whisper_qkv(MultiCoreCmdBuffer& cmd,
                       const WhisperPackedMat& qm, const ggml_tensor* qb,
                       const WhisperPackedMat& km, const ggml_tensor* kb,
                       const WhisperPackedMat& vm, const ggml_tensor* vb,
-                      const Cv84x6BufferContext* wbuf) {
+                      const BufferContext* wbuf) {
     if (qm.is_dq2 && km.is_dq2 && vm.is_dq2) {
         Dq2MultiMatMulConfig mm;
         mm.M = M;
@@ -577,13 +577,13 @@ void emit_whisper_qkv(MultiCoreCmdBuffer& cmd,
 // Executor 1: Conv1D Stem (2x Conv1D + Bias + GELU on 1/2/4-core NPU)
 // ============================================================================
 
-enum ggml_status execute_matched_conv1d_stem(Cv84x6BackendContext& ctx,
+ggml_status execute_matched_conv1d_stem(BackendContext& ctx,
                                              const MatchedConv1dStemGraph& g) {
     if (g.stages.empty() || !g.input_tensor || !g.output_tensor) return GGML_STATUS_FAILED;
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     ggml_backend_buffer_t w_ggml_buf = g.stages[0].weight->buffer;
-    Cv84x6BufferContext* wbuf = g_buf_reg().find(w_ggml_buf);
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
     if (!wbuf) return GGML_STATUS_FAILED;
     for (const auto& s : g.stages) {
         if (s.weight->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
@@ -766,13 +766,13 @@ enum ggml_status execute_matched_conv1d_stem(Cv84x6BackendContext& ctx,
 // Executor 2: Bidirectional Audio Transformer Encoder (1-Launch 1/2/4-core)
 // ============================================================================
 
-enum ggml_status execute_matched_audio_encoder(Cv84x6BackendContext& ctx,
+ggml_status execute_matched_audio_encoder(BackendContext& ctx,
                                                const MatchedAudioEncoderGraph& g) {
     if (g.layers.empty() || !g.input_tensor || !g.output_tensor) return GGML_STATUS_FAILED;
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     ggml_backend_buffer_t w_ggml_buf = g.layers[0].ln1_w->buffer;
-    Cv84x6BufferContext* wbuf = g_buf_reg().find(w_ggml_buf);
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
     if (!wbuf) return GGML_STATUS_FAILED;
     for (const auto& ly : g.layers) {
         if (ly.ln1_w->buffer != w_ggml_buf || ly.q_w->buffer != w_ggml_buf ||
@@ -1064,7 +1064,7 @@ enum ggml_status execute_matched_audio_encoder(Cv84x6BackendContext& ctx,
     // Upload input [S, H] BF16 (reuse Conv1D ION output directly when signature matches!)
     bool reused_conv = false;
     if (g.input_transposed && ws.last_conv_out_ptr == g.input_tensor->data) {
-        Cv84x6BufferContext* ibuf = g_buf_reg().find(g.input_tensor->buffer);
+        BufferContext* ibuf = find_buffer(g.input_tensor->buffer);
         if (ibuf && whisper_buf_signature(ibuf, g.input_tensor) == ws.last_conv_out_sig) {
             auto cit = ws.conv_plans.find(ws.last_conv_plan_key);
             if (cit != ws.conv_plans.end() &&
@@ -1125,7 +1125,7 @@ enum ggml_status execute_matched_audio_encoder(Cv84x6BackendContext& ctx,
 // Executor 3: Cross-KV Precompute & Persistent ION Pack (1-Launch 1/2/4-core)
 // ============================================================================
 
-enum ggml_status execute_matched_cross_kv(Cv84x6BackendContext& ctx,
+ggml_status execute_matched_cross_kv(BackendContext& ctx,
                                           const MatchedCrossKvGraph& g) {
     if (g.layers.empty() || !g.input_enc || !g.kv_cross_k || !g.kv_cross_v) {
         return GGML_STATUS_FAILED;
@@ -1133,7 +1133,7 @@ enum ggml_status execute_matched_cross_kv(Cv84x6BackendContext& ctx,
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     ggml_backend_buffer_t w_ggml_buf = g.layers[0].k_w->buffer;
-    Cv84x6BufferContext* wbuf = g_buf_reg().find(w_ggml_buf);
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
     if (!wbuf) return GGML_STATUS_FAILED;
     for (const auto& ly : g.layers) {
         if (ly.k_w->buffer != w_ggml_buf || ly.v_w->buffer != w_ggml_buf) {
@@ -1261,7 +1261,7 @@ enum ggml_status execute_matched_cross_kv(Cv84x6BackendContext& ctx,
     // Upload encoder features (fast-path direct ION copy when immediately following Encoder)
     bool reused_enc = false;
     if (ws.last_enc_out_ptr == g.input_enc->data) {
-        Cv84x6BufferContext* ibuf = g_buf_reg().find(g.input_enc->buffer);
+        BufferContext* ibuf = find_buffer(g.input_enc->buffer);
         if (ibuf && whisper_buf_signature(ibuf, g.input_enc) == ws.last_enc_out_sig) {
             auto eit = ws.enc_plans.find(ws.last_enc_plan_key);
             if (eit != ws.enc_plans.end() &&
@@ -1330,7 +1330,7 @@ void lookup_whisper_embedding_row_f32(const uint8_t* raw, ggml_type tp,
     }
 }
 
-enum ggml_status execute_matched_encdec_decoder(Cv84x6BackendContext& ctx,
+ggml_status execute_matched_encdec_decoder(BackendContext& ctx,
                                                 const MatchedEncDecDecoderGraph& g) {
     if (g.layers.empty() || !g.logits_tensor || !g.tok_embd_w || !g.pos_embd_w ||
         !g.tok_ids || !g.pos_ids || !g.kq_mask) {
@@ -1339,7 +1339,7 @@ enum ggml_status execute_matched_encdec_decoder(Cv84x6BackendContext& ctx,
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     ggml_backend_buffer_t w_ggml_buf = g.layers[0].self_ln_w->buffer;
-    Cv84x6BufferContext* wbuf = g_buf_reg().find(w_ggml_buf);
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
     if (!wbuf) return GGML_STATUS_FAILED;
     for (const auto& ly : g.layers) {
         if (ly.self_ln_w->buffer != w_ggml_buf || ly.self_q_w->buffer != w_ggml_buf ||
@@ -1446,7 +1446,7 @@ enum ggml_status execute_matched_encdec_decoder(Cv84x6BackendContext& ctx,
 
     // Cache host shadows of d_te and d_pe for <3 us GET_ROWS lookup!
     if (ws.host_d_te_tensor != g.tok_embd_w) {
-        Cv84x6BufferContext* tbuf = g_buf_reg().find(g.tok_embd_w->buffer);
+        BufferContext* tbuf = find_buffer(g.tok_embd_w->buffer);
         const size_t nb = ggml_nbytes(g.tok_embd_w);
         ws.host_d_te_raw.resize(nb);
         if (tbuf) {
@@ -1808,7 +1808,7 @@ enum ggml_status execute_matched_encdec_decoder(Cv84x6BackendContext& ctx,
 
     // 4. Zero-copy lazy PendingLogits registration: only rows actually read by ggml_backend_tensor_get
     //    are invalidated + NEON BF16->F32 converted directly into the caller's destination buffer!
-    Cv84x6BufferContext* lbuf = g.logits_tensor->buffer ? g_buf_reg().find(g.logits_tensor->buffer) : nullptr;
+    BufferContext* lbuf = g.logits_tensor->buffer ? find_buffer(g.logits_tensor->buffer) : nullptr;
     if (lbuf && ggml_is_contiguous(g.logits_tensor) && g.logits_tensor->type == GGML_TYPE_F32) {
         const uint64_t loff = lbuf->offset_of(g.logits_tensor);
         PendingLogitsEntry pe;

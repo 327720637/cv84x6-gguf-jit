@@ -293,10 +293,18 @@ if(CV84X6_BUILD_GGML_BACKEND)
 
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
     # Loaded by unmodified llama.cpp / stable-diffusion.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
-    add_library(ggml-cv84x6 SHARED
-        src/ggml_backend_cv84x6.cpp
+    add_library(ggml-cv84x6 SHARED src/ggml_backend_cv84x6.cpp)
+    # Keep plugin internals private. GGML_BACKEND_API marks the public C entry points.
+    set_target_properties(ggml-cv84x6 PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    target_sources(ggml-cv84x6 PRIVATE
+        src/backend/device.cpp
+        src/backend/context.cpp
+        src/backend/buffer.cpp
+        src/backend/weights.cpp
+        src/backend/tensor.cpp
     )
     target_include_directories(ggml-cv84x6 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CV84X6_GGML_INCLUDE_DIRS}
     )
@@ -310,6 +318,12 @@ if(CV84X6_BUILD_GGML_BACKEND)
     endif()
     target_compile_options(ggml-cv84x6 PRIVATE -Wall -Wextra -Wpedantic)
     if(CV84X6_ENABLE_BMLIB)
+        target_sources(ggml-cv84x6 PRIVATE
+            src/backend/conversion.cpp
+            src/backend/logits.cpp
+            src/backend/sampling.cpp
+            src/backend/plans.cpp
+        )
         target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)
         set_target_properties(ggml-cv84x6 PROPERTIES

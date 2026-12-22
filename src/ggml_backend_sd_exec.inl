@@ -257,19 +257,19 @@ inline std::mutex& state_mutex() {
     return mu;
 }
 
-inline std::unordered_map<const Cv84x6BackendContext*, std::unique_ptr<SdRuntimeState>>& state_map() {
-    static std::unordered_map<const Cv84x6BackendContext*, std::unique_ptr<SdRuntimeState>> m;
+inline std::unordered_map<const BackendContext*, std::unique_ptr<SdRuntimeState>>& state_map() {
+    static std::unordered_map<const BackendContext*, std::unique_ptr<SdRuntimeState>> m;
     return m;
 }
 
-inline SdRuntimeState& get_state(const Cv84x6BackendContext* ctx) {
+inline SdRuntimeState& get_state(const BackendContext* ctx) {
     std::lock_guard<std::mutex> lk(state_mutex());
     auto& ptr = state_map()[ctx];
     if (!ptr) ptr = std::make_unique<SdRuntimeState>();
     return *ptr;
 }
 
-inline void on_buffer_freed(ggml_backend_buffer_t buf) {
+void on_buffer_freed(ggml_backend_buffer_t buf) {
 #ifdef CV84X6_ENABLE_BMLIB
     if (!buf) return;
     std::lock_guard<std::mutex> lk(state_mutex());
@@ -281,7 +281,7 @@ inline void on_buffer_freed(ggml_backend_buffer_t buf) {
 #endif
 }
 
-inline void release_state(const Cv84x6BackendContext* ctx, bool print_stats) {
+inline void release_state(const BackendContext* ctx, bool print_stats) {
     std::unique_ptr<SdRuntimeState> doomed;
     {
         std::lock_guard<std::mutex> lk(state_mutex());
@@ -560,7 +560,7 @@ inline bool try_execute_sd_single_op_fallback(const ggml_tensor* node, enum ggml
                 !src_t->buffer || ggml_backend_buffer_is_host(src_t->buffer)) {
                 return false;
             }
-            auto* bctx = g_buf_reg().find(src_t->buffer);
+            auto* bctx = find_buffer(src_t->buffer);
             if (!bctx || !bctx->ion.valid()) return false;
             RepackedTensorInfo rmeta;
             {
@@ -1373,7 +1373,7 @@ inline void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tenso
     if (mmap && src && src->type == GGML_TYPE_F32 && ggml_is_contiguous(src)) {
         const ggml_tensor* base = src->view_src ? src->view_src : src;
         if (base->buffer && !ggml_backend_buffer_is_host(base->buffer)) {
-            if (auto* bctx = g_buf_reg().find(base->buffer)) {
+            if (auto* bctx = find_buffer(base->buffer)) {
                 const uint64_t src_off = bctx->offset_of(base) + (src->view_src ? src->view_offs : 0u);
                 bool has_shadow = false;
                 {
@@ -1403,7 +1403,7 @@ inline void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_ten
     if (mmap && dst && dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst)) {
         const ggml_tensor* base = dst->view_src ? dst->view_src : dst;
         if (base->buffer && !ggml_backend_buffer_is_host(base->buffer)) {
-            if (auto* bctx = g_buf_reg().find(base->buffer)) {
+            if (auto* bctx = find_buffer(base->buffer)) {
                 const uint64_t dst_off = bctx->offset_of(base) + (dst->view_src ? dst->view_offs : 0u);
                 if (bctx->ion.valid()) {
                     const uint8_t* sp = static_cast<const uint8_t*>(ion.map());
@@ -1426,7 +1426,7 @@ inline void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_ten
     store_f32_to_tensor(dst, out_f32);
 }
 
-inline bool execute_sd_segment_npu(Cv84x6BackendContext& ctx, SdRuntimeState& st,
+inline bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st,
                                    const SdGraphSegment& seg) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return false;
@@ -2130,7 +2130,7 @@ inline bool execute_sd_segment_npu(Cv84x6BackendContext& ctx, SdRuntimeState& st
             const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.input));
             if (M == 0 || K == 0 || N_out == 0) return false;
 
-            Cv84x6BufferContext* wbuf = g_buf_reg().find(seg.weight->buffer);
+            BufferContext* wbuf = find_buffer(seg.weight->buffer);
             if (!wbuf) return false;
 
             const bool is_dq2 = is_repackable_weight(seg.weight);
@@ -2330,7 +2330,7 @@ inline bool execute_sd_segment_npu(Cv84x6BackendContext& ctx, SdRuntimeState& st
 
 #endif // CV84X6_ENABLE_BMLIB
 
-inline bool try_execute_diffusion_2d_graph(Cv84x6BackendContext& ctx, ggml_cgraph* cgraph,
+inline bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph,
                                            enum ggml_status& out_status) {
     if (env_flag("CV84X6_NO_SD_FUSION")) return false;
     std::vector<SdGraphSegment> segs;

@@ -35,12 +35,12 @@ static bool is_multidomain_llm(const MatchedLlmGraph& g) {
     return false;
 }
 
-static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendContext& ctx,
+static ggml_status execute_matched_multidomain_llm_graph(BackendContext& ctx,
                                                               const MatchedLlmGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
-    Cv84x6BufferContext* wbuf0 = g_buf_reg().find(g.layers[0].attn_norm_w->buffer);
+    BufferContext* wbuf0 = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf0) return GGML_STATUS_FAILED;
 
     // Verify all layers are FA (no GDN mixed with multi-domain tags) and share wbuf0
@@ -57,7 +57,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
     // 1. Discover distinct KV / RoPE / Mask domains (up to 2 domains fit in 26 tags for B=1..8)
     // ------------------------------------------------------------------------
     struct KvDomain {
-        Cv84x6BufferContext* kv_buf = nullptr;
+        BufferContext* kv_buf = nullptr;
         const ggml_tensor* k_cache_buf_owner = nullptr;
         uint32_t max_seq = 0;
         uint32_t n_kv_streams = 1;
@@ -101,7 +101,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
         any_attn_gate |= l.attn_output_gate;
         any_sep_attn_gate |= (l.attn_output_gate && l.attn_gate_w != nullptr);
 
-        Cv84x6BufferContext* lkv = g_buf_reg().find(l.k_cache->buffer);
+        BufferContext* lkv = find_buffer(l.k_cache->buffer);
         if (!lkv) return GGML_STATUS_FAILED;
         const uint32_t l_max_seq = static_cast<uint32_t>(l.k_cache->ne[1]);
         const uint32_t l_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, l.k_cache->ne[2]));
@@ -546,7 +546,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
             sym_zp = 0;
             return true;
         }
-        Cv84x6BufferContext* hb = nullptr;
+        BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) return false;
         w_off = hmeta.w_offset;
@@ -669,7 +669,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
                 pcfg.tag_proj_w = 16u;
                 pcfg.offset_proj_w = aux_bf16_offs.at(mpw);
             } else {
-                Cv84x6BufferContext* tb = nullptr;
+                BufferContext* tb = nullptr;
                 RepackedTensorInfo mi;
                 if (!resolve_weight_meta(mpw, tb, mi)) {
                     throw std::runtime_error("cv84x6-ggml: missing gated PLE model_proj meta");
@@ -712,7 +712,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
                 out_tag = 16u;
                 return;
             }
-            Cv84x6BufferContext* tb = nullptr;
+            BufferContext* tb = nullptr;
             RepackedTensorInfo mi;
             if (!resolve_weight_meta(t, tb, mi)) {
                 throw std::runtime_error("cv84x6-ggml: missing repacked weight meta");
@@ -1101,7 +1101,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
             ctx.stats.plan_cache_hits++;
         } else {
             ctx.stats.plan_cache_misses++;
-            if (ctx.decode_plans.size() >= Cv84x6BackendContext::kMaxDecodePlans && !ctx.decode_lru.empty()) {
+            if (ctx.decode_plans.size() >= BackendContext::kMaxDecodePlans && !ctx.decode_lru.empty()) {
                 uint64_t evict = ctx.decode_lru.front();
                 ctx.decode_lru.pop_front();
                 ctx.decode_plans.erase(evict);
@@ -1270,7 +1270,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
                 return &it->second;
             }
             ctx.stats.plan_cache_misses++;
-            if (ctx.prefill_plans.size() >= Cv84x6BackendContext::kMaxPrefillPlans && !ctx.prefill_lru.empty()) {
+            if (ctx.prefill_plans.size() >= BackendContext::kMaxPrefillPlans && !ctx.prefill_lru.empty()) {
                 uint64_t evict = ctx.prefill_lru.front();
                 ctx.prefill_lru.pop_front();
                 ctx.prefill_plans.erase(evict);
@@ -1747,7 +1747,7 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
 //     target SWA / Full KV caches (read-only, zero KV writes)
 //   - Optional dual heads: output_norm -> post_proj (t_h_nextn) + lm_head (t_logits)
 //   - Full support for h_nextn_dev scatter, TopK, and Greedy backend sampling.
-enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
+ggml_status execute_matched_assistant_mtp_graph(BackendContext& ctx,
                                                      const MatchedMtpGraph& m) {
     if (m.layers.empty()) return GGML_STATUS_FAILED;
     for (const auto& l : m.layers) {
@@ -1758,8 +1758,8 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
-    Cv84x6BufferContext* wbuf0 = g_buf_reg().find(m.eh_proj_w->buffer);
-    Cv84x6BufferContext* head_wbuf = g_buf_reg().find(m.shared_head_norm_w->buffer);
+    BufferContext* wbuf0 = find_buffer(m.eh_proj_w->buffer);
+    BufferContext* head_wbuf = find_buffer(m.shared_head_norm_w->buffer);
     if (!wbuf0 || !head_wbuf) return GGML_STATUS_FAILED;
     for (const auto& l : m.layers) {
         if (l.attn_norm_w->buffer != m.eh_proj_w->buffer ||
@@ -1778,7 +1778,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
 
     // 1. Discover distinct external KV domains (e.g. SWA head_dim=256, Full head_dim=512)
     struct AssistKvDomain {
-        Cv84x6BufferContext* kv_buf = nullptr;
+        BufferContext* kv_buf = nullptr;
         uint32_t max_seq = 0;
         uint32_t n_kv_streams = 1;
         uint32_t head_dim = 0;
@@ -1808,7 +1808,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
 
     for (size_t i = 0; i < m.layers.size(); ++i) {
         const auto& l = m.layers[i];
-        Cv84x6BufferContext* kb = g_buf_reg().find(l.k_cache->buffer);
+        BufferContext* kb = find_buffer(l.k_cache->buffer);
         if (!kb || l.v_cache->buffer != l.k_cache->buffer) return GGML_STATUS_FAILED;
         const uint32_t ms = static_cast<uint32_t>(l.k_cache->ne[1]);
         const uint32_t ns = static_cast<uint32_t>(std::max<int64_t>(1, l.k_cache->ne[2]));
@@ -1905,7 +1905,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
     }
 
     // Resolve eh_proj, post_proj, lm_head weights
-    auto resolve_proj = [&](const ggml_tensor* t, Cv84x6BufferContext* buf,
+    auto resolve_proj = [&](const ggml_tensor* t, BufferContext* buf,
                             bool& is_bf16, RepackedTensorInfo& meta,
                             uint64_t& w_off, uint64_t& q_off) -> bool {
         if (!t) return false;
@@ -1916,7 +1916,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
             return true;
         }
         is_bf16 = false;
-        Cv84x6BufferContext* tb = nullptr;
+        BufferContext* tb = nullptr;
         if (!resolve_weight_meta(t, tb, meta)) return false;
         w_off = meta.w_offset;
         q_off = meta.q_offset;
@@ -1986,7 +1986,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
             if (!read_tensor_to_host(m.tok_embd_ids, ctx.host_tok_ids_buf.data(), m.M * sizeof(int32_t))) {
                 return GGML_STATUS_FAILED;
             }
-            auto* eb = g_buf_reg().find(m.tok_embd_weight->buffer);
+            auto* eb = find_buffer(m.tok_embd_weight->buffer);
             if (!eb || !map_ggml_embd_type(m.tok_embd_weight->type, embd_gt)) return GGML_STATUS_FAILED;
             const size_t row_nb = static_cast<size_t>(m.tok_embd_weight->nb[1]);
             const uint64_t e_boff = eb->offset_of(m.tok_embd_weight);
@@ -2023,7 +2023,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
             const uint64_t row_stride_b = static_cast<uint64_t>(m.h_nextn_src->nb[1]);
             const size_t row_f32_bytes = static_cast<size_t>(H_in) * sizeof(float);
             auto* hbuf = (m.h_nextn_src->buffer && !ggml_backend_buffer_is_host(m.h_nextn_src->buffer))
-                             ? g_buf_reg().find(m.h_nextn_src->buffer)
+                             ? find_buffer(m.h_nextn_src->buffer)
                              : nullptr;
             if (hbuf) {
                 const uint64_t base_off = hbuf->offset_of(m.h_nextn_src);
@@ -2254,7 +2254,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
             woff.ffn_norm_w = wbuf0->offset_of(l.ffn_norm_w);
             auto bind_q = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq,
                               uint32_t& bits, uint16_t& sym_zp) {
-                Cv84x6BufferContext* tb = nullptr;
+                BufferContext* tb = nullptr;
                 RepackedTensorInfo mi;
                 if (!resolve_weight_meta(t, tb, mi)) {
                     throw std::runtime_error("cv84x6-ggml-mtp: missing repacked weight meta");
@@ -2532,7 +2532,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
                 ctx.stats.plan_cache_hits++;
             } else {
                 ctx.stats.plan_cache_misses++;
-                if (ctx.mtp_plans.size() >= Cv84x6BackendContext::kMaxMtpPlans && !ctx.mtp_lru.empty()) {
+                if (ctx.mtp_plans.size() >= BackendContext::kMaxMtpPlans && !ctx.mtp_lru.empty()) {
                     uint64_t ev = ctx.mtp_lru.front();
                     ctx.mtp_lru.pop_front();
                     ctx.mtp_plans.erase(ev);
@@ -2828,7 +2828,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
             const uint32_t idxs_n = static_cast<uint32_t>(std::min<int64_t>(out_rows, ggml_nelements(m.h_nextn_dev_idxs)));
             ctx.host_h_idxs_buf.resize(idxs_n);
             if (read_tensor_to_host(m.h_nextn_dev_idxs, ctx.host_h_idxs_buf.data(), idxs_n * sizeof(int64_t))) {
-                auto* hbuf = m.h_nextn_dev->buffer ? g_buf_reg().find(m.h_nextn_dev->buffer) : nullptr;
+                auto* hbuf = m.h_nextn_dev->buffer ? find_buffer(m.h_nextn_dev->buffer) : nullptr;
                 const uint64_t max_rows = static_cast<uint64_t>(m.h_nextn_dev->ne[1]);
                 const uint64_t stride_b = static_cast<uint64_t>(m.h_nextn_dev->nb[1]);
                 const size_t row_b = static_cast<size_t>(out_h) * sizeof(float);
@@ -2867,7 +2867,7 @@ enum ggml_status execute_matched_assistant_mtp_graph(Cv84x6BackendContext& ctx,
             logits_bf16 = ctx.host_bf16_out.data();
         }
         if (m.logits_tensor != nullptr && m.logits_tensor->buffer != nullptr) {
-            if (auto* lb = g_buf_reg().find(m.logits_tensor->buffer)) {
+            if (auto* lb = find_buffer(m.logits_tensor->buffer)) {
                 PendingLogitsEntry pe;
                 pe.kind = PendingLogitsKind::ReadyIon;
                 pe.backend_ctx = &ctx;
