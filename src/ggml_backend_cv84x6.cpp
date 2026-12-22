@@ -3619,34 +3619,88 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             (void)base_t;
 #endif
             if (use_raw_rows) {
-                auto raw = fetch_tensor_bytes(src_t);
-                const uint8_t* base_p = raw.data() + (src_t->view_src ? src_t->view_offs : 0u);
-                std::vector<float> out(static_cast<size_t>(ggml_nelements(node)), 0.0f);
-                for (size_t i3 = 0; i3 < ne3_out; ++i3) {
-                    const size_t s3 = i3 % ne3_src;
-                    const size_t b3 = i3 % ne2_idx;
-                    for (size_t i2 = 0; i2 < ne2_out; ++i2) {
-                        const size_t s2 = i2 % ne2_src;
-                        const size_t b2 = i2 % ne1_idx;
-                        for (size_t k = 0; k < n_idx; ++k) {
-                            int32_t ri = idxs[(b3 * ne1_idx + b2) * n_idx + k];
-                            size_t dst_row = ((i3 * ne2_out + i2) * n_idx + k);
-                            if (ri < 0 || static_cast<size_t>(ri) >= ne1_src) continue;
-                            const uint8_t* rp = base_p + s3 * src_t->nb[3] + s2 * src_t->nb[2] +
-                                                static_cast<size_t>(ri) * src_t->nb[1];
-                            float* dst_r = out.data() + dst_row * D;
-                            if (src_t->type == GGML_TYPE_F32) {
-                                std::memcpy(dst_r, rp, D * sizeof(float));
-                            } else if (src_t->type == GGML_TYPE_F16 || src_t->type == GGML_TYPE_BF16) {
-                                for (size_t c = 0; c < D; ++c) dst_r[c] = read_elem_as_f32(rp, src_t->type, c);
-                            } else {
-                                auto dq = dequantize_raw_to_f32(rp, D, gt);
-                                std::memcpy(dst_r, dq.data(), D * sizeof(float));
-                            }
+                const size_t total_out_rows = ne3_out * ne2_out * n_idx;
+                std::vector<uint8_t> raw_owned;
+                const uint8_t* base_p = nullptr;
+#ifndef CV84X6_ENABLE_BMLIB
+                if (src_t->data != nullptr) {
+                    bool has_shadow = false;
+                    if (base_t->buffer && !ggml_backend_buffer_is_host(base_t->buffer)) {
+                        if (auto* bctx_s = g_buf_reg().find(base_t->buffer)) {
+                            std::lock_guard<std::mutex> lk(bctx_s->mu);
+                            has_shadow = (bctx_s->host_shadows.find(bctx_s->offset_of(base_t)) !=
+                                          bctx_s->host_shadows.end());
                         }
                     }
+                    if (!has_shadow) {
+                        base_p = static_cast<const uint8_t*>(src_t->data);
+                    }
                 }
-                store_f32_to_tensor(node, out);
+#endif
+                if (!base_p) {
+                    raw_owned = fetch_tensor_bytes(src_t);
+                    base_p = raw_owned.data() + (src_t->view_src ? src_t->view_offs : 0u);
+                }
+                float* direct_dst = nullptr;
+#ifndef CV84X6_ENABLE_BMLIB
+                Cv84x6BufferContext* dst_bctx =
+                    (node->buffer && !ggml_backend_buffer_is_host(node->buffer)) ? g_buf_reg().find(node->buffer) : nullptr;
+                if (node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) && node->data != nullptr &&
+                    (dst_bctx != nullptr || node->buffer == nullptr || ggml_backend_buffer_is_host(node->buffer))) {
+                    direct_dst = static_cast<float*>(node->data);
+                    if (dst_bctx) {
+                        std::lock_guard<std::mutex> lk(dst_bctx->mu);
+                        dst_bctx->host_shadows.erase(dst_bctx->offset_of(node));
+                    }
+                }
+#endif
+                std::vector<float> out_buf;
+                float* out_ptr = direct_dst;
+                if (!out_ptr) {
+                    out_buf.resize(total_out_rows * D, 0.0f);
+                    out_ptr = out_buf.data();
+                }
+                auto gather_raw = [&](size_t r_begin, size_t r_end) {
+                    for (size_t dst_row = r_begin; dst_row < r_end; ++dst_row) {
+                        const size_t k = dst_row % n_idx;
+                        const size_t t23 = dst_row / n_idx;
+                        const size_t i2 = t23 % ne2_out;
+                        const size_t i3 = t23 / ne2_out;
+                        const size_t s3 = i3 % ne3_src;
+                        const size_t b3 = i3 % ne2_idx;
+                        const size_t s2 = i2 % ne2_src;
+                        const size_t b2 = i2 % ne1_idx;
+                        const int32_t ri = idxs[(b3 * ne1_idx + b2) * n_idx + k];
+                        float* dst_r = out_ptr + dst_row * D;
+                        if (ri < 0 || static_cast<size_t>(ri) >= ne1_src) {
+                            std::memset(dst_r, 0, D * sizeof(float));
+                            continue;
+                        }
+                        const uint8_t* rp = base_p + s3 * src_t->nb[3] + s2 * src_t->nb[2] +
+                                            static_cast<size_t>(ri) * src_t->nb[1];
+                        if (src_t->type == GGML_TYPE_F32) {
+                            std::memcpy(dst_r, rp, D * sizeof(float));
+                        } else if (src_t->type == GGML_TYPE_F16 || src_t->type == GGML_TYPE_BF16) {
+                            for (size_t c = 0; c < D; ++c) dst_r[c] = read_elem_as_f32(rp, src_t->type, c);
+                        } else {
+                            auto dq = dequantize_raw_to_f32(rp, D, gt);
+                            std::memcpy(dst_r, dq.data(), D * sizeof(float));
+                        }
+                    }
+                };
+                if (total_out_rows >= 4096u) {
+#ifdef CV84X6_ENABLE_BMLIB
+                    g_thread_pool().parallel_for(total_out_rows, 512u, gather_raw);
+#else
+                    g_thread_pool().parallel_for(total_out_rows, 512u, gather_raw,
+                                                 detail::WorkerPool::host_workers());
+#endif
+                } else {
+                    gather_raw(0u, total_out_rows);
+                }
+                if (!direct_dst) {
+                    store_f32_to_tensor(node, out_buf);
+                }
                 return GGML_STATUS_SUCCESS;
             }
             auto src = fetch_tensor_as_f32_flat(src_t);
