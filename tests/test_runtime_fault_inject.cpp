@@ -5,13 +5,18 @@
 #include "test_framework.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
-struct bm_context {};
+struct bm_context {
+    int dev_id = 0;
+};
 
 namespace {
 
@@ -50,15 +55,39 @@ struct Driver {
     std::array<unsigned char, 4096> page{};
     bool mapped = false;
 
+    // Multi-device mock state (only active when multi_ctx == true)
+    bool multi_ctx = false;
+    bool allow_flush_inv = false;
+    int fail_dma_dev = -1;
+    std::array<bm_context, 4> multi_contexts{{{0}, {1}, {2}, {3}}};
+    std::array<bool, 4> multi_live{};
+    std::array<bool, 4> multi_mod{};
+    std::unordered_map<uint64_t, std::vector<uint8_t>> multi_mem;
+    std::unordered_map<uint64_t, bool> multi_mapped;
+
     void check(bool ok) { if (!ok) ++errors; }
-    void handle(bm_handle_t h) { check(h == &context && live); }
+    void handle(bm_handle_t h) {
+        if (multi_ctx) {
+            const int id = h ? h->dev_id : -1;
+            check(id >= 0 && id < 4 && h == &multi_contexts[static_cast<size_t>(id)] &&
+                  multi_live[static_cast<size_t>(id)]);
+            return;
+        }
+        check(h == &context && live);
+    }
     void verify() const {
         ASSERT_EQ(errors, 0u);
         ASSERT_EQ(requests, frees);
         ASSERT_EQ(allocations, releases);
-        ASSERT_TRUE(!live && !module && !mapped);
+        if (multi_ctx) {
+            for (size_t i = 0; i < 4; ++i) ASSERT_TRUE(!multi_live[i] && !multi_mod[i]);
+            ASSERT_TRUE(multi_mem.empty());
+        } else {
+            ASSERT_TRUE(!live && !module && !mapped);
+        }
     }
 } driver;
+std::mutex g_multi_mu;
 
 constexpr tpu_kernel_function_t kFnMultiFullnet = 1;
 
@@ -73,6 +102,16 @@ bm_status_t bm_dev_getcount(int* count) {
 
 bm_status_t bm_dev_request(bm_handle_t* h, int devid) {
     if (driver.fail == Fault::request) return BM_ERR_FAILURE;
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        if (devid < 0 || devid >= 4) return BM_ERR_FAILURE;
+        driver.check(!driver.multi_live[static_cast<size_t>(devid)]);
+        driver.multi_live[static_cast<size_t>(devid)] = true;
+        driver.multi_contexts[static_cast<size_t>(devid)].dev_id = devid;
+        ++driver.requests;
+        *h = &driver.multi_contexts[static_cast<size_t>(devid)];
+        return BM_SUCCESS;
+    }
     driver.check(!driver.live);
     driver.live = true;
     driver.last_dev_id = devid;
@@ -85,7 +124,8 @@ bm_status_t bm_get_misc_info(bm_handle_t h, struct bm_misc_info* info) {
     driver.handle(h);
     if (!info) return BM_ERR_FAILURE;
     std::memset(info, 0, sizeof(*info));
-    const int idx = (driver.last_dev_id >= 0 && driver.last_dev_id < 4) ? driver.last_dev_id : 0;
+    const int dev_id = driver.multi_ctx ? h->dev_id : driver.last_dev_id;
+    const int idx = (dev_id >= 0 && dev_id < 4) ? dev_id : 0;
     info->pcie_soc_mode = driver.dev_soc_mode[static_cast<size_t>(idx)];
     info->chipid = 0x1694u;
     info->tpu_core_num = 4;
@@ -95,6 +135,14 @@ bm_status_t bm_get_misc_info(bm_handle_t h, struct bm_misc_info* info) {
 
 void bm_dev_free(bm_handle_t h) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        const size_t idx = static_cast<size_t>(h->dev_id);
+        driver.check(!driver.multi_mod[idx]);
+        driver.multi_live[idx] = false;
+        ++driver.frees;
+        return;
+    }
     driver.check(!driver.module && driver.allocations == driver.releases);
     driver.live = false;
     ++driver.frees;
@@ -105,8 +153,16 @@ bm_status_t bm_set_core_affinity(bm_handle_t h, int, int) {
     return driver.fail == Fault::affinity ? BM_ERR_FAILURE : BM_SUCCESS;
 }
 
-bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, unsigned long long) {
+bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, unsigned long long size) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        ++driver.attempts;
+        const unsigned id = ++driver.allocations;
+        driver.multi_mem[id].assign(static_cast<size_t>(size), 0);
+        mem->opaque[0] = id;
+        return BM_SUCCESS;
+    }
     ++driver.attempts;
     if ((driver.fail == Fault::first_alloc && driver.attempts == 1) ||
         (driver.fail == Fault::second_alloc && driver.attempts == 2)) return BM_ERR_FAILURE;
@@ -118,6 +174,13 @@ bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, u
 
 void bm_free_device_u64(bm_handle_t h, bm_device_mem_u64_t mem) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        driver.check(driver.multi_mem.erase(mem.opaque[0]) == 1u);
+        driver.multi_mapped.erase(mem.opaque[0]);
+        ++driver.releases;
+        return;
+    }
     auto& live = driver.buffers.at(mem.opaque[0]);
     driver.check(live && !driver.mapped);
     driver.sync_before_free_count = driver.sync_calls;
@@ -125,21 +188,42 @@ void bm_free_device_u64(bm_handle_t h, bm_device_mem_u64_t mem) {
     ++driver.releases;
 }
 
-bm_status_t bm_memcpy_d2d_byte_u64(bm_handle_t h, bm_device_mem_u64_t dst, unsigned long long,
-                                  bm_device_mem_u64_t src, unsigned long long, unsigned long long) {
+bm_status_t bm_memcpy_d2d_byte_u64(bm_handle_t h, bm_device_mem_u64_t dst, unsigned long long dst_off,
+                                  bm_device_mem_u64_t src, unsigned long long src_off, unsigned long long size) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        auto it_d = driver.multi_mem.find(dst.opaque[0]);
+        auto it_s = driver.multi_mem.find(src.opaque[0]);
+        driver.check(it_d != driver.multi_mem.end() && it_s != driver.multi_mem.end());
+        if (it_d == driver.multi_mem.end() || it_s == driver.multi_mem.end()) return BM_ERR_FAILURE;
+        if (dst_off + size > it_d->second.size() || src_off + size > it_s->second.size()) return BM_ERR_FAILURE;
+        std::memmove(it_d->second.data() + dst_off, it_s->second.data() + src_off, static_cast<size_t>(size));
+        return BM_SUCCESS;
+    }
     driver.check(driver.buffers.at(dst.opaque[0]) && driver.buffers.at(src.opaque[0]));
     return driver.fail == Fault::copy ? BM_ERR_FAILURE : BM_SUCCESS;
 }
 
 bm_status_t bm_thread_sync_from_core(bm_handle_t h, int) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        ++driver.sync_calls;
+        return driver.fail == Fault::sync ? BM_ERR_FAILURE : BM_SUCCESS;
+    }
     ++driver.sync_calls;
     return driver.fail == Fault::sync ? BM_ERR_FAILURE : BM_SUCCESS;
 }
 
 tpu_kernel_module_t tpu_kernel_load_module_file_key(bm_handle_t h, const char*, const char*, size_t) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        const size_t idx = static_cast<size_t>(h->dev_id);
+        driver.multi_mod[idx] = true;
+        return &driver.multi_mod[idx];
+    }
     driver.check(!driver.module && driver.releases == 2);
     if (driver.fail == Fault::load) return nullptr;
     driver.module = true;
@@ -148,19 +232,41 @@ tpu_kernel_module_t tpu_kernel_load_module_file_key(bm_handle_t h, const char*, 
 
 tpu_kernel_function_t tpu_kernel_get_function(bm_handle_t h, tpu_kernel_module_t module, const char*) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        const size_t idx = static_cast<size_t>(h->dev_id);
+        driver.check(driver.multi_mod[idx] && module == &driver.multi_mod[idx]);
+        return driver.fail == Fault::lookup ? -1 : kFnMultiFullnet;
+    }
     driver.check(driver.module && module == &driver.module);
     return driver.fail == Fault::lookup ? -1 : kFnMultiFullnet;
 }
 
 bm_status_t tpu_kernel_free_module(bm_handle_t h, tpu_kernel_module_t module) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        const size_t idx = static_cast<size_t>(h->dev_id);
+        driver.check(driver.multi_mod[idx] && module == &driver.multi_mod[idx]);
+        driver.multi_mod[idx] = false;
+        return BM_SUCCESS;
+    }
     driver.check(driver.module && module == &driver.module && driver.allocations == driver.releases);
     driver.module = false;
     return BM_SUCCESS;
 }
 
-bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t*, unsigned long long* ptr) {
+bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t* mem, unsigned long long* ptr) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        ++driver.mmap_calls;
+        if (driver.fail == Fault::map) return BM_ERR_FAILURE;
+        auto it = driver.multi_mem.find(mem->opaque[0]);
+        if (it == driver.multi_mem.end()) return BM_ERR_FAILURE;
+        driver.multi_mapped[mem->opaque[0]] = true;
+        *ptr = reinterpret_cast<uintptr_t>(it->second.data());
+        return BM_SUCCESS;
+    }
     ++driver.mmap_calls;
     driver.check(!driver.mapped);
     if (driver.fail == Fault::map) return BM_ERR_FAILURE;
@@ -171,6 +277,11 @@ bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t*, unsi
 
 bm_status_t bm_mem_unmap_device_mem_u64(bm_handle_t h, void* ptr, unsigned long long) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        (void)ptr;
+        return BM_SUCCESS;
+    }
     driver.check(driver.mapped && ptr == driver.page.data());
     driver.sync_before_unmap_count = driver.sync_calls;
     driver.mapped = false;
@@ -197,21 +308,51 @@ bm_status_t bm_get_gmem_heap_stat_byte_by_id(bm_handle_t h, bm_heap_stat_byte_t*
     st->mem_avail = st->mem_total - (static_cast<uint64_t>(driver.last_dev_id) << 20);
     return BM_SUCCESS;
 }
-bm_status_t bm_mem_flush_partial_device_mem_u64(bm_handle_t, bm_device_mem_u64_t*, unsigned long long,
-                                               unsigned long long) { return BM_ERR_FAILURE; }
-bm_status_t bm_mem_invalidate_partial_device_mem_u64(bm_handle_t, bm_device_mem_u64_t*, unsigned long long,
-                                                    unsigned long long) { return BM_ERR_FAILURE; }
-bm_status_t bm_memcpy_s2d_partial_offset_u64(bm_handle_t h, bm_device_mem_u64_t, void* src, unsigned long long size,
-                                             unsigned long long offset) {
+bm_status_t bm_mem_flush_partial_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t*, unsigned long long,
+                                               unsigned long long) {
+    if (driver.multi_ctx && driver.allow_flush_inv) {
+        driver.handle(h);
+        return BM_SUCCESS;
+    }
+    return BM_ERR_FAILURE;
+}
+bm_status_t bm_mem_invalidate_partial_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t*, unsigned long long,
+                                                    unsigned long long) {
+    if (driver.multi_ctx && driver.allow_flush_inv) {
+        driver.handle(h);
+        return BM_SUCCESS;
+    }
+    return BM_ERR_FAILURE;
+}
+bm_status_t bm_memcpy_s2d_partial_offset_u64(bm_handle_t h, bm_device_mem_u64_t dst, void* src,
+                                             unsigned long long size, unsigned long long offset) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        if (driver.fail_dma_dev == h->dev_id) return BM_ERR_FAILURE;
+        auto it = driver.multi_mem.find(dst.opaque[0]);
+        if (!src || it == driver.multi_mem.end() || offset + size > it->second.size()) return BM_ERR_FAILURE;
+        ++driver.s2d_calls;
+        std::memcpy(it->second.data() + offset, src, static_cast<size_t>(size));
+        return BM_SUCCESS;
+    }
     if (!driver.allow_dma || !src || offset + size > driver.page.size()) return BM_ERR_FAILURE;
     ++driver.s2d_calls;
     std::memcpy(driver.page.data() + offset, src, static_cast<size_t>(size));
     return BM_SUCCESS;
 }
-bm_status_t bm_memcpy_d2s_partial_offset_u64(bm_handle_t h, void* dst, bm_device_mem_u64_t, unsigned long long size,
-                                             unsigned long long offset) {
+bm_status_t bm_memcpy_d2s_partial_offset_u64(bm_handle_t h, void* dst, bm_device_mem_u64_t src,
+                                             unsigned long long size, unsigned long long offset) {
     driver.handle(h);
+    if (driver.multi_ctx) {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        if (driver.fail_dma_dev == h->dev_id) return BM_ERR_FAILURE;
+        auto it = driver.multi_mem.find(src.opaque[0]);
+        if (!dst || it == driver.multi_mem.end() || offset + size > it->second.size()) return BM_ERR_FAILURE;
+        ++driver.d2s_calls;
+        std::memcpy(dst, it->second.data() + offset, static_cast<size_t>(size));
+        return BM_SUCCESS;
+    }
     if (!driver.allow_dma || !dst || offset + size > driver.page.size()) return BM_ERR_FAILURE;
     ++driver.d2s_calls;
     std::memcpy(dst, driver.page.data() + offset, static_cast<size_t>(size));
@@ -578,6 +719,192 @@ TEST_CASE(device_id_parsing_and_selection) {
         empty_override_threw = true;
     }
     ASSERT_TRUE(empty_override_threw);
+}
+
+TEST_CASE(multi_chip_mode_and_split_helpers) {
+    ASSERT_TRUE(cv84x6::parse_multi_mode("") == cv84x6::MultiChipMode::None);
+    ASSERT_TRUE(cv84x6::parse_multi_mode("pp") == cv84x6::MultiChipMode::Pp);
+    ASSERT_TRUE(cv84x6::parse_multi_mode("TP") == cv84x6::MultiChipMode::Tp);
+    ASSERT_TRUE(cv84x6::parse_multi_mode("auto") == cv84x6::MultiChipMode::Auto);
+    bool bad_mode = false;
+    try { (void)cv84x6::parse_multi_mode("invalid"); } catch (const std::invalid_argument&) { bad_mode = true; }
+    ASSERT_TRUE(bad_mode);
+
+    const auto devs = cv84x6::parse_multi_devices("0, 1, 2", 4);
+    ASSERT_EQ(devs.size(), 3u);
+    ASSERT_EQ(devs[0], 0);
+    ASSERT_EQ(devs[1], 1);
+    ASSERT_EQ(devs[2], 2);
+
+    const auto sel = cv84x6::select_multi_device_indices(2, std::string("1,0"));
+    ASSERT_EQ(sel.size(), 2u);
+    ASSERT_EQ(sel[0], 1);
+    ASSERT_EQ(sel[1], 0);
+
+    // Weighted layer split for SoC + PCIe EP (32L -> 16/16, 64L -> 32/32, 40L -> 20/20)
+    const std::vector<cv84x6::DeviceMode> soc_ep = {cv84x6::DeviceMode::Soc, cv84x6::DeviceMode::PcieEp};
+    const auto s32 = cv84x6::compute_weighted_layer_split(32, soc_ep);
+    ASSERT_EQ(s32[0], 16u);
+    ASSERT_EQ(s32[1], 16u);
+    const auto s64 = cv84x6::compute_weighted_layer_split(64, soc_ep);
+    ASSERT_EQ(s64[0], 32u);
+    ASSERT_EQ(s64[1], 32u);
+    const auto s40 = cv84x6::compute_weighted_layer_split(40, soc_ep);
+    ASSERT_EQ(s40[0], 20u);
+    ASSERT_EQ(s40[1], 20u);
+
+    // Homogeneous 2x PCIe EP splits evenly
+    const std::vector<cv84x6::DeviceMode> ep_ep = {cv84x6::DeviceMode::PcieEp, cv84x6::DeviceMode::PcieEp};
+    const auto e64 = cv84x6::compute_weighted_layer_split(64, ep_ep);
+    ASSERT_EQ(e64[0], 32u);
+    ASSERT_EQ(e64[1], 32u);
+
+    // TransferPath selection rules (topology-agnostic)
+    ASSERT_TRUE(cv84x6::select_transfer_path(0, true, 0, true, false) == cv84x6::TransferPath::SameDeviceD2d);
+    ASSERT_TRUE(cv84x6::select_transfer_path(0, true, 1, false, false) == cv84x6::TransferPath::DirectMmapDma);
+    ASSERT_TRUE(cv84x6::select_transfer_path(1, false, 0, true, false) == cv84x6::TransferPath::DirectMmapDma);
+    ASSERT_TRUE(cv84x6::select_transfer_path(1, false, 2, false, false) == cv84x6::TransferPath::HostStaging);
+    ASSERT_TRUE(cv84x6::select_transfer_path(0, true, 1, false, true) == cv84x6::TransferPath::HostStaging);
+}
+
+TEST_CASE(device_link_copy_and_allreduce_multi_topology) {
+    auto f32_to_bf16 = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, sizeof(u));
+        u += 0x7FFFu + ((u >> 16) & 1u);
+        return static_cast<uint16_t>(u >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float x = 0.0f;
+        std::memcpy(&x, &u, sizeof(x));
+        return x;
+    };
+
+    // 1. Heterogeneous SoC (dev 0) + PCIe EP (dev 1): DirectMmapDma + CV84X6_FORCE_HOST_XFER=1
+    {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.allow_flush_inv = true;
+        driver.dev_count = 2;
+        driver.dev_soc_mode = {1, 0, 0, 0};
+
+        cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 4});
+        auto b0 = rt0.alloc_ion(8192);
+        auto b1 = rt1.alloc_ion(8192);
+        ASSERT_TRUE(b0.map() != nullptr);
+        ASSERT_TRUE(b1.map() == nullptr);
+
+        std::vector<uint8_t> pattern(1024);
+        for (size_t i = 0; i < pattern.size(); ++i) pattern[i] = static_cast<uint8_t>((i * 37u + 11u) & 0xFFu);
+        b0.upload(pattern.data(), pattern.size(), 256);
+
+        cv84x6::DeviceLink link;
+        ASSERT_TRUE(link.copy_d2d(b1, 512, b0, 256, pattern.size()) == cv84x6::TransferPath::DirectMmapDma);
+        std::vector<uint8_t> rd(pattern.size(), 0);
+        b1.download(rd.data(), rd.size(), 512);
+        ASSERT_TRUE(rd == pattern);
+
+        // Forced Host-staging path (simulates 2x PCIe EP)
+        link.set_force_host_xfer(true);
+        std::vector<uint8_t> p2(1024, 0x5Au);
+        b1.upload(p2.data(), p2.size(), 1024);
+        ASSERT_TRUE(link.copy_d2d(b0, 1024, b1, 1024, p2.size()) == cv84x6::TransferPath::HostStaging);
+        b0.download(rd.data(), rd.size(), 1024);
+        ASSERT_TRUE(rd == p2);
+
+        // BF16 AllReduce Sum across N=2 (DirectMmapDma & forced HostStaging)
+        constexpr size_t kN = 512;
+        std::vector<uint16_t> v0(kN), v1(kN), out0(kN), out1(kN);
+        for (size_t i = 0; i < kN; ++i) {
+            v0[i] = f32_to_bf16(static_cast<float>(i) * 0.25f - 10.0f);
+            v1[i] = f32_to_bf16(static_cast<float>(i) * -0.125f + 3.5f);
+        }
+        for (bool force_host : {false, true}) {
+            link.set_force_host_xfer(force_host);
+            b0.upload(v0.data(), kN * sizeof(uint16_t), 0);
+            b1.upload(v1.data(), kN * sizeof(uint16_t), 0);
+            cv84x6::IonBuffer* ptrs[2] = {&b0, &b1};
+            size_t offs[2] = {0, 0};
+            auto p = link.allreduce_bf16_sum(ptrs, offs, 2, kN);
+            ASSERT_TRUE(p == (force_host ? cv84x6::TransferPath::HostStaging : cv84x6::TransferPath::DirectMmapDma));
+            b0.download(out0.data(), kN * sizeof(uint16_t), 0);
+            b1.download(out1.data(), kN * sizeof(uint16_t), 0);
+            ASSERT_TRUE(out0 == out1);
+            for (size_t i = 0; i < kN; ++i) {
+                const float exp_f = bf16_to_f32(v0[i]) + bf16_to_f32(v1[i]);
+                ASSERT_EQ(out0[i], f32_to_bf16(exp_f));
+            }
+        }
+
+        // Fault injection during AllReduce DMA failure must throw cleanly without corrupting driver state
+        driver.fail_dma_dev = 1;
+        link.set_force_host_xfer(false);
+        bool ar_threw = false;
+        try {
+            cv84x6::IonBuffer* ptrs[2] = {&b0, &b1};
+            size_t offs[2] = {0, 0};
+            (void)link.allreduce_bf16_sum(ptrs, offs, 2, kN);
+        } catch (const std::runtime_error&) {
+            ar_threw = true;
+        }
+        ASSERT_TRUE(ar_threw);
+        driver.fail_dma_dev = -1;
+    }
+    driver.verify();
+
+    // 2. Pure 4x PCIe EP HostStaging AllReduce + MultiDeviceGroup parallel_run & exception propagation
+    {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.allow_flush_inv = true;
+        driver.dev_count = 4;
+        driver.dev_soc_mode = {0, 0, 0, 0};
+
+        cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt2(2, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt3(3, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::MultiDeviceGroup grp({&rt0, &rt1, &rt2, &rt3});
+        ASSERT_EQ(grp.size(), 4u);
+
+        constexpr size_t kN = 128;
+        std::vector<cv84x6::IonBuffer> bufs;
+        bufs.push_back(rt0.alloc_ion(4096));
+        bufs.push_back(rt1.alloc_ion(4096));
+        bufs.push_back(rt2.alloc_ion(4096));
+        bufs.push_back(rt3.alloc_ion(4096));
+
+        grp.parallel_run([&](size_t r) {
+            std::vector<uint16_t> vals(kN, f32_to_bf16(static_cast<float>(r + 1u)));
+            bufs[r].upload(vals.data(), vals.size() * sizeof(uint16_t), 0);
+        });
+
+        cv84x6::IonBuffer* ptrs[4] = {&bufs[0], &bufs[1], &bufs[2], &bufs[3]};
+        size_t offs[4] = {0, 0, 0, 0};
+        cv84x6::DeviceLink link;
+        ASSERT_TRUE(link.allreduce_bf16_sum(ptrs, offs, 4, kN) == cv84x6::TransferPath::HostStaging);
+        const uint16_t exp10 = f32_to_bf16(10.0f); // 1 + 2 + 3 + 4
+        for (size_t r = 0; r < 4; ++r) {
+            std::vector<uint16_t> rd(kN, 0);
+            bufs[r].download(rd.data(), rd.size() * sizeof(uint16_t), 0);
+            for (size_t i = 0; i < kN; ++i) ASSERT_EQ(rd[i], exp10);
+        }
+
+        // Exception propagation from worker rank 2
+        bool propagated = false;
+        try {
+            grp.parallel_run([&](size_t r) {
+                if (r == 2u) throw std::runtime_error("injected rank2 fault");
+            });
+        } catch (const std::runtime_error& e) {
+            propagated = std::string(e.what()).find("injected rank2 fault") != std::string::npos;
+        }
+        ASSERT_TRUE(propagated);
+        grp.sync_all();
+    }
+    driver.verify();
 }
 
 int main() { return test_fw::run_all("runtime fault injection"); }
