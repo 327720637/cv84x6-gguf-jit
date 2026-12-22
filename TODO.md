@@ -26,14 +26,14 @@
 - [x] 上游化纯 Python 3 标准库、通用热门 GGUF 拓扑兼容扫描脚本 `tools/gguf_compat_radar.py`（支持离线 `--local-gguf` 与在线 HF Hub Range `<= 8 MiB` 探测；PR #49）
 
 ### P0.2 双向 Encoder 家族与首批高 ROI 通用拓扑原语
-- [-] **双向 Encoder（BERT / RoBERTa / BGE / ModernBERT / Nomic / Jina Embedding & Reranker）**：
-  - [ ] 非因果全注意力（Bidirectional Flash Attention）4 核融合与动态掩码
-  - [ ] 标准 LayerNorm（含可选 bias）+ Post-Norm / Pre-Norm 纯拓扑识别
-  - [ ] 句向量 `CLS` / `MEAN` / `LAST` / `RANK` 池化零回退闭环与真机余弦/吞吐验证
-- [-] **首批高 ROI 通用 LLM/Hybrid/MoE 原语补齐**：
-  - [ ] 门控短卷积原语（Gated `shortconv`，覆盖 LFM2 / LFM2-MoE / LFM3 等轻量混合架构，与因果 Conv1d 基础设施复用）
-  - [ ] 并行 Dense + Sparse MoE 双分支 FFN 融合原语（无架构名分支，纯 DAG 拓扑自动识别）
-  - [ ] 无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）双 RoPE 参数协同融合
+- [x] **双向 Encoder（BERT / RoBERTa / BGE / ModernBERT / Nomic / Jina / EmbeddingGemma Embedding & Reranker）**：
+  - [x] 非因果全注意力（Bidirectional Flash Attention）1/2/4 核融合与 2D 动态掩码
+  - [x] 标准 LayerNorm（含可选 bias）/ RMSNorm + Post-Norm / Pre-Norm / Sandwich + 绝对位置嵌入 / RoPE / 双 RoPE SWA + Plain MLP / GLU / Split-GLU 纯拓扑识别
+  - [x] 句向量 `CLS` / `MEAN` / `LAST` / `RANK` 池化 + L2 归一化零回退闭环与真机实测（`bge-m3-q8_0` `B=1..8` `62.65–101.77 vec/s`、`13.5×–22.8×` vs CPU、cos `0.999400`；`nomic-embed-text-v1.5.Q8_0` `B=1..8` `127.70–207.43 vec/s`、`13.6×–19.7×` vs CPU、cos `0.999390`；均 `fallback=0` 且 `1024 MiB` 投毒逐位一致）
+- [x] **首批高 ROI 通用 LLM/Hybrid/MoE 原语补齐**：
+  - [x] 门控短卷积原语（Gated `shortconv`，覆盖 LFM2 / LFM2-MoE / LFM3 等轻量混合架构，支持 1/2/4 核与多流 `n_seq` 状态复用；实测 `LFM2-1.2B-Q4_K_M` 4 核 `pp512=6610.18 t/s` `196.1×`、`tg128=120.16 t/s` `13.4×`、`B=4` `S_TG=119.78 t/s`、`|ΔPPL|=0.476%`、`fallback=0`、`1024 MiB` 投毒逐位一致）
+  - [x] 并行 Dense + Sparse MoE 双分支 FFN 融合原语（纯 DAG 拓扑自动识别，覆盖 Gemma 4 / MiniCPM5 / MiniCPM-V-4.7-1B 类并行双分支结构，1/2/4 核 `GDMA_gather` + Dense 通道通过 G2/G3 虚拟 NaN 投毒验证）
+  - [x] 无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）双 RoPE 参数协同融合（全执行路径支持 + 零缓存键冲突结构哈希验证）
 
 ### P0.3 音频多模态、TTS、Encoder-Decoder、Diffusion LLM 与剩余量化类型
 - [ ] **音频 / ASR 多模态投影器（`llama-mtmd-cli` / `llama-server` 音频编码器）**：复用 P0.2 双向 LayerNorm Encoder、P1 1D Conv 与 P2 通用 4 核 2D Conv 原语，将 **`Qwen3-ASR-0.6B` / `Qwen3-ASR-1.7B`**（`ggml-org/Qwen3-ASR-*-GGUF`，`qwen3a` 3 层 `Conv2D` + 双向 Encoder + Qwen3 解码器）作为**重点真机验证目标**，同时覆盖 Whisper-Audio / Qwen2-Audio / Conformer 类音频编码器零回退加速
@@ -47,9 +47,9 @@
 | # | 模型大类 | 代表架构 / 能力 | 状态 | 备注 |
 |---|---|---|---|---|
 | 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 / MiniCPM5-1B·2B / Gemma-4-E2B·E4B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、MTP 与 `1/2/4-core` 绑核 |
-| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B / MiniCPM5-15B-A2.5B | `[x]` | 1-Launch `GDMA_gather` + Dense/MoE 混排 + GDN 环缓 + QSA/HC/0-ION Host PLE + MTP |
+| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B / MiniCPM5-15B-A2.5B / LFM2 | `[x]` | 1-Launch `GDMA_gather` + Dense/MoE 混排 + GDN/`shortconv` 环缓 + QSA/HC/0-ION Host PLE + MTP |
 | 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V-4.7-1B / Gemma-4 Vision / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 + 非 RoPE ViT/Resampler |
-| 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni（已支持）；双向 BERT/BGE/ModernBERT/Nomic/Jina（适配中） | `[-]` | 因果与多模态向量已合入；双向 Encoder 在 P0.2 收口 |
+| 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni；双向 BERT/BGE/ModernBERT/Nomic/Jina/EmbeddingGemma | `[x]` | 因果、多模态与双向 Encoder 均已实现 `fallback=0` 与实硅闭环 |
 | 5 | 音频 / ASR 多模态 | **重点验证 `Qwen3-ASR-0.6B / 1.7B`**（`qwen3a`）；Gemma-4 Audio 已实测 `2.25×` | `[ ]` | 复用 P0.2 双向 Encoder + P1 1D Conv + P2 2D Conv，排入 P0.3 重点验收 |
 | 6 | 原生 TTS | LLM-TTS 声学 token 与解码管线 | `[ ]` | 排入 P0.3 |
 | 7 | Encoder-Decoder | T5 / Flan-T5 等编解码器 | `[ ]` | 复用 P1 Cross-Attention 原语 |

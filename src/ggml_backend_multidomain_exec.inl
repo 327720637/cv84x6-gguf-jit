@@ -22,7 +22,12 @@ static bool is_multidomain_llm(const MatchedLlmGraph& g) {
                    l.k_cache->buffer != ref_fa->k_cache->buffer ||
                    l.k_cache->ne[1] != ref_fa->k_cache->ne[1] ||
                    l.kq_mask != ref_fa->kq_mask ||
+                   l.rope.mode != ref_fa->rope.mode ||
+                   l.rope.n_dims != ref_fa->rope.n_dims ||
                    l.rope.freq_base != ref_fa->rope.freq_base ||
+                   l.rope.freq_scale != ref_fa->rope.freq_scale ||
+                   l.rope.ext_factor != ref_fa->rope.ext_factor ||
+                   l.rope.attn_factor != ref_fa->rope.attn_factor ||
                    l.rope.freq_factors != ref_fa->rope.freq_factors) {
             return true;
         }
@@ -101,14 +106,23 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
         const uint32_t l_max_seq = static_cast<uint32_t>(l.k_cache->ne[1]);
         const uint32_t l_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, l.k_cache->ne[2]));
 
+        const uint32_t l_rdim = (l.rope.n_dims > 0) ? static_cast<uint32_t>(l.rope.n_dims) : l.head_dim;
         int found = -1;
         for (size_t d = 0; d < domains.size(); ++d) {
+            const bool mask_compat =
+                l.kv_shared || !domains[d].has_owner || domains[d].owner_layer->kq_mask == l.kq_mask;
             if (domains[d].kv_buf == lkv &&
                 domains[d].max_seq == l_max_seq &&
                 domains[d].n_kv_heads == l.n_kv_heads &&
                 domains[d].head_dim == l.head_dim &&
+                domains[d].rotary_dim == l_rdim &&
+                domains[d].rope.mode == l.rope.mode &&
                 domains[d].rope.freq_base == l.rope.freq_base &&
-                domains[d].rope.freq_factors == l.rope.freq_factors) {
+                domains[d].rope.freq_scale == l.rope.freq_scale &&
+                domains[d].rope.ext_factor == l.rope.ext_factor &&
+                domains[d].rope.attn_factor == l.rope.attn_factor &&
+                domains[d].rope.freq_factors == l.rope.freq_factors &&
+                mask_compat) {
                 found = static_cast<int>(d);
                 break;
             }
@@ -613,6 +627,24 @@ static enum ggml_status execute_matched_multidomain_llm_graph(Cv84x6BackendConte
 
         std::vector<const MultiCoreCmdBuffer*> cmd_ptrs;
         MultiCoreCmdBuffer ple_cmd(rt->topology());
+        MultiCoreCmdBuffer embd_norm_cmd(rt->topology());
+        if (mreq.layer_begin == 0 && g.has_embd_norm) {
+            RmsNormConfig en;
+            en.M = mreq.cur_M;
+            en.hidden = g.hidden_size;
+            en.eps = g.embd_norm_eps;
+            en.has_weight = false;
+            en.tag_input = kTagActNeuron;
+            en.tag_output = kTagActNeuron;
+            en.offset_input = nlayout.hidden;
+            en.offset_output = nlayout.hidden;
+            en.emit_end_barrier = true;
+            en.barrier_msg_id = 0x18;
+            emit_rmsnorm_4core(embd_norm_cmd, en);
+            embd_norm_cmd.finalize();
+            cmd_ptrs.push_back(&embd_norm_cmd);
+        }
+
         if (mreq.include_ple_prologue && g.has_gated_ple) {
             GatedPlePrologueConfig pcfg;
             pcfg.M = mreq.cur_M;

@@ -585,11 +585,13 @@ bool match_shared_expert_branch(const ggml_tensor* node,
 }
 
 // Pure topological matcher for GGML Sparse MoE FFN (+ optional Shared Expert)
-// Handles standard Sparse MoE (Qwen3-MoE, OLMoE, Mixtral) and Hybrid GDN+MoE (Qwen3.5/3.6-MoE),
-// separate or merged gate_up_exps, Softmax / Sigmoid / SoftmaxWeight routing, optional bias/renorm/scale.
+// Handles standard Sparse MoE, Hybrid GDN+MoE, and Parallel Dense+MoE dual branches,
+// separate or merged gate_up_exps, SwiGLU / GEGLU / GEGLU_ERF, Softmax / Sigmoid / SoftmaxWeight routing,
+// optional bias/renorm/scale, and optional independent router RMSNorm+scale input.
 bool match_moe_ffn(const ggml_tensor* ffn_out,
                    const ggml_tensor* expected_inp,
-                   MatchedMoeFfn& out) {
+                   MatchedMoeFfn& out,
+                   const ggml_tensor* router_res_inp = nullptr) {
     out = MatchedMoeFfn{};
     if (!ffn_out || !expected_inp) return false;
 
@@ -650,19 +652,36 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
     out.n_experts = static_cast<uint32_t>(down_w->ne[2]);
     if (out.top_k > out.n_experts) return false;
 
-    // 5. SwiGLU activation: GLU(gate, up, SWIGLU) or MUL(SILU(gate), up)
+    // 5. GLU activation: SWIGLU / GEGLU / GEGLU_ERF (either GGML_OP_GLU or MUL(UNARY(gate), up))
     const ggml_tensor* gate_node = nullptr;
     const ggml_tensor* up_node = nullptr;
-    if (act && act->op == GGML_OP_GLU && ggml_get_glu_op(act) == GGML_GLU_OP_SWIGLU &&
-        act->src[0] && act->src[1]) {
+    if (act && act->op == GGML_OP_GLU && act->src[0] && act->src[1]) {
+        const auto gop = ggml_get_glu_op(act);
+        if (gop == GGML_GLU_OP_SWIGLU) {
+            out.glu_act = GluAct::Silu;
+        } else if (gop == GGML_GLU_OP_GEGLU) {
+            out.glu_act = GluAct::GeluTanh;
+        } else if (gop == GGML_GLU_OP_GEGLU_ERF) {
+            out.glu_act = GluAct::GeluErf;
+        } else {
+            return false;
+        }
         int32_t swapped = op_param_i32(act, 1);
         gate_node = swapped ? act->src[1] : act->src[0];
         up_node = swapped ? act->src[0] : act->src[1];
     } else if (act && act->op == GGML_OP_MUL && act->src[0] && act->src[1]) {
-        if (act->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(act->src[0]) == GGML_UNARY_OP_SILU) {
+        auto match_u = [&](const ggml_tensor* u, GluAct& ga) -> bool {
+            if (!u || u->op != GGML_OP_UNARY || !u->src[0]) return false;
+            const auto uop = ggml_get_unary_op(u);
+            if (uop == GGML_UNARY_OP_SILU) { ga = GluAct::Silu; return true; }
+            if (uop == GGML_UNARY_OP_GELU) { ga = GluAct::GeluTanh; return true; }
+            if (uop == GGML_UNARY_OP_GELU_ERF) { ga = GluAct::GeluErf; return true; }
+            return false;
+        };
+        if (match_u(act->src[0], out.glu_act)) {
             gate_node = act->src[0]->src[0];
             up_node = act->src[1];
-        } else if (act->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(act->src[1]) == GGML_UNARY_OP_SILU) {
+        } else if (match_u(act->src[1], out.glu_act)) {
             gate_node = act->src[1]->src[0];
             up_node = act->src[0];
         } else {
@@ -722,6 +741,8 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         } else if (den && den->op == GGML_OP_SCALE && den->src[0]) {
             out.norm_eps = op_param_f32(den, 1);
             sum_node = unwrap_single_view(den->src[0]);
+        } else if (den && den->op == GGML_OP_SUM_ROWS) {
+            sum_node = den;
         }
         if (!sum_node || sum_node->op != GGML_OP_SUM_ROWS || unwrap_single_view(sum_node->src[0]) != num) {
             return false;
@@ -786,15 +807,170 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         return false;
     }
 
-    // 10. Router linear: MUL_MAT(gate_inp_w, expected_inp)
+    // 10. Router linear: MUL_MAT(gate_inp_w, expected_inp OR scaled RMSNorm(router_res_inp))
     const ggml_tensor *wg_inp = nullptr, *bg_inp = nullptr, *xg_inp = nullptr;
     if (!match_linear(logits_node, wg_inp, bg_inp, xg_inp)) return false;
     if (bg_inp != nullptr) return false;
-    if (unwrap_single_view(xg_inp) != unwrap_single_view(expected_inp)) return false;
+    const ggml_tensor* xgu = unwrap_single_view(xg_inp);
+    if (xgu != unwrap_single_view(expected_inp)) {
+        // Optional independent router pre-norm: MUL([SCALE(]RMS_NORM(router_res_inp, eps)[, s)], w)
+        // or SCALE(RMS_NORM(router_res_inp, eps), s) or plain RMS_NORM(router_res_inp, eps)
+        bool router_norm_ok = false;
+        if (router_res_inp != nullptr && xgu != nullptr) {
+            const ggml_tensor* rcur = xgu;
+            const ggml_tensor* r_w = nullptr;
+            float r_scale = 1.0f;
+            if (rcur->op == GGML_OP_MUL && rcur->src[0] && rcur->src[1]) {
+                if (is_leaf_weight(rcur->src[1]) && rcur->src[1]->type == GGML_TYPE_F32) {
+                    r_w = rcur->src[1];
+                    rcur = unwrap_single_view(rcur->src[0]);
+                } else if (is_leaf_weight(rcur->src[0]) && rcur->src[0]->type == GGML_TYPE_F32) {
+                    r_w = rcur->src[0];
+                    rcur = unwrap_single_view(rcur->src[1]);
+                }
+            }
+            if (rcur && rcur->op == GGML_OP_SCALE && rcur->src[0] && op_param_f32(rcur, 1) == 0.0f) {
+                r_scale = op_param_f32(rcur, 0);
+                rcur = unwrap_single_view(rcur->src[0]);
+            }
+            if (rcur && rcur->op == GGML_OP_RMS_NORM && rcur->src[0] &&
+                unwrap_single_view(rcur->src[0]) == unwrap_single_view(router_res_inp)) {
+                out.has_router_pre_norm = true;
+                out.router_pre_norm_w = r_w;
+                out.router_pre_norm_eps = op_param_f32(rcur, 0);
+                out.router_in_scale = r_scale;
+                router_norm_ok = true;
+            }
+        }
+        if (!router_norm_ok) return false;
+    }
     if (static_cast<uint32_t>(wg_inp->ne[1]) != out.n_experts) return false;
     out.gate_inp_w = wg_inp;
 
     return true;
+}
+
+// Pure topological matcher for Parallel Dense + Sparse MoE Dual-Branch FFN acting on the same residual `cand_res`:
+//   [combined_post_norm(] ADD([dense_post_norm(]DenseGLU([dense_pre_norm(]cand_res[)])[)],
+//                              [moe_post_norm(]SparseMoE([moe_pre_norm(]cand_res[)], router)[)]) [)]
+bool match_parallel_dense_moe_ffn(const ggml_tensor* cand_ffn,
+                                  const ggml_tensor* cand_res,
+                                  const ggml_cgraph* cgraph,
+                                  int lim_idx,
+                                  MatchedParallelDenseMoe& out,
+                                  bool native_projection = false) {
+    out = MatchedParallelDenseMoe{};
+    if (!cand_ffn || !cand_res || !cgraph || lim_idx <= 0) return false;
+
+    const ggml_tensor* add_node = unwrap_single_view(cand_ffn);
+    {
+        const ggml_tensor *cx = nullptr, *cw = nullptr;
+        float ceps = 1e-6f;
+        if (match_rmsnorm_mul(add_node, cx, cw, ceps)) {
+            out.combined_post_norm_w = cw;
+            out.combined_post_norm_eps = ceps;
+            add_node = unwrap_single_view(cx);
+        }
+    }
+    if (!add_node || add_node->op != GGML_OP_ADD || !add_node->src[0] || !add_node->src[1]) {
+        return false;
+    }
+
+    // Collect all RMSNorm(cand_res, w) nodes in cgraph before lim_idx
+    std::vector<std::tuple<const ggml_tensor*, const ggml_tensor*, float>> res_norms;
+    for (int k = lim_idx - 1; k >= 0; --k) {
+        const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+        const ggml_tensor *rx = nullptr, *rw = nullptr;
+        float reps = 1e-6f;
+        if (match_rmsnorm_mul(nk, rx, rw, reps) &&
+            unwrap_single_view(rx) == unwrap_single_view(cand_res)) {
+            res_norms.emplace_back(nk, rw, reps);
+        }
+    }
+    if (res_norms.empty()) return false;
+
+    auto try_pair = [&](const ggml_tensor* dense_cand, const ggml_tensor* moe_cand) -> bool {
+        // Unwrap optional post-norm on each branch
+        const ggml_tensor* d_core = unwrap_single_view(dense_cand);
+        const ggml_tensor* d_pn_w = nullptr;
+        float d_pn_eps = 1e-6f;
+        {
+            const ggml_tensor *px = nullptr, *pw = nullptr;
+            float peps = 1e-6f;
+            if (match_rmsnorm_mul(d_core, px, pw, peps)) {
+                d_core = unwrap_single_view(px);
+                d_pn_w = pw;
+                d_pn_eps = peps;
+            }
+        }
+
+        const ggml_tensor* m_core = unwrap_single_view(moe_cand);
+        const ggml_tensor* m_pn_w = nullptr;
+        float m_pn_eps = 1e-6f;
+        {
+            const ggml_tensor *px = nullptr, *pw = nullptr;
+            float peps = 1e-6f;
+            if (match_rmsnorm_mul(m_core, px, pw, peps)) {
+                m_core = unwrap_single_view(px);
+                m_pn_w = pw;
+                m_pn_eps = peps;
+            }
+        }
+
+        // Match Dense GLU branch against any RMSNorm(cand_res)
+        bool dense_ok = false;
+        const ggml_tensor *du = nullptr, *dg = nullptr, *dd = nullptr;
+        const ggml_tensor* d_pre_w = nullptr;
+        float d_pre_eps = 1e-6f;
+        GluAct d_act = GluAct::Silu;
+        uint32_t d_ffn = 0;
+        for (const auto& [rn_node, rn_w, rn_eps] : res_norms) {
+            if (match_glu_ffn(d_core, rn_node, du, dg, dd, d_ffn, d_act, native_projection)) {
+                dense_ok = true;
+                d_pre_w = rn_w;
+                d_pre_eps = rn_eps;
+                break;
+            }
+        }
+        if (!dense_ok) return false;
+
+        // Match Sparse MoE branch against any RMSNorm(cand_res)
+        bool moe_ok = false;
+        MatchedMoeFfn moe;
+        const ggml_tensor* m_pre_w = nullptr;
+        float m_pre_eps = 1e-6f;
+        for (const auto& [rn_node, rn_w, rn_eps] : res_norms) {
+            if (match_moe_ffn(m_core, rn_node, moe, cand_res)) {
+                if (moe.has_shared_expert) continue; // Separate dual branch already matched as dense_cand
+                moe_ok = true;
+                m_pre_w = rn_w;
+                m_pre_eps = rn_eps;
+                break;
+            }
+        }
+        if (!moe_ok) return false;
+
+        out.active = true;
+        out.dense_pre_norm_w = d_pre_w;
+        out.dense_pre_norm_eps = d_pre_eps;
+        out.dense_up_w = du;
+        out.dense_gate_w = dg;
+        out.dense_down_w = dd;
+        out.dense_glu_act = d_act;
+        out.dense_ffn_size = d_ffn;
+        out.dense_post_norm_w = d_pn_w;
+        out.dense_post_norm_eps = d_pn_eps;
+
+        out.moe_pre_norm_w = m_pre_w;
+        out.moe_pre_norm_eps = m_pre_eps;
+        out.moe = moe;
+        out.moe_post_norm_w = m_pn_w;
+        out.moe_post_norm_eps = m_pn_eps;
+        return true;
+    };
+
+    return try_pair(add_node->src[0], add_node->src[1]) ||
+           try_pair(add_node->src[1], add_node->src[0]);
 }
 
 // Helper: unwrap optional GGML_OP_PAD around a node
@@ -1740,6 +1916,146 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     return true;
 }
 
+// Match Gated Causal Short Convolution (shortconv) branch ending at `attn_out` (before Residual Add 1):
+//   bcx = linear(in_proj, norm_inp) -> split views (b, c, x)
+//   bx = transpose(mul(b, x)) -> concat(conv_state, bx, dim=0) [or pad(bx, d_conv, 0)]
+//   conv_out = ssm_conv(bx_cat, conv_w) -> y = mul(c, conv_out) -> linear(out_proj, y)
+bool match_shortconv_branch(const ggml_tensor* attn_out,
+                            const ggml_tensor* norm_inp,
+                            const GdnRsNodeMaps& rs_maps,
+                            MatchedLlmLayer& layer,
+                            const ggml_tensor*& out_crop_ids,
+                            bool native_projection = false) {
+    // 1. Optional last-layer crop
+    const ggml_tensor* cur = unwrap_optional_crop(attn_out, out_crop_ids);
+
+    // 2. Output projection: MUL_MAT(out_proj, y)
+    const ggml_tensor *wout = nullptr, *bout = nullptr, *y_in = nullptr;
+    if (!match_linear(cur, wout, bout, y_in)) return false;
+    if (bout != nullptr || !is_dense_projection(wout, native_projection)) return false;
+
+    const uint32_t hidden = static_cast<uint32_t>(wout->ne[0]);
+    if (hidden == 0 || (hidden % 64u) != 0 || static_cast<uint32_t>(wout->ne[1]) != hidden) return false;
+
+    // 3. Output gating: y = MUL(c, conv_out) (either operand order)
+    const ggml_tensor* y_mul = unwrap_single_view(y_in);
+    if (!y_mul || y_mul->op != GGML_OP_MUL || !y_mul->src[0] || !y_mul->src[1]) return false;
+
+    const ggml_tensor* conv_out = nullptr;
+    const ggml_tensor* c_view = nullptr;
+    if (unwrap_single_view(y_mul->src[0])->op == GGML_OP_SSM_CONV) {
+        conv_out = unwrap_single_view(y_mul->src[0]);
+        c_view = y_mul->src[1];
+    } else if (unwrap_single_view(y_mul->src[1])->op == GGML_OP_SSM_CONV) {
+        conv_out = unwrap_single_view(y_mul->src[1]);
+        c_view = y_mul->src[0];
+    } else {
+        return false;
+    }
+
+    if (!conv_out->src[0] || !conv_out->src[1]) return false;
+    const ggml_tensor* conv_w = conv_out->src[1];
+    if (!is_leaf_weight(conv_w) || conv_w->type != GGML_TYPE_F32) return false;
+    const uint32_t l_cache = static_cast<uint32_t>(conv_w->ne[0]);
+    if (l_cache < 2u || l_cache > 8u || static_cast<uint32_t>(conv_w->ne[1]) != hidden) return false;
+    const uint32_t d_conv = l_cache - 1u;
+
+    const uint32_t n_seq_tokens = static_cast<uint32_t>(std::max<int64_t>(1, conv_out->ne[1]));
+    const uint32_t n_seqs = static_cast<uint32_t>(std::max<int64_t>(1, conv_out->ne[2]));
+
+    // 4. Trace conv_out->src[0]: CONCAT(conv_rs, bx_t, dim=0) OR PAD(bx_t, d_conv, 0)
+    const ggml_tensor* conv_in = strip_views(conv_out->src[0], /*strip_cont=*/true);
+    const ggml_tensor* bx_mul = nullptr;
+    const ggml_tensor* states_base = nullptr;
+    uint32_t rs_head = 0;
+    int32_t rs_zero = -1;
+    bool rs_in_place = true;
+    const ggml_tensor* s_copy = nullptr;
+
+    if (conv_in && conv_in->op == GGML_OP_CONCAT && conv_in->src[0] && conv_in->src[1] &&
+        op_param_i32(conv_in, 0) == 0) {
+        const ggml_tensor* cs_node = conv_in->src[0];
+        if (static_cast<uint32_t>(cs_node->ne[0]) != d_conv) return false;
+
+        const ggml_tensor* cs_base = strip_views(cs_node, /*strip_cont=*/true);
+        if (cs_base && cs_base->op == GGML_OP_GET_ROWS) {
+            cs_base = strip_views(cs_base->src[0], /*strip_cont=*/false);
+        }
+        if (!cs_base || cs_base->op != GGML_OP_NONE) return false;
+        states_base = cs_base;
+
+        const size_t row_bytes = static_cast<size_t>(cs_base->nb[1]);
+        if (row_bytes > 0) {
+            auto it_cpy = rs_maps.cpy_dst_node.find(cs_base);
+            if (it_cpy != rs_maps.cpy_dst_node.end() && it_cpy->second->src[1]) {
+                rs_head = static_cast<uint32_t>(total_view_offset(it_cpy->second->src[1]) / row_bytes);
+            } else if (strip_views(cs_node, /*strip_cont=*/false) == cs_base) {
+                rs_head = static_cast<uint32_t>(total_view_offset(cs_node) / row_bytes);
+            }
+
+            auto it_fill = rs_maps.fill_node.find(cs_base);
+            if (it_fill != rs_maps.fill_node.end() && it_fill->second->src[0] &&
+                it_fill->second->src[0]->ne[0] > 0) {
+                rs_zero = static_cast<int32_t>(total_view_offset(it_fill->second->src[0]) / row_bytes);
+            }
+
+            auto it_gr = rs_maps.get_rows_node.find(cs_base);
+            if (it_gr != rs_maps.get_rows_node.end() && it_gr->second->src[1]) {
+                const ggml_tensor* sc = it_gr->second->src[1];
+                rs_in_place = (sc->ne[0] == 0);
+                s_copy = strip_views(sc, /*strip_cont=*/false);
+            }
+        }
+        bx_mul = strip_views(conv_in->src[1], /*strip_cont=*/true);
+    } else if (conv_in && conv_in->op == GGML_OP_PAD && conv_in->src[0] &&
+               static_cast<uint32_t>(op_param_i32(conv_in, 0)) == d_conv &&
+               op_param_i32(conv_in, 1) == 0) {
+        bx_mul = strip_views(conv_in->src[0], /*strip_cont=*/true);
+    } else {
+        return false;
+    }
+
+    // 5. bx_mul = MUL(b, x) where b, c, x are views at offsets 0, H*4, 2*H*4 of bcx = MUL_MAT(in_proj, norm_inp)
+    if (!bx_mul || bx_mul->op != GGML_OP_MUL || !bx_mul->src[0] || !bx_mul->src[1]) return false;
+
+    const ggml_tensor* bcx_c = strip_views(c_view, /*strip_cont=*/false);
+    const ggml_tensor* bcx_0 = strip_views(bx_mul->src[0], /*strip_cont=*/false);
+    const ggml_tensor* bcx_1 = strip_views(bx_mul->src[1], /*strip_cont=*/false);
+    if (!bcx_c || bcx_c != bcx_0 || bcx_c != bcx_1) return false;
+
+    const size_t off_c = total_view_offset(c_view);
+    const size_t off_0 = total_view_offset(bx_mul->src[0]);
+    const size_t off_1 = total_view_offset(bx_mul->src[1]);
+    const size_t chunk_bytes = static_cast<size_t>(hidden) * sizeof(float);
+    if (off_c != chunk_bytes) return false;
+    if (!((off_0 == 0 && off_1 == 2u * chunk_bytes) || (off_1 == 0 && off_0 == 2u * chunk_bytes))) {
+        return false;
+    }
+
+    const ggml_tensor *win = nullptr, *bin = nullptr, *xin = nullptr;
+    if (!match_linear(bcx_c, win, bin, xin)) return false;
+    if (bin != nullptr || !is_dense_projection(win, native_projection)) return false;
+    if (unwrap_single_view(xin) != unwrap_single_view(norm_inp)) return false;
+    if (static_cast<uint32_t>(win->ne[0]) != hidden ||
+        static_cast<uint32_t>(win->ne[1]) != 3u * hidden) {
+        return false;
+    }
+
+    layer.is_shortconv = true;
+    layer.shortconv_in_proj = win;
+    layer.shortconv_conv_w = conv_w;
+    layer.shortconv_out_proj = wout;
+    layer.shortconv_states_all = states_base;
+    layer.shortconv_s_copy = s_copy;
+    layer.shortconv_kernel = l_cache;
+    layer.shortconv_n_seqs = n_seqs;
+    layer.shortconv_n_seq_tokens = n_seq_tokens;
+    layer.shortconv_rs_head = rs_head;
+    layer.shortconv_rs_zero = rs_zero;
+    layer.shortconv_rs_in_place = rs_in_place;
+    return true;
+}
+
 } // namespace
 
 bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx) {
@@ -1785,7 +2101,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             const ggml_tensor* src_base = strip_views(n->src[0], /*strip_cont=*/false);
             const ggml_tensor* dst_base = strip_views(n->src[1], /*strip_cont=*/false);
             if (dst_base && dst_base->op == GGML_OP_NONE &&
-                src_base && src_base->op == GGML_OP_GATED_DELTA_NET) {
+                src_base && (src_base->op == GGML_OP_GATED_DELTA_NET || src_base->op == GGML_OP_CONCAT)) {
                 rs_maps.cpy_dst_node[dst_base] = n;
             }
         }
@@ -2262,7 +2578,7 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     }
     if (!cur) return false;
 
-    // 1. Optional Final Logit Softcapping + LM Head: [softcap(]MUL_MAT(lm_head_w, cur) (+ optional output_b)[)]
+    // 1. Optional Final Logit Softcapping + Optional Logit Scale + LM Head
     {
         const ggml_tensor* logits_out_node = cur;
         const ggml_tensor* lin_cur = cur;
@@ -2272,12 +2588,18 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         if (has_sc) {
             lin_cur = sc_inner;
         }
+        float l_scale = 1.0f;
+        if (lin_cur && lin_cur->op == GGML_OP_SCALE && lin_cur->src[0] && op_param_f32(lin_cur, 1) == 0.0f) {
+            l_scale = op_param_f32(lin_cur, 0);
+            lin_cur = unwrap_single_view(lin_cur->src[0]);
+        }
         const ggml_tensor *w = nullptr, *b = nullptr, *x = nullptr;
         if (match_linear(lin_cur, w, b, x) && is_dense_projection(w, false)) {
             out.has_lm_head = true;
             out.lm_head_w = w;
             out.lm_head_b = b;
             out.logits_tensor = logits_out_node;
+            out.logit_scale = l_scale;
             out.logit_softcap = has_sc ? sc_cap : 0.0f;
             out.vocab_size = static_cast<uint32_t>(w->ne[1]);
             out.n_outputs = static_cast<uint32_t>(logits_out_node->ne[1]);
@@ -2678,12 +3000,15 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         GluAct ffn_glu_act = GluAct::Silu;
         uint32_t ffn_size = 0;
         bool is_moe_layer = false;
+        bool is_parallel_moe_layer = false;
         MatchedMoeFfn moe_ffn;
+        MatchedParallelDenseMoe parallel_moe_ffn;
 
         auto try_ffn_side = [&](const ggml_tensor* cand_ffn, const ggml_tensor* cand_res) -> bool {
             // Find Post-Attention RMSNorm consuming `cand_res` before `cur`
             auto it_cur = node_idx.find(cur);
             if (it_cur == node_idx.end()) return false;
+
             const ggml_tensor* rn_node = nullptr;
             const ggml_tensor* rn_w = nullptr;
             float rn_eps = 1e-6f;
@@ -2740,6 +3065,19 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
                 ffn_norm_eps = rn_eps;
                 return true;
             }
+            // 3. Try Parallel Dense + Sparse MoE Dual-Branch FFN (independent pre/post norms / router norm)
+            if (match_parallel_dense_moe_ffn(cand_ffn, cand_res, cgraph, it_cur->second,
+                                             parallel_moe_ffn, embedding)) {
+                is_parallel_moe_layer = true;
+                is_moe_layer = false;
+                ffn_out = cand_ffn;
+                ffn_inp = cand_res;
+                ffn_norm_w = parallel_moe_ffn.dense_pre_norm_w;
+                ffn_norm_eps = parallel_moe_ffn.dense_pre_norm_eps;
+                ffn_post_norm_w = parallel_moe_ffn.combined_post_norm_w;
+                ffn_post_norm_eps = parallel_moe_ffn.combined_post_norm_eps;
+                return true;
+            }
             return false;
         };
 
@@ -2771,7 +3109,11 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         layer.gated_ple_glu_act = gple_act;
         layer.gated_ple_slice_idx = gple_slice_idx;
         layer.is_moe = is_moe_layer;
-        if (is_moe_layer) {
+        layer.is_parallel_dense_moe = is_parallel_moe_layer;
+        if (is_parallel_moe_layer) {
+            layer.parallel_moe = parallel_moe_ffn;
+            layer.ffn_size = parallel_moe_ffn.dense_ffn_size;
+        } else if (is_moe_layer) {
             layer.moe = moe_ffn;
             layer.ffn_size = moe_ffn.ffn_exp_size;
         } else {
@@ -2858,7 +3200,8 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             tmp.attn_post_norm_eps = attn_post_neps;
 
             if (match_full_attention_branch(attn_core, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn, embedding) ||
-                match_gdn_attention_branch(attn_core, attn_norm_node, rs_maps, tmp, crop_attn, embedding)) {
+                match_gdn_attention_branch(attn_core, attn_norm_node, rs_maps, tmp, crop_attn, embedding) ||
+                match_shortconv_branch(attn_core, attn_norm_node, rs_maps, tmp, crop_attn, embedding)) {
                 if (direct_pruned_sa) {
                     // Mid-graph prune_shared: only valid before KV-shared suffix (all layers at or after must be kv_shared)
                     if (!tmp.kv_shared || out.prune_ids != nullptr) return false;
@@ -2938,9 +3281,14 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
         out.gated_ple_dim = ple_dim;
     }
 
-    // Detect fused input GET_ROWS(tok_embd, inp_tokens) [* optional scale]
+    // Detect fused input GET_ROWS(tok_embd, inp_tokens) [* optional scale] [-> optional weightless embd_norm]
     {
         const ggml_tensor* emb_node = unwrap_single_view(out.input_embd);
+        if (emb_node && emb_node->op == GGML_OP_RMS_NORM && emb_node->src[0]) {
+            out.has_embd_norm = true;
+            out.embd_norm_eps = op_param_f32(emb_node, 0);
+            emb_node = unwrap_single_view(emb_node->src[0]);
+        }
         float emb_scale = 1.0f;
         if (emb_node && emb_node->op == GGML_OP_SCALE && emb_node->src[0] &&
             op_param_f32(emb_node, 1) == 0.0f) {
@@ -2981,7 +3329,13 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     for (const auto& l : out.layers) {
         if ((l.ffn_size % 64u) != 0) return false;
         if (static_cast<uint32_t>(l.attn_norm_w->ne[0]) != out.hidden_size) return false;
-        if (l.is_moe) {
+        if (l.is_shortconv) {
+            out.has_shortconv = true;
+        }
+        if (l.is_parallel_dense_moe) {
+            out.has_parallel_dense_moe = true;
+            if ((l.parallel_moe.moe.ffn_exp_size % 64u) != 0) return false;
+        } else if (l.is_moe) {
             out.has_moe = true;
             if (l.moe.has_shared_expert && (l.moe.ffn_shexp_size % 64u) != 0) return false;
         }
@@ -2989,51 +3343,68 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
 
     if (embedding) {
         for (const auto& l : out.layers) {
-            if (l.gdn_wqkv_z || l.gdn_wbeta_alpha) return false;
+            if (l.gdn_wqkv_z || l.gdn_wbeta_alpha || l.is_shortconv || l.is_parallel_dense_moe) return false;
         }
     }
     if (embedding && (out.has_moe || out.has_hc || !out.has_output_norm ||
                       out.has_lm_head || out.h_nextn_dev)) return false;
     out.embedding_output = embedding;
 
-    // Compute structural hash (topology + weight pointers + dimensions) for O(1) Plan Cache lookup.
+    // Compute structural hash (topology + weight pointers + dimensions + SWA/RoPE params) for O(1) Plan Cache lookup.
     // Deliberately exclude M / n_outputs / crop_before_last_ffn so prefill plans (which key on
     // cur_M and kv_bucket explicitly) are reused across ubatches with different n_outputs!
+    auto f32_hash_bits = [](float v) -> uint64_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        return static_cast<uint64_t>(u);
+    };
     uint64_t h = 0x517cc1b727220a95ULL;
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, out.hidden_size);
     hash_combine(h, (out.has_moe ? 1ULL : 0ULL) | (out.has_hc ? 2ULL : 0ULL) |
                     (out.has_ple ? 4ULL : 0ULL) | (out.embedding_output ? 8ULL : 0ULL) |
                     (out.has_gated_ple ? 16ULL : 0ULL) | (out.prune_ids ? 32ULL : 0ULL) |
-                    (out.inp_prune_keep ? 64ULL : 0ULL));
+                    (out.inp_prune_keep ? 64ULL : 0ULL) | (out.has_shortconv ? 128ULL : 0ULL) |
+                    (out.has_parallel_dense_moe ? 256ULL : 0ULL) | (out.has_embd_norm ? 512ULL : 0ULL));
+    hash_combine(h, out.has_embd_norm ? f32_hash_bits(out.embd_norm_eps) : 0ULL);
+    hash_combine(h, f32_hash_bits(out.logit_scale));
     hash_combine(h, static_cast<uint64_t>(out.gated_ple_dim));
     hash_combine(h, static_cast<uint64_t>(out.prune_before_layer + 1));
-    {
-        uint32_t sc_bits = 0;
-        std::memcpy(&sc_bits, &out.logit_softcap, sizeof(sc_bits));
-        hash_combine(h, static_cast<uint64_t>(sc_bits));
-    }
+    hash_combine(h, f32_hash_bits(out.logit_softcap));
     hash_combine(h, static_cast<uint64_t>(out.hc_mult));
     hash_combine(h, out.has_output_norm ? reinterpret_cast<uintptr_t>(out.output_norm_w->data)
                                         : (out.hc_head.active ? reinterpret_cast<uintptr_t>(out.hc_head.w_norm->data) : 0ULL));
     hash_combine(h, out.has_lm_head ? reinterpret_cast<uintptr_t>(out.lm_head_w->data) : 0ULL);
     hash_combine(h, (out.has_lm_head && out.lm_head_b) ? reinterpret_cast<uintptr_t>(out.lm_head_b->data) : 0ULL);
+    const ggml_tensor* first_fa_mask = nullptr;
     for (const auto& l : out.layers) {
         hash_combine(h, (l.is_gdn ? 1ULL : 0ULL) | (l.is_moe ? 2ULL : 0ULL) | (l.has_full_qk_norm ? 4ULL : 0ULL) |
                         (l.is_hc ? 8ULL : 0ULL) | (l.qsa.active ? 16ULL : 0ULL) | (l.ple.active ? 32ULL : 0ULL) |
                         (l.kv_shared ? 64ULL : 0ULL) | (l.k_eq_v ? 128ULL : 0ULL) |
                         (l.has_v_norm ? 256ULL : 0ULL) | (l.attn_post_norm_w ? 512ULL : 0ULL) |
                         (l.ffn_post_norm_w ? 1024ULL : 0ULL) | (l.out_scale ? 2048ULL : 0ULL) |
-                        (l.has_gated_ple ? 4096ULL : 0ULL) | (static_cast<uint64_t>(l.ffn_glu_act) << 13));
+                        (l.has_gated_ple ? 4096ULL : 0ULL) | (l.is_shortconv ? 8192ULL : 0ULL) |
+                        (l.is_parallel_dense_moe ? 16384ULL : 0ULL) |
+                        (static_cast<uint64_t>(l.ffn_glu_act) << 16));
         hash_combine(h, static_cast<uint64_t>(l.head_dim));
         hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
         hash_combine(h, static_cast<uint64_t>(l.ffn_size));
         hash_combine(h, reinterpret_cast<uintptr_t>(l.attn_norm_w->data));
-        if (l.is_moe) {
+        if (l.attn_post_norm_w) hash_combine(h, f32_hash_bits(l.attn_post_norm_eps));
+        if (l.ffn_post_norm_w) hash_combine(h, f32_hash_bits(l.ffn_post_norm_eps));
+        if (l.is_parallel_dense_moe) {
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.dense_down_w->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.moe.down_exps_w->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.parallel_moe.moe.gate_inp_w->data));
+            hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.n_experts));
+            hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.top_k));
+            hash_combine(h, static_cast<uint64_t>(l.parallel_moe.moe.glu_act));
+        } else if (l.is_moe) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.down_exps_w->data));
             hash_combine(h, reinterpret_cast<uintptr_t>(l.moe.gate_inp_w->data));
             hash_combine(h, static_cast<uint64_t>(l.moe.n_experts));
             hash_combine(h, static_cast<uint64_t>(l.moe.top_k));
+            hash_combine(h, static_cast<uint64_t>(l.moe.glu_act));
         } else {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
         }
@@ -3041,13 +3412,27 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             const ggml_tensor* qkv_ptr = l.gdn_wqkv_z ? l.gdn_wqkv_z : l.gdn_wqkv;
             hash_combine(h, qkv_ptr ? reinterpret_cast<uintptr_t>(qkv_ptr->data) : 0ULL);
             hash_combine(h, reinterpret_cast<uintptr_t>(l.gdn_ssm_states_all->data));
+        } else if (l.is_shortconv) {
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.shortconv_in_proj->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.shortconv_conv_w->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.shortconv_out_proj->data));
+            hash_combine(h, static_cast<uint64_t>(l.shortconv_kernel));
+            hash_combine(h, l.shortconv_states_all ? reinterpret_cast<uintptr_t>(l.shortconv_states_all->data) : 0ULL);
         } else {
+            if (!first_fa_mask && l.kq_mask) first_fa_mask = l.kq_mask;
             hash_combine(h, reinterpret_cast<uintptr_t>(l.wq->data));
             hash_combine(h, l.attn_gate_w ? reinterpret_cast<uintptr_t>(l.attn_gate_w->data) : 0ULL);
             hash_combine(h, l.attn_gate_b ? reinterpret_cast<uintptr_t>(l.attn_gate_b->data) : 0ULL);
             hash_combine(h, reinterpret_cast<uintptr_t>(l.k_cache->data));
             hash_combine(h, static_cast<uint64_t>(l.rope.mode));
             hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));
+            hash_combine(h, f32_hash_bits(l.rope.freq_base));
+            hash_combine(h, f32_hash_bits(l.rope.freq_scale));
+            hash_combine(h, f32_hash_bits(l.rope.ext_factor));
+            hash_combine(h, f32_hash_bits(l.rope.attn_factor));
+            hash_combine(h, l.rope.freq_factors ? reinterpret_cast<uintptr_t>(l.rope.freq_factors->data) : 0ULL);
+            // Distinguish SWA vs Full mask domain without keying on transient buffer address
+            hash_combine(h, (l.kq_mask && l.kq_mask != first_fa_mask) ? 0xA5A5ULL : 0x5A5AULL);
         }
     }
     out.structural_hash = h;
@@ -4393,7 +4778,11 @@ void compute_ggml_rope_cos_sin(const RopeOpSpec& spec,
 }
 
 // ============================================================================
-// Pure-DAG Audio / Encoder-Decoder Subgraph Matchers
+// Pure-DAG Audio / Encoder-Decoder & Bidirectional Transformer Encoder Matchers
+// Supports 1D Conv Stem, Audio Encoder, Cross-KV, Enc-Dec Decoder, and
+// Bidirectional Encoders (Post-Norm / Pre-Norm / 4-Norm Sandwich, non-causal 2D mask,
+// LayerNorm / RMSNorm, abs pos_embd / RoPE / dual-RoPE SWA, Plain MLP / GLU / Split-GLU,
+// CLS / LAST / MEAN / RANK / L2Norm).
 // ============================================================================
 
 namespace {
@@ -4449,6 +4838,40 @@ bool match_gelu_unary(const ggml_tensor* node, const ggml_tensor*& out_x, bool& 
     if (uop == GGML_UNARY_OP_GELU_ERF) {
         out_x = node->src[0];
         out_erf = true;
+        return true;
+    }
+    return false;
+}
+
+bool match_any_norm(const ggml_tensor* node,
+                    BidirNormKind& out_kind,
+                    const ggml_tensor*& out_x,
+                    const ggml_tensor*& out_w,
+                    const ggml_tensor*& out_b,
+                    float& out_eps) {
+    out_kind = BidirNormKind::None;
+    out_x = nullptr;
+    out_w = nullptr;
+    out_b = nullptr;
+    out_eps = 1e-6f;
+    if (!node) return false;
+    const ggml_tensor* u = unwrap_single_view(node);
+    if (!u) return false;
+
+    if (match_layernorm_affine(u, out_x, out_w, out_b, out_eps)) {
+        out_kind = BidirNormKind::LayerNorm;
+        return true;
+    }
+    if (match_rmsnorm_mul(u, out_x, out_w, out_eps)) {
+        out_kind = BidirNormKind::RmsNorm;
+        return true;
+    }
+    if (u->op == GGML_OP_RMS_NORM && u->src[0]) {
+        out_kind = BidirNormKind::RmsNorm;
+        out_x = u->src[0];
+        out_w = nullptr;
+        out_b = nullptr;
+        out_eps = op_param_f32(u, 0);
         return true;
     }
     return false;
@@ -4519,6 +4942,304 @@ bool match_conv1d_stage(const ggml_tensor* node,
     if (st.bias && static_cast<uint64_t>(ggml_nelements(st.bias)) != st.out_channels) return false;
 
     out_prev = x;
+    return true;
+}
+
+bool is_bidir_weight_supported(const ggml_tensor* w) {
+    if (!w || !is_leaf_weight(w)) return false;
+    if (is_quantized_mm_weight(w)) return true;
+    return (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) &&
+           ggml_is_matrix(w) && ggml_is_contiguous(w);
+}
+
+bool match_bidir_ffn(const ggml_tensor* ffn_node,
+                     const ggml_tensor* expected_inp,
+                     MatchedBidirLayer& layer) {
+    const ggml_tensor *wd = nullptr, *bd = nullptr, *xd = nullptr;
+    if (!match_linear(unwrap_single_view(ffn_node), wd, bd, xd)) return false;
+    if (!is_bidir_weight_supported(wd)) return false;
+    const ggml_tensor* act = unwrap_single_view(xd);
+    if (!act) return false;
+
+    // 1. Plain MLP: UNARY(GELU / GELU_ERF / RELU / SILU)(linear(up, up_b, expected_inp))
+    if (act->op == GGML_OP_UNARY && act->src[0]) {
+        const auto uop = ggml_get_unary_op(act);
+        UnaryActKind ukind = UnaryActKind::GeluTanh;
+        if (uop == GGML_UNARY_OP_GELU) ukind = UnaryActKind::GeluTanh;
+        else if (uop == GGML_UNARY_OP_GELU_ERF) ukind = UnaryActKind::GeluErf;
+        else if (uop == GGML_UNARY_OP_SILU) ukind = UnaryActKind::Silu;
+        else if (uop == GGML_UNARY_OP_RELU) ukind = UnaryActKind::Relu;
+        else return false;
+
+        const ggml_tensor *wu = nullptr, *bu = nullptr, *xu = nullptr;
+        if (!match_linear(unwrap_single_view(act->src[0]), wu, bu, xu)) return false;
+        if (!is_bidir_weight_supported(wu)) return false;
+        if (unwrap_single_view(xu) != unwrap_single_view(expected_inp)) return false;
+        if (wu->ne[1] != wd->ne[0]) return false;
+
+        layer.ffn_kind = BidirFfnKind::PlainMlp;
+        layer.plain_act = ukind;
+        layer.ffn_up_w = wu;
+        layer.ffn_up_b = bu;
+        layer.ffn_down_w = wd;
+        layer.ffn_down_b = bd;
+        layer.ffn_size = static_cast<uint32_t>(wu->ne[1]);
+        return true;
+    }
+
+    // 2. Unary Split-GLU: GGML_OP_GLU(linear(up_2x, up_b, expected_inp), nullptr)
+    if (act->op == GGML_OP_GLU && act->src[0] && act->src[1] == nullptr) {
+        const auto gop = ggml_get_glu_op(act);
+        GluAct ga = GluAct::Silu;
+        if (gop == GGML_GLU_OP_SWIGLU) ga = GluAct::Silu;
+        else if (gop == GGML_GLU_OP_GEGLU) ga = GluAct::GeluTanh;
+        else if (gop == GGML_GLU_OP_GEGLU_ERF) ga = GluAct::GeluErf;
+        else return false;
+
+        const ggml_tensor *wu = nullptr, *bu = nullptr, *xu = nullptr;
+        if (!match_linear(unwrap_single_view(act->src[0]), wu, bu, xu)) return false;
+        if (!is_bidir_weight_supported(wu)) return false;
+        if (unwrap_single_view(xu) != unwrap_single_view(expected_inp)) return false;
+        if ((wu->ne[1] % 2) != 0 || wu->ne[1] / 2 != wd->ne[0]) return false;
+
+        layer.ffn_kind = BidirFfnKind::SplitGlu;
+        layer.glu_act = ga;
+        layer.split_glu_swapped = (op_param_i32(act, 1) != 0);
+        layer.ffn_up_w = wu;
+        layer.ffn_up_b = bu;
+        layer.ffn_down_w = wd;
+        layer.ffn_down_b = bd;
+        layer.ffn_size = static_cast<uint32_t>(wu->ne[1] / 2);
+        return true;
+    }
+
+    // 3. Separate GLU: GGML_OP_GLU(gate, up) OR MUL(UNARY(gate), up)
+    const ggml_tensor* gate_n = nullptr;
+    const ggml_tensor* up_n = nullptr;
+    GluAct ga = GluAct::Silu;
+    if (act->op == GGML_OP_GLU && act->src[0] && act->src[1]) {
+        const auto gop = ggml_get_glu_op(act);
+        if (gop == GGML_GLU_OP_SWIGLU) ga = GluAct::Silu;
+        else if (gop == GGML_GLU_OP_GEGLU) ga = GluAct::GeluTanh;
+        else if (gop == GGML_GLU_OP_GEGLU_ERF) ga = GluAct::GeluErf;
+        else return false;
+        const int32_t swapped = op_param_i32(act, 1);
+        gate_n = swapped ? act->src[1] : act->src[0];
+        up_n = swapped ? act->src[0] : act->src[1];
+    } else if (act->op == GGML_OP_MUL && act->src[0] && act->src[1]) {
+        auto match_u = [&](const ggml_tensor* u, GluAct& out_a) -> bool {
+            if (!u || u->op != GGML_OP_UNARY || !u->src[0]) return false;
+            const auto uop = ggml_get_unary_op(u);
+            if (uop == GGML_UNARY_OP_SILU) { out_a = GluAct::Silu; return true; }
+            if (uop == GGML_UNARY_OP_GELU) { out_a = GluAct::GeluTanh; return true; }
+            if (uop == GGML_UNARY_OP_GELU_ERF) { out_a = GluAct::GeluErf; return true; }
+            return false;
+        };
+        if (match_u(unwrap_single_view(act->src[0]), ga)) {
+            gate_n = unwrap_single_view(act->src[0])->src[0];
+            up_n = act->src[1];
+        } else if (match_u(unwrap_single_view(act->src[1]), ga)) {
+            gate_n = unwrap_single_view(act->src[1])->src[0];
+            up_n = act->src[0];
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    const ggml_tensor *wg = nullptr, *bg = nullptr, *xg = nullptr;
+    const ggml_tensor *wu = nullptr, *bu = nullptr, *xu = nullptr;
+    if (!match_linear(unwrap_single_view(gate_n), wg, bg, xg)) return false;
+    if (!match_linear(unwrap_single_view(up_n), wu, bu, xu)) return false;
+    if (!is_bidir_weight_supported(wg) || !is_bidir_weight_supported(wu)) return false;
+    if (unwrap_single_view(xg) != unwrap_single_view(expected_inp) ||
+        unwrap_single_view(xu) != unwrap_single_view(expected_inp)) return false;
+    if (wg->ne[1] != wu->ne[1] || wg->ne[1] != wd->ne[0]) return false;
+
+    layer.ffn_kind = BidirFfnKind::Glu;
+    layer.glu_act = ga;
+    layer.ffn_gate_w = wg;
+    layer.ffn_gate_b = bg;
+    layer.ffn_up_w = wu;
+    layer.ffn_up_b = bu;
+    layer.ffn_down_w = wd;
+    layer.ffn_down_b = bd;
+    layer.ffn_size = static_cast<uint32_t>(wg->ne[1]);
+    return true;
+}
+
+const ggml_tensor* unwrap_bidir_kv_pad_cast(const ggml_tensor* t) {
+    while (t != nullptr) {
+        if (t->op == GGML_OP_CPY || t->op == GGML_OP_CONT || t->op == GGML_OP_PAD ||
+            t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            t = t->src[0] ? t->src[0] : t->view_src;
+            continue;
+        }
+        break;
+    }
+    return t;
+}
+
+bool match_bidir_attention(const ggml_tensor* attn_node,
+                           const ggml_tensor* expected_inp,
+                           MatchedBidirLayer& layer) {
+    // 1. Output projection: MUL_MAT(wo, kqv_out) (+ optional wo_b)
+    const ggml_tensor *wo = nullptr, *wo_b = nullptr, *pre_o = nullptr;
+    if (!match_linear(unwrap_single_view(attn_node), wo, wo_b, pre_o)) return false;
+    if (!is_bidir_weight_supported(wo)) return false;
+    layer.wo = wo;
+    layer.wo_b = wo_b;
+
+    const ggml_tensor* attn_op = strip_views(pre_o, /*strip_cont=*/true);
+    if (!attn_op) return false;
+
+    const ggml_tensor* q_src = nullptr;
+    const ggml_tensor* k_src = nullptr;
+    const ggml_tensor* v_src = nullptr;
+    const ggml_tensor* kq_mask = nullptr;
+    float attn_scale = 0.0f;
+
+    if (attn_op->op == GGML_OP_FLASH_ATTN_EXT) {
+        if (attn_op->src[4] != nullptr || attn_op->src[5] != nullptr) return false;
+        const float max_bias = op_param_f32(attn_op, 1);
+        const float softcap = op_param_f32(attn_op, 2);
+        if (max_bias != 0.0f || softcap != 0.0f) return false;
+        attn_scale = op_param_f32(attn_op, 0);
+        q_src = attn_op->src[0];
+        k_src = attn_op->src[1];
+        v_src = attn_op->src[2];
+        kq_mask = attn_op->src[3];
+    } else if (attn_op->op == GGML_OP_MUL_MAT && attn_op->src[0] && attn_op->src[1]) {
+        // Non-FA path: MUL_MAT(v_t, SOFT_MAX(MUL_MAT(k, q), kq_mask, scale))
+        v_src = attn_op->src[0];
+        const ggml_tensor* sm = unwrap_single_view(attn_op->src[1]);
+        if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
+        const float max_bias = op_param_f32(sm, 1);
+        if (max_bias != 0.0f) return false;
+        attn_scale = op_param_f32(sm, 0);
+        kq_mask = sm->src[1];
+        const ggml_tensor* kq = unwrap_single_view(sm->src[0]);
+        if (!kq || kq->op != GGML_OP_MUL_MAT || !kq->src[0] || !kq->src[1]) return false;
+        k_src = kq->src[0];
+        q_src = kq->src[1];
+    } else {
+        return false;
+    }
+
+    if (!q_src || !k_src || !v_src || !kq_mask) return false;
+    // Reject KV-cache graphs (persistent K/V buffers are GGML_OP_NONE leaves, whereas no-cache K/V come from PAD/linear)
+    const ggml_tensor* k_unwrapped = unwrap_bidir_kv_pad_cast(k_src);
+    const ggml_tensor* v_unwrapped = unwrap_bidir_kv_pad_cast(v_src);
+    if (!k_unwrapped || !v_unwrapped ||
+        k_unwrapped->op == GGML_OP_NONE || v_unwrapped->op == GGML_OP_NONE) {
+        return false;
+    }
+
+    // Extract head_dim, n_heads, n_kv_heads from Q/K before permute
+    // q_src after permute(0,2,1,3) has shape [head_dim, S, n_heads, 1]
+    const uint32_t head_dim = static_cast<uint32_t>(q_src->ne[0]);
+    const uint32_t n_heads = static_cast<uint32_t>(q_src->ne[2]);
+    const uint32_t n_kv_heads = static_cast<uint32_t>(k_src->ne[2]);
+    if (head_dim == 0 || (head_dim % 16u) != 0 || n_heads == 0 || n_kv_heads == 0 ||
+        (n_heads % n_kv_heads) != 0) {
+        return false;
+    }
+
+    // Optional Q scale before FA (e.g. Qcur = ggml_scale(Qcur, f_attention_scale))
+    const ggml_tensor* q_cur = unwrap_bidir_kv_pad_cast(q_src);
+    if (q_cur && q_cur->op == GGML_OP_SCALE && q_cur->src[0] && op_param_f32(q_cur, 1) == 0.0f) {
+        attn_scale *= op_param_f32(q_cur, 0);
+        q_cur = unwrap_bidir_kv_pad_cast(q_cur->src[0]);
+    }
+    const ggml_tensor* k_cur = k_unwrapped;
+    const ggml_tensor* v_cur = v_unwrapped;
+
+    // Optional RoPE on Q and K
+    if (q_cur && q_cur->op == GGML_OP_ROPE && k_cur && k_cur->op == GGML_OP_ROPE) {
+        if (op_param_i32(q_cur, 15) != 0) return false;
+        layer.has_rope = true;
+        parse_rope_params(q_cur, layer.rope);
+        q_cur = unwrap_bidir_kv_pad_cast(q_cur->src[0]);
+        k_cur = unwrap_bidir_kv_pad_cast(k_cur->src[0]);
+    } else if ((q_cur && q_cur->op == GGML_OP_ROPE) != (k_cur && k_cur->op == GGML_OP_ROPE)) {
+        return false;
+    }
+
+    // Optional QK-Norm (RMSNorm or LayerNorm)
+    {
+        BidirNormKind qnk = BidirNormKind::None, knk = BidirNormKind::None;
+        const ggml_tensor *qx = nullptr, *qw = nullptr, *qb = nullptr;
+        const ggml_tensor *kx = nullptr, *kw = nullptr, *kb = nullptr;
+        float qeps = 1e-6f, keps = 1e-6f;
+        const bool hq = match_any_norm(q_cur, qnk, qx, qw, qb, qeps);
+        const bool hk = match_any_norm(k_cur, knk, kx, kw, kb, keps);
+        if (hq != hk) return false;
+        if (hq) {
+            if (qnk != knk || qw == nullptr || kw == nullptr) return false;
+            if (static_cast<uint32_t>(qw->ne[0]) != head_dim ||
+                static_cast<uint32_t>(kw->ne[0]) != head_dim) {
+                return false; // Only per-head QK-Norm here
+            }
+            layer.qk_norm_kind = qnk;
+            layer.q_norm_w = qw;
+            layer.q_norm_b = qb;
+            layer.k_norm_w = kw;
+            layer.k_norm_b = kb;
+            layer.qk_norm_eps = qeps;
+            q_cur = unwrap_bidir_kv_pad_cast(qx);
+            k_cur = unwrap_bidir_kv_pad_cast(kx);
+        }
+    }
+
+    // Optional unweighted V-RMSNorm
+    if (v_cur && v_cur->op == GGML_OP_RMS_NORM && v_cur->src[0]) {
+        layer.has_v_norm = true;
+        layer.v_norm_eps = op_param_f32(v_cur, 0);
+        v_cur = unwrap_bidir_kv_pad_cast(v_cur->src[0]);
+    }
+
+    // Match fused wqkv(+b) OR separate wq/wk/wv(+b)
+    const ggml_tensor *wq = nullptr, *wqb = nullptr, *xq = nullptr;
+    const ggml_tensor *wk = nullptr, *wkb = nullptr, *xk = nullptr;
+    const ggml_tensor *wv = nullptr, *wvb = nullptr, *xv = nullptr;
+    if (!match_linear(q_cur, wq, wqb, xq) ||
+        !match_linear(k_cur, wk, wkb, xk) ||
+        !match_linear(v_cur, wv, wvb, xv)) {
+        return false;
+    }
+    if (!is_bidir_weight_supported(wq) || !is_bidir_weight_supported(wk) || !is_bidir_weight_supported(wv)) {
+        return false;
+    }
+    if (unwrap_single_view(xq) != unwrap_single_view(expected_inp) ||
+        unwrap_single_view(xk) != unwrap_single_view(expected_inp) ||
+        unwrap_single_view(xv) != unwrap_single_view(expected_inp)) {
+        return false;
+    }
+
+    const uint32_t q_dim = n_heads * head_dim;
+    const uint32_t kv_dim = n_kv_heads * head_dim;
+    if (wq == wk && wk == wv) {
+        if (static_cast<uint32_t>(wq->ne[1]) != q_dim + 2u * kv_dim) return false;
+        layer.wqkv = wq;
+        layer.wqkv_b = wqb;
+    } else {
+        if (static_cast<uint32_t>(wq->ne[1]) != q_dim ||
+            static_cast<uint32_t>(wk->ne[1]) != kv_dim ||
+            static_cast<uint32_t>(wv->ne[1]) != kv_dim) {
+            return false;
+        }
+        layer.wq = wq; layer.wq_b = wqb;
+        layer.wk = wk; layer.wk_b = wkb;
+        layer.wv = wv; layer.wv_b = wvb;
+    }
+
+    layer.kq_mask = kq_mask;
+    layer.attn_scale = attn_scale;
+    layer.n_heads = n_heads;
+    layer.n_kv_heads = n_kv_heads;
+    layer.head_dim = head_dim;
     return true;
 }
 
@@ -5257,6 +5978,518 @@ bool match_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedEncDecDecoderG
         hash_combine(h, reinterpret_cast<uintptr_t>(ly.self_q_w));
         hash_combine(h, reinterpret_cast<uintptr_t>(ly.cross_q_w));
         hash_combine(h, reinterpret_cast<uintptr_t>(ly.fc1_w));
+    }
+    out.structural_hash = h;
+    return true;
+}
+
+bool match_bidir_encoder_graph(const ggml_cgraph* cgraph, MatchedBidirEncoderGraph& out) {
+    out = MatchedBidirEncoderGraph{};
+    const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
+    if (n_nodes < 12) return false;
+
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
+    }
+
+    const ggml_tensor* cur = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), n_nodes - 1);
+    if (!cur) return false;
+    out.output_tensor = cur;
+    out.last_node_idx = n_nodes - 1;
+
+    // 1. Peel optional trailing L2_NORM
+    if (cur->op == GGML_OP_L2_NORM && cur->src[0]) {
+        out.has_l2_norm = true;
+        out.l2_norm_eps = op_param_f32(cur, 0);
+        cur = unwrap_single_view(cur->src[0]);
+    }
+
+    // 2. Peel optional Pooling / Classification / Ranking head
+    {
+        const ggml_tensor* tail = cur;
+        bool has_rank_head = false;
+        bool has_sm = false;
+        const ggml_tensor *cls_out_w = nullptr, *cls_out_b = nullptr;
+        const ggml_tensor *cls_w = nullptr, *cls_b = nullptr;
+        bool has_cls_act = false;
+        UnaryActKind cls_act = UnaryActKind::Tanh;
+        BidirNormKind cls_nk = BidirNormKind::None;
+        const ggml_tensor *cls_nw = nullptr, *cls_nb = nullptr;
+        float cls_neps = 1e-6f;
+
+        if (tail && tail->op == GGML_OP_SOFT_MAX && tail->src[0] && tail->src[1] == nullptr) {
+            has_sm = true;
+            tail = unwrap_single_view(tail->src[0]);
+        }
+
+        // Try matching cls_out -> [cls_norm -> act -> cls] -> pool
+        auto is_pool_node = [&](const ggml_tensor* n, BidirPoolKind& pk,
+                                const ggml_tensor*& pooled_in,
+                                const ggml_tensor*& pids,
+                                const ggml_tensor*& pmean) -> bool {
+            if (!n) return false;
+            const ggml_tensor* u = unwrap_single_view(n);
+            if (!u) return false;
+            if (u->op == GGML_OP_GET_ROWS && u->src[0] && u->src[1] && u->src[1]->type == GGML_TYPE_I32) {
+                pk = BidirPoolKind::ClsOrLast;
+                pooled_in = unwrap_single_view(u->src[0]);
+                pids = u->src[1];
+                pmean = nullptr;
+                return true;
+            }
+            if (u->op == GGML_OP_MUL_MAT && u->src[0] && u->src[1] &&
+                u->src[0]->type == GGML_TYPE_F32 && u->src[1]->type == GGML_TYPE_F32 &&
+                u->src[1]->op == GGML_OP_NONE) {
+                const ggml_tensor* t0 = u->src[0];
+                if (t0->op == GGML_OP_CONT && t0->src[0]) t0 = t0->src[0];
+                if (t0 && t0->op == GGML_OP_TRANSPOSE && t0->src[0]) {
+                    pk = BidirPoolKind::Mean;
+                    pooled_in = unwrap_single_view(t0->src[0]);
+                    pids = nullptr;
+                    pmean = u->src[1];
+                    return true;
+                }
+            }
+            return false;
+        };
+
+        BidirPoolKind pk = BidirPoolKind::None;
+        const ggml_tensor *pooled_in = nullptr, *pids = nullptr, *pmean = nullptr;
+        if (!has_sm && is_pool_node(tail, pk, pooled_in, pids, pmean)) {
+            out.pool_kind = pk;
+            out.pool_ids = pids;
+            out.pool_mean_w = pmean;
+            out.pool_tensor = tail;
+            cur = pooled_in;
+        } else {
+            // Try peeling classification head down to a pool node
+            const ggml_tensor* pcur = tail;
+            const ggml_tensor *w1 = nullptr, *b1 = nullptr, *x1 = nullptr;
+            if (match_linear(pcur, w1, b1, x1) && is_bidir_weight_supported(w1)) {
+                const ggml_tensor* next = unwrap_single_view(x1);
+                if (is_pool_node(next, pk, pooled_in, pids, pmean)) {
+                    has_rank_head = true;
+                    cls_out_w = w1; cls_out_b = b1;
+                    out.pool_tensor = next;
+                    pcur = pooled_in;
+                } else {
+                    // Two-layer classification head: cls_out <- [cls_norm] <- act <- cls <- pool
+                    const ggml_tensor* mid = next;
+                    const ggml_tensor* norm_x = nullptr;
+                    if (match_any_norm(mid, cls_nk, norm_x, cls_nw, cls_nb, cls_neps)) {
+                        mid = unwrap_single_view(norm_x);
+                    }
+                    if (mid && mid->op == GGML_OP_UNARY && mid->src[0]) {
+                        const auto uop = ggml_get_unary_op(mid);
+                        bool act_ok = true;
+                        if (uop == GGML_UNARY_OP_TANH) cls_act = UnaryActKind::Tanh;
+                        else if (uop == GGML_UNARY_OP_GELU) cls_act = UnaryActKind::GeluTanh;
+                        else if (uop == GGML_UNARY_OP_GELU_ERF) cls_act = UnaryActKind::GeluErf;
+                        else if (uop == GGML_UNARY_OP_SILU) cls_act = UnaryActKind::Silu;
+                        else if (uop == GGML_UNARY_OP_RELU) cls_act = UnaryActKind::Relu;
+                        else act_ok = false;
+                        if (act_ok) {
+                            const ggml_tensor *w0 = nullptr, *b0 = nullptr, *x0 = nullptr;
+                            if (match_linear(unwrap_single_view(mid->src[0]), w0, b0, x0) &&
+                                is_bidir_weight_supported(w0) &&
+                                is_pool_node(unwrap_single_view(x0), pk, pooled_in, pids, pmean)) {
+                                has_rank_head = true;
+                                cls_out_w = w1; cls_out_b = b1;
+                                cls_w = w0; cls_b = b0;
+                                has_cls_act = true;
+                                out.pool_tensor = unwrap_single_view(x0);
+                                pcur = pooled_in;
+                            }
+                        }
+                    }
+                }
+            }
+            if (has_rank_head) {
+                out.pool_kind = BidirPoolKind::Rank;
+                out.rank_uses_mean = (pk == BidirPoolKind::Mean);
+                out.pool_ids = pids;
+                out.pool_mean_w = pmean;
+                out.cls_w = cls_w;
+                out.cls_b = cls_b;
+                out.has_cls_act = has_cls_act;
+                out.cls_act = cls_act;
+                out.cls_norm_kind = cls_nk;
+                out.cls_norm_w = cls_nw;
+                out.cls_norm_b = cls_nb;
+                out.cls_norm_eps = cls_neps;
+                out.cls_out_w = cls_out_w;
+                out.cls_out_b = cls_out_b;
+                out.has_cls_softmax = has_sm;
+                cur = pcur;
+            } else if (has_sm) {
+                return false; // Unexpected trailing softmax without rank head
+            }
+        }
+    }
+
+    if (!cur) return false;
+    out.embd_tensor = cur;
+
+    // 3. Optional Final Output Norm (Pre-Norm encoders like ModernBERT / Gemma-Embedding).
+    //    Distinguish final output_norm from a Post-Norm layer's layer_out_norm:
+    //    - In Post-Norm, `cur = Norm(ADD(ffn_out, ffn_inp))`, so `norm_x` is an ADD!
+    //    - In Pre-Norm, `cur = output_norm(last_layer_out)` where `last_layer_out = ADD(ffn_out, ffn_inp)`!
+    //    So check if `cur` itself matches a Post-Norm layer first; if not, peel `output_norm`!
+    auto try_match_bidir_layer = [&](const ggml_tensor* layer_out_node,
+                                     MatchedBidirLayer& layer,
+                                     const ggml_tensor*& prev_out) -> bool {
+        layer = MatchedBidirLayer{};
+        layer.layer_out = layer_out_node;
+        const ggml_tensor* u = unwrap_single_view(layer_out_node);
+        if (!u) return false;
+
+        // ---- Case A: Post-Norm Layer (BERT / RoBERTa / BGE / Nomic / Jina) ----
+        //   layer_out = Norm(ADD(ffn_out, ffn_inp))
+        //   ffn_inp   = Norm(ADD(attn_out, inpL))
+        {
+            BidirNormKind ffn_pnk = BidirNormKind::None;
+            const ggml_tensor *fn_x = nullptr, *fn_w = nullptr, *fn_b = nullptr;
+            float fn_eps = 1e-6f;
+            if (match_any_norm(u, ffn_pnk, fn_x, fn_w, fn_b, fn_eps) && fn_w != nullptr) {
+                const ggml_tensor* res2 = unwrap_single_view(fn_x);
+                if (res2 && res2->op == GGML_OP_ADD && res2->src[0] && res2->src[1]) {
+                    const ggml_tensor* ffn_inp = nullptr;
+                    auto try_post_ffn = [&](const ggml_tensor* cf, const ggml_tensor* cr) -> bool {
+                        MatchedBidirLayer tmp = layer;
+                        if (match_bidir_ffn(cf, cr, tmp)) {
+                            layer = tmp;
+                            ffn_inp = cr;
+                            return true;
+                        }
+                        return false;
+                    };
+                    if (try_post_ffn(res2->src[0], res2->src[1]) ||
+                        try_post_ffn(res2->src[1], res2->src[0])) {
+                        layer.is_post_norm = true;
+                        layer.ffn_post_norm_kind = ffn_pnk;
+                        layer.ffn_post_norm_w = fn_w;
+                        layer.ffn_post_norm_b = fn_b;
+                        layer.ffn_post_norm_eps = fn_eps;
+                        layer.ffn_post_norm_before_res = false;
+
+                        BidirNormKind attn_pnk = BidirNormKind::None;
+                        const ggml_tensor *an_x = nullptr, *an_w = nullptr, *an_b = nullptr;
+                        float an_eps = 1e-6f;
+                        if (match_any_norm(ffn_inp, attn_pnk, an_x, an_w, an_b, an_eps) && an_w != nullptr) {
+                            const ggml_tensor* res1 = unwrap_single_view(an_x);
+                            if (res1 && res1->op == GGML_OP_ADD && res1->src[0] && res1->src[1]) {
+                                const ggml_tensor* r1_a = res1->src[0];
+                                const ggml_tensor* r1_b = res1->src[1];
+                                // Unwrap optional last-layer inp_out_ids row-crop applied symmetrically to both branches
+                                if (r1_a->op == GGML_OP_GET_ROWS && r1_b->op == GGML_OP_GET_ROWS &&
+                                    r1_a->src[0] && r1_b->src[0] && r1_a->src[1] && r1_a->src[1] == r1_b->src[1] &&
+                                    r1_a->ne[1] == r1_a->src[0]->ne[1] && r1_b->ne[1] == r1_b->src[0]->ne[1]) {
+                                    r1_a = r1_a->src[0];
+                                    r1_b = r1_b->src[0];
+                                }
+                                auto try_post_attn = [&](const ggml_tensor* ca, const ggml_tensor* cinp) -> bool {
+                                    MatchedBidirLayer tmp = layer;
+                                    if (match_bidir_attention(ca, cinp, tmp)) {
+                                        layer = tmp;
+                                        prev_out = cinp;
+                                        return true;
+                                    }
+                                    return false;
+                                };
+                                if (try_post_attn(r1_a, r1_b) || try_post_attn(r1_b, r1_a)) {
+                                    layer.attn_post_norm_kind = attn_pnk;
+                                    layer.attn_post_norm_w = an_w;
+                                    layer.attn_post_norm_b = an_b;
+                                    layer.attn_post_norm_eps = an_eps;
+                                    layer.attn_post_norm_before_res = false;
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // ---- Case B: Pre-Norm / 4-Norm Sandwich Layer (ModernBERT / Gemma-Embedding) ----
+        //   layer_out = ADD([ffn_post_norm(]ffn_out[)], ffn_inp)
+        //   ffn_inp   = ADD([attn_post_norm(]attn_out[)], inpL)
+        if (u->op == GGML_OP_ADD && u->src[0] && u->src[1]) {
+            auto it_u = node_idx.find(u);
+            if (it_u == node_idx.end()) return false;
+
+            auto find_norm_of = [&](int lim, const ggml_tensor* target,
+                                    const ggml_tensor*& out_node,
+                                    BidirNormKind& nk, const ggml_tensor*& nw,
+                                    const ggml_tensor*& nb, float& neps) -> bool {
+                for (int k = lim - 1; k >= 0; --k) {
+                    const ggml_tensor* kn = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                    const ggml_tensor* nx = nullptr;
+                    if (match_any_norm(kn, nk, nx, nw, nb, neps) && nw != nullptr &&
+                        unwrap_single_view(nx) == unwrap_single_view(target)) {
+                        out_node = kn;
+                        return true;
+                    }
+                }
+                return false;
+            };
+
+            const ggml_tensor* ffn_inp = nullptr;
+            auto try_pre_ffn = [&](const ggml_tensor* cf, const ggml_tensor* cr) -> bool {
+                const ggml_tensor* ffn_core = unwrap_single_view(cf);
+                BidirNormKind fpnk = BidirNormKind::None;
+                const ggml_tensor *fpnw = nullptr, *fpnb = nullptr, *fpx = nullptr;
+                float fpneps = 1e-6f;
+                if (match_any_norm(ffn_core, fpnk, fpx, fpnw, fpnb, fpneps) && fpnw != nullptr) {
+                    ffn_core = unwrap_single_view(fpx);
+                } else {
+                    fpnk = BidirNormKind::None; fpnw = nullptr; fpnb = nullptr;
+                }
+
+                const ggml_tensor* ffn_pre_n = nullptr;
+                BidirNormKind pre_nk = BidirNormKind::None;
+                const ggml_tensor *pre_nw = nullptr, *pre_nb = nullptr;
+                float pre_neps = 1e-6f;
+                if (!find_norm_of(it_u->second, cr, ffn_pre_n, pre_nk, pre_nw, pre_nb, pre_neps)) {
+                    return false;
+                }
+
+                MatchedBidirLayer tmp = layer;
+                if (!match_bidir_ffn(ffn_core, ffn_pre_n, tmp)) return false;
+                layer = tmp;
+                layer.is_post_norm = false;
+                layer.ffn_pre_norm_kind = pre_nk;
+                layer.ffn_pre_norm_w = pre_nw;
+                layer.ffn_pre_norm_b = pre_nb;
+                layer.ffn_pre_norm_eps = pre_neps;
+                layer.ffn_post_norm_kind = fpnk;
+                layer.ffn_post_norm_w = fpnw;
+                layer.ffn_post_norm_b = fpnb;
+                layer.ffn_post_norm_eps = fpneps;
+                layer.ffn_post_norm_before_res = (fpnw != nullptr);
+                ffn_inp = cr;
+                return true;
+            };
+
+            if (!try_pre_ffn(u->src[0], u->src[1]) && !try_pre_ffn(u->src[1], u->src[0])) {
+                return false;
+            }
+
+            const ggml_tensor* res1 = unwrap_single_view(ffn_inp);
+            if (!res1 || res1->op != GGML_OP_ADD || !res1->src[0] || !res1->src[1]) return false;
+            auto it_r1 = node_idx.find(res1);
+            if (it_r1 == node_idx.end()) return false;
+            const ggml_tensor* r1_a = res1->src[0];
+            const ggml_tensor* r1_b = res1->src[1];
+            if (r1_a->op == GGML_OP_GET_ROWS && r1_b->op == GGML_OP_GET_ROWS &&
+                r1_a->src[0] && r1_b->src[0] && r1_a->src[1] && r1_a->src[1] == r1_b->src[1] &&
+                r1_a->ne[1] == r1_a->src[0]->ne[1] && r1_b->ne[1] == r1_b->src[0]->ne[1]) {
+                r1_a = r1_a->src[0];
+                r1_b = r1_b->src[0];
+            }
+
+            auto try_pre_attn = [&](const ggml_tensor* ca, const ggml_tensor* cinp) -> bool {
+                const ggml_tensor* attn_core = unwrap_single_view(ca);
+                BidirNormKind apnk = BidirNormKind::None;
+                const ggml_tensor *apnw = nullptr, *apnb = nullptr, *apx = nullptr;
+                float apneps = 1e-6f;
+                if (match_any_norm(attn_core, apnk, apx, apnw, apnb, apneps) && apnw != nullptr) {
+                    attn_core = unwrap_single_view(apx);
+                } else {
+                    apnk = BidirNormKind::None; apnw = nullptr; apnb = nullptr;
+                }
+
+                // Try with Pre-Attention Norm first, then direct identity input (ModernBERT layer 0)
+                const ggml_tensor* attn_pre_n = nullptr;
+                BidirNormKind pre_nk = BidirNormKind::None;
+                const ggml_tensor *pre_nw = nullptr, *pre_nb = nullptr;
+                float pre_neps = 1e-6f;
+                if (find_norm_of(it_r1->second, cinp, attn_pre_n, pre_nk, pre_nw, pre_nb, pre_neps)) {
+                    MatchedBidirLayer tmp = layer;
+                    if (match_bidir_attention(attn_core, attn_pre_n, tmp)) {
+                        layer = tmp;
+                        layer.attn_pre_norm_kind = pre_nk;
+                        layer.attn_pre_norm_w = pre_nw;
+                        layer.attn_pre_norm_b = pre_nb;
+                        layer.attn_pre_norm_eps = pre_neps;
+                        layer.attn_post_norm_kind = apnk;
+                        layer.attn_post_norm_w = apnw;
+                        layer.attn_post_norm_b = apnb;
+                        layer.attn_post_norm_eps = apneps;
+                        layer.attn_post_norm_before_res = (apnw != nullptr);
+                        prev_out = cinp;
+                        return true;
+                    }
+                }
+                MatchedBidirLayer tmp = layer;
+                if (match_bidir_attention(attn_core, cinp, tmp)) {
+                    layer = tmp;
+                    layer.attn_pre_norm_kind = BidirNormKind::None;
+                    layer.attn_post_norm_kind = apnk;
+                    layer.attn_post_norm_w = apnw;
+                    layer.attn_post_norm_b = apnb;
+                    layer.attn_post_norm_eps = apneps;
+                    layer.attn_post_norm_before_res = (apnw != nullptr);
+                    prev_out = cinp;
+                    return true;
+                }
+                return false;
+            };
+
+            return try_pre_attn(r1_a, r1_b) || try_pre_attn(r1_b, r1_a);
+        }
+
+        return false;
+    };
+
+    // Check if `cur` is a Pre-Norm final output_norm (i.e. does NOT match a Post-Norm layer directly)
+    {
+        MatchedBidirLayer probe_layer;
+        const ggml_tensor* probe_prev = nullptr;
+        if (!try_match_bidir_layer(cur, probe_layer, probe_prev)) {
+            BidirNormKind onk = BidirNormKind::None;
+            const ggml_tensor *ox = nullptr, *ow = nullptr, *ob = nullptr;
+            float oeps = 1e-6f;
+            if (match_any_norm(cur, onk, ox, ow, ob, oeps) && ow != nullptr) {
+                out.output_norm_kind = onk;
+                out.output_norm_w = ow;
+                out.output_norm_b = ob;
+                out.output_norm_eps = oeps;
+                cur = unwrap_single_view(ox);
+            }
+        }
+    }
+
+    // 4. Walk backwards through all Bidirectional Transformer layers
+    std::vector<MatchedBidirLayer> rev_layers;
+    while (cur != nullptr) {
+        MatchedBidirLayer layer;
+        const ggml_tensor* prev_out = nullptr;
+        if (!try_match_bidir_layer(cur, layer, prev_out)) break;
+        rev_layers.push_back(layer);
+        cur = unwrap_single_view(prev_out);
+    }
+
+    if (rev_layers.empty()) return false;
+    std::reverse(rev_layers.begin(), rev_layers.end());
+    out.layers = std::move(rev_layers);
+    out.input_tensor = cur;
+    if (!out.input_tensor || out.input_tensor->type != GGML_TYPE_F32) return false;
+
+    out.hidden_size = static_cast<uint32_t>(out.input_tensor->ne[0]);
+    out.S = static_cast<uint32_t>(out.input_tensor->ne[1]);
+    if (out.hidden_size == 0 || (out.hidden_size % 64u) != 0 || out.S == 0) return false;
+
+    for (const auto& l : out.layers) {
+        if (l.ffn_size == 0 || (l.ffn_size % 64u) != 0) return false;
+        if (l.n_heads == 0 || l.n_kv_heads == 0 || l.head_dim == 0) return false;
+    }
+
+    // 5. Trace Input Prologue: [tok_norm] <- [+ pos_embd] <- [+ type_row0] <- [* scale] <- GET_ROWS(tok_embd, ids)
+    {
+        const ggml_tensor* p = unwrap_single_view(out.input_tensor);
+        BidirNormKind tnk = BidirNormKind::None;
+        const ggml_tensor *tx = nullptr, *tw = nullptr, *tb = nullptr;
+        float teps = 1e-6f;
+        if (match_any_norm(p, tnk, tx, tw, tb, teps)) {
+            out.tok_norm_kind = tnk;
+            out.tok_norm_w = tw;
+            out.tok_norm_b = tb;
+            out.tok_norm_eps = teps;
+            p = unwrap_single_view(tx);
+        }
+
+        // Unwrap optional + pos_embd and + type_row0 (in either order)
+        for (int pass = 0; pass < 2; ++pass) {
+            if (!p || p->op != GGML_OP_ADD || !p->src[0] || !p->src[1]) break;
+            auto try_pos = [&](const ggml_tensor* side, const ggml_tensor* other) -> bool {
+                const ggml_tensor* s = unwrap_single_view(side);
+                if (s && s->op == GGML_OP_GET_ROWS && s->src[0] && s->src[1] &&
+                    is_leaf_weight(s->src[0]) && s->src[1]->type == GGML_TYPE_I32 &&
+                    !out.pos_embd_w) {
+                    // Distinguish pos_embd from tok_embd: if `other` is ADD or GET_ROWS or SCALE, `side` is pos_embd!
+                    const ggml_tensor* ou = unwrap_single_view(other);
+                    if (ou && (ou->op == GGML_OP_ADD || ou->op == GGML_OP_GET_ROWS || ou->op == GGML_OP_SCALE)) {
+                        out.pos_embd_w = s->src[0];
+                        out.pos_embd_ids = s->src[1];
+                        p = ou;
+                        return true;
+                    }
+                }
+                return false;
+            };
+            auto try_type = [&](const ggml_tensor* side, const ggml_tensor* other) -> bool {
+                const ggml_tensor* s = strip_views(side, /*strip_cont=*/false);
+                if (s && s->op == GGML_OP_NONE && static_cast<uint32_t>(side->ne[0]) == out.hidden_size &&
+                    side->ne[1] == 1 && !out.type_embd_w) {
+                    out.type_embd_w = s;
+                    p = unwrap_single_view(other);
+                    return true;
+                }
+                return false;
+            };
+            if (try_type(p->src[1], p->src[0]) || try_type(p->src[0], p->src[1])) continue;
+            if (try_pos(p->src[0], p->src[1]) || try_pos(p->src[1], p->src[0])) continue;
+            break;
+        }
+
+        if (p && p->op == GGML_OP_SCALE && p->src[0] && op_param_f32(p, 1) == 0.0f) {
+            out.tok_embd_scale = op_param_f32(p, 0);
+            p = unwrap_single_view(p->src[0]);
+        }
+
+        if (p && p->op == GGML_OP_GET_ROWS && p->src[0] && p->src[1] &&
+            p->src[1]->type == GGML_TYPE_I32 && is_supported_mm_weight_type(p->src[0]->type)) {
+            out.tok_embd_w = p->src[0];
+            out.tok_embd_ids = p->src[1];
+            out.has_fused_prologue = true;
+            out.first_node_idx = 0;
+        }
+    }
+
+    // 6. Compute structural hash (all weights, norms, SWA/RoPE parameters, pooling & head)
+    auto f32_hash_bits = [](float v) -> uint64_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        return static_cast<uint64_t>(u);
+    };
+    uint64_t h = 0x9e3779b97f4a7c15ULL;
+    hash_combine(h, static_cast<uint64_t>(out.layers.size()));
+    hash_combine(h, out.hidden_size);
+    hash_combine(h, static_cast<uint64_t>(out.pool_kind));
+    hash_combine(h, (out.has_fused_prologue ? 1ULL : 0ULL) | (out.has_l2_norm ? 2ULL : 0ULL) |
+                    (out.rank_uses_mean ? 4ULL : 0ULL) | (out.has_cls_softmax ? 8ULL : 0ULL) |
+                    (static_cast<uint64_t>(out.tok_norm_kind) << 4) |
+                    (static_cast<uint64_t>(out.output_norm_kind) << 8));
+    hash_combine(h, out.tok_norm_w ? reinterpret_cast<uintptr_t>(out.tok_norm_w->data) : 0ULL);
+    hash_combine(h, out.output_norm_w ? reinterpret_cast<uintptr_t>(out.output_norm_w->data) : 0ULL);
+    hash_combine(h, out.cls_w ? reinterpret_cast<uintptr_t>(out.cls_w->data) : 0ULL);
+    hash_combine(h, out.cls_out_w ? reinterpret_cast<uintptr_t>(out.cls_out_w->data) : 0ULL);
+    const ggml_tensor* first_mask = out.layers[0].kq_mask;
+    for (const auto& l : out.layers) {
+        hash_combine(h, (l.is_post_norm ? 1ULL : 0ULL) | (l.has_rope ? 2ULL : 0ULL) |
+                        (l.has_v_norm ? 4ULL : 0ULL) | (l.split_glu_swapped ? 8ULL : 0ULL) |
+                        (static_cast<uint64_t>(l.ffn_kind) << 4) |
+                        (static_cast<uint64_t>(l.plain_act) << 8) |
+                        (static_cast<uint64_t>(l.glu_act) << 12) |
+                        (static_cast<uint64_t>(l.qk_norm_kind) << 16));
+        hash_combine(h, static_cast<uint64_t>(l.n_heads));
+        hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
+        hash_combine(h, static_cast<uint64_t>(l.head_dim));
+        hash_combine(h, static_cast<uint64_t>(l.ffn_size));
+        hash_combine(h, l.wqkv ? reinterpret_cast<uintptr_t>(l.wqkv->data)
+                               : reinterpret_cast<uintptr_t>(l.wq->data));
+        hash_combine(h, reinterpret_cast<uintptr_t>(l.wo->data));
+        hash_combine(h, reinterpret_cast<uintptr_t>(l.ffn_down_w->data));
+        if (l.has_rope) {
+            hash_combine(h, static_cast<uint64_t>(l.rope.mode));
+            hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));
+            hash_combine(h, f32_hash_bits(l.rope.freq_base));
+            hash_combine(h, f32_hash_bits(l.rope.freq_scale));
+        }
+        hash_combine(h, (l.kq_mask != first_mask) ? 0xC3C3ULL : 0x3C3CULL);
     }
     out.structural_hash = h;
     return true;

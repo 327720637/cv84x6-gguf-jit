@@ -38,6 +38,7 @@ add_library(cv84x6_core STATIC
     src/jit_audio_encdec.cpp
     src/jit_moe.cpp
     src/jit_qwen4_primitives.cpp
+    src/jit_bidir_shortconv.cpp
     src/jit_layer.cpp
     src/vision.cpp
     src/cpu_ref.cpp
@@ -180,6 +181,16 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_jit_audio_encdec PRIVATE cv84x6_core)
     target_compile_options(test_jit_audio_encdec PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_jit_audio_encdec COMMAND test_jit_audio_encdec)
+
+    add_executable(test_jit_bidir_shortconv
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_jit_bidir_shortconv.cpp
+    )
+    target_include_directories(test_jit_bidir_shortconv PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_jit_bidir_shortconv PRIVATE cv84x6_core)
+    target_compile_options(test_jit_bidir_shortconv PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_bidir_shortconv COMMAND test_jit_bidir_shortconv)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)
@@ -239,6 +250,15 @@ if(CV84X6_BUILD_GGML_BACKEND)
             "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
         )
         set_property(TARGET test_jit_audio_encdec APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
+    endif()
+
+    if(TARGET test_jit_bidir_shortconv AND _CV84X6_GGML_LIB_DIR)
+        target_compile_definitions(test_jit_bidir_shortconv PRIVATE CV84X6_HAS_GGML_PLAN)
+        target_link_libraries(test_jit_bidir_shortconv PRIVATE
+            cv84x6_ggml_plan
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+        )
+        set_property(TARGET test_jit_bidir_shortconv APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
