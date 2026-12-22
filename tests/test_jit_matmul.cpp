@@ -527,6 +527,66 @@ TEST_CASE(test_parallel_requests_keep_their_reduction_order) {
     }
 }
 
+TEST_CASE(resident_y_joins_independent_rows_without_changing_the_k_reduction) {
+    for (auto bits : {4u, 5u, 6u, 8u}) {
+        for (auto rows : {37u, 64u, 96u, 128u}) {
+            Dq2MatMulConfig cfg;
+            cfg.K = 17408;
+            cfg.N = 5120;
+            cfg.weight_bits = bits;
+            cfg.M = rows;
+            const auto serial = plan_dq2_matmul_tiling(cfg, 4);
+            cfg.rows_per_sequence = rows;
+            cfg.M *= rows == 37 ? 7 : 8;
+            const auto batch = plan_dq2_matmul_tiling(cfg, 4);
+            ASSERT_EQ(batch.tk, serial.tk);
+            ASSERT_EQ(batch.use_k_outer_resident_y, serial.use_k_outer_resident_y);
+            ASSERT_TRUE(batch.peak_lmem_bytes_per_lane <= kLaneSize);
+            if (rows == 64 && bits != 4) {
+                ASSERT_EQ(serial.tm, 64u);
+                ASSERT_EQ(batch.tm, 128u);
+                ASSERT_EQ(batch.tk, 8704u);
+                ASSERT_EQ(batch.tn, 32u);
+            }
+        }
+    }
+}
+
+TEST_CASE(split_low_reuse_keeps_partial_sums_and_forced_tiles) {
+    Dq2MatMulConfig cfg;
+    cfg.K = 17408;
+    cfg.N = 5120;
+    cfg.weight_bits = 6;
+    // Reclaiming the low plane during K selection would fit a single
+    // unrounded MM here and change the result for a seven-stream tail.
+    for (const auto rows : {37u, 259u}) {
+        cfg.M = rows;
+        cfg.rows_per_sequence = rows == 37 ? 0 : 37;
+        const auto t = plan_dq2_matmul_tiling(cfg, 4);
+        ASSERT_EQ(t.tk, 8704u);
+        ASSERT_TRUE(t.use_k_outer_resident_y);
+    }
+    cfg.rows_per_sequence = 0;
+    for (auto bits : {5u, 6u}) {
+        cfg.weight_bits = bits;
+        for (auto m : {1u, 8u, 512u}) {
+            cfg.M = m;
+            cfg.force_tn = 0;
+            const auto t = plan_dq2_matmul_tiling(cfg, 4);
+            ASSERT_TRUE(t.reuse_split_low);
+            ASSERT_EQ(t.tn, 48u);
+            ASSERT_EQ(t.tk, m == 512 ? 2304u : cfg.K);
+            ASSERT_TRUE(t.peak_lmem_bytes_per_lane <= kLaneSize);
+            for (auto nc : {1u, 2u}) ASSERT_TRUE(!plan_dq2_matmul_tiling(cfg, nc).reuse_split_low);
+            cfg.force_tn = 32;
+            const auto forced = plan_dq2_matmul_tiling(cfg, 4);
+            ASSERT_EQ(forced.tn, 32u);
+            ASSERT_EQ(forced.tk, t.tk);
+            ASSERT_TRUE(!forced.reuse_split_low);
+        }
+    }
+}
+
 TEST_CASE(test_wide_prefill_stripes_preserve_k_partition) {
     for (uint32_t nc : {1u, 2u, 4u}) {
         for (uint32_t bits : {4u, 5u, 6u, 8u}) {

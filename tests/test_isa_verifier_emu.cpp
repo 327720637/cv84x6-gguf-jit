@@ -193,8 +193,106 @@ void pack_moe_sliced_weight(const std::vector<Dq2PackedWeight>& exps,
 } // namespace
 
 // ============================================================================
-// G2: Negative Static Auditor Tests (prove every gate catches real bugs)
+// G2: Static descriptor and allocation checks
 // ============================================================================
+
+TEST_CASE(g2_split_tiles_leave_the_next_low_plane_intact) {
+    for (auto m : {1u, 512u}) {
+        for (auto bits : {5u, 6u}) {
+            Dq2MatMulConfig cfg;
+            cfg.M = m;
+            cfg.K = 17408;
+            cfg.N = 5120;
+            cfg.weight_bits = bits;
+            Dq2MatMulTilingInfo t;
+            auto cmd = jit_dq2_matmul_4core(cfg, &t, 4, 0);
+            ASSERT_TRUE(t.reuse_split_low);
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+            const auto& core = cmd.core(0);
+            std::vector<DecodedBdc> bdc;
+            std::vector<DecodedGdma> gdma;
+            ASSERT_TRUE(decode_bdc_stream(core.bdc_data(), core.bdc_size(), bdc));
+            ASSERT_TRUE(decode_gdma_stream(core.gdma_data(), core.gdma_size(), gdma));
+            std::vector<uint64_t> low, dq;
+            for (const auto& d : gdma) {
+                if (d.kind == GdmaKind::Tensor && extract_tag(d.tensor.src_addr) == cfg.tag_weight &&
+                    d.tensor.src_wsize == t.tk / 2)
+                    low.push_back(extract_offset(d.tensor.dst_addr));
+            }
+            for (const auto& d : bdc) {
+                if (d.kind == BdcKind::Mm2)
+                    dq.push_back(m == 1 ? d.mm2.opd0_addr : d.mm2.opd1_addr);
+            }
+            ASSERT_TRUE(low.size() >= 3 && dq.size() >= 3);
+            const auto stripe = t.tn / kNpuNum * t.tk;
+            ASSERT_EQ(dq[0], low[0]);
+            ASSERT_TRUE(dq[0] + 2 * stripe <= low[1]);
+            ASSERT_TRUE(low[2] + stripe / 2 <= dq[1]);
+            ASSERT_EQ(dq[2], dq[0]);
+        }
+    }
+}
+
+TEST_CASE(g2_mixed_projections_size_each_weight_slot_by_its_own_row_count) {
+    for (const auto m : {1u, 512u}) {
+        Dq2MultiMatMulConfig cfg;
+        cfg.M = m;
+        cfg.K = 5120;
+        cfg.emit_barriers = true;
+        for (const auto n : {10240u, 6144u, 48u, 48u}) {
+            Dq2MultiProjSpec p;
+            p.N = n;
+            p.weight_bits = n < 64 ? 8 : 5;
+            p.tag_output = 5;
+            p.tag_scale_zp = 6;
+            p.tag_weight = 7;
+            cfg.projs.push_back(p);
+        }
+        MultiCoreCmdBuffer cmd;
+        ASSERT_TRUE(emit_dq2_multi_matmul_4core(cmd, cfg) <= kLaneSize);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+        const auto& core = cmd.core(0);
+        std::vector<DecodedGdma> gdma;
+        ASSERT_TRUE(decode_gdma_stream(core.gdma_data(), core.gdma_size(), gdma));
+        unsigned main_rows = 0, aux_rows = 0;
+        for (const auto& d : gdma) {
+            if (d.kind != GdmaKind::Tensor || extract_tag(d.tensor.src_addr) != 7) continue;
+            auto& rows = d.tensor.src_wsize == cfg.K ? aux_rows : main_rows;
+            rows = std::max<unsigned>(rows, d.tensor.src_csize);
+        }
+        ASSERT_EQ(main_rows, m == 1 ? 160u : 64u);
+        ASSERT_EQ(aux_rows, 12u);
+    }
+}
+
+TEST_CASE(g2_joined_resident_y_covers_the_last_partial_panel) {
+    Dq2MatMulConfig cfg;
+    cfg.M = 259;
+    cfg.rows_per_sequence = 37;
+    cfg.K = 17408;
+    cfg.N = 5120;
+    cfg.weight_bits = 6;
+    Dq2MatMulTilingInfo t;
+    auto cmd = jit_dq2_matmul_4core(cfg, &t, 4, 0);
+    ASSERT_EQ(t.tm, 128u);
+    ASSERT_EQ(t.tk, 8704u);
+    ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+    for (unsigned c = 0; c < cmd.num_cores(); ++c) {
+        const auto& core = cmd.core(c);
+        std::vector<DecodedGdma> gdma;
+        ASSERT_TRUE(decode_gdma_stream(core.gdma_data(), core.gdma_size(), gdma));
+        uint32_t cols = 0;
+        for (const auto& d : gdma) {
+            if (d.kind != GdmaKind::Tensor || extract_tag(d.tensor.dst_addr) != cfg.tag_output ||
+                d.tensor.dst_csize != 3) continue;
+            const auto first = 256u * cfg.N + t.core_n_start[c] + cols;
+            ASSERT_EQ(extract_offset(d.tensor.dst_addr), 2u * first);
+            cols += d.tensor.dst_wsize;
+        }
+        ASSERT_EQ(cols, t.core_n_len[c]);
+    }
+}
 
 TEST_CASE(g2_verifier_catches_misaligned_bindings_and_lmem_overflow) {
     Dq2MatMulConfig cfg;
