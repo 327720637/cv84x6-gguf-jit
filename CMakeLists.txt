@@ -23,6 +23,7 @@ option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend pl
 set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsophon installation on EVB")
 set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
 set(CV84X6_LLAMA_BUILD_DIR "" CACHE PATH "Path to llama.cpp build directory (containing bin/libggml-base.so)")
+set(CV84X6_LOGITS_TEST_MODELS "" CACHE STRING "Optional list of local GGUF files for EVB logits readback tests")
 set(CV84X6_GGML_INCLUDE_DIR "" CACHE PATH "Optional override for ggml/include (e.g. standalone whisper.cpp)")
 set(CV84X6_GGML_SRC_DIR "" CACHE PATH "Optional override for ggml/src (containing ggml-backend-impl.h)")
 set(CV84X6_GGML_LIB_DIR "" CACHE PATH "Optional override for directory containing libggml-base.so")
@@ -350,6 +351,25 @@ if(CV84X6_BUILD_GGML_BACKEND)
         endif()
         add_test(NAME test_ggml_op_parity
                  COMMAND test_ggml_op_parity "$<TARGET_FILE:ggml-cv84x6>" ${advertised})
+
+        if(CV84X6_ENABLE_BMLIB AND CV84X6_LOGITS_TEST_MODELS)
+            add_executable(test_ggml_logits_readback tests/test_ggml_logits_readback.cpp)
+            target_include_directories(test_ggml_logits_readback PRIVATE
+                "${CV84X6_LLAMA_CPP_DIR}/include" ${CV84X6_GGML_INCLUDE_DIRS})
+            target_link_libraries(test_ggml_logits_readback PRIVATE
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libllama.so"
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+            set(model_index 0)
+            foreach(model IN LISTS CV84X6_LOGITS_TEST_MODELS)
+                math(EXPR model_index "${model_index} + 1")
+                add_test(NAME test_ggml_logits_readback_${model_index}
+                         COMMAND test_ggml_logits_readback "${model}" "${CV84X6_LLAMA_BUILD_DIR}/bin")
+                set_tests_properties(test_ggml_logits_readback_${model_index} PROPERTIES
+                    ENVIRONMENT "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cv84x6>;CV84X6_GGML_STATS=1"
+                    FAIL_REGULAR_EXPRESSION "fallback=[1-9]" RUN_SERIAL TRUE)
+            endforeach()
+        endif()
 
         add_executable(test_jit_mtp tests/test_jit_mtp.cpp)
         target_include_directories(test_jit_mtp PRIVATE

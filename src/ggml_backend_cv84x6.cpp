@@ -954,7 +954,8 @@ bool read_tensor_to_host(const ggml_tensor* t, void* dst, size_t nbytes) {
         {
             std::lock_guard<std::mutex> lk(bctx->mu);
             auto it = bctx->host_shadows.find(off);
-            if (it != bctx->host_shadows.end() && it->second.bytes.size() >= nbytes) {
+            if (it != bctx->host_shadows.end() && it->second.valid_for_get &&
+                it->second.bytes.size() >= nbytes) {
                 std::memcpy(dst, it->second.bytes.data(), nbytes);
                 return true;
             }
@@ -5214,26 +5215,30 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
     auto& ctx = *entry.backend_ctx;
     const size_t total_elems = static_cast<size_t>(entry.n_outputs) * entry.vocab_size;
     const size_t total_f32_bytes = total_elems * sizeof(float);
-    if (offset + size > total_f32_bytes) return false;
+    if (offset > total_f32_bytes || size > total_f32_bytes - offset) return false;
+    if (size == 0) return true;
+    const bool aligned = (offset % sizeof(float)) == 0 && (size % sizeof(float)) == 0 &&
+                         (reinterpret_cast<uintptr_t>(dst) % alignof(float)) == 0;
 
     if (entry.kind == PendingLogitsKind::ReadyNormIon) {
-        const size_t elem_off = offset / 4u;
-        const size_t elem_cnt = size / 4u;
-        if ((offset % 4u) == 0 && (size % 4u) == 0) {
-            const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-            const size_t bf_off = static_cast<size_t>(entry.norm_ion_off) + elem_off * sizeof(uint16_t);
-            if (m_neu) {
-                ctx.neuron_ion.invalidate(bf_off, elem_cnt * sizeof(uint16_t));
-                bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(m_neu + bf_off),
-                                static_cast<float*>(dst), elem_cnt);
-            } else {
-                ctx.host_bf16_out.resize(elem_cnt);
-                ctx.neuron_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t), bf_off);
-                bf16_to_f32_vec(ctx.host_bf16_out.data(), static_cast<float*>(dst), elem_cnt);
-            }
-            return true;
+        // Tensor reads are byte ranges, even for a deferred BF16 result.
+        const size_t elem_off = offset / sizeof(float);
+        const size_t prefix = offset % sizeof(float);
+        const size_t elem_cnt = (prefix + size + sizeof(float) - 1) / sizeof(float);
+        if (!aligned) ctx.host_f32_out.resize(elem_cnt);
+        auto* out = aligned ? static_cast<float*>(dst) : ctx.host_f32_out.data();
+        const auto* mapped = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        const size_t bf_off = static_cast<size_t>(entry.norm_ion_off) + elem_off * sizeof(uint16_t);
+        if (mapped) {
+            ctx.neuron_ion.invalidate(bf_off, elem_cnt * sizeof(uint16_t));
+            bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(mapped + bf_off), out, elem_cnt);
+        } else {
+            ctx.host_bf16_out.resize(elem_cnt);
+            ctx.neuron_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t), bf_off);
+            bf16_to_f32_vec(ctx.host_bf16_out.data(), out, elem_cnt);
         }
-        return false;
+        if (!aligned) std::memcpy(dst, reinterpret_cast<const uint8_t*>(out) + prefix, size);
+        return true;
     }
 
     if (entry.kind == PendingLogitsKind::ReadyIon) {
@@ -5243,7 +5248,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
                                             ? static_cast<const uint16_t*>(ctx.logits_ion.map())
                                             : nullptr;
         const size_t row_stride = (entry.vocab_stride > entry.vocab_size) ? entry.vocab_stride : entry.vocab_size;
-        if ((offset % 4u) == 0 && (size % 4u) == 0) {
+        if (aligned) {
             const size_t elem_off = offset / 4u;
             const size_t elem_cnt = size / 4u;
             if (row_stride == entry.vocab_size) {
@@ -5334,7 +5339,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
         }
     };
 
-    const bool full_direct = (offset == 0 && size == total_f32_bytes);
+    const bool full_direct = aligned && offset == 0 && size == total_f32_bytes;
     if (!full_direct) {
         ctx.host_f32_out.resize(total_elems);
     }
@@ -5421,12 +5426,7 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
         std::memcpy(dst, reinterpret_cast<const uint8_t*>(ctx.host_f32_out.data()) + offset, size);
         // Promote once for subsequent slices, including device copies.
         bctx->write_raw(base_off, ctx.host_f32_out.data(), total_f32_bytes);
-        std::lock_guard<std::mutex> lk(bctx->mu);
-        auto& sh = bctx->host_shadows[base_off];
-        sh.bytes.resize(total_f32_bytes);
-        std::memcpy(sh.bytes.data(), ctx.host_f32_out.data(), total_f32_bytes);
-        sh.valid_for_get = true;
-        bctx->pending_logits.erase(base_off);
+        bctx->record_write(base_off, ctx.host_f32_out.data(), total_f32_bytes, true);
     } else if (entry.n_outputs <= head_chunk_max) {
         // Single-chunk logits remain live in logits_ion for any follow-up read
         std::lock_guard<std::mutex> lk(bctx->mu);
@@ -5435,8 +5435,10 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
             it->second.kind = PendingLogitsKind::ReadyIon;
         }
     } else {
-        std::lock_guard<std::mutex> lk(bctx->mu);
-        bctx->pending_logits.erase(base_off);
+        // Only the last chunk remains in logits_ion. Preserve the full
+        // logical tensor before dropping the deferred entry.
+        bctx->write_raw(base_off, dst, total_f32_bytes);
+        bctx->record_write(base_off, dst, total_f32_bytes, false);
     }
     return true;
 }
