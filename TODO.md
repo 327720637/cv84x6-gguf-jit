@@ -13,7 +13,7 @@
 |---|---|---|---|
 | **P0** | **`llama.cpp`** | 全 8 大模型类别（Dense LLM / Sparse MoE & Hybrid SSM-GDN / VLM 图像视频 / 因果与双向 Embedding & Rerank / 音频与 ASR 多模态 / 原生 LLM-TTS / Encoder-Decoder / Diffusion LLM） | **高优推进中** |
 | **P1** | **`whisper.cpp`** | 离线语音识别 ASR（Whisper Tiny / Base / Small / Medium / Large-v3-Turbo，与 P0 共享 1D Conv + 双向 Encoder + Cross-Attention 原语） | **高优推进中** |
-| **P2** | **`stable-diffusion.cpp`** | AIGC 文生图 / 图生图 / 视频生成（阶段 A：DiT Transformer 主干 Flux / SD 3.5 / Qwen-Image / Z-Image / Wan；阶段 B：VAE / UNet 2D Conv + GroupNorm + Upsample） | **排队接力** |
+| **P2** | **`stable-diffusion.cpp`** | AIGC 文生图 / 图生图 / 视频生成（阶段 A：DiT Transformer 主干 Flux / SD 3.5 / Qwen-Image / Z-Image / Wan，后续扩展验证 `MiniMax-H3-Image`；阶段 B：VAE / UNet 2D Conv + GroupNorm + Upsample） | **高优推进中** |
 | **P3** | **非 GGML 轻量固定形状小模型**（如 ONNX Runtime EP） | 轻量固定形状 CV 检测分割 / OCR / 非 LLM 轻量 TTS | **暂缓（仅做后续运行效率评估，动态 JIT 对极小固定形状模型收益预计偏弱）** |
 
 ---
@@ -36,7 +36,7 @@
   - [ ] 无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）双 RoPE 参数协同融合
 
 ### P0.3 音频多模态、TTS、Encoder-Decoder、Diffusion LLM 与剩余量化类型
-- [ ] **音频 / ASR 多模态投影器（`llama-mtmd-cli` / `llama-server` 音频编码器）**：复用 P1 1D Conv + 双向 Transformer Encoder 原语，支持 Whisper-Audio / Qwen2-Audio / Ultravox 类音频前缀零回退编码
+- [ ] **音频 / ASR 多模态投影器（`llama-mtmd-cli` / `llama-server` 音频编码器）**：复用 P0.2 双向 LayerNorm Encoder、P1 1D Conv 与 P2 通用 4 核 2D Conv 原语，将 **`Qwen3-ASR-0.6B` / `Qwen3-ASR-1.7B`**（`ggml-org/Qwen3-ASR-*-GGUF`，`qwen3a` 3 层 `Conv2D` + 双向 Encoder + Qwen3 解码器）作为**重点真机验证目标**，同时覆盖 Whisper-Audio / Qwen2-Audio / Conformer 类音频编码器零回退加速
 - [ ] **原生 LLM-TTS 管线**：验证并补齐 OuteTTS / SparkTTS / Orpheus / Kokoro-GGUF 等音频 token 生成及声学解码拓扑缺口
 - [ ] **Encoder-Decoder（T5 / Flan-T5 / BART 类）**：复用 P1 Cross-Attention + 相对位置偏置（Relative Position Bias）原语，打通 `llama.cpp` 编解码器全图融合
 - [ ] **Diffusion LLM（双向去噪语言模型，如 LLaDA / Dream 类）**：复用 P0.2 非因果双向注意力与掩码迭代采样路径，实现多步去噪 4 核静态命令复用
@@ -46,11 +46,11 @@
 
 | # | 模型大类 | 代表架构 / 能力 | 状态 | 备注 |
 |---|---|---|---|---|
-| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 / Mistral / DeepSeek-R1-Distill | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批与 `1/2/4-core` 绑核 |
-| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B | `[x]` | 1-Launch `GDMA_gather` + GDN 环缓 + QSA/HC/0-ION Host PLE + MTP |
-| 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 |
+| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 / MiniCPM5-1B·2B / Gemma-4-E2B·E4B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、MTP 与 `1/2/4-core` 绑核 |
+| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B / MiniCPM5-15B-A2.5B | `[x]` | 1-Launch `GDMA_gather` + Dense/MoE 混排 + GDN 环缓 + QSA/HC/0-ION Host PLE + MTP |
+| 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V-4.7-1B / Gemma-4 Vision / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 + 非 RoPE ViT/Resampler |
 | 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni（已支持）；双向 BERT/BGE/ModernBERT/Nomic/Jina（适配中） | `[-]` | 因果与多模态向量已合入；双向 Encoder 在 P0.2 收口 |
-| 5 | 音频 / ASR 多模态 | Audio Encoder + Multimodal LLM | `[ ]` | 复用 P1 1D Conv + 双向 Encoder 原语 |
+| 5 | 音频 / ASR 多模态 | **重点验证 `Qwen3-ASR-0.6B / 1.7B`**（`qwen3a`）；Gemma-4 Audio 已实测 `2.25×` | `[ ]` | 复用 P0.2 双向 Encoder + P1 1D Conv + P2 2D Conv，排入 P0.3 重点验收 |
 | 6 | 原生 TTS | LLM-TTS 声学 token 与解码管线 | `[ ]` | 排入 P0.3 |
 | 7 | Encoder-Decoder | T5 / Flan-T5 等编解码器 | `[ ]` | 复用 P1 Cross-Attention 原语 |
 | 8 | Diffusion LLM | 非因果双向去噪 LLM | `[ ]` | 复用 P0.2 双向注意力原语 |
@@ -90,6 +90,9 @@
 - [ ] 通用 GroupNorm + SiLU 融合、2D Nearest/Bilinear Upsample、ResNet Block 残差融合与 UNet Cross-Attention
 - [ ] 打通完整文生图管线（Text Encoder + DiT/UNet + VAE Decoder 全程 NPU 加速），覆盖 SD 1.5 / SDXL / Flux VAE
 - [ ] 完成端到端 PSNR / SSIM 与 CPU 参考对照、`1024 MiB` 投毒自检、峰值 ION 内存审计与 `1/2/4-core` 共存验证
+
+### P2-C 后续重点扩展验证目标
+- [ ] **`MiniMax-H3-Image`（文生图 / 图像编辑）**：基于 `stable-diffusion.cpp` 原生 `MiniMax-H3-Image` 管线，采用 20B 剪枝 DiT GGUF 量化权重 + 轻量 `Qwen3-VL-4B / 8B` 文本编码器与 Connector + ViT-VAE 分段加载策略，在 64GB EVB（30 GiB ION）完成端到端真机出图质量、耗时与峰值 ION 验收（按需补齐其 DiT 连接器/位置编码融合细节）
 
 ---
 
