@@ -23,6 +23,9 @@ option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend pl
 set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsophon installation on EVB")
 set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
 set(CV84X6_LLAMA_BUILD_DIR "" CACHE PATH "Path to llama.cpp build directory (containing bin/libggml-base.so)")
+set(CV84X6_GGML_INCLUDE_DIR "" CACHE PATH "Optional override for ggml/include (e.g. standalone whisper.cpp)")
+set(CV84X6_GGML_SRC_DIR "" CACHE PATH "Optional override for ggml/src (containing ggml-backend-impl.h)")
+set(CV84X6_GGML_LIB_DIR "" CACHE PATH "Optional override for directory containing libggml-base.so")
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -32,6 +35,7 @@ add_library(cv84x6_core STATIC
     src/gguf.cpp
     src/jit_matmul.cpp
     src/jit_ops.cpp
+    src/jit_audio_encdec.cpp
     src/jit_moe.cpp
     src/jit_qwen4_primitives.cpp
     src/jit_layer.cpp
@@ -166,17 +170,46 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_isa_verifier_emu PRIVATE cv84x6_core)
     target_compile_options(test_isa_verifier_emu PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_isa_verifier_emu COMMAND test_isa_verifier_emu)
+
+    add_executable(test_jit_audio_encdec
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_jit_audio_encdec.cpp
+    )
+    target_include_directories(test_jit_audio_encdec PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_jit_audio_encdec PRIVATE cv84x6_core)
+    target_compile_options(test_jit_audio_encdec PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_audio_encdec COMMAND test_jit_audio_encdec)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)
-    if(NOT CV84X6_LLAMA_CPP_DIR OR NOT EXISTS "${CV84X6_LLAMA_CPP_DIR}/ggml/include/ggml-backend.h")
-        message(FATAL_ERROR "CV84X6_BUILD_GGML_BACKEND=ON requires -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp")
+    if(CV84X6_GGML_INCLUDE_DIR AND EXISTS "${CV84X6_GGML_INCLUDE_DIR}/ggml-backend.h")
+        set(_CV84X6_GGML_INC "${CV84X6_GGML_INCLUDE_DIR}")
+        if(CV84X6_GGML_SRC_DIR)
+            set(_CV84X6_GGML_SRC "${CV84X6_GGML_SRC_DIR}")
+        else()
+            get_filename_component(_CV84X6_GGML_ROOT "${CV84X6_GGML_INCLUDE_DIR}" DIRECTORY)
+            set(_CV84X6_GGML_SRC "${_CV84X6_GGML_ROOT}/src")
+        endif()
+    elseif(CV84X6_LLAMA_CPP_DIR AND EXISTS "${CV84X6_LLAMA_CPP_DIR}/ggml/include/ggml-backend.h")
+        set(_CV84X6_GGML_INC "${CV84X6_LLAMA_CPP_DIR}/ggml/include")
+        set(_CV84X6_GGML_SRC "${CV84X6_LLAMA_CPP_DIR}/ggml/src")
+    else()
+        message(FATAL_ERROR "CV84X6_BUILD_GGML_BACKEND=ON requires -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp or -DCV84X6_GGML_INCLUDE_DIR=/path/to/ggml/include")
     endif()
 
     set(CV84X6_GGML_INCLUDE_DIRS
-        ${CV84X6_LLAMA_CPP_DIR}/ggml/include
-        ${CV84X6_LLAMA_CPP_DIR}/ggml/src
+        ${_CV84X6_GGML_INC}
+        ${_CV84X6_GGML_SRC}
     )
+
+    if(CV84X6_GGML_LIB_DIR AND EXISTS "${CV84X6_GGML_LIB_DIR}/libggml-base.so")
+        set(_CV84X6_GGML_LIB_DIR "${CV84X6_GGML_LIB_DIR}")
+    elseif(CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+        set(_CV84X6_GGML_LIB_DIR "${CV84X6_LLAMA_BUILD_DIR}/bin")
+    else()
+        set(_CV84X6_GGML_LIB_DIR "")
+    endif()
 
     # Pure graph pattern matcher, MTP JIT & RoPE helper (zero bmlib dependency; testable on host + EVB)
     add_library(cv84x6_ggml_plan STATIC
@@ -190,13 +223,22 @@ if(CV84X6_BUILD_GGML_BACKEND)
     target_link_libraries(cv84x6_ggml_plan PUBLIC cv84x6_core)
     target_compile_options(cv84x6_ggml_plan PRIVATE -Wall -Wextra -Wpedantic)
 
-    if(TARGET test_isa_verifier_emu AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+    if(TARGET test_isa_verifier_emu AND _CV84X6_GGML_LIB_DIR)
         target_compile_definitions(test_isa_verifier_emu PRIVATE CV84X6_HAS_GGML_PLAN)
         target_link_libraries(test_isa_verifier_emu PRIVATE
             cv84x6_ggml_plan
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
         )
-        set_property(TARGET test_isa_verifier_emu APPEND PROPERTY BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin")
+        set_property(TARGET test_isa_verifier_emu APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
+    endif()
+
+    if(TARGET test_jit_audio_encdec AND _CV84X6_GGML_LIB_DIR)
+        target_compile_definitions(test_jit_audio_encdec PRIVATE CV84X6_HAS_GGML_PLAN)
+        target_link_libraries(test_jit_audio_encdec PRIVATE
+            cv84x6_ggml_plan
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+        )
+        set_property(TARGET test_jit_audio_encdec APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
@@ -225,9 +267,9 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_core)
     endif()
 
-    if(CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
-        target_link_libraries(ggml-cv84x6 PRIVATE "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
-        set_property(TARGET ggml-cv84x6 APPEND PROPERTY BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin")
+    if(_CV84X6_GGML_LIB_DIR)
+        target_link_libraries(ggml-cv84x6 PRIVATE "${_CV84X6_GGML_LIB_DIR}/libggml-base.so")
+        set_property(TARGET ggml-cv84x6 APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
     if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")

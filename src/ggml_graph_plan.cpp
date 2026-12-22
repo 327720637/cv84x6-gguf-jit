@@ -4392,4 +4392,874 @@ void compute_ggml_rope_cos_sin(const RopeOpSpec& spec,
     }
 }
 
+// ============================================================================
+// Pure-DAG Audio / Encoder-Decoder Subgraph Matchers
+// ============================================================================
+
+namespace {
+
+bool is_audio_encdec_weight_type(ggml_type tp) {
+    return is_supported_mm_weight_type(tp) || tp == GGML_TYPE_Q5_0;
+}
+
+bool match_linear_audio(const ggml_tensor* node,
+                        const ggml_tensor*& out_w,
+                        const ggml_tensor*& out_b,
+                        const ggml_tensor*& out_x) {
+    if (!node) return false;
+    const ggml_tensor* mm = node;
+    out_b = nullptr;
+    if (node->op == GGML_OP_ADD) {
+        if (node->src[0] && node->src[0]->op == GGML_OP_MUL_MAT && is_leaf_weight(node->src[1])) {
+            mm = node->src[0];
+            out_b = node->src[1];
+        } else if (node->src[1] && node->src[1]->op == GGML_OP_MUL_MAT && is_leaf_weight(node->src[0])) {
+            mm = node->src[1];
+            out_b = node->src[0];
+        } else {
+            return false;
+        }
+    }
+    if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) return false;
+    if (!is_leaf_weight(mm->src[0])) return false;
+    if (!is_audio_encdec_weight_type(mm->src[0]->type)) return false;
+    if (out_b && out_b->type != GGML_TYPE_F32) return false;
+    out_w = mm->src[0];
+    out_x = mm->src[1];
+    return true;
+}
+
+const ggml_tensor* match_optional_scale(const ggml_tensor* node, float& out_scale) {
+    out_scale = 1.0f;
+    if (node && node->op == GGML_OP_SCALE && node->src[0]) {
+        out_scale = op_param_f32(node, 0);
+        return node->src[0];
+    }
+    return node;
+}
+
+bool match_gelu_unary(const ggml_tensor* node, const ggml_tensor*& out_x, bool& out_erf) {
+    if (!node || node->op != GGML_OP_UNARY || !node->src[0]) return false;
+    const auto uop = ggml_get_unary_op(node);
+    if (uop == GGML_UNARY_OP_GELU) {
+        out_x = node->src[0];
+        out_erf = false;
+        return true;
+    }
+    if (uop == GGML_UNARY_OP_GELU_ERF) {
+        out_x = node->src[0];
+        out_erf = true;
+        return true;
+    }
+    return false;
+}
+
+bool match_conv1d_stage(const ggml_tensor* node,
+                        MatchedConv1dStage& st,
+                        const ggml_tensor*& out_prev) {
+    if (!node) return false;
+    st = MatchedConv1dStage{};
+    st.stage_out = node;
+
+    const ggml_tensor* cur = node;
+    const ggml_tensor* gelu_in = nullptr;
+    if (match_gelu_unary(cur, gelu_in, st.gelu_erf)) {
+        st.has_gelu = true;
+        cur = gelu_in;
+    }
+
+    if (cur && cur->op == GGML_OP_ADD) {
+        if (cur->src[0] && is_leaf_weight(cur->src[1]) && cur->src[1]->type == GGML_TYPE_F32) {
+            st.bias = cur->src[1];
+            cur = cur->src[0];
+        } else if (cur->src[1] && is_leaf_weight(cur->src[0]) && cur->src[0]->type == GGML_TYPE_F32) {
+            st.bias = cur->src[0];
+            cur = cur->src[1];
+        } else {
+            return false;
+        }
+    }
+
+    // ggml_conv_1d ends with: CONT(PERMUTE(RESHAPE_3D(MUL_MAT(RESHAPE_2D(IM2COL), RESHAPE_2D(w)))))
+    const ggml_tensor* mm = strip_views(cur, /*strip_cont=*/true);
+    if (!mm || mm->op != GGML_OP_MUL_MAT || !mm->src[0] || !mm->src[1]) return false;
+
+    const ggml_tensor* im2col = strip_views(mm->src[0], /*strip_cont=*/false);
+    const ggml_tensor* w_rhs = strip_views(mm->src[1], /*strip_cont=*/false);
+    if (!im2col || im2col->op != GGML_OP_IM2COL || !im2col->src[0] || !im2col->src[1]) return false;
+    if (op_param_i32(im2col, 6) != 0) return false; // Must be 1D (is_2D == 0)
+
+    const ggml_tensor* w = im2col->src[0];
+    if (!is_leaf_weight(w) || w != w_rhs) return false;
+    if (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_BF16) {
+        return false;
+    }
+    if (w->ne[0] <= 0 || w->ne[1] <= 0 || w->ne[2] <= 0 || w->ne[3] != 1) return false;
+
+    const ggml_tensor* x = im2col->src[1];
+    if (!x || x->type != GGML_TYPE_F32 || x->ne[0] <= 0 || x->ne[1] != w->ne[1] || x->ne[2] != 1) {
+        return false;
+    }
+
+    const int32_t s0 = op_param_i32(im2col, 0);
+    const int32_t p0 = op_param_i32(im2col, 2);
+    const int32_t d0 = op_param_i32(im2col, 4);
+    if (s0 <= 0 || p0 < 0 || d0 <= 0) return false;
+
+    st.weight = w;
+    st.kernel_size = static_cast<uint32_t>(w->ne[0]);
+    st.in_channels = static_cast<uint32_t>(w->ne[1]);
+    st.out_channels = static_cast<uint32_t>(w->ne[2]);
+    st.in_len = static_cast<uint32_t>(x->ne[0]);
+    st.stride = static_cast<uint32_t>(s0);
+    st.padding = static_cast<uint32_t>(p0);
+    st.dilation = static_cast<uint32_t>(d0);
+    st.out_len = static_cast<uint32_t>(cur->ne[0]);
+    if (cur->ne[1] != w->ne[2]) return false;
+    if (st.bias && static_cast<uint64_t>(ggml_nelements(st.bias)) != st.out_channels) return false;
+
+    out_prev = x;
+    return true;
+}
+
+} // namespace
+
+bool match_conv1d_stem_graph(const ggml_cgraph* cgraph, MatchedConv1dStemGraph& out) {
+    out = MatchedConv1dStemGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 5) return false;
+
+    const ggml_tensor* cur = ggml_graph_node(cg, n_nodes - 1);
+    if (!cur) return false;
+    out.output_tensor = cur;
+
+    std::vector<MatchedConv1dStage> rev_stages;
+    while (cur != nullptr && cur->op != GGML_OP_NONE) {
+        MatchedConv1dStage st{};
+        const ggml_tensor* prev = nullptr;
+        if (!match_conv1d_stage(cur, st, prev)) break;
+        rev_stages.push_back(st);
+        cur = prev;
+    }
+
+    if (rev_stages.empty() || !cur || cur->op != GGML_OP_NONE || cur->type != GGML_TYPE_F32) {
+        return false;
+    }
+    std::reverse(rev_stages.begin(), rev_stages.end());
+    out.input_tensor = cur;
+    out.stages = std::move(rev_stages);
+
+    uint64_t h = 0x434f4e563144ULL;
+    hash_combine(h, static_cast<uint64_t>(out.stages.size()));
+    for (const auto& s : out.stages) {
+        hash_combine(h, reinterpret_cast<uintptr_t>(s.weight));
+        hash_combine(h, reinterpret_cast<uintptr_t>(s.bias));
+        hash_combine(h, (static_cast<uint64_t>(s.in_len) << 32) | s.out_len);
+        hash_combine(h, (static_cast<uint64_t>(s.in_channels) << 32) | s.out_channels);
+        hash_combine(h, (static_cast<uint64_t>(s.kernel_size) << 24) |
+                        (static_cast<uint64_t>(s.stride) << 16) |
+                        (static_cast<uint64_t>(s.padding) << 8) |
+                        static_cast<uint64_t>(s.dilation));
+        hash_combine(h, (s.has_gelu ? 2ULL : 0ULL) | (s.gelu_erf ? 1ULL : 0ULL));
+    }
+    out.structural_hash = h;
+    return true;
+}
+
+bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGraph& out) {
+    out = MatchedAudioEncoderGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 20) return false;
+
+    // Build node -> index lookup for locating layer-local K/V CPY nodes in flash_attn mode.
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        node_idx[ggml_graph_node(cg, i)] = i;
+    }
+
+    const ggml_tensor* cur = ggml_graph_node(cg, n_nodes - 1);
+    if (!cur) return false;
+    out.output_tensor = cur;
+
+    // Optional final LayerNorm
+    {
+        const ggml_tensor* ln_x = nullptr;
+        const ggml_tensor* ln_w = nullptr;
+        const ggml_tensor* ln_b = nullptr;
+        float ln_eps = 1e-5f;
+        if (match_layernorm_affine(cur, ln_x, ln_w, ln_b, ln_eps)) {
+            out.final_ln_w = ln_w;
+            out.final_ln_b = ln_b;
+            out.final_ln_eps = ln_eps;
+            cur = ln_x;
+        }
+    }
+
+    std::vector<MatchedAudioEncoderLayer> rev_layers;
+    uint32_t expected_H = 0, expected_S = 0, expected_heads = 0, expected_hd = 0;
+    bool expected_fa = true;
+
+    while (cur && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        // Residual 2: ADD(ffn_out, inpFF)
+        const ggml_tensor* ffn_cand = nullptr;
+        const ggml_tensor* inp_ff = nullptr;
+        MatchedAudioEncoderLayer ly{};
+        ly.layer_out = cur;
+
+        auto try_ffn = [&](const ggml_tensor* branch, const ggml_tensor* res) -> bool {
+            const ggml_tensor* fc2_in = nullptr;
+            if (!match_linear_audio(branch, ly.fc2_w, ly.fc2_b, fc2_in)) return false;
+            const ggml_tensor* gelu_in = nullptr;
+            if (!match_gelu_unary(fc2_in, gelu_in, ly.gelu_erf)) return false;
+            const ggml_tensor* fc1_in = nullptr;
+            if (!match_linear_audio(gelu_in, ly.fc1_w, ly.fc1_b, fc1_in)) return false;
+            const ggml_tensor* ln2_in = nullptr;
+            if (!match_layernorm_affine(fc1_in, ln2_in, ly.ln2_w, ly.ln2_b, ly.ln2_eps)) return false;
+            if (ln2_in != res) return false;
+            ly.ffn_size = static_cast<uint32_t>(ly.fc1_w->ne[1]);
+            ffn_cand = branch;
+            inp_ff = res;
+            return true;
+        };
+
+        if (!try_ffn(cur->src[0], cur->src[1]) && !try_ffn(cur->src[1], cur->src[0])) {
+            break;
+        }
+
+        // Residual 1: inp_ff = ADD(attn_out, inpL)
+        if (!inp_ff || inp_ff->op != GGML_OP_ADD || !inp_ff->src[0] || !inp_ff->src[1]) {
+            return false;
+        }
+
+        const ggml_tensor* inp_l = nullptr;
+        uint32_t ly_heads = 0, ly_hd = 0, ly_S = 0;
+        bool ly_fa = true;
+
+        auto try_attn = [&](const ggml_tensor* branch, const ggml_tensor* res) -> bool {
+            const ggml_tensor* o_in = nullptr;
+            if (!match_linear_audio(branch, ly.o_w, ly.o_b, o_in)) return false;
+
+            const ggml_tensor* q_cur = nullptr;
+            const ggml_tensor* k_cur = nullptr;
+            const ggml_tensor* v_cur = nullptr;
+
+            const ggml_tensor* core = strip_views(o_in, /*strip_cont=*/true);
+            if (core && core->op == GGML_OP_FLASH_ATTN_EXT) {
+                // Non-causal bidirectional self-attention: mask must be null, no sinks/alibi/softcap
+                if (!core->src[0] || !core->src[1] || !core->src[2]) return false;
+                if (core->src[3] != nullptr || core->src[4] != nullptr || core->src[5] != nullptr) return false;
+                if (op_param_f32(core, 1) != 0.0f || op_param_f32(core, 2) != 0.0f) return false;
+                ly_fa = true;
+                ly.attn_scale = op_param_f32(core, 0);
+
+                const ggml_tensor* q_perm = core->src[0];
+                if (q_perm->ne[0] <= 0 || q_perm->ne[1] <= 0 || q_perm->ne[2] <= 0 || q_perm->ne[3] != 1) {
+                    return false;
+                }
+                ly_hd = static_cast<uint32_t>(q_perm->ne[0]);
+                ly_S = static_cast<uint32_t>(q_perm->ne[1]);
+                ly_heads = static_cast<uint32_t>(q_perm->ne[2]);
+
+                // Ensure no RoPE on Q
+                const ggml_tensor* q_raw = strip_views(q_perm, /*strip_cont=*/false);
+                if (!q_raw || q_raw->op == GGML_OP_ROPE) return false;
+                q_cur = q_raw;
+
+                // Locate preceding CPY(Kcur, view(kv_pad.k)) and CPY(Vcur, view(kv_pad.v))
+                const ggml_tensor* k_base = strip_views(core->src[1], /*strip_cont=*/false);
+                const ggml_tensor* v_base = strip_views(core->src[2], /*strip_cont=*/false);
+                if (!k_base || !v_base) return false;
+                auto it_fa = node_idx.find(core);
+                if (it_fa == node_idx.end()) return false;
+                for (int idx = it_fa->second - 1; idx >= 0 && (!k_cur || !v_cur); --idx) {
+                    const ggml_tensor* nd = ggml_graph_node(cg, idx);
+                    if (!nd || nd->op != GGML_OP_CPY || !nd->src[0] || !nd->src[1]) continue;
+                    const ggml_tensor* dst_base = strip_views(nd->src[1], /*strip_cont=*/false);
+                    if (!k_cur && dst_base == k_base) k_cur = nd->src[0];
+                    if (!v_cur && dst_base == v_base) v_cur = nd->src[0];
+                }
+                if (!k_cur || !v_cur) return false;
+            } else if (core && core->op == GGML_OP_MUL_MAT && core->src[0] && core->src[1]) {
+                // Non-FA path: MUL_MAT(V_cast_perm, SOFT_MAX(MUL_MAT(K_perm_cast, Q_perm), nullptr))
+                const ggml_tensor* sm = core->src[1];
+                if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0] || sm->src[1] != nullptr) {
+                    return false;
+                }
+                const ggml_tensor* kq = sm->src[0];
+                if (!kq || kq->op != GGML_OP_MUL_MAT || !kq->src[0] || !kq->src[1]) return false;
+                ly_fa = false;
+                ly.attn_scale = op_param_f32(sm, 0);
+
+                const ggml_tensor* q_perm = kq->src[1];
+                if (q_perm->ne[0] <= 0 || q_perm->ne[1] <= 0 || q_perm->ne[2] <= 0 || q_perm->ne[3] != 1) {
+                    return false;
+                }
+                ly_hd = static_cast<uint32_t>(q_perm->ne[0]);
+                ly_S = static_cast<uint32_t>(q_perm->ne[1]);
+                ly_heads = static_cast<uint32_t>(q_perm->ne[2]);
+
+                auto unwrap_cast = [](const ggml_tensor* t) -> const ggml_tensor* {
+                    while (t) {
+                        t = strip_views(t, /*strip_cont=*/false);
+                        if (t && (t->op == GGML_OP_CPY || t->op == GGML_OP_CONT) && t->src[0]) {
+                            t = t->src[0];
+                            continue;
+                        }
+                        break;
+                    }
+                    return t;
+                };
+                q_cur = unwrap_cast(q_perm);
+                k_cur = unwrap_cast(kq->src[0]);
+                v_cur = unwrap_cast(core->src[0]);
+                if (!q_cur || !k_cur || !v_cur || q_cur->op == GGML_OP_ROPE) return false;
+            } else {
+                return false;
+            }
+
+            q_cur = match_optional_scale(q_cur, ly.q_scale);
+            k_cur = match_optional_scale(k_cur, ly.k_scale);
+
+            const ggml_tensor* q_in = nullptr;
+            const ggml_tensor* k_in = nullptr;
+            const ggml_tensor* v_in = nullptr;
+            if (!match_linear_audio(q_cur, ly.q_w, ly.q_b, q_in)) return false;
+            if (!match_linear_audio(k_cur, ly.k_w, ly.k_b, k_in)) return false;
+            if (!match_linear_audio(v_cur, ly.v_w, ly.v_b, v_in)) return false;
+            if (q_in != k_in || q_in != v_in) return false;
+
+            const ggml_tensor* ln1_in = nullptr;
+            if (!match_layernorm_affine(q_in, ln1_in, ly.ln1_w, ly.ln1_b, ly.ln1_eps)) return false;
+            if (ln1_in != res) return false;
+            inp_l = res;
+            return true;
+        };
+
+        if (!try_attn(inp_ff->src[0], inp_ff->src[1]) && !try_attn(inp_ff->src[1], inp_ff->src[0])) {
+            return false;
+        }
+
+        const uint32_t ly_H = ly_heads * ly_hd;
+        if (ly_H == 0 || (ly_H % 16u) != 0 || (ly_hd % 8u) != 0 ||
+            ly.q_w->ne[0] != ly_H || ly.q_w->ne[1] != ly_H ||
+            ly.k_w->ne[0] != ly_H || ly.k_w->ne[1] != ly_H ||
+            ly.v_w->ne[0] != ly_H || ly.v_w->ne[1] != ly_H ||
+            ly.o_w->ne[0] != ly_H || ly.o_w->ne[1] != ly_H) {
+            return false;
+        }
+        if (rev_layers.empty()) {
+            expected_H = ly_H;
+            expected_S = ly_S;
+            expected_heads = ly_heads;
+            expected_hd = ly_hd;
+            expected_fa = ly_fa;
+        } else if (ly_H != expected_H || ly_S != expected_S ||
+                   ly_heads != expected_heads || ly_hd != expected_hd ||
+                   ly_fa != expected_fa) {
+            return false;
+        }
+
+        rev_layers.push_back(ly);
+        cur = inp_l;
+    }
+
+    if (rev_layers.empty() || !cur) return false;
+    std::reverse(rev_layers.begin(), rev_layers.end());
+
+    // Match prologue: ADD(e_pe_view, CONT(TRANSPOSE(embd_conv_view))) or direct input
+    if (cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        auto try_prologue = [&](const ggml_tensor* pe_side, const ggml_tensor* emb_side) -> bool {
+            const ggml_tensor* pe_base = strip_views(pe_side, /*strip_cont=*/false);
+            if (!is_leaf_weight(pe_base) || pe_base->type != GGML_TYPE_F32) return false;
+            const ggml_tensor* e = emb_side;
+            bool saw_transpose = false;
+            while (e) {
+                if (e->op == GGML_OP_TRANSPOSE) {
+                    saw_transpose = true;
+                    e = e->src[0];
+                    continue;
+                }
+                if (e->op == GGML_OP_CONT || e->op == GGML_OP_VIEW || e->op == GGML_OP_RESHAPE) {
+                    e = e->src[0] ? e->src[0] : e->view_src;
+                    continue;
+                }
+                break;
+            }
+            if (!e || e->op != GGML_OP_NONE || e->type != GGML_TYPE_F32) return false;
+            if (saw_transpose) {
+                if (e->ne[0] != expected_S || e->ne[1] != expected_H) return false;
+            } else {
+                if (e->ne[0] != expected_H || e->ne[1] != expected_S) return false;
+            }
+            out.pos_embd = pe_base;
+            out.pos_embd_byte_offset = total_view_offset(pe_side);
+            out.input_tensor = e;
+            out.input_transposed = saw_transpose;
+            return true;
+        };
+        if (!try_prologue(cur->src[0], cur->src[1]) && !try_prologue(cur->src[1], cur->src[0])) {
+            return false;
+        }
+    } else if (cur->op == GGML_OP_NONE && cur->type == GGML_TYPE_F32 &&
+               cur->ne[0] == expected_H && cur->ne[1] == expected_S) {
+        out.input_tensor = cur;
+        out.input_transposed = false;
+    } else {
+        return false;
+    }
+
+    out.S = expected_S;
+    out.hidden_size = expected_H;
+    out.n_heads = expected_heads;
+    out.head_dim = expected_hd;
+    out.uses_flash_attn = expected_fa;
+    out.layers = std::move(rev_layers);
+
+    uint64_t h = 0x41454e434f444552ULL;
+    hash_combine(h, (static_cast<uint64_t>(out.S) << 32) | out.hidden_size);
+    hash_combine(h, (static_cast<uint64_t>(out.n_heads) << 32) | out.head_dim);
+    hash_combine(h, static_cast<uint64_t>(out.layers.size()));
+    hash_combine(h, reinterpret_cast<uintptr_t>(out.pos_embd) ^ out.pos_embd_byte_offset);
+    hash_combine(h, reinterpret_cast<uintptr_t>(out.final_ln_w));
+    for (const auto& ly : out.layers) {
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.q_w));
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.fc1_w));
+        hash_combine(h, static_cast<uint64_t>(ly.ffn_size));
+    }
+    out.structural_hash = h;
+    return true;
+}
+
+bool match_cross_kv_graph(const ggml_cgraph* cgraph, MatchedCrossKvGraph& out) {
+    out = MatchedCrossKvGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 4) return false;
+
+    std::vector<const ggml_tensor*> cpy_nodes;
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cg, i);
+        if (!nd) return false;
+        if (nd->op == GGML_OP_CPY) {
+            cpy_nodes.push_back(nd);
+        } else if (nd->op != GGML_OP_MUL_MAT && nd->op != GGML_OP_ADD &&
+                   nd->op != GGML_OP_SCALE && nd->op != GGML_OP_VIEW &&
+                   nd->op != GGML_OP_RESHAPE && nd->op != GGML_OP_TRANSPOSE) {
+            return false; // Contains non-cross-KV ops
+        }
+    }
+    if (cpy_nodes.size() < 2u || (cpy_nodes.size() % 2u) != 0) return false;
+
+    const size_t n_layers = cpy_nodes.size() / 2u;
+    out.layers.reserve(n_layers);
+
+    for (size_t il = 0; il < n_layers; ++il) {
+        const ggml_tensor* cpy_k = cpy_nodes[2u * il];
+        const ggml_tensor* cpy_v = cpy_nodes[2u * il + 1u];
+        if (!cpy_k->src[0] || !cpy_k->src[1] || !cpy_v->src[0] || !cpy_v->src[1]) return false;
+
+        const ggml_tensor* k_dst_base = strip_views(cpy_k->src[1], /*strip_cont=*/false);
+        const ggml_tensor* v_dst_base = strip_views(cpy_v->src[1], /*strip_cont=*/false);
+        if (!k_dst_base || !v_dst_base || k_dst_base == v_dst_base) return false;
+        if (k_dst_base->op != GGML_OP_NONE || v_dst_base->op != GGML_OP_NONE) return false;
+
+        MatchedCrossKvLayer ly{};
+        ly.k_dst_byte_offset = total_view_offset(cpy_k->src[1]);
+        ly.v_dst_byte_offset = total_view_offset(cpy_v->src[1]);
+
+        const ggml_tensor* k_src = match_optional_scale(cpy_k->src[0], ly.k_scale);
+        const ggml_tensor* k_in = nullptr;
+        if (!match_linear_audio(k_src, ly.k_w, ly.k_b, k_in)) return false;
+
+        const ggml_tensor* v_src = cpy_v->src[0];
+        bool v_transposed = false;
+        if (v_src->op == GGML_OP_TRANSPOSE) {
+            v_transposed = true;
+            v_src = strip_views(v_src, /*strip_cont=*/false);
+        }
+        const ggml_tensor* v_in = nullptr;
+        if (!match_linear_audio(v_src, ly.v_w, ly.v_b, v_in)) return false;
+
+        const ggml_tensor* enc_k = strip_views(k_in, /*strip_cont=*/false);
+        const ggml_tensor* enc_v = strip_views(v_in, /*strip_cont=*/false);
+        if (!enc_k || enc_k != enc_v || enc_k->type != GGML_TYPE_F32) return false;
+        if (ly.k_w->ne[0] != ly.k_w->ne[1] || ly.v_w->ne[0] != ly.v_w->ne[1] ||
+            ly.k_w->ne[0] != ly.v_w->ne[0] || (ly.k_w->ne[0] % 16) != 0) {
+            return false;
+        }
+
+        if (il == 0) {
+            out.input_enc = enc_k;
+            out.kv_cross_k = k_dst_base;
+            out.kv_cross_v = v_dst_base;
+            out.hidden_size = static_cast<uint32_t>(enc_k->ne[0]);
+            out.S_enc = static_cast<uint32_t>(enc_k->ne[1]);
+            out.is_flash_attn_layout = !v_transposed;
+        } else {
+            if (enc_k != out.input_enc || k_dst_base != out.kv_cross_k ||
+                v_dst_base != out.kv_cross_v || out.is_flash_attn_layout != !v_transposed ||
+                static_cast<uint32_t>(ly.k_w->ne[0]) != out.hidden_size) {
+                return false;
+            }
+        }
+        out.layers.push_back(ly);
+    }
+
+    uint64_t h = 0x43524f53534b56ULL;
+    hash_combine(h, (static_cast<uint64_t>(out.S_enc) << 32) | out.hidden_size);
+    hash_combine(h, static_cast<uint64_t>(out.layers.size()));
+    hash_combine(h, out.is_flash_attn_layout ? 1ULL : 0ULL);
+    for (const auto& ly : out.layers) {
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.k_w));
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.v_w));
+    }
+    out.structural_hash = h;
+    return true;
+}
+
+bool match_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedEncDecDecoderGraph& out) {
+    out = MatchedEncDecDecoderGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 30) return false;
+
+    const ggml_tensor* logits = ggml_graph_node(cg, n_nodes - 1);
+    const ggml_tensor* ln_f_out = nullptr;
+    if (!match_linear_audio(logits, out.lm_head_w, out.lm_head_b, ln_f_out)) return false;
+    out.logits_tensor = logits;
+    out.vocab_size = static_cast<uint32_t>(out.lm_head_w->ne[1]);
+
+    const ggml_tensor* cur = nullptr;
+    if (!match_layernorm_affine(ln_f_out, cur, out.final_ln_w, out.final_ln_b, out.final_ln_eps)) {
+        return false;
+    }
+
+    // Collect all CPY nodes for matching self-KV writes per layer.
+    std::vector<const ggml_tensor*> all_cpys;
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cg, i);
+        if (nd && nd->op == GGML_OP_CPY && nd->src[0] && nd->src[1]) {
+            all_cpys.push_back(nd);
+        }
+    }
+
+    auto unwrap_cast = [](const ggml_tensor* t) -> const ggml_tensor* {
+        while (t) {
+            t = strip_views(t, /*strip_cont=*/false);
+            if (t && (t->op == GGML_OP_CPY || t->op == GGML_OP_CONT) && t->src[0]) {
+                t = t->src[0];
+                continue;
+            }
+            break;
+        }
+        return t;
+    };
+
+    std::vector<MatchedEncDecDecoderLayer> rev_layers;
+    std::vector<size_t> rev_self_k_base_offs;
+    std::vector<size_t> rev_self_k_write_offs;
+
+    uint32_t exp_H = 0, exp_heads = 0, exp_hd = 0, exp_tokens = 0, exp_n_kv = 0, exp_audio_ctx = 0;
+    bool exp_fa = true;
+
+    while (cur && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        MatchedEncDecDecoderLayer ly{};
+        ly.layer_out = cur;
+
+        // 1. FFN sub-block: ADD(FC2(GELU(FC1(LN3(inpFF)))), inpFF)
+        const ggml_tensor* inp_ff = nullptr;
+        auto try_ffn = [&](const ggml_tensor* branch, const ggml_tensor* res) -> bool {
+            const ggml_tensor* fc2_in = nullptr;
+            if (!match_linear_audio(branch, ly.fc2_w, ly.fc2_b, fc2_in)) return false;
+            const ggml_tensor* gelu_in = nullptr;
+            if (!match_gelu_unary(fc2_in, gelu_in, ly.gelu_erf)) return false;
+            const ggml_tensor* fc1_in = nullptr;
+            if (!match_linear_audio(gelu_in, ly.fc1_w, ly.fc1_b, fc1_in)) return false;
+            const ggml_tensor* ln3_in = nullptr;
+            if (!match_layernorm_affine(fc1_in, ln3_in, ly.ffn_ln_w, ly.ffn_ln_b, ly.ffn_ln_eps)) {
+                return false;
+            }
+            if (ln3_in != res) return false;
+            ly.ffn_size = static_cast<uint32_t>(ly.fc1_w->ne[1]);
+            inp_ff = res;
+            return true;
+        };
+        if (!try_ffn(cur->src[0], cur->src[1]) && !try_ffn(cur->src[1], cur->src[0])) {
+            break;
+        }
+
+        // 2. Cross-Attention sub-block: inp_ff = ADD(CrossOut(CrossAttn(Q, kv_cross_k, kv_cross_v)), inp_ca)
+        if (!inp_ff || inp_ff->op != GGML_OP_ADD || !inp_ff->src[0] || !inp_ff->src[1]) return false;
+        const ggml_tensor* inp_ca = nullptr;
+        const ggml_tensor* cross_k_base = nullptr;
+        const ggml_tensor* cross_v_base = nullptr;
+        uint32_t ly_audio_ctx = 0, ly_heads = 0, ly_hd = 0, ly_tokens = 0;
+        bool ly_fa = true;
+
+        auto try_cross = [&](const ggml_tensor* branch, const ggml_tensor* res) -> bool {
+            const ggml_tensor* o_in = nullptr;
+            if (!match_linear_audio(branch, ly.cross_o_w, ly.cross_o_b, o_in)) return false;
+
+            const ggml_tensor* q_cur = nullptr;
+            const ggml_tensor* k_view = nullptr;
+            const ggml_tensor* v_view = nullptr;
+            const ggml_tensor* core = strip_views(o_in, /*strip_cont=*/true);
+
+            if (core && core->op == GGML_OP_FLASH_ATTN_EXT) {
+                if (!core->src[0] || !core->src[1] || !core->src[2]) return false;
+                if (core->src[3] != nullptr || core->src[4] != nullptr || core->src[5] != nullptr) return false;
+                ly_fa = true;
+                ly.cross_attn_scale = op_param_f32(core, 0);
+                const ggml_tensor* q_perm = core->src[0];
+                ly_hd = static_cast<uint32_t>(q_perm->ne[0]);
+                ly_tokens = static_cast<uint32_t>(q_perm->ne[1]);
+                ly_heads = static_cast<uint32_t>(q_perm->ne[2]);
+                q_cur = strip_views(q_perm, /*strip_cont=*/false);
+                k_view = core->src[1];
+                v_view = core->src[2];
+                ly_audio_ctx = static_cast<uint32_t>(k_view->ne[1]);
+            } else if (core && core->op == GGML_OP_MUL_MAT && core->src[0] && core->src[1]) {
+                const ggml_tensor* sm = core->src[1];
+                if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0] || sm->src[1] != nullptr) return false;
+                const ggml_tensor* kq = sm->src[0];
+                if (!kq || kq->op != GGML_OP_MUL_MAT || !kq->src[0] || !kq->src[1]) return false;
+                ly_fa = false;
+                ly.cross_attn_scale = op_param_f32(sm, 0);
+                const ggml_tensor* q_perm = kq->src[1];
+                ly_hd = static_cast<uint32_t>(q_perm->ne[0]);
+                ly_tokens = static_cast<uint32_t>(q_perm->ne[1]);
+                ly_heads = static_cast<uint32_t>(q_perm->ne[2]);
+                q_cur = strip_views(q_perm, /*strip_cont=*/false);
+                k_view = kq->src[0];
+                v_view = core->src[0];
+                ly_audio_ctx = static_cast<uint32_t>(k_view->ne[1]);
+            } else {
+                return false;
+            }
+
+            if (!q_cur || !k_view || !v_view) return false;
+            cross_k_base = strip_views(k_view, /*strip_cont=*/false);
+            cross_v_base = strip_views(v_view, /*strip_cont=*/false);
+            if (!cross_k_base || !cross_v_base || cross_k_base == cross_v_base) return false;
+            if (cross_k_base->op != GGML_OP_NONE || cross_v_base->op != GGML_OP_NONE) return false;
+            ly.cross_k_byte_offset = total_view_offset(k_view);
+            ly.cross_v_byte_offset = total_view_offset(v_view);
+
+            const ggml_tensor* q_in = nullptr;
+            if (!match_linear_audio(q_cur, ly.cross_q_w, ly.cross_q_b, q_in)) return false;
+            const ggml_tensor* ln2_in = nullptr;
+            if (!match_layernorm_affine(q_in, ln2_in, ly.cross_ln_w, ly.cross_ln_b, ly.cross_ln_eps)) {
+                return false;
+            }
+            if (ln2_in != res) return false;
+            inp_ca = res;
+            return true;
+        };
+        if (!try_cross(inp_ff->src[0], inp_ff->src[1]) && !try_cross(inp_ff->src[1], inp_ff->src[0])) {
+            return false;
+        }
+
+        // 3. Self-Attention sub-block: inp_ca = ADD(SelfOut(SelfAttn(Q, kv_self, KQ_mask)), inp_l)
+        if (!inp_ca || inp_ca->op != GGML_OP_ADD || !inp_ca->src[0] || !inp_ca->src[1]) return false;
+        const ggml_tensor* inp_l = nullptr;
+        const ggml_tensor* self_k_base = nullptr;
+        const ggml_tensor* self_v_base = nullptr;
+        const ggml_tensor* layer_mask = nullptr;
+        uint32_t ly_n_kv = 0;
+        size_t self_k_base_off = 0;
+        size_t self_k_write_off = 0;
+
+        auto try_self = [&](const ggml_tensor* branch, const ggml_tensor* res) -> bool {
+            const ggml_tensor* o_in = nullptr;
+            if (!match_linear_audio(branch, ly.self_o_w, ly.self_o_b, o_in)) return false;
+
+            const ggml_tensor* q_cur = nullptr;
+            const ggml_tensor* k_view = nullptr;
+            const ggml_tensor* v_view = nullptr;
+            const ggml_tensor* core = strip_views(o_in, /*strip_cont=*/true);
+
+            if (core && core->op == GGML_OP_FLASH_ATTN_EXT) {
+                if (!ly_fa) return false;
+                if (!core->src[0] || !core->src[1] || !core->src[2] || !core->src[3]) return false;
+                if (core->src[4] != nullptr || core->src[5] != nullptr) return false;
+                ly.self_attn_scale = op_param_f32(core, 0);
+                q_cur = strip_views(core->src[0], /*strip_cont=*/false);
+                k_view = core->src[1];
+                v_view = core->src[2];
+                layer_mask = unwrap_cast(core->src[3]);
+                ly_n_kv = static_cast<uint32_t>(k_view->ne[1]);
+            } else if (core && core->op == GGML_OP_MUL_MAT && core->src[0] && core->src[1]) {
+                if (ly_fa) return false;
+                const ggml_tensor* sm = core->src[1];
+                if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0] || !sm->src[1]) return false;
+                const ggml_tensor* kq = sm->src[0];
+                if (!kq || kq->op != GGML_OP_MUL_MAT || !kq->src[0] || !kq->src[1]) return false;
+                ly.self_attn_scale = op_param_f32(sm, 0);
+                q_cur = strip_views(kq->src[1], /*strip_cont=*/false);
+                k_view = kq->src[0];
+                v_view = core->src[0];
+                layer_mask = unwrap_cast(sm->src[1]);
+                ly_n_kv = static_cast<uint32_t>(k_view->ne[1]);
+            } else {
+                return false;
+            }
+
+            if (!q_cur || !k_view || !v_view || !layer_mask || layer_mask->type != GGML_TYPE_F32) {
+                return false;
+            }
+            self_k_base = strip_views(k_view, /*strip_cont=*/false);
+            self_v_base = strip_views(v_view, /*strip_cont=*/false);
+            if (!self_k_base || !self_v_base || self_k_base == self_v_base) return false;
+            if (self_k_base == cross_k_base || self_v_base == cross_v_base) return false;
+
+            self_k_base_off = total_view_offset(k_view);
+            const size_t self_v_base_off = total_view_offset(v_view);
+
+            q_cur = match_optional_scale(q_cur, ly.self_q_scale);
+            const ggml_tensor* q_in = nullptr;
+            if (!match_linear_audio(q_cur, ly.self_q_w, ly.self_q_b, q_in)) return false;
+            const ggml_tensor* ln1_in = nullptr;
+            if (!match_layernorm_affine(q_in, ln1_in, ly.self_ln_w, ly.self_ln_b, ly.self_ln_eps)) {
+                return false;
+            }
+            if (ln1_in != res) return false;
+
+            // Find the exact K/V CPY nodes whose linear source consumes q_in!
+            const ggml_tensor* k_cpy = nullptr;
+            const ggml_tensor* v_cpy = nullptr;
+            for (const ggml_tensor* cpy : all_cpys) {
+                const ggml_tensor* dst_base = strip_views(cpy->src[1], /*strip_cont=*/false);
+                if (dst_base == self_k_base && !k_cpy) {
+                    float ks = 1.0f;
+                    const ggml_tensor* k_lin = match_optional_scale(cpy->src[0], ks);
+                    const ggml_tensor *kw = nullptr, *kb = nullptr, *kx = nullptr;
+                    if (match_linear_audio(k_lin, kw, kb, kx) && kx == q_in) {
+                        k_cpy = cpy;
+                        ly.self_k_w = kw;
+                        ly.self_k_b = kb;
+                        ly.self_k_scale = ks;
+                        self_k_write_off = total_view_offset(cpy->src[1]);
+                    }
+                } else if (dst_base == self_v_base && !v_cpy) {
+                    const ggml_tensor* v_src = cpy->src[0];
+                    if (v_src->op == GGML_OP_TRANSPOSE) {
+                        v_src = strip_views(v_src, /*strip_cont=*/false);
+                    }
+                    const ggml_tensor *vw = nullptr, *vb = nullptr, *vx = nullptr;
+                    if (match_linear_audio(v_src, vw, vb, vx) && vx == q_in) {
+                        v_cpy = cpy;
+                        ly.self_v_w = vw;
+                        ly.self_v_b = vb;
+                        (void)self_v_base_off;
+                    }
+                }
+            }
+            if (!k_cpy || !v_cpy) return false;
+            if (self_k_write_off < self_k_base_off) return false;
+
+            inp_l = res;
+            return true;
+        };
+        if (!try_self(inp_ca->src[0], inp_ca->src[1]) && !try_self(inp_ca->src[1], inp_ca->src[0])) {
+            return false;
+        }
+
+        const uint32_t ly_H = ly_heads * ly_hd;
+        if (ly_H == 0 || (ly_H % 16u) != 0 || (ly_hd % 8u) != 0 ||
+            ly_tokens == 0 || ly_n_kv == 0 || ly_audio_ctx == 0) {
+            return false;
+        }
+        if (rev_layers.empty()) {
+            exp_H = ly_H;
+            exp_heads = ly_heads;
+            exp_hd = ly_hd;
+            exp_tokens = ly_tokens;
+            exp_n_kv = ly_n_kv;
+            exp_audio_ctx = ly_audio_ctx;
+            exp_fa = ly_fa;
+            out.kq_mask = layer_mask;
+            out.kv_self_k = self_k_base;
+            out.kv_self_v = self_v_base;
+            out.kv_cross_k = cross_k_base;
+            out.kv_cross_v = cross_v_base;
+        } else {
+            if (ly_H != exp_H || ly_heads != exp_heads || ly_hd != exp_hd ||
+                ly_tokens != exp_tokens || ly_n_kv != exp_n_kv ||
+                ly_audio_ctx != exp_audio_ctx || ly_fa != exp_fa ||
+                layer_mask != out.kq_mask ||
+                self_k_base != out.kv_self_k || self_v_base != out.kv_self_v ||
+                cross_k_base != out.kv_cross_k || cross_v_base != out.kv_cross_v) {
+                return false;
+            }
+        }
+
+        rev_layers.push_back(ly);
+        rev_self_k_base_offs.push_back(self_k_base_off);
+        rev_self_k_write_offs.push_back(self_k_write_off);
+        cur = inp_l;
+    }
+
+    if (rev_layers.empty() || !cur) return false;
+    std::reverse(rev_layers.begin(), rev_layers.end());
+    std::reverse(rev_self_k_base_offs.begin(), rev_self_k_base_offs.end());
+    std::reverse(rev_self_k_write_offs.begin(), rev_self_k_write_offs.end());
+
+    // Prologue: ADD(GET_ROWS(d_te, embd), GET_ROWS(d_pe, pos))
+    if (cur->op != GGML_OP_ADD || !cur->src[0] || !cur->src[1]) return false;
+    const ggml_tensor* gr0 = cur->src[0];
+    const ggml_tensor* gr1 = cur->src[1];
+    if (gr0->op != GGML_OP_GET_ROWS || gr1->op != GGML_OP_GET_ROWS) return false;
+    if (!gr0->src[0] || !gr0->src[1] || !gr1->src[0] || !gr1->src[1]) return false;
+    if (gr0->src[1]->type != GGML_TYPE_I32 || gr1->src[1]->type != GGML_TYPE_I32) return false;
+
+    if (gr1->src[0] == out.lm_head_w) {
+        std::swap(gr0, gr1);
+    }
+    out.tok_embd_w = gr0->src[0];
+    out.tok_ids = gr0->src[1];
+    out.pos_embd_w = gr1->src[0];
+    out.pos_ids = gr1->src[1];
+
+    const size_t elem_sz = ggml_element_size(out.kv_self_k);
+    const size_t row_bytes = static_cast<size_t>(exp_H) * elem_sz;
+    if (row_bytes == 0) return false;
+    const size_t n_layers = rev_layers.size();
+    const size_t total_self_elems = static_cast<size_t>(ggml_nelements(out.kv_self_k));
+    if (total_self_elems % (n_layers * exp_H) != 0) return false;
+
+    out.n_ctx = static_cast<uint32_t>(total_self_elems / (n_layers * exp_H));
+    out.kv_head = static_cast<uint32_t>((rev_self_k_write_offs[0] - rev_self_k_base_offs[0]) / row_bytes);
+    if (out.kv_head + exp_tokens > out.n_ctx) return false;
+
+    out.n_tokens = exp_tokens;
+    out.n_kv = exp_n_kv;
+    out.n_audio_ctx = exp_audio_ctx;
+    out.hidden_size = exp_H;
+    out.n_heads = exp_heads;
+    out.head_dim = exp_hd;
+    out.uses_flash_attn = exp_fa;
+    out.layers = std::move(rev_layers);
+
+    uint64_t h = 0x454e434445434445ULL;
+    hash_combine(h, (static_cast<uint64_t>(out.hidden_size) << 32) | out.vocab_size);
+    hash_combine(h, (static_cast<uint64_t>(out.n_heads) << 32) | out.head_dim);
+    hash_combine(h, (static_cast<uint64_t>(out.n_audio_ctx) << 32) | out.n_ctx);
+    hash_combine(h, static_cast<uint64_t>(out.layers.size()));
+    hash_combine(h, reinterpret_cast<uintptr_t>(out.lm_head_w));
+    for (const auto& ly : out.layers) {
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.self_q_w));
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.cross_q_w));
+        hash_combine(h, reinterpret_cast<uintptr_t>(ly.fc1_w));
+    }
+    out.structural_hash = h;
+    return true;
+}
+
 } // namespace cv84x6

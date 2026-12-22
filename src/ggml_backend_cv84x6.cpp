@@ -15,6 +15,7 @@
 #include "cv84x6/ggml_backend.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/gguf.hpp"
+#include "cv84x6/jit_audio_encdec.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_moe.hpp"
@@ -601,6 +602,7 @@ struct PendingLogitsEntry {
     uint32_t n_outputs = 1;
     uint32_t hidden_size = 0;
     uint32_t vocab_size = 0;
+    uint32_t vocab_stride = 0; // 0 => contiguous (= vocab_size); > vocab_size => strided padded rows in logits_ion
     uint64_t norm_ion_off = 0;
     uint64_t structural_hash = 0;
     // DeferredHead weight bindings (all reside in wbuf0)
@@ -2327,6 +2329,7 @@ struct CachedHeadPlan {
     uint32_t M = 1;
     uint32_t hidden_size = 0;
     uint32_t vocab_size = 0;
+    uint32_t vocab_stride = 0; // 0 => contiguous (= vocab_size); > vocab_size => strided padded rows in logits_ion
     uint64_t weight_hash = 0;
 };
 
@@ -2581,6 +2584,7 @@ struct Cv84x6BackendContext {
     static constexpr size_t kMaxVisionAuxPlans = 32;
     std::unordered_map<uint64_t, CachedVisionAuxPlan> vision_aux_plans;
     std::deque<uint64_t> vision_aux_lru;
+    std::shared_ptr<void> whisper_state_owner;
 #endif
 
     // Reusable host scratch buffers (zero per-token heap churn!)
@@ -2873,6 +2877,9 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
             for (size_t i = 0; i < ne; ++i) out[i] = read_elem_as_f32(ptr, t->type, i);
             return out;
         }
+        if (t->type == GGML_TYPE_Q5_0) {
+            return dequantize_q5_0_to_f32(ptr, ne);
+        }
         GgmlType gt{};
         if (map_ggml_quant_type(t->type, gt)) {
             return dequantize_raw_to_f32(ptr, ne, gt);
@@ -2881,14 +2888,17 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
     }
 
     GgmlType gt{};
-    if (map_ggml_quant_type(t->type, gt) && t->nb[0] == ggml_type_size(t->type)) {
+    if ((t->type == GGML_TYPE_Q5_0 || map_ggml_quant_type(t->type, gt)) &&
+        t->nb[0] == ggml_type_size(t->type)) {
         const size_t row_ne = static_cast<size_t>(t->ne[0]);
         size_t out_off = 0;
         for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
             for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {
                 for (int64_t i1 = 0; i1 < t->ne[1]; ++i1) {
                     const uint8_t* rp = ptr + i3 * t->nb[3] + i2 * t->nb[2] + i1 * t->nb[1];
-                    auto dq = dequantize_raw_to_f32(rp, row_ne, gt);
+                    auto dq = (t->type == GGML_TYPE_Q5_0)
+                                  ? dequantize_q5_0_to_f32(rp, row_ne)
+                                  : dequantize_raw_to_f32(rp, row_ne, gt);
                     std::memcpy(out.data() + out_off, dq.data(), row_ne * sizeof(float));
                     out_off += row_ne;
                 }
@@ -3470,30 +3480,50 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_SOFT_MAX: {
             auto x = fetch_tensor_as_f32_flat(node->src[0]);
             std::vector<float> mask;
-            if (node->src[1]) mask = fetch_tensor_as_f32_flat(node->src[1]);
+            const ggml_tensor* m_t = node->src[1];
+            if (m_t) mask = fetch_tensor_as_f32_flat(m_t);
             float scale = op_param_f32(node, 0);
             if (scale == 0.0f) scale = 1.0f;
-            const size_t cols = static_cast<size_t>(node->ne[0]);
-            const size_t rows = (cols > 0) ? (x.size() / cols) : 0;
+            const size_t ne0 = static_cast<size_t>(node->ne[0]);
+            const size_t ne1 = static_cast<size_t>(node->ne[1]);
+            const size_t ne2 = static_cast<size_t>(node->ne[2]);
+            const size_t ne3 = static_cast<size_t>(node->ne[3]);
+            const size_t m_ne0 = m_t ? static_cast<size_t>(m_t->ne[0]) : 1u;
+            const size_t m_ne1 = m_t ? static_cast<size_t>(m_t->ne[1]) : 1u;
+            const size_t m_ne2 = m_t ? static_cast<size_t>(m_t->ne[2]) : 1u;
+            const size_t m_ne3 = m_t ? static_cast<size_t>(m_t->ne[3]) : 1u;
             std::vector<float> out(x.size(), 0.0f);
-            for (size_t r = 0; r < rows; ++r) {
-                const float* xr = x.data() + r * cols;
-                float* yr = out.data() + r * cols;
-                float max_v = -std::numeric_limits<float>::infinity();
-                for (size_t c = 0; c < cols; ++c) {
-                    float v = xr[c] * scale + (!mask.empty() ? mask[(r * cols + c) % mask.size()] : 0.0f);
-                    yr[c] = v;
-                    if (v > max_v) max_v = v;
-                }
-                double sum = 0.0;
-                for (size_t c = 0; c < cols; ++c) {
-                    float e = std::isfinite(yr[c]) ? std::exp(yr[c] - max_v) : 0.0f;
-                    yr[c] = e;
-                    sum += e;
-                }
-                if (sum > 0.0) {
-                    float inv = static_cast<float>(1.0 / sum);
-                    for (size_t c = 0; c < cols; ++c) yr[c] *= inv;
+            for (size_t i3 = 0; i3 < ne3; ++i3) {
+                const size_t m3 = i3 % m_ne3;
+                for (size_t i2 = 0; i2 < ne2; ++i2) {
+                    const size_t m2 = i2 % m_ne2;
+                    for (size_t i1 = 0; i1 < ne1; ++i1) {
+                        const size_t r = (i3 * ne2 + i2) * ne1 + i1;
+                        const float* xr = x.data() + r * ne0;
+                        float* yr = out.data() + r * ne0;
+                        const float* mr = nullptr;
+                        if (!mask.empty()) {
+                            const size_t m1 = i1 % m_ne1;
+                            const size_t mr_idx = (m3 * m_ne2 + m2) * m_ne1 + m1;
+                            mr = mask.data() + mr_idx * m_ne0;
+                        }
+                        float max_v = -std::numeric_limits<float>::infinity();
+                        for (size_t c = 0; c < ne0; ++c) {
+                            float v = xr[c] * scale + (mr ? mr[c % m_ne0] : 0.0f);
+                            yr[c] = v;
+                            if (v > max_v) max_v = v;
+                        }
+                        double sum = 0.0;
+                        for (size_t c = 0; c < ne0; ++c) {
+                            float e = std::isfinite(yr[c]) ? std::exp(yr[c] - max_v) : 0.0f;
+                            yr[c] = e;
+                            sum += e;
+                        }
+                        if (sum > 0.0) {
+                            float inv = static_cast<float>(1.0 / sum);
+                            for (size_t c = 0; c < ne0; ++c) yr[c] *= inv;
+                        }
+                    }
                 }
             }
             store_f32_to_tensor(node, out);
@@ -4708,17 +4738,43 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
         const uint16_t* mapped_logits = ctx.opt_mmap_ion
                                             ? static_cast<const uint16_t*>(ctx.logits_ion.map())
                                             : nullptr;
+        const size_t row_stride = (entry.vocab_stride > entry.vocab_size) ? entry.vocab_stride : entry.vocab_size;
         if ((offset % 4u) == 0 && (size % 4u) == 0) {
             const size_t elem_off = offset / 4u;
             const size_t elem_cnt = size / 4u;
-            if (mapped_logits) {
-                ctx.logits_ion.invalidate(elem_off * sizeof(uint16_t), elem_cnt * sizeof(uint16_t));
-                bf16_to_f32_vec(mapped_logits + elem_off, static_cast<float*>(dst), elem_cnt);
+            if (row_stride == entry.vocab_size) {
+                if (mapped_logits) {
+                    ctx.logits_ion.invalidate(elem_off * sizeof(uint16_t), elem_cnt * sizeof(uint16_t));
+                    bf16_to_f32_vec(mapped_logits + elem_off, static_cast<float*>(dst), elem_cnt);
+                } else {
+                    ctx.host_bf16_out.resize(elem_cnt);
+                    ctx.logits_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t),
+                                            elem_off * sizeof(uint16_t));
+                    bf16_to_f32_vec(ctx.host_bf16_out.data(), static_cast<float*>(dst), elem_cnt);
+                }
             } else {
-                ctx.host_bf16_out.resize(elem_cnt);
-                ctx.logits_ion.download(ctx.host_bf16_out.data(), elem_cnt * sizeof(uint16_t),
-                                        elem_off * sizeof(uint16_t));
-                bf16_to_f32_vec(ctx.host_bf16_out.data(), static_cast<float*>(dst), elem_cnt);
+                // Strided padded rows (e.g. non-multiple-of-16 vocab padded for 4-core NPU LM head)
+                size_t cur_e = elem_off;
+                size_t rem = elem_cnt;
+                float* out_f = static_cast<float*>(dst);
+                while (rem > 0) {
+                    const size_t r = cur_e / entry.vocab_size;
+                    const size_t c = cur_e % entry.vocab_size;
+                    const size_t chunk = std::min(rem, static_cast<size_t>(entry.vocab_size) - c);
+                    const size_t bf_idx = r * row_stride + c;
+                    if (mapped_logits) {
+                        ctx.logits_ion.invalidate(bf_idx * sizeof(uint16_t), chunk * sizeof(uint16_t));
+                        bf16_to_f32_vec(mapped_logits + bf_idx, out_f, chunk);
+                    } else {
+                        ctx.host_bf16_out.resize(chunk);
+                        ctx.logits_ion.download(ctx.host_bf16_out.data(), chunk * sizeof(uint16_t),
+                                                bf_idx * sizeof(uint16_t));
+                        bf16_to_f32_vec(ctx.host_bf16_out.data(), out_f, chunk);
+                    }
+                    cur_e += chunk;
+                    out_f += chunk;
+                    rem -= chunk;
+                }
             }
             if (ctx.profile) {
                 ctx.prof.dec_get_us += us_since(tp0);
@@ -4727,13 +4783,29 @@ bool try_materialize_pending_logits(Cv84x6BufferContext* bctx, uint64_t base_off
             return true;
         }
         ctx.host_f32_out.resize(total_elems);
-        if (mapped_logits) {
-            ctx.logits_ion.invalidate(0, total_elems * sizeof(uint16_t));
-            bf16_to_f32_vec(mapped_logits, ctx.host_f32_out.data(), total_elems);
+        if (row_stride == entry.vocab_size) {
+            if (mapped_logits) {
+                ctx.logits_ion.invalidate(0, total_elems * sizeof(uint16_t));
+                bf16_to_f32_vec(mapped_logits, ctx.host_f32_out.data(), total_elems);
+            } else {
+                ctx.host_bf16_out.resize(total_elems);
+                ctx.logits_ion.download(ctx.host_bf16_out.data(), total_elems * sizeof(uint16_t), 0);
+                bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), total_elems);
+            }
         } else {
-            ctx.host_bf16_out.resize(total_elems);
-            ctx.logits_ion.download(ctx.host_bf16_out.data(), total_elems * sizeof(uint16_t), 0);
-            bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), total_elems);
+            for (size_t r = 0; r < entry.n_outputs; ++r) {
+                const size_t bf_idx = r * row_stride;
+                float* out_f = ctx.host_f32_out.data() + r * entry.vocab_size;
+                if (mapped_logits) {
+                    ctx.logits_ion.invalidate(bf_idx * sizeof(uint16_t), entry.vocab_size * sizeof(uint16_t));
+                    bf16_to_f32_vec(mapped_logits + bf_idx, out_f, entry.vocab_size);
+                } else {
+                    ctx.host_bf16_out.resize(entry.vocab_size);
+                    ctx.logits_ion.download(ctx.host_bf16_out.data(), entry.vocab_size * sizeof(uint16_t),
+                                            bf_idx * sizeof(uint16_t));
+                    bf16_to_f32_vec(ctx.host_bf16_out.data(), out_f, entry.vocab_size);
+                }
+            }
         }
         std::memcpy(dst, reinterpret_cast<const uint8_t*>(ctx.host_f32_out.data()) + offset, size);
         if (ctx.profile) {
@@ -9932,6 +10004,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 
 #include "ggml_backend_qwen4_exec.inl"
 #include "ggml_backend_multidomain_exec.inl"
+#include "ggml_backend_whisper_exec.inl"
 
 enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                            const MatchedLlmGraph& g) {
@@ -14437,6 +14510,41 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(*ctx, cgraph, n_nodes);
     const CachedCgraphLlmEntry* cached = mcached ? nullptr : lookup_cgraph_llm_cache(*ctx, cgraph, n_nodes);
 
+    // 0a. Fast-reject Enc-Dec Decoder / Cross-KV / 1D Conv Stem before heavy O(N^2) Vision segment scans.
+    // All three topologies are structurally disjoint from LLM, MTP, and 2D ViT graphs, and reject non-matches in <1 us.
+    if (!mcached && !cached) {
+        MatchedEncDecDecoderGraph dec;
+        if (match_encdec_decoder_graph(cgraph, dec)) {
+            try {
+                auto st = execute_matched_encdec_decoder(*ctx, dec);
+                if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[cv84x6-ggml] fused enc-dec decoder error: %s\n", e.what());
+                return GGML_STATUS_FAILED;
+            }
+        }
+        MatchedCrossKvGraph cross;
+        if (match_cross_kv_graph(cgraph, cross)) {
+            try {
+                auto st = execute_matched_cross_kv(*ctx, cross);
+                if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[cv84x6-ggml] fused cross-kv error: %s\n", e.what());
+                return GGML_STATUS_FAILED;
+            }
+        }
+        MatchedConv1dStemGraph conv;
+        if (match_conv1d_stem_graph(cgraph, conv)) {
+            try {
+                auto st = execute_matched_conv1d_stem(*ctx, conv);
+                if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[cv84x6-ggml] fused conv1d stem error: %s\n", e.what());
+                return GGML_STATUS_FAILED;
+            }
+        }
+    }
+
     // 0. Try Pure-DAG MTP (LLM_GRAPH_TYPE_DECODER_MTP) Single-Launch 4-Core Super-Fusion FIRST!
     {
         if (!mcached && !cached) {
@@ -14696,6 +14804,20 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
             return GGML_STATUS_SUCCESS;
         }
     }
+
+    // 2c. Try generic Bidirectional Audio Transformer Encoder (checked after ViT / Vision segments)
+    {
+        MatchedAudioEncoderGraph enc;
+        if (match_audio_encoder_graph(cgraph, enc)) {
+            try {
+                auto st = execute_matched_audio_encoder(*ctx, enc);
+                if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[cv84x6-ggml] fused audio encoder error: %s\n", e.what());
+                return GGML_STATUS_FAILED;
+            }
+        }
+    }
 #else
     // Host mock mode: still exercise the MTP, LLM & ViT pattern matchers & O(1) cgraph cache in unit tests!
     bool host_matched = false;
@@ -14731,6 +14853,18 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                             if (plan_vision_graph_segments(cgraph, v_segs)) {
                                 ctx->stats.vit_fused_calls += static_cast<uint64_t>(v_segs.size());
                                 host_matched = true;
+                            } else {
+                                MatchedConv1dStemGraph conv;
+                                MatchedAudioEncoderGraph enc;
+                                MatchedCrossKvGraph cross;
+                                MatchedEncDecDecoderGraph dec;
+                                if (match_conv1d_stem_graph(cgraph, conv) ||
+                                    match_audio_encoder_graph(cgraph, enc) ||
+                                    match_cross_kv_graph(cgraph, cross) ||
+                                    match_encdec_decoder_graph(cgraph, dec)) {
+                                    ctx->stats.llm_fused_calls++;
+                                    host_matched = true;
+                                }
                             }
                         }
                     }
@@ -15003,9 +15137,10 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
 
         case GGML_OP_SOFT_MAX:
-            // Unmasked softmax only (no mask, no sinks, no ALiBi): covers MoE router & backend sampling
+            // Unmasked softmax (MoE router & sampling) or F32-masked softmax (non-FA encoder-decoder)
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
-                   op->src[1] == nullptr && op->src[2] == nullptr &&
+                   (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32) &&
+                   op->src[2] == nullptr &&
                    op_param_f32(op, 1) == 0.0f;
 
         case GGML_OP_ARGSORT:
@@ -15020,6 +15155,15 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_MUL_MAT: {
             if (!op->src[0] || !op->src[1]) return false;
             if (op->src[2] != nullptr || op->src[3] != nullptr) return false; // No ext scales
+            // Accept ggml_conv_1d / ggml_conv_2d's mul_mat(reshape(IM2COL), reshape(conv_w))
+            if ((op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                (op->src[0]->op == GGML_OP_IM2COL ||
+                 (op->src[0]->op == GGML_OP_RESHAPE && op->src[0]->src[0] &&
+                  op->src[0]->src[0]->op == GGML_OP_IM2COL)) &&
+                (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32 ||
+                 op->src[1]->type == GGML_TYPE_BF16)) {
+                return true;
+            }
             if (op->src[1]->type != GGML_TYPE_F32) return false;
             if (op->src[0]->type == GGML_TYPE_BF16) {
                 const auto* w = op->src[0];
@@ -15036,15 +15180,16 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 op->src[0]->ne[0] <= 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[3] == 1) {
                 return true; // Tiny F16 depthwise conv1d kernels (e.g. PLE conv1d [K, 1, hc_dim])
             }
-            // Accept ggml_conv_2d's mul_mat(reshape(IM2COL), patch_w) for fused ViT patch embedding!
-            if ((op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
-                (op->src[0]->op == GGML_OP_IM2COL ||
-                 (op->src[0]->op == GGML_OP_RESHAPE && op->src[0]->src[0] &&
-                  op->src[0]->src[0]->op == GGML_OP_IM2COL))) {
-                return true;
-            }
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE) {
-                return (op->src[0]->ne[0] % 16) == 0 && (op->src[0]->ne[1] % 16) == 0;
+                const bool aligned_nd = (op->src[0]->ne[0] % 16) == 0 && (op->src[0]->ne[1] % 16) == 0;
+                const bool unaligned_2d = (op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
+                                           (op->src[0]->ne[0] % 16) == 0 && op->src[0]->ne[1] > 0);
+                return aligned_nd || unaligned_2d;
+            }
+            if (op->src[0]->type == GGML_TYPE_Q5_0 && op->src[0]->op == GGML_OP_NONE &&
+                op->src[0]->view_src == nullptr && ggml_is_contiguous(op->src[0]) &&
+                op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1) {
+                return (op->src[0]->ne[0] % 32) == 0 && op->src[0]->ne[1] > 0;
             }
             return op->src[0]->view_src == nullptr && ggml_is_contiguous(op->src[0]) &&
                    is_repackable_weight(op->src[0]) && op->src[0]->ne[2] == 1;
@@ -15127,7 +15272,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             // Support direct-to-BF16 fused token_embd / per_layer_token_embd lookup on host tables!
             GgmlType gt{};
             return op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
-                   op->src[0]->type == GGML_TYPE_IQ4_NL ||
+                   op->src[0]->type == GGML_TYPE_Q5_0 || op->src[0]->type == GGML_TYPE_IQ4_NL ||
                    map_ggml_quant_type(op->src[0]->type, gt);
         }
 
