@@ -1,28 +1,276 @@
 #include "fallback_ops.hpp"
+#include "fallback_view.hpp"
 #include "capabilities.hpp"
 #include "common.hpp"
+#include "bf16_neon.hpp"
 #include "tensor.hpp"
 #include "buffer.hpp"
+#include "workers.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <cmath>
 #include <limits>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace cv84x6::backend {
 
 namespace {
 
-// Resolve a logical flat index independently for both layouts. A repeat
-// wraps each coordinate of the output, while a copy may change the shape.
-size_t element_offset(const ggml_tensor* t, const ggml_tensor* shape, size_t index) {
-    size_t off = t->view_offs;
-    for (int d = 0; d < GGML_MAX_DIMS; ++d) {
-        off += (index % shape->ne[d] % t->ne[d]) * t->nb[d];
-        index /= shape->ne[d];
+inline bool convert_scalar_elem(const uint8_t* in, ggml_type src_type,
+                                uint8_t* out, ggml_type dst_type, size_t width) {
+    if (src_type == dst_type) {
+        std::memcpy(out, in, width);
+        return true;
     }
-    return off;
+    if (src_type == GGML_TYPE_I32) {
+        int32_t x;
+        std::memcpy(&x, in, sizeof(x));
+        if (dst_type == GGML_TYPE_I64) {
+            const int64_t y = x;
+            std::memcpy(out, &y, sizeof(y));
+        } else {
+            write_elem_from_f32(out, dst_type, 0, static_cast<float>(x));
+        }
+        return true;
+    }
+    if (dst_type == GGML_TYPE_I32) {
+        int64_t x;
+        if (src_type == GGML_TYPE_I64) {
+            std::memcpy(&x, in, sizeof(x));
+        } else {
+            const float v = read_elem_as_f32(in, src_type, 0);
+            if (!std::isfinite(v) || v < -0x1p31f || v >= 0x1p31f) return false;
+            x = static_cast<int64_t>(v);
+        }
+        if (x < INT32_MIN || x > INT32_MAX) return false;
+        const int32_t y = static_cast<int32_t>(x);
+        std::memcpy(out, &y, sizeof(y));
+        return true;
+    }
+    write_elem_from_f32(out, dst_type, 0, read_elem_as_f32(in, src_type, 0));
+    return true;
+}
+
+inline void convert_f32_to_f16_contig(const float* src, uint16_t* dst, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n; i += 8u) {
+        float16x4_t h0 = vcvt_f16_f32(vld1q_f32(src + i));
+        float16x4_t h1 = vcvt_f16_f32(vld1q_f32(src + i + 4u));
+        vst1q_u16(dst + i, vreinterpretq_u16_f16(vcombine_f16(h0, h1)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        float16x4_t h0 = vcvt_f16_f32(vld1q_f32(src + i));
+        vst1_u16(dst + i, vreinterpret_u16_f16(h0));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = f32_to_f16(src[i]);
+}
+
+inline void convert_f16_to_f32_contig(const uint16_t* src, float* dst, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n; i += 8u) {
+        float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(vget_low_f16(h)));
+        vst1q_f32(dst + i + 4u, vcvt_f32_f16(vget_high_f16(h)));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        float16x4_t h = vreinterpret_f16_u16(vld1_u16(src + i));
+        vst1q_f32(dst + i, vcvt_f32_f16(h));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = f16_to_f32(src[i]);
+}
+
+inline void convert_f32_to_bf16_contig(const float* src, uint16_t* dst, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n; i += 8u) {
+        uint16x4_t b0 = detail::round_bf16(vld1q_f32(src + i));
+        uint16x4_t b1 = detail::round_bf16(vld1q_f32(src + i + 4u));
+        vst1q_u16(dst + i, vcombine_u16(b0, b1));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        vst1_u16(dst + i, detail::round_bf16(vld1q_f32(src + i)));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = f32_to_bf16(src[i]);
+}
+
+inline void convert_bf16_to_f32_contig(const uint16_t* src, float* dst, size_t n) {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n; i += 8u) {
+        uint16x8_t v = vld1q_u16(src + i);
+        uint32x4_t lo = vshlq_n_u32(vmovl_u16(vget_low_u16(v)), 16);
+        uint32x4_t hi = vshlq_n_u32(vmovl_u16(vget_high_u16(v)), 16);
+        vst1q_f32(dst + i, vreinterpretq_f32_u32(lo));
+        vst1q_f32(dst + i + 4u, vreinterpretq_f32_u32(hi));
+    }
+    for (; i + 4u <= n; i += 4u) {
+        uint32x4_t lo = vshlq_n_u32(vmovl_u16(vld1_u16(src + i)), 16);
+        vst1q_f32(dst + i, vreinterpretq_f32_u32(lo));
+    }
+#endif
+    for (; i < n; ++i) dst[i] = bf16_to_f32(src[i]);
+}
+
+inline bool copy_row_same_shape(const uint8_t* s_row, size_t s_nb0, ggml_type src_type,
+                                uint8_t* d_row, size_t d_nb0, ggml_type dst_type,
+                                size_t d0, size_t src_w, size_t dst_w) {
+    const bool s_contig = (s_nb0 == src_w);
+    const bool d_contig = (d_nb0 == dst_w);
+    if (src_type == dst_type) {
+        if (s_contig && d_contig) {
+            std::memcpy(d_row, s_row, d0 * src_w);
+            return true;
+        }
+        if (src_w == 4u) {
+            if (d_contig) {
+                uint32_t* dp = reinterpret_cast<uint32_t*>(d_row);
+                for (size_t i = 0; i < d0; ++i) {
+                    uint32_t v;
+                    std::memcpy(&v, s_row + i * s_nb0, 4u);
+                    dp[i] = v;
+                }
+            } else if (s_contig) {
+                const uint32_t* sp = reinterpret_cast<const uint32_t*>(s_row);
+                for (size_t i = 0; i < d0; ++i) {
+                    std::memcpy(d_row + i * d_nb0, &sp[i], 4u);
+                }
+            } else {
+                const uint8_t* sp = s_row;
+                uint8_t* dp = d_row;
+                for (size_t i = 0; i < d0; ++i, sp += s_nb0, dp += d_nb0) {
+                    std::memcpy(dp, sp, 4u);
+                }
+            }
+            return true;
+        }
+        if (src_w == 2u) {
+            if (d_contig) {
+                uint16_t* dp = reinterpret_cast<uint16_t*>(d_row);
+                for (size_t i = 0; i < d0; ++i) {
+                    uint16_t v;
+                    std::memcpy(&v, s_row + i * s_nb0, 2u);
+                    dp[i] = v;
+                }
+            } else {
+                const uint8_t* sp = s_row;
+                uint8_t* dp = d_row;
+                for (size_t i = 0; i < d0; ++i, sp += s_nb0, dp += d_nb0) {
+                    std::memcpy(dp, sp, 2u);
+                }
+            }
+            return true;
+        }
+        const uint8_t* sp = s_row;
+        uint8_t* dp = d_row;
+        for (size_t i = 0; i < d0; ++i, sp += s_nb0, dp += d_nb0) {
+            std::memcpy(dp, sp, src_w);
+        }
+        return true;
+    }
+
+    if (src_type == GGML_TYPE_F32 && dst_type == GGML_TYPE_F16) {
+        if (s_contig && d_contig) {
+            convert_f32_to_f16_contig(reinterpret_cast<const float*>(s_row),
+                                      reinterpret_cast<uint16_t*>(d_row), d0);
+            return true;
+        }
+        if (d_contig) {
+            uint16_t* dp = reinterpret_cast<uint16_t*>(d_row);
+            size_t i = 0;
+#if defined(__aarch64__)
+            for (; i + 4u <= d0; i += 4u) {
+                float tmp[4];
+                std::memcpy(&tmp[0], s_row + (i + 0u) * s_nb0, 4u);
+                std::memcpy(&tmp[1], s_row + (i + 1u) * s_nb0, 4u);
+                std::memcpy(&tmp[2], s_row + (i + 2u) * s_nb0, 4u);
+                std::memcpy(&tmp[3], s_row + (i + 3u) * s_nb0, 4u);
+                vst1_u16(dp + i, vreinterpret_u16_f16(vcvt_f16_f32(vld1q_f32(tmp))));
+            }
+#endif
+            for (; i < d0; ++i) {
+                float v;
+                std::memcpy(&v, s_row + i * s_nb0, 4u);
+                dp[i] = f32_to_f16(v);
+            }
+            return true;
+        }
+    } else if (src_type == GGML_TYPE_F16 && dst_type == GGML_TYPE_F32 && s_contig && d_contig) {
+        convert_f16_to_f32_contig(reinterpret_cast<const uint16_t*>(s_row),
+                                  reinterpret_cast<float*>(d_row), d0);
+        return true;
+    } else if (src_type == GGML_TYPE_F32 && dst_type == GGML_TYPE_BF16 && s_contig && d_contig) {
+        convert_f32_to_bf16_contig(reinterpret_cast<const float*>(s_row),
+                                   reinterpret_cast<uint16_t*>(d_row), d0);
+        return true;
+    } else if (src_type == GGML_TYPE_BF16 && dst_type == GGML_TYPE_F32 && s_contig && d_contig) {
+        convert_bf16_to_f32_contig(reinterpret_cast<const uint16_t*>(s_row),
+                                   reinterpret_cast<float*>(d_row), d0);
+        return true;
+    }
+
+    const uint8_t* sp = s_row;
+    uint8_t* dp = d_row;
+    for (size_t i = 0; i < d0; ++i, sp += s_nb0, dp += d_nb0) {
+        if (!convert_scalar_elem(sp, src_type, dp, dst_type, src_w)) return false;
+    }
+    return true;
+}
+
+inline void repeat_row(const uint8_t* s_row, size_t s0, size_t s_nb0,
+                       uint8_t* d_row, size_t d0, size_t d_nb0, size_t width) {
+    const bool s_contig = (s_nb0 == width);
+    const bool d_contig = (d_nb0 == width);
+    if (s0 == 1u && d_contig) {
+        if (width == 4u) {
+            uint32_t v;
+            std::memcpy(&v, s_row, 4u);
+            uint32_t* dp = reinterpret_cast<uint32_t*>(d_row);
+            size_t i = 0;
+#if defined(__aarch64__)
+            uint32x4_t vv = vdupq_n_u32(v);
+            for (; i + 4u <= d0; i += 4u) vst1q_u32(dp + i, vv);
+#endif
+            for (; i < d0; ++i) dp[i] = v;
+            return;
+        }
+        if (width == 2u) {
+            uint16_t v;
+            std::memcpy(&v, s_row, 2u);
+            uint16_t* dp = reinterpret_cast<uint16_t*>(d_row);
+            size_t i = 0;
+#if defined(__aarch64__)
+            uint16x8_t vv = vdupq_n_u16(v);
+            for (; i + 8u <= d0; i += 8u) vst1q_u16(dp + i, vv);
+#endif
+            for (; i < d0; ++i) dp[i] = v;
+            return;
+        }
+    }
+    if (s_contig && d_contig) {
+        const size_t chunk = s0 * width;
+        for (size_t off = 0; off < d0; off += s0) {
+            std::memcpy(d_row + off * width, s_row, chunk);
+        }
+        return;
+    }
+    uint8_t* dp = d_row;
+    for (size_t off = 0; off < d0; off += s0) {
+        const uint8_t* sp = s_row;
+        for (size_t i = 0; i < s0; ++i, sp += s_nb0, dp += d_nb0) {
+            std::memcpy(dp, sp, width);
+        }
+    }
 }
 
 } // namespace
@@ -32,53 +280,204 @@ ggml_status copy_or_repeat(const ggml_tensor* dst) {
     if (!(repeat ? supports_repeat(dst) : supports_copy(dst))) return unsupported_fallback(dst);
     const auto* src = dst->src[0];
     if (ggml_is_empty(dst)) return GGML_STATUS_SUCCESS;
+
+    const size_t src_w = ggml_type_size(src->type);
+    const size_t dst_w = ggml_type_size(dst->type);
+    const size_t count = static_cast<size_t>(ggml_nelements(dst));
+
+    DirectTensorView src_view, dst_view;
+    const bool direct_src = DirectTensorView::try_bind(src, /*for_write=*/false, src_view);
+    const bool direct_dst = DirectTensorView::try_bind(dst, /*for_write=*/true, dst_view);
+    const bool overlap = direct_src && direct_dst && DirectTensorView::overlaps(src_view, dst_view);
+
+    // Fast path: identical contiguous byte copy (zero heap allocation when non-overlapping).
     if (src->type == dst->type && ggml_is_contiguous(src) && ggml_is_contiguous(dst) &&
         ggml_nbytes(src) == ggml_nbytes(dst)) {
-        std::vector<uint8_t> buf(ggml_nbytes(src));
+        const size_t nbytes = ggml_nbytes(src);
+        if (direct_src && direct_dst) {
+            src_view.prepare_read();
+            if (!overlap) dst_view.prepare_write();
+            if (overlap) {
+                std::memmove(dst_view.ptr, src_view.ptr, nbytes);
+            } else if (nbytes >= 262144u) {
+                g_thread_pool().parallel_for(
+                    nbytes, 65536u,
+                    [&](size_t b, size_t e) { std::memcpy(dst_view.ptr + b, src_view.ptr + b, e - b); },
+                    detail::WorkerPool::host_workers());
+            } else {
+                std::memcpy(dst_view.ptr, src_view.ptr, nbytes);
+            }
+            dst_view.commit_write();
+            return GGML_STATUS_SUCCESS;
+        }
+        std::vector<uint8_t> buf(nbytes);
         if (!read_tensor_to_host(src, buf.data(), buf.size())) return GGML_STATUS_FAILED;
         write_tensor_from_host(dst, buf.data(), buf.size());
         return GGML_STATUS_SUCCESS;
     }
 
-    // Snapshot first so overlapping aliases cannot clobber the remaining
-    // input or the holes in a strided destination.
-    const auto input = fetch_tensor_bytes(src);
+    // Acquire input/output byte pointers. Snapshot src when aliased with dst or
+    // when direct mapped access is unavailable.
+    std::vector<uint8_t> snap_in;
+    const uint8_t* in_ptr = nullptr;
+    if (direct_src && !overlap) {
+        src_view.prepare_read();
+        in_ptr = src_view.ptr;
+    } else if (direct_src && overlap) {
+        src_view.prepare_read();
+        const size_t span = static_cast<size_t>(src_view.span_hi - src_view.span_lo);
+        snap_in.resize(span);
+        std::memcpy(snap_in.data(), src_view.ptr, span);
+        in_ptr = snap_in.data();
+    } else {
+        snap_in = fetch_tensor_bytes(src);
+        in_ptr = snap_in.data() + (src->view_src ? src->view_offs : 0u);
+    }
+
     const auto* base = dst->view_src ? dst->view_src : dst;
-    auto output = dst->view_src || !ggml_is_contiguous(dst) ? fetch_tensor_bytes(base)
-                                                            : std::vector<uint8_t>(ggml_nbytes(dst));
-    const auto count = static_cast<size_t>(ggml_nelements(dst));
-    const auto width = ggml_type_size(src->type);
-    for (size_t i = 0; i < count; ++i) {
-        const auto* in = input.data() + element_offset(src, repeat ? dst : src, i);
-        auto* out = output.data() + element_offset(dst, dst, i);
-        if (src->type == dst->type) {
-            std::memcpy(out, in, width);
-        } else if (src->type == GGML_TYPE_I32) {
-            int32_t x;
-            std::memcpy(&x, in, sizeof(x));
-            if (dst->type == GGML_TYPE_I64) {
-                const int64_t y = x;
-                std::memcpy(out, &y, sizeof(y));
-            } else {
-                write_elem_from_f32(out, dst->type, 0, static_cast<float>(x));
+    std::vector<uint8_t> tmp_out;
+    uint8_t* out_ptr = nullptr;
+    if (direct_dst) {
+        dst_view.prepare_write();
+        out_ptr = dst_view.ptr;
+    } else {
+        tmp_out = dst->view_src || !ggml_is_contiguous(dst)
+                      ? fetch_tensor_bytes(base)
+                      : std::vector<uint8_t>(ggml_nbytes(dst));
+        out_ptr = tmp_out.data() + (dst->view_src ? dst->view_offs : 0u);
+    }
+
+    const bool same_shape = (src->ne[0] == dst->ne[0] && src->ne[1] == dst->ne[1] &&
+                             src->ne[2] == dst->ne[2] && src->ne[3] == dst->ne[3]);
+    const size_t d0 = static_cast<size_t>(dst->ne[0]);
+    const size_t d1 = static_cast<size_t>(dst->ne[1]);
+    const size_t d2 = static_cast<size_t>(dst->ne[2]);
+    const size_t d3 = static_cast<size_t>(dst->ne[3]);
+    const size_t total_rows = d3 * d2 * d1;
+    std::atomic<bool> failed{false};
+
+    if (repeat) {
+        const size_t s0 = static_cast<size_t>(src->ne[0]);
+        const size_t s1 = static_cast<size_t>(src->ne[1]);
+        const size_t s2 = static_cast<size_t>(src->ne[2]);
+        const size_t s3 = static_cast<size_t>(src->ne[3]);
+        auto run_rows = [&](size_t r_begin, size_t r_end) {
+            size_t i1 = r_begin % d1;
+            size_t tmp = r_begin / d1;
+            size_t i2 = tmp % d2;
+            size_t i3 = tmp / d2;
+            size_t si1 = i1 % s1, si2 = i2 % s2, si3 = i3 % s3;
+            for (size_t r = r_begin; r < r_end; ++r) {
+                const uint8_t* sr = in_ptr + si3 * src->nb[3] + si2 * src->nb[2] + si1 * src->nb[1];
+                uint8_t* dr = out_ptr + i3 * dst->nb[3] + i2 * dst->nb[2] + i1 * dst->nb[1];
+                repeat_row(sr, s0, src->nb[0], dr, d0, dst->nb[0], src_w);
+                if (++si1 == s1) si1 = 0;
+                if (++i1 == d1) {
+                    i1 = 0;
+                    si1 = 0;
+                    if (++si2 == s2) si2 = 0;
+                    if (++i2 == d2) {
+                        i2 = 0;
+                        si2 = 0;
+                        ++i3;
+                        if (++si3 == s3) si3 = 0;
+                    }
+                }
             }
-        } else if (dst->type == GGML_TYPE_I32) {
-            int64_t x;
-            if (src->type == GGML_TYPE_I64) {
-                std::memcpy(&x, in, sizeof(x));
-            } else {
-                const float v = read_elem_as_f32(in, src->type, 0);
-                if (!std::isfinite(v) || v < -0x1p31f || v >= 0x1p31f) return GGML_STATUS_FAILED;
-                x = static_cast<int64_t>(v);
-            }
-            if (x < INT32_MIN || x > INT32_MAX) return GGML_STATUS_FAILED;
-            const int32_t y = static_cast<int32_t>(x);
-            std::memcpy(out, &y, sizeof(y));
+        };
+        if (count >= 16384u && total_rows > 1u) {
+            const size_t grain = std::max<size_t>(1u, 4096u / std::max<size_t>(1u, d0));
+            g_thread_pool().parallel_for(total_rows, grain, run_rows, detail::WorkerPool::host_workers());
         } else {
-            write_elem_from_f32(out, dst->type, 0, read_elem_as_f32(in, src->type, 0));
+            run_rows(0u, total_rows);
+        }
+    } else if (same_shape) {
+        // Contiguous 1D fast path for pure dtype conversion (e.g. F32 <-> F16 / BF16).
+        if (ggml_is_contiguous(src) && ggml_is_contiguous(dst)) {
+            auto run_chunk = [&](size_t b, size_t e) {
+                if (failed.load(std::memory_order_relaxed)) return;
+                if (!copy_row_same_shape(in_ptr + b * src_w, src_w, src->type,
+                                         out_ptr + b * dst_w, dst_w, dst->type,
+                                         e - b, src_w, dst_w)) {
+                    failed.store(true, std::memory_order_relaxed);
+                }
+            };
+            if (count >= 16384u) {
+                g_thread_pool().parallel_for(count, 4096u, run_chunk, detail::WorkerPool::host_workers());
+            } else {
+                run_chunk(0u, count);
+            }
+        } else {
+            auto run_rows = [&](size_t r_begin, size_t r_end) {
+                size_t i1 = r_begin % d1;
+                size_t tmp = r_begin / d1;
+                size_t i2 = tmp % d2;
+                size_t i3 = tmp / d2;
+                for (size_t r = r_begin; r < r_end; ++r) {
+                    if (failed.load(std::memory_order_relaxed)) return;
+                    const uint8_t* sr = in_ptr + i3 * src->nb[3] + i2 * src->nb[2] + i1 * src->nb[1];
+                    uint8_t* dr = out_ptr + i3 * dst->nb[3] + i2 * dst->nb[2] + i1 * dst->nb[1];
+                    if (!copy_row_same_shape(sr, src->nb[0], src->type,
+                                             dr, dst->nb[0], dst->type,
+                                             d0, src_w, dst_w)) {
+                        failed.store(true, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (++i1 == d1) {
+                        i1 = 0;
+                        if (++i2 == d2) {
+                            i2 = 0;
+                            ++i3;
+                        }
+                    }
+                }
+            };
+            if (count >= 16384u && total_rows > 1u) {
+                const size_t grain = std::max<size_t>(1u, 4096u / std::max<size_t>(1u, d0));
+                g_thread_pool().parallel_for(total_rows, grain, run_rows, detail::WorkerPool::host_workers());
+            } else {
+                run_rows(0u, total_rows);
+            }
+        }
+    } else {
+        // Cross-shape CPY/CONT: two independent 4D odometers (zero div/mod).
+        const size_t s0 = static_cast<size_t>(src->ne[0]);
+        const size_t s1 = static_cast<size_t>(src->ne[1]);
+        const size_t s2 = static_cast<size_t>(src->ne[2]);
+        size_t si0 = 0, si1 = 0, si2 = 0, si3 = 0;
+        size_t di0 = 0, di1 = 0, di2 = 0, di3 = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const uint8_t* sp = in_ptr + si3 * src->nb[3] + si2 * src->nb[2] +
+                                si1 * src->nb[1] + si0 * src->nb[0];
+            uint8_t* dp = out_ptr + di3 * dst->nb[3] + di2 * dst->nb[2] +
+                          di1 * dst->nb[1] + di0 * dst->nb[0];
+            if (!convert_scalar_elem(sp, src->type, dp, dst->type, src_w)) {
+                failed.store(true, std::memory_order_relaxed);
+                break;
+            }
+            if (++si0 == s0) {
+                si0 = 0;
+                if (++si1 == s1) {
+                    si1 = 0;
+                    if (++si2 == s2) { si2 = 0; ++si3; }
+                }
+            }
+            if (++di0 == d0) {
+                di0 = 0;
+                if (++di1 == d1) {
+                    di1 = 0;
+                    if (++di2 == d2) { di2 = 0; ++di3; }
+                }
+            }
         }
     }
-    write_tensor_from_host(base, output.data(), output.size());
+
+    if (failed.load(std::memory_order_relaxed)) return GGML_STATUS_FAILED;
+    if (direct_dst) {
+        dst_view.commit_write();
+    } else {
+        write_tensor_from_host(base, tmp_out.data(), tmp_out.size());
+    }
     return GGML_STATUS_SUCCESS;
 }
 
@@ -148,37 +547,91 @@ ggml_status pad_fallback(const ggml_tensor* node) {
 }
 
 ggml_status concat_fallback(const ggml_tensor* node) {
-    auto a = fetch_tensor_as_f32_flat(node->src[0]);
-    auto b = fetch_tensor_as_f32_flat(node->src[1]);
+    const ggml_tensor* ta = node->src[0];
+    const ggml_tensor* tb = node->src[1];
     const int32_t dim = op_param_i32(node, 0);
-    const int64_t a0 = node->src[0]->ne[0], a1 = node->src[0]->ne[1],
-                  a2 = node->src[0]->ne[2];
-    const int64_t b0 = node->src[1]->ne[0], b1 = node->src[1]->ne[1];
-    const int64_t d0 = node->ne[0], d1 = node->ne[1], d2 = node->ne[2], d3 = node->ne[3];
-    std::vector<float> out(static_cast<size_t>(d0 * d1 * d2 * d3), 0.0f);
-    for (int64_t i3 = 0; i3 < d3; ++i3) {
-        for (int64_t i2 = 0; i2 < d2; ++i2) {
-            for (int64_t i1 = 0; i1 < d1; ++i1) {
-                for (int64_t i0 = 0; i0 < d0; ++i0) {
-                    const size_t oi = static_cast<size_t>(((i3 * d2 + i2) * d1 + i1) * d0 + i0);
-                    if (dim == 0) {
-                        if (i0 < a0) {
-                            out[oi] = a[static_cast<size_t>(((i3 * a2 + i2) * a1 + i1) * a0 + i0)];
-                        } else {
-                            out[oi] = b[static_cast<size_t>(((i3 * a2 + i2) * b1 + i1) * b0 + (i0 - a0))];
-                        }
-                    } else if (dim == 1) {
-                        if (i1 < a1) {
-                            out[oi] = a[static_cast<size_t>(((i3 * a2 + i2) * a1 + i1) * a0 + i0)];
-                        } else {
-                            out[oi] = b[static_cast<size_t>(((i3 * a2 + i2) * b1 + (i1 - a1)) * b0 + i0)];
-                        }
-                    }
+    const size_t a0 = static_cast<size_t>(ta->ne[0]), a1 = static_cast<size_t>(ta->ne[1]),
+                 a2 = static_cast<size_t>(ta->ne[2]);
+    const size_t b0 = static_cast<size_t>(tb->ne[0]), b1 = static_cast<size_t>(tb->ne[1]),
+                 b2 = static_cast<size_t>(tb->ne[2]);
+    const size_t d0 = static_cast<size_t>(node->ne[0]), d1 = static_cast<size_t>(node->ne[1]),
+                 d2 = static_cast<size_t>(node->ne[2]), d3 = static_cast<size_t>(node->ne[3]);
+    const size_t total = d0 * d1 * d2 * d3;
+    if (total == 0u) return GGML_STATUS_SUCCESS;
+
+    DirectTensorView va, vb, vd;
+    const bool direct_a = ta->type == GGML_TYPE_F32 && ggml_is_contiguous(ta) &&
+                          DirectTensorView::try_bind(ta, false, va);
+    const bool direct_b = tb->type == GGML_TYPE_F32 && ggml_is_contiguous(tb) &&
+                          DirectTensorView::try_bind(tb, false, vb);
+    const bool direct_d = node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+                          DirectTensorView::try_bind(node, true, vd) &&
+                          (!direct_a || !DirectTensorView::overlaps(va, vd)) &&
+                          (!direct_b || !DirectTensorView::overlaps(vb, vd));
+
+    std::vector<float> a_buf, b_buf, out_buf;
+    const float* ap = nullptr;
+    const float* bp = nullptr;
+    float* dp = nullptr;
+    if (direct_a) { va.prepare_read(); ap = reinterpret_cast<const float*>(va.ptr); }
+    else { a_buf = fetch_tensor_as_f32_flat(ta); ap = a_buf.data(); }
+    if (direct_b) { vb.prepare_read(); bp = reinterpret_cast<const float*>(vb.ptr); }
+    else { b_buf = fetch_tensor_as_f32_flat(tb); bp = b_buf.data(); }
+    if (direct_d) { vd.prepare_write(); dp = reinterpret_cast<float*>(vd.ptr); }
+    else { out_buf.resize(total, 0.0f); dp = out_buf.data(); }
+
+    const size_t rows = d3 * d2 * d1;
+    auto run_rows = [&](size_t r_begin, size_t r_end) {
+        size_t i1 = r_begin % d1;
+        size_t tmp = r_begin / d1;
+        size_t i2 = tmp % d2;
+        size_t i3 = tmp / d2;
+        for (size_t r = r_begin; r < r_end; ++r) {
+            float* dst_row = dp + r * d0;
+            if (dim == 0) {
+                std::memcpy(dst_row, ap + ((i3 * a2 + i2) * a1 + i1) * a0, a0 * sizeof(float));
+                std::memcpy(dst_row + a0, bp + ((i3 * b2 + i2) * b1 + i1) * b0, b0 * sizeof(float));
+            } else if (dim == 1) {
+                if (i1 < a1) {
+                    std::memcpy(dst_row, ap + ((i3 * a2 + i2) * a1 + i1) * a0, d0 * sizeof(float));
+                } else {
+                    std::memcpy(dst_row, bp + ((i3 * b2 + i2) * b1 + (i1 - a1)) * b0, d0 * sizeof(float));
+                }
+            } else if (dim == 2) {
+                if (i2 < a2) {
+                    std::memcpy(dst_row, ap + ((i3 * a2 + i2) * a1 + i1) * a0, d0 * sizeof(float));
+                } else {
+                    std::memcpy(dst_row, bp + ((i3 * b2 + (i2 - a2)) * b1 + i1) * b0, d0 * sizeof(float));
+                }
+            } else if (dim == 3) {
+                const size_t a3 = static_cast<size_t>(ta->ne[3]);
+                if (i3 < a3) {
+                    std::memcpy(dst_row, ap + ((i3 * a2 + i2) * a1 + i1) * a0, d0 * sizeof(float));
+                } else {
+                    std::memcpy(dst_row, bp + (((i3 - a3) * b2 + i2) * b1 + i1) * b0, d0 * sizeof(float));
+                }
+            }
+            if (++i1 == d1) {
+                i1 = 0;
+                if (++i2 == d2) {
+                    i2 = 0;
+                    ++i3;
                 }
             }
         }
+    };
+    if (total >= 32768u && rows > 1u) {
+        const size_t grain = std::max<size_t>(1u, 8192u / std::max<size_t>(1u, d0));
+        g_thread_pool().parallel_for(rows, grain, run_rows, detail::WorkerPool::host_workers());
+    } else {
+        run_rows(0u, rows);
     }
-    store_f32_to_tensor(node, out);
+
+    if (direct_d) {
+        vd.commit_write();
+    } else {
+        store_f32_to_tensor(node, out_buf);
+    }
     return GGML_STATUS_SUCCESS;
 }
 

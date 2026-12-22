@@ -427,6 +427,10 @@ ggml_status GraphDispatch::run() const {
     // repeated ordinary decode graphs, preserving MTP priority on misses.
     const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(ctx, cgraph, n_nodes);
     const CachedCgraphLlmEntry* cached = mcached ? nullptr : lookup_cgraph_llm_cache(ctx, cgraph, n_nodes);
+    if (!mcached && !cached && lookup_cgraph_sd_cache(ctx, cgraph, n_nodes)) {
+        ggml_status sd_status = GGML_STATUS_SUCCESS;
+        if (sd_exec::try_execute_diffusion_2d_graph(ctx, cgraph, sd_status)) return sd_status;
+    }
     if (!cached) {
         if (!mcached) {
             if (auto status = try_audio_frontend()) return *status;
@@ -439,13 +443,20 @@ ggml_status GraphDispatch::run() const {
     if (auto status = try_vision_segments()) return *status;
     if (auto status = try_audio_encoder()) return *status;
 #else
+    if (lookup_cgraph_sd_cache(ctx, cgraph, n_nodes)) {
+        ggml_status sd_status = GGML_STATUS_SUCCESS;
+        if (sd_exec::try_execute_diffusion_2d_graph(ctx, cgraph, sd_status)) return sd_status;
+    }
     if (match_host_graph()) {
         ++ctx.stats.host_mock_matched;
         return fallback(0, n_nodes);
     }
 #endif
     ggml_status sd_status = GGML_STATUS_SUCCESS;
-    if (sd_exec::try_execute_diffusion_2d_graph(ctx, cgraph, sd_status)) return sd_status;
+    if (sd_exec::try_execute_diffusion_2d_graph(ctx, cgraph, sd_status)) {
+        insert_cgraph_sd_cache(ctx, cgraph, n_nodes);
+        return sd_status;
+    }
 
     ctx.stats.fallback_graph_calls++;
     if (ctx.debug && ctx.stats.fallback_graph_calls <= 5) {

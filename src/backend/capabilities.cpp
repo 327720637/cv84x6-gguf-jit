@@ -320,10 +320,14 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 ((op->src[0]->ne[0] % 16) == 0 || op->src[0]->ne[1] <= 16)) {
                 return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta / tiny classifier heads / SD F32 linear weights
             }
-            // Accept F32 mean-pooling contraction: mul_mat(cont(transpose(embd)), inp_mean)
-            if (op->src[0]->type == GGML_TYPE_F32 &&
-                (op->src[0]->op == GGML_OP_CONT || op->src[0]->op == GGML_OP_TRANSPOSE) &&
-                op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1) {
+            // Accept F32 mean-pooling contraction and batched 3D F32 activation MUL_MAT
+            // (e.g. non-flash attention probe K*Q and V*P) without relaxing leaf weight guards.
+            if (op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                op->src[0]->op != GGML_OP_NONE &&
+                op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1 &&
+                op->src[0]->ne[2] >= 1 && op->src[1]->ne[2] >= op->src[0]->ne[2] &&
+                (op->src[1]->ne[2] % op->src[0]->ne[2]) == 0 &&
+                op->src[0]->ne[0] == op->src[1]->ne[0]) {
                 return true;
             }
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE &&

@@ -3485,17 +3485,15 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
     if (max_node_idx < 0 || max_node_idx >= n_nodes) max_node_idx = n_nodes - 1;
     if (max_node_idx < 8) return false;
 
-    std::unordered_map<const ggml_tensor*, int> node_idx;
-    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
-    for (int i = 0; i < n_nodes; ++i) {
-        node_idx[ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i)] = i;
-    }
-
     const ggml_tensor* cur = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), max_node_idx);
+    if (!cur) return false;
     out.last_node_idx = max_node_idx;
     out.output_tensor = cur;
     // Allow trailing shape-only view/reshape wrapping the ViT output (e.g. build_vit's 3D reshape)
     cur = unwrap_single_view(cur);
+    if (!cur || (cur->op != GGML_OP_ADD && cur->op != GGML_OP_MUL_MAT && cur->op != GGML_OP_MUL)) {
+        return false;
+    }
 
     // 1. Optional 2x2 Spatial Merger at tail: mm1(GELU(mm0(reshape(post_ln(last_layer)))))
     auto is_vit_w_type = [](ggml_type tp) -> bool {
@@ -4159,6 +4157,27 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
     const int n_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
     if (n_nodes < 16) return false;
 
+    auto is_vit_w_type = [](ggml_type tp) -> bool {
+        return tp == GGML_TYPE_BF16 || tp == GGML_TYPE_F16;
+    };
+
+    // O(N) lightweight pre-screen: diffusion/2D topologies (CONV_2D, GROUP_NORM,
+    // TIMESTEP_EMBEDDING) and graphs lacking BF16/F16 linear weights cannot host
+    // a ViT stack or cross-attention resampler.
+    int vit_linear_count = 0;
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+        if (!n) continue;
+        if (n->op == GGML_OP_CONV_2D || n->op == GGML_OP_GROUP_NORM ||
+            n->op == GGML_OP_TIMESTEP_EMBEDDING) {
+            return false;
+        }
+        if (n->op == GGML_OP_MUL_MAT && n->src[0] && is_vit_w_type(n->src[0]->type)) {
+            ++vit_linear_count;
+        }
+    }
+    if (vit_linear_count < 4) return false;
+
     std::unordered_map<const ggml_tensor*, int> node_idx;
     node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
     std::vector<std::vector<int>> consumers(static_cast<size_t>(n_nodes));
@@ -4178,10 +4197,6 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
             if (it != node_idx.end()) consumers[static_cast<size_t>(it->second)].push_back(i);
         }
     }
-
-    auto is_vit_w_type = [](ggml_type tp) -> bool {
-        return tp == GGML_TYPE_BF16 || tp == GGML_TYPE_F16;
-    };
 
     // Helper: collect all cgraph nodes strictly between external_stops and root_idx,
     // and verify DAG isolation (no outside node consumes any owned node other than root_idx)

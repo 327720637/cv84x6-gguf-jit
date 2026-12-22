@@ -237,15 +237,8 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_GLU:
             return glu_fallback(node);
 
-        case GGML_OP_SCALE: {
-            auto x = fetch_tensor_as_f32_flat(node->src[0]);
-            const float s = op_param_f32(node, 0);
-            const float b = op_param_f32(node, 1);
-            std::vector<float> out(x.size());
-            for (size_t i = 0; i < x.size(); ++i) out[i] = x[i] * s + b;
-            store_f32_to_tensor(node, out);
-            return GGML_STATUS_SUCCESS;
-        }
+        case GGML_OP_SCALE:
+            return scale_fallback(node);
 
         case GGML_OP_FILL: {
             const float val = op_param_f32(node, 0);

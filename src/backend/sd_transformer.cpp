@@ -335,12 +335,18 @@ bool SegmentRun::linear() {
             }
         }
 
+        // Relocate weight & scale/zp addresses at runtime via 256B-aligned hardware Tags
+        // so all layers sharing (M, K, N, quant, alignment remainder) share ONE template!
+        const uint64_t w_base = wbuf->base_addr + (rmeta.w_offset & ~255ULL);
+        const uint64_t w_rem = rmeta.w_offset & 255ULL;
+        const uint64_t q_base = wbuf->base_addr + (rmeta.q_offset & ~255ULL);
+        const uint64_t q_rem = rmeta.q_offset & 255ULL;
+
         uint64_t pk = hash_mix(0xD0210008ULL, topo_hash);
         pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
         pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 32) | (rmeta.weight_bits << 16) |
                               (rmeta.group_size << 4) | (fuse_bias_npu ? 1ULL : 0ULL));
-        pk = hash_mix(pk, rmeta.w_offset);
-        pk = hash_mix(pk, rmeta.q_offset ^ (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 40));
+        pk = hash_mix(pk, (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 32) | (w_rem << 16) | q_rem);
 
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             Dq2MatMulConfig mm;
@@ -354,10 +360,10 @@ bool SegmentRun::linear() {
             mm.offset_input = off_in;
             mm.tag_output = kTagSdAct;
             mm.offset_output = off_out;
-            mm.tag_weight = kTagLayerWeights;
-            mm.offset_weight = rmeta.w_offset;
-            mm.tag_scale_zp = kTagLayerWeights;
-            mm.offset_scale_zp = rmeta.q_offset;
+            mm.tag_weight = kTagSdWeight;
+            mm.offset_weight = w_rem;
+            mm.tag_scale_zp = kTagSdScale;
+            mm.offset_scale_zp = q_rem;
             mm.emit_barriers = true;
             emit_dq2_matmul_4core(cmd, mm);
 
@@ -380,7 +386,8 @@ bool SegmentRun::linear() {
         MultiFullnetRequest& req = ctx.launch_req;
         req.reset_keep_capacity();
         req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
-        req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+        req.inputs.push_back({w_base, make_tagged_addr(kTagSdWeight, 0), 0});
+        req.inputs.push_back({q_base, make_tagged_addr(kTagSdScale, 0), 0});
         if (aux_ptr) req.inputs.push_back({aux_ptr->device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
         req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
         prog.fill_request(req);

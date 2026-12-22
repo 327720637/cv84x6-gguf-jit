@@ -636,6 +636,13 @@ void matrices(Suite& s) {
         auto w = ggml_cont(f.ctx, ggml_transpose(f.ctx, f.values(GGML_TYPE_F32, 19, 7)));
         return ggml_mul_mat(f.ctx, w, f.values(GGML_TYPE_F32, 7, 3));
     });
+    s.check("MUL_MAT 3D F32 activation probe", [](Fixture& f) {
+        auto q = ggml_reshape_3d(f.ctx, ggml_cont(f.ctx, ggml_permute(f.ctx, f.values(GGML_TYPE_F32, 16, 4, 12), 0, 2, 1, 3)), 16, 12, 4);
+        auto k = ggml_reshape_3d(f.ctx, ggml_cont(f.ctx, ggml_permute(f.ctx, f.values(GGML_TYPE_F32, 16, 4, 12, 1, 5), 0, 2, 1, 3)), 16, 12, 4);
+        auto kq = ggml_soft_max_inplace(f.ctx, ggml_scale_inplace(f.ctx, ggml_mul_mat(f.ctx, k, q), 0.25f));
+        auto v = ggml_reshape_3d(f.ctx, ggml_cont(f.ctx, ggml_permute(f.ctx, f.values(GGML_TYPE_F32, 16, 4, 12, 1, 9), 1, 2, 0, 3)), 12, 16, 4);
+        return ggml_mul_mat(f.ctx, v, kq);
+    });
     s.check("MUL_MAT im2col", [](Fixture& f) {
         auto w = f.values(GGML_TYPE_F16, 3, 2, 4);
         auto col = ggml_im2col(f.ctx, w, f.values(GGML_TYPE_F32, 8, 2, 1), 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F16);
@@ -736,6 +743,47 @@ void attention(Suite& s) {
     s.reject("GDN replay past capacity", [](Fixture& f) {
         return gdn(f, GGML_TYPE_F32, 1, true, false, 3);
     }, Expect::InvalidInput);
+
+    // P0-2 fast fallback kernels: large multi-threaded / NEON / boundary-dim / in-place parity
+    s.check("SCALE + bias large & inplace", [](Fixture& f) {
+        auto x = f.values(GGML_TYPE_F32, 37, 1024, 1, 1, 3);
+        return ggml_scale_bias(f.ctx, ggml_scale_inplace(f.ctx, x, 0.0625f), -2.5f, 0.375f);
+    });
+    s.check("ADD/MUL broadcast large", [](Fixture& f) {
+        auto a = f.values(GGML_TYPE_F32, 64, 32, 24, 2, 2);
+        auto b_chan = f.values(GGML_TYPE_F32, 1, 1, 24, 1, 5);
+        auto b_row = f.values(GGML_TYPE_F32, 64, 1, 24, 1, 7);
+        return ggml_mul(f.ctx, ggml_add(f.ctx, a, b_chan), b_row);
+    });
+    s.check("REPEAT 4D large & F32->F16 permuted CPY", [](Fixture& f) {
+        auto s0 = f.values(GGML_TYPE_F32, 1, 64, 32, 16, 4);
+        auto r = ggml_repeat(f.ctx, s0, ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 2, 64, 32, 16));
+        auto p = ggml_permute(f.ctx, r, 0, 2, 1, 3);
+        return ggml_cpy(f.ctx, p, ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 2, 32, 64, 16));
+    });
+    s.check("RMS_NORM & NORM non-multiple-of-4 large", [](Fixture& f) {
+        auto x = f.values(GGML_TYPE_F32, 37, 600, 1, 1, 11);
+        return ggml_norm(f.ctx, ggml_rms_norm(f.ctx, x, 1e-6f), 1e-5f);
+    });
+    s.check("GLU SWIGLU & GEGLU extreme bounds", [](Fixture& f) {
+        std::vector<float> vals(64 * 512);
+        for (size_t i = 0; i < vals.size(); ++i) {
+            const int m = static_cast<int>(i % 13);
+            if (m == 0) vals[i] = -100.0f;
+            else if (m == 1) vals[i] = -10.5f;
+            else if (m == 2) vals[i] = 10.5f;
+            else if (m == 3) vals[i] = 100.0f;
+            else vals[i] = static_cast<float>(m - 6) * 0.75f;
+        }
+        auto g = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 64, 512), vals);
+        auto u = f.values(GGML_TYPE_F32, 64, 512, 1, 1, 6);
+        auto sw = ggml_swiglu_split(f.ctx, g, u);
+        auto ge = ggml_geglu_split(f.ctx, g, u);
+        return ggml_add(f.ctx, sw, ge);
+    });
+    s.check("SOFT_MAX large multi-row", [](Fixture& f) {
+        return ggml_soft_max_ext(f.ctx, f.values(GGML_TYPE_F32, 128, 256, 2), nullptr, 0.125f, 0.0f);
+    });
 }
 
 } // namespace

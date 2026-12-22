@@ -8,11 +8,16 @@ namespace cv84x6::backend {
 
 namespace {
 
-void emit_bidir_norm(MultiCoreCmdBuffer& cmd, BufferContext* wbuf0, BidirNormKind kind, const ggml_tensor* w,
+bool emit_bidir_norm(MultiCoreCmdBuffer& cmd, const BidirRequest& req, BidirNormKind kind, const ggml_tensor* w,
                      const ggml_tensor* b, float eps, uint32_t M, uint32_t H, uint8_t tag_act, uint64_t off_in,
-                     uint64_t off_out, uint8_t tag_w, uint16_t& msg) {
-    if (kind == BidirNormKind::None) return;
+                     uint64_t off_out, uint16_t& msg) {
+    if (kind == BidirNormKind::None) return true;
+    BufferContext *wb = nullptr, *bb = nullptr;
+    uint8_t tag_w = kTagLayerWeights, tag_b = kTagLayerWeights;
+    if (w && !req.resolve_weight_slot(w, wb, tag_w)) return false;
+    if (b && !req.resolve_weight_slot(b, bb, tag_b)) return false;
     if (kind == BidirNormKind::LayerNorm) {
+        if (!wb) return false;
         LayerNormConfig ln;
         ln.M = M;
         ln.hidden = H;
@@ -20,11 +25,11 @@ void emit_bidir_norm(MultiCoreCmdBuffer& cmd, BufferContext* wbuf0, BidirNormKin
         ln.has_bias = (b != nullptr);
         ln.tag_input = tag_act;
         ln.tag_weight = tag_w;
-        ln.tag_bias = tag_w;
+        ln.tag_bias = tag_b;
         ln.tag_output = tag_act;
         ln.offset_input = off_in;
-        ln.offset_weight = wbuf0->offset_of(w);
-        ln.offset_bias = b ? wbuf0->offset_of(b) : 0ULL;
+        ln.offset_weight = wb->offset_of(w);
+        ln.offset_bias = b ? bb->offset_of(b) : 0ULL;
         ln.offset_output = off_out;
         ln.emit_end_barrier = true;
         ln.barrier_msg_id = msg++;
@@ -39,19 +44,20 @@ void emit_bidir_norm(MultiCoreCmdBuffer& cmd, BufferContext* wbuf0, BidirNormKin
         rn.tag_weight = tag_w;
         rn.tag_output = tag_act;
         rn.offset_input = off_in;
-        rn.offset_weight = w ? wbuf0->offset_of(w) : 0ULL;
+        rn.offset_weight = w ? wb->offset_of(w) : 0ULL;
         rn.offset_output = off_out;
         rn.emit_end_barrier = true;
         rn.barrier_msg_id = msg++;
         emit_rmsnorm_4core(cmd, rn);
     }
+    return true;
 }
 
 } // namespace
 
 const CachedBidirPlan* BidirRequest::lookup_plan() {
-    // Plan cache key: (structural_hash, S, num_cores, core_start)
-    uint64_t plan_key = g.structural_hash;
+    // Plan cache key: (structural_hash, weight_layout_hash, S, num_cores, core_start)
+    uint64_t plan_key = bidir_hash_mix(g.structural_hash, weight_layout_hash);
     plan_key ^= (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
     plan_key ^= (static_cast<uint64_t>(num_cores) << 40) | (static_cast<uint64_t>(core_start) << 48);
 
@@ -113,11 +119,22 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
         uint16_t msg = 0x18;
         cmd.emit_all_cores_barrier(msg++);
 
+        auto emit_lin = [&](const ggml_tensor* w, const ggml_tensor* b, uint64_t off_in, uint64_t off_out,
+                            bool emit_end_barrier) -> bool {
+            BufferContext *wb = nullptr, *bb = nullptr;
+            uint8_t tw = kTagLayerWeights, tb = kTagLayerWeights;
+            if (!resolve_weight_slot(w, wb, tw)) return false;
+            if (b && !resolve_weight_slot(b, bb, tb)) return false;
+            return emit_bidir_linear(cmd, wb, tw, bb, tb, *rt, w, b, S,
+                                     kTagActNeuron, off_in, kTagActNeuron, off_out, msg, emit_end_barrier);
+        };
+
         // Optional input tok_norm on NPU
         if (g.has_fused_prologue && g.tok_norm_kind != BidirNormKind::None) {
-            emit_bidir_norm(cmd, wbuf0, g.tok_norm_kind, g.tok_norm_w, g.tok_norm_b,
-                            g.tok_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden,
-                            kTagLayerWeights, msg);
+            if (!emit_bidir_norm(cmd, *this, g.tok_norm_kind, g.tok_norm_w, g.tok_norm_b,
+                                 g.tok_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden, msg)) {
+                return nullptr;
+            }
         }
 
         for (size_t li = 0; li < g.layers.size(); ++li) {
@@ -126,30 +143,21 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
             // 1. Attention input (Pre-Norm or direct hidden for Post-Norm / layer 0 identity)
             uint64_t attn_in = off_hidden;
             if (!l.is_post_norm && l.attn_pre_norm_kind != BidirNormKind::None) {
-                emit_bidir_norm(cmd, wbuf0, l.attn_pre_norm_kind, l.attn_pre_norm_w, l.attn_pre_norm_b,
-                                l.attn_pre_norm_eps, S, H, kTagActNeuron, off_hidden, off_norm,
-                                kTagLayerWeights, msg);
+                if (!emit_bidir_norm(cmd, *this, l.attn_pre_norm_kind, l.attn_pre_norm_w, l.attn_pre_norm_b,
+                                     l.attn_pre_norm_eps, S, H, kTagActNeuron, off_hidden, off_norm, msg)) {
+                    return nullptr;
+                }
                 attn_in = off_norm;
             }
 
             // 2. QKV projections
             const bool is_fused_qkv = (l.wqkv != nullptr);
             if (is_fused_qkv) {
-                if (!emit_bidir_linear(cmd, wbuf0, *rt, l.wqkv, l.wqkv_b, S,
-                                       kTagActNeuron, attn_in, kTagActNeuron, off_qkv,
-                                       kTagLayerWeights, msg, true)) {
-                    return nullptr;
-                }
+                if (!emit_lin(l.wqkv, l.wqkv_b, attn_in, off_qkv, true)) return nullptr;
             } else {
-                if (!emit_bidir_linear(cmd, wbuf0, *rt, l.wq, l.wq_b, S,
-                                       kTagActNeuron, attn_in, kTagActNeuron, off_qkv,
-                                       kTagLayerWeights, msg, false) ||
-                    !emit_bidir_linear(cmd, wbuf0, *rt, l.wk, l.wk_b, S,
-                                       kTagActNeuron, attn_in, kTagActNeuron, off_k,
-                                       kTagLayerWeights, msg, false) ||
-                    !emit_bidir_linear(cmd, wbuf0, *rt, l.wv, l.wv_b, S,
-                                       kTagActNeuron, attn_in, kTagActNeuron, off_v,
-                                       kTagLayerWeights, msg, true)) {
+                if (!emit_lin(l.wq, l.wq_b, attn_in, off_qkv, false) ||
+                    !emit_lin(l.wk, l.wk_b, attn_in, off_k, false) ||
+                    !emit_lin(l.wv, l.wv_b, attn_in, off_v, true)) {
                     return nullptr;
                 }
             }
@@ -180,10 +188,14 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                 ba.offset_out = off_attn_out;
                 ba.tag_qk_norm_w = kTagLayerWeights;
                 if (l.qk_norm_kind != BidirNormKind::None) {
-                    ba.offset_q_norm_w = wbuf0->offset_of(l.q_norm_w);
-                    ba.offset_k_norm_w = wbuf0->offset_of(l.k_norm_w);
-                    if (l.q_norm_b) ba.offset_q_norm_b = wbuf0->offset_of(l.q_norm_b);
-                    if (l.k_norm_b) ba.offset_k_norm_b = wbuf0->offset_of(l.k_norm_b);
+                    BufferContext* qnb = nullptr;
+                    uint8_t qnt = kTagLayerWeights;
+                    if (!resolve_weight_slot(l.q_norm_w, qnb, qnt)) return nullptr;
+                    ba.tag_qk_norm_w = qnt;
+                    ba.offset_q_norm_w = qnb->offset_of(l.q_norm_w);
+                    ba.offset_k_norm_w = qnb->offset_of(l.k_norm_w);
+                    if (l.q_norm_b) ba.offset_q_norm_b = qnb->offset_of(l.q_norm_b);
+                    if (l.k_norm_b) ba.offset_k_norm_b = qnb->offset_of(l.k_norm_b);
                 }
                 ba.tag_rope_mask = kTagRopeMask;
                 ba.offset_attn_mask = mask_offs[layer_mask_dom[li]];
@@ -199,17 +211,14 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
             }
 
             // 4. Output projection (wo + optional wo_b)
-            if (!emit_bidir_linear(cmd, wbuf0, *rt, l.wo, l.wo_b, S,
-                                   kTagActNeuron, off_attn_out, kTagActNeuron, off_proj_tmp,
-                                   kTagLayerWeights, msg, true)) {
-                return nullptr;
-            }
+            if (!emit_lin(l.wo, l.wo_b, off_attn_out, off_proj_tmp, true)) return nullptr;
 
             // 5. Optional Sandwich attn_post_norm BEFORE residual add
             if (!l.is_post_norm && l.attn_post_norm_before_res && l.attn_post_norm_kind != BidirNormKind::None) {
-                emit_bidir_norm(cmd, wbuf0, l.attn_post_norm_kind, l.attn_post_norm_w, l.attn_post_norm_b,
-                                l.attn_post_norm_eps, S, H, kTagActNeuron, off_proj_tmp, off_proj_tmp,
-                                kTagLayerWeights, msg);
+                if (!emit_bidir_norm(cmd, *this, l.attn_post_norm_kind, l.attn_post_norm_w, l.attn_post_norm_b,
+                                     l.attn_post_norm_eps, S, H, kTagActNeuron, off_proj_tmp, off_proj_tmp, msg)) {
+                    return nullptr;
+                }
             }
 
             // 6. Residual Add 1 + Post-Norm (or Pre-FFN Norm)
@@ -230,24 +239,22 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
 
             uint64_t ffn_in = off_hidden;
             if (l.is_post_norm && l.attn_post_norm_kind != BidirNormKind::None) {
-                emit_bidir_norm(cmd, wbuf0, l.attn_post_norm_kind, l.attn_post_norm_w, l.attn_post_norm_b,
-                                l.attn_post_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden,
-                                kTagLayerWeights, msg);
+                if (!emit_bidir_norm(cmd, *this, l.attn_post_norm_kind, l.attn_post_norm_w, l.attn_post_norm_b,
+                                     l.attn_post_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden, msg)) {
+                    return nullptr;
+                }
                 ffn_in = off_hidden;
             } else if (!l.is_post_norm && l.ffn_pre_norm_kind != BidirNormKind::None) {
-                emit_bidir_norm(cmd, wbuf0, l.ffn_pre_norm_kind, l.ffn_pre_norm_w, l.ffn_pre_norm_b,
-                                l.ffn_pre_norm_eps, S, H, kTagActNeuron, off_hidden, off_norm,
-                                kTagLayerWeights, msg);
+                if (!emit_bidir_norm(cmd, *this, l.ffn_pre_norm_kind, l.ffn_pre_norm_w, l.ffn_pre_norm_b,
+                                     l.ffn_pre_norm_eps, S, H, kTagActNeuron, off_hidden, off_norm, msg)) {
+                    return nullptr;
+                }
                 ffn_in = off_norm;
             }
 
             // 7. FFN (Plain MLP / Separate GLU / Split-GLU) -> off_proj_tmp
             if (l.ffn_kind == BidirFfnKind::PlainMlp) {
-                if (!emit_bidir_linear(cmd, wbuf0, *rt, l.ffn_up_w, l.ffn_up_b, S,
-                                       kTagActNeuron, ffn_in, kTagActNeuron, off_ffn0,
-                                       kTagLayerWeights, msg, true)) {
-                    return nullptr;
-                }
+                if (!emit_lin(l.ffn_up_w, l.ffn_up_b, ffn_in, off_ffn0, true)) return nullptr;
                 UnaryActConfig ua;
                 ua.M = S;
                 ua.N = l.ffn_size;
@@ -260,11 +267,7 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                 ua.barrier_msg_id = msg++;
                 emit_unary_act_4core(cmd, ua);
             } else if (l.ffn_kind == BidirFfnKind::SplitGlu) {
-                if (!emit_bidir_linear(cmd, wbuf0, *rt, l.ffn_up_w, l.ffn_up_b, S,
-                                       kTagActNeuron, ffn_in, kTagActNeuron, off_ffn0,
-                                       kTagLayerWeights, msg, true)) {
-                    return nullptr;
-                }
+                if (!emit_lin(l.ffn_up_w, l.ffn_up_b, ffn_in, off_ffn0, true)) return nullptr;
                 SplitGluConfig sg;
                 sg.M = S;
                 sg.ffn_size = l.ffn_size;
@@ -278,12 +281,14 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                 sg.barrier_msg_id = msg++;
                 emit_split_glu_4core(cmd, sg);
             } else {
-                // Separate GLU: try fused in-LMEM SwiGLU/GeGLU when both gate & up are quantized with no bias
+                // Separate GLU: fuse in-LMEM SwiGLU/GeGLU when gate & up share a buffer with no bias
                 RepackedTensorInfo gm{}, um{};
-                BufferContext *gb = nullptr, *ub = nullptr;
+                BufferContext *gb = nullptr, *ub = nullptr, *gslot = nullptr;
+                uint8_t gtag = kTagLayerWeights;
                 if (!l.ffn_gate_b && !l.ffn_up_b &&
-                    resolve_weight_meta(l.ffn_gate_w, gb, gm) && gb == wbuf0 &&
-                    resolve_weight_meta(l.ffn_up_w, ub, um) && ub == wbuf0 &&
+                    resolve_weight_meta(l.ffn_gate_w, gb, gm) &&
+                    resolve_weight_meta(l.ffn_up_w, ub, um) && gb == ub &&
+                    resolve_weight_slot(l.ffn_gate_w, gslot, gtag) && gslot == gb &&
                     gm.group_size == um.group_size) {
                     Dq2FusedSwiGluConfig fg;
                     fg.M = S;
@@ -297,8 +302,8 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                     fg.up_sym_zp_bf16 = um.sym_zp_bf16;
                     fg.tag_input = kTagActNeuron;
                     fg.tag_output = kTagActNeuron;
-                    fg.tag_weight = kTagLayerWeights;
-                    fg.tag_scale_zp = kTagLayerWeights;
+                    fg.tag_weight = gtag;
+                    fg.tag_scale_zp = gtag;
                     fg.offset_input = ffn_in;
                     fg.offset_output = off_ffn_act;
                     fg.offset_gate_w = gm.w_offset;
@@ -309,12 +314,8 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                     emit_dq2_fused_swiglu_4core(cmd, fg);
                     cmd.emit_all_cores_barrier(msg++);
                 } else {
-                    if (!emit_bidir_linear(cmd, wbuf0, *rt, l.ffn_gate_w, l.ffn_gate_b, S,
-                                           kTagActNeuron, ffn_in, kTagActNeuron, off_ffn0,
-                                           kTagLayerWeights, msg, false) ||
-                        !emit_bidir_linear(cmd, wbuf0, *rt, l.ffn_up_w, l.ffn_up_b, S,
-                                           kTagActNeuron, ffn_in, kTagActNeuron, off_ffn1,
-                                           kTagLayerWeights, msg, true)) {
+                    if (!emit_lin(l.ffn_gate_w, l.ffn_gate_b, ffn_in, off_ffn0, false) ||
+                        !emit_lin(l.ffn_up_w, l.ffn_up_b, ffn_in, off_ffn1, true)) {
                         return nullptr;
                     }
                     SwiGluConfig sg;
@@ -334,17 +335,14 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
             }
 
             // Down projection
-            if (!emit_bidir_linear(cmd, wbuf0, *rt, l.ffn_down_w, l.ffn_down_b, S,
-                                   kTagActNeuron, off_ffn_act, kTagActNeuron, off_proj_tmp,
-                                   kTagLayerWeights, msg, true)) {
-                return nullptr;
-            }
+            if (!emit_lin(l.ffn_down_w, l.ffn_down_b, off_ffn_act, off_proj_tmp, true)) return nullptr;
 
             // Optional Sandwich ffn_post_norm BEFORE residual add
             if (!l.is_post_norm && l.ffn_post_norm_before_res && l.ffn_post_norm_kind != BidirNormKind::None) {
-                emit_bidir_norm(cmd, wbuf0, l.ffn_post_norm_kind, l.ffn_post_norm_w, l.ffn_post_norm_b,
-                                l.ffn_post_norm_eps, S, H, kTagActNeuron, off_proj_tmp, off_proj_tmp,
-                                kTagLayerWeights, msg);
+                if (!emit_bidir_norm(cmd, *this, l.ffn_post_norm_kind, l.ffn_post_norm_w, l.ffn_post_norm_b,
+                                     l.ffn_post_norm_eps, S, H, kTagActNeuron, off_proj_tmp, off_proj_tmp, msg)) {
+                    return nullptr;
+                }
             }
 
             // 8. Residual Add 2 + Post-FFN Norm
@@ -363,17 +361,19 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                 emit_residual_add_4core(cmd, ra);
             }
             if (l.is_post_norm && l.ffn_post_norm_kind != BidirNormKind::None) {
-                emit_bidir_norm(cmd, wbuf0, l.ffn_post_norm_kind, l.ffn_post_norm_w, l.ffn_post_norm_b,
-                                l.ffn_post_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden,
-                                kTagLayerWeights, msg);
+                if (!emit_bidir_norm(cmd, *this, l.ffn_post_norm_kind, l.ffn_post_norm_w, l.ffn_post_norm_b,
+                                     l.ffn_post_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden, msg)) {
+                    return nullptr;
+                }
             }
         }
 
         // Optional final output_norm (Pre-Norm encoders)
         if (g.output_norm_kind != BidirNormKind::None) {
-            emit_bidir_norm(cmd, wbuf0, g.output_norm_kind, g.output_norm_w, g.output_norm_b,
-                            g.output_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden,
-                            kTagLayerWeights, msg);
+            if (!emit_bidir_norm(cmd, *this, g.output_norm_kind, g.output_norm_w, g.output_norm_b,
+                                 g.output_norm_eps, S, H, kTagActNeuron, off_hidden, off_hidden, msg)) {
+                return nullptr;
+            }
         }
 
         cmd.finalize();

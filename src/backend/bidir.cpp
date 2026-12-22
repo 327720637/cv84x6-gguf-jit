@@ -13,10 +13,29 @@ namespace cv84x6::backend {
 
 namespace {
 
+// Unwrap same-shape CPY/CONT/VIEW/RESHAPE chains on a mask tensor so we read
+// the initialized leaf (e.g. host F32 causal mask) instead of an unexecuted
+// F16 CPY node inside the fused encoder subgraph.
+const ggml_tensor* resolve_bidir_mask_source(const ggml_tensor* m) {
+    int guard = 0;
+    while (m && guard++ < 8) {
+        if ((m->op == GGML_OP_CPY || m->op == GGML_OP_CONT ||
+             m->op == GGML_OP_VIEW || m->op == GGML_OP_RESHAPE) &&
+            m->src[0] && ggml_are_same_shape(m, m->src[0]) &&
+            (m->src[0]->type == GGML_TYPE_F32 || m->src[0]->type == GGML_TYPE_F16)) {
+            m = m->src[0];
+        } else {
+            break;
+        }
+    }
+    return m;
+}
+
 // Convert GGML F16/F32 bidirectional attention mask [mask_cols, S] into CV84X6 F32 [S, kv_bucket]
 void fill_bidir_mask_f32_from_ggml(const ggml_tensor* kq_mask, uint32_t S, uint32_t kv_bucket,
                                    std::vector<float>& out_mask) {
     out_mask.assign(static_cast<size_t>(S) * kv_bucket, -1e9f);
+    kq_mask = resolve_bidir_mask_source(kq_mask);
     if (!kq_mask) {
         for (uint32_t i = 0; i < S; ++i) {
             for (uint32_t j = 0; j < S; ++j) {
@@ -101,27 +120,107 @@ ggml_status execute_matched_bidir_encoder_graph(BackendContext& ctx, const Match
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
 
-    const ggml_tensor* ref_w = g.layers[0].wo;
-    BufferContext* wbuf0 = find_buffer(ref_w->buffer);
-    if (!wbuf0) return GGML_STATUS_FAILED;
-
-    // Verify all layer weights live in wbuf0
-    const ggml_backend_buffer_t wbuf0_hdl = ref_w->buffer;
-    for (const auto& l : g.layers) {
-        if (l.wo->buffer != wbuf0_hdl || l.ffn_down_w->buffer != wbuf0_hdl) {
-            return GGML_STATUS_FAILED;
-        }
-        if (l.wqkv && l.wqkv->buffer != wbuf0_hdl) return GGML_STATUS_FAILED;
-        if (!l.wqkv && (l.wq->buffer != wbuf0_hdl || l.wk->buffer != wbuf0_hdl ||
-                        l.wv->buffer != wbuf0_hdl)) {
-            return GGML_STATUS_FAILED;
-        }
-    }
-    BidirRequest request{ctx, g, rt, wbuf0};
+    BidirRequest request{ctx, g, rt};
+    if (!request.collect_weight_buffers()) return GGML_STATUS_FAILED;
     request.discover_domains();
     const auto* plan = request.lookup_plan();
     if (!plan || !request.stage_input(*plan)) return GGML_STATUS_FAILED;
     return request.run(*plan);
+}
+
+bool BidirRequest::collect_weight_buffers() {
+    weight_bufs.clear();
+    uint64_t h = 0xB1D1B0F0ULL;
+    auto reg = [&](const ggml_tensor* t, bool required) -> bool {
+        if (!t) return !required;
+        if (!t->buffer || ggml_backend_buffer_is_host(t->buffer)) return false;
+        for (size_t i = 0; i < weight_bufs.size(); ++i) {
+            if (weight_bufs[i].handle == t->buffer) {
+                h = bidir_hash_mix(h, (static_cast<uint64_t>(weight_bufs[i].tag) << 48) ^ weight_bufs[i].buf->offset_of(t));
+                return true;
+            }
+        }
+        BufferContext* bctx = find_buffer(t->buffer);
+        if (!bctx || weight_bufs.size() >= kWeightTags.size()) return false;
+        const uint8_t tag = kWeightTags[weight_bufs.size()];
+        weight_bufs.push_back(BidirWeightSlot{t->buffer, bctx, tag});
+        h = bidir_hash_mix(h, (static_cast<uint64_t>(tag) << 48) ^ bctx->offset_of(t));
+        return true;
+    };
+
+    if (g.has_fused_prologue && g.tok_norm_kind != BidirNormKind::None) {
+        if (!reg(g.tok_norm_w, false) || !reg(g.tok_norm_b, false)) return false;
+    }
+    for (const auto& l : g.layers) {
+        if (!reg(l.wo, true) || !reg(l.wo_b, false) ||
+            !reg(l.ffn_down_w, true) || !reg(l.ffn_down_b, false)) {
+            return false;
+        }
+        if (l.wqkv) {
+            if (!reg(l.wqkv, true) || !reg(l.wqkv_b, false)) return false;
+        } else {
+            if (!reg(l.wq, true) || !reg(l.wq_b, false) ||
+                !reg(l.wk, true) || !reg(l.wk_b, false) ||
+                !reg(l.wv, true) || !reg(l.wv_b, false)) {
+                return false;
+            }
+        }
+        if (l.ffn_kind == BidirFfnKind::Glu) {
+            if (!reg(l.ffn_gate_w, true) || !reg(l.ffn_gate_b, false) ||
+                !reg(l.ffn_up_w, true) || !reg(l.ffn_up_b, false)) {
+                return false;
+            }
+        } else {
+            if (!reg(l.ffn_up_w, true) || !reg(l.ffn_up_b, false)) return false;
+        }
+        if (l.attn_pre_norm_kind != BidirNormKind::None &&
+            (!reg(l.attn_pre_norm_w, false) || !reg(l.attn_pre_norm_b, false))) {
+            return false;
+        }
+        if (l.attn_post_norm_kind != BidirNormKind::None &&
+            (!reg(l.attn_post_norm_w, false) || !reg(l.attn_post_norm_b, false))) {
+            return false;
+        }
+        if (l.ffn_pre_norm_kind != BidirNormKind::None &&
+            (!reg(l.ffn_pre_norm_w, false) || !reg(l.ffn_pre_norm_b, false))) {
+            return false;
+        }
+        if (l.ffn_post_norm_kind != BidirNormKind::None &&
+            (!reg(l.ffn_post_norm_w, false) || !reg(l.ffn_post_norm_b, false))) {
+            return false;
+        }
+        if (l.qk_norm_kind != BidirNormKind::None) {
+            if (!reg(l.q_norm_w, true) || !reg(l.k_norm_w, true) ||
+                !reg(l.q_norm_b, false) || !reg(l.k_norm_b, false)) {
+                return false;
+            }
+            BufferContext *qb = nullptr, *kb = nullptr;
+            uint8_t qt = 0, kt = 0;
+            if (!resolve_weight_slot(l.q_norm_w, qb, qt) ||
+                !resolve_weight_slot(l.k_norm_w, kb, kt) || qt != kt) {
+                return false;
+            }
+            if (l.q_norm_b && (!resolve_weight_slot(l.q_norm_b, qb, kt) || kt != qt)) return false;
+            if (l.k_norm_b && (!resolve_weight_slot(l.k_norm_b, kb, kt) || kt != qt)) return false;
+        }
+    }
+    if (g.output_norm_kind != BidirNormKind::None) {
+        if (!reg(g.output_norm_w, false) || !reg(g.output_norm_b, false)) return false;
+    }
+    weight_layout_hash = bidir_hash_mix(h, static_cast<uint64_t>(weight_bufs.size()));
+    return !weight_bufs.empty();
+}
+
+bool BidirRequest::resolve_weight_slot(const ggml_tensor* t, BufferContext*& out_buf, uint8_t& out_tag) const {
+    if (!t || !t->buffer) return false;
+    for (const auto& s : weight_bufs) {
+        if (s.handle == t->buffer) {
+            out_buf = s.buf;
+            out_tag = s.tag;
+            return true;
+        }
+    }
+    return false;
 }
 
 void BidirRequest::discover_domains() {
@@ -136,13 +235,14 @@ void BidirRequest::discover_domains() {
         max_n_kv = std::max(max_n_kv, l.n_kv_heads);
         if (l.ffn_kind == BidirFfnKind::SplitGlu) any_split_glu = true;
 
+        const ggml_tensor* eff_mask = resolve_bidir_mask_source(l.kq_mask);
         int found_m = -1;
         for (size_t d = 0; d < mask_domains.size(); ++d) {
-            if (mask_domains[d] == l.kq_mask) { found_m = static_cast<int>(d); break; }
+            if (mask_domains[d] == eff_mask) { found_m = static_cast<int>(d); break; }
         }
         if (found_m < 0) {
             found_m = static_cast<int>(mask_domains.size());
-            mask_domains.push_back(l.kq_mask);
+            mask_domains.push_back(eff_mask);
         }
         layer_mask_dom[i] = static_cast<uint32_t>(found_m);
 
@@ -202,17 +302,76 @@ bool BidirRequest::stage_input(const CachedBidirPlan& plan) {
             } else {
                 auto* tb = find_buffer(g.tok_embd_w->buffer);
                 if (!tb) return false;
-                const uint64_t t_base = tb->offset_of(g.tok_embd_w);
-                const size_t row_b = g.tok_embd_w->nb[1];
-                std::vector<uint8_t> row_raw(row_b);
-                std::vector<uint16_t> row_bf(H);
-                int32_t z = 0;
-                for (uint32_t i = 0; i < S; ++i) {
-                    const uint64_t r = static_cast<uint64_t>(std::max<int32_t>(0, tok_ids[i]));
-                    tb->read_raw(t_base + r * row_b, row_raw.data(), row_b);
-                    detail::gather_embedding_rows(g_thread_pool(), row_raw.data(), 1, row_b, gt,
-                                                  &z, 1, H, g.tok_embd_scale, row_bf.data(), false);
-                    bf16_to_f32_vec(row_bf.data(), emb_f32.data() + static_cast<size_t>(i) * H, H);
+                RepackedTensorInfo rmeta{};
+                bool has_repacked = false;
+                {
+                    std::lock_guard<std::mutex> lk(tb->mu);
+                    auto rit = tb->repacked_map.find(tb->offset_of(g.tok_embd_w));
+                    if (rit != tb->repacked_map.end() && !rit->second.moe_sliced.enabled() &&
+                        rit->second.E == 1u) {
+                        rmeta = rit->second;
+                        has_repacked = true;
+                    }
+                }
+                if (has_repacked) {
+                    const uint32_t K = rmeta.K;
+                    if (K != H) return false;
+                    const uint32_t row_p0 = (rmeta.weight_bits == 8u) ? K : (K / 2u);
+                    const uint32_t row_p1 = (rmeta.weight_bits == 5u)
+                                                ? (K / 8u)
+                                                : ((rmeta.weight_bits == 6u) ? (K / 4u) : 0u);
+                    const uint64_t p1_base = rmeta.w_offset + static_cast<uint64_t>(rmeta.N) * row_p0;
+                    const uint32_t q_cnt = K / rmeta.group_size;
+                    Dq2PackedWeight row_hp;
+                    row_hp.N = 1u;
+                    row_hp.K = K;
+                    row_hp.group_size = rmeta.group_size;
+                    row_hp.weight_bits = rmeta.weight_bits;
+                    row_hp.weight_signed = false;
+                    row_hp.sym_zp_bf16 = rmeta.sym_zp_bf16;
+                    row_hp.weights.resize(static_cast<size_t>(row_p0) + row_p1);
+                    const bool sym_2b = row_hp.has_sym_scale_2b();
+                    if (sym_2b) row_hp.scale_bf16.resize(q_cnt);
+                    else row_hp.scale_zp.resize(q_cnt);
+                    const uint64_t q_row_bytes =
+                        static_cast<uint64_t>(q_cnt) * (sym_2b ? sizeof(uint16_t) : sizeof(uint32_t));
+                    for (uint32_t i = 0; i < S; ++i) {
+                        const uint32_t r = static_cast<uint32_t>(std::max<int32_t>(0, tok_ids[i]));
+                        if (r >= rmeta.N) continue;
+                        tb->ion.download(row_hp.weights.data(), row_p0,
+                                         static_cast<size_t>(rmeta.w_offset + static_cast<uint64_t>(r) * row_p0));
+                        if (row_p1 > 0u) {
+                            tb->ion.download(row_hp.weights.data() + row_p0, row_p1,
+                                             static_cast<size_t>(p1_base + static_cast<uint64_t>(r) * row_p1));
+                        }
+                        if (sym_2b) {
+                            tb->ion.download(row_hp.scale_bf16.data(), q_row_bytes,
+                                             static_cast<size_t>(rmeta.q_offset + static_cast<uint64_t>(r) * q_row_bytes));
+                        } else {
+                            tb->ion.download(row_hp.scale_zp.data(), q_row_bytes,
+                                             static_cast<size_t>(rmeta.q_offset + static_cast<uint64_t>(r) * q_row_bytes));
+                        }
+                        auto dq = simulate_dq2_to_f32(row_hp);
+                        float* dst = emb_f32.data() + static_cast<size_t>(i) * H;
+                        if (g.tok_embd_scale == 1.0f) {
+                            std::memcpy(dst, dq.data(), static_cast<size_t>(H) * sizeof(float));
+                        } else {
+                            for (uint32_t h = 0; h < H; ++h) dst[h] = dq[h] * g.tok_embd_scale;
+                        }
+                    }
+                } else {
+                    const uint64_t t_base = tb->offset_of(g.tok_embd_w);
+                    const size_t row_b = g.tok_embd_w->nb[1];
+                    std::vector<uint8_t> row_raw(row_b);
+                    std::vector<uint16_t> row_bf(H);
+                    int32_t z = 0;
+                    for (uint32_t i = 0; i < S; ++i) {
+                        const uint64_t r = static_cast<uint64_t>(std::max<int32_t>(0, tok_ids[i]));
+                        tb->read_raw(t_base + r * row_b, row_raw.data(), row_b);
+                        detail::gather_embedding_rows(g_thread_pool(), row_raw.data(), 1, row_b, gt,
+                                                      &z, 1, H, g.tok_embd_scale, row_bf.data(), false);
+                        bf16_to_f32_vec(row_bf.data(), emb_f32.data() + static_cast<size_t>(i) * H, H);
+                    }
                 }
             }
 
@@ -312,11 +471,13 @@ ggml_status BidirRequest::run(const CachedBidirPlan& plan) {
     }
     ctx.rope_mask_ion.upload(rm_host.data(), rm_host.size(), 0);
 
-    // 3. Single 1/2/4-core NPU Launch!
+    // 3. Single 1/2/4-core NPU Launch (binding all distinct weight ION buffers)!
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
     req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-    req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+    for (const auto& ws : weight_bufs) {
+        req.inputs.push_back({ws.buf->base_addr, make_tagged_addr(ws.tag, 0), 0});
+    }
     req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     plan.cmd.fill_request(req);
     rt->launch_sync(req);

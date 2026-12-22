@@ -192,4 +192,76 @@ const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(BackendContext& ctx, ggml_cg
     return ctx.cgraph_mtp_cache.back();
 }
 
+bool lookup_cgraph_sd_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes) {
+    for (const auto& e : ctx.cgraph_sd_cache) {
+        if (e.cgraph != cgraph || e.n_nodes != n_nodes) continue;
+        bool ok = true;
+        for (size_t p = 0; p < e.n_probes; ++p) {
+            const ggml_tensor* t = ggml_graph_node(cgraph, e.probe_idx[p]);
+            if (t != e.probe_ptr[p] || t->data != e.probe_data[p] ||
+                t->src[0] != e.probe_src0_ptr[p] || t->src[1] != e.probe_src1_ptr[p] ||
+                t->op != e.probe_op[p] ||
+                t->ne[0] != e.probe_ne0[p] || t->ne[1] != e.probe_ne1[p] ||
+                t->ne[2] != e.probe_ne2[p] || t->ne[3] != e.probe_ne3[p] ||
+                cgraph_total_view_offset(t) != e.probe_view_offs[p] ||
+                op_param_i32(t, 1) != e.probe_op_param1[p] ||
+                op_param_i32(t, 2) != e.probe_op_param2[p]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ctx.stats.cgraph_cache_hits++;
+            return true;
+        }
+    }
+    return false;
+}
+
+void insert_cgraph_sd_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes) {
+    if (!cgraph || n_nodes <= 0) return;
+    CachedCgraphSdEntry e;
+    e.cgraph = cgraph;
+    e.n_nodes = n_nodes;
+    auto add_probe = [&](int idx) {
+        if (idx < 0 || idx >= n_nodes || e.n_probes >= CachedCgraphSdEntry::kMaxProbes) return;
+        for (size_t k = 0; k < e.n_probes; ++k) {
+            if (e.probe_idx[k] == idx) return;
+        }
+        const ggml_tensor* t = ggml_graph_node(cgraph, idx);
+        e.probe_idx[e.n_probes] = idx;
+        e.probe_ptr[e.n_probes] = t;
+        e.probe_data[e.n_probes] = t->data;
+        e.probe_src0_ptr[e.n_probes] = t->src[0];
+        e.probe_src1_ptr[e.n_probes] = t->src[1];
+        e.probe_op[e.n_probes] = t->op;
+        e.probe_ne0[e.n_probes] = t->ne[0];
+        e.probe_ne1[e.n_probes] = t->ne[1];
+        e.probe_ne2[e.n_probes] = t->ne[2];
+        e.probe_ne3[e.n_probes] = t->ne[3];
+        e.probe_view_offs[e.n_probes] = cgraph_total_view_offset(t);
+        e.probe_op_param1[e.n_probes] = op_param_i32(t, 1);
+        e.probe_op_param2[e.n_probes] = op_param_i32(t, 2);
+        e.n_probes++;
+    };
+    add_probe(0);
+    add_probe(n_nodes - 1);
+    bool got_conv = false, got_gn = false, got_ts = false, got_fa = false, got_mm = false;
+    for (int i = 0; i < n_nodes && !(got_conv && got_gn && got_ts && got_fa && got_mm); ++i) {
+        const ggml_tensor* t = ggml_graph_node(cgraph, i);
+        if (!got_conv && t->op == GGML_OP_CONV_2D) { add_probe(i); got_conv = true; }
+        else if (!got_gn && t->op == GGML_OP_GROUP_NORM) { add_probe(i); got_gn = true; }
+        else if (!got_ts && t->op == GGML_OP_TIMESTEP_EMBEDDING) { add_probe(i); got_ts = true; }
+        else if (!got_fa && t->op == GGML_OP_FLASH_ATTN_EXT) { add_probe(i); got_fa = true; }
+        else if (!got_mm && t->op == GGML_OP_MUL_MAT) { add_probe(i); got_mm = true; }
+    }
+    for (int s = 1; s <= 12; ++s) {
+        add_probe((n_nodes * s) / 13);
+    }
+    if (ctx.cgraph_sd_cache.size() >= BackendContext::kMaxCgraphCache) {
+        ctx.cgraph_sd_cache.erase(ctx.cgraph_sd_cache.begin());
+    }
+    ctx.cgraph_sd_cache.push_back(e);
+}
+
 } // namespace cv84x6::backend

@@ -65,6 +65,26 @@ struct CachedCgraphMtpEntry {
     MatchedMtpGraph matched;
 };
 
+struct CachedCgraphSdEntry {
+    const ggml_cgraph* cgraph = nullptr;
+    int n_nodes = 0;
+    static constexpr size_t kMaxProbes = 24;
+    size_t n_probes = 0;
+    int probe_idx[kMaxProbes] = {};
+    const ggml_tensor* probe_ptr[kMaxProbes] = {};
+    const void* probe_data[kMaxProbes] = {};
+    const ggml_tensor* probe_src0_ptr[kMaxProbes] = {};
+    const ggml_tensor* probe_src1_ptr[kMaxProbes] = {};
+    ggml_op probe_op[kMaxProbes] = {};
+    int64_t probe_ne0[kMaxProbes] = {};
+    int64_t probe_ne1[kMaxProbes] = {};
+    int64_t probe_ne2[kMaxProbes] = {};
+    int64_t probe_ne3[kMaxProbes] = {};
+    size_t probe_view_offs[kMaxProbes] = {};
+    int32_t probe_op_param1[kMaxProbes] = {};
+    int32_t probe_op_param2[kMaxProbes] = {};
+};
+
 // One instance per GGML backend. Plan caches, scratch, statistics and
 // deferred logits generations never migrate between backend instances.
 struct BackendContext {
@@ -109,6 +129,7 @@ struct BackendContext {
     static constexpr size_t kMaxCgraphCache = 32;
     std::vector<CachedCgraphLlmEntry> cgraph_llm_cache;
     std::vector<CachedCgraphMtpEntry> cgraph_mtp_cache;
+    std::vector<CachedCgraphSdEntry> cgraph_sd_cache;
 
     // Cached RoPE inverse frequency tables (eliminates per-step std::pow!)
     RopeFreqTable llm_rope_table;

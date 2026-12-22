@@ -27,6 +27,13 @@ inline bool is_1d_channel_broadcast(const ggml_tensor* t, int64_t C) {
            (t->ne[0] == C && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1);
 }
 
+inline bool is_temb_channel_broadcast(const ggml_tensor* t, int64_t C, int64_t N) {
+    if (is_1d_channel_broadcast(t, C)) return true;
+    if (!t || N <= 1 || !peel_reshape_view(t)) return false;
+    return t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == N &&
+           ggml_nelements(t) == C * N;
+}
+
 // A claimed node belongs to exactly one segment. A partial match must
 // leave the graph available to later matchers and node-level fallback.
 struct SegmentPlanner {
@@ -511,7 +518,8 @@ bool SegmentPlanner::merge_residuals(std::vector<SdGraphSegment>& out) {
         const auto& c2 = raw_segs[s2];
         if (c2.act != DiffusionActKind::None || c2.sh != 1 || c2.sw != 1 || c2.ph != 1 || c2.pw != 1 ||
             c2.dh != 1 || c2.dw != 1 || c2.weight->ne[0] != 3 || c2.weight->ne[1] != 3 ||
-            c2.input->ne[3] != 1) continue;
+            c2.input->ne[3] < 1) continue;
+        const int64_t batch_n = c2.input->ne[3];
 
         auto it_gn2 = seg_by_out.find(c2.input);
         if (it_gn2 == seg_by_out.end() || merged[it_gn2->second]) continue;
@@ -528,11 +536,11 @@ bool SegmentPlanner::merge_residuals(std::vector<SdGraphSegment>& out) {
             if (ait != idx_of.end() && !claimed[static_cast<size_t>(ait->second)]) {
                 const ggml_tensor* a0 = gn2.input->src[0];
                 const ggml_tensor* a1 = gn2.input->src[1];
-                if (seg_by_out.count(a0) && is_1d_channel_broadcast(a1, c2.weight->ne[3])) {
+                if (seg_by_out.count(a0) && is_temb_channel_broadcast(a1, c2.weight->ne[3], batch_n)) {
                     c1_out = a0;
                     temb_t = peel_reshape_view(a1);
                     temb_add_idx = ait->second;
-                } else if (seg_by_out.count(a1) && is_1d_channel_broadcast(a0, c2.weight->ne[3])) {
+                } else if (seg_by_out.count(a1) && is_temb_channel_broadcast(a0, c2.weight->ne[3], batch_n)) {
                     c1_out = a1;
                     temb_t = peel_reshape_view(a0);
                     temb_add_idx = ait->second;
@@ -546,14 +554,15 @@ bool SegmentPlanner::merge_residuals(std::vector<SdGraphSegment>& out) {
         const auto& c1 = raw_segs[s_c1];
         if (c1.kind != SdGraphSegment::Kind::FusedConv2D || c1.act != DiffusionActKind::None ||
             c1.sh != 1 || c1.sw != 1 || c1.ph != 1 || c1.pw != 1 || c1.dh != 1 || c1.dw != 1 ||
-            c1.weight->ne[0] != 3 || c1.weight->ne[1] != 3 || uses[c1.output] != 1) continue;
+            c1.weight->ne[0] != 3 || c1.weight->ne[1] != 3 || c1.input->ne[3] != batch_n ||
+            uses[c1.output] != 1) continue;
 
         auto it_gn1 = seg_by_out.find(c1.input);
         if (it_gn1 == seg_by_out.end() || merged[it_gn1->second]) continue;
         const size_t s_gn1 = it_gn1->second;
         const auto& gn1 = raw_segs[s_gn1];
         if (gn1.kind != SdGraphSegment::Kind::FusedGroupNorm2D || gn1.act != DiffusionActKind::Silu ||
-            uses[gn1.output] != 1) continue;
+            gn1.input->ne[3] != batch_n || uses[gn1.output] != 1) continue;
 
         const uint32_t IC = static_cast<uint32_t>(gn1.input->ne[2]);
         const uint32_t OC = static_cast<uint32_t>(c2.weight->ne[3]);

@@ -10,5 +10,7 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx, ggml_cg
 const CachedCgraphMtpEntry* lookup_cgraph_mtp_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes);
 const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes,
                                                     int prefix_end, MatchedMtpGraph&& matched);
+bool lookup_cgraph_sd_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes);
+void insert_cgraph_sd_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes);
 
 } // namespace cv84x6::backend

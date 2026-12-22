@@ -18,7 +18,8 @@ namespace cv84x6::backend::sd_exec {
 #ifdef CV84X6_ENABLE_BMLIB
 constexpr uint8_t kTagSdAct = kTagActNeuron;     // Reusable activation/scratch ION
 constexpr uint8_t kTagSdAux = 18u;               // Reusable aux constants/bias/mask ION
-constexpr uint8_t kTagSdWeight = 19u;            // Repacked Conv2D / dense BF16 weight ION
+constexpr uint8_t kTagSdWeight = 19u;            // Repacked Conv2D / dense BF16 / DQ2 weight ION
+constexpr uint8_t kTagSdScale = 20u;             // Runtime-relocated DQ2 scale/zp ION base
 constexpr size_t kMaxSdPrograms = 1024;
 constexpr size_t kMaxSdWeightEntries = 2048;
 constexpr uint64_t kMaxSdWeightBytes = 4ULL << 30; // 4 GiB cap (fits cleanly in 12 GiB ION)

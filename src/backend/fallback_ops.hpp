@@ -13,6 +13,7 @@ ggml_status norm_fallback(const ggml_tensor* node);
 ggml_status l2_norm_fallback(const ggml_tensor* node);
 ggml_status unary_fallback(const ggml_tensor* node);
 ggml_status glu_fallback(const ggml_tensor* node);
+ggml_status scale_fallback(const ggml_tensor* node);
 ggml_status divide_fallback(const ggml_tensor* node);
 ggml_status softmax_fallback(const ggml_tensor* node);
 ggml_status pad_fallback(const ggml_tensor* node);
