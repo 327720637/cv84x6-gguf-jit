@@ -136,15 +136,16 @@ bool BidirRequest::collect_weight_buffers() {
         if (!t->buffer || ggml_backend_buffer_is_host(t->buffer)) return false;
         for (size_t i = 0; i < weight_bufs.size(); ++i) {
             if (weight_bufs[i].handle == t->buffer) {
-                h = bidir_hash_mix(h, (static_cast<uint64_t>(weight_bufs[i].tag) << 48) ^ weight_bufs[i].buf->offset_of(t));
+                h = bidir_hash_mix(h, (static_cast<uint64_t>(i) << 48) ^ weight_bufs[i].buf->offset_of(t));
                 return true;
             }
         }
         BufferContext* bctx = find_buffer(t->buffer);
-        if (!bctx || weight_bufs.size() >= kWeightTags.size()) return false;
-        const uint8_t tag = kWeightTags[weight_bufs.size()];
+        if (!bctx) return false;
+        const uint32_t idx = static_cast<uint32_t>(weight_bufs.size());
+        const uint8_t tag = (idx < kWeightTags.size()) ? kWeightTags[idx] : kTagLayerWeights;
         weight_bufs.push_back(BidirWeightSlot{t->buffer, bctx, tag});
-        h = bidir_hash_mix(h, (static_cast<uint64_t>(tag) << 48) ^ bctx->offset_of(t));
+        h = bidir_hash_mix(h, (static_cast<uint64_t>(idx) << 48) ^ bctx->offset_of(t));
         return true;
     };
 
@@ -195,13 +196,13 @@ bool BidirRequest::collect_weight_buffers() {
                 return false;
             }
             BufferContext *qb = nullptr, *kb = nullptr;
-            uint8_t qt = 0, kt = 0;
-            if (!resolve_weight_slot(l.q_norm_w, qb, qt) ||
-                !resolve_weight_slot(l.k_norm_w, kb, kt) || qt != kt) {
+            uint32_t qi = 0, ki = 0;
+            if (!resolve_weight_buffer(l.q_norm_w, qb, qi) ||
+                !resolve_weight_buffer(l.k_norm_w, kb, ki) || qi != ki) {
                 return false;
             }
-            if (l.q_norm_b && (!resolve_weight_slot(l.q_norm_b, qb, kt) || kt != qt)) return false;
-            if (l.k_norm_b && (!resolve_weight_slot(l.k_norm_b, kb, kt) || kt != qt)) return false;
+            if (l.q_norm_b && (!resolve_weight_buffer(l.q_norm_b, qb, ki) || ki != qi)) return false;
+            if (l.k_norm_b && (!resolve_weight_buffer(l.k_norm_b, kb, ki) || ki != qi)) return false;
         }
     }
     if (g.output_norm_kind != BidirNormKind::None) {
@@ -211,12 +212,12 @@ bool BidirRequest::collect_weight_buffers() {
     return !weight_bufs.empty();
 }
 
-bool BidirRequest::resolve_weight_slot(const ggml_tensor* t, BufferContext*& out_buf, uint8_t& out_tag) const {
+bool BidirRequest::resolve_weight_buffer(const ggml_tensor* t, BufferContext*& out_buf, uint32_t& out_idx) const {
     if (!t || !t->buffer) return false;
-    for (const auto& s : weight_bufs) {
-        if (s.handle == t->buffer) {
-            out_buf = s.buf;
-            out_tag = s.tag;
+    for (size_t i = 0; i < weight_bufs.size(); ++i) {
+        if (weight_bufs[i].handle == t->buffer) {
+            out_buf = weight_bufs[i].buf;
+            out_idx = static_cast<uint32_t>(i);
             return true;
         }
     }
@@ -252,10 +253,15 @@ void BidirRequest::discover_domains() {
             for (size_t d = 0; d < rope_domains.size(); ++d) {
                 const auto& rd = rope_domains[d];
                 if (rd.head_dim == l.head_dim && rd.rotary_dim == rdim &&
-                    rd.spec.mode == l.rope.mode && rd.spec.freq_base == l.rope.freq_base &&
+                    rd.spec.mode == l.rope.mode && rd.spec.no_trunc == l.rope.no_trunc &&
+                    rd.spec.n_ctx_orig == l.rope.n_ctx_orig &&
+                    rd.spec.freq_base == l.rope.freq_base &&
                     rd.spec.freq_scale == l.rope.freq_scale &&
                     rd.spec.ext_factor == l.rope.ext_factor &&
                     rd.spec.attn_factor == l.rope.attn_factor &&
+                    rd.spec.beta_fast == l.rope.beta_fast &&
+                    rd.spec.beta_slow == l.rope.beta_slow &&
+                    std::memcmp(rd.spec.sections, l.rope.sections, sizeof(rd.spec.sections)) == 0 &&
                     rd.spec.freq_factors == l.rope.freq_factors &&
                     rd.spec.pos == l.rope.pos) {
                     found_r = static_cast<int>(d);
@@ -450,7 +456,7 @@ ggml_status BidirRequest::run(const CachedBidirPlan& plan) {
     }
     for (size_t d = 0; d < rope_domains.size(); ++d) {
         const auto& rd = rope_domains[d];
-        const bool is_mrope = (rd.spec.mode & GGML_ROPE_TYPE_MROPE) != 0;
+        const bool is_mrope = (rd.spec.mode & (GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
         const size_t pos_n = is_mrope ? (4u * S) : S;
         std::vector<int32_t> pos_h(pos_n, 0);
         if (rd.spec.pos && !read_tensor_to_host(rd.spec.pos, pos_h.data(), pos_n * sizeof(int32_t))) {
@@ -471,17 +477,19 @@ ggml_status BidirRequest::run(const CachedBidirPlan& plan) {
     }
     ctx.rope_mask_ion.upload(rm_host.data(), rm_host.size(), 0);
 
-    // 3. Single 1/2/4-core NPU Launch (binding all distinct weight ION buffers)!
+    // 3. Execute 1/2/4-core NPU stage(s) (1 launch for small models; multi-stage for deep encoders)
     MultiFullnetRequest& req = ctx.launch_req;
-    req.reset_keep_capacity();
-    req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-    for (const auto& ws : weight_bufs) {
-        req.inputs.push_back({ws.buf->base_addr, make_tagged_addr(ws.tag, 0), 0});
+    for (const auto& stage : plan.stages) {
+        req.reset_keep_capacity();
+        req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+        for (const auto& wb : stage.weight_bindings) {
+            req.inputs.push_back({weight_bufs[wb.first].buf->base_addr, make_tagged_addr(wb.second, 0), 0});
+        }
+        req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+        stage.cmd.fill_request(req);
+        rt->launch_sync(req);
+        ctx.stats.multi_fullnet_launches++;
     }
-    req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-    plan.cmd.fill_request(req);
-    rt->launch_sync(req);
-    ctx.stats.multi_fullnet_launches++;
 
     return pool(plan);
 }

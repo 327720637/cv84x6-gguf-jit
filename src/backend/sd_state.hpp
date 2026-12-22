@@ -90,18 +90,30 @@ struct SdRuntimeState {
         uint64_t bytes = 0;
     };
 
+    struct LinearBf16Binding {
+        std::shared_ptr<IonBuffer> owned;
+        uint64_t base_addr = 0;
+        uint64_t rem_bytes = 0;
+        uint32_t n_pad = 0;
+        uint32_t k_pad = 0;
+        bool valid() const noexcept { return base_addr != 0; }
+    };
+
     // Buffer destruction may invalidate a different backend's cached weights.
     // Lookups retain the allocation through submission, even after eviction.
     CachedWeight find_cached_weight(uint64_t key);
     void evict_weights_for_buffer(ggml_backend_buffer_t buf);
     void insert_cached_weight(uint64_t key, std::shared_ptr<IonBuffer> ion, ggml_backend_buffer_t owner_buf,
-                              uint32_t oc_pad, uint32_t k_pad, uint64_t bytes);
+                              uint32_t oc_pad, uint32_t k_pad, uint64_t bytes,
+                              uint64_t max_budget_bytes = kMaxSdWeightBytes);
     std::shared_ptr<IonBuffer> get_or_pack_conv_weight(BareRuntime& rt, const ggml_tensor* w, uint32_t IC,
                                                        uint32_t OC, uint32_t KH, uint32_t KW, bool mmap,
                                                        uint32_t& out_oc_pad, uint32_t& out_k_pad);
     std::shared_ptr<IonBuffer> get_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w, uint32_t N,
                                                        uint32_t K, bool mmap, uint32_t& out_n_pad,
                                                        uint32_t& out_k_pad);
+    LinearBf16Binding bind_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w, uint32_t N,
+                                               uint32_t K, bool mmap);
 
     IonBuffer& ensure_act_ion(BareRuntime& rt, size_t need_bytes, bool mmap);
     IonBuffer& ensure_aux_ion(BareRuntime& rt, size_t need_bytes, bool mmap);
@@ -115,7 +127,7 @@ private:
     std::deque<uint64_t> weight_lru;
     uint64_t weight_cache_bytes = 0;
 
-    void evict_weights_for_budget(uint64_t incoming_bytes);
+    void evict_weights_for_budget(uint64_t incoming_bytes, uint64_t max_budget_bytes);
     std::shared_ptr<IonBuffer> upload_weight(BareRuntime& rt, uint64_t key, const ggml_tensor* w, uint32_t rows,
                                              uint32_t cols, bool mmap, const std::vector<uint16_t>& packed);
 #endif

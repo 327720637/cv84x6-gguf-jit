@@ -946,6 +946,153 @@ TEST_CASE(sd_p1_lightweight_ops_fusions_and_resident_invariants) {
     ggml_free(ctx);
 }
 
+TEST_CASE(sd_p2_partial_neox_rope_unweighted_qknorm_and_concat_dim01) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+    ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+
+    // Head-interleaved QKV [3*D, H, S, 1] -> unweighted QK-RMSNorm -> partial NeoX RoPE (D=64, R=48)
+    // with dynamically computed PE (COS/SIN/NEG/CONCAT/RESHAPE) -> FA -> Concat(dim=1) + Concat(dim=0)
+    const uint32_t D = 64, R = 48, half_R = R / 2u, H = 4, S = 16;
+    const uint32_t C = H * D;
+    ggml_tensor* qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * C, S);
+    ggml_tensor* ang = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, half_R, S);
+    ggml_tensor* extra_tok = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 4);
+    ggml_tensor* extra_ch = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 32, S + 4);
+
+    // Dynamic in-graph PE [2, 2, half_R, S] from angles [half_R, S]
+    ggml_tensor* c_t = ggml_reshape_4d(ctx, ggml_cos(ctx, ang), 1, 1, half_R, S);
+    ggml_tensor* s_t = ggml_reshape_4d(ctx, ggml_sin(ctx, ang), 1, 1, half_R, S);
+    ggml_tensor* ns_t = ggml_neg(ctx, s_t);
+    ggml_tensor* row0 = ggml_concat(ctx, c_t, ns_t, 0);
+    ggml_tensor* row1 = ggml_concat(ctx, s_t, c_t, 0);
+    ggml_tensor* pe = ggml_concat(ctx, row0, row1, 1);
+
+    ggml_tensor* qkv4 = ggml_reshape_4d(ctx, qkv, 3 * D, H, S, 1);
+    ggml_tensor* qv = ggml_view_4d(ctx, qkv4, D, H, S, 1, qkv4->nb[1], qkv4->nb[2], qkv4->nb[3], 0);
+    ggml_tensor* kv = ggml_view_4d(ctx, qkv4, D, H, S, 1, qkv4->nb[1], qkv4->nb[2], qkv4->nb[3], D * sizeof(float));
+    ggml_tensor* vv = ggml_view_4d(ctx, qkv4, D, H, S, 1, qkv4->nb[1], qkv4->nb[2], qkv4->nb[3], 2 * D * sizeof(float));
+
+    auto apply_partial_neox = [&](ggml_tensor* x) -> ggml_tensor* {
+        ggml_tensor* x_rot_sl = ggml_cont(ctx, ggml_view_4d(ctx, x, R, H, S, 1, x->nb[1], x->nb[2], x->nb[3], 0));
+        ggml_tensor* x_rot_p = ggml_cont(ctx, ggml_permute(ctx, x_rot_sl, 0, 2, 1, 3));
+        ggml_tensor* x0 = ggml_view_3d(ctx, x_rot_p, half_R, S, H, x_rot_p->nb[1], x_rot_p->nb[2], 0);
+        ggml_tensor* x1 = ggml_view_3d(ctx, x_rot_p, half_R, S, H, x_rot_p->nb[1], x_rot_p->nb[2], half_R * sizeof(float));
+        ggml_tensor* pe2 = ggml_cont(ctx, ggml_permute(ctx, pe, 2, 3, 0, 1));
+        ggml_tensor* cos_v = ggml_view_2d(ctx, pe2, half_R, S, pe2->nb[1], 0);
+        ggml_tensor* sin_v = ggml_view_2d(ctx, pe2, half_R, S, pe2->nb[1], pe2->nb[3]);
+        ggml_tensor* p0 = ggml_sub(ctx, ggml_mul(ctx, x0, cos_v), ggml_mul(ctx, x1, sin_v));
+        ggml_tensor* p1 = ggml_add(ctx, ggml_mul(ctx, x0, sin_v), ggml_mul(ctx, x1, cos_v));
+        ggml_tensor* rotated = ggml_concat(ctx, p0, p1, 0);
+
+        ggml_tensor* tail_sl = ggml_cont(ctx, ggml_view_4d(ctx, x, D - R, H, S, 1, x->nb[1], x->nb[2], x->nb[3], R * sizeof(float)));
+        ggml_tensor* tail = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, tail_sl, 0, 2, 1, 3)), D - R, S, H);
+        return ggml_concat(ctx, rotated, tail, 0);
+    };
+
+    ggml_tensor* qr = apply_partial_neox(ggml_rms_norm(ctx, qv, 1e-5f));
+    ggml_tensor* kr = ggml_cpy(ctx, apply_partial_neox(ggml_rms_norm(ctx, kv, 1e-5f)),
+                               ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, S, H));
+    ggml_tensor* vf = ggml_cpy(ctx, ggml_cont(ctx, ggml_permute(ctx, vv, 0, 2, 1, 3)),
+                               ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, S, H));
+
+    const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+    ggml_tensor* fa = ggml_flash_attn_ext(ctx, qr, kr, vf, nullptr, sc, 0.0f, 0.0f);
+    ggml_tensor* flat = ggml_reshape_2d(ctx, fa, C, S);
+    ggml_tensor* cat1 = ggml_concat(ctx, flat, extra_tok, 1);
+    ggml_tensor* out = ggml_concat(ctx, cat1, extra_ch, 0);
+
+    auto qkv_v = rand_vec(rng, static_cast<size_t>(S) * 3 * C, -1.0f, 1.0f);
+    auto ang_v = rand_vec(rng, static_cast<size_t>(S) * half_R, -3.14f, 3.14f);
+    auto etok_v = rand_vec(rng, static_cast<size_t>(4) * C, -0.5f, 0.5f);
+    auto ech_v = rand_vec(rng, static_cast<size_t>(S + 4) * 32, -0.5f, 0.5f);
+
+    std::vector<float> got;
+    run_graph_and_read(dev, ctx, out, {{qkv, qkv_v}, {ang, ang_v}, {extra_tok, etok_v}, {extra_ch, ech_v}}, {}, got);
+
+    std::vector<float> q_ref(static_cast<size_t>(S) * C), k_ref(static_cast<size_t>(S) * C), v_ref(static_cast<size_t>(S) * C);
+    for (uint32_t s = 0; s < S; ++s) {
+        for (uint32_t h = 0; h < H; ++h) {
+            const size_t sb = (static_cast<size_t>(s) * H * 3u + h * 3u) * D;
+            const size_t db = (static_cast<size_t>(s) * H + h) * D;
+            std::memcpy(q_ref.data() + db, qkv_v.data() + sb + 0 * D, D * sizeof(float));
+            std::memcpy(k_ref.data() + db, qkv_v.data() + sb + 1 * D, D * sizeof(float));
+            std::memcpy(v_ref.data() + db, qkv_v.data() + sb + 2 * D, D * sizeof(float));
+        }
+    }
+    std::vector<float> cos_v(ang_v.size()), sin_v(ang_v.size());
+    for (size_t i = 0; i < ang_v.size(); ++i) {
+        cos_v[i] = std::cos(ang_v[i]);
+        sin_v[i] = std::sin(ang_v[i]);
+    }
+    auto attn_ref = cpu_ref_joint_attention(q_ref, k_ref, v_ref, S, S, H, H, D, sc,
+                                            nullptr, nullptr, 1e-5f,
+                                            cos_v.data(), sin_v.data(), cos_v.data(), sin_v.data(),
+                                            R, /*rope_interleaved=*/false, nullptr, /*unweighted_qk_norm=*/true);
+    std::vector<float> ref((S + 4) * (C + 32), 0.0f);
+    for (uint32_t r = 0; r < S + 4; ++r) {
+        const float* lhs = (r < S) ? (attn_ref.data() + r * C) : (etok_v.data() + (r - S) * C);
+        std::memcpy(ref.data() + r * (C + 32), lhs, C * sizeof(float));
+        std::memcpy(ref.data() + r * (C + 32) + C, ech_v.data() + r * 32, 32 * sizeof(float));
+    }
+    assert_close(ref, got, 5e-2f, "sd_p2_partial_neox_rope_unweighted_qknorm_and_concat_dim01");
+    ggml_free(ctx);
+}
+
+TEST_CASE(sd_p2_conv1d_gemm_dilated_bias_parity) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+    ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+
+    // Dilated 1D Conv (IC=32, OC=32, K=3, stride=1, pad=3, dilation=3, N=2, L=48) + channel bias
+    const int64_t IC = 32, OC = 32, KW = 3, L = 48, N = 2;
+    const int s0 = 1, p0 = 3, d0 = 3;
+    ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, L, IC, N);
+    ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, KW, IC, OC);
+    ggml_tensor* b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, OC);
+
+    ggml_tensor* y = ggml_conv_1d(ctx, w, x, s0, p0, d0);
+    ggml_tensor* out = ggml_add(ctx, y, ggml_reshape_4d(ctx, b, 1, OC, 1, 1));
+
+    auto xv = rand_vec(rng, static_cast<size_t>(N * IC * L), -1.0f, 1.0f);
+    auto wf = rand_vec(rng, static_cast<size_t>(OC * IC * KW), -0.3f, 0.3f);
+    auto bv = rand_vec(rng, static_cast<size_t>(OC), -0.5f, 0.5f);
+    std::vector<ggml_fp16_t> wh(wf.size());
+    for (size_t i = 0; i < wf.size(); ++i) {
+        wh[i] = ggml_fp32_to_fp16(wf[i]);
+        wf[i] = ggml_fp16_to_fp32(wh[i]);
+    }
+
+    std::vector<float> got;
+    run_graph_and_read(dev, ctx, out, {{x, xv}, {b, bv}}, {{w, wh}}, got);
+
+    const int64_t OL = y->ne[0];
+    ASSERT_EQ(OL, L);
+    std::vector<float> ref(static_cast<size_t>(N * OC * OL), 0.0f);
+    for (int64_t n = 0; n < N; ++n) {
+        for (int64_t oc = 0; oc < OC; ++oc) {
+            for (int64_t ol = 0; ol < OL; ++ol) {
+                double acc = bv[static_cast<size_t>(oc)];
+                for (int64_t ic = 0; ic < IC; ++ic) {
+                    for (int64_t kw = 0; kw < KW; ++kw) {
+                        const int64_t ix = ol * s0 + kw * d0 - p0;
+                        if (ix < 0 || ix >= L) continue;
+                        acc += static_cast<double>(xv[static_cast<size_t>((n * IC + ic) * L + ix)]) *
+                               static_cast<double>(wf[static_cast<size_t>((oc * IC + ic) * KW + kw)]);
+                    }
+                }
+                ref[static_cast<size_t>((n * OC + oc) * OL + ol)] = static_cast<float>(acc);
+            }
+        }
+    }
+    assert_close(ref, got, 6e-2f, "sd_p2_conv1d_gemm_dilated_bias_parity");
+    ggml_free(ctx);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

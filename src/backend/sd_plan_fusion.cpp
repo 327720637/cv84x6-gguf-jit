@@ -9,31 +9,34 @@ namespace cv84x6::backend::sd_exec {
 
 namespace {
 
-// Peel single-consumer/safe nodes belonging to an expanded 2x2 PE RoPE subgraph.
-// Returns true if pe_src resolves to a contiguous [2, 2, half_D, S_pe] F32 leaf (or VIEW+CONT slice).
-bool extract_pe_leaf(const ggml_tensor* pe_src, uint32_t half_d, uint32_t S,
-                     const ggml_tensor*& out_leaf, uint32_t& out_tok_off) {
+// Resolve pe_src to a contiguous [2, 2, half_d, S_pe] F32 tensor (graph leaf OR computed node,
+// optionally wrapped in VIEW + CONT token-range slice).
+bool extract_pe_tensor(const ggml_tensor* pe_src, uint32_t half_d, uint32_t S,
+                       const ggml_tensor*& out_pe, uint32_t& out_tok_off) {
     if (!pe_src || pe_src->type != GGML_TYPE_F32) return false;
     const ggml_tensor* cur = pe_src;
     if (cur->op == GGML_OP_CONT && cur->src[0]) cur = cur->src[0];
     uint64_t byte_off = 0;
-    if (cur->op == GGML_OP_VIEW && cur->src[0]) {
+    if (cur->op == GGML_OP_VIEW && cur->src[0] &&
+        cur->src[0]->ne[0] == 2 && cur->src[0]->ne[1] == 2 &&
+        cur->src[0]->ne[2] == static_cast<int64_t>(half_d)) {
         byte_off = cur->view_offs;
         cur = cur->src[0];
     }
-    if (cur->op != GGML_OP_NONE || cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) return false;
+    if (cur->type != GGML_TYPE_F32 || !ggml_is_contiguous(cur)) return false;
     if (cur->ne[0] != 2 || cur->ne[1] != 2 || cur->ne[2] != static_cast<int64_t>(half_d)) return false;
     const uint64_t tok_bytes = static_cast<uint64_t>(4u) * half_d * sizeof(float);
     if ((byte_off % tok_bytes) != 0) return false;
     const uint32_t tok_off = static_cast<uint32_t>(byte_off / tok_bytes);
     if (tok_off + S > static_cast<uint32_t>(cur->ne[3])) return false;
-    out_leaf = cur;
+    out_pe = cur;
     out_tok_off = tok_off;
     return true;
 }
 
 // Trace a single-branch Q or K input to FLASH_ATTN_EXT back to either:
 //   - a strided slice of a packed QKV tensor [H_total*D, S, 1, 1] (with optional QK-RMSNorm + 3D PE RoPE), or
+//   - a head-interleaved packed QKV tensor [3*D, H, S, B] (with optional unweighted QK-RMSNorm + partial NeoX RoPE), or
 //   - a token-major [H*D, S, B, 1] tensor wrapped in RESHAPE -> PERMUTE(0,2,1) -> CONT/CPY.
 struct AttnBranchTrace {
     const ggml_tensor* src_tensor = nullptr;
@@ -43,12 +46,16 @@ struct AttnBranchTrace {
     uint32_t seq = 0;
     uint32_t head_dim = 0;
     uint32_t row_stride = 0;
+    uint32_t head_stride = 0;
     uint32_t col_offset = 0;
     float absorbed_scale = 1.0f;
     bool has_norm = false;
+    bool has_norm_weight = true;
     float norm_eps = 1e-6f;
     const ggml_tensor* norm_w = nullptr;
     bool has_rope = false;
+    bool rope_interleaved = true;
+    uint32_t rot_dim = 0;
     const ggml_tensor* pe_leaf = nullptr;
     uint32_t pe_tok_offset = 0;
     std::vector<int> owned;
@@ -56,131 +63,316 @@ struct AttnBranchTrace {
 
 } // namespace
 
-bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* reshape_out, PeRopeMatch& out) const {
-    // Matches expanded 2x2 complex rotation on [D, S, H, 1]:
-    //   x [D, S, H, 1] -> RESHAPE([2, D/2, S, H]) -> PERMUTE(3,0,1,2) [D/2, S, H, 2] -> CONT
-    //     -> even = REPEAT(RESHAPE(VIEW(0)))  * pe_col0
-    //     -> odd  = REPEAT(RESHAPE(VIEW(1)))  * pe_col1
-    //   ADD(mul0, mul1) -> RESHAPE([D, S, H, 1])
-    if (!reshape_out || reshape_out->op != GGML_OP_RESHAPE || reshape_out->type != GGML_TYPE_F32 ||
-        reshape_out->ne[3] != 1) {
-        return false;
-    }
+bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out) const {
+    if (!root || root->type != GGML_TYPE_F32 || root->ne[3] != 1) return false;
     int r_idx = -1;
-    if (!is_unclaimed_node(reshape_out, r_idx)) return false;
+    if (!is_unclaimed_node(root, r_idx)) return false;
 
-    const uint32_t D = static_cast<uint32_t>(reshape_out->ne[0]);
-    const uint32_t S = static_cast<uint32_t>(reshape_out->ne[1]);
-    const uint32_t H = static_cast<uint32_t>(reshape_out->ne[2]);
+    const uint32_t D = static_cast<uint32_t>(root->ne[0]);
+    const uint32_t S = static_cast<uint32_t>(root->ne[1]);
+    const uint32_t H = static_cast<uint32_t>(root->ne[2]);
     if (D < 16u || (D % 8u) != 0 || S == 0 || H == 0) return false;
-    const uint32_t half_d = D / 2u;
 
-    const ggml_tensor* add_n = reshape_out->src[0];
-    int add_idx = -1;
-    if (!add_n || add_n->op != GGML_OP_ADD || !is_unclaimed_node(add_n, add_idx) || use_count(add_n) != 1) {
+    // ------------------------------------------------------------------------
+    // Pattern A: Interleaved full PE RoPE -> RESHAPE([D, S, H, 1])
+    //   x [D, S, H, 1] -> RESHAPE([2, D/2, S, H]) -> PERMUTE(3,0,1,2) -> CONT
+    //     -> even = REPEAT(RESHAPE(VIEW(0))) * pe_col0
+    //     -> odd  = REPEAT(RESHAPE(VIEW(1))) * pe_col1
+    //   ADD(mul0, mul1) -> RESHAPE([D, S, H, 1])
+    // ------------------------------------------------------------------------
+    if (root->op == GGML_OP_RESHAPE) {
+        const uint32_t half_d = D / 2u;
+        const ggml_tensor* add_n = root->src[0];
+        int add_idx = -1;
+        if (!add_n || add_n->op != GGML_OP_ADD || !is_unclaimed_node(add_n, add_idx) || use_count(add_n) != 1) {
+            return false;
+        }
+        if (add_n->ne[0] != 2 || add_n->ne[1] != static_cast<int64_t>(half_d) ||
+            add_n->ne[2] != static_cast<int64_t>(S) || add_n->ne[3] != static_cast<int64_t>(H)) {
+            return false;
+        }
+
+        const ggml_tensor* mul0 = add_n->src[0];
+        const ggml_tensor* mul1 = add_n->src[1];
+        int mul0_idx = -1, mul1_idx = -1;
+        if (!mul0 || !mul1 || mul0->op != GGML_OP_MUL || mul1->op != GGML_OP_MUL ||
+            !is_unclaimed_node(mul0, mul0_idx) || !is_unclaimed_node(mul1, mul1_idx) ||
+            use_count(mul0) != 1 || use_count(mul1) != 1) {
+            return false;
+        }
+
+        auto parse_x_half = [&](const ggml_tensor* rep, const ggml_tensor*& x_cont_out,
+                                uint64_t& view_off_out, std::vector<int>& nodes) -> bool {
+            int rep_i = -1, rsh_i = -1, vw_i = -1;
+            if (!rep || rep->op != GGML_OP_REPEAT || !is_unclaimed_node(rep, rep_i) || use_count(rep) != 1) return false;
+            const ggml_tensor* rsh = rep->src[0];
+            if (!rsh || rsh->op != GGML_OP_RESHAPE || !is_unclaimed_node(rsh, rsh_i) || use_count(rsh) != 1) return false;
+            const ggml_tensor* vw = rsh->src[0];
+            if (!vw || vw->op != GGML_OP_VIEW || !is_unclaimed_node(vw, vw_i) || use_count(vw) != 1) return false;
+            x_cont_out = vw->src[0];
+            view_off_out = vw->view_offs;
+            nodes.push_back(rep_i);
+            nodes.push_back(rsh_i);
+            nodes.push_back(vw_i);
+            return x_cont_out != nullptr;
+        };
+
+        const ggml_tensor* x_cont0 = nullptr;
+        const ggml_tensor* x_cont1 = nullptr;
+        uint64_t x_off0 = 0, x_off1 = 0;
+        std::vector<int> owned{r_idx, add_idx, mul0_idx, mul1_idx};
+        if (!parse_x_half(mul0->src[0], x_cont0, x_off0, owned) ||
+            !parse_x_half(mul1->src[0], x_cont1, x_off1, owned) ||
+            x_cont0 != x_cont1) {
+            return false;
+        }
+        const uint64_t expected_x_half_bytes = static_cast<uint64_t>(half_d) * S * H * sizeof(float);
+        if (x_off0 != 0 || x_off1 != expected_x_half_bytes) return false;
+
+        int xc_i = -1, xp_i = -1, xr_i = -1;
+        if (!is_unclaimed_node(x_cont0, xc_i) || x_cont0->op != GGML_OP_CONT || use_count(x_cont0) != 2) return false;
+        const ggml_tensor* x_perm = x_cont0->src[0];
+        if (!x_perm || x_perm->op != GGML_OP_PERMUTE || !is_unclaimed_node(x_perm, xp_i) || use_count(x_perm) != 1) return false;
+        if (op_param_i32(x_perm, 0) != 3 || op_param_i32(x_perm, 1) != 0 ||
+            op_param_i32(x_perm, 2) != 1 || op_param_i32(x_perm, 3) != 2) {
+            return false;
+        }
+        const ggml_tensor* x_rsh = x_perm->src[0];
+        if (!x_rsh || x_rsh->op != GGML_OP_RESHAPE || !is_unclaimed_node(x_rsh, xr_i) || use_count(x_rsh) != 1) return false;
+        if (!x_rsh->src[0] || x_rsh->src[0]->ne[0] != static_cast<int64_t>(D) ||
+            x_rsh->src[0]->ne[1] != static_cast<int64_t>(S) ||
+            x_rsh->src[0]->ne[2] != static_cast<int64_t>(H) ||
+            x_rsh->src[0]->ne[3] != 1) {
+            return false;
+        }
+        owned.push_back(xc_i);
+        owned.push_back(xp_i);
+        owned.push_back(xr_i);
+
+        const ggml_tensor* pe_v0 = mul0->src[1];
+        const ggml_tensor* pe_v1 = mul1->src[1];
+        int pv0_i = -1, pv1_i = -1;
+        if (!pe_v0 || !pe_v1 || pe_v0->op != GGML_OP_VIEW || pe_v1->op != GGML_OP_VIEW ||
+            pe_v0->src[0] != pe_v1->src[0] || !pe_v0->src[0]) {
+            return false;
+        }
+        const uint64_t expected_pe_half_bytes = static_cast<uint64_t>(2u) * half_d * S * sizeof(float);
+        if (pe_v0->view_offs != 0 || pe_v1->view_offs != expected_pe_half_bytes) return false;
+        const ggml_tensor* pe_cont = pe_v0->src[0];
+        if (pe_cont->op != GGML_OP_CONT || !pe_cont->src[0]) return false;
+        const ggml_tensor* pe_perm = pe_cont->src[0];
+        if (pe_perm->op != GGML_OP_PERMUTE || !pe_perm->src[0] ||
+            op_param_i32(pe_perm, 0) != 3 || op_param_i32(pe_perm, 1) != 0 ||
+            op_param_i32(pe_perm, 2) != 1 || op_param_i32(pe_perm, 3) != 2) {
+            return false;
+        }
+        const ggml_tensor* pe_leaf = nullptr;
+        uint32_t pe_tok_off = 0;
+        if (!extract_pe_tensor(pe_perm->src[0], half_d, S, pe_leaf, pe_tok_off)) return false;
+
+        if (is_unclaimed_node(pe_v0, pv0_i) && use_count(pe_v0) == 1) owned.push_back(pv0_i);
+        if (is_unclaimed_node(pe_v1, pv1_i) && use_count(pe_v1) == 1) owned.push_back(pv1_i);
+        int pc_i = -1, pp_i = -1;
+        if (is_unclaimed_node(pe_cont, pc_i) && use_count(pe_cont) == 2) {
+            owned.push_back(pc_i);
+            if (is_unclaimed_node(pe_perm, pp_i) && use_count(pe_perm) == 1) owned.push_back(pp_i);
+        }
+
+        out.input = x_rsh->src[0];
+        out.pe_leaf = pe_leaf;
+        out.pe_tok_offset = pe_tok_off;
+        out.D = D;
+        out.rot_dim = D;
+        out.S = S;
+        out.H = H;
+        out.interleaved = true;
+        out.input_is_token_major = false;
+        out.owned = std::move(owned);
+        return true;
+    }
+
+    if (root->op != GGML_OP_CONCAT || op_param_i32(root, 0) != 0 || !root->src[0] || !root->src[1]) {
         return false;
     }
-    if (add_n->ne[0] != 2 || add_n->ne[1] != static_cast<int64_t>(half_d) ||
-        add_n->ne[2] != static_cast<int64_t>(S) || add_n->ne[3] != static_cast<int64_t>(H)) {
-        return false;
+
+    // ------------------------------------------------------------------------
+    // Pattern B: NeoX half-split full PE RoPE -> CONCAT(part_0, part_1, dim=0)
+    //   part_0 = SUB(MUL(x_0, cos), MUL(x_1, sin))
+    //   part_1 = ADD(MUL(x_0, sin), MUL(x_1, cos))
+    //   x_0 = VIEW(x, [D/2, S, H], off=0), x_1 = VIEW(x, [D/2, S, H], off=(D/2)*4)
+    //   pe_2 = CONT(PERMUTE(pe, 2, 3, 0, 1))
+    //   cos = VIEW(pe_2, [D/2, S], off=0), sin = VIEW(pe_2, [D/2, S], off=pe_2->nb[3])
+    // ------------------------------------------------------------------------
+    const ggml_tensor* p0 = root->src[0];
+    const ggml_tensor* p1 = root->src[1];
+    if (p0->op == GGML_OP_SUB && p1->op == GGML_OP_ADD &&
+        p0->ne[0] == static_cast<int64_t>(D / 2u) && p1->ne[0] == static_cast<int64_t>(D / 2u)) {
+        const uint32_t half_d = D / 2u;
+        int p0_i = -1, p1_i = -1;
+        if (!is_unclaimed_node(p0, p0_i) || !is_unclaimed_node(p1, p1_i) ||
+            use_count(p0) != 1 || use_count(p1) != 1) {
+            return false;
+        }
+        const ggml_tensor* m00 = p0->src[0];
+        const ggml_tensor* m01 = p0->src[1];
+        const ggml_tensor* m10 = p1->src[0];
+        const ggml_tensor* m11 = p1->src[1];
+        int m00_i = -1, m01_i = -1, m10_i = -1, m11_i = -1;
+        if (!m00 || !m01 || !m10 || !m11 ||
+            m00->op != GGML_OP_MUL || m01->op != GGML_OP_MUL ||
+            m10->op != GGML_OP_MUL || m11->op != GGML_OP_MUL ||
+            !is_unclaimed_node(m00, m00_i) || !is_unclaimed_node(m01, m01_i) ||
+            !is_unclaimed_node(m10, m10_i) || !is_unclaimed_node(m11, m11_i) ||
+            use_count(m00) != 1 || use_count(m01) != 1 || use_count(m10) != 1 || use_count(m11) != 1) {
+            return false;
+        }
+        const ggml_tensor* x0 = m00->src[0];
+        const ggml_tensor* cos_t = m00->src[1];
+        const ggml_tensor* x1 = m01->src[0];
+        const ggml_tensor* sin_t = m01->src[1];
+        // part_1 = x_0 * sin + x_1 * cos (accept either operand order on ADD)
+        const bool p1_ok = ((m10->src[0] == x0 && m10->src[1] == sin_t && m11->src[0] == x1 && m11->src[1] == cos_t) ||
+                            (m10->src[0] == x1 && m10->src[1] == cos_t && m11->src[0] == x0 && m11->src[1] == sin_t));
+        if (!p1_ok || !x0 || !x1 || !cos_t || !sin_t) return false;
+        int x0_i = -1, x1_i = -1;
+        if (x0->op != GGML_OP_VIEW || x1->op != GGML_OP_VIEW ||
+            x0->src[0] != x1->src[0] || !x0->src[0] ||
+            !is_unclaimed_node(x0, x0_i) || !is_unclaimed_node(x1, x1_i) ||
+            use_count(x0) != 2 || use_count(x1) != 2) {
+            return false;
+        }
+        const ggml_tensor* x_src = x0->src[0];
+        if (x_src->ne[0] != static_cast<int64_t>(D) || x_src->ne[1] != static_cast<int64_t>(S) ||
+            x_src->ne[2] != static_cast<int64_t>(H) || x_src->ne[3] != 1 ||
+            x0->view_offs != 0 || x1->view_offs != static_cast<uint64_t>(half_d) * sizeof(float)) {
+            return false;
+        }
+        if (cos_t->op != GGML_OP_VIEW || sin_t->op != GGML_OP_VIEW ||
+            cos_t->src[0] != sin_t->src[0] || !cos_t->src[0]) {
+            return false;
+        }
+        const ggml_tensor* pe2 = cos_t->src[0];
+        if (pe2->op != GGML_OP_CONT || !pe2->src[0] ||
+            cos_t->view_offs != 0 || sin_t->view_offs != pe2->nb[3]) {
+            return false;
+        }
+        const ggml_tensor* pe_perm = pe2->src[0];
+        if (pe_perm->op != GGML_OP_PERMUTE || !pe_perm->src[0] ||
+            op_param_i32(pe_perm, 0) != 2 || op_param_i32(pe_perm, 1) != 3 ||
+            op_param_i32(pe_perm, 2) != 0 || op_param_i32(pe_perm, 3) != 1) {
+            return false;
+        }
+        const ggml_tensor* pe_leaf = nullptr;
+        uint32_t pe_tok_off = 0;
+        if (!extract_pe_tensor(pe_perm->src[0], half_d, S, pe_leaf, pe_tok_off)) return false;
+
+        std::vector<int> owned{r_idx, p0_i, p1_i, m00_i, m01_i, m10_i, m11_i, x0_i, x1_i};
+        int ci = -1, si = -1, pe2_i = -1, pp_i = -1;
+        if (is_unclaimed_node(cos_t, ci) && use_count(cos_t) == 2) owned.push_back(ci);
+        if (is_unclaimed_node(sin_t, si) && use_count(sin_t) == 2) owned.push_back(si);
+        if (is_unclaimed_node(pe2, pe2_i) && use_count(pe2) == 2) {
+            owned.push_back(pe2_i);
+            if (is_unclaimed_node(pe_perm, pp_i) && use_count(pe_perm) == 1) owned.push_back(pp_i);
+        }
+
+        out.input = x_src;
+        out.pe_leaf = pe_leaf;
+        out.pe_tok_offset = pe_tok_off;
+        out.D = D;
+        out.rot_dim = D;
+        out.S = S;
+        out.H = H;
+        out.interleaved = false;
+        out.input_is_token_major = false;
+        out.owned = std::move(owned);
+        return true;
     }
 
-    const ggml_tensor* mul0 = add_n->src[0];
-    const ggml_tensor* mul1 = add_n->src[1];
-    int mul0_idx = -1, mul1_idx = -1;
-    if (!mul0 || !mul1 || mul0->op != GGML_OP_MUL || mul1->op != GGML_OP_MUL ||
-        !is_unclaimed_node(mul0, mul0_idx) || !is_unclaimed_node(mul1, mul1_idx) ||
-        use_count(mul0) != 1 || use_count(mul1) != 1) {
-        return false;
+    // ------------------------------------------------------------------------
+    // Pattern C: Partial PE RoPE wrapper -> CONCAT(rotated, tail, dim=0)
+    //   rotated = Pattern A or B on CONT(PERMUTE(slice_rot, 0,2,1,3))
+    //   tail    = RESHAPE(CONT(PERMUTE(slice_tail, 0,2,1,3)))
+    //   slice_rot  = [CONT(]VIEW(x_in, [R, H, S, 1], off=0)[)]
+    //   slice_tail = [CONT(]VIEW(x_in, [D-R, H, S, 1], off=R*4)[)]
+    // ------------------------------------------------------------------------
+    if (p0->ne[0] < static_cast<int64_t>(D) && (p0->ne[0] % 8) == 0 && p0->ne[0] >= 16 &&
+        use_count(p0) == 1 && use_count(p1) == 1) {
+        PeRopeMatch sub;
+        if (!try_match_pe_rope(p0, sub) || sub.input_is_token_major) return false;
+        const uint32_t R = sub.rot_dim;
+        if (R != static_cast<uint32_t>(p0->ne[0]) || sub.S != S || sub.H != H) return false;
+
+        std::vector<int> extra{r_idx};
+        auto unwrap_perm_slice = [&](const ggml_tensor* hm, uint32_t expected_w, uint64_t expected_off,
+                                     int expected_cont_uses, const ggml_tensor*& out_x_in) -> bool {
+            const ggml_tensor* cur = hm;
+            int idx = -1;
+            if (cur && cur->op == GGML_OP_RESHAPE && cur->src[0] &&
+                is_unclaimed_node(cur, idx) && use_count(cur) == 1) {
+                extra.push_back(idx);
+                cur = cur->src[0];
+            }
+            if (!cur || cur->op != GGML_OP_CONT || !cur->src[0] ||
+                !is_unclaimed_node(cur, idx) || use_count(cur) != expected_cont_uses) {
+                return false;
+            }
+            extra.push_back(idx);
+            const ggml_tensor* pm = cur->src[0];
+            if (!pm || pm->op != GGML_OP_PERMUTE || !pm->src[0] ||
+                !is_unclaimed_node(pm, idx) || use_count(pm) != 1 ||
+                op_param_i32(pm, 0) != 0 || op_param_i32(pm, 1) != 2 ||
+                op_param_i32(pm, 2) != 1 || op_param_i32(pm, 3) != 3) {
+                return false;
+            }
+            extra.push_back(idx);
+            const ggml_tensor* sl = pm->src[0];
+            if (sl && sl->op == GGML_OP_CONT && sl->src[0] &&
+                is_unclaimed_node(sl, idx) && use_count(sl) == 1) {
+                extra.push_back(idx);
+                sl = sl->src[0];
+            }
+            if (!sl || sl->op != GGML_OP_VIEW || !sl->src[0] ||
+                !is_unclaimed_node(sl, idx) || use_count(sl) != 1 ||
+                sl->ne[0] != static_cast<int64_t>(expected_w) ||
+                sl->ne[1] != static_cast<int64_t>(H) ||
+                sl->ne[2] != static_cast<int64_t>(S) ||
+                sl->ne[3] != 1 ||
+                sl->view_offs != expected_off) {
+                return false;
+            }
+            extra.push_back(idx);
+            out_x_in = sl->src[0];
+            return out_x_in != nullptr;
+        };
+
+        const ggml_tensor* x_rot_in = nullptr;
+        const ggml_tensor* x_tail_in = nullptr;
+        const int rot_cont_uses = sub.interleaved ? 1 : 2;
+        if (!unwrap_perm_slice(sub.input, R, 0ULL, rot_cont_uses, x_rot_in) ||
+            !unwrap_perm_slice(p1, D - R, static_cast<uint64_t>(R) * sizeof(float), 1, x_tail_in) ||
+            x_rot_in != x_tail_in ||
+            x_rot_in->ne[0] != static_cast<int64_t>(D) ||
+            x_rot_in->ne[1] != static_cast<int64_t>(H) ||
+            x_rot_in->ne[2] != static_cast<int64_t>(S) ||
+            x_rot_in->ne[3] != 1) {
+            return false;
+        }
+
+        out.input = x_rot_in;
+        out.pe_leaf = sub.pe_leaf;
+        out.pe_tok_offset = sub.pe_tok_offset;
+        out.D = D;
+        out.rot_dim = R;
+        out.S = S;
+        out.H = H;
+        out.interleaved = sub.interleaved;
+        out.input_is_token_major = true;
+        out.owned = std::move(sub.owned);
+        out.owned.insert(out.owned.end(), extra.begin(), extra.end());
+        return true;
     }
 
-    auto parse_x_half = [&](const ggml_tensor* rep, const ggml_tensor*& x_cont_out,
-                            uint64_t& view_off_out, std::vector<int>& nodes) -> bool {
-        int rep_i = -1, rsh_i = -1, vw_i = -1;
-        if (!rep || rep->op != GGML_OP_REPEAT || !is_unclaimed_node(rep, rep_i) || use_count(rep) != 1) return false;
-        const ggml_tensor* rsh = rep->src[0];
-        if (!rsh || rsh->op != GGML_OP_RESHAPE || !is_unclaimed_node(rsh, rsh_i) || use_count(rsh) != 1) return false;
-        const ggml_tensor* vw = rsh->src[0];
-        if (!vw || vw->op != GGML_OP_VIEW || !is_unclaimed_node(vw, vw_i) || use_count(vw) != 1) return false;
-        x_cont_out = vw->src[0];
-        view_off_out = vw->view_offs;
-        nodes.push_back(rep_i);
-        nodes.push_back(rsh_i);
-        nodes.push_back(vw_i);
-        return x_cont_out != nullptr;
-    };
-
-    const ggml_tensor* x_cont0 = nullptr;
-    const ggml_tensor* x_cont1 = nullptr;
-    uint64_t x_off0 = 0, x_off1 = 0;
-    std::vector<int> owned{r_idx, add_idx, mul0_idx, mul1_idx};
-    if (!parse_x_half(mul0->src[0], x_cont0, x_off0, owned) ||
-        !parse_x_half(mul1->src[0], x_cont1, x_off1, owned) ||
-        x_cont0 != x_cont1) {
-        return false;
-    }
-    const uint64_t expected_x_half_bytes = static_cast<uint64_t>(half_d) * S * H * sizeof(float);
-    if (x_off0 != 0 || x_off1 != expected_x_half_bytes) return false;
-
-    int xc_i = -1, xp_i = -1, xr_i = -1;
-    if (!is_unclaimed_node(x_cont0, xc_i) || x_cont0->op != GGML_OP_CONT || use_count(x_cont0) != 2) return false;
-    const ggml_tensor* x_perm = x_cont0->src[0];
-    if (!x_perm || x_perm->op != GGML_OP_PERMUTE || !is_unclaimed_node(x_perm, xp_i) || use_count(x_perm) != 1) return false;
-    if (op_param_i32(x_perm, 0) != 3 || op_param_i32(x_perm, 1) != 0 ||
-        op_param_i32(x_perm, 2) != 1 || op_param_i32(x_perm, 3) != 2) {
-        return false;
-    }
-    const ggml_tensor* x_rsh = x_perm->src[0];
-    if (!x_rsh || x_rsh->op != GGML_OP_RESHAPE || !is_unclaimed_node(x_rsh, xr_i) || use_count(x_rsh) != 1) return false;
-    if (!x_rsh->src[0] || x_rsh->src[0]->ne[0] != static_cast<int64_t>(D) ||
-        x_rsh->src[0]->ne[1] != static_cast<int64_t>(S) ||
-        x_rsh->src[0]->ne[2] != static_cast<int64_t>(H) ||
-        x_rsh->src[0]->ne[3] != 1) {
-        return false;
-    }
-    owned.push_back(xc_i);
-    owned.push_back(xp_i);
-    owned.push_back(xr_i);
-
-    // Verify PE views [2, half_d, S, 1] at offsets 0 and 2*half_d*S*4 from PERMUTE(3,0,1,2)->CONT of PE
-    const ggml_tensor* pe_v0 = mul0->src[1];
-    const ggml_tensor* pe_v1 = mul1->src[1];
-    int pv0_i = -1, pv1_i = -1;
-    if (!pe_v0 || !pe_v1 || pe_v0->op != GGML_OP_VIEW || pe_v1->op != GGML_OP_VIEW ||
-        pe_v0->src[0] != pe_v1->src[0] || !pe_v0->src[0]) {
-        return false;
-    }
-    const uint64_t expected_pe_half_bytes = static_cast<uint64_t>(2u) * half_d * S * sizeof(float);
-    if (pe_v0->view_offs != 0 || pe_v1->view_offs != expected_pe_half_bytes) return false;
-    const ggml_tensor* pe_cont = pe_v0->src[0];
-    if (pe_cont->op != GGML_OP_CONT || !pe_cont->src[0]) return false;
-    const ggml_tensor* pe_perm = pe_cont->src[0];
-    if (pe_perm->op != GGML_OP_PERMUTE || !pe_perm->src[0] ||
-        op_param_i32(pe_perm, 0) != 3 || op_param_i32(pe_perm, 1) != 0 ||
-        op_param_i32(pe_perm, 2) != 1 || op_param_i32(pe_perm, 3) != 2) {
-        return false;
-    }
-    const ggml_tensor* pe_leaf = nullptr;
-    uint32_t pe_tok_off = 0;
-    if (!extract_pe_leaf(pe_perm->src[0], half_d, S, pe_leaf, pe_tok_off)) return false;
-
-    // Claim PE prep nodes only when exclusively used by this RoPE instance
-    if (is_unclaimed_node(pe_v0, pv0_i) && use_count(pe_v0) == 1) owned.push_back(pv0_i);
-    if (is_unclaimed_node(pe_v1, pv1_i) && use_count(pe_v1) == 1) owned.push_back(pv1_i);
-    int pc_i = -1, pp_i = -1;
-    if (is_unclaimed_node(pe_cont, pc_i) && use_count(pe_cont) == 2) {
-        owned.push_back(pc_i);
-        if (is_unclaimed_node(pe_perm, pp_i) && use_count(pe_perm) == 1) owned.push_back(pp_i);
-    }
-
-    out.input = x_rsh->src[0];
-    out.pe_leaf = pe_leaf;
-    out.pe_tok_offset = pe_tok_off;
-    out.D = D;
-    out.S = S;
-    out.H = H;
-    out.owned = std::move(owned);
-    return true;
+    return false;
 }
 
 void SegmentPlanner::match_standalone_rope(int i, const ggml_tensor* n) {
@@ -195,8 +387,10 @@ void SegmentPlanner::match_standalone_rope(int i, const ggml_tensor* n) {
     seg.rope_pe_tok_offset = rm.pe_tok_offset;
     seg.rope_n_heads = rm.H;
     seg.rope_head_dim = rm.D;
+    seg.rope_rot_dim = rm.rot_dim;
     seg.rope_seq = rm.S;
-    seg.rope_head_major = true;
+    seg.rope_interleaved = rm.interleaved;
+    seg.rope_head_major = !rm.input_is_token_major;
     claim(seg, rm.owned);
 }
 
@@ -262,21 +456,25 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             cur = cur->src[0];
         }
 
-        // 3. Optional expanded 2x2 PE 3D RoPE subgraph (Q / K)
-        if (allow_rope_norm && cur && cur->op == GGML_OP_RESHAPE) {
+        // 3. Optional expanded 2x2 PE RoPE subgraph (interleaved, NeoX half-split, or partial)
+        bool rope_unwrapped_to_token_major = false;
+        if (allow_rope_norm && cur && (cur->op == GGML_OP_RESHAPE || cur->op == GGML_OP_CONCAT)) {
             PeRopeMatch rm;
             if (uses[cur] == 1 && try_match_pe_rope(cur, rm)) {
                 tr.has_rope = true;
+                tr.rope_interleaved = rm.interleaved;
+                tr.rot_dim = rm.rot_dim;
                 tr.pe_leaf = rm.pe_leaf;
                 tr.pe_tok_offset = rm.pe_tok_offset;
+                rope_unwrapped_to_token_major = rm.input_is_token_major;
                 owned.insert(owned.end(), rm.owned.begin(), rm.owned.end());
                 cur = rm.input;
             }
         }
 
         // 4. Optional CONT <- PERMUTE(0, 2, 1, 3) (turning [D, H, S, B] token-major into [D, S, H, B] head-major)
-        const ggml_tensor* pre_perm = nullptr;
-        if (cur && cur->op == GGML_OP_CONT && cur->src[0] && cur->src[0]->op == GGML_OP_PERMUTE) {
+        const ggml_tensor* pre_perm = rope_unwrapped_to_token_major ? cur : nullptr;
+        if (!pre_perm && cur && cur->op == GGML_OP_CONT && cur->src[0] && cur->src[0]->op == GGML_OP_PERMUTE) {
             const ggml_tensor* pm = cur->src[0];
             if (op_param_i32(pm, 0) == 0 && op_param_i32(pm, 1) == 2 &&
                 op_param_i32(pm, 2) == 1 && op_param_i32(pm, 3) == 3 &&
@@ -288,7 +486,7 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
                     pre_perm = pm->src[0];
                 }
             }
-        } else if (cur && cur->op == GGML_OP_PERMUTE &&
+        } else if (!pre_perm && cur && cur->op == GGML_OP_PERMUTE &&
                    op_param_i32(cur, 0) == 0 && op_param_i32(cur, 1) == 2 &&
                    op_param_i32(cur, 2) == 1 && op_param_i32(cur, 3) == 3 &&
                    cur->src[0] && uses[cur] == 1) {
@@ -308,45 +506,66 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             pre_perm = pre_perm->src[0];
         }
 
-        // 5. Optional per-head QK-RMSNorm: RMS_NORM([D, H, S, 1]) -> MUL(w [D])
+        // 5. Optional per-head QK-RMSNorm: weighted (RMS_NORM -> MUL(w [D])) OR unweighted (RMS_NORM)
+        // Note: partial PE RoPE slices pre_perm into two exclusive views (rot + tail), so its use count is 2.
+        const int expected_pre_perm_uses = rope_unwrapped_to_token_major ? 2 : 1;
         if (allow_rope_norm && pre_perm->op == GGML_OP_MUL && pre_perm->src[0] && pre_perm->src[1] &&
             pre_perm->src[0]->op == GGML_OP_RMS_NORM && pre_perm->src[0]->src[0] &&
             pre_perm->src[1]->ne[0] == static_cast<int64_t>(D) && ggml_nrows(pre_perm->src[1]) == 1 &&
             pre_perm->src[1]->type == GGML_TYPE_F32) {
             int mi = -1, ni = -1;
             if (is_unclaimed_node(pre_perm, mi) && is_unclaimed_node(pre_perm->src[0], ni) &&
-                uses[pre_perm] == 1 && uses[pre_perm->src[0]] == 1) {
+                uses[pre_perm] == expected_pre_perm_uses && uses[pre_perm->src[0]] == 1) {
                 owned.push_back(mi);
                 owned.push_back(ni);
                 tr.has_norm = true;
+                tr.has_norm_weight = true;
                 tr.norm_eps = op_param_f32(pre_perm->src[0], 0);
                 if (tr.norm_eps <= 0.0f) tr.norm_eps = 1e-6f;
                 tr.norm_w = pre_perm->src[1];
                 pre_perm = pre_perm->src[0]->src[0];
             }
+        } else if (allow_rope_norm && pre_perm->op == GGML_OP_RMS_NORM && pre_perm->src[0]) {
+            int ni = -1;
+            if (is_unclaimed_node(pre_perm, ni) && uses[pre_perm] == expected_pre_perm_uses) {
+                owned.push_back(ni);
+                tr.has_norm = true;
+                tr.has_norm_weight = false;
+                tr.norm_eps = op_param_f32(pre_perm, 0);
+                if (tr.norm_eps <= 0.0f) tr.norm_eps = 1e-6f;
+                tr.norm_w = nullptr;
+                pre_perm = pre_perm->src[0];
+            }
         }
 
         // 6. Optional CONT after strided QKV VIEW (V branch in Z-Image: VIEW([128,30,S]) -> CONT)
-        if (pre_perm->op == GGML_OP_CONT && pre_perm->src[0] && pre_perm->src[0]->op == GGML_OP_VIEW &&
-            take_if_exclusive(pre_perm)) {
-            pre_perm = pre_perm->src[0];
+        const int expected_src_uses = (!tr.has_norm && rope_unwrapped_to_token_major) ? 2 : 1;
+        if (pre_perm->op == GGML_OP_CONT && pre_perm->src[0] && pre_perm->src[0]->op == GGML_OP_VIEW) {
+            int ci = -1;
+            if (is_unclaimed_node(pre_perm, ci) && uses[pre_perm] == expected_src_uses) {
+                owned.push_back(ci);
+                pre_perm = pre_perm->src[0];
+            }
         }
 
-        // 7a. Strided slice VIEW([D, H, S, 1], off) of packed QKV RESHAPE([D, H_total, S, 1]) <- [H_total*D, S, 1, 1]
-        if (pre_perm->op == GGML_OP_VIEW && pre_perm->src[0] && pre_perm->ne[3] == 1 &&
-            pre_perm->nb[0] == sizeof(float) && pre_perm->nb[1] == static_cast<size_t>(D) * sizeof(float) &&
+        // 7a. Strided slice VIEW([D, H, S, B], off) of packed QKV (contiguous-per-part OR head-interleaved [3*D, H, S, B])
+        if (pre_perm->op == GGML_OP_VIEW && pre_perm->src[0] &&
+            (pre_perm->ne[3] == 1 || pre_perm->nb[3] == static_cast<size_t>(pre_perm->ne[2]) * pre_perm->nb[2]) &&
+            pre_perm->nb[0] == sizeof(float) &&
+            (pre_perm->nb[1] % sizeof(float)) == 0 && pre_perm->nb[1] >= static_cast<size_t>(D) * sizeof(float) &&
             (pre_perm->nb[2] % sizeof(float)) == 0 && (pre_perm->view_offs % sizeof(float)) == 0) {
             const ggml_tensor* qkv_base = pre_perm->src[0];
             const ggml_tensor* qkv_src = (qkv_base->op == GGML_OP_RESHAPE && qkv_base->src[0]) ? qkv_base->src[0] : qkv_base;
             if (qkv_src->type == GGML_TYPE_F32 && ggml_is_contiguous(qkv_src)) {
                 int vi = -1;
-                if (is_unclaimed_node(pre_perm, vi) && uses[pre_perm] == 1) owned.push_back(vi);
+                if (is_unclaimed_node(pre_perm, vi) && uses[pre_perm] == expected_src_uses) owned.push_back(vi);
                 tr.src_tensor = qkv_src;
                 tr.direct_token_major = true;
-                tr.batch = 1u;
+                tr.batch = static_cast<uint32_t>(pre_perm->ne[3]);
                 tr.n_heads = static_cast<uint32_t>(pre_perm->ne[1]);
                 tr.seq = static_cast<uint32_t>(pre_perm->ne[2]);
                 tr.row_stride = static_cast<uint32_t>(pre_perm->nb[2] / sizeof(float));
+                tr.head_stride = static_cast<uint32_t>(pre_perm->nb[1] / sizeof(float));
                 tr.col_offset = static_cast<uint32_t>(pre_perm->view_offs / sizeof(float));
                 tr.owned = std::move(owned);
                 return;
@@ -359,7 +578,7 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             pre_perm->ne[0] == static_cast<int64_t>(D) &&
             pre_perm->ne[1] * pre_perm->ne[3] == static_cast<int64_t>(root->ne[2]) * root->ne[3]) {
             int ri = -1;
-            if (is_unclaimed_node(pre_perm, ri) && uses[pre_perm] == 1) owned.push_back(ri);
+            if (is_unclaimed_node(pre_perm, ri) && uses[pre_perm] == expected_src_uses) owned.push_back(ri);
             tr.src_tensor = pre_perm->src[0];
             tr.direct_token_major = true;
             tr.batch = static_cast<uint32_t>(pre_perm->ne[3]);
@@ -399,8 +618,10 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
     bool direct_ok = tq.direct_token_major && tk.direct_token_major && tv.direct_token_major &&
                      tq.batch == tk.batch && tq.batch == tv.batch &&
                      tq.has_norm == tk.has_norm &&
+                     tq.has_norm_weight == tk.has_norm_weight &&
                      tq.has_rope == tk.has_rope &&
-                     (!tq.has_rope || (tq.pe_leaf == tk.pe_leaf && tq.pe_tok_offset == tk.pe_tok_offset)) &&
+                     (!tq.has_rope || (tq.pe_leaf == tk.pe_leaf && tq.pe_tok_offset == tk.pe_tok_offset &&
+                                       tq.rot_dim == tk.rot_dim && tq.rope_interleaved == tk.rope_interleaved)) &&
                      (tq.n_heads % tk.n_heads) == 0 && tk.n_heads == tv.n_heads &&
                      std::fabs(tv.absorbed_scale * post_scale - 1.0f) < 1e-4f;
 
@@ -486,34 +707,20 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
                 }
             }
         }
-        // Also claim shared PE VIEW->CONT if all its uses are inside owned!
+        // Also claim shared PE VIEW->CONT / PERMUTE->CONT->VIEW if all its uses are inside owned!
         if (tq.has_rope && tq.pe_leaf) {
+            const uint32_t half_r = (tq.rot_dim ? tq.rot_dim : D) / 2u;
             std::unordered_set<int> own_set(owned.begin(), owned.end());
-            for (int j = 0; j < n_nodes; ++j) {
-                if (own_set.count(j) || claimed[static_cast<size_t>(j)]) continue;
-                const ggml_tensor* cand = ggml_graph_node(cgraph, j);
-                if ((cand->op == GGML_OP_CONT || cand->op == GGML_OP_VIEW) &&
-                    cand->ne[0] == 2 && cand->ne[1] == 2 && cand->ne[2] == static_cast<int64_t>(D / 2u)) {
-                    // Check if every consumer of cand is already in own_set
-                    int total_u = uses[cand];
-                    int inside_u = 0;
-                    for (int oi : owned) {
-                        const ggml_tensor* on = ggml_graph_node(cgraph, oi);
-                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                            if (on->src[s] == cand) inside_u++;
-                        }
-                    }
-                    if (total_u > 0 && inside_u == total_u) {
-                        owned.push_back(j);
-                        own_set.insert(j);
-                    }
-                }
-            }
-            // Repeat once more so VIEW feeding CONT is also absorbed
-            for (int j = 0; j < n_nodes; ++j) {
-                if (own_set.count(j) || claimed[static_cast<size_t>(j)]) continue;
-                const ggml_tensor* cand = ggml_graph_node(cgraph, j);
-                if (cand->op == GGML_OP_VIEW && cand->src[0] == tq.pe_leaf) {
+            for (int pass = 0; pass < 3; ++pass) {
+                for (int j = 0; j < n_nodes; ++j) {
+                    if (own_set.count(j) || claimed[static_cast<size_t>(j)]) continue;
+                    const ggml_tensor* cand = ggml_graph_node(cgraph, j);
+                    const bool is_pe_helper =
+                        ((cand->op == GGML_OP_CONT || cand->op == GGML_OP_VIEW || cand->op == GGML_OP_PERMUTE) &&
+                         ((cand->ne[0] == 2 && cand->ne[1] == 2 && cand->ne[2] == static_cast<int64_t>(half_r)) ||
+                          (cand->ne[0] == static_cast<int64_t>(half_r) && cand->ne[1] == static_cast<int64_t>(S_q)) ||
+                          cand->src[0] == tq.pe_leaf));
+                    if (!is_pe_helper || cand == tq.pe_leaf) continue;
                     int total_u = uses[cand];
                     int inside_u = 0;
                     for (int oi : owned) {
@@ -545,15 +752,20 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
         seg.attn_q_row_stride = tq.row_stride;
         seg.attn_k_row_stride = tk.row_stride;
         seg.attn_v_row_stride = tv.row_stride;
+        seg.attn_q_head_stride = tq.head_stride;
+        seg.attn_k_head_stride = tk.head_stride;
+        seg.attn_v_head_stride = tv.head_stride;
         seg.attn_q_col_offset = tq.col_offset;
         seg.attn_k_col_offset = tk.col_offset;
         seg.attn_v_col_offset = tv.col_offset;
         seg.attn_has_qk_norm = tq.has_norm;
+        seg.attn_has_qk_norm_weight = tq.has_norm_weight;
         seg.attn_qk_norm_eps = tq.norm_eps;
         seg.attn_q_norm_w = tq.norm_w;
         seg.attn_k_norm_w = tk.norm_w;
         seg.attn_apply_rope = tq.has_rope;
-        seg.attn_rope_interleaved = true;
+        seg.attn_rope_interleaved = tq.rope_interleaved;
+        seg.attn_rot_dim = tq.rot_dim;
         seg.attn_pe = tq.pe_leaf;
         seg.attn_pe_tok_offset = tq.pe_tok_offset;
         claim(seg, owned);

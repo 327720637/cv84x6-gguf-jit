@@ -34,10 +34,10 @@ void SdRuntimeState::evict_weights_for_buffer(ggml_backend_buffer_t buf) {
         weight_lru.end());
 }
 
-void SdRuntimeState::evict_weights_for_budget(uint64_t incoming_bytes) {
+void SdRuntimeState::evict_weights_for_budget(uint64_t incoming_bytes, uint64_t max_budget_bytes) {
     while ((!weight_lru.empty()) &&
            (weight_cache.size() >= kMaxSdWeightEntries ||
-            weight_cache_bytes + incoming_bytes > kMaxSdWeightBytes)) {
+            weight_cache_bytes + incoming_bytes > max_budget_bytes)) {
         const uint64_t victim = weight_lru.front();
         weight_lru.pop_front();
         auto vit = weight_cache.find(victim);
@@ -52,9 +52,9 @@ void SdRuntimeState::evict_weights_for_budget(uint64_t incoming_bytes) {
 
 void SdRuntimeState::insert_cached_weight(uint64_t key, std::shared_ptr<IonBuffer> ion,
                                           ggml_backend_buffer_t owner_buf, uint32_t oc_pad, uint32_t k_pad,
-                                          uint64_t bytes) {
+                                          uint64_t bytes, uint64_t max_budget_bytes) {
     std::lock_guard<std::mutex> lock(weight_mutex);
-    evict_weights_for_budget(bytes);
+    evict_weights_for_budget(bytes, max_budget_bytes);
     weight_cache.emplace(key, CachedWeight{std::move(ion), owner_buf, oc_pad, k_pad, bytes});
     weight_lru.push_back(key);
     weight_cache_bytes += bytes;
@@ -63,6 +63,11 @@ void SdRuntimeState::insert_cached_weight(uint64_t key, std::shared_ptr<IonBuffe
 std::shared_ptr<IonBuffer> SdRuntimeState::upload_weight(BareRuntime& rt, uint64_t key, const ggml_tensor* w,
                                                          uint32_t rows, uint32_t cols, bool mmap,
                                                          const std::vector<uint16_t>& packed) {
+    uint64_t free_b = 0, total_b = 0;
+    uint64_t max_budget = kMaxSdWeightBytes;
+    if (rt.query_ion_memory(free_b, total_b) && total_b >= (24ULL << 30)) {
+        max_budget = 8ULL << 30;
+    }
     const size_t payload = packed.size() * sizeof(uint16_t);
     const size_t bytes = align_up_sz(payload, 4096u);
     auto buf = std::make_shared<IonBuffer>(rt.alloc_ion(bytes));
@@ -72,7 +77,7 @@ std::shared_ptr<IonBuffer> SdRuntimeState::upload_weight(BareRuntime& rt, uint64
     } else {
         buf->upload(packed.data(), payload, 0);
     }
-    insert_cached_weight(key, buf, w->buffer, rows, cols, bytes);
+    insert_cached_weight(key, buf, w->buffer, rows, cols, bytes, max_budget);
     return buf;
 }
 
@@ -155,6 +160,37 @@ std::shared_ptr<IonBuffer> SdRuntimeState::get_or_pack_linear_bf16(BareRuntime& 
         });
     }
     return upload_weight(rt, k, w, out_n_pad, out_k_pad, mmap, packed);
+}
+
+SdRuntimeState::LinearBf16Binding SdRuntimeState::bind_or_pack_linear_bf16(
+    BareRuntime& rt, const ggml_tensor* w, uint32_t N, uint32_t K, bool mmap) {
+    LinearBf16Binding b;
+    if (w && w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) &&
+        (K % 16u) == 0 && (N % 16u) == 0 &&
+        w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
+        if (auto* wb = find_buffer(w->buffer); wb && wb->ion.valid()) {
+            const uint64_t w_off = wb->offset_of(w);
+            bool has_shadow = false;
+            {
+                std::lock_guard<std::mutex> lk(wb->mu);
+                has_shadow = (wb->host_shadows.find(w_off) != wb->host_shadows.end());
+            }
+            if (!has_shadow) {
+                const uint64_t raw_addr = wb->base_addr + w_off;
+                b.base_addr = raw_addr & ~255ULL;
+                b.rem_bytes = raw_addr & 255ULL;
+                b.n_pad = N;
+                b.k_pad = K;
+                return b;
+            }
+        }
+    }
+    b.owned = get_or_pack_linear_bf16(rt, w, N, K, mmap, b.n_pad, b.k_pad);
+    if (b.owned) {
+        b.base_addr = b.owned->device_addr();
+        b.rem_bytes = 0ULL;
+    }
+    return b;
 }
 
 } // namespace cv84x6::backend::sd_exec

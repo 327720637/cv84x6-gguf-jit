@@ -199,6 +199,7 @@ bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, ResidentBf1
     SegmentRun run{ctx, st, pool, seg, rt, mmap, topo_hash};
     switch (seg.kind) {
         case SdGraphSegment::Kind::FusedConv2D: return run.conv();
+        case SdGraphSegment::Kind::Conv1DGemm: return run.conv1d_gemm();
         case SdGraphSegment::Kind::FusedGroupNorm2D: return run.group_norm();
         case SdGraphSegment::Kind::FusedResNet2D: return run.resnet();
         case SdGraphSegment::Kind::Upsample2D: return run.upsample();

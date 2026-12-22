@@ -99,7 +99,77 @@ void SegmentPlanner::match_conv(int i, const ggml_tensor* n) {
     int cur_idx = i;
     std::vector<int> owned{i};
     if (n->op == GGML_OP_IM2COL) {
-        if (op_param_i32(n, 6) == 0 || w->ne[2] != x->ne[2] || x->ne[3] < 1) return;
+        if (op_param_i32(n, 6) == 0) {
+            // 1D convolution expansion: IM2COL(1D) -> RESHAPE_2D -> MUL_MAT(im2col_2d, w_2d)
+            // -> RESHAPE_3D(OL, N, OC) -> PERMUTE(0, 2, 1, 3) -> CONT [+ ADD(bias [1, OC, 1, 1])]
+            // Keep IM2COL on multi-threaded CPU (handles arbitrary dilation/stride/pad) and run GEMM+transpose on NPU.
+            if (w->ne[1] != x->ne[1] || w->ne[3] != 1 || x->ne[2] < 1) return;
+            const uint32_t K = static_cast<uint32_t>(n->ne[0]);
+            const uint32_t OL = static_cast<uint32_t>(n->ne[1]);
+            const uint32_t N = static_cast<uint32_t>(n->ne[2]);
+            const uint32_t OC = static_cast<uint32_t>(w->ne[2]);
+            if (K < 16u || (K % 16u) != 0 || OC < 16u || (OC % 16u) != 0 || OL == 0 || N == 0) return;
+            if (w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16 && w->type != GGML_TYPE_F32) return;
+            const int r_i2c_idx = find_single_consumer(n, i);
+            if (r_i2c_idx < 0 || ggml_graph_node(cgraph, r_i2c_idx)->op != GGML_OP_RESHAPE) return;
+            const ggml_tensor* r_i2c = ggml_graph_node(cgraph, r_i2c_idx);
+            const int mm_idx = find_single_consumer(r_i2c, r_i2c_idx);
+            if (mm_idx < 0) return;
+            const ggml_tensor* mm = ggml_graph_node(cgraph, mm_idx);
+            if (mm->op != GGML_OP_MUL_MAT || mm->src[0] != r_i2c || peel_reshape_view(mm->src[1]) != w) return;
+            const int r3_idx = find_single_consumer(mm, mm_idx);
+            if (r3_idx < 0 || ggml_graph_node(cgraph, r3_idx)->op != GGML_OP_RESHAPE) return;
+            const ggml_tensor* r3 = ggml_graph_node(cgraph, r3_idx);
+            const int perm_idx = find_single_consumer(r3, r3_idx);
+            if (perm_idx < 0) return;
+            const ggml_tensor* perm = ggml_graph_node(cgraph, perm_idx);
+            if (perm->op != GGML_OP_PERMUTE ||
+                op_param_i32(perm, 0) != 0 || op_param_i32(perm, 1) != 2 ||
+                op_param_i32(perm, 2) != 1 || op_param_i32(perm, 3) != 3) {
+                return;
+            }
+            const int cont_idx = find_single_consumer(perm, perm_idx);
+            if (cont_idx < 0 || ggml_graph_node(cgraph, cont_idx)->op != GGML_OP_CONT) return;
+            std::vector<int> owned1d{r_i2c_idx, mm_idx, r3_idx, perm_idx, cont_idx};
+            auto wit = idx_of.find(mm->src[1]);
+            if (wit != idx_of.end() && mm->src[1]->op == GGML_OP_RESHAPE &&
+                uses[mm->src[1]] == 1 && !claimed[static_cast<size_t>(wit->second)]) {
+                owned1d.push_back(wit->second);
+            }
+            const ggml_tensor* c_cur = ggml_graph_node(cgraph, cont_idx);
+            int c_cur_idx = cont_idx;
+            const ggml_tensor* c_bias = nullptr;
+            const int badd_idx = find_single_consumer(c_cur, c_cur_idx);
+            if (badd_idx >= 0) {
+                const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
+                if (badd->op == GGML_OP_ADD && badd->src[0] == c_cur && badd->src[1] &&
+                    badd->src[1]->type == GGML_TYPE_F32 &&
+                    badd->src[1]->ne[0] == 1 && badd->src[1]->ne[1] == static_cast<int64_t>(OC) &&
+                    badd->src[1]->ne[2] == 1 && badd->src[1]->ne[3] == 1) {
+                    c_bias = peel_reshape_view(badd->src[1]);
+                    auto bit = idx_of.find(badd->src[1]);
+                    if (bit != idx_of.end() && badd->src[1]->op == GGML_OP_RESHAPE &&
+                        uses[badd->src[1]] == 1 && !claimed[static_cast<size_t>(bit->second)]) {
+                        owned1d.push_back(bit->second);
+                    }
+                    owned1d.push_back(badd_idx);
+                    c_cur = badd;
+                }
+            }
+            SdGraphSegment seg;
+            seg.kind = SdGraphSegment::Kind::Conv1DGemm;
+            seg.input = n; // IM2COL output [K, OL, N, 1]
+            seg.output = c_cur;
+            seg.weight = w;
+            seg.bias = c_bias;
+            seg.lt_n = N;
+            seg.lt_c = OC;
+            seg.lt_h = 1u;
+            seg.lt_w = OL;
+            claim(seg, owned1d);
+            return;
+        }
+        if (w->ne[2] != x->ne[2] || x->ne[3] < 1) return;
         const int r_i2c_idx = find_single_consumer(n, i);
         if (r_i2c_idx < 0 || ggml_graph_node(cgraph, r_i2c_idx)->op != GGML_OP_RESHAPE) return;
         const ggml_tensor* r_i2c = ggml_graph_node(cgraph, r_i2c_idx);
@@ -616,21 +686,38 @@ void SegmentPlanner::match_layout_transform(int i, const ggml_tensor* n) {
 }
 
 void SegmentPlanner::match_concat(int i, const ggml_tensor* n) {
-    if (n->op != GGML_OP_CONCAT || op_param_i32(n, 0) != 2 || !n->src[0] || !n->src[1] ||
+    if (n->op != GGML_OP_CONCAT || !n->src[0] || !n->src[1] ||
         n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 || n->src[1]->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(n->src[0]) || !ggml_is_contiguous(n->src[1])) {
+        !ggml_is_contiguous(n->src[0]) || !ggml_is_contiguous(n->src[1]) ||
+        ggml_nelements(n) < 256) {
         return;
     }
+    const int32_t dim = op_param_i32(n, 0);
     const ggml_tensor* a = n->src[0];
     const ggml_tensor* b = n->src[1];
-    if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || a->ne[3] != b->ne[3] ||
-        ggml_nelements(n) < 256) {
+    if (dim == 0) {
+        if (a->ne[1] != b->ne[1] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
+            a->ne[0] < 16 || b->ne[0] < 16 || a->ne[0] > 65535 || b->ne[0] > 65535) {
+            return;
+        }
+    } else if (dim == 1) {
+        if (a->ne[0] != b->ne[0] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
+            a->ne[0] > 65535) {
+            return;
+        }
+    } else if (dim == 2) {
+        if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || a->ne[3] != b->ne[3] ||
+            a->ne[0] > 65535) {
+            return;
+        }
+    } else {
         return;
     }
     SdGraphSegment seg;
     seg.kind = SdGraphSegment::Kind::Concat2D;
     seg.input = a;
     seg.concat_b = b;
+    seg.concat_dim = dim;
     seg.output = n;
     std::vector<int> owned{i};
     claim(seg, owned);
@@ -728,7 +815,10 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
             case GGML_OP_RMS_NORM:   match_norm(i, n); break;
             case GGML_OP_GLU:        match_glu(i, n); break;
             case GGML_OP_PERMUTE:    match_layout_transform(i, n); break;
-            case GGML_OP_CONCAT:     match_concat(i, n); break;
+            case GGML_OP_CONCAT:
+                match_standalone_rope(i, n);
+                if (!claimed[static_cast<size_t>(i)]) match_concat(i, n);
+                break;
             case GGML_OP_ADD:
             case GGML_OP_MUL:
             case GGML_OP_SCALE:

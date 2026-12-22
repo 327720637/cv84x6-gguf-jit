@@ -21,6 +21,9 @@ ggml_status concat_fallback(const ggml_tensor* node);
 ggml_status rope_fallback(const ggml_tensor* node);
 ggml_status set_rows_fallback(const ggml_tensor* node);
 ggml_status im2col_fallback(const ggml_tensor* node);
+ggml_status im2col_3d_fallback(const ggml_tensor* node);
+ggml_status conv_3d_fallback(const ggml_tensor* node);
+ggml_status conv_transpose_1d_fallback(const ggml_tensor* node);
 ggml_status upscale_fallback(const ggml_tensor* node);
 
 ggml_status flash_attention_fallback(const ggml_tensor* node);

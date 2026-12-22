@@ -544,6 +544,8 @@ ggml_status unary_fallback(const ggml_tensor* node) {
         case GGML_UNARY_OP_RELU:
         case GGML_UNARY_OP_ABS:
         case GGML_UNARY_OP_SGN:
+        case GGML_UNARY_OP_NEG:
+        case GGML_UNARY_OP_EXP:
             break;
         default:
             return unsupported_fallback(node);
@@ -603,6 +605,12 @@ ggml_status unary_fallback(const ggml_tensor* node) {
                     break;
                 case GGML_UNARY_OP_SGN:
                     yp[i] = (v > 0.0f) ? 1.0f : ((v < 0.0f) ? -1.0f : 0.0f);
+                    break;
+                case GGML_UNARY_OP_NEG:
+                    yp[i] = -v;
+                    break;
+                case GGML_UNARY_OP_EXP:
+                    yp[i] = std::exp(v);
                     break;
                 default:
                     break;

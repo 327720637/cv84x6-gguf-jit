@@ -400,6 +400,12 @@ bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint3
             return true;
         }
     }
+    // If PE was computed inside the graph and still sits dirty in resident_ion, materialize it first.
+    auto pit = by_tensor_.find(pe_leaf);
+    if (pit != by_tensor_.end() && pit->second.dirty_ggml) {
+        materialize_entry(pit->second);
+    }
+    materialize_overlapping_dirty(ggml_range_of(pe_leaf));
     auto pe_all = fetch_tensor_as_f32_flat(pe_leaf);
     const size_t tok_floats = static_cast<size_t>(4u) * half_d;
     const size_t start = static_cast<size_t>(tok_off) * tok_floats;

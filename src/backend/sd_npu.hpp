@@ -30,8 +30,9 @@ struct SegmentRun {
     bool mmap;
     uint64_t topo_hash;
 
-    // 2D Convolution / Spatial (sd_convolution.cpp)
+    // 2D/1D Convolution / Spatial (sd_convolution.cpp)
     bool conv();
+    bool conv1d_gemm();
     bool group_norm();
     bool resnet();
     bool upsample();
