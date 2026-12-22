@@ -293,10 +293,31 @@ if(CV84X6_BUILD_GGML_BACKEND)
 
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
     # Loaded by unmodified llama.cpp / stable-diffusion.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
-    add_library(ggml-cv84x6 SHARED
-        src/ggml_backend_cv84x6.cpp
+    add_library(ggml-cv84x6 SHARED src/ggml_backend_cv84x6.cpp)
+    # Keep plugin internals private. GGML_BACKEND_API marks the public C entry points.
+    set_target_properties(ggml-cv84x6 PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    target_sources(ggml-cv84x6 PRIVATE
+        src/backend/device.cpp
+        src/backend/context.cpp
+        src/backend/buffer.cpp
+        src/backend/weights.cpp
+        src/backend/tensor.cpp
+        src/backend/registry.cpp
+        src/backend/capabilities.cpp
+        src/backend/fallback.cpp
+        src/backend/fallback_layout.cpp
+        src/backend/fallback_math.cpp
+        src/backend/fallback_attention.cpp
+        src/backend/fallback_matrix.cpp
+        src/backend/fallback_recurrent.cpp
+        src/backend/graph_cache.cpp
+        src/backend/dispatch.cpp
+        src/backend/sd.cpp
+        src/backend/sd_plan.cpp
+        src/backend/sd_fallback.cpp
     )
     target_include_directories(ggml-cv84x6 PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CV84X6_GGML_INCLUDE_DIRS}
     )
@@ -310,6 +331,81 @@ if(CV84X6_BUILD_GGML_BACKEND)
     endif()
     target_compile_options(ggml-cv84x6 PRIVATE -Wall -Wextra -Wpedantic)
     if(CV84X6_ENABLE_BMLIB)
+        target_sources(ggml-cv84x6 PRIVATE
+            src/backend/conversion.cpp
+            src/backend/logits.cpp
+            src/backend/sampling.cpp
+            src/backend/plans.cpp
+            src/backend/sequence.cpp
+            src/backend/llm_batch.cpp
+            src/backend/next_token.cpp
+            src/backend/output_head.cpp
+            src/backend/dense_plan.cpp
+            src/backend/sampler_rows.cpp
+            src/backend/dense.cpp
+            src/backend/dense_decode.cpp
+            src/backend/dense_prefill.cpp
+            src/backend/dense_chunk.cpp
+            src/backend/moe/weights.cpp
+            src/backend/moe/ops.cpp
+            src/backend/moe/execute.cpp
+            src/backend/moe/layers.cpp
+            src/backend/moe/submit.cpp
+            src/backend/moe/output.cpp
+            src/backend/moe/gather.cpp
+            src/backend/moe/host_route.cpp
+            src/backend/moe/expert_union.cpp
+            src/backend/moe/prefill.cpp
+            src/backend/moe/prefill_plan.cpp
+            src/backend/moe/prefill_chunk.cpp
+            src/backend/moe/profile.cpp
+            src/backend/qwen4.cpp
+            src/backend/hc/ops.cpp
+            src/backend/hc/prepare.cpp
+            src/backend/hc/scratch.cpp
+            src/backend/hc/qsa.cpp
+            src/backend/hc/submit.cpp
+            src/backend/hc/output.cpp
+            src/backend/hc/decode.cpp
+            src/backend/hc/decode_plan.cpp
+            src/backend/hc/decode_layer.cpp
+            src/backend/hc/prefill.cpp
+            src/backend/hc/prefill_plan.cpp
+            src/backend/hc/prefill_cached.cpp
+            src/backend/hc/experts.cpp
+            src/backend/hc/sparse_prefill.cpp
+            src/backend/hc/projection.cpp
+            src/backend/hc/sparse_attention.cpp
+            src/backend/multidomain.cpp
+            src/backend/multidomain_input.cpp
+            src/backend/multidomain_plan.cpp
+            src/backend/multidomain_prefill.cpp
+            src/backend/multidomain_output.cpp
+            src/backend/bidir.cpp
+            src/backend/bidir_linear.cpp
+            src/backend/bidir_plan.cpp
+            src/backend/shortconv.cpp
+            src/backend/shortconv_plan.cpp
+            src/backend/mtp.cpp
+            src/backend/mtp_inputs.cpp
+            src/backend/mtp_plan.cpp
+            src/backend/mtp_output.cpp
+            src/backend/assistant_mtp.cpp
+            src/backend/assistant_plan.cpp
+            src/backend/assistant_output.cpp
+            src/backend/vision.cpp
+            src/backend/vision_plan.cpp
+            src/backend/vision_block.cpp
+            src/backend/vision_projection.cpp
+            src/backend/whisper.cpp
+            src/backend/whisper_encoder.cpp
+            src/backend/whisper_cross_kv.cpp
+            src/backend/whisper_decoder.cpp
+            src/backend/sd_npu.cpp
+            src/backend/sd_weights.cpp
+            src/backend/sd_convolution.cpp
+            src/backend/sd_transformer.cpp
+        )
         target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)
         set_target_properties(ggml-cv84x6 PROPERTIES
@@ -322,6 +418,11 @@ if(CV84X6_BUILD_GGML_BACKEND)
 
     if(_CV84X6_GGML_LIB_DIR)
         target_link_libraries(ggml-cv84x6 PRIVATE "${_CV84X6_GGML_LIB_DIR}/libggml-base.so")
+        # Catch missing cross-unit definitions before the plugin reaches dlopen.
+        # Sanitized DSOs may resolve instrumentation in the host executable.
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CV84X6_ENABLE_SANITIZERS)
+            target_link_options(ggml-cv84x6 PRIVATE "LINKER:-z,defs")
+        endif()
         set_property(TARGET ggml-cv84x6 APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
@@ -359,7 +460,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             )
             target_compile_options(test_ggml_op_parity PRIVATE -Wall -Wextra -Wpedantic)
             # A new advertised op or sub-op must have a successful numerical case.
-            set(backend_source "${CMAKE_CURRENT_SOURCE_DIR}/src/ggml_backend_cv84x6.cpp")
+            set(backend_source "${CMAKE_CURRENT_SOURCE_DIR}/src/backend/capabilities.cpp")
             set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${backend_source}")
             file(READ "${backend_source}" backend_code)
             string(FIND "${backend_code}" "bool cv84x6_dev_supports_op(" begin)

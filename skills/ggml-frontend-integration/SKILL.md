@@ -25,7 +25,7 @@ description: 零侵入对接多 GGML 上游前端（llama.cpp / whisper.cpp / st
 
 对接 `whisper.cpp` 或 `stable-diffusion.cpp` 时，不同上游仓嵌入的 `ggml` 提交版本可能略有差异，开工前**必须**先核查以下 5 项：
 
-1. **`GGML_BACKEND_API_VERSION` 与插件导出符号**：确认上游 `ggml-backend-impl.h` 中的注册结构体字段顺序与 `ggml_backend_reg_t` 版本号是否与当前 `src/ggml_backend_cv84x6.cpp` 一致。
+1. 对照上游 `ggml-backend-impl.h`，在 `src/backend/registry.cpp` 核查注册结构体字段顺序与 `GGML_BACKEND_API_VERSION`，在 `src/ggml_backend_cv84x6.cpp` 核查 GGML C 导出入口。
 2. **`enum ggml_op` 与 `enum ggml_type` 枚举值**：绝不硬编码枚举整数，始终通过编译期头文件枚举名引用，并检查新前端是否使用尚未在 `supports_op()` 中显式处理的算子（如 `CONV_1D`、`CONV_2D`、`GROUP_NORM`、`UPSCALE`、`REL_POS`、`TIMESTEP_EMBEDDING`）。
 3. **`op_params` 字节布局**：不同 `ggml` 版本偶有调整 `op_params` 字段位置（典型案例：`llama.cpp v1.2.0` 的 `GGML_OP_ROPE` 新增 `op_params[3] = no_trunc`）。对接每个新前端必须对照目标 `ggml` 源码核验所用算子的 `op_params` 索引。
 4. **自定义 Buffer Type 与权重分面重排**：
@@ -63,6 +63,14 @@ description: 零侵入对接多 GGML 上游前端（llama.cpp / whisper.cpp / st
   5. `test-llama-archs`：零权重假图验证核心架构全图匹配；
   6. `test-mtmd-model`：多模态视觉/音频投影器图匹配验证。
 - **扩展到 `whisper.cpp` / `stable-diffusion.cpp` 时的推荐做法**：优先在宿主机借助零硬件合成微型模型（类似 `tools/gen_synthetic_gguf.py`）先验证 `fallback=0`、G2 ISA 审计与 G3 ISA 仿真，再上 EVB 做真实社区权重精读与性能验收。
+
+### 后端模块与对象生存期
+
+- 新增执行器放在 `src/backend/` 的私有头文件和独立编译单元中。通过 `target_sources(ggml-cv84x6 PRIVATE ...)` 显式列出源文件，设备执行路径放在 `CV84X6_ENABLE_BMLIB` 条件内。`cv84x6_core` 和 `cv84x6_ggml_plan` 保持无设备依赖。
+- `DeviceContext` 持有运行时，`BufferContext` 持有 ION、重排权重和映射，`BackendContext` 持有各类计划、临时空间、计数及延迟 logits 代次。`buffer.cpp` 的注册表只借用指针。释放后端时清理其延迟读回，释放缓冲区时让各个 SD 实例的相关权重缓存失效。
+- `dispatch.cpp` 负责匹配优先级，`graph_cache.cpp` 校验图探针。执行器接收 `BackendContext&` 与只读匹配结果，返回 `ggml_status`。只在当前请求中保存批次视图。计划命中后仍需重绑本次 KV、掩码和输出地址。
+- LLM 依次尝试 HC、MoE、短卷积或嵌入归一化、多域、Dense。MoE 的设备 gather、单流主机路由、批量专家并集和分块预填充分别维护计划键。复用 `llm_batch.cpp`、`moe/submit.cpp`、`next_token.cpp` 与 `output_head.cpp`，保留每条路径的输出行数和同步规则。
+- `test_ggml_op_parity` 从 `capabilities.cpp` 提取支持清单。新增算子时同时检查 `fallback.cpp` 的节点入口和数值用例。会独立触发 SD 融合的卷积与 GQA 在设备上分别验证 FP32 回退和 BF16 融合。改动注册或布局后同时测试默认 ABI v3 和 SD ABI v4（`GGML_MAX_NAME=160`）。
 
 ### 区分图匹配、设备执行与节点回退
 

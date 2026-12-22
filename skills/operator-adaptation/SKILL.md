@@ -26,7 +26,7 @@ description: CV84X6 原生 ISA 算子与新架构拓扑原语适配经验库（�
 
 ### 2.1 TPU协处理器 `sg_api_multi_fullnet` 256B Tag 基址对齐
 - **现象**：传给 `TensorBinding::user_addr` 的任意 ION 物理基址若未满足 `(addr & 255ULL) == 0`，在实硅上不会报错而是触发 `mbox job timeout`，进而导致内核进入 `mailbox degraded`。
-- **通用解法**：对一切可能出现非 256B 对齐子切片的张量（例如 `rotary_dim=64` 奇数 `pos` 产生 `+128B` 偏移，或小权重切片 `q_norm_w`），统一将绑定基址向下对齐 `base_aligned = addr & ~255ULL`，把余数 `rem = addr & 255ULL` 折入描述符内嵌偏移，并将 `rem` 纳入指令缓存键（参考 `src/ggml_backend_qwen4_exec.inl` 与 `src/dma_binding.hpp`）。
+- **通用解法**：对一切可能出现非 256B 对齐子切片的张量（例如 `rotary_dim=64` 奇数 `pos` 产生 `+128B` 偏移，或小权重切片 `q_norm_w`），统一将绑定基址向下对齐 `base_aligned = addr & ~255ULL`，把余数 `rem = addr & 255ULL` 折入描述符内嵌偏移，并将 `rem` 纳入指令缓存键（参考 `src/backend/hc/sparse_attention.cpp` 与 `src/dma_binding.hpp`）。
 - **静态自检**：所有新发射指令流均需经过 G2 `tests/isa_verifier.cpp` 对齐/范围审计。
 
 ### 2.2 `1/2/4-Core` `MsgSync` 高段分区与多核生命周期

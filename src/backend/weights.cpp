@@ -1,0 +1,566 @@
+#include "weights.hpp"
+#include "buffer.hpp"
+#include "common.hpp"
+#include "workers.hpp"
+#include "embedding_rows.hpp"
+#include "half_pair.hpp"
+#include "cv84x6/jit_audio_encdec.hpp"
+
+#include <future>
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+
+namespace cv84x6::backend {
+
+bool map_ggml_quant_type(ggml_type tp, GgmlType& out) {
+    switch (tp) {
+        case GGML_TYPE_Q3_K: out = GgmlType::Q3_K; return true;
+        case GGML_TYPE_Q4_K: out = GgmlType::Q4_K; return true;
+        case GGML_TYPE_Q5_K: out = GgmlType::Q5_K; return true;
+        case GGML_TYPE_Q6_K: out = GgmlType::Q6_K; return true;
+        case GGML_TYPE_Q8_0: out = GgmlType::Q8_0; return true;
+        case GGML_TYPE_Q4_0: out = GgmlType::Q4_0; return true;
+        case GGML_TYPE_Q4_1: out = GgmlType::Q4_1; return true;
+        case GGML_TYPE_IQ3_S: out = GgmlType::IQ3_S; return true;
+        case GGML_TYPE_IQ4_NL: out = GgmlType::IQ4_NL; return true;
+        case GGML_TYPE_IQ4_XS: out = GgmlType::IQ4_XS; return true;
+        default: return false;
+    }
+}
+
+bool is_repackable_weight(const ggml_tensor* t) {
+    if (!t) return false;
+    GgmlType gt{};
+    if (!map_ggml_quant_type(t->type, gt)) return false;
+    if (t->ne[2] < 1 || t->ne[3] != 1) return false;
+    const uint64_t K = static_cast<uint64_t>(t->ne[0]);
+    const uint64_t N = static_cast<uint64_t>(t->ne[1]);
+    if (N == 0 || K == 0 || (K % 32u) != 0) return false;
+    if ((gt == GgmlType::Q3_K || gt == GgmlType::Q5_K || gt == GgmlType::Q6_K ||
+         gt == GgmlType::IQ3_S || gt == GgmlType::IQ4_XS) &&
+        (K % 256u) != 0) {
+        return false;
+    }
+    return true;
+}
+
+inline uint16_t sym_zp_for_ggml_type(ggml_type t) {
+    if (env_flag("CV84X6_DISABLE_SYM_SCALE_2B")) return 0;
+    if (t == GGML_TYPE_Q4_0) return kSymZpQ4_0;
+    if (t == GGML_TYPE_Q8_0) return kSymZpQ8_0;
+    return 0;
+}
+
+void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out_q_offset, size_t& out_q_bytes,
+                          size_t& out_expert_stride, size_t& out_total_bytes, uint32_t& out_bits,
+                          uint32_t& out_group_size) {
+    const size_t K = static_cast<size_t>(t->ne[0]);
+    const size_t N = static_cast<size_t>(t->ne[1]);
+    const size_t E = static_cast<size_t>(std::max<int64_t>(1, t->ne[2]));
+    out_group_size = 32u;
+    switch (t->type) {
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_IQ3_S:
+            out_bits = 4u;
+            out_w_bytes = N * (K / 2u);
+            break;
+        case GGML_TYPE_IQ4_NL:
+            // The split-plane packer falls back to W8 for partial 256-element tiles.
+            if (K % 256u != 0) {
+                out_bits = 8u;
+                out_w_bytes = N * K;
+                break;
+            }
+            [[fallthrough]];
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_XS:
+            out_bits = 5u;
+            out_w_bytes = N * (K / 2u) + N * (K / 8u);
+            break;
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q6_K:
+            out_bits = 6u;
+            out_w_bytes = N * (K / 2u) + N * (K / 4u);
+            break;
+        case GGML_TYPE_Q8_0:
+        default:
+            out_bits = 8u;
+            out_w_bytes = N * K;
+            break;
+    }
+    const uint16_t sym_zp = sym_zp_for_ggml_type(t->type);
+    const size_t q_elem_bytes = (sym_zp != 0) ? sizeof(uint16_t) : sizeof(uint32_t);
+    out_q_bytes = N * (K / out_group_size) * q_elem_bytes;
+    const size_t q_align = (E > 1u) ? 256u : 4096u;
+    out_q_offset = align_up_sz(out_w_bytes, q_align);
+    out_expert_stride = align_up_sz(out_q_offset + out_q_bytes, q_align);
+    out_total_bytes = align_up_sz(E * out_expert_stride, 4096u);
+    if (E > 1u && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
+        MoeSlicedWeightLayout sl;
+        if (plan_moe_sliced_weight_layout(static_cast<uint32_t>(N), static_cast<uint32_t>(K),
+                                          static_cast<uint32_t>(E), out_bits, out_group_size,
+                                          sym_zp, sl)) {
+            out_total_bytes = std::max(out_total_bytes, static_cast<size_t>(sl.total_bytes));
+        }
+    }
+}
+
+#ifdef CV84X6_ENABLE_BMLIB
+// Use GGUF block boundaries, independent of architecture. Unnamed / custom
+// tensors retain g32. A tied output weight is also a standalone projection.
+std::string scale_group_key(const ggml_tensor* t) {
+    const std::string name(t->name);
+    if (name == "output.weight" || name == "token_embd.weight") return name;
+    if (name.compare(0, 4, "blk.") != 0) return {};
+    const auto end = name.find('.', 4);
+    return end == std::string::npos ? std::string{} : name.substr(0, end);
+}
+#endif
+
+#ifdef CV84X6_ENABLE_BMLIB
+namespace {
+
+// Called under the buffer lock while loading. Keep the g32 allocation and
+// plane starts. Only the scale row and expert pitch shrink, never the weights.
+// Before promotion each offset must have been seen once and passed the raw
+// FP16 check. No multi-K reduction changes are allowed for large projections.
+void finish_scale_group(BufferContext& ctx, const ggml_tensor* tensor) {
+    const auto it = ctx.scale_groups.find(scale_group_key(tensor));
+    if (it == ctx.scale_groups.end()) return;
+    auto& group = it->second;
+    if (++group.eligible != group.offsets.size()) return;
+    for (const auto off : group.offsets) {
+        const auto mi = ctx.repacked_map.find(off);
+        if (mi == ctx.repacked_map.end() || !mi->second.exact_g128 ||
+            mi->second.group_size != 32u) return;
+    }
+    auto* data = static_cast<uint8_t*>(ctx.ion.map());
+    for (const auto off : group.offsets) {
+        auto& m = ctx.repacked_map.at(off);
+        auto& sl = m.moe_sliced;
+        const size_t count = sl.enabled() ? sl.n_slices : m.E;
+        const size_t stride = sl.enabled() ? sl.q_slice_stride : m.expert_stride;
+        const size_t base = sl.enabled() ? sl.q_base : m.q_offset;
+        const size_t ng = static_cast<size_t>(m.N) * m.E * (m.K / 32u) / count;
+        for (size_t i = 0; i < count; ++i) {
+            const size_t q = base + i * stride;
+            compact_g128_scales(reinterpret_cast<uint16_t*>(data + q), ng);
+            ctx.ion.flush(q, ng / 4u * sizeof(uint16_t));
+        }
+        if (sl.enabled()) {
+            sl.ng /= 4;
+            sl.q_exp_stride /= 4;
+        }
+        m.group_size = 128;
+    }
+    if (env_flag("CV84X6_GGML_DEBUG")) {
+        std::fprintf(stderr, "[cv84x6-ggml] lossless g128 %s (%zu tensors)\n",
+                     it->first.c_str(), group.offsets.size());
+    }
+    ctx.scale_groups.erase(it);
+}
+
+// Write disjoint row ranges straight into the final planes. A single flush publishes
+// the tensor after the workers have joined. Keep the allocation layout independent
+// of mmap availability so an unmappable heap can still use staged uploads.
+bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const RepackOptions& options,
+                        RepackedTensorInfo& meta, size_t total, bool sliced) {
+    const uint32_t K = meta.K, N = meta.N, E = meta.E;
+    const size_t base = meta.w_offset;
+    if (base > ion.size() || total > ion.size() - base) {
+        throw std::out_of_range("repacked tensor exceeds weight buffer");
+    }
+    auto* dst = static_cast<uint8_t*>(ion.map());
+    if (!dst) return false;
+
+    size_t bs = 0, ts = 0;
+    ggml_type_block_info(type, bs, ts);
+    const size_t row_bytes = (K / bs) * ts;
+    auto& sl = meta.moe_sliced;
+    if (sliced) {
+        sl.w0_base += base;
+        if (sl.p1_kb) sl.w1_base += base;
+        sl.q_base += base;
+    }
+
+    // Bound temporary decoded weights even for vocabulary-sized projections.
+    const uint32_t rows = std::max(1u, (512u * 1024u) / K);
+    const uint32_t slice_rows = sliced ? sl.slice_n : N;
+    const uint32_t tiles = div_up(slice_rows, rows);
+    const size_t jobs = static_cast<size_t>(E) * (N / slice_rows) * tiles;
+    g_thread_pool().parallel_for(jobs, 1u, [&](size_t begin, size_t end) {
+        GgufTensorInfo info;
+        info.ndim = 2;
+        info.type = type;
+        for (size_t job = begin; job < end; ++job) {
+            const size_t e = job / tiles % E, slice = job / tiles / E;
+            const uint32_t r = (job % tiles) * rows;
+            const uint32_t nr = std::min(rows, slice_rows - r);
+            info.shape = {nr, K};
+            info.gguf_dims = {K, nr};
+            info.nbytes = nr * row_bytes;
+            info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+            const auto part = repack_tensor_to_dq2(info, options);
+            if (part.weight_bits != meta.weight_bits || part.sym_zp_bf16 != meta.sym_zp_bf16) {
+                throw std::logic_error("repacked weight layout mismatch");
+            }
+            const size_t p0 = part.plane0_k_bytes(), p1 = part.plane1_k_bytes();
+            const size_t qb = part.num_groups() * part.scale_elem_bytes();
+            const size_t off = e * meta.expert_stride;
+            const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
+                                     : base + off;
+            const size_t w1 = sliced ? sl.w1_base + slice * sl.w1_slice_stride + e * sl.w1_exp_stride
+                                     : w0 + N * p0;
+            const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
+                                    : meta.q_offset + off;
+            std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
+            if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
+            const void* scales = part.has_sym_scale_2b() ? static_cast<const void*>(part.scale_bf16.data())
+                                                        : static_cast<const void*>(part.scale_zp.data());
+            std::memcpy(dst + q + r * qb, scales, nr * qb);
+        }
+    }, detail::WorkerPool::host_workers());
+    ion.flush(base, total);
+    return true;
+}
+
+} // namespace
+#endif
+
+void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uint8_t* raw_data) {
+    GgmlType gt{};
+    map_ggml_quant_type(tensor->type, gt);
+
+    const uint32_t K = static_cast<uint32_t>(tensor->ne[0]);
+    const uint32_t N = static_cast<uint32_t>(tensor->ne[1]);
+    const uint32_t E = static_cast<uint32_t>(std::max<int64_t>(1, tensor->ne[2]));
+
+    size_t exp_w = 0, q_rel = 0, exp_q = 0, exp_stride = 0, exp_tot = 0;
+    uint32_t exp_bits = 0, exp_gs = 0;
+    calc_repacked_layout(tensor, exp_w, q_rel, exp_q, exp_stride, exp_tot, exp_bits, exp_gs);
+
+    RepackOptions ropts;
+    ropts.compact_q5k = true;
+    ropts.compact_q6k = true;
+    ropts.compact_sym_scale = !env_flag("CV84X6_DISABLE_SYM_SCALE_2B");
+    const uint16_t sym_zp = sym_zp_for_ggml_type(tensor->type);
+    int n_threads = static_cast<int>(std::max<unsigned>(1u, std::min<unsigned>(8u, std::thread::hardware_concurrency())));
+    const uint64_t base_off = ctx->offset_of(tensor);
+
+    RepackedTensorInfo meta;
+    meta.w_offset = base_off;
+    meta.q_offset = base_off + q_rel;
+    meta.expert_stride = exp_stride;
+    meta.N = N;
+    meta.K = K;
+    meta.E = E;
+    meta.weight_bits = exp_bits;
+    meta.group_size = exp_gs;
+    meta.sym_zp_bf16 = sym_zp;
+    meta.orig_type = tensor->type;
+
+#ifdef CV84X6_ENABLE_BMLIB
+    if (ggml_is_contiguous(tensor) && !env_flag("CV84X6_NO_DIRECT_PACK") &&
+        !env_flag("CV84X6_NO_MMAP_ION")) {
+        const bool sliced = E > 1u && !ctx->needs_expert_stride && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced);
+        if (pack_mapped_weight(ctx->ion, raw_data, gt, ropts, meta, exp_tot, sliced)) {
+            const bool fold = sym_zp && K <= 4096u && !env_flag("CV84X6_NO_G128") &&
+                has_exact_g128_scales(gt, raw_data, ggml_nbytes(tensor), K);
+            meta.exact_g128 = fold;
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            ctx->repacked_map[base_off] = std::move(meta);
+            if (fold) finish_scale_group(*ctx, tensor);
+            return;
+        }
+    }
+#endif
+    if (E == 1u) {
+        GgufTensorInfo info;
+        info.name = tensor->name;
+        info.ndim = 2;
+        info.gguf_dims = {K, N};
+        info.shape = {N, K};
+        info.type = gt;
+        info.nbytes = ggml_nbytes(tensor);
+        info.data = raw_data;
+        Dq2PackedWeight packed = repack_tensor_to_dq2_parallel(info, n_threads, ropts);
+        ctx->write_raw(base_off, packed.weights.data(), packed.weights.size());
+        if (packed.has_sym_scale_2b()) {
+            ctx->write_raw(base_off + q_rel, packed.scale_bf16.data(),
+                           packed.scale_bf16.size() * sizeof(uint16_t));
+        } else {
+            ctx->write_raw(base_off + q_rel, packed.scale_zp.data(),
+                           packed.scale_zp.size() * sizeof(uint32_t));
+        }
+        meta.weight_bits = packed.weight_bits;
+        meta.group_size = packed.group_size;
+        meta.sym_zp_bf16 = packed.sym_zp_bf16;
+#ifndef CV84X6_ENABLE_BMLIB
+        meta.host_packed_exps.push_back(std::move(packed));
+#endif
+    } else {
+        // 3D MoE expert tensor [K, N, E]: parallel repack in bounded chunks to keep Host RAM tiny!
+        const size_t raw_slice_bytes = static_cast<size_t>(tensor->nb[2]);
+        const uint32_t chunk_e = std::min<uint32_t>(E, 16u);
+        MoeSlicedWeightLayout sl;
+        const bool use_sliced =
+#ifdef CV84X6_ENABLE_BMLIB
+            !ctx->needs_expert_stride &&
+#endif
+            !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl);
+#ifndef CV84X6_ENABLE_BMLIB
+        meta.host_packed_exps.resize(E);
+#endif
+        if (use_sliced) {
+            std::vector<uint8_t> w0_chunk(static_cast<size_t>(sl.n_slices) * chunk_e * sl.w0_exp_stride, 0);
+            std::vector<uint8_t> w1_chunk(
+                sl.p1_kb > 0 ? (static_cast<size_t>(sl.n_slices) * chunk_e * sl.w1_exp_stride) : 0u, 0);
+            std::vector<uint8_t> q_chunk(static_cast<size_t>(sl.n_slices) * chunk_e * sl.q_exp_stride, 0);
+
+            for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
+                const uint32_t cur_e = std::min(chunk_e, E - e0);
+                std::atomic<uint32_t> next_idx{0};
+                const uint32_t workers = std::min<uint32_t>(static_cast<uint32_t>(n_threads), cur_e);
+                std::vector<std::future<void>> pool;
+                pool.reserve(workers);
+                for (uint32_t t = 0; t < workers; ++t) {
+                    pool.emplace_back(std::async(std::launch::async, [&]() {
+                        while (true) {
+                            uint32_t le = next_idx.fetch_add(1u);
+                            if (le >= cur_e) break;
+                            const uint32_t e = e0 + le;
+                            GgufTensorInfo info;
+                            info.name = tensor->name;
+                            info.ndim = 2;
+                            info.gguf_dims = {K, N};
+                            info.shape = {N, K};
+                            info.type = gt;
+                            info.nbytes = raw_slice_bytes;
+                            info.data = raw_data + static_cast<size_t>(e) * raw_slice_bytes;
+                            Dq2PackedWeight packed = repack_tensor_to_dq2_parallel(info, 1, ropts);
+                            const uint8_t* p0_src = packed.weights.data();
+                            const uint8_t* p1_src = packed.weights.data() + packed.plane1_byte_offset();
+                            const uint8_t* q_src = packed.has_sym_scale_2b()
+                                                       ? reinterpret_cast<const uint8_t*>(packed.scale_bf16.data())
+                                                       : reinterpret_cast<const uint8_t*>(packed.scale_zp.data());
+                            for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                                uint8_t* w0_dst = w0_chunk.data() +
+                                                  (static_cast<size_t>(s) * cur_e + le) * sl.w0_exp_stride;
+                                std::memcpy(w0_dst, p0_src + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                            sl.w0_exp_stride);
+                                if (sl.p1_kb > 0) {
+                                    uint8_t* w1_dst = w1_chunk.data() +
+                                                      (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
+                                    std::memcpy(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                sl.w1_exp_stride);
+                                }
+                                uint8_t* q_dst = q_chunk.data() +
+                                                 (static_cast<size_t>(s) * cur_e + le) * sl.q_exp_stride;
+                                std::memcpy(q_dst, q_src + static_cast<size_t>(s) * sl.q_exp_stride,
+                                            sl.q_exp_stride);
+                            }
+#ifndef CV84X6_ENABLE_BMLIB
+                            meta.host_packed_exps[e] = std::move(packed);
+#endif
+                        }
+                    }));
+                }
+                for (auto& job : pool) job.get();
+                for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                    ctx->write_raw(base_off + sl.w0_base + static_cast<uint64_t>(s) * sl.w0_slice_stride +
+                                       static_cast<uint64_t>(e0) * sl.w0_exp_stride,
+                                   w0_chunk.data() + static_cast<size_t>(s) * cur_e * sl.w0_exp_stride,
+                                   static_cast<size_t>(cur_e) * sl.w0_exp_stride);
+                    if (sl.p1_kb > 0) {
+                        ctx->write_raw(base_off + sl.w1_base + static_cast<uint64_t>(s) * sl.w1_slice_stride +
+                                           static_cast<uint64_t>(e0) * sl.w1_exp_stride,
+                                       w1_chunk.data() + static_cast<size_t>(s) * cur_e * sl.w1_exp_stride,
+                                       static_cast<size_t>(cur_e) * sl.w1_exp_stride);
+                    }
+                    ctx->write_raw(base_off + sl.q_base + static_cast<uint64_t>(s) * sl.q_slice_stride +
+                                       static_cast<uint64_t>(e0) * sl.q_exp_stride,
+                                   q_chunk.data() + static_cast<size_t>(s) * cur_e * sl.q_exp_stride,
+                                   static_cast<size_t>(cur_e) * sl.q_exp_stride);
+                }
+            }
+            sl.w0_base += base_off;
+            if (sl.p1_kb > 0) sl.w1_base += base_off;
+            sl.q_base += base_off;
+            meta.moe_sliced = sl;
+        } else {
+            std::vector<uint8_t> chunk_buf(static_cast<size_t>(chunk_e) * exp_stride, 0);
+            for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
+                const uint32_t cur_e = std::min(chunk_e, E - e0);
+                std::atomic<uint32_t> next_idx{0};
+                const uint32_t workers = std::min<uint32_t>(static_cast<uint32_t>(n_threads), cur_e);
+                std::vector<std::future<void>> pool;
+                pool.reserve(workers);
+                for (uint32_t t = 0; t < workers; ++t) {
+                    pool.emplace_back(std::async(std::launch::async, [&]() {
+                        while (true) {
+                            uint32_t le = next_idx.fetch_add(1u);
+                            if (le >= cur_e) break;
+                            const uint32_t e = e0 + le;
+                            GgufTensorInfo info;
+                            info.name = tensor->name;
+                            info.ndim = 2;
+                            info.gguf_dims = {K, N};
+                            info.shape = {N, K};
+                            info.type = gt;
+                            info.nbytes = raw_slice_bytes;
+                            info.data = raw_data + static_cast<size_t>(e) * raw_slice_bytes;
+                            Dq2PackedWeight packed = repack_tensor_to_dq2_parallel(info, 1, ropts);
+                            uint8_t* dst = chunk_buf.data() + static_cast<size_t>(le) * exp_stride;
+                            std::memcpy(dst, packed.weights.data(), packed.weights.size());
+                            if (packed.has_sym_scale_2b()) {
+                                std::memcpy(dst + q_rel, packed.scale_bf16.data(),
+                                            packed.scale_bf16.size() * sizeof(uint16_t));
+                            } else {
+                                std::memcpy(dst + q_rel, packed.scale_zp.data(),
+                                            packed.scale_zp.size() * sizeof(uint32_t));
+                            }
+#ifndef CV84X6_ENABLE_BMLIB
+                            meta.host_packed_exps[e] = std::move(packed);
+#endif
+                        }
+                    }));
+                }
+                for (auto& job : pool) job.get();
+                ctx->write_raw(base_off + static_cast<uint64_t>(e0) * exp_stride,
+                               chunk_buf.data(), static_cast<size_t>(cur_e) * exp_stride);
+            }
+        }
+    }
+
+#ifndef CV84X6_ENABLE_BMLIB
+    // In host mock mode, DQ2 simulation reads meta.host_packed_exps directly;
+    // keep raw GGML bytes in host_mem so ggml_backend_tensor_get() round-trips cleanly.
+    ctx->write_raw(base_off, raw_data, ggml_nbytes(tensor));
+#endif
+
+    {
+        std::lock_guard<std::mutex> lk(ctx->mu);
+        ctx->repacked_map[base_off] = std::move(meta);
+    }
+}
+
+#ifdef CV84X6_ENABLE_BMLIB
+std::shared_ptr<IonBuffer> BufferContext::pack_half(BareRuntime& rt, const std::vector<HalfProjection>& parts,
+                                                    bool pair, bool mmap) {
+    std::lock_guard<std::mutex> lk(mu);
+    if (half_terms && half_paired == pair && half_layout == parts) return half_terms;
+    for (const auto& p : parts) {
+        if (!p.width || !p.rows || p.source > size || p.source % 2 ||
+            uint64_t(p.rows) * p.width > (size - p.source) / 2 ||
+            uint64_t(p.rows) * p.width > (SIZE_MAX - p.dest) / (pair ? 4 : 2))
+            throw std::out_of_range("invalid FP16 source range");
+    }
+    half_terms.reset();
+    auto packed = std::make_shared<IonBuffer>(rt.alloc_ion(parts.back().end(pair)));
+    const auto* src = mmap ? static_cast<const uint16_t*>(ion.map()) : nullptr;
+    auto* dst = mmap ? static_cast<uint16_t*>(packed->map()) : nullptr;
+    auto convert = [pair](const HalfProjection& p, const uint16_t* x, uint16_t* y, uint32_t rows) {
+        if (pair) {
+            for (uint32_t row = 0; row < rows; ++row) {
+                const size_t off = size_t(row) * p.width;
+                detail::split_half_row(x + off, y + off * 2, p.width);
+            }
+        } else {
+            detail::round_half_weights(x, y, size_t(rows) * p.width);
+        }
+    };
+    if (src && dst) {
+        g_thread_pool().parallel_for(parts.size(), 1, [&](size_t begin, size_t end) {
+            for (size_t i = begin; i < end; ++i) {
+                const auto& p = parts[i];
+                ion.invalidate(p.source, uint64_t(p.rows) * p.width * 2);
+                convert(p, src + p.source / 2, dst + p.dest / 2, p.rows);
+                packed->flush(p.dest, p.end(pair) - p.dest);
+            }
+        });
+    } else {
+        // Bounded staging when the runtime cannot map either allocation.
+        std::vector<uint16_t> input, output;
+        const size_t terms = pair ? 2 : 1;
+        for (const auto& p : parts) {
+            for (uint32_t start = 0; start < p.rows;) {
+                const uint32_t rows = std::min(p.rows - start, std::max(1u, 65536u / p.width));
+                const uint64_t off = uint64_t(start) * p.width * 2;
+                input.resize(size_t(rows) * p.width);
+                output.resize(input.size() * terms);
+                ion.download(input.data(), input.size() * 2, p.source + off);
+                convert(p, input.data(), output.data(), rows);
+                packed->upload(output.data(), output.size() * 2, p.dest + off * terms);
+                start += rows;
+            }
+        }
+    }
+    half_layout = parts;
+    half_paired = pair;
+    half_terms = packed;
+    return packed;
+}
+
+bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta) {
+    if (!t || !t->buffer) return false;
+    out_buf = find_buffer(t->buffer);
+    if (!out_buf) return false;
+    uint64_t off = out_buf->offset_of(t);
+    std::lock_guard<std::mutex> lk(out_buf->mu);
+    auto it = out_buf->repacked_map.find(off);
+    if (it == out_buf->repacked_map.end()) return false;
+    out_meta = it->second;
+    return true;
+}
+
+uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w, BareRuntime& rt) {
+    uint64_t off = wbuf->offset_of(conv_w);
+    std::lock_guard<std::mutex> lk(wbuf->mu);
+    auto it = wbuf->transposed_conv_w.find(off);
+    if (it != wbuf->transposed_conv_w.end()) {
+        return it->second.device_addr();
+    }
+    // GGML ssm_conv1d.weight is [K=4, C=conv_dim] (i.e. C rows of 4 floats).
+    // CV84X6 emit_gdn_core_4core expects time-major [4, conv_dim] F32!
+    const uint32_t K = static_cast<uint32_t>(conv_w->ne[0]);
+    const uint32_t C = static_cast<uint32_t>(conv_w->ne[1]);
+    std::vector<float> raw(static_cast<size_t>(K) * C);
+    wbuf->read_raw(off, raw.data(), raw.size() * sizeof(float));
+    std::vector<float> tmaj(static_cast<size_t>(K) * C);
+    for (uint32_t c = 0; c < C; ++c) {
+        for (uint32_t k = 0; k < K; ++k) {
+            tmaj[static_cast<size_t>(k) * C + c] = raw[static_cast<size_t>(c) * K + k];
+        }
+    }
+    IonBuffer ib = rt.alloc_ion(tmaj.size() * sizeof(float));
+    ib.upload(tmaj.data(), tmaj.size() * sizeof(float), 0);
+    uint64_t addr = ib.device_addr();
+    wbuf->transposed_conv_w.emplace(off, std::move(ib));
+    return addr;
+}
+
+bool map_ggml_embd_type(ggml_type tp, GgmlType& out) {
+    if (map_ggml_quant_type(tp, out)) return true;
+    switch (tp) {
+        case GGML_TYPE_F32: out = GgmlType::F32; return true;
+        case GGML_TYPE_F16: out = GgmlType::F16; return true;
+        case GGML_TYPE_BF16: out = GgmlType::BF16; return true;
+        case GGML_TYPE_IQ4_NL: out = GgmlType::IQ4_NL; return true;
+        default: return false;
+    }
+}
+
+void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w, GgmlType gt, const int32_t* tok_ids, uint32_t n_rows,
+                               uint32_t hidden_size, float scale, uint16_t* dst_bf16) {
+    detail::gather_embedding_rows(g_thread_pool(), static_cast<const uint8_t*>(embd_w->data),
+                                  embd_w->ne[1], embd_w->nb[1], gt, tok_ids, n_rows, hidden_size,
+                                  scale, dst_bf16, n_rows < 96 || !env_flag("CV84X6_NO_ROW_REUSE"));
+}
+#endif
+
+} // namespace cv84x6::backend

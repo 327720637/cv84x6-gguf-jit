@@ -3640,6 +3640,37 @@ void fill_gdn_wy_constants(std::vector<uint8_t>& out_buf, uint32_t C) {
 //   + RMSNormGated * silu(z)
 // ============================================================================
 
+namespace {
+
+// Each stage appends to the same core streams. Keep the peak across all
+// stages and emit the optional barrier exactly once after the output.
+struct GdnStages {
+    MultiCoreCmdBuffer& cmd_buf;
+    const GdnCoreConfig& cfg;
+    const uint32_t num_cores, n_seq_tokens, D, k_per_core, ratio, key_dim, val_dim, conv_dim;
+    const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
+    const bool is_decode = (!cfg.gdn_is_replay && n_seq_tokens == 1u);
+    const uint32_t replay_n_rep = cfg.gdn_is_replay ? cfg.gdn_replay_n_rep[0] : 0u;
+    const bool replay_keep = cfg.gdn_is_replay && cfg.gdn_replay_keep;
+    const uint32_t replay_n_pend = cfg.gdn_is_replay ? cfg.gdn_replay_n_pend : 0u;
+    // In continuous batching a short prompt may be split at different
+    // checkpoints. Match a chain of M=1 calls, including the state round
+    // trip at every step. Bound the unrolled program and leave MTP alone.
+    const bool serial = cfg.serial_short && n_seq_tokens <= 32u && !cfg.gdn_is_replay;
+    const bool use_wy = !serial && cfg.use_chunkwise_wy && (n_seq_tokens > 8u) && !replay_keep;
+
+    uint32_t peak_lmem = 0;
+
+    void convolution();
+    void gates();
+    void normalize_qk();
+    void recurrence();
+    void save_replay();
+    void output();
+};
+
+} // namespace
+
 uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& cfg) {
     const uint32_t num_cores = cmd_buf.num_cores();
     if (cfg.M == 0 || cfg.conv_kernel != 4u) {
@@ -3696,19 +3727,27 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         return max_lmem;
     }
 
-    const float q_scale = 1.0f / std::sqrt(static_cast<float>(D));
-    const bool is_decode = (!cfg.gdn_is_replay && n_seq_tokens == 1u);
-    const uint32_t replay_n_rep = cfg.gdn_is_replay ? cfg.gdn_replay_n_rep[0] : 0u;
-    const bool replay_keep = cfg.gdn_is_replay && cfg.gdn_replay_keep;
-    const uint32_t replay_n_pend = cfg.gdn_is_replay ? cfg.gdn_replay_n_pend : 0u;
-    // In continuous batching a short prompt may be split at different
-    // checkpoints. Match a chain of M=1 calls, including the state round
-    // trip at every step. Bound the unrolled program and leave MTP alone.
-    const bool serial = cfg.serial_short && n_seq_tokens <= 32u && !cfg.gdn_is_replay;
-    const bool use_wy = !serial && cfg.use_chunkwise_wy && (n_seq_tokens > 8u) && !replay_keep;
+    GdnStages stages{cmd_buf, cfg, num_cores, n_seq_tokens, D, k_per_core, ratio, key_dim, val_dim, conv_dim};
+    stages.convolution();
+    stages.gates();
+    stages.normalize_qk();
+    stages.recurrence();
+    stages.save_replay();
+    stages.output();
 
-    uint32_t peak_lmem = 0;
+    if (stages.peak_lmem > kLaneSize) {
+        throw std::runtime_error("GDN core LMEM exceeds 256 KiB/lane: " + std::to_string(stages.peak_lmem));
+    }
 
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+    return stages.peak_lmem;
+}
+
+namespace {
+
+void GdnStages::convolution() {
     // ------------------------------------------------------------------------
     // Stage 1: Depthwise Causal Conv1d (k=4) + persistent conv_state + SiLU
     //   Each core owns its exact Q, K, V channel segments (zero cross-core barrier!)
@@ -4010,7 +4049,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
         }
     }
     peak_lmem = std::max(peak_lmem, s1_peak);
+}
 
+void GdnStages::gates() {
     // ------------------------------------------------------------------------
     // Stage 2: Compute g_t / exp(g_t) and beta = sigmoid(beta_in)
     //   Each core processes its own `ratio` blocks of `k_per_core` V-heads (matching GGUF [ratio, n_k] layout!)
@@ -4099,7 +4140,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
         }
     }
+}
 
+void GdnStages::normalize_qk() {
     // ------------------------------------------------------------------------
     // Stage 3: decode L2-Norm Q (1/sqrt(D)) & K. Prefill normalized in Stage 1.
     // ------------------------------------------------------------------------
@@ -4189,7 +4232,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
         }
     }
+}
 
+void GdnStages::recurrence() {
     // ------------------------------------------------------------------------
     // Stage 4: Gated Delta Rule Recurrence
     //   - Decode / tiny tail (M <= 8 or !use_wy): Pure-FP32 LMEM-resident sequential recurrence
@@ -4889,7 +4934,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
         }
     }
+}
 
+void GdnStages::save_replay() {
     // ------------------------------------------------------------------------
     // Stage 4.5 (rs_replay keep): Persist current step's K, V, raw g_t, beta into
     //   spk_l / spv_l / spgb_l AFTER Stage 4 has finished replaying prior pending tokens!
@@ -4952,7 +4999,9 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
         }
     }
+}
 
+void GdnStages::output() {
     // ------------------------------------------------------------------------
     // Stage 5: RMSNormGated(o) * silu(z) -> BF16 attn_out [M, val_dim]
     // ------------------------------------------------------------------------
@@ -5099,15 +5148,8 @@ uint32_t emit_gdn_core_4core(MultiCoreCmdBuffer& cmd_buf, const GdnCoreConfig& c
             }
         }
     }
-
-    if (peak_lmem > kLaneSize) {
-        throw std::runtime_error("GDN core LMEM exceeds 256 KiB/lane: " + std::to_string(peak_lmem));
-    }
-
-    if (cfg.emit_end_barrier) {
-        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
-    }
-    return peak_lmem;
 }
+
+} // namespace
 
 } // namespace cv84x6

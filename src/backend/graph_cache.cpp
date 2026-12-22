@@ -1,0 +1,195 @@
+#include "graph_cache.hpp"
+
+namespace cv84x6::backend {
+
+namespace {
+
+// O(1) cgraph structural match cache (eliminates per-token ~1,000-node reverse DAG traversal)
+inline size_t cgraph_total_view_offset(const ggml_tensor* t) {
+    size_t off = 0;
+    int guard = 0;
+    while (t != nullptr && guard++ < 8) {
+        off += t->view_offs;
+        t = t->view_src;
+    }
+    return off;
+}
+
+} // namespace
+
+const CachedCgraphLlmEntry* lookup_cgraph_llm_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes) {
+    for (const auto& e : ctx.cgraph_llm_cache) {
+        if (e.cgraph != cgraph || e.n_nodes != n_nodes) continue;
+        bool ok = true;
+        for (size_t p = 0; p < e.n_probes; ++p) {
+            const ggml_tensor* t = ggml_graph_node(cgraph, e.probe_idx[p]);
+            const size_t t_voff = cgraph_total_view_offset(t);
+            const size_t s0_voff = (t && t->src[0]) ? cgraph_total_view_offset(t->src[0]) : 0;
+            const size_t s1_voff = (t && t->src[1]) ? cgraph_total_view_offset(t->src[1]) : 0;
+            const size_t s5_voff = (t && t->src[5]) ? cgraph_total_view_offset(t->src[5]) : 0;
+            const int64_t s1_ne0 = (t && t->src[1]) ? t->src[1]->ne[0] : -1;
+            const int32_t p1 = t ? op_param_i32(t, 1) : 0;
+            const int32_t p2 = t ? op_param_i32(t, 2) : 0;
+            if (t != e.probe_ptr[p] || t->data != e.probe_data[p] ||
+                t->src[0] != e.probe_src0_ptr[p] || t->src[1] != e.probe_src1_ptr[p] ||
+                t->op != e.probe_op[p] ||
+                t->ne[0] != e.probe_ne0[p] || t->ne[1] != e.probe_ne1[p] ||
+                t->ne[2] != e.probe_ne2[p] || t->ne[3] != e.probe_ne3[p] ||
+                t_voff != e.probe_view_offs[p] ||
+                s0_voff != e.probe_src0_view_offs[p] ||
+                s1_voff != e.probe_src1_view_offs[p] ||
+                s5_voff != e.probe_src5_view_offs[p] ||
+                s1_ne0 != e.probe_src1_ne0[p] ||
+                p1 != e.probe_op_param1[p] ||
+                p2 != e.probe_op_param2[p]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ctx.stats.cgraph_cache_hits++;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes,
+                                                    int prefix_end, MatchedLlmGraph&& matched) {
+    CachedCgraphLlmEntry e;
+    e.cgraph = cgraph;
+    e.n_nodes = n_nodes;
+    e.prefix_end = prefix_end;
+    e.matched = std::move(matched);
+    auto add_probe = [&](int idx) {
+        if (idx < 0 || idx >= n_nodes || e.n_probes >= CachedCgraphLlmEntry::kMaxProbes) return;
+        for (size_t k = 0; k < e.n_probes; ++k) {
+            if (e.probe_idx[k] == idx) return;
+        }
+        const ggml_tensor* t = ggml_graph_node(cgraph, idx);
+        e.probe_idx[e.n_probes] = idx;
+        e.probe_ptr[e.n_probes] = t;
+        e.probe_data[e.n_probes] = t->data;
+        e.probe_src0_ptr[e.n_probes] = t->src[0];
+        e.probe_src1_ptr[e.n_probes] = t->src[1];
+        e.probe_op[e.n_probes] = t->op;
+        e.probe_ne0[e.n_probes] = t->ne[0];
+        e.probe_ne1[e.n_probes] = t->ne[1];
+        e.probe_ne2[e.n_probes] = t->ne[2];
+        e.probe_ne3[e.n_probes] = t->ne[3];
+        e.probe_view_offs[e.n_probes] = cgraph_total_view_offset(t);
+        e.probe_src0_view_offs[e.n_probes] = t->src[0] ? cgraph_total_view_offset(t->src[0]) : 0;
+        e.probe_src1_view_offs[e.n_probes] = t->src[1] ? cgraph_total_view_offset(t->src[1]) : 0;
+        e.probe_src5_view_offs[e.n_probes] = t->src[5] ? cgraph_total_view_offset(t->src[5]) : 0;
+        e.probe_src1_ne0[e.n_probes] = t->src[1] ? t->src[1]->ne[0] : -1;
+        e.probe_op_param1[e.n_probes] = op_param_i32(t, 1);
+        e.probe_op_param2[e.n_probes] = op_param_i32(t, 2);
+        e.n_probes++;
+    };
+    add_probe(0);
+    if (prefix_end > 0) add_probe(prefix_end - 1);
+    add_probe(n_nodes - 1);
+    add_probe(e.matched.h_nextn_write_idx);
+    if (e.matched.last_node_idx >= 0) add_probe(e.matched.last_node_idx);
+    // Probe first FA, GDN, SSM_CONV, FILL, state CPY, and non-embedding GET_ROWS nodes so
+    // rs_head/rs_zero/rs_in_place/n_streams changes NEVER alias across slots!
+    bool got_fa = false, got_gdn = false, got_conv = false, got_fill = false, got_cpy = false, got_rs_gr = false;
+    for (int i = 0; i < n_nodes && !(got_fa && got_gdn && got_conv && got_fill && got_cpy && got_rs_gr); ++i) {
+        const ggml_tensor* t = ggml_graph_node(cgraph, i);
+        if (!got_fa && t->op == GGML_OP_FLASH_ATTN_EXT) { add_probe(i); got_fa = true; }
+        else if (!got_gdn && t->op == GGML_OP_GATED_DELTA_NET) { add_probe(i); got_gdn = true; }
+        else if (!got_conv && t->op == GGML_OP_SSM_CONV) { add_probe(i); got_conv = true; }
+        else if (!got_fill && t->op == GGML_OP_FILL) { add_probe(i); got_fill = true; }
+        else if (!got_cpy && t->op == GGML_OP_CPY) { add_probe(i); got_cpy = true; }
+        else if (!got_rs_gr && t->op == GGML_OP_GET_ROWS &&
+                 t->src[0] != e.matched.tok_embd_weight &&
+                 t->src[0] != e.matched.ple_table_w &&
+                 t->src[0] != e.matched.gated_ple_tok_embd_w) {
+            add_probe(i);
+            got_rs_gr = true;
+        }
+    }
+    // Probe all trailing sampling nodes (both single-row sampling_tail and multi-row sampled_rows)
+    if (e.matched.sampling_tail.valid || !e.matched.sampled_rows.empty()) {
+        for (int i = n_nodes - 1; i >= 0 && e.n_probes < CachedCgraphLlmEntry::kMaxProbes; --i) {
+            const ggml_tensor* t = ggml_graph_node(cgraph, i);
+            if (t == e.matched.logits_tensor) break;
+            if (t->op == GGML_OP_ARGMAX || t->op == GGML_OP_VIEW || t->op == GGML_OP_GET_ROWS) {
+                add_probe(i);
+            }
+        }
+    }
+    // Evenly sample interior nodes across the graph for O(1) structural guard
+    for (int s = 1; s <= 8; ++s) {
+        add_probe((n_nodes * s) / 9);
+    }
+    if (ctx.cgraph_llm_cache.size() >= BackendContext::kMaxCgraphCache) {
+        ctx.cgraph_llm_cache.erase(ctx.cgraph_llm_cache.begin());
+    }
+    ctx.cgraph_llm_cache.push_back(std::move(e));
+    return ctx.cgraph_llm_cache.back();
+}
+
+const CachedCgraphMtpEntry* lookup_cgraph_mtp_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes) {
+    for (const auto& e : ctx.cgraph_mtp_cache) {
+        if (e.cgraph != cgraph || e.n_nodes != n_nodes) continue;
+        bool ok = true;
+        for (size_t p = 0; p < e.n_probes; ++p) {
+            const ggml_tensor* t = ggml_graph_node(cgraph, e.probe_idx[p]);
+            if (t != e.probe_ptr[p] || t->op != e.probe_op[p] ||
+                t->ne[0] != e.probe_ne0[p] || t->ne[1] != e.probe_ne1[p] ||
+                cgraph_total_view_offset(t) != e.probe_view_offs[p]) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) {
+            ctx.stats.cgraph_cache_hits++;
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes,
+                                                    int prefix_end, MatchedMtpGraph&& matched) {
+    CachedCgraphMtpEntry e;
+    e.cgraph = cgraph;
+    e.n_nodes = n_nodes;
+    e.prefix_end = prefix_end;
+    e.matched = std::move(matched);
+    auto add_probe = [&](int idx) {
+        if (idx < 0 || idx >= n_nodes || e.n_probes >= CachedCgraphMtpEntry::kMaxProbes) return;
+        for (size_t k = 0; k < e.n_probes; ++k) {
+            if (e.probe_idx[k] == idx) return;
+        }
+        const ggml_tensor* t = ggml_graph_node(cgraph, idx);
+        e.probe_idx[e.n_probes] = idx;
+        e.probe_ptr[e.n_probes] = t;
+        e.probe_op[e.n_probes] = t->op;
+        e.probe_ne0[e.n_probes] = t->ne[0];
+        e.probe_ne1[e.n_probes] = t->ne[1];
+        e.probe_view_offs[e.n_probes] = cgraph_total_view_offset(t);
+        e.n_probes++;
+    };
+    add_probe(0);
+    add_probe(n_nodes - 1);
+    if (e.matched.last_node_idx >= 0) add_probe(e.matched.last_node_idx);
+    for (int i = 0; i < n_nodes && e.n_probes < CachedCgraphMtpEntry::kMaxProbes; ++i) {
+        const ggml_tensor* t = ggml_graph_node(cgraph, i);
+        if (t->op == GGML_OP_CONCAT || t->op == GGML_OP_FLASH_ATTN_EXT ||
+            t->op == GGML_OP_TOP_K || t->op == GGML_OP_SET_ROWS) {
+            add_probe(i);
+        }
+    }
+    for (int s = 1; s <= 6; ++s) {
+        add_probe((n_nodes * s) / 7);
+    }
+    if (ctx.cgraph_mtp_cache.size() >= BackendContext::kMaxCgraphCache) {
+        ctx.cgraph_mtp_cache.erase(ctx.cgraph_mtp_cache.begin());
+    }
+    ctx.cgraph_mtp_cache.push_back(std::move(e));
+    return ctx.cgraph_mtp_cache.back();
+}
+
+} // namespace cv84x6::backend

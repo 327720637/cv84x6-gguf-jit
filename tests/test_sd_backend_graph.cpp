@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -149,6 +150,52 @@ TEST_CASE(sd_supports_op_and_offload_matrix) {
     ASSERT_TRUE(ggml_backend_dev_supports_op(dev, fa30));
 
     ggml_free(ctx);
+}
+
+TEST_CASE(sd_weight_lifetime_across_backend_instances) {
+    using Backend = std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)>;
+    using Buffer = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+    using Context = std::unique_ptr<ggml_context, decltype(&ggml_free)>;
+    auto dev = load_cv84x6_dev();
+    Backend survivor{ggml_backend_dev_init(dev, nullptr), ggml_backend_free};
+    ASSERT_TRUE(survivor);
+
+    // Reuse the graph arena and the same shape with opposite weights.
+    // A stale pack would return the previous sign for every nonzero element.
+    std::vector<uint8_t> arena(2 * 1024 * 1024);
+    for (float sign : {1.0f, -1.0f, 1.0f}) {
+        Backend owner{ggml_backend_dev_init(dev, nullptr), ggml_backend_free};
+        ASSERT_TRUE(owner);
+        Context ctx{ggml_init({arena.size(), arena.data(), true}), ggml_free};
+        ASSERT_TRUE(ctx);
+        constexpr int channels = 16;
+        auto* x = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F32, 4, 3, channels, 1);
+        auto* w = ggml_new_tensor_4d(ctx.get(), GGML_TYPE_F16, 1, 1, channels, channels);
+        auto* y = ggml_conv_2d_direct(ctx.get(), w, x, 1, 1, 0, 0, 1, 1);
+        auto* graph = ggml_new_graph_custom(ctx.get(), 64, false);
+        ggml_build_forward_expand(graph, y);
+        Buffer buf{ggml_backend_alloc_ctx_tensors(ctx.get(), owner.get()), ggml_backend_buffer_free};
+        ASSERT_TRUE(buf);
+        std::vector<ggml_fp16_t> weights(channels * channels, ggml_fp32_to_fp16(0.0f));
+        for (int c = 0; c < channels; ++c) weights[c * channels + c] = ggml_fp32_to_fp16(sign);
+        ggml_backend_tensor_set(w, weights.data(), 0, ggml_nbytes(w));
+
+        auto check = [&](ggml_backend_t backend, int shift) {
+            std::vector<float> values(ggml_nelements(x)), result(ggml_nelements(y));
+            for (size_t i = 0; i < values.size(); ++i) values[i] = float(int(i % 17) - shift);
+            ggml_backend_tensor_set(x, values.data(), 0, ggml_nbytes(x));
+            ASSERT_EQ(ggml_backend_graph_compute(backend, graph), GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(y, result.data(), 0, ggml_nbytes(y));
+            ASSERT_EQ(result.size(), values.size());
+            for (size_t i = 0; i < values.size(); ++i) ASSERT_EQ(result[i], sign * values[i]);
+        };
+        check(owner.get(), 1);
+        check(survivor.get(), 3);
+        owner.reset();
+        check(survivor.get(), 5);
+        // Freeing the shared buffer must invalidate the survivor's pack.
+        buf.reset();
+    }
 }
 
 TEST_CASE(sd_graph_conv2d_groupnorm_upsample_resnet_e2e) {
