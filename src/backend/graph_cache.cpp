@@ -17,9 +17,7 @@ inline size_t cgraph_total_view_offset(const ggml_tensor* t) {
 
 } // namespace
 
-const CachedCgraphLlmEntry* lookup_cgraph_llm_cache(BackendContext& ctx,
-                                                    ggml_cgraph* cgraph,
-                                                    int n_nodes) {
+const CachedCgraphLlmEntry* lookup_cgraph_llm_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes) {
     for (const auto& e : ctx.cgraph_llm_cache) {
         if (e.cgraph != cgraph || e.n_nodes != n_nodes) continue;
         bool ok = true;
@@ -56,11 +54,8 @@ const CachedCgraphLlmEntry* lookup_cgraph_llm_cache(BackendContext& ctx,
     return nullptr;
 }
 
-const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx,
-                                                    ggml_cgraph* cgraph,
-                                                    int n_nodes,
-                                                    int prefix_end,
-                                                    MatchedLlmGraph&& matched) {
+const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes,
+                                                    int prefix_end, MatchedLlmGraph&& matched) {
     CachedCgraphLlmEntry e;
     e.cgraph = cgraph;
     e.n_nodes = n_nodes;
@@ -135,9 +130,7 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx,
     return ctx.cgraph_llm_cache.back();
 }
 
-const CachedCgraphMtpEntry* lookup_cgraph_mtp_cache(BackendContext& ctx,
-                                                    ggml_cgraph* cgraph,
-                                                    int n_nodes) {
+const CachedCgraphMtpEntry* lookup_cgraph_mtp_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes) {
     for (const auto& e : ctx.cgraph_mtp_cache) {
         if (e.cgraph != cgraph || e.n_nodes != n_nodes) continue;
         bool ok = true;
@@ -158,11 +151,8 @@ const CachedCgraphMtpEntry* lookup_cgraph_mtp_cache(BackendContext& ctx,
     return nullptr;
 }
 
-const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(BackendContext& ctx,
-                                                    ggml_cgraph* cgraph,
-                                                    int n_nodes,
-                                                    int prefix_end,
-                                                    MatchedMtpGraph&& matched) {
+const CachedCgraphMtpEntry& insert_cgraph_mtp_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_nodes,
+                                                    int prefix_end, MatchedMtpGraph&& matched) {
     CachedCgraphMtpEntry e;
     e.cgraph = cgraph;
     e.n_nodes = n_nodes;

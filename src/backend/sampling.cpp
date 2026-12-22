@@ -6,7 +6,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 
 namespace cv84x6::backend {
 
@@ -88,9 +87,8 @@ uint32_t argmax_bf16_neon(const uint16_t* logits_bf16, size_t vocab_size) {
 #endif
 }
 
-template<bool RejectNaN>
-bool bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k,
-                    std::vector<SampleCand>& out) {
+template <bool RejectNaN>
+bool bf16_topk_neon(const uint16_t* logits_bf16, size_t vocab_size, size_t k, std::vector<SampleCand>& out) {
     out.clear();
     if (vocab_size == 0 || k == 0) return false;
     k = std::min(k, vocab_size);
@@ -231,9 +229,7 @@ void bf16_filter_gt_neon(const uint16_t* logits_bf16, size_t vocab_size, float c
 } // namespace
 
 // Fast NEON BF16 backend sampling chain (Greedy + Stochastic: TopK / MinP / TopP / Temp / Dist in ANY order)
-void execute_bf16_sampling_chain(BackendContext& ctx,
-                                 const MatchedLlmGraph& g,
-                                 const uint16_t* bf16_logits,
+void execute_bf16_sampling_chain(BackendContext& ctx, const MatchedLlmGraph& g, const uint16_t* bf16_logits,
                                  uint32_t vocab_size) {
     const auto& tail = g.sampling_tail;
     if (!tail.valid || !tail.sampled_token) return;

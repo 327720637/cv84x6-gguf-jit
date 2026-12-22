@@ -2055,14 +2055,12 @@ bool match_shortconv_branch(const ggml_tensor* attn_out,
     layer.shortconv_rs_in_place = rs_in_place;
     return true;
 }
-
-} // namespace
-
-bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx) {
-    out = MatchedLlmGraph{};
-    const int total_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
-    const int n_nodes = (max_node_idx >= 0 && max_node_idx < total_nodes) ? (max_node_idx + 1) : total_nodes;
-    if (n_nodes < 16) return false;
+// All passes operate on the same graph slice. The maps are request-local
+// and must never become part of a cached graph or command image.
+struct LlmMatcher {
+    const ggml_cgraph* cgraph;
+    MatchedLlmGraph& out;
+    int max_node_idx, total_nodes, n_nodes;
 
     // Build maps:
     //   - base_cache_tensor -> SET_ROWS node (view_offs==0: KV cache & idx raw K writes)
@@ -2073,6 +2071,30 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     GdnRsNodeMaps rs_maps;
     // Also track the index of every node in cgraph->nodes
     std::unordered_map<const ggml_tensor*, int> node_idx;
+
+    LlmMatcher(const ggml_cgraph* graph, MatchedLlmGraph& result, int last, int total, int count)
+        : cgraph(graph), out(result), max_node_idx(last), total_nodes(total), n_nodes(count) {}
+
+    void index_nodes();
+    const ggml_tensor* match_terminal();
+    bool match_head(const ggml_tensor*& cur, bool& embedding);
+    void match_sampling_rows();
+    bool match();
+};
+
+} // namespace
+
+bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx) {
+    out = MatchedLlmGraph{};
+    const int total_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
+    const int n_nodes = (max_node_idx >= 0 && max_node_idx < total_nodes) ? (max_node_idx + 1) : total_nodes;
+    if (n_nodes < 16) return false;
+    return LlmMatcher(cgraph, out, max_node_idx, total_nodes, n_nodes).match();
+}
+
+namespace {
+
+void LlmMatcher::index_nodes() {
     node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
     for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
@@ -2106,7 +2128,9 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             }
         }
     }
+}
 
+const ggml_tensor* LlmMatcher::match_terminal() {
     // Walk backwards from the final node in cgraph!
     // Supports:
     //   1. Plain LLM (no sampling tail): ends at lm_head (or output_norm or last layer)
@@ -2497,11 +2521,13 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             }
         }
     }
+    return cur;
+}
 
+bool LlmMatcher::match_head(const ggml_tensor*& cur, bool& embedding) {
     // Embedding graphs end at the normalized hidden state or pool its rows.
     // Match this before scanning for a projection: an inner FFN projection
     // also consumes a normalized tensor, but is not the output head.
-    bool embedding = false;
     if (!cur && n_nodes > 0) {
         const auto* last = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), n_nodes - 1);
         const ggml_tensor* final = last;
@@ -2606,7 +2632,10 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             cur = unwrap_single_view(x);
         }
     }
+    return true;
+}
 
+void LlmMatcher::match_sampling_rows() {
     // 1b. When single-row sampling_tail didn't claim the tail, scan ALL trailing nodes after
     //     logits_tensor to collect every active greedy sampling row (multi-row B=1..N) or flag
     //     any unhandled non-greedy tail for safe post-LLM fallback!
@@ -2733,6 +2762,14 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
             }
         }
     }
+}
+
+bool LlmMatcher::match() {
+    index_nodes();
+    const ggml_tensor* cur = match_terminal();
+    bool embedding = false;
+    if (!match_head(cur, embedding)) return false;
+    match_sampling_rows();
 
     // 2. Optional post-norm GET_ROWS(norm, inp_out_ids) (Qwen3.5 crops after output_norm)
     cur = unwrap_optional_crop(cur, out.inp_out_ids);
@@ -3438,6 +3475,8 @@ bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out
     out.structural_hash = h;
     return true;
 }
+
+} // namespace
 
 bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int max_node_idx) {
     out = MatchedVitGraph{};

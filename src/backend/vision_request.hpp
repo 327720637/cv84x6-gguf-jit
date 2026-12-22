@@ -1,0 +1,71 @@
+#pragma once
+
+#include "context.hpp"
+#include "cv84x6/vision.hpp"
+
+namespace cv84x6::backend {
+
+struct VitLayout {
+    uint32_t s_pad = 0, b_kv = 0;
+    uint64_t off_patch_in = 0, off_pos_res = 0;
+    uint64_t off_hidden = 0, off_norm = 0, off_clamp_tmp = 0;
+    uint64_t off_qkv = 0, off_k_rot = 0, off_v_pad = 0, off_attn_out = 0;
+    uint64_t off_ffn_h = 0, off_ffn_up = 0, off_merge_h = 0;
+    uint64_t act_total = 0;
+    uint64_t off_cos = 0, off_sin = 0, off_tmask = 0;
+    uint64_t dyn_total = 0;
+};
+
+inline constexpr uint32_t kVitSlotLn1W = 1u;
+inline constexpr uint32_t kVitSlotLn1B = 2u;
+inline constexpr uint32_t kVitSlotQkvW = 3u;
+inline constexpr uint32_t kVitSlotQkvB = 4u;
+inline constexpr uint32_t kVitSlotOW   = 5u;
+inline constexpr uint32_t kVitSlotOB   = 6u;
+inline constexpr uint32_t kVitSlotLn2W = 7u;
+inline constexpr uint32_t kVitSlotLn2B = 8u;
+inline constexpr uint32_t kVitSlotFc1W = 9u;
+inline constexpr uint32_t kVitSlotFc1B = 10u;
+inline constexpr uint32_t kVitSlotFc2W = 11u;
+inline constexpr uint32_t kVitSlotFc2B = 12u;
+inline constexpr uint32_t kVitSlotQW   = 13u;
+inline constexpr uint32_t kVitSlotQB   = 14u;
+inline constexpr uint32_t kVitSlotKW   = 15u;
+inline constexpr uint32_t kVitSlotKB   = 16u;
+inline constexpr uint32_t kVitSlotVW   = 17u;
+inline constexpr uint32_t kVitSlotVB   = 18u;
+
+struct VitRequest {
+    BackendContext& ctx;
+    const MatchedVitGraph& g;
+    BareRuntime* rt;
+    BufferContext* wbuf;
+    bool prof;
+    const uint32_t S = g.n_patches;
+    const uint32_t H = g.hidden_size;
+    const uint32_t D = g.layers[0].head_dim;
+    const uint32_t n_heads = g.layers[0].n_heads;
+    const uint32_t ffn = g.layers[0].ffn_size;
+    const uint32_t out_tokens = g.has_merger ? (S / g.merge_factor) : S;
+    const uint32_t out_dim = g.has_merger ? g.projection_dim : H;
+    const uint32_t patch_k = g.has_patch_embed ? (3u * g.patch_size * g.patch_size) : 0u;
+
+    uint64_t patch_w_dev_addr = 0;
+    std::vector<HalfProjection> vit_parts{};
+    std::unordered_map<uint64_t, size_t> vit_indices{};
+    std::shared_ptr<IonBuffer> vit_pack{};
+    CachedVitPlan* vplan = nullptr;
+    uint8_t* act_mapped = nullptr;
+
+    bool pack_weights(const ggml_tensor* ref_w);
+    bool stage_inputs();
+    ggml_status launch();
+    uint8_t vit_w_tag(const ggml_tensor* t) const;
+    uint64_t vit_w_off(const ggml_tensor* t) const;
+    VitLayout scratch_layout() const;
+    void lookup_plan();
+    MultiCoreCmdBuffer build_vit_block_cmd(const VitLayout& layout, const MatchedVitLayer& l, bool as_template,
+                                           bool emit_start_barrier);
+};
+
+} // namespace cv84x6::backend

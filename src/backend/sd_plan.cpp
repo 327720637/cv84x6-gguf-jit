@@ -27,16 +27,35 @@ inline bool is_1d_channel_broadcast(const ggml_tensor* t, int64_t C) {
            (t->ne[0] == C && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1);
 }
 
-} // namespace
-
-bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>& out) {
-    out.clear();
-    if (!cgraph) return false;
-    const int n_nodes = ggml_graph_n_nodes(cgraph);
-    if (n_nodes <= 0) return false;
-
+// A claimed node belongs to exactly one segment. A partial match must
+// leave the graph available to later matchers and node-level fallback.
+struct SegmentPlanner {
+    ggml_cgraph* cgraph;
+    int n_nodes;
     std::unordered_map<const ggml_tensor*, int> idx_of;
     std::unordered_map<const ggml_tensor*, int> uses;
+    std::vector<uint8_t> claimed;
+    std::vector<SdGraphSegment> raw_segs;
+
+    SegmentPlanner(ggml_cgraph* graph, int count) : cgraph(graph), n_nodes(count) {}
+
+    bool index_graph();
+    int find_single_consumer(const ggml_tensor* t, int start_idx) const;
+    void try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx, std::vector<int>& owned,
+                              DiffusionActKind& act) const;
+    void claim(SdGraphSegment& seg, std::vector<int>& owned);
+    void match_conv(int i, const ggml_tensor* n);
+    void match_group_norm(int i, const ggml_tensor* n);
+    void match_upscale(int i, const ggml_tensor* n);
+    void match_adaln(int i, const ggml_tensor* n);
+    void match_gated_residual(int i, const ggml_tensor* n);
+    void match_attention(int i, const ggml_tensor* n);
+    void match_linear(int i, const ggml_tensor* n);
+    bool plan(std::vector<SdGraphSegment>& out);
+    bool merge_residuals(std::vector<SdGraphSegment>& out);
+};
+
+bool SegmentPlanner::index_graph() {
     idx_of.reserve(static_cast<size_t>(n_nodes) * 2u);
     uses.reserve(static_cast<size_t>(n_nodes) * 2u);
     for (int i = 0; i < n_nodes; ++i) {
@@ -64,11 +83,10 @@ bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>
             break;
         }
     }
-    if (!has_sd_op) return false;
+    return has_sd_op;
+}
 
-    std::vector<uint8_t> claimed(static_cast<size_t>(n_nodes), 0u);
-
-    auto find_single_consumer = [&](const ggml_tensor* t, int start_idx) -> int {
+int SegmentPlanner::find_single_consumer(const ggml_tensor* t, int start_idx) const {
         auto uit = uses.find(t);
         if (uit == uses.end() || uit->second != 1) return -1;
         for (int j = start_idx + 1; j < n_nodes; ++j) {
@@ -79,452 +97,410 @@ bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>
             }
         }
         return -1;
-    };
+}
 
-    auto try_attach_unary_act = [&](const ggml_tensor*& cur, int& cur_idx,
-                                    std::vector<int>& owned, DiffusionActKind& act) {
-        int next_idx = find_single_consumer(cur, cur_idx);
-        if (next_idx < 0) return;
-        const ggml_tensor* nxt = ggml_graph_node(cgraph, next_idx);
-        if (nxt->op == GGML_OP_UNARY && nxt->src[0] == cur && nxt->type == GGML_TYPE_F32) {
-            auto uop = ggml_get_unary_op(nxt);
-            if (uop == GGML_UNARY_OP_SILU) {
-                act = DiffusionActKind::Silu;
-                cur = nxt;
-                cur_idx = next_idx;
-                owned.push_back(next_idx);
-            } else if (uop == GGML_UNARY_OP_GELU) {
-                act = DiffusionActKind::GeluTanh;
-                cur = nxt;
-                cur_idx = next_idx;
-                owned.push_back(next_idx);
+void SegmentPlanner::try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx, std::vector<int>& owned,
+                                          DiffusionActKind& act) const {
+    int next_idx = find_single_consumer(cur, cur_idx);
+    if (next_idx < 0) return;
+    const ggml_tensor* nxt = ggml_graph_node(cgraph, next_idx);
+    if (nxt->op == GGML_OP_UNARY && nxt->src[0] == cur && nxt->type == GGML_TYPE_F32) {
+        auto uop = ggml_get_unary_op(nxt);
+        if (uop == GGML_UNARY_OP_SILU) {
+            act = DiffusionActKind::Silu;
+            cur = nxt;
+            cur_idx = next_idx;
+            owned.push_back(next_idx);
+        } else if (uop == GGML_UNARY_OP_GELU) {
+            act = DiffusionActKind::GeluTanh;
+            cur = nxt;
+            cur_idx = next_idx;
+            owned.push_back(next_idx);
+        }
+    }
+}
+
+void SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
+    std::sort(owned.begin(), owned.end());
+    seg.owned_nodes = std::move(owned);
+    seg.last_node_idx = seg.owned_nodes.back();
+    for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
+    raw_segs.push_back(std::move(seg));
+}
+
+void SegmentPlanner::match_conv(int i, const ggml_tensor* n) {
+    if (!n->src[0] || !n->src[1] || n->src[1]->type != GGML_TYPE_F32) return;
+    const ggml_tensor* w = n->src[0];
+    const ggml_tensor* x = n->src[1];
+    const ggml_tensor* cur = n;
+    int cur_idx = i;
+    std::vector<int> owned{i};
+    if (n->op == GGML_OP_IM2COL) {
+        // A lowered convolution must have a single consumer at each step.
+        if (op_param_i32(n, 6) == 0 || w->ne[2] != x->ne[2] || x->ne[3] < 1) return;
+        const int r_i2c_idx = find_single_consumer(n, i);
+        if (r_i2c_idx < 0 || ggml_graph_node(cgraph, r_i2c_idx)->op != GGML_OP_RESHAPE) return;
+        const ggml_tensor* r_i2c = ggml_graph_node(cgraph, r_i2c_idx);
+        const int mm_idx = find_single_consumer(r_i2c, r_i2c_idx);
+        if (mm_idx < 0) return;
+        const ggml_tensor* mm = ggml_graph_node(cgraph, mm_idx);
+        if (mm->op != GGML_OP_MUL_MAT || mm->src[0] != r_i2c || peel_reshape_view(mm->src[1]) != w) return;
+        const int r4_idx = find_single_consumer(mm, mm_idx);
+        if (r4_idx < 0 || ggml_graph_node(cgraph, r4_idx)->op != GGML_OP_RESHAPE) return;
+        const int perm_idx = find_single_consumer(ggml_graph_node(cgraph, r4_idx), r4_idx);
+        if (perm_idx < 0 || ggml_graph_node(cgraph, perm_idx)->op != GGML_OP_PERMUTE) return;
+        const int cont_idx = find_single_consumer(ggml_graph_node(cgraph, perm_idx), perm_idx);
+        if (cont_idx < 0 || ggml_graph_node(cgraph, cont_idx)->op != GGML_OP_CONT) return;
+        owned.push_back(r_i2c_idx);
+        auto wit = idx_of.find(mm->src[1]);
+        if (wit != idx_of.end() && mm->src[1]->op == GGML_OP_RESHAPE &&
+            uses[mm->src[1]] == 1 && !claimed[static_cast<size_t>(wit->second)]) {
+            owned.push_back(wit->second);
+        }
+        owned.push_back(mm_idx);
+        owned.push_back(r4_idx);
+        owned.push_back(perm_idx);
+        owned.push_back(cont_idx);
+        cur = ggml_graph_node(cgraph, cont_idx);
+        cur_idx = cont_idx;
+    }
+    const ggml_tensor* bias = nullptr;
+    int badd_idx = find_single_consumer(cur, cur_idx);
+    if (badd_idx >= 0) {
+        const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
+        if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
+            is_1d_channel_broadcast(badd->src[1], w->ne[3])) {
+            bias = peel_reshape_view(badd->src[1]);
+            auto bit = idx_of.find(badd->src[1]);
+            if (bit != idx_of.end() && badd->src[1]->op == GGML_OP_RESHAPE &&
+                uses[badd->src[1]] == 1 && !claimed[static_cast<size_t>(bit->second)]) {
+                owned.push_back(bit->second);
+            }
+            owned.push_back(badd_idx);
+            cur = badd;
+            cur_idx = badd_idx;
+        }
+    }
+    DiffusionActKind act = DiffusionActKind::None;
+    try_attach_unary_act(cur, cur_idx, owned, act);
+
+    SdGraphSegment seg;
+    seg.kind = SdGraphSegment::Kind::FusedConv2D;
+    seg.input = x;
+    seg.output = cur;
+    seg.weight = w;
+    seg.bias = bias;
+    seg.act = act;
+    seg.sw = static_cast<uint32_t>(op_param_i32(n, 0));
+    seg.sh = static_cast<uint32_t>(op_param_i32(n, 1));
+    seg.pw = static_cast<uint32_t>(op_param_i32(n, 2));
+    seg.ph = static_cast<uint32_t>(op_param_i32(n, 3));
+    seg.dw = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 4)));
+    seg.dh = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 5)));
+    claim(seg, owned);
+}
+
+void SegmentPlanner::match_group_norm(int i, const ggml_tensor* n) {
+    if (n->op == GGML_OP_GROUP_NORM && n->src[0] && n->type == GGML_TYPE_F32 &&
+        n->ne[2] >= 16 && (n->ne[2] % 16) == 0) {
+        std::vector<int> owned = {i};
+        const ggml_tensor* cur = n;
+        int cur_idx = i;
+        const ggml_tensor* gn_w = nullptr;
+        const ggml_tensor* gn_b = nullptr;
+        const int64_t C = n->ne[2];
+
+        int m_idx = find_single_consumer(cur, cur_idx);
+        if (m_idx >= 0) {
+            const ggml_tensor* mn = ggml_graph_node(cgraph, m_idx);
+            if (mn->op == GGML_OP_MUL && mn->src[0] == cur && is_1d_channel_broadcast(mn->src[1], C)) {
+                gn_w = peel_reshape_view(mn->src[1]);
+                auto wit = idx_of.find(mn->src[1]);
+                if (wit != idx_of.end() && mn->src[1]->op == GGML_OP_RESHAPE &&
+                    uses[mn->src[1]] == 1 && !claimed[static_cast<size_t>(wit->second)]) {
+                    owned.push_back(wit->second);
+                }
+                owned.push_back(m_idx);
+                cur = mn;
+                cur_idx = m_idx;
             }
         }
-    };
-
-    std::vector<SdGraphSegment> raw_segs;
-
-    for (int i = 0; i < n_nodes; ++i) {
-        if (claimed[static_cast<size_t>(i)]) continue;
-        const ggml_tensor* n = ggml_graph_node(cgraph, i);
-
-        // 1a. FusedConv2D: ggml_conv_2d (IM2COL -> RESHAPE -> MUL_MAT -> RESHAPE -> PERMUTE -> CONT [+ bias] [+ act])
-        if (n->op == GGML_OP_IM2COL && n->src[0] && n->src[1] && n->src[1]->type == GGML_TYPE_F32) {
-            const ggml_tensor* w = n->src[0];
-            const ggml_tensor* x = n->src[1];
-            if (op_param_i32(n, 6) != 0 && w->ne[2] == x->ne[2] && x->ne[3] >= 1) {
-                int r_i2c_idx = find_single_consumer(n, i);
-                if (r_i2c_idx >= 0 && ggml_graph_node(cgraph, r_i2c_idx)->op == GGML_OP_RESHAPE) {
-                    const ggml_tensor* r_i2c = ggml_graph_node(cgraph, r_i2c_idx);
-                    int mm_idx = find_single_consumer(r_i2c, r_i2c_idx);
-                    if (mm_idx >= 0) {
-                        const ggml_tensor* mm = ggml_graph_node(cgraph, mm_idx);
-                        if (mm->op == GGML_OP_MUL_MAT && mm->src[0] == r_i2c &&
-                            peel_reshape_view(mm->src[1]) == w) {
-                            int r4_idx = find_single_consumer(mm, mm_idx);
-                            if (r4_idx >= 0 && ggml_graph_node(cgraph, r4_idx)->op == GGML_OP_RESHAPE) {
-                                int perm_idx = find_single_consumer(ggml_graph_node(cgraph, r4_idx), r4_idx);
-                                if (perm_idx >= 0 && ggml_graph_node(cgraph, perm_idx)->op == GGML_OP_PERMUTE) {
-                                    int cont_idx = find_single_consumer(ggml_graph_node(cgraph, perm_idx), perm_idx);
-                                    if (cont_idx >= 0 && ggml_graph_node(cgraph, cont_idx)->op == GGML_OP_CONT) {
-                                        std::vector<int> owned = {i, r_i2c_idx};
-                                        auto wit = idx_of.find(mm->src[1]);
-                                        if (wit != idx_of.end() && mm->src[1]->op == GGML_OP_RESHAPE &&
-                                            uses[mm->src[1]] == 1 && !claimed[static_cast<size_t>(wit->second)]) {
-                                            owned.push_back(wit->second);
-                                        }
-                                        owned.push_back(mm_idx);
-                                        owned.push_back(r4_idx);
-                                        owned.push_back(perm_idx);
-                                        owned.push_back(cont_idx);
-                                        const ggml_tensor* cur = ggml_graph_node(cgraph, cont_idx);
-                                        int cur_idx = cont_idx;
-                                        const ggml_tensor* bias = nullptr;
-                                        int badd_idx = find_single_consumer(cur, cur_idx);
-                                        if (badd_idx >= 0) {
-                                            const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
-                                            if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-                                                is_1d_channel_broadcast(badd->src[1], w->ne[3])) {
-                                                bias = peel_reshape_view(badd->src[1]);
-                                                auto bit = idx_of.find(badd->src[1]);
-                                                if (bit != idx_of.end() && badd->src[1]->op == GGML_OP_RESHAPE &&
-                                                    uses[badd->src[1]] == 1 && !claimed[static_cast<size_t>(bit->second)]) {
-                                                    owned.push_back(bit->second);
-                                                }
-                                                owned.push_back(badd_idx);
-                                                cur = badd;
-                                                cur_idx = badd_idx;
-                                            }
-                                        }
-                                        DiffusionActKind act = DiffusionActKind::None;
-                                        try_attach_unary_act(cur, cur_idx, owned, act);
-
-                                        SdGraphSegment seg;
-                                        seg.kind = SdGraphSegment::Kind::FusedConv2D;
-                                        seg.input = x;
-                                        seg.output = cur;
-                                        seg.weight = w;
-                                        seg.bias = bias;
-                                        seg.act = act;
-                                        seg.sw = static_cast<uint32_t>(op_param_i32(n, 0));
-                                        seg.sh = static_cast<uint32_t>(op_param_i32(n, 1));
-                                        seg.pw = static_cast<uint32_t>(op_param_i32(n, 2));
-                                        seg.ph = static_cast<uint32_t>(op_param_i32(n, 3));
-                                        seg.dw = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 4)));
-                                        seg.dh = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 5)));
-                                        std::sort(owned.begin(), owned.end());
-                                        seg.owned_nodes = std::move(owned);
-                                        seg.last_node_idx = seg.owned_nodes.back();
-                                        for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
-                                        raw_segs.push_back(std::move(seg));
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
+        int a_idx = find_single_consumer(cur, cur_idx);
+        if (a_idx >= 0) {
+            const ggml_tensor* an = ggml_graph_node(cgraph, a_idx);
+            if (an->op == GGML_OP_ADD && an->src[0] == cur && is_1d_channel_broadcast(an->src[1], C)) {
+                gn_b = peel_reshape_view(an->src[1]);
+                auto bit = idx_of.find(an->src[1]);
+                if (bit != idx_of.end() && an->src[1]->op == GGML_OP_RESHAPE &&
+                    uses[an->src[1]] == 1 && !claimed[static_cast<size_t>(bit->second)]) {
+                    owned.push_back(bit->second);
                 }
+                owned.push_back(a_idx);
+                cur = an;
+                cur_idx = a_idx;
             }
         }
+        DiffusionActKind act = DiffusionActKind::None;
+        try_attach_unary_act(cur, cur_idx, owned, act);
 
-        // 1b. FusedConv2D: direct GGML_OP_CONV_2D [+ bias] [+ act]
-        if (n->op == GGML_OP_CONV_2D && n->src[0] && n->src[1] && n->src[1]->type == GGML_TYPE_F32) {
-            std::vector<int> owned = {i};
-            const ggml_tensor* cur = n;
-            int cur_idx = i;
-            const ggml_tensor* bias = nullptr;
-            int badd_idx = find_single_consumer(cur, cur_idx);
-            if (badd_idx >= 0) {
-                const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
-                if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-                    is_1d_channel_broadcast(badd->src[1], n->src[0]->ne[3])) {
-                    bias = peel_reshape_view(badd->src[1]);
-                    auto bit = idx_of.find(badd->src[1]);
-                    if (bit != idx_of.end() && badd->src[1]->op == GGML_OP_RESHAPE &&
-                        uses[badd->src[1]] == 1 && !claimed[static_cast<size_t>(bit->second)]) {
-                        owned.push_back(bit->second);
-                    }
-                    owned.push_back(badd_idx);
-                    cur = badd;
-                    cur_idx = badd_idx;
-                }
-            }
-            DiffusionActKind act = DiffusionActKind::None;
-            try_attach_unary_act(cur, cur_idx, owned, act);
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::FusedGroupNorm2D;
+        seg.input = n->src[0];
+        seg.output = cur;
+        seg.num_groups = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 0)));
+        seg.eps = op_param_f32(n, 1);
+        if (seg.eps <= 0.0f) seg.eps = 1e-6f;
+        seg.gn_gamma = gn_w;
+        seg.gn_beta = gn_b;
+        seg.act = act;
+        claim(seg, owned);
+    }
+}
 
+void SegmentPlanner::match_upscale(int i, const ggml_tensor* n) {
+    if (n->op == GGML_OP_UPSCALE && n->src[0] && n->type == GGML_TYPE_F32 &&
+        n->ne[2] >= 16 && (n->ne[0] * n->ne[1]) >= 16) {
+        const int32_t raw_mode = op_param_i32(n, 0);
+        const int32_t m = raw_mode & 0xFF;
+        if (m == static_cast<int32_t>(GGML_SCALE_MODE_NEAREST) ||
+            m == static_cast<int32_t>(GGML_SCALE_MODE_BILINEAR)) {
             SdGraphSegment seg;
-            seg.kind = SdGraphSegment::Kind::FusedConv2D;
-            seg.input = n->src[1];
-            seg.output = cur;
-            seg.weight = n->src[0];
-            seg.bias = bias;
-            seg.act = act;
-            seg.sw = static_cast<uint32_t>(op_param_i32(n, 0));
-            seg.sh = static_cast<uint32_t>(op_param_i32(n, 1));
-            seg.pw = static_cast<uint32_t>(op_param_i32(n, 2));
-            seg.ph = static_cast<uint32_t>(op_param_i32(n, 3));
-            seg.dw = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 4)));
-            seg.dh = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 5)));
-            std::sort(owned.begin(), owned.end());
-            seg.owned_nodes = std::move(owned);
-            seg.last_node_idx = seg.owned_nodes.back();
-            for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
-            raw_segs.push_back(std::move(seg));
-            continue;
-        }
-
-        // 2. FusedGroupNorm2D: GROUP_NORM [+ MUL(w)] [+ ADD(b)] [+ SILU/GELU]
-        if (n->op == GGML_OP_GROUP_NORM && n->src[0] && n->type == GGML_TYPE_F32 &&
-            n->ne[2] >= 16 && (n->ne[2] % 16) == 0) {
-            std::vector<int> owned = {i};
-            const ggml_tensor* cur = n;
-            int cur_idx = i;
-            const ggml_tensor* gn_w = nullptr;
-            const ggml_tensor* gn_b = nullptr;
-            const int64_t C = n->ne[2];
-
-            int m_idx = find_single_consumer(cur, cur_idx);
-            if (m_idx >= 0) {
-                const ggml_tensor* mn = ggml_graph_node(cgraph, m_idx);
-                if (mn->op == GGML_OP_MUL && mn->src[0] == cur && is_1d_channel_broadcast(mn->src[1], C)) {
-                    gn_w = peel_reshape_view(mn->src[1]);
-                    auto wit = idx_of.find(mn->src[1]);
-                    if (wit != idx_of.end() && mn->src[1]->op == GGML_OP_RESHAPE &&
-                        uses[mn->src[1]] == 1 && !claimed[static_cast<size_t>(wit->second)]) {
-                        owned.push_back(wit->second);
-                    }
-                    owned.push_back(m_idx);
-                    cur = mn;
-                    cur_idx = m_idx;
-                }
-            }
-            int a_idx = find_single_consumer(cur, cur_idx);
-            if (a_idx >= 0) {
-                const ggml_tensor* an = ggml_graph_node(cgraph, a_idx);
-                if (an->op == GGML_OP_ADD && an->src[0] == cur && is_1d_channel_broadcast(an->src[1], C)) {
-                    gn_b = peel_reshape_view(an->src[1]);
-                    auto bit = idx_of.find(an->src[1]);
-                    if (bit != idx_of.end() && an->src[1]->op == GGML_OP_RESHAPE &&
-                        uses[an->src[1]] == 1 && !claimed[static_cast<size_t>(bit->second)]) {
-                        owned.push_back(bit->second);
-                    }
-                    owned.push_back(a_idx);
-                    cur = an;
-                    cur_idx = a_idx;
-                }
-            }
-            DiffusionActKind act = DiffusionActKind::None;
-            try_attach_unary_act(cur, cur_idx, owned, act);
-
-            SdGraphSegment seg;
-            seg.kind = SdGraphSegment::Kind::FusedGroupNorm2D;
+            seg.kind = SdGraphSegment::Kind::Upsample2D;
             seg.input = n->src[0];
-            seg.output = cur;
-            seg.num_groups = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 0)));
-            seg.eps = op_param_f32(n, 1);
-            if (seg.eps <= 0.0f) seg.eps = 1e-6f;
-            seg.gn_gamma = gn_w;
-            seg.gn_beta = gn_b;
-            seg.act = act;
-            std::sort(owned.begin(), owned.end());
-            seg.owned_nodes = std::move(owned);
-            seg.last_node_idx = seg.owned_nodes.back();
-            for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
-            raw_segs.push_back(std::move(seg));
-            continue;
-        }
-
-        // 3. Upsample2D: GGML_OP_UPSCALE (Nearest or Bilinear)
-        if (n->op == GGML_OP_UPSCALE && n->src[0] && n->type == GGML_TYPE_F32 &&
-            n->ne[2] >= 16 && (n->ne[0] * n->ne[1]) >= 16) {
-            const int32_t raw_mode = op_param_i32(n, 0);
-            const int32_t m = raw_mode & 0xFF;
-            if (m == static_cast<int32_t>(GGML_SCALE_MODE_NEAREST) ||
-                m == static_cast<int32_t>(GGML_SCALE_MODE_BILINEAR)) {
-                SdGraphSegment seg;
-                seg.kind = SdGraphSegment::Kind::Upsample2D;
-                seg.input = n->src[0];
-                seg.output = n;
-                seg.up_mode = (m == static_cast<int32_t>(GGML_SCALE_MODE_NEAREST))
-                                  ? UpsampleMode2d::Nearest
-                                  : UpsampleMode2d::Bilinear;
-                seg.up_align_corners = (raw_mode & static_cast<int32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS)) != 0;
-                seg.owned_nodes = {i};
-                seg.last_node_idx = i;
-                claimed[static_cast<size_t>(i)] = 1u;
-                raw_segs.push_back(std::move(seg));
-                continue;
-            }
-        }
-
-        // 4. AdaLNZero: (NORM/RMS_NORM) [+ affine] -> MUL(scale) -> ADD(norm) [+ ADD(shift)]
-        if ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && n->src[0] &&
-            n->type == GGML_TYPE_F32 && (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
-            std::vector<int> owned = {i};
-            const ggml_tensor* cur = n;
-            int cur_idx = i;
-            const ggml_tensor* nw = nullptr;
-            const ggml_tensor* nb = nullptr;
-
-            int next_idx = find_single_consumer(cur, cur_idx);
-            if (next_idx >= 0) {
-                const ggml_tensor* cand = ggml_graph_node(cgraph, next_idx);
-                if (cand->op == GGML_OP_MUL && cand->src[0] == cur &&
-                    cand->src[1] && cand->src[1]->ne[0] == n->ne[0] && ggml_nrows(cand->src[1]) == 1 &&
-                    cand->src[1]->op == GGML_OP_NONE) {
-                    nw = cand->src[1];
-                    owned.push_back(next_idx);
-                    cur = cand;
-                    cur_idx = next_idx;
-                    int nb_idx = find_single_consumer(cur, cur_idx);
-                    if (nb_idx >= 0) {
-                        const ggml_tensor* nbn = ggml_graph_node(cgraph, nb_idx);
-                        if (nbn->op == GGML_OP_ADD && nbn->src[0] == cur &&
-                            nbn->src[1] && nbn->src[1]->ne[0] == n->ne[0] && ggml_nrows(nbn->src[1]) == 1 &&
-                            nbn->src[1]->op == GGML_OP_NONE) {
-                            nb = nbn->src[1];
-                            owned.push_back(nb_idx);
-                            cur = nbn;
-                            cur_idx = nb_idx;
-                        }
-                    }
-                }
-            }
-            auto uit = uses.find(cur);
-            if (uit != uses.end() && uit->second == 2) {
-                int mul_idx = -1, add_idx = -1;
-                for (int j = cur_idx + 1; j < n_nodes; ++j) {
-                    if (claimed[static_cast<size_t>(j)]) continue;
-                    const ggml_tensor* c = ggml_graph_node(cgraph, j);
-                    if (c->op == GGML_OP_MUL && (c->src[0] == cur || c->src[1] == cur)) {
-                        mul_idx = j;
-                    } else if (c->op == GGML_OP_ADD && mul_idx >= 0 &&
-                               ((c->src[0] == cur && c->src[1] == ggml_graph_node(cgraph, mul_idx)) ||
-                                (c->src[1] == cur && c->src[0] == ggml_graph_node(cgraph, mul_idx)))) {
-                        add_idx = j;
-                        break;
-                    }
-                }
-                if (mul_idx >= 0 && add_idx >= 0 && uses[ggml_graph_node(cgraph, mul_idx)] == 1) {
-                    const ggml_tensor* mn = ggml_graph_node(cgraph, mul_idx);
-                    const ggml_tensor* scale_t = (mn->src[0] == cur) ? mn->src[1] : mn->src[0];
-                    if (scale_t && scale_t->ne[0] == n->ne[0] &&
-                        (ggml_nrows(scale_t) == 1 || ggml_nrows(scale_t) == ggml_nrows(n))) {
-                        owned.push_back(mul_idx);
-                        owned.push_back(add_idx);
-                        const ggml_tensor* mod_out = ggml_graph_node(cgraph, add_idx);
-                        int mod_idx = add_idx;
-                        const ggml_tensor* shift_t = nullptr;
-                        int sh_idx = find_single_consumer(mod_out, mod_idx);
-                        if (sh_idx >= 0) {
-                            const ggml_tensor* shn = ggml_graph_node(cgraph, sh_idx);
-                            if (shn->op == GGML_OP_ADD && (shn->src[0] == mod_out || shn->src[1] == mod_out)) {
-                                const ggml_tensor* cand_sh = (shn->src[0] == mod_out) ? shn->src[1] : shn->src[0];
-                                if (cand_sh && cand_sh->ne[0] == n->ne[0] &&
-                                    ggml_nrows(cand_sh) == ggml_nrows(scale_t)) {
-                                    shift_t = cand_sh;
-                                    owned.push_back(sh_idx);
-                                    mod_out = shn;
-                                    mod_idx = sh_idx;
-                                }
-                            }
-                        }
-                        SdGraphSegment seg;
-                        seg.kind = SdGraphSegment::Kind::AdaLNZero;
-                        seg.input = n->src[0];
-                        seg.output = mod_out;
-                        seg.adaln_rms = (n->op == GGML_OP_RMS_NORM);
-                        seg.eps = op_param_f32(n, 0);
-                        if (seg.eps <= 0.0f) seg.eps = 1e-6f;
-                        seg.adaln_norm_w = nw;
-                        seg.adaln_norm_b = nb;
-                        seg.adaln_scale = scale_t;
-                        seg.adaln_shift = shift_t;
-                        std::sort(owned.begin(), owned.end());
-                        seg.owned_nodes = std::move(owned);
-                        seg.last_node_idx = seg.owned_nodes.back();
-                        for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
-                        raw_segs.push_back(std::move(seg));
-                        continue;
-                    }
-                }
-            }
-        }
-
-        // 5. GatedResidual: ADD(residual, MUL(x, gate)) or ADD(residual, MUL(x, TANH(gate)))
-        if (n->op == GGML_OP_MUL && n->src[0] && n->src[1] && n->type == GGML_TYPE_F32 &&
-            (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
-            const ggml_tensor* x_t = n->src[0];
-            const ggml_tensor* g_t = n->src[1];
-            if (g_t->ne[0] == n->ne[0] &&
-                (ggml_nrows(g_t) == 1 || ggml_nrows(g_t) == ggml_nrows(n))) {
-                int add_idx = find_single_consumer(n, i);
-                if (add_idx >= 0) {
-                    const ggml_tensor* an = ggml_graph_node(cgraph, add_idx);
-                    if (an->op == GGML_OP_ADD && (an->src[0] == n || an->src[1] == n)) {
-                        const ggml_tensor* res_t = (an->src[0] == n) ? an->src[1] : an->src[0];
-                        if (res_t && res_t->ne[0] == n->ne[0] && ggml_nrows(res_t) == ggml_nrows(n)) {
-                            std::vector<int> owned = {i, add_idx};
-                            bool use_tanh = false;
-                            const ggml_tensor* raw_gate = g_t;
-                            auto git = idx_of.find(g_t);
-                            if (git != idx_of.end() && !claimed[static_cast<size_t>(git->second)] &&
-                                g_t->op == GGML_OP_UNARY && ggml_get_unary_op(g_t) == GGML_UNARY_OP_TANH &&
-                                uses[g_t] == 1 && g_t->src[0]) {
-                                use_tanh = true;
-                                raw_gate = g_t->src[0];
-                                owned.push_back(git->second);
-                            }
-                            SdGraphSegment seg;
-                            seg.kind = SdGraphSegment::Kind::GatedResidual;
-                            seg.input = x_t;
-                            seg.output = an;
-                            seg.gres_residual = res_t;
-                            seg.gres_gate = raw_gate;
-                            seg.gres_tanh = use_tanh;
-                            std::sort(owned.begin(), owned.end());
-                            seg.owned_nodes = std::move(owned);
-                            seg.last_node_idx = seg.owned_nodes.back();
-                            for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
-                            raw_segs.push_back(std::move(seg));
-                            continue;
-                        }
-                    }
-                }
-            }
-        }
-
-        // 6. JointAttention: GGML_OP_FLASH_ATTN_EXT(Q, K, V, [mask])
-        if (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[0] && n->src[1] && n->src[2] &&
-            n->src[4] == nullptr && n->src[5] == nullptr &&
-            n->src[0]->ne[0] == n->src[1]->ne[0] && n->src[0]->ne[0] == n->src[2]->ne[0] &&
-            n->src[0]->ne[0] <= 512 && (n->src[0]->ne[0] % 8) == 0 &&
-            n->src[0]->ne[1] >= 1 && n->src[1]->ne[1] >= 1 && n->src[0]->ne[2] >= 1) {
-            SdGraphSegment seg;
-            seg.kind = SdGraphSegment::Kind::JointAttention;
             seg.output = n;
-            seg.attn_q = n->src[0];
-            seg.attn_k = n->src[1];
-            seg.attn_v = n->src[2];
-            seg.attn_mask = n->src[3];
-            seg.attn_scale = op_param_f32(n, 0);
-            if (seg.attn_scale == 0.0f) {
-                seg.attn_scale = 1.0f / std::sqrt(static_cast<float>(n->src[0]->ne[0]));
-            }
+            seg.up_mode = (m == static_cast<int32_t>(GGML_SCALE_MODE_NEAREST))
+                              ? UpsampleMode2d::Nearest
+                              : UpsampleMode2d::Bilinear;
+            seg.up_align_corners = (raw_mode & static_cast<int32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS)) != 0;
             seg.owned_nodes = {i};
             seg.last_node_idx = i;
             claimed[static_cast<size_t>(i)] = 1u;
             raw_segs.push_back(std::move(seg));
-            continue;
-        }
 
-        // 7. Linear2D: Quantized DQ2 or Dense BF16/F16/F32 MUL_MAT [+ optional ADD bias]
-        if (n->op == GGML_OP_MUL_MAT && n->src[0] && n->src[1] &&
-            n->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32 &&
-            n->src[0]->ne[2] == 1 && n->src[0]->ne[3] == 1 &&
-            n->src[0]->buffer && n->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-            const uint32_t K = static_cast<uint32_t>(n->src[0]->ne[0]);
-            const uint32_t N_out = static_cast<uint32_t>(n->src[0]->ne[1]);
-            const uint32_t M = static_cast<uint32_t>(ggml_nrows(n->src[1]));
-            const bool is_dq2 = is_repackable_weight(n->src[0]);
-            const bool is_dense = (n->src[0]->type == GGML_TYPE_BF16 ||
-                                   n->src[0]->type == GGML_TYPE_F16 ||
-                                   n->src[0]->type == GGML_TYPE_F32) &&
-                                  (K % 16u) == 0 && K >= 16u;
-            if ((is_dq2 || is_dense) && (M >= 4u || (static_cast<uint64_t>(N_out) * K >= 262144ULL))) {
-                std::vector<int> owned = {i};
-                const ggml_tensor* cur = n;
-                const ggml_tensor* bias = nullptr;
-                int badd_idx = find_single_consumer(cur, i);
-                if (badd_idx >= 0) {
-                    const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
-                    if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-                        badd->src[1] && badd->src[1]->ne[0] == N_out &&
-                        ggml_nrows(badd->src[1]) == 1 && badd->src[1]->type == GGML_TYPE_F32) {
-                        bias = badd->src[1];
-                        owned.push_back(badd_idx);
-                        cur = badd;
+        }
+    }
+}
+
+void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
+    if ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && n->src[0] &&
+        n->type == GGML_TYPE_F32 && (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
+        std::vector<int> owned = {i};
+        const ggml_tensor* cur = n;
+        int cur_idx = i;
+        const ggml_tensor* nw = nullptr;
+        const ggml_tensor* nb = nullptr;
+
+        int next_idx = find_single_consumer(cur, cur_idx);
+        if (next_idx >= 0) {
+            const ggml_tensor* cand = ggml_graph_node(cgraph, next_idx);
+            if (cand->op == GGML_OP_MUL && cand->src[0] == cur &&
+                cand->src[1] && cand->src[1]->ne[0] == n->ne[0] && ggml_nrows(cand->src[1]) == 1 &&
+                cand->src[1]->op == GGML_OP_NONE) {
+                nw = cand->src[1];
+                owned.push_back(next_idx);
+                cur = cand;
+                cur_idx = next_idx;
+                int nb_idx = find_single_consumer(cur, cur_idx);
+                if (nb_idx >= 0) {
+                    const ggml_tensor* nbn = ggml_graph_node(cgraph, nb_idx);
+                    if (nbn->op == GGML_OP_ADD && nbn->src[0] == cur &&
+                        nbn->src[1] && nbn->src[1]->ne[0] == n->ne[0] && ggml_nrows(nbn->src[1]) == 1 &&
+                        nbn->src[1]->op == GGML_OP_NONE) {
+                        nb = nbn->src[1];
+                        owned.push_back(nb_idx);
+                        cur = nbn;
+                        cur_idx = nb_idx;
                     }
                 }
-                SdGraphSegment seg;
-                seg.kind = SdGraphSegment::Kind::Linear2D;
-                seg.input = n->src[1];
-                seg.output = cur;
-                seg.weight = n->src[0];
-                seg.bias = bias;
-                seg.owned_nodes = std::move(owned);
-                seg.last_node_idx = seg.owned_nodes.back();
-                for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
-                raw_segs.push_back(std::move(seg));
-                continue;
+            }
+        }
+        auto uit = uses.find(cur);
+        if (uit != uses.end() && uit->second == 2) {
+            int mul_idx = -1, add_idx = -1;
+            for (int j = cur_idx + 1; j < n_nodes; ++j) {
+                if (claimed[static_cast<size_t>(j)]) continue;
+                const ggml_tensor* c = ggml_graph_node(cgraph, j);
+                if (c->op == GGML_OP_MUL && (c->src[0] == cur || c->src[1] == cur)) {
+                    mul_idx = j;
+                } else if (c->op == GGML_OP_ADD && mul_idx >= 0 &&
+                           ((c->src[0] == cur && c->src[1] == ggml_graph_node(cgraph, mul_idx)) ||
+                            (c->src[1] == cur && c->src[0] == ggml_graph_node(cgraph, mul_idx)))) {
+                    add_idx = j;
+                    break;
+                }
+            }
+            if (mul_idx >= 0 && add_idx >= 0 && uses[ggml_graph_node(cgraph, mul_idx)] == 1) {
+                const ggml_tensor* mn = ggml_graph_node(cgraph, mul_idx);
+                const ggml_tensor* scale_t = (mn->src[0] == cur) ? mn->src[1] : mn->src[0];
+                if (scale_t && scale_t->ne[0] == n->ne[0] &&
+                    (ggml_nrows(scale_t) == 1 || ggml_nrows(scale_t) == ggml_nrows(n))) {
+                    owned.push_back(mul_idx);
+                    owned.push_back(add_idx);
+                    const ggml_tensor* mod_out = ggml_graph_node(cgraph, add_idx);
+                    int mod_idx = add_idx;
+                    const ggml_tensor* shift_t = nullptr;
+                    int sh_idx = find_single_consumer(mod_out, mod_idx);
+                    if (sh_idx >= 0) {
+                        const ggml_tensor* shn = ggml_graph_node(cgraph, sh_idx);
+                        if (shn->op == GGML_OP_ADD && (shn->src[0] == mod_out || shn->src[1] == mod_out)) {
+                            const ggml_tensor* cand_sh = (shn->src[0] == mod_out) ? shn->src[1] : shn->src[0];
+                            if (cand_sh && cand_sh->ne[0] == n->ne[0] &&
+                                ggml_nrows(cand_sh) == ggml_nrows(scale_t)) {
+                                shift_t = cand_sh;
+                                owned.push_back(sh_idx);
+                                mod_out = shn;
+                                mod_idx = sh_idx;
+                            }
+                        }
+                    }
+                    SdGraphSegment seg;
+                    seg.kind = SdGraphSegment::Kind::AdaLNZero;
+                    seg.input = n->src[0];
+                    seg.output = mod_out;
+                    seg.adaln_rms = (n->op == GGML_OP_RMS_NORM);
+                    seg.eps = op_param_f32(n, 0);
+                    if (seg.eps <= 0.0f) seg.eps = 1e-6f;
+                    seg.adaln_norm_w = nw;
+                    seg.adaln_norm_b = nb;
+                    seg.adaln_scale = scale_t;
+                    seg.adaln_shift = shift_t;
+                    claim(seg, owned);
+                }
             }
         }
     }
+}
 
-    if (raw_segs.empty()) return false;
+void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
+    if (n->op == GGML_OP_MUL && n->src[0] && n->src[1] && n->type == GGML_TYPE_F32 &&
+        (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
+        const ggml_tensor* x_t = n->src[0];
+        const ggml_tensor* g_t = n->src[1];
+        if (g_t->ne[0] == n->ne[0] &&
+            (ggml_nrows(g_t) == 1 || ggml_nrows(g_t) == ggml_nrows(n))) {
+            int add_idx = find_single_consumer(n, i);
+            if (add_idx >= 0) {
+                const ggml_tensor* an = ggml_graph_node(cgraph, add_idx);
+                if (an->op == GGML_OP_ADD && (an->src[0] == n || an->src[1] == n)) {
+                    const ggml_tensor* res_t = (an->src[0] == n) ? an->src[1] : an->src[0];
+                    if (res_t && res_t->ne[0] == n->ne[0] && ggml_nrows(res_t) == ggml_nrows(n)) {
+                        std::vector<int> owned = {i, add_idx};
+                        bool use_tanh = false;
+                        const ggml_tensor* raw_gate = g_t;
+                        auto git = idx_of.find(g_t);
+                        if (git != idx_of.end() && !claimed[static_cast<size_t>(git->second)] &&
+                            g_t->op == GGML_OP_UNARY && ggml_get_unary_op(g_t) == GGML_UNARY_OP_TANH &&
+                            uses[g_t] == 1 && g_t->src[0]) {
+                            use_tanh = true;
+                            raw_gate = g_t->src[0];
+                            owned.push_back(git->second);
+                        }
+                        SdGraphSegment seg;
+                        seg.kind = SdGraphSegment::Kind::GatedResidual;
+                        seg.input = x_t;
+                        seg.output = an;
+                        seg.gres_residual = res_t;
+                        seg.gres_gate = raw_gate;
+                        seg.gres_tanh = use_tanh;
+                        claim(seg, owned);
+                    }
+                }
+            }
+        }
+    }
+}
 
-    // Pass 2: Upgrade consecutive GN1(+SiLU) -> Conv1(3x3) [+ temb] -> GN2(+SiLU) -> Conv2(3x3) [+ skip/1x1_shortcut]
-    // into a single FusedResNet2D launch!
+void SegmentPlanner::match_attention(int i, const ggml_tensor* n) {
+    if (n->op == GGML_OP_FLASH_ATTN_EXT && n->src[0] && n->src[1] && n->src[2] &&
+        n->src[4] == nullptr && n->src[5] == nullptr &&
+        n->src[0]->ne[0] == n->src[1]->ne[0] && n->src[0]->ne[0] == n->src[2]->ne[0] &&
+        n->src[0]->ne[0] <= 512 && (n->src[0]->ne[0] % 8) == 0 &&
+        n->src[0]->ne[1] >= 1 && n->src[1]->ne[1] >= 1 && n->src[0]->ne[2] >= 1) {
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::JointAttention;
+        seg.output = n;
+        seg.attn_q = n->src[0];
+        seg.attn_k = n->src[1];
+        seg.attn_v = n->src[2];
+        seg.attn_mask = n->src[3];
+        seg.attn_scale = op_param_f32(n, 0);
+        if (seg.attn_scale == 0.0f) {
+            seg.attn_scale = 1.0f / std::sqrt(static_cast<float>(n->src[0]->ne[0]));
+        }
+        seg.owned_nodes = {i};
+        seg.last_node_idx = i;
+        claimed[static_cast<size_t>(i)] = 1u;
+        raw_segs.push_back(std::move(seg));
+
+    }
+}
+
+void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
+    if (n->op == GGML_OP_MUL_MAT && n->src[0] && n->src[1] &&
+        n->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32 &&
+        n->src[0]->ne[2] == 1 && n->src[0]->ne[3] == 1 &&
+        n->src[0]->buffer && n->src[0]->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        const uint32_t K = static_cast<uint32_t>(n->src[0]->ne[0]);
+        const uint32_t N_out = static_cast<uint32_t>(n->src[0]->ne[1]);
+        const uint32_t M = static_cast<uint32_t>(ggml_nrows(n->src[1]));
+        const bool is_dq2 = is_repackable_weight(n->src[0]);
+        const bool is_dense = (n->src[0]->type == GGML_TYPE_BF16 ||
+                               n->src[0]->type == GGML_TYPE_F16 ||
+                               n->src[0]->type == GGML_TYPE_F32) &&
+                              (K % 16u) == 0 && K >= 16u;
+        if ((is_dq2 || is_dense) && (M >= 4u || (static_cast<uint64_t>(N_out) * K >= 262144ULL))) {
+            std::vector<int> owned = {i};
+            const ggml_tensor* cur = n;
+            const ggml_tensor* bias = nullptr;
+            int badd_idx = find_single_consumer(cur, i);
+            if (badd_idx >= 0) {
+                const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
+                if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
+                    badd->src[1] && badd->src[1]->ne[0] == N_out &&
+                    ggml_nrows(badd->src[1]) == 1 && badd->src[1]->type == GGML_TYPE_F32) {
+                    bias = badd->src[1];
+                    owned.push_back(badd_idx);
+                    cur = badd;
+                }
+            }
+            SdGraphSegment seg;
+            seg.kind = SdGraphSegment::Kind::Linear2D;
+            seg.input = n->src[1];
+            seg.output = cur;
+            seg.weight = n->src[0];
+            seg.bias = bias;
+            seg.owned_nodes = std::move(owned);
+            seg.last_node_idx = seg.owned_nodes.back();
+            for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
+            raw_segs.push_back(std::move(seg));
+
+        }
+    }
+}
+
+bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
+    if (!index_graph()) return false;
+    claimed.resize(static_cast<size_t>(n_nodes), 0u);
+    for (int i = 0; i < n_nodes; ++i) {
+        if (claimed[static_cast<size_t>(i)]) continue;
+        const ggml_tensor* n = ggml_graph_node(cgraph, i);
+        switch (n->op) {
+            case GGML_OP_IM2COL:
+            case GGML_OP_CONV_2D:       match_conv(i, n); break;
+            case GGML_OP_GROUP_NORM:    match_group_norm(i, n); break;
+            case GGML_OP_UPSCALE:       match_upscale(i, n); break;
+            case GGML_OP_NORM:
+            case GGML_OP_RMS_NORM:      match_adaln(i, n); break;
+            case GGML_OP_MUL:           match_gated_residual(i, n); break;
+            case GGML_OP_FLASH_ATTN_EXT: match_attention(i, n); break;
+            case GGML_OP_MUL_MAT:       match_linear(i, n); break;
+            default: break;
+        }
+    }
+    return !raw_segs.empty() && merge_residuals(out);
+}
+
+bool SegmentPlanner::merge_residuals(std::vector<SdGraphSegment>& out) {
     std::unordered_map<const ggml_tensor*, size_t> seg_by_out;
     for (size_t s = 0; s < raw_segs.size(); ++s) {
         seg_by_out[raw_segs[s].output] = s;
@@ -650,6 +626,16 @@ bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>
         if (!merged[s]) out.push_back(std::move(raw_segs[s]));
     }
     return !out.empty();
+}
+
+} // namespace
+
+bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>& out) {
+    out.clear();
+    if (!cgraph) return false;
+    const int n_nodes = ggml_graph_n_nodes(cgraph);
+    if (n_nodes <= 0) return false;
+    return SegmentPlanner(cgraph, n_nodes).plan(out);
 }
 
 } // namespace cv84x6::backend::sd_exec

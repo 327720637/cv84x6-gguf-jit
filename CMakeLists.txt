@@ -305,6 +305,8 @@ if(CV84X6_BUILD_GGML_BACKEND)
         src/backend/registry.cpp
         src/backend/capabilities.cpp
         src/backend/fallback.cpp
+        src/backend/fallback_layout.cpp
+        src/backend/fallback_math.cpp
         src/backend/fallback_attention.cpp
         src/backend/fallback_matrix.cpp
         src/backend/fallback_recurrent.cpp
@@ -335,23 +337,74 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/sampling.cpp
             src/backend/plans.cpp
             src/backend/sequence.cpp
+            src/backend/llm_batch.cpp
             src/backend/next_token.cpp
+            src/backend/output_head.cpp
             src/backend/dense_plan.cpp
             src/backend/sampler_rows.cpp
             src/backend/dense.cpp
+            src/backend/dense_decode.cpp
+            src/backend/dense_prefill.cpp
+            src/backend/dense_chunk.cpp
             src/backend/moe/weights.cpp
             src/backend/moe/ops.cpp
             src/backend/moe/execute.cpp
+            src/backend/moe/layers.cpp
+            src/backend/moe/submit.cpp
+            src/backend/moe/output.cpp
+            src/backend/moe/gather.cpp
+            src/backend/moe/host_route.cpp
+            src/backend/moe/expert_union.cpp
+            src/backend/moe/prefill.cpp
+            src/backend/moe/prefill_plan.cpp
+            src/backend/moe/prefill_chunk.cpp
+            src/backend/moe/profile.cpp
             src/backend/qwen4.cpp
+            src/backend/hc/ops.cpp
+            src/backend/hc/prepare.cpp
+            src/backend/hc/scratch.cpp
+            src/backend/hc/qsa.cpp
+            src/backend/hc/submit.cpp
+            src/backend/hc/output.cpp
+            src/backend/hc/decode.cpp
+            src/backend/hc/decode_plan.cpp
+            src/backend/hc/decode_layer.cpp
+            src/backend/hc/prefill.cpp
+            src/backend/hc/prefill_plan.cpp
+            src/backend/hc/prefill_cached.cpp
+            src/backend/hc/experts.cpp
+            src/backend/hc/sparse_prefill.cpp
+            src/backend/hc/projection.cpp
+            src/backend/hc/sparse_attention.cpp
             src/backend/multidomain.cpp
+            src/backend/multidomain_input.cpp
+            src/backend/multidomain_plan.cpp
+            src/backend/multidomain_prefill.cpp
+            src/backend/multidomain_output.cpp
             src/backend/bidir.cpp
+            src/backend/bidir_linear.cpp
+            src/backend/bidir_plan.cpp
             src/backend/shortconv.cpp
+            src/backend/shortconv_plan.cpp
             src/backend/mtp.cpp
+            src/backend/mtp_inputs.cpp
+            src/backend/mtp_plan.cpp
+            src/backend/mtp_output.cpp
             src/backend/assistant_mtp.cpp
+            src/backend/assistant_plan.cpp
+            src/backend/assistant_output.cpp
             src/backend/vision.cpp
+            src/backend/vision_plan.cpp
+            src/backend/vision_block.cpp
             src/backend/vision_projection.cpp
             src/backend/whisper.cpp
+            src/backend/whisper_encoder.cpp
+            src/backend/whisper_cross_kv.cpp
+            src/backend/whisper_decoder.cpp
             src/backend/sd_npu.cpp
+            src/backend/sd_weights.cpp
+            src/backend/sd_convolution.cpp
+            src/backend/sd_transformer.cpp
         )
         target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)

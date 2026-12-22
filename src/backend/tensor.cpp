@@ -3,7 +3,6 @@
 #include "device.hpp"
 #include "cv84x6/jit_audio_encdec.hpp"
 
-#include <algorithm>
 #include <cstring>
 #include <stdexcept>
 

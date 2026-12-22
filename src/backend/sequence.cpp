@@ -3,9 +3,9 @@
 
 namespace cv84x6::backend {
 
-detail::DecodeRows compact_decode_rows(const BackendContext& ctx, uint32_t batch,
-                                              uint32_t streams, uint32_t max_seq, uint32_t cols,
-                                              bool mapped, uint32_t slices, bool shifted) {
+detail::DecodeRows compact_decode_rows(const BackendContext& ctx, uint32_t batch, uint32_t streams,
+                                       uint32_t max_seq, uint32_t cols, bool mapped, uint32_t slices,
+                                       bool shifted) {
     if (streams != 1 || !cols ||
         (batch == 1 && !shifted && (!mapped || !detail::displaced_slice(ctx.host_kv_rows_buf.data(), cols))) ||
         env_flag("CV84X6_NO_COMPACT_KV")) return {};
@@ -60,10 +60,9 @@ bool consistent_short_gdn(const MatchedLlmGraph& g) {
 // Apply the same recurrent permutation to S, convolution history, optional
 // replay tensors and the embedding convolution. The normal decode path with
 // rows already in place allocates nothing and submits nothing.
-bool sync_recurrent_states(BackendContext& ctx, BareRuntime& rt, BufferContext& buf,
-                                  const MatchedLlmGraph& g, const MatchedLlmLayer& first,
-                                  uint32_t rows, uint64_t conv_pitch, bool replay,
-                                  uint64_t ple_pitch) {
+bool sync_recurrent_states(BackendContext& ctx, BareRuntime& rt, BufferContext& buf, const MatchedLlmGraph& g,
+                           const MatchedLlmLayer& first, uint32_t rows, uint64_t conv_pitch, bool replay,
+                           uint64_t ple_pitch) {
     uint32_t count = 0;
     if (!first.gdn_rs_in_place && first.gdn_s_copy) {
         if (first.gdn_s_copy->ne[0] < 0 || first.gdn_s_copy->ne[0] > rows) return false;
@@ -81,8 +80,7 @@ bool sync_recurrent_states(BackendContext& ctx, BareRuntime& rt, BufferContext& 
         }
         return true;
     }
-    const detail::RecurrentMove move(rows, first.gdn_rs_zero, first.gdn_rs_head,
-                                    ctx.host_scopy_buf.data(), count);
+    const detail::RecurrentMove move(rows, first.gdn_rs_zero, first.gdn_rs_head, ctx.host_scopy_buf.data(), count);
     if (move.writes.empty()) return true;
     MultiCoreCmdBuffer cmd(rt.topology());
     cmd.emit_all_cores_barrier(0x18);
@@ -119,9 +117,8 @@ bool sync_recurrent_states(BackendContext& ctx, BareRuntime& rt, BufferContext& 
     return true;
 }
 
-bool RecurrentBatch::prepare(BackendContext& ctx, BareRuntime* rt, BufferContext* rec_buf,
-             const MatchedLlmGraph& g, const MatchedLlmLayer* first_gdn,
-             size_t n_gdn_layers, uint32_t gdn_conv_dim) {
+bool RecurrentBatch::prepare(BackendContext& ctx, BareRuntime* rt, BufferContext* rec_buf, const MatchedLlmGraph& g,
+                             const MatchedLlmLayer* first_gdn, size_t n_gdn_layers, uint32_t gdn_conv_dim) {
     if (!n_gdn_layers) return true;
     if (!first_gdn || !rec_buf) return false;
     gdn_is_replay = first_gdn->gdn_is_replay;

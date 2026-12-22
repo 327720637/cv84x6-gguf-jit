@@ -31,6 +31,40 @@ BackendContext::BackendContext(DeviceContext& device) : dev_ctx(&device) {
     if (profile) upload_profile.enabled = true;
 }
 
+#ifdef CV84X6_ENABLE_BMLIB
+void BackendContext::begin_logits_generation() {
+    if (pending_head_unconsumed) {
+        stats.lazy_head_skipped++;
+        pending_head_unconsumed = false;
+    }
+    pending_logits_gen++;
+}
+
+void BackendContext::ensure_ion(IonBuffer& buf, size_t need, ScratchPolicy policy) {
+    if (!buf.valid() || buf.size() < need) {
+        buf = dev_ctx->rt->alloc_ion(need);
+        if (opt_mmap_ion) buf.map();
+        buf.zero();
+        dev_ctx->rt->sync_all();
+        if (&buf == &neuron_ion && policy != ScratchPolicy::AttentionOnly) gdn_wy_ion_addr = 0;
+        if (&buf == &rope_mask_ion) last_mask_kv_bucket = 0;
+    } else if (policy != ScratchPolicy::MapOnGrowth && opt_mmap_ion && !buf.is_mapped()) {
+        buf.map();
+    }
+}
+
+// A shared expert may still be in flight if routing, assembly or a
+// subsequent launch fails. Leave the original exception in charge.
+void BackendContext::drain_after_error() noexcept {
+    if (!dev_ctx->rt) return;
+    try {
+        dev_ctx->rt->sync();
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "[cv84x6-ggml] drain failed: %s\n", e.what());
+    }
+}
+#endif
+
 BackendContext::~BackendContext() {
     sd_exec::release_state(*this);
 #ifdef CV84X6_ENABLE_BMLIB

@@ -30,6 +30,11 @@ inline int env_int(const char* name, int def_val) {
 }
 
 #ifdef CV84X6_ENABLE_BMLIB
+inline double now_ms() {
+    return std::chrono::duration<double, std::milli>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
 inline double us_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
 }

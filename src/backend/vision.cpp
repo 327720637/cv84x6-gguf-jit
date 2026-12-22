@@ -1,20 +1,17 @@
 #include "vision.hpp"
-#include "context.hpp"
+#include "vision_request.hpp"
 #include "conversion.hpp"
 #include "tensor.hpp"
 #include "workers.hpp"
 #include "bf16_neon.hpp"
-#include "cv84x6/vision.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
-#include <stdexcept>
 
 namespace cv84x6::backend {
 
-ggml_status execute_matched_vit_graph(BackendContext& ctx,
-                                           const MatchedVitGraph& g) {
+ggml_status execute_matched_vit_graph(BackendContext& ctx, const MatchedVitGraph& g) {
     const bool prof = ctx.profile;
     auto tp_vplan = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
@@ -32,15 +29,6 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
         if (!fw || fw->buffer != ref_w->buffer) return GGML_STATUS_FAILED;
     }
 
-    const uint32_t S = g.n_patches;
-    const uint32_t H = g.hidden_size;
-    const uint32_t D = g.layers[0].head_dim;
-    const uint32_t n_heads = g.layers[0].n_heads;
-    const uint32_t ffn = g.layers[0].ffn_size;
-    const uint32_t out_tokens = g.has_merger ? (S / g.merge_factor) : S;
-    const uint32_t out_dim = g.has_merger ? g.projection_dim : H;
-    const uint32_t patch_k = g.has_patch_embed ? (3u * g.patch_size * g.patch_size) : 0u;
-
     if (g.has_patch_embed && g.patch_bias != nullptr) {
         if (g.patch_bias->buffer != ref_w->buffer ||
             g.patch_bias->type != GGML_TYPE_F32) {
@@ -48,10 +36,20 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
         }
     }
 
+    VitRequest request{ctx, g, rt, wbuf, prof};
+    if (!request.pack_weights(ref_w)) return GGML_STATUS_FAILED;
+    request.lookup_plan();
+    if (prof) ctx.prof.vit_plan_us += us_since(tp_vplan);
+    auto tp_vpre = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (!request.stage_inputs()) return GGML_STATUS_FAILED;
+    if (prof) ctx.prof.vit_pre_us += us_since(tp_vpre);
+    return request.launch();
+}
+
+bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
     // Pre-pack fused BF16 patch conv weights [H, 3*P*P] on ION (Tag 16) once per model
     // NOTE: fetch_tensor_as_f32_flat() calls read_tensor_to_host() which locks wbuf->mu;
     // NEVER hold wbuf->mu across fetch_tensor_as_f32_flat() to avoid self-deadlock.
-    uint64_t patch_w_dev_addr = 0;
     if (g.has_patch_embed) {
         const uint64_t pw_key = reinterpret_cast<uintptr_t>(g.patch_embd_0->data) ^
                                 (g.patch_embd_1 ? (reinterpret_cast<uintptr_t>(g.patch_embd_1->data) * 0x9e3779b97f4a7c15ULL) : 0ULL);
@@ -86,8 +84,6 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
 
     // Only the command plan depends on S. Reuse the converted F16 weights
     // (tag 17) across all resolutions of this model, including fresh views.
-    std::vector<HalfProjection> vit_parts;
-    std::unordered_map<uint64_t, size_t> vit_indices;
     auto add_projection = [&](const ggml_tensor* t) {
         if (!t || t->buffer != ref_w->buffer ||
             !ggml_is_matrix(t) || !ggml_is_contiguous(t) || ggml_is_empty(t)) return false;
@@ -107,763 +103,23 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
     for (const auto& l : g.layers) {
         if (l.separate_qkv) {
             if (!add_projection(l.q_w) || !add_projection(l.k_w) || !add_projection(l.v_w))
-                return GGML_STATUS_FAILED;
+                return false;
         } else {
-            if (!add_projection(l.qkv_w)) return GGML_STATUS_FAILED;
+            if (!add_projection(l.qkv_w)) return false;
         }
-        if (l.is_glu_ffn && !add_projection(l.ffn_gate_w)) return GGML_STATUS_FAILED;
+        if (l.is_glu_ffn && !add_projection(l.ffn_gate_w)) return false;
         if (!add_projection(l.o_w) || !add_projection(l.fc1_w) || !add_projection(l.fc2_w))
-            return GGML_STATUS_FAILED;
+            return false;
     }
     if (g.has_merger && (!add_projection(g.mm0_w) || !add_projection(g.mm1_w)))
-        return GGML_STATUS_FAILED;
-    std::shared_ptr<IonBuffer> vit_pack;
+        return false;
     if (!vit_parts.empty())
         vit_pack = wbuf->pack_half(*rt, vit_parts, false, ctx.opt_mmap_ion);
-    auto vit_w_tag = [](const ggml_tensor* t) -> uint8_t {
-        return t->type == GGML_TYPE_F16 ? 17u : kTagLayerWeights;
-    };
-    auto vit_w_off = [&](const ggml_tensor* t) -> uint64_t {
-        const uint64_t src = wbuf->offset_of(t);
-        return t->type == GGML_TYPE_F16 ? vit_parts[vit_indices.at(src)].dest : src;
-    };
+    return true;
+}
 
-    const uint64_t vit_key = g.structural_hash ^ (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
-    CachedVitPlan* vplan = nullptr;
-    auto vit_it = ctx.vit_plans.find(vit_key);
-    if (vit_it == ctx.vit_plans.end()) {
-        ctx.stats.plan_cache_misses++;
-        if (ctx.vit_plans.size() >= BackendContext::kMaxVitPlans && !ctx.vit_lru.empty()) {
-            uint64_t ev = ctx.vit_lru.front();
-            ctx.vit_lru.pop_front();
-            ctx.vit_plans.erase(ev);
-        }
-        uint32_t s_pad = 0, b_kv = 0;
-        plan_vision_attention_scratch(S, D, s_pad, b_kv);
-
-        uint64_t cur = 0;
-        auto alloc_bf16 = [&](uint64_t elems) {
-            uint64_t off = cur;
-            cur += align_up_sz(static_cast<size_t>(elems * 2ULL), 4096u);
-            return off;
-        };
-        bool any_clamp_or_post = false;
-        bool any_glu_ffn = false;
-        for (const auto& l : g.layers) {
-            if (l.is_glu_ffn) any_glu_ffn = true;
-            if (l.attn_post_norm_w || l.ffn_post_norm_w ||
-                l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
-                l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() || l.down_clamp.any()) {
-                any_clamp_or_post = true;
-            }
-        }
-        const uint64_t off_patch_in = g.has_patch_embed ? alloc_bf16(static_cast<uint64_t>(S) * patch_k) : 0ULL;
-        const uint64_t off_pos_res = (g.has_patch_embed && g.pos_embd) ? alloc_bf16(static_cast<uint64_t>(S) * H) : 0ULL;
-        const uint64_t off_hidden = alloc_bf16(static_cast<uint64_t>(S) * H);
-        const uint64_t off_norm = alloc_bf16(static_cast<uint64_t>(S) * H);
-        const uint64_t off_clamp_tmp = any_clamp_or_post ? alloc_bf16(static_cast<uint64_t>(S) * H) : 0ULL;
-        const uint64_t off_qkv = alloc_bf16(static_cast<uint64_t>(S) * 3u * H);
-        const uint64_t off_k_rot = alloc_bf16(static_cast<uint64_t>(n_heads) * s_pad * D);
-        const uint64_t off_v_pad = alloc_bf16(static_cast<uint64_t>(n_heads) * s_pad * D);
-        const uint64_t off_attn_out = alloc_bf16(static_cast<uint64_t>(S) * H);
-        const uint64_t off_ffn_h = alloc_bf16(static_cast<uint64_t>(S) * ffn);
-        const uint64_t off_ffn_up = any_glu_ffn ? alloc_bf16(static_cast<uint64_t>(S) * ffn) : 0ULL;
-        const uint64_t off_merge_h = g.has_merger
-                                         ? alloc_bf16(static_cast<uint64_t>(out_tokens) * static_cast<uint32_t>(g.mm0_w->ne[1]))
-                                         : 0ULL;
-        const uint64_t act_total = cur;
-
-        uint64_t dcur = 0;
-        auto alloc_f32 = [&](uint64_t elems) {
-            uint64_t off = dcur;
-            dcur += align_up_sz(static_cast<size_t>(elems * 4ULL), 256u);
-            return off;
-        };
-        const uint64_t off_cos = alloc_f32(static_cast<uint64_t>(S) * (D / 2u));
-        const uint64_t off_sin = alloc_f32(static_cast<uint64_t>(S) * (D / 2u));
-        const uint64_t off_tmask = alloc_f32(b_kv);
-        const uint64_t dyn_total = align_up_sz(static_cast<size_t>(dcur), 4096u);
-
-        // Emit optional Patch-Embed + all ViT blocks (1-template + PatchTable!) + optional post_ln & merger
-        std::vector<MultiCoreCmdBuffer> cmds;
-        cmds.reserve(g.layers.size() + (g.has_patch_embed ? 2u : 1u));
-
-        if (g.has_patch_embed) {
-            MultiCoreCmdBuffer prolog(rt->topology());
-            prolog.emit_all_cores_barrier(0x18);
-            Bf16MatMulConfig pm;
-            pm.M = S;
-            pm.K = patch_k;
-            pm.N = H;
-            pm.tag_input = kTagActNeuron;
-            pm.offset_input = off_patch_in;
-            pm.tag_output = kTagActNeuron;
-            pm.offset_output = off_hidden;
-            pm.tag_weight = 16u;
-            pm.offset_weight = 0;
-            pm.has_bias = (g.patch_bias != nullptr);
-            pm.tag_bias = kTagLayerWeights;
-            pm.offset_bias = g.patch_bias ? wbuf->offset_of(g.patch_bias) : 0ULL;
-            pm.fuse_residual = (g.pos_embd != nullptr);
-            pm.tag_residual = kTagActNeuron;
-            pm.offset_residual = off_pos_res;
-            pm.emit_barriers = false;
-            emit_bf16_matmul_4core(prolog, pm);
-            prolog.emit_all_cores_barrier(0x19);
-            prolog.finalize();
-            cmds.push_back(std::move(prolog));
-        }
-
-        constexpr uint32_t kVitSlotLn1W = 1u;
-        constexpr uint32_t kVitSlotLn1B = 2u;
-        constexpr uint32_t kVitSlotQkvW = 3u;
-        constexpr uint32_t kVitSlotQkvB = 4u;
-        constexpr uint32_t kVitSlotOW   = 5u;
-        constexpr uint32_t kVitSlotOB   = 6u;
-        constexpr uint32_t kVitSlotLn2W = 7u;
-        constexpr uint32_t kVitSlotLn2B = 8u;
-        constexpr uint32_t kVitSlotFc1W = 9u;
-        constexpr uint32_t kVitSlotFc1B = 10u;
-        constexpr uint32_t kVitSlotFc2W = 11u;
-        constexpr uint32_t kVitSlotFc2B = 12u;
-        constexpr uint32_t kVitSlotQW   = 13u;
-        constexpr uint32_t kVitSlotQB   = 14u;
-        constexpr uint32_t kVitSlotKW   = 15u;
-        constexpr uint32_t kVitSlotKB   = 16u;
-        constexpr uint32_t kVitSlotVW   = 17u;
-        constexpr uint32_t kVitSlotVB   = 18u;
-
-        struct VitTemplateKey {
-            uint32_t ffn_size = 0;
-            float ln1_eps = 1e-6f;
-            float ln2_eps = 1e-6f;
-            float attn_scale = 0.0f;
-            bool has_rope = true;
-            bool separate_qkv = false;
-            bool has_ln1_b = false;
-            bool has_qkv_b = false;
-            bool has_q_b = false;
-            bool has_k_b = false;
-            bool has_v_b = false;
-            bool has_o_b = false;
-            bool has_ln2_b = false;
-            bool has_fc1_b = false;
-            bool has_fc2_b = false;
-            bool fc1_gelu_erf = false;
-            uint8_t qkv_tag = 0;
-            uint8_t q_tag = 0;
-            uint8_t k_tag = 0;
-            uint8_t v_tag = 0;
-            uint8_t o_tag = 0;
-            uint8_t fc1_tag = 0;
-            uint8_t fc2_tag = 0;
-            bool operator==(const VitTemplateKey& o) const {
-                return ffn_size == o.ffn_size && ln1_eps == o.ln1_eps && ln2_eps == o.ln2_eps &&
-                       attn_scale == o.attn_scale && has_rope == o.has_rope &&
-                       separate_qkv == o.separate_qkv && has_ln1_b == o.has_ln1_b &&
-                       has_qkv_b == o.has_qkv_b && has_q_b == o.has_q_b &&
-                       has_k_b == o.has_k_b && has_v_b == o.has_v_b &&
-                       has_o_b == o.has_o_b && has_ln2_b == o.has_ln2_b &&
-                       has_fc1_b == o.has_fc1_b && has_fc2_b == o.has_fc2_b &&
-                       fc1_gelu_erf == o.fc1_gelu_erf && qkv_tag == o.qkv_tag &&
-                       q_tag == o.q_tag && k_tag == o.k_tag && v_tag == o.v_tag &&
-                       o_tag == o.o_tag && fc1_tag == o.fc1_tag && fc2_tag == o.fc2_tag;
-            }
-        };
-        std::vector<std::pair<VitTemplateKey, MultiCoreCmdBuffer>> vit_templates;
-
-        auto build_vit_block_cmd = [&](const MatchedVitLayer& l, bool as_template, bool emit_start_barrier) -> MultiCoreCmdBuffer {
-            MultiCoreCmdBuffer cmd(rt->topology());
-            uint16_t msg = 0x18;
-            auto next_msg = [&]() -> uint16_t {
-                uint16_t m = msg;
-                msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
-                return m;
-            };
-            if (emit_start_barrier) {
-                cmd.emit_all_cores_barrier(next_msg());
-            }
-
-            // 1. Pre-Attention Norm (LayerNorm or RMSNorm): hidden -> norm
-            if (l.is_rmsnorm) {
-                RmsNormConfig rn;
-                rn.M = S;
-                rn.hidden = H;
-                rn.eps = l.ln1_eps;
-                rn.tag_input = kTagActNeuron;
-                rn.offset_input = off_hidden;
-                rn.tag_weight = kTagLayerWeights;
-                rn.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln1_w);
-                rn.tag_output = kTagActNeuron;
-                rn.offset_output = off_norm;
-                rn.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
-                rn.patch_slot_id = kVitSlotLn1W;
-                rn.emit_end_barrier = true;
-                rn.barrier_msg_id = next_msg();
-                emit_rmsnorm_4core(cmd, rn);
-            } else {
-                LayerNormConfig ln;
-                ln.M = S;
-                ln.hidden = H;
-                ln.eps = l.ln1_eps;
-                ln.has_bias = (l.ln1_b != nullptr);
-                ln.tag_input = kTagActNeuron;
-                ln.offset_input = off_hidden;
-                ln.tag_weight = kTagLayerWeights;
-                ln.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln1_w);
-                ln.tag_bias = kTagLayerWeights;
-                ln.offset_bias = (as_template || !l.ln1_b) ? 0ULL : wbuf->offset_of(l.ln1_b);
-                ln.tag_output = kTagActNeuron;
-                ln.offset_output = off_norm;
-                ln.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
-                ln.bias_role = as_template ? PatchRole::Bias : PatchRole::None;
-                ln.patch_slot_id = kVitSlotLn1W;
-                ln.bias_slot_id = kVitSlotLn1B;
-                ln.emit_end_barrier = true;
-                ln.barrier_msg_id = next_msg();
-                emit_layernorm_4core(cmd, ln);
-            }
-
-            auto emit_in_clamp = [&](uint64_t src_off, uint64_t dst_off, uint32_t dim, const MatchedVitClamp& cl) -> uint64_t {
-                if (!cl.has_in) return src_off;
-                ClampConfig cc;
-                cc.M = S;
-                cc.N = dim;
-                cc.min_val = cl.in_min;
-                cc.max_val = cl.in_max;
-                cc.tag_input = kTagActNeuron;
-                cc.offset_input = src_off;
-                cc.tag_output = kTagActNeuron;
-                cc.offset_output = dst_off;
-                cc.emit_end_barrier = true;
-                cc.barrier_msg_id = next_msg();
-                emit_clamp_4core(cmd, cc);
-                return dst_off;
-            };
-
-            // 2. QKV BF16 MatMul + optional Clamp/Bias: norm -> qkv (fused [S, 3H] or planar [3, S, H])
-            if (l.separate_qkv) {
-                const uint64_t plane_bytes = static_cast<uint64_t>(S) * H * 2ULL;
-                const ggml_tensor* ws[3] = {l.q_w, l.k_w, l.v_w};
-                const ggml_tensor* bs[3] = {l.q_b, l.k_b, l.v_b};
-                const MatchedVitClamp cs[3] = {l.q_clamp, l.k_clamp, l.v_clamp};
-                const uint32_t wslots[3] = {kVitSlotQW, kVitSlotKW, kVitSlotVW};
-                const uint32_t bslots[3] = {kVitSlotQB, kVitSlotKB, kVitSlotVB};
-                for (int p = 0; p < 3; ++p) {
-                    uint64_t in_off = emit_in_clamp(off_norm, off_clamp_tmp, H, cs[p]);
-                    Bf16MatMulConfig mm;
-                    mm.M = S;
-                    mm.K = H;
-                    mm.N = H;
-                    mm.tag_input = kTagActNeuron;
-                    mm.offset_input = in_off;
-                    mm.tag_output = kTagActNeuron;
-                    mm.offset_output = off_qkv + static_cast<uint64_t>(p) * plane_bytes;
-                    mm.tag_weight = vit_w_tag(ws[p]);
-                    mm.offset_weight = as_template ? 0ULL : vit_w_off(ws[p]);
-                    mm.has_bias = (bs[p] != nullptr);
-                    mm.tag_bias = kTagLayerWeights;
-                    mm.offset_bias = (as_template || !bs[p]) ? 0ULL : wbuf->offset_of(bs[p]);
-                    mm.has_out_clamp = cs[p].has_out;
-                    mm.out_clamp_min = cs[p].out_min;
-                    mm.out_clamp_max = cs[p].out_max;
-                    mm.patch_slot_id = wslots[p];
-                    mm.bias_slot_id = bslots[p];
-                    mm.emit_barriers = false;
-                    emit_bf16_matmul_4core(cmd, mm);
-                    if (cs[p].has_in && p < 2) {
-                        cmd.emit_all_cores_barrier(next_msg());
-                    }
-                }
-                cmd.emit_all_cores_barrier(next_msg());
-            } else {
-                uint64_t in_off = emit_in_clamp(off_norm, off_clamp_tmp, H, l.q_clamp);
-                Bf16MatMulConfig mm;
-                mm.M = S;
-                mm.K = H;
-                mm.N = 3u * H;
-                mm.tag_input = kTagActNeuron;
-                mm.offset_input = in_off;
-                mm.tag_output = kTagActNeuron;
-                mm.offset_output = off_qkv;
-                mm.tag_weight = vit_w_tag(l.qkv_w);
-                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.qkv_w);
-                mm.has_bias = (l.qkv_b != nullptr);
-                mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = (as_template || !l.qkv_b) ? 0ULL : wbuf->offset_of(l.qkv_b);
-                mm.has_out_clamp = l.q_clamp.has_out;
-                mm.out_clamp_min = l.q_clamp.out_min;
-                mm.out_clamp_max = l.q_clamp.out_max;
-                mm.patch_slot_id = kVitSlotQkvW;
-                mm.bias_slot_id = kVitSlotQkvB;
-                mm.emit_barriers = false;
-                emit_bf16_matmul_4core(cmd, mm);
-                cmd.emit_all_cores_barrier(next_msg());
-            }
-
-            // 3. Optional Q/K/V-Norm + 2D Vision RoPE + Bidirectional FlashAttention: qkv -> attn_out
-            {
-                VisionAttentionConfig va;
-                va.S = S;
-                va.S_kv = S;
-                va.n_heads = n_heads;
-                va.head_dim = D;
-                va.apply_rope = l.has_rope;
-                va.rope_split_2d = l.rope_split_2d;
-                va.qkv_planar = l.separate_qkv;
-                va.attn_scale = l.attn_scale;
-                va.has_qk_norm = (l.q_norm_w != nullptr && l.k_norm_w != nullptr);
-                va.has_v_norm = l.has_v_norm;
-                va.rms_eps = l.q_norm_w ? l.q_norm_eps : l.v_norm_eps;
-                va.tag_qk_norm_w = kTagLayerWeights;
-                va.offset_q_norm_w = (as_template || !l.q_norm_w) ? 0ULL : wbuf->offset_of(l.q_norm_w);
-                va.offset_k_norm_w = (as_template || !l.k_norm_w) ? 0ULL : wbuf->offset_of(l.k_norm_w);
-                va.tag_act = kTagActNeuron;
-                va.offset_qkv = off_qkv;
-                va.offset_k_rot = off_k_rot;
-                va.offset_v_pad = off_v_pad;
-                va.offset_out = off_attn_out;
-                va.tag_rope_mask = kTagRopeMask;
-                va.offset_rope_cos = off_cos;
-                va.offset_rope_sin = off_sin;
-                va.offset_tail_mask = off_tmask;
-                va.emit_end_barrier = true;
-                va.barrier_msg_id = next_msg();
-                emit_vision_attention_4core(cmd, va);
-            }
-
-            // 4. O-proj BF16 MatMul + optional Clamp/PostNorm + Residual Add -> hidden
-            {
-                uint64_t o_in_off = emit_in_clamp(off_attn_out, off_clamp_tmp, H, l.o_clamp);
-                const bool post_attn = (l.attn_post_norm_w != nullptr);
-                Bf16MatMulConfig mm;
-                mm.M = S;
-                mm.K = H;
-                mm.N = H;
-                mm.tag_input = kTagActNeuron;
-                mm.offset_input = o_in_off;
-                mm.tag_output = kTagActNeuron;
-                mm.offset_output = post_attn ? off_norm : off_hidden;
-                mm.tag_weight = vit_w_tag(l.o_w);
-                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.o_w);
-                mm.has_bias = (l.o_b != nullptr);
-                mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = (as_template || !l.o_b) ? 0ULL : wbuf->offset_of(l.o_b);
-                mm.has_out_clamp = l.o_clamp.has_out;
-                mm.out_clamp_min = l.o_clamp.out_min;
-                mm.out_clamp_max = l.o_clamp.out_max;
-                mm.fuse_residual = !post_attn;
-                mm.tag_residual = kTagActNeuron;
-                mm.offset_residual = off_hidden;
-                mm.patch_slot_id = kVitSlotOW;
-                mm.bias_slot_id = kVitSlotOB;
-                mm.emit_barriers = false;
-                emit_bf16_matmul_4core(cmd, mm);
-                cmd.emit_all_cores_barrier(next_msg());
-                if (post_attn) {
-                    RmsNormConfig pn;
-                    pn.M = S;
-                    pn.hidden = H;
-                    pn.eps = l.attn_post_norm_eps;
-                    pn.tag_input = kTagActNeuron;
-                    pn.offset_input = off_norm;
-                    pn.tag_weight = kTagLayerWeights;
-                    pn.offset_weight = wbuf->offset_of(l.attn_post_norm_w);
-                    pn.tag_output = kTagActNeuron;
-                    pn.offset_output = off_clamp_tmp;
-                    pn.weight_role = PatchRole::None;
-                    pn.emit_end_barrier = true;
-                    pn.barrier_msg_id = next_msg();
-                    emit_rmsnorm_4core(cmd, pn);
-
-                    ResidualAddConfig ra;
-                    ra.M = S;
-                    ra.hidden = H;
-                    ra.tag_a = kTagActNeuron;
-                    ra.offset_a = off_hidden;
-                    ra.tag_b = kTagActNeuron;
-                    ra.offset_b = off_clamp_tmp;
-                    ra.tag_output = kTagActNeuron;
-                    ra.offset_output = off_hidden;
-                    ra.emit_end_barrier = true;
-                    ra.barrier_msg_id = next_msg();
-                    emit_residual_add_4core(cmd, ra);
-                }
-            }
-
-            // 5. Pre-FFN Norm (LayerNorm or RMSNorm): hidden -> norm
-            if (l.is_rmsnorm) {
-                RmsNormConfig rn;
-                rn.M = S;
-                rn.hidden = H;
-                rn.eps = l.ln2_eps;
-                rn.tag_input = kTagActNeuron;
-                rn.offset_input = off_hidden;
-                rn.tag_weight = kTagLayerWeights;
-                rn.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln2_w);
-                rn.tag_output = kTagActNeuron;
-                rn.offset_output = off_norm;
-                rn.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
-                rn.patch_slot_id = kVitSlotLn2W;
-                rn.emit_end_barrier = true;
-                rn.barrier_msg_id = next_msg();
-                emit_rmsnorm_4core(cmd, rn);
-            } else {
-                LayerNormConfig ln;
-                ln.M = S;
-                ln.hidden = H;
-                ln.eps = l.ln2_eps;
-                ln.has_bias = (l.ln2_b != nullptr);
-                ln.tag_input = kTagActNeuron;
-                ln.offset_input = off_hidden;
-                ln.tag_weight = kTagLayerWeights;
-                ln.offset_weight = as_template ? 0ULL : wbuf->offset_of(l.ln2_w);
-                ln.tag_bias = kTagLayerWeights;
-                ln.offset_bias = (as_template || !l.ln2_b) ? 0ULL : wbuf->offset_of(l.ln2_b);
-                ln.tag_output = kTagActNeuron;
-                ln.offset_output = off_norm;
-                ln.weight_role = as_template ? PatchRole::Weight : PatchRole::None;
-                ln.bias_role = as_template ? PatchRole::Bias : PatchRole::None;
-                ln.patch_slot_id = kVitSlotLn2W;
-                ln.bias_slot_id = kVitSlotLn2B;
-                ln.emit_end_barrier = true;
-                ln.barrier_msg_id = next_msg();
-                emit_layernorm_4core(cmd, ln);
-            }
-
-            // 6. FFN Expansion (2-layer MLP or Gated GLU): norm -> ffn_h
-            if (l.is_glu_ffn) {
-                uint64_t g_in = emit_in_clamp(off_norm, off_clamp_tmp, H, l.gate_clamp);
-                Bf16MatMulConfig mg;
-                mg.M = S;
-                mg.K = H;
-                mg.N = l.ffn_size;
-                mg.tag_input = kTagActNeuron;
-                mg.offset_input = g_in;
-                mg.tag_output = kTagActNeuron;
-                mg.offset_output = off_ffn_h;
-                mg.tag_weight = vit_w_tag(l.ffn_gate_w);
-                mg.offset_weight = vit_w_off(l.ffn_gate_w);
-                mg.has_bias = (l.ffn_gate_b != nullptr);
-                mg.tag_bias = kTagLayerWeights;
-                mg.offset_bias = l.ffn_gate_b ? wbuf->offset_of(l.ffn_gate_b) : 0ULL;
-                mg.has_out_clamp = l.gate_clamp.has_out;
-                mg.out_clamp_min = l.gate_clamp.out_min;
-                mg.out_clamp_max = l.gate_clamp.out_max;
-                mg.emit_barriers = false;
-                emit_bf16_matmul_4core(cmd, mg);
-                if (l.up_clamp.has_in) cmd.emit_all_cores_barrier(next_msg());
-
-                uint64_t u_in = emit_in_clamp(off_norm, off_clamp_tmp, H, l.up_clamp);
-                Bf16MatMulConfig mu;
-                mu.M = S;
-                mu.K = H;
-                mu.N = l.ffn_size;
-                mu.tag_input = kTagActNeuron;
-                mu.offset_input = u_in;
-                mu.tag_output = kTagActNeuron;
-                mu.offset_output = off_ffn_up;
-                mu.tag_weight = vit_w_tag(l.fc1_w);
-                mu.offset_weight = vit_w_off(l.fc1_w);
-                mu.has_bias = (l.fc1_b != nullptr);
-                mu.tag_bias = kTagLayerWeights;
-                mu.offset_bias = l.fc1_b ? wbuf->offset_of(l.fc1_b) : 0ULL;
-                mu.has_out_clamp = l.up_clamp.has_out;
-                mu.out_clamp_min = l.up_clamp.out_min;
-                mu.out_clamp_max = l.up_clamp.out_max;
-                mu.emit_barriers = false;
-                emit_bf16_matmul_4core(cmd, mu);
-                cmd.emit_all_cores_barrier(next_msg());
-
-                SwiGluConfig sg;
-                sg.M = S;
-                sg.ffn_size = l.ffn_size;
-                sg.act = l.ffn_glu_act;
-                sg.tag_gate = kTagActNeuron;
-                sg.offset_gate = off_ffn_h;
-                sg.tag_up = kTagActNeuron;
-                sg.offset_up = off_ffn_up;
-                sg.tag_output = kTagActNeuron;
-                sg.offset_output = off_ffn_h;
-                sg.emit_end_barrier = true;
-                sg.barrier_msg_id = next_msg();
-                emit_swiglu_4core(cmd, sg);
-            } else {
-                uint64_t u_in = emit_in_clamp(off_norm, off_clamp_tmp, H, l.up_clamp);
-                Bf16MatMulConfig mm;
-                mm.M = S;
-                mm.K = H;
-                mm.N = l.ffn_size;
-                mm.tag_input = kTagActNeuron;
-                mm.offset_input = u_in;
-                mm.tag_output = kTagActNeuron;
-                mm.offset_output = off_ffn_h;
-                mm.tag_weight = vit_w_tag(l.fc1_w);
-                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.fc1_w);
-                mm.has_bias = (l.fc1_b != nullptr);
-                mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = (as_template || !l.fc1_b) ? 0ULL : wbuf->offset_of(l.fc1_b);
-                mm.post_act = l.fc1_gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh;
-                mm.has_out_clamp = l.up_clamp.has_out;
-                mm.out_clamp_min = l.up_clamp.out_min;
-                mm.out_clamp_max = l.up_clamp.out_max;
-                mm.patch_slot_id = kVitSlotFc1W;
-                mm.bias_slot_id = kVitSlotFc1B;
-                mm.emit_barriers = false;
-                emit_bf16_matmul_4core(cmd, mm);
-                cmd.emit_all_cores_barrier(next_msg());
-            }
-
-            // 7. FC2/Down BF16 MatMul + optional Clamp/PostNorm + Residual Add -> hidden
-            {
-                uint64_t d_in = l.down_clamp.has_in
-                                    ? emit_in_clamp(off_ffn_h, l.is_glu_ffn ? off_ffn_up : off_ffn_h, l.ffn_size, l.down_clamp)
-                                    : off_ffn_h;
-                const bool post_ffn = (l.ffn_post_norm_w != nullptr);
-                Bf16MatMulConfig mm;
-                mm.M = S;
-                mm.K = l.ffn_size;
-                mm.N = H;
-                mm.tag_input = kTagActNeuron;
-                mm.offset_input = d_in;
-                mm.tag_output = kTagActNeuron;
-                mm.offset_output = post_ffn ? off_norm : off_hidden;
-                mm.tag_weight = vit_w_tag(l.fc2_w);
-                mm.offset_weight = as_template ? 0ULL : vit_w_off(l.fc2_w);
-                mm.has_bias = (l.fc2_b != nullptr);
-                mm.tag_bias = kTagLayerWeights;
-                mm.offset_bias = (as_template || !l.fc2_b) ? 0ULL : wbuf->offset_of(l.fc2_b);
-                mm.has_out_clamp = l.down_clamp.has_out;
-                mm.out_clamp_min = l.down_clamp.out_min;
-                mm.out_clamp_max = l.down_clamp.out_max;
-                mm.fuse_residual = !post_ffn;
-                mm.tag_residual = kTagActNeuron;
-                mm.offset_residual = off_hidden;
-                mm.patch_slot_id = kVitSlotFc2W;
-                mm.bias_slot_id = kVitSlotFc2B;
-                mm.emit_barriers = false;
-                emit_bf16_matmul_4core(cmd, mm);
-                cmd.emit_all_cores_barrier(next_msg());
-                if (post_ffn) {
-                    RmsNormConfig pn;
-                    pn.M = S;
-                    pn.hidden = H;
-                    pn.eps = l.ffn_post_norm_eps;
-                    pn.tag_input = kTagActNeuron;
-                    pn.offset_input = off_norm;
-                    pn.tag_weight = kTagLayerWeights;
-                    pn.offset_weight = wbuf->offset_of(l.ffn_post_norm_w);
-                    pn.tag_output = kTagActNeuron;
-                    pn.offset_output = off_clamp_tmp;
-                    pn.weight_role = PatchRole::None;
-                    pn.emit_end_barrier = true;
-                    pn.barrier_msg_id = next_msg();
-                    emit_rmsnorm_4core(cmd, pn);
-
-                    ResidualAddConfig ra;
-                    ra.M = S;
-                    ra.hidden = H;
-                    ra.tag_a = kTagActNeuron;
-                    ra.offset_a = off_hidden;
-                    ra.tag_b = kTagActNeuron;
-                    ra.offset_b = off_clamp_tmp;
-                    ra.tag_output = kTagActNeuron;
-                    ra.offset_output = off_hidden;
-                    ra.emit_end_barrier = true;
-                    ra.barrier_msg_id = next_msg();
-                    emit_residual_add_4core(cmd, ra);
-                }
-            }
-
-            cmd.finalize();
-            return cmd;
-        };
-
-        for (size_t i = 0; i < g.layers.size(); ++i) {
-            const auto& l = g.layers[i];
-            const bool need_start = (!g.has_patch_embed && i == 0u);
-            const bool custom_block = l.is_rmsnorm || l.is_glu_ffn || l.q_norm_w != nullptr ||
-                                      l.has_v_norm || l.rope_split_2d ||
-                                      l.attn_post_norm_w != nullptr || l.ffn_post_norm_w != nullptr ||
-                                      l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
-                                      l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() ||
-                                      l.down_clamp.any();
-            if (!ctx.opt_vit_template || custom_block) {
-                cmds.push_back(build_vit_block_cmd(l, /*as_template=*/false, need_start));
-                continue;
-            }
-            VitTemplateKey tk;
-            tk.ffn_size = l.ffn_size;
-            tk.ln1_eps = l.ln1_eps;
-            tk.ln2_eps = l.ln2_eps;
-            tk.attn_scale = l.attn_scale;
-            tk.has_rope = l.has_rope;
-            tk.separate_qkv = l.separate_qkv;
-            tk.has_ln1_b = (l.ln1_b != nullptr);
-            tk.has_qkv_b = (l.qkv_b != nullptr);
-            tk.has_q_b = (l.q_b != nullptr);
-            tk.has_k_b = (l.k_b != nullptr);
-            tk.has_v_b = (l.v_b != nullptr);
-            tk.has_o_b = (l.o_b != nullptr);
-            tk.has_ln2_b = (l.ln2_b != nullptr);
-            tk.has_fc1_b = (l.fc1_b != nullptr);
-            tk.has_fc2_b = (l.fc2_b != nullptr);
-            tk.fc1_gelu_erf = l.fc1_gelu_erf;
-            tk.qkv_tag = l.qkv_w ? vit_w_tag(l.qkv_w) : 0u;
-            tk.q_tag = l.q_w ? vit_w_tag(l.q_w) : 0u;
-            tk.k_tag = l.k_w ? vit_w_tag(l.k_w) : 0u;
-            tk.v_tag = l.v_w ? vit_w_tag(l.v_w) : 0u;
-            tk.o_tag = vit_w_tag(l.o_w);
-            tk.fc1_tag = vit_w_tag(l.fc1_w);
-            tk.fc2_tag = vit_w_tag(l.fc2_w);
-
-            if (need_start) {
-                cmds.push_back(build_vit_block_cmd(l, /*as_template=*/false, /*emit_start_barrier=*/true));
-                continue;
-            }
-            const MultiCoreCmdBuffer* tmpl = nullptr;
-            for (const auto& kv : vit_templates) {
-                if (kv.first == tk) {
-                    tmpl = &kv.second;
-                    break;
-                }
-            }
-            if (!tmpl) {
-                vit_templates.emplace_back(tk, build_vit_block_cmd(l, /*as_template=*/true, /*emit_start_barrier=*/false));
-                tmpl = &vit_templates.back().second;
-            }
-            MultiCoreCmdBuffer cmd = *tmpl;
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln1_w), kVitSlotLn1W);
-            if (l.ln1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln1_b), kVitSlotLn1B);
-            if (l.separate_qkv) {
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.q_w), vit_w_off(l.q_w), kVitSlotQW);
-                if (l.q_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.q_b), kVitSlotQB);
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.k_w), vit_w_off(l.k_w), kVitSlotKW);
-                if (l.k_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.k_b), kVitSlotKB);
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.v_w), vit_w_off(l.v_w), kVitSlotVW);
-                if (l.v_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.v_b), kVitSlotVB);
-            } else {
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.qkv_w), vit_w_off(l.qkv_w), kVitSlotQkvW);
-                if (l.qkv_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.qkv_b), kVitSlotQkvB);
-            }
-            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.o_w), vit_w_off(l.o_w), kVitSlotOW);
-            if (l.o_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.o_b), kVitSlotOB);
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln2_w), kVitSlotLn2W);
-            if (l.ln2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln2_b), kVitSlotLn2B);
-            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc1_w), vit_w_off(l.fc1_w), kVitSlotFc1W);
-            if (l.fc1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc1_b), kVitSlotFc1B);
-            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc2_w), vit_w_off(l.fc2_w), kVitSlotFc2W);
-            if (l.fc2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc2_b), kVitSlotFc2B);
-            cmds.push_back(std::move(cmd));
-        }
-
-        // Optional Post-LN + 2x2 Spatial Merger group (previous ViT block ended with all-cores barrier)
-        if (g.has_post_ln || g.has_merger) {
-            MultiCoreCmdBuffer tail(rt->topology());
-            uint64_t cur_off = off_hidden;
-            if (g.has_post_ln) {
-                LayerNormConfig ln;
-                ln.M = S;
-                ln.hidden = H;
-                ln.eps = g.post_ln_eps;
-                ln.has_bias = (g.post_ln_b != nullptr);
-                ln.tag_input = kTagActNeuron;
-                ln.offset_input = off_hidden;
-                ln.tag_weight = kTagLayerWeights;
-                ln.offset_weight = wbuf->offset_of(g.post_ln_w);
-                ln.tag_bias = kTagLayerWeights;
-                ln.offset_bias = g.post_ln_b ? wbuf->offset_of(g.post_ln_b) : 0ULL;
-                ln.tag_output = kTagActNeuron;
-                ln.offset_output = off_norm;
-                ln.weight_role = PatchRole::None;
-                ln.bias_role = PatchRole::None;
-                ln.emit_end_barrier = true;
-                ln.barrier_msg_id = 0x19;
-                emit_layernorm_4core(tail, ln);
-                cur_off = off_norm;
-            }
-            if (g.has_merger) {
-                const uint32_t merge_in_dim = H * g.merge_factor;
-                const uint32_t merge_mid_dim = static_cast<uint32_t>(g.mm0_w->ne[1]);
-                Bf16MatMulConfig m0;
-                m0.M = out_tokens;
-                m0.K = merge_in_dim;
-                m0.N = merge_mid_dim;
-                m0.tag_input = kTagActNeuron;
-                m0.offset_input = cur_off;
-                m0.tag_output = kTagActNeuron;
-                m0.offset_output = off_merge_h;
-                m0.tag_weight = vit_w_tag(g.mm0_w);
-                m0.offset_weight = vit_w_off(g.mm0_w);
-                m0.has_bias = (g.mm0_b != nullptr);
-                m0.tag_bias = kTagLayerWeights;
-                m0.offset_bias = g.mm0_b ? wbuf->offset_of(g.mm0_b) : 0ULL;
-                m0.post_act = g.mm0_gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh;
-                m0.emit_barriers = false;
-                emit_bf16_matmul_4core(tail, m0);
-                tail.emit_all_cores_barrier(0x1A);
-
-                Bf16MatMulConfig m1;
-                m1.M = out_tokens;
-                m1.K = merge_mid_dim;
-                m1.N = g.projection_dim;
-                m1.tag_input = kTagActNeuron;
-                m1.offset_input = off_merge_h;
-                m1.tag_output = kTagLogitsOut;
-                m1.offset_output = 0;
-                m1.tag_weight = vit_w_tag(g.mm1_w);
-                m1.offset_weight = vit_w_off(g.mm1_w);
-                m1.has_bias = (g.mm1_b != nullptr);
-                m1.tag_bias = kTagLayerWeights;
-                m1.offset_bias = g.mm1_b ? wbuf->offset_of(g.mm1_b) : 0ULL;
-                m1.emit_barriers = false;
-                emit_bf16_matmul_4core(tail, m1);
-                tail.emit_all_cores_barrier(0x1B);
-            }
-            tail.finalize();
-            cmds.push_back(std::move(tail));
-        }
-
-        std::vector<const MultiCoreCmdBuffer*> ptrs;
-        ptrs.reserve(cmds.size());
-        for (const auto& c : cmds) ptrs.push_back(&c);
-
-        CachedVitPlan built;
-        built.structural_hash = g.structural_hash;
-        built.n_patches = S;
-        built.hidden_size = H;
-        built.s_pad = s_pad;
-        built.b_kv = b_kv;
-        built.has_patch_embed = g.has_patch_embed;
-        built.patch_k = patch_k;
-        built.act_patch_in_off = off_patch_in;
-        built.act_pos_res_off = off_pos_res;
-        built.act_hidden_off = off_hidden;
-        built.act_out_off = g.has_post_ln ? off_norm : off_hidden;
-        built.dyn_cos_off = off_cos;
-        built.dyn_sin_off = off_sin;
-        built.dyn_tmask_off = off_tmask;
-        built.act_ion = rt->alloc_ion(act_total);
-        built.dyn_ion = rt->alloc_ion(dyn_total);
-        built.out_ion = rt->alloc_ion(static_cast<size_t>(out_tokens) * out_dim * sizeof(uint16_t));
-        if (ctx.opt_mmap_ion) {
-            built.act_ion.map();
-            built.dyn_ion.map();
-            built.out_ion.map();
-        }
-        built.cmd = detail::StaticProgram::upload(*rt, ptrs, ctx.opt_mmap_ion);
-        built.n_groups = static_cast<uint32_t>(ptrs.size());
-        auto ins = ctx.vit_plans.emplace(vit_key, std::move(built));
-        ctx.vit_lru.push_back(vit_key);
-        vplan = &ins.first->second;
-    } else {
-        vplan = &vit_it->second;
-        ctx.stats.plan_cache_hits++;
-    }
-    if (prof) ctx.prof.vit_plan_us += us_since(tp_vplan);
-    auto tp_vpre = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-
-    uint8_t* act_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->act_ion.map()) : nullptr;
+bool VitRequest::stage_inputs() {
+    act_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->act_ion.map()) : nullptr;
     uint8_t* dyn_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->dyn_ion.map()) : nullptr;
 
     if (g.has_patch_embed) {
@@ -879,7 +135,7 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
         } else {
             ctx.host_f32_in.resize(raw_elems);
             if (!read_tensor_to_host(g.raw_image, ctx.host_f32_in.data(), raw_elems * sizeof(float))) {
-                return GGML_STATUS_FAILED;
+                return false;
             }
             raw_p = ctx.host_f32_in.data();
         }
@@ -1028,7 +284,7 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
         const size_t in_elems = static_cast<size_t>(S) * H;
         ctx.host_f32_in.resize(in_elems);
         if (!read_tensor_to_host(g.input_patches, ctx.host_f32_in.data(), in_elems * sizeof(float))) {
-            return GGML_STATUS_FAILED;
+            return false;
         }
         if (act_mapped) {
             f32_to_bf16_vec(ctx.host_f32_in.data(),
@@ -1052,7 +308,7 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
             pos_y_buf.resize(S);
             if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), S * sizeof(int32_t)) ||
                 !read_tensor_to_host(g.layers[0].rope_pos_y, pos_y_buf.data(), S * sizeof(int32_t))) {
-                return GGML_STATUS_FAILED;
+                return false;
             }
             if (!ctx.vit_rope_table.matches(g.layers[0].rope, D / 2u, nullptr)) {
                 build_rope_freq_table(g.layers[0].rope, nullptr, D / 2u, ctx.vit_rope_table);
@@ -1060,7 +316,7 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
         } else {
             ctx.host_pos_buf.resize(4u * S);
             if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), 4u * S * sizeof(int32_t))) {
-                return GGML_STATUS_FAILED;
+                return false;
             }
             if (!ctx.vit_rope_table.matches(g.layers[0].rope, D, nullptr)) {
                 build_rope_freq_table(g.layers[0].rope, nullptr, D, ctx.vit_rope_table);
@@ -1102,9 +358,11 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx,
         fill_vit_dyn(ctx.host_rope_buf.data());
         vplan->dyn_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
     }
-    if (prof) ctx.prof.vit_pre_us += us_since(tp_vpre);
+    return true;
+}
 
-    // Launch ONE single MULTI_FULLNET for Patch-Embed + all 24 ViT blocks + post_ln + merger!
+ggml_status VitRequest::launch() {
+    // Launch ONE single MULTI_FULLNET for Patch-Embed + all ViT blocks + post_ln + merger!
     MultiFullnetRequest req;
     req.inputs.push_back({vplan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});

@@ -172,8 +172,8 @@ ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor*
     return GGML_STATUS_ALLOC_FAILED;
 }
 
-void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
-                                 uint8_t value, size_t offset, size_t size) {
+void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor, uint8_t value, size_t offset,
+                                 size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     uint64_t off = ctx->offset_of(tensor) + offset;
     if (size == 0) return;
@@ -245,8 +245,8 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     ctx->clear_epoch.fetch_add(1);
 }
 
-void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
-                              const void* data, size_t offset, size_t size) {
+void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor, const void* data, size_t offset,
+                              size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
 
@@ -461,8 +461,8 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
     ctx->record_write(base_off + offset, data, size, keep_shadow);
 }
 
-void cv84x6_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* tensor,
-                              void* data, size_t offset, size_t size) {
+void cv84x6_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* tensor, void* data, size_t offset,
+                              size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
     const uint64_t base_off = ctx->offset_of(tensor);

@@ -52,13 +52,8 @@ inline uint16_t sym_zp_for_ggml_type(ggml_type t) {
     return 0;
 }
 
-void calc_repacked_layout(const ggml_tensor* t,
-                          size_t& out_w_bytes,
-                          size_t& out_q_offset,
-                          size_t& out_q_bytes,
-                          size_t& out_expert_stride,
-                          size_t& out_total_bytes,
-                          uint32_t& out_bits,
+void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out_q_offset, size_t& out_q_bytes,
+                          size_t& out_expert_stride, size_t& out_total_bytes, uint32_t& out_bits,
                           uint32_t& out_group_size) {
     const size_t K = static_cast<size_t>(t->ne[0]);
     const size_t N = static_cast<size_t>(t->ne[1]);
@@ -171,9 +166,8 @@ void finish_scale_group(BufferContext& ctx, const ggml_tensor* tensor) {
 // Write disjoint row ranges straight into the final planes. A single flush publishes
 // the tensor after the workers have joined. Keep the allocation layout independent
 // of mmap availability so an unmappable heap can still use staged uploads.
-bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type,
-                        const RepackOptions& options, RepackedTensorInfo& meta,
-                        size_t total, bool sliced) {
+bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const RepackOptions& options,
+                        RepackedTensorInfo& meta, size_t total, bool sliced) {
     const uint32_t K = meta.K, N = meta.N, E = meta.E;
     const size_t base = meta.w_offset;
     if (base > ion.size() || total > ion.size() - base) {
@@ -457,7 +451,7 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
 
 #ifdef CV84X6_ENABLE_BMLIB
 std::shared_ptr<IonBuffer> BufferContext::pack_half(BareRuntime& rt, const std::vector<HalfProjection>& parts,
-                                     bool pair, bool mmap) {
+                                                    bool pair, bool mmap) {
     std::lock_guard<std::mutex> lk(mu);
     if (half_terms && half_paired == pair && half_layout == parts) return half_terms;
     for (const auto& p : parts) {
@@ -512,8 +506,7 @@ std::shared_ptr<IonBuffer> BufferContext::pack_half(BareRuntime& rt, const std::
     return packed;
 }
 
-bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf,
-                         RepackedTensorInfo& out_meta) {
+bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta) {
     if (!t || !t->buffer) return false;
     out_buf = find_buffer(t->buffer);
     if (!out_buf) return false;
@@ -525,8 +518,7 @@ bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf,
     return true;
 }
 
-uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w,
-                                           BareRuntime& rt) {
+uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w, BareRuntime& rt) {
     uint64_t off = wbuf->offset_of(conv_w);
     std::lock_guard<std::mutex> lk(wbuf->mu);
     auto it = wbuf->transposed_conv_w.find(off);
@@ -563,13 +555,8 @@ bool map_ggml_embd_type(ggml_type tp, GgmlType& out) {
     }
 }
 
-void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w,
-                               GgmlType gt,
-                               const int32_t* tok_ids,
-                               uint32_t n_rows,
-                               uint32_t hidden_size,
-                               float scale,
-                               uint16_t* dst_bf16) {
+void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w, GgmlType gt, const int32_t* tok_ids, uint32_t n_rows,
+                               uint32_t hidden_size, float scale, uint16_t* dst_bf16) {
     detail::gather_embedding_rows(g_thread_pool(), static_cast<const uint8_t*>(embd_w->data),
                                   embd_w->ne[1], embd_w->nb[1], gt, tok_ids, n_rows, hidden_size,
                                   scale, dst_bf16, n_rows < 96 || !env_flag("CV84X6_NO_ROW_REUSE"));

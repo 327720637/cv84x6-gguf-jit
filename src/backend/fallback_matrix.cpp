@@ -7,9 +7,8 @@
 #include "workers.hpp"
 
 #include <algorithm>
-#include <cmath>
+#include <cstring>
 #include <limits>
-#include <stdexcept>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>

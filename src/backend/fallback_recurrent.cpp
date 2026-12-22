@@ -6,9 +6,9 @@
 #include "workers.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 
 namespace cv84x6::backend {
 

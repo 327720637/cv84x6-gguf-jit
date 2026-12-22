@@ -70,6 +70,15 @@ struct CachedCgraphMtpEntry {
 struct BackendContext {
     explicit BackendContext(DeviceContext& device);
     ~BackendContext();
+
+#ifdef CV84X6_ENABLE_BMLIB
+    // Call after obtaining the device runtime. Some executors map on growth
+    // only, or reuse attention scratch without touching recurrent metadata.
+    enum class ScratchPolicy { Recurrent, MapOnGrowth, AttentionOnly };
+    void ensure_ion(IonBuffer& buf, size_t need, ScratchPolicy policy = ScratchPolicy::Recurrent);
+    void begin_logits_generation();
+    void drain_after_error() noexcept;
+#endif
     BackendContext(const BackendContext&) = delete;
     BackendContext& operator=(const BackendContext&) = delete;
 

@@ -82,8 +82,7 @@ void release_state(BackendContext& ctx) {
     }
 }
 
-bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph,
-                                           enum ggml_status& out_status) {
+bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
     if (env_flag("CV84X6_NO_SD_FUSION")) return false;
     std::vector<SdGraphSegment> segs;
     if (!plan_diffusion_2d_segments(cgraph, segs)) return false;

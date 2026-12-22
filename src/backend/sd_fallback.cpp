@@ -5,6 +5,7 @@
 #include "cv84x6/jit_diffusion_2d.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <cmath>
 
 namespace cv84x6::backend::sd_exec {
@@ -13,7 +14,7 @@ namespace cv84x6::backend::sd_exec {
 // Exact CPU Single-Op Fallback for SD/2D Ops
 // ============================================================================
 
-bool try_execute_sd_single_op_fallback(const ggml_tensor* node, enum ggml_status& out_status) {
+bool try_execute_sd_single_op_fallback(const ggml_tensor* node, ggml_status& out_status) {
     if (!node) return false;
     switch (node->op) {
         case GGML_OP_GROUP_NORM: {

@@ -118,8 +118,8 @@ struct BufferContext {
     std::vector<HalfProjection> half_layout;
     std::shared_ptr<IonBuffer> half_terms;
     bool half_paired = false;
-    std::shared_ptr<IonBuffer> pack_half(BareRuntime& rt, const std::vector<HalfProjection>& parts,
-                                         bool pair, bool mmap);
+    std::shared_ptr<IonBuffer> pack_half(BareRuntime& rt, const std::vector<HalfProjection>& parts, bool pair,
+                                         bool mmap);
     // Cached host I32 d2t draft-to-target vocab mapping
     std::unordered_map<uint64_t, std::vector<int32_t>> d2t_host_cache;
     // Shadow 4-row [4, conv_dim] F32 conv state buffer (llama.cpp allocates 3 rows)

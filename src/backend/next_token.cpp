@@ -1,11 +1,74 @@
 #include "next_token.hpp"
 #include "conversion.hpp"
 #include "workers.hpp"
+#include "sampling.hpp"
 
 #include <cmath>
+#include <cstring>
 #include <stdexcept>
 
 namespace cv84x6::backend {
+
+void NextTokenRows::greedy(uint32_t n_rows_avail, uint32_t vocab) {
+    if (g.sampled_rows.empty() || n_rows_avail == 0 || vocab == 0) return;
+    const size_t n_targets = g.sampled_rows.size();
+    const size_t total_bf16_bytes = static_cast<size_t>(n_rows_avail) * vocab * sizeof(uint16_t);
+    const uint16_t* logits_base = nullptr;
+    const uint16_t* mapped = ctx.opt_mmap_ion
+                                 ? static_cast<const uint16_t*>(ctx.logits_ion.map())
+                                 : nullptr;
+    if (mapped != nullptr) {
+        ctx.logits_ion.invalidate(0, total_bf16_bytes);
+        logits_base = mapped;
+    } else {
+        ctx.host_bf16_out.resize(static_cast<size_t>(n_rows_avail) * vocab);
+        ctx.logits_ion.download(ctx.host_bf16_out.data(), total_bf16_bytes, 0);
+        logits_base = ctx.host_bf16_out.data();
+    }
+
+    std::vector<uint32_t> best_idx(n_targets, 0);
+    std::vector<float> best_logit(n_targets, 0.0f);
+    auto run_range = [&](size_t t_begin, size_t t_end) {
+        for (size_t t = t_begin; t < t_end; ++t) {
+            const uint32_t r = std::min(g.sampled_rows[t].row_idx, n_rows_avail - 1u);
+            const uint16_t* row_ptr = logits_base + static_cast<size_t>(r) * vocab;
+            uint32_t best = argmax_bf16_neon(row_ptr, vocab);
+            best_idx[t] = best;
+            best_logit[t] = (best < vocab) ? bf16_to_f32(row_ptr[best]) : 0.0f;
+        }
+    };
+    if (n_targets >= 2u) {
+        g_thread_pool().parallel_for(n_targets, 1u, run_range);
+    } else {
+        run_range(0u, n_targets);
+    }
+
+    for (size_t t = 0; t < n_targets; ++t) {
+        const auto& sr = g.sampled_rows[t];
+        uint32_t best = best_idx[t];
+        int32_t tok = static_cast<int32_t>(best);
+        float max_logit = best_logit[t];
+        if (sr.is_temp0_greedy) {
+            if (sr.candidates != nullptr) {
+                write_tensor_from_host(sr.candidates, &tok, sizeof(int32_t), /*keep_shadow=*/true);
+            }
+            if (sr.logits_tensor != nullptr) {
+                write_tensor_from_host(sr.logits_tensor, &max_logit, sizeof(float), /*keep_shadow=*/true);
+            }
+        } else if (sr.candidates != nullptr) {
+            size_t nc = static_cast<size_t>(ggml_nelements(sr.candidates));
+            std::vector<int32_t> cands(nc, 0);
+            if (read_tensor_to_host(sr.candidates, cands.data(), nc * sizeof(int32_t)) &&
+                best < nc) {
+                tok = cands[best];
+            }
+        }
+        if (sr.token_tensor != nullptr) {
+            write_tensor_from_host(sr.token_tensor, &tok, sizeof(int32_t), /*keep_shadow=*/true);
+        }
+        ctx.stats.backend_argmax_hits++;
+    }
+}
 
 void NextTokenRows::attach_pending_logits(const ggml_tensor* lt, PendingLogitsEntry&& e) {
     if (!lt || !lt->buffer) return;

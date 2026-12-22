@@ -3,15 +3,9 @@
 #include "conversion.hpp"
 #include "cv84x6/vision.hpp"
 
-#include <algorithm>
-#include <cmath>
-#include <cstring>
-#include <stdexcept>
-
 namespace cv84x6::backend {
 
-ggml_status execute_matched_vision_mlp(BackendContext& ctx,
-                                            const MatchedVisionMlp& m) {
+ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionMlp& m) {
     if (!m.fc1_w || !m.fc2_w || !m.input_tensor || !m.output_tensor) return GGML_STATUS_FAILED;
     if (m.M == 0 || (m.in_dim % 16u) != 0 || (m.hidden_dim % 16u) != 0 || (m.out_dim % 16u) != 0) {
         return GGML_STATUS_FAILED;
@@ -197,8 +191,7 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx,
     return GGML_STATUS_SUCCESS;
 }
 
-ggml_status execute_matched_vision_resampler(BackendContext& ctx,
-                                                  const MatchedVisionResampler& r) {
+ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedVisionResampler& r) {
     if (!r.q_in || !r.k_in || !r.v_in || !r.q_w || !r.k_w || !r.v_w || !r.o_w || !r.output_tensor) {
         return GGML_STATUS_FAILED;
     }

@@ -24,11 +24,7 @@ struct ResolvedMoeWeights {
     uint16_t sh_gate_sym_zp = 0, sh_up_sym_zp = 0, sh_down_sym_zp = 0;
 };
 
-bool resolve_moe_layer_weights(const MatchedLlmLayer& l,
-                               BufferContext* wbuf0,
-                               ResolvedMoeWeights& out);
-const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0,
-                                      BareRuntime& rt,
-                                      const MatchedLlmGraph& g);
+bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, ResolvedMoeWeights& out);
+const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, const MatchedLlmGraph& g);
 
 } // namespace cv84x6::backend

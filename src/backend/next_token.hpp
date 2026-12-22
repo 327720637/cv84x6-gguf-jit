@@ -10,6 +10,14 @@ struct NextTokenRows {
     BackendContext& ctx;
     const MatchedLlmGraph& g;
     BufferContext* wbuf0;
+    enum class HeadPolicy { Dense, MoE };
+    void ready(HeadPolicy policy);
+    ggml_status finish_prefill(BareRuntime& rt, HeadPolicy policy);
+    OutputHeadConfig head_config(const RepackedTensorInfo& meta, uint32_t rows, uint64_t hidden,
+                                 uint64_t norm) const;
+    MultiFullnetRequest head_request(const detail::StaticProgram& program) const;
+    void sample(uint32_t n_rows_avail, HeadPolicy policy);
+    void greedy(uint32_t n_rows_avail, uint32_t vocab);
     void attach_pending_logits(const ggml_tensor* lt, PendingLogitsEntry&& e);
     void scatter_h_nextn_f32(const float* norm_f32, uint32_t n_rows);
     void materialize_h_nextn_from_ion_norm(const NeuronLayout& nl, uint32_t n_rows);

@@ -8,7 +8,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -26,8 +25,8 @@ bool host_has_avx2_fma() noexcept {
     return supported;
 }
 
-__attribute__((target("avx2,fma")))
-float fa_dot_avx2(const float* __restrict__ a, const float* __restrict__ b, size_t n) noexcept {
+__attribute__((target("avx2,fma"))) float fa_dot_avx2(const float* __restrict__ a, const float* __restrict__ b,
+                                                      size_t n) noexcept {
     __m256 v0 = _mm256_setzero_ps();
     __m256 v1 = _mm256_setzero_ps();
     size_t d = 0;
@@ -49,8 +48,8 @@ float fa_dot_avx2(const float* __restrict__ a, const float* __restrict__ b, size
     return acc;
 }
 
-__attribute__((target("avx2,fma")))
-void fa_axpy_avx2(float* __restrict__ dst_v, const float* __restrict__ vr, float p, size_t n) noexcept {
+__attribute__((target("avx2,fma"))) void fa_axpy_avx2(float* __restrict__ dst_v, const float* __restrict__ vr,
+                                                      float p, size_t n) noexcept {
     const __m256 vp = _mm256_set1_ps(p);
     size_t d = 0;
     for (; d + 8 <= n; d += 8) {
@@ -59,21 +58,18 @@ void fa_axpy_avx2(float* __restrict__ dst_v, const float* __restrict__ vr, float
     for (; d < n; ++d) dst_v[d] += p * vr[d];
 }
 
-__attribute__((target("avx2,fma")))
-inline float fa_hsum256_avx2(const __m256 v) noexcept {
+__attribute__((target("avx2,fma"))) inline float fa_hsum256_avx2(const __m256 v) noexcept {
     const __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
     alignas(16) float t[4];
     _mm_store_ps(t, s);
     return (t[0] + t[1]) + (t[2] + t[3]);
 }
 
-__attribute__((target("avx2,fma")))
-void fa_q4_scores_avx2(const float* __restrict__ q0, const float* __restrict__ q1,
-                       const float* __restrict__ q2, const float* __restrict__ q3,
-                       const float* __restrict__ kb, size_t D, size_t n_cols, float scale,
-                       float* __restrict__ s0, float* __restrict__ s1,
-                       float* __restrict__ s2, float* __restrict__ s3,
-                       float max_s[4]) noexcept {
+__attribute__((target("avx2,fma"))) void
+fa_q4_scores_avx2(const float* __restrict__ q0, const float* __restrict__ q1, const float* __restrict__ q2,
+                  const float* __restrict__ q3, const float* __restrict__ kb, size_t D, size_t n_cols, float scale,
+                  float* __restrict__ s0, float* __restrict__ s1, float* __restrict__ s2, float* __restrict__ s3,
+                  float max_s[4]) noexcept {
     for (size_t ic = 0; ic < n_cols; ++ic) {
         const float* __restrict__ kr = kb + ic * D;
         __m256 a0 = _mm256_setzero_ps();
@@ -107,13 +103,12 @@ void fa_q4_scores_avx2(const float* __restrict__ q0, const float* __restrict__ q
     }
 }
 
-__attribute__((target("avx2,fma")))
-void fa_q4_pv_avx2(const float* __restrict__ s0, const float* __restrict__ s1,
-                   const float* __restrict__ s2, const float* __restrict__ s3,
-                   const float inv_sum[4], const float* __restrict__ vb,
-                   size_t D_v, size_t n_cols,
-                   float* __restrict__ d0, float* __restrict__ d1,
-                   float* __restrict__ d2, float* __restrict__ d3) noexcept {
+__attribute__((target("avx2,fma"))) void fa_q4_pv_avx2(const float* __restrict__ s0, const float* __restrict__ s1,
+                                                       const float* __restrict__ s2, const float* __restrict__ s3,
+                                                       const float inv_sum[4], const float* __restrict__ vb,
+                                                       size_t D_v, size_t n_cols, float* __restrict__ d0,
+                                                       float* __restrict__ d1, float* __restrict__ d2,
+                                                       float* __restrict__ d3) noexcept {
     for (size_t ic = 0; ic < n_cols; ++ic) {
         const float p0 = s0[ic] * inv_sum[0];
         const float p1 = s1[ic] * inv_sum[1];

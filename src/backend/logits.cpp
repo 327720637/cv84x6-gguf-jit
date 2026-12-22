@@ -5,12 +5,10 @@
 
 #include <algorithm>
 #include <cstring>
-#include <stdexcept>
 
 namespace cv84x6::backend {
 
-bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off,
-                                    void* dst, size_t offset, size_t size) {
+bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void* dst, size_t offset, size_t size) {
     PendingLogitsEntry entry;
     {
         std::lock_guard<std::mutex> lk(bctx->mu);

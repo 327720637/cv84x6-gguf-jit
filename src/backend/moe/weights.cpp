@@ -7,9 +7,7 @@
 
 namespace cv84x6::backend {
 
-bool resolve_moe_layer_weights(const MatchedLlmLayer& l,
-                               BufferContext* wbuf0,
-                               ResolvedMoeWeights& out) {
+bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, ResolvedMoeWeights& out) {
     out = ResolvedMoeWeights{};
     // All projections are addressed relative to one weight tag. Resolve
     // their offsets under one lock without copying the packed metadata.
@@ -108,9 +106,7 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l,
 
 // Pack all layers' transposed GDN conv_w + BF16-converted F32/F16/BF16 alpha/beta/router weights
 // into ONE contiguous ION buffer (Tag 13) cached once per model!
-const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0,
-                                      BareRuntime& rt,
-                                      const MatchedLlmGraph& g) {
+const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, const MatchedLlmGraph& g) {
     const uint64_t key = 0x4D4F454100000000ULL ^ g.structural_hash;
     {
         std::lock_guard<std::mutex> lk(wbuf0->mu);

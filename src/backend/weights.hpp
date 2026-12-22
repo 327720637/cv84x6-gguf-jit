@@ -67,30 +67,18 @@ struct HalfProjection {
 
 bool map_ggml_quant_type(ggml_type tp, GgmlType& out);
 bool is_repackable_weight(const ggml_tensor* t);
-void calc_repacked_layout(const ggml_tensor* t,
-                          size_t& out_w_bytes,
-                          size_t& out_q_offset,
-                          size_t& out_q_bytes,
-                          size_t& out_expert_stride,
-                          size_t& out_total_bytes,
-                          uint32_t& out_bits,
+void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out_q_offset, size_t& out_q_bytes,
+                          size_t& out_expert_stride, size_t& out_total_bytes, uint32_t& out_bits,
                           uint32_t& out_group_size);
 void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uint8_t* raw_data);
 
 #ifdef CV84X6_ENABLE_BMLIB
 std::string scale_group_key(const ggml_tensor* t);
-bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf,
-                         RepackedTensorInfo& out_meta);
-uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w,
-                                           BareRuntime& rt);
+bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta);
+uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w, BareRuntime& rt);
 bool map_ggml_embd_type(ggml_type tp, GgmlType& out);
-void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w,
-                               GgmlType gt,
-                               const int32_t* tok_ids,
-                               uint32_t n_rows,
-                               uint32_t hidden_size,
-                               float scale,
-                               uint16_t* dst_bf16);
+void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w, GgmlType gt, const int32_t* tok_ids, uint32_t n_rows,
+                               uint32_t hidden_size, float scale, uint16_t* dst_bf16);
 #endif
 
 } // namespace cv84x6::backend

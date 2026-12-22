@@ -8,11 +8,8 @@
 namespace cv84x6::backend {
 
 // Compile and upload an N-layer plan, including the optional output head.
-CachedLlmPlan build_llm_plan(BackendContext& ctx,
-                             BareRuntime& rt,
-                             const MatchedLlmGraph& g,
-                             const LlmPlanExecConfig& pcfg,
-                             const std::vector<uint64_t>& gdn_conv4_layer_offs,
+CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const MatchedLlmGraph& g,
+                             const LlmPlanExecConfig& pcfg, const std::vector<uint64_t>& gdn_conv4_layer_offs,
                              const std::vector<uint64_t>& gdn_conv_w_offs_in_wbuf_or_rel,
                              bool& out_need_gdn_conv_w_ext_tag) {
     out_need_gdn_conv_w_ext_tag = false;

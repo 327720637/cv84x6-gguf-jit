@@ -43,8 +43,7 @@ struct PendingLogitsEntry {
     float logit_softcap = 0.0f;
 };
 
-bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off,
-                                    void* dst, size_t offset, size_t size);
+bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void* dst, size_t offset, size_t size);
 #endif
 
 } // namespace cv84x6::backend
