@@ -180,6 +180,8 @@ jobs:
             echo "${var}=${!var}" >> "${GITHUB_ENV}"
             echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
           done
+          SAFE_REF_NAME="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "ARTIFACT_REF_NAME=${SAFE_REF_NAME}" >> "${GITHUB_OUTPUT}"
 
       - name: Reject overwrite of existing published release
         if: github.ref_type == 'tag'
@@ -203,14 +205,140 @@ jobs:
         run: |
           set -euo pipefail
           sudo dpkg --add-architecture arm64
-          # Pin existing amd64 APT entries to arch=amd64 (including entries with [signed-by=...])
-          for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list; do
-            [ -f "$f" ] || continue
-            sudo sed -i -E \
-              -e 's|^([[:space:]]*deb(-src)?[[:space:]]+)(https?://)|\1[arch=amd64] \3|g' \
-              -e '/arch=/! s|^([[:space:]]*deb(-src)?[[:space:]]+\[)([^]]+\][[:space:]]+https?://)|\1arch=amd64 \3|g' \
-              "$f"
-          done
+          # Pin all existing APT sources (.list and DEB822 .sources) to amd64 so
+          # arm64 metadata is fetched exclusively from ports.ubuntu.com.
+          sudo python3 - <<'PY'
+          import glob
+          import os
+          import re
+
+          ARM64_PORTS_FILE = "/etc/apt/sources.list.d/ubuntu-arm64-ports.list"
+          RE_LIST_WITH_OPTS = re.compile(r"^([ \t]*deb(?:-src)?[ \t]+)\[([^\]]*)\]([ \t]+.*)$")
+          RE_LIST_NO_OPTS = re.compile(r"^([ \t]*deb(?:-src)?[ \t]+)([^\[#\s].*)$")
+          RE_ARCH_OPT = re.compile(r"^arch[+-]?=")
+          RE_DEB822_FIELD = re.compile(r"^[A-Za-z][A-Za-z0-9-]*[ \t]*:")
+          RE_DEB822_ARCH = re.compile(r"^architectures[ \t]*:", re.IGNORECASE)
+
+          def pin_list_content(text: str):
+              out_lines = []
+              pinned = 0
+              for raw_line in text.splitlines(keepends=True):
+                  body = raw_line.rstrip("\r\n")
+                  eol = raw_line[len(body):]
+                  stripped = body.lstrip(" \t")
+                  if not stripped or stripped.startswith("#"):
+                      out_lines.append(raw_line)
+                      continue
+
+                  m = RE_LIST_WITH_OPTS.match(body)
+                  if m:
+                      prefix, opts, rest = m.group(1), m.group(2), m.group(3)
+                      new_tokens = []
+                      has_arch = False
+                      for tok in opts.split():
+                          if RE_ARCH_OPT.match(tok):
+                              if not has_arch:
+                                  new_tokens.append("arch=amd64")
+                                  has_arch = True
+                          else:
+                              new_tokens.append(tok)
+                      if not has_arch:
+                          new_tokens.insert(0, "arch=amd64")
+                      out_lines.append(f"{prefix}[{' '.join(new_tokens)}]{rest}{eol}")
+                      pinned += 1
+                      continue
+
+                  m = RE_LIST_NO_OPTS.match(body)
+                  if m:
+                      prefix, rest = m.group(1), m.group(2)
+                      out_lines.append(f"{prefix}[arch=amd64] {rest}{eol}")
+                      pinned += 1
+                      continue
+
+                  out_lines.append(raw_line)
+
+              return "".join(out_lines), pinned
+
+          def pin_deb822_stanza(stanza_lines):
+              if not any(RE_DEB822_FIELD.match(line) for line in stanza_lines):
+                  return stanza_lines, False
+
+              out = []
+              has_arch = False
+              skip_arch_cont = False
+              for raw_line in stanza_lines:
+                  body = raw_line.rstrip("\r\n")
+                  eol = raw_line[len(body):] or "\n"
+                  if skip_arch_cont:
+                      if body.startswith((" ", "\t")):
+                          continue
+                      skip_arch_cont = False
+
+                  if RE_DEB822_ARCH.match(body):
+                      if not has_arch:
+                          out.append(f"Architectures: amd64{eol}")
+                          has_arch = True
+                      skip_arch_cont = True
+                      continue
+
+                  out.append(raw_line)
+
+              if not has_arch:
+                  if out and not out[-1].endswith(("\n", "\r\n")):
+                      out[-1] = out[-1] + "\n"
+                  out.append("Architectures: amd64\n")
+
+              return out, True
+
+          def pin_sources_content(text: str):
+              out_lines = []
+              stanza = []
+              stanza_count = 0
+
+              def flush():
+                  nonlocal stanza_count
+                  if not stanza:
+                      return
+                  updated, is_repo = pin_deb822_stanza(stanza)
+                  out_lines.extend(updated)
+                  if is_repo:
+                      stanza_count += 1
+                  stanza.clear()
+
+              for raw_line in text.splitlines(keepends=True):
+                  if raw_line.strip() == "":
+                      flush()
+                      out_lines.append(raw_line)
+                  else:
+                      stanza.append(raw_line)
+              flush()
+
+              return "".join(out_lines), stanza_count
+
+          list_files = ["/etc/apt/sources.list"] + sorted(glob.glob("/etc/apt/sources.list.d/*.list"))
+          for path in list_files:
+              if os.path.abspath(path) == ARM64_PORTS_FILE or not os.path.isfile(path):
+                  continue
+              with open(path, "r", encoding="utf-8") as fh:
+                  orig = fh.read()
+              updated, count = pin_list_content(orig)
+              if updated != orig:
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(updated)
+              print(f"Pinned legacy APT list: {path} ({count} active entry/entries)")
+
+          sources_files = sorted(glob.glob("/etc/apt/sources.list.d/*.sources"))
+          for path in sources_files:
+              if not os.path.isfile(path):
+                  continue
+              with open(path, "r", encoding="utf-8") as fh:
+                  orig = fh.read()
+              updated, count = pin_sources_content(orig)
+              if updated != orig:
+                  with open(path, "w", encoding="utf-8") as fh:
+                      fh.write(updated)
+              print(f"Pinned DEB822 APT source: {path} ({count} stanza(s))")
+          PY
           sudo tee /etc/apt/sources.list.d/ubuntu-arm64-ports.list >/dev/null <<'EOF'
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy main restricted universe multiverse
           deb [arch=arm64] http://ports.ubuntu.com/ubuntu-ports jammy-updates main restricted universe multiverse
@@ -453,7 +581,7 @@ jobs:
       - name: Upload unified .deb and SHA256SUMS workflow artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: cv84x6-gguf-jit-deb-${{ github.ref_name }}
+          name: cv84x6-gguf-jit-deb-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
           path: |
             out/deb/*.deb
             out/deb/SHA256SUMS
