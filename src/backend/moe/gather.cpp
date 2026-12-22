@@ -222,7 +222,18 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
             ctx.last_mask_kv_bucket = 0;
         }
     } else {
-        ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
+        const bool can_incr_mask =
+            simple_causal_m1 &&
+            ctx.opt_incr_rope &&
+            ctx.last_mask_ion_addr == ctx.rope_mask_ion.device_addr() &&
+            ctx.last_mask_kv_epoch == kv_epoch &&
+            ctx.last_mask_kv_bucket == kv_bucket &&
+            local_c0 == ctx.last_mask_pos + 1u &&
+            local_c0 < kv_bucket &&
+            ctx.host_rope_buf.size() >= plan->rope_layout.total_bytes;
+        if (!can_incr_mask) {
+            ctx.host_rope_buf.assign(plan->rope_layout.total_bytes, 0);
+        }
         auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
         auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
         auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
@@ -232,14 +243,41 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
             compute_ggml_rope_cos_sin(batch.first_fa->rope, ctx.host_pos_buf.data(), batch.freq_factors_ptr,
                                       g.M, batch.first_fa->head_dim, cos_p, sin_p);
         }
-        if (compact.rows) {
-            compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
-                ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
+        if (simple_causal_m1) {
+            if (can_incr_mask) {
+                mask_p[local_c0] = 0.0f;
+                const size_t total_b = plan->rope_layout.total_bytes;
+                if (total_b <= 65536u) {
+                    ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), total_b, 0);
+                } else {
+                    const size_t cs_lo = std::min<size_t>(plan->rope_layout.cos_off, plan->rope_layout.sin_off);
+                    const size_t cs_hi = std::max<size_t>(plan->rope_layout.cos_off, plan->rope_layout.sin_off) +
+                                         static_cast<size_t>(batch.half_R) * sizeof(float);
+                    ctx.rope_mask_ion.upload(ctx.host_rope_buf.data() + cs_lo, cs_hi - cs_lo, cs_lo);
+                    const size_t m_off = static_cast<size_t>(plan->rope_layout.mask_off) +
+                                         static_cast<size_t>(local_c0) * sizeof(float);
+                    ctx.rope_mask_ion.upload(ctx.host_rope_buf.data() + m_off, sizeof(float), m_off);
+                }
+            } else {
+                for (uint32_t k = 0; k < kv_bucket; ++k) {
+                    mask_p[k] = (k <= local_c0) ? 0.0f : -1e9f;
+                }
+                ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), plan->rope_layout.total_bytes, 0);
+            }
+            ctx.last_mask_ion_addr = ctx.rope_mask_ion.device_addr();
+            ctx.last_mask_kv_epoch = kv_epoch;
+            ctx.last_mask_kv_bucket = kv_bucket;
+            ctx.last_mask_pos = local_c0;
         } else {
-            batch.fill_mask(tokens, kv_bucket, mask_p);
+            if (compact.rows) {
+                compact.fill(mask_p, kv_bucket, reinterpret_cast<uint32_t*>(
+                    ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
+            } else {
+                batch.fill_mask(tokens, kv_bucket, mask_p);
+            }
+            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), plan->rope_layout.total_bytes, 0);
+            ctx.last_mask_kv_bucket = 0;
         }
-        ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
-        ctx.last_mask_kv_bucket = 0;
     }
 
     const uint64_t addrs_hash =

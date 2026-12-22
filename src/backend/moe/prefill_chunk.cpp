@@ -112,8 +112,12 @@ void MoeRequest::run_moe_prefill_chunk(const PrefillConfig& config, const std::v
         auto* cos_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.cos_off);
         auto* sin_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.sin_off);
         auto* mask_p = reinterpret_cast<float*>(ctx.host_rope_buf.data() + plan->rope_layout.mask_off);
-        compute_ggml_rope_cos_sin(batch.first_fa->rope, chunk_pos_ptr, batch.freq_factors_ptr,
-                                  cur_M, batch.first_fa->head_dim, cos_p, sin_p);
+        if (ctx.opt_incr_rope) {
+            compute_ggml_rope_cos_sin_fast(ctx.llm_rope_table, chunk_pos_ptr, cur_M, cos_p, sin_p);
+        } else {
+            compute_ggml_rope_cos_sin(batch.first_fa->rope, chunk_pos_ptr, batch.freq_factors_ptr,
+                                      cur_M, batch.first_fa->head_dim, cos_p, sin_p);
+        }
         if (packed) {
             packed->fill(tok_list, ctx.host_mask_f16.data(), mask_p, kv_bucket,
                          reinterpret_cast<uint32_t*>(ctx.host_rope_buf.data() + plan->rope_layout.kv_rows_off));
