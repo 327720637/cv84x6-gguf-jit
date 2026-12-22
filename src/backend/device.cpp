@@ -19,6 +19,11 @@ const CoreTopology& DeviceContext::resolve_topology_locked() {
         if (topo.explicit_binding) {
             desc_str += " " + topo.to_string();
         }
+        if (mode == DeviceMode::PcieEp) {
+            desc_str += " [PCIe EP, dev " + std::to_string(dev_id) + "]";
+        } else if (mode == DeviceMode::Soc) {
+            desc_str += " [SoC, dev " + std::to_string(dev_id) + "]";
+        }
         desc_str += " (GGUF-JIT)";
         topo_resolved = true;
     }
@@ -31,6 +36,20 @@ const char* DeviceContext::description() {
     return desc_str.c_str();
 }
 
+bool DeviceContext::query_memory(size_t& free_bytes, size_t& total_bytes) {
+#ifdef CV84X6_ENABLE_BMLIB
+    std::lock_guard<std::mutex> lk(mu);
+    if (rt) {
+        return rt->query_ion_memory(free_bytes, total_bytes);
+    }
+    return query_device_ion_memory(dev_id, free_bytes, total_bytes);
+#else
+    total_bytes = 24ULL * 1024ULL * 1024ULL * 1024ULL;
+    free_bytes = total_bytes;
+    return true;
+#endif
+}
+
 #ifdef CV84X6_ENABLE_BMLIB
 BareRuntime* DeviceContext::ensure_runtime() {
     std::lock_guard<std::mutex> lk(mu);
@@ -38,10 +57,16 @@ BareRuntime* DeviceContext::ensure_runtime() {
         const CoreTopology t = resolve_topology_locked();
         try {
             auto candidate = std::make_unique<BareRuntime>(
-                0, "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so", t);
+                dev_id, "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so", t);
+            mode = candidate->device_mode();
+            domain_bdf = candidate->domain_bdf();
             if (env_flag("CV84X6_GGML_DEBUG")) {
                 std::fprintf(stderr,
-                             "[cv84x6-ggml] initialized BareRuntime cores=[%s] (start=%u count=%u hw_base_msg_id=%u)\n",
+                             "[cv84x6-ggml] initialized BareRuntime dev=%d mode=%s mmap=%d "
+                             "cores=[%s] (start=%u count=%u hw_base_msg_id=%u)\n",
+                             dev_id,
+                             mode == DeviceMode::PcieEp ? "PCIe EP" : "SoC",
+                             candidate->supports_mmap() ? 1 : 0,
                              t.to_string().c_str(), t.core_start, t.num_cores, t.hw_base_msg_id());
             }
             // Optional NaN poison stress test before any model allocation
@@ -62,14 +87,16 @@ BareRuntime* DeviceContext::ensure_runtime() {
                 slabs.clear(); // Immediately release poisoned ION back to pool
                 poison_done = true;
                 if (env_flag("CV84X6_GGML_DEBUG")) {
-                    std::fprintf(stderr, "[cv84x6-ggml] poisoned and released %d MiB ION with 0x7FFF7FFF\n",
-                                 poison_mib);
+                    std::fprintf(stderr,
+                                 "[cv84x6-ggml] poisoned and released %d MiB ION on dev=%d with 0x7FFF7FFF\n",
+                                 poison_mib, dev_id);
                 }
             }
             rt = std::move(candidate);
         } catch (const std::exception& e) {
             rt_init_failed = true;
-            std::fprintf(stderr, "[cv84x6-ggml] BareRuntime init failed: %s\n", e.what());
+            std::fprintf(stderr, "[cv84x6-ggml] BareRuntime init failed on dev=%d: %s\n",
+                         dev_id, e.what());
         }
     }
     return rt.get();

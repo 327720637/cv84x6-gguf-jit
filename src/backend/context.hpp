@@ -177,6 +177,8 @@ struct BackendContext {
     // Double-buffered mapped ION command pools for zero-copy MoE Prefill/CB wave pipelining!
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_bdc;
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_gdma;
+    // Packed single-DMA command pools for non-mmap (PCIe EP) MoE wave uploads (1 s2d per wave vs 8)
+    std::array<IonBuffer, 2> moe_prefill_cmd_packed;
     IonBuffer gdn_wy_const_ion;
     bool gdn_wy_uploaded = false;
     uint64_t gdn_wy_ion_addr = 0;
@@ -257,6 +259,7 @@ struct BackendContext {
     std::vector<uint16_t> host_mask_f16;
     std::vector<int32_t> host_kv_rows_buf;
     std::vector<int32_t> host_scopy_buf;
+    std::vector<uint8_t> host_cmd_pack_buf;
 };
 
 } // namespace cv84x6::backend
