@@ -5,6 +5,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**，在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重），现场 JIT 生成 `1/2/4` 核 TIU/GDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
+> - **非系统依赖全景清单（`libbmlib` 22 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
 > - **演进路线图与 P0/P1/P2/P3 模型生态适配清单** → [TODO.md](TODO.md)
 > - **已测社区模型源链接、单路 / 1–8 路并发性能与精度汇总** → [MODELS.md](MODELS.md)
 > - **给 Code Agent 的架构导览、硬件红线、构建测试与经验沉淀契约** → [AGENTS.md](AGENTS.md)
