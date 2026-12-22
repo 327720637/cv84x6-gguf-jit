@@ -64,6 +64,13 @@ description: 零侵入对接多 GGML 上游前端（llama.cpp / whisper.cpp / st
   6. `test-mtmd-model`：多模态视觉/音频投影器图匹配验证。
 - **扩展到 `whisper.cpp` / `stable-diffusion.cpp` 时的推荐做法**：优先在宿主机借助零硬件合成微型模型（类似 `tools/gen_synthetic_gguf.py`）先验证 `fallback=0`、G2 ISA 审计与 G3 ISA 仿真，再上 EVB 做真实社区权重精读与性能验收。
 
+### 区分图匹配、设备执行与节点回退
+
+- `fallback` 只统计整图回退。通过 `execute_fallback_node` 统一记录成功执行的 CPU 计算节点，包括融合图的前后处理。元数据视图、停用分支、空张量、调度延时和设备间直拷均不计入 `cpu_fallback_ops`。
+- 用 `python3 tools/check_ggml_stats.py host_mock LOG` 检查合成模型的全部上下文。实测 G4 的一组稠密图为 `graphs=6 host_mock_matched=6 llm_fused=0 fallback=0 cpu_fallback_ops=312`。真机模型使用 `npu` 参数并核实实际提交。空日志、遗漏字段或前一条记录有回退时均应失败。
+- 在 EVB 构建时将本地生成模型路径列表传给 `-DCV84X6_LOGITS_TEST_MODELS`，可启用 `test_ggml_logits_readback_*`。两种实测拓扑的 32 行输出均可重复读取，288 行输出在首次全量读取后丢失早期分块。分块上限为 256 行时，最后一次提交只保留尾块。先写回完整张量再清除延迟记录，并复测切片优先、全量优先和设备间复制。
+- 发布前运行 `test_release_evb_smoke`。过去空参可在无硬件主机上误报成功。G7 现在需要设备字符节点、有效的 mailbox 与 ION 计数，以及至少一项实际通过的门禁。默认提供 `--fuzz-bin`，仅执行 G7-B 时显式传 `--allow-skip-g7a`。投毒必须留下执行证据，B=8 必须同时具备有效吞吐和完整统计。
+
 ---
 
 ## 5. 增量前端对接记录（由后续 PR 自动追加）

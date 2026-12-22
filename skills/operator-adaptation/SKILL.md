@@ -44,6 +44,8 @@ description: CV84X6 原生 ISA 算子与新架构拓扑原语适配经验库（�
   - NPU 写入后、Host 读取前必须调用 `bm_mem_invalidate_partial_device_mem`；
   - 优先复用 `IonBuffer::copy_from` / `zero_range` 守卫方法，避免手写裸 `memcpy` 漏刷缓存。
 
+**异常路径也要验证释放顺序**。`BareRuntime` 构造中途抛异常时不会调用其析构函数。申请句柄后立即交给成员持有，让仍在使用的 `IonBuffer` 共享所有权。先解除映射并释放 ION，再调用 `tpu_kernel_free_module`，最后 `bm_dev_free`。旧版第二次分配失败会泄漏句柄，D2D 或同步失败会提前释放句柄。`test_runtime_fault_inject` 用独立驱动桩检查调用顺序、存活状态及资源计数，补足 Sanitizer 无法直接观测硬件句柄的盲区。
+
 ---
 
 ## 3. LMEM 布局、无损量化与边界保护
@@ -71,8 +73,10 @@ description: CV84X6 原生 ISA 算子与新架构拓扑原语适配经验库（�
    - `GGML_OP_IM2COL` 需明确区分 1D（`op_params[6] == 0`）与 2D（`op_params[6] == 1`），未实现 1D 之前必须在 `supports_op()` 拒绝，否则音频投影器触发越界 `SIGSEGV`；
    - `GGML_OP_FLASH_ATTN_EXT` 需显式检查可选输入 `src[5]`（`kv_rows`）及掩码类型；
    - `MUL_MAT` / `MUL_MAT_ID` / `GET_ROWS` / `SET_ROWS` 必须校验连续性（`ggml_is_contiguous`）与高维广播（`ne[2]/ne[3]`），`supports_op()` 只能对**真正实现且测试通过的输入形态**返回 `true`。
-3. **收紧 `supports_op()` 时守护 `fallback=0`**：任何 `supports_op()` 收紧后，必须立刻跑完 G4 合成端到端测试与全量 `test_ggml_backend`，确认全部既定融合拓扑仍保持 `llm_fused > 0, fallback = 0`。
+3. **收紧声明后复测融合图**。运行 G4 与 `test_ggml_backend`。合成模型在 `mode=host_mock` 下应满足 `host_mock_matched == graphs > 0`、`fallback=0` 和 `llm_fused=0`。真机 LLM 还需单独核对 `mode=npu`、融合次数、实际提交与节点回退数。
 4. **Host Mock 指针语义**：`#ifndef CV84X6_ENABLE_BMLIB` 宿主机 mock 缓冲区不可对非零大小返回 `nullptr` 基址，否则上游调度器（`test-backend-sched`）会误判分配失败。
+5. **用上游 CPU 验证回退结果**。`test_ggml_op_parity` 按 CMake 从声明中提取的 op、UNARY 和 GLU 清单检查覆盖率。给两端输出写入不同且远离零的哨兵，按元素比较浮点值，对整数和保留区逐字节检查。对未支持算子强制执行，断言失败并检查诊断中的 op、dtype 和形状。输入 `[4,9]` 的 SQRT 与 REPEAT 能复现漏写仍返回成功的问题。
+6. **按逻辑索引访问视图**。源和目标分别使用 `view_offs` 与四维 `nb[]`，I64 直接搬运，保留超过 `2^53` 的低位。写回底层缓冲并使重叠的主机副本失效，再用设备复制核对。对照上游 CPU 时，`MUL_MAT_ID` 仅对专家 ID `-1` 的行写零，其余越界值报错。用偏移视图同时测试跳过、重复和广播。
 
 ---
 
