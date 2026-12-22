@@ -25,6 +25,21 @@ IonBuffer& SdRuntimeState::ensure_aux_ion(BareRuntime& rt, size_t need_bytes, bo
     return aux_ion;
 }
 
+IonBuffer& SdRuntimeState::ensure_resident_ion_preserve(BareRuntime& rt, size_t need_bytes,
+                                                        size_t live_bytes, bool mmap) {
+    const size_t aligned = align_up_sz(std::max<size_t>(need_bytes, 4096u), 4096u);
+    if (!resident_ion.valid() || resident_ion.size() < aligned) {
+        IonBuffer next = rt.alloc_ion(aligned);
+        if (mmap) next.map();
+        if (resident_ion.valid() && live_bytes > 0) {
+            const size_t copy_n = std::min(live_bytes, resident_ion.size());
+            next.copy_from(resident_ion, 0, 0, copy_n);
+        }
+        resident_ion = std::move(next);
+    }
+    return resident_ion;
+}
+
 detail::StaticProgram&
 SdRuntimeState::get_or_build_program(BareRuntime& rt, uint64_t key, bool mmap,
                                      const std::function<void(MultiCoreCmdBuffer&)>& emit_fn) {
@@ -35,6 +50,8 @@ SdRuntimeState::get_or_build_program(BareRuntime& rt, uint64_t key, bool mmap,
     }
     stats.plan_cache_misses++;
     if (prog_cache.size() >= kMaxSdPrograms && !prog_lru.empty()) {
+        // Must synchronize before evicting a StaticProgram whose command buffer may be in-flight.
+        rt.sync_if_inflight();
         prog_cache.erase(prog_lru.front());
         prog_lru.pop_front();
     }
@@ -172,13 +189,14 @@ void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_tensor* ds
     store_f32_to_tensor(dst, out_f32);
 }
 
-bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, const SdGraphSegment& seg) {
+bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, ResidentBf16Pool& pool,
+                            const SdGraphSegment& seg) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return false;
     const bool mmap = ctx.opt_mmap_ion;
     const uint64_t topo_hash =
         (static_cast<uint64_t>(rt->topology().core_start) << 8) | rt->topology().num_cores;
-    SegmentRun run{ctx, st, seg, rt, mmap, topo_hash};
+    SegmentRun run{ctx, st, pool, seg, rt, mmap, topo_hash};
     switch (seg.kind) {
         case SdGraphSegment::Kind::FusedConv2D: return run.conv();
         case SdGraphSegment::Kind::FusedGroupNorm2D: return run.group_norm();
@@ -188,6 +206,18 @@ bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, const SdGra
         case SdGraphSegment::Kind::GatedResidual: return run.gated_residual();
         case SdGraphSegment::Kind::JointAttention: return run.attention();
         case SdGraphSegment::Kind::Linear2D: return run.linear();
+        case SdGraphSegment::Kind::MultiAxisRope: return run.multiaxis_rope();
+        case SdGraphSegment::Kind::Norm2D: return run.norm();
+        case SdGraphSegment::Kind::Glu2D: return run.glu();
+        case SdGraphSegment::Kind::LayoutTransform2D: return run.layout_transform();
+        case SdGraphSegment::Kind::Elementwise2D: return run.elementwise();
+        case SdGraphSegment::Kind::Concat2D: return run.concat();
+        case SdGraphSegment::Kind::FusedDualLinearGlu: return run.fused_dual_linear_glu(false);
+        case SdGraphSegment::Kind::FusedAdaLnDualLinearGlu: return run.fused_dual_linear_glu(true);
+        case SdGraphSegment::Kind::FusedLinearGlu: return run.fused_linear_glu();
+        case SdGraphSegment::Kind::FusedLinearResidual: return run.fused_linear_residual();
+        case SdGraphSegment::Kind::FusedAdaLnLinear: return run.fused_adaln_linear();
+        case SdGraphSegment::Kind::FusedLinearNormGatedRes: return run.fused_linear_norm_gated_res();
     }
     return false;
 }

@@ -2023,21 +2023,23 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                     PatchRole::ScaleZp, PatchRole::None, cfg.slot_gate);
             };
 
+            const uint8_t tag_up_w = cfg.tag_up_weight ? cfg.tag_up_weight : cfg.tag_weight;
+            const uint8_t tag_up_q = cfg.tag_up_scale_zp ? cfg.tag_up_scale_zp : cfg.tag_scale_zp;
             auto load_up = [&](uint32_t t_idx) {
                 uint32_t local_n = t_idx * chosen_tn;
                 uint32_t tn = std::min(chosen_tn, n_len - local_n);
                 st.emit_dma_tensor(
-                    make_s2l_weight(tn, up_p0, up_p0, cfg.tag_weight, core_uw,
+                    make_s2l_weight(tn, up_p0, up_p0, tag_up_w, core_uw,
                                     w_n_base + local_n, 0, lmem.w_addr[1]),
                     PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 if (up_p1 > 0) {
                     st.emit_dma_tensor(
-                        make_s2l_weight(tn, up_p1, up_p1, cfg.tag_weight, core_uwhi,
+                        make_s2l_weight(tn, up_p1, up_p1, tag_up_w, core_uwhi,
                                         w_n_base + local_n, 0, lmem.whi_addr[1]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 }
                 st.emit_dma_tensor(
-                    make_s2l_scale_zp(tn, ng_total, ng_total, cfg.tag_scale_zp, core_uq,
+                    make_s2l_scale_zp(tn, ng_total, ng_total, tag_up_q, core_uq,
                                       w_n_base + local_n, 0, lmem.q_addr[1], cfg.up_sym_zp_bf16),
                     PatchRole::ScaleZp, PatchRole::None, cfg.slot_up);
             };
@@ -2142,9 +2144,43 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     if (cfg.M % rows || (rows < cfg.M && (rows == 1 || (!has_post && rows <= kNpuNum)))) {
         throw std::invalid_argument("Bf16MatMulConfig: invalid packed prefill shape");
     }
+    const bool use_shard_m = cfg.shard_m && num_cores > 1u && !decode_path && rows == cfg.M && cfg.M >= num_cores;
     uint32_t core_n_start[kCoreNum] = {0}, core_n_len[kCoreNum] = {0};
-    partition_n_cores(cfg.N, num_cores, core_n_start, core_n_len);
+    uint32_t core_m_start[kCoreNum] = {0}, core_m_len[kCoreNum] = {0};
+    if (use_shard_m) {
+        uint32_t explicit_sum = 0;
+        for (uint32_t c = 0; c < num_cores; ++c) explicit_sum += cfg.core_m_rows[c];
+        if (explicit_sum == cfg.M) {
+            uint32_t pos = 0;
+            for (uint32_t c = 0; c < num_cores; ++c) {
+                core_m_start[c] = pos;
+                core_m_len[c] = cfg.core_m_rows[c];
+                pos += cfg.core_m_rows[c];
+            }
+        } else {
+            uint32_t base = cfg.M / num_cores;
+            uint32_t rem = cfg.M % num_cores;
+            uint32_t pos = 0;
+            for (uint32_t c = 0; c < num_cores; ++c) {
+                core_m_start[c] = pos;
+                core_m_len[c] = base + (c < rem ? 1u : 0u);
+                pos += core_m_len[c];
+            }
+        }
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            core_n_start[c] = 0;
+            core_n_len[c] = cfg.N;
+        }
+    } else {
+        partition_n_cores(cfg.N, num_cores, core_n_start, core_n_len);
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            core_m_start[c] = 0;
+            core_m_len[c] = cfg.M;
+        }
+    }
     const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
+    const uint32_t max_core_m = *std::max_element(core_m_len, core_m_len + num_cores);
+    const uint32_t plan_rows = use_shard_m ? max_core_m : rows;
 
     struct Bf16Lmem {
         uint32_t x_addr = 0;
@@ -2275,10 +2311,10 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
 
     std::vector<uint32_t> tm_cands;
     if (decode_path) {
-        tm_cands.push_back(rows);
+        tm_cands.push_back(plan_rows);
     } else {
         for (uint32_t c : {512u, 256u, 192u, 128u, 64u, 32u, 16u, 1u}) {
-            uint32_t v = std::min(rows, c);
+            uint32_t v = std::min(plan_rows, c);
             if (v > 0 && std::find(tm_cands.begin(), tm_cands.end(), v) == tm_cands.end()) {
                 tm_cands.push_back(v);
             }
@@ -2342,7 +2378,7 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     }
 
     // 2. If single-K couldn't fit all M rows (e.g. ViT fc2/merger K=4096, M=576+), try K-outer resident-Y!
-    if (!decode_path && (chosen_tm == 0 || div_up(rows, chosen_tm) > 1u)) {
+    if (!decode_path && (chosen_tm == 0 || div_up(plan_rows, chosen_tm) > 1u)) {
         std::vector<uint32_t> k_cands;
         for (uint32_t d : {2u, 3u, 4u, 8u}) {
             if (cfg.K % d == 0 && (cfg.K / d) >= 256u && ((cfg.K / d) % 16u) == 0) {
@@ -2355,10 +2391,10 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             }
         }
         std::sort(k_cands.begin(), k_cands.end(), std::greater<uint32_t>());
-        uint32_t std_passes = (chosen_tm > 0) ? div_up(rows, chosen_tm) : UINT32_MAX;
+        uint32_t std_passes = (chosen_tm > 0) ? div_up(plan_rows, chosen_tm) : UINT32_MAX;
 
         for (uint32_t tm : tm_cands) {
-            if (div_up(rows, tm) >= std_passes) continue;
+            if (div_up(plan_rows, tm) >= std_passes) continue;
             uint32_t post_tm = (tm <= 64u) ? tm : 64u;
             for (uint32_t tk : k_cands) {
                 for (uint32_t tn : tn_cands) {
@@ -2547,7 +2583,9 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         CoreCmdStream& st = cmd_buf.core(c);
         const uint32_t n_base = core_n_start[c];
         const uint32_t n_len = core_n_len[c];
-        if (n_len == 0) continue;
+        const uint32_t m_base = core_m_start[c];
+        const uint32_t m_len = core_m_len[c];
+        if (n_len == 0 || m_len == 0) continue;
         const uint32_t num_n_tiles = div_up(n_len, chosen_tn);
 
         auto store_y = [&](uint32_t t, uint32_t tm, uint32_t m_off) {
@@ -2562,8 +2600,9 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         };
 
         if (!chosen_k_outer) {
-            for (uint32_t m_off = 0; m_off < cfg.M; m_off += chosen_tm) {
-                const uint32_t tm = std::min(chosen_tm, cfg.M - m_off);
+            for (uint32_t lm = 0; lm < m_len; lm += chosen_tm) {
+                const uint32_t m_off = m_base + lm;
+                const uint32_t tm = std::min(chosen_tm, m_len - lm);
                 load_input(st, tm, cfg.K, m_off, 0);
 
                 auto load_w = [&](uint32_t t_idx) {
@@ -2612,8 +2651,9 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         } else {
             // K-outer resident-Y BF16 Dense MatMul
             const uint32_t num_k_tiles = div_up(cfg.K, chosen_tk);
-            for (uint32_t m_off = 0; m_off < cfg.M; m_off += chosen_tm) {
-                const uint32_t tm = std::min(chosen_tm, cfg.M - m_off);
+            for (uint32_t lm = 0; lm < m_len; lm += chosen_tm) {
+                const uint32_t m_off = m_base + lm;
+                const uint32_t tm = std::min(chosen_tm, m_len - lm);
 
                 for (uint32_t k_idx = 0; k_idx < num_k_tiles; ++k_idx) {
                     const uint32_t k_off = k_idx * chosen_tk;

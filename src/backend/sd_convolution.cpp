@@ -2,6 +2,7 @@
 #include "conversion.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace cv84x6::backend::sd_exec {
 
@@ -15,30 +16,27 @@ bool SegmentRun::conv() {
     const uint32_t OC = static_cast<uint32_t>(seg.weight->ne[3]);
     if (N == 0 || IC == 0 || OC == 0 || (seg.dh != 1u || seg.dw != 1u)) return false;
 
+    uint64_t in_off = 0;
+    size_t in_elems = 0;
+    if (!pool.ensure_input_bf16(seg.input, in_off, in_elems)) return false;
+    const uint64_t in_base_off = in_off & ~255ULL;
+    const uint64_t in_rem = in_off & 255ULL;
+
     Conv2dConfig cfg;
-    cfg.N = N;
-    cfg.IC = IC;
-    cfg.IH = IH;
-    cfg.IW = IW;
-    cfg.OC = OC;
-    cfg.KH = KH;
-    cfg.KW = KW;
-    cfg.stride_h = seg.sh;
-    cfg.stride_w = seg.sw;
-    cfg.pad_top = seg.ph;
-    cfg.pad_bottom = seg.ph;
-    cfg.pad_left = seg.pw;
-    cfg.pad_right = seg.pw;
-    cfg.dil_h = seg.dh;
-    cfg.dil_w = seg.dw;
+    cfg.N = N; cfg.IC = IC; cfg.IH = IH; cfg.IW = IW;
+    cfg.OC = OC; cfg.KH = KH; cfg.KW = KW;
+    cfg.stride_h = seg.sh; cfg.stride_w = seg.sw;
+    cfg.pad_top = cfg.pad_bottom = seg.ph;
+    cfg.pad_left = cfg.pad_right = seg.pw;
+    cfg.dil_h = seg.dh; cfg.dil_w = seg.dw;
     cfg.input_is_nchw = true;
     cfg.output_is_nchw = true;
     cfg.is_quantized = false;
     cfg.has_bias = (seg.bias != nullptr);
     cfg.post_act = seg.act;
-    cfg.tag_in = kTagSdAct;
-    cfg.tag_out = kTagSdAct;
-    cfg.tag_scratch = kTagSdAct;
+    cfg.tag_in = kTagSdIn;
+    cfg.tag_out = kTagSdOut;
+    cfg.tag_scratch = kTagSdScratch;
     cfg.tag_weight = kTagSdWeight;
     cfg.tag_bias = kTagSdAux;
     cfg.emit_end_barrier = true;
@@ -49,40 +47,34 @@ bool SegmentRun::conv() {
     uint32_t oc_pad = 0, k_pad = 0;
     auto w_ion = st.get_or_pack_conv_weight(*rt, seg.weight, IC, OC, KH, KW, mmap, oc_pad, k_pad);
 
-    uint64_t off = 0;
-    const size_t in_elems = static_cast<size_t>(N) * IC * IH * IW;
     const size_t out_elems = static_cast<size_t>(N) * OC * sp.OH * sp.OW;
-    cfg.offset_in = off;
-    off += align_up_sz(in_elems * sizeof(uint16_t), 256u);
-    cfg.offset_out = off;
-    off += align_up_sz(out_elems * sizeof(uint16_t), 256u);
-    cfg.offset_nhwc_in = off;
-    off += sp.nhwc_in_bytes;
-    cfg.offset_im2col = off;
-    off += sp.im2col_bytes;
-    cfg.offset_nhwc_out = off;
-    off += sp.nhwc_out_bytes;
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
+
+    uint64_t soff = 0;
+    cfg.offset_in = in_rem;
+    cfg.offset_out = 0;
+    cfg.offset_nhwc_in = soff; soff += sp.nhwc_in_bytes;
+    cfg.offset_im2col = soff; soff += sp.im2col_bytes;
+    cfg.offset_nhwc_out = soff; soff += sp.nhwc_out_bytes;
     cfg.offset_weight = 0;
     cfg.offset_bias = 0;
+    auto& scratch = pool.scratch_ion(static_cast<size_t>(std::max<uint64_t>(soff, 4096u)));
 
-    auto& act_ion = st.ensure_act_ion(*rt, off, mmap);
-    upload_tensor_as_bf16(act_ion, cfg.offset_in, seg.input, in_elems, mmap);
-
-    IonBuffer* aux_ptr = nullptr;
+    uint64_t aux_off = 0;
     if (cfg.has_bias) {
         auto b_f32 = fetch_tensor_as_f32_flat(seg.bias);
         b_f32.resize(sp.oc_pad, 0.0f);
-        aux_ptr = &st.ensure_aux_ion(*rt, b_f32.size() * sizeof(float), mmap);
-        upload_f32_to_ion(*aux_ptr, 0, b_f32.data(), b_f32.size(), mmap);
+        aux_off = pool.alloc_aux(b_f32.size() * sizeof(float));
+        upload_f32_to_ion(pool.aux_ion(), aux_off, b_f32.data(), b_f32.size(), mmap);
     }
 
-    uint64_t pk = hash_mix(0xC02D0001ULL, topo_hash);
+    uint64_t pk = hash_mix(0xC02D0011ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(N) << 48) | (static_cast<uint64_t>(IC) << 32) |
                           (static_cast<uint64_t>(IH) << 16) | IW);
     pk = hash_mix(pk, (static_cast<uint64_t>(OC) << 32) | (static_cast<uint64_t>(KH) << 16) | KW);
     pk = hash_mix(pk, (static_cast<uint64_t>(cfg.stride_h) << 24) | (static_cast<uint64_t>(cfg.stride_w) << 16) |
                           (static_cast<uint64_t>(cfg.pad_top) << 8) | cfg.pad_left);
-    pk = hash_mix(pk, (cfg.has_bias ? 16ULL : 0ULL) | static_cast<uint64_t>(cfg.post_act));
+    pk = hash_mix(pk, (cfg.has_bias ? 16ULL : 0ULL) | static_cast<uint64_t>(cfg.post_act) | (in_rem << 8));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         emit_conv2d_4core(cmd, cfg);
@@ -90,16 +82,15 @@ bool SegmentRun::conv() {
 
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
-    req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
+    req.inputs.push_back({pool.resident_ion().device_addr() + in_base_off, make_tagged_addr(kTagSdIn, 0), 0});
+    req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     req.inputs.push_back({w_ion->device_addr(), make_tagged_addr(kTagSdWeight, 0), 0});
-    if (aux_ptr) req.inputs.push_back({aux_ptr->device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
-    req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
+    if (cfg.has_bias) req.inputs.push_back({pool.aux_ion().device_addr() + aux_off, make_tagged_addr(kTagSdAux, 0), 0});
+    req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
-    rt->launch_sync(req);
+    rt->launch_async(req);
     ctx.stats.multi_fullnet_launches++;
     st.stats.npu_conv2d_calls++;
-
-    download_bf16_to_tensor(act_ion, cfg.offset_out, seg.output, out_elems, mmap);
     return true;
 }
 
@@ -110,54 +101,54 @@ bool SegmentRun::group_norm() {
     const uint32_t N = static_cast<uint32_t>(seg.input->ne[3]);
     if (N == 0 || C == 0 || (C % seg.num_groups) != 0) return false;
 
+    uint64_t in_off = 0;
+    size_t in_elems = 0;
+    if (!pool.ensure_input_bf16(seg.input, in_off, in_elems)) return false;
+    const uint64_t in_base_off = in_off & ~255ULL;
+    const uint64_t in_rem = in_off & 255ULL;
+
+    const size_t elems = static_cast<size_t>(N) * C * H * W;
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
+
     const bool has_affine = (seg.gn_gamma != nullptr || seg.gn_beta != nullptr);
     GroupNorm2dConfig cfg;
-    cfg.N = N;
-    cfg.C = C;
-    cfg.H = H;
-    cfg.W = W;
+    cfg.N = N; cfg.C = C; cfg.H = H; cfg.W = W;
     cfg.num_groups = seg.num_groups;
     cfg.eps = seg.eps;
     cfg.has_affine = has_affine;
     cfg.post_act = seg.act;
-    cfg.tag_input = kTagSdAct;
-    cfg.tag_output = kTagSdAct;
+    cfg.tag_input = kTagSdIn;
+    cfg.tag_output = kTagSdOut;
     cfg.tag_weight = kTagSdAux;
     cfg.tag_bias = kTagSdAux;
     cfg.weight_role = PatchRole::None;
     cfg.bias_role = PatchRole::None;
+    cfg.offset_input = in_rem;
+    cfg.offset_output = 0;
     cfg.emit_end_barrier = true;
 
-    const size_t elems = static_cast<size_t>(N) * C * H * W;
-    cfg.offset_input = 0;
-    cfg.offset_output = align_up_sz(elems * sizeof(uint16_t), 256u);
-    const size_t act_need = cfg.offset_output + align_up_sz(elems * sizeof(uint16_t), 256u);
-
-    auto& act_ion = st.ensure_act_ion(*rt, act_need, mmap);
-    upload_tensor_as_bf16(act_ion, cfg.offset_input, seg.input, elems, mmap);
-
-    IonBuffer* aux_ptr = nullptr;
+    uint64_t aux_base = 0;
     if (has_affine) {
         cfg.offset_weight = 0;
         cfg.offset_bias = align_up_sz(C * sizeof(float), 256u);
         const size_t need = cfg.offset_bias + align_up_sz(C * sizeof(float), 256u);
-        aux_ptr = &st.ensure_aux_ion(*rt, need, mmap);
+        aux_base = pool.alloc_aux(need);
         std::vector<float> gw = seg.gn_gamma ? fetch_tensor_as_f32_flat(seg.gn_gamma) : std::vector<float>(C, 1.0f);
         std::vector<float> gb = seg.gn_beta ? fetch_tensor_as_f32_flat(seg.gn_beta) : std::vector<float>(C, 0.0f);
-        stage_f32_to_ion(*aux_ptr, cfg.offset_weight, gw.data(), C, mmap);
-        stage_f32_to_ion(*aux_ptr, cfg.offset_bias, gb.data(), C, mmap);
-        if (mmap && aux_ptr->is_mapped()) {
-            aux_ptr->flush(0, need);
+        stage_f32_to_ion(pool.aux_ion(), aux_base + cfg.offset_weight, gw.data(), C, mmap);
+        stage_f32_to_ion(pool.aux_ion(), aux_base + cfg.offset_bias, gb.data(), C, mmap);
+        if (mmap && pool.aux_ion().is_mapped()) {
+            pool.aux_ion().flush(static_cast<size_t>(aux_base), need);
         }
     }
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &cfg.eps, sizeof(eps_bits));
-    uint64_t pk = hash_mix(0x62020002ULL, topo_hash);
+    uint64_t pk = hash_mix(0x62020012ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(N) << 48) | (static_cast<uint64_t>(C) << 32) |
                           (static_cast<uint64_t>(H) << 16) | W);
     pk = hash_mix(pk, (static_cast<uint64_t>(cfg.num_groups) << 32) | eps_bits);
-    pk = hash_mix(pk, (has_affine ? 16ULL : 0ULL) | static_cast<uint64_t>(cfg.post_act));
+    pk = hash_mix(pk, (has_affine ? 16ULL : 0ULL) | static_cast<uint64_t>(cfg.post_act) | (in_rem << 8));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         emit_groupnorm_2d_4core(cmd, cfg);
@@ -165,15 +156,13 @@ bool SegmentRun::group_norm() {
 
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
-    req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
-    if (aux_ptr) req.inputs.push_back({aux_ptr->device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
-    req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
+    req.inputs.push_back({pool.resident_ion().device_addr() + in_base_off, make_tagged_addr(kTagSdIn, 0), 0});
+    if (has_affine) req.inputs.push_back({pool.aux_ion().device_addr() + aux_base, make_tagged_addr(kTagSdAux, 0), 0});
+    req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
-    rt->launch_sync(req);
+    rt->launch_async(req);
     ctx.stats.multi_fullnet_launches++;
     st.stats.npu_groupnorm_calls++;
-
-    download_bf16_to_tensor(act_ion, cfg.offset_output, seg.output, elems, mmap);
     return true;
 }
 
@@ -184,6 +173,35 @@ bool SegmentRun::resnet() {
     const uint32_t N = static_cast<uint32_t>(seg.input->ne[3]);
     const uint32_t OC = static_cast<uint32_t>(seg.rn_c2_w->ne[3]);
     if (N == 0 || IC == 0 || OC == 0 || H == 0 || W == 0) return false;
+
+    uint64_t in_off = 0;
+    size_t in_elems = 0;
+    if (!pool.ensure_input_bf16(seg.input, in_off, in_elems)) return false;
+    const uint64_t in_base_off = in_off & ~255ULL;
+    const uint64_t in_rem = in_off & 255ULL;
+
+    // Fetch optional temb before allocating output (if temb was produced by NPU, materialize first)
+    std::vector<float> temb_f32;
+    if (seg.rn_temb) {
+        uint64_t t_off = 0;
+        size_t t_el = 0;
+        if (pool.lookup_resident_bf16(seg.rn_temb, t_off, t_el)) {
+            pool.sync_npu();
+            temb_f32.resize(t_el);
+            download_bf16_from_ion(pool.resident_ion(), t_off, temb_f32.data(), t_el, mmap);
+        } else {
+            temb_f32 = fetch_tensor_as_f32_flat(seg.rn_temb);
+        }
+        if (temb_f32.size() == OC && N > 1u) {
+            std::vector<float> tiled(static_cast<size_t>(N) * OC);
+            for (uint32_t n = 0; n < N; ++n) {
+                std::memcpy(tiled.data() + static_cast<size_t>(n) * OC, temb_f32.data(), OC * sizeof(float));
+            }
+            temb_f32 = std::move(tiled);
+        } else if (temb_f32.size() != static_cast<size_t>(N) * OC) {
+            return false;
+        }
+    }
 
     const uint64_t wk = hash_mix(
         hash_mix(reinterpret_cast<uintptr_t>(seg.rn_c1_w->data),
@@ -204,6 +222,7 @@ bool SegmentRun::resnet() {
 
     auto w_ion = st.find_cached_weight(wk).ion;
     if (!w_ion) {
+        st.stats.weight_cache_misses++;
         std::vector<uint16_t> c1_w, c2_w, sc_w;
         repack_conv2d_weight_f32_to_bf16(fetch_tensor_as_f32_flat(seg.rn_c1_w).data(),
                                          3, 3, IC, OC, c1_k_pad, c1_oc_pad, c1_w);
@@ -218,19 +237,19 @@ bool SegmentRun::resnet() {
             w_ion->upload(sc_w.data(), sc_w.size() * 2u, off_sc_w);
         }
         st.insert_cached_weight(wk, w_ion, seg.rn_c1_w->buffer, OC, IC, align_up_sz(w_total, 4096u));
+    } else {
+        st.stats.weight_cache_hits++;
     }
 
     ResNetBlock2dConfig cfg;
-    cfg.N = N;
-    cfg.H = H;
-    cfg.W = W;
-    cfg.IC = IC;
-    cfg.OC = OC;
+    cfg.N = N; cfg.H = H; cfg.W = W; cfg.IC = IC; cfg.OC = OC;
     cfg.num_groups = seg.rn_gn1_groups;
     cfg.eps = seg.rn_gn1_eps;
     cfg.has_temb = (seg.rn_temb != nullptr);
     cfg.has_shortcut = (seg.rn_sc_w != nullptr);
-    cfg.tag_act = kTagSdAct;
+    cfg.tag_act = kTagSdScratch;
+    cfg.tag_in = kTagSdIn;
+    cfg.tag_out = kTagSdOut;
     cfg.tag_temb = kTagSdAux;
     cfg.emit_end_barrier = true;
 
@@ -239,7 +258,7 @@ bool SegmentRun::resnet() {
     cfg.conv1.stride_h = 1; cfg.conv1.stride_w = 1;
     cfg.conv1.pad_top = cfg.conv1.pad_bottom = cfg.conv1.pad_left = cfg.conv1.pad_right = 1;
     cfg.conv1.has_bias = (seg.rn_c1_b != nullptr);
-    cfg.conv1.tag_in = kTagSdAct; cfg.conv1.tag_out = kTagSdAct; cfg.conv1.tag_scratch = kTagSdAct;
+    cfg.conv1.tag_in = kTagSdScratch; cfg.conv1.tag_out = kTagSdScratch; cfg.conv1.tag_scratch = kTagSdScratch;
     cfg.conv1.tag_weight = kTagSdWeight; cfg.conv1.tag_bias = kTagSdAux;
     cfg.conv1.offset_weight = off_c1_w;
 
@@ -251,18 +270,19 @@ bool SegmentRun::resnet() {
     auto sp1 = plan_conv2d_scratch(cfg.conv1);
     auto sp2 = plan_conv2d_scratch(cfg.conv2);
 
-    uint64_t off = 0;
-    const size_t in_elems = static_cast<size_t>(N) * IC * H * W;
     const size_t out_elems = static_cast<size_t>(N) * OC * H * W;
-    cfg.offset_in = off; off += align_up_sz(in_elems * 2u, 256u);
-    cfg.offset_h1 = off; off += align_up_sz(in_elems * 2u, 256u);
-    cfg.offset_h2 = off; off += align_up_sz(out_elems * 2u, 256u);
-    cfg.offset_h3 = off; off += align_up_sz(out_elems * 2u, 256u);
-    cfg.offset_skip = off; off += align_up_sz(out_elems * 2u, 256u);
-    cfg.offset_out = off; off += align_up_sz(out_elems * 2u, 256u);
-    const uint64_t off_nhwc_in = off; off += std::max(sp1.nhwc_in_bytes, sp2.nhwc_in_bytes);
-    const uint64_t off_im2col = off; off += std::max(sp1.im2col_bytes, sp2.im2col_bytes);
-    const uint64_t off_nhwc_out = off; off += std::max(sp1.nhwc_out_bytes, sp2.nhwc_out_bytes);
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
+
+    uint64_t soff = 0;
+    cfg.offset_in = in_rem;
+    cfg.offset_out = 0;
+    cfg.offset_h1 = soff; soff += align_up_sz(static_cast<size_t>(N) * IC * H * W * 2u, 256u);
+    cfg.offset_h2 = soff; soff += align_up_sz(out_elems * 2u, 256u);
+    cfg.offset_h3 = soff; soff += align_up_sz(out_elems * 2u, 256u);
+    cfg.offset_skip = soff; soff += align_up_sz(out_elems * 2u, 256u);
+    const uint64_t off_nhwc_in = soff; soff += std::max(sp1.nhwc_in_bytes, sp2.nhwc_in_bytes);
+    const uint64_t off_im2col = soff; soff += std::max(sp1.im2col_bytes, sp2.im2col_bytes);
+    const uint64_t off_nhwc_out = soff; soff += std::max(sp1.nhwc_out_bytes, sp2.nhwc_out_bytes);
 
     cfg.conv1.offset_nhwc_in = off_nhwc_in;
     cfg.conv1.offset_im2col = off_im2col;
@@ -276,7 +296,7 @@ bool SegmentRun::resnet() {
     cfg.norm1.N = N; cfg.norm1.C = IC; cfg.norm1.H = H; cfg.norm1.W = W;
     cfg.norm1.num_groups = seg.rn_gn1_groups; cfg.norm1.eps = seg.rn_gn1_eps;
     cfg.norm1.has_affine = gn1_aff; cfg.norm1.post_act = DiffusionActKind::Silu;
-    cfg.norm1.tag_input = kTagSdAct; cfg.norm1.tag_output = kTagSdAct;
+    cfg.norm1.tag_input = kTagSdIn; cfg.norm1.tag_output = kTagSdScratch;
     cfg.norm1.tag_weight = kTagSdAux; cfg.norm1.tag_bias = kTagSdAux;
     cfg.norm1.weight_role = PatchRole::None; cfg.norm1.bias_role = PatchRole::None;
 
@@ -284,6 +304,7 @@ bool SegmentRun::resnet() {
     cfg.norm2.C = OC;
     cfg.norm2.num_groups = seg.rn_gn2_groups; cfg.norm2.eps = seg.rn_gn2_eps;
     cfg.norm2.has_affine = gn2_aff;
+    cfg.norm2.tag_input = kTagSdScratch;
 
     if (cfg.has_shortcut) {
         cfg.shortcut.N = N; cfg.shortcut.IC = IC; cfg.shortcut.IH = H; cfg.shortcut.IW = W;
@@ -291,7 +312,7 @@ bool SegmentRun::resnet() {
         cfg.shortcut.stride_h = 1; cfg.shortcut.stride_w = 1;
         cfg.shortcut.pad_top = cfg.shortcut.pad_bottom = cfg.shortcut.pad_left = cfg.shortcut.pad_right = 0;
         cfg.shortcut.has_bias = (seg.rn_sc_b != nullptr);
-        cfg.shortcut.tag_in = kTagSdAct; cfg.shortcut.tag_out = kTagSdAct; cfg.shortcut.tag_scratch = kTagSdAct;
+        cfg.shortcut.tag_in = kTagSdIn; cfg.shortcut.tag_out = kTagSdScratch; cfg.shortcut.tag_scratch = kTagSdScratch;
         cfg.shortcut.tag_weight = kTagSdWeight; cfg.shortcut.tag_bias = kTagSdAux;
         cfg.shortcut.offset_weight = off_sc_w;
         cfg.shortcut.offset_nhwc_in = off_nhwc_in;
@@ -304,56 +325,52 @@ bool SegmentRun::resnet() {
     };
     reserve_f32(gn1_aff, IC, cfg.norm1.offset_weight);
     reserve_f32(gn1_aff, IC, cfg.norm1.offset_bias);
-    reserve_f32(cfg.conv1.has_bias, OC, cfg.conv1.offset_bias);
+    reserve_f32(cfg.conv1.has_bias, c1_oc_pad, cfg.conv1.offset_bias);
     reserve_f32(cfg.has_temb, N * OC, cfg.offset_temb);
     reserve_f32(gn2_aff, OC, cfg.norm2.offset_weight);
     reserve_f32(gn2_aff, OC, cfg.norm2.offset_bias);
-    reserve_f32(cfg.conv2.has_bias, OC, cfg.conv2.offset_bias);
-    reserve_f32(cfg.has_shortcut && cfg.shortcut.has_bias, OC, cfg.shortcut.offset_bias);
+    reserve_f32(cfg.conv2.has_bias, c2_oc_pad, cfg.conv2.offset_bias);
+    reserve_f32(cfg.has_shortcut && cfg.shortcut.has_bias, sc_oc_pad, cfg.shortcut.offset_bias);
 
-    auto& act_ion = st.ensure_act_ion(*rt, off, mmap);
-    upload_tensor_as_bf16(act_ion, cfg.offset_in, seg.input, in_elems, mmap);
-
-    auto& aux_ion = st.ensure_aux_ion(*rt, std::max<uint64_t>(aoff, 256u), mmap);
+    auto& scratch = pool.scratch_ion(static_cast<size_t>(std::max<uint64_t>(soff, 4096u)));
+    const uint64_t aux_base = pool.alloc_aux(static_cast<size_t>(std::max<uint64_t>(aoff, 256u)));
+    auto& aux_ion = pool.aux_ion();
     if (gn1_aff) {
         auto w1 = seg.rn_gn1_w ? fetch_tensor_as_f32_flat(seg.rn_gn1_w) : std::vector<float>(IC, 1.0f);
         auto b1 = seg.rn_gn1_b ? fetch_tensor_as_f32_flat(seg.rn_gn1_b) : std::vector<float>(IC, 0.0f);
-        stage_f32_to_ion(aux_ion, cfg.norm1.offset_weight, w1.data(), IC, mmap);
-        stage_f32_to_ion(aux_ion, cfg.norm1.offset_bias, b1.data(), IC, mmap);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.norm1.offset_weight, w1.data(), IC, mmap);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.norm1.offset_bias, b1.data(), IC, mmap);
     }
-    if (cfg.conv1.has_bias) stage_f32_to_ion(aux_ion, cfg.conv1.offset_bias, fetch_tensor_as_f32_flat(seg.rn_c1_b).data(), OC, mmap);
-    if (cfg.has_temb) {
-        auto tb = fetch_tensor_as_f32_flat(seg.rn_temb);
-        if (tb.size() == OC && N > 1u) {
-            std::vector<float> tiled(static_cast<size_t>(N) * OC);
-            for (uint32_t n = 0; n < N; ++n) {
-                std::memcpy(tiled.data() + static_cast<size_t>(n) * OC, tb.data(), OC * sizeof(float));
-            }
-            stage_f32_to_ion(aux_ion, cfg.offset_temb, tiled.data(), tiled.size(), mmap);
-        } else if (tb.size() == static_cast<size_t>(N) * OC) {
-            stage_f32_to_ion(aux_ion, cfg.offset_temb, tb.data(), tb.size(), mmap);
-        } else {
-            return false;
-        }
+    if (cfg.conv1.has_bias) {
+        auto b = fetch_tensor_as_f32_flat(seg.rn_c1_b);
+        b.resize(c1_oc_pad, 0.0f);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.conv1.offset_bias, b.data(), c1_oc_pad, mmap);
     }
+    if (cfg.has_temb) stage_f32_to_ion(aux_ion, aux_base + cfg.offset_temb, temb_f32.data(), temb_f32.size(), mmap);
     if (gn2_aff) {
         auto w2 = seg.rn_gn2_w ? fetch_tensor_as_f32_flat(seg.rn_gn2_w) : std::vector<float>(OC, 1.0f);
         auto b2 = seg.rn_gn2_b ? fetch_tensor_as_f32_flat(seg.rn_gn2_b) : std::vector<float>(OC, 0.0f);
-        stage_f32_to_ion(aux_ion, cfg.norm2.offset_weight, w2.data(), OC, mmap);
-        stage_f32_to_ion(aux_ion, cfg.norm2.offset_bias, b2.data(), OC, mmap);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.norm2.offset_weight, w2.data(), OC, mmap);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.norm2.offset_bias, b2.data(), OC, mmap);
     }
-    if (cfg.conv2.has_bias) stage_f32_to_ion(aux_ion, cfg.conv2.offset_bias, fetch_tensor_as_f32_flat(seg.rn_c2_b).data(), OC, mmap);
+    if (cfg.conv2.has_bias) {
+        auto b = fetch_tensor_as_f32_flat(seg.rn_c2_b);
+        b.resize(c2_oc_pad, 0.0f);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.conv2.offset_bias, b.data(), c2_oc_pad, mmap);
+    }
     if (cfg.has_shortcut && cfg.shortcut.has_bias) {
-        stage_f32_to_ion(aux_ion, cfg.shortcut.offset_bias, fetch_tensor_as_f32_flat(seg.rn_sc_b).data(), OC, mmap);
+        auto b = fetch_tensor_as_f32_flat(seg.rn_sc_b);
+        b.resize(sc_oc_pad, 0.0f);
+        stage_f32_to_ion(aux_ion, aux_base + cfg.shortcut.offset_bias, b.data(), sc_oc_pad, mmap);
     }
     if (mmap && aoff > 0 && aux_ion.is_mapped()) {
-        aux_ion.flush(0, static_cast<size_t>(aoff));
+        aux_ion.flush(static_cast<size_t>(aux_base), static_cast<size_t>(aoff));
     }
 
     uint32_t eps1_bits = 0, eps2_bits = 0;
     std::memcpy(&eps1_bits, &cfg.norm1.eps, sizeof(eps1_bits));
     std::memcpy(&eps2_bits, &cfg.norm2.eps, sizeof(eps2_bits));
-    uint64_t pk = hash_mix(0x9E52E703ULL, topo_hash);
+    uint64_t pk = hash_mix(0x9E52E713ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(IC) << 48) | (static_cast<uint64_t>(OC) << 32) |
                           (static_cast<uint64_t>(H) << 16) | W);
     pk = hash_mix(pk, (static_cast<uint64_t>(N) << 32) |
@@ -362,7 +379,7 @@ bool SegmentRun::resnet() {
     const uint64_t flags = (cfg.has_temb ? 1ULL : 0ULL) | (cfg.has_shortcut ? 2ULL : 0ULL) |
                            (gn1_aff ? 4ULL : 0ULL) | (gn2_aff ? 8ULL : 0ULL) |
                            (cfg.conv1.has_bias ? 16ULL : 0ULL) | (cfg.conv2.has_bias ? 32ULL : 0ULL) |
-                           ((cfg.has_shortcut && cfg.shortcut.has_bias) ? 64ULL : 0ULL);
+                           ((cfg.has_shortcut && cfg.shortcut.has_bias) ? 64ULL : 0ULL) | (in_rem << 8);
     pk = hash_mix(pk, flags);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
@@ -371,16 +388,15 @@ bool SegmentRun::resnet() {
 
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
-    req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
+    req.inputs.push_back({pool.resident_ion().device_addr() + in_base_off, make_tagged_addr(kTagSdIn, 0), 0});
+    req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     req.inputs.push_back({w_ion->device_addr(), make_tagged_addr(kTagSdWeight, 0), 0});
-    req.inputs.push_back({aux_ion.device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
-    req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
+    req.inputs.push_back({aux_ion.device_addr() + aux_base, make_tagged_addr(kTagSdAux, 0), 0});
+    req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
-    rt->launch_sync(req);
+    rt->launch_async(req);
     ctx.stats.multi_fullnet_launches++;
     st.stats.npu_resnet_calls++;
-
-    download_bf16_to_tensor(act_ion, cfg.offset_out, seg.output, out_elems, mmap);
     return true;
 }
 
@@ -394,42 +410,44 @@ bool SegmentRun::upsample() {
     cfg.OW = static_cast<uint32_t>(seg.output->ne[0]);
     cfg.mode = seg.up_mode;
     cfg.align_corners = seg.up_align_corners;
-    cfg.tag_in = kTagSdAct;
-    cfg.tag_out = kTagSdAct;
-    cfg.tag_scratch = kTagSdAct;
+    cfg.tag_in = kTagSdIn;
+    cfg.tag_out = kTagSdOut;
+    cfg.tag_scratch = kTagSdScratch;
     cfg.tag_weights = kTagSdAux;
     cfg.emit_end_barrier = true;
 
-    const size_t in_elems = static_cast<size_t>(cfg.N) * cfg.C * cfg.IH * cfg.IW;
+    uint64_t in_off = 0;
+    size_t in_elems = 0;
+    if (!pool.ensure_input_bf16(seg.input, in_off, in_elems)) return false;
+    const uint64_t in_base_off = in_off & ~255ULL;
+    const uint64_t in_rem = in_off & 255ULL;
+
     const size_t out_elems = static_cast<size_t>(cfg.N) * cfg.C * cfg.OH * cfg.OW;
-    uint64_t off = 0;
-    cfg.offset_in = off; off += align_up_sz(in_elems * 2u, 256u);
-    cfg.offset_out = off; off += align_up_sz(out_elems * 2u, 256u);
-    if (cfg.mode == UpsampleMode2d::Bilinear) {
-        cfg.offset_scratch = off;
-        off += align_up_sz(static_cast<size_t>(cfg.N) * cfg.C * cfg.OH * cfg.IW * 2u, 256u);
-    }
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
+    cfg.offset_in = in_rem;
+    cfg.offset_out = 0;
+    cfg.offset_scratch = 0;
 
-    auto& act_ion = st.ensure_act_ion(*rt, off, mmap);
-    upload_tensor_as_bf16(act_ion, cfg.offset_in, seg.input, in_elems, mmap);
-
-    IonBuffer* aux_ptr = nullptr;
+    IonBuffer* scratch_ptr = nullptr;
+    uint64_t aux_base = 0;
     if (cfg.mode == UpsampleMode2d::Bilinear) {
+        const size_t scr_bytes = align_up_sz(static_cast<size_t>(cfg.N) * cfg.C * cfg.OH * cfg.IW * 2u, 256u);
+        scratch_ptr = &pool.scratch_ion(scr_bytes);
         std::vector<uint16_t> bh, bw;
         fill_upsample_2d_bilinear_weights(cfg.IH, cfg.IW, cfg.OH, cfg.OW, cfg.align_corners, bh, bw);
         cfg.offset_bh = 0;
         cfg.offset_bw = align_up_sz(bh.size() * 2u, 256u);
         const size_t need = cfg.offset_bw + align_up_sz(bw.size() * 2u, 256u);
-        aux_ptr = &st.ensure_aux_ion(*rt, need, mmap);
-        aux_ptr->upload(bh.data(), bh.size() * 2u, cfg.offset_bh);
-        aux_ptr->upload(bw.data(), bw.size() * 2u, cfg.offset_bw);
+        aux_base = pool.alloc_aux(need);
+        pool.aux_ion().upload(bh.data(), bh.size() * 2u, static_cast<size_t>(aux_base + cfg.offset_bh));
+        pool.aux_ion().upload(bw.data(), bw.size() * 2u, static_cast<size_t>(aux_base + cfg.offset_bw));
     }
 
-    uint64_t pk = hash_mix(0x095A0004ULL, topo_hash);
+    uint64_t pk = hash_mix(0x095A0014ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(cfg.N) << 48) | (static_cast<uint64_t>(cfg.C) << 32) |
                           (static_cast<uint64_t>(cfg.IH) << 16) | cfg.IW);
     pk = hash_mix(pk, (static_cast<uint64_t>(cfg.OH) << 32) | (static_cast<uint64_t>(cfg.OW) << 16) |
-                          (static_cast<uint64_t>(cfg.mode) << 1) | (cfg.align_corners ? 1ULL : 0ULL));
+                          (static_cast<uint64_t>(cfg.mode) << 1) | (cfg.align_corners ? 1ULL : 0ULL) | (in_rem << 8));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         emit_upsample_2d_4core(cmd, cfg);
@@ -437,15 +455,16 @@ bool SegmentRun::upsample() {
 
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
-    req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
-    if (aux_ptr) req.inputs.push_back({aux_ptr->device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
-    req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
+    req.inputs.push_back({pool.resident_ion().device_addr() + in_base_off, make_tagged_addr(kTagSdIn, 0), 0});
+    if (scratch_ptr) req.inputs.push_back({scratch_ptr->device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
+    if (cfg.mode == UpsampleMode2d::Bilinear) {
+        req.inputs.push_back({pool.aux_ion().device_addr() + aux_base, make_tagged_addr(kTagSdAux, 0), 0});
+    }
+    req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
-    rt->launch_sync(req);
+    rt->launch_async(req);
     ctx.stats.multi_fullnet_launches++;
     st.stats.npu_upsample_calls++;
-
-    download_bf16_to_tensor(act_ion, cfg.offset_out, seg.output, out_elems, mmap);
     return true;
 }
 

@@ -1,8 +1,10 @@
 #pragma once
 
+#include "cv84x6/jit_bidir_shortconv.hpp"
 #include "cv84x6/jit_diffusion_2d.hpp"
 #include "ggml.h"
 
+#include <cstdint>
 #include <vector>
 
 namespace cv84x6::backend::sd_exec {
@@ -21,6 +23,20 @@ struct SdGraphSegment {
         GatedResidual,
         JointAttention,
         Linear2D,
+        // P1 lightweight NPU primitives (zero CPU fallback inside diffusion blocks)
+        MultiAxisRope,
+        Norm2D,
+        Glu2D,
+        LayoutTransform2D,
+        Elementwise2D,
+        Concat2D,
+        // P1 block-level fused composites (slash per-step launches & DDR traffic)
+        FusedDualLinearGlu,       // Dual DQ2 (gate + up) + in-LMEM SwiGLU/GeGLU
+        FusedAdaLnDualLinearGlu,  // AdaLNZero + Dual DQ2 (gate + up) + in-LMEM SwiGLU
+        FusedLinearGlu,           // Linear2D (+bias) + Split-GLU (e.g. GEGLU)
+        FusedLinearResidual,      // Linear2D (+bias) + Residual ADD
+        FusedAdaLnLinear,         // AdaLNZero + Linear2D (e.g. QKV)
+        FusedLinearNormGatedRes,  // Linear2D + RMSNorm + GatedResidual (tanh)
     };
 
     Kind kind = Kind::Linear2D;
@@ -53,12 +69,80 @@ struct SdGraphSegment {
     const ggml_tensor* gres_gate = nullptr;
     bool gres_tanh = false;
 
+    // JointAttention (supports raw head-major, direct token-major, or fused QKV+QKNorm+3DRoPE)
     const ggml_tensor* attn_q = nullptr;
     const ggml_tensor* attn_k = nullptr;
     const ggml_tensor* attn_v = nullptr;
     const ggml_tensor* attn_mask = nullptr;
     float attn_scale = 0.0f;
+    bool attn_direct_token_major = false; // Q/K/V already [B, S, H, D] token-major
+    uint32_t attn_batch = 1;
+    uint32_t attn_n_heads = 0;
+    uint32_t attn_n_kv_heads = 0;
+    uint32_t attn_head_dim = 0;
+    uint32_t attn_s_q = 0;
+    uint32_t attn_s_kv = 0;
+    uint32_t attn_q_row_stride = 0;       // Elements per token row (0 = n_heads * D)
+    uint32_t attn_k_row_stride = 0;
+    uint32_t attn_v_row_stride = 0;
+    uint32_t attn_q_col_offset = 0;       // Element column offset inside attn_q row
+    uint32_t attn_k_col_offset = 0;
+    uint32_t attn_v_col_offset = 0;
+    bool attn_has_qk_norm = false;
+    float attn_qk_norm_eps = 1e-6f;
+    const ggml_tensor* attn_q_norm_w = nullptr;
+    const ggml_tensor* attn_k_norm_w = nullptr;
+    bool attn_apply_rope = false;
+    bool attn_rope_interleaved = true;
+    const ggml_tensor* attn_pe = nullptr; // [2, 2, rot_dim/2, S_pe] F32 leaf
+    uint32_t attn_pe_tok_offset = 0;      // Starting token index into attn_pe
 
+    // MultiAxisRope (standalone 2D/3D PE RoPE)
+    const ggml_tensor* rope_pe = nullptr;
+    uint32_t rope_pe_tok_offset = 0;
+    uint32_t rope_n_heads = 0;
+    uint32_t rope_head_dim = 0;
+    uint32_t rope_seq = 0;
+    bool rope_head_major = false;         // True if input/output are [D, S, H, 1] head-major
+
+    // Norm2D (standalone RMSNorm / LayerNorm)
+    bool norm_rms = false;
+    const ggml_tensor* norm_w = nullptr;
+    const ggml_tensor* norm_b = nullptr;
+
+    // Glu2D / FusedDualLinearGlu / FusedLinearGlu
+    const ggml_tensor* glu_up_input = nullptr; // Non-null for dual-input GLU
+    const ggml_tensor* weight2 = nullptr;      // Second weight (W_up) for FusedDualLinearGlu
+    GluAct glu_act = GluAct::Silu;
+    bool glu_swapped = false;
+
+    // LayoutTransform2D (NCHW <-> NHWC)
+    uint32_t lt_n = 1;
+    uint32_t lt_c = 0;
+    uint32_t lt_h = 0;
+    uint32_t lt_w = 0;
+    bool lt_nchw_to_nhwc = true;
+
+    // Elementwise2D (Add / Mul / Scale / Unary)
+    enum class ElemKind : uint8_t {
+        Add = 0,
+        Mul = 1,
+        Scale = 2,
+        Unary = 3,
+    };
+    ElemKind elem_kind = ElemKind::Add;
+    const ggml_tensor* elem_b = nullptr;
+    float elem_scale = 1.0f;
+    float elem_bias = 0.0f;
+    UnaryActKind elem_unary = UnaryActKind::Silu;
+
+    // Concat2D (NCHW channel concat dim=2)
+    const ggml_tensor* concat_b = nullptr;
+
+    // FusedLinearResidual
+    const ggml_tensor* lin_residual = nullptr;
+
+    // FusedResNet2D
     const ggml_tensor* rn_gn1_w = nullptr;
     const ggml_tensor* rn_gn1_b = nullptr;
     uint32_t rn_gn1_groups = 32;

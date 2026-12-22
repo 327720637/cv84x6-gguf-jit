@@ -314,6 +314,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
         src/backend/dispatch.cpp
         src/backend/sd.cpp
         src/backend/sd_plan.cpp
+        src/backend/sd_plan_fusion.cpp
         src/backend/sd_fallback.cpp
     )
     target_include_directories(ggml-cv84x6 PRIVATE
@@ -402,9 +403,11 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/whisper_cross_kv.cpp
             src/backend/whisper_decoder.cpp
             src/backend/sd_npu.cpp
+            src/backend/sd_resident.cpp
             src/backend/sd_weights.cpp
             src/backend/sd_convolution.cpp
             src/backend/sd_transformer.cpp
+            src/backend/sd_ops.cpp
         )
         target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)

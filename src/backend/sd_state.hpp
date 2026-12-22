@@ -16,10 +16,21 @@
 namespace cv84x6::backend::sd_exec {
 
 #ifdef CV84X6_ENABLE_BMLIB
-constexpr uint8_t kTagSdAct = kTagActNeuron;     // Reusable activation/scratch ION
-constexpr uint8_t kTagSdAux = 18u;               // Reusable aux constants/bias/mask ION
-constexpr uint8_t kTagSdWeight = 19u;            // Repacked Conv2D / dense BF16 / DQ2 weight ION
-constexpr uint8_t kTagSdScale = 20u;             // Runtime-relocated DQ2 scale/zp ION base
+// Independent 256B-aligned hardware Tags for address-independent StaticProgram reuse
+// across all layers/steps with zero-copy resident BF16 activations and async pipelining.
+constexpr uint8_t kTagSdIn      = 4u;  // Primary resident BF16 input (or Q)
+constexpr uint8_t kTagSdIn2     = 5u;  // Secondary resident BF16 input (residual / K / elem_b / concat_b)
+constexpr uint8_t kTagSdIn3     = 6u;  // Tertiary resident BF16 input (V / gate / scale)
+constexpr uint8_t kTagSdIn4     = 7u;  // Quaternary resident BF16 input (shift / residual in fused ops)
+constexpr uint8_t kTagSdOut     = 8u;  // Resident BF16 output
+constexpr uint8_t kTagSdAct     = kTagSdIn; // Legacy alias for single-buffer scratch
+constexpr uint8_t kTagSdScratch = 17u; // Reusable temporary scratch ION (im2col, nhwc, kv_scratch, mid_act)
+constexpr uint8_t kTagSdAux     = 18u; // Per-graph bump-allocated aux constants/bias/norm/cos/sin ION
+constexpr uint8_t kTagSdWeight  = 19u; // Primary weight ION base
+constexpr uint8_t kTagSdScale   = 20u; // Primary runtime-relocated DQ2 scale/zp ION base
+constexpr uint8_t kTagSdWeight2 = 21u; // Secondary weight ION base (W_up in FusedDualLinearGlu)
+constexpr uint8_t kTagSdScale2  = 22u; // Secondary DQ2 scale/zp ION base (Q_up in FusedDualLinearGlu)
+
 constexpr size_t kMaxSdPrograms = 1024;
 constexpr size_t kMaxSdWeightEntries = 2048;
 constexpr uint64_t kMaxSdWeightBytes = 4ULL << 30; // 4 GiB cap (fits cleanly in 12 GiB ION)
@@ -40,6 +51,17 @@ struct SdStats {
     uint64_t npu_attn_calls = 0;
     uint64_t npu_linear_dq2_calls = 0;
     uint64_t npu_linear_bf16_calls = 0;
+    uint64_t npu_rope_calls = 0;
+    uint64_t npu_norm_calls = 0;
+    uint64_t npu_glu_calls = 0;
+    uint64_t npu_layout_calls = 0;
+    uint64_t npu_elemwise_calls = 0;
+    uint64_t npu_concat_calls = 0;
+    uint64_t npu_fused_block_calls = 0;
+    uint64_t resident_hits = 0;
+    uint64_t resident_uploads = 0;
+    uint64_t resident_downloads = 0;
+    uint64_t resident_aliases = 0;
     uint64_t cpu_fallback_ops = 0;
     uint64_t plan_cache_hits = 0;
     uint64_t plan_cache_misses = 0;
@@ -47,13 +69,18 @@ struct SdStats {
     uint64_t weight_cache_misses = 0;
 };
 
+#ifdef CV84X6_ENABLE_BMLIB
+class ResidentBf16Pool;
+#endif
+
 struct SdRuntimeState {
     SdStats stats;
 #ifdef CV84X6_ENABLE_BMLIB
     std::unordered_map<uint64_t, detail::StaticProgram> prog_cache;
     std::deque<uint64_t> prog_lru;
-    IonBuffer act_ion;
-    IonBuffer aux_ion;
+    IonBuffer act_ion;      // Reusable scratch ION (im2col / nhwc / kv_scratch / fused mid)
+    IonBuffer aux_ion;      // Per-graph bump-allocated aux constants ION
+    IonBuffer resident_ion; // Cross-segment device-resident BF16 activation pool ION
 
     struct CachedWeight {
         std::shared_ptr<IonBuffer> ion;
@@ -78,6 +105,7 @@ struct SdRuntimeState {
 
     IonBuffer& ensure_act_ion(BareRuntime& rt, size_t need_bytes, bool mmap);
     IonBuffer& ensure_aux_ion(BareRuntime& rt, size_t need_bytes, bool mmap);
+    IonBuffer& ensure_resident_ion_preserve(BareRuntime& rt, size_t need_bytes, size_t live_bytes, bool mmap);
     detail::StaticProgram& get_or_build_program(BareRuntime& rt, uint64_t key, bool mmap,
                                                 const std::function<void(MultiCoreCmdBuffer&)>& emit_fn);
 
@@ -94,7 +122,8 @@ private:
 };
 
 #ifdef CV84X6_ENABLE_BMLIB
-bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, const SdGraphSegment& seg);
+bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, ResidentBf16Pool& pool,
+                            const SdGraphSegment& seg);
 #endif
 
 } // namespace cv84x6::backend::sd_exec

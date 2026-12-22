@@ -1,0 +1,90 @@
+#pragma once
+
+#include "sd_plan.hpp"
+#include "common.hpp"
+#include "weights.hpp"
+
+#include <unordered_map>
+#include <vector>
+
+namespace cv84x6::backend::sd_exec {
+
+inline const ggml_tensor* peel_reshape_view(const ggml_tensor* t) {
+    while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0]) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+inline bool is_1d_channel_broadcast(const ggml_tensor* t, int64_t C) {
+    if (!t) return false;
+    const ggml_tensor* base = peel_reshape_view(t);
+    if (!base) return false;
+    if (ggml_nelements(t) != C) return false;
+    return (t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == 1) ||
+           (t->ne[0] == C && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1);
+}
+
+inline bool is_temb_channel_broadcast(const ggml_tensor* t, int64_t C, int64_t N) {
+    if (is_1d_channel_broadcast(t, C)) return true;
+    if (!t || N <= 1 || !peel_reshape_view(t)) return false;
+    return t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == N &&
+           ggml_nelements(t) == C * N;
+}
+
+struct PeRopeMatch {
+    const ggml_tensor* input = nullptr;  // [D, S, H, 1] head-major before RoPE
+    const ggml_tensor* pe_leaf = nullptr;// [2, 2, D/2, S_pe] F32
+    uint32_t pe_tok_offset = 0;
+    uint32_t D = 0;
+    uint32_t S = 0;
+    uint32_t H = 0;
+    std::vector<int> owned;              // Exclusive nodes belonging to this RoPE subgraph
+};
+
+struct SegmentPlanner {
+    ggml_cgraph* cgraph;
+    int n_nodes;
+    std::unordered_map<const ggml_tensor*, int> idx_of;
+    std::unordered_map<const ggml_tensor*, int> uses;
+    std::vector<uint8_t> claimed;
+    std::vector<SdGraphSegment> raw_segs;
+
+    SegmentPlanner(ggml_cgraph* graph, int count) : cgraph(graph), n_nodes(count) {}
+
+    bool index_graph();
+    int node_index(const ggml_tensor* t) const;
+    int use_count(const ggml_tensor* t) const {
+        auto it = uses.find(t);
+        return (it == uses.end()) ? 0 : it->second;
+    }
+    bool is_unclaimed_node(const ggml_tensor* t, int& out_idx) const;
+    int find_single_consumer(const ggml_tensor* t, int start_idx) const;
+    void try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx, std::vector<int>& owned,
+                              DiffusionActKind& act) const;
+    void claim(SdGraphSegment& seg, std::vector<int>& owned);
+
+    // Core structural matchers (sd_plan.cpp)
+    void match_conv(int i, const ggml_tensor* n);
+    void match_group_norm(int i, const ggml_tensor* n);
+    void match_upscale(int i, const ggml_tensor* n);
+    void match_adaln(int i, const ggml_tensor* n);
+    void match_gated_residual(int i, const ggml_tensor* n);
+    void match_linear(int i, const ggml_tensor* n);
+
+    // P1 lightweight NPU matchers (sd_plan.cpp)
+    void match_norm(int i, const ggml_tensor* n);
+    void match_glu(int i, const ggml_tensor* n);
+    void match_layout_transform(int i, const ggml_tensor* n);
+    void match_concat(int i, const ggml_tensor* n);
+    void match_elementwise(int i, const ggml_tensor* n);
+
+    // P1 fused attention, 2D/3D PE RoPE & block-level merging (sd_plan_fusion.cpp)
+    bool try_match_pe_rope(const ggml_tensor* reshape_out, PeRopeMatch& out) const;
+    void match_attention_fused(int i, const ggml_tensor* n);
+    void match_standalone_rope(int i, const ggml_tensor* n);
+    bool merge_all(std::vector<SdGraphSegment>& out);
+    bool plan(std::vector<SdGraphSegment>& out);
+};
+
+} // namespace cv84x6::backend::sd_exec

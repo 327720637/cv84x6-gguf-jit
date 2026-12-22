@@ -4,6 +4,7 @@
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/types.hpp"
 
+#include <array>
 #include <cstdint>
 #include <vector>
 
@@ -128,6 +129,8 @@ struct Dq2FusedSwiGluConfig {
     uint8_t tag_output = 4;
     uint8_t tag_weight = 9;
     uint8_t tag_scale_zp = 9;
+    uint8_t tag_up_weight = 0;   // 0 = reuse tag_weight (allows independent runtime relocation!)
+    uint8_t tag_up_scale_zp = 0; // 0 = reuse tag_scale_zp
 
     uint64_t offset_input = 0;
     uint64_t offset_output = 0;
@@ -204,6 +207,11 @@ struct Bf16MatMulConfig {
     // [X,X] @ [high,low]^T with K = 2 * input_width. The input row
     // is replicated by the DMA descriptor without allocating a copy.
     bool repeat_input = false;
+    // Shard M (rows) across cores instead of N (columns): eliminates N-way
+    // input DDR read amplification on large-M, small-N GEMMs (e.g. high-res Conv2D).
+    bool shard_m = false;
+    // Optional explicit per-core row counts when shard_m == true (sum must equal M).
+    std::array<uint32_t, kCoreNum> core_m_rows = {0, 0, 0, 0};
 };
 
 // Compute optimal 1/2/4-core LMEM double-buffered tiling for any (M, K, N)

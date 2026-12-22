@@ -818,6 +818,197 @@ TEST_CASE(p2b_fused_resnet_block_2d_with_temb_and_shortcut) {
     assert_acc(ref, bf16_to_f32_v(got_bf), 0.9985, "fused_resnet_block_2d");
 }
 
+TEST_CASE(elemwise_bin_and_scale_4core) {
+    DetRng rng(0xE1E0B101ULL);
+    const uint32_t M = 37, N = 96;
+    auto a_bf = f32_to_bf16_v(make_rand_f32(rng, M * N, -2.0f, 2.0f));
+    auto b_bf = f32_to_bf16_v(make_rand_f32(rng, M * N, -1.5f, 1.5f));
+    auto b_row = make_rand_f32(rng, N, 0.2f, 2.0f);
+
+    // 1. Same-shape BF16 Add
+    {
+        ElemwiseBin2dConfig cfg;
+        cfg.M = M; cfg.N = N; cfg.op = DiffusionBinOp::Add;
+        cfg.b_broadcast_row = false; cfg.b_is_fp32 = false;
+        cfg.tag_a = 4; cfg.tag_b = 5; cfg.tag_out = 6;
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_elemwise_bin_4core(cmd, cfg);
+        IsaEmulator emu;
+        emu.alloc_region(4, M * N * 2u + 256u, true, true);
+        emu.alloc_region(5, M * N * 2u + 256u, true, true);
+        emu.alloc_region(6, M * N * 2u + 256u, true, true);
+        emu.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+        emu.write_region(5, 0, b_bf.data(), b_bf.size() * 2u);
+        verify_and_run(cmd, emu, "elemwise_add_4core");
+        std::vector<uint16_t> got(M * N);
+        emu.read_region(6, 0, got.data(), got.size() * 2u);
+        auto af = bf16_to_f32_v(a_bf), bf = bf16_to_f32_v(b_bf);
+        std::vector<float> ref(M * N);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = af[i] + bf[i];
+        assert_acc(ref, bf16_to_f32_v(got), 0.9995, "elemwise_add_4core");
+    }
+
+    // 2. Broadcast-row F32 Mul
+    {
+        ElemwiseBin2dConfig cfg;
+        cfg.M = M; cfg.N = N; cfg.op = DiffusionBinOp::Mul;
+        cfg.b_broadcast_row = true; cfg.b_is_fp32 = true;
+        cfg.tag_a = 4; cfg.tag_b = 9; cfg.tag_out = 6;
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_elemwise_bin_4core(cmd, cfg);
+        IsaEmulator emu;
+        emu.alloc_region(4, M * N * 2u + 256u, true, true);
+        emu.alloc_region(9, N * 4u + 256u, false, true);
+        emu.alloc_region(6, M * N * 2u + 256u, true, true);
+        emu.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+        emu.write_region(9, 0, b_row.data(), b_row.size() * 4u);
+        verify_and_run(cmd, emu, "elemwise_mul_bcast_f32");
+        std::vector<uint16_t> got(M * N);
+        emu.read_region(6, 0, got.data(), got.size() * 2u);
+        auto af = bf16_to_f32_v(a_bf);
+        std::vector<float> ref(M * N);
+        for (uint32_t m = 0; m < M; ++m)
+            for (uint32_t n = 0; n < N; ++n) ref[m * N + n] = af[m * N + n] * b_row[n];
+        assert_acc(ref, bf16_to_f32_v(got), 0.9995, "elemwise_mul_bcast_f32");
+    }
+
+    // 3. Scale + bias
+    {
+        Scale2dConfig cfg;
+        cfg.rows = M; cfg.cols = N; cfg.scale = -0.375f; cfg.bias = 0.25f;
+        cfg.tag_in = 4; cfg.tag_out = 6;
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_scale_4core(cmd, cfg);
+        IsaEmulator emu;
+        emu.alloc_region(4, M * N * 2u + 256u, true, true);
+        emu.alloc_region(6, M * N * 2u + 256u, true, true);
+        emu.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+        verify_and_run(cmd, emu, "scale_bias_4core");
+        std::vector<uint16_t> got(M * N);
+        emu.read_region(6, 0, got.data(), got.size() * 2u);
+        auto af = bf16_to_f32_v(a_bf);
+        std::vector<float> ref(M * N);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = af[i] * cfg.scale + cfg.bias;
+        assert_acc(ref, bf16_to_f32_v(got), 0.9995, "scale_bias_4core");
+    }
+}
+
+TEST_CASE(transpose_hsd_and_concat_dim2_4core) {
+    DetRng rng(0x70A45C02ULL);
+    // 1. Transpose [B=2, H=6, S=13, D=40] <-> [B=2, S=13, H=6, D=40]
+    const uint32_t B = 2, H = 6, S = 13, D = 40;
+    const size_t total = static_cast<size_t>(B) * H * S * D;
+    auto in_bf = f32_to_bf16_v(make_rand_f32(rng, total, -3.0f, 3.0f));
+    for (bool fwd : {true, false}) {
+        TransposeHsdConfig cfg;
+        cfg.B = B; cfg.H = H; cfg.S = S; cfg.D = D; cfg.hsd_to_shd = fwd;
+        cfg.tag_in = 4; cfg.tag_out = 5;
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_transpose_hsd_4core(cmd, cfg);
+        IsaEmulator emu;
+        emu.alloc_region(4, total * 2u + 256u, true, true);
+        emu.alloc_region(5, total * 2u + 256u, true, true);
+        emu.write_region(4, 0, in_bf.data(), total * 2u);
+        verify_and_run(cmd, emu, fwd ? "transpose_hsd_to_shd" : "transpose_shd_to_hsd");
+        std::vector<uint16_t> got(total);
+        emu.read_region(5, 0, got.data(), total * 2u);
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t h = 0; h < H; ++h) {
+                for (uint32_t s = 0; s < S; ++s) {
+                    for (uint32_t d = 0; d < D; ++d) {
+                        const size_t hsd_i = (((b * H + h) * S + s) * D + d);
+                        const size_t shd_i = (((b * S + s) * H + h) * D + d);
+                        if (fwd) ASSERT_EQ(got[shd_i], in_bf[hsd_i]);
+                        else ASSERT_EQ(got[hsd_i], in_bf[shd_i]);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Concat dim2: [N=2, C1=16, H=7, W=9] + [N=2, C2=24, H=7, W=9]
+    const uint32_t N = 2, C1 = 16, C2 = 24, CH = 7, CW = 9;
+    auto a_bf = f32_to_bf16_v(make_rand_f32(rng, N * C1 * CH * CW, -2.0f, 2.0f));
+    auto b_bf = f32_to_bf16_v(make_rand_f32(rng, N * C2 * CH * CW, -2.0f, 2.0f));
+    ConcatDim2Config cc;
+    cc.N = N; cc.C1 = C1; cc.C2 = C2; cc.H = CH; cc.W = CW;
+    cc.tag_a = 4; cc.tag_b = 5; cc.tag_out = 6;
+    MultiCoreCmdBuffer cmd(4, 0);
+    emit_concat_dim2_4core(cmd, cc);
+    IsaEmulator emu;
+    emu.alloc_region(4, a_bf.size() * 2u + 256u, true, true);
+    emu.alloc_region(5, b_bf.size() * 2u + 256u, true, true);
+    emu.alloc_region(6, N * (C1 + C2) * CH * CW * 2u + 256u, true, true);
+    emu.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+    emu.write_region(5, 0, b_bf.data(), b_bf.size() * 2u);
+    verify_and_run(cmd, emu, "concat_dim2_4core");
+    std::vector<uint16_t> got(N * (C1 + C2) * CH * CW);
+    emu.read_region(6, 0, got.data(), got.size() * 2u);
+    for (uint32_t n = 0; n < N; ++n) {
+        for (uint32_t ch = 0; ch < C1 + C2; ++ch) {
+            for (uint32_t p = 0; p < CH * CW; ++p) {
+                const uint16_t exp_v = (ch < C1)
+                                           ? a_bf[(n * C1 + ch) * CH * CW + p]
+                                           : b_bf[(n * C2 + (ch - C1)) * CH * CW + p];
+                ASSERT_EQ(got[(n * (C1 + C2) + ch) * CH * CW + p], exp_v);
+            }
+        }
+    }
+}
+
+TEST_CASE(conv2d_spatial_m_sharded_4core) {
+    // High-res small-OC Conv2D triggers spatial M-sharding (OH*OW >= 4*OC_pad) with multi-tile OH
+    // including a partial last tile (OH=18, tile_oh=8 -> tiles 8, 8, 2).
+    DetRng rng(0xC02D5001ULL);
+    const uint32_t N = 1, IC = 16, OC = 16, IH = 18, IW = 16;
+    Conv2dConfig cfg;
+    cfg.N = N; cfg.IC = IC; cfg.IH = IH; cfg.IW = IW;
+    cfg.OC = OC; cfg.KH = 3; cfg.KW = 3;
+    cfg.stride_h = 1; cfg.stride_w = 1;
+    cfg.pad_top = cfg.pad_bottom = cfg.pad_left = cfg.pad_right = 1;
+    cfg.max_tile_pixels = 128; // Forces tile_oh = 8 -> tiles (8, 8, 2)
+    cfg.has_bias = true;
+    cfg.tag_in = 4; cfg.tag_out = 4; cfg.tag_scratch = 4;
+    cfg.tag_weight = 9; cfg.tag_bias = 10;
+
+    auto sp = plan_conv2d_scratch(cfg);
+    ASSERT_EQ(sp.OH, IH);
+    ASSERT_EQ(sp.OW, IW);
+    ASSERT_EQ(sp.tile_oh, 8u);
+
+    auto x_bf = f32_to_bf16_v(make_rand_f32(rng, N * IC * IH * IW, -1.0f, 1.0f));
+    auto w_f32 = make_rand_f32(rng, 3 * 3 * IC * OC, -0.3f, 0.3f);
+    auto b_f32 = make_rand_f32(rng, OC, -0.2f, 0.2f);
+    std::vector<uint16_t> w_pack;
+    repack_conv2d_weight_f32_to_bf16(w_f32.data(), 3, 3, IC, OC, sp.k_pad, sp.oc_pad, w_pack);
+
+    uint64_t off = 0;
+    cfg.offset_in = off; off += align_up_sz(x_bf.size() * 2u, 256u);
+    cfg.offset_out = off; off += align_up_sz(N * OC * sp.OH * sp.OW * 2u, 256u);
+    cfg.offset_nhwc_in = off; off += sp.nhwc_in_bytes;
+    cfg.offset_im2col = off; off += sp.im2col_bytes;
+    cfg.offset_nhwc_out = off; off += sp.nhwc_out_bytes;
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_conv2d_4core(cmd, cfg);
+        IsaEmulator emu;
+        emu.alloc_region(4, off + 4096u, true, true);
+        emu.alloc_region(9, w_pack.size() * 2u + 256u, false, true);
+        emu.alloc_region(10, OC * 4u + 256u, false, true);
+        emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(9, 0, w_pack.data(), w_pack.size() * 2u);
+        emu.write_region(10, 0, b_f32.data(), b_f32.size() * 4u);
+        verify_and_run(cmd, emu, ("conv2d_m_shard_" + std::to_string(nc) + "c").c_str());
+
+        std::vector<uint16_t> got(N * OC * sp.OH * sp.OW);
+        emu.read_region(4, cfg.offset_out, got.data(), got.size() * 2u);
+        auto ref = cpu_ref_conv2d_nchw(bf16_to_f32_v(x_bf), w_f32, b_f32.data(),
+                                       N, IC, IH, IW, OC, 3, 3, 1, 1, 1, 1, 1, 1);
+        assert_acc(ref, bf16_to_f32_v(got), 0.999, "conv2d_m_shard");
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_diffusion_2d");
 }

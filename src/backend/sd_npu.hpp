@@ -1,6 +1,7 @@
 #pragma once
 
 #include "sd_state.hpp"
+#include "sd_resident.hpp"
 #include "buffer.hpp"
 #include "tensor.hpp"
 
@@ -23,19 +24,36 @@ void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_tensor* ds
 struct SegmentRun {
     BackendContext& ctx;
     SdRuntimeState& st;
+    ResidentBf16Pool& pool;
     const SdGraphSegment& seg;
     BareRuntime* rt;
     bool mmap;
     uint64_t topo_hash;
 
+    // 2D Convolution / Spatial (sd_convolution.cpp)
     bool conv();
     bool group_norm();
     bool resnet();
     bool upsample();
+
+    // Transformer / Attention / Linear (sd_transformer.cpp)
     bool adaln();
     bool gated_residual();
     bool attention();
     bool linear();
+
+    // P1 lightweight & block-fused NPU executors (sd_ops.cpp)
+    bool multiaxis_rope();
+    bool norm();
+    bool glu();
+    bool layout_transform();
+    bool elementwise();
+    bool concat();
+    bool fused_dual_linear_glu(bool with_adaln);
+    bool fused_linear_glu();
+    bool fused_linear_residual();
+    bool fused_adaln_linear();
+    bool fused_linear_norm_gated_res();
 };
 
 } // namespace cv84x6::backend::sd_exec
