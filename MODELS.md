@@ -1,9 +1,9 @@
 # MODELS.md — 已测开源社区模型源链接、性能与精度总表
 
-本文档统一收录 **`cv84x6-gguf-jit`**（零改动上游 `llama.cpp v1.2.0` + `libggml-cv84x6.so`）在 **CV84X6（BM1684X2）64GB 四核开发板**上已实测通过的**开源社区原版 GGUF 模型**，涵盖上游源链接、文件规格、单路 Release 服务性能（512–8K）、1–8 路并发合批性能（1K+128）、多模态 ViT、Embedding/Reranking 与官方精度基准。
+本文档统一收录 **`cv84x6-gguf-jit`**（零改动上游 `llama.cpp v1.2.0` / `stable-diffusion.cpp` + `libggml-cv84x6.so`）在 **CV84X6（BM1684X2）64GB 四核开发板**上已实测通过的**开源社区原版 GGUF 模型**，涵盖上游源链接、文件规格、单路 Release 服务性能（512–8K）、1–8 路并发合批性能（1K+128）、多模态 ViT、Embedding/Reranking、PCIe EP / 双芯协同、图像/音视频扩散生成与官方精度基准。
 
 > **收录口径**：
-> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复、PR #40 非对齐 `lm_head`/独立 `attn_gate`/Dense+MoE 混排与通用 ViT Resampler、PR #41 GEGLU/4-Norm/零 ION Gated PLE/异构多域 KV 共享与 MTP、PR #45 Qwen4 1-Launch 并发 Decode/长上下文 QSA Prefill/LMEM 融合与冷启动优化、PR #68 多设备发现与 PCIe EP 非 `mmap` 推理优化、PR #69 拓扑无关跨卡互联与双芯 `PP=N`/`TP=N` 协同推理）；上游 `llama.cpp v1.2.0`（`7b923e60`，0 改动）。
+> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复、PR #40 非对齐 `lm_head`/独立 `attn_gate`/Dense+MoE 混排与通用 ViT Resampler、PR #41 GEGLU/4-Norm/零 ION Gated PLE/异构多域 KV 共享与 MTP、PR #45 Qwen4 1-Launch 并发 Decode/长上下文 QSA Prefill/LMEM 融合与冷启动优化、PR #68 多设备发现与 PCIe EP 非 `mmap` 推理优化、PR #69 拓扑无关跨卡互联与双芯 `PP=N`/`TP=N` 协同推理、PR #71 通用 Diffusion/DiT/VAE/音视频原语与 Resident BF16 内存池修复）；上游 `llama.cpp v1.2.0`（`7b923e60`）与 `stable-diffusion.cpp`（`96eeca1`）均 0 改动。
 > - **仅收录公开开源社区原版权重**（或明确标注自官方开源权重按标准 `llama.cpp` 流程转制的 `Q4_K_M`），下载后零编译直跑。
 > - 全部性能数据均为 **Release 正式模式**（关闭 `CV84X6_POISON_ION_MIB`、关闭 dev 全词表校验、关闭跨请求前缀复用 `--cache-ram 0`、4 核满载、`fallback=0`）。
 
@@ -52,6 +52,14 @@
 | **`Llama-3.2-3B-Instruct`** | `llama` (Normal RoPE + `rope_freqs`) | `Q4_K_M` | `1.87 GiB` | [HF: bartowski/Llama-3.2-3B-Instruct-GGUF](https://huggingface.co/bartowski/Llama-3.2-3B-Instruct-GGUF) |
 | **`Qwen2.5-3B-Instruct`** | `qwen2` (QKV F32 Bias + `n_kv_heads=2`) | `Q4_K_M` | `1.95 GiB` | [HF: Qwen/Qwen2.5-3B-Instruct-GGUF](https://huggingface.co/Qwen/Qwen2.5-3B-Instruct-GGUF) |
 | **`Qwen3-0.6B`** | `qwen3` (NEOX RoPE + QK-Norm, 40K) | `Q4_K_M` | `373 MiB` | [HF: unsloth/Qwen3-0.6B-GGUF](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF) |
+
+### 1.5 多模态扩散生成模型（`stable-diffusion.cpp`，文生图 / 联合音视频 T2VA）
+
+| 模型 | 组件与架构规格 | 量化 / 精度 | 确切文件名 | 文件大小 | 峰值 ION（`--offload-to-cpu`） | 开源社区源链接（HuggingFace） |
+|---|---|---|---|---:|---:|---|
+| **`MiniMax-H3` 共用 Text Encoder** | 50L 截断 Qwen3-VL-32B（无末层 Norm） | `Q4_K_M` | `qwen3vl_32b_minimax_h3-Q4_K_M.gguf` | `16.97 GiB` | 分阶段复用（全程峰值 `17.37 GiB`） | [HF: unsloth/MiniMax-H3-GGUF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) |
+| **`MiniMax-H3-Image`** | 50L DiT (`hidden=5376, ffn=14336`) + 24L ViT Image VAE | `UD-Q4_K_XL` + `FP16` VAE | `minimax_h3_image_pruned-UD-Q4_K_XL.gguf` + `minimax_h3_image_vae_fp16.safetensors` | `12.67 GiB` + `1.1 GiB` | `17,790.8 MiB`（`17.37 / 30.0 GiB`） | [HF: unsloth/MiniMax-H3-Image-GGUF](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) |
+| **`MiniMax-H3` (T2VA)** | 50L FL2VA DiT + 36L ViT Video VAE + BigVGAN Audio VAE | `Q4_K` + `FP16`/`FP32` VAE | `minimax_h3_fl2va_pruned-Q4_K.gguf` + `minimax_h3_video_vae_fp16.safetensors` + `minimax_h3_audio_vae_fp32.safetensors` | `10.64 GiB` + `4.9 GiB` + `578 MiB` | `17,712.3 MiB`（`17.30 / 30.0 GiB`） | [HF: unsloth/MiniMax-H3-GGUF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) |
 
 ---
 
@@ -289,4 +297,69 @@ CV84X6_MULTI_MODE=pp llama-bench -m Qwen3.8-27B-UD-Q4_K_M.gguf -dev CV84X6 -ngl 
 
 # 4. 双芯统一虚拟设备 TP=2（推荐大 Dense 模型 Decode 与合批；附加 CV84X6_FORCE_HOST_XFER=1 可模拟纯 2× PCIe EP）
 CV84X6_MULTI_MODE=tp llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf -dev CV84X6 -ngl 99 -fa 1 -lm none -c 4096 --cache-ram 0 --port 18083
+```
+
+---
+
+## 9. Diffusion 多模态文生图与联合音视频生成实测（`stable-diffusion.cpp`，PR #71）
+
+> **收录口径（PR #71）**：
+> - 基于零改动上游 `stable-diffusion.cpp`（`master-1282-96eeca1`）+ `libggml-cv84x6.so`（ABI v4），全部使用纯拓扑通用原语（Partial NeoX / 多轴 RoPE、无权重/有权重 QK-Norm、解包 V 链直连 `JointAttention`、空洞 `Conv1DGemm + bias`、`Concat2D dim 0/1`、多阶段双向编码器图规划与 Resident BF16 内存池合并回收），`src/`/`include/` **0 模型名硬编码**；
+> - 64GB EVB（`30.0 GiB` NPU ION、`27 GiB` Host RAM）配合 `--offload-to-cpu`（TE → DiT → VAE 分阶段显存复用）与 `--vae-tiling` 全程 **0 OOM、0 NaN/Inf、`post_ion = 0 B`**。
+
+### 9.1 `MiniMax-H3-Image`（文生图：50L Qwen3-VL-32B TE + 50L DiT + 24L ViT Image VAE，6 步 Euler PDD，`seed=42`）
+
+| 分辨率与配置 | TE | DiT 总耗时 / 稳态 `s/it`（加速比） | 24L Image VAE | 端到端 E2E | `peak_ion` / `peak_rss` / `post_ion` | 精度与 `1024 MiB` 投毒校验 |
+|---|---:|---:|---:|---:|---:|---|
+| **`1024×1024` EVB 4c** (`0,1,2,3`, `--vae-tiling`) | `66.08 s`* | `47.63 s` / **`3.76 s/it`** (`3.66–4.01`) | `47.52 s` (49 tiles) | **`166.51 s`** | `17,790.8 MiB` / `22,431.3 MiB` / `0 B` | 投毒 **`exact=True`**（`PSNR=inf dB, SSIM=1.0000, MaxDiff=0`） |
+| `512×512` Host x86_64 CPU | `3.95 s` | `129.01 s` / `21.50 s/it` | `12.19 s` | `146.68 s` | — | 参考基线 |
+| `512×512` EVB 1c (`0`) | `66.11 s` | `47.83 s` / `2.91 s/it` (`1.00×`) | `9.39 s` | `128.57 s` | `17,790.6 MiB` / — / `0 B` | vs 4c `Cos = 0.988206` |
+| `512×512` EVB 2c (`0,1`) | `66.00 s` | `42.30 s` / `1.88 s/it` (`1.55×`) | `9.88 s` | `123.68 s` | `17,790.7 MiB` / — / `0 B` | vs 4c **`PSNR = inf dB`（逐像素一致）** |
+| **`512×512` EVB 4c** (`0,1,2,3`) | `65.79 s` | `38.82 s` / **`1.51 s/it`** (`1.93×`, **`14.3×` vs CPU**) | `9.57 s` | **`119.16 s`** | `17,790.8 MiB` / — / `0 B` | 全链路 374L vs CPU `PSNR=19.47 dB, SSIM=0.8451, Cos=0.9862` |
+
+> *TE 耗时 `66.08 s` 中冷读盘占 `55.14 s`、分片搬运占 `8.31 s`，32B 50L NPU 前向仅约 **`2.6 s`**；单模块对标 Host CPU：24L Image VAE `PSNR = 53.28 dB, Cos = 0.999992, MAE = 0.296/255`，50L DiT 单步 latent `Cos = 0.994402, MAE = 0.0665, nan = 0`。
+
+### 9.2 `MiniMax-H3`（联合音视频 T2VA：50L TE + 50L FL2VA DiT + 36L ViT Video VAE + BigVGAN Audio VAE）
+
+> 测试配置：`512×288`、`22` 帧 @ `24 fps` + `32 kHz` 2 声道立体声音频（`29,333` 采样 / `0.917 s`），8 步 Euler，`seed=42`，`--offload-to-cpu --attn-type flash --vae-tiling`。
+
+| 配置 | TE | FL2VA DiT 总耗时 / 稳态 `s/it`（加速比） | 36L Video VAE (6 tiles) | Audio VAE | 端到端 E2E | `peak_ion` / `peak_rss` / `post_ion` |
+|---|---:|---:|---:|---:|---:|---:|
+| Host x86_64 CPU | `7.10 s` | `641.88 s` / `80.0 s/it` | `293.85 s` | `4.76 s` | `948.49 s` | — |
+| EVB 1c (`0`) | `64.29 s` | `122.10 s` / **`11.17 s/it`** (`1.00×`) | `32.41 s` (`1.00×`) | `63.97 s` | `288.47 s` | `17,707.8 MiB` / `19,086.1 MiB` / `0 B` |
+| EVB 2c (`0,1`) | `64.05 s` | `81.67 s` / **`6.05 s/it`** (`1.85×`) | `19.57 s` (`1.66×`) | `72.88 s` | `244.06 s` | `17,711.4 MiB` / `19,021.8 MiB` / `0 B` |
+| **EVB 4c (`0,1,2,3`)** | `64.22 s` | `65.46 s` / **`4.16 s/it`** (`2.69×`, **`19.2×` vs CPU**) | **`15.10 s`** (`2.15×`, **`19.5×` vs CPU**) | `66.02 s` | **`216.72 s`** (**`4.38×` vs CPU**) | `17,712.3 MiB` / `19,035.3 MiB` / `0 B` |
+| EVB 4c + `1024 MiB` Poison | `64.40 s` | `65.52 s` / `4.07 s/it` | `14.99 s` | `63.90 s` | `215.62 s` | `17,712.3 MiB` / `19,051.4 MiB` / `0 B` |
+
+- **精度与一致性校验（486 层全链路 vs Host CPU）**：
+  - **22 帧视频**：`Mean PSNR = 23.51 dB`（范围 `23.09–24.19 dB`）、`Mean Cos = 0.993709`、`Mean MAE = 8.10/255`；
+  - **立体声音轨**：非静音立体声 `RMS = 0.2574`（CPU 参考 `0.2750`）、`peak = 1.0000`、`nan = 0`，单模块 Audio VAE 对标 `Cos = 0.998365`；
+  - **`CV84X6_POISON_ION_MIB=1024` 一致性**：与干净 4c 运行输出 `.avi`（`746,294 B`）**SHA-256 逐字节完全一致**。
+- **既有扩散模型回归**：SD 1.5 `29.89 s`（`1.77 it/s`，`PSNR = 33.86 dB, Cos = 0.999108`）、Z-Image-Turbo `16.13 s`（`1.20 it/s`）零退化通过。
+
+### 9.3 关键 CLI 调优参数与复现命令
+
+- **强烈建议开启 `--attn-type flash`**：`MiniMax-H3` 的 Video VAE 与 Image VAE 均采用 ViT 架构；开启全局 `--attn-type flash`（而非仅 `--attn-type off,diffusion=flash`）可将 36L Video VAE 6 tiles 耗时由 `437.79 s` 压降至 **`15.10 s`（`29×` 加速）**，且 22 帧视频精度完全一致（`23.51 dB`）。
+
+```bash
+# 1. MiniMax-H3-Image（1024x1024 文生图，6 步 Euler）
+sd-cli \
+  --diffusion-model minimax_h3_image_pruned-UD-Q4_K_XL.gguf \
+  --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
+  --vae minimax_h3_image_vae_fp16.safetensors \
+  -W 1024 -H 1024 --steps 6 --seed 42 \
+  --offload-to-cpu --vae-tiling --attn-type flash \
+  -p "a silver tabby kitten holding a sign that says sd.cpp" \
+  -o minimax_h3_image_1024.png
+
+# 2. MiniMax-H3（512x288 22 帧联合音视频生成 T2VA，8 步 Euler）
+sd-cli -M vid_gen \
+  --diffusion-model minimax_h3_fl2va_pruned-Q4_K.gguf \
+  --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
+  --vae minimax_h3_video_vae_fp16.safetensors \
+  --audio-vae minimax_h3_audio_vae_fp32.safetensors \
+  -W 512 -H 288 --video-frames 22 --fps 24 --steps 8 --seed 42 \
+  --offload-to-cpu --vae-tiling --attn-type flash \
+  -p "a silver tabby cat surfing an ocean wave on a surfboard with sd.cpp written on it" \
+  -o minimax_h3_t2va.avi
 ```

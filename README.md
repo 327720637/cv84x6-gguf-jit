@@ -5,7 +5,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**，在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重），现场 JIT 生成 `1/2/4` 核 TIU/GDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
-> - **非系统依赖全景清单（`libbmlib` 22 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
+> - **非系统依赖全景清单（`libbmlib` 24 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
 > - **演进路线图与 P0/P1/P2/P3 模型生态适配清单** → [TODO.md](TODO.md)
 > - **已测社区模型源链接、单路 / 1–8 路并发性能与精度汇总** → [MODELS.md](MODELS.md)
 > - **给 Code Agent 的架构导览、硬件红线、构建测试与经验沉淀契约** → [AGENTS.md](AGENTS.md)
@@ -16,7 +16,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ## 核心特性
 
-- **零改动对接三大上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）与 `sd-*`（文生图 Diffusion/DiT）。
+- **零改动对接三大上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）与 `sd-*`（文生图与音视频联合生成 Diffusion/DiT）。
 - **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ ViT / Embedding & Rerank 池化图，稳定 `fallback=0`。
 - **零二次量化直通**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `BF16` / `F16` 原生无损重排，全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
 - **高并发连续合批与极速 MoE**：支持 `B=1..8` 跨架构 Continuous Batching（16 无冲突 KV Tag、小批量转置 64-Lane `sMM2`、Unified KV 零串扰），Sparse MoE 具备片上迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码与静态命令复用。
@@ -198,7 +198,7 @@ tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试�
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
 VERSION           唯一版本源（SemVer，当前 1.1.1）
-packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、22 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
+packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、24 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
 AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
 skills/           面向 Code Agent 的代码编写规范、算子适配、性能优化与多 GGML 前端对接实战经验库（随 PR 持续自动沉淀）
