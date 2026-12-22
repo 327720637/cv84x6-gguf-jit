@@ -21,6 +21,7 @@
 namespace cv84x6::backend {
 
 struct WhisperBackendState;
+namespace sd_exec { struct SdRuntimeState; }
 
 struct CachedCgraphLlmEntry {
     const ggml_cgraph* cgraph = nullptr;
@@ -90,6 +91,8 @@ struct BackendContext {
     bool profile = false;
     bool probed_onchip = false;
     bool probed_host = false;
+    // Created lazily, registered only to invalidate cached weights on buffer free.
+    std::shared_ptr<sd_exec::SdRuntimeState> sd_state;
     BackendStats stats;
     ProfileAccum prof;
 

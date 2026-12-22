@@ -1,6 +1,7 @@
 #include "context.hpp"
 #include "buffer.hpp"
 #include "workers.hpp"
+#include "sd.hpp"
 
 #include <cstdio>
 
@@ -31,6 +32,7 @@ BackendContext::BackendContext(DeviceContext& device) : dev_ctx(&device) {
 }
 
 BackendContext::~BackendContext() {
+    sd_exec::release_state(*this);
 #ifdef CV84X6_ENABLE_BMLIB
     if (pending_head_unconsumed) {
         stats.lazy_head_skipped++;

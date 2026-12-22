@@ -1,10 +1,16 @@
-// ============================================================================
-// Pure-DAG Audio / Encoder-Decoder (1D Conv + Bidirectional Encoder +
-// Cross-KV Precompute + Autoregressive Enc-Dec Decoder) 1/2/4-Core Executor
-// Included inside anonymous namespace of src/ggml_backend_cv84x6.cpp.
-// ============================================================================
+#include "whisper.hpp"
+#include "context.hpp"
+#include "conversion.hpp"
+#include "tensor.hpp"
+#include "workers.hpp"
+#include "half_pair.hpp"
 
-#ifdef CV84X6_ENABLE_BMLIB
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace cv84x6::backend {
 
 constexpr uint8_t kTagWhisperPackW = 17u;
 constexpr uint8_t kTagWhisperCrossK = 11u;
@@ -221,6 +227,8 @@ struct WhisperBackendState {
         last_enc_out_ptr = nullptr;
     }
 };
+
+namespace {
 
 inline WhisperBackendState& get_whisper_state(BackendContext& ctx) {
     if (!ctx.whisper_state_owner) {
@@ -576,6 +584,9 @@ void emit_whisper_qkv(MultiCoreCmdBuffer& cmd,
 // ============================================================================
 // Executor 1: Conv1D Stem (2x Conv1D + Bias + GELU on 1/2/4-core NPU)
 // ============================================================================
+
+
+} // namespace
 
 ggml_status execute_matched_conv1d_stem(BackendContext& ctx,
                                              const MatchedConv1dStemGraph& g) {
@@ -1300,6 +1311,8 @@ ggml_status execute_matched_cross_kv(BackendContext& ctx,
 // Reuses persistent ION Cross-KV across all Greedy & Beam Search steps!
 // ============================================================================
 
+namespace {
+
 void lookup_whisper_embedding_row_f32(const uint8_t* raw, ggml_type tp,
                                       uint32_t H, int32_t row_id,
                                       uint32_t max_rows, float* dst) {
@@ -1329,6 +1342,9 @@ void lookup_whisper_embedding_row_f32(const uint8_t* raw, ggml_type tp,
         }
     }
 }
+
+
+} // namespace
 
 ggml_status execute_matched_encdec_decoder(BackendContext& ctx,
                                                 const MatchedEncDecDecoderGraph& g) {
@@ -1848,4 +1864,4 @@ ggml_status execute_matched_encdec_decoder(BackendContext& ctx,
     return GGML_STATUS_SUCCESS;
 }
 
-#endif // CV84X6_ENABLE_BMLIB
+} // namespace cv84x6::backend

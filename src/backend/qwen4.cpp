@@ -1,10 +1,24 @@
-// ============================================================================
-// Qwen4 (qwen4exp) / Generic Hyper-Connections + QSA + PLE Full-Stack Executor
-// Included inside anonymous namespace in src/ggml_backend_cv84x6.cpp to keep
-// core backend edits minimal and merge-friendly.
-// ============================================================================
+#include "qwen4.hpp"
+#include "context.hpp"
+#include "conversion.hpp"
+#include "moe/ops.hpp"
+#include "sampling.hpp"
+#include "sequence.hpp"
+#include "tensor.hpp"
+#include "workers.hpp"
+#include "embedding_rows.hpp"
+#include "expert_gather.hpp"
+#include "qsa_pool.hpp"
+#include "cv84x6/jit_qwen4_primitives.hpp"
 
-#ifdef CV84X6_ENABLE_BMLIB
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <stdexcept>
+
+namespace cv84x6::backend {
+
+namespace {
 
 struct Qwen4ScratchLayout {
     uint64_t hc_res = 0;      // [M, hc * hidden] BF16
@@ -601,6 +615,9 @@ void update_qsa_idx_cache_layer(BackendContext& ctx,
         }
     }
 }
+
+
+} // namespace
 
 ggml_status execute_matched_qwen4_llm_graph(BackendContext& ctx,
                                                  const MatchedLlmGraph& g) {
@@ -4037,4 +4054,4 @@ ggml_status execute_matched_qwen4_llm_graph(BackendContext& ctx,
     return GGML_STATUS_SUCCESS;
 }
 
-#endif // CV84X6_ENABLE_BMLIB
+} // namespace cv84x6::backend
