@@ -110,13 +110,15 @@ struct StaticProgram {
         return std::make_shared<StaticProgram>(upload(rt, cmd, allow_map));
     }
 
-    template<class Commands>
-    static StaticProgram upload(BareRuntime& rt, const Commands& cmd, bool allow_map) {
-        return upload_to(rt, StaticProgramLayout(cmd), allow_map,
-                         [&](const StaticProgramLayout& layout, uint8_t* dst, IonBuffer* ion) {
-            layout.copy_to(cmd, dst);
-            if (ion) ion->flush(0, layout.bytes);
-        });
+    static StaticProgram upload(BareRuntime& rt, const MultiCoreCmdBuffer& cmd, bool allow_map) {
+        return upload_groups(rt, std::array<const MultiCoreCmdBuffer*, 1>{&cmd}, allow_map,
+                             [](size_t, const CoreCmdStream&, uint8_t*) {});
+    }
+
+    template<class Groups>
+    static StaticProgram upload(BareRuntime& rt, const Groups& groups, bool allow_map) {
+        return upload_groups(rt, groups, allow_map,
+                             [](size_t, const CoreCmdStream&, uint8_t*) {});
     }
 
     // BDC and GDMA for a core occupy consecutive whole pages. The worker
@@ -124,37 +126,111 @@ struct StaticProgram {
     template<class Groups, class Relocate>
     static StaticProgram upload_groups(BareRuntime& rt, const Groups& groups, bool allow_map,
                                        WorkerPool& pool, Relocate relocate) {
-        return upload_to(rt, StaticProgramLayout(groups), allow_map,
-                         [&](const StaticProgramLayout& layout, uint8_t* dst, IonBuffer* ion) {
-            pool.run_ncore(rt.num_cores(), [&](uint32_t c) {
-                layout.copy_core_to(groups, dst, c, relocate);
-                if (ion) {
-                    const auto first = layout.request.bdc_cmd_addrs[c];
-                    const auto last = c + 1 == rt.num_cores()
-                        ? layout.bytes : layout.request.bdc_cmd_addrs[c + 1u];
-                    ion->flush(first, last - first);
-                }
-            });
-        });
-    }
-
-private:
-    template<class Write>
-    static StaticProgram upload_to(BareRuntime& rt, StaticProgramLayout layout, bool allow_map, Write write) {
+        StaticProgramLayout layout(groups);
         if (rt.num_cores() != layout.request.num_cores)
             throw std::invalid_argument("program core count mismatch");
         StaticProgram prog;
         prog.storage = rt.alloc_ion(layout.bytes);
         auto* dst = allow_map ? static_cast<uint8_t*>(prog.storage.map()) : nullptr;
         if (dst) {
-            write(layout, dst, &prog.storage);
+            pool.run_ncore(rt.num_cores(), [&](uint32_t c) {
+                layout.copy_core_to(groups, dst, c, relocate);
+                const auto first = layout.request.bdc_cmd_addrs[c];
+                const auto last = c + 1 == rt.num_cores()
+                    ? layout.bytes : layout.request.bdc_cmd_addrs[c + 1u];
+                prog.storage.flush(first, last - first);
+            });
             prog.storage.unmap();
         } else {
-            std::vector<uint8_t> tmp(layout.bytes);
-            write(layout, tmp.data(), nullptr);
-            prog.storage.upload(tmp.data(), tmp.size());
+            stream_upload_unmapped(prog.storage, layout, groups, relocate);
         }
-        prog.request = std::move(layout.request);
+        return finish_program(std::move(prog), std::move(layout.request));
+    }
+
+private:
+    template<class Groups, class Relocate>
+    static StaticProgram upload_groups(BareRuntime& rt, const Groups& groups, bool allow_map,
+                                       Relocate relocate) {
+        StaticProgramLayout layout(groups);
+        if (rt.num_cores() != layout.request.num_cores)
+            throw std::invalid_argument("program core count mismatch");
+        StaticProgram prog;
+        prog.storage = rt.alloc_ion(layout.bytes);
+        auto* dst = allow_map ? static_cast<uint8_t*>(prog.storage.map()) : nullptr;
+        if (dst) {
+            for (uint32_t c = 0; c < layout.request.num_cores; ++c) {
+                layout.copy_core_to(groups, dst, c, relocate);
+            }
+            prog.storage.flush(0, layout.bytes);
+            prog.storage.unmap();
+        } else {
+            stream_upload_unmapped(prog.storage, layout, groups, relocate);
+        }
+        return finish_program(std::move(prog), std::move(layout.request));
+    }
+
+    // Stream-upload command streams to non-mmap (PCIe EP) ION in bounded 4 MiB chunks
+    // so large multi-layer plans never spike Host RAM on low-memory ARM hosts.
+    template<class Groups, class Relocate>
+    static void stream_upload_unmapped(IonBuffer& storage, const StaticProgramLayout& layout,
+                                       const Groups& groups, Relocate relocate) {
+        constexpr size_t kChunkCap = 4ULL * 1024ULL * 1024ULL;
+        std::vector<uint8_t> stage;
+        stage.reserve(std::min(layout.bytes, kChunkCap));
+
+        auto flush_stage = [&](size_t& base_off) {
+            if (!stage.empty()) {
+                storage.upload(stage.data(), stage.size(), base_off);
+                base_off += stage.size();
+                stage.clear();
+            }
+        };
+
+        for (uint32_t c = 0; c < layout.request.num_cores; ++c) {
+            // Stream BDC stream for core c (read-only, no relocation)
+            size_t bdc_off = layout.request.bdc_cmd_addrs[c];
+            stage.clear();
+            for (size_t i = 0; i < groups.size(); ++i) {
+                const auto& core = groups[i]->core(c);
+                const size_t sz = core.bdc_size();
+                if (!sz) continue;
+                if (sz >= kChunkCap) {
+                    flush_stage(bdc_off);
+                    storage.upload(core.bdc_data(), sz, bdc_off);
+                    bdc_off += sz;
+                } else {
+                    if (stage.size() + sz > kChunkCap) flush_stage(bdc_off);
+                    const size_t prev = stage.size();
+                    stage.resize(prev + sz);
+                    std::memcpy(stage.data() + prev, core.bdc_data(), sz);
+                }
+            }
+            flush_stage(bdc_off);
+
+            // Stream GDMA stream for core c (apply per-group relocation in bounded staging buffer)
+            size_t gdma_off = layout.request.gdma_cmd_addrs[c];
+            stage.clear();
+            for (size_t i = 0; i < groups.size(); ++i) {
+                const auto& core = groups[i]->core(c);
+                const size_t sz = core.gdma_size();
+                if (!sz) continue;
+                if (!stage.empty() && stage.size() + sz > kChunkCap) {
+                    flush_stage(gdma_off);
+                }
+                const size_t prev = stage.size();
+                stage.resize(prev + sz);
+                std::memcpy(stage.data() + prev, core.gdma_data(), sz);
+                relocate(i, core, stage.data() + prev);
+                if (stage.size() >= kChunkCap) {
+                    flush_stage(gdma_off);
+                }
+            }
+            flush_stage(gdma_off);
+        }
+    }
+
+    static StaticProgram finish_program(StaticProgram prog, MultiFullnetRequest req) {
+        prog.request = std::move(req);
         for (uint32_t c = 0; c < prog.request.num_cores; ++c) {
             prog.request.bdc_cmd_addrs[c] += prog.storage.device_addr();
             prog.request.gdma_cmd_addrs[c] += prog.storage.device_addr();

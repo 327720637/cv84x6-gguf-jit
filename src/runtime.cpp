@@ -1,14 +1,18 @@
 #include "cv84x6/runtime.hpp"
+#include "parallel.hpp"
+#include "bf16_neon.hpp"
 
 #include "bmlib_runtime.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 
 // Bare libbmlib multi-core launch, core affinity & per-core sync symbols (ZERO libbmrt dependency)
@@ -174,6 +178,14 @@ void IonBuffer::release() {
     size_ = 0;
     mapped_ptr_ = nullptr;
     std::memset(mem_storage_, 0, sizeof(mem_storage_));
+}
+
+int IonBuffer::dev_id() const noexcept {
+    return device_ ? device_->dev_id : -1;
+}
+
+bool IonBuffer::supports_mmap() const noexcept {
+    return device_ ? device_->supports_mmap : false;
 }
 
 void* IonBuffer::map() {
@@ -691,6 +703,453 @@ bool BareRuntime::query_ion_memory(size_t& free_bytes, size_t& total_bytes) cons
     total_bytes = static_cast<size_t>(st.mem_total);
     free_bytes = static_cast<size_t>(st.mem_avail);
     return true;
+}
+
+// ============================================================================
+// DeviceLink & MultiDeviceGroup
+// ============================================================================
+
+void bf16_add_inplace(uint16_t* dst, const uint16_t* src, size_t n_elems) noexcept {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n_elems; i += 8u) {
+        const uint16x8_t a16 = vld1q_u16(dst + i);
+        const uint16x8_t b16 = vld1q_u16(src + i);
+        const float32x4_t a_lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(a16), 16));
+        const float32x4_t b_lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b16), 16));
+        const float32x4_t a_hi = vreinterpretq_f32_u32(vshll_high_n_u16(a16, 16));
+        const float32x4_t b_hi = vreinterpretq_f32_u32(vshll_high_n_u16(b16, 16));
+        const uint16x4_t r_lo = detail::round_bf16(vaddq_f32(a_lo, b_lo));
+        const uint16x4_t r_hi = detail::round_bf16(vaddq_f32(a_hi, b_hi));
+        vst1q_u16(dst + i, vcombine_u16(r_lo, r_hi));
+    }
+#endif
+    for (; i < n_elems; ++i) {
+        dst[i] = f32_to_bf16(bf16_to_f32(dst[i]) + bf16_to_f32(src[i]));
+    }
+}
+
+namespace {
+
+void bf16_add_into(uint16_t* dst, const uint16_t* a, const uint16_t* b, size_t n_elems) noexcept {
+    size_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n_elems; i += 8u) {
+        const uint16x8_t a16 = vld1q_u16(a + i);
+        const uint16x8_t b16 = vld1q_u16(b + i);
+        const float32x4_t a_lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(a16), 16));
+        const float32x4_t b_lo = vreinterpretq_f32_u32(vshll_n_u16(vget_low_u16(b16), 16));
+        const float32x4_t a_hi = vreinterpretq_f32_u32(vshll_high_n_u16(a16, 16));
+        const float32x4_t b_hi = vreinterpretq_f32_u32(vshll_high_n_u16(b16, 16));
+        const uint16x4_t r_lo = detail::round_bf16(vaddq_f32(a_lo, b_lo));
+        const uint16x4_t r_hi = detail::round_bf16(vaddq_f32(a_hi, b_hi));
+        vst1q_u16(dst + i, vcombine_u16(r_lo, r_hi));
+    }
+#endif
+    for (; i < n_elems; ++i) {
+        dst[i] = f32_to_bf16(bf16_to_f32(a[i]) + bf16_to_f32(b[i]));
+    }
+}
+
+void validate_copy_bounds(const IonBuffer& dst, size_t dst_off,
+                          const IonBuffer& src, size_t src_off,
+                          size_t bytes) {
+    if (!dst.valid() || !src.valid()) {
+        throw std::runtime_error("DeviceLink::copy_d2d on invalid IonBuffer");
+    }
+    if (dst_off > dst.size() || bytes > dst.size() - dst_off ||
+        src_off > src.size() || bytes > src.size() - src_off) {
+        throw std::out_of_range("DeviceLink::copy_d2d range exceeds IonBuffer size");
+    }
+}
+
+} // namespace
+
+DeviceLink::DeviceLink(bool force_host_xfer) : force_host_xfer_(force_host_xfer) {}
+
+TransferPath DeviceLink::copy_d2d(IonBuffer& dst, size_t dst_off,
+                                  IonBuffer& src, size_t src_off,
+                                  size_t bytes) {
+    validate_copy_bounds(dst, dst_off, src, src_off, bytes);
+    const TransferPath path = select_transfer_path(
+        src.dev_id(), src.supports_mmap(), dst.dev_id(), dst.supports_mmap(), force_host_xfer_);
+    if (bytes == 0) return path;
+
+    if (path == TransferPath::SameDeviceD2d) {
+        dst.copy_from(src, dst_off, src_off, bytes);
+        stats_.d2d_copies.fetch_add(1u, std::memory_order_relaxed);
+        stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+        return TransferPath::SameDeviceD2d;
+    }
+
+    if (path == TransferPath::DirectMmapDma) {
+        // Fast path: reuse mmap virtual address of whichever endpoint supports ION mmap
+        // directly in the peer's bm_memcpy_s2d / bm_memcpy_d2s (zero Host bounce).
+        if (src.supports_mmap()) {
+            void* smap = src.map();
+            if (smap != nullptr) {
+                src.invalidate(src_off, bytes);
+                dst.upload(static_cast<const uint8_t*>(smap) + src_off, bytes, dst_off);
+                stats_.direct_copies.fetch_add(1u, std::memory_order_relaxed);
+                stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+                return TransferPath::DirectMmapDma;
+            }
+        }
+        if (dst.supports_mmap()) {
+            void* dmap = dst.map();
+            if (dmap != nullptr) {
+                src.download(static_cast<uint8_t*>(dmap) + dst_off, bytes, src_off);
+                dst.flush(dst_off, bytes);
+                stats_.direct_copies.fetch_add(1u, std::memory_order_relaxed);
+                stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+                return TransferPath::DirectMmapDma;
+            }
+        }
+    }
+
+    // Generic Host-staging path (pure 2x/Nx PCIe EP or CV84X6_FORCE_HOST_XFER=1).
+    // Strictly bounded staging memory (<= 2x kStagingChunkBytes) to prevent Host RAM OOM.
+    std::lock_guard<std::mutex> lk(staging_mu_);
+    const size_t chunk = std::min(bytes, kStagingChunkBytes);
+    if (staging_a_.size() < chunk) staging_a_.resize(chunk);
+    if (bytes <= kStagingChunkBytes) {
+        src.download(staging_a_.data(), bytes, src_off);
+        dst.upload(staging_a_.data(), bytes, dst_off);
+    } else {
+        if (staging_b_.size() < chunk) staging_b_.resize(chunk);
+        uint8_t* bufs[2] = {staging_a_.data(), staging_b_.data()};
+        size_t cur_idx = 0;
+        size_t first_len = std::min(chunk, bytes);
+        src.download(bufs[cur_idx], first_len, src_off);
+        size_t up_off = 0;
+        size_t down_off = first_len;
+        while (up_off < bytes) {
+            const size_t up_len = std::min(chunk, bytes - up_off);
+            const size_t next_idx = cur_idx ^ 1u;
+            const size_t down_len = (down_off < bytes) ? std::min(chunk, bytes - down_off) : 0u;
+            std::exception_ptr dl_err;
+            std::thread dl_thr;
+            if (down_len > 0) {
+                dl_thr = std::thread([&]() {
+                    try {
+                        src.download(bufs[next_idx], down_len, src_off + down_off);
+                    } catch (...) {
+                        dl_err = std::current_exception();
+                    }
+                });
+            }
+            std::exception_ptr up_err;
+            try {
+                dst.upload(bufs[cur_idx], up_len, dst_off + up_off);
+            } catch (...) {
+                up_err = std::current_exception();
+            }
+            if (dl_thr.joinable()) dl_thr.join();
+            if (up_err) std::rethrow_exception(up_err);
+            if (dl_err) std::rethrow_exception(dl_err);
+            up_off += up_len;
+            down_off += down_len;
+            cur_idx = next_idx;
+        }
+    }
+    stats_.host_copies.fetch_add(1u, std::memory_order_relaxed);
+    stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+    return TransferPath::HostStaging;
+}
+
+TransferPath DeviceLink::copy_d2d(IonBuffer& dst, size_t dst_off,
+                                  const IonBuffer& src, size_t src_off,
+                                  size_t bytes) {
+    validate_copy_bounds(dst, dst_off, src, src_off, bytes);
+    const bool src_has_mmap = src.supports_mmap() && src.mapped_ptr() != nullptr;
+    const TransferPath path = select_transfer_path(
+        src.dev_id(), src_has_mmap, dst.dev_id(), dst.supports_mmap(), force_host_xfer_);
+    if (bytes == 0) return path;
+
+    if (path == TransferPath::SameDeviceD2d) {
+        dst.copy_from(src, dst_off, src_off, bytes);
+        stats_.d2d_copies.fetch_add(1u, std::memory_order_relaxed);
+        stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+        return TransferPath::SameDeviceD2d;
+    }
+
+    if (path == TransferPath::DirectMmapDma) {
+        if (src_has_mmap) {
+            src.invalidate(src_off, bytes);
+            dst.upload(static_cast<const uint8_t*>(src.mapped_ptr()) + src_off, bytes, dst_off);
+            stats_.direct_copies.fetch_add(1u, std::memory_order_relaxed);
+            stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+            return TransferPath::DirectMmapDma;
+        }
+        if (dst.supports_mmap()) {
+            void* dmap = dst.map();
+            if (dmap != nullptr) {
+                src.download(static_cast<uint8_t*>(dmap) + dst_off, bytes, src_off);
+                dst.flush(dst_off, bytes);
+                stats_.direct_copies.fetch_add(1u, std::memory_order_relaxed);
+                stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+                return TransferPath::DirectMmapDma;
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(staging_mu_);
+    const size_t chunk = std::min(bytes, kStagingChunkBytes);
+    if (staging_a_.size() < chunk) staging_a_.resize(chunk);
+    for (size_t done = 0; done < bytes; done += chunk) {
+        const size_t cur = std::min(chunk, bytes - done);
+        src.download(staging_a_.data(), cur, src_off + done);
+        dst.upload(staging_a_.data(), cur, dst_off + done);
+    }
+    stats_.host_copies.fetch_add(1u, std::memory_order_relaxed);
+    stats_.bytes_transferred.fetch_add(bytes, std::memory_order_relaxed);
+    return TransferPath::HostStaging;
+}
+
+TransferPath DeviceLink::allreduce_bf16_sum(IonBuffer* const* bufs,
+                                            const size_t* offs,
+                                            size_t n_devs,
+                                            size_t n_elems) {
+    if (n_devs <= 1u || n_elems == 0u) return TransferPath::SameDeviceD2d;
+    if (!bufs || !offs) {
+        throw std::invalid_argument("DeviceLink::allreduce_bf16_sum null pointer argument");
+    }
+    const size_t total_bytes = n_elems * sizeof(uint16_t);
+    for (size_t r = 0; r < n_devs; ++r) {
+        if (!bufs[r] || !bufs[r]->valid()) {
+            throw std::runtime_error("DeviceLink::allreduce_bf16_sum invalid IonBuffer at rank " +
+                                     std::to_string(r));
+        }
+        if (offs[r] > bufs[r]->size() || total_bytes > bufs[r]->size() - offs[r]) {
+            throw std::out_of_range("DeviceLink::allreduce_bf16_sum exceeds IonBuffer at rank " +
+                                    std::to_string(r));
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(staging_mu_);
+
+    // Reuse a persistent 4-worker pool for parallel NEON BF16 reduction on large Prefill payloads.
+    static detail::WorkerPool ar_pool;
+    auto parallel_bf16_add = [&](uint16_t* dst, const uint16_t* src, size_t n, bool in_place) {
+        if (n >= 32768u) {
+            ar_pool.parallel_for(n, 8192u, [&](size_t b, size_t e) {
+                if (in_place) {
+                    bf16_add_inplace(dst + b, src + b, e - b);
+                } else {
+                    bf16_add_into(dst + b, src + b, dst + b, e - b);
+                }
+            }, 4u);
+        } else if (in_place) {
+            bf16_add_inplace(dst, src, n);
+        } else {
+            bf16_add_into(dst, src, dst, n);
+        }
+    };
+
+    // Fast path for N == 2 when one endpoint supports ION mmap and Host staging is not forced:
+    // Single-shot DMA + 4-core NEON reduction up to 2 MiB (zero per-tile thread creation).
+    constexpr size_t kFastDirectElems = 1048576u; // 2 MiB
+    if (n_devs == 2u && !force_host_xfer_ &&
+        (bufs[0]->supports_mmap() || bufs[1]->supports_mmap())) {
+        const size_t m_rank = bufs[0]->supports_mmap() ? 0u : 1u;
+        const size_t p_rank = m_rank ^ 1u;
+        void* m_ptr_raw = bufs[m_rank]->map();
+        if (m_ptr_raw != nullptr) {
+            auto* m_base = reinterpret_cast<uint16_t*>(
+                static_cast<uint8_t*>(m_ptr_raw) + offs[m_rank]);
+            if (ar_staging_.size() < 2u) ar_staging_.resize(2u);
+            const size_t tile = std::min(n_elems, kFastDirectElems);
+            if (ar_staging_[0].size() < tile) ar_staging_[0].resize(tile);
+
+            if (n_elems <= kFastDirectElems) {
+                bufs[p_rank]->download(ar_staging_[0].data(), total_bytes, offs[p_rank]);
+                bufs[m_rank]->invalidate(offs[m_rank], total_bytes);
+                parallel_bf16_add(m_base, ar_staging_[0].data(), n_elems, m_rank == 0u);
+                bufs[m_rank]->flush(offs[m_rank], total_bytes);
+                bufs[p_rank]->upload(m_base, total_bytes, offs[p_rank]);
+            } else {
+                bufs[m_rank]->invalidate(offs[m_rank], total_bytes);
+                for (size_t done = 0; done < n_elems; done += tile) {
+                    const size_t cur_len = std::min(tile, n_elems - done);
+                    const size_t cur_b = cur_len * sizeof(uint16_t);
+                    const size_t byte_off = done * sizeof(uint16_t);
+                    bufs[p_rank]->download(ar_staging_[0].data(), cur_b, offs[p_rank] + byte_off);
+                    parallel_bf16_add(m_base + done, ar_staging_[0].data(), cur_len, m_rank == 0u);
+                    bufs[m_rank]->flush(offs[m_rank] + byte_off, cur_b);
+                    bufs[p_rank]->upload(m_base + done, cur_b, offs[p_rank] + byte_off);
+                }
+            }
+            stats_.allreduces.fetch_add(1u, std::memory_order_relaxed);
+            stats_.direct_copies.fetch_add(2u, std::memory_order_relaxed);
+            stats_.bytes_transferred.fetch_add(total_bytes * 2u, std::memory_order_relaxed);
+            return TransferPath::DirectMmapDma;
+        }
+    }
+
+    // Generic N-device Host-staging AllReduce (pure 2x/Nx PCIe EP or CV84X6_FORCE_HOST_XFER=1).
+    // Bounded per-tile staging + parallel d2s / deterministic rank-ordered sum / parallel s2d.
+    if (ar_staging_.size() < n_devs) ar_staging_.resize(n_devs);
+    const size_t tile = std::min(n_elems, kAllReduceChunkElems);
+    for (size_t r = 0; r < n_devs; ++r) {
+        if (ar_staging_[r].size() < tile) ar_staging_[r].resize(tile);
+    }
+
+    for (size_t off_e = 0; off_e < n_elems; off_e += tile) {
+        const size_t cur_e = std::min(tile, n_elems - off_e);
+        const size_t cur_b = cur_e * sizeof(uint16_t);
+        const size_t byte_off = off_e * sizeof(uint16_t);
+
+        // Parallel d2s across ranks 0..N-1 (rank 0 on caller thread)
+        std::vector<std::exception_ptr> errs(n_devs);
+        std::vector<std::thread> thrs;
+        thrs.reserve(n_devs - 1u);
+        for (size_t r = 1u; r < n_devs; ++r) {
+            thrs.emplace_back([&, r]() {
+                try {
+                    bufs[r]->download(ar_staging_[r].data(), cur_b, offs[r] + byte_off);
+                } catch (...) {
+                    errs[r] = std::current_exception();
+                }
+            });
+        }
+        try {
+            bufs[0]->download(ar_staging_[0].data(), cur_b, offs[0] + byte_off);
+        } catch (...) {
+            errs[0] = std::current_exception();
+        }
+        for (auto& t : thrs) t.join();
+        for (auto& e : errs) {
+            if (e) std::rethrow_exception(e);
+        }
+
+        // Deterministic left-to-right FP32-accumulated BF16 reduction (rank 0 + rank 1 + ... + rank N-1)
+        for (size_t r = 1u; r < n_devs; ++r) {
+            bf16_add_inplace(ar_staging_[0].data(), ar_staging_[r].data(), cur_e);
+        }
+
+        // Parallel s2d broadcast across ranks 0..N-1
+        thrs.clear();
+        std::fill(errs.begin(), errs.end(), std::exception_ptr{});
+        for (size_t r = 1u; r < n_devs; ++r) {
+            thrs.emplace_back([&, r]() {
+                try {
+                    bufs[r]->upload(ar_staging_[0].data(), cur_b, offs[r] + byte_off);
+                } catch (...) {
+                    errs[r] = std::current_exception();
+                }
+            });
+        }
+        try {
+            bufs[0]->upload(ar_staging_[0].data(), cur_b, offs[0] + byte_off);
+        } catch (...) {
+            errs[0] = std::current_exception();
+        }
+        for (auto& t : thrs) t.join();
+        for (auto& e : errs) {
+            if (e) std::rethrow_exception(e);
+        }
+    }
+
+    stats_.allreduces.fetch_add(1u, std::memory_order_relaxed);
+    stats_.host_copies.fetch_add(n_devs * 2u, std::memory_order_relaxed);
+    stats_.bytes_transferred.fetch_add(total_bytes * n_devs * 2u, std::memory_order_relaxed);
+    return TransferPath::HostStaging;
+}
+
+MultiDeviceGroup::MultiDeviceGroup(std::vector<BareRuntime*> runtimes, bool force_host_xfer)
+    : runtimes_(std::move(runtimes)),
+      link_(force_host_xfer),
+      state_(std::make_unique<WorkerState>()) {
+    if (runtimes_.empty()) {
+        throw std::invalid_argument("MultiDeviceGroup requires at least one BareRuntime");
+    }
+    for (BareRuntime* rt : runtimes_) {
+        if (!rt) {
+            throw std::invalid_argument("MultiDeviceGroup contains null BareRuntime");
+        }
+    }
+    state_->exceptions.resize(runtimes_.size());
+    if (runtimes_.size() > 1u) {
+        workers_.reserve(runtimes_.size() - 1u);
+        for (size_t rank = 1u; rank < runtimes_.size(); ++rank) {
+            workers_.emplace_back([st = state_.get(), rank]() {
+                uint64_t seen = 0;
+                for (;;) {
+                    const std::function<void(size_t)>* fn = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lk(st->mu);
+                        st->cv_start.wait(lk, [&]() { return st->stop || st->epoch > seen; });
+                        if (st->stop) return;
+                        seen = st->epoch;
+                        fn = st->active_fn;
+                    }
+                    std::exception_ptr err;
+                    try {
+                        (*fn)(rank);
+                    } catch (...) {
+                        err = std::current_exception();
+                    }
+                    {
+                        std::lock_guard<std::mutex> lk(st->mu);
+                        st->exceptions[rank] = err;
+                        if (++st->done_count + 1u == st->exceptions.size()) {
+                            st->cv_done.notify_one();
+                        }
+                    }
+                }
+            });
+        }
+    }
+}
+
+MultiDeviceGroup::~MultiDeviceGroup() {
+    if (state_) {
+        {
+            std::lock_guard<std::mutex> lk(state_->mu);
+            state_->stop = true;
+        }
+        state_->cv_start.notify_all();
+    }
+    for (auto& t : workers_) {
+        if (t.joinable()) t.join();
+    }
+}
+
+void MultiDeviceGroup::parallel_run(const std::function<void(size_t rank)>& fn) {
+    if (runtimes_.size() == 1u) {
+        fn(0u);
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lk(state_->mu);
+        state_->active_fn = &fn;
+        state_->done_count = 0;
+        std::fill(state_->exceptions.begin(), state_->exceptions.end(), std::exception_ptr{});
+        ++state_->epoch;
+    }
+    state_->cv_start.notify_all();
+
+    std::exception_ptr err0;
+    try {
+        fn(0u);
+    } catch (...) {
+        err0 = std::current_exception();
+    }
+
+    {
+        std::unique_lock<std::mutex> lk(state_->mu);
+        state_->cv_done.wait(lk, [&]() { return state_->done_count + 1u == runtimes_.size(); });
+        state_->active_fn = nullptr;
+        state_->exceptions[0] = err0;
+    }
+
+    for (auto& e : state_->exceptions) {
+        if (e) std::rethrow_exception(e);
+    }
+}
+
+void MultiDeviceGroup::sync_all() {
+    parallel_run([&](size_t r) { runtimes_[r]->sync_if_inflight(); });
 }
 
 } // namespace cv84x6

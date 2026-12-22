@@ -50,7 +50,7 @@ CachedMoePrefillAttnPlan* MoeRequest::union_plan(const UnionConfig& config, cons
         built.fa_n_streams = g.M;
         built.fa_per_stream_kv_read = config.per_stream_read;
         built.fa_per_token_kv_write = true;
-        built.has_head = true;
+        built.has_head = g.has_output_norm && g.has_lm_head;
         built.attn_router_cmds.resize(n_layers);
         built.shexp_cmds.resize(n_layers);
         built.cb_tails.resize(n_layers);
@@ -103,14 +103,16 @@ CachedMoePrefillAttnPlan* MoeRequest::union_plan(const UnionConfig& config, cons
             }
         }
 
-        BufferContext* hb = nullptr;
-        RepackedTensorInfo hmeta;
-        if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
-            return nullptr;
+        if (built.has_head) {
+            BufferContext* hb = nullptr;
+            RepackedTensorInfo hmeta;
+            if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
+                return nullptr;
+            }
+            auto hc = nextn.head_config(hmeta, g.M, nlayout.hidden, nlayout.norm);
+            MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
+            built.head_cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
         }
-        auto hc = nextn.head_config(hmeta, g.M, nlayout.hidden, nlayout.norm);
-        MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
-        built.head_cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);
 
         auto ins = ctx.moe_prefill_plans.emplace(plan_key, std::move(built));
         ctx.moe_prefill_lru.push_back(plan_key);
@@ -150,7 +152,9 @@ ggml_status MoeRequest::union_decode() {
     ctx.ensure_ion(ctx.neuron_ion, static_cast<size_t>(moe_base + plan->moe_scratch.total_bytes));
     ctx.ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
     ctx.ensure_ion(ctx.router_ion, route_bytes);
-    ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
+    if (plan->has_head) {
+        ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
+    }
     ctx.last_mask_kv_bucket = 0;
 
     write_decode_input(plan->neuron_layout);
@@ -388,8 +392,10 @@ ggml_status MoeRequest::union_decode() {
             submit(mreq);
         } else if (i + 1u < n_layers) {
             submit_pair(mreq, [&] { return make_cb_attn_req(i + 1u); });
-        } else {
+        } else if (plan->has_head) {
             submit_pair(mreq, [&] { return nextn.head_request(plan->head_cmd); });
+        } else {
+            submit(mreq);
         }
         if (do_prof) tp_npu += now_ms() - tn0;
     }

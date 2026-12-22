@@ -629,6 +629,10 @@ static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         }
     }
 
+    if (cfg.skip_post_attn_res_norm) {
+        return;
+    }
+
     // 4b. Optional post-attention RMSNorm (4-Norm sandwich): proj_tmp -> proj_tmp
     if (cfg.has_attn_post_norm) {
         RmsNormConfig rn;
@@ -726,6 +730,31 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
         return m;
     };
+
+    if (cfg.ffn_starts_with_res_norm) {
+        if (!cfg.skip_start_barrier) {
+            cmd.emit_all_cores_barrier(next_msg());
+        }
+        ResidualRmsNormConfig rrn;
+        rrn.M = cfg.M;
+        rrn.hidden = cfg.hidden_size;
+        rrn.eps = cfg.rms_eps;
+        rrn.tag_a = kTagActNeuron;
+        rrn.tag_b = kTagActNeuron;
+        rrn.tag_weight = kTagLayerWeights;
+        rrn.tag_hidden_out = kTagActNeuron;
+        rrn.tag_norm_out = kTagActNeuron;
+        rrn.offset_a = cfg.neuron.hidden;
+        rrn.offset_b = cfg.neuron.proj_tmp;
+        rrn.offset_weight = cfg.weights.ffn_norm_w;
+        rrn.offset_hidden_out = cfg.neuron.hidden;
+        rrn.offset_norm_out = cfg.neuron.norm;
+        rrn.weight_role = PatchRole::Weight;
+        rrn.patch_slot_id = kSlotFfnNormW;
+        rrn.emit_end_barrier = true;
+        rrn.barrier_msg_id = next_msg();
+        emit_residual_rmsnorm_4core(cmd, rrn);
+    }
 
     const auto emit_linear = layer_projection(cmd, cfg, next_msg);
 

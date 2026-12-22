@@ -45,7 +45,7 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
         pcfg.M = g.M;
         pcfg.kv_bucket = kv_bucket;
         pcfg.max_seq = batch.max_seq;
-        pcfg.fuse_head = true;
+        pcfg.fuse_head = g.has_output_norm && g.has_lm_head;
         pcfg.index_streams = compact.rows;
         pcfg.fa_n_streams = g.M;
         pcfg.fa_per_token_kv_write = per_token_write;
@@ -73,29 +73,37 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
     if (prof && is_dec_fast) ctx.prof.dec_plan_us += us_since(tp_plan);
 
     auto tp_up = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool has_head = g.has_output_norm && g.has_lm_head;
     ctx.ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
     ctx.ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-    ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
+    if (has_head) {
+        ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t));
+    }
 
     // Write BF16 hidden states [B, hidden_size] directly into mapped neuron_ion (zero S2D ioctl!)
     const size_t tok_bytes = static_cast<size_t>(g.M) * g.hidden_size * sizeof(uint16_t);
-    uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-    if (mapped_neuron) {
-        auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
-        if (batch.input.use_fused_get_rows) {
-            dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, batch.input.tok_ids_ptr, g.M,
-                                      g.hidden_size, g.tok_embd_scale, dst_bf16);
-        } else {
-            std::memcpy(dst_bf16, ctx.host_bf16_in.data(), tok_bytes);
-        }
-        ctx.neuron_ion.flush(plan->neuron_layout.hidden, tok_bytes);
+    if (ctx.use_stage_in_ion) {
+        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, tok_bytes);
+        rt->sync_all();
     } else {
-        if (batch.input.use_fused_get_rows) {
-            ctx.host_bf16_in.resize(static_cast<size_t>(g.M) * g.hidden_size);
-            dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, batch.input.tok_ids_ptr, g.M,
-                                      g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
+        uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (mapped_neuron) {
+            auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
+            if (batch.input.use_fused_get_rows) {
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, batch.input.tok_ids_ptr, g.M,
+                                          g.hidden_size, g.tok_embd_scale, dst_bf16);
+            } else {
+                std::memcpy(dst_bf16, ctx.host_bf16_in.data(), tok_bytes);
+            }
+            ctx.neuron_ion.flush(plan->neuron_layout.hidden, tok_bytes);
+        } else {
+            if (batch.input.use_fused_get_rows) {
+                ctx.host_bf16_in.resize(static_cast<size_t>(g.M) * g.hidden_size);
+                dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, batch.input.tok_ids_ptr, g.M,
+                                          g.hidden_size, g.tok_embd_scale, ctx.host_bf16_in.data());
+            }
+            ctx.neuron_ion.upload(ctx.host_bf16_in.data(), tok_bytes, plan->neuron_layout.hidden);
         }
-        ctx.neuron_ion.upload(ctx.host_bf16_in.data(), tok_bytes, plan->neuron_layout.hidden);
     }
     if (prof && is_dec_fast) {
         ctx.prof.dec_embd_us += us_since(tp_up);
@@ -243,7 +251,9 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
     req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     bind_recurrent(req);
-    req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+    if (has_head) {
+        req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+    }
     plan->cmd.fill_request(req);
 
     auto tp_npu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -263,9 +273,14 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
     }
 
     auto tp_post = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    nextn.publish(plan->neuron_layout);
-
-    nextn.ready(NextTokenRows::HeadPolicy::Dense);
+    if (has_head) {
+        nextn.publish(plan->neuron_layout);
+        nextn.ready(NextTokenRows::HeadPolicy::Dense);
+    } else if (ctx.stage_output_keep_in_ion) {
+        ctx.stage_out_hidden_off = plan->neuron_layout.hidden;
+    } else if (g.final_hidden_tensor != nullptr) {
+        nextn.write_stage_hidden_from_ion(plan->neuron_layout, g.M);
+    }
     if (prof) {
         if (is_single_seq_verify) {
             ctx.prof.verify_total_us += us_since(tp_vtot);

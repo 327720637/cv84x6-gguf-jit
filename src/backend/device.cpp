@@ -15,14 +15,28 @@ const CoreTopology& DeviceContext::resolve_topology_locked() {
             std::fflush(stderr);
             std::exit(1);
         }
-        desc_str = "Sophgo CV84X6 " + std::to_string(topo.num_cores) + "-Core NPU";
-        if (topo.explicit_binding) {
-            desc_str += " " + topo.to_string();
-        }
-        if (mode == DeviceMode::PcieEp) {
-            desc_str += " [PCIe EP, dev " + std::to_string(dev_id) + "]";
-        } else if (mode == DeviceMode::Soc) {
-            desc_str += " [SoC, dev " + std::to_string(dev_id) + "]";
+        desc_str = "Sophgo CV84X6 ";
+        if (is_multi_virtual && !multi_sub_devs.empty()) {
+            const char* mlabel = (multi_mode == MultiChipMode::Pp) ? "PP"
+                               : (multi_mode == MultiChipMode::Tp) ? "TP"
+                                                                   : "AUTO";
+            desc_str += std::to_string(multi_sub_devs.size()) + "x" +
+                        std::to_string(topo.num_cores) + "-Core NPU [Multi-Chip " + mlabel + ", devs ";
+            for (size_t i = 0; i < multi_dev_ids.size(); ++i) {
+                if (i > 0) desc_str += ",";
+                desc_str += std::to_string(multi_dev_ids[i]);
+            }
+            desc_str += "]";
+        } else {
+            desc_str += std::to_string(topo.num_cores) + "-Core NPU";
+            if (topo.explicit_binding) {
+                desc_str += " " + topo.to_string();
+            }
+            if (mode == DeviceMode::PcieEp) {
+                desc_str += " [PCIe EP, dev " + std::to_string(dev_id) + "]";
+            } else if (mode == DeviceMode::Soc) {
+                desc_str += " [SoC, dev " + std::to_string(dev_id) + "]";
+            }
         }
         desc_str += " (GGUF-JIT)";
         topo_resolved = true;
@@ -37,6 +51,19 @@ const char* DeviceContext::description() {
 }
 
 bool DeviceContext::query_memory(size_t& free_bytes, size_t& total_bytes) {
+    if (is_multi_virtual && !multi_sub_devs.empty()) {
+        size_t sum_free = 0;
+        size_t sum_total = 0;
+        for (const auto& sub : multi_sub_devs) {
+            size_t sf = 0, st = 0;
+            if (!sub->query_memory(sf, st)) return false;
+            sum_free += sf;
+            sum_total += st;
+        }
+        free_bytes = sum_free;
+        total_bytes = sum_total;
+        return true;
+    }
 #ifdef CV84X6_ENABLE_BMLIB
     std::lock_guard<std::mutex> lk(mu);
     if (rt) {
@@ -51,7 +78,35 @@ bool DeviceContext::query_memory(size_t& free_bytes, size_t& total_bytes) {
 }
 
 #ifdef CV84X6_ENABLE_BMLIB
+MultiDeviceGroup* DeviceContext::ensure_multi_group() {
+    if (!is_multi_virtual || multi_sub_devs.empty()) return nullptr;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!multi_group && !rt_init_failed) {
+        try {
+            std::vector<BareRuntime*> rts;
+            rts.reserve(multi_sub_devs.size());
+            for (auto& sub : multi_sub_devs) {
+                BareRuntime* srt = sub->ensure_runtime();
+                if (!srt) {
+                    rt_init_failed = true;
+                    return nullptr;
+                }
+                rts.push_back(srt);
+            }
+            multi_group = std::make_unique<MultiDeviceGroup>(std::move(rts), force_host_xfer_env());
+        } catch (const std::exception& e) {
+            rt_init_failed = true;
+            std::fprintf(stderr, "[cv84x6-ggml] MultiDeviceGroup init failed: %s\n", e.what());
+        }
+    }
+    return multi_group.get();
+}
+
 BareRuntime* DeviceContext::ensure_runtime() {
+    if (is_multi_virtual && !multi_sub_devs.empty()) {
+        if (!ensure_multi_group()) return nullptr;
+        return multi_sub_devs[0]->ensure_runtime();
+    }
     std::lock_guard<std::mutex> lk(mu);
     if (!rt && !rt_init_failed) {
         const CoreTopology t = resolve_topology_locked();

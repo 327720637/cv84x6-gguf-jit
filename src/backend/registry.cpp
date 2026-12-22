@@ -31,8 +31,12 @@ void cv84x6_backend_synchronize(ggml_backend_t backend) {
 #ifdef CV84X6_ENABLE_BMLIB
     if (backend && backend->context) {
         auto* bctx = static_cast<BackendContext*>(backend->context);
-        if (bctx->dev_ctx && bctx->dev_ctx->rt) {
-            bctx->dev_ctx->rt->sync_if_inflight();
+        if (bctx->dev_ctx) {
+            if (bctx->dev_ctx->multi_group) {
+                bctx->dev_ctx->multi_group->sync_all();
+            } else if (bctx->dev_ctx->rt) {
+                bctx->dev_ctx->rt->sync_if_inflight();
+            }
         }
     }
 #else
@@ -276,8 +280,14 @@ struct RegistryState {
 
     RegistryState() {
         std::optional<int> override_id;
+        MultiChipMode multi_mode = MultiChipMode::None;
+        std::optional<std::string> multi_devs_raw;
         try {
             override_id = parse_device_id_env();
+            multi_mode = parse_multi_mode_env();
+            if (const char* md = std::getenv("CV84X6_MULTI_DEVICES"); md && md[0] != '\0') {
+                multi_devs_raw = std::string(md);
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
             std::fflush(stderr);
@@ -288,25 +298,25 @@ struct RegistryState {
         const std::vector<DeviceInfo> detected = enumerate_devices();
         std::vector<int> selected;
         try {
-            selected = select_device_indices(static_cast<int>(detected.size()), override_id);
+            if (multi_mode != MultiChipMode::None && !override_id.has_value()) {
+                selected = select_multi_device_indices(static_cast<int>(detected.size()), multi_devs_raw);
+            } else {
+                selected = select_device_indices(static_cast<int>(detected.size()), override_id);
+            }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
             std::fflush(stderr);
             std::exit(1);
         }
-        const bool multi_exposed = selected.size() > 1u;
-        for (int idx : selected) {
-            const DeviceInfo& info = detected[static_cast<size_t>(idx)];
+
+        if (multi_mode != MultiChipMode::None && selected.size() >= 2u) {
             auto slot = std::make_unique<DeviceSlot>();
-            slot->dev_ctx.dev_id = info.dev_id;
-            slot->dev_ctx.mode = info.mode;
-            slot->dev_ctx.domain_bdf = info.domain_bdf;
-            slot->dev_ctx.name = multi_exposed
-                                     ? ("CV84X6:" + std::to_string(info.dev_id))
-                                     : std::string("CV84X6");
-            if (info.mode == DeviceMode::PcieEp && info.domain_bdf != 0) {
-                slot->dev_ctx.pci_id_str = format_pci_bdf(info.domain_bdf);
-            }
+            slot->dev_ctx.dev_id = detected[static_cast<size_t>(selected[0])].dev_id;
+            slot->dev_ctx.mode = detected[static_cast<size_t>(selected[0])].mode;
+            slot->dev_ctx.name = "CV84X6";
+            slot->dev_ctx.is_multi_virtual = true;
+            slot->dev_ctx.multi_mode = multi_mode;
+
             slot->dev_obj.iface = g_cv84x6_device_i;
             slot->dev_obj.reg = &g_reg_obj();
             slot->dev_obj.context = &slot->dev_ctx;
@@ -316,9 +326,48 @@ struct RegistryState {
             slot->buft_obj.context = &slot->dev_ctx;
             slot->dev_ctx.buft = &slot->buft_obj;
 
+            for (int idx : selected) {
+                const DeviceInfo& info = detected[static_cast<size_t>(idx)];
+                auto sub = std::make_unique<DeviceContext>();
+                sub->dev_id = info.dev_id;
+                sub->mode = info.mode;
+                sub->domain_bdf = info.domain_bdf;
+                sub->name = "CV84X6:" + std::to_string(info.dev_id);
+                sub->buft = &slot->buft_obj;
+                slot->dev_ctx.multi_dev_ids.push_back(info.dev_id);
+                slot->dev_ctx.multi_dev_modes.push_back(info.mode);
+                slot->dev_ctx.multi_sub_devs.push_back(std::move(sub));
+            }
             slots.push_back(std::move(slot));
+        } else {
+            const bool multi_exposed = selected.size() > 1u;
+            for (int idx : selected) {
+                const DeviceInfo& info = detected[static_cast<size_t>(idx)];
+                auto slot = std::make_unique<DeviceSlot>();
+                slot->dev_ctx.dev_id = info.dev_id;
+                slot->dev_ctx.mode = info.mode;
+                slot->dev_ctx.domain_bdf = info.domain_bdf;
+                slot->dev_ctx.name = multi_exposed
+                                         ? ("CV84X6:" + std::to_string(info.dev_id))
+                                         : std::string("CV84X6");
+                if (info.mode == DeviceMode::PcieEp && info.domain_bdf != 0) {
+                    slot->dev_ctx.pci_id_str = format_pci_bdf(info.domain_bdf);
+                }
+                slot->dev_obj.iface = g_cv84x6_device_i;
+                slot->dev_obj.reg = &g_reg_obj();
+                slot->dev_obj.context = &slot->dev_ctx;
+
+                slot->buft_obj.iface = g_cv84x6_buft_i;
+                slot->buft_obj.device = &slot->dev_obj;
+                slot->buft_obj.context = &slot->dev_ctx;
+                slot->dev_ctx.buft = &slot->buft_obj;
+
+                slots.push_back(std::move(slot));
+            }
         }
 #else
+        (void)multi_mode;
+        (void)multi_devs_raw;
         try {
             (void)select_device_indices(1, override_id);
         } catch (const std::exception& e) {

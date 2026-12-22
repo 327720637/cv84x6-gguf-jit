@@ -2556,8 +2556,15 @@ bool LlmMatcher::match_head(const ggml_tensor*& cur, bool& embedding) {
     // Attempt 2: no matched sampling tail — find the last lm_head / output_norm / layer node!
     if (!cur) {
         // Scan backwards from n_nodes - 1. Stop at a valid quantized lm_head linear (one or more full lanes)
-        // whose input is RMSNorm/HC, OR stop immediately if we hit final output_norm (RMSNorm * w)
-        // first (no lm_head — e.g. embedding LAST/CLS/MEAN or reranker RANK with small cls_out).
+        // whose input is RMSNorm/HC — provided no later layer MUL_MAT/MUL_MAT_ID exists (which would mean
+        // this linear is an internal ffn_up/ffn_gate/wq inside an intermediate pipeline-split stage, not lm_head).
+        // Sampling ops after lm_head (penalties, logit bias, temp, softmax) never use MUL_MAT, so they never
+        // shadow lm_head. Otherwise track the latest output_norm (RMSNorm * w) vs latest residual ADD.
+        bool seen_later_layer_mm = false;
+        int last_norm_idx = -1;
+        const ggml_tensor* last_norm_cand = nullptr;
+        int last_add_idx = -1;
+        const ggml_tensor* last_add_cand = nullptr;
         for (int i = n_nodes - 1; i >= 0; --i) {
             const ggml_tensor* cand = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
             const ggml_tensor* lin_cand = cand;
@@ -2567,7 +2574,8 @@ bool LlmMatcher::match_head(const ggml_tensor*& cur, bool& embedding) {
                 lin_cand = sc_inner;
             }
             const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
-            if (match_linear(lin_cand, lw, lb, lx) && is_dense_projection(lw, false) &&
+            if (!seen_later_layer_mm &&
+                match_linear(lin_cand, lw, lb, lx) && is_dense_projection(lw, false) &&
                 lw->ne[1] >= kNpuNum) {
                 // Only stop at a linear whose input is RMSNorm, cropped RMSNorm, or HC head mixer (i.e. lm_head!)
                 const ggml_tensor* dummy_ids = nullptr;
@@ -2583,12 +2591,37 @@ bool LlmMatcher::match_head(const ggml_tensor*& cur, bool& embedding) {
                     break;
                 }
             }
-            const ggml_tensor *rx = nullptr, *rw = nullptr;
-            float reps = 0.0f;
-            if (match_rmsnorm_mul(cand, rx, rw, reps)) {
-                cur = cand;
-                out.last_node_idx = i;
-                break;
+            if ((cand->op == GGML_OP_MUL_MAT || cand->op == GGML_OP_MUL_MAT_ID) &&
+                cand->src[0] != nullptr && cand->src[0]->ne[1] >= kNpuNum) {
+                seen_later_layer_mm = true;
+            }
+            if (last_norm_idx < 0) {
+                const ggml_tensor *rx = nullptr, *rw = nullptr;
+                float reps = 0.0f;
+                if (match_rmsnorm_mul(cand, rx, rw, reps)) {
+                    last_norm_idx = i;
+                    last_norm_cand = cand;
+                }
+            }
+            if (last_add_idx < 0 && !seen_later_layer_mm && cand->op == GGML_OP_ADD &&
+                cand->type == GGML_TYPE_F32 && cand->ne[2] == 1 && cand->ne[3] == 1 &&
+                cand->ne[0] >= 64 && (cand->ne[0] % 64) == 0 &&
+                cand->src[0] != nullptr && cand->src[1] != nullptr &&
+                cand->src[0]->ne[0] == cand->ne[0] && cand->src[1]->ne[0] == cand->ne[0]) {
+                last_add_idx = i;
+                last_add_cand = cand;
+            }
+        }
+        if (!cur) {
+            // If the graph ends with a residual ADD after a layer MUL_MAT and after the final RMSNorm,
+            // this is an intermediate pipeline-split stage (no output_norm / lm_head). Otherwise prefer
+            // output_norm (embedding/reranker without lm_head).
+            if (seen_later_layer_mm && last_add_idx > last_norm_idx && last_add_cand != nullptr) {
+                cur = last_add_cand;
+                out.last_node_idx = last_add_idx;
+            } else if (last_norm_cand != nullptr) {
+                cur = last_norm_cand;
+                out.last_node_idx = last_norm_idx;
             }
         }
         if (!cur) {
@@ -2804,10 +2837,13 @@ bool LlmMatcher::match() {
             }
             // Optional crop_after_nextn: GET_ROWS(reshape(res_hc, n_embd*hc, M), inp_out_ids)
             cur = unwrap_single_view(unwrap_optional_crop(res_hc, out.inp_out_ids));
+        } else {
+            // Intermediate pipeline-split stage (no output_norm / lm_head): output is the last layer's residual ADD.
+            if (!out.has_lm_head) {
+                out.final_hidden_tensor = cur;
+            }
         }
     }
-
-    // 3b. Detect optional build_h_nextn_dev() trailing SET_ROWS(h_nextn_dev, reshape_2d(output_norm), batch_idxs)
     if (out.has_output_norm && out.output_norm_tensor != nullptr) {
         auto it_on = node_idx.find(out.output_norm_tensor);
         if (it_on != node_idx.end()) {

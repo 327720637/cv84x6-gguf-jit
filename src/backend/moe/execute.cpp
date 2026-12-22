@@ -33,7 +33,9 @@ ggml_status execute_matched_moe_llm_graph(BackendContext& ctx, const MatchedLlmG
     request.gdn_conv4_run_base = state.gdn_conv4_base + uint64_t(state.gdn_rs_head) * state.gdn_conv4_slot_bytes;
     request.gdn_rec_run_base = (batch.rec_buf ? batch.rec_buf->base_addr : 0ULL)
                                + uint64_t(state.gdn_rs_head) * state.gdn_rec_slot_bytes;
-    if (!batch.input.prepare(ctx, g) || !batch.prepare_outputs(ctx, g)) return GGML_STATUS_FAILED;
+    if ((!ctx.use_stage_in_ion && !batch.input.prepare(ctx, g)) || !batch.prepare_outputs(ctx, g)) {
+        return GGML_STATUS_FAILED;
+    }
     batch.prepare_rope(ctx, layers.rotary_dim);
     ctx.begin_logits_generation();
     return request.run();
@@ -54,14 +56,18 @@ MoeAttnCbParams MoeRequest::make_cb(bool first, bool last) const {
 }
 
 ggml_status MoeRequest::run() {
+    const bool is_stage_output =
+        !g.has_output_norm && !g.has_lm_head &&
+        (g.final_hidden_tensor != nullptr || ctx.stage_output_keep_in_ion);
+    const bool has_full_head = g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && batch.outids_identity;
     const bool verify = state.gdn_is_replay && state.gdn_n_seqs == 1 && batch.n_kv_streams == 1 &&
                         g.M >= 2 && g.M <= GqaAttentionConfig::kMaxTagStreams &&
-                        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && batch.outids_identity;
+                        (has_full_head || is_stage_output);
     const bool eligible_moe_cb_decode = !state.gdn_is_replay &&
         (g.M >= 2u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
         (batch.n_kv_streams == 1u || batch.graph_fa_tps == 1u) &&
         (batch.n_gdn_layers == 0 || state.gdn_n_seqs == g.M) &&
-        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && batch.outids_identity;
+        (has_full_head || is_stage_output);
 
     // At high occupancy grouping equal experts wins over repeated reads.
     // Use the one-launch route only for sparse small batches by default.
@@ -70,7 +76,7 @@ ggml_status MoeRequest::run() {
         (g.M <= 4 && std::all_of(g.layers.begin(), g.layers.end(), [&](const auto& l) {
             return !l.is_moe || uint64_t(g.M) * l.moe.top_k * 2 < l.moe.n_experts;
         }))));
-    if (((g.M == 1u && g.has_output_norm && g.has_lm_head && g.n_outputs == 1u) || cb_gather) &&
+    if (((g.M == 1u && ((g.has_output_norm && g.has_lm_head && g.n_outputs == 1u) || is_stage_output)) || cb_gather) &&
         layers.all_moe_sliced && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
         return gather_decode(cb_gather);
     }

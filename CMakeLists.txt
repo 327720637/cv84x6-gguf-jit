@@ -300,6 +300,8 @@ if(CV84X6_BUILD_GGML_BACKEND)
         src/backend/device.cpp
         src/backend/context.cpp
         src/backend/buffer.cpp
+        src/backend/multi/sharding.cpp
+        src/backend/multi/sharding_rules.cpp
         src/backend/weights.cpp
         src/backend/tensor.cpp
         src/backend/registry.cpp
@@ -347,6 +349,8 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/dense_decode.cpp
             src/backend/dense_prefill.cpp
             src/backend/dense_chunk.cpp
+            src/backend/multi/pp_exec.cpp
+            src/backend/multi/tp_exec.cpp
             src/backend/moe/weights.cpp
             src/backend/moe/ops.cpp
             src/backend/moe/execute.cpp
@@ -451,6 +455,25 @@ if(CV84X6_BUILD_GGML_BACKEND)
             target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
             add_test(NAME test_ggml_backend
                      COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
+
+            add_executable(test_multi_sharding
+                tests/test_multi_sharding.cpp
+                src/backend/multi/sharding_rules.cpp
+            )
+            target_include_directories(test_multi_sharding PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CV84X6_GGML_INCLUDE_DIRS}
+            )
+            target_link_libraries(test_multi_sharding PRIVATE
+                cv84x6_core
+                "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+            )
+            set_target_properties(test_multi_sharding PROPERTIES
+                BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}"
+            )
+            target_compile_options(test_multi_sharding PRIVATE -Wall -Wextra -Wpedantic)
+            add_test(NAME test_multi_sharding COMMAND test_multi_sharding)
         endif()
 
         if(CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")

@@ -314,6 +314,12 @@ struct TransformerLayerConfig {
     bool fuse_input_res_norm = false;
     bool skip_end_residual = false;
 
+    // Tensor-parallel split boundaries (default false; zero effect on single-chip plans):
+    // - skip_post_attn_res_norm: stop attention sub-block right after partial O/ssm_out -> proj_tmp
+    // - ffn_starts_with_res_norm: emit fused ResidualAdd1(hidden + proj_tmp) + FFN RMSNorm before SwiGLU
+    bool skip_post_attn_res_norm = false;
+    bool ffn_starts_with_res_norm = false;
+
     LayerQuantSpec quant;
     NeuronLayout neuron;
     RopeMaskLayout rope_mask;

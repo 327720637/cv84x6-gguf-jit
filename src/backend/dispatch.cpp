@@ -10,6 +10,7 @@
 #include "bidir.hpp"
 #include "dense.hpp"
 #include "moe/execute.hpp"
+#include "multi/execute.hpp"
 #include "mtp.hpp"
 #include "multidomain.hpp"
 #include "qwen4.hpp"
@@ -69,6 +70,9 @@ int GraphDispatch::after(const ggml_tensor* target) const {
 }
 
 ggml_status execute_matched_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g) {
+    if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) {
+        return execute_multi_llm_graph(ctx, g);
+    }
     if (g.has_hc) {
         return execute_matched_qwen4_llm_graph(ctx, g);
     }

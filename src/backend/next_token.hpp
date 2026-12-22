@@ -24,6 +24,8 @@ struct NextTokenRows {
     void materialize_h_nextn_from_hidden_bf16(const uint16_t* hidden_bf16, uint32_t n_rows);
     void publish(const NeuronLayout& layout);
     void prefill(bool need_h_nextn_all);
+    void write_stage_hidden_from_ion(const NeuronLayout& nl, uint32_t n_rows);
+    void write_stage_hidden_from_bf16(const uint16_t* hidden_bf16, uint32_t n_rows);
 };
 
 } // namespace cv84x6::backend

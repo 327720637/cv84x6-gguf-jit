@@ -4,14 +4,19 @@
 #include "cv84x6/types.hpp"
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace cv84x6 {
@@ -265,6 +270,151 @@ std::vector<DeviceInfo> enumerate_devices();
 bool query_device_ion_memory(int dev_id, size_t& free_bytes, size_t& total_bytes);
 
 // ============================================================================
+// Topology-Agnostic Multi-Device Interconnect & Scheduling Helpers
+// (Compatible with SoC + PCIe EP, 2x PCIe EP, and Nx PCIe EP clusters)
+// ============================================================================
+
+enum class TransferPath : uint8_t {
+    SameDeviceD2d = 0, // src_dev == dst_dev -> hardware bm_memcpy_d2d_byte_u64
+    DirectMmapDma = 1, // cross-device, >=1 endpoint supports ION mmap -> zero Host bounce
+    HostStaging   = 2, // cross-device, neither supports mmap (2x/Nx EP) or forced Host staging
+};
+
+inline bool force_host_xfer_env() noexcept {
+    const char* v = std::getenv("CV84X6_FORCE_HOST_XFER");
+    return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
+}
+
+inline TransferPath select_transfer_path(int src_dev, bool src_mmap,
+                                         int dst_dev, bool dst_mmap,
+                                         bool force_host_staging) noexcept {
+    if (src_dev == dst_dev) {
+        return TransferPath::SameDeviceD2d;
+    }
+    if (!force_host_staging && (src_mmap || dst_mmap)) {
+        return TransferPath::DirectMmapDma;
+    }
+    return TransferPath::HostStaging;
+}
+
+enum class MultiChipMode : uint8_t {
+    None = 0, // Expose physical devices individually (CV84X6:0, CV84X6:1, ...)
+    Auto = 1, // Unified virtual device: adaptive PP/TP/DP cooperative dispatch
+    Pp   = 2, // Unified virtual device: micro-batched Pipeline Parallelism (PP=N)
+    Tp   = 3, // Unified virtual device: native Tensor Parallelism (TP=N)
+};
+
+inline MultiChipMode parse_multi_mode(const std::string& raw) {
+    std::string s;
+    for (char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch >= 'A' && ch <= 'Z') s.push_back(static_cast<char>(ch - 'A' + 'a'));
+        else s.push_back(ch);
+    }
+    if (s.empty() || s == "none" || s == "off" || s == "0") return MultiChipMode::None;
+    if (s == "auto") return MultiChipMode::Auto;
+    if (s == "pp" || s == "pipeline") return MultiChipMode::Pp;
+    if (s == "tp" || s == "tensor") return MultiChipMode::Tp;
+    throw std::invalid_argument("Invalid CV84X6_MULTI_MODE: '" + raw +
+                                "' (expected none|auto|pp|tp)");
+}
+
+inline MultiChipMode parse_multi_mode_env() {
+    const char* raw = std::getenv("CV84X6_MULTI_MODE");
+    if (!raw || raw[0] == '\0') return MultiChipMode::None;
+    return parse_multi_mode(raw);
+}
+
+// Parse comma-separated physical device list (e.g. "0,1" or "0,1,2,3").
+inline std::vector<int> parse_multi_devices(const std::string& raw, int total_devices) {
+    std::vector<int> ids;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        size_t comma = raw.find(',', pos);
+        if (comma == std::string::npos) comma = raw.size();
+        const int id = parse_device_id(raw.substr(pos, comma - pos));
+        if (total_devices <= 0 || id < 0 || id >= total_devices) {
+            throw std::invalid_argument("CV84X6_MULTI_DEVICES id=" + std::to_string(id) +
+                                        " out of range [0.." + std::to_string(std::max(0, total_devices - 1)) + "]");
+        }
+        for (int prev : ids) {
+            if (prev == id) {
+                throw std::invalid_argument("Duplicate device id in CV84X6_MULTI_DEVICES: " +
+                                            std::to_string(id));
+            }
+        }
+        ids.push_back(id);
+        pos = (comma < raw.size()) ? (comma + 1u) : raw.size();
+    }
+    if (ids.empty()) {
+        throw std::invalid_argument("CV84X6_MULTI_DEVICES cannot be empty");
+    }
+    return ids;
+}
+
+inline std::vector<int> select_multi_device_indices(int total_devices,
+                                                    const std::optional<std::string>& multi_devs_raw) {
+    if (multi_devs_raw.has_value()) {
+        return parse_multi_devices(*multi_devs_raw, total_devices);
+    }
+    std::vector<int> ids;
+    if (total_devices > 0) {
+        ids.reserve(static_cast<size_t>(total_devices));
+        for (int i = 0; i < total_devices; ++i) ids.push_back(i);
+    }
+    return ids;
+}
+
+// Compute balanced layer counts per pipeline stage for N devices.
+// Heterogeneous SoC + PCIe EP slightly favors SoC (~1.035x throughput weight) to eliminate
+// straggler bubbles; homogeneous Nx PCIe EP splits layers symmetrically.
+inline std::vector<size_t> compute_weighted_layer_split(size_t n_layers,
+                                                        const std::vector<DeviceMode>& modes) {
+    const size_t n_devs = modes.size();
+    if (n_devs == 0) return {};
+    if (n_devs == 1) return {n_layers};
+
+    bool has_soc = false;
+    bool has_ep = false;
+    for (DeviceMode m : modes) {
+        if (m == DeviceMode::Soc) has_soc = true;
+        else if (m == DeviceMode::PcieEp) has_ep = true;
+    }
+
+    std::vector<double> weights(n_devs, 1.0);
+    if (has_soc && has_ep) {
+        for (size_t i = 0; i < n_devs; ++i) {
+            weights[i] = (modes[i] == DeviceMode::Soc) ? 1.01 : 1.0;
+        }
+    }
+    double sum_w = 0.0;
+    for (double w : weights) sum_w += w;
+
+    std::vector<size_t> counts(n_devs, 0);
+    size_t assigned = 0;
+    for (size_t i = 0; i < n_devs; ++i) {
+        if (i + 1u == n_devs) {
+            counts[i] = (n_layers > assigned) ? (n_layers - assigned) : 0u;
+        } else {
+            double exact = static_cast<double>(n_layers) * (weights[i] / sum_w);
+            size_t c = static_cast<size_t>(exact + 0.5);
+            const size_t remaining_devs = n_devs - i - 1u;
+            if (n_layers >= n_devs) {
+                if (c < 1u) c = 1u;
+                if (assigned + c > n_layers - remaining_devs) {
+                    c = n_layers - remaining_devs - assigned;
+                }
+            } else if (assigned + c > n_layers) {
+                c = n_layers - assigned;
+            }
+            counts[i] = c;
+            assigned += c;
+        }
+    }
+    return counts;
+}
+
+// ============================================================================
 // Bare libbmlib Runtime (EVB aarch64 — ZERO libbmrt.so, ZERO tpu-mlir)
 // ============================================================================
 
@@ -287,6 +437,9 @@ public:
     bool valid() const { return size_ > 0 && device_ != nullptr; }
     uint64_t device_addr() const { return dev_addr_; }
     size_t size() const { return size_; }
+    int dev_id() const noexcept;
+    bool supports_mmap() const noexcept;
+    void* mapped_ptr() const noexcept { return mapped_ptr_; }
 
     void upload(const void* src, size_t bytes, size_t dst_offset = 0);
     void download(void* dst, size_t bytes, size_t src_offset = 0) const;
@@ -413,6 +566,104 @@ public:
 private:
     BareRuntime* rt_ = nullptr;
     bool dismissed_ = false;
+};
+
+// ============================================================================
+// DeviceLink & MultiDeviceGroup (Topology-Agnostic N-Chip Interconnect)
+// ============================================================================
+
+struct DeviceLinkStats {
+    std::atomic<uint64_t> direct_copies{0};
+    std::atomic<uint64_t> host_copies{0};
+    std::atomic<uint64_t> d2d_copies{0};
+    std::atomic<uint64_t> allreduces{0};
+    std::atomic<uint64_t> bytes_transferred{0};
+};
+
+// Pure C++17 BF16 elementwise accumulation helper (exact FP32 sum + RNE BF16 rounding; NEON on aarch64).
+void bf16_add_inplace(uint16_t* dst, const uint16_t* src, size_t n_elems) noexcept;
+
+// Topology-agnostic cross-device transfer & AllReduce link (NEVER calls bm_memcpy_p2p / bm_memcpy_c2c).
+// Automatically selects zero-copy mmap<->DMA when either endpoint supports ION mmap, and falls back
+// to bounded double-buffered Host staging for pure 2x/Nx PCIe EP or when CV84X6_FORCE_HOST_XFER=1.
+class DeviceLink {
+public:
+    static constexpr size_t kStagingChunkBytes = 2ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kAllReduceChunkElems = 128ULL * 1024ULL; // 256 KiB BF16 per pipeline tile
+
+    explicit DeviceLink(bool force_host_xfer = force_host_xfer_env());
+    ~DeviceLink() = default;
+
+    DeviceLink(const DeviceLink&) = delete;
+    DeviceLink& operator=(const DeviceLink&) = delete;
+
+    bool force_host_xfer() const noexcept { return force_host_xfer_; }
+    void set_force_host_xfer(bool force) noexcept { force_host_xfer_ = force; }
+
+    TransferPath copy_d2d(IonBuffer& dst, size_t dst_off,
+                          IonBuffer& src, size_t src_off,
+                          size_t bytes);
+    TransferPath copy_d2d(IonBuffer& dst, size_t dst_off,
+                          const IonBuffer& src, size_t src_off,
+                          size_t bytes);
+
+    // Deterministic BF16 AllReduce (Sum in FP32, RNE to BF16) across N >= 2 devices.
+    // After return, every bufs[r] at offs[r] holds identical sum_{i=0..N-1} input[i].
+    TransferPath allreduce_bf16_sum(IonBuffer* const* bufs,
+                                    const size_t* offs,
+                                    size_t n_devs,
+                                    size_t n_elems);
+
+    const DeviceLinkStats& stats() const noexcept { return stats_; }
+
+private:
+    bool force_host_xfer_ = false;
+    std::mutex staging_mu_;
+    std::vector<uint8_t> staging_a_;
+    std::vector<uint8_t> staging_b_;
+    std::vector<std::vector<uint16_t>> ar_staging_;
+    DeviceLinkStats stats_;
+};
+
+// RAII N-device concurrent execution group with low-latency persistent worker threads.
+// Rank 0 runs on the calling thread; ranks 1..N-1 run on dedicated worker threads.
+class MultiDeviceGroup {
+public:
+    explicit MultiDeviceGroup(std::vector<BareRuntime*> runtimes,
+                              bool force_host_xfer = force_host_xfer_env());
+    ~MultiDeviceGroup();
+
+    MultiDeviceGroup(const MultiDeviceGroup&) = delete;
+    MultiDeviceGroup& operator=(const MultiDeviceGroup&) = delete;
+
+    size_t size() const noexcept { return runtimes_.size(); }
+    BareRuntime* runtime(size_t rank) const { return runtimes_.at(rank); }
+    DeviceLink& link() noexcept { return link_; }
+    const DeviceLink& link() const noexcept { return link_; }
+
+    // Execute fn(rank) simultaneously across all ranks [0..N-1].
+    // Waits for all ranks to finish and rethrows the first exception (if any).
+    void parallel_run(const std::function<void(size_t rank)>& fn);
+
+    // Drain in-flight work on all devices in parallel.
+    void sync_all();
+
+private:
+    struct WorkerState {
+        std::mutex mu;
+        std::condition_variable cv_start;
+        std::condition_variable cv_done;
+        uint64_t epoch = 0;
+        size_t done_count = 0;
+        bool stop = false;
+        const std::function<void(size_t)>* active_fn = nullptr;
+        std::vector<std::exception_ptr> exceptions;
+    };
+
+    std::vector<BareRuntime*> runtimes_;
+    DeviceLink link_;
+    std::unique_ptr<WorkerState> state_;
+    std::vector<std::thread> workers_;
 };
 
 } // namespace cv84x6
