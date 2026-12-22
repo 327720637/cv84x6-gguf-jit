@@ -1,0 +1,212 @@
+#include "sharding.hpp"
+
+#include <algorithm>
+#include <cstring>
+#include <stdexcept>
+#include <string>
+
+namespace cv84x6::backend {
+
+namespace {
+
+bool ends_with(const std::string& s, const char* suffix) {
+    const size_t slen = std::strlen(suffix);
+    return s.size() >= slen && s.compare(s.size() - slen, slen, suffix) == 0;
+}
+
+bool contains_substr(const std::string& s, const char* sub) {
+    return s.find(sub) != std::string::npos;
+}
+
+} // namespace
+
+bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks) {
+    if (n_ranks <= 1u || K <= 0 || (K % static_cast<int64_t>(n_ranks)) != 0) return false;
+    const int64_t k_sub = K / static_cast<int64_t>(n_ranks);
+    const int64_t blck = std::max<int64_t>(1, static_cast<int64_t>(ggml_blck_size(type)));
+    if ((k_sub % blck) != 0) return false;
+    if (ggml_is_quantized(type)) {
+        if ((k_sub % 32) != 0) return false;
+        if ((type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+             type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) &&
+            (k_sub % 256) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::optional<uint32_t> parse_blk_layer_index(const char* name) {
+    if (!name || std::strncmp(name, "blk.", 4) != 0) return std::nullopt;
+    const char* p = name + 4;
+    if (*p < '0' || *p > '9') return std::nullopt;
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + static_cast<uint32_t>(*p - '0');
+        ++p;
+    }
+    if (*p != '.') return std::nullopt;
+    return v;
+}
+
+std::optional<uint32_t> parse_cache_layer_index(const char* name) {
+    if (!name || std::strncmp(name, "cache_", 6) != 0) return std::nullopt;
+    const char* tag = std::strstr(name, "_l");
+    if (!tag) return std::nullopt;
+    const char* last = tag;
+    while (const char* nxt = std::strstr(last + 2, "_l")) last = nxt;
+    const char* p = last + 2;
+    if (*p < '0' || *p > '9') return std::nullopt;
+    uint32_t v = 0;
+    while (*p >= '0' && *p <= '9') {
+        v = v * 10u + static_cast<uint32_t>(*p - '0');
+        ++p;
+    }
+    if (*p != '\0') return std::nullopt;
+    return v;
+}
+
+bool is_nextn_tensor_name(const char* name) {
+    return name && std::strstr(name, ".nextn.") != nullptr;
+}
+
+TensorShardKind classify_tp_weight_tensor(const char* name,
+                                          ggml_type type,
+                                          const int64_t ne[4],
+                                          uint32_t n_ranks,
+                                          bool ffn_only,
+                                          bool has_separate_output_weight) {
+    if (!name || n_ranks <= 1u) return TensorShardKind::Replicated;
+    const std::string s(name);
+
+    if (s == "output.weight" || (!has_separate_output_weight && s == "token_embd.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) * 64 &&
+            (ne[1] % static_cast<int64_t>(n_ranks)) == 0 &&
+            ((ne[1] / static_cast<int64_t>(n_ranks)) % 64) == 0) {
+            return TensorShardKind::ColSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (s == "output.bias") {
+        if (ne[0] >= static_cast<int64_t>(n_ranks) * 64 &&
+            (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::GdnHead1dSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (!parse_blk_layer_index(name).has_value() || is_nextn_tensor_name(name)) {
+        return TensorShardKind::Replicated;
+    }
+
+    if (ends_with(s, ".ffn_gate.weight") || ends_with(s, ".ffn_up.weight") ||
+        ends_with(s, ".ffn_gate_exps.weight") || ends_with(s, ".ffn_up_exps.weight") ||
+        ends_with(s, ".ffn_gate_shexp.weight") || ends_with(s, ".ffn_up_shexp.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) * 64 &&
+            (ne[1] % static_cast<int64_t>(n_ranks)) == 0 &&
+            ((ne[1] / static_cast<int64_t>(n_ranks)) % 64) == 0) {
+            return TensorShardKind::ColSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (ends_with(s, ".ffn_down.weight") || ends_with(s, ".ffn_down_exps.weight") ||
+        ends_with(s, ".ffn_down_shexp.weight")) {
+        if (k_divisible_for_row_split(type, ne[0], n_ranks)) {
+            return TensorShardKind::RowSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+
+    if (ffn_only) {
+        return TensorShardKind::Replicated;
+    }
+
+    if (ends_with(s, ".attn_q.weight") || ends_with(s, ".attn_k.weight") ||
+        ends_with(s, ".attn_v.weight") || ends_with(s, ".attn_gate.weight") ||
+        ends_with(s, ".ssm_alpha.weight") || ends_with(s, ".ssm_beta.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) &&
+            (ne[1] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::ColSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (ends_with(s, ".attn_q.bias") || ends_with(s, ".attn_k.bias") ||
+        ends_with(s, ".attn_v.bias") || ends_with(s, ".attn_gate.bias") ||
+        ends_with(s, ".ssm_a") || ends_with(s, ".ssm_dt.bias")) {
+        if (ne[0] >= static_cast<int64_t>(n_ranks) &&
+            (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::GdnHead1dSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (ends_with(s, ".attn_qkv.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) &&
+            (ne[1] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::GdnQkvSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (ends_with(s, ".ssm_conv1d.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) &&
+            (ne[1] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::GdnConvSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (ends_with(s, ".attn_output.weight") || ends_with(s, ".ssm_out.weight")) {
+        if (k_divisible_for_row_split(type, ne[0], n_ranks)) {
+            return TensorShardKind::RowSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    return TensorShardKind::Replicated;
+}
+
+TensorShardKind classify_tp_cache_tensor(const char* name,
+                                         const int64_t ne[4],
+                                         uint32_t n_ranks,
+                                         bool ffn_only) {
+    if (!name || n_ranks <= 1u || ffn_only) return TensorShardKind::Replicated;
+    if (!parse_cache_layer_index(name).has_value()) return TensorShardKind::Replicated;
+    const std::string s(name);
+    if (contains_substr(s, "k_l") || contains_substr(s, "v_l")) {
+        if (ne[0] >= static_cast<int64_t>(n_ranks) &&
+            (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::KvHeadSplit;
+        }
+    }
+    if (contains_substr(s, "_r_l") || contains_substr(s, "_s_l") ||
+        contains_substr(s, "_spk_l") || contains_substr(s, "_spv_l") ||
+        contains_substr(s, "_spgb_l")) {
+        if (ne[0] >= static_cast<int64_t>(n_ranks) &&
+            (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::GdnStateSplit;
+        }
+    }
+    return TensorShardKind::Replicated;
+}
+
+void extract_row_k_slice(const uint8_t* src,
+                         ggml_type type,
+                         uint32_t K_full,
+                         uint32_t N_rows,
+                         uint32_t k_start,
+                         uint32_t k_len,
+                         std::vector<uint8_t>& dst) {
+    const uint32_t blck = std::max<uint32_t>(1u, static_cast<uint32_t>(ggml_blck_size(type)));
+    const size_t tsz = ggml_type_size(type);
+    if ((K_full % blck) != 0 || (k_start % blck) != 0 || (k_len % blck) != 0 ||
+        k_start + k_len > K_full) {
+        throw std::invalid_argument("extract_row_k_slice: unaligned or out-of-range K slice");
+    }
+    const size_t src_row_b = static_cast<size_t>(K_full / blck) * tsz;
+    const size_t dst_row_b = static_cast<size_t>(k_len / blck) * tsz;
+    const size_t col_off_b = static_cast<size_t>(k_start / blck) * tsz;
+    dst.resize(static_cast<size_t>(N_rows) * dst_row_b);
+    for (uint32_t r = 0; r < N_rows; ++r) {
+        std::memcpy(dst.data() + static_cast<size_t>(r) * dst_row_b,
+                    src + static_cast<size_t>(r) * src_row_b + col_off_b,
+                    dst_row_b);
+    }
+}
+
+} // namespace cv84x6::backend

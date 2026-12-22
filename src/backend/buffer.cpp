@@ -1,6 +1,8 @@
 #include "buffer.hpp"
+#include "common.hpp"
 #include "conversion.hpp"
 #include "device.hpp"
+#include "multi/sharding.hpp"
 #include "sd.hpp"
 #include "workers.hpp"
 
@@ -62,16 +64,32 @@ BufferContext* find_buffer(ggml_backend_buffer_t buffer) {
     return g_buf_reg().find(buffer);
 }
 
+void register_internal_buffer(ggml_backend_buffer_t buffer, BufferContext* ctx) {
+    g_buf_reg().add(buffer, ctx);
+}
+
+void unregister_internal_buffer(ggml_backend_buffer_t buffer) {
+    g_buf_reg().remove(buffer);
+}
+
 #ifdef CV84X6_ENABLE_BMLIB
 void clear_pending_for_backend(BackendContext* owner) {
     g_buf_reg().clear_pending_for_backend(owner);
 }
 #endif
 
+namespace {
+void materialize_virtual_single_backing(BufferContext* ctx);
+} // namespace
+
 BufferContext::~BufferContext() {
+    multi.reset();
 #ifdef CV84X6_ENABLE_BMLIB
     if (dev_ctx && ion.valid()) {
-        dev_ctx->active_ion_bytes.fetch_sub(ion.size());
+        DeviceContext* owner = (dev_ctx->is_multi_virtual && !dev_ctx->multi_sub_devs.empty())
+                                   ? dev_ctx->multi_sub_devs[0].get()
+                                   : dev_ctx;
+        owner->active_ion_bytes.fetch_sub(ion.size());
     }
     pending_logits.clear();
     transposed_conv_w.clear();
@@ -95,6 +113,9 @@ bool read_tensor_to_host(const ggml_tensor* t, void* dst, size_t nbytes) {
     }
     auto* bctx = find_buffer(t->buffer);
     if (bctx) {
+        if (bctx->multi && t->buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            materialize_virtual_single_backing(bctx);
+        }
         uint64_t off = bctx->offset_of(t);
 #ifdef CV84X6_ENABLE_BMLIB
         const size_t rel = t->view_src ? t->view_offs : 0;
@@ -126,6 +147,9 @@ void write_tensor_from_host(const ggml_tensor* t, const void* src, size_t nbytes
     }
     auto* bctx = find_buffer(t->buffer);
     if (bctx) {
+        if (bctx->multi && t->buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            materialize_virtual_single_backing(bctx);
+        }
         uint64_t off = bctx->offset_of(t);
         // A scheduler copy or a device kernel may consume the bytes without
         // consulting the shadow, even for large integer index tensors.
@@ -151,10 +175,43 @@ void* cv84x6_buffer_get_base(ggml_backend_buffer_t buffer) {
     return reinterpret_cast<void*>(static_cast<uintptr_t>(ctx->base_addr));
 }
 
+void materialize_virtual_single_backing(BufferContext* ctx) {
+    if (!ctx || !ctx->multi) return;
+    std::lock_guard<std::mutex> lk(ctx->mu);
+    if (!ctx->multi) return;
+#ifdef CV84X6_ENABLE_BMLIB
+    DeviceContext* owner = (ctx->dev_ctx && ctx->dev_ctx->is_multi_virtual &&
+                            !ctx->dev_ctx->multi_sub_devs.empty())
+                               ? ctx->dev_ctx->multi_sub_devs[0].get()
+                               : ctx->dev_ctx;
+    BareRuntime* rt = owner ? owner->ensure_runtime() : nullptr;
+    if (!rt) throw std::runtime_error("cv84x6-multi: failed to init rank-0 runtime for compute buffer");
+    ctx->ion = rt->alloc_ion(ctx->size);
+    ctx->ion.zero();
+    rt->sync_all();
+    owner->active_ion_bytes.fetch_add(ctx->ion.size());
+#else
+    ctx->host_mem.assign(ctx->size + 4096u, 0);
+    uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(ctx->host_mem.data());
+    uintptr_t aligned_ptr = (raw_ptr + 4095u) & ~static_cast<uintptr_t>(4095u);
+    ctx->host_align_pad = static_cast<size_t>(aligned_ptr - raw_ptr);
+#endif
+    ctx->multi.reset();
+}
+
 ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor) try {
+    auto* ctx = static_cast<BufferContext*>(buffer->context);
+    if (ctx && ctx->multi) {
+        if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            materialize_virtual_single_backing(ctx);
+        } else {
+            ctx->multi->usage = buffer->usage;
+            ctx->multi->register_tensor(tensor, ctx->offset_of(tensor));
+            return GGML_STATUS_SUCCESS;
+        }
+    }
 #ifdef CV84X6_ENABLE_BMLIB
     if (!tensor->view_src && is_repackable_weight(tensor)) {
-        auto* ctx = static_cast<BufferContext*>(buffer->context);
         std::lock_guard<std::mutex> lock(ctx->mu);
         // HC decode patches the expert base address, requiring contiguous
         // per-expert layout. Do not mix sliced and strided addressing.
@@ -175,8 +232,18 @@ ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor*
 void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor, uint8_t value, size_t offset,
                                  size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
-    uint64_t off = ctx->offset_of(tensor) + offset;
     if (size == 0) return;
+    if (ctx->multi) {
+        if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ctx->multi->registered.empty()) {
+            materialize_virtual_single_backing(ctx);
+        } else {
+            ctx->multi->usage = buffer->usage;
+            ctx->multi->memset_tensor(tensor, ctx->offset_of(tensor), value, offset, size);
+            ctx->clear_epoch.fetch_add(1);
+            return;
+        }
+    }
+    uint64_t off = ctx->offset_of(tensor) + offset;
 #ifdef CV84X6_ENABLE_BMLIB
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
         ctx->dev_ctx->rt->sync_if_inflight();
@@ -252,6 +319,47 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
                               size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
+    if (ctx->multi) {
+        if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ctx->multi->registered.empty()) {
+            materialize_virtual_single_backing(ctx);
+        } else {
+            ctx->multi->usage = buffer->usage;
+            if (ctx->multi->set_tensor(tensor, ctx->offset_of(tensor), data, offset, size)) {
+                return;
+            }
+            // Chunked set_tensor on a sharded weight: accumulate in partial_staging until complete
+            if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                const uint64_t base_off = ctx->offset_of(tensor);
+                const size_t full_bytes = ggml_nbytes(tensor);
+                std::vector<uint8_t> completed;
+                {
+                    std::lock_guard<std::mutex> lk(ctx->mu);
+                    auto& stg = ctx->partial_staging[base_off];
+                    stg.bytes.resize(full_bytes);
+                    std::memcpy(stg.bytes.data() + offset, data, size);
+                    size_t lo = offset, hi = offset + size;
+                    auto it = stg.ranges.begin();
+                    while (it != stg.ranges.end() && it->second < lo) ++it;
+                    while (it != stg.ranges.end() && it->first <= hi) {
+                        lo = std::min(lo, it->first);
+                        hi = std::max(hi, it->second);
+                        it = stg.ranges.erase(it);
+                    }
+                    if (lo == 0 && hi == full_bytes) {
+                        completed = std::move(stg.bytes);
+                        ctx->partial_staging.erase(base_off);
+                    } else {
+                        stg.ranges.emplace(it, lo, hi);
+                    }
+                }
+                if (!completed.empty()) {
+                    ctx->multi->set_tensor(tensor, base_off, completed.data(), 0, full_bytes);
+                }
+                return;
+            }
+            return;
+        }
+    }
 
 #ifdef CV84X6_ENABLE_BMLIB
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
@@ -473,6 +581,16 @@ void cv84x6_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* t
                               size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
+    if (ctx->multi) {
+        if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ctx->multi->registered.empty()) {
+            materialize_virtual_single_backing(ctx);
+        } else {
+            ctx->multi->usage = buffer->usage;
+            if (ctx->multi->get_tensor(tensor, ctx->offset_of(tensor), data, offset, size)) {
+                return;
+            }
+        }
+    }
     const uint64_t base_off = ctx->offset_of(tensor);
 #ifdef CV84X6_ENABLE_BMLIB
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
@@ -647,12 +765,11 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     auto* sctx = (src->buffer && !ggml_backend_buffer_is_host(src->buffer)) ? find_buffer(src->buffer) : nullptr;
     auto* dctx = (dst->buffer && !ggml_backend_buffer_is_host(dst->buffer)) ? find_buffer(dst->buffer) : nullptr;
     if (!sctx || !dctx) return false;
-    if (sctx->dev_ctx != dctx->dev_ctx) return false;
-
     const uint64_t soff = sctx->offset_of(src);
     const uint64_t doff = dctx->offset_of(dst);
     if (sctx == dctx && soff < doff + nbytes && doff < soff + nbytes) return false;
 #ifdef CV84X6_ENABLE_BMLIB
+    const bool cross_dev = (sctx->dev_ctx != dctx->dev_ctx);
     if (!sctx->ion.valid() || !dctx->ion.valid()) return false;
     if (sctx->dev_ctx && sctx->dev_ctx->rt) sctx->dev_ctx->rt->sync_if_inflight();
     if (dctx->dev_ctx && dctx->dev_ctx->rt) dctx->dev_ctx->rt->sync_if_inflight();
@@ -666,8 +783,15 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
         std::lock_guard<std::mutex> lk(dctx->mu);
         dctx->half_terms.reset();
     }
-    dctx->ion.copy_from(sctx->ion, static_cast<size_t>(doff), static_cast<size_t>(soff), nbytes);
-    if (sctx->gdn_conv4_shadow.valid() && dctx->gdn_conv4_shadow.valid()) {
+    if (cross_dev) {
+        static DeviceLink g_cross_dev_link;
+        g_cross_dev_link.set_force_host_xfer(force_host_xfer_env());
+        g_cross_dev_link.copy_d2d(dctx->ion, static_cast<size_t>(doff),
+                                  sctx->ion, static_cast<size_t>(soff), nbytes);
+    } else {
+        dctx->ion.copy_from(sctx->ion, static_cast<size_t>(doff), static_cast<size_t>(soff), nbytes);
+    }
+    if (!cross_dev && sctx->gdn_conv4_shadow.valid() && dctx->gdn_conv4_shadow.valid()) {
         GdnConvTensorLayout sgcl{}, dgcl{};
         bool found_s = false, found_d = false;
         {
@@ -728,6 +852,16 @@ namespace {
 
 void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
+    if (ctx->multi) {
+        if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ctx->multi->registered.empty()) {
+            materialize_virtual_single_backing(ctx);
+        } else {
+            ctx->multi->usage = buffer->usage;
+            ctx->multi->clear(value);
+            ctx->clear_epoch.fetch_add(1);
+            return;
+        }
+    }
 #ifdef CV84X6_ENABLE_BMLIB
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
         ctx->dev_ctx->rt->sync_if_inflight();
@@ -768,6 +902,10 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
 
 void cv84x6_buffer_reset(ggml_backend_buffer_t buffer) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
+    if (ctx->multi) {
+        ctx->multi->reset();
+        return;
+    }
     std::lock_guard<std::mutex> lk(ctx->mu);
     ctx->host_shadows.clear();
 #ifdef CV84X6_ENABLE_BMLIB
@@ -812,6 +950,22 @@ ggml_backend_buffer_t cv84x6_buft_alloc_buffer(ggml_backend_buffer_type_t buft, 
     auto bctx = std::make_unique<BufferContext>();
     bctx->size = alloc_sz;
 
+    if (dev_ctx && dev_ctx->is_multi_virtual && !dev_ctx->multi_sub_devs.empty()) {
+        static std::atomic<uint64_t> g_virt_buf_id{1u};
+        const uint64_t vid = g_virt_buf_id.fetch_add(1u, std::memory_order_relaxed);
+        bctx->base_addr = 0x800000000000ULL + (vid << 36);
+        bctx->multi = std::make_unique<MultiBufferState>(
+            dev_ctx, GGML_BACKEND_BUFFER_USAGE_ANY, dev_ctx->multi_mode,
+            env_flag("CV84X6_TP_FFN_ONLY"));
+        bctx->dev_ctx = dev_ctx;
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf(
+            ggml_backend_buffer_init(buft, g_cv84x6_buffer_i, bctx.get(), alloc_sz), ggml_backend_buffer_free);
+        if (!buf) return nullptr;
+        auto* context = bctx.release();
+        g_buf_reg().add(buf.get(), context);
+        return buf.release();
+    }
+
 #ifdef CV84X6_ENABLE_BMLIB
     BareRuntime* rt = dev_ctx->ensure_runtime();
     if (!rt) return nullptr;
@@ -846,7 +1000,12 @@ size_t cv84x6_buft_get_alignment(ggml_backend_buffer_type_t buft) {
 }
 
 size_t cv84x6_buft_get_max_size(ggml_backend_buffer_type_t buft) {
-    (void)buft;
+    if (buft && buft->context) {
+        auto* dev_ctx = static_cast<DeviceContext*>(buft->context);
+        if (dev_ctx->is_multi_virtual && !dev_ctx->multi_sub_devs.empty()) {
+            return 28ULL * 1024ULL * 1024ULL * 1024ULL * dev_ctx->multi_sub_devs.size();
+        }
+    }
     return 28ULL * 1024ULL * 1024ULL * 1024ULL; // Keep entire 35B MoE model in 1 contiguous ION buffer
 }
 

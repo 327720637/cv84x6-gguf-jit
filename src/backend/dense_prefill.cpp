@@ -10,8 +10,8 @@ ggml_status DenseRequest::prefill() {
     // Prefill overwrites rope_mask_ion with multi-row mask -> invalidate decode incremental mask cache!
     ctx.last_mask_kv_bucket = 0;
 
-    if (g.has_output_norm || g.has_lm_head) {
-        const uint32_t collect_rows = want_all_outputs ? g.M : g.n_outputs;
+    if (g.has_output_norm || g.has_lm_head || g.final_hidden_tensor != nullptr) {
+        const uint32_t collect_rows = (want_all_outputs || g.final_hidden_tensor != nullptr) ? g.M : g.n_outputs;
         ctx.pending_hidden_bf16.assign(static_cast<size_t>(collect_rows) * g.hidden_size, 0);
     }
 

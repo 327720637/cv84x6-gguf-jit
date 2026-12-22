@@ -8,8 +8,8 @@ namespace cv84x6::backend {
 ggml_status MoeRequest::prefill() {
     ctx.last_mask_kv_bucket = 0;
     const bool need_h_nextn_all = g.h_nextn_dev || (state.gdn_is_replay && g.h_nextn_tensor);
-    const bool want_all_outputs = !g.inp_out_ids || need_h_nextn_all;
-    if (g.has_output_norm || g.has_lm_head) {
+    const bool want_all_outputs = !g.inp_out_ids || need_h_nextn_all || g.final_hidden_tensor != nullptr;
+    if (g.has_output_norm || g.has_lm_head || g.final_hidden_tensor != nullptr) {
         const size_t rows = want_all_outputs ? g.M : g.n_outputs;
         ctx.pending_hidden_bf16.assign(rows * g.hidden_size, 0);
     }

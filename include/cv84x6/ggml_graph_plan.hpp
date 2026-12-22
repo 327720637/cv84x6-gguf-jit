@@ -357,6 +357,7 @@ struct MatchedLlmGraph {
     // Optional Output Head
     bool has_output_norm = false;
     bool embedding_output = false; // terminal normalized embeddings, no generation head or draft
+    const ggml_tensor* final_hidden_tensor = nullptr; // Pipeline stage output [hidden, M] F32 when !has_output_norm && !has_lm_head
     const ggml_tensor* output_norm_w = nullptr;
     float output_norm_eps = 1e-6f;
     const ggml_tensor* output_norm_tensor = nullptr; // res->t_embd / result_norm / t_h_nextn

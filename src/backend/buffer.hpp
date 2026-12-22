@@ -7,6 +7,7 @@
 
 #include <cstring>
 #include <atomic>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -14,6 +15,7 @@
 namespace cv84x6::backend {
 
 struct DeviceContext;
+struct MultiBufferState;
 
 struct HostShadowEntry {
     std::vector<uint8_t> bytes;
@@ -53,6 +55,7 @@ struct BufferContext {
     size_t size = 0;
     uint64_t base_addr = 0;
     std::atomic<uint64_t> clear_epoch{0};
+    std::unique_ptr<MultiBufferState> multi; // Non-null for virtual multi-chip sharded buffers
 
 #ifdef CV84X6_ENABLE_BMLIB
     IonBuffer ion;
@@ -192,6 +195,8 @@ struct BufferContext {
 // Registry lookups borrow a live GGML buffer. The caller keeps its
 // ggml_backend_buffer_t alive while using the result.
 BufferContext* find_buffer(ggml_backend_buffer_t buffer);
+void register_internal_buffer(ggml_backend_buffer_t buffer, BufferContext* ctx);
+void unregister_internal_buffer(ggml_backend_buffer_t buffer);
 #ifdef CV84X6_ENABLE_BMLIB
 void clear_pending_for_backend(BackendContext* owner);
 #endif

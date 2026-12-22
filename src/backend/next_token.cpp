@@ -220,6 +220,46 @@ void NextTokenRows::prefill(bool need_h_nextn_all) {
     if (g.has_output_norm && !g.has_lm_head && !need_h_nextn_all && g.n_outputs) {
         materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.n_outputs);
     }
+    if (!g.has_output_norm && !g.has_lm_head && g.final_hidden_tensor != nullptr) {
+        write_stage_hidden_from_bf16(ctx.pending_hidden_bf16.data(), g.M);
+    }
+}
+
+void NextTokenRows::write_stage_hidden_from_bf16(const uint16_t* hidden_bf16, uint32_t n_rows) {
+    if (!g.final_hidden_tensor || !hidden_bf16 || n_rows == 0) return;
+    const size_t n_elems = static_cast<size_t>(n_rows) * g.hidden_size;
+    auto* fbuf = (g.final_hidden_tensor->buffer && !ggml_backend_buffer_is_host(g.final_hidden_tensor->buffer))
+                     ? find_buffer(g.final_hidden_tensor->buffer)
+                     : nullptr;
+    if (fbuf) {
+        const uint64_t off = fbuf->offset_of(g.final_hidden_tensor);
+        uint8_t* fmap = ctx.opt_mmap_ion ? static_cast<uint8_t*>(fbuf->ion.map()) : nullptr;
+        if (fmap) {
+            bf16_to_f32_vec(hidden_bf16, reinterpret_cast<float*>(fmap + off), n_elems);
+            fbuf->ion.flush(off, n_elems * sizeof(float));
+            std::lock_guard<std::mutex> lk(fbuf->mu);
+            fbuf->invalidate_writes(off, n_elems * sizeof(float));
+            return;
+        }
+    }
+    ctx.host_f32_out.resize(n_elems);
+    bf16_to_f32_vec(hidden_bf16, ctx.host_f32_out.data(), n_elems);
+    write_tensor_from_host(g.final_hidden_tensor, ctx.host_f32_out.data(),
+                           n_elems * sizeof(float), /*keep_shadow=*/false);
+}
+
+void NextTokenRows::write_stage_hidden_from_ion(const NeuronLayout& nl, uint32_t n_rows) {
+    if (!g.final_hidden_tensor || n_rows == 0) return;
+    const size_t n_elems = static_cast<size_t>(n_rows) * g.hidden_size;
+    const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+    if (m_neu) {
+        ctx.neuron_ion.invalidate(nl.hidden, n_elems * sizeof(uint16_t));
+        write_stage_hidden_from_bf16(reinterpret_cast<const uint16_t*>(m_neu + nl.hidden), n_rows);
+    } else {
+        ctx.host_bf16_out.resize(n_elems);
+        ctx.neuron_ion.download(ctx.host_bf16_out.data(), n_elems * sizeof(uint16_t), nl.hidden);
+        write_stage_hidden_from_bf16(ctx.host_bf16_out.data(), n_rows);
+    }
 }
 
 } // namespace cv84x6::backend

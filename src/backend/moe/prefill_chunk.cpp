@@ -31,45 +31,50 @@ void MoeRequest::run_moe_prefill_chunk(const PrefillConfig& config, const std::v
     for (uint32_t i = 1; i < cur_M; ++i) {
         if (tok_list[i] != tok_list[0] + i) { contiguous_toks = false; break; }
     }
-    uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-    if (mapped_neuron) {
-        auto* dst = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
-        if (batch.input.use_fused_get_rows) {
-            if (contiguous_toks) {
-                dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, batch.input.tok_ids_ptr + tok_list[0],
-                                          cur_M, g.hidden_size, g.tok_embd_scale, dst);
+    if (ctx.use_stage_in_ion) {
+        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, chunk_bytes);
+        rt->sync_all();
+    } else {
+        uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (mapped_neuron) {
+            auto* dst = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
+            if (batch.input.use_fused_get_rows) {
+                if (contiguous_toks) {
+                    dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, batch.input.tok_ids_ptr + tok_list[0],
+                                              cur_M, g.hidden_size, g.tok_embd_scale, dst);
+                } else {
+                    std::vector<int32_t> gids(cur_M);
+                    for (uint32_t i = 0; i < cur_M; ++i) gids[i] = batch.input.tok_ids_ptr[tok_list[i]];
+                    dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, gids.data(),
+                                              cur_M, g.hidden_size, g.tok_embd_scale, dst);
+                }
+            } else if (contiguous_toks) {
+                std::memcpy(dst, ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[0]) * g.hidden_size,
+                            chunk_bytes);
             } else {
+                for (uint32_t i = 0; i < cur_M; ++i) {
+                    std::memcpy(dst + static_cast<size_t>(i) * g.hidden_size,
+                                ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[i]) * g.hidden_size,
+                                static_cast<size_t>(g.hidden_size) * sizeof(uint16_t));
+                }
+            }
+            ctx.neuron_ion.flush(plan->neuron_layout.hidden, chunk_bytes);
+        } else {
+            std::vector<uint16_t> tmp_in(static_cast<size_t>(cur_M) * g.hidden_size);
+            if (batch.input.use_fused_get_rows) {
                 std::vector<int32_t> gids(cur_M);
                 for (uint32_t i = 0; i < cur_M; ++i) gids[i] = batch.input.tok_ids_ptr[tok_list[i]];
                 dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, gids.data(),
-                                          cur_M, g.hidden_size, g.tok_embd_scale, dst);
+                                          cur_M, g.hidden_size, g.tok_embd_scale, tmp_in.data());
+            } else {
+                for (uint32_t i = 0; i < cur_M; ++i) {
+                    std::memcpy(tmp_in.data() + static_cast<size_t>(i) * g.hidden_size,
+                                ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[i]) * g.hidden_size,
+                                static_cast<size_t>(g.hidden_size) * sizeof(uint16_t));
+                }
             }
-        } else if (contiguous_toks) {
-            std::memcpy(dst, ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[0]) * g.hidden_size,
-                        chunk_bytes);
-        } else {
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                std::memcpy(dst + static_cast<size_t>(i) * g.hidden_size,
-                            ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[i]) * g.hidden_size,
-                            static_cast<size_t>(g.hidden_size) * sizeof(uint16_t));
-            }
+            ctx.neuron_ion.upload(tmp_in.data(), chunk_bytes, plan->neuron_layout.hidden);
         }
-        ctx.neuron_ion.flush(plan->neuron_layout.hidden, chunk_bytes);
-    } else {
-        std::vector<uint16_t> tmp_in(static_cast<size_t>(cur_M) * g.hidden_size);
-        if (batch.input.use_fused_get_rows) {
-            std::vector<int32_t> gids(cur_M);
-            for (uint32_t i = 0; i < cur_M; ++i) gids[i] = batch.input.tok_ids_ptr[tok_list[i]];
-            dequant_embd_rows_to_bf16(g.tok_embd_weight, batch.input.embd_gt, gids.data(),
-                                      cur_M, g.hidden_size, g.tok_embd_scale, tmp_in.data());
-        } else {
-            for (uint32_t i = 0; i < cur_M; ++i) {
-                std::memcpy(tmp_in.data() + static_cast<size_t>(i) * g.hidden_size,
-                            ctx.host_bf16_in.data() + static_cast<size_t>(tok_list[i]) * g.hidden_size,
-                            static_cast<size_t>(g.hidden_size) * sizeof(uint16_t));
-            }
-        }
-        ctx.neuron_ion.upload(tmp_in.data(), chunk_bytes, plan->neuron_layout.hidden);
     }
 
     // Fill RoPE + exact attention mask for `tok_list` directly into mapped rope_mask_ion
@@ -129,7 +134,9 @@ void MoeRequest::run_moe_prefill_chunk(const PrefillConfig& config, const std::v
     run_prefill_layers(config, plan, cur_M, moe_base, make_attn_req);
 
     // Collect output hidden states for this chunk
-    if (g.has_output_norm || g.has_lm_head) {
+    if (ctx.stage_output_keep_in_ion) {
+        ctx.stage_out_hidden_off = plan->neuron_layout.hidden;
+    } else if (g.has_output_norm || g.has_lm_head || g.final_hidden_tensor != nullptr) {
         if (config.want_all_outputs) {
             if (contiguous_toks) {
                 ctx.neuron_ion.download(

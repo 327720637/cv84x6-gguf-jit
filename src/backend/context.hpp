@@ -21,6 +21,7 @@
 namespace cv84x6::backend {
 
 struct WhisperBackendState;
+struct MultiTpCache;
 namespace sd_exec { struct SdRuntimeState; }
 
 struct CachedCgraphLlmEntry {
@@ -103,6 +104,8 @@ struct BackendContext {
     BackendContext& operator=(const BackendContext&) = delete;
 
     DeviceContext* const dev_ctx;
+    std::vector<std::unique_ptr<BackendContext>> multi_sub_ctxs;
+    bool ensure_multi_sub_ctxs();
     detail::LookupWarmup lookup_warmup;
     uint64_t lookup_warmup_bytes = uint64_t(std::max(0, env_int("CV84X6_LOOKUP_WARM_MIB", 0))) << 20;
     bool opt_multi_proj = true;
@@ -168,7 +171,15 @@ struct BackendContext {
 
     // Reusable scratch ION buffers (grown on demand, mmap'd when opt_mmap_ion is ON)
     IonBuffer neuron_ion;
+    IonBuffer neuron_ion_b;     // Second activation slot for TP A/B prefill overlap
     IonBuffer rope_mask_ion;
+    IonBuffer rope_mask_ion_b;  // Second RoPE/mask slot for TP A/B prefill overlap
+    IonBuffer stage_in_ion;     // Inter-stage handoff activation buffer for PP stage r > 0
+    bool use_stage_in_ion = false;
+    bool stage_output_keep_in_ion = false;
+    uint64_t stage_out_hidden_off = 0;
+    DeviceLink multi_link;
+    std::shared_ptr<MultiTpCache> tp_cache;
     IonBuffer logits_ion;
     IonBuffer router_ion;
     IonBuffer qsa_kpool_ion;

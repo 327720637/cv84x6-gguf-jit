@@ -39,7 +39,9 @@ ggml_status DenseRequest::run(std::chrono::steady_clock::time_point tp0) {
         else ctx.prof.pp_meta_us += dt;
         tp0 = std::chrono::steady_clock::now();
     }
-    if (!batch.input.prepare(ctx, g)) return GGML_STATUS_FAILED;
+    if (!ctx.use_stage_in_ion) {
+        if (!batch.input.prepare(ctx, g)) return GGML_STATUS_FAILED;
+    }
     if (prof) {
         double dt = us_since(tp0);
         if (is_dec_fast) ctx.prof.dec_embd_us += dt;
@@ -52,6 +54,9 @@ ggml_status DenseRequest::run(std::chrono::steady_clock::time_point tp0) {
     batch.prepare_rope(ctx, rotary_dim_fa);
     ctx.begin_logits_generation();
 
+    const bool is_stage_output =
+        !g.has_output_norm && !g.has_lm_head &&
+        (g.final_hidden_tensor != nullptr || ctx.stage_output_keep_in_ion);
     const bool is_single_seq_verify =
         (g.M >= 2u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
         (batch.n_kv_streams == 1u) &&
@@ -60,7 +65,8 @@ ggml_status DenseRequest::run(std::chrono::steady_clock::time_point tp0) {
         (g.M >= 1u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
         (((batch.n_kv_streams == 1u || batch.graph_fa_tps == 1u) && (batch.n_gdn_layers == 0 || state.gdn_n_seqs == g.M)) ||
          is_single_seq_verify) &&
-        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && batch.outids_identity;
+        ((g.has_output_norm && g.has_lm_head && g.n_outputs == g.M && batch.outids_identity) ||
+         is_stage_output);
     return eligible_batched_decode ? decode(is_single_seq_verify) : prefill();
 }
 

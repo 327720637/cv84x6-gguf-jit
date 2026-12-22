@@ -54,6 +54,49 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
         return true;
     }
 
+    if (entry.kind == PendingLogitsKind::ReadyMultiIon) {
+        const size_t n_ranks = ctx.multi_sub_ctxs.size();
+        if (n_ranks == 0 || (entry.vocab_size % static_cast<uint32_t>(n_ranks)) != 0) return false;
+        const uint32_t v_rank = entry.vocab_size / static_cast<uint32_t>(n_ranks);
+        const bool full_aligned = aligned && offset == 0 && size == total_f32_bytes;
+        if (!full_aligned) {
+            ctx.host_f32_out.resize(total_elems);
+        }
+        float* out_base = full_aligned ? static_cast<float*>(dst) : ctx.host_f32_out.data();
+        auto read_rank = [&](size_t r) {
+            auto& sc = *ctx.multi_sub_ctxs[r];
+            if (sc.dev_ctx && sc.dev_ctx->rt) sc.dev_ctx->rt->sync_if_inflight();
+            const size_t rank_elems = static_cast<size_t>(entry.n_outputs) * v_rank;
+            const uint16_t* mapped = sc.opt_mmap_ion
+                                         ? static_cast<const uint16_t*>(sc.logits_ion.map())
+                                         : nullptr;
+            const uint16_t* src_bf = nullptr;
+            if (mapped) {
+                sc.logits_ion.invalidate(0, rank_elems * sizeof(uint16_t));
+                src_bf = mapped;
+            } else {
+                sc.host_bf16_out.resize(rank_elems);
+                sc.logits_ion.download(sc.host_bf16_out.data(), rank_elems * sizeof(uint16_t), 0);
+                src_bf = sc.host_bf16_out.data();
+            }
+            for (uint32_t row = 0; row < entry.n_outputs; ++row) {
+                bf16_to_f32_vec(src_bf + static_cast<size_t>(row) * v_rank,
+                                out_base + static_cast<size_t>(row) * entry.vocab_size +
+                                    r * static_cast<size_t>(v_rank),
+                                v_rank);
+            }
+        };
+        if (ctx.dev_ctx && ctx.dev_ctx->multi_group) {
+            ctx.dev_ctx->multi_group->parallel_run(read_rank);
+        } else {
+            for (size_t r = 0; r < n_ranks; ++r) read_rank(r);
+        }
+        if (!full_aligned) {
+            std::memcpy(dst, reinterpret_cast<const uint8_t*>(out_base) + offset, size);
+        }
+        return true;
+    }
+
     if (entry.kind == PendingLogitsKind::ReadyIon) {
         auto tp0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Direct zero-copy read of BF16 logits -> 4-thread 8x NEON BF16-to-FP32 straight into caller's dst!

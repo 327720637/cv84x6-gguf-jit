@@ -7,6 +7,11 @@ namespace cv84x6::backend {
 uint8_t* MoeRequest::write_decode_input(const NeuronLayout& layout) {
     const size_t tok_bytes = static_cast<size_t>(g.M) * g.hidden_size * sizeof(uint16_t);
     uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+    if (ctx.use_stage_in_ion) {
+        ctx.neuron_ion.copy_from(ctx.stage_in_ion, layout.hidden, 0, tok_bytes);
+        rt->sync_all();
+        return mapped_neuron;
+    }
     if (mapped_neuron) {
         auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + layout.hidden);
         if (batch.input.use_fused_get_rows) {
@@ -28,8 +33,14 @@ uint8_t* MoeRequest::write_decode_input(const NeuronLayout& layout) {
 }
 
 ggml_status MoeRequest::finish_decode(const NeuronLayout& layout) {
-    if (state.gdn_is_replay || g.h_nextn_dev) nextn.publish(layout);
-    nextn.ready(NextTokenRows::HeadPolicy::MoE);
+    if (g.has_output_norm && g.has_lm_head) {
+        if (state.gdn_is_replay || g.h_nextn_dev) nextn.publish(layout);
+        nextn.ready(NextTokenRows::HeadPolicy::MoE);
+    } else if (ctx.stage_output_keep_in_ion) {
+        ctx.stage_out_hidden_off = layout.hidden;
+    } else if (g.final_hidden_tensor != nullptr) {
+        nextn.write_stage_hidden_from_ion(layout, g.M);
+    }
     ctx.stats.llm_fused_calls++;
     return GGML_STATUS_SUCCESS;
 }

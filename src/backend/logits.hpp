@@ -14,9 +14,10 @@ struct BufferContext;
 // Entries live in the output buffer, borrowing the producing backend's
 // scratch for exactly one generation. Backend destruction revokes all entries.
 enum class PendingLogitsKind {
-    ReadyIon,     // Batched/single decode: BF16 logits already in backend_ctx->logits_ion
-    ReadyNormIon, // Lazy BF16 output_norm (t_h_nextn) in backend_ctx->neuron_ion at norm_ion_off
-    DeferredHead, // Prefill M>=1: hidden states in backend_ctx->pending_hidden_bf16, head not launched yet
+    ReadyIon,      // Batched/single decode: BF16 logits already in backend_ctx->logits_ion
+    ReadyMultiIon, // TP sharded decode/prefill: BF16 [n_outputs, V/N] in each multi_sub_ctxs[r]->logits_ion
+    ReadyNormIon,  // Lazy BF16 output_norm (t_h_nextn) in backend_ctx->neuron_ion at norm_ion_off
+    DeferredHead,  // Prefill M>=1: hidden states in backend_ctx->pending_hidden_bf16, head not launched yet
 };
 
 struct PendingLogitsEntry {

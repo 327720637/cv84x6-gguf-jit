@@ -31,6 +31,22 @@ BackendContext::BackendContext(DeviceContext& device) : dev_ctx(&device) {
     if (profile) upload_profile.enabled = true;
 }
 
+bool BackendContext::ensure_multi_sub_ctxs() {
+    if (!dev_ctx || !dev_ctx->is_multi_virtual || dev_ctx->multi_sub_devs.empty()) return false;
+    if (multi_sub_ctxs.size() == dev_ctx->multi_sub_devs.size()) return true;
+#ifdef CV84X6_ENABLE_BMLIB
+    if (!dev_ctx->ensure_multi_group()) return false;
+#endif
+    multi_sub_ctxs.clear();
+    multi_sub_ctxs.reserve(dev_ctx->multi_sub_devs.size());
+    for (auto& sub : dev_ctx->multi_sub_devs) {
+        auto sc = std::make_unique<BackendContext>(*sub);
+        sc->print_stats = false; // Parent virtual BackendContext prints aggregated stats
+        multi_sub_ctxs.push_back(std::move(sc));
+    }
+    return true;
+}
+
 #ifdef CV84X6_ENABLE_BMLIB
 void BackendContext::begin_logits_generation() {
     if (pending_head_unconsumed) {
@@ -57,6 +73,14 @@ void BackendContext::ensure_ion(IonBuffer& buf, size_t need, ScratchPolicy polic
 // A shared expert may still be in flight if routing, assembly or a
 // subsequent launch fails. Leave the original exception in charge.
 void BackendContext::drain_after_error() noexcept {
+    if (dev_ctx->multi_group) {
+        try {
+            dev_ctx->multi_group->sync_all();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] multi drain failed: %s\n", e.what());
+        }
+        return;
+    }
     if (!dev_ctx->rt) return;
     try {
         dev_ctx->rt->sync();
@@ -67,7 +91,21 @@ void BackendContext::drain_after_error() noexcept {
 #endif
 
 BackendContext::~BackendContext() {
+    // Aggregate sub-context execution counters before tearing them down.
+    for (const auto& sc : multi_sub_ctxs) {
+        if (!sc) continue;
+        stats.plan_cache_hits += sc->stats.plan_cache_hits;
+        stats.plan_cache_misses += sc->stats.plan_cache_misses;
+        stats.multi_fullnet_launches += sc->stats.multi_fullnet_launches;
+        stats.lazy_head_skipped += sc->stats.lazy_head_skipped;
+        stats.lazy_head_materialized += sc->stats.lazy_head_materialized;
+        stats.backend_argmax_hits += sc->stats.backend_argmax_hits;
+        stats.backend_stoch_hits += sc->stats.backend_stoch_hits;
+        stats.fused_get_rows_hits += sc->stats.fused_get_rows_hits;
+    }
+    multi_sub_ctxs.clear();
     sd_exec::release_state(*this);
+
 #ifdef CV84X6_ENABLE_BMLIB
     if (pending_head_unconsumed) {
         stats.lazy_head_skipped++;

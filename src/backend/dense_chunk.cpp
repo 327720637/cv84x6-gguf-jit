@@ -8,6 +8,11 @@ namespace cv84x6::backend {
 
 void DenseRequest::write_chunk_hidden_contiguous(const CachedLlmPlan* plan, uint32_t c0, uint32_t cur_M) {
     const size_t chunk_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
+    if (ctx.use_stage_in_ion) {
+        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, chunk_bytes);
+        rt->sync_all();
+        return;
+    }
     uint8_t* mapped_neuron = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
     if (mapped_neuron) {
         auto* dst_bf16 = reinterpret_cast<uint16_t*>(mapped_neuron + plan->neuron_layout.hidden);
@@ -35,6 +40,11 @@ void DenseRequest::write_chunk_hidden_contiguous(const CachedLlmPlan* plan, uint
 void DenseRequest::write_chunk_hidden_gathered(const CachedLlmPlan* plan, const std::vector<uint32_t>& tok_list) {
     const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
     const size_t chunk_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
+    if (ctx.use_stage_in_ion) {
+        ctx.neuron_ion.copy_from(ctx.stage_in_ion, plan->neuron_layout.hidden, 0, chunk_bytes);
+        rt->sync_all();
+        return;
+    }
     std::vector<int32_t> gathered_ids;
     if (batch.input.use_fused_get_rows) {
         gathered_ids.resize(cur_M);
@@ -133,10 +143,15 @@ void DenseRequest::write_chunk_rope_and_mask(const CachedLlmPlan* plan, const in
 
 void DenseRequest::collect_chunk_hidden(const CachedLlmPlan* plan, const std::vector<uint32_t>& tok_list,
                                         bool contiguous, uint32_t c0, uint32_t cur_M) {
-    if (!(g.has_output_norm || g.has_lm_head)) return;
+    if (ctx.stage_output_keep_in_ion) {
+        ctx.stage_out_hidden_off = plan->neuron_layout.hidden;
+        return;
+    }
+    if (!(g.has_output_norm || g.has_lm_head || g.final_hidden_tensor != nullptr)) return;
+    const bool collect_all = want_all_outputs || g.final_hidden_tensor != nullptr;
     const size_t row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
     const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-    if (contiguous && want_all_outputs) {
+    if (contiguous && collect_all) {
         const size_t nbytes = static_cast<size_t>(cur_M) * row_bytes;
         if (m_neu) {
             ctx.neuron_ion.invalidate(plan->neuron_layout.hidden, nbytes);
@@ -176,7 +191,7 @@ void DenseRequest::collect_chunk_hidden(const CachedLlmPlan* plan, const std::ve
             ctx.neuron_ion.download(chunk_bf16_out.data(), nbytes, plan->neuron_layout.hidden);
             src_rows = chunk_bf16_out.data();
         }
-        if (want_all_outputs) {
+        if (collect_all) {
             for (uint32_t idx = 0; idx < cur_M; ++idx) {
                 std::memcpy(ctx.pending_hidden_bf16.data() + static_cast<size_t>(tok_list[idx]) * g.hidden_size,
                             src_rows + static_cast<size_t>(idx) * g.hidden_size, row_bytes);

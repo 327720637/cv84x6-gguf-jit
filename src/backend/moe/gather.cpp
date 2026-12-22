@@ -94,6 +94,7 @@ CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const d
         };
 
         auto emit_head = [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            if (!(g.has_output_norm && g.has_lm_head)) return;
             BufferContext* hb = nullptr;
             RepackedTensorInfo hmeta;
             if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
@@ -167,10 +168,13 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
     const GatherConfig config{kv_bucket, p2_tn, cb_gather, per_stream_read, gdn_fp32, score_bytes, guard_stride};
     auto* plan = gather_plan(config, compact);
 
+    const bool has_head = g.has_output_norm && g.has_lm_head;
     const size_t need_neuron = static_cast<size_t>(plan->neuron_layout.total_bytes + plan->moe_scratch.total_bytes);
     ctx.ensure_ion(ctx.neuron_ion, need_neuron + guard_bytes);
     ctx.ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-    ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.vocab_size) * g.M * sizeof(uint16_t));
+    if (has_head) {
+        ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.vocab_size) * g.M * sizeof(uint16_t));
+    }
 
     uint8_t* mapped_neuron = write_decode_input(plan->neuron_layout);
 
@@ -330,7 +334,9 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
             req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             state.bind_pending(req);
         }
-        req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        if (has_head) {
+            req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        }
         plan->cmd.fill_request(req);
     };
 
