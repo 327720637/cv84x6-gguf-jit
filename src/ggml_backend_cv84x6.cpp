@@ -54,7 +54,7 @@
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #elif defined(__SSE2__)
-#include <emmintrin.h>
+#include <immintrin.h>
 #endif
 
 namespace {
@@ -2979,7 +2979,131 @@ void store_f32_to_tensor(const ggml_tensor* t, const std::vector<float>& vals) {
     write_tensor_from_host(base, raw.data(), raw.size());
 }
 
-enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+bool host_has_avx2_fma() noexcept {
+    static const bool supported = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+    return supported;
+}
+
+__attribute__((target("avx2,fma")))
+float fa_dot_avx2(const float* __restrict__ a, const float* __restrict__ b, size_t n) noexcept {
+    __m256 v0 = _mm256_setzero_ps();
+    __m256 v1 = _mm256_setzero_ps();
+    size_t d = 0;
+    for (; d + 16 <= n; d += 16) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), v0);
+        v1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d + 8), _mm256_loadu_ps(b + d + 8), v1);
+    }
+    v0 = _mm256_add_ps(v0, v1);
+    for (; d + 8 <= n; d += 8) {
+        v0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + d), _mm256_loadu_ps(b + d), v0);
+    }
+    const __m128 hi = _mm256_extractf128_ps(v0, 1);
+    const __m128 lo = _mm256_castps256_ps128(v0);
+    const __m128 s4 = _mm_add_ps(lo, hi);
+    alignas(16) float tmp[4];
+    _mm_store_ps(tmp, s4);
+    float acc = (tmp[0] + tmp[1]) + (tmp[2] + tmp[3]);
+    for (; d < n; ++d) acc += a[d] * b[d];
+    return acc;
+}
+
+__attribute__((target("avx2,fma")))
+void fa_axpy_avx2(float* __restrict__ dst_v, const float* __restrict__ vr, float p, size_t n) noexcept {
+    const __m256 vp = _mm256_set1_ps(p);
+    size_t d = 0;
+    for (; d + 8 <= n; d += 8) {
+        _mm256_storeu_ps(dst_v + d, _mm256_fmadd_ps(vp, _mm256_loadu_ps(vr + d), _mm256_loadu_ps(dst_v + d)));
+    }
+    for (; d < n; ++d) dst_v[d] += p * vr[d];
+}
+
+__attribute__((target("avx2,fma")))
+inline float fa_hsum256_avx2(const __m256 v) noexcept {
+    const __m128 s = _mm_add_ps(_mm256_castps256_ps128(v), _mm256_extractf128_ps(v, 1));
+    alignas(16) float t[4];
+    _mm_store_ps(t, s);
+    return (t[0] + t[1]) + (t[2] + t[3]);
+}
+
+__attribute__((target("avx2,fma")))
+void fa_q4_scores_avx2(const float* __restrict__ q0, const float* __restrict__ q1,
+                       const float* __restrict__ q2, const float* __restrict__ q3,
+                       const float* __restrict__ kb, size_t D, size_t n_cols, float scale,
+                       float* __restrict__ s0, float* __restrict__ s1,
+                       float* __restrict__ s2, float* __restrict__ s3,
+                       float max_s[4]) noexcept {
+    for (size_t ic = 0; ic < n_cols; ++ic) {
+        const float* __restrict__ kr = kb + ic * D;
+        __m256 a0 = _mm256_setzero_ps();
+        __m256 a1 = _mm256_setzero_ps();
+        __m256 a2 = _mm256_setzero_ps();
+        __m256 a3 = _mm256_setzero_ps();
+        size_t d = 0;
+        for (; d + 8 <= D; d += 8) {
+            const __m256 vk = _mm256_loadu_ps(kr + d);
+            a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q0 + d), vk, a0);
+            a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q1 + d), vk, a1);
+            a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q2 + d), vk, a2);
+            a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q3 + d), vk, a3);
+        }
+        float r0 = fa_hsum256_avx2(a0);
+        float r1 = fa_hsum256_avx2(a1);
+        float r2 = fa_hsum256_avx2(a2);
+        float r3 = fa_hsum256_avx2(a3);
+        for (; d < D; ++d) {
+            const float kv = kr[d];
+            r0 += q0[d] * kv;
+            r1 += q1[d] * kv;
+            r2 += q2[d] * kv;
+            r3 += q3[d] * kv;
+        }
+        r0 *= scale; r1 *= scale; r2 *= scale; r3 *= scale;
+        s0[ic] = r0; if (r0 > max_s[0]) max_s[0] = r0;
+        s1[ic] = r1; if (r1 > max_s[1]) max_s[1] = r1;
+        s2[ic] = r2; if (r2 > max_s[2]) max_s[2] = r2;
+        s3[ic] = r3; if (r3 > max_s[3]) max_s[3] = r3;
+    }
+}
+
+__attribute__((target("avx2,fma")))
+void fa_q4_pv_avx2(const float* __restrict__ s0, const float* __restrict__ s1,
+                   const float* __restrict__ s2, const float* __restrict__ s3,
+                   const float inv_sum[4], const float* __restrict__ vb,
+                   size_t D_v, size_t n_cols,
+                   float* __restrict__ d0, float* __restrict__ d1,
+                   float* __restrict__ d2, float* __restrict__ d3) noexcept {
+    for (size_t ic = 0; ic < n_cols; ++ic) {
+        const float p0 = s0[ic] * inv_sum[0];
+        const float p1 = s1[ic] * inv_sum[1];
+        const float p2 = s2[ic] * inv_sum[2];
+        const float p3 = s3[ic] * inv_sum[3];
+        if (p0 == 0.0f && p1 == 0.0f && p2 == 0.0f && p3 == 0.0f) continue;
+        const float* __restrict__ vr = vb + ic * D_v;
+        const __m256 vp0 = _mm256_set1_ps(p0);
+        const __m256 vp1 = _mm256_set1_ps(p1);
+        const __m256 vp2 = _mm256_set1_ps(p2);
+        const __m256 vp3 = _mm256_set1_ps(p3);
+        size_t d = 0;
+        for (; d + 8 <= D_v; d += 8) {
+            const __m256 vv = _mm256_loadu_ps(vr + d);
+            _mm256_storeu_ps(d0 + d, _mm256_fmadd_ps(vp0, vv, _mm256_loadu_ps(d0 + d)));
+            _mm256_storeu_ps(d1 + d, _mm256_fmadd_ps(vp1, vv, _mm256_loadu_ps(d1 + d)));
+            _mm256_storeu_ps(d2 + d, _mm256_fmadd_ps(vp2, vv, _mm256_loadu_ps(d2 + d)));
+            _mm256_storeu_ps(d3 + d, _mm256_fmadd_ps(vp3, vv, _mm256_loadu_ps(d3 + d)));
+        }
+        for (; d < D_v; ++d) {
+            const float vv = vr[d];
+            d0[d] += p0 * vv;
+            d1[d] += p1 * vv;
+            d2[d] += p2 * vv;
+            d3[d] += p3 * vv;
+        }
+    }
+}
+#endif
+
+ggml_status execute_single_op_fallback(const ggml_tensor* node) {
     if (!node) return GGML_STATUS_SUCCESS;
     switch (node->op) {
         case GGML_OP_NONE:
@@ -4007,6 +4131,9 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                 return p * pow2k;
             };
             auto dot_f32 = [](const float* __restrict__ a, const float* __restrict__ b, size_t n) -> float {
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                if (host_has_avx2_fma()) return fa_dot_avx2(a, b, n);
+#endif
                 float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
                 size_t d = 0;
 #if defined(__aarch64__)
@@ -4045,6 +4172,12 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                 return dot;
             };
             auto axpy_f32 = [](float* __restrict__ dst_v, const float* __restrict__ vr, float p, size_t n) {
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                if (host_has_avx2_fma()) {
+                    fa_axpy_avx2(dst_v, vr, p, n);
+                    return;
+                }
+#endif
                 size_t d = 0;
 #if defined(__SSE2__)
                 const __m128 vp = _mm_set1_ps(p);
@@ -4090,6 +4223,11 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                             float* __restrict__ s1 = scores.data() + n_cols;
                             float* __restrict__ s2 = scores.data() + 2u * n_cols;
                             float* __restrict__ s3 = scores.data() + 3u * n_cols;
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                            if (host_has_avx2_fma()) {
+                                fa_q4_scores_avx2(q0, q1, q2, q3, kb, D, n_cols, scale, s0, s1, s2, s3, max_s);
+                            } else
+#endif
                             for (size_t ic = 0; ic < n_cols; ++ic) {
                                 const float* __restrict__ kr = kb + ic * D;
                                 float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, r3 = 0.0f;
@@ -4145,6 +4283,11 @@ enum ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                             float* __restrict__ d1 = dptrs[1];
                             float* __restrict__ d2 = dptrs[2];
                             float* __restrict__ d3 = dptrs[3];
+#if defined(__x86_64__) && !defined(CV84X6_ENABLE_BMLIB) && (defined(__GNUC__) || defined(__clang__))
+                            if (host_has_avx2_fma()) {
+                                fa_q4_pv_avx2(s0, s1, s2, s3, inv_sum, vb, D_v, n_cols, d0, d1, d2, d3);
+                            } else
+#endif
                             for (size_t ic = 0; ic < n_cols; ++ic) {
                                 const float p0 = s0[ic] * inv_sum[0];
                                 const float p1 = s1[ic] * inv_sum[1];

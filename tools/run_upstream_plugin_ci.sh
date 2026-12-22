@@ -92,49 +92,6 @@ echo "=== [Upstream Plugin CI] llama.cpp v1.2.0 Backend Verification ==="
 echo "  PLUGIN_SO = ${PLUGIN_SO}"
 echo "  LLAMA_BIN = ${LLAMA_BIN}"
 
-# Start long-running suites 4-6 in the background first so suites 1-3 overlap cleanly
-OPS_SUP_LOG="${WORK_TMP}/ops_support.log"
-OPS_TEST_LOG="${WORK_TMP}/ops_test.log"
-OPS_FILTER='RMS_NORM,ROPE,SOFT_MAX,SWIGLU,GEGLU,GEGLU_ERF,GET_ROWS,SET_ROWS'
-
-ARCHS_TMP="${WORK_TMP}/archs_tmp"
-mkdir -p "${ARCHS_TMP}"
-ARCHS_LOG="${WORK_TMP}/archs.log"
-ARCHS_REGEX='^(qwen2|qwen3|qwen3moe|qwen35|qwen35moe|llama|olmoe|gemma4|minicpm5_moe|nanbeige)$'
-
-MTMD_LOG="${WORK_TMP}/mtmd.log"
-MTMD_REGEX='^(mlp|qwen2vl_merger|qwen2\.5vl_merger|qwen3vl_merger|gemma4uv|minicpmv4_7)$'
-
-PAR_START="$(date +%s)"
-(
-    t0="$(date +%s)"
-    GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 30 \
-        "${LLAMA_BIN}/test-backend-ops" support -b CV84X6 > "${OPS_SUP_LOG}" 2>&1
-    GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 90 \
-        "${LLAMA_BIN}/test-backend-ops" test -b CV84X6 -j 4 -o "${OPS_FILTER}" > "${OPS_TEST_LOG}" 2>&1
-    t1="$(date +%s)"
-    echo "$((t1 - t0))" > "${WORK_TMP}/ops.sec"
-) &
-PID_OPS=$!
-
-(
-    t0="$(date +%s)"
-    TMPDIR="${ARCHS_TMP}" GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 90 \
-        "${LLAMA_BIN}/test-llama-archs" -b CV84X6 -a "${ARCHS_REGEX}" -s 42 > "${ARCHS_LOG}" 2>&1
-    t1="$(date +%s)"
-    echo "$((t1 - t0))" > "${WORK_TMP}/archs.sec"
-) &
-PID_ARCHS=$!
-
-(
-    t0="$(date +%s)"
-    GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 120 \
-        "${LLAMA_BIN}/test-mtmd-model" -p "${MTMD_REGEX}" -s 42 > "${MTMD_LOG}" 2>&1
-    t1="$(date +%s)"
-    echo "$((t1 - t0))" > "${WORK_TMP}/mtmd.sec"
-) &
-PID_MTMD=$!
-
 # 1. test-backend-tensor
 t0="$(date +%s)"
 echo "--- [1/6] test-backend-tensor ---"
@@ -148,7 +105,7 @@ fi
 t1="$(date +%s)"
 echo "[PASS] 1/6 test-backend-tensor (2/2 backends passed, $((t1 - t0))s)"
 
-# 2. test-backend-sched
+# 2. test-backend-sched (run before parallel suites so thread-scheduling tests never contend)
 t0="$(date +%s)"
 echo "--- [2/6] test-backend-sched ---"
 SCHED_LOG="${WORK_TMP}/sched.log"
@@ -195,7 +152,49 @@ fi
 t1="$(date +%s)"
 echo "[PASS] 3/6 test-backend-sampler (${SAMPLER_SUBTESTS}/${SAMPLER_SUBTESTS} subtests PASS, llm_fused=${SAMPLER_TOT_F}, fallback=${SAMPLER_TOT_FB}, $((t1 - t0))s)"
 
-# Wait for parallel suites 4-6 to finish
+# 4-6. Run test-backend-ops, test-llama-archs, and test-mtmd-model in parallel (isolated TMPDIR & logs)
+OPS_SUP_LOG="${WORK_TMP}/ops_support.log"
+OPS_TEST_LOG="${WORK_TMP}/ops_test.log"
+OPS_FILTER='RMS_NORM,ROPE,SOFT_MAX,SWIGLU,GEGLU,GEGLU_ERF,GET_ROWS,SET_ROWS'
+
+ARCHS_TMP="${WORK_TMP}/archs_tmp"
+mkdir -p "${ARCHS_TMP}"
+ARCHS_LOG="${WORK_TMP}/archs.log"
+ARCHS_REGEX='^(qwen2|qwen3|qwen3moe|qwen35|qwen35moe|llama|olmoe|gemma4|minicpm5_moe|nanbeige)$'
+
+MTMD_LOG="${WORK_TMP}/mtmd.log"
+MTMD_REGEX='^(mlp|qwen2vl_merger|qwen2\.5vl_merger|qwen3vl_merger|gemma4uv|minicpmv4_7)$'
+
+PAR_START="$(date +%s)"
+(
+    t0="$(date +%s)"
+    GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 30 \
+        "${LLAMA_BIN}/test-backend-ops" support -b CV84X6 > "${OPS_SUP_LOG}" 2>&1
+    GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 90 \
+        "${LLAMA_BIN}/test-backend-ops" test -b CV84X6 -j 4 -o "${OPS_FILTER}" > "${OPS_TEST_LOG}" 2>&1
+    t1="$(date +%s)"
+    echo "$((t1 - t0))" > "${WORK_TMP}/ops.sec"
+) &
+PID_OPS=$!
+
+(
+    t0="$(date +%s)"
+    TMPDIR="${ARCHS_TMP}" GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 90 \
+        "${LLAMA_BIN}/test-llama-archs" -b CV84X6 -a "${ARCHS_REGEX}" -s 42 > "${ARCHS_LOG}" 2>&1
+    t1="$(date +%s)"
+    echo "$((t1 - t0))" > "${WORK_TMP}/archs.sec"
+) &
+PID_ARCHS=$!
+
+(
+    t0="$(date +%s)"
+    GGML_BACKEND_PATH="${PLUGIN_SO}" timeout -k 5 120 \
+        "${LLAMA_BIN}/test-mtmd-model" -p "${MTMD_REGEX}" -s 42 > "${MTMD_LOG}" 2>&1
+    t1="$(date +%s)"
+    echo "$((t1 - t0))" > "${WORK_TMP}/mtmd.sec"
+) &
+PID_MTMD=$!
+
 set +e
 wait "${PID_OPS}"; RC_OPS=$?; PID_OPS=""
 wait "${PID_ARCHS}"; RC_ARCHS=$?; PID_ARCHS=""
