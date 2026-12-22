@@ -21,24 +21,24 @@
 
 ---
 
-## 2. 代码地图与模块职责
+## 2. 整体架构框架与代码地图
 
-修改前优先定位所属模块，保持模块化边界清晰（不要把所有逻辑堆回单一大函数）：
+本仓库按 4 个 CMake 目标明确分层：**`cv84x6_core`**（纯无设备依赖 ISA/GGUF/JIT 原语）→ **`cv84x6_ggml_plan`**（纯拓扑 GGML 图匹配与 MTP 生成，无设备依赖）→ **`cv84x6_runtime`**（`CV84X6_ENABLE_BMLIB` 裸 `bmlib`/ION/提交同步）→ **`ggml-cv84x6`**（GGML Backend API v3 插件，薄 C ABI 入口 `src/ggml_backend_cv84x6.cpp` + 模块化实现目录 `src/backend/`）。
 
-| 模块 | 关键文件 | 核心职责 |
+> **强制阅读**：编写、拆分或审查任何 C++17 代码前，必读 **[`skills/coding-standards/SKILL.md`](skills/coding-standards/SKILL.md)**（编译目标依赖图、模块拆分与命名、资源所有权表、RAII/并发/错误传播与提交规范）；改动后端插件必读 **[`skills/coding-standards/references/ggml-backend.md`](skills/coding-standards/references/ggml-backend.md)**（新增算子、派发优先级、MoE 拆解与缓存失效反例）。
+
+| 模块 | 所属目标 / 关键文件 | 核心职责 |
 |---|---|---|
-| **ISA 与硬件描述符** | `include/cv84x6/{types,bitpack,isa}.hpp`, `src/isa.cpp` | CV84X6 全 12 类 BDC/GDMA/MsgSync/Cmp/Gather 描述符位域编码、`CoreTopology`、`CV84X6_CORE_LIST` 解析、保 Tag 45-bit `PatchTable`、`static_program.hpp` |
-| **GGUF 解析与无损重排** | `include/cv84x6/gguf.hpp`, `src/gguf.cpp` | `mmap` GGUF v2/v3 读取、多线程分面重排、2B 对称 Scale（`Q4_0`/`Q8_0`）无损压缩、精确去量化参考 |
-| **裸 `bmlib` 运行时** | `include/cv84x6/runtime.hpp`, `src/runtime.cpp` | 64 位 `_u64` `IonBuffer` RAII（Cached `mmap` + `copy_from`/`zero_range` DMA 一致性守卫）、`bm_set_core_affinity`、`bm_thread_sync_from_core`、`sg_api_multi_fullnet` 协议打包 |
-| **通用算子与层 JIT** | `src/jit_{matmul,ops,layer}.cpp`, `src/{attention_mask,attention_plan,dma_binding,layer_bindings,pointwise,recurrent_move}.hpp` | `dq2` / `BF16` 矩阵（含小批量 `M<=16` 转置 64-Lane `sMM2`）、16-Lane RMSNorm、层间融合、多流全重叠 FP32 FA、3-Slot 环缓 GDN |
-| **Sparse MoE JIT** | `include/cv84x6/jit_moe.hpp`, `src/jit_moe.cpp`, `src/{expert_gather,moe_program}.hpp` | `1/2/4` 核专家主序 N 维分片、片上精确迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码、Prefill 零拷贝 + 64-Lane Scatter-Reduce、MoE 连续合批 |
-| **Qwen4 通用原语** | `src/jit_qwen4_primitives.cpp`, `src/ggml_backend_qwen4_exec.inl`, `src/{qsa_pool,lookup_warmup}.hpp` | Hyper-Connections、QSA 压缩索引（Dense/Sparse 严格排除 `sentinel == qsa_n_kv`）、0-ION Host PLE Engram + 扩张因果 Conv1d |
-| **MTP 与多模态 ViT** | `src/jit_mtp.cpp`, `src/vision.cpp`, `src/vision_encoder.cpp`, `src/vision_device.hpp` | `match_mtp_graph`、48L GDN `rs_replay` 片上无损回滚、动态分辨率 1-Template ViT（含同网格 `B=4` 合批与流式 ION 加载） |
-| **GGML 后端插件入口** | `src/ggml_graph_plan.cpp`, `src/ggml_backend_cv84x6.cpp`, `src/{sampling_prefix,bf16_neon,bounded_cache,embedding_rows,parallel}.hpp` | GGML Backend API v3 插件注册、纯拓扑图匹配与 32 槽指纹缓存、Embedding/Rerank 池化截断、全栈 NEON BF16 采样、多流调度与 `--cache-ram` 同步 |
+| **ISA 与硬件描述符** | `cv84x6_core`: `include/cv84x6/{types,bitpack,isa}.hpp`, `src/isa.cpp` | CV84X6 全 12 类 BDC/GDMA/MsgSync/Cmp/Gather 描述符位域编码、`CoreTopology`、`CV84X6_CORE_LIST` 解析、保 Tag 45-bit `PatchTable`、`static_program.hpp` |
+| **GGUF 解析与无损重排** | `cv84x6_core`: `include/cv84x6/gguf.hpp`, `src/gguf.cpp` | `mmap` GGUF v2/v3 读取、多线程分面重排、2B 对称 Scale（`Q4_0`/`Q8_0`）无损压缩、精确去量化参考 |
+| **通用算子与多模态 JIT 原语** | `cv84x6_core`: `src/jit_{matmul,ops,layer,moe,qwen4_primitives,audio_encdec,bidir_shortconv,diffusion_2d}.cpp`, `src/vision.cpp` | `dq2`/`BF16` 矩阵、16-Lane RMSNorm、多流 FA、3-Slot 环缓 GDN、Sparse MoE `GDMA_gather` 1-Launch、Qwen4 HC/QSA/PLE、1D Conv/双向 Encoder/ShortConv、2D Diffusion/DiT 与 1-Template ViT |
+| **纯拓扑图计划与 MTP** | `cv84x6_ggml_plan`: `src/ggml_graph_plan.cpp`, `src/jit_mtp.cpp` | 纯拓扑/形状/类型/`op_params` 图匹配（0 模型名分支、0 设备依赖）与 MTP 指令生成 |
+| **裸 `bmlib` 运行时** | `cv84x6_runtime`: `include/cv84x6/runtime.hpp`, `src/runtime.cpp`, `src/engine.cpp`, `src/vision_encoder.cpp` | 64 位 `_u64` `IonBuffer` RAII（Cached `mmap` + DMA 一致性守卫）、`bm_set_core_affinity`、`bm_thread_sync_from_core`、`sg_api_multi_fullnet` 协议打包与独立推理引擎 |
+| **GGML 后端插件模块** | `ggml-cv84x6`: `src/ggml_backend_cv84x6.cpp`（薄 C 入口）+ `src/backend/{registry,device,buffer,context,capabilities,dispatch,graph_cache,fallback*,logits,dense*,bidir*,whisper*,sd*,qwen4}.cpp`, `src/backend/{moe,hc}/` | GGML Backend API v3/v4 插件注册、设备/缓冲/实例分层所有权、纯拓扑派发与指纹缓存、延迟 logits 读回、单算子回退与各模态执行器（已彻底消除 `.inl` 文本包含） |
 | **发版与双 `.deb` 打包** | `VERSION`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、双 `arm64` `.deb` 隔离打包与静态审计、22 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器双 `.deb` 验收 |
-| **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/QEMU `.deb`/22 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
-| **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 11 组 CTest（含 G2 离线硬件描述符静态审计器 + G3 开源软件 ISA 功能仿真器与虚拟 NaN 投毒 `test_isa_verifier_emu`，覆盖 ISA/GGUF/MatMul/Ops/Layer/MoE/Qwen4/ViT/GGML 后端/MTP） |
-| **演进路线与经验库** | `TODO.md`, `skills/README.md`, `skills/*/SKILL.md` | P0/P1/P2/P3 多前端与全类别模型适配总表（`TODO.md`）以及面向 Code Agent 的算子适配、性能优化与多前端对接实战经验库（`skills/`） |
+| **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/run_upstream_plugin_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/上游 6 套插件测试/QEMU `.deb`/22 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
+| **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 18 组 Host CTest（含 G2/G3 `test_isa_verifier_emu`、49-op `test_ggml_op_parity`、`test_runtime_fault_inject`、`test_ggml_logits_readback`、`test_sd_backend_graph` 与全栈 JIT/后端回归） |
+| **演进路线与经验库** | `TODO.md`, `skills/README.md`, `skills/*/SKILL.md` | P0/P1/P2/P3 多前端与全类别模型适配总表（`TODO.md`）以及面向 Code Agent 的代码编写规范、算子适配、性能优化与多前端对接知识库（`skills/`） |
 
 ---
 
@@ -46,7 +46,7 @@
 
 1. **TPU协处理器 `sg_api_multi_fullnet` Tag 基址必须 256 字节对齐**：
    - 任何传给 `TensorBinding::user_addr` 的 ION 物理基址必须满足 `(addr & 255ULL) == 0`，否则会在实硅上触发 `mbox job timeout` 进而导致 `mailbox degraded`！
-   - 若子张量偏移非 256B 对齐（如 `rotary_dim=64` 奇数 `pos` 偏移 `+128B`，或 `q_norm_w`），必须将基址向下对齐 `off & ~255ULL`，把余数 `off & 255ULL` 折入描述符 offset 与缓存键（参见 PR #35 `src/ggml_backend_qwen4_exec.inl`）。
+   - 若子张量偏移非 256B 对齐（如 `rotary_dim=64` 奇数 `pos` 偏移 `+128B`，或 `q_norm_w`），必须将基址向下对齐 `off & ~255ULL`，把余数 `off & 255ULL` 折入描述符 offset 与缓存键（参见 `src/backend/qwen4.cpp`、`src/backend/hc/`）。
 2. **`1/2/4-Core` `MsgSync` 高段分区防碰撞**：
    - SophonSDK 2.4 固件在 `[2,3]` 核组上可能使用低段 `msg_id=0`。本后端必须严格走 `CoreTopology` 映射：`1-core` 零跨核 `MsgSync`，`2-core` 按 `core_start` 隔离高段槽位（`[0,1]->[192..215]`、`[1,2]->[168..187]`、`[2,3]->[136..155]`）。
    - 多核提交统一使用 `bm_set_core_affinity(start, count)` + `tpu_kernel_launch_from_multi_cores` + `bm_thread_sync_from_core(start)`；模块卸载仅调用 `free_module`，**严禁调用 `unload` 破坏固件驻留**。
@@ -58,7 +58,7 @@
    - 统一 KV 回收低位空洞、新到达 Prompt 与正在解码请求混批时，缓存键必须包含流序与写段信息，确保归约顺序与单流串行一致（`src/attention_plan.hpp`）。
    - 向量化 scatter 末片（`M < tile`）必须保留完整 tile 分配地址，避免下一片权重 DMA 覆写仍在回写的上一片输出（`src/jit_moe.cpp`）。
 5. **图缓存探针完整性**：
-   - `insert_cgraph_llm_cache` 探针筛选 `GET_ROWS` 时须同时排除 `tok_embd_weight` 与 `ple_table_w`，避免漏探循环状态节点。
+   - `src/backend/graph_cache.cpp` 中 `insert_cgraph_llm_cache` 探针筛选 `GET_ROWS` 时须同时排除 `tok_embd_weight` 与 `ple_table_w`，避免漏探循环状态节点。
 6. **Roofline 现实约束**：
    - CV84X6 理论峰宽 `136.53 GB/s`（128-bit × 8533 MT/s）。优化前先核算每步逻辑字节载荷与带宽下限，避免在已贴近物理带宽墙的单步路径上做无效微调或试图有损合并分组。
 
@@ -68,7 +68,7 @@
 
 完整七层发布质量门禁（G1–G6 无实机 CI + G7 极简真机终审）见 **[docs/release-testing.md](docs/release-testing.md)**。
 
-**所有代码改动提交 PR 前必须通过以下三套 `-Werror` CTest（11/11 全绿，0 警告、0 泄漏）以及 G4/G6 宿主机无实机门禁**：
+**所有代码改动提交 PR 前必须通过以下三套 `-Werror` CTest（Host 18/18 全绿，0 警告、0 泄漏）以及 G4/上游 6 套插件/G6 宿主机无实机门禁**：
 
 ```bash
 # 1. Host Release (-Werror)（含 G2/G3 test_isa_verifier_emu）
@@ -171,7 +171,7 @@ bash packaging/build_debs.sh
 
 **正式发版前必须逐项确认以下 G1–G7 门禁全部通过（完整流程见 [docs/release-testing.md](docs/release-testing.md)）**：
 1. **无实机 CI 自动门禁（G1–G6）全绿**：
-   - 更新 `VERSION` 合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **11/11 CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + AArch64 交叉编译 + G6 22 符号 ABI 白名单与合规检查）；
+   - 更新 `VERSION` 合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **18/18 Host CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh` + AArch64 交叉编译 + G6 22 符号 ABI 白名单与合规检查）；
    - 推送 `v<VERSION>` Git Tag 自动触发 `.github/workflows/release-gate.yml`：自动完成 Ubuntu 22.04 `arm64` multiarch 双 `.deb` 打包、`packaging/build_debs.sh` 静态门禁、G6 `--mode release` 校验、G5 `packaging/test_debs_qemu.sh`（ARM64 QEMU 容器内 `preinst` 冲突拦截 + `apt-get install` + 零 env + `dlopen` + 保数据 `apt-get purge`），并生成非覆盖 **Draft GitHub Release**。
 2. **板端极简终审（G7，1–5 分钟）全绿**：
    - 在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）执行 `tools/release_evb_smoke.sh`：
@@ -181,11 +181,12 @@ bash packaging/build_debs.sh
 
 ---
 
-## 7. `skills/` 经验沉淀与 `TODO.md` 持续进化契约（强制执行）
+## 7. `skills/` 规范、经验沉淀与 `TODO.md` 持续进化契约（强制执行）
 
-本仓库通过 `TODO.md` 与 `skills/` 目录构建面向 Code Agent 的持续自进化工程知识库。所有在本仓库执行算子适配、性能优化、前端对接或核心排障的 Code Agent，必须遵守以下闭环流程：
+本仓库通过 `TODO.md` 与 `skills/` 目录构建面向 Code Agent 的持续自进化工程知识库。所有在本仓库执行代码编写、模块化重构、算子适配、性能优化、前端对接或核心排障的 Code Agent，必须遵守以下闭环流程：
 
 1. **动手前先读 `TODO.md` 与对应 `skills/*/SKILL.md`**：
+   - **编写、拆分或审查任何 C++17 代码前必读** [`skills/coding-standards/SKILL.md`](skills/coding-standards/SKILL.md)（4 目标架构分层、接口与拆分原则、资源所有权、RAII/并发/错误传播与提交规范），涉及 GGML 插件实现同步查阅 [`skills/coding-standards/references/ggml-backend.md`](skills/coding-standards/references/ggml-backend.md)；
    - 算子/新架构原语适配前必读 [`skills/operator-adaptation/SKILL.md`](skills/operator-adaptation/SKILL.md)；
    - 性能优化前必读 [`skills/performance-optimization/SKILL.md`](skills/performance-optimization/SKILL.md)（特别核对 Roofline 边界与负向避坑录，禁止重做已证伪方向）；
    - 对接或升级 `llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp` 等 GGML 前端前必读 [`skills/ggml-frontend-integration/SKILL.md`](skills/ggml-frontend-integration/SKILL.md)。
