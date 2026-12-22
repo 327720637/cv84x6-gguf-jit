@@ -24,9 +24,11 @@ set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsop
 set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
 set(CV84X6_LLAMA_BUILD_DIR "" CACHE PATH "Path to llama.cpp build directory (containing bin/libggml-base.so)")
 set(CV84X6_LOGITS_TEST_MODELS "" CACHE STRING "Optional list of local GGUF files for EVB logits readback tests")
+set(CV84X6_GGML_DIR "" CACHE PATH "Optional override path to ggml source tree (e.g. stable-diffusion.cpp/ggml)")
 set(CV84X6_GGML_INCLUDE_DIR "" CACHE PATH "Optional override for ggml/include (e.g. standalone whisper.cpp)")
 set(CV84X6_GGML_SRC_DIR "" CACHE PATH "Optional override for ggml/src (containing ggml-backend-impl.h)")
 set(CV84X6_GGML_LIB_DIR "" CACHE PATH "Optional override for directory containing libggml-base.so")
+set(CV84X6_GGML_MAX_NAME "" CACHE STRING "Optional override for GGML_MAX_NAME (e.g. 160 for stable-diffusion.cpp)")
 
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
@@ -37,6 +39,7 @@ add_library(cv84x6_core STATIC
     src/jit_matmul.cpp
     src/jit_ops.cpp
     src/jit_audio_encdec.cpp
+    src/jit_diffusion_2d.cpp
     src/jit_moe.cpp
     src/jit_qwen4_primitives.cpp
     src/jit_bidir_shortconv.cpp
@@ -202,6 +205,16 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_jit_bidir_shortconv PRIVATE cv84x6_core)
     target_compile_options(test_jit_bidir_shortconv PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_jit_bidir_shortconv COMMAND test_jit_bidir_shortconv)
+
+    add_executable(test_jit_diffusion_2d
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_jit_diffusion_2d.cpp
+    )
+    target_include_directories(test_jit_diffusion_2d PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_jit_diffusion_2d PRIVATE cv84x6_core)
+    target_compile_options(test_jit_diffusion_2d PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_diffusion_2d COMMAND test_jit_diffusion_2d)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)
@@ -213,11 +226,14 @@ if(CV84X6_BUILD_GGML_BACKEND)
             get_filename_component(_CV84X6_GGML_ROOT "${CV84X6_GGML_INCLUDE_DIR}" DIRECTORY)
             set(_CV84X6_GGML_SRC "${_CV84X6_GGML_ROOT}/src")
         endif()
+    elseif(CV84X6_GGML_DIR AND EXISTS "${CV84X6_GGML_DIR}/include/ggml-backend.h")
+        set(_CV84X6_GGML_INC "${CV84X6_GGML_DIR}/include")
+        set(_CV84X6_GGML_SRC "${CV84X6_GGML_DIR}/src")
     elseif(CV84X6_LLAMA_CPP_DIR AND EXISTS "${CV84X6_LLAMA_CPP_DIR}/ggml/include/ggml-backend.h")
         set(_CV84X6_GGML_INC "${CV84X6_LLAMA_CPP_DIR}/ggml/include")
         set(_CV84X6_GGML_SRC "${CV84X6_LLAMA_CPP_DIR}/ggml/src")
     else()
-        message(FATAL_ERROR "CV84X6_BUILD_GGML_BACKEND=ON requires -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp or -DCV84X6_GGML_INCLUDE_DIR=/path/to/ggml/include")
+        message(FATAL_ERROR "CV84X6_BUILD_GGML_BACKEND=ON requires -DCV84X6_LLAMA_CPP_DIR=/path/to/llama.cpp, -DCV84X6_GGML_DIR=/path/to/ggml, or -DCV84X6_GGML_INCLUDE_DIR=/path/to/ggml/include")
     endif()
 
     set(CV84X6_GGML_INCLUDE_DIRS
@@ -242,6 +258,9 @@ if(CV84X6_BUILD_GGML_BACKEND)
         ${CMAKE_CURRENT_SOURCE_DIR}/include
         ${CV84X6_GGML_INCLUDE_DIRS}
     )
+    if(CV84X6_GGML_MAX_NAME)
+        target_compile_definitions(cv84x6_ggml_plan PUBLIC GGML_MAX_NAME=${CV84X6_GGML_MAX_NAME})
+    endif()
     target_link_libraries(cv84x6_ggml_plan PUBLIC cv84x6_core)
     target_compile_options(cv84x6_ggml_plan PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -273,7 +292,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
     endif()
 
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
-    # Loaded by unmodified llama.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
+    # Loaded by unmodified llama.cpp / stable-diffusion.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
     add_library(ggml-cv84x6 SHARED
         src/ggml_backend_cv84x6.cpp
     )
@@ -286,6 +305,9 @@ if(CV84X6_BUILD_GGML_BACKEND)
         GGML_BACKEND_SHARED
         GGML_BACKEND_BUILD
     )
+    if(CV84X6_GGML_MAX_NAME)
+        target_compile_definitions(ggml-cv84x6 PRIVATE GGML_MAX_NAME=${CV84X6_GGML_MAX_NAME})
+    endif()
     target_compile_options(ggml-cv84x6 PRIVATE -Wall -Wextra -Wpedantic)
     if(CV84X6_ENABLE_BMLIB)
         target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
@@ -303,56 +325,60 @@ if(CV84X6_BUILD_GGML_BACKEND)
         set_property(TARGET ggml-cv84x6 APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
-    if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")
-        add_executable(test_ggml_backend tests/test_ggml_backend.cpp)
-        if(CV84X6_ENABLE_BMLIB)
-            target_compile_definitions(test_ggml_backend PRIVATE CV84X6_ENABLE_BMLIB)
+    if(CV84X6_BUILD_TESTS AND _CV84X6_GGML_LIB_DIR AND EXISTS "${_CV84X6_GGML_LIB_DIR}/libggml.so")
+        if(CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")
+            add_executable(test_ggml_backend tests/test_ggml_backend.cpp)
+            if(CV84X6_ENABLE_BMLIB)
+                target_compile_definitions(test_ggml_backend PRIVATE CV84X6_ENABLE_BMLIB)
+            endif()
+            target_include_directories(test_ggml_backend PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CV84X6_GGML_INCLUDE_DIRS}
+            )
+            target_link_libraries(test_ggml_backend PRIVATE
+                cv84x6_ggml_plan
+                "${_CV84X6_GGML_LIB_DIR}/libggml.so"
+                "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+                "${_CV84X6_GGML_LIB_DIR}/libggml-cpu.so"
+            )
+            set_target_properties(test_ggml_backend PROPERTIES
+                BUILD_RPATH "${_CV84X6_GGML_LIB_DIR};${CMAKE_CURRENT_BINARY_DIR}"
+            )
+            target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
+            add_test(NAME test_ggml_backend
+                     COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
         endif()
-        target_include_directories(test_ggml_backend PRIVATE
-            ${CMAKE_CURRENT_SOURCE_DIR}/include
-            ${CV84X6_GGML_INCLUDE_DIRS}
-        )
-        target_link_libraries(test_ggml_backend PRIVATE
-            cv84x6_ggml_plan
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
-        )
-        set_target_properties(test_ggml_backend PROPERTIES
-            BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin;${CMAKE_CURRENT_BINARY_DIR}"
-        )
-        target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
-        add_test(NAME test_ggml_backend
-                 COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
 
-        add_executable(test_ggml_op_parity tests/test_ggml_op_parity.cpp)
-        target_link_libraries(test_ggml_op_parity PRIVATE
-            cv84x6_ggml_plan
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
-        )
-        target_compile_options(test_ggml_op_parity PRIVATE -Wall -Wextra -Wpedantic)
-        # A new advertised op or sub-op must have a successful numerical case.
-        set(backend_source "${CMAKE_CURRENT_SOURCE_DIR}/src/ggml_backend_cv84x6.cpp")
-        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${backend_source}")
-        file(READ "${backend_source}" backend_code)
-        string(FIND "${backend_code}" "bool cv84x6_dev_supports_op(" begin)
-        string(FIND "${backend_code}" "bool cv84x6_dev_offload_op(" end)
-        math(EXPR length "${end} - ${begin}")
-        string(SUBSTRING "${backend_code}" ${begin} ${length} support_code)
-        string(REGEX MATCHALL "case GGML_OP_[A-Z0-9_]+|GGML_(GLU|UNARY)_OP_[A-Z0-9_]+" advertised "${support_code}")
-        if(NOT advertised)
-            message(FATAL_ERROR "Cannot determine GGML operations for the parity test")
+        if(CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")
+            add_executable(test_ggml_op_parity tests/test_ggml_op_parity.cpp)
+            target_link_libraries(test_ggml_op_parity PRIVATE
+                cv84x6_ggml_plan
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
+            )
+            target_compile_options(test_ggml_op_parity PRIVATE -Wall -Wextra -Wpedantic)
+            # A new advertised op or sub-op must have a successful numerical case.
+            set(backend_source "${CMAKE_CURRENT_SOURCE_DIR}/src/ggml_backend_cv84x6.cpp")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${backend_source}")
+            file(READ "${backend_source}" backend_code)
+            string(FIND "${backend_code}" "bool cv84x6_dev_supports_op(" begin)
+            string(FIND "${backend_code}" "bool cv84x6_dev_offload_op(" end)
+            math(EXPR length "${end} - ${begin}")
+            string(SUBSTRING "${backend_code}" ${begin} ${length} support_code)
+            string(REGEX MATCHALL "case GGML_OP_[A-Z0-9_]+|GGML_(GLU|UNARY)_OP_[A-Z0-9_]+" advertised "${support_code}")
+            if(NOT advertised)
+                message(FATAL_ERROR "Cannot determine GGML operations for the parity test")
+            endif()
+            list(TRANSFORM advertised REPLACE "^case " "")
+            list(REMOVE_DUPLICATES advertised)
+            if(CV84X6_ENABLE_BMLIB)
+                list(REMOVE_ITEM advertised GGML_OP_SLEEP)
+                target_compile_definitions(test_ggml_op_parity PRIVATE CV84X6_ENABLE_BMLIB)
+            endif()
+            add_test(NAME test_ggml_op_parity
+                     COMMAND test_ggml_op_parity "$<TARGET_FILE:ggml-cv84x6>" ${advertised})
         endif()
-        list(TRANSFORM advertised REPLACE "^case " "")
-        list(REMOVE_DUPLICATES advertised)
-        if(CV84X6_ENABLE_BMLIB)
-            list(REMOVE_ITEM advertised GGML_OP_SLEEP)
-            target_compile_definitions(test_ggml_op_parity PRIVATE CV84X6_ENABLE_BMLIB)
-        endif()
-        add_test(NAME test_ggml_op_parity
-                 COMMAND test_ggml_op_parity "$<TARGET_FILE:ggml-cv84x6>" ${advertised})
 
         if(CV84X6_ENABLE_BMLIB AND CV84X6_LOGITS_TEST_MODELS)
             add_executable(test_ggml_logits_readback tests/test_ggml_logits_readback.cpp)
@@ -380,16 +406,37 @@ if(CV84X6_BUILD_GGML_BACKEND)
         )
         target_link_libraries(test_jit_mtp PRIVATE
             cv84x6_ggml_plan
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
-            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
+            "${_CV84X6_GGML_LIB_DIR}/libggml.so"
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+            "${_CV84X6_GGML_LIB_DIR}/libggml-cpu.so"
         )
         set_target_properties(test_jit_mtp PROPERTIES
-            BUILD_RPATH "${CV84X6_LLAMA_BUILD_DIR}/bin;${CMAKE_CURRENT_BINARY_DIR}"
+            BUILD_RPATH "${_CV84X6_GGML_LIB_DIR};${CMAKE_CURRENT_BINARY_DIR}"
         )
         target_compile_options(test_jit_mtp PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME test_jit_mtp
                  COMMAND test_jit_mtp "$<TARGET_FILE:ggml-cv84x6>")
+
+        add_executable(test_sd_backend_graph tests/test_sd_backend_graph.cpp)
+        target_include_directories(test_sd_backend_graph PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/include
+            ${CV84X6_GGML_INCLUDE_DIRS}
+        )
+        if(CV84X6_GGML_MAX_NAME)
+            target_compile_definitions(test_sd_backend_graph PRIVATE GGML_MAX_NAME=${CV84X6_GGML_MAX_NAME})
+        endif()
+        target_link_libraries(test_sd_backend_graph PRIVATE
+            cv84x6_ggml_plan
+            "${_CV84X6_GGML_LIB_DIR}/libggml.so"
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+            "${_CV84X6_GGML_LIB_DIR}/libggml-cpu.so"
+        )
+        set_target_properties(test_sd_backend_graph PROPERTIES
+            BUILD_RPATH "${_CV84X6_GGML_LIB_DIR};${CMAKE_CURRENT_BINARY_DIR}"
+        )
+        target_compile_options(test_sd_backend_graph PRIVATE -Wall -Wextra -Wpedantic)
+        add_test(NAME test_sd_backend_graph
+                 COMMAND test_sd_backend_graph "$<TARGET_FILE:ggml-cv84x6>")
     endif()
 
     # The host builds in .github/workflows/ci.yml run the full CTest set.

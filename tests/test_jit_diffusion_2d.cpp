@@ -1,0 +1,823 @@
+#include "cv84x6/cpu_ref.hpp"
+#include "cv84x6/gguf.hpp"
+#include "cv84x6/isa.hpp"
+#include "cv84x6/jit_diffusion_2d.hpp"
+#include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/types.hpp"
+
+#include "isa_emulator.hpp"
+#include "isa_verifier.hpp"
+#include "test_framework.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+using namespace cv84x6;
+
+namespace {
+
+struct DetRng {
+    uint64_t state;
+    explicit DetRng(uint64_t seed) : state(seed) {}
+    uint64_t next_u64() {
+        uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+        z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+        return z ^ (z >> 31);
+    }
+    float uniform_f32(float lo, float hi) {
+        double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+        return static_cast<float>(lo + (hi - lo) * u);
+    }
+};
+
+std::vector<float> make_rand_f32(DetRng& rng, size_t n, float lo = -1.0f, float hi = 1.0f) {
+    std::vector<float> v(n);
+    for (size_t i = 0; i < n; ++i) v[i] = rng.uniform_f32(lo, hi);
+    return v;
+}
+
+std::vector<uint16_t> f32_to_bf16_v(const std::vector<float>& v) {
+    std::vector<uint16_t> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = f32_to_bf16(v[i]);
+    return out;
+}
+
+std::vector<float> bf16_to_f32_v(const std::vector<uint16_t>& v) {
+    std::vector<float> out(v.size());
+    for (size_t i = 0; i < v.size(); ++i) out[i] = bf16_to_f32(v[i]);
+    return out;
+}
+
+void assert_acc(const std::vector<float>& ref, const std::vector<float>& got,
+                double min_cos, const char* label) {
+    ASSERT_EQ(ref.size(), got.size());
+    AccuracyStats st = compute_accuracy(ref, got);
+    if (st.nan_count != 0 || st.inf_count != 0 || st.cosine < min_cos) {
+        std::printf("  [ACC-FAIL] %s: cos=%.6f max_abs=%.6f mean_abs=%.6f nan=%u inf=%u\n",
+                    label, st.cosine, st.max_abs_err, st.mean_abs_err, st.nan_count, st.inf_count);
+    }
+    ASSERT_EQ(st.nan_count, 0u);
+    ASSERT_EQ(st.inf_count, 0u);
+    ASSERT_TRUE(st.cosine >= min_cos);
+}
+
+void verify_and_run(MultiCoreCmdBuffer& cmd, IsaEmulator& emu, const char* label) {
+    cmd.finalize();
+    auto vrep = verify_cmd_buffer(cmd);
+    if (!vrep.ok) {
+        std::printf("  [G2-FAIL] %s: %s\n", label, vrep.summary().c_str());
+    }
+    ASSERT_TRUE(vrep.ok);
+
+    // Hardware MsgSync alternation invariant: consecutive barriers on any core MUST NOT reuse
+    // the exact same msg_id (prevents 2-core counter race / mbox timeout on real CV84X6 silicon).
+    if (cmd.num_cores() > 1u) {
+        const auto& g = cmd.core(0).gdma_bytes();
+        size_t off = 0;
+        int32_t prev_send_msg_id = -1;
+        while (off + 16u <= g.size()) {
+            const uint8_t cmd_short = (g[off] >> 3) & 1u;
+            const uint8_t cmd_type = g[off + 4] & 0x1Fu;
+            const uint8_t sp_func = (g[off + 4] >> 5) & 0x7u;
+            const size_t sz = (cmd_type == 6u) ? DmaSysDesc::kSize : (cmd_short ? 16u : DmaTensorDesc::kSize);
+            if (cmd_type == 6u && sp_func == static_cast<uint8_t>(DmaSysSpFunc::SendMsg)) {
+                const int32_t mid = static_cast<int32_t>(g[off + 12]) |
+                                    (static_cast<int32_t>(g[off + 13] & 1u) << 8);
+                if (prev_send_msg_id == mid) {
+                    std::printf("  [BARRIER-RACE-FAIL] %s: consecutive MsgSync reused msg_id=%d\n", label, mid);
+                }
+                ASSERT_TRUE(prev_send_msg_id != mid);
+                prev_send_msg_id = mid;
+            }
+            if (sz == 0 || off + sz > g.size()) break;
+            off += sz;
+        }
+    }
+
+    auto eres = emu.execute(cmd, /*poison_lmem=*/true);
+    if (!eres.ok) {
+        std::printf("  [G3-FAIL] %s: %s\n", label, eres.error.c_str());
+    }
+    ASSERT_TRUE(eres.ok);
+}
+
+} // namespace
+
+// ============================================================================
+// P2-A: AdaLN-Zero (LayerNorm & RMSNorm, broadcast & per-token, 1/2/4-core)
+// ============================================================================
+
+TEST_CASE(p2a_adaln_zero_layernorm_and_rmsnorm_multicore) {
+    DetRng rng(20261221ULL);
+    const std::pair<uint32_t, uint32_t> topos[] = {{1, 0}, {2, 0}, {2, 2}, {4, 0}};
+
+    for (auto [nc, cs] : topos) {
+        // Case 1: Flux/SD3.5 LayerNorm + broadcast [1, H] scale & shift
+        {
+            const uint32_t M = 19, H = 128;
+            auto x = make_rand_f32(rng, M * H, -2.0f, 2.0f);
+            auto sc = make_rand_f32(rng, H, -0.5f, 0.5f);
+            auto sh = make_rand_f32(rng, H, -0.5f, 0.5f);
+            auto x_bf = f32_to_bf16_v(x);
+
+            AdaLnZeroConfig cfg;
+            cfg.M = M; cfg.hidden = H; cfg.eps = 1e-6f;
+            cfg.norm_kind = DiffusionNormKind::LayerNorm;
+            cfg.has_weight = false; cfg.has_bias = false;
+            cfg.has_scale = true; cfg.has_shift = true;
+            cfg.per_token_mod = false; cfg.mod_is_fp32 = true;
+            cfg.tag_input = 4; cfg.tag_output = 4; cfg.tag_mod = 10;
+            cfg.offset_input = 0;
+            cfg.offset_output = align_up(M * H * 2u, 256u);
+            cfg.offset_scale = 0;
+            cfg.offset_shift = align_up(H * 4u, 256u);
+
+            MultiCoreCmdBuffer cmd(nc, cs);
+            emit_adaln_zero_4core(cmd, cfg);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, cfg.offset_output + M * H * 2u + 256u, true, true);
+            emu.alloc_region(10, cfg.offset_shift + H * 4u + 256u, false, true);
+            emu.write_region(4, cfg.offset_input, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(10, cfg.offset_scale, sc.data(), sc.size() * 4u);
+            emu.write_region(10, cfg.offset_shift, sh.data(), sh.size() * 4u);
+            verify_and_run(cmd, emu, "adaln_ln_bcast");
+
+            std::vector<uint16_t> got_bf(M * H);
+            emu.read_region(4, cfg.offset_output, got_bf.data(), got_bf.size() * 2u);
+            auto ref = cpu_ref_adaln_zero(bf16_to_f32_v(x_bf), nullptr, nullptr,
+                                          sc.data(), sh.data(), M, H,
+                                          DiffusionNormKind::LayerNorm, cfg.eps, false);
+            assert_acc(ref, bf16_to_f32_v(got_bf), 0.9995, "adaln_ln_bcast");
+        }
+
+        // Case 2: Z-Image RMSNorm + affine weight + scale-only per-token BF16 modulation
+        {
+            const uint32_t M = 17, H = 96;
+            auto x = make_rand_f32(rng, M * H, -1.5f, 1.5f);
+            auto w = make_rand_f32(rng, H, 0.5f, 1.5f);
+            auto sc = make_rand_f32(rng, M * H, -0.3f, 0.3f);
+            auto x_bf = f32_to_bf16_v(x);
+            auto sc_bf = f32_to_bf16_v(sc);
+
+            AdaLnZeroConfig cfg;
+            cfg.M = M; cfg.hidden = H; cfg.eps = 1e-5f;
+            cfg.norm_kind = DiffusionNormKind::RmsNorm;
+            cfg.has_weight = true; cfg.has_bias = false;
+            cfg.has_scale = true; cfg.has_shift = false;
+            cfg.per_token_mod = true; cfg.mod_is_fp32 = false;
+            cfg.tag_input = 4; cfg.tag_weight = 9; cfg.tag_mod = 10; cfg.tag_output = 4;
+            cfg.offset_input = 0;
+            cfg.offset_output = align_up(M * H * 2u, 256u);
+            cfg.offset_weight = 0;
+            cfg.offset_scale = 0;
+
+            MultiCoreCmdBuffer cmd(nc, cs);
+            emit_adaln_zero_4core(cmd, cfg);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, cfg.offset_output + M * H * 2u + 256u, true, true);
+            emu.alloc_region(9, H * 4u + 256u, false, true);
+            emu.alloc_region(10, M * H * 2u + 256u, false, true);
+            emu.write_region(4, cfg.offset_input, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(9, cfg.offset_weight, w.data(), w.size() * 4u);
+            emu.write_region(10, cfg.offset_scale, sc_bf.data(), sc_bf.size() * 2u);
+            verify_and_run(cmd, emu, "adaln_rms_pertok");
+
+            std::vector<uint16_t> got_bf(M * H);
+            emu.read_region(4, cfg.offset_output, got_bf.data(), got_bf.size() * 2u);
+            auto ref = cpu_ref_adaln_zero(bf16_to_f32_v(x_bf), w.data(), nullptr,
+                                          bf16_to_f32_v(sc_bf).data(), nullptr, M, H,
+                                          DiffusionNormKind::RmsNorm, cfg.eps, true);
+            assert_acc(ref, bf16_to_f32_v(got_bf), 0.9995, "adaln_rms_pertok");
+        }
+    }
+}
+
+// ============================================================================
+// P2-A: Gated Residual Add (Flux linear gate & Z-Image tanh gate)
+// ============================================================================
+
+TEST_CASE(p2a_gated_residual_flux_and_tanh) {
+    DetRng rng(20261222ULL);
+    for (int mode = 0; mode < 2; ++mode) {
+        const bool apply_tanh = (mode == 1);
+        const uint32_t M = 23, H = 128;
+        auto res = make_rand_f32(rng, M * H, -1.0f, 1.0f);
+        auto x   = make_rand_f32(rng, M * H, -1.0f, 1.0f);
+        auto g   = make_rand_f32(rng, H, -1.5f, 1.5f);
+        auto res_bf = f32_to_bf16_v(res);
+        auto x_bf   = f32_to_bf16_v(x);
+
+        GatedResidualConfig cfg;
+        cfg.M = M; cfg.hidden = H;
+        cfg.apply_tanh = apply_tanh;
+        cfg.per_token_gate = false;
+        cfg.gate_is_fp32 = true;
+        cfg.tag_residual = 4; cfg.tag_x = 4; cfg.tag_gate = 10; cfg.tag_output = 4;
+        cfg.offset_residual = 0;
+        cfg.offset_x = align_up(M * H * 2u, 256u);
+        cfg.offset_output = cfg.offset_residual; // in-place residual update!
+        cfg.offset_gate = 0;
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_gated_residual_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, cfg.offset_x + M * H * 2u + 256u, true, true);
+        emu.alloc_region(10, H * 4u + 256u, false, true);
+        emu.write_region(4, cfg.offset_residual, res_bf.data(), res_bf.size() * 2u);
+        emu.write_region(4, cfg.offset_x, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(10, cfg.offset_gate, g.data(), g.size() * 4u);
+        verify_and_run(cmd, emu, apply_tanh ? "gated_res_tanh" : "gated_res_linear");
+
+        std::vector<uint16_t> got_bf(M * H);
+        emu.read_region(4, cfg.offset_output, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_gated_residual(bf16_to_f32_v(res_bf), bf16_to_f32_v(x_bf),
+                                          g.data(), M, H, apply_tanh, false);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.9995, apply_tanh ? "gated_res_tanh" : "gated_res_linear");
+    }
+}
+
+// ============================================================================
+// P2-A: 2D / 3D Multi-Axis RoPE (Interleaved & NeoX Half-Split, Partial rot_dim)
+// ============================================================================
+
+TEST_CASE(p2a_multiaxis_rope_interleaved_and_neox) {
+    DetRng rng(20261223ULL);
+    const uint32_t S = 25, n_heads = 6, D = 64, rot_dim = 48;
+    const std::vector<uint32_t> axes = {16, 16, 16}; // 3D RoPE (T, H, W)
+    std::vector<float> pos_ids(S * 3u);
+    for (uint32_t s = 0; s < S; ++s) {
+        pos_ids[s * 3 + 0] = static_cast<float>(s / 12);
+        pos_ids[s * 3 + 1] = static_cast<float>((s % 12) / 4);
+        pos_ids[s * 3 + 2] = static_cast<float>(s % 4);
+    }
+    std::vector<float> cos_t, sin_t;
+    build_multiaxis_rope_cos_sin(axes, pos_ids.data(), S, 10000.0f, cos_t, sin_t);
+    ASSERT_EQ(cos_t.size(), static_cast<size_t>(S) * (rot_dim / 2u));
+
+    // Also verify extract_sd_pe_cos_sin round-trip
+    std::vector<float> pe(static_cast<size_t>(S) * (rot_dim / 2u) * 4u);
+    for (size_t i = 0; i < cos_t.size(); ++i) {
+        pe[i * 4 + 0] = cos_t[i];
+        pe[i * 4 + 1] = -sin_t[i];
+        pe[i * 4 + 2] = sin_t[i];
+        pe[i * 4 + 3] = cos_t[i];
+    }
+    std::vector<float> ex_c, ex_s;
+    extract_sd_pe_cos_sin(pe.data(), S, rot_dim / 2u, ex_c, ex_s);
+    ASSERT_EQ(ex_c.size(), cos_t.size());
+    for (size_t i = 0; i < cos_t.size(); ++i) {
+        ASSERT_TRUE(std::abs(ex_c[i] - cos_t[i]) < 1e-6f);
+        ASSERT_TRUE(std::abs(ex_s[i] - sin_t[i]) < 1e-6f);
+    }
+
+    for (bool interleaved : {true, false}) {
+        auto x = make_rand_f32(rng, S * n_heads * D, -1.5f, 1.5f);
+        auto x_bf = f32_to_bf16_v(x);
+
+        MultiAxisRopeConfig cfg;
+        cfg.S = S; cfg.n_heads = n_heads; cfg.head_dim = D; cfg.rot_dim = rot_dim;
+        cfg.interleaved = interleaved;
+        cfg.tag_act = 4; cfg.tag_rope = 10;
+        cfg.offset_in = 0;
+        cfg.offset_out = align_up(static_cast<uint32_t>(x_bf.size() * 2u), 256u);
+        cfg.offset_cos = 0;
+        cfg.offset_sin = align_up(static_cast<uint32_t>(cos_t.size() * 4u), 256u);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_multiaxis_rope_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, cfg.offset_out + x_bf.size() * 2u + 256u, true, true);
+        emu.alloc_region(10, cfg.offset_sin + sin_t.size() * 4u + 256u, false, true);
+        emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(10, cfg.offset_cos, cos_t.data(), cos_t.size() * 4u);
+        emu.write_region(10, cfg.offset_sin, sin_t.data(), sin_t.size() * 4u);
+        verify_and_run(cmd, emu, interleaved ? "rope3d_interleaved" : "rope3d_neox");
+
+        std::vector<uint16_t> got_bf(x_bf.size());
+        emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_multiaxis_rope(bf16_to_f32_v(x_bf), cos_t, sin_t,
+                                          S, n_heads, D, rot_dim, interleaved);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.9995, interleaved ? "rope3d_interleaved" : "rope3d_neox");
+    }
+}
+
+// ============================================================================
+// P2-A & P2-B: Joint/Cross Bidirectional Attention (uneven 30-head DiT,
+//              1-head VAE AttnBlock, UNet Cross-Attention with S_q != S_kv)
+// ============================================================================
+
+TEST_CASE(p2a_joint_attention_dit_cross_and_vae1head) {
+    DetRng rng(20261224ULL);
+
+    struct AttnCase {
+        const char* name;
+        uint32_t S_q, S_kv, n_heads, n_kv_heads, D;
+        bool qk_norm, rope, interleaved, mask;
+        uint32_t num_cores, core_start;
+    };
+    const AttnCase cases[] = {
+        {"dit_30head_qk_rope_4c", 37, 37, 30, 30, 64, true, true, true, false, 4, 0},
+        {"unet_cross_attn_8h_4c", 49, 29, 8, 8, 64, false, false, false, true, 4, 0},
+        {"vae_1head_d128_4c",     41, 41, 1, 1, 128, false, false, false, false, 4, 0},
+        {"dit_gqa_6h_2kv_2c",     33, 33, 6, 2, 64, true, true, false, false, 2, 2},
+    };
+
+    for (const auto& tc : cases) {
+        auto q = make_rand_f32(rng, tc.S_q * tc.n_heads * tc.D, -0.8f, 0.8f);
+        auto k = make_rand_f32(rng, tc.S_kv * tc.n_kv_heads * tc.D, -0.8f, 0.8f);
+        auto v = make_rand_f32(rng, tc.S_kv * tc.n_kv_heads * tc.D, -0.8f, 0.8f);
+        auto q_bf = f32_to_bf16_v(q);
+        auto k_bf = f32_to_bf16_v(k);
+        auto v_bf = f32_to_bf16_v(v);
+
+        auto qnw = make_rand_f32(rng, tc.D, 0.7f, 1.3f);
+        auto knw = make_rand_f32(rng, tc.D, 0.7f, 1.3f);
+
+        std::vector<float> cos_t, sin_t;
+        if (tc.rope) {
+            std::vector<uint32_t> axes = {tc.D / 2u, tc.D / 2u};
+            std::vector<float> pos(std::max(tc.S_q, tc.S_kv) * 2u);
+            for (size_t s = 0; s < std::max(tc.S_q, tc.S_kv); ++s) {
+                pos[s * 2 + 0] = static_cast<float>(s / 8);
+                pos[s * 2 + 1] = static_cast<float>(s % 8);
+            }
+            build_multiaxis_rope_cos_sin(axes, pos.data(), std::max(tc.S_q, tc.S_kv), 10000.0f, cos_t, sin_t);
+        }
+
+        auto sp = plan_joint_attention_scratch(tc.S_q, tc.S_kv, tc.n_kv_heads, tc.D, tc.mask);
+        std::vector<float> tmask(sp.b_kv, 0.0f);
+        if (sp.s_kv_pad > tc.S_kv) {
+            const uint32_t valid_in_last = tc.S_kv - (sp.s_kv_pad - sp.b_kv);
+            for (uint32_t i = valid_in_last; i < sp.b_kv; ++i) tmask[i] = -1e9f;
+        }
+        std::vector<float> amask_pad, amask_ref;
+        if (tc.mask) {
+            amask_pad.assign(static_cast<size_t>(tc.S_q) * sp.s_kv_pad, 0.0f);
+            amask_ref.assign(static_cast<size_t>(tc.S_q) * tc.S_kv, 0.0f);
+            for (uint32_t sq = 0; sq < tc.S_q; ++sq) {
+                for (uint32_t sk = 0; sk < tc.S_kv; ++sk) {
+                    float mv = (sk >= tc.S_kv - 5u) ? -1e4f : 0.0f;
+                    amask_pad[sq * sp.s_kv_pad + sk] = mv;
+                    amask_ref[sq * tc.S_kv + sk] = mv;
+                }
+            }
+        }
+
+        JointAttentionConfig cfg;
+        cfg.S_q = tc.S_q; cfg.S_kv = tc.S_kv;
+        cfg.n_heads = tc.n_heads; cfg.n_kv_heads = tc.n_kv_heads;
+        cfg.head_dim = tc.D; cfg.rot_dim = tc.D;
+        cfg.has_qk_norm = tc.qk_norm;
+        cfg.apply_rope = tc.rope;
+        cfg.rope_interleaved = tc.interleaved;
+        cfg.has_attn_mask = tc.mask;
+
+        uint64_t off = 0;
+        cfg.offset_q = off; off += align_up_sz(q_bf.size() * 2u, 256u);
+        cfg.offset_k = off; off += align_up_sz(k_bf.size() * 2u, 256u);
+        cfg.offset_v = off; off += align_up_sz(v_bf.size() * 2u, 256u);
+        cfg.offset_k_scratch = off; off += sp.k_scratch_bytes;
+        cfg.offset_v_scratch = off; off += sp.v_scratch_bytes;
+        cfg.offset_out = off; off += align_up_sz(q_bf.size() * 2u, 256u);
+
+        uint64_t woff = 0;
+        cfg.offset_q_norm_w = woff; woff += align_up_sz(tc.D * 4u, 256u);
+        cfg.offset_k_norm_w = woff; woff += align_up_sz(tc.D * 4u, 256u);
+
+        uint64_t doff = 0;
+        cfg.offset_q_cos = doff; doff += align_up_sz(cos_t.size() * 4u + 256u, 256u);
+        cfg.offset_q_sin = doff; doff += align_up_sz(sin_t.size() * 4u + 256u, 256u);
+        cfg.offset_tail_mask = doff; doff += sp.tail_mask_bytes;
+        cfg.offset_attn_mask = doff; doff += sp.attn_mask_bytes + 256u;
+
+        MultiCoreCmdBuffer cmd(tc.num_cores, tc.core_start);
+        emit_joint_attention_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, off + 256u, true, true);
+        emu.alloc_region(9, woff + 256u, false, true);
+        emu.alloc_region(10, doff + 256u, false, true);
+        emu.write_region(4, cfg.offset_q, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(4, cfg.offset_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(4, cfg.offset_v, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(9, cfg.offset_q_norm_w, qnw.data(), qnw.size() * 4u);
+        emu.write_region(9, cfg.offset_k_norm_w, knw.data(), knw.size() * 4u);
+        if (!cos_t.empty()) {
+            emu.write_region(10, cfg.offset_q_cos, cos_t.data(), cos_t.size() * 4u);
+            emu.write_region(10, cfg.offset_q_sin, sin_t.data(), sin_t.size() * 4u);
+        }
+        emu.write_region(10, cfg.offset_tail_mask, tmask.data(), tmask.size() * 4u);
+        if (tc.mask) {
+            emu.write_region(10, cfg.offset_attn_mask, amask_pad.data(), amask_pad.size() * 4u);
+        }
+        verify_and_run(cmd, emu, tc.name);
+
+        std::vector<uint16_t> got_bf(q_bf.size());
+        emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_joint_attention(bf16_to_f32_v(q_bf), bf16_to_f32_v(k_bf), bf16_to_f32_v(v_bf),
+                                           tc.S_q, tc.S_kv, tc.n_heads, tc.n_kv_heads, tc.D, 0.0f,
+                                           tc.qk_norm ? qnw.data() : nullptr,
+                                           tc.qk_norm ? knw.data() : nullptr,
+                                           cfg.qk_norm_eps,
+                                           tc.rope ? cos_t.data() : nullptr,
+                                           tc.rope ? sin_t.data() : nullptr,
+                                           nullptr, nullptr, tc.D, tc.interleaved,
+                                           tc.mask ? amask_ref.data() : nullptr);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.999, tc.name);
+    }
+}
+
+// ============================================================================
+// P2-B: GroupNorm 2D + Affine + Fused SiLU / GELU (1/2/4-core, odd HW)
+// ============================================================================
+
+TEST_CASE(p2b_groupnorm_2d_with_silu_and_gelu) {
+    DetRng rng(20261225ULL);
+    const DiffusionActKind acts[] = {DiffusionActKind::None, DiffusionActKind::Silu, DiffusionActKind::GeluTanh};
+
+    for (auto act : acts) {
+        const uint32_t N = 1, C = 32, H = 13, W = 15, G = 8;
+        auto x = make_rand_f32(rng, N * C * H * W, -2.0f, 2.0f);
+        auto w = make_rand_f32(rng, C, 0.5f, 1.5f);
+        auto b = make_rand_f32(rng, C, -0.5f, 0.5f);
+        auto x_bf = f32_to_bf16_v(x);
+
+        GroupNorm2dConfig cfg;
+        cfg.N = N; cfg.C = C; cfg.H = H; cfg.W = W;
+        cfg.num_groups = G; cfg.eps = 1e-6f;
+        cfg.has_affine = true; cfg.post_act = act;
+        cfg.offset_input = 0;
+        cfg.offset_output = align_up_sz(x_bf.size() * 2u, 256u);
+        cfg.offset_weight = 0;
+        cfg.offset_bias = align_up_sz(C * 4u, 256u);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_groupnorm_2d_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, cfg.offset_output + x_bf.size() * 2u + 256u, true, true);
+        emu.alloc_region(9, cfg.offset_bias + C * 4u + 256u, false, true);
+        emu.write_region(4, cfg.offset_input, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(9, cfg.offset_weight, w.data(), w.size() * 4u);
+        emu.write_region(9, cfg.offset_bias, b.data(), b.size() * 4u);
+        verify_and_run(cmd, emu, "groupnorm_2d");
+
+        std::vector<uint16_t> got_bf(x_bf.size());
+        emu.read_region(4, cfg.offset_output, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_groupnorm_2d(bf16_to_f32_v(x_bf), w.data(), b.data(),
+                                        N, C, H, W, G, cfg.eps, act);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.999, "groupnorm_2d");
+    }
+}
+
+// ============================================================================
+// P2-B: Generic 4-Core 2D Convolution (1x1, 3x3 stride 1/2, asymmetric pad,
+//       non-aligned IC=4/OC=3, tiled IM2COL, quantized Q4_0 Conv2D!)
+// ============================================================================
+
+TEST_CASE(p2b_conv2d_bf16_cases_and_asymmetric_pad) {
+    DetRng rng(20261226ULL);
+
+    struct ConvCase {
+        const char* name;
+        uint32_t IH, IW, IC, OC, KH, KW, sh, sw, pt, pb, pl, pr, max_pix;
+        bool bias, res;
+        DiffusionActKind act;
+        uint32_t nc, cs;
+    };
+    const ConvCase cases[] = {
+        {"conv1x1_s1_4c",       16, 16, 32, 48, 1, 1, 1, 1, 0, 0, 0, 0, 4096, true,  false, DiffusionActKind::None, 4, 0},
+        {"conv3x3_s1_p1_res",   14, 18, 32, 32, 3, 3, 1, 1, 1, 1, 1, 1, 96,   true,  true,  DiffusionActKind::None, 4, 0},
+        {"conv3x3_s2_asym_pad", 16, 16, 16, 32, 3, 3, 2, 2, 0, 1, 0, 1, 64,   true,  false, DiffusionActKind::Silu, 4, 0},
+        {"conv3x3_vae_ic4_oc3", 12, 14,  4,  3, 3, 3, 1, 1, 1, 1, 1, 1, 64,   true,  false, DiffusionActKind::None, 2, 2},
+        {"conv3x3_2c01_unet",   16, 16,  4, 32, 3, 3, 1, 1, 1, 1, 1, 1, 64,   true,  false, DiffusionActKind::None, 2, 0},
+    };
+
+    for (const auto& tc : cases) {
+        Conv2dConfig cfg;
+        cfg.N = 1; cfg.IH = tc.IH; cfg.IW = tc.IW; cfg.IC = tc.IC; cfg.OC = tc.OC;
+        cfg.KH = tc.KH; cfg.KW = tc.KW;
+        cfg.stride_h = tc.sh; cfg.stride_w = tc.sw;
+        cfg.pad_top = tc.pt; cfg.pad_bottom = tc.pb;
+        cfg.pad_left = tc.pl; cfg.pad_right = tc.pr;
+        cfg.max_tile_pixels = tc.max_pix;
+        cfg.input_is_nchw = true; cfg.output_is_nchw = true;
+        cfg.has_bias = tc.bias; cfg.fuse_residual = tc.res; cfg.post_act = tc.act;
+
+        auto sp = plan_conv2d_scratch(cfg);
+        auto x = make_rand_f32(rng, tc.IC * tc.IH * tc.IW, -1.0f, 1.0f);
+        auto w = make_rand_f32(rng, tc.OC * tc.IC * tc.KH * tc.KW, -0.5f, 0.5f);
+        auto b = make_rand_f32(rng, tc.OC, -0.2f, 0.2f);
+        auto r = make_rand_f32(rng, tc.OC * sp.OH * sp.OW, -1.0f, 1.0f);
+        auto x_bf = f32_to_bf16_v(x);
+        auto r_bf = f32_to_bf16_v(r);
+
+        std::vector<uint16_t> w_repacked;
+        repack_conv2d_weight_f32_to_bf16(w.data(), tc.KW, tc.KH, tc.IC, tc.OC, sp.k_pad, sp.oc_pad, w_repacked);
+        std::vector<float> b_pad(sp.oc_pad, 0.0f);
+        std::copy(b.begin(), b.end(), b_pad.begin());
+
+        uint64_t off = 0;
+        cfg.offset_in = off; off += align_up_sz(x_bf.size() * 2u, 256u);
+        cfg.offset_out = off; off += align_up_sz(r_bf.size() * 2u, 256u);
+        cfg.offset_residual = off; off += align_up_sz(r_bf.size() * 2u, 256u);
+        cfg.offset_nhwc_in = off; off += sp.nhwc_in_bytes;
+        cfg.offset_im2col = off; off += sp.im2col_bytes;
+        cfg.offset_nhwc_out = off; off += sp.nhwc_out_bytes;
+
+        cfg.offset_weight = 0;
+        cfg.offset_bias = align_up_sz(w_repacked.size() * 2u, 256u);
+
+        MultiCoreCmdBuffer cmd(tc.nc, tc.cs);
+        emit_conv2d_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, off + 4096u, true, true);
+        emu.alloc_region(9, cfg.offset_bias + b_pad.size() * 4u + 256u, false, true);
+        emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+        if (tc.res) emu.write_region(4, cfg.offset_residual, r_bf.data(), r_bf.size() * 2u);
+        emu.write_region(9, cfg.offset_weight, w_repacked.data(), w_repacked.size() * 2u);
+        emu.write_region(9, cfg.offset_bias, b_pad.data(), b_pad.size() * 4u);
+        verify_and_run(cmd, emu, tc.name);
+
+        std::vector<uint16_t> got_bf(r_bf.size());
+        emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_conv2d_nchw(bf16_to_f32_v(x_bf), w,
+                                       tc.bias ? b.data() : nullptr,
+                                       1, tc.IC, tc.IH, tc.IW, tc.OC, tc.KH, tc.KW,
+                                       tc.sh, tc.sw, tc.pt, tc.pb, tc.pl, tc.pr, 1, 1,
+                                       tc.res ? bf16_to_f32_v(r_bf).data() : nullptr, tc.act);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.999, tc.name);
+    }
+}
+
+TEST_CASE(p2b_conv2d_quantized_dq2_w4_sym_4core) {
+    DetRng rng(20261227ULL);
+    Conv2dConfig cfg;
+    cfg.N = 1; cfg.IH = 12; cfg.IW = 12; cfg.IC = 32; cfg.OC = 64;
+    cfg.KH = 3; cfg.KW = 3; cfg.stride_h = 1; cfg.stride_w = 1;
+    cfg.pad_top = 1; cfg.pad_bottom = 1; cfg.pad_left = 1; cfg.pad_right = 1;
+    cfg.input_is_nchw = true; cfg.output_is_nchw = true;
+    cfg.is_quantized = true; cfg.weight_bits = 4; cfg.group_size = 32;
+    cfg.sym_zp_bf16 = kSymZpQ4_0;
+    cfg.has_bias = true;
+
+    auto sp = plan_conv2d_scratch(cfg);
+    ASSERT_EQ(sp.k_pad, 288u); // 3*3*32 = 288 (exact multiple of 32!)
+
+    // Build synthetic W4 symmetric DQ2 weight [OC, K_pad] and dequantize to F32 for reference
+    Dq2PackedWeight pw;
+    pw.N = sp.oc_pad; pw.K = sp.k_pad; pw.group_size = 32; pw.weight_bits = 4;
+    pw.weight_signed = false; pw.sym_zp_bf16 = kSymZpQ4_0;
+    pw.weights.resize(static_cast<size_t>(pw.N) * (pw.K / 2u));
+    for (auto& byte : pw.weights) byte = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+    pw.scale_bf16.resize(static_cast<size_t>(pw.N) * (pw.K / 32u));
+    for (auto& sc : pw.scale_bf16) sc = f32_to_bf16(rng.uniform_f32(0.01f, 0.05f));
+
+    auto w_tap_f32 = simulate_dq2_to_f32(pw);
+    // Un-repack tap-major [OC, KH*KW*IC] back to GGML [OC, IC, KH, KW] for CPU conv2d reference
+    std::vector<float> w_ggml(static_cast<size_t>(cfg.OC) * cfg.IC * cfg.KH * cfg.KW, 0.0f);
+    for (uint32_t oc = 0; oc < cfg.OC; ++oc) {
+        for (uint32_t ky = 0; ky < cfg.KH; ++ky) {
+            for (uint32_t kx = 0; kx < cfg.KW; ++kx) {
+                for (uint32_t ic = 0; ic < cfg.IC; ++ic) {
+                    const size_t dst = (((static_cast<size_t>(oc) * cfg.IC + ic) * cfg.KH + ky) * cfg.KW + kx);
+                    w_ggml[dst] = w_tap_f32[static_cast<size_t>(oc) * sp.k_pad + (ky * cfg.KW + kx) * cfg.IC + ic];
+                }
+            }
+        }
+    }
+
+    auto x = make_rand_f32(rng, cfg.IC * cfg.IH * cfg.IW, -1.0f, 1.0f);
+    auto b = make_rand_f32(rng, cfg.OC, -0.3f, 0.3f);
+    auto x_bf = f32_to_bf16_v(x);
+
+    uint64_t off = 0;
+    cfg.offset_in = off; off += align_up_sz(x_bf.size() * 2u, 256u);
+    cfg.offset_out = off; off += align_up_sz(cfg.OC * sp.OH * sp.OW * 2u, 256u);
+    cfg.offset_nhwc_in = off; off += sp.nhwc_in_bytes;
+    cfg.offset_im2col = off; off += sp.im2col_bytes;
+    cfg.offset_nhwc_out = off; off += sp.nhwc_out_bytes;
+
+    uint64_t woff = 0;
+    cfg.offset_weight = woff; woff += align_up_sz(pw.weights.size(), 256u);
+    cfg.offset_scale_zp = woff; woff += align_up_sz(pw.scale_bf16.size() * 2u, 256u);
+    cfg.offset_bias = woff; woff += align_up_sz(b.size() * 4u, 256u);
+
+    MultiCoreCmdBuffer cmd(4, 0);
+    emit_conv2d_4core(cmd, cfg);
+
+    IsaEmulator emu;
+    emu.alloc_region(4, off + 4096u, true, true);
+    emu.alloc_region(9, woff + 4096u, false, true);
+    emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+    emu.write_region(9, cfg.offset_weight, pw.weights.data(), pw.weights.size());
+    emu.write_region(9, cfg.offset_scale_zp, pw.scale_bf16.data(), pw.scale_bf16.size() * 2u);
+    emu.write_region(9, cfg.offset_bias, b.data(), b.size() * 4u);
+    verify_and_run(cmd, emu, "conv2d_dq2_w4");
+
+    std::vector<uint16_t> got_bf(cfg.OC * sp.OH * sp.OW);
+    emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+    auto ref = cpu_ref_conv2d_nchw(bf16_to_f32_v(x_bf), w_ggml, b.data(),
+                                   1, cfg.IC, cfg.IH, cfg.IW, cfg.OC, cfg.KH, cfg.KW,
+                                   1, 1, 1, 1, 1, 1);
+    assert_acc(ref, bf16_to_f32_v(got_bf), 0.999, "conv2d_dq2_w4");
+}
+
+// ============================================================================
+// P2-B: 2D Upsample (2x Nearest, arbitrary Nearest, Bilinear align/half-pixel)
+// ============================================================================
+
+TEST_CASE(p2b_upsample_2d_nearest_and_bilinear) {
+    DetRng rng(20261228ULL);
+
+    // 1. 2x Nearest (VAE / UNet standard)
+    {
+        const uint32_t C = 16, IH = 8, IW = 10, OH = 16, OW = 20;
+        auto x = make_rand_f32(rng, C * IH * IW, -2.0f, 2.0f);
+        auto x_bf = f32_to_bf16_v(x);
+
+        Upsample2dConfig cfg;
+        cfg.N = 1; cfg.C = C; cfg.IH = IH; cfg.IW = IW; cfg.OH = OH; cfg.OW = OW;
+        cfg.mode = UpsampleMode2d::Nearest;
+        cfg.offset_in = 0;
+        cfg.offset_out = align_up_sz(x_bf.size() * 2u, 256u);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_upsample_2d_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, cfg.offset_out + C * OH * OW * 2u + 256u, true, true);
+        emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+        verify_and_run(cmd, emu, "upsample_2x_nearest");
+
+        std::vector<uint16_t> got_bf(C * OH * OW);
+        emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_upsample_2d_nchw(bf16_to_f32_v(x_bf), 1, C, IH, IW, OH, OW, UpsampleMode2d::Nearest);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.999999, "upsample_2x_nearest");
+    }
+
+    // 2. Bilinear (half-pixel & align_corners)
+    for (bool align_c : {false, true}) {
+        const uint32_t C = 8, IH = 9, IW = 11, OH = 18, OW = 22;
+        auto x = make_rand_f32(rng, C * IH * IW, -2.0f, 2.0f);
+        auto x_bf = f32_to_bf16_v(x);
+        std::vector<uint16_t> bh, bw;
+        fill_upsample_2d_bilinear_weights(IH, IW, OH, OW, align_c, bh, bw);
+
+        Upsample2dConfig cfg;
+        cfg.N = 1; cfg.C = C; cfg.IH = IH; cfg.IW = IW; cfg.OH = OH; cfg.OW = OW;
+        cfg.mode = UpsampleMode2d::Bilinear;
+        cfg.align_corners = align_c;
+        cfg.offset_in = 0;
+        cfg.offset_scratch = align_up_sz(x_bf.size() * 2u, 256u);
+        cfg.offset_out = cfg.offset_scratch + align_up_sz(C * OH * IW * 2u, 256u);
+        cfg.offset_bh = 0;
+        cfg.offset_bw = align_up_sz(bh.size() * 2u, 256u);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_upsample_2d_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, cfg.offset_out + C * OH * OW * 2u + 256u, true, true);
+        emu.alloc_region(10, cfg.offset_bw + bw.size() * 2u + 256u, false, true);
+        emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(10, cfg.offset_bh, bh.data(), bh.size() * 2u);
+        emu.write_region(10, cfg.offset_bw, bw.data(), bw.size() * 2u);
+        verify_and_run(cmd, emu, align_c ? "upsample_bilinear_ac" : "upsample_bilinear_hp");
+
+        std::vector<uint16_t> got_bf(C * OH * OW);
+        emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+        auto ref = cpu_ref_upsample_2d_nchw(bf16_to_f32_v(x_bf), 1, C, IH, IW, OH, OW,
+                                            UpsampleMode2d::Bilinear, align_c);
+        assert_acc(ref, bf16_to_f32_v(got_bf), 0.9995, align_c ? "upsample_bilinear_ac" : "upsample_bilinear_hp");
+    }
+}
+
+// ============================================================================
+// P2-B: Full Fused 4-Core 2D ResNet Block (GN1+SiLU->Conv1+temb->GN2+SiLU->Conv2+Shortcut)
+// ============================================================================
+
+TEST_CASE(p2b_fused_resnet_block_2d_with_temb_and_shortcut) {
+    DetRng rng(20261229ULL);
+    const uint32_t N = 1, H = 8, W = 8, IC = 16, OC = 32, G = 8;
+
+    auto x = make_rand_f32(rng, IC * H * W, -1.0f, 1.0f);
+    auto x_bf = f32_to_bf16_v(x);
+    auto n1_w = make_rand_f32(rng, IC, 0.7f, 1.3f);
+    auto n1_b = make_rand_f32(rng, IC, -0.2f, 0.2f);
+    auto n2_w = make_rand_f32(rng, OC, 0.7f, 1.3f);
+    auto n2_b = make_rand_f32(rng, OC, -0.2f, 0.2f);
+    auto c1_w = make_rand_f32(rng, OC * IC * 9u, -0.3f, 0.3f);
+    auto c1_b = make_rand_f32(rng, OC, -0.1f, 0.1f);
+    auto c2_w = make_rand_f32(rng, OC * OC * 9u, -0.3f, 0.3f);
+    auto c2_b = make_rand_f32(rng, OC, -0.1f, 0.1f);
+    auto sc_w = make_rand_f32(rng, OC * IC, -0.3f, 0.3f);
+    auto sc_b = make_rand_f32(rng, OC, -0.1f, 0.1f);
+    auto temb = make_rand_f32(rng, OC, -0.4f, 0.4f);
+
+    ResNetBlock2dConfig cfg;
+    cfg.N = N; cfg.H = H; cfg.W = W; cfg.IC = IC; cfg.OC = OC;
+    cfg.num_groups = G; cfg.eps = 1e-6f;
+    cfg.has_temb = true; cfg.has_shortcut = true;
+
+    cfg.conv1.N = N; cfg.conv1.IH = H; cfg.conv1.IW = W; cfg.conv1.IC = IC; cfg.conv1.OC = OC;
+    cfg.conv1.KH = 3; cfg.conv1.KW = 3; cfg.conv1.pad_top = cfg.conv1.pad_bottom = cfg.conv1.pad_left = cfg.conv1.pad_right = 1;
+    cfg.conv1.has_bias = true;
+    cfg.conv2.N = N; cfg.conv2.IH = H; cfg.conv2.IW = W; cfg.conv2.IC = OC; cfg.conv2.OC = OC;
+    cfg.conv2.KH = 3; cfg.conv2.KW = 3; cfg.conv2.pad_top = cfg.conv2.pad_bottom = cfg.conv2.pad_left = cfg.conv2.pad_right = 1;
+    cfg.conv2.has_bias = true;
+    cfg.shortcut.N = N; cfg.shortcut.IH = H; cfg.shortcut.IW = W; cfg.shortcut.IC = IC; cfg.shortcut.OC = OC;
+    cfg.shortcut.KH = 1; cfg.shortcut.KW = 1; cfg.shortcut.pad_top = cfg.shortcut.pad_bottom = cfg.shortcut.pad_left = cfg.shortcut.pad_right = 0;
+    cfg.shortcut.has_bias = true;
+
+    auto sp1 = plan_conv2d_scratch(cfg.conv1);
+    auto sp2 = plan_conv2d_scratch(cfg.conv2);
+    auto sps = plan_conv2d_scratch(cfg.shortcut);
+
+    std::vector<uint16_t> c1_wr, c2_wr, sc_wr;
+    repack_conv2d_weight_f32_to_bf16(c1_w.data(), 3, 3, IC, OC, sp1.k_pad, sp1.oc_pad, c1_wr);
+    repack_conv2d_weight_f32_to_bf16(c2_w.data(), 3, 3, OC, OC, sp2.k_pad, sp2.oc_pad, c2_wr);
+    repack_conv2d_weight_f32_to_bf16(sc_w.data(), 1, 1, IC, OC, sps.k_pad, sps.oc_pad, sc_wr);
+
+    // Pack activation layout
+    uint64_t aoff = 0;
+    cfg.offset_in   = aoff; aoff += align_up_sz(IC * H * W * 2u, 256u);
+    cfg.offset_h1   = aoff; aoff += align_up_sz(IC * H * W * 2u, 256u);
+    cfg.offset_h2   = aoff; aoff += align_up_sz(OC * H * W * 2u, 256u);
+    cfg.offset_h3   = aoff; aoff += align_up_sz(OC * H * W * 2u, 256u);
+    cfg.offset_skip = aoff; aoff += align_up_sz(OC * H * W * 2u, 256u);
+    cfg.offset_out  = aoff; aoff += align_up_sz(OC * H * W * 2u, 256u);
+    const uint64_t scratch_base = aoff;
+    const uint64_t nhwc_in_sz = std::max({sp1.nhwc_in_bytes, sp2.nhwc_in_bytes, sps.nhwc_in_bytes});
+    const uint64_t im2col_sz  = std::max({sp1.im2col_bytes, sp2.im2col_bytes, sps.im2col_bytes});
+    const uint64_t nhwc_out_sz = std::max({sp1.nhwc_out_bytes, sp2.nhwc_out_bytes, sps.nhwc_out_bytes});
+    for (auto* cc : {&cfg.conv1, &cfg.conv2, &cfg.shortcut}) {
+        cc->offset_nhwc_in = scratch_base;
+        cc->offset_im2col = scratch_base + nhwc_in_sz;
+        cc->offset_nhwc_out = scratch_base + nhwc_in_sz + im2col_sz;
+    }
+    aoff = scratch_base + nhwc_in_sz + im2col_sz + nhwc_out_sz + 4096u;
+
+    // Pack weights layout
+    uint64_t woff = 0;
+    cfg.norm1.offset_weight = woff; woff += align_up_sz(IC * 4u, 256u);
+    cfg.norm1.offset_bias   = woff; woff += align_up_sz(IC * 4u, 256u);
+    cfg.norm2.offset_weight = woff; woff += align_up_sz(OC * 4u, 256u);
+    cfg.norm2.offset_bias   = woff; woff += align_up_sz(OC * 4u, 256u);
+    cfg.conv1.offset_weight = woff; woff += align_up_sz(c1_wr.size() * 2u, 256u);
+    cfg.conv1.offset_bias   = woff; woff += align_up_sz(OC * 4u, 256u);
+    cfg.conv2.offset_weight = woff; woff += align_up_sz(c2_wr.size() * 2u, 256u);
+    cfg.conv2.offset_bias   = woff; woff += align_up_sz(OC * 4u, 256u);
+    cfg.shortcut.offset_weight = woff; woff += align_up_sz(sc_wr.size() * 2u, 256u);
+    cfg.shortcut.offset_bias   = woff; woff += align_up_sz(OC * 4u, 256u);
+    cfg.offset_temb = 0;
+
+    MultiCoreCmdBuffer cmd(4, 0);
+    emit_resnet_block_2d_4core(cmd, cfg);
+
+    IsaEmulator emu;
+    emu.alloc_region(4, aoff, true, true);
+    emu.alloc_region(9, woff + 256u, false, true);
+    emu.alloc_region(10, OC * 4u + 256u, false, true);
+    emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+    emu.write_region(9, cfg.norm1.offset_weight, n1_w.data(), n1_w.size() * 4u);
+    emu.write_region(9, cfg.norm1.offset_bias, n1_b.data(), n1_b.size() * 4u);
+    emu.write_region(9, cfg.norm2.offset_weight, n2_w.data(), n2_w.size() * 4u);
+    emu.write_region(9, cfg.norm2.offset_bias, n2_b.data(), n2_b.size() * 4u);
+    emu.write_region(9, cfg.conv1.offset_weight, c1_wr.data(), c1_wr.size() * 2u);
+    emu.write_region(9, cfg.conv1.offset_bias, c1_b.data(), c1_b.size() * 4u);
+    emu.write_region(9, cfg.conv2.offset_weight, c2_wr.data(), c2_wr.size() * 2u);
+    emu.write_region(9, cfg.conv2.offset_bias, c2_b.data(), c2_b.size() * 4u);
+    emu.write_region(9, cfg.shortcut.offset_weight, sc_wr.data(), sc_wr.size() * 2u);
+    emu.write_region(9, cfg.shortcut.offset_bias, sc_b.data(), sc_b.size() * 4u);
+    emu.write_region(10, cfg.offset_temb, temb.data(), temb.size() * 4u);
+    verify_and_run(cmd, emu, "fused_resnet_block_2d");
+
+    std::vector<uint16_t> got_bf(OC * H * W);
+    emu.read_region(4, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+
+    // FP32 CPU reference
+    auto xf = bf16_to_f32_v(x_bf);
+    auto h1 = cpu_ref_groupnorm_2d(xf, n1_w.data(), n1_b.data(), N, IC, H, W, G, cfg.eps, DiffusionActKind::Silu);
+    auto h2 = cpu_ref_conv2d_nchw(h1, c1_w, c1_b.data(), N, IC, H, W, OC, 3, 3, 1, 1, 1, 1, 1, 1);
+    for (uint32_t c = 0; c < OC; ++c) {
+        for (uint32_t i = 0; i < H * W; ++i) h2[c * H * W + i] += temb[c];
+    }
+    auto h3 = cpu_ref_groupnorm_2d(h2, n2_w.data(), n2_b.data(), N, OC, H, W, G, cfg.eps, DiffusionActKind::Silu);
+    auto skip = cpu_ref_conv2d_nchw(xf, sc_w, sc_b.data(), N, IC, H, W, OC, 1, 1, 1, 1, 0, 0, 0, 0);
+    auto ref = cpu_ref_conv2d_nchw(h3, c2_w, c2_b.data(), N, OC, H, W, OC, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, skip.data());
+    assert_acc(ref, bf16_to_f32_v(got_bf), 0.9985, "fused_resnet_block_2d");
+}
+
+int main() {
+    return test_fw::run_all("test_jit_diffusion_2d");
+}

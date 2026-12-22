@@ -12,8 +12,8 @@
 | 优先级 | 前端 / 生态 | 覆盖模型大类 | 目标状态 |
 |---|---|---|---|
 | **P0** | **`llama.cpp`** | 全 8 大模型类别（Dense LLM / Sparse MoE & Hybrid SSM-GDN / VLM 图像视频 / 因果与双向 Embedding & Rerank / 音频与 ASR 多模态 / 原生 LLM-TTS / Encoder-Decoder / Diffusion LLM） | **高优推进中** |
-| **P1** | **`whisper.cpp`** | 离线语音识别 ASR（Whisper Tiny / Base / Small / Medium / Large-v3-Turbo，与 P0 共享 1D Conv + 双向 Encoder + Cross-Attention 原语） | **已完成（待合入）** |
-| **P2** | **`stable-diffusion.cpp`** | AIGC 文生图 / 图生图 / 视频生成（阶段 A：DiT Transformer 主干 Flux / SD 3.5 / Qwen-Image / Z-Image / Wan，后续扩展验证 `MiniMax-H3-Image`；阶段 B：VAE / UNet 2D Conv + GroupNorm + Upsample） | **高优推进中** |
+| **P1** | **`whisper.cpp`** | 离线语音识别 ASR（Whisper Tiny / Base / Small / Medium / Large-v3-Turbo，与 P0 共享 1D Conv + 双向 Encoder + Cross-Attention 原语） | **已完成（已合入）** |
+| **P2** | **`stable-diffusion.cpp`** | AIGC 文生图 / 图生图 / 视频生成（阶段 A：DiT Transformer 主干 Flux / SD 3.5 / Qwen-Image / Z-Image / Wan，后续扩展验证 `MiniMax-H3-Image`；阶段 B：VAE / UNet 2D Conv + GroupNorm + Upsample） | **已完成（P2-A + P2-B 实硅闭环）** |
 | **P3** | **非 GGML 轻量固定形状小模型**（如 ONNX Runtime EP） | 轻量固定形状 CV 检测分割 / OCR / 非 LLM 轻量 TTS | **暂缓（仅做后续运行效率评估，动态 JIT 对极小固定形状模型收益预计偏弱）** |
 
 ---
@@ -80,16 +80,16 @@
 > 核心策略：分两阶段推进——**先打通高复用的 DiT（Diffusion Transformer）主干**（与现有 4 核 Transformer/RoPE/GEMM 复用率最高、算力占比最大），再补齐 VAE/UNet 所需的 2D 卷积与归一化原语，实现零 CPU 瓶颈端到端生成。
 
 ### P2-A DiT Transformer 主干全图加速（Flux / SD 3.5 / Qwen-Image / Z-Image / Wan）
-- [ ] 对齐上游 `stable-diffusion.cpp` 的 `ggml` 动态后端加载与 ABI 边界（零修改上游源码）
-- [ ] 补齐 DiT 通用原语：AdaLN-Zero（Timestep 调制 scale/shift/gate）、Joint / MMDiT 双向多头注意力、2D/3D 多轴 RoPE、RMSNorm/LayerNorm 融合
-- [ ] 多步去噪（20–50 steps）静态硬件命令与权重常驻复用，将每步 Host 下发开销压至接近零
-- [ ] 真机验证代表性轻量/中量 DiT 模型（如 FLUX / Z-Image / Qwen-Image 量化 GGUF），完成与 CPU 参考 latent 余弦相似度与单步加速比测试
+- [x] 对齐上游 `stable-diffusion.cpp` 的 `ggml` 动态后端加载与 ABI 边界（零修改上游源码，支持 API v4 与 `GGML_MAX_NAME=160`）
+- [x] 补齐 DiT 通用原语：AdaLN-Zero（Timestep 调制 scale/shift/gate）、Gated Residual（含 `tanh` 门控）、Joint / MMDiT 双向多头与 GQA 注意力（含非 4 整除头数）、2D/3D 多轴 RoPE（交错/NeoX 半分）、RMSNorm/LayerNorm 融合（已通过 G2/G3 静默 NaN 仿真、ASan/UBSan/LSan 与实硅回归）
+- [x] 多步去噪（20–50 steps）静态硬件命令与权重常驻复用（`SdRuntimeState` 1024 槽 `StaticProgram` + 2048 槽 / 4 GiB 权重常驻缓存 + `buffer_free` 自动回收 + DQ2 权重常驻）
+- [x] 真机验证代表性 DiT 模型（`Z-Image-Turbo Q4_K_M` 6B DiT + `Qwen3-4B` TE + `Flux AE` VAE）：`256×256` 4-step 端到端 `5.36×`（DiT 稳态单步 `5.06×`、VAE `36.14×`、TE `2.18×`）、对比同板 8 核 ARM CPU `PSNR=27.31 dB / SSIM=0.9326 / Cos=0.9951`、`CV84X6_POISON_ION_MIB=1024` 逐位一致；`512×512` 4-step 全程 NPU 端到端 `275.85 s`
 
 ### P2-B VAE 与传统 UNet 通用 2D 原语（端到端零瓶颈出图）
-- [ ] 4 核 NPU 通用 2D Convolution 原语（支持 `1x1` / `3x3`、`stride=1/2`、非对称 padding，`IM2COL` + 4 核 GEMM 融合或 LMEM 滑窗）
-- [ ] 通用 GroupNorm + SiLU 融合、2D Nearest/Bilinear Upsample、ResNet Block 残差融合与 UNet Cross-Attention
-- [ ] 打通完整文生图管线（Text Encoder + DiT/UNet + VAE Decoder 全程 NPU 加速），覆盖 SD 1.5 / SDXL / Flux VAE
-- [ ] 完成端到端 PSNR / SSIM 与 CPU 参考对照、`1024 MiB` 投毒自检、峰值 ION 内存审计与 `1/2/4-core` 共存验证
+- [x] 4 核 NPU 通用 2D Convolution 原语（支持 `1x1` 免 IM2COL / `3x3` 有界分片、`stride=1/2`、非对称 padding、稠密 BF16 与量化 DQ2、`IM2COL` + 4 核 GEMM 融合）
+- [x] 通用 GroupNorm + SiLU/GELU 融合、2D Nearest/Bilinear Upsample、单发射 ResNet Block 残差融合与 UNet Cross-Attention
+- [x] 打通完整文生图管线（Text Encoder + DiT/UNet + VAE Decoder 全程 NPU 加速），覆盖 `Stable Diffusion 1.5 F16` 与 `Z-Image-Turbo Q4_K_M` + `Flux AE` VAE
+- [x] 完成端到端 PSNR / SSIM 与 CPU 参考对照（SD 1.5 `512×512` 4-step 端到端 `12.95×` / `60.95 s`、VAE `46.89×` / `5.14 s`、`PSNR=32.96 dB / SSIM=0.9200 / Cos=0.9988`）、`1024 MiB` 投毒逐位一致（双模型 `sha256` 100% 相同）及 `4-core / 2-core [0,1] / 1-core [0]` 全程实硅共存验收（SD 1.5 `60.95 s / 62.07 s / 65.31 s`，`PSNR=37.22 / 36.99 dB` vs 4c；Z-Image-Turbo `256×256` 2-core `93.46 s`，`PSNR=35.54 dB` vs 4c；`0` mailbox 超时）
 
 ### P2-C 后续重点扩展验证目标
 - [ ] **`MiniMax-H3-Image`（文生图 / 图像编辑）**：基于 `stable-diffusion.cpp` 原生 `MiniMax-H3-Image` 管线，采用 20B 剪枝 DiT GGUF 量化权重 + 轻量 `Qwen3-VL-4B / 8B` 文本编码器与 Connector + ViT-VAE 分段加载策略，在 64GB EVB（30 GiB ION）完成端到端真机出图质量、耗时与峰值 ION 验收（按需补齐其 DiT 连接器/位置编码融合细节）
