@@ -9,6 +9,7 @@
 #include <fstream>
 #include <random>
 #include <vector>
+#include <unistd.h>
 
 using namespace cv84x6;
 
@@ -140,6 +141,48 @@ double rel_l2_err(const std::vector<float>& ref, const std::vector<float>& cand)
 }
 
 } // namespace
+
+TEST_CASE(gguf_invalid_metadata_releases_mapping_and_allows_reopen) {
+    std::vector<uint8_t> header;
+    push_bytes(header, "GGUF", 4);
+    push_pod<uint32_t>(header, 3);
+    push_pod<uint64_t>(header, UINT64_MAX);
+    push_pod<uint64_t>(header, 0);
+    GgufFile file;
+    std::string err;
+    ASSERT_TRUE(!file.open_memory(header, &err));
+    ASSERT_TRUE(!file.is_open());
+
+    struct TempFile {
+        char path[32] = "gguf-invalid-XXXXXX";
+        int fd = mkstemp(path);
+        ~TempFile() {
+            if (fd >= 0) {
+                ::close(fd);
+                ::unlink(path);
+            }
+        }
+    } tmp;
+    ASSERT_TRUE(tmp.fd >= 0);
+    ASSERT_EQ(::write(tmp.fd, header.data(), header.size()), static_cast<ssize_t>(header.size()));
+    ASSERT_TRUE(!file.open(tmp.path, &err));
+    ASSERT_TRUE(!file.is_open());
+    ASSERT_EQ(file.tensor_count(), 0u);
+
+    const uint64_t count = 1;
+    std::memcpy(header.data() + 8, &count, sizeof(count));
+    push_gguf_str(header, "tensor");
+    push_pod<uint32_t>(header, 1);
+    push_pod<uint64_t>(header, 1);
+    push_pod<uint32_t>(header, static_cast<uint32_t>(GgmlType::F32));
+    push_pod<uint64_t>(header, UINT64_MAX);
+    header.resize(align_up_sz(header.size(), 32) + 4);
+    ASSERT_TRUE(!file.open_memory(header, &err));
+    ASSERT_TRUE(!file.is_open());
+    std::memset(header.data() + 8, 0, sizeof(count));
+    ASSERT_TRUE(file.open_memory(header, &err));
+    ASSERT_TRUE(file.is_open());
+}
 
 TEST_CASE(test_synthetic_gguf_v3_parse_and_tokenizer) {
     std::vector<uint8_t> buf;

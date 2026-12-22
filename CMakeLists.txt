@@ -118,6 +118,14 @@ endif()
 if(CV84X6_BUILD_TESTS)
     enable_testing()
 
+    # Compile the runtime directly into the isolated test, never link its
+    # fault-injection symbols into cv84x6_runtime or the loadable backend.
+    add_executable(test_runtime_fault_inject tests/test_runtime_fault_inject.cpp src/runtime.cpp)
+    target_include_directories(test_runtime_fault_inject PRIVATE packaging/ci_bmlib_stub/include)
+    target_link_libraries(test_runtime_fault_inject PRIVATE cv84x6_core)
+    target_compile_options(test_runtime_fault_inject PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_runtime_fault_inject COMMAND test_runtime_fault_inject)
+
     add_executable(host_eval_ref tools/host_eval_ref.cpp)
     target_link_libraries(host_eval_ref PRIVATE cv84x6_core)
     target_compile_options(host_eval_ref PRIVATE -Wall -Wextra -Wpedantic)

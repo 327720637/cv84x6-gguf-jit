@@ -519,7 +519,7 @@ struct Cv84x6DeviceContext {
         if (!rt && !rt_init_failed) {
             const CoreTopology t = resolve_topology_locked();
             try {
-                rt = std::make_unique<BareRuntime>(
+                auto candidate = std::make_unique<BareRuntime>(
                     0, "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so", t);
                 if (env_flag("CV84X6_GGML_DEBUG")) {
                     std::fprintf(stderr,
@@ -529,7 +529,6 @@ struct Cv84x6DeviceContext {
                 // Optional NaN poison stress test before any model allocation
                 int poison_mib = env_int("CV84X6_POISON_ION_MIB", 0);
                 if (poison_mib > 0 && !poison_done) {
-                    poison_done = true;
                     size_t total_bytes = static_cast<size_t>(poison_mib) * 1024ULL * 1024ULL;
                     size_t chunk = 64ULL * 1024ULL * 1024ULL;
                     std::vector<uint32_t> pattern(chunk / 4u, 0x7FFF7FFFu);
@@ -537,17 +536,19 @@ struct Cv84x6DeviceContext {
                     size_t rem = total_bytes;
                     while (rem > 0) {
                         size_t cur = std::min(rem, chunk);
-                        IonBuffer slab = rt->alloc_ion(cur);
+                        IonBuffer slab = candidate->alloc_ion(cur);
                         slab.upload(pattern.data(), cur, 0);
                         slabs.push_back(std::move(slab));
                         rem -= cur;
                     }
                     slabs.clear(); // Immediately release poisoned ION back to pool
+                    poison_done = true;
                     if (env_flag("CV84X6_GGML_DEBUG")) {
                         std::fprintf(stderr, "[cv84x6-ggml] poisoned and released %d MiB ION with 0x7FFF7FFF\n",
                                      poison_mib);
                     }
                 }
+                rt = std::move(candidate);
             } catch (const std::exception& e) {
                 rt_init_failed = true;
                 std::fprintf(stderr, "[cv84x6-ggml] BareRuntime init failed: %s\n", e.what());
@@ -993,7 +994,7 @@ std::string scale_group_key(const ggml_tensor* t) {
 }
 #endif
 
-enum ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor) {
+enum ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor) try {
 #ifdef CV84X6_ENABLE_BMLIB
     if (!tensor->view_src && is_repackable_weight(tensor)) {
         auto* ctx = static_cast<Cv84x6BufferContext*>(buffer->context);
@@ -1010,6 +1011,8 @@ enum ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_te
     (void)tensor;
 #endif
     return GGML_STATUS_SUCCESS;
+} catch (const std::bad_alloc&) {
+    return GGML_STATUS_ALLOC_FAILED;
 }
 
 void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
@@ -1961,30 +1964,21 @@ const char* cv84x6_buft_get_name(ggml_backend_buffer_type_t buft) {
     return "CV84X6";
 }
 
-ggml_backend_buffer_t cv84x6_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+ggml_backend_buffer_t cv84x6_buft_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) try {
     auto* dev_ctx = static_cast<Cv84x6DeviceContext*>(buft->context);
+    if (size > std::numeric_limits<size_t>::max() - 8191u) return nullptr;
     const size_t alloc_sz = align_up_sz(std::max<size_t>(size, 4096u), 4096u);
-    auto* bctx = new Cv84x6BufferContext();
-    bctx->dev_ctx = dev_ctx;
+    auto bctx = std::make_unique<Cv84x6BufferContext>();
     bctx->size = alloc_sz;
 
 #ifdef CV84X6_ENABLE_BMLIB
     BareRuntime* rt = dev_ctx->ensure_runtime();
-    if (!rt) {
-        delete bctx;
-        return nullptr;
-    }
-    try {
-        bctx->ion = rt->alloc_ion(alloc_sz);
-        bctx->ion.zero();
-        rt->sync_all();
-        bctx->base_addr = bctx->ion.device_addr();
-        dev_ctx->active_ion_bytes.fetch_add(bctx->ion.size());
-    } catch (const std::exception& e) {
-        std::fprintf(stderr, "[cv84x6-ggml] alloc_ion(%zu) failed: %s\n", alloc_sz, e.what());
-        delete bctx;
-        return nullptr;
-    }
+    if (!rt) return nullptr;
+    bctx->ion = rt->alloc_ion(alloc_sz);
+    bctx->ion.zero();
+    rt->sync_all();
+    bctx->base_addr = bctx->ion.device_addr();
+    dev_ctx->active_ion_bytes.fetch_add(bctx->ion.size());
 #else
     bctx->host_mem.resize(alloc_sz + 4096u, 0);
     uintptr_t raw_ptr = reinterpret_cast<uintptr_t>(bctx->host_mem.data());
@@ -1992,14 +1986,17 @@ ggml_backend_buffer_t cv84x6_buft_alloc_buffer(ggml_backend_buffer_type_t buft, 
     bctx->host_align_pad = static_cast<size_t>(aligned_ptr - raw_ptr);
     bctx->base_addr = static_cast<uint64_t>(aligned_ptr);
 #endif
-
-    ggml_backend_buffer_t buf = ggml_backend_buffer_init(buft, g_cv84x6_buffer_i, bctx, alloc_sz);
-    if (!buf) {
-        delete bctx;
-        return nullptr;
-    }
-    g_buf_reg().add(buf, bctx);
-    return buf;
+    // The destructor decrements the device counter only after it was charged.
+    bctx->dev_ctx = dev_ctx;
+    std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf(
+        ggml_backend_buffer_init(buft, g_cv84x6_buffer_i, bctx.get(), alloc_sz), ggml_backend_buffer_free);
+    if (!buf) return nullptr;
+    auto* context = bctx.release(); // now owned by buf, even if registry insertion throws
+    g_buf_reg().add(buf.get(), context);
+    return buf.release();
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "[cv84x6-ggml] buffer allocation (%zu) failed: %s\n", size, e.what());
+    return nullptr;
 }
 
 size_t cv84x6_buft_get_alignment(ggml_backend_buffer_type_t buft) {
@@ -14562,7 +14559,7 @@ void cv84x6_backend_synchronize(ggml_backend_t backend) {
     (void)backend;
 }
 
-enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) {
+enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cgraph) try {
     auto* ctx = static_cast<Cv84x6BackendContext*>(backend->context);
     ctx->stats.graph_calls++;
 
@@ -15025,18 +15022,23 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
         if (st != GGML_STATUS_SUCCESS) return st;
     }
     return GGML_STATUS_SUCCESS;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "[cv84x6-ggml] graph execution failed: %s\n", e.what());
+    return GGML_STATUS_FAILED;
 }
 
 struct Cv84x6Event {
     std::atomic<uint64_t> seq{0};
 };
 
-ggml_backend_event_t cv84x6_dev_event_new(ggml_backend_dev_t dev) {
+ggml_backend_event_t cv84x6_dev_event_new(ggml_backend_dev_t dev) try {
     auto* ev = new ggml_backend_event{
         /* .device  = */ dev,
         /* .context = */ new Cv84x6Event{},
     };
     return ev;
+} catch (const std::bad_alloc&) {
+    return nullptr;
 }
 
 void cv84x6_dev_event_free(ggml_backend_dev_t dev, ggml_backend_event_t event) {
@@ -15167,7 +15169,7 @@ void cv84x6_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
 
 ggml_backend_buffer_type_t cv84x6_dev_get_buffer_type(ggml_backend_dev_t dev);
 
-ggml_backend_t cv84x6_dev_init_backend(ggml_backend_dev_t dev, const char* params) {
+ggml_backend_t cv84x6_dev_init_backend(ggml_backend_dev_t dev, const char* params) try {
     (void)params;
     auto* dev_ctx = static_cast<Cv84x6DeviceContext*>(dev->context);
 #ifdef CV84X6_ENABLE_BMLIB
@@ -15179,7 +15181,7 @@ ggml_backend_t cv84x6_dev_init_backend(ggml_backend_dev_t dev, const char* param
         0x43, 0x56, 0x38, 0x34, 0x58, 0x36, 0x4A, 0x49,
         0x54, 0x42, 0x41, 0x43, 0x4B, 0x45, 0x4E, 0x44
     };
-    auto* bctx = new Cv84x6BackendContext();
+    auto bctx = std::make_unique<Cv84x6BackendContext>();
     bctx->dev_ctx = dev_ctx;
     bctx->opt_multi_proj = !env_flag("CV84X6_NO_MULTI_PROJ");
     bctx->opt_fused_swiglu = !env_flag("CV84X6_NO_FUSED_SWIGLU");
@@ -15200,9 +15202,12 @@ ggml_backend_t cv84x6_dev_init_backend(ggml_backend_dev_t dev, const char* param
         /* .guid    = */ const_cast<ggml_guid_t>(&kCv84x6Guid),
         /* .iface   = */ g_cv84x6_backend_i,
         /* .device  = */ dev,
-        /* .context = */ bctx,
+        /* .context = */ bctx.release(),
     };
     return backend;
+} catch (const std::exception& e) {
+    std::fprintf(stderr, "[cv84x6-ggml] backend initialization failed: %s\n", e.what());
+    return nullptr;
 }
 
 bool cv84x6_dev_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {

@@ -123,6 +123,7 @@ inline std::vector<uint8_t> build_multi_fullnet_payload(const MultiFullnetReques
 // ============================================================================
 
 class BareRuntime;
+struct RuntimeDevice;
 
 // RAII ION device memory buffer (guarantees 100% ION release on normal or exception exit)
 class IonBuffer {
@@ -137,7 +138,7 @@ public:
 
     void release();
 
-    bool valid() const { return size_ > 0 && handle_ != nullptr; }
+    bool valid() const { return size_ > 0 && device_ != nullptr; }
     uint64_t device_addr() const { return dev_addr_; }
     size_t size() const { return size_; }
 
@@ -156,9 +157,8 @@ public:
 
 private:
     friend class BareRuntime;
-    struct Impl;
-
-    void* handle_ = nullptr; // opaque bm_handle_t
+    // A mapped or moved buffer may outlive the runtime that allocated it.
+    std::shared_ptr<RuntimeDevice> device_;
     uint64_t dev_addr_ = 0;
     size_t size_ = 0;
     void* mapped_ptr_ = nullptr;
@@ -218,8 +218,7 @@ public:
 
 private:
     CoreTopology topo_;
-    void* handle_ = nullptr; // bm_handle_t
-    void* module_ = nullptr; // tpu_kernel_module_t
+    std::shared_ptr<RuntimeDevice> device_;
     int32_t func_id_ = 0;    // tpu_kernel_function_t
 };
 
