@@ -11,7 +11,7 @@
 | 依赖层级 | 归属 | 核心依赖项 | 耦合程度与可替换性 |
 |---|---|---|---|
 | **1. 动态库（`.so`）** | 算能自有 | 仅 1 个：**`libbmlib.so.0`**（来自 `sophon-soc-libsophon`） | 强依赖；唯一直接链接的算能运行库，完全隔离在 `src/runtime.cpp` |
-| **2. `libbmlib` 符号面** | 算能自有 | 精确 **22 个无版本 C 符号**（见第二节） | 强约束；由 `allowed_bmlib_symbols.txt` 与 G6 CI 锁死，不可隐式扩张 |
+| **2. `libbmlib` 符号面** | 算能自有 | 精确 **24 个无版本 C 符号**（见第三节） | 强约束；由 `allowed_bmlib_symbols.txt` 与 G6 CI 锁死，不可隐式扩张 |
 | **3. TPU协处理器固件与协议** | 算能自有 | `libfirmware_core.so` 内的 **`sg_api_multi_fullnet`** 入口及线协议、256B Tag 对齐、`MsgSync` 分区 | 强依赖；零固件魔改，直接复用原厂 SophonSDK 2.4 驻留固件 |
 | **4. TPU 硬件指令集** | CV84X6 芯片硬件 | 实际发射 **11 类描述符**（3 类 GDMA + 8 类 BDC/TIU）及 45-bit Tag / 4 MiB LMEM 微架构 | 核心绑定；由 `src/isa.cpp` 与 `src/jit_*.cpp` 纯 C++17 现场生成 |
 | **5. 开源前端与运行时** | 开源社区 | `libggml-base.so.1`（GGML Backend API v3/v4）、零改动三大上游前端、`libssl3`、`stb_image.h` | 松耦合外置插件接口，上游 0 行源码改动 |
@@ -28,16 +28,18 @@
 | **`libssl.so.3` / `libcrypto.so.3`** | 开源（OpenSSL 3.0） | Ubuntu 22.04 `libssl3` | 仅整合 `.deb` 中内置的上游 `llama-*` / `sd-*`（**插件本身不链接**） | 支持上游 `llama-cli -hf` / `-mu` 与 `sd-cli` 通过 HTTPS 自动拉取模型权重 |
 | **上游前端私有 `.so`** | 开源（MIT） | `libggml.so`、`libggml-cpu.so`、`libllama.so`、`libllama-common.so`、`libmtmd.so`、`libwhisper.so`（均私有隔离，不写入 `/usr/lib`） | 仅整合 `.deb` 中内置的 16 个上游前端二进制 | 承载零改动上游 `llama.cpp` / `whisper.cpp` / `stable-diffusion.cpp` 的词表、采样、HTTP 服务、多媒体前后处理与 CPU 回退能力 |
 
-> **说明**：`packaging/ci_bmlib_stub/` 下的 22 符号桩仅用于公网无硬件 CI 交叉编译和 QEMU `dlopen` 符号检查，**严禁进入任何发布 `.deb`**（由构建脚本、QEMU 验收脚本和 G6 合规门禁三重阻断）。
+> **说明**：`packaging/ci_bmlib_stub/` 下的 24 符号桩仅用于公网无硬件 CI 交叉编译和 QEMU `dlopen` 符号检查，**严禁进入任何发布 `.deb`**（由构建脚本、QEMU 验收脚本和 G6 合规门禁三重阻断）。
 
 ---
 
-## 三、算能 `libbmlib.so.0` 动态库符号清单（精确 22 个）
+## 三、算能 `libbmlib.so.0` 动态库符号清单（精确 24 个）
 
-以下 22 个符号是本仓库全部 `libbmlib.so.0` 外部调用的**完整闭合集合**（全部集中封装于 `src/runtime.cpp`，与 `packaging/ci_bmlib_stub/allowed_bmlib_symbols.txt` 逐项一致）：
+以下 24 个符号是本仓库全部 `libbmlib.so.0` 外部调用的**完整闭合集合**（全部集中封装于 `src/runtime.cpp`，与 `packaging/ci_bmlib_stub/allowed_bmlib_symbols.txt` 逐项一致）：
 
 | 类别 | 符号名 | 调用位置 | 依赖它做什么 |
 |---|---|---|---|
+| **多设备发现与拓扑** | `bm_dev_getcount` | `src/runtime.cpp` | 枚举当前主机上全部可见 CV84X6 设备数量（支持单卡 SoC、SoC + PCIe EP 及多卡 PCIe EP 拓扑） |
+| **多设备发现与拓扑** | `bm_get_misc_info` | `src/runtime.cpp` | 查询各设备运行模式（`pcie_soc_mode`：SoC vs PCIe EP）、PCI BDF 与 `mmap` 能力，避免对未选中卡加载固件 |
 | **设备生命周期** | `bm_dev_request` | `src/runtime.cpp` | 打开指定 `dev_id`（默认 0）的 CV84X6 设备句柄 `bm_handle_t` |
 | **设备生命周期** | `bm_dev_free` | `src/runtime.cpp` | 析构 `RuntimeDevice` 时释放设备句柄 |
 | **64 位 ION 分配/释放** | `bm_malloc_device_byte_u64` | `src/runtime.cpp` | 按 4 KiB 对齐分配 64 位长度 ION 设备显存（突破 32 位 4 GiB 上限，支撑 64GB EVB 大权重与长上下文 KV Cache） |
@@ -140,15 +142,16 @@
 | **`SAIL` / `sophon-sail`** | **0 依赖** | 无任何头文件或库引用 |
 | **`.bmodel` 静态模型与预编译指令 blob** | **0 依赖** | 直接读取开源社区原始 `.gguf` / Whisper / Diffusion 权重文件 |
 | **`sg_api_launch_cache_multicore`** | **0 依赖（已禁用）** | 实硅验证存在挂死缺陷，已全仓移除，统一仅调用 `sg_api_multi_fullnet` |
+| **`bm_memcpy_p2p` / `bm_memcpy_c2c`** | **0 依赖（已禁用）** | SoC + PCIe EP 拓扑下 `bm_memcpy_p2p` 不可用且存在驱动空指针风险；跨卡搬运统一经由 `DeviceLink`（`DirectMmapDma` / 有界 `HostStaging`）使用标准 `bm_memcpy_s2d/d2s` 完成 |
 | **`libgomp.so`（OpenMP）** | **0 依赖** | Host 并行统一采用纯 C++17 `std::thread` 线程池，避免与板端服务线程库冲突；CI 强阻断 |
 | **Python / PyTorch / ONNX Runtime** | **0 运行时依赖** | 运行态为纯 C++17 原生二进制（Python 仅用于离线 CI 脚本与测试工具） |
 | **定制内核驱动 / 定制 TPU协处理器固件补丁** | **0 依赖** | 100% 运行在原厂标准 SophonSDK 2.4 内核驱动与固件之上 |
 
 ### 自动化审计复核命令
 
-每次构建与 PR 均可通过以下命令自动验证上述 `.so` 与 22 符号依赖边界未被突破：
+每次构建与 PR 均可通过以下命令自动验证上述 `.so` 与 24 符号依赖边界未被突破：
 
 ```bash
-# 核查插件 NEEDED 列表、0 libbmrt / 0 libgomp 以及 libbmlib.so.0 精确 22 符号白名单
+# 核查插件 NEEDED 列表、0 libbmrt / 0 libgomp 以及 libbmlib.so.0 精确 24 符号白名单
 bash tools/ci_compliance_check.sh --mode pr --plugin build-evb/libggml-cv84x6.so
 ```
