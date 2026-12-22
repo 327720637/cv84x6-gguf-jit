@@ -47,7 +47,7 @@ struct BidirRequest {
     uint32_t kv_bucket = 0;
 
     bool collect_weight_buffers();
-    bool resolve_weight_slot(const ggml_tensor* t, BufferContext*& out_buf, uint8_t& out_tag) const;
+    bool resolve_weight_buffer(const ggml_tensor* t, BufferContext*& out_buf, uint32_t& out_idx) const;
     void discover_domains();
     bool stage_input(const CachedBidirPlan& plan);
     ggml_status run(const CachedBidirPlan& plan);

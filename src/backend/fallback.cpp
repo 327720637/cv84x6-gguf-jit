@@ -209,11 +209,43 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             return selection_fallback(node);
 
         case GGML_OP_SQRT:
-        case GGML_OP_LOG: {
+        case GGML_OP_LOG:
+        case GGML_OP_COS:
+        case GGML_OP_SIN:
+        case GGML_OP_SQR: {
             auto x = fetch_tensor_as_f32_flat(node->src[0]);
             std::vector<float> out(x.size());
             for (size_t i = 0; i < x.size(); ++i) {
-                out[i] = node->op == GGML_OP_SQRT ? std::sqrt(x[i]) : std::log(x[i]);
+                if (node->op == GGML_OP_SQRT) out[i] = std::sqrt(x[i]);
+                else if (node->op == GGML_OP_LOG) out[i] = std::log(x[i]);
+                else if (node->op == GGML_OP_COS) out[i] = std::cos(x[i]);
+                else if (node->op == GGML_OP_SIN) out[i] = std::sin(x[i]);
+                else out[i] = x[i] * x[i];
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        case GGML_OP_TRI: {
+            auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const int32_t ttype = op_param_i32(node, 0);
+            const int64_t ne0 = node->ne[0];
+            const int64_t ne1 = node->ne[1];
+            const int64_t planes = node->ne[2] * node->ne[3];
+            std::vector<float> out(x.size(), 0.0f);
+            for (int64_t p = 0; p < planes; ++p) {
+                for (int64_t r = 0; r < ne1; ++r) {
+                    const size_t row_off = static_cast<size_t>((p * ne1 + r) * ne0);
+                    for (int64_t c = 0; c < ne0; ++c) {
+                        bool keep = false;
+                        if (ttype == static_cast<int32_t>(GGML_TRI_TYPE_LOWER)) keep = (c < r);
+                        else if (ttype == static_cast<int32_t>(GGML_TRI_TYPE_LOWER_DIAG)) keep = (c <= r);
+                        else if (ttype == static_cast<int32_t>(GGML_TRI_TYPE_UPPER)) keep = (c > r);
+                        else if (ttype == static_cast<int32_t>(GGML_TRI_TYPE_UPPER_DIAG)) keep = (c >= r);
+                        else return unsupported_fallback(node);
+                        out[row_off + static_cast<size_t>(c)] = keep ? x[row_off + static_cast<size_t>(c)] : 0.0f;
+                    }
+                }
             }
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
@@ -367,21 +399,32 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_IM2COL:
             return im2col_fallback(node);
 
+        case GGML_OP_IM2COL_3D:
+            return im2col_3d_fallback(node);
+
+        case GGML_OP_CONV_3D:
+            return conv_3d_fallback(node);
+
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            return conv_transpose_1d_fallback(node);
+
         case GGML_OP_UPSCALE:
             return upscale_fallback(node);
 
         case GGML_OP_DIV:
             return divide_fallback(node);
 
-        case GGML_OP_SUM_ROWS: {
+        case GGML_OP_SUM_ROWS:
+        case GGML_OP_MEAN: {
             auto x = fetch_tensor_as_f32_flat(node->src[0]);
             const size_t cols = static_cast<size_t>(node->src[0]->ne[0]);
             const size_t rows = (cols > 0) ? (x.size() / cols) : 0;
+            const double inv = (node->op == GGML_OP_MEAN && cols > 0) ? (1.0 / static_cast<double>(cols)) : 1.0;
             std::vector<float> out(rows, 0.0f);
             for (size_t r = 0; r < rows; ++r) {
                 double s = 0.0;
                 for (size_t c = 0; c < cols; ++c) s += static_cast<double>(x[r * cols + c]);
-                out[r] = static_cast<float>(s);
+                out[r] = static_cast<float>(s * inv);
             }
             store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;

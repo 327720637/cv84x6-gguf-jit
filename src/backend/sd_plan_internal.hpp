@@ -33,12 +33,15 @@ inline bool is_temb_channel_broadcast(const ggml_tensor* t, int64_t C, int64_t N
 }
 
 struct PeRopeMatch {
-    const ggml_tensor* input = nullptr;  // [D, S, H, 1] head-major before RoPE
-    const ggml_tensor* pe_leaf = nullptr;// [2, 2, D/2, S_pe] F32
+    const ggml_tensor* input = nullptr;  // [D, S, H, 1] head-major OR [D, H, S, 1] token-major when input_is_token_major
+    const ggml_tensor* pe_leaf = nullptr;// [2, 2, rot_dim/2, S_pe] F32 (leaf or computed tensor)
     uint32_t pe_tok_offset = 0;
     uint32_t D = 0;
+    uint32_t rot_dim = 0;                // Rotary dim (<= D, even)
     uint32_t S = 0;
     uint32_t H = 0;
+    bool interleaved = true;
+    bool input_is_token_major = false;   // True for partial-RoPE wrapper (already unwrapped to pre-permute [D, H, S, 1])
     std::vector<int> owned;              // Exclusive nodes belonging to this RoPE subgraph
 };
 

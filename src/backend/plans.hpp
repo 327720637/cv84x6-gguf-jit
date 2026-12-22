@@ -220,6 +220,11 @@ struct CachedMoePrefillAttnPlan {
     detail::StaticProgram q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
 };
 
+struct BidirStage {
+    std::vector<std::pair<uint32_t, uint8_t>> weight_bindings; // (global weight_bufs idx, local tag)
+    UploadedCmdBuffer cmd;
+};
+
 struct CachedBidirPlan {
     uint64_t structural_hash = 0;
     uint32_t S = 0;
@@ -234,7 +239,7 @@ struct CachedBidirPlan {
     std::vector<uint64_t> rope_domain_cos_offs;
     std::vector<uint64_t> rope_domain_sin_offs;
 
-    UploadedCmdBuffer cmd;
+    std::vector<BidirStage> stages;
 };
 
 struct CachedShortConvLlmPlan {

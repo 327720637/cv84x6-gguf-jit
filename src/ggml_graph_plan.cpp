@@ -6576,8 +6576,17 @@ bool match_bidir_encoder_graph(const ggml_cgraph* cgraph, MatchedBidirEncoderGra
         if (l.has_rope) {
             hash_combine(h, static_cast<uint64_t>(l.rope.mode));
             hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));
+            hash_combine(h, static_cast<uint64_t>(l.rope.no_trunc));
+            hash_combine(h, static_cast<uint64_t>(l.rope.n_ctx_orig));
             hash_combine(h, f32_hash_bits(l.rope.freq_base));
             hash_combine(h, f32_hash_bits(l.rope.freq_scale));
+            hash_combine(h, f32_hash_bits(l.rope.ext_factor));
+            hash_combine(h, f32_hash_bits(l.rope.attn_factor));
+            hash_combine(h, f32_hash_bits(l.rope.beta_fast));
+            hash_combine(h, f32_hash_bits(l.rope.beta_slow));
+            for (int si = 0; si < 4; ++si) {
+                hash_combine(h, static_cast<uint64_t>(l.rope.sections[si]));
+            }
         }
         hash_combine(h, (l.kq_mask != first_mask) ? 0xC3C3ULL : 0x3C3CULL);
     }

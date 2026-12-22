@@ -1424,6 +1424,60 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
     ASSERT_TRUE(m_base.structural_hash != m_mask.structural_hash);
 }
 
+TEST_CASE(bidir_imrope_sections_structural_hash) {
+    const uint32_t H = 256, F = 512, nh = 4, nkv = 2, hd = 64, S = 8;
+    auto build_imrope_bidir = [&](int sec0, int sec1, int sec2, MatchedBidirEncoderGraph& out) {
+        std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, S);
+        ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4 * S);
+        ggml_tensor* mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, S, S);
+        ggml_tensor* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, nh * hd);
+        ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, nkv * hd);
+        ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, nkv * hd);
+        ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, nh * hd, H);
+        ggml_tensor* fnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, F);
+        ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, F);
+        ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, F, H);
+
+        int sections[4] = {sec0, sec1, sec2, 0};
+        ggml_tensor* an = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), anw);
+        ggml_tensor* q = ggml_rope_multi(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, an), hd, nh, S),
+                                         pos, nullptr, hd, sections, GGML_ROPE_TYPE_IMROPE, 0,
+                                         1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor* k = ggml_rope_multi(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, an), hd, nkv, S),
+                                         pos, nullptr, hd, sections, GGML_ROPE_TYPE_IMROPE, 0,
+                                         1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor* v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, an), hd, nkv, S);
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx,
+                                              ggml_permute(ctx, q, 0, 2, 1, 3),
+                                              ggml_permute(ctx, k, 0, 2, 1, 3),
+                                              ggml_permute(ctx, v, 0, 2, 1, 3),
+                                              mask, 1.0f / std::sqrt(float(hd)), 0.0f, 0.0f);
+        ggml_tensor* h1 = ggml_add(ctx, x, ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, nh * hd, S)));
+        ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, h1, 1e-6f), fnw);
+        ggml_tensor* ffn = ggml_mul_mat(ctx, wd, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, fn), ggml_mul_mat(ctx, wu, fn)));
+        ggml_tensor* cur = ggml_add(ctx, h1, ffn);
+
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, cur);
+        ASSERT_TRUE(match_bidir_encoder_graph(gf, out));
+        ggml_free(ctx);
+    };
+
+    MatchedBidirEncoderGraph g1, g2;
+    build_imrope_bidir(12, 10, 10, g1);
+    build_imrope_bidir(8, 12, 12, g2);
+    ASSERT_EQ(g1.layers.size(), 1u);
+    ASSERT_EQ(g1.layers[0].rope.mode, static_cast<int32_t>(GGML_ROPE_TYPE_IMROPE));
+    ASSERT_EQ(g1.layers[0].rope.sections[0], 12);
+    ASSERT_EQ(g1.layers[0].rope.sections[1], 10);
+    ASSERT_EQ(g1.layers[0].rope.sections[2], 10);
+    ASSERT_TRUE(g1.structural_hash != g2.structural_hash);
+}
+
 #endif // CV84X6_HAS_GGML_PLAN
 
 int main() {

@@ -16,6 +16,7 @@ namespace cv84x6::backend::sd_exec {
 struct SdGraphSegment {
     enum class Kind {
         FusedConv2D,
+        Conv1DGemm,
         FusedGroupNorm2D,
         FusedResNet2D,
         Upsample2D,
@@ -88,13 +89,18 @@ struct SdGraphSegment {
     uint32_t attn_q_col_offset = 0;       // Element column offset inside attn_q row
     uint32_t attn_k_col_offset = 0;
     uint32_t attn_v_col_offset = 0;
+    uint32_t attn_q_head_stride = 0;      // 0 = head_dim; >0 = stride between adjacent heads
+    uint32_t attn_k_head_stride = 0;
+    uint32_t attn_v_head_stride = 0;
     bool attn_has_qk_norm = false;
+    bool attn_has_qk_norm_weight = true;
     float attn_qk_norm_eps = 1e-6f;
     const ggml_tensor* attn_q_norm_w = nullptr;
     const ggml_tensor* attn_k_norm_w = nullptr;
     bool attn_apply_rope = false;
     bool attn_rope_interleaved = true;
-    const ggml_tensor* attn_pe = nullptr; // [2, 2, rot_dim/2, S_pe] F32 leaf
+    uint32_t attn_rot_dim = 0;            // 0 = attn_head_dim
+    const ggml_tensor* attn_pe = nullptr; // [2, 2, rot_dim/2, S_pe] F32 leaf or computed tensor
     uint32_t attn_pe_tok_offset = 0;      // Starting token index into attn_pe
 
     // MultiAxisRope (standalone 2D/3D PE RoPE)
@@ -102,7 +108,9 @@ struct SdGraphSegment {
     uint32_t rope_pe_tok_offset = 0;
     uint32_t rope_n_heads = 0;
     uint32_t rope_head_dim = 0;
+    uint32_t rope_rot_dim = 0;            // 0 = rope_head_dim
     uint32_t rope_seq = 0;
+    bool rope_interleaved = true;
     bool rope_head_major = false;         // True if input/output are [D, S, H, 1] head-major
 
     // Norm2D (standalone RMSNorm / LayerNorm)
@@ -136,8 +144,9 @@ struct SdGraphSegment {
     float elem_bias = 0.0f;
     UnaryActKind elem_unary = UnaryActKind::Silu;
 
-    // Concat2D (NCHW channel concat dim=2)
+    // Concat2D (dim=0 inner, dim=1 row/token, or dim=2 channel)
     const ggml_tensor* concat_b = nullptr;
+    int32_t concat_dim = 2;
 
     // FusedLinearResidual
     const ggml_tensor* lin_residual = nullptr;

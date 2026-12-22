@@ -28,32 +28,34 @@ bool lookup_dq2_meta(const ggml_tensor* w, BufferContext*& out_buf, RepackedTens
 
 bool SegmentRun::multiaxis_rope() {
     const uint32_t D = seg.rope_head_dim;
+    const uint32_t R = seg.rope_rot_dim ? seg.rope_rot_dim : D;
     const uint32_t S = seg.rope_seq;
     const uint32_t H = seg.rope_n_heads;
-    if (D == 0 || (D % 8u) != 0 || S == 0 || H == 0 || !seg.rope_pe || !seg.rope_head_major) return false;
+    if (D == 0 || (D % 8u) != 0 || R == 0 || R > D || (R % 2u) != 0 || S == 0 || H == 0 || !seg.rope_pe) {
+        return false;
+    }
 
     uint64_t in_off = 0;
     size_t in_el = 0;
     if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
+    const uint32_t half_R = R / 2u;
     uint64_t pe_cos_abs = 0, pe_sin_abs = 0;
-    if (!pool.get_or_stage_pe_cos_sin(seg.rope_pe, seg.rope_pe_tok_offset, S, D / 2u, pe_cos_abs, pe_sin_abs)) {
+    if (!pool.get_or_stage_pe_cos_sin(seg.rope_pe, seg.rope_pe_tok_offset, S, half_R, pe_cos_abs, pe_sin_abs)) {
         return false;
     }
 
     const size_t elems = static_cast<size_t>(S) * H * D;
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
-    const uint64_t cs_stride = align_up_sz(static_cast<size_t>(S) * (D / 2u) * sizeof(float), 256u);
-
-    IonBuffer* scratch_ptr = nullptr;
-    if (seg.rope_head_major) {
-        scratch_ptr = &pool.scratch_ion(align_up_sz(elems * 2u, 256u));
-    }
+    const uint64_t cs_stride = align_up_sz(static_cast<size_t>(S) * half_R * sizeof(float), 256u);
+    auto& scratch = pool.scratch_ion(align_up_sz(elems * 2u, 256u));
 
     uint64_t pk = hash_mix(0x909E0021ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(S) << 32) | (static_cast<uint64_t>(H) << 16) | D);
-    pk = hash_mix(pk, (seg.rope_head_major ? 1ULL : 0ULL) | (in_rem << 8));
+    pk = hash_mix(pk, (static_cast<uint64_t>(R) << 24) |
+                          (seg.rope_head_major ? 1ULL : 0ULL) |
+                          (seg.rope_interleaved ? 2ULL : 0ULL) | (in_rem << 8));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (seg.rope_head_major) {
@@ -63,24 +65,25 @@ bool SegmentRun::multiaxis_rope() {
             t.tag_out = kTagSdScratch; t.offset_out = 0;
             t.emit_end_barrier = true; t.barrier_msg_id = 0x19;
             emit_transpose_hsd_4core(cmd, t);
+        } else {
+            Scale2dConfig cp;
+            cp.rows = S; cp.cols = H * D; cp.scale = 1.0f; cp.bias = 0.0f;
+            cp.tag_in = kTagSdIn; cp.offset_in = in_rem;
+            cp.tag_out = kTagSdScratch; cp.offset_out = 0;
+            cp.emit_end_barrier = true; cp.barrier_msg_id = 0x19;
+            emit_scale_4core(cmd, cp);
         }
         MultiAxisRopeConfig rc;
-        rc.S = S; rc.n_heads = H; rc.head_dim = D; rc.rot_dim = D;
-        rc.interleaved = true;
-        rc.tag_act = seg.rope_head_major ? kTagSdScratch : kTagSdIn;
+        rc.S = S; rc.n_heads = H; rc.head_dim = D; rc.rot_dim = R;
+        rc.interleaved = seg.rope_interleaved;
+        rc.tag_act = kTagSdScratch;
         rc.tag_rope = kTagSdAux;
-        rc.offset_in = seg.rope_head_major ? 0 : in_rem;
-        rc.offset_out = seg.rope_head_major ? 0 : 0;
+        rc.offset_in = 0;
+        rc.offset_out = 0;
         rc.offset_cos = 0;
         rc.offset_sin = cs_stride;
         rc.emit_end_barrier = true;
         rc.barrier_msg_id = 0x1A;
-        if (!seg.rope_head_major) {
-            // Standalone token-major RoPE writes directly into kTagSdOut via scratch copy? No,
-            // MultiAxisRopeConfig uses single tag_act; copy to scratch or use kTagSdScratch->kTagSdOut.
-            // Here rope_head_major is always true for GGML expanded PE RoPE!
-            return;
-        }
         emit_multiaxis_rope_4core(cmd, rc);
 
         TransposeHsdConfig tb;
@@ -94,7 +97,7 @@ bool SegmentRun::multiaxis_rope() {
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
-    if (scratch_ptr) req.inputs.push_back({scratch_ptr->device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
+    req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     req.inputs.push_back({pool.aux_ion().device_addr() + pe_cos_abs, make_tagged_addr(kTagSdAux, 0), 0});
     req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
@@ -377,20 +380,66 @@ bool SegmentRun::elementwise() {
 }
 
 bool SegmentRun::concat() {
-    const uint32_t W = static_cast<uint32_t>(seg.input->ne[0]);
-    const uint32_t H = static_cast<uint32_t>(seg.input->ne[1]);
-    const uint32_t C1 = static_cast<uint32_t>(seg.input->ne[2]);
-    const uint32_t C2 = static_cast<uint32_t>(seg.concat_b->ne[2]);
-    const uint32_t N = static_cast<uint32_t>(seg.input->ne[3]);
-    if (N == 0 || C1 == 0 || C2 == 0 || H == 0 || W == 0) return false;
-
     uint64_t a_off = 0, b_off = 0;
     size_t a_el = 0, b_el = 0;
     if (!pool.ensure_input_bf16(seg.input, a_off, a_el)) return false;
     if (!pool.ensure_input_bf16(seg.concat_b, b_off, b_el)) return false;
     const uint64_t a_base = a_off & ~255ULL, a_rem = a_off & 255ULL;
     const uint64_t b_base = b_off & ~255ULL, b_rem = b_off & 255ULL;
-    const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(N) * (C1 + C2) * H * W);
+    const size_t total_elems = static_cast<size_t>(ggml_nelements(seg.output));
+    if (total_elems == 0) return false;
+
+    if (seg.concat_dim == 0) {
+        const uint32_t W1 = static_cast<uint32_t>(seg.input->ne[0]);
+        const uint32_t W2 = static_cast<uint32_t>(seg.concat_b->ne[0]);
+        const uint32_t rows = static_cast<uint32_t>(ggml_nrows(seg.input));
+        if (rows == 0 || W1 == 0 || W2 == 0 || W1 > 65535u || W2 > 65535u) return false;
+        const uint64_t out_off = pool.alloc_output_bf16(seg.output, total_elems);
+
+        ConcatDim0Config cfg;
+        cfg.rows = rows; cfg.W1 = W1; cfg.W2 = W2;
+        cfg.tag_a = kTagSdIn; cfg.offset_a = a_rem;
+        cfg.tag_b = kTagSdIn2; cfg.offset_b = b_rem;
+        cfg.tag_out = kTagSdOut; cfg.offset_out = 0;
+        cfg.emit_end_barrier = true;
+
+        uint64_t pk = hash_mix(0xCA700028ULL, topo_hash);
+        pk = hash_mix(pk, (static_cast<uint64_t>(rows) << 32) | (static_cast<uint64_t>(W1) << 16) | W2);
+        pk = hash_mix(pk, a_rem | (b_rem << 8));
+        auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+            emit_concat_dim0_4core(cmd, cfg);
+        });
+
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pool.resident_ion().device_addr() + a_base, make_tagged_addr(kTagSdIn, 0), 0});
+        req.inputs.push_back({pool.resident_ion().device_addr() + b_base, make_tagged_addr(kTagSdIn2, 0), 0});
+        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+        prog.fill_request(req);
+        rt->launch_async(req);
+        ctx.stats.multi_fullnet_launches++;
+        st.stats.npu_concat_calls++;
+        return true;
+    }
+
+    uint32_t N = 0, C1 = 0, C2 = 0, H = 0, W = 0;
+    if (seg.concat_dim == 1) {
+        W = static_cast<uint32_t>(seg.input->ne[0]);
+        H = 1u;
+        C1 = static_cast<uint32_t>(seg.input->ne[1]);
+        C2 = static_cast<uint32_t>(seg.concat_b->ne[1]);
+        N = static_cast<uint32_t>(seg.input->ne[2] * seg.input->ne[3]);
+    } else if (seg.concat_dim == 2) {
+        W = static_cast<uint32_t>(seg.input->ne[0]);
+        H = static_cast<uint32_t>(seg.input->ne[1]);
+        C1 = static_cast<uint32_t>(seg.input->ne[2]);
+        C2 = static_cast<uint32_t>(seg.concat_b->ne[2]);
+        N = static_cast<uint32_t>(seg.input->ne[3]);
+    } else {
+        return false;
+    }
+    if (N == 0 || C1 == 0 || C2 == 0 || H == 0 || W == 0 || W > 65535u) return false;
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, total_elems);
 
     ConcatDim2Config cfg;
     cfg.N = N; cfg.C1 = C1; cfg.C2 = C2; cfg.H = H; cfg.W = W;
@@ -437,7 +486,7 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
 
     // Optional AdaLNZero prefix into scratch_ion[0]
     AdaLnZeroConfig acfg;
-    uint64_t mod_base = 0, mod_rem = 0, aux_base = 0, aoff = 0;
+    uint64_t mod_base = 0, mod_rem = 0, sh_base = 0, sh_rem = 0, aux_base = 0, aoff = 0;
     bool mod_resident = false;
     IonBuffer* scratch_ptr = nullptr;
     if (with_adaln) {
@@ -446,7 +495,7 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
         size_t sc_res_el = 0, sh_res_el = 0;
         const bool sc_is_res = pool.lookup_resident_bf16(seg.adaln_scale, sc_res_off, sc_res_el);
         const bool sh_is_res = (!seg.adaln_shift) || pool.lookup_resident_bf16(seg.adaln_shift, sh_res_off, sh_res_el);
-        mod_resident = sc_is_res && (!seg.adaln_shift);
+        mod_resident = sc_is_res && sh_is_res;
 
         acfg.M = M; acfg.hidden = K; acfg.eps = seg.eps;
         acfg.norm_kind = seg.adaln_rms ? DiffusionNormKind::RmsNorm : DiffusionNormKind::LayerNorm;
@@ -460,6 +509,7 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
         acfg.tag_output = kTagSdScratch; acfg.offset_output = 0;
         acfg.tag_weight = kTagSdAux; acfg.tag_bias = kTagSdAux;
         acfg.tag_mod = mod_resident ? kTagSdIn3 : kTagSdAux;
+        acfg.tag_shift = (mod_resident && acfg.has_shift) ? kTagSdIn4 : 0u;
         acfg.weight_role = PatchRole::None; acfg.bias_role = PatchRole::None;
         acfg.emit_end_barrier = true; acfg.barrier_msg_id = 0x19;
 
@@ -467,6 +517,11 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
             mod_base = sc_res_off & ~255ULL;
             mod_rem = sc_res_off & 255ULL;
             acfg.offset_scale = mod_rem;
+            if (acfg.has_shift) {
+                sh_base = sh_res_off & ~255ULL;
+                sh_rem = sh_res_off & 255ULL;
+                acfg.offset_shift = sh_rem;
+            }
         }
         const size_t mod_elems = acfg.per_token_mod ? (static_cast<size_t>(M) * K) : static_cast<size_t>(K);
         if (!mod_resident) {
@@ -519,7 +574,8 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
     pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 32) | (rm1.weight_bits << 24) |
                           (rm2.weight_bits << 16) | (rm1.group_size << 4) | static_cast<uint64_t>(seg.glu_act));
     pk = hash_mix(pk, (static_cast<uint64_t>(rm1.sym_zp_bf16) << 32) | rm2.sym_zp_bf16);
-    pk = hash_mix(pk, w1_rem | (q1_rem << 8) | (w2_rem << 16) | (q2_rem << 24) | (in_rem << 32) | (mod_rem << 40));
+    pk = hash_mix(pk, w1_rem | (q1_rem << 8) | (w2_rem << 16) | (q2_rem << 24) | (in_rem << 32) |
+                          (mod_rem << 40) | (sh_rem << 48));
     if (with_adaln) {
         pk = hash_mix(pk, (static_cast<uint64_t>(eps_bits) << 8) | (seg.adaln_rms ? 1ULL : 0ULL) |
                               (acfg.has_weight ? 2ULL : 0ULL) | (acfg.has_bias ? 4ULL : 0ULL) |
@@ -554,6 +610,7 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
     if (scratch_ptr) req.inputs.push_back({scratch_ptr->device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     if (with_adaln && mod_resident) req.inputs.push_back({pool.resident_ion().device_addr() + mod_base, make_tagged_addr(kTagSdIn3, 0), 0});
+    if (with_adaln && mod_resident && acfg.has_shift) req.inputs.push_back({pool.resident_ion().device_addr() + sh_base, make_tagged_addr(kTagSdIn4, 0), 0});
     if (with_adaln && aoff > 0) req.inputs.push_back({pool.aux_ion().device_addr() + aux_base, make_tagged_addr(kTagSdAux, 0), 0});
     req.inputs.push_back({w1_base, make_tagged_addr(kTagSdWeight, 0), 0});
     req.inputs.push_back({q1_base, make_tagged_addr(kTagSdScale, 0), 0});
@@ -579,8 +636,7 @@ bool SegmentRun::fused_linear_glu() {
     if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
-    uint32_t n_pad = 0, k_pad = 0;
-    std::shared_ptr<IonBuffer> w_ion;
+    SdRuntimeState::LinearBf16Binding wb_bf16;
     BufferContext* wbuf = nullptr;
     RepackedTensorInfo rmeta;
     const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
@@ -589,8 +645,8 @@ bool SegmentRun::fused_linear_glu() {
             seg.weight->type != GGML_TYPE_F32) {
             return false;
         }
-        w_ion = st.get_or_pack_linear_bf16(*rt, seg.weight, N_proj, K, mmap, n_pad, k_pad);
-        if (n_pad != N_proj || k_pad != K) return false;
+        wb_bf16 = st.bind_or_pack_linear_bf16(*rt, seg.weight, N_proj, K, mmap);
+        if (!wb_bf16.valid() || wb_bf16.n_pad != N_proj || wb_bf16.k_pad != K) return false;
     }
 
     auto& scratch = pool.scratch_ion(align_up_sz(static_cast<size_t>(M) * N_proj * 2u, 256u));
@@ -603,8 +659,8 @@ bool SegmentRun::fused_linear_glu() {
         upload_f32_to_ion(pool.aux_ion(), aux_base, b_f32.data(), b_f32.size(), mmap);
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : w_ion->device_addr();
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
     const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
     const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
 
@@ -644,7 +700,7 @@ bool SegmentRun::fused_linear_glu() {
             mm.M = M; mm.K = K; mm.N = N_proj;
             mm.tag_input = kTagSdIn; mm.offset_input = in_rem;
             mm.tag_output = kTagSdScratch; mm.offset_output = 0;
-            mm.tag_weight = kTagSdWeight; mm.offset_weight = 0;
+            mm.tag_weight = kTagSdWeight; mm.offset_weight = w_rem;
             mm.has_bias = (seg.bias != nullptr);
             mm.tag_bias = kTagSdAux; mm.offset_bias = 0;
             mm.emit_barriers = false;
@@ -687,8 +743,7 @@ bool SegmentRun::fused_linear_residual() {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
     const uint64_t r_base = r_off & ~255ULL, r_rem = r_off & 255ULL;
 
-    uint32_t n_pad = 0, k_pad = 0;
-    std::shared_ptr<IonBuffer> w_ion;
+    SdRuntimeState::LinearBf16Binding wb_bf16;
     BufferContext* wbuf = nullptr;
     RepackedTensorInfo rmeta;
     const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
@@ -697,8 +752,8 @@ bool SegmentRun::fused_linear_residual() {
             seg.weight->type != GGML_TYPE_F32) {
             return false;
         }
-        w_ion = st.get_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap, n_pad, k_pad);
-        if (n_pad != N_out || k_pad != K) return false;
+        wb_bf16 = st.bind_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap);
+        if (!wb_bf16.valid() || wb_bf16.n_pad != N_out || wb_bf16.k_pad != K) return false;
     }
 
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N_out);
@@ -711,8 +766,8 @@ bool SegmentRun::fused_linear_residual() {
         upload_f32_to_ion(pool.aux_ion(), aux_base, b_f32.data(), b_f32.size(), mmap);
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : w_ion->device_addr();
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
     const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
     const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
 
@@ -730,7 +785,7 @@ bool SegmentRun::fused_linear_residual() {
             mm.M = M; mm.K = K; mm.N = N_out;
             mm.tag_input = kTagSdIn; mm.offset_input = in_rem;
             mm.tag_output = kTagSdOut; mm.offset_output = 0;
-            mm.tag_weight = kTagSdWeight; mm.offset_weight = 0;
+            mm.tag_weight = kTagSdWeight; mm.offset_weight = w_rem;
             mm.has_bias = (seg.bias != nullptr);
             mm.tag_bias = kTagSdAux; mm.offset_bias = 0;
             mm.fuse_residual = true;
@@ -797,8 +852,7 @@ bool SegmentRun::fused_adaln_linear() {
     if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
-    uint32_t n_pad = 0, k_pad = 0;
-    std::shared_ptr<IonBuffer> w_ion;
+    SdRuntimeState::LinearBf16Binding wb_bf16;
     BufferContext* wbuf = nullptr;
     RepackedTensorInfo rmeta;
     const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
@@ -807,15 +861,15 @@ bool SegmentRun::fused_adaln_linear() {
             seg.weight->type != GGML_TYPE_F32) {
             return false;
         }
-        w_ion = st.get_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap, n_pad, k_pad);
-        if (n_pad != N_out || k_pad != K) return false;
+        wb_bf16 = st.bind_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap);
+        if (!wb_bf16.valid() || wb_bf16.n_pad != N_out || wb_bf16.k_pad != K) return false;
     }
 
     uint64_t sc_res_off = 0, sh_res_off = 0;
     size_t sc_res_el = 0, sh_res_el = 0;
     const bool sc_is_res = pool.lookup_resident_bf16(seg.adaln_scale, sc_res_off, sc_res_el);
     const bool sh_is_res = (!seg.adaln_shift) || pool.lookup_resident_bf16(seg.adaln_shift, sh_res_off, sh_res_el);
-    const bool mod_resident = sc_is_res && (!seg.adaln_shift);
+    const bool mod_resident = sc_is_res && sh_is_res;
 
     auto& scratch = pool.scratch_ion(align_up_sz(static_cast<size_t>(M) * K * 2u, 256u));
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N_out);
@@ -833,13 +887,18 @@ bool SegmentRun::fused_adaln_linear() {
     acfg.tag_output = kTagSdScratch; acfg.offset_output = 0;
     acfg.tag_weight = kTagSdAux; acfg.tag_bias = kTagSdAux;
     acfg.tag_mod = mod_resident ? kTagSdIn3 : kTagSdAux;
+    acfg.tag_shift = (mod_resident && acfg.has_shift) ? kTagSdIn4 : 0u;
     acfg.weight_role = PatchRole::None; acfg.bias_role = PatchRole::None;
     acfg.emit_end_barrier = true; acfg.barrier_msg_id = 0x19;
 
-    uint64_t mod_base = 0, mod_rem = 0, aoff = 0, bias_off = 0;
+    uint64_t mod_base = 0, mod_rem = 0, sh_base = 0, sh_rem = 0, aoff = 0, bias_off = 0;
     if (mod_resident) {
         mod_base = sc_res_off & ~255ULL; mod_rem = sc_res_off & 255ULL;
         acfg.offset_scale = mod_rem;
+        if (acfg.has_shift) {
+            sh_base = sh_res_off & ~255ULL; sh_rem = sh_res_off & 255ULL;
+            acfg.offset_shift = sh_rem;
+        }
     }
     const size_t mod_elems = acfg.per_token_mod ? (static_cast<size_t>(M) * K) : static_cast<size_t>(K);
     if (!mod_resident) {
@@ -875,8 +934,8 @@ bool SegmentRun::fused_adaln_linear() {
         if (mmap && aux_ion.is_mapped()) aux_ion.flush(static_cast<size_t>(aux_base), static_cast<size_t>(aoff));
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : w_ion->device_addr();
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
     const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
     const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
 
@@ -892,6 +951,7 @@ bool SegmentRun::fused_adaln_linear() {
     pk = hash_mix(pk, (is_dq2 ? ((static_cast<uint64_t>(rmeta.weight_bits) << 48) | (static_cast<uint64_t>(rmeta.group_size) << 36) |
                                  (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 20)) : 0ULL) |
                           w_rem | (q_rem << 8) | (in_rem << 16) | (mod_rem << 24));
+    pk = hash_mix(pk, sh_rem);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         emit_adaln_zero_4core(cmd, acfg);
@@ -922,7 +982,7 @@ bool SegmentRun::fused_adaln_linear() {
             mm.M = M; mm.K = K; mm.N = N_out;
             mm.tag_input = kTagSdScratch; mm.offset_input = 0;
             mm.tag_output = kTagSdOut; mm.offset_output = 0;
-            mm.tag_weight = kTagSdWeight; mm.offset_weight = 0;
+            mm.tag_weight = kTagSdWeight; mm.offset_weight = w_rem;
             mm.has_bias = (seg.bias != nullptr);
             mm.tag_bias = kTagSdAux; mm.offset_bias = bias_off;
             mm.emit_barriers = false;
@@ -936,6 +996,7 @@ bool SegmentRun::fused_adaln_linear() {
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
     req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     if (mod_resident) req.inputs.push_back({pool.resident_ion().device_addr() + mod_base, make_tagged_addr(kTagSdIn3, 0), 0});
+    if (mod_resident && acfg.has_shift) req.inputs.push_back({pool.resident_ion().device_addr() + sh_base, make_tagged_addr(kTagSdIn4, 0), 0});
     if (aoff > 0) req.inputs.push_back({pool.aux_ion().device_addr() + aux_base, make_tagged_addr(kTagSdAux, 0), 0});
     req.inputs.push_back({w_base, make_tagged_addr(kTagSdWeight, 0), 0});
     if (is_dq2) req.inputs.push_back({q_base, make_tagged_addr(kTagSdScale, 0), 0});
@@ -961,8 +1022,7 @@ bool SegmentRun::fused_linear_norm_gated_res() {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
     const uint64_t r_base = r_off & ~255ULL, r_rem = r_off & 255ULL;
 
-    uint32_t n_pad = 0, k_pad = 0;
-    std::shared_ptr<IonBuffer> w_ion;
+    SdRuntimeState::LinearBf16Binding wb_bf16;
     BufferContext* wbuf = nullptr;
     RepackedTensorInfo rmeta;
     const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
@@ -971,8 +1031,8 @@ bool SegmentRun::fused_linear_norm_gated_res() {
             seg.weight->type != GGML_TYPE_F32) {
             return false;
         }
-        w_ion = st.get_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap, n_pad, k_pad);
-        if (n_pad != N_out || k_pad != K) return false;
+        wb_bf16 = st.bind_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap);
+        if (!wb_bf16.valid() || wb_bf16.n_pad != N_out || wb_bf16.k_pad != K) return false;
     }
 
     uint64_t g_res_off = 0;
@@ -999,8 +1059,8 @@ bool SegmentRun::fused_linear_norm_gated_res() {
 
     const uint64_t g_base = gate_resident ? (g_res_off & ~255ULL) : 0ULL;
     const uint64_t g_rem = gate_resident ? (g_res_off & 255ULL) : 0ULL;
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : w_ion->device_addr();
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
     const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
     const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
 
@@ -1032,7 +1092,7 @@ bool SegmentRun::fused_linear_norm_gated_res() {
             mm.M = M; mm.K = K; mm.N = N_out;
             mm.tag_input = kTagSdIn; mm.offset_input = in_rem;
             mm.tag_output = kTagSdScratch; mm.offset_output = 0;
-            mm.tag_weight = kTagSdWeight; mm.offset_weight = 0;
+            mm.tag_weight = kTagSdWeight; mm.offset_weight = w_rem;
             mm.emit_barriers = false;
             emit_bf16_matmul_4core(cmd, mm);
         }

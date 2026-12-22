@@ -1009,6 +1009,204 @@ TEST_CASE(conv2d_spatial_m_sharded_4core) {
     }
 }
 
+TEST_CASE(joint_attention_partial_neox_rope_unweighted_qknorm_interleaved_qkv) {
+    DetRng rng(0x4E0F4801ULL);
+    // 1. Head-interleaved QKV [S, H, 3*D] + unweighted QK-RMSNorm + partial NeoX RoPE (D=64, R=48 -> half=24, 96B)
+    {
+        const uint32_t S = 19, H = 6, D = 64, R = 48, half_R = R / 2u;
+        auto q_bf = f32_to_bf16_v(make_rand_f32(rng, S * H * D, -1.2f, 1.2f));
+        auto k_bf = f32_to_bf16_v(make_rand_f32(rng, S * H * D, -1.2f, 1.2f));
+        auto v_bf = f32_to_bf16_v(make_rand_f32(rng, S * H * D, -1.2f, 1.2f));
+        // Pack into head-interleaved [S, H, 3, D]
+        std::vector<uint16_t> qkv_bf(static_cast<size_t>(S) * H * 3u * D, 0u);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < H; ++h) {
+                const size_t src_off = (static_cast<size_t>(s) * H + h) * D;
+                const size_t dst_base = (static_cast<size_t>(s) * H * 3u + h * 3u) * D;
+                std::memcpy(qkv_bf.data() + dst_base + 0 * D, q_bf.data() + src_off, D * sizeof(uint16_t));
+                std::memcpy(qkv_bf.data() + dst_base + 1 * D, k_bf.data() + src_off, D * sizeof(uint16_t));
+                std::memcpy(qkv_bf.data() + dst_base + 2 * D, v_bf.data() + src_off, D * sizeof(uint16_t));
+            }
+        }
+        std::vector<float> cos_v(S * half_R), sin_v(S * half_R);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t p = 0; p < half_R; ++p) {
+                const float ang = static_cast<float>(s + 1) * 0.05f * static_cast<float>(p + 1);
+                cos_v[s * half_R + p] = std::cos(ang);
+                sin_v[s * half_R + p] = std::sin(ang);
+            }
+        }
+        auto sp = plan_joint_attention_scratch(S, S, H, D, false);
+        std::vector<float> tmask(sp.b_kv, 0.0f);
+        const uint32_t valid = ((S % sp.b_kv) == 0u) ? sp.b_kv : (S % sp.b_kv);
+        for (uint32_t c = valid; c < sp.b_kv; ++c) tmask[c] = -1e9f;
+
+        auto ref = cpu_ref_joint_attention(bf16_to_f32_v(q_bf), bf16_to_f32_v(k_bf), bf16_to_f32_v(v_bf),
+                                           S, S, H, H, D, 0.0f, nullptr, nullptr, 1e-5f,
+                                           cos_v.data(), sin_v.data(), cos_v.data(), sin_v.data(),
+                                           R, /*rope_interleaved=*/false, nullptr, /*unweighted_qk_norm=*/true);
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            JointAttentionConfig cfg;
+            cfg.S_q = S; cfg.S_kv = S; cfg.n_heads = H; cfg.n_kv_heads = H;
+            cfg.head_dim = D; cfg.rot_dim = R;
+            cfg.has_qk_norm = true; cfg.has_qk_norm_weight = false; cfg.qk_norm_eps = 1e-5f;
+            cfg.apply_rope = true; cfg.rope_interleaved = false;
+            cfg.q_row_stride = H * 3u * D; cfg.k_row_stride = H * 3u * D; cfg.v_row_stride = H * 3u * D;
+            cfg.q_head_stride = 3u * D; cfg.k_head_stride = 3u * D; cfg.v_head_stride = 3u * D;
+            cfg.out_row_stride = H * D;
+            cfg.tag_act = 4; cfg.tag_q = 5; cfg.tag_k = 5; cfg.tag_v = 5; cfg.tag_out = 6;
+            cfg.offset_q = 0; cfg.offset_k = D * 2ULL; cfg.offset_v = 2ULL * D * 2ULL;
+            cfg.offset_k_scratch = 0; cfg.offset_v_scratch = sp.k_scratch_bytes;
+            cfg.offset_out = 0;
+            cfg.tag_dynamic = 10;
+            cfg.offset_q_cos = 0;
+            cfg.offset_q_sin = align_up_sz(cos_v.size() * 4u, 256u);
+            cfg.offset_tail_mask = cfg.offset_q_sin + align_up_sz(sin_v.size() * 4u, 256u);
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_joint_attention_4core(cmd, cfg);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, sp.k_scratch_bytes + sp.v_scratch_bytes + 4096u, true, true);
+            emu.alloc_region(5, qkv_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(6, S * H * D * 2u + 256u, true, true);
+            emu.alloc_region(10, cfg.offset_tail_mask + align_up_sz(tmask.size() * 4u, 256u) + 256u, false, true);
+            emu.write_region(5, 0, qkv_bf.data(), qkv_bf.size() * 2u);
+            emu.write_region(10, cfg.offset_q_cos, cos_v.data(), cos_v.size() * 4u);
+            emu.write_region(10, cfg.offset_q_sin, sin_v.data(), sin_v.size() * 4u);
+            emu.write_region(10, cfg.offset_tail_mask, tmask.data(), tmask.size() * 4u);
+            verify_and_run(cmd, emu, ("attn_partial_neox48_unweighted_" + std::to_string(nc) + "c").c_str());
+
+            std::vector<uint16_t> got(S * H * D);
+            emu.read_region(6, 0, got.data(), got.size() * 2u);
+            assert_acc(ref, bf16_to_f32_v(got), 0.999, "attn_partial_neox48_unweighted");
+        }
+    }
+
+    // 2. Partial NeoX RoPE with D=128, R=96 + weighted QK-Norm
+    {
+        const uint32_t S = 13, H = 4, D = 128, R = 96, half_R = R / 2u;
+        auto q_bf = f32_to_bf16_v(make_rand_f32(rng, S * H * D, -1.0f, 1.0f));
+        auto k_bf = f32_to_bf16_v(make_rand_f32(rng, S * H * D, -1.0f, 1.0f));
+        auto v_bf = f32_to_bf16_v(make_rand_f32(rng, S * H * D, -1.0f, 1.0f));
+        auto qnw = make_rand_f32(rng, D, 0.5f, 1.5f);
+        auto knw = make_rand_f32(rng, D, 0.5f, 1.5f);
+        std::vector<float> cos_v(S * half_R), sin_v(S * half_R);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t p = 0; p < half_R; ++p) {
+                const float ang = static_cast<float>(s + 1) * 0.03f * static_cast<float>(p + 1);
+                cos_v[s * half_R + p] = std::cos(ang);
+                sin_v[s * half_R + p] = std::sin(ang);
+            }
+        }
+        auto sp = plan_joint_attention_scratch(S, S, H, D, false);
+        std::vector<float> tmask(sp.b_kv, 0.0f);
+        for (uint32_t c = S; c < sp.b_kv; ++c) tmask[c] = -1e9f;
+
+        JointAttentionConfig cfg;
+        cfg.S_q = S; cfg.S_kv = S; cfg.n_heads = H; cfg.n_kv_heads = H;
+        cfg.head_dim = D; cfg.rot_dim = R;
+        cfg.has_qk_norm = true; cfg.has_qk_norm_weight = true; cfg.qk_norm_eps = 1e-6f;
+        cfg.apply_rope = true; cfg.rope_interleaved = false;
+        cfg.tag_act = 4; cfg.tag_q = 5; cfg.tag_k = 6; cfg.tag_v = 7; cfg.tag_out = 8;
+        cfg.offset_k_scratch = 0; cfg.offset_v_scratch = sp.k_scratch_bytes;
+        cfg.tag_weights = 9; cfg.offset_q_norm_w = 0; cfg.offset_k_norm_w = align_up_sz(D * 4u, 256u);
+        cfg.tag_dynamic = 10;
+        cfg.offset_q_cos = 0;
+        cfg.offset_q_sin = align_up_sz(cos_v.size() * 4u, 256u);
+        cfg.offset_tail_mask = cfg.offset_q_sin + align_up_sz(sin_v.size() * 4u, 256u);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_joint_attention_4core(cmd, cfg);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, sp.k_scratch_bytes + sp.v_scratch_bytes + 4096u, true, true);
+        emu.alloc_region(5, q_bf.size() * 2u + 256u, false, true);
+        emu.alloc_region(6, k_bf.size() * 2u + 256u, false, true);
+        emu.alloc_region(7, v_bf.size() * 2u + 256u, false, true);
+        emu.alloc_region(8, S * H * D * 2u + 256u, true, true);
+        emu.alloc_region(9, cfg.offset_k_norm_w + align_up_sz(D * 4u, 256u) + 256u, false, true);
+        emu.alloc_region(10, cfg.offset_tail_mask + align_up_sz(tmask.size() * 4u, 256u) + 256u, false, true);
+        emu.write_region(5, 0, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(6, 0, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(7, 0, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(9, cfg.offset_q_norm_w, qnw.data(), qnw.size() * 4u);
+        emu.write_region(9, cfg.offset_k_norm_w, knw.data(), knw.size() * 4u);
+        emu.write_region(10, cfg.offset_q_cos, cos_v.data(), cos_v.size() * 4u);
+        emu.write_region(10, cfg.offset_q_sin, sin_v.data(), sin_v.size() * 4u);
+        emu.write_region(10, cfg.offset_tail_mask, tmask.data(), tmask.size() * 4u);
+        verify_and_run(cmd, emu, "attn_partial_neox96_weighted_4c");
+
+        std::vector<uint16_t> got(S * H * D);
+        emu.read_region(8, 0, got.data(), got.size() * 2u);
+        auto ref = cpu_ref_joint_attention(bf16_to_f32_v(q_bf), bf16_to_f32_v(k_bf), bf16_to_f32_v(v_bf),
+                                           S, S, H, H, D, 0.0f, qnw.data(), knw.data(), 1e-6f,
+                                           cos_v.data(), sin_v.data(), cos_v.data(), sin_v.data(),
+                                           R, /*rope_interleaved=*/false);
+        assert_acc(ref, bf16_to_f32_v(got), 0.999, "attn_partial_neox96_weighted_4c");
+    }
+}
+
+TEST_CASE(concat_dim0_and_adaln_separate_shift_tag) {
+    DetRng rng(0xCA70ADA1ULL);
+    // 1. Concat dim0: [rows=25, W1=48] + [rows=25, W2=80] -> [25, 128]
+    const uint32_t rows = 25, W1 = 48, W2 = 80;
+    auto a_bf = f32_to_bf16_v(make_rand_f32(rng, rows * W1, -2.0f, 2.0f));
+    auto b_bf = f32_to_bf16_v(make_rand_f32(rng, rows * W2, -2.0f, 2.0f));
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        ConcatDim0Config cc;
+        cc.rows = rows; cc.W1 = W1; cc.W2 = W2;
+        cc.tag_a = 4; cc.tag_b = 5; cc.tag_out = 6;
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_concat_dim0_4core(cmd, cc);
+        IsaEmulator emu;
+        emu.alloc_region(4, a_bf.size() * 2u + 256u, false, true);
+        emu.alloc_region(5, b_bf.size() * 2u + 256u, false, true);
+        emu.alloc_region(6, rows * (W1 + W2) * 2u + 256u, true, true);
+        emu.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+        emu.write_region(5, 0, b_bf.data(), b_bf.size() * 2u);
+        verify_and_run(cmd, emu, ("concat_dim0_" + std::to_string(nc) + "c").c_str());
+        std::vector<uint16_t> got(rows * (W1 + W2));
+        emu.read_region(6, 0, got.data(), got.size() * 2u);
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < W1; ++c) ASSERT_EQ(got[r * (W1 + W2) + c], a_bf[r * W1 + c]);
+            for (uint32_t c = 0; c < W2; ++c) ASSERT_EQ(got[r * (W1 + W2) + W1 + c], b_bf[r * W2 + c]);
+        }
+    }
+
+    // 2. AdaLN-Zero with separate resident BF16 scale (tag=6) and shift (tag=7)
+    const uint32_t M = 19, H = 96;
+    auto x_bf = f32_to_bf16_v(make_rand_f32(rng, M * H, -1.5f, 1.5f));
+    auto sc_bf = f32_to_bf16_v(make_rand_f32(rng, H, -0.5f, 0.5f));
+    auto sh_bf = f32_to_bf16_v(make_rand_f32(rng, H, -0.5f, 0.5f));
+    AdaLnZeroConfig ac;
+    ac.M = M; ac.hidden = H; ac.eps = 1e-6f;
+    ac.norm_kind = DiffusionNormKind::LayerNorm;
+    ac.has_weight = false; ac.has_bias = false;
+    ac.has_scale = true; ac.has_shift = true;
+    ac.per_token_mod = false; ac.mod_is_fp32 = false;
+    ac.tag_input = 4; ac.tag_mod = 6; ac.tag_shift = 7; ac.tag_output = 8;
+    MultiCoreCmdBuffer cmd(4, 0);
+    emit_adaln_zero_4core(cmd, ac);
+    IsaEmulator emu;
+    emu.alloc_region(4, x_bf.size() * 2u + 256u, false, true);
+    emu.alloc_region(6, sc_bf.size() * 2u + 256u, false, true);
+    emu.alloc_region(7, sh_bf.size() * 2u + 256u, false, true);
+    emu.alloc_region(8, x_bf.size() * 2u + 256u, true, true);
+    emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+    emu.write_region(6, 0, sc_bf.data(), sc_bf.size() * 2u);
+    emu.write_region(7, 0, sh_bf.data(), sh_bf.size() * 2u);
+    verify_and_run(cmd, emu, "adaln_separate_shift_tag_4c");
+    std::vector<uint16_t> got(M * H);
+    emu.read_region(8, 0, got.data(), got.size() * 2u);
+    auto sc_f = bf16_to_f32_v(sc_bf);
+    auto sh_f = bf16_to_f32_v(sh_bf);
+    auto ref = cpu_ref_adaln_zero(bf16_to_f32_v(x_bf), nullptr, nullptr, sc_f.data(), sh_f.data(),
+                                  M, H, DiffusionNormKind::LayerNorm, 1e-6f, false);
+    assert_acc(ref, bf16_to_f32_v(got), 0.999, "adaln_separate_shift_tag_4c");
+}
+
 int main() {
     return test_fw::run_all("test_jit_diffusion_2d");
 }

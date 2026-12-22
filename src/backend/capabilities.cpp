@@ -278,7 +278,26 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_SCALE:
         case GGML_OP_CLAMP:
         case GGML_OP_SUM_ROWS:
+        case GGML_OP_COS:
+        case GGML_OP_SIN:
+        case GGML_OP_SQR:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
+
+        case GGML_OP_MEAN:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] > 0 && op->ne[0] == 1 &&
+                   op->ne[1] == op->src[0]->ne[1] && op->ne[2] == op->src[0]->ne[2] &&
+                   op->ne[3] == op->src[0]->ne[3];
+
+        case GGML_OP_TRI: {
+            const int32_t ttype = op_param_i32(op, 0);
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   ggml_are_same_shape(op, op->src[0]) && op->ne[0] == op->ne[1] &&
+                   (ttype == static_cast<int32_t>(GGML_TRI_TYPE_UPPER_DIAG) ||
+                    ttype == static_cast<int32_t>(GGML_TRI_TYPE_UPPER) ||
+                    ttype == static_cast<int32_t>(GGML_TRI_TYPE_LOWER_DIAG) ||
+                    ttype == static_cast<int32_t>(GGML_TRI_TYPE_LOWER));
+        }
 
         case GGML_OP_SOFT_MAX:
             // Unmasked softmax (MoE router & sampling) or F32-masked softmax (non-FA encoder-decoder)
@@ -299,11 +318,12 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_MUL_MAT: {
             if (!op->src[0] || !op->src[1]) return false;
             if (op->src[2] != nullptr || op->src[3] != nullptr) return false; // No ext scales
-            // Accept ggml_conv_1d / ggml_conv_2d's mul_mat(reshape(IM2COL), reshape(conv_w))
+            // Accept ggml_conv_1d / ggml_conv_2d / ggml_conv_3d's mul_mat(reshape(IM2COL[_3D]), reshape(conv_w))
             if ((op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
-                (op->src[0]->op == GGML_OP_IM2COL ||
+                (op->src[0]->op == GGML_OP_IM2COL || op->src[0]->op == GGML_OP_IM2COL_3D ||
                  (op->src[0]->op == GGML_OP_RESHAPE && op->src[0]->src[0] &&
-                  op->src[0]->src[0]->op == GGML_OP_IM2COL)) &&
+                  (op->src[0]->src[0]->op == GGML_OP_IM2COL ||
+                   op->src[0]->src[0]->op == GGML_OP_IM2COL_3D))) &&
                 (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_F32 ||
                  op->src[1]->type == GGML_TYPE_BF16)) {
                 return true;
@@ -362,6 +382,16 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32;
 
+        case GGML_OP_IM2COL_3D: {
+            const int32_t ic = op_param_i32(op, 9);
+            return op->src[0] && op->src[1] &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32) &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   ic > 0 && (op->src[0]->ne[3] % ic) == 0 && (op->src[1]->ne[3] % ic) == 0 &&
+                   op_param_i32(op, 0) > 0 && op_param_i32(op, 1) > 0 && op_param_i32(op, 2) > 0 &&
+                   op_param_i32(op, 6) > 0 && op_param_i32(op, 7) > 0 && op_param_i32(op, 8) > 0;
+        }
+
         case GGML_OP_GROUP_NORM:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
 
@@ -370,6 +400,29 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_BF16 ||
                     op->src[0]->type == GGML_TYPE_F32) &&
                    op->src[1]->type == GGML_TYPE_F32;
+
+        case GGML_OP_CONV_3D: {
+            const int32_t c = op_param_i32(op, 9);
+            const int32_t n = op_param_i32(op, 10);
+            const int32_t oc = op_param_i32(op, 11);
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
+                   fallback_float(op->src[0]->type) && op->src[1]->type == GGML_TYPE_F32 &&
+                   c > 0 && n > 0 && oc > 0 &&
+                   op->src[0]->ne[3] == static_cast<int64_t>(c) * oc &&
+                   op->src[1]->ne[3] == static_cast<int64_t>(c) * n &&
+                   op->ne[3] == static_cast<int64_t>(oc) * n &&
+                   op_param_i32(op, 0) > 0 && op_param_i32(op, 1) > 0 && op_param_i32(op, 2) > 0 &&
+                   op_param_i32(op, 6) > 0 && op_param_i32(op, 7) > 0 && op_param_i32(op, 8) > 0;
+        }
+
+        case GGML_OP_CONV_TRANSPOSE_1D:
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[1] &&
+                   (op->src[0]->type == GGML_TYPE_F16 || op->src[0]->type == GGML_TYPE_F32) &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[3] == 1 && op->src[1]->ne[2] == 1 && op->src[1]->ne[3] == 1 &&
+                   op->src[0]->ne[2] == op->src[1]->ne[1] &&
+                   op->ne[1] == op->src[0]->ne[1] && op->ne[2] == 1 && op->ne[3] == 1 &&
+                   op_param_i32(op, 0) > 0 && op_param_i32(op, 1) == 0 && op_param_i32(op, 2) == 1;
 
         case GGML_OP_TIMESTEP_EMBEDDING:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
@@ -412,9 +465,10 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 return op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_BF16 ||
                        op->src[2]->type == GGML_TYPE_F32;
             }
-            // TopP backend sampler uses SET_ROWS with I32 index on a compute F32 mask tensor
+            // TopP backend sampler and compute-buffer row updates use SET_ROWS with I32 index on F32 tensors
             return op->src[1]->type == GGML_TYPE_I32 && op->src[2]->type == GGML_TYPE_F32 &&
-                   op->src[2]->buffer == nullptr;
+                   (op->src[2]->buffer == nullptr ||
+                    op->src[2]->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
         }
 
         case GGML_OP_GET_ROWS: {
@@ -462,7 +516,8 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
                    uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_GELU_QUICK ||
                    uop == GGML_UNARY_OP_STEP || uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU ||
-                   uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN;
+                   uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN ||
+                   uop == GGML_UNARY_OP_NEG || uop == GGML_UNARY_OP_EXP;
         }
 
         case GGML_OP_SSM_CONV:
@@ -501,12 +556,14 @@ bool cv84x6_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         return b->buffer != nullptr && !ggml_backend_buffer_is_host(b->buffer);
     };
     if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID ||
-        op->op == GGML_OP_CONV_2D_DW || op->op == GGML_OP_CONV_2D || op->op == GGML_OP_IM2COL) {
+        op->op == GGML_OP_CONV_2D_DW || op->op == GGML_OP_CONV_2D || op->op == GGML_OP_CONV_3D ||
+        op->op == GGML_OP_CONV_TRANSPOSE_1D || op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) {
         if (on_dev(op->src[0])) return true;
         if (op->op == GGML_OP_MUL_MAT && op->src[0] &&
-            (op->src[0]->op == GGML_OP_IM2COL ||
+            (op->src[0]->op == GGML_OP_IM2COL || op->src[0]->op == GGML_OP_IM2COL_3D ||
              (op->src[0]->op == GGML_OP_RESHAPE && op->src[0]->src[0] &&
-              op->src[0]->src[0]->op == GGML_OP_IM2COL))) {
+              (op->src[0]->src[0]->op == GGML_OP_IM2COL ||
+               op->src[0]->src[0]->op == GGML_OP_IM2COL_3D)))) {
             return on_dev(op->src[1]);
         }
         return false;

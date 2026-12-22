@@ -792,6 +792,166 @@ ggml_status im2col_fallback(const ggml_tensor* node) {
     return GGML_STATUS_SUCCESS;
 }
 
+ggml_status im2col_3d_fallback(const ggml_tensor* node) {
+    auto img = fetch_tensor_as_f32_flat(node->src[1]);
+    const int32_t s0 = op_param_i32(node, 0);
+    const int32_t s1 = op_param_i32(node, 1);
+    const int32_t s2 = op_param_i32(node, 2);
+    const int32_t p0 = op_param_i32(node, 3);
+    const int32_t p1 = op_param_i32(node, 4);
+    const int32_t p2 = op_param_i32(node, 5);
+    const int32_t d0 = op_param_i32(node, 6);
+    const int32_t d1 = op_param_i32(node, 7);
+    const int32_t d2 = op_param_i32(node, 8);
+    const int64_t IC = op_param_i32(node, 9);
+    if (IC <= 0) return unsupported_fallback(node);
+    const int64_t N = node->src[1]->ne[3] / IC;
+    const int64_t ID = node->src[1]->ne[2];
+    const int64_t IH = node->src[1]->ne[1];
+    const int64_t IW = node->src[1]->ne[0];
+    const int64_t KD = node->src[0]->ne[2];
+    const int64_t KH = node->src[0]->ne[1];
+    const int64_t KW = node->src[0]->ne[0];
+    const int64_t OD = (N > 0) ? (node->ne[3] / N) : 0;
+    const int64_t OH = node->ne[2];
+    const int64_t OW = node->ne[1];
+    const int64_t CH = IC * KD * KH * KW;
+    const size_t total_patches = static_cast<size_t>(N * OD * OH * OW);
+    std::vector<float> out(total_patches * static_cast<size_t>(CH), 0.0f);
+    auto run_patches = [&](size_t p_begin, size_t p_end) {
+        for (size_t p = p_begin; p < p_end; ++p) {
+            const int64_t ox = static_cast<int64_t>(p % static_cast<size_t>(OW));
+            const size_t t1 = p / static_cast<size_t>(OW);
+            const int64_t oy = static_cast<int64_t>(t1 % static_cast<size_t>(OH));
+            const size_t t2 = t1 / static_cast<size_t>(OH);
+            const int64_t oz = static_cast<int64_t>(t2 % static_cast<size_t>(OD));
+            const int64_t in = static_cast<int64_t>(t2 / static_cast<size_t>(OD));
+            float* dst = out.data() + p * static_cast<size_t>(CH);
+            size_t idx = 0;
+            for (int64_t ic = 0; ic < IC; ++ic) {
+                const float* src_ic = img.data() + static_cast<size_t>((in * IC + ic) * ID * IH * IW);
+                for (int64_t kz = 0; kz < KD; ++kz) {
+                    const int64_t iz = oz * s2 + kz * d2 - p2;
+                    for (int64_t ky = 0; ky < KH; ++ky) {
+                        const int64_t iy = oy * s1 + ky * d1 - p1;
+                        for (int64_t kx = 0; kx < KW; ++kx) {
+                            const int64_t ix = ox * s0 + kx * d0 - p0;
+                            dst[idx++] = (iz >= 0 && iz < ID && iy >= 0 && iy < IH && ix >= 0 && ix < IW)
+                                             ? src_ic[static_cast<size_t>((iz * IH + iy) * IW + ix)]
+                                             : 0.0f;
+                        }
+                    }
+                }
+            }
+        }
+    };
+    if (total_patches >= 64u) {
+        g_thread_pool().parallel_for(total_patches, 16u, run_patches, detail::WorkerPool::host_workers());
+    } else {
+        run_patches(0u, total_patches);
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_status conv_3d_fallback(const ggml_tensor* node) {
+    auto kernel = fetch_tensor_as_f32_flat(node->src[0]);
+    auto img = fetch_tensor_as_f32_flat(node->src[1]);
+    const int32_t s0 = op_param_i32(node, 0);
+    const int32_t s1 = op_param_i32(node, 1);
+    const int32_t s2 = op_param_i32(node, 2);
+    const int32_t p0 = op_param_i32(node, 3);
+    const int32_t p1 = op_param_i32(node, 4);
+    const int32_t p2 = op_param_i32(node, 5);
+    const int32_t d0 = op_param_i32(node, 6);
+    const int32_t d1 = op_param_i32(node, 7);
+    const int32_t d2 = op_param_i32(node, 8);
+    const int64_t IC = op_param_i32(node, 9);
+    const int64_t N = op_param_i32(node, 10);
+    const int64_t OC = op_param_i32(node, 11);
+    const int64_t IW = node->src[1]->ne[0], IH = node->src[1]->ne[1], ID = node->src[1]->ne[2];
+    const int64_t KW = node->src[0]->ne[0], KH = node->src[0]->ne[1], KD = node->src[0]->ne[2];
+    const int64_t OW = node->ne[0], OH = node->ne[1], OD = node->ne[2];
+    std::vector<float> out(static_cast<size_t>(N * OC * OD * OH * OW), 0.0f);
+    const size_t total_oc = static_cast<size_t>(N * OC);
+    auto run_oc = [&](size_t b_begin, size_t b_end) {
+        for (size_t bi = b_begin; bi < b_end; ++bi) {
+            const int64_t in = static_cast<int64_t>(bi / static_cast<size_t>(OC));
+            const int64_t oc = static_cast<int64_t>(bi % static_cast<size_t>(OC));
+            float* dst_vol = out.data() + bi * static_cast<size_t>(OD * OH * OW);
+            const float* k_oc = kernel.data() + static_cast<size_t>(oc * IC * KD * KH * KW);
+            for (int64_t oz = 0; oz < OD; ++oz) {
+                for (int64_t oy = 0; oy < OH; ++oy) {
+                    for (int64_t ox = 0; ox < OW; ++ox) {
+                        double acc = 0.0;
+                        for (int64_t ic = 0; ic < IC; ++ic) {
+                            const float* src_ic = img.data() + static_cast<size_t>((in * IC + ic) * ID * IH * IW);
+                            const float* k_ic = k_oc + static_cast<size_t>(ic * KD * KH * KW);
+                            for (int64_t kz = 0; kz < KD; ++kz) {
+                                const int64_t iz = oz * s2 + kz * d2 - p2;
+                                if (iz < 0 || iz >= ID) continue;
+                                for (int64_t ky = 0; ky < KH; ++ky) {
+                                    const int64_t iy = oy * s1 + ky * d1 - p1;
+                                    if (iy < 0 || iy >= IH) continue;
+                                    for (int64_t kx = 0; kx < KW; ++kx) {
+                                        const int64_t ix = ox * s0 + kx * d0 - p0;
+                                        if (ix < 0 || ix >= IW) continue;
+                                        acc += static_cast<double>(src_ic[static_cast<size_t>((iz * IH + iy) * IW + ix)]) *
+                                               static_cast<double>(k_ic[static_cast<size_t>((kz * KH + ky) * KW + kx)]);
+                                    }
+                                }
+                            }
+                        }
+                        dst_vol[static_cast<size_t>((oz * OH + oy) * OW + ox)] = static_cast<float>(acc);
+                    }
+                }
+            }
+        }
+    };
+    if (total_oc >= 2u && (OD * OH * OW * IC * KD * KH * KW) >= 4096) {
+        g_thread_pool().parallel_for(total_oc, 1u, run_oc, detail::WorkerPool::host_workers());
+    } else {
+        run_oc(0u, total_oc);
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_status conv_transpose_1d_fallback(const ggml_tensor* node) {
+    auto kernel = fetch_tensor_as_f32_flat(node->src[0]); // [K, Cout, Cin]
+    auto src = fetch_tensor_as_f32_flat(node->src[1]);    // [Lin, Cin]
+    const int64_t K = node->src[0]->ne[0];
+    const int64_t Cout = node->src[0]->ne[1];
+    const int64_t Cin = node->src[0]->ne[2];
+    const int64_t Lin = node->src[1]->ne[0];
+    const int64_t Lout = node->ne[0];
+    const int32_t s0 = op_param_i32(node, 0);
+    std::vector<float> out(static_cast<size_t>(Cout * Lout), 0.0f);
+    auto run_cout = [&](size_t c_begin, size_t c_end) {
+        for (size_t co = c_begin; co < c_end; ++co) {
+            float* dst_row = out.data() + co * static_cast<size_t>(Lout);
+            for (int64_t ci = 0; ci < Cin; ++ci) {
+                const float* src_row = src.data() + static_cast<size_t>(ci * Lin);
+                const float* k_row = kernel.data() + static_cast<size_t>((ci * Cout + static_cast<int64_t>(co)) * K);
+                for (int64_t t = 0; t < Lin; ++t) {
+                    const float sv = src_row[t];
+                    const int64_t base = t * s0;
+                    for (int64_t k = 0; k < K; ++k) {
+                        dst_row[base + k] += sv * k_row[k];
+                    }
+                }
+            }
+        }
+    };
+    if (Cout >= 4 && (Lin * Cin * K) >= 4096) {
+        g_thread_pool().parallel_for(static_cast<size_t>(Cout), 2u, run_cout, detail::WorkerPool::host_workers());
+    } else {
+        run_cout(0u, static_cast<size_t>(Cout));
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
 ggml_status upscale_fallback(const ggml_tensor* node) {
     if (!supports_bilinear(node)) return unsupported_fallback(node);
     auto src = fetch_tensor_as_f32_flat(node->src[0]);

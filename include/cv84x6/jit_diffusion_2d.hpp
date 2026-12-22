@@ -66,7 +66,8 @@ struct AdaLnZeroConfig {
     uint8_t tag_input = 4;
     uint8_t tag_weight = 9;
     uint8_t tag_bias = 9;
-    uint8_t tag_mod = 10;            // Dynamic per-step timestep modulation buffer
+    uint8_t tag_mod = 10;            // Dynamic per-step timestep modulation buffer (scale)
+    uint8_t tag_shift = 0;           // 0 -> reuse tag_mod; non-zero -> separate resident shift tag
     uint8_t tag_output = 4;
 
     uint64_t offset_input = 0;       // [M, hidden] BF16
@@ -158,6 +159,7 @@ struct JointAttentionConfig {
     float attn_scale = 0.0f;         // 0.0 = 1 / sqrt(head_dim)
 
     bool has_qk_norm = false;        // Per-head RMSNorm on Q and K before RoPE
+    bool has_qk_norm_weight = true;  // False -> unweighted per-head RMSNorm (gamma=1)
     float qk_norm_eps = 1e-6f;
     bool apply_rope = false;         // Apply 2D/3D RoPE to Q and K
     bool rope_interleaved = true;    // True: (2i, 2i+1); False: NeoX half-split
@@ -167,6 +169,9 @@ struct JointAttentionConfig {
     uint32_t k_row_stride = 0;       // 0 = n_kv_heads * head_dim
     uint32_t v_row_stride = 0;       // 0 = n_kv_heads * head_dim
     uint32_t out_row_stride = 0;     // 0 = n_heads * head_dim
+    uint32_t q_head_stride = 0;      // 0 = head_dim; >0 = element stride between adjacent Q heads (e.g. 3*D interleaved QKV)
+    uint32_t k_head_stride = 0;      // 0 = head_dim
+    uint32_t v_head_stride = 0;      // 0 = head_dim
 
     uint8_t tag_act = 4;
     uint8_t tag_q = 0;               // 0 -> reuse tag_act (enables address-independent Tag relocation)
@@ -537,6 +542,25 @@ struct ConcatDim2Config {
     uint16_t barrier_msg_id = 0x18;
 };
 
+// ----------------------------------------------------------------------------
+// 15. 4-Core GDMA Inner-Dim Concat: [rows, W1] + [rows, W2] -> [rows, W1+W2] (BF16)
+// ----------------------------------------------------------------------------
+struct ConcatDim0Config {
+    uint32_t rows = 1;
+    uint32_t W1 = 64;
+    uint32_t W2 = 64;
+
+    uint8_t tag_a = 4;
+    uint8_t tag_b = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_a = 0;
+    uint64_t offset_b = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
 // ============================================================================
 // Planning & Helper Functions (Host / Pure C++17)
 // ============================================================================
@@ -602,6 +626,7 @@ uint32_t emit_elemwise_bin_4core(MultiCoreCmdBuffer& cmd_buf, const ElemwiseBin2
 uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg);
 uint32_t emit_transpose_hsd_4core(MultiCoreCmdBuffer& cmd_buf, const TransposeHsdConfig& cfg);
 uint32_t emit_concat_dim2_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim2Config& cfg);
+uint32_t emit_concat_dim0_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim0Config& cfg);
 
 // ============================================================================
 // Pure FP32 CPU Reference Functions (for Host unit tests & G3 verification)
@@ -642,7 +667,8 @@ std::vector<float> cpu_ref_joint_attention(const std::vector<float>& q,
                                            const float* k_sin = nullptr,
                                            uint32_t rot_dim = 0,
                                            bool rope_interleaved = true,
-                                           const float* attn_mask = nullptr);
+                                           const float* attn_mask = nullptr,
+                                           bool unweighted_qk_norm = false);
 
 std::vector<float> cpu_ref_groupnorm_2d(const std::vector<float>& x_nchw,
                                         const float* weight, const float* bias,

@@ -99,11 +99,38 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
             }
         }
     }
+    // Compute per-node GGML byte ranges once so we can detect which nodes' output buffers
+    // survive un-overwritten to the end of this cgraph (including cross-split live tensors
+    // produced for a subsequent ggml_backend_sched split that lack GGML_TENSOR_FLAG_OUTPUT).
+    std::vector<GgmlRange> node_ranges(static_cast<size_t>(n_nodes));
+    std::vector<uint8_t> writes_mem(static_cast<size_t>(n_nodes), 0u);
     for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* n = ggml_graph_node(cgraph_, i);
-        const bool sink = (i == n_nodes - 1) ||
-                          ((n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) ||
-                          (use_cnt.find(n) == use_cnt.end());
+        node_ranges[static_cast<size_t>(i)] = ggml_range_of(n);
+        if (n->op != GGML_OP_NONE && n->op != GGML_OP_VIEW && n->op != GGML_OP_RESHAPE &&
+            n->op != GGML_OP_PERMUTE && n->op != GGML_OP_TRANSPOSE) {
+            writes_mem[static_cast<size_t>(i)] = 1u;
+        }
+    }
+
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* n = ggml_graph_node(cgraph_, i);
+        bool sink = (i == n_nodes - 1) ||
+                    ((n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) ||
+                    (use_cnt.find(n) == use_cnt.end());
+        if (!sink && writes_mem[static_cast<size_t>(i)] && node_ranges[static_cast<size_t>(i)].valid()) {
+            bool overwritten_later = false;
+            const auto& ri = node_ranges[static_cast<size_t>(i)];
+            for (int j = i + 1; j < n_nodes; ++j) {
+                if (writes_mem[static_cast<size_t>(j)] && ranges_overlap(ri, node_ranges[static_cast<size_t>(j)])) {
+                    overwritten_later = true;
+                    break;
+                }
+            }
+            if (!overwritten_later) {
+                sink = true;
+            }
+        }
         if (sink) {
             is_sink_[n] = 1u;
             last_use_[n] = n_nodes;
@@ -176,13 +203,37 @@ void ResidentBf16Pool::reclaim_dead_slots() {
             ++it;
         }
     }
+    if (free_blocks_.size() > 1u) {
+        std::sort(free_blocks_.begin(), free_blocks_.end(),
+                  [](const FreeBlock& a, const FreeBlock& b) { return a.off < b.off; });
+        size_t w = 0;
+        for (size_t i = 0; i < free_blocks_.size(); ++i) {
+            if (w > 0 &&
+                free_blocks_[w - 1].off + free_blocks_[w - 1].bytes == free_blocks_[i].off &&
+                free_blocks_[w - 1].ready_after_idx < cur_node_idx_ &&
+                free_blocks_[i].ready_after_idx < cur_node_idx_) {
+                free_blocks_[w - 1].bytes += free_blocks_[i].bytes;
+                free_blocks_[w - 1].ready_after_idx =
+                    std::max(free_blocks_[w - 1].ready_after_idx, free_blocks_[i].ready_after_idx);
+            } else {
+                free_blocks_[w++] = free_blocks_[i];
+            }
+        }
+        free_blocks_.resize(w);
+    }
+    // Reclaim contiguous retired tail blocks back into resident_cursor_ to keep peak ION tight.
+    while (!free_blocks_.empty() &&
+           free_blocks_.back().ready_after_idx < cur_node_idx_ &&
+           free_blocks_.back().off + free_blocks_.back().bytes == resident_cursor_) {
+        resident_cursor_ = free_blocks_.back().off;
+        free_blocks_.pop_back();
+    }
 }
 
 uint64_t ResidentBf16Pool::alloc_resident_slot(size_t bytes, bool allow_recycle) {
     const size_t aligned = align_up_sz(std::max<size_t>(bytes, 256u), 256u);
-    if (allow_recycle) {
+    auto pop_best_fit = [&](uint64_t& out_off) -> bool {
         reclaim_dead_slots();
-        // Best-fit search in free_blocks_ strictly respecting ready_after_idx < cur_node_idx_
         size_t best_idx = free_blocks_.size();
         size_t best_sz = SIZE_MAX;
         for (size_t i = 0; i < free_blocks_.size(); ++i) {
@@ -193,22 +244,36 @@ uint64_t ResidentBf16Pool::alloc_resident_slot(size_t bytes, bool allow_recycle)
             }
         }
         if (best_idx < free_blocks_.size()) {
-            const uint64_t off = free_blocks_[best_idx].off;
+            out_off = free_blocks_[best_idx].off;
             const size_t rem = free_blocks_[best_idx].bytes - aligned;
-            if (rem >= 4096u) {
+            if (rem >= 256u) {
                 free_blocks_[best_idx].off += aligned;
                 free_blocks_[best_idx].bytes = rem;
             } else {
                 free_blocks_.erase(free_blocks_.begin() + static_cast<ptrdiff_t>(best_idx));
             }
-            return off;
+            return true;
         }
+        return false;
+    };
+
+    uint64_t recycled_off = 0;
+    if (allow_recycle && pop_best_fit(recycled_off)) {
+        return recycled_off;
     }
     if (resident_cursor_ + aligned > st_.resident_ion.size()) {
+        // Synchronize NPU first; once idle, retired free blocks and tail space can be safely
+        // recycled even for CPU uploads before resorting to growing resident_ion.
         sync_npu();
-        const size_t grow = std::max<size_t>(resident_cursor_ + aligned + (32ULL << 20),
-                                             st_.resident_ion.size() * 2u);
-        st_.ensure_resident_ion_preserve(rt_, grow, static_cast<size_t>(resident_cursor_), mmap_);
+        if (pop_best_fit(recycled_off)) {
+            return recycled_off;
+        }
+        if (resident_cursor_ + aligned > st_.resident_ion.size()) {
+            const size_t cur_sz = st_.resident_ion.size();
+            const size_t capped_double = std::min<size_t>(cur_sz * 2u, cur_sz + (512ULL << 20));
+            const size_t grow = std::max<size_t>(resident_cursor_ + aligned + (32ULL << 20), capped_double);
+            st_.ensure_resident_ion_preserve(rt_, grow, static_cast<size_t>(resident_cursor_), mmap_);
+        }
     }
     const uint64_t off = resident_cursor_;
     resident_cursor_ += aligned;
@@ -282,8 +347,12 @@ bool ResidentBf16Pool::try_propagate_alias(const ggml_tensor* node) {
 
     size_t elem_off = 0;
     if (node->op == GGML_OP_VIEW) {
-        if ((node->view_offs % sizeof(float)) != 0) return false;
-        elem_off = static_cast<size_t>(node->view_offs / sizeof(float));
+        // GGML stores the relative byte offset from node->src[0] in op_params[0..sizeof(size_t)-1],
+        // whereas node->view_offs is cumulative from the root view_src (which may predate an in-place op).
+        size_t rel_bytes = 0;
+        std::memcpy(&rel_bytes, node->op_params, sizeof(rel_bytes));
+        if ((rel_bytes % sizeof(float)) != 0) return false;
+        elem_off = rel_bytes / sizeof(float);
     }
     const size_t n_elems = static_cast<size_t>(ggml_nelements(node));
     if (elem_off + n_elems > parent.elems) return false;
@@ -400,6 +469,12 @@ bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint3
             return true;
         }
     }
+    // If PE was computed inside the graph and still sits dirty in resident_ion, materialize it first.
+    auto pit = by_tensor_.find(pe_leaf);
+    if (pit != by_tensor_.end() && pit->second.dirty_ggml) {
+        materialize_entry(pit->second);
+    }
+    materialize_overlapping_dirty(ggml_range_of(pe_leaf));
     auto pe_all = fetch_tensor_as_f32_flat(pe_leaf);
     const size_t tok_floats = static_cast<size_t>(4u) * half_d;
     const size_t start = static_cast<size_t>(tok_off) * tok_floats;

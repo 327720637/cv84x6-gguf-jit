@@ -351,8 +351,8 @@ void copies(Suite& s) {
         y->op = GGML_OP_COUNT;
         return y;
     });
-    s.reject("unimplemented SQR", [](Fixture& f) { return ggml_sqr(f.ctx, f.f32({2, 3})); });
-    s.reject("unimplemented UNARY", [](Fixture& f) { return ggml_neg(f.ctx, f.f32({2, 3})); });
+    s.reject("unimplemented DIAG", [](Fixture& f) { return ggml_diag(f.ctx, f.f32({2, 3})); });
+    s.reject("unimplemented UNARY", [](Fixture& f) { return ggml_floor(f.ctx, f.f32({2.5f, -3.5f})); });
     s.reject("unimplemented GLU", [](Fixture& f) {
         return ggml_reglu_split(f.ctx, f.f32({2, 3}), f.f32({4, 5}));
     });
@@ -361,9 +361,19 @@ void copies(Suite& s) {
 void elementwise(Suite& s) {
     for (auto op : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_GELU,
                     GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_GELU_QUICK, GGML_UNARY_OP_STEP, GGML_UNARY_OP_TANH,
-                    GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU}) {
+                    GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU, GGML_UNARY_OP_NEG,
+                    GGML_UNARY_OP_EXP}) {
         s.check(ggml_unary_op_name(op), [=](Fixture& f) {
             return ggml_unary(f.ctx, f.f32({-30, -2, -0.25f, 0, 0.5f, 3, 24}), op);
+        });
+    }
+    s.check("COS", [](Fixture& f) { return ggml_cos(f.ctx, f.values(GGML_TYPE_F32, 13, 2)); });
+    s.check("SIN", [](Fixture& f) { return ggml_sin(f.ctx, f.values(GGML_TYPE_F32, 13, 2, 1, 1, 3)); });
+    s.check("SQR", [](Fixture& f) { return ggml_sqr(f.ctx, f.values(GGML_TYPE_F32, 13, 2, 1, 1, 5)); });
+    s.check("MEAN", [](Fixture& f) { return ggml_mean(f.ctx, f.slice(GGML_TYPE_F32)); });
+    for (auto tt : {GGML_TRI_TYPE_UPPER_DIAG, GGML_TRI_TYPE_UPPER, GGML_TRI_TYPE_LOWER_DIAG, GGML_TRI_TYPE_LOWER}) {
+        s.check("TRI " + std::to_string(static_cast<int>(tt)), [=](Fixture& f) {
+            return ggml_tri(f.ctx, f.values(GGML_TYPE_F32, 5, 5, 2, 2, 2), tt);
         });
     }
     for (auto op : {GGML_GLU_OP_SWIGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_GEGLU_ERF}) {
@@ -462,6 +472,21 @@ void convolution(Suite& s) {
         s.check(std::string("IM2COL 1D ") + ggml_type_name(type), [=](Fixture& f) {
             return ggml_im2col(f.ctx, f.values(type, 3, 2, 1), f.values(GGML_TYPE_F32, 7, 2, 3),
                                1, 0, 1, 0, 1, 0, false, type);
+        });
+        s.check(std::string("IM2COL_3D ") + ggml_type_name(type), [=](Fixture& f) {
+            return ggml_im2col_3d(f.ctx, f.values(type, 3, 2, 2, 2 * 3), f.values(GGML_TYPE_F32, 5, 4, 3, 2 * 2),
+                                  2, 1, 1, 1, 1, 0, 1, 1, 1, 1, type);
+        });
+        s.check(std::string("CONV_TRANSPOSE_1D ") + ggml_type_name(type), [=](Fixture& f) {
+            return ggml_conv_transpose_1d(f.ctx, f.values(type, 4, 3, 2, 1, 3),
+                                          f.values(GGML_TYPE_F32, 5, 2, 1, 1, 7), 2, 0, 1);
+        });
+    }
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        s.check(std::string("CONV_3D ") + ggml_type_name(type), [=](Fixture& f) {
+            auto k = f.values(type, 3, 2, 2, 2 * 3, 5);
+            auto x = f.values(GGML_TYPE_F32, 5, 4, 3, 2 * 2, 1);
+            return ggml_conv_3d_direct(f.ctx, k, x, 1, 2, 1, 1, 0, 1, 1, 1, 1, 2, 2, 3);
         });
     }
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
@@ -647,6 +672,11 @@ void matrices(Suite& s) {
         auto w = f.values(GGML_TYPE_F16, 3, 2, 4);
         auto col = ggml_im2col(f.ctx, w, f.values(GGML_TYPE_F32, 8, 2, 1), 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F16);
         return ggml_mul_mat(f.ctx, ggml_reshape_2d(f.ctx, col, 6, 8), ggml_reshape_2d(f.ctx, w, 6, 4));
+    });
+    s.check("MUL_MAT im2col_3d", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_F16, 3, 2, 2, 2 * 3, 3);
+        auto x = f.values(GGML_TYPE_F32, 5, 4, 3, 2 * 2, 1);
+        return ggml_conv_3d(f.ctx, w, x, 2, 1, 1, 1, 1, 0, 1, 1, 1, 1);
     });
 
     for (auto type : {GGML_TYPE_Q3_K, GGML_TYPE_Q4_K, GGML_TYPE_Q5_K, GGML_TYPE_Q6_K, GGML_TYPE_Q8_0,
