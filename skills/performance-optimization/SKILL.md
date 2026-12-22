@@ -7,6 +7,8 @@ description: CV84X6 4 核 NPU 性能优化方法论、已验证正向提速范�
 
 本技能沉淀 `cv84x6-gguf-jit` 在 CV84X6（BM1684X2）上达成单流、1–8 路连续合批、Sparse MoE、多模态 ViT 与 Hybrid 长上下文极致性能的实战打法，以及**实测无效/反降速的负向教训**。
 
+优化提交、同步或缓存时，按[代码编写规范](../coding-standards/SKILL.md)确认资源生存期和失败处理，再用[后端执行与扩展指南](../coding-standards/references/ggml-backend.md)中的反例验证失效与重绑。
+
 ---
 
 ## 1. 铁律：先算 Roofline，再看微秒瀑布，最后写代码
@@ -74,7 +76,7 @@ description: CV84X6 4 核 NPU 性能优化方法论、已验证正向提速范�
 
 > 每次完成性能优化（无论正收益还是负向证伪），请按 `- **[日期 / 主题]** 瓶颈定位 -> 优化手段 -> 同板 A/B 实测结果（含精度/投毒校验） -> 适用范围` 追加在下方。
 
-- **[初始基线沉淀]** 汇总 PR #12–#45 跨 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4 / ViT / 连续合批的实硅 Roofline 与消融结论；完整历史数据见 [docs/cross-architecture-performance.md](../docs/cross-architecture-performance.md) 与 [docs/lossless-performance.md](../docs/lossless-performance.md)。
+- **[初始基线沉淀]** 汇总 PR #12–#45 跨 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4 / ViT / 连续合批的实硅 Roofline 与消融结论。完整历史数据见 [docs/cross-architecture-performance.md](../../docs/cross-architecture-performance.md) 与 [docs/lossless-performance.md](../../docs/lossless-performance.md)。
 - **[2026-12-22 / 全链路 TPU 指令发射效率根因剖析与避坑定论]** 瓶颈定位：单次 4 核 `sg_api_multi_fullnet` 同步往返 `~181–245 us` 并非 JIT 独有缺陷，而是 CV84X6 `ARM → bmlib → bmtpu.ko → TPU协处理器 Linux /bin/bmcpu → sg_api_multi_fullnet` 全栈固有架构税（静态 `bmrt` 100% 走同一 `0x90000003` 动态通道），量化构成约为：① TPU协处理器 `/bin/bmcpu` + `sg_api_multi_fullnet` 纯软件税 `~95–115 us`（`poll/read` + 无条件 `memset 8200B` + 10× 无条件 `vsnprintf` + 链表扫 + `2× malloc/free`）；② ARM SPI 213 线程化中断与睡眠唤醒 `~50–65 us`；③ 驱动非缓存 `ioremap` 逐 4B 写 shmem（`101 ns/word ≈ 39.5 MB/s`）`~15–55 us`；④ Host/驱动杂项与细粒度 `flush` `~18–37 us` -> 已证伪误区（切勿重查）：GDMA `DMA_tensor` 在 `tpu-mlir` 下同样是 `cmd_short=0`（96 B），CMD DDR 流量仅 `<0.1%` 权重；`bm_set_core_affinity` 仅初始化调 1 次；TPU协处理器固件无静态 `BM_API_ID_MULTI_FULLNET` 路径 -> 用户态零驱动改动的有效优化抓手：① 尽量减少同步切图并用 `launch_async()` 复用 `MBOX_DEPTH=16` 环形队列（可将连续发射从 `~230 us` 压至 `~103 us`）；② 合并 3× `rope_mask_ion.flush` 为 1 次、全路径复用 `payload_tpl` 并预留 8B 头部直调 `bm_send_api_to_multi_core` 绕过 `a53lite` 堆分配（单次稳省 `~8–20 us`）；③ 对 Qwen4 QSA 等动态多段路由可探索独立 `tpu_kernel_load_module_file_key` 控制 `.so` 或实硅评估固件内置零 `malloc` 入口 `sg_api_launch_cache_multicore`。
 - **[2026-12-22 / PR #51 P1 `whisper.cpp` 实硅剖析与三项数据驱动优化（EVB 实测 A/B）]**
   - **优化 1：图派发顺序消除 O(N²) 视觉扫描空转（Decoder 提速 8.3x–10.9x）**：初版 `whisper-bench` 中 `base FP16` 解码高达 `23.92 ms/tok`，但 `CV84X6_WHISPER_PROFILE=1` 实测 NPU 仅 `1.58 ms/call`、`LD_PRELOAD` 插桩定位到 `22.2 ms/call`（93%）全部消耗在 `cv84x6_backend_graph_compute()` 中先于音频匹配运行的 `plan_vision_graph_segments()` O(N²) BFS 扫描。将严格互斥、`<1 us` 拒绝的 `Enc-Dec Decoder` / `Cross-KV` / `1D Conv` 匹配提前后：`tiny FP16` `decode` `11.67 → 1.40 ms/tok`、`base FP16` `decode` `23.92 → 2.19 ms/tok`、`batchd (B=5)` `4.96 → 0.44 ms/tok`。

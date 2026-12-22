@@ -7,6 +7,8 @@ description: CV84X6 原生 ISA 算子与新架构拓扑原语适配经验库（�
 
 本技能总结 `cv84x6-gguf-jit` 在 CV84X6（BM1684X2）4 核 NPU 上新增原生硬件算子、适配新模型拓扑以及修复实硅/回退缺陷的一手工程经验。
 
+新增原语时按[代码编写规范](../coding-standards/SKILL.md)区分指令生成、图匹配和插件执行。能力声明、节点回退与数值验证见[后端执行与扩展指南](../coding-standards/references/ggml-backend.md)。
+
 ---
 
 ## 1. 纯拓扑图匹配设计原则（绝不硬编码模型名）
@@ -95,7 +97,7 @@ description: CV84X6 原生 ISA 算子与新架构拓扑原语适配经验库（�
 
 > 新适配完成并合入 `main` 时，按 `- **[日期 / 主题]** 现象 -> 根因 -> 通用解法 -> 验证` 格式追加在下方。
 
-- **[初始基线沉淀]** 涵盖 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ 1-Template ViT / 因果 Embedding & Rerank / MTP 与 `1/2/4-core` 物理绑核全套实硅经验；详细模块索引见 [AGENTS.md](../AGENTS.md) 第 2 节。
+- **[初始基线沉淀]** 涵盖 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ 1-Template ViT / 因果 Embedding & Rerank / MTP 与 `1/2/4-core` 物理绑核全套实硅经验。详细模块索引见 [AGENTS.md](../../AGENTS.md) 第 2 节。
 - **[2026-12-22 / PR #49 单算子 Fallback 与 `supports_op()` 契约加固]** 现象：直跑上游 `llama.cpp v1.2.0` 6 套后端插件测试暴露 5 处单 op fallback 缺陷 -> 根因与通用解法：① `GGML_OP_ROPE` 须对齐 `v1.2.0` `op_params[3]=no_trunc` 右移 1 格、`GGML_ROPE_TYPE_VISION` 取 `rot_dim=ne0` 并保证原地旋转安全；② `GGML_OP_IM2COL` 须读 `op_params[6]==1` 区分 1D 与 batched 2D，杜绝音频投影器越界 `SIGSEGV`；③ `GGML_OP_FLASH_ATTN_EXT` 须支持 `src[5]`（`kv_rows`）、使用 `src[3]->ne[0]` 作为 mask 行步长、dim-3 K/V 广播用整除 `b / rk3` 替代取模，并拒绝未实现的 `src[6]/src[7]` 与非 F16/BF16 V；④ `SET_ROWS`/`GET_ROWS`/`MUL_MAT`/`MUL_MAT_ID` 严格校验连续性与广播并保留 Host 原始量化字节；⑤ 补齐 `SSM_CONV`/`GATED_DELTA_NET` fallback 及纯 Host（`#ifndef CV84X6_ENABLE_BMLIB`）`GGML_OP_SLEEP` 支持（原 `test-backend-sched` 跳过 50 项系缺少 `GGML_OP_SLEEP` 而非基址空指针） -> 验证：GitHub Actions 全绿（`test-backend-ops` `653/653` + `FLASH_ATTN_EXT` `1292/1292`、`test-backend-sched` `105/107, 0 FAIL`、`test-llama-archs` `12/12`、`test-mtmd-model` `6/6`、G4 `fallback=0`）。
 - **[2026-12-22 / PR #51 P1 跨前端 1D Conv / 双向 Encoder / Cross-Attention / `Q5_0` 通用原语实硅经验]**
   - **零 Im2Col Strided-GDMA 1D 卷积（`emit_conv1d_4core`）**：采用 `stride * C_in` 步进 2D GDMA 直接读取多时间步滑窗并按 tap 累加 FP32（支持 `kernel=3`、`stride=1/2`、`padding=1`、F32 bias + 融合 GELU + 自动零填充边界行 + `out_row_offset` 直接串联 Conv1→Conv2），免去外部 Im2Col 显存膨胀与带宽拷贝，端到端 `fallback=0`。
