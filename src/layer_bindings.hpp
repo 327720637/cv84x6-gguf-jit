@@ -37,33 +37,47 @@ struct LayerBindings {
         }
     }
 
-    // Used only by the contiguous single-stream plan. Its K/V tags are
-    // distinct, unlike the multiplexed stream tags in continuous batching.
-    using Usage = std::array<uint16_t, kSlotMax + 1>;
+    struct Usage {
+        std::array<uint16_t, kSlotMax + 1> roles{};
+        uint32_t kv_tags = 0;
+    };
     using Bases = std::array<uint64_t, 32>;
     static Usage usage(const MultiCoreCmdBuffer& cmd) {
         Usage used{};
-        for (uint32_t c = 0; c < cmd.num_cores(); ++c)
-            for (const auto& s : cmd.core(c).patch_slots())
-                if (s.slot_id < used.size()) used[s.slot_id] |= 1u << unsigned(s.role);
+        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+            for (const auto& s : cmd.core(c).patch_slots()) {
+                if (s.slot_id >= used.roles.size()) continue;
+                used.roles[s.slot_id] |= 1u << unsigned(s.role);
+                if (s.role == PatchRole::KvCacheK || s.role == PatchRole::KvCacheV)
+                    used.kv_tags |= 1u << extract_tag(s.base_addr45);
+            }
+        }
         return used;
     }
 
     // Remove unused entries first: e.g. an absent bias with offset zero
     // must not prevent reuse, while an actual tensor at zero is significant.
-    Bases rebase(const Usage& used) {
+    Bases rebase(const Usage& used, bool per_stream_kv = false) {
         Bases bases;
         bases.fill(UINT64_MAX);
+        uint64_t kv_base = UINT64_MAX;
         for (size_t i = 0; i < entries.size(); ++i) {
             auto& e = entries[i];
             const auto slot = i / 2;
             if (e.role == PatchRole::None) continue;
-            if (!(used[slot] & (1u << unsigned(e.role)))) {
+            if (!(used.roles[slot] & (1u << unsigned(e.role)))) {
                 e = {};
                 continue;
             }
             if (e.tag == kTagActNeuron) continue;
             if (e.tag == kKeepExistingTag) {
+                // One slot can address several streams and each stream tag
+                // can address both K and V. Shift all live tags equally and
+                // retain the K/V displacement in the image key.
+                if (per_stream_kv) {
+                    kv_base = std::min(kv_base, e.offset & ~uint64_t(255));
+                    continue;
+                }
                 switch (slot) {
                     case kSlotKvKRead: e.tag = kTagKvKRead; break;
                     case kSlotKvVRead: e.tag = kTagKvVRead; break;
@@ -72,10 +86,19 @@ struct LayerBindings {
                     default: throw std::logic_error("unsupported KV binding");
                 }
             }
-            bases.at(e.tag) = std::min(bases.at(e.tag), e.offset & ~uint64_t(63));
+            bases.at(e.tag) = std::min(bases.at(e.tag), e.offset & ~uint64_t(255));
         }
-        for (auto& e : entries)
-            if (e.role != PatchRole::None && e.tag != kTagActNeuron) e.offset -= bases[e.tag];
+        if (kv_base != UINT64_MAX) {
+            for (size_t tag = 0; tag < bases.size(); ++tag) {
+                if (!(used.kv_tags & (1u << tag))) continue;
+                if (bases[tag] != UINT64_MAX) throw std::logic_error("overlapping stream and tensor tags");
+                bases[tag] = kv_base;
+            }
+        }
+        for (auto& e : entries) {
+            if (e.role == PatchRole::None || e.tag == kTagActNeuron) continue;
+            e.offset -= e.tag == kKeepExistingTag ? kv_base : bases[e.tag];
+        }
         for (auto& base : bases) if (base == UINT64_MAX) base = 0;
         return bases;
     }

@@ -3,6 +3,7 @@
 #include "workers.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 
 namespace cv84x6::backend {
@@ -67,17 +68,27 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
     // Compile each distinct shape once. A later pass binds tensor addresses
     // while copying the per-core streams straight into their final allocation.
     auto& cache = M == pcfg.gdn_n_seqs ? ctx.recurrent_decode : ctx.recurrent_prefill;
-    const bool long_chunk = pcfg.share_recurrent_runs && M >= 256 && !fuse_head && pcfg.gdn_n_seqs == 1 &&
-                            !pcfg.fa_per_token_kv_write && !pcfg.fa_per_stream_kv_read &&
-                            pcfg.fa_n_streams == 1 && pcfg.fa_kv_write_runs.empty();
+    const bool contiguous = pcfg.share_recurrent_runs && pcfg.gdn_n_seqs == 1 &&
+                            !pcfg.fa_per_token_kv_write && !pcfg.fa_per_stream_kv_read && pcfg.fa_n_streams == 1;
+    // Equal-length hybrid streams revisit the same projections and GDN
+    // programs at several KV spans. Replay and indexed writes are separate
+    // schedules and retain their existing launch and cache policy.
+    const bool equal_streams = pcfg.share_recurrent_runs && pcfg.fa_per_stream_kv_read &&
+                               !pcfg.index_streams && pcfg.gdn_n_seqs == pcfg.fa_n_streams;
+    const bool long_chunk = M >= 256 && !fuse_head && pcfg.fa_kv_write_runs.empty() &&
+                            (contiguous || equal_streams);
     const bool per_layer = long_chunk && !env_flag("CV84X6_NO_DENSE_LAYER_REBASE");
     const bool split_fa = per_layer && !env_flag("CV84X6_NO_FA_PARTS");
     const bool split_ffn = split_fa && !env_flag("CV84X6_NO_FFN_PARTS");
-    RecurrentTemplates::Key owner{g.structural_hash, M, pcfg.gdn_n_seqs,
+    // Both counts affect the projection panel size. Keep the two uint32_t
+    // dimensions distinct even when the recurrent slot layout is unchanged.
+    const uint64_t streams = (uint64_t(pcfg.fa_n_streams) << 32) | pcfg.gdn_n_seqs;
+    RecurrentTemplates::Key owner{g.structural_hash, M, streams,
         pcfg.gdn_conv_slot_stride, pcfg.gdn_rec_slot_stride, nlayout.total_bytes,
         nlayout.attn_out, nlayout.gdn_qkv, pcfg.gdn_is_replay, pcfg.gdn_replay_keep, pcfg.gdn_replay_n_pend,
         pcfg.gdn_spk_slot_stride, pcfg.gdn_spv_slot_stride, pcfg.gdn_spgb_slot_stride};
-    std::copy_n(pcfg.gdn_replay_n_rep, GqaAttentionConfig::kMaxTagStreams, owner.begin() + 14);
+    std::copy_n(pcfg.gdn_replay_n_rep, GqaAttentionConfig::kMaxTagStreams,
+                owner.end() - GqaAttentionConfig::kMaxTagStreams);
     const bool use_cache = (gdn_nk || split_fa) && (!pcfg.gdn_is_replay || (long_chunk && !env_flag("CV84X6_NO_REPLAY_CACHE")));
     std::vector<std::shared_ptr<DenseLayerTemplate>> pending;
     std::vector<std::shared_ptr<const DenseLayerTemplate>> recurrent;
@@ -164,7 +175,6 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
 
         TransformerLayerConfig tcfg;
         tcfg.M = M;
-        tcfg.kv_bucket = kv_bucket;
         tcfg.max_seq = max_seq;
         tcfg.hidden_size = g.hidden_size;
         tcfg.ffn_size = l.ffn_size;
@@ -223,7 +233,6 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         tcfg.fuse_input_res_norm = do_interlayer && (i > 0u);
         tcfg.skip_end_residual = do_interlayer && (!is_last_layer || fuse_head_active);
         tcfg.neuron = nlayout;
-        tcfg.rope_mask = rlayout;
 
         if (l.is_gdn) {
             bind_q(l.gdn_wqkv, woff.qkv_w, woff.qkv_q, qs.qkv_bits, qs.qkv_sym_zp, kSlotGdnQkvProj);
@@ -300,6 +309,10 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             layer.use_weight_tag(qs.half_pair_slots, kTagLogitsOut);
         auto append = [&](LayerPart part) {
             const bool fixed = l.is_gdn || (part != LayerPart::Whole && part != LayerPart::Attention);
+            // Only full attention reads the mask or uses the KV span. Keep
+            // these fields out of the identity of bucket-independent code.
+            tcfg.kv_bucket = fixed ? 0u : kv_bucket;
+            tcfg.rope_mask = fixed ? RopeMaskLayout{} : rlayout;
             cmd_ptrs.push_back(get_template(tcfg, part, fixed));
             bindings.push_back(layer);
             invariant.push_back(fixed);
@@ -314,8 +327,14 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         if (split_ffn) append(LayerPart::Ffn);
     }
 
-    g_thread_pool().parallel_for(pending.size(), 1, [&](size_t begin, size_t end) {
-        for (size_t i = begin; i < end; ++i) {
+    // GDN, projections and attention generate very different numbers of
+    // descriptors. Hand out independent templates as workers finish.
+    const auto workers = std::min<size_t>(pending.size(), detail::WorkerPool::host_workers());
+    std::atomic<size_t> next_template{0};
+    if (workers) g_thread_pool().run_ncore(workers, [&](uint32_t) {
+        for (;;) {
+            const auto i = next_template.fetch_add(1, std::memory_order_relaxed);
+            if (i >= pending.size()) break;
             auto& t = *pending[i];
             t.code = detail::jit_layer_part_4core(t.cfg, t.part, rt.num_cores(), rt.core_start());
             if (per_layer || t.cfg.is_gdn) t.used = detail::LayerBindings::usage(t.code);
@@ -371,24 +390,41 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
     };
     std::vector<RecurrentRun> next;
     if (per_layer) {
+        // Amortize submissions for long contiguous hybrid prompts. Grouped
+        // images duplicate some commands, so budget the unshared size across
+        // the entire LRU. Keep compact per-layer images under memory pressure.
+        size_t free_bytes = 0, total_bytes = 0;
+        const bool combine = contiguous && M >= 512 && gdn_nk && split_ffn &&
+            !pcfg.gdn_is_replay && !env_flag("CV84X6_NO_GDN_RUN_CACHE") &&
+            rt.query_ion_memory(free_bytes, total_bytes) &&
+            detail::StaticProgramLayout(cmd_ptrs).bytes <= free_bytes / BackendContext::kMaxPrefillPlans;
+        // Reserve half of the firmware payload for headers and tensor tags.
+        constexpr size_t max_span = kMaxMultiFullnetPayloadBytes / (2 * kCoreNum * sizeof(CmdGroupDesc));
         // Reuse a single immutable image only when every live displacement
         // agrees, including norms, scale planes, KV and pending replay state.
         std::vector<RecurrentRun> attention;
         size_t unique = 0, bytes = 0;
-        for (size_t i = 0; i < cmd_ptrs.size(); ++i) {
-            const auto* code = cmd_ptrs[i];
-            auto bind_relative = [&](const auto& layers) {
-                for (const auto& t : layers) {
-                    if (&t->code != code) continue;
-                    plan.layer_bases.push_back(bindings[i].rebase(t->used));
-                    return true;
-                }
-                return false;
-            };
-            if (!bind_relative(pending) && !bind_relative(recurrent))
-                throw std::logic_error("unbound prefill template");
+        for (size_t i = 0, end; i < cmd_ptrs.size(); i = end) {
+            end = i + 1;
+            if (combine && invariant[i]) {
+                while (end < cmd_ptrs.size() && invariant[end] && end - i < max_span) ++end;
+                plan.layer_bases.emplace_back(); // Exact offsets within one multi-group image.
+            } else {
+                auto bind_relative = [&](const auto& layers) {
+                    for (const auto& t : layers) {
+                        if (&t->code != cmd_ptrs[i]) continue;
+                        plan.layer_bases.push_back(bindings[i].rebase(t->used, equal_streams));
+                        return true;
+                    }
+                    return false;
+                };
+                if (!bind_relative(pending) && !bind_relative(recurrent))
+                    throw std::logic_error("unbound prefill template");
+            }
             const auto match = [&](const auto& r) {
-                return r.code.size() == 1 && r.code[0] == code && r.bindings[0] == bindings[i];
+                return r.code.size() == end - i &&
+                       std::equal(r.code.begin(), r.code.end(), cmd_ptrs.begin() + i) &&
+                       std::equal(r.bindings.begin(), r.bindings.end(), bindings.begin() + i);
             };
             auto& current = invariant[i] ? next : attention;
             const auto hit = std::find_if(current.begin(), current.end(), match);
@@ -396,7 +432,9 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
                 plan.runs.push_back(hit->image);
                 continue;
             }
-            RecurrentRun run{{code}, {bindings[i]}, nullptr};
+            RecurrentRun run;
+            run.code.assign(cmd_ptrs.begin() + i, cmd_ptrs.begin() + end);
+            run.bindings.assign(bindings.begin() + i, bindings.begin() + end);
             if (invariant[i] && owner == cache.owner) {
                 const auto prev = std::find_if(cache.runs.begin(), cache.runs.end(), match);
                 if (prev != cache.runs.end()) run.image = prev->image;
@@ -411,9 +449,9 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         }
         if (ctx.profile) {
             std::fprintf(stderr, "[cv84x6-dense-plan] M=%u kv=%u new=%zu reused=%zu bytes=%zu\n",
-                         M, kv_bucket, unique, cmd_ptrs.size() - unique, bytes);
+                         M, kv_bucket, unique, plan.runs.size() - unique, bytes);
         }
-    } else if (use_cache && pcfg.share_recurrent_runs && !fuse_head && M >= 256 &&
+    } else if (use_cache && pcfg.share_recurrent_runs && !equal_streams && !fuse_head && M >= 256 &&
         pcfg.gdn_n_seqs == 1 && !env_flag("CV84X6_NO_GDN_RUN_CACHE")) {
         // Previous templates live until comparison and upload have succeeded.
         for (size_t first = 0, end; first < g.layers.size(); first = end) {
