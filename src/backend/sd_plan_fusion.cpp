@@ -430,13 +430,17 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             return true;
         };
 
-        // 1. Optional F16 CPY / RESHAPE wrappers at FA input boundary
-        //    Order seen in SD 1.5 / Z-Image:
-        //      K: RESHAPE -> CPY(f16)  or  SCALE -> CPY(f16)
+        // 1. Optional F16 CPY / RESHAPE / anti-overflow SCALE wrappers at FA input boundary
+        //    Orders seen across diffusion/DiT models:
+        //      K: RESHAPE -> CPY(f16),  SCALE -> CPY(f16),  or  RESHAPE -> SCALE -> CPY(f16)
         //      V: PERMUTE -> CPY(f16) -> RESHAPE
         int guard = 0;
-        while (cur && guard++ < 4) {
+        while (cur && guard++ < 6) {
             if (cur->op == GGML_OP_CPY && cur->src[0] && take_if_exclusive(cur)) {
+                cur = cur->src[0];
+            } else if (allow_scale && tr.absorbed_scale == 1.0f && cur->op == GGML_OP_SCALE && cur->src[0] &&
+                       op_param_f32(cur, 1) == 0.0f && take_if_exclusive(cur)) {
+                tr.absorbed_scale = op_param_f32(cur, 0);
                 cur = cur->src[0];
             } else if (cur->op == GGML_OP_RESHAPE && cur->src[0] &&
                        cur->src[0]->ne[0] == static_cast<int64_t>(D) &&
@@ -447,13 +451,6 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             } else {
                 break;
             }
-        }
-
-        // 2. Optional anti-overflow SCALE (on K or V)
-        if (allow_scale && cur && cur->op == GGML_OP_SCALE && cur->src[0] &&
-            op_param_f32(cur, 1) == 0.0f && take_if_exclusive(cur)) {
-            tr.absorbed_scale = op_param_f32(cur, 0);
-            cur = cur->src[0];
         }
 
         // 3. Optional expanded 2x2 PE RoPE subgraph (interleaved, NeoX half-split, or partial)

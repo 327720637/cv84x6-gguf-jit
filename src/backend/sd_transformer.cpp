@@ -26,8 +26,6 @@ bool SegmentRun::adaln() {
     const bool sh_is_res = (!seg.adaln_shift) || pool.lookup_resident_bf16(seg.adaln_shift, sh_res_off, sh_res_el);
     const bool mod_resident = sc_is_res && sh_is_res;
 
-    const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
-
     AdaLnZeroConfig cfg;
     cfg.M = M;
     cfg.hidden = H;
@@ -102,6 +100,8 @@ bool SegmentRun::adaln() {
         if (mmap && aux_ion.is_mapped()) aux_ion.flush(static_cast<size_t>(aux_base), static_cast<size_t>(aoff));
     }
 
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
+
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &cfg.eps, sizeof(eps_bits));
     uint64_t pk = hash_mix(0xADA10015ULL, topo_hash);
@@ -147,7 +147,6 @@ bool SegmentRun::gated_residual() {
     uint64_t g_res_off = 0;
     size_t g_res_el = 0;
     const bool gate_resident = pool.lookup_resident_bf16(seg.gres_gate, g_res_off, g_res_el);
-    const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
 
     GatedResidualConfig cfg;
     cfg.M = M;
@@ -175,6 +174,8 @@ bool SegmentRun::gated_residual() {
         upload_f32_to_ion(pool.aux_ion(), aux_base, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
         cfg.offset_gate = 0;
     }
+
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
 
     uint64_t pk = hash_mix(0x6A7E0016ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | H);
@@ -219,7 +220,6 @@ bool SegmentRun::attention() {
     if (!pool.ensure_input_bf16(seg.attn_v, v_off, v_el)) return false;
 
     const size_t out_b_elems = static_cast<size_t>(S_q) * H_q * D;
-    const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(B) * out_b_elems);
 
     // Bound per-launch FlashAttention tile count per core (< ~150K BDC cmds, < 20 MiB/core).
     const uint32_t num_cores = rt->topology().num_cores;
@@ -261,6 +261,8 @@ bool SegmentRun::attention() {
     }
 
     // Stage optional 2D/3D PE RoPE cos/sin (cached across all layers!)
+    // Must happen BEFORE alloc_output_bf16(seg.output, ...) because ggml_gallocr may legally
+    // reuse a dying input (such as PE on the last transformer block) for seg.output's buffer.
     const uint32_t R = (seg.attn_rot_dim > 0u) ? seg.attn_rot_dim : D;
     const uint32_t half_R = R / 2u;
     uint64_t pe_cos_abs = 0, pe_sin_abs = 0;
@@ -290,6 +292,8 @@ bool SegmentRun::attention() {
             }
         }
     }
+
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(B) * out_b_elems);
 
     // If raw head-major (!direct_token_major), run 4-core NPU GDMA transpose [B,H,S,D]->[B,S,H,D]
     // into scratch_ion FIRST (zero CPU transpose!).

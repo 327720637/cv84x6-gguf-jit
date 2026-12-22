@@ -1093,6 +1093,68 @@ TEST_CASE(sd_p2_conv1d_gemm_dilated_bias_parity) {
     ggml_free(ctx);
 }
 
+TEST_CASE(sd_p2_attention_scaled_v_and_nested_view_parity) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+    ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+
+    // Regression test for:
+    //  1) TokenRefiner-style V chain: RESHAPE -> SCALE(1/128) -> CPY(F16) into FLASH_ATTN_EXT + SCALE(128)
+    //  2) Nested VIEW-of-VIEW where node->view_offs is cumulative from root while op_params holds relative offset
+    const uint32_t S = 16, H = 4, D = 32, C = H * D;
+    ggml_tensor* qkv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3 * C, S);
+    ggml_tensor* mod_buf = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, 4);
+
+    // Nested VIEW-of-VIEW: take rows [1..3), then take row [1] relative to inner view (global row 2)
+    ggml_tensor* v_outer = ggml_view_2d(ctx, mod_buf, C, 2, mod_buf->nb[1], static_cast<size_t>(C) * sizeof(float));
+    ggml_tensor* v_inner = ggml_view_2d(ctx, v_outer, C, 1, v_outer->nb[1], static_cast<size_t>(C) * sizeof(float));
+
+    ggml_tensor* q_sl = ggml_view_2d(ctx, qkv, C, S, qkv->nb[1], 0);
+    ggml_tensor* k_sl = ggml_view_2d(ctx, qkv, C, S, qkv->nb[1], static_cast<size_t>(C) * sizeof(float));
+    ggml_tensor* v_sl = ggml_view_2d(ctx, qkv, C, S, qkv->nb[1], static_cast<size_t>(2 * C) * sizeof(float));
+
+    ggml_tensor* q4 = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, ggml_cont(ctx, q_sl), D, H, S, 1), 0, 2, 1, 3));
+    ggml_tensor* k4 = ggml_cpy(ctx,
+        ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, ggml_cont(ctx, k_sl), D, H, S, 1), 0, 2, 1, 3)),
+        ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, S, H));
+    ggml_tensor* v_pre = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, ggml_cont(ctx, v_sl), D, H, S, 1), 0, 2, 1, 3));
+    ggml_tensor* v_scaled = ggml_scale(ctx, v_pre, 1.0f / 128.0f);
+    ggml_tensor* v4 = ggml_cpy(ctx, v_scaled, ggml_new_tensor_3d(ctx, GGML_TYPE_F16, D, S, H));
+
+    const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+    ggml_tensor* fa = ggml_flash_attn_ext(ctx, q4, k4, v4, nullptr, sc, 0.0f, 0.0f);
+    ggml_tensor* flat = ggml_scale(ctx, ggml_reshape_2d(ctx, fa, C, S), 128.0f);
+    ggml_tensor* out = ggml_add(ctx, flat, v_inner);
+
+    auto qkv_v = rand_vec(rng, static_cast<size_t>(S) * 3 * C, -1.0f, 1.0f);
+    auto mod_v = rand_vec(rng, static_cast<size_t>(4) * C, -0.5f, 0.5f);
+
+    std::vector<float> got;
+    run_graph_and_read(dev, ctx, out, {{qkv, qkv_v}, {mod_buf, mod_v}}, {}, got);
+
+    std::vector<float> q_ref(static_cast<size_t>(S) * C), k_ref(static_cast<size_t>(S) * C), v_ref(static_cast<size_t>(S) * C);
+    for (uint32_t s = 0; s < S; ++s) {
+        std::memcpy(q_ref.data() + s * C, qkv_v.data() + s * 3 * C + 0 * C, C * sizeof(float));
+        std::memcpy(k_ref.data() + s * C, qkv_v.data() + s * 3 * C + 1 * C, C * sizeof(float));
+        std::memcpy(v_ref.data() + s * C, qkv_v.data() + s * 3 * C + 2 * C, C * sizeof(float));
+    }
+    auto attn_ref = cpu_ref_joint_attention(q_ref, k_ref, v_ref, S, S, H, H, D, sc,
+                                            nullptr, nullptr, 1e-5f,
+                                            nullptr, nullptr, nullptr, nullptr,
+                                            0, false, nullptr, false);
+    std::vector<float> ref(attn_ref.size());
+    for (uint32_t s = 0; s < S; ++s) {
+        for (uint32_t c = 0; c < C; ++c) {
+            // Row 2 of mod_buf = outer offset 1 + inner offset 1
+            ref[s * C + c] = attn_ref[s * C + c] + mod_v[2 * C + c];
+        }
+    }
+    assert_close(ref, got, 5e-2f, "sd_p2_attention_scaled_v_and_nested_view_parity");
+    ggml_free(ctx);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);
