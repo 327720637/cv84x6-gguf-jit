@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cv84x6/jit_bidir_shortconv.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "ggml.h"
@@ -44,19 +45,53 @@ struct MatchedMoeFfn {
     uint32_t n_experts = 0;
     uint32_t top_k = 0;
     uint32_t ffn_exp_size = 0;
+    GluAct glu_act = GluAct::Silu;
     MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
     bool normalize_weights = false;
     float norm_eps = 0.0f;
     float clamp_min = 6.103515625e-5f;
     float weights_scale = 1.0f;
 
-    // Optional Shared Expert (gated or ungated SwiGLU FFN)
+    // Optional separate router pre-norm: MUL(SCALE(RMS_NORM(res, eps), scale), router_scale_w)
+    bool has_router_pre_norm = false;
+    const ggml_tensor* router_pre_norm_w = nullptr;
+    float router_pre_norm_eps = 1e-6f;
+    float router_in_scale = 1.0f;
+
+    // Optional Shared Expert (gated or ungated GLU FFN)
     bool has_shared_expert = false;
     const ggml_tensor* shexp_gate_w = nullptr;
     const ggml_tensor* shexp_up_w = nullptr;
     const ggml_tensor* shexp_down_w = nullptr;
     const ggml_tensor* shexp_gate_inp_w = nullptr; // Optional [hidden] F32 scalar gate
     uint32_t ffn_shexp_size = 0;
+};
+
+// Parallel Dense + Sparse MoE Dual-Branch FFN acting on the same residual input
+struct MatchedParallelDenseMoe {
+    bool active = false;
+
+    // Dense branch: [dense_pre_norm] -> GLU_FFN -> [dense_post_norm]
+    const ggml_tensor* dense_pre_norm_w = nullptr;
+    float dense_pre_norm_eps = 1e-6f;
+    const ggml_tensor* dense_up_w = nullptr;
+    const ggml_tensor* dense_gate_w = nullptr;
+    const ggml_tensor* dense_down_w = nullptr;
+    GluAct dense_glu_act = GluAct::GeluTanh;
+    uint32_t dense_ffn_size = 0;
+    const ggml_tensor* dense_post_norm_w = nullptr;
+    float dense_post_norm_eps = 1e-6f;
+
+    // Sparse MoE branch: [moe_pre_norm] -> SparseMoE -> [moe_post_norm]
+    const ggml_tensor* moe_pre_norm_w = nullptr;
+    float moe_pre_norm_eps = 1e-6f;
+    MatchedMoeFfn moe;
+    const ggml_tensor* moe_post_norm_w = nullptr;
+    float moe_post_norm_eps = 1e-6f;
+
+    // Optional combined post-norm after ADD(dense_out, moe_out)
+    const ggml_tensor* combined_post_norm_w = nullptr;
+    float combined_post_norm_eps = 1e-6f;
 };
 
 struct MatchedHcMix {
@@ -110,7 +145,9 @@ struct MatchedPleLayer {
 
 struct MatchedLlmLayer {
     bool is_gdn = false;
+    bool is_shortconv = false;
     bool is_moe = false;
+    bool is_parallel_dense_moe = false;
     bool is_hc = false;
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
 
@@ -223,8 +260,24 @@ struct MatchedLlmLayer {
     // Optional layer-end F32 scalar [1] multiplier
     const ggml_tensor* out_scale = nullptr;
 
+    // Gated Short Convolution fields (when is_shortconv)
+    const ggml_tensor* shortconv_in_proj = nullptr;    // [hidden, 3 * hidden]
+    const ggml_tensor* shortconv_conv_w = nullptr;     // [L_cache, hidden] F32
+    const ggml_tensor* shortconv_out_proj = nullptr;   // [hidden, hidden]
+    const ggml_tensor* shortconv_states_all = nullptr; // Persistent [d_conv * hidden, n_cells] F32 (nullptr if stateless)
+    const ggml_tensor* shortconv_s_copy = nullptr;     // Optional I32 [n_rs] source-slot gather indices
+    uint32_t shortconv_kernel = 0;                     // L_cache (d_conv = L_cache - 1)
+    uint32_t shortconv_n_seqs = 1;
+    uint32_t shortconv_n_seq_tokens = 1;
+    uint32_t shortconv_rs_head = 0;
+    int32_t shortconv_rs_zero = -1;
+    bool shortconv_rs_in_place = true;
+
     // Sparse MoE FFN (when is_moe)
     MatchedMoeFfn moe;
+
+    // Parallel Dense + Sparse MoE Dual-Branch FFN (when is_parallel_dense_moe)
+    MatchedParallelDenseMoe parallel_moe;
 
     // Output tensor of this layer (after Residual Add 2)
     const ggml_tensor* layer_out = nullptr;
@@ -258,11 +311,13 @@ struct MatchedSamplingTail {
 
 struct MatchedLlmGraph {
     const ggml_tensor* input_embd = nullptr;    // [hidden, M] F32 (input to layer 0)
-    // Optional fused input GET_ROWS(tok_embd_weight, tok_embd_ids) [* tok_embd_scale]
+    // Optional fused input GET_ROWS(tok_embd_weight, tok_embd_ids) [* tok_embd_scale] [-> weightless RMSNorm]
     bool has_fused_get_rows = false;
     const ggml_tensor* tok_embd_weight = nullptr;
     const ggml_tensor* tok_embd_ids = nullptr;
     float tok_embd_scale = 1.0f;
+    bool has_embd_norm = false;
+    float embd_norm_eps = 1e-6f;
 
     const ggml_tensor* inp_out_ids = nullptr;   // Optional I32 row indices selected for output head
     const ggml_tensor* prune_ids = nullptr;     // Optional mid-graph I32 row-prune indices before first KV-shared layer
@@ -271,6 +326,8 @@ struct MatchedLlmGraph {
     uint32_t post_prune_M = 0;                  // Token rows after mid-graph prune (0 = unpruned == M)
     bool crop_before_last_ffn = false;          // True when graph crops before last residual+FFN
     bool has_moe = false;                       // True when any layer is Sparse MoE
+    bool has_shortconv = false;                 // True when any layer is Gated shortconv
+    bool has_parallel_dense_moe = false;        // True when any layer is parallel Dense+MoE dual-branch FFN
     bool has_hc = false;                        // True when layers use Hyper-Connections wide residuals
     uint32_t hc_mult = 1;
     uint32_t hc_low_rank = 0;
@@ -314,6 +371,7 @@ struct MatchedLlmGraph {
     const ggml_tensor* lm_head_w = nullptr;
     const ggml_tensor* lm_head_b = nullptr;
     const ggml_tensor* logits_tensor = nullptr; // res->t_logits / result_output
+    float logit_scale = 1.0f;                   // Optional scalar scale after lm_head (before softcap)
     float logit_softcap = 0.0f;                 // > 0.0 when final logit softcapping c * tanh(x / c) is matched
     uint32_t vocab_size = 0;
 
@@ -527,10 +585,165 @@ struct VisionGraphSegment {
     MatchedVisionResampler resampler;
 };
 
-// Match a contiguous Transformer / Hybrid-GDN LLM subgraph from a GGML cgraph.
+// Generic Bidirectional Transformer Encoder (BERT / RoBERTa / BGE / ModernBERT / Nomic / Jina / Gemma-Emb)
+enum class BidirPoolKind : uint8_t {
+    None = 0,
+    ClsOrLast = 1, // GET_ROWS(t_embd, pool_ids)
+    Mean = 2,      // MUL_MAT(CONT(TRANSPOSE(t_embd)), pool_mean_w)
+    Rank = 3,      // CLS/MEAN -> [cls (+b) -> act -> cls_norm] -> [cls_out (+b)] -> [softmax]
+};
+
+enum class BidirFfnKind : uint8_t {
+    PlainMlp = 0, // up (+b) -> UnaryAct (GELU/GELU_ERF/RELU/SILU) -> down (+b)
+    Glu = 1,      // gate (+b), up (+b) -> GLU (Silu/GeluTanh/GeluErf) -> down (+b)
+    SplitGlu = 2, // up_2x (+b) -> unary split-GLU (Silu/GeluTanh/GeluErf) -> down (+b)
+};
+
+struct MatchedBidirLayer {
+    bool is_post_norm = false; // true = Post-Norm (BERT/RoBERTa/BGE/Nomic); false = Pre-Norm / 4-Norm Sandwich
+
+    // Pre-attention norm (Pre-Norm / Sandwich; may be nullptr on layer 0)
+    BidirNormKind attn_pre_norm_kind = BidirNormKind::None;
+    const ggml_tensor* attn_pre_norm_w = nullptr;
+    const ggml_tensor* attn_pre_norm_b = nullptr;
+    float attn_pre_norm_eps = 1e-6f;
+
+    // Attention projections (either fused wqkv or separate wq/wk/wv)
+    const ggml_tensor* wqkv = nullptr;
+    const ggml_tensor* wqkv_b = nullptr;
+    const ggml_tensor* wq = nullptr;
+    const ggml_tensor* wq_b = nullptr;
+    const ggml_tensor* wk = nullptr;
+    const ggml_tensor* wk_b = nullptr;
+    const ggml_tensor* wv = nullptr;
+    const ggml_tensor* wv_b = nullptr;
+
+    // Optional QK-Norm & V-Norm
+    BidirNormKind qk_norm_kind = BidirNormKind::None;
+    const ggml_tensor* q_norm_w = nullptr;
+    const ggml_tensor* q_norm_b = nullptr;
+    const ggml_tensor* k_norm_w = nullptr;
+    const ggml_tensor* k_norm_b = nullptr;
+    float qk_norm_eps = 1e-6f;
+    bool has_v_norm = false;
+    float v_norm_eps = 1e-6f;
+
+    // Optional Bidirectional RoPE (supports per-layer SWA dual freq_base!)
+    bool has_rope = false;
+    RopeOpSpec rope;
+
+    // Attention kernel parameters (non-causal 2D mask!)
+    const ggml_tensor* kq_mask = nullptr;
+    float attn_scale = 0.0f;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+
+    // Output projection
+    const ggml_tensor* wo = nullptr;
+    const ggml_tensor* wo_b = nullptr;
+
+    // Post-attention norm (Post-Norm: applied AFTER residual add; Sandwich: applied BEFORE residual add)
+    BidirNormKind attn_post_norm_kind = BidirNormKind::None;
+    const ggml_tensor* attn_post_norm_w = nullptr;
+    const ggml_tensor* attn_post_norm_b = nullptr;
+    float attn_post_norm_eps = 1e-6f;
+    bool attn_post_norm_before_res = false;
+
+    // Pre-FFN norm (Pre-Norm / Sandwich)
+    BidirNormKind ffn_pre_norm_kind = BidirNormKind::None;
+    const ggml_tensor* ffn_pre_norm_w = nullptr;
+    const ggml_tensor* ffn_pre_norm_b = nullptr;
+    float ffn_pre_norm_eps = 1e-6f;
+
+    // FFN weights & activation
+    BidirFfnKind ffn_kind = BidirFfnKind::PlainMlp;
+    UnaryActKind plain_act = UnaryActKind::GeluTanh;
+    GluAct glu_act = GluAct::Silu;
+    bool split_glu_swapped = false;
+    const ggml_tensor* ffn_gate_w = nullptr;
+    const ggml_tensor* ffn_gate_b = nullptr;
+    const ggml_tensor* ffn_up_w = nullptr;
+    const ggml_tensor* ffn_up_b = nullptr;
+    const ggml_tensor* ffn_down_w = nullptr;
+    const ggml_tensor* ffn_down_b = nullptr;
+    uint32_t ffn_size = 0;
+
+    // Post-FFN norm (Post-Norm: applied AFTER residual add; Sandwich: applied BEFORE residual add)
+    BidirNormKind ffn_post_norm_kind = BidirNormKind::None;
+    const ggml_tensor* ffn_post_norm_w = nullptr;
+    const ggml_tensor* ffn_post_norm_b = nullptr;
+    float ffn_post_norm_eps = 1e-6f;
+    bool ffn_post_norm_before_res = false;
+
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedBidirEncoderGraph {
+    // Input prologue
+    const ggml_tensor* input_tensor = nullptr;     // Layer 0 input [hidden, S] F32
+    bool has_fused_prologue = false;               // True when tok_embd/type/pos/tok_norm are absorbed
+    const ggml_tensor* tok_embd_w = nullptr;
+    const ggml_tensor* tok_embd_ids = nullptr;     // I32 [S]
+    float tok_embd_scale = 1.0f;
+    const ggml_tensor* type_embd_w = nullptr;      // Optional [hidden] or [hidden, n_types] row 0
+    const ggml_tensor* pos_embd_w = nullptr;       // Optional [hidden, max_pos]
+    const ggml_tensor* pos_embd_ids = nullptr;     // Optional I32 [S]
+    BidirNormKind tok_norm_kind = BidirNormKind::None;
+    const ggml_tensor* tok_norm_w = nullptr;
+    const ggml_tensor* tok_norm_b = nullptr;
+    float tok_norm_eps = 1e-6f;
+
+    uint32_t hidden_size = 0;
+    uint32_t S = 0; // Total sequence tokens in batch (B=1..8 concatenated)
+
+    std::vector<MatchedBidirLayer> layers;
+
+    // Optional final output norm (Pre-Norm encoders like ModernBERT / Gemma-Embedding)
+    BidirNormKind output_norm_kind = BidirNormKind::None;
+    const ggml_tensor* output_norm_w = nullptr;
+    const ggml_tensor* output_norm_b = nullptr;
+    float output_norm_eps = 1e-6f;
+    const ggml_tensor* embd_tensor = nullptr; // Unpooled [hidden, S] F32
+
+    // Pooling / Classification / Ranking / L2-Normalize tail
+    BidirPoolKind pool_kind = BidirPoolKind::None;
+    bool rank_uses_mean = false;
+    const ggml_tensor* pool_ids = nullptr;     // I32 [n_seqs] for CLS/LAST
+    const ggml_tensor* pool_mean_w = nullptr;  // F32 [S, n_seqs] for MEAN
+    const ggml_tensor* pool_tensor = nullptr;  // Intermediate pooled tensor
+
+    // Optional Rank / Classification head
+    const ggml_tensor* cls_w = nullptr;
+    const ggml_tensor* cls_b = nullptr;
+    bool has_cls_act = false;
+    UnaryActKind cls_act = UnaryActKind::Tanh;
+    BidirNormKind cls_norm_kind = BidirNormKind::None;
+    const ggml_tensor* cls_norm_w = nullptr;
+    const ggml_tensor* cls_norm_b = nullptr;
+    float cls_norm_eps = 1e-6f;
+    const ggml_tensor* cls_out_w = nullptr;
+    const ggml_tensor* cls_out_b = nullptr;
+    bool has_cls_softmax = false;
+
+    // Optional trailing L2 Normalize
+    bool has_l2_norm = false;
+    float l2_norm_eps = 1e-12f;
+
+    const ggml_tensor* output_tensor = nullptr; // Final graph output tensor
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+// Match a contiguous Transformer / Hybrid-GDN / Gated-ShortConv LLM subgraph from a GGML cgraph.
 // Returns true iff the entire cgraph (from first_node_idx to max_node_idx) is
 // cleanly covered by matched Transformer layers + optional output head.
 bool match_transformer_llm_graph(const ggml_cgraph* cgraph, MatchedLlmGraph& out, int max_node_idx = -1);
+
+// Match a contiguous Bidirectional Transformer Encoder (Post-Norm / Pre-Norm / Sandwich,
+// non-causal 2D mask, LayerNorm/RMSNorm, optional RoPE/pos_embd, CLS/MEAN/LAST/RANK pooling).
+bool match_bidir_encoder_graph(const ggml_cgraph* cgraph, MatchedBidirEncoderGraph& out);
 
 // Match a contiguous Pre-LayerNorm BF16/F16 Vision Transformer (ViT + optional Merger) subgraph
 // ending at `max_node_idx` (default: last node of cgraph).

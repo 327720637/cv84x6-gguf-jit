@@ -2459,6 +2459,44 @@ struct CachedMoePrefillAttnPlan {
     detail::StaticProgram q4_ple_cmd;              // Optional Qwen4 HcCombine(i-1)+PLE
     detail::StaticProgram q4_last_combine_cmd;     // Optional Qwen4 final HcCombine_ffn
 };
+
+struct CachedBidirPlan {
+    uint64_t structural_hash = 0;
+    uint32_t S = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+
+    uint64_t act_total_bytes = 0;
+    uint64_t off_hidden = 0;
+    uint64_t off_embd_out = 0;
+    uint64_t rope_mask_total_bytes = 0;
+    std::vector<uint64_t> mask_domain_offs;
+    std::vector<uint64_t> rope_domain_cos_offs;
+    std::vector<uint64_t> rope_domain_sin_offs;
+
+    UploadedCmdBuffer cmd;
+};
+
+struct CachedShortConvLlmPlan {
+    uint64_t key = 0;
+    uint32_t M = 0;
+    uint32_t kv_bucket = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    bool includes_head = false;
+    uint32_t head_M = 0;
+
+    uint64_t act_total_bytes = 0;
+    uint64_t off_hidden = 0;
+    uint64_t off_norm = 0;
+    uint64_t rm_total_bytes = 0;
+    std::vector<uint64_t> dom_cos_offs;
+    std::vector<uint64_t> dom_sin_offs;
+    std::vector<uint64_t> dom_mask_offs;
+    uint64_t logits_bytes = 0;
+
+    UploadedCmdBuffer cmd;
+};
 #endif
 
 struct Cv84x6BackendContext {
@@ -2585,6 +2623,10 @@ struct Cv84x6BackendContext {
     std::unordered_map<uint64_t, CachedVisionAuxPlan> vision_aux_plans;
     std::deque<uint64_t> vision_aux_lru;
     std::shared_ptr<void> whisper_state_owner;
+    std::unordered_map<uint64_t, CachedBidirPlan> bidir_plans;
+    std::deque<uint64_t> bidir_lru;
+    std::unordered_map<uint64_t, CachedShortConvLlmPlan> shortconv_plans;
+    std::deque<uint64_t> shortconv_lru;
 #endif
 
     // Reusable host scratch buffers (zero per-token heap churn!)
@@ -3291,6 +3333,9 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
                     case GGML_UNARY_OP_TANH:
                         out[i] = std::tanh(v);
                         break;
+                    case GGML_UNARY_OP_RELU:
+                        out[i] = (v > 0.0f) ? v : 0.0f;
+                        break;
                     case GGML_UNARY_OP_ABS:
                         out[i] = std::fabs(v);
                         break;
@@ -3307,27 +3352,45 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         }
 
         case GGML_OP_GLU: {
-            auto a = fetch_tensor_as_f32_flat(node->src[0]);
-            auto b = fetch_tensor_as_f32_flat(node->src[1]);
             const auto gop = ggml_get_glu_op(node);
             int32_t swapped = op_param_i32(node, 1);
-            const auto& g = swapped ? b : a;
-            const auto& u = swapped ? a : b;
-            std::vector<float> out(g.size());
             constexpr float kC = 0.7978845608028654f;
-            for (size_t i = 0; i < g.size(); ++i) {
-                const float v = g[i];
-                float act = v;
+            auto apply_glu_act = [&](float v) -> float {
                 if (gop == GGML_GLU_OP_GEGLU) {
-                    act = 0.5f * v * (1.0f + std::tanh(kC * (v + 0.044715f * v * v * v)));
+                    return 0.5f * v * (1.0f + std::tanh(kC * (v + 0.044715f * v * v * v)));
                 } else if (gop == GGML_GLU_OP_GEGLU_ERF) {
-                    act = 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+                    return 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
                 } else {
-                    act = v / (1.0f + std::exp(-v));
+                    return v / (1.0f + std::exp(-v));
                 }
-                out[i] = act * u[i];
+            };
+            if (node->src[1] != nullptr) {
+                auto a = fetch_tensor_as_f32_flat(node->src[0]);
+                auto b = fetch_tensor_as_f32_flat(node->src[1]);
+                const auto& g = swapped ? b : a;
+                const auto& u = swapped ? a : b;
+                std::vector<float> out(g.size());
+                for (size_t i = 0; i < g.size(); ++i) {
+                    out[i] = apply_glu_act(g[i]) * u[i];
+                }
+                store_f32_to_tensor(node, out);
+            } else {
+                auto a = fetch_tensor_as_f32_flat(node->src[0]);
+                const size_t nc = static_cast<size_t>(node->ne[0]);
+                const size_t src_nc = static_cast<size_t>(node->src[0]->ne[0]);
+                const size_t nrows = (src_nc > 0) ? (a.size() / src_nc) : 0u;
+                std::vector<float> out(nrows * nc);
+                for (size_t r = 0; r < nrows; ++r) {
+                    const float* row = a.data() + r * src_nc;
+                    const float* g = swapped ? (row + nc) : row;
+                    const float* u = swapped ? row : (row + nc);
+                    float* dst = out.data() + r * nc;
+                    for (size_t i = 0; i < nc; ++i) {
+                        dst[i] = apply_glu_act(g[i]) * u[i];
+                    }
+                }
+                store_f32_to_tensor(node, out);
             }
-            store_f32_to_tensor(node, out);
             return GGML_STATUS_SUCCESS;
         }
 
@@ -10005,6 +10068,7 @@ enum ggml_status execute_matched_moe_llm_graph(Cv84x6BackendContext& ctx,
 #include "ggml_backend_qwen4_exec.inl"
 #include "ggml_backend_multidomain_exec.inl"
 #include "ggml_backend_whisper_exec.inl"
+#include "ggml_backend_bidir_exec.inl"
 
 enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
                                            const MatchedLlmGraph& g) {
@@ -10013,6 +10077,9 @@ enum ggml_status execute_matched_llm_graph(Cv84x6BackendContext& ctx,
     }
     if (g.has_moe) {
         return execute_matched_moe_llm_graph(ctx, g);
+    }
+    if (is_shortconv_or_embdnorm_llm(g)) {
+        return execute_matched_shortconv_llm_graph(ctx, g);
     }
     if (is_multidomain_llm(g)) {
         return execute_matched_multidomain_llm_graph(ctx, g);
@@ -14621,7 +14688,8 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                     // Stop prefix BEFORE the GET_ROWS(tok_embd, inp_tokens) node!
                     const ggml_tensor* cur_e = llm.input_embd;
                     while (cur_e && (cur_e->op == GGML_OP_VIEW || cur_e->op == GGML_OP_RESHAPE ||
-                                     cur_e->op == GGML_OP_SCALE)) {
+                                     cur_e->op == GGML_OP_SCALE ||
+                                     (llm.has_embd_norm && cur_e->op == GGML_OP_RMS_NORM))) {
                         cur_e = cur_e->src[0];
                     }
                     stop_target = cur_e ? cur_e : llm.input_embd;
@@ -14716,6 +14784,45 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                     }
                 }
                 std::fprintf(stderr, "[cv84x6-ggml] fused LLM execution error: %s\n", e.what());
+                return GGML_STATUS_FAILED;
+            }
+        }
+    }
+
+    // 1b. Try generic Bidirectional Encoder Graph-Level Super-Fusion (BERT / RoBERTa / Nomic / ModernBERT / Jina / Rerankers)
+    {
+        MatchedBidirEncoderGraph bidir;
+        if (match_bidir_encoder_graph(cgraph, bidir)) {
+            int prefix_end = 0;
+            if (!bidir.has_fused_prologue && bidir.input_tensor) {
+                for (int i = 0; i < n_nodes; ++i) {
+                    if (ggml_graph_node(cgraph, i) == bidir.input_tensor) {
+                        prefix_end = i + 1;
+                        break;
+                    }
+                }
+            }
+            for (int i = 0; i < prefix_end; ++i) {
+                auto st = execute_single_op_fallback(ggml_graph_node(cgraph, i));
+                if (st != GGML_STATUS_SUCCESS) return st;
+            }
+            if (ctx->debug && ctx->stats.llm_fused_calls == 0) {
+                std::fprintf(stderr,
+                             "[cv84x6-ggml] FUSED Bidir Encoder graph: layers=%zu hidden=%u S=%u pool=%d l2=%d\n",
+                             bidir.layers.size(), bidir.hidden_size, bidir.S,
+                             static_cast<int>(bidir.pool_kind), bidir.has_l2_norm ? 1 : 0);
+            }
+            try {
+                auto st = execute_matched_bidir_encoder_graph(*ctx, bidir);
+                if (st == GGML_STATUS_SUCCESS) {
+                    for (int i = bidir.last_node_idx + 1; i < n_nodes; ++i) {
+                        auto tst = execute_single_op_fallback(ggml_graph_node(cgraph, i));
+                        if (tst != GGML_STATUS_SUCCESS) return tst;
+                    }
+                    return GGML_STATUS_SUCCESS;
+                }
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "[cv84x6-ggml] fused Bidir Encoder execution error: %s\n", e.what());
                 return GGML_STATUS_FAILED;
             }
         }
@@ -14844,14 +14951,14 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                         ctx->stats.llm_fused_calls++;
                         host_matched = true;
                     } else {
-                        MatchedVitGraph vit;
-                        if (match_vision_vit_graph(cgraph, vit)) {
-                            ctx->stats.vit_fused_calls++;
+                        MatchedBidirEncoderGraph bidir;
+                        if (match_bidir_encoder_graph(cgraph, bidir)) {
+                            ctx->stats.llm_fused_calls++;
                             host_matched = true;
                         } else {
-                            std::vector<VisionGraphSegment> v_segs;
-                            if (plan_vision_graph_segments(cgraph, v_segs)) {
-                                ctx->stats.vit_fused_calls += static_cast<uint64_t>(v_segs.size());
+                            MatchedVitGraph vit;
+                            if (match_vision_vit_graph(cgraph, vit)) {
+                                ctx->stats.vit_fused_calls++;
                                 host_matched = true;
                             } else {
                                 MatchedConv1dStemGraph conv;
@@ -14864,6 +14971,12 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
                                     match_encdec_decoder_graph(cgraph, dec)) {
                                     ctx->stats.llm_fused_calls++;
                                     host_matched = true;
+                                } else {
+                                    std::vector<VisionGraphSegment> v_segs;
+                                    if (plan_vision_graph_segments(cgraph, v_segs)) {
+                                        ctx->stats.vit_fused_calls += static_cast<uint64_t>(v_segs.size());
+                                        host_matched = true;
+                                    }
                                 }
                             }
                         }
@@ -14886,6 +14999,26 @@ enum ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgrap
     if (ctx->debug && ctx->stats.fallback_graph_calls <= 5) {
         std::fprintf(stderr, "[cv84x6-ggml] fallback graph compute: n_nodes=%d last_op=%s\n",
                      n_nodes, ggml_op_name(ggml_graph_node(cgraph, n_nodes - 1)->op));
+        if (ctx->stats.fallback_graph_calls <= 2 && env_flag("CV84X6_GGML_DEBUG_NODES")) {
+            for (int i = 0; i < std::min(n_nodes, 12); ++i) {
+                const auto* nd = ggml_graph_node(cgraph, i);
+                std::fprintf(stderr, "  [head %d] op=%s name=%s ne=[%lld,%lld,%lld,%lld] type=%s s0=%s s1=%s\n",
+                             i, ggml_op_name(nd->op), nd->name,
+                             (long long)nd->ne[0], (long long)nd->ne[1], (long long)nd->ne[2], (long long)nd->ne[3],
+                             ggml_type_name(nd->type),
+                             nd->src[0] ? ggml_op_name(nd->src[0]->op) : "-",
+                             nd->src[1] ? ggml_op_name(nd->src[1]->op) : "-");
+            }
+            for (int i = std::max(12, n_nodes - 20); i < n_nodes; ++i) {
+                const auto* nd = ggml_graph_node(cgraph, i);
+                std::fprintf(stderr, "  [tail %d] op=%s name=%s ne=[%lld,%lld,%lld,%lld] type=%s s0=%s s1=%s\n",
+                             i, ggml_op_name(nd->op), nd->name,
+                             (long long)nd->ne[0], (long long)nd->ne[1], (long long)nd->ne[2], (long long)nd->ne[3],
+                             ggml_type_name(nd->type),
+                             nd->src[0] ? ggml_op_name(nd->src[0]->op) : "-",
+                             nd->src[1] ? ggml_op_name(nd->src[1]->op) : "-");
+            }
+        }
     }
     for (int i = 0; i < n_nodes; ++i) {
         auto st = execute_single_op_fallback(ggml_graph_node(cgraph, i));
@@ -15104,8 +15237,27 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
     };
 
     // Preserve -ngl 0 and partial CPU offload: never hijack ops whose weights live in CPU host buffers
-    // (EXCEPT GET_ROWS for fused zero-copy token_embd lookup and ROPE for tiny host rope_freqs).
-    if (op->op != GGML_OP_GET_ROWS && op->op != GGML_OP_ROPE && has_host_weight_src()) {
+    // (EXCEPT GET_ROWS for fused zero-copy token_embd lookup, ROPE for tiny host rope_freqs,
+    //  and ADD of a 1D F32 host type-embedding vector onto a device activation).
+    auto is_tiny_host_1d_add = [&]() -> bool {
+        if (op->op != GGML_OP_ADD || !op->src[0] || !op->src[1]) return false;
+        auto is_1d_host_w = [](const ggml_tensor* t) -> bool {
+            const ggml_tensor* b = t->view_src ? t->view_src : t;
+            return b->buffer != nullptr &&
+                   b->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                   ggml_backend_buffer_is_host(b->buffer) &&
+                   t->type == GGML_TYPE_F32 && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1;
+        };
+        auto is_host_w = [](const ggml_tensor* t) -> bool {
+            const ggml_tensor* b = t->view_src ? t->view_src : t;
+            return b->buffer != nullptr &&
+                   b->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+                   ggml_backend_buffer_is_host(b->buffer);
+        };
+        return (is_1d_host_w(op->src[1]) && !is_host_w(op->src[0])) ||
+               (is_1d_host_w(op->src[0]) && !is_host_w(op->src[1]));
+    };
+    if (op->op != GGML_OP_GET_ROWS && op->op != GGML_OP_ROPE && !is_tiny_host_1d_add() && has_host_weight_src()) {
         return false;
     }
 
@@ -15173,8 +15325,14 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             }
             if (op->src[0]->type == GGML_TYPE_F32 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
-                (op->src[0]->ne[0] % 16) == 0) {
-                return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta weights
+                ((op->src[0]->ne[0] % 16) == 0 || op->src[0]->ne[1] <= 16)) {
+                return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta / tiny classifier heads
+            }
+            // Accept F32 mean-pooling contraction: mul_mat(cont(transpose(embd)), inp_mean)
+            if (op->src[0]->type == GGML_TYPE_F32 &&
+                (op->src[0]->op == GGML_OP_CONT || op->src[0]->op == GGML_OP_TRANSPOSE) &&
+                op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1) {
+                return true;
             }
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[0] <= 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[3] == 1) {
@@ -15317,8 +15475,8 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_GLU: {
             const auto gop = ggml_get_glu_op(op);
             return (gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU || gop == GGML_GLU_OP_GEGLU_ERF) &&
-                   op->src[0] && op->src[1] &&
-                   op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32;
+                   op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
         }
 
         case GGML_OP_UNARY: {
@@ -15327,7 +15485,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return uop == GGML_UNARY_OP_SILU || uop == GGML_UNARY_OP_SIGMOID ||
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
                    uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_STEP ||
-                   uop == GGML_UNARY_OP_TANH ||
+                   uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU ||
                    uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN;
         }
 
@@ -15335,7 +15493,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (is_host_buf(op->src[0])) return false;
             return op->src[0] && op->src[1] &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                   op->src[1]->ne[0] == 4;
+                   op->src[1]->ne[0] >= 2 && op->src[1]->ne[0] <= 8;
 
         case GGML_OP_GATED_DELTA_NET:
             if (op->src[5] && is_host_buf(op->src[5])) return false;
