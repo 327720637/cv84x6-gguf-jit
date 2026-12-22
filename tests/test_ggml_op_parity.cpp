@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -203,6 +204,47 @@ struct Suite {
                 }
             }
         });
+    }
+
+    // Direct convolution and unmasked GQA also form complete SD segments.
+    // Exercise both the original FP32 node oracle and the device BF16 path
+    // with identical inputs and independent backend allocations.
+    void check_segment(const std::string& name, ggml_op op, const Build& build) {
+#ifdef CV84X6_ENABLE_BMLIB
+        constexpr const char* flag = "CV84X6_NO_SD_FUSION";
+        const char* prior = std::getenv(flag);
+        const bool had_override = prior != nullptr;
+        const std::string saved = prior ? prior : "";
+        ASSERT_EQ(setenv(flag, "1", 1), 0);
+        check(name + " fallback", build);
+        ASSERT_EQ(unsetenv(flag), 0);
+        test(name + " fused BF16", [&] {
+            const auto ref = run(cpu.get(), build);
+            const auto got = run(cv.get(), build);
+            ASSERT_EQ(ref.type, GGML_TYPE_F32);
+            ASSERT_EQ(got.type, ref.type);
+            ASSERT_EQ(got.bytes.size(), ref.bytes.size());
+            for (size_t offset = 0; offset < ref.bytes.size(); offset += sizeof(float)) {
+                float a, b;
+                std::memcpy(&a, ref.bytes.data() + offset, sizeof(a));
+                std::memcpy(&b, got.bytes.data() + offset, sizeof(b));
+                ASSERT_TRUE(std::isfinite(a) && std::isfinite(b));
+                ASSERT_EQ(b, ggml_bf16_to_fp32(ggml_fp32_to_bf16(b)));
+                if (op == GGML_OP_CONV_2D) {
+                    // The fixture inputs are exactly representable in BF16.
+                    ASSERT_EQ(b, ggml_bf16_to_fp32(ggml_fp32_to_bf16(a)));
+                } else {
+                    // Attention rounds intermediate values as well as its output.
+                    ASSERT_EQ(op, GGML_OP_FLASH_ATTN_EXT);
+                    ASSERT_TRUE(std::fabs(a - b) <= (1.0f + std::fabs(a)) / 256.0f);
+                }
+            }
+        });
+        if (had_override) ASSERT_EQ(setenv(flag, saved.c_str(), 1), 0);
+#else
+        (void)op;
+        check(name, build);
+#endif
     }
 
     void reject(const std::string& name, const Build& build, Expect expect = Expect::Unsupported) {
@@ -423,7 +465,7 @@ void convolution(Suite& s) {
         });
     }
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
-        s.check(std::string("CONV_2D ") + ggml_type_name(type), [=](Fixture& f) {
+        s.check_segment(std::string("CONV_2D ") + ggml_type_name(type), GGML_OP_CONV_2D, [=](Fixture& f) {
             auto k = f.values(type, 3, 3, 4, 6, 3);
             auto x = f.values(GGML_TYPE_F32, 7, 5, 4, 2, 1);
             return ggml_conv_2d_direct(f.ctx, k, x, 1, 2, 1, 1, 1, 1);
@@ -659,7 +701,7 @@ void attention(Suite& s) {
     for (auto type : {GGML_TYPE_F16, GGML_TYPE_BF16}) {
         const std::string label = std::string("FLASH_ATTN_EXT ") + ggml_type_name(type);
         for (int n : {2, 5}) {
-            s.check(label + " GQA n=" + std::to_string(n), [=](Fixture& f) {
+            s.check_segment(label + " GQA n=" + std::to_string(n), GGML_OP_FLASH_ATTN_EXT, [=](Fixture& f) {
                 auto q = f.values(GGML_TYPE_F32, 32, n, 4, 2);
                 auto k = f.values(type, 32, 7, 2, 2, 7);
                 auto v = f.values(type, 32, 7, 2, 2, 8);
