@@ -540,6 +540,195 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
 // into non-overlapping, DAG-sound 4-core NPU segments. Returns true iff at least one ViT stack is matched.
 bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGraphSegment>& out_segments);
 
+// ============================================================================
+// Pure-DAG Audio / Encoder-Decoder Subgraph Plans
+// (Generic 1D Conv Stem, Bidirectional Encoder, Cross-KV Precompute, and
+//  Autoregressive Encoder-Decoder Decoder — zero architecture hardcoding.)
+// ============================================================================
+
+struct MatchedConv1dStage {
+    const ggml_tensor* weight = nullptr; // [K_w, C_in, C_out] F16/F32/BF16
+    const ggml_tensor* bias = nullptr;   // Optional [1, C_out] or [C_out] F32
+    uint32_t kernel_size = 0;
+    uint32_t in_channels = 0;
+    uint32_t out_channels = 0;
+    uint32_t in_len = 0;
+    uint32_t out_len = 0;
+    uint32_t stride = 1;
+    uint32_t padding = 0;
+    uint32_t dilation = 1;
+    bool has_gelu = false;
+    bool gelu_erf = false;
+    const ggml_tensor* stage_out = nullptr;
+};
+
+struct MatchedConv1dStemGraph {
+    const ggml_tensor* input_tensor = nullptr;  // [L_in, C_in] F32
+    const ggml_tensor* output_tensor = nullptr; // [L_out, C_out] F32
+    std::vector<MatchedConv1dStage> stages;
+    uint64_t structural_hash = 0;
+};
+
+struct MatchedAudioEncoderLayer {
+    const ggml_tensor* ln1_w = nullptr;
+    const ggml_tensor* ln1_b = nullptr;
+    float ln1_eps = 1e-5f;
+
+    const ggml_tensor* q_w = nullptr;
+    const ggml_tensor* q_b = nullptr;
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
+    const ggml_tensor* o_w = nullptr;
+    const ggml_tensor* o_b = nullptr;
+    float q_scale = 1.0f;
+    float k_scale = 1.0f;
+    float attn_scale = 0.0f;
+
+    const ggml_tensor* ln2_w = nullptr;
+    const ggml_tensor* ln2_b = nullptr;
+    float ln2_eps = 1e-5f;
+
+    const ggml_tensor* fc1_w = nullptr;
+    const ggml_tensor* fc1_b = nullptr;
+    bool gelu_erf = false;
+    uint32_t ffn_size = 0;
+    const ggml_tensor* fc2_w = nullptr;
+    const ggml_tensor* fc2_b = nullptr;
+
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedAudioEncoderGraph {
+    const ggml_tensor* input_tensor = nullptr; // Pre-transpose [S, H] or [H, S] F32
+    bool input_transposed = false;             // True when input_tensor is [S, H] (ne[0]=S, ne[1]=H) transposed to [H, S]
+    const ggml_tensor* pos_embd = nullptr;     // Optional [H, S_max] F32 leaf
+    size_t pos_embd_byte_offset = 0;
+
+    uint32_t S = 0;
+    uint32_t hidden_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    bool uses_flash_attn = true;
+
+    std::vector<MatchedAudioEncoderLayer> layers;
+
+    const ggml_tensor* final_ln_w = nullptr;
+    const ggml_tensor* final_ln_b = nullptr;
+    float final_ln_eps = 1e-5f;
+
+    const ggml_tensor* output_tensor = nullptr;
+    uint64_t structural_hash = 0;
+};
+
+struct MatchedCrossKvLayer {
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
+    float k_scale = 1.0f;
+    size_t k_dst_byte_offset = 0;
+    size_t v_dst_byte_offset = 0;
+};
+
+struct MatchedCrossKvGraph {
+    const ggml_tensor* input_enc = nullptr;  // [H, S_enc] F32
+    const ggml_tensor* kv_cross_k = nullptr; // Persistent base tensor
+    const ggml_tensor* kv_cross_v = nullptr; // Persistent base tensor
+    uint32_t S_enc = 0;
+    uint32_t hidden_size = 0;
+    bool is_flash_attn_layout = true;
+    std::vector<MatchedCrossKvLayer> layers;
+    uint64_t structural_hash = 0;
+};
+
+struct MatchedEncDecDecoderLayer {
+    // Self-Attention
+    const ggml_tensor* self_ln_w = nullptr;
+    const ggml_tensor* self_ln_b = nullptr;
+    float self_ln_eps = 1e-5f;
+    const ggml_tensor* self_q_w = nullptr;
+    const ggml_tensor* self_q_b = nullptr;
+    const ggml_tensor* self_k_w = nullptr;
+    const ggml_tensor* self_k_b = nullptr;
+    const ggml_tensor* self_v_w = nullptr;
+    const ggml_tensor* self_v_b = nullptr;
+    const ggml_tensor* self_o_w = nullptr;
+    const ggml_tensor* self_o_b = nullptr;
+    float self_q_scale = 1.0f;
+    float self_k_scale = 1.0f;
+    float self_attn_scale = 1.0f;
+
+    // Cross-Attention
+    const ggml_tensor* cross_ln_w = nullptr;
+    const ggml_tensor* cross_ln_b = nullptr;
+    float cross_ln_eps = 1e-5f;
+    const ggml_tensor* cross_q_w = nullptr;
+    const ggml_tensor* cross_q_b = nullptr;
+    const ggml_tensor* cross_o_w = nullptr;
+    const ggml_tensor* cross_o_b = nullptr;
+    float cross_attn_scale = 1.0f;
+    size_t cross_k_byte_offset = 0;
+    size_t cross_v_byte_offset = 0;
+
+    // FFN
+    const ggml_tensor* ffn_ln_w = nullptr;
+    const ggml_tensor* ffn_ln_b = nullptr;
+    float ffn_ln_eps = 1e-5f;
+    const ggml_tensor* fc1_w = nullptr;
+    const ggml_tensor* fc1_b = nullptr;
+    bool gelu_erf = false;
+    uint32_t ffn_size = 0;
+    const ggml_tensor* fc2_w = nullptr;
+    const ggml_tensor* fc2_b = nullptr;
+
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedEncDecDecoderGraph {
+    // Token + Position Embedding prologue
+    const ggml_tensor* tok_embd_w = nullptr;
+    const ggml_tensor* tok_ids = nullptr;
+    const ggml_tensor* pos_embd_w = nullptr;
+    const ggml_tensor* pos_ids = nullptr;
+
+    // Attention masks and persistent KV caches
+    const ggml_tensor* kq_mask = nullptr;    // F32 [n_kv, n_tokens, 1]
+    const ggml_tensor* kv_self_k = nullptr;  // Persistent self KV K
+    const ggml_tensor* kv_self_v = nullptr;  // Persistent self KV V
+    const ggml_tensor* kv_cross_k = nullptr; // Persistent cross KV K
+    const ggml_tensor* kv_cross_v = nullptr; // Persistent cross KV V
+
+    uint32_t n_tokens = 0;
+    uint32_t n_kv = 0;
+    uint32_t kv_head = 0;
+    uint32_t n_ctx = 0;
+    uint32_t n_audio_ctx = 0;
+    uint32_t hidden_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t vocab_size = 0;
+    bool uses_flash_attn = true;
+
+    std::vector<MatchedEncDecDecoderLayer> layers;
+
+    // Final LayerNorm + Vocabulary Projection
+    const ggml_tensor* final_ln_w = nullptr;
+    const ggml_tensor* final_ln_b = nullptr;
+    float final_ln_eps = 1e-5f;
+    const ggml_tensor* lm_head_w = nullptr;
+    const ggml_tensor* lm_head_b = nullptr;
+    const ggml_tensor* logits_tensor = nullptr;
+
+    uint64_t structural_hash = 0;
+};
+
+bool match_conv1d_stem_graph(const ggml_cgraph* cgraph, MatchedConv1dStemGraph& out);
+bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGraph& out);
+bool match_cross_kv_graph(const ggml_cgraph* cgraph, MatchedCrossKvGraph& out);
+bool match_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedEncDecDecoderGraph& out);
+
 // Precomputed RoPE inverse frequencies (eliminates per-step std::pow & yarn_corr_dims!)
 struct RopeFreqTable {
     bool valid = false;
