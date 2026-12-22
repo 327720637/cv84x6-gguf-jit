@@ -69,6 +69,10 @@ description: CV84X6 4 核 NPU 性能优化方法论、已验证正向提速范�
    - **结论**：**严格禁止**。仅允许零误差无损压缩（如对称格式省去常量零点）。
 4. **对极小固定形状模型硬套动态 JIT**：
    - **架构判断**：当单模型计算量极小且固定形状时（例如极轻量 CV/OCR 小网络），图匹配 + 指令下发与同步往返占比远高于 NPU 实际计算收益；此类场景应先测算 Launch 占比再决定是否采用动态 JIT。
+5. **固件入口 `sg_api_launch_cache_multicore`（真机 No-Go）**：
+   - **实硅证伪**：在现网 CV84X6 固件（`SophonSDK 2.4` `libfirmware_core.so`）上，即使最小 1 核、`bdc_cmd_num=0`（单条 GDMA `DMA_tensor` + `chain_end`、无 `MsgSync`、间隔 10 ms）探测程序，第 0 次调用逐位通过，第 1–3 次即确定性卡死（`GDMA_id=0`、`GDMA_ctrl=0x4000`、10 s mbox 超时）；同一组描述符走 `sg_api_multi_fullnet` 连续运行零失败。
+   - **固件反汇编根因**：`sg_api_launch_cache_multicore_ext` 无条件调用 `tpu_poll()` → `reset_rvti_state()`（软复位 `0x24509004` bit 7）后落回旧版 `nodechip_multi_fullnet_ext`，且遗漏 `tpu_set_base_msg_id`（破坏非零 `base_msg_id` 拓扑）；现网 `libbmrt.so.1.0` 对该符号亦零引用。
+   - **结论**：**严格禁止**接入 `sg_api_launch_cache_multicore`；所有多核发射统一走标准 `sg_api_multi_fullnet`（`0x90000003`），通过零堆分配 `PreparedLaunch`、合并 ION `flush` 与 `kMaxInflight=8` 异步水位线压榨 Host/提交开销。
 
 ---
 
@@ -96,3 +100,7 @@ description: CV84X6 4 核 NPU 性能优化方法论、已验证正向提速范�
   2. **ResNet2D 单发射超级融合与 VAE 极速解码**：纯拓扑自动将连续 `GN1+SiLU -> Conv3x3 [+temb] -> GN2+SiLU -> Conv3x3 + skip/1x1_shortcut` 升级为单次 `MultiFullnetRequest` 发射，配合 `Upsample2D` 硬件融合，实硅 `512×512` SD 1.5 VAE 解码由 `241.03 s` 压降至 **`5.14 s`**（**`46.89×`**），Flux AE VAE `256×256` 解码由 `60.00 s` 压降至 **`1.66 s`**（**`36.14×`**，`512×512` 仅 **`5.25 s`**）。
   3. **设备驻留词表按行 DQ2 查表**：`stable-diffusion.cpp` 将 LLM Text Encoder 词表（如 `Qwen3-4B` 151K 行）放在设备缓冲；`GGML_OP_GET_ROWS` 直接按 token 索引读取目标行（40 KB 替代 1.55 GiB 全表下载），将 `Qwen3-4B` `encode_prompt` 由 `10.33 s` 压降至 **`3.22 s`**（相对同板 CPU `7.01 s` 提速 **`2.18×`**）。
   4. **CPU 基准参数对照提醒**：在 ARM CPU 上测 `stable-diffusion.cpp` 基准时必须使用默认 `--conv-direct auto`（关闭隐式 GEMM），否则手动强制 `--conv-direct on` 会令 CPU 慢 ~2× 导致加速比虚高；NPU 侧开启 `--conv-direct on` 可令后端直配 `GGML_OP_CONV_2D` 取得最优融合效率。
+- **[2026-12-22 / Tier 1 发射效率基础设施（零堆分配 `PreparedLaunch` + 9 类 ION `flush` 合并 + `inflight_` 异步水位线）与 `sg_api_launch_cache_multicore` 真机证伪]**
+  - **优化手段**：① `PreparedLaunch` / `build_multi_fullnet_payload_into()` + `MultiFullnetRequest::reset_keep_capacity()` 消除热路径 `std::vector` 堆分配；② 合并 9 类拆分 ION `flush` ioctl（Dense/MoE 增量 `rope_mask` 3→1/2、Qwen4 `cos+sin` 2→1、SD ResNet `aux_ion` 8→1 & GroupNorm 2→1 & AdaLN-Zero 4→1 & GatedRes/Attn `act_ion` 2→1、MTP/Assistant-MTP `e_in+h_in` 2→1、Vision MLP/Resampler 2–3→1）；③ `BareRuntime` 维护 `inflight_` 状态机（`kMaxInflight=8 < MBOX_DEPTH=16`）+ `AsyncScopeGuard` + 真实 `cv84x6_backend_synchronize()` + `IonBuffer::release()` / `try_materialize_pending_logits()` / Buffer 读写前同步屏障，并在 Whisper `plan.progs` 启用多段异步流水。
+  - **实硅微基准（EVB 200 次连续 `sg_api_multi_fullnet`，同步 vs `kMaxInflight=8` 异步水位线）**：`1-core [0]`（144 B）`160.37 → 77.12 us/op`（**`2.08×`**）、`2-core [0,1]`（288 B）`154.54 → 86.32 us/op`（**`1.79×`**）、`2-core [2,3]`（288 B）`160.44 → 89.63 us/op`（**`1.79×`**）、`4-core [0,1,2,3]`（576 B）`180.89 → 106.95 us/op`（**`1.69×`**）；双 `2-core` 并发 1,000 次压测零失败（`mbox fails=0`）。
+  - **同板交替 A/B 与 `CV84X6_POISON_ION_MIB=1024` 校验**：跨 Dense（`Qwen3.5-4B` `tg32 34.74 t/s`）、Sparse MoE `B=8`（`OLMoE-1B-7B`、`Qwen3.6-35B-A3B` `S_TG 89.45 t/s`）、Whisper（`large-v3-turbo-q5_0` 4 核 `encode 501.9 ms`、1 核 `batchd 315.16 → 302.59 ms` `-4.0%`）与 SD 1.5（`256×256 --conv-direct on` 稳态 `6.11–6.25 s/it`，`vae_decode 1.94 s`）端到端零回退，全部 5 类模型在 `1024 MiB` ION 投毒下输出与基线 SHA-256 100% 逐字节一致；同时于实硅彻底证伪并剔除 `sg_api_launch_cache_multicore`（详见第 3 节第 5 条）。
