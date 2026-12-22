@@ -118,6 +118,8 @@ endif()
 
 if(CV84X6_BUILD_TESTS)
     enable_testing()
+    add_test(NAME test_release_evb_smoke
+             COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_release_evb_smoke.py)
 
     # Compile the runtime directly into the isolated test, never link its
     # fault-injection symbols into cv84x6_runtime or the loadable backend.
@@ -388,5 +390,15 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_compile_options(test_jit_mtp PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME test_jit_mtp
                  COMMAND test_jit_mtp "$<TARGET_FILE:ggml-cv84x6>")
+    endif()
+
+    # The host builds in .github/workflows/ci.yml run the full CTest set.
+    # Do not let a partial upstream build silently drop a required gate.
+    if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND "$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+        foreach(gate IN ITEMS test_ggml_op_parity test_runtime_fault_inject test_release_evb_smoke)
+            if(NOT TEST ${gate})
+                message(FATAL_ERROR "Required CTest gate ${gate} is missing")
+            endif()
+        endforeach()
     endif()
 endif()
