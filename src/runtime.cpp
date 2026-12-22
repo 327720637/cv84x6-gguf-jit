@@ -4,8 +4,10 @@
 
 #include <algorithm>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 // Bare libbmlib multi-core launch, core affinity & per-core sync symbols (ZERO libbmrt dependency)
 extern "C" bm_status_t tpu_kernel_launch_from_multi_cores(
@@ -22,15 +24,26 @@ static_assert(sizeof(bm_device_mem_u64_t) <= 64, "bm_device_mem_u64_t exceeds Io
 
 namespace {
 
-inline bm_device_mem_u64_t& as_bm_mem(uint8_t storage[64]) {
-    return *reinterpret_cast<bm_device_mem_u64_t*>(storage);
-}
-
-inline const bm_device_mem_u64_t& as_bm_mem(const uint8_t storage[64]) {
-    return *reinterpret_cast<const bm_device_mem_u64_t*>(storage);
+inline bm_device_mem_u64_t as_bm_mem(const uint8_t storage[64]) {
+    bm_device_mem_u64_t mem;
+    std::memcpy(&mem, storage, sizeof(mem));
+    return mem;
 }
 
 } // namespace
+
+// Acquired before warmup. Constructor unwinding destroys its local buffers
+// first, and the final IonBuffer retains this owner until after unmap/free.
+struct RuntimeDevice {
+    bm_handle_t handle = nullptr;
+    tpu_kernel_module_t module = nullptr;
+
+    ~RuntimeDevice() {
+        // Only release the module reference. Firmware must stay resident.
+        if (module) tpu_kernel_free_module(handle, module);
+        if (handle) bm_dev_free(handle);
+    }
+};
 
 // ============================================================================
 // IonBuffer
@@ -41,10 +54,9 @@ IonBuffer::~IonBuffer() {
 }
 
 IonBuffer::IonBuffer(IonBuffer&& other) noexcept
-    : handle_(other.handle_), dev_addr_(other.dev_addr_), size_(other.size_),
+    : device_(std::move(other.device_)), dev_addr_(other.dev_addr_), size_(other.size_),
       mapped_ptr_(other.mapped_ptr_) {
     std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
-    other.handle_ = nullptr;
     other.dev_addr_ = 0;
     other.size_ = 0;
     other.mapped_ptr_ = nullptr;
@@ -54,12 +66,11 @@ IonBuffer::IonBuffer(IonBuffer&& other) noexcept
 IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
     if (this != &other) {
         release();
-        handle_ = other.handle_;
+        device_ = std::move(other.device_);
         dev_addr_ = other.dev_addr_;
         size_ = other.size_;
         mapped_ptr_ = other.mapped_ptr_;
         std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
-        other.handle_ = nullptr;
         other.dev_addr_ = 0;
         other.size_ = 0;
         other.mapped_ptr_ = nullptr;
@@ -70,10 +81,10 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
 
 void IonBuffer::release() {
     unmap();
-    if (handle_ != nullptr && size_ > 0) {
-        bm_free_device_u64(static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_));
+    if (device_ && size_ > 0) {
+        bm_free_device_u64(device_->handle, as_bm_mem(mem_storage_));
     }
-    handle_ = nullptr;
+    device_.reset();
     dev_addr_ = 0;
     size_ = 0;
     mapped_ptr_ = nullptr;
@@ -85,7 +96,7 @@ void* IonBuffer::map() {
     if (mapped_ptr_ != nullptr) return mapped_ptr_;
     unsigned long long vaddr = 0;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
-    bm_status_t st = bm_mem_mmap_device_mem_u64(static_cast<bm_handle_t>(handle_), &mem, &vaddr);
+    bm_status_t st = bm_mem_mmap_device_mem_u64(device_->handle, &mem, &vaddr);
     if (st != BM_SUCCESS || vaddr == 0) {
         return nullptr;
     }
@@ -94,8 +105,8 @@ void* IonBuffer::map() {
 }
 
 void IonBuffer::unmap() {
-    if (mapped_ptr_ != nullptr && handle_ != nullptr && size_ > 0) {
-        bm_mem_unmap_device_mem_u64(static_cast<bm_handle_t>(handle_), mapped_ptr_,
+    if (mapped_ptr_ != nullptr && device_ && size_ > 0) {
+        bm_mem_unmap_device_mem_u64(device_->handle, mapped_ptr_,
                                     static_cast<unsigned long long>(size_));
     }
     mapped_ptr_ = nullptr;
@@ -110,7 +121,7 @@ void IonBuffer::flush(size_t offset, size_t bytes) {
     if (len == 0) return;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
     bm_status_t st = bm_mem_flush_partial_device_mem_u64(
-        static_cast<bm_handle_t>(handle_), &mem,
+        device_->handle, &mem,
         static_cast<unsigned long long>(start),
         static_cast<unsigned long long>(len));
     if (st != BM_SUCCESS) {
@@ -127,7 +138,7 @@ void IonBuffer::invalidate(size_t offset, size_t bytes) const {
     if (len == 0) return;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
     bm_status_t st = bm_mem_invalidate_partial_device_mem_u64(
-        static_cast<bm_handle_t>(handle_), &mem,
+        device_->handle, &mem,
         static_cast<unsigned long long>(start),
         static_cast<unsigned long long>(len));
     if (st != BM_SUCCESS) {
@@ -147,7 +158,7 @@ void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
         return;
     }
     bm_status_t st = bm_memcpy_s2d_partial_offset_u64(
-        static_cast<bm_handle_t>(handle_), as_bm_mem(mem_storage_),
+        device_->handle, as_bm_mem(mem_storage_),
         const_cast<void*>(src), static_cast<unsigned long long>(bytes),
         static_cast<unsigned long long>(dst_offset));
     if (st != BM_SUCCESS) {
@@ -167,7 +178,7 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
         return;
     }
     bm_status_t st = bm_memcpy_d2s_partial_offset_u64(
-        static_cast<bm_handle_t>(handle_), dst, as_bm_mem(mem_storage_),
+        device_->handle, dst, as_bm_mem(mem_storage_),
         static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(src_offset));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_memcpy_d2s_partial_offset_u64 failed: status=" + std::to_string(st));
@@ -181,7 +192,7 @@ void IonBuffer::copy_from(const IonBuffer& src, size_t dst_offset, size_t src_of
     }
     if (bytes == 0) return;
     bm_status_t st = bm_memcpy_d2d_byte_u64(
-        static_cast<bm_handle_t>(handle_),
+        device_->handle,
         as_bm_mem(mem_storage_), static_cast<unsigned long long>(dst_offset),
         as_bm_mem(src.mem_storage_), static_cast<unsigned long long>(src_offset),
         static_cast<unsigned long long>(bytes));
@@ -212,7 +223,7 @@ void IonBuffer::zero_range(size_t offset, size_t bytes) {
     for (size_t done = 0; done < bytes; done += kChunk) {
         size_t len = std::min(kChunk, bytes - done);
         bm_device_mem_t slice = bm_mem_from_device(dev_addr_ + offset + done, static_cast<unsigned int>(len));
-        bm_status_t st = bm_memset_device(static_cast<bm_handle_t>(handle_), 0, slice);
+        bm_status_t st = bm_memset_device(device_->handle, 0, slice);
         if (st != BM_SUCCESS) {
             throw std::runtime_error("bm_memset_device failed: status=" + std::to_string(st));
         }
@@ -279,7 +290,7 @@ void UploadedCmdBuffer::fill_request(MultiFullnetRequest& req, int active_groups
 // ============================================================================
 
 BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopology& topo)
-    : topo_(topo) {
+    : topo_(topo), device_(std::make_shared<RuntimeDevice>()) {
     validate_core_topology(topo_);
 
     bm_handle_t h = nullptr;
@@ -287,7 +298,7 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
     if (st != BM_SUCCESS || h == nullptr) {
         throw std::runtime_error("bm_dev_request failed: status=" + std::to_string(st));
     }
-    handle_ = h;
+    device_->handle = h;
 
     // Bind physical core affinity [core_start, core_start + num_cores) BEFORE d2d warmup
     // so even single-core d2d warmup executes strictly inside the assigned core slice and
@@ -295,8 +306,6 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
     st = bm_set_core_affinity(h, static_cast<int>(topo_.core_start),
                               static_cast<int>(topo_.num_cores));
     if (st != BM_SUCCESS) {
-        bm_dev_free(h);
-        handle_ = nullptr;
         throw std::runtime_error("bm_set_core_affinity(" + std::to_string(topo_.core_start) +
                                  ", " + std::to_string(topo_.num_cores) +
                                  ") failed: status=" + std::to_string(st));
@@ -313,8 +322,6 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
             st = bm_thread_sync_from_core(h, static_cast<int>(topo_.core_start));
         }
         if (st != BM_SUCCESS) {
-            bm_dev_free(h);
-            handle_ = nullptr;
             throw std::runtime_error("Safe d2d warmup failed: status=" + std::to_string(st));
         }
     }
@@ -326,51 +333,37 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
     tpu_kernel_module_t mod =
         tpu_kernel_load_module_file_key(h, fw_path.c_str(), kFwKey, kFwKeyLen);
     if (mod == nullptr) {
-        bm_dev_free(h);
-        handle_ = nullptr;
         throw std::runtime_error("tpu_kernel_load_module_file_key failed for: " + fw_path);
     }
-    module_ = mod;
+    device_->module = mod;
 
     tpu_kernel_function_t fn = tpu_kernel_get_function(h, mod, "sg_api_multi_fullnet");
     if (fn <= 0) {
-        tpu_kernel_free_module(h, mod);
-        bm_dev_free(h);
-        module_ = nullptr;
-        handle_ = nullptr;
         throw std::runtime_error("tpu_kernel_get_function(sg_api_multi_fullnet) failed");
     }
     func_id_ = static_cast<int32_t>(fn);
 }
 
-BareRuntime::~BareRuntime() {
-    if (handle_ != nullptr) {
-        if (module_ != nullptr) {
-            // ONLY call tpu_kernel_free_module (NEVER tpu_kernel_unload_module!)
-            tpu_kernel_free_module(static_cast<bm_handle_t>(handle_),
-                                   static_cast<tpu_kernel_module_t>(module_));
-            module_ = nullptr;
-        }
-        bm_dev_free(static_cast<bm_handle_t>(handle_));
-        handle_ = nullptr;
-    }
-}
+BareRuntime::~BareRuntime() = default;
 
 IonBuffer BareRuntime::alloc_ion(size_t bytes) {
     if (bytes == 0) {
         throw std::invalid_argument("alloc_ion size must be > 0");
     }
     // Align allocation to 4096 bytes for safe DMA access (full 64-bit size for > 4 GiB KV/weight buffers!)
+    if (bytes > std::numeric_limits<size_t>::max() - 4095u) {
+        throw std::overflow_error("alloc_ion aligned size overflow");
+    }
     size_t alloc_sz = align_up_sz(bytes, 4096u);
     IonBuffer buf;
     bm_device_mem_u64_t mem{};
-    bm_status_t st = bm_malloc_device_byte_u64(static_cast<bm_handle_t>(handle_),
+    bm_status_t st = bm_malloc_device_byte_u64(device_->handle,
                                                &mem, static_cast<unsigned long long>(alloc_sz));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_malloc_device_byte_u64(" + std::to_string(alloc_sz) +
                                  ") failed: status=" + std::to_string(st));
     }
-    buf.handle_ = handle_;
+    buf.device_ = device_;
     buf.size_ = alloc_sz;
     buf.dev_addr_ = static_cast<uint64_t>(bm_mem_get_device_addr_u64(mem));
     std::memcpy(buf.mem_storage_, &mem, sizeof(mem));
@@ -476,7 +469,7 @@ void BareRuntime::launch_async(const std::vector<uint8_t>& payload) {
                                     std::to_string(payload.size()));
     }
     bm_status_t st = tpu_kernel_launch_from_multi_cores(
-        static_cast<bm_handle_t>(handle_),
+        device_->handle,
         static_cast<tpu_kernel_function_t>(func_id_),
         const_cast<uint8_t*>(payload.data()),
         payload.size(),
@@ -500,7 +493,7 @@ void BareRuntime::launch_async(const MultiFullnetRequest& req) {
 
 void BareRuntime::sync() {
     bm_status_t st = bm_thread_sync_from_core(
-        static_cast<bm_handle_t>(handle_), static_cast<int>(topo_.core_start));
+        device_->handle, static_cast<int>(topo_.core_start));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_thread_sync_from_core(" + std::to_string(topo_.core_start) +
                                  ") failed: status=" + std::to_string(st));
@@ -519,14 +512,13 @@ void BareRuntime::launch_sync(const MultiFullnetRequest& req) {
 }
 
 bool BareRuntime::query_ion_memory(size_t& free_bytes, size_t& total_bytes) const {
-    if (!handle_) return false;
     unsigned int n_heaps = 0;
-    if (bm_get_gmem_total_heap_num(static_cast<bm_handle_t>(handle_), &n_heaps) != BM_SUCCESS ||
+    if (bm_get_gmem_total_heap_num(device_->handle, &n_heaps) != BM_SUCCESS ||
         n_heaps == 0) {
         return false;
     }
     bm_heap_stat_byte_t st{};
-    if (bm_get_gmem_heap_stat_byte_by_id(static_cast<bm_handle_t>(handle_), &st, 0) != BM_SUCCESS) {
+    if (bm_get_gmem_heap_stat_byte_by_id(device_->handle, &st, 0) != BM_SUCCESS) {
         return false;
     }
     total_bytes = static_cast<size_t>(st.mem_total);

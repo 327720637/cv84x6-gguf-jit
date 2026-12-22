@@ -23,6 +23,7 @@ option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend pl
 set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsophon installation on EVB")
 set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
 set(CV84X6_LLAMA_BUILD_DIR "" CACHE PATH "Path to llama.cpp build directory (containing bin/libggml-base.so)")
+set(CV84X6_LOGITS_TEST_MODELS "" CACHE STRING "Optional list of local GGUF files for EVB logits readback tests")
 set(CV84X6_GGML_INCLUDE_DIR "" CACHE PATH "Optional override for ggml/include (e.g. standalone whisper.cpp)")
 set(CV84X6_GGML_SRC_DIR "" CACHE PATH "Optional override for ggml/src (containing ggml-backend-impl.h)")
 set(CV84X6_GGML_LIB_DIR "" CACHE PATH "Optional override for directory containing libggml-base.so")
@@ -117,6 +118,16 @@ endif()
 
 if(CV84X6_BUILD_TESTS)
     enable_testing()
+    add_test(NAME test_release_evb_smoke
+             COMMAND python3 -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_release_evb_smoke.py)
+
+    # Compile the runtime directly into the isolated test, never link its
+    # fault-injection symbols into cv84x6_runtime or the loadable backend.
+    add_executable(test_runtime_fault_inject tests/test_runtime_fault_inject.cpp src/runtime.cpp)
+    target_include_directories(test_runtime_fault_inject PRIVATE packaging/ci_bmlib_stub/include)
+    target_link_libraries(test_runtime_fault_inject PRIVATE cv84x6_core)
+    target_compile_options(test_runtime_fault_inject PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_runtime_fault_inject COMMAND test_runtime_fault_inject)
 
     add_executable(host_eval_ref tools/host_eval_ref.cpp)
     target_link_libraries(host_eval_ref PRIVATE cv84x6_core)
@@ -294,6 +305,9 @@ if(CV84X6_BUILD_GGML_BACKEND)
 
     if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND EXISTS "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so")
         add_executable(test_ggml_backend tests/test_ggml_backend.cpp)
+        if(CV84X6_ENABLE_BMLIB)
+            target_compile_definitions(test_ggml_backend PRIVATE CV84X6_ENABLE_BMLIB)
+        endif()
         target_include_directories(test_ggml_backend PRIVATE
             ${CMAKE_CURRENT_SOURCE_DIR}/include
             ${CV84X6_GGML_INCLUDE_DIRS}
@@ -310,6 +324,54 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_compile_options(test_ggml_backend PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME test_ggml_backend
                  COMMAND test_ggml_backend "$<TARGET_FILE:ggml-cv84x6>")
+
+        add_executable(test_ggml_op_parity tests/test_ggml_op_parity.cpp)
+        target_link_libraries(test_ggml_op_parity PRIVATE
+            cv84x6_ggml_plan
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so"
+            "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-cpu.so"
+        )
+        target_compile_options(test_ggml_op_parity PRIVATE -Wall -Wextra -Wpedantic)
+        # A new advertised op or sub-op must have a successful numerical case.
+        set(backend_source "${CMAKE_CURRENT_SOURCE_DIR}/src/ggml_backend_cv84x6.cpp")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${backend_source}")
+        file(READ "${backend_source}" backend_code)
+        string(FIND "${backend_code}" "bool cv84x6_dev_supports_op(" begin)
+        string(FIND "${backend_code}" "bool cv84x6_dev_offload_op(" end)
+        math(EXPR length "${end} - ${begin}")
+        string(SUBSTRING "${backend_code}" ${begin} ${length} support_code)
+        string(REGEX MATCHALL "case GGML_OP_[A-Z0-9_]+|GGML_(GLU|UNARY)_OP_[A-Z0-9_]+" advertised "${support_code}")
+        if(NOT advertised)
+            message(FATAL_ERROR "Cannot determine GGML operations for the parity test")
+        endif()
+        list(TRANSFORM advertised REPLACE "^case " "")
+        list(REMOVE_DUPLICATES advertised)
+        if(CV84X6_ENABLE_BMLIB)
+            list(REMOVE_ITEM advertised GGML_OP_SLEEP)
+            target_compile_definitions(test_ggml_op_parity PRIVATE CV84X6_ENABLE_BMLIB)
+        endif()
+        add_test(NAME test_ggml_op_parity
+                 COMMAND test_ggml_op_parity "$<TARGET_FILE:ggml-cv84x6>" ${advertised})
+
+        if(CV84X6_ENABLE_BMLIB AND CV84X6_LOGITS_TEST_MODELS)
+            add_executable(test_ggml_logits_readback tests/test_ggml_logits_readback.cpp)
+            target_include_directories(test_ggml_logits_readback PRIVATE
+                "${CV84X6_LLAMA_CPP_DIR}/include" ${CV84X6_GGML_INCLUDE_DIRS})
+            target_link_libraries(test_ggml_logits_readback PRIVATE
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libllama.so"
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml.so"
+                "${CV84X6_LLAMA_BUILD_DIR}/bin/libggml-base.so")
+            set(model_index 0)
+            foreach(model IN LISTS CV84X6_LOGITS_TEST_MODELS)
+                math(EXPR model_index "${model_index} + 1")
+                add_test(NAME test_ggml_logits_readback_${model_index}
+                         COMMAND test_ggml_logits_readback "${model}" "${CV84X6_LLAMA_BUILD_DIR}/bin")
+                set_tests_properties(test_ggml_logits_readback_${model_index} PROPERTIES
+                    ENVIRONMENT "GGML_BACKEND_PATH=$<TARGET_FILE:ggml-cv84x6>;CV84X6_GGML_STATS=1"
+                    FAIL_REGULAR_EXPRESSION "fallback=[1-9]" RUN_SERIAL TRUE)
+            endforeach()
+        endif()
 
         add_executable(test_jit_mtp tests/test_jit_mtp.cpp)
         target_include_directories(test_jit_mtp PRIVATE
@@ -328,5 +390,15 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_compile_options(test_jit_mtp PRIVATE -Wall -Wextra -Wpedantic)
         add_test(NAME test_jit_mtp
                  COMMAND test_jit_mtp "$<TARGET_FILE:ggml-cv84x6>")
+    endif()
+
+    # The host builds in .github/workflows/ci.yml run the full CTest set.
+    # Do not let a partial upstream build silently drop a required gate.
+    if(CV84X6_BUILD_TESTS AND CV84X6_LLAMA_BUILD_DIR AND "$ENV{GITHUB_ACTIONS}" STREQUAL "true")
+        foreach(gate IN ITEMS test_ggml_op_parity test_runtime_fault_inject test_release_evb_smoke)
+            if(NOT TEST ${gate})
+                message(FATAL_ERROR "Required CTest gate ${gate} is missing")
+            endif()
+        endforeach()
     endif()
 endif()

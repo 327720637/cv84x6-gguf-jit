@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <stdexcept>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -299,33 +300,29 @@ void GgufFile::close() {
 
 bool GgufFile::open(const std::string& path, std::string* err_msg) {
     close();
-    int fd = ::open(path.c_str(), O_RDONLY);
-    if (fd < 0) {
+    GgufFile file;
+    file.fd_ = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (file.fd_ < 0) {
         if (err_msg) *err_msg = "Failed to open GGUF file: " + path;
         return false;
     }
     struct stat st{};
-    if (::fstat(fd, &st) != 0 || st.st_size < 24) {
-        ::close(fd);
+    if (::fstat(file.fd_, &st) != 0 || st.st_size < 24) {
         if (err_msg) *err_msg = "Invalid or too-small GGUF file: " + path;
         return false;
     }
     size_t fsz = static_cast<size_t>(st.st_size);
-    void* mapped = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, fd, 0);
+    void* mapped = ::mmap(nullptr, fsz, PROT_READ, MAP_PRIVATE, file.fd_, 0);
     if (mapped == MAP_FAILED) {
-        ::close(fd);
         if (err_msg) *err_msg = "mmap failed for GGUF file: " + path;
         return false;
     }
-    fd_ = fd;
-    is_mmap_ = true;
-    data_ = static_cast<const uint8_t*>(mapped);
-    size_ = fsz;
+    file.is_mmap_ = true;
+    file.data_ = static_cast<const uint8_t*>(mapped);
+    file.size_ = fsz;
 
-    if (!parse_buffer(err_msg)) {
-        close();
-        return false;
-    }
+    if (!file.parse_buffer(err_msg)) return false;
+    *this = std::move(file);
     return true;
 }
 
@@ -335,14 +332,12 @@ bool GgufFile::open_memory(std::vector<uint8_t> buffer, std::string* err_msg) {
         if (err_msg) *err_msg = "Buffer too small for GGUF header";
         return false;
     }
-    owned_buf_ = std::move(buffer);
-    is_mmap_ = false;
-    data_ = owned_buf_.data();
-    size_ = owned_buf_.size();
-    if (!parse_buffer(err_msg)) {
-        close();
-        return false;
-    }
+    GgufFile file;
+    file.owned_buf_ = std::move(buffer);
+    file.data_ = file.owned_buf_.data();
+    file.size_ = file.owned_buf_.size();
+    if (!file.parse_buffer(err_msg)) return false;
+    *this = std::move(file);
     return true;
 }
 
@@ -566,6 +561,12 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
         model_cfg_.mrope_interleaved = true;
     }
 
+    // Even an empty tensor name with zero dimensions needs length, rank,
+    // type and offset. Reject impossible counts before reserving memory.
+    if (n_tensors > r.remaining() / 24u) {
+        if (err_msg) *err_msg = "Truncated GGUF tensor table";
+        return false;
+    }
     tensors_.reserve(static_cast<size_t>(n_tensors));
     for (uint64_t i = 0; i < n_tensors; ++i) {
         GgufTensorInfo info;
@@ -593,7 +594,13 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
         info.type = static_cast<GgmlType>(qtype_u32);
 
         uint64_t numel = 1;
-        for (uint64_t d : info.shape) numel *= d;
+        for (uint64_t d : info.shape) {
+            if (d && numel > std::numeric_limits<uint64_t>::max() / d) {
+                if (err_msg) *err_msg = "Tensor element count overflow: " + info.name;
+                return false;
+            }
+            numel *= d;
+        }
         size_t bs = 0, ts = 0;
         try {
             ggml_type_block_info(info.type, bs, ts);
@@ -605,6 +612,10 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
             if (err_msg) *err_msg = "Tensor numel not divisible by block size: " + info.name;
             return false;
         }
+        if (numel / bs > size_ / ts) {
+            if (err_msg) *err_msg = "Tensor size exceeds file: " + info.name;
+            return false;
+        }
         info.nbytes = (numel / bs) * ts;
         tensor_index_[info.name] = tensors_.size();
         tensors_.push_back(std::move(info));
@@ -612,7 +623,8 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
 
     data_start_ = align_up_sz(r.pos(), alignment_);
     for (auto& info : tensors_) {
-        if (data_start_ + info.data_offset + info.nbytes > size_) {
+        if (data_start_ > size_ || info.data_offset > size_ - data_start_ ||
+            info.nbytes > size_ - data_start_ - info.data_offset) {
             if (err_msg) *err_msg = "Tensor data out of file bounds: " + info.name;
             return false;
         }

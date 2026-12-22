@@ -122,7 +122,7 @@ fi
 t1="$(date +%s)"
 echo "[PASS] 2/6 test-backend-sched (${SCHED_PASS}/${SCHED_TOTAL} PASS, 0 FAIL, $((t1 - t0))s)"
 
-# 3. test-backend-sampler (on synthetic vocab=4096 sampler_gqa with llm_fused > 0 and fallback = 0)
+# 3. test-backend-sampler (on synthetic vocab=4096 sampler_gqa with Host Mock matches and no whole-graph fallback)
 t0="$(date +%s)"
 echo "--- [3/6] test-backend-sampler ---"
 python3 "${SCRIPT_DIR}/gen_synthetic_gguf.py" --out-dir "${WORK_TMP}/models" --topologies sampler_gqa
@@ -131,26 +131,14 @@ GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
     timeout -k 5 60 "${LLAMA_BIN}/test-backend-sampler" \
         --model "${WORK_TMP}/models/sampler_gqa.gguf" --device gpu > "${SAMPLER_LOG}" 2>&1
 SAMPLER_SUBTESTS="$(grep -c '^=== test_' "${SAMPLER_LOG}" || true)"
-SAMPLER_STATS_SUMMARY="$(python3 - "${SAMPLER_LOG}" <<'PY'
-import re, sys
-txt = open(sys.argv[1], "r", encoding="utf-8", errors="replace").read()
-pat = re.compile(r"\[cv84x6-ggml-stats\]\s+graphs=(\d+)\s+llm_fused=(\d+)\s+mtp_fused=(\d+)\s+vit_fused=(\d+)\s+fallback=(\d+)")
-lines = pat.findall(txt)
-tot_g = sum(int(m[0]) for m in lines)
-tot_f = sum(int(m[1]) for m in lines)
-tot_fb = sum(int(m[4]) for m in lines)
-unfused = sum(1 for m in lines if int(m[0]) > 0 and int(m[1]) == 0)
-print(f"{len(lines)} {tot_g} {tot_f} {tot_fb} {unfused}")
-PY
-)"
-read -r SAMPLER_STATS_COUNT SAMPLER_TOT_G SAMPLER_TOT_F SAMPLER_TOT_FB SAMPLER_UNFUSED <<< "${SAMPLER_STATS_SUMMARY}"
-if [[ "${SAMPLER_SUBTESTS}" -lt 21 || "${SAMPLER_STATS_COUNT}" -lt 1 || "${SAMPLER_TOT_F}" -lt 1 || "${SAMPLER_TOT_FB}" -ne 0 || "${SAMPLER_UNFUSED}" -ne 0 ]]; then
-    echo "FAIL [test-backend-sampler]: subtests=${SAMPLER_SUBTESTS} stats=${SAMPLER_STATS_COUNT} graphs=${SAMPLER_TOT_G} llm_fused=${SAMPLER_TOT_F} fallback=${SAMPLER_TOT_FB} unfused=${SAMPLER_UNFUSED}" >&2
+if [[ "${SAMPLER_SUBTESTS}" -lt 21 ]] ||
+   ! python3 "${SCRIPT_DIR}/check_ggml_stats.py" host_mock "${SAMPLER_LOG}"; then
+    echo "FAIL [test-backend-sampler]: subtests=${SAMPLER_SUBTESTS}" >&2
     tail -n 40 "${SAMPLER_LOG}" >&2
     exit 1
 fi
 t1="$(date +%s)"
-echo "[PASS] 3/6 test-backend-sampler (${SAMPLER_SUBTESTS}/${SAMPLER_SUBTESTS} subtests PASS, llm_fused=${SAMPLER_TOT_F}, fallback=${SAMPLER_TOT_FB}, $((t1 - t0))s)"
+echo "[PASS] 3/6 test-backend-sampler (${SAMPLER_SUBTESTS}/${SAMPLER_SUBTESTS} subtests PASS, host_mock, fallback=0, $((t1 - t0))s)"
 
 # 4-6. Run test-backend-ops, test-llama-archs, and test-mtmd-model in parallel (isolated TMPDIR & logs)
 OPS_SUP_LOG="${WORK_TMP}/ops_support.log"
