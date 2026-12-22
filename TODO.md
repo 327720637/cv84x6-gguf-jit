@@ -21,9 +21,9 @@
 ## P0：`llama.cpp` 生态全类别模型深度覆盖
 
 ### P0.1 后端健壮性基座、上游自动测试入 CI 与通用兼容雷达
-- [-] 修复 `execute_single_op_fallback()` 与 `supports_op()` 5 处上游单算子契约缺陷（`GGML_OP_ROPE` `op_params` 布局对齐、`GGML_OP_IM2COL` 1D 越界保护、`GGML_OP_FLASH_ATTN_EXT` `kv_rows` 校验、非连续视图/广播声明收紧、Host mock 非空虚拟基址）
-- [-] 将上游 `llama.cpp v1.2.0` 6 套后端插件自动测试（`test-backend-tensor` / `test-backend-sched` / `test-backend-sampler` / `test-backend-ops` / `test-llama-archs` / `test-mtmd-model`）正式并入 `.github/workflows/{ci,release-gate}.yml`
-- [-] 上游化纯标准库、脱敏通用的热门 GGUF 拓扑兼容扫描脚本 `tools/gguf_compat_radar.py`
+- [x] 修复 `execute_single_op_fallback()` 与 `supports_op()` 5 处上游单算子契约缺陷（`GGML_OP_ROPE` `op_params[3]` 对齐、`GGML_OP_IM2COL` 1D/batched 2D 支持、`GGML_OP_FLASH_ATTN_EXT` `kv_rows`/mask 步长/dim-3 广播、`SET_ROWS`/`GET_ROWS`/`MUL_MAT`/`MUL_MAT_ID` 视图与广播修复及 `SSM_CONV`/`GATED_DELTA_NET`/Host `GGML_OP_SLEEP` 补齐；PR #49，EVB 热路径零影响、G4 `fallback=0`）
+- [x] 将上游 `llama.cpp v1.2.0` 6 套后端插件自动测试（`test-backend-tensor` `2/2` / `test-backend-sched` `105/107, 0 FAIL` / `test-backend-sampler` `21/21, fallback=0` / `test-backend-ops` `653/653` / `test-llama-archs` `12/12` 含 `gemma4` & `minicpm5_moe` / `test-mtmd-model` `6/6` 含 `gemma4uv` & `minicpmv4_7`）通过 `tools/run_upstream_plugin_ci.sh`（实跑 `46s`）正式并入 `.github/workflows/{ci,release-gate}.yml`，同时实现 Clang 14 严格 `-Wall -Wextra -Werror` 零告警（PR #49）
+- [x] 上游化纯 Python 3 标准库、通用热门 GGUF 拓扑兼容扫描脚本 `tools/gguf_compat_radar.py`（支持离线 `--local-gguf` 与在线 HF Hub Range `<= 8 MiB` 探测；PR #49）
 
 ### P0.2 双向 Encoder 家族与首批高 ROI 通用拓扑原语
 - [-] **双向 Encoder（BERT / RoBERTa / BGE / ModernBERT / Nomic / Jina Embedding & Reranker）**：

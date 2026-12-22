@@ -13,7 +13,7 @@
 | **G1** | 编译卫生、多编译器与内存安全 | 否（GitHub Actions） | `.github/workflows/ci.yml` | GCC 11 / Clang 14 `-Wall -Wextra -Werror` 告警、越界读写、UB、内存泄漏、AArch64 交叉编译断裂 |
 | **G2** | 离线硬件描述符静态审计 | 否（CTest / CI） | `tests/isa_verifier.{hpp,cpp}` | 256B TPU协处理器 Tag 错位、256 KiB/lane LMEM 越界、1/2/4 核 `MsgSync` 槽位冲突或死锁、45-bit `PatchTable` 残缺 |
 | **G3** | 开源软件 ISA 功能仿真 + 虚拟 NaN 投毒 | 否（CTest / CI） | `tests/isa_emulator.{hpp,cpp}`、`tests/test_isa_verifier_emu.cpp` | 未初始化 LMEM/ION 读脏、越界 DMA、DQ2（W4/W5/W6/W8/2B SymScale & 非 16 对齐尾列）/GLU/GQA/GDN/MoE `GDMA_gather`/HC+QSA+PLE/ViT/MTP 数值回归 |
-| **G4** | 零硬件上游 `llama.cpp` 插件 E2E 回归 | 否（GitHub Actions） | `tools/gen_synthetic_gguf.py`、`tools/run_llama_e2e_ci.sh` | 插件动态加载失败、GGML Backend API v3 符号断链、图匹配退化（`fallback>0`）、跨请求非确定性、非法 `CV84X6_CORE_LIST` 静默降级、不支持量化（`Q2_K`）崩溃 |
+| **G4** | 零硬件上游 `llama.cpp` 插件 E2E + 6 套官方后端测试 | 否（GitHub Actions） | `tools/gen_synthetic_gguf.py`、`tools/run_llama_e2e_ci.sh`、`tools/run_upstream_plugin_ci.sh` | 插件动态加载失败、GGML Backend API v3 符号断链、图匹配退化（`fallback>0`）、单算子 `op_params`/广播/视图回归、多后端调度器与采样链不兼容、核心架构/多模态投影器回归 |
 | **G5** | Ubuntu 22.04 `arm64` QEMU 容器双 `.deb` 验收 | 否（GitHub Actions + Docker QEMU） | `packaging/test_debs_qemu.sh`、`packaging/build_debs.sh` | `.deb` 依赖缺失、`RUNPATH`/`OpenSSL 3.0` 断链、`preinst` 命令冲突拦截失效、零 env 登录 Shell 环境变量丢失、`dlopen` 符号解析失败、`apt purge` 误删 `/data/llama-data` |
 | **G6** | 仓库合规、卫生与 22 符号 ABI 白名单 | 否（GitHub Actions） | `tools/ci_compliance_check.sh`、`packaging/ci_bmlib_stub/` | `VERSION` 与 Tag 不一致、模型名硬编码、本地路径/私网 IP/凭据/内部单号泄露、意外引入 `libbmrt.so`/`libgomp.so` 或越权 `libbmlib` 符号、CI stub 渗入 `.deb` |
 | **G7** | 极简实硅终审（随机算子 Fuzz + 轻量双架构真机冒烟） | **是（发版前 1–5 分钟）** | `tools/cv84x6_silicon_fuzz.cpp`、`tools/release_evb_smoke.sh` | 真机固件/DMA/缓存一致性异常、1/2/4 核物理绑核实硅故障、1024 MiB 真实 ION 脏显存回归、双 `.deb` 真机安装与 `:8000` 服务共存回归、性能断崖 |
@@ -26,7 +26,7 @@
 
 每次 PR 与推送至 `main` 均在 `ubuntu-22.04` Runner 上自动执行：
 1. **GCC 11 Release（`-Wall -Wextra -Werror`）+ 全量 CTest（11/11）**；
-2. **Clang 14 Release（`-Wall -Wextra -Werror -Wno-error=unused-function`）+ 全量 CTest（11/11）**；
+2. **Clang 14 Release（严格 `-Wall -Wextra -Werror`，0 告警）+ 全量 CTest（11/11）**；
 3. **GCC 11 Debug ASan + UBSan + LSan（`-Wall -Wextra -Werror`）+ 全量 CTest（11/11）**，要求 **0 泄漏、0 UB**；
 4. **AArch64 交叉编译（`-Wall -Wextra -Werror`）**：基于零专有代码的 22 符号洁净链接桩 `packaging/ci_bmlib_stub/` 构建板端 `libggml-cv84x6.so`，验证无需任何私有 SDK 即可在公网 CI 完成完整 `CV84X6_ENABLE_BMLIB=ON` 编译与链接。
 
@@ -71,7 +71,20 @@
 LLAMA_BUILD_DIR=/path/to/llama-build-host \
 CV84X6_BUILD_DIR=./build-rel \
 bash tools/run_llama_e2e_ci.sh
+
+# 上游 llama.cpp v1.2.0 6 套官方后端插件自动测试（约 36–46s）
+LLAMA_BUILD_DIR=/path/to/llama-build-host \
+CV84X6_BUILD_DIR=./build-rel \
+bash tools/run_upstream_plugin_ci.sh
 ```
+
+**上游 6 套官方后端插件自动测试（`tools/run_upstream_plugin_ci.sh`，CI 实测 `~46s`）**：
+1. `test-backend-tensor`：Buffer/对齐/拷贝契约（`2/2 backends passed`）；
+2. `test-backend-sched`：多后端图切分与调度器协同（`105/107 PASS, 0 FAIL`，优先于并行测试运行避免线程争用）；
+3. `test-backend-sampler`：在合成 `sampler_gqa`（`vocab=4096`）上跑全 21 项采样链测试（`21/21 PASS, llm_fused > 0, fallback = 0`）；
+4. `test-backend-ops`：`support` 全矩阵 + 轻量核心算子白名单（`RMS_NORM,ROPE,SOFT_MAX,SWIGLU,GEGLU,GEGLU_ERF,GET_ROWS,SET_ROWS`，`653/653 PASS`）；
+5. `test-llama-archs`：12 款核心 LLM 架构零权重假图验证（覆盖 `llama` Dense/MoE、`qwen2`/`qwen3`/`qwen3moe`/`qwen35`/`qwen35moe`、`gemma4` Dense/MoE、`olmoe`、`minicpm5_moe`、`nanbeige`，`12/12 PASS`）；
+6. `test-mtmd-model`：6 款多模态视觉投影器图匹配验证（覆盖 `mlp`、`qwen2vl_merger`、`qwen2.5vl_merger`、`qwen3vl_merger`、`gemma4uv`、`minicpmv4_7`，`6/6 OK`）。
 
 ### 2.5 G5：Ubuntu 22.04 `linux/arm64` QEMU 容器双 `.deb` 全生命周期验收（`packaging/test_debs_qemu.sh`）
 
@@ -111,7 +124,7 @@ bash tools/ci_compliance_check.sh --mode release --tag v1.0.0 \
 ## 3. GitHub Actions 双 Workflow 运行机制
 
 1. **`.github/workflows/ci.yml`（日常 PR 与 `main` 推送自动触发）**：
-   - Job 1 `G1/G2/G3/G4 Host GCC + Clang + Sanitizers`：构建/复用缓存的上游 `llama.cpp v1.2.0`（含 `llama-cli`、`llama-server`、`llama-bench`、`llama-batched-bench`、`llama-embedding`）→ GCC Release `-Werror` 11/11 CTest → Clang 14 Release `-Werror` 11/11 CTest → GCC Debug ASan/UBSan/LSan `-Werror` 11/11 CTest → G4 `tools/run_llama_e2e_ci.sh`。
+   - Job 1 `G1/G2/G3/G4 Host GCC + Clang + Sanitizers`：构建/复用缓存的上游 `llama.cpp v1.2.0`（含 5 个 CLI/基准工具 + 6 个上游后端插件测试目标）→ GCC Release `-Werror` 11/11 CTest → Clang 14 严格 `-Werror` 11/11 CTest → GCC Debug ASan/UBSan/LSan `-Werror` 11/11 CTest → G4 `tools/run_llama_e2e_ci.sh` → 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh`。
    - Job 2 `G1/G6 AArch64 Cross-Compile (-Werror) + ABI & Compliance Gate`：构建 22 符号桩 → 交叉编译 `libggml-cv84x6.so` → 执行 `tools/ci_compliance_check.sh --mode pr --plugin`。
 2. **`.github/workflows/release-gate.yml`（推送 `v*` Tag 或手动 `workflow_dispatch` 触发）**：
    - Job 1 `G1–G4 + G6 Host Build, Sanitizers & Compliance`：全套宿主机门禁 + Release Tag 与 `VERSION` 一致性校验。
