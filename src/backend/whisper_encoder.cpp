@@ -169,7 +169,8 @@ ggml_status execute_matched_conv1d_stem(BackendContext& ctx, const MatchedConv1d
                                  static_cast<uint64_t>(plan.stage0_padding) * C_in_pad * sizeof(uint16_t);
     plan.act_ion.upload(x0_bf16.data(), x0_bf16.size() * sizeof(uint16_t), x0_data_off);
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({plan.weights_ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
@@ -526,16 +527,26 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
         plan.act_ion.upload(in_bf16.data(), in_bf16.size() * sizeof(uint16_t), plan.off_in_lc);
     }
 
-    for (const auto& prog : plan.progs) {
-        MultiFullnetRequest req;
-        req.inputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-        req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-        req.inputs.push_back({plan.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
-        req.inputs.push_back({plan.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
-        req.outputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-        prog.fill_request(req);
-        rt->launch_sync(req);
-        ctx.stats.multi_fullnet_launches++;
+    {
+        AsyncScopeGuard async_guard(*rt);
+        MultiFullnetRequest& req = ctx.launch_req;
+        for (size_t pi = 0; pi < plan.progs.size(); ++pi) {
+            req.reset_keep_capacity();
+            req.inputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+            req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+            req.inputs.push_back({plan.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+            req.inputs.push_back({plan.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
+            req.outputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+            plan.progs[pi].fill_request(req);
+            if (pi + 1u < plan.progs.size()) {
+                rt->launch_async(req);
+            } else {
+                rt->launch_sync(req);
+            }
+            ctx.stats.multi_fullnet_launches++;
+        }
+        rt->sync_if_inflight();
+        async_guard.dismiss();
     }
 
     const size_t enc_elems = static_cast<size_t>(g.S) * g.hidden_size;

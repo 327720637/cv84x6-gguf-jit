@@ -524,7 +524,8 @@ ggml_status execute_matched_encdec_decoder(BackendContext& ctx, const MatchedEnc
 
     // 3. Single 1/2/4-Core NPU Launch!
     const auto t_dec_2 = std::chrono::steady_clock::now();
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({entry.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({ws.self_kv.k_ion.device_addr(), make_tagged_addr(5u, 0), 0});
     req.inputs.push_back({ws.self_kv.v_ion.device_addr(), make_tagged_addr(6u, 0), 0});

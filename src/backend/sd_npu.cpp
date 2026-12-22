@@ -46,6 +46,18 @@ SdRuntimeState::get_or_build_program(BareRuntime& rt, uint64_t key, bool mmap,
     return ins.first->second;
 }
 
+void stage_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap) {
+    if (n == 0) return;
+    uint8_t* p = mmap ? static_cast<uint8_t*>(ion.map()) : nullptr;
+    if (p) {
+        f32_to_bf16_vec(src, reinterpret_cast<uint16_t*>(p + off), n);
+    } else {
+        std::vector<uint16_t> tmp(n);
+        f32_to_bf16_vec(src, tmp.data(), n);
+        ion.upload(tmp.data(), n * sizeof(uint16_t), off);
+    }
+}
+
 void upload_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap) {
     if (n == 0) return;
     uint8_t* p = mmap ? static_cast<uint8_t*>(ion.map()) : nullptr;
@@ -56,6 +68,17 @@ void upload_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n
         std::vector<uint16_t> tmp(n);
         f32_to_bf16_vec(src, tmp.data(), n);
         ion.upload(tmp.data(), n * sizeof(uint16_t), off);
+    }
+}
+
+void stage_f32_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap) {
+    if (n == 0) return;
+    const size_t bytes = n * sizeof(float);
+    uint8_t* p = mmap ? static_cast<uint8_t*>(ion.map()) : nullptr;
+    if (p) {
+        std::memcpy(p + off, src, bytes);
+    } else {
+        ion.upload(src, bytes, off);
     }
 }
 
@@ -84,7 +107,7 @@ void download_bf16_from_ion(IonBuffer& ion, uint64_t off, float* dst, size_t n, 
     }
 }
 
-void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap) {
+void stage_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap) {
     if (n == 0) return;
     if (mmap && src && src->type == GGML_TYPE_F32 && ggml_is_contiguous(src)) {
         const ggml_tensor* base = src->view_src ? src->view_src : src;
@@ -103,7 +126,6 @@ void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src,
                         bctx->ion.invalidate(src_off, n * sizeof(float));
                         f32_to_bf16_vec(reinterpret_cast<const float*>(sp + src_off),
                                         reinterpret_cast<uint16_t*>(dp + off), n);
-                        ion.flush(off, n * sizeof(uint16_t));
                         return;
                     }
                 }
@@ -111,7 +133,15 @@ void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src,
         }
     }
     auto v = fetch_tensor_as_f32_flat(src);
-    upload_bf16_to_ion(ion, off, v.data(), n, mmap);
+    stage_bf16_to_ion(ion, off, v.data(), n, mmap);
+}
+
+void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap) {
+    if (n == 0) return;
+    stage_tensor_as_bf16(ion, off, src, n, mmap);
+    if (mmap && ion.is_mapped()) {
+        ion.flush(off, n * sizeof(uint16_t));
+    }
 }
 
 void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_tensor* dst, size_t n, bool mmap) {

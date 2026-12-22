@@ -166,7 +166,8 @@ ggml_status execute_matched_cross_kv(BackendContext& ctx, const MatchedCrossKvGr
         plan.act_ion.upload(enc_bf16.data(), enc_bf16.size() * sizeof(uint16_t), plan.off_enc_in);
     }
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({plan.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});

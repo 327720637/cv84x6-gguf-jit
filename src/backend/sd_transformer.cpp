@@ -44,10 +44,13 @@ bool SegmentRun::adaln() {
     if (cfg.has_bias) { cfg.offset_bias = aoff; aoff += align_up_sz(H * sizeof(float), 256u); }
 
     auto& aux_ion = st.ensure_aux_ion(*rt, aoff, mmap);
-    upload_f32_to_ion(aux_ion, cfg.offset_scale, fetch_tensor_as_f32_flat(seg.adaln_scale).data(), mod_elems, mmap);
-    if (cfg.has_shift) upload_f32_to_ion(aux_ion, cfg.offset_shift, fetch_tensor_as_f32_flat(seg.adaln_shift).data(), mod_elems, mmap);
-    if (cfg.has_weight) upload_f32_to_ion(aux_ion, cfg.offset_weight, fetch_tensor_as_f32_flat(seg.adaln_norm_w).data(), H, mmap);
-    if (cfg.has_bias) upload_f32_to_ion(aux_ion, cfg.offset_bias, fetch_tensor_as_f32_flat(seg.adaln_norm_b).data(), H, mmap);
+    stage_f32_to_ion(aux_ion, cfg.offset_scale, fetch_tensor_as_f32_flat(seg.adaln_scale).data(), mod_elems, mmap);
+    if (cfg.has_shift) stage_f32_to_ion(aux_ion, cfg.offset_shift, fetch_tensor_as_f32_flat(seg.adaln_shift).data(), mod_elems, mmap);
+    if (cfg.has_weight) stage_f32_to_ion(aux_ion, cfg.offset_weight, fetch_tensor_as_f32_flat(seg.adaln_norm_w).data(), H, mmap);
+    if (cfg.has_bias) stage_f32_to_ion(aux_ion, cfg.offset_bias, fetch_tensor_as_f32_flat(seg.adaln_norm_b).data(), H, mmap);
+    if (mmap && aoff > 0 && aux_ion.is_mapped()) {
+        aux_ion.flush(0, static_cast<size_t>(aoff));
+    }
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &cfg.eps, sizeof(eps_bits));
@@ -63,7 +66,8 @@ bool SegmentRun::adaln() {
         emit_adaln_zero_4core(cmd, cfg);
     });
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
     req.inputs.push_back({aux_ion.device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
     req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
@@ -98,8 +102,12 @@ bool SegmentRun::gated_residual() {
     cfg.offset_output = off; off += align_up_sz(elems * 2u, 256u);
 
     auto& act_ion = st.ensure_act_ion(*rt, off, mmap);
-    upload_tensor_as_bf16(act_ion, cfg.offset_residual, seg.gres_residual, elems, mmap);
-    upload_tensor_as_bf16(act_ion, cfg.offset_x, seg.input, elems, mmap);
+    stage_tensor_as_bf16(act_ion, cfg.offset_residual, seg.gres_residual, elems, mmap);
+    stage_tensor_as_bf16(act_ion, cfg.offset_x, seg.input, elems, mmap);
+    if (mmap && elems > 0 && act_ion.is_mapped()) {
+        const size_t span = static_cast<size_t>(cfg.offset_x - cfg.offset_residual) + elems * sizeof(uint16_t);
+        act_ion.flush(static_cast<size_t>(cfg.offset_residual), span);
+    }
 
     const size_t g_elems = cfg.per_token_gate ? elems : static_cast<size_t>(H);
     auto& aux_ion = st.ensure_aux_ion(*rt, g_elems * sizeof(float), mmap);
@@ -113,7 +121,8 @@ bool SegmentRun::gated_residual() {
         emit_gated_residual_4core(cmd, cfg);
     });
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
     req.inputs.push_back({aux_ion.device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
     req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
@@ -217,8 +226,12 @@ bool SegmentRun::attention() {
                             vb + (static_cast<size_t>(h) * S_kv + s) * D, D * sizeof(float));
             }
         }
-        upload_bf16_to_ion(act_ion, off_k, k_tok.data(), kv_b_elems, mmap);
-        upload_bf16_to_ion(act_ion, off_v, v_tok.data(), kv_b_elems, mmap);
+        stage_bf16_to_ion(act_ion, off_k, k_tok.data(), kv_b_elems, mmap);
+        stage_bf16_to_ion(act_ion, off_v, v_tok.data(), kv_b_elems, mmap);
+        if (mmap && kv_b_elems > 0 && act_ion.is_mapped()) {
+            const size_t span = static_cast<size_t>(off_v - off_k) + kv_b_elems * sizeof(uint16_t);
+            act_ion.flush(static_cast<size_t>(off_k), span);
+        }
 
         for (uint32_t q0 = 0; q0 < S_q; q0 += q_chunk_cap) {
             const uint32_t cur_sq = std::min(q_chunk_cap, S_q - q0);
@@ -261,7 +274,8 @@ bool SegmentRun::attention() {
                                   static_cast<size_t>(cur_sq) * sp_max.s_kv_pad, mmap);
             }
 
-            MultiFullnetRequest req;
+            MultiFullnetRequest& req = ctx.launch_req;
+            req.reset_keep_capacity();
             req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
             req.inputs.push_back({aux_ion.device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
             req.outputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
@@ -363,7 +377,8 @@ bool SegmentRun::linear() {
             }
         });
 
-        MultiFullnetRequest req;
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
         req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
         req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
         if (aux_ptr) req.inputs.push_back({aux_ptr->device_addr(), make_tagged_addr(kTagSdAux, 0), 0});
@@ -453,7 +468,8 @@ bool SegmentRun::linear() {
             }
         });
 
-        MultiFullnetRequest req;
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
         req.inputs.push_back({act_ion.device_addr(), make_tagged_addr(kTagSdAct, 0), 0});
         req.inputs.push_back({w_ion->device_addr(), make_tagged_addr(kTagSdWeight, 0), 0});
         if (aux_ptr) req.inputs.push_back({aux_ptr->device_addr(), make_tagged_addr(kTagSdAux, 0), 0});

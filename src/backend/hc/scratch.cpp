@@ -144,8 +144,11 @@ void HcRequest::prepare_scratch() {
             uint8_t* rp = static_cast<uint8_t*>(ctx.rope_mask_ion.map());
             std::memcpy(rp + scratch.rope.cos_off, hcos.data(), cs_bytes);
             std::memcpy(rp + scratch.rope.sin_off, hsin.data(), cs_bytes);
-            ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.cos_off), cs_bytes);
-            ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.sin_off), cs_bytes);
+            const size_t c_off = static_cast<size_t>(scratch.rope.cos_off);
+            const size_t s_off = static_cast<size_t>(scratch.rope.sin_off);
+            const size_t lo = std::min(c_off, s_off);
+            const size_t hi = std::max(c_off, s_off) + cs_bytes;
+            ctx.rope_mask_ion.flush(lo, hi - lo);
         } else {
             ctx.rope_mask_ion.upload(hcos.data(), cs_bytes, static_cast<size_t>(scratch.rope.cos_off));
             ctx.rope_mask_ion.upload(hsin.data(), cs_bytes, static_cast<size_t>(scratch.rope.sin_off));

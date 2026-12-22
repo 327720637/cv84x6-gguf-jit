@@ -107,27 +107,19 @@ size_t CachedLlmPlan::launch_prefill(BareRuntime& rt, MultiFullnetRequest& req, 
         rt.launch_sync(req);
         return 1;
     }
-    size_t pending = 0;
+    AsyncScopeGuard async_guard(rt);
     const auto inputs = req.inputs;
-    try {
-        for (size_t i = 0; i < runs.size(); ++i) {
-            if (!layer_bases.empty()) {
-                const auto& base = layer_bases.at(i);
-                for (size_t j = 0; j < inputs.size(); ++j)
-                    req.inputs[j].user_addr = inputs[j].user_addr + base[extract_tag(inputs[j].compiled_addr)];
-            }
-            runs[i]->fill_request(req);
-            rt.launch_async(req);
-            if (++pending == 8) {
-                pending = 0;
-                rt.sync();
-            }
+    for (size_t i = 0; i < runs.size(); ++i) {
+        if (!layer_bases.empty()) {
+            const auto& base = layer_bases.at(i);
+            for (size_t j = 0; j < inputs.size(); ++j)
+                req.inputs[j].user_addr = inputs[j].user_addr + base[extract_tag(inputs[j].compiled_addr)];
         }
-    } catch (...) {
-        if (pending) rt.sync();
-        throw;
+        runs[i]->fill_request(req);
+        rt.launch_async(req);
     }
-    if (pending) rt.sync();
+    rt.sync_if_inflight();
+    async_guard.dismiss();
     return runs.size();
 }
 

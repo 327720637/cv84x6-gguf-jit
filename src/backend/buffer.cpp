@@ -178,6 +178,9 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     uint64_t off = ctx->offset_of(tensor) + offset;
     if (size == 0) return;
 #ifdef CV84X6_ENABLE_BMLIB
+    if (ctx->dev_ctx && ctx->dev_ctx->rt) {
+        ctx->dev_ctx->rt->sync_if_inflight();
+    }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->half_terms.reset();
@@ -250,6 +253,11 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
 
+#ifdef CV84X6_ENABLE_BMLIB
+    if (ctx->dev_ctx && ctx->dev_ctx->rt) {
+        ctx->dev_ctx->rt->sync_if_inflight();
+    }
+#endif
     const uint64_t base_off = ctx->offset_of(tensor);
 
 #ifdef CV84X6_ENABLE_BMLIB
@@ -467,6 +475,9 @@ void cv84x6_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* t
     if (size == 0) return;
     const uint64_t base_off = ctx->offset_of(tensor);
 #ifdef CV84X6_ENABLE_BMLIB
+    if (ctx->dev_ctx && ctx->dev_ctx->rt) {
+        ctx->dev_ctx->rt->sync_if_inflight();
+    }
     const size_t rel = tensor->view_src ? tensor->view_offs : 0;
     if (try_materialize_pending_logits(ctx, base_off - rel, data, rel + offset, size)) {
         return;
@@ -642,6 +653,8 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     if (sctx == dctx && soff < doff + nbytes && doff < soff + nbytes) return false;
 #ifdef CV84X6_ENABLE_BMLIB
     if (!sctx->ion.valid() || !dctx->ion.valid()) return false;
+    if (sctx->dev_ctx && sctx->dev_ctx->rt) sctx->dev_ctx->rt->sync_if_inflight();
+    if (dctx->dev_ctx && dctx->dev_ctx->rt) dctx->dev_ctx->rt->sync_if_inflight();
     {
         // Lazy logits may still reside in another ION allocation. Let the
         // normal tensor read path materialize them outside the buffer lock.
@@ -715,6 +728,9 @@ namespace {
 void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
 #ifdef CV84X6_ENABLE_BMLIB
+    if (ctx->dev_ctx && ctx->dev_ctx->rt) {
+        ctx->dev_ctx->rt->sync_if_inflight();
+    }
     if (value == 0 && ctx->ion.valid()) {
         ctx->ion.zero();
     } else if (ctx->ion.valid()) {

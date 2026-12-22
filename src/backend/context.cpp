@@ -42,6 +42,7 @@ void BackendContext::begin_logits_generation() {
 
 void BackendContext::ensure_ion(IonBuffer& buf, size_t need, ScratchPolicy policy) {
     if (!buf.valid() || buf.size() < need) {
+        dev_ctx->rt->sync_if_inflight();
         buf = dev_ctx->rt->alloc_ion(need);
         if (opt_mmap_ion) buf.map();
         buf.zero();

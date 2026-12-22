@@ -12,9 +12,12 @@ inline uint64_t hash_mix(uint64_t h, uint64_t v) noexcept {
 }
 
 void upload_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
+void stage_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
 void upload_f32_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
+void stage_f32_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
 void download_bf16_from_ion(IonBuffer& ion, uint64_t off, float* dst, size_t n, bool mmap);
 void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap);
+void stage_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap);
 void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_tensor* dst, size_t n, bool mmap);
 
 struct SegmentRun {

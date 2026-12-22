@@ -214,6 +214,9 @@ struct BackendContext {
 #endif
 
     // Reusable host scratch buffers (zero per-token heap churn!)
+#ifdef CV84X6_ENABLE_BMLIB
+    MultiFullnetRequest launch_req;
+#endif
     std::vector<float> host_f32_in;
     std::vector<uint16_t> host_bf16_in;
     std::vector<uint16_t> host_bf16_h_in;

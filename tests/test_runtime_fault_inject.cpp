@@ -5,14 +5,18 @@
 #include "test_framework.hpp"
 
 #include <array>
+#include <cstdlib>
+#include <cstring>
 #include <limits>
 #include <utility>
+#include <vector>
 
 struct bm_context {};
 
 namespace {
 
-enum class Fault { none, request, affinity, first_alloc, second_alloc, copy, sync, load, lookup, map };
+enum class Fault { none, request, affinity, first_alloc, second_alloc, copy, sync, load, lookup, map,
+                   launch };
 
 struct Driver {
     Fault fail = Fault::none;
@@ -25,6 +29,15 @@ struct Driver {
     unsigned releases = 0;
     unsigned attempts = 0;
     unsigned errors = 0;
+    unsigned sync_calls = 0;
+    unsigned launch_calls = 0;
+    tpu_kernel_function_t last_launch_fn = 0;
+    size_t last_launch_size = 0;
+    std::vector<uint8_t> last_launch_bytes;
+    bool allow_launch = false;
+    bool fail_sync_on_launch_drain = false;
+    unsigned sync_before_unmap_count = 0;
+    unsigned sync_before_free_count = 0;
     std::array<bool, 8> buffers{};
     std::array<unsigned char, 4096> page{};
     bool mapped = false;
@@ -38,6 +51,8 @@ struct Driver {
         ASSERT_TRUE(!live && !module && !mapped);
     }
 } driver;
+
+constexpr tpu_kernel_function_t kFnMultiFullnet = 1;
 
 } // namespace
 
@@ -78,6 +93,7 @@ void bm_free_device_u64(bm_handle_t h, bm_device_mem_u64_t mem) {
     driver.handle(h);
     auto& live = driver.buffers.at(mem.opaque[0]);
     driver.check(live && !driver.mapped);
+    driver.sync_before_free_count = driver.sync_calls;
     live = false;
     ++driver.releases;
 }
@@ -91,6 +107,7 @@ bm_status_t bm_memcpy_d2d_byte_u64(bm_handle_t h, bm_device_mem_u64_t dst, unsig
 
 bm_status_t bm_thread_sync_from_core(bm_handle_t h, int) {
     driver.handle(h);
+    ++driver.sync_calls;
     return driver.fail == Fault::sync ? BM_ERR_FAILURE : BM_SUCCESS;
 }
 
@@ -105,7 +122,7 @@ tpu_kernel_module_t tpu_kernel_load_module_file_key(bm_handle_t h, const char*, 
 tpu_kernel_function_t tpu_kernel_get_function(bm_handle_t h, tpu_kernel_module_t module, const char*) {
     driver.handle(h);
     driver.check(driver.module && module == &driver.module);
-    return driver.fail == Fault::lookup ? -1 : 1;
+    return driver.fail == Fault::lookup ? -1 : kFnMultiFullnet;
 }
 
 bm_status_t tpu_kernel_free_module(bm_handle_t h, tpu_kernel_module_t module) {
@@ -127,6 +144,7 @@ bm_status_t bm_mem_mmap_device_mem_u64(bm_handle_t h, bm_device_mem_u64_t*, unsi
 bm_status_t bm_mem_unmap_device_mem_u64(bm_handle_t h, void* ptr, unsigned long long) {
     driver.handle(h);
     driver.check(driver.mapped && ptr == driver.page.data());
+    driver.sync_before_unmap_count = driver.sync_calls;
     driver.mapped = false;
     return BM_SUCCESS;
 }
@@ -147,8 +165,19 @@ bm_status_t bm_memcpy_s2d_partial_offset_u64(bm_handle_t, bm_device_mem_u64_t, v
                                              unsigned long long) { return BM_ERR_FAILURE; }
 bm_status_t bm_memcpy_d2s_partial_offset_u64(bm_handle_t, void*, bm_device_mem_u64_t, unsigned long long,
                                              unsigned long long) { return BM_ERR_FAILURE; }
-bm_status_t tpu_kernel_launch_from_multi_cores(bm_handle_t, tpu_kernel_function_t, void*, size_t,
-                                              int, int) { return BM_ERR_FAILURE; }
+bm_status_t tpu_kernel_launch_from_multi_cores(bm_handle_t h, tpu_kernel_function_t fn, void* args, size_t size,
+                                              int group_num, int block_num) {
+    driver.handle(h);
+    if (!driver.allow_launch || driver.fail == Fault::launch) return BM_ERR_FAILURE;
+    driver.check(group_num == 1 && (block_num == 1 || block_num == 2 || block_num == 4));
+    driver.check(args != nullptr && size > 0 && (size % 4u) == 0);
+    ++driver.launch_calls;
+    driver.last_launch_fn = fn;
+    driver.last_launch_size = size;
+    const auto* raw = static_cast<const uint8_t*>(args);
+    driver.last_launch_bytes.assign(raw, raw + size);
+    return BM_SUCCESS;
+}
 } // extern "C"
 
 static void inject(Fault fault, unsigned expected_allocations) {
@@ -243,6 +272,149 @@ TEST_CASE(normal_unwind) {
         cv84x6::BareRuntime runtime;
         cv84x6::IonBuffer buffer(runtime.alloc_ion(4096));
         ASSERT_TRUE(buffer.valid());
+    }
+    driver.verify();
+}
+
+static cv84x6::MultiFullnetRequest make_valid_launch_req(uint32_t num_cores) {
+    cv84x6::MultiFullnetRequest req;
+    req.num_cores = num_cores;
+    req.inputs = {
+        {0x1010000000ULL, cv84x6::make_tagged_addr(4, 0), 0},
+        {0x1020000000ULL, cv84x6::make_tagged_addr(9, 0), 0},
+        {0x1030000000ULL, cv84x6::make_tagged_addr(10, 0), 0},
+    };
+    req.outputs = {
+        {0x1040000000ULL, cv84x6::make_tagged_addr(12, 0), 0},
+    };
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        req.bdc_cmd_addrs[c] = 0x1050000080ULL + c * 0x1000ULL;
+        req.gdma_cmd_addrs[c] = 0x1060000080ULL + c * 0x1000ULL;
+        req.cmd_groups[c] = {{100 + static_cast<int32_t>(c), 200 + static_cast<int32_t>(c), 4096u, 8192u}};
+    }
+    return req;
+}
+
+static uint64_t rd_u64(const uint8_t* p) {
+    uint64_t v = 0;
+    std::memcpy(&v, p, 8);
+    return v;
+}
+
+TEST_CASE(prepared_launch_zero_alloc_and_patch) {
+    const auto req = make_valid_launch_req(4u);
+
+    // Zero-temp-vector build_multi_fullnet_payload_into matches build_multi_fullnet_payload & reuses capacity
+    std::vector<uint8_t> scratch;
+    cv84x6::build_multi_fullnet_payload_into(req, scratch);
+    const auto legacy = cv84x6::build_multi_fullnet_payload(req);
+    ASSERT_EQ(scratch.size(), legacy.size());
+    ASSERT_TRUE(std::memcmp(scratch.data(), legacy.data(), scratch.size()) == 0);
+    const uint8_t* ptr0 = scratch.data();
+    cv84x6::build_multi_fullnet_payload_into(req, scratch);
+    ASSERT_EQ(scratch.data(), ptr0);
+
+    // MultiFullnetRequest::reset_keep_capacity preserves vector capacities
+    auto reusable = req;
+    const size_t cap_in = reusable.inputs.capacity();
+    const size_t cap_out = reusable.outputs.capacity();
+    reusable.reset_keep_capacity();
+    ASSERT_TRUE(reusable.inputs.empty() && reusable.outputs.empty());
+    ASSERT_TRUE(reusable.inputs.capacity() >= cap_in);
+    ASSERT_TRUE(reusable.outputs.capacity() >= cap_out);
+
+    // PreparedLaunch pre-encodes once and patches per-core input addresses in-place O(1)
+    {
+        driver = {};
+        driver.allow_launch = true;
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::PreparedLaunch pl;
+        rt.prepare_launch(req, pl);
+        ASSERT_TRUE(!pl.empty());
+        ASSERT_EQ(pl.num_cores, 4u);
+        ASSERT_EQ(pl.fullnet_payload.size(), legacy.size());
+        ASSERT_EQ(pl.fullnet_per_core_sz * 4u, legacy.size());
+
+        ASSERT_TRUE(pl.patch_input_addr(0, 0x1011000100ULL));
+        ASSERT_TRUE(pl.patch_input_addr(2, 0x1033000200ULL));
+        ASSERT_TRUE(!pl.patch_input_addr(-1, 0x1011000100ULL));
+        ASSERT_TRUE(!pl.patch_input_addr(999, 0x1011000100ULL));
+
+        rt.launch_sync(pl);
+        ASSERT_EQ(driver.last_launch_fn, kFnMultiFullnet);
+        ASSERT_EQ(driver.last_launch_size, legacy.size());
+        for (uint32_t c = 0; c < 4u; ++c) {
+            const uint8_t* base = driver.last_launch_bytes.data() + c * pl.fullnet_per_core_sz;
+            ASSERT_EQ(rd_u64(base + 4u + 0u * 20u), 0x1011000100ULL);
+            ASSERT_EQ(rd_u64(base + 4u + 1u * 20u), 0x1020000000ULL);
+            ASSERT_EQ(rd_u64(base + 4u + 2u * 20u), 0x1033000200ULL);
+        }
+
+        // Verify 1/2/4-core zero-alloc launch_sync(MultiFullnetRequest) path
+        rt.launch_sync(req);
+        ASSERT_EQ(driver.last_launch_fn, kFnMultiFullnet);
+        ASSERT_EQ(driver.last_launch_size, legacy.size());
+    }
+    driver.verify();
+}
+
+TEST_CASE(inflight_waterline_sync_and_ion_release_guard) {
+    driver = {};
+    driver.allow_launch = true;
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 2});
+        ASSERT_TRUE(!rt.has_inflight());
+        ASSERT_EQ(rt.inflight_count(), 0u);
+
+        const unsigned sync0 = driver.sync_calls;
+        rt.sync_if_inflight();
+        ASSERT_EQ(driver.sync_calls, sync0); // 0 ioctls when inflight == 0
+
+        auto req = make_valid_launch_req(2u);
+        const auto expected_sz = cv84x6::build_multi_fullnet_payload(req).size();
+        // Submit kMaxInflight async launches: no implicit drain yet
+        for (uint32_t i = 0; i < cv84x6::BareRuntime::kMaxInflight; ++i) {
+            rt.launch_async(req);
+            ASSERT_EQ(driver.last_launch_fn, kFnMultiFullnet);
+            ASSERT_EQ(driver.last_launch_size, expected_sz);
+        }
+        ASSERT_EQ(rt.inflight_count(), cv84x6::BareRuntime::kMaxInflight);
+        ASSERT_EQ(driver.sync_calls, sync0);
+
+        // One more launch hits waterline -> drains before launching
+        rt.launch_async(req);
+        ASSERT_EQ(driver.sync_calls, sync0 + 1u);
+        ASSERT_EQ(rt.inflight_count(), 1u);
+
+        // sync_if_inflight drains once and resets to 0
+        rt.sync_if_inflight();
+        ASSERT_EQ(driver.sync_calls, sync0 + 2u);
+        ASSERT_EQ(rt.inflight_count(), 0u);
+        rt.sync_if_inflight();
+        ASSERT_EQ(driver.sync_calls, sync0 + 2u);
+
+        // AsyncScopeGuard drains on exception unwind
+        try {
+            cv84x6::AsyncScopeGuard guard(rt);
+            rt.launch_async(req);
+            ASSERT_EQ(rt.inflight_count(), 1u);
+            throw std::runtime_error("simulated mid-loop error");
+        } catch (const std::runtime_error&) {
+        }
+        ASSERT_EQ(rt.inflight_count(), 0u);
+        ASSERT_EQ(driver.sync_calls, sync0 + 3u);
+
+        // IonBuffer::release() drains in-flight work BEFORE unmap + bm_free_device_u64
+        auto buf = rt.alloc_ion(4096);
+        ASSERT_TRUE(buf.map() == driver.page.data());
+        rt.launch_async(req);
+        ASSERT_EQ(rt.inflight_count(), 1u);
+        const unsigned sync_before_rel = driver.sync_calls;
+        buf.release();
+        ASSERT_EQ(rt.inflight_count(), 0u);
+        ASSERT_EQ(driver.sync_calls, sync_before_rel + 1u);
+        ASSERT_EQ(driver.sync_before_unmap_count, sync_before_rel + 1u);
+        ASSERT_EQ(driver.sync_before_free_count, sync_before_rel + 1u);
     }
     driver.verify();
 }

@@ -45,6 +45,7 @@ TEST_CASE(backend_event_lifecycle_and_caps) {
     ggml_backend_event_record(ev, backend);
     ggml_backend_event_wait(backend, ev);
     ggml_backend_event_synchronize(ev);
+    ggml_backend_synchronize(backend);
     ggml_backend_event_free(ev);
 
     ggml_backend_free(backend);

@@ -3,8 +3,10 @@
 #include "bmlib_runtime.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -37,8 +39,22 @@ inline bm_device_mem_u64_t as_bm_mem(const uint8_t storage[64]) {
 struct RuntimeDevice {
     bm_handle_t handle = nullptr;
     tpu_kernel_module_t module = nullptr;
+    int sync_core_start = 0;
+    std::atomic<uint32_t> inflight{0};
+    std::mutex submit_mu;
+
+    void sync_if_inflight_noexcept() noexcept {
+        if (inflight.load(std::memory_order_acquire) == 0u) return;
+        std::lock_guard<std::mutex> lk(submit_mu);
+        if (inflight.load(std::memory_order_relaxed) == 0u) return;
+        if (handle) {
+            (void)bm_thread_sync_from_core(handle, sync_core_start);
+        }
+        inflight.store(0u, std::memory_order_release);
+    }
 
     ~RuntimeDevice() {
+        sync_if_inflight_noexcept();
         // Only release the module reference. Firmware must stay resident.
         if (module) tpu_kernel_free_module(handle, module);
         if (handle) bm_dev_free(handle);
@@ -80,6 +96,11 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
 }
 
 void IonBuffer::release() {
+    // Invariant: drain in-flight NPU work before unmapping/freeing ION memory
+    // so DMA engines never read/write released physical addresses.
+    if (device_ && size_ > 0) {
+        device_->sync_if_inflight_noexcept();
+    }
     unmap();
     if (device_ && size_ > 0) {
         bm_free_device_u64(device_->handle, as_bm_mem(mem_storage_));
@@ -299,6 +320,7 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
         throw std::runtime_error("bm_dev_request failed: status=" + std::to_string(st));
     }
     device_->handle = h;
+    device_->sync_core_start = static_cast<int>(topo_.core_start);
 
     // Bind physical core affinity [core_start, core_start + num_cores) BEFORE d2d warmup
     // so even single-core d2d warmup executes strictly inside the assigned core slice and
@@ -344,7 +366,11 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
     func_id_ = static_cast<int32_t>(fn);
 }
 
-BareRuntime::~BareRuntime() = default;
+BareRuntime::~BareRuntime() {
+    if (device_) {
+        device_->sync_if_inflight_noexcept();
+    }
+}
 
 IonBuffer BareRuntime::alloc_ion(size_t bytes) {
     if (bytes == 0) {
@@ -463,22 +489,65 @@ UploadedCmdBuffer BareRuntime::upload_cmd_groups(
     return up;
 }
 
-void BareRuntime::launch_async(const std::vector<uint8_t>& payload) {
-    if (payload.empty() || payload.size() > kMaxMultiFullnetPayloadBytes) {
-        throw std::invalid_argument("Invalid MULTI_FULLNET payload size: " +
-                                    std::to_string(payload.size()));
+void BareRuntime::prepare_launch(const MultiFullnetRequest& req, PreparedLaunch& out) const {
+    if (req.num_cores != topo_.num_cores) {
+        throw std::invalid_argument("prepare_launch MultiFullnetRequest num_cores mismatch: req=" +
+                                    std::to_string(req.num_cores) + " runtime=" +
+                                    std::to_string(topo_.num_cores));
+    }
+    out.num_cores = req.num_cores;
+    build_multi_fullnet_payload_into(req, out.fullnet_payload);
+    out.fullnet_per_core_sz = out.fullnet_payload.size() / req.num_cores;
+}
+
+void BareRuntime::launch_locked_async(int32_t fn_id, const void* args, size_t size) {
+    // Waterline throttle: keep in-flight depth strictly < MBOX_DEPTH (16) to avoid driver sleep stalls.
+    if (device_->inflight.load(std::memory_order_relaxed) >= kMaxInflight) {
+        bm_status_t sst = bm_thread_sync_from_core(
+            device_->handle, static_cast<int>(topo_.core_start));
+        device_->inflight.store(0u, std::memory_order_release);
+        if (sst != BM_SUCCESS) {
+            throw std::runtime_error("bm_thread_sync_from_core(" +
+                                     std::to_string(topo_.core_start) +
+                                     ") failed: status=" + std::to_string(sst));
+        }
     }
     bm_status_t st = tpu_kernel_launch_from_multi_cores(
         device_->handle,
-        static_cast<tpu_kernel_function_t>(func_id_),
-        const_cast<uint8_t*>(payload.data()),
-        payload.size(),
+        static_cast<tpu_kernel_function_t>(fn_id),
+        const_cast<void*>(args),
+        size,
         /*group_num=*/1,
         /*block_num=*/static_cast<int>(topo_.num_cores));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("tpu_kernel_launch_from_multi_cores failed: status=" +
                                  std::to_string(st));
     }
+    device_->inflight.fetch_add(1u, std::memory_order_release);
+}
+
+void BareRuntime::launch_raw_async(int32_t fn_id, const void* args, size_t size) {
+    if (args == nullptr || size == 0 || size > kMaxMultiFullnetPayloadBytes) {
+        throw std::invalid_argument("Invalid TPU kernel launch payload size: " +
+                                    std::to_string(size));
+    }
+    std::lock_guard<std::mutex> lk(device_->submit_mu);
+    launch_locked_async(fn_id, args, size);
+}
+
+void BareRuntime::launch_async(const std::vector<uint8_t>& payload) {
+    if (payload.empty() || payload.size() > kMaxMultiFullnetPayloadBytes) {
+        throw std::invalid_argument("Invalid MULTI_FULLNET payload size: " +
+                                    std::to_string(payload.size()));
+    }
+    launch_raw_async(func_id_, payload.data(), payload.size());
+}
+
+void BareRuntime::launch_async(const PreparedLaunch& prepared) {
+    if (prepared.empty() || prepared.num_cores != topo_.num_cores) {
+        throw std::invalid_argument("Invalid PreparedLaunch for current BareRuntime topology");
+    }
+    launch_raw_async(func_id_, prepared.fullnet_payload.data(), prepared.fullnet_payload.size());
 }
 
 void BareRuntime::launch_async(const MultiFullnetRequest& req) {
@@ -487,13 +556,17 @@ void BareRuntime::launch_async(const MultiFullnetRequest& req) {
                                     std::to_string(req.num_cores) + " runtime=" +
                                     std::to_string(topo_.num_cores));
     }
-    auto payload = build_multi_fullnet_payload(req);
-    launch_async(payload);
+    // Zero-heap-allocation path: serialize directly into launch_scratch_ under submit_mu.
+    std::lock_guard<std::mutex> lk(device_->submit_mu);
+    build_multi_fullnet_payload_into(req, launch_scratch_);
+    launch_locked_async(func_id_, launch_scratch_.data(), launch_scratch_.size());
 }
 
 void BareRuntime::sync() {
+    std::lock_guard<std::mutex> lk(device_->submit_mu);
     bm_status_t st = bm_thread_sync_from_core(
         device_->handle, static_cast<int>(topo_.core_start));
+    device_->inflight.store(0u, std::memory_order_release);
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_thread_sync_from_core(" + std::to_string(topo_.core_start) +
                                  ") failed: status=" + std::to_string(st));
@@ -503,6 +576,24 @@ void BareRuntime::sync() {
 void BareRuntime::sync_all() {
     // Never use global bm_thread_sync(0) on hot path; CV84X6 BMDEV_THREAD_SYNC_API
     // completes all in-flight APIs for this thread via core_start_.
+    sync();
+}
+
+void BareRuntime::sync_if_inflight() {
+    if (!has_inflight()) return;
+    sync();
+}
+
+bool BareRuntime::has_inflight() const noexcept {
+    return device_ && device_->inflight.load(std::memory_order_acquire) > 0u;
+}
+
+uint32_t BareRuntime::inflight_count() const noexcept {
+    return device_ ? device_->inflight.load(std::memory_order_acquire) : 0u;
+}
+
+void BareRuntime::launch_sync(const PreparedLaunch& prepared) {
+    launch_async(prepared);
     sync();
 }
 

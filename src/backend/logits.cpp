@@ -23,6 +23,9 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
     }
 
     auto& ctx = *entry.backend_ctx;
+    if (ctx.dev_ctx && ctx.dev_ctx->rt) {
+        ctx.dev_ctx->rt->sync_if_inflight();
+    }
     const size_t total_elems = static_cast<size_t>(entry.n_outputs) * entry.vocab_size;
     const size_t total_f32_bytes = total_elems * sizeof(float);
     if (offset > total_f32_bytes || size > total_f32_bytes - offset) return false;

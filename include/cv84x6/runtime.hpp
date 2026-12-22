@@ -41,35 +41,60 @@ struct MultiFullnetRequest {
     uint64_t neuron_start_addr = 0;
     uint64_t io_start_addr = 0;
     uint64_t io_mem_offset = 0;
+
+    void reset_keep_capacity() noexcept {
+        num_cores = kCoreNum;
+        inputs.clear();
+        outputs.clear();
+        bdc_cmd_addrs.fill(0);
+        gdma_cmd_addrs.fill(0);
+        for (auto& g : cmd_groups) {
+            g.clear();
+        }
+        coeff_start_addr = 0;
+        neuron_start_addr = 0;
+        io_start_addr = 0;
+        io_mem_offset = 0;
+    }
 };
 
-// Pure C++17 wire serializer for CV84X6 sg_api_multi_fullnet (mirrors libsophon/tpu-runtime CV84X6.cpp).
+// Pure C++17 single-pass zero-temp-vector wire serializer for CV84X6 sg_api_multi_fullnet.
 // Header-inline so host unit tests can verify exact byte framing without libbmlib!
-inline std::vector<uint8_t> build_multi_fullnet_payload(const MultiFullnetRequest& req) {
+inline void build_multi_fullnet_payload_into(const MultiFullnetRequest& req,
+                                             std::vector<uint8_t>& out) {
     if (!CoreTopology::is_supported_width(req.num_cores)) {
         throw std::invalid_argument("MultiFullnetRequest invalid num_cores: " +
                                     std::to_string(req.num_cores));
     }
-    std::vector<uint8_t> merged;
+    const size_t fixed_per_core =
+        sizeof(int32_t) + req.inputs.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t)) +
+        sizeof(int32_t) + req.outputs.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t)) +
+        sizeof(uint64_t) * 2 +
+        sizeof(int32_t) +
+        sizeof(uint64_t) * 4 +
+        sizeof(uint32_t) + 2 * 12; // 2 CDMA descriptors (u32 num + u64 addr)
+
+    size_t total_sz = 0;
     for (uint32_t c = 0; c < req.num_cores; ++c) {
         const auto& groups = req.cmd_groups[c];
         if (groups.empty()) {
             throw std::invalid_argument("MultiFullnetRequest core cmd_groups cannot be empty");
         }
-        const size_t per_core_sz =
-            sizeof(int32_t) + req.inputs.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t)) +
-            sizeof(int32_t) + req.outputs.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t)) +
-            sizeof(uint64_t) * 2 +
-            sizeof(int32_t) + groups.size() * (sizeof(int32_t) * 2 + sizeof(uint32_t) * 2) +
-            sizeof(uint64_t) * 4 +
-            sizeof(uint32_t) + 2 * 12; // 2 CDMA descriptors (u32 num + u64 addr)
+        total_sz += fixed_per_core + groups.size() * (sizeof(int32_t) * 2 + sizeof(uint32_t) * 2);
+    }
+    if (total_sz > kMaxMultiFullnetPayloadBytes) {
+        throw std::runtime_error("MULTI_FULLNET payload exceeds TPU coprocessor 8192B limit: " +
+                                 std::to_string(total_sz) + "B");
+    }
 
-        std::vector<uint8_t> buf(per_core_sz, 0);
-        uint8_t* p = buf.data();
-        auto put_i32 = [&](int32_t v) { std::memcpy(p, &v, 4); p += 4; };
-        auto put_u32 = [&](uint32_t v) { std::memcpy(p, &v, 4); p += 4; };
-        auto put_u64 = [&](uint64_t v) { std::memcpy(p, &v, 8); p += 8; };
+    out.resize(total_sz);
+    uint8_t* p = out.data();
+    auto put_i32 = [&](int32_t v) { std::memcpy(p, &v, 4); p += 4; };
+    auto put_u32 = [&](uint32_t v) { std::memcpy(p, &v, 4); p += 4; };
+    auto put_u64 = [&](uint64_t v) { std::memcpy(p, &v, 8); p += 8; };
 
+    for (uint32_t c = 0; c < req.num_cores; ++c) {
+        const auto& groups = req.cmd_groups[c];
         put_i32(static_cast<int32_t>(req.inputs.size()));
         for (const auto& t : req.inputs) {
             put_u64(t.user_addr);
@@ -105,18 +130,46 @@ inline std::vector<uint8_t> build_multi_fullnet_payload(const MultiFullnetReques
             put_u32(0);
             put_u64(0ULL);
         }
+    }
+    if (static_cast<size_t>(p - out.data()) != total_sz) {
+        throw std::logic_error("Internal error: multi_fullnet payload size mismatch");
+    }
+}
 
-        if (static_cast<size_t>(p - buf.data()) != per_core_sz) {
-            throw std::logic_error("Internal error: multi_fullnet payload size mismatch");
-        }
-        merged.insert(merged.end(), buf.begin(), buf.end());
-    }
-    if (merged.size() > kMaxMultiFullnetPayloadBytes) {
-        throw std::runtime_error("MULTI_FULLNET payload exceeds TPU coprocessor 8192B limit: " +
-                                 std::to_string(merged.size()) + "B");
-    }
+inline std::vector<uint8_t> build_multi_fullnet_payload(const MultiFullnetRequest& req) {
+    std::vector<uint8_t> merged;
+    build_multi_fullnet_payload_into(req, merged);
     return merged;
 }
+
+// Reusable pre-encoded sg_api_multi_fullnet launch payload with O(1) in-place input address patching.
+struct PreparedLaunch {
+    uint32_t num_cores = 0;
+    std::vector<uint8_t> fullnet_payload;
+    size_t fullnet_per_core_sz = 0;
+
+    void reset() noexcept {
+        num_cores = 0;
+        fullnet_payload.clear();
+        fullnet_per_core_sz = 0;
+    }
+
+    bool empty() const noexcept {
+        return fullnet_payload.empty();
+    }
+
+    bool patch_input_addr(int32_t input_idx, uint64_t new_addr) noexcept {
+        if (input_idx < 0 || num_cores == 0 || fullnet_per_core_sz == 0) return false;
+        const size_t rel = 4u + static_cast<size_t>(input_idx) * 20u;
+        if (rel + sizeof(uint64_t) > fullnet_per_core_sz) return false;
+        if (static_cast<size_t>(num_cores) * fullnet_per_core_sz > fullnet_payload.size()) return false;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            std::memcpy(fullnet_payload.data() + static_cast<size_t>(c) * fullnet_per_core_sz + rel,
+                        &new_addr, sizeof(new_addr));
+        }
+        return true;
+    }
+};
 
 // ============================================================================
 // Bare libbmlib Runtime (EVB aarch64 — ZERO libbmrt.so, ZERO tpu-mlir)
@@ -184,6 +237,9 @@ struct UploadedCmdBuffer {
 
 class BareRuntime {
 public:
+    // Strictly below hardware MBOX_DEPTH (16) to avoid kernel driver usleep_range(200, 400) stalls
+    static constexpr uint32_t kMaxInflight = 8;
+
     explicit BareRuntime(int dev_id = 0,
                          const std::string& fw_path =
                              "/opt/sophon/libsophon-current/lib/tpu_module/libfirmware_core.so",
@@ -206,20 +262,54 @@ public:
     // into ONE contiguous ION buffer per core (e.g., all 28 layers + output head in 1 MULTI_FULLNET!)
     UploadedCmdBuffer upload_cmd_groups(const std::vector<const MultiCoreCmdBuffer*>& cmd_list);
 
-    // Launch sg_api_multi_fullnet across the configured physical core range [core_start, core_start + num_cores)
+    // Pre-encode a request into a reusable zero-allocation PreparedLaunch
+    void prepare_launch(const MultiFullnetRequest& req, PreparedLaunch& out) const;
+
+    // Launch across the configured physical core range [core_start, core_start + num_cores).
     void launch_async(const std::vector<uint8_t>& payload);
+    void launch_async(const PreparedLaunch& prepared);
     void launch_async(const MultiFullnetRequest& req);
     void sync();
     void sync_all();
+    void sync_if_inflight();
+    void launch_sync(const PreparedLaunch& prepared);
     void launch_sync(const MultiFullnetRequest& req);
 
+    bool has_inflight() const noexcept;
+    uint32_t inflight_count() const noexcept;
     int32_t multi_fullnet_func_id() const { return func_id_; }
     bool query_ion_memory(size_t& free_bytes, size_t& total_bytes) const;
 
 private:
+    void launch_locked_async(int32_t fn_id, const void* args, size_t size);
+    void launch_raw_async(int32_t fn_id, const void* args, size_t size);
+
     CoreTopology topo_;
     std::shared_ptr<RuntimeDevice> device_;
-    int32_t func_id_ = 0;    // tpu_kernel_function_t
+    int32_t func_id_ = 0;               // sg_api_multi_fullnet
+    std::vector<uint8_t> launch_scratch_; // Reused serialization buffer (protected by device_->submit_mu)
+};
+
+// RAII exception-safety guard: drains in-flight async launches on stack unwind.
+class AsyncScopeGuard {
+public:
+    explicit AsyncScopeGuard(BareRuntime& rt) noexcept : rt_(&rt) {}
+    ~AsyncScopeGuard() {
+        if (rt_ && !dismissed_) {
+            try {
+                rt_->sync_if_inflight();
+            } catch (...) {
+            }
+        }
+    }
+    AsyncScopeGuard(const AsyncScopeGuard&) = delete;
+    AsyncScopeGuard& operator=(const AsyncScopeGuard&) = delete;
+
+    void dismiss() noexcept { dismissed_ = true; }
+
+private:
+    BareRuntime* rt_ = nullptr;
+    bool dismissed_ = false;
 };
 
 } // namespace cv84x6

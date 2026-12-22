@@ -313,12 +313,11 @@ ggml_status BidirRequest::run(const CachedBidirPlan& plan) {
     ctx.rope_mask_ion.upload(rm_host.data(), rm_host.size(), 0);
 
     // 3. Single 1/2/4-core NPU Launch!
-    MultiFullnetRequest req;
-    req.inputs = {
-        {ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
-        {wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0},
-        {ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0},
-    };
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
+    req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+    req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+    req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     plan.cmd.fill_request(req);
     rt->launch_sync(req);
     ctx.stats.multi_fullnet_launches++;
