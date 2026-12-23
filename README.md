@@ -1,8 +1,8 @@
 # cv84x6-gguf-jit
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`** 与 **`stable-diffusion.cpp`**。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`** 与 **`onnxruntime-ggml`**。
 
-**核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**，在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重），现场 JIT 生成 `1/2/4` 核 TIU/GDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
+**核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
 > - **非系统依赖全景清单（`libbmlib` 24 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
@@ -16,8 +16,9 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ## 核心特性
 
-- **零改动对接三大上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）与 `sd-*`（文生图与音视频联合生成 Diffusion/DiT）。
-- **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ ViT / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
+- **零改动对接多代上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v2/v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）、`sd-*`（文生图与音视频联合生成 Diffusion/DiT）及 `onnxruntime-ggml`（ONNX Runtime GGML EP）。
+- **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / 3:1 SWA+NoPE 4-Norm / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ ViT / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
+- **双芯硬件 C2C AllReduce 与多卡协同**：支持 SoC + PCIe EP 及多 PCIe EP 双芯 `TP=2` / `PP=2`；具备硬件 CDMA C2C BF16 AllReduce + 单发射整图融合（实测 `Qwen3.5-4B 61.21 t/s`、`Qwen3.8-27B 11.26 t/s (1.86×)`、`Muse-Glimmer-1.5-30B 13.30 t/s (1.86×)`、`Qwen3.6-35B-A3B 56.29 t/s`，`ar_pct=0.0%`），无 C2C 拓扑时无感回退 Host/DirectMmap `DeviceLink`。
 - **零二次量化直通**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `BF16` / `F16` 原生无损重排，全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
 - **高并发连续合批与极速 MoE**：支持 `B=1..8` 跨架构 Continuous Batching（16 无冲突 KV Tag、小批量转置 64-Lane `sMM2`、Unified KV 零串扰），Sparse MoE 具备片上迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码与静态命令复用。
 - **`1/2/4-Core` 运行时物理绑核共存**：同一份 `.gguf` 免离线重编，启动时设置 `CV84X6_CORE_LIST`（如 `3`、`0,1`、`2,3`）即可现场切核并隔离硬件 `MsgSync`，与传统 BModel 同板满载零干扰共存。
@@ -81,7 +82,7 @@ cmake --build build-evb -j8
 ctest --test-dir build-evb --output-on-failure
 ```
 
-### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 21 组单测）
+### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 22 组单测）
 
 ```bash
 # Release (-Werror)
@@ -192,6 +193,8 @@ python3 tools/convert_campplus_to_gguf.py \
 | `GGML_BACKEND_PATH` | `.deb` 安装后默认 `/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` | 指向 `libggml-cv84x6.so` 的绝对路径（`.deb` 下 `sd-*` 包装器自动路由至 `libexec/sd/lib/libggml-cv84x6.so`；用户显式指定外部测试 `.so` 时原样透传） |
 | `LLAMA_CACHE` | `.deb` 安装后默认 `/data/llama-data` | `llama.cpp` 使用 `-hf` / `-mu` 自动拉取 GGUF 模型的默认本地缓存目录 |
 | `CV84X6_CORE_LIST` | 未设（4 核 `0,1,2,3`） | 运行时指定物理绑核与核宽，如 `3`（1 核）、`0,1` / `2,3`（2 核）、`0,1,2,3`（4 核）；非法配置强报错不静默回退 CPU |
+| `CV84X6_MULTI_MODE` | `auto`（单卡关闭） | 多卡协同模式：`tp`（张量并行，支持硬件 C2C 单发射融合）、`pp`（流水线微批并行），用于双芯/多芯推理 |
+| `CV84X6_C2C_ALLREDUCE` | `auto` | 双芯 `TP=2` 硬件 CDMA C2C AllReduce 开关：`auto`（检测到 C2C 拓扑自动启用，否则无感回退 `DeviceLink`）、`1`（强制开启）、`0`（强制走 Host/DirectMmap 对照） |
 | `CV84X6_POISON_ION_MIB` | `0`（关闭） | 开发/验收期脏显存投毒自检（如设 `1024` 在分配 ION 前写入 NaN 载荷验证零未初始化读取）；生产基准测试保持关闭 |
 | `CV84X6_GDN_FP32_STATE` | `0`（BF16 持久态） | 设为 `1` 将 GDN 持久 DDR 状态强制切回 FP32（用于精度对照排查） |
 | `CV84X6_MOE_HOST_ROUTE` | `0`（1-Launch 片上路由） | 设为 `1` 回退 Host 侧 MoE 路由（用于消融与调试） |
@@ -204,7 +207,7 @@ python3 tools/convert_campplus_to_gguf.py \
 ```text
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
 src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
-tests/            21 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、TDNN/转换器单测与 50-op 奇偶校验）
+tests/            22 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双 Rank 仿真、TDNN/转换器单测与 50-op 奇偶校验）
 tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
