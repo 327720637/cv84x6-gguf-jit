@@ -92,7 +92,7 @@
 - [x] 完成端到端 PSNR / SSIM 与 P0+P1 空间 M-Sharding / 常驻加速验证（SD 1.5 `512×512` 4-step `cfg=7.5` UNet 稳态 **`0.568 s/it`**、`4c/1c=2.73×`、VAE `2.72 s`、E2E **`17.54 s`**，对比同板 8 核 ARM CPU **`PSNR=33.32 dB / SSIM=0.9228 / Cos=0.99894`**）、`1024 MiB` 投毒逐字节一致（`max_diff=0`）及 `4-core / 2-core [0,1] / 1-core [0]` 实硅共存验收（`0` mailbox 超时）
 
 ### P2-C 后续重点扩展验证目标
-- [x] **`MiniMax-H3-Image`（文生图）与 `MiniMax-H3`（T2VA 音视频联合生成）**：基于零改动上游 `stable-diffusion.cpp`（`96eeca1`）完成 50L Qwen3-VL-32B TE + 50L DiT/FL2VA + 24L Image VAE / 36L Video VAE / BigVGAN Audio VAE 端到端 64GB EVB 实硅验证（PR #71，详见 [`MODELS.md`](MODELS.md) 第 6.3–6.4 节；4 核扩展性与 Audio VAE `ConvTranspose1D` NPU 深度加速持续推进中）
+- [x] **`MiniMax-H3-Image`（文生图）与 `MiniMax-H3`（T2VA 音视频联合生成）**：基于零改动上游 `stable-diffusion.cpp`（`96eeca1`）完成 50L Qwen3-VL-32B TE + 50L DiT/FL2VA + 24L Image VAE / 36L Video VAE / BigVGAN Audio VAE 端到端 64GB EVB 实硅验证（PR #71），并完成 4 核扩展性与全 4 核 NPU 1D Audio VAE 深度加速（PR #76：BigVGAN Audio VAE `66.71 → 1.30–1.33 s` **`51.3×`**、`FusedViTBlock` 1-launch/层令 Image VAE `+57%` / Video VAE `-21.9%` 且稳态 4c **`3.39×`**、`BatchedMlpBlock` 令 T2VA FL2VA DiT 4c **`3.00×`** / 端到端 DGL **`1.60×–1.83×`**，详见 [`MODELS.md`](MODELS.md) 第 6.3–6.4 节）
 
 ---
 
