@@ -189,6 +189,7 @@ bool SegmentRun::gated_residual() {
     } else {
         const size_t g_elems = cfg.per_token_gate ? elems : static_cast<size_t>(H);
         if (!st.get_or_stage_static_f32(*rt, seg.gres_gate, g_elems, mmap, gate_aux_dev_addr)) {
+            pool.prepare_cpu_read(seg.gres_gate);
             const uint64_t aux_base = pool.alloc_aux(g_elems * sizeof(float));
             upload_f32_to_ion(pool.aux_ion(), aux_base, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
             gate_aux_dev_addr = pool.aux_ion().device_addr() + aux_base;

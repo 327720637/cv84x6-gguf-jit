@@ -93,7 +93,7 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
             // Extend lifetime of underlying view_src ancestors too
             const ggml_tensor* anc = src->view_src;
             int guard = 0;
-            while (anc && guard++ < 8) {
+            while (anc && guard++ < 64) {
                 auto& alu = last_use_[anc];
                 if (eff_use_idx > alu) alu = eff_use_idx;
                 anc = anc->view_src;
@@ -161,7 +161,7 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
             last_use_[n] = n_nodes;
             const ggml_tensor* anc = n->view_src;
             int guard = 0;
-            while (anc && guard++ < 8) {
+            while (anc && guard++ < 64) {
                 last_use_[anc] = n_nodes;
                 anc = anc->view_src;
             }
@@ -438,7 +438,8 @@ bool ResidentBf16Pool::lookup_resident_bf16(const ggml_tensor* t, uint64_t& out_
         if (tr.valid()) {
             for (const auto& kv : by_tensor_) {
                 const auto& e = kv.second;
-                if (e.range.valid() && e.range.buf == tr.buf &&
+                if (e.tensor && ggml_is_contiguous(e.tensor) &&
+                    e.range.valid() && e.range.buf == tr.buf &&
                     tr.off >= e.range.off && tr.off + tr.bytes <= e.range.off + e.range.bytes &&
                     ((tr.off - e.range.off) % sizeof(float)) == 0) {
                     const uint64_t elem_delta = (tr.off - e.range.off) / sizeof(float);
@@ -560,32 +561,39 @@ bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint3
     return st_.get_or_stage_pe_persistent(rt_, pe_leaf, tok_off, S, half_d, mmap_, out_cos_dev_addr);
 }
 
+void ResidentBf16Pool::prepare_cpu_read(const ggml_tensor* t) {
+    if (!t) return;
+    auto it = by_tensor_.find(t);
+    if (it != by_tensor_.end() && it->second.dirty_ggml) {
+        materialize_entry(it->second);
+    }
+    materialize_overlapping_dirty(ggml_range_of(t));
+    const ggml_tensor* anc = t->view_src;
+    int guard = 0;
+    while (anc && guard++ < 8) {
+        auto vit = by_tensor_.find(anc);
+        if (vit != by_tensor_.end() && vit->second.dirty_ggml) {
+            materialize_entry(vit->second);
+        }
+        materialize_overlapping_dirty(ggml_range_of(anc));
+        anc = anc->view_src;
+    }
+}
+
 void ResidentBf16Pool::before_cpu_fallback(const ggml_tensor* node) {
     if (!node) return;
     if (st_.profile_enabled) st_.prof.cpu_fb_syncs++;
     sync_npu();
     for (int s = 0; s < GGML_MAX_SRC; ++s) {
-        const ggml_tensor* src = node->src[s];
-        if (!src) continue;
-        auto it = by_tensor_.find(src);
-        if (it != by_tensor_.end() && it->second.dirty_ggml) {
-            materialize_entry(it->second);
-        }
-        materialize_overlapping_dirty(ggml_range_of(src));
-        if (src->view_src) {
-            auto vit = by_tensor_.find(src->view_src);
-            if (vit != by_tensor_.end() && vit->second.dirty_ggml) {
-                materialize_entry(vit->second);
-            }
-            materialize_overlapping_dirty(ggml_range_of(src->view_src));
-        }
+        prepare_cpu_read(node->src[s]);
     }
 }
 
 void ResidentBf16Pool::after_cpu_fallback(const ggml_tensor* node) {
     if (!node) return;
     // Do not invalidate on zero-data-movement alias ops if we ever fell back on them
-    if (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW || node->op == GGML_OP_PERMUTE) return;
+    if (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW ||
+        node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) return;
     invalidate_overlapping(ggml_range_of(node), nullptr, node);
 }
 

@@ -925,9 +925,11 @@ const ggml_backend_buffer_i g_cv84x6_buffer_i = {
     /* .cpy_tensor    = */ cv84x6_buffer_cpy_tensor,
     /* .clear         = */ cv84x6_buffer_clear,
     /* .reset         = */ cv84x6_buffer_reset,
+#if GGML_BACKEND_API_VERSION >= 3
     /* .set_tensor_n  = */ nullptr,
     /* .get_tensor_n  = */ nullptr,
     /* .cpy_tensor_n  = */ nullptr,
+#endif
 };
 
 } // namespace

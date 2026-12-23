@@ -54,6 +54,9 @@ public:
     bool get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint32_t tok_off, uint32_t S, uint32_t half_d,
                                  uint64_t& out_cos_dev_addr);
 
+    // Must be called BEFORE reading a tensor on host CPU (materializes any overlapping dirty entry).
+    void prepare_cpu_read(const ggml_tensor* t);
+
     // Must be called BEFORE executing any CPU fallback node:
     // syncs in-flight NPU work and materializes any dirty resident input read by `node`.
     void before_cpu_fallback(const ggml_tensor* node);

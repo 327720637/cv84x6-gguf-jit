@@ -182,7 +182,7 @@ void cv84x6_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
     props->caps.buffer_from_host_ptr = false;
     props->caps.events = true;
     props->caps.mmap_support = true;
-#if GGML_BACKEND_API_VERSION < 4
+#if GGML_BACKEND_API_VERSION == 3
     props->caps.fast_async_host_input = false;
 #endif
 }
@@ -267,11 +267,15 @@ const ggml_backend_device_i g_cv84x6_device_i = {
 const ggml_backend_buffer_type_i g_cv84x6_buft_i = {
     /* .get_name         = */ cv84x6_buft_get_name,
     /* .alloc_buffer     = */ cv84x6_buft_alloc_buffer,
+#if GGML_BACKEND_API_VERSION >= 3
     /* .alloc_buffer_n   = */ nullptr,
+#endif
     /* .get_alignment    = */ cv84x6_buft_get_alignment,
     /* .get_max_size     = */ cv84x6_buft_get_max_size,
     /* .get_alloc_size   = */ cv84x6_buft_get_alloc_size,
+#if GGML_BACKEND_API_VERSION >= 3
     /* .get_alloc_size_n = */ nullptr,
+#endif
     /* .is_host          = */ cv84x6_buft_is_host,
 };
 

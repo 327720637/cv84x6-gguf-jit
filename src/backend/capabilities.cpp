@@ -93,7 +93,11 @@ bool supports_indexer(const ggml_tensor* dst) {
 }
 
 TopSelection::TopSelection(const ggml_tensor* dst) {
+#if GGML_BACKEND_API_VERSION >= 3
     const int start = dst->op == GGML_OP_TOP_K_MASK ? 1 : 0;
+#else
+    const int start = 0;
+#endif
     mask = start ? dst->src[0] : nullptr;
     top = dst->src[start];
     score = dst->src[start + 1];
@@ -119,10 +123,12 @@ bool TopSelection::valid(const ggml_tensor* dst) const {
     if (blocks && (blocks->type != GGML_TYPE_I32 || !shape_is(blocks, width, picks))) return false;
     if (extra && (extra->type != GGML_TYPE_I32 || !shape_is(extra, extras, n[1], n[2], n[3]))) return false;
     const bool float_mask = dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16;
+#if GGML_BACKEND_API_VERSION >= 3
     if (dst->op == GGML_OP_TOP_K_MASK) {
         return mask && float_mask && mask->type == dst->type && !ggml_is_empty(mask) &&
                shape_is(dst, cells, n[1], n[2], n[3]) && ggml_can_repeat(mask, dst);
     }
+#endif
     // The public descriptor resolves internal IDs without duplicating
     // the private ggml_custom_op_params ABI or invoking user functions.
     if (std::strcmp(ggml_op_desc(dst), "ggml_internal_top_k_rows") != 0) return false;
@@ -255,7 +261,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_RESHAPE:
         case GGML_OP_PERMUTE:
         case GGML_OP_TRANSPOSE:
-#if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION < 4
+#if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION == 3
         case GGML_OP_SLEEP:
 #endif
             return true;
@@ -511,7 +517,9 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_LIGHTNING_INDEXER:
             return supports_indexer(op);
 
+#if GGML_BACKEND_API_VERSION >= 3
         case GGML_OP_TOP_K_MASK:
+#endif
         case GGML_OP_CUSTOM:
             return TopSelection(op).valid(op);
 
@@ -525,6 +533,14 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
         }
 
+        case GGML_OP_ACC:
+            return op->src[0] && op->src[1] &&
+                   op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   ggml_are_same_shape(op->src[0], op) &&
+                   ggml_is_contiguous(op) && ggml_is_contiguous(op->src[0]) &&
+                   op->src[1]->nb[0] == sizeof(float);
+
         case GGML_OP_UNARY: {
             if (!op->src[0] || op->src[0]->type != GGML_TYPE_F32) return false;
             auto uop = ggml_get_unary_op(op);
@@ -532,7 +548,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    uop == GGML_UNARY_OP_SOFTPLUS || uop == GGML_UNARY_OP_GELU ||
                    uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_GELU_QUICK ||
                    uop == GGML_UNARY_OP_STEP || uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU ||
-                   uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN ||
+                   uop == GGML_UNARY_OP_ELU || uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN ||
                    uop == GGML_UNARY_OP_NEG || uop == GGML_UNARY_OP_EXP;
         }
 
