@@ -23,6 +23,7 @@
 #include <cstdio>
 #include <optional>
 #include <exception>
+#include <mutex>
 
 namespace cv84x6::backend {
 
@@ -31,6 +32,27 @@ namespace {
 // A matcher that declines a graph returns nullopt. A completed dispatch,
 // including a failed launch or CPU prefix, returns its final GGML status.
 using Result = std::optional<ggml_status>;
+
+// Values belong to this request, even on a structural cache hit. Invalid
+// indices are a failed request: running the graph to rediscover the error at
+// GET_ROWS would already have changed the KV and recurrent state.
+bool stage_output_ids(BackendContext& ctx, const MatchedLlmGraph& g) {
+    auto& rows = ctx.host_outids_buf;
+    if (!g.inp_out_ids || !g.n_outputs) {
+        rows.clear();
+        return true;
+    }
+    // Ordinary LLM crops have already passed the matcher or the cache's
+    // layout probes. The host mock also exercises the separate HC matcher.
+    if (g.has_hc && (g.inp_out_ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(g.inp_out_ids) ||
+                     ggml_nelements(g.inp_out_ids) < g.n_outputs)) return false;
+    rows.resize(g.n_outputs);
+    if (!read_tensor_to_host(g.inp_out_ids, rows.data(), rows.size() * sizeof(int32_t))) return false;
+    if (g.M == 1 && g.n_outputs == 1) return rows.front() == 0;
+    return std::all_of(rows.begin(), rows.end(), [&](int32_t id) {
+        return id >= 0 && static_cast<uint32_t>(id) < g.M;
+    });
+}
 
 struct GraphDispatch {
     BackendContext& ctx;
@@ -49,7 +71,7 @@ struct GraphDispatch {
     Result try_vision_segments() const;
     Result try_audio_encoder() const;
 #else
-    bool match_host_graph() const;
+    bool match_host_graph(const MatchedLlmGraph*& llm) const;
 #endif
 };
 
@@ -69,23 +91,57 @@ int GraphDispatch::after(const ggml_tensor* target) const {
     return 0;
 }
 
-ggml_status execute_matched_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g) {
-    if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) {
-        return execute_multi_llm_graph(ctx, g);
+// The dense plan uses one weight base. A quantized tensor can be present
+// without having been repacked, for example in a compute buffer.
+bool can_bind_dense_projections(const MatchedLlmGraph& g) {
+    const auto owner = g.layers.front().attn_norm_w->buffer;
+    auto* buf = find_buffer(owner);
+    if (!buf) return false;
+    std::lock_guard<std::mutex> lock(buf->mu);
+    auto binds = [&](const ggml_tensor* w) {
+        if (!w || w->buffer != owner || !w->data || !ggml_is_matrix(w) || !ggml_is_contiguous(w)) return false;
+        if (w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_F16 && g.embedding_output)) return true;
+        const auto it = buf->repacked_map.find(buf->offset_of(w));
+        if (it == buf->repacked_map.end()) return false;
+        const auto& meta = it->second;
+        return meta.orig_type == w->type && meta.K == w->ne[0] && meta.N == w->ne[1] && meta.E == 1;
+    };
+    for (const auto& l : g.layers) {
+        if (l.attn_norm_w->buffer != owner || l.ffn_norm_w->buffer != owner ||
+            !binds(l.w_gate) || !binds(l.w_up) || !binds(l.w_down)) return false;
+        if (l.is_gdn) {
+            if (!binds(l.gdn_wqkv) || !binds(l.gdn_wz) || !binds(l.gdn_walpha) ||
+                !binds(l.gdn_wbeta) || !binds(l.gdn_wout)) return false;
+        } else if (!binds(l.wq) || !binds(l.wk) || (!l.k_eq_v && !binds(l.wv)) ||
+                   !binds(l.wo) || (l.attn_gate_w && !binds(l.attn_gate_w))) return false;
     }
-    if (g.has_hc) {
-        return execute_matched_qwen4_llm_graph(ctx, g);
+    return !g.has_lm_head || (binds(g.lm_head_w) && ggml_is_quantized(g.lm_head_w->type));
+}
+
+using LlmExecutor = decltype(&execute_matched_dense_graph);
+
+LlmExecutor select_llm_executor(const BackendContext& ctx, const MatchedLlmGraph& g) {
+    if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) return execute_multi_llm_graph;
+    if (g.has_hc) return execute_matched_qwen4_llm_graph;
+    if (g.has_moe) return execute_matched_moe_llm_graph;
+    if (is_shortconv_or_embdnorm_llm(g)) return execute_matched_shortconv_llm_graph;
+    if (is_multidomain_llm(g)) return execute_matched_multidomain_llm_graph;
+    return execute_matched_dense_graph;
+}
+
+bool prepare_llm_rows(BackendContext& ctx, const MatchedLlmGraph& g, LlmExecutor execute) {
+    if (execute == execute_multi_llm_graph) {
+        if (!ctx.ensure_multi_sub_ctxs()) return false;
+        auto& first = *ctx.multi_sub_ctxs.front();
+        if (!stage_output_ids(first, g)) return false;
+        for (size_t i = 1; i < ctx.multi_sub_ctxs.size(); ++i) {
+            ctx.multi_sub_ctxs[i]->host_outids_buf = first.host_outids_buf;
+        }
+        return true;
     }
-    if (g.has_moe) {
-        return execute_matched_moe_llm_graph(ctx, g);
-    }
-    if (is_shortconv_or_embdnorm_llm(g)) {
-        return execute_matched_shortconv_llm_graph(ctx, g);
-    }
-    if (is_multidomain_llm(g)) {
-        return execute_matched_multidomain_llm_graph(ctx, g);
-    }
-    return execute_matched_dense_graph(ctx, g);
+    // Other executors handle their own index and pruning protocols.
+    if (execute != execute_matched_dense_graph && execute != execute_matched_moe_llm_graph) return true;
+    return stage_output_ids(ctx, g);
 }
 
 Result GraphDispatch::try_audio_frontend() const {
@@ -169,9 +225,19 @@ Result GraphDispatch::try_mtp(const CachedCgraphMtpEntry* mcached) const {
 
 Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
     auto tp_m = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    LlmExecutor execute = nullptr;
     if (!cached) {
         MatchedLlmGraph llm;
-        if (match_transformer_llm_graph(cgraph, llm)) {
+        if (!match_transformer_llm_graph(cgraph, llm)) return std::nullopt;
+        execute = select_llm_executor(ctx, llm);
+        if (!prepare_llm_rows(ctx, llm, execute)) return GGML_STATUS_FAILED;
+        // Check actual packing once, before admitting this graph to the cache.
+        // A cache hit must not lock or walk the weight map on every token.
+        if (execute == execute_matched_dense_graph && !can_bind_dense_projections(llm)) {
+            ++ctx.stats.fallback_graph_calls;
+            return fallback(0, n_nodes);
+        }
+        {
             int prefix_end = 0;
             const bool skip_get_rows =
                 ctx.opt_fused_get_rows && llm.has_fused_get_rows &&
@@ -203,8 +269,11 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
             }
             cached = &insert_cgraph_llm_cache(ctx, cgraph, n_nodes, prefix_end, std::move(llm));
         }
+    } else {
+        execute = select_llm_executor(ctx, cached->matched);
+        if (!prepare_llm_rows(ctx, cached->matched, execute)) return GGML_STATUS_FAILED;
     }
-    if (cached) {
+    {
         const auto& llm = cached->matched;
         const auto prefix = fallback(0, cached->prefix_end);
         if (prefix != GGML_STATUS_SUCCESS) return prefix;
@@ -220,7 +289,8 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
                          (llm.last_node_idx < n_nodes - 1) ? 1 : 0);
         }
         try {
-            auto st = execute_matched_llm_graph(ctx, llm);
+            const auto launches = ctx.stats.multi_fullnet_launches;
+            auto st = execute(ctx, llm);
             if (st == GGML_STATUS_SUCCESS) {
                 int tail_start = llm.last_node_idx + 1;
                 // If stochastic BF16 sampling is disabled via ablation flag, execute tail ops via fallback!
@@ -265,8 +335,18 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
                 return GGML_STATUS_SUCCESS;
             }
             if (ctx.debug && st != GGML_STATUS_SUCCESS) {
-                std::fprintf(stderr, "[cv84x6-ggml] execute_matched_llm_graph returned %d (M=%u n_out=%u prune_M=%u)\n",
+                std::fprintf(stderr, "[cv84x6-ggml] LLM executor returned %d (M=%u n_out=%u prune_M=%u)\n",
                              static_cast<int>(st), llm.M, llm.n_outputs, llm.post_prune_M);
+            }
+            if (ctx.stats.multi_fullnet_launches != launches) {
+                ctx.drain_after_error();
+                return st;
+            }
+            // An executor may decline a binding after a CPU prefix has
+            // already run. Resume at the first untouched node exactly once.
+            if (cached->prefix_end > 0) {
+                ++ctx.stats.fallback_graph_calls;
+                return fallback(cached->prefix_end, n_nodes);
             }
         } catch (const std::exception& e) {
             ctx.drain_after_error();
@@ -397,17 +477,20 @@ Result GraphDispatch::try_audio_encoder() const {
 }
 
 #else
-bool GraphDispatch::match_host_graph() const {
+bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
     if (lookup_cgraph_mtp_cache(ctx, cgraph, n_nodes)) return true;
     MatchedMtpGraph mtp;
     if (match_mtp_graph(cgraph, mtp)) {
         insert_cgraph_mtp_cache(ctx, cgraph, n_nodes, 0, std::move(mtp));
         return true;
     }
-    if (lookup_cgraph_llm_cache(ctx, cgraph, n_nodes)) return true;
+    if (const auto* cached = lookup_cgraph_llm_cache(ctx, cgraph, n_nodes)) {
+        matched = &cached->matched;
+        return true;
+    }
     MatchedLlmGraph llm;
     if (match_transformer_llm_graph(cgraph, llm)) {
-        insert_cgraph_llm_cache(ctx, cgraph, n_nodes, 0, std::move(llm));
+        matched = &insert_cgraph_llm_cache(ctx, cgraph, n_nodes, 0, std::move(llm)).matched;
         return true;
     }
     MatchedBidirEncoderGraph bidir;
@@ -451,7 +534,9 @@ ggml_status GraphDispatch::run() const {
         ggml_status sd_status = GGML_STATUS_SUCCESS;
         if (sd_exec::try_execute_diffusion_2d_graph(ctx, cgraph, sd_status)) return sd_status;
     }
-    if (match_host_graph()) {
+    const MatchedLlmGraph* llm = nullptr;
+    if (match_host_graph(llm)) {
+        if (llm && !stage_output_ids(ctx, *llm)) return GGML_STATUS_FAILED;
         ++ctx.stats.host_mock_matched;
         return fallback(0, n_nodes);
     }

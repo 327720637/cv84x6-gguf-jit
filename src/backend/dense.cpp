@@ -27,8 +27,15 @@ ggml_status execute_matched_dense_graph(BackendContext& ctx, const MatchedLlmGra
 }
 
 ggml_status DenseRequest::run(std::chrono::steady_clock::time_point tp0) {
+    if (!ctx.use_stage_in_ion && !batch.input.prepare(ctx, g)) return GGML_STATUS_FAILED;
+    if (prof) {
+        double dt = us_since(tp0);
+        if (is_dec_fast) ctx.prof.dec_embd_us += dt;
+        else ctx.prof.pp_embd_us += dt;
+        tp0 = std::chrono::steady_clock::now();
+    }
     for (const auto& l : g.layers) batch.observe(l);
-    if (!batch.prepare_attention(ctx, g) ||
+    if (!batch.prepare_attention(ctx, g) || !batch.prepare_outputs(ctx, g) ||
         !state.prepare(ctx, rt, batch.rec_buf, g, batch.first_gdn, batch.n_gdn_layers, batch.gdn_conv_dim)) {
         return GGML_STATUS_FAILED;
     }
@@ -37,17 +44,7 @@ ggml_status DenseRequest::run(std::chrono::steady_clock::time_point tp0) {
         double dt = us_since(tp0);
         if (is_dec_fast) ctx.prof.dec_meta_us += dt;
         else ctx.prof.pp_meta_us += dt;
-        tp0 = std::chrono::steady_clock::now();
     }
-    if (!ctx.use_stage_in_ion) {
-        if (!batch.input.prepare(ctx, g)) return GGML_STATUS_FAILED;
-    }
-    if (prof) {
-        double dt = us_since(tp0);
-        if (is_dec_fast) ctx.prof.dec_embd_us += dt;
-        else ctx.prof.pp_embd_us += dt;
-    }
-    if (!batch.prepare_outputs(ctx, g)) return GGML_STATUS_FAILED;
     const uint32_t rotary_dim_fa = (batch.first_fa->rope.n_dims > 0)
                                        ? static_cast<uint32_t>(batch.first_fa->rope.n_dims)
                                        : batch.first_fa->head_dim;

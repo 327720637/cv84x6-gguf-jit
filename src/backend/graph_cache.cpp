@@ -1,5 +1,7 @@
 #include "graph_cache.hpp"
 
+#include <algorithm>
+
 namespace cv84x6::backend {
 
 namespace {
@@ -13,6 +15,37 @@ inline size_t cgraph_total_view_offset(const ggml_tensor* t) {
         t = t->view_src;
     }
     return off;
+}
+
+bool is_output_crop(const ggml_tensor* t, const ggml_tensor* ids) {
+    return ids && t && t->op == GGML_OP_GET_ROWS && t->src[1] == ids;
+}
+
+// Pointer equality alone cannot distinguish recycled tensors. The ordinary
+// probes compare the two producer pointers, extents and view offsets. Recheck
+// the layouts that allow a flat read, including single-row and empty batches.
+bool output_layout_matches(const CachedCgraphLlmEntry& e, const ggml_tensor* t) {
+    const auto* ids = e.matched.inp_out_ids;
+    if (!is_output_crop(t, ids) || e.matched.has_hc) return true;
+    const auto* src = t->src[0];
+    auto matrix = [](const ggml_tensor* a, ggml_type type, int64_t width, int64_t rows) {
+        const size_t element = type == GGML_TYPE_I32 ? sizeof(int32_t) : sizeof(float);
+        const size_t stride = width * element;
+        return a && a->type == type && a->ne[0] == width && a->ne[1] == rows &&
+               a->ne[2] == 1 && a->ne[3] == 1 && a->nb[0] == element && a->nb[1] == stride &&
+               a->nb[2] == stride * rows && a->nb[3] == a->nb[2];
+    };
+    if (!matrix(src, GGML_TYPE_F32, t->ne[0], e.matched.M) ||
+        !matrix(t, GGML_TYPE_F32, t->ne[0], e.matched.n_outputs) ||
+        !matrix(ids, GGML_TYPE_I32, e.matched.n_outputs, 1)) return false;
+    if (ids->op == GGML_OP_NONE) return !ids->view_src && !ids->view_offs;
+    // An input view must itself have a probe, guarding its original source.
+    const auto* end = e.probe_ptr + e.n_probes;
+    const auto* base = ids->src[0];
+    return (ids->op == GGML_OP_VIEW || ids->op == GGML_OP_RESHAPE) &&
+           base && base->op == GGML_OP_NONE && ids->view_src == base && base->type == ids->type &&
+           ids->view_offs <= ggml_nbytes(base) && ggml_nbytes(ids) <= ggml_nbytes(base) - ids->view_offs &&
+           std::find(e.probe_ptr, end, ids) != end;
 }
 
 } // namespace
@@ -41,7 +74,7 @@ const CachedCgraphLlmEntry* lookup_cgraph_llm_cache(BackendContext& ctx, ggml_cg
                 s5_voff != e.probe_src5_view_offs[p] ||
                 s1_ne0 != e.probe_src1_ne0[p] ||
                 p1 != e.probe_op_param1[p] ||
-                p2 != e.probe_op_param2[p]) {
+                p2 != e.probe_op_param2[p] || !output_layout_matches(e, t)) {
                 ok = false;
                 break;
             }
@@ -91,6 +124,21 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx, ggml_cg
     add_probe(n_nodes - 1);
     add_probe(e.matched.h_nextn_write_idx);
     if (e.matched.last_node_idx >= 0) add_probe(e.matched.last_node_idx);
+    // Reserve probes for every use of the same selection, not just the
+    // first GET_ROWS. Guard the consumers too, in case an edge is rewired.
+    if (const auto* ids = e.matched.inp_out_ids) {
+        for (int i = 0; i < n_nodes; ++i) {
+            const auto* t = ggml_graph_node(cgraph, i);
+            if (t == ids || is_output_crop(t, ids) ||
+                is_output_crop(t->src[0], ids) || is_output_crop(t->src[1], ids)) {
+                add_probe(i);
+                if (e.n_probes == CachedCgraphLlmEntry::kMaxProbes) {
+                    e.cgraph = nullptr; // This invocation only, never reuse a partial guard.
+                    break;
+                }
+            }
+        }
+    }
     // Probe first FA, GDN, SSM_CONV, FILL, state CPY, and non-embedding GET_ROWS nodes so
     // rs_head/rs_zero/rs_in_place/n_streams changes NEVER alias across slots!
     bool got_fa = false, got_gdn = false, got_conv = false, got_fill = false, got_cpy = false, got_rs_gr = false;
@@ -102,6 +150,7 @@ const CachedCgraphLlmEntry& insert_cgraph_llm_cache(BackendContext& ctx, ggml_cg
         else if (!got_fill && t->op == GGML_OP_FILL) { add_probe(i); got_fill = true; }
         else if (!got_cpy && t->op == GGML_OP_CPY) { add_probe(i); got_cpy = true; }
         else if (!got_rs_gr && t->op == GGML_OP_GET_ROWS &&
+                 !is_output_crop(t, e.matched.inp_out_ids) &&
                  t->src[0] != e.matched.tok_embd_weight &&
                  t->src[0] != e.matched.ple_table_w &&
                  t->src[0] != e.matched.gated_ple_tok_embd_w) {
@@ -247,8 +296,14 @@ void insert_cgraph_sd_cache(BackendContext& ctx, ggml_cgraph* cgraph, int n_node
     add_probe(0);
     add_probe(n_nodes - 1);
     bool got_conv = false, got_gn = false, got_ts = false, got_fa = false, got_mm = false;
-    for (int i = 0; i < n_nodes && !(got_conv && got_gn && got_ts && got_fa && got_mm); ++i) {
+    // A rejected LLM graph can run through the segment executor. Do not let
+    // that shortcut bypass output-index validation when the graph is reused.
+    bool has_state = false, has_rows = false;
+    for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* t = ggml_graph_node(cgraph, i);
+        has_state |= t->op == GGML_OP_SET_ROWS || t->op == GGML_OP_GATED_DELTA_NET;
+        has_rows |= t->op == GGML_OP_GET_ROWS && t->src[0] && t->src[0]->type == GGML_TYPE_F32;
+        if (has_state && has_rows) return;
         if (!got_conv && t->op == GGML_OP_CONV_2D) { add_probe(i); got_conv = true; }
         else if (!got_gn && t->op == GGML_OP_GROUP_NORM) { add_probe(i); got_gn = true; }
         else if (!got_ts && t->op == GGML_OP_TIMESTEP_EMBEDDING) { add_probe(i); got_ts = true; }

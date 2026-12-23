@@ -149,16 +149,15 @@ bool LlmEmbeddings::prepare(BackendContext& ctx, const MatchedLlmGraph& g) {
 }
 
 bool LlmBatch::prepare_outputs(BackendContext& ctx, const MatchedLlmGraph& g) {
-    ctx.host_outids_buf.clear();
+    // Dispatch has already staged this request before the CPU prefix. Only
+    // the identity selection can use a decode plan that emits every row.
     outids_identity = (g.n_outputs == g.M);
-    if (g.inp_out_ids != nullptr && g.n_outputs != 0) {
-        ctx.host_outids_buf.resize(g.n_outputs);
-        if (!read_tensor_to_host(g.inp_out_ids, ctx.host_outids_buf.data(), g.n_outputs * sizeof(int32_t))) {
-            return false;
-        }
-        if (outids_identity) {
+    if (g.inp_out_ids) {
+        if (ctx.host_outids_buf.size() != g.n_outputs) return false;
+        // For M=N=1 the only in-range row is zero.
+        if (outids_identity && g.n_outputs > 1) {
             for (uint32_t i = 0; i < g.n_outputs; ++i) {
-                if (ctx.host_outids_buf[i] != static_cast<int32_t>(i)) {
+                if (static_cast<uint32_t>(ctx.host_outids_buf[i]) != i) {
                     outids_identity = false;
                     break;
                 }

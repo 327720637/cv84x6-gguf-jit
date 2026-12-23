@@ -697,8 +697,8 @@ void matrices(Suite& s) {
     }
 }
 
-Tensor gdn(Fixture& f, ggml_type type, int gates, bool replay, bool keep, int count = 2) {
-    constexpr int d = 128, h = 2, t = 3, b = 2, pending = 2;
+Tensor gdn(Fixture& f, ggml_type type, int gates, bool replay, bool keep, int count = 2, int d = 128) {
+    constexpr int h = 2, t = 3, b = 2, pending = 2;
     auto q = f.values(type, d, 1, t, b, 2, 0.125f);
     auto k = f.values(type, d, 1, t, b, 1, 0.125f);
     auto v = f.values(type, d, h, t, b, 5, 0.125f);
@@ -764,10 +764,16 @@ void attention(Suite& s) {
     }
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int gates : {1, 128}) {
-            const std::string name = std::string("GATED_DELTA_NET ") + ggml_type_name(type) + " g=" + std::to_string(gates);
+            const std::string name = std::string("GATED_DELTA_NET D=128 ") + ggml_type_name(type) + " g=" + std::to_string(gates);
             s.check(name, [=](Fixture& f) { return gdn(f, type, gates, false, false); });
             s.check(name + " replay", [=](Fixture& f) { return gdn(f, type, gates, true, false); });
             s.check(name + " keep", [=](Fixture& f) { return gdn(f, type, gates, true, true); });
+        }
+        for (int gates : {1, 256}) {
+            const std::string name = std::string("GATED_DELTA_NET D=256 ") + ggml_type_name(type) + " g=" + std::to_string(gates);
+            s.reject(name, [=](Fixture& f) { return gdn(f, type, gates, false, false, 2, 256); });
+            s.reject(name + " replay", [=](Fixture& f) { return gdn(f, type, gates, true, false, 2, 256); });
+            s.reject(name + " keep", [=](Fixture& f) { return gdn(f, type, gates, true, true, 2, 256); });
         }
     }
     s.reject("GDN replay past capacity", [](Fixture& f) {

@@ -6,16 +6,18 @@ set -euo pipefail
 # Fixed CI contract:
 #   Inputs (env vars or CLI flags):
 #     LLAMA_BUILD_DIR   - path to built upstream llama.cpp (containing bin/llama-cli, etc.)
+#     LLAMA_CPP_DIR     - upstream source for the logits probe (provided by CI)
 #     CV84X6_BUILD_DIR  - path to built cv84x6-gguf-jit (containing libggml-cv84x6.so;
 #                         auto-probes build-rel / build-host / build if unset)
 #
 #   Verifies:
 #     1. Dynamic plugin discovery (`llama-cli --list-devices` registers `CV84X6`).
 #     2. Tiny synthetic GGUF loading & graph matching (`host_mock_matched > 0`, `fallback=0`) across
-#        dense_gqa, hybrid_gdn_fa (non-16 vocab), sparse_moe, mixed_dense_moe, dense_qkv_bias,
+#        dense_gqa, quantized hybrid GDN + FA (non-16 vocab), sparse_moe, mixed_dense_moe, dense_qkv_bias,
 #        plus continuous-batching multi-stream (`llama-batched-bench`), `llama-bench`,
 #        `llama-embedding`, and deterministic cross-run consistency.
 #     3. Negative safety gates:
+#        - Dense GDN with either F32 gate projection must use the unfused path.
 #        - Invalid `CV84X6_CORE_LIST=99` MUST hard-fail with non-zero exit (no silent fallback).
 #        - Unsupported ultra-low-bit quantization (`Q2_K`) MUST safely fall back to CPU without crash.
 
@@ -106,19 +108,65 @@ check_host_match() {
     python3 "${SCRIPT_DIR}/check_ggml_stats.py" host_mock "$2"
 }
 
-# Step 2: Synthetic GGUF topology suite via llama-cli (single-turn, greedy, fallback=0)
-echo "--- [G4.2] Synthetic topology graph matching (fallback=0) ---"
-for topo in dense_gqa hybrid_gdn_fa sparse_moe mixed_dense_moe dense_qkv_bias; do
-    model="${TMP_DIR}/models/${topo}.gguf"
-    log="${TMP_DIR}/${topo}_cli.log"
+# Step 2: Run the same workload for matched and deliberately unsupported weights.
+run_topology() {
+    local model="${TMP_DIR}/models/$1.gguf"
     GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
         timeout -k 5 45 "${LLAMA_BIN}/llama-cli" \
             -m "${model}" -ngl 99 -c 128 -n 4 --temp 0 --seed 42 \
             -p "hello test" --single-turn --simple-io --no-display-prompt \
-            < /dev/null > "${log}" 2>&1
+            < /dev/null > "${2}.out" 2> "$2"
+}
+echo "--- [G4.2] Synthetic topology graph matching (fallback=0) ---"
+for topo in dense_gqa hybrid_gdn_fa_q8 hybrid_gdn_fa_wide sparse_moe mixed_dense_moe dense_qkv_bias; do
+    log="${TMP_DIR}/${topo}_cli.log"
+    run_topology "${topo}" "${log}"
     check_host_match "${topo}/llama-cli" "${log}"
 done
-echo "[PASS] G4.2 All 5 synthetic LLM topologies matched with fallback=0"
+echo "[PASS] G4.2 All 6 synthetic LLM topologies matched with fallback=0"
+
+for topo in hybrid_gdn_fa hybrid_gdn_fa_alpha_f32 hybrid_gdn_fa_beta_f32; do
+    log="${TMP_DIR}/${topo}_cli.log"
+    run_topology "${topo}" "${log}"
+    python3 - "${log}" <<'PY'
+import sys
+
+total = 0
+# The segment executor also runs unfused CPU ops on the host. That path
+# increments cpu_fallback_ops without incrementing the whole-graph counter.
+for line in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    _, marker, record = line.partition("[cv84x6-ggml-stats]")
+    if not marker:
+        continue
+    fields = dict(field.split("=", 1) for field in record.split())
+    graphs = int(fields["graphs"])
+    if (fields["mode"] != "host_mock" or
+            any(int(fields[k]) for k in ("host_mock_matched", "llm_fused", "mtp_fused", "vit_fused", "multi_fullnet")) or
+            (graphs and not int(fields["cpu_fallback_ops"]))):
+        sys.exit(f"Unexpected Dense fallback stats in {sys.argv[1]}: {record}")
+    total += graphs
+if not total:
+    sys.exit(f"No active backend stats in {sys.argv[1]}")
+print(f"  {sys.argv[1].split('/')[-1]}: {total} graphs ran without LLM fusion")
+PY
+done
+echo "[PASS] G4.2 Dense F32 alpha, beta and both safely fell back"
+
+# The upstream headers are available in CI. Keep binary-only invocations working.
+if [[ -n "${LLAMA_CPP_DIR:-}" ]]; then
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
+        -I"${LLAMA_CPP_DIR}/include" -I"${LLAMA_CPP_DIR}/ggml/include" \
+        "${REPO_ROOT}/tests/test_ggml_logits_readback.cpp" -L"${LLAMA_BIN}" \
+        -lllama -lggml -lggml-base -o "${TMP_DIR}/test_logits"
+    for topo in hybrid_gdn_fa_q8 mixed_dense_moe; do
+        log="${TMP_DIR}/${topo}_logits.log"
+        GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+            timeout -k 5 120 "${TMP_DIR}/test_logits" "${TMP_DIR}/models/${topo}.gguf" "${LLAMA_BIN}" \
+                > "${log}.out" 2> "${log}" || { tail -n 25 "${log}" >&2; exit 1; }
+        check_host_match "${topo}/logits" "${log}"
+    done
+    echo "[PASS] G4.2 Selected logits match full outputs byte for byte"
+fi
 
 # Step 3: Cross-request determinism on dense_gqa (two independent greedy runs must match byte-for-byte)
 echo "--- [G4.3] Cross-request greedy determinism ---"
@@ -157,11 +205,12 @@ echo "[PASS] G4.4 llama-bench and llama-batched-bench (B=4) passed with fallback
 # Step 5: llama-embedding on embedding_pool topology
 echo "--- [G4.5] llama-embedding pooling ---"
 EMB_LOG="${TMP_DIR}/emb.log"
+# Keep the long vector on stdout separate from the backend stats on stderr.
 GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
     timeout -k 5 45 "${LLAMA_BIN}/llama-embedding" \
         -m "${TMP_DIR}/models/embedding_pool.gguf" -ngl 99 -c 256 -b 256 -ub 256 -fit off --pooling last \
-        -p "hello world" < /dev/null > "${EMB_LOG}" 2>&1
-if ! grep -q "embedding 0:" "${EMB_LOG}"; then
+        -p "hello world" < /dev/null > "${EMB_LOG}.out" 2> "${EMB_LOG}"
+if ! grep -q "embedding 0:" "${EMB_LOG}.out"; then
     echo "FAIL [embedding_pool]: llama-embedding did not emit embedding vector" >&2
     tail -n 30 "${EMB_LOG}" >&2
     exit 1
