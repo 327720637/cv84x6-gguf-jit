@@ -51,6 +51,7 @@ struct LmemPlan {
     uint32_t u8_q_addr = 0;            // Unpacked UINT8/INT8 [1, tn, 1, tk] scratch for W5/W6
     uint32_t q_addr[2] = {0, 0};       // Ping-pong scale_zp (or single preloaded q_addr[0])
     uint32_t dq_addr = 0;              // Dequantized BF16 weight [1, tn, 1, tk] (also aliases u8_h)
+    uint32_t dq_stride = 0;            // Offset of the odd stripe's BF16 tile
     uint32_t total_bytes = 0;
 };
 
@@ -58,7 +59,7 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
                      uint32_t max_core_n, uint32_t K,
                      uint32_t group_size, uint32_t weight_bits,
                      bool decode_path, bool preload_all_q,
-                     bool k_outer_resident_y = false) {
+                     bool k_outer_resident_y = false, bool reuse_split_low = false) {
     LmemPlan p;
     uint32_t cursor = 0;
 
@@ -81,8 +82,20 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
 
     const uint32_t w_lanes = div_up(tn, kNpuNum);
     const uint32_t w_one = align64(w_lanes * u8_eu_stride(tk_p0));
+    const uint32_t dq_bytes = align64(w_lanes * bf16_eu_stride(tk) * 2u);
     p.w_addr[0] = cursor;
-    cursor += w_one;
+    if (reuse_split_low) {
+        // [even low | shared scratch | odd low]. The first two unpack
+        // instructions consume the current low plane before writing u8_h.
+        // Its BF16 tile may then overlap that plane, never the concurrent
+        // DMA into the other end. Both high planes stay separate.
+        assert(tk_p1 && !preload_all_q && (!multi_k || k_outer_resident_y));
+        p.dq_addr = cursor;
+        p.dq_stride = w_one;
+        cursor += dq_bytes;
+    } else {
+        cursor += w_one;
+    }
     p.w_addr[1] = cursor;
     cursor += w_one;
 
@@ -112,9 +125,10 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
         cursor += q_one;
     }
 
-    const uint32_t dq_bytes = align64(w_lanes * bf16_eu_stride(tk) * 2u);
-    p.dq_addr = cursor;
-    cursor += dq_bytes;
+    if (!reuse_split_low) {
+        p.dq_addr = cursor;
+        cursor += dq_bytes;
+    }
 
     if (k_outer_resident_y) {
         assert(!decode_path);
@@ -123,8 +137,14 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
         p.y_all_base_addr = cursor;
         p.y_all_slot_stride = y_one;
         cursor += num_n_tiles * y_one;
-        p.y_part_addr = cursor;
-        cursor += y_one;
+        // The unpacked integers are dead after dequantization. The
+        // partial product is consumed before the next stripe unpacks.
+        if (reuse_split_low && y_one <= w_lanes * tk) {
+            p.y_part_addr = p.u8_q_addr;
+        } else {
+            p.y_part_addr = cursor;
+            cursor += y_one;
+        }
     } else if (decode_path) {
         assert(tm <= kNpuNum);
         // Y_T: [1, tn, 1, tm] BF16 -> for tm <= 16, bf16_eu_stride(tm)*2 == kEuBytes (32B)
@@ -799,6 +819,29 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
         }
     }
 
+    // Lock in the normal M/K schedule first. Including the overlap in the
+    // search could turn a rounded multi-K reduction into a single MM when
+    // a batch is split into shorter per-sequence panels.
+    auto widen_split = [&](Dq2MatMulTilingInfo t) {
+        const bool full_decode = t.use_decode_transpose_path && t.tk == cfg.K && t.tn <= 128;
+        const bool narrow_prefill = t.use_k_outer_resident_y && t.tm > 256 && t.tn <= 32;
+        if (num_cores != 4 || cfg.weight_per_core_sliced || cfg.force_tn || cfg.force_tm || cfg.force_tk ||
+            t.preload_all_scale_zp ||
+            !is_split_plane_bits(cfg.weight_bits) || cfg.sym_zp_bf16 || cfg.K <= 4096 ||
+            max_core_n < 1024 || (!full_decode && !narrow_prefill)) return t;
+        // Keep enough stripes to cover the pipeline fill and drain.
+        const uint32_t tn = t.tn + kNpuNum;
+        if (tn * 8 > max_core_n) return t;
+        const auto plan = layout_lmem(t.tm, t.tk, tn, max_core_n, cfg.K, cfg.group_size, cfg.weight_bits,
+                                      t.use_decode_transpose_path, false, t.use_k_outer_resident_y, true);
+        if (plan.total_bytes <= kLaneSize) {
+            t.tn = tn;
+            t.reuse_split_low = true;
+            t.peak_lmem_bytes_per_lane = plan.total_bytes;
+        }
+        return t;
+    };
+
     // Search for the best fitting (tm, tk, tn, preload_all_q) within kLaneSize (256 KiB):
     // 1. Find best standard (single-K preferred, then standard multi-K) tiling.
     const uint32_t min_tn_pref = (cfg.force_tn > 0) ? 1u : std::min<uint32_t>(32u, max_core_n);
@@ -854,8 +897,9 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
         // Grouping independent requests can make a previously single-K
         // projection spill. K-outer adds rounded partial results, so that
         // change alone can alter the next token of an existing request.
-        // Retain the widest legal full-K panel, or the serial multi-K plan.
-        // A multi-K plan never preloads a mutable scale slab.
+        // Pin the serial reduction. Independent rows can share a larger
+        // resident-Y panel when that eliminates complete weight passes.
+        Dq2MatMulTilingInfo serial;
         if (cfg.rows_per_sequence && cfg.rows_per_sequence < cfg.M &&
             cfg.M % cfg.rows_per_sequence == 0 && !cfg.force_tm && !cfg.force_tn) {
             auto single = cfg;
@@ -863,7 +907,11 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
             single.rows_per_sequence = 0;
             const auto ref = plan_dq2_matmul_tiling(single, num_cores);
             if (ref.tk == cfg.K && found_std && best_std.tk == cfg.K) return best_std;
-            if (ref.tk != cfg.K && !ref.use_decode_transpose_path) return ref;
+            if (ref.tk != cfg.K && !ref.use_decode_transpose_path) {
+                if (!ref.use_k_outer_resident_y || num_cores != 4 || cfg.weight_per_core_sliced ||
+                    cfg.M < 256 || max_core_n < 1024 || ref.tk < 4096 || ref.tm >= 128) return ref;
+                serial = ref;
+            }
         }
         std::vector<uint32_t> kouter_tks;
         for (uint32_t d : {2u, 3u, 4u, 6u, 8u}) {
@@ -882,12 +930,14 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
             }
         }
         std::sort(kouter_tks.begin(), kouter_tks.end(), std::greater<uint32_t>());
+        if (serial.tk) kouter_tks.assign(1, serial.tk);
 
         uint32_t std_passes = found_std ? div_up(cfg.M, best_std.tm) : UINT32_MAX;
         bool std_is_multi_k = found_std && (best_std.tk < cfg.K);
 
         for (uint32_t cur_tm : tm_candidates) {
             uint32_t passes = div_up(cfg.M, cur_tm);
+            if (serial.tk && passes >= div_up(cfg.M, serial.tm)) return serial;
             if (found_std && !std_is_multi_k && passes >= std_passes) continue;
             if (found_std && std_is_multi_k && passes > std_passes) continue;
             for (uint32_t tk : kouter_tks) {
@@ -904,11 +954,12 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                         info.preload_all_scale_zp = false;
                         info.use_k_outer_resident_y = true;
                         info.peak_lmem_bytes_per_lane = plan.total_bytes;
-                        return info;
+                        return widen_split(info);
                     }
                 }
             }
         }
+        if (serial.tk) return serial;
     }
 
     if (found_std) {
@@ -935,7 +986,7 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                 }
             }
         }
-        return best_std;
+        return widen_split(best_std);
     }
 
     throw std::runtime_error("Failed to find valid LMEM tiling for Dq2MatMulConfig (" +
@@ -952,7 +1003,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                 cfg.group_size, cfg.weight_bits,
                                 tiling.use_decode_transpose_path,
                                 tiling.preload_all_scale_zp,
-                                tiling.use_k_outer_resident_y);
+                                tiling.use_k_outer_resident_y, tiling.reuse_split_low);
     assert(lmem.total_bytes <= kLaneSize);
 
     const uint32_t K_p0 = plane0_k_bytes_for(cfg.K, cfg.weight_bits);
@@ -1060,19 +1111,20 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     if (t > 0) store_n_tile(t - 1);
 
                     // BDC: dq2 / LMEM unpack (W_raw -> DQ) + sMM2 (+ wc_ts for M==1)
+                    const auto dq = lmem.dq_addr + buf * lmem.dq_stride;
                     emit_dequant_weight_tile(st, tn, cfg.K, cfg.group_size,
                                              cfg.weight_bits, cfg.weight_signed,
                                              lmem.w_addr[buf], lmem.w_hi_addr[buf],
-                                             lmem.u8_q_addr, q_lmem, lmem.dq_addr,
+                                             lmem.u8_q_addr, q_lmem, dq,
                                              expand_all ? 0 : cfg.sym_zp_bf16);
                     if (tiling.use_decode_transpose_path) {
                         st.emit_mm2(make_mm2_nt(tn, cfg.K, tm,
-                                                lmem.dq_addr, lmem.x_addr[0],
+                                                dq, lmem.x_addr[0],
                                                 lmem.y_t_addr, /*accumulate=*/false));
                         st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.y_t_addr, lmem.y_out_addr[buf]));
                     } else {
                         st.emit_mm2(make_mm2_nt(tm, cfg.K, tn,
-                                                lmem.x_addr[0], lmem.dq_addr,
+                                                lmem.x_addr[0], dq,
                                                 lmem.y_out_addr[buf], /*accumulate=*/false));
                     }
                     st.parallel_end();
@@ -1155,18 +1207,19 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         if (t + 1 < num_n_tiles) load_wn(t + 1);
                         if (is_last_k && t > 0) store_y_slot(t - 1);
 
+                        const auto dq = lmem.dq_addr + buf * lmem.dq_stride;
                         emit_dequant_weight_tile(st, tn, tk, cfg.group_size,
                                                  cfg.weight_bits, cfg.weight_signed,
                                                  lmem.w_addr[buf], lmem.w_hi_addr[buf],
-                                                 lmem.u8_q_addr, lmem.q_addr[buf], lmem.dq_addr,
+                                                 lmem.u8_q_addr, lmem.q_addr[buf], dq,
                                                  cfg.sym_zp_bf16);
                         if (!accum) {
                             st.emit_mm2(make_mm2_nt(tm, tk, tn,
-                                                    lmem.x_addr[0], lmem.dq_addr,
+                                                    lmem.x_addr[0], dq,
                                                     y_slot_addr, /*accumulate=*/false));
                         } else {
                             st.emit_mm2(make_mm2_nt(tm, tk, tn,
-                                                    lmem.x_addr[0], lmem.dq_addr,
+                                                    lmem.x_addr[0], dq,
                                                     lmem.y_part_addr, /*accumulate=*/false));
                             st.emit_ar(make_bf16_add_2d(tm, tn,
                                                         y_slot_addr, y_slot_addr,
@@ -1459,7 +1512,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     };
     std::vector<ProjMeta> metas(n_projs);
     bool any_split_plane = false;
-    uint32_t max_p0 = 0, max_p1 = 0, max_ng = 0;
+    uint32_t max_p1 = 0, max_ng = 0;
 
     for (size_t p = 0; p < n_projs; ++p) {
         const auto& pr = cfg.projs[p];
@@ -1476,7 +1529,6 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                   : (pr.offset_weight + static_cast<uint64_t>(pr.N) * metas[p].K_p0);
         metas[p].ng_total = cfg.K / pr.group_size;
         if (metas[p].K_p1 > 0) any_split_plane = true;
-        max_p0 = std::max(max_p0, metas[p].K_p0);
         max_p1 = std::max(max_p1, metas[p].K_p1);
         max_ng = std::max(max_ng, metas[p].ng_total);
     }
@@ -1507,7 +1559,13 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         x_a = cur;
         cur += align64(x_lanes * bf16_eu_stride(cfg.K) * 2u);
 
-        uint32_t w_one = align64(w_lanes * u8_eu_stride(max_p0));
+        // A narrow W8 auxiliary projection can have the widest rows but
+        // only one lane group. Size each slot for the largest actual tile.
+        uint32_t w_one = 0;
+        for (const auto& m : metas) {
+            const auto lanes = div_up(std::min(max_tn, m.max_core_n), kNpuNum);
+            w_one = std::max(w_one, align64(lanes * u8_eu_stride(m.K_p0)));
+        }
         w_a[0] = cur; cur += w_one;
         w_a[1] = cur; cur += w_one;
 
@@ -1844,6 +1902,11 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             tn_cands.push_back(v);
         }
     }
+
+    // With long rows and many stripes, wider transfers amortize the
+    // descriptor cost even when the last N stripe is short.
+    if (num_cores == 4 && !cfg.weight_per_core_sliced && !cfg.input_rows && cfg.K > 4096 && max_core_n >= 2048)
+        std::sort(tn_cands.rbegin(), tn_cands.rend());
 
     struct SwLmem {
         uint32_t x_addr = 0;

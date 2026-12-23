@@ -4,6 +4,7 @@
 #include "workers.hpp"
 #include "embedding_rows.hpp"
 #include "half_pair.hpp"
+#include "iq4_pack.hpp"
 #include "cv84x6/jit_audio_encdec.hpp"
 
 #include <algorithm>
@@ -210,6 +211,20 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
             info.gguf_dims = {K, nr};
             info.nbytes = nr * row_bytes;
             info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+#if defined(__aarch64__) && defined(__ARM_NEON)
+            // Only complete dense W5 blocks have these three contiguous
+            // planes. Partial IQ4_NL rows and expert layouts stay staged.
+            if (E == 1 && !sliced && K % 256 == 0 && meta.weight_bits == 5 &&
+                meta.group_size == 32 && !meta.sym_zp_bf16 &&
+                (type == GgmlType::IQ4_XS || type == GgmlType::IQ4_NL)) {
+                const auto pack = type == GgmlType::IQ4_XS ? detail::pack_iq4_planes<GgmlType::IQ4_XS>
+                                                           : detail::pack_iq4_planes<GgmlType::IQ4_NL>;
+                const size_t first = size_t(r) * K;
+                if (pack(info.data, size_t(nr) * K / 256, dst + base + first / 2,
+                         dst + base + size_t(N) * K / 2 + first / 8, dst + meta.q_offset + first / 8))
+                    continue;
+            }
+#endif
             const auto part = repack_tensor_to_dq2(info, options);
             if (part.weight_bits != meta.weight_bits || part.sym_zp_bf16 != meta.sym_zp_bf16) {
                 throw std::logic_error("repacked weight layout mismatch");

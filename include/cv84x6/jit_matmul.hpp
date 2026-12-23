@@ -66,6 +66,7 @@ struct Dq2MatMulTilingInfo {
     bool use_decode_transpose_path = false; // M == 1: W_dq @ X^T + wc_ts
     bool use_k_outer_resident_y = false;    // K-outer, N-inner with Y[tm, n_len] resident in LMEM
     bool preload_all_scale_zp = false;
+    bool reuse_split_low = false;         // Alternate BF16 tiles reclaim the consumed W5/W6 low plane
     uint32_t peak_lmem_bytes_per_lane = 0;
     uint32_t core_n_start[kCoreNum] = {0, 0, 0, 0};
     uint32_t core_n_len[kCoreNum] = {0, 0, 0, 0};

@@ -90,6 +90,7 @@ ggml_status DenseRequest::prefill_equal_streams() {
             pcfg.fa_n_streams = batch.graph_fa_streams;
             pcfg.fa_per_token_kv_write = per_stream_tags;
             pcfg.fa_per_stream_kv_read = true;
+            pcfg.share_recurrent_runs = batch.n_gdn_layers > 0 && !state.gdn_is_replay;
             pcfg.gdn_n_seqs = (batch.n_gdn_layers > 0) ? batch.graph_fa_streams : 1u;
             pcfg.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
             pcfg.gdn_rec_slot_stride = state.gdn_rec_slot_bytes;

@@ -157,16 +157,18 @@ TEST_CASE(rebased_dense_images_preserve_active_offsets_and_ignore_unused_bias) {
         b.set(PatchRole::Custom, kTagGdnSpgb, origin + 0x223u, kSlotGdnSpgb);
         return b;
     };
-    auto canonical = make(0);
-    canonical.rebase(used);
     for (const uint64_t origin : {0ULL, 0xffffffc0ULL, 0x200000000ULL}) {
+        // A tag binding is 256-byte aligned even if the minimum live
+        // tensor starts partway into the page or straddles 4 GiB.
+        auto canonical = make(origin & 255);
+        canonical.rebase(used);
         auto b = make(origin);
         const auto bases = b.rebase(used);
         ASSERT_TRUE(b == canonical);
-        ASSERT_EQ(bases[kTagLayerWeights], origin);
-        ASSERT_EQ(bases[kTagKvKRead], origin + 0x700);
-        ASSERT_EQ(bases[kTagKvVWrite], origin + 0x800);
-        ASSERT_EQ(bases[kTagGdnSpgb], origin + 0x200);
+        ASSERT_EQ(bases[kTagLayerWeights], (origin + 33) & ~uint64_t(255));
+        ASSERT_EQ(bases[kTagKvKRead], (origin + 0x704) & ~uint64_t(255));
+        ASSERT_EQ(bases[kTagKvVWrite], (origin + 0x829) & ~uint64_t(255));
+        ASSERT_EQ(bases[kTagGdnSpgb], (origin + 0x223) & ~uint64_t(255));
         ASSERT_EQ(bases[kTagKvKWrite], 0u);
         auto full = program, relative = program;
         ASSERT_EQ(make(origin).apply(full), 5u);
@@ -187,6 +189,41 @@ TEST_CASE(rebased_dense_images_preserve_active_offsets_and_ignore_unused_bias) {
         b.rebase(used);
         ASSERT_TRUE(!(b == canonical));
     }
+}
+
+TEST_CASE(dense_stream_rebase_preserves_multiplexed_kv_tags_and_layer_offsets) {
+    using Bindings = detail::LayerBindings;
+    MultiCoreCmdBuffer cmd(2, 2);
+    for (uint32_t s = 0; s < 2; ++s) {
+        DmaTensorDesc d;
+        d.src_addr = make_tagged_addr(5 + s, s * 512);
+        d.dst_addr = make_tagged_addr(22 + s, 128 + s * 512);
+        auto& core = cmd.core(s);
+        core.emit_dma_tensor(d, PatchRole::KvCacheK, PatchRole::None, kSlotKvKRead);
+        core.emit_dma_tensor(d, PatchRole::KvCacheV, PatchRole::None, kSlotKvVRead);
+        core.emit_dma_tensor(d, PatchRole::None, PatchRole::KvCacheK, kSlotKvKWrite);
+        core.emit_dma_tensor(d, PatchRole::None, PatchRole::KvCacheV, kSlotKvVWrite);
+    }
+    cmd.finalize();
+    const auto used = Bindings::usage(cmd);
+    auto original = Bindings::attention({}, 0x100000080ULL, 0x180000040ULL);
+    auto relative = original;
+    const auto bases = relative.rebase(used, true);
+    for (uint32_t tag = 0; tag < bases.size(); ++tag) {
+        const bool active = tag == 5 || tag == 6 || tag == 22 || tag == 23;
+        ASSERT_EQ(bases[tag], active ? 0x100000000ULL : 0ULL);
+    }
+    auto expected = cmd;
+    ASSERT_EQ(Bindings::attention({}, 0x80, 0x80000040).apply(expected), 8u);
+    ASSERT_EQ(relative.apply(cmd), 8u);
+    for (uint32_t c = 0; c < 2; ++c)
+        ASSERT_EQ(std::memcmp(expected.core(c).gdma_data(), cmd.core(c).gdma_data(), cmd.core(c).gdma_size()), 0);
+    auto adjacent = Bindings::attention({}, 0x100001080ULL, 0x180001040ULL);
+    adjacent.rebase(used, true);
+    ASSERT_TRUE(relative == adjacent);
+    auto shifted_v = Bindings::attention({}, 0x100001080ULL, 0x180001080ULL);
+    shifted_v.rebase(used, true);
+    ASSERT_TRUE(!(relative == shifted_v));
 }
 
 TEST_CASE(test_noncontiguous_kv_write_ranges) {

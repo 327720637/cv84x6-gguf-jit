@@ -1,5 +1,6 @@
 #include "cv84x6/gguf.hpp"
 #include "../src/embedding_rows.hpp"
+#include "../src/iq4_pack.hpp"
 #include "../src/lookup_warmup.hpp"
 #include "test_framework.hpp"
 
@@ -804,6 +805,56 @@ TEST_CASE(test_iq4_direct_w5_repack_bit_exact) {
         const auto got = repack_iq4nl_to_dq2_w5_g32(raw.data(), N, K);
         ASSERT_TRUE(got.scale_zp == ref.scale_zp);
         ASSERT_TRUE(got.weights == ref.weights);
+    }
+}
+
+TEST_CASE(mapped_iq4_tiles_match_w5_planes_and_preserve_boundaries) {
+    constexpr size_t blocks = 4096;
+    std::mt19937 rng(526);
+    for (const bool xs : {true, false}) {
+        const auto pack = xs ? detail::pack_iq4_planes<GgmlType::IQ4_XS> : detail::pack_iq4_planes<GgmlType::IQ4_NL>;
+        const size_t bytes = xs ? 136 : 144;
+        std::vector<uint8_t> raw(blocks * bytes);
+        for (auto& x : raw) x = uint8_t(rng());
+        for (size_t i = 0; i < blocks; ++i) {
+            auto* p = raw.data() + i * bytes;
+            for (unsigned g = 0; g < (xs ? 1u : 8u); ++g) {
+                const auto d = uint16_t((rng() & 0x8000) | (rng() % 0x7c00));
+                std::memcpy(p + g * 18, &d, sizeof(d));
+            }
+            if (i % 17 == 0) std::memset(p + (xs ? 8 : 2), (i % 16) * 17, 16);
+        }
+        // Signed zero, the smallest subnormal and a rounding boundary
+        // sensitive to contracting the wrong multiply-add on AArch64.
+        raw[0] = 0;
+        raw[1] = 0x80;
+        raw[bytes] = 1;
+        raw[bytes + 1] = 0;
+        if (xs) {
+            auto* p = raw.data() + bytes * 2;
+            p[0] = 0x40;
+            p[1] = 0x08;
+            p[2] = 1;
+            p[4] = 13; // signed multiplier -3
+            std::memset(p + 8, 0xf1, 16);
+            p[9] = 0xe4;
+        }
+        const auto ref = xs ? repack_iq4xs_to_dq2_w5_g32(raw.data(), blocks / 2, 512)
+                            : repack_iq4nl_to_dq2_w5_g32(raw.data(), blocks / 2, 512);
+        std::vector<uint8_t> lo(128 * blocks + 2, 0xcd), hi(32 * blocks + 2, 0xab), q(32 * blocks + 2, 0xef);
+        for (size_t first = 0; first < blocks; first += 38) {
+            const auto count = std::min<size_t>(38, blocks - first);
+            ASSERT_TRUE(pack(raw.data() + first * bytes, count, lo.data() + 1 + first * 128,
+                             hi.data() + 1 + first * 32, q.data() + 1 + first * 32));
+        }
+        ASSERT_EQ(std::memcmp(lo.data() + 1, ref.weights.data(), 128 * blocks), 0);
+        ASSERT_EQ(std::memcmp(hi.data() + 1, ref.weights.data() + 128 * blocks, 32 * blocks), 0);
+        ASSERT_EQ(std::memcmp(q.data() + 1, ref.scale_zp.data(), 32 * blocks), 0);
+        ASSERT_TRUE(lo.front() == 0xcd && lo.back() == 0xcd);
+        ASSERT_TRUE(hi.front() == 0xab && hi.back() == 0xab);
+        ASSERT_TRUE(q.front() == 0xef && q.back() == 0xef);
+        raw[bytes + 1] = 0x7c;
+        ASSERT_TRUE(!pack(raw.data(), 2, lo.data(), hi.data(), q.data()));
     }
 }
 
