@@ -1454,6 +1454,13 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     layer.wo = wo;
     layer.wo_b = wo_b;
 
+    // 2b. Unwrap inp_out_ids GET_ROWS: llama.cpp inserts GET_ROWS(final_output, out_ids) before
+    // the wo projection when only a subset of tokens need outputs. Unwrap through it to reach
+    // the actual attention output.
+    if (pre_o && pre_o->op == GGML_OP_GET_ROWS && pre_o->src[0]) {
+        pre_o = unwrap_single_view(pre_o->src[0]);
+    }
+
     // 3. Optional Qwen3.5 Attention Output Gate: MUL(fa_out, SIGMOID(gate))
     const ggml_tensor* fa_reshaped = unwrap_single_view(pre_o);
     const ggml_tensor* gate_view_src = nullptr;
@@ -1693,7 +1700,13 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     layer.gdn_wout = wout;
 
     // 2. Gated RMSNorm: MUL(MUL(RMS_NORM(gdn_out), ssm_norm), SILU/SIGMOID(z_2d))
+    // Handle inp_out_ids GET_ROWS: llama.cpp may insert GET_ROWS(final_output, out_ids) before
+    // the output MUL_MAT when only a subset of tokens need outputs. Unwrap through GET_ROWS to
+    // find the actual gated_mul.
     const ggml_tensor* gated_mul = unwrap_single_view(out_in);
+    if (gated_mul && gated_mul->op == GGML_OP_GET_ROWS && gated_mul->src[0]) {
+        gated_mul = unwrap_single_view(gated_mul->src[0]);
+    }
     if (!gated_mul || gated_mul->op != GGML_OP_MUL || !gated_mul->src[0] || !gated_mul->src[1]) {
         return false;
     }
@@ -1717,6 +1730,11 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
         return false;
     }
     layer.gdn_output_gate_sigmoid = z_is_sigmoid;
+
+    // Unwrap views/reshapes on norm_o to reach the underlying MUL(RMS_NORM, weight).
+    // qwen35 may reshape the GDN output before the gated norm, creating a VIEW that
+    // hides the MUL(RMS_NORM(x), ssm_norm) structure expected by match_rmsnorm_mul.
+    norm_o = unwrap_single_view(norm_o);
 
     const ggml_tensor* gdn_o_view = nullptr;
     const ggml_tensor* ssm_norm_w = nullptr;
@@ -1907,7 +1925,7 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     }
 
     // Validate CV84X6 GDN kernel constraints
-    if (layer.gdn_head_dim != 128u || (layer.gdn_num_v_heads % 4u) != 0 ||
+    if ((layer.gdn_head_dim != 128u && layer.gdn_head_dim != 256u) || (layer.gdn_num_v_heads % 4u) != 0 ||
         layer.gdn_num_k_heads == 0 || (layer.gdn_num_v_heads % layer.gdn_num_k_heads) != 0) {
         return false;
     }
