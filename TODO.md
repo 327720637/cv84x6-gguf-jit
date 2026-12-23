@@ -14,7 +14,7 @@
 | **P0** | **`llama.cpp`** | 全 8 大模型类别（Dense LLM / Sparse MoE & Hybrid SSM-GDN / VLM 图像视频 / 因果与双向 Embedding & Rerank / 音频与 ASR 多模态 / 原生 LLM-TTS / Encoder-Decoder / Diffusion LLM） | **高优推进中** |
 | **P1** | **`whisper.cpp`** | 离线语音识别 ASR（Whisper Tiny / Base / Small / Medium / Large-v3-Turbo，与 P0 共享 1D Conv + 双向 Encoder + Cross-Attention 原语） | **已完成（已合入）** |
 | **P2** | **`stable-diffusion.cpp`** | AIGC 文生图 / 图生图 / 视频生成（阶段 A：DiT Transformer 主干 Flux / SD 3.5 / Qwen-Image / Z-Image / Wan，后续扩展验证 `MiniMax-H3-Image`；阶段 B：VAE / UNet 2D Conv + GroupNorm + Upsample） | **已完成（P2-A + P2-B 实硅闭环）** |
-| **P3** | **非 GGML 轻量固定形状小模型**（如 ONNX Runtime EP） | 轻量固定形状 CV 检测分割 / OCR / 非 LLM 轻量 TTS | **暂缓（仅做后续运行效率评估，动态 JIT 对极小固定形状模型收益预计偏弱）** |
+| **P3** | **非 GGML 生态桥接（`onnxruntime-ggml`）** | 基于 `ggml v0.22.0`（Backend API v2）的标准 ONNX 模型通用推理（Encoder / 语音 TTS / VAD） | **已完成兼容适配与实硅效率评估（PR #83）** |
 
 ---
 
@@ -33,7 +33,8 @@
 - [x] **首批高 ROI 通用 LLM/Hybrid/MoE 原语补齐**：
   - [x] 门控短卷积原语（Gated `shortconv`，覆盖 LFM2 / LFM2-MoE / LFM3 等轻量混合架构，支持 1/2/4 核与多流 `n_seq` 状态复用；实测 `LFM2-1.2B-Q4_K_M` 4 核 `pp512=6610.18 t/s` `196.1×`、`tg128=120.16 t/s` `13.4×`、`B=4` `S_TG=119.78 t/s`、`|ΔPPL|=0.476%`、`fallback=0`、`1024 MiB` 投毒逐位一致）
   - [x] 并行 Dense + Sparse MoE 双分支 FFN 融合原语（纯 DAG 拓扑自动识别，覆盖 Gemma 4 / MiniCPM5 / MiniCPM-V-4.7-1B 类并行双分支结构，1/2/4 核 `GDMA_gather` + Dense 通道通过 G2/G3 虚拟 NaN 投毒验证）
-  - [x] 无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）双 RoPE 参数协同融合（全执行路径支持 + 零缓存键冲突结构哈希验证）
+  - [x] **无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）+ NoPE + 4-Norm + 缩放 `logit_softcap` 通用原语（PR #82）**：纯 DAG 拓扑支持 3:1 SWA+Full NoPE、独立 `attn_gate_w` 前置行裁剪、独立 `attn_post_norm_eps`/`ffn_post_norm_eps` 与 `logit_scale` 折叠 `softcap`；`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` 单芯 4 核 `pp512=350.02–475.67 t/s`、`tg64=7.10–7.16 t/s`、`ΔPPL=-0.076%`、`fallback=0`、`1/2/4-core` 与 `1024 MiB` 投毒逐字节一致
+- [x] **双芯硬件 C2C AllReduce + 单发射整图融合 `TP=2` 与 Multi-Domain `PP=2`/`TP=2`（PR #79 + PR #84）**：通过 `RTLD_LOCAL` 安全的 `tpuRtSetupTopology`/`tpuRtGetTopologyV2` 探测、CDMA 硬件片间通信与单发射融合，消除双芯 `TP=2` Host AllReduce 同步开销（`ar_pct=0.0%`）；实测 `Qwen3.5-4B` `61.21 t/s`（`1.72×` vs 单芯 / `2.23×` vs `C2C=0`）、`Qwen3.8-27B` `11.26 t/s`（`1.86×`）、`Muse-Glimmer-1.5-30B` `13.30 t/s`（`1.86×`，`16`-对齐词表列切分）、`Qwen3.6-35B-A3B` `56.29 t/s`（`2.43×` vs `C2C=0`），全部 `|ΔPPL| <= 0.115%` 且 `1024 MiB` 双卡投毒逐字节一致
 
 ### P0.3 音频多模态、TTS、Encoder-Decoder、Diffusion LLM 与剩余量化类型
 - [x] **音频 / ASR 多模态投影器与声纹编码器（`llama-mtmd-cli` / `libmtmd`）**：纯拓扑 1/2/4 核融合分块 Conv2D 音频编码器（`qwen3a`）与上下文门控空洞卷积 TDNN 声纹编码器（`chatterbox_spkenc`）并提供纯 Python 转换脚本 `tools/convert_campplus_to_gguf.py`（PR #80）：
@@ -48,7 +49,7 @@
 
 | # | 模型大类 | 代表架构 / 能力 | 状态 | 备注 |
 |---|---|---|---|---|
-| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 (`0.6B/8B`) / MiniCPM5-1B·2B / Gemma-4-E2B·E4B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、MTP 与 `1/2/4-core` 绑核 |
+| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 (`0.6B/8B`) / MiniCPM5-1B·2B / Gemma-4-E2B·E4B / Muse-Glimmer-1.5-30B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、NoPE/4-Norm、MTP、`1/2/4-core` 绑核与双芯硬件 C2C `TP=2`（`1.86×`） |
 | 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B / MiniCPM5-15B-A2.5B / LFM2 | `[x]` | 1-Launch `GDMA_gather` + Dense/MoE 混排 + GDN/`shortconv` 环缓 + QSA/HC/0-ION Host PLE + MTP |
 | 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V-4.7-1B / Gemma-4 Vision / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 + 非 RoPE ViT/Resampler |
 | 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni；双向 BERT/BGE/ModernBERT/Nomic/Jina/EmbeddingGemma | `[x]` | 因果、多模态与双向 Encoder 均已实现 `fallback=0` 与实硅闭环 |
@@ -98,7 +99,10 @@
 
 ---
 
-## P3：非 GGML 轻量固定形状小模型（暂缓 — 仅作后续效率评估）
+## P3：非 GGML 生态桥接（`onnxruntime-ggml` — 兼容适配与实硅效率评估）
 
-- [~] **定位说明**：面向轻量固定形状 CV（检测/分割/分类）、OCR、极小非 LLM TTS 等 ONNX 模型（例如 ONNX Runtime Execution Provider）。此类小模型通常算子碎片多、单层计算量小且输入形状固定，动态 JIT 的图分析与单次调度开销占比相对较高，**整体效率往往不如静态离线编译方案**。
-- [~] **后续动作**：暂不投入适配研发；待 P0–P2 主线完成后，择机选取 1–2 个典型小模型做一次轻量定量基准对比（端到端耗时、调度占比、首启延迟 vs 静态编译方案），根据实测数据决定是否立项。
+- [x] **GGML Backend API v2 兼容与零侵入动态桥接（PR #83）**：在 `libggml-cv84x6.so` 补齐 `ggml v0.22.0`（API v2）守卫（与 API v3/v4 零回归共存）、通用 `GGML_OP_ACC` / `GGML_UNARY_OP_ELU` 及 `SegmentPlanner` RAW 延迟冒险与 `GGML_PREC_F32` 精度护栏；配合 `onnxruntime-ggml v0.2.0`（`onnxruntime v1.29.0`）最小化共享 `ggml` 桥接补丁实现原生 4 核 CV84X6 发现与调度
+- [x] **实硅算子矩阵与定量效率评估（详见 [`MODELS.md`](MODELS.md) 第 7 章）**：
+  - `tests/test_ops.py` **121/121（100%）通过**（90.4% 节点调度至 CV84X6 NPU）；
+  - **中大计算密度 Encoder 模型收益显著**：`bge-small-en-v1.5.onnx`（12L BERT, `S=128`）热态 **`93.87 ms`**（vs ORT CPU 4T **`2.17×`** / vs ggml CPU **`3.90×`**，`Cos=0.999909`，`splits=1`，`CV84X6 100%`，`1024 MiB` 投毒逐比特一致）；
+  - **流式单步 `seq=1` 小张量模型验证了预期边界**：`pocket-tts-english-fp32.onnx`（2064 nodes）已达成 `CV84X6 100%`、`splits=1` 与 84/84 张量投毒逐比特一致，但热态延迟 `264.09 ms` 为 ORT CPU（`118.24 ms`）的 `0.45×`（profiling 定位主因：非权重动态注意力 `MUL_MAT` 752 ms + 跨步 `CONT` 549 ms 主机回退）；`silero_vad.onnx`（含 `If` 控制流）`Cos=1.000000`。后续仅按需针对高频动态注意力做专项 NPU 融合。
