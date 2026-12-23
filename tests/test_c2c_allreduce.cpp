@@ -552,6 +552,168 @@ TEST_CASE(c2c_fused_multilayer_dense_and_head_verify) {
 }
 
 // ============================================================================
+// 4b. Multi-Domain 4-Norm + NoPE + Separate Attn Gate + Deferred FFN Post-Norm
+// ============================================================================
+TEST_CASE(c2c_4norm_nope_multidomain_fused_graph_verifies) {
+    MultiCoreCmdBuffer cmd(4, 0);
+    uint16_t msg = 0x18;
+    uint32_t c2c_seq = 0;
+
+    const uint32_t M = 1;
+    const uint32_t hidden = 256;
+    const uint32_t ffn = 512;
+    const uint32_t kv_bucket = 64;
+    const NeuronLayout nl = plan_neuron_layout(M, hidden, ffn, 8, 1, 32,
+                                               /*attn_gate=*/true, 0, 0, 0,
+                                               /*alloc_gate_up=*/false,
+                                               /*sep_attn_gate=*/true);
+    const RopeMaskLayout rl0 = plan_rope_mask_layout(M, 32, kv_bucket);
+    RopeMaskLayout rl1 = plan_rope_mask_layout(M, 32, kv_bucket);
+    rl1.cos_off += 4096;
+    rl1.sin_off += 4096;
+    rl1.mask_off += 4096;
+
+    // Optional unweighted embd_norm before layer 0
+    {
+        RmsNormConfig en;
+        en.M = M;
+        en.hidden = hidden;
+        en.eps = 1e-5f;
+        en.has_weight = false;
+        en.tag_input = kTagActNeuron;
+        en.tag_output = kTagActNeuron;
+        en.offset_input = nl.hidden;
+        en.offset_output = nl.hidden;
+        en.emit_end_barrier = true;
+        en.barrier_msg_id = msg;
+        msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+        emit_rmsnorm_4core(cmd, en);
+    }
+
+    for (uint32_t layer = 0; layer < 2u; ++layer) {
+        const bool is_nope = (layer == 1u);
+        TransformerLayerConfig tc;
+        tc.M = M;
+        tc.kv_bucket = kv_bucket;
+        tc.max_seq = 256;
+        tc.hidden_size = hidden;
+        tc.ffn_size = ffn;
+        tc.n_heads = 8;
+        tc.n_kv_heads = 1;
+        tc.head_dim = 32;
+        tc.rotary_dim = 32;
+        tc.has_rope = !is_nope;
+        tc.has_qk_norm = true;
+        tc.attn_output_gate = true;
+        tc.attn_output_gate_separate = true;
+        tc.has_attn_post_norm = true;
+        tc.attn_post_norm_eps = 1e-8f;
+        tc.has_ffn_post_norm = true;
+        tc.ffn_post_norm_eps = 1e-8f;
+        tc.fa_tag_kv_k_read = is_nope ? 6u : 5u;
+        tc.fa_tag_kv_v_read = is_nope ? 6u : 5u;
+        tc.fa_tag_kv_k_write = is_nope ? 8u : 7u;
+        tc.fa_tag_kv_v_write = is_nope ? 8u : 7u;
+        for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+            tc.fa_kv_read_tags[s] = is_nope ? 6u : 5u;
+            tc.fa_kv_write_tags[s] = is_nope ? 8u : 7u;
+        }
+        tc.neuron = nl;
+        tc.rope_mask = is_nope ? rl1 : rl0;
+        tc.skip_start_barrier = true;
+        tc.fuse_input_res_norm = (layer > 0u);
+
+        TransformerLayerConfig acfg = tc;
+        acfg.skip_post_attn_res_norm = true;
+        emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
+        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, M * hidden, msg, c2c_seq);
+
+        TransformerLayerConfig fcfg = tc;
+        fcfg.skip_start_barrier = true;
+        fcfg.ffn_starts_with_res_norm = true;
+        fcfg.skip_end_residual = true;
+        fcfg.defer_ffn_post_norm = true;
+        emit_transformer_ffn_4core(cmd, fcfg, msg);
+        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, M * hidden, msg, c2c_seq);
+
+        RmsNormConfig rn;
+        rn.M = M;
+        rn.hidden = hidden;
+        rn.eps = 1e-8f;
+        rn.tag_input = kTagActNeuron;
+        rn.offset_input = nl.proj_tmp;
+        rn.tag_weight = kTagLayerWeights;
+        rn.offset_weight = tc.weights.ffn_post_norm_w;
+        rn.tag_output = kTagActNeuron;
+        rn.offset_output = nl.proj_tmp;
+        rn.emit_end_barrier = true;
+        rn.barrier_msg_id = msg;
+        msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+        emit_rmsnorm_4core(cmd, rn);
+    }
+
+    OutputHeadConfig hc;
+    hc.M = M;
+    hc.hidden_size = hidden;
+    hc.vocab_size = 256;
+    hc.lm_head_bits = 4;
+    hc.group_size = 32;
+    hc.tag_input = kTagActNeuron;
+    hc.offset_input = nl.hidden;
+    hc.tag_norm_tmp = kTagActNeuron;
+    hc.offset_norm_tmp = nl.norm;
+    hc.skip_start_barrier = true;
+    hc.fuse_input_res_norm = true;
+    hc.offset_res_b = nl.proj_tmp;
+    hc.tag_head_weights = kTagLayerWeights;
+    hc.tag_logits = kTagLogitsOut;
+    hc.logit_scale = 0.2f;
+    hc.logit_softcap = 20.0f;
+    emit_output_head_4core(cmd, hc, msg);
+    cmd.finalize();
+
+    MultiFullnetRequest req;
+    req.num_cores = 4;
+    req.sccl = ScclInitInfo{2u, 0u, 0u, 0u};
+    req.inputs.push_back({0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0});
+    req.inputs.push_back({0x200000000ULL, make_tagged_addr(kTagLayerWeights, 0), 0});
+    req.inputs.push_back({0x300000000ULL, make_tagged_addr(kTagRopeMask, 0), 0});
+    req.inputs.push_back({0x400000000ULL, make_tagged_addr(5u, 0), 0});
+    req.inputs.push_back({0x410000000ULL, make_tagged_addr(6u, 0), 0});
+    req.inputs.push_back({0x420000000ULL, make_tagged_addr(7u, 0), 0});
+    req.inputs.push_back({0x430000000ULL, make_tagged_addr(8u, 0), 0});
+    req.outputs.push_back({0x500000000ULL, make_tagged_addr(kTagLogitsOut, 0), 0});
+    for (uint32_t c = 0; c < 4u; ++c) {
+        req.bdc_cmd_addrs[c] = 0x600000000ULL + c * 0x100000ULL;
+        req.gdma_cmd_addrs[c] = 0x600080000ULL + c * 0x100000ULL;
+        req.cmd_groups[c].push_back({
+            static_cast<int32_t>(cmd.core(c).bdc_cmd_count()),
+            static_cast<int32_t>(cmd.core(c).gdma_cmd_count()),
+            static_cast<uint32_t>(cmd.core(c).bdc_size()),
+            static_cast<uint32_t>(cmd.core(c).gdma_size()),
+        });
+    }
+    req.cdma_cmd_addrs[0] = 0x700000000ULL;
+    req.cdma_cmd_nums[0] = cmd.cdma().cmd_count();
+
+    VerifyOptions vopts;
+    vopts.strict_bindings = true;
+    VerifyReport rep = verify_multi_fullnet(cmd, req, vopts);
+    ASSERT_TRUE(rep.ok);
+    ASSERT_EQ(c2c_seq, 4u);
+    ASSERT_EQ(rep.total_cdma_cmds, 41u);
+
+    // Also verify C2C=0 deferred prev_ffn_post_norm path on OutputHead
+    OutputHeadConfig hc0 = hc;
+    hc0.skip_start_barrier = false;
+    hc0.has_prev_ffn_post_norm = true;
+    hc0.prev_ffn_post_norm_eps = 1e-8f;
+    hc0.offset_prev_ffn_post_norm_w = 0;
+    MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc0, 4, 0);
+    ASSERT_TRUE(hcmd.core(0).bdc_cmd_count() > 0u);
+}
+
+// ============================================================================
 // 5. Env Parsing & Negative Guards
 // ============================================================================
 TEST_CASE(c2c_env_and_negative_guards) {

@@ -16,6 +16,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
         return a.ffn_size == b.ffn_size && a.ffn_glu_act == b.ffn_glu_act &&
                a.has_ffn_post_norm == b.has_ffn_post_norm &&
                a.ffn_post_norm_eps == b.ffn_post_norm_eps &&
+               a.defer_ffn_post_norm == b.defer_ffn_post_norm &&
                a.has_out_scale == b.has_out_scale &&
                a.has_gated_ple == b.has_gated_ple &&
                a.ple_dim == b.ple_dim && a.ple_total_dim == b.ple_total_dim &&
@@ -68,6 +69,9 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
            a.ffn_glu_act == b.ffn_glu_act &&
            a.has_attn_post_norm == b.has_attn_post_norm && a.attn_post_norm_eps == b.attn_post_norm_eps &&
            a.has_ffn_post_norm == b.has_ffn_post_norm && a.ffn_post_norm_eps == b.ffn_post_norm_eps &&
+           a.defer_ffn_post_norm == b.defer_ffn_post_norm &&
+           a.has_prev_ffn_post_norm == b.has_prev_ffn_post_norm &&
+           a.prev_ffn_post_norm_eps == b.prev_ffn_post_norm_eps &&
            a.has_out_scale == b.has_out_scale &&
            a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
            a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&

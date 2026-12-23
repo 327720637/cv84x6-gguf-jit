@@ -169,6 +169,7 @@ struct LayerWeightOffsets {
     // 4-Norm sandwich & layer-end scalar scaling
     uint64_t attn_post_norm_w = 0; // F32 [hidden]
     uint64_t ffn_post_norm_w = 0;  // F32 [hidden]
+    uint64_t prev_ffn_post_norm_w = 0; // F32 [hidden] (for deferred TP post-AllReduce FFN norm)
     uint64_t out_scale = 0;        // F32 [1]
     // Gated per-layer residual input projection
     uint64_t ple_gate_w = 0, ple_gate_q = 0;
@@ -319,9 +320,14 @@ struct TransformerLayerConfig {
 
     // Tensor-parallel split boundaries (default false; zero effect on single-chip plans):
     // - skip_post_attn_res_norm: stop attention sub-block right after partial O/ssm_out -> proj_tmp
-    // - ffn_starts_with_res_norm: emit fused ResidualAdd1(hidden + proj_tmp) + FFN RMSNorm before SwiGLU
+    // - ffn_starts_with_res_norm: emit optional attn_post_norm + fused ResidualAdd1 + FFN RMSNorm before SwiGLU
+    // - defer_ffn_post_norm: skip ffn_post_norm before returning partial FFN output in proj_tmp for AllReduce
+    // - has_prev_ffn_post_norm: apply previous layer's deferred ffn_post_norm to proj_tmp before fused input ResNorm
     bool skip_post_attn_res_norm = false;
     bool ffn_starts_with_res_norm = false;
+    bool defer_ffn_post_norm = false;
+    bool has_prev_ffn_post_norm = false;
+    float prev_ffn_post_norm_eps = 0.0f;
 
     LayerQuantSpec quant;
     NeuronLayout neuron;
@@ -351,7 +357,10 @@ struct OutputHeadConfig {
     // Optional inter-layer fusion with last layer's down_proj output (proj_tmp)
     bool skip_start_barrier = false;
     bool fuse_input_res_norm = false;
+    bool has_prev_ffn_post_norm = false;
+    float prev_ffn_post_norm_eps = 0.0f;
     uint64_t offset_res_b = 0; // Points to last layer's proj_tmp [M, hidden_size] BF16
+    uint64_t offset_prev_ffn_post_norm_w = 0; // Optional F32 [hidden_size] (deferred TP post-AR norm)
 
     uint8_t tag_head_weights = kTagHeadWeights;
     uint64_t offset_output_norm_w = 0; // F32 [hidden_size]
