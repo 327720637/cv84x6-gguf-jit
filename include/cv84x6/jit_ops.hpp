@@ -244,6 +244,7 @@ struct LogitSoftcapConfig {
     uint32_t M = 1;
     uint32_t N = 1024;
     float cap = 30.0f;
+    float pre_scale = 1.0f; // Optional linear logit_scale applied before tanh softcapping
 
     uint8_t tag_input = 12;
     uint8_t tag_output = 12;
@@ -333,6 +334,7 @@ struct GqaAttentionConfig {
     uint32_t n_kv_heads = 8;
     uint32_t head_dim = 128;
     uint32_t rotary_dim = 0;   // 0 = full head_dim; Qwen3.5 = 64 (Partial RoPE on [0..63])
+    bool has_rope = true;      // false = NoPE (skip Q/K rotary embedding & cos/sin loads)
     bool rope_interleaved = false; // false = NEOX half-split (Qwen2/3/3.5); true = adjacent pairs (Llama 3)
     float attn_scale = 0.0f;   // 0.0 = 1/sqrt(head_dim)
     bool has_qk_norm = true;

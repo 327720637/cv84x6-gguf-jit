@@ -14,7 +14,12 @@
 namespace cv84x6::backend {
 
 bool is_shortconv_or_embdnorm_llm(const MatchedLlmGraph& g) {
-    return g.has_shortconv || (g.has_embd_norm && !is_multidomain_llm(g)) ||
+    if (g.has_shortconv) return true;
+    if (is_multidomain_llm(g)) return false;
+    for (const auto& l : g.layers) {
+        if (l.attn_output_gate || !l.has_rope) return false;
+    }
+    return g.has_embd_norm ||
            (g.has_lm_head && std::fabs(g.logit_scale - 1.0f) > 1e-6f);
 }
 

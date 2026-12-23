@@ -95,7 +95,9 @@ void MultiDomainRequest::fill_all_domains_rope_mask(const CachedLlmPlan& plan, c
             auto* cos_p = reinterpret_cast<float*>(base_buf + rl.cos_off);
             auto* sin_p = reinterpret_cast<float*>(base_buf + rl.sin_off);
             auto* mask_p = reinterpret_cast<float*>(base_buf + rl.mask_off);
-            compute_ggml_rope_cos_sin_fast(dom.rope_table, pos_ptr, cur_M, cos_p, sin_p);
+            if (dom.has_rope) {
+                compute_ggml_rope_cos_sin_fast(dom.rope_table, pos_ptr, cur_M, cos_p, sin_p);
+            }
 
             const bool use_p = use_pruned_masks && dom.has_pruned_mask;
             const int64_t* ki_ptr = use_p ? (dom.pruned_k_idxs.empty() ? nullptr : dom.pruned_k_idxs.data())

@@ -13,6 +13,7 @@ struct KvDomain {
     uint32_t n_kv_heads = 0;
     uint32_t head_dim = 0;
     uint32_t rotary_dim = 0;
+    bool has_rope = true;
     uint64_t kv_stream_bytes = 0;
     RopeOpSpec rope;
     RopeFreqTable rope_table;
@@ -44,6 +45,7 @@ struct MultiDomainPlanReq {
     bool per_token_write = false;
     bool per_stream_read = false;
     bool use_stride_read = false;
+    bool include_embd_norm = false;
     bool include_ple_prologue = false;
     bool include_head = false;
     std::vector<uint32_t> dom_kv_buckets;

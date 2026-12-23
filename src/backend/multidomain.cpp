@@ -19,10 +19,12 @@ namespace cv84x6::backend {
 
 bool is_multidomain_llm(const MatchedLlmGraph& g) {
     if (g.has_gated_ple || g.prune_ids != nullptr || g.inp_prune_keep != nullptr) return true;
+    bool any_attn_gate = false;
     const MatchedLlmLayer* ref_fa = nullptr;
     for (const auto& l : g.layers) {
         if (l.is_gdn) continue;
-        if (l.kv_shared) return true;
+        if (l.kv_shared || !l.has_rope) return true;
+        any_attn_gate |= l.attn_output_gate;
         if (!ref_fa) {
             ref_fa = &l;
         } else if (l.head_dim != ref_fa->head_dim ||
@@ -31,6 +33,7 @@ bool is_multidomain_llm(const MatchedLlmGraph& g) {
                    l.k_cache->buffer != ref_fa->k_cache->buffer ||
                    l.k_cache->ne[1] != ref_fa->k_cache->ne[1] ||
                    l.kq_mask != ref_fa->kq_mask ||
+                   l.has_rope != ref_fa->has_rope ||
                    l.rope.mode != ref_fa->rope.mode ||
                    l.rope.n_dims != ref_fa->rope.n_dims ||
                    l.rope.freq_base != ref_fa->rope.freq_base ||
@@ -41,6 +44,7 @@ bool is_multidomain_llm(const MatchedLlmGraph& g) {
             return true;
         }
     }
+    if (g.has_embd_norm && any_attn_gate && !g.has_shortconv && !g.has_moe && !g.has_hc) return true;
     return false;
 }
 
@@ -92,12 +96,14 @@ bool MultiDomainRequest::discover() {
                 domains[d].n_kv_heads == l.n_kv_heads &&
                 domains[d].head_dim == l.head_dim &&
                 domains[d].rotary_dim == l_rdim &&
-                domains[d].rope.mode == l.rope.mode &&
-                domains[d].rope.freq_base == l.rope.freq_base &&
-                domains[d].rope.freq_scale == l.rope.freq_scale &&
-                domains[d].rope.ext_factor == l.rope.ext_factor &&
-                domains[d].rope.attn_factor == l.rope.attn_factor &&
-                domains[d].rope.freq_factors == l.rope.freq_factors &&
+                domains[d].has_rope == l.has_rope &&
+                (!l.has_rope || (
+                    domains[d].rope.mode == l.rope.mode &&
+                    domains[d].rope.freq_base == l.rope.freq_base &&
+                    domains[d].rope.freq_scale == l.rope.freq_scale &&
+                    domains[d].rope.ext_factor == l.rope.ext_factor &&
+                    domains[d].rope.attn_factor == l.rope.attn_factor &&
+                    domains[d].rope.freq_factors == l.rope.freq_factors)) &&
                 mask_compat) {
                 found = static_cast<int>(d);
                 break;
@@ -111,6 +117,7 @@ bool MultiDomainRequest::discover() {
             dom.n_kv_heads = l.n_kv_heads;
             dom.head_dim = l.head_dim;
             dom.rotary_dim = (l.rope.n_dims > 0) ? static_cast<uint32_t>(l.rope.n_dims) : l.head_dim;
+            dom.has_rope = l.has_rope;
             dom.kv_stream_bytes = static_cast<uint64_t>(l.n_kv_heads) * l_max_seq * l.head_dim * 2ULL;
             dom.rope = l.rope;
             found = static_cast<int>(domains.size());
@@ -159,12 +166,23 @@ bool MultiDomainRequest::discover() {
 }
 
 bool MultiDomainRequest::prepare_masks() {
-    const MatchedLlmLayer& ref_pos_layer = domains[0].owner_layer ? *domains[0].owner_layer : g.layers[0];
-    mrope_used = (ref_pos_layer.rope.mode & GGML_ROPE_TYPE_MROPE) != 0;
-    const size_t pos_elems = mrope_used ? (4u * g.M) : g.M;
-    ctx.host_pos_buf.resize(pos_elems);
-    if (!read_tensor_to_host(ref_pos_layer.rope.pos, ctx.host_pos_buf.data(), pos_elems * sizeof(int32_t))) {
-        return false;
+    const MatchedLlmLayer* ref_pos_layer = nullptr;
+    for (const auto& l : g.layers) {
+        if (!l.is_gdn && l.has_rope && l.rope.pos != nullptr) {
+            ref_pos_layer = &l;
+            break;
+        }
+    }
+    if (ref_pos_layer) {
+        mrope_used = (ref_pos_layer->rope.mode & GGML_ROPE_TYPE_MROPE) != 0;
+        const size_t pos_elems = mrope_used ? (4u * g.M) : g.M;
+        ctx.host_pos_buf.resize(pos_elems);
+        if (!read_tensor_to_host(ref_pos_layer->rope.pos, ctx.host_pos_buf.data(), pos_elems * sizeof(int32_t))) {
+            return false;
+        }
+    } else {
+        mrope_used = false;
+        ctx.host_pos_buf.assign(g.M, 0);
     }
 
     // Read optional prune_ids & inp_prune_keep & inp_out_ids
@@ -225,16 +243,18 @@ bool MultiDomainRequest::prepare_masks() {
             const MatchedLlmLayer* ref_l = dom.owner_layer ? dom.owner_layer : dom.shared_layer;
             if (ref_l) graph_fa_streams = std::max(graph_fa_streams, ref_l->fa_n_streams);
         }
-        const float* ff_ptr = nullptr;
-        if (dom.rope.freq_factors != nullptr) {
-            size_t ff_n = static_cast<size_t>(ggml_nelements(dom.rope.freq_factors));
-            dom.freq_factors.resize(ff_n);
-            if (!read_tensor_to_host(dom.rope.freq_factors, dom.freq_factors.data(), ff_n * sizeof(float))) {
-                return false;
+        if (dom.has_rope) {
+            const float* ff_ptr = nullptr;
+            if (dom.rope.freq_factors != nullptr) {
+                size_t ff_n = static_cast<size_t>(ggml_nelements(dom.rope.freq_factors));
+                dom.freq_factors.resize(ff_n);
+                if (!read_tensor_to_host(dom.rope.freq_factors, dom.freq_factors.data(), ff_n * sizeof(float))) {
+                    return false;
+                }
+                ff_ptr = dom.freq_factors.data();
             }
-            ff_ptr = dom.freq_factors.data();
+            build_rope_freq_table(dom.rope, ff_ptr, dom.head_dim, dom.rope_table);
         }
-        build_rope_freq_table(dom.rope, ff_ptr, dom.head_dim, dom.rope_table);
 
         if (dom.has_owner && dom.owner_layer) {
             dom.k_idxs.resize(g.M);
@@ -421,11 +441,13 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
     const bool per_stream_read = !all_unified_kv && !use_stride_read;
     const bool per_token_write = (g.M > 1u);
 
+    const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
     uint64_t plan_key = g.structural_hash ^ 0x4D444543ULL;
     plan_key ^= (static_cast<uint64_t>(g.M) << 32);
     plan_key ^= (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48);
     plan_key ^= (static_cast<uint64_t>(per_token_write ? 1u : 0u) << 49);
     plan_key ^= (static_cast<uint64_t>(use_stride_read ? 1u : 0u) << 50);
+    plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 51);
     for (size_t d = 0; d < domains.size(); ++d) {
         plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
     }
@@ -450,6 +472,7 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
         mreq.per_token_write = per_token_write;
         mreq.per_stream_read = per_stream_read;
         mreq.use_stride_read = use_stride_read;
+        mreq.include_embd_norm = include_embd_norm;
         mreq.include_ple_prologue = g.has_gated_ple;
         mreq.include_head = true;
         mreq.dom_kv_buckets = dom_bkts;
@@ -527,6 +550,7 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
     pe.hidden_size = g.hidden_size;
     pe.vocab_size = g.vocab_size;
     pe.structural_hash = g.structural_hash;
+    pe.logit_scale = g.logit_scale;
     pe.logit_softcap = g.logit_softcap;
     nextn.attach_pending_logits(g.logits_tensor, std::move(pe));
 

@@ -178,6 +178,7 @@ struct MatchedLlmLayer {
     bool attn_output_gate = false;
     const ggml_tensor* attn_gate_w = nullptr; // Optional separate attention output gate weight [hidden, q_dim]
     const ggml_tensor* attn_gate_b = nullptr; // Optional separate attention output gate bias [q_dim]
+    bool has_rope = true;                     // false when Q/K skip rotary positional embedding (NoPE)
     RopeOpSpec rope;
     const ggml_tensor* k_cache = nullptr; // Persistent KV cache K tensor
     const ggml_tensor* v_cache = nullptr; // Persistent KV cache V tensor

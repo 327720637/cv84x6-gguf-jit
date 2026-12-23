@@ -67,7 +67,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
     std::vector<const MultiCoreCmdBuffer*> cmd_ptrs;
     MultiCoreCmdBuffer ple_cmd(rt->topology());
     MultiCoreCmdBuffer embd_norm_cmd(rt->topology());
-    if (mreq.layer_begin == 0 && g.has_embd_norm) {
+    if (mreq.layer_begin == 0 && mreq.include_embd_norm && g.has_embd_norm) {
         RmsNormConfig en;
         en.M = mreq.cur_M;
         en.hidden = g.hidden_size;
@@ -222,6 +222,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.n_kv_heads = l.n_kv_heads;
         tcfg.head_dim = l.head_dim;
         tcfg.rotary_dim = dom.rotary_dim;
+        tcfg.has_rope = l.has_rope;
         tcfg.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
         tcfg.attn_scale = l.attn_scale;
         tcfg.rms_eps = l.attn_norm_eps;
@@ -232,7 +233,9 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.k_eq_v = l.k_eq_v;
         tcfg.fa_skip_kv_write = l.kv_shared;
         tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
+        tcfg.attn_post_norm_eps = l.attn_post_norm_eps;
         tcfg.has_ffn_post_norm = (l.ffn_post_norm_w != nullptr);
+        tcfg.ffn_post_norm_eps = l.ffn_post_norm_eps;
         tcfg.has_out_scale = (l.out_scale != nullptr);
         tcfg.ffn_glu_act = l.ffn_glu_act;
         tcfg.has_q_bias = (l.wq_b != nullptr);
@@ -340,6 +343,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
         hc.tag_logits = kTagLogitsOut;
         hc.offset_logits = 0;
+        hc.logit_scale = g.logit_scale;
         hc.logit_softcap = g.logit_softcap;
         head_cmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
         cmd_ptrs.push_back(&head_cmd);
