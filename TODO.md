@@ -36,7 +36,9 @@
   - [x] 无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）双 RoPE 参数协同融合（全执行路径支持 + 零缓存键冲突结构哈希验证）
 
 ### P0.3 音频多模态、TTS、Encoder-Decoder、Diffusion LLM 与剩余量化类型
-- [ ] **音频 / ASR 多模态投影器（`llama-mtmd-cli` / `llama-server` 音频编码器）**：复用 P0.2 双向 LayerNorm Encoder、P1 1D Conv 与 P2 通用 4 核 2D Conv 原语，将 **`Qwen3-ASR-0.6B` / `Qwen3-ASR-1.7B`**（`ggml-org/Qwen3-ASR-*-GGUF`，`qwen3a` 3 层 `Conv2D` + 双向 Encoder + Qwen3 解码器）作为**重点真机验证目标**，同时覆盖 Whisper-Audio / Qwen2-Audio / Conformer 类音频编码器零回退加速
+- [x] **音频 / ASR 多模态投影器与声纹编码器（`llama-mtmd-cli` / `libmtmd`）**：纯拓扑 1/2/4 核融合分块 Conv2D 音频编码器（`qwen3a`）与上下文门控空洞卷积 TDNN 声纹编码器（`chatterbox_spkenc`）并提供纯 Python 转换脚本 `tools/convert_campplus_to_gguf.py`（PR #80）：
+  - **`Qwen3-ASR-1.7B`（`Q8_0` + `mmproj-Q8_0`）**：音频编码器热态 `17.70–24.96 ms`（vs 8c ARM CPU **`123.5×–138.2×`**、`Cos 0.99969–0.99979`），中英 `4.2s–30s` 端到端转写 **`RTF 0.068–0.183`**、**`CER=0% / WER=0%`**、零拷贝 DQ2 复用冷启 `677 → 196 ms`、`fallback=0`、`1024 MiB` 投毒逐字节一致
+  - **`CAM++` 中文声纹（`funasr/campplus` 转 GGUF + `mmproj-chatterbox-F16` 交叉校验）**：编译期冻结 BN 折叠 + 段级上下文 MLP 100× FLOP 缩减实现 4,502 节点**整网 1 Launch（`fallback=0`）**，`1s–30s` 热态 **`20.6–84.5 ms`（vs 8c CPU `7.1×–50.4×`、`Cos 0.99911–0.99986`）**，同/异说话人分离度 `0.917 vs 0.039`，`1024 MiB` 投毒逐字节一致
 - [ ] **原生 LLM-TTS 管线**：验证并补齐 OuteTTS / SparkTTS / Orpheus / Kokoro-GGUF 等音频 token 生成及声学解码拓扑缺口
 - [ ] **Encoder-Decoder（T5 / Flan-T5 / BART 类）**：复用 P1 Cross-Attention + 相对位置偏置（Relative Position Bias）原语，打通 `llama.cpp` 编解码器全图融合
 - [ ] **Diffusion LLM（双向去噪语言模型，如 LLaDA / Dream 类）**：复用 P0.2 非因果双向注意力与掩码迭代采样路径，实现多步去噪 4 核静态命令复用
@@ -46,11 +48,11 @@
 
 | # | 模型大类 | 代表架构 / 能力 | 状态 | 备注 |
 |---|---|---|---|---|
-| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 / MiniCPM5-1B·2B / Gemma-4-E2B·E4B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、MTP 与 `1/2/4-core` 绑核 |
+| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 (`0.6B/8B`) / MiniCPM5-1B·2B / Gemma-4-E2B·E4B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、MTP 与 `1/2/4-core` 绑核 |
 | 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B / MiniCPM5-15B-A2.5B / LFM2 | `[x]` | 1-Launch `GDMA_gather` + Dense/MoE 混排 + GDN/`shortconv` 环缓 + QSA/HC/0-ION Host PLE + MTP |
 | 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V-4.7-1B / Gemma-4 Vision / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 + 非 RoPE ViT/Resampler |
 | 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni；双向 BERT/BGE/ModernBERT/Nomic/Jina/EmbeddingGemma | `[x]` | 因果、多模态与双向 Encoder 均已实现 `fallback=0` 与实硅闭环 |
-| 5 | 音频 / ASR 多模态 | **重点验证 `Qwen3-ASR-0.6B / 1.7B`**（`qwen3a`）；Gemma-4 Audio 已实测 `2.25×` | `[ ]` | 复用 P0.2 双向 Encoder + P1 1D Conv + P2 2D Conv，排入 P0.3 重点验收 |
+| 5 | 音频 / ASR 多模态 & 声纹 | `Qwen3-ASR-1.7B` (`qwen3a`) + `CAM++` (`chatterbox_spkenc` / `funasr/campplus`) + Gemma-4 Audio | `[x]` | PR #80 已合入并真机闭环（`Qwen3-ASR` Enc `123×–138×` / `RTF 0.068–0.183`；`CAM++` 1-Launch `7.1×–50.4×`） |
 | 6 | 原生 TTS | LLM-TTS 声学 token 与解码管线 | `[ ]` | 排入 P0.3 |
 | 7 | Encoder-Decoder | T5 / Flan-T5 等编解码器 | `[ ]` | 复用 P1 Cross-Attention 原语 |
 | 8 | Diffusion LLM | 非因果双向去噪 LLM | `[ ]` | 复用 P0.2 双向注意力原语 |

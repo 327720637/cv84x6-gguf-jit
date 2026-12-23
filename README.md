@@ -17,7 +17,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 ## 核心特性
 
 - **零改动对接三大上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）与 `sd-*`（文生图与音视频联合生成 Diffusion/DiT）。
-- **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ ViT / Embedding & Rerank 池化图，稳定 `fallback=0`。
+- **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ ViT / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
 - **零二次量化直通**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `BF16` / `F16` 原生无损重排，全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
 - **高并发连续合批与极速 MoE**：支持 `B=1..8` 跨架构 Continuous Batching（16 无冲突 KV Tag、小批量转置 64-Lane `sMM2`、Unified KV 零串扰），Sparse MoE 具备片上迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码与静态命令复用。
 - **`1/2/4-Core` 运行时物理绑核共存**：同一份 `.gguf` 免离线重编，启动时设置 `CV84X6_CORE_LIST`（如 `3`、`0,1`、`2,3`）即可现场切核并隔离硬件 `MsgSync`，与传统 BModel 同板满载零干扰共存。
@@ -81,7 +81,7 @@ cmake --build build-evb -j8
 ctest --test-dir build-evb --output-on-failure
 ```
 
-### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 18 组单测）
+### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 21 组单测）
 
 ```bash
 # Release (-Werror)
@@ -130,13 +130,24 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
   --host 0.0.0.0 --port 18080
 ```
 
-### 2. 多模态图文问答（ViT 4 核原生融合）
+### 2. 多模态图文问答、语音转写与声纹编码（4 核原生融合）
 
 ```bash
+# 图文问答（ViT 4 核原生融合）
 ./build-llama/bin/llama-mtmd-cli \
   -m Qwen3.5-4B-Q4_K_M.gguf \
   --mmproj Qwen3.5-4B-mmproj-BF16.gguf \
   -ngl 99 --image test.png -p "请描述图片中的主要内容"
+
+# 语音识别（Qwen3-ASR-1.7B，编码器 4 核融合加速 123×–138×）
+./build-llama/bin/llama-mtmd-cli \
+  -m Qwen3-ASR-1.7B-Q8_0.gguf \
+  --mmproj mmproj-Qwen3-ASR-1.7B-Q8_0.gguf \
+  -ngl 99 --audio sample.wav -p ""
+
+# FunASR CAM++ 中文声纹权重转换为 llama.cpp 原生 chatterbox_spkenc GGUF（1-Launch 加速 7.1×–50.4×）
+python3 tools/convert_campplus_to_gguf.py \
+  --input campplus_cn_common.bin --output campplus_cn_common-F16.gguf --outtype f16
 ```
 
 ### 3. Embedding 与 Reranking 服务（4 核原生零回退）
@@ -193,7 +204,7 @@ export GGML_BACKEND_PATH=/path/to/build-evb/libggml-cv84x6.so
 ```text
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
 src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
-tests/            18 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器与 49-op 奇偶校验）
+tests/            21 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、TDNN/转换器单测与 50-op 奇偶校验）
 tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
