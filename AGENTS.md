@@ -35,9 +35,9 @@
 | **纯拓扑图计划与 MTP** | `cv84x6_ggml_plan`: `src/ggml_graph_plan.cpp`, `src/jit_mtp.cpp` | 纯拓扑/形状/类型/`op_params` 图匹配（0 模型名分支、0 设备依赖）与 MTP 指令生成 |
 | **裸 `bmlib` 运行时** | `cv84x6_runtime`: `include/cv84x6/runtime.hpp`, `src/runtime.cpp`, `src/engine.cpp`, `src/vision_encoder.cpp` | 64 位 `_u64` `IonBuffer` RAII（Cached `mmap` + DMA 一致性守卫）、`bm_set_core_affinity`、`bm_thread_sync_from_core`、`sg_api_multi_fullnet` 协议打包与独立推理引擎 |
 | **GGML 后端插件模块** | `ggml-cv84x6`: `src/ggml_backend_cv84x6.cpp`（薄 C 入口）+ `src/backend/{registry,device,buffer,context,capabilities,dispatch,graph_cache,fallback*,logits,dense*,bidir*,whisper*,sd*,qwen4}.cpp`, `src/backend/{moe,hc}/` | GGML Backend API v3/v4 插件注册、设备/缓冲/实例分层所有权、纯拓扑派发与指纹缓存、延迟 logits 读回、单算子回退与各模态执行器（已彻底消除 `.inl` 文本包含） |
-| **发版与单一整合 `.deb` 打包** | `VERSION`, `packaging/upstream.env`, `packaging/check_upstream_releases.sh`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、三上游最新正式 Release 锁定清单与自动探测脚本、单一隔离 `arm64` `.deb`（内含三大未改上游 + 双 ABI v3/v4 插件）打包与静态审计、22 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器 6 步全生命周期验收 |
-| **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/run_upstream_plugin_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/上游 6 套插件测试/QEMU `.deb`/22 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
-| **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 18 组 Host CTest（含 G2/G3 `test_isa_verifier_emu`、49-op `test_ggml_op_parity`、`test_runtime_fault_inject`、`test_ggml_logits_readback`、`test_sd_backend_graph` 与全栈 JIT/后端回归） |
+| **发版与单一整合 `.deb` 打包** | `VERSION`, `packaging/upstream.env`, `packaging/check_upstream_releases.sh`, `packaging/build_debs.sh`, `packaging/ci_bmlib_stub/`, `packaging/test_debs_qemu.sh` | 唯一版本源、三上游最新正式 Release 锁定清单与自动探测脚本、单一隔离 `arm64` `.deb`（内含三大未改上游 + 双 ABI v3/v4 插件）打包与静态审计、24 符号洁净 CI 链接桩（严禁入 `.deb`）、Ubuntu 22.04 ARM64 QEMU 容器 6 步全生命周期验收 |
+| **无实机 CI 与发布门禁** | `.github/workflows/{ci,release-gate}.yml`, `tools/ci_compliance_check.sh`, `tools/gen_synthetic_gguf.py`, `tools/run_llama_e2e_ci.sh`, `tools/run_upstream_plugin_ci.sh`, `tools/cv84x6_silicon_fuzz.cpp`, `tools/release_evb_smoke.sh`, `docs/release-testing.md` | G1–G6 全自动无实机 GitHub Actions CI（编译/Sanitizers/ISA 仿真/合成 GGUF E2E/上游 6 套插件测试/QEMU `.deb`/24 符号 ABI 与合规门禁）与 G7 极简真机实硅 Fuzz/烟测流程 |
+| **回归单测套件** | `tests/test_*.cpp`, `tests/isa_{verifier,emulator}.{hpp,cpp}` | 19 组 Host CTest（含 G2/G3 `test_isa_verifier_emu`、49-op `test_ggml_op_parity`、`test_runtime_fault_inject`、`test_ggml_logits_readback`、`test_sd_backend_graph` 与全栈 JIT/后端回归） |
 | **演进路线与经验库** | `TODO.md`, `skills/README.md`, `skills/*/SKILL.md` | P0/P1/P2/P3 多前端与全类别模型适配总表（`TODO.md`）以及面向 Code Agent 的代码编写规范、算子适配、性能优化与多前端对接知识库（`skills/`） |
 
 ---
@@ -68,7 +68,7 @@
 
 完整七层发布质量门禁（G1–G6 无实机 CI + G7 极简真机终审）见 **[docs/release-testing.md](docs/release-testing.md)**。
 
-**所有代码改动提交 PR 前必须通过以下三套 `-Werror` CTest（Host 18/18 全绿，0 警告、0 泄漏）以及 G4/上游 6 套插件/G6 宿主机无实机门禁**：
+**所有代码改动提交 PR 前必须通过以下三套 `-Werror` CTest（Host 19/19 全绿，0 警告、0 泄漏）以及 G4/上游 6 套插件/G6 宿主机无实机门禁**：
 
 ```bash
 # 1. Host Release (-Werror)（含 G2/G3 test_isa_verifier_emu）
@@ -96,7 +96,7 @@ LLAMA_BUILD_DIR=/path/to/llama-build-host CV84X6_BUILD_DIR=./build-rel \
   bash tools/run_llama_e2e_ci.sh
 bash tools/ci_compliance_check.sh --mode pr
 
-# 4. Board Release (aarch64 EVB 或使用 22 符号 CI stub 交叉编译复测)
+# 4. Board Release (aarch64 EVB 或使用 24 符号 CI stub 交叉编译复测)
 cmake -S . -B build-evb -DCMAKE_BUILD_TYPE=Release \
   -DCV84X6_ENABLE_BMLIB=ON \
   -DCV84X6_BUILD_GGML_BACKEND=ON \
@@ -121,6 +121,11 @@ bash tools/ci_compliance_check.sh --mode pr --plugin build-evb/libggml-cv84x6.so
 3. **提交与文档规范**：
    - 代码修复/功能 PR 聚焦源码与对应回归单测（`tests/`），严禁删除或跳过已有单测；每项核心 bug 修复必须附最小可复现单测。
    - `README.md` 保持简洁实用；模型源链接、性能与精度统一维护在 `MODELS.md`；深度消融与审计报告归档至 `docs/`。
+4. **`MODELS.md` 模型档案登记与精简红线（强制执行）**：
+   - **全量登记**：所有在 CV84X6 硬件上正式完成性能与精度验收的开源社区模型（覆盖 `llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp` 全生态）均须登记到 `MODELS.md`。
+   - **同模型 × 同条件 最多 5 条正式记录**：同一模型在同一部署条件（如 `单芯 SoC 4 核`、`单芯 PCIe EP 4 核`、`双芯 PP=2`、`双芯 TP=2`、`多模态 / MTP`、`1/2/4 核切核` 等；**不同条件分别独立计数、分别记录**）下，最多保留 **5 条**正式性能与精度数据；超出上限时滚动保留最新、最具代表性的正式版本，淘汰过期冗余条目。
+   - **严禁记录消融与开发临时测试**：开发过程中的消融实验（如局部开关对照、单算子微基准、中间迭代试跑、已撤回原型）**不得写入 `MODELS.md`**，应按需沉淀至 `skills/performance-optimization/SKILL.md` 或 `docs/`。
+   - **固定章节与跳转结构**：必须维持「**第 1 章 总体模型总览表**（模型列表、大类、前端、参数信息、已测源文件链接与精准 `<a id="...">` 小节跳转超链接）→ **按模型大类分章**（LLM / VLM & Omni / Embedding & Rerank / ASR / Diffusion）→ **大类下按模型分小节** → **小节内按硬件/部署条件分表记录正式性能与精度**」的层次结构，新增或改动条目后须验证全部总览跳转锚点零死链。
 
 ---
 
@@ -147,7 +152,7 @@ bash tools/ci_compliance_check.sh --mode pr --plugin build-evb/libggml-cv84x6.so
 1. **统一隔离安装根目录**：全部可执行文件、私有共享库与双 ABI 插件统一安装到 **`/opt/sophon/cv84x6-gguf-jit`** 下：
    - `bin/`：严格仅暴露 **16 个带前缀的路由包装器**（11 个 `llama-*`：`llama-cli`, `llama-server`, `llama-bench`, `llama-batched-bench`, `llama-completion`, `llama-embedding`, `llama-mtmd-cli`, `llama-perplexity`, `llama-quantize`, `llama-gguf-split`, `llama-tokenize`；3 个 `whisper-*`：`whisper-cli`, `whisper-server`, `whisper-bench`；2 个 `sd-*`：`sd-cli`, `sd-server`）。
    - `libexec/{llama,whisper,sd}/{bin,lib}`：各上游套件独立二进制与私有共享库，避免同名 `libggml.so` / `libggml-base.so` 版本与 ABI 冲突。
-   - 各套件 ELF 二进制设置 `RUNPATH=$ORIGIN/../lib`，上游共享库设置 `RUNPATH=$ORIGIN`，双 ABI 插件 `libggml-cv84x6.so` 均设置 `RUNPATH=$ORIGIN:/opt/sophon/libsophon-current/lib`（严禁使用旧式 `RPATH`），`libggml.so` 静态校验已内嵌对应套件的 `GGML_BACKEND_DIR`；插件 `NEEDED` 严格限制为 0 `libbmrt.so`、0 `libgomp.so`、22/22 `libbmlib.so.0` 白名单符号。
+   - 各套件 ELF 二进制设置 `RUNPATH=$ORIGIN/../lib`，上游共享库设置 `RUNPATH=$ORIGIN`，双 ABI 插件 `libggml-cv84x6.so` 均设置 `RUNPATH=$ORIGIN:/opt/sophon/libsophon-current/lib`（严禁使用旧式 `RPATH`），`libggml.so` 静态校验已内嵌对应套件的 `GGML_BACKEND_DIR`；插件 `NEEDED` 严格限制为 0 `libbmrt.so`、0 `libgomp.so`、24/24 `libbmlib.so.0` 白名单符号。
    - **严禁向 `/usr/bin`、`/usr/lib`、`/etc/ld.so.conf.d/` 写入任何文件**，避免污染系统库或同板 `cv84x6-llm-server`。
    - **严禁打包任何无前缀通用名命令**（如 `main`、`server`、`bench`、`quantize`、`sd`、`test-*`）。
 2. **全局环境变量（均为 `conffiles`）**：
@@ -181,7 +186,7 @@ bash packaging/build_debs.sh
 
 **正式发版前必须逐项确认以下 G1–G7 门禁全部通过（完整流程见 [docs/release-testing.md](docs/release-testing.md)）**：
 1. **无实机 CI 自动门禁（G1–G6）全绿**：
-   - 更新 `VERSION`（及按需更新 `packaging/upstream.env`）合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **18/18 Host CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh` + AArch64 交叉编译 + G6 22 符号 ABI 白名单与合规检查）；
+   - 更新 `VERSION`（及按需更新 `packaging/upstream.env`）合并至 `main` 后，确认 `.github/workflows/ci.yml` 全绿（GCC 11 / Clang 14 `-Werror` + ASan/UBSan/LSan 全部 **19/19 Host CTest** 含 `test_isa_verifier_emu` + G4 `tools/run_llama_e2e_ci.sh` + 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh` + AArch64 交叉编译 + G6 24 符号 ABI 白名单与合规检查）；
    - 推送 `v<VERSION>` Git Tag 自动触发 `.github/workflows/release-gate.yml`：读取 `packaging/upstream.env` 自动拉取并交叉编译三大零改动上游与双 ABI（v3/v4）插件，运行 `packaging/build_debs.sh` 生成单一 `cv84x6-gguf-jit_<VERSION>_arm64.deb` 与 `SHA256SUMS`，运行 G6 双 `--plugin`（v3 + v4）`--mode release` 合规校验与 G5 `packaging/test_debs_qemu.sh`（ARM64 QEMU 容器 6 步全生命周期：3 套件 `preinst` 冲突拦截 + 旧双包平滑替换升级 + 零 env 3 套件探活 + 双 ABI `dlopen`/路由切换 + 保数据 `apt-get purge`），并生成非覆盖 **Draft GitHub Release**。
 2. **板端极简终审（G7，1–5 分钟）全绿**：
    - 在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）执行 `tools/release_evb_smoke.sh`：
