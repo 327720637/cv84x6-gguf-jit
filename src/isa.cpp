@@ -153,6 +153,115 @@ std::array<uint8_t, DmaGatherDesc::kSize> DmaGatherDesc::encode() const {
     return w.bytes();
 }
 
+std::array<uint8_t, DmaGeneralDesc::kSize> DmaGeneralDesc::encode() const {
+    BitWriter<kSize> w;
+    w.set<0, 1>(intr_en);
+    w.set<1, 1>(stride_enable);
+    w.set<2, 1>(nchw_copy);
+    w.set<3, 1>(cmd_short);
+    w.set<32, 5>(cmd_type);
+    w.set<37, 3>(sp_func);
+    w.set<40, 1>(fill_constant_en);
+    w.set<41, 4>(static_cast<uint64_t>(src_data_format));
+    w.set<64, 21>(cmd_id_dep);
+    w.set<87, 1>(break_point);
+    w.set<96, 32>(constant_value);
+    w.set<384, 16>(src_nsize);
+    w.set<400, 16>(src_csize);
+    w.set<416, 16>(src_hsize);
+    w.set<432, 16>(src_wsize & 0xFFFFu);
+    w.set<496, 16>((src_wsize >> 16) & 0xFFFFu);
+    w.set<512, 45>(src_addr & kAddrMask45);
+    w.set<576, 45>(dst_addr & kAddrMask45);
+    w.set<704, 32>(default_lanemask1);
+    w.set<736, 32>(default_lanemask2);
+    return w.bytes();
+}
+
+std::array<uint8_t, CdmaSendDesc::kSize> CdmaSendDesc::encode() const {
+    BitWriter<kSize> w;
+    w.set<0, 1>(intr_en);
+    w.set<1, 1>(stride_enable);
+    w.set<2, 1>(nchw_copy);
+    w.set<4, 4>(cmd_type);
+    w.set<12, 4>(static_cast<uint64_t>(src_data_format));
+    w.set<16, 13>((src_addr >> 32) & 0x1FFFULL);
+    w.set<29, 3>(psum_op & 0x7u);
+    w.set<32, 32>(n_elems);
+    w.set<64, 32>(n_elems);  // src_cstride
+    w.set<96, 32>(n_elems);  // src_hstride
+    w.set<128, 16>(1u);      // src_nsize
+    w.set<144, 16>(1u);      // src_csize
+    w.set<160, 16>(1u);      // src_hsize
+    w.set<192, 32>(n_elems); // src_wsize
+    w.set<224, 32>(src_addr & 0xFFFFFFFFULL);
+    return w.bytes();
+}
+
+std::array<uint8_t, CdmaRecvDesc::kSize> CdmaRecvDesc::encode() const {
+    BitWriter<kSize> w;
+    w.set<0, 1>(intr_en);
+    w.set<1, 1>(stride_enable);
+    w.set<2, 1>(nchw_copy);
+    w.set<4, 4>(cmd_type);
+    // CV84X6 hardware places dst_data_format at bits [14..11] (fmt << 11)
+    w.set<11, 4>(static_cast<uint64_t>(dst_data_format));
+    w.set<16, 13>((dst_addr >> 32) & 0x1FFFULL);
+    w.set<29, 3>(static_cast<uint64_t>(reduce_op) & 0x7u);
+    w.set<32, 32>(n_elems);
+    w.set<64, 32>(n_elems);  // dst_cstride
+    w.set<96, 32>(n_elems);  // dst_hstride
+    w.set<128, 16>(1u);      // dst_nsize
+    w.set<144, 16>(1u);      // dst_csize
+    w.set<160, 16>(1u);      // dst_hsize
+    w.set<192, 32>(n_elems); // dst_wsize
+    w.set<224, 32>(dst_addr & 0xFFFFFFFFULL);
+    return w.bytes();
+}
+
+CdmaSysDesc CdmaSysDesc::nop() {
+    CdmaSysDesc d;
+    d.cmd_type = 7;
+    d.sp_func = CdmaSysSpFunc::Nop;
+    return d;
+}
+
+CdmaSysDesc CdmaSysDesc::tx_send_msg(uint8_t msg_id, uint8_t cnt) {
+    CdmaSysDesc d;
+    d.cmd_type = 7;
+    d.sp_func = CdmaSysSpFunc::TxSendMsg;
+    d.msg_id = msg_id;
+    d.msg_cnt = static_cast<uint8_t>(cnt & 0xFu);
+    return d;
+}
+
+CdmaSysDesc CdmaSysDesc::tx_wait_msg(uint8_t msg_id, uint8_t cnt) {
+    CdmaSysDesc d;
+    d.cmd_type = 7;
+    d.sp_func = CdmaSysSpFunc::TxWaitMsg;
+    d.msg_id = msg_id;
+    d.msg_cnt = static_cast<uint8_t>(cnt & 0xFu);
+    return d;
+}
+
+CdmaSysDesc CdmaSysDesc::chain_end() {
+    CdmaSysDesc d;
+    d.break_point = 1;
+    d.cmd_type = 7;
+    d.sp_func = CdmaSysSpFunc::ChainEnd;
+    return d;
+}
+
+std::array<uint8_t, CdmaSysDesc::kSize> CdmaSysDesc::encode() const {
+    BitWriter<kSize> w;
+    w.set<3, 1>(break_point);
+    w.set<4, 4>(cmd_type);
+    w.set<8, 4>(static_cast<uint64_t>(sp_func));
+    w.set<32, 8>(msg_id);
+    w.set<40, 4>(msg_cnt);
+    return w.bytes();
+}
+
 DmaSysDesc DmaSysDesc::send_msg(uint16_t msg_id, uint8_t cnt, uint32_t dep_bdc_id) {
     DmaSysDesc d;
     d.cmd_short = 1;
@@ -665,6 +774,28 @@ uint32_t CoreCmdStream::emit_dma_gather(DmaGatherDesc desc,
     return gdma_id_;
 }
 
+uint32_t CoreCmdStream::emit_dma_general(DmaGeneralDesc desc,
+                                         PatchRole src_role,
+                                         PatchRole dst_role,
+                                         uint32_t slot_id,
+                                         bool keep_dep) {
+    assert(!finalized_);
+    if (!keep_dep) desc.cmd_id_dep = make_op_dep(current_bdc_dep_for_gdma());
+    uint32_t byte_off = static_cast<uint32_t>(gdma_size());
+    if (src_role != PatchRole::None) {
+        patch_slots_.push_back(PatchSlot{
+            core_id_, byte_off, /*is_dst=*/false, src_role, slot_id, desc.src_addr & kAddrMask45
+        });
+    }
+    if (dst_role != PatchRole::None) {
+        patch_slots_.push_back(PatchSlot{
+            core_id_, byte_off, /*is_dst=*/true, dst_role, slot_id, desc.dst_addr & kAddrMask45
+        });
+    }
+    append_gdma(desc.encode());
+    return gdma_id_;
+}
+
 uint32_t CoreCmdStream::emit_dma_sys(DmaSysDesc desc) {
     assert(!finalized_);
     append_gdma(desc.encode());
@@ -684,6 +815,14 @@ void CoreCmdStream::emit_msg_sync(uint16_t msg_id, uint8_t total_engines) {
     uint32_t g_send = emit_dma_sys(DmaSysDesc::send_msg(msg_id, total_engines, b_send));
     uint32_t b_wait = emit_tiu_sys(TiuSysDesc::wait_msg(msg_id, total_engines, g_send));
     emit_dma_sys(DmaSysDesc::wait_msg(msg_id, total_engines, b_wait));
+}
+
+void CoreCmdStream::emit_gdma_msg_sync(uint16_t msg_id, uint8_t total_engines) {
+    assert(!in_parallel_ && "emit_gdma_msg_sync must be called outside parallel block");
+    assert(!finalized_);
+    const uint32_t cur_bdc = bdc_id_;
+    emit_dma_sys(DmaSysDesc::send_msg(msg_id, total_engines, cur_bdc));
+    emit_dma_sys(DmaSysDesc::wait_msg(msg_id, total_engines, cur_bdc));
 }
 
 void CoreCmdStream::append_template(const CoreCmdTemplate& tpl,
@@ -756,6 +895,39 @@ void CoreCmdStream::finalize() {
 }
 
 // ============================================================================
+// CdmaCmdStream
+// ============================================================================
+
+uint32_t CdmaCmdStream::emit_sys(CdmaSysDesc desc) {
+    assert(!finalized_);
+    append(desc.encode());
+    return cmd_count_;
+}
+
+uint32_t CdmaCmdStream::emit_send(const CdmaSendDesc& desc) {
+    assert(!finalized_);
+    append(desc.encode());
+    return cmd_count_;
+}
+
+uint32_t CdmaCmdStream::emit_recv(const CdmaRecvDesc& desc) {
+    assert(!finalized_);
+    append(desc.encode());
+    return cmd_count_;
+}
+
+void CdmaCmdStream::finalize() {
+    if (finalized_) return;
+    emit_sys(CdmaSysDesc::chain_end());
+    const size_t cur = buf_.size();
+    const size_t padded = align_up_sz(cur, kCmdAlignBytes);
+    if (padded > cur) {
+        buf_.resize(padded, 0);
+    }
+    finalized_ = true;
+}
+
+// ============================================================================
 // MultiCoreCmdBuffer
 // ============================================================================
 
@@ -793,8 +965,9 @@ uint16_t MultiCoreCmdBuffer::map_msg_id(uint16_t raw_msg_id) const {
         }
         return static_cast<uint16_t>(136u + (idx % 20u));
     }
-    // 4-core (or 1-core fallback): keep logical msg_id strictly within [0x18..0x2F] (24..47, 24 slots, < 48)
-    return static_cast<uint16_t>(0x18u + (idx % 24u));
+    // 4-core (or 1-core fallback): keep normal 8-engine barrier msg_id in [0x18..0x29] (18 slots)
+    // so [0x2A..0x2F] remain exclusively reserved for C2C GDMA-only (cnt=4) & CDMA (cnt=2) sync.
+    return static_cast<uint16_t>(0x18u + (idx % 18u));
 }
 
 void MultiCoreCmdBuffer::emit_all_cores_barrier(uint16_t msg_id) {
@@ -810,6 +983,14 @@ void MultiCoreCmdBuffer::emit_all_cores_barrier(uint16_t msg_id) {
     }
 }
 
+void MultiCoreCmdBuffer::emit_gdma_only_barrier(uint16_t msg_id) {
+    if (topo_.num_cores == 1u) return;
+    const uint8_t engines = static_cast<uint8_t>(topo_.num_cores);
+    for (uint32_t c = 0; c < topo_.num_cores; ++c) {
+        cores_[c].emit_gdma_msg_sync(msg_id, engines);
+    }
+}
+
 void MultiCoreCmdBuffer::finalize() {
     if (finalized_) return;
     patch_table_.clear();
@@ -817,6 +998,9 @@ void MultiCoreCmdBuffer::finalize() {
         cores_[c].finalize();
         const auto& slots = cores_[c].patch_slots();
         patch_table_.insert(patch_table_.end(), slots.begin(), slots.end());
+    }
+    if (!cdma_.empty()) {
+        cdma_.finalize();
     }
     finalized_ = true;
 }
