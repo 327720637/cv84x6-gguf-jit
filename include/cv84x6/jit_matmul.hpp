@@ -170,6 +170,8 @@ enum class MatMulPostAct : uint8_t {
     None = 0,
     GeluTanh = 1, // 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
     GeluErf = 2,  // 0.5 * x * (1 + erf(x / sqrt(2)))
+    Relu = 3,     // max(0, x)
+    Sigmoid = 4,  // 1 / (1 + exp(-x))
 };
 
 struct Bf16MatMulConfig {

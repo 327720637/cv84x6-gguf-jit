@@ -814,11 +814,58 @@ struct MatchedAudioEncoderLayer {
     const ggml_tensor* layer_out = nullptr;
 };
 
+struct MatchedConv2dStemStage {
+    const ggml_tensor* weight = nullptr; // [KW, KH, IC, OC] F16/F32/BF16
+    const ggml_tensor* bias = nullptr;   // Optional [OC] or [1,1,OC] F32
+    uint32_t kw = 0;
+    uint32_t kh = 0;
+    uint32_t in_channels = 0;
+    uint32_t out_channels = 0;
+    uint32_t in_w = 0;
+    uint32_t in_h = 0;
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    uint32_t stride_w = 1;
+    uint32_t stride_h = 1;
+    uint32_t pad_w = 0;
+    uint32_t pad_h = 0;
+    uint32_t dil_w = 1;
+    uint32_t dil_h = 1;
+    bool has_gelu = false;
+    bool gelu_erf = false;
+};
+
+struct MatchedChunkedConv2dStem {
+    bool valid = false;
+    uint32_t raw_frames = 0;       // Input width before chunk padding (ne[0])
+    uint32_t n_mel = 0;            // Input height (ne[1])
+    uint32_t chunk_size = 0;       // Chunk width along time
+    uint32_t n_chunks = 0;         // Number of padded chunks
+    uint32_t tokens_per_chunk = 0; // Conv output width per chunk
+    std::vector<MatchedConv2dStemStage> stages;
+    const ggml_tensor* proj_w = nullptr; // [OH*OC, H]
+    const ggml_tensor* proj_b = nullptr; // Optional [H]
+    bool pos_repeated_per_chunk = false;
+};
+
+struct MatchedEncoderMlpHead {
+    bool valid = false;
+    const ggml_tensor* fc1_w = nullptr;
+    const ggml_tensor* fc1_b = nullptr;
+    bool gelu_erf = false;
+    uint32_t mid_size = 0;
+    const ggml_tensor* fc2_w = nullptr;
+    const ggml_tensor* fc2_b = nullptr;
+    uint32_t out_size = 0;
+};
+
 struct MatchedAudioEncoderGraph {
-    const ggml_tensor* input_tensor = nullptr; // Pre-transpose [S, H] or [H, S] F32
+    const ggml_tensor* input_tensor = nullptr; // Pre-transpose [S, H], [H, S], or [raw_frames, n_mel] F32
     bool input_transposed = false;             // True when input_tensor is [S, H] (ne[0]=S, ne[1]=H) transposed to [H, S]
     const ggml_tensor* pos_embd = nullptr;     // Optional [H, S_max] F32 leaf
     size_t pos_embd_byte_offset = 0;
+
+    MatchedChunkedConv2dStem conv2d_stem;      // Optional chunked 2D conv stem prologue
 
     uint32_t S = 0;
     uint32_t hidden_size = 0;
@@ -831,6 +878,8 @@ struct MatchedAudioEncoderGraph {
     const ggml_tensor* final_ln_w = nullptr;
     const ggml_tensor* final_ln_b = nullptr;
     float final_ln_eps = 1e-5f;
+
+    MatchedEncoderMlpHead mlp_head;            // Optional 2-layer MLP projector tail
 
     const ggml_tensor* output_tensor = nullptr;
     uint64_t structural_hash = 0;
@@ -942,6 +991,105 @@ bool match_conv1d_stem_graph(const ggml_cgraph* cgraph, MatchedConv1dStemGraph& 
 bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGraph& out);
 bool match_cross_kv_graph(const ggml_cgraph* cgraph, MatchedCrossKvGraph& out);
 bool match_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedEncDecDecoderGraph& out);
+
+// ============================================================================
+// Pure-DAG 2D-BN-ResNet + Context-Gated Dense TDNN + StatsPool Encoder Plan
+// (Generic 2D-BN-ResNet frontend -> Strided Conv1D -> Dense Context-Gated
+//  Dilated TDNN blocks -> Mean/Std StatsPool -> Linear+BN1D head)
+// ============================================================================
+
+struct MatchedFrozenBn {
+    const ggml_tensor* mean = nullptr; // [C] F32
+    const ggml_tensor* var = nullptr;  // [C] F32
+    const ggml_tensor* w = nullptr;    // Optional [C] F32 (null when affine=false)
+    const ggml_tensor* b = nullptr;    // Optional [C] F32 (null when affine=false)
+    float eps = 1e-5f;
+};
+
+struct MatchedBnConv2dOp {
+    const ggml_tensor* weight = nullptr; // [KW, KH, IC, OC] F16/F32/BF16
+    MatchedFrozenBn bn;
+    uint32_t kw = 0;
+    uint32_t kh = 0;
+    uint32_t ic = 0;
+    uint32_t oc = 0;
+    uint32_t stride_w = 1;
+    uint32_t stride_h = 1;
+    uint32_t pad_w = 0;
+    uint32_t pad_h = 0;
+    uint32_t dil_w = 1;
+    uint32_t dil_h = 1;
+};
+
+struct MatchedBnRes2dBlock {
+    MatchedBnConv2dOp conv1;
+    MatchedBnConv2dOp conv2;
+    bool has_shortcut = false;
+    MatchedBnConv2dOp shortcut;
+};
+
+struct MatchedContextGatedTdnnLayer {
+    MatchedFrozenBn nl1_bn;
+    const ggml_tensor* linear1_w = nullptr; // [1, C_in, C_bn]
+    MatchedFrozenBn nl2_bn;
+    const ggml_tensor* local_w = nullptr;   // [K, C_bn, C_growth]
+    uint32_t local_pad = 0;
+    uint32_t local_dil = 1;
+    uint32_t seg_len = 100;
+    const ggml_tensor* ctx1_w = nullptr;    // [1, C_bn, C_ctx]
+    const ggml_tensor* ctx1_b = nullptr;    // [C_ctx] F32
+    const ggml_tensor* ctx2_w = nullptr;    // [1, C_ctx, C_growth]
+    const ggml_tensor* ctx2_b = nullptr;    // [C_growth] F32
+    uint32_t in_channels = 0;
+    uint32_t bn_channels = 0;
+    uint32_t ctx_channels = 0;
+    uint32_t growth_channels = 0;
+};
+
+struct MatchedDenseTdnnBlock {
+    std::vector<MatchedContextGatedTdnnLayer> layers;
+    MatchedFrozenBn transit_bn;
+    const ggml_tensor* transit_w = nullptr; // [1, C_total, C_out]
+    uint32_t out_channels = 0;
+};
+
+struct MatchedConvTdnnPoolGraph {
+    const ggml_tensor* input_tensor = nullptr;  // [T, F] F32
+    const ggml_tensor* segfix_tensor = nullptr; // [S] F32 ceil-mode segment rescale input
+    const ggml_tensor* output_tensor = nullptr; // [out_dim] F32
+
+    uint32_t T = 0;
+    uint32_t F = 0;
+    uint32_t T1 = 0;
+    uint32_t S = 0;
+    uint32_t seg_len = 100;
+
+    MatchedBnConv2dOp stem_conv1;
+    std::vector<MatchedBnRes2dBlock> res2d_blocks;
+    MatchedBnConv2dOp stem_conv2;
+    uint32_t fcm_out_h = 0;
+    uint32_t fcm_out_c = 0;
+
+    const ggml_tensor* tdnn_w = nullptr;
+    uint32_t tdnn_stride = 2;
+    uint32_t tdnn_pad_l = 2;
+    uint32_t tdnn_pad_r = 2;
+    uint32_t tdnn_out_c = 0;
+    MatchedFrozenBn tdnn_bn;
+
+    std::vector<MatchedDenseTdnnBlock> blocks;
+
+    MatchedFrozenBn out_bn;
+    uint32_t pool_channels = 0;
+    bool unbiased_std = true;
+    const ggml_tensor* dense_w = nullptr;
+    MatchedFrozenBn dense_bn;
+    uint32_t out_dim = 0;
+
+    uint64_t structural_hash = 0;
+};
+
+bool match_conv_tdnn_pool_graph(const ggml_cgraph* cgraph, MatchedConvTdnnPoolGraph& out);
 
 // Precomputed RoPE inverse frequencies (eliminates per-step std::pow & yarn_corr_dims!)
 struct RopeFreqTable {

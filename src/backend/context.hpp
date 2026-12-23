@@ -21,6 +21,7 @@
 namespace cv84x6::backend {
 
 struct WhisperBackendState;
+struct TdnnBackendState;
 struct MultiTpCache;
 namespace sd_exec { struct SdRuntimeState; }
 
@@ -241,6 +242,7 @@ struct BackendContext {
     std::unordered_map<uint64_t, CachedVisionAuxPlan> vision_aux_plans;
     std::deque<uint64_t> vision_aux_lru;
     std::shared_ptr<WhisperBackendState> whisper_state_owner;
+    std::shared_ptr<TdnnBackendState> tdnn_state_owner;
     std::unordered_map<uint64_t, CachedBidirPlan> bidir_plans;
     std::deque<uint64_t> bidir_lru;
     std::unordered_map<uint64_t, CachedShortConvLlmPlan> shortconv_plans;

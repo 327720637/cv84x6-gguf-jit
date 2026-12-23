@@ -2362,7 +2362,8 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             }
             uint32_t f32_one = align64(p_lanes * align_up(tn, kEuBytes / 4u) * 4u);
             uint32_t n_f32 = (cfg.post_act == MatMulPostAct::GeluErf) ? 6u
-                           : (cfg.post_act == MatMulPostAct::GeluTanh) ? 5u
+                           : (cfg.post_act == MatMulPostAct::GeluTanh ||
+                              cfg.post_act == MatMulPostAct::Sigmoid) ? 5u
                            : (cfg.fuse_residual ? 2u : 1u);
             l.post_f32_base = cur;
             l.post_f32_stride = f32_one;
@@ -2617,6 +2618,26 @@ uint32_t emit_bf16_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                 cur_f = f0;
             } else if (cfg.post_act == MatMulPostAct::GeluErf) {
                 emit_lmem_fp32_gelu_erf(st, cur_r, tn, cur_f, f0, f1, f2, f3, f4, f5);
+                cur_f = f0;
+            } else if (cfg.post_act == MatMulPostAct::Relu) {
+                ArDesc mx;
+                mx.tsk_eu_typ = ArEuType::Max;
+                mx.tsk_opd_num = 2;
+                mx.opt_opd1_const = 1;
+                mx.opt_res0_prec = TiuPrec::Fp32;
+                mx.opt_opd0_prec = TiuPrec::Fp32;
+                mx.opt_opd1_prec = TiuPrec::Fp32;
+                mx.res0_n = 1;
+                mx.res0_c = static_cast<uint16_t>(cur_r);
+                mx.res0_h = 1;
+                mx.res0_w = static_cast<uint16_t>(tn);
+                mx.res0_addr = f0;
+                mx.opd0_addr = cur_f;
+                mx.opd1_addr = 0u; // IEEE 754 +0.0f
+                st.emit_ar(mx);
+                cur_f = f0;
+            } else if (cfg.post_act == MatMulPostAct::Sigmoid) {
+                emit_lmem_fp32_sigmoid(st, cur_r, tn, cur_f, f0, f1, f2, f3, f4);
                 cur_f = f0;
             }
             if (cfg.fuse_residual) {

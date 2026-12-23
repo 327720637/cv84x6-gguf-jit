@@ -42,6 +42,8 @@ enum class DiffusionActKind : uint8_t {
     None = 0,
     Silu = 1,
     GeluTanh = 2,
+    GeluErf = 3,
+    Relu = 4,
 };
 
 // ----------------------------------------------------------------------------
@@ -342,6 +344,7 @@ struct Conv2dConfig {
 
     bool has_bias = false;
     bool fuse_residual = false;      // Add residual tensor of same shape as output
+    bool act_after_residual = false; // True: act(conv + res); False: act(conv) + res
     DiffusionActKind post_act = DiffusionActKind::None;
 
     uint8_t tag_in = 4;

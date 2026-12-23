@@ -39,6 +39,7 @@ add_library(cv84x6_core STATIC
     src/jit_matmul.cpp
     src/jit_ops.cpp
     src/jit_audio_encdec.cpp
+    src/jit_tdnn.cpp
     src/jit_diffusion_2d.cpp
     src/jit_moe.cpp
     src/jit_qwen4_primitives.cpp
@@ -196,6 +197,22 @@ if(CV84X6_BUILD_TESTS)
     target_compile_options(test_jit_audio_encdec PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_jit_audio_encdec COMMAND test_jit_audio_encdec)
 
+    add_executable(test_jit_tdnn
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_jit_tdnn.cpp
+    )
+    target_include_directories(test_jit_tdnn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_jit_tdnn PRIVATE cv84x6_core)
+    target_compile_options(test_jit_tdnn PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_tdnn COMMAND test_jit_tdnn)
+
+    find_package(Python3 COMPONENTS Interpreter QUIET)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME test_convert_campplus
+            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_convert_campplus.py)
+    endif()
+
     add_executable(test_jit_bidir_shortconv
         tests/isa_verifier.cpp
         tests/isa_emulator.cpp
@@ -280,6 +297,15 @@ if(CV84X6_BUILD_GGML_BACKEND)
             "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
         )
         set_property(TARGET test_jit_audio_encdec APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
+    endif()
+
+    if(TARGET test_jit_tdnn AND _CV84X6_GGML_LIB_DIR)
+        target_compile_definitions(test_jit_tdnn PRIVATE CV84X6_HAS_GGML_PLAN)
+        target_link_libraries(test_jit_tdnn PRIVATE
+            cv84x6_ggml_plan
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+        )
+        set_property(TARGET test_jit_tdnn APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
     if(TARGET test_jit_bidir_shortconv AND _CV84X6_GGML_LIB_DIR)
@@ -406,6 +432,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/whisper_encoder.cpp
             src/backend/whisper_cross_kv.cpp
             src/backend/whisper_decoder.cpp
+            src/backend/tdnn_encoder.cpp
             src/backend/sd_npu.cpp
             src/backend/sd_resident.cpp
             src/backend/sd_weights.cpp

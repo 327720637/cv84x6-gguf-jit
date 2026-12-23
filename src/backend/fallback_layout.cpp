@@ -960,6 +960,52 @@ ggml_status conv_transpose_1d_fallback(const ggml_tensor* node) {
     return GGML_STATUS_SUCCESS;
 }
 
+ggml_status pool_1d_fallback(const ggml_tensor* node) {
+    if (!node || !node->src[0] || node->type != GGML_TYPE_F32) return unsupported_fallback(node);
+    const ggml_tensor* src_t = node->src[0];
+    if (src_t->type != GGML_TYPE_F32 && src_t->type != GGML_TYPE_F16) return unsupported_fallback(node);
+    const int32_t pop = op_param_i32(node, 0);
+    const int32_t k0 = op_param_i32(node, 1);
+    const int32_t s0 = op_param_i32(node, 2);
+    const int32_t p0 = op_param_i32(node, 3);
+    if ((pop != static_cast<int32_t>(GGML_OP_POOL_AVG) &&
+         pop != static_cast<int32_t>(GGML_OP_POOL_MAX)) ||
+        k0 <= 0 || s0 <= 0 || p0 < 0) {
+        return unsupported_fallback(node);
+    }
+
+    const auto src = fetch_tensor_as_f32_flat(src_t);
+    const int64_t iw = src_t->ne[0];
+    const int64_t ow = node->ne[0];
+    const int64_t nr = ggml_nrows(src_t);
+    std::vector<float> out(static_cast<size_t>(nr * ow), 0.0f);
+    const bool is_avg = (pop == static_cast<int32_t>(GGML_OP_POOL_AVG));
+
+    for (int64_t ir = 0; ir < nr; ++ir) {
+        const float* srow = src.data() + static_cast<size_t>(ir * iw);
+        float* drow = out.data() + static_cast<size_t>(ir * ow);
+        for (int64_t x = 0; x < ow; ++x) {
+            float res = is_avg ? 0.0f : -std::numeric_limits<float>::max();
+            int count = 0;
+            const int64_t base = x * s0 - p0;
+            for (int32_t ki = 0; ki < k0; ++ki) {
+                const int64_t j = base + ki;
+                if (j < 0 || j >= iw) continue;
+                const float v = srow[j];
+                if (is_avg) res += v;
+                else res = std::max(v, res);
+                ++count;
+            }
+            if (is_avg) {
+                res = (count > 0) ? (res / static_cast<float>(count)) : 0.0f;
+            }
+            drow[x] = res;
+        }
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
 ggml_status upscale_fallback(const ggml_tensor* node) {
     if (!supports_bilinear(node)) return unsupported_fallback(node);
     auto src = fetch_tensor_as_f32_flat(node->src[0]);

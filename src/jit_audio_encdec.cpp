@@ -432,8 +432,10 @@ uint32_t emit_conv1d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv1dConfig& cfg)
     };
 
     const bool has_act = (cfg.post_act != MatMulPostAct::None);
-    const uint32_t post_f32_slots = (cfg.post_act == MatMulPostAct::GeluErf) ? 6u :
-                                    (cfg.post_act == MatMulPostAct::GeluTanh ? 5u : 0u);
+    const uint32_t post_f32_slots = (cfg.post_act == MatMulPostAct::GeluErf) ? 6u
+                                  : (cfg.post_act == MatMulPostAct::GeluTanh ||
+                                     cfg.post_act == MatMulPostAct::Sigmoid) ? 5u
+                                  : (cfg.post_act == MatMulPostAct::Relu ? 1u : 0u);
 
     auto plan_lmem = [&](uint32_t tm, uint32_t tk, uint32_t tn, uint32_t post_tm) -> ConvLmem {
         ConvLmem lm;
@@ -618,8 +620,12 @@ uint32_t emit_conv1d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv1dConfig& cfg)
                         }
                         if (cfg.post_act == MatMulPostAct::GeluTanh) {
                             emit_lmem_fp32_gelu_tanh(st, cur_r, tn, cur_f, f0, f1, f2, f3, f4);
-                        } else {
+                        } else if (cfg.post_act == MatMulPostAct::GeluErf) {
                             emit_lmem_fp32_gelu_erf(st, cur_r, tn, cur_f, f0, f1, f2, f3, f4, f5);
+                        } else if (cfg.post_act == MatMulPostAct::Relu) {
+                            emit_ar_const(st, ArEuType::Max, TiuPrec::Fp32, cur_r, tn, f0, cur_f, f32_bits(0.0f));
+                        } else if (cfg.post_act == MatMulPostAct::Sigmoid) {
+                            emit_lmem_fp32_sigmoid(st, cur_r, tn, cur_f, f0, f1, f2, f3, f4);
                         }
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_r, tn, dst_strip, f0);
                     }
@@ -1447,6 +1453,10 @@ std::vector<float> cpu_ref_conv1d(const float* x_lc, uint32_t L_in, uint32_t C_i
             } else if (post_act == MatMulPostAct::GeluErf) {
                 constexpr float kInvSqrt2 = 0.7071067811865475f;
                 y = 0.5f * y * (1.0f + std::erff(y * kInvSqrt2));
+            } else if (post_act == MatMulPostAct::Relu) {
+                y = std::max(0.0f, y);
+            } else if (post_act == MatMulPostAct::Sigmoid) {
+                y = 1.0f / (1.0f + std::exp(-y));
             }
             out[static_cast<size_t>(t) * C_out + oc] = y;
         }
