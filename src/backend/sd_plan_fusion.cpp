@@ -709,28 +709,40 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
             const uint32_t half_r = (tq.rot_dim ? tq.rot_dim : D) / 2u;
             std::unordered_set<int> own_set(owned.begin(), owned.end());
             for (int pass = 0; pass < 3; ++pass) {
-                for (int j = 0; j < n_nodes; ++j) {
-                    if (own_set.count(j) || claimed[static_cast<size_t>(j)]) continue;
-                    const ggml_tensor* cand = ggml_graph_node(cgraph, j);
-                    const bool is_pe_helper =
-                        ((cand->op == GGML_OP_CONT || cand->op == GGML_OP_VIEW || cand->op == GGML_OP_PERMUTE) &&
-                         ((cand->ne[0] == 2 && cand->ne[1] == 2 && cand->ne[2] == static_cast<int64_t>(half_r)) ||
-                          (cand->ne[0] == static_cast<int64_t>(half_r) && cand->ne[1] == static_cast<int64_t>(S_q)) ||
-                          cand->src[0] == tq.pe_leaf));
-                    if (!is_pe_helper || cand == tq.pe_leaf) continue;
-                    int total_u = uses[cand];
-                    int inside_u = 0;
-                    for (int oi : owned) {
-                        const ggml_tensor* on = ggml_graph_node(cgraph, oi);
-                        for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                            if (on->src[s] == cand) inside_u++;
+                std::vector<int> newly_added;
+                for (int oi : owned) {
+                    const ggml_tensor* on = ggml_graph_node(cgraph, oi);
+                    for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                        const ggml_tensor* cand = on->src[s];
+                        if (!cand || cand == tq.pe_leaf) continue;
+                        int j = node_index(cand);
+                        if (j < 0 || own_set.count(j) || claimed[static_cast<size_t>(j)]) continue;
+                        const bool is_pe_helper =
+                            ((cand->op == GGML_OP_CONT || cand->op == GGML_OP_VIEW || cand->op == GGML_OP_PERMUTE) &&
+                             ((cand->ne[0] == 2 && cand->ne[1] == 2 && cand->ne[2] == static_cast<int64_t>(half_r)) ||
+                              (cand->ne[0] == static_cast<int64_t>(half_r) && cand->ne[1] == static_cast<int64_t>(S_q)) ||
+                              cand->src[0] == tq.pe_leaf));
+                        if (!is_pe_helper) continue;
+                        int total_u = uses[cand];
+                        int inside_u = 0;
+                        auto cit = consumers.find(cand);
+                        if (cit != consumers.end()) {
+                            for (int cj : cit->second) {
+                                if (!own_set.count(cj)) continue;
+                                const ggml_tensor* cn = ggml_graph_node(cgraph, cj);
+                                for (int cs = 0; cs < GGML_MAX_SRC; ++cs) {
+                                    if (cn->src[cs] == cand) inside_u++;
+                                }
+                            }
+                        }
+                        if (total_u > 0 && inside_u == total_u) {
+                            newly_added.push_back(j);
+                            own_set.insert(j);
                         }
                     }
-                    if (total_u > 0 && inside_u == total_u) {
-                        owned.push_back(j);
-                        own_set.insert(j);
-                    }
                 }
+                if (newly_added.empty()) break;
+                owned.insert(owned.end(), newly_added.begin(), newly_added.end());
             }
         }
 
@@ -803,7 +815,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     // Verify that deferring all nodes in `cand_owned` to `cand_owned.back()` is safe against
     // any intervening unowned node `k` (both topological consumer inversions and ggml_gallocr
     // buffer reuse clobbering an external input before the merged segment executes).
-    auto is_merge_safe = [&](const std::vector<int>& cand_owned, const ggml_tensor* seg_out) -> bool {
+    auto is_merge_safe_multi = [&](const std::vector<int>& cand_owned,
+                                   const std::vector<const ggml_tensor*>& seg_outs) -> bool {
         if (cand_owned.size() <= 1) return true;
         std::vector<int> sorted = cand_owned;
         std::sort(sorted.begin(), sorted.end());
@@ -814,6 +827,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
 
         std::unordered_set<int> own_set(sorted.begin(), sorted.end());
         std::unordered_set<const ggml_tensor*> own_ptrs;
+        std::unordered_set<const ggml_tensor*> out_ptrs(seg_outs.begin(), seg_outs.end());
         struct ExtInput {
             const ggml_tensor* tensor;
             const ggml_tensor* base;
@@ -838,10 +852,16 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         for (int k = first + 1; k < last; ++k) {
             if (own_set.count(k)) continue;
             const ggml_tensor* kn = ggml_graph_node(cgraph, k);
-            // 1. No intervening node may read an internal (non-output) node of the merged segment.
+            // 1. No intervening node may read ANY node owned by the merged segment (including outputs,
+            //    since outputs are not produced until `last`!).
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 const ggml_tensor* src = kn->src[s];
-                if (src && src != seg_out && own_ptrs.count(src)) return false;
+                if (src && own_ptrs.count(src)) {
+                    // Only pure metadata views of an external-output node could be safe, but rejecting
+                    // all intervening consumers of owned nodes is strictly safer and avoids stale aliases.
+                    (void)out_ptrs;
+                    return false;
+                }
             }
             // 2. Skip pure metadata views that do not write memory.
             if (kn->op == GGML_OP_NONE || kn->op == GGML_OP_VIEW || kn->op == GGML_OP_RESHAPE ||
@@ -864,6 +884,9 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             }
         }
         return true;
+    };
+    auto is_merge_safe = [&](const std::vector<int>& cand_owned, const ggml_tensor* seg_out) -> bool {
+        return is_merge_safe_multi(cand_owned, {seg_out});
     };
 
     // 1. Merge FusedResNet2D (GN1+SiLU -> Conv1 [+temb] -> GN2+SiLU -> Conv2 + skip/shortcut)
@@ -1003,8 +1026,14 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         out.push_back(std::move(rn));
     }
 
-    // 2. Merge Transformer/DiT block-level composites:
+    // 2. Merge Transformer/DiT/ViT block-level composites into stage1:
+    std::vector<SdGraphSegment> stage1;
+    stage1.reserve(raw_segs.size());
+    for (auto& rn : out) stage1.push_back(std::move(rn));
+    out.clear();
+
     //    2a. [AdaLNZero +] Dual DQ2 Linear(W1, W3) + Glu2D (SwiGLU/GeGLU) -> 1 launch, in-LMEM!
+    //    2b. [AdaLNZero/Norm2D +] Linear2D (+bias) + Split-GLU -> 1 launch!
     for (size_t sg = 0; sg < raw_segs.size(); ++sg) {
         if (merged[sg] || raw_segs[sg].kind != SdGraphSegment::Kind::Glu2D) continue;
         const auto& glu = raw_segs[sg];
@@ -1056,12 +1085,12 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                         }
                     }
                     finalize_owned(f);
-                    out.push_back(std::move(f));
+                    stage1.push_back(std::move(f));
                     continue;
                 }
             }
         } else {
-            // 2b. Linear2D (+bias) + Split-GLU (SD 1.5 FFN GEGLU) -> 1 launch!
+            // 2b. [AdaLNZero/Norm2D +] Linear2D (+bias) + Split-GLU -> 1 launch!
             auto it_l = seg_by_out.find(glu.input);
             if (it_l != seg_by_out.end() && !merged[it_l->second] &&
                 raw_segs[it_l->second].kind == SdGraphSegment::Kind::Linear2D &&
@@ -1073,14 +1102,51 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 f.output = glu.output;
                 f.weight = lin.weight;
                 f.bias = lin.bias;
+                f.has_glu = true;
                 f.glu_act = glu.glu_act;
                 f.glu_swapped = glu.glu_swapped;
                 append_owned_sorted(f.owned_nodes, lin.owned_nodes);
                 append_owned_sorted(f.owned_nodes, glu.owned_nodes);
                 if (!is_merge_safe(f.owned_nodes, f.output)) continue;
-                finalize_owned(f);
                 merged[it_l->second] = merged[sg] = 1u;
-                out.push_back(std::move(f));
+
+                // Absorb feeding AdaLNZero or Norm2D if single consumer!
+                auto it_pre = seg_by_out.find(lin.input);
+                if (it_pre != seg_by_out.end() && !merged[it_pre->second] &&
+                    uses[raw_segs[it_pre->second].output] == 1) {
+                    const auto& pre = raw_segs[it_pre->second];
+                    if (pre.kind == SdGraphSegment::Kind::AdaLNZero) {
+                        std::vector<int> cand_owned = f.owned_nodes;
+                        append_owned_sorted(cand_owned, pre.owned_nodes);
+                        if (is_merge_safe(cand_owned, f.output)) {
+                            f.kind = SdGraphSegment::Kind::FusedAdaLnLinearGlu;
+                            f.input = pre.input;
+                            f.adaln_rms = pre.adaln_rms;
+                            f.eps = pre.eps;
+                            f.adaln_norm_w = pre.adaln_norm_w;
+                            f.adaln_norm_b = pre.adaln_norm_b;
+                            f.adaln_scale = pre.adaln_scale;
+                            f.adaln_shift = pre.adaln_shift;
+                            f.owned_nodes = std::move(cand_owned);
+                            merged[it_pre->second] = 1u;
+                        }
+                    } else if (pre.kind == SdGraphSegment::Kind::Norm2D) {
+                        std::vector<int> cand_owned = f.owned_nodes;
+                        append_owned_sorted(cand_owned, pre.owned_nodes);
+                        if (is_merge_safe(cand_owned, f.output)) {
+                            f.kind = SdGraphSegment::Kind::FusedNormLinearGlu;
+                            f.input = pre.input;
+                            f.norm_rms = pre.norm_rms;
+                            f.eps = pre.eps;
+                            f.norm_w = pre.norm_w;
+                            f.norm_b = pre.norm_b;
+                            f.owned_nodes = std::move(cand_owned);
+                            merged[it_pre->second] = 1u;
+                        }
+                    }
+                }
+                finalize_owned(f);
+                stage1.push_back(std::move(f));
             }
         }
     }
@@ -1116,39 +1182,84 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         if (!is_merge_safe(f.owned_nodes, f.output)) continue;
         finalize_owned(f);
         merged[it_l->second] = merged[it_n->second] = merged[sgr] = 1u;
-        out.push_back(std::move(f));
+        stage1.push_back(std::move(f));
     }
 
-    // 2d. AdaLNZero + Linear2D (Z-Image AdaLN + QKV) -> 1 launch!
+    // 2d. Linear2D (+bias) + GatedResidual (ViT VAE to_out/w2 + scale1/scale2, DiT fc2 + gate) -> 1 launch!
+    for (size_t sgr = 0; sgr < raw_segs.size(); ++sgr) {
+        if (merged[sgr] || raw_segs[sgr].kind != SdGraphSegment::Kind::GatedResidual) continue;
+        const auto& gr = raw_segs[sgr];
+        auto it_l = seg_by_out.find(gr.input);
+        if (it_l == seg_by_out.end() || merged[it_l->second]) continue;
+        const auto& lin = raw_segs[it_l->second];
+        if (lin.kind != SdGraphSegment::Kind::Linear2D || uses[lin.output] != 1) continue;
+
+        SdGraphSegment f;
+        f.kind = SdGraphSegment::Kind::FusedLinearGatedRes;
+        f.input = lin.input;
+        f.output = gr.output;
+        f.weight = lin.weight;
+        f.bias = lin.bias;
+        f.gres_residual = gr.gres_residual;
+        f.gres_gate = gr.gres_gate;
+        f.gres_tanh = gr.gres_tanh;
+        append_owned_sorted(f.owned_nodes, lin.owned_nodes);
+        append_owned_sorted(f.owned_nodes, gr.owned_nodes);
+        if (!is_merge_safe(f.owned_nodes, f.output)) continue;
+        finalize_owned(f);
+        merged[it_l->second] = merged[sgr] = 1u;
+        stage1.push_back(std::move(f));
+    }
+
+    // 2e. AdaLNZero / Norm2D + Linear2D (DiT AdaLN+QKV, ViT VAE norm1+to_qkv) -> 1 launch!
     for (size_t sl = 0; sl < raw_segs.size(); ++sl) {
         if (merged[sl] || raw_segs[sl].kind != SdGraphSegment::Kind::Linear2D) continue;
         const auto& lin = raw_segs[sl];
-        auto it_a = seg_by_out.find(lin.input);
-        if (it_a == seg_by_out.end() || merged[it_a->second]) continue;
-        const auto& ad = raw_segs[it_a->second];
-        if (ad.kind != SdGraphSegment::Kind::AdaLNZero || uses[ad.output] != 1) continue;
+        auto it_pre = seg_by_out.find(lin.input);
+        if (it_pre == seg_by_out.end() || merged[it_pre->second]) continue;
+        const auto& pre = raw_segs[it_pre->second];
+        if (uses[pre.output] != 1) continue;
 
-        SdGraphSegment f;
-        f.kind = SdGraphSegment::Kind::FusedAdaLnLinear;
-        f.input = ad.input;
-        f.output = lin.output;
-        f.weight = lin.weight;
-        f.bias = lin.bias;
-        f.adaln_rms = ad.adaln_rms;
-        f.eps = ad.eps;
-        f.adaln_norm_w = ad.adaln_norm_w;
-        f.adaln_norm_b = ad.adaln_norm_b;
-        f.adaln_scale = ad.adaln_scale;
-        f.adaln_shift = ad.adaln_shift;
-        append_owned_sorted(f.owned_nodes, ad.owned_nodes);
-        append_owned_sorted(f.owned_nodes, lin.owned_nodes);
-        if (!is_merge_safe(f.owned_nodes, f.output)) continue;
-        finalize_owned(f);
-        merged[it_a->second] = merged[sl] = 1u;
-        out.push_back(std::move(f));
+        if (pre.kind == SdGraphSegment::Kind::AdaLNZero) {
+            SdGraphSegment f;
+            f.kind = SdGraphSegment::Kind::FusedAdaLnLinear;
+            f.input = pre.input;
+            f.output = lin.output;
+            f.weight = lin.weight;
+            f.bias = lin.bias;
+            f.adaln_rms = pre.adaln_rms;
+            f.eps = pre.eps;
+            f.adaln_norm_w = pre.adaln_norm_w;
+            f.adaln_norm_b = pre.adaln_norm_b;
+            f.adaln_scale = pre.adaln_scale;
+            f.adaln_shift = pre.adaln_shift;
+            append_owned_sorted(f.owned_nodes, pre.owned_nodes);
+            append_owned_sorted(f.owned_nodes, lin.owned_nodes);
+            if (!is_merge_safe(f.owned_nodes, f.output)) continue;
+            finalize_owned(f);
+            merged[it_pre->second] = merged[sl] = 1u;
+            stage1.push_back(std::move(f));
+        } else if (pre.kind == SdGraphSegment::Kind::Norm2D) {
+            SdGraphSegment f;
+            f.kind = SdGraphSegment::Kind::FusedNormLinear;
+            f.input = pre.input;
+            f.output = lin.output;
+            f.weight = lin.weight;
+            f.bias = lin.bias;
+            f.norm_rms = pre.norm_rms;
+            f.eps = pre.eps;
+            f.norm_w = pre.norm_w;
+            f.norm_b = pre.norm_b;
+            append_owned_sorted(f.owned_nodes, pre.owned_nodes);
+            append_owned_sorted(f.owned_nodes, lin.owned_nodes);
+            if (!is_merge_safe(f.owned_nodes, f.output)) continue;
+            finalize_owned(f);
+            merged[it_pre->second] = merged[sl] = 1u;
+            stage1.push_back(std::move(f));
+        }
     }
 
-    // 2e. Linear2D (+bias) + same-shape Elementwise2D(Add) -> 1 launch!
+    // 2f. Linear2D (+bias) + same-shape Elementwise2D(Add) -> 1 launch!
     for (size_t se = 0; se < raw_segs.size(); ++se) {
         if (merged[se] || raw_segs[se].kind != SdGraphSegment::Kind::Elementwise2D ||
             raw_segs[se].elem_kind != SdGraphSegment::ElemKind::Add ||
@@ -1184,11 +1295,480 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         if (!is_merge_safe(f.owned_nodes, f.output)) continue;
         finalize_owned(f);
         merged[s_lin] = merged[se] = 1u;
-        out.push_back(std::move(f));
+        stage1.push_back(std::move(f));
     }
 
     for (size_t s = 0; s < raw_segs.size(); ++s) {
-        if (!merged[s]) out.push_back(std::move(raw_segs[s]));
+        if (!merged[s]) stage1.push_back(std::move(raw_segs[s]));
+    }
+
+    // Sort stage1 in topological execution order (by last_node_idx) for Pass 3 multi-branch batching!
+    std::sort(stage1.begin(), stage1.end(),
+              [](const SdGraphSegment& a, const SdGraphSegment& b) { return a.last_node_idx < b.last_node_idx; });
+
+    std::unordered_map<const ggml_tensor*, size_t> s1_by_out;
+    s1_by_out.reserve(stage1.size() * 2u);
+    for (size_t i = 0; i < stage1.size(); ++i) s1_by_out[stage1[i].output] = i;
+    std::vector<uint8_t> s1_merged(stage1.size(), 0u);
+
+    // Helper: check if `branch_outs[0..k-1]` are exclusively consumed by a Concat2D(dim=1) chain
+    // in exact order: c1 = concat(o0, o1), c2 = concat(c1, o2), ...
+    auto find_concat_dim1_chain = [&](const std::vector<const ggml_tensor*>& branch_outs,
+                                      std::vector<size_t>& out_cat_segs,
+                                      const ggml_tensor*& out_final) -> bool {
+        if (branch_outs.size() < 2) return false;
+        out_cat_segs.clear();
+        const ggml_tensor* cur = branch_outs[0];
+        if (use_count(cur) != 1) return false;
+        for (size_t b = 1; b < branch_outs.size(); ++b) {
+            if (use_count(branch_outs[b]) != 1) return false;
+            size_t found = stage1.size();
+            for (size_t s = 0; s < stage1.size(); ++s) {
+                if (s1_merged[s] || stage1[s].kind != SdGraphSegment::Kind::Concat2D ||
+                    stage1[s].concat_dim != 1) {
+                    continue;
+                }
+                if (stage1[s].input == cur && stage1[s].concat_b == branch_outs[b]) {
+                    found = s;
+                    break;
+                }
+            }
+            if (found == stage1.size()) return false;
+            if (b + 1 < branch_outs.size() && use_count(stage1[found].output) != 1) return false;
+            out_cat_segs.push_back(found);
+            cur = stage1[found].output;
+        }
+        out_final = cur;
+        return true;
+    };
+
+    // Pass 3a: Pure-Topological Multi-Branch BatchedMlpBlock:
+    //   k >= 2 independent branches of:
+    //     [FusedLinearGatedRes(W0) OR GatedResidual] (pre_gres)
+    //     -> FusedAdaLnLinearGlu (W1, bias1, act, swapped)
+    //     -> FusedLinearGatedRes (W2, bias2)
+    //   sharing identical (W0, bias0, W1, bias1, act, swapped, W2, bias2, adaln_rms, adaln_norm_w, adaln_norm_b, eps),
+    //   optionally terminated by a Concat2D(dim=1) chain!
+    //   Eliminates 2x-3x redundant W_out, W_fc1 & W_fc2 DDR weight reads and merges all branches into 1 launch!
+    struct MlpBranchCand {
+        size_t s_pre_gres;
+        size_t s_fc1;
+        size_t s_fc2;
+        bool pre_has_linear = false;
+    };
+    std::vector<MlpBranchCand> mlp_cands;
+    for (size_t i = 0; i < stage1.size(); ++i) {
+        if (s1_merged[i] || stage1[i].kind != SdGraphSegment::Kind::FusedLinearGatedRes) continue;
+        const auto& fc2 = stage1[i];
+        auto it1 = s1_by_out.find(fc2.input);
+        if (it1 == s1_by_out.end() || s1_merged[it1->second]) continue;
+        const auto& fc1 = stage1[it1->second];
+        if (fc1.kind != SdGraphSegment::Kind::FusedAdaLnLinearGlu || use_count(fc1.output) != 1) continue;
+        auto it0 = s1_by_out.find(fc1.input);
+        if (it0 == s1_by_out.end() || s1_merged[it0->second]) continue;
+        const auto& pre = stage1[it0->second];
+        const bool is_pre_lin_gr = (pre.kind == SdGraphSegment::Kind::FusedLinearGatedRes);
+        const bool is_pre_gr = (pre.kind == SdGraphSegment::Kind::GatedResidual);
+        if ((!is_pre_lin_gr && !is_pre_gr) ||
+            fc2.gres_residual != pre.output || use_count(pre.output) != 2) {
+            continue;
+        }
+        mlp_cands.push_back(MlpBranchCand{it0->second, it1->second, i, is_pre_lin_gr});
+    }
+    for (size_t a = 0; a < mlp_cands.size(); ++a) {
+        const auto& ca = mlp_cands[a];
+        if (s1_merged[ca.s_fc2] || s1_merged[ca.s_fc1] || s1_merged[ca.s_pre_gres]) continue;
+        const auto& prea = stage1[ca.s_pre_gres];
+        const auto& fc1a = stage1[ca.s_fc1];
+        const auto& fc2a = stage1[ca.s_fc2];
+        std::vector<MlpBranchCand> grp{ca};
+        for (size_t b = a + 1; b < mlp_cands.size(); ++b) {
+            const auto& cb = mlp_cands[b];
+            if (s1_merged[cb.s_fc2] || s1_merged[cb.s_fc1] || s1_merged[cb.s_pre_gres]) continue;
+            if (cb.pre_has_linear != ca.pre_has_linear) continue;
+            const auto& preb = stage1[cb.s_pre_gres];
+            const auto& fc1b = stage1[cb.s_fc1];
+            const auto& fc2b = stage1[cb.s_fc2];
+            if (ca.pre_has_linear && (preb.weight != prea.weight || preb.bias != prea.bias)) continue;
+            if (fc1b.weight == fc1a.weight && fc1b.bias == fc1a.bias &&
+                fc1b.glu_act == fc1a.glu_act && fc1b.glu_swapped == fc1a.glu_swapped &&
+                fc2b.weight == fc2a.weight && fc2b.bias == fc2a.bias &&
+                fc1b.adaln_rms == fc1a.adaln_rms && fc1b.adaln_norm_w == fc1a.adaln_norm_w &&
+                fc1b.adaln_norm_b == fc1a.adaln_norm_b && fc1b.eps == fc1a.eps) {
+                grp.push_back(cb);
+            }
+        }
+        if (grp.size() < 2u || grp.size() > 8u) continue;
+
+        std::vector<const ggml_tensor*> b_outs;
+        std::vector<int> combined_owned;
+        for (const auto& m : grp) {
+            b_outs.push_back(stage1[m.s_fc2].output);
+            append_owned_sorted(combined_owned, stage1[m.s_pre_gres].owned_nodes);
+            append_owned_sorted(combined_owned, stage1[m.s_fc1].owned_nodes);
+            append_owned_sorted(combined_owned, stage1[m.s_fc2].owned_nodes);
+        }
+        std::vector<size_t> cat_segs;
+        const ggml_tensor* cat_out = nullptr;
+        bool has_cat = find_concat_dim1_chain(b_outs, cat_segs, cat_out);
+        std::vector<int> test_owned = combined_owned;
+        if (has_cat) {
+            for (size_t cs : cat_segs) append_owned_sorted(test_owned, stage1[cs].owned_nodes);
+            if (!is_merge_safe(test_owned, cat_out)) {
+                has_cat = false;
+                cat_segs.clear();
+                cat_out = nullptr;
+            }
+        }
+        if (!has_cat && !is_merge_safe_multi(combined_owned, b_outs)) continue;
+
+        SdGraphSegment bm;
+        bm.kind = SdGraphSegment::Kind::BatchedMlpBlock;
+        bm.input = stage1[grp[0].s_pre_gres].input;
+        bm.output = has_cat ? cat_out : b_outs.back();
+        bm.weight0 = ca.pre_has_linear ? prea.weight : nullptr;
+        bm.bias0 = ca.pre_has_linear ? prea.bias : nullptr;
+        bm.weight = fc1a.weight;
+        bm.bias = fc1a.bias;
+        bm.weight2 = fc2a.weight;
+        bm.bias2 = fc2a.bias;
+        bm.has_glu = true;
+        bm.glu_act = fc1a.glu_act;
+        bm.glu_swapped = fc1a.glu_swapped;
+        bm.adaln_rms = fc1a.adaln_rms;
+        bm.eps = fc1a.eps;
+        bm.adaln_norm_w = fc1a.adaln_norm_w;
+        bm.adaln_norm_b = fc1a.adaln_norm_b;
+        bm.batch_concat_out = has_cat;
+        for (const auto& m : grp) {
+            const auto& pre = stage1[m.s_pre_gres];
+            const auto& f1 = stage1[m.s_fc1];
+            const auto& f2 = stage1[m.s_fc2];
+            SdGraphSegment::BatchBranchSpec sp;
+            sp.input = pre.input;
+            sp.output = f2.output;
+            sp.has_pre_gres = true;
+            sp.pre_gres_residual = pre.gres_residual;
+            sp.pre_gres_gate = pre.gres_gate;
+            sp.pre_gres_tanh = pre.gres_tanh;
+            sp.has_adaln = true;
+            sp.adaln_rms = f1.adaln_rms;
+            sp.adaln_eps = f1.eps;
+            sp.adaln_norm_w = f1.adaln_norm_w;
+            sp.adaln_norm_b = f1.adaln_norm_b;
+            sp.adaln_scale = f1.adaln_scale;
+            sp.adaln_shift = f1.adaln_shift;
+            sp.has_post_gres = true;
+            sp.post_gres_residual = pre.output;
+            sp.post_gres_gate = f2.gres_gate;
+            sp.post_gres_tanh = f2.gres_tanh;
+            bm.batch_items.push_back(sp);
+            s1_merged[m.s_pre_gres] = s1_merged[m.s_fc1] = s1_merged[m.s_fc2] = 1u;
+        }
+        if (has_cat) {
+            for (size_t cs : cat_segs) s1_merged[cs] = 1u;
+            bm.owned_nodes = std::move(test_owned);
+        } else {
+            bm.owned_nodes = std::move(combined_owned);
+        }
+        finalize_owned(bm);
+        out.push_back(std::move(bm));
+    }
+
+    // Pass 3b: Pure-Topological Multi-Branch Same-Weight BatchedLinear2D:
+    //   Merges k >= 2 independent Linear2D / FusedAdaLnLinear / FusedLinearGlu /
+    //   FusedAdaLnLinearGlu / FusedLinearGatedRes segments sharing identical (weight, bias, glu, post_gres)
+    //   — including mixed (Linear2D + FusedAdaLnLinear) when a graph cut splits an upstream norm! —
+    //   (+ optional trailing Concat2D(dim=1) chain) into ONE batched GEMM launch!
+    auto is_batchable_linear = [](SdGraphSegment::Kind k) noexcept {
+        return k == SdGraphSegment::Kind::Linear2D ||
+               k == SdGraphSegment::Kind::FusedAdaLnLinear ||
+               k == SdGraphSegment::Kind::FusedLinearGlu ||
+               k == SdGraphSegment::Kind::FusedAdaLnLinearGlu ||
+               k == SdGraphSegment::Kind::FusedLinearGatedRes;
+    };
+    auto seg_has_adaln = [](SdGraphSegment::Kind k) noexcept {
+        return k == SdGraphSegment::Kind::FusedAdaLnLinear ||
+               k == SdGraphSegment::Kind::FusedAdaLnLinearGlu;
+    };
+    auto seg_has_glu = [](SdGraphSegment::Kind k) noexcept {
+        return k == SdGraphSegment::Kind::FusedLinearGlu ||
+               k == SdGraphSegment::Kind::FusedAdaLnLinearGlu;
+    };
+    auto seg_has_post_gres = [](SdGraphSegment::Kind k) noexcept {
+        return k == SdGraphSegment::Kind::FusedLinearGatedRes;
+    };
+    for (size_t a = 0; a < stage1.size(); ++a) {
+        if (s1_merged[a] || !is_batchable_linear(stage1[a].kind)) continue;
+        const auto& sa = stage1[a];
+        const bool a_glu = seg_has_glu(sa.kind);
+        const bool a_pgr = seg_has_post_gres(sa.kind);
+        const SdGraphSegment* adaln_ref = seg_has_adaln(sa.kind) ? &sa : nullptr;
+        std::vector<size_t> grp{a};
+        for (size_t b = a + 1; b < stage1.size(); ++b) {
+            if (s1_merged[b] || !is_batchable_linear(stage1[b].kind)) continue;
+            const auto& sb = stage1[b];
+            if (sb.weight != sa.weight || sb.bias != sa.bias) continue;
+            if (seg_has_glu(sb.kind) != a_glu || seg_has_post_gres(sb.kind) != a_pgr) continue;
+            if (a_glu && (sb.glu_act != sa.glu_act || sb.glu_swapped != sa.glu_swapped)) continue;
+            if (seg_has_adaln(sb.kind)) {
+                if (adaln_ref && (sb.adaln_rms != adaln_ref->adaln_rms ||
+                                  sb.adaln_norm_w != adaln_ref->adaln_norm_w ||
+                                  sb.adaln_norm_b != adaln_ref->adaln_norm_b ||
+                                  sb.eps != adaln_ref->eps)) {
+                    continue;
+                }
+                if (!adaln_ref) adaln_ref = &sb;
+            }
+            grp.push_back(b);
+        }
+        if (grp.size() < 2u || grp.size() > 8u) continue;
+
+        std::vector<const ggml_tensor*> b_outs;
+        std::vector<int> combined_owned;
+        for (size_t idx : grp) {
+            b_outs.push_back(stage1[idx].output);
+            append_owned_sorted(combined_owned, stage1[idx].owned_nodes);
+        }
+        std::vector<size_t> cat_segs;
+        const ggml_tensor* cat_out = nullptr;
+        bool has_cat = find_concat_dim1_chain(b_outs, cat_segs, cat_out);
+        std::vector<int> test_owned = combined_owned;
+        if (has_cat) {
+            for (size_t cs : cat_segs) append_owned_sorted(test_owned, stage1[cs].owned_nodes);
+            if (!is_merge_safe(test_owned, cat_out)) {
+                has_cat = false;
+                cat_segs.clear();
+                cat_out = nullptr;
+            }
+        }
+        if (!has_cat && !is_merge_safe_multi(combined_owned, b_outs)) continue;
+
+        SdGraphSegment bl;
+        bl.kind = SdGraphSegment::Kind::BatchedLinear2D;
+        bl.input = sa.input;
+        bl.output = has_cat ? cat_out : b_outs.back();
+        bl.weight = sa.weight;
+        bl.bias = sa.bias;
+        bl.has_glu = a_glu;
+        bl.glu_act = sa.glu_act;
+        bl.glu_swapped = sa.glu_swapped;
+        if (adaln_ref) {
+            bl.adaln_rms = adaln_ref->adaln_rms;
+            bl.eps = adaln_ref->eps;
+            bl.adaln_norm_w = adaln_ref->adaln_norm_w;
+            bl.adaln_norm_b = adaln_ref->adaln_norm_b;
+        }
+        bl.batch_concat_out = has_cat;
+        for (size_t idx : grp) {
+            const auto& s = stage1[idx];
+            SdGraphSegment::BatchBranchSpec sp;
+            sp.input = s.input;
+            sp.output = s.output;
+            sp.has_adaln = seg_has_adaln(s.kind);
+            if (sp.has_adaln) {
+                sp.adaln_rms = s.adaln_rms;
+                sp.adaln_eps = s.eps;
+                sp.adaln_norm_w = s.adaln_norm_w;
+                sp.adaln_norm_b = s.adaln_norm_b;
+                sp.adaln_scale = s.adaln_scale;
+                sp.adaln_shift = s.adaln_shift;
+            }
+            sp.has_post_gres = a_pgr;
+            if (a_pgr) {
+                sp.post_gres_residual = s.gres_residual;
+                sp.post_gres_gate = s.gres_gate;
+                sp.post_gres_tanh = s.gres_tanh;
+            }
+            bl.batch_items.push_back(sp);
+            s1_merged[idx] = 1u;
+        }
+        if (has_cat) {
+            for (size_t cs : cat_segs) s1_merged[cs] = 1u;
+            bl.owned_nodes = std::move(test_owned);
+        } else {
+            bl.owned_nodes = std::move(combined_owned);
+        }
+        finalize_owned(bl);
+        out.push_back(std::move(bl));
+    }
+
+    // Pass 3c: Pure-Topological Full ViT Transformer Block Fusion (`FusedViTBlock`):
+    //   FusedNormLinear(W_qkv) -> JointAttention(self, direct_token_major, B=1, mask=null)
+    //   -> (FusedLinearGatedRes | FusedLinearResidual)(W_out, residual=x_in)
+    //   -> FusedNormLinearGlu(W_fc1) -> (FusedLinearGatedRes | FusedLinearResidual)(W_fc2, residual=x_mid)
+    //   Collapses all 5 launches per ViT layer into 1 launch (reusing 1 cached StaticProgram across all layers!).
+    auto is_bf16_linear_w = [](const ggml_tensor* w) noexcept {
+        return w != nullptr && !is_repackable_weight(w) &&
+               (w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32);
+    };
+    auto is_static_chan_gate = [](const ggml_tensor* g, int64_t H) noexcept {
+        return g != nullptr && g->op == GGML_OP_NONE && g->ne[0] == H && ggml_nrows(g) == 1;
+    };
+    for (size_t s_fc2 = 0; s_fc2 < stage1.size(); ++s_fc2) {
+        if (s1_merged[s_fc2]) continue;
+        const auto& fc2 = stage1[s_fc2];
+        const bool fc2_gres = (fc2.kind == SdGraphSegment::Kind::FusedLinearGatedRes);
+        const bool fc2_res = (fc2.kind == SdGraphSegment::Kind::FusedLinearResidual);
+        if ((!fc2_gres && !fc2_res) || !is_bf16_linear_w(fc2.weight)) continue;
+
+        auto it_fc1 = s1_by_out.find(fc2.input);
+        if (it_fc1 == s1_by_out.end() || s1_merged[it_fc1->second]) continue;
+        const size_t s_fc1 = it_fc1->second;
+        const auto& fc1 = stage1[s_fc1];
+        if (fc1.kind != SdGraphSegment::Kind::FusedNormLinearGlu || !is_bf16_linear_w(fc1.weight) ||
+            use_count(fc1.output) != 1) {
+            continue;
+        }
+
+        const ggml_tensor* x_mid = fc2_gres ? fc2.gres_residual : fc2.lin_residual;
+        if (fc1.input != x_mid) continue;
+        auto it_out = s1_by_out.find(x_mid);
+        if (it_out == s1_by_out.end() || s1_merged[it_out->second]) continue;
+        const size_t s_out = it_out->second;
+        const auto& out_proj = stage1[s_out];
+        const bool out_gres = (out_proj.kind == SdGraphSegment::Kind::FusedLinearGatedRes);
+        const bool out_res = (out_proj.kind == SdGraphSegment::Kind::FusedLinearResidual);
+        if ((!out_gres && !out_res) || !is_bf16_linear_w(out_proj.weight) || use_count(x_mid) != 2) continue;
+
+        auto it_attn = s1_by_out.find(out_proj.input);
+        if (it_attn == s1_by_out.end() || s1_merged[it_attn->second]) continue;
+        const size_t s_attn = it_attn->second;
+        const auto& attn = stage1[s_attn];
+        if (attn.kind != SdGraphSegment::Kind::JointAttention ||
+            !attn.attn_direct_token_major || attn.attn_batch != 1u || attn.attn_mask != nullptr ||
+            attn.attn_q != attn.attn_k || attn.attn_q != attn.attn_v ||
+            use_count(attn.output) != 1) {
+            continue;
+        }
+
+        auto it_qkv = s1_by_out.find(attn.attn_q);
+        if (it_qkv == s1_by_out.end() || s1_merged[it_qkv->second]) continue;
+        const size_t s_qkv = it_qkv->second;
+        const auto& qkv = stage1[s_qkv];
+        if (qkv.kind != SdGraphSegment::Kind::FusedNormLinear || !is_bf16_linear_w(qkv.weight)) continue;
+
+        const ggml_tensor* x_in = out_gres ? out_proj.gres_residual : out_proj.lin_residual;
+        if (qkv.input != x_in) continue;
+
+        // Verify all consumers of qkv.output live strictly inside attn.owned_nodes
+        std::unordered_set<int> attn_own(attn.owned_nodes.begin(), attn.owned_nodes.end());
+        int qkv_in_attn = 0;
+        auto qit = consumers.find(qkv.output);
+        if (qit != consumers.end()) {
+            for (int cj : qit->second) {
+                if (!attn_own.count(cj)) continue;
+                const ggml_tensor* cn = ggml_graph_node(cgraph, cj);
+                for (int cs = 0; cs < GGML_MAX_SRC; ++cs) {
+                    if (cn->src[cs] == qkv.output) qkv_in_attn++;
+                }
+            }
+        }
+        if (qkv_in_attn == 0 || qkv_in_attn != use_count(qkv.output)) continue;
+
+        const uint32_t M = static_cast<uint32_t>(ggml_nrows(x_in));
+        const uint32_t H = static_cast<uint32_t>(x_in->ne[0]);
+        const uint32_t N_qkv = static_cast<uint32_t>(qkv.weight->ne[1]);
+        const uint32_t D = attn.attn_head_dim;
+        const uint32_t H_q = attn.attn_n_heads;
+        const uint32_t H_kv = attn.attn_n_kv_heads;
+        const uint32_t N_fc1 = static_cast<uint32_t>(fc1.weight->ne[1]);
+        const uint32_t FFN = N_fc1 / 2u;
+        if (M == 0 || H == 0 || (H % 16u) != 0 || N_qkv == 0 || (N_qkv % 16u) != 0 ||
+            D == 0 || (D % 8u) != 0 || H_q == 0 || H_kv == 0 || (H_q % H_kv) != 0 ||
+            attn.attn_s_q != M || attn.attn_s_kv != M ||
+            qkv.weight->ne[0] != static_cast<int64_t>(H) ||
+            out_proj.weight->ne[0] != static_cast<int64_t>(H_q * D) ||
+            out_proj.weight->ne[1] != static_cast<int64_t>(H) ||
+            fc1.weight->ne[0] != static_cast<int64_t>(H) ||
+            (N_fc1 % 2u) != 0 || (FFN % 64u) != 0 ||
+            fc2.weight->ne[0] != static_cast<int64_t>(FFN) ||
+            fc2.weight->ne[1] != static_cast<int64_t>(H)) {
+            continue;
+        }
+        if (out_gres && !is_static_chan_gate(out_proj.gres_gate, H)) continue;
+        if (fc2_gres && !is_static_chan_gate(fc2.gres_gate, H)) continue;
+
+        // Keep single-launch attention command buffer cleanly bounded even on 1-core mode.
+        const uint64_t qt = (M + 63u) / 64u;
+        if (qt * qt * H_q > 12288ULL) continue;
+
+        std::vector<int> combined_owned;
+        append_owned_sorted(combined_owned, qkv.owned_nodes);
+        append_owned_sorted(combined_owned, attn.owned_nodes);
+        append_owned_sorted(combined_owned, out_proj.owned_nodes);
+        append_owned_sorted(combined_owned, fc1.owned_nodes);
+        append_owned_sorted(combined_owned, fc2.owned_nodes);
+        if (!is_merge_safe(combined_owned, fc2.output)) continue;
+
+        SdGraphSegment vb;
+        vb.kind = SdGraphSegment::Kind::FusedViTBlock;
+        vb.input = x_in;
+        vb.output = fc2.output;
+        // Norm1 + W_qkv
+        vb.norm_rms = qkv.norm_rms;
+        vb.eps = qkv.eps;
+        vb.norm_w = qkv.norm_w;
+        vb.norm_b = qkv.norm_b;
+        vb.weight = qkv.weight;
+        vb.bias = qkv.bias;
+        // JointAttention
+        vb.attn_scale = attn.attn_scale;
+        vb.attn_direct_token_major = true;
+        vb.attn_batch = 1u;
+        vb.attn_n_heads = H_q;
+        vb.attn_n_kv_heads = H_kv;
+        vb.attn_head_dim = D;
+        vb.attn_s_q = M;
+        vb.attn_s_kv = M;
+        vb.attn_q_row_stride = attn.attn_q_row_stride;
+        vb.attn_k_row_stride = attn.attn_k_row_stride;
+        vb.attn_v_row_stride = attn.attn_v_row_stride;
+        vb.attn_q_head_stride = attn.attn_q_head_stride;
+        vb.attn_k_head_stride = attn.attn_k_head_stride;
+        vb.attn_v_head_stride = attn.attn_v_head_stride;
+        vb.attn_q_col_offset = attn.attn_q_col_offset;
+        vb.attn_k_col_offset = attn.attn_k_col_offset;
+        vb.attn_v_col_offset = attn.attn_v_col_offset;
+        vb.attn_has_qk_norm = attn.attn_has_qk_norm;
+        vb.attn_has_qk_norm_weight = attn.attn_has_qk_norm_weight;
+        vb.attn_qk_norm_eps = attn.attn_qk_norm_eps;
+        vb.attn_q_norm_w = attn.attn_q_norm_w;
+        vb.attn_k_norm_w = attn.attn_k_norm_w;
+        vb.attn_apply_rope = attn.attn_apply_rope;
+        vb.attn_rope_interleaved = attn.attn_rope_interleaved;
+        vb.attn_rot_dim = attn.attn_rot_dim;
+        vb.attn_pe = attn.attn_pe;
+        vb.attn_pe_tok_offset = attn.attn_pe_tok_offset;
+        // OutProj + Res1/Gres1
+        vb.weight0 = out_proj.weight;
+        vb.bias0 = out_proj.bias;
+        vb.vit_gate1 = out_gres ? out_proj.gres_gate : nullptr;
+        vb.vit_gate1_tanh = out_gres ? out_proj.gres_tanh : false;
+        // Norm2 + FC1 + Split-GLU
+        vb.vit_norm2_rms = fc1.norm_rms;
+        vb.vit_norm2_eps = fc1.eps;
+        vb.vit_norm2_w = fc1.norm_w;
+        vb.vit_norm2_b = fc1.norm_b;
+        vb.weight2 = fc1.weight;
+        vb.bias2 = fc1.bias;
+        vb.has_glu = true;
+        vb.glu_act = fc1.glu_act;
+        vb.glu_swapped = fc1.glu_swapped;
+        // FC2 + Res2/Gres2
+        vb.vit_fc2_w = fc2.weight;
+        vb.vit_fc2_b = fc2.bias;
+        vb.vit_gate2 = fc2_gres ? fc2.gres_gate : nullptr;
+        vb.vit_gate2_tanh = fc2_gres ? fc2.gres_tanh : false;
+
+        vb.owned_nodes = std::move(combined_owned);
+        finalize_owned(vb);
+        s1_merged[s_qkv] = s1_merged[s_attn] = s1_merged[s_out] = s1_merged[s_fc1] = s1_merged[s_fc2] = 1u;
+        out.push_back(std::move(vb));
+    }
+
+    for (size_t s = 0; s < stage1.size(); ++s) {
+        if (!s1_merged[s]) out.push_back(std::move(stage1[s]));
     }
     return !out.empty();
 }

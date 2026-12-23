@@ -5,6 +5,7 @@
 #include "context.hpp"
 #include "fallback.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 #include <stdexcept>
@@ -94,14 +95,68 @@ void release_state(BackendContext& ctx) {
                      static_cast<unsigned long long>(s.weight_cache_hits),
                      static_cast<unsigned long long>(s.weight_cache_misses));
     }
+    if (ctx.profile && doomed->stats.graphs_matched > 0) {
+        static const char* kKindNames[] = {
+            "FusedConv2D", "Conv1DGemm", "FusedGroupNorm2D", "FusedResNet2D", "Upsample2D",
+            "AdaLNZero", "GatedResidual", "JointAttention", "Linear2D", "MultiAxisRope",
+            "Norm2D", "Glu2D", "LayoutTransform2D", "Elementwise2D", "Concat2D",
+            "FusedDualLinearGlu", "FusedAdaLnDualLinearGlu", "FusedLinearGlu",
+            "FusedLinearResidual", "FusedAdaLnLinear", "FusedLinearNormGatedRes",
+            "FusedNormLinear", "FusedNormLinearGlu", "FusedLinearGatedRes",
+            "FusedAdaLnLinearGlu", "BatchedLinear2D", "BatchedMlpBlock", "FusedViTBlock",
+            "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D",
+        };
+        const auto& p = doomed->prof;
+        auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
+        std::fprintf(stderr,
+                     "[cv84x6-sd-prof] plan=%.2fms liveness=%.2fms finalize=%.2fms "
+                     "w_pack=%.2fms prog_comp=%.2fms(evict=%llu) pe_stage=%.2fms(%llu) "
+                     "res_up=%.2fms res_dn=%.2fms cpu_fb=%.2fms "
+                     "aux_alloc=%llu syncs(aux=%llu scr=%llu res=%llu fb=%llu mat=%llu)\n",
+                     ms(p.plan_ns), ms(p.liveness_ns), ms(p.finalize_ns),
+                     ms(p.weight_pack_ns), ms(p.prog_compile_ns),
+                     static_cast<unsigned long long>(p.prog_evicts),
+                     ms(p.pe_stage_ns), static_cast<unsigned long long>(p.pe_stage_calls),
+                     ms(p.upload_ns), ms(p.materialize_ns), ms(p.cpu_fb_ns),
+                     static_cast<unsigned long long>(p.aux_alloc_calls),
+                     static_cast<unsigned long long>(p.aux_wrap_syncs),
+                     static_cast<unsigned long long>(p.scratch_grow_syncs),
+                     static_cast<unsigned long long>(p.res_grow_syncs),
+                     static_cast<unsigned long long>(p.cpu_fb_syncs),
+                     static_cast<unsigned long long>(p.materialize_syncs));
+        std::fprintf(stderr, "[cv84x6-sd-prof] segs:");
+        for (size_t k = 0; k < sizeof(kKindNames) / sizeof(kKindNames[0]); ++k) {
+            if (p.seg_calls[k] > 0) {
+                std::fprintf(stderr, " %s=%llu(%.2fms)", kKindNames[k],
+                             static_cast<unsigned long long>(p.seg_calls[k]), ms(p.seg_ns[k]));
+            }
+        }
+        std::fprintf(stderr, "\n");
+        if (!p.cpu_fb_op_calls.empty()) {
+            std::fprintf(stderr, "[cv84x6-sd-prof] cpu_fb_ops:");
+            for (const auto& kv : p.cpu_fb_op_calls) {
+                const uint64_t tns = p.cpu_fb_op_ns.count(kv.first) ? p.cpu_fb_op_ns.at(kv.first) : 0ULL;
+                std::fprintf(stderr, " %s=%llu(%.2fms)",
+                             ggml_op_name(static_cast<ggml_op>(kv.first)),
+                             static_cast<unsigned long long>(kv.second), ms(tns));
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
 }
 
 bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
     if (env_flag("CV84X6_NO_SD_FUSION")) return false;
+    const auto t_plan0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     std::vector<SdGraphSegment> segs;
     if (!plan_diffusion_2d_segments(cgraph, segs)) return false;
 
     auto& st = get_state(ctx);
+    st.profile_enabled = ctx.profile;
+    if (ctx.profile) {
+        st.prof.plan_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_plan0).count());
+    }
     st.stats.graphs_matched++;
 
     const int n_nodes = ggml_graph_n_nodes(cgraph);
@@ -134,7 +189,13 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return false;
     AsyncScopeGuard async_guard(*rt);
+    const auto t_live0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ResidentBf16Pool pool(*rt, st, cgraph, owner, segs, ctx.opt_mmap_ion);
+    if (ctx.profile) {
+        st.prof.liveness_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_live0).count());
+    }
+    const bool sync_prof = ctx.profile && env_flag("CV84X6_SD_SYNC_PROFILE");
 
     std::unordered_map<int, uint64_t> fb_by_op;
     for (int i = 0; i < n_nodes; ++i) {
@@ -145,8 +206,10 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
             if (i != seg.last_node_idx) continue;
             if (seg.output && !(seg.output->flags & GGML_TENSOR_FLAG_COMPUTE)) continue;
             bool ok = false;
+            const auto t_seg0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             try {
                 ok = execute_sd_segment_npu(ctx, st, pool, seg);
+                if (ok && sync_prof) pool.sync_npu();
             } catch (const std::invalid_argument& e) {
                 if (ctx.debug) {
                     std::fprintf(stderr, "[cv84x6-sd] segment kind=%d unsupported geometry fallback (%s)\n",
@@ -158,6 +221,14 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
                              static_cast<int>(seg.kind), e.what());
                 out_status = GGML_STATUS_FAILED;
                 return true;
+            }
+            if (ok && ctx.profile) {
+                const size_t kidx = static_cast<size_t>(seg.kind);
+                if (kidx < SdProfile::kNumKinds) {
+                    st.prof.seg_calls[kidx]++;
+                    st.prof.seg_ns[kidx] += static_cast<uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_seg0).count());
+                }
             }
             if (!ok) {
                 if (ctx.debug && st.stats.graphs_matched <= 4) {
@@ -171,11 +242,19 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
                 }
                 for (int oi : seg.owned_nodes) {
                     ggml_tensor* node = ggml_graph_node(cgraph, oi);
+                    const auto t_fb0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                     pool.before_cpu_fallback(node);
                     st.stats.cpu_fallback_ops++;
                     if (ctx.debug) fb_by_op[static_cast<int>(node->op)]++;
                     auto fst = execute_fallback_node(ctx.stats, node);
                     pool.after_cpu_fallback(node);
+                    if (ctx.profile) {
+                        const uint64_t dt = static_cast<uint64_t>(
+                            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_fb0).count());
+                        st.prof.cpu_fb_ns += dt;
+                        st.prof.cpu_fb_op_calls[static_cast<int>(node->op)]++;
+                        st.prof.cpu_fb_op_ns[static_cast<int>(node->op)] += dt;
+                    }
                     if (fst != GGML_STATUS_SUCCESS) {
                         out_status = fst;
                         return true;
@@ -187,11 +266,24 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
             if (pool.try_propagate_alias(node)) {
                 continue;
             }
+            // Pure zero-op metadata views never read/write tensor data; never stall the NPU pipeline.
+            if (node->op == GGML_OP_VIEW || node->op == GGML_OP_RESHAPE ||
+                node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) {
+                continue;
+            }
+            const auto t_fb0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             pool.before_cpu_fallback(node);
             st.stats.cpu_fallback_ops++;
             if (ctx.debug) fb_by_op[static_cast<int>(node->op)]++;
             auto fst = execute_fallback_node(ctx.stats, node);
             pool.after_cpu_fallback(node);
+            if (ctx.profile) {
+                const uint64_t dt = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_fb0).count());
+                st.prof.cpu_fb_ns += dt;
+                st.prof.cpu_fb_op_calls[static_cast<int>(node->op)]++;
+                st.prof.cpu_fb_op_ns[static_cast<int>(node->op)] += dt;
+            }
             if (fst != GGML_STATUS_SUCCESS) {
                 out_status = fst;
                 return true;
@@ -208,7 +300,12 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
         std::fprintf(stderr, "\n");
     }
 
+    const auto t_fin0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     pool.finalize_graph();
+    if (ctx.profile) {
+        st.prof.finalize_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_fin0).count());
+    }
     async_guard.dismiss();
 
     out_status = GGML_STATUS_SUCCESS;

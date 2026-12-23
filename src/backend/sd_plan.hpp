@@ -38,6 +38,39 @@ struct SdGraphSegment {
         FusedLinearResidual,      // Linear2D (+bias) + Residual ADD
         FusedAdaLnLinear,         // AdaLNZero + Linear2D (e.g. QKV)
         FusedLinearNormGatedRes,  // Linear2D + RMSNorm + GatedResidual (tanh)
+        // P2 block-level & multi-branch batched fusions (slash launches & 2x-3x weight traffic)
+        FusedNormLinear,          // Norm2D + Linear2D (+bias)
+        FusedNormLinearGlu,       // Norm2D + Linear2D (+bias) + Split-GLU
+        FusedLinearGatedRes,      // Linear2D (+bias) + GatedResidual
+        FusedAdaLnLinearGlu,      // AdaLNZero + Linear2D (+bias) + Split-GLU
+        BatchedLinear2D,          // k>=2 independent same-weight Linear/AdaLN-Linear/Linear-GLU/Linear-GatedRes [+Concat]
+        BatchedMlpBlock,          // k>=2 independent [GatedRes->]AdaLN->Linear(W1)+GLU->Linear(W2)->GatedRes [+Concat]
+        FusedViTBlock,            // Full ViT block: Norm1+QKV -> JointAttn -> Out+Gres1 -> Norm2+FC1+GLU -> FC2+Gres2 (1 launch!)
+        // P2 1D Audio VAE NPU primitives (zero CPU IM2COL/MUL_MAT/SIN/CONV_TRANSPOSE_1D)
+        AudioConv1D,              // 4-core NPU 1D Conv (claims IM2COL, arbitrary IC/OC/K/s/p/d, optional bias & clamp)
+        ConvTranspose1D,          // 4-core NPU polyphase ConvTranspose1D (+ optional slice crop & bias)
+        Snake1D,                  // 4-core NPU Snake1D / SnakeBeta1D
+        Activation1D,             // 4-core LMEM-fused anti-aliased Activation1D (up2x + SnakeBeta1D + down2x)
+    };
+
+    struct BatchBranchSpec {
+        const ggml_tensor* input = nullptr;
+        const ggml_tensor* output = nullptr;
+        bool has_pre_gres = false;
+        const ggml_tensor* pre_gres_residual = nullptr;
+        const ggml_tensor* pre_gres_gate = nullptr;
+        bool pre_gres_tanh = false;
+        bool has_adaln = false;
+        bool adaln_rms = false;
+        float adaln_eps = 1e-6f;
+        const ggml_tensor* adaln_norm_w = nullptr;
+        const ggml_tensor* adaln_norm_b = nullptr;
+        const ggml_tensor* adaln_scale = nullptr;
+        const ggml_tensor* adaln_shift = nullptr;
+        bool has_post_gres = false;
+        const ggml_tensor* post_gres_residual = nullptr;
+        const ggml_tensor* post_gres_gate = nullptr;
+        bool post_gres_tanh = false;
     };
 
     Kind kind = Kind::Linear2D;
@@ -118,11 +151,17 @@ struct SdGraphSegment {
     const ggml_tensor* norm_w = nullptr;
     const ggml_tensor* norm_b = nullptr;
 
-    // Glu2D / FusedDualLinearGlu / FusedLinearGlu
+    // Glu2D / FusedDualLinearGlu / FusedLinearGlu / BatchedLinear2D / BatchedMlpBlock
     const ggml_tensor* glu_up_input = nullptr; // Non-null for dual-input GLU
-    const ggml_tensor* weight2 = nullptr;      // Second weight (W_up) for FusedDualLinearGlu
+    const ggml_tensor* weight0 = nullptr;      // Optional pre-projection weight (W_out in BatchedMlpBlock)
+    const ggml_tensor* bias0 = nullptr;        // Optional bias for weight0
+    const ggml_tensor* weight2 = nullptr;      // Second weight (W_up in DualGlu, W_fc2 in BatchedMlpBlock)
+    const ggml_tensor* bias2 = nullptr;        // Optional bias for weight2
+    bool has_glu = false;                      // True when BatchedLinear2D includes Split-GLU
     GluAct glu_act = GluAct::Silu;
     bool glu_swapped = false;
+    bool batch_concat_out = false;             // True when BatchedLinear2D/BatchedMlpBlock absorbs trailing Concat(dim=1)
+    std::vector<BatchBranchSpec> batch_items;
 
     // LayoutTransform2D (NCHW <-> NHWC)
     uint32_t lt_n = 1;
@@ -167,6 +206,34 @@ struct SdGraphSegment {
     const ggml_tensor* rn_c2_b = nullptr;
     const ggml_tensor* rn_sc_w = nullptr;
     const ggml_tensor* rn_sc_b = nullptr;
+
+    // AudioConv1D / ConvTranspose1D / Snake1D / Activation1D
+    bool conv1d_clamp = false;
+    float conv1d_clamp_min = -1.0f;
+    float conv1d_clamp_max = 1.0f;
+    uint32_t ct1d_stride = 1;
+    uint32_t ct1d_crop_left = 0;
+    uint32_t ct1d_crop_right = 0;
+    const ggml_tensor* snake_alpha = nullptr;
+    const ggml_tensor* snake_beta = nullptr;
+    bool snake_exp_params = true;
+    float snake_eps = 1e-9f;
+    const ggml_tensor* act1d_up_filter = nullptr;
+    const ggml_tensor* act1d_down_filter = nullptr;
+
+    // FusedViTBlock (reuses weight/bias for W_qkv, weight0/bias0 for W_out,
+    // weight2/bias2 for W_fc1, norm_rms/eps/norm_w/norm_b for Norm1, attn_* for JointAttention,
+    // glu_act/glu_swapped for Split-GLU, plus below for Norm2, FC2, and gates)
+    bool vit_norm2_rms = false;
+    float vit_norm2_eps = 1e-6f;
+    const ggml_tensor* vit_norm2_w = nullptr;
+    const ggml_tensor* vit_norm2_b = nullptr;
+    const ggml_tensor* vit_fc2_w = nullptr;
+    const ggml_tensor* vit_fc2_b = nullptr;
+    const ggml_tensor* vit_gate1 = nullptr;
+    bool vit_gate1_tanh = false;
+    const ggml_tensor* vit_gate2 = nullptr;
+    bool vit_gate2_tanh = false;
 };
 
 bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>& out);

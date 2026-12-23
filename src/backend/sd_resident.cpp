@@ -4,6 +4,7 @@
 #include "cv84x6/jit_diffusion_2d.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -113,23 +114,47 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
         }
     }
 
-    for (int i = 0; i < n_nodes; ++i) {
+    // Reverse-sweep interval-merged overwrite detection: O(N) instead of O(N^2),
+    // identical semantics for detecting which nodes' output buffers survive un-overwritten.
+    struct ByteInterval { uint64_t lo, hi; };
+    std::unordered_map<ggml_backend_buffer_t, std::vector<ByteInterval>> overwritten;
+    auto overlaps_any = [](const std::vector<ByteInterval>& ivs, uint64_t lo, uint64_t hi) noexcept -> bool {
+        for (const auto& iv : ivs) {
+            if (lo < iv.hi && iv.lo < hi) return true;
+            if (iv.lo >= hi) break;
+        }
+        return false;
+    };
+    auto insert_interval = [](std::vector<ByteInterval>& ivs, uint64_t lo, uint64_t hi) {
+        auto it = std::lower_bound(ivs.begin(), ivs.end(), lo,
+                                   [](const ByteInterval& a, uint64_t v) { return a.hi < v; });
+        if (it == ivs.end() || hi < it->lo) {
+            ivs.insert(it, ByteInterval{lo, hi});
+            return;
+        }
+        it->lo = std::min(it->lo, lo);
+        it->hi = std::max(it->hi, hi);
+        auto nxt = it + 1;
+        while (nxt != ivs.end() && nxt->lo <= it->hi) {
+            it->hi = std::max(it->hi, nxt->hi);
+            nxt = ivs.erase(nxt);
+        }
+    };
+
+    for (int i = n_nodes - 1; i >= 0; --i) {
         const ggml_tensor* n = ggml_graph_node(cgraph_, i);
+        const auto& ri = node_ranges[static_cast<size_t>(i)];
         bool sink = (i == n_nodes - 1) ||
                     ((n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) ||
                     (use_cnt.find(n) == use_cnt.end());
-        if (!sink && writes_mem[static_cast<size_t>(i)] && node_ranges[static_cast<size_t>(i)].valid()) {
-            bool overwritten_later = false;
-            const auto& ri = node_ranges[static_cast<size_t>(i)];
-            for (int j = i + 1; j < n_nodes; ++j) {
-                if (writes_mem[static_cast<size_t>(j)] && ranges_overlap(ri, node_ranges[static_cast<size_t>(j)])) {
-                    overwritten_later = true;
-                    break;
-                }
-            }
-            if (!overwritten_later) {
+        if (!sink && writes_mem[static_cast<size_t>(i)] && ri.valid()) {
+            auto oit = overwritten.find(ri.buf);
+            if (oit == overwritten.end() || !overlaps_any(oit->second, ri.off, ri.off + ri.bytes)) {
                 sink = true;
             }
+        }
+        if (writes_mem[static_cast<size_t>(i)] && ri.valid()) {
+            insert_interval(overwritten[ri.buf], ri.off, ri.off + ri.bytes);
         }
         if (sink) {
             is_sink_[n] = 1u;
@@ -146,10 +171,12 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
 
 void ResidentBf16Pool::sync_npu() {
     rt_.sync_if_inflight();
+    inflight_tail_hi_ = 0;
 }
 
 IonBuffer& ResidentBf16Pool::scratch_ion(size_t need_bytes) {
     if (!st_.act_ion.valid() || st_.act_ion.size() < need_bytes) {
+        if (st_.profile_enabled) st_.prof.scratch_grow_syncs++;
         sync_npu();
         const size_t grow = std::max<size_t>(need_bytes, st_.act_ion.size() ? (st_.act_ion.size() * 2u) : (32ULL << 20));
         st_.ensure_act_ion(rt_, grow, mmap_);
@@ -158,15 +185,16 @@ IonBuffer& ResidentBf16Pool::scratch_ion(size_t need_bytes) {
 }
 
 uint64_t ResidentBf16Pool::alloc_aux(size_t bytes) {
+    if (st_.profile_enabled) st_.prof.aux_alloc_calls++;
     const size_t aligned = align_up_sz(std::max<size_t>(bytes, 256u), 256u);
     if (aux_cursor_ + aligned > st_.aux_ion.size()) {
+        if (st_.profile_enabled) st_.prof.aux_wrap_syncs++;
         sync_npu();
         if (aligned > st_.aux_ion.size()) {
             const size_t grow = std::max<size_t>(aligned * 2u, st_.aux_ion.size() * 2u);
             st_.ensure_aux_ion(rt_, grow, mmap_);
         }
         aux_cursor_ = 0;
-        pe_cache_.clear();
     }
     const uint64_t off = aux_cursor_;
     aux_cursor_ += aligned;
@@ -177,21 +205,21 @@ void ResidentBf16Pool::reclaim_dead_slots() {
     for (auto it = by_tensor_.begin(); it != by_tensor_.end(); ) {
         const auto& e = it->second;
         if (!e.is_sink && e.last_use_idx >= 0 && e.last_use_idx < cur_node_idx_) {
-            // Never reclaim a parent slot while an alias pointing into it is still live!
-            bool has_live_alias = false;
-            if (!e.is_alias && e.slot_bytes > 0) {
+            // Never reclaim a parent slot while an alias or batched slice pointing into it is still live!
+            bool has_live_child = false;
+            if (e.slot_bytes > 0) {
                 const uint64_t lo = e.bf16_off;
                 const uint64_t hi = e.bf16_off + e.slot_bytes;
                 for (const auto& kv : by_tensor_) {
-                    if (kv.second.is_alias &&
+                    if (kv.first != it->first &&
                         kv.second.bf16_off >= lo && kv.second.bf16_off < hi &&
                         (kv.second.is_sink || kv.second.last_use_idx >= cur_node_idx_)) {
-                        has_live_alias = true;
+                        has_live_child = true;
                         break;
                     }
                 }
             }
-            if (has_live_alias) {
+            if (has_live_child) {
                 ++it;
                 continue;
             }
@@ -261,9 +289,24 @@ uint64_t ResidentBf16Pool::alloc_resident_slot(size_t bytes, bool allow_recycle)
     if (allow_recycle && pop_best_fit(recycled_off)) {
         return recycled_off;
     }
+    // Never let a host CPU upload (!allow_recycle) overwrite tail space recently reclaimed
+    // from dead slots while earlier NPU launches may still be reading it in-flight!
+    if (!allow_recycle && inflight_tail_hi_ > resident_cursor_) {
+        if (inflight_tail_hi_ + aligned <= st_.resident_ion.size()) {
+            const size_t gap = static_cast<size_t>(inflight_tail_hi_ - resident_cursor_);
+            free_blocks_.push_back(FreeBlock{resident_cursor_, gap, cur_node_idx_ - 1});
+            resident_cursor_ = inflight_tail_hi_;
+        } else {
+            sync_npu();
+            if (pop_best_fit(recycled_off)) {
+                return recycled_off;
+            }
+        }
+    }
     if (resident_cursor_ + aligned > st_.resident_ion.size()) {
         // Synchronize NPU first; once idle, retired free blocks and tail space can be safely
         // recycled even for CPU uploads before resorting to growing resident_ion.
+        if (st_.profile_enabled) st_.prof.res_grow_syncs++;
         sync_npu();
         if (pop_best_fit(recycled_off)) {
             return recycled_off;
@@ -277,15 +320,22 @@ uint64_t ResidentBf16Pool::alloc_resident_slot(size_t bytes, bool allow_recycle)
     }
     const uint64_t off = resident_cursor_;
     resident_cursor_ += aligned;
+    if (resident_cursor_ > inflight_tail_hi_) inflight_tail_hi_ = resident_cursor_;
     return off;
 }
 
 void ResidentBf16Pool::materialize_entry(ResidentEntry& e) {
     if (!e.dirty_ggml || !e.tensor) return;
+    const auto t0 = st_.profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    if (st_.profile_enabled) st_.prof.materialize_syncs++;
     sync_npu();
     download_bf16_to_tensor(st_.resident_ion, e.bf16_off, e.tensor, e.elems, mmap_);
     e.dirty_ggml = false;
     st_.stats.resident_downloads++;
+    if (st_.profile_enabled) {
+        st_.prof.materialize_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
     // Clear dirty flag on any alias pointing to the exact same (bf16_off, elems)
     for (auto& kv : by_tensor_) {
         if (kv.second.bf16_off == e.bf16_off && kv.second.elems == e.elems) {
@@ -415,9 +465,14 @@ bool ResidentBf16Pool::ensure_input_bf16(const ggml_tensor* t, uint64_t& out_bf1
 
     const size_t n = static_cast<size_t>(ggml_nelements(t));
     // Never recycle a recently-freed slot for a CPU upload while NPU jobs may still be in-flight!
+    const auto t0 = st_.profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const uint64_t off = alloc_resident_slot(n * sizeof(uint16_t), /*allow_recycle=*/false);
     upload_tensor_as_bf16(st_.resident_ion, off, t, n, mmap_);
     st_.stats.resident_uploads++;
+    if (st_.profile_enabled) {
+        st_.prof.upload_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
 
     ResidentEntry e;
     e.tensor = t;
@@ -458,50 +513,56 @@ uint64_t ResidentBf16Pool::alloc_output_bf16(const ggml_tensor* out, size_t elem
     return off;
 }
 
-bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint32_t tok_off, uint32_t S,
-                                               uint32_t half_d, uint64_t& out_cos_off, uint64_t& out_sin_off) {
-    if (!pe_leaf || S == 0 || half_d == 0) return false;
-    PeCacheKey key{pe_leaf, tok_off, S, half_d};
-    for (const auto& c : pe_cache_) {
-        if (c.key == key) {
-            out_cos_off = c.cos_off;
-            out_sin_off = c.sin_off;
-            return true;
-        }
+uint64_t ResidentBf16Pool::alloc_batched_outputs_bf16(const std::vector<const ggml_tensor*>& outs,
+                                                      const std::vector<size_t>& elems_per_out) {
+    size_t total_elems = 0;
+    int max_lu = cur_node_idx_;
+    bool any_sink = false;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        invalidate_overlapping(ggml_range_of(outs[i]), outs[i], nullptr);
+        total_elems += elems_per_out[i];
+        auto luit = last_use_.find(outs[i]);
+        if (luit != last_use_.end() && luit->second > max_lu) max_lu = luit->second;
+        if (is_sink_.find(outs[i]) != is_sink_.end()) any_sink = true;
     }
+    const size_t total_bytes = align_up_sz(std::max<size_t>(total_elems * sizeof(uint16_t), 256u), 256u);
+    const uint64_t base_off = alloc_resident_slot(total_bytes, /*allow_recycle=*/true);
+
+    uint64_t cur_off = base_off;
+    for (size_t i = 0; i < outs.size(); ++i) {
+        ResidentEntry e;
+        e.tensor = outs[i];
+        e.range = ggml_range_of(outs[i]);
+        e.bf16_off = cur_off;
+        e.slot_bytes = (i == 0) ? total_bytes : 0u;
+        e.elems = elems_per_out[i];
+        auto luit = last_use_.find(outs[i]);
+        e.last_use_idx = (i == 0) ? max_lu : ((luit != last_use_.end()) ? luit->second : cur_node_idx_);
+        e.dirty_ggml = true;
+        e.is_alias = false;
+        e.is_sink = (i == 0) ? (any_sink || is_sink_.find(outs[i]) != is_sink_.end())
+                             : (is_sink_.find(outs[i]) != is_sink_.end());
+        by_tensor_[outs[i]] = e;
+        cur_off += static_cast<uint64_t>(elems_per_out[i]) * sizeof(uint16_t);
+    }
+    return base_off;
+}
+
+bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint32_t tok_off, uint32_t S,
+                                               uint32_t half_d, uint64_t& out_cos_dev_addr) {
+    if (!pe_leaf || S == 0 || half_d == 0) return false;
     // If PE was computed inside the graph and still sits dirty in resident_ion, materialize it first.
     auto pit = by_tensor_.find(pe_leaf);
     if (pit != by_tensor_.end() && pit->second.dirty_ggml) {
         materialize_entry(pit->second);
     }
     materialize_overlapping_dirty(ggml_range_of(pe_leaf));
-    auto pe_all = fetch_tensor_as_f32_flat(pe_leaf);
-    const size_t tok_floats = static_cast<size_t>(4u) * half_d;
-    const size_t start = static_cast<size_t>(tok_off) * tok_floats;
-    const size_t need = static_cast<size_t>(S) * tok_floats;
-    if (start + need > pe_all.size()) return false;
-
-    // Sanity-check rotation matrix symmetry [[cos, -sin], [sin, cos]] on sample entry
-    const float* p0 = pe_all.data() + start;
-    if (std::fabs(p0[0] - p0[3]) > 1e-3f || std::fabs(p0[1] + p0[2]) > 1e-3f) return false;
-
-    std::vector<float> cos_v, sin_v;
-    extract_sd_pe_cos_sin(pe_all.data() + start, S, half_d, cos_v, sin_v);
-    const size_t table_bytes = align_up_sz(cos_v.size() * sizeof(float), 256u);
-    const uint64_t base_off = alloc_aux(table_bytes * 2u);
-    out_cos_off = base_off;
-    out_sin_off = base_off + table_bytes;
-    stage_f32_to_ion(st_.aux_ion, out_cos_off, cos_v.data(), cos_v.size(), mmap_);
-    stage_f32_to_ion(st_.aux_ion, out_sin_off, sin_v.data(), sin_v.size(), mmap_);
-    if (mmap_ && st_.aux_ion.is_mapped()) {
-        st_.aux_ion.flush(static_cast<size_t>(base_off), table_bytes * 2u);
-    }
-    pe_cache_.push_back(PeCacheEntry{key, out_cos_off, out_sin_off});
-    return true;
+    return st_.get_or_stage_pe_persistent(rt_, pe_leaf, tok_off, S, half_d, mmap_, out_cos_dev_addr);
 }
 
 void ResidentBf16Pool::before_cpu_fallback(const ggml_tensor* node) {
     if (!node) return;
+    if (st_.profile_enabled) st_.prof.cpu_fb_syncs++;
     sync_npu();
     for (int s = 0; s < GGML_MAX_SRC; ++s) {
         const ggml_tensor* src = node->src[s];

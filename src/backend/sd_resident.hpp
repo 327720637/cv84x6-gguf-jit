@@ -42,12 +42,17 @@ public:
     // Allocate a 256B-aligned output slot in resident_ion for `out` and mark it dirty_ggml=true.
     uint64_t alloc_output_bf16(const ggml_tensor* out, size_t elems);
 
+    // Allocate one contiguous 256B-aligned slot in resident_ion for multiple batched outputs
+    // written contiguously by a single BatchedLinear2D / BatchedMlpBlock launch.
+    uint64_t alloc_batched_outputs_bf16(const std::vector<const ggml_tensor*>& outs,
+                                        const std::vector<size_t>& elems_per_out);
+
     // Bump-allocate a 256B-aligned slice inside aux_ion (syncs & resets only if capacity exceeded).
     uint64_t alloc_aux(size_t bytes);
 
-    // Cache extracted PE cos/sin [S, D/2] F32 in aux_ion for reuse across all DiT layers!
+    // Cache extracted PE cos/sin [S, D/2] F32 persistently across graphs/layers/tiles!
     bool get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint32_t tok_off, uint32_t S, uint32_t half_d,
-                                 uint64_t& out_cos_off, uint64_t& out_sin_off);
+                                 uint64_t& out_cos_dev_addr);
 
     // Must be called BEFORE executing any CPU fallback node:
     // syncs in-flight NPU work and materializes any dirty resident input read by `node`.
@@ -131,8 +136,8 @@ private:
     std::unordered_map<const ggml_tensor*, ResidentEntry> by_tensor_;
     std::vector<FreeBlock> free_blocks_;
     uint64_t resident_cursor_ = 0;
+    uint64_t inflight_tail_hi_ = 0;
     uint64_t aux_cursor_ = 0;
-    std::vector<PeCacheEntry> pe_cache_;
 };
 
 #endif // CV84X6_ENABLE_BMLIB
