@@ -15,6 +15,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
         const auto& y = b.quant;
         return a.ffn_size == b.ffn_size && a.ffn_glu_act == b.ffn_glu_act &&
                a.has_ffn_post_norm == b.has_ffn_post_norm &&
+               a.ffn_post_norm_eps == b.ffn_post_norm_eps &&
                a.has_out_scale == b.has_out_scale &&
                a.has_gated_ple == b.has_gated_ple &&
                a.ple_dim == b.ple_dim && a.ple_total_dim == b.ple_total_dim &&
@@ -34,6 +35,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
         return a.quant.o_bits == b.quant.o_bits && a.quant.o_sym_zp == b.quant.o_sym_zp &&
                a.quant.group_size == b.quant.group_size && a.quant.half_pair_slots == b.quant.half_pair_slots &&
                a.has_o_bias == b.has_o_bias && a.has_attn_post_norm == b.has_attn_post_norm &&
+               a.attn_post_norm_eps == b.attn_post_norm_eps &&
                a.rms_eps == b.rms_eps &&
                a.use_fused_res_norm == b.use_fused_res_norm && a.use_k_outer_resident_y == b.use_k_outer_resident_y;
     // All calls for an attention stage belong to this build (same KV
@@ -50,6 +52,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
                a.rope_mask.mask_off == b.rope_mask.mask_off && a.rope_mask.kv_rows_off == b.rope_mask.kv_rows_off &&
                a.attn_output_gate == b.attn_output_gate &&
                a.attn_output_gate_separate == b.attn_output_gate_separate &&
+               a.has_rope == b.has_rope &&
                a.rope_interleaved == b.rope_interleaved &&
                a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps;
     auto quant = [&](LayerQuantSpec q) {
@@ -63,7 +66,8 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
     };
     return a.is_gdn == b.is_gdn && quant(a.quant) == quant(b.quant) && a.ffn_size == b.ffn_size &&
            a.ffn_glu_act == b.ffn_glu_act &&
-           a.has_attn_post_norm == b.has_attn_post_norm && a.has_ffn_post_norm == b.has_ffn_post_norm &&
+           a.has_attn_post_norm == b.has_attn_post_norm && a.attn_post_norm_eps == b.attn_post_norm_eps &&
+           a.has_ffn_post_norm == b.has_ffn_post_norm && a.ffn_post_norm_eps == b.ffn_post_norm_eps &&
            a.has_out_scale == b.has_out_scale &&
            a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
            a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&
@@ -82,6 +86,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
            a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
            a.attn_output_gate == b.attn_output_gate &&
            a.attn_output_gate_separate == b.attn_output_gate_separate &&
+           a.has_rope == b.has_rope &&
            a.rope_interleaved == b.rope_interleaved &&
            a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps &&
            a.gdn_num_k_heads == b.gdn_num_k_heads && a.gdn_num_v_heads == b.gdn_num_v_heads &&

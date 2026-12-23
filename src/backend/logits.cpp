@@ -232,6 +232,7 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
             if (entry.has_output_bias) hc.offset_output_b = entry.output_b_off;
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
+            hc.logit_scale = entry.logit_scale;
             hc.logit_softcap = entry.logit_softcap;
             auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
             ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);

@@ -539,6 +539,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.n_kv_heads = cfg.n_kv_heads;
     attn.head_dim = cfg.head_dim;
     attn.rotary_dim = cfg.rotary_dim;
+    attn.has_rope = cfg.has_rope;
     attn.rope_interleaved = cfg.rope_interleaved;
     attn.attn_scale = cfg.attn_scale;
     attn.has_qk_norm = cfg.has_qk_norm && !cfg.has_full_qk_norm;
@@ -638,7 +639,7 @@ static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         RmsNormConfig rn;
         rn.M = cfg.M;
         rn.hidden = cfg.hidden_size;
-        rn.eps = cfg.rms_eps;
+        rn.eps = (cfg.attn_post_norm_eps > 0.0f) ? cfg.attn_post_norm_eps : cfg.rms_eps;
         rn.tag_input = kTagActNeuron;
         rn.offset_input = cfg.neuron.proj_tmp;
         rn.tag_weight = kTagLayerWeights;
@@ -820,7 +821,7 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         RmsNormConfig rn;
         rn.M = cfg.M;
         rn.hidden = cfg.hidden_size;
-        rn.eps = cfg.rms_eps;
+        rn.eps = (cfg.ffn_post_norm_eps > 0.0f) ? cfg.ffn_post_norm_eps : cfg.rms_eps;
         rn.tag_input = kTagActNeuron;
         rn.offset_input = cfg.neuron.proj_tmp;
         rn.tag_weight = kTagLayerWeights;
@@ -1087,6 +1088,11 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
     }
 
     // 1. Final output_norm (or fused last-layer ResidualAdd 2 + output_norm!): [M, hidden] -> norm_tmp
+    const bool fold_logit_scale_in_norm =
+        (cfg.logit_softcap <= 0.0f && std::fabs(cfg.logit_scale - 1.0f) > 1e-6f);
+    if (fold_logit_scale_in_norm && (cfg.fuse_input_res_norm || cfg.has_output_bias)) {
+        throw std::invalid_argument("OutputHeadConfig: logit_scale without softcap incompatible with fused res_norm or output_bias");
+    }
     if (cfg.fuse_input_res_norm) {
         ResidualRmsNormConfig rrn;
         rrn.M = cfg.M;
@@ -1111,6 +1117,9 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         rn.M = cfg.M;
         rn.hidden = cfg.hidden_size;
         rn.eps = cfg.rms_eps;
+        if (fold_logit_scale_in_norm) {
+            rn.weight_scale = cfg.logit_scale;
+        }
         rn.tag_input = cfg.tag_input;
         rn.offset_input = cfg.offset_input;
         rn.tag_weight = cfg.tag_head_weights;
@@ -1185,6 +1194,7 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         sc.M = cfg.M;
         sc.N = cfg.vocab_size;
         sc.cap = cfg.logit_softcap;
+        sc.pre_scale = cfg.logit_scale;
         sc.tag_input = cfg.tag_logits;
         sc.tag_output = cfg.tag_logits;
         sc.offset_input = cfg.offset_logits;

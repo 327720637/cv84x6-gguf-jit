@@ -218,7 +218,9 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         tcfg.use_k_outer_resident_y = ctx.opt_k_outer;
         tcfg.ffn_glu_act = l.ffn_glu_act;
         tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
+        tcfg.attn_post_norm_eps = l.attn_post_norm_eps;
         tcfg.has_ffn_post_norm = (l.ffn_post_norm_w != nullptr);
+        tcfg.ffn_post_norm_eps = l.ffn_post_norm_eps;
         tcfg.has_out_scale = (l.out_scale != nullptr);
         if (l.attn_post_norm_w) woff.attn_post_norm_w = wbuf0->offset_of(l.attn_post_norm_w);
         if (l.ffn_post_norm_w) woff.ffn_post_norm_w = wbuf0->offset_of(l.ffn_post_norm_w);
@@ -292,6 +294,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             tcfg.attn_output_gate = l.attn_output_gate;
             tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
             tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
+            tcfg.has_rope = l.has_rope;
             tcfg.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
             tcfg.attn_scale = l.attn_scale;
             tcfg.has_q_bias = (l.wq_b != nullptr);
@@ -364,7 +367,8 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         const bool any_post_ffn_op_h = std::any_of(g.layers.begin(), g.layers.end(), [](const auto& xl) {
             return xl.ffn_post_norm_w != nullptr || xl.out_scale != nullptr || xl.has_gated_ple;
         });
-        if (ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm && !any_post_ffn_op_h) {
+        if (ctx.opt_interlayer_fusion && ctx.opt_fused_res_norm && !any_post_ffn_op_h &&
+            (g.logit_softcap > 0.0f || std::fabs(g.logit_scale - 1.0f) <= 1e-6f)) {
             hc.skip_start_barrier = true;
             hc.fuse_input_res_norm = true;
             hc.offset_res_b = nlayout.proj_tmp;
@@ -376,6 +380,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
         hc.tag_logits = kTagLogitsOut;
         hc.offset_logits = 0;
+        hc.logit_scale = g.logit_scale;
         hc.logit_softcap = g.logit_softcap;
         head_cmd = jit_output_head_4core(hc, rt.num_cores(), rt.core_start());
         cmd_ptrs.push_back(&head_cmd);

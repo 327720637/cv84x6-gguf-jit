@@ -3750,6 +3750,149 @@ TEST_CASE(fallback_ops_and_supports_op_regression) {
     ggml_backend_free(backend);
 }
 
+TEST_CASE(match_hybrid_swa_nope_4norm_sep_gate_crop_and_scaled_softcap) {
+    // Pure-DAG 3:1 SWA(RoPE) + Full(NoPE) + weightless embd_norm + QK-norm + separate attn_gate
+    // + last-layer inp_out_ids crop before attn_gate/wo/post_norm/FFN + 4-Norm (1e-5 / 1e-8)
+    // + non-256-aligned vocab lm_head + logit_scale + logit_softcap (+ optional backend sampling tail)
+    auto build_graph = [&](int M, bool with_out_ids, bool with_argmax, bool mismatch_gate_crop,
+                           bool asymmetric_rope, bool layer3_has_rope, MatchedLlmGraph& out) -> bool {
+        const int H = 256, FFN = 512, V = 1088; // 1088 % 64 == 0, 1088 % 256 != 0
+        const int MAX_SWA = 64, MAX_FULL = 128, NH = 4, NKV = 2, D = 64;
+        std::vector<uint8_t> mem(48 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, V);
+        ggml_tensor* inp_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* inp_out_ids = with_out_ids ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        ggml_tensor* alt_out_ids = mismatch_gate_crop ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        ggml_tensor* k_idxs_swa = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* k_idxs_full = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, MAX_SWA, M);
+        ggml_tensor* mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, MAX_FULL, M);
+
+        // Weightless input embd_norm
+        ggml_tensor* inpL = ggml_rms_norm(ctx, ggml_get_rows(ctx, tok_embd, inp_tok), 1e-5f);
+        std::vector<ggml_tensor*> kv_writes;
+
+        for (int il = 0; il < 4; ++il) {
+            const bool is_swa = (il < 3);
+            const bool use_rope = is_swa || layer3_has_rope;
+            const int max_seq = is_swa ? MAX_SWA : MAX_FULL;
+            ggml_tensor* inpSA = inpL;
+            ggml_tensor* attn_inp = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-5f),
+                                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+
+            ggml_tensor* q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NH * D), attn_inp), D, NH, M);
+            ggml_tensor* k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NKV * D), attn_inp), D, NKV, M);
+            ggml_tensor* v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NKV * D), attn_inp), D, NKV, M);
+            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D));
+            k = ggml_mul(ctx, ggml_rms_norm(ctx, k, 1e-5f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D));
+
+            if (use_rope) {
+                q = ggml_rope_ext(ctx, q, inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                if (!asymmetric_rope || il != 0) {
+                    k = ggml_rope_ext(ctx, k, inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                }
+            }
+
+            ggml_tensor* kc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, NKV * D, max_seq, 1);
+            ggml_tensor* vc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, NKV * D, max_seq, 1);
+            ggml_tensor* ks = ggml_set_rows(ctx, kc, ggml_reshape_2d(ctx, k, NKV * D, M), is_swa ? k_idxs_swa : k_idxs_full);
+            ggml_tensor* vs = ggml_set_rows(ctx, vc, ggml_reshape_2d(ctx, v, NKV * D, M), is_swa ? k_idxs_swa : k_idxs_full);
+            kv_writes.push_back(ks);
+            kv_writes.push_back(vs);
+
+            ggml_tensor* kv_k = ggml_permute(ctx, ggml_view_3d(ctx, kc, D, NKV, max_seq, D * 2, NKV * D * 2, 0), 0, 2, 1, 3);
+            ggml_tensor* kv_v = ggml_permute(ctx, ggml_view_3d(ctx, vc, D, NKV, max_seq, D * 2, NKV * D * 2, 0), 0, 2, 1, 3);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), kv_k, kv_v,
+                                                  is_swa ? mask_swa : mask_full, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+            ggml_tensor* cur = ggml_reshape_2d(ctx, fa, NH * D, M);
+
+            if (il == 3 && inp_out_ids) {
+                cur = ggml_get_rows(ctx, cur, inp_out_ids);
+                attn_inp = ggml_get_rows(ctx, attn_inp, mismatch_gate_crop ? alt_out_ids : inp_out_ids);
+                inpSA = ggml_get_rows(ctx, inpSA, inp_out_ids);
+            }
+
+            ggml_tensor* gate = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NH * D), attn_inp);
+            gate = ggml_sigmoid(ctx, gate);
+            cur = ggml_mul(ctx, cur, gate);
+            cur = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, NH * D, H), cur);
+
+            cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-8f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* ffn_inp = ggml_add(ctx, cur, inpSA);
+
+            ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-5f),
+                                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* fg = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN), fn);
+            ggml_tensor* fu = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN), fn);
+            ggml_tensor* fd = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, FFN, H), ggml_swiglu_split(ctx, fg, fu));
+            fd = ggml_mul(ctx, ggml_rms_norm(ctx, fd, 1e-8f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            inpL = ggml_add(ctx, fd, ffn_inp);
+        }
+
+        ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-5f),
+                                         ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, V), out_norm);
+        logits = ggml_scale(ctx, logits, 0.19611613f);
+        logits = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, logits, 1.0f / 20.0f)), 20.0f);
+        ggml_tensor* term = with_argmax ? ggml_argmax(ctx, logits) : logits;
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        for (auto* kw : kv_writes) ggml_build_forward_expand(gf, kw);
+        ggml_build_forward_expand(gf, term);
+
+        const bool ok = match_transformer_llm_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    // 1. Prefill M=4 with last-layer inp_out_ids crop before attn_gate + wo + post_norm + FFN
+    {
+        MatchedLlmGraph m;
+        ASSERT_TRUE(build_graph(4, true, false, false, false, false, m));
+        ASSERT_TRUE(m.has_fused_get_rows);
+        ASSERT_TRUE(m.has_embd_norm);
+        ASSERT_NEAR(m.embd_norm_eps, 1e-5f, 1e-9f);
+        ASSERT_TRUE(m.crop_before_last_ffn);
+        ASSERT_TRUE(m.inp_out_ids != nullptr);
+        ASSERT_EQ(m.M, 4u);
+        ASSERT_EQ(m.n_outputs, 1u);
+        ASSERT_EQ(m.vocab_size, 1088u);
+        ASSERT_EQ(m.layers.size(), 4u);
+        ASSERT_TRUE(m.layers[0].has_rope && m.layers[1].has_rope && m.layers[2].has_rope);
+        ASSERT_TRUE(!m.layers[3].has_rope);
+        ASSERT_TRUE(m.layers[3].attn_output_gate && m.layers[3].attn_gate_w != nullptr);
+        ASSERT_NEAR(m.layers[3].attn_post_norm_eps, 1e-8f, 1e-11f);
+        ASSERT_NEAR(m.layers[3].ffn_post_norm_eps, 1e-8f, 1e-11f);
+        ASSERT_NEAR(m.logit_scale, 0.19611613f, 1e-6f);
+        ASSERT_NEAR(m.logit_softcap, 20.0f, 1e-5f);
+    }
+
+    // 2. Decode M=1 with backend greedy sampling tail over scaled + softcapped logits
+    {
+        MatchedLlmGraph m_nope, m_rope;
+        ASSERT_TRUE(build_graph(1, false, true, false, false, false, m_nope));
+        ASSERT_TRUE(m_nope.sampling_tail.valid && !m_nope.has_unhandled_tail);
+        ASSERT_NEAR(m_nope.logit_scale, 0.19611613f, 1e-6f);
+        ASSERT_NEAR(m_nope.logit_softcap, 20.0f, 1e-5f);
+        ASSERT_TRUE(!m_nope.layers[3].has_rope);
+
+        ASSERT_TRUE(build_graph(1, false, true, false, false, true, m_rope));
+        ASSERT_TRUE(m_rope.layers[3].has_rope);
+        ASSERT_TRUE(m_nope.structural_hash != m_rope.structural_hash);
+    }
+
+    // 3. Negative counterexamples: mismatched gate crop ids & asymmetric Q-only RoPE must reject
+    {
+        MatchedLlmGraph bad1, bad2;
+        ASSERT_TRUE(!build_graph(4, true, false, true, false, false, bad1));
+        ASSERT_TRUE(!build_graph(4, true, false, false, true, false, bad2));
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

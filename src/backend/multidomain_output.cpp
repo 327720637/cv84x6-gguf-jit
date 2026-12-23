@@ -69,6 +69,7 @@ ggml_status MultiDomainRequest::output() {
         pe.lm_head_sym_zp = hzp;
         pe.has_output_bias = (g.lm_head_b != nullptr);
         if (g.lm_head_b) pe.output_b_off = wbuf0->offset_of(g.lm_head_b);
+        pe.logit_scale = g.logit_scale;
         pe.logit_softcap = g.logit_softcap;
 
         const bool want_single_tail =
@@ -102,6 +103,7 @@ ggml_status MultiDomainRequest::output() {
                 if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
                 hc.tag_logits = kTagLogitsOut;
                 hc.offset_logits = 0;
+                hc.logit_scale = g.logit_scale;
                 hc.logit_softcap = g.logit_softcap;
                 auto hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
                 ctx.head_plan.cmd = detail::StaticProgram::upload(*rt, hcmd, ctx.opt_mmap_ion);

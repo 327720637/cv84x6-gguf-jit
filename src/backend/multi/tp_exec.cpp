@@ -299,7 +299,9 @@ void fill_tp_dense_layer_cfg(const BackendContext& sc,
     tcfg.use_k_outer_resident_y = sc.opt_k_outer;
     tcfg.ffn_glu_act = l.ffn_glu_act;
     tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
+    tcfg.attn_post_norm_eps = l.attn_post_norm_eps;
     tcfg.has_ffn_post_norm = (l.ffn_post_norm_w != nullptr);
+    tcfg.ffn_post_norm_eps = l.ffn_post_norm_eps;
     tcfg.has_out_scale = (l.out_scale != nullptr);
     if (l.attn_post_norm_w) woff.attn_post_norm_w = wbuf->offset_of(l.attn_post_norm_w);
     if (l.ffn_post_norm_w) woff.ffn_post_norm_w = wbuf->offset_of(l.ffn_post_norm_w);
@@ -352,6 +354,7 @@ void fill_tp_dense_layer_cfg(const BackendContext& sc,
         tcfg.k_eq_v = l.k_eq_v;
         tcfg.attn_output_gate = l.attn_output_gate;
         tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
+        tcfg.has_rope = l.has_rope;
         tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
         tcfg.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
         tcfg.attn_scale = l.attn_scale;
@@ -544,6 +547,7 @@ void run_tp_sharded_prefill_head(BackendContext& ctx,
             if (rg.lm_head_b) hc.offset_output_b = wb->offset_of(rg.lm_head_b);
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
+            hc.logit_scale = rg.logit_scale;
             hc.logit_softcap = rg.logit_softcap;
             MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt->num_cores(), rt->core_start());
             hp.cmd = detail::StaticProgram::upload(*rt, hcmd, sc.opt_mmap_ion);
@@ -729,6 +733,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         if (sg.lm_head_b) hc.offset_output_b = wbuf->offset_of(sg.lm_head_b);
         hc.tag_logits = kTagLogitsOut;
         hc.offset_logits = 0;
+        hc.logit_scale = sg.logit_scale;
         hc.logit_softcap = sg.logit_softcap;
         MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt.num_cores(), rt.core_start());
         plan.head_cmd = detail::StaticProgram::upload(rt, hcmd, sc.opt_mmap_ion);

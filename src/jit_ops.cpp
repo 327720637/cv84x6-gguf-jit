@@ -2460,7 +2460,7 @@ uint32_t emit_logit_softcap_4core(MultiCoreCmdBuffer& cmd_buf, const LogitSoftca
         throw std::runtime_error("LogitSoftcap LMEM exceeds 256 KiB/lane");
     }
 
-    const float neg_two_over_cap = -2.0f / cfg.cap;
+    const float neg_two_over_cap = (-2.0f * cfg.pre_scale) / cfg.cap;
     const float two_cap = 2.0f * cfg.cap;
     const float neg_cap = -cfg.cap;
 
@@ -3160,17 +3160,19 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
 
         if (is_decode) {
             // Preload & lane-broadcast RoPE cos/sin ONCE per core for all n_streams (eliminates 2*kv_len*n_streams reloads!)
-            for (uint32_t s = 0; s < cfg.n_streams; ++s) {
-                if (stream_split && s % q_shards != c % q_shards) continue;
-                uint64_t cs_off = static_cast<uint64_t>(s) * half_R * 4ULL;
-                st.emit_dma_tensor(
-                    make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
-                                cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr));
-                emit_lane_bcast(st, TiuPrec::Fp32, half_R, cos_bc_base + s * rope_bc_stride, cos0_addr);
-                st.emit_dma_tensor(
-                    make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
-                                cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr));
-                emit_lane_bcast(st, TiuPrec::Fp32, half_R, sin_bc_base + s * rope_bc_stride, sin0_addr);
+            if (cfg.has_rope) {
+                for (uint32_t s = 0; s < cfg.n_streams; ++s) {
+                    if (stream_split && s % q_shards != c % q_shards) continue;
+                    uint64_t cs_off = static_cast<uint64_t>(s) * half_R * 4ULL;
+                    st.emit_dma_tensor(
+                        make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
+                                    cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr));
+                    emit_lane_bcast(st, TiuPrec::Fp32, half_R, cos_bc_base + s * rope_bc_stride, cos0_addr);
+                    st.emit_dma_tensor(
+                        make_s2l_2d(1, half_R, half_R, DmaFormat::Fp32,
+                                    cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr));
+                    emit_lane_bcast(st, TiuPrec::Fp32, half_R, sin_bc_base + s * rope_bc_stride, sin0_addr);
+                }
             }
 
             struct FaItem {
@@ -3244,10 +3246,14 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     if (cfg.has_qk_norm) {
                         emit_lmem_rmsnorm_fp32(st, 1, D, cfg.rms_eps, qk_f32_addr, knw_bc_addr, m_blk_addr);
                     }
-                    emit_lmem_rope_fp32(st, 1, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
-                                        cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
-                                        /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1, D, o_out_bf_addr[slot], qk_rot_f32_addr);
+                    uint32_t k_out_f32 = qk_f32_addr;
+                    if (cfg.has_rope) {
+                        emit_lmem_rope_fp32(st, 1, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
+                                            cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
+                                            /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
+                        k_out_f32 = qk_rot_f32_addr;
+                    }
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1, D, o_out_bf_addr[slot], k_out_f32);
                     st.parallel_end();
                 }
                 if (cfg.has_v_norm) {
@@ -3348,10 +3354,14 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             if (cfg.has_qk_norm) {
                                 emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, qk_f32_addr, qnw_bc_addr, m_blk_addr);
                             }
-                            emit_lmem_rope_fp32(st, gqa, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
-                                                cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
-                                                /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
-                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, qk_bf_addr, qk_rot_f32_addr);
+                            uint32_t q_out_f32 = qk_f32_addr;
+                            if (cfg.has_rope) {
+                                emit_lmem_rope_fp32(st, gqa, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
+                                                    cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
+                                                    /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
+                                q_out_f32 = qk_rot_f32_addr;
+                            }
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, qk_bf_addr, q_out_f32);
                         }
 
                         // Online FlashAttention block `blk` (direct FP32 sMM2 output: zero BF16 cast + higher precision!)
@@ -3453,25 +3463,33 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                     qk_bf_addr, w_tag_v, cfg.offset_kv_v_write + kv_dst_off),
                         PatchRole::None, PatchRole::KvCacheV, cfg.slot_kv_v_write);
 
-                    uint64_t cs_off = static_cast<uint64_t>(m_off) * half_R * 4ULL;
-                    st.emit_dma_tensor(
-                        make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32,
-                                    cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr));
-                    st.emit_dma_tensor(
-                        make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32,
-                                    cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr));
+                    if (cfg.has_rope) {
+                        uint64_t cs_off = static_cast<uint64_t>(m_off) * half_R * 4ULL;
+                        st.emit_dma_tensor(
+                            make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32,
+                                        cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr));
+                        st.emit_dma_tensor(
+                            make_s2l_2d(tm, half_R, half_R, DmaFormat::Fp32,
+                                        cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr));
+                    }
 
                     st.emit_dma_tensor(
                         make_s2l_2d(tm, D, kv_total_dim, DmaFormat::Bf16,
                                     cfg.tag_k, cfg.offset_k + kv_in_off, qk_bf_addr));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, qk_f32_addr, qk_bf_addr);
-                    if (cfg.has_qk_norm) {
-                        emit_lmem_rmsnorm_fp32(st, tm, D, cfg.rms_eps, qk_f32_addr, knw_bc_addr, m_blk_addr);
+                    if (cfg.has_qk_norm || cfg.has_rope) {
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, qk_f32_addr, qk_bf_addr);
+                        if (cfg.has_qk_norm) {
+                            emit_lmem_rmsnorm_fp32(st, tm, D, cfg.rms_eps, qk_f32_addr, knw_bc_addr, m_blk_addr);
+                        }
+                        uint32_t k_out_f32 = qk_f32_addr;
+                        if (cfg.has_rope) {
+                            emit_lmem_rope_fp32(st, tm, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
+                                                cos0_addr, sin0_addr, /*bcast_cos_c=*/false,
+                                                rope_t0_addr, rope_t1_addr);
+                            k_out_f32 = qk_rot_f32_addr;
+                        }
+                        emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, D, qk_bf_addr, k_out_f32);
                     }
-                    emit_lmem_rope_fp32(st, tm, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
-                                        cos0_addr, sin0_addr, /*bcast_cos_c=*/false,
-                                        rope_t0_addr, rope_t1_addr);
-                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, D, qk_bf_addr, qk_rot_f32_addr);
                     st.emit_dma_tensor(
                         make_l2s_2d(tm, D, D, DmaFormat::Bf16,
                                     qk_bf_addr, w_tag_k, cfg.offset_kv_k_write + kv_dst_off),
@@ -3529,22 +3547,30 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             uint64_t out_off = (static_cast<uint64_t>(q_off) * q_total_dim +
                                                 static_cast<uint64_t>(h_q) * D) * 2ULL;
 
-                            transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
-                                           cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr);
-                            transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
-                                           cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr);
+                            if (cfg.has_rope) {
+                                transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
+                                               cfg.tag_rope_mask, cfg.offset_rope_cos + cs_off, cos0_addr);
+                                transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
+                                               cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr);
+                            }
                             transfer_heads(st, tokens, heads, D, q_proj_total_dim, q_head_stride_in_q,
                                            DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + q_in_off, qk_bf_addr);
-                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, qk_f32_addr, qk_bf_addr);
-                            if (cfg.has_qk_norm) {
-                                emit_lmem_rmsnorm_fp32(st, cur_bq, D, cfg.rms_eps,
-                                                       qk_f32_addr, qnw_bc_addr, m_blk_addr);
+                            if (cfg.has_qk_norm || cfg.has_rope) {
+                                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, qk_f32_addr, qk_bf_addr);
+                                if (cfg.has_qk_norm) {
+                                    emit_lmem_rmsnorm_fp32(st, cur_bq, D, cfg.rms_eps,
+                                                           qk_f32_addr, qnw_bc_addr, m_blk_addr);
+                                }
+                                uint32_t q_out_f32 = qk_f32_addr;
+                                if (cfg.has_rope) {
+                                    emit_lmem_rope_fp32(st, cur_bq, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
+                                                        cos0_addr, sin0_addr, /*bcast_cos_c=*/false,
+                                                        rope_t0_addr, rope_t1_addr);
+                                    q_out_f32 = qk_rot_f32_addr;
+                                }
+                                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D,
+                                             qk_bf_addr, q_out_f32);
                             }
-                            emit_lmem_rope_fp32(st, cur_bq, D, R, cfg.rope_interleaved, qk_f32_addr, qk_rot_f32_addr,
-                                                cos0_addr, sin0_addr, /*bcast_cos_c=*/false,
-                                                rope_t0_addr, rope_t1_addr);
-                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D,
-                                         qk_bf_addr, qk_rot_f32_addr);
 
                             emit_online_flash_blocks(st, h_kv, cur_bq, q_off, heads, r_tag_k, r_tag_v);
 

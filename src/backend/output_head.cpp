@@ -105,6 +105,7 @@ ggml_status NextTokenRows::finish_prefill(BareRuntime& rt, HeadPolicy policy) {
     pe.lm_head_sym_zp = hmeta.sym_zp_bf16;
     pe.has_output_bias = (g.lm_head_b != nullptr);
     if (g.lm_head_b) pe.output_b_off = wbuf0->offset_of(g.lm_head_b);
+    pe.logit_scale = g.logit_scale;
     pe.logit_softcap = g.logit_softcap;
 
     // The dense sampler caps immediate prefill at 256 rows. Routed heads
@@ -121,6 +122,7 @@ ggml_status NextTokenRows::finish_prefill(BareRuntime& rt, HeadPolicy policy) {
         if (policy == HeadPolicy::MoE) h_hash ^= static_cast<uint64_t>(cur_o) << 32;
         if (ctx.head_plan.M != cur_o || ctx.head_plan.weight_hash != h_hash) {
             auto hc = head_config(hmeta, cur_o, 0, in_bytes);
+            hc.logit_scale = g.logit_scale;
             hc.logit_softcap = g.logit_softcap;
             auto hcmd = jit_output_head_4core(hc, rt.num_cores(), rt.core_start());
             ctx.head_plan.cmd = detail::StaticProgram::upload(rt, hcmd, ctx.opt_mmap_ion);

@@ -1745,6 +1745,202 @@ TEST_CASE(g3_emu_vit_attention_and_moe_prefill_and_multidomain_chain) {
     }
 }
 
+TEST_CASE(g3_emu_nope_gqa_separate_gate_scaled_softcap_and_4norm_eps) {
+    DetRng rng(0xCAFEBABE5240ULL);
+    const std::vector<CoreTopology> topos = {{0, 1, true}, {2, 2, true}, {0, 4, true}};
+
+    // 1. NoPE (has_rope=false) GQA with n_heads=32, n_kv_heads=2, head_dim=128, QK-Norm, separate output gate
+    //    Test both decode (M=1) and prefill (M=3) across 1/2/4 cores with NaN-poisoned cos/sin buffer!
+    for (uint32_t M : {1u, 3u}) {
+        const uint32_t n_h = 32, n_kv = 2, D = 128, max_seq = 64, kv_b = 64, pos_start = 4;
+        auto q_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * n_h * D, -0.4f, 0.4f));
+        auto gate_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * n_h * D, -1.0f, 1.0f));
+        auto k_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * n_kv * D, -0.4f, 0.4f));
+        auto v_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * n_kv * D, -0.4f, 0.4f));
+        auto qnw = make_rand_f32(rng, D, 0.7f, 1.3f);
+        auto knw = make_rand_f32(rng, D, 0.7f, 1.3f);
+
+        std::vector<uint16_t> k_cache_bf16(n_kv * max_seq * D, 0);
+        std::vector<uint16_t> v_cache_bf16(n_kv * max_seq * D, 0);
+        for (uint32_t h = 0; h < n_kv; ++h) {
+            for (uint32_t p = 0; p < pos_start; ++p) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    k_cache_bf16[(h * max_seq + p) * D + d] = f32_to_bf16(rng.uniform_f32(-0.4f, 0.4f));
+                    v_cache_bf16[(h * max_seq + p) * D + d] = f32_to_bf16(rng.uniform_f32(-0.4f, 0.4f));
+                }
+            }
+        }
+
+        auto rope_layout = plan_rope_mask_layout(M, D, kv_b);
+        std::vector<uint8_t> rope_buf(static_cast<size_t>(rope_layout.total_bytes), 0xFFu); // Poison cos/sin with NaN!
+        auto* mask_p = reinterpret_cast<float*>(rope_buf.data() + rope_layout.mask_off);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t p = 0; p < kv_b; ++p) {
+                mask_p[m * kv_b + p] = (p <= pos_start + m) ? 0.0f : -1e9f;
+            }
+        }
+
+        // Exact FP32 CPU reference (QK-Norm, NO RoPE, GQA attention, separate sigmoid output gate)
+        auto q_f = bf16_vec_to_f32(q_bf16);
+        auto gate_f = bf16_vec_to_f32(gate_bf16);
+        auto k_f = bf16_vec_to_f32(k_bf16);
+        auto v_f = bf16_vec_to_f32(v_bf16);
+        auto kc_f = bf16_vec_to_f32(k_cache_bf16);
+        auto vc_f = bf16_vec_to_f32(v_cache_bf16);
+        auto rms_head = [&](float* vec, const float* w) {
+            double ss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(vec[d]) * vec[d];
+            float inv = 1.0f / std::sqrt(static_cast<float>(ss / D) + 1e-5f);
+            for (uint32_t d = 0; d < D; ++d) vec[d] *= inv * w[d];
+        };
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t h = 0; h < n_h; ++h) rms_head(&q_f[(m * n_h + h) * D], qnw.data());
+            for (uint32_t h = 0; h < n_kv; ++h) {
+                float* kp = &k_f[(m * n_kv + h) * D];
+                float* vp = &v_f[(m * n_kv + h) * D];
+                rms_head(kp, knw.data());
+                for (uint32_t d = 0; d < D; ++d) {
+                    kc_f[(h * max_seq + pos_start + m) * D + d] = kp[d];
+                    vc_f[(h * max_seq + pos_start + m) * D + d] = vp[d];
+                }
+            }
+        }
+        std::vector<float> ref_out(M * n_h * D, 0.0f);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t h = 0; h < n_h; ++h) {
+                const uint32_t hkv = h / (n_h / n_kv);
+                std::vector<float> scores(kv_b);
+                float mx = -1e30f;
+                for (uint32_t p = 0; p < kv_b; ++p) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        dot += static_cast<double>(q_f[(m * n_h + h) * D + d]) * kc_f[(hkv * max_seq + p) * D + d];
+                    }
+                    scores[p] = static_cast<float>(dot) * scale + mask_p[m * kv_b + p];
+                    if (scores[p] > mx) mx = scores[p];
+                }
+                double sum = 0.0;
+                for (uint32_t p = 0; p < kv_b; ++p) { scores[p] = std::exp(scores[p] - mx); sum += scores[p]; }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = 0; p < kv_b; ++p) acc += (scores[p] / sum) * vc_f[(hkv * max_seq + p) * D + d];
+                    float g = gate_f[(m * n_h + h) * D + d];
+                    ref_out[(m * n_h + h) * D + d] = static_cast<float>(acc) / (1.0f + std::exp(-g));
+                }
+            }
+        }
+
+        for (const CoreTopology& topo : topos) {
+            GqaAttentionConfig ac;
+            ac.M = M; ac.kv_bucket = kv_b; ac.max_seq = max_seq;
+            ac.n_heads = n_h; ac.n_kv_heads = n_kv; ac.head_dim = D;
+            ac.has_rope = false;
+            ac.has_qk_norm = true; ac.rms_eps = 1e-5f;
+            ac.attn_output_gate = true; ac.attn_output_gate_separate = true;
+            ac.offset_q = 0x0; ac.offset_attn_gate = 0x10000;
+            ac.offset_k = 0x20000; ac.offset_v = 0x28000; ac.offset_out = 0x30000;
+            ac.offset_q_norm_w = 0; ac.offset_k_norm_w = 0x1000;
+            ac.offset_rope_cos = rope_layout.cos_off;
+            ac.offset_rope_sin = rope_layout.sin_off;
+            ac.offset_attn_mask = rope_layout.mask_off;
+            if (ac.can_shard_queries(topo.num_cores)) ac.kv_ready_msg_id = 0x19;
+
+            MultiCoreCmdBuffer cmd(topo);
+            emit_gqa_attention_4core(cmd, ac);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, 0x50000);
+            emu.alloc_region(5, k_cache_bf16.size() * 2u + 256u);
+            emu.alloc_region(6, v_cache_bf16.size() * 2u + 256u);
+            emu.bind_alias_region(7, 5, pos_start * D * 2u, k_cache_bf16.size() * 2u - pos_start * D * 2u);
+            emu.bind_alias_region(8, 6, pos_start * D * 2u, v_cache_bf16.size() * 2u - pos_start * D * 2u);
+            emu.alloc_region(9, 0x4000);
+            emu.alloc_region(10, rope_buf.size() + 256u);
+
+            emu.write_region(4, ac.offset_q, q_bf16.data(), q_bf16.size() * 2u);
+            emu.write_region(4, ac.offset_attn_gate, gate_bf16.data(), gate_bf16.size() * 2u);
+            emu.write_region(4, ac.offset_k, k_bf16.data(), k_bf16.size() * 2u);
+            emu.write_region(4, ac.offset_v, v_bf16.data(), v_bf16.size() * 2u);
+            emu.write_region(5, 0, k_cache_bf16.data(), k_cache_bf16.size() * 2u);
+            emu.write_region(6, 0, v_cache_bf16.data(), v_cache_bf16.size() * 2u);
+            emu.write_region(9, ac.offset_q_norm_w, qnw.data(), qnw.size() * 4u);
+            emu.write_region(9, ac.offset_k_norm_w, knw.data(), knw.size() * 4u);
+            emu.write_region(10, 0, rope_buf.data(), rope_buf.size());
+
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] nope_gqa M=%u %s: %s\n", M, topo.to_string().c_str(), er.error.c_str());
+            ASSERT_TRUE(er.ok);
+
+            std::vector<uint16_t> got(M * n_h * D);
+            emu.read_region(4, ac.offset_out, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "nope_gqa_sep_gate");
+        }
+    }
+
+    // 2. LogitSoftcap with pre_scale (logit_scale * x before cap * tanh(. / cap)) & non-256-aligned N
+    for (const CoreTopology& topo : topos) {
+        const uint32_t M = 2, N = 192; // multiple of 64, not multiple of 256
+        const float pre_scale = 0.19611613f, cap = 20.0f;
+        auto x_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * N, -80.0f, 80.0f));
+        auto x_f = bf16_vec_to_f32(x_bf16);
+        std::vector<float> ref(M * N);
+        for (size_t i = 0; i < ref.size(); ++i) {
+            ref[i] = cap * std::tanh((pre_scale * x_f[i]) / cap);
+        }
+
+        LogitSoftcapConfig sc;
+        sc.M = M; sc.N = N; sc.cap = cap; sc.pre_scale = pre_scale;
+        sc.tag_input = 12; sc.tag_output = 12;
+        sc.offset_input = 0; sc.offset_output = 0;
+
+        MultiCoreCmdBuffer cmd(topo);
+        emit_logit_softcap_4core(cmd, sc);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(12, 0x4000);
+        emu.write_region(12, 0, x_bf16.data(), x_bf16.size() * 2u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+        std::vector<uint16_t> got(M * N);
+        emu.read_region(12, 0, got.data(), got.size() * 2u);
+        assert_accuracy_ok(ref, bf16_vec_to_f32(got), 0.999, "scaled_logit_softcap");
+    }
+
+    // 3. G2 static verification of 4-Norm (distinct post-norm eps=1e-8) + NoPE + separate gate + 202048-vocab head
+    for (const CoreTopology& topo : topos) {
+        TransformerLayerConfig tc;
+        tc.M = 1; tc.kv_bucket = 64; tc.max_seq = 2048;
+        tc.hidden_size = 6656; tc.ffn_size = 19968;
+        tc.n_heads = 32; tc.n_kv_heads = 2; tc.head_dim = 128; tc.rotary_dim = 128;
+        tc.has_rope = false;
+        tc.rms_eps = 1e-5f;
+        tc.has_qk_norm = true;
+        tc.attn_output_gate = true; tc.attn_output_gate_separate = true;
+        tc.has_attn_post_norm = true; tc.attn_post_norm_eps = 1e-8f;
+        tc.has_ffn_post_norm = true; tc.ffn_post_norm_eps = 1e-8f;
+        tc.neuron = plan_neuron_layout(tc.M, tc.hidden_size, tc.ffn_size, tc.n_heads, tc.n_kv_heads, tc.head_dim,
+                                       true, 0, 0, 0, false, true);
+        tc.rope_mask = plan_rope_mask_layout(tc.M, tc.head_dim, tc.kv_bucket);
+        auto lcmd = jit_transformer_layer_4core(tc, topo.num_cores, topo.core_start);
+        auto vr = verify_cmd_buffer(lcmd);
+        ASSERT_TRUE(vr.ok);
+
+        OutputHeadConfig hc;
+        hc.M = 1; hc.hidden_size = 6656; hc.vocab_size = 202048;
+        hc.lm_head_bits = 4; hc.group_size = 32;
+        hc.rms_eps = 1e-5f;
+        hc.logit_scale = 0.19611613f; hc.logit_softcap = 20.0f;
+        hc.offset_input = 0; hc.offset_norm_tmp = 0x4000;
+        auto hcmd = jit_output_head_4core(hc, topo.num_cores, topo.core_start);
+        auto hvr = verify_cmd_buffer(hcmd);
+        ASSERT_TRUE(hvr.ok);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

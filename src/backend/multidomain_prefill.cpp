@@ -96,10 +96,12 @@ void MultiDomainRequest::prefill_prefix() {
             }
         }
 
+        const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
         uint64_t plan_key = g.structural_hash ^ 0x4D505231ULL;
         plan_key ^= (static_cast<uint64_t>(cur_M) << 32) ^ (static_cast<uint64_t>(seg1_end) << 44);
         plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : graph_fa_streams) << 52);
         plan_key ^= (static_cast<uint64_t>(prefill_use_stride_read ? 1u : 0u) << 56);
+        plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 57);
         for (size_t d = 0; d < domains.size(); ++d) {
             plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
             for (const auto& r : dom_runs[d]) {
@@ -116,6 +118,7 @@ void MultiDomainRequest::prefill_prefix() {
         mreq.per_token_write = (!all_unified_kv && graph_fa_streams > 1u);
         mreq.per_stream_read = (!all_unified_kv && !prefill_use_stride_read);
         mreq.use_stride_read = (!all_unified_kv && prefill_use_stride_read);
+        mreq.include_embd_norm = include_embd_norm;
         mreq.include_ple_prologue = g.has_gated_ple;
         mreq.include_head = false;
         mreq.dom_kv_buckets = dom_bkts;

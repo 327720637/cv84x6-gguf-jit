@@ -228,6 +228,7 @@ struct TransformerLayerConfig {
     uint32_t n_kv_heads = 8;
     uint32_t head_dim = 128;
     uint32_t rotary_dim = 0; // 0 = full head_dim; Qwen3.5 = 64
+    bool has_rope = true;    // false = NoPE (skip Q/K rotary embedding)
     bool rope_interleaved = false; // false = NEOX half-split (Qwen); true = adjacent pairs (Llama)
     float attn_scale = 0.0f; // 0.0 = 1/sqrt(head_dim)
     float rms_eps = 1e-6f;
@@ -238,7 +239,9 @@ struct TransformerLayerConfig {
     bool k_eq_v = false;           // Reuse K projection output as V input (wv == nullptr)
     bool fa_skip_kv_write = false; // KV-shared layer: read existing KV cache without K/V proj or write
     bool has_attn_post_norm = false;
+    float attn_post_norm_eps = 0.0f; // 0.0 = use rms_eps
     bool has_ffn_post_norm = false;
+    float ffn_post_norm_eps = 0.0f;  // 0.0 = use rms_eps
     bool has_out_scale = false;
     GluAct ffn_glu_act = GluAct::Silu;
     bool has_q_bias = false;
@@ -358,6 +361,7 @@ struct OutputHeadConfig {
 
     uint8_t tag_logits = kTagLogitsOut;
     uint64_t offset_logits = 0; // [M, vocab_size] BF16
+    float logit_scale = 1.0f;   // Optional linear logit scale (folded into softcap or output_norm)
     float logit_softcap = 0.0f; // > 0.0: emit cap * tanh(logits / cap) in-place after lm_head
 };
 
