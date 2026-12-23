@@ -1,4 +1,5 @@
 #include "cv84x6/ggml_graph_plan.hpp"
+#include "ggml-backend-impl.h"
 
 #include <algorithm>
 #include <cmath>
@@ -1231,6 +1232,7 @@ bool match_qsa_indexer(const ggml_tensor* fa_node,
     }
 
     // Path B: fused_top_k_mask (src[3] -> GGML_OP_TOP_K_MASK(keep, top_k, score, pool_idxs, tail_idxs))
+#if GGML_BACKEND_API_VERSION >= 3
     if (!top_k_node && fa_node->src[3]) {
         const ggml_tensor* m = unwrap_single_view(fa_node->src[3]);
         if (m && m->op == GGML_OP_TOP_K_MASK && m->src[1] && m->src[2] && m->src[3] && m->src[4]) {
@@ -1240,6 +1242,7 @@ bool match_qsa_indexer(const ggml_tensor* fa_node,
             tail_idxs = m->src[4];
         }
     }
+#endif
 
     if (!top_k_node || top_k_node->op != GGML_OP_TOP_K || !score_node ||
         score_node->op != GGML_OP_LIGHTNING_INDEXER) {

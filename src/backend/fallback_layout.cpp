@@ -1049,4 +1049,54 @@ ggml_status upscale_fallback(const ggml_tensor* node) {
     return GGML_STATUS_SUCCESS;
 }
 
+ggml_status acc_fallback(const ggml_tensor* node) {
+    const ggml_tensor* src0 = node->src[0];
+    const ggml_tensor* src1 = node->src[1];
+    if (!src0 || !src1 || node->type != GGML_TYPE_F32 ||
+        src0->type != GGML_TYPE_F32 || src1->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(src0, node) || !ggml_is_contiguous(node) ||
+        !ggml_is_contiguous(src0) || src1->nb[0] != sizeof(float)) {
+        return unsupported_fallback(node);
+    }
+    const size_t nb1 = static_cast<size_t>(static_cast<uint32_t>(op_param_i32(node, 0)));
+    const size_t nb2 = static_cast<size_t>(static_cast<uint32_t>(op_param_i32(node, 1)));
+    const size_t nb3 = static_cast<size_t>(static_cast<uint32_t>(op_param_i32(node, 2)));
+    const size_t offset = static_cast<size_t>(static_cast<uint32_t>(op_param_i32(node, 3)));
+
+    std::vector<float> out = fetch_tensor_as_f32_flat(src0);
+    const std::vector<float> s1 = fetch_tensor_as_f32_flat(src1);
+    const size_t total_bytes = out.size() * sizeof(float);
+    const int64_t ne10 = src1->ne[0], ne11 = src1->ne[1], ne12 = src1->ne[2], ne13 = src1->ne[3];
+    if (ne10 > 0 && ne11 > 0 && ne12 > 0 && ne13 > 0) {
+        if ((offset % sizeof(float)) != 0 || (nb1 % sizeof(float)) != 0 ||
+            (nb2 % sizeof(float)) != 0 || (nb3 % sizeof(float)) != 0) {
+            return GGML_STATUS_FAILED;
+        }
+        const size_t max_off = offset +
+                               static_cast<size_t>(ne10 - 1) * sizeof(float) +
+                               static_cast<size_t>(ne11 - 1) * nb1 +
+                               static_cast<size_t>(ne12 - 1) * nb2 +
+                               static_cast<size_t>(ne13 - 1) * nb3;
+        if (max_off + sizeof(float) > total_bytes) {
+            return GGML_STATUS_FAILED;
+        }
+        char* out_bytes = reinterpret_cast<char*>(out.data());
+        for (int64_t i3 = 0; i3 < ne13; ++i3) {
+            for (int64_t i2 = 0; i2 < ne12; ++i2) {
+                for (int64_t i1 = 0; i1 < ne11; ++i1) {
+                    float* dst_row = reinterpret_cast<float*>(
+                        out_bytes + offset + static_cast<size_t>(i3) * nb3 +
+                        static_cast<size_t>(i2) * nb2 + static_cast<size_t>(i1) * nb1);
+                    const float* s1_row = s1.data() + ((i3 * ne12 + i2) * ne11 + i1) * ne10;
+                    for (int64_t i0 = 0; i0 < ne10; ++i0) {
+                        dst_row[i0] += s1_row[i0];
+                    }
+                }
+            }
+        }
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
 } // namespace cv84x6::backend

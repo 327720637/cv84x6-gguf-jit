@@ -9,6 +9,7 @@ ggml_status unsupported_fallback(const ggml_tensor* node);
 ggml_status copy_or_repeat(const ggml_tensor* dst);
 ggml_status depthwise_fallback(const ggml_tensor* dst);
 ggml_status binary_fallback(const ggml_tensor* node);
+ggml_status acc_fallback(const ggml_tensor* node);
 ggml_status norm_fallback(const ggml_tensor* node);
 ggml_status l2_norm_fallback(const ggml_tensor* node);
 ggml_status unary_fallback(const ggml_tensor* node);

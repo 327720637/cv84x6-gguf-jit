@@ -204,7 +204,9 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
             return hc_fallback(node);
         case GGML_OP_LIGHTNING_INDEXER:
             return indexer_fallback(node);
+#if GGML_BACKEND_API_VERSION >= 3
         case GGML_OP_TOP_K_MASK:
+#endif
         case GGML_OP_CUSTOM:
             return selection_fallback(node);
 
@@ -255,6 +257,9 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_SUB:
         case GGML_OP_MUL:
             return binary_fallback(node);
+
+        case GGML_OP_ACC:
+            return acc_fallback(node);
 
         case GGML_OP_RMS_NORM:
         case GGML_OP_NORM:
@@ -448,7 +453,7 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_MUL_MAT_ID:
             return matmul_id_fallback(node);
 
-#if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION < 4
+#if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION == 3
         case GGML_OP_SLEEP: {
             const int32_t sleep_us = op_param_i32(node, 0);
             if (sleep_us > 0) {
@@ -481,7 +486,7 @@ ggml_status execute_fallback_node(BackendStats& stats, const ggml_tensor* node) 
     if (status == GGML_STATUS_SUCCESS && node && !ggml_is_empty(node) &&
         node->op != GGML_OP_NONE && node->op != GGML_OP_VIEW && node->op != GGML_OP_RESHAPE &&
         node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE
-#if GGML_BACKEND_API_VERSION < 4
+#if GGML_BACKEND_API_VERSION == 3
         && node->op != GGML_OP_SLEEP
 #endif
     ) {

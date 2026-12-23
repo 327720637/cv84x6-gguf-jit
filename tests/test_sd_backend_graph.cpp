@@ -1049,7 +1049,13 @@ TEST_CASE(sd_p2_conv1d_gemm_dilated_bias_parity) {
     ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
 
     // Dilated 1D Conv (IC=32, OC=32, K=3, stride=1, pad=3, dilation=3, N=2, L=48) + channel bias
-    const int64_t IC = 32, OC = 32, KW = 3, L = 48, N = 2;
+    // Note: ggml API v2 (v0.22.0) ggml_conv_1d omitted the batch/channel permute for N > 1.
+#if GGML_BACKEND_API_VERSION >= 3
+    const int64_t N = 2;
+#else
+    const int64_t N = 1;
+#endif
+    const int64_t IC = 32, OC = 32, KW = 3, L = 48;
     const int s0 = 1, p0 = 3, d0 = 3;
     ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, L, IC, N);
     ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, KW, IC, OC);
@@ -1467,6 +1473,105 @@ TEST_CASE(sd_p3_audio_vae_1d_conv_convtranspose_activation_parity) {
                                   true, -1.0f, 1.0f);
     assert_close(ref, got, 8e-2f, "sd_p3_audio_vae_1d_conv_convtranspose_activation_parity");
     ggml_free(ctx);
+}
+
+TEST_CASE(sd_prec_f32_and_small_norm_preserve_f32) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    // 1. F32 x F32 MUL_MAT with explicit GGML_PREC_F32 must preserve FP32 precision
+    //    instead of downcasting weights/activations to 7-bit BF16.
+    {
+        std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t M = 8, K = 64, N = 32;
+        ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, N);
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, M);
+        ggml_tensor* y = ggml_mul_mat(ctx, w, x);
+        y->op_params[0] = static_cast<int32_t>(GGML_PREC_F32);
+
+        auto wv = rand_vec(rng, N * K, -1.0f, 1.0f);
+        auto xv = rand_vec(rng, M * K, -1.0f, 1.0f);
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, y, {{w, wv}, {x, xv}}, {}, got);
+
+        std::vector<float> ref(M * N, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < N; ++n) {
+                double acc = 0.0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    acc += static_cast<double>(xv[m * K + k]) * static_cast<double>(wv[n * K + k]);
+                }
+                ref[m * N + n] = static_cast<float>(acc);
+            }
+        }
+        assert_close(ref, got, 1e-4f, "sd_prec_f32_matmul");
+        ggml_free(ctx);
+    }
+
+    // 2. Tiny standalone LayerNorm (hidden < 64) must preserve FP32 precision.
+    {
+        std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t M = 6, H = 16;
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* y = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, x, 1e-5f), s), b);
+
+        auto xv = rand_vec(rng, M * H, -2.0f, 2.0f);
+        auto sv = rand_vec(rng, H, 0.5f, 1.5f);
+        auto bv = rand_vec(rng, H, -0.5f, 0.5f);
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, y, {{x, xv}, {s, sv}, {b, bv}}, {}, got);
+
+        std::vector<float> ref(M * H, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            double mean = 0.0;
+            for (uint32_t h = 0; h < H; ++h) mean += xv[m * H + h];
+            mean /= H;
+            double var = 0.0;
+            for (uint32_t h = 0; h < H; ++h) {
+                double d = xv[m * H + h] - mean;
+                var += d * d;
+            }
+            double inv = 1.0 / std::sqrt(var / H + 1e-5);
+            for (uint32_t h = 0; h < H; ++h) {
+                ref[m * H + h] = static_cast<float>((xv[m * H + h] - mean) * inv * sv[h] + bv[h]);
+            }
+        }
+        assert_close(ref, got, 1e-4f, "sd_small_norm_f32");
+        ggml_free(ctx);
+    }
+
+    // 3. GGML_OP_ACC (sub-slice accumulate) + GGML_UNARY_OP_ELU parity.
+    {
+        std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const int64_t W = 8, H = 6;
+        ggml_tensor* a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, W, H);
+        ggml_tensor* b = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+        ggml_tensor* acc = ggml_acc(ctx, a, b, a->nb[1], a->nb[2], a->nb[3],
+                                    static_cast<size_t>(1 * a->nb[1] + 2 * sizeof(float)));
+        ggml_tensor* out = ggml_elu(ctx, acc);
+
+        auto av = rand_vec(rng, static_cast<size_t>(W * H), -2.0f, 2.0f);
+        auto bv = rand_vec(rng, 12u, -1.5f, 1.5f);
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{a, av}, {b, bv}}, {}, got);
+
+        std::vector<float> ref = av;
+        for (int64_t r = 0; r < 3; ++r) {
+            for (int64_t c = 0; c < 4; ++c) {
+                ref[static_cast<size_t>((1 + r) * W + (2 + c))] += bv[static_cast<size_t>(r * 4 + c)];
+            }
+        }
+        for (float& v : ref) {
+            v = (v > 0.0f) ? v : std::expm1(v);
+        }
+        assert_close(ref, got, 1e-5f, "sd_acc_elu_parity");
+        ggml_free(ctx);
+    }
 }
 
 int main(int argc, char** argv) {

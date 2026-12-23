@@ -322,7 +322,7 @@ if [ "${#PLUGIN_SOS[@]}" -gt 0 ]; then
         TMP_DIR="$(mktemp -d)"
         trap 'rm -rf "${TMP_DIR}"' EXIT
         grep -Ev '^[[:space:]]*(#|$)' "${ALLOWLIST}" | LC_ALL=C sort -u > "${TMP_DIR}/expected.txt"
-        ALLOWED_NEEDED_RE='^(libggml-base\.so\.1|libbmlib\.so\.0|libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-aarch64\.so\.1)$'
+        ALLOWED_NEEDED_RE='^(libggml-base\.so\.[01]|libbmlib\.so\.0|libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-aarch64\.so\.1)$'
 
         PLUGIN_IDX=0
         for PLUGIN_SO in "${PLUGIN_SOS[@]}"; do

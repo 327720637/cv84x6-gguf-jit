@@ -30,7 +30,7 @@ bool SegmentPlanner::index_graph() {
             n->op == GGML_OP_CONV_TRANSPOSE_1D || n->op == GGML_OP_SIN ||
             n->op == GGML_OP_UPSCALE || n->op == GGML_OP_TIMESTEP_EMBEDDING ||
             n->op == GGML_OP_FLASH_ATTN_EXT ||
-            ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && ggml_nrows(n) >= 4)) {
+            ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && ggml_nrows(n) >= 4 && n->ne[0] >= 64)) {
             has_sd_op = true;
             break;
         }
@@ -85,9 +85,75 @@ void SegmentPlanner::try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx,
     }
 }
 
+bool SegmentPlanner::has_deferral_hazard(const std::vector<int>& owned) const {
+    if (owned.size() < 2u) return false;
+    const int first = owned.front();
+    const int last = owned.back();
+    if (first >= last) return false;
+
+    auto is_owned = [&](int idx) noexcept -> bool {
+        return std::binary_search(owned.begin(), owned.end(), idx);
+    };
+    auto writes_mem = [](const ggml_tensor* t) noexcept -> bool {
+        return t && t->op != GGML_OP_NONE && t->op != GGML_OP_VIEW &&
+               t->op != GGML_OP_RESHAPE && t->op != GGML_OP_PERMUTE &&
+               t->op != GGML_OP_TRANSPOSE;
+    };
+    auto root_base = [](const ggml_tensor* t) noexcept -> const ggml_tensor* {
+        int guard = 0;
+        while (t && t->view_src && guard++ < 8) t = t->view_src;
+        return t;
+    };
+
+    // Fast path: collect intervening memory-writing nodes in (first, last) not in owned.
+    std::vector<int> writers;
+    for (int k = first + 1; k < last; ++k) {
+        if (!is_owned(k) && writes_mem(ggml_graph_node(cgraph, k))) {
+            writers.push_back(k);
+        }
+    }
+    if (writers.empty()) return false;
+
+    // Deferring node j < last until `last` is unsafe if any intervening writer k in (j, last)
+    // overwrites the GGML buffer memory of an external activation input consumed by node j.
+    for (int j : owned) {
+        if (j >= last) continue;
+        const ggml_tensor* nj = ggml_graph_node(cgraph, j);
+        if (!nj) continue;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            const ggml_tensor* src = nj->src[s];
+            if (!src || !src->data) continue;
+            const int src_idx = node_index(src);
+            if (src_idx >= 0 && is_owned(src_idx)) continue;
+            const ggml_tensor* sbase = root_base(src);
+            if (!sbase || !sbase->buffer ||
+                sbase->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+                continue;
+            }
+            const uint64_t slo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src->data));
+            const uint64_t shi = slo + static_cast<uint64_t>(ggml_nbytes(src));
+            if (shi <= slo) continue;
+            for (int k : writers) {
+                if (k <= j) continue;
+                const ggml_tensor* nk = ggml_graph_node(cgraph, k);
+                if (!nk || !nk->data) continue;
+                const ggml_tensor* kbase = root_base(nk);
+                if (!kbase || kbase->buffer != sbase->buffer) continue;
+                const uint64_t klo = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nk->data));
+                const uint64_t khi = klo + static_cast<uint64_t>(ggml_nbytes(nk));
+                if (slo < khi && klo < shi) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 void SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
     std::sort(owned.begin(), owned.end());
     owned.erase(std::unique(owned.begin(), owned.end()), owned.end());
+    if (has_deferral_hazard(owned)) return;
     seg.owned_nodes = std::move(owned);
     seg.last_node_idx = seg.owned_nodes.back();
     for (int oi : seg.owned_nodes) claimed[static_cast<size_t>(oi)] = 1u;
@@ -890,7 +956,8 @@ void SegmentPlanner::match_upscale(int i, const ggml_tensor* n) {
 
 void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
     if ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && n->src[0] &&
-        n->type == GGML_TYPE_F32 && (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
+        n->type == GGML_TYPE_F32 && n->src[0]->type == GGML_TYPE_F32 &&
+        (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
         std::vector<int> owned = {i};
         const ggml_tensor* cur = n;
         int cur_idx = i;
@@ -941,21 +1008,27 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
             }
             if (mul_idx >= 0 && add_idx >= 0 && uses[ggml_graph_node(cgraph, mul_idx)] == 1) {
                 const ggml_tensor* mn = ggml_graph_node(cgraph, mul_idx);
+                const ggml_tensor* an_mod = ggml_graph_node(cgraph, add_idx);
                 const ggml_tensor* scale_t = (mn->src[0] == cur) ? mn->src[1] : mn->src[0];
-                if (scale_t && scale_t->ne[0] == n->ne[0] &&
-                    (ggml_nrows(scale_t) == 1 || ggml_nrows(scale_t) == ggml_nrows(n))) {
+                const bool scale_ok = scale_t && scale_t->type == GGML_TYPE_F32 &&
+                                      ggml_are_same_shape(mn, cur) && ggml_are_same_shape(an_mod, cur) &&
+                                      (ggml_are_same_shape(scale_t, cur) ||
+                                       (scale_t->ne[0] == n->ne[0] && ggml_nrows(scale_t) == 1));
+                if (scale_ok) {
                     owned.push_back(mul_idx);
                     owned.push_back(add_idx);
-                    const ggml_tensor* mod_out = ggml_graph_node(cgraph, add_idx);
+                    const ggml_tensor* mod_out = an_mod;
                     int mod_idx = add_idx;
                     const ggml_tensor* shift_t = nullptr;
                     int sh_idx = find_single_consumer(mod_out, mod_idx);
                     if (sh_idx >= 0) {
                         const ggml_tensor* shn = ggml_graph_node(cgraph, sh_idx);
-                        if (shn->op == GGML_OP_ADD && (shn->src[0] == mod_out || shn->src[1] == mod_out)) {
+                        if (shn->op == GGML_OP_ADD && shn->type == GGML_TYPE_F32 &&
+                            ggml_are_same_shape(shn, mod_out) &&
+                            (shn->src[0] == mod_out || shn->src[1] == mod_out)) {
                             const ggml_tensor* cand_sh = (shn->src[0] == mod_out) ? shn->src[1] : shn->src[0];
-                            if (cand_sh && cand_sh->ne[0] == n->ne[0] &&
-                                ggml_nrows(cand_sh) == ggml_nrows(scale_t)) {
+                            if (cand_sh && cand_sh->type == GGML_TYPE_F32 &&
+                                ggml_are_same_shape(cand_sh, scale_t)) {
                                 shift_t = cand_sh;
                                 owned.push_back(sh_idx);
                                 mod_out = shn;
@@ -1003,17 +1076,21 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
 
 void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
     if (n->op == GGML_OP_MUL && n->src[0] && n->src[1] && n->type == GGML_TYPE_F32 &&
+        n->src[0]->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32 &&
         (n->ne[0] % 16) == 0 && ggml_nrows(n) >= 4) {
         const ggml_tensor* x_t = n->src[0];
         const ggml_tensor* g_t = n->src[1];
-        if (g_t->ne[0] == n->ne[0] &&
-            (ggml_nrows(g_t) == 1 || ggml_nrows(g_t) == ggml_nrows(n))) {
+        if (!ggml_are_same_shape(x_t, n)) return;
+        const bool g_ok = ggml_are_same_shape(g_t, n) ||
+                          (g_t->ne[0] == n->ne[0] && ggml_nrows(g_t) == 1);
+        if (g_ok) {
             int add_idx = find_single_consumer(n, i);
             if (add_idx >= 0) {
                 const ggml_tensor* an = ggml_graph_node(cgraph, add_idx);
-                if (an->op == GGML_OP_ADD && (an->src[0] == n || an->src[1] == n)) {
+                if (an->op == GGML_OP_ADD && an->type == GGML_TYPE_F32 &&
+                    ggml_are_same_shape(an, n) && (an->src[0] == n || an->src[1] == n)) {
                     const ggml_tensor* res_t = (an->src[0] == n) ? an->src[1] : an->src[0];
-                    if (res_t && res_t->ne[0] == n->ne[0] && ggml_nrows(res_t) == ggml_nrows(n)) {
+                    if (res_t && res_t->type == GGML_TYPE_F32 && ggml_are_same_shape(res_t, n)) {
                         std::vector<int> owned = {i, add_idx};
                         bool use_tanh = false;
                         const ggml_tensor* raw_gate = g_t;
@@ -1059,7 +1136,13 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
         const uint32_t N_out = static_cast<uint32_t>(n->src[0]->ne[1]);
         const uint32_t M = static_cast<uint32_t>(ggml_nrows(n->src[1]));
         const bool is_dq2 = is_repackable_weight(n->src[0]);
-        const bool is_dense = (n->src[0]->type == GGML_TYPE_BF16 ||
+        // Honor explicit GGML_PREC_F32 on F32xF32 matmuls instead of silently
+        // truncating F32 weights and activations to 7-bit BF16 on the NPU.
+        const bool force_f32_prec =
+            n->src[0]->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32 &&
+            op_param_i32(n, 0) == static_cast<int32_t>(GGML_PREC_F32);
+        const bool is_dense = !force_f32_prec &&
+                              (n->src[0]->type == GGML_TYPE_BF16 ||
                                n->src[0]->type == GGML_TYPE_F16 ||
                                n->src[0]->type == GGML_TYPE_F32) &&
                               (K % 16u) == 0 && K >= 16u;
@@ -1118,7 +1201,7 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
 void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
     if ((n->op != GGML_OP_NORM && n->op != GGML_OP_RMS_NORM) || !n->src[0] ||
         n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(n->src[0]) || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 2) {
+        !ggml_is_contiguous(n->src[0]) || n->ne[0] < 64 || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 2) {
         return;
     }
     const bool is_rms = (n->op == GGML_OP_RMS_NORM);

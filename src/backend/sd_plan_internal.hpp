@@ -66,6 +66,7 @@ struct SegmentPlanner {
     int find_single_consumer(const ggml_tensor* t, int start_idx) const;
     void try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx, std::vector<int>& owned,
                               DiffusionActKind& act) const;
+    bool has_deferral_hazard(const std::vector<int>& owned) const;
     void claim(SdGraphSegment& seg, std::vector<int>& owned);
 
     // Core structural matchers (sd_plan.cpp)

@@ -361,8 +361,8 @@ void copies(Suite& s) {
 void elementwise(Suite& s) {
     for (auto op : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_GELU,
                     GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_GELU_QUICK, GGML_UNARY_OP_STEP, GGML_UNARY_OP_TANH,
-                    GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU, GGML_UNARY_OP_NEG,
-                    GGML_UNARY_OP_EXP}) {
+                    GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU, GGML_UNARY_OP_ELU,
+                    GGML_UNARY_OP_NEG, GGML_UNARY_OP_EXP}) {
         s.check(ggml_unary_op_name(op), [=](Fixture& f) {
             return ggml_unary(f.ctx, f.f32({-30, -2, -0.25f, 0, 0.5f, 3, 24}), op);
         });
@@ -399,6 +399,12 @@ void elementwise(Suite& s) {
             return fn(f.ctx, a, b);
         });
     }
+    s.check("ACC sub-slice", [](Fixture& f) {
+        auto a = f.values(GGML_TYPE_F32, 8, 6, 2, 1);
+        auto b = f.values(GGML_TYPE_F32, 4, 3, 1, 1, 2);
+        return ggml_acc(f.ctx, a, b, a->nb[1], a->nb[2], a->nb[3],
+                        static_cast<size_t>(a->nb[1] + 2 * sizeof(float)));
+    });
     for (int axis : {0, 1}) {
         s.check("CONCAT axis " + std::to_string(axis), [=](Fixture& f) {
             auto a = f.slice(GGML_TYPE_F32);
