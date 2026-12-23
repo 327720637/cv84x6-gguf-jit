@@ -379,7 +379,7 @@ bool MultiDomainRequest::stage_inputs() {
     // ------------------------------------------------------------------------
     // 3. Prepare host token embeddings & zero-ION per-layer token embeddings
     // ------------------------------------------------------------------------
-    if (!input.prepare(ctx, g)) return false;
+    if (!ctx.use_stage_in_ion && !input.prepare(ctx, g)) return false;
     if (g.has_gated_ple) {
         if (!g.gated_ple_tok_embd_w || !g.gated_ple_tok_embd_ids ||
             !(g.gated_ple_tok_embd_w->buffer == nullptr || ggml_backend_buffer_is_host(g.gated_ple_tok_embd_w->buffer)) ||
@@ -424,11 +424,13 @@ ggml_status MultiDomainRequest::run() {
             if (!decode_streams_identity) break;
         }
     }
+    const bool has_head = g.has_output_norm && g.has_lm_head;
     const bool eligible_md_decode =
         (g.M >= 1u && g.M <= GqaAttentionConfig::kMaxTagStreams) &&
         (all_unified_kv || (graph_fa_streams == g.M && (decode_streams_identity || g.M <= 4u))) &&
         all_write_shifts_aligned &&
-        g.has_output_norm && g.has_lm_head && g.n_outputs == g.M &&
+        (has_head || ctx.stage_output_keep_in_ion) &&
+        (!has_head || g.n_outputs == g.M) &&
         outids_identity && prune_is_identity && keep_is_identity;
     return eligible_md_decode ? decode(decode_streams_identity) : prefill();
 }
@@ -441,13 +443,15 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
     const bool per_stream_read = !all_unified_kv && !use_stride_read;
     const bool per_token_write = (g.M > 1u);
 
-    const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
+    const bool include_embd_norm = !ctx.use_stage_in_ion && g.has_embd_norm && input.use_fused_get_rows;
+    const bool include_head = !ctx.stage_output_keep_in_ion && g.has_output_norm && g.has_lm_head;
     uint64_t plan_key = g.structural_hash ^ 0x4D444543ULL;
     plan_key ^= (static_cast<uint64_t>(g.M) << 32);
     plan_key ^= (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48);
     plan_key ^= (static_cast<uint64_t>(per_token_write ? 1u : 0u) << 49);
     plan_key ^= (static_cast<uint64_t>(use_stride_read ? 1u : 0u) << 50);
     plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 51);
+    plan_key ^= (static_cast<uint64_t>(include_head ? 1u : 0u) << 52);
     for (size_t d = 0; d < domains.size(); ++d) {
         plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
     }
@@ -474,7 +478,7 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
         mreq.use_stride_read = use_stride_read;
         mreq.include_embd_norm = include_embd_norm;
         mreq.include_ple_prologue = g.has_gated_ple;
-        mreq.include_head = true;
+        mreq.include_head = include_head;
         mreq.dom_kv_buckets = dom_bkts;
         auto ins = ctx.decode_plans.emplace(plan_key, build_md_plan(mreq));
         ctx.decode_lru.push_back(plan_key);
@@ -483,7 +487,9 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
 
     ctx.ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes, BackendContext::ScratchPolicy::AttentionOnly);
     ctx.ensure_ion(ctx.rope_mask_ion, plan->total_rope_bytes, BackendContext::ScratchPolicy::AttentionOnly);
-    ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t), BackendContext::ScratchPolicy::AttentionOnly);
+    if (include_head) {
+        ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(g.M) * g.vocab_size * sizeof(uint16_t), BackendContext::ScratchPolicy::AttentionOnly);
+    }
 
     upload_hidden_rows(plan->neuron_layout, all_toks);
     upload_ple_tok_rows(plan->neuron_layout, all_toks);
@@ -537,10 +543,18 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
     if (aux_bf16_base != 0) {
         req.inputs.push_back({aux_bf16_base, make_tagged_addr(16u, 0), 0});
     }
-    req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+    if (include_head) {
+        req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+    }
     plan->cmd.fill_request(req);
     rt->launch_sync(req);
     ctx.stats.multi_fullnet_launches++;
+
+    if (ctx.stage_output_keep_in_ion) {
+        ctx.stage_out_hidden_off = plan->neuron_layout.hidden;
+        ctx.stats.llm_fused_calls++;
+        return GGML_STATUS_SUCCESS;
+    }
 
     nextn.publish(plan->neuron_layout);
 

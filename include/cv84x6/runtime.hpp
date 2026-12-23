@@ -37,6 +37,17 @@ struct CmdGroupDesc {
     uint32_t gdma_cmd_bytes = 0;
 };
 
+// Optional 16-byte SCCL multi-chip C2C header appended after io_mem_offset in
+// sg_api_multi_fullnet payloads when chip_num >= 2 (triggers firmware tpu_sccl_init).
+struct ScclInitInfo {
+    uint32_t chip_num = 0;       // 0 = disabled; >= 2 = active multi-chip C2C
+    uint32_t rank = 0;           // Logical rank in [0..chip_num - 1]
+    uint32_t sccl_algo = 0;      // 0 = RING
+    uint32_t chip_map_start = 0; // Starting physical device id of contiguous chip_map
+
+    bool enabled() const noexcept { return chip_num >= 2u; }
+};
+
 struct MultiFullnetRequest {
     uint32_t num_cores = kCoreNum; // 1, 2, or 4 active cores
     std::vector<TensorBinding> inputs;
@@ -48,6 +59,9 @@ struct MultiFullnetRequest {
     uint64_t neuron_start_addr = 0;
     uint64_t io_start_addr = 0;
     uint64_t io_mem_offset = 0;
+    ScclInitInfo sccl{};
+    std::array<uint64_t, 2> cdma_cmd_addrs = {0, 0};
+    std::array<uint32_t, 2> cdma_cmd_nums = {0, 0};
 
     void reset_keep_capacity() noexcept {
         num_cores = kCoreNum;
@@ -62,6 +76,9 @@ struct MultiFullnetRequest {
         neuron_start_addr = 0;
         io_start_addr = 0;
         io_mem_offset = 0;
+        sccl = ScclInitInfo{};
+        cdma_cmd_addrs.fill(0);
+        cdma_cmd_nums.fill(0);
     }
 };
 
@@ -73,12 +90,35 @@ inline void build_multi_fullnet_payload_into(const MultiFullnetRequest& req,
         throw std::invalid_argument("MultiFullnetRequest invalid num_cores: " +
                                     std::to_string(req.num_cores));
     }
+    const bool has_sccl = req.sccl.enabled();
+    if (has_sccl && req.sccl.rank >= req.sccl.chip_num) {
+        throw std::invalid_argument("MultiFullnetRequest invalid SCCL rank " +
+                                    std::to_string(req.sccl.rank) + " for chip_num " +
+                                    std::to_string(req.sccl.chip_num));
+    }
+    if (req.cdma_cmd_nums[0] == 0u && req.cdma_cmd_nums[1] > 0u) {
+        throw std::invalid_argument("MultiFullnetRequest CDMA port 1 set while port 0 is empty");
+    }
+    uint32_t active_cdma_ports = 0u;
+    for (size_t k = 0; k < 2u; ++k) {
+        if (req.cdma_cmd_nums[k] > 0u) {
+            if ((req.cdma_cmd_addrs[k] & (kCmdAlignBytes - 1u)) != 0ULL) {
+                throw std::invalid_argument("MultiFullnetRequest CDMA cmd addr must be 128B-aligned");
+            }
+            ++active_cdma_ports;
+        }
+    }
+    if (active_cdma_ports > 0u && !has_sccl) {
+        throw std::invalid_argument("MultiFullnetRequest CDMA descriptors require ScclInitInfo");
+    }
+
     const size_t fixed_per_core =
         sizeof(int32_t) + req.inputs.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t)) +
         sizeof(int32_t) + req.outputs.size() * (sizeof(uint64_t) * 2 + sizeof(uint32_t)) +
         sizeof(uint64_t) * 2 +
         sizeof(int32_t) +
         sizeof(uint64_t) * 4 +
+        (has_sccl ? (sizeof(uint32_t) * 4) : 0u) + // optional 16B SCCL init header
         sizeof(uint32_t) + 2 * 12; // 2 CDMA descriptors (u32 num + u64 addr)
 
     size_t total_sz = 0;
@@ -131,11 +171,26 @@ inline void build_multi_fullnet_payload_into(const MultiFullnetRequest& req,
         put_u64(req.io_start_addr);
         put_u64(req.io_mem_offset);
 
-        // CDMA ports (0)
-        put_u32(0);
-        for (int k = 0; k < 2; ++k) {
-            put_u32(0);
-            put_u64(0ULL);
+        if (has_sccl) {
+            put_u32(req.sccl.chip_num);
+            put_u32(req.sccl.rank);
+            put_u32(req.sccl.sccl_algo);
+            put_u32(req.sccl.chip_map_start);
+        }
+
+        // Only the last core (core num_cores - 1) carries active CDMA port descriptors.
+        if (has_sccl && active_cdma_ports > 0u && (c + 1u == req.num_cores)) {
+            put_u32(active_cdma_ports);
+            for (size_t k = 0; k < 2u; ++k) {
+                put_u32(req.cdma_cmd_nums[k]);
+                put_u64(req.cdma_cmd_addrs[k]);
+            }
+        } else {
+            put_u32(0u);
+            for (int k = 0; k < 2; ++k) {
+                put_u32(0u);
+                put_u64(0ULL);
+            }
         }
     }
     if (static_cast<size_t>(p - out.data()) != total_sz) {
@@ -284,6 +339,42 @@ inline bool force_host_xfer_env() noexcept {
     const char* v = std::getenv("CV84X6_FORCE_HOST_XFER");
     return v != nullptr && v[0] != '\0' && std::strcmp(v, "0") != 0;
 }
+
+enum class C2cAllReduceMode : uint8_t {
+    Auto = 0,     // Enable hardware C2C when 2-chip 4-core bidirectional C2C link is ready
+    ForceOn = 1,  // Request hardware C2C (still safely falls back if topology is unavailable)
+    ForceOff = 2, // Disable hardware C2C; force DeviceLink CPU/DMA AllReduce
+};
+
+inline C2cAllReduceMode parse_c2c_allreduce_mode(const std::string& raw) {
+    std::string s;
+    for (char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') continue;
+        if (ch >= 'A' && ch <= 'Z') s.push_back(static_cast<char>(ch - 'A' + 'a'));
+        else s.push_back(ch);
+    }
+    if (s.empty() || s == "auto") return C2cAllReduceMode::Auto;
+    if (s == "1" || s == "on" || s == "true") return C2cAllReduceMode::ForceOn;
+    if (s == "0" || s == "off" || s == "false") return C2cAllReduceMode::ForceOff;
+    throw std::invalid_argument("Invalid CV84X6_C2C_ALLREDUCE: '" + raw +
+                                "' (expected auto|1|0)");
+}
+
+inline C2cAllReduceMode parse_c2c_allreduce_env() {
+    const char* raw = std::getenv("CV84X6_C2C_ALLREDUCE");
+    if (!raw || raw[0] == '\0') return C2cAllReduceMode::Auto;
+    return parse_c2c_allreduce_mode(raw);
+}
+
+// Runtime status of hardware C2C topology discovery (via dlsym on libbmlib.so.0).
+struct C2cTopologyStatus {
+    bool available = false;
+    uint32_t chip_num = 0;
+    uint32_t chip_map_start = 0;
+    int8_t port_0_to_1 = -1;
+    int8_t port_1_to_0 = -1;
+    std::string reason;
+};
 
 inline TransferPath select_transfer_path(int src_dev, bool src_mmap,
                                          int dst_dev, bool dst_mmap,
@@ -641,6 +732,20 @@ public:
     DeviceLink& link() noexcept { return link_; }
     const DeviceLink& link() const noexcept { return link_; }
 
+    // Hardware C2C AllReduce availability (probed lazily via dlsym on libbmlib.so.0).
+    bool c2c_allreduce_ready() const noexcept { return c2c_status_.available; }
+    const C2cTopologyStatus& c2c_status() const noexcept { return c2c_status_; }
+    ScclInitInfo sccl_info(size_t rank) const noexcept {
+        if (!c2c_status_.available || rank >= c2c_status_.chip_num) return ScclInitInfo{};
+        ScclInitInfo info;
+        info.chip_num = c2c_status_.chip_num;
+        info.rank = static_cast<uint32_t>(rank);
+        info.sccl_algo = 0u; // RING
+        info.chip_map_start = c2c_status_.chip_map_start;
+        return info;
+    }
+    void refresh_c2c_topology(bool force_host_xfer);
+
     // Execute fn(rank) simultaneously across all ranks [0..N-1].
     // Waits for all ranks to finish and rethrows the first exception (if any).
     void parallel_run(const std::function<void(size_t rank)>& fn);
@@ -662,6 +767,7 @@ private:
 
     std::vector<BareRuntime*> runtimes_;
     DeviceLink link_;
+    C2cTopologyStatus c2c_status_;
     std::unique_ptr<WorkerState> state_;
     std::vector<std::thread> workers_;
 };

@@ -31,8 +31,16 @@ enum class GdmaKind : uint8_t {
     Unknown = 0,
     Tensor,  // cmd_type = 0 (96B)
     Matrix,  // cmd_type = 1 (96B)
+    General, // cmd_type = 3 (96B)
     Sys,     // cmd_type = 6 (16B)
     Gather,  // cmd_type = 7 (96B)
+};
+
+enum class CdmaKind : uint8_t {
+    Unknown = 0,
+    Send,    // cmd_type = 0 (48B)
+    Recv,    // cmd_type = 4 (48B)
+    Sys,     // cmd_type = 7 (16B)
 };
 
 struct DecodedBdc {
@@ -71,16 +79,32 @@ struct DecodedGdma {
     // Populated variant fields
     DmaTensorDesc tensor{};
     DmaMatrixDesc matrix{};
+    DmaGeneralDesc general{};
     DmaGatherDesc gather{};
     DmaSysDesc sys{};
 };
 
-// Decode full BDC / GDMA streams into structured descriptors.
+struct DecodedCdma {
+    CdmaKind kind = CdmaKind::Unknown;
+    uint32_t byte_offset = 0;
+    uint32_t byte_size = 0;
+    uint32_t cmd_id = 0;
+    uint8_t cmd_type = 0;
+    uint8_t sp_func = 0;
+
+    CdmaSendDesc send{};
+    CdmaRecvDesc recv{};
+    CdmaSysDesc sys{};
+};
+
+// Decode full BDC / GDMA / CDMA streams into structured descriptors.
 // Returns false and populates err on any malformed opcode, truncation, or bad trailer.
 bool decode_bdc_stream(const uint8_t* data, size_t size,
                        std::vector<DecodedBdc>& out, std::string* err = nullptr);
 bool decode_gdma_stream(const uint8_t* data, size_t size,
                         std::vector<DecodedGdma>& out, std::string* err = nullptr);
+bool decode_cdma_stream(const uint8_t* data, size_t size,
+                        std::vector<DecodedCdma>& out, std::string* err = nullptr);
 
 struct VerifyOptions {
     bool check_alignment = true;      // Gate 1: TPU coprocessor 256B Tag base alignment
@@ -97,6 +121,7 @@ struct VerifyReport {
     uint32_t core_start = 0;
     uint32_t total_bdc_cmds = 0;
     uint32_t total_gdma_cmds = 0;
+    uint32_t total_cdma_cmds = 0;
     uint32_t total_msg_sync_ops = 0;
     uint32_t total_patch_slots = 0;
     uint32_t peak_lmem_bytes_per_lane = 0;

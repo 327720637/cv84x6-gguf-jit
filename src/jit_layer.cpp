@@ -164,6 +164,21 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
 
     // 1. Input RMSNorm (or fused previous-layer ResidualAdd 2 + Input RMSNorm!): hidden (+ proj_tmp) -> norm
     if (cfg.fuse_input_res_norm) {
+        if (cfg.has_prev_ffn_post_norm) {
+            RmsNormConfig rn;
+            rn.M = cfg.M;
+            rn.hidden = cfg.hidden_size;
+            rn.eps = (cfg.prev_ffn_post_norm_eps > 0.0f) ? cfg.prev_ffn_post_norm_eps : cfg.rms_eps;
+            rn.tag_input = kTagActNeuron;
+            rn.offset_input = cfg.neuron.proj_tmp;
+            rn.tag_weight = kTagLayerWeights;
+            rn.offset_weight = cfg.weights.prev_ffn_post_norm_w;
+            rn.tag_output = kTagActNeuron;
+            rn.offset_output = cfg.neuron.proj_tmp;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = next_msg();
+            emit_rmsnorm_4core(cmd, rn);
+        }
         ResidualRmsNormConfig rrn;
         rrn.M = cfg.M;
         rrn.hidden = cfg.hidden_size;
@@ -736,6 +751,23 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         if (!cfg.skip_start_barrier) {
             cmd.emit_all_cores_barrier(next_msg());
         }
+        if (cfg.has_attn_post_norm) {
+            RmsNormConfig rn;
+            rn.M = cfg.M;
+            rn.hidden = cfg.hidden_size;
+            rn.eps = (cfg.attn_post_norm_eps > 0.0f) ? cfg.attn_post_norm_eps : cfg.rms_eps;
+            rn.tag_input = kTagActNeuron;
+            rn.offset_input = cfg.neuron.proj_tmp;
+            rn.tag_weight = kTagLayerWeights;
+            rn.offset_weight = cfg.weights.attn_post_norm_w;
+            rn.tag_output = kTagActNeuron;
+            rn.offset_output = cfg.neuron.proj_tmp;
+            rn.weight_role = PatchRole::Weight;
+            rn.patch_slot_id = kSlotAttnPostNormW;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = next_msg();
+            emit_rmsnorm_4core(cmd, rn);
+        }
         ResidualRmsNormConfig rrn;
         rrn.M = cfg.M;
         rrn.hidden = cfg.hidden_size;
@@ -817,7 +849,8 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
                 cfg.weights.down_w, cfg.weights.down_q, kSlotDownProj, /*end_barrier=*/true);
 
     // 9b. Optional post-FFN RMSNorm (4-Norm sandwich): proj_tmp -> proj_tmp
-    if (cfg.has_ffn_post_norm) {
+    // In TP mode (defer_ffn_post_norm=true), skip here so AllReduce sums raw partials first.
+    if (cfg.has_ffn_post_norm && !cfg.defer_ffn_post_norm) {
         RmsNormConfig rn;
         rn.M = cfg.M;
         rn.hidden = cfg.hidden_size;
@@ -1094,6 +1127,21 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         throw std::invalid_argument("OutputHeadConfig: logit_scale without softcap incompatible with fused res_norm or output_bias");
     }
     if (cfg.fuse_input_res_norm) {
+        if (cfg.has_prev_ffn_post_norm) {
+            RmsNormConfig rn;
+            rn.M = cfg.M;
+            rn.hidden = cfg.hidden_size;
+            rn.eps = (cfg.prev_ffn_post_norm_eps > 0.0f) ? cfg.prev_ffn_post_norm_eps : cfg.rms_eps;
+            rn.tag_input = cfg.tag_input;
+            rn.offset_input = cfg.offset_res_b;
+            rn.tag_weight = cfg.tag_head_weights;
+            rn.offset_weight = cfg.offset_prev_ffn_post_norm_w;
+            rn.tag_output = cfg.tag_input;
+            rn.offset_output = cfg.offset_res_b;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = next_msg();
+            emit_rmsnorm_4core(cmd, rn);
+        }
         ResidualRmsNormConfig rrn;
         rrn.M = cfg.M;
         rrn.hidden = cfg.hidden_size;

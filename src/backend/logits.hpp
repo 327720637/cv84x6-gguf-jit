@@ -28,6 +28,7 @@ struct PendingLogitsEntry {
     uint32_t hidden_size = 0;
     uint32_t vocab_size = 0;
     uint32_t vocab_stride = 0; // 0 => contiguous (= vocab_size); > vocab_size => strided padded rows in logits_ion
+    uint32_t multi_vocab_rank = 0; // Per-rank vocab size for ReadyMultiIon (== vocab_size when head is replicated)
     uint64_t norm_ion_off = 0;
     uint64_t structural_hash = 0;
     // DeferredHead weight bindings (all reside in wbuf0)

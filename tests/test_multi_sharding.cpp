@@ -60,6 +60,14 @@ TEST_CASE(classify_tp_weights_full_and_ffn_only) {
                 TensorShardKind::Replicated);
     ASSERT_TRUE(classify_tp_weight_tensor("token_embd.weight", GGML_TYPE_Q6_K, ne_lm, 2, false, false) ==
                 TensorShardKind::ColSplit);
+    // 16-aligned per-rank vocab (e.g. 202048 / 2 = 101024, %16 == 0, %64 != 0) shards cleanly;
+    // unaligned per-rank vocab falls back to Replicated.
+    const int64_t ne_lm_16[4] = {6656, 202048, 1, 1};
+    const int64_t ne_lm_odd[4] = {6656, 32010, 1, 1};
+    ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q4_K, ne_lm_16, 2, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q4_K, ne_lm_odd, 2, false, true) ==
+                TensorShardKind::Replicated);
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_exps.weight", GGML_TYPE_Q4_K, ne_exp_up, 2, false, true) ==
                 TensorShardKind::ColSplit);
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q4_K, ne_exp_dn, 2, false, true) ==
