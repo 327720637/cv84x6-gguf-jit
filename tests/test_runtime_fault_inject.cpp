@@ -941,9 +941,9 @@ __attribute__((visibility("default"))) int tpuRtSetupTopology(void) {
 
 __attribute__((visibility("default"))) int tpuRtGetTopologyV2(MockC2cPortInfoV2** topology) {
     ++g_mock_c2c.get_calls;
-    if (g_mock_c2c.get_status != 0 || !topology || !*topology) return g_mock_c2c.get_status ? g_mock_c2c.get_status : 1;
+    if (g_mock_c2c.get_status != 0 || !topology) return g_mock_c2c.get_status ? g_mock_c2c.get_status : 1;
     const size_t n = static_cast<size_t>(driver.dev_count);
-    MockC2cPortInfoV2* mat = *topology;
+    auto* mat = reinterpret_cast<MockC2cPortInfoV2*>(topology);
     for (size_t i = 0; i < n; ++i) {
         for (size_t j = 0; j < n; ++j) {
             auto& cell = mat[i * n + j];

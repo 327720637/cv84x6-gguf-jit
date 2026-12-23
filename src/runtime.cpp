@@ -1172,18 +1172,19 @@ C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
         return out;
     }
 
+    // Despite the `c2c_port_info_v2**` C prototype, libsophon forwards the argument directly
+    // as the flat caller-allocated N x N matrix buffer pointer into the topology ioctl.
     const size_t stride = static_cast<size_t>(total_devs);
     std::vector<C2cPortInfoV2Abi> matrix(stride * stride);
     std::memset(matrix.data(), 0, matrix.size() * sizeof(C2cPortInfoV2Abi));
-    C2cPortInfoV2Abi* mat_ptr = matrix.data();
-    const int get_st = fn_get_v2(&mat_ptr);
-    if (get_st != 0 || mat_ptr == nullptr) {
+    const int get_st = fn_get_v2(reinterpret_cast<C2cPortInfoV2Abi**>(matrix.data()));
+    if (get_st != 0) {
         out.reason = "tpuRtGetTopologyV2 failed (status=" + std::to_string(get_st) + ")";
         return out;
     }
 
-    const auto& c01 = mat_ptr[static_cast<size_t>(dev0) * stride + static_cast<size_t>(dev1)];
-    const auto& c10 = mat_ptr[static_cast<size_t>(dev1) * stride + static_cast<size_t>(dev0)];
+    const auto& c01 = matrix[static_cast<size_t>(dev0) * stride + static_cast<size_t>(dev1)];
+    const auto& c10 = matrix[static_cast<size_t>(dev1) * stride + static_cast<size_t>(dev0)];
     if (c01.pcie_link_num == 0u || c01.send_port[0] < 0 || c01.recv_port[0] < 0 ||
         c10.pcie_link_num == 0u || c10.send_port[0] < 0 || c10.recv_port[0] < 0) {
         out.reason = "bidirectional C2C link unavailable between dev " +
