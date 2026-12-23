@@ -10,9 +10,11 @@ namespace cv84x6::backend {
 constexpr uint8_t kTagWhisperPackW = 17u;
 constexpr uint8_t kTagWhisperCrossK = 11u;
 constexpr uint8_t kTagWhisperCrossV = 13u;
+constexpr uint8_t kTagAudioConvW = 19u;
 
 struct WhisperPackedMat {
     bool is_dq2 = false;
+    uint8_t weight_tag = kTagWhisperPackW;
     uint32_t K = 0;
     uint32_t N_orig = 0;
     uint32_t N_pad = 0;
@@ -62,14 +64,22 @@ struct WhisperEncPlan {
     uint32_t core_start = 0;
     std::vector<detail::StaticProgram> progs; // 1 launch normally; auto-chunked to stay < 2^20 cmd_id limit on 1-core deep encoders
     WhisperPackedSlab wslab;
+    IonBuffer conv2d_w_ion;
     IonBuffer act_ion;
     IonBuffer dyn_ion;
+    bool has_conv2d_stem = false;
+    bool has_mlp_head = false;
+    uint64_t off_conv2d_in = 0;
     uint64_t off_in_lc = 0;
     uint64_t off_enc_out = 0;
     uint64_t off_pe_bf16 = 0;
     uint64_t off_tail_mask = 0;
+    uint32_t stem_n_chunks = 0;
+    uint32_t stem_chunk_size = 0;
+    uint32_t stem_n_mel = 0;
     uint32_t S = 0;
     uint32_t H = 0;
+    uint32_t out_dim = 0;
 };
 
 struct WhisperCrossPlan {

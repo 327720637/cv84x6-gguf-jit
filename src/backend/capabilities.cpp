@@ -354,7 +354,11 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 op->src[0]->ne[0] <= 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[3] == 1) {
                 return true; // Tiny F16 depthwise conv1d kernels (e.g. PLE conv1d [K, 1, hc_dim])
             }
-            if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE) {
+            const auto* w0 = (op->src[0]->op == GGML_OP_RESHAPE && op->src[0]->src[0] &&
+                              ggml_is_contiguous(op->src[0]))
+                                 ? op->src[0]->src[0]
+                                 : op->src[0];
+            if (op->src[0]->type == GGML_TYPE_F16 && w0->op == GGML_OP_NONE) {
                 const bool aligned_nd = (op->src[0]->ne[0] % 16) == 0 && (op->src[0]->ne[1] % 16) == 0;
                 const bool unaligned_2d = (op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&
                                            (op->src[0]->ne[0] % 16) == 0 && op->src[0]->ne[1] > 0);
@@ -436,6 +440,18 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
             }
             return supports_bilinear(op);
+        }
+
+        case GGML_OP_POOL_1D: {
+            const int32_t pop = op_param_i32(op, 0);
+            const int32_t k0 = op_param_i32(op, 1);
+            const int32_t s0 = op_param_i32(op, 2);
+            const int32_t p0 = op_param_i32(op, 3);
+            return op->type == GGML_TYPE_F32 && op->src[0] &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   (pop == static_cast<int32_t>(GGML_OP_POOL_AVG) ||
+                    pop == static_cast<int32_t>(GGML_OP_POOL_MAX)) &&
+                   k0 > 0 && s0 > 0 && p0 >= 0;
         }
 
         case GGML_OP_ARGMAX:

@@ -15,6 +15,7 @@
 #include "multidomain.hpp"
 #include "qwen4.hpp"
 #include "sampler_rows.hpp"
+#include "tdnn_encoder.hpp"
 #include "vision.hpp"
 #include "whisper.hpp"
 #endif
@@ -70,6 +71,7 @@ struct GraphDispatch {
     Result try_vit() const;
     Result try_vision_segments() const;
     Result try_audio_encoder() const;
+    Result try_tdnn_encoder() const;
 #else
     bool match_host_graph(const MatchedLlmGraph*& llm) const;
 #endif
@@ -476,6 +478,20 @@ Result GraphDispatch::try_audio_encoder() const {
     return std::nullopt;
 }
 
+Result GraphDispatch::try_tdnn_encoder() const {
+    MatchedConvTdnnPoolGraph tdnn;
+    if (match_conv_tdnn_pool_graph(cgraph, tdnn)) {
+        try {
+            auto st = execute_matched_conv_tdnn_pool(ctx, tdnn);
+            if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] fused tdnn encoder error: %s\n", e.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
+    return std::nullopt;
+}
+
 #else
 bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
     if (lookup_cgraph_mtp_cache(ctx, cgraph, n_nodes)) return true;
@@ -495,14 +511,31 @@ bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
     }
     MatchedBidirEncoderGraph bidir;
     if (match_bidir_encoder_graph(cgraph, bidir)) return true;
-    MatchedVitGraph vit;
-    if (match_vision_vit_graph(cgraph, vit)) return true;
     MatchedConv1dStemGraph conv;
     MatchedAudioEncoderGraph enc;
     MatchedCrossKvGraph cross;
     MatchedEncDecDecoderGraph dec;
-    if (match_conv1d_stem_graph(cgraph, conv) || match_audio_encoder_graph(cgraph, enc) ||
-        match_cross_kv_graph(cgraph, cross) || match_encdec_decoder_graph(cgraph, dec)) return true;
+    MatchedConvTdnnPoolGraph tdnn;
+    if (match_conv1d_stem_graph(cgraph, conv)) return true;
+    if (match_audio_encoder_graph(cgraph, enc)) {
+        if (ctx.debug) {
+            std::fprintf(stderr, "[cv84x6-ggml] matched audio_encoder: S=%u H=%u layers=%zu conv2d_stem=%d mlp_head=%d\n",
+                         enc.S, enc.hidden_size, enc.layers.size(),
+                         enc.conv2d_stem.valid ? 1 : 0, enc.mlp_head.valid ? 1 : 0);
+        }
+        return true;
+    }
+    if (match_cross_kv_graph(cgraph, cross) || match_encdec_decoder_graph(cgraph, dec)) return true;
+    if (match_conv_tdnn_pool_graph(cgraph, tdnn)) {
+        if (ctx.debug) {
+            std::fprintf(stderr, "[cv84x6-ggml] matched conv_tdnn_pool: T=%u F=%u T1=%u S=%u res2d=%zu blocks=%zu out_dim=%u\n",
+                         tdnn.T, tdnn.F, tdnn.T1, tdnn.S, tdnn.res2d_blocks.size(),
+                         tdnn.blocks.size(), tdnn.out_dim);
+        }
+        return true;
+    }
+    MatchedVitGraph vit;
+    if (match_vision_vit_graph(cgraph, vit)) return true;
     std::vector<VisionGraphSegment> segments;
     return plan_vision_graph_segments(cgraph, segments);
 }
@@ -526,9 +559,10 @@ ggml_status GraphDispatch::run() const {
     }
     if (auto status = try_llm(cached)) return *status;
     if (auto status = try_bidir()) return *status;
+    if (auto status = try_audio_encoder()) return *status;
+    if (auto status = try_tdnn_encoder()) return *status;
     if (auto status = try_vit()) return *status;
     if (auto status = try_vision_segments()) return *status;
-    if (auto status = try_audio_encoder()) return *status;
 #else
     if (lookup_cgraph_sd_cache(ctx, cgraph, n_nodes)) {
         ggml_status sd_status = GGML_STATUS_SUCCESS;

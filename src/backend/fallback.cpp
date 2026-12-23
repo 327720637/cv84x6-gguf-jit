@@ -408,6 +408,9 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_CONV_TRANSPOSE_1D:
             return conv_transpose_1d_fallback(node);
 
+        case GGML_OP_POOL_1D:
+            return pool_1d_fallback(node);
+
         case GGML_OP_UPSCALE:
             return upscale_fallback(node);
 

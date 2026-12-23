@@ -506,6 +506,17 @@ void convolution(Suite& s) {
         return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 2, 2), 8, 6, 2, 2,
                                 uint32_t(GGML_SCALE_MODE_NEAREST));
     });
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        s.check(std::string("POOL_1D avg ") + ggml_type_name(type), [=](Fixture& f) {
+            return ggml_pool_1d(f.ctx, f.values(type, 13, 4, 2, 1, 3), GGML_OP_POOL_AVG, 4, 3, 1);
+        });
+        s.check(std::string("POOL_1D max ") + ggml_type_name(type), [=](Fixture& f) {
+            return ggml_pool_1d(f.ctx, f.values(type, 11, 3, 2, 1, 7), GGML_OP_POOL_MAX, 3, 2, 1);
+        });
+    }
+    s.reject("POOL_1D unsupported bf16", [](Fixture& f) {
+        return ggml_pool_1d(f.ctx, f.values(GGML_TYPE_BF16, 12, 2), GGML_OP_POOL_AVG, 3, 2, 0);
+    });
     for (int width = 2; width <= 8; ++width) {
         s.check("SSM_CONV width " + std::to_string(width), [=](Fixture& f) {
             return ggml_ssm_conv(f.ctx, f.values(GGML_TYPE_F32, 12, 5, 2), f.values(GGML_TYPE_F32, width, 5));

@@ -61,6 +61,7 @@ bool build_whisper_weight_slab(BareRuntime& rt, ggml_backend_buffer_t w_ggml_buf
     std::unordered_map<uint64_t, size_t> seen;
     std::vector<StagedItem> items;
     items.reserve(reqs.size());
+    std::unordered_map<uint64_t, WhisperPackedMat> direct_entries;
 
     for (const auto& [t, n_pad_req] : reqs) {
         if (!t) continue;
@@ -70,7 +71,35 @@ bool build_whisper_weight_slab(BareRuntime& rt, ggml_backend_buffer_t w_ggml_buf
         const uint32_t N = static_cast<uint32_t>(t->ne[1]);
         const uint32_t N_pad = (n_pad_req >= N && n_pad_req > 0) ? n_pad_req : align_up(N, 16u);
         const uint64_t map_key = src_off ^ (static_cast<uint64_t>(N_pad) << 40);
-        if (seen.count(map_key)) continue;
+        if (seen.count(map_key) || direct_entries.count(map_key)) continue;
+
+        // Zero-copy reuse when BufferContext already repacked this quantized tensor in-place
+        {
+            std::lock_guard<std::mutex> lk(wbuf->mu);
+            auto rit = wbuf->repacked_map.find(src_off);
+            if (rit != wbuf->repacked_map.end()) {
+                const auto& meta = rit->second;
+                if (meta.orig_type == t->type && meta.K == K && meta.N == N &&
+                    meta.E == 1u && N_pad == N) {
+                    WhisperPackedMat dm;
+                    dm.is_dq2 = true;
+                    dm.weight_tag = kTagLayerWeights;
+                    dm.K = K;
+                    dm.N_orig = N;
+                    dm.N_pad = N_pad;
+                    dm.weight_bits = meta.weight_bits;
+                    dm.group_size = meta.group_size;
+                    dm.sym_zp_bf16 = meta.sym_zp_bf16;
+                    dm.w_offset = meta.w_offset;
+                    dm.w_hi_offset = (meta.weight_bits == 5u || meta.weight_bits == 6u)
+                                         ? (meta.w_offset + static_cast<uint64_t>(N) * (K / 2u))
+                                         : 0ULL;
+                    dm.q_offset = meta.q_offset;
+                    direct_entries.emplace(map_key, dm);
+                    continue;
+                }
+            }
+        }
         seen[map_key] = items.size();
 
         StagedItem item;
@@ -192,7 +221,7 @@ bool build_whisper_weight_slab(BareRuntime& rt, ggml_backend_buffer_t w_ggml_buf
     total_bytes = align_up_sz(static_cast<size_t>(std::max<uint64_t>(total_bytes, 4096ULL)), 4096u);
 
     out_slab.ion.release();
-    out_slab.entries.clear();
+    out_slab.entries = std::move(direct_entries);
     out_slab.ion = rt.alloc_ion(static_cast<size_t>(total_bytes));
     for (const auto& it : items) {
         out_slab.ion.upload(it.w_bytes.data(), it.w_bytes.size(), it.meta.w_offset);
@@ -226,7 +255,7 @@ void emit_whisper_linear(MultiCoreCmdBuffer& cmd, uint32_t M, uint64_t in_off, u
         mm.offset_input = in_off;
         mm.tag_output = out_tag;
         mm.offset_output = out_off;
-        mm.tag_weight = kTagWhisperPackW;
+        mm.tag_weight = mat.weight_tag;
         mm.offset_weight = mat.w_offset;
         mm.has_bias = (bias_t != nullptr);
         mm.tag_bias = kTagLayerWeights;
@@ -253,10 +282,10 @@ void emit_whisper_linear(MultiCoreCmdBuffer& cmd, uint32_t M, uint64_t in_off, u
         pr.sym_zp_bf16 = mat.sym_zp_bf16;
         pr.tag_output = out_tag;
         pr.offset_output = out_off;
-        pr.tag_weight = kTagWhisperPackW;
+        pr.tag_weight = mat.weight_tag;
         pr.offset_weight = mat.w_offset;
         pr.offset_weight_hi = mat.w_hi_offset;
-        pr.tag_scale_zp = kTagWhisperPackW;
+        pr.tag_scale_zp = mat.weight_tag;
         pr.offset_scale_zp = mat.q_offset;
         pr.has_bias = true;
         pr.tag_bias = kTagLayerWeights;
@@ -276,10 +305,10 @@ void emit_whisper_linear(MultiCoreCmdBuffer& cmd, uint32_t M, uint64_t in_off, u
         mm.offset_input = in_off;
         mm.tag_output = out_tag;
         mm.offset_output = out_off;
-        mm.tag_weight = kTagWhisperPackW;
+        mm.tag_weight = mat.weight_tag;
         mm.offset_weight = mat.w_offset;
         mm.offset_weight_hi = mat.w_hi_offset;
-        mm.tag_scale_zp = kTagWhisperPackW;
+        mm.tag_scale_zp = mat.weight_tag;
         mm.offset_scale_zp = mat.q_offset;
         mm.emit_barriers = false;
         emit_dq2_matmul_4core(cmd, mm);
@@ -322,10 +351,10 @@ void emit_whisper_qkv(MultiCoreCmdBuffer& cmd, uint32_t M, uint64_t in_off, uint
             pr.sym_zp_bf16 = m.sym_zp_bf16;
             pr.tag_output = kTagActNeuron;
             pr.offset_output = o;
-            pr.tag_weight = kTagWhisperPackW;
+            pr.tag_weight = m.weight_tag;
             pr.offset_weight = m.w_offset;
             pr.offset_weight_hi = m.w_hi_offset;
-            pr.tag_scale_zp = kTagWhisperPackW;
+            pr.tag_scale_zp = m.weight_tag;
             pr.offset_scale_zp = m.q_offset;
             pr.has_bias = (b != nullptr);
             pr.tag_bias = kTagLayerWeights;

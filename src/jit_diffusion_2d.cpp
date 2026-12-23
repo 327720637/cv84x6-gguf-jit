@@ -576,14 +576,15 @@ void emit_lmem_neox_half_rope_fp32(CoreCmdStream& st, uint32_t c, uint32_t head_
     store_half(ArEuType::Add, y_f32 + half_bytes, t0, t1);
 }
 
-// Elementwise 4-core BF16 post-activation (SiLU / GELU) + optional residual add (in-place or out-of-place)
+// Elementwise 4-core BF16 post-activation (SiLU / GELU / GELU_ERF / ReLU) + optional residual add
 uint32_t emit_elemwise_post_4core(MultiCoreCmdBuffer& cmd_buf,
                                   uint32_t total_rows, uint32_t cols,
                                   uint8_t tag_x, uint64_t off_x,
                                   bool add_res, uint8_t tag_res, uint64_t off_res,
                                   DiffusionActKind act,
                                   uint8_t tag_out, uint64_t off_out,
-                                  bool emit_barrier, uint16_t msg_id) {
+                                  bool emit_barrier, uint16_t msg_id,
+                                  bool act_after_residual = false) {
     const uint32_t num_cores = cmd_buf.num_cores();
     uint32_t r_start[kCoreNum] = {0}, r_len[kCoreNum] = {0};
     partition_balanced(total_rows, num_cores, r_start, r_len);
@@ -599,7 +600,7 @@ uint32_t emit_elemwise_post_4core(MultiCoreCmdBuffer& cmd_buf,
             used += lmem_tensor_bytes(tr, w_tile, TiuPrec::Bf16) +
                     lmem_tensor_bytes(tr, w_tile, TiuPrec::Fp32);
         }
-        if (act == DiffusionActKind::Silu) {
+        if (act == DiffusionActKind::Silu || act == DiffusionActKind::GeluErf) {
             used += 5u * lmem_tensor_bytes(tr, w_tile, TiuPrec::Fp32);
         } else if (act == DiffusionActKind::GeluTanh) {
             used += 4u * lmem_tensor_bytes(tr, w_tile, TiuPrec::Fp32);
@@ -621,7 +622,7 @@ uint32_t emit_elemwise_post_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t r_bf = add_res ? alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Bf16)) : 0u;
     const uint32_t r_f  = add_res ? alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Fp32)) : 0u;
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
-    if (act == DiffusionActKind::Silu) {
+    if (act == DiffusionActKind::Silu || act == DiffusionActKind::GeluErf) {
         t0 = alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Fp32));
         t1 = alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Fp32));
         t2 = alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Fp32));
@@ -637,6 +638,18 @@ uint32_t emit_elemwise_post_4core(MultiCoreCmdBuffer& cmd_buf,
         throw std::runtime_error("emit_elemwise_post_4core LMEM exceeds 256 KiB/lane");
     }
 
+    auto apply_lmem_act = [&](CoreCmdStream& st, uint32_t tr, uint32_t tw) {
+        if (act == DiffusionActKind::Silu) {
+            emit_lmem_fp32_silu(st, tr, tw, x_f, x_f, t4, t0, t1, t2, t3);
+        } else if (act == DiffusionActKind::GeluTanh) {
+            emit_lmem_fp32_gelu_tanh(st, tr, tw, x_f, x_f, t0, t1, t2, t3);
+        } else if (act == DiffusionActKind::GeluErf) {
+            emit_lmem_fp32_gelu_erf(st, tr, tw, x_f, x_f, t0, t1, t2, t3, t4);
+        } else if (act == DiffusionActKind::Relu) {
+            emit_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tr, tw, x_f, x_f, f32_bits(0.0f));
+        }
+    };
+
     for (uint32_t c = 0; c < num_cores; ++c) {
         if (r_len[c] == 0) continue;
         auto& st = cmd_buf.core(c);
@@ -648,16 +661,13 @@ uint32_t emit_elemwise_post_4core(MultiCoreCmdBuffer& cmd_buf,
                 const uint64_t boff = (static_cast<uint64_t>(row0) * cols + cw) * 2ULL;
                 st.emit_dma_tensor(make_s2l_2d(tr, tw, cols, DmaFormat::Bf16, tag_x, off_x + boff, x_bf));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tr, tw, x_f, x_bf);
-                if (act == DiffusionActKind::Silu) {
-                    emit_lmem_fp32_silu(st, tr, tw, x_f, x_f, t4, t0, t1, t2, t3);
-                } else if (act == DiffusionActKind::GeluTanh) {
-                    emit_lmem_fp32_gelu_tanh(st, tr, tw, x_f, x_f, t0, t1, t2, t3);
-                }
+                if (!act_after_residual) apply_lmem_act(st, tr, tw);
                 if (add_res) {
                     st.emit_dma_tensor(make_s2l_2d(tr, tw, cols, DmaFormat::Bf16, tag_res, off_res + boff, r_bf));
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tr, tw, r_f, r_bf);
                     emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tr, tw, x_f, x_f, r_f);
                 }
+                if (act_after_residual) apply_lmem_act(st, tr, tw);
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tr, tw, x_bf, x_f);
                 st.emit_dma_tensor(make_l2s_2d(tr, tw, cols, DmaFormat::Bf16, x_bf, tag_out, off_out + boff));
             }
@@ -2117,8 +2127,12 @@ uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg)
                 mm.fuse_residual = (!write_nhwc_scratch && cfg.fuse_residual && cfg.post_act == DiffusionActKind::None);
                 mm.tag_residual = cfg.tag_residual;
                 mm.offset_residual = cfg.offset_residual + (out_off - nhwc_out_base);
-                mm.post_act = (!cfg.fuse_residual && cfg.post_act == DiffusionActKind::GeluTanh)
-                                  ? MatMulPostAct::GeluTanh : MatMulPostAct::None;
+                mm.post_act = MatMulPostAct::None;
+                if (!cfg.fuse_residual) {
+                    if (cfg.post_act == DiffusionActKind::GeluTanh) mm.post_act = MatMulPostAct::GeluTanh;
+                    else if (cfg.post_act == DiffusionActKind::GeluErf) mm.post_act = MatMulPostAct::GeluErf;
+                    else if (cfg.post_act == DiffusionActKind::Relu) mm.post_act = MatMulPostAct::Relu;
+                }
                 mm.emit_barriers = false;
                 mm.shard_m = use_m_shard;
                 mm.core_m_rows = m_rows;
@@ -2228,10 +2242,12 @@ uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg)
 
     const bool already_fused_res = (!cfg.is_quantized && !write_nhwc_scratch &&
                                     cfg.fuse_residual && cfg.post_act == DiffusionActKind::None);
-    const bool already_fused_gelu = (!cfg.is_quantized && !cfg.fuse_residual &&
-                                     cfg.post_act == DiffusionActKind::GeluTanh);
+    const bool already_fused_act = (!cfg.is_quantized && !cfg.fuse_residual &&
+                                    (cfg.post_act == DiffusionActKind::GeluTanh ||
+                                     cfg.post_act == DiffusionActKind::GeluErf ||
+                                     cfg.post_act == DiffusionActKind::Relu));
     const bool need_res = cfg.fuse_residual && !already_fused_res;
-    const bool need_act = (cfg.post_act != DiffusionActKind::None) && !already_fused_gelu;
+    const bool need_act = (cfg.post_act != DiffusionActKind::None) && !already_fused_act;
     const bool has_step4 = (need_res || need_act);
 
     // Step 3: Optional NHWC -> NCHW transform (or unpad OC_pad -> OC)
@@ -2294,7 +2310,8 @@ uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg)
                                                       need_res, cfg.tag_residual, cfg.offset_residual,
                                                       need_act ? cfg.post_act : DiffusionActKind::None,
                                                       cfg.tag_out, cfg.offset_out,
-                                                      cfg.emit_end_barrier, cfg.barrier_msg_id));
+                                                      cfg.emit_end_barrier, cfg.barrier_msg_id,
+                                                      cfg.act_after_residual));
     } else if (!step3_emitted_end && cfg.emit_end_barrier) {
         cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
     }
@@ -2903,6 +2920,13 @@ inline float apply_act_f32(float x, DiffusionActKind act) {
     if (act == DiffusionActKind::GeluTanh) {
         constexpr float kSqrt2OverPi = 0.7978845608f;
         return 0.5f * x * (1.0f + std::tanh(kSqrt2OverPi * (x + 0.044715f * x * x * x)));
+    }
+    if (act == DiffusionActKind::GeluErf) {
+        constexpr float kInvSqrt2 = 0.7071067811865475f;
+        return 0.5f * x * (1.0f + std::erff(x * kInvSqrt2));
+    }
+    if (act == DiffusionActKind::Relu) {
+        return std::max(0.0f, x);
     }
     return x;
 }
