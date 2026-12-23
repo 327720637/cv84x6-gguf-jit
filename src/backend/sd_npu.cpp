@@ -3,6 +3,7 @@
 #include "workers.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 
 namespace cv84x6::backend::sd_exec {
@@ -49,9 +50,11 @@ SdRuntimeState::get_or_build_program(BareRuntime& rt, uint64_t key, bool mmap,
         return it->second;
     }
     stats.plan_cache_misses++;
+    const auto t0 = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     if (prog_cache.size() >= kMaxSdPrograms && !prog_lru.empty()) {
         // Must synchronize before evicting a StaticProgram whose command buffer may be in-flight.
         rt.sync_if_inflight();
+        if (profile_enabled) prof.prog_evicts++;
         prog_cache.erase(prog_lru.front());
         prog_lru.pop_front();
     }
@@ -60,6 +63,10 @@ SdRuntimeState::get_or_build_program(BareRuntime& rt, uint64_t key, bool mmap,
     cmd.finalize();
     auto ins = prog_cache.emplace(key, detail::StaticProgram::upload(rt, cmd, mmap));
     prog_lru.push_back(key);
+    if (profile_enabled) {
+        prof.prog_compile_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
     return ins.first->second;
 }
 
@@ -219,6 +226,17 @@ bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, ResidentBf1
         case SdGraphSegment::Kind::FusedLinearResidual: return run.fused_linear_residual();
         case SdGraphSegment::Kind::FusedAdaLnLinear: return run.fused_adaln_linear();
         case SdGraphSegment::Kind::FusedLinearNormGatedRes: return run.fused_linear_norm_gated_res();
+        case SdGraphSegment::Kind::FusedNormLinear: return run.fused_norm_linear(false);
+        case SdGraphSegment::Kind::FusedNormLinearGlu: return run.fused_norm_linear(true);
+        case SdGraphSegment::Kind::FusedLinearGatedRes: return run.fused_linear_gated_res();
+        case SdGraphSegment::Kind::FusedAdaLnLinearGlu: return run.fused_adaln_linear_glu();
+        case SdGraphSegment::Kind::BatchedLinear2D: return run.batched_linear();
+        case SdGraphSegment::Kind::BatchedMlpBlock: return run.batched_mlp_block();
+        case SdGraphSegment::Kind::FusedViTBlock: return run.fused_vit_block();
+        case SdGraphSegment::Kind::AudioConv1D: return run.audio_conv1d();
+        case SdGraphSegment::Kind::ConvTranspose1D: return run.conv_transpose_1d();
+        case SdGraphSegment::Kind::Snake1D: return run.snake_1d();
+        case SdGraphSegment::Kind::Activation1D: return run.activation_1d();
     }
     return false;
 }

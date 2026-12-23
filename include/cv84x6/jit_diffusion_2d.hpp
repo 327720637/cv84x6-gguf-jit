@@ -577,6 +577,177 @@ Conv2dScratchPlan plan_conv2d_scratch(const Conv2dConfig& cfg);
 
 // Convert GGML Conv2D kernel [KW, KH, IC, OC] (F32/F16/BF16) -> tap-major [OC_pad, K_pad] BF16
 // where K_pad = align_up(KH * KW * IC, k_align), column idx = (ky * KW + kx) * IC + ic.
+// ----------------------------------------------------------------------------
+// 13. 1/2/4-Core Generic 1D Convolution (NCL [N, IC, L_in] -> [N, OC, L_out] BF16)
+//     Arbitrary IC >= 1, OC >= 1, K >= 1, stride, pad_left/right, dilation,
+//     arbitrary L_in/L_out (tiled <= 4096 so L > 65535 is safe!), optional F32 bias,
+//     optional output clamp [clamp_min, clamp_max].
+// ----------------------------------------------------------------------------
+struct AudioConv1dConfig {
+    uint32_t N = 1;
+    uint32_t IC = 64;
+    uint32_t L_in = 128;
+    uint32_t OC = 64;
+    uint32_t K = 7;
+    uint32_t stride = 1;
+    uint32_t pad_left = 3;
+    uint32_t pad_right = 3;
+    uint32_t dil = 1;
+    bool has_bias = false;
+    bool clamp_output = false;
+    float clamp_min = -1.0f;
+    float clamp_max = 1.0f;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint8_t tag_scratch = 17;
+    uint8_t tag_weight = 19;
+    uint8_t tag_bias = 18;
+
+    uint64_t offset_in = 0;          // [N, IC, L_in] BF16
+    uint64_t offset_out = 0;         // [N, OC, L_out] BF16
+    uint64_t offset_nlc_in = 0;      // [N, L_in, IC_nhwc] BF16 scratch
+    uint64_t offset_im2col = 0;      // [tile_ol, k_pad] BF16 scratch
+    uint64_t offset_nlc_out = 0;     // [N, L_out, oc_pad] BF16 scratch
+    uint64_t offset_weight = 0;      // [oc_pad, k_pad] BF16 repacked
+    uint64_t offset_bias = 0;        // [oc_pad] F32
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+struct AudioConv1dScratchPlan {
+    uint32_t L_out = 0;
+    uint32_t k_raw = 0;
+    uint32_t k_pad = 0;
+    uint32_t oc_pad = 0;
+    uint32_t tile_ol = 0;
+    bool skip_im2col = false;
+    uint64_t nlc_in_bytes = 0;
+    uint64_t im2col_bytes = 0;
+    uint64_t nlc_out_bytes = 0;
+    uint64_t total_scratch_bytes = 0;
+};
+
+// ----------------------------------------------------------------------------
+// 14. 1/2/4-Core Generic 1D Transposed Convolution via Polyphase Decomposition
+//     Input:  [N, IC, L_in] BF16 -> Output: [N, OC, L_out] BF16
+//     where L_raw = (L_in - 1) * stride + K, L_out = L_raw - crop_left - crop_right.
+//     Repacks weight [K, OC, IC] -> [align_up(OC * stride, 16), align_up(M_sub * IC, 16)] BF16
+//     (M_sub = ceil(K / stride)), executes ONE 4-core BF16 GEMM + 4-core polyphase rearrange+crop!
+// ----------------------------------------------------------------------------
+struct ConvTranspose1dConfig {
+    uint32_t N = 1;
+    uint32_t IC = 64;
+    uint32_t L_in = 128;
+    uint32_t OC = 32;
+    uint32_t K = 4;
+    uint32_t stride = 2;
+    uint32_t crop_left = 1;
+    uint32_t crop_right = 1;
+    bool has_bias = false;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint8_t tag_scratch = 17;
+    uint8_t tag_weight = 19;
+    uint8_t tag_bias = 18;
+
+    uint64_t offset_in = 0;          // [N, IC, L_in] BF16
+    uint64_t offset_out = 0;         // [N, OC, L_out] BF16
+    uint64_t offset_nlc_in = 0;      // [N, L_in, IC] BF16 scratch
+    uint64_t offset_poly_in = 0;     // [tile_q, k_pad] BF16 scratch
+    uint64_t offset_poly_out = 0;    // [tile_q, oc_total_pad] BF16 scratch
+    uint64_t offset_weight = 0;      // [oc_total_pad, k_pad] BF16 repacked
+    uint64_t offset_bias = 0;        // [oc_total_pad] F32 (bias[oc] repeated stride times)
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+struct ConvTranspose1dScratchPlan {
+    uint32_t L_raw = 0;
+    uint32_t L_out = 0;
+    uint32_t M_sub = 0;
+    uint32_t Q = 0;
+    uint32_t k_pad = 0;
+    uint32_t oc_total_pad = 0;
+    uint32_t tile_q = 0;
+    uint64_t nlc_in_bytes = 0;
+    uint64_t poly_in_bytes = 0;
+    uint64_t poly_out_bytes = 0;
+    uint64_t total_scratch_bytes = 0;
+};
+
+// ----------------------------------------------------------------------------
+// 15. 1/2/4-Core 1D Snake / SnakeBeta Activation (NCL [N, C, L] BF16):
+//       out[n, c, l] = x[n, c, l] + sin(x[n, c, l] * alpha_eff[c])^2 * inv_beta_eff[c]
+//     where alpha_eff/inv_beta_eff are precomputed FP32 per-channel vectors
+//     (e.g., alpha_eff = exp(alpha), inv_beta_eff = 1/(exp(beta)+eps) for SnakeBeta1D,
+//      or alpha_eff = alpha, inv_beta_eff = 1/(alpha+eps) for AudioSnake1D).
+// ----------------------------------------------------------------------------
+struct Snake1dConfig {
+    uint32_t N = 1;
+    uint32_t C = 64;
+    uint32_t L = 256;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint8_t tag_aux = 18;
+
+    uint64_t offset_in = 0;          // [N, C, L] BF16
+    uint64_t offset_out = 0;         // [N, C, L] BF16
+    uint64_t offset_alpha = 0;       // [C] F32 (effective alpha)
+    uint64_t offset_inv_beta = 0;    // [C] F32 (effective 1/(beta+eps))
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 16. 1/2/4-Core Fused Anti-Aliased Activation1D (NCL [N, C, L] BF16):
+//     Fuses replicate_pad(5,5) -> 2x polyphase up_filter[12] -> slice(15,-15)
+//     -> FP32 SnakeBeta1D -> replicate_pad(5,6) -> stride-2 down_filter[12]
+//     entirely in LMEM in a SINGLE launch with zero intermediate 2x DDR buffer!
+//     aux slab contains:
+//       offset_alpha:    [C] F32 (exp(alpha))
+//       offset_inv_beta: [C] F32 (1/(exp(beta)+eps))
+//       offset_filters:  [24] F32 = { 2*up[1], 2*up[3], 2*up[5], 2*up[7], 2*up[9], 2*up[11],
+//                                     2*up[0], 2*up[2], 2*up[4], 2*up[6], 2*up[8], 2*up[10],
+//                                     dn[0], dn[2], dn[4], dn[6], dn[8], dn[10],
+//                                     dn[1], dn[3], dn[5], dn[7], dn[9], dn[11] }
+// ----------------------------------------------------------------------------
+struct Activation1dConfig {
+    uint32_t N = 1;
+    uint32_t C = 64;
+    uint32_t L = 256;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint8_t tag_aux = 18;
+
+    uint64_t offset_in = 0;          // [N, C, L] BF16
+    uint64_t offset_out = 0;         // [N, C, L] BF16
+    uint64_t offset_alpha = 0;       // [C] F32
+    uint64_t offset_inv_beta = 0;    // [C] F32
+    uint64_t offset_filters = 0;     // [24] F32 packed polyphase filter taps
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+AudioConv1dScratchPlan plan_audio_conv1d_scratch(const AudioConv1dConfig& cfg);
+ConvTranspose1dScratchPlan plan_conv_transpose_1d_scratch(const ConvTranspose1dConfig& cfg);
+
+void repack_conv_transpose_1d_weight_f32_to_bf16(const float* src_ggml, // [K, OC, IC]
+                                                 uint32_t K, uint32_t OC, uint32_t IC,
+                                                 uint32_t stride, uint32_t k_pad,
+                                                 uint32_t oc_total_pad,
+                                                 std::vector<uint16_t>& out_bf16);
+
+void pack_activation_1d_filters_f32(const float* up_filter_12, const float* down_filter_12,
+                                    std::vector<float>& out_24);
+
 void repack_conv2d_weight_f32_to_bf16(const float* src_ggml,
                                       uint32_t KW, uint32_t KH, uint32_t IC, uint32_t OC,
                                       uint32_t k_pad, uint32_t oc_pad,
@@ -627,6 +798,10 @@ uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg)
 uint32_t emit_transpose_hsd_4core(MultiCoreCmdBuffer& cmd_buf, const TransposeHsdConfig& cfg);
 uint32_t emit_concat_dim2_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim2Config& cfg);
 uint32_t emit_concat_dim0_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim0Config& cfg);
+uint32_t emit_audio_conv1d_4core(MultiCoreCmdBuffer& cmd_buf, const AudioConv1dConfig& cfg);
+uint32_t emit_conv_transpose_1d_4core(MultiCoreCmdBuffer& cmd_buf, const ConvTranspose1dConfig& cfg);
+uint32_t emit_snake_1d_4core(MultiCoreCmdBuffer& cmd_buf, const Snake1dConfig& cfg);
+uint32_t emit_activation_1d_4core(MultiCoreCmdBuffer& cmd_buf, const Activation1dConfig& cfg);
 
 // ============================================================================
 // Pure FP32 CPU Reference Functions (for Host unit tests & G3 verification)
@@ -694,5 +869,32 @@ std::vector<float> cpu_ref_upsample_2d_nchw(const std::vector<float>& x_nchw,
                                             uint32_t OH, uint32_t OW,
                                             UpsampleMode2d mode,
                                             bool align_corners = false);
+
+std::vector<float> cpu_ref_conv1d_ncl(const std::vector<float>& x_ncl,
+                                      const std::vector<float>& w_ggml, // [K, IC, OC]
+                                      const float* bias,
+                                      uint32_t N, uint32_t IC, uint32_t L_in,
+                                      uint32_t OC, uint32_t K,
+                                      uint32_t stride, uint32_t pad_left, uint32_t pad_right,
+                                      uint32_t dil = 1,
+                                      bool clamp_output = false,
+                                      float clamp_min = -1.0f, float clamp_max = 1.0f);
+
+std::vector<float> cpu_ref_conv_transpose_1d_ncl(const std::vector<float>& x_ncl,
+                                                 const std::vector<float>& w_ggml, // [K, OC, IC]
+                                                 const float* bias,
+                                                 uint32_t N, uint32_t IC, uint32_t L_in,
+                                                 uint32_t OC, uint32_t K,
+                                                 uint32_t stride,
+                                                 uint32_t crop_left, uint32_t crop_right);
+
+std::vector<float> cpu_ref_snake_1d_ncl(const std::vector<float>& x_ncl,
+                                        const float* alpha_eff, const float* inv_beta_eff,
+                                        uint32_t N, uint32_t C, uint32_t L);
+
+std::vector<float> cpu_ref_activation_1d_ncl(const std::vector<float>& x_ncl,
+                                             const float* alpha_eff, const float* inv_beta_eff,
+                                             const float* up_filter_12, const float* down_filter_12,
+                                             uint32_t N, uint32_t C, uint32_t L);
 
 } // namespace cv84x6

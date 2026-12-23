@@ -767,26 +767,34 @@ ggml_status im2col_fallback(const ggml_tensor* node) {
     const int64_t OH = is_2d ? node->ne[2] : 1;
     const int64_t OW = node->ne[1];
     const int64_t CH = IC * KH * KW;
-    std::vector<float> out(static_cast<size_t>(N * OH * OW * CH), 0.0f);
-    for (int64_t in = 0; in < N; ++in) {
-        for (int64_t oy = 0; oy < OH; ++oy) {
-            for (int64_t ox = 0; ox < OW; ++ox) {
-                float* dst = out.data() + static_cast<size_t>(((in * OH + oy) * OW + ox) * CH);
-                size_t idx = 0;
-                for (int64_t ic = 0; ic < IC; ++ic) {
-                    const float* src_ic = img.data() + static_cast<size_t>((in * IC + ic) * IH * IW);
-                    for (int64_t ky = 0; ky < KH; ++ky) {
-                        const int64_t iy = is_2d ? (oy * s1 + ky * d1 - p1) : 0;
-                        for (int64_t kx = 0; kx < KW; ++kx) {
-                            const int64_t ix = ox * s0 + kx * d0 - p0;
-                            dst[idx++] = (iy >= 0 && iy < IH && ix >= 0 && ix < IW)
-                                             ? src_ic[static_cast<size_t>(iy * IW + ix)]
-                                             : 0.0f;
-                        }
+    const size_t total_patches = static_cast<size_t>(N * OH * OW);
+    std::vector<float> out(total_patches * static_cast<size_t>(CH), 0.0f);
+    auto run_patches = [&](size_t p_begin, size_t p_end) {
+        for (size_t p = p_begin; p < p_end; ++p) {
+            const int64_t ox = static_cast<int64_t>(p % static_cast<size_t>(OW));
+            const size_t t1 = p / static_cast<size_t>(OW);
+            const int64_t oy = static_cast<int64_t>(t1 % static_cast<size_t>(OH));
+            const int64_t in = static_cast<int64_t>(t1 / static_cast<size_t>(OH));
+            float* dst = out.data() + p * static_cast<size_t>(CH);
+            size_t idx = 0;
+            for (int64_t ic = 0; ic < IC; ++ic) {
+                const float* src_ic = img.data() + static_cast<size_t>((in * IC + ic) * IH * IW);
+                for (int64_t ky = 0; ky < KH; ++ky) {
+                    const int64_t iy = is_2d ? (oy * s1 + ky * d1 - p1) : 0;
+                    for (int64_t kx = 0; kx < KW; ++kx) {
+                        const int64_t ix = ox * s0 + kx * d0 - p0;
+                        dst[idx++] = (iy >= 0 && iy < IH && ix >= 0 && ix < IW)
+                                         ? src_ic[static_cast<size_t>(iy * IW + ix)]
+                                         : 0.0f;
                     }
                 }
             }
         }
+    };
+    if (total_patches >= 64u) {
+        g_thread_pool().parallel_for(total_patches, 16u, run_patches, detail::WorkerPool::host_workers());
+    } else {
+        run_patches(0u, total_patches);
     }
     store_f32_to_tensor(node, out);
     return GGML_STATUS_SUCCESS;

@@ -33,6 +33,10 @@ struct SegmentRun {
     // 2D/1D Convolution / Spatial (sd_convolution.cpp)
     bool conv();
     bool conv1d_gemm();
+    bool audio_conv1d();
+    bool conv_transpose_1d();
+    bool snake_1d();
+    bool activation_1d();
     bool group_norm();
     bool resnet();
     bool upsample();
@@ -55,6 +59,12 @@ struct SegmentRun {
     bool fused_linear_residual();
     bool fused_adaln_linear();
     bool fused_linear_norm_gated_res();
+    bool fused_norm_linear(bool with_glu);
+    bool fused_linear_gated_res();
+    bool fused_adaln_linear_glu();
+    bool batched_linear();
+    bool batched_mlp_block();
+    bool fused_vit_block();
 };
 
 } // namespace cv84x6::backend::sd_exec

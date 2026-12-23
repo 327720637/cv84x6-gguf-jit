@@ -50,6 +50,7 @@ struct SegmentPlanner {
     int n_nodes;
     std::unordered_map<const ggml_tensor*, int> idx_of;
     std::unordered_map<const ggml_tensor*, int> uses;
+    std::unordered_map<const ggml_tensor*, std::vector<int>> consumers;
     std::vector<uint8_t> claimed;
     std::vector<SdGraphSegment> raw_segs;
 
@@ -68,6 +69,8 @@ struct SegmentPlanner {
     void claim(SdGraphSegment& seg, std::vector<int>& owned);
 
     // Core structural matchers (sd_plan.cpp)
+    void match_activation_or_snake_1d(int i, const ggml_tensor* n);
+    void match_conv_transpose_1d(int i, const ggml_tensor* n);
     void match_conv(int i, const ggml_tensor* n);
     void match_group_norm(int i, const ggml_tensor* n);
     void match_upscale(int i, const ggml_tensor* n);
