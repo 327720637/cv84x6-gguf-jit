@@ -764,7 +764,7 @@ TEST_CASE(dynamic_load_plugin_via_ggml_backend_path) {
     ggml_backend_free(backend);
 }
 
-TEST_CASE(stats_distinguish_graph_fallback_from_cpu_nodes) {
+static ggml_backend_t backend_with_stats() {
     auto dev = ggml_backend_dev_by_name("CV84X6");
     ASSERT_TRUE(dev);
     const char* old = std::getenv("CV84X6_GGML_STATS");
@@ -774,6 +774,30 @@ TEST_CASE(stats_distinguish_graph_fallback_from_cpu_nodes) {
     if (old) setenv("CV84X6_GGML_STATS", saved.c_str(), 1);
     else unsetenv("CV84X6_GGML_STATS");
     ASSERT_TRUE(backend);
+    return backend;
+}
+
+static std::string collect_stats(ggml_backend_t backend) {
+    // Only the destructor prints the final per-backend counters.
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    const int saved_err = dup(STDERR_FILENO);
+    ASSERT_TRUE(saved_err >= 0);
+    ASSERT_EQ(dup2(fds[1], STDERR_FILENO), STDERR_FILENO);
+    close(fds[1]);
+    ggml_backend_free(backend);
+    std::fflush(stderr);
+    ASSERT_EQ(dup2(saved_err, STDERR_FILENO), STDERR_FILENO);
+    close(saved_err);
+    char log[4096]{};
+    const auto count = read(fds[0], log, sizeof(log) - 1);
+    close(fds[0]);
+    ASSERT_TRUE(count > 0);
+    return log;
+}
+
+TEST_CASE(stats_distinguish_graph_fallback_from_cpu_nodes) {
+    auto backend = backend_with_stats();
     auto* ctx = ggml_init({1024 * 1024, nullptr, true});
     auto* src = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 8);
     auto* view = ggml_view_1d(ctx, src, 4, sizeof(float));
@@ -794,28 +818,100 @@ TEST_CASE(stats_distinguish_graph_fallback_from_cpu_nodes) {
     ggml_backend_buffer_free(buffer);
     ggml_free(ctx);
 
-    // Only the destructor prints the final per-backend counters.
-    int fds[2];
-    ASSERT_EQ(pipe(fds), 0);
-    const int saved_err = dup(STDERR_FILENO);
-    ASSERT_TRUE(saved_err >= 0);
-    ASSERT_EQ(dup2(fds[1], STDERR_FILENO), STDERR_FILENO);
-    close(fds[1]);
-    ggml_backend_free(backend);
-    std::fflush(stderr);
-    ASSERT_EQ(dup2(saved_err, STDERR_FILENO), STDERR_FILENO);
-    close(saved_err);
-    char log[1024]{};
-    const auto count = read(fds[0], log, sizeof(log) - 1);
-    close(fds[0]);
-    ASSERT_TRUE(count > 0);
-    const std::string stats(log);
+    const auto stats = collect_stats(backend);
     ASSERT_TRUE(stats.find("graphs=1 llm_fused=0 mtp_fused=0 vit_fused=0 fallback=1 ") != std::string::npos);
     ASSERT_TRUE(stats.find(" host_mock_matched=0 cpu_fallback_ops=2 ") != std::string::npos);
 #ifdef CV84X6_ENABLE_BMLIB
     ASSERT_TRUE(stats.find(" mode=npu ") != std::string::npos);
 #else
     ASSERT_TRUE(stats.find(" mode=host_mock ") != std::string::npos);
+#endif
+}
+
+TEST_CASE(output_indices_precede_state_writes_and_follow_cache_inputs) {
+    auto backend = backend_with_stats();
+    auto* ctx = ggml_init({2 * 1024 * 1024, nullptr, true});
+    auto* prefix = ggml_new_graph_custom(ctx, 256, false);
+    constexpr int h = 256, d = 64, heads = h / d, m = 8, kv = 64;
+    auto* state = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, h, m);
+    auto* x = ggml_scale_inplace(ctx, state, 2.0f); // replaying the prefix doubles it again
+    auto* norm = ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h));
+    auto* positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, m);
+    auto* indices = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, m);
+    auto* mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, kv, m);
+    auto project = [&](int n) {
+        return ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, h, n), norm);
+    };
+    auto rope = [&](ggml_tensor* a) {
+        return ggml_rope_ext(ctx, a, positions, nullptr, d, GGML_ROPE_TYPE_NEOX, 0, 10000, 1, 0, 1, 32, 1);
+    };
+    auto cache = [&](ggml_tensor* a) {
+        auto* b = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, h, kv, 1);
+        ggml_build_forward_expand(prefix, ggml_set_rows(ctx, b, ggml_reshape_2d(ctx, a, h, m), indices));
+        return ggml_permute(ctx, ggml_reshape_3d(ctx, b, d, heads, kv), 0, 2, 1, 3);
+    };
+    auto* qg = project(2 * h);
+    auto* q = ggml_view_3d(ctx, qg, d, heads, m, 2 * d * sizeof(float), qg->nb[1], 0);
+    auto* gate = ggml_view_3d(ctx, qg, d, heads, m, q->nb[1], q->nb[2], d * sizeof(float));
+    auto* k = cache(rope(ggml_reshape_3d(ctx, project(h), d, heads, m)));
+    auto* v = cache(project(h));
+    auto* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, rope(q), 0, 2, 1, 3), k, v, mask, 0.125f, 0, 0);
+    auto* gated = ggml_mul(ctx, ggml_reshape_3d(ctx, fa, d, heads, m), ggml_sigmoid(ctx, gate));
+    auto* source = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 4);
+    auto* ids = ggml_view_1d(ctx, source, 2, 0);
+    auto* other = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 2);
+    auto* selected = ggml_get_rows(ctx, ggml_reshape_2d(ctx, gated, h, m), ids);
+    SelectionTail tail{ctx, prefix, x, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, h, h)};
+    auto* graph = tail.build(selected, ids, nullptr, nullptr);
+    MatchedLlmGraph plan;
+    ASSERT_TRUE(match_transformer_llm_graph(graph, plan));
+    ASSERT_EQ(plan.input_embd, x);
+
+    // Compute-buffer projections intentionally lack repacked metadata.
+    // A device executor must decline them without replaying the prefix.
+    auto buffer = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    ASSERT_TRUE(buffer);
+    ggml_backend_buffer_clear(buffer, 0);
+    const int64_t slots[m] = {0, 1, 2, 3, 4, 5, 6, 7};
+    ggml_backend_tensor_set(indices, slots, 0, sizeof(slots));
+    auto run = [&](int32_t second, bool valid) {
+        const int32_t rows[] = {3, second, 7, 1};
+        const float one = 1.0f;
+        const uint16_t marker = 0x3c00;
+        ggml_backend_tensor_set(source, rows, 0, sizeof(rows));
+        ggml_backend_tensor_set(state, &one, 0, sizeof(one));
+        ggml_backend_tensor_set(k->view_src, &marker, 0, sizeof(marker));
+        const auto status = ggml_backend_graph_compute(backend, graph);
+        ASSERT_EQ(status, valid ? GGML_STATUS_SUCCESS : GGML_STATUS_FAILED);
+        float after;
+        uint16_t key;
+        ggml_backend_tensor_get(state, &after, 0, sizeof(after));
+        ggml_backend_tensor_get(k->view_src, &key, 0, sizeof(key));
+        ASSERT_EQ(after, valid ? 2.0f : one);
+        ASSERT_EQ(key, valid ? 0u : marker);
+    };
+    run(7, true);
+    run(-1, false);
+    run(m, false);
+    run(3, true);
+    ids->view_offs = sizeof(int32_t);
+    ids->data = static_cast<char*>(source->data) + ids->view_offs;
+    run(1, true); // new contiguous range
+    ids->nb[0] *= 2;
+    run(1, true); // strided, must rematch and decline
+    ids->nb[0] /= 2;
+    selected->src[1] = other;
+    run(1, true); // only one branch changed its index source
+    selected->src[1] = ids;
+    run(-1, false); // return to the paired graph after the unfused runs
+    ggml_backend_buffer_free(buffer);
+    ggml_free(ctx);
+    const auto stats = collect_stats(backend);
+#ifdef CV84X6_ENABLE_BMLIB
+    // A failed weight binding must not be cached as a usable device plan.
+    ASSERT_TRUE(stats.find(" cgraph_hits=0 ") != std::string::npos);
+#else
+    ASSERT_TRUE(stats.find(" cgraph_hits=4 ") != std::string::npos);
 #endif
 }
 

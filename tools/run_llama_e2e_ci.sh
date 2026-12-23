@@ -6,6 +6,7 @@ set -euo pipefail
 # Fixed CI contract:
 #   Inputs (env vars or CLI flags):
 #     LLAMA_BUILD_DIR   - path to built upstream llama.cpp (containing bin/llama-cli, etc.)
+#     LLAMA_CPP_DIR     - upstream source for the logits probe (provided by CI)
 #     CV84X6_BUILD_DIR  - path to built cv84x6-gguf-jit (containing libggml-cv84x6.so;
 #                         auto-probes build-rel / build-host / build if unset)
 #
@@ -150,6 +151,22 @@ print(f"  {sys.argv[1].split('/')[-1]}: {total} graphs ran without LLM fusion")
 PY
 done
 echo "[PASS] G4.2 Dense F32 alpha, beta and both safely fell back"
+
+# The upstream headers are available in CI. Keep binary-only invocations working.
+if [[ -n "${LLAMA_CPP_DIR:-}" ]]; then
+    "${CXX:-c++}" -std=c++17 -Wall -Wextra -Werror \
+        -I"${LLAMA_CPP_DIR}/include" -I"${LLAMA_CPP_DIR}/ggml/include" \
+        "${REPO_ROOT}/tests/test_ggml_logits_readback.cpp" -L"${LLAMA_BIN}" \
+        -lllama -lggml -lggml-base -o "${TMP_DIR}/test_logits"
+    for topo in hybrid_gdn_fa_q8 mixed_dense_moe; do
+        log="${TMP_DIR}/${topo}_logits.log"
+        GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+            timeout -k 5 120 "${TMP_DIR}/test_logits" "${TMP_DIR}/models/${topo}.gguf" "${LLAMA_BIN}" \
+                > "${log}.out" 2> "${log}" || { tail -n 25 "${log}" >&2; exit 1; }
+        check_host_match "${topo}/logits" "${log}"
+    done
+    echo "[PASS] G4.2 Selected logits match full outputs byte for byte"
+fi
 
 # Step 3: Cross-request determinism on dense_gqa (two independent greedy runs must match byte-for-byte)
 echo "--- [G4.3] Cross-request greedy determinism ---"

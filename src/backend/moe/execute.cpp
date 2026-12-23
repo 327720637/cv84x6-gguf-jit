@@ -14,12 +14,12 @@ ggml_status execute_matched_moe_llm_graph(BackendContext& ctx, const MatchedLlmG
     if (!wbuf0) return GGML_STATUS_FAILED;
     MoeLayers layers;
     LlmBatch batch;
-    if (!layers.resolve(ctx, g, wbuf0, batch) || !batch.prepare_attention(ctx, g)) {
+    if (!layers.resolve(ctx, g, wbuf0, batch) || !batch.prepare_attention(ctx, g) ||
+        !batch.prepare_outputs(ctx, g) || (!ctx.use_stage_in_ion && !batch.input.prepare(ctx, g))) {
         return GGML_STATUS_FAILED;
     }
 
-    // Bind the auxiliary weights and recover recurrent history before
-    // staging input. No addresses from this graph are kept in the matcher.
+    // Recover recurrent history only after the inputs and output rows are ready.
     const MoeAuxPack& aux = ensure_moe_aux_pack(wbuf0, *rt, g);
     RecurrentBatch state;
     if (!state.prepare(ctx, rt, batch.rec_buf, g, batch.first_gdn, batch.n_gdn_layers, batch.gdn_conv_dim)) {
@@ -33,9 +33,6 @@ ggml_status execute_matched_moe_llm_graph(BackendContext& ctx, const MatchedLlmG
     request.gdn_conv4_run_base = state.gdn_conv4_base + uint64_t(state.gdn_rs_head) * state.gdn_conv4_slot_bytes;
     request.gdn_rec_run_base = (batch.rec_buf ? batch.rec_buf->base_addr : 0ULL)
                                + uint64_t(state.gdn_rs_head) * state.gdn_rec_slot_bytes;
-    if ((!ctx.use_stage_in_ion && !batch.input.prepare(ctx, g)) || !batch.prepare_outputs(ctx, g)) {
-        return GGML_STATUS_FAILED;
-    }
     batch.prepare_rope(ctx, layers.rotary_dim);
     ctx.begin_logits_generation();
     return request.run();
