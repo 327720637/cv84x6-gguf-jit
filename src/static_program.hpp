@@ -15,6 +15,7 @@ namespace cv84x6::detail {
 struct StaticProgramLayout {
     MultiFullnetRequest request;
     size_t bytes = 0;
+    size_t cdma_bytes = 0;
 
     explicit StaticProgramLayout(const MultiCoreCmdBuffer& cmd)
         : StaticProgramLayout(std::array<const MultiCoreCmdBuffer*, 1>{&cmd}) {}
@@ -55,6 +56,25 @@ struct StaticProgramLayout {
             request.bdc_cmd_addrs[c] = place(bdc);
             request.gdma_cmd_addrs[c] = place(gdma);
         }
+
+        // Optional CDMA port-0 stream (placed page-aligned at end of storage).
+        size_t cdma_groups = 0;
+        for (const auto* cmd : groups) {
+            if (cmd->has_cdma()) {
+                ++cdma_groups;
+                if (cdma_groups > 1u) {
+                    throw std::invalid_argument(
+                        "StaticProgramLayout: CDMA stream only supported in single-group program");
+                }
+                const auto& cdma = cmd->cdma();
+                if (!cdma.finalized() || cdma.size() == 0 || (cdma.size() % kCmdAlignBytes) != 0) {
+                    throw std::invalid_argument("StaticProgramLayout: unfinalized CDMA stream");
+                }
+                cdma_bytes = cdma.size();
+                request.cdma_cmd_addrs[0] = place(cdma_bytes);
+                request.cdma_cmd_nums[0] = cdma.cmd_count();
+            }
+        }
     }
 
     void copy_to(const MultiCoreCmdBuffer& cmd, uint8_t* dst) const {
@@ -65,6 +85,22 @@ struct StaticProgramLayout {
     void copy_to(const Groups& groups, uint8_t* dst) const {
         for (uint32_t c = 0; c < request.num_cores; ++c)
             copy_core_to(groups, dst, c, [](size_t, const CoreCmdStream&, uint8_t*) {});
+        copy_cdma_to(groups, dst);
+    }
+
+    template<class Groups>
+    void copy_cdma_to(const Groups& groups, uint8_t* dst) const {
+        if (cdma_bytes == 0u) return;
+        if (!dst) throw std::invalid_argument("invalid CDMA copy dst");
+        for (const auto* cmd : groups) {
+            if (cmd && cmd->has_cdma()) {
+                if (cmd->cdma().size() != cdma_bytes) {
+                    throw std::invalid_argument("CDMA command stream size changed");
+                }
+                std::memcpy(dst + request.cdma_cmd_addrs[0], cmd->cdma().data(), cdma_bytes);
+                return;
+            }
+        }
     }
 
     // The four destination streams are disjoint. A caller may copy and
@@ -103,6 +139,8 @@ struct StaticProgram {
         out.bdc_cmd_addrs = request.bdc_cmd_addrs;
         out.gdma_cmd_addrs = request.gdma_cmd_addrs;
         out.cmd_groups = request.cmd_groups;
+        out.cdma_cmd_addrs = request.cdma_cmd_addrs;
+        out.cdma_cmd_nums = request.cdma_cmd_nums;
     }
 
     static std::shared_ptr<const StaticProgram> share(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
@@ -135,6 +173,9 @@ struct StaticProgram {
         if (dst) {
             pool.run_ncore(rt.num_cores(), [&](uint32_t c) {
                 layout.copy_core_to(groups, dst, c, relocate);
+                if (c + 1 == rt.num_cores()) {
+                    layout.copy_cdma_to(groups, dst);
+                }
                 const auto first = layout.request.bdc_cmd_addrs[c];
                 const auto last = c + 1 == rt.num_cores()
                     ? layout.bytes : layout.request.bdc_cmd_addrs[c + 1u];
@@ -161,6 +202,7 @@ private:
             for (uint32_t c = 0; c < layout.request.num_cores; ++c) {
                 layout.copy_core_to(groups, dst, c, relocate);
             }
+            layout.copy_cdma_to(groups, dst);
             prog.storage.flush(0, layout.bytes);
             prog.storage.unmap();
         } else {
@@ -227,6 +269,16 @@ private:
             }
             flush_stage(gdma_off);
         }
+
+        if (layout.cdma_bytes > 0u) {
+            for (const auto* cmd : groups) {
+                if (cmd && cmd->has_cdma()) {
+                    storage.upload(cmd->cdma().data(), cmd->cdma().size(),
+                                   layout.request.cdma_cmd_addrs[0]);
+                    break;
+                }
+            }
+        }
     }
 
     static StaticProgram finish_program(StaticProgram prog, MultiFullnetRequest req) {
@@ -234,6 +286,11 @@ private:
         for (uint32_t c = 0; c < prog.request.num_cores; ++c) {
             prog.request.bdc_cmd_addrs[c] += prog.storage.device_addr();
             prog.request.gdma_cmd_addrs[c] += prog.storage.device_addr();
+        }
+        for (size_t k = 0; k < 2u; ++k) {
+            if (prog.request.cdma_cmd_nums[k] > 0u) {
+                prog.request.cdma_cmd_addrs[k] += prog.storage.device_addr();
+            }
         }
         return prog;
     }

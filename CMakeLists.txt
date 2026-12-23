@@ -35,6 +35,7 @@ set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 # Core library: pure C++17, zero external dependencies (ISA encoder, GGUF parser/repacker, JIT generators)
 add_library(cv84x6_core STATIC
     src/isa.cpp
+    src/jit_c2c.cpp
     src/gguf.cpp
     src/jit_matmul.cpp
     src/jit_ops.cpp
@@ -81,6 +82,7 @@ if(CV84X6_ENABLE_BMLIB)
         cv84x6_core
         bmlib
         pthread
+        ${CMAKE_DL_LIBS}
     )
     target_compile_options(cv84x6_runtime PRIVATE
         -Wall -Wextra -Wpedantic
@@ -128,7 +130,8 @@ if(CV84X6_BUILD_TESTS)
     # fault-injection symbols into cv84x6_runtime or the loadable backend.
     add_executable(test_runtime_fault_inject tests/test_runtime_fault_inject.cpp src/runtime.cpp)
     target_include_directories(test_runtime_fault_inject PRIVATE packaging/ci_bmlib_stub/include)
-    target_link_libraries(test_runtime_fault_inject PRIVATE cv84x6_core)
+    target_link_libraries(test_runtime_fault_inject PRIVATE cv84x6_core ${CMAKE_DL_LIBS})
+    set_target_properties(test_runtime_fault_inject PROPERTIES ENABLE_EXPORTS ON)
     target_compile_options(test_runtime_fault_inject PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_runtime_fault_inject COMMAND test_runtime_fault_inject)
 
@@ -140,6 +143,18 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_isa PRIVATE cv84x6_core)
     target_compile_options(test_isa PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_isa COMMAND test_isa)
+
+    add_executable(test_c2c_allreduce
+        tests/isa_verifier.cpp
+        tests/test_c2c_allreduce.cpp
+    )
+    target_include_directories(test_c2c_allreduce PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/src
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests
+    )
+    target_link_libraries(test_c2c_allreduce PRIVATE cv84x6_core)
+    target_compile_options(test_c2c_allreduce PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_c2c_allreduce COMMAND test_c2c_allreduce)
 
     add_executable(test_gguf tests/test_gguf.cpp)
     target_link_libraries(test_gguf PRIVATE cv84x6_core)

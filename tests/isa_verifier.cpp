@@ -62,12 +62,29 @@ inline uint32_t bdc_size_for_type(uint8_t tsk_typ, BdcKind& kind) {
 
 inline uint32_t gdma_size_for_type(uint8_t cmd_type, GdmaKind& kind) {
     switch (cmd_type) {
-        case 0:  kind = GdmaKind::Tensor; return DmaTensorDesc::kSize;
-        case 1:  kind = GdmaKind::Matrix; return DmaMatrixDesc::kSize;
-        case 6:  kind = GdmaKind::Sys;    return DmaSysDesc::kSize;
-        case 7:  kind = GdmaKind::Gather; return DmaGatherDesc::kSize;
+        case 0:  kind = GdmaKind::Tensor;  return DmaTensorDesc::kSize;
+        case 1:  kind = GdmaKind::Matrix;  return DmaMatrixDesc::kSize;
+        case 3:  kind = GdmaKind::General; return DmaGeneralDesc::kSize;
+        case 6:  kind = GdmaKind::Sys;     return DmaSysDesc::kSize;
+        case 7:  kind = GdmaKind::Gather;  return DmaGatherDesc::kSize;
         default: kind = GdmaKind::Unknown; return 0u;
     }
+}
+
+inline uint32_t cdma_size_for_type(uint8_t cmd_type, CdmaKind& kind) {
+    switch (cmd_type) {
+        case 0:  kind = CdmaKind::Send;    return CdmaSendDesc::kSize;
+        case 4:  kind = CdmaKind::Recv;    return CdmaRecvDesc::kSize;
+        case 7:  kind = CdmaKind::Sys;     return CdmaSysDesc::kSize;
+        default: kind = CdmaKind::Unknown; return 0u;
+    }
+}
+
+inline bool is_l2_sram_span_valid(uint64_t addr, uint64_t n_bytes) {
+    if (n_bytes == 0ULL) return true;
+    if (addr < kL2SramBaseAddr) return false;
+    const uint64_t rel = addr - kL2SramBaseAddr;
+    return rel <= kL2SramSizeBytes && n_bytes <= (kL2SramSizeBytes - rel);
 }
 
 inline uint32_t eu_elems_from_bits(uint32_t bits) {
@@ -628,6 +645,31 @@ bool decode_gdma_stream(const uint8_t* data, size_t size,
                 d.default_lanemask2 = static_cast<uint32_t>(read_bits(p, sz, 736, 32));
                 break;
             }
+            case GdmaKind::General: {
+                auto& d = dec.general;
+                d.intr_en = static_cast<uint8_t>(read_bits(p, sz, 0, 1));
+                d.stride_enable = static_cast<uint8_t>(read_bits(p, sz, 1, 1));
+                d.nchw_copy = static_cast<uint8_t>(read_bits(p, sz, 2, 1));
+                d.cmd_short = static_cast<uint8_t>(read_bits(p, sz, 3, 1));
+                d.cmd_type = cmd_type;
+                d.sp_func = sp_func;
+                d.fill_constant_en = static_cast<uint8_t>(read_bits(p, sz, 40, 1));
+                d.src_data_format = static_cast<DmaFormat>(read_bits(p, sz, 41, 4));
+                d.cmd_id_dep = dec.dep_raw;
+                d.break_point = static_cast<uint8_t>(read_bits(p, sz, 87, 1));
+                d.constant_value = static_cast<uint32_t>(read_bits(p, sz, 96, 32));
+                d.src_nsize = static_cast<uint16_t>(read_bits(p, sz, 384, 16));
+                d.src_csize = static_cast<uint16_t>(read_bits(p, sz, 400, 16));
+                d.src_hsize = static_cast<uint16_t>(read_bits(p, sz, 416, 16));
+                const uint32_t w_lo = static_cast<uint32_t>(read_bits(p, sz, 432, 16));
+                const uint32_t w_hi = static_cast<uint32_t>(read_bits(p, sz, 496, 16));
+                d.src_wsize = (w_hi << 16) | w_lo;
+                d.src_addr = read_bits(p, sz, 512, 45);
+                d.dst_addr = read_bits(p, sz, 576, 45);
+                d.default_lanemask1 = static_cast<uint32_t>(read_bits(p, sz, 704, 32));
+                d.default_lanemask2 = static_cast<uint32_t>(read_bits(p, sz, 736, 32));
+                break;
+            }
             case GdmaKind::Gather: {
                 auto& d = dec.gather;
                 d.intr_en = static_cast<uint8_t>(read_bits(p, sz, 0, 1));
@@ -711,6 +753,119 @@ bool decode_gdma_stream(const uint8_t* data, size_t size,
     return true;
 }
 
+bool decode_cdma_stream(const uint8_t* data, size_t size,
+                        std::vector<DecodedCdma>& out, std::string* err) {
+    out.clear();
+    if (data == nullptr || size == 0) {
+        if (err) *err = "Empty CDMA command stream";
+        return false;
+    }
+    if ((size % kCmdAlignBytes) != 0) {
+        if (err) {
+            *err = "CDMA stream size " + std::to_string(size) +
+                   " is not aligned to " + std::to_string(kCmdAlignBytes) + "B";
+        }
+        return false;
+    }
+
+    size_t off = 0;
+    uint32_t cmd_id = 0;
+    bool saw_end = false;
+    while (off < size) {
+        if (off + 16u > size) {
+            if (err) *err = "Truncated CDMA header at offset " + std::to_string(off);
+            return false;
+        }
+        const uint8_t cmd_type = static_cast<uint8_t>(read_bits(data + off, size - off, 4, 4));
+        const uint8_t sp_func = static_cast<uint8_t>(read_bits(data + off, size - off, 8, 4));
+        CdmaKind kind = CdmaKind::Unknown;
+        const uint32_t sz = cdma_size_for_type(cmd_type, kind);
+        if (sz == 0u || off + sz > size) {
+            if (err) {
+                std::ostringstream oss;
+                oss << "Invalid/truncated CDMA descriptor at offset " << off
+                    << " (cmd_type=" << static_cast<int>(cmd_type)
+                    << ", sp_func=" << static_cast<int>(sp_func) << ")";
+                *err = oss.str();
+            }
+            return false;
+        }
+
+        const uint8_t* p = data + off;
+        DecodedCdma dec;
+        dec.kind = kind;
+        dec.byte_offset = static_cast<uint32_t>(off);
+        dec.byte_size = sz;
+        dec.cmd_id = ++cmd_id;
+        dec.cmd_type = cmd_type;
+        dec.sp_func = sp_func;
+
+        switch (kind) {
+            case CdmaKind::Send: {
+                auto& d = dec.send;
+                d.intr_en = static_cast<uint8_t>(read_bits(p, sz, 0, 1));
+                d.stride_enable = static_cast<uint8_t>(read_bits(p, sz, 1, 1));
+                d.nchw_copy = static_cast<uint8_t>(read_bits(p, sz, 2, 1));
+                d.cmd_type = cmd_type;
+                d.src_data_format = static_cast<DmaFormat>(read_bits(p, sz, 12, 4));
+                const uint64_t hi = read_bits(p, sz, 16, 13);
+                d.psum_op = static_cast<uint8_t>(read_bits(p, sz, 29, 3));
+                d.n_elems = static_cast<uint32_t>(read_bits(p, sz, 32, 32));
+                const uint64_t lo = read_bits(p, sz, 224, 32);
+                d.src_addr = (hi << 32) | lo;
+                break;
+            }
+            case CdmaKind::Recv: {
+                auto& d = dec.recv;
+                d.intr_en = static_cast<uint8_t>(read_bits(p, sz, 0, 1));
+                d.stride_enable = static_cast<uint8_t>(read_bits(p, sz, 1, 1));
+                d.nchw_copy = static_cast<uint8_t>(read_bits(p, sz, 2, 1));
+                d.cmd_type = cmd_type;
+                d.dst_data_format = static_cast<DmaFormat>(read_bits(p, sz, 11, 4));
+                const uint64_t hi = read_bits(p, sz, 16, 13);
+                d.reduce_op = static_cast<CdmaReduceOp>(read_bits(p, sz, 29, 3));
+                d.n_elems = static_cast<uint32_t>(read_bits(p, sz, 32, 32));
+                const uint64_t lo = read_bits(p, sz, 224, 32);
+                d.dst_addr = (hi << 32) | lo;
+                break;
+            }
+            case CdmaKind::Sys: {
+                auto& d = dec.sys;
+                d.break_point = static_cast<uint8_t>(read_bits(p, sz, 3, 1));
+                d.cmd_type = cmd_type;
+                d.sp_func = static_cast<CdmaSysSpFunc>(sp_func);
+                d.msg_id = static_cast<uint8_t>(read_bits(p, sz, 32, 8));
+                d.msg_cnt = static_cast<uint8_t>(read_bits(p, sz, 40, 4));
+                break;
+            }
+            default:
+                return false;
+        }
+
+        out.push_back(dec);
+        off += sz;
+        if (kind == CdmaKind::Sys && dec.sys.sp_func == CdmaSysSpFunc::ChainEnd && dec.sys.break_point == 1u) {
+            saw_end = true;
+            if (size - off >= kCmdAlignBytes) {
+                if (err) *err = "Excess bytes after CdmaSys::ChainEnd (" + std::to_string(size - off) + "B)";
+                return false;
+            }
+            for (size_t k = off; k < size; ++k) {
+                if (data[k] != 0) {
+                    if (err) *err = "Non-zero padding byte after CdmaSys::ChainEnd at offset " + std::to_string(k);
+                    return false;
+                }
+            }
+            break;
+        }
+    }
+    if (!saw_end) {
+        if (err) *err = "CDMA stream missing CdmaSys::ChainEnd terminator";
+        return false;
+    }
+    return true;
+}
+
 std::string VerifyReport::summary() const {
     std::ostringstream oss;
     oss << (ok ? "PASS" : "FAIL")
@@ -776,6 +931,8 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
     std::array<std::vector<DecodedBdc>, kCoreNum> bdc_streams;
     std::array<std::vector<DecodedGdma>, kCoreNum> gdma_streams;
     std::array<std::unordered_map<uint32_t, const DecodedGdma*>, kCoreNum> gdma_by_offset;
+    std::vector<DecodedCdma> cdma_stream;
+    const bool has_cdma = cmd_buf.has_cdma();
 
     for (uint32_t c = 0; c < topo.num_cores; ++c) {
         const auto& st = cmd_buf.core(c);
@@ -802,6 +959,18 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
         rep.total_gdma_cmds += static_cast<uint32_t>(gdma_streams[c].size());
         for (const auto& g : gdma_streams[c]) {
             gdma_by_offset[c][g.byte_offset] = &g;
+        }
+    }
+
+    if (has_cdma) {
+        std::string derr;
+        if (!decode_cdma_stream(cmd_buf.cdma().data(), cmd_buf.cdma().size(), cdma_stream, &derr)) {
+            add_err("CDMA decode: " + derr);
+        } else if (cdma_stream.size() != cmd_buf.cdma().cmd_count()) {
+            add_err("CDMA count mismatch: decoded=" + std::to_string(cdma_stream.size()) +
+                    " recorded=" + std::to_string(cmd_buf.cdma().cmd_count()));
+        } else {
+            rep.total_cdma_cmds = static_cast<uint32_t>(cdma_stream.size());
         }
     }
 
@@ -1005,6 +1174,27 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                                     std::to_string(g.cmd_id) + " Matrix.dst: " + why);
                         }
                     }
+                } else if (g.kind == GdmaKind::General) {
+                    const auto& d = g.general;
+                    const uint64_t n_bytes = bits_to_bytes_ceil(
+                        static_cast<uint64_t>(d.src_nsize) * d.src_csize * d.src_hsize * d.src_wsize,
+                        dma_format_bits(d.src_data_format));
+                    if (extract_tag(d.src_addr) == 0u) {
+                        if (!is_l2_sram_span_valid(d.src_addr, n_bytes)) {
+                            add_err("Gate2[L2SRAM] Core" + std::to_string(c) + " GDMA#" +
+                                    std::to_string(g.cmd_id) + " General.src outside 1 MiB L2 SRAM");
+                        }
+                    } else {
+                        check_dma_ddr_tag("General.src", d.src_addr);
+                    }
+                    if (extract_tag(d.dst_addr) == 0u) {
+                        if (!is_l2_sram_span_valid(d.dst_addr, n_bytes)) {
+                            add_err("Gate2[L2SRAM] Core" + std::to_string(c) + " GDMA#" +
+                                    std::to_string(g.cmd_id) + " General.dst outside 1 MiB L2 SRAM");
+                        }
+                    } else {
+                        check_dma_ddr_tag("General.dst", d.dst_addr);
+                    }
                 } else if (g.kind == GdmaKind::Gather) {
                     const auto& d = g.gather;
                     const uint32_t bits = dma_format_bits(d.src_data_format);
@@ -1051,13 +1241,62 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                 rep.peak_lmem_bytes_per_lane = peak;
             }
         }
+        if (has_cdma) {
+            for (const auto& cd : cdma_stream) {
+                if (cd.kind == CdmaKind::Send) {
+                    const uint8_t tag = extract_tag(cd.send.src_addr);
+                    if (tag < kTagCoeff || tag > kTagUserEnd) {
+                        add_err("Gate2[CDMA] CDMA#" + std::to_string(cd.cmd_id) +
+                                " Send has invalid DDR tag=" + std::to_string(tag));
+                    } else if (opts.strict_bindings && !bindings.empty() &&
+                               binding_by_tag.find(tag) == binding_by_tag.end()) {
+                        add_err("Gate1[Binding] CDMA#" + std::to_string(cd.cmd_id) +
+                                " Send references unbound tag=" + std::to_string(tag));
+                    }
+                } else if (cd.kind == CdmaKind::Recv) {
+                    const uint64_t n_bytes = bits_to_bytes_ceil(
+                        cd.recv.n_elems, dma_format_bits(cd.recv.dst_data_format));
+                    if (extract_tag(cd.recv.dst_addr) == 0u) {
+                        if (!is_l2_sram_span_valid(cd.recv.dst_addr, n_bytes)) {
+                            add_err("Gate2[L2SRAM] CDMA#" + std::to_string(cd.cmd_id) +
+                                    " Recv dst outside 1 MiB L2 SRAM");
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    // Gate 3: 1/2/4-Core MsgSync Slot Isolation, Send/Wait Count Balance & Deadlock Freedom
+    // Gate 3: 1/2/4-Core (+ optional CDMA) MsgSync Slot Isolation, Count Balance & Deadlock Freedom
     if (opts.check_msg_sync || opts.check_dep_deadlock) {
         const uint8_t expected_engines = topo.total_engines();
         std::array<uint32_t, 512> send_counts{};
         std::array<uint32_t, 512> wait_counts{};
+        std::array<uint8_t, 512> msg_cnt_seen{};
+
+        auto check_msg_cnt = [&](const std::string& who, uint16_t mid, uint8_t cnt, bool allow_c2c) {
+            if (!is_allowed_msg_id(topo, mid)) {
+                add_err("Gate3[MsgSync] " + who + " illegal msg_id=" + std::to_string(mid) +
+                        " for topology " + topo.to_string());
+                return;
+            }
+            bool valid_cnt = (cnt == expected_engines);
+            if (!valid_cnt && allow_c2c && has_cdma && topo.num_cores == kCoreNum && topo.core_start == 0u) {
+                if (mid >= kC2cGdmaBarrierBase && mid < kC2cCdmaSyncBase && cnt == kCoreNum) {
+                    valid_cnt = true;
+                } else if (mid >= kC2cCdmaSyncBase && mid <= 0x2Fu && cnt == 2u) {
+                    valid_cnt = true;
+                }
+            }
+            if (!valid_cnt) {
+                add_err("Gate3[MsgSync] " + who + " cnt=" + std::to_string(cnt) +
+                        " invalid for msg_id=" + std::to_string(mid));
+            }
+            if (msg_cnt_seen[mid] != 0u && msg_cnt_seen[mid] != cnt) {
+                add_err("Gate3[MsgSync] " + who + " mixed cnt values on msg_id=" + std::to_string(mid));
+            }
+            msg_cnt_seen[mid] = cnt;
+        };
 
         for (uint32_t c = 0; c < topo.num_cores; ++c) {
             for (const auto& b : bdc_streams[c]) {
@@ -1074,16 +1313,8 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                     const uint16_t mid = static_cast<uint16_t>(b.sys.imm & 0x1FFu);
                     const uint8_t cnt = static_cast<uint8_t>((b.sys.imm >> 16) & 0x7Fu);
                     rep.total_msg_sync_ops++;
-                    if (!is_allowed_msg_id(topo, mid)) {
-                        add_err("Gate3[MsgSync] Core" + std::to_string(c) + " BDC#" +
-                                std::to_string(b.cmd_id) + " illegal msg_id=" + std::to_string(mid) +
-                                " for topology " + topo.to_string());
-                    }
-                    if (cnt != expected_engines) {
-                        add_err("Gate3[MsgSync] Core" + std::to_string(c) + " BDC#" +
-                                std::to_string(b.cmd_id) + " cnt=" + std::to_string(cnt) +
-                                " != total_engines=" + std::to_string(expected_engines));
-                    }
+                    check_msg_cnt("Core" + std::to_string(c) + " BDC#" + std::to_string(b.cmd_id),
+                                  mid, cnt, /*allow_c2c=*/false);
                     if (b.sys.tsk_eu_typ == SysEuType::SendMsg) send_counts[mid]++;
                     else wait_counts[mid]++;
                 }
@@ -1102,17 +1333,23 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                     const uint16_t mid = static_cast<uint16_t>(g.sys.constant_value & 0x1FFu);
                     const uint8_t cnt = static_cast<uint8_t>((g.sys.constant_value >> 16) & 0x7Fu);
                     rep.total_msg_sync_ops++;
-                    if (!is_allowed_msg_id(topo, mid)) {
-                        add_err("Gate3[MsgSync] Core" + std::to_string(c) + " GDMA#" +
-                                std::to_string(g.cmd_id) + " illegal msg_id=" + std::to_string(mid) +
-                                " for topology " + topo.to_string());
-                    }
-                    if (cnt != expected_engines) {
-                        add_err("Gate3[MsgSync] Core" + std::to_string(c) + " GDMA#" +
-                                std::to_string(g.cmd_id) + " cnt=" + std::to_string(cnt) +
-                                " != total_engines=" + std::to_string(expected_engines));
-                    }
+                    check_msg_cnt("Core" + std::to_string(c) + " GDMA#" + std::to_string(g.cmd_id),
+                                  mid, cnt, /*allow_c2c=*/true);
                     if (g.sys.sp_func == DmaSysSpFunc::SendMsg) send_counts[mid]++;
+                    else wait_counts[mid]++;
+                }
+            }
+        }
+        if (opts.check_msg_sync && has_cdma) {
+            for (const auto& cd : cdma_stream) {
+                if (cd.kind == CdmaKind::Sys &&
+                    (cd.sys.sp_func == CdmaSysSpFunc::TxSendMsg ||
+                     cd.sys.sp_func == CdmaSysSpFunc::TxWaitMsg)) {
+                    const uint16_t mid = cd.sys.msg_id;
+                    const uint8_t cnt = cd.sys.msg_cnt;
+                    rep.total_msg_sync_ops++;
+                    check_msg_cnt("CDMA#" + std::to_string(cd.cmd_id), mid, cnt, /*allow_c2c=*/true);
+                    if (cd.sys.sp_func == CdmaSysSpFunc::TxSendMsg) send_counts[mid]++;
                     else wait_counts[mid]++;
                 }
             }
@@ -1125,21 +1362,23 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                             " send/wait imbalance: sends=" + std::to_string(send_counts[mid]) +
                             " waits=" + std::to_string(wait_counts[mid]));
                 }
-                if (expected_engines > 0 && (send_counts[mid] % expected_engines) != 0u) {
+                const uint32_t divisor = msg_cnt_seen[mid] ? msg_cnt_seen[mid] : expected_engines;
+                if (divisor > 0 && (send_counts[mid] % divisor) != 0u) {
                     add_err("Gate3[MsgSync] msg_id=" + std::to_string(mid) +
                             " send_count=" + std::to_string(send_counts[mid]) +
-                            " is not a multiple of total_engines=" + std::to_string(expected_engines));
+                            " is not a multiple of cnt=" + std::to_string(divisor));
                 }
             }
         }
 
-        // Exact symbolic scheduler simulation proving zero deadlock across all (2 * num_cores) engines
+        // Exact symbolic scheduler simulation proving zero deadlock across all (2*num_cores + cdma) engines
         if (rep.errors.empty()) {
             std::array<size_t, kCoreNum> bdc_pc{};
             std::array<size_t, kCoreNum> gdma_pc{};
+            size_t cdma_pc = 0;
             std::array<uint32_t, 512> total_sends{};
-            // Per-engine (core*2 + {0=BDC,1=GDMA}) wait round per msg_id
-            std::array<std::array<uint32_t, 512>, kCoreNum * 2u> wait_round{};
+            // Per-engine (core*2 + {0=BDC,1=GDMA}, plus slot kCoreNum*2 for CDMA) wait round per msg_id
+            std::array<std::array<uint32_t, 512>, kCoreNum * 2u + 1u> wait_round{};
 
             while (true) {
                 bool progressed = false;
@@ -1189,6 +1428,24 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                         }
                     }
                 }
+                if (has_cdma && cdma_pc < cdma_stream.size()) {
+                    any_active = true;
+                    const auto& cd = cdma_stream[cdma_pc];
+                    bool ready = true;
+                    if (cd.kind == CdmaKind::Sys && cd.sys.sp_func == CdmaSysSpFunc::TxWaitMsg) {
+                        const uint16_t mid = cd.sys.msg_id;
+                        const uint32_t cnt = cd.sys.msg_cnt;
+                        const uint32_t eng = kCoreNum * 2u;
+                        ready = (total_sends[mid] >= (wait_round[eng][mid] + 1u) * cnt);
+                        if (ready) wait_round[eng][mid]++;
+                    } else if (cd.kind == CdmaKind::Sys && cd.sys.sp_func == CdmaSysSpFunc::TxSendMsg) {
+                        total_sends[cd.sys.msg_id]++;
+                    }
+                    if (ready) {
+                        cdma_pc++;
+                        progressed = true;
+                    }
+                }
                 if (!any_active) break;
                 if (!progressed) {
                     std::ostringstream oss;
@@ -1196,6 +1453,9 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
                     for (uint32_t c = 0; c < topo.num_cores; ++c) {
                         oss << " C" << c << "(bdc=" << bdc_pc[c] << "/" << bdc_streams[c].size()
                             << ",gdma=" << gdma_pc[c] << "/" << gdma_streams[c].size() << ")";
+                    }
+                    if (has_cdma) {
+                        oss << " CDMA(" << cdma_pc << "/" << cdma_stream.size() << ")";
                     }
                     add_err(oss.str());
                     break;

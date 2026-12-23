@@ -6,8 +6,11 @@
 
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -903,6 +906,151 @@ TEST_CASE(device_link_copy_and_allreduce_multi_topology) {
         }
         ASSERT_TRUE(propagated);
         grp.sync_all();
+    }
+    driver.verify();
+}
+
+namespace {
+
+struct MockC2cPortInfoV2 {
+    uint32_t chip_num;
+    uint32_t pcie_link_num;
+    uint16_t src_device_id[2];
+    uint16_t dst_device_id[2];
+    uint8_t src_pcie_id[2];
+    uint8_t dst_pcie_id[2];
+    int8_t send_port[2];
+    int8_t recv_port[2];
+};
+
+struct MockC2cState {
+    int setup_status = 0;
+    int get_status = 0;
+    bool bidir_valid = true;
+    unsigned setup_calls = 0;
+    unsigned get_calls = 0;
+} g_mock_c2c;
+
+} // namespace
+
+extern "C" {
+__attribute__((visibility("default"))) int tpuRtSetupTopology(void) {
+    ++g_mock_c2c.setup_calls;
+    return g_mock_c2c.setup_status;
+}
+
+__attribute__((visibility("default"))) int tpuRtGetTopologyV2(MockC2cPortInfoV2** topology) {
+    ++g_mock_c2c.get_calls;
+    if (g_mock_c2c.get_status != 0 || !topology || !*topology) return g_mock_c2c.get_status ? g_mock_c2c.get_status : 1;
+    const size_t n = static_cast<size_t>(driver.dev_count);
+    MockC2cPortInfoV2* mat = *topology;
+    for (size_t i = 0; i < n; ++i) {
+        for (size_t j = 0; j < n; ++j) {
+            auto& cell = mat[i * n + j];
+            std::memset(&cell, 0, sizeof(cell));
+            cell.chip_num = static_cast<uint32_t>(n);
+            cell.send_port[0] = -1;
+            cell.recv_port[0] = -1;
+            cell.send_port[1] = -1;
+            cell.recv_port[1] = -1;
+        }
+    }
+    if (n >= 2u) {
+        auto& c01 = mat[0u * n + 1u];
+        c01.pcie_link_num = 1u;
+        c01.src_device_id[0] = 0u;
+        c01.dst_device_id[0] = 1u;
+        c01.send_port[0] = 1;
+        c01.recv_port[0] = 1;
+
+        auto& c10 = mat[1u * n + 0u];
+        if (g_mock_c2c.bidir_valid) {
+            c10.pcie_link_num = 1u;
+            c10.src_device_id[0] = 1u;
+            c10.dst_device_id[0] = 0u;
+            c10.send_port[0] = 0;
+            c10.recv_port[0] = 0;
+        }
+    }
+    return 0;
+}
+} // extern "C"
+
+TEST_CASE(c2c_topology_probe_and_fallback) {
+    namespace fs = std::filesystem;
+    const fs::path tmp_dir = fs::temp_directory_path() / "cv84x6_c2c_probe_test";
+    std::error_code ec;
+    fs::create_directories(tmp_dir, ec);
+    {
+        std::ofstream(tmp_dir / "chip0.ini") << "[system_if]\n";
+        std::ofstream(tmp_dir / "chip1.ini") << "[system_if]\n";
+    }
+    struct EnvRestore {
+        fs::path dir;
+        ~EnvRestore() {
+            ::unsetenv("TPU_C2C_INI_DIR");
+            ::unsetenv("CV84X6_C2C_ALLREDUCE");
+            std::error_code e;
+            fs::remove_all(dir, e);
+        }
+    } restore{tmp_dir};
+
+    ::setenv("TPU_C2C_INI_DIR", tmp_dir.c_str(), 1);
+    ::unsetenv("CV84X6_C2C_ALLREDUCE");
+
+    // 1. Valid 2-chip 4-core bidirectional link -> ready!
+    {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.dev_count = 2;
+        driver.dev_soc_mode = {1, 0, 0, 0};
+        g_mock_c2c = {};
+
+        cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::MultiDeviceGroup grp({&rt0, &rt1}, /*force_host_xfer=*/false);
+        ASSERT_TRUE(grp.c2c_allreduce_ready());
+        ASSERT_EQ(grp.c2c_status().port_0_to_1, 1);
+        ASSERT_EQ(grp.c2c_status().port_1_to_0, 0);
+        auto sc0 = grp.sccl_info(0);
+        auto sc1 = grp.sccl_info(1);
+        ASSERT_TRUE(sc0.enabled() && sc0.chip_num == 2u && sc0.rank == 0u && sc0.chip_map_start == 0u);
+        ASSERT_TRUE(sc1.enabled() && sc1.chip_num == 2u && sc1.rank == 1u && sc1.chip_map_start == 0u);
+        ASSERT_TRUE(g_mock_c2c.setup_calls >= 1u && g_mock_c2c.get_calls >= 1u);
+
+        // force_host_xfer=true disables C2C cleanly
+        grp.refresh_c2c_topology(true);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
+
+        // CV84X6_C2C_ALLREDUCE=0 disables C2C cleanly
+        ::setenv("CV84X6_C2C_ALLREDUCE", "0", 1);
+        grp.refresh_c2c_topology(false);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
+        ::unsetenv("CV84X6_C2C_ALLREDUCE");
+
+        // Unidirectional broken link falls back safely
+        g_mock_c2c.bidir_valid = false;
+        grp.refresh_c2c_topology(false);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
+
+        // tpuRtSetupTopology failure falls back safely
+        g_mock_c2c.bidir_valid = true;
+        g_mock_c2c.setup_status = 1;
+        grp.refresh_c2c_topology(false);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
+    }
+    driver.verify();
+
+    // 2. Partial 2-core slice -> C2C disabled cleanly
+    {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.dev_count = 2;
+        g_mock_c2c = {};
+        cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 2});
+        cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 2});
+        cv84x6::MultiDeviceGroup grp({&rt0, &rt1}, false);
+        ASSERT_TRUE(!grp.c2c_allreduce_ready());
     }
     driver.verify();
 }

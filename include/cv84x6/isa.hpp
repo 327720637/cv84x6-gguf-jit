@@ -60,6 +60,32 @@ enum class DmaSysSpFunc : uint8_t {
     WaitMsg = 4,
 };
 
+// CV84X6 On-Chip L2 SRAM physical address (untagged h13 = 0) & size (1 MiB)
+constexpr uint64_t kL2SramBaseAddr = 0x26d20000ULL;
+constexpr uint64_t kL2SramSizeBytes = 0x100000ULL;
+
+// Reserved 4-core MsgSync slots strictly within [0x18..0x2F] (< 48, zero collision):
+//   [0x18..0x29] (18 slots): normal 8-engine (4-core BDC+GDMA) barriers
+//   [0x2A..0x2B] ( 2 slots): 4-engine GDMA-only barriers for C2C L2 SRAM staging
+//   [0x2C..0x2F] ( 4 slots): 2-engine Core 3 GDMA <-> CDMA handshakes (2 alternating pairs)
+constexpr uint16_t kC2cGdmaBarrierBase = 0x2Au;
+constexpr uint16_t kC2cCdmaSyncBase = 0x2Cu;
+
+enum class CdmaReduceOp : uint8_t {
+    Nop = 0,
+    Mul = 1,
+    Max = 2,
+    Min = 3,
+    Add = 4,
+};
+
+enum class CdmaSysSpFunc : uint8_t {
+    ChainEnd = 0,
+    Nop = 1,
+    TxSendMsg = 3,
+    TxWaitMsg = 4,
+};
+
 enum class SysEuType : uint8_t {
     Spb = 1,
     SendMsg = 8,
@@ -305,6 +331,89 @@ struct DmaGatherDesc {
 
     uint32_t default_lanemask1 = 0xFFFFFFFFu;
     uint32_t default_lanemask2 = 0xFFFFFFFFu;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 2c. DMA_general (96 bytes = 768 bits) — 1D DDR <-> L2 SRAM bulk copy (cmd_type = 3)
+struct DmaGeneralDesc {
+    static constexpr size_t kSize = 96;
+    static constexpr size_t kSrcAddrBitOffset = 512;
+    static constexpr size_t kDstAddrBitOffset = 576;
+
+    uint8_t intr_en = 0;
+    uint8_t stride_enable = 1;
+    uint8_t nchw_copy = 0;
+    uint8_t cmd_short = 0;
+    uint8_t cmd_type = 3; // DMA_general opcode = 3
+    uint8_t sp_func = 0;
+    uint8_t fill_constant_en = 0;
+    DmaFormat src_data_format = DmaFormat::Bf16;
+    uint32_t cmd_id_dep = 0; // 21-bit (bit 20 = enable)
+    uint8_t break_point = 0;
+    uint32_t constant_value = 0;
+
+    uint16_t src_nsize = 1;
+    uint16_t src_csize = 1;
+    uint16_t src_hsize = 1;
+    uint32_t src_wsize = 1; // 32-bit element count (l16 @ 432, h16 @ 496)
+
+    uint64_t src_addr = 0; // 45-bit tagged DDR or untagged L2 SRAM address
+    uint64_t dst_addr = 0; // 45-bit tagged DDR or untagged L2 SRAM address
+
+    uint32_t default_lanemask1 = 0xFFFFFFFFu;
+    uint32_t default_lanemask2 = 0xFFFFFFFFu;
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 2d. CDMA_send (48 bytes = 384 bits) — 1D contiguous C2C transmit (cmd_type = 0)
+struct CdmaSendDesc {
+    static constexpr size_t kSize = 48;
+
+    uint8_t intr_en = 1;
+    uint8_t stride_enable = 1;
+    uint8_t nchw_copy = 1;
+    uint8_t cmd_type = 0;
+    DmaFormat src_data_format = DmaFormat::Bf16;
+    uint8_t psum_op = 1; // 1 = rd+wr partial sum
+    uint32_t n_elems = 0;
+    uint64_t src_addr = 0; // 45-bit tagged DDR address
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 2e. CDMA_receive (48 bytes = 384 bits) — 1D C2C receive with hardware reduction (cmd_type = 4)
+// Hardware note: CV84X6 encodes dst_data_format at bits [14..11] (fmt << 11).
+struct CdmaRecvDesc {
+    static constexpr size_t kSize = 48;
+
+    uint8_t intr_en = 0;
+    uint8_t stride_enable = 1;
+    uint8_t nchw_copy = 0;
+    uint8_t cmd_type = 4;
+    DmaFormat dst_data_format = DmaFormat::Bf16;
+    CdmaReduceOp reduce_op = CdmaReduceOp::Add;
+    uint32_t n_elems = 0;
+    uint64_t dst_addr = kL2SramBaseAddr; // 45-bit untagged L2 SRAM or tagged DDR address
+
+    std::array<uint8_t, kSize> encode() const;
+};
+
+// 2f. sCDMA_sys (16 bytes = 128 bits) — CDMA nop / msg sync / chain_end (cmd_type = 7)
+struct CdmaSysDesc {
+    static constexpr size_t kSize = 16;
+
+    uint8_t break_point = 0;
+    uint8_t cmd_type = 7;
+    CdmaSysSpFunc sp_func = CdmaSysSpFunc::Nop;
+    uint8_t msg_id = 0;
+    uint8_t msg_cnt = 0;
+
+    static CdmaSysDesc nop();
+    static CdmaSysDesc tx_send_msg(uint8_t msg_id, uint8_t cnt);
+    static CdmaSysDesc tx_wait_msg(uint8_t msg_id, uint8_t cnt);
+    static CdmaSysDesc chain_end();
 
     std::array<uint8_t, kSize> encode() const;
 };
@@ -836,10 +945,18 @@ public:
                              PatchRole dst_role = PatchRole::None,
                              uint32_t slot_id = 0,
                              bool keep_dep = false);
+    uint32_t emit_dma_general(DmaGeneralDesc desc,
+                              PatchRole src_role = PatchRole::None,
+                              PatchRole dst_role = PatchRole::None,
+                              uint32_t slot_id = 0,
+                              bool keep_dep = false);
     uint32_t emit_dma_sys(DmaSysDesc desc);
 
     // Emit synchronized send_msg + wait_msg pair on both BDC and GDMA engines
     void emit_msg_sync(uint16_t msg_id, uint8_t total_engines);
+
+    // Emit GDMA-only send_msg + wait_msg pair depending on current bdc_id_
+    void emit_gdma_msg_sync(uint16_t msg_id, uint8_t total_engines);
 
     // Emit SYS end + sDMA_sys chain_end and zero-pad buffers to kCmdAlignBytes (128B)
     void finalize();
@@ -905,6 +1022,50 @@ private:
     std::vector<PatchSlot> patch_slots_;
 };
 
+// Per-chip CDMA port-0 command stream (used for 2-chip hardware C2C AllReduce)
+class CdmaCmdStream {
+public:
+    void reset() {
+        buf_.clear();
+        cmd_count_ = 0;
+        finalized_ = false;
+    }
+
+    bool empty() const noexcept { return cmd_count_ == 0 && buf_.empty(); }
+    bool finalized() const noexcept { return finalized_; }
+    uint32_t cmd_count() const noexcept { return cmd_count_; }
+    const uint8_t* data() const noexcept { return buf_.data(); }
+    size_t size() const noexcept { return buf_.size(); }
+    const std::vector<uint8_t>& bytes() const noexcept { return buf_; }
+
+    uint32_t emit_sys(CdmaSysDesc desc);
+    uint32_t emit_nop() { return emit_sys(CdmaSysDesc::nop()); }
+    uint32_t emit_tx_send_msg(uint8_t msg_id, uint8_t cnt) {
+        return emit_sys(CdmaSysDesc::tx_send_msg(msg_id, cnt));
+    }
+    uint32_t emit_tx_wait_msg(uint8_t msg_id, uint8_t cnt) {
+        return emit_sys(CdmaSysDesc::tx_wait_msg(msg_id, cnt));
+    }
+    uint32_t emit_send(const CdmaSendDesc& desc);
+    uint32_t emit_recv(const CdmaRecvDesc& desc);
+
+    // Emit sCDMA_sys::chain_end and zero-pad to kCmdAlignBytes (128B)
+    void finalize();
+
+private:
+    template <size_t N>
+    void append(const std::array<uint8_t, N>& bytes) {
+        const size_t off = buf_.size();
+        buf_.resize(off + N);
+        std::memcpy(buf_.data() + off, bytes.data(), N);
+        ++cmd_count_;
+    }
+
+    std::vector<uint8_t> buf_;
+    uint32_t cmd_count_ = 0;
+    bool finalized_ = false;
+};
+
 // Sentinel for patch_addresses(): preserve each descriptor's existing 5-bit tag
 // while adding offset_delta to its 40-bit offset (used for per-stream KV tags).
 constexpr uint8_t kKeepExistingTag = 0xFF;
@@ -931,8 +1092,13 @@ public:
     CoreCmdStream& core(uint32_t c) { return cores_[c]; }
     const CoreCmdStream& core(uint32_t c) const { return cores_[c]; }
 
+    CdmaCmdStream& cdma() { return cdma_; }
+    const CdmaCmdStream& cdma() const { return cdma_; }
+    bool has_cdma() const noexcept { return !cdma_.empty(); }
+
     void reset() {
         for (uint32_t c = 0; c < topo_.num_cores; ++c) cores_[c].reset();
+        cdma_.reset();
         patch_table_.clear();
         finalized_ = false;
     }
@@ -940,10 +1106,13 @@ public:
     // Emit cross-core hardware MsgSync barrier across all active cores.
     //   - num_cores == 1: no-op (zero global MsgSync slots touched; intra-core cmd_id_dep orders BDC<->GDMA)
     //   - num_cores == 2: 4-engine MsgSync using mapped msg_id in [0x1A..0x2F]
-    //   - num_cores == 4: 8-engine MsgSync using mapped msg_id in [0x18..0x2F]
+    //   - num_cores == 4: 8-engine MsgSync using mapped msg_id in [0x18..0x29]
     void emit_all_cores_barrier(uint16_t msg_id);
 
-    // Finalize all active cores and aggregate patch table
+    // Emit GDMA-only cross-core MsgSync barrier (cnt = num_cores, using explicit msg_id).
+    void emit_gdma_only_barrier(uint16_t msg_id);
+
+    // Finalize all active cores (and CDMA stream if populated) and aggregate patch table
     void finalize();
 
     const std::vector<PatchSlot>& patch_table() const { return patch_table_; }
@@ -961,8 +1130,20 @@ public:
 private:
     CoreTopology topo_;
     std::array<CoreCmdStream, kCoreNum> cores_;
+    CdmaCmdStream cdma_;
     std::vector<PatchSlot> patch_table_;
     bool finalized_ = false;
 };
+
+// Emit an in-graph 2-chip hardware C2C BF16 AllReduce (Sum) directly into a 4-core
+// MultiCoreCmdBuffer + its CDMA stream. Automatically tiles tensors > 512 KiB through
+// CV84X6's 1 MiB on-chip L2 SRAM (0x26d20000). Requires num_cores == 4, core_start == 0.
+void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
+                                   uint8_t ddr_tag,
+                                   uint64_t src_off,
+                                   uint64_t dst_off,
+                                   uint32_t n_elems,
+                                   uint16_t& msg,
+                                   uint32_t& c2c_seq);
 
 } // namespace cv84x6

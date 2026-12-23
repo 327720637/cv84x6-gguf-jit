@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -14,6 +15,11 @@
 #include <string>
 #include <thread>
 #include <utility>
+
+#if defined(__linux__)
+#include <dlfcn.h>
+#include <unistd.h>
+#endif
 
 // Bare libbmlib multi-core launch, core affinity & per-core sync symbols (ZERO libbmrt dependency)
 extern "C" bm_status_t tpu_kernel_launch_from_multi_cores(
@@ -1056,6 +1062,147 @@ TransferPath DeviceLink::allreduce_bf16_sum(IonBuffer* const* bufs,
     return TransferPath::HostStaging;
 }
 
+namespace {
+
+struct C2cPortInfoV2Abi {
+    uint32_t chip_num;
+    uint32_t pcie_link_num;
+    uint16_t src_device_id[2];
+    uint16_t dst_device_id[2];
+    uint8_t src_pcie_id[2];
+    uint8_t dst_pcie_id[2];
+    int8_t send_port[2];
+    int8_t recv_port[2];
+};
+static_assert(sizeof(C2cPortInfoV2Abi) == 24, "c2c_port_info_v2 ABI must be 24 bytes");
+
+C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
+                                     bool force_host_xfer) {
+    C2cTopologyStatus out;
+    C2cAllReduceMode mode = C2cAllReduceMode::Auto;
+    try {
+        mode = parse_c2c_allreduce_env();
+    } catch (const std::exception& e) {
+        out.reason = e.what();
+        return out;
+    }
+    if (mode == C2cAllReduceMode::ForceOff) {
+        out.reason = "disabled by CV84X6_C2C_ALLREDUCE=0";
+        return out;
+    }
+    if (force_host_xfer) {
+        out.reason = "disabled by CV84X6_FORCE_HOST_XFER=1";
+        return out;
+    }
+    if (runtimes.size() != 2u) {
+        out.reason = "hardware C2C AllReduce currently requires 2 devices";
+        return out;
+    }
+    for (size_t r = 0; r < runtimes.size(); ++r) {
+        if (!runtimes[r] || runtimes[r]->num_cores() != kCoreNum || runtimes[r]->core_start() != 0u) {
+            out.reason = "hardware C2C AllReduce requires 4-core full-chip topology on both devices";
+            return out;
+        }
+    }
+    const int dev0 = runtimes[0]->dev_id();
+    const int dev1 = runtimes[1]->dev_id();
+    if (dev0 < 0 || dev1 != dev0 + 1) {
+        out.reason = "hardware C2C AllReduce requires contiguous ascending device pair";
+        return out;
+    }
+
+#if !defined(__linux__)
+    out.reason = "hardware C2C probe only supported on Linux";
+    return out;
+#else
+    const char* ini_dir_env = std::getenv("TPU_C2C_INI_DIR");
+    const std::string ini_dir = (ini_dir_env && ini_dir_env[0] != '\0')
+                                    ? std::string(ini_dir_env)
+                                    : std::string("/etc/sophon/c2c");
+    const std::string ini0 = ini_dir + "/chip" + std::to_string(dev0) + ".ini";
+    const std::string ini1 = ini_dir + "/chip" + std::to_string(dev1) + ".ini";
+    if (::access(ini0.c_str(), R_OK) != 0 || ::access(ini1.c_str(), R_OK) != 0) {
+        out.reason = "C2C topology INI files not readable in " + ini_dir;
+        return out;
+    }
+
+    // Dynamic backend plugins are loaded with RTLD_LOCAL by upstream llama.cpp, so
+    // DT_NEEDED libbmlib.so.0 resides in a local scope invisible to dlsym(RTLD_DEFAULT).
+    // Probe the already-loaded libbmlib handle first via RTLD_NOLOAD, then fall back
+    // to RTLD_DEFAULT for statically linked binaries and host unit tests.
+    struct DlHandleGuard {
+        void* handle = nullptr;
+        ~DlHandleGuard() {
+            if (handle) ::dlclose(handle);
+        }
+    };
+    DlHandleGuard dl;
+    dl.handle = ::dlopen("libbmlib.so.0", RTLD_LAZY | RTLD_NOLOAD);
+    if (!dl.handle) {
+        dl.handle = ::dlopen("libbmlib.so", RTLD_LAZY | RTLD_NOLOAD);
+    }
+    void* scope = dl.handle ? dl.handle : RTLD_DEFAULT;
+
+    using FnSetupTopology = int (*)();
+    using FnGetTopologyV2 = int (*)(C2cPortInfoV2Abi**);
+    FnSetupTopology fn_setup = nullptr;
+    FnGetTopologyV2 fn_get_v2 = nullptr;
+    void* sym_setup = ::dlsym(scope, "tpuRtSetupTopology");
+    void* sym_get_v2 = ::dlsym(scope, "tpuRtGetTopologyV2");
+    static_assert(sizeof(fn_setup) == sizeof(sym_setup), "function pointer size mismatch");
+    static_assert(sizeof(fn_get_v2) == sizeof(sym_get_v2), "function pointer size mismatch");
+    std::memcpy(&fn_setup, &sym_setup, sizeof(fn_setup));
+    std::memcpy(&fn_get_v2, &sym_get_v2, sizeof(fn_get_v2));
+    if (!fn_setup || !fn_get_v2) {
+        out.reason = "tpuRt C2C symbols not found in loaded libbmlib";
+        return out;
+    }
+
+    int total_devs = 0;
+    if (bm_dev_getcount(&total_devs) != BM_SUCCESS || total_devs < 2 || dev1 >= total_devs) {
+        out.reason = "bm_dev_getcount returned insufficient devices for C2C";
+        return out;
+    }
+
+    static std::mutex s_topo_mu;
+    std::lock_guard<std::mutex> topo_lk(s_topo_mu);
+    const int setup_st = fn_setup();
+    if (setup_st != 0) {
+        out.reason = "tpuRtSetupTopology returned status=" + std::to_string(setup_st);
+        return out;
+    }
+
+    const size_t stride = static_cast<size_t>(total_devs);
+    std::vector<C2cPortInfoV2Abi> matrix(stride * stride);
+    std::memset(matrix.data(), 0, matrix.size() * sizeof(C2cPortInfoV2Abi));
+    C2cPortInfoV2Abi* mat_ptr = matrix.data();
+    const int get_st = fn_get_v2(&mat_ptr);
+    if (get_st != 0 || mat_ptr == nullptr) {
+        out.reason = "tpuRtGetTopologyV2 failed (status=" + std::to_string(get_st) + ")";
+        return out;
+    }
+
+    const auto& c01 = mat_ptr[static_cast<size_t>(dev0) * stride + static_cast<size_t>(dev1)];
+    const auto& c10 = mat_ptr[static_cast<size_t>(dev1) * stride + static_cast<size_t>(dev0)];
+    if (c01.pcie_link_num == 0u || c01.send_port[0] < 0 || c01.recv_port[0] < 0 ||
+        c10.pcie_link_num == 0u || c10.send_port[0] < 0 || c10.recv_port[0] < 0) {
+        out.reason = "bidirectional C2C link unavailable between dev " +
+                     std::to_string(dev0) + " and dev " + std::to_string(dev1);
+        return out;
+    }
+
+    out.available = true;
+    out.chip_num = 2u;
+    out.chip_map_start = static_cast<uint32_t>(dev0);
+    out.port_0_to_1 = c01.send_port[0];
+    out.port_1_to_0 = c10.send_port[0];
+    out.reason = "ready";
+    return out;
+#endif
+}
+
+} // namespace
+
 MultiDeviceGroup::MultiDeviceGroup(std::vector<BareRuntime*> runtimes, bool force_host_xfer)
     : runtimes_(std::move(runtimes)),
       link_(force_host_xfer),
@@ -1068,6 +1215,7 @@ MultiDeviceGroup::MultiDeviceGroup(std::vector<BareRuntime*> runtimes, bool forc
             throw std::invalid_argument("MultiDeviceGroup contains null BareRuntime");
         }
     }
+    refresh_c2c_topology(force_host_xfer);
     state_->exceptions.resize(runtimes_.size());
     if (runtimes_.size() > 1u) {
         workers_.reserve(runtimes_.size() - 1u);
@@ -1145,6 +1293,28 @@ void MultiDeviceGroup::parallel_run(const std::function<void(size_t rank)>& fn) 
 
     for (auto& e : state_->exceptions) {
         if (e) std::rethrow_exception(e);
+    }
+}
+
+void MultiDeviceGroup::refresh_c2c_topology(bool force_host_xfer) {
+    c2c_status_ = probe_c2c_topology(runtimes_, force_host_xfer);
+    const char* prof = std::getenv("CV84X6_TP_PROFILE");
+    const bool log_prof = (prof && prof[0] != '\0' && std::strcmp(prof, "0") != 0);
+    C2cAllReduceMode mode = C2cAllReduceMode::Auto;
+    try {
+        mode = parse_c2c_allreduce_env();
+    } catch (...) {
+    }
+    if (c2c_status_.available && log_prof) {
+        std::fprintf(stderr,
+                     "[cv84x6-c2c] hardware C2C AllReduce active (chip_num=%u map_start=%u ports=%d/%d)\n",
+                     c2c_status_.chip_num, c2c_status_.chip_map_start,
+                     static_cast<int>(c2c_status_.port_0_to_1),
+                     static_cast<int>(c2c_status_.port_1_to_0));
+    } else if (!c2c_status_.available && (log_prof || mode == C2cAllReduceMode::ForceOn)) {
+        std::fprintf(stderr,
+                     "[cv84x6-c2c] hardware C2C AllReduce unavailable (%s); falling back to DeviceLink\n",
+                     c2c_status_.reason.c_str());
     }
 }
 
