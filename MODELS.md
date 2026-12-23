@@ -3,7 +3,7 @@
 本文档统一收录 **`cv84x6-gguf-jit`**（零改动上游 `llama.cpp v1.2.0` / `stable-diffusion.cpp` + `libggml-cv84x6.so`）在 **CV84X6（BM1684X2）64GB 四核开发板**上已实测通过的**开源社区原版 GGUF 模型**，涵盖上游源链接、文件规格、单路 Release 服务性能（512–8K）、1–8 路并发合批性能（1K+128）、多模态 ViT、Embedding/Reranking、PCIe EP / 双芯协同、图像/音视频扩散生成与官方精度基准。
 
 > **收录口径**：
-> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复、PR #40 非对齐 `lm_head`/独立 `attn_gate`/Dense+MoE 混排与通用 ViT Resampler、PR #41 GEGLU/4-Norm/零 ION Gated PLE/异构多域 KV 共享与 MTP、PR #45 Qwen4 1-Launch 并发 Decode/长上下文 QSA Prefill/LMEM 融合与冷启动优化、PR #68 多设备发现与 PCIe EP 非 `mmap` 推理优化、PR #69 拓扑无关跨卡互联与双芯 `PP=N`/`TP=N` 协同推理、PR #71 通用 Diffusion/DiT/VAE/音视频原语与 Resident BF16 内存池修复）；上游 `llama.cpp v1.2.0`（`7b923e60`）与 `stable-diffusion.cpp`（`96eeca1`）均 0 改动。
+> - 代码基线：`zfsopv/cv84x6-gguf-jit`（含 PR #31 跨架构静态命令复用与调度优化、PR #32 Embedding/Rerank 4 核原生支持、PR #35 Qwen4 跨请求 KV 隔离与 256B 对齐修复、PR #40 非对齐 `lm_head`/独立 `attn_gate`/Dense+MoE 混排与通用 ViT Resampler、PR #41 GEGLU/4-Norm/零 ION Gated PLE/异构多域 KV 共享与 MTP、PR #45 Qwen4 1-Launch 并发 Decode/长上下文 QSA Prefill/LMEM 融合与冷启动优化、PR #68 多设备发现与 PCIe EP 非 `mmap` 推理优化、PR #69 拓扑无关跨卡互联与双芯 `PP=N`/`TP=N` 协同推理、PR #71 通用 Diffusion/DiT/VAE/音视频原语与 Resident BF16 内存池修复、PR #73 大型混合 Dense 跨 KV 窗口预填指令复用、固定 K 归约下投影合批、W5/W6 低位平面 LMEM 复用与 AArch64 NEON IQ4 直写重排）；上游 `llama.cpp v1.2.0`（`7b923e60`）与 `stable-diffusion.cpp`（`96eeca1`）均 0 改动。
 > - **仅收录公开开源社区原版权重**（或明确标注自官方开源权重按标准 `llama.cpp` 流程转制的 `Q4_K_M`），下载后零编译直跑。
 > - 全部性能数据均为 **Release 正式模式**（关闭 `CV84X6_POISON_ION_MIB`、关闭 dev 全词表校验、关闭跨请求前缀复用 `--cache-ram 0`、4 核满载、`fallback=0`）。
 
@@ -17,7 +17,7 @@
 |---|---|---|---|---:|---:|---|
 | **`Qwen3.5-4B`** | `qwen35` (24×GDN + 8×FA, 4B) | `Q4_K_M` | `Qwen3.5-4B-Q4_K_M.gguf` (+ `mmproj-BF16.gguf`) | `2.553 GiB` (`2,740,937,888 B`) | `3.60 / 4.75 GiB` | [HF: unsloth/Qwen3.5-4B-GGUF](https://huggingface.co/unsloth/Qwen3.5-4B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.5-4B-GGUF) |
 | **`Qwen3.5-9B`** | `qwen35` (24×GDN + 8×FA, 9B) | `Q4_K_M` | `Qwen3.5-9B-Q4_K_M.gguf` (+ `mmproj-BF16.gguf`) | `5.290 GiB` (`5,680,522,464 B`) | `6.05 / 7.46 GiB` | [HF: unsloth/Qwen3.5-9B-GGUF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.5-9B-GGUF) |
-| **`Qwen3.8-27B`** | `qwen35` (64L Dense: 48×GDN + 16×FA, 27B) | `UD-Q4_K_M` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `15.427 GiB` (`16,564,259,744 B`) | 单卡 `~16 GiB`（双芯 `50/50` 对称分片） | [HF: unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) |
+| **`Qwen3.8-27B`** | `qwen35` (64L Dense: 48×GDN + 16×FA, 27B) | `UD-Q4_K_M` | `Qwen3.8-27B-UD-Q4_K_M.gguf` | `15.427 GiB` (`16,564,259,744 B`) | 单卡 `17.63 / 18.86 GiB`（CB `B=8` 峰值 `20.44 GiB`；双芯 `50/50` 对称分片） | [HF: unsloth/Qwen3.8-27B-GGUF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) |
 | **`Qwen3.6-35B-A3B` (UD-S)** | `qwen35moe` (30×GDN + 10×FA, E256/k8, 35B/A3B) | `UD-Q4_K_S` | `Qwen3.6-35B-A3B-UD-Q4_K_S.gguf` (+ `mmproj-BF16.gguf`) | `19.458 GiB` (`20,893,015,008 B`) | `21.68 / 22.47 GiB` | [HF: unsloth/Qwen3.6-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.6-35B-A3B-GGUF) |
 | **`Qwen3.6-35B-A3B` (UD-M)** | `qwen35moe` (30×GDN + 10×FA, E256/k8, 35B/A3B) | `UD-Q4_K_M` | `Qwen3.6-35B-A3B-UD-Q4_K_M.gguf` (+ `mmproj-BF16.gguf`) | `20.614 GiB` (`22,134,528,992 B`) | `22.84 / 23.64 GiB` | [HF: unsloth/Qwen3.6-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.6-35B-A3B-GGUF) |
 | **`MiniCPM-V-4.7-35B-A3B`** | `qwen35moe` (30×GDN + 10×FA, E256/k8, 35B/A3B) | `Q4_K_M` | `MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf` | `19.713 GiB` (`21,166,255,008 B`) | `22.22 / 23.01 GiB` | [HF: openbmb/MiniCPM-V-4.7-35B-A3B-gguf](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) · [MS](https://www.modelscope.cn/models/OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf) |
@@ -298,6 +298,25 @@ CV84X6_MULTI_MODE=pp llama-bench -m Qwen3.8-27B-UD-Q4_K_M.gguf -dev CV84X6 -ngl 
 # 4. 双芯统一虚拟设备 TP=2（推荐大 Dense 模型 Decode 与合批；附加 CV84X6_FORCE_HOST_XFER=1 可模拟纯 2× PCIe EP）
 CV84X6_MULTI_MODE=tp llama-server -m Qwen3.8-27B-UD-Q4_K_M.gguf -dev CV84X6 -ngl 99 -fa 1 -lm none -c 4096 --cache-ram 0 --port 18083
 ```
+
+### 8.4 单芯 4 核大型混合 Dense 专项优化（PR #73 同板配对实测）
+
+> **收录口径（PR #73）**：64GB 单芯 4 核 SoC，`-ngl 99 -dev CV84X6 -lm none`，关闭投毒与跨请求前缀缓存，`fallback = 0`。单流 `llama-bench -p 512,2048 -n 128 -ub 512 -r 3`（2 轮均值）；合批 `llama-batched-bench -c 4096 -ub 512 -npp 256 -ntg 32 -npl 1,2,4,8`（5 轮独立进程均值）；冷加载驱逐文件页并经 `mincore` 确认 `0` 页驻留（2 次均值）。
+
+| 模型与指标 | 优化前基线 | **PR #73 优化后** | 变化 |
+|---|---:|---:|---:|
+| **`Qwen3.8-27B-UD-Q4_K_M`** 冷加载耗时（热重开） | `69.62 s` (`29.20 s`) | **`58.58 s`** (**`19.07 s`**) | **`-15.85%`** (`-34.7%`) |
+| 静态 ION / 单流峰值 ION / **合批峰值 ION** | `17.63 / 18.72 / 23.15 GiB` | `17.63 / 18.86 /` **`20.44 GiB`** | 合批峰值 **`-2.71 GiB` (`-11.70%`)** |
+| 单流 `pp512` / `pp2048` / `tg128` (`tok/s`) | `431.98 / 425.06 / 5.924` | **`440.38 / 433.38 / 5.961`** | `+1.94% / +1.96% / +0.63%` |
+| 合批 `B=1` `S_PP` / `S_TG` (`tok/s`) | `288.21 / 5.81` | **`347.99 / 5.88`** | **`+20.74%`** / `+1.10%` |
+| 合批 `B=2` `S_PP` / `S_TG` (`tok/s`) | `304.87 / 11.36` | **`368.35 / 11.51`** | **`+20.82%`** / `+1.34%` |
+| 合批 `B=4` `S_PP` / `S_TG` (`tok/s`) | `278.04 / 21.66` | **`387.84 / 22.03`** | **`+39.49%`** / `+1.70%` |
+| **合批 `B=8` `S_PP` / `S_TG` (`tok/s`)** | `267.81 / 39.66` | **`390.77 / 40.58`** | **`+45.91%`** / **`+2.33%`** |
+| **`Qwen3.5-4B-Q4_K_M`** 单流 `pp512` / `pp2048` / `tg128` | `2,203.60 / 2,139.68 / 34.841` | **`2,272.90 / 2,215.71 / 34.921`** | **`+3.14% / +3.55% / +0.23%`** |
+| **`Qwen3.5-4B-Q4_K_M`** 合批 `B=8` `S_PP` / `S_TG` | `1,634.84 / 199.02` | **`1,906.94 / 204.06`** | **`+16.64%`** / **`+2.53%`** |
+
+- **严格零精度退化**：`wiki.test.raw` 前 32 个 `512`-token 分块 PPL 完全一致（`Qwen3.8-27B` `5.5751 ± 0.14576`，`Qwen3.5-4B` `8.2593 ± 0.24118`，`Δ = 0%`）；`1024 MiB` 投毒贪心输出逐字节一致，固定调度下 `849/849` 行全词表 FP32 logits 逐字节一致，1/2/4 核全通过。
+- **物理带宽天花板说明**：`Qwen3.8-27B-UD-Q4_K_M` 排除未执行层与按行查表词嵌入后，主投影与输出头单步逻辑权重读量高达 `17.62 GiB`（其中 FFN 占 `66.4%`、量化参数占 `2.98 GiB`），单路 `5.92–5.96 tok/s` 已对应约 `112 GB/s` 有效访存带宽（约达单芯 DDR 理论带宽 `~82%`），因此单流解码已逼近物理访存上限；多路并发与合批场景通过跨 KV 窗口复用预填指令与固定 K 归约下投影合批，充分释放了 `S_PP +45.91%` 与峰值显存 `-2.71 GiB` 收益。
 
 ---
 
