@@ -56,8 +56,10 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
 
     if (entry.kind == PendingLogitsKind::ReadyMultiIon) {
         const size_t n_ranks = ctx.multi_sub_ctxs.size();
-        if (n_ranks == 0 || (entry.vocab_size % static_cast<uint32_t>(n_ranks)) != 0) return false;
-        const uint32_t v_rank = entry.vocab_size / static_cast<uint32_t>(n_ranks);
+        if (n_ranks == 0) return false;
+        const bool replicated_head = (entry.multi_vocab_rank == entry.vocab_size);
+        if (!replicated_head && (entry.vocab_size % static_cast<uint32_t>(n_ranks)) != 0) return false;
+        const uint32_t v_rank = replicated_head ? entry.vocab_size : (entry.vocab_size / static_cast<uint32_t>(n_ranks));
         const bool full_aligned = aligned && offset == 0 && size == total_f32_bytes;
         if (!full_aligned) {
             ctx.host_f32_out.resize(total_elems);
@@ -86,7 +88,9 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
                                 v_rank);
             }
         };
-        if (ctx.dev_ctx && ctx.dev_ctx->multi_group) {
+        if (replicated_head) {
+            read_rank(0u);
+        } else if (ctx.dev_ctx && ctx.dev_ctx->multi_group) {
             ctx.dev_ctx->multi_group->parallel_run(read_rank);
         } else {
             for (size_t r = 0; r < n_ranks; ++r) read_rank(r);

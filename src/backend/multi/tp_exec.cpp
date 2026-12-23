@@ -394,8 +394,10 @@ void publish_tp_sharded_logits(BackendContext& ctx,
                                bool is_moe_head) {
     const size_t n_ranks = ctx.multi_sub_ctxs.size();
     const uint32_t full_vocab = g.vocab_size;
+    const bool replicated_head = (vocab_rank == full_vocab);
+    const size_t active_ranks = replicated_head ? 1u : n_ranks;
 
-    // 1. Fast parallel greedy sampling directly across N sharded logits_ions (zero full-vocab gather!)
+    // 1. Fast parallel greedy sampling directly across active logits_ions (zero full-vocab gather!)
     const bool pure_greedy = !g.sampled_rows.empty() &&
                              (!g.sampling_tail.valid ||
                               (g.sampling_tail.stages.size() == 1u &&
@@ -404,10 +406,10 @@ void publish_tp_sharded_logits(BackendContext& ctx,
     if (pure_greedy && n_rows > 0 && vocab_rank > 0) {
         const size_t n_targets = g.sampled_rows.size();
         const size_t rank_elems = static_cast<size_t>(n_rows) * vocab_rank;
-        std::vector<std::vector<uint32_t>> r_best_idx(n_ranks, std::vector<uint32_t>(n_targets, 0));
-        std::vector<std::vector<float>> r_best_val(n_ranks, std::vector<float>(n_targets, -1e30f));
+        std::vector<std::vector<uint32_t>> r_best_idx(active_ranks, std::vector<uint32_t>(n_targets, 0));
+        std::vector<std::vector<float>> r_best_val(active_ranks, std::vector<float>(n_targets, -1e30f));
 
-        group.parallel_run([&](size_t r) {
+        auto scan_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             const uint16_t* base = nullptr;
             const uint16_t* mapped = sc.opt_mmap_ion
@@ -428,12 +430,17 @@ void publish_tp_sharded_logits(BackendContext& ctx,
                 r_best_idx[r][t] = static_cast<uint32_t>(r) * vocab_rank + local_best;
                 r_best_val[r][t] = (local_best < vocab_rank) ? bf16_to_f32(rp[local_best]) : -1e30f;
             }
-        });
+        };
+        if (replicated_head) {
+            scan_rank(0u);
+        } else {
+            group.parallel_run(scan_rank);
+        }
 
         for (size_t t = 0; t < n_targets; ++t) {
             uint32_t best_id = r_best_idx[0][t];
             float best_val = r_best_val[0][t];
-            for (size_t r = 1; r < n_ranks; ++r) {
+            for (size_t r = 1; r < active_ranks; ++r) {
                 if (r_best_val[r][t] > best_val) {
                     best_val = r_best_val[r][t];
                     best_id = r_best_idx[r][t];
@@ -458,7 +465,7 @@ void publish_tp_sharded_logits(BackendContext& ctx,
         // Gather full [n_rows, V] BF16 for host stochastic sampling tail
         const size_t total_elems = static_cast<size_t>(n_rows) * full_vocab;
         ctx.host_bf16_out.resize(total_elems);
-        group.parallel_run([&](size_t r) {
+        auto gather_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             const size_t re = static_cast<size_t>(n_rows) * vocab_rank;
             const uint16_t* mapped = sc.opt_mmap_ion
@@ -479,7 +486,12 @@ void publish_tp_sharded_logits(BackendContext& ctx,
                             src + static_cast<size_t>(row) * vocab_rank,
                             static_cast<size_t>(vocab_rank) * sizeof(uint16_t));
             }
-        });
+        };
+        if (replicated_head) {
+            gather_rank(0u);
+        } else {
+            group.parallel_run(gather_rank);
+        }
         const uint32_t ridx = g.sampled_rows.empty()
                                   ? (n_rows - 1u)
                                   : std::min(g.sampled_rows[0].row_idx, n_rows - 1u);
@@ -499,6 +511,7 @@ void publish_tp_sharded_logits(BackendContext& ctx,
             e.n_outputs = n_rows;
             e.hidden_size = g.hidden_size;
             e.vocab_size = full_vocab;
+            e.multi_vocab_rank = vocab_rank;
             e.structural_hash = g.structural_hash;
             const uint64_t loff = lb->offset_of(g.logits_tensor);
             std::lock_guard<std::mutex> lk(lb->mu);

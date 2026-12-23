@@ -80,16 +80,17 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
     const std::string s(name);
 
     if (s == "output.weight" || (!has_separate_output_weight && s == "token_embd.weight")) {
-        if (ne[1] >= static_cast<int64_t>(n_ranks) * 64 &&
+        if (ne[1] >= static_cast<int64_t>(n_ranks) * 16 &&
             (ne[1] % static_cast<int64_t>(n_ranks)) == 0 &&
-            ((ne[1] / static_cast<int64_t>(n_ranks)) % 64) == 0) {
+            ((ne[1] / static_cast<int64_t>(n_ranks)) % 16) == 0) {
             return TensorShardKind::ColSplit;
         }
         return TensorShardKind::Replicated;
     }
     if (s == "output.bias") {
-        if (ne[0] >= static_cast<int64_t>(n_ranks) * 64 &&
-            (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {
+        if (ne[0] >= static_cast<int64_t>(n_ranks) * 16 &&
+            (ne[0] % static_cast<int64_t>(n_ranks)) == 0 &&
+            ((ne[0] / static_cast<int64_t>(n_ranks)) % 16) == 0) {
             return TensorShardKind::GdnHead1dSplit;
         }
         return TensorShardKind::Replicated;
