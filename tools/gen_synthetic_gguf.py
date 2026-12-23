@@ -307,7 +307,8 @@ def build_dense_gqa(path: str, seed: int = 101, wtype: int = GGML_TYPE_Q4_0,
     return w.write(path)
 
 
-def build_hybrid_gdn_fa(path: str, seed: int = 202) -> int:
+def build_hybrid_gdn_fa(path: str, seed: int = 202, *, alpha_type: int = GGML_TYPE_F32,
+                        beta_type: int = GGML_TYPE_F32, wide: bool = False) -> int:
     """Generic Hybrid Linear-Recurrent (GDN) + Full-Attention topology with non-16-aligned vocab."""
     rng = DetRng(seed)
     arch = "qwen35"
@@ -315,17 +316,17 @@ def build_hybrid_gdn_fa(path: str, seed: int = 202) -> int:
     full_interval = 4
     n_embd = 256
     n_ff = 512
-    n_head = 4
+    n_head = 16 if wide else 4
     n_head_kv = 4
-    head_dim = 128
+    head_dim = 256 if wide else 128
     rotary_dim = 64
     ssm_d_conv = 4
     ssm_d_state = 128
-    ssm_n_group = 4
-    ssm_dt_rank = 8
-    ssm_d_inner = ssm_dt_rank * ssm_d_state  # 1024
-    key_dim = ssm_n_group * ssm_d_state      # 512
-    conv_dim = 2 * key_dim + ssm_d_inner     # 2048
+    ssm_n_group = 16 if wide else 4
+    ssm_dt_rank = 32 if wide else 8
+    ssm_d_inner = ssm_dt_rank * ssm_d_state
+    key_dim = ssm_n_group * ssm_d_state
+    conv_dim = 2 * key_dim + ssm_d_inner
     vocab = 523  # Intentionally non-16-aligned vocab tail (523 % 16 == 11)
     wtype = GGML_TYPE_Q4_0
 
@@ -343,7 +344,7 @@ def build_hybrid_gdn_fa(path: str, seed: int = 202) -> int:
     w.add_u32(f"{arch}.rope.dimension_count", rotary_dim)
     w.add_array(f"{arch}.rope.dimension_sections", GGUF_TYPE_INT32, [11, 11, 10, 0])
     w.add_f32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
-    w.add_f32(f"{arch}.rope.freq_base", 10000.0)
+    w.add_f32(f"{arch}.rope.freq_base", 10000000.0 if wide else 10000.0)
     w.add_u32(f"{arch}.full_attention_interval", full_interval)
     w.add_u32(f"{arch}.ssm.conv_kernel", ssm_d_conv)
     w.add_u32(f"{arch}.ssm.inner_size", ssm_d_inner)
@@ -374,8 +375,11 @@ def build_hybrid_gdn_fa(path: str, seed: int = 202) -> int:
             w.add_tensor(p + "ssm_conv1d.weight", (ssm_d_conv, conv_dim), GGML_TYPE_F32, make_f32_rand(rng, ssm_d_conv * conv_dim, 0.1))
             w.add_tensor(p + "ssm_dt.bias", (ssm_dt_rank,), GGML_TYPE_F32, make_f32_const(ssm_dt_rank, 0.0))
             w.add_tensor(p + "ssm_a", (ssm_dt_rank,), GGML_TYPE_F32, make_f32_const(ssm_dt_rank, -0.25))
-            w.add_tensor(p + "ssm_beta.weight", (n_embd, ssm_dt_rank), GGML_TYPE_F32, make_f32_rand(rng, n_embd * ssm_dt_rank, 0.05))
-            w.add_tensor(p + "ssm_alpha.weight", (n_embd, ssm_dt_rank), GGML_TYPE_F32, make_f32_rand(rng, n_embd * ssm_dt_rank, 0.05))
+            for name, dtype in (("ssm_beta", beta_type), ("ssm_alpha", alpha_type)):
+                dims = (n_embd, ssm_dt_rank)
+                data = (make_f32_rand(rng, n_embd * ssm_dt_rank, 0.05) if dtype == GGML_TYPE_F32
+                        else make_weight_tensor(rng, dims, dtype))
+                w.add_tensor(p + name + ".weight", dims, dtype, data)
             w.add_tensor(p + "ssm_norm.weight", (ssm_d_state,), GGML_TYPE_F32, make_f32_const(ssm_d_state, 1.0))
             w.add_tensor(p + "ssm_out.weight", (ssm_d_inner, n_embd), wtype, make_weight_tensor(rng, (ssm_d_inner, n_embd), wtype))
         w.add_tensor(p + "ffn_gate.weight", (n_embd, n_ff), wtype, make_weight_tensor(rng, (n_embd, n_ff), wtype))
@@ -643,6 +647,10 @@ def build_sampler_gqa(path: str, seed: int = 808) -> int:
 TOPOLOGIES = {
     "dense_gqa": lambda p: build_dense_gqa(p, seed=101, wtype=GGML_TYPE_Q4_0, pooling_type=0),
     "hybrid_gdn_fa": lambda p: build_hybrid_gdn_fa(p, seed=202),
+    "hybrid_gdn_fa_alpha_f32": lambda p: build_hybrid_gdn_fa(p, beta_type=GGML_TYPE_Q8_0),
+    "hybrid_gdn_fa_beta_f32": lambda p: build_hybrid_gdn_fa(p, alpha_type=GGML_TYPE_Q8_0),
+    "hybrid_gdn_fa_q8": lambda p: build_hybrid_gdn_fa(p, alpha_type=GGML_TYPE_Q8_0, beta_type=GGML_TYPE_Q8_0),
+    "hybrid_gdn_fa_wide": lambda p: build_hybrid_gdn_fa(p, alpha_type=GGML_TYPE_Q8_0, beta_type=GGML_TYPE_Q8_0, wide=True),
     "sparse_moe": lambda p: build_sparse_moe(p, seed=303),
     "mixed_dense_moe": lambda p: build_hybrid_moe_shared(p, seed=404),
     "dense_qkv_bias": lambda p: build_dense_qkv_bias(p, seed=505),

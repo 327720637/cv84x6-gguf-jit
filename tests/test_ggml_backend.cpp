@@ -21,6 +21,81 @@ using namespace cv84x6;
 
 static std::string g_plugin_path;
 
+namespace {
+
+// Reuse the real attention and state writers below. Each variation builds a
+// complete residual, FFN, output norm and head, so a suffix match also fails.
+struct SelectionTail {
+    ggml_context* ctx;
+    ggml_cgraph* prefix;
+    ggml_tensor* residual;
+    ggml_tensor* wo;
+
+    ggml_tensor* ids(int64_t n) const { return ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n); }
+
+    ggml_cgraph* build(ggml_tensor* pre, ggml_tensor* residual_ids,
+                       ggml_tensor* projected_ids, ggml_tensor* norm_ids) const {
+        const int64_t h = residual->ne[0];
+        auto linear = [&](ggml_tensor* x) {
+            return ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, h, h), x);
+        };
+        auto norm = [&](ggml_tensor* x) {
+            return ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h));
+        };
+        auto* attn = ggml_mul_mat(ctx, wo, pre);
+        if (projected_ids) attn = ggml_get_rows(ctx, attn, projected_ids);
+        auto* skip = residual_ids ? ggml_get_rows(ctx, residual, residual_ids) : residual;
+        auto* sum = attn->ne[1] < skip->ne[1] ? ggml_add(ctx, skip, attn) : ggml_add(ctx, attn, skip);
+        auto* x = norm(sum);
+        x = norm(ggml_add(ctx, linear(ggml_swiglu_split(ctx, linear(x), linear(x))), sum));
+        if (norm_ids) x = ggml_get_rows(ctx, x, norm_ids);
+        auto* graph = ggml_graph_dup(ctx, prefix, false);
+        ggml_build_forward_expand(graph, linear(x));
+        return graph;
+    }
+
+    bool matches(ggml_tensor* pre, ggml_tensor* residual_ids = nullptr,
+                 ggml_tensor* projected_ids = nullptr, ggml_tensor* norm_ids = nullptr) const {
+        auto* graph = build(pre, residual_ids, projected_ids, norm_ids);
+        MatchedLlmGraph plan;
+        if (!match_transformer_llm_graph(graph, plan)) return false;
+        ASSERT_TRUE(plan.has_lm_head && plan.logits_tensor);
+        ASSERT_EQ(plan.M, static_cast<uint32_t>(residual->ne[1]));
+        ASSERT_EQ(plan.n_outputs, static_cast<uint32_t>(plan.logits_tensor->ne[1]));
+        ASSERT_EQ(plan.inp_out_ids, norm_ids ? norm_ids : residual_ids);
+        ASSERT_EQ(plan.crop_before_last_ffn, residual_ids != nullptr);
+        return true;
+    }
+
+    void check(ggml_tensor* gated, bool allow_before) const {
+        const int64_t m = residual->ne[1];
+        auto* pair = ids(2);
+        auto* full = ids(m);
+        auto* backing = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 2, 2);
+        auto* strided = ggml_transpose(ctx, ggml_view_2d(ctx, backing, 1, 2, backing->nb[1], 0));
+        auto crop = [&](ggml_tensor* index) { return ggml_get_rows(ctx, gated, index); };
+
+        ASSERT_TRUE(matches(gated, pair, pair));                // after projection
+        ASSERT_TRUE(matches(gated, nullptr, nullptr, pair));    // after output norm only
+        ASSERT_EQ(matches(crop(pair), pair), allow_before);
+        ASSERT_TRUE(!matches(crop(ids(2)), pair));              // different index tensors
+        ASSERT_TRUE(!matches(crop(full)));                      // full length can still reorder
+        ASSERT_TRUE(!matches(crop(ids(1))));                    // broadcast ADD
+        ASSERT_TRUE(!matches(crop(strided), strided));
+        ASSERT_TRUE(!matches(crop(pair), pair, nullptr, ids(2)));
+        ASSERT_TRUE(!matches(crop(full), pair, pair));
+        ASSERT_TRUE(!matches(gated, full));
+        ASSERT_TRUE(!matches(gated, pair, ids(2)));
+        ASSERT_TRUE(!matches(gated, strided, strided));
+        ASSERT_TRUE(!matches(gated, nullptr, nullptr, strided));
+        ASSERT_TRUE(!matches(gated, pair, pair, ids(1)));
+        auto* computed = ggml_dup(ctx, pair); // unavailable before the prefix runs
+        ASSERT_TRUE(!matches(gated, computed, computed));
+    }
+};
+
+} // namespace
+
 // Helper: build a synthetic Llama-3 / Qwen2.5 / Qwen3 / Qwen3.5 cgraph and verify pattern matcher
 TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
     struct Case {
@@ -37,6 +112,8 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         bool native_bf16 = false;
         bool native_half = false;
         bool empty_crop = false;
+        int tokens = 4;
+        bool mid_crop = false;
     };
     const Case cases[] = {
         {"Llama-3.2-3B", GGML_ROPE_TYPE_NORMAL, true,  false, false, false, 24, 8, 128, 128},
@@ -44,6 +121,8 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         {"Qwen3-0.6B",   GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128},
         {"Qwen3.5-FA",   GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64},
         {"No-output",    GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64, false, false, true},
+        {"Paired rows",  GGML_ROPE_TYPE_NEOX,   false, false, true,  true,   4, 4, 128, 64, false, false, false, 8},
+        {"Middle crop",  GGML_ROPE_TYPE_NEOX,   false, false, true,  true,   4, 4, 128, 64, false, false, false, 8, true},
         {"BF16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, true},
         {"FP16-encoder", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, false, true},
     };
@@ -52,7 +131,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         const int hidden = 1024;
         const int ffn = 2048;
         const int vocab = 1024;
-        const int M = 4;
+        const int M = tc.tokens;
         const int n_kv = 64;
         const int n_layers = 2;
 
@@ -156,11 +235,36 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
                                                   0.0f, 0.0f);
             cur = ggml_reshape_2d(ctx, fa, q_dim, M);
             if (tc.has_out_gate) {
+                if (il == n_layers - 1 && !tc.empty_crop && !tc.mid_crop) {
+                    SelectionTail tail{ctx, gf, inpSA, wo};
+                    auto* ids = tail.ids(2);
+                    auto* raw = ggml_get_rows(ctx, cur, ids);
+                    auto legacy = [&](ggml_tensor* index) {
+                        return ggml_mul(ctx, raw, ggml_sigmoid(ctx, ggml_get_rows(ctx, gate, index)));
+                    };
+                    ASSERT_TRUE(tail.matches(legacy(ids), ids));
+                    ASSERT_TRUE(!tail.matches(legacy(tail.ids(2)), ids));
+                    ASSERT_TRUE(!tail.matches(legacy(tail.ids(1)), ids));
+                    ASSERT_TRUE(!tail.matches(raw, ids)); // selection without a gate
+
+                    auto* heads = ggml_reshape_3d(ctx, fa, tc.head_dim, tc.n_heads, M);
+                    auto* gated = ggml_mul(ctx, heads, ggml_sigmoid(ctx, gate->src[0]));
+                    auto* flat = ggml_reshape_2d(ctx, gated, q_dim, M);
+                    tail.check(flat, true);
+                    // Selecting the Q half as the gate keeps all extents unchanged.
+                    auto* gate_view = gate->src[0];
+                    const size_t offset = gate_view->view_offs;
+                    gate_view->view_offs = 0;
+                    ASSERT_TRUE(!tail.matches(ggml_get_rows(ctx, flat, ids), ids));
+                    ASSERT_TRUE(!tail.matches(legacy(ids), ids));
+                    gate_view->view_offs = offset;
+                }
                 cur = ggml_mul(ctx, cur, ggml_sigmoid(ctx, gate));
             }
+            if (tc.mid_crop && il == 0) cur = ggml_get_rows(ctx, cur, ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M));
             cur = ggml_mul_mat(ctx, wo, cur);
 
-            if (il == n_layers - 1 && !tc.empty_crop) {
+            if (il == n_layers - 1 && !tc.empty_crop && !tc.mid_crop) {
                 cur = ggml_get_rows(ctx, cur, out_ids);
                 inpSA = ggml_get_rows(ctx, inpSA, out_ids);
             }
@@ -181,6 +285,12 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
                                          ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
         ggml_build_forward_expand(gf, out_norm);
+        if (tc.mid_crop) {
+            MatchedLlmGraph partial;
+            ASSERT_TRUE(!match_transformer_llm_graph(gf, partial));
+            ggml_free(ctx);
+            continue;
+        }
         if (tc.empty_crop) {
             auto* empty = ggml_graph_dup(ctx, gf, false);
             auto* ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 0);
@@ -902,13 +1012,15 @@ TEST_CASE(match_multi_stream_fa_and_unified_kv_rows) {
 
 TEST_CASE(match_multi_slot_gdn_and_rs_lifecycle) {
     // Test GDN layer with n_seqs=4, n_seq_tokens=1, rs_head=2, rs_zero (FILL), s_copy (GET_ROWS+CPY)
-    for (bool in_place : {false, true}) {
+    struct Case { bool in_place; int n_seqs; int head_dim; };
+    for (auto [in_place, n_seqs, head_dim] : {Case{false, 4, 128}, Case{true, 4, 128},
+                                             Case{true, 1, 128}, Case{true, 1, 256}}) {
         const int hidden = 512, ffn = 1024, vocab = 512;
-        const int n_k_heads = 4, n_v_heads = 8, head_dim = 128;
-        const int qkv_dim = n_k_heads * head_dim * 2 + n_v_heads * head_dim; // 1024
-        const int v_dim = n_v_heads * head_dim;                              // 512
+        const int n_k_heads = 4, n_v_heads = 8;
+        const int qkv_dim = n_k_heads * head_dim * 2 + n_v_heads * head_dim;
+        const int v_dim = n_v_heads * head_dim;
         const int conv_k = 4;
-        const int n_seqs = 4, n_seq_tokens = 1, M = n_seqs * n_seq_tokens;
+        const int n_seq_tokens = n_seqs == 1 ? 8 : 1, M = n_seqs * n_seq_tokens;
         const int n_rows = 8;
         const int rs_head = 2;
 
@@ -987,10 +1099,33 @@ TEST_CASE(match_multi_slot_gdn_and_rs_lifecycle) {
         ggml_build_forward_expand(gf, ggml_cpy(ctx, new_s, s_state));
 
         ggml_tensor* norm_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, head_dim);
-        ggml_tensor* gated = ggml_mul(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), norm_w),
-                                      ggml_silu(ctx, ggml_reshape_4d(ctx, z, head_dim, n_v_heads, n_seq_tokens, n_seqs)));
-        ggml_tensor* ssm_o = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, v_dim, hidden),
-                                          ggml_reshape_2d(ctx, gated, v_dim, M));
+        auto* norm = ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), norm_w);
+        auto* act = ggml_silu(ctx, ggml_reshape_4d(ctx, z, head_dim, n_v_heads, n_seq_tokens, n_seqs));
+        auto* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, v_dim, hidden);
+        auto* gated = ggml_reshape_2d(ctx, ggml_mul(ctx, norm, act), v_dim, M);
+        if (n_seq_tokens == n_v_heads && head_dim == 128) {
+            SelectionTail tail{ctx, gf, inp, wo};
+            tail.check(gated, false);
+            // Equal extents make head/token transposes invisible to a shape-only check.
+            auto* swapped = ggml_view_4d(ctx, norm, head_dim, n_v_heads, n_seq_tokens, n_seqs,
+                                         norm->nb[2], norm->nb[1], norm->nb[3], 0);
+            auto* offset = ggml_view_4d(ctx, norm, head_dim, n_v_heads, 1, n_seqs,
+                                        norm->nb[1], norm->nb[2], norm->nb[3], norm->nb[2]);
+            for (auto* invalid : {swapped, ggml_permute(ctx, norm, 0, 2, 1, 3), offset}) {
+                ASSERT_TRUE(!tail.matches(ggml_reshape_2d(ctx, ggml_mul(ctx, act, invalid), v_dim, M)));
+            }
+            for (auto* proj : {alpha, beta_lin}) {
+                auto* quant = proj->src[0];
+                proj->src[0] = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hidden, n_v_heads);
+                ASSERT_TRUE(!tail.matches(gated));
+                proj->src[0] = quant;
+                const size_t stride = quant->nb[1];
+                quant->nb[1] *= 2;
+                ASSERT_TRUE(!tail.matches(gated));
+                quant->nb[1] = stride;
+            }
+        }
+        ggml_tensor* ssm_o = ggml_mul_mat(ctx, wo, gated);
 
         ggml_tensor* ffn_inp = ggml_add(ctx, ssm_o, inp);
         cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden));
@@ -1004,6 +1139,11 @@ TEST_CASE(match_multi_slot_gdn_and_rs_lifecycle) {
         ggml_build_forward_expand(gf, logits);
 
         MatchedLlmGraph matched;
+        if (head_dim == 256) {
+            ASSERT_TRUE(!match_transformer_llm_graph(gf, matched));
+            ggml_free(ctx);
+            continue;
+        }
         ASSERT_TRUE(match_transformer_llm_graph(gf, matched));
         ASSERT_EQ(matched.layers.size(), 1u);
         ASSERT_TRUE(matched.layers[0].is_gdn);

@@ -184,7 +184,7 @@ bool supports_gdn(const ggml_tensor* dst) {
     const auto* g = dst->src[3];
     const int64_t d = v->ne[0], h = v->ne[1], t = v->ne[2], b = v->ne[3];
     const int64_t slots = op_param_i32(dst, 0), pending = op_param_i32(dst, 1);
-    if ((d != 128 && d != 256) || slots < 1 || pending < 0 || dst->type != GGML_TYPE_F32 ||
+    if (d != 128 || slots < 1 || pending < 0 || dst->type != GGML_TYPE_F32 ||
         (v->type != GGML_TYPE_F32 && v->type != GGML_TYPE_BF16) ||
         !shape_is(dst, d * h, (t + slots * d) * b)) return false;
     for (const auto* x : {q, k}) {
