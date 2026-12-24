@@ -367,7 +367,7 @@ run_model_gate() {
         -p 'Explain why deterministic testing matters in three short points:' \
         --single-turn --simple-io --no-display-prompt --no-perf 2> $(printf '%q' "$poison_log") | grep -v '^\[ Prompt:' > $(printf '%q' "${poison_out}")"
     python3 "$SCRIPT_DIR/check_ggml_stats.py" npu "$poison_log"
-    grep -Fq "poisoned and released $POISON_MIB MiB ION with 0x7FFF7FFF" "$poison_log" ||
+    grep -Eq "poisoned and released ${POISON_MIB} MiB ION (on dev=[0-9]+ )?with 0x7FFF7FFF" "$poison_log" ||
         fail "no evidence of ION poisoning"
     grep -q '[^[:space:]]' "$clean_out" || fail "empty greedy output"
     if ! cmp -s "${clean_out}" "${poison_out}"; then
