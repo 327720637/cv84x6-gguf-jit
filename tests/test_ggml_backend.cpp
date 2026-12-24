@@ -3893,6 +3893,310 @@ TEST_CASE(match_hybrid_swa_nope_4norm_sep_gate_crop_and_scaled_softcap) {
     }
 }
 
+TEST_CASE(match_linear_hc_gdp_mqa_latent_moe_graph) {
+    auto run_case = [](int M, bool sparse_indexer, bool with_crop, MatchedLlmGraph& out) -> bool {
+        std::vector<uint8_t> mem(64 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+
+        const int64_t H = 256;
+        const int64_t S = 3;
+        const int64_t V = 512;
+        const int64_t n_ff = 512;
+        const int64_t lat = 128;
+        const int64_t ffn_exp = 256;
+        const int64_t E = 16;
+        const int64_t top_k_e = 4;
+        const int64_t h_gdp = 4;
+        const int64_t d_gdp = 128;
+        const int64_t v_gdp = 64;
+        const int64_t r_gdp = 3;
+        const int64_t k_conv = 4;
+        const int64_t ch_gdp = h_gdp * (d_gdp + r_gdp * (d_gdp + v_gdp));
+        const int64_t max_seq = sparse_indexer ? 64 : 16;
+        const int64_t idx_heads = 4;
+        const int64_t idx_dim = 128;
+        const int64_t idx_top_k = 16;
+
+        ggml_tensor* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V);
+        ggml_tensor* inp_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* x0 = ggml_get_rows(ctx, tok_embd, inp_tok);
+        ggml_tensor* streams = ggml_repeat_4d(ctx, ggml_reshape_2d(ctx, x0, 1, H * M), S, H * M, 1, 1);
+
+        std::vector<ggml_tensor*> side_effects;
+        auto lhc_read = [&](ggml_tensor* s_in, ggml_tensor* w_r, ggml_tensor* nw, float eps) {
+            ggml_tensor* sum = ggml_mul_mat(ctx, w_r, s_in);
+            return ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_2d(ctx, sum, H, M), eps), nw);
+        };
+        auto lhc_write = [&](ggml_tensor* s_in, ggml_tensor* w_m, ggml_tensor* w_w, ggml_tensor* upd) {
+            ggml_tensor* w = ggml_reshape_2d(ctx, w_w, 1, S);
+            ggml_tensor* u = ggml_reshape_2d(ctx, upd, 1, H * M);
+            return ggml_add(ctx, ggml_mul_mat(ctx, w_m, s_in), ggml_mul_mat(ctx, w, u));
+        };
+        auto relu_cap_sqr = [&](ggml_tensor* x, float lim) {
+            ggml_tensor* t = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, x, 1.0f / lim)), lim);
+            return ggml_sqr(ctx, ggml_relu(ctx, t));
+        };
+        auto build_gdp = [&](ggml_tensor* cur) {
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, h_gdp * d_gdp);
+            ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, h_gdp * d_gdp * r_gdp);
+            ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, h_gdp * v_gdp * r_gdp);
+            ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, h_gdp * v_gdp);
+            ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, h_gdp * v_gdp, H);
+            ggml_tensor* cw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, k_conv, ch_gdp);
+            ggml_tensor* wa = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, h_gdp);
+            ggml_tensor* wb = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, h_gdp * r_gdp);
+            ggml_tensor* ssm_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_gdp);
+            ggml_tensor* dt_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_gdp);
+            ggml_tensor* snw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, h_gdp * v_gdp);
+            ggml_tensor* r_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (k_conv - 1) * ch_gdp, 2);
+            ggml_tensor* s_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_gdp * d_gdp * h_gdp, 2);
+
+            ggml_tensor* qkv = ggml_concat(ctx, ggml_mul_mat(ctx, wq, cur), ggml_mul_mat(ctx, wk, cur), 0);
+            qkv = ggml_concat(ctx, qkv, ggml_mul_mat(ctx, wv, cur), 0);
+            qkv = ggml_reshape_3d(ctx, qkv, ch_gdp, M, 1);
+            ggml_tensor* c_st = ggml_view_2d(ctx, r_all, (k_conv - 1) * ch_gdp, 1, r_all->nb[1], 0);
+            ggml_tensor* c_in = ggml_concat(ctx, ggml_reshape_3d(ctx, c_st, k_conv - 1, ch_gdp, 1),
+                                            ggml_transpose(ctx, qkv), 0);
+            ggml_tensor* mixed = ggml_silu(ctx, ggml_ssm_conv(ctx, c_in, cw));
+            auto part = [&](int64_t off, int64_t w, int64_t st) {
+                return ggml_view_4d(ctx, mixed, w, h_gdp, st, M,
+                                    w * mixed->nb[0], w * h_gdp * mixed->nb[0], mixed->nb[1], off * mixed->nb[0]);
+            };
+            ggml_tensor* q = ggml_scale(ctx, ggml_rms_norm(ctx, part(0, d_gdp, 1), 1e-6f / float(d_gdp)),
+                                        1.0f / std::sqrt(float(d_gdp)));
+            ggml_tensor* k = ggml_scale(ctx, ggml_rms_norm(ctx, part(h_gdp * d_gdp, d_gdp, r_gdp), 1e-6f / float(d_gdp)),
+                                        1.0f / std::sqrt(float(d_gdp)));
+            ggml_tensor* val = part(h_gdp * d_gdp * (1 + r_gdp), v_gdp, r_gdp);
+            ggml_tensor* beta = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wb, cur));
+            ggml_tensor* g = ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, ggml_mul_mat(ctx, wa, cur), dt_b)), ssm_a);
+            q = ggml_pad_ext(ctx, q, 0, 0, 0, 0, r_gdp - 1, 0, 0, 0);
+            g = ggml_pad(ctx, ggml_reshape_3d(ctx, g, h_gdp, 1, M), 0, r_gdp - 1, 0, 0);
+            val = ggml_pad(ctx, val, d_gdp - v_gdp, 0, 0, 0);
+            ggml_tensor* st = ggml_reshape_4d(ctx, ggml_view_2d(ctx, s_all, d_gdp * d_gdp * h_gdp, 1, s_all->nb[1], 0),
+                                              d_gdp, d_gdp, h_gdp, 1);
+            ggml_tensor* res = ggml_gated_delta_net_ext(
+                ctx,
+                ggml_reshape_4d(ctx, q, d_gdp, h_gdp, M * r_gdp, 1),
+                ggml_reshape_4d(ctx, k, d_gdp, h_gdp, M * r_gdp, 1),
+                ggml_reshape_4d(ctx, val, d_gdp, h_gdp, M * r_gdp, 1),
+                ggml_reshape_4d(ctx, g, 1, h_gdp, M * r_gdp, 1),
+                ggml_reshape_4d(ctx, beta, 1, h_gdp, M * r_gdp, 1),
+                st, nullptr, nullptr, nullptr, nullptr, false);
+            ggml_tensor* g_out = ggml_view_4d(ctx, res, d_gdp, h_gdp, M * r_gdp, 1,
+                                              ggml_row_size(res->type, d_gdp),
+                                              ggml_row_size(res->type, d_gdp * h_gdp),
+                                              ggml_row_size(res->type, d_gdp * h_gdp * M * r_gdp), 0);
+            g_out = ggml_view_3d(ctx, g_out, v_gdp, h_gdp, M, g_out->nb[1], r_gdp * g_out->nb[2],
+                                 (r_gdp - 1) * g_out->nb[2]);
+            g_out = ggml_cont_2d(ctx, g_out, v_gdp * h_gdp, M);
+            g_out = ggml_mul(ctx, g_out, ggml_silu(ctx, ggml_mul_mat(ctx, wg, cur)));
+            g_out = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, g_out, v_gdp, h_gdp, M), 1e-5f);
+            g_out = ggml_mul(ctx, ggml_reshape_2d(ctx, g_out, v_gdp * h_gdp, M), snw);
+            return ggml_mul_mat(ctx, wo, g_out);
+        };
+
+        // Layer 0: GDP + Dense soft-capped ReLU^2 FFN
+        {
+            ggml_tensor* cur = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+            cur = build_gdp(cur);
+            streams = lhc_write(streams, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, S),
+                                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S), cur);
+            cur = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+            ggml_tensor* w_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_ff);
+            ggml_tensor* w_dn = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_ff, H);
+            cur = ggml_mul_mat(ctx, w_dn, relu_cap_sqr(ggml_mul_mat(ctx, w_up, cur), 16.0f));
+            streams = lhc_write(streams, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, S),
+                                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S), cur);
+        }
+
+        // Layer 1: NoPE MQA (16Q/1KV, d=256) + Direct Lightning Indexer + Attention-Only (NO FFN!)
+        {
+            const int64_t n_head = 16, n_kv = 1, hd = 256;
+            ggml_tensor* cur = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_head * hd);
+            ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_kv * hd);
+            ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_kv * hd);
+            ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, n_head * hd, H);
+            ggml_tensor* kc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv * hd, max_seq, 1);
+            ggml_tensor* vc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, n_kv * hd, max_seq, 1);
+            ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+            ggml_tensor* mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, max_seq, M, 1, 1);
+
+            ggml_tensor* q = ggml_permute(ctx, ggml_reshape_4d(ctx, ggml_mul_mat(ctx, wq, cur), hd, n_head, M, 1), 0, 2, 1, 3);
+            ggml_tensor* k_cur = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, wk, cur), n_kv * hd, M);
+            ggml_tensor* v_cur = ggml_reshape_2d(ctx, ggml_mul_mat(ctx, wv, cur), n_kv * hd, M);
+            side_effects.push_back(ggml_set_rows(ctx, kc, k_cur, k_idxs));
+            side_effects.push_back(ggml_set_rows(ctx, vc, v_cur, k_idxs));
+
+            // Direct Lightning Indexer K write
+            ggml_tensor* idx_k_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, idx_dim);
+            ggml_tensor* idx_kn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim);
+            ggml_tensor* idx_kn_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, idx_dim);
+            ggml_tensor* idx_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, idx_dim, max_seq, 1);
+            ggml_tensor* idx_k = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, ggml_mul_mat(ctx, idx_k_w, cur), 1e-6f),
+                                                        idx_kn_w), idx_kn_b);
+            side_effects.push_back(ggml_set_rows(ctx, idx_cache, ggml_reshape_2d(ctx, idx_k, idx_dim, M), k_idxs));
+
+            ggml_tensor* fa_mask = mask;
+            if (sparse_indexer) {
+                ggml_tensor* idx_qn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                ggml_tensor* idx_qn_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                ggml_tensor* idx_q_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, idx_heads * idx_dim);
+                ggml_tensor* idx_p_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, idx_heads);
+                ggml_tensor* iq_in = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), idx_qn_w), idx_qn_b);
+                ggml_tensor* iq = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, idx_q_w, iq_in), idx_dim, idx_heads, M, 1);
+                ggml_tensor* iw = ggml_reshape_4d(ctx, ggml_scale(ctx, ggml_mul_mat(ctx, idx_p_w, cur),
+                                                                  1.0f / std::sqrt(float(idx_dim * idx_heads))),
+                                                  idx_heads, M, 1, 1);
+                ggml_tensor* ikeys = ggml_view_4d(ctx, idx_cache, idx_dim, 1, max_seq, 1,
+                                                  idx_cache->nb[1], idx_cache->nb[1], idx_cache->nb[2], 0);
+                ggml_tensor* scores = ggml_lightning_indexer(ctx, iq, ikeys, iw, mask);
+                ggml_tensor* tk = ggml_top_k(ctx, scores, idx_top_k);
+#if GGML_BACKEND_API_VERSION >= 3
+                fa_mask = ggml_top_k_mask(ctx, mask, ggml_reshape_4d(ctx, tk, idx_top_k, M, 1, 1),
+                                          nullptr, nullptr, nullptr);
+#else
+                ggml_tensor* m_all = ggml_fill(ctx, mask, -INFINITY);
+                m_all = ggml_view_4d(ctx, m_all, 1, max_seq, M, 1, m_all->nb[0], m_all->nb[1], m_all->nb[2], 0);
+                ggml_tensor* zeros = ggml_fill(ctx, ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, idx_top_k, M, 1), 0.0f);
+                ggml_tensor* m_tk = ggml_set_rows(ctx, m_all, zeros,
+                                                  ggml_view_4d(ctx, tk, idx_top_k, M, 1, 1, tk->nb[1], tk->nb[2], tk->nb[3], 0));
+                fa_mask = ggml_add(ctx, ggml_view_4d(ctx, m_tk, max_seq, M, 1, 1, m_tk->nb[2], m_tk->nb[3], m_tk->nb[3], 0), mask);
+#endif
+            }
+
+            ggml_tensor* kv = ggml_view_4d(ctx, kc, hd, max_seq, n_kv, 1, kc->nb[1], kc->nb[2], kc->nb[2], 0);
+            ggml_tensor* vv = ggml_view_4d(ctx, vc, hd, max_seq, n_kv, 1, vc->nb[1], vc->nb[2], vc->nb[2], 0);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, q, kv, vv, fa_mask, 1.0f / std::sqrt(float(hd)), 0.0f, 0.0f);
+            ggml_tensor* ao = ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, n_head * hd, M));
+            streams = lhc_write(streams, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, S),
+                                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S), ao);
+        }
+
+        // Layer 2: GDP + Latent Shortcut MoE (MXFP4 experts + ReLU^2 + shared expert)
+        {
+            ggml_tensor* cur = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+            ggml_tensor* shortcut = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+            cur = build_gdp(cur);
+            streams = lhc_write(streams, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, S),
+                                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S), cur);
+
+            ggml_tensor* ffn_in = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                                           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+            ggml_tensor* w_gate_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, E);
+            ggml_tensor* exp_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+            ggml_tensor* w_lat_dn = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, lat);
+            ggml_tensor* w_lat_up = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, lat, H);
+            ggml_tensor* w_rn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, lat);
+            ggml_tensor* w_up_exps = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, lat, ffn_exp, E);
+            ggml_tensor* w_dn_exps = ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, ffn_exp, lat, E);
+            ggml_tensor* w_su = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, ffn_exp);
+            ggml_tensor* w_sd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, ffn_exp, H);
+
+            ggml_tensor* r_logits = ggml_mul_mat(ctx, w_gate_inp, shortcut);
+            ggml_tensor* r_probs = ggml_sigmoid(ctx, r_logits);
+            ggml_tensor* sel_probs = ggml_add(ctx, r_probs, exp_b);
+            ggml_tensor* sel = ggml_top_k(ctx, sel_probs, top_k_e);
+            ggml_tensor* w_sel = ggml_get_rows(ctx, ggml_reshape_3d(ctx, r_probs, 1, E, M), sel);
+            w_sel = ggml_reshape_2d(ctx, w_sel, top_k_e, M);
+            ggml_tensor* w_sum = ggml_clamp(ctx, ggml_sum_rows(ctx, w_sel), 6.103515625e-5f, INFINITY);
+            w_sel = ggml_scale(ctx, ggml_reshape_3d(ctx, ggml_div(ctx, w_sel, w_sum), 1, top_k_e, M), 3.16f);
+
+            ggml_tensor* latent = ggml_mul_mat(ctx, w_lat_dn, shortcut);
+            ggml_tensor* up_e = ggml_mul_mat_id(ctx, w_up_exps, ggml_reshape_3d(ctx, latent, lat, 1, M), sel);
+            ggml_tensor* act_e = relu_cap_sqr(up_e, 16.0f);
+            ggml_tensor* dn_e = ggml_mul_mat_id(ctx, w_dn_exps, act_e, sel);
+            ggml_tensor* weighted = ggml_mul(ctx, dn_e, w_sel);
+            ggml_tensor* acc = ggml_view_2d(ctx, weighted, lat, M, weighted->nb[2], 0);
+            for (int64_t k = 1; k < top_k_e; ++k) {
+                ggml_tensor* sl = ggml_view_2d(ctx, weighted, lat, M, weighted->nb[2], k * weighted->nb[1]);
+                acc = ggml_add(ctx, acc, sl);
+            }
+            ggml_tensor* routed = ggml_mul_mat(ctx, w_lat_up, ggml_mul(ctx, ggml_rms_norm(ctx, acc, 1e-5f), w_rn));
+            ggml_tensor* shared = ggml_mul_mat(ctx, w_sd, relu_cap_sqr(ggml_mul_mat(ctx, w_su, ffn_in), 16.0f));
+            streams = lhc_write(streams, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, S),
+                                ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S), ggml_add(ctx, shared, routed));
+        }
+
+        // Head: lhc_head_read + optional crop + lm_head
+        ggml_tensor* head = lhc_read(streams, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, S),
+                                     ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H), 1e-5f);
+        if (with_crop) {
+            ggml_tensor* out_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+            head = ggml_get_rows(ctx, head, out_ids);
+        }
+        ggml_tensor* w_out = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V);
+        ggml_tensor* logits = ggml_mul_mat(ctx, w_out, head);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        for (auto* se : side_effects) ggml_build_forward_expand(gf, se);
+        ggml_build_forward_expand(gf, logits);
+
+        const bool ok = match_transformer_llm_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    // Case 1: Decode M=1, non-sparse direct indexer (n_kv <= top_k)
+    {
+        MatchedLlmGraph m;
+        ASSERT_TRUE(run_case(1, false, false, m));
+        ASSERT_TRUE(m.has_linear_hc);
+        ASSERT_EQ(m.hc_mult, 3u);
+        ASSERT_TRUE(m.lhc_head_read.active);
+        ASSERT_TRUE(m.has_fused_get_rows);
+        ASSERT_TRUE(m.has_moe);
+        ASSERT_EQ(m.M, 1u);
+        ASSERT_EQ(m.n_outputs, 1u);
+        ASSERT_EQ(m.layers.size(), 3u);
+
+        // Layer 0: GDP + Dense ReLU^2
+        ASSERT_TRUE(m.layers[0].is_linear_hc && m.layers[0].is_gdp && m.layers[0].has_ffn && !m.layers[0].is_moe);
+        ASSERT_TRUE(m.layers[0].ffn_is_non_gated_relu_sqr);
+        ASSERT_NEAR(m.layers[0].ffn_relu_cap_limit, 16.0f, 1e-5f);
+        ASSERT_EQ(m.layers[0].gdp.num_heads, 4u);
+        ASSERT_EQ(m.layers[0].gdp.state_dim, 128u);
+        ASSERT_EQ(m.layers[0].gdp.val_dim, 64u);
+        ASSERT_EQ(m.layers[0].gdp.householder, 3u);
+
+        // Layer 1: NoPE MQA + Direct Indexer (non-sparse) + Attention-Only
+        ASSERT_TRUE(!m.layers[1].is_gdp && !m.layers[1].has_rope && !m.layers[1].has_ffn);
+        ASSERT_TRUE(m.layers[1].direct_idx.active && !m.layers[1].direct_idx.sparse_active);
+        ASSERT_EQ(m.layers[1].direct_idx.idx_head_dim, 128u);
+
+        // Layer 2: GDP + Latent Shortcut MoE (MXFP4)
+        ASSERT_TRUE(m.layers[2].is_gdp && m.layers[2].has_ffn && m.layers[2].is_moe);
+        ASSERT_TRUE(m.layers[2].lhc_moe_read.active);
+        ASSERT_TRUE(m.layers[2].moe.is_non_gated_relu_sqr);
+        ASSERT_EQ(m.layers[2].moe.latent_dim, 128u);
+        ASSERT_EQ(m.layers[2].moe.n_experts, 16u);
+        ASSERT_EQ(m.layers[2].moe.top_k, 4u);
+        ASSERT_NEAR(m.layers[2].moe.relu_cap_limit, 16.0f, 1e-5f);
+        ASSERT_NEAR(m.layers[2].moe.weights_scale, 3.16f, 1e-5f);
+        ASSERT_TRUE(m.layers[2].moe.has_shared_expert && m.layers[2].moe.shexp_is_non_gated_relu_sqr);
+    }
+
+    // Case 2: Prefill M=4 with inp_out_ids crop + Sparse Direct Indexer (n_kv > top_k)
+    {
+        MatchedLlmGraph m_dense, m_sparse;
+        ASSERT_TRUE(run_case(4, false, true, m_dense));
+        ASSERT_TRUE(run_case(4, true, true, m_sparse));
+        ASSERT_EQ(m_sparse.M, 4u);
+        ASSERT_EQ(m_sparse.n_outputs, 1u);
+        ASSERT_TRUE(m_sparse.inp_out_ids != nullptr);
+        ASSERT_TRUE(m_sparse.layers[1].direct_idx.active && m_sparse.layers[1].direct_idx.sparse_active);
+        ASSERT_EQ(m_sparse.layers[1].direct_idx.idx_n_heads, 4u);
+        ASSERT_EQ(m_sparse.layers[1].direct_idx.top_k_tokens, 16u);
+        ASSERT_TRUE(m_sparse.structural_hash != m_dense.structural_hash);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

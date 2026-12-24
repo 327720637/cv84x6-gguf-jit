@@ -25,6 +25,7 @@ bool map_ggml_quant_type(ggml_type tp, GgmlType& out) {
         case GGML_TYPE_IQ3_S: out = GgmlType::IQ3_S; return true;
         case GGML_TYPE_IQ4_NL: out = GgmlType::IQ4_NL; return true;
         case GGML_TYPE_IQ4_XS: out = GgmlType::IQ4_XS; return true;
+        case GGML_TYPE_MXFP4: out = GgmlType::MXFP4; return true;
         default: return false;
     }
 }
@@ -46,6 +47,7 @@ bool is_repackable_weight(const ggml_tensor* t) {
 }
 
 inline uint16_t sym_zp_for_ggml_type(ggml_type t) {
+    if (t == GGML_TYPE_MXFP4) return kSymZpMxfp4;
     if (env_flag("CV84X6_DISABLE_SYM_SCALE_2B")) return 0;
     if (t == GGML_TYPE_Q4_0) return kSymZpQ4_0;
     if (t == GGML_TYPE_Q8_0) return kSymZpQ8_0;
@@ -64,6 +66,7 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_MXFP4:
             out_bits = 4u;
             out_w_bytes = N * (K / 2u);
             break;
@@ -227,6 +230,26 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
             info.gguf_dims = {K, nr};
             info.nbytes = nr * row_bytes;
             info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+            if (type == GgmlType::MXFP4) {
+                const size_t p0 = K / 2u;
+                const size_t ng_row = K / 32u;
+                const size_t qb = ng_row * sizeof(uint16_t);
+                const size_t off = e * meta.expert_stride;
+                const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
+                                         : base + off;
+                const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
+                                        : meta.q_offset + off;
+                uint8_t* dst_w = dst + w0 + r * p0;
+                uint16_t* dst_s = reinterpret_cast<uint16_t*>(dst + q + r * qb);
+                const uint8_t* sp = info.data;
+                const size_t total_blks = static_cast<size_t>(nr) * ng_row;
+                for (size_t b = 0; b < total_blks; ++b) {
+                    const uint8_t* blk = sp + b * 17u;
+                    dst_s[b] = f32_to_bf16(e8m0_to_fp32_half(blk[0]));
+                    std::memcpy(dst_w + b * 16u, blk + 1u, 16u);
+                }
+                continue;
+            }
 #if defined(__aarch64__) && defined(__ARM_NEON)
             // Only complete dense W5 blocks have these three contiguous
             // planes. Partial IQ4_NL rows and expert layouts stay staged.

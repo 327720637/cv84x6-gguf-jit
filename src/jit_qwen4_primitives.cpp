@@ -1,4 +1,5 @@
 #include "cv84x6/jit_qwen4_primitives.hpp"
+#include "cv84x6/gguf.hpp"
 #include "qsa_pool.hpp"
 
 #include <algorithm>
@@ -821,7 +822,8 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
                     l.q_inj[0] = kalloc(qinj_sz);
                     l.q_inj[1] = kalloc(qinj_sz);
                 }
-                if (any_split) {
+                if (any_split || is_mxfp4_weight(cfg.down_bits, cfg.down_sym_zp) ||
+                    (cfg.has_inject && is_mxfp4_weight(cfg.inject_bits, cfg.inject_sym_zp))) {
                     l.u8q = kalloc(lmem_tensor_bytes(max_n, tk, TiuPrec::Int8));
                 }
                 l.dq = kalloc(lmem_tensor_bytes(max_n, tk, TiuPrec::Bf16));
@@ -1123,6 +1125,8 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
                     const uint32_t wh_sz = lmem_tensor_bytes(tw, u_p1, TiuPrec::Int8);
                     l.whi[0] = alloc(wh_sz);
                     l.whi[1] = alloc(wh_sz);
+                }
+                if (u_p1 > 0u || is_mxfp4_weight(cfg.up_bits, cfg.up_sym_zp)) {
                     l.u8q = alloc(lmem_tensor_bytes(tw, K_up, TiuPrec::Int8));
                 }
                 const uint32_t q_sz = align64(div_up(tw, kNpuNum) * ng_up * 4u);

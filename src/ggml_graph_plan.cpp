@@ -82,6 +82,7 @@ bool is_supported_mm_weight_type(ggml_type tp) {
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:
@@ -104,6 +105,7 @@ bool is_quantized_mm_weight(const ggml_tensor* w) {
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_MXFP4:
             return true;
         default:
             return false;
@@ -832,12 +834,23 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
     }
 
     // Optional exp_probs_b: selection_probs = ADD(probs_node, exp_probs_b)
+    //                    or ADD(logits_node, exp_probs_b) when bias is in logit space
+    bool pending_logit_bias = false;
+    const ggml_tensor* logit_bias_base = nullptr;
     if (sel_probs != probs_node) {
         if (sel_probs && sel_probs->op == GGML_OP_ADD && sel_probs->src[0] && sel_probs->src[1]) {
             if (unwrap_single_view(sel_probs->src[0]) == probs_node && is_leaf_weight(sel_probs->src[1])) {
                 out.exp_probs_b = sel_probs->src[1];
             } else if (unwrap_single_view(sel_probs->src[1]) == probs_node && is_leaf_weight(sel_probs->src[0])) {
                 out.exp_probs_b = sel_probs->src[0];
+            } else if (is_leaf_weight(sel_probs->src[1])) {
+                out.exp_probs_b = sel_probs->src[1];
+                logit_bias_base = unwrap_single_view(sel_probs->src[0]);
+                pending_logit_bias = true;
+            } else if (is_leaf_weight(sel_probs->src[0])) {
+                out.exp_probs_b = sel_probs->src[0];
+                logit_bias_base = unwrap_single_view(sel_probs->src[1]);
+                pending_logit_bias = true;
             } else {
                 return false;
             }
@@ -861,6 +874,10 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         logits_node = unwrap_single_view(probs_node->src[0]);
     } else {
         return false;
+    }
+    if (pending_logit_bias) {
+        if (logit_bias_base != logits_node) return false;
+        out.router_bias_on_logits = true;
     }
 
     // 10. Router linear: MUL_MAT(gate_inp_w, expected_inp OR scaled RMSNorm(router_res_inp))
@@ -1494,6 +1511,131 @@ bool match_ple_layer(const ggml_tensor* node,
            try_ple_order(top_add->src[1], top_add->src[0]);
 }
 
+// Match Direct (non-pooled) per-token Lightning Indexer attached to a Full Attention node:
+//   - Always writes K: SET_ROWS(idx_cache, LayerNorm(MUL_MAT(k_proj, norm_inp)), k_idxs)
+//   - When n_kv > top_k: FA mask is TOP_K_MASK(raw_mask, TOP_K(LIGHTNING_INDEXER(q_idx, idx_keys, w_idx, mask)))
+//                        or decomposed ADD(VIEW(SET_ROWS(VIEW(FILL(raw_mask)), FILL(0), VIEW(top_k))), raw_mask)
+bool match_direct_indexer(const ggml_tensor* fa_node,
+                          const ggml_tensor* norm_inp,
+                          const std::unordered_map<const ggml_tensor*, const ggml_tensor*>& cache_set_rows,
+                          MatchedLlmLayer& layer) {
+    layer.direct_idx = MatchedDirectIndexer{};
+    if (!fa_node || !norm_inp || !layer.k_idxs) return false;
+
+    // 1. Locate this layer's indexer K cache write in cache_set_rows
+    const ggml_tensor* idx_cache = nullptr;
+    const ggml_tensor *k_proj = nullptr, *k_nw = nullptr, *k_nb = nullptr;
+    float k_eps = 1e-6f;
+    for (const auto& kv : cache_set_rows) {
+        const ggml_tensor* dst_base = kv.first;
+        const ggml_tensor* set_n = kv.second;
+        if (!dst_base || !set_n || dst_base == layer.k_cache || dst_base == layer.v_cache) continue;
+        if (!set_n->src[0] || set_n->src[1] != layer.k_idxs) continue;
+        const ggml_tensor *kn_in = nullptr, *w_ln = nullptr, *b_ln = nullptr;
+        float eps_ln = 1e-6f;
+        if (!match_layernorm_affine(strip_views(set_n->src[0], /*strip_cont=*/false), kn_in, w_ln, b_ln, eps_ln)) continue;
+        const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
+        if (!match_linear(strip_views(kn_in, /*strip_cont=*/false), wk, bk, xk) || bk != nullptr) continue;
+        if (strip_views(xk, /*strip_cont=*/false) != strip_views(norm_inp, /*strip_cont=*/false)) continue;
+        idx_cache = dst_base;
+        k_proj = wk;
+        k_nw = w_ln;
+        k_nb = b_ln;
+        k_eps = eps_ln;
+        break;
+    }
+    if (!idx_cache || !k_proj || !k_nw) return false;
+
+    layer.direct_idx.active = true;
+    layer.direct_idx.k_proj = k_proj;
+    layer.direct_idx.k_norm_w = k_nw;
+    layer.direct_idx.k_norm_b = k_nb;
+    layer.direct_idx.k_norm_eps = k_eps;
+    layer.direct_idx.idx_cache = idx_cache;
+    layer.direct_idx.idx_k_idxs = layer.k_idxs;
+    layer.direct_idx.idx_head_dim = static_cast<uint32_t>(k_proj->ne[1]);
+
+    // 2. Check optional sparse top-k masking on fa_node->src[3] (when n_kv > top_k)
+    const ggml_tensor* m = strip_views(fa_node->src[3], /*strip_cont=*/false);
+    const ggml_tensor* raw_mask = nullptr;
+    const ggml_tensor* top_k_node = nullptr;
+#if GGML_BACKEND_API_VERSION >= 3
+    if (m && m->op == GGML_OP_TOP_K_MASK && m->src[0] && m->src[1] && m->src[2] == nullptr) {
+        raw_mask = m->src[0];
+        top_k_node = strip_views(m->src[1], /*strip_cont=*/false);
+    }
+#endif
+    if (!top_k_node && m && m->op == GGML_OP_ADD && m->src[0] && m->src[1]) {
+        auto try_unfused = [&](const ggml_tensor* set_side, const ggml_tensor* raw_side) -> bool {
+            const ggml_tensor* sr = strip_views(set_side, /*strip_cont=*/false);
+            if (!sr || sr->op != GGML_OP_SET_ROWS || !sr->src[0] || !sr->src[1] || !sr->src[2]) return false;
+            const ggml_tensor* tk = strip_views(sr->src[1], /*strip_cont=*/false);
+            if (!tk || tk->op != GGML_OP_TOP_K) return false;
+            const ggml_tensor* fl = strip_views(sr->src[2], /*strip_cont=*/false);
+            if (!fl || fl->op != GGML_OP_FILL ||
+                strip_views(fl->src[0], /*strip_cont=*/false) != strip_views(raw_side, /*strip_cont=*/false)) {
+                return false;
+            }
+            raw_mask = raw_side;
+            top_k_node = tk;
+            return true;
+        };
+        if (!try_unfused(m->src[0], m->src[1])) {
+            try_unfused(m->src[1], m->src[0]);
+        }
+    }
+
+    if (!top_k_node) {
+        layer.direct_idx.raw_mask = fa_node->src[3];
+        return true;
+    }
+
+    if (top_k_node->op != GGML_OP_TOP_K || !top_k_node->src[0]) return false;
+    const ggml_tensor* score_node = strip_views(top_k_node->src[0], /*strip_cont=*/false);
+    if (!score_node || score_node->op != GGML_OP_LIGHTNING_INDEXER ||
+        !score_node->src[0] || !score_node->src[1] || !score_node->src[2]) {
+        return false;
+    }
+    if (strip_views(score_node->src[1], /*strip_cont=*/false) != idx_cache) return false;
+
+    // Trace q_idx: RESHAPE(MUL_MAT(q_proj, LayerNorm(norm_inp, q_norm_w, q_norm_b)))
+    const ggml_tensor* q_idx = score_node->src[0];
+    const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
+    if (!match_linear(strip_views(q_idx, /*strip_cont=*/false), wq, bq, xq) || bq != nullptr) return false;
+    const ggml_tensor *qn_in = nullptr, *qn_w = nullptr, *qn_b = nullptr;
+    float qn_eps = 1e-6f;
+    if (!match_layernorm_affine(strip_views(xq, /*strip_cont=*/false), qn_in, qn_w, qn_b, qn_eps)) return false;
+    if (strip_views(qn_in, /*strip_cont=*/false) != strip_views(norm_inp, /*strip_cont=*/false)) return false;
+
+    // Trace weights: RESHAPE([SCALE(]MUL_MAT(w_proj, norm_inp)[, w_scale)])
+    const ggml_tensor* w_node = strip_views(score_node->src[2], /*strip_cont=*/false);
+    float w_scale = 1.0f;
+    if (w_node && w_node->op == GGML_OP_SCALE && w_node->src[0] && op_param_f32(w_node, 1) == 0.0f) {
+        w_scale = op_param_f32(w_node, 0);
+        w_node = strip_views(w_node->src[0], /*strip_cont=*/false);
+    }
+    const ggml_tensor *wp = nullptr, *bp = nullptr, *xp = nullptr;
+    if (!match_linear(w_node, wp, bp, xp) || bp != nullptr) return false;
+    if (strip_views(xp, /*strip_cont=*/false) != strip_views(norm_inp, /*strip_cont=*/false)) return false;
+
+    const uint32_t idx_n_heads = static_cast<uint32_t>(wp->ne[1]);
+    if (idx_n_heads == 0 || static_cast<uint32_t>(wq->ne[1]) != idx_n_heads * layer.direct_idx.idx_head_dim) {
+        return false;
+    }
+
+    layer.direct_idx.sparse_active = true;
+    layer.direct_idx.q_norm_w = qn_w;
+    layer.direct_idx.q_norm_b = qn_b;
+    layer.direct_idx.q_norm_eps = qn_eps;
+    layer.direct_idx.q_proj = wq;
+    layer.direct_idx.w_proj = wp;
+    layer.direct_idx.w_scale = w_scale;
+    layer.direct_idx.raw_mask = raw_mask;
+    layer.direct_idx.idx_n_heads = idx_n_heads;
+    layer.direct_idx.top_k_tokens = static_cast<uint32_t>(top_k_node->ne[0]);
+    return true;
+}
+
 // Match Full Attention branch ending at `attn_out` (before Residual Add 1)
 bool match_full_attention_branch(const ggml_tensor* attn_out,
                                  const ggml_tensor* norm_inp,
@@ -1791,12 +1933,386 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         out_crop_ids = gate_ids;
     }
 
-    // Optional QSA Compressed Indexer (when FA uses k-pool lightning indexer selection)
+    // Optional QSA Compressed Indexer or Direct Lightning Indexer
     if (owns_kv) {
-        match_qsa_indexer(fa_reshaped, norm_inp, cache_set_rows, idx_scatter_rows, layer.qsa);
+        if (!match_qsa_indexer(fa_reshaped, norm_inp, cache_set_rows, idx_scatter_rows, layer.qsa)) {
+            match_direct_indexer(fa_reshaped, norm_inp, cache_set_rows, layer);
+        }
+        const ggml_tensor* mask_u = strip_views(fa_reshaped->src[3], /*strip_cont=*/false);
+        bool mask_is_sparse_topk = false;
+#if GGML_BACKEND_API_VERSION >= 3
+        if (mask_u && mask_u->op == GGML_OP_TOP_K_MASK) mask_is_sparse_topk = true;
+#endif
+        if (!mask_is_sparse_topk && mask_u && mask_u->op == GGML_OP_ADD && mask_u->src[0] && mask_u->src[1]) {
+            auto has_set_rows_topk = [](const ggml_tensor* side) {
+                const ggml_tensor* sr = strip_views(side, /*strip_cont=*/false);
+                if (!sr || sr->op != GGML_OP_SET_ROWS || !sr->src[1]) return false;
+                const ggml_tensor* tk = strip_views(sr->src[1], /*strip_cont=*/false);
+                return tk && tk->op == GGML_OP_TOP_K;
+            };
+            mask_is_sparse_topk = has_set_rows_topk(mask_u->src[0]) || has_set_rows_topk(mask_u->src[1]);
+        }
+        if (mask_is_sparse_topk && !layer.qsa.active && !layer.direct_idx.sparse_active) {
+            return false;
+        }
     }
 
     return true;
+}
+
+// Match linear multi-stream Hyper-Connection read linear: MUL_MAT(w_read [S], streams [S, H*M])
+bool match_linear_hc_read_mm(const ggml_tensor* node,
+                             const ggml_tensor*& out_w_read,
+                             const ggml_tensor*& out_streams,
+                             uint32_t& out_n_stream) {
+    const ggml_tensor *w = nullptr, *b = nullptr, *x = nullptr;
+    if (!match_linear(unwrap_single_view(node), w, b, x) || b != nullptr) return false;
+    if (!w || w->type != GGML_TYPE_F32 || w->ne[0] < 2 || w->ne[1] != 1 || w->ne[2] != 1 || w->ne[3] != 1) {
+        return false;
+    }
+    if (!x || x->ne[0] != w->ne[0] || x->ne[1] < 64) return false;
+    out_w_read = w;
+    out_streams = x;
+    out_n_stream = static_cast<uint32_t>(w->ne[0]);
+    return true;
+}
+
+// Match linear multi-stream Hyper-Connection read + RMSNorm:
+//   MUL(RMS_NORM(RESHAPE(MUL_MAT(w_read [S], streams [S, H*M]), [H, M]), eps), norm_w [H])
+bool match_linear_hc_read(const ggml_tensor* node,
+                          MatchedLinearHcRead& out,
+                          const ggml_tensor*& out_streams) {
+    out = MatchedLinearHcRead{};
+    const ggml_tensor *rx = nullptr, *rw = nullptr;
+    float reps = 1e-6f;
+    if (!match_rmsnorm_mul(unwrap_single_view(node), rx, rw, reps)) return false;
+    const ggml_tensor *w_read = nullptr, *streams = nullptr;
+    uint32_t n_stream = 0;
+    if (!match_linear_hc_read_mm(rx, w_read, streams, n_stream)) return false;
+    out.active = true;
+    out.w_read = w_read;
+    out.norm_w = rw;
+    out.norm_eps = reps;
+    out.n_stream = n_stream;
+    out_streams = unwrap_single_view(streams);
+    return out_streams != nullptr;
+}
+
+// Match linear multi-stream Hyper-Connection write:
+//   ADD(MUL_MAT(w_mix [S, S], prev_streams [S, H*M]),
+//       MUL_MAT(RESHAPE(w_write [S], [1, S]), RESHAPE(update [H, M], [1, H*M])))
+bool match_linear_hc_write(const ggml_tensor* node,
+                           MatchedLinearHcWrite& out,
+                           const ggml_tensor*& out_prev_streams,
+                           const ggml_tensor*& out_update) {
+    out = MatchedLinearHcWrite{};
+    const ggml_tensor* add_n = unwrap_single_view(node);
+    if (!add_n || add_n->op != GGML_OP_ADD || !add_n->src[0] || !add_n->src[1]) return false;
+
+    auto try_order = [&](const ggml_tensor* mix_side, const ggml_tensor* upd_side) -> bool {
+        const ggml_tensor *w_mix = nullptr, *b_mix = nullptr, *s_prev = nullptr;
+        if (!match_linear(unwrap_single_view(mix_side), w_mix, b_mix, s_prev) || b_mix != nullptr) return false;
+        if (!w_mix || w_mix->type != GGML_TYPE_F32 || w_mix->ne[0] < 2 ||
+            w_mix->ne[0] != w_mix->ne[1] || w_mix->ne[2] != 1 || w_mix->ne[3] != 1) {
+            return false;
+        }
+        const uint32_t n_stream = static_cast<uint32_t>(w_mix->ne[0]);
+        if (!s_prev || static_cast<uint32_t>(s_prev->ne[0]) != n_stream) return false;
+
+        const ggml_tensor *w_upd = nullptr, *b_upd = nullptr, *u_flat = nullptr;
+        if (!match_linear(unwrap_single_view(upd_side), w_upd, b_upd, u_flat) || b_upd != nullptr) return false;
+        if (!w_upd || w_upd->type != GGML_TYPE_F32 || w_upd->ne[0] != 1 ||
+            static_cast<uint32_t>(w_upd->ne[1]) != n_stream) {
+            return false;
+        }
+        const ggml_tensor* w_write_leaf = unwrap_single_view(w_upd);
+        if (!w_write_leaf || w_write_leaf->op != GGML_OP_NONE ||
+            static_cast<uint32_t>(ggml_nelements(w_write_leaf)) != n_stream) {
+            return false;
+        }
+        const ggml_tensor* upd = unwrap_single_view(u_flat);
+        if (!upd || !u_flat || u_flat->ne[0] != 1 || u_flat->ne[1] != s_prev->ne[1]) return false;
+
+        out.active = true;
+        out.w_mix = w_mix;
+        out.w_write = w_write_leaf;
+        out.n_stream = n_stream;
+        out_prev_streams = unwrap_single_view(s_prev);
+        out_update = upd;
+        return true;
+    };
+
+    return try_order(add_n->src[0], add_n->src[1]) || try_order(add_n->src[1], add_n->src[0]);
+}
+
+// Match non-gated soft-capped ReLU^2 activation:
+//   SQR(RELU([SCALE(TANH(SCALE(pre_act, 1/limit)), limit) | pre_act]))
+bool match_relu_sqr_act(const ggml_tensor* node,
+                        const ggml_tensor*& out_pre_act,
+                        float& out_cap_limit) {
+    const ggml_tensor* sq = unwrap_single_view(node);
+    if (!sq || sq->op != GGML_OP_SQR || !sq->src[0]) return false;
+    const ggml_tensor* rl = unwrap_single_view(sq->src[0]);
+    if (!rl || rl->op != GGML_OP_UNARY || ggml_get_unary_op(rl) != GGML_UNARY_OP_RELU || !rl->src[0]) {
+        return false;
+    }
+    const ggml_tensor* inner = nullptr;
+    float cap = 0.0f;
+    if (match_logit_softcap(rl->src[0], inner, cap)) {
+        out_pre_act = inner;
+        out_cap_limit = cap;
+    } else {
+        out_pre_act = unwrap_single_view(rl->src[0]);
+        out_cap_limit = 0.0f;
+    }
+    return out_pre_act != nullptr;
+}
+
+// Match non-gated ReLU^2 FFN: MUL_MAT(w_down, ReLU_SQR(MUL_MAT(w_up, expected_inp)))
+bool match_non_gated_relu_sqr_ffn(const ggml_tensor* ffn_out,
+                                  const ggml_tensor* expected_inp,
+                                  const ggml_tensor*& out_w_up,
+                                  const ggml_tensor*& out_w_down,
+                                  uint32_t& out_ffn_size,
+                                  float& out_cap_limit) {
+    const ggml_tensor *w_down = nullptr, *b_down = nullptr, *down_in = nullptr;
+    if (!match_linear(unwrap_single_view(ffn_out), w_down, b_down, down_in) || b_down != nullptr) {
+        return false;
+    }
+    const ggml_tensor* pre_act = nullptr;
+    float cap = 0.0f;
+    if (!match_relu_sqr_act(down_in, pre_act, cap)) return false;
+
+    const ggml_tensor *w_up = nullptr, *b_up = nullptr, *x_up = nullptr;
+    if (!match_linear(pre_act, w_up, b_up, x_up) || b_up != nullptr) return false;
+    if (unwrap_single_view(x_up) != unwrap_single_view(expected_inp)) return false;
+    if (!is_dense_projection(w_up, false) || !is_dense_projection(w_down, false)) return false;
+    if (w_up->ne[1] != w_down->ne[0]) return false;
+
+    out_w_up = w_up;
+    out_w_down = w_down;
+    out_ffn_size = static_cast<uint32_t>(w_up->ne[1]);
+    out_cap_limit = cap;
+    return true;
+}
+
+// Match Latent Shortcut Sparse MoE FFN with non-gated ReLU^2 routed & shared experts:
+//   ADD(NonGatedReLUSqrFFN(ffn_norm_node),
+//       MUL_MAT(latent_up, RMSNorm(SparseMoE_ReLUSqr(MUL_MAT(latent_down, shortcut), router(shortcut)), routed_norm)))
+bool match_latent_shortcut_moe_ffn(const ggml_tensor* ffn_out,
+                                   const ggml_tensor* ffn_norm_node,
+                                   MatchedMoeFfn& out,
+                                   const ggml_tensor*& out_shortcut_node) {
+    out = MatchedMoeFfn{};
+    out_shortcut_node = nullptr;
+    const ggml_tensor* top_add = unwrap_single_view(ffn_out);
+    if (!top_add || top_add->op != GGML_OP_ADD || !top_add->src[0] || !top_add->src[1]) return false;
+
+    auto try_order = [&](const ggml_tensor* shexp_cand, const ggml_tensor* routed_cand) -> bool {
+        // 1. Shared expert branch (non-gated ReLU^2 consuming ffn_norm_node)
+        const ggml_tensor *su = nullptr, *sd = nullptr;
+        uint32_t sffn = 0;
+        float scap = 0.0f;
+        if (!match_non_gated_relu_sqr_ffn(shexp_cand, ffn_norm_node, su, sd, sffn, scap)) return false;
+
+        // 2. Latent up projection: MUL_MAT(latent_up_w, normed_latent)
+        const ggml_tensor *w_lat_up = nullptr, *b_lat_up = nullptr, *normed_lat = nullptr;
+        if (!match_linear(unwrap_single_view(routed_cand), w_lat_up, b_lat_up, normed_lat) ||
+            b_lat_up != nullptr || !is_dense_projection(w_lat_up, false)) {
+            return false;
+        }
+        const uint32_t latent_dim = static_cast<uint32_t>(w_lat_up->ne[0]);
+        if (latent_dim == 0 || (latent_dim % 64u) != 0) return false;
+
+        // 3. Routed RMSNorm: MUL(RMS_NORM(moe_sum, eps), routed_norm_w)
+        const ggml_tensor *moe_sum = nullptr, *r_nw = nullptr;
+        float r_neps = 1e-5f;
+        if (!match_rmsnorm_mul(unwrap_single_view(normed_lat), moe_sum, r_nw, r_neps)) return false;
+        if (static_cast<uint32_t>(r_nw->ne[0]) != latent_dim) return false;
+
+        // 4. Expert ADD tree -> experts_3d [latent_dim, top_k, M]
+        const ggml_tensor* experts_3d = nullptr;
+        uint32_t view_cnt = 0;
+        if (!collect_moe_expert_views(unwrap_single_view(moe_sum), experts_3d, view_cnt) ||
+            !experts_3d || view_cnt == 0 || static_cast<uint32_t>(experts_3d->ne[1]) != view_cnt) {
+            return false;
+        }
+
+        // 5. Weighted multiply: experts_3d = MUL(down_node, weights_node)
+        if (experts_3d->op != GGML_OP_MUL || !experts_3d->src[0] || !experts_3d->src[1]) return false;
+        const ggml_tensor *down_node = nullptr, *weights_node = nullptr;
+        if (experts_3d->src[0]->op == GGML_OP_MUL_MAT_ID) {
+            down_node = experts_3d->src[0];
+            weights_node = experts_3d->src[1];
+        } else if (experts_3d->src[1]->op == GGML_OP_MUL_MAT_ID) {
+            down_node = experts_3d->src[1];
+            weights_node = experts_3d->src[0];
+        } else {
+            return false;
+        }
+
+        // 6. Expert down projection: MUL_MAT_ID(down_exps_w, act, sel_ids)
+        if (!down_node->src[0] || !down_node->src[1] || !down_node->src[2]) return false;
+        const ggml_tensor* down_w = down_node->src[0];
+        const ggml_tensor* sel_ids = down_node->src[2];
+        if (!is_leaf_weight(down_w) || !is_quantized_mm_weight(down_w) || down_w->ne[2] < 2) return false;
+        if (static_cast<uint32_t>(down_w->ne[1]) != latent_dim) return false;
+        const uint32_t n_experts = static_cast<uint32_t>(down_w->ne[2]);
+        const uint32_t ffn_exp_size = static_cast<uint32_t>(down_w->ne[0]);
+        if (view_cnt > n_experts) return false;
+
+        // 7. Non-gated ReLU^2 activation -> expert up projection: MUL_MAT_ID(up_exps_w, latent_in, sel_ids)
+        const ggml_tensor* up_node = nullptr;
+        float rcap = 0.0f;
+        if (!match_relu_sqr_act(down_node->src[1], up_node, rcap)) return false;
+        if (!up_node || up_node->op != GGML_OP_MUL_MAT_ID ||
+            !up_node->src[0] || !up_node->src[1] || up_node->src[2] != sel_ids) {
+            return false;
+        }
+        const ggml_tensor* up_w = up_node->src[0];
+        if (!is_leaf_weight(up_w) || !is_quantized_mm_weight(up_w)) return false;
+        if (static_cast<uint32_t>(up_w->ne[0]) != latent_dim ||
+            static_cast<uint32_t>(up_w->ne[1]) != ffn_exp_size ||
+            static_cast<uint32_t>(up_w->ne[2]) != n_experts) {
+            return false;
+        }
+
+        // 8. Latent down projection: MUL_MAT(latent_down_w, shortcut_node)
+        const ggml_tensor *w_lat_dn = nullptr, *b_lat_dn = nullptr, *shortcut = nullptr;
+        if (!match_linear(strip_views(up_node->src[1], /*strip_cont=*/true), w_lat_dn, b_lat_dn, shortcut) ||
+            b_lat_dn != nullptr || !is_dense_projection(w_lat_dn, false)) {
+            return false;
+        }
+        if (static_cast<uint32_t>(w_lat_dn->ne[1]) != latent_dim) return false;
+
+        // 9. Routing weights trace (supports both score-space and logit-space exp_probs_b)
+        const ggml_tensor* wcur = unwrap_single_view(weights_node);
+        if (!wcur) return false;
+        float w_scale = 1.0f;
+        bool norm_w = false;
+        float norm_eps = 0.0f;
+        float clamp_min = 6.103515625e-5f;
+        if (wcur->op == GGML_OP_SCALE && wcur->src[0]) {
+            w_scale = op_param_f32(wcur, 0);
+            wcur = unwrap_single_view(wcur->src[0]);
+        }
+        if (wcur && wcur->op == GGML_OP_DIV && wcur->src[0] && wcur->src[1]) {
+            const ggml_tensor* num = unwrap_single_view(wcur->src[0]);
+            const ggml_tensor* den = unwrap_single_view(wcur->src[1]);
+            const ggml_tensor* sum_node = nullptr;
+            if (den && den->op == GGML_OP_CLAMP && den->src[0]) {
+                clamp_min = op_param_f32(den, 0);
+                sum_node = unwrap_single_view(den->src[0]);
+            } else if (den && den->op == GGML_OP_SCALE && den->src[0]) {
+                norm_eps = op_param_f32(den, 1);
+                sum_node = unwrap_single_view(den->src[0]);
+            } else if (den && den->op == GGML_OP_SUM_ROWS) {
+                sum_node = den;
+            }
+            if (!sum_node || sum_node->op != GGML_OP_SUM_ROWS || unwrap_single_view(sum_node->src[0]) != num) {
+                return false;
+            }
+            norm_w = true;
+            wcur = num;
+        }
+        bool post_topk_softmax = false;
+        if (wcur && wcur->op == GGML_OP_SOFT_MAX && wcur->src[0]) {
+            post_topk_softmax = true;
+            wcur = unwrap_single_view(wcur->src[0]);
+        }
+        if (!wcur || wcur->op != GGML_OP_GET_ROWS || wcur->src[1] != sel_ids) return false;
+        const ggml_tensor* probs_node = unwrap_single_view(wcur->src[0]);
+        if (!probs_node) return false;
+
+        const ggml_tensor* sel_op = unwrap_single_view(sel_ids);
+        const ggml_tensor* sel_probs = nullptr;
+        if (sel_op && sel_op->op == GGML_OP_ARGSORT && sel_op->src[0] &&
+            op_param_i32(sel_op, 0) == static_cast<int32_t>(GGML_SORT_ORDER_DESC)) {
+            sel_probs = unwrap_single_view(sel_op->src[0]);
+        } else if (sel_op && sel_op->op == GGML_OP_TOP_K && sel_op->src[0]) {
+            sel_probs = unwrap_single_view(sel_op->src[0]);
+        } else {
+            return false;
+        }
+
+        const ggml_tensor* exp_probs_b = nullptr;
+        bool bias_on_logits = false;
+        const ggml_tensor* logit_bias_base = nullptr;
+        if (sel_probs != probs_node) {
+            if (!sel_probs || sel_probs->op != GGML_OP_ADD || !sel_probs->src[0] || !sel_probs->src[1]) {
+                return false;
+            }
+            if (unwrap_single_view(sel_probs->src[0]) == probs_node && is_leaf_weight(sel_probs->src[1])) {
+                exp_probs_b = sel_probs->src[1];
+            } else if (unwrap_single_view(sel_probs->src[1]) == probs_node && is_leaf_weight(sel_probs->src[0])) {
+                exp_probs_b = sel_probs->src[0];
+            } else if (is_leaf_weight(sel_probs->src[1])) {
+                exp_probs_b = sel_probs->src[1];
+                logit_bias_base = unwrap_single_view(sel_probs->src[0]);
+                bias_on_logits = true;
+            } else if (is_leaf_weight(sel_probs->src[0])) {
+                exp_probs_b = sel_probs->src[0];
+                logit_bias_base = unwrap_single_view(sel_probs->src[1]);
+                bias_on_logits = true;
+            } else {
+                return false;
+            }
+        }
+
+        MoeGatingFunc gfunc = MoeGatingFunc::Softmax;
+        const ggml_tensor* logits_node = nullptr;
+        if (post_topk_softmax) {
+            gfunc = MoeGatingFunc::SoftmaxWeight;
+            logits_node = probs_node;
+        } else if (probs_node->op == GGML_OP_SOFT_MAX && probs_node->src[0]) {
+            gfunc = MoeGatingFunc::Softmax;
+            logits_node = unwrap_single_view(probs_node->src[0]);
+        } else if (probs_node->op == GGML_OP_UNARY &&
+                   ggml_get_unary_op(probs_node) == GGML_UNARY_OP_SIGMOID &&
+                   probs_node->src[0]) {
+            gfunc = MoeGatingFunc::Sigmoid;
+            logits_node = unwrap_single_view(probs_node->src[0]);
+        } else {
+            return false;
+        }
+        if (bias_on_logits && logit_bias_base != logits_node) return false;
+
+        const ggml_tensor *wg_inp = nullptr, *bg_inp = nullptr, *xg_inp = nullptr;
+        if (!match_linear(logits_node, wg_inp, bg_inp, xg_inp) || bg_inp != nullptr) return false;
+        if (unwrap_single_view(xg_inp) != unwrap_single_view(shortcut)) return false;
+        if (static_cast<uint32_t>(wg_inp->ne[1]) != n_experts) return false;
+
+        out.gate_inp_w = wg_inp;
+        out.exp_probs_b = exp_probs_b;
+        out.up_exps_w = up_w;
+        out.down_exps_w = down_w;
+        out.n_experts = n_experts;
+        out.top_k = view_cnt;
+        out.ffn_exp_size = ffn_exp_size;
+        out.gating_func = gfunc;
+        out.normalize_weights = norm_w;
+        out.router_bias_on_logits = bias_on_logits;
+        out.norm_eps = norm_eps;
+        out.clamp_min = clamp_min;
+        out.weights_scale = w_scale;
+        out.latent_down_w = w_lat_dn;
+        out.routed_norm_w = r_nw;
+        out.routed_norm_eps = r_neps;
+        out.latent_up_w = w_lat_up;
+        out.latent_dim = latent_dim;
+        out.is_non_gated_relu_sqr = true;
+        out.relu_cap_limit = rcap;
+        out.has_shared_expert = true;
+        out.shexp_is_non_gated_relu_sqr = true;
+        out.shexp_relu_cap_limit = scap;
+        out.shexp_up_w = su;
+        out.shexp_down_w = sd;
+        out.ffn_shexp_size = sffn;
+        out_shortcut_node = unwrap_single_view(shortcut);
+        return true;
+    };
+
+    return try_order(top_add->src[0], top_add->src[1]) || try_order(top_add->src[1], top_add->src[0]);
 }
 
 struct GdnRsNodeMaps {
@@ -1804,6 +2320,279 @@ struct GdnRsNodeMaps {
     std::unordered_map<const ggml_tensor*, const ggml_tensor*> get_rows_node;
     std::unordered_map<const ggml_tensor*, const ggml_tensor*> cpy_dst_node;
 };
+
+// Match Gated DeltaProduct (GDP, multi-step Householder recurrent attention) branch ending at `attn_out`:
+//   wo -> MUL(RESHAPE(RMS_NORM(RESHAPE(MUL(gdn_view, SILU(wg)), [v, h, M]), eps), [h*v, M]), ssm_norm)
+//   where GATED_DELTA_NET consumes padded (q, k, v, g, beta, state) from k=4 SSM_CONV(CONCAT(wq, wk, wv)).
+bool match_gdp_attention_branch(const ggml_tensor* attn_out,
+                                const ggml_tensor* norm_inp,
+                                const GdnRsNodeMaps& rs_maps,
+                                MatchedLlmLayer& layer) {
+    // 1. Output projection: MUL_MAT(wo, post_norm)
+    const ggml_tensor *wo = nullptr, *bo = nullptr, *post_norm = nullptr;
+    if (!match_linear(unwrap_single_view(attn_out), wo, bo, post_norm) ||
+        bo != nullptr || !is_dense_projection(wo, false)) {
+        return false;
+    }
+
+    // 2. MUL(RESHAPE(RMS_NORM(RESHAPE(gated, [v, h, M]), eps), [h*v, M]), ssm_norm [h*v])
+    const ggml_tensor* pn = unwrap_single_view(post_norm);
+    if (!pn || pn->op != GGML_OP_MUL || !pn->src[0] || !pn->src[1]) return false;
+    const ggml_tensor* rn = nullptr;
+    const ggml_tensor* ssm_norm_w = nullptr;
+    const ggml_tensor* s0 = unwrap_single_view(pn->src[0]);
+    const ggml_tensor* s1 = unwrap_single_view(pn->src[1]);
+    if (s0 && s0->op == GGML_OP_RMS_NORM && is_leaf_weight(pn->src[1])) {
+        rn = s0;
+        ssm_norm_w = pn->src[1];
+    } else if (s1 && s1->op == GGML_OP_RMS_NORM && is_leaf_weight(pn->src[0])) {
+        rn = s1;
+        ssm_norm_w = pn->src[0];
+    } else {
+        return false;
+    }
+    if (ssm_norm_w->type != GGML_TYPE_F32 || !rn->src[0]) return false;
+    const float norm_eps = op_param_f32(rn, 0);
+    const uint32_t v = static_cast<uint32_t>(rn->ne[0]);
+    const uint32_t h = static_cast<uint32_t>(rn->ne[1]);
+    if (v == 0 || h == 0 || static_cast<uint32_t>(ssm_norm_w->ne[0]) != h * v) return false;
+    if (static_cast<uint32_t>(wo->ne[0]) != h * v) return false;
+
+    // 3. Pre-norm gate: MUL(gdn_out_cont, SILU(MUL_MAT(wg, norm_inp)))
+    const ggml_tensor* gated = unwrap_single_view(rn->src[0]);
+    if (!gated || gated->op != GGML_OP_MUL || !gated->src[0] || !gated->src[1]) return false;
+    const ggml_tensor* gate_silu = nullptr;
+    const ggml_tensor* gdn_cont = nullptr;
+    const ggml_tensor* g0 = unwrap_single_view(gated->src[0]);
+    const ggml_tensor* g1 = unwrap_single_view(gated->src[1]);
+    if (g0 && g0->op == GGML_OP_UNARY && ggml_get_unary_op(g0) == GGML_UNARY_OP_SILU) {
+        gate_silu = g0;
+        gdn_cont = gated->src[1];
+    } else if (g1 && g1->op == GGML_OP_UNARY && ggml_get_unary_op(g1) == GGML_UNARY_OP_SILU) {
+        gate_silu = g1;
+        gdn_cont = gated->src[0];
+    } else {
+        return false;
+    }
+    const ggml_tensor *wg = nullptr, *bg = nullptr, *xg = nullptr;
+    if (!match_linear(strip_views(gate_silu->src[0], /*strip_cont=*/true), wg, bg, xg) ||
+        bg != nullptr || !is_dense_projection(wg, false)) {
+        return false;
+    }
+    if (unwrap_single_view(xg) != unwrap_single_view(norm_inp) ||
+        static_cast<uint32_t>(wg->ne[1]) != h * v) {
+        return false;
+    }
+
+    // 4. Trace GATED_DELTA_NET node
+    const ggml_tensor* gdn = strip_views(gdn_cont, /*strip_cont=*/true);
+    if (!gdn || gdn->op != GGML_OP_GATED_DELTA_NET || op_param_i32(gdn, 1) != 0) return false;
+    if (!gdn->src[0] || !gdn->src[1] || !gdn->src[2] || !gdn->src[3] || !gdn->src[4] || !gdn->src[5]) {
+        return false;
+    }
+    const uint32_t d = static_cast<uint32_t>(gdn->src[0]->ne[0]);
+    if (d != 128u || static_cast<uint32_t>(gdn->src[0]->ne[1]) != h || v > d) return false;
+    const uint32_t t_r = static_cast<uint32_t>(std::max<int64_t>(1, gdn->src[0]->ne[2]));
+    const uint32_t n_seqs = static_cast<uint32_t>(std::max<int64_t>(1, gdn->src[0]->ne[3]));
+
+    // Q padding: PAD_EXT(q_l2, lp2 = r - 1)
+    const ggml_tensor* q_pad = unwrap_single_view(gdn->src[0]);
+    if (!q_pad || q_pad->op != GGML_OP_PAD || !q_pad->src[0]) return false;
+    const int32_t lp2 = op_param_i32(q_pad, 4);
+    if (lp2 < 1) return false;
+    const uint32_t r = static_cast<uint32_t>(lp2 + 1);
+    if ((t_r % r) != 0) return false;
+    const uint32_t n_seq_tokens = t_r / r;
+
+    // V padding: PAD(v_part, rp0 = d - v)
+    const ggml_tensor* v_pad = unwrap_single_view(gdn->src[2]);
+    if (!v_pad || v_pad->op != GGML_OP_PAD || !v_pad->src[0]) return false;
+    if (static_cast<uint32_t>(op_param_i32(v_pad, 1)) != (d - v)) return false;
+
+    // Q L2-norm: SCALE(RMS_NORM(q_part, l2_eps / d), 1/sqrt(d))
+    float l2_eps = 1e-6f;
+    const ggml_tensor* q_l2 = unwrap_single_view(q_pad->src[0]);
+    if (q_l2 && q_l2->op == GGML_OP_SCALE && q_l2->src[0]) {
+        const ggml_tensor* q_rn = unwrap_single_view(q_l2->src[0]);
+        if (q_rn && q_rn->op == GGML_OP_RMS_NORM) {
+            l2_eps = op_param_f32(q_rn, 0) * static_cast<float>(d);
+        }
+    }
+
+    // 5. Trace state tensor & multi-slot rs metadata
+    const ggml_tensor* s_node = gdn->src[5];
+    const ggml_tensor* s_base = strip_views(s_node, /*strip_cont=*/true);
+    if (s_base && s_base->op == GGML_OP_GET_ROWS) {
+        s_base = strip_views(s_base->src[0], /*strip_cont=*/false);
+    }
+    if (!s_base || s_base->op != GGML_OP_NONE) return false;
+
+    uint32_t rs_head = 0;
+    int32_t rs_zero = -1;
+    bool rs_in_place = true;
+    const ggml_tensor* s_copy = nullptr;
+    const size_t rec_row_bytes = static_cast<size_t>(s_base->nb[1]);
+    if (rec_row_bytes > 0) {
+        auto it_cpy = rs_maps.cpy_dst_node.find(s_base);
+        if (it_cpy != rs_maps.cpy_dst_node.end() && it_cpy->second->src[1]) {
+            rs_head = static_cast<uint32_t>(total_view_offset(it_cpy->second->src[1]) / rec_row_bytes);
+        } else if (strip_views(s_node, /*strip_cont=*/false) == s_base) {
+            rs_head = static_cast<uint32_t>(total_view_offset(s_node) / rec_row_bytes);
+        }
+        auto it_fill = rs_maps.fill_node.find(s_base);
+        if (it_fill != rs_maps.fill_node.end() && it_fill->second->src[0] &&
+            it_fill->second->src[0]->ne[0] > 0) {
+            rs_zero = static_cast<int32_t>(total_view_offset(it_fill->second->src[0]) / rec_row_bytes);
+        }
+        auto it_gr = rs_maps.get_rows_node.find(s_base);
+        if (it_gr != rs_maps.get_rows_node.end() && it_gr->second->src[1]) {
+            const ggml_tensor* sc = it_gr->second->src[1];
+            rs_in_place = (sc->ne[0] == 0);
+            s_copy = strip_views(sc, /*strip_cont=*/false);
+        }
+    }
+
+    // 6. Trace beta: SIGMOID(MUL_MAT(wbeta, norm_inp))
+    const ggml_tensor* b_node = unwrap_single_view(gdn->src[4]);
+    if (!b_node || b_node->op != GGML_OP_UNARY || ggml_get_unary_op(b_node) != GGML_UNARY_OP_SIGMOID) {
+        return false;
+    }
+    const ggml_tensor *wbeta = nullptr, *bbeta = nullptr, *xbeta = nullptr;
+    if (!match_linear(strip_views(b_node->src[0], /*strip_cont=*/true), wbeta, bbeta, xbeta) ||
+        bbeta != nullptr || !is_supported_mm_weight_type(wbeta->type)) {
+        return false;
+    }
+    if (unwrap_single_view(xbeta) != unwrap_single_view(norm_inp) ||
+        static_cast<uint32_t>(wbeta->ne[1]) != h * r) {
+        return false;
+    }
+
+    // 7. Trace g: PAD(..., rp1 = r - 1) -> [optional CLAMP(decay_min, 0)] -> MUL(SOFTPLUS(ADD(MUL_MAT(walpha, x), dt_b)), ssm_a)
+    const ggml_tensor* g_pad = unwrap_single_view(gdn->src[3]);
+    if (!g_pad || g_pad->op != GGML_OP_PAD || !g_pad->src[0] ||
+        static_cast<uint32_t>(op_param_i32(g_pad, 3)) != (r - 1u)) {
+        return false;
+    }
+    const ggml_tensor* g_cur = unwrap_single_view(g_pad->src[0]);
+    float decay_min = 0.0f;
+    if (g_cur && g_cur->op == GGML_OP_CLAMP && g_cur->src[0]) {
+        decay_min = op_param_f32(g_cur, 0);
+        g_cur = unwrap_single_view(g_cur->src[0]);
+    }
+    if (!g_cur || g_cur->op != GGML_OP_MUL || !g_cur->src[0] || !g_cur->src[1]) return false;
+    const ggml_tensor *sp = nullptr, *ssm_a = nullptr;
+    if (g_cur->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(g_cur->src[0]) == GGML_UNARY_OP_SOFTPLUS &&
+        is_leaf_weight(g_cur->src[1])) {
+        sp = g_cur->src[0];
+        ssm_a = g_cur->src[1];
+    } else if (g_cur->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(g_cur->src[1]) == GGML_UNARY_OP_SOFTPLUS &&
+               is_leaf_weight(g_cur->src[0])) {
+        sp = g_cur->src[1];
+        ssm_a = g_cur->src[0];
+    } else {
+        return false;
+    }
+    const ggml_tensor* ab = sp->src[0];
+    if (!ab || ab->op != GGML_OP_ADD || !ab->src[0] || !ab->src[1]) return false;
+    const ggml_tensor *alpha_lin = nullptr, *dt_bias = nullptr;
+    if (is_leaf_weight(ab->src[1])) {
+        alpha_lin = ab->src[0];
+        dt_bias = ab->src[1];
+    } else if (is_leaf_weight(ab->src[0])) {
+        alpha_lin = ab->src[1];
+        dt_bias = ab->src[0];
+    } else {
+        return false;
+    }
+    const ggml_tensor *walpha = nullptr, *balpha = nullptr, *xalpha = nullptr;
+    if (!match_linear(strip_views(alpha_lin, /*strip_cont=*/true), walpha, balpha, xalpha) ||
+        balpha != nullptr || !is_supported_mm_weight_type(walpha->type)) {
+        return false;
+    }
+    if (unwrap_single_view(xalpha) != unwrap_single_view(norm_inp) ||
+        static_cast<uint32_t>(walpha->ne[1]) != h) {
+        return false;
+    }
+
+    // 8. Trace SSM_CONV + SILU + conv_states_all + CONCAT(CONCAT(wq, wk), wv) from v_pad->src[0]
+    const ggml_tensor* silu_conv = strip_views(v_pad->src[0], /*strip_cont=*/true);
+    if (!silu_conv || silu_conv->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(silu_conv) != GGML_UNARY_OP_SILU || !silu_conv->src[0]) {
+        return false;
+    }
+    const ggml_tensor* ssm_conv = unwrap_single_view(silu_conv->src[0]);
+    if (!ssm_conv || ssm_conv->op != GGML_OP_SSM_CONV || !ssm_conv->src[0] || !ssm_conv->src[1]) {
+        return false;
+    }
+    const ggml_tensor* conv_w = ssm_conv->src[1];
+    const uint32_t conv_k = static_cast<uint32_t>(conv_w->ne[0]);
+    const uint32_t channels = h * (d + r * (d + v));
+    if (conv_k != 4u || static_cast<uint32_t>(conv_w->ne[1]) != channels) return false;
+
+    const ggml_tensor* conv_in = strip_views(ssm_conv->src[0], /*strip_cont=*/true);
+    if (!conv_in || conv_in->op != GGML_OP_CONCAT || !conv_in->src[0] || !conv_in->src[1]) return false;
+
+    const ggml_tensor* cs_base = strip_views(conv_in->src[0], /*strip_cont=*/true);
+    if (cs_base && cs_base->op == GGML_OP_GET_ROWS) {
+        cs_base = strip_views(cs_base->src[0], /*strip_cont=*/false);
+    }
+    if (!cs_base || cs_base->op != GGML_OP_NONE) return false;
+
+    const ggml_tensor* cat_qkv = strip_views(conv_in->src[1], /*strip_cont=*/true);
+    if (!cat_qkv || cat_qkv->op != GGML_OP_CONCAT || !cat_qkv->src[0] || !cat_qkv->src[1]) return false;
+    const ggml_tensor* cat_qk = strip_views(cat_qkv->src[0], /*strip_cont=*/true);
+    if (!cat_qk || cat_qk->op != GGML_OP_CONCAT || !cat_qk->src[0] || !cat_qk->src[1]) return false;
+
+    const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
+    const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
+    const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
+    if (!match_linear(strip_views(cat_qk->src[0], /*strip_cont=*/true), wq, bq, xq) || bq != nullptr) return false;
+    if (!match_linear(strip_views(cat_qk->src[1], /*strip_cont=*/true), wk, bk, xk) || bk != nullptr) return false;
+    if (!match_linear(strip_views(cat_qkv->src[1], /*strip_cont=*/true), wv, bv, xv) || bv != nullptr) return false;
+    if (!is_dense_projection(wq, false) || !is_dense_projection(wk, false) || !is_dense_projection(wv, false)) {
+        return false;
+    }
+    if (unwrap_single_view(xq) != unwrap_single_view(norm_inp) ||
+        unwrap_single_view(xk) != unwrap_single_view(norm_inp) ||
+        unwrap_single_view(xv) != unwrap_single_view(norm_inp)) {
+        return false;
+    }
+    if (static_cast<uint32_t>(wq->ne[1]) != h * d ||
+        static_cast<uint32_t>(wk->ne[1]) != h * d * r ||
+        static_cast<uint32_t>(wv->ne[1]) != h * v * r) {
+        return false;
+    }
+
+    layer.is_gdp = true;
+    layer.gdp.wq = wq;
+    layer.gdp.wk = wk;
+    layer.gdp.wv = wv;
+    layer.gdp.wg = wg;
+    layer.gdp.wo = wo;
+    layer.gdp.conv_w = conv_w;
+    layer.gdp.walpha = walpha;
+    layer.gdp.wbeta = wbeta;
+    layer.gdp.ssm_a = ssm_a;
+    layer.gdp.dt_bias = dt_bias;
+    layer.gdp.ssm_norm = ssm_norm_w;
+    layer.gdp.conv_states_all = cs_base;
+    layer.gdp.ssm_states_all = s_base;
+    layer.gdp.s_copy = s_copy;
+    layer.gdp.num_heads = h;
+    layer.gdp.state_dim = d;
+    layer.gdp.val_dim = v;
+    layer.gdp.householder = r;
+    layer.gdp.conv_kernel = conv_k;
+    layer.gdp.n_seqs = n_seqs;
+    layer.gdp.n_seq_tokens = n_seq_tokens;
+    layer.gdp.rs_head = rs_head;
+    layer.gdp.rs_zero = rs_zero;
+    layer.gdp.rs_in_place = rs_in_place;
+    layer.gdp.norm_eps = norm_eps;
+    layer.gdp.l2_eps = l2_eps;
+    layer.gdp.decay_min = decay_min;
+    return true;
+}
 
 // Match GDN (Gated DeltaNet) Linear Attention branch ending at `attn_out` (before Residual Add 1)
 bool match_gdn_attention_branch(const ggml_tensor* attn_out,
@@ -2960,6 +3749,20 @@ bool LlmMatcher::match() {
             cur = unwrap_single_view(x);
             // Optional pre-output_norm row selection (inp_prune_keep after mid-graph prune_shared)
             cur = unwrap_single_view(unwrap_optional_crop(cur, out.inp_prune_keep));
+            // Detect linear multi-stream Hyper-Connection head read: MUL_MAT(w_head_read [S], streams [S, H*M])
+            const ggml_tensor* head_w_read = nullptr;
+            const ggml_tensor* head_streams = nullptr;
+            uint32_t head_n_stream = 0;
+            if (match_linear_hc_read_mm(cur, head_w_read, head_streams, head_n_stream)) {
+                out.has_linear_hc = true;
+                out.hc_mult = head_n_stream;
+                out.lhc_head_read.active = true;
+                out.lhc_head_read.w_read = head_w_read;
+                out.lhc_head_read.norm_w = w;
+                out.lhc_head_read.norm_eps = eps;
+                out.lhc_head_read.n_stream = head_n_stream;
+                cur = unwrap_single_view(head_streams);
+            }
         } else if (match_hc_mix(cur, nullptr, hc_head, res_hc)) {
             out.has_hc = true;
             out.hc_mult = hc_head.hc_mult;
@@ -3021,7 +3824,124 @@ bool LlmMatcher::match() {
     const ggml_tensor* gated_ple_root = nullptr;
     int32_t prune_before_rev_idx = -1;
 
-    if (out.has_hc || (cur != nullptr && cur->op == GGML_OP_DSV4_HC_POST)) {
+    if (out.has_linear_hc) {
+        while (cur != nullptr) {
+            MatchedLinearHcWrite w_last;
+            const ggml_tensor* prev_streams = nullptr;
+            const ggml_tensor* update_node = nullptr;
+            if (!match_linear_hc_write(cur, w_last, prev_streams, update_node)) break;
+            if (w_last.n_stream != out.hc_mult) break;
+
+            auto it_cur = node_idx.find(cur);
+            if (it_cur == node_idx.end()) break;
+
+            MatchedLlmLayer layer;
+            layer.is_linear_hc = true;
+            layer.layer_out = cur;
+
+            // 1. Check whether `w_last` is an FFN write (Dense ReLU^2 or Latent Shortcut MoE)
+            //    or an attention-only layer (no FFN sub-block).
+            bool matched_ffn = false;
+            const ggml_tensor* shortcut_node = nullptr;
+            const ggml_tensor* attn_write_node = cur;
+            MatchedLinearHcWrite w_attn = w_last;
+            const ggml_tensor* attn_prev_streams = prev_streams;
+            const ggml_tensor* attn_out = update_node;
+
+            for (int k = it_cur->second - 1; k >= 0; --k) {
+                const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                MatchedLinearHcRead cand_read;
+                const ggml_tensor* read_streams = nullptr;
+                if (!match_linear_hc_read(nk, cand_read, read_streams)) continue;
+                if (read_streams != prev_streams || cand_read.n_stream != out.hc_mult) continue;
+
+                const ggml_tensor *w_up = nullptr, *w_down = nullptr;
+                uint32_t ffn_sz = 0;
+                float rcap = 0.0f;
+                MatchedMoeFfn moe_ffn;
+                const ggml_tensor* sc_node = nullptr;
+                if (match_non_gated_relu_sqr_ffn(update_node, nk, w_up, w_down, ffn_sz, rcap)) {
+                    layer.has_ffn = true;
+                    layer.is_moe = false;
+                    layer.ffn_is_non_gated_relu_sqr = true;
+                    layer.ffn_relu_cap_limit = rcap;
+                    layer.w_up = w_up;
+                    layer.w_down = w_down;
+                    layer.ffn_size = ffn_sz;
+                    layer.lhc_ffn_read = cand_read;
+                    layer.lhc_ffn_write = w_last;
+                    layer.ffn_norm_w = cand_read.norm_w;
+                    layer.ffn_norm_eps = cand_read.norm_eps;
+                    matched_ffn = true;
+                    break;
+                }
+                if (match_latent_shortcut_moe_ffn(update_node, nk, moe_ffn, sc_node)) {
+                    layer.has_ffn = true;
+                    layer.is_moe = true;
+                    layer.moe = moe_ffn;
+                    layer.ffn_size = moe_ffn.ffn_exp_size;
+                    layer.lhc_ffn_read = cand_read;
+                    layer.lhc_ffn_write = w_last;
+                    layer.ffn_norm_w = cand_read.norm_w;
+                    layer.ffn_norm_eps = cand_read.norm_eps;
+                    shortcut_node = sc_node;
+                    matched_ffn = true;
+                    break;
+                }
+            }
+
+            if (matched_ffn) {
+                attn_write_node = prev_streams;
+                if (!match_linear_hc_write(attn_write_node, w_attn, attn_prev_streams, attn_out)) break;
+                if (w_attn.n_stream != out.hc_mult) break;
+                if (shortcut_node != nullptr) {
+                    MatchedLinearHcRead moe_read;
+                    const ggml_tensor* moe_read_streams = nullptr;
+                    if (!match_linear_hc_read(shortcut_node, moe_read, moe_read_streams)) break;
+                    if (moe_read.n_stream != out.hc_mult || moe_read_streams != attn_prev_streams) break;
+                    layer.lhc_moe_read = moe_read;
+                }
+            } else {
+                layer.has_ffn = false;
+                layer.is_moe = false;
+                layer.ffn_size = 0;
+            }
+
+            // 2. Match attention read & branch (GDP or Full Attention + Direct Indexer)
+            auto it_aw = node_idx.find(attn_write_node);
+            if (it_aw == node_idx.end()) break;
+            bool matched_attn = false;
+            for (int k = it_aw->second - 1; k >= 0; --k) {
+                const ggml_tensor* nk = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), k);
+                MatchedLinearHcRead cand_read;
+                const ggml_tensor* read_streams = nullptr;
+                if (!match_linear_hc_read(nk, cand_read, read_streams)) continue;
+                if (read_streams != attn_prev_streams || cand_read.n_stream != out.hc_mult) continue;
+
+                MatchedLlmLayer tmp = layer;
+                const ggml_tensor* dummy_crop = nullptr;
+                if (match_gdp_attention_branch(attn_out, nk, rs_maps, tmp) ||
+                    match_full_attention_branch(attn_out, nk, cache_set_rows, idx_scatter_rows, tmp, dummy_crop)) {
+                    if (dummy_crop) return false;
+                    tmp.lhc_attn_read = cand_read;
+                    tmp.lhc_attn_write = w_attn;
+                    tmp.attn_norm_w = cand_read.norm_w;
+                    tmp.attn_norm_eps = cand_read.norm_eps;
+                    layer = tmp;
+                    matched_attn = true;
+                    break;
+                }
+            }
+            if (!matched_attn) return false;
+
+            rev_layers.push_back(layer);
+            cur = attn_prev_streams;
+        }
+        // Unwrap linear HC stream init: REPEAT(RESHAPE(x, [1, H*M]), [S, H*M, 1, 1])
+        if (cur && cur->op == GGML_OP_REPEAT && cur->src[0]) {
+            cur = unwrap_single_view(cur->src[0]);
+        }
+    } else if (out.has_hc || (cur != nullptr && cur->op == GGML_OP_DSV4_HC_POST)) {
         out.has_hc = true;
         while (cur != nullptr) {
             const ggml_tensor *ffn_out = nullptr, *ffn_res = nullptr, *ffn_inj = nullptr;
@@ -3470,10 +4390,10 @@ bool LlmMatcher::match() {
     // Resolve kv_owner_layer for any KV-shared layer
     for (size_t i = 0; i < out.layers.size(); ++i) {
         auto& l = out.layers[i];
-        if (!l.is_gdn && l.kv_shared) {
+        if (!l.is_gdn && !l.is_gdp && l.kv_shared) {
             for (size_t j = 0; j < i; ++j) {
                 const auto& prev = out.layers[j];
-                if (!prev.is_gdn && !prev.kv_shared &&
+                if (!prev.is_gdn && !prev.is_gdp && !prev.kv_shared &&
                     prev.k_cache == l.k_cache && prev.v_cache == l.v_cache) {
                     l.kv_owner_layer = static_cast<int32_t>(j);
                     break;
@@ -3574,13 +4494,13 @@ bool LlmMatcher::match() {
             if (l.gdn_wqkv_z || l.gdn_wbeta_alpha || l.is_shortconv || l.is_parallel_dense_moe) return false;
         }
     }
-    if (embedding && (out.has_moe || out.has_hc || !out.has_output_norm ||
+    if (embedding && (out.has_moe || out.has_hc || out.has_linear_hc || !out.has_output_norm ||
                       out.has_lm_head || out.h_nextn_dev)) return false;
     out.embedding_output = embedding;
 
     // Dense binds separate projections directly. MoE has its own auxiliary
     // pack for floating-point gate weights and must retain that path.
-    if (!out.has_moe && !out.has_hc) {
+    if (!out.has_moe && !out.has_hc && !out.has_linear_hc) {
         for (const auto& l : out.layers) {
             if (!l.is_gdn) continue;
             const int64_t values = int64_t(l.gdn_head_dim) * l.gdn_num_v_heads;
@@ -3611,7 +4531,8 @@ bool LlmMatcher::match() {
                     (out.has_ple ? 4ULL : 0ULL) | (out.embedding_output ? 8ULL : 0ULL) |
                     (out.has_gated_ple ? 16ULL : 0ULL) | (out.prune_ids ? 32ULL : 0ULL) |
                     (out.inp_prune_keep ? 64ULL : 0ULL) | (out.has_shortconv ? 128ULL : 0ULL) |
-                    (out.has_parallel_dense_moe ? 256ULL : 0ULL) | (out.has_embd_norm ? 512ULL : 0ULL));
+                    (out.has_parallel_dense_moe ? 256ULL : 0ULL) | (out.has_embd_norm ? 512ULL : 0ULL) |
+                    (out.has_linear_hc ? 1024ULL : 0ULL));
     hash_combine(h, out.has_embd_norm ? f32_hash_bits(out.embd_norm_eps) : 0ULL);
     hash_combine(h, f32_hash_bits(out.logit_scale));
     hash_combine(h, static_cast<uint64_t>(out.gated_ple_dim));
@@ -3631,7 +4552,11 @@ bool LlmMatcher::match() {
                         (l.ffn_post_norm_w ? 1024ULL : 0ULL) | (l.out_scale ? 2048ULL : 0ULL) |
                         (l.has_gated_ple ? 4096ULL : 0ULL) | (l.is_shortconv ? 8192ULL : 0ULL) |
                         (l.is_parallel_dense_moe ? 16384ULL : 0ULL) | (l.has_rope ? 0ULL : 32768ULL) |
-                        (static_cast<uint64_t>(l.ffn_glu_act) << 16));
+                        (static_cast<uint64_t>(l.ffn_glu_act) << 16) |
+                        (l.is_linear_hc ? (1ULL << 20) : 0ULL) | (l.has_ffn ? 0ULL : (1ULL << 21)) |
+                        (l.is_gdp ? (1ULL << 22) : 0ULL) | (l.direct_idx.active ? (1ULL << 23) : 0ULL) |
+                        (l.direct_idx.sparse_active ? (1ULL << 24) : 0ULL) |
+                        (l.ffn_is_non_gated_relu_sqr ? (1ULL << 25) : 0ULL));
         hash_combine(h, static_cast<uint64_t>(l.head_dim));
         hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
         hash_combine(h, static_cast<uint64_t>(l.ffn_size));
@@ -3651,13 +4576,20 @@ bool LlmMatcher::match() {
             hash_combine(h, static_cast<uint64_t>(l.moe.n_experts));
             hash_combine(h, static_cast<uint64_t>(l.moe.top_k));
             hash_combine(h, static_cast<uint64_t>(l.moe.glu_act));
-        } else {
+            hash_combine(h, static_cast<uint64_t>(l.moe.latent_dim));
+        } else if (l.has_ffn && l.w_down) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
         }
         if (l.is_gdn) {
             const ggml_tensor* qkv_ptr = l.gdn_wqkv_z ? l.gdn_wqkv_z : l.gdn_wqkv;
             hash_combine(h, qkv_ptr ? reinterpret_cast<uintptr_t>(qkv_ptr->data) : 0ULL);
             hash_combine(h, reinterpret_cast<uintptr_t>(l.gdn_ssm_states_all->data));
+        } else if (l.is_gdp) {
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.gdp.wq->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.gdp.wo->data));
+            hash_combine(h, reinterpret_cast<uintptr_t>(l.gdp.ssm_states_all->data));
+            hash_combine(h, static_cast<uint64_t>(l.gdp.num_heads));
+            hash_combine(h, static_cast<uint64_t>(l.gdp.householder));
         } else if (l.is_shortconv) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.shortconv_in_proj->data));
             hash_combine(h, reinterpret_cast<uintptr_t>(l.shortconv_conv_w->data));

@@ -28,7 +28,15 @@ enum class GgmlType : uint32_t {
     IQ3_S = 21,
     IQ4_XS = 23,
     BF16 = 30,
+    MXFP4 = 39,
 };
+
+inline float e8m0_to_fp32_half(uint8_t x) {
+    uint32_t bits = (x < 2u) ? (0x00200000u << x) : (static_cast<uint32_t>(x - 1u) << 23);
+    float result = 0.0f;
+    std::memcpy(&result, &bits, sizeof(float));
+    return result;
+}
 
 const char* ggml_type_name(GgmlType t);
 void ggml_type_block_info(GgmlType t, size_t& block_elems, size_t& block_bytes);
@@ -121,8 +129,13 @@ struct GgufTensorInfo {
 };
 
 // Packed weight ready for CV84X6 hardware dq2 (W4-g32, W8-g32) or LMEM bit-unpack (W5-g32, W6-g16)
-constexpr uint16_t kSymZpQ4_0 = 0x4100u; // bf16(8.0f)
-constexpr uint16_t kSymZpQ8_0 = 0x4300u; // bf16(128.0f)
+constexpr uint16_t kSymZpQ4_0 = 0x4100u;  // bf16(8.0f)
+constexpr uint16_t kSymZpQ8_0 = 0x4300u;  // bf16(128.0f)
+constexpr uint16_t kSymZpMxfp4 = 0x4140u; // bf16(12.0f) for lossless 4-bit MXFP4 E2M1
+
+inline constexpr bool is_mxfp4_weight(uint32_t weight_bits, uint16_t sym_zp_bf16) {
+    return weight_bits == 4u && sym_zp_bf16 == kSymZpMxfp4;
+}
 
 struct Dq2PackedWeight {
     uint32_t N = 0;              // Output features (rows of W)
@@ -274,6 +287,9 @@ Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
 // Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0; optional 2B symmetric scale)
 Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K,
                                           bool compact_sym_scale = false);
+
+// Repack MXFP4 [N, K] -> compact 4-bit + 2B BF16 scale (sym_zp_bf16 = kSymZpMxfp4 = 12.0, 0.5625 B/elem)
+Dq2PackedWeight repack_mxfp4_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
 // Repack Q3_K [N, K] -> compact 6-bit split-plane (exact g16 BF16 scales + 3-bit signed quants, zero requantization)
 Dq2PackedWeight repack_q3k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_t K);

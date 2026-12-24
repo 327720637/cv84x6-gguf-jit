@@ -3,6 +3,7 @@
 #include "indexed_load.hpp"
 #include "parallel.hpp"
 #include "cv84x6/jit_moe.hpp"
+#include "cv84x6/gguf.hpp"
 
 #if defined(__aarch64__)
 #include <arm_neon.h>
@@ -1080,6 +1081,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     }
     const uint32_t p0_k = cfg.weight_is_quantized ? plane0_k_bytes(K, cfg.weight_bits) : (K * 2u);
     const uint32_t p1_k = cfg.weight_is_quantized ? plane1_k_bytes(K, cfg.weight_bits) : 0u;
+    const bool needs_u8q = cfg.weight_is_quantized &&
+                           (p1_k > 0u || is_mxfp4_weight(cfg.weight_bits, cfg.sym_zp_bf16));
     const uint32_t ng_total = cfg.weight_is_quantized ? (K / cfg.group_size) : 0u;
     const uint64_t p1_off = cfg.offset_weight + static_cast<uint64_t>(E) * p0_k;
 
@@ -1109,6 +1112,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
             cur += 2u * w_b;
             if (p1_k > 0) {
                 cur += 2u * lmem_bytes(t_n, plane1_k_bytes(t_k, cfg.weight_bits), TiuPrec::Int8);
+            }
+            if (needs_u8q) {
                 cur += lmem_bytes(t_n, t_k, TiuPrec::Int8);
             }
             if (cfg.weight_is_quantized) {
@@ -1137,6 +1142,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
             uint32_t hi_one = lmem_bytes(tn, plane1_k_bytes(tk, cfg.weight_bits), TiuPrec::Int8);
             whi_lmem[0] = cur; cur += hi_one;
             whi_lmem[1] = cur; cur += hi_one;
+        }
+        if (needs_u8q) {
             u8q_lmem = cur; cur += lmem_bytes(tn, tk, TiuPrec::Int8);
         }
         if (cfg.weight_is_quantized) {
@@ -1367,6 +1374,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         cur += w_b;
         if (p1_k > 0) {
             cur += lmem_bytes(tn, plane1_k_bytes(t_k, cfg.weight_bits), TiuPrec::Int8);
+        }
+        if (needs_u8q) {
             cur += lmem_bytes(tn, t_k, TiuPrec::Int8);
         }
         if (cfg.weight_is_quantized) {
@@ -1410,6 +1419,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     uint32_t whi_lmem = 0, u8q_lmem = 0, q_lmem = 0, dq_lmem = 0;
     if (p1_k > 0) {
         whi_lmem = cur; cur += lmem_bytes(chosen_tn, plane1_k_bytes(tk, cfg.weight_bits), TiuPrec::Int8);
+    }
+    if (needs_u8q) {
         u8q_lmem = cur; cur += lmem_bytes(chosen_tn, tk, TiuPrec::Int8);
     }
     if (cfg.weight_is_quantized) {
@@ -2175,6 +2186,12 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
                                                plane1_k_bytes(H, cfg.shexp_up_bits)));
         }
         const bool any_split = (max_p1 > 0);
+        const bool any_u8q = any_split ||
+                             is_mxfp4_weight(cfg.gate_bits, cfg.gate_sym_zp) ||
+                             is_mxfp4_weight(cfg.up_bits, cfg.up_sym_zp) ||
+                             (cfg.has_shared_expert &&
+                              (is_mxfp4_weight(cfg.shexp_gate_bits, cfg.shexp_gate_sym_zp) ||
+                               is_mxfp4_weight(cfg.shexp_up_bits, cfg.shexp_up_sym_zp)));
 
         auto calc_p1_lmem = [&](uint32_t tn) -> uint32_t {
             uint32_t cur = 0;
@@ -2182,6 +2199,8 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);         // w[2]
             if (any_split) {
                 cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);     // whi[2]
+            }
+            if (any_u8q) {
                 cur += lmem_bytes(tn, H, TiuPrec::Int8);               // u8q
             }
             cur += 2u * align64(div_up(tn, kNpuNum) * ng_h * 4u);      // q[2]
@@ -2225,6 +2244,8 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
             whi_addr[0] = cur; cur += hi_one;
             whi_addr[1] = cur; cur += hi_one;
+        }
+        if (any_u8q) {
             u8q_addr = cur; cur += lmem_bytes(chosen_tn, H, TiuPrec::Int8);
         }
         const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * ng_h * 4u);
@@ -2372,6 +2393,10 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             plane1_k_bytes(cfg.ffn_exp_size, cfg.down_bits),
             cfg.has_shared_expert ? plane1_k_bytes(cfg.ffn_shexp_size, cfg.shexp_down_bits) : 0u);
         const bool any_split = (max_p1 > 0);
+        const bool any_u8q = any_split ||
+                             is_mxfp4_weight(cfg.down_bits, cfg.down_sym_zp) ||
+                             (cfg.has_shared_expert &&
+                              is_mxfp4_weight(cfg.shexp_down_bits, cfg.shexp_down_sym_zp));
         const uint32_t max_ng = max_k / cfg.group_size;
         const uint32_t n_slots = static_cast<uint32_t>(cfg.slots.size());
         const uint32_t n_ws_entries = n_slots + (cfg.has_shared_expert ? 1u : 0u);
@@ -2397,6 +2422,8 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             pipe_sz += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);
             if (any_split) {
                 pipe_sz += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+            }
+            if (any_u8q) {
                 pipe_sz += lmem_bytes(tn, max_k, TiuPrec::Int8);
             }
             pipe_sz += 2u * align64(div_up(tn, kNpuNum) * max_ng * 4u);
@@ -2457,6 +2484,7 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
         }
 
         // Work area: aliases shared-expert gate prologue (runs BEFORE DownProj loop) and DownProj ping-pong!
+        // Both zerobubble & onchip Phase 2 work_base blocks match this exact snippet:
         const uint32_t work_base = cur;
         uint32_t pcur = work_base;
         const uint32_t w_one = lmem_bytes(chosen_tn, max_p0, TiuPrec::Int8);
@@ -2466,6 +2494,8 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
             whi_lmem[0] = pcur; pcur += hi_one;
             whi_lmem[1] = pcur; pcur += hi_one;
+        }
+        if (any_u8q) {
             u8q_lmem = pcur; pcur += lmem_bytes(chosen_tn, max_k, TiuPrec::Int8);
         }
         const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * max_ng * 4u);
@@ -2715,6 +2745,14 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
         max_sh_n = *std::max_element(sh_n_len, sh_n_len + num_cores);
     }
 
+    const bool sw_u8q = (sw_p1 > 0u) ||
+                        is_mxfp4_weight(cfg.gate_bits, cfg.gate_sym_zp) ||
+                        is_mxfp4_weight(cfg.up_bits, cfg.up_sym_zp) ||
+                        (cfg.has_shared_expert &&
+                         (is_mxfp4_weight(cfg.shexp_gate_bits, cfg.shexp_gate_sym_zp) ||
+                          is_mxfp4_weight(cfg.shexp_up_bits, cfg.shexp_up_sym_zp)));
+    const bool dn_u8q = (dn_p1 > 0u) || is_mxfp4_weight(cfg.down_bits, cfg.down_sym_zp);
+
     auto calc_ep_a = [&](uint32_t tn_sw, uint32_t tn_dn) -> uint32_t {
         uint32_t cur = 0;
         cur += lmem_bytes(1u, H, TiuPrec::Bf16);                 // x_norm [1, H]
@@ -2730,8 +2768,10 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                                    dn_p1 ? lmem_bytes(tn_dn, dn_p1, TiuPrec::Int8) : 0u);
         if (hi_one > 0) {
             cur += 2u * hi_one;
-            cur += std::max(sw_p1 ? lmem_bytes(tn_sw, H, TiuPrec::Int8) : 0u,
-                            dn_p1 ? lmem_bytes(tn_dn, E_ffn, TiuPrec::Int8) : 0u);
+        }
+        if (sw_u8q || dn_u8q) {
+            cur += std::max(sw_u8q ? lmem_bytes(tn_sw, H, TiuPrec::Int8) : 0u,
+                            dn_u8q ? lmem_bytes(tn_dn, E_ffn, TiuPrec::Int8) : 0u);
         }
         uint32_t q_one = std::max(align64(div_up(tn_sw, kNpuNum) * ng_h * 4u),
                                   align64(div_up(tn_dn, kNpuNum) * ng_e * 4u));
@@ -2792,9 +2832,11 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
         if (hi_one > 0) {
             whi_lmem[0] = cur; cur += hi_one;
             whi_lmem[1] = cur; cur += hi_one;
+        }
+        if (sw_u8q || dn_u8q) {
             u8q_lmem = cur;
-            cur += std::max(sw_p1 ? lmem_bytes(tn_sw, H, TiuPrec::Int8) : 0u,
-                            dn_p1 ? lmem_bytes(tn_dn, E_ffn, TiuPrec::Int8) : 0u);
+            cur += std::max(sw_u8q ? lmem_bytes(tn_sw, H, TiuPrec::Int8) : 0u,
+                            dn_u8q ? lmem_bytes(tn_dn, E_ffn, TiuPrec::Int8) : 0u);
         }
         const uint32_t q_one = std::max(align64(div_up(tn_sw, kNpuNum) * ng_h * 4u),
                                         align64(div_up(tn_dn, kNpuNum) * ng_e * 4u));
@@ -3032,6 +3074,8 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t sh_k = cfg.has_shared_expert ? cfg.ffn_shexp_size : 64u;
         const uint32_t sh_p0 = cfg.has_shared_expert ? plane0_k_bytes(sh_k, cfg.shexp_down_bits) : 0u;
         const uint32_t sh_p1 = cfg.has_shared_expert ? plane1_k_bytes(sh_k, cfg.shexp_down_bits) : 0u;
+        const bool sh_u8q_need = cfg.has_shared_expert &&
+                                 (sh_p1 > 0u || is_mxfp4_weight(cfg.shexp_down_bits, cfg.shexp_down_sym_zp));
         const uint32_t sh_ng = sh_k / cfg.group_size;
         const uint32_t sg_tk = std::min<uint32_t>(H, 2048u);
 
@@ -3043,8 +3087,8 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                                lmem_bytes(1u, max_core_n, TiuPrec::Bf16) +
                                lmem_bytes(1u, sh_k, TiuPrec::Bf16) +
                                2u * lmem_bytes(cand, sh_p0, TiuPrec::Int8) +
-                               (sh_p1 ? (2u * lmem_bytes(cand, sh_p1, TiuPrec::Int8) +
-                                         lmem_bytes(cand, sh_k, TiuPrec::Int8)) : 0u) +
+                               (sh_p1 ? (2u * lmem_bytes(cand, sh_p1, TiuPrec::Int8)) : 0u) +
+                               (sh_u8q_need ? lmem_bytes(cand, sh_k, TiuPrec::Int8) : 0u) +
                                2u * align64(div_up(cand, kNpuNum) * sh_ng * 4u) +
                                lmem_bytes(cand, sh_k, TiuPrec::Bf16) +
                                lmem_bytes(cand, 1u, TiuPrec::Fp32) +
@@ -3081,6 +3125,8 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                 uint32_t h1 = lmem_bytes(sh_tn, sh_p1, TiuPrec::Int8);
                 sh_whi[0] = pcur; pcur += h1;
                 sh_whi[1] = pcur; pcur += h1;
+            }
+            if (sh_u8q_need) {
                 sh_u8q = pcur; pcur += lmem_bytes(sh_tn, sh_k, TiuPrec::Int8);
             }
             uint32_t q1 = align64(div_up(sh_tn, kNpuNum) * sh_ng * 4u);
@@ -3325,6 +3371,10 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
         plane1_k_bytes(cfg.ffn_exp_size, cfg.down_bits),
         cfg.has_shared_expert ? plane1_k_bytes(cfg.ffn_shexp_size, cfg.shexp_down_bits) : 0u);
     const bool any_split = (max_p1 > 0);
+    const bool any_u8q = any_split ||
+                         is_mxfp4_weight(cfg.down_bits, cfg.down_sym_zp) ||
+                         (cfg.has_shared_expert &&
+                          is_mxfp4_weight(cfg.shexp_down_bits, cfg.shexp_down_sym_zp));
     const uint32_t max_ng = max_k / cfg.group_size;
 
     uint32_t chosen_tn = 128u;
@@ -3339,6 +3389,8 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
         cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);
         if (any_split) {
             cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+        }
+        if (any_u8q) {
             cur += lmem_bytes(tn, max_k, TiuPrec::Int8);
         }
         cur += 2u * align64(div_up(tn, kNpuNum) * max_ng * 4u);
@@ -3369,6 +3421,8 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
         uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
         whi_lmem[0] = cur; cur += hi_one;
         whi_lmem[1] = cur; cur += hi_one;
+    }
+    if (any_u8q) {
         u8q_lmem = cur; cur += lmem_bytes(chosen_tn, max_k, TiuPrec::Int8);
     }
     const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * max_ng * 4u);
@@ -3765,6 +3819,12 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                                plane1_k_bytes(H, cfg.shexp_up_bits)));
         }
         const bool any_split = (max_p1 > 0);
+        const bool any_u8q = any_split ||
+                             is_mxfp4_weight(cfg.gate_bits, cfg.gate_sym_zp) ||
+                             is_mxfp4_weight(cfg.up_bits, cfg.up_sym_zp) ||
+                             (cfg.has_shared_expert &&
+                              (is_mxfp4_weight(cfg.shexp_gate_bits, cfg.shexp_gate_sym_zp) ||
+                               is_mxfp4_weight(cfg.shexp_up_bits, cfg.shexp_up_sym_zp)));
 
         auto calc_p1_lmem = [&](uint32_t tn) -> uint32_t {
             uint32_t cur = 0;
@@ -3773,6 +3833,8 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);         // w[2]
             if (any_split) {
                 cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);     // whi[2]
+            }
+            if (any_u8q) {
                 cur += lmem_bytes(tn, H, TiuPrec::Int8);               // u8q
             }
             cur += 2u * align64(div_up(tn, kNpuNum) * ng_h * 4u);      // q[2]
@@ -3817,6 +3879,8 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
             whi_addr[0] = cur; cur += hi_one;
             whi_addr[1] = cur; cur += hi_one;
+        }
+        if (any_u8q) {
             u8q_addr = cur; cur += lmem_bytes(chosen_tn, H, TiuPrec::Int8);
         }
         const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * ng_h * 4u);
@@ -3972,6 +4036,10 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             plane1_k_bytes(cfg.ffn_exp_size, cfg.down_bits),
             cfg.has_shared_expert ? plane1_k_bytes(cfg.ffn_shexp_size, cfg.shexp_down_bits) : 0u);
         const bool any_split = (max_p1 > 0);
+        const bool any_u8q = any_split ||
+                             is_mxfp4_weight(cfg.down_bits, cfg.down_sym_zp) ||
+                             (cfg.has_shared_expert &&
+                              is_mxfp4_weight(cfg.shexp_down_bits, cfg.shexp_down_sym_zp));
         const uint32_t max_ng = max_k / cfg.group_size;
         const uint32_t n_ws_entries = n_slots + (cfg.has_shared_expert ? 1u : 0u);
         const uint32_t x_all_routed_bytes = align64(n_slots * cfg.ffn_exp_size * 2u);
@@ -3997,6 +4065,8 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             pipe_sz += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);
             if (any_split) {
                 pipe_sz += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+            }
+            if (any_u8q) {
                 pipe_sz += lmem_bytes(tn, max_k, TiuPrec::Int8);
             }
             pipe_sz += 2u * align64(div_up(tn, kNpuNum) * max_ng * 4u);
@@ -4057,6 +4127,7 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             cur += lmem_bytes(1u, max_k, TiuPrec::Bf16);
         }
 
+        // Both zerobubble & onchip Phase 2 work_base blocks match this exact snippet:
         const uint32_t work_base = cur;
         uint32_t pcur = work_base;
         const uint32_t w_one = lmem_bytes(chosen_tn, max_p0, TiuPrec::Int8);
@@ -4066,6 +4137,8 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t hi_one = lmem_bytes(chosen_tn, max_p1, TiuPrec::Int8);
             whi_lmem[0] = pcur; pcur += hi_one;
             whi_lmem[1] = pcur; pcur += hi_one;
+        }
+        if (any_u8q) {
             u8q_lmem = pcur; pcur += lmem_bytes(chosen_tn, max_k, TiuPrec::Int8);
         }
         const uint32_t q_one = align64(div_up(chosen_tn, kNpuNum) * max_ng * 4u);
@@ -4707,12 +4780,16 @@ constexpr uint32_t kCbRows = 96u;
 bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
                              uint32_t g_bits, uint32_t u_bits,
                              uint32_t num_cores, uint32_t max_slice_n,
-                             uint32_t& out_tn, uint32_t& out_peak) {
+                             uint32_t& out_tn, uint32_t& out_peak,
+                             uint16_t g_sym_zp = 0, uint16_t u_sym_zp = 0) {
     uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
     partition_cores(ffn_exp, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
     const uint32_t max_n = *std::max_element(n_len, n_len + num_cores);
     const uint32_t max_p0 = std::max(plane0_k_bytes(H, g_bits), plane0_k_bytes(H, u_bits));
     const uint32_t max_p1 = std::max(plane1_k_bytes(H, g_bits), plane1_k_bytes(H, u_bits));
+    const bool needs_u8q = (max_p1 > 0u) ||
+                           is_mxfp4_weight(g_bits, g_sym_zp) ||
+                           is_mxfp4_weight(u_bits, u_sym_zp);
     const uint32_t ng = H / gs;
 
     for (uint32_t cand : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
@@ -4729,6 +4806,8 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
         cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);                 // w[2]
         if (max_p1 > 0) {
             cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+        }
+        if (needs_u8q) {
             cur += lmem_bytes(tn, H, TiuPrec::Int8);
         }
         cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
@@ -4747,12 +4826,13 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
 
 bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
                            uint32_t d_bits, uint32_t num_cores, uint32_t max_slice_n,
-                           uint32_t& out_tn, uint32_t& out_peak) {
+                           uint32_t& out_tn, uint32_t& out_peak, uint16_t d_sym_zp = 0) {
     uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
     partition_cores(H, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
     const uint32_t max_n = *std::max_element(n_len, n_len + num_cores);
     const uint32_t p0 = plane0_k_bytes(ffn_exp, d_bits);
     const uint32_t p1 = plane1_k_bytes(ffn_exp, d_bits);
+    const bool needs_u8q = (p1 > 0u) || is_mxfp4_weight(d_bits, d_sym_zp);
     const uint32_t ng = ffn_exp / gs;
 
     for (uint32_t cand : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
@@ -4769,6 +4849,8 @@ bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
         cur += 2u * lmem_bytes(tn, p0, TiuPrec::Int8);                     // w[2]
         if (p1 > 0) {
             cur += 2u * lmem_bytes(tn, p1, TiuPrec::Int8);
+        }
+        if (needs_u8q) {
             cur += lmem_bytes(tn, ffn_exp, TiuPrec::Int8);
         }
         cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
@@ -4849,6 +4931,8 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
         uint32_t h1 = lmem_bytes(tn, max_p1, TiuPrec::Int8);
         whi_addr[0] = cur; cur += h1;
         whi_addr[1] = cur; cur += h1;
+    }
+    if (max_p1 > 0 || is_mxfp4_weight(g_bits, key.g_sym_zp) || is_mxfp4_weight(u_bits, key.u_sym_zp)) {
         u8q_addr = cur; cur += lmem_bytes(tn, H, TiuPrec::Int8);
     }
     const uint32_t q_one = align64(div_up(tn, kNpuNum) * ng * 4u);
@@ -4965,6 +5049,8 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
         uint32_t h1 = lmem_bytes(tn, p1, TiuPrec::Int8);
         whi_addr[0] = cur; cur += h1;
         whi_addr[1] = cur; cur += h1;
+    }
+    if (p1 > 0 || is_mxfp4_weight(d_bits, key.d_sym_zp)) {
         u8q_addr = cur; cur += lmem_bytes(tn, K, TiuPrec::Int8);
     }
     const uint32_t q_one = align64(div_up(tn, kNpuNum) * ng * 4u);
@@ -5296,11 +5382,11 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
     const bool use_cb_sw = cfg.cross_bucket_zero_bubble &&
                            try_plan_cb_swiglu_lmem(H, cfg.ffn_exp_size, cfg.group_size,
                                                    cfg.gate_bits, cfg.up_bits, num_cores, sw_slice_lim,
-                                                   cb_sw_tn, cb_sw_pk);
+                                                   cb_sw_tn, cb_sw_pk, cfg.gate_sym_zp, cfg.up_sym_zp);
     const bool use_cb_dn = cfg.cross_bucket_zero_bubble &&
                            try_plan_cb_down_lmem(cfg.ffn_exp_size, H, cfg.group_size,
                                                  cfg.down_bits, num_cores, dn_slice_lim,
-                                                 cb_dn_tn, cb_dn_pk);
+                                                 cb_dn_tn, cb_dn_pk, cfg.down_sym_zp);
 
     const uint32_t g_lm_s = (sw_sliced && cfg.gate_sliced.lane_major) ? cfg.gate_sliced.slice_n : 0u;
     const uint32_t u_lm_s = (sw_sliced && cfg.up_sliced.lane_major) ? cfg.up_sliced.slice_n : 0u;
@@ -5437,11 +5523,11 @@ uint32_t emit_moe_ffn_prefill_4core(
     const bool can_cb_sw = cfg.cross_bucket_zero_bubble &&
                            try_plan_cb_swiglu_lmem(H, cfg.ffn_exp_size, cfg.group_size,
                                                    cfg.gate_bits, cfg.up_bits, num_cores, sw_slice_lim,
-                                                   cb_sw_tn, cb_sw_pk);
+                                                   cb_sw_tn, cb_sw_pk, cfg.gate_sym_zp, cfg.up_sym_zp);
     const bool can_cb_dn = cfg.cross_bucket_zero_bubble &&
                            try_plan_cb_down_lmem(cfg.ffn_exp_size, H, cfg.group_size,
                                                  cfg.down_bits, num_cores, dn_slice_lim,
-                                                 cb_dn_tn, cb_dn_pk);
+                                                 cb_dn_tn, cb_dn_pk, cfg.down_sym_zp);
 
     std::vector<MoeExpertBucket> small_bks;
     std::vector<MoeExpertBucket> large_sw_bks;

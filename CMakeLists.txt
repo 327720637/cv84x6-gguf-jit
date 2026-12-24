@@ -44,6 +44,7 @@ add_library(cv84x6_core STATIC
     src/jit_diffusion_2d.cpp
     src/jit_moe.cpp
     src/jit_qwen4_primitives.cpp
+    src/jit_linear_hc.cpp
     src/jit_bidir_shortconv.cpp
     src/jit_layer.cpp
     src/vision.cpp
@@ -192,6 +193,16 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_qwen4_primitives PRIVATE cv84x6_core)
     target_compile_options(test_qwen4_primitives PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_qwen4_primitives COMMAND test_qwen4_primitives)
+
+    add_executable(test_jit_linear_hc
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_jit_linear_hc.cpp
+    )
+    target_include_directories(test_jit_linear_hc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_jit_linear_hc PRIVATE cv84x6_core)
+    target_compile_options(test_jit_linear_hc PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_linear_hc COMMAND test_jit_linear_hc)
 
     add_executable(test_isa_verifier_emu
         tests/isa_verifier.cpp
@@ -391,6 +402,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/dense_decode.cpp
             src/backend/dense_prefill.cpp
             src/backend/dense_chunk.cpp
+            src/backend/linear_hc/execute.cpp
             src/backend/multi/pp_exec.cpp
             src/backend/multi/tp_exec.cpp
             src/backend/multi/tp_hc.cpp

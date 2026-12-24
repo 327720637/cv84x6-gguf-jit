@@ -48,9 +48,19 @@ struct MatchedMoeFfn {
     GluAct glu_act = GluAct::Silu;
     MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
     bool normalize_weights = false;
+    bool router_bias_on_logits = false;
     float norm_eps = 0.0f;
     float clamp_min = 6.103515625e-5f;
     float weights_scale = 1.0f;
+
+    // Optional Latent Shortcut MoE projections & non-gated ReLU^2 activation
+    const ggml_tensor* latent_down_w = nullptr; // [hidden, latent_dim]
+    const ggml_tensor* routed_norm_w = nullptr; // [latent_dim] F32
+    float routed_norm_eps = 1e-5f;
+    const ggml_tensor* latent_up_w = nullptr;   // [latent_dim, hidden]
+    uint32_t latent_dim = 0;
+    bool is_non_gated_relu_sqr = false;         // Routed experts use non-gated ReLU^2
+    float relu_cap_limit = 0.0f;                // > 0 when soft-capped: relu(limit*tanh(x/limit))^2
 
     // Optional separate router pre-norm: MUL(SCALE(RMS_NORM(res, eps), scale), router_scale_w)
     bool has_router_pre_norm = false;
@@ -58,8 +68,10 @@ struct MatchedMoeFfn {
     float router_pre_norm_eps = 1e-6f;
     float router_in_scale = 1.0f;
 
-    // Optional Shared Expert (gated or ungated GLU FFN)
+    // Optional Shared Expert (gated/ungated GLU FFN or non-gated ReLU^2 FFN)
     bool has_shared_expert = false;
+    bool shexp_is_non_gated_relu_sqr = false;
+    float shexp_relu_cap_limit = 0.0f;
     const ggml_tensor* shexp_gate_w = nullptr;
     const ggml_tensor* shexp_up_w = nullptr;
     const ggml_tensor* shexp_down_w = nullptr;
@@ -106,6 +118,77 @@ struct MatchedHcMix {
     uint32_t hc_low_rank = 0;
 };
 
+// Linear multi-stream Hyper-Connection read: RMSNorm(w_read^T @ streams)
+struct MatchedLinearHcRead {
+    bool active = false;
+    const ggml_tensor* w_read = nullptr; // [n_stream] F32
+    const ggml_tensor* norm_w = nullptr; // [hidden] F32
+    float norm_eps = 1e-5f;
+    uint32_t n_stream = 0;
+};
+
+// Linear multi-stream Hyper-Connection write: w_mix @ streams + outer(w_write, update)
+struct MatchedLinearHcWrite {
+    bool active = false;
+    const ggml_tensor* w_mix = nullptr;   // [n_stream, n_stream] F32
+    const ggml_tensor* w_write = nullptr; // [n_stream] F32
+    uint32_t n_stream = 0;
+};
+
+// Direct (non-pooled) per-token Lightning Indexer for sparse Full Attention
+struct MatchedDirectIndexer {
+    bool active = false;         // true whenever indexer K cache write is present
+    bool sparse_active = false;  // true when n_kv > top_k (lightning_indexer + top_k active)
+    const ggml_tensor* k_proj = nullptr;      // [hidden, idx_head_dim]
+    const ggml_tensor* k_norm_w = nullptr;    // [idx_head_dim] F32 LayerNorm weight
+    const ggml_tensor* k_norm_b = nullptr;    // [idx_head_dim] F32 LayerNorm bias
+    float k_norm_eps = 1e-6f;
+    const ggml_tensor* idx_cache = nullptr;   // Persistent [idx_head_dim, max_seq, n_streams]
+    const ggml_tensor* idx_k_idxs = nullptr;  // I64 [M]
+    // Present when sparse_active == true:
+    const ggml_tensor* q_norm_w = nullptr;    // [hidden] F32 LayerNorm weight
+    const ggml_tensor* q_norm_b = nullptr;    // [hidden] F32 LayerNorm bias
+    float q_norm_eps = 1e-6f;
+    const ggml_tensor* q_proj = nullptr;      // [hidden, idx_n_heads * idx_head_dim]
+    const ggml_tensor* w_proj = nullptr;      // [hidden, idx_n_heads]
+    float w_scale = 1.0f;
+    const ggml_tensor* raw_mask = nullptr;    // Underlying causal mask before top-k masking
+    uint32_t idx_n_heads = 0;
+    uint32_t idx_head_dim = 0;
+    uint32_t top_k_tokens = 0;
+};
+
+// Multi-step Householder Gated DeltaProduct (GDP) recurrent attention branch
+struct MatchedGdpAttn {
+    const ggml_tensor* wq = nullptr;          // [hidden, h * d]
+    const ggml_tensor* wk = nullptr;          // [hidden, h * d * r]
+    const ggml_tensor* wv = nullptr;          // [hidden, h * v * r]
+    const ggml_tensor* wg = nullptr;          // [hidden, h * v]
+    const ggml_tensor* wo = nullptr;          // [h * v, hidden]
+    const ggml_tensor* conv_w = nullptr;      // [k_conv, h * (d + r * (d + v))] F32
+    const ggml_tensor* walpha = nullptr;      // [hidden, h]
+    const ggml_tensor* wbeta = nullptr;       // [hidden, h * r]
+    const ggml_tensor* ssm_a = nullptr;       // [h] F32
+    const ggml_tensor* dt_bias = nullptr;     // [h] F32
+    const ggml_tensor* ssm_norm = nullptr;    // [h * v] F32
+    const ggml_tensor* conv_states_all = nullptr;
+    const ggml_tensor* ssm_states_all = nullptr;
+    const ggml_tensor* s_copy = nullptr;
+    uint32_t num_heads = 0;
+    uint32_t state_dim = 0;
+    uint32_t val_dim = 0;
+    uint32_t householder = 0;
+    uint32_t conv_kernel = 0;
+    uint32_t n_seqs = 1;
+    uint32_t n_seq_tokens = 1;
+    uint32_t rs_head = 0;
+    int32_t rs_zero = -1;
+    bool rs_in_place = true;
+    float norm_eps = 1e-5f;
+    float l2_eps = 1e-6f;
+    float decay_min = 0.0f;
+};
+
 struct MatchedQsaIndexer {
     bool active = false;
     const ggml_tensor* index_q_proj = nullptr;
@@ -145,18 +228,30 @@ struct MatchedPleLayer {
 
 struct MatchedLlmLayer {
     bool is_gdn = false;
+    bool is_gdp = false;
     bool is_shortconv = false;
     bool is_moe = false;
     bool is_parallel_dense_moe = false;
     bool is_hc = false;
+    bool is_linear_hc = false;
+    bool has_ffn = true;           // false for attention-only layers (no FFN sub-block)
+    bool ffn_is_non_gated_relu_sqr = false;
+    float ffn_relu_cap_limit = 0.0f;
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
 
-    // Pre-attention RMSNorm (standard Pre-Norm) OR Hyper-Connections Mixers (when is_hc)
+    // Pre-attention RMSNorm (standard Pre-Norm) OR Hyper-Connections Mixers (when is_hc / is_linear_hc)
     const ggml_tensor* attn_norm_w = nullptr;
     float attn_norm_eps = 1e-6f;
     MatchedHcMix hc_attn;
     MatchedHcMix hc_ffn;
+    MatchedLinearHcRead lhc_attn_read;
+    MatchedLinearHcRead lhc_moe_read; // Optional parallel shortcut read from pre-attn streams
+    MatchedLinearHcRead lhc_ffn_read;
+    MatchedLinearHcWrite lhc_attn_write;
+    MatchedLinearHcWrite lhc_ffn_write;
     MatchedPleLayer ple;
+    MatchedGdpAttn gdp;
+    MatchedDirectIndexer direct_idx;
 
     // Full Attention fields (when !is_gdn)
     const ggml_tensor* wq = nullptr;
@@ -330,9 +425,11 @@ struct MatchedLlmGraph {
     bool has_shortconv = false;                 // True when any layer is Gated shortconv
     bool has_parallel_dense_moe = false;        // True when any layer is parallel Dense+MoE dual-branch FFN
     bool has_hc = false;                        // True when layers use Hyper-Connections wide residuals
+    bool has_linear_hc = false;                 // True when layers use linear multi-stream Hyper-Connections
     uint32_t hc_mult = 1;
     uint32_t hc_low_rank = 0;
     MatchedHcMix hc_head;                       // Final Hyper-Connections mixer (replaces output_norm)
+    MatchedLinearHcRead lhc_head_read;          // Final linear multi-stream read + output_norm
     bool has_ple = false;                       // True when any layer has PLE N-gram embeddings
     const ggml_tensor* ple_table_w = nullptr;   // Host lazy-mmap per_layer_tok_embd table
     const ggml_tensor* ple_rows_ids = nullptr;  // I32 [ple_n_heads * M] row indices

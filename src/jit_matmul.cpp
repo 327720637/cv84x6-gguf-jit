@@ -1,4 +1,5 @@
 #include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/gguf.hpp"
 #include "pointwise.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "indexed_load.hpp"
@@ -59,13 +60,15 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
                      uint32_t max_core_n, uint32_t K,
                      uint32_t group_size, uint32_t weight_bits,
                      bool decode_path, bool preload_all_q,
-                     bool k_outer_resident_y = false, bool reuse_split_low = false) {
+                     bool k_outer_resident_y = false, bool reuse_split_low = false,
+                     uint16_t sym_zp_bf16 = 0) {
     LmemPlan p;
     uint32_t cursor = 0;
 
     const bool multi_k = (tk < K);
     const uint32_t tk_p0 = plane0_k_bytes_for(tk, weight_bits);
     const uint32_t tk_p1 = plane1_k_bytes_for(tk, weight_bits);
+    const bool needs_u8q = (tk_p1 > 0) || is_mxfp4_weight(weight_bits, sym_zp_bf16);
     const uint32_t ng_tile = tk / group_size;
     const uint32_t ng_total = K / group_size;
 
@@ -105,7 +108,8 @@ LmemPlan layout_lmem(uint32_t tm, uint32_t tk, uint32_t tn,
         cursor += whi_one;
         p.w_hi_addr[1] = cursor;
         cursor += whi_one;
-
+    }
+    if (needs_u8q) {
         const uint32_t u8q_bytes = align64(w_lanes * u8_eu_stride(tk));
         p.u8_q_addr = cursor;
         cursor += u8q_bytes;
@@ -616,25 +620,13 @@ void emit_expand_sym_scale_2b_lmem(CoreCmdStream& st, uint32_t tn, uint32_t ng,
     }
 }
 
-// Emit LMEM online bit-unpack + dequant for W4/W5/W6/W8 into BF16 dq_lmem [1, tn, 1, tk].
-// For W5/W6, u8_h temporarily aliases the first half of dq_lmem.
+// Emit LMEM online bit-unpack + dequant for W4/W5/W6/W8/MXFP4 into BF16 dq_lmem [1, tn, 1, tk].
+// For W5/W6/MXFP4, dq_lmem temporarily aliases unpack scratch before dq2 writes BF16 output.
 void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                               uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                               uint32_t w_lo_lmem, uint32_t w_hi_lmem,
                               uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem,
-                              uint16_t sym_zp_bf16 = 0) {
-    if (!is_split_plane_bits(weight_bits)) {
-        if (sym_zp_bf16 != 0) {
-            emit_expand_sym_scale_2b_lmem(st, tn, tk / group_size, sym_zp_bf16, q_lmem, dq_lmem);
-        }
-        st.emit_rq_dq(make_dq2_op(tn, tk, group_size, weight_bits, weight_signed,
-                                  w_lo_lmem, q_lmem, dq_lmem));
-        return;
-    }
-
-    assert((tk % 256u) == 0);
-    const uint32_t u8_h_lmem = dq_lmem;
-
+                              uint16_t sym_zp_bf16 = 0, bool scale_preexpanded = false) {
     auto emit_u8_const_strided = [&](ArEuType op, uint32_t h, uint32_t w,
                                      uint32_t dst, uint32_t r_cstr, uint32_t r_hstr,
                                      uint32_t src0, uint32_t s0_cstr, uint32_t s0_hstr,
@@ -671,6 +663,103 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
         a.opd0_w_str = 1;
         st.emit_ar(a);
     };
+
+    if (!is_split_plane_bits(weight_bits)) {
+        if (is_mxfp4_weight(weight_bits, sym_zp_bf16)) {
+            assert(group_size == 32u && (tk % 32u) == 0);
+            // Verbatim GGUF block_mxfp4 nibbles: 16 bytes -> 32 weights per group
+            // (low nibbles = [0..15], high nibbles = [16..31]).
+            const uint32_t s0_cstr = u8_eu_stride(tk / 2u);
+            emit_u8_const_strided(ArEuType::And, tk / 32u, 16u,
+                                  u8_q_lmem, tk, 32u,
+                                  w_lo_lmem, s0_cstr, 16u, 0x0fu, false);
+            emit_u8_const_strided(ArEuType::LogicShift, tk / 32u, 16u,
+                                  u8_q_lmem + 16u, tk, 32u,
+                                  w_lo_lmem, s0_cstr, 16u, static_cast<uint8_t>(-4), true);
+
+            // Decode FP4 E2M1 nibble u in [0..15] -> q = 12 + kvalues_mxfp4[u] in [0..24]
+            // using two UINT8 [1, tn, 1, tk] temps aliased inside BF16 dq_lmem.
+            const uint32_t t1 = dq_lmem;
+            const uint32_t t2 = dq_lmem + div_up(tn, kNpuNum) * u8_eu_stride(tk);
+            auto emit_u8_imm = [&](ArEuType op, uint32_t dst, uint32_t src0, uint8_t imm,
+                                   bool is_signed = false, bool opd1_signed = false) {
+                ArDesc a;
+                a.tsk_eu_typ = op;
+                a.tsk_opd_num = 2;
+                a.opt_opd1_const = 1;
+                a.opt_res0_prec = TiuPrec::Int8;
+                a.opt_opd0_prec = TiuPrec::Int8;
+                a.opt_opd1_prec = TiuPrec::Int8;
+                a.opt_res0_sign = is_signed ? 1u : 0u;
+                a.opt_opd0_sign = is_signed ? 1u : 0u;
+                a.opt_opd1_sign = (is_signed || opd1_signed) ? 1u : 0u;
+                if (op == ArEuType::LogicShift) a.opd2_n_str = 3u;
+                a.res0_n = 1;
+                a.res0_c = static_cast<uint16_t>(tn);
+                a.res0_h = 1;
+                a.res0_w = static_cast<uint16_t>(tk);
+                a.res0_addr = dst;
+                a.opd0_addr = src0;
+                a.opd1_addr = imm;
+                st.emit_ar(a);
+            };
+            auto emit_u8_bin = [&](ArEuType op, uint32_t dst, uint32_t src0, uint32_t src1) {
+                ArDesc a;
+                a.tsk_eu_typ = op;
+                a.tsk_opd_num = 2;
+                a.opt_res0_prec = TiuPrec::Int8;
+                a.opt_opd0_prec = TiuPrec::Int8;
+                a.opt_opd1_prec = TiuPrec::Int8;
+                a.opt_res0_sign = 0;
+                a.opt_opd0_sign = 0;
+                a.opt_opd1_sign = 0;
+                a.res0_n = 1;
+                a.res0_c = static_cast<uint16_t>(tn);
+                a.res0_h = 1;
+                a.res0_w = static_cast<uint16_t>(tk);
+                a.res0_addr = dst;
+                a.opd0_addr = src0;
+                a.opd1_addr = src1;
+                st.emit_ar(a);
+            };
+
+            // mag = {0,1,2,3,4,6,8,12} from m = u & 7
+            emit_u8_imm(ArEuType::And, t1, u8_q_lmem, 7u);
+            emit_u8_imm(ArEuType::Max, t2, t1, 4u);
+            emit_u8_imm(ArEuType::Sub, t2, t2, 4u);
+            emit_u8_bin(ArEuType::Add, t1, t1, t2);        // {0,1,2,3,4,6,8,10}
+            emit_u8_imm(ArEuType::Max, t2, t1, 8u);
+            emit_u8_imm(ArEuType::Sub, t2, t2, 8u);        // {0,0,0,0,0,0,0,2}
+            emit_u8_bin(ArEuType::Add, t1, t1, t2);        // mag: {0,1,2,3,4,6,8,12}
+
+            // sign mask: 0x00 if u<8 (positive), 0xFF if u>=8 (negative)
+            emit_u8_imm(ArEuType::LogicShift, t2, u8_q_lmem, static_cast<uint8_t>(-3), false, true);
+            emit_u8_imm(ArEuType::Sub, t2, t2, 1u, true);  // INT8: 0->-1(0xFF), 1->0(0x00)
+            emit_u8_imm(ArEuType::Xor, t2, t2, 0xffu);     // 0x00 if pos, 0xFF if neg
+
+            // q = (12 + mag) - ((2 * mag) & sign_mask) in [0..24]
+            emit_u8_imm(ArEuType::Add, u8_q_lmem, t1, 12u);
+            emit_u8_bin(ArEuType::Add, t1, t1, t1);
+            emit_u8_bin(ArEuType::And, t1, t1, t2);
+            emit_u8_bin(ArEuType::Sub, u8_q_lmem, u8_q_lmem, t1);
+
+            if (!scale_preexpanded) {
+                emit_expand_sym_scale_2b_lmem(st, tn, tk / group_size, sym_zp_bf16, q_lmem, dq_lmem);
+            }
+            st.emit_rq_dq(make_dq2_op(tn, tk, group_size, /*weight_bits=*/8u,
+                                      /*weight_signed=*/false, u8_q_lmem, q_lmem, dq_lmem));
+            return;
+        }
+        if (sym_zp_bf16 != 0 && !scale_preexpanded) {
+            emit_expand_sym_scale_2b_lmem(st, tn, tk / group_size, sym_zp_bf16, q_lmem, dq_lmem);
+        }
+        st.emit_rq_dq(make_dq2_op(tn, tk, group_size, weight_bits, weight_signed,
+                                  w_lo_lmem, q_lmem, dq_lmem));
+        return;
+    }
+
+    assert((tk % 256u) == 0);
+    const uint32_t u8_h_lmem = dq_lmem;
 
     const uint32_t hi_bits = weight_bits - 4u;
     const uint32_t slices = 8u / hi_bits;
@@ -904,7 +993,8 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
         const uint32_t tn = t.tn + kNpuNum;
         if (tn * 8 > max_core_n) return t;
         const auto plan = layout_lmem(t.tm, t.tk, tn, max_core_n, cfg.K, cfg.group_size, cfg.weight_bits,
-                                      t.use_decode_transpose_path, false, t.use_k_outer_resident_y, true);
+                                      t.use_decode_transpose_path, false, t.use_k_outer_resident_y, true,
+                                      cfg.sym_zp_bf16);
         if (plan.total_bytes <= kLaneSize) {
             t.tn = tn;
             t.reuse_split_low = true;
@@ -942,7 +1032,8 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                         if (preload_q && !can_preload_q) continue;
                         LmemPlan plan = layout_lmem(cur_tm, tk, tn, max_core_n, cfg.K,
                                                     cfg.group_size, cfg.weight_bits,
-                                                    info.use_decode_transpose_path, preload_q, false);
+                                                    info.use_decode_transpose_path, preload_q, false, false,
+                                                    cfg.sym_zp_bf16);
                         if (plan.total_bytes <= kLaneSize) {
                             best_std.tm = cur_tm;
                             best_std.tk = tk;
@@ -1017,7 +1108,8 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                     LmemPlan plan = layout_lmem(cur_tm, tk, tn, max_core_n, cfg.K,
                                                 cfg.group_size, cfg.weight_bits,
                                                 /*decode_path=*/false, /*preload_all_q=*/false,
-                                                /*k_outer_resident_y=*/true);
+                                                /*k_outer_resident_y=*/true, /*reuse_split_low=*/false,
+                                                cfg.sym_zp_bf16);
                     if (plan.total_bytes <= kLaneSize) {
                         info.tm = cur_tm;
                         info.tk = tk;
@@ -1049,7 +1141,8 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
             const uint32_t cap = std::min({max_core_n / 2u, 768u, budget * 1024u / cfg.K});
             for (uint32_t tn = (cap / 32u) * 32u; tn > best_std.tn; tn -= 32u) {
                 auto plan = layout_lmem(best_std.tm, cfg.K, tn, max_core_n, cfg.K, cfg.group_size,
-                                        cfg.weight_bits, false, best_std.preload_all_scale_zp, false);
+                                        cfg.weight_bits, false, best_std.preload_all_scale_zp, false, false,
+                                        cfg.sym_zp_bf16);
                 if (plan.total_bytes <= kLaneSize) {
                     best_std.tn = tn;
                     best_std.peak_lmem_bytes_per_lane = plan.total_bytes;
@@ -1074,7 +1167,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                 cfg.group_size, cfg.weight_bits,
                                 tiling.use_decode_transpose_path,
                                 tiling.preload_all_scale_zp,
-                                tiling.use_k_outer_resident_y, tiling.reuse_split_low);
+                                tiling.use_k_outer_resident_y, tiling.reuse_split_low,
+                                cfg.sym_zp_bf16);
     assert(lmem.total_bytes <= kLaneSize);
 
     const uint32_t K_p0 = plane0_k_bytes_for(cfg.K, cfg.weight_bits);
@@ -1201,7 +1295,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                              cfg.weight_bits, cfg.weight_signed,
                                              lmem.w_addr[buf], lmem.w_hi_addr[buf],
                                              lmem.u8_q_addr, q_lmem, dq,
-                                             expand_all ? 0 : cfg.sym_zp_bf16);
+                                             cfg.sym_zp_bf16, expand_all);
                     if (tiling.use_decode_transpose_path) {
                         st.emit_mm2(make_mm2_nt(tn, cfg.K, tm,
                                                 dq, lmem.x_addr[0],
@@ -1597,6 +1691,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     };
     std::vector<ProjMeta> metas(n_projs);
     bool any_split_plane = false;
+    bool any_mxfp4 = false;
     uint32_t max_p1 = 0, max_ng = 0;
 
     for (size_t p = 0; p < n_projs; ++p) {
@@ -1614,6 +1709,7 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                   : (pr.offset_weight + static_cast<uint64_t>(pr.N) * metas[p].K_p0);
         metas[p].ng_total = cfg.K / pr.group_size;
         if (metas[p].K_p1 > 0) any_split_plane = true;
+        if (is_mxfp4_weight(pr.weight_bits, pr.sym_zp_bf16)) any_mxfp4 = true;
         max_p1 = std::max(max_p1, metas[p].K_p1);
         max_ng = std::max(max_ng, metas[p].ng_total);
     }
@@ -1658,9 +1754,13 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t whi_one = align64(w_lanes * u8_eu_stride(max_p1));
             whi_a[0] = cur; cur += whi_one;
             whi_a[1] = cur; cur += whi_one;
+        } else {
+            whi_a[0] = whi_a[1] = 0;
+        }
+        if (any_split_plane || any_mxfp4) {
             u8q_a = cur; cur += align64(w_lanes * u8_eu_stride(cfg.K));
         } else {
-            whi_a[0] = whi_a[1] = u8q_a = 0;
+            u8q_a = 0;
         }
 
         uint32_t q_one = align64(w_lanes * max_ng * 4u);
@@ -1948,6 +2048,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t max_p0 = std::max(gate_p0, up_p0);
     const uint32_t max_p1 = std::max(gate_p1, up_p1);
     const bool any_split = (max_p1 > 0);
+    const bool any_mxfp4 = is_mxfp4_weight(cfg.gate_bits, cfg.gate_sym_zp_bf16) ||
+                           is_mxfp4_weight(cfg.up_bits, cfg.up_sym_zp_bf16);
     const uint32_t ng_total = cfg.K / cfg.group_size;
     const uint64_t gate_p1_off = cfg.offset_gate_w_hi
                                      ? cfg.offset_gate_w_hi
@@ -2026,6 +2128,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t whi_one = align64(w_lanes * u8_eu_stride(max_p1));
             l.whi_addr[0] = cur; cur += whi_one;
             l.whi_addr[1] = cur; cur += whi_one;
+        }
+        if (any_split || any_mxfp4) {
             l.u8q_addr = cur; cur += align64(w_lanes * u8_eu_stride(cfg.K));
         }
 
@@ -2899,9 +3003,10 @@ void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                                    uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                                    uint32_t w_lo_lmem, uint32_t w_hi_lmem,
                                    uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem,
-                                   uint16_t sym_zp_bf16) {
+                                   uint16_t sym_zp_bf16, bool scale_preexpanded) {
     emit_dequant_weight_tile(st, tn, tk, group_size, weight_bits, weight_signed,
-                             w_lo_lmem, w_hi_lmem, u8_q_lmem, q_lmem, dq_lmem, sym_zp_bf16);
+                             w_lo_lmem, w_hi_lmem, u8_q_lmem, q_lmem, dq_lmem,
+                             sym_zp_bf16, scale_preexpanded);
 }
 
 } // namespace cv84x6
