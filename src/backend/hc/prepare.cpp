@@ -163,10 +163,15 @@ bool HcRequest::prepare_history() {
 
         {
             std::lock_guard<std::mutex> lk(graph.rec_buf->mu);
+            if (ctx.opt_mmap_ion && !graph.rec_buf->ion.is_mapped()) {
+                graph.rec_buf->ion.map();
+            }
             if (!graph.rec_buf->gdn_conv4_shadow.valid() || graph.rec_buf->gdn_conv4_shadow.size() < total_conv4) {
                 graph.rec_buf->gdn_conv4_shadow = rt->alloc_ion(total_conv4);
                 if (ctx.opt_mmap_ion) graph.rec_buf->gdn_conv4_shadow.map();
                 graph.rec_buf->gdn_conv4_shadow.zero();
+            } else if (ctx.opt_mmap_ion && !graph.rec_buf->gdn_conv4_shadow.is_mapped()) {
+                graph.rec_buf->gdn_conv4_shadow.map();
             }
             history.gdn_conv4_base = graph.rec_buf->gdn_conv4_shadow.device_addr();
             size_t gi = 0;

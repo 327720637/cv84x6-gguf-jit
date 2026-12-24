@@ -63,7 +63,6 @@ void BackendContext::ensure_ion(IonBuffer& buf, size_t need, ScratchPolicy polic
         if (opt_mmap_ion) buf.map();
         buf.zero();
         dev_ctx->rt->sync_all();
-        if (&buf == &neuron_ion && policy != ScratchPolicy::AttentionOnly) gdn_wy_ion_addr = 0;
         if (&buf == &rope_mask_ion) last_mask_kv_bucket = 0;
     } else if (policy != ScratchPolicy::MapOnGrowth && opt_mmap_ion && !buf.is_mapped()) {
         buf.map();

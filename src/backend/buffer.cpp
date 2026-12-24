@@ -3,6 +3,7 @@
 #include "conversion.hpp"
 #include "device.hpp"
 #include "multi/sharding.hpp"
+#include "recurrent_move.hpp"
 #include "sd.hpp"
 #include "workers.hpp"
 
@@ -429,6 +430,7 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
                 if (abs_off >= kv.second.base_off && abs_off + size <= kv.second.end_off) {
                     kvl = kv.second;
                     ctx->kv_positions.clear();
+                    ctx->clear_epoch.fetch_add(1);
                     found_kv = true;
                     break;
                 }
@@ -509,6 +511,49 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
                 }
                 ctx->write_raw(abs_off, data, size);
                 return;
+            }
+        }
+    }
+
+    // Transparent p_l [conv_dim, hist] -> ple_conv_shadow [hist, conv_dim] restore for context checkpoints
+    {
+        GdnConvTensorLayout pcl{};
+        bool found_pcl = false;
+        const uint64_t abs_off = base_off + offset;
+        {
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            if (ctx->ple_conv_shadow.valid()) {
+                for (const auto& kv : ctx->ple_conv_layouts) {
+                    if (abs_off >= kv.second.base_off && abs_off + size <= kv.second.end_off) {
+                        pcl = kv.second;
+                        found_pcl = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (found_pcl && pcl.r_row_bytes > 0 && pcl.conv_dim > 0) {
+            const uint64_t rel = abs_off - pcl.base_off;
+            const uint64_t row_unit = static_cast<uint64_t>(pcl.conv_dim) * sizeof(float);
+            if ((rel % pcl.r_row_bytes) == 0 && (size % pcl.r_row_bytes) == 0 &&
+                (pcl.r_row_bytes % row_unit) == 0) {
+                const uint32_t hist = static_cast<uint32_t>(pcl.r_row_bytes / row_unit);
+                const uint64_t row0 = rel / pcl.r_row_bytes;
+                const size_t cnt = size / static_cast<size_t>(pcl.r_row_bytes);
+                if (hist > 0 && row0 + cnt <= pcl.n_rows) {
+                    const uint8_t* src_b = static_cast<const uint8_t*>(data);
+                    std::vector<float> shadow_row(static_cast<size_t>(hist) * pcl.conv_dim);
+                    for (size_t i = 0; i < cnt; ++i) {
+                        const float* src_f =
+                            reinterpret_cast<const float*>(src_b + i * static_cast<size_t>(pcl.r_row_bytes));
+                        detail::pack_ple_conv_shadow(src_f, pcl.conv_dim, hist, shadow_row.data());
+                        ctx->ple_conv_shadow.upload(
+                            shadow_row.data(), shadow_row.size() * sizeof(float),
+                            static_cast<size_t>(pcl.shadow_base_off + (row0 + i) * pcl.shadow_slot_bytes));
+                    }
+                    ctx->write_raw(abs_off, data, size);
+                    return;
+                }
             }
         }
     }
@@ -695,6 +740,47 @@ void cv84x6_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* t
         }
     }
 
+    // Transparent ple_conv_shadow [hist, conv_dim] -> p_l [conv_dim, hist] save for context checkpoints
+    {
+        GdnConvTensorLayout pcl{};
+        bool found_pcl = false;
+        {
+            std::lock_guard<std::mutex> lk(ctx->mu);
+            if (ctx->ple_conv_shadow.valid()) {
+                for (const auto& kv : ctx->ple_conv_layouts) {
+                    if (abs_off >= kv.second.base_off && abs_off + size <= kv.second.end_off) {
+                        pcl = kv.second;
+                        found_pcl = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if (found_pcl && pcl.r_row_bytes > 0 && pcl.conv_dim > 0) {
+            const uint64_t rel = abs_off - pcl.base_off;
+            const uint64_t row_unit = static_cast<uint64_t>(pcl.conv_dim) * sizeof(float);
+            if ((rel % pcl.r_row_bytes) == 0 && (size % pcl.r_row_bytes) == 0 &&
+                (pcl.r_row_bytes % row_unit) == 0) {
+                const uint32_t hist = static_cast<uint32_t>(pcl.r_row_bytes / row_unit);
+                const uint64_t row0 = rel / pcl.r_row_bytes;
+                const size_t cnt = size / static_cast<size_t>(pcl.r_row_bytes);
+                if (hist > 0 && row0 + cnt <= pcl.n_rows) {
+                    uint8_t* dst_b = static_cast<uint8_t*>(data);
+                    std::vector<float> shadow_row(static_cast<size_t>(hist) * pcl.conv_dim);
+                    for (size_t i = 0; i < cnt; ++i) {
+                        ctx->ple_conv_shadow.download(
+                            shadow_row.data(), shadow_row.size() * sizeof(float),
+                            static_cast<size_t>(pcl.shadow_base_off + (row0 + i) * pcl.shadow_slot_bytes));
+                        float* dst_f =
+                            reinterpret_cast<float*>(dst_b + i * static_cast<size_t>(pcl.r_row_bytes));
+                        detail::unpack_ple_conv_shadow(shadow_row.data(), pcl.conv_dim, hist, dst_f);
+                    }
+                    return;
+                }
+            }
+        }
+    }
+
     // Transparent BF16 -> F32 save for GDN ssm_states_all (--cache-ram prompt-cache save)
     {
         GdnRecTensorLayout grl{};
@@ -831,6 +917,46 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
             }
         }
     }
+    if (!cross_dev && sctx->ple_conv_shadow.valid() && dctx->ple_conv_shadow.valid()) {
+        GdnConvTensorLayout spcl{}, dpcl{};
+        bool found_s = false, found_d = false;
+        {
+            std::lock_guard<std::mutex> lk(sctx->mu);
+            for (const auto& kv : sctx->ple_conv_layouts) {
+                if (soff >= kv.second.base_off && soff + nbytes <= kv.second.end_off) {
+                    spcl = kv.second;
+                    found_s = true;
+                    break;
+                }
+            }
+        }
+        if (found_s) {
+            std::lock_guard<std::mutex> lk(dctx->mu);
+            for (const auto& kv : dctx->ple_conv_layouts) {
+                if (doff >= kv.second.base_off && doff + nbytes <= kv.second.end_off) {
+                    dpcl = kv.second;
+                    found_d = true;
+                    break;
+                }
+            }
+        }
+        if (found_s && found_d && spcl.r_row_bytes > 0 && dpcl.r_row_bytes == spcl.r_row_bytes &&
+            spcl.shadow_slot_bytes == dpcl.shadow_slot_bytes) {
+            const uint64_t srel = soff - spcl.base_off;
+            const uint64_t drel = doff - dpcl.base_off;
+            if ((srel % spcl.r_row_bytes) == 0 && (drel % dpcl.r_row_bytes) == 0 &&
+                (nbytes % spcl.r_row_bytes) == 0) {
+                const uint64_t srow = srel / spcl.r_row_bytes;
+                const uint64_t drow = drel / dpcl.r_row_bytes;
+                const uint64_t cnt = nbytes / spcl.r_row_bytes;
+                dctx->ple_conv_shadow.copy_from(
+                    sctx->ple_conv_shadow,
+                    static_cast<size_t>(dpcl.shadow_base_off + drow * dpcl.shadow_slot_bytes),
+                    static_cast<size_t>(spcl.shadow_base_off + srow * spcl.shadow_slot_bytes),
+                    static_cast<size_t>(cnt * spcl.shadow_slot_bytes));
+            }
+        }
+    }
     if (dctx->dev_ctx) {
         if (BareRuntime* rt = dctx->dev_ctx->ensure_runtime()) {
             rt->sync_all();
@@ -844,6 +970,7 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
         std::lock_guard<std::mutex> lk(dctx->mu);
         dctx->invalidate_writes(doff, nbytes);
         dctx->kv_positions.clear();
+        dctx->clear_epoch.fetch_add(1);
     }
     return true;
 }
