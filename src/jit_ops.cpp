@@ -4094,7 +4094,6 @@ bool GdnStages::try_fused_decode_m1() {
     const uint32_t sig_f = alloc_b(row1_f_sz);
     const uint32_t st0 = alloc_b(row1_f_sz), st1 = alloc_b(row1_f_sz), st2 = alloc_b(row1_f_sz), st3 = alloc_b(row1_f_sz);
     const uint32_t s5_red = alloc_b(lmem_tensor_bytes(1u, 1u, TiuPrec::Fp32));
-    const uint32_t fold16 = alloc_b(lmem_tensor_bytes(D, 16u, TiuPrec::Fp32));
     const uint32_t eg_bc = alloc_b(scbc_sz);
     const uint32_t bt_bc = alloc_b(scbc_sz);
 
@@ -4252,57 +4251,6 @@ bool GdnStages::try_fused_decode_m1() {
                                        cfg.tag_weights, cfg.offset_ssm_norm, nw0),
                            PatchRole::Weight, PatchRole::None, cfg.slot_ssm_norm);
 
-        // Fast exact FP32 tree-fold sum across W (128 -> 64 -> 32 -> 16 -> ReduceW(16)),
-        // ~5x faster than sequential ReduceW(128) with identical (or better) FP32 precision!
-        auto emit_fast_reduce_w = [&](uint32_t dst_col, uint32_t src_mat) {
-            if (D >= 32u && (D & (D - 1u)) == 0u) {
-                uint32_t w = D / 2u;
-                while (w > 16u) {
-                    ArDesc a;
-                    a.tsk_eu_typ = ArEuType::Add;
-                    a.tsk_opd_num = 2;
-                    a.opt_res0_prec = TiuPrec::Fp32;
-                    a.opt_opd0_prec = TiuPrec::Fp32;
-                    a.opt_opd1_prec = TiuPrec::Fp32;
-                    a.short_res0_str = ShortStride::UserStride;
-                    a.short_opd0_str = ShortStride::UserStride;
-                    a.short_opd1_str = ShortStride::UserStride;
-                    a.res0_n = 1; a.res0_c = static_cast<uint16_t>(D); a.res0_h = 1; a.res0_w = static_cast<uint16_t>(w);
-                    a.res0_addr = src_mat;
-                    a.opd0_addr = src_mat;
-                    a.opd1_addr = src_mat + w * 4u;
-                    a.res0_c_str = D; a.res0_w_str = 1;
-                    a.opd0_c_str = D; a.opd0_w_str = 1;
-                    a.opd1_c_str = D; a.opd1_w_str = 1;
-                    st.emit_ar(a);
-                    w /= 2u;
-                }
-                // Final fold 32 -> 16 directly into compact [D, 16] buffer
-                {
-                    ArDesc a;
-                    a.tsk_eu_typ = ArEuType::Add;
-                    a.tsk_opd_num = 2;
-                    a.opt_res0_prec = TiuPrec::Fp32;
-                    a.opt_opd0_prec = TiuPrec::Fp32;
-                    a.opt_opd1_prec = TiuPrec::Fp32;
-                    a.short_res0_str = ShortStride::UserStride;
-                    a.short_opd0_str = ShortStride::UserStride;
-                    a.short_opd1_str = ShortStride::UserStride;
-                    a.res0_n = 1; a.res0_c = static_cast<uint16_t>(D); a.res0_h = 1; a.res0_w = 16;
-                    a.res0_addr = fold16;
-                    a.opd0_addr = src_mat;
-                    a.opd1_addr = src_mat + 16u * 4u;
-                    a.res0_c_str = 16; a.res0_w_str = 1;
-                    a.opd0_c_str = D; a.opd0_w_str = 1;
-                    a.opd1_c_str = D; a.opd1_w_str = 1;
-                    st.emit_ar(a);
-                }
-                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, D, 16u, dst_col, fold16);
-            } else {
-                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, D, D, dst_col, src_mat);
-            }
-        };
-
         struct FusedItem {
             uint32_t r;
             uint32_t kh_l;
@@ -4358,18 +4306,18 @@ bool GdnStages::try_fused_decode_m1() {
 
             // 1. S_T = S_T * exp(g)
             emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, D, D, s_f, s_f, eg_bc);
-            // 2. kv_mem = S_T @ k (tree-fold sum across W!)
+            // 2. kv_mem = S_T @ k
             emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, D, D, tmp_mat, s_f, k_bc);
-            emit_fast_reduce_w(kv_mem, tmp_mat);
+            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, D, D, kv_mem, tmp_mat);
             // 3. delta = (v - kv_mem) * beta
             emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, D, 1u, delta, v_col, kv_mem);
             emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, D, 1u, delta, delta, bt_bc);
             // 4. S_T = S_T + outer(delta, k)
             emit_ar_outer_mul(st, TiuPrec::Fp32, D, D, tmp_mat, delta, k_bc);
             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, D, D, s_f, s_f, tmp_mat);
-            // 5. o = S_T @ q -> [1, D] in lane 0 (tree-fold sum across W!)
+            // 5. o = S_T @ q -> [1, D] in lane 0
             emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, D, D, tmp_mat, s_f, q_bc);
-            emit_fast_reduce_w(o_col, tmp_mat);
+            emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, D, D, o_col, tmp_mat);
             emit_wc_ts_2d(st, TiuPrec::Fp32, 1u, D, o_row, o_col);
             if (cfg.rec_state_bf16) {
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, D, D, s_ring[slot], s_f);

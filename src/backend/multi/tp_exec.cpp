@@ -2696,13 +2696,19 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 compute_ggml_rope_cos_sin_fast(sc.llm_rope_table, sc.host_pos_buf.data(), 1u, cos_p, sin_p);
                 if (can_incr) {
                     mask_p[k0] = 0.0f;
-                    const size_t cs_lo = std::min<size_t>(pl.rope_layout.cos_off, pl.rope_layout.sin_off);
-                    const size_t cs_hi = std::max<size_t>(pl.rope_layout.cos_off, pl.rope_layout.sin_off) +
-                                         static_cast<size_t>(st.batch.half_R) * sizeof(float);
-                    sc.rope_mask_ion.upload(sc.host_rope_buf.data() + cs_lo, cs_hi - cs_lo, cs_lo);
-                    const size_t m_off = static_cast<size_t>(pl.rope_layout.mask_off) +
-                                         static_cast<size_t>(k0) * sizeof(float);
-                    sc.rope_mask_ion.upload(sc.host_rope_buf.data() + m_off, sizeof(float), m_off);
+                    // On PCIe EP (non-mmap), a single contiguous DMA for rope_mask (<= 64 KiB)
+                    // avoids 2 separate PCIe ioctl round-trips (~60us saved per token!).
+                    if (pl.rope_layout.total_bytes <= 65536u) {
+                        sc.rope_mask_ion.upload(sc.host_rope_buf.data(), pl.rope_layout.total_bytes, 0);
+                    } else {
+                        const size_t cs_lo = std::min<size_t>(pl.rope_layout.cos_off, pl.rope_layout.sin_off);
+                        const size_t cs_hi = std::max<size_t>(pl.rope_layout.cos_off, pl.rope_layout.sin_off) +
+                                             static_cast<size_t>(st.batch.half_R) * sizeof(float);
+                        sc.rope_mask_ion.upload(sc.host_rope_buf.data() + cs_lo, cs_hi - cs_lo, cs_lo);
+                        const size_t m_off = static_cast<size_t>(pl.rope_layout.mask_off) +
+                                             static_cast<size_t>(k0) * sizeof(float);
+                        sc.rope_mask_ion.upload(sc.host_rope_buf.data() + m_off, sizeof(float), m_off);
+                    }
                 } else {
                     for (uint32_t k = 0; k < kv_bucket; ++k) mask_p[k] = (k <= k0) ? 0.0f : -1e9f;
                     sc.rope_mask_ion.upload(sc.host_rope_buf.data(), pl.rope_layout.total_bytes, 0);
@@ -3022,12 +3028,50 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     tcfg.skip_post_attn_res_norm = true;
                     return tcfg;
                 };
-                double gdn_full_us = 0.0, gdn_core_us = 0.0, fa_full_us = 0.0, fa_gqa_tp2_us = 0.0;
+                double gdn_full_us = 0.0, gdn_qkvz_us = 0.0, gdn_core_us = 0.0, gdn_out_us = 0.0;
+                double fa_full_us = 0.0, fa_qkv_us = 0.0, fa_gqa_tp2_us = 0.0, fa_out_us = 0.0;
                 double rtk_us = 0.0, moe_r_us = 0.0, moe_sh_us = 0.0, resn_us = 0.0, head_us = 0.0;
                 if (gdn_i < n_layers) {
                     gdn_full_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                         auto tcfg = make_tcfg(r, gdn_i);
                         emit_transformer_attn_and_resnorm_4core(cmd, tcfg, m);
+                    }, 10));
+                    gdn_qkvz_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, gdn_i);
+                        auto& pl = (*plans)[r];
+                        const uint32_t kd = tcfg.gdn_num_k_heads * tcfg.gdn_head_dim;
+                        const uint32_t vd = tcfg.gdn_num_v_heads * tcfg.gdn_head_dim;
+                        Dq2MultiMatMulConfig multi;
+                        multi.M = 1u; multi.K = rank_g[r].hidden_size;
+                        multi.tag_input = kTagActNeuron; multi.offset_input = pl.neuron_layout.norm;
+                        multi.emit_barriers = false;
+                        multi.projs = {
+                            {2u * kd + vd, tcfg.quant.group_size, tcfg.quant.qkv_bits, false,
+                             kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                             pl.neuron_layout.gdn_qkv, tcfg.weights.qkv_q, tcfg.weights.qkv_w, kSlotGdnQkvProj,
+                             false, 9, 0, 0, 0, tcfg.quant.qkv_sym_zp},
+                            {vd, tcfg.quant.group_size, tcfg.quant.z_bits, false,
+                             kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                             pl.neuron_layout.gdn_z, tcfg.weights.z_q, tcfg.weights.z_w, kSlotGdnZProj,
+                             false, 9, 0, 0, 0, tcfg.quant.z_sym_zp},
+                        };
+                        emit_dq2_multi_matmul_4core(cmd, multi);
+                        cmd.emit_all_cores_barrier(m++);
+                    }, 10));
+                    gdn_out_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, gdn_i);
+                        auto& pl = (*plans)[r];
+                        Dq2MatMulConfig mm;
+                        mm.M = 1u; mm.K = tcfg.gdn_num_v_heads * tcfg.gdn_head_dim; mm.N = rank_g[r].hidden_size;
+                        mm.group_size = tcfg.quant.group_size; mm.weight_bits = tcfg.quant.ssm_out_bits;
+                        mm.sym_zp_bf16 = tcfg.quant.ssm_out_sym_zp;
+                        mm.tag_input = kTagActNeuron; mm.offset_input = pl.neuron_layout.attn_out;
+                        mm.tag_output = kTagActNeuron; mm.offset_output = pl.neuron_layout.proj_tmp;
+                        mm.tag_weight = kTagLayerWeights; mm.offset_weight = tcfg.weights.ssm_out_w;
+                        mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = tcfg.weights.ssm_out_q;
+                        mm.emit_barriers = false;
+                        emit_dq2_matmul_4core(cmd, mm);
+                        cmd.emit_all_cores_barrier(m++);
                     }, 10));
                     gdn_core_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                         auto tcfg = make_tcfg(r, gdn_i);
@@ -3059,6 +3103,48 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     fa_full_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                         auto tcfg = make_tcfg(r, fa_i);
                         emit_transformer_attn_and_resnorm_4core(cmd, tcfg, m);
+                    }, 10));
+                    fa_qkv_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, fa_i);
+                        auto& pl = (*plans)[r];
+                        const uint32_t qd = tcfg.n_heads * tcfg.head_dim;
+                        const uint32_t qpd = tcfg.attn_output_gate ? (qd * 2u) : qd;
+                        const uint32_t kvd = tcfg.n_kv_heads * tcfg.head_dim;
+                        Dq2MultiMatMulConfig multi;
+                        multi.M = 1u; multi.K = rank_g[r].hidden_size;
+                        multi.tag_input = kTagActNeuron; multi.offset_input = pl.neuron_layout.norm;
+                        multi.emit_barriers = false;
+                        multi.projs = {
+                            {qpd, tcfg.quant.group_size, tcfg.quant.q_bits, false,
+                             kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                             pl.neuron_layout.q, tcfg.weights.q_q, tcfg.weights.q_w, kSlotQProj,
+                             false, 9, 0, 0, 0, tcfg.quant.q_sym_zp},
+                            {kvd, tcfg.quant.group_size, tcfg.quant.k_bits, false,
+                             kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                             pl.neuron_layout.k, tcfg.weights.k_q, tcfg.weights.k_w, kSlotKProj,
+                             false, 9, 0, 0, 0, tcfg.quant.k_sym_zp},
+                            {kvd, tcfg.quant.group_size, tcfg.quant.v_bits, false,
+                             kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                             pl.neuron_layout.v, tcfg.weights.v_q, tcfg.weights.v_w, kSlotVProj,
+                             false, 9, 0, 0, 0, tcfg.quant.v_sym_zp},
+                        };
+                        emit_dq2_multi_matmul_4core(cmd, multi);
+                        cmd.emit_all_cores_barrier(m++);
+                    }, 10));
+                    fa_out_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, fa_i);
+                        auto& pl = (*plans)[r];
+                        Dq2MatMulConfig mm;
+                        mm.M = 1u; mm.K = tcfg.n_heads * tcfg.head_dim; mm.N = rank_g[r].hidden_size;
+                        mm.group_size = tcfg.quant.group_size; mm.weight_bits = tcfg.quant.o_bits;
+                        mm.sym_zp_bf16 = tcfg.quant.o_sym_zp;
+                        mm.tag_input = kTagActNeuron; mm.offset_input = pl.neuron_layout.attn_out;
+                        mm.tag_output = kTagActNeuron; mm.offset_output = pl.neuron_layout.proj_tmp;
+                        mm.tag_weight = kTagLayerWeights; mm.offset_weight = tcfg.weights.o_w;
+                        mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = tcfg.weights.o_q;
+                        mm.emit_barriers = false;
+                        emit_dq2_matmul_4core(cmd, mm);
+                        cmd.emit_all_cores_barrier(m++);
                     }, 10));
                     fa_gqa_tp2_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                         auto tcfg = make_tcfg(r, fa_i);
@@ -3166,12 +3252,13 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                                        n_layers * (resn_us + rtk_us + moe_r_us + moe_sh_us)) / 1000.0;
                 std::fprintf(stderr,
                              "[cv84x6-tp-c2c-probe] kv_bkt=%u p2tn=%u | noop=%.1fus | 80xC2C_AR=%.1fus(%.2f/AR) | "
-                             "gdn=%.1fus(core=%.1fus x%zu=%.2fms) | fa=%.1fus(gqa=%.1fus x%zu=%.2fms) | "
+                             "gdn=%.1fus(qkvz=%.1f core=%.1f out=%.1f x%zu=%.2fms) | "
+                             "fa=%.1fus(qkv=%.1f gqa=%.1f out=%.1f x%zu=%.2fms) | "
                              "resn=%.1fus rtk=%.1fus moe_r=%.1fus shexp=%.1fus(x%zu=%.2fms) | "
                              "head=%.1fus | sum=%.2fms\n",
                              (*plans)[0].kv_bucket, p2_tn, noop_us, ar80_us, ar80_us / 80.0,
-                             gdn_full_us, gdn_core_us, n_gdn, gdn_full_us * n_gdn / 1000.0,
-                             fa_full_us, fa_gqa_tp2_us, n_fa, fa_full_us * n_fa / 1000.0,
+                             gdn_full_us, gdn_qkvz_us, gdn_core_us, gdn_out_us, n_gdn, gdn_full_us * n_gdn / 1000.0,
+                             fa_full_us, fa_qkv_us, fa_gqa_tp2_us, fa_out_us, n_fa, fa_full_us * n_fa / 1000.0,
                              resn_us, rtk_us, moe_r_us, moe_sh_us, n_layers,
                              (resn_us + rtk_us + moe_r_us + moe_sh_us) * n_layers / 1000.0,
                              head_us, sum_ms);
