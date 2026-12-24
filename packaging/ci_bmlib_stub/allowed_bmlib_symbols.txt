@@ -5,6 +5,7 @@ bm_free_device_u64
 bm_get_gmem_heap_stat_byte_by_id
 bm_get_gmem_total_heap_num
 bm_get_misc_info
+bm_malloc_device_byte_heap_mask_u64
 bm_malloc_device_byte_u64
 bm_mem_flush_partial_device_mem_u64
 bm_mem_from_device

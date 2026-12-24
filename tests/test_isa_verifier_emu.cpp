@@ -2202,6 +2202,119 @@ TEST_CASE(emu_moe_sliced_lane_major_bit_exact_parity) {
     ASSERT_EQ(std::memcmp(ref.data(), got.data(), H * sizeof(uint16_t)), 0);
 }
 
+TEST_CASE(g3_emu_mxfp4_matmul_and_swiglu_exact) {
+    DetRng rng(0x4D58465034ULL);
+    auto make_mxfp4 = [&](uint32_t N, uint32_t K) {
+        const size_t nb = (static_cast<size_t>(N) * K) / 32u;
+        std::vector<uint8_t> raw(nb * 17u);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* p = raw.data() + b * 17u;
+            // Exponents around 2^-6 .. 2^-1 (e8m0 in [122..127])
+            p[0] = static_cast<uint8_t>(122u + (rng.next_u64() % 6u));
+            for (int j = 0; j < 16; ++j) {
+                uint8_t lo = static_cast<uint8_t>((b == 0) ? (j & 0x0Fu) : (rng.next_u64() & 0x0Fu));
+                uint8_t hi = static_cast<uint8_t>((b == 0) ? ((15 - j) & 0x0Fu) : (rng.next_u64() & 0x0Fu));
+                p[1 + j] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+        auto packed = repack_mxfp4_to_dq2_w4_g32(raw.data(), N, K);
+        auto ref_w = dequantize_raw_to_f32(raw.data(), static_cast<size_t>(N) * K, GgmlType::MXFP4);
+        return std::make_pair(std::move(packed), std::move(ref_w));
+    };
+
+    struct ShapeCase { uint32_t M, K, N; };
+    const ShapeCase cases[] = {
+        {1u, 32u, 64u},    // Edge: K=32 (tk/2=16 < 32 EU stride)
+        {1u, 96u, 64u},    // Edge: K=96 (tk/2=48 -> EU stride 64)
+        {1u, 768u, 128u},  // Latent MoE K=768 with preload_all_q
+        {17u, 128u, 128u}, // Prefill M=17
+    };
+    const std::vector<CoreTopology> topos = {{0, 1, true}, {2, 2, true}, {0, 4, true}};
+
+    for (const auto& sc : cases) {
+        auto [packed, ref_w] = make_mxfp4(sc.N, sc.K);
+        auto x_bf16 = f32_vec_to_bf16(make_rand_f32(rng, sc.M * sc.K, -1.0f, 1.0f));
+        auto ref_y = matmul_nt_f32(bf16_vec_to_f32(x_bf16), ref_w, sc.M, sc.K, sc.N);
+
+        for (const CoreTopology& topo : topos) {
+            Dq2MatMulConfig mc;
+            mc.M = sc.M; mc.K = sc.K; mc.N = sc.N;
+            mc.group_size = 32u; mc.weight_bits = 4u;
+            mc.sym_zp_bf16 = kSymZpMxfp4;
+            mc.tag_input = 4; mc.tag_output = 5; mc.tag_scale_zp = 6; mc.tag_weight = 7;
+
+            auto cmd = jit_dq2_matmul_4core(mc, nullptr, topo.num_cores, topo.core_start);
+            auto vr = verify_cmd_buffer(cmd);
+            if (!vr.ok) std::printf("  [G2-FAIL] mxfp4 %ux%ux%u: %s\n", sc.M, sc.K, sc.N, vr.errors[0].c_str());
+            ASSERT_TRUE(vr.ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, x_bf16.size() * 2u + 256u);
+            emu.alloc_region(5, sc.M * sc.N * 2u + 256u);
+            emu.alloc_region(6, packed.scale_bf16.size() * 2u + 256u);
+            emu.alloc_region(7, packed.weights.size() + 256u);
+            emu.write_region(4, 0, x_bf16.data(), x_bf16.size() * 2u);
+            emu.write_region(6, 0, packed.scale_bf16.data(), packed.scale_bf16.size() * 2u);
+            emu.write_region(7, 0, packed.weights.data(), packed.weights.size());
+
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] mxfp4 %ux%ux%u: %s\n", sc.M, sc.K, sc.N, er.error.c_str());
+            ASSERT_TRUE(er.ok);
+
+            std::vector<uint16_t> got(sc.M * sc.N);
+            emu.read_region(5, 0, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_y, bf16_vec_to_f32(got), 0.9999, "mxfp4_matmul");
+        }
+    }
+
+    // Fused SwiGLU with MXFP4 weights (both M=1 decode and M=8 prefill)
+    for (uint32_t M : {1u, 8u}) {
+        const uint32_t K = 128u, N = 128u;
+        auto [pg, rg] = make_mxfp4(N, K);
+        auto [pu, ru] = make_mxfp4(N, K);
+        auto x_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * K, -0.8f, 0.8f));
+        auto xf = bf16_vec_to_f32(x_bf16);
+        auto g_ref = matmul_nt_f32(xf, rg, M, K, N);
+        auto u_ref = matmul_nt_f32(xf, ru, M, K, N);
+        std::vector<float> ref_y(M * N);
+        for (size_t i = 0; i < ref_y.size(); ++i) {
+            ref_y[i] = (g_ref[i] / (1.0f + std::exp(-g_ref[i]))) * u_ref[i];
+        }
+
+        const uint64_t off_uw = align_up_sz(pg.weights.size(), 256u);
+        const uint64_t off_gq = align_up_sz(off_uw + pu.weights.size(), 256u);
+        const uint64_t off_uq = align_up_sz(off_gq + pg.scale_bf16.size() * 2u, 256u);
+
+        Dq2FusedSwiGluConfig fc;
+        fc.M = M; fc.K = K; fc.N = N; fc.group_size = 32u;
+        fc.gate_bits = 4u; fc.up_bits = 4u;
+        fc.gate_sym_zp_bf16 = kSymZpMxfp4; fc.up_sym_zp_bf16 = kSymZpMxfp4;
+        fc.tag_input = 4; fc.tag_output = 5; fc.tag_weight = 9; fc.tag_scale_zp = 9;
+        fc.offset_gate_w = 0; fc.offset_up_w = off_uw;
+        fc.offset_gate_q = off_gq; fc.offset_up_q = off_uq;
+
+        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+        emit_dq2_fused_swiglu_4core(cmd, fc);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, x_bf16.size() * 2u + 256u);
+        emu.alloc_region(5, M * N * 2u + 256u);
+        emu.alloc_region(9, off_uq + pu.scale_bf16.size() * 2u + 256u);
+        emu.write_region(4, 0, x_bf16.data(), x_bf16.size() * 2u);
+        emu.write_region(9, 0, pg.weights.data(), pg.weights.size());
+        emu.write_region(9, off_uw, pu.weights.data(), pu.weights.size());
+        emu.write_region(9, off_gq, pg.scale_bf16.data(), pg.scale_bf16.size() * 2u);
+        emu.write_region(9, off_uq, pu.scale_bf16.data(), pu.scale_bf16.size() * 2u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> got(M * N);
+        emu.read_region(5, 0, got.data(), got.size() * 2u);
+        assert_accuracy_ok(ref_y, bf16_vec_to_f32(got), 0.9999, "mxfp4_fused_swiglu");
+    }
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

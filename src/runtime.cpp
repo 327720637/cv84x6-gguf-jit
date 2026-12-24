@@ -42,6 +42,38 @@ inline bm_device_mem_u64_t as_bm_mem(const uint8_t storage[64]) {
     return mem;
 }
 
+bool query_handle_ion_heaps(bm_handle_t h, uint32_t heap_mask, std::vector<IonHeapStat>& out_heaps) {
+    out_heaps.clear();
+    unsigned int n_heaps = 0;
+    if (bm_get_gmem_total_heap_num(h, &n_heaps) != BM_SUCCESS || n_heaps == 0) {
+        return false;
+    }
+    const unsigned int cap = std::min<unsigned int>(n_heaps, 31u);
+    for (unsigned int id = 0; id < cap; ++id) {
+        if (heap_mask != 0u && (heap_mask & (1u << id)) == 0u) {
+            continue;
+        }
+        bm_heap_stat_byte_t st{};
+        // Work around libsophon PCIe path bug where BMDEV_GET_HEAP_STAT_BYTE populates
+        // `st` on success but still returns BM_ERR_FAILURE due to a missing brace.
+        const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(h, &st, id);
+        if ((qst == BM_SUCCESS || (st.mem_total > 0 && st.mem_avail <= st.mem_total)) &&
+            st.mem_total > 0) {
+            out_heaps.push_back(IonHeapStat{
+                id,
+                static_cast<size_t>(st.mem_total),
+                static_cast<size_t>(st.mem_avail),
+            });
+        }
+    }
+    return !out_heaps.empty();
+}
+
+uint32_t resolve_env_heap_mask_or_zero() {
+    const auto env_mask = parse_ion_heap_mask_env();
+    return env_mask.has_value() ? *env_mask : 0u;
+}
+
 } // namespace
 
 // Acquired before warmup. Constructor unwinding destroys its local buffers
@@ -98,15 +130,15 @@ std::vector<DeviceInfo> enumerate_devices() {
             info.core_count = (misc.tpu_core_num > 0) ? static_cast<uint32_t>(misc.tpu_core_num) : kCoreNum;
             info.domain_bdf = misc.domain_bdf;
         }
-        unsigned int n_heaps = 0;
-        if (bm_get_gmem_total_heap_num(h, &n_heaps) == BM_SUCCESS && n_heaps > 0) {
-            bm_heap_stat_byte_t st{};
-            // Work around libsophon PCIe path bug where BMDEV_GET_HEAP_STAT_BYTE populates
-            // `st` on success but still returns BM_ERR_FAILURE due to a missing brace.
-            const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(h, &st, 0);
-            if (qst == BM_SUCCESS || (st.mem_total > 0 && st.mem_avail <= st.mem_total)) {
-                info.heap0_total_bytes = static_cast<size_t>(st.mem_total);
-                info.heap0_avail_bytes = static_cast<size_t>(st.mem_avail);
+        const uint32_t env_mask = resolve_env_heap_mask_or_zero();
+        if (query_handle_ion_heaps(h, env_mask, info.heaps)) {
+            for (const auto& hp : info.heaps) {
+                if (hp.heap_id == 0u) {
+                    info.heap0_total_bytes = hp.total_bytes;
+                    info.heap0_avail_bytes = hp.avail_bytes;
+                }
+                info.total_ion_bytes += hp.total_bytes;
+                info.avail_ion_bytes += hp.avail_bytes;
             }
         }
         bm_dev_free(h);
@@ -115,24 +147,31 @@ std::vector<DeviceInfo> enumerate_devices() {
     return out;
 }
 
-bool query_device_ion_memory(int dev_id, size_t& free_bytes, size_t& total_bytes) {
+bool query_device_ion_heaps(int dev_id, std::vector<IonHeapStat>& out_heaps) {
+    out_heaps.clear();
     bm_handle_t h = nullptr;
     if (bm_dev_request(&h, dev_id) != BM_SUCCESS || h == nullptr) {
         return false;
     }
-    bool ok = false;
-    unsigned int n_heaps = 0;
-    if (bm_get_gmem_total_heap_num(h, &n_heaps) == BM_SUCCESS && n_heaps > 0) {
-        bm_heap_stat_byte_t st{};
-        const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(h, &st, 0);
-        if (qst == BM_SUCCESS || (st.mem_total > 0 && st.mem_avail <= st.mem_total)) {
-            total_bytes = static_cast<size_t>(st.mem_total);
-            free_bytes = static_cast<size_t>(st.mem_avail);
-            ok = true;
-        }
-    }
+    const bool ok = query_handle_ion_heaps(h, resolve_env_heap_mask_or_zero(), out_heaps);
     bm_dev_free(h);
     return ok;
+}
+
+bool query_device_ion_memory(int dev_id, size_t& free_bytes, size_t& total_bytes) {
+    std::vector<IonHeapStat> heaps;
+    if (!query_device_ion_heaps(dev_id, heaps)) {
+        return false;
+    }
+    size_t sum_free = 0;
+    size_t sum_total = 0;
+    for (const auto& hp : heaps) {
+        sum_free += hp.avail_bytes;
+        sum_total += hp.total_bytes;
+    }
+    free_bytes = sum_free;
+    total_bytes = sum_total;
+    return true;
 }
 
 // ============================================================================
@@ -145,10 +184,11 @@ IonBuffer::~IonBuffer() {
 
 IonBuffer::IonBuffer(IonBuffer&& other) noexcept
     : device_(std::move(other.device_)), dev_addr_(other.dev_addr_), size_(other.size_),
-      mapped_ptr_(other.mapped_ptr_) {
+      heap_id_(other.heap_id_), mapped_ptr_(other.mapped_ptr_) {
     std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
     other.dev_addr_ = 0;
     other.size_ = 0;
+    other.heap_id_ = 0;
     other.mapped_ptr_ = nullptr;
     std::memset(other.mem_storage_, 0, sizeof(mem_storage_));
 }
@@ -159,10 +199,12 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
         device_ = std::move(other.device_);
         dev_addr_ = other.dev_addr_;
         size_ = other.size_;
+        heap_id_ = other.heap_id_;
         mapped_ptr_ = other.mapped_ptr_;
         std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
         other.dev_addr_ = 0;
         other.size_ = 0;
+        other.heap_id_ = 0;
         other.mapped_ptr_ = nullptr;
         std::memset(other.mem_storage_, 0, sizeof(mem_storage_));
     }
@@ -182,6 +224,7 @@ void IonBuffer::release() {
     device_.reset();
     dev_addr_ = 0;
     size_ = 0;
+    heap_id_ = 0;
     mapped_ptr_ = nullptr;
     std::memset(mem_storage_, 0, sizeof(mem_storage_));
 }
@@ -415,6 +458,29 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
         device_->supports_mmap = (mode_ != DeviceMode::PcieEp);
     }
 
+    // Discover available ION heaps (e.g. SoC heap 0 = TPU + heap 1 = VPP) and
+    // resolve optional CV84X6_ION_HEAP_MASK override.
+    unsigned int n_heaps = 0;
+    if (bm_get_gmem_total_heap_num(h, &n_heaps) == BM_SUCCESS && n_heaps > 0) {
+        total_heaps_ = std::min<uint32_t>(n_heaps, 31u);
+    } else {
+        total_heaps_ = 1u;
+    }
+    const uint32_t valid_mask = (total_heaps_ >= 31u) ? 0x7FFFFFFFu : ((1u << total_heaps_) - 1u);
+    const auto env_mask = parse_ion_heap_mask_env();
+    if (env_mask.has_value()) {
+        explicit_heap_mask_ = true;
+        ion_heap_mask_ = (*env_mask) & valid_mask;
+        if (ion_heap_mask_ == 0u) {
+            throw std::invalid_argument("CV84X6_ION_HEAP_MASK=" + std::to_string(*env_mask) +
+                                        " selects no valid heap (total_heaps=" +
+                                        std::to_string(total_heaps_) + ")");
+        }
+    } else {
+        explicit_heap_mask_ = false;
+        ion_heap_mask_ = valid_mask;
+    }
+
     // Bind physical core affinity [core_start, core_start + num_cores) BEFORE d2d warmup
     // so even single-core d2d warmup executes strictly inside the assigned core slice and
     // never disturbs concurrent CV/BModel processes on other cores.
@@ -466,6 +532,10 @@ BareRuntime::~BareRuntime() {
 }
 
 IonBuffer BareRuntime::alloc_ion(size_t bytes) {
+    return alloc_ion_with_mask(bytes, ion_heap_mask_);
+}
+
+IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
     if (bytes == 0) {
         throw std::invalid_argument("alloc_ion size must be > 0");
     }
@@ -473,17 +543,45 @@ IonBuffer BareRuntime::alloc_ion(size_t bytes) {
     if (bytes > std::numeric_limits<size_t>::max() - 4095u) {
         throw std::overflow_error("alloc_ion aligned size overflow");
     }
-    size_t alloc_sz = align_up_sz(bytes, 4096u);
+    const size_t alloc_sz = align_up_sz(bytes, 4096u);
     IonBuffer buf;
     bm_device_mem_u64_t mem{};
-    bm_status_t st = bm_malloc_device_byte_u64(device_->handle,
-                                               &mem, static_cast<unsigned long long>(alloc_sz));
+    int chosen_heap = 0;
+    bm_status_t st = BM_ERR_FAILURE;
+
+    // Single-heap devices without an explicit override keep the legacy direct call.
+    const bool use_legacy_single = !explicit_heap_mask_ && total_heaps_ <= 1u &&
+                                   (heap_mask == 0u || heap_mask == 1u);
+    if (use_legacy_single) {
+        st = bm_malloc_device_byte_u64(device_->handle, &mem,
+                                       static_cast<unsigned long long>(alloc_sz));
+        chosen_heap = 0;
+    } else {
+        const uint32_t valid_mask = (total_heaps_ >= 31u) ? 0x7FFFFFFFu : ((1u << total_heaps_) - 1u);
+        const uint32_t eff_mask = (heap_mask == 0u ? ion_heap_mask_ : heap_mask) & valid_mask;
+        if (eff_mask == 0u) {
+            throw std::invalid_argument("alloc_ion_with_mask: empty effective heap mask");
+        }
+        // Prefer lower heap IDs first (heap 0 = TPU) and transparently overflow to higher heaps (heap 1 = VPP).
+        for (uint32_t hid = 0; hid < total_heaps_; ++hid) {
+            if ((eff_mask & (1u << hid)) == 0u) continue;
+            st = bm_malloc_device_byte_heap_mask_u64(
+                device_->handle, &mem, static_cast<int>(1u << hid),
+                static_cast<unsigned long long>(alloc_sz));
+            if (st == BM_SUCCESS) {
+                chosen_heap = static_cast<int>(hid);
+                break;
+            }
+        }
+    }
     if (st != BM_SUCCESS) {
-        throw std::runtime_error("bm_malloc_device_byte_u64(" + std::to_string(alloc_sz) +
+        throw std::runtime_error("ION alloc (" + std::to_string(alloc_sz) +
+                                 " B, heap_mask=" + std::to_string(heap_mask) +
                                  ") failed: status=" + std::to_string(st));
     }
     buf.device_ = device_;
     buf.size_ = alloc_sz;
+    buf.heap_id_ = chosen_heap;
     buf.dev_addr_ = static_cast<uint64_t>(bm_mem_get_device_addr_u64(mem));
     std::memcpy(buf.mem_storage_, &mem, sizeof(mem));
     return buf;
@@ -695,19 +793,23 @@ void BareRuntime::launch_sync(const MultiFullnetRequest& req) {
     sync();
 }
 
+bool BareRuntime::query_ion_heaps(std::vector<IonHeapStat>& out_heaps) const {
+    return query_handle_ion_heaps(device_->handle, ion_heap_mask_, out_heaps);
+}
+
 bool BareRuntime::query_ion_memory(size_t& free_bytes, size_t& total_bytes) const {
-    unsigned int n_heaps = 0;
-    if (bm_get_gmem_total_heap_num(device_->handle, &n_heaps) != BM_SUCCESS ||
-        n_heaps == 0) {
+    std::vector<IonHeapStat> heaps;
+    if (!query_ion_heaps(heaps)) {
         return false;
     }
-    bm_heap_stat_byte_t st{};
-    const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(device_->handle, &st, 0);
-    if (qst != BM_SUCCESS && !(st.mem_total > 0 && st.mem_avail <= st.mem_total)) {
-        return false;
+    size_t sum_free = 0;
+    size_t sum_total = 0;
+    for (const auto& hp : heaps) {
+        sum_free += hp.avail_bytes;
+        sum_total += hp.total_bytes;
     }
-    total_bytes = static_cast<size_t>(st.mem_total);
-    free_bytes = static_cast<size_t>(st.mem_avail);
+    total_bytes = sum_total;
+    free_bytes = sum_free;
     return true;
 }
 

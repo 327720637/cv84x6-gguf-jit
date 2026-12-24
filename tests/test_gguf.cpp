@@ -892,6 +892,59 @@ TEST_CASE(lookup_rows_sorted_large_table_matches_unsorted) {
     }
 }
 
+TEST_CASE(test_mxfp4_repack_and_dequant_exact) {
+    // 4 rows x 128 cols = 16 MXFP4 blocks (17 bytes each: 1B e8m0 + 16B qs)
+    const uint32_t N = 4, K = 128;
+    const size_t n_blocks = (static_cast<size_t>(N) * K) / 32u;
+    std::vector<uint8_t> raw(n_blocks * 17u, 0);
+
+    // Exhaustively cover all 16 E2M1 nibble values and edge E8M0 exponents
+    const uint8_t test_exps[16] = {0, 1, 2, 10, 64, 120, 125, 126, 127, 128, 129, 130, 135, 140, 150, 200};
+    for (size_t b = 0; b < n_blocks; ++b) {
+        uint8_t* blk = raw.data() + b * 17u;
+        blk[0] = test_exps[b % 16u];
+        for (int j = 0; j < 16; ++j) {
+            uint8_t lo = static_cast<uint8_t>((j + b) & 0x0Fu);
+            uint8_t hi = static_cast<uint8_t>((15 - j + b) & 0x0Fu);
+            blk[1 + j] = static_cast<uint8_t>(lo | (hi << 4));
+        }
+    }
+
+    auto ref = dequantize_raw_to_f32(raw.data(), N * K, GgmlType::MXFP4);
+    auto packed = repack_mxfp4_to_dq2_w4_g32(raw.data(), N, K);
+    ASSERT_EQ(packed.weight_bits, 4u);
+    ASSERT_EQ(packed.group_size, 32u);
+    ASSERT_EQ(packed.sym_zp_bf16, kSymZpMxfp4);
+    ASSERT_TRUE(is_mxfp4_weight(packed.weight_bits, packed.sym_zp_bf16));
+    ASSERT_EQ(packed.weights.size(), static_cast<size_t>(N) * (K / 2u));
+    ASSERT_EQ(packed.scale_bf16.size(), static_cast<size_t>(N) * (K / 32u));
+    ASSERT_TRUE(packed.scale_zp.empty());
+
+    auto sim = simulate_dq2_to_f32(packed);
+    ASSERT_EQ(sim.size(), ref.size());
+    for (size_t i = 0; i < ref.size(); ++i) {
+        // Every E8M0 power-of-2 * integer in [-12..12] is exactly representable in BF16 (<= 4 mantissa bits)
+        // except extreme subnormal e8m0 <= 1 where BF16 flushes to 0.
+        if (std::fabs(ref[i]) > 1e-37f) {
+            ASSERT_NEAR(sim[i], ref[i], std::fabs(ref[i]) * 1e-6f);
+        } else {
+            ASSERT_NEAR(sim[i], ref[i], 1e-36f);
+        }
+    }
+
+    GgufTensorInfo info;
+    info.name = "mxfp4_test";
+    info.type = GgmlType::MXFP4;
+    info.ndim = 2;
+    info.shape = {N, K};
+    info.data = raw.data();
+    info.nbytes = raw.size();
+    auto par = repack_tensor_to_dq2_parallel(info, 2);
+    ASSERT_EQ(par.sym_zp_bf16, kSymZpMxfp4);
+    ASSERT_TRUE(par.weights == packed.weights);
+    ASSERT_TRUE(par.scale_bf16 == packed.scale_bf16);
+}
+
 int main() {
     return test_fw::run_all("test_gguf");
 }

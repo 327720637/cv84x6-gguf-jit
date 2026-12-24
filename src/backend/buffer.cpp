@@ -100,6 +100,7 @@ BufferContext::~BufferContext() {
     half_terms.reset();
     d2t_host_cache.clear();
     moe_aux_packs.clear();
+    linear_hc_aux_packs.clear();
     ple_conv_shadow.release();
     gdn_conv4_shadow.release();
     ion.release();
@@ -1134,6 +1135,33 @@ size_t cv84x6_buft_get_max_size(ggml_backend_buffer_type_t buft) {
         if (dev_ctx->is_multi_virtual && !dev_ctx->multi_sub_devs.empty()) {
             return 28ULL * 1024ULL * 1024ULL * 1024ULL * dev_ctx->multi_sub_devs.size();
         }
+#ifdef CV84X6_ENABLE_BMLIB
+        std::vector<IonHeapStat> heaps;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(dev_ctx->mu);
+            if (dev_ctx->rt) {
+                ok = dev_ctx->rt->query_ion_heaps(heaps);
+            } else {
+                ok = query_device_ion_heaps(dev_ctx->dev_id, heaps);
+            }
+        }
+        if (ok && !heaps.empty()) {
+            size_t max_heap = 0;
+            for (const auto& hp : heaps) {
+                max_heap = std::max(max_heap, hp.total_bytes);
+            }
+            // When multiple ION heaps are active (e.g. TPU heap 0 + VPP heap 1), cap each
+            // single buffer just below the largest heap so models <= heap 0 stay contiguous
+            // while larger models split cleanly across heap 0 and overflow into heap 1.
+            if (heaps.size() >= 2u && max_heap > (4ULL << 30)) {
+                return max_heap - (2ULL << 30);
+            }
+            if (max_heap > (28ULL << 30)) {
+                return max_heap - (1ULL << 30);
+            }
+        }
+#endif
     }
     return 28ULL * 1024ULL * 1024ULL * 1024ULL; // Keep entire 35B MoE model in 1 contiguous ION buffer
 }

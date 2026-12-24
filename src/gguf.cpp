@@ -189,6 +189,7 @@ const char* ggml_type_name(GgmlType t) {
         case GgmlType::IQ3_S:  return "IQ3_S";
         case GgmlType::IQ4_XS: return "IQ4_XS";
         case GgmlType::BF16:   return "BF16";
+        case GgmlType::MXFP4:  return "MXFP4";
         default:               return "UNKNOWN";
     }
 }
@@ -211,6 +212,7 @@ void ggml_type_block_info(GgmlType t, size_t& block_elems, size_t& block_bytes) 
         case GgmlType::IQ4_NL: block_elems = 32;  block_bytes = 18;  return;
         case GgmlType::IQ3_S:  block_elems = 256; block_bytes = 110; return;
         case GgmlType::IQ4_XS: block_elems = 256; block_bytes = 136; return;
+        case GgmlType::MXFP4:  block_elems = 32;  block_bytes = 17;  return;
         default:
             throw std::invalid_argument("Unsupported GGML tensor type");
     }
@@ -771,6 +773,22 @@ std::vector<float> dequantize_raw_to_f32(const uint8_t* raw, size_t numel, GgmlT
             }
             return out;
         }
+        case GgmlType::MXFP4: {
+            static constexpr int8_t kMxfp4[16] = {
+                0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+            };
+            const size_t nb = numel / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 17;
+                const float d = e8m0_to_fp32_half(blk[0]);
+                const uint8_t* qs = blk + 1;
+                for (size_t i = 0; i < 16; ++i) {
+                    out[b * 32 + i] = d * static_cast<float>(kMxfp4[qs[i] & 0x0Fu]);
+                    out[b * 32 + 16 + i] = d * static_cast<float>(kMxfp4[(qs[i] >> 4) & 0x0Fu]);
+                }
+            }
+            return out;
+        }
         case GgmlType::Q4_1: {
             const size_t nb = numel / 32;
             for (size_t b = 0; b < nb; ++b) {
@@ -1132,6 +1150,23 @@ void dequantize_raw_to_bf16(const uint8_t* raw, size_t numel, GgmlType type,
                     out[16 + i] = f32_to_bf16(d * static_cast<float>(hi));
                 }
 #endif
+            }
+            return;
+        }
+        case GgmlType::MXFP4: {
+            static constexpr int8_t kMxfp4[16] = {
+                0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+            };
+            const size_t nb = numel / 32;
+            for (size_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = raw + b * 17;
+                const float d = e8m0_to_fp32_half(blk[0]) * scale;
+                const uint8_t* qs = blk + 1;
+                uint16_t* out = dst + b * 32;
+                for (size_t i = 0; i < 16; ++i) {
+                    out[i] = f32_to_bf16(d * static_cast<float>(kMxfp4[qs[i] & 0x0Fu]));
+                    out[16 + i] = f32_to_bf16(d * static_cast<float>(kMxfp4[(qs[i] >> 4) & 0x0Fu]));
+                }
             }
             return;
         }
@@ -1658,6 +1693,28 @@ bool has_exact_g128_scales(GgmlType type, const uint8_t* raw, size_t bytes, uint
 void compact_g128_scales(uint16_t* scales, size_t groups) {
     if (!scales || groups % 4u) throw std::invalid_argument("invalid g128 scale plane");
     for (size_t i = 0; i < groups / 4; ++i) scales[i] = scales[4 * i];
+}
+
+Dq2PackedWeight repack_mxfp4_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K) {
+    if (K == 0 || (K % 32) != 0) {
+        throw std::invalid_argument("MXFP4 K must be a positive multiple of 32");
+    }
+    Dq2PackedWeight out;
+    out.N = N;
+    out.K = K;
+    out.group_size = 32;
+    out.weight_bits = 4;
+    out.weight_signed = false;
+    out.sym_zp_bf16 = kSymZpMxfp4;
+    const size_t nb = (static_cast<size_t>(N) * K) / 32;
+    out.weights.resize(nb * 16);
+    out.scale_bf16.resize(nb);
+    for (size_t b = 0; b < nb; ++b) {
+        const uint8_t* blk = raw + b * 17;
+        out.scale_bf16[b] = f32_to_bf16(e8m0_to_fp32_half(blk[0]));
+        std::memcpy(out.weights.data() + b * 16, blk + 1, 16);
+    }
+    return out;
 }
 
 Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K,
@@ -2285,6 +2342,7 @@ Dq2PackedWeight repack_tensor_to_dq2(const GgufTensorInfo& info, const RepackOpt
         case GgmlType::Q4_0: return repack_q4_0_to_dq2_w4_g32(info.data, N, K, opts.compact_sym_scale);
         case GgmlType::Q4_1: return repack_q4_1_to_dq2_w4_g32(info.data, N, K);
         case GgmlType::Q8_0: return repack_q8_0_to_dq2_w8_g32(info.data, N, K, opts.compact_sym_scale);
+        case GgmlType::MXFP4: return repack_mxfp4_to_dq2_w4_g32(info.data, N, K);
         case GgmlType::F32:
         case GgmlType::F16:
         case GgmlType::BF16: {
@@ -2318,7 +2376,8 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
 
     uint32_t wbits = 8u;
     if (info.type == GgmlType::Q4_K || info.type == GgmlType::Q4_0 ||
-        info.type == GgmlType::Q4_1 || info.type == GgmlType::IQ3_S) {
+        info.type == GgmlType::Q4_1 || info.type == GgmlType::IQ3_S ||
+        info.type == GgmlType::MXFP4) {
         wbits = 4u;
     } else if ((info.type == GgmlType::Q5_K && opts.compact_q5k) ||
                info.type == GgmlType::IQ4_XS ||
@@ -2340,7 +2399,10 @@ Dq2PackedWeight repack_tensor_to_dq2_parallel(const GgufTensorInfo& info, int nu
     const size_t p1_off = out.plane1_byte_offset();
     const size_t ng = out.num_groups();
     out.weights.resize(static_cast<size_t>(N) * (p0_kb + p1_kb));
-    if (opts.compact_sym_scale && info.type == GgmlType::Q4_0) {
+    if (info.type == GgmlType::MXFP4) {
+        out.sym_zp_bf16 = kSymZpMxfp4;
+        out.scale_bf16.resize(static_cast<size_t>(N) * ng);
+    } else if (opts.compact_sym_scale && info.type == GgmlType::Q4_0) {
         out.sym_zp_bf16 = kSymZpQ4_0;
         out.scale_bf16.resize(static_cast<size_t>(N) * ng);
     } else if (opts.compact_sym_scale && info.type == GgmlType::Q8_0) {
@@ -2466,6 +2528,30 @@ std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
 
     const uint32_t kb = packed.plane0_k_bytes();
     const bool sym2b = packed.has_sym_scale_2b();
+    if (is_mxfp4_weight(packed.weight_bits, packed.sym_zp_bf16)) {
+        static constexpr int8_t kMxfp4[16] = {
+            0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
+        };
+        const float zp = bf16_to_f32(kSymZpMxfp4);
+        for (uint32_t n = 0; n < packed.N; ++n) {
+            const uint8_t* wrow = packed.weights.data() + static_cast<size_t>(n) * kb;
+            const uint16_t* srow = packed.scale_bf16.data() + static_cast<size_t>(n) * ng;
+            float* orow = out.data() + static_cast<size_t>(n) * packed.K;
+            for (uint32_t g = 0; g < ng; ++g) {
+                const float sc = bf16_to_f32(srow[g]);
+                const uint8_t* qs = wrow + g * 16u;
+                for (uint32_t i = 0; i < 16u; ++i) {
+                    const uint8_t qlo = static_cast<uint8_t>(static_cast<int>(kMxfp4[qs[i] & 0x0Fu]) + 12);
+                    const uint8_t qhi = static_cast<uint8_t>(static_cast<int>(kMxfp4[(qs[i] >> 4) & 0x0Fu]) + 12);
+                    const float dlo = bf16_to_f32(f32_to_bf16(static_cast<float>(qlo) - zp));
+                    const float dhi = bf16_to_f32(f32_to_bf16(static_cast<float>(qhi) - zp));
+                    orow[g * 32u + i] = bf16_to_f32(f32_to_bf16(dlo * sc));
+                    orow[g * 32u + 16u + i] = bf16_to_f32(f32_to_bf16(dhi * sc));
+                }
+            }
+        }
+        return out;
+    }
     for (uint32_t n = 0; n < packed.N; ++n) {
         const uint8_t* wrow = packed.weights.data() + static_cast<size_t>(n) * kb;
         const uint32_t* qrow = sym2b ? nullptr : (packed.scale_zp.data() + static_cast<size_t>(n) * ng);

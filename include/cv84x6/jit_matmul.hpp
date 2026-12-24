@@ -246,14 +246,15 @@ MultiCoreCmdBuffer jit_dq2_matmul_4core(const Dq2MatMulConfig& cfg,
                                         uint32_t num_cores = kCoreNum,
                                         uint32_t core_start = 0);
 
-// Low-level LMEM online bit-unpack + dq2 dequant for W4/W5/W6/W8 into BF16 dq_lmem [1, tn, 1, tk].
-// Shared by jit_matmul and jit_moe (for W5/W6, dq_lmem temporarily aliases unpack scratch).
-// When sym_zp_bf16 != 0 (W4/W8 symmetric 2B scale mode), q_lmem holds compact [tn, tk/group_size]
-// uint16_t scale_bf16 which is expanded in-place to uint32_t (scale_bf16 << 16 | sym_zp_bf16) before dq2.
+// Low-level LMEM online bit-unpack + dq2 dequant for W4/W5/W6/W8/MXFP4 into BF16 dq_lmem [1, tn, 1, tk].
+// Shared by jit_matmul and jit_moe (for W5/W6/MXFP4, dq_lmem temporarily aliases unpack scratch).
+// When sym_zp_bf16 != 0 (W4/W8/MXFP4 symmetric 2B scale mode), q_lmem holds compact [tn, tk/group_size]
+// uint16_t scale_bf16 which is expanded in-place to uint32_t (scale_bf16 << 16 | sym_zp_bf16) before dq2
+// unless scale_preexpanded is true.
 void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                                    uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                                    uint32_t w_lo_lmem, uint32_t w_hi_lmem,
                                    uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem,
-                                   uint16_t sym_zp_bf16 = 0);
+                                   uint16_t sym_zp_bf16 = 0, bool scale_preexpanded = false);
 
 } // namespace cv84x6

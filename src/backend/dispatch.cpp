@@ -9,6 +9,7 @@
 #ifdef CV84X6_ENABLE_BMLIB
 #include "bidir.hpp"
 #include "dense.hpp"
+#include "linear_hc/execute.hpp"
 #include "moe/execute.hpp"
 #include "multi/execute.hpp"
 #include "mtp.hpp"
@@ -124,6 +125,7 @@ using LlmExecutor = decltype(&execute_matched_dense_graph);
 
 LlmExecutor select_llm_executor(const BackendContext& ctx, const MatchedLlmGraph& g) {
     if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) return execute_multi_llm_graph;
+    if (g.has_linear_hc) return execute_matched_linear_hc_llm_graph;
     if (g.has_hc) return execute_matched_qwen4_llm_graph;
     if (g.has_moe) return execute_matched_moe_llm_graph;
     if (is_shortconv_or_embdnorm_llm(g)) return execute_matched_shortconv_llm_graph;
@@ -142,7 +144,8 @@ bool prepare_llm_rows(BackendContext& ctx, const MatchedLlmGraph& g, LlmExecutor
         return true;
     }
     // Other executors handle their own index and pruning protocols.
-    if (execute != execute_matched_dense_graph && execute != execute_matched_moe_llm_graph) return true;
+    if (execute != execute_matched_dense_graph && execute != execute_matched_moe_llm_graph &&
+        execute != execute_matched_linear_hc_llm_graph) return true;
     return stage_output_ids(ctx, g);
 }
 
@@ -265,7 +268,7 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
                     break;
                 }
             }
-            if (llm.has_hc && skip_get_rows &&
+            if ((llm.has_hc || llm.has_linear_hc) && skip_get_rows &&
                 (!llm.has_ple || (llm.ple_table_w && llm.ple_table_w->data != nullptr))) {
                 prefix_end = 0;
             }
