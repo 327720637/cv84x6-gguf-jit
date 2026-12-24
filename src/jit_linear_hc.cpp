@@ -158,7 +158,8 @@ DmaGatherDesc make_s2l_gather_weight(uint32_t tn, uint32_t row_bytes,
                                      uint64_t expert_stride, uint32_t n_experts,
                                      uint8_t tag_w, uint64_t slice_base_off,
                                      uint32_t ln_in_slice,
-                                     uint32_t idx_lmem_addr, uint32_t dst_lmem) {
+                                     uint32_t idx_lmem_addr, uint32_t dst_lmem,
+                                     uint32_t lane_major_slice_n = 0) {
     assert((row_bytes % 4u) == 0);
     const uint32_t row_u32 = row_bytes / 4u;
     const uint32_t dst_cstr_u32 = u8_eu_stride(row_bytes) / 4u;
@@ -169,20 +170,38 @@ DmaGatherDesc make_s2l_gather_weight(uint32_t tn, uint32_t row_bytes,
     DmaGatherDesc d;
     d.stride_enable = 1;
     d.src_data_format = DmaFormat::Int32;
-    d.src_csize = tn;
-    d.src_hsize = n_experts;
-    d.src_wsize = static_cast<uint16_t>(row_u32);
-    d.src_cstride = row_u32;
-    d.src_hstride = static_cast<uint16_t>(expert_stride / 4u);
-    d.dst_csize = tn;
-    d.dst_hsize = 1;
-    d.dst_wsize = static_cast<uint16_t>(row_u32);
-    d.dst_cstride = dst_cstr_u32;
-    d.dst_hstride = static_cast<uint16_t>(dst_cstr_u32);
+    if (lane_major_slice_n > 0) {
+        assert((tn % kNpuNum) == 0 && (lane_major_slice_n % kNpuNum) == 0 && (ln_in_slice % kNpuNum) == 0);
+        assert((row_bytes % kEuBytes) == 0);
+        const uint32_t w_u32 = (tn / kNpuNum) * row_u32;
+        const uint32_t src_cstr_u32 = (lane_major_slice_n / kNpuNum) * row_u32;
+        d.src_csize = kNpuNum;
+        d.src_hsize = n_experts;
+        d.src_wsize = static_cast<uint16_t>(w_u32);
+        d.src_cstride = src_cstr_u32;
+        d.src_hstride = static_cast<uint16_t>(expert_stride / 4u);
+        d.dst_csize = kNpuNum;
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(w_u32);
+        d.dst_cstride = w_u32;
+        d.dst_hstride = static_cast<uint16_t>(w_u32);
+        d.src_addr = make_tagged_addr(tag_w, slice_base_off + static_cast<uint64_t>(ln_in_slice / kNpuNum) * row_bytes);
+    } else {
+        d.src_csize = tn;
+        d.src_hsize = n_experts;
+        d.src_wsize = static_cast<uint16_t>(row_u32);
+        d.src_cstride = row_u32;
+        d.src_hstride = static_cast<uint16_t>(expert_stride / 4u);
+        d.dst_csize = tn;
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(row_u32);
+        d.dst_cstride = dst_cstr_u32;
+        d.dst_hstride = static_cast<uint16_t>(dst_cstr_u32);
+        d.src_addr = make_tagged_addr(tag_w, slice_base_off + static_cast<uint64_t>(ln_in_slice) * row_bytes);
+    }
     d.index_csize = 1;
     d.index_hsize = 1;
     d.index_cstride = 0;
-    d.src_addr = make_tagged_addr(tag_w, slice_base_off + static_cast<uint64_t>(ln_in_slice) * row_bytes);
     d.dst_addr = make_lmem_dma_addr(dst_lmem);
     d.index_addr = make_lmem_dma_addr(idx_lmem_addr);
     return d;
@@ -193,7 +212,8 @@ DmaGatherDesc make_s2l_gather_scale(uint32_t tn, uint32_t ng,
                                     uint16_t sym_zp_bf16,
                                     uint8_t tag_q, uint64_t slice_base_off,
                                     uint32_t ln_in_slice,
-                                    uint32_t idx_lmem_addr, uint32_t dst_lmem) {
+                                    uint32_t idx_lmem_addr, uint32_t dst_lmem,
+                                    uint32_t lane_major_slice_n = 0) {
     const bool sym2b = (sym_zp_bf16 != 0u);
     const uint64_t elem_b = sym2b ? 2ULL : 4ULL;
     if (!expert_stride || (expert_stride % elem_b) != 0 || expert_stride / elem_b > UINT16_MAX ||
@@ -203,20 +223,37 @@ DmaGatherDesc make_s2l_gather_scale(uint32_t tn, uint32_t ng,
     DmaGatherDesc d;
     d.stride_enable = 1;
     d.src_data_format = sym2b ? DmaFormat::Int16 : DmaFormat::Int32;
-    d.src_csize = tn;
-    d.src_hsize = n_experts;
-    d.src_wsize = static_cast<uint16_t>(ng);
-    d.src_cstride = ng;
-    d.src_hstride = static_cast<uint16_t>(expert_stride / elem_b);
-    d.dst_csize = tn;
-    d.dst_hsize = 1;
-    d.dst_wsize = static_cast<uint16_t>(ng);
-    d.dst_cstride = ng;
-    d.dst_hstride = static_cast<uint16_t>(ng);
+    if (lane_major_slice_n > 0) {
+        assert((tn % kNpuNum) == 0 && (lane_major_slice_n % kNpuNum) == 0 && (ln_in_slice % kNpuNum) == 0);
+        const uint32_t w_elems = (tn / kNpuNum) * ng;
+        const uint32_t src_cstr = (lane_major_slice_n / kNpuNum) * ng;
+        d.src_csize = kNpuNum;
+        d.src_hsize = n_experts;
+        d.src_wsize = static_cast<uint16_t>(w_elems);
+        d.src_cstride = src_cstr;
+        d.src_hstride = static_cast<uint16_t>(expert_stride / elem_b);
+        d.dst_csize = kNpuNum;
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(w_elems);
+        d.dst_cstride = w_elems;
+        d.dst_hstride = static_cast<uint16_t>(w_elems);
+        d.src_addr = make_tagged_addr(tag_q, slice_base_off + static_cast<uint64_t>(ln_in_slice / kNpuNum) * ng * elem_b);
+    } else {
+        d.src_csize = tn;
+        d.src_hsize = n_experts;
+        d.src_wsize = static_cast<uint16_t>(ng);
+        d.src_cstride = ng;
+        d.src_hstride = static_cast<uint16_t>(expert_stride / elem_b);
+        d.dst_csize = tn;
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(ng);
+        d.dst_cstride = ng;
+        d.dst_hstride = static_cast<uint16_t>(ng);
+        d.src_addr = make_tagged_addr(tag_q, slice_base_off + static_cast<uint64_t>(ln_in_slice) * ng * elem_b);
+    }
     d.index_csize = 1;
     d.index_hsize = 1;
     d.index_cstride = 0;
-    d.src_addr = make_tagged_addr(tag_q, slice_base_off + static_cast<uint64_t>(ln_in_slice) * ng * elem_b);
     d.dst_addr = make_lmem_dma_addr(dst_lmem);
     d.index_addr = make_lmem_dma_addr(idx_lmem_addr);
     return d;
@@ -1830,20 +1867,21 @@ uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 const uint32_t s_id = jb.n_abs / slice_n;
                 const uint32_t ln_in = jb.n_abs % slice_n;
                 const uint32_t cur_idx = idx_lmem + jb.slot * kEuBytes;
+                const uint32_t lm_sn = cfg.up_sliced.lane_major ? slice_n : 0u;
                 st.emit_dma_gather(make_s2l_gather_weight(
                     jb.tn, p0, cfg.up_sliced.w0_exp_stride, cfg.n_experts,
                     cfg.tag_up_weights, cfg.up_sliced.w0_base + static_cast<uint64_t>(s_id) * cfg.up_sliced.w0_slice_stride,
-                    ln_in, cur_idx, w_addr[buf]));
+                    ln_in, cur_idx, w_addr[buf], lm_sn));
                 if (p1 > 0) {
                     st.emit_dma_gather(make_s2l_gather_weight(
                         jb.tn, p1, cfg.up_sliced.w1_exp_stride, cfg.n_experts,
                         cfg.tag_up_weights, cfg.up_sliced.w1_base + static_cast<uint64_t>(s_id) * cfg.up_sliced.w1_slice_stride,
-                        ln_in, cur_idx, whi_addr[buf]));
+                        ln_in, cur_idx, whi_addr[buf], lm_sn));
                 }
                 st.emit_dma_gather(make_s2l_gather_scale(
                     jb.tn, ng, cfg.up_sliced.q_exp_stride, cfg.n_experts, cfg.up_sym_zp,
                     cfg.tag_up_weights, cfg.up_sliced.q_base + static_cast<uint64_t>(s_id) * cfg.up_sliced.q_slice_stride,
-                    ln_in, cur_idx, q_addr[buf]));
+                    ln_in, cur_idx, q_addr[buf], lm_sn));
             };
             auto store_y = [&](const P1Job& jb, uint32_t buf) {
                 st.emit_dma_tensor(make_l2s_2d(
@@ -1967,23 +2005,24 @@ uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                     const uint32_t n_abs = n_start[c] + ti * chosen_tn;
                     const uint32_t s_id = n_abs / slice_n;
                     const uint32_t ln_in = n_abs % slice_n;
+                    const uint32_t lm_sn = cfg.down_sliced.lane_major ? slice_n : 0u;
                     st.emit_dma_gather(make_s2l_gather_weight(
                         chosen_tn, p0, cfg.down_sliced.w0_exp_stride, cfg.n_experts,
                         cfg.tag_down_weights,
                         cfg.down_sliced.w0_base + static_cast<uint64_t>(s_id) * cfg.down_sliced.w0_slice_stride,
-                        ln_in, cur_idx, w_lmem[buf]));
+                        ln_in, cur_idx, w_lmem[buf], lm_sn));
                     if (p1 > 0) {
                         st.emit_dma_gather(make_s2l_gather_weight(
                             chosen_tn, p1, cfg.down_sliced.w1_exp_stride, cfg.n_experts,
                             cfg.tag_down_weights,
                             cfg.down_sliced.w1_base + static_cast<uint64_t>(s_id) * cfg.down_sliced.w1_slice_stride,
-                            ln_in, cur_idx, whi_lmem[buf]));
+                            ln_in, cur_idx, whi_lmem[buf], lm_sn));
                     }
                     st.emit_dma_gather(make_s2l_gather_scale(
                         chosen_tn, ng, cfg.down_sliced.q_exp_stride, cfg.n_experts, cfg.down_sym_zp,
                         cfg.tag_down_weights,
                         cfg.down_sliced.q_base + static_cast<uint64_t>(s_id) * cfg.down_sliced.q_slice_stride,
-                        ln_in, cur_idx, q_lmem[buf]));
+                        ln_in, cur_idx, q_lmem[buf], lm_sn));
                 };
 
                 load_dw(0u, 0u);
@@ -2101,6 +2140,7 @@ uint32_t emit_latent_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             mm.tag_weight = cfg.tag_up_weights;
             mm.tag_scale_zp = cfg.tag_up_weights;
             mm.weight_per_core_sliced = true;
+            mm.weight_lane_major_slice_n = cfg.up_sliced.lane_major ? up_sn : 0u;
             mm.offset_weight = cfg.up_sliced.w0_base + static_cast<uint64_t>(s0) * cfg.up_sliced.w0_slice_stride +
                                e * cfg.up_sliced.w0_exp_stride;
             mm.weight_core_stride = cfg.up_sliced.w0_slice_stride;
@@ -2152,6 +2192,7 @@ uint32_t emit_latent_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             mm.tag_weight = cfg.tag_down_weights;
             mm.tag_scale_zp = cfg.tag_down_weights;
             mm.weight_per_core_sliced = true;
+            mm.weight_lane_major_slice_n = cfg.down_sliced.lane_major ? dn_sn : 0u;
             mm.offset_weight = cfg.down_sliced.w0_base + static_cast<uint64_t>(s0) * cfg.down_sliced.w0_slice_stride +
                                e * cfg.down_sliced.w0_exp_stride;
             mm.weight_core_stride = cfg.down_sliced.w0_slice_stride;

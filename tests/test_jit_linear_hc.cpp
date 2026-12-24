@@ -85,6 +85,18 @@ void pack_moe_sliced_weight(const std::vector<Dq2PackedWeight>& exps,
                             const MoeSlicedWeightLayout& sl,
                             std::vector<uint8_t>& out) {
     out.assign(sl.total_bytes, 0u);
+    const size_t n_per_lane = sl.slice_n / kNpuNum;
+    const size_t q_row_bytes = static_cast<size_t>(sl.ng) * sl.q_elem_bytes;
+    auto copy_slice = [&](uint8_t* dst, const uint8_t* src, size_t row_bytes, size_t exp_bytes) {
+        if (sl.lane_major) {
+            for (uint32_t r = 0; r < sl.slice_n; ++r) {
+                const size_t lm_idx = (r % kNpuNum) * n_per_lane + (r / kNpuNum);
+                std::memcpy(dst + lm_idx * row_bytes, src + static_cast<size_t>(r) * row_bytes, row_bytes);
+            }
+        } else {
+            std::memcpy(dst, src, exp_bytes);
+        }
+    };
     for (uint32_t e = 0; e < sl.n_experts; ++e) {
         const auto& pk = exps[e];
         const uint8_t* p0 = pk.weights.data();
@@ -93,14 +105,14 @@ void pack_moe_sliced_weight(const std::vector<Dq2PackedWeight>& exps,
                                ? reinterpret_cast<const uint8_t*>(pk.scale_bf16.data())
                                : reinterpret_cast<const uint8_t*>(pk.scale_zp.data());
         for (uint32_t s = 0; s < sl.n_slices; ++s) {
-            std::memcpy(out.data() + sl.w0_base + s * sl.w0_slice_stride + e * sl.w0_exp_stride,
-                        p0 + s * sl.w0_exp_stride, sl.w0_exp_stride);
+            copy_slice(out.data() + sl.w0_base + s * sl.w0_slice_stride + e * sl.w0_exp_stride,
+                       p0 + s * sl.w0_exp_stride, sl.p0_kb, sl.w0_exp_stride);
             if (sl.p1_kb > 0) {
-                std::memcpy(out.data() + sl.w1_base + s * sl.w1_slice_stride + e * sl.w1_exp_stride,
-                            p1 + s * sl.w1_exp_stride, sl.w1_exp_stride);
+                copy_slice(out.data() + sl.w1_base + s * sl.w1_slice_stride + e * sl.w1_exp_stride,
+                           p1 + s * sl.w1_exp_stride, sl.p1_kb, sl.w1_exp_stride);
             }
-            std::memcpy(out.data() + sl.q_base + s * sl.q_slice_stride + e * sl.q_exp_stride,
-                        q + s * sl.q_exp_stride, sl.q_exp_stride);
+            copy_slice(out.data() + sl.q_base + s * sl.q_slice_stride + e * sl.q_exp_stride,
+                       q + s * sl.q_exp_stride, q_row_bytes, sl.q_exp_stride);
         }
     }
 }
@@ -373,13 +385,6 @@ TEST_CASE(g3_emu_latent_moe_mxfp4_decode_and_prefill) {
         up_exps.push_back(std::move(pu)); up_ref.push_back(std::move(ru));
         dn_exps.push_back(std::move(pd)); dn_ref.push_back(std::move(rd));
     }
-    MoeSlicedWeightLayout sl_u, sl_d;
-    ASSERT_TRUE(plan_moe_sliced_weight_layout(F, L, E, 4u, 32u, kSymZpMxfp4, sl_u));
-    ASSERT_TRUE(plan_moe_sliced_weight_layout(L, F, E, 4u, 32u, kSymZpMxfp4, sl_d));
-    std::vector<uint8_t> buf_u, buf_d;
-    pack_moe_sliced_weight(up_exps, sl_u, buf_u);
-    pack_moe_sliced_weight(dn_exps, sl_d, buf_d);
-
     auto run_ref = [&](const std::vector<float>& x, const MoeRouteResult& rt, uint32_t M) {
         std::vector<float> out(M * L, 0.0f);
         for (uint32_t m = 0; m < M; ++m) {
@@ -404,114 +409,127 @@ TEST_CASE(g3_emu_latent_moe_mxfp4_decode_and_prefill) {
         return out;
     };
 
-    // 1. M=1 On-Chip Decode with split up/down weight tags (tests multi-heap tag binding!)
-    {
-        auto x_bf = to_bf16(rand_f32(rng, L, -0.8f, 0.8f));
-        auto scores = rand_f32(rng, E, -2.0f, 2.0f);
-        auto bias = rand_f32(rng, E, -0.5f, 0.5f);
-        MoeRoutingParams rp;
-        rp.n_experts = E; rp.top_k = K_top; rp.gating_func = MoeGatingFunc::Sigmoid;
-        rp.normalize_weights = true; rp.weights_scale = 3.16f;
-        auto route = moe_route_tokens(scores.data(), 1u, rp, false, bias.data());
-        auto ref = run_ref(from_bf16(x_bf), route, 1u);
+    for (bool want_lm : {false, true}) {
+        MoeSlicedWeightLayout sl_u, sl_d;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(F, L, E, 4u, 32u, kSymZpMxfp4, sl_u, want_lm));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(L, F, E, 4u, 32u, kSymZpMxfp4, sl_d, want_lm));
+        ASSERT_EQ(sl_u.lane_major, want_lm);
+        ASSERT_EQ(sl_d.lane_major, want_lm);
+        std::vector<uint8_t> buf_u, buf_d;
+        pack_moe_sliced_weight(up_exps, sl_u, buf_u);
+        pack_moe_sliced_weight(dn_exps, sl_d, buf_d);
 
-        std::vector<uint32_t> idx_eu(K_top * 8u, 0u);
-        std::vector<float> w_eu(K_top * 8u, 0.0f);
-        for (uint32_t k = 0; k < K_top; ++k) {
-            idx_eu[k * 8u] = route.expert_ids[k];
-            for (uint32_t j = 0; j < 8u; ++j) w_eu[k * 8u + j] = route.expert_weights[k];
+        // 1. M=1 On-Chip Decode with split up/down weight tags (tests multi-heap tag binding!)
+        {
+            auto x_bf = to_bf16(rand_f32(rng, L, -0.8f, 0.8f));
+            auto scores = rand_f32(rng, E, -2.0f, 2.0f);
+            auto bias = rand_f32(rng, E, -0.5f, 0.5f);
+            MoeRoutingParams rp;
+            rp.n_experts = E; rp.top_k = K_top; rp.gating_func = MoeGatingFunc::Sigmoid;
+            rp.normalize_weights = true; rp.weights_scale = 3.16f;
+            auto route = moe_route_tokens(scores.data(), 1u, rp, false, bias.data());
+            auto ref = run_ref(from_bf16(x_bf), route, 1u);
+
+            std::vector<uint32_t> idx_eu(K_top * 8u, 0u);
+            std::vector<float> w_eu(K_top * 8u, 0.0f);
+            for (uint32_t k = 0; k < K_top; ++k) {
+                idx_eu[k * 8u] = route.expert_ids[k];
+                for (uint32_t j = 0; j < 8u; ++j) w_eu[k * 8u + j] = route.expert_weights[k];
+            }
+
+            LatentMoeOnChipDecodeConfig mc;
+            mc.latent_dim = L; mc.ffn_exp_size = F; mc.n_experts = E; mc.top_k = K_top;
+            mc.group_size = 32u; mc.up_bits = 4u; mc.down_bits = 4u;
+            mc.up_sym_zp = kSymZpMxfp4; mc.down_sym_zp = kSymZpMxfp4;
+            mc.relu_cap_limit = cap;
+            mc.up_sliced = sl_u; mc.down_sliced = sl_d;
+            mc.tag_act = 4; mc.tag_up_weights = 9; mc.tag_down_weights = 16; // Distinct tags!
+            mc.offset_latent_in = 0;
+            mc.offset_top_idx_eu = 0x1000;
+            mc.offset_top_w_eu = 0x2000;
+            mc.offset_exp_act = 0x4000;
+            mc.offset_latent_out = 0x10000;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+            uint16_t msg = 0x18;
+            emit_latent_moe_decode_onchip_4core(cmd, mc, msg);
+            cmd.finalize();
+            auto vr = verify_cmd_buffer(cmd);
+            if (!vr.ok) std::printf("  [G2-FAIL] latent_moe_decode: %s\n", vr.errors[0].c_str());
+            ASSERT_TRUE(vr.ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, 0x20000);
+            emu.alloc_region(9, buf_u.size() + 256u);
+            emu.alloc_region(16, buf_d.size() + 256u);
+            emu.write_region(4, mc.offset_latent_in, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(4, mc.offset_top_idx_eu, idx_eu.data(), idx_eu.size() * 4u);
+            emu.write_region(4, mc.offset_top_w_eu, w_eu.data(), w_eu.size() * 4u);
+            emu.write_region(9, 0, buf_u.data(), buf_u.size());
+            emu.write_region(16, 0, buf_d.data(), buf_d.size());
+
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] latent_moe_decode: %s\n", er.error.c_str());
+            ASSERT_TRUE(er.ok);
+
+            std::vector<uint16_t> got(L);
+            emu.read_region(4, mc.offset_latent_out, got.data(), got.size() * 2u);
+            check_cos(ref, from_bf16(got), 0.999,
+                      want_lm ? "latent_moe_mxfp4_decode_lm" : "latent_moe_mxfp4_decode");
         }
 
-        LatentMoeOnChipDecodeConfig mc;
-        mc.latent_dim = L; mc.ffn_exp_size = F; mc.n_experts = E; mc.top_k = K_top;
-        mc.group_size = 32u; mc.up_bits = 4u; mc.down_bits = 4u;
-        mc.up_sym_zp = kSymZpMxfp4; mc.down_sym_zp = kSymZpMxfp4;
-        mc.relu_cap_limit = cap;
-        mc.up_sliced = sl_u; mc.down_sliced = sl_d;
-        mc.tag_act = 4; mc.tag_up_weights = 9; mc.tag_down_weights = 16; // Distinct tags!
-        mc.offset_latent_in = 0;
-        mc.offset_top_idx_eu = 0x1000;
-        mc.offset_top_w_eu = 0x2000;
-        mc.offset_exp_act = 0x4000;
-        mc.offset_latent_out = 0x10000;
+        // 2. M=7 Prefill Bucketed MXFP4 Latent MoE
+        {
+            const uint32_t M = 7u;
+            auto x_bf = to_bf16(rand_f32(rng, M * L, -0.8f, 0.8f));
+            auto scores = rand_f32(rng, M * E, -2.0f, 2.0f);
+            MoeRoutingParams rp;
+            rp.n_experts = E; rp.top_k = K_top; rp.gating_func = MoeGatingFunc::Sigmoid;
+            rp.normalize_weights = true; rp.weights_scale = 3.16f;
+            auto route = moe_route_tokens(scores.data(), M, rp, false, nullptr);
+            auto ref = run_ref(from_bf16(x_bf), route, M);
 
-        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
-        uint16_t msg = 0x18;
-        emit_latent_moe_decode_onchip_4core(cmd, mc, msg);
-        cmd.finalize();
-        auto vr = verify_cmd_buffer(cmd);
-        if (!vr.ok) std::printf("  [G2-FAIL] latent_moe_decode: %s\n", vr.errors[0].c_str());
-        ASSERT_TRUE(vr.ok);
+            const uint32_t P = M * K_top;
+            uint64_t off = 0;
+            auto aoff = [&](size_t sz) { uint64_t r = off; off = align_up_sz(off + sz, 256u); return r; };
+            LatentMoePrefillConfig pc;
+            pc.M = M; pc.latent_dim = L; pc.ffn_exp_size = F; pc.n_experts = E;
+            pc.group_size = 32u; pc.up_bits = 4u; pc.down_bits = 4u;
+            pc.up_sym_zp = kSymZpMxfp4; pc.down_sym_zp = kSymZpMxfp4;
+            pc.relu_cap_limit = cap;
+            pc.up_sliced = sl_u; pc.down_sliced = sl_d;
+            pc.tag_act = 4; pc.tag_up_weights = 9; pc.tag_down_weights = 16;
+            pc.offset_latent_in = aoff(M * L * 2u);
+            pc.offset_packed_in = aoff(P * L * 2u);
+            pc.offset_packed_act = aoff(P * F * 2u);
+            pc.offset_packed_out = aoff(P * L * 2u);
+            pc.offset_latent_out = aoff(M * L * 2u);
 
-        IsaEmulator emu;
-        emu.alloc_region(4, 0x20000);
-        emu.alloc_region(9, buf_u.size() + 256u);
-        emu.alloc_region(16, buf_d.size() + 256u);
-        emu.write_region(4, mc.offset_latent_in, x_bf.data(), x_bf.size() * 2u);
-        emu.write_region(4, mc.offset_top_idx_eu, idx_eu.data(), idx_eu.size() * 4u);
-        emu.write_region(4, mc.offset_top_w_eu, w_eu.data(), w_eu.size() * 4u);
-        emu.write_region(9, 0, buf_u.data(), buf_u.size());
-        emu.write_region(16, 0, buf_d.data(), buf_d.size());
+            MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+            uint16_t msg = 0x18;
+            emit_latent_moe_prefill_4core(cmd, pc, route, msg);
+            cmd.finalize();
+            auto vr = verify_cmd_buffer(cmd);
+            if (!vr.ok) std::printf("  [G2-FAIL] latent_moe_prefill: %s\n", vr.errors[0].c_str());
+            ASSERT_TRUE(vr.ok);
 
-        auto er = emu.execute(cmd, true);
-        if (!er.ok) std::printf("  [EMU-FAIL] latent_moe_decode: %s\n", er.error.c_str());
-        ASSERT_TRUE(er.ok);
+            IsaEmulator emu;
+            emu.alloc_region(4, off + 4096u);
+            emu.alloc_region(9, buf_u.size() + 256u);
+            emu.alloc_region(16, buf_d.size() + 256u);
+            emu.write_region(4, pc.offset_latent_in, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(9, 0, buf_u.data(), buf_u.size());
+            emu.write_region(16, 0, buf_d.data(), buf_d.size());
 
-        std::vector<uint16_t> got(L);
-        emu.read_region(4, mc.offset_latent_out, got.data(), got.size() * 2u);
-        check_cos(ref, from_bf16(got), 0.999, "latent_moe_mxfp4_decode");
-    }
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] latent_moe_prefill: %s\n", er.error.c_str());
+            ASSERT_TRUE(er.ok);
 
-    // 2. M=7 Prefill Bucketed MXFP4 Latent MoE
-    {
-        const uint32_t M = 7u;
-        auto x_bf = to_bf16(rand_f32(rng, M * L, -0.8f, 0.8f));
-        auto scores = rand_f32(rng, M * E, -2.0f, 2.0f);
-        MoeRoutingParams rp;
-        rp.n_experts = E; rp.top_k = K_top; rp.gating_func = MoeGatingFunc::Sigmoid;
-        rp.normalize_weights = true; rp.weights_scale = 3.16f;
-        auto route = moe_route_tokens(scores.data(), M, rp, false, nullptr);
-        auto ref = run_ref(from_bf16(x_bf), route, M);
-
-        const uint32_t P = M * K_top;
-        uint64_t off = 0;
-        auto aoff = [&](size_t sz) { uint64_t r = off; off = align_up_sz(off + sz, 256u); return r; };
-        LatentMoePrefillConfig pc;
-        pc.M = M; pc.latent_dim = L; pc.ffn_exp_size = F; pc.n_experts = E;
-        pc.group_size = 32u; pc.up_bits = 4u; pc.down_bits = 4u;
-        pc.up_sym_zp = kSymZpMxfp4; pc.down_sym_zp = kSymZpMxfp4;
-        pc.relu_cap_limit = cap;
-        pc.up_sliced = sl_u; pc.down_sliced = sl_d;
-        pc.tag_act = 4; pc.tag_up_weights = 9; pc.tag_down_weights = 16;
-        pc.offset_latent_in = aoff(M * L * 2u);
-        pc.offset_packed_in = aoff(P * L * 2u);
-        pc.offset_packed_act = aoff(P * F * 2u);
-        pc.offset_packed_out = aoff(P * L * 2u);
-        pc.offset_latent_out = aoff(M * L * 2u);
-
-        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
-        uint16_t msg = 0x18;
-        emit_latent_moe_prefill_4core(cmd, pc, route, msg);
-        cmd.finalize();
-        auto vr = verify_cmd_buffer(cmd);
-        if (!vr.ok) std::printf("  [G2-FAIL] latent_moe_prefill: %s\n", vr.errors[0].c_str());
-        ASSERT_TRUE(vr.ok);
-
-        IsaEmulator emu;
-        emu.alloc_region(4, off + 4096u);
-        emu.alloc_region(9, buf_u.size() + 256u);
-        emu.alloc_region(16, buf_d.size() + 256u);
-        emu.write_region(4, pc.offset_latent_in, x_bf.data(), x_bf.size() * 2u);
-        emu.write_region(9, 0, buf_u.data(), buf_u.size());
-        emu.write_region(16, 0, buf_d.data(), buf_d.size());
-
-        auto er = emu.execute(cmd, true);
-        if (!er.ok) std::printf("  [EMU-FAIL] latent_moe_prefill: %s\n", er.error.c_str());
-        ASSERT_TRUE(er.ok);
-
-        std::vector<uint16_t> got(M * L);
-        emu.read_region(4, pc.offset_latent_out, got.data(), got.size() * 2u);
-        check_cos(ref, from_bf16(got), 0.999, "latent_moe_mxfp4_prefill");
+            std::vector<uint16_t> got(M * L);
+            emu.read_region(4, pc.offset_latent_out, got.data(), got.size() * 2u);
+            check_cos(ref, from_bf16(got), 0.999,
+                      want_lm ? "latent_moe_mxfp4_prefill_lm" : "latent_moe_mxfp4_prefill");
+        }
     }
 }
 

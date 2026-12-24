@@ -239,14 +239,30 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
                                          : base + off;
                 const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
                                         : meta.q_offset + off;
-                uint8_t* dst_w = dst + w0 + r * p0;
-                uint16_t* dst_s = reinterpret_cast<uint16_t*>(dst + q + r * qb);
                 const uint8_t* sp = info.data;
-                const size_t total_blks = static_cast<size_t>(nr) * ng_row;
-                for (size_t b = 0; b < total_blks; ++b) {
-                    const uint8_t* blk = sp + b * 17u;
-                    dst_s[b] = f32_to_bf16(e8m0_to_fp32_half(blk[0]));
-                    std::memcpy(dst_w + b * 16u, blk + 1u, 16u);
+                if (sliced && sl.lane_major) {
+                    const size_t n_per_lane = sl.slice_n / kNpuNum;
+                    for (uint32_t i = 0; i < nr; ++i) {
+                        const uint32_t row = r + i;
+                        const size_t lm_idx = (row % kNpuNum) * n_per_lane + (row / kNpuNum);
+                        uint8_t* dst_w = dst + w0 + lm_idx * p0;
+                        uint16_t* dst_s = reinterpret_cast<uint16_t*>(dst + q + lm_idx * qb);
+                        const uint8_t* sp_row = sp + static_cast<size_t>(i) * ng_row * 17u;
+                        for (size_t b = 0; b < ng_row; ++b) {
+                            const uint8_t* blk = sp_row + b * 17u;
+                            dst_s[b] = f32_to_bf16(e8m0_to_fp32_half(blk[0]));
+                            std::memcpy(dst_w + b * 16u, blk + 1u, 16u);
+                        }
+                    }
+                } else {
+                    uint8_t* dst_w = dst + w0 + r * p0;
+                    uint16_t* dst_s = reinterpret_cast<uint16_t*>(dst + q + r * qb);
+                    const size_t total_blks = static_cast<size_t>(nr) * ng_row;
+                    for (size_t b = 0; b < total_blks; ++b) {
+                        const uint8_t* blk = sp + b * 17u;
+                        dst_s[b] = f32_to_bf16(e8m0_to_fp32_half(blk[0]));
+                        std::memcpy(dst_w + b * 16u, blk + 1u, 16u);
+                    }
                 }
                 continue;
             }
