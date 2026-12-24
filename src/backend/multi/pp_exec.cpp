@@ -89,6 +89,35 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
         R(l.moe.shexp_gate_inp_w);
     }
 
+    if (l.is_hc) {
+        auto remap_hc = [&](MatchedHcMix& hm) {
+            if (!hm.active) return;
+            R(hm.w_norm);
+            R(hm.w_down);
+            R(hm.w_inject);
+            R(hm.w_down_inject);
+            R(hm.w_up);
+        };
+        remap_hc(l.hc_attn);
+        remap_hc(l.hc_ffn);
+    }
+    if (l.ple.active) {
+        R(l.ple.ple_key);
+        R(l.ple.ple_value);
+        R(l.ple.ple_norm_key);
+        R(l.ple.ple_norm_query);
+        R(l.ple.ple_norm_conv);
+        R(l.ple.ple_conv1d);
+        R(l.ple.ple_conv_states_all);
+    }
+    if (l.qsa.active) {
+        R(l.qsa.index_q_proj);
+        R(l.qsa.index_q_norm);
+        R(l.qsa.index_k_proj);
+        R(l.qsa.index_k_norm);
+        R(l.qsa.idx_cache);
+    }
+
     // Recompute local sharded dimensions from the rank's synthetic tensor shapes.
     if (!l.is_gdn) {
         if (l.wo && l.head_dim > 0) {
@@ -101,9 +130,14 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
         if (l.gdn_wout && l.gdn_head_dim > 0) {
             l.gdn_num_v_heads = static_cast<uint32_t>(l.gdn_wout->ne[0]) / l.gdn_head_dim;
         }
-        if (l.gdn_wqkv && l.gdn_head_dim > 0) {
+        const uint32_t v_dim = l.gdn_num_v_heads * l.gdn_head_dim;
+        if (l.gdn_wqkv_z && l.gdn_head_dim > 0) {
+            const uint32_t qkvz_dim = static_cast<uint32_t>(l.gdn_wqkv_z->ne[1]);
+            if (qkvz_dim > 2u * v_dim) {
+                l.gdn_num_k_heads = ((qkvz_dim - 2u * v_dim) / 2u) / l.gdn_head_dim;
+            }
+        } else if (l.gdn_wqkv && l.gdn_head_dim > 0) {
             const uint32_t conv_dim = static_cast<uint32_t>(l.gdn_wqkv->ne[1]);
-            const uint32_t v_dim = l.gdn_num_v_heads * l.gdn_head_dim;
             if (conv_dim > v_dim) {
                 l.gdn_num_k_heads = ((conv_dim - v_dim) / 2u) / l.gdn_head_dim;
             }
@@ -802,6 +836,13 @@ MatchedLlmGraph remap_matched_graph_for_rank(const MatchedLlmGraph& g,
         out.output_norm_w = remap_tensor_for_rank(g.output_norm_w, rank);
         out.lm_head_w = remap_tensor_for_rank(g.lm_head_w, rank);
         out.lm_head_b = remap_tensor_for_rank(g.lm_head_b, rank);
+        if (out.hc_head.active) {
+            out.hc_head.w_norm = remap_tensor_for_rank(g.hc_head.w_norm, rank);
+            out.hc_head.w_down = remap_tensor_for_rank(g.hc_head.w_down, rank);
+            out.hc_head.w_inject = remap_tensor_for_rank(g.hc_head.w_inject, rank);
+            out.hc_head.w_down_inject = remap_tensor_for_rank(g.hc_head.w_down_inject, rank);
+            out.hc_head.w_up = remap_tensor_for_rank(g.hc_head.w_up, rank);
+        }
         if (out.lm_head_w) {
             out.vocab_size = static_cast<uint32_t>(out.lm_head_w->ne[1]);
         }
@@ -831,22 +872,35 @@ void sync_host_batch_to_sub_ctx(const BackendContext& parent, BackendContext& su
     sub.host_rep_n_buf = parent.host_rep_n_buf;
     sub.host_tok_ids_buf = parent.host_tok_ids_buf;
     sub.llm_rope_table = parent.llm_rope_table;
+    sub.qsa_rope_table = parent.qsa_rope_table;
 }
 
 ggml_status execute_multi_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g) {
     if (!ctx.dev_ctx || !ctx.dev_ctx->is_multi_virtual || g.layers.empty()) {
         return GGML_STATUS_FAILED;
     }
-    if (g.has_hc) return GGML_STATUS_FAILED;
 
     BufferContext* wbuf_virt = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf_virt || !wbuf_virt->multi) return GGML_STATUS_FAILED;
     wbuf_virt->multi->finalize_layout();
+    if (g.has_hc && wbuf_virt->multi->mode != MultiChipMode::Tp) {
+        return GGML_STATUS_FAILED;
+    }
 
     for (const auto& l : g.layers) {
         if (!l.is_gdn && l.k_cache && l.k_cache->buffer) {
             if (auto* kb = find_buffer(l.k_cache->buffer); kb && kb->multi && !kb->multi->finalized) {
                 kb->multi->finalize_layout();
+            }
+        }
+        if (l.qsa.active && l.qsa.idx_cache && l.qsa.idx_cache->buffer) {
+            if (auto* ib = find_buffer(l.qsa.idx_cache->buffer); ib && ib->multi && !ib->multi->finalized) {
+                ib->multi->finalize_layout();
+            }
+        }
+        if (l.ple.active && l.ple.ple_conv_states_all && l.ple.ple_conv_states_all->buffer) {
+            if (auto* pb = find_buffer(l.ple.ple_conv_states_all->buffer); pb && pb->multi && !pb->multi->finalized) {
+                pb->multi->finalize_layout();
             }
         }
     }

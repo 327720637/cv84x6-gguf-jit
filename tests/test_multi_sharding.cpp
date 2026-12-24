@@ -88,9 +88,35 @@ TEST_CASE(classify_tp_weights_full_and_ffn_only) {
     // Cache classification
     const int64_t ne_kv[4] = {1024, 2048, 1, 1};
     const int64_t ne_ssm[4] = {524288, 1, 1, 1};
+    const int64_t ne_ple_r[4] = {8192, 9, 1, 1};
+    const int64_t ne_idx[4] = {256, 2048, 1, 1};
     ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l3", ne_kv, 2, false) == TensorShardKind::KvHeadSplit);
     ASSERT_TRUE(classify_tp_cache_tensor("cache_s_l0", ne_ssm, 2, false) == TensorShardKind::GdnStateSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_r_l0", ne_ssm, 2, false) == TensorShardKind::GdnStateSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_ple_r_l1", ne_ple_r, 2, false) == TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_idx_k_l3", ne_idx, 2, false) == TensorShardKind::Replicated);
     ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l3", ne_kv, 2, true) == TensorShardKind::Replicated);
+
+    // Merged HC/GDN/MoE topology tensor classification
+    const int64_t ne_qkvz[4] = {2048, 12288, 1, 1};
+    const int64_t ne_ba[4] = {2048, 64, 1, 1};
+    const int64_t ne_gu_exps[4] = {2048, 1024, 256, 1};
+    const int64_t ne_hc[4] = {8192, 68, 1, 1};
+    const int64_t ne_ple_k[4] = {2048, 8192, 1, 1};
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_qkv_gate.weight", GGML_TYPE_Q4_K, ne_qkvz, 2, false, true) ==
+                TensorShardKind::GdnQkvZSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ssm_beta_alpha.weight", GGML_TYPE_Q8_0, ne_ba, 2, false, true) ==
+                TensorShardKind::GdnBetaAlphaSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q4_K, ne_gu_exps, 2, false, true) ==
+                TensorShardKind::GateUpExpsSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.hc_attn_down_inject.weight", GGML_TYPE_Q8_0, ne_hc, 2, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.1.ple_key.weight", GGML_TYPE_Q4_K, ne_ple_k, 2, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_qkv_gate.weight", GGML_TYPE_Q4_K, ne_qkvz, 2, true, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q4_K, ne_gu_exps, 2, true, true) ==
+                TensorShardKind::GateUpExpsSplit);
 }
 
 TEST_CASE(extract_row_k_slice_dense_and_quantized) {

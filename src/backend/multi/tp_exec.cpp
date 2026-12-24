@@ -434,6 +434,8 @@ void fill_tp_dense_layer_cfg(const BackendContext& sc,
     tcfg.weights = woff;
 }
 
+} // namespace
+
 // Publish sharded BF16 logits residing in each multi_sub_ctxs[r]->logits_ion ([n_rows, V/N]).
 void publish_tp_sharded_logits(BackendContext& ctx,
                                MultiDeviceGroup& group,
@@ -569,6 +571,8 @@ void publish_tp_sharded_logits(BackendContext& ctx,
         }
     }
 }
+
+namespace {
 
 // Run sharded OutputHead (V/N per rank) on pre-collected [n_rows, H] BF16 hidden rows in parallel.
 void run_tp_sharded_prefill_head(BackendContext& ctx,
@@ -3030,7 +3034,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 };
                 double gdn_full_us = 0.0, gdn_qkvz_us = 0.0, gdn_core_us = 0.0, gdn_out_us = 0.0;
                 double fa_full_us = 0.0, fa_qkv_us = 0.0, fa_gqa_tp2_us = 0.0, fa_out_us = 0.0;
-                double rtk_us = 0.0, moe_r_us = 0.0, moe_sh_us = 0.0, resn_us = 0.0, head_us = 0.0;
+                double rtk_us = 0.0, moe_r_us = 0.0, moe_sh_us = 0.0, moe_joint_us = 0.0;
+                double moe_p1_t_us = 0.0, moe_p2_t_us = 0.0, resn_us = 0.0, head_us = 0.0;
                 if (gdn_i < n_layers) {
                     gdn_full_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                         auto tcfg = make_tcfg(r, gdn_i);
@@ -3225,6 +3230,59 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         emit_moe_ffn_decode_onchip_4core(cmd, omc, m);
                     }, 10));
                     moe_sh_us = std::max(0.0, moe_full_us - moe_r_us);
+                    moe_joint_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        const uint64_t moe_base = pl.neuron_layout.total_bytes;
+                        auto rtk = make_router_topk(rank_g[r], *rs[r].aux, moe_i, pl.neuron_layout);
+                        rtk.M = 1u; rtk.tag_scratch = kTagActNeuron;
+                        rtk.offset_router_scores = moe_base + pl.moe_scratch.total_bytes;
+                        rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
+                        rtk.offset_top_w_eu = rtk.offset_router_scores + pl.score_bytes;
+                        rtk.emit_end_barrier = true;
+                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers_ptr->moe_w[moe_i],
+                                                   pl.neuron_layout, pl.moe_scratch, rtk, p2_tn, r == 0u);
+                        emit_moe_routed_rows(cmd, rtk, omc, m);
+                    }, 10));
+                    moe_p1_t_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        const auto& mw = rs[r].layers_ptr->moe_w[moe_i];
+                        const uint32_t k_exp = rank_g[r].layers[moe_i].moe.top_k;
+                        const uint32_t e_ffn = rank_g[r].layers[moe_i].moe.ffn_exp_size;
+                        const uint64_t moe_base = pl.neuron_layout.total_bytes;
+                        for (uint32_t s = 0; s < k_exp; ++s) {
+                            Dq2FusedSwiGluConfig fsg;
+                            fsg.M = 1u; fsg.K = rank_g[r].hidden_size; fsg.N = e_ffn;
+                            fsg.group_size = mw.group_size; fsg.gate_bits = mw.gate_bits; fsg.up_bits = mw.up_bits;
+                            fsg.gate_sym_zp_bf16 = mw.gate_sym_zp; fsg.up_sym_zp_bf16 = mw.up_sym_zp;
+                            fsg.tag_input = kTagActNeuron; fsg.offset_input = pl.neuron_layout.norm;
+                            fsg.tag_output = kTagActNeuron; fsg.offset_output = moe_base + pl.moe_scratch.packed_swiglu + s * e_ffn * 2ULL;
+                            fsg.tag_weight = kTagLayerWeights; fsg.tag_scale_zp = kTagLayerWeights;
+                            fsg.offset_gate_w = mw.gate_sliced.w0_base; fsg.offset_gate_q = mw.gate_sliced.q_base;
+                            fsg.offset_up_w = mw.up_sliced.w0_base; fsg.offset_up_q = mw.up_sliced.q_base;
+                            fsg.emit_barriers = false;
+                            emit_dq2_fused_swiglu_4core(cmd, fsg);
+                        }
+                        cmd.emit_all_cores_barrier(m++);
+                    }, 10));
+                    moe_p2_t_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        const auto& mw = rs[r].layers_ptr->moe_w[moe_i];
+                        const uint32_t k_exp = rank_g[r].layers[moe_i].moe.top_k;
+                        const uint32_t e_ffn = rank_g[r].layers[moe_i].moe.ffn_exp_size;
+                        const uint64_t moe_base = pl.neuron_layout.total_bytes;
+                        for (uint32_t s = 0; s < k_exp; ++s) {
+                            Dq2MatMulConfig mm;
+                            mm.M = 1u; mm.K = e_ffn; mm.N = rank_g[r].hidden_size;
+                            mm.group_size = mw.group_size; mm.weight_bits = mw.down_bits; mm.sym_zp_bf16 = mw.down_sym_zp;
+                            mm.tag_input = kTagActNeuron; mm.offset_input = moe_base + pl.moe_scratch.packed_swiglu + s * e_ffn * 2ULL;
+                            mm.tag_output = kTagActNeuron; mm.offset_output = pl.neuron_layout.proj_tmp;
+                            mm.tag_weight = kTagLayerWeights; mm.offset_weight = mw.down_sliced.w0_base;
+                            mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = mw.down_sliced.q_base;
+                            mm.emit_barriers = false;
+                            emit_dq2_matmul_4core(cmd, mm);
+                        }
+                        cmd.emit_all_cores_barrier(m++);
+                    }, 10));
                 }
                 head_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                     const auto& rg = rank_g[r];
@@ -3254,13 +3312,13 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                              "[cv84x6-tp-c2c-probe] kv_bkt=%u p2tn=%u | noop=%.1fus | 80xC2C_AR=%.1fus(%.2f/AR) | "
                              "gdn=%.1fus(qkvz=%.1f core=%.1f out=%.1f x%zu=%.2fms) | "
                              "fa=%.1fus(qkv=%.1f gqa=%.1f out=%.1f x%zu=%.2fms) | "
-                             "resn=%.1fus rtk=%.1fus moe_r=%.1fus shexp=%.1fus(x%zu=%.2fms) | "
+                             "resn=%.1fus rtk=%.1fus moe_r=%.1fus shexp=%.1fus joint=%.1fus(p1t=%.1f p2t=%.1f x%zu=%.2fms) | "
                              "head=%.1fus | sum=%.2fms\n",
                              (*plans)[0].kv_bucket, p2_tn, noop_us, ar80_us, ar80_us / 80.0,
                              gdn_full_us, gdn_qkvz_us, gdn_core_us, gdn_out_us, n_gdn, gdn_full_us * n_gdn / 1000.0,
                              fa_full_us, fa_qkv_us, fa_gqa_tp2_us, fa_out_us, n_fa, fa_full_us * n_fa / 1000.0,
-                             resn_us, rtk_us, moe_r_us, moe_sh_us, n_layers,
-                             (resn_us + rtk_us + moe_r_us + moe_sh_us) * n_layers / 1000.0,
+                             resn_us, rtk_us, moe_r_us, moe_sh_us, moe_joint_us, moe_p1_t_us, moe_p2_t_us, n_layers,
+                             (resn_us + moe_joint_us) * n_layers / 1000.0,
                              head_us, sum_ms);
             }
             ctx.stats.llm_fused_calls++;
@@ -5151,6 +5209,17 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                 dl.gdn_replay_n_pend = sl.gdn_replay_n_pend;
                 dl.gdn_rep_n = sl.gdn_rep_n;
                 dl.gdn_rep_cols = sl.gdn_rep_cols;
+                if (dl.qsa.active) {
+                    dl.qsa.idx_k_idxs = sl.qsa.idx_k_idxs;
+                    dl.qsa.pool_cells = sl.qsa.pool_cells;
+                    dl.qsa.pool_idxs = sl.qsa.pool_idxs;
+                    dl.qsa.pool_mask = sl.qsa.pool_mask;
+                    dl.qsa.tail_idxs = sl.qsa.tail_idxs;
+                    dl.qsa.new_pool_idxs = sl.qsa.new_pool_idxs;
+                    dl.qsa.new_pool_rep = sl.qsa.new_pool_rep;
+                    dl.qsa.new_pool_pos = sl.qsa.new_pool_pos;
+                    dl.qsa.rope = sl.qsa.rope;
+                }
                 dl.layer_out = sl.layer_out;
             }
         }
@@ -5180,6 +5249,9 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
     }
     const auto& rank_g = gc.rank_g;
 
+    if (g.has_hc) {
+        return execute_tp_hc(ctx, *group, g, rank_g, ffn_only);
+    }
     if (g.has_moe) {
         return execute_tp_moe(ctx, *group, g, rank_g, ffn_only);
     }
