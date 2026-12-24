@@ -193,7 +193,7 @@ python3 tools/convert_campplus_to_gguf.py \
 | `GGML_BACKEND_PATH` | `.deb` 安装后默认 `/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` | 指向 `libggml-cv84x6.so` 的绝对路径（`.deb` 下 `sd-*` 包装器自动路由至 `libexec/sd/lib/libggml-cv84x6.so`；用户显式指定外部测试 `.so` 时原样透传） |
 | `LLAMA_CACHE` | `.deb` 安装后默认 `/data/llama-data` | `llama.cpp` 使用 `-hf` / `-mu` 自动拉取 GGUF 模型的默认本地缓存目录 |
 | `CV84X6_CORE_LIST` | 未设（4 核 `0,1,2,3`） | 运行时指定物理绑核与核宽，如 `3`（1 核）、`0,1` / `2,3`（2 核）、`0,1,2,3`（4 核）；非法配置强报错不静默回退 CPU |
-| `CV84X6_MULTI_MODE` | `auto`（单卡关闭） | 多卡协同模式：`tp`（张量并行，支持硬件 C2C 单发射融合）、`pp`（流水线微批并行），用于双芯/多芯推理 |
+| `CV84X6_MULTI_MODE` | `none`（默认关闭） | 多卡协同模式：`tp`（张量并行，支持硬件 C2C 单发射融合）、`pp`（流水线微批并行），用于双芯/多芯推理 |
 | `CV84X6_C2C_ALLREDUCE` | `auto` | 双芯 `TP=2` 硬件 CDMA C2C AllReduce 开关：`auto`（检测到 C2C 拓扑自动启用，否则无感回退 `DeviceLink`）、`1`（强制开启）、`0`（强制走 Host/DirectMmap 对照） |
 | `CV84X6_POISON_ION_MIB` | `0`（关闭） | 开发/验收期脏显存投毒自检（如设 `1024` 在分配 ION 前写入 NaN 载荷验证零未初始化读取）；生产基准测试保持关闭 |
 | `CV84X6_GDN_FP32_STATE` | `0`（BF16 持久态） | 设为 `1` 将 GDN 持久 DDR 状态强制切回 FP32（用于精度对照排查） |
@@ -211,7 +211,7 @@ tests/            22 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 
 tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审脚本与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
-VERSION           唯一版本源（SemVer，当前 1.2.0）
+VERSION           唯一版本源（SemVer，当前 1.2.1）
 packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、24 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
 AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
