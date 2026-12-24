@@ -1,5 +1,6 @@
 """Exercise G7 failure modes without a board or elevated privileges."""
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -140,6 +141,121 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(check("host_mock", [host])["host_mock_matched"], 1)
         with self.assertRaises(ValueError):
             check("host_mock", [host.replace("llm_fused=0", "llm_fused=1")])
+
+    def test_ion_poison_log_matching(self):
+        stats_line = (
+            "[cv84x6-ggml-stats] graphs=1 llm_fused=1 mtp_fused=0 vit_fused=0 "
+            "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=0 multi_fullnet=1"
+        )
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            work = Path(root).resolve()
+            shutil.copy2(TOOLS / "check_ggml_stats.py", work / "check_ggml_stats.py")
+            script = work / SMOKE.name
+            mbox = work / "mbox"
+            ion = work / "ion"
+            model = work / "dummy.gguf"
+            poison_line_file = work / "poison_line.txt"
+            fake_bin = work / "bin"
+            fake_bin.mkdir()
+
+            mbox.write_text("mbox: started=1 degraded=0 fails=0\n")
+            ion.write_text("npu heap size:100 bytes, used:0 bytes\n")
+            model.write_bytes(b"GGUF")
+
+            llama_cli = fake_bin / "llama-cli"
+            llama_cli.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "{stats_line}" >&2\n'
+                'if [[ -n "${CV84X6_POISON_ION_MIB:-}" ]]; then\n'
+                f'    cat "{poison_line_file}" >&2\n'
+                "fi\n"
+                'printf "deterministic answer\\n"\n'
+            )
+            llama_cli.chmod(0o700)
+
+            llama_ppl = fake_bin / "llama-perplexity"
+            llama_ppl.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "{stats_line}"\n'
+                'printf "Final estimate: PPL = 10.50\\n"\n'
+            )
+            llama_ppl.chmod(0o700)
+
+            llama_bench = fake_bin / "llama-bench"
+            llama_bench.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "{stats_line}"\n'
+                'printf "| dummy | pp512 | 120.00 ± 0.00 |\\n"\n'
+                'printf "| dummy | tg128 | 25.00 ± 0.00 |\\n"\n'
+            )
+            llama_bench.chmod(0o700)
+
+            llama_batched = fake_bin / "llama-batched-bench"
+            llama_batched.write_text(
+                "#!/usr/bin/env bash\n"
+                "set -euo pipefail\n"
+                f'printf "%s\\n" "{stats_line}"\n'
+                'printf "| 128 | 32 | 8 | 1 | 1.0 | 2.0 | 3.0 | 4.0 | 5.0 | 6.0 | 7.0 |\\n"\n'
+            )
+            llama_batched.chmod(0o700)
+
+            source = SMOKE.read_text().replace("/dev/bm-tpu* /dev/bm-sophon*", "/dev/null")
+            source = source.replace("run_sudo cat /proc/bmtpu/mbox_info", f'cat "{mbox}"')
+            source = source.replace(
+                "run_sudo cat /sys/kernel/debug/ion/cvi_npu_heap_dump/summary",
+                f'cat "{ion}"',
+            )
+            source = source.replace(
+                'PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
+                f'PATH="{fake_bin}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"',
+            )
+            source = source.replace(
+                'bash -lc "set -euo pipefail; ${cmd}"',
+                'bash -c "set -euo pipefail; ${cmd}"',
+            )
+            script.write_text(source)
+
+            common_args = (
+                "--allow-skip-g7a",
+                "--skip-deb-lifecycle",
+                "--poison-mib", "1024",
+                "--model-hybrid", str(model),
+                "--work-dir", str(work),
+            )
+
+            # Multi-device format (dev=0 and multi-digit dev) and legacy single-device format must pass.
+            for line in (
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=12 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION with 0x7FFF7FFF\n",
+            ):
+                poison_line_file.write_text(line)
+                result = subprocess.run(
+                    ["bash", script, *common_args],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    timeout=20,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, f"expected PASS for {line!r}, got:\n{result.stdout}")
+                self.assertIn("ALL RELEASE EVB SMOKE GATES PASSED", result.stdout)
+
+            # Missing evidence, mismatched poison size, or malformed device tag must fail.
+            for bad_line in (
+                "",
+                "[cv84x6-ggml] poisoned and released 512 MiB ION on dev=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 10240 MiB ION on dev=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=abc with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x00000000\n",
+            ):
+                poison_line_file.write_text(bad_line)
+                out = self.rejected(script, *common_args)
+                self.assertIn("no evidence of ION poisoning", out)
 
 
 if __name__ == "__main__":
