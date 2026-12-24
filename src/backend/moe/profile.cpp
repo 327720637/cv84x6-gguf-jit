@@ -156,6 +156,233 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
                      pure_moe_r_us, n_layers, pure_moe_r_us * n_layers / 1000.0,
                      pure_shexp_us, n_layers, pure_shexp_us * n_layers / 1000.0,
                      pure_head_us, launch_ovh_us, launch_ovh_us / 1000.0);
+
+        if (env_int("CV84X6_MOE_WATERFALL", 0) >= 3) {
+            size_t gdn_i = n_layers, fa_i = n_layers;
+            for (size_t i = 0; i < n_layers; ++i) {
+                if (g.layers[i].is_gdn && gdn_i == n_layers) gdn_i = i;
+                if (!g.layers[i].is_gdn && fa_i == n_layers) fa_i = i;
+            }
+            auto sub_pure = [&](double raw) { return std::max(0.0, raw - launch_ovh_us); };
+            if (gdn_i < n_layers) {
+                auto cb0 = make_cb();
+                cb0.fa_n_streams = 1u;
+                cb0.gdn_n_seqs = state.gdn_n_seqs;
+                cb0.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
+                cb0.gdn_rec_slot_stride = state.gdn_rec_slot_bytes;
+                TransformerLayerConfig tcfg;
+                fill_moe_attn_layer_cfg(ctx, g, gdn_i, 1u, plan->kv_bucket, batch.max_seq,
+                                        layers.n_heads, layers.n_kv_heads, layers.head_dim, layers.rotary_dim,
+                                        plan->neuron_layout, plan->rope_layout, wbuf0, batch.kv_buf, batch.rec_buf,
+                                        aux, gdn_conv4_layer_offs[gdn_i], cb0, tcfg);
+                tcfg.gdn_conv_w_tag = 13u;
+                tcfg.weights.conv_w = aux.layers[gdn_i].gdn_conv_w_off;
+                tcfg.skip_start_barrier = false;
+
+                auto run_tcfg = [&](auto fn, int reps) {
+                    MultiCoreCmdBuffer c(rt->topology());
+                    uint16_t m = 0x18;
+                    fn(c, m);
+                    c.finalize();
+                    return sub_pure(bench_cmd(c, brq, reps));
+                };
+                const double gdn_full = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    emit_transformer_attn_and_resnorm_4core(c, tcfg, m);
+                }, 10);
+                const double gdn_rms = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    RmsNormConfig rn;
+                    rn.M = 1u; rn.hidden = g.hidden_size; rn.eps = tcfg.rms_eps;
+                    rn.tag_input = kTagActNeuron; rn.offset_input = plan->neuron_layout.proj_tmp;
+                    rn.tag_weight = kTagLayerWeights; rn.offset_weight = tcfg.weights.attn_norm_w;
+                    rn.tag_output = kTagActNeuron; rn.offset_output = plan->neuron_layout.norm;
+                    rn.emit_end_barrier = true; rn.barrier_msg_id = m++;
+                    emit_rmsnorm_4core(c, rn);
+                }, 20);
+                const uint32_t gdn_key_dim = tcfg.gdn_num_k_heads * tcfg.gdn_head_dim;
+                const uint32_t gdn_val_dim = tcfg.gdn_num_v_heads * tcfg.gdn_head_dim;
+                const uint32_t gdn_conv_dim = 2u * gdn_key_dim + gdn_val_dim;
+                const double gdn_qkvz = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    Dq2MultiMatMulConfig multi;
+                    multi.M = 1u; multi.K = g.hidden_size;
+                    multi.tag_input = kTagActNeuron; multi.offset_input = plan->neuron_layout.norm;
+                    multi.emit_barriers = false;
+                    multi.projs = {
+                        {gdn_conv_dim, tcfg.quant.group_size, tcfg.quant.qkv_bits, false,
+                         kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                         plan->neuron_layout.gdn_qkv, tcfg.weights.qkv_q, tcfg.weights.qkv_w, kSlotGdnQkvProj,
+                         false, 9, 0, 0, 0, tcfg.quant.qkv_sym_zp},
+                        {gdn_val_dim, tcfg.quant.group_size, tcfg.quant.z_bits, false,
+                         kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                         plan->neuron_layout.gdn_z, tcfg.weights.z_q, tcfg.weights.z_w, kSlotGdnZProj,
+                         false, 9, 0, 0, 0, tcfg.quant.z_sym_zp},
+                    };
+                    emit_dq2_multi_matmul_4core(c, multi);
+                    c.emit_all_cores_barrier(m++);
+                }, 10);
+                const double gdn_ab = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    if (tcfg.gdn_alpha_is_bf16) {
+                        Bf16MatMulConfig mm;
+                        mm.M = 1u; mm.K = g.hidden_size; mm.N = tcfg.gdn_num_v_heads;
+                        mm.tag_input = kTagActNeuron; mm.offset_input = plan->neuron_layout.norm;
+                        mm.tag_output = kTagActNeuron; mm.offset_output = plan->neuron_layout.gdn_alpha;
+                        mm.tag_weight = tcfg.gdn_aux_bf16_tag; mm.offset_weight = tcfg.weights.alpha_w;
+                        mm.emit_barriers = false;
+                        emit_bf16_matmul_4core(c, mm);
+                    }
+                    if (tcfg.gdn_beta_is_bf16) {
+                        Bf16MatMulConfig mm;
+                        mm.M = 1u; mm.K = g.hidden_size; mm.N = tcfg.gdn_num_v_heads;
+                        mm.tag_input = kTagActNeuron; mm.offset_input = plan->neuron_layout.norm;
+                        mm.tag_output = kTagActNeuron; mm.offset_output = plan->neuron_layout.gdn_beta;
+                        mm.tag_weight = tcfg.gdn_aux_bf16_tag; mm.offset_weight = tcfg.weights.beta_w;
+                        mm.emit_barriers = false;
+                        emit_bf16_matmul_4core(c, mm);
+                    }
+                    c.emit_all_cores_barrier(m++);
+                }, 20);
+                const double gdn_core = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    GdnCoreConfig gdn;
+                    gdn.M = 1u; gdn.num_k_heads = tcfg.gdn_num_k_heads; gdn.num_v_heads = tcfg.gdn_num_v_heads;
+                    gdn.head_dim = tcfg.gdn_head_dim; gdn.conv_kernel = tcfg.gdn_conv_kernel; gdn.rms_eps = tcfg.rms_eps;
+                    gdn.tag_act = kTagActNeuron;
+                    gdn.offset_qkv = plan->neuron_layout.gdn_qkv; gdn.offset_z = plan->neuron_layout.gdn_z;
+                    gdn.offset_alpha = plan->neuron_layout.gdn_alpha; gdn.offset_beta = plan->neuron_layout.gdn_beta;
+                    gdn.offset_conv_buf = plan->neuron_layout.gdn_conv_buf; gdn.offset_qkv_act = plan->neuron_layout.gdn_qkv_act;
+                    gdn.offset_gb_buf = plan->neuron_layout.gdn_gb_buf; gdn.offset_o_buf = plan->neuron_layout.gdn_o_buf;
+                    gdn.offset_out = plan->neuron_layout.attn_out;
+                    gdn.tag_weights = kTagLayerWeights; gdn.tag_conv_w = tcfg.gdn_conv_w_tag;
+                    gdn.offset_conv_w = tcfg.weights.conv_w; gdn.offset_neg_a = tcfg.weights.neg_a;
+                    gdn.offset_dt_bias = tcfg.weights.dt_bias; gdn.offset_ssm_norm = tcfg.weights.ssm_norm_w;
+                    gdn.tag_conv_state = kTagGdnConvState; gdn.tag_rec_state = kTagGdnRecState;
+                    gdn.offset_conv_state = tcfg.gdn_conv_layer_offset; gdn.offset_rec_state = tcfg.gdn_rec_layer_offset;
+                    gdn.offset_wy_const = plan->neuron_layout.gdn_wy_const;
+                    gdn.n_seqs = tcfg.gdn_n_seqs;
+                    gdn.conv_state_slot_stride = tcfg.gdn_conv_slot_stride;
+                    gdn.rec_state_slot_stride = tcfg.gdn_rec_slot_stride;
+                    gdn.rec_state_bf16 = tcfg.gdn_rec_state_bf16;
+                    gdn.emit_end_barrier = true; gdn.barrier_msg_id = m++;
+                    emit_gdn_core_4core(c, gdn);
+                }, 10);
+                const double gdn_out = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    Dq2MatMulConfig mm;
+                    mm.M = 1u; mm.K = gdn_val_dim; mm.N = g.hidden_size;
+                    mm.group_size = tcfg.quant.group_size; mm.weight_bits = tcfg.quant.ssm_out_bits;
+                    mm.sym_zp_bf16 = tcfg.quant.ssm_out_sym_zp;
+                    mm.tag_input = kTagActNeuron; mm.offset_input = plan->neuron_layout.attn_out;
+                    mm.tag_output = kTagActNeuron; mm.offset_output = plan->neuron_layout.proj_tmp;
+                    mm.tag_weight = kTagLayerWeights; mm.offset_weight = tcfg.weights.ssm_out_w;
+                    mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = tcfg.weights.ssm_out_q;
+                    mm.emit_barriers = false;
+                    emit_dq2_matmul_4core(c, mm);
+                    c.emit_all_cores_barrier(m++);
+                }, 10);
+                const double gdn_resn = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    ResidualRmsNormConfig rrn;
+                    rrn.M = 1u; rrn.hidden = g.hidden_size; rrn.eps = g.layers[gdn_i].ffn_norm_eps;
+                    rrn.tag_a = kTagActNeuron; rrn.tag_b = kTagActNeuron;
+                    rrn.tag_weight = kTagLayerWeights;
+                    rrn.tag_hidden_out = kTagActNeuron; rrn.tag_norm_out = kTagActNeuron;
+                    rrn.offset_a = plan->neuron_layout.proj_tmp; rrn.offset_b = plan->neuron_layout.proj_tmp;
+                    rrn.offset_weight = tcfg.weights.ffn_norm_w;
+                    rrn.offset_hidden_out = plan->neuron_layout.proj_tmp; rrn.offset_norm_out = plan->neuron_layout.norm;
+                    rrn.emit_end_barrier = true; rrn.barrier_msg_id = m++;
+                    emit_residual_rmsnorm_4core(c, rrn);
+                }, 20);
+                std::fprintf(stderr,
+                             "[cv84x6-moe-wf3-gdn] x%zu: full=%.1fus(%.2fms) | rms=%.1fus qkv+z=%.1fus "
+                             "a+b=%.1fus gdn_core=%.1fus ssm_out=%.1fus resnorm=%.1fus (sum=%.1fus)\n",
+                             batch.n_gdn_layers, gdn_full, gdn_full * batch.n_gdn_layers / 1000.0,
+                             gdn_rms, gdn_qkvz, gdn_ab, gdn_core, gdn_out, gdn_resn,
+                             gdn_rms + gdn_qkvz + gdn_ab + gdn_core + gdn_out + gdn_resn);
+            }
+            if (fa_i < n_layers) {
+                auto cb0 = make_cb();
+                cb0.fa_n_streams = 1u;
+                TransformerLayerConfig tcfg;
+                fill_moe_attn_layer_cfg(ctx, g, fa_i, 1u, plan->kv_bucket, batch.max_seq,
+                                        layers.n_heads, layers.n_kv_heads, layers.head_dim, layers.rotary_dim,
+                                        plan->neuron_layout, plan->rope_layout, wbuf0, batch.kv_buf, batch.rec_buf,
+                                        aux, gdn_conv4_layer_offs[fa_i], cb0, tcfg);
+                tcfg.skip_start_barrier = false;
+                auto run_tcfg = [&](auto fn, int reps) {
+                    MultiCoreCmdBuffer c(rt->topology());
+                    uint16_t m = 0x18;
+                    fn(c, m);
+                    c.finalize();
+                    return sub_pure(bench_cmd(c, brq, reps));
+                };
+                const size_t n_fa = n_layers - batch.n_gdn_layers;
+                const uint32_t q_dim = tcfg.n_heads * tcfg.head_dim;
+                const uint32_t q_proj_dim = tcfg.attn_output_gate ? (q_dim * 2u) : q_dim;
+                const uint32_t kv_dim = tcfg.n_kv_heads * tcfg.head_dim;
+                const double fa_full = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    emit_transformer_attn_and_resnorm_4core(c, tcfg, m);
+                }, 10);
+                const double fa_qkv = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    Dq2MultiMatMulConfig multi;
+                    multi.M = 1u; multi.K = g.hidden_size;
+                    multi.tag_input = kTagActNeuron; multi.offset_input = plan->neuron_layout.norm;
+                    multi.emit_barriers = false;
+                    multi.projs = {
+                        {q_proj_dim, tcfg.quant.group_size, tcfg.quant.q_bits, false,
+                         kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                         plan->neuron_layout.q, tcfg.weights.q_q, tcfg.weights.q_w, kSlotQProj,
+                         false, 9, 0, 0, 0, tcfg.quant.q_sym_zp},
+                        {kv_dim, tcfg.quant.group_size, tcfg.quant.k_bits, false,
+                         kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                         plan->neuron_layout.k, tcfg.weights.k_q, tcfg.weights.k_w, kSlotKProj,
+                         false, 9, 0, 0, 0, tcfg.quant.k_sym_zp},
+                        {kv_dim, tcfg.quant.group_size, tcfg.quant.v_bits, false,
+                         kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
+                         plan->neuron_layout.v, tcfg.weights.v_q, tcfg.weights.v_w, kSlotVProj,
+                         false, 9, 0, 0, 0, tcfg.quant.v_sym_zp},
+                    };
+                    emit_dq2_multi_matmul_4core(c, multi);
+                    c.emit_all_cores_barrier(m++);
+                }, 10);
+                const double fa_gqa = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    GqaAttentionConfig ac;
+                    ac.M = 1u; ac.kv_bucket = plan->kv_bucket; ac.max_seq = batch.max_seq;
+                    ac.n_heads = tcfg.n_heads; ac.n_kv_heads = tcfg.n_kv_heads;
+                    ac.head_dim = tcfg.head_dim; ac.rotary_dim = tcfg.rotary_dim;
+                    ac.has_qk_norm = tcfg.has_qk_norm; ac.attn_output_gate = tcfg.attn_output_gate;
+                    ac.rms_eps = tcfg.rms_eps;
+                    ac.tag_q = kTagActNeuron; ac.offset_q = plan->neuron_layout.q;
+                    ac.tag_k = kTagActNeuron; ac.offset_k = plan->neuron_layout.k;
+                    ac.tag_v = kTagActNeuron; ac.offset_v = plan->neuron_layout.v;
+                    ac.tag_out = kTagActNeuron; ac.offset_out = plan->neuron_layout.attn_out;
+                    ac.tag_qk_norm_w = kTagLayerWeights;
+                    ac.offset_q_norm_w = tcfg.weights.q_norm_w; ac.offset_k_norm_w = tcfg.weights.k_norm_w;
+                    ac.tag_rope_mask = kTagRopeMask;
+                    ac.offset_rope_cos = plan->rope_layout.cos_off; ac.offset_rope_sin = plan->rope_layout.sin_off;
+                    ac.offset_attn_mask = plan->rope_layout.mask_off;
+                    ac.tag_kv_k_read = kTagKvKRead; ac.tag_kv_v_read = kTagKvVRead;
+                    ac.tag_kv_k_write = kTagKvKWrite; ac.tag_kv_v_write = kTagKvVWrite;
+                    ac.offset_kv_k_read = tcfg.kv_k_layer_offset; ac.offset_kv_v_read = tcfg.kv_v_layer_offset;
+                    ac.offset_kv_k_write = tcfg.kv_k_layer_offset; ac.offset_kv_v_write = tcfg.kv_v_layer_offset;
+                    ac.emit_end_barrier = true; ac.barrier_msg_id = m++;
+                    emit_gqa_attention_4core(c, ac);
+                }, 10);
+                const double fa_out = run_tcfg([&](MultiCoreCmdBuffer& c, uint16_t& m) {
+                    Dq2MatMulConfig mm;
+                    mm.M = 1u; mm.K = q_dim; mm.N = g.hidden_size;
+                    mm.group_size = tcfg.quant.group_size; mm.weight_bits = tcfg.quant.o_bits;
+                    mm.sym_zp_bf16 = tcfg.quant.o_sym_zp;
+                    mm.tag_input = kTagActNeuron; mm.offset_input = plan->neuron_layout.attn_out;
+                    mm.tag_output = kTagActNeuron; mm.offset_output = plan->neuron_layout.proj_tmp;
+                    mm.tag_weight = kTagLayerWeights; mm.offset_weight = tcfg.weights.o_w;
+                    mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = tcfg.weights.o_q;
+                    mm.emit_barriers = false;
+                    emit_dq2_matmul_4core(c, mm);
+                    c.emit_all_cores_barrier(m++);
+                }, 10);
+                std::fprintf(stderr,
+                             "[cv84x6-moe-wf3-fa] x%zu kv_bkt=%u: full=%.1fus(%.2fms) | "
+                             "qkv=%.1fus fa_gqa=%.1fus o_proj=%.1fus\n",
+                             n_fa, plan->kv_bucket, fa_full, fa_full * n_fa / 1000.0,
+                             fa_qkv, fa_gqa, fa_out);
+            }
+        }
     }
 }
 

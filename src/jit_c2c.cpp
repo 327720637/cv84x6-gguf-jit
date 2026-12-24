@@ -12,7 +12,8 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
                                    uint64_t dst_off,
                                    uint32_t n_elems,
                                    uint16_t& msg,
-                                   uint32_t& c2c_seq) {
+                                   uint32_t& c2c_seq,
+                                   bool skip_start_barrier) {
     if (n_elems == 0u) return;
     if (cmd.num_cores() != kCoreNum || cmd.core_start() != 0u) {
         throw std::invalid_argument(
@@ -27,39 +28,53 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
     constexpr uint32_t kMaxChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u); // 262144 BF16 = 512 KiB
     static_assert(static_cast<uint64_t>(kMaxChunkElems) * 2ULL <= kL2SramSizeBytes,
                   "C2C AllReduce tile exceeds L2 SRAM capacity");
+    // For tiny decode payloads (<= 8 KiB), Core 3 alone stages DDR <-> L2 SRAM so both
+    // 4-core GDMA-only barriers around the CDMA exchange are completely eliminated!
+    constexpr uint32_t kSingleCoreCopyMaxElems = 4096u;
 
-    // Synchronize all 4 cores (BDC + GDMA) before reading DDR partial sums into L2 SRAM.
-    cmd.emit_all_cores_barrier(msg++);
+    // Synchronize all 4 cores (BDC + GDMA) before reading DDR partial sums into L2 SRAM
+    // unless the caller already ended the preceding producer with an all-cores barrier.
+    if (!skip_start_barrier) {
+        cmd.emit_all_cores_barrier(msg++);
+    }
 
     auto& cdma = cmd.cdma();
     for (uint32_t elem_off = 0; elem_off < n_elems; elem_off += kMaxChunkElems) {
         const uint32_t chunk_elems = std::min(kMaxChunkElems, n_elems - elem_off);
-        const uint32_t q = chunk_elems / kCoreNum;
-        const uint32_t rem = chunk_elems % kCoreNum;
-
-        // 1. Parallel 4-core DDR -> L2 SRAM staging via DMA_general.
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
-            const uint32_t cnt = q + (c < rem ? 1u : 0u);
-            if (cnt == 0u) continue;
-            const uint32_t local_elem = c * q + std::min(c, rem);
-            const uint64_t local_byte = static_cast<uint64_t>(local_elem) * 2ULL;
-            const uint64_t ddr_byte = src_off + static_cast<uint64_t>(elem_off + local_elem) * 2ULL;
-
-            DmaGeneralDesc dg;
-            dg.src_data_format = DmaFormat::Bf16;
-            dg.src_wsize = cnt;
-            dg.src_addr = make_tagged_addr(ddr_tag, ddr_byte);
-            dg.dst_addr = kL2SramBaseAddr + local_byte;
-            cmd.core(c).emit_dma_general(dg);
-        }
-
-        // 2. All 4 GDMAs confirm L2 SRAM staging is complete (cnt = 4).
+        const bool single_core_copy = (chunk_elems <= kSingleCoreCopyMaxElems);
         const uint16_t gdma_pre = kC2cGdmaBarrierBase;
         const uint16_t gdma_post = static_cast<uint16_t>(kC2cGdmaBarrierBase + 1u);
         const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
         const uint8_t ccl_post = static_cast<uint8_t>(ccl_pre + 1u);
 
-        cmd.emit_gdma_only_barrier(gdma_pre);
+        // 1. DDR -> L2 SRAM staging via DMA_general (single Core 3 for <= 8 KiB, parallel 4-core for larger).
+        if (single_core_copy) {
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = chunk_elems;
+            dg.src_addr = make_tagged_addr(ddr_tag, src_off + static_cast<uint64_t>(elem_off) * 2ULL);
+            dg.dst_addr = kL2SramBaseAddr;
+            cmd.core(kCoreNum - 1u).emit_dma_general(dg);
+        } else {
+            const uint32_t q = chunk_elems / kCoreNum;
+            const uint32_t rem = chunk_elems % kCoreNum;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                const uint32_t cnt = q + (c < rem ? 1u : 0u);
+                if (cnt == 0u) continue;
+                const uint32_t local_elem = c * q + std::min(c, rem);
+                const uint64_t local_byte = static_cast<uint64_t>(local_elem) * 2ULL;
+                const uint64_t ddr_byte = src_off + static_cast<uint64_t>(elem_off + local_elem) * 2ULL;
+
+                DmaGeneralDesc dg;
+                dg.src_data_format = DmaFormat::Bf16;
+                dg.src_wsize = cnt;
+                dg.src_addr = make_tagged_addr(ddr_tag, ddr_byte);
+                dg.dst_addr = kL2SramBaseAddr + local_byte;
+                cmd.core(c).emit_dma_general(dg);
+            }
+            // 2. All 4 GDMAs confirm L2 SRAM staging is complete (cnt = 4).
+            cmd.emit_gdma_only_barrier(gdma_pre);
+        }
 
         // 3. Core 3 GDMA <-> CDMA pre-handshake (cnt = 2).
         cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_pre, 2u);
@@ -96,23 +111,33 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
         cdma.emit_nop();
         cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_post, 2u);
 
-        // 6. All 4 GDMAs confirm hardware reduction finished (cnt = 4).
-        cmd.emit_gdma_only_barrier(gdma_post);
-
-        // 7. Parallel 4-core L2 SRAM -> DDR write-back via DMA_general.
-        for (uint32_t c = 0; c < kCoreNum; ++c) {
-            const uint32_t cnt = q + (c < rem ? 1u : 0u);
-            if (cnt == 0u) continue;
-            const uint32_t local_elem = c * q + std::min(c, rem);
-            const uint64_t local_byte = static_cast<uint64_t>(local_elem) * 2ULL;
-            const uint64_t ddr_byte = dst_off + static_cast<uint64_t>(elem_off + local_elem) * 2ULL;
-
+        // 6-7. L2 SRAM -> DDR write-back via DMA_general.
+        if (single_core_copy) {
             DmaGeneralDesc dg;
             dg.src_data_format = DmaFormat::Bf16;
-            dg.src_wsize = cnt;
-            dg.src_addr = kL2SramBaseAddr + local_byte;
-            dg.dst_addr = make_tagged_addr(ddr_tag, ddr_byte);
-            cmd.core(c).emit_dma_general(dg);
+            dg.src_wsize = chunk_elems;
+            dg.src_addr = kL2SramBaseAddr;
+            dg.dst_addr = make_tagged_addr(ddr_tag, dst_off + static_cast<uint64_t>(elem_off) * 2ULL);
+            cmd.core(kCoreNum - 1u).emit_dma_general(dg);
+        } else {
+            // All 4 GDMAs confirm hardware reduction finished (cnt = 4).
+            cmd.emit_gdma_only_barrier(gdma_post);
+            const uint32_t q = chunk_elems / kCoreNum;
+            const uint32_t rem = chunk_elems % kCoreNum;
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                const uint32_t cnt = q + (c < rem ? 1u : 0u);
+                if (cnt == 0u) continue;
+                const uint32_t local_elem = c * q + std::min(c, rem);
+                const uint64_t local_byte = static_cast<uint64_t>(local_elem) * 2ULL;
+                const uint64_t ddr_byte = dst_off + static_cast<uint64_t>(elem_off + local_elem) * 2ULL;
+
+                DmaGeneralDesc dg;
+                dg.src_data_format = DmaFormat::Bf16;
+                dg.src_wsize = cnt;
+                dg.src_addr = kL2SramBaseAddr + local_byte;
+                dg.dst_addr = make_tagged_addr(ddr_tag, ddr_byte);
+                cmd.core(c).emit_dma_general(dg);
+            }
         }
 
         // 8. Full 8-engine barrier: guarantees L2 SRAM is drained before the next chunk
