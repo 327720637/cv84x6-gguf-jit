@@ -194,6 +194,12 @@ struct TpCachedGraphEntry {
     std::vector<MoeLayers> rank_moe_layers;
     std::vector<LlmBatch> rank_moe_batch_tpl;
     std::vector<const MoeAuxPack*> rank_aux;
+    bool has_rec_fast = false;
+    std::vector<uint64_t> rank_gdn_conv4_base;
+    std::vector<uint64_t> rank_gdn_conv4_slot_bytes;
+    std::vector<uint64_t> rank_gdn_rec_slot_bytes;
+    std::vector<uint32_t> rank_gdn_n_rows;
+    std::vector<std::vector<uint64_t>> rank_gdn_conv4_layer_offs;
 };
 
 } // namespace
@@ -2132,11 +2138,13 @@ ggml_status execute_tp_moe(BackendContext& ctx,
     struct RankMoeState {
         BareRuntime* rt = nullptr;
         BufferContext* wbuf = nullptr;
-        MoeLayers layers;
+        MoeLayers layers_owned;
+        const MoeLayers* layers_ptr = nullptr;
         LlmBatch batch{};
         RecurrentBatch state{};
         const MoeAuxPack* aux = nullptr;
-        std::vector<uint64_t> gdn_conv4_layer_offs;
+        std::vector<uint64_t> gdn_conv4_layer_offs_owned;
+        const std::vector<uint64_t>* gdn_conv4_layer_offs_ptr = nullptr;
         uint64_t gdn_conv4_run_base = 0;
         uint64_t gdn_rec_run_base = 0;
         bool ok = false;
@@ -2148,6 +2156,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
     const bool cached_moe = cache.graph_cache.has_moe_resolved &&
                             cache.graph_cache.rank_moe_layers.size() == n_ranks &&
                             cache.graph_cache.rank_g.size() == n_ranks;
+    const bool cached_rec_fast = cached_moe && cache.graph_cache.has_rec_fast &&
+                                 cache.graph_cache.rank_gdn_conv4_base.size() == n_ranks;
     for (size_t r = 0; r < n_ranks; ++r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         const auto& rg = rank_g[r];
@@ -2157,7 +2167,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
         auto ts = prof2 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (cached_moe) {
             st.wbuf = cache.graph_cache.rank_wbuf[r];
-            st.layers = cache.graph_cache.rank_moe_layers[r];
+            st.layers_ptr = &cache.graph_cache.rank_moe_layers[r];
             st.batch = cache.graph_cache.rank_moe_batch_tpl[r];
             // Rebind pointers into this rank's current rg
             for (const auto& l : rg.layers) {
@@ -2169,29 +2179,49 @@ ggml_status execute_tp_moe(BackendContext& ctx,
         } else {
             st.wbuf = find_buffer(rg.layers[0].attn_norm_w->buffer);
             if (!st.wbuf) continue;
-            if (!st.layers.resolve(sc, rg, st.wbuf, st.batch)) continue;
+            if (!st.layers_owned.resolve(sc, rg, st.wbuf, st.batch)) continue;
+            st.layers_ptr = &st.layers_owned;
         }
         if (prof2 && g.M == 1u) { cache.tp_resolve_us += us_since(ts); ts = std::chrono::steady_clock::now(); }
         if (!st.batch.prepare_attention(sc, rg)) continue;
         if (prof2 && g.M == 1u) { cache.tp_batch_attn_us += us_since(ts); ts = std::chrono::steady_clock::now(); }
         st.aux = cached_moe ? cache.graph_cache.rank_aux[r] : &ensure_moe_aux_pack(st.wbuf, *st.rt, rg);
         if (prof2 && g.M == 1u) { cache.tp_aux_us += us_since(ts); ts = std::chrono::steady_clock::now(); }
-        if (!st.state.prepare(sc, st.rt, st.batch.rec_buf, rg, st.batch.first_gdn,
-                              st.batch.n_gdn_layers, st.batch.gdn_conv_dim)) {
-            continue;
+        const MatchedLlmLayer* fg = st.batch.first_gdn;
+        const bool use_rec_fast =
+            cached_rec_fast && fg && !fg->gdn_is_replay &&
+            fg->gdn_rs_in_place && fg->gdn_rs_zero < 0 && !fg->gdn_s_copy &&
+            fg->gdn_n_seqs == 1u && st.batch.rec_buf &&
+            st.batch.rec_buf->gdn_conv4_shadow.valid() &&
+            st.batch.rec_buf->gdn_conv4_shadow.device_addr() == cache.graph_cache.rank_gdn_conv4_base[r] &&
+            fg->gdn_rs_head < cache.graph_cache.rank_gdn_n_rows[r] &&
+            !(cache.graph_cache.rank_gdn_n_rows[r] == 1u && sc.host_kidxs_buf[0] == 0);
+        if (use_rec_fast) {
+            st.state.gdn_n_seqs = 1u;
+            st.state.gdn_rs_head = fg->gdn_rs_head;
+            st.state.gdn_conv4_base = cache.graph_cache.rank_gdn_conv4_base[r];
+            st.state.gdn_conv4_slot_bytes = cache.graph_cache.rank_gdn_conv4_slot_bytes[r];
+            st.state.gdn_rec_slot_bytes = cache.graph_cache.rank_gdn_rec_slot_bytes[r];
+            st.gdn_conv4_layer_offs_ptr = &cache.graph_cache.rank_gdn_conv4_layer_offs[r];
+        } else {
+            if (!st.state.prepare(sc, st.rt, st.batch.rec_buf, rg, st.batch.first_gdn,
+                                  st.batch.n_gdn_layers, st.batch.gdn_conv_dim)) {
+                continue;
+            }
+            st.gdn_conv4_layer_offs_owned.resize(rg.layers.size(), 0);
+            for (size_t i = 0, gi = 0; i < rg.layers.size(); ++i) {
+                if (rg.layers[i].is_gdn) st.gdn_conv4_layer_offs_owned[i] = st.state.gdn_conv4_layer_offs[gi++];
+            }
+            st.gdn_conv4_layer_offs_ptr = &st.gdn_conv4_layer_offs_owned;
         }
         if (prof2 && g.M == 1u) { cache.tp_state_us += us_since(ts); ts = std::chrono::steady_clock::now(); }
-        st.gdn_conv4_layer_offs.resize(rg.layers.size(), 0);
-        for (size_t i = 0, gi = 0; i < rg.layers.size(); ++i) {
-            if (rg.layers[i].is_gdn) st.gdn_conv4_layer_offs[i] = st.state.gdn_conv4_layer_offs[gi++];
-        }
         st.gdn_conv4_run_base =
             st.state.gdn_conv4_base + static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_conv4_slot_bytes;
         st.gdn_rec_run_base = (st.batch.rec_buf ? st.batch.rec_buf->base_addr : 0ULL) +
                               static_cast<uint64_t>(st.state.gdn_rs_head) * st.state.gdn_rec_slot_bytes;
         if (r == 0u && !st.batch.input.prepare(sc, rg)) continue;
         if (!st.batch.prepare_outputs(sc, rg)) continue;
-        st.batch.prepare_rope(sc, st.layers.rotary_dim);
+        st.batch.prepare_rope(sc, st.layers_ptr->rotary_dim);
         if (prof2 && g.M == 1u) { cache.tp_rope_io_us += us_since(ts); }
         st.ok = true;
     }
@@ -2203,9 +2233,16 @@ ggml_status execute_tp_moe(BackendContext& ctx,
         cache.graph_cache.rank_moe_layers.resize(n_ranks);
         cache.graph_cache.rank_moe_batch_tpl.resize(n_ranks);
         cache.graph_cache.rank_aux.resize(n_ranks);
+        bool all_rec_ok = true;
+        cache.graph_cache.rank_gdn_conv4_base.assign(n_ranks, 0);
+        cache.graph_cache.rank_gdn_conv4_slot_bytes.assign(n_ranks, 0);
+        cache.graph_cache.rank_gdn_rec_slot_bytes.assign(n_ranks, 0);
+        cache.graph_cache.rank_gdn_n_rows.assign(n_ranks, 0);
+        cache.graph_cache.rank_gdn_conv4_layer_offs.resize(n_ranks);
         for (size_t r = 0; r < n_ranks; ++r) {
             cache.graph_cache.rank_wbuf[r] = rs[r].wbuf;
-            cache.graph_cache.rank_moe_layers[r] = rs[r].layers;
+            cache.graph_cache.rank_moe_layers[r] = *rs[r].layers_ptr;
+            rs[r].layers_ptr = &cache.graph_cache.rank_moe_layers[r];
             LlmBatch b_tpl{};
             b_tpl.n_gdn_layers = rs[r].batch.n_gdn_layers;
             b_tpl.rec_buf = rs[r].batch.rec_buf;
@@ -2213,7 +2250,19 @@ ggml_status execute_tp_moe(BackendContext& ctx,
             b_tpl.gdn_conv_dim = rs[r].batch.gdn_conv_dim;
             cache.graph_cache.rank_moe_batch_tpl[r] = b_tpl;
             cache.graph_cache.rank_aux[r] = rs[r].aux;
+            if (rs[r].batch.n_gdn_layers > 0 && !rs[r].state.gdn_is_replay && rs[r].batch.first_gdn) {
+                cache.graph_cache.rank_gdn_conv4_base[r] = rs[r].state.gdn_conv4_base;
+                cache.graph_cache.rank_gdn_conv4_slot_bytes[r] = rs[r].state.gdn_conv4_slot_bytes;
+                cache.graph_cache.rank_gdn_rec_slot_bytes[r] = rs[r].state.gdn_rec_slot_bytes;
+                cache.graph_cache.rank_gdn_n_rows[r] =
+                    static_cast<uint32_t>(std::max<int64_t>(1, rs[r].batch.first_gdn->gdn_ssm_states_all->ne[1]));
+                cache.graph_cache.rank_gdn_conv4_layer_offs[r] = *rs[r].gdn_conv4_layer_offs_ptr;
+                rs[r].gdn_conv4_layer_offs_ptr = &cache.graph_cache.rank_gdn_conv4_layer_offs[r];
+            } else {
+                all_rec_ok = false;
+            }
         }
+        cache.graph_cache.has_rec_fast = all_rec_ok;
         cache.graph_cache.has_moe_resolved = true;
     }
     ctx.begin_logits_generation();
@@ -2221,7 +2270,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
     auto& sc0 = *ctx.multi_sub_ctxs[0];
     const auto& b0 = rs[0].batch;
     const auto& st0 = rs[0].state;
-    const auto& l0 = rs[0].layers;
+    const auto& l0 = *rs[0].layers_ptr;
     const size_t n_layers = g.layers.size();
 
     auto write_hidden_to_rank = [&](size_t r, const NeuronLayout& nl,
@@ -2334,17 +2383,17 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 auto& pl = built[r];
                 pl.M = g.M;
                 pl.kv_bucket = kv_bucket;
-                pl.max_experts = st.layers.max_experts;
+                pl.max_experts = st.layers_ptr->max_experts;
                 pl.ffn_only = ffn_only;
                 pl.gather_mode = true;
                 pl.includes_head = true;
                 pl.vocab_rank = rg.vocab_size;
                 pl.score_bytes = score_bytes;
                 pl.guard_stride = guard_stride;
-                pl.neuron_layout = st.layers.neuron_layout(g.M, rg.hidden_size);
-                pl.moe_scratch = plan_moe_scratch_layout(g.M, rg.hidden_size, st.layers.max_ffn_exp,
-                                                         st.layers.max_top_k, st.layers.max_ffn_shexp);
-                pl.rope_layout = plan_rope_mask_layout(g.M, st.layers.rotary_dim, kv_bucket, false, compact.rows);
+                pl.neuron_layout = st.layers_ptr->neuron_layout(g.M, rg.hidden_size);
+                pl.moe_scratch = plan_moe_scratch_layout(g.M, rg.hidden_size, st.layers_ptr->max_ffn_exp,
+                                                         st.layers_ptr->max_top_k, st.layers_ptr->max_ffn_shexp);
+                pl.rope_layout = plan_rope_mask_layout(g.M, st.layers_ptr->rotary_dim, kv_bucket, false, compact.rows);
                 pl.c2c_fused = use_c2c;
                 const uint64_t moe_base = pl.neuron_layout.total_bytes;
 
@@ -2397,10 +2446,10 @@ ggml_status execute_tp_moe(BackendContext& ctx,
 
                         TransformerLayerConfig tcfg;
                         fill_moe_attn_layer_cfg(sc, rg, i, g.M, kv_bucket, st.batch.max_seq,
-                                                st.layers.n_heads, st.layers.n_kv_heads, st.layers.head_dim,
-                                                st.layers.rotary_dim, pl.neuron_layout, pl.rope_layout,
+                                                st.layers_ptr->n_heads, st.layers_ptr->n_kv_heads, st.layers_ptr->head_dim,
+                                                st.layers_ptr->rotary_dim, pl.neuron_layout, pl.rope_layout,
                                                 st.wbuf, st.batch.kv_buf, st.batch.rec_buf,
-                                                *st.aux, st.gdn_conv4_layer_offs[i], cb, tcfg);
+                                                *st.aux, (*st.gdn_conv4_layer_offs_ptr)[i], cb, tcfg);
                         if (rg.layers[i].is_gdn) {
                             tcfg.gdn_conv_w_tag = 13u;
                             tcfg.weights.conv_w = st.aux->layers[i].gdn_conv_w_off;
@@ -2415,7 +2464,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
                             rtk.offset_top_w_eu = rtk.offset_router_scores + score_bytes;
                             rtk.emit_end_barrier = true;
-                            auto omc = make_gather_ffn(rg, i, st.layers.moe_w[i], pl.neuron_layout,
+                            auto omc = make_gather_ffn(rg, i, st.layers_ptr->moe_w[i], pl.neuron_layout,
                                                        pl.moe_scratch, rtk, p2_tn, /*fuse_residual=*/(r == 0u));
                             emit_moe_routed_rows(cmd, rtk, omc, msg);
                         };
@@ -2485,10 +2534,10 @@ ggml_status execute_tp_moe(BackendContext& ctx,
 
                     TransformerLayerConfig tcfg;
                     fill_moe_attn_layer_cfg(sc, rg, i, g.M, kv_bucket, st.batch.max_seq,
-                                            st.layers.n_heads, st.layers.n_kv_heads, st.layers.head_dim,
-                                            st.layers.rotary_dim, pl.neuron_layout, pl.rope_layout,
+                                            st.layers_ptr->n_heads, st.layers_ptr->n_kv_heads, st.layers_ptr->head_dim,
+                                            st.layers_ptr->rotary_dim, pl.neuron_layout, pl.rope_layout,
                                             st.wbuf, st.batch.kv_buf, st.batch.rec_buf,
-                                            *st.aux, st.gdn_conv4_layer_offs[i], cb, tcfg);
+                                            *st.aux, (*st.gdn_conv4_layer_offs_ptr)[i], cb, tcfg);
                     if (rg.layers[i].is_gdn) {
                         tcfg.gdn_conv_w_tag = 13u;
                         tcfg.weights.conv_w = st.aux->layers[i].gdn_conv_w_off;
@@ -2508,7 +2557,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
                         rtk.offset_top_w_eu = rtk.offset_router_scores + score_bytes;
                         rtk.emit_end_barrier = true;
-                        auto omc = make_gather_ffn(rg, i, st.layers.moe_w[i], pl.neuron_layout,
+                        auto omc = make_gather_ffn(rg, i, st.layers_ptr->moe_w[i], pl.neuron_layout,
                                                    pl.moe_scratch, rtk, p2_tn, /*fuse_residual=*/(r == 0u));
                         emit_moe_routed_rows(cmd, rtk, omc, msg);
                     };
@@ -2567,9 +2616,22 @@ ggml_status execute_tp_moe(BackendContext& ctx,
             plans = &ins.first->second;
         }
 
-        // Upload hidden & RoPE/mask and prepare/patch PreparedLaunches on all ranks in parallel
+        // Upload hidden & RoPE/mask and prepare/patch PreparedLaunches on all ranks.
+        // For M == 1 decode, dequantize the single token ONCE and run inline across ranks
+        // to avoid worker-thread condvar wakeups (~180us) for ~4 KiB of host staging!
         auto tw_rm0 = prof2 ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        group.parallel_run([&](size_t r) {
+        bool m1_embd_staged = false;
+        if (g.M == 1u && b0.input.use_fused_get_rows) {
+            sc0.host_bf16_in.resize(g.hidden_size);
+            dequant_embd_rows_to_bf16(g.tok_embd_weight, b0.input.embd_gt, b0.input.tok_ids_ptr,
+                                      1u, g.hidden_size, g.tok_embd_scale, sc0.host_bf16_in.data());
+            m1_embd_staged = true;
+        }
+        const bool m1_simple0 = g.M == 1u && !compact.rows && b0.kv_buf != nullptr &&
+                                b0.n_kv_streams == 1u &&
+                                b0.mask().simple_decode(static_cast<uint32_t>(sc0.host_kidxs_buf[0] % b0.max_seq),
+                                                        sc0.host_pos_buf[0]);
+        auto stage_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             auto& pl = (*plans)[r];
             auto& st = rs[r];
@@ -2578,7 +2640,18 @@ ggml_status execute_tp_moe(BackendContext& ctx,
             sc.ensure_ion(sc.neuron_ion, need_neu);
             sc.ensure_ion(sc.rope_mask_ion, pl.rope_layout.total_bytes);
             sc.ensure_ion(sc.logits_ion, static_cast<size_t>(g.M) * pl.vocab_rank * sizeof(uint16_t));
-            write_hidden_to_rank(r, pl.neuron_layout, all_toks, true, 0);
+            if (m1_embd_staged) {
+                const size_t bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
+                uint8_t* mapped = sc.opt_mmap_ion ? static_cast<uint8_t*>(sc.neuron_ion.map()) : nullptr;
+                if (mapped) {
+                    std::memcpy(mapped + pl.neuron_layout.hidden, sc0.host_bf16_in.data(), bytes);
+                    sc.neuron_ion.flush(pl.neuron_layout.hidden, bytes);
+                } else {
+                    sc.neuron_ion.upload(sc0.host_bf16_in.data(), bytes, pl.neuron_layout.hidden);
+                }
+            } else {
+                write_hidden_to_rank(r, pl.neuron_layout, all_toks, true, 0);
+            }
 
             const uint64_t kv_epoch = st.batch.kv_buf
                                           ? st.batch.kv_buf->clear_epoch.load(std::memory_order_relaxed)
@@ -2586,9 +2659,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
             const uint32_t k0 = st.batch.kv_buf
                                     ? static_cast<uint32_t>(sc.host_kidxs_buf[0] % st.batch.max_seq)
                                     : 0u;
-            const bool simple_m1 = g.M == 1u && !compact.rows && st.batch.kv_buf != nullptr &&
-                                   st.batch.n_kv_streams == 1u &&
-                                   st.batch.mask().simple_decode(k0, sc.host_pos_buf[0]);
+            const bool simple_m1 = m1_simple0;
             uint8_t* mapped_rm = sc.opt_mmap_ion ? static_cast<uint8_t*>(sc.rope_mask_ion.map()) : nullptr;
             if (mapped_rm && simple_m1) {
                 auto* cos_p = reinterpret_cast<float*>(mapped_rm + pl.rope_layout.cos_off);
@@ -2828,7 +2899,12 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     }
                 }
             }
-        });
+        };
+        if (g.M == 1u) {
+            for (size_t r = 0; r < n_ranks; ++r) stage_rank(r);
+        } else {
+            group.parallel_run(stage_rank);
+        }
         if (prof2 && g.M == 1u) cache.tp_write_rm_us += us_since(tw_rm0);
         if (prof) cache.prof.dec_prep_us += us_since(tp_prep0);
 
@@ -2935,10 +3011,10 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     cb.gdn_rec_slot_stride = st.state.gdn_rec_slot_bytes;
                     TransformerLayerConfig tcfg;
                     fill_moe_attn_layer_cfg(sc, rg, li, 1u, pl.kv_bucket, st.batch.max_seq,
-                                            st.layers.n_heads, st.layers.n_kv_heads, st.layers.head_dim,
-                                            st.layers.rotary_dim, pl.neuron_layout, pl.rope_layout,
+                                            st.layers_ptr->n_heads, st.layers_ptr->n_kv_heads, st.layers_ptr->head_dim,
+                                            st.layers_ptr->rotary_dim, pl.neuron_layout, pl.rope_layout,
                                             st.wbuf, st.batch.kv_buf, st.batch.rec_buf,
-                                            *st.aux, st.gdn_conv4_layer_offs[li], cb, tcfg);
+                                            *st.aux, (*st.gdn_conv4_layer_offs_ptr)[li], cb, tcfg);
                     if (rg.layers[li].is_gdn) {
                         tcfg.gdn_conv_w_tag = 13u;
                         tcfg.weights.conv_w = st.aux->layers[li].gdn_conv_w_off;
@@ -3045,7 +3121,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         rtk.offset_router_scores = moe_base + pl.moe_scratch.total_bytes;
                         rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
                         rtk.offset_top_w_eu = rtk.offset_router_scores + pl.score_bytes;
-                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers.moe_w[moe_i],
+                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers_ptr->moe_w[moe_i],
                                                    pl.neuron_layout, pl.moe_scratch, rtk, p2_tn, r == 0u);
                         emit_moe_ffn_decode_onchip_4core(cmd, omc, m);
                     }, 10));
@@ -3056,7 +3132,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         rtk.offset_router_scores = moe_base + pl.moe_scratch.total_bytes;
                         rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
                         rtk.offset_top_w_eu = rtk.offset_router_scores + pl.score_bytes;
-                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers.moe_w[moe_i],
+                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers_ptr->moe_w[moe_i],
                                                    pl.neuron_layout, pl.moe_scratch, rtk, p2_tn, r == 0u);
                         omc.has_shared_expert = false;
                         omc.has_shared_gate = false;
@@ -3275,14 +3351,14 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 auto& pl = built[r];
                 pl.M = cur_M;
                 pl.kv_bucket = kv_bucket;
-                pl.max_experts = st.layers.max_experts;
+                pl.max_experts = st.layers_ptr->max_experts;
                 pl.ffn_only = ffn_only;
                 pl.gather_mode = false;
                 pl.vocab_rank = rg.vocab_size;
-                pl.neuron_layout = st.layers.neuron_layout(cur_M, rg.hidden_size);
-                pl.moe_scratch = plan_moe_scratch_layout(cur_M, rg.hidden_size, st.layers.max_ffn_exp,
-                                                         st.layers.max_top_k, st.layers.max_ffn_shexp);
-                pl.rope_layout = plan_rope_mask_layout(cur_M, st.layers.rotary_dim, kv_bucket, false, 0);
+                pl.neuron_layout = st.layers_ptr->neuron_layout(cur_M, rg.hidden_size);
+                pl.moe_scratch = plan_moe_scratch_layout(cur_M, rg.hidden_size, st.layers_ptr->max_ffn_exp,
+                                                         st.layers_ptr->max_top_k, st.layers_ptr->max_ffn_shexp);
+                pl.rope_layout = plan_rope_mask_layout(cur_M, st.layers_ptr->rotary_dim, kv_bucket, false, 0);
                 pl.attn_cmds.resize(n_layers);
                 if (!ffn_only) pl.moe_cmds.resize(n_layers);
                 pl.shexp_cmds.resize(n_layers);
@@ -3299,10 +3375,10 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     cb.gdn_rec_slot_stride = st.state.gdn_rec_slot_bytes;
                     TransformerLayerConfig tcfg;
                     fill_moe_attn_layer_cfg(sc, rg, i, cur_M, kv_bucket, st.batch.max_seq,
-                                            st.layers.n_heads, st.layers.n_kv_heads, st.layers.head_dim,
-                                            st.layers.rotary_dim, pl.neuron_layout, pl.rope_layout,
+                                            st.layers_ptr->n_heads, st.layers_ptr->n_kv_heads, st.layers_ptr->head_dim,
+                                            st.layers_ptr->rotary_dim, pl.neuron_layout, pl.rope_layout,
                                             st.wbuf, st.batch.kv_buf, st.batch.rec_buf,
-                                            *st.aux, st.gdn_conv4_layer_offs[i], cb, tcfg);
+                                            *st.aux, (*st.gdn_conv4_layer_offs_ptr)[i], cb, tcfg);
                     if (rg.layers[i].is_gdn) {
                         tcfg.gdn_conv_w_tag = 13u;
                         tcfg.weights.conv_w = st.aux->layers[i].gdn_conv_w_off;
@@ -3351,8 +3427,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         pl.moe_cmds[i] = detail::StaticProgram::upload(*st.rt, rcmd, sc.opt_mmap_ion);
                     }
 
-                    if (rg.layers[i].is_moe && st.layers.moe_w[i].has_shared) {
-                        const auto scfg = shared_expert_config(rg, i, st.layers.moe_w[i], cur_M,
+                    if (rg.layers[i].is_moe && st.layers_ptr->moe_w[i].has_shared) {
+                        const auto scfg = shared_expert_config(rg, i, st.layers_ptr->moe_w[i], cur_M,
                                                                pl.neuron_layout, pl.moe_scratch);
                         MultiCoreCmdBuffer shc(st.rt->topology());
                         emit_moe_shared_expert_prefill_4core(shc, scfg);
@@ -3523,7 +3599,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 auto& st = rs[r];
                 const auto& rg = rank_g[r];
                 const auto& pl = (*plans)[r];
-                const auto& mw = st.layers.moe_w[i];
+                const auto& mw = st.layers_ptr->moe_w[i];
                 const uint64_t moe_base = pl.neuron_layout.total_bytes;
 
                 if (mw.has_shared && pl.shexp_cmds[i].storage.valid()) {
