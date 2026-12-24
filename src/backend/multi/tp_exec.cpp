@@ -3286,6 +3286,10 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             fsg.offset_gate_w = mw.gate_sliced.w0_base; fsg.offset_gate_q = mw.gate_sliced.q_base;
                             fsg.offset_up_w = mw.up_sliced.w0_base; fsg.offset_up_q = mw.up_sliced.q_base;
                             fsg.weight_per_core_sliced = mw.gate_sliced.lane_major || mw.up_sliced.lane_major;
+                            fsg.gate_w_core_stride = mw.gate_sliced.w0_slice_stride;
+                            fsg.gate_q_core_stride = mw.gate_sliced.q_slice_stride;
+                            fsg.up_w_core_stride = mw.up_sliced.w0_slice_stride;
+                            fsg.up_q_core_stride = mw.up_sliced.q_slice_stride;
                             fsg.gate_lane_major_slice_n = mw.gate_sliced.lane_major ? mw.gate_sliced.slice_n : 0u;
                             fsg.up_lane_major_slice_n = mw.up_sliced.lane_major ? mw.up_sliced.slice_n : 0u;
                             fsg.emit_barriers = false;
@@ -3308,6 +3312,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             mm.tag_weight = kTagLayerWeights; mm.offset_weight = mw.down_sliced.w0_base;
                             mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = mw.down_sliced.q_base;
                             mm.weight_per_core_sliced = mw.down_sliced.lane_major;
+                            mm.weight_core_stride = mw.down_sliced.w0_slice_stride;
+                            mm.scale_core_stride = mw.down_sliced.q_slice_stride;
                             mm.weight_lane_major_slice_n = mw.down_sliced.lane_major ? mw.down_sliced.slice_n : 0u;
                             mm.emit_barriers = false;
                             emit_dq2_matmul_4core(cmd, mm);
