@@ -1144,7 +1144,33 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
                                    uint64_t dst_off,
                                    uint32_t n_elems,
                                    uint16_t& msg,
-                                   uint32_t& c2c_seq);
+                                   uint32_t& c2c_seq,
+                                   bool skip_start_barrier = false);
+
+// Emit a bit-exact 2-chip hardware C2C broadcast (Rank 0 DDR -> Rank 1 DDR, n_bytes must be even).
+// Uses CDMA Nop transfer into L2 SRAM + Core 3 (or 4-core) L2->DDR copy on Rank 1 only.
+// Rank 0's DDR buffer is untouched; Rank 1 receives an exact byte copy without host PCIe upload.
+void emit_c2c_broadcast_2chip(MultiCoreCmdBuffer& cmd,
+                              uint32_t rank,
+                              uint8_t ddr_tag,
+                              uint64_t off,
+                              uint32_t n_bytes,
+                              uint16_t& msg,
+                              uint32_t& c2c_seq,
+                              bool skip_start_barrier = false);
+
+// Emit a bit-exact 2-chip hardware C2C half-exchange for a contiguous [2 * half_elems] FP32 vector:
+//   Rank 0 sends [base_off, half_elems] -> Rank 1 stores at [base_off, half_elems]
+//   Rank 1 sends [base_off + half_elems*4, half_elems] -> Rank 0 stores at [base_off + half_elems*4, half_elems]
+// After completion, both ranks hold the identical full [2 * half_elems] FP32 vector in DDR.
+void emit_c2c_exchange_halves_f32_2chip(MultiCoreCmdBuffer& cmd,
+                                        uint32_t rank,
+                                        uint8_t ddr_tag,
+                                        uint64_t base_off,
+                                        uint32_t half_elems,
+                                        uint16_t& msg,
+                                        uint32_t& c2c_seq,
+                                        bool skip_start_barrier = false);
 
 // Hardware 20-bit cmd_id / cmd_id_dep ceiling per engine per launch (1,048,575).
 constexpr uint32_t kMaxHardwareCmdId = 0xFFFFFu;

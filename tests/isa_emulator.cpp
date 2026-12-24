@@ -1717,9 +1717,11 @@ EmuResult IsaEmulator::execute_dual_rank_c2c(IsaEmulator& rank0,
             const auto& r0 = ranks[0].cdma[ranks[0].cdma_pc + 1u].recv;
             const auto& s1 = ranks[1].cdma[ranks[1].cdma_pc].send;
             const auto& r1 = ranks[1].cdma[ranks[1].cdma_pc + 1u].recv;
+            const bool is_add = (r0.reduce_op == CdmaReduceOp::Add && r1.reduce_op == CdmaReduceOp::Add);
+            const bool is_nop = (r0.reduce_op == CdmaReduceOp::Nop && r1.reduce_op == CdmaReduceOp::Nop);
             if (s0.n_elems != r1.n_elems || s1.n_elems != r0.n_elems ||
                 s0.src_data_format != DmaFormat::Bf16 || r0.dst_data_format != DmaFormat::Bf16 ||
-                r0.reduce_op != CdmaReduceOp::Add || r1.reduce_op != CdmaReduceOp::Add) {
+                (!is_add && !is_nop)) {
                 res.error = "CDMA Send/Recv mismatch during dual-rank rendezvous";
                 return res;
             }
@@ -1743,9 +1745,14 @@ EmuResult IsaEmulator::execute_dual_rank_c2c(IsaEmulator& rank0,
             std::memcpy(tx1.data(), sp1, nb);
             auto* l2_0 = reinterpret_cast<uint16_t*>(ranks[0].l2_sram.data() + static_cast<size_t>(r0.dst_addr - kL2SramBaseAddr));
             auto* l2_1 = reinterpret_cast<uint16_t*>(ranks[1].l2_sram.data() + static_cast<size_t>(r1.dst_addr - kL2SramBaseAddr));
-            for (size_t i = 0; i < n; ++i) {
-                l2_0[i] = f32_to_bf16(bf16_to_f32(l2_0[i]) + bf16_to_f32(tx1[i]));
-                l2_1[i] = f32_to_bf16(bf16_to_f32(l2_1[i]) + bf16_to_f32(tx0[i]));
+            if (is_nop) {
+                std::memcpy(l2_0, tx1.data(), nb);
+                std::memcpy(l2_1, tx0.data(), nb);
+            } else {
+                for (size_t i = 0; i < n; ++i) {
+                    l2_0[i] = f32_to_bf16(bf16_to_f32(l2_0[i]) + bf16_to_f32(tx1[i]));
+                    l2_1[i] = f32_to_bf16(bf16_to_f32(l2_1[i]) + bf16_to_f32(tx0[i]));
+                }
             }
             ranks[0].cdma_pc += 2u;
             ranks[1].cdma_pc += 2u;

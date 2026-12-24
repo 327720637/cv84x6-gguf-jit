@@ -105,9 +105,39 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
 }
 
 // Pack all layers' transposed GDN conv_w + BF16-converted F32/F16/BF16 alpha/beta/router weights
-// into ONE contiguous ION buffer (Tag 13) cached once per model!
+// into ONE contiguous ION buffer (Tag 13) cached once per model (invariant across M/kv_bucket/n_ctx)!
 const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, const MatchedLlmGraph& g) {
-    const uint64_t key = 0x4D4F454100000000ULL ^ g.structural_hash;
+    uint64_t key = 0x4D4F454100000000ULL ^
+                   (static_cast<uint64_t>(g.layers.size()) * 0x9e3779b97f4a7c15ULL) ^
+                   (static_cast<uint64_t>(g.hc_mult) << 32) ^
+                   static_cast<uint64_t>(g.hidden_size);
+    auto mix = [&](uint64_t v) {
+        key ^= v + 0x9e3779b97f4a7c15ULL + (key << 6) + (key >> 2);
+    };
+    auto mix_t = [&](const ggml_tensor* t) {
+        if (!t) { mix(0u); return; }
+        mix(reinterpret_cast<uintptr_t>(t->data));
+        mix((static_cast<uint64_t>(t->ne[0]) << 32) | static_cast<uint32_t>(t->ne[1]));
+        mix(static_cast<uint64_t>(t->type));
+    };
+    for (const auto& l : g.layers) {
+        mix((l.is_gdn ? 1u : 0u) | (l.is_moe ? 2u : 0u) | (l.ple.active ? 4u : 0u));
+        if (l.is_gdn) {
+            mix_t(l.gdn_conv_w);
+            mix_t(l.gdn_wbeta_alpha);
+            mix_t(l.gdn_walpha);
+            mix_t(l.gdn_wbeta);
+        }
+        if (l.ple.active) {
+            mix_t(l.ple.ple_conv1d);
+            mix(l.ple.conv_kernel);
+        }
+        if (l.is_moe) {
+            mix(l.moe.n_experts);
+            mix_t(l.moe.gate_inp_w);
+            mix_t(l.moe.exp_probs_b);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(wbuf0->mu);
         auto it = wbuf0->moe_aux_packs.find(key);

@@ -109,6 +109,7 @@ void MultiBufferState::finalize_layout() {
     bool has_separate_output = false;
     std::unordered_map<uint32_t, uint32_t> layer_gdn_vdim;
     std::unordered_map<uint32_t, uint32_t> layer_gdn_qkvdim;
+    std::unordered_map<uint32_t, uint32_t> layer_gdn_qkvzdim;
     std::unordered_map<uint32_t, uint32_t> layer_gdn_ratio;
     std::unordered_map<uint32_t, bool> layer_is_nextn;
     for (const auto& rec : registered) {
@@ -123,15 +124,22 @@ void MultiBufferState::finalize_layout() {
             if (ends_with(rec.name, ".attn_qkv.weight")) {
                 layer_gdn_qkvdim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
             }
+            if (ends_with(rec.name, ".attn_qkv_gate.weight")) {
+                layer_gdn_qkvzdim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
+            }
         }
     }
     for (const auto& kv : layer_gdn_vdim) {
         auto it_q = layer_gdn_qkvdim.find(kv.first);
+        auto it_qz = layer_gdn_qkvzdim.find(kv.first);
+        uint32_t kdim = 0;
         if (it_q != layer_gdn_qkvdim.end() && it_q->second > kv.second) {
-            const uint32_t kdim = (it_q->second - kv.second) / 2u;
-            if (kdim > 0 && (kv.second % kdim) == 0) {
-                layer_gdn_ratio[kv.first] = kv.second / kdim;
-            }
+            kdim = (it_q->second - kv.second) / 2u;
+        } else if (it_qz != layer_gdn_qkvzdim.end() && it_qz->second > 2u * kv.second) {
+            kdim = (it_qz->second - 2u * kv.second) / 2u;
+        }
+        if (kdim > 0 && (kv.second % kdim) == 0) {
+            layer_gdn_ratio[kv.first] = kv.second / kdim;
         }
     }
     for (const auto& rec : registered) {
@@ -248,6 +256,27 @@ void MultiBufferState::finalize_layout() {
                 } else {
                     pl.kind = TensorShardKind::Replicated;
                 }
+            } else if (pl.kind == TensorShardKind::GdnQkvZSplit && rec.layer_idx.has_value()) {
+                auto it_v = layer_gdn_vdim.find(*rec.layer_idx);
+                if (it_v != layer_gdn_vdim.end() && rec.ne[1] > static_cast<int64_t>(2u * it_v->second)) {
+                    pl.gdn_v_dim = it_v->second;
+                    pl.gdn_k_dim = static_cast<uint32_t>((rec.ne[1] - 2u * pl.gdn_v_dim) / 2);
+                    pl.gdn_ratio = (pl.gdn_k_dim > 0 && (pl.gdn_v_dim % pl.gdn_k_dim) == 0)
+                                       ? (pl.gdn_v_dim / pl.gdn_k_dim)
+                                       : 1u;
+                    if ((pl.gdn_k_dim % n_ranks) != 0 || (pl.gdn_v_dim % n_ranks) != 0) {
+                        pl.kind = TensorShardKind::Replicated;
+                    }
+                } else {
+                    pl.kind = TensorShardKind::Replicated;
+                }
+            } else if (pl.kind == TensorShardKind::GdnBetaAlphaSplit && rec.layer_idx.has_value()) {
+                auto it_rat = layer_gdn_ratio.find(*rec.layer_idx);
+                pl.gdn_ratio = (it_rat != layer_gdn_ratio.end() && it_rat->second > 1u) ? it_rat->second : 1u;
+                const uint32_t nv = static_cast<uint32_t>(rec.ne[1] / 2);
+                if ((nv % (pl.gdn_ratio * static_cast<uint32_t>(n_ranks))) != 0) {
+                    pl.kind = TensorShardKind::Replicated;
+                }
             } else if (rec.layer_idx.has_value()) {
                 // GDN V-head tensors use tiled layout vh = rep * num_k_heads + kh (ratio = v_dim / k_dim).
                 auto it_rat = layer_gdn_ratio.find(*rec.layer_idx);
@@ -268,6 +297,9 @@ void MultiBufferState::finalize_layout() {
                 case TensorShardKind::ColSplit:
                 case TensorShardKind::GdnQkvSplit:
                 case TensorShardKind::GdnConvSplit:
+                case TensorShardKind::GdnQkvZSplit:
+                case TensorShardKind::GdnBetaAlphaSplit:
+                case TensorShardKind::GateUpExpsSplit:
                     ne_local[1] = rec.ne[1] / static_cast<int64_t>(n_ranks);
                     break;
                 case TensorShardKind::RowSplit:
@@ -336,6 +368,9 @@ void MultiBufferState::finalize_layout() {
                 case TensorShardKind::ColSplit:
                 case TensorShardKind::GdnQkvSplit:
                 case TensorShardKind::GdnConvSplit:
+                case TensorShardKind::GdnQkvZSplit:
+                case TensorShardKind::GdnBetaAlphaSplit:
+                case TensorShardKind::GateUpExpsSplit:
                     ne_local[1] = pl.rec.ne[1] / static_cast<int64_t>(n_ranks);
                     break;
                 case TensorShardKind::RowSplit:
@@ -579,6 +614,102 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
                 dst += static_cast<size_t>(kd_r) * row_b;
             }
 
+            auto* rbuf = rank_bufs[r].get();
+            ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);
+            if (is_weights && is_repackable_weight(rview)) {
+                repack_and_upload_tensor(rbuf, rview, tmp.data());
+            } else {
+                rbuf->write_raw(pl->rank_off[r], tmp.data(), tmp.size());
+            }
+        }
+        return true;
+    }
+
+    if (pl->kind == TensorShardKind::GateUpExpsSplit) {
+        // 3D merged MoE [K, 2 * ffn_exp, E]: split both gate and up halves per expert across ranks
+        const uint32_t half_N = N / 2u;
+        const uint32_t half_N_r = half_N / static_cast<uint32_t>(n_ranks);
+        const size_t exp_src_b = static_cast<size_t>(N) * row_b;
+        const size_t half_dst_b = static_cast<size_t>(half_N_r) * row_b;
+        const size_t exp_dst_b = 2u * half_dst_b;
+        std::vector<uint8_t> tmp(static_cast<size_t>(E) * exp_dst_b);
+        for (size_t r = 0; r < n_ranks; ++r) {
+            for (uint32_t e = 0; e < E; ++e) {
+                const uint8_t* esrc = raw + static_cast<size_t>(e) * exp_src_b;
+                uint8_t* edst = tmp.data() + static_cast<size_t>(e) * exp_dst_b;
+                std::memcpy(edst, esrc + r * half_dst_b, half_dst_b);
+                std::memcpy(edst + half_dst_b, esrc + static_cast<size_t>(half_N) * row_b + r * half_dst_b, half_dst_b);
+            }
+            auto* rbuf = rank_bufs[r].get();
+            ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);
+            if (is_weights && is_repackable_weight(rview)) {
+                repack_and_upload_tensor(rbuf, rview, tmp.data());
+            } else {
+                rbuf->write_raw(pl->rank_off[r], tmp.data(), tmp.size());
+            }
+        }
+        return true;
+    }
+
+    if (pl->kind == TensorShardKind::GdnQkvZSplit) {
+        const uint32_t kd = pl->gdn_k_dim;
+        const uint32_t vd = pl->gdn_v_dim;
+        const uint32_t kd_r = kd / static_cast<uint32_t>(n_ranks);
+        const uint32_t vd_r = vd / static_cast<uint32_t>(n_ranks);
+        const uint32_t ratio = std::max<uint32_t>(1u, pl->gdn_ratio);
+        const uint32_t tot_r = 2u * kd_r + 2u * vd_r;
+        std::vector<uint8_t> tmp(static_cast<size_t>(tot_r) * row_b);
+        for (size_t r = 0; r < n_ranks; ++r) {
+            uint8_t* dst = tmp.data();
+            // Q_r, K_r
+            std::memcpy(dst, raw + (r * kd_r) * row_b, static_cast<size_t>(kd_r) * row_b);
+            dst += static_cast<size_t>(kd_r) * row_b;
+            std::memcpy(dst, raw + (kd + r * kd_r) * row_b, static_cast<size_t>(kd_r) * row_b);
+            dst += static_cast<size_t>(kd_r) * row_b;
+            // V_r (tiled by ratio)
+            for (uint32_t rep = 0; rep < ratio; ++rep) {
+                std::memcpy(dst, raw + (2u * kd + rep * kd + r * kd_r) * row_b,
+                            static_cast<size_t>(kd_r) * row_b);
+                dst += static_cast<size_t>(kd_r) * row_b;
+            }
+            // Z_r (tiled by ratio, starts at 2*kd + vd)
+            for (uint32_t rep = 0; rep < ratio; ++rep) {
+                std::memcpy(dst, raw + (2u * kd + vd + rep * kd + r * kd_r) * row_b,
+                            static_cast<size_t>(kd_r) * row_b);
+                dst += static_cast<size_t>(kd_r) * row_b;
+            }
+            auto* rbuf = rank_bufs[r].get();
+            ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);
+            if (is_weights && is_repackable_weight(rview)) {
+                repack_and_upload_tensor(rbuf, rview, tmp.data());
+            } else {
+                rbuf->write_raw(pl->rank_off[r], tmp.data(), tmp.size());
+            }
+        }
+        return true;
+    }
+
+    if (pl->kind == TensorShardKind::GdnBetaAlphaSplit) {
+        const uint32_t nv = N / 2u;
+        const uint32_t ratio = std::max<uint32_t>(1u, pl->gdn_ratio);
+        const uint32_t blk_full = nv / ratio;
+        const uint32_t blk_r = blk_full / static_cast<uint32_t>(n_ranks);
+        const uint32_t nv_r = nv / static_cast<uint32_t>(n_ranks);
+        std::vector<uint8_t> tmp(static_cast<size_t>(2u * nv_r) * row_b);
+        for (size_t r = 0; r < n_ranks; ++r) {
+            uint8_t* dst = tmp.data();
+            // beta_r (tiled by ratio)
+            for (uint32_t rep = 0; rep < ratio; ++rep) {
+                std::memcpy(dst, raw + (static_cast<size_t>(rep) * blk_full + r * blk_r) * row_b,
+                            static_cast<size_t>(blk_r) * row_b);
+                dst += static_cast<size_t>(blk_r) * row_b;
+            }
+            // alpha_r (tiled by ratio, starts at nv)
+            for (uint32_t rep = 0; rep < ratio; ++rep) {
+                std::memcpy(dst, raw + (nv + static_cast<size_t>(rep) * blk_full + r * blk_r) * row_b,
+                            static_cast<size_t>(blk_r) * row_b);
+                dst += static_cast<size_t>(blk_r) * row_b;
+            }
             auto* rbuf = rank_bufs[r].get();
             ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);
             if (is_weights && is_repackable_weight(rview)) {

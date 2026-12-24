@@ -29,6 +29,21 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
 
 // Route A: Native Sharded Tensor Parallelism (TP=N) with A/B Prefill AllReduce Overlap.
 ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g);
+
+// Shared TP logits publisher (sharded BF16 logits across multi_sub_ctxs[r]->logits_ion).
+void publish_tp_sharded_logits(BackendContext& ctx,
+                               MultiDeviceGroup& group,
+                               const MatchedLlmGraph& g,
+                               uint32_t n_rows,
+                               uint32_t vocab_rank,
+                               bool is_moe_head);
+
+// Native Sharded Tensor Parallelism for HC + PLE + QSA + GDN/FA + MoE topologies.
+ggml_status execute_tp_hc(BackendContext& ctx,
+                          MultiDeviceGroup& group,
+                          const MatchedLlmGraph& g,
+                          const std::vector<MatchedLlmGraph>& rank_g,
+                          bool ffn_only);
 #endif
 
 } // namespace cv84x6::backend

@@ -163,6 +163,14 @@ void HcRequest::emit_layer_attn_stage(const HcDecodeConfig& opts, const std::vec
         ac.offset_rope_cos = scratch.rope.cos_off;
         ac.offset_rope_sin = scratch.rope.sin_off;
         ac.offset_attn_mask = scratch.rope.mask_off;
+        ac.offset_splitk_scratch = scratch.neuron.fa_splitk;
+        const bool use_splitk = ac.can_shard_splitk(cmd.num_cores());
+        if (ac.can_shard_queries(cmd.num_cores()) || ac.can_shard_streams(cmd.num_cores()) || use_splitk) {
+            ac.kv_ready_msg_id = next_m();
+        }
+        if (use_splitk) {
+            ac.splitk_ready_msg_id = next_m();
+        }
         ac.emit_end_barrier = true;
         ac.barrier_msg_id = next_m();
         emit_gqa_attention_4core(cmd, ac);

@@ -3,8 +3,41 @@
 #include "recurrent_move.hpp"
 
 #include <algorithm>
+#include <array>
+#include <mutex>
 
 namespace cv84x6::backend {
+
+namespace {
+
+struct SingleMoeMetaCacheEntry {
+    uint64_t structural_hash = 0;
+    const BufferContext* wbuf0 = nullptr;
+    uint64_t wbuf0_base = 0;
+    const void* attn_norm0_data = nullptr;
+    const void* first_fa_k_buf = nullptr;
+    const void* first_gdn_s_buf = nullptr;
+    size_t n_layers = 0;
+    bool opt_fused_swiglu = true;
+    MoeLayers layers;
+    size_t n_gdn_layers = 0;
+    BufferContext* kv_buf = nullptr;
+    BufferContext* rec_buf = nullptr;
+    uint32_t gdn_conv_dim = 0;
+    const MoeAuxPack* aux = nullptr;
+    bool has_rec_fast = false;
+    uint64_t gdn_conv4_base = 0;
+    uint64_t gdn_conv4_slot_bytes = 0;
+    uint64_t gdn_rec_slot_bytes = 0;
+    uint32_t gdn_n_rows = 0;
+    std::vector<uint64_t> gdn_conv4_layer_offs;
+};
+
+std::mutex g_single_moe_cache_mu;
+std::array<SingleMoeMetaCacheEntry, 4> g_single_moe_cache;
+size_t g_single_moe_cache_next = 0;
+
+} // namespace
 
 ggml_status execute_matched_moe_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
@@ -12,28 +45,140 @@ ggml_status execute_matched_moe_llm_graph(BackendContext& ctx, const MatchedLlmG
 
     BufferContext* wbuf0 = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf0) return GGML_STATUS_FAILED;
-    MoeLayers layers;
+
+    const void* fa_k_buf = nullptr;
+    const void* gdn_s_buf = nullptr;
+    const MatchedLlmLayer* first_fa = nullptr;
+    const MatchedLlmLayer* first_gdn = nullptr;
+    for (const auto& l : g.layers) {
+        if (!l.is_gdn && !first_fa) {
+            first_fa = &l;
+            fa_k_buf = l.k_cache ? l.k_cache->buffer : nullptr;
+        }
+        if (l.is_gdn && !first_gdn) {
+            first_gdn = &l;
+            gdn_s_buf = l.gdn_ssm_states_all ? l.gdn_ssm_states_all->buffer : nullptr;
+        }
+        if (first_fa && first_gdn) break;
+    }
+
+    MoeLayers layers_local;
+    const MoeLayers* layers_ptr = nullptr;
+    const MoeAuxPack* aux_ptr = nullptr;
     LlmBatch batch;
-    if (!layers.resolve(ctx, g, wbuf0, batch) || !batch.prepare_attention(ctx, g) ||
+    bool rec_fast_hit = false;
+    RecurrentBatch state;
+    std::vector<uint64_t> conv4_layer_offs_fast;
+
+    const bool use_cache = !env_flag("CV84X6_NO_MOE_META_CACHE");
+    if (use_cache) {
+        std::lock_guard<std::mutex> lk(g_single_moe_cache_mu);
+        for (const auto& e : g_single_moe_cache) {
+            if (e.wbuf0 == wbuf0 && e.wbuf0_base == wbuf0->base_addr &&
+                e.structural_hash == g.structural_hash &&
+                e.attn_norm0_data == g.layers[0].attn_norm_w->data &&
+                e.first_fa_k_buf == fa_k_buf &&
+                e.first_gdn_s_buf == gdn_s_buf &&
+                e.n_layers == g.layers.size() &&
+                e.opt_fused_swiglu == ctx.opt_fused_swiglu &&
+                e.aux != nullptr) {
+                layers_ptr = &e.layers;
+                aux_ptr = e.aux;
+                batch.n_gdn_layers = e.n_gdn_layers;
+                batch.kv_buf = e.kv_buf;
+                batch.rec_buf = e.rec_buf;
+                batch.gdn_conv_dim = e.gdn_conv_dim;
+                batch.first_fa = first_fa;
+                batch.first_gdn = first_gdn;
+                if (e.has_rec_fast && first_gdn && !first_gdn->gdn_is_replay &&
+                    first_gdn->gdn_rs_in_place && first_gdn->gdn_rs_zero < 0 &&
+                    !first_gdn->gdn_s_copy && first_gdn->gdn_n_seqs == 1u &&
+                    e.rec_buf && e.rec_buf->gdn_conv4_shadow.valid() &&
+                    e.rec_buf->gdn_conv4_shadow.device_addr() == e.gdn_conv4_base &&
+                    first_gdn->gdn_rs_head < e.gdn_n_rows) {
+                    rec_fast_hit = true;
+                    state.gdn_n_seqs = 1u;
+                    state.gdn_rs_head = first_gdn->gdn_rs_head;
+                    state.gdn_conv4_base = e.gdn_conv4_base;
+                    state.gdn_conv4_slot_bytes = e.gdn_conv4_slot_bytes;
+                    state.gdn_rec_slot_bytes = e.gdn_rec_slot_bytes;
+                    conv4_layer_offs_fast = e.gdn_conv4_layer_offs;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!layers_ptr) {
+        if (!layers_local.resolve(ctx, g, wbuf0, batch)) return GGML_STATUS_FAILED;
+        layers_ptr = &layers_local;
+    }
+
+    if (!batch.prepare_attention(ctx, g) ||
         !batch.prepare_outputs(ctx, g) || (!ctx.use_stage_in_ion && !batch.input.prepare(ctx, g))) {
         return GGML_STATUS_FAILED;
     }
+    // Single-row synthetic start-at-cell-0 zeroing requires full RecurrentBatch::prepare
+    if (rec_fast_hit && g.M == 1u && ctx.host_kidxs_buf[0] == 0 &&
+        first_gdn && first_gdn->gdn_ssm_states_all->ne[1] == 1) {
+        rec_fast_hit = false;
+    }
 
     // Recover recurrent history only after the inputs and output rows are ready.
-    const MoeAuxPack& aux = ensure_moe_aux_pack(wbuf0, *rt, g);
-    RecurrentBatch state;
-    if (!state.prepare(ctx, rt, batch.rec_buf, g, batch.first_gdn, batch.n_gdn_layers, batch.gdn_conv_dim)) {
-        return GGML_STATUS_FAILED;
+    const MoeAuxPack& aux = aux_ptr ? *aux_ptr : ensure_moe_aux_pack(wbuf0, *rt, g);
+    if (!rec_fast_hit) {
+        if (!state.prepare(ctx, rt, batch.rec_buf, g, batch.first_gdn, batch.n_gdn_layers, batch.gdn_conv_dim)) {
+            return GGML_STATUS_FAILED;
+        }
     }
-    MoeRequest request{ctx, g, rt, wbuf0, layers, batch, state, aux};
-    request.gdn_conv4_layer_offs.resize(g.layers.size());
-    for (size_t i = 0, gi = 0; i < g.layers.size(); ++i) {
-        if (g.layers[i].is_gdn) request.gdn_conv4_layer_offs[i] = state.gdn_conv4_layer_offs[gi++];
+
+    const bool need_cache_store = use_cache && (layers_ptr == &layers_local);
+    if (need_cache_store) {
+        SingleMoeMetaCacheEntry entry;
+        entry.structural_hash = g.structural_hash;
+        entry.wbuf0 = wbuf0;
+        entry.wbuf0_base = wbuf0->base_addr;
+        entry.attn_norm0_data = g.layers[0].attn_norm_w->data;
+        entry.first_fa_k_buf = fa_k_buf;
+        entry.first_gdn_s_buf = gdn_s_buf;
+        entry.n_layers = g.layers.size();
+        entry.opt_fused_swiglu = ctx.opt_fused_swiglu;
+        entry.layers = layers_local;
+        entry.n_gdn_layers = batch.n_gdn_layers;
+        entry.kv_buf = batch.kv_buf;
+        entry.rec_buf = batch.rec_buf;
+        entry.gdn_conv_dim = batch.gdn_conv_dim;
+        entry.aux = &aux;
+        if (batch.n_gdn_layers > 0 && !state.gdn_is_replay && first_gdn) {
+            entry.has_rec_fast = true;
+            entry.gdn_conv4_base = state.gdn_conv4_base;
+            entry.gdn_conv4_slot_bytes = state.gdn_conv4_slot_bytes;
+            entry.gdn_rec_slot_bytes = state.gdn_rec_slot_bytes;
+            entry.gdn_n_rows = static_cast<uint32_t>(std::max<int64_t>(1, first_gdn->gdn_ssm_states_all->ne[1]));
+            entry.gdn_conv4_layer_offs.resize(g.layers.size(), 0);
+            for (size_t i = 0, gi = 0; i < g.layers.size(); ++i) {
+                if (g.layers[i].is_gdn) entry.gdn_conv4_layer_offs[i] = state.gdn_conv4_layer_offs[gi++];
+            }
+        }
+        std::lock_guard<std::mutex> lk(g_single_moe_cache_mu);
+        const size_t slot = g_single_moe_cache_next++ % g_single_moe_cache.size();
+        g_single_moe_cache[slot] = std::move(entry);
+        layers_ptr = &g_single_moe_cache[slot].layers;
+    }
+
+    MoeRequest request{ctx, g, rt, wbuf0, *layers_ptr, batch, state, aux};
+    if (rec_fast_hit) {
+        request.gdn_conv4_layer_offs = std::move(conv4_layer_offs_fast);
+    } else {
+        request.gdn_conv4_layer_offs.resize(g.layers.size());
+        for (size_t i = 0, gi = 0; i < g.layers.size(); ++i) {
+            if (g.layers[i].is_gdn) request.gdn_conv4_layer_offs[i] = state.gdn_conv4_layer_offs[gi++];
+        }
     }
     request.gdn_conv4_run_base = state.gdn_conv4_base + uint64_t(state.gdn_rs_head) * state.gdn_conv4_slot_bytes;
     request.gdn_rec_run_base = (batch.rec_buf ? batch.rec_buf->base_addr : 0ULL)
                                + uint64_t(state.gdn_rs_head) * state.gdn_rec_slot_bytes;
-    batch.prepare_rope(ctx, layers.rotary_dim);
+    batch.prepare_rope(ctx, layers_ptr->rotary_dim);
     ctx.begin_logits_generation();
     return request.run();
 }

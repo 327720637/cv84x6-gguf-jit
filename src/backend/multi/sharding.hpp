@@ -24,15 +24,18 @@ bool is_nextn_tensor_name(const char* name);
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
 
 enum class TensorShardKind : uint8_t {
-    Replicated = 0,     // Identical full copy on every rank (norms, routers, biases)
-    StageOwned = 1,     // Owned exclusively by one pipeline stage rank (PP mode)
-    ColSplit = 2,       // Split output rows ne[1] evenly across N ranks (Q/K/V, Gate/Up, LM head)
-    RowSplit = 3,       // Split input K ne[0] evenly across N ranks on block boundary (O, Down, ssm_out)
-    GdnQkvSplit = 4,    // Split fused GDN [Q(k_dim), K(k_dim), V(v_dim)] per head across N ranks
-    GdnConvSplit = 5,   // Split GDN conv1d weight [K, 2*k_dim + v_dim] matching GdnQkvSplit
-    GdnHead1dSplit = 6, // Split 1D per-v-head vector [v_heads] across N ranks (ssm_a, ssm_dt.bias)
-    KvHeadSplit = 7,    // Split KV cache tensor [n_kv_heads * head_dim, max_seq, n_streams] across N ranks
-    GdnStateSplit = 8,  // Split GDN conv/ssm state tensor along head/channel axis across N ranks
+    Replicated = 0,        // Identical full copy on every rank (norms, routers, biases)
+    StageOwned = 1,        // Owned exclusively by one pipeline stage rank (PP mode)
+    ColSplit = 2,          // Split output rows ne[1] evenly across N ranks (Q/K/V, Gate/Up, LM head)
+    RowSplit = 3,          // Split input K ne[0] evenly across N ranks on block boundary (O, Down, ssm_out)
+    GdnQkvSplit = 4,       // Split fused GDN [Q(k_dim), K(k_dim), V(v_dim)] per head across N ranks
+    GdnConvSplit = 5,      // Split GDN conv1d weight [K, 2*k_dim + v_dim] matching GdnQkvSplit
+    GdnHead1dSplit = 6,    // Split 1D per-v-head vector [v_heads] across N ranks (ssm_a, ssm_dt.bias)
+    KvHeadSplit = 7,       // Split KV cache tensor [n_kv_heads * head_dim, max_seq, n_streams] across N ranks
+    GdnStateSplit = 8,     // Split GDN conv/ssm state tensor along head/channel axis across N ranks
+    GdnQkvZSplit = 9,      // Split merged GDN [Q(k_dim), K(k_dim), V(v_dim), Z(v_dim)] across N ranks
+    GdnBetaAlphaSplit = 10,// Split merged GDN [beta(v_heads), alpha(v_heads)] across N ranks
+    GateUpExpsSplit = 11,  // Split merged MoE [gate(ffn_exp), up(ffn_exp)] per expert across N ranks
 };
 
 // Pure TP tensor classification rule (host unit-testable without hardware).

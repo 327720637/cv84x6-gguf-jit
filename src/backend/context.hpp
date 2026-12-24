@@ -181,6 +181,7 @@ struct BackendContext {
     uint64_t stage_out_hidden_off = 0;
     DeviceLink multi_link;
     std::shared_ptr<MultiTpCache> tp_cache;
+    std::shared_ptr<void> tp_hc_cache;
     IonBuffer logits_ion;
     IonBuffer router_ion;
     IonBuffer qsa_kpool_ion;

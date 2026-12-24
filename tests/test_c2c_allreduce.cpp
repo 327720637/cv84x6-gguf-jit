@@ -1402,6 +1402,84 @@ TEST_CASE(c2c_prefill_token_cap_adaptive_policy) {
     ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 1u, 64u, 192), 192u);
 }
 
+// ============================================================================
+// 10. Dual-Rank C2C Broadcast + Half-Exchange Functional Simulation (Bit-Exact)
+// ============================================================================
+TEST_CASE(c2c_broadcast_and_exchange_dual_rank_sim) {
+    // 1. Broadcast (Rank 0 -> Rank 1): small (4 KiB Core 3) + large (32 KiB 4-core)
+    for (uint32_t n_bytes : {4096u, 10240u, 32768u}) {
+        MultiCoreCmdBuffer cmd0(4, 0), cmd1(4, 0);
+        uint16_t msg0 = 0x18, msg1 = 0x18;
+        uint32_t seq0 = 0, seq1 = 0;
+        const uint64_t off = 4096ULL;
+        emit_c2c_broadcast_2chip(cmd0, 0u, kTagActNeuron, off, n_bytes, msg0, seq0, true);
+        emit_c2c_broadcast_2chip(cmd1, 1u, kTagActNeuron, off, n_bytes, msg1, seq1, true);
+        cmd0.finalize();
+        cmd1.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd0).ok);
+        ASSERT_TRUE(verify_cmd_buffer(cmd1).ok);
+
+        IsaEmulator e0, e1;
+        e0.alloc_region(kTagActNeuron, off + n_bytes + 4096ULL);
+        e1.alloc_region(kTagActNeuron, off + n_bytes + 4096ULL);
+        std::vector<uint8_t> src(n_bytes), poison(n_bytes, 0xA5);
+        for (uint32_t i = 0; i < n_bytes; ++i) {
+            src[i] = static_cast<uint8_t>((i * 73u + 19u) & 0xFFu);
+        }
+        e0.write_region(kTagActNeuron, off, src.data(), n_bytes);
+        e1.write_region(kTagActNeuron, off, poison.data(), n_bytes);
+
+        auto res = IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd0, cmd1);
+        ASSERT_TRUE(res.ok);
+
+        std::vector<uint8_t> out0(n_bytes), out1(n_bytes);
+        e0.read_region(kTagActNeuron, off, out0.data(), n_bytes);
+        e1.read_region(kTagActNeuron, off, out1.data(), n_bytes);
+        ASSERT_EQ(std::memcmp(out0.data(), src.data(), n_bytes), 0);
+        ASSERT_EQ(std::memcmp(out1.data(), src.data(), n_bytes), 0);
+    }
+
+    // 2. Half-Exchange FP32 (Rank 0 [0..127] <-> Rank 1 [128..255])
+    {
+        const uint32_t half_elems = 128u;
+        const uint64_t base_off = 4096ULL;
+        MultiCoreCmdBuffer cmd0(4, 0), cmd1(4, 0);
+        uint16_t msg0 = 0x18, msg1 = 0x18;
+        uint32_t seq0 = 0, seq1 = 0;
+        emit_c2c_exchange_halves_f32_2chip(cmd0, 0u, kTagActNeuron, base_off, half_elems, msg0, seq0, true);
+        emit_c2c_exchange_halves_f32_2chip(cmd1, 1u, kTagActNeuron, base_off, half_elems, msg1, seq1, true);
+        cmd0.finalize();
+        cmd1.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd0).ok);
+        ASSERT_TRUE(verify_cmd_buffer(cmd1).ok);
+
+        IsaEmulator e0, e1;
+        e0.alloc_region(kTagActNeuron, base_off + 4096ULL);
+        e1.alloc_region(kTagActNeuron, base_off + 4096ULL);
+        std::vector<float> full(2u * half_elems);
+        for (uint32_t i = 0; i < 2u * half_elems; ++i) {
+            full[i] = -3.5f + 0.03125f * static_cast<float>(i);
+        }
+        std::vector<float> r0_init(2u * half_elems, -999.0f);
+        std::vector<float> r1_init(2u * half_elems, +999.0f);
+        std::copy(full.begin(), full.begin() + half_elems, r0_init.begin());
+        std::copy(full.begin() + half_elems, full.end(), r1_init.begin() + half_elems);
+        e0.write_region(kTagActNeuron, base_off, r0_init.data(), r0_init.size() * sizeof(float));
+        e1.write_region(kTagActNeuron, base_off, r1_init.data(), r1_init.size() * sizeof(float));
+
+        auto res = IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd0, cmd1);
+        ASSERT_TRUE(res.ok);
+
+        std::vector<float> got0(2u * half_elems), got1(2u * half_elems);
+        e0.read_region(kTagActNeuron, base_off, got0.data(), got0.size() * sizeof(float));
+        e1.read_region(kTagActNeuron, base_off, got1.data(), got1.size() * sizeof(float));
+        ASSERT_EQ(std::memcmp(got0.data(), full.data(), full.size() * sizeof(float)), 0);
+        ASSERT_EQ(std::memcmp(got1.data(), full.data(), full.size() * sizeof(float)), 0);
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }

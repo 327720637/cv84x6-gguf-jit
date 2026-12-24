@@ -99,6 +99,14 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
         return TensorShardKind::Replicated;
     }
 
+    if (ends_with(s, ".ffn_gate_up_exps.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) * 128 &&
+            (ne[1] % static_cast<int64_t>(2u * n_ranks)) == 0 &&
+            ((ne[1] / static_cast<int64_t>(2u * n_ranks)) % 64) == 0) {
+            return TensorShardKind::GateUpExpsSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
     if (ends_with(s, ".ffn_gate.weight") || ends_with(s, ".ffn_up.weight") ||
         ends_with(s, ".ffn_gate_exps.weight") || ends_with(s, ".ffn_up_exps.weight") ||
         ends_with(s, ".ffn_gate_shexp.weight") || ends_with(s, ".ffn_up_shexp.weight")) {
@@ -139,6 +147,20 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
         }
         return TensorShardKind::Replicated;
     }
+    if (ends_with(s, ".attn_qkv_gate.weight")) {
+        if (ne[1] >= static_cast<int64_t>(n_ranks) &&
+            (ne[1] % static_cast<int64_t>(n_ranks)) == 0) {
+            return TensorShardKind::GdnQkvZSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
+    if (ends_with(s, ".ssm_beta_alpha.weight")) {
+        if (ne[1] >= static_cast<int64_t>(2u * n_ranks) &&
+            (ne[1] % static_cast<int64_t>(2u * n_ranks)) == 0) {
+            return TensorShardKind::GdnBetaAlphaSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
     if (ends_with(s, ".attn_qkv.weight")) {
         if (ne[1] >= static_cast<int64_t>(n_ranks) &&
             (ne[1] % static_cast<int64_t>(n_ranks)) == 0) {
@@ -169,6 +191,9 @@ TensorShardKind classify_tp_cache_tensor(const char* name,
     if (!name || n_ranks <= 1u || ffn_only) return TensorShardKind::Replicated;
     if (!parse_cache_layer_index(name).has_value()) return TensorShardKind::Replicated;
     const std::string s(name);
+    if (contains_substr(s, "idx_") || contains_substr(s, "ple_")) {
+        return TensorShardKind::Replicated;
+    }
     if (contains_substr(s, "k_l") || contains_substr(s, "v_l")) {
         if (ne[0] >= static_cast<int64_t>(n_ranks) &&
             (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {

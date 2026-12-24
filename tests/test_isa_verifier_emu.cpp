@@ -1123,6 +1123,147 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     std::vector<uint16_t> got(M * val_dim);
     emu.read_region(gc.tag_act, gc.offset_out, got.data(), got.size() * 2u);
     assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "gdn_multislot_cb");
+
+    // Also verify M=1, n_seqs=1 LMEM-fused vectorized path across both 1-chip (nk=16,nv=32)
+    // and TP=2 (nk=8,nv=16) topologies, checking output + updated conv_state[1..3] + rec_state!
+    for (uint32_t nk1 : {8u, 16u}) {
+        const uint32_t nv1 = nk1 * 2u;
+        const uint32_t kd1 = nk1 * D, vd1 = nv1 * D, cd1 = 2u * kd1 + vd1;
+        auto qkv1 = f32_vec_to_bf16(make_rand_f32(rng, cd1, -0.4f, 0.4f));
+        auto z1 = f32_vec_to_bf16(make_rand_f32(rng, vd1, -0.8f, 0.8f));
+        auto a1 = f32_vec_to_bf16(make_rand_f32(rng, nv1, -0.5f, 0.5f));
+        auto b1 = f32_vec_to_bf16(make_rand_f32(rng, nv1, -0.5f, 0.5f));
+        auto cw1 = make_rand_f32(rng, ck * cd1, -0.3f, 0.3f);
+        auto na1 = make_rand_f32(rng, nv1, -0.4f, -0.05f);
+        auto dt1 = make_rand_f32(rng, nv1, -0.2f, 0.2f);
+        auto sn1 = make_rand_f32(rng, D, 0.7f, 1.3f);
+        auto cs1 = make_rand_f32(rng, ck * cd1, -0.2f, 0.2f);
+        auto rs1_f = make_rand_f32(rng, nv1 * D * D, -0.1f, 0.1f);
+        auto rs1_bf = f32_vec_to_bf16(rs1_f);
+        auto rs1_in = bf16_vec_to_f32(rs1_bf);
+
+        auto qkv1_f = bf16_vec_to_f32(qkv1);
+        auto z1_f = bf16_vec_to_f32(z1);
+        auto a1_f = bf16_vec_to_f32(a1);
+        auto b1_f = bf16_vec_to_f32(b1);
+        std::vector<float> ref_cs1 = cs1;
+        std::vector<float> qkv1_act(cd1, 0.0f);
+        for (uint32_t c = 0; c < cd1; ++c) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < ck - 1u; ++k) acc += static_cast<double>(cs1[(k + 1u) * cd1 + c]) * cw1[k * cd1 + c];
+            acc += static_cast<double>(qkv1_f[c]) * cw1[(ck - 1u) * cd1 + c];
+            float v = static_cast<float>(acc);
+            qkv1_act[c] = v / (1.0f + std::exp(-v));
+            ref_cs1[1u * cd1 + c] = cs1[2u * cd1 + c];
+            ref_cs1[2u * cd1 + c] = cs1[3u * cd1 + c];
+            ref_cs1[3u * cd1 + c] = qkv1_f[c];
+        }
+        const float qs = 1.0f / std::sqrt(static_cast<float>(D));
+        for (uint32_t kh = 0; kh < nk1; ++kh) {
+            double qn = 0.0, kn = 0.0;
+            for (uint32_t d = 0; d < D; ++d) {
+                float qv = qkv1_act[kh * D + d], kv = qkv1_act[kd1 + kh * D + d];
+                qn += qv * qv; kn += kv * kv;
+            }
+            float qinv = qs / std::sqrt(static_cast<float>(qn) + 1e-6f);
+            float kinv = 1.0f / std::sqrt(static_cast<float>(kn) + 1e-6f);
+            for (uint32_t d = 0; d < D; ++d) {
+                qkv1_act[kh * D + d] *= qinv;
+                qkv1_act[kd1 + kh * D + d] *= kinv;
+            }
+        }
+        std::vector<float> ref_out1(vd1, 0.0f), ref_rs1 = rs1_in;
+        for (uint32_t vh = 0; vh < nv1; ++vh) {
+            const uint32_t kh = vh % nk1;
+            float a_in = a1_f[vh] + dt1[vh];
+            float sp = (a_in > 0.0f ? a_in : 0.0f) + std::log1p(std::exp(-std::fabs(a_in)));
+            float exp_g = std::exp(na1[vh] * sp);
+            float beta = 1.0f / (1.0f + std::exp(-b1_f[vh]));
+            float* S = ref_rs1.data() + vh * D * D;
+            const float* qh = qkv1_act.data() + kh * D;
+            const float* kh_p = qkv1_act.data() + kd1 + kh * D;
+            const float* vh_p = qkv1_act.data() + 2u * kd1 + vh * D;
+            std::vector<float> o(D, 0.0f);
+            for (uint32_t vi = 0; vi < D; ++vi) {
+                double kv_mem = 0.0;
+                for (uint32_t ki = 0; ki < D; ++ki) {
+                    S[vi * D + ki] *= exp_g;
+                    kv_mem += static_cast<double>(S[vi * D + ki]) * kh_p[ki];
+                }
+                float delta = (vh_p[vi] - static_cast<float>(kv_mem)) * beta;
+                double ov = 0.0;
+                for (uint32_t ki = 0; ki < D; ++ki) {
+                    S[vi * D + ki] += delta * kh_p[ki];
+                    ov += static_cast<double>(S[vi * D + ki]) * qh[ki];
+                }
+                o[vi] = static_cast<float>(ov);
+            }
+            double ss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(o[d]) * o[d];
+            float rinv = 1.0f / std::sqrt(static_cast<float>(ss / D) + 1e-6f);
+            for (uint32_t d = 0; d < D; ++d) {
+                float zv = z1_f[vh * D + d];
+                float gz = zv / (1.0f + std::exp(-zv));
+                ref_out1[vh * D + d] = o[d] * rinv * sn1[d] * gz;
+            }
+        }
+
+        auto nl1 = plan_neuron_layout(1u, 256, 256, 4, 4, 64, false, nk1, nv1, D);
+        GdnCoreConfig gc1;
+        gc1.M = 1u; gc1.n_seqs = 1u; gc1.rec_state_bf16 = true;
+        gc1.num_k_heads = nk1; gc1.num_v_heads = nv1; gc1.head_dim = D; gc1.conv_kernel = ck;
+        gc1.offset_qkv = nl1.gdn_qkv; gc1.offset_z = nl1.gdn_z;
+        gc1.offset_alpha = nl1.gdn_alpha; gc1.offset_beta = nl1.gdn_beta;
+        gc1.offset_conv_buf = nl1.gdn_conv_buf; gc1.offset_qkv_act = nl1.gdn_qkv_act;
+        gc1.offset_gb_buf = nl1.gdn_gb_buf; gc1.offset_o_buf = nl1.gdn_o_buf;
+        gc1.offset_out = nl1.attn_out;
+        gc1.offset_conv_w = 0;
+        gc1.offset_neg_a = align_up_sz(cw1.size() * 4u, 256u);
+        gc1.offset_dt_bias = gc1.offset_neg_a + 256u;
+        gc1.offset_ssm_norm = gc1.offset_dt_bias + 256u;
+        gc1.conv_state_slot_stride = ck * cd1 * 4u;
+        gc1.rec_state_slot_stride = nv1 * D * D * 2u;
+
+        MultiCoreCmdBuffer cmd1(CoreTopology{0, 4, true});
+        emit_gdn_core_4core(cmd1, gc1);
+        cmd1.finalize();
+        auto vr1 = verify_cmd_buffer(cmd1);
+        if (!vr1.ok) std::printf("  [VERIFY-FAIL] gdn_m1 nk=%u: %s\n", nk1, vr1.summary().c_str());
+        ASSERT_TRUE(vr1.ok);
+
+        IsaEmulator emu1;
+        emu1.alloc_region(gc1.tag_act, nl1.total_bytes + 4096u);
+        emu1.alloc_region(gc1.tag_weights, gc1.offset_ssm_norm + D * 4u + 256u);
+        emu1.alloc_region(gc1.tag_conv_state, cs1.size() * 4u + 256u);
+        emu1.alloc_region(gc1.tag_rec_state, rs1_bf.size() * 2u + 256u);
+        emu1.write_region(gc1.tag_act, gc1.offset_qkv, qkv1.data(), qkv1.size() * 2u);
+        emu1.write_region(gc1.tag_act, gc1.offset_z, z1.data(), z1.size() * 2u);
+        emu1.write_region(gc1.tag_act, gc1.offset_alpha, a1.data(), a1.size() * 2u);
+        emu1.write_region(gc1.tag_act, gc1.offset_beta, b1.data(), b1.size() * 2u);
+        emu1.write_region(gc1.tag_weights, gc1.offset_conv_w, cw1.data(), cw1.size() * 4u);
+        emu1.write_region(gc1.tag_weights, gc1.offset_neg_a, na1.data(), na1.size() * 4u);
+        emu1.write_region(gc1.tag_weights, gc1.offset_dt_bias, dt1.data(), dt1.size() * 4u);
+        emu1.write_region(gc1.tag_weights, gc1.offset_ssm_norm, sn1.data(), sn1.size() * 4u);
+        emu1.write_region(gc1.tag_conv_state, 0, cs1.data(), cs1.size() * 4u);
+        emu1.write_region(gc1.tag_rec_state, 0, rs1_bf.data(), rs1_bf.size() * 2u);
+
+        auto er1 = emu1.execute(cmd1, true);
+        if (!er1.ok) std::printf("  [EMU-FAIL] gdn_m1 nk=%u: %s\n", nk1, er1.error.c_str());
+        ASSERT_TRUE(er1.ok);
+
+        std::vector<uint16_t> got_out1(vd1);
+        emu1.read_region(gc1.tag_act, gc1.offset_out, got_out1.data(), got_out1.size() * 2u);
+        assert_accuracy_ok(ref_out1, bf16_vec_to_f32(got_out1), 0.999, "gdn_m1_fused_out");
+
+        std::vector<float> got_cs1(ck * cd1);
+        emu1.read_region(gc1.tag_conv_state, 0, got_cs1.data(), got_cs1.size() * 4u);
+        for (size_t i = cd1; i < ck * cd1; ++i) {
+            ASSERT_NEAR(got_cs1[i], ref_cs1[i], 1e-5f);
+        }
+        std::vector<uint16_t> got_rs1(nv1 * D * D);
+        emu1.read_region(gc1.tag_rec_state, 0, got_rs1.data(), got_rs1.size() * 2u);
+        assert_accuracy_ok(ref_rs1, bf16_vec_to_f32(got_rs1), 0.999, "gdn_m1_fused_rec_state");
+    }
 }
 
 TEST_CASE(g3_emu_sparse_moe_onchip_gather_and_prefill) {
@@ -1939,6 +2080,126 @@ TEST_CASE(g3_emu_nope_gqa_separate_gate_scaled_softcap_and_4norm_eps) {
         auto hvr = verify_cmd_buffer(hcmd);
         ASSERT_TRUE(hvr.ok);
     }
+}
+
+// ============================================================================
+// Lane-Major MoeSlicedWeightLayout Bit-Exact Parity (Decode GDMA_gather + Prefill)
+// ============================================================================
+TEST_CASE(emu_moe_sliced_lane_major_bit_exact_parity) {
+    const uint32_t H = 256, F = 256, E = 8, K = 2, gs = 32;
+    DetRng rng(20261224u);
+    std::vector<Dq2PackedWeight> g_exps, u_exps, d_exps;
+    for (uint32_t e = 0; e < E; ++e) {
+        g_exps.push_back(make_rand_dq2_weight(rng, F, H, 4u, gs));
+        u_exps.push_back(make_rand_dq2_weight(rng, F, H, 4u, gs));
+        d_exps.push_back(make_rand_dq2_weight(rng, H, F, 5u, gs)); // W5 split-plane DownProj!
+    }
+    auto pack_sliced = [&](const std::vector<Dq2PackedWeight>& exps, const MoeSlicedWeightLayout& sl) {
+        std::vector<uint8_t> buf(sl.total_bytes, 0);
+        auto write_plane = [&](uint64_t base, uint64_t s_str, uint64_t e_str, uint32_t row_b,
+                               auto get_src) {
+            const size_t n_per_lane = sl.slice_n / kNpuNum;
+            for (uint32_t e = 0; e < E; ++e) {
+                const uint8_t* src = get_src(exps[e]);
+                for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                    uint8_t* dst = buf.data() + base + s * s_str + e * e_str;
+                    const uint8_t* s_src = src + s * e_str;
+                    if (sl.lane_major) {
+                        for (uint32_t r = 0; r < sl.slice_n; ++r) {
+                            const size_t lane = r % kNpuNum;
+                            const size_t slot = r / kNpuNum;
+                            std::memcpy(dst + (lane * n_per_lane + slot) * row_b,
+                                        s_src + static_cast<size_t>(r) * row_b, row_b);
+                        }
+                    } else {
+                        std::memcpy(dst, s_src, e_str);
+                    }
+                }
+            }
+        };
+        write_plane(sl.w0_base, sl.w0_slice_stride, sl.w0_exp_stride, sl.p0_kb,
+                    [](const Dq2PackedWeight& p) { return p.weights.data(); });
+        if (sl.p1_kb > 0) {
+            write_plane(sl.w1_base, sl.w1_slice_stride, sl.w1_exp_stride, sl.p1_kb,
+                        [](const Dq2PackedWeight& p) { return p.weights.data() + p.plane1_byte_offset(); });
+        }
+        write_plane(sl.q_base, sl.q_slice_stride, sl.q_exp_stride, sl.ng * sl.q_elem_bytes,
+                    [](const Dq2PackedWeight& p) {
+                        return reinterpret_cast<const uint8_t*>(p.scale_zp.data());
+                    });
+        return buf;
+    };
+
+    std::vector<uint16_t> x_bf(H), hid_bf(H);
+    for (uint32_t i = 0; i < H; ++i) {
+        x_bf[i] = f32_to_bf16(0.25f * std::sin(0.13f * static_cast<float>(i)));
+        hid_bf[i] = f32_to_bf16(0.1f * std::cos(0.07f * static_cast<float>(i)));
+    }
+    std::vector<uint32_t> top_idx_eu(K * 8u, 0u);
+    std::vector<float> top_w_eu(K * 8u, 0.0f);
+    top_idx_eu[0] = 2u; top_idx_eu[8] = 5u;
+    for (uint32_t i = 0; i < 8u; ++i) { top_w_eu[i] = 0.6f; top_w_eu[8u + i] = 0.4f; }
+
+    auto run_decode = [&](bool lane_major) {
+        MoeSlicedWeightLayout sl_g, sl_u, sl_d;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(F, H, E, 4u, gs, 0, sl_g, lane_major));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(F, H, E, 4u, gs, 0, sl_u, lane_major));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(H, F, E, 5u, gs, 0, sl_d, lane_major));
+        ASSERT_EQ(sl_g.lane_major, lane_major);
+        ASSERT_EQ(sl_d.lane_major, lane_major);
+
+        auto wg = pack_sliced(g_exps, sl_g);
+        auto wu = pack_sliced(u_exps, sl_u);
+        auto wd = pack_sliced(d_exps, sl_d);
+        const uint64_t off_u = align_up_sz(wg.size(), 4096u);
+        const uint64_t off_d = align_up_sz(off_u + wu.size(), 4096u);
+        auto shift = [](MoeSlicedWeightLayout sl, uint64_t base) {
+            sl.w0_base += base;
+            if (sl.p1_kb) sl.w1_base += base;
+            sl.q_base += base;
+            return sl;
+        };
+        MoeFfnOnChipDecodeConfig cfg;
+        cfg.hidden_size = H; cfg.ffn_exp_size = F; cfg.n_experts = E; cfg.top_k = K;
+        cfg.group_size = gs; cfg.gate_bits = 4u; cfg.up_bits = 4u; cfg.down_bits = 5u;
+        cfg.tag_act = 4; cfg.tag_routing = 4; cfg.tag_weights = 9;
+        cfg.offset_norm_x = 0;
+        cfg.offset_hidden = 4096;
+        cfg.offset_out = 8192;
+        cfg.offset_moe_swiglu = 12288;
+        cfg.offset_top_idx_eu = 24576;
+        cfg.offset_top_w_eu = 28672;
+        cfg.fuse_residual_add = true;
+        cfg.gate_sliced = shift(sl_g, 0);
+        cfg.up_sliced = shift(sl_u, off_u);
+        cfg.down_sliced = shift(sl_d, off_d);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        emit_moe_ffn_decode_onchip_4core(cmd, cfg, msg);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, 65536);
+        emu.alloc_region(9, off_d + wd.size() + 4096u);
+        emu.write_region(4, cfg.offset_norm_x, x_bf.data(), H * 2u);
+        emu.write_region(4, cfg.offset_hidden, hid_bf.data(), H * 2u);
+        emu.write_region(4, cfg.offset_top_idx_eu, top_idx_eu.data(), top_idx_eu.size() * 4u);
+        emu.write_region(4, cfg.offset_top_w_eu, top_w_eu.data(), top_w_eu.size() * 4u);
+        emu.write_region(9, 0, wg.data(), wg.size());
+        emu.write_region(9, off_u, wu.data(), wu.size());
+        emu.write_region(9, off_d, wd.data(), wd.size());
+        ASSERT_TRUE(emu.execute(cmd).ok);
+
+        std::vector<uint16_t> out(H);
+        emu.read_region(4, cfg.offset_out, out.data(), H * 2u);
+        return out;
+    };
+
+    const auto ref = run_decode(/*lane_major=*/false);
+    const auto got = run_decode(/*lane_major=*/true);
+    ASSERT_EQ(std::memcmp(ref.data(), got.data(), H * sizeof(uint16_t)), 0);
 }
 
 int main() {

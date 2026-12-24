@@ -379,7 +379,8 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
         fill_gather_req(ctx.launch_req, /*use_live_kv=*/true);
         submit(ctx.launch_req);
     }
-    const double total_ms = (do_prof || do_wf) ? (now_ms() - t0) : 0.0;
+    const double t_after_npu = (do_prof || do_wf) ? now_ms() : 0.0;
+    const double total_ms = (do_prof || do_wf) ? (t_after_npu - t0) : 0.0;
 
     const float* guard;
     if (mapped_neuron) {
@@ -391,13 +392,14 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
         guard = host_router_scores.data();
     }
     check_route_guard(g, guard, score_bytes, guard_stride);
+    const double guard_ms = (do_prof || do_wf) ? (now_ms() - t_after_npu) : 0.0;
 
     if (do_prof || do_wf) {
         std::fprintf(stderr,
                      "[cv84x6-moe-prof] decode M=%u ONCHIP-1LAUNCH p2tn=%u bf16_gdn=%d sym2b=%d: "
-                     "1-launch total=%.3fms (%.2f tok/s)\n",
+                     "1-launch total=%.3fms (%.2f tok/s) guard=%.3fms\n",
                      g.M, p2_tn, gdn_fp32 ? 0 : 1, env_flag("CV84X6_DISABLE_SYM_SCALE_2B") ? 0 : 1,
-                     total_ms, (total_ms > 0.0) ? (g.M * 1000.0 / total_ms) : 0.0);
+                     total_ms, (total_ms > 0.0) ? (g.M * 1000.0 / total_ms) : 0.0, guard_ms);
     }
 
     profile_gather(plan, p2_tn, local_c0, total_ms);

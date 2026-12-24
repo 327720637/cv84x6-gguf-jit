@@ -359,6 +359,18 @@ struct GqaAttentionConfig {
     // Nonzero reserves a separate fence between a single writer for each KV
     // head and all of its query readers. Read-only attention needs no fence.
     uint16_t kv_ready_msg_id = 0;
+    // Decode Split-K across idle cores (when n_kv_heads < num_cores):
+    // Shards KV blocks across k_shards = num_cores / n_kv_heads cores with exact
+    // FP32 log-sum-exp reduction in tag_out at offset_splitk_scratch.
+    uint64_t offset_splitk_scratch = UINT64_MAX;
+    uint16_t splitk_ready_msg_id = 0;
+
+    bool can_shard_splitk(uint32_t cores) const {
+        return !kv_write_only && M == 1u && n_streams == 1u && kv_write_runs.empty() &&
+               offset_splitk_scratch != UINT64_MAX &&
+               n_kv_heads && n_kv_heads < cores && (cores % n_kv_heads) == 0u &&
+               kv_bucket >= (cores / n_kv_heads) * 256u;
+    }
 
     bool can_shard_streams(uint32_t cores) const {
         return (skip_kv_write || per_token_kv_write) && !kv_write_only &&

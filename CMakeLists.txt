@@ -393,6 +393,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/dense_chunk.cpp
             src/backend/multi/pp_exec.cpp
             src/backend/multi/tp_exec.cpp
+            src/backend/multi/tp_hc.cpp
             src/backend/moe/weights.cpp
             src/backend/moe/ops.cpp
             src/backend/moe/execute.cpp

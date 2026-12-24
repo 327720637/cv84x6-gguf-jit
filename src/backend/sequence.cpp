@@ -22,11 +22,15 @@ uint32_t choose_kv_bucket(uint32_t max_pos_plus_1, uint32_t max_seq, bool is_pre
         uint32_t b = (need <= 64u) ? 64u : (need <= 128u) ? 128u : align_up(need, 256u);
         return std::min(b, align_up(max_seq, 64u));
     }
-    // Power-of-2 buckets for decode (minimizes JIT bucket churn during token-by-token generation!)
-    uint32_t b = 64u;
-    while (b < need && b < 4096u) b *= 2u;
-    if (b < need) b = align_up(need, 512u);
-    return std::min(b, align_up(max_seq, 64u));
+    // Power-of-2 buckets up to 1024, then 512-aligned above 1024:
+    // keeps JIT bucket churn minimal (1 bucket covers 512 decode steps) while avoiding
+    // the 2048 -> 4096 jump that wastes 37.5% KV bandwidth at 2K context!
+    if (need <= 1024u) {
+        uint32_t b = 64u;
+        while (b < need) b *= 2u;
+        return std::min(b, align_up(max_seq, 64u));
+    }
+    return std::min(align_up(need, 512u), align_up(max_seq, 64u));
 }
 
 uint32_t choose_prefill_chunk(const MatchedLlmGraph& g) {
