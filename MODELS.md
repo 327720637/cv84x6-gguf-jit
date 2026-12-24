@@ -10,6 +10,63 @@
 
 ---
 
+<a id="glossary"></a>
+## 0. 术语、缩写与测试条件说明
+
+为避免跨模型类别与跨部署形态的指标口径产生误解，本文档中出现的所有高频缩写、计时边界与测试条件统一定义如下：
+
+### 0.1 硬件形态、并行拓扑与内存缩写
+
+| 缩写 / 标记 | 完整含义与测试条件说明 |
+|---|---|
+| **`SoC` / `PCIe EP` / `dev 0` / `dev 1`** | `SoC` 为片上直连运行模式（默认设备 `dev 0`）；`PCIe EP` 为 PCIe 加速卡 Endpoint 模式（如 `dev 1`，由主机通过 PCIe 下发任务与权重）。「双芯协同」指 `SoC dev 0 + PCIe EP dev 1` 联合推理（代码路径同时兼容纯 `2× / N× PCIe EP` 拓扑）。 |
+| **`1c` / `2c` / `4c`（`1/2/4-Core`）** | 通过 `CV84X6_CORE_LIST` 指定的 CV84X6 NPU 物理运行核数。默认全 4 核（`4c` = `0,1,2,3`）；`2c` 如 `0,1`、`1c` 如 `3`，用于验证多业务拼卡与核宽扩展性。 |
+| **`PP=2`（Pipeline Parallelism）** | 双芯**流水线并行**：将模型按层均分到两颗芯片，并在 Prefill 阶段按微批（`C=256/512`）重叠执行。主要提升**长上下文 Prefill 吞吐**与大权重分担，Decode 阶段仍按层串行接力。 |
+| **`TP=2`（Tensor Parallelism）** | 双芯**张量并行**：将每层矩阵按列/行切分到两颗芯片同步计算，层间执行 AllReduce 汇总。可同时加速 **Prefill 与 Decode**（硬件 C2C 模式下 Decode 加速比可达 `1.7×–1.86×`）。 |
+| **`C2C=1` / `C2C=0` / `ar_pct`** | 双芯 `TP=2` 的片间通信方式：`C2C=1`（默认 `CV84X6_C2C_ALLREDUCE=auto` 检测到硬件拓扑时自动启用）开启硬件 **CDMA Chip-to-Chip AllReduce + 单发射整图融合**，免去 Host 侧往返同步，`ar_pct=0.0%`（Host 侧 AllReduce 耗时占比归零）；`C2C=0` 强制关闭硬件 C2C、回退 Host 侧直连映射（`DirectMmapDma`）作为对照基线。 |
+| **`FORCE_HOST_XFER=1` / `-sm layer`** | `FORCE_HOST_XFER=1` 强制经主机内存中转，用于验证无片间直连的纯 `2× PCIe EP` 通用兼容路径；`-sm layer` 为上游 `llama.cpp` 原生跨设备按层拆分模式（无微批流水线优化，仅作对照）。 |
+| **`ION` / `peak_ion` / `post_ion`** | `ION` 为 CV84X6 NPU 专用设备内存池（由系统 `memory_edit` 划分）；`peak_ion` 为推理全流程 NPU 显存峰值；`post_ion = 0 B` 表示进程退出后 NPU 显存 100% 释放无泄漏。 |
+| **`VmHWM` / `RSS`** | Host 侧 Linux 进程物理内存历史峰值（High-Water Mark）/ 当前常驻内存集（Resident Set Size）。 |
+
+<a id="glossary-metrics"></a>
+### 0.2 性能计时与吞吐指标口径（按前端分类）
+
+| 适用前端 | 缩写 / 标记 | 完整含义与计时边界 |
+|---|---|---|
+| **LLM** (`llama.cpp`) | **`pp512` / `pp2048` / `pp2K`** | **Prompt Processing（预填充吞吐）**，单位 `t/s`（tokens/s），数字表示输入 prompt token 数。 |
+| **LLM** (`llama.cpp`) | **`tg64` / `tg96` / `tg128`** | **Text Generation（逐 token 解码吞吐）**，单位 `t/s`，数字表示生成 token 数。除非表格显式标注前置上下文深度 `d=2048/4096/8192`，否则默认为 `llama-bench` 标准空历史起点（`d=0`）。 |
+| **LLM** (`llama.cpp`) | **`d=0 / 2048 / 4096 / 8192`** | `llama-bench -d` 指定的**前置上下文深度**（开始 Decode 时 KV cache 中已预填充的历史 token 长度）。 |
+| **LLM** (`llama.cpp`) | **`TTFT` / `TPS`** | **Time To First Token**（首字延迟，单位 `s`，含请求处理与 Prefill）/ **Tokens Per Second**（解码生成速率，`t/s`）。 |
+| **LLM** (`llama.cpp`) | **`B=1/2/4/8`、`S_PP`、`S_TG`、`S`/`S_ALL`** | 并发合批路数（`-np 8 -cb` 为连续合批 Continuous Batching）；`S_PP` 为所有并发路**聚合 Prefill 吞吐**、`S_TG` 为**聚合 Decode 吞吐**、`S`/`S_ALL` 为 Prefill+Decode 合并总吞吐（单位均为 `t/s`）。 |
+| **LLM** (`llama.cpp`) | **`1K+128` / `256+32` / `512/2K/8K + 128`** | 测试负载规格，表示「输入 prompt token 数 + 输出生成 token 数」。常用参数：`-ub`（微批大小）、`-fa on/1`（FlashAttention）、`-c`（上下文窗口）、`-kvu`（统一 KV 池）、`-lm none`（跳过非必要内存映射）、`--cache-ram 0`（关闭跨请求前缀缓存以测纯计算性能）。 |
+| **Diffusion** (`stable-diffusion.cpp`) | **`E2E`（务必区分冷启动 vs 热启动）** | **End-to-End（端到端总耗时）**，从命令启动或收到请求到输出最终图片（`.png`）/ 音视频（`.avi`）的墙钟耗时：<br>• **`sd-cli` 冷启动 E2E**：单次进程完整执行，**包含磁盘冷读全量权重（如 MiniMax-H3 合计 `30.7–32.5 GiB`）、CPU↔ION 权重搬运、首轮 JIT 编译、TE/DiT/VAE 全部计算与文件落盘**；开启 `--offload-to-cpu` 时，读盘与阶段间搬运可占总耗时 `50%–90%`。<br>• **`sd-server` 热启动 E2E（全常驻 ION）**：服务常驻且 NPU ION 足以同时容纳全部组件（如 64GB DDR 分配 `50 GiB ION` 并关闭 `--offload-to-cpu`），第 2 轮及后续新 prompt 请求 **0 读盘、0 搬运、0 重编译**，耗时基本等同纯 NPU 计算；表格中同时区分 **DGL（推理核心墙钟）** 与 **HTTP wall（含网络与 PNG/AVI 封装）**。 |
+| **Diffusion** (`stable-diffusion.cpp`) | **`DGL E2E` / `TE` / `DiT` / `FL2VA` / `UNet` / `VAE`** | `DGL` 为 Diffusion Generation Loop 纯推理链路耗时（不含冷进程启动与首轮全量读盘）；`TE` = Text Encoder（文本编码器）、`DiT` = Diffusion Transformer、`FL2VA` = 音视频联合扩散主干、`VAE` / `Audio VAE` = 图像/视频/音频变分自编码器。 |
+| **Diffusion** (`stable-diffusion.cpp`) | **`s/it` / `it/s` / `tiles` / `multi_fullnet` / `cpu_fb`** | 采样或瓦片解码的稳态单步耗时（秒/步）与速率（步/秒）；`tiles`（`--vae-tiling`）为分块 VAE 解码瓦片数（如 `1024×1024` 为 49 tiles、`512×512` 为 9 tiles）；`multi_fullnet` 为整轮向 NPU 提交的整图/子图发射总次数（越低表示算子融合越彻底）；`cpu_fb` 为回退 CPU 执行的算子数或耗时。 |
+| **Diffusion** (`stable-diffusion.cpp`) | **`--offload-to-cpu` / `--mmap` / `--attn-type flash` / `cfg` / `steps` / `seed`** | `--offload-to-cpu` 在各阶段结束后把闲置组件卸载回 CPU 以降低峰值 ION；`--mmap` 使用只读文件内存映射以控制 Host 匿名内存（32GB 低 RAM 设备防 OOM 必选）；`--attn-type flash` 启用 FlashAttention 加速 ViT/DiT；`cfg` = Classifier-Free Guidance 引导系数、`steps` = 采样步数、`seed` = 随机种子。 |
+| **ASR / 声纹 / 向量 / ONNX** | **`RTF` / `encode` / `decode` / `batchd` / `prompt`** | **`RTF`（Real-Time Factor，实时率）** = `推理耗时 ÷ 音频时长`，越小越快（如 `RTF=0.068` 表示处理耗时仅为音频长度的 `6.8%`，即 `14.7×` 实时）；`encode/decode/batchd/prompt` 为 `whisper-bench` 四项标准子指标。 |
+| **ASR / 声纹 / 向量 / ONNX** | **`vec/s` / `items/s` / `pairs/s` / `Init` / `Cold` / `Hot` / `splits=1`** | 每秒处理的向量条数 / 文档数 / 重排对数；`Init / Cold / Hot` 为 ONNX Runtime 会话初始化 / 首次推理（含首轮编译）/ 热态中位推理耗时；`CV84X6=N/0 (100%)` 与 `splits=1` 表示全部 `N` 个计算节点由 CV84X6 NPU 完整接管且合并为 1 张整图。 |
+
+### 0.3 精度、一致性与系统健康缩写
+
+| 缩写 / 标记 | 完整含义与判定标准 |
+|---|---|
+| **`PPL` / `\|ΔPPL\|` / `4c`–`584c`** | **Perplexity（困惑度，越低越好）**，在 `wiki.test.raw` 标准评测集测得；`Nc`（如 `8c`、`32c`、`584c`）表示参与评测的文本 chunk 数量（`584c` 为全量）；`\|ΔPPL\|` 为相对参考后端（同机 CPU 或 CUDA）的相对偏差百分比。 |
+| **`Cos` / `cos512` / `Top1` / `EXACT_MATCH`** | 输出特征或 logits 的余弦相似度（越接近 `1.0` 越好；`cos512` 为 512 上下文长度 logits 余弦）；`Top1` 为贪心解码首候选命中率；`EXACT_MATCH` 表示多路并发或跨配置贪心输出逐 token 完全一致。 |
+| **`PSNR` / `SSIM` / `MAE` / `MaxDiff`** | 图像与视频像素一致性指标：峰值信噪比（dB，`inf dB` 表示逐像素完全一致）/ 结构相似度（`0–1`）/ 平均绝对误差 / 最大单通道像素差（0–255 量化域）。 |
+| **`WER` / `CER` / `RMS`** | 英文词错率（Word Error Rate）/ 中文字符错率（Character Error Rate，`0%` 为逐字一致）/ 音频波形均方根能量（校验无静音塌缩或杂音爆炸）。 |
+| **`Spearman` / `Pearson` / `rank_eq`** | 重排打分的斯皮尔曼秩相关系数 / 皮尔逊线性相关系数 / 排序结果完全一致的比例。 |
+| **`1024 MiB 投毒`（`CV84X6_POISON_ION_MIB=1024`）** | 独立校验轮次在分配 ION 前先用 `0x7FFF7FFF`（NaN 载荷）写满 1024 MiB 显存再释放，验证输出与干净启动**逐字节（SHA-256）完全一致**，证明无任何未初始化显存读取。 |
+| **`fallback=0` / `0 NaN` / `0 OOM` / `mbox timeout = 0`** | 零算子回退 CPU / 零数值 NaN / 零内存溢出 / 零固件通信邮箱超时。 |
+
+### 0.4 常见模型架构缩写速查
+
+- **`GDN`**：Gated DeltaNet 线性注意力层；**`FA`**：Full Attention 全注意力层；**`SWA`**：Sliding Window Attention 滑动窗口注意力；**`NoPE`**：无位置编码注意力层；**`GQA`**：Grouped-Query Attention。
+- **`MoE` / `E256/k8`**：Mixture-of-Experts 稀疏混合专家架构（如总计 256 个专家，每个 token 激活 Top-8）。
+- **`HC` / `QSA` / `PLE`**：Hyper-Connections / Query-Key-Value 共享注意力 / Per-Layer Embeddings 逐层嵌入表（支持 0-ION Host 查表省显存）。
+- **`MTP`**：Multi-Token Prediction 投机解码辅助头；**`ViT`**：Vision Transformer 视觉编码器；**`TDNN` / `FCM` / `StatsPool`**：声纹时延神经网络 / 特征上下文模块 / 统计池化；**`T2I` / `T2VA`**：文生图 / 文生音视频。
+
+---
+
 ## 1. 总体模型总览（共 36 款已实测模型）
 
 > 点击「模型」列即可跳转至对应模型的独立专项小节（含各条件下的正式性能与精度记录）。
@@ -47,8 +104,8 @@
 | 29 | [**CAM++**](#model-campplus) | Speaker Verification | `llama.cpp` | `chatterbox_spkenc` FCM 2D-ResNet + TDNN + 3×CAMDenseTDNN + StatsPool · 192d · ~7M | `campplus_cn_common-F16.gguf` (`13.6 MiB`) / `mmproj-chatterbox-F16.gguf` (`568 MiB`) | [HF: FunASR](https://huggingface.co/funasr/campplus) · [HF: Chatterbox](https://huggingface.co/ggml-org/chatterbox-GGUF) | SoC / 切核 |
 | 30 | [**Stable Diffusion 1.5**](#model-sd-15) | Diffusion (UNet T2I) | `stable-diffusion.cpp` | CLIP TE + 2D UNet + VAE · ~0.9B | `stable-diffusion-v1-5-pruned-emaonly-f16.gguf` (`1.99 GiB`) | [HF](https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF) | SoC / 切核 |
 | 31 | [**Z-Image-Turbo**](#model-z-image-turbo) | Diffusion (DiT T2I) | `stable-diffusion.cpp` | 6B DiT + Qwen3-4B TE + Flux AE VAE | `z-image-turbo-Q4_K_M.gguf` (`3.59 GiB`) + `Qwen3-4B-Instruct-2507-Q4_K_M.gguf` (`2.33 GiB`) + `ae.safetensors` (`319.8 MiB`) | [HF: DiT](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) · [HF: VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell) | SoC / 切核 |
-| 32 | [**MiniMax-H3-Image**](#model-minimax-h3-image) | Diffusion (DiT T2I) | `stable-diffusion.cpp` | 50L DiT (`5376d/14336ffn`) + 50L Qwen3-VL-32B TE + 24L ViT VAE | `minimax_h3_image_pruned-UD-Q4_K_XL.gguf` (`12.67 GiB`) + `qwen3vl_32b` (`16.97 GiB`) + `image_vae` (`1.1 GiB`) | [HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | SoC / 切核 |
-| 33 | [**MiniMax-H3 (T2VA)**](#model-minimax-h3-t2va) | Diffusion (Audio-Video) | `stable-diffusion.cpp` | 50L FL2VA DiT + 50L TE + 36L Video VAE + BigVGAN Audio VAE | `minimax_h3_fl2va_pruned-Q4_K.gguf` (`10.64 GiB`) + `qwen3vl_32b` (`16.97 GiB`) + `video_vae` (`4.9 GiB`) + `audio_vae` (`578 MiB`) | [HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) | SoC / 切核 |
+| 32 | [**MiniMax-H3-Image**](#model-minimax-h3-image) | Diffusion (DiT T2I) | `stable-diffusion.cpp` | 50L DiT (`5376d/14336ffn`) + 50L Qwen3-VL-32B TE + 24L ViT VAE | `minimax_h3_image_pruned-UD-Q4_K_XL.gguf` (`12.67 GiB`) + `qwen3vl_32b` (`16.97 GiB`) + `image_vae` (`1.1 GiB`) | [HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | SoC (冷/热/32G模拟) / 切核 |
+| 33 | [**MiniMax-H3 (T2VA)**](#model-minimax-h3-t2va) | Diffusion (Audio-Video) | `stable-diffusion.cpp` | 50L FL2VA DiT + 50L TE + 36L Video VAE + BigVGAN Audio VAE | `minimax_h3_fl2va_pruned-Q4_K.gguf` (`10.64 GiB`) + `qwen3vl_32b` (`16.97 GiB`) + `video_vae` (`4.9 GiB`) + `audio_vae` (`578 MiB`) | [HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) | SoC (冷/热/32G模拟) / 切核 |
 | 34 | [**BGE-Small-en-v1.5 (ONNX)**](#model-ort-bge-small) | ONNX Encoder | `onnxruntime-ggml` | 12L BERT · 623 fused nodes · `B=1, S=128` | `bge-small-en-v1.5.onnx` (`127 MB`) | [HF](https://huggingface.co/BAAI/bge-small-en-v1.5) | SoC (F16 / Q8_0) |
 | 35 | [**Pocket-TTS-English (ONNX)**](#model-ort-pocket-tts) | ONNX Speech TTS | `onnxruntime-ggml` | 2064 nodes 流式 `seq=1` 语音合成 | `pocket-tts-english-fp32.onnx` (`434 MB`) | [GH](https://github.com/thewh1teagle/onnxruntime-ggml) | SoC (F16 / Q8_0) |
 | 36 | [**Silero-VAD (ONNX)**](#model-ort-silero-vad) | ONNX VAD | `onnxruntime-ggml` | 含控制流 `If` 轻量语音活动检测 | `silero_vad.onnx` (`2.2 MB`) | [GH](https://github.com/snakers4/silero-vad) | SoC |
@@ -56,6 +113,8 @@
 ---
 
 ## 2. 大语言模型与稀疏 MoE（LLM — Dense / Hybrid / Sparse MoE）
+
+> **本章测试条件口径**：`llama-bench` 中 `tg64/tg96/tg128` 除显式标注 `d=2048/4096/8192`（前置上下文深度）外，均在空历史起点（`d=0`）测得；`llama-batched-bench` 与 `llama-server` 均标注了「输入长度+输出长度」（如 `1K+128`、`256+32`）与并发路数 `B`。术语详见 [§0 术语、缩写与测试条件说明](#glossary)。
 
 <a id="model-qwen35-4b"></a>
 ### 2.1 Qwen3.5-4B
@@ -613,20 +672,22 @@
 ## 6. 图像与音视频扩散生成模型（Diffusion — `stable-diffusion.cpp`）
 
 > 零改动上游 `stable-diffusion.cpp`（`master-1282-96eeca1`）+ GGML Backend API v4 插件 `libggml-cv84x6.so`；全系使用纯拓扑通用 2D/DiT 原语与 Resident BF16 激活池，0 模型名硬编码。
+>
+> **本章计时口径说明**：表格中明确区分 **`sd-cli` 冷启动 E2E**（单次命令行进程，包含磁盘冷读全量权重 + CPU↔ION 搬运 + 首轮 JIT 编译 + 全阶段推理 + 落盘）、**`DGL E2E`**（纯推理链路耗时，不含冷读盘），以及 **`sd-server` 真热启动 E2E**（常驻服务全权重留驻 ION，0 读盘 0 搬运，关闭 `--conditioning-cache-size 0` 且每轮更换新 prompt 实算 TE）。完整定义见 [§0.2](#glossary-metrics)。
 
 <a id="model-sd-15"></a>
 ### 6.1 Stable Diffusion 1.5
 
 - **规格与来源**：CLIP Text Encoder + 2D UNet + VAE（~0.9B），`stable-diffusion-v1-5-pruned-emaonly-f16.gguf`（`1.986 GiB` / `2,132,586,944 B`）；来源：[HF](https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF)。
 
-#### 条件 A：单芯 SoC 4 核（最多 5 条）
+#### 条件 A：单芯 SoC 4 核（`sd-cli` 单次冷启动；E2E 含权重加载、CLIP 编码、UNet 采样与 VAE 落盘，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | `512×512` 4 步 `cfg=7.5`（P1 Resident BF16 + 空间 M-Sharding） | UNet 稳态 **`0.568 s/it`**（`4c/1c = 2.73×`）/ VAE **`2.72 s`** / E2E **`17.54–17.66 s`** | vs 8 核 ARM CPU `PSNR=33.32 dB, SSIM=0.9228, Cos=0.99894`；1024 MiB 投毒 `max_diff=0` | PR #64 |
-| 2 | `512×512` 回归复验（PR #71 基线） | UNet `1.77 it/s` / E2E `29.89 s`（默认参数回归口径） | vs CPU `PSNR=33.86 dB, Cos=0.999108`；0 回归 | PR #71 |
+| 1 | `512×512` 4 步 `cfg=7.5`（P1 Resident BF16 + 空间 M-Sharding） | UNet 稳态 **`0.568 s/it`**（`4c/1c = 2.73×`）/ VAE **`2.72 s`** / 冷启动 E2E **`17.54–17.66 s`** | vs 8 核 ARM CPU `PSNR=33.32 dB, SSIM=0.9228, Cos=0.99894`；1024 MiB 投毒 `max_diff=0` | PR #64 |
+| 2 | `512×512` 回归复验（PR #71 基线） | UNet `1.77 it/s` / 冷启动 E2E `29.89 s`（默认参数回归口径） | vs CPU `PSNR=33.86 dB, Cos=0.999108`；0 回归 | PR #71 |
 | 3 | `512×512` 20 步 `euler_a cfg=7.0`（PR #76 4c 异步高水位修复 + 规划器加速） | 采样 **`21.70 s`**（`1.79 it/s`, 较基线 `-2.9%`），`multi_fullnet 9,912 → 9,248` | 与基线 **100% SHA-256 逐字节一致**（`MaxDiff=0`），vs CPU `Cos=0.998198` | PR #76 |
 
-#### 条件 B：`1/2/4-Core` 动态切核（`512×512` 20 步，最多 5 条）
+#### 条件 B：`1/2/4-Core` 动态切核（`512×512` 20 步 `euler_a cfg=7.0`，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
 | 1 | `1 / 2 / 4` 核扩展复测（`euler_a cfg=7.0`） | 采样总耗时 `40.56 → 27.18 → 21.70 s` | `1c / 2c / 4c` 均与基线 **100% SHA-256 逐字节一致**（`MaxDiff=0`） | PR #76 |
@@ -638,14 +699,14 @@
 
 - **规格与来源**：6B DiT + `Qwen3-4B` Text Encoder + `Flux AE` VAE，`z-image-turbo-Q4_K_M.gguf`（`3.586 GiB`）+ `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`（`2.326 GiB`）+ `ae.safetensors`（`319.8 MiB`）；来源：[HF: DiT](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) · [HF: VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell)。
 
-#### 条件 A：单芯 SoC 4 核（最多 5 条）
+#### 条件 A：单芯 SoC 4 核（`sd-cli` 单次冷启动；E2E 含三组件冷加载、采样与 VAE 落盘，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | `512×512` 4 步 `cfg=1.0`（`--attn-type auto`） | DiT 稳态 **`0.840 s/it`**（`4c/1c = 3.30×`）/ 4-step 采样 `6.32 s` / E2E **`12.75 s`** | 常驻命中率 `98.0%`；默认 auto 自动选中 flash（`max_diff=0`）；1024 MiB 投毒逐字节一致 | PR #64 |
-| 2 | `256×256` 4 步 `cfg=1.0` | DiT 稳态 **`0.260 s/it`**（`4c/1c = 2.60×`）/ E2E **`11.98 s`** | vs ARM CPU `PSNR=25.34 dB, SSIM=0.9113, Cos=0.99235`；投毒一致 | PR #64 |
+| 1 | `512×512` 4 步 `cfg=1.0`（`--attn-type auto`） | DiT 稳态 **`0.840 s/it`**（`4c/1c = 3.30×`）/ 4-step 采样 `6.32 s` / 冷启动 E2E **`12.75 s`** | 常驻命中率 `98.0%`；默认 auto 自动选中 flash（`max_diff=0`）；1024 MiB 投毒逐字节一致 | PR #64 |
+| 2 | `256×256` 4 步 `cfg=1.0` | DiT 稳态 **`0.260 s/it`**（`4c/1c = 2.60×`）/ 冷启动 E2E **`11.98 s`** | vs ARM CPU `PSNR=25.34 dB, SSIM=0.9113, Cos=0.99235`；投毒一致 | PR #64 |
 | 3 | `512×512` 4 步 `euler cfg=1.0`（PR #76 回归加速） | 4-step 采样 **`5.81–5.90 s`**（`1.25 it/s`, 较基线 `-3.2%`），`multi_fullnet 920 → 908` | 与基线 **100% SHA-256 逐字节一致**（`Cos=1.000000, MaxDiff=0`） | PR #76 |
 
-#### 条件 B：`1/2/4-Core` 动态切核（`512×512` 4 步，最多 5 条）
+#### 条件 B：`1/2/4-Core` 动态切核（`512×512` 4 步 `euler cfg=1.0`，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
 | 1 | `1 / 2 / 4` 核扩展复测（`euler cfg=1.0`） | 4-step 采样 `13.15 → 8.18 → 5.81–5.90 s`（`2.25×` 端到端采样加速） | 与基线 **100% SHA-256 逐字节一致** | PR #76 |
@@ -655,20 +716,28 @@
 <a id="model-minimax-h3-image"></a>
 ### 6.3 MiniMax-H3-Image
 
-- **规格与来源**：50L DiT（`hidden=5376, ffn=14336`）+ 50L Qwen3-VL-32B TE + 24L ViT Image VAE，`minimax_h3_image_pruned-UD-Q4_K_XL.gguf`（`12.67 GiB`）+ `qwen3vl_32b_minimax_h3-Q4_K_M.gguf`（`16.97 GiB`）+ `minimax_h3_image_vae_fp16.safetensors`（`1.1 GiB`）；`--offload-to-cpu` 峰值 ION `17,790.8 MiB`（`post_ion = 0 B`）；来源：[HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)。
+- **规格与来源**：50L DiT（`hidden=5376, ffn=14336`）+ 50L Qwen3-VL-32B TE + 24L ViT Image VAE，`minimax_h3_image_pruned-UD-Q4_K_XL.gguf`（`12.67 GiB`）+ `qwen3vl_32b_minimax_h3-Q4_K_M.gguf`（`16.97 GiB`）+ `minimax_h3_image_vae_fp16.safetensors`（`1.1 GiB`），三文件合计 **`30.74 GiB`**；`--offload-to-cpu` 峰值 ION `17.37 GiB`（全常驻关闭 offload 峰值 ION `33.89 GiB`，退出 `post_ion = 0 B`）；来源：[HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image)。
 
-#### 条件 A：单芯 SoC 4 核（6 步 Euler PDD，`seed=42`，`--offload-to-cpu --vae-tiling`，最多 5 条）
+#### 条件 A：单芯 SoC 4 核 — `sd-cli` 单次冷启动 + `--offload-to-cpu`（默认 26–30 GiB ION，6 步 Euler PDD，`seed=42`，`--vae-tiling`；含冷读 `30.74 GiB` 权重与阶段间搬运，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | **`1024×1024` 4c**（首版闭环） | TE `66.08 s`（NPU 前向 `~2.6 s`）/ DiT `47.63 s`（稳态 `3.76 s/it`）/ VAE `47.52 s` (49 tiles) / E2E `166.51 s` | 1024 MiB 投毒 `exact=True`（`PSNR=inf dB, MaxDiff=0`）；`peak_ion 17.37 GiB` | PR #71 |
-| 2 | **`512×512` 4c**（首版闭环） | TE `65.79 s` / DiT `38.82 s`（稳态 `1.51 s/it`, `14.3×` vs x86 CPU）/ VAE `9.57 s` / E2E `119.16 s` | 374L 全链路 vs CPU `PSNR=19.47 dB, SSIM=0.8451, Cos=0.9862`；单模块 VAE `PSNR=53.28 dB, Cos=0.999992` | PR #71 |
-| 3 | **`1024×1024` 4c**（`--attn-type flash`，`BatchedMlpBlock` + `FusedViTBlock`） | DiT 稳态 **`3.48 s/it`** / 24L Image VAE **`4.23–4.47 s`**（`15.15 it/s`, **`+57.5%`**，49 tiles 共享 1 程序）；`multi_fullnet 17,620 → 3,959` (**`-77.5%`**) | 1024 MiB 投毒 **SHA-256 逐字节一致**（`MaxDiff=0`） | PR #76 |
-| 4 | **`512×512` 4c**（`--attn-type flash`，`BatchedMlpBlock` + `FusedViTBlock`） | DiT 稳态 **`1.16–1.24 s/it`**（`-17% ~ -23%`）/ 24L Image VAE **`1.44–1.54 s`**（`15.15 it/s`, **`+56.5%`**）；`multi_fullnet 8,400 → 2,459` (**`-70.7%`**) | 单模块 VAE vs CPU **`Cos=0.999617`**（`MAE=0.2965, MaxDiff=4`）；6 步 `--rng cpu` vs CPU `Cos=0.977418`（处于基线 `1c~4c` BF16 舍入敏感区间 `[0.9747, 0.9855]` 内） | PR #76 |
+| 1 | **`1024×1024` 4c**（首版闭环，冷启动含读盘搬运） | TE `66.08 s`（纯 NPU 前向 `~2.6 s`，冷读盘 `~55.1 s` + 搬运 `~8.3 s`）/ DiT `47.63 s`（稳态 `3.76 s/it`）/ VAE `47.52 s` (49 tiles) / **冷启动 E2E `166.51 s`** | 1024 MiB 投毒 `exact=True`（`PSNR=inf dB, MaxDiff=0`）；`peak_ion 17.37 GiB` | PR #71 |
+| 2 | **`512×512` 4c**（首版闭环，冷启动含读盘搬运） | TE `65.79 s` / DiT `38.82 s`（稳态 `1.51 s/it`, `14.3×` vs x86 CPU）/ VAE `9.57 s` (9 tiles) / **冷启动 E2E `119.16 s`** | 374L 全链路 vs CPU `PSNR=19.47 dB, SSIM=0.8451, Cos=0.9862`；单模块 VAE `PSNR=53.28 dB, Cos=0.999992` | PR #71 |
+| 3 | **`1024×1024` 4c**（`--attn-type flash`，`BatchedMlpBlock` + `FusedViTBlock`） | DiT 稳态 **`3.48 s/it`** / 24L Image VAE **`4.23–4.47 s`**（`15.15 it/s`, **`+57.5%`**，49 tiles 共享 1 程序）；`multi_fullnet 17,620 → 3,959` (**`-77.5%`**)；同版 `sd-cli` **冷启动 E2E `128.55 s`** | 1024 MiB 投毒 **SHA-256 逐字节一致**（`MaxDiff=0`） | PR #76 |
+| 4 | **`512×512` 4c**（`--attn-type flash`，`BatchedMlpBlock` + `FusedViTBlock`） | DiT 稳态 **`1.16–1.24 s/it`**（`-17% ~ -23%`）/ 24L Image VAE **`1.44–1.54 s`**（`15.15 it/s`, **`+56.5%`**）；`multi_fullnet 8,400 → 2,459` (**`-70.7%`**)；同版 `sd-cli` **冷启动 E2E `112.05 s`** | 单模块 VAE vs CPU **`Cos=0.999617`**（`MAE=0.2965, MaxDiff=4`）；6 步 `--rng cpu` vs CPU `Cos=0.977418`（处于基线 `1c~4c` BF16 舍入敏感区间 `[0.9747, 0.9855]` 内） | PR #76 |
 
-#### 条件 B：`1/2/4-Core` 动态切核（`512×512`，最多 5 条）
+#### 条件 B：单芯 SoC 4 核 — `sd-server` 真热启动（64GB 全常驻 vs 32GB 低内存模拟，6 步 Euler PDD，`--attn-type flash --vae-tiling --cfg-scale 1.0`，`--conditioning-cache-size 0` 每轮换新 prompt 实算 50L TE，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | `1 / 2 / 4` 核扩展实测（首版） | DiT 稳态 `2.91 → 1.88 → 1.51 s/it`（`1.00× / 1.55× / 1.93×`）；E2E `128.57 → 123.68 → 119.16 s` | `4c vs 2c` 逐像素一致（`PSNR=inf dB`）；`4c vs 1c Cos=0.9882` | PR #71 |
+| 1 | **64GB 全常驻真热启动 `512×512`**（`50 GiB ION + 4 GiB VPP`，关 `--offload-to-cpu`） | TE **`215 ms`** / DiT **`7.04 s`**（`1.13–1.23 s/it`）/ VAE **`699 ms`** (9 tiles) / **热启动 E2E `7.97–8.45 s`**（HTTP wall `8.34–8.75 s`；冷启动 `112.05 s`） | `peak_ion 33.19 GiB` / 稳态 RSS `316 MiB`；全组件常驻 ION 零驱逐；较 32GB 模拟热态快 **`17.7×`** | PR #76 (`f798775`) |
+| 2 | **64GB 全常驻真热启动 `1024×1024`**（`50 GiB ION + 4 GiB VPP`，关 `--offload-to-cpu`） | TE **`216 ms`** / DiT **`20.33 s`**（`3.32–3.47 s/it`）/ VAE **`3.68 s`** (49 tiles) / **热启动 E2E `24.25–25.14 s`**（HTTP wall `25.02–25.83 s`；冷启动 `128.55 s`） | `peak_ion 33.89 GiB` / 稳态 RSS `348 MiB`；较 32GB 模拟热态快 **`6.6×`** | PR #76 (`f798775`) |
+| 3 | **32GB 模拟热启动 `512×512`**（`24 GiB ION + 3 GiB VPP + 1 GiB RAM / 0 Swap` + 本地 eMMC `321 MB/s`，`--offload-to-cpu --mmap`） | **热启动 E2E `141.39–142.93 s`**（HTTP wall `141.68–143.21 s`；冷启动 `148.04 s`），其中 eMMC 每轮重读 `~30 GiB` 占 **`~133.5 s`（`94%`）**，NPU 计算同 64GB | 严格 `cgroup v2 MemoryMax=1G / Swap=0` 全程零 OOM（匿名峰值 `303–504 MiB`，`oom_kill=0`） | PR #76 (`f798775`) |
+| 4 | **32GB 模拟热启动 `1024×1024`**（同上 `24 GiB ION + 1 GiB RAM + eMMC`，`--offload-to-cpu --mmap`） | **热启动 E2E `159.63–159.70 s`**（HTTP wall `160.46–160.47 s`；冷启动 `162.10 s`），其中 eMMC 重读占 **`~135 s`（`85%`）** | 与 50G 全常驻出图逐像素完全一致（**`MaxDiff = 0.00`**） | PR #76 (`f798775`) |
+
+#### 条件 C：`1/2/4-Core` 动态切核（`512×512`，`sd-cli` 冷启动，最多 5 条）
+| # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
+|---:|---|---|---|---|
+| 1 | `1 / 2 / 4` 核扩展实测（首版） | DiT 稳态 `2.91 → 1.88 → 1.51 s/it`（`1.00× / 1.55× / 1.93×`）；冷启动 E2E `128.57 → 123.68 → 119.16 s` | `4c vs 2c` 逐像素一致（`PSNR=inf dB`）；`4c vs 1c Cos=0.9882` | PR #71 |
 | 2 | `1 / 2 / 4` 核扩展实测（`--attn-type flash`） | DiT 稳态 **`2.66 → 1.66 → 1.16–1.24 s/it`**（**`2.25×`**）；24L Image VAE **`1.95 → 1.78 → 1.44–1.54 s`**（`multi_fullnet -76.2%`） | 全核宽 `0` mbox 超时、`post_ion=0 B` | PR #76 |
 
 ---
@@ -676,19 +745,25 @@
 <a id="model-minimax-h3-t2va"></a>
 ### 6.4 MiniMax-H3（T2VA 音视频联合生成）
 
-- **规格与来源**：50L FL2VA DiT + 50L Qwen3-VL-32B TE + 36L ViT Video VAE + BigVGAN Audio VAE，`minimax_h3_fl2va_pruned-Q4_K.gguf`（`10.64 GiB`）+ `qwen3vl_32b_minimax_h3-Q4_K_M.gguf`（`16.97 GiB`）+ `minimax_h3_video_vae_fp16.safetensors`（`4.9 GiB`）+ `minimax_h3_audio_vae_fp32.safetensors`（`578 MiB`）；峰值 ION `17,712.3 MiB`（`post_ion = 0 B`）；来源：[HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF)。
+- **规格与来源**：50L FL2VA DiT + 50L Qwen3-VL-32B TE + 36L ViT Video VAE + BigVGAN Audio VAE，`minimax_h3_fl2va_pruned-Q4_K.gguf`（`10.64 GiB`）+ `qwen3vl_32b_minimax_h3-Q4_K_M.gguf`（`16.97 GiB`）+ `minimax_h3_video_vae_fp16.safetensors`（`4.9 GiB`）+ `minimax_h3_audio_vae_fp32.safetensors`（`578 MiB`），四文件合计 **`33.07 GiB`**；`--offload-to-cpu` 峰值 ION `17.30 GiB`（全常驻关闭 offload 峰值 ION `40.46 GiB`，退出 `post_ion = 0 B`）；来源：[HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF)。
 
-#### 条件 A：单芯 SoC 4 核（`512×288` 22 帧 @ `24 fps` + `32 kHz` 立体声，8 步 Euler，`--attn-type flash --vae-tiling`，最多 5 条）
+#### 条件 A：单芯 SoC 4 核 — `sd-cli` 单次冷启动 + `--offload-to-cpu`（`512×288` 22 帧 @ `24 fps` + `32 kHz` 立体声，8 步 Euler，`--attn-type flash --vae-tiling`，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | **`512×288` 22f 4c**（首版闭环，Audio VAE 仍走 CPU） | TE `64.22 s` / DiT `65.46 s`（稳态 `4.16 s/it`, `19.2×` vs CPU）/ Video VAE `15.10 s`（`19.5×` vs CPU）/ Audio VAE `66.02 s` / E2E `216.72 s`（`4.38×` vs CPU） | 22 帧 vs CPU `Mean PSNR=23.51 dB, Mean Cos=0.993709`；立体声 `RMS=0.2574, 0 NaN`（单模块 `Cos=0.998365`）；1024 MiB 投毒 `.avi` 逐字节一致 | PR #71 |
-| 2 | **`512×288` 22f 4c**（全 4 核 NPU Audio VAE + `BatchedMlpBlock` + `FusedViTBlock`） | FL2VA DiT 稳态 **`3.65 s/it`**（`-11.6%`）/ 36L Video VAE **`12.41–12.81 s`**（`-21.9%`, 稳态 `1.25 s/it`）/ **Audio VAE `1.30–1.33 s`**（**`51.3×`** 加速；独立 DGL `1.54 s` = `41.5×`）/ DGL E2E **`103.38–118.83 s`**（**`1.60×–1.83×`**，`multi_fullnet -65.8%`, `cpu_fb -98.8%`） | 22 帧 vs CPU **`Mean Cos=0.993321`**（`0.9925–0.9945`, 优于同板基线 `0.9931`）；Audio 单模块 vs CPU **`Cos=0.998733`** / E2E `0.980503`（`0 NaN`）；`.avi` 1024 MiB 投毒 **SHA-256 逐字节一致** | PR #76 |
+| 1 | **`512×288` 22f 4c**（首版闭环，Audio VAE 仍走 CPU，冷启动含读盘搬运） | TE `64.22 s` / DiT `65.46 s`（稳态 `4.16 s/it`, `19.2×` vs CPU）/ Video VAE `15.10 s`（`19.5×` vs CPU）/ Audio VAE `66.02 s` / **冷启动 E2E `216.72 s`**（`4.38×` vs CPU） | 22 帧 vs CPU `Mean PSNR=23.51 dB, Mean Cos=0.993709`；立体声 `RMS=0.2574, 0 NaN`（单模块 `Cos=0.998365`）；1024 MiB 投毒 `.avi` 逐字节一致 | PR #71 |
+| 2 | **`512×288` 22f 4c**（全 4 核 NPU Audio VAE + `BatchedMlpBlock` + `FusedViTBlock`） | FL2VA DiT 稳态 **`3.65 s/it`**（`-11.6%`）/ 36L Video VAE **`12.41–12.81 s`**（`-21.9%`, 稳态 `1.25 s/it`）/ **Audio VAE `1.30–1.33 s`**（**`51.3×`** 加速；独立 DGL `1.54 s` = `41.5×`）/ **DGL E2E（不含 TE 冷读盘）`103.38–118.83 s`**（**`1.60×–1.83×`**，`multi_fullnet -65.8%`, `cpu_fb -98.8%`；全量 `sd-cli` **冷启动 E2E `145.40 s`**） | 22 帧 vs CPU **`Mean Cos=0.993321`**（`0.9925–0.9945`, 优于同板基线 `0.9931`）；Audio 单模块 vs CPU **`Cos=0.998733`** / E2E `0.980503`（`0 NaN`）；`.avi` 1024 MiB 投毒 **SHA-256 逐字节一致** | PR #76 |
 
-#### 条件 B：`1/2/4-Core` 动态切核（`512×288` 22 帧，最多 5 条）
+#### 条件 B：单芯 SoC 4 核 — `sd-server` 真热启动（64GB 全常驻 vs 32GB 低内存模拟，`512×288` 22 帧 @ `24 fps` + `32 kHz` 立体声，8 步 Euler，`--attn-type flash --vae-tiling --cfg-scale 1.0`，`--conditioning-cache-size 0` 每轮换新 prompt 实算 50L TE，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
 |---:|---|---|---|---|
-| 1 | `1 / 2 / 4` 核扩展实测（首版） | DiT 稳态 `11.17 → 6.05 → 4.16 s/it`（`1.00× / 1.85× / 2.69×`）；Video VAE `32.41 → 19.57 → 15.10 s`（`2.15×`）；E2E `288.47 → 244.06 → 216.72 s` | 全核宽 `0 OOM, 0 NaN, post_ion=0 B` | PR #71 |
-| 2 | `1 / 2 / 4` 核扩展实测（全 4 核 NPU Audio VAE + 块级融合） | FL2VA DiT 稳态 **`10.90 → 5.84 → 3.65 s/it`**（**`3.00×`**）；36L Video VAE **`30.24 → 17.13 → 12.41–12.81 s`**（稳态 **`3.39×`**）；Audio VAE **`1.46 → 1.37 → 1.30–1.33 s`**；DGL E2E **`176.66 → 126.48 → 103.38–118.83 s`** | 全核宽 `0 OOM, 0 NaN, post_ion=0 B` | PR #76 |
+| 1 | **64GB 全常驻真热启动 `512×288` 22f**（`50 GiB ION + 4 GiB VPP`，关 `--offload-to-cpu`） | TE **`220 ms`** / FL2VA DiT **`27.71 s`**（`3.38–3.53 s/it`）/ Video VAE **`7.82 s`**（6 tiles, `1.25–1.36 s/it`）/ Audio VAE **`915 ms`** / **热启动 E2E `36.70–37.23 s`**（HTTP wall `37.25–37.76 s`；冷启动 `145.40 s`） | `peak_ion 40.46 GiB` / 稳态 RSS `404 MiB`；全组件常驻 ION 零驱逐；较 32GB 模拟热态快 **`4.9×`**；`0 NaN` | PR #76 (`f798775`) |
+| 2 | **32GB 模拟热启动 `512×288` 22f**（`24 GiB ION + 3 GiB VPP + 1 GiB RAM / 0 Swap` + 本地 eMMC `321 MB/s`，`--offload-to-cpu --mmap`） | **热启动 E2E `180.40–181.24 s`**（HTTP wall `181.08–181.57 s`；冷启动 `184.15 s`），其中 eMMC 每轮重读 `~32 GiB` 占 **`~141.5 s`（`78%`）**，NPU 计算同 64GB | 严格 `cgroup v2 MemoryMax=1G / Swap=0` 全程零 OOM（`oom_kill=0`）；22 帧画面连贯 + 32 kHz 立体声正常 | PR #76 (`f798775`) |
+
+#### 条件 C：`1/2/4-Core` 动态切核（`512×288` 22 帧，最多 5 条）
+| # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
+|---:|---|---|---|---|
+| 1 | `1 / 2 / 4` 核扩展实测（首版） | DiT 稳态 `11.17 → 6.05 → 4.16 s/it`（`1.00× / 1.85× / 2.69×`）；Video VAE `32.41 → 19.57 → 15.10 s`（`2.15×`）；冷启动 E2E `288.47 → 244.06 → 216.72 s` | 全核宽 `0 OOM, 0 NaN, post_ion=0 B` | PR #71 |
+| 2 | `1 / 2 / 4` 核扩展实测（全 4 核 NPU Audio VAE + 块级融合） | FL2VA DiT 稳态 **`10.90 → 5.84 → 3.65 s/it`**（**`3.00×`**）；36L Video VAE **`30.24 → 17.13 → 12.41–12.81 s`**（稳态 **`3.39×`**）；Audio VAE **`1.46 → 1.37 → 1.30–1.33 s`**；DGL E2E（不含 TE 冷读盘）**`176.66 → 126.48 → 103.38–118.83 s`** | 全核宽 `0 OOM, 0 NaN, post_ion=0 B` | PR #76 |
 
 ---
 
@@ -758,11 +833,16 @@ llama-mtmd-cli -m Qwen3-ASR-1.7B-Q8_0.gguf --mmproj mmproj-Qwen3-ASR-1.7B-Q8_0.g
 python3 tools/convert_campplus_to_gguf.py --input campplus_cn_common.bin --output campplus_cn_common-F16.gguf --outtype f16
 
 # 5. Diffusion 文生图与联合音视频（stable-diffusion.cpp，ViT VAE 强烈建议加 --attn-type flash）
+# 5a. 默认 26–30 GiB ION 单次冷启动（32GB 低 RAM 设备请追加 --mmap 避免 OOM）
 sd-cli --diffusion-model minimax_h3_image_pruned-UD-Q4_K_XL.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
   --vae minimax_h3_image_vae_fp16.safetensors -W 1024 -H 1024 --steps 6 --seed 42 \
-  --offload-to-cpu --vae-tiling --attn-type flash -p "a silver tabby kitten holding a sign that says sd.cpp" -o out.png
+  --offload-to-cpu --mmap --vae-tiling --attn-type flash -p "a silver tabby kitten holding a sign that says sd.cpp" -o out.png
 sd-cli -M vid_gen --diffusion-model minimax_h3_fl2va_pruned-Q4_K.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
   --vae minimax_h3_video_vae_fp16.safetensors --audio-vae minimax_h3_audio_vae_fp32.safetensors \
   -W 512 -H 288 --video-frames 22 --fps 24 --steps 8 --seed 42 \
-  --offload-to-cpu --vae-tiling --attn-type flash -p "a silver tabby cat surfing an ocean wave" -o out.avi
+  --offload-to-cpu --mmap --vae-tiling --attn-type flash -p "a silver tabby cat surfing an ocean wave" -o out.avi
+
+# 5b. 64GB EVB（50 GiB ION）全常驻 sd-server 真热启动（关闭 --offload-to-cpu，512² ~8s / 1024² ~24s / T2VA ~37s）
+sd-server --diffusion-model minimax_h3_image_pruned-UD-Q4_K_XL.gguf --llm qwen3vl_32b_minimax_h3-Q4_K_M.gguf \
+  --vae minimax_h3_image_vae_fp16.safetensors --vae-tiling --attn-type flash --conditioning-cache-size 0 --listen-port 18085
 ```
