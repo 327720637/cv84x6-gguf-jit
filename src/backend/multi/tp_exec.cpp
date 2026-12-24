@@ -103,12 +103,13 @@ struct TpDenseRankPlan {
 
     // Full-TP (!ffn_only): attn_cmds[i] + ffn_cmds[i] per layer
     // FFN-only (ffn_only): attn_cmds[i] holds whole fused layer [Attn+ResNorm+FFN]
-    // C2C fused (c2c_fused): fused_cmd holds ALL layers + in-graph C2C AllReduce (+ OutputHead) in 1 launch!
+    // C2C fused (c2c_fused): c2c_fused_segs holds 1 launch for Decode (M <= 8), or
+    // layer-chunked C2C segments for Prefill (M > 8) to stay well below the 20-bit cmd_id ceiling.
     bool c2c_fused = false;
     std::vector<detail::StaticProgram> attn_cmds;
     std::vector<detail::StaticProgram> ffn_cmds;
     detail::StaticProgram head_cmd;
-    detail::StaticProgram fused_cmd;
+    std::vector<detail::StaticProgram> c2c_fused_segs;
 
     // Pre-encoded PreparedLaunch payloads for zero-alloc decode (rebuilt only if ION addresses change)
     uint64_t prep_addrs_hash = 0;
@@ -727,12 +728,25 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
     };
 
     if (use_c2c) {
-        // Single-launch fused all-layers (+ optional OutputHead) program with in-graph
-        // hardware C2C BF16 AllReduce — eliminates per-layer host sync & CPU AllReduce!
+        // Decode (M <= 8): single-launch fused all-layers + OutputHead with in-graph C2C AllReduce.
+        // Prefill (M > 8): layer-chunked C2C segments bounded by layer count & 20-bit cmd_id watermark.
+        const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
+        const C2cPrefillChunkPolicy chunk_policy =
+            resolve_c2c_prefill_chunk_policy(pcfg.M, n_layers, env_chunk_layers);
+
         MultiCoreCmdBuffer cmd(rt.topology());
         uint16_t msg = 0x18;
         uint32_t c2c_seq = 0;
+        uint32_t seg_layers = 0;
         const uint32_t ar_elems = pcfg.M * sg.hidden_size;
+        auto flush_seg = [&]() {
+            cmd.finalize();
+            plan.c2c_fused_segs.push_back(detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion));
+            cmd = MultiCoreCmdBuffer(rt.topology());
+            msg = 0x18;
+            c2c_seq = 0;
+            seg_layers = 0;
+        };
         auto emit_post_ar_ffn_norm = [&](const TransformerLayerConfig& tc) {
             if (!tc.has_ffn_post_norm) return;
             RmsNormConfig rn;
@@ -760,7 +774,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                     layer_gdn_conv4[i], layer_gdn_convw[i],
                                     pcfg, fused_swiglu, tcfg, conv_w_off);
 
-            tcfg.skip_start_barrier = (i > 0u);
+            const bool is_first_in_seg = (seg_layers == 0u);
+            tcfg.skip_start_barrier = !is_first_in_seg;
             tcfg.fuse_input_res_norm = (i > 0u);
             if (ffn_only) {
                 tcfg.skip_post_attn_res_norm = false;
@@ -795,14 +810,20 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                               ar_elems, msg, c2c_seq);
                 emit_post_ar_ffn_norm(fcfg);
             }
+            ++seg_layers;
+            if (i + 1u < n_layers && should_flush_c2c_prefill_segment(cmd, seg_layers, chunk_policy)) {
+                flush_seg();
+            }
         }
         if (plan.includes_head) {
             OutputHeadConfig hc = make_head_cfg(/*apply_prev_ffn_post_norm=*/false);
-            hc.skip_start_barrier = true;
+            hc.skip_start_barrier = (seg_layers > 0u);
             emit_output_head_4core(cmd, hc, msg);
         }
-        cmd.finalize();
-        plan.fused_cmd = detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion);
+        if (seg_layers > 0u || plan.includes_head || plan.c2c_fused_segs.empty()) {
+            cmd.finalize();
+            plan.c2c_fused_segs.push_back(detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion));
+        }
         return plan;
     }
 
@@ -1343,7 +1364,7 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                         req.outputs.push_back({sc.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
                     }
                     req.sccl = group.sccl_info(r);
-                    pl.fused_cmd.fill_request(req);
+                    pl.c2c_fused_segs[0].fill_request(req);
                     pl.fused_prep = make_prepared_launch(req);
                 } else {
                     if (pl.fused_kv_r_idx >= 0) {
@@ -1558,8 +1579,11 @@ ggml_status execute_tp_dense(BackendContext& ctx,
     const bool use_c2c_pp = group.c2c_allreduce_ready();
     const bool disable_ab = env_flag("CV84X6_TP_NO_OVERLAP") || use_c2c_pp;
     const int env_ab = env_int("CV84X6_TP_PREFILL_AB", 0);
+    const bool is_equal_ms_pp = b0.equal_streams(sc0) &&
+                                (b0.n_gdn_layers == 0 || st0.gdn_n_seqs == b0.graph_fa_streams);
+    const uint32_t pp_streams = is_equal_ms_pp ? std::max<uint32_t>(1u, b0.graph_fa_streams) : 1u;
     const uint32_t ab_half_cap = use_c2c_pp
-                                     ? std::min<uint32_t>(g.M, 512u)
+                                     ? choose_c2c_prefill_token_cap(g.M, pp_streams, n_layers, env_ab)
                                      : ((env_ab >= 32)
                                             ? static_cast<uint32_t>(std::clamp(env_ab, 32, 256))
                                             : ((g.M >= 512u) ? 256u : 128u));
@@ -1818,11 +1842,16 @@ ggml_status execute_tp_dense(BackendContext& ctx,
 
         auto tp_c0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if ((*plans)[0].c2c_fused) {
-            // Single-launch fused TP=2 Prefill chunk with hardware C2C AllReduce (L2 SRAM tiled).
-            auto build_fused_pp_req = [&](size_t r) {
+            // Layer-chunked fused TP=2 Prefill with hardware C2C AllReduce (L2 SRAM tiled).
+            const size_t n_segs = (*plans)[0].c2c_fused_segs.size();
+            for (size_t r = 1; r < n_ranks; ++r) {
+                if ((*plans)[r].c2c_fused_segs.size() != n_segs) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+            auto build_fused_pp_base_req = [&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 auto& st = rs[r];
-                const auto& pl = (*plans)[r];
                 MultiFullnetRequest req;
                 req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
                 req.inputs.push_back({st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
@@ -1863,11 +1892,21 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                     }
                 }
                 req.sccl = group.sccl_info(r);
-                pl.fused_cmd.fill_request(req);
                 return req;
             };
-            launch_all_async(build_fused_pp_req);
-            sync_all_ranks();
+            std::vector<MultiFullnetRequest> base_reqs(n_ranks);
+            for (size_t r = 0; r < n_ranks; ++r) {
+                base_reqs[r] = build_fused_pp_base_req(r);
+            }
+            for (size_t seg = 0; seg < n_segs; ++seg) {
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    MultiFullnetRequest req = base_reqs[r];
+                    (*plans)[r].c2c_fused_segs[seg].fill_request(req);
+                    rs[r].rt->launch_async(req);
+                    ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
+                }
+                sync_all_ranks();
+            }
             if (prof) cache.prof.pp_compute_us += us_since(tp_c0);
             collect_final_rows(sc0.neuron_ion, (*plans)[0].neuron_layout, A.tok_list, A.contiguous, A.c0);
             return GGML_STATUS_SUCCESS;
@@ -3516,14 +3555,27 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
     const bool do_embd_norm = mreq.include_embd_norm && sg.has_embd_norm;
 
     if (use_c2c) {
+        const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
+        const C2cPrefillChunkPolicy chunk_policy =
+            resolve_c2c_prefill_chunk_policy(mreq.cur_M, n_layers, env_chunk_layers);
+
         MultiCoreCmdBuffer cmd(rt.topology());
         uint16_t msg = 0x18;
         uint32_t c2c_seq = 0;
+        uint32_t seg_layers = 0;
         const uint32_t ar_elems = mreq.cur_M * sg.hidden_size;
         auto adv_msg = [&]() -> uint16_t {
             uint16_t m = msg;
             msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
             return m;
+        };
+        auto flush_seg = [&]() {
+            cmd.finalize();
+            plan.c2c_fused_segs.push_back(detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion));
+            cmd = MultiCoreCmdBuffer(rt.topology());
+            msg = 0x18;
+            c2c_seq = 0;
+            seg_layers = 0;
         };
         if (do_embd_norm) {
             RmsNormConfig en;
@@ -3557,7 +3609,8 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
         };
         for (size_t i = 0; i < n_layers; ++i) {
             TransformerLayerConfig tcfg = make_layer_cfg(i);
-            tcfg.skip_start_barrier = (i > 0u) || do_embd_norm;
+            const bool is_first_in_seg = (seg_layers == 0u);
+            tcfg.skip_start_barrier = (!is_first_in_seg) || (i == 0u && do_embd_norm);
             tcfg.fuse_input_res_norm = (i > 0u);
             if (ffn_only) {
                 tcfg.skip_post_attn_res_norm = false;
@@ -3592,14 +3645,20 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                                               ar_elems, msg, c2c_seq);
                 emit_post_ar_ffn_norm(fcfg);
             }
+            ++seg_layers;
+            if (i + 1u < n_layers && should_flush_c2c_prefill_segment(cmd, seg_layers, chunk_policy)) {
+                flush_seg();
+            }
         }
         if (plan.includes_head) {
             OutputHeadConfig hc = make_head_cfg(/*apply_prev_ffn_post_norm=*/false);
-            hc.skip_start_barrier = true;
+            hc.skip_start_barrier = (seg_layers > 0u);
             emit_output_head_4core(cmd, hc, msg);
         }
-        cmd.finalize();
-        plan.fused_cmd = detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion);
+        if (seg_layers > 0u || plan.includes_head || plan.c2c_fused_segs.empty()) {
+            cmd.finalize();
+            plan.c2c_fused_segs.push_back(detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion));
+        }
         return plan;
     }
 
@@ -3969,7 +4028,7 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
             for (size_t r = 0; r < n_ranks; ++r) {
                 MultiFullnetRequest req = make_md_decode_req(r, (*plans)[r].includes_head);
                 req.sccl = group.sccl_info(r);
-                (*plans)[r].fused_cmd.fill_request(req);
+                (*plans)[r].c2c_fused_segs[0].fill_request(req);
                 rs[r]->rt->launch_async(req);
                 ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
             }
@@ -4308,14 +4367,26 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
         };
 
         if (use_c2c_pp) {
-            for (size_t r = 0; r < n_ranks; ++r) {
-                MultiFullnetRequest req = make_md_pp_req(r);
-                req.sccl = group.sccl_info(r);
-                (*plans)[r].fused_cmd.fill_request(req);
-                rs[r]->rt->launch_async(req);
-                ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
+            const size_t n_segs = (*plans)[0].c2c_fused_segs.size();
+            for (size_t r = 1; r < n_ranks; ++r) {
+                if ((*plans)[r].c2c_fused_segs.size() != n_segs) {
+                    return GGML_STATUS_FAILED;
+                }
             }
-            for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+            std::vector<MultiFullnetRequest> base_reqs(n_ranks);
+            for (size_t r = 0; r < n_ranks; ++r) {
+                base_reqs[r] = make_md_pp_req(r);
+                base_reqs[r].sccl = group.sccl_info(r);
+            }
+            for (size_t seg = 0; seg < n_segs; ++seg) {
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    MultiFullnetRequest req = base_reqs[r];
+                    (*plans)[r].c2c_fused_segs[seg].fill_request(req);
+                    rs[r]->rt->launch_async(req);
+                    ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
+                }
+                for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+            }
         } else {
             std::vector<IonBuffer*> ar_bufs(n_ranks);
             for (size_t r = 0; r < n_ranks; ++r) ar_bufs[r] = &ctx.multi_sub_ctxs[r]->neuron_ion;

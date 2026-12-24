@@ -1299,6 +1299,18 @@ VerifyReport verify_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf,
         };
 
         for (uint32_t c = 0; c < topo.num_cores; ++c) {
+            if (opts.check_dep_deadlock) {
+                if (bdc_streams[c].size() > kMaxHardwareCmdId) {
+                    add_err("Gate3[CmdId] Core" + std::to_string(c) + " bdc_cmd_count=" +
+                            std::to_string(bdc_streams[c].size()) +
+                            " exceeds 20-bit hardware limit " + std::to_string(kMaxHardwareCmdId));
+                }
+                if (gdma_streams[c].size() > kMaxHardwareCmdId) {
+                    add_err("Gate3[CmdId] Core" + std::to_string(c) + " gdma_cmd_count=" +
+                            std::to_string(gdma_streams[c].size()) +
+                            " exceeds 20-bit hardware limit " + std::to_string(kMaxHardwareCmdId));
+                }
+            }
             for (const auto& b : bdc_streams[c]) {
                 if (opts.check_dep_deadlock) {
                     const uint32_t dep_chk = (b.kind == BdcKind::Sys) ? b.dep_id : (b.dep_enable ? b.dep_id : 0u);

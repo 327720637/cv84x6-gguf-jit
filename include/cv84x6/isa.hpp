@@ -1146,4 +1146,46 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
                                    uint16_t& msg,
                                    uint32_t& c2c_seq);
 
+// Hardware 20-bit cmd_id / cmd_id_dep ceiling per engine per launch (1,048,575).
+constexpr uint32_t kMaxHardwareCmdId = 0xFFFFFu;
+
+// Pure-topology C2C Prefill (M > 8) layer-chunking & token-cap policy constants:
+//   - Decode (M <= 8) ALWAYS remains 1-launch fused all-layers (zero extra launch overhead).
+//   - Prefill (M > 8) splits into consecutive C2C segments bounded by both layer count and
+//     per-core BDC/GDMA/CDMA command watermarks strictly below the 20-bit hardware limit.
+constexpr uint32_t kC2cPrefillDecodeThresholdM = 8u;
+constexpr uint32_t kDefaultC2cPrefillChunkLayers = 16u;
+constexpr uint32_t kDefaultC2cPrefillMaxCmdsPerCore = 350000u;
+constexpr uint32_t kDefaultC2cPrefillMaxCdmaCmds = 4096u;
+constexpr size_t kC2cDeepModelMinLayers = 48u;
+
+struct C2cPrefillChunkPolicy {
+    bool enabled = false;
+    uint32_t max_layers_per_seg = 0;
+    uint32_t max_cmds_per_core = kDefaultC2cPrefillMaxCmdsPerCore;
+    uint32_t max_cdma_cmds = kDefaultC2cPrefillMaxCdmaCmds;
+};
+
+// Resolve C2C Prefill layer-chunking policy from pure topology parameters.
+// Guarantees enabled == false whenever M <= 8 (Decode) or n_layers <= 1.
+C2cPrefillChunkPolicy resolve_c2c_prefill_chunk_policy(uint32_t M,
+                                                       size_t n_layers,
+                                                       int env_chunk_layers = 0);
+
+// Decide whether to flush the current C2C Prefill segment after emitting `seg_layers` layers
+// (while more layers remain). Always returns false when !policy.enabled or seg_layers == 0.
+bool should_flush_c2c_prefill_segment(const MultiCoreCmdBuffer& cmd,
+                                      uint32_t seg_layers,
+                                      const C2cPrefillChunkPolicy& policy);
+
+// Pure-topology adaptive token cap (ab_half_cap) for C2C Prefill chunks:
+//   - Single stream (streams <= 1): keeps full 512-token cap for peak pp512/pp2048 throughput.
+//   - Multi-stream deep networks (streams > 1 && n_layers >= 48): narrows cap to <= 256 tokens
+//     (aligned down to a multiple of streams) to halve L2 SRAM AllReduce tiles & neuron_ion peak.
+//   - Optional explicit env_cap (>= 32) overrides the default cap within [32, 512].
+uint32_t choose_c2c_prefill_token_cap(uint32_t M,
+                                      uint32_t streams,
+                                      size_t n_layers,
+                                      int env_cap = 0);
+
 } // namespace cv84x6

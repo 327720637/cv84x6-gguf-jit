@@ -147,6 +147,7 @@ if(CV84X6_BUILD_TESTS)
 
     add_executable(test_c2c_allreduce
         tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
         tests/test_c2c_allreduce.cpp
     )
     target_include_directories(test_c2c_allreduce PRIVATE
