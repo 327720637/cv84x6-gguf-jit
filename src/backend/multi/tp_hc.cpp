@@ -67,7 +67,8 @@ struct PleIonCache {
 
     bool ensure_loaded(BackendContext& ctx, const ggml_tensor* table) {
         if (!table || !table->data || !ggml_is_contiguous(table)) return false;
-        if (env_flag("CV84X6_NO_PLE_ION_CACHE")) return false;
+        // Opt-in: streaming a 10+ GiB PLE table synchronously adds heavy cold-start I/O on low-RAM boards.
+        if (!env_flag("CV84X6_PLE_ION_CACHE") || env_flag("CV84X6_NO_PLE_ION_CACHE")) return false;
         const size_t total_b = ggml_nbytes(table);
         if (ready && table_data == table->data && table_bytes == total_b) return true;
         if (attempted && table_data == table->data && table_bytes == total_b) return false;
@@ -136,8 +137,8 @@ struct PleIonCache {
                 const size_t n = std::min(kChunkBytes, copy_total - off);
                 const uint8_t* src_p = src_base + base_off + off;
                 if (dst_mapped) {
+                    // Host-only read cache on mapped SoC ION: no NPU flush needed.
                     std::memcpy(dst_mapped + off, src_p, n);
-                    sh.ion.flush(off, n);
                 } else {
                     sh.ion.upload(src_p, n, off);
                 }
@@ -233,10 +234,12 @@ struct TpHcRankPlan {
     uint32_t vocab_rank = 0;
     uint8_t ple_conv_tag = 16;
     bool c2c_bcast_inputs = false;
+    bool use_qsa_sparse = false;
 
-    detail::StaticProgram fused_cmd;
+    std::vector<detail::StaticProgram> fused_segs;
+    std::vector<size_t> qsa_seg_layers;
     uint64_t prep_addrs_hash = 0;
-    PreparedLaunch fused_prep;
+    std::vector<PreparedLaunch> seg_preps;
     int32_t fused_kv_r_idx = -1;
     int32_t fused_kv_w_idx = -1;
     uint32_t n_kv_r_slots = 0;
@@ -255,6 +258,196 @@ TpHcCache& ensure_tp_hc_cache(BackendContext& ctx) {
         ctx.tp_hc_cache = std::make_shared<TpHcCache>();
     }
     return *static_cast<TpHcCache*>(ctx.tp_hc_cache.get());
+}
+
+void emit_qsa_prep_tp(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l, uint32_t M,
+                      uint32_t hidden_size, uint32_t rotary_dim, uint64_t norm_off,
+                      uint64_t qidx_off, uint64_t kraw_off, const RopeMaskLayout& rope,
+                      BufferContext* wbuf, uint16_t& msg) {
+    QsaIndexerPrepConfig qc;
+    qc.M = M;
+    qc.hidden_size = hidden_size;
+    qc.idx_n_heads = l.qsa.idx_n_heads;
+    qc.idx_head_dim = l.qsa.idx_head_dim;
+    qc.rotary_dim = rotary_dim;
+    qc.rope_interleaved = (l.qsa.rope.mode == GGML_ROPE_TYPE_NORMAL);
+    qc.rms_eps = l.qsa.qk_norm_eps;
+    qc.weights_are_bf16 = (l.qsa.index_q_proj->type == GGML_TYPE_BF16 &&
+                           l.qsa.index_k_proj->type == GGML_TYPE_BF16);
+    qc.tag_act = kTagActNeuron;
+    qc.offset_input = norm_off;
+    qc.offset_q_idx = qidx_off;
+    qc.offset_k_raw = kraw_off;
+    qc.tag_weights = kTagLayerWeights;
+    if (qc.weights_are_bf16) {
+        qc.offset_q_proj_w = wbuf->offset_of(l.qsa.index_q_proj);
+        qc.offset_k_proj_w = wbuf->offset_of(l.qsa.index_k_proj);
+    } else {
+        BufferContext* tb = nullptr;
+        RepackedTensorInfo mq, mk;
+        if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
+            !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
+            throw std::runtime_error("cv84x6-tp-hc: missing indexer q/k proj meta");
+        }
+        qc.q_bits = mq.weight_bits;
+        qc.q_sym_zp = mq.sym_zp_bf16;
+        qc.k_bits = mk.weight_bits;
+        qc.k_sym_zp = mk.sym_zp_bf16;
+        qc.group_size = mq.group_size;
+        qc.offset_q_proj_w = mq.w_offset;
+        qc.offset_q_proj_q = mq.q_offset;
+        qc.offset_k_proj_w = mk.w_offset;
+        qc.offset_k_proj_q = mk.q_offset;
+    }
+    qc.offset_q_norm_w = wbuf->offset_of(l.qsa.index_q_norm);
+    qc.tag_rope = kTagRopeMask;
+    qc.offset_rope_cos = rope.cos_off;
+    qc.offset_rope_sin = rope.sin_off;
+    qc.emit_end_barrier = true;
+    qc.base_msg_id = msg;
+    emit_qsa_indexer_prep_4core(cmd, qc);
+    msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 3u) & 0x3Fu));
+}
+
+void prepare_qsa_pool_mask_rank0(BackendContext& sc0, const HcInputs& gr0, uint32_t M, uint32_t score_width) {
+    const size_t score_bytes = static_cast<size_t>(M) * score_width * sizeof(float);
+    std::vector<float> mask(static_cast<size_t>(M) * score_width, -1e9f);
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint16_t* src = gr0.host_pool_mask_f16.data() + static_cast<size_t>(m) * gr0.n_pool;
+        float* dst = mask.data() + static_cast<size_t>(m) * score_width;
+        for (uint32_t p = 0; p < gr0.n_pool; ++p) {
+            const float v = f16_to_f32(src[p]);
+            if (std::isfinite(v)) dst[p] = std::max(v, -1e9f);
+        }
+    }
+    sc0.ensure_ion(sc0.qsa_scores_ion, score_bytes);
+    sc0.ensure_ion(sc0.qsa_mask_ion, score_bytes);
+    if (sc0.opt_mmap_ion && sc0.qsa_mask_ion.is_mapped()) {
+        std::memcpy(sc0.qsa_mask_ion.map(), mask.data(), score_bytes);
+        sc0.qsa_mask_ion.flush(0, score_bytes);
+    } else {
+        sc0.qsa_mask_ion.upload(mask.data(), score_bytes, 0);
+    }
+}
+
+void run_qsa_score_and_mask_rank0(BackendContext& sc0, BareRuntime* rt0, const HcInputs& gr0,
+                                  const MatchedLlmLayer& l0, uint32_t M, uint32_t qsa_n_kv,
+                                  uint32_t kv_bucket, uint32_t score_width, uint64_t qidx_off,
+                                  float* dst_mask) {
+    auto& st = sc0.qsa_idx_mirrors[l0.qsa.idx_cache];
+    const size_t row_bytes = static_cast<size_t>(gr0.idx_head_dim) * sizeof(uint16_t);
+    const size_t total_cells = static_cast<size_t>(gr0.max_seq) * gr0.n_kv_streams;
+
+    // Delta-pack k_pool into st.kpool_packed_ion (copies only changed rows on M=1!)
+    if (!st.kpool_packed_ion.valid() || st.kpool_packed_cap < score_width) {
+        const uint32_t alloc_cap = align_up(std::max<uint32_t>(score_width, score_width * 2u), 256u);
+        st.kpool_packed_ion = rt0->alloc_ion(static_cast<size_t>(alloc_cap) * row_bytes);
+        st.last_pool_cells.clear();
+        if (sc0.opt_mmap_ion) st.kpool_packed_ion.map();
+        st.kpool_packed_cap = alloc_cap;
+    }
+    const auto dirty = detail::qsa_pool_update(
+        st.last_pool_cells, gr0.host_pool_cells, gr0.host_new_pool_rep, score_width);
+    if (dirty.begin < dirty.end) {
+        const size_t offset = dirty.begin * row_bytes;
+        const size_t bytes = (dirty.end - dirty.begin) * row_bytes;
+        const bool mapped = sc0.opt_mmap_ion && st.kpool_packed_ion.is_mapped();
+        std::vector<uint16_t> tmp(mapped ? 0u : (bytes / sizeof(uint16_t)), 0);
+        auto* dst = mapped ? reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(st.kpool_packed_ion.map()) + offset)
+                           : tmp.data();
+        const auto copy_rows = [&](size_t pb, size_t pe) {
+            for (size_t p = pb; p < pe; ++p) {
+                uint16_t* out = dst + (p - dirty.begin) * gr0.idx_head_dim;
+                const int32_t c = (p < gr0.n_pool) ? gr0.host_pool_cells[p] : -1;
+                if (c >= 0 && static_cast<size_t>(c) < total_cells) {
+                    std::memcpy(out, st.pooled_k_bf16.data() + static_cast<size_t>(c) * gr0.idx_head_dim, row_bytes);
+                } else {
+                    std::memset(out, 0, row_bytes);
+                }
+            }
+        };
+        if (dirty.end - dirty.begin < 128u) {
+            copy_rows(dirty.begin, dirty.end);
+        } else {
+            g_thread_pool().parallel_for(dirty.end - dirty.begin, 64u, [&](size_t b, size_t e) {
+                copy_rows(dirty.begin + b, dirty.begin + e);
+            }, detail::WorkerPool::host_workers());
+        }
+        if (mapped) st.kpool_packed_ion.flush(offset, bytes);
+        else st.kpool_packed_ion.upload(tmp.data(), bytes, offset);
+        st.last_pool_cells = gr0.host_pool_cells;
+    }
+
+    // Run cached QSA indexer score program on Rank 0
+    constexpr uint8_t kPoolTag = 12u;
+    constexpr uint8_t kMaskTag = 13u;
+    constexpr uint8_t kScoresTag = 14u;
+    const BackendContext::ScoreKey skey{M, score_width, gr0.idx_n_heads, gr0.idx_head_dim, qidx_off};
+    auto prog = sc0.qsa_score_cmd_cache.find(skey);
+    if (!prog) {
+        MultiCoreCmdBuffer scmd(rt0->topology());
+        QsaIndexerScoreConfig sc;
+        sc.M = M;
+        sc.n_pool = score_width;
+        sc.group_heads = !env_flag("CV84X6_NO_IDX_GROUP");
+        sc.idx_n_heads = gr0.idx_n_heads;
+        sc.idx_head_dim = gr0.idx_head_dim;
+        sc.tag_q_idx = kTagActNeuron;
+        sc.offset_q_idx = qidx_off;
+        sc.tag_k_pool = kPoolTag;
+        sc.offset_k_pool = 0;
+        sc.tag_mask = kMaskTag;
+        sc.offset_pool_mask = 0;
+        sc.tag_scores = kScoresTag;
+        sc.offset_scores = 0;
+        sc.emit_end_barrier = true;
+        sc.barrier_msg_id = 0x18;
+        emit_qsa_indexer_score_4core(scmd, sc);
+        scmd.finalize();
+        auto uploaded = std::make_shared<detail::StaticProgram>(
+            detail::StaticProgram::upload(*rt0, scmd, sc0.opt_mmap_ion));
+        const size_t pbytes = uploaded->storage.size();
+        prog = sc0.qsa_score_cmd_cache.insert(skey, std::move(uploaded), pbytes);
+    }
+
+    MultiFullnetRequest sreq = prog->request;
+    sreq.inputs = {
+        {sc0.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
+        {st.kpool_packed_ion.device_addr(), make_tagged_addr(kPoolTag, 0), 0},
+        {sc0.qsa_mask_ion.device_addr(), make_tagged_addr(kMaskTag, 0), 0},
+        {sc0.qsa_scores_ion.device_addr(), make_tagged_addr(kScoresTag, 0), 0},
+    };
+    rt0->launch_sync(sreq);
+    sc0.stats.multi_fullnet_launches++;
+
+    const size_t score_elems = static_cast<size_t>(M) * score_width;
+    const size_t score_bytes = score_elems * sizeof(float);
+    std::vector<float> score_copy;
+    const float* scores_ptr = nullptr;
+    if (sc0.opt_mmap_ion && sc0.qsa_scores_ion.is_mapped()) {
+        sc0.qsa_scores_ion.invalidate(0, score_bytes);
+        scores_ptr = static_cast<const float*>(sc0.qsa_scores_ion.map());
+    } else {
+        score_copy.resize(score_elems);
+        sc0.qsa_scores_ion.download(score_copy.data(), score_bytes, 0);
+        scores_ptr = score_copy.data();
+    }
+
+    // Build exact top-K dense mask over [M, kv_bucket] (packing compact [M, n_pool] if score_width > n_pool)
+    std::vector<float> compact_scores;
+    const float* sel_scores = scores_ptr;
+    if (score_width != gr0.n_pool) {
+        compact_scores.resize(static_cast<size_t>(M) * gr0.n_pool);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::memcpy(compact_scores.data() + static_cast<size_t>(m) * gr0.n_pool,
+                        scores_ptr + static_cast<size_t>(m) * score_width,
+                        static_cast<size_t>(gr0.n_pool) * sizeof(float));
+        }
+        sel_scores = compact_scores.data();
+    }
+    detail::qsa_dense_mask(g_thread_pool(), sel_scores, gr0.host_pool_idxs.data(),
+                           gr0.host_tail_idxs.data(), M, gr0.n_pool, gr0.qsa_kpool,
+                           gr0.qsa_top_k, qsa_n_kv, kv_bucket, dst_mask);
 }
 
 void build_qsa_dense_mask(const HcInputs& graph, const BackendContext& sc0,
@@ -471,10 +664,16 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         rs[r].aux = &ensure_moe_aux_pack(rs[r].wbuf, *rs[r].rt, rank_g[r]);
         rs[r].aux_base = rs[r].aux->aux_ion.device_addr();
     }
-    if (!setup_ok) return GGML_STATUS_FAILED;
+    if (!setup_ok) {
+        if (ctx.debug) std::fprintf(stderr, "[cv84x6-tp-hc] reject: setup_ok=0\n");
+        return GGML_STATUS_FAILED;
+    }
 
     auto& sc0 = *ctx.multi_sub_ctxs[0];
-    if (!rs[0].graph.stage(sc0, rank_g[0])) return GGML_STATUS_FAILED;
+    if (!rs[0].graph.stage(sc0, rank_g[0])) {
+        if (ctx.debug) std::fprintf(stderr, "[cv84x6-tp-hc] reject: graph.stage failed\n");
+        return GGML_STATUS_FAILED;
+    }
     for (size_t r = 1; r < n_ranks; ++r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         sync_host_batch_to_sub_ctx(sc0, sc);
@@ -601,8 +800,11 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                              static_cast<uint64_t>(h.gdn_rs_head) * h.gdn_rec_slot_bytes;
         h.ple_conv_run_base = h.ple_conv_base + static_cast<uint64_t>(h.gdn_rs_head) * h.ple_conv_slot_bytes;
     });
-    for (uint8_t ok : hist_ok) {
-        if (!ok) return GGML_STATUS_FAILED;
+    for (size_t r = 0; r < hist_ok.size(); ++r) {
+        if (!hist_ok[r]) {
+            if (ctx.debug) std::fprintf(stderr, "[cv84x6-tp-hc] reject: sync_recurrent_states failed rank=%zu\n", r);
+            return GGML_STATUS_FAILED;
+        }
     }
 
     // 3. Stage input token embeddings + PLE embeddings (using ION-resident PLE cache when available!)
@@ -691,9 +893,10 @@ ggml_status execute_tp_hc(BackendContext& ctx,
 
     // 4. Visibility & QSA sparse threshold
     const auto& gr0 = rs[0].graph;
+    const ggml_tensor* fa_kv_view = gr0.first_fa ? gr0.first_fa->k_cache_view : nullptr;
     const uint32_t qsa_n_kv =
-        (g.layers[0].k_cache_view != nullptr && g.layers[0].k_cache_view->ne[1] > 0)
-            ? std::min<uint32_t>(static_cast<uint32_t>(g.layers[0].k_cache_view->ne[1]), gr0.max_seq)
+        (fa_kv_view != nullptr && fa_kv_view->ne[1] > 0)
+            ? std::min<uint32_t>(static_cast<uint32_t>(fa_kv_view->ne[1]), gr0.max_seq)
             : gr0.max_seq;
     const uint32_t strm0 = static_cast<uint32_t>(static_cast<uint64_t>(sc0.host_kidxs_buf[0]) / gr0.max_seq);
     bool all_same_stream = true;
@@ -736,11 +939,13 @@ ggml_status execute_tp_hc(BackendContext& ctx,
     }
     const uint32_t top_k_pools = (gr0.qsa_kpool > 0) ? (gr0.qsa_top_k / gr0.qsa_kpool) : 0u;
     const bool use_qsa_sparse = (gr0.n_qsa_layers > 0) && (max_visible_pools > top_k_pools);
-    if (use_qsa_sparse) {
-        // Long-context sparse QSA (> top_k): currently handled on dense <= top_k (2K) in TP;
-        // fail cleanly if > top_k so upstream falls back without silent corruption.
+    if (use_qsa_sparse && !all_same_stream) {
+        if (ctx.debug) {
+            std::fprintf(stderr, "[cv84x6-tp-hc] reject: use_qsa_sparse with multi-stream M=%u\n", M);
+        }
         return GGML_STATUS_FAILED;
     }
+    const uint32_t qsa_score_width = use_qsa_sparse ? align_up(gr0.n_pool, 64u) : 0u;
 
     const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, gr0.max_seq);
     const bool is_batched_decode =
@@ -780,9 +985,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
     ctx.begin_logits_generation();
 
     // ========================================================================
-    // Path A: 1-Launch Fused C2C=1 Decode (M=1 and B=2..8 Batched!)
+    // Path A: Fused C2C=1 Decode (1-Launch dense, or QSA-segmented sparse!)
     // ========================================================================
-    if (all_gather_ok && group.c2c_allreduce_ready()) {
+    if (all_gather_ok && group.c2c_allreduce_ready() && (!use_qsa_sparse || !is_batched_decode)) {
         const bool is_batched = (M > 1u);
         const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
         const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
@@ -797,6 +1002,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                   (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 50) ^
                                   (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 52) ^
                                   (static_cast<uint64_t>(want_sharded_router ? 1u : 0u) << 53) ^
+                                  (static_cast<uint64_t>(use_qsa_sparse ? 1u : 0u) << 54) ^
                                   (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 57) ^
                                   (static_cast<uint64_t>(gr0.max_seq) * 0x94d049bb133111ebULL) ^
                                   0x54504843ULL;
@@ -823,6 +1029,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 pl.kv_bucket = kv_bucket;
                 pl.vocab_rank = rg.vocab_size;
                 pl.ple_conv_tag = ple_conv_tag;
+                pl.use_qsa_sparse = use_qsa_sparse;
                 pl.neuron = plan_neuron_layout(
                     M, rg.hidden_size, st.graph.max_ffn_exp,
                     st.graph.n_heads ? st.graph.n_heads : 8u,
@@ -929,39 +1136,48 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                                   st.history.gdn_n_seqs, st.history.gdn_conv4_slot_bytes,
                                                   st.history.gdn_rec_slot_bytes, msg);
                     } else {
+                        const bool split_qsa_here = use_qsa_sparse && l.qsa.active;
                         if (l.qsa.active) {
-                            const uint64_t raw_off = pl.raw_base + i * pl.raw_stride;
-                            if (l.qsa.index_k_proj->type == GGML_TYPE_BF16) {
-                                Bf16MatMulConfig mk;
-                                mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
-                                mk.tag_input = kTagActNeuron; mk.offset_input = pl.neuron.norm;
-                                mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
-                                mk.tag_weight = kTagLayerWeights;
-                                mk.offset_weight = st.wbuf->offset_of(l.qsa.index_k_proj);
-                                mk.emit_barriers = false;
-                                emit_bf16_matmul_4core(cmd, mk);
-                            } else {
-                                BufferContext* tb = nullptr;
-                                RepackedTensorInfo mk_m;
-                                if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
-                                    throw std::runtime_error("cv84x6-tp-hc: missing indexer k_proj meta");
+                            if (split_qsa_here) {
+                                if (r == 0u) {
+                                    emit_qsa_prep_tp(cmd, l, M, rg.hidden_size, st.graph.rotary_dim,
+                                                     pl.neuron.norm, pl.q4_base + pl.hc.qsa_qidx,
+                                                     pl.q4_base + pl.hc.qsa_kraw, pl.rope, st.wbuf, msg);
                                 }
-                                Dq2MatMulConfig mk;
-                                mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
-                                mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
-                                mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
-                                mk.tag_input = kTagActNeuron; mk.offset_input = pl.neuron.norm;
-                                mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
-                                mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
-                                mk.offset_weight = mk_m.w_offset; mk.offset_scale_zp = mk_m.q_offset;
-                                mk.emit_barriers = false;
-                                emit_dq2_matmul_4core(cmd, mk);
+                            } else if (r == 0u) {
+                                const uint64_t raw_off = pl.raw_base + i * pl.raw_stride;
+                                if (l.qsa.index_k_proj->type == GGML_TYPE_BF16) {
+                                    Bf16MatMulConfig mk;
+                                    mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
+                                    mk.tag_input = kTagActNeuron; mk.offset_input = pl.neuron.norm;
+                                    mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
+                                    mk.tag_weight = kTagLayerWeights;
+                                    mk.offset_weight = st.wbuf->offset_of(l.qsa.index_k_proj);
+                                    mk.emit_barriers = false;
+                                    emit_bf16_matmul_4core(cmd, mk);
+                                } else {
+                                    BufferContext* tb = nullptr;
+                                    RepackedTensorInfo mk_m;
+                                    if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
+                                        throw std::runtime_error("cv84x6-tp-hc: missing indexer k_proj meta");
+                                    }
+                                    Dq2MatMulConfig mk;
+                                    mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
+                                    mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
+                                    mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
+                                    mk.tag_input = kTagActNeuron; mk.offset_input = pl.neuron.norm;
+                                    mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
+                                    mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
+                                    mk.offset_weight = mk_m.w_offset; mk.offset_scale_zp = mk_m.q_offset;
+                                    mk.emit_barriers = false;
+                                    emit_dq2_matmul_4core(cmd, mk);
+                                }
                             }
                         }
                         emit_qwen4_fa_qkv_proj_4core(cmd, l, M, rg.hidden_size, pl.neuron, msg);
                         GqaAttentionConfig ac;
                         ac.M = M;
-                        ac.kv_bucket = kv_bucket;
+                        ac.kv_bucket = split_qsa_here ? 64u : kv_bucket;
                         ac.max_seq = st.graph.max_seq;
                         ac.n_heads = l.n_heads;
                         ac.n_kv_heads = l.n_kv_heads;
@@ -972,6 +1188,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         ac.has_qk_norm = (l.q_norm_w != nullptr);
                         ac.attn_output_gate = l.attn_output_gate;
                         ac.rms_eps = l.qk_norm_eps;
+                        ac.kv_write_only = split_qsa_here;
                         ac.tag_q = kTagActNeuron; ac.offset_q = pl.neuron.q;
                         ac.tag_k = kTagActNeuron; ac.offset_k = pl.neuron.k;
                         ac.tag_v = kTagActNeuron; ac.offset_v = pl.neuron.v;
@@ -997,8 +1214,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         ac.offset_rope_sin = pl.rope.sin_off;
                         ac.offset_attn_mask = pl.rope.mask_off;
                         ac.offset_splitk_scratch = pl.neuron.fa_splitk;
-                        const bool use_splitk = ac.can_shard_splitk(cmd.num_cores());
-                        if (ac.can_shard_queries(cmd.num_cores()) || ac.can_shard_streams(cmd.num_cores()) || use_splitk) {
+                        const bool use_splitk = !split_qsa_here && ac.can_shard_splitk(cmd.num_cores());
+                        if (!split_qsa_here &&
+                            (ac.can_shard_queries(cmd.num_cores()) || ac.can_shard_streams(cmd.num_cores()) || use_splitk)) {
                             ac.kv_ready_msg_id = next_m();
                         }
                         if (use_splitk) {
@@ -1007,6 +1225,31 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         ac.emit_end_barrier = true;
                         ac.barrier_msg_id = next_m();
                         emit_gqa_attention_4core(cmd, ac);
+
+                        if (split_qsa_here) {
+                            // End current C2C segment here so Rank 0 can score QSA pools & write exact top-K mask!
+                            cmd.finalize();
+                            pl.fused_segs.push_back(detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion));
+                            pl.qsa_seg_layers.push_back(i);
+                            cmd = MultiCoreCmdBuffer(st.rt->topology());
+                            msg = 0x18;
+                            c2c_seq = 0;
+                            if (pl.c2c_bcast_inputs) {
+                                emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagRopeMask,
+                                                         pl.rope.mask_off,
+                                                         M * kv_bucket * static_cast<uint32_t>(sizeof(float)),
+                                                         msg, c2c_seq, /*skip_start_barrier=*/true);
+                            }
+                            ac.kv_bucket = kv_bucket;
+                            ac.kv_write_only = false;
+                            ac.skip_kv_write = true;
+                            const bool sp_splitk = ac.can_shard_splitk(cmd.num_cores());
+                            ac.kv_ready_msg_id = 0;
+                            ac.splitk_ready_msg_id = sp_splitk ? next_m() : 0;
+                            ac.emit_end_barrier = true;
+                            ac.barrier_msg_id = next_m();
+                            emit_gqa_attention_4core(cmd, ac);
+                        }
                         emit_fa_wo_proj(cmd, l, M, rg.hidden_size, pl.neuron, msg);
                     }
 
@@ -1148,27 +1391,31 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 }
 
                 cmd.finalize();
-                pl.fused_cmd = detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion);
+                pl.fused_segs.push_back(detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion));
             });
             auto ins = tp_hc_cache.c2c_plans.emplace(plan_key, std::move(built));
             tp_hc_cache.c2c_lru.push_back(plan_key);
             plans = &ins.first->second;
         }
 
-        // Prepare RoPE cos/sin + dense mask once on Host
+        // Prepare RoPE cos/sin + dense mask (or QSA pool mask) once on Host
         const uint32_t half_R = gr0.rotary_dim / 2u;
         std::vector<float> hcos(static_cast<size_t>(M) * half_R);
         std::vector<float> hsin(static_cast<size_t>(M) * half_R);
         compute_ggml_rope_cos_sin_fast(sc0.llm_rope_table, sc0.host_pos_buf.data(), M, hcos.data(), hsin.data());
-        std::vector<float> hmask(static_cast<size_t>(M) * kv_bucket);
-        build_qsa_dense_mask(gr0, sc0, qsa_n_kv, M, kv_bucket, hmask.data());
+        std::vector<float> hmask(static_cast<size_t>(M) * kv_bucket, -1e9f);
+        if (use_qsa_sparse) {
+            prepare_qsa_pool_mask_rank0(sc0, gr0, M, qsa_score_width);
+        } else {
+            build_qsa_dense_mask(gr0, sc0, qsa_n_kv, M, kv_bucket, hmask.data());
+        }
 
         const size_t in_bytes = static_cast<size_t>(M) * g.hidden_size * sizeof(uint16_t);
         const size_t ple_bytes = host_ple_bf16.size() * sizeof(uint16_t);
         const size_t cs_bytes = hcos.size() * sizeof(float);
         const size_t mask_bytes = hmask.size() * sizeof(float);
 
-        // Stage inputs + launch 1-launch fused C2C program (inline on M==1 to skip worker wakeup!)
+        // Stage inputs + prepare segment PreparedLaunches (inline on M==1 to skip worker wakeup!)
         auto stage_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             auto& st = rs[r];
@@ -1182,57 +1429,65 @@ ggml_status execute_tp_hc(BackendContext& ctx,
 
             const bool skip_host_inputs = pl.c2c_bcast_inputs && (r == 1u);
             if (!skip_host_inputs) {
-            // Upload hidden + PLE emb
-            if (sc.opt_mmap_ion && sc.neuron_ion.is_mapped()) {
-                auto* np = static_cast<uint8_t*>(sc.neuron_ion.map());
-                std::memcpy(np + pl.neuron.hidden, ctx.host_bf16_in.data(), in_bytes);
-                sc.neuron_ion.flush(static_cast<size_t>(pl.neuron.hidden), in_bytes);
-                if (ple_bytes > 0) {
-                    std::memcpy(np + pl.q4_base + pl.hc.ple_emb, host_ple_bf16.data(), ple_bytes);
-                    sc.neuron_ion.flush(static_cast<size_t>(pl.q4_base + pl.hc.ple_emb), ple_bytes);
-                }
-            } else {
-                sc.neuron_ion.upload(ctx.host_bf16_in.data(), in_bytes, static_cast<size_t>(pl.neuron.hidden));
-                if (ple_bytes > 0) {
-                    sc.neuron_ion.upload(host_ple_bf16.data(), ple_bytes, static_cast<size_t>(pl.q4_base + pl.hc.ple_emb));
-                }
-            }
-
-            // Upload RoPE cos/sin + mask (merged single DMA on PCIe EP when <= 64 KiB!)
-            if (sc.opt_mmap_ion && sc.rope_mask_ion.is_mapped()) {
-                auto* rp = static_cast<uint8_t*>(sc.rope_mask_ion.map());
-                std::memcpy(rp + pl.rope.cos_off, hcos.data(), cs_bytes);
-                std::memcpy(rp + pl.rope.sin_off, hsin.data(), cs_bytes);
-                std::memcpy(rp + pl.rope.mask_off, hmask.data(), mask_bytes);
-                const size_t lo = std::min({static_cast<size_t>(pl.rope.cos_off),
-                                            static_cast<size_t>(pl.rope.sin_off),
-                                            static_cast<size_t>(pl.rope.mask_off)});
-                const size_t hi = std::max({static_cast<size_t>(pl.rope.cos_off) + cs_bytes,
-                                            static_cast<size_t>(pl.rope.sin_off) + cs_bytes,
-                                            static_cast<size_t>(pl.rope.mask_off) + mask_bytes});
-                sc.rope_mask_ion.flush(lo, hi - lo);
-            } else {
-                const size_t lo = std::min({static_cast<size_t>(pl.rope.cos_off),
-                                            static_cast<size_t>(pl.rope.sin_off),
-                                            static_cast<size_t>(pl.rope.mask_off)});
-                const size_t hi = std::max({static_cast<size_t>(pl.rope.cos_off) + cs_bytes,
-                                            static_cast<size_t>(pl.rope.sin_off) + cs_bytes,
-                                            static_cast<size_t>(pl.rope.mask_off) + mask_bytes});
-                if (hi - lo <= 65536u) {
-                    std::vector<uint8_t> merged(hi - lo, 0);
-                    std::memcpy(merged.data() + (pl.rope.cos_off - lo), hcos.data(), cs_bytes);
-                    std::memcpy(merged.data() + (pl.rope.sin_off - lo), hsin.data(), cs_bytes);
-                    std::memcpy(merged.data() + (pl.rope.mask_off - lo), hmask.data(), mask_bytes);
-                    sc.rope_mask_ion.upload(merged.data(), merged.size(), lo);
+                if (sc.opt_mmap_ion && sc.neuron_ion.is_mapped()) {
+                    auto* np = static_cast<uint8_t*>(sc.neuron_ion.map());
+                    std::memcpy(np + pl.neuron.hidden, ctx.host_bf16_in.data(), in_bytes);
+                    sc.neuron_ion.flush(static_cast<size_t>(pl.neuron.hidden), in_bytes);
+                    if (ple_bytes > 0) {
+                        std::memcpy(np + pl.q4_base + pl.hc.ple_emb, host_ple_bf16.data(), ple_bytes);
+                        sc.neuron_ion.flush(static_cast<size_t>(pl.q4_base + pl.hc.ple_emb), ple_bytes);
+                    }
                 } else {
-                    sc.rope_mask_ion.upload(hcos.data(), cs_bytes, static_cast<size_t>(pl.rope.cos_off));
-                    sc.rope_mask_ion.upload(hsin.data(), cs_bytes, static_cast<size_t>(pl.rope.sin_off));
-                    sc.rope_mask_ion.upload(hmask.data(), mask_bytes, static_cast<size_t>(pl.rope.mask_off));
+                    sc.neuron_ion.upload(ctx.host_bf16_in.data(), in_bytes, static_cast<size_t>(pl.neuron.hidden));
+                    if (ple_bytes > 0) {
+                        sc.neuron_ion.upload(host_ple_bf16.data(), ple_bytes, static_cast<size_t>(pl.q4_base + pl.hc.ple_emb));
+                    }
                 }
-            }
+
+                if (sc.opt_mmap_ion && sc.rope_mask_ion.is_mapped()) {
+                    auto* rp = static_cast<uint8_t*>(sc.rope_mask_ion.map());
+                    std::memcpy(rp + pl.rope.cos_off, hcos.data(), cs_bytes);
+                    std::memcpy(rp + pl.rope.sin_off, hsin.data(), cs_bytes);
+                    if (!use_qsa_sparse) {
+                        std::memcpy(rp + pl.rope.mask_off, hmask.data(), mask_bytes);
+                    }
+                    const size_t lo = std::min({static_cast<size_t>(pl.rope.cos_off),
+                                                static_cast<size_t>(pl.rope.sin_off),
+                                                use_qsa_sparse ? static_cast<size_t>(pl.rope.cos_off)
+                                                               : static_cast<size_t>(pl.rope.mask_off)});
+                    const size_t hi = std::max({static_cast<size_t>(pl.rope.cos_off) + cs_bytes,
+                                                static_cast<size_t>(pl.rope.sin_off) + cs_bytes,
+                                                use_qsa_sparse ? (static_cast<size_t>(pl.rope.sin_off) + cs_bytes)
+                                                               : (static_cast<size_t>(pl.rope.mask_off) + mask_bytes)});
+                    sc.rope_mask_ion.flush(lo, hi - lo);
+                } else {
+                    const size_t lo = std::min({static_cast<size_t>(pl.rope.cos_off),
+                                                static_cast<size_t>(pl.rope.sin_off),
+                                                use_qsa_sparse ? static_cast<size_t>(pl.rope.cos_off)
+                                                               : static_cast<size_t>(pl.rope.mask_off)});
+                    const size_t hi = std::max({static_cast<size_t>(pl.rope.cos_off) + cs_bytes,
+                                                static_cast<size_t>(pl.rope.sin_off) + cs_bytes,
+                                                use_qsa_sparse ? (static_cast<size_t>(pl.rope.sin_off) + cs_bytes)
+                                                               : (static_cast<size_t>(pl.rope.mask_off) + mask_bytes)});
+                    if (hi - lo <= 65536u) {
+                        std::vector<uint8_t> merged(hi - lo, 0);
+                        std::memcpy(merged.data() + (pl.rope.cos_off - lo), hcos.data(), cs_bytes);
+                        std::memcpy(merged.data() + (pl.rope.sin_off - lo), hsin.data(), cs_bytes);
+                        if (!use_qsa_sparse) {
+                            std::memcpy(merged.data() + (pl.rope.mask_off - lo), hmask.data(), mask_bytes);
+                        }
+                        sc.rope_mask_ion.upload(merged.data(), merged.size(), lo);
+                    } else {
+                        sc.rope_mask_ion.upload(hcos.data(), cs_bytes, static_cast<size_t>(pl.rope.cos_off));
+                        sc.rope_mask_ion.upload(hsin.data(), cs_bytes, static_cast<size_t>(pl.rope.sin_off));
+                        if (!use_qsa_sparse) {
+                            sc.rope_mask_ion.upload(hmask.data(), mask_bytes, static_cast<size_t>(pl.rope.mask_off));
+                        }
+                    }
+                }
             } // !skip_host_inputs
 
-            // Build or reuse PreparedLaunch
+            // Build or reuse PreparedLaunches for every segment
             const uint64_t kv_stream_off = static_cast<uint64_t>(strm0) * st.graph.kv_stream_bytes;
             const uint64_t kv_pos0 = static_cast<uint64_t>(sc0.host_kidxs_buf[0] % st.graph.max_seq);
             const uint64_t kv_w_shift = kv_pos0 * st.graph.head_dim * 2ULL;
@@ -1246,64 +1501,70 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                              (st.history.gdn_rec_run_base * 0x2545f4914f6cdd1dULL) ^
                              (st.history.ple_conv_run_base * 0x6c62272e07bb0142ULL);
 
-            if (pl.prep_addrs_hash != ahash || pl.fused_prep.empty()) {
-                MultiFullnetRequest req = pl.fused_cmd.request;
-                req.inputs.clear();
-                req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-                req.inputs.push_back({st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-                req.inputs.push_back({sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-                req.inputs.push_back({st.aux_base, make_tagged_addr(13u, 0), 0});
-                if (st.graph.n_gdn_layers > 0) {
-                    req.inputs.push_back({st.history.gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
-                    req.inputs.push_back({st.history.gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
-                }
-                if (g.has_ple) {
-                    req.inputs.push_back({st.history.ple_conv_run_base, make_tagged_addr(pl.ple_conv_tag, 0), 0});
-                }
-                req.inputs.push_back({sc.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-                pl.fused_kv_r_idx = static_cast<int32_t>(req.inputs.size());
-                if (!is_batched) {
-                    req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off, make_tagged_addr(kTagKvKRead, 0), 0});
-                    req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off, make_tagged_addr(kTagKvVRead, 0), 0});
-                    pl.fused_kv_w_idx = static_cast<int32_t>(req.inputs.size());
-                    req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
-                    req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off + kv_w_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
-                    pl.n_kv_r_slots = 2u;
-                    pl.n_kv_w_slots = 2u;
-                } else {
-                    for (uint32_t s = 0; s < M; ++s) {
-                        const uint64_t cell_s = static_cast<uint64_t>(sc0.host_kidxs_buf[s]);
-                        const uint64_t s_off = (cell_s / st.graph.max_seq) * st.graph.kv_stream_bytes;
-                        const uint64_t local_c = cell_s % st.graph.max_seq;
-                        req.inputs.push_back({st.graph.kv_buf->base_addr + s_off,
-                                              make_tagged_addr(kMoeMultiKvReadTags[s], 0), 0});
-                        req.inputs.push_back({st.graph.kv_buf->base_addr + s_off + local_c * st.graph.head_dim * 2ULL,
-                                              make_tagged_addr(kMoeMultiKvWriteTags[s], 0), 0});
+            if (pl.prep_addrs_hash != ahash || pl.seg_preps.size() != pl.fused_segs.size()) {
+                pl.seg_preps.clear();
+                pl.seg_preps.reserve(pl.fused_segs.size());
+                for (size_t s = 0; s < pl.fused_segs.size(); ++s) {
+                    MultiFullnetRequest req = pl.fused_segs[s].request;
+                    req.inputs.clear();
+                    req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                    req.inputs.push_back({st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                    req.inputs.push_back({sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+                    req.inputs.push_back({st.aux_base, make_tagged_addr(13u, 0), 0});
+                    if (st.graph.n_gdn_layers > 0) {
+                        req.inputs.push_back({st.history.gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+                        req.inputs.push_back({st.history.gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
                     }
-                    pl.fused_kv_w_idx = pl.fused_kv_r_idx;
-                    pl.n_kv_r_slots = 2u * M;
-                    pl.n_kv_w_slots = 0u;
+                    if (g.has_ple) {
+                        req.inputs.push_back({st.history.ple_conv_run_base, make_tagged_addr(pl.ple_conv_tag, 0), 0});
+                    }
+                    req.inputs.push_back({sc.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+                    if (s == 0u) pl.fused_kv_r_idx = static_cast<int32_t>(req.inputs.size());
+                    if (!is_batched) {
+                        req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off, make_tagged_addr(kTagKvKRead, 0), 0});
+                        req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off, make_tagged_addr(kTagKvVRead, 0), 0});
+                        if (s == 0u) pl.fused_kv_w_idx = static_cast<int32_t>(req.inputs.size());
+                        req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
+                        req.inputs.push_back({st.graph.kv_buf->base_addr + kv_stream_off + kv_w_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
+                        pl.n_kv_r_slots = 2u;
+                        pl.n_kv_w_slots = 2u;
+                    } else {
+                        for (uint32_t st_i = 0; st_i < M; ++st_i) {
+                            const uint64_t cell_s = static_cast<uint64_t>(sc0.host_kidxs_buf[st_i]);
+                            const uint64_t s_off = (cell_s / st.graph.max_seq) * st.graph.kv_stream_bytes;
+                            const uint64_t local_c = cell_s % st.graph.max_seq;
+                            req.inputs.push_back({st.graph.kv_buf->base_addr + s_off,
+                                                  make_tagged_addr(kMoeMultiKvReadTags[st_i], 0), 0});
+                            req.inputs.push_back({st.graph.kv_buf->base_addr + s_off + local_c * st.graph.head_dim * 2ULL,
+                                                  make_tagged_addr(kMoeMultiKvWriteTags[st_i], 0), 0});
+                        }
+                        if (s == 0u) pl.fused_kv_w_idx = pl.fused_kv_r_idx;
+                        pl.n_kv_r_slots = 2u * M;
+                        pl.n_kv_w_slots = 0u;
+                    }
+                    req.sccl = group.sccl_info(r);
+                    pl.seg_preps.push_back(make_prepared_launch(req));
                 }
-                req.sccl = group.sccl_info(r);
-                pl.fused_prep = make_prepared_launch(req);
                 pl.prep_addrs_hash = ahash;
             } else {
-                if (!is_batched) {
-                    const uint64_t rb = st.graph.kv_buf->base_addr + kv_stream_off;
-                    const uint64_t wb = rb + kv_w_shift;
-                    pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx + 0), rb);
-                    pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx + 1), rb);
-                    pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.fused_kv_w_idx + 0), wb);
-                    pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.fused_kv_w_idx + 1), wb);
-                } else {
-                    for (uint32_t s = 0; s < M; ++s) {
-                        const uint64_t cell_s = static_cast<uint64_t>(sc0.host_kidxs_buf[s]);
-                        const uint64_t s_off = (cell_s / st.graph.max_seq) * st.graph.kv_stream_bytes;
-                        const uint64_t local_c = cell_s % st.graph.max_seq;
-                        const uint64_t rb = st.graph.kv_buf->base_addr + s_off;
-                        const uint64_t wb = rb + local_c * st.graph.head_dim * 2ULL;
-                        pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx) + 2u * s, rb);
-                        pl.fused_prep.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx) + 2u * s + 1u, wb);
+                for (auto& sp : pl.seg_preps) {
+                    if (!is_batched) {
+                        const uint64_t rb = st.graph.kv_buf->base_addr + kv_stream_off;
+                        const uint64_t wb = rb + kv_w_shift;
+                        sp.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx + 0), rb);
+                        sp.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx + 1), rb);
+                        sp.patch_input_addr(static_cast<size_t>(pl.fused_kv_w_idx + 0), wb);
+                        sp.patch_input_addr(static_cast<size_t>(pl.fused_kv_w_idx + 1), wb);
+                    } else {
+                        for (uint32_t st_i = 0; st_i < M; ++st_i) {
+                            const uint64_t cell_s = static_cast<uint64_t>(sc0.host_kidxs_buf[st_i]);
+                            const uint64_t s_off = (cell_s / st.graph.max_seq) * st.graph.kv_stream_bytes;
+                            const uint64_t local_c = cell_s % st.graph.max_seq;
+                            const uint64_t rb = st.graph.kv_buf->base_addr + s_off;
+                            const uint64_t wb = rb + local_c * st.graph.head_dim * 2ULL;
+                            sp.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx) + 2u * st_i, rb);
+                            sp.patch_input_addr(static_cast<size_t>(pl.fused_kv_r_idx) + 2u * st_i + 1u, wb);
+                        }
                     }
                 }
             }
@@ -1314,17 +1575,58 @@ ggml_status execute_tp_hc(BackendContext& ctx,
             group.parallel_run(stage_rank);
         }
 
-        for (size_t r = 0; r < n_ranks; ++r) {
-            rs[r].rt->launch_async((*plans)[r].fused_prep);
-            ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
-        }
-        for (size_t r = 0; r < n_ranks; ++r) {
-            rs[r].rt->sync();
+        const auto& pl0 = (*plans)[0];
+        const size_t n_segs = pl0.fused_segs.size();
+        std::vector<uint16_t> seg_raw_key;
+        if (use_qsa_sparse) seg_raw_key.resize(static_cast<size_t>(M) * gr0.idx_head_dim);
+        for (size_t s = 0; s < n_segs; ++s) {
+            for (size_t r = 0; r < n_ranks; ++r) {
+                rs[r].rt->launch_async((*plans)[r].seg_preps[s]);
+                ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
+            }
+            for (size_t r = 0; r < n_ranks; ++r) {
+                rs[r].rt->sync();
+            }
+            if (use_qsa_sparse && s < pl0.qsa_seg_layers.size()) {
+                const size_t qi = pl0.qsa_seg_layers[s];
+                const auto& ql = rank_g[0].layers[qi];
+                const size_t kb = seg_raw_key.size() * sizeof(uint16_t);
+                const size_t roff = static_cast<size_t>(pl0.q4_base + pl0.hc.qsa_kraw);
+                if (sc0.opt_mmap_ion && sc0.neuron_ion.is_mapped()) {
+                    sc0.neuron_ion.invalidate(roff, kb);
+                    std::memcpy(seg_raw_key.data(), static_cast<const uint8_t*>(sc0.neuron_ion.map()) + roff, kb);
+                } else {
+                    sc0.neuron_ion.download(seg_raw_key.data(), kb, roff);
+                }
+                update_qsa_idx_cache_layer(sc0, ql, M, gr0.max_seq, gr0.n_kv_streams,
+                                           seg_raw_key.data(), gr0.host_idx_k_idxs.data(),
+                                           gr0.host_new_pool_idxs.data(), gr0.host_new_pool_rep.data(),
+                                           gr0.host_new_pool_pos.data(), gr0.n_new_pools, sc0.qsa_rope_table);
+                // Score QSA pools on Rank 0 & write exact top-K mask directly into rope_mask_ion
+                const bool m0 = sc0.opt_mmap_ion && sc0.rope_mask_ion.is_mapped();
+                float* dst0 = m0 ? reinterpret_cast<float*>(
+                                       static_cast<uint8_t*>(sc0.rope_mask_ion.map()) + pl0.rope.mask_off)
+                                 : hmask.data();
+                run_qsa_score_and_mask_rank0(sc0, rs[0].rt, gr0, ql, M, qsa_n_kv, kv_bucket,
+                                             qsa_score_width, pl0.q4_base + pl0.hc.qsa_qidx, dst0);
+                if (m0) {
+                    sc0.rope_mask_ion.flush(static_cast<size_t>(pl0.rope.mask_off), mask_bytes);
+                } else {
+                    sc0.rope_mask_ion.upload(hmask.data(), mask_bytes, static_cast<size_t>(pl0.rope.mask_off));
+                }
+                if (!pl0.c2c_bcast_inputs) {
+                    const float* src_m = m0 ? dst0 : hmask.data();
+                    for (size_t r = 1; r < n_ranks; ++r) {
+                        auto& scr = *ctx.multi_sub_ctxs[r];
+                        const auto& plr = (*plans)[r];
+                        scr.rope_mask_ion.upload(src_m, mask_bytes, static_cast<size_t>(plr.rope.mask_off));
+                    }
+                }
+            }
         }
 
-        // Verify on-chip router guard + update Host QSA mirrors from Rank 0
+        // Verify on-chip router guard + update Host QSA mirrors from Rank 0 (dense path)
         {
-            const auto& pl0 = (*plans)[0];
             if (sc0.opt_mmap_ion && sc0.neuron_ion.is_mapped()) {
                 sc0.neuron_ion.invalidate(pl0.guard_base, pl0.guard_bytes);
                 const auto* ptr = static_cast<const uint8_t*>(sc0.neuron_ion.map()) + pl0.guard_base;
@@ -1335,7 +1637,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 sc0.neuron_ion.download(tmp.data(), pl0.guard_bytes, pl0.guard_base);
                 check_route_guard(rank_g[0], tmp.data(), pl0.route_score_bytes, pl0.guard_stride);
             }
-            if (gr0.n_qsa_layers > 0) {
+            if (gr0.n_qsa_layers > 0 && !use_qsa_sparse) {
                 std::vector<uint16_t> raw_key(static_cast<size_t>(M) * gr0.idx_head_dim);
                 const size_t kb = raw_key.size() * sizeof(uint16_t);
                 for (size_t i = 0; i < n_layers; ++i) {
@@ -1402,14 +1704,21 @@ ggml_status execute_tp_hc(BackendContext& ctx,
             }
         }
     }
-    if (!all_same_stream && !equal_ms) return GGML_STATUS_FAILED;
+    if (!all_same_stream && !equal_ms) {
+        if (ctx.debug) std::fprintf(stderr, "[cv84x6-tp-hc] reject: non-equal multi-stream Path B M=%u\n", M);
+        return GGML_STATUS_FAILED;
+    }
 
     const uint32_t half_R = gr0.rotary_dim / 2u;
     std::vector<float> hcos(static_cast<size_t>(M) * half_R);
     std::vector<float> hsin(static_cast<size_t>(M) * half_R);
     compute_ggml_rope_cos_sin_fast(sc0.llm_rope_table, sc0.host_pos_buf.data(), M, hcos.data(), hsin.data());
-    std::vector<float> hmask(static_cast<size_t>(M) * kv_bucket);
-    build_qsa_dense_mask(gr0, sc0, qsa_n_kv, M, kv_bucket, hmask.data());
+    std::vector<float> hmask(static_cast<size_t>(M) * kv_bucket, -1e9f);
+    if (use_qsa_sparse) {
+        prepare_qsa_pool_mask_rank0(sc0, gr0, M, qsa_score_width);
+    } else {
+        build_qsa_dense_mask(gr0, sc0, qsa_n_kv, M, kv_bucket, hmask.data());
+    }
 
     const size_t in_bytes = static_cast<size_t>(M) * g.hidden_size * sizeof(uint16_t);
     const size_t ple_bytes = host_ple_bf16.size() * sizeof(uint16_t);
@@ -1565,38 +1874,45 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 ain.push_back({st.history.gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
                 ain.push_back({st.history.gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             } else {
+                const bool split_qsa_b = use_qsa_sparse && l.qsa.active;
                 if (l.qsa.active && r == 0u) {
-                    const uint64_t raw_off = q4_base[r] + q4l[r].qsa_kraw;
-                    if (l.qsa.index_k_proj->type == GGML_TYPE_BF16) {
-                        Bf16MatMulConfig mk;
-                        mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
-                        mk.tag_input = kTagActNeuron; mk.offset_input = nl[r].norm;
-                        mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
-                        mk.tag_weight = kTagLayerWeights;
-                        mk.offset_weight = st.wbuf->offset_of(l.qsa.index_k_proj);
-                        mk.emit_barriers = false;
-                        emit_bf16_matmul_4core(acmd, mk);
+                    if (split_qsa_b) {
+                        emit_qsa_prep_tp(acmd, l, M, rg.hidden_size, st.graph.rotary_dim,
+                                         nl[r].norm, q4_base[r] + q4l[r].qsa_qidx,
+                                         q4_base[r] + q4l[r].qsa_kraw, rml[r], st.wbuf, amsg);
                     } else {
-                        BufferContext* tb = nullptr;
-                        RepackedTensorInfo mk_m;
-                        if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
-                            throw std::runtime_error("cv84x6-tp-hc: missing indexer k_proj meta");
+                        const uint64_t raw_off = q4_base[r] + q4l[r].qsa_kraw;
+                        if (l.qsa.index_k_proj->type == GGML_TYPE_BF16) {
+                            Bf16MatMulConfig mk;
+                            mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
+                            mk.tag_input = kTagActNeuron; mk.offset_input = nl[r].norm;
+                            mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
+                            mk.tag_weight = kTagLayerWeights;
+                            mk.offset_weight = st.wbuf->offset_of(l.qsa.index_k_proj);
+                            mk.emit_barriers = false;
+                            emit_bf16_matmul_4core(acmd, mk);
+                        } else {
+                            BufferContext* tb = nullptr;
+                            RepackedTensorInfo mk_m;
+                            if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
+                                throw std::runtime_error("cv84x6-tp-hc: missing indexer k_proj meta");
+                            }
+                            Dq2MatMulConfig mk;
+                            mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
+                            mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
+                            mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
+                            mk.tag_input = kTagActNeuron; mk.offset_input = nl[r].norm;
+                            mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
+                            mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
+                            mk.offset_weight = mk_m.w_offset; mk.offset_scale_zp = mk_m.q_offset;
+                            mk.emit_barriers = false;
+                            emit_dq2_matmul_4core(acmd, mk);
                         }
-                        Dq2MatMulConfig mk;
-                        mk.M = M; mk.K = rg.hidden_size; mk.N = l.qsa.idx_head_dim;
-                        mk.group_size = mk_m.group_size; mk.weight_bits = mk_m.weight_bits;
-                        mk.sym_zp_bf16 = mk_m.sym_zp_bf16;
-                        mk.tag_input = kTagActNeuron; mk.offset_input = nl[r].norm;
-                        mk.tag_output = kTagActNeuron; mk.offset_output = raw_off;
-                        mk.tag_weight = kTagLayerWeights; mk.tag_scale_zp = kTagLayerWeights;
-                        mk.offset_weight = mk_m.w_offset; mk.offset_scale_zp = mk_m.q_offset;
-                        mk.emit_barriers = false;
-                        emit_dq2_matmul_4core(acmd, mk);
                     }
                 }
                 emit_qwen4_fa_qkv_proj_4core(acmd, l, M, rg.hidden_size, nl[r], amsg);
                 GqaAttentionConfig ac;
-                ac.M = M; ac.kv_bucket = kv_bucket; ac.max_seq = st.graph.max_seq;
+                ac.M = M; ac.kv_bucket = split_qsa_b ? 64u : kv_bucket; ac.max_seq = st.graph.max_seq;
                 ac.n_heads = l.n_heads; ac.n_kv_heads = l.n_kv_heads; ac.head_dim = l.head_dim;
                 ac.rotary_dim = st.graph.rotary_dim;
                 ac.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
@@ -1604,6 +1920,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 ac.has_qk_norm = (l.q_norm_w != nullptr);
                 ac.attn_output_gate = l.attn_output_gate;
                 ac.rms_eps = l.qk_norm_eps;
+                ac.kv_write_only = split_qsa_b;
                 ac.tag_q = kTagActNeuron; ac.offset_q = nl[r].q;
                 ac.tag_k = kTagActNeuron; ac.offset_k = nl[r].k;
                 ac.tag_v = kTagActNeuron; ac.offset_v = nl[r].v;
@@ -1643,8 +1960,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     ain.push_back({st.graph.kv_buf->base_addr + kv_s_off + kv_w_shift_p, make_tagged_addr(kTagKvVWrite, 0), 0});
                 }
                 ac.offset_splitk_scratch = nl[r].fa_splitk;
-                const bool use_splitk = ac.can_shard_splitk(acmd.num_cores());
-                if (ac.can_shard_queries(acmd.num_cores()) || ac.can_shard_streams(acmd.num_cores()) || use_splitk) {
+                const bool use_splitk = !split_qsa_b && ac.can_shard_splitk(acmd.num_cores());
+                if (!split_qsa_b &&
+                    (ac.can_shard_queries(acmd.num_cores()) || ac.can_shard_streams(acmd.num_cores()) || use_splitk)) {
                     ac.kv_ready_msg_id = next_m();
                 }
                 if (use_splitk) {
@@ -1653,12 +1971,14 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 ac.emit_end_barrier = true;
                 ac.barrier_msg_id = next_m();
                 emit_gqa_attention_4core(acmd, ac);
-                emit_fa_wo_proj(acmd, l, M, rg.hidden_size, nl[r], amsg);
+                if (!split_qsa_b) {
+                    emit_fa_wo_proj(acmd, l, M, rg.hidden_size, nl[r], amsg);
+                }
             }
             emit_ephemeral_tp(sc, st.rt, acmd, ain, 0);
         });
 
-        // Update QSA mirror from Rank 0 if FA+QSA
+        // Update QSA mirror from Rank 0 if FA+QSA (and run sparse QSA scoring + masked FA + Wo if sparse!)
         if (!l0.is_gdn && l0.qsa.active) {
             k_raw_h.resize(static_cast<size_t>(M) * gr0.idx_head_dim);
             const size_t kb = k_raw_h.size() * sizeof(uint16_t);
@@ -1674,6 +1994,70 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                        k_raw_h.data(), gr0.host_idx_k_idxs.data(),
                                        gr0.host_new_pool_idxs.data(), gr0.host_new_pool_rep.data(),
                                        gr0.host_new_pool_pos.data(), gr0.n_new_pools, sc0.qsa_rope_table);
+
+            if (use_qsa_sparse) {
+                run_qsa_score_and_mask_rank0(sc0, rs[0].rt, gr0, l0, M, qsa_n_kv, kv_bucket,
+                                             qsa_score_width, q4_base[0] + q4l[0].qsa_qidx, hmask.data());
+                group.parallel_run([&](size_t r) {
+                    auto& sc = *ctx.multi_sub_ctxs[r];
+                    auto& st = rs[r];
+                    const auto& rg = rank_g[r];
+                    const auto& l = rg.layers[i];
+                    if (sc.opt_mmap_ion && sc.rope_mask_ion.is_mapped()) {
+                        std::memcpy(static_cast<uint8_t*>(sc.rope_mask_ion.map()) + rml[r].mask_off,
+                                    hmask.data(), mask_bytes);
+                        sc.rope_mask_ion.flush(static_cast<size_t>(rml[r].mask_off), mask_bytes);
+                    } else {
+                        sc.rope_mask_ion.upload(hmask.data(), mask_bytes, static_cast<size_t>(rml[r].mask_off));
+                    }
+                    MultiCoreCmdBuffer fcmd(st.rt->topology());
+                    uint16_t fmsg = 0x18;
+                    auto next_fm = [&]() {
+                        uint16_t c = fmsg;
+                        fmsg = static_cast<uint16_t>(0x18u + ((fmsg - 0x18u + 1u) & 0x3Fu));
+                        return c;
+                    };
+                    GqaAttentionConfig ac;
+                    ac.M = M; ac.kv_bucket = kv_bucket; ac.max_seq = st.graph.max_seq;
+                    ac.n_heads = l.n_heads; ac.n_kv_heads = l.n_kv_heads; ac.head_dim = l.head_dim;
+                    ac.rotary_dim = st.graph.rotary_dim;
+                    ac.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                    ac.attn_scale = l.attn_scale;
+                    ac.has_qk_norm = (l.q_norm_w != nullptr);
+                    ac.attn_output_gate = l.attn_output_gate;
+                    ac.rms_eps = l.qk_norm_eps;
+                    ac.skip_kv_write = true;
+                    ac.tag_q = kTagActNeuron; ac.offset_q = nl[r].q;
+                    ac.tag_k = kTagActNeuron; ac.offset_k = nl[r].k;
+                    ac.tag_v = kTagActNeuron; ac.offset_v = nl[r].v;
+                    ac.tag_out = kTagActNeuron; ac.offset_out = nl[r].attn_out;
+                    ac.tag_qk_norm_w = kTagLayerWeights;
+                    if (l.q_norm_w) ac.offset_q_norm_w = st.wbuf->offset_of(l.q_norm_w);
+                    if (l.k_norm_w) ac.offset_k_norm_w = st.wbuf->offset_of(l.k_norm_w);
+                    ac.tag_kv_k_read = kTagKvKRead; ac.offset_kv_k_read = st.graph.kv_buf->offset_of(l.k_cache);
+                    ac.tag_kv_v_read = kTagKvVRead; ac.offset_kv_v_read = st.graph.kv_buf->offset_of(l.v_cache);
+                    ac.tag_rope_mask = kTagRopeMask;
+                    ac.offset_rope_cos = rml[r].cos_off;
+                    ac.offset_rope_sin = rml[r].sin_off;
+                    ac.offset_attn_mask = rml[r].mask_off;
+                    ac.offset_splitk_scratch = nl[r].fa_splitk;
+                    const bool use_splitk = ac.can_shard_splitk(fcmd.num_cores());
+                    if (use_splitk) ac.splitk_ready_msg_id = next_fm();
+                    ac.emit_end_barrier = true;
+                    ac.barrier_msg_id = next_fm();
+                    emit_gqa_attention_4core(fcmd, ac);
+                    emit_fa_wo_proj(fcmd, l, M, rg.hidden_size, nl[r], fmsg);
+                    const uint64_t kv_s_off = static_cast<uint64_t>(strm0) * st.graph.kv_stream_bytes;
+                    std::vector<TensorBinding> fin = {
+                        {sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
+                        {st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0},
+                        {sc.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0},
+                        {st.graph.kv_buf->base_addr + kv_s_off, make_tagged_addr(kTagKvKRead, 0), 0},
+                        {st.graph.kv_buf->base_addr + kv_s_off, make_tagged_addr(kTagKvVRead, 0), 0},
+                    };
+                    emit_ephemeral_tp(sc, st.rt, fcmd, fin, 0);
+                });
+            }
         }
 
         // B. AllReduce Attention output across ranks

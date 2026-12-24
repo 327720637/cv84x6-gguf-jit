@@ -5227,7 +5227,7 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             for (size_t i = 0; i < g.layers.size(); ++i) {
                 const auto& sl = g.layers[i];
                 auto& dl = rg.layers[i];
-                dl.k_cache_view = nullptr;
+                dl.k_cache_view = sl.k_cache_view;
                 dl.k_idxs = sl.k_idxs;
                 dl.v_idxs = sl.v_idxs;
                 dl.kq_mask = sl.kq_mask;
