@@ -77,7 +77,7 @@
 | 2 | [**Qwen3.5-9B**](#model-qwen35-9b) | LLM (Hybrid) | `llama.cpp` | `qwen35` · 32L (24×GDN+8×FA) · 9B | `Qwen3.5-9B-Q4_K_M.gguf` (`5.29 GiB`) + `mmproj-BF16` | [HF](https://huggingface.co/unsloth/Qwen3.5-9B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.5-9B-GGUF) | SoC / ViT |
 | 3 | [**Qwen3.8-27B**](#model-qwen38-27b) | LLM (Dense Hybrid) | `llama.cpp` | `qwen35` · 64L (48×GDN+16×FA) · 27B | `Qwen3.8-27B-UD-Q4_K_M.gguf` (`15.43 GiB`) | [HF](https://huggingface.co/unsloth/Qwen3.8-27B-GGUF) | SoC / PCIe EP / 双芯 PP=2 / 双芯 TP=2 (C2C) |
 | 4 | [**Qwen3.6-35B-A3B**](#model-qwen36-35b-a3b) | LLM (Sparse MoE) | `llama.cpp` | `qwen35moe` · 40L (30×GDN+10×FA) · E256/k8 · 35B/A3B | `UD-Q4_K_S` (`19.46 GiB`) / `UD-Q4_K_M` (`20.61 GiB`) + `mmproj-BF16` | [HF](https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen3.6-35B-A3B-GGUF) | SoC / PCIe EP / 双芯 PP=2 / 双芯 TP=2 (C2C) / ViT |
-| 5 | [**Qwen4-35B-A3B**](#model-qwen4-35b-a3b) | LLM (Sparse MoE) | `llama.cpp` | `qwen4exp` · 40L (HC+QSA+Host PLE+30×GDN+10×FA) · 35B/A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}.gguf` (`32.77 GiB`) | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) | SoC |
+| 5 | [**Qwen4-35B-A3B**](#model-qwen4-35b-a3b) | LLM (Sparse MoE) | `llama.cpp` | `qwen4exp` · 40L (HC+QSA+Host PLE+30×GDN+10×FA) · 35B/A3B | `Qwen4-35B-A3B-UD-Q4_K_M-0000{1,2}.gguf` (`32.77 GiB`) | [HF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen4-35B-A3B-GGUF) | SoC / 双芯 TP=2 (C2C) |
 | 6 | [**MiniCPM5-1B**](#model-minicpm5-1b) | LLM (Dense) | `llama.cpp` | Dense + 独立 `attn_gate` · 1B | `MiniCPM5-1B-Q4_K_M.gguf` (`656.2 MiB`, 官方转制) | [HF](https://huggingface.co/openbmb/MiniCPM5-1B) | SoC |
 | 7 | [**MiniCPM5-2B**](#model-minicpm5-2b) | LLM (Dense) | `llama.cpp` | Dense + 独立 `attn_gate` · 2B | `MiniCPM5-2B-Q4_K_M.gguf` (`1.45 GiB`, 官方转制) | [HF](https://huggingface.co/openbmb/MiniCPM5-2B) | SoC |
 | 8 | [**MiniCPM5-15B-A2.5B**](#model-minicpm5-15b-a25b) | LLM (Dense+MoE) | `llama.cpp` | Dense+Sparse MoE 混排 (`E160/k16`) + `attn_gate` · 15B/A2.5B | `MiniCPM5-15B-A2.5B-Q4_K_M.gguf` (`8.49 GiB`) | [HF](https://huggingface.co/openbmb/MiniCPM5-15B-A2.5B) | SoC / 切核 |
@@ -226,6 +226,7 @@
 | 2 | `UD-Q4_K_S` `llama-batched-bench`（`1K+128`, `B=1/2/4/8`） | `S_TG 36.40 / 53.57 / 70.16 /` **`96.24 t/s`**；`B=8 S_PP 1,266.70` | 峰值 ION `22.47 GiB`；`llama-server B=8` `63.76 t/s`，同批零串扰 | PR #35 |
 | 3 | `UD-Q4_K_M` `llama-server` 单路（`512 / 2K / 8K + 128`） | TTFT `0.514 / 1.807 / 7.354 s`；TPS `35.13 / 34.08 / 32.60 t/s` | PPL `8.0200` vs CUDA `8.0240` (`-0.05%`)；70 题 **`68/70 (97.1%)`**；1024 MiB 投毒一致 | PR #31 |
 | 4 | `UD-Q4_K_M` `llama-batched-bench`（`1K+128`, `B=1/2/4/8`） | `S_TG 35.48 / 51.84 / 67.32 /` **`93.58 t/s`**；`B=8 S_PP 1,224.09` | 峰值 ION `23.64 GiB`；`llama-server B=8` `71.39 t/s`，同批零串扰 | PR #35 |
+| 5 | **`UD-Q4_K_S` 2K 深度优化单流与合批**（`-fa 1 -lm none`, 16-lane GDN + Split-K FA） | `pp512 1,321.46` / `pp2048 1,281.83` / **`tg128@d=0 38.72`** / **`tg128@d=2048 38.10 t/s`**（稳态 `39.0`, `+4.6%`）；`B=4/8 S_TG`: `68.26 / 91.37 t/s` | `wiki.test.raw` 8c PPL `6.2527`（`ΔPPL=0.000%`）；1024 MiB 投毒逐字节一致，`fallback=0` | PR #90 |
 
 #### 条件 B：单芯 PCIe EP 4 核（`UD-Q4_K_S`, `dev 1`，最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
@@ -240,7 +241,7 @@
 | 2 | Dual `PP=2`（`UD-Q4_K_S`, `FORCE_HOST_XFER=1`, 纯 `2× EP` 模拟） | **`pp2048 1,805.71`**（相对直连 **`+0.00%`**）/ `tg128 34.90 t/s` | 拓扑无关通用路径验证通过 | PR #69 |
 | 3 | Dual `TP=2`（Host `C2C=0`, `UD-Q4_K_S` / `UD-Q4_K_M`） | `Q4_K_S`: `pp512 784.82` / `tg128 23.26 t/s`；`Q4_K_M`: `pp512 680.19` / `tg64 23.17 t/s` | PPL `7.1018` (`0.041%`)；`ar_pct=11.7%`；双卡投毒一致 | PR #69/#84 |
 | 4 | **Dual `TP=2` 硬件 C2C（`UD-Q4_K_M`, `C2C=1`）** | `pp512 709.14` / **`tg64 56.29 t/s`**（**`2.43×`** vs `C2C=0` `23.17 t/s`） | `ar_pct=0.0%`（`dec=18.96 ms`）；Greedy 32 tok vs `C2C=0` **EXACT_MATCH** | PR #84 |
-| 5 | Host 双芯合批（`UD-Q4_K_S`, `256+32`, `B=1/2/4/8`） | `PP=2`: `32.98 / 49.01 / 65.12 / 81.41 t/s`；`TP=2 (C2C=0)`: `21.16 / 35.52 / 55.67 / 70.49 t/s` | `fallback=0` | PR #69 |
+| 5 | **Dual `TP=2` 硬件 C2C 深度优化（`UD-Q4_K_S`, `C2C=1`, 16-lane GDN + `lane_major` + 分片路由 + C2C 广播）** | `pp512 771.60` / `pp2048 737.59` / **`tg128@d=0 65.53`** / **`tg128@d=2048 64.73 t/s`**（稳态 `~67.6`, 达实硅物理上限 `98.5%`, `+18.1%`）；`B=4/8 S_TG`: `91.95 /` **`110.91 t/s`**（`+69.6%`） | `ar_pct=0.0%`；8c PPL `6.2274` vs 基线 `6.2298` (**`\|ΔPPL\|=0.038%`**)；1024 MiB 双卡投毒逐字节一致，`fallback=0` | PR #90 |
 
 #### 条件 D：多模态 ViT（最多 5 条）
 | # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
@@ -261,6 +262,13 @@
 | 2 | `llama-batched-bench` 合批（`1K+128`, `-c 10240`） | `B=1/2/4/8` `S_TG`: `28.45 /` **`40.13 / 53.71 / 66.18 t/s`**；`B=8 S_PP 940.78` | 峰值 ION `26.12 GiB`，Launch 压降 `8.08×` | PR #45 |
 | 3 | `llama-server` 并发 SSE（`-np 8 -cb`, `1K+128`） | 启动 `20.46 s`；`B=1/2/4/8`: `26.69 / 40.13 / 53.95 / 47.01 t/s` | `8/8 EXACT_MATCH`，零串扰 | PR #45 |
 | 4 | 精度与客观能力基准（Colab T4 CUDA 对标） | 连续 5 次 1K/8K 100% SHA-256 一致 | PPL `6.9164` vs CUDA `6.9327` (`-0.24%`)；70 题 **`68/70 (97.1%)`**；1024 MiB 投毒一致 | PR #45 |
+| 5 | **`llama-bench` 单流与 2K Decode**（Split-K FA + 16-lane GDN, `-fa 1 -lm none`） | `pp512 840.09` / `pp2048 809.00` / **`tg128@d=0 29.06`** / **`tg128@d=2048 24.93 t/s`**；`B=4/8 S_TG`: `58.96 / 74.28 t/s` | 8c PPL `7.0914`（`ΔPPL=0.000%`）；1024 MiB 投毒逐字节一致，`fallback=0` | PR #90 |
+
+#### 条件 B：双芯协同 `TP=2` 硬件 C2C（SoC `dev 0` + PCIe EP `dev 1`，HC+QSA+PLE `C2C=1` 1-Launch 融合，最多 5 条）
+| # | 测试场景与口径 | 性能指标 | 精度与一致性 | 来源版本 |
+|---:|---|---|---|---|
+| 1 | **`TP=2` 硬件 C2C 单流（`C2C=1`，1-Launch 融合 + Sparse QSA）** | `pp512 403.90` / `pp2048 390.92` / **`tg128@d=0 43.33 t/s`**（`1.52×` vs 单芯 / **`9.06×`** vs `C2C=0` `4.78`）/ **`tg128@d=2048 33.85 t/s`**（`1.38×` vs 单芯） | 8c PPL `7.0589`；1024 MiB 双卡投毒逐字节一致，`fallback=0` | PR #90 |
+| 2 | **`TP=2` 硬件 C2C 连续合批（`B=4 / B=8`）** | **`B=4 S_TG 72.62`**（`1.23×` vs 单芯）/ **`B=8 S_TG 91.92 t/s`**（`1.24×` vs 单芯） | `fallback=0`，`0 OOM` | PR #90 |
 
 ---
 
