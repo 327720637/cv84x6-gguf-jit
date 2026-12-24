@@ -1090,6 +1090,323 @@ bool IsaEmulator::resolve_ddr(uint8_t tag, uint64_t offset, size_t bytes, bool i
     return false;
 }
 
+bool IsaEmulator::exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
+                                    std::vector<uint8_t>* l2_sram, EmuStats& stats,
+                                    std::string& err) {
+    auto& lmem = *static_cast<CoreLmem*>(lmem_ptr);
+    if (cmd.kind == GdmaKind::Sys) return true;
+
+    if (cmd.kind == GdmaKind::General) {
+        if (!l2_sram) {
+            err = "DMA_general requires L2 SRAM context (use execute_dual_rank_c2c)";
+            return false;
+        }
+        const auto& d = cmd.general;
+        const size_t elem_b = dma_format_bits(d.src_data_format) / 8u;
+        if (elem_b == 0u) {
+            err = "Unsupported sub-byte DMA format in General";
+            return false;
+        }
+        const size_t total_elems = static_cast<size_t>(d.src_nsize) * d.src_csize * d.src_hsize * d.src_wsize;
+        const size_t n_bytes = total_elems * elem_b;
+        auto resolve_gen = [&](uint64_t addr45, bool is_write, uint8_t*& out) -> bool {
+            const uint8_t tag = extract_tag(addr45);
+            if (tag == 0u) {
+                if (addr45 < kL2SramBaseAddr || (addr45 - kL2SramBaseAddr) + n_bytes > l2_sram->size()) {
+                    err = "DMA_general L2 SRAM OOB";
+                    return false;
+                }
+                out = l2_sram->data() + static_cast<size_t>(addr45 - kL2SramBaseAddr);
+                return true;
+            }
+            return resolve_ddr(tag, extract_offset(addr45), n_bytes, is_write, out, err);
+        };
+        uint8_t* sp = nullptr;
+        uint8_t* dp = nullptr;
+        if (!resolve_gen(d.src_addr, false, sp) || !resolve_gen(d.dst_addr, true, dp)) {
+            return false;
+        }
+        std::memcpy(dp, sp, n_bytes);
+        stats.dma_bytes_read += n_bytes;
+        stats.dma_bytes_written += n_bytes;
+        return true;
+    }
+
+    if (cmd.kind == GdmaKind::Tensor || cmd.kind == GdmaKind::Matrix) {
+        const bool is_mat = (cmd.kind == GdmaKind::Matrix);
+        const DmaFormat fmt = is_mat ? cmd.matrix.src_data_format : cmd.tensor.src_data_format;
+        const uint8_t fill_en = is_mat ? cmd.matrix.fill_constant_en : cmd.tensor.fill_constant_en;
+        const uint32_t fill_val = is_mat ? cmd.matrix.constant_value : cmd.tensor.constant_value;
+        const uint8_t stride_en = is_mat ? cmd.matrix.stride_enable : cmd.tensor.stride_enable;
+        const uint64_t src_addr = is_mat ? cmd.matrix.src_addr : cmd.tensor.src_addr;
+        const uint64_t dst_addr = is_mat ? cmd.matrix.dst_addr : cmd.tensor.dst_addr;
+        const uint16_t sn = is_mat ? cmd.matrix.src_nsize : cmd.tensor.src_nsize;
+        const uint16_t sc = is_mat ? cmd.matrix.src_csize : cmd.tensor.src_csize;
+        const uint16_t sh = is_mat ? cmd.matrix.src_hsize : cmd.tensor.src_hsize;
+        const uint16_t sw = is_mat ? cmd.matrix.src_wsize : cmd.tensor.src_wsize;
+        const uint16_t dn = is_mat ? cmd.matrix.dst_nsize : cmd.tensor.dst_nsize;
+        const uint16_t dc = is_mat ? cmd.matrix.dst_csize : cmd.tensor.dst_csize;
+        const uint16_t dh = is_mat ? cmd.matrix.dst_hsize : cmd.tensor.dst_hsize;
+        const uint16_t dw = is_mat ? cmd.matrix.dst_wsize : cmd.tensor.dst_wsize;
+
+        uint32_t s_ns = is_mat ? cmd.matrix.src_nstride : cmd.tensor.src_nstride;
+        uint32_t s_cs = is_mat ? cmd.matrix.src_cstride : cmd.tensor.src_cstride;
+        uint32_t s_hs = is_mat ? cmd.matrix.src_hstride : cmd.tensor.src_hstride;
+        uint32_t s_ws = is_mat ? cmd.matrix.src_wstride : cmd.tensor.src_wstride;
+        uint32_t d_ns = is_mat ? cmd.matrix.dst_nstride : cmd.tensor.dst_nstride;
+        uint32_t d_cs = is_mat ? cmd.matrix.dst_cstride : cmd.tensor.dst_cstride;
+        uint32_t d_hs = is_mat ? cmd.matrix.dst_hstride : cmd.tensor.dst_hstride;
+        uint32_t d_ws = is_mat ? cmd.matrix.dst_wstride : cmd.tensor.dst_wstride;
+
+        const uint32_t bits = dma_format_bits(fmt);
+        const size_t elem_b = bits / 8u;
+        if (elem_b == 0) {
+            err = "Unsupported sub-byte DMA format in Tensor/Matrix";
+            return false;
+        }
+        const uint8_t src_tag = extract_tag(src_addr);
+        const uint64_t src_off = extract_offset(src_addr);
+        const uint8_t dst_tag = extract_tag(dst_addr);
+        const uint64_t dst_off = extract_offset(dst_addr);
+
+        if (!stride_en) {
+            s_ws = 1; s_hs = sw; s_cs = static_cast<uint32_t>(sh) * sw;
+            s_ns = (src_tag == kTagLocalMem) ? (div_up(sc, kNpuNum) * s_cs) : (sc * s_cs);
+            d_ws = 1; d_hs = dw; d_cs = static_cast<uint32_t>(dh) * dw;
+            d_ns = (dst_tag == kTagLocalMem) ? (div_up(dc, kNpuNum) * d_cs) : (dc * d_cs);
+        }
+
+        const size_t src_total = static_cast<size_t>(sn) * sc * sh * sw;
+        const size_t dst_total = static_cast<size_t>(dn) * dc * dh * dw;
+        if (!fill_en && src_total != dst_total) {
+            std::ostringstream oss;
+            oss << "DMA element count mismatch: src=" << src_total << " dst=" << dst_total;
+            err = oss.str();
+            return false;
+        }
+
+        std::vector<uint8_t> staging(dst_total * elem_b);
+        if (fill_en) {
+            for (size_t i = 0; i < dst_total; ++i) {
+                std::memcpy(staging.data() + i * elem_b, &fill_val, elem_b);
+            }
+        } else {
+            size_t flat = 0;
+            const uint32_t s_start_lane = (src_tag == kTagLocalMem) ? static_cast<uint32_t>(src_off / kLaneSize) : 0u;
+            const uint64_t s_lane_off = (src_tag == kTagLocalMem) ? (src_off % kLaneSize) : src_off;
+            for (uint32_t n = 0; n < sn; ++n) {
+                for (uint32_t c = 0; c < sc; ++c) {
+                    for (uint32_t h = 0; h < sh; ++h) {
+                        if (s_ws == 1u) {
+                            uint8_t* sp = nullptr;
+                            const size_t row_bytes = static_cast<size_t>(sw) * elem_b;
+                            if (src_tag == kTagLocalMem) {
+                                const uint32_t lane = (s_start_lane + c) % kNpuNum;
+                                const uint64_t c_blk = (s_start_lane + c) / kNpuNum;
+                                const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
+                                                      c_blk * s_cs +
+                                                      static_cast<uint64_t>(h) * s_hs;
+                                if (!lmem.access(lane, s_lane_off + eoff * elem_b, row_bytes, sp, err)) {
+                                    return false;
+                                }
+                            } else {
+                                const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
+                                                      static_cast<uint64_t>(c) * s_cs +
+                                                      static_cast<uint64_t>(h) * s_hs;
+                                if (!resolve_ddr(src_tag, src_off + eoff * elem_b, row_bytes, false, sp, err)) {
+                                    return false;
+                                }
+                            }
+                            std::memcpy(staging.data() + flat * elem_b, sp, row_bytes);
+                            flat += sw;
+                        } else {
+                            for (uint32_t w = 0; w < sw; ++w) {
+                                uint8_t* sp = nullptr;
+                                if (src_tag == kTagLocalMem) {
+                                    const uint32_t lane = (s_start_lane + c) % kNpuNum;
+                                    const uint64_t c_blk = (s_start_lane + c) / kNpuNum;
+                                    const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
+                                                          c_blk * s_cs +
+                                                          static_cast<uint64_t>(h) * s_hs +
+                                                          static_cast<uint64_t>(w) * s_ws;
+                                    if (!lmem.access(lane, s_lane_off + eoff * elem_b, elem_b, sp, err)) {
+                                        return false;
+                                    }
+                                } else {
+                                    const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
+                                                          static_cast<uint64_t>(c) * s_cs +
+                                                          static_cast<uint64_t>(h) * s_hs +
+                                                          static_cast<uint64_t>(w) * s_ws;
+                                    if (!resolve_ddr(src_tag, src_off + eoff * elem_b, elem_b, false, sp, err)) {
+                                        return false;
+                                    }
+                                }
+                                std::memcpy(staging.data() + flat * elem_b, sp, elem_b);
+                                flat++;
+                            }
+                        }
+                    }
+                }
+            }
+            stats.dma_bytes_read += staging.size();
+        }
+
+        size_t flat = 0;
+        const uint32_t d_start_lane = (dst_tag == kTagLocalMem) ? static_cast<uint32_t>(dst_off / kLaneSize) : 0u;
+        const uint64_t d_lane_off = (dst_tag == kTagLocalMem) ? (dst_off % kLaneSize) : dst_off;
+        for (uint32_t n = 0; n < dn; ++n) {
+            for (uint32_t c = 0; c < dc; ++c) {
+                for (uint32_t h = 0; h < dh; ++h) {
+                    if (d_ws == 1u) {
+                        uint8_t* dp = nullptr;
+                        const size_t row_bytes = static_cast<size_t>(dw) * elem_b;
+                        if (dst_tag == kTagLocalMem) {
+                            const uint32_t lane = (d_start_lane + c) % kNpuNum;
+                            const uint64_t c_blk = (d_start_lane + c) / kNpuNum;
+                            const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
+                                                  c_blk * d_cs +
+                                                  static_cast<uint64_t>(h) * d_hs;
+                            if (!lmem.access(lane, d_lane_off + eoff * elem_b, row_bytes, dp, err)) {
+                                return false;
+                            }
+                        } else {
+                            const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
+                                                  static_cast<uint64_t>(c) * d_cs +
+                                                  static_cast<uint64_t>(h) * d_hs;
+                            if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, row_bytes, true, dp, err)) {
+                                return false;
+                            }
+                        }
+                        std::memcpy(dp, staging.data() + flat * elem_b, row_bytes);
+                        flat += dw;
+                    } else {
+                        for (uint32_t w = 0; w < dw; ++w) {
+                            uint8_t* dp = nullptr;
+                            if (dst_tag == kTagLocalMem) {
+                                const uint32_t lane = (d_start_lane + c) % kNpuNum;
+                                const uint64_t c_blk = (d_start_lane + c) / kNpuNum;
+                                const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
+                                                      c_blk * d_cs +
+                                                      static_cast<uint64_t>(h) * d_hs +
+                                                      static_cast<uint64_t>(w) * d_ws;
+                                if (!lmem.access(lane, d_lane_off + eoff * elem_b, elem_b, dp, err)) {
+                                    return false;
+                                }
+                            } else {
+                                const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
+                                                      static_cast<uint64_t>(c) * d_cs +
+                                                      static_cast<uint64_t>(h) * d_hs +
+                                                      static_cast<uint64_t>(w) * d_ws;
+                                if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, elem_b, true, dp, err)) {
+                                    return false;
+                                }
+                            }
+                            std::memcpy(dp, staging.data() + flat * elem_b, elem_b);
+                            flat++;
+                        }
+                    }
+                }
+            }
+        }
+        stats.dma_bytes_written += staging.size();
+        return true;
+    }
+
+    if (cmd.kind == GdmaKind::Gather) {
+        const auto& d = cmd.gather;
+        const size_t elem_b = dma_format_bits(d.src_data_format) / 8u;
+        if (elem_b == 0) {
+            err = "Unsupported sub-byte DMA format in Gather";
+            return false;
+        }
+        const uint8_t src_tag = extract_tag(d.src_addr);
+        const uint64_t src_off = extract_offset(d.src_addr);
+        const uint8_t dst_tag = extract_tag(d.dst_addr);
+        const uint64_t dst_off = extract_offset(d.dst_addr);
+        const uint8_t idx_tag = extract_tag(d.index_addr);
+        const uint64_t idx_off = extract_offset(d.index_addr);
+
+        const uint32_t s_start_lane = (src_tag == kTagLocalMem) ? static_cast<uint32_t>(src_off / kLaneSize) : 0u;
+        const uint64_t s_lane_off = (src_tag == kTagLocalMem) ? (src_off % kLaneSize) : src_off;
+        const uint32_t d_start_lane = (dst_tag == kTagLocalMem) ? static_cast<uint32_t>(dst_off / kLaneSize) : 0u;
+        const uint64_t d_lane_off = (dst_tag == kTagLocalMem) ? (dst_off % kLaneSize) : dst_off;
+        const uint32_t i_start_lane = (idx_tag == kTagLocalMem) ? static_cast<uint32_t>(idx_off / kLaneSize) : 0u;
+        const uint64_t i_lane_off = (idx_tag == kTagLocalMem) ? (idx_off % kLaneSize) : idx_off;
+
+        const size_t row_bytes = static_cast<size_t>(d.dst_wsize) * elem_b;
+        std::vector<uint8_t> row_buf(row_bytes);
+
+        for (uint32_t c = 0; c < d.dst_csize; ++c) {
+            const uint32_t ic = (d.index_csize == 1u) ? 0u : c;
+            const uint32_t sc = (d.src_csize == 1u) ? 0u : c;
+            for (uint32_t h = 0; h < d.dst_hsize; ++h) {
+                const uint32_t ih = (d.index_hsize == 1u) ? 0u : h;
+                uint8_t* ip = nullptr;
+                if (idx_tag == kTagLocalMem) {
+                    const uint32_t lane = (i_start_lane + ic) % kNpuNum;
+                    const uint64_t c_blk = (i_start_lane + ic) / kNpuNum;
+                    const uint64_t eoff = c_blk * d.index_cstride + ih;
+                    if (!lmem.access(lane, i_lane_off + eoff * 4u, 4u, ip, err)) return false;
+                } else {
+                    const uint64_t eoff = static_cast<uint64_t>(ic) * d.index_cstride + ih;
+                    if (!resolve_ddr(idx_tag, idx_off + eoff * 4u, 4u, false, ip, err)) return false;
+                }
+                uint32_t raw_idx = 0;
+                std::memcpy(&raw_idx, ip, 4u);
+
+                const bool oob_idx = (raw_idx < d.start_point) ||
+                                     ((raw_idx - d.start_point) >= d.src_hsize);
+                if (oob_idx) {
+                    if (!d.fill_constant_en) {
+                        std::ostringstream oss;
+                        oss << "DMA Gather index OOB: idx=" << raw_idx
+                            << " start_point=" << d.start_point
+                            << " src_hsize=" << d.src_hsize;
+                        err = oss.str();
+                        return false;
+                    }
+                    for (uint32_t w = 0; w < d.dst_wsize; ++w) {
+                        std::memcpy(row_buf.data() + w * elem_b, &d.constant_value, elem_b);
+                    }
+                } else {
+                    const uint32_t sh = raw_idx - d.start_point;
+                    uint8_t* sp = nullptr;
+                    if (src_tag == kTagLocalMem) {
+                        const uint32_t lane = (s_start_lane + sc) % kNpuNum;
+                        const uint64_t c_blk = (s_start_lane + sc) / kNpuNum;
+                        const uint64_t eoff = c_blk * d.src_cstride + static_cast<uint64_t>(sh) * d.src_hstride;
+                        if (!lmem.access(lane, s_lane_off + eoff * elem_b, row_bytes, sp, err)) return false;
+                    } else {
+                        const uint64_t eoff = static_cast<uint64_t>(sc) * d.src_cstride +
+                                              static_cast<uint64_t>(sh) * d.src_hstride;
+                        if (!resolve_ddr(src_tag, src_off + eoff * elem_b, row_bytes, false, sp, err)) return false;
+                    }
+                    std::memcpy(row_buf.data(), sp, row_bytes);
+                    stats.dma_bytes_read += row_bytes;
+                }
+
+                uint8_t* dp = nullptr;
+                if (dst_tag == kTagLocalMem) {
+                    const uint32_t lane = (d_start_lane + c) % kNpuNum;
+                    const uint64_t c_blk = (d_start_lane + c) / kNpuNum;
+                    const uint64_t eoff = c_blk * d.dst_cstride + static_cast<uint64_t>(h) * d.dst_hstride;
+                    if (!lmem.access(lane, d_lane_off + eoff * elem_b, row_bytes, dp, err)) return false;
+                } else {
+                    const uint64_t eoff = static_cast<uint64_t>(c) * d.dst_cstride +
+                                          static_cast<uint64_t>(h) * d.dst_hstride;
+                    if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, row_bytes, true, dp, err)) return false;
+                }
+                std::memcpy(dp, row_buf.data(), row_bytes);
+                stats.dma_bytes_written += row_bytes;
+            }
+        }
+        return true;
+    }
+
+    err = "Unknown GDMA kind";
+    return false;
+}
+
 EmuResult IsaEmulator::execute(const MultiCoreCmdBuffer& cmd_buf, bool poison_lmem) {
     EmuResult res;
     const CoreTopology topo = cmd_buf.topology();
@@ -1124,285 +1441,7 @@ EmuResult IsaEmulator::execute(const MultiCoreCmdBuffer& cmd_buf, bool poison_lm
     }
 
     auto exec_gdma_op = [&](uint32_t core_idx, const DecodedGdma& cmd, std::string& err) -> bool {
-        CoreLmem& lmem = lmems[core_idx];
-        if (cmd.kind == GdmaKind::Sys) return true;
-
-        if (cmd.kind == GdmaKind::Tensor || cmd.kind == GdmaKind::Matrix) {
-            const bool is_mat = (cmd.kind == GdmaKind::Matrix);
-            const DmaFormat fmt = is_mat ? cmd.matrix.src_data_format : cmd.tensor.src_data_format;
-            const uint8_t fill_en = is_mat ? cmd.matrix.fill_constant_en : cmd.tensor.fill_constant_en;
-            const uint32_t fill_val = is_mat ? cmd.matrix.constant_value : cmd.tensor.constant_value;
-            const uint8_t stride_en = is_mat ? cmd.matrix.stride_enable : cmd.tensor.stride_enable;
-            const uint64_t src_addr = is_mat ? cmd.matrix.src_addr : cmd.tensor.src_addr;
-            const uint64_t dst_addr = is_mat ? cmd.matrix.dst_addr : cmd.tensor.dst_addr;
-            const uint16_t sn = is_mat ? cmd.matrix.src_nsize : cmd.tensor.src_nsize;
-            const uint16_t sc = is_mat ? cmd.matrix.src_csize : cmd.tensor.src_csize;
-            const uint16_t sh = is_mat ? cmd.matrix.src_hsize : cmd.tensor.src_hsize;
-            const uint16_t sw = is_mat ? cmd.matrix.src_wsize : cmd.tensor.src_wsize;
-            const uint16_t dn = is_mat ? cmd.matrix.dst_nsize : cmd.tensor.dst_nsize;
-            const uint16_t dc = is_mat ? cmd.matrix.dst_csize : cmd.tensor.dst_csize;
-            const uint16_t dh = is_mat ? cmd.matrix.dst_hsize : cmd.tensor.dst_hsize;
-            const uint16_t dw = is_mat ? cmd.matrix.dst_wsize : cmd.tensor.dst_wsize;
-
-            uint32_t s_ns = is_mat ? cmd.matrix.src_nstride : cmd.tensor.src_nstride;
-            uint32_t s_cs = is_mat ? cmd.matrix.src_cstride : cmd.tensor.src_cstride;
-            uint32_t s_hs = is_mat ? cmd.matrix.src_hstride : cmd.tensor.src_hstride;
-            uint32_t s_ws = is_mat ? cmd.matrix.src_wstride : cmd.tensor.src_wstride;
-            uint32_t d_ns = is_mat ? cmd.matrix.dst_nstride : cmd.tensor.dst_nstride;
-            uint32_t d_cs = is_mat ? cmd.matrix.dst_cstride : cmd.tensor.dst_cstride;
-            uint32_t d_hs = is_mat ? cmd.matrix.dst_hstride : cmd.tensor.dst_hstride;
-            uint32_t d_ws = is_mat ? cmd.matrix.dst_wstride : cmd.tensor.dst_wstride;
-
-            const uint32_t bits = dma_format_bits(fmt);
-            const size_t elem_b = bits / 8u;
-            if (elem_b == 0) {
-                err = "Unsupported sub-byte DMA format in Tensor/Matrix";
-                return false;
-            }
-            const uint8_t src_tag = extract_tag(src_addr);
-            const uint64_t src_off = extract_offset(src_addr);
-            const uint8_t dst_tag = extract_tag(dst_addr);
-            const uint64_t dst_off = extract_offset(dst_addr);
-
-            if (!stride_en) {
-                s_ws = 1; s_hs = sw; s_cs = static_cast<uint32_t>(sh) * sw;
-                s_ns = (src_tag == kTagLocalMem) ? (div_up(sc, kNpuNum) * s_cs) : (sc * s_cs);
-                d_ws = 1; d_hs = dw; d_cs = static_cast<uint32_t>(dh) * dw;
-                d_ns = (dst_tag == kTagLocalMem) ? (div_up(dc, kNpuNum) * d_cs) : (dc * d_cs);
-            }
-
-            const size_t src_total = static_cast<size_t>(sn) * sc * sh * sw;
-            const size_t dst_total = static_cast<size_t>(dn) * dc * dh * dw;
-            if (!fill_en && src_total != dst_total) {
-                std::ostringstream oss;
-                oss << "DMA element count mismatch: src=" << src_total << " dst=" << dst_total;
-                err = oss.str();
-                return false;
-            }
-
-            std::vector<uint8_t> staging(dst_total * elem_b);
-            if (fill_en) {
-                for (size_t i = 0; i < dst_total; ++i) {
-                    std::memcpy(staging.data() + i * elem_b, &fill_val, elem_b);
-                }
-            } else {
-                // Read source in canonical (n, c, h, w) order
-                size_t flat = 0;
-                const uint32_t s_start_lane = (src_tag == kTagLocalMem) ? static_cast<uint32_t>(src_off / kLaneSize) : 0u;
-                const uint64_t s_lane_off = (src_tag == kTagLocalMem) ? (src_off % kLaneSize) : src_off;
-                for (uint32_t n = 0; n < sn; ++n) {
-                    for (uint32_t c = 0; c < sc; ++c) {
-                        for (uint32_t h = 0; h < sh; ++h) {
-                            if (s_ws == 1u) {
-                                // Fast contiguous row read
-                                uint8_t* sp = nullptr;
-                                const size_t row_bytes = static_cast<size_t>(sw) * elem_b;
-                                if (src_tag == kTagLocalMem) {
-                                    const uint32_t lane = (s_start_lane + c) % kNpuNum;
-                                    const uint64_t c_blk = (s_start_lane + c) / kNpuNum;
-                                    const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
-                                                          c_blk * s_cs +
-                                                          static_cast<uint64_t>(h) * s_hs;
-                                    if (!lmem.access(lane, s_lane_off + eoff * elem_b, row_bytes, sp, err)) {
-                                        return false;
-                                    }
-                                } else {
-                                    const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
-                                                          static_cast<uint64_t>(c) * s_cs +
-                                                          static_cast<uint64_t>(h) * s_hs;
-                                    if (!resolve_ddr(src_tag, src_off + eoff * elem_b, row_bytes, false, sp, err)) {
-                                        return false;
-                                    }
-                                }
-                                std::memcpy(staging.data() + flat * elem_b, sp, row_bytes);
-                                flat += sw;
-                            } else {
-                                for (uint32_t w = 0; w < sw; ++w) {
-                                    uint8_t* sp = nullptr;
-                                    if (src_tag == kTagLocalMem) {
-                                        const uint32_t lane = (s_start_lane + c) % kNpuNum;
-                                        const uint64_t c_blk = (s_start_lane + c) / kNpuNum;
-                                        const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
-                                                              c_blk * s_cs +
-                                                              static_cast<uint64_t>(h) * s_hs +
-                                                              static_cast<uint64_t>(w) * s_ws;
-                                        if (!lmem.access(lane, s_lane_off + eoff * elem_b, elem_b, sp, err)) {
-                                            return false;
-                                        }
-                                    } else {
-                                        const uint64_t eoff = static_cast<uint64_t>(n) * s_ns +
-                                                              static_cast<uint64_t>(c) * s_cs +
-                                                              static_cast<uint64_t>(h) * s_hs +
-                                                              static_cast<uint64_t>(w) * s_ws;
-                                        if (!resolve_ddr(src_tag, src_off + eoff * elem_b, elem_b, false, sp, err)) {
-                                            return false;
-                                        }
-                                    }
-                                    std::memcpy(staging.data() + flat * elem_b, sp, elem_b);
-                                    flat++;
-                                }
-                            }
-                        }
-                    }
-                }
-                res.stats.dma_bytes_read += staging.size();
-            }
-
-            // Write destination in canonical (n, c, h, w) order
-            size_t flat = 0;
-            const uint32_t d_start_lane = (dst_tag == kTagLocalMem) ? static_cast<uint32_t>(dst_off / kLaneSize) : 0u;
-            const uint64_t d_lane_off = (dst_tag == kTagLocalMem) ? (dst_off % kLaneSize) : dst_off;
-            for (uint32_t n = 0; n < dn; ++n) {
-                for (uint32_t c = 0; c < dc; ++c) {
-                    for (uint32_t h = 0; h < dh; ++h) {
-                        if (d_ws == 1u) {
-                            uint8_t* dp = nullptr;
-                            const size_t row_bytes = static_cast<size_t>(dw) * elem_b;
-                            if (dst_tag == kTagLocalMem) {
-                                const uint32_t lane = (d_start_lane + c) % kNpuNum;
-                                const uint64_t c_blk = (d_start_lane + c) / kNpuNum;
-                                const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
-                                                      c_blk * d_cs +
-                                                      static_cast<uint64_t>(h) * d_hs;
-                                if (!lmem.access(lane, d_lane_off + eoff * elem_b, row_bytes, dp, err)) {
-                                    return false;
-                                }
-                            } else {
-                                const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
-                                                      static_cast<uint64_t>(c) * d_cs +
-                                                      static_cast<uint64_t>(h) * d_hs;
-                                if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, row_bytes, true, dp, err)) {
-                                    return false;
-                                }
-                            }
-                            std::memcpy(dp, staging.data() + flat * elem_b, row_bytes);
-                            flat += dw;
-                        } else {
-                            for (uint32_t w = 0; w < dw; ++w) {
-                                uint8_t* dp = nullptr;
-                                if (dst_tag == kTagLocalMem) {
-                                    const uint32_t lane = (d_start_lane + c) % kNpuNum;
-                                    const uint64_t c_blk = (d_start_lane + c) / kNpuNum;
-                                    const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
-                                                          c_blk * d_cs +
-                                                          static_cast<uint64_t>(h) * d_hs +
-                                                          static_cast<uint64_t>(w) * d_ws;
-                                    if (!lmem.access(lane, d_lane_off + eoff * elem_b, elem_b, dp, err)) {
-                                        return false;
-                                    }
-                                } else {
-                                    const uint64_t eoff = static_cast<uint64_t>(n) * d_ns +
-                                                          static_cast<uint64_t>(c) * d_cs +
-                                                          static_cast<uint64_t>(h) * d_hs +
-                                                          static_cast<uint64_t>(w) * d_ws;
-                                    if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, elem_b, true, dp, err)) {
-                                        return false;
-                                    }
-                                }
-                                std::memcpy(dp, staging.data() + flat * elem_b, elem_b);
-                                flat++;
-                            }
-                        }
-                    }
-                }
-            }
-            res.stats.dma_bytes_written += staging.size();
-            return true;
-        }
-
-        if (cmd.kind == GdmaKind::Gather) {
-            const auto& d = cmd.gather;
-            const size_t elem_b = dma_format_bits(d.src_data_format) / 8u;
-            if (elem_b == 0) {
-                err = "Unsupported sub-byte DMA format in Gather";
-                return false;
-            }
-            const uint8_t src_tag = extract_tag(d.src_addr);
-            const uint64_t src_off = extract_offset(d.src_addr);
-            const uint8_t dst_tag = extract_tag(d.dst_addr);
-            const uint64_t dst_off = extract_offset(d.dst_addr);
-            const uint8_t idx_tag = extract_tag(d.index_addr);
-            const uint64_t idx_off = extract_offset(d.index_addr);
-
-            const uint32_t s_start_lane = (src_tag == kTagLocalMem) ? static_cast<uint32_t>(src_off / kLaneSize) : 0u;
-            const uint64_t s_lane_off = (src_tag == kTagLocalMem) ? (src_off % kLaneSize) : src_off;
-            const uint32_t d_start_lane = (dst_tag == kTagLocalMem) ? static_cast<uint32_t>(dst_off / kLaneSize) : 0u;
-            const uint64_t d_lane_off = (dst_tag == kTagLocalMem) ? (dst_off % kLaneSize) : dst_off;
-            const uint32_t i_start_lane = (idx_tag == kTagLocalMem) ? static_cast<uint32_t>(idx_off / kLaneSize) : 0u;
-            const uint64_t i_lane_off = (idx_tag == kTagLocalMem) ? (idx_off % kLaneSize) : idx_off;
-
-            const size_t row_bytes = static_cast<size_t>(d.dst_wsize) * elem_b;
-            std::vector<uint8_t> row_buf(row_bytes);
-
-            for (uint32_t c = 0; c < d.dst_csize; ++c) {
-                const uint32_t ic = (d.index_csize == 1u) ? 0u : c;
-                const uint32_t sc = (d.src_csize == 1u) ? 0u : c;
-                for (uint32_t h = 0; h < d.dst_hsize; ++h) {
-                    const uint32_t ih = (d.index_hsize == 1u) ? 0u : h;
-                    uint8_t* ip = nullptr;
-                    if (idx_tag == kTagLocalMem) {
-                        const uint32_t lane = (i_start_lane + ic) % kNpuNum;
-                        const uint64_t c_blk = (i_start_lane + ic) / kNpuNum;
-                        const uint64_t eoff = c_blk * d.index_cstride + ih;
-                        if (!lmem.access(lane, i_lane_off + eoff * 4u, 4u, ip, err)) return false;
-                    } else {
-                        const uint64_t eoff = static_cast<uint64_t>(ic) * d.index_cstride + ih;
-                        if (!resolve_ddr(idx_tag, idx_off + eoff * 4u, 4u, false, ip, err)) return false;
-                    }
-                    uint32_t raw_idx = 0;
-                    std::memcpy(&raw_idx, ip, 4u);
-
-                    const bool oob_idx = (raw_idx < d.start_point) ||
-                                         ((raw_idx - d.start_point) >= d.src_hsize);
-                    if (oob_idx) {
-                        if (!d.fill_constant_en) {
-                            std::ostringstream oss;
-                            oss << "DMA Gather index OOB: idx=" << raw_idx
-                                << " start_point=" << d.start_point
-                                << " src_hsize=" << d.src_hsize;
-                            err = oss.str();
-                            return false;
-                        }
-                        for (uint32_t w = 0; w < d.dst_wsize; ++w) {
-                            std::memcpy(row_buf.data() + w * elem_b, &d.constant_value, elem_b);
-                        }
-                    } else {
-                        const uint32_t sh = raw_idx - d.start_point;
-                        uint8_t* sp = nullptr;
-                        if (src_tag == kTagLocalMem) {
-                            const uint32_t lane = (s_start_lane + sc) % kNpuNum;
-                            const uint64_t c_blk = (s_start_lane + sc) / kNpuNum;
-                            const uint64_t eoff = c_blk * d.src_cstride + static_cast<uint64_t>(sh) * d.src_hstride;
-                            if (!lmem.access(lane, s_lane_off + eoff * elem_b, row_bytes, sp, err)) return false;
-                        } else {
-                            const uint64_t eoff = static_cast<uint64_t>(sc) * d.src_cstride +
-                                                  static_cast<uint64_t>(sh) * d.src_hstride;
-                            if (!resolve_ddr(src_tag, src_off + eoff * elem_b, row_bytes, false, sp, err)) return false;
-                        }
-                        std::memcpy(row_buf.data(), sp, row_bytes);
-                        res.stats.dma_bytes_read += row_bytes;
-                    }
-
-                    uint8_t* dp = nullptr;
-                    if (dst_tag == kTagLocalMem) {
-                        const uint32_t lane = (d_start_lane + c) % kNpuNum;
-                        const uint64_t c_blk = (d_start_lane + c) / kNpuNum;
-                        const uint64_t eoff = c_blk * d.dst_cstride + static_cast<uint64_t>(h) * d.dst_hstride;
-                        if (!lmem.access(lane, d_lane_off + eoff * elem_b, row_bytes, dp, err)) return false;
-                    } else {
-                        const uint64_t eoff = static_cast<uint64_t>(c) * d.dst_cstride +
-                                              static_cast<uint64_t>(h) * d.dst_hstride;
-                        if (!resolve_ddr(dst_tag, dst_off + eoff * elem_b, row_bytes, true, dp, err)) return false;
-                    }
-                    std::memcpy(dp, row_buf.data(), row_bytes);
-                    res.stats.dma_bytes_written += row_bytes;
-                }
-            }
-            return true;
-        }
-
-        err = "Unknown GDMA kind";
-        return false;
+        return exec_gdma_op_impl(cmd, &lmems[core_idx], nullptr, res.stats, err);
     };
 
     // Exact interlocked multi-core scheduler (2 * num_cores engines)
@@ -1520,6 +1559,208 @@ EmuResult IsaEmulator::execute_groups(const std::vector<const MultiCoreCmdBuffer
         }
     }
     return total;
+}
+
+EmuResult IsaEmulator::execute_dual_rank_c2c(IsaEmulator& rank0,
+                                             IsaEmulator& rank1,
+                                             const MultiCoreCmdBuffer& cmd0,
+                                             const MultiCoreCmdBuffer& cmd1,
+                                             bool poison_lmem) {
+    EmuResult res;
+    if (cmd0.num_cores() != kCoreNum || cmd0.core_start() != 0u ||
+        cmd1.num_cores() != kCoreNum || cmd1.core_start() != 0u) {
+        res.error = "execute_dual_rank_c2c requires 4-core full-chip topology on both ranks";
+        return res;
+    }
+
+    struct RankExec {
+        IsaEmulator* emu = nullptr;
+        std::array<std::vector<DecodedBdc>, kCoreNum> bdc;
+        std::array<std::vector<DecodedGdma>, kCoreNum> gdma;
+        std::vector<DecodedCdma> cdma;
+        std::array<CoreLmem, kCoreNum> lmems;
+        std::vector<uint8_t> l2_sram;
+        std::array<size_t, kCoreNum> bdc_pc{};
+        std::array<size_t, kCoreNum> gdma_pc{};
+        size_t cdma_pc = 0;
+        std::array<uint32_t, 512> total_sends{};
+        std::array<std::array<uint32_t, 512>, kCoreNum * 2u + 1u> wait_round{};
+    };
+
+    std::array<RankExec, 2> ranks;
+    ranks[0].emu = &rank0;
+    ranks[1].emu = &rank1;
+    const std::array<const MultiCoreCmdBuffer*, 2> cmds = {&cmd0, &cmd1};
+
+    for (size_t r = 0; r < 2u; ++r) {
+        ranks[r].l2_sram.assign(kL2SramSizeBytes, 0xCC);
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            if (poison_lmem) ranks[r].lmems[c].poison();
+            std::string derr;
+            if (!decode_bdc_stream(cmds[r]->core(c).bdc_data(), cmds[r]->core(c).bdc_size(),
+                                   ranks[r].bdc[c], &derr)) {
+                res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " BDC decode: " + derr;
+                return res;
+            }
+            if (!decode_gdma_stream(cmds[r]->core(c).gdma_data(), cmds[r]->core(c).gdma_size(),
+                                    ranks[r].gdma[c], &derr)) {
+                res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) + " GDMA decode: " + derr;
+                return res;
+            }
+        }
+        if (cmds[r]->has_cdma()) {
+            std::string derr;
+            if (!decode_cdma_stream(cmds[r]->cdma().data(), cmds[r]->cdma().size(),
+                                    ranks[r].cdma, &derr)) {
+                res.error = "Rank" + std::to_string(r) + " CDMA decode: " + derr;
+                return res;
+            }
+        }
+    }
+
+    while (true) {
+        bool progressed = false;
+        bool any_active = false;
+        res.stats.scheduler_ticks++;
+
+        for (size_t r = 0; r < 2u; ++r) {
+            auto& rk = ranks[r];
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                while (rk.bdc_pc[c] < rk.bdc[c].size()) {
+                    any_active = true;
+                    const auto& b = rk.bdc[c][rk.bdc_pc[c]];
+                    const uint32_t req_gdma =
+                        (b.kind == BdcKind::Sys) ? b.dep_id : (b.dep_enable ? b.dep_id : 0u);
+                    if (rk.gdma_pc[c] < req_gdma) break;
+
+                    if (b.kind == BdcKind::Sys && b.sys.tsk_eu_typ == SysEuType::WaitMsg) {
+                        const uint16_t mid = static_cast<uint16_t>(b.sys.imm & 0x1FFu);
+                        const uint32_t cnt = static_cast<uint32_t>((b.sys.imm >> 16) & 0x7Fu);
+                        const uint32_t eng = c * 2u;
+                        if (rk.total_sends[mid] < (rk.wait_round[eng][mid] + 1u) * cnt) break;
+                        rk.wait_round[eng][mid]++;
+                    } else if (b.kind == BdcKind::Sys && b.sys.tsk_eu_typ == SysEuType::SendMsg) {
+                        const uint16_t mid = static_cast<uint16_t>(b.sys.imm & 0x1FFu);
+                        rk.total_sends[mid]++;
+                        res.stats.msg_sync_barriers++;
+                    } else {
+                        std::string err;
+                        if (!exec_bdc_op(b, rk.lmems[c], err)) {
+                            res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) +
+                                        " BDC#" + std::to_string(b.cmd_id) + ": " + err;
+                            return res;
+                        }
+                    }
+                    rk.bdc_pc[c]++;
+                    res.stats.bdc_executed++;
+                    progressed = true;
+                }
+
+                while (rk.gdma_pc[c] < rk.gdma[c].size()) {
+                    any_active = true;
+                    const auto& g = rk.gdma[c][rk.gdma_pc[c]];
+                    const uint32_t req_bdc =
+                        (g.kind == GdmaKind::Sys) ? g.dep_id : (g.dep_enable ? g.dep_id : 0u);
+                    if (rk.bdc_pc[c] < req_bdc) break;
+
+                    if (g.kind == GdmaKind::Sys && g.sys.sp_func == DmaSysSpFunc::WaitMsg) {
+                        const uint16_t mid = static_cast<uint16_t>(g.sys.constant_value & 0x1FFu);
+                        const uint32_t cnt = static_cast<uint32_t>((g.sys.constant_value >> 16) & 0x7Fu);
+                        const uint32_t eng = c * 2u + 1u;
+                        if (rk.total_sends[mid] < (rk.wait_round[eng][mid] + 1u) * cnt) break;
+                        rk.wait_round[eng][mid]++;
+                    } else if (g.kind == GdmaKind::Sys && g.sys.sp_func == DmaSysSpFunc::SendMsg) {
+                        const uint16_t mid = static_cast<uint16_t>(g.sys.constant_value & 0x1FFu);
+                        rk.total_sends[mid]++;
+                        res.stats.msg_sync_barriers++;
+                    } else {
+                        std::string err;
+                        if (!rk.emu->exec_gdma_op_impl(g, &rk.lmems[c], &rk.l2_sram, res.stats, err)) {
+                            res.error = "Rank" + std::to_string(r) + " Core" + std::to_string(c) +
+                                        " GDMA#" + std::to_string(g.cmd_id) + ": " + err;
+                            return res;
+                        }
+                    }
+                    rk.gdma_pc[c]++;
+                    res.stats.gdma_executed++;
+                    progressed = true;
+                }
+            }
+
+            while (rk.cdma_pc < rk.cdma.size()) {
+                any_active = true;
+                const auto& cd = rk.cdma[rk.cdma_pc];
+                if (cd.kind != CdmaKind::Sys) break;
+                if (cd.sys.sp_func == CdmaSysSpFunc::TxWaitMsg) {
+                    const uint16_t mid = cd.sys.msg_id;
+                    const uint32_t cnt = cd.sys.msg_cnt;
+                    const uint32_t eng = kCoreNum * 2u;
+                    if (rk.total_sends[mid] < (rk.wait_round[eng][mid] + 1u) * cnt) break;
+                    rk.wait_round[eng][mid]++;
+                } else if (cd.sys.sp_func == CdmaSysSpFunc::TxSendMsg) {
+                    rk.total_sends[cd.sys.msg_id]++;
+                    res.stats.msg_sync_barriers++;
+                }
+                rk.cdma_pc++;
+                progressed = true;
+            }
+        }
+
+        // Paired cross-chip CDMA_send + CDMA_recv BF16 ADD rendezvous
+        if (ranks[0].cdma_pc + 1u < ranks[0].cdma.size() &&
+            ranks[1].cdma_pc + 1u < ranks[1].cdma.size() &&
+            ranks[0].cdma[ranks[0].cdma_pc].kind == CdmaKind::Send &&
+            ranks[0].cdma[ranks[0].cdma_pc + 1u].kind == CdmaKind::Recv &&
+            ranks[1].cdma[ranks[1].cdma_pc].kind == CdmaKind::Send &&
+            ranks[1].cdma[ranks[1].cdma_pc + 1u].kind == CdmaKind::Recv) {
+            const auto& s0 = ranks[0].cdma[ranks[0].cdma_pc].send;
+            const auto& r0 = ranks[0].cdma[ranks[0].cdma_pc + 1u].recv;
+            const auto& s1 = ranks[1].cdma[ranks[1].cdma_pc].send;
+            const auto& r1 = ranks[1].cdma[ranks[1].cdma_pc + 1u].recv;
+            if (s0.n_elems != r1.n_elems || s1.n_elems != r0.n_elems ||
+                s0.src_data_format != DmaFormat::Bf16 || r0.dst_data_format != DmaFormat::Bf16 ||
+                r0.reduce_op != CdmaReduceOp::Add || r1.reduce_op != CdmaReduceOp::Add) {
+                res.error = "CDMA Send/Recv mismatch during dual-rank rendezvous";
+                return res;
+            }
+            const size_t n = s0.n_elems;
+            const size_t nb = n * sizeof(uint16_t);
+            uint8_t* sp0 = nullptr;
+            uint8_t* sp1 = nullptr;
+            std::string err;
+            if (!ranks[0].emu->resolve_ddr(extract_tag(s0.src_addr), extract_offset(s0.src_addr), nb, false, sp0, err) ||
+                !ranks[1].emu->resolve_ddr(extract_tag(s1.src_addr), extract_offset(s1.src_addr), nb, false, sp1, err)) {
+                res.error = "CDMA Send DDR OOB: " + err;
+                return res;
+            }
+            if (r0.dst_addr < kL2SramBaseAddr || (r0.dst_addr - kL2SramBaseAddr) + nb > ranks[0].l2_sram.size() ||
+                r1.dst_addr < kL2SramBaseAddr || (r1.dst_addr - kL2SramBaseAddr) + nb > ranks[1].l2_sram.size()) {
+                res.error = "CDMA Recv L2 SRAM OOB";
+                return res;
+            }
+            std::vector<uint16_t> tx0(n), tx1(n);
+            std::memcpy(tx0.data(), sp0, nb);
+            std::memcpy(tx1.data(), sp1, nb);
+            auto* l2_0 = reinterpret_cast<uint16_t*>(ranks[0].l2_sram.data() + static_cast<size_t>(r0.dst_addr - kL2SramBaseAddr));
+            auto* l2_1 = reinterpret_cast<uint16_t*>(ranks[1].l2_sram.data() + static_cast<size_t>(r1.dst_addr - kL2SramBaseAddr));
+            for (size_t i = 0; i < n; ++i) {
+                l2_0[i] = f32_to_bf16(bf16_to_f32(l2_0[i]) + bf16_to_f32(tx1[i]));
+                l2_1[i] = f32_to_bf16(bf16_to_f32(l2_1[i]) + bf16_to_f32(tx0[i]));
+            }
+            ranks[0].cdma_pc += 2u;
+            ranks[1].cdma_pc += 2u;
+            progressed = true;
+        }
+
+        if (!any_active) break;
+        if (!progressed) {
+            res.error = "Dual-rank C2C emulator DEADLOCK";
+            return res;
+        }
+    }
+
+    res.ok = true;
+    return res;
 }
 
 } // namespace cv84x6

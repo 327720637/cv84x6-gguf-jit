@@ -122,4 +122,72 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
     }
 }
 
+C2cPrefillChunkPolicy resolve_c2c_prefill_chunk_policy(uint32_t M,
+                                                       size_t n_layers,
+                                                       int env_chunk_layers) {
+    C2cPrefillChunkPolicy policy;
+    if (M <= kC2cPrefillDecodeThresholdM || n_layers <= 1u) {
+        // Decode (M <= 8) must remain 100% single-launch fused all-layers (zero extra launch tax).
+        policy.enabled = false;
+        policy.max_layers_per_seg = 0u;
+        return policy;
+    }
+    policy.enabled = true;
+    const uint32_t layers_u32 = static_cast<uint32_t>(
+        std::min<size_t>(n_layers, static_cast<size_t>(UINT32_MAX)));
+    if (env_chunk_layers > 0) {
+        policy.max_layers_per_seg = std::min<uint32_t>(
+            static_cast<uint32_t>(env_chunk_layers), layers_u32);
+    } else {
+        policy.max_layers_per_seg = std::min<uint32_t>(
+            kDefaultC2cPrefillChunkLayers, layers_u32);
+    }
+    policy.max_cmds_per_core = kDefaultC2cPrefillMaxCmdsPerCore;
+    policy.max_cdma_cmds = kDefaultC2cPrefillMaxCdmaCmds;
+    return policy;
+}
+
+bool should_flush_c2c_prefill_segment(const MultiCoreCmdBuffer& cmd,
+                                      uint32_t seg_layers,
+                                      const C2cPrefillChunkPolicy& policy) {
+    if (!policy.enabled || seg_layers == 0u) return false;
+    if (policy.max_layers_per_seg > 0u && seg_layers >= policy.max_layers_per_seg) {
+        return true;
+    }
+    if (policy.max_cdma_cmds > 0u && cmd.cdma().cmd_count() >= policy.max_cdma_cmds) {
+        return true;
+    }
+    if (policy.max_cmds_per_core > 0u) {
+        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+            if (cmd.core(c).bdc_cmd_count() >= policy.max_cmds_per_core ||
+                cmd.core(c).gdma_cmd_count() >= policy.max_cmds_per_core) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+uint32_t choose_c2c_prefill_token_cap(uint32_t M,
+                                      uint32_t streams,
+                                      size_t n_layers,
+                                      int env_cap) {
+    if (M == 0u) return 0u;
+    const uint32_t s = std::max<uint32_t>(1u, streams);
+    uint32_t cap = 512u;
+    if (env_cap >= 32) {
+        cap = static_cast<uint32_t>(std::clamp(env_cap, 32, 512));
+    } else if (s > 1u && n_layers >= kC2cDeepModelMinLayers) {
+        // Multi-stream deep Prefill: narrow block cap to <= 256 tokens to halve L2 SRAM
+        // AllReduce tiling rounds and neuron_ion peak footprint while keeping streams == 1 at 512.
+        cap = 256u;
+    }
+    uint32_t bounded = std::min<uint32_t>(M, cap);
+    if (s > 1u) {
+        const uint32_t tps = std::max<uint32_t>(1u, bounded / s);
+        bounded = std::min<uint32_t>(M, tps * s);
+    }
+    return std::max<uint32_t>(1u, bounded);
+}
+
 } // namespace cv84x6

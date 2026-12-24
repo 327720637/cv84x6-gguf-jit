@@ -1,6 +1,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/runtime.hpp"
+#include "isa_emulator.hpp"
 #include "isa_verifier.hpp"
 #include "static_program.hpp"
 #include "test_framework.hpp"
@@ -9,6 +10,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -749,6 +751,655 @@ TEST_CASE(c2c_env_and_negative_guards) {
         threw_tag = true;
     }
     ASSERT_TRUE(threw_tag);
+}
+
+// ============================================================================
+// 6. 64-Layer Deep Multi-Stream C2C Prefill G2 Static Audit (Chunked)
+// ============================================================================
+TEST_CASE(c2c_prefill_64layer_multistream_g2_audit) {
+    // 64-layer hybrid topology (48x GDN + 16x FA, 3:1 pattern), H=5120, TP=2 per-rank dims:
+    // n_heads=12 (full 24), n_kv=2 (full 4), head_dim=256, rotary_dim=64,
+    // gdn_k=8 (full 16), gdn_v=24 (full 48), gdn_hd=128, ffn=8704 (full 17408).
+    constexpr uint32_t kLayers = 64u;
+    constexpr uint32_t kH = 5120u;
+    constexpr uint32_t kFfn = 8704u;
+    constexpr uint32_t kHeads = 12u;
+    constexpr uint32_t kKvHeads = 2u;
+    constexpr uint32_t kHeadDim = 256u;
+    constexpr uint32_t kRotaryDim = 64u;
+    constexpr uint32_t kGdnK = 8u;
+    constexpr uint32_t kGdnV = 24u;
+    constexpr uint32_t kGdnHd = 128u;
+    constexpr uint32_t kKvBucket = 256u;
+    constexpr uint32_t kStreams = 8u;
+    static constexpr uint8_t kMultiKvReadTags[8]  = {17, 18, 19, 20, 21, 22, 23, 24};
+    static constexpr uint8_t kMultiKvWriteTags[8] = {25, 26, 27, 28, 29, 5, 6, 7};
+
+    auto run_64l_chunked_audit = [&](uint32_t M, int env_chunk_layers, uint32_t wbits_main,
+                                     size_t expect_min_segs) {
+        const NeuronLayout nl = plan_neuron_layout(M, kH, kFfn, kHeads, kKvHeads, kHeadDim,
+                                                   /*attn_output_gate=*/true,
+                                                   kGdnK, kGdnV, kGdnHd,
+                                                   /*allocate_gate_up=*/false,
+                                                   /*separate_attn_gate=*/false);
+        const RopeMaskLayout rl = plan_rope_mask_layout(M, kRotaryDim, kKvBucket);
+        const C2cPrefillChunkPolicy policy =
+            resolve_c2c_prefill_chunk_policy(M, kLayers, env_chunk_layers);
+        ASSERT_TRUE(policy.enabled);
+
+        std::vector<TensorBinding> binds;
+        binds.push_back({0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0});
+        binds.push_back({0x200000000ULL, make_tagged_addr(kTagLayerWeights, 0), 0});
+        binds.push_back({0x300000000ULL, make_tagged_addr(kTagRopeMask, 0), 0});
+        binds.push_back({0x310000000ULL, make_tagged_addr(kTagGdnConvState, 0), 0});
+        binds.push_back({0x320000000ULL, make_tagged_addr(kTagGdnRecState, 0), 0});
+        binds.push_back({0x330000000ULL, make_tagged_addr(16u, 0), 0});
+        for (uint32_t s = 0; s < kStreams; ++s) {
+            binds.push_back({0x400000000ULL + s * 0x1000000ULL, make_tagged_addr(kMultiKvReadTags[s], 0), 0});
+            binds.push_back({0x500000000ULL + s * 0x1000000ULL, make_tagged_addr(kMultiKvWriteTags[s], 0), 0});
+        }
+
+        VerifyOptions vopts;
+        vopts.strict_bindings = true;
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        uint32_t c2c_seq = 0;
+        uint32_t seg_layers = 0;
+        size_t n_segs = 0;
+        const uint32_t ar_elems = M * kH;
+
+        auto verify_and_flush = [&]() {
+            cmd.finalize();
+            VerifyReport rep = verify_cmd_buffer(cmd, binds, vopts);
+            ASSERT_TRUE(rep.ok);
+            ASSERT_EQ(rep.errors.size(), 0u);
+            // Every segment must stay strictly below half the 20-bit hardware cmd_id ceiling.
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(cmd.core(c).bdc_cmd_count() < 500000u);
+                ASSERT_TRUE(cmd.core(c).gdma_cmd_count() < 200000u);
+            }
+            ASSERT_TRUE(cmd.cdma().cmd_count() > 0u);
+            ASSERT_TRUE(cmd.cdma().cmd_count() <= 5000u);
+            detail::StaticProgramLayout layout(cmd);
+            ASSERT_EQ(layout.request.cdma_cmd_nums[0], cmd.cdma().cmd_count());
+            ++n_segs;
+            cmd = MultiCoreCmdBuffer(4, 0);
+            msg = 0x18;
+            c2c_seq = 0;
+            seg_layers = 0;
+        };
+
+        for (uint32_t i = 0; i < kLayers; ++i) {
+            const bool is_gdn = ((i % 4u) != 3u);
+            TransformerLayerConfig tcfg;
+            tcfg.M = M;
+            tcfg.kv_bucket = kKvBucket;
+            tcfg.max_seq = 2048u;
+            tcfg.hidden_size = kH;
+            tcfg.ffn_size = kFfn;
+            tcfg.n_heads = kHeads;
+            tcfg.n_kv_heads = kKvHeads;
+            tcfg.head_dim = kHeadDim;
+            tcfg.rotary_dim = kRotaryDim;
+            tcfg.is_gdn = is_gdn;
+            tcfg.gdn_chunkwise_wy = true;
+            tcfg.gdn_num_k_heads = kGdnK;
+            tcfg.gdn_num_v_heads = kGdnV;
+            tcfg.gdn_head_dim = kGdnHd;
+            tcfg.gdn_conv_kernel = 4u;
+            tcfg.gdn_rec_state_bf16 = true;
+            tcfg.gdn_conv_w_tag = 16u;
+            tcfg.attn_output_gate = true;
+            tcfg.has_qk_norm = true;
+            tcfg.fa_n_streams = kStreams;
+            tcfg.fa_per_stream_kv_read = true;
+            tcfg.fa_per_token_kv_write = true;
+            for (uint32_t s = 0; s < kStreams; ++s) {
+                tcfg.fa_kv_read_tags[s] = kMultiKvReadTags[s];
+                tcfg.fa_kv_write_tags[s] = kMultiKvWriteTags[s];
+            }
+            tcfg.gdn_n_seqs = kStreams;
+            tcfg.gdn_conv_slot_stride = 4096ULL;
+            tcfg.gdn_rec_slot_stride = 65536ULL;
+            tcfg.quant.is_gdn = is_gdn;
+            tcfg.quant.group_size = 32u;
+            tcfg.quant.q_bits = wbits_main;
+            tcfg.quant.k_bits = wbits_main;
+            tcfg.quant.v_bits = wbits_main;
+            tcfg.quant.o_bits = (wbits_main == 5u) ? 6u : wbits_main;
+            tcfg.quant.gate_bits = wbits_main;
+            tcfg.quant.up_bits = wbits_main;
+            tcfg.quant.down_bits = wbits_main;
+            tcfg.quant.qkv_bits = wbits_main;
+            tcfg.quant.z_bits = wbits_main;
+            tcfg.quant.alpha_bits = 8u;
+            tcfg.quant.beta_bits = 8u;
+            tcfg.quant.ssm_out_bits = wbits_main;
+            tcfg.neuron = nl;
+            tcfg.rope_mask = rl;
+            tcfg.skip_start_barrier = (seg_layers > 0u);
+            tcfg.fuse_input_res_norm = (i > 0u);
+
+            TransformerLayerConfig acfg = tcfg;
+            acfg.skip_post_attn_res_norm = true;
+            emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
+            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, ar_elems, msg, c2c_seq);
+
+            TransformerLayerConfig fcfg = tcfg;
+            fcfg.skip_start_barrier = true;
+            fcfg.ffn_starts_with_res_norm = true;
+            fcfg.skip_end_residual = true;
+            emit_transformer_ffn_4core(cmd, fcfg, msg);
+            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, ar_elems, msg, c2c_seq);
+
+            ++seg_layers;
+            if (i + 1u < kLayers && should_flush_c2c_prefill_segment(cmd, seg_layers, policy)) {
+                verify_and_flush();
+            }
+        }
+        if (seg_layers > 0u) verify_and_flush();
+        ASSERT_TRUE(n_segs >= expect_min_segs);
+    };
+
+    // Adaptive production path: M=256 (from choose_c2c_prefill_token_cap), streams=8, 5/6-bit mixed quant -> 4x16L segments
+    const uint32_t cap_64l_s8 = choose_c2c_prefill_token_cap(2048u, kStreams, kLayers, 0);
+    ASSERT_EQ(cap_64l_s8, 256u);
+    run_64l_chunked_audit(cap_64l_s8, /*env_chunk_layers=*/0, /*wbits_main=*/5u, /*expect_min_segs=*/4u);
+
+    // Watermark safety guard: even if env requests 64 layers/seg at M=512, streams=8 (5/6-bit),
+    // the per-core cmd_num watermark auto-splits into >=3 segments and prevents 20-bit cmd_id overflow!
+    run_64l_chunked_audit(512u, /*env_chunk_layers=*/64, /*wbits_main=*/5u, /*expect_min_segs=*/3u);
+}
+
+// ============================================================================
+// 7. Dual-Rank G3 Functional Emulation: 1-Launch vs Chunked C2C vs Host-TP
+//    (100% BF16 Bit-Exact for both 2-Norm and 4-Norm Deferred Post-Norm)
+// ============================================================================
+TEST_CASE(c2c_prefill_chunked_dual_rank_g3_bit_exact) {
+    constexpr uint32_t kM = 16u; // Prefill (M > 8)
+    constexpr uint32_t kLayers = 4u;
+    constexpr uint32_t kH = 128u;
+    constexpr uint32_t kFfn = 256u; // multiple of 64 -> fused SwiGLU
+    constexpr uint32_t kHeads = 4u;
+    constexpr uint32_t kKvHeads = 1u;
+    constexpr uint32_t kHeadDim = 32u;
+    constexpr uint32_t kKvBucket = 64u;
+    constexpr uint32_t kMaxSeq = 64u;
+    constexpr uint32_t kGroupSize = 32u;
+
+    const NeuronLayout nl = plan_neuron_layout(kM, kH, kFfn, kHeads, kKvHeads, kHeadDim,
+                                               /*attn_output_gate=*/false, 0, 0, 0,
+                                               /*allocate_gate_up=*/false, false);
+    const RopeMaskLayout rl = plan_rope_mask_layout(kM, kHeadDim, kKvBucket);
+    const uint32_t q_dim = kHeads * kHeadDim;
+    const uint32_t kv_dim = kKvHeads * kHeadDim;
+
+    // Build deterministic 4-bit weight + F32 norm image per rank (distinct per rank for sharded weights)
+    struct LayerImg {
+        std::array<LayerWeightOffsets, kLayers> woff{};
+        std::vector<uint8_t> weight_bytes;
+        uint64_t kv_stride_bytes = 0;
+        uint64_t kv_total_bytes = 0;
+    };
+
+    auto make_rank_weights = [&](uint32_t rank_seed, bool has_4norm) -> LayerImg {
+        LayerImg img;
+        uint64_t cur = 0;
+        auto alloc_aligned = [&](size_t bytes) -> uint64_t {
+            const uint64_t off = cur;
+            cur += align_up_sz(bytes, 256u);
+            return off;
+        };
+
+        struct PendingF32 { uint64_t off; uint32_t len; uint32_t seed; float base; float amp; };
+        struct PendingQ4 { uint64_t w_off; uint64_t q_off; uint32_t N; uint32_t K; uint32_t seed; };
+        std::vector<PendingF32> f32s;
+        std::vector<PendingQ4> q4s;
+
+        auto add_norm = [&](uint32_t len, uint32_t seed, float base) {
+            const uint64_t off = alloc_aligned(len * sizeof(float));
+            f32s.push_back({off, len, seed, base, 0.15f});
+            return off;
+        };
+        auto add_q4 = [&](uint32_t N, uint32_t K, uint64_t& w_off, uint64_t& q_off, uint32_t seed) {
+            w_off = alloc_aligned(static_cast<size_t>(N) * (K / 2u));
+            q_off = alloc_aligned(static_cast<size_t>(N) * (K / kGroupSize) * sizeof(uint32_t));
+            q4s.push_back({w_off, q_off, N, K, seed});
+        };
+
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            auto& w = img.woff[l];
+            // Replicated norm weights (identical across ranks)
+            w.attn_norm_w = add_norm(kH, 100u + l * 10u, 1.0f);
+            w.ffn_norm_w  = add_norm(kH, 200u + l * 10u, 1.0f);
+            w.q_norm_w    = add_norm(kHeadDim, 300u + l * 10u, 1.0f);
+            w.k_norm_w    = add_norm(kHeadDim, 400u + l * 10u, 1.0f);
+            if (has_4norm) {
+                w.attn_post_norm_w = add_norm(kH, 500u + l * 10u, 0.9f);
+                w.ffn_post_norm_w  = add_norm(kH, 600u + l * 10u, 0.85f);
+            }
+            // Rank-sharded projections (distinct per rank!)
+            const uint32_t rs = rank_seed * 10000u + l * 100u;
+            add_q4(q_dim,  kH,   w.q_w,    w.q_q,    rs + 1u);
+            add_q4(kv_dim, kH,   w.k_w,    w.k_q,    rs + 2u);
+            add_q4(kv_dim, kH,   w.v_w,    w.v_q,    rs + 3u);
+            add_q4(kH,     q_dim,w.o_w,    w.o_q,    rs + 4u);
+            add_q4(kFfn,   kH,   w.gate_w, w.gate_q, rs + 5u);
+            add_q4(kFfn,   kH,   w.up_w,   w.up_q,   rs + 6u);
+            add_q4(kH,     kFfn, w.down_w, w.down_q, rs + 7u);
+        }
+
+        img.weight_bytes.assign(align_up_sz(static_cast<size_t>(cur), 4096u), 0);
+        for (const auto& f : f32s) {
+            auto* dst = reinterpret_cast<float*>(img.weight_bytes.data() + f.off);
+            for (uint32_t i = 0; i < f.len; ++i) {
+                const float delta = static_cast<float>(static_cast<int>((i * 13u + f.seed) % 19u) - 9) / 9.0f;
+                dst[i] = f.base + f.amp * delta;
+            }
+        }
+        for (const auto& q : q4s) {
+            uint8_t* wp = img.weight_bytes.data() + q.w_off;
+            const size_t n_bytes = static_cast<size_t>(q.N) * (q.K / 2u);
+            for (size_t i = 0; i < n_bytes; ++i) {
+                const uint8_t lo = static_cast<uint8_t>((i * 7u + q.seed) & 0xFu);
+                const uint8_t hi = static_cast<uint8_t>((i * 11u + q.seed + 3u) & 0xFu);
+                wp[i] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+            auto* qp = reinterpret_cast<uint32_t*>(img.weight_bytes.data() + q.q_off);
+            const size_t n_groups = static_cast<size_t>(q.N) * (q.K / kGroupSize);
+            for (size_t g = 0; g < n_groups; ++g) {
+                const float sc = 0.015f + 0.005f * static_cast<float>((g + q.seed) % 5u);
+                const float zp = 7.5f;
+                qp[g] = pack_dq2_scale_zp(f32_to_bf16(sc), f32_to_bf16(zp));
+            }
+        }
+        img.kv_stride_bytes = align_up_sz(static_cast<size_t>(kKvHeads) * kMaxSeq * kHeadDim * sizeof(uint16_t), 4096u);
+        img.kv_total_bytes = img.kv_stride_bytes * kLayers;
+        return img;
+    };
+
+    // Common initial hidden input [kM, kH] BF16 and RoPE + causal mask
+    std::vector<uint16_t> init_hidden(static_cast<size_t>(kM) * kH);
+    for (size_t i = 0; i < init_hidden.size(); ++i) {
+        const float v = static_cast<float>(static_cast<int>((i * 17u + 5u) % 41u) - 20) * 0.05f;
+        init_hidden[i] = f32_to_bf16(v);
+    }
+    std::vector<uint8_t> init_rope_mask(static_cast<size_t>(rl.total_bytes), 0);
+    {
+        auto* cos_p = reinterpret_cast<float*>(init_rope_mask.data() + rl.cos_off);
+        auto* sin_p = reinterpret_cast<float*>(init_rope_mask.data() + rl.sin_off);
+        auto* mask_p = reinterpret_cast<float*>(init_rope_mask.data() + rl.mask_off);
+        for (uint32_t m = 0; m < kM; ++m) {
+            for (uint32_t d = 0; d < kHeadDim / 2u; ++d) {
+                const float ang = static_cast<float>(m) * 0.1f / static_cast<float>(1u + d);
+                cos_p[m * (kHeadDim / 2u) + d] = std::cos(ang);
+                sin_p[m * (kHeadDim / 2u) + d] = std::sin(ang);
+            }
+            for (uint32_t k = 0; k < kKvBucket; ++k) {
+                mask_p[m * kKvBucket + k] = (k <= m) ? 0.0f : -1e9f;
+            }
+        }
+    }
+
+    auto verify_topology = [&](bool has_4norm, bool do_embd_norm) {
+        const std::array<LayerImg, 2> imgs = {
+            make_rank_weights(1u, has_4norm),
+            make_rank_weights(2u, has_4norm),
+        };
+
+        auto make_layer_cfg = [&](size_t r, uint32_t l) {
+            TransformerLayerConfig cfg;
+            cfg.M = kM;
+            cfg.kv_bucket = kKvBucket;
+            cfg.max_seq = kMaxSeq;
+            cfg.hidden_size = kH;
+            cfg.ffn_size = kFfn;
+            cfg.n_heads = kHeads;
+            cfg.n_kv_heads = kKvHeads;
+            cfg.head_dim = kHeadDim;
+            cfg.rotary_dim = kHeadDim;
+            cfg.has_qk_norm = true;
+            cfg.has_attn_post_norm = has_4norm;
+            cfg.attn_post_norm_eps = 1e-6f;
+            cfg.has_ffn_post_norm = has_4norm;
+            cfg.ffn_post_norm_eps = 1e-6f;
+            cfg.use_multi_proj = true;
+            cfg.use_fused_swiglu = true;
+            cfg.use_fused_res_norm = true;
+            cfg.use_k_outer_resident_y = true;
+            cfg.quant.group_size = kGroupSize;
+            cfg.neuron = nl;
+            cfg.rope_mask = rl;
+            cfg.weights = imgs[r].woff[l];
+            cfg.kv_k_layer_offset = l * imgs[r].kv_stride_bytes;
+            cfg.kv_v_layer_offset = l * imgs[r].kv_stride_bytes;
+            return cfg;
+        };
+
+        auto init_emu_pair = [&](std::array<IsaEmulator, 2>& emus) {
+            for (size_t r = 0; r < 2u; ++r) {
+                emus[r].clear_regions();
+                emus[r].alloc_region(kTagActNeuron, static_cast<size_t>(nl.total_bytes), true, true);
+                emus[r].write_region(kTagActNeuron, nl.hidden, init_hidden.data(),
+                                     init_hidden.size() * sizeof(uint16_t));
+                emus[r].alloc_region(kTagLayerWeights, imgs[r].weight_bytes.size(), false, false);
+                emus[r].write_region(kTagLayerWeights, 0, imgs[r].weight_bytes.data(),
+                                     imgs[r].weight_bytes.size());
+                emus[r].alloc_region(kTagRopeMask, init_rope_mask.size(), false, false);
+                emus[r].write_region(kTagRopeMask, 0, init_rope_mask.data(), init_rope_mask.size());
+                emus[r].alloc_region(kTagKvKRead, static_cast<size_t>(imgs[r].kv_total_bytes), true, false);
+                emus[r].alloc_region(kTagKvVRead, static_cast<size_t>(imgs[r].kv_total_bytes), true, false);
+                emus[r].bind_alias_region(kTagKvKWrite, kTagKvKRead, 0,
+                                          static_cast<size_t>(imgs[r].kv_total_bytes), true);
+                emus[r].bind_alias_region(kTagKvVWrite, kTagKvVRead, 0,
+                                          static_cast<size_t>(imgs[r].kv_total_bytes), true);
+            }
+        };
+
+        auto read_final_hidden = [&](const IsaEmulator& emu) -> std::vector<uint16_t> {
+            const size_t n = static_cast<size_t>(kM) * kH;
+            std::vector<uint16_t> h(n), p(n);
+            emu.read_region(kTagActNeuron, nl.hidden, h.data(), n * sizeof(uint16_t));
+            emu.read_region(kTagActNeuron, nl.proj_tmp, p.data(), n * sizeof(uint16_t));
+            for (size_t i = 0; i < n; ++i) {
+                h[i] = f32_to_bf16(bf16_to_f32(h[i]) + bf16_to_f32(p[i]));
+            }
+            return h;
+        };
+
+        // Helper: build C2C program segments for rank r using exact production flushing loop
+        auto build_c2c_segs = [&](size_t r, const C2cPrefillChunkPolicy& policy)
+            -> std::vector<std::unique_ptr<MultiCoreCmdBuffer>> {
+            std::vector<std::unique_ptr<MultiCoreCmdBuffer>> segs;
+            auto cmd = std::make_unique<MultiCoreCmdBuffer>(4, 0);
+            uint16_t msg = 0x18;
+            uint32_t c2c_seq = 0;
+            uint32_t seg_layers = 0;
+            const uint32_t ar_elems = kM * kH;
+            auto adv_msg = [&]() -> uint16_t {
+                uint16_t m = msg;
+                msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+                return m;
+            };
+            if (do_embd_norm) {
+                RmsNormConfig en;
+                en.M = kM;
+                en.hidden = kH;
+                en.eps = 1e-6f;
+                en.has_weight = false;
+                en.tag_input = kTagActNeuron;
+                en.tag_output = kTagActNeuron;
+                en.offset_input = nl.hidden;
+                en.offset_output = nl.hidden;
+                en.emit_end_barrier = true;
+                en.barrier_msg_id = adv_msg();
+                emit_rmsnorm_4core(*cmd, en);
+            }
+            for (uint32_t l = 0; l < kLayers; ++l) {
+                TransformerLayerConfig tcfg = make_layer_cfg(r, l);
+                const bool is_first_in_seg = (seg_layers == 0u);
+                tcfg.skip_start_barrier = (!is_first_in_seg) || (l == 0u && do_embd_norm);
+                tcfg.fuse_input_res_norm = (l > 0u);
+
+                TransformerLayerConfig acfg = tcfg;
+                acfg.skip_post_attn_res_norm = true;
+                emit_transformer_attn_and_resnorm_4core(*cmd, acfg, msg);
+                emit_c2c_allreduce_bf16_2chip(*cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, ar_elems, msg, c2c_seq);
+
+                TransformerLayerConfig fcfg = tcfg;
+                fcfg.skip_start_barrier = true;
+                fcfg.ffn_starts_with_res_norm = true;
+                fcfg.skip_end_residual = true;
+                fcfg.defer_ffn_post_norm = has_4norm;
+                emit_transformer_ffn_4core(*cmd, fcfg, msg);
+                emit_c2c_allreduce_bf16_2chip(*cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, ar_elems, msg, c2c_seq);
+
+                if (has_4norm) {
+                    RmsNormConfig rn;
+                    rn.M = kM;
+                    rn.hidden = kH;
+                    rn.eps = fcfg.ffn_post_norm_eps;
+                    rn.tag_input = kTagActNeuron;
+                    rn.offset_input = nl.proj_tmp;
+                    rn.tag_weight = kTagLayerWeights;
+                    rn.offset_weight = fcfg.weights.ffn_post_norm_w;
+                    rn.tag_output = kTagActNeuron;
+                    rn.offset_output = nl.proj_tmp;
+                    rn.emit_end_barrier = true;
+                    rn.barrier_msg_id = adv_msg();
+                    emit_rmsnorm_4core(*cmd, rn);
+                }
+
+                ++seg_layers;
+                if (l + 1u < kLayers && should_flush_c2c_prefill_segment(*cmd, seg_layers, policy)) {
+                    cmd->finalize();
+                    segs.push_back(std::move(cmd));
+                    cmd = std::make_unique<MultiCoreCmdBuffer>(4, 0);
+                    msg = 0x18;
+                    c2c_seq = 0;
+                    seg_layers = 0;
+                }
+            }
+            if (seg_layers > 0u) {
+                cmd->finalize();
+                segs.push_back(std::move(cmd));
+            }
+            return segs;
+        };
+
+        auto run_c2c_policy = [&](const C2cPrefillChunkPolicy& policy, size_t expect_segs,
+                                  std::vector<uint16_t>& out_r0, std::vector<uint16_t>& out_r1) {
+            auto segs0 = build_c2c_segs(0u, policy);
+            auto segs1 = build_c2c_segs(1u, policy);
+            ASSERT_EQ(segs0.size(), expect_segs);
+            ASSERT_EQ(segs1.size(), expect_segs);
+
+            std::array<IsaEmulator, 2> emus;
+            init_emu_pair(emus);
+            for (size_t s = 0; s < expect_segs; ++s) {
+                EmuResult r = IsaEmulator::execute_dual_rank_c2c(
+                    emus[0], emus[1], *segs0[s], *segs1[s], /*poison_lmem=*/true);
+                ASSERT_TRUE(r.ok);
+            }
+            out_r0 = read_final_hidden(emus[0]);
+            out_r1 = read_final_hidden(emus[1]);
+        };
+
+        // 1. 1-Launch single-segment C2C
+        C2cPrefillChunkPolicy pol_1seg;
+        pol_1seg.enabled = false;
+        std::vector<uint16_t> ref_1seg_r0, ref_1seg_r1;
+        run_c2c_policy(pol_1seg, 1u, ref_1seg_r0, ref_1seg_r1);
+
+        // 2. Multi-segment chunked C2C (2 segments of 2 layers, and 4 segments of 1 layer)
+        const C2cPrefillChunkPolicy pol_2seg = resolve_c2c_prefill_chunk_policy(kM, kLayers, 2);
+        const C2cPrefillChunkPolicy pol_4seg = resolve_c2c_prefill_chunk_policy(kM, kLayers, 1);
+        std::vector<uint16_t> chk2_r0, chk2_r1, chk4_r0, chk4_r1;
+        run_c2c_policy(pol_2seg, 2u, chk2_r0, chk2_r1);
+        run_c2c_policy(pol_4seg, 4u, chk4_r0, chk4_r1);
+
+        // 3. Host-TP reference (per-layer Attn + host BF16 sum AR + FFN + host BF16 sum AR [+ post-AR norm])
+        std::array<IsaEmulator, 2> host_emus;
+        init_emu_pair(host_emus);
+        auto host_ar_proj_tmp = [&]() {
+            const size_t n = static_cast<size_t>(kM) * kH;
+            std::vector<uint16_t> p0(n), p1(n);
+            host_emus[0].read_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+            host_emus[1].read_region(kTagActNeuron, nl.proj_tmp, p1.data(), n * sizeof(uint16_t));
+            for (size_t i = 0; i < n; ++i) {
+                p0[i] = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]));
+            }
+            host_emus[0].write_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+            host_emus[1].write_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+        };
+        if (do_embd_norm) {
+            for (size_t r = 0; r < 2u; ++r) {
+                MultiCoreCmdBuffer ecmd(4, 0);
+                RmsNormConfig en;
+                en.M = kM; en.hidden = kH; en.eps = 1e-6f; en.has_weight = false;
+                en.tag_input = kTagActNeuron; en.tag_output = kTagActNeuron;
+                en.offset_input = nl.hidden; en.offset_output = nl.hidden;
+                en.emit_end_barrier = true; en.barrier_msg_id = 0x18;
+                emit_rmsnorm_4core(ecmd, en);
+                ecmd.finalize();
+                ASSERT_TRUE(host_emus[r].execute(ecmd, true).ok);
+            }
+        }
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            for (size_t r = 0; r < 2u; ++r) {
+                TransformerLayerConfig acfg = make_layer_cfg(r, l);
+                acfg.skip_start_barrier = false;
+                acfg.fuse_input_res_norm = (l > 0u);
+                acfg.skip_post_attn_res_norm = true;
+                MultiCoreCmdBuffer acmd(4, 0);
+                uint16_t msg = 0x18;
+                emit_transformer_attn_and_resnorm_4core(acmd, acfg, msg);
+                acmd.finalize();
+                ASSERT_TRUE(host_emus[r].execute(acmd, true).ok);
+            }
+            host_ar_proj_tmp();
+            for (size_t r = 0; r < 2u; ++r) {
+                TransformerLayerConfig fcfg = make_layer_cfg(r, l);
+                fcfg.skip_start_barrier = false;
+                fcfg.ffn_starts_with_res_norm = true;
+                fcfg.skip_end_residual = true;
+                fcfg.defer_ffn_post_norm = has_4norm;
+                MultiCoreCmdBuffer fcmd(4, 0);
+                uint16_t msg = 0x18;
+                emit_transformer_ffn_4core(fcmd, fcfg, msg);
+                fcmd.finalize();
+                ASSERT_TRUE(host_emus[r].execute(fcmd, true).ok);
+            }
+            host_ar_proj_tmp();
+            if (has_4norm) {
+                for (size_t r = 0; r < 2u; ++r) {
+                    MultiCoreCmdBuffer pcmd(4, 0);
+                    RmsNormConfig rn;
+                    rn.M = kM; rn.hidden = kH; rn.eps = 1e-6f;
+                    rn.tag_input = kTagActNeuron; rn.offset_input = nl.proj_tmp;
+                    rn.tag_weight = kTagLayerWeights; rn.offset_weight = imgs[r].woff[l].ffn_post_norm_w;
+                    rn.tag_output = kTagActNeuron; rn.offset_output = nl.proj_tmp;
+                    rn.emit_end_barrier = true; rn.barrier_msg_id = 0x18;
+                    emit_rmsnorm_4core(pcmd, rn);
+                    pcmd.finalize();
+                    ASSERT_TRUE(host_emus[r].execute(pcmd, true).ok);
+                }
+            }
+        }
+        const std::vector<uint16_t> host_r0 = read_final_hidden(host_emus[0]);
+        const std::vector<uint16_t> host_r1 = read_final_hidden(host_emus[1]);
+
+        // Assert non-trivial finite outputs AND 100% bit-exact BF16 equality across all 3 methods & both ranks!
+        double energy = 0.0;
+        for (size_t i = 0; i < ref_1seg_r0.size(); ++i) {
+            const float v = bf16_to_f32(ref_1seg_r0[i]);
+            ASSERT_TRUE(std::isfinite(v));
+            energy += static_cast<double>(v) * static_cast<double>(v);
+            ASSERT_EQ(ref_1seg_r0[i], ref_1seg_r1[i]);
+            ASSERT_EQ(chk2_r0[i], ref_1seg_r0[i]);
+            ASSERT_EQ(chk2_r1[i], ref_1seg_r0[i]);
+            ASSERT_EQ(chk4_r0[i], ref_1seg_r0[i]);
+            ASSERT_EQ(chk4_r1[i], ref_1seg_r0[i]);
+            ASSERT_EQ(host_r0[i], ref_1seg_r0[i]);
+            ASSERT_EQ(host_r1[i], ref_1seg_r0[i]);
+        }
+        ASSERT_TRUE(energy > 1.0);
+    };
+
+    // Case A: Standard 2-Norm Dense Full-TP (M=16, 4 layers)
+    verify_topology(/*has_4norm=*/false, /*do_embd_norm=*/false);
+    // Case B: 4-Norm Sandwich + Deferred FFN Post-Norm + Unweighted embd_norm (M=16, 4 layers)
+    verify_topology(/*has_4norm=*/true, /*do_embd_norm=*/true);
+}
+
+// ============================================================================
+// 8. Decode 1-Launch Guard (M <= 8 MUST Never Chunk)
+// ============================================================================
+TEST_CASE(c2c_decode_single_launch_guard) {
+    // Policy-level guard across all Decode M in [1..8], deep layer counts, and aggressive env overrides
+    for (uint32_t M : {1u, 2u, 4u, 8u}) {
+        for (size_t n_layers : {size_t(1), size_t(32), size_t(64), size_t(80)}) {
+            for (int env_l : {0, 1, 4, 8, 16}) {
+                const C2cPrefillChunkPolicy pol = resolve_c2c_prefill_chunk_policy(M, n_layers, env_l);
+                ASSERT_TRUE(!pol.enabled);
+                ASSERT_EQ(pol.max_layers_per_seg, 0u);
+            }
+        }
+    }
+
+    // End-to-end build guard: 20-layer C2C Decode (M=1 and M=8) emits EXACTLY 1 segment even if env=4,
+    // while Prefill M=9 emits 2 segments (default 16+4) and 5 segments (env=4).
+    auto count_segments_built = [](uint32_t M, uint32_t n_layers, int env_l) -> size_t {
+        const C2cPrefillChunkPolicy pol = resolve_c2c_prefill_chunk_policy(M, n_layers, env_l);
+        const NeuronLayout nl = plan_neuron_layout(M, 128u, 256u, 4u, 1u, 32u, false, 0, 0, 0, false, false);
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        uint32_t c2c_seq = 0;
+        uint32_t seg_layers = 0;
+        size_t n_segs = 0;
+        for (uint32_t i = 0; i < n_layers; ++i) {
+            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp, M * 128u, msg, c2c_seq);
+            ++seg_layers;
+            if (i + 1u < n_layers && should_flush_c2c_prefill_segment(cmd, seg_layers, pol)) {
+                cmd.finalize();
+                ++n_segs;
+                cmd = MultiCoreCmdBuffer(4, 0);
+                msg = 0x18;
+                c2c_seq = 0;
+                seg_layers = 0;
+            }
+        }
+        if (seg_layers > 0u) {
+            cmd.finalize();
+            ++n_segs;
+        }
+        return n_segs;
+    };
+
+    ASSERT_EQ(count_segments_built(1u, 20u, 0), 1u);
+    ASSERT_EQ(count_segments_built(1u, 20u, 4), 1u);
+    ASSERT_EQ(count_segments_built(8u, 20u, 0), 1u);
+    ASSERT_EQ(count_segments_built(8u, 20u, 4), 1u);
+    ASSERT_EQ(count_segments_built(9u, 20u, 0), 2u);
+    ASSERT_EQ(count_segments_built(9u, 20u, 4), 5u);
+}
+
+// ============================================================================
+// 9. Multi-Stream C2C Prefill Adaptive ab_half_cap Boundary Tests
+// ============================================================================
+TEST_CASE(c2c_prefill_token_cap_adaptive_policy) {
+    // Single-stream (streams == 1): MUST keep full 512-token cap regardless of model depth!
+    ASSERT_EQ(choose_c2c_prefill_token_cap(512u,  1u, 32u, 0), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 1u, 64u, 0), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 1u, 80u, 0), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(192u,  1u, 64u, 0), 192u);
+
+    // Shallow multi-stream (n_layers < 48): keeps <= 512 aligned to streams
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 2u, 32u, 0), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 4u, 32u, 0), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 32u, 0), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 47u, 0), 512u);
+
+    // Deep multi-stream (streams > 1 && n_layers >= 48): narrows to <= 256 and divisible by streams
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 2u, 48u, 0), 256u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 4u, 48u, 0), 256u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 48u, 0), 256u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 2u, 64u, 0), 256u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 4u, 64u, 0), 256u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 64u, 0), 256u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 3u, 64u, 0), 255u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 6u, 64u, 0), 252u);
+
+    // Small M below cap stays bounded by M and divisible by streams
+    ASSERT_EQ(choose_c2c_prefill_token_cap(128u, 8u, 64u, 0), 128u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(64u,  4u, 64u, 0), 64u);
+
+    // Explicit env override within [32, 512] + streams alignment
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 64u, 128), 128u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 64u, 512), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 8u, 64u, 999), 512u);
+    ASSERT_EQ(choose_c2c_prefill_token_cap(2048u, 1u, 64u, 192), 192u);
 }
 
 int main() {

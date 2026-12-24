@@ -80,6 +80,14 @@ public:
     EmuResult execute_groups(const std::vector<const MultiCoreCmdBuffer*>& groups,
                              bool poison_lmem = true);
 
+    // Execute a synchronized 2-rank (2-chip) 9-engine (4x BDC + 4x GDMA + CDMA + 1 MiB L2 SRAM)
+    // hardware C2C AllReduce program across two independent IsaEmulator instances.
+    static EmuResult execute_dual_rank_c2c(IsaEmulator& rank0,
+                                           IsaEmulator& rank1,
+                                           const MultiCoreCmdBuffer& cmd0,
+                                           const MultiCoreCmdBuffer& cmd1,
+                                           bool poison_lmem = true);
+
 private:
     struct AliasBinding {
         uint8_t backing_tag = 0;
@@ -90,6 +98,8 @@ private:
 
     bool resolve_ddr(uint8_t tag, uint64_t offset, size_t bytes, bool is_write,
                      uint8_t*& out_ptr, std::string& err);
+    bool exec_gdma_op_impl(const DecodedGdma& cmd, void* lmem_ptr,
+                           std::vector<uint8_t>* l2_sram, EmuStats& stats, std::string& err);
 
     std::unordered_map<uint8_t, EmuRegion> regions_;
     std::unordered_map<uint8_t, AliasBinding> aliases_;
