@@ -232,6 +232,7 @@ struct TpHcRankPlan {
     uint32_t kv_bucket = 64;
     uint32_t vocab_rank = 0;
     uint8_t ple_conv_tag = 16;
+    bool c2c_bcast_inputs = false;
 
     detail::StaticProgram fused_cmd;
     uint64_t prep_addrs_hash = 0;
@@ -785,6 +786,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         const bool is_batched = (M > 1u);
         const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
         const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
+        const bool want_c2c_bcast = (n_ranks == 2u) && !env_flag("CV84X6_NO_C2C_BCAST");
+        const bool want_sharded_router = (n_ranks == 2u) && !is_batched && !env_flag("CV84X6_NO_SHARDED_ROUTER");
         const uint8_t ple_conv_tag = is_batched ? 20u : 16u;
         const uint64_t plan_key = g.structural_hash ^
                                   (static_cast<uint64_t>(M) * 0x2545f4914f6cdd1dULL) ^
@@ -792,6 +795,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                   (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                                   (static_cast<uint64_t>(p2_tn) << 44) ^
                                   (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 50) ^
+                                  (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 52) ^
+                                  (static_cast<uint64_t>(want_sharded_router ? 1u : 0u) << 53) ^
                                   (static_cast<uint64_t>(gdn_fp32 ? 1u : 0u) << 57) ^
                                   (static_cast<uint64_t>(gr0.max_seq) * 0x94d049bb133111ebULL) ^
                                   0x54504843ULL;
@@ -850,6 +855,27 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 1u) & 0x3Fu));
                     return c;
                 };
+
+                const size_t ple_b_plan = g.has_ple ? (static_cast<size_t>(M) * ple_emb_dim * sizeof(uint16_t)) : 0u;
+                pl.c2c_bcast_inputs = want_c2c_bcast &&
+                                      pl.rope.total_bytes <= 512u * 1024u &&
+                                      (pl.rope.total_bytes & 1u) == 0u &&
+                                      ple_b_plan <= 512u * 1024u;
+                if (pl.c2c_bcast_inputs) {
+                    emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagActNeuron,
+                                             pl.neuron.hidden,
+                                             M * rg.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
+                                             msg, c2c_seq, /*skip_start_barrier=*/true);
+                    if (ple_b_plan > 0) {
+                        emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagActNeuron,
+                                                 pl.q4_base + pl.hc.ple_emb,
+                                                 static_cast<uint32_t>(ple_b_plan),
+                                                 msg, c2c_seq, /*skip_start_barrier=*/true);
+                    }
+                    emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagRopeMask,
+                                             0ULL, static_cast<uint32_t>(pl.rope.total_bytes),
+                                             msg, c2c_seq, /*skip_start_barrier=*/true);
+                }
 
                 // HcInit: hidden -> hc_res
                 {
@@ -1000,6 +1026,11 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     route.offset_top_idx_eu = is_batched ? (pl.moe_base + pl.moe.packed_in)
                                                          : (pl.moe_base + pl.moe.top_idx_eu);
                     route.offset_top_w_eu = route.offset_router_scores + pl.route_score_bytes;
+                    if (want_sharded_router) {
+                        route.router_shard_count = 2u;
+                        route.router_shard_rank = static_cast<uint32_t>(r);
+                        route.router_c2c_seq = &c2c_seq;
+                    }
                     emit_qwen4_post_attn_to_router_4core(cmd, rg, i, M, pl.neuron, pl.hc, pl.q4_base,
                                                          st.wbuf, *st.aux, /*emit_wo=*/false, msg, &route);
 
@@ -1137,8 +1168,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         const size_t cs_bytes = hcos.size() * sizeof(float);
         const size_t mask_bytes = hmask.size() * sizeof(float);
 
-        // Stage inputs + launch 1-launch fused C2C program on both ranks in parallel!
-        group.parallel_run([&](size_t r) {
+        // Stage inputs + launch 1-launch fused C2C program (inline on M==1 to skip worker wakeup!)
+        auto stage_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             auto& st = rs[r];
             auto& pl = (*plans)[r];
@@ -1149,6 +1180,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
             sc.ensure_ion(sc.rope_mask_ion, need_rm);
             sc.ensure_ion(sc.logits_ion, need_log);
 
+            const bool skip_host_inputs = pl.c2c_bcast_inputs && (r == 1u);
+            if (!skip_host_inputs) {
             // Upload hidden + PLE emb
             if (sc.opt_mmap_ion && sc.neuron_ion.is_mapped()) {
                 auto* np = static_cast<uint8_t*>(sc.neuron_ion.map());
@@ -1197,6 +1230,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     sc.rope_mask_ion.upload(hmask.data(), mask_bytes, static_cast<size_t>(pl.rope.mask_off));
                 }
             }
+            } // !skip_host_inputs
 
             // Build or reuse PreparedLaunch
             const uint64_t kv_stream_off = static_cast<uint64_t>(strm0) * st.graph.kv_stream_bytes;
@@ -1273,7 +1307,12 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     }
                 }
             }
-        });
+        };
+        if (M == 1u) {
+            for (size_t r = 0; r < n_ranks; ++r) stage_rank(r);
+        } else {
+            group.parallel_run(stage_rank);
+        }
 
         for (size_t r = 0; r < n_ranks; ++r) {
             rs[r].rt->launch_async((*plans)[r].fused_prep);

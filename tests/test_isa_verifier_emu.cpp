@@ -2082,6 +2082,126 @@ TEST_CASE(g3_emu_nope_gqa_separate_gate_scaled_softcap_and_4norm_eps) {
     }
 }
 
+// ============================================================================
+// Lane-Major MoeSlicedWeightLayout Bit-Exact Parity (Decode GDMA_gather + Prefill)
+// ============================================================================
+TEST_CASE(emu_moe_sliced_lane_major_bit_exact_parity) {
+    const uint32_t H = 256, F = 256, E = 8, K = 2, gs = 32;
+    DetRng rng(20261224u);
+    std::vector<Dq2PackedWeight> g_exps, u_exps, d_exps;
+    for (uint32_t e = 0; e < E; ++e) {
+        g_exps.push_back(make_rand_dq2_weight(rng, F, H, 4u, gs));
+        u_exps.push_back(make_rand_dq2_weight(rng, F, H, 4u, gs));
+        d_exps.push_back(make_rand_dq2_weight(rng, H, F, 5u, gs)); // W5 split-plane DownProj!
+    }
+    auto pack_sliced = [&](const std::vector<Dq2PackedWeight>& exps, const MoeSlicedWeightLayout& sl) {
+        std::vector<uint8_t> buf(sl.total_bytes, 0);
+        auto write_plane = [&](uint64_t base, uint64_t s_str, uint64_t e_str, uint32_t row_b,
+                               auto get_src) {
+            const size_t n_per_lane = sl.slice_n / kNpuNum;
+            for (uint32_t e = 0; e < E; ++e) {
+                const uint8_t* src = get_src(exps[e]);
+                for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                    uint8_t* dst = buf.data() + base + s * s_str + e * e_str;
+                    const uint8_t* s_src = src + s * e_str;
+                    if (sl.lane_major) {
+                        for (uint32_t r = 0; r < sl.slice_n; ++r) {
+                            const size_t lane = r % kNpuNum;
+                            const size_t slot = r / kNpuNum;
+                            std::memcpy(dst + (lane * n_per_lane + slot) * row_b,
+                                        s_src + static_cast<size_t>(r) * row_b, row_b);
+                        }
+                    } else {
+                        std::memcpy(dst, s_src, e_str);
+                    }
+                }
+            }
+        };
+        write_plane(sl.w0_base, sl.w0_slice_stride, sl.w0_exp_stride, sl.p0_kb,
+                    [](const Dq2PackedWeight& p) { return p.weights.data(); });
+        if (sl.p1_kb > 0) {
+            write_plane(sl.w1_base, sl.w1_slice_stride, sl.w1_exp_stride, sl.p1_kb,
+                        [](const Dq2PackedWeight& p) { return p.weights.data() + p.plane1_byte_offset(); });
+        }
+        write_plane(sl.q_base, sl.q_slice_stride, sl.q_exp_stride, sl.ng * sl.q_elem_bytes,
+                    [](const Dq2PackedWeight& p) {
+                        return reinterpret_cast<const uint8_t*>(p.scale_zp.data());
+                    });
+        return buf;
+    };
+
+    std::vector<uint16_t> x_bf(H), hid_bf(H);
+    for (uint32_t i = 0; i < H; ++i) {
+        x_bf[i] = f32_to_bf16(0.25f * std::sin(0.13f * static_cast<float>(i)));
+        hid_bf[i] = f32_to_bf16(0.1f * std::cos(0.07f * static_cast<float>(i)));
+    }
+    std::vector<uint32_t> top_idx_eu(K * 8u, 0u);
+    std::vector<float> top_w_eu(K * 8u, 0.0f);
+    top_idx_eu[0] = 2u; top_idx_eu[8] = 5u;
+    for (uint32_t i = 0; i < 8u; ++i) { top_w_eu[i] = 0.6f; top_w_eu[8u + i] = 0.4f; }
+
+    auto run_decode = [&](bool lane_major) {
+        MoeSlicedWeightLayout sl_g, sl_u, sl_d;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(F, H, E, 4u, gs, 0, sl_g, lane_major));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(F, H, E, 4u, gs, 0, sl_u, lane_major));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(H, F, E, 5u, gs, 0, sl_d, lane_major));
+        ASSERT_EQ(sl_g.lane_major, lane_major);
+        ASSERT_EQ(sl_d.lane_major, lane_major);
+
+        auto wg = pack_sliced(g_exps, sl_g);
+        auto wu = pack_sliced(u_exps, sl_u);
+        auto wd = pack_sliced(d_exps, sl_d);
+        const uint64_t off_u = align_up_sz(wg.size(), 4096u);
+        const uint64_t off_d = align_up_sz(off_u + wu.size(), 4096u);
+        auto shift = [](MoeSlicedWeightLayout sl, uint64_t base) {
+            sl.w0_base += base;
+            if (sl.p1_kb) sl.w1_base += base;
+            sl.q_base += base;
+            return sl;
+        };
+        MoeFfnOnChipDecodeConfig cfg;
+        cfg.hidden_size = H; cfg.ffn_exp_size = F; cfg.n_experts = E; cfg.top_k = K;
+        cfg.group_size = gs; cfg.gate_bits = 4u; cfg.up_bits = 4u; cfg.down_bits = 5u;
+        cfg.tag_act = 4; cfg.tag_routing = 4; cfg.tag_weights = 9;
+        cfg.offset_norm_x = 0;
+        cfg.offset_hidden = 4096;
+        cfg.offset_out = 8192;
+        cfg.offset_moe_swiglu = 12288;
+        cfg.offset_top_idx_eu = 24576;
+        cfg.offset_top_w_eu = 28672;
+        cfg.fuse_residual_add = true;
+        cfg.gate_sliced = shift(sl_g, 0);
+        cfg.up_sliced = shift(sl_u, off_u);
+        cfg.down_sliced = shift(sl_d, off_d);
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        emit_moe_ffn_decode_onchip_4core(cmd, cfg, msg);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, 65536);
+        emu.alloc_region(9, off_d + wd.size() + 4096u);
+        emu.write_region(4, cfg.offset_norm_x, x_bf.data(), H * 2u);
+        emu.write_region(4, cfg.offset_hidden, hid_bf.data(), H * 2u);
+        emu.write_region(4, cfg.offset_top_idx_eu, top_idx_eu.data(), top_idx_eu.size() * 4u);
+        emu.write_region(4, cfg.offset_top_w_eu, top_w_eu.data(), top_w_eu.size() * 4u);
+        emu.write_region(9, 0, wg.data(), wg.size());
+        emu.write_region(9, off_u, wu.data(), wu.size());
+        emu.write_region(9, off_d, wd.data(), wd.size());
+        ASSERT_TRUE(emu.execute(cmd).ok);
+
+        std::vector<uint16_t> out(H);
+        emu.read_region(4, cfg.offset_out, out.data(), H * 2u);
+        return out;
+    };
+
+    const auto ref = run_decode(/*lane_major=*/false);
+    const auto got = run_decode(/*lane_major=*/true);
+    ASSERT_EQ(std::memcmp(ref.data(), got.data(), H * sizeof(uint16_t)), 0);
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

@@ -135,6 +135,7 @@ struct TpMoeRankPlan {
     bool ffn_only = false;
     bool gather_mode = false;
     bool includes_head = false;
+    bool c2c_bcast_inputs = false;
     uint32_t vocab_rank = 0;
     size_t score_bytes = 0;
     size_t guard_stride = 0;
@@ -2356,6 +2357,9 @@ ggml_status execute_tp_moe(BackendContext& ctx,
         const bool all_layers_moe = std::all_of(g.layers.begin(), g.layers.end(),
                                                 [](const auto& l) { return l.is_moe; });
         const bool use_c2c = group.c2c_allreduce_ready() && all_layers_moe;
+        const bool want_c2c_bcast = use_c2c && n_ranks == 2u && !env_flag("CV84X6_NO_C2C_BCAST");
+        const bool want_sharded_router = use_c2c && n_ranks == 2u && g.M == 1u &&
+                                         !env_flag("CV84X6_NO_SHARDED_ROUTER");
 
         const uint64_t plan_key = g.structural_hash ^
                                   (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
@@ -2364,6 +2368,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                                   (static_cast<uint64_t>(p2_tn) << 44) ^
                                   (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 50) ^
                                   (static_cast<uint64_t>(use_c2c ? 1u : 0u) << 51) ^
+                                  (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 52) ^
+                                  (static_cast<uint64_t>(want_sharded_router ? 1u : 0u) << 53) ^
                                   (static_cast<uint64_t>(compact.rows != 0) << 60) ^
                                   0x54504D47ULL;
 
@@ -2438,6 +2444,18 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     uint16_t msg = 0x18;
                     uint32_t c2c_seq = 0;
                     const uint32_t ar_elems = g.M * rg.hidden_size;
+                    pl.c2c_bcast_inputs = want_c2c_bcast &&
+                                          pl.rope_layout.total_bytes <= 512u * 1024u &&
+                                          (pl.rope_layout.total_bytes & 1u) == 0u;
+                    if (pl.c2c_bcast_inputs) {
+                        emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagActNeuron,
+                                                 pl.neuron_layout.hidden,
+                                                 g.M * rg.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
+                                                 msg, c2c_seq, /*skip_start_barrier=*/true);
+                        emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagRopeMask,
+                                                 0ULL, static_cast<uint32_t>(pl.rope_layout.total_bytes),
+                                                 msg, c2c_seq, /*skip_start_barrier=*/true);
+                    }
 
                     for (size_t i = 0; i < n_layers; ++i) {
                         MoeAttnCbParams cb;
@@ -2458,7 +2476,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             tcfg.gdn_conv_w_tag = 13u;
                             tcfg.weights.conv_w = st.aux->layers[i].gdn_conv_w_off;
                         }
-                        tcfg.skip_start_barrier = (i > 0u);
+                        tcfg.skip_start_barrier = (i > 0u) || pl.c2c_bcast_inputs;
 
                         auto emit_moe_body = [&]() {
                             auto rtk = make_router_topk(rg, *st.aux, i, pl.neuron_layout);
@@ -2468,6 +2486,11 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
                             rtk.offset_top_w_eu = rtk.offset_router_scores + score_bytes;
                             rtk.emit_end_barrier = true;
+                            if (want_sharded_router) {
+                                rtk.router_shard_count = 2u;
+                                rtk.router_shard_rank = static_cast<uint32_t>(r);
+                                rtk.router_c2c_seq = &c2c_seq;
+                            }
                             auto omc = make_gather_ffn(rg, i, st.layers_ptr->moe_w[i], pl.neuron_layout,
                                                        pl.moe_scratch, rtk, p2_tn, /*fuse_residual=*/(r == 0u));
                             emit_moe_routed_rows(cmd, rtk, omc, msg);
@@ -2644,6 +2667,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
             sc.ensure_ion(sc.neuron_ion, need_neu);
             sc.ensure_ion(sc.rope_mask_ion, pl.rope_layout.total_bytes);
             sc.ensure_ion(sc.logits_ion, static_cast<size_t>(g.M) * pl.vocab_rank * sizeof(uint16_t));
+            const bool skip_host_inputs = pl.c2c_bcast_inputs && (r == 1u);
+            if (!skip_host_inputs) {
             if (m1_embd_staged) {
                 const size_t bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
                 uint8_t* mapped = sc.opt_mmap_ion ? static_cast<uint8_t*>(sc.neuron_ion.map()) : nullptr;
@@ -2744,6 +2769,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     sc.rope_mask_ion.upload(sc.host_rope_buf.data(), pl.rope_layout.total_bytes, 0);
                 }
             }
+            } // !skip_host_inputs
 
             uint64_t kv_r_addrs[GqaAttentionConfig::kMaxTagStreams] = {};
             uint64_t kv_w_addrs[GqaAttentionConfig::kMaxTagStreams] = {};
@@ -3259,6 +3285,9 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             fsg.tag_weight = kTagLayerWeights; fsg.tag_scale_zp = kTagLayerWeights;
                             fsg.offset_gate_w = mw.gate_sliced.w0_base; fsg.offset_gate_q = mw.gate_sliced.q_base;
                             fsg.offset_up_w = mw.up_sliced.w0_base; fsg.offset_up_q = mw.up_sliced.q_base;
+                            fsg.weight_per_core_sliced = mw.gate_sliced.lane_major || mw.up_sliced.lane_major;
+                            fsg.gate_lane_major_slice_n = mw.gate_sliced.lane_major ? mw.gate_sliced.slice_n : 0u;
+                            fsg.up_lane_major_slice_n = mw.up_sliced.lane_major ? mw.up_sliced.slice_n : 0u;
                             fsg.emit_barriers = false;
                             emit_dq2_fused_swiglu_4core(cmd, fsg);
                         }
@@ -3278,6 +3307,8 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             mm.tag_output = kTagActNeuron; mm.offset_output = pl.neuron_layout.proj_tmp;
                             mm.tag_weight = kTagLayerWeights; mm.offset_weight = mw.down_sliced.w0_base;
                             mm.tag_scale_zp = kTagLayerWeights; mm.offset_scale_zp = mw.down_sliced.q_base;
+                            mm.weight_per_core_sliced = mw.down_sliced.lane_major;
+                            mm.weight_lane_major_slice_n = mw.down_sliced.lane_major ? mw.down_sliced.slice_n : 0u;
                             mm.emit_barriers = false;
                             emit_dq2_matmul_4core(cmd, mm);
                         }

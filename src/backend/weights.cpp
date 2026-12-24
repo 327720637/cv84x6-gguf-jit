@@ -100,9 +100,10 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
     out_total_bytes = align_up_sz(E * out_expert_stride, 4096u);
     if (E > 1u && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
         MoeSlicedWeightLayout sl;
+        const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
         if (plan_moe_sliced_weight_layout(static_cast<uint32_t>(N), static_cast<uint32_t>(K),
                                           static_cast<uint32_t>(E), out_bits, out_group_size,
-                                          sym_zp, sl)) {
+                                          sym_zp, sl, want_lm)) {
             out_total_bytes = std::max(out_total_bytes, static_cast<size_t>(sl.total_bytes));
         }
     }
@@ -119,6 +120,18 @@ std::string scale_group_key(const ggml_tensor* t) {
     return end == std::string::npos ? std::string{} : name.substr(0, end);
 }
 #endif
+
+static void scatter_rows_lane_major(uint8_t* dst_slice, const uint8_t* src_rows,
+                                    uint32_t r_start, uint32_t nr, uint32_t slice_n, size_t row_bytes) {
+    const size_t n_per_lane = slice_n / kNpuNum;
+    for (uint32_t i = 0; i < nr; ++i) {
+        const uint32_t row = r_start + i;
+        const size_t lane = row % kNpuNum;
+        const size_t s = row / kNpuNum;
+        std::memcpy(dst_slice + (lane * n_per_lane + s) * row_bytes,
+                    src_rows + static_cast<size_t>(i) * row_bytes, row_bytes);
+    }
+}
 
 #ifdef CV84X6_ENABLE_BMLIB
 namespace {
@@ -195,7 +208,10 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
     }
 
     // Bound temporary decoded weights even for vocabulary-sized projections.
-    const uint32_t rows = std::max(1u, (512u * 1024u) / K);
+    uint32_t rows = std::max(1u, (512u * 1024u) / K);
+    if (sliced && sl.lane_major) {
+        rows = align_up(std::max<uint32_t>(kNpuNum, rows), kNpuNum);
+    }
     const uint32_t slice_rows = sliced ? sl.slice_n : N;
     const uint32_t tiles = div_up(slice_rows, rows);
     const size_t jobs = static_cast<size_t>(E) * (N / slice_rows) * tiles;
@@ -238,11 +254,17 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
                                      : w0 + N * p0;
             const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
                                     : meta.q_offset + off;
-            std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
-            if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
             const void* scales = part.has_sym_scale_2b() ? static_cast<const void*>(part.scale_bf16.data())
                                                         : static_cast<const void*>(part.scale_zp.data());
-            std::memcpy(dst + q + r * qb, scales, nr * qb);
+            if (sliced && sl.lane_major) {
+                scatter_rows_lane_major(dst + w0, part.weights.data(), r, nr, sl.slice_n, p0);
+                if (p1) scatter_rows_lane_major(dst + w1, part.weights.data() + nr * p0, r, nr, sl.slice_n, p1);
+                scatter_rows_lane_major(dst + q, static_cast<const uint8_t*>(scales), r, nr, sl.slice_n, qb);
+            } else {
+                std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
+                if (p1) std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
+                std::memcpy(dst + q + r * qb, scales, nr * qb);
+            }
         }
     }, detail::WorkerPool::host_workers());
     ion.flush(base, total);
@@ -289,8 +311,9 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
 #ifdef CV84X6_ENABLE_BMLIB
     if (ggml_is_contiguous(tensor) && !env_flag("CV84X6_NO_DIRECT_PACK") &&
         !env_flag("CV84X6_NO_MMAP_ION")) {
+        const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
         const bool sliced = E > 1u && !ctx->needs_expert_stride && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
-            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced);
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced, want_lm);
         if (pack_mapped_weight(ctx->ion, raw_data, gt, ropts, meta, exp_tot, sliced)) {
             const bool fold = sym_zp && K <= 4096u && !env_flag("CV84X6_NO_G128") &&
                 has_exact_g128_scales(gt, raw_data, ggml_nbytes(tensor), K);
@@ -392,12 +415,13 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
             std::max<size_t>(1u, (12ULL * 1024ULL * 1024ULL) / std::max<size_t>(1u, exp_stride)));
         const uint32_t chunk_e = std::min<uint32_t>(E, std::min<uint32_t>(16u, max_e_for_ram));
         MoeSlicedWeightLayout sl;
+        const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
         const bool use_sliced =
 #ifdef CV84X6_ENABLE_BMLIB
             !ctx->needs_expert_stride &&
 #endif
             !env_flag("CV84X6_MOE_HOST_ROUTE") &&
-            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl);
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl, want_lm);
 #ifndef CV84X6_ENABLE_BMLIB
         meta.host_packed_exps.resize(E);
 #endif
@@ -429,18 +453,32 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
                         for (uint32_t s = 0; s < sl.n_slices; ++s) {
                             uint8_t* w0_dst = w0_chunk.data() +
                                               (static_cast<size_t>(s) * cur_e + le) * sl.w0_exp_stride;
-                            std::memcpy(w0_dst, p0_src + static_cast<size_t>(s) * sl.w0_exp_stride,
-                                        sl.w0_exp_stride);
-                            if (sl.p1_kb > 0) {
-                                uint8_t* w1_dst = w1_chunk.data() +
-                                                  (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
-                                std::memcpy(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
-                                            sl.w1_exp_stride);
-                            }
                             uint8_t* q_dst = q_chunk.data() +
                                              (static_cast<size_t>(s) * cur_e + le) * sl.q_exp_stride;
-                            std::memcpy(q_dst, q_src + static_cast<size_t>(s) * sl.q_exp_stride,
-                                        sl.q_exp_stride);
+                            if (sl.lane_major) {
+                                scatter_rows_lane_major(w0_dst, p0_src + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                                        0, sl.slice_n, sl.slice_n, sl.p0_kb);
+                                if (sl.p1_kb > 0) {
+                                    uint8_t* w1_dst = w1_chunk.data() +
+                                                      (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
+                                    scatter_rows_lane_major(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                            0, sl.slice_n, sl.slice_n, sl.p1_kb);
+                                }
+                                scatter_rows_lane_major(q_dst, q_src + static_cast<size_t>(s) * sl.q_exp_stride,
+                                                        0, sl.slice_n, sl.slice_n,
+                                                        static_cast<size_t>(sl.ng) * sl.q_elem_bytes);
+                            } else {
+                                std::memcpy(w0_dst, p0_src + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                            sl.w0_exp_stride);
+                                if (sl.p1_kb > 0) {
+                                    uint8_t* w1_dst = w1_chunk.data() +
+                                                      (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
+                                    std::memcpy(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                sl.w1_exp_stride);
+                                }
+                                std::memcpy(q_dst, q_src + static_cast<size_t>(s) * sl.q_exp_stride,
+                                            sl.q_exp_stride);
+                            }
                         }
 #ifndef CV84X6_ENABLE_BMLIB
                         meta.host_packed_exps[e] = std::move(packed);

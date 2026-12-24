@@ -296,6 +296,77 @@ DmaTensorDesc make_s2l_weight(uint32_t tn, uint32_t tk_bytes, uint32_t K_bytes,
     return d;
 }
 
+DmaTensorDesc make_s2l_weight_lane_major(uint32_t tn, uint32_t slice_n, uint32_t K_bytes,
+                                         uint8_t tag_w, uint64_t off_w,
+                                         uint32_t n_off, uint32_t dst_lmem) {
+    assert((tn % kNpuNum) == 0 && (slice_n % kNpuNum) == 0 && (n_off % kNpuNum) == 0);
+    assert((K_bytes % kEuBytes) == 0);
+    const uint32_t row_u32 = K_bytes / 4u;
+    const uint32_t w_u32 = (tn / kNpuNum) * row_u32;
+    const uint32_t src_cstr_u32 = (slice_n / kNpuNum) * row_u32;
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = DmaFormat::Int32;
+    d.src_nsize = 1;
+    d.src_csize = kNpuNum;
+    d.src_hsize = 1;
+    d.src_wsize = static_cast<uint16_t>(w_u32);
+    d.src_nstride = kNpuNum * src_cstr_u32;
+    d.src_cstride = src_cstr_u32;
+    d.src_hstride = src_cstr_u32;
+    d.src_wstride = 1;
+
+    d.dst_nsize = 1;
+    d.dst_csize = kNpuNum;
+    d.dst_hsize = 1;
+    d.dst_wsize = static_cast<uint16_t>(w_u32);
+    d.dst_nstride = w_u32;
+    d.dst_cstride = w_u32;
+    d.dst_hstride = w_u32;
+    d.dst_wstride = 1;
+
+    const uint64_t byte_off = static_cast<uint64_t>(n_off / kNpuNum) * K_bytes;
+    d.src_addr = make_tagged_addr(tag_w, off_w + byte_off);
+    d.dst_addr = make_lmem_dma_addr(dst_lmem);
+    return d;
+}
+
+DmaTensorDesc make_s2l_scale_zp_lane_major(uint32_t tn, uint32_t slice_n, uint32_t ng_total,
+                                           uint8_t tag_q, uint64_t off_q,
+                                           uint32_t n_off, uint32_t dst_lmem,
+                                           uint16_t sym_zp_bf16 = 0) {
+    assert((tn % kNpuNum) == 0 && (slice_n % kNpuNum) == 0 && (n_off % kNpuNum) == 0);
+    const bool sym2b = (sym_zp_bf16 != 0);
+    const uint32_t w_elems = (tn / kNpuNum) * ng_total;
+    const uint32_t src_cstr = (slice_n / kNpuNum) * ng_total;
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = sym2b ? DmaFormat::Int16 : DmaFormat::Int32;
+    d.src_nsize = 1;
+    d.src_csize = kNpuNum;
+    d.src_hsize = 1;
+    d.src_wsize = static_cast<uint16_t>(w_elems);
+    d.src_nstride = kNpuNum * src_cstr;
+    d.src_cstride = src_cstr;
+    d.src_hstride = src_cstr;
+    d.src_wstride = 1;
+
+    d.dst_nsize = 1;
+    d.dst_csize = kNpuNum;
+    d.dst_hsize = 1;
+    d.dst_wsize = static_cast<uint16_t>(w_elems);
+    d.dst_nstride = w_elems;
+    d.dst_cstride = w_elems;
+    d.dst_hstride = w_elems;
+    d.dst_wstride = 1;
+
+    const uint64_t elem_b = sym2b ? 2ULL : 4ULL;
+    const uint64_t byte_off = static_cast<uint64_t>(n_off / kNpuNum) * ng_total * elem_b;
+    d.src_addr = make_tagged_addr(tag_q, off_q + byte_off);
+    d.dst_addr = make_lmem_dma_addr(dst_lmem);
+    return d;
+}
+
 DmaTensorDesc make_s2l_scale_zp(uint32_t tn, uint32_t ng_tile, uint32_t ng_total,
                                 uint8_t tag_q, uint64_t off_q,
                                 uint32_t n_off, uint32_t grp_off,
@@ -1030,12 +1101,16 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t w_n_base = cfg.weight_per_core_sliced ? 0u : n_base;
 
         if (single_k) {
+            const uint32_t lm_sn = cfg.weight_lane_major_slice_n;
             // Fast double-buffered N-tile pipeline (K fits completely in LMEM!)
             if (tiling.preload_all_scale_zp) {
                 st.emit_dma_tensor(
-                    make_s2l_scale_zp(n_len, ng_total, ng_total,
-                                      cfg.tag_scale_zp, core_q_off,
-                                      w_n_base, 0, lmem.q_addr[0], cfg.sym_zp_bf16),
+                    lm_sn ? make_s2l_scale_zp_lane_major(n_len, lm_sn, ng_total,
+                                                         cfg.tag_scale_zp, core_q_off,
+                                                         w_n_base, lmem.q_addr[0], cfg.sym_zp_bf16)
+                          : make_s2l_scale_zp(n_len, ng_total, ng_total,
+                                              cfg.tag_scale_zp, core_q_off,
+                                              w_n_base, 0, lmem.q_addr[0], cfg.sym_zp_bf16),
                     PatchRole::ScaleZp, PatchRole::None, cfg.patch_slot_id);
             }
 
@@ -1062,23 +1137,33 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
                     uint32_t buf = t_idx & 1u;
                     st.emit_dma_tensor(
-                        make_s2l_weight(tn, K_p0, K_p0,
-                                        cfg.tag_weight, core_w_off,
-                                        w_n_base + local_n_off, 0, lmem.w_addr[buf]),
+                        lm_sn ? make_s2l_weight_lane_major(tn, lm_sn, K_p0,
+                                                           cfg.tag_weight, core_w_off,
+                                                           w_n_base + local_n_off, lmem.w_addr[buf])
+                              : make_s2l_weight(tn, K_p0, K_p0,
+                                                cfg.tag_weight, core_w_off,
+                                                w_n_base + local_n_off, 0, lmem.w_addr[buf]),
                         PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
                     if (K_p1 > 0) {
                         st.emit_dma_tensor(
-                            make_s2l_weight(tn, K_p1, K_p1,
-                                            cfg.tag_weight, core_whi_off,
-                                            w_n_base + local_n_off, 0, lmem.w_hi_addr[buf]),
+                            lm_sn ? make_s2l_weight_lane_major(tn, lm_sn, K_p1,
+                                                               cfg.tag_weight, core_whi_off,
+                                                               w_n_base + local_n_off, lmem.w_hi_addr[buf])
+                                  : make_s2l_weight(tn, K_p1, K_p1,
+                                                    cfg.tag_weight, core_whi_off,
+                                                    w_n_base + local_n_off, 0, lmem.w_hi_addr[buf]),
                             PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
                     }
                     if (!tiling.preload_all_scale_zp) {
                         st.emit_dma_tensor(
-                            make_s2l_scale_zp(tn, ng_total, ng_total,
-                                              cfg.tag_scale_zp, core_q_off,
-                                              w_n_base + local_n_off, 0, lmem.q_addr[buf],
-                                              cfg.sym_zp_bf16),
+                            lm_sn ? make_s2l_scale_zp_lane_major(tn, lm_sn, ng_total,
+                                                                 cfg.tag_scale_zp, core_q_off,
+                                                                 w_n_base + local_n_off, lmem.q_addr[buf],
+                                                                 cfg.sym_zp_bf16)
+                                  : make_s2l_scale_zp(tn, ng_total, ng_total,
+                                                      cfg.tag_scale_zp, core_q_off,
+                                                      w_n_base + local_n_off, 0, lmem.q_addr[buf],
+                                                      cfg.sym_zp_bf16),
                             PatchRole::ScaleZp, PatchRole::None, cfg.patch_slot_id);
                     }
                 };
@@ -2067,22 +2152,30 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                     make_s2l_x(tm, cfg.K, cfg.K, cfg.tag_input, cfg.offset_input, m_off, 0, lmem.x_addr));
             }
 
+            const uint32_t g_lm = cfg.gate_lane_major_slice_n;
+            const uint32_t u_lm = cfg.up_lane_major_slice_n;
             auto load_gate = [&](uint32_t t_idx) {
                 uint32_t local_n = t_idx * chosen_tn;
                 uint32_t tn = std::min(chosen_tn, n_len - local_n);
                 st.emit_dma_tensor(
-                    make_s2l_weight(tn, gate_p0, gate_p0, cfg.tag_weight, core_gw,
-                                    w_n_base + local_n, 0, lmem.w_addr[0]),
+                    g_lm ? make_s2l_weight_lane_major(tn, g_lm, gate_p0, cfg.tag_weight, core_gw,
+                                                      w_n_base + local_n, lmem.w_addr[0])
+                         : make_s2l_weight(tn, gate_p0, gate_p0, cfg.tag_weight, core_gw,
+                                           w_n_base + local_n, 0, lmem.w_addr[0]),
                     PatchRole::Weight, PatchRole::None, cfg.slot_gate);
                 if (gate_p1 > 0) {
                     st.emit_dma_tensor(
-                        make_s2l_weight(tn, gate_p1, gate_p1, cfg.tag_weight, core_gwhi,
-                                        w_n_base + local_n, 0, lmem.whi_addr[0]),
+                        g_lm ? make_s2l_weight_lane_major(tn, g_lm, gate_p1, cfg.tag_weight, core_gwhi,
+                                                          w_n_base + local_n, lmem.whi_addr[0])
+                             : make_s2l_weight(tn, gate_p1, gate_p1, cfg.tag_weight, core_gwhi,
+                                               w_n_base + local_n, 0, lmem.whi_addr[0]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_gate);
                 }
                 st.emit_dma_tensor(
-                    make_s2l_scale_zp(tn, ng_total, ng_total, cfg.tag_scale_zp, core_gq,
-                                      w_n_base + local_n, 0, lmem.q_addr[0], cfg.gate_sym_zp_bf16),
+                    g_lm ? make_s2l_scale_zp_lane_major(tn, g_lm, ng_total, cfg.tag_scale_zp, core_gq,
+                                                        w_n_base + local_n, lmem.q_addr[0], cfg.gate_sym_zp_bf16)
+                         : make_s2l_scale_zp(tn, ng_total, ng_total, cfg.tag_scale_zp, core_gq,
+                                             w_n_base + local_n, 0, lmem.q_addr[0], cfg.gate_sym_zp_bf16),
                     PatchRole::ScaleZp, PatchRole::None, cfg.slot_gate);
             };
 
@@ -2092,18 +2185,24 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                 uint32_t local_n = t_idx * chosen_tn;
                 uint32_t tn = std::min(chosen_tn, n_len - local_n);
                 st.emit_dma_tensor(
-                    make_s2l_weight(tn, up_p0, up_p0, tag_up_w, core_uw,
-                                    w_n_base + local_n, 0, lmem.w_addr[1]),
+                    u_lm ? make_s2l_weight_lane_major(tn, u_lm, up_p0, tag_up_w, core_uw,
+                                                      w_n_base + local_n, lmem.w_addr[1])
+                         : make_s2l_weight(tn, up_p0, up_p0, tag_up_w, core_uw,
+                                           w_n_base + local_n, 0, lmem.w_addr[1]),
                     PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 if (up_p1 > 0) {
                     st.emit_dma_tensor(
-                        make_s2l_weight(tn, up_p1, up_p1, tag_up_w, core_uwhi,
-                                        w_n_base + local_n, 0, lmem.whi_addr[1]),
+                        u_lm ? make_s2l_weight_lane_major(tn, u_lm, up_p1, tag_up_w, core_uwhi,
+                                                          w_n_base + local_n, lmem.whi_addr[1])
+                             : make_s2l_weight(tn, up_p1, up_p1, tag_up_w, core_uwhi,
+                                               w_n_base + local_n, 0, lmem.whi_addr[1]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 }
                 st.emit_dma_tensor(
-                    make_s2l_scale_zp(tn, ng_total, ng_total, tag_up_q, core_uq,
-                                      w_n_base + local_n, 0, lmem.q_addr[1], cfg.up_sym_zp_bf16),
+                    u_lm ? make_s2l_scale_zp_lane_major(tn, u_lm, ng_total, tag_up_q, core_uq,
+                                                        w_n_base + local_n, lmem.q_addr[1], cfg.up_sym_zp_bf16)
+                         : make_s2l_scale_zp(tn, ng_total, ng_total, tag_up_q, core_uq,
+                                             w_n_base + local_n, 0, lmem.q_addr[1], cfg.up_sym_zp_bf16),
                     PatchRole::ScaleZp, PatchRole::None, cfg.slot_up);
             };
 

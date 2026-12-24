@@ -49,6 +49,7 @@ struct Dq2MatMulConfig {
 
     // Optional per-core N-sliced weight addressing (for MoE expert-major sliced tensors)
     bool weight_per_core_sliced = false; // If true: core c reads from offset_* + c*core_stride + local_n
+    uint32_t weight_lane_major_slice_n = 0; // >0: each slice is stored [16, (slice_n/16)*row_bytes] (single-K)
     uint64_t weight_core_stride = 0;
     uint64_t weight_hi_core_stride = 0;
     uint64_t scale_core_stride = 0;
@@ -147,6 +148,8 @@ struct Dq2FusedSwiGluConfig {
 
     // Optional per-core N-sliced weight addressing (for MoE expert-major sliced tensors)
     bool weight_per_core_sliced = false;
+    uint32_t gate_lane_major_slice_n = 0; // >0: gate slice is stored [16, (slice_n/16)*row_bytes]
+    uint32_t up_lane_major_slice_n = 0;   // >0: up slice is stored [16, (slice_n/16)*row_bytes]
     uint64_t gate_w_core_stride = 0;
     uint64_t gate_whi_core_stride = 0;
     uint64_t gate_q_core_stride = 0;

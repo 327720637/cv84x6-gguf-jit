@@ -124,21 +124,54 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
                         uint8_t* q_dst = hp.has_sym_scale_2b()
                                              ? reinterpret_cast<uint8_t*>(hp.scale_bf16.data())
                                              : reinterpret_cast<uint8_t*>(hp.scale_zp.data());
-                        for (uint32_t s = 0; s < sl.n_slices; ++s) {
-                            bctx->ion.download(p0_dst + static_cast<size_t>(s) * sl.w0_exp_stride,
-                                               sl.w0_exp_stride,
-                                               static_cast<size_t>(sl.w0_base + static_cast<uint64_t>(s) * sl.w0_slice_stride +
-                                                                   static_cast<uint64_t>(e) * sl.w0_exp_stride));
-                            if (sl.p1_kb > 0) {
-                                bctx->ion.download(p1_dst + static_cast<size_t>(s) * sl.w1_exp_stride,
-                                                   sl.w1_exp_stride,
-                                                   static_cast<size_t>(sl.w1_base + static_cast<uint64_t>(s) * sl.w1_slice_stride +
-                                                                       static_cast<uint64_t>(e) * sl.w1_exp_stride));
+                        auto unpermute_lane_major = [&](uint8_t* dst_rows, const uint8_t* src_lm,
+                                                        uint32_t slice_n, size_t row_b) {
+                            const size_t n_per_lane = slice_n / kNpuNum;
+                            for (uint32_t row = 0; row < slice_n; ++row) {
+                                const size_t lane = row % kNpuNum;
+                                const size_t s_idx = row / kNpuNum;
+                                std::memcpy(dst_rows + static_cast<size_t>(row) * row_b,
+                                            src_lm + (lane * n_per_lane + s_idx) * row_b, row_b);
                             }
-                            bctx->ion.download(q_dst + static_cast<size_t>(s) * sl.q_exp_stride,
-                                               sl.q_exp_stride,
-                                               static_cast<size_t>(sl.q_base + static_cast<uint64_t>(s) * sl.q_slice_stride +
-                                                                   static_cast<uint64_t>(e) * sl.q_exp_stride));
+                        };
+                        std::vector<uint8_t> tmp_lm;
+                        for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                            const size_t w0_off = static_cast<size_t>(sl.w0_base + static_cast<uint64_t>(s) * sl.w0_slice_stride +
+                                                                      static_cast<uint64_t>(e) * sl.w0_exp_stride);
+                            if (sl.lane_major) {
+                                tmp_lm.resize(sl.w0_exp_stride);
+                                bctx->ion.download(tmp_lm.data(), sl.w0_exp_stride, w0_off);
+                                unpermute_lane_major(p0_dst + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                                     tmp_lm.data(), sl.slice_n, sl.p0_kb);
+                            } else {
+                                bctx->ion.download(p0_dst + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                                   sl.w0_exp_stride, w0_off);
+                            }
+                            if (sl.p1_kb > 0) {
+                                const size_t w1_off = static_cast<size_t>(sl.w1_base + static_cast<uint64_t>(s) * sl.w1_slice_stride +
+                                                                          static_cast<uint64_t>(e) * sl.w1_exp_stride);
+                                if (sl.lane_major) {
+                                    tmp_lm.resize(sl.w1_exp_stride);
+                                    bctx->ion.download(tmp_lm.data(), sl.w1_exp_stride, w1_off);
+                                    unpermute_lane_major(p1_dst + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                         tmp_lm.data(), sl.slice_n, sl.p1_kb);
+                                } else {
+                                    bctx->ion.download(p1_dst + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                       sl.w1_exp_stride, w1_off);
+                                }
+                            }
+                            const size_t q_off = static_cast<size_t>(sl.q_base + static_cast<uint64_t>(s) * sl.q_slice_stride +
+                                                                     static_cast<uint64_t>(e) * sl.q_exp_stride);
+                            if (sl.lane_major) {
+                                tmp_lm.resize(sl.q_exp_stride);
+                                bctx->ion.download(tmp_lm.data(), sl.q_exp_stride, q_off);
+                                unpermute_lane_major(q_dst + static_cast<size_t>(s) * sl.q_exp_stride,
+                                                     tmp_lm.data(), sl.slice_n,
+                                                     static_cast<size_t>(sl.ng) * sl.q_elem_bytes);
+                            } else {
+                                bctx->ion.download(q_dst + static_cast<size_t>(s) * sl.q_exp_stride,
+                                                   sl.q_exp_stride, q_off);
+                            }
                         }
                     } else {
                         const uint64_t eo = static_cast<uint64_t>(e) * rmeta.expert_stride;

@@ -147,6 +147,7 @@ struct MoeSlicedWeightLayout {
     uint64_t q_exp_stride = 0;    // slice_n * ng * q_elem_bytes
 
     uint64_t total_bytes = 0;     // align4096 total ION size
+    bool lane_major = false;      // True: each [E] slice is stored [16, (slice_n/16) * row_bytes] for 16-lane bursts
 
     bool enabled() const { return n_slices > 0; }
 };
@@ -155,7 +156,8 @@ struct MoeSlicedWeightLayout {
 bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
                                    uint32_t weight_bits, uint32_t group_size,
                                    uint16_t sym_zp_bf16,
-                                   MoeSlicedWeightLayout& out);
+                                   MoeSlicedWeightLayout& out,
+                                   bool lane_major = false);
 
 // On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1..8):
 //   Single-token decode consumes selections on chip. CB reads them to bucket experts.
@@ -197,6 +199,11 @@ struct MoeRouterTopKConfig {
     uint32_t index_scale = 1; // Scale selected IDs only after selection for strided gather views.
     bool compensated_norm = false; // Match routes previously normalized by FP64 host accumulation.
     uint32_t M = 1; // Each row owns E scores and K EU-aligned index and weight slots.
+    // Optional 2-chip hardware C2C sharded router: each rank computes E/2 experts and
+    // exchanges half-scores bit-exactly over C2C before Core 0 Top-K (requires M == 1, E even, BF16 weights).
+    uint32_t router_shard_count = 1;
+    uint32_t router_shard_rank = 0;
+    uint32_t* router_c2c_seq = nullptr;
 };
 
 uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
