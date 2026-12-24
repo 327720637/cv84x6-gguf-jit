@@ -985,13 +985,13 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         partition_cores(E, num_cores, e_start, e_len, /*prefer_multiple_16=*/true);
         const uint32_t max_e = *std::max_element(e_len, e_len + num_cores);
 
-        // Choose tk & tn that fit easily in 256 KiB/lane
+        // Choose tk & tn that fit easily in 256 KiB/lane; prefer >=2 N-tiles/core for ping-pong overlap!
         uint32_t tk = K;
         while (tk > 2048u && (tk % 2u) == 0) tk /= 2u;
         if (cfg.weight_is_quantized && (cfg.weight_bits == 5u || cfg.weight_bits == 6u)) {
             tk = std::max(256u, (tk / 256u) * 256u);
         }
-        uint32_t tn = std::min<uint32_t>(max_e, 64u);
+        uint32_t tn = (tk == K && max_e >= 64u) ? 32u : std::min<uint32_t>(max_e, 64u);
         auto calc_dec_lmem = [&](uint32_t t_n, uint32_t t_k) {
             uint32_t cur = 0;
             cur += lmem_bytes(1u, t_k, TiuPrec::Bf16); // x
@@ -1007,7 +1007,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                 cur += 2u * align64(div_up(t_n, kNpuNum) * (t_k / cfg.group_size) * 4u);
                 cur += lmem_bytes(t_n, t_k, TiuPrec::Bf16); // dq
             }
-            cur += lmem_bytes(t_n, 1u, TiuPrec::Fp32); // yt_acc
+            cur += 2u * lmem_bytes(t_n, 1u, TiuPrec::Fp32); // yt_acc[2]
             if (t_k < K) cur += lmem_bytes(t_n, 1u, TiuPrec::Fp32); // yt_part
             if (do_sigmoid) cur += 4u * lmem_bytes(t_n, 1u, TiuPrec::Fp32);
             return cur;
@@ -1037,7 +1037,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
             q_lmem[1] = cur; cur += q_one;
             dq_lmem = cur; cur += lmem_bytes(tn, tk, TiuPrec::Bf16);
         }
-        const uint32_t yt_acc = cur; cur += lmem_bytes(tn, 1u, TiuPrec::Fp32);
+        const uint32_t yt_one = lmem_bytes(tn, 1u, TiuPrec::Fp32);
+        const uint32_t yt_acc[2] = {cur, cur + yt_one}; cur += 2u * yt_one;
         const uint32_t yt_part = (tk < K) ? cur : 0u;
         if (tk < K) cur += lmem_bytes(tn, 1u, TiuPrec::Fp32);
         uint32_t sig_t[4] = {0, 0, 0, 0};
@@ -1052,6 +1053,85 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
             const uint32_t n_base = e_start[c];
             const uint32_t n_len = e_len[c];
             if (n_len == 0) continue;
+
+            if (tk == K) {
+                // Single-K fast path: load X once + double-buffered ping-pong over N-tiles!
+                const uint32_t num_tiles = div_up(n_len, tn);
+                st.emit_dma_tensor(
+                    make_s2l_2d(1u, K, K, DmaFormat::Bf16, cfg.tag_input, cfg.offset_input, x_lmem),
+                    PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+
+                auto load_rt_tile = [&](uint32_t t_idx) {
+                    const uint32_t ln = t_idx * tn;
+                    const uint32_t cur_tn = std::min(tn, n_len - ln);
+                    const uint32_t n_abs = n_base + ln;
+                    const uint32_t buf = t_idx & 1u;
+                    if (cfg.weight_is_quantized) {
+                        st.emit_dma_tensor(
+                            make_s2l_2d(cur_tn, p0_k, p0_k, DmaFormat::Int8,
+                                        cfg.tag_weight,
+                                        cfg.offset_weight + static_cast<uint64_t>(n_abs) * p0_k,
+                                        w_lmem[buf]),
+                            PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
+                        if (p1_k > 0) {
+                            st.emit_dma_tensor(
+                                make_s2l_2d(cur_tn, p1_k, p1_k, DmaFormat::Int8,
+                                            cfg.tag_weight,
+                                            p1_off + static_cast<uint64_t>(n_abs) * p1_k,
+                                            whi_lmem[buf]),
+                                PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
+                        }
+                        st.emit_dma_tensor(
+                            make_s2l_scale_zp(cur_tn, ng_total, ng_total,
+                                              cfg.tag_scale_zp, cfg.offset_scale_zp,
+                                              n_abs, 0u, q_lmem[buf], cfg.sym_zp_bf16),
+                            PatchRole::ScaleZp, PatchRole::None, cfg.patch_slot_id);
+                    } else {
+                        st.emit_dma_tensor(
+                            make_s2l_2d(cur_tn, K, K, DmaFormat::Bf16,
+                                        cfg.tag_weight,
+                                        cfg.offset_weight + static_cast<uint64_t>(n_abs) * K * 2ULL,
+                                        w_lmem[buf]),
+                            PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
+                    }
+                };
+                auto store_rt_tile = [&](uint32_t t_idx) {
+                    const uint32_t ln = t_idx * tn;
+                    const uint32_t cur_tn = std::min(tn, n_len - ln);
+                    const uint32_t n_abs = n_base + ln;
+                    const uint32_t buf = t_idx & 1u;
+                    st.emit_dma_tensor(
+                        make_l2s_2d(cur_tn, 1u, 1u, DmaFormat::Fp32, yt_acc[buf],
+                                    cfg.tag_output, cfg.offset_output + static_cast<uint64_t>(n_abs) * 4ULL),
+                        PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+                };
+
+                load_rt_tile(0u);
+                for (uint32_t t = 0; t < num_tiles; ++t) {
+                    const uint32_t ln = t * tn;
+                    const uint32_t cur_tn = std::min(tn, n_len - ln);
+                    const uint32_t buf = t & 1u;
+                    st.parallel_begin();
+                    if (t + 1u < num_tiles) load_rt_tile(t + 1u);
+                    if (t > 0u) store_rt_tile(t - 1u);
+                    uint32_t w_use = w_lmem[buf];
+                    if (cfg.weight_is_quantized) {
+                        emit_dequant_weight_tile_lmem(st, cur_tn, K, cfg.group_size,
+                                                      cfg.weight_bits, false,
+                                                      w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
+                                                      cfg.sym_zp_bf16);
+                        w_use = dq_lmem;
+                    }
+                    st.emit_mm2(make_mm2_nt(cur_tn, K, 1u, w_use, x_lmem, yt_acc[buf], false, TiuPrec::Fp32));
+                    if (do_sigmoid) {
+                        emit_lmem_fp32_sigmoid(st, cur_tn, 1u, yt_acc[buf], yt_acc[buf],
+                                               sig_t[0], sig_t[1], sig_t[2], sig_t[3]);
+                    }
+                    st.parallel_end();
+                }
+                store_rt_tile(num_tiles - 1u);
+                continue;
+            }
 
             for (uint32_t local_n = 0; local_n < n_len; local_n += tn) {
                 const uint32_t cur_tn = std::min(tn, n_len - local_n);
@@ -1107,21 +1187,21 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                     }
 
                     if (is_first_k) {
-                        st.emit_mm2(make_mm2_nt(cur_tn, cur_tk, 1u, w_use, x_lmem, yt_acc, false, TiuPrec::Fp32));
+                        st.emit_mm2(make_mm2_nt(cur_tn, cur_tk, 1u, w_use, x_lmem, yt_acc[0], false, TiuPrec::Fp32));
                     } else {
                         st.emit_mm2(make_mm2_nt(cur_tn, cur_tk, 1u, w_use, x_lmem, yt_part, false, TiuPrec::Fp32));
-                        emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_tn, 1u, yt_acc, yt_acc, yt_part);
+                        emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_tn, 1u, yt_acc[0], yt_acc[0], yt_part);
                     }
                 }
 
                 if (do_sigmoid) {
-                    emit_lmem_fp32_sigmoid(st, cur_tn, 1u, yt_acc, yt_acc,
+                    emit_lmem_fp32_sigmoid(st, cur_tn, 1u, yt_acc[0], yt_acc[0],
                                            sig_t[0], sig_t[1], sig_t[2], sig_t[3]);
                 }
 
                 // Direct contiguous L2S from [1, cur_tn, 1, 1] F32 -> DDR [cur_tn] F32!
                 st.emit_dma_tensor(
-                    make_l2s_2d(cur_tn, 1u, 1u, DmaFormat::Fp32, yt_acc,
+                    make_l2s_2d(cur_tn, 1u, 1u, DmaFormat::Fp32, yt_acc[0],
                                 cfg.tag_output, cfg.offset_output + static_cast<uint64_t>(n_abs) * 4ULL),
                     PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
             }
@@ -2269,7 +2349,16 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t yt_f32 = pcur;  pcur += lmem_bytes(chosen_tn, 1u, TiuPrec::Fp32);
 
         uint32_t sg_xbf = 0, sg_xf = 0, sg_wf = 0, sg_part = 0, sg_t0 = 0, sg_t1 = 0, sg_t2 = 0, sg_t3 = 0;
-        uint32_t scur = work_base;
+        const uint32_t sg_need = (cfg.has_shared_expert && cfg.has_shared_gate)
+                                     ? (lmem_bytes(1u, sg_tk, TiuPrec::Bf16) +
+                                        2u * lmem_bytes(1u, sg_tk, TiuPrec::Fp32) +
+                                        5u * lmem_bytes(1u, 1u, TiuPrec::Fp32))
+                                     : 0u;
+        // When single-chunk shared gate fits cleanly after Phase 2 pipe buffers, place it
+        // non-overlapping so its entire BDC compute + hidden cast + lane_bcast overlap with load_p2_w(jobs[0])!
+        const bool overlap_shexp_gate =
+            (cfg.has_shared_expert && cfg.has_shared_gate && H <= sg_tk && pcur + sg_need <= kLaneSize);
+        uint32_t scur = overlap_shexp_gate ? pcur : work_base;
         if (cfg.has_shared_expert && cfg.has_shared_gate) {
             sg_xbf = scur;  scur += lmem_bytes(1u, sg_tk, TiuPrec::Bf16);
             sg_xf = scur;   scur += lmem_bytes(1u, sg_tk, TiuPrec::Fp32);
@@ -2391,7 +2480,29 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
             };
 
             // Prologue: prefetch W_down(job 0) into buf 0
+            // Overlap load_p2_w(jobs[0]) with hidden cast + ws_eu_bc + inline shared gate BDC compute!
+            st.parallel_begin();
             load_p2_w(jobs[0], 0);
+            if (cfg.fuse_residual_add) {
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, n_len, 1u, acc_t_f32, res_t_bf);
+            } else {
+                emit_ar_zero_f32(st, n_len, 1u, acc_t_f32);
+            }
+            if (overlap_shexp_gate) {
+                if (cfg.shared_gate_bf16) {
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, H, sg_wf, sg_xf);
+                }
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, H, sg_xf, sg_xbf);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, 1u, H, sg_xf, sg_xf, sg_wf);
+                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1u, H,
+                              ws_eu_row + n_slots * kEuBytes, sg_xf);
+                emit_lmem_fp32_sigmoid(st, 1u, 1u, ws_eu_row + n_slots * kEuBytes,
+                                       ws_eu_row + n_slots * kEuBytes, sg_t0, sg_t1, sg_t2, sg_t3);
+                emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
+            } else if (!(cfg.has_shared_expert && cfg.has_shared_gate)) {
+                emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
+            }
+            st.parallel_end();
             for (size_t j = 0; j < jobs.size(); ++j) {
                 const auto& jb = jobs[j];
                 const uint32_t buf = static_cast<uint32_t>(j & 1u);
@@ -3680,7 +3791,16 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t yt_f32 = pcur;  pcur += lmem_bytes(chosen_tn, 1u, TiuPrec::Fp32);
 
         uint32_t sg_xbf = 0, sg_xf = 0, sg_wf = 0, sg_part = 0, sg_t0 = 0, sg_t1 = 0, sg_t2 = 0, sg_t3 = 0;
-        uint32_t scur = work_base;
+        const uint32_t sg_need = (cfg.has_shared_expert && cfg.has_shared_gate)
+                                     ? (lmem_bytes(1u, sg_tk, TiuPrec::Bf16) +
+                                        2u * lmem_bytes(1u, sg_tk, TiuPrec::Fp32) +
+                                        5u * lmem_bytes(1u, 1u, TiuPrec::Fp32))
+                                     : 0u;
+        // When single-chunk shared gate fits cleanly after Phase 2 pipe buffers, place it
+        // non-overlapping so its entire BDC compute + hidden cast + lane_bcast overlap with load_p2_w(jobs[0])!
+        const bool overlap_shexp_gate =
+            (cfg.has_shared_expert && cfg.has_shared_gate && H <= sg_tk && pcur + sg_need <= kLaneSize);
+        uint32_t scur = overlap_shexp_gate ? pcur : work_base;
         if (cfg.has_shared_expert && cfg.has_shared_gate) {
             sg_xbf = scur;  scur += lmem_bytes(1u, sg_tk, TiuPrec::Bf16);
             sg_xf = scur;   scur += lmem_bytes(1u, sg_tk, TiuPrec::Fp32);
@@ -3711,21 +3831,27 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             const uint32_t n_len = core_n_len[c];
             if (n_len == 0) continue;
 
-            // 1. Load top_idx_eu + top_w_eu in 2 tiny bursts + optional inline shared gate!
+            // 1. Load top_idx_eu + top_w_eu in 2 tiny bursts (+ optional inline shared gate!)
             st.emit_dma_tensor(make_s2l_2d(1u, n_slots * 8u, n_slots * 8u, DmaFormat::Int32,
                                            cfg.tag_routing, cfg.offset_top_idx_eu, idx_lmem));
             st.emit_dma_tensor(make_s2l_2d(1u, n_slots * 8u, n_slots * 8u, DmaFormat::Fp32,
                                            cfg.tag_routing, cfg.offset_top_w_eu, ws_eu_row));
-            if (cfg.has_shared_expert && cfg.has_shared_gate) {
+            if (cfg.has_shared_expert && cfg.has_shared_gate && !overlap_shexp_gate) {
                 emit_inline_shexp_gate_m1(st, H, cfg.tag_act, cfg.offset_norm_x,
                                           cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp, cfg.shared_gate_bf16,
                                           sg_tk, sg_xbf, sg_xf, sg_wf,
                                           ws_eu_row + n_slots * kEuBytes,
                                           sg_part, sg_t0, sg_t1, sg_t2, sg_t3);
+                emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
+            } else if (overlap_shexp_gate) {
+                // Prefetch tiny norm_x + gate_inp now; overlap ALL BDC compute with load_p2_w(jobs[0])!
+                st.emit_dma_tensor(make_s2l_2d(1u, H, H, DmaFormat::Bf16, cfg.tag_act, cfg.offset_norm_x, sg_xbf));
+                st.emit_dma_tensor(make_s2l_2d(1u, H, H, cfg.shared_gate_bf16 ? DmaFormat::Bf16 : DmaFormat::Fp32,
+                                               cfg.tag_shexp_weights, cfg.offset_shexp_gate_inp,
+                                               cfg.shared_gate_bf16 ? sg_xf : sg_wf));
             }
-            emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
 
-            // 2. Preload ALL x_swiglu[0..k-1] (+ shexp_swiglu) & init acc_t_f32 from hidden
+            // 2. Preload ALL x_swiglu[0..k-1] (+ shexp_swiglu) & hidden residual
             if (preload_all_x) {
                 st.emit_dma_tensor(make_s2l_2d(1u, n_slots * cfg.ffn_exp_size,
                                                n_slots * cfg.ffn_exp_size, DmaFormat::Bf16,
@@ -3741,9 +3867,6 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                                cfg.tag_act,
                                                cfg.offset_hidden + static_cast<uint64_t>(n_base) * 2ULL,
                                                res_t_bf));
-                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, n_len, 1u, acc_t_f32, res_t_bf);
-            } else {
-                emit_ar_zero_f32(st, n_len, 1u, acc_t_f32);
             }
 
             // 3. Build flat cross-expert DownProj job queue
@@ -3816,7 +3939,29 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 }
             };
 
+            // Overlap load_p2_w(jobs[0]) with hidden cast + ws_eu_bc + inline shared gate BDC compute!
+            st.parallel_begin();
             load_p2_w(jobs[0], 0);
+            if (cfg.fuse_residual_add) {
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, n_len, 1u, acc_t_f32, res_t_bf);
+            } else {
+                emit_ar_zero_f32(st, n_len, 1u, acc_t_f32);
+            }
+            if (overlap_shexp_gate) {
+                if (cfg.shared_gate_bf16) {
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, H, sg_wf, sg_xf);
+                }
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, H, sg_xf, sg_xbf);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, 1u, H, sg_xf, sg_xf, sg_wf);
+                emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, 1u, H,
+                              ws_eu_row + n_slots * kEuBytes, sg_xf);
+                emit_lmem_fp32_sigmoid(st, 1u, 1u, ws_eu_row + n_slots * kEuBytes,
+                                       ws_eu_row + n_slots * kEuBytes, sg_t0, sg_t1, sg_t2, sg_t3);
+                emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
+            } else if (!(cfg.has_shared_expert && cfg.has_shared_gate)) {
+                emit_lane_bcast_f32(st, n_ws_entries * 8u, ws_eu_bc, ws_eu_row);
+            }
+            st.parallel_end();
             for (size_t j = 0; j < jobs.size(); ++j) {
                 const auto& jb = jobs[j];
                 const uint32_t buf = static_cast<uint32_t>(j & 1u);

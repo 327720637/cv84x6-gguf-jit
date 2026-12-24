@@ -1779,6 +1779,60 @@ TEST_CASE(generic_geglu_4norm_ple_vnorm_softcap_jit) {
     }
 }
 
+TEST_CASE(splitk_decode_gqa_attention_shards_across_idle_cores) {
+    // 1-KV-head (4-way Split-K, TP=2 Qwen3.6/Qwen4) and 2-KV-head (2-way Split-K, 1-chip)
+    for (uint32_t n_kv : {1u, 2u}) {
+        const uint32_t n_heads = n_kv * 8u;
+        const uint32_t D = 256u;
+        const NeuronLayout nl = plan_neuron_layout(1u, 2048u, 512u, n_heads, n_kv, D, /*attn_output_gate=*/true);
+        ASSERT_TRUE(nl.fa_splitk != UINT64_MAX);
+        ASSERT_TRUE(nl.fa_splitk < nl.total_bytes);
+
+        GqaAttentionConfig ac;
+        ac.M = 1u;
+        ac.kv_bucket = 2048u;
+        ac.max_seq = 4096u;
+        ac.n_heads = n_heads;
+        ac.n_kv_heads = n_kv;
+        ac.head_dim = D;
+        ac.rotary_dim = 64u;
+        ac.has_qk_norm = true;
+        ac.attn_output_gate = true;
+        ac.offset_q = nl.q;
+        ac.offset_k = nl.k;
+        ac.offset_v = nl.v;
+        ac.offset_out = nl.attn_out;
+        ac.offset_splitk_scratch = nl.fa_splitk;
+        ac.kv_ready_msg_id = 0x20u;
+        ac.splitk_ready_msg_id = 0x21u;
+        ac.emit_end_barrier = true;
+        ac.barrier_msg_id = 0x22u;
+        ASSERT_TRUE(ac.can_shard_splitk(4u));
+
+        MultiCoreCmdBuffer cmd(4u);
+        const uint32_t peak = emit_gqa_attention_4core(cmd, ac);
+        ASSERT_TRUE(peak > 0u && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < 4u; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20u);
+        }
+
+        // Small kv_bucket falls back cleanly to standard KV-head sharding without Split-K
+        GqaAttentionConfig small_ac = ac;
+        small_ac.kv_bucket = 256u;
+        ASSERT_TRUE(!small_ac.can_shard_splitk(4u));
+        MultiCoreCmdBuffer cmd_small(4u);
+        ASSERT_TRUE(emit_gqa_attention_4core(cmd_small, small_ac) <= kLaneSize);
+        cmd_small.finalize();
+        ASSERT_TRUE(cmd_small.core(0).bdc_cmd_count() > 0u);
+    }
+
+    // 4-KV-head topology does not allocate fa_splitk or enable Split-K
+    const NeuronLayout nl4 = plan_neuron_layout(1u, 2048u, 512u, 16u, 4u, 128u);
+    ASSERT_EQ(nl4.fa_splitk, UINT64_MAX);
+}
+
 int main() {
     return test_fw::run_all("test_jit_ops_layer");
 }

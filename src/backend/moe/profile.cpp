@@ -18,10 +18,14 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
             MultiFullnetRequest rq = base_req;
             up.fill_request(rq);
             rt->launch_sync(rq);
-            auto ts0 = std::chrono::steady_clock::now();
-            for (int r = 0; r < reps; ++r) rt->launch_sync(rq);
-            double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
-            return us / reps;
+            double best_us = 1e18;
+            for (int r = 0; r < reps; ++r) {
+                auto ts0 = std::chrono::steady_clock::now();
+                rt->launch_sync(rq);
+                double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - ts0).count();
+                if (us < best_us) best_us = us;
+            }
+            return best_us;
         };
         MultiFullnetRequest brq;
         brq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -38,8 +42,11 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
         }
         // A probe reruns lm_head with synthetic activations. Keep the
         // pending graph result intact until GGML materializes its logits.
-        auto probe_logits = rt->alloc_ion(ctx.logits_ion.size());
-        brq.outputs.push_back({probe_logits.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        IonBuffer probe_logits;
+        if (ctx.logits_ion.size() > 0) {
+            probe_logits = rt->alloc_ion(ctx.logits_ion.size());
+            brq.outputs.push_back({probe_logits.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        }
 
         const uint64_t moe_base = plan->neuron_layout.total_bytes;
         double launch_ovh_us = 0.0, rtk_us = 0.0, moe_full_us = 0.0, moe_routed_us = 0.0, head_us = 0.0;
@@ -360,6 +367,9 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
                     ac.tag_kv_k_write = kTagKvKWrite; ac.tag_kv_v_write = kTagKvVWrite;
                     ac.offset_kv_k_read = tcfg.kv_k_layer_offset; ac.offset_kv_v_read = tcfg.kv_v_layer_offset;
                     ac.offset_kv_k_write = tcfg.kv_k_layer_offset; ac.offset_kv_v_write = tcfg.kv_v_layer_offset;
+                    ac.offset_splitk_scratch = plan->neuron_layout.fa_splitk;
+                    ac.kv_ready_msg_id = m++;
+                    ac.splitk_ready_msg_id = m++;
                     ac.emit_end_barrier = true; ac.barrier_msg_id = m++;
                     emit_gqa_attention_4core(c, ac);
                 }, 10);

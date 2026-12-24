@@ -179,10 +179,15 @@ struct TpCachedGraphEntry {
     const void* wbuf_virt = nullptr;
     const void* attn_norm0_data = nullptr;
     const void* first_fa_k_data = nullptr;
+    const void* first_fa_k_buf = nullptr;
     const void* first_gdn_s_data = nullptr;
+    const void* first_gdn_s_buf = nullptr;
     const void* lm_head_data = nullptr;
     size_t n_layers = 0;
     bool ffn_only = false;
+    bool has_lm_head = false;
+    bool has_output_norm = false;
+    bool has_fused_get_rows = false;
     bool has_moe_resolved = false;
     std::vector<MatchedLlmGraph> rank_g;
     std::vector<BufferContext*> rank_wbuf;
@@ -2841,8 +2846,19 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 cache.prof.dec_npu_attn_us += us_since(t0);
                 t0 = std::chrono::steady_clock::now();
             }
+            publish_tp_sharded_logits(ctx, group, g, g.M, (*plans)[0].vocab_rank, /*is_moe_head=*/true);
+            if (prof) {
+                cache.prof.dec_logits_us += us_since(t0);
+                cache.prof.dec_calls++;
+                cache.prof.dec_tokens += g.M;
+            }
             if (prof2 && g.M == 1u && !cache.c2c_probed && cache.prof.dec_calls >= 5u) {
                 cache.c2c_probed = true;
+                std::vector<IonBuffer> probe_logits(n_ranks);
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    const size_t lsz = ctx.multi_sub_ctxs[r]->logits_ion.size();
+                    if (lsz > 0) probe_logits[r] = rs[r].rt->alloc_ion(lsz);
+                }
                 auto bench_c2c = [&](auto build_fn, int reps) -> double {
                     std::vector<detail::StaticProgram> progs(n_ranks);
                     std::vector<PreparedLaunch> preps(n_ranks);
@@ -2870,51 +2886,109 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                             req.inputs.push_back({rb, make_tagged_addr(kTagKvKWrite, 0), 0});
                             req.inputs.push_back({rb, make_tagged_addr(kTagKvVWrite, 0), 0});
                         }
+                        if (probe_logits[r].valid()) {
+                            req.outputs.push_back({probe_logits[r].device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+                        }
                         req.sccl = group.sccl_info(r);
                         progs[r].fill_request(req);
                         preps[r] = make_prepared_launch(req);
                     }
                     for (size_t r = 0; r < n_ranks; ++r) rs[r].rt->launch_async(preps[r]);
                     for (size_t r = 0; r < n_ranks; ++r) rs[r].rt->sync();
-                    auto ts0 = std::chrono::steady_clock::now();
+                    double best_us = 1e18;
                     for (int rep = 0; rep < reps; ++rep) {
+                        auto ts0 = std::chrono::steady_clock::now();
                         for (size_t r = 0; r < n_ranks; ++r) rs[r].rt->launch_async(preps[r]);
                         for (size_t r = 0; r < n_ranks; ++r) rs[r].rt->sync();
+                        double u = us_since(ts0);
+                        if (u < best_us) best_us = u;
                     }
-                    return us_since(ts0) / reps;
+                    return best_us;
                 };
                 const double noop_us = bench_c2c([](size_t, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                     cmd.emit_all_cores_barrier(m++);
                 }, 20);
-                const double ar80_us = bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                auto pure = [&](double raw) { return std::max(0.0, raw - noop_us); };
+                const double ar80_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
                     uint32_t seq = 0;
                     const uint64_t off = (*plans)[r].neuron_layout.proj_tmp;
                     for (int k = 0; k < 80; ++k) {
-                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off, off, g.hidden_size, m, seq);
+                        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off, off, g.hidden_size, m, seq,
+                                                      /*skip_start_barrier=*/true);
                     }
-                }, 10);
-                size_t gdn_i = n_layers, fa_i = n_layers;
+                }, 10));
+                size_t gdn_i = n_layers, fa_i = n_layers, moe_i = n_layers;
                 for (size_t i = 0; i < n_layers; ++i) {
                     if (g.layers[i].is_gdn && gdn_i == n_layers) gdn_i = i;
                     if (!g.layers[i].is_gdn && fa_i == n_layers) fa_i = i;
+                    if (g.layers[i].is_moe && moe_i == n_layers) moe_i = i;
                 }
-                double fa_gqa_tp2_us = 0.0;
-                if (fa_i < n_layers) {
-                    fa_gqa_tp2_us = bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
-                        auto& sc = *ctx.multi_sub_ctxs[r];
-                        const auto& rg = rank_g[r];
-                        auto& st = rs[r];
+                auto make_tcfg = [&](size_t r, size_t li) {
+                    auto& sc = *ctx.multi_sub_ctxs[r];
+                    const auto& rg = rank_g[r];
+                    auto& st = rs[r];
+                    auto& pl = (*plans)[r];
+                    MoeAttnCbParams cb;
+                    cb.fa_n_streams = 1u;
+                    cb.gdn_n_seqs = st.state.gdn_n_seqs;
+                    cb.gdn_conv_slot_stride = st.state.gdn_conv4_slot_bytes;
+                    cb.gdn_rec_slot_stride = st.state.gdn_rec_slot_bytes;
+                    TransformerLayerConfig tcfg;
+                    fill_moe_attn_layer_cfg(sc, rg, li, 1u, pl.kv_bucket, st.batch.max_seq,
+                                            st.layers.n_heads, st.layers.n_kv_heads, st.layers.head_dim,
+                                            st.layers.rotary_dim, pl.neuron_layout, pl.rope_layout,
+                                            st.wbuf, st.batch.kv_buf, st.batch.rec_buf,
+                                            *st.aux, st.gdn_conv4_layer_offs[li], cb, tcfg);
+                    if (rg.layers[li].is_gdn) {
+                        tcfg.gdn_conv_w_tag = 13u;
+                        tcfg.weights.conv_w = st.aux->layers[li].gdn_conv_w_off;
+                    }
+                    tcfg.skip_post_attn_res_norm = true;
+                    return tcfg;
+                };
+                double gdn_full_us = 0.0, gdn_core_us = 0.0, fa_full_us = 0.0, fa_gqa_tp2_us = 0.0;
+                double rtk_us = 0.0, moe_r_us = 0.0, moe_sh_us = 0.0, resn_us = 0.0, head_us = 0.0;
+                if (gdn_i < n_layers) {
+                    gdn_full_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, gdn_i);
+                        emit_transformer_attn_and_resnorm_4core(cmd, tcfg, m);
+                    }, 10));
+                    gdn_core_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, gdn_i);
                         auto& pl = (*plans)[r];
-                        MoeAttnCbParams cb;
-                        cb.fa_n_streams = 1u;
-                        TransformerLayerConfig tcfg;
-                        fill_moe_attn_layer_cfg(sc, rg, fa_i, 1u, pl.kv_bucket, st.batch.max_seq,
-                                                st.layers.n_heads, st.layers.n_kv_heads, st.layers.head_dim,
-                                                st.layers.rotary_dim, pl.neuron_layout, pl.rope_layout,
-                                                st.wbuf, st.batch.kv_buf, st.batch.rec_buf,
-                                                *st.aux, st.gdn_conv4_layer_offs[fa_i], cb, tcfg);
+                        GdnCoreConfig gdn;
+                        gdn.M = 1u; gdn.num_k_heads = tcfg.gdn_num_k_heads; gdn.num_v_heads = tcfg.gdn_num_v_heads;
+                        gdn.head_dim = tcfg.gdn_head_dim; gdn.conv_kernel = tcfg.gdn_conv_kernel; gdn.rms_eps = tcfg.rms_eps;
+                        gdn.tag_act = kTagActNeuron;
+                        gdn.offset_qkv = pl.neuron_layout.gdn_qkv; gdn.offset_z = pl.neuron_layout.gdn_z;
+                        gdn.offset_alpha = pl.neuron_layout.gdn_alpha; gdn.offset_beta = pl.neuron_layout.gdn_beta;
+                        gdn.offset_conv_buf = pl.neuron_layout.gdn_conv_buf; gdn.offset_qkv_act = pl.neuron_layout.gdn_qkv_act;
+                        gdn.offset_gb_buf = pl.neuron_layout.gdn_gb_buf; gdn.offset_o_buf = pl.neuron_layout.gdn_o_buf;
+                        gdn.offset_out = pl.neuron_layout.attn_out;
+                        gdn.tag_weights = kTagLayerWeights; gdn.tag_conv_w = tcfg.gdn_conv_w_tag;
+                        gdn.offset_conv_w = tcfg.weights.conv_w; gdn.offset_neg_a = tcfg.weights.neg_a;
+                        gdn.offset_dt_bias = tcfg.weights.dt_bias; gdn.offset_ssm_norm = tcfg.weights.ssm_norm_w;
+                        gdn.tag_conv_state = kTagGdnConvState; gdn.tag_rec_state = kTagGdnRecState;
+                        gdn.offset_conv_state = tcfg.gdn_conv_layer_offset; gdn.offset_rec_state = tcfg.gdn_rec_layer_offset;
+                        gdn.offset_wy_const = pl.neuron_layout.gdn_wy_const;
+                        gdn.n_seqs = tcfg.gdn_n_seqs;
+                        gdn.conv_state_slot_stride = tcfg.gdn_conv_slot_stride;
+                        gdn.rec_state_slot_stride = tcfg.gdn_rec_slot_stride;
+                        gdn.rec_state_bf16 = tcfg.gdn_rec_state_bf16;
+                        gdn.emit_end_barrier = true; gdn.barrier_msg_id = m++;
+                        emit_gdn_core_4core(cmd, gdn);
+                    }, 10));
+                }
+                if (fa_i < n_layers) {
+                    fa_full_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, fa_i);
+                        emit_transformer_attn_and_resnorm_4core(cmd, tcfg, m);
+                    }, 10));
+                    fa_gqa_tp2_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto tcfg = make_tcfg(r, fa_i);
+                        auto& pl = (*plans)[r];
                         GqaAttentionConfig ac;
-                        ac.M = 1u; ac.kv_bucket = pl.kv_bucket; ac.max_seq = st.batch.max_seq;
+                        ac.M = 1u; ac.kv_bucket = pl.kv_bucket; ac.max_seq = rs[r].batch.max_seq;
                         ac.n_heads = tcfg.n_heads; ac.n_kv_heads = tcfg.n_kv_heads;
                         ac.head_dim = tcfg.head_dim; ac.rotary_dim = tcfg.rotary_dim;
                         ac.has_qk_norm = tcfg.has_qk_norm; ac.attn_output_gate = tcfg.attn_output_gate;
@@ -2932,24 +3006,99 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         ac.tag_kv_k_write = kTagKvKWrite; ac.tag_kv_v_write = kTagKvVWrite;
                         ac.offset_kv_k_read = tcfg.kv_k_layer_offset; ac.offset_kv_v_read = tcfg.kv_v_layer_offset;
                         ac.offset_kv_k_write = tcfg.kv_k_layer_offset; ac.offset_kv_v_write = tcfg.kv_v_layer_offset;
+                        ac.offset_splitk_scratch = pl.neuron_layout.fa_splitk;
+                        ac.kv_ready_msg_id = m++;
+                        ac.splitk_ready_msg_id = m++;
                         ac.emit_end_barrier = true; ac.barrier_msg_id = m++;
                         emit_gqa_attention_4core(cmd, ac);
-                    }, 10);
+                    }, 10));
                 }
+                if (moe_i < n_layers) {
+                    resn_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        ResidualRmsNormConfig rrn;
+                        rrn.M = 1u; rrn.hidden = rank_g[r].hidden_size; rrn.eps = rank_g[r].layers[moe_i].ffn_norm_eps;
+                        rrn.tag_a = kTagActNeuron; rrn.tag_b = kTagActNeuron;
+                        rrn.tag_weight = kTagLayerWeights;
+                        rrn.tag_hidden_out = kTagActNeuron; rrn.tag_norm_out = kTagActNeuron;
+                        rrn.offset_a = pl.neuron_layout.hidden; rrn.offset_b = pl.neuron_layout.proj_tmp;
+                        rrn.offset_weight = rs[r].wbuf->offset_of(rank_g[r].layers[moe_i].ffn_norm_w);
+                        rrn.offset_hidden_out = pl.neuron_layout.hidden; rrn.offset_norm_out = pl.neuron_layout.norm;
+                        rrn.emit_end_barrier = true; rrn.barrier_msg_id = m++;
+                        emit_residual_rmsnorm_4core(cmd, rrn);
+                    }, 15));
+                    rtk_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        const uint64_t moe_base = pl.neuron_layout.total_bytes;
+                        auto rtk = make_router_topk(rank_g[r], *rs[r].aux, moe_i, pl.neuron_layout);
+                        rtk.M = 1u; rtk.tag_scratch = kTagActNeuron;
+                        rtk.offset_router_scores = moe_base + pl.moe_scratch.total_bytes;
+                        rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
+                        rtk.offset_top_w_eu = rtk.offset_router_scores + pl.score_bytes;
+                        rtk.emit_end_barrier = true;
+                        emit_moe_router_topk_4core(cmd, rtk, m);
+                    }, 10));
+                    const double moe_full_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        const uint64_t moe_base = pl.neuron_layout.total_bytes;
+                        auto rtk = make_router_topk(rank_g[r], *rs[r].aux, moe_i, pl.neuron_layout);
+                        rtk.offset_router_scores = moe_base + pl.moe_scratch.total_bytes;
+                        rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
+                        rtk.offset_top_w_eu = rtk.offset_router_scores + pl.score_bytes;
+                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers.moe_w[moe_i],
+                                                   pl.neuron_layout, pl.moe_scratch, rtk, p2_tn, r == 0u);
+                        emit_moe_ffn_decode_onchip_4core(cmd, omc, m);
+                    }, 10));
+                    moe_r_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                        auto& pl = (*plans)[r];
+                        const uint64_t moe_base = pl.neuron_layout.total_bytes;
+                        auto rtk = make_router_topk(rank_g[r], *rs[r].aux, moe_i, pl.neuron_layout);
+                        rtk.offset_router_scores = moe_base + pl.moe_scratch.total_bytes;
+                        rtk.offset_top_idx_eu = moe_base + pl.moe_scratch.packed_in;
+                        rtk.offset_top_w_eu = rtk.offset_router_scores + pl.score_bytes;
+                        auto omc = make_gather_ffn(rank_g[r], moe_i, rs[r].layers.moe_w[moe_i],
+                                                   pl.neuron_layout, pl.moe_scratch, rtk, p2_tn, r == 0u);
+                        omc.has_shared_expert = false;
+                        omc.has_shared_gate = false;
+                        emit_moe_ffn_decode_onchip_4core(cmd, omc, m);
+                    }, 10));
+                    moe_sh_us = std::max(0.0, moe_full_us - moe_r_us);
+                }
+                head_us = pure(bench_c2c([&](size_t r, MultiCoreCmdBuffer& cmd, uint16_t& m) {
+                    const auto& rg = rank_g[r];
+                    auto& pl = (*plans)[r];
+                    BufferContext* hb = nullptr; RepackedTensorInfo hmeta;
+                    if (!resolve_weight_meta(rg.lm_head_w, hb, hmeta)) return;
+                    OutputHeadConfig hc;
+                    hc.M = 1u; hc.hidden_size = rg.hidden_size; hc.vocab_size = rg.vocab_size;
+                    hc.lm_head_bits = hmeta.weight_bits; hc.group_size = hmeta.group_size;
+                    hc.lm_head_sym_zp = hmeta.sym_zp_bf16; hc.rms_eps = rg.output_norm_eps;
+                    hc.has_output_bias = (rg.lm_head_b != nullptr);
+                    hc.tag_input = kTagActNeuron; hc.offset_input = pl.neuron_layout.hidden;
+                    hc.tag_norm_tmp = kTagActNeuron; hc.offset_norm_tmp = pl.neuron_layout.norm;
+                    hc.tag_head_weights = kTagLayerWeights;
+                    hc.offset_output_norm_w = rs[r].wbuf->offset_of(rg.output_norm_w);
+                    hc.offset_lm_head_w = hmeta.w_offset; hc.offset_lm_head_q = hmeta.q_offset;
+                    if (rg.lm_head_b) hc.offset_output_b = rs[r].wbuf->offset_of(rg.lm_head_b);
+                    hc.tag_logits = kTagLogitsOut; hc.offset_logits = 0;
+                    emit_output_head_4core(cmd, hc, m);
+                }, 8));
+                const size_t n_gdn = rs[0].batch.n_gdn_layers;
+                const size_t n_fa = n_layers - n_gdn;
+                const double sum_ms = (noop_us + ar80_us + head_us +
+                                       n_gdn * gdn_full_us + n_fa * fa_full_us +
+                                       n_layers * (resn_us + rtk_us + moe_r_us + moe_sh_us)) / 1000.0;
                 std::fprintf(stderr,
-                             "[cv84x6-tp-c2c-probe] kv_bkt=%u | noop=%.1fus | 80xC2C_AR=%.1fus (%.2fus/AR) | "
-                             "fa_gqa_tp2=%.1fus (x%zu=%.2fms)\n",
-                             (*plans)[0].kv_bucket, noop_us, std::max(0.0, ar80_us - noop_us),
-                             std::max(0.0, ar80_us - noop_us) / 80.0,
-                             std::max(0.0, fa_gqa_tp2_us - noop_us),
-                             n_layers - rs[0].batch.n_gdn_layers,
-                             std::max(0.0, fa_gqa_tp2_us - noop_us) * (n_layers - rs[0].batch.n_gdn_layers) / 1000.0);
-            }
-            publish_tp_sharded_logits(ctx, group, g, g.M, (*plans)[0].vocab_rank, /*is_moe_head=*/true);
-            if (prof) {
-                cache.prof.dec_logits_us += us_since(t0);
-                cache.prof.dec_calls++;
-                cache.prof.dec_tokens += g.M;
+                             "[cv84x6-tp-c2c-probe] kv_bkt=%u p2tn=%u | noop=%.1fus | 80xC2C_AR=%.1fus(%.2f/AR) | "
+                             "gdn=%.1fus(core=%.1fus x%zu=%.2fms) | fa=%.1fus(gqa=%.1fus x%zu=%.2fms) | "
+                             "resn=%.1fus rtk=%.1fus moe_r=%.1fus shexp=%.1fus(x%zu=%.2fms) | "
+                             "head=%.1fus | sum=%.2fms\n",
+                             (*plans)[0].kv_bucket, p2_tn, noop_us, ar80_us, ar80_us / 80.0,
+                             gdn_full_us, gdn_core_us, n_gdn, gdn_full_us * n_gdn / 1000.0,
+                             fa_full_us, fa_gqa_tp2_us, n_fa, fa_full_us * n_fa / 1000.0,
+                             resn_us, rtk_us, moe_r_us, moe_sh_us, n_layers,
+                             (resn_us + rtk_us + moe_r_us + moe_sh_us) * n_layers / 1000.0,
+                             head_us, sum_ms);
             }
             ctx.stats.llm_fused_calls++;
             return GGML_STATUS_SUCCESS;
@@ -4759,33 +4908,59 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                       : std::chrono::steady_clock::time_point{};
     auto& tp_cache = ensure_tp_cache(ctx);
     const void* fa_k_data = nullptr;
+    const void* fa_k_buf = nullptr;
     const void* gdn_s_data = nullptr;
+    const void* gdn_s_buf = nullptr;
     for (const auto& l : g.layers) {
-        if (!l.is_gdn && !fa_k_data && l.k_cache) fa_k_data = l.k_cache->data;
-        if (l.is_gdn && !gdn_s_data && l.gdn_ssm_states_all) gdn_s_data = l.gdn_ssm_states_all->data;
+        if (!l.is_gdn && !fa_k_data && l.k_cache) {
+            fa_k_data = l.k_cache->data;
+            fa_k_buf = l.k_cache->buffer;
+        }
+        if (l.is_gdn && !gdn_s_data && l.gdn_ssm_states_all) {
+            gdn_s_data = l.gdn_ssm_states_all->data;
+            gdn_s_buf = l.gdn_ssm_states_all->buffer;
+        }
         if (fa_k_data && gdn_s_data) break;
     }
     auto& gc = tp_cache.graph_cache;
     const bool graph_cache_hit =
+        !env_flag("CV84X6_NO_TP_GRAPH_CACHE") &&
         gc.rank_g.size() == n_ranks &&
         gc.structural_hash == g.structural_hash &&
         gc.wbuf_virt == wbuf_virt &&
         gc.attn_norm0_data == g.layers[0].attn_norm_w->data &&
         gc.first_fa_k_data == fa_k_data &&
+        gc.first_fa_k_buf == fa_k_buf &&
         gc.first_gdn_s_data == gdn_s_data &&
+        gc.first_gdn_s_buf == gdn_s_buf &&
         gc.lm_head_data == (g.lm_head_w ? g.lm_head_w->data : nullptr) &&
         gc.n_layers == g.layers.size() &&
-        gc.ffn_only == ffn_only;
+        gc.ffn_only == ffn_only &&
+        gc.has_lm_head == g.has_lm_head &&
+        gc.has_output_norm == g.has_output_norm &&
+        gc.has_fused_get_rows == g.has_fused_get_rows;
     if (graph_cache_hit) {
-        // Refresh only per-step dynamic runtime fields (zero placement hash lookups!)
+        // Refresh all per-step dynamic runtime fields (zero placement hash lookups!)
         for (size_t r = 0; r < n_ranks; ++r) {
             auto& rg = gc.rank_g[r];
             rg.M = g.M;
             rg.n_outputs = g.n_outputs;
+            rg.has_fused_get_rows = g.has_fused_get_rows;
             rg.input_embd = g.input_embd;
             rg.tok_embd_weight = g.tok_embd_weight;
             rg.tok_embd_ids = g.tok_embd_ids;
+            rg.tok_embd_scale = g.tok_embd_scale;
             rg.inp_out_ids = g.inp_out_ids;
+            rg.prune_ids = g.prune_ids;
+            rg.inp_prune_keep = g.inp_prune_keep;
+            rg.prune_before_layer = g.prune_before_layer;
+            rg.post_prune_M = g.post_prune_M;
+            rg.crop_before_last_ffn = g.crop_before_last_ffn;
+            rg.ple_rows_ids = g.ple_rows_ids;
+            rg.gated_ple_tok_embd_ids = g.gated_ple_tok_embd_ids;
+            rg.has_output_norm = g.has_output_norm;
+            rg.has_lm_head = g.has_lm_head;
+            rg.embedding_output = g.embedding_output;
             rg.logits_tensor = g.logits_tensor;
             rg.sampled_rows = g.sampled_rows;
             rg.sampling_tail = g.sampling_tail;
@@ -4794,19 +4969,26 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             for (size_t i = 0; i < g.layers.size(); ++i) {
                 const auto& sl = g.layers[i];
                 auto& dl = rg.layers[i];
+                dl.k_cache_view = nullptr;
                 dl.k_idxs = sl.k_idxs;
+                dl.v_idxs = sl.v_idxs;
                 dl.kq_mask = sl.kq_mask;
                 dl.kv_rows = sl.kv_rows;
+                dl.fa_n_streams = sl.fa_n_streams;
+                dl.fa_n_tps = sl.fa_n_tps;
                 dl.rope = sl.rope;
                 dl.gdn_rs_head = sl.gdn_rs_head;
                 dl.gdn_rs_zero = sl.gdn_rs_zero;
                 dl.gdn_s_copy = sl.gdn_s_copy;
                 dl.gdn_rs_in_place = sl.gdn_rs_in_place;
                 dl.gdn_n_seqs = sl.gdn_n_seqs;
+                dl.gdn_n_seq_tokens = sl.gdn_n_seq_tokens;
                 dl.gdn_is_replay = sl.gdn_is_replay;
                 dl.gdn_replay_keep = sl.gdn_replay_keep;
                 dl.gdn_replay_n_pend = sl.gdn_replay_n_pend;
                 dl.gdn_rep_n = sl.gdn_rep_n;
+                dl.gdn_rep_cols = sl.gdn_rep_cols;
+                dl.layer_out = sl.layer_out;
             }
         }
     } else {
@@ -4815,10 +4997,15 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         gc.wbuf_virt = wbuf_virt;
         gc.attn_norm0_data = g.layers[0].attn_norm_w->data;
         gc.first_fa_k_data = fa_k_data;
+        gc.first_fa_k_buf = fa_k_buf;
         gc.first_gdn_s_data = gdn_s_data;
+        gc.first_gdn_s_buf = gdn_s_buf;
         gc.lm_head_data = g.lm_head_w ? g.lm_head_w->data : nullptr;
         gc.n_layers = g.layers.size();
         gc.ffn_only = ffn_only;
+        gc.has_lm_head = g.has_lm_head;
+        gc.has_output_norm = g.has_output_norm;
+        gc.has_fused_get_rows = g.has_fused_get_rows;
         gc.rank_g.resize(n_ranks);
         for (size_t r = 0; r < n_ranks; ++r) {
             gc.rank_g[r] = remap_matched_graph_for_rank(

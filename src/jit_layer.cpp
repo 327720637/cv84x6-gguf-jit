@@ -77,6 +77,15 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
         l.ple_gate = alloc_bf16(static_cast<uint64_t>(max_M) * ple_dim);
     }
 
+    if (max_M <= 8u && n_kv_heads > 0u && n_kv_heads < kCoreNum && (n_heads % n_kv_heads) == 0u) {
+        const uint32_t gqa = n_heads / n_kv_heads;
+        const uint64_t o_bytes = align_up_sz(static_cast<size_t>(gqa) * head_dim * sizeof(float), 64u);
+        const uint64_t m_bytes = align_up_sz(static_cast<size_t>(gqa) * sizeof(float), 64u);
+        const uint64_t shard_stride = align_up_sz(static_cast<size_t>(o_bytes + 2ULL * m_bytes), 256u);
+        l.fa_splitk = cur;
+        cur += align_up_sz(static_cast<size_t>(kCoreNum * shard_stride), 4096u);
+    }
+
     l.total_bytes = cur;
     return l;
 }
@@ -611,9 +620,13 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.offset_attn_mask = cfg.rope_mask.mask_off;
     attn.offset_kv_rows = cfg.rope_mask.kv_rows_off;
 
+    attn.offset_splitk_scratch = cfg.neuron.fa_splitk;
     attn.emit_end_barrier = true;
-    if (attn.can_shard_queries(cmd.num_cores()) || attn.can_shard_streams(cmd.num_cores()))
+    const bool use_splitk = attn.can_shard_splitk(cmd.num_cores());
+    if (attn.can_shard_queries(cmd.num_cores()) || attn.can_shard_streams(cmd.num_cores()) || use_splitk)
         attn.kv_ready_msg_id = next_msg();
+    if (use_splitk)
+        attn.splitk_ready_msg_id = next_msg();
     attn.barrier_msg_id = next_msg();
     emit_gqa_attention_4core(cmd, attn);
 }

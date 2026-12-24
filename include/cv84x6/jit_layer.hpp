@@ -205,6 +205,8 @@ struct NeuronLayout {
     uint64_t ple_tok_embd = 0; // [M, n_layers * ple_dim] BF16 (host-gathered + scaled token embd)
     uint64_t ple_inp = 0;      // [M, n_layers * ple_dim] BF16 (projected + normed + ple_tok_embd)
     uint64_t ple_gate = 0;     // [M, ple_dim] BF16 (per-layer gated projection scratch)
+    // Decode Split-K FlashAttention partial scratch (allocated only when max_M <= 8 && n_kv_heads < 4)
+    uint64_t fa_splitk = UINT64_MAX;
     uint64_t total_bytes = 0;
 };
 
