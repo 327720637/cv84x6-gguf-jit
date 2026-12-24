@@ -72,6 +72,8 @@ bm_status_t bm_get_misc_info(bm_handle_t handle, struct bm_misc_info *pmisc_info
 
 bm_status_t bm_malloc_device_byte_u64(
     bm_handle_t handle, bm_device_mem_u64_t *pmem, unsigned long long size);
+bm_status_t bm_malloc_device_byte_heap_mask_u64(
+    bm_handle_t handle, bm_device_mem_u64_t *pmem, int heap_id_mask, unsigned long long size);
 void bm_free_device_u64(bm_handle_t handle, bm_device_mem_u64_t mem);
 
 bm_status_t bm_memcpy_s2d_partial_offset_u64(

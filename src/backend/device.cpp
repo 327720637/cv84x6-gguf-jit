@@ -118,34 +118,54 @@ BareRuntime* DeviceContext::ensure_runtime() {
             if (env_flag("CV84X6_GGML_DEBUG")) {
                 std::fprintf(stderr,
                              "[cv84x6-ggml] initialized BareRuntime dev=%d mode=%s mmap=%d "
-                             "cores=[%s] (start=%u count=%u hw_base_msg_id=%u)\n",
+                             "cores=[%s] (start=%u count=%u hw_base_msg_id=%u) heaps=%u heap_mask=0x%x\n",
                              dev_id,
                              mode == DeviceMode::PcieEp ? "PCIe EP" : "SoC",
                              candidate->supports_mmap() ? 1 : 0,
-                             t.to_string().c_str(), t.core_start, t.num_cores, t.hw_base_msg_id());
+                             t.to_string().c_str(), t.core_start, t.num_cores, t.hw_base_msg_id(),
+                             candidate->total_ion_heaps(), candidate->ion_heap_mask());
+                std::vector<IonHeapStat> heaps;
+                if (candidate->query_ion_heaps(heaps)) {
+                    for (const auto& hp : heaps) {
+                        std::fprintf(stderr,
+                                     "[cv84x6-ggml]   ION heap %u: avail=%.1f MiB / total=%.1f MiB\n",
+                                     hp.heap_id,
+                                     static_cast<double>(hp.avail_bytes) / (1024.0 * 1024.0),
+                                     static_cast<double>(hp.total_bytes) / (1024.0 * 1024.0));
+                    }
+                }
             }
-            // Optional NaN poison stress test before any model allocation
+            // Optional NaN poison stress test before any model allocation (covers all enabled heaps)
             int poison_mib = env_int("CV84X6_POISON_ION_MIB", 0);
             if (poison_mib > 0 && !poison_done) {
                 size_t total_bytes = static_cast<size_t>(poison_mib) * 1024ULL * 1024ULL;
                 size_t chunk = 64ULL * 1024ULL * 1024ULL;
                 std::vector<uint32_t> pattern(chunk / 4u, 0x7FFF7FFFu);
-                std::vector<IonBuffer> slabs;
-                size_t rem = total_bytes;
-                while (rem > 0) {
-                    size_t cur = std::min(rem, chunk);
-                    IonBuffer slab = candidate->alloc_ion(cur);
-                    slab.upload(pattern.data(), cur, 0);
-                    slabs.push_back(std::move(slab));
-                    rem -= cur;
+                std::vector<IonHeapStat> heaps;
+                if (!candidate->query_ion_heaps(heaps) || heaps.empty()) {
+                    heaps.push_back(IonHeapStat{0u, total_bytes, total_bytes});
                 }
-                slabs.clear(); // Immediately release poisoned ION back to pool
+                for (const auto& hp : heaps) {
+                    const uint32_t hmask = 1u << hp.heap_id;
+                    const size_t target = std::min(total_bytes, hp.avail_bytes > chunk ? hp.avail_bytes - chunk : 0u);
+                    if (target == 0u) continue;
+                    std::vector<IonBuffer> slabs;
+                    size_t rem = target;
+                    while (rem > 0) {
+                        size_t cur = std::min(rem, chunk);
+                        IonBuffer slab = candidate->alloc_ion_with_mask(cur, hmask);
+                        slab.upload(pattern.data(), cur, 0);
+                        slabs.push_back(std::move(slab));
+                        rem -= cur;
+                    }
+                    slabs.clear(); // Immediately release poisoned ION back to pool
+                    if (env_flag("CV84X6_GGML_DEBUG")) {
+                        std::fprintf(stderr,
+                                     "[cv84x6-ggml] poisoned and released %.1f MiB ION on dev=%d heap=%u with 0x7FFF7FFF\n",
+                                     static_cast<double>(target) / (1024.0 * 1024.0), dev_id, hp.heap_id);
+                    }
+                }
                 poison_done = true;
-                if (env_flag("CV84X6_GGML_DEBUG")) {
-                    std::fprintf(stderr,
-                                 "[cv84x6-ggml] poisoned and released %d MiB ION on dev=%d with 0x7FFF7FFF\n",
-                                 poison_mib, dev_id);
-                }
             }
             rt = std::move(candidate);
         } catch (const std::exception& e) {

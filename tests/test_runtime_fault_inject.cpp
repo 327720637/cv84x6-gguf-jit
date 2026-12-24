@@ -54,6 +54,9 @@ struct Driver {
     unsigned d2s_calls = 0;
     unsigned sync_before_unmap_count = 0;
     unsigned sync_before_free_count = 0;
+    unsigned heap_mask_alloc_calls = 0;
+    std::array<unsigned, 4> heap_alloc_counts{};
+    std::array<bool, 4> heap_oom{};
     std::array<bool, 8> buffers{};
     std::array<unsigned char, 4096> page{};
     bool mapped = false;
@@ -173,6 +176,23 @@ bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, u
     driver.buffers.at(id) = true;
     mem->opaque[0] = id;
     return BM_SUCCESS;
+}
+
+bm_status_t bm_malloc_device_byte_heap_mask_u64(bm_handle_t h, bm_device_mem_u64_t* mem,
+                                                int heap_id_mask, unsigned long long size) {
+    driver.handle(h);
+    ++driver.heap_mask_alloc_calls;
+    if (heap_id_mask <= 0) return BM_ERR_FAILURE;
+    int chosen = -1;
+    for (int hid = 0; hid < 4; ++hid) {
+        if ((heap_id_mask & (1 << hid)) != 0 && !driver.heap_oom[static_cast<size_t>(hid)]) {
+            chosen = hid;
+            break;
+        }
+    }
+    if (chosen < 0) return BM_ERR_FAILURE;
+    ++driver.heap_alloc_counts[static_cast<size_t>(chosen)];
+    return bm_malloc_device_byte_u64(h, mem, size);
 }
 
 void bm_free_device_u64(bm_handle_t h, bm_device_mem_u64_t mem) {
@@ -630,6 +650,8 @@ TEST_CASE(multi_device_enumerate_soc_and_pcie_ep) {
     ASSERT_TRUE(devs[0].supports_mmap());
     ASSERT_EQ(devs[0].chip_id, 0x1694u);
     ASSERT_EQ(devs[0].heap0_total_bytes, 24ULL << 30);
+    ASSERT_EQ(devs[0].total_ion_bytes, 28ULL << 30);
+    ASSERT_EQ(devs[0].heaps.size(), 2u);
 
     ASSERT_EQ(devs[1].dev_id, 1);
     ASSERT_TRUE(devs[1].mode == cv84x6::DeviceMode::PcieEp);
@@ -637,6 +659,8 @@ TEST_CASE(multi_device_enumerate_soc_and_pcie_ep) {
     ASSERT_TRUE(!devs[1].supports_mmap());
     ASSERT_EQ(devs[1].domain_bdf, 0x100);
     ASSERT_EQ(devs[1].heap0_avail_bytes, (24ULL << 30) - (1ULL << 20));
+    ASSERT_EQ(devs[1].total_ion_bytes, 28ULL << 30);
+    ASSERT_EQ(devs[1].avail_ion_bytes, (28ULL << 30) - (2ULL << 20));
     ASSERT_EQ(driver.allocations, 0u);
     driver.verify();
 }
@@ -674,8 +698,8 @@ TEST_CASE(query_device_ion_memory_lightweight) {
     driver.allow_dma = true;
     size_t free_b = 0, total_b = 0;
     ASSERT_TRUE(cv84x6::query_device_ion_memory(1, free_b, total_b));
-    ASSERT_EQ(total_b, 24ULL << 30);
-    ASSERT_EQ(free_b, (24ULL << 30) - (1ULL << 20));
+    ASSERT_EQ(total_b, 28ULL << 30);
+    ASSERT_EQ(free_b, (28ULL << 30) - (2ULL << 20));
     ASSERT_EQ(driver.allocations, 0u);
     driver.verify();
 }
@@ -1052,6 +1076,77 @@ TEST_CASE(c2c_topology_probe_and_fallback) {
         cv84x6::MultiDeviceGroup grp({&rt0, &rt1}, false);
         ASSERT_TRUE(!grp.c2c_allreduce_ready());
     }
+    driver.verify();
+}
+
+TEST_CASE(multi_heap_ion_overflow_and_mask) {
+    // 1. parse_ion_heap_mask parsing & validation
+    ASSERT_EQ(cv84x6::parse_ion_heap_mask("1"), 1u);
+    ASSERT_EQ(cv84x6::parse_ion_heap_mask("2"), 2u);
+    ASSERT_EQ(cv84x6::parse_ion_heap_mask(" 3 "), 3u);
+    ASSERT_EQ(cv84x6::parse_ion_heap_mask("0x3"), 3u);
+    ASSERT_EQ(cv84x6::parse_ion_heap_mask("0X02"), 2u);
+    for (const char* bad : {"", "   ", "0", "0x0", "-1", "0x", "abc", "0x100000000"}) {
+        bool threw = false;
+        try { (void)cv84x6::parse_ion_heap_mask(bad); } catch (const std::invalid_argument&) { threw = true; }
+        ASSERT_TRUE(threw);
+    }
+
+    // 2. Default multi-heap (heap 0 TPU preferred, transparent overflow to heap 1 VPP)
+    driver = {};
+    driver.dev_count = 1;
+    driver.allow_dma = true;
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        ASSERT_EQ(rt.total_ion_heaps(), 2u);
+        ASSERT_EQ(rt.ion_heap_mask(), 3u);
+
+        std::vector<cv84x6::IonHeapStat> heaps;
+        ASSERT_TRUE(rt.query_ion_heaps(heaps));
+        ASSERT_EQ(heaps.size(), 2u);
+        ASSERT_EQ(heaps[0].heap_id, 0u);
+        ASSERT_EQ(heaps[0].total_bytes, 24ULL << 30);
+        ASSERT_EQ(heaps[1].heap_id, 1u);
+        ASSERT_EQ(heaps[1].total_bytes, 4ULL << 30);
+
+        size_t free_b = 0, total_b = 0;
+        ASSERT_TRUE(rt.query_ion_memory(free_b, total_b));
+        ASSERT_EQ(total_b, 28ULL << 30);
+
+        auto b0 = rt.alloc_ion(4096);
+        ASSERT_EQ(b0.heap_id(), 0);
+
+        // Exhaust heap 0 -> must transparently overflow to heap 1 (VPP)
+        driver.heap_oom[0] = true;
+        auto b1 = rt.alloc_ion(4096);
+        ASSERT_EQ(b1.heap_id(), 1);
+        ASSERT_TRUE(driver.heap_alloc_counts[1] >= 1u);
+
+        // Exhaust both heaps -> must throw cleanly
+        driver.heap_oom[1] = true;
+        bool oom_threw = false;
+        try { (void)rt.alloc_ion(4096); } catch (const std::runtime_error&) { oom_threw = true; }
+        ASSERT_TRUE(oom_threw);
+    }
+    driver.verify();
+
+    // 3. Explicit CV84X6_ION_HEAP_MASK=2 routes allocations & queries exclusively to heap 1 (VPP)
+    driver = {};
+    driver.dev_count = 1;
+    driver.allow_dma = true;
+    ::setenv("CV84X6_ION_HEAP_MASK", "2", 1);
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        ASSERT_EQ(rt.ion_heap_mask(), 2u);
+        size_t free_b = 0, total_b = 0;
+        ASSERT_TRUE(rt.query_ion_memory(free_b, total_b));
+        ASSERT_EQ(total_b, 4ULL << 30);
+        auto bv = rt.alloc_ion(4096);
+        ASSERT_EQ(bv.heap_id(), 1);
+        ASSERT_EQ(driver.heap_alloc_counts[0], 0u);
+        ASSERT_TRUE(driver.heap_alloc_counts[1] >= 1u);
+    }
+    ::unsetenv("CV84X6_ION_HEAP_MASK");
     driver.verify();
 }
 

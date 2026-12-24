@@ -47,6 +47,15 @@ STUB_EXPORT bm_status_t bm_malloc_device_byte_u64(
     return BM_ERR_FAILURE;
 }
 
+STUB_EXPORT bm_status_t bm_malloc_device_byte_heap_mask_u64(
+    bm_handle_t handle, bm_device_mem_u64_t *pmem, int heap_id_mask, unsigned long long size) {
+    (void)handle;
+    (void)pmem;
+    (void)heap_id_mask;
+    (void)size;
+    return BM_ERR_FAILURE;
+}
+
 STUB_EXPORT void bm_free_device_u64(bm_handle_t handle, bm_device_mem_u64_t mem) {
     (void)handle;
     (void)mem;

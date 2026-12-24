@@ -243,6 +243,12 @@ enum class DeviceMode : uint8_t {
     PcieEp = 2,
 };
 
+struct IonHeapStat {
+    uint32_t heap_id = 0;
+    size_t total_bytes = 0;
+    size_t avail_bytes = 0;
+};
+
 struct DeviceInfo {
     int dev_id = 0;
     DeviceMode mode = DeviceMode::Unknown;
@@ -251,6 +257,9 @@ struct DeviceInfo {
     int domain_bdf = 0;
     size_t heap0_total_bytes = 0;
     size_t heap0_avail_bytes = 0;
+    size_t total_ion_bytes = 0;
+    size_t avail_ion_bytes = 0;
+    std::vector<IonHeapStat> heaps;
 
     bool is_pcie_ep() const noexcept { return mode == DeviceMode::PcieEp; }
     bool supports_mmap() const noexcept { return mode != DeviceMode::PcieEp; }
@@ -262,6 +271,57 @@ struct DeviceInfo {
         }
     }
 };
+
+// Parse CV84X6_ION_HEAP_MASK string (decimal or 0x hex bitmask, e.g. "1", "2", "3", "0x3").
+// Throws std::invalid_argument on malformed or zero mask.
+inline uint32_t parse_ion_heap_mask(const std::string& raw) {
+    size_t b = 0;
+    size_t e = raw.size();
+    auto is_ws = [](char ch) { return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'; };
+    while (b < e && is_ws(raw[b])) ++b;
+    while (e > b && is_ws(raw[e - 1])) --e;
+    if (b >= e) {
+        throw std::invalid_argument("CV84X6_ION_HEAP_MASK cannot be empty");
+    }
+    const std::string trimmed = raw.substr(b, e - b);
+    int base = 10;
+    size_t idx = 0;
+    if (trimmed.size() > 2 && trimmed[0] == '0' && (trimmed[1] == 'x' || trimmed[1] == 'X')) {
+        base = 16;
+        idx = 2;
+    }
+    if (idx >= trimmed.size()) {
+        throw std::invalid_argument("Invalid CV84X6_ION_HEAP_MASK: '" + raw + "'");
+    }
+    uint64_t val = 0;
+    for (; idx < trimmed.size(); ++idx) {
+        const char ch = trimmed[idx];
+        unsigned digit = 0;
+        if (ch >= '0' && ch <= '9') {
+            digit = static_cast<unsigned>(ch - '0');
+        } else if (base == 16 && ch >= 'a' && ch <= 'f') {
+            digit = static_cast<unsigned>(10 + (ch - 'a'));
+        } else if (base == 16 && ch >= 'A' && ch <= 'F') {
+            digit = static_cast<unsigned>(10 + (ch - 'A'));
+        } else {
+            throw std::invalid_argument("Invalid CV84X6_ION_HEAP_MASK: '" + raw + "'");
+        }
+        val = val * static_cast<uint64_t>(base) + digit;
+        if (val > 0x7FFFFFFFULL) {
+            throw std::invalid_argument("CV84X6_ION_HEAP_MASK out of range: '" + raw + "'");
+        }
+    }
+    if (val == 0) {
+        throw std::invalid_argument("CV84X6_ION_HEAP_MASK cannot be 0");
+    }
+    return static_cast<uint32_t>(val);
+}
+
+inline std::optional<uint32_t> parse_ion_heap_mask_env() {
+    const char* raw = std::getenv("CV84X6_ION_HEAP_MASK");
+    if (!raw || raw[0] == '\0') return std::nullopt;
+    return parse_ion_heap_mask(raw);
+}
 
 // Parse CV84X6_DEVICE_ID string (non-negative integer). Throws std::invalid_argument on malformed input.
 inline int parse_device_id(const std::string& raw) {
@@ -321,7 +381,8 @@ inline std::vector<int> select_device_indices(int total_devices, std::optional<i
 // Enumerate all physical CV84X6 devices (lightweight probe: no firmware load, no ION allocation).
 std::vector<DeviceInfo> enumerate_devices();
 
-// Lightweight heap-0 memory query for a device without initializing firmware.
+// Lightweight per-heap and aggregate ION memory queries without initializing firmware.
+bool query_device_ion_heaps(int dev_id, std::vector<IonHeapStat>& out_heaps);
 bool query_device_ion_memory(int dev_id, size_t& free_bytes, size_t& total_bytes);
 
 // ============================================================================
@@ -528,6 +589,7 @@ public:
     bool valid() const { return size_ > 0 && device_ != nullptr; }
     uint64_t device_addr() const { return dev_addr_; }
     size_t size() const { return size_; }
+    int heap_id() const noexcept { return heap_id_; }
     int dev_id() const noexcept;
     bool supports_mmap() const noexcept;
     void* mapped_ptr() const noexcept { return mapped_ptr_; }
@@ -551,6 +613,7 @@ private:
     std::shared_ptr<RuntimeDevice> device_;
     uint64_t dev_addr_ = 0;
     size_t size_ = 0;
+    int heap_id_ = 0;
     void* mapped_ptr_ = nullptr;
     // Inline storage for bm_device_mem_t (32 bytes is more than enough on 64-bit Linux)
     alignas(8) uint8_t mem_storage_[64] = {};
@@ -597,6 +660,9 @@ public:
     int domain_bdf() const noexcept { return domain_bdf_; }
 
     IonBuffer alloc_ion(size_t bytes);
+    IonBuffer alloc_ion_with_mask(size_t bytes, uint32_t heap_mask);
+    uint32_t ion_heap_mask() const noexcept { return ion_heap_mask_; }
+    uint32_t total_ion_heaps() const noexcept { return total_heaps_; }
 
     // Upload a finalized MultiCoreCmdBuffer into ION (optionally tiled repeat_groups times for benchmarking)
     UploadedCmdBuffer upload_cmd_buffer(const MultiCoreCmdBuffer& cmd_buf, int repeat_groups = 1);
@@ -621,6 +687,7 @@ public:
     bool has_inflight() const noexcept;
     uint32_t inflight_count() const noexcept;
     int32_t multi_fullnet_func_id() const { return func_id_; }
+    bool query_ion_heaps(std::vector<IonHeapStat>& out_heaps) const;
     bool query_ion_memory(size_t& free_bytes, size_t& total_bytes) const;
 
 private:
@@ -632,6 +699,9 @@ private:
     DeviceMode mode_ = DeviceMode::Unknown;
     uint32_t chip_id_ = 0;
     int domain_bdf_ = 0;
+    uint32_t total_heaps_ = 1u;
+    uint32_t ion_heap_mask_ = 1u;
+    bool explicit_heap_mask_ = false;
     std::shared_ptr<RuntimeDevice> device_;
     int32_t func_id_ = 0;               // sg_api_multi_fullnet
     std::vector<uint8_t> launch_scratch_; // Reused serialization buffer (protected by device_->submit_mu)
