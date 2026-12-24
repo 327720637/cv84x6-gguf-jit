@@ -374,6 +374,7 @@ struct MoeFfnOnChipDecodeConfig {
     bool emit_start_barrier = false;
     bool emit_end_barrier = true;
     bool shared_gate_bf16 = false;
+    uint32_t shexp_phase1_n_start = 0; // Columns [0..shexp_phase1_n_start) already computed (e.g., overlapped with Core 0 Top-K)
 };
 
 uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,

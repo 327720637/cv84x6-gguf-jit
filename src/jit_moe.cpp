@@ -3414,8 +3414,150 @@ void emit_moe_routed_rows(MultiCoreCmdBuffer& cmd, const MoeRouterTopKConfig& ro
         ffn.n_experts != router.n_experts || !router.emit_end_barrier || !ffn.emit_end_barrier) {
         throw std::invalid_argument("incompatible routed FFN");
     }
-    emit_moe_router_topk_4core(cmd, router, msg);
+
+    // Overlap Cores 1..3 Shared Expert Phase 1 (gate+up+SwiGLU) with Core 0's serial Top-K (M == 1)!
+    // Cores 1..3 are otherwise 100% idle during Core 0 Top-K (~4.3us). Computing a 64-aligned prefix
+    // of shexp_swiglu on Cores 1..3 (split [48,48,32] = 128 cols) hides Top-K latency while leaving
+    // the remaining (ffn_shexp_size - early_n) cols 100% evenly balanced across all 4 cores in Phase 1.
+    uint32_t shexp_early_n = 0u;
+    if (router.M == 1u && cmd.num_cores() == 4u && ffn.has_shared_expert &&
+        ffn.shexp_phase1_n_start == 0u && ffn.ffn_shexp_size >= 128u &&
+        (ffn.ffn_shexp_size % 64u) == 0u &&
+        ffn.tag_act == router.tag_input && ffn.offset_norm_x == router.offset_input) {
+        const uint32_t H = ffn.hidden_size;
+        const uint32_t ng_h = H / ffn.group_size;
+        const uint32_t max_p0 = std::max(plane0_k_bytes(H, ffn.shexp_gate_bits),
+                                         plane0_k_bytes(H, ffn.shexp_up_bits));
+        const uint32_t max_p1 = std::max(plane1_k_bytes(H, ffn.shexp_gate_bits),
+                                         plane1_k_bytes(H, ffn.shexp_up_bits));
+        const bool any_split = (max_p1 > 0u);
+        auto calc_early_lmem = [&](uint32_t tn) -> uint32_t {
+            uint32_t cur = 0;
+            cur += lmem_bytes(1u, H, TiuPrec::Bf16);
+            cur += 2u * lmem_bytes(tn, max_p0, TiuPrec::Int8);
+            if (any_split) {
+                cur += 2u * lmem_bytes(tn, max_p1, TiuPrec::Int8);
+                cur += lmem_bytes(tn, H, TiuPrec::Int8);
+            }
+            cur += 2u * align64(div_up(tn, kNpuNum) * ng_h * 4u);
+            uint32_t dq_b = lmem_bytes(tn, H, TiuPrec::Bf16);
+            uint32_t sw_one = align64(div_up(tn, kNpuNum) * kEuBytes);
+            cur += std::max(dq_b, 6u * sw_one);
+            cur += 2u * align64(div_up(tn, kNpuNum) * kEuBytes);
+            cur += 2u * align64(bf16_eu_stride(tn) * 2u);
+            return cur;
+        };
+        uint32_t early_tn = 0u;
+        for (uint32_t cand : {32u, 16u}) {
+            if (calc_early_lmem(cand) <= kLaneSize) {
+                early_tn = cand;
+                break;
+            }
+        }
+        if (early_tn > 0u) {
+            shexp_early_n = 128u;
+            MoeRouterTopKConfig r_nobar = router;
+            r_nobar.emit_end_barrier = false;
+            emit_moe_router_topk_4core(cmd, r_nobar, msg);
+
+            uint32_t cur = 0;
+            const uint32_t x_addr = cur; cur += lmem_bytes(1u, H, TiuPrec::Bf16);
+            const uint32_t w_one = lmem_bytes(early_tn, max_p0, TiuPrec::Int8);
+            const uint32_t w_addr[2] = {cur, cur + w_one}; cur += 2u * w_one;
+            uint32_t whi_addr[2] = {0, 0}, u8q_addr = 0;
+            if (any_split) {
+                uint32_t hi_one = lmem_bytes(early_tn, max_p1, TiuPrec::Int8);
+                whi_addr[0] = cur; cur += hi_one;
+                whi_addr[1] = cur; cur += hi_one;
+                u8q_addr = cur; cur += lmem_bytes(early_tn, H, TiuPrec::Int8);
+            }
+            const uint32_t q_one = align64(div_up(early_tn, kNpuNum) * ng_h * 4u);
+            const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
+            const uint32_t dq_b = lmem_bytes(early_tn, H, TiuPrec::Bf16);
+            const uint32_t sw_one = align64(div_up(early_tn, kNpuNum) * kEuBytes);
+            const uint32_t dq_sw_addr = cur; cur += std::max(dq_b, 6u * sw_one);
+            const uint32_t yt_one = align64(div_up(early_tn, kNpuNum) * kEuBytes);
+            const uint32_t gate_bf = cur; cur += yt_one;
+            const uint32_t up_bf = cur;   cur += yt_one;
+            const uint32_t y_one = align64(bf16_eu_stride(early_tn) * 2u);
+            const uint32_t y_out[2] = {cur, cur + y_one};
+
+            // Partition 128 cols across idle Cores 1, 2, 3 as [48, 48, 32] (all multiples of 16)
+            const uint32_t c_start[4] = {0u, 0u, 48u, 96u};
+            const uint32_t c_len[4]   = {0u, 48u, 48u, 32u};
+            const uint32_t g_p0 = plane0_k_bytes(H, ffn.shexp_gate_bits);
+            const uint32_t g_p1 = plane1_k_bytes(H, ffn.shexp_gate_bits);
+            const uint32_t u_p0 = plane0_k_bytes(H, ffn.shexp_up_bits);
+            const uint32_t u_p1 = plane1_k_bytes(H, ffn.shexp_up_bits);
+
+            for (uint32_t c = 1u; c < 4u; ++c) {
+                CoreCmdStream& st = cmd.core(c);
+                struct EarlyJob { uint32_t n_abs, tn; };
+                std::vector<EarlyJob> ejobs;
+                for (uint32_t ln = 0; ln < c_len[c]; ln += early_tn) {
+                    ejobs.push_back({c_start[c] + ln, std::min(early_tn, c_len[c] - ln)});
+                }
+                st.emit_dma_tensor(make_s2l_2d(1u, H, H, DmaFormat::Bf16, ffn.tag_act, ffn.offset_norm_x, x_addr));
+                auto load_ehalf = [&](const EarlyJob& jb, bool is_up, uint32_t buf) {
+                    const uint32_t p0 = is_up ? u_p0 : g_p0;
+                    const uint32_t p1 = is_up ? u_p1 : g_p1;
+                    const uint16_t sym_zp = is_up ? ffn.shexp_up_sym_zp : ffn.shexp_gate_sym_zp;
+                    const uint64_t off_w = is_up ? ffn.offset_shexp_up_w : ffn.offset_shexp_gate_w;
+                    const uint64_t off_q = is_up ? ffn.offset_shexp_up_q : ffn.offset_shexp_gate_q;
+                    st.emit_dma_tensor(make_s2l_2d(jb.tn, p0, p0, DmaFormat::Int8,
+                                                   ffn.tag_shexp_weights,
+                                                   off_w + static_cast<uint64_t>(jb.n_abs) * p0,
+                                                   w_addr[buf]));
+                    if (p1 > 0u) {
+                        const uint64_t p1_base = off_w + static_cast<uint64_t>(ffn.ffn_shexp_size) * p0;
+                        st.emit_dma_tensor(make_s2l_2d(jb.tn, p1, p1, DmaFormat::Int8,
+                                                       ffn.tag_shexp_weights,
+                                                       p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
+                                                       whi_addr[buf]));
+                    }
+                    st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, ffn.tag_shexp_weights, off_q,
+                                                         jb.n_abs, 0, q_addr[buf], sym_zp));
+                };
+                auto store_ejob = [&](const EarlyJob& jb, uint32_t slot) {
+                    st.emit_dma_tensor(make_l2s_2d(1u, jb.tn, ffn.ffn_shexp_size, DmaFormat::Bf16,
+                                                   y_out[slot], ffn.tag_act,
+                                                   ffn.offset_shexp_swiglu + static_cast<uint64_t>(jb.n_abs) * 2ULL));
+                };
+                load_ehalf(ejobs[0], /*is_up=*/false, 0u);
+                for (size_t j = 0; j < ejobs.size(); ++j) {
+                    const auto& jb = ejobs[j];
+                    const uint32_t out_slot = static_cast<uint32_t>(j & 1u);
+                    st.parallel_begin();
+                    load_ehalf(jb, /*is_up=*/true, 1u);
+                    if (j > 0u) store_ejob(ejobs[j - 1u], static_cast<uint32_t>((j - 1u) & 1u));
+                    emit_dequant_weight_tile_lmem(st, jb.tn, H, ffn.group_size, ffn.shexp_gate_bits, false,
+                                                  w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
+                                                  ffn.shexp_gate_sym_zp);
+                    st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, gate_bf, false, TiuPrec::Bf16));
+                    st.parallel_end();
+
+                    st.parallel_begin();
+                    if (j + 1u < ejobs.size()) load_ehalf(ejobs[j + 1u], /*is_up=*/false, 0u);
+                    emit_dequant_weight_tile_lmem(st, jb.tn, H, ffn.group_size, ffn.shexp_up_bits, false,
+                                                  w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
+                                                  ffn.shexp_up_sym_zp);
+                    st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, up_bf, false, TiuPrec::Bf16));
+                    emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot]);
+                    st.parallel_end();
+                }
+                store_ejob(ejobs.back(), static_cast<uint32_t>((ejobs.size() - 1u) & 1u));
+            }
+            uint16_t bm = msg;
+            msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+            cmd.emit_all_cores_barrier(bm);
+        }
+    }
+    if (shexp_early_n == 0u) {
+        emit_moe_router_topk_4core(cmd, router, msg);
+    }
+
     auto row_cfg = ffn;
+    row_cfg.shexp_phase1_n_start = shexp_early_n;
     for (uint32_t row = 0; row < router.M; ++row) {
         const uint64_t act = uint64_t(row) * router.hidden_size * sizeof(uint16_t);
         const uint64_t route = uint64_t(row) * router.top_k * kEuBytes;
@@ -3465,12 +3607,16 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
         uint32_t exp_n_start[kCoreNum] = {0}, exp_n_len[kCoreNum] = {0};
         partition_cores(cfg.ffn_exp_size, num_cores, exp_n_start, exp_n_len, /*prefer_multiple_16=*/true);
         uint32_t sh_n_start[kCoreNum] = {0}, sh_n_len[kCoreNum] = {0};
-        if (cfg.has_shared_expert) {
-            partition_cores(cfg.ffn_shexp_size, num_cores, sh_n_start, sh_n_len, /*prefer_multiple_16=*/true);
+        const uint32_t sh_p1_rem = (cfg.has_shared_expert && cfg.shexp_phase1_n_start < cfg.ffn_shexp_size)
+                                       ? (cfg.ffn_shexp_size - cfg.shexp_phase1_n_start)
+                                       : 0u;
+        if (sh_p1_rem > 0u) {
+            partition_cores(sh_p1_rem, num_cores, sh_n_start, sh_n_len, /*prefer_multiple_16=*/true);
+            for (uint32_t c = 0; c < num_cores; ++c) sh_n_start[c] += cfg.shexp_phase1_n_start;
         }
         const uint32_t max_core_n = std::max(
             *std::max_element(exp_n_len, exp_n_len + num_cores),
-            cfg.has_shared_expert ? *std::max_element(sh_n_len, sh_n_len + num_cores) : 0u);
+            sh_p1_rem > 0u ? *std::max_element(sh_n_len, sh_n_len + num_cores) : 0u);
         const uint32_t gu_slice_gcd = gcd_u32(cfg.gate_sliced.slice_n, cfg.up_sliced.slice_n);
 
         uint32_t max_p0 = std::max(plane0_k_bytes(H, cfg.gate_bits), plane0_k_bytes(H, cfg.up_bits));
