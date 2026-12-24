@@ -1,8 +1,11 @@
 #include "test_framework.hpp"
 #include "../src/qsa_pool.hpp"
+#include "../src/recurrent_move.hpp"
 #include "../src/static_program.hpp"
 
 #include "cv84x6/gguf.hpp"
+#include "cv84x6/jit_layer.hpp"
+#include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "cv84x6/jit_qwen4_primitives.hpp"
 
@@ -947,6 +950,100 @@ TEST_CASE(qsa_single_row_selector_matches_group_selector) {
     detail::select_qsa_single_row(scores.data(), pool_idxs.data(), tail_idxs.data(),
                                   n_pool, kpool, top_k, capacity, order, cells);
     ASSERT_TRUE(cells == ref[0].cells);
+}
+
+TEST_CASE(ple_conv_shadow_checkpoint_roundtrip_and_bounds) {
+    // Upstream p_l stores [hist, conv_dim] with hist contiguous per channel;
+    // NPU ple_conv_shadow stores [hist, conv_dim] row-major (conv_dim contiguous per tap).
+    for (auto [conv_dim, hist] : std::vector<std::pair<uint32_t, uint32_t>>{{64u, 3u}, {128u, 9u}, {8192u, 9u}}) {
+        const size_t n = static_cast<size_t>(conv_dim) * hist;
+        std::vector<float> upstream(n), shadow(n, -1.0f), restored(n, -2.0f);
+        for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+            for (uint32_t r = 0; r < hist; ++r) {
+                upstream[static_cast<size_t>(ch) * hist + r] =
+                    static_cast<float>(r * 10000u + (ch % 997u)) * 0.25f - 17.5f;
+            }
+        }
+        detail::pack_ple_conv_shadow(upstream.data(), conv_dim, hist, shadow.data());
+        for (uint32_t r = 0; r < hist; ++r) {
+            for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+                const float expected = upstream[static_cast<size_t>(ch) * hist + r];
+                ASSERT_EQ(shadow[static_cast<size_t>(r) * conv_dim + ch], expected);
+            }
+        }
+        detail::unpack_ple_conv_shadow(shadow.data(), conv_dim, hist, restored.data());
+        ASSERT_TRUE(restored == upstream);
+    }
+
+    // Invalid zero dims or null pointers must reject cleanly.
+    float dummy = 0.0f;
+    bool threw = false;
+    try { detail::pack_ple_conv_shadow(nullptr, 64u, 9u, &dummy); } catch (const std::invalid_argument&) { threw = true; }
+    ASSERT_TRUE(threw);
+    threw = false;
+    try { detail::pack_ple_conv_shadow(&dummy, 0u, 9u, &dummy); } catch (const std::invalid_argument&) { threw = true; }
+    ASSERT_TRUE(threw);
+    threw = false;
+    try { detail::unpack_ple_conv_shadow(&dummy, 64u, 0u, &dummy); } catch (const std::invalid_argument&) { threw = true; }
+    ASSERT_TRUE(threw);
+}
+
+TEST_CASE(gdn_wy_scratch_overlap_and_unconditional_refresh) {
+    // Verify that in hybrid HC+MoE+GDN layouts, a smaller prefill chunk (M=4 or M=6)
+    // extends its combined scratch past a larger chunk's (M=11 or M=13) gdn_wy_const offset,
+    // and that stage_gdn_wy_constants always refreshes the WY region after clobber.
+    auto total_hc_scratch = [](uint32_t M) {
+        const auto neu = plan_neuron_layout(M, 2048u, 512u, 16u, 2u, 256u, true, 16u, 32u, 128u, false);
+        const auto moe = plan_moe_scratch_layout(M, 2048u, 512u, 8u, 512u, M >= 8u);
+        const uint64_t hc_dim = 4u * 2048u;
+        uint64_t cur = 0;
+        auto add = [&](size_t b) { cur += align_up_sz(std::max<size_t>(b, 256u), 4096u); };
+        add(M * hc_dim * 2u); // hc_res
+        add(M * hc_dim * 2u); // hc_xn
+        add(M * hc_dim * 2u); // hc_gate
+        add(M * 256u * 2u);   // hc_lo
+        add(M * 4u * 2u);     // hc_inj
+        add(M * 1024u * 2u);  // ple_emb
+        if (M > 1u) add((9u + M) * hc_dim * 2u); // ple_cbuf (hist=9)
+        add(M * 8u * 256u * 2u); // qsa_qidx
+        add(M * 256u * 2u);      // qsa_kraw
+        return std::pair<uint64_t, uint64_t>{neu.gdn_wy_const, neu.total_bytes + moe.total_bytes + cur};
+    };
+
+    const auto [wy11, end11] = total_hc_scratch(11u);
+    const auto [wy4, end4] = total_hc_scratch(4u);
+    const auto [wy13, end13] = total_hc_scratch(13u);
+    const auto [wy6, end6] = total_hc_scratch(6u);
+    (void)wy4;
+    ASSERT_TRUE(end4 > wy11);
+    ASSERT_TRUE(end6 > wy13);
+
+    std::vector<uint8_t> expected_wy;
+    fill_gdn_wy_constants(expected_wy, kGdnWyChunkSize);
+    ASSERT_TRUE(!expected_wy.empty());
+
+    std::vector<uint8_t> shared_scratch(static_cast<size_t>(std::max(end11, end13)), 0u);
+    std::vector<uint8_t> wy_cache;
+    uint32_t upload_calls = 0u;
+    auto upload = [&](const void* src, size_t bytes, uint64_t dst_off) {
+        ASSERT_TRUE(dst_off <= shared_scratch.size() && bytes <= shared_scratch.size() - dst_off);
+        std::memcpy(shared_scratch.data() + dst_off, src, bytes);
+        ++upload_calls;
+    };
+
+    // 1. First M=11 prefill stages WY constants at wy11.
+    detail::stage_gdn_wy_constants(wy_cache, wy11, upload);
+    ASSERT_EQ(upload_calls, 1u);
+    ASSERT_EQ(std::memcmp(shared_scratch.data() + wy11, expected_wy.data(), expected_wy.size()), 0);
+
+    // 2. Intervening M=4 prefill clobbers [0, end4), overwriting [wy11, wy11 + expected_wy.size()).
+    std::fill(shared_scratch.begin(), shared_scratch.begin() + static_cast<ptrdiff_t>(end4), uint8_t{0xA5});
+    ASSERT_TRUE(std::memcmp(shared_scratch.data() + wy11, expected_wy.data(), expected_wy.size()) != 0);
+
+    // 3. Second M=11 prefill at the exact same offset MUST refresh WY constants unconditionally.
+    detail::stage_gdn_wy_constants(wy_cache, wy11, upload);
+    ASSERT_EQ(upload_calls, 2u);
+    ASSERT_EQ(std::memcmp(shared_scratch.data() + wy11, expected_wy.data(), expected_wy.size()), 0);
 }
 
 int main() {

@@ -1,12 +1,50 @@
 #pragma once
 
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_ops.hpp"
 
 #include <algorithm>
 #include <stdexcept>
 #include <vector>
 
 namespace cv84x6::detail {
+
+// Populate and upload Chunkwise WY triangular constants into the active
+// scratch window. neuron_ion is shared across variable-M layouts, so smaller
+// batches (e.g. M=4/6 MoE+HC scratch) overwrite a larger batch's gdn_wy_const
+// range; never skip the upload based on a cached (addr, offset) pair.
+template <class UploadFn>
+inline void stage_gdn_wy_constants(std::vector<uint8_t>& cache, uint64_t dst_offset, UploadFn&& upload) {
+    if (cache.empty()) {
+        fill_gdn_wy_constants(cache, kGdnWyChunkSize);
+    }
+    upload(cache.data(), cache.size(), dst_offset);
+}
+
+// Upstream p_l stores each slot row as [hist, conv_dim] with hist contiguous
+// per channel (src[ch * hist + r]); ple_conv_shadow stores [hist, conv_dim]
+// row-major (dst[r * conv_dim + ch]).
+inline void pack_ple_conv_shadow(const float* src, uint32_t conv_dim, uint32_t hist, float* dst) {
+    if (!src || !dst || !conv_dim || !hist) {
+        throw std::invalid_argument("pack_ple_conv_shadow: invalid dimensions");
+    }
+    for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+        for (uint32_t r = 0; r < hist; ++r) {
+            dst[static_cast<size_t>(r) * conv_dim + ch] = src[static_cast<size_t>(ch) * hist + r];
+        }
+    }
+}
+
+inline void unpack_ple_conv_shadow(const float* src, uint32_t conv_dim, uint32_t hist, float* dst) {
+    if (!src || !dst || !conv_dim || !hist) {
+        throw std::invalid_argument("unpack_ple_conv_shadow: invalid dimensions");
+    }
+    for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+        for (uint32_t r = 0; r < hist; ++r) {
+            dst[static_cast<size_t>(ch) * hist + r] = src[static_cast<size_t>(r) * conv_dim + ch];
+        }
+    }
+}
 
 // Include the slot number in the sequence of inputs. Folding slots modulo
 // four would alias a rollback in slot i with a rollback in slot i+4.

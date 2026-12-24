@@ -191,10 +191,6 @@ struct BackendContext {
     std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_gdma;
     // Packed single-DMA command pools for non-mmap (PCIe EP) MoE wave uploads (1 s2d per wave vs 8)
     std::array<IonBuffer, 2> moe_prefill_cmd_packed;
-    IonBuffer gdn_wy_const_ion;
-    bool gdn_wy_uploaded = false;
-    uint64_t gdn_wy_ion_addr = 0;
-    uint64_t gdn_wy_offset = 0;
     std::vector<uint8_t> cached_gdn_wy_bytes;
 
     // Incremental decode causal mask state (4-byte mask update per decode step!)

@@ -1,6 +1,7 @@
 #include "request.hpp"
 #include "embedding_rows.hpp"
 #include "expert_gather.hpp"
+#include "recurrent_move.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -100,17 +101,14 @@ void HcRequest::prepare_scratch() {
         ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(std::max<uint32_t>(1u, g.n_outputs)) * g.vocab_size * sizeof(uint16_t));
     }
 
-    // Upload GDN WY constants once for prefill (n_seq_tokens > 8)
+    // Upload GDN WY constants for prefill (n_seq_tokens > 8). Always refresh
+    // because intervening smaller-M batches can overwrite this scratch range.
     if (graph.n_gdn_layers > 0 && (M / std::max<uint32_t>(1u, history.gdn_n_seqs)) > 8u) {
-        if (ctx.cached_gdn_wy_bytes.empty()) {
-            fill_gdn_wy_constants(ctx.cached_gdn_wy_bytes, kGdnWyChunkSize);
-        }
-        if (ctx.gdn_wy_ion_addr != ctx.neuron_ion.device_addr() || ctx.gdn_wy_offset != scratch.neuron.gdn_wy_const) {
-            ctx.neuron_ion.upload(ctx.cached_gdn_wy_bytes.data(), ctx.cached_gdn_wy_bytes.size(),
-                                  static_cast<size_t>(scratch.neuron.gdn_wy_const));
-            ctx.gdn_wy_ion_addr = ctx.neuron_ion.device_addr();
-            ctx.gdn_wy_offset = scratch.neuron.gdn_wy_const;
-        }
+        detail::stage_gdn_wy_constants(
+            ctx.cached_gdn_wy_bytes, scratch.neuron.gdn_wy_const,
+            [&](const void* src, size_t bytes, uint64_t off) {
+                ctx.neuron_ion.upload(src, bytes, static_cast<size_t>(off));
+            });
     }
 
     // Upload input embeddings [M, hidden] BF16 -> nlayout.hidden, and PLE emb [M, ple_emb_dim] BF16 -> q4.ple_emb

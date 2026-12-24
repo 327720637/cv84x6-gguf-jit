@@ -1,5 +1,6 @@
 #include "llm_batch.hpp"
 #include "conversion.hpp"
+#include "recurrent_move.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -191,16 +192,11 @@ void LlmBatch::fill_mask(const std::vector<uint32_t>& tokens, uint32_t bucket, f
 
 void LlmBatch::upload_wy(BackendContext& ctx, const NeuronLayout& layout) const {
     if (n_gdn_layers == 0) return;
-    if (ctx.cached_gdn_wy_bytes.empty()) {
-        fill_gdn_wy_constants(ctx.cached_gdn_wy_bytes, kGdnWyChunkSize);
-    }
-    if (ctx.gdn_wy_ion_addr != ctx.neuron_ion.device_addr() ||
-        ctx.gdn_wy_offset != layout.gdn_wy_const) {
-        ctx.neuron_ion.upload(ctx.cached_gdn_wy_bytes.data(), ctx.cached_gdn_wy_bytes.size(),
-                              layout.gdn_wy_const);
-        ctx.gdn_wy_ion_addr = ctx.neuron_ion.device_addr();
-        ctx.gdn_wy_offset = layout.gdn_wy_const;
-    }
+    detail::stage_gdn_wy_constants(
+        ctx.cached_gdn_wy_bytes, layout.gdn_wy_const,
+        [&](const void* src, size_t bytes, uint64_t off) {
+            ctx.neuron_ion.upload(src, bytes, static_cast<size_t>(off));
+        });
 }
 
 bool LlmBatch::equal_streams(const BackendContext& ctx) const {
