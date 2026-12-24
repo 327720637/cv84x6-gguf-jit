@@ -2116,6 +2116,10 @@ uint32_t emit_latent_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
             peak_lmem = std::max(peak_lmem, emit_dq2_matmul_4core(cmd_buf, mm).peak_lmem_bytes_per_lane);
         }
 
+        // Synchronize all cores before in-place ReluSqr: UpProj writes interleaved
+        // slice groups [g*4*sn + c*sn] while ReluSqr partitions F contiguously across cores.
+        cmd_buf.emit_all_cores_barrier(next_msg());
+
         // 2b. Soft-capped ReLU^2 in-place on act_off [bk.count, F]
         ReluSqrConfig rc;
         rc.M = bk.count;

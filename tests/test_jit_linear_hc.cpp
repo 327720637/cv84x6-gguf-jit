@@ -515,6 +515,58 @@ TEST_CASE(g3_emu_latent_moe_mxfp4_decode_and_prefill) {
     }
 }
 
+TEST_CASE(latent_moe_prefill_multigroup_barriers) {
+    // Regression: when UpProj spans multiple slice groups (e.g. L=768, F=4096, E=512 -> 8 slices,
+    // up_n_grps=2), UpProj writes interleaved core slices while ReluSqr partitions F contiguously.
+    // Every active bucket must emit BOTH an UpProj->ReluSqr barrier and a ReluSqr->DownProj barrier.
+    const uint32_t L = 768u, F = 4096u, E = 512u, M = 4u, K_top = 4u;
+    MoeSlicedWeightLayout sl_u{}, sl_d{};
+    ASSERT_TRUE(plan_moe_sliced_weight_layout(F, L, E, 4u, 32u, kSymZpMxfp4, sl_u));
+    ASSERT_TRUE(plan_moe_sliced_weight_layout(L, F, E, 4u, 32u, kSymZpMxfp4, sl_d));
+    ASSERT_EQ(sl_u.n_slices, 8u);
+    ASSERT_EQ(sl_d.n_slices, 8u);
+
+    MoeRouteResult route;
+    route.M = M;
+    route.top_k = K_top;
+    route.gather_tok.resize(M * K_top, 0u);
+    route.scatter_pos.resize(M * K_top, 0u);
+    route.expert_weights.assign(M * K_top, 0.25f);
+    for (uint32_t i = 0; i < M * K_top; ++i) {
+        route.gather_tok[i] = i / K_top;
+        route.scatter_pos[i] = i;
+    }
+    route.buckets = {{0u, 0u, 4u}, {17u, 4u, 4u}, {255u, 8u, 4u}, {511u, 12u, 4u}};
+
+    const uint32_t P = M * K_top;
+    uint64_t off = 0;
+    auto aoff = [&](size_t sz) { uint64_t r = off; off = align_up_sz(off + sz, 256u); return r; };
+    LatentMoePrefillConfig pc;
+    pc.M = M; pc.latent_dim = L; pc.ffn_exp_size = F; pc.n_experts = E;
+    pc.group_size = 32u; pc.up_bits = 4u; pc.down_bits = 4u;
+    pc.up_sym_zp = kSymZpMxfp4; pc.down_sym_zp = kSymZpMxfp4;
+    pc.relu_cap_limit = 16.0f;
+    pc.up_sliced = sl_u; pc.down_sliced = sl_d;
+    pc.tag_act = 4; pc.tag_up_weights = 9; pc.tag_down_weights = 21;
+    pc.offset_latent_in = aoff(M * L * 2u);
+    pc.offset_packed_in = aoff(P * L * 2u);
+    pc.offset_packed_act = aoff(P * F * 2u);
+    pc.offset_packed_out = aoff(P * L * 2u);
+    pc.offset_latent_out = aoff(M * L * 2u);
+
+    MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+    uint16_t msg = 0x18;
+    emit_latent_moe_prefill_4core(cmd, pc, route, msg);
+    cmd.finalize();
+
+    auto vr = verify_cmd_buffer(cmd);
+    ASSERT_TRUE(vr.ok);
+    // Expected all-cores barriers: 1 (after gather) + 2*4 (Up->ReluSqr & ReluSqr->Down per bucket)
+    //                              + 1 (before scatter) + 1 (end) = 11 barriers.
+    // Each 4-core barrier emits 4 cores * (BDC send+wait + GDMA send+wait) = 16 MsgSync ops.
+    ASSERT_EQ(vr.total_msg_sync_ops, 11u * 16u);
+}
+
 int main() {
     return test_fw::run_all("test_jit_linear_hc");
 }
