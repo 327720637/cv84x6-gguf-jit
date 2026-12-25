@@ -1,6 +1,7 @@
 #include "cv84x6/isa.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 #include <string>
 
@@ -26,19 +27,175 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
 
     // Tile through CV84X6's 1 MiB on-chip L2 SRAM using <= 512 KiB BF16 per chunk.
     constexpr uint32_t kMaxChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u); // 262144 BF16 = 512 KiB
-    static_assert(static_cast<uint64_t>(kMaxChunkElems) * 2ULL <= kL2SramSizeBytes,
-                  "C2C AllReduce tile exceeds L2 SRAM capacity");
+    constexpr uint64_t kL2HalfBytes = kL2SramSizeBytes / 2u; // 512 KiB ping-pong slot size
+    static_assert(static_cast<uint64_t>(kMaxChunkElems) * 2ULL <= kL2HalfBytes,
+                  "C2C AllReduce tile exceeds half L2 SRAM capacity");
     // For tiny decode payloads (<= 8 KiB), Core 3 alone stages DDR <-> L2 SRAM so both
     // 4-core GDMA-only barriers around the CDMA exchange are completely eliminated!
     constexpr uint32_t kSingleCoreCopyMaxElems = 4096u;
 
+    auto next_barrier_msg = [&]() -> uint16_t {
+        // Keep all-cores barrier IDs strictly in [0x18, kC2cGdmaBarrierBase), disjoint from
+        // GDMA-only C2C barriers (0x2A..0x2B) and CDMA sync IDs (0x2C..0x2F).
+        uint16_t m = (msg >= 0x18u && msg < kC2cGdmaBarrierBase) ? msg : uint16_t{0x18u};
+        msg = static_cast<uint16_t>(0x18u + ((m - 0x18u + 1u) % (kC2cGdmaBarrierBase - 0x18u)));
+        return m;
+    };
+
     // Synchronize all 4 cores (BDC + GDMA) before reading DDR partial sums into L2 SRAM
     // unless the caller already ended the preceding producer with an all-cores barrier.
     if (!skip_start_barrier) {
-        cmd.emit_all_cores_barrier(msg++);
+        cmd.emit_all_cores_barrier(next_barrier_msg());
     }
 
     auto& cdma = cmd.cdma();
+    const uint32_t n_chunks = div_up(n_elems, kMaxChunkElems);
+    const char* no_pp = std::getenv("CV84X6_NO_C2C_PINGPONG");
+    const bool use_pingpong = (n_chunks >= 2u) && (!no_pp || no_pp[0] == '\0' || no_pp[0] == '0');
+
+    auto emit_4core_stage = [&](uint32_t chunk_idx, uint64_t l2_addr) {
+        const uint32_t elem_off = chunk_idx * kMaxChunkElems;
+        const uint32_t chunk_elems = std::min(kMaxChunkElems, n_elems - elem_off);
+        const uint32_t q = chunk_elems / kCoreNum;
+        const uint32_t rem = chunk_elems % kCoreNum;
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            const uint32_t cnt = q + (c < rem ? 1u : 0u);
+            if (cnt == 0u) continue;
+            const uint32_t local_elem = c * q + std::min(c, rem);
+            const uint64_t local_byte = static_cast<uint64_t>(local_elem) * 2ULL;
+            const uint64_t ddr_byte = src_off + static_cast<uint64_t>(elem_off + local_elem) * 2ULL;
+
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.src_addr = make_tagged_addr(ddr_tag, ddr_byte);
+            dg.dst_addr = l2_addr + local_byte;
+            cmd.core(c).emit_dma_general(dg);
+        }
+    };
+
+    auto emit_4core_drain = [&](uint32_t chunk_idx, uint64_t l2_addr) {
+        const uint32_t elem_off = chunk_idx * kMaxChunkElems;
+        const uint32_t chunk_elems = std::min(kMaxChunkElems, n_elems - elem_off);
+        const uint32_t q = chunk_elems / kCoreNum;
+        const uint32_t rem = chunk_elems % kCoreNum;
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            const uint32_t cnt = q + (c < rem ? 1u : 0u);
+            if (cnt == 0u) continue;
+            const uint32_t local_elem = c * q + std::min(c, rem);
+            const uint64_t local_byte = static_cast<uint64_t>(local_elem) * 2ULL;
+            const uint64_t ddr_byte = dst_off + static_cast<uint64_t>(elem_off + local_elem) * 2ULL;
+
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.src_addr = l2_addr + local_byte;
+            dg.dst_addr = make_tagged_addr(ddr_tag, ddr_byte);
+            cmd.core(c).emit_dma_general(dg);
+        }
+    };
+
+    if (use_pingpong) {
+        // Double-buffered 512 KiB x 2 L2 SRAM ping-pong pipeline:
+        // Overlaps DDR<->L2 GDMA staging/drain on slot ((k+1)&1) with CDMA C2C Send+RecvAdd on slot (k&1),
+        // and replaces (n_chunks - 1) full 8-engine barriers with lightweight 4-core GDMA barriers.
+        const uint16_t gdma_pre = kC2cGdmaBarrierBase;
+        const uint16_t gdma_post = static_cast<uint16_t>(kC2cGdmaBarrierBase + 1u);
+
+        // Prologue: stage chunk 0 into L2[0] and kick off CDMA chunk 0.
+        // Use gdma_post (0x2B) here so consecutive 4-core GDMA barriers strictly alternate
+        // 0x2B (prologue) -> 0x2A (k=0 stage) -> 0x2B (k=0 post) -> 0x2A (k=1 stage) -> ...
+        // and never reuse the same hardware message counter back-to-back!
+        emit_4core_stage(0u, kL2SramBaseAddr);
+        cmd.emit_gdma_only_barrier(gdma_post);
+        {
+            const uint8_t ccl_pre0 = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
+            cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_pre0, 2u);
+            cdma.emit_nop();
+            cdma.emit_tx_send_msg(ccl_pre0, 2u);
+            cdma.emit_tx_wait_msg(ccl_pre0, 2u);
+            cdma.emit_nop();
+        }
+
+        for (uint32_t k = 0; k < n_chunks; ++k) {
+            const uint32_t elem_off = k * kMaxChunkElems;
+            const uint32_t chunk_elems = std::min(kMaxChunkElems, n_elems - elem_off);
+            const uint64_t cur_l2 = kL2SramBaseAddr + static_cast<uint64_t>(k & 1u) * kL2HalfBytes;
+            const uint64_t alt_l2 = kL2SramBaseAddr + static_cast<uint64_t>((k + 1u) & 1u) * kL2HalfBytes;
+            const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
+            const uint8_t ccl_post = static_cast<uint8_t>(ccl_pre + 1u);
+
+            // CDMA runs chunk k on cur_l2
+            CdmaSendDesc sd;
+            sd.intr_en = 1;
+            sd.stride_enable = 1;
+            sd.nchw_copy = 1;
+            sd.src_data_format = DmaFormat::Bf16;
+            sd.psum_op = 1;
+            sd.n_elems = chunk_elems;
+            sd.src_addr = make_tagged_addr(ddr_tag, src_off + static_cast<uint64_t>(elem_off) * 2ULL);
+            cdma.emit_send(sd);
+
+            CdmaRecvDesc rd;
+            rd.intr_en = 0;
+            rd.stride_enable = 1;
+            rd.nchw_copy = 0;
+            rd.dst_data_format = DmaFormat::Bf16;
+            rd.reduce_op = CdmaReduceOp::Add;
+            rd.n_elems = chunk_elems;
+            rd.dst_addr = cur_l2;
+            cdma.emit_recv(rd);
+
+            // Concurrently on all 4 GDMAs (using alt_l2, completely disjoint from cur_l2!):
+            // 1) drain reduced chunk k-1 from alt_l2 -> DDR
+            if (k > 0u) {
+                emit_4core_drain(k - 1u, alt_l2);
+            }
+            // 2) stage next chunk k+1 from DDR -> alt_l2
+            if (k + 1u < n_chunks) {
+                const uint32_t next_elems = std::min(kMaxChunkElems, n_elems - (k + 1u) * kMaxChunkElems);
+                if (k > 0u) {
+                    const uint32_t prev_elems = std::min(kMaxChunkElems, n_elems - (k - 1u) * kMaxChunkElems);
+                    if (next_elems != prev_elems) {
+                        // Uneven tail slice changes per-core L2 offsets; drain all cores before overwriting alt_l2
+                        // without reusing gdma_pre back-to-back.
+                        cmd.emit_all_cores_barrier(next_barrier_msg());
+                    }
+                }
+                emit_4core_stage(k + 1u, alt_l2);
+                cmd.emit_gdma_only_barrier(gdma_pre);
+            }
+
+            // Wait for CDMA chunk k to finish reducing into cur_l2
+            cdma.emit_nop();
+            cdma.emit_tx_send_msg(ccl_post, 2u);
+            cdma.emit_tx_wait_msg(ccl_post, 2u);
+            cdma.emit_nop();
+            cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(ccl_post, 2u);
+
+            ++c2c_seq;
+
+            // Immediately kick off CDMA chunk k+1 on alt_l2 (already staged & barriered!)
+            if (k + 1u < n_chunks) {
+                const uint8_t next_ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
+                cmd.core(kCoreNum - 1u).emit_gdma_msg_sync(next_ccl_pre, 2u);
+                cdma.emit_nop();
+                cdma.emit_tx_send_msg(next_ccl_pre, 2u);
+                cdma.emit_tx_wait_msg(next_ccl_pre, 2u);
+                cdma.emit_nop();
+            }
+
+            // Confirm to all 4 GDMAs that cur_l2 is ready to drain
+            cmd.emit_gdma_only_barrier(gdma_post);
+        }
+
+        // Epilogue: drain final chunk (n_chunks - 1) from L2 -> DDR and full 8-engine barrier
+        const uint64_t last_l2 = kL2SramBaseAddr + static_cast<uint64_t>((n_chunks - 1u) & 1u) * kL2HalfBytes;
+        emit_4core_drain(n_chunks - 1u, last_l2);
+        cmd.emit_all_cores_barrier(next_barrier_msg());
+        return;
+    }
+
     for (uint32_t elem_off = 0; elem_off < n_elems; elem_off += kMaxChunkElems) {
         const uint32_t chunk_elems = std::min(kMaxChunkElems, n_elems - elem_off);
         const bool single_core_copy = (chunk_elems <= kSingleCoreCopyMaxElems);
@@ -142,7 +299,7 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
 
         // 8. Full 8-engine barrier: guarantees L2 SRAM is drained before the next chunk
         //    (when tiling > 512 KiB) and guarantees all cores' BDC+GDMA observe reduced DDR.
-        cmd.emit_all_cores_barrier(msg++);
+        cmd.emit_all_cores_barrier(next_barrier_msg());
         ++c2c_seq;
     }
 }

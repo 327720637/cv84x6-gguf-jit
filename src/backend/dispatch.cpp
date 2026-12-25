@@ -294,8 +294,11 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
                          (llm.last_node_idx < n_nodes - 1) ? 1 : 0);
         }
         try {
+            const bool log_gc = env_flag("CV84X6_MOE_PROFILE") && llm.M >= 64u;
+            const auto gc_t0 = log_gc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const auto launches = ctx.stats.multi_fullnet_launches;
             auto st = execute(ctx, llm);
+            const auto gc_t1 = log_gc ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             if (st == GGML_STATUS_SUCCESS) {
                 int tail_start = llm.last_node_idx + 1;
                 // If stochastic BF16 sampling is disabled via ablation flag, execute tail ops via fallback!
@@ -336,6 +339,13 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
                     if (i == llm.h_nextn_write_idx && !llm.has_hc && !llm.has_ple) continue;
                     auto tst = execute_fallback_node(ctx.stats, ggml_graph_node(cgraph, i));
                     if (tst != GGML_STATUS_SUCCESS) return tst;
+                }
+                if (log_gc) {
+                    const double exec_ms = us_since(gc_t0) / 1000.0;
+                    const double tail_ms = us_since(gc_t1) / 1000.0;
+                    std::fprintf(stderr, "[cv84x6-gc] M=%u n_out=%u prefix=%d tail_nodes=%d exec=%.2fms tail=%.2fms\n",
+                                 llm.M, llm.n_outputs, cached->prefix_end, n_nodes - tail_start,
+                                 exec_ms - tail_ms, tail_ms);
                 }
                 return GGML_STATUS_SUCCESS;
             }

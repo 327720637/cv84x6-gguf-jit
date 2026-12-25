@@ -2315,6 +2315,130 @@ TEST_CASE(g3_emu_mxfp4_matmul_and_swiglu_exact) {
     }
 }
 
+TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
+    DetRng rng(0x51A5E501ULL);
+    // 1. Fused GDN Stage 5 (RMSNormGated * SiLU(z) inside Stage 4 WY recurrence) at M=64, D=128
+    {
+        const uint32_t M = 64u, nk = 4u, nv = 8u, D = 128u, ck = 4u;
+        const uint32_t key_dim = nk * D, val_dim = nv * D, conv_dim = 2u * key_dim + val_dim;
+        auto qkv_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * conv_dim, -0.3f, 0.3f));
+        auto z_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * val_dim, -0.6f, 0.6f));
+        auto alpha_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * nv, -0.4f, 0.4f));
+        auto beta_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * nv, -0.4f, 0.4f));
+        auto conv_w = make_rand_f32(rng, ck * conv_dim, -0.25f, 0.25f);
+        auto neg_a = make_rand_f32(rng, nv, -0.35f, -0.05f);
+        auto dt_bias = make_rand_f32(rng, nv, -0.15f, 0.15f);
+        auto ssm_norm = make_rand_f32(rng, D, 0.7f, 1.3f);
+        auto conv_state = make_rand_f32(rng, ck * conv_dim, -0.15f, 0.15f);
+        auto rec_state = make_rand_f32(rng, nv * D * D, -0.05f, 0.05f);
+
+        auto run_gdn = [&](bool do_fuse) {
+            if (do_fuse) setenv("CV84X6_GDN_FUSE_OUT", "1", 1);
+            else unsetenv("CV84X6_GDN_FUSE_OUT");
+            auto nl = plan_neuron_layout(M, 256, 256, 4, 4, 64, false, nk, nv, D);
+            GdnCoreConfig gc;
+            gc.M = M; gc.n_seqs = 1u; gc.use_chunkwise_wy = true;
+            gc.num_k_heads = nk; gc.num_v_heads = nv; gc.head_dim = D; gc.conv_kernel = ck;
+            gc.offset_qkv = nl.gdn_qkv; gc.offset_z = nl.gdn_z;
+            gc.offset_alpha = nl.gdn_alpha; gc.offset_beta = nl.gdn_beta;
+            gc.offset_conv_buf = nl.gdn_conv_buf; gc.offset_qkv_act = nl.gdn_qkv_act;
+            gc.offset_gb_buf = nl.gdn_gb_buf; gc.offset_o_buf = nl.gdn_o_buf;
+            gc.offset_wy_const = nl.gdn_wy_const; gc.offset_out = nl.attn_out;
+            gc.offset_conv_w = 0;
+            gc.offset_neg_a = align_up_sz(conv_w.size() * 4u, 256u);
+            gc.offset_dt_bias = gc.offset_neg_a + 256u;
+            gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
+            gc.conv_state_slot_stride = ck * conv_dim * 4u;
+            gc.rec_state_slot_stride = nv * D * D * 4u;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+            emit_gdn_core_4core(cmd, gc);
+            cmd.finalize();
+            unsetenv("CV84X6_GDN_FUSE_OUT");
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(gc.tag_act, nl.total_bytes + 4096u);
+            emu.alloc_region(gc.tag_weights, gc.offset_ssm_norm + D * 4u + 256u);
+            emu.alloc_region(gc.tag_conv_state, conv_state.size() * 4u + 256u);
+            emu.alloc_region(gc.tag_rec_state, rec_state.size() * 4u + 256u);
+            std::vector<uint8_t> wy_const;
+            fill_gdn_wy_constants(wy_const, kGdnWyChunkSize);
+            emu.write_region(gc.tag_act, gc.offset_wy_const, wy_const.data(), wy_const.size());
+            emu.write_region(gc.tag_act, gc.offset_qkv, qkv_bf16.data(), qkv_bf16.size() * 2u);
+            emu.write_region(gc.tag_act, gc.offset_z, z_bf16.data(), z_bf16.size() * 2u);
+            emu.write_region(gc.tag_act, gc.offset_alpha, alpha_bf16.data(), alpha_bf16.size() * 2u);
+            emu.write_region(gc.tag_act, gc.offset_beta, beta_bf16.data(), beta_bf16.size() * 2u);
+            emu.write_region(gc.tag_weights, gc.offset_conv_w, conv_w.data(), conv_w.size() * 4u);
+            emu.write_region(gc.tag_weights, gc.offset_neg_a, neg_a.data(), neg_a.size() * 4u);
+            emu.write_region(gc.tag_weights, gc.offset_dt_bias, dt_bias.data(), dt_bias.size() * 4u);
+            emu.write_region(gc.tag_weights, gc.offset_ssm_norm, ssm_norm.data(), ssm_norm.size() * 4u);
+            emu.write_region(gc.tag_conv_state, 0, conv_state.data(), conv_state.size() * 4u);
+            emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> out(M * val_dim);
+            emu.read_region(gc.tag_act, gc.offset_out, out.data(), out.size() * 2u);
+            return out;
+        };
+
+        const auto out_fused = run_gdn(/*no_fuse_out=*/false);
+        const auto out_split = run_gdn(/*no_fuse_out=*/true);
+        ASSERT_EQ(std::memcmp(out_fused.data(), out_split.data(), out_fused.size() * sizeof(uint16_t)), 0);
+    }
+
+    // 2. 1-Pass GDN Conv (M=1024, D=128): static ISA verify + zero conv_buf DDR traffic vs legacy path
+    {
+        const uint32_t M = 1024u, nk = 4u, nv = 8u, D = 128u, ck = 4u;
+        const uint32_t conv_dim = (2u * nk + nv) * D;
+        auto nl = plan_neuron_layout(M, 256, 256, 4, 4, 64, false, nk, nv, D);
+        GdnCoreConfig gc;
+        gc.M = M; gc.n_seqs = 1u; gc.use_chunkwise_wy = true;
+        gc.num_k_heads = nk; gc.num_v_heads = nv; gc.head_dim = D; gc.conv_kernel = ck;
+        gc.offset_qkv = nl.gdn_qkv; gc.offset_z = nl.gdn_z;
+        gc.offset_alpha = nl.gdn_alpha; gc.offset_beta = nl.gdn_beta;
+        gc.offset_conv_buf = nl.gdn_conv_buf; gc.offset_qkv_act = nl.gdn_qkv_act;
+        gc.offset_gb_buf = nl.gdn_gb_buf; gc.offset_o_buf = nl.gdn_o_buf;
+        gc.offset_wy_const = nl.gdn_wy_const; gc.offset_out = nl.attn_out;
+        gc.conv_state_slot_stride = ck * conv_dim * 4u;
+        gc.rec_state_slot_stride = nv * D * D * 4u;
+
+        unsetenv("CV84X6_NO_GDN_CONV_1PASS");
+        MultiCoreCmdBuffer cmd_1p(CoreTopology{0, 4, true});
+        emit_gdn_core_4core(cmd_1p, gc);
+        cmd_1p.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd_1p).ok);
+
+        setenv("CV84X6_NO_GDN_CONV_1PASS", "1", 1);
+        MultiCoreCmdBuffer cmd_leg(CoreTopology{0, 4, true});
+        emit_gdn_core_4core(cmd_leg, gc);
+        cmd_leg.finalize();
+        unsetenv("CV84X6_NO_GDN_CONV_1PASS");
+        ASSERT_TRUE(verify_cmd_buffer(cmd_leg).ok);
+
+        // 1-pass conv keeps 3-row history in LMEM and never touches the DDR conv_buf history prefix [gdn_conv_buf, gdn_qkv)!
+        const uint64_t cb_begin = gc.offset_conv_buf;
+        const uint64_t cb_end = gc.offset_qkv;
+        ASSERT_TRUE(cb_end > cb_begin);
+        auto count_conv_buf_dmas = [&](const MultiCoreCmdBuffer& cmd) -> size_t {
+            std::vector<DecodedGdma> gdmas;
+            ASSERT_TRUE(decode_gdma_stream(cmd.core(0).gdma_data(), cmd.core(0).gdma_size(), gdmas));
+            size_t hits = 0;
+            for (const auto& d : gdmas) {
+                if (d.kind != GdmaKind::Tensor) continue;
+                auto in_cb = [&](uint64_t addr) {
+                    return extract_tag(addr) == gc.tag_act &&
+                           extract_offset(addr) >= cb_begin && extract_offset(addr) < cb_end;
+                };
+                if (in_cb(d.tensor.src_addr) || in_cb(d.tensor.dst_addr)) ++hits;
+            }
+            return hits;
+        };
+        ASSERT_EQ(count_conv_buf_dmas(cmd_1p), 0u);
+        ASSERT_TRUE(count_conv_buf_dmas(cmd_leg) > 0u);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

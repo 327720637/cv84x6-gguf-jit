@@ -387,8 +387,9 @@ void MultiBufferState::finalize_layout() {
                                   &rank_ggml_bufs[r], rank_bufs[r]->base_addr, pl.rank_off[r]);
 #ifdef CV84X6_ENABLE_BMLIB
             if (is_weights && is_repackable_weight(&pl.rank_views[r])) {
-                if (std::strstr(pl.rec.name.c_str(), ".hc_attn_") ||
-                    std::strstr(pl.rec.name.c_str(), ".ffn_gate_up_exps.")) {
+                if ((std::strstr(pl.rec.name.c_str(), ".hc_attn_") ||
+                     std::strstr(pl.rec.name.c_str(), ".ffn_gate_up_exps.")) &&
+                    (env_flag("CV84X6_NO_HC_GATHER") || env_flag("CV84X6_NO_HC_SLICED"))) {
                     rank_bufs[r]->needs_expert_stride = true;
                 }
                 const auto sk = scale_group_key(&pl.rank_views[r]);

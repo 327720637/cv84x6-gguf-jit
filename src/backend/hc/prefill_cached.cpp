@@ -59,7 +59,19 @@ void HcRequest::run_cached(HcPrefill& opts, CachedMoePrefillAttnPlan* pplan) {
         const auto& l = g.layers[i];
         const auto& mw = graph.moe_w[i];
 
-        // Update host QSA mirror right after FA layer i finishes!
+        // 1. Launch static SharedExp_i IMMEDIATELY (overlaps NPU SharedExp with Host QSA mirror + CPU routing + Wave 0 JIT!)
+        const bool launched_sh = opts.static_shexp_en && mw.has_shared && pplan->shexp_cmds[i];
+        if (launched_sh) {
+            MultiFullnetRequest sreq;
+            sreq.num_cores = nc;
+            pplan->shexp_cmds[i]->fill_request(sreq);
+            sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+            sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+            rt->launch_async(sreq);
+            ctx.stats.multi_fullnet_launches++;
+        }
+
+        // Update host QSA mirror right after FA layer i finishes (overlapped with SharedExp_i on NPU!)
         if (!l.is_gdn && l.qsa.active) {
             k_raw_h.resize(static_cast<size_t>(M) * graph.idx_head_dim);
             const size_t kb = k_raw_h.size() * sizeof(uint16_t);
@@ -77,25 +89,16 @@ void HcRequest::run_cached(HcPrefill& opts, CachedMoePrefillAttnPlan* pplan) {
                                        graph.host_new_pool_pos.data(), graph.n_new_pools, ctx.qsa_rope_table);
         }
 
-        // 1. Launch static SharedExp_i IMMEDIATELY (overlaps NPU SharedExp with CPU routing + Wave 0 JIT!)
-        const bool launched_sh = opts.static_shexp_en && mw.has_shared && pplan->shexp_cmds[i];
-        if (launched_sh) {
-            MultiFullnetRequest sreq;
-            sreq.num_cores = nc;
-            pplan->shexp_cmds[i]->fill_request(sreq);
-            sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-            sreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-            rt->launch_async(sreq);
-            ctx.stats.multi_fullnet_launches++;
-        }
-
-        // 2. Host Top-K routing + bucketing
+        // 2. Host Top-K routing + bucketing (fast selected path when on-chip Top-K ran)
         const float* scores_ptr = nullptr;
-        const size_t rb = static_cast<size_t>(M) * l.moe.n_experts * sizeof(float);
+        const uint32_t select_k = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
+        const size_t sc_cnt = static_cast<size_t>(M) * (select_k ? (2u * select_k + 1u) : l.moe.n_experts);
+        const size_t rb = sc_cnt * sizeof(float);
         if (ctx.opt_mmap_ion && ctx.router_ion.is_mapped()) {
             ctx.router_ion.invalidate(0, rb);
             scores_ptr = static_cast<const float*>(ctx.router_ion.map());
         } else {
+            rscores.resize(sc_cnt);
             ctx.router_ion.download(rscores.data(), rb, 0);
             scores_ptr = rscores.data();
         }
@@ -112,7 +115,9 @@ void HcRequest::run_cached(HcPrefill& opts, CachedMoePrefillAttnPlan* pplan) {
         const float* bias_p = aux.layers[i].exp_probs_b_host.empty()
                                   ? nullptr
                                   : aux.layers[i].exp_probs_b_host.data();
-        MoeRouteResult route = moe_route_tokens(scores_ptr, M, rp, probs_on_npu, bias_p, 2048u);
+        MoeRouteResult route = select_k
+                                   ? moe_route_selected(scores_ptr, M, rp, 2048u)
+                                   : moe_route_tokens(scores_ptr, M, rp, probs_on_npu, bias_p, 2048u);
 
         MoeFfnPrefillConfig pc;
         pc.M = M;
@@ -129,6 +134,9 @@ void HcRequest::run_cached(HcPrefill& opts, CachedMoePrefillAttnPlan* pplan) {
         pc.base_gate_w = mw.gate_w; pc.base_gate_q = mw.gate_q; pc.stride_gate = mw.stride_gate;
         pc.base_up_w   = mw.up_w;   pc.base_up_q   = mw.up_q;   pc.stride_up   = mw.stride_up;
         pc.base_down_w = mw.down_w; pc.base_down_q = mw.down_q; pc.stride_down = mw.stride_down;
+        pc.gate_sliced = mw.gate_sliced;
+        pc.up_sliced   = mw.up_sliced;
+        pc.down_sliced = mw.down_sliced;
         pc.has_shared_expert = mw.has_shared;
         pc.has_shared_gate = mw.has_shared_gate;
         pc.ffn_shexp_size = l.moe.ffn_shexp_size;
@@ -188,7 +196,7 @@ void HcRequest::run_cached(HcPrefill& opts, CachedMoePrefillAttnPlan* pplan) {
         const bool do_wave_split = opts.wave_split_en && (route.buckets.size() >= 16u);
         if (do_wave_split) {
             const uint32_t split_idx = static_cast<uint32_t>(
-                std::max<size_t>(4u, route.buckets.size() / 3u));
+                std::max<size_t>(2u, route.buckets.size() / opts.wave_div));
             MoeFfnPrefillConfig w0 = pc;
             w0.bucket_begin = 0u;
             w0.bucket_end = split_idx;

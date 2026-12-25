@@ -80,7 +80,8 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
         if (mapped) buf.flush(scratch.rope.mask_off, bytes);
         else buf.upload(dst, bytes, scratch.rope.mask_off);
 
-        run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Attention, kv_bucket_full),
+        const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
+        run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Attention, kv_bucket_full, sk),
                         make_base_inputs(true, false, false, true, false), [&](MultiCoreCmdBuffer& cmd) {
             uint16_t smsg = 0x18;
             GqaAttentionConfig ac;
@@ -114,7 +115,8 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
             ac.barrier_msg_id = smsg++;
             emit_gqa_attention_4core(cmd, ac);
             emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                 wbuf0, aux, /*emit_wo=*/true, smsg);
+                                                 wbuf0, aux, /*emit_wo=*/true, smsg, nullptr, false,
+                                                 sk, opts.prefill_iota_off);
         });
     } else {
         const uint32_t q_proj_dim = l.n_heads * l.head_dim * (l.attn_output_gate ? 2u : 1u);
@@ -301,11 +303,13 @@ void HcRequest::sparse_attention(const HcPrefill& opts, size_t i) {
         }
 
         // Finish FA layer: wo + HcCombine_attn + HcMix_ffn + Router
-        run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Output, 0),
+        const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
+        run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Output, 0, sk),
                         make_base_inputs(false, false, false, true, false), [&](MultiCoreCmdBuffer& cmd) {
             uint16_t msg = 0x18;
             emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                 wbuf0, aux, /*emit_wo=*/true, msg);
+                                                 wbuf0, aux, /*emit_wo=*/true, msg, nullptr, false,
+                                                 sk, opts.prefill_iota_off);
         });
     } // end else (any_do_gather)
 }

@@ -8,15 +8,32 @@ namespace cv84x6::backend {
 
 ggml_status HcRequest::prefill() {
     if (!use_qsa_sparse) {
-        std::vector<float> hmask(static_cast<size_t>(M) * kv_bucket_full);
-        build_exact_qsa_dense_mask(0u, M, kv_bucket_full, hmask.data());
-        const size_t mb = hmask.size() * sizeof(float);
-        ctx.ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(scratch.rope.mask_off + mb));
-        if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
-            std::memcpy(static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + scratch.rope.mask_off, hmask.data(), mb);
-            ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.mask_off), mb);
+        if (scratch.rope.diagonal_mask) {
+            constexpr size_t kDiagFloats =
+                static_cast<size_t>(GqaAttentionConfig::kMaskTile) * GqaAttentionConfig::kMaskTile;
+            const size_t mb = kDiagFloats * sizeof(float);
+            ctx.ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(scratch.rope.mask_off + mb));
+            if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
+                auto* mp = reinterpret_cast<float*>(
+                    static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + scratch.rope.mask_off);
+                detail::fill_diagonal_mask(mp);
+                ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.mask_off), mb);
+            } else {
+                std::vector<float> dmask(kDiagFloats);
+                detail::fill_diagonal_mask(dmask.data());
+                ctx.rope_mask_ion.upload(dmask.data(), mb, static_cast<size_t>(scratch.rope.mask_off));
+            }
         } else {
-            ctx.rope_mask_ion.upload(hmask.data(), mb, static_cast<size_t>(scratch.rope.mask_off));
+            std::vector<float> hmask(static_cast<size_t>(M) * kv_bucket_full);
+            build_exact_qsa_dense_mask(0u, M, kv_bucket_full, hmask.data());
+            const size_t mb = hmask.size() * sizeof(float);
+            ctx.ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(scratch.rope.mask_off + mb));
+            if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
+                std::memcpy(static_cast<uint8_t*>(ctx.rope_mask_ion.map()) + scratch.rope.mask_off, hmask.data(), mb);
+                ctx.rope_mask_ion.flush(static_cast<size_t>(scratch.rope.mask_off), mb);
+            } else {
+                ctx.rope_mask_ion.upload(hmask.data(), mb, static_cast<size_t>(scratch.rope.mask_off));
+            }
         }
     }
 
@@ -25,8 +42,27 @@ ggml_status HcRequest::prefill() {
     const bool static_shexp_en = !env_flag("CV84X6_MOE_NO_STATIC_SHEXP");
     const bool vec_s4 = (M >= 8u) && !env_flag("CV84X6_MOE_NO_VEC_SCATTER") && !env_flag("CV84X6_MOE_NO_BATCH_SCATTER");
     const bool cb_zb = !env_flag("CV84X6_MOE_NO_CB_ZB");
+    const uint32_t wave_div = static_cast<uint32_t>(std::clamp(env_int("CV84X6_MOE_WAVE_DIV", 4), 2, 16));
     HcPrefill opts{use_direct_mmap_moe, wave_split_en, static_shexp_en, vec_s4, cb_zb,
-                   MultiCoreCmdBuffer(rt->topology()), env_flag("CV84X6_GDN_FP32_STATE")};
+                   MultiCoreCmdBuffer(rt->topology()), env_flag("CV84X6_GDN_FP32_STATE"), wave_div};
+    opts.prefill_selection.assign(n_layers, 0u);
+    if (M >= 64u && g.hidden_size >= 1024u && !env_flag("CV84X6_MOE_NO_SELECT_ROWS")) {
+        for (size_t i = 0; i < n_layers; ++i) {
+            const auto& moe = g.layers[i].moe;
+            if ((moe.gating_func == MoeGatingFunc::Softmax || moe.gating_func == MoeGatingFunc::Sigmoid) &&
+                aux.layers[i].exp_probs_b_host.empty() && moe.top_k && moe.top_k <= 16u &&
+                moe.n_experts >= 64u && moe.n_experts <= 1024u) {
+                opts.prefill_selection[i] = moe.top_k;
+                opts.prefill_iota_off = align_up_sz(static_cast<size_t>(M) * graph.max_experts * 4u, 64u);
+            }
+        }
+    }
+    if (opts.prefill_iota_off) {
+        std::vector<uint32_t> iota(graph.max_experts);
+        for (uint32_t e = 0; e < iota.size(); ++e) iota[e] = e;
+        ctx.ensure_ion(ctx.router_ion, opts.prefill_iota_off + iota.size() * sizeof(uint32_t));
+        ctx.router_ion.upload(iota.data(), iota.size() * sizeof(uint32_t), opts.prefill_iota_off);
+    }
     opts.linear_write = all_same_stream && scratch.fa_kv_write_runs.size() == 1u &&
         scratch.fa_kv_write_runs[0].tok_start == 0u && scratch.fa_kv_write_runs[0].tok_len == M;
     opts.equal_multistream_write = false;
@@ -59,9 +95,10 @@ ggml_status HcRequest::prefill() {
 }
 
 BackendContext::SparseKey HcRequest::gdn_key(const HcPrefill& opts, size_t i) {
+    const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
     return BackendContext::SparseKey{
         g.structural_hash, i, M, history.gdn_n_seqs, history.gdn_conv4_slot_bytes, history.gdn_rec_slot_bytes,
-        history.gdn_conv4_layer_offs[i], opts.gdn_fp32_p, scratch.q4_base};
+        history.gdn_conv4_layer_offs[i], opts.gdn_fp32_p, scratch.q4_base, sk, opts.prefill_iota_off};
 }
 
 BackendContext::SparseKey HcRequest::shexp_key(size_t i) {
@@ -113,14 +150,16 @@ uint16_t HcRequest::emit_hc_prefix(MultiCoreCmdBuffer& cmd, size_t i) {
     return msg;
 }
 
-void HcRequest::emit_gdn(MultiCoreCmdBuffer& cmd, size_t i) {
+void HcRequest::emit_gdn(MultiCoreCmdBuffer& cmd, size_t i, const HcPrefill& opts) {
     const auto& l = g.layers[i];
     uint16_t msg = emit_hc_prefix(cmd, i);
     emit_qwen4_gdn_attn_4core(cmd, l, M, g.hidden_size, scratch.neuron, wbuf0, graph.rec_buf,
                               aux.layers[i], history.gdn_conv4_layer_offs[i],
                               history.gdn_n_seqs, history.gdn_conv4_slot_bytes, history.gdn_rec_slot_bytes, msg);
+    const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
     emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                         wbuf0, aux, /*emit_wo=*/false, msg);
+                                         wbuf0, aux, /*emit_wo=*/false, msg, nullptr, false,
+                                         sk, opts.prefill_iota_off);
 }
 
 } // namespace cv84x6::backend

@@ -47,20 +47,35 @@ void HcRequest::assemble_moe_wave(HcPrefill& opts, int buf_slot, const MoeFfnPre
         for (uint32_t c = 0; c < nc; ++c) opts.moe_cmd.core(c).unbind_external_buffers();
         opts.moe_cmd.reset();
         emit_moe_ffn_prefill_4core(opts.moe_cmd, wpc, route, /*finalize_in_workers=*/true);
+        std::array<size_t, kCoreNum> bdc_off{}, gdma_off{};
+        size_t total_pack = 0;
         for (uint32_t c = 0; c < nc; ++c) {
-            const size_t b_sz = opts.moe_cmd.core(c).bdc_size();
-            const size_t g_sz = opts.moe_cmd.core(c).gdma_size();
-            ctx.ensure_ion(bdc_pool[c], std::max<size_t>(b_sz, 65536u));
-            ctx.ensure_ion(gdma_pool[c], std::max<size_t>(g_sz, 65536u));
-            bdc_pool[c].upload(opts.moe_cmd.core(c).bdc_data(), b_sz, 0);
-            gdma_pool[c].upload(opts.moe_cmd.core(c).gdma_data(), g_sz, 0);
-            out_req.bdc_cmd_addrs[c] = bdc_pool[c].device_addr();
-            out_req.gdma_cmd_addrs[c] = gdma_pool[c].device_addr();
+            total_pack = align_up_sz(total_pack, 256u);
+            bdc_off[c] = total_pack;
+            total_pack += opts.moe_cmd.core(c).bdc_size();
+            total_pack = align_up_sz(total_pack, 256u);
+            gdma_off[c] = total_pack;
+            total_pack += opts.moe_cmd.core(c).gdma_size();
+        }
+        total_pack = align_up_sz(std::max<size_t>(total_pack, 4096u), 256u);
+        if (ctx.host_cmd_pack_buf.size() < total_pack) ctx.host_cmd_pack_buf.resize(total_pack);
+        uint8_t* dst = ctx.host_cmd_pack_buf.data();
+        for (uint32_t c = 0; c < nc; ++c) {
+            std::memcpy(dst + bdc_off[c], opts.moe_cmd.core(c).bdc_data(), opts.moe_cmd.core(c).bdc_size());
+            std::memcpy(dst + gdma_off[c], opts.moe_cmd.core(c).gdma_data(), opts.moe_cmd.core(c).gdma_size());
+        }
+        auto& packed_ion = ctx.moe_prefill_cmd_packed[buf_slot];
+        ctx.ensure_ion(packed_ion, std::max<size_t>(total_pack, 256ULL * 1024ULL));
+        packed_ion.upload(dst, total_pack, 0);
+        const uint64_t cmd_base = packed_ion.device_addr();
+        for (uint32_t c = 0; c < nc; ++c) {
+            out_req.bdc_cmd_addrs[c] = cmd_base + bdc_off[c];
+            out_req.gdma_cmd_addrs[c] = cmd_base + gdma_off[c];
             out_req.cmd_groups[c].push_back(CmdGroupDesc{
                 static_cast<int32_t>(opts.moe_cmd.core(c).bdc_cmd_count()),
                 static_cast<int32_t>(opts.moe_cmd.core(c).gdma_cmd_count()),
-                static_cast<uint32_t>(b_sz),
-                static_cast<uint32_t>(g_sz),
+                static_cast<uint32_t>(opts.moe_cmd.core(c).bdc_size()),
+                static_cast<uint32_t>(opts.moe_cmd.core(c).gdma_size()),
             });
         }
     }
@@ -86,13 +101,15 @@ void HcRequest::run_experts(HcPrefill& opts, size_t i, std::vector<float>& rscor
 
     // Route tokens directly from mapped router_ion (zero copy) & Execute Bucketed Sparse MoE FFN!
     const float* scores_ptr = nullptr;
+    const uint32_t select_k = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
+    const size_t sc_cnt = static_cast<size_t>(M) * (select_k ? (2u * select_k + 1u) : l.moe.n_experts);
     {
-        const size_t rb = static_cast<size_t>(M) * l.moe.n_experts * sizeof(float);
+        const size_t rb = sc_cnt * sizeof(float);
         if (ctx.opt_mmap_ion && ctx.router_ion.is_mapped()) {
             ctx.router_ion.invalidate(0, rb);
             scores_ptr = static_cast<const float*>(ctx.router_ion.map());
         } else {
-            rscores_fallback.resize(static_cast<size_t>(M) * l.moe.n_experts);
+            rscores_fallback.resize(sc_cnt);
             ctx.router_ion.download(rscores_fallback.data(), rb, 0);
             scores_ptr = rscores_fallback.data();
         }
@@ -110,7 +127,9 @@ void HcRequest::run_experts(HcPrefill& opts, size_t i, std::vector<float>& rscor
     const float* bias_p = aux.layers[i].exp_probs_b_host.empty()
                               ? nullptr
                               : aux.layers[i].exp_probs_b_host.data();
-    MoeRouteResult route = moe_route_tokens(scores_ptr, M, rp, probs_on_npu, bias_p, 2048u);
+    MoeRouteResult route = select_k
+                               ? moe_route_selected(scores_ptr, M, rp, 2048u)
+                               : moe_route_tokens(scores_ptr, M, rp, probs_on_npu, bias_p, 2048u);
 
     // Emit Bucketed MoE FFN via 4-thread direct-mapped-ION + 2-Wave Async Overlap + TPU coprocessor FIFO chaining!
     {
@@ -129,6 +148,9 @@ void HcRequest::run_experts(HcPrefill& opts, size_t i, std::vector<float>& rscor
         pc.base_gate_w = mw.gate_w; pc.base_gate_q = mw.gate_q; pc.stride_gate = mw.stride_gate;
         pc.base_up_w   = mw.up_w;   pc.base_up_q   = mw.up_q;   pc.stride_up   = mw.stride_up;
         pc.base_down_w = mw.down_w; pc.base_down_q = mw.down_q; pc.stride_down = mw.stride_down;
+        pc.gate_sliced = mw.gate_sliced;
+        pc.up_sliced   = mw.up_sliced;
+        pc.down_sliced = mw.down_sliced;
         pc.has_shared_expert = mw.has_shared;
         pc.has_shared_gate = mw.has_shared_gate;
         pc.ffn_shexp_size = l.moe.ffn_shexp_size;
@@ -172,7 +194,7 @@ void HcRequest::run_experts(HcPrefill& opts, size_t i, std::vector<float>& rscor
         const bool do_wave_split = opts.wave_split_en && (route.buckets.size() >= 16u);
         if (do_wave_split) {
             const uint32_t split_idx = static_cast<uint32_t>(
-                std::max<size_t>(4u, route.buckets.size() / 3u));
+                std::max<size_t>(2u, route.buckets.size() / opts.wave_div));
             MoeFfnPrefillConfig w0 = pc;
             w0.bucket_begin = 0u;
             w0.bucket_end = split_idx;

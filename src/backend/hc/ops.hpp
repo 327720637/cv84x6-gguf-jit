@@ -31,7 +31,9 @@ void emit_qwen4_fa_qkv_proj_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer
 void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmGraph& g, size_t i, uint32_t M,
                                           const NeuronLayout& nlayout, const Qwen4ScratchLayout& q4,
                                           uint64_t q4_base, BufferContext* wbuf0, const MoeAuxPack& aux,
-                                          bool emit_wo, uint16_t& msg, const MoeRouterTopKConfig* route = nullptr);
+                                          bool emit_wo, uint16_t& msg, const MoeRouterTopKConfig* route = nullptr,
+                                          bool skip_router = false, uint32_t prefill_select_k = 0,
+                                          uint64_t prefill_iota_off = 0);
 void update_qsa_idx_cache_layer(BackendContext& ctx, const MatchedLlmLayer& l, uint32_t M, uint32_t max_seq,
                                 uint32_t n_kv_streams, const uint16_t* k_raw_bf16, const int64_t* idx_k_idxs,
                                 const int32_t* new_pool_idxs, const int64_t* new_pool_rep,

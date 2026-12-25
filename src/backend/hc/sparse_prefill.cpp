@@ -45,7 +45,7 @@ bool HcRequest::sparse_prefill(HcPrefill& opts) {
         auto ple_keepalive = run_ple(opts, i);
         if (l.is_gdn) {
             run_sparse_plan(ctx.sparse_gdn_plans, gdn_key(opts, i), make_base_inputs(false, true, false, true, false),
-                            [&](MultiCoreCmdBuffer& cmd) { emit_gdn(cmd, i); });
+                            [&](MultiCoreCmdBuffer& cmd) { emit_gdn(cmd, i, opts); });
         } else {
             if (!project_fa(opts, i)) return false;
             if (use_qsa_sparse) sparse_attention(opts, i);
@@ -80,11 +80,12 @@ bool HcRequest::sparse_prefill(HcPrefill& opts) {
     return true;
 }
 
-BackendContext::SparseKey HcRequest::make_stage_key(size_t layer_idx, SparseStage phase, uint32_t bucket) {
+BackendContext::SparseKey HcRequest::make_stage_key(size_t layer_idx, SparseStage phase, uint32_t bucket,
+                                                    uint32_t select_k) {
     const auto& sl = g.layers[layer_idx];
     return BackendContext::SparseKey{
         g.structural_hash, layer_idx, M, history.gdn_n_seqs, scratch.q4_base, static_cast<uint64_t>(phase), bucket, graph.max_seq,
-        graph.kv_buf->offset_of(sl.k_cache), graph.kv_buf->offset_of(sl.v_cache), scratch.rope.mask_off};
+        graph.kv_buf->offset_of(sl.k_cache), graph.kv_buf->offset_of(sl.v_cache), scratch.rope.mask_off, select_k};
 }
 
 void HcRequest::prepare_qsa_plans(HcPrefill& opts) {
@@ -96,8 +97,9 @@ void HcRequest::prepare_qsa_plans(HcPrefill& opts) {
     if (opts.dense_qsa_prefill) {
         std::vector<size_t> missing_fa;
         for (size_t li = 0; li < n_layers; ++li) {
+            const uint32_t sk = (li < opts.prefill_selection.size()) ? opts.prefill_selection[li] : 0u;
             if (!g.layers[li].is_gdn &&
-                !ctx.sparse_stage_plans.find(make_stage_key(li, SparseStage::Attention, kv_bucket_full))) {
+                !ctx.sparse_stage_plans.find(make_stage_key(li, SparseStage::Attention, kv_bucket_full, sk))) {
                 missing_fa.push_back(li);
             }
         }
@@ -141,14 +143,18 @@ void HcRequest::prepare_qsa_plans(HcPrefill& opts) {
                     ac.emit_end_barrier = true;
                     ac.barrier_msg_id = smsg++;
                     emit_gqa_attention_4core(cmd, ac);
+                    const uint32_t sk = (li < opts.prefill_selection.size()) ? opts.prefill_selection[li] : 0u;
                     emit_qwen4_post_attn_to_router_4core(cmd, g, li, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                         wbuf0, aux, /*emit_wo=*/true, smsg);
+                                                         wbuf0, aux, /*emit_wo=*/true, smsg, nullptr, false,
+                                                         sk, opts.prefill_iota_off);
                     cmd.finalize();
                 }
             }, detail::WorkerPool::host_workers());
             for (size_t k = 0; k < missing_fa.size(); ++k) {
+                const size_t li = missing_fa[k];
+                const uint32_t sk = (li < opts.prefill_selection.size()) ? opts.prefill_selection[li] : 0u;
                 cache_program(ctx.sparse_stage_plans,
-                              make_stage_key(missing_fa[k], SparseStage::Attention, kv_bucket_full),
+                              make_stage_key(li, SparseStage::Attention, kv_bucket_full, sk),
                               att_bufs[k]);
             }
         }

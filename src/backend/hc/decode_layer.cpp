@@ -38,8 +38,10 @@ void HcRequest::emit_layer_attn_stage(const HcDecodeConfig& opts, const std::vec
         emit_qwen4_gdn_attn_4core(cmd, l, M, g.hidden_size, scratch.neuron, wbuf0, graph.rec_buf,
                                   aux.layers[idx], history.gdn_conv4_layer_offs[idx],
                                   history.gdn_n_seqs, history.gdn_conv4_slot_bytes, history.gdn_rec_slot_bytes, msg);
+        const bool defer_router = scratch.gather && !opts.is_batched;
         emit_qwen4_post_attn_to_router_4core(cmd, g, idx, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                             wbuf0, aux, /*emit_wo=*/false, msg, scratch.gather ? &routes[idx] : nullptr);
+                                             wbuf0, aux, /*emit_wo=*/false, msg,
+                                             scratch.gather ? &routes[idx] : nullptr, defer_router);
     } else {
         if (l.qsa.active) {
             if (use_qsa_sparse) {
@@ -175,8 +177,10 @@ void HcRequest::emit_layer_attn_stage(const HcDecodeConfig& opts, const std::vec
         ac.barrier_msg_id = next_m();
         emit_gqa_attention_4core(cmd, ac);
         if (!(use_qsa_sparse && l.qsa.active)) {
+            const bool defer_router = scratch.gather && !opts.is_batched;
             emit_qwen4_post_attn_to_router_4core(cmd, g, idx, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                 wbuf0, aux, /*emit_wo=*/true, msg, scratch.gather ? &routes[idx] : nullptr);
+                                                 wbuf0, aux, /*emit_wo=*/true, msg,
+                                                 scratch.gather ? &routes[idx] : nullptr, defer_router);
         }
     }
 }
@@ -193,13 +197,15 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
     uint16_t msg = 0x20;
     if (scratch.gather) {
         if (!opts.is_batched) {
-            // HcCombine owns the residual on this path.
+            // HcCombine owns the residual on this path. Fuse Router Top-K with
+            // MoE FFN via emit_moe_routed_rows so Cores 1..3 overlap SharedExp
+            // Phase 1 with Core 0 Top-K!
             auto ffn = make_gather_ffn(g, prev_l, mw, scratch.neuron, scratch.moe, parts.routes[prev_l], opts.p2_tn, false);
             const auto& proj = scratch.views[prev_l].projections;
             ffn.gate_sliced = proj[0];
             ffn.up_sliced = proj[1];
             ffn.down_sliced = proj[2];
-            emit_moe_ffn_decode_onchip_4core(merged, ffn, msg);
+            emit_moe_routed_rows(merged, parts.routes[prev_l], ffn, msg);
         } else {
             // Batched decode (M=2..8): compute SharedExp ONCE across all M rows
             // (single weight read!) with gate applied, then fuse shexp_out[row]
@@ -431,8 +437,10 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
             ac.emit_end_barrier = true;
             ac.barrier_msg_id = pmsg++;
             emit_gqa_attention_4core(pcmd, ac);
+            const bool defer_router = scratch.gather && !opts.is_batched;
             emit_qwen4_post_attn_to_router_4core(pcmd, g, step, 1u, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                 wbuf0, aux, /*emit_wo=*/true, pmsg, scratch.gather ? &parts.routes[step] : nullptr);
+                                                 wbuf0, aux, /*emit_wo=*/true, pmsg,
+                                                 scratch.gather ? &parts.routes[step] : nullptr, defer_router);
             pcmd.finalize();
         }
     } else {
