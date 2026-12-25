@@ -733,6 +733,187 @@ Mm2Desc make_mm2(Mm2EuType typ, uint32_t res_c, uint32_t res_w,
     return d;
 }
 
+// Fast signed-INT8 MXFP4 online dequantization helper (saves 3 full [tn, tk] INT8 passes
+// + 1 [tn, ng] INT32 Or pass vs unsigned+zp=12 decode while remaining bit-exact!).
+void emit_dequant_weight_tile_lhc(CoreCmdStream& st, uint32_t tn, uint32_t tk,
+                                  uint32_t group_size, uint32_t weight_bits, bool weight_signed,
+                                  uint32_t w_lo_lmem, uint32_t w_hi_lmem, uint32_t u8_q_lmem,
+                                  uint32_t q_lmem, uint32_t dq_lmem, uint16_t sym_zp_bf16) {
+    if (!is_mxfp4_weight(weight_bits, sym_zp_bf16)) {
+        emit_dequant_weight_tile_lmem(st, tn, tk, group_size, weight_bits, weight_signed,
+                                      w_lo_lmem, w_hi_lmem, u8_q_lmem, q_lmem, dq_lmem, sym_zp_bf16);
+        return;
+    }
+    assert(group_size == 32u && (tk % 32u) == 0);
+    auto emit_u8_const_strided = [&](ArEuType op, uint32_t h, uint32_t w,
+                                     uint32_t dst, uint32_t dst_cstr, uint32_t dst_hstr,
+                                     uint32_t src, uint32_t src_cstr, uint32_t src_hstr,
+                                     uint8_t imm, bool opd1_signed) {
+        ArDesc a;
+        a.tsk_eu_typ = op;
+        a.tsk_opd_num = 2;
+        a.opt_opd1_const = 1;
+        a.opt_res0_prec = TiuPrec::Int8;
+        a.opt_opd0_prec = TiuPrec::Int8;
+        a.opt_opd1_prec = TiuPrec::Int8;
+        a.opt_res0_sign = 0;
+        a.opt_opd0_sign = 0;
+        a.opt_opd1_sign = opd1_signed ? 1u : 0u;
+        if (op == ArEuType::LogicShift) a.opd2_n_str = 3u;
+        a.short_res0_str = ShortStride::UserStride;
+        a.short_opd0_str = ShortStride::UserStride;
+        a.res0_n = 1;
+        a.res0_c = static_cast<uint16_t>(tn);
+        a.res0_h = static_cast<uint16_t>(h);
+        a.res0_w = static_cast<uint16_t>(w);
+        a.res0_c_str = dst_cstr;
+        a.res0_h_str = dst_hstr;
+        a.res0_w_str = 1;
+        a.opd0_c_str = src_cstr;
+        a.opd0_h_str = src_hstr;
+        a.opd0_w_str = 1;
+        a.res0_addr = dst;
+        a.opd0_addr = src;
+        a.opd1_addr = imm;
+        st.emit_ar(a);
+    };
+    const uint32_t s0_cstr = u8_eu_stride(tk / 2u);
+    emit_u8_const_strided(ArEuType::And, tk / 32u, 16u,
+                          u8_q_lmem, tk, 32u,
+                          w_lo_lmem, s0_cstr, 16u, 0x0fu, false);
+    emit_u8_const_strided(ArEuType::LogicShift, tk / 32u, 16u,
+                          u8_q_lmem + 16u, tk, 32u,
+                          w_lo_lmem, s0_cstr, 16u, static_cast<uint8_t>(-4), true);
+
+    const uint32_t t1 = dq_lmem;
+    const uint32_t t2 = dq_lmem + div_up(tn, kNpuNum) * u8_eu_stride(tk);
+    auto emit_i8_imm = [&](ArEuType op, uint32_t dst, uint32_t src0, uint8_t imm,
+                           bool is_signed = false, bool opd1_signed = false) {
+        ArDesc a;
+        a.tsk_eu_typ = op;
+        a.tsk_opd_num = 2;
+        a.opt_opd1_const = 1;
+        a.opt_res0_prec = TiuPrec::Int8;
+        a.opt_opd0_prec = TiuPrec::Int8;
+        a.opt_opd1_prec = TiuPrec::Int8;
+        a.opt_res0_sign = is_signed ? 1u : 0u;
+        a.opt_opd0_sign = is_signed ? 1u : 0u;
+        a.opt_opd1_sign = (is_signed || opd1_signed) ? 1u : 0u;
+        if (op == ArEuType::LogicShift) a.opd2_n_str = 3u;
+        a.res0_n = 1;
+        a.res0_c = static_cast<uint16_t>(tn);
+        a.res0_h = 1;
+        a.res0_w = static_cast<uint16_t>(tk);
+        a.res0_addr = dst;
+        a.opd0_addr = src0;
+        a.opd1_addr = imm;
+        st.emit_ar(a);
+    };
+    auto emit_i8_bin = [&](ArEuType op, uint32_t dst, uint32_t src0, uint32_t src1,
+                           bool is_signed = false) {
+        ArDesc a;
+        a.tsk_eu_typ = op;
+        a.tsk_opd_num = 2;
+        a.opt_res0_prec = TiuPrec::Int8;
+        a.opt_opd0_prec = TiuPrec::Int8;
+        a.opt_opd1_prec = TiuPrec::Int8;
+        a.opt_res0_sign = is_signed ? 1u : 0u;
+        a.opt_opd0_sign = is_signed ? 1u : 0u;
+        a.opt_opd1_sign = is_signed ? 1u : 0u;
+        a.res0_n = 1;
+        a.res0_c = static_cast<uint16_t>(tn);
+        a.res0_h = 1;
+        a.res0_w = static_cast<uint16_t>(tk);
+        a.res0_addr = dst;
+        a.opd0_addr = src0;
+        a.opd1_addr = src1;
+        st.emit_ar(a);
+    };
+
+    // mag = {0,1,2,3,4,6,8,12} from m = u & 7
+    emit_i8_imm(ArEuType::And, t1, u8_q_lmem, 7u);
+    emit_i8_imm(ArEuType::Max, t2, t1, 4u);
+    emit_i8_imm(ArEuType::Sub, t2, t2, 4u);
+    emit_i8_bin(ArEuType::Add, t1, t1, t2);
+    emit_i8_imm(ArEuType::Max, t2, t1, 8u);
+    emit_i8_imm(ArEuType::Sub, t2, t2, 8u);
+    emit_i8_bin(ArEuType::Add, t1, t1, t2);
+
+    // Signed INT8 in [-12..+12] via 4 ops:
+    //   p = (u >> 3) - 1  => 0xFF (-1) if u < 8 (pos), 0x00 (0) if u >= 8 (neg)
+    //   s8 = p - (mag ^ p) => (-1) - (~mag) = +mag if pos, 0 - mag = -mag if neg!
+    emit_i8_imm(ArEuType::LogicShift, t2, u8_q_lmem, static_cast<uint8_t>(-3), false, true);
+    emit_i8_imm(ArEuType::Sub, t2, t2, 1u, true);
+    emit_i8_bin(ArEuType::Xor, t1, t1, t2, false);
+    emit_i8_bin(ArEuType::Sub, u8_q_lmem, t2, t1, true);
+
+    // Expand 2B scale_bf16 -> 4B (scale_bf16 << 16 | 0x0000) in 2 ops (zp = 0.0f!)
+    const uint32_t ng = tk / group_size;
+    const bool use_align_eu = ((ng % 16u) == 0);
+    const ShortStride str_mode = use_align_eu ? ShortStride::AlignEu : ShortStride::UserStride;
+    {
+        ArDesc a;
+        a.tsk_eu_typ = ArEuType::Cast;
+        a.tsk_opd_num = 1;
+        a.opt_res0_prec = TiuPrec::Int32;
+        a.opt_opd0_prec = TiuPrec::Int16;
+        a.short_res0_str = str_mode;
+        a.short_opd0_str = str_mode;
+        a.res0_n = 1;
+        a.res0_c = static_cast<uint16_t>(tn);
+        a.res0_h = 1;
+        a.res0_w = static_cast<uint16_t>(ng);
+        a.res0_addr = dq_lmem;
+        a.opd0_addr = q_lmem;
+        if (!use_align_eu) {
+            a.res0_c_str = ng; a.res0_h_str = ng; a.res0_w_str = 1;
+            a.opd0_c_str = ng; a.opd0_h_str = ng; a.opd0_w_str = 1;
+        }
+        st.emit_ar(a);
+    }
+    {
+        ArDesc a;
+        a.tsk_eu_typ = ArEuType::LogicShift;
+        a.tsk_opd_num = 2;
+        a.opt_opd1_const = 1;
+        a.opt_res0_prec = TiuPrec::Int32;
+        a.opt_opd0_prec = TiuPrec::Int32;
+        a.opt_opd1_prec = TiuPrec::Int8;
+        a.opt_opd1_sign = 1;
+        a.short_res0_str = str_mode;
+        a.short_opd0_str = str_mode;
+        a.res0_n = 1;
+        a.res0_c = static_cast<uint16_t>(tn);
+        a.res0_h = 1;
+        a.res0_w = static_cast<uint16_t>(ng);
+        a.res0_addr = q_lmem;
+        a.opd0_addr = dq_lmem;
+        a.opd1_addr = 16u;
+        if (!use_align_eu) {
+            a.res0_c_str = ng; a.res0_h_str = ng; a.res0_w_str = 1;
+            a.opd0_c_str = ng; a.opd0_h_str = ng; a.opd0_w_str = 1;
+        }
+        st.emit_ar(a);
+    }
+    RqDqDesc dq;
+    dq.cmd_short = 1;
+    dq.tsk_typ = 4;
+    dq.tsk_eu_typ = RqDqEuType::Dq2;
+    dq.opt_opd0_prec = TiuPrec::Int8;
+    dq.opt_opd0_sign = 1;
+    dq.opt_res0_prec = TiuPrec::Bf16;
+    dq.opt_res0_sign = 1;
+    dq.opd2_n_str = RqDqDesc::encode_dq2_gsize(group_size);
+    dq.res0_n = 1;
+    dq.res0_c = static_cast<uint16_t>(tn);
+    dq.res0_h = 1;
+    dq.res0_w = static_cast<uint16_t>(tk);
+    dq.opd0_addr = u8_q_lmem;
+    dq.opd1_addr = q_lmem;
+    dq.res0_addr = dq_lmem;
+    st.emit_rq_dq(dq);
+}
+
 } // namespace
 
 // ============================================================================
@@ -974,7 +1155,7 @@ uint32_t emit_dq2_relu_sqr_4core(MultiCoreCmdBuffer& cmd_buf, const Dq2ReluSqrCo
                 st.parallel_begin();
                 if (ti + 1u < n_tiles) load_tile(ti + 1u);
                 if (ti > 0u) store_tile(ti - 1u);
-                emit_dequant_weight_tile_lmem(st, tn, cfg.K, cfg.group_size, cfg.weight_bits, false,
+                emit_dequant_weight_tile_lhc(st, tn, cfg.K, cfg.group_size, cfg.weight_bits, false,
                                               w_addr[buf], whi_addr[buf], u8q_addr, q_addr[buf],
                                               dq_act, cfg.sym_zp_bf16);
                 st.emit_mm2(make_mm2(Mm2EuType::NT, tn, tm, tm, cfg.K, dq_act, x_addr, yt_bf, TiuPrec::Bf16));
@@ -2887,7 +3068,7 @@ uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 if (j + 1u < jobs.size()) load_w(jobs[j + 1u], static_cast<uint32_t>((j + 1u) & 1u));
                 if (j > 0u) store_y(jobs[j - 1u], static_cast<uint32_t>((j - 1u) & 1u));
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, L, cfg.group_size, cfg.up_bits, false,
+                emit_dequant_weight_tile_lhc(st, jb.tn, L, cfg.group_size, cfg.up_bits, false,
                                               w_addr[buf], whi_addr[buf], u8q_addr, q_addr[buf], dq_act, cfg.up_sym_zp);
                 st.emit_mm2(make_mm2(Mm2EuType::NT, jb.tn, 1u, 1u, L, dq_act, x_addr, yt_bf, TiuPrec::Bf16));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, jb.tn, 1u, dq_act, yt_bf);
@@ -3041,7 +3222,7 @@ uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                         load_dw(nxt.slot, nxt.ti, static_cast<uint32_t>((j + 1u) & 1u));
                         if (nxt.first_of_k) load_x(nxt.slot);
                     }
-                    emit_dequant_weight_tile_lmem(st, chosen_tn, F, cfg.group_size, cfg.down_bits, false,
+                    emit_dequant_weight_tile_lhc(st, chosen_tn, F, cfg.group_size, cfg.down_bits, false,
                                                   w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
                                                   cfg.down_sym_zp);
                     st.emit_mm2(make_mm2(Mm2EuType::NT, chosen_tn, 1u, 1u, F, dq_lmem, x_exp[xb], yt_bf, TiuPrec::Bf16));
@@ -3063,7 +3244,7 @@ uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                         const uint32_t local_n = ti * chosen_tn;
                         st.parallel_begin();
                         if (ti + 1u < n_tiles) load_dw(k, ti + 1u, (ti + 1u) & 1u);
-                        emit_dequant_weight_tile_lmem(st, chosen_tn, F, cfg.group_size, cfg.down_bits, false,
+                        emit_dequant_weight_tile_lhc(st, chosen_tn, F, cfg.group_size, cfg.down_bits, false,
                                                       w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
                                                       cfg.down_sym_zp);
                         st.emit_mm2(make_mm2(Mm2EuType::NT, chosen_tn, 1u, 1u, F, dq_lmem, x_exp[0], yt_bf, TiuPrec::Bf16));
@@ -3229,7 +3410,7 @@ std::shared_ptr<const CbLatentUpReluMicroSet> get_or_build_latent_cb_up_micro(co
             for (uint32_t wb = 0u; wb < 2u; ++wb) {
                 CoreCmdStream cs(0);
                 cs.set_record_cmd_offsets(true);
-                emit_dequant_weight_tile_lmem(cs, tn, L, gs, bits, false,
+                emit_dequant_weight_tile_lhc(cs, tn, L, gs, bits, false,
                                               w_addr[wb], whi_addr[wb], u8q_addr, q_addr[wb], dq_act, key.sym_zp);
                 cs.emit_mm2(make_mm2(Mm2EuType::NT, tn, tm, tm, L, dq_act, ms->x_addr[xb], yt_bf, TiuPrec::Bf16));
                 emit_ar_cast(cs, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, dq_act, yt_bf);
@@ -3369,7 +3550,7 @@ std::shared_ptr<const CbLatentDownMicroSet> get_or_build_latent_cb_down_micro(co
             for (uint32_t wb = 0u; wb < 2u; ++wb) {
                 CoreCmdStream cs(0);
                 cs.set_record_cmd_offsets(true);
-                emit_dequant_weight_tile_lmem(cs, tn, F, gs, bits, false,
+                emit_dequant_weight_tile_lhc(cs, tn, F, gs, bits, false,
                                               w_addr[wb], whi_addr[wb], u8q_addr, q_addr[wb], dq_addr, key.sym_zp);
                 cs.emit_mm2(make_mm2(Mm2EuType::NT, tn, tm, tm, F, dq_addr, x_addr[xb], yt_addr, TiuPrec::Bf16));
                 emit_wc_ts_2d(cs, TiuPrec::Bf16, tm, tn, y_out[wb], yt_addr);

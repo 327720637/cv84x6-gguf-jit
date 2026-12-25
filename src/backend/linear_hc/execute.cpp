@@ -128,6 +128,14 @@ struct LinearHcLayerAux {
     std::vector<float> exp_probs_b_host;
 };
 
+struct LinearHcSharedPlanCache {
+    // Single model-scoped bounded plan cache shared across all structural_hash variants
+    // (e.g., d=0 dense FA vs d=2048 sparse FA, -ub 512 vs -ub 2048) so switching contexts
+    // never leaks duplicate ION plan caches and non-FA layers hit 100% across d=0 -> d=2048!
+    detail::BoundedCache<BackendContext::SparseKey, detail::StaticProgram, BackendContext::ShapeHash>
+        plans{512, 320u << 20};
+};
+
 struct LinearHcAuxPack {
     IonBuffer aux_ion;
     uint64_t iota_u32_off = 0;
@@ -136,6 +144,22 @@ struct LinearHcAuxPack {
     uint32_t max_experts = 0;
     std::array<float, kLinearHcMaxStreams> head_read = {};
     std::vector<LinearHcLayerAux> layers;
+
+    // Model-scoped cached weight-buffer table & static topology metadata (eliminates
+    // ~450 mutex locks + repacked_map hash lookups on every M==1 decode token!)
+    std::vector<BufferContext*> wbufs;
+    size_t first_fa_idx = SIZE_MAX;
+    size_t first_gdp_idx = SIZE_MAX;
+    size_t n_gdp_layers = 0;
+    uint32_t gdp_h = 0, gdp_d = 0, gdp_v = 0, gdp_r = 0, gdp_ch = 0;
+    uint32_t fa_nh = 0, fa_nkv = 0, fa_hd = 0;
+    uint32_t idx_hd = 0;
+    uint32_t max_ffn_dense = 0, lat_dim = 0, max_ffn_exp = 0, max_ffn_shexp = 0;
+    uint32_t max_top_k = 0;
+    bool any_logit_bias = false;
+    bool all_moe_sliced = true;
+
+    std::shared_ptr<LinearHcSharedPlanCache> shared_plans;
 };
 
 bool is_float_linear(const ggml_tensor* t) {
@@ -162,26 +186,7 @@ std::shared_ptr<LinearHcAuxPack> ensure_linear_hc_aux_pack(BufferContext* wbuf0,
         }
     }
     if (cached_pack) {
-        // Register all quantized weight buffers in wtable for this request (outside wbuf0->mu!)
-        for (size_t i = 0; i < g.layers.size(); ++i) {
-            const auto& l = g.layers[i];
-            const auto& la = cached_pack->layers[i];
-            uint8_t dummy_tag = 0;
-            RepackedTensorInfo dummy_meta{};
-            if (l.is_gdp) {
-                if (la.gdp_alpha.is_quantized) wtable.resolve_repacked(l.gdp.walpha, dummy_tag, dummy_meta);
-                if (la.gdp_beta.is_quantized) wtable.resolve_repacked(l.gdp.wbeta, dummy_tag, dummy_meta);
-            } else if (l.direct_idx.active) {
-                if (la.idx_k_proj.is_quantized) wtable.resolve_repacked(l.direct_idx.k_proj, dummy_tag, dummy_meta);
-                if (l.direct_idx.sparse_active) {
-                    if (la.idx_q_proj.is_quantized) wtable.resolve_repacked(l.direct_idx.q_proj, dummy_tag, dummy_meta);
-                    if (la.idx_w_proj.is_quantized) wtable.resolve_repacked(l.direct_idx.w_proj, dummy_tag, dummy_meta);
-                }
-            }
-            if (l.is_moe && la.router_w.is_quantized) {
-                wtable.resolve_repacked(l.moe.gate_inp_w, dummy_tag, dummy_meta);
-            }
-        }
+        wtable.bufs = cached_pack->wbufs;
         return cached_pack;
     }
 
@@ -327,7 +332,16 @@ std::shared_ptr<LinearHcAuxPack> ensure_linear_hc_aux_pack(BufferContext* wbuf0,
         }
     }
 
+    pack->wbufs = wtable.bufs;
     std::lock_guard<std::mutex> lk(wbuf0->mu);
+    constexpr uint64_t kSharedPlansKey = 0x4C48435000000001ULL;
+    auto sp_it = wbuf0->linear_hc_aux_packs.find(kSharedPlansKey);
+    if (sp_it != wbuf0->linear_hc_aux_packs.end()) {
+        pack->shared_plans = std::static_pointer_cast<LinearHcSharedPlanCache>(sp_it->second);
+    } else {
+        pack->shared_plans = std::make_shared<LinearHcSharedPlanCache>();
+        wbuf0->linear_hc_aux_packs.emplace(kSharedPlansKey, pack->shared_plans);
+    }
     auto [it, ins] = wbuf0->linear_hc_aux_packs.try_emplace(key, pack);
     return std::static_pointer_cast<LinearHcAuxPack>(it->second);
 }
@@ -831,105 +845,166 @@ struct LinearHcRequest {
 };
 
 bool LinearHcRequest::resolve_and_stage() {
-    for (const auto& l : g.layers) {
-        if (!l.is_linear_hc) return false;
-        uint8_t tag = 0;
-        uint64_t off = 0;
-        RepackedTensorInfo meta{};
-        if (!wtable.resolve_raw(l.attn_norm_w, tag, off)) return false;
-        if (l.is_gdp) {
-            ++n_gdp_layers;
-            if (!first_gdp) first_gdp = &l;
-            if (!rec_buf) rec_buf = find_buffer(l.gdp.ssm_states_all->buffer);
+    // Fast path: reuse model-scoped cached weight-buffer table & static topology metadata
+    // (eliminates ~450 mutex locks + repacked_map hash lookups on every M==1 decode token!)
+    {
+        const uint64_t key = 0x4C48434100000000ULL ^ g.structural_hash;
+        std::lock_guard<std::mutex> lk(wbuf0->mu);
+        auto it = wbuf0->linear_hc_aux_packs.find(key);
+        if (it != wbuf0->linear_hc_aux_packs.end()) {
+            aux = std::static_pointer_cast<LinearHcAuxPack>(it->second);
+        }
+    }
+
+    if (aux && !aux->wbufs.empty()) {
+        aux_base = aux->aux_ion.device_addr();
+        wtable.bufs = aux->wbufs;
+        n_gdp_layers = aux->n_gdp_layers;
+        gdp_h = aux->gdp_h; gdp_d = aux->gdp_d; gdp_v = aux->gdp_v; gdp_r = aux->gdp_r; gdp_ch = aux->gdp_ch;
+        fa_nh = aux->fa_nh; fa_nkv = aux->fa_nkv; fa_hd = aux->fa_hd;
+        idx_hd = aux->idx_hd;
+        max_ffn_dense = aux->max_ffn_dense; lat_dim = aux->lat_dim;
+        max_ffn_exp = aux->max_ffn_exp; max_ffn_shexp = aux->max_ffn_shexp;
+        max_experts = aux->max_experts; max_top_k = aux->max_top_k;
+        any_logit_bias = aux->any_logit_bias;
+        all_moe_sliced = aux->all_moe_sliced;
+        if (aux->first_gdp_idx < g.layers.size()) {
+            first_gdp = &g.layers[aux->first_gdp_idx];
+            rec_buf = find_buffer(first_gdp->gdp.ssm_states_all->buffer);
             if (!rec_buf) return false;
-            gdp_h = l.gdp.num_heads;
-            gdp_d = l.gdp.state_dim;
-            gdp_v = l.gdp.val_dim;
-            gdp_r = l.gdp.householder;
-            gdp_ch = gdp_h * (gdp_d + gdp_r * (gdp_d + gdp_v));
-            if (!wtable.resolve_repacked(l.gdp.wq, tag, meta) ||
-                !wtable.resolve_repacked(l.gdp.wk, tag, meta) ||
-                !wtable.resolve_repacked(l.gdp.wv, tag, meta) ||
-                !wtable.resolve_repacked(l.gdp.wg, tag, meta) ||
-                !wtable.resolve_repacked(l.gdp.wo, tag, meta) ||
-                !wtable.resolve_raw(l.gdp.ssm_a, tag, off) ||
-                !wtable.resolve_raw(l.gdp.dt_bias, tag, off) ||
-                !wtable.resolve_raw(l.gdp.ssm_norm, tag, off)) {
-                return false;
-            }
-        } else {
-            if (!first_fa) first_fa = &l;
-            if (!kv_buf) kv_buf = find_buffer(l.k_cache->buffer);
+        }
+        if (aux->first_fa_idx < g.layers.size()) {
+            first_fa = &g.layers[aux->first_fa_idx];
+            kv_buf = find_buffer(first_fa->k_cache->buffer);
             if (!kv_buf) return false;
-            fa_nh = l.n_heads;
-            fa_nkv = l.n_kv_heads;
-            fa_hd = l.head_dim;
-            if (!wtable.resolve_repacked(l.wq, tag, meta) ||
-                !wtable.resolve_repacked(l.wk, tag, meta) ||
-                !wtable.resolve_repacked(l.wv, tag, meta) ||
-                !wtable.resolve_repacked(l.wo, tag, meta)) {
-                return false;
-            }
-            if (l.direct_idx.active) {
-                if (!idx_buf) idx_buf = find_buffer(l.direct_idx.idx_cache->buffer);
+            if (first_fa->direct_idx.active && first_fa->direct_idx.idx_cache) {
+                idx_buf = find_buffer(first_fa->direct_idx.idx_cache->buffer);
                 if (!idx_buf) return false;
-                idx_hd = l.direct_idx.idx_head_dim;
-                if (!wtable.resolve_raw(l.direct_idx.k_norm_w, tag, off)) return false;
-                if (l.direct_idx.k_norm_b && !wtable.resolve_raw(l.direct_idx.k_norm_b, tag, off)) return false;
-                if (l.direct_idx.sparse_active) {
+            }
+            for (const auto& l : g.layers) {
+                if (!l.is_gdp && l.direct_idx.active && l.direct_idx.sparse_active) {
                     any_sparse_active = true;
                     idx_nh = l.direct_idx.idx_n_heads;
                     idx_top_k = l.direct_idx.top_k_tokens;
-                    if (!wtable.resolve_raw(l.direct_idx.q_norm_w, tag, off)) return false;
-                    if (l.direct_idx.q_norm_b && !wtable.resolve_raw(l.direct_idx.q_norm_b, tag, off)) return false;
+                    break;
                 }
             }
         }
-        if (l.has_ffn) {
-            if (!wtable.resolve_raw(l.ffn_norm_w, tag, off)) return false;
-            if (!l.is_moe) {
-                max_ffn_dense = std::max(max_ffn_dense, l.ffn_size);
-                if (!wtable.resolve_repacked(l.w_up, tag, meta) ||
-                    !wtable.resolve_repacked(l.w_down, tag, meta)) {
+    } else {
+        size_t first_fa_idx = SIZE_MAX, first_gdp_idx = SIZE_MAX;
+        for (size_t il = 0; il < g.layers.size(); ++il) {
+            const auto& l = g.layers[il];
+            if (!l.is_linear_hc) return false;
+            uint8_t tag = 0;
+            uint64_t off = 0;
+            RepackedTensorInfo meta{};
+            if (!wtable.resolve_raw(l.attn_norm_w, tag, off)) return false;
+            if (l.is_gdp) {
+                ++n_gdp_layers;
+                if (!first_gdp) { first_gdp = &l; first_gdp_idx = il; }
+                if (!rec_buf) rec_buf = find_buffer(l.gdp.ssm_states_all->buffer);
+                if (!rec_buf) return false;
+                gdp_h = l.gdp.num_heads;
+                gdp_d = l.gdp.state_dim;
+                gdp_v = l.gdp.val_dim;
+                gdp_r = l.gdp.householder;
+                gdp_ch = gdp_h * (gdp_d + gdp_r * (gdp_d + gdp_v));
+                if (!wtable.resolve_repacked(l.gdp.wq, tag, meta) ||
+                    !wtable.resolve_repacked(l.gdp.wk, tag, meta) ||
+                    !wtable.resolve_repacked(l.gdp.wv, tag, meta) ||
+                    !wtable.resolve_repacked(l.gdp.wg, tag, meta) ||
+                    !wtable.resolve_repacked(l.gdp.wo, tag, meta) ||
+                    !wtable.resolve_raw(l.gdp.ssm_a, tag, off) ||
+                    !wtable.resolve_raw(l.gdp.dt_bias, tag, off) ||
+                    !wtable.resolve_raw(l.gdp.ssm_norm, tag, off)) {
                     return false;
                 }
             } else {
-                if (l.lhc_moe_read.active && !wtable.resolve_raw(l.lhc_moe_read.norm_w, tag, off)) return false;
-                lat_dim = std::max(lat_dim, l.moe.latent_dim);
-                max_ffn_exp = std::max(max_ffn_exp, l.moe.ffn_exp_size);
-                max_ffn_shexp = std::max(max_ffn_shexp, l.moe.ffn_shexp_size);
-                max_experts = std::max(max_experts, l.moe.n_experts);
-                max_top_k = std::max(max_top_k, l.moe.top_k);
-                any_logit_bias |= l.moe.router_bias_on_logits;
-                RepackedTensorInfo um{}, dm{};
-                if (!wtable.resolve_repacked(l.moe.up_exps_w, tag, um) ||
-                    !wtable.resolve_repacked(l.moe.down_exps_w, tag, dm) ||
-                    !wtable.resolve_repacked(l.moe.latent_down_w, tag, meta) ||
-                    !wtable.resolve_repacked(l.moe.latent_up_w, tag, meta) ||
-                    !wtable.resolve_raw(l.moe.routed_norm_w, tag, off) ||
-                    !wtable.resolve_repacked(l.moe.shexp_up_w, tag, meta) ||
-                    !wtable.resolve_repacked(l.moe.shexp_down_w, tag, meta)) {
+                if (!first_fa) { first_fa = &l; first_fa_idx = il; }
+                if (!kv_buf) kv_buf = find_buffer(l.k_cache->buffer);
+                if (!kv_buf) return false;
+                fa_nh = l.n_heads;
+                fa_nkv = l.n_kv_heads;
+                fa_hd = l.head_dim;
+                if (!wtable.resolve_repacked(l.wq, tag, meta) ||
+                    !wtable.resolve_repacked(l.wk, tag, meta) ||
+                    !wtable.resolve_repacked(l.wv, tag, meta) ||
+                    !wtable.resolve_repacked(l.wo, tag, meta)) {
                     return false;
                 }
-                if (!um.moe_sliced.enabled() || !dm.moe_sliced.enabled()) {
-                    all_moe_sliced = false;
+                if (l.direct_idx.active) {
+                    if (!idx_buf) idx_buf = find_buffer(l.direct_idx.idx_cache->buffer);
+                    if (!idx_buf) return false;
+                    idx_hd = l.direct_idx.idx_head_dim;
+                    if (!wtable.resolve_raw(l.direct_idx.k_norm_w, tag, off)) return false;
+                    if (l.direct_idx.k_norm_b && !wtable.resolve_raw(l.direct_idx.k_norm_b, tag, off)) return false;
+                    if (l.direct_idx.sparse_active) {
+                        any_sparse_active = true;
+                        idx_nh = l.direct_idx.idx_n_heads;
+                        idx_top_k = l.direct_idx.top_k_tokens;
+                        if (!wtable.resolve_raw(l.direct_idx.q_norm_w, tag, off)) return false;
+                        if (l.direct_idx.q_norm_b && !wtable.resolve_raw(l.direct_idx.q_norm_b, tag, off)) return false;
+                    }
+                }
+            }
+            if (l.has_ffn) {
+                if (!wtable.resolve_raw(l.ffn_norm_w, tag, off)) return false;
+                if (!l.is_moe) {
+                    max_ffn_dense = std::max(max_ffn_dense, l.ffn_size);
+                    if (!wtable.resolve_repacked(l.w_up, tag, meta) ||
+                        !wtable.resolve_repacked(l.w_down, tag, meta)) {
+                        return false;
+                    }
+                } else {
+                    if (l.lhc_moe_read.active && !wtable.resolve_raw(l.lhc_moe_read.norm_w, tag, off)) return false;
+                    lat_dim = std::max(lat_dim, l.moe.latent_dim);
+                    max_ffn_exp = std::max(max_ffn_exp, l.moe.ffn_exp_size);
+                    max_ffn_shexp = std::max(max_ffn_shexp, l.moe.ffn_shexp_size);
+                    max_experts = std::max(max_experts, l.moe.n_experts);
+                    max_top_k = std::max(max_top_k, l.moe.top_k);
+                    any_logit_bias |= l.moe.router_bias_on_logits;
+                    RepackedTensorInfo um{}, dm{};
+                    if (!wtable.resolve_repacked(l.moe.up_exps_w, tag, um) ||
+                        !wtable.resolve_repacked(l.moe.down_exps_w, tag, dm) ||
+                        !wtable.resolve_repacked(l.moe.latent_down_w, tag, meta) ||
+                        !wtable.resolve_repacked(l.moe.latent_up_w, tag, meta) ||
+                        !wtable.resolve_raw(l.moe.routed_norm_w, tag, off) ||
+                        !wtable.resolve_repacked(l.moe.shexp_up_w, tag, meta) ||
+                        !wtable.resolve_repacked(l.moe.shexp_down_w, tag, meta)) {
+                        return false;
+                    }
+                    if (!um.moe_sliced.enabled() || !dm.moe_sliced.enabled()) {
+                        all_moe_sliced = false;
+                    }
                 }
             }
         }
-    }
-    if (g.has_output_norm) {
-        uint8_t tag = 0;
-        uint64_t off = 0;
-        if (!wtable.resolve_raw(g.output_norm_w, tag, off)) return false;
-    }
-    if (g.has_lm_head) {
-        uint8_t tag = 0;
-        RepackedTensorInfo meta{};
-        if (!wtable.resolve_repacked(g.lm_head_w, tag, meta)) return false;
-    }
+        if (g.has_output_norm) {
+            uint8_t tag = 0;
+            uint64_t off = 0;
+            if (!wtable.resolve_raw(g.output_norm_w, tag, off)) return false;
+        }
+        if (g.has_lm_head) {
+            uint8_t tag = 0;
+            RepackedTensorInfo meta{};
+            if (!wtable.resolve_repacked(g.lm_head_w, tag, meta)) return false;
+        }
 
-    aux = ensure_linear_hc_aux_pack(wbuf0, *rt, g, wtable);
-    aux_base = aux->aux_ion.device_addr();
+        aux = ensure_linear_hc_aux_pack(wbuf0, *rt, g, wtable);
+        aux->first_fa_idx = first_fa_idx;
+        aux->first_gdp_idx = first_gdp_idx;
+        aux->n_gdp_layers = n_gdp_layers;
+        aux->gdp_h = gdp_h; aux->gdp_d = gdp_d; aux->gdp_v = gdp_v; aux->gdp_r = gdp_r; aux->gdp_ch = gdp_ch;
+        aux->fa_nh = fa_nh; aux->fa_nkv = fa_nkv; aux->fa_hd = fa_hd;
+        aux->idx_hd = idx_hd;
+        aux->max_ffn_dense = max_ffn_dense; aux->lat_dim = lat_dim;
+        aux->max_ffn_exp = max_ffn_exp; aux->max_ffn_shexp = max_ffn_shexp;
+        aux->max_experts = max_experts; aux->max_top_k = max_top_k;
+        aux->any_logit_bias = any_logit_bias;
+        aux->all_moe_sliced = all_moe_sliced;
+        aux->wbufs = wtable.bufs;
+        aux_base = aux->aux_ion.device_addr();
+    }
 
     // Register KV + Direct Indexer cache layouts
     if (first_fa && kv_buf) {
@@ -1119,7 +1194,7 @@ std::vector<TensorBinding> LinearHcRequest::make_bindings(uint64_t kv_stream_off
 
 ProgramPtr LinearHcRequest::get_or_build_program(const BackendContext::SparseKey& key,
                                                  const std::function<void(MultiCoreCmdBuffer&)>& emit) {
-    auto prog = ctx.sparse_stage_plans.find(key);
+    auto prog = aux->shared_plans->plans.find(key);
     if (!prog) {
         MultiCoreCmdBuffer cmd(rt->topology());
         emit(cmd);
@@ -1127,7 +1202,7 @@ ProgramPtr LinearHcRequest::get_or_build_program(const BackendContext::SparseKey
         auto uploaded = std::make_shared<detail::StaticProgram>(
             detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion));
         const size_t bytes = uploaded->storage.size();
-        prog = ctx.sparse_stage_plans.insert(key, std::move(uploaded), bytes);
+        prog = aux->shared_plans->plans.insert(key, std::move(uploaded), bytes);
     }
     return prog;
 }
@@ -2587,19 +2662,30 @@ ggml_status LinearHcRequest::run_prefill() {
     const bool use_wave_split = !env_flag("CV84X6_LHC_NO_WAVE_SPLIT");
     const bool use_static_shexp = !env_flag("CV84X6_LHC_NO_STATIC_SHEXP");
 
-    // Helper for per-category bounded caches (avoids evicting across 40 layers!)
-    auto get_cached = [&](auto& cache, const BackendContext::SparseKey& key,
+    const bool do_prof = env_flag("CV84X6_LINEAR_HC_PROFILE");
+    // Model-scoped key independent of sparse_active so GDP/Router/SharedExp/Post-MoE plans
+    // hit 100% across d=0 and d=2048 transitions!
+    const uint64_t model_key = wbuf0->base_addr ^ (static_cast<uint64_t>(g.layers.size()) << 48) ^
+                               (static_cast<uint64_t>(g.hidden_size) << 32) ^ aux_base;
+    double tp_cache = 0.0;
+    size_t cache_hits = 0, cache_misses = 0;
+    auto get_cached = [&](auto& /*unused_cache*/, const BackendContext::SparseKey& key,
                           const std::function<void(MultiCoreCmdBuffer&)>& emit) -> ProgramPtr {
-        auto prog = cache.find(key);
-        if (!prog) {
-            MultiCoreCmdBuffer cmd(rt->topology());
-            emit(cmd);
-            cmd.finalize();
-            auto uploaded = std::make_shared<detail::StaticProgram>(
-                detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion));
-            const size_t bytes = uploaded->storage.size();
-            prog = cache.insert(key, std::move(uploaded), bytes);
+        auto prog = aux->shared_plans->plans.find(key);
+        if (prog) {
+            ++cache_hits;
+            return prog;
         }
+        ++cache_misses;
+        const double t0 = do_prof ? now_ms() : 0.0;
+        MultiCoreCmdBuffer cmd(rt->topology());
+        emit(cmd);
+        cmd.finalize();
+        auto uploaded = std::make_shared<detail::StaticProgram>(
+            detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion));
+        const size_t bytes = uploaded->storage.size();
+        prog = aux->shared_plans->plans.insert(key, std::move(uploaded), bytes);
+        if (do_prof) tp_cache += now_ms() - t0;
         return prog;
     };
 
@@ -2638,13 +2724,16 @@ ggml_status LinearHcRequest::run_prefill() {
                              : o;
     }
 
-    const bool do_prof = env_flag("CV84X6_LINEAR_HC_PROFILE");
     MultiCoreCmdBuffer moe_cmd(rt->topology());
 
     for (uint32_t tok_off = 0; tok_off < total_M; tok_off += chunk_cap) {
         const double tc0 = do_prof ? now_ms() : 0.0;
+        tp_cache = 0.0;
+        cache_hits = 0;
+        cache_misses = 0;
         double tp_stage = 0.0, tp_gdp = 0.0, tp_fa = 0.0, tp_dense = 0.0;
-        double tp_rt_npu = 0.0, tp_rt_host = 0.0, tp_moe_jit = 0.0, tp_moe_npu = 0.0, tp_moe_post = 0.0;
+        double tp_rt_npu = 0.0, tp_sh_async = 0.0, tp_rt_host = 0.0;
+        double tp_moe_jit = 0.0, tp_w_async = 0.0, tp_moe_npu = 0.0, tp_moe_post = 0.0;
         size_t tot_buckets = 0, tot_waves = 0, tot_bdc = 0, tot_gdma = 0;
         const uint32_t cur_M = std::min(chunk_cap, total_M - tok_off);
         const uint32_t cur_n_seqs = (gdp_n_seqs > 1u) ? gdp_n_seqs : 1u;
@@ -2791,7 +2880,7 @@ ggml_status LinearHcRequest::run_prefill() {
         // Step 0: Broadcast input embeddings -> streams [cur_M, S * H]
         bool npu_busy = false;
         {
-            const BackendContext::SparseKey ikey{g.structural_hash, 0x4C484310ULL, cur_M, sc.x_in, sc.streams, 0, 0, 0, 0, 0, 0, 0};
+            const BackendContext::SparseKey ikey{model_key, 0x4C484310ULL, cur_M, sc.x_in, sc.streams, 0, 0, 0, 0, 0, 0, 0};
             auto prog = get_cached(ctx.sparse_stage_plans, ikey, [&](MultiCoreCmdBuffer& cmd) {
                 HcInitConfig hic;
                 hic.M = cur_M;
@@ -2827,8 +2916,9 @@ ggml_status LinearHcRequest::run_prefill() {
             // --- Attention sub-block ---
             if (l.is_gdp) {
                 const BackendContext::SparseKey gkey{
-                    g.structural_hash, 0x4C484311ULL, il, cur_M, cur_n_seqs,
-                    l.has_ffn && !l.is_moe ? 1u : 0u, use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0};
+                    model_key, 0x4C484311ULL, il, cur_M, cur_n_seqs,
+                    l.has_ffn && !l.is_moe ? 1u : 0u, sc.phase_base, gdp_conv4_slot_bytes, gdp_rec_slot_bytes,
+                    gdp_conv4_layer_offs[il], 0, 0};
                 auto prog = get_cached(ctx.sparse_gdn_plans, gkey, [&](MultiCoreCmdBuffer& cmd) {
                     uint16_t msg = 0x18;
                     LinearHcReadConfig ar;
@@ -3149,7 +3239,7 @@ ggml_status LinearHcRequest::run_prefill() {
                 // Dense FFN after Full Attention (if any)
                 if (l.has_ffn && !l.is_moe) {
                     const BackendContext::SparseKey dkey{
-                        g.structural_hash, 0x4C484312ULL, il, cur_M, use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0};
+                        model_key, 0x4C484312ULL, il, cur_M, sc.phase_base, 0, 0, 0, 0, 0, 0, 0};
                     auto prog = get_cached(ctx.sparse_stage_plans, dkey, [&](MultiCoreCmdBuffer& cmd) {
                         uint16_t msg = 0x18;
                         LinearHcReadConfig fr;
@@ -3198,8 +3288,8 @@ ggml_status LinearHcRequest::run_prefill() {
 
                 // 1. FFN HC read + Router MatMul + latent_down projection (cached!)
                 const BackendContext::SparseKey rkey{
-                    g.structural_hash, 0x4C484313ULL, il, cur_M, apply_gate_npu ? 1u : 0u,
-                    use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0, 0};
+                    model_key, 0x4C484313ULL, il, cur_M, apply_gate_npu ? 1u : 0u,
+                    sc.phase_base, 0, 0, 0, 0, 0, 0};
                 auto rprog = get_cached(ctx.sparse_stage_plans, rkey, [&](MultiCoreCmdBuffer& cmd) {
                     uint16_t msg = 0x18;
                     LinearHcReadConfig fr;
@@ -3261,7 +3351,7 @@ ggml_status LinearHcRequest::run_prefill() {
                 //    Overlaps 100% with Host Top-K routing + routing table staging + Wave 0 assembly!
                 if (use_static_shexp) {
                     const BackendContext::SparseKey shkey{
-                        g.structural_hash, 0x4C484315ULL, il, cur_M, use_direct_gather ? 1u : 0u,
+                        model_key, 0x4C484315ULL, il, cur_M, sc.phase_base,
                         0, 0, 0, 0, 0, 0, 0};
                     auto shprog = get_cached(ctx.sparse_shexp_plans, shkey, [&](MultiCoreCmdBuffer& cmd) {
                         uint16_t msg = 0x18;
@@ -3269,7 +3359,9 @@ ggml_status LinearHcRequest::run_prefill() {
                     });
                     auto sreq = shprog->request;
                     sreq.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
+                    const double tsh0 = do_prof ? now_ms() : 0.0;
                     rt->launch_async(sreq);
+                    if (do_prof) tp_sh_async += now_ms() - tsh0;
                     npu_busy = true;
                     ctx.stats.multi_fullnet_launches++;
                 }
@@ -3513,7 +3605,9 @@ ggml_status LinearHcRequest::run_prefill() {
                     assemble_moe_wave(slot, wpc, route, kv_stream_off, idx_stream_off,
                                       moe_cmd, wreq, tp_moe_jit, tot_bdc, tot_gdma, do_prof);
                     ++tot_waves;
+                    const double twa0 = do_prof ? now_ms() : 0.0;
                     rt->launch_async(wreq);
+                    if (do_prof) tp_w_async += now_ms() - twa0;
                     slot_in_flight[slot] = true;
                     npu_busy = true;
                     ctx.stats.multi_fullnet_launches++;
@@ -3521,8 +3615,8 @@ ggml_status LinearHcRequest::run_prefill() {
 
                 // 5. Post-MoE (routed_norm + latent_up + fused dual-update HC write) queued async behind Wave N-1!
                 const BackendContext::SparseKey pkey{
-                    g.structural_hash, use_static_shexp ? 0x4C484316ULL : 0x4C484314ULL,
-                    il, cur_M, use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0};
+                    model_key, use_static_shexp ? 0x4C484316ULL : 0x4C484314ULL,
+                    il, cur_M, sc.phase_base, 0, 0, 0, 0, 0, 0, 0};
                 auto pprog = get_cached(ctx.sparse_shexp_plans, pkey, [&](MultiCoreCmdBuffer& cmd) {
                     uint16_t msg = 0x18;
                     if (use_static_shexp) {
@@ -3552,14 +3646,15 @@ ggml_status LinearHcRequest::run_prefill() {
             const double tot_ms = now_ms() - tc0;
             std::fprintf(stderr,
                          "[cv84x6-lhc-prof] prefill chunk M=%u kv_bkt=%u sparse=%d (cbzb=%d dg=%d vs=%d ws=%d sh=%d): "
-                         "total=%.1fms (%.2f t/s) | stage=%.1f gdp=%.1f fa=%.1f dense=%.1f rt_sync=%.1f rt_host=%.1f "
-                         "moe_jit=%.1f tail_sync=%.1f moe_post=%.1f | bkts=%zu waves=%zu bdc=%.1fMB gdma=%.1fMB\n",
+                         "total=%.1fms (%.2f t/s) | stage=%.1f cache=%.1f(%zu/%zu) gdp=%.1f fa=%.1f dense=%.1f "
+                         "rt_sync=%.1f sh_a=%.1f rt_host=%.1f moe_jit=%.1f w_a=%.1f tail_sync=%.1f post=%.1f | "
+                         "bkts=%zu waves=%zu bdc=%.1fMB gdma=%.1fMB\n",
                          cur_M, kv_bucket, any_sparse_active ? 1 : 0,
                          use_cb_zb ? 1 : 0, use_direct_gather ? 1 : 0, use_vec_scatter ? 1 : 0,
                          use_wave_split ? 1 : 0, use_static_shexp ? 1 : 0,
                          tot_ms, tot_ms > 0.0 ? (cur_M * 1000.0 / tot_ms) : 0.0,
-                         tp_stage, tp_gdp, tp_fa, tp_dense, tp_rt_npu, tp_rt_host,
-                         tp_moe_jit, tp_moe_npu, tp_moe_post,
+                         tp_stage, tp_cache, cache_hits, cache_misses, tp_gdp, tp_fa, tp_dense,
+                         tp_rt_npu, tp_sh_async, tp_rt_host, tp_moe_jit, tp_w_async, tp_moe_npu, tp_moe_post,
                          tot_buckets, tot_waves, tot_bdc / 1e6, tot_gdma / 1e6);
         }
 
