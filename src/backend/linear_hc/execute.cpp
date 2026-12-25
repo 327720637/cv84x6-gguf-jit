@@ -5,6 +5,7 @@
 #include "backend/sampling.hpp"
 #include "backend/sequence.hpp"
 #include "backend/tensor.hpp"
+#include "backend/workers.hpp"
 #include "cv84x6/jit_linear_hc.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_moe.hpp"
@@ -34,8 +35,9 @@ constexpr uint8_t kTagIdxScores = 19u;
 constexpr uint8_t kTagIdxMask = 20u;
 constexpr std::array<uint8_t, 8> kWeightBufTags = {9u, 21u, 22u, 23u, 24u, 25u, 26u, 27u};
 
-constexpr uint32_t kPrefillMaxChunk = 512u;
-constexpr uint32_t kPrefillWaveCapRows = 4096u; // 4096 * 4096 * 2B = 32 MiB bounded packed_act
+constexpr uint32_t kPrefillDefaultMaxChunk = 2048u;
+constexpr uint32_t kPrefillWaveCapRows = 16384u; // 16384 * 4096 * 2B = 128 MiB bounded packed_act (fits M=2048 in 2 waves!)
+constexpr uint32_t kIota1BasedDefaultCap = 16384u; // 64 KiB U32 [1..16384] for on-chip sparse bottom-K decode
 
 // ----------------------------------------------------------------------------
 // Multi-Buffer Weight Table (binds 1..8 weight ION buffers across TPU + VPP heaps)
@@ -129,6 +131,8 @@ struct LinearHcLayerAux {
 struct LinearHcAuxPack {
     IonBuffer aux_ion;
     uint64_t iota_u32_off = 0;
+    uint64_t iota_1based_u32_off = 0;
+    uint32_t iota_1based_cap = 0;
     uint32_t max_experts = 0;
     std::array<float, kLinearHcMaxStreams> head_read = {};
     std::vector<LinearHcLayerAux> layers;
@@ -263,12 +267,26 @@ std::shared_ptr<LinearHcAuxPack> ensure_linear_hc_aux_pack(BufferContext* wbuf0,
     }
     pack->max_experts = max_experts;
     pack->iota_u32_off = (max_experts > 0) ? reserve(static_cast<size_t>(max_experts) * sizeof(uint32_t)) : 0ULL;
+    bool has_any_idx = false;
+    for (const auto& l : g.layers) {
+        if (!l.is_gdp && l.direct_idx.active) { has_any_idx = true; break; }
+    }
+    if (has_any_idx) {
+        pack->iota_1based_cap = kIota1BasedDefaultCap;
+        pack->iota_1based_u32_off = reserve(static_cast<size_t>(pack->iota_1based_cap) * sizeof(uint32_t));
+    }
 
     pack->aux_ion = rt.alloc_ion(std::max<size_t>(total_bytes, 4096u));
     if (max_experts > 0) {
         std::vector<uint32_t> iota(max_experts);
         for (uint32_t e = 0; e < max_experts; ++e) iota[e] = e;
         pack->aux_ion.upload(iota.data(), iota.size() * sizeof(uint32_t), static_cast<size_t>(pack->iota_u32_off));
+    }
+    if (pack->iota_1based_cap > 0) {
+        std::vector<uint32_t> iota1(pack->iota_1based_cap);
+        for (uint32_t i = 0; i < pack->iota_1based_cap; ++i) iota1[i] = i + 1u;
+        pack->aux_ion.upload(iota1.data(), iota1.size() * sizeof(uint32_t),
+                             static_cast<size_t>(pack->iota_1based_u32_off));
     }
 
     std::vector<uint16_t> bf_tmp;
@@ -390,7 +408,7 @@ LinearHcScratch plan_linear_hc_scratch(uint32_t M, uint32_t H, uint32_t S,
                                        uint32_t max_ffn_dense, uint32_t lat_dim,
                                        uint32_t max_ffn_exp, uint32_t max_ffn_shexp,
                                        uint32_t max_experts, uint32_t max_top_k,
-                                       bool is_onchip_decode) {
+                                       bool is_onchip_decode, bool direct_gather = false) {
     LinearHcScratch s{};
     uint64_t off = 0;
     auto alloc = [&](uint64_t& cur, size_t bytes) -> uint64_t {
@@ -475,8 +493,9 @@ LinearHcScratch plan_linear_hc_scratch(uint32_t M, uint32_t H, uint32_t S,
             s.exp_act = alloc(m, static_cast<size_t>(max_top_k) * max_ffn_exp * 2u);
         } else {
             const uint32_t P = M * max_top_k;
-            s.wave_cap_rows = std::min(P, kPrefillWaveCapRows);
-            s.packed_in = alloc(m, static_cast<size_t>(P) * lat_dim * 2u);
+            const uint32_t cap = static_cast<uint32_t>(std::max(1024, env_int("CV84X6_LHC_WAVE_CAP", static_cast<int>(kPrefillWaveCapRows))));
+            s.wave_cap_rows = std::min(P, cap);
+            s.packed_in = direct_gather ? 0ULL : alloc(m, static_cast<size_t>(P) * lat_dim * 2u);
             s.packed_out = alloc(m, static_cast<size_t>(P) * lat_dim * 2u);
             s.packed_act = alloc(m, static_cast<size_t>(s.wave_cap_rows) * max_ffn_exp * 2u);
         }
@@ -630,6 +649,36 @@ void emit_dq2_proj(MultiCoreCmdBuffer& cmd, WeightTagTable& wtable, const ggml_t
     emit_dq2_matmul_4core(cmd, mm);
 }
 
+void emit_dq2_relu_sqr_proj(MultiCoreCmdBuffer& cmd, WeightTagTable& wtable, const ggml_tensor* w_tensor,
+                            uint32_t M, float cap_limit,
+                            uint8_t tag_in, uint64_t off_in,
+                            uint8_t tag_out, uint64_t off_out, uint16_t& msg) {
+    uint8_t wtag = 0;
+    RepackedTensorInfo meta{};
+    if (!wtable.resolve_repacked(w_tensor, wtag, meta)) {
+        throw std::runtime_error("linear_hc: missing repacked weight metadata");
+    }
+    Dq2ReluSqrConfig mm;
+    mm.M = M;
+    mm.K = static_cast<uint32_t>(w_tensor->ne[0]);
+    mm.N = static_cast<uint32_t>(w_tensor->ne[1]);
+    mm.group_size = meta.group_size;
+    mm.weight_bits = meta.weight_bits;
+    mm.sym_zp_bf16 = meta.sym_zp_bf16;
+    mm.cap_limit = cap_limit;
+    mm.tag_input = tag_in;
+    mm.offset_input = off_in;
+    mm.tag_output = tag_out;
+    mm.offset_output = off_out;
+    mm.tag_weight = wtag;
+    mm.tag_scale_zp = wtag;
+    mm.offset_weight = meta.w_offset;
+    mm.offset_scale_zp = meta.q_offset;
+    mm.emit_end_barrier = true;
+    mm.barrier_msg_id = msg++;
+    emit_dq2_relu_sqr_4core(cmd, mm);
+}
+
 // Helper: deterministic Top-K selection matching ggml_top_k (larger score wins; smaller index breaks ties)
 void select_top_k_cells(const float* scores, uint32_t n_kv, uint32_t top_k,
                         std::vector<uint32_t>& out_indices) {
@@ -741,18 +790,29 @@ struct LinearHcRequest {
                         const LinearHcScratch& sc, uint16_t& msg);
     void emit_fa_prefix(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                         const LinearHcScratch& sc, bool is_decode_m1,
-                        const std::vector<KvWriteRun>& kv_runs, uint16_t& msg);
+                        const std::vector<KvWriteRun>& kv_runs, uint16_t& msg,
+                        uint32_t idx_score_n_kv = 0, bool use_shifted_kv_write = false);
     void emit_fa_attention_and_o(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                                  const LinearHcScratch& sc, uint32_t kv_bucket, bool sparse_gathered,
-                                 bool is_decode_m1, const std::vector<KvWriteRun>& kv_runs, uint16_t& msg);
+                                 bool is_decode_m1, const std::vector<KvWriteRun>& kv_runs, uint16_t& msg,
+                                 bool use_shifted_kv_write = false, uint8_t attn_mask_tag = kTagRopeMask);
     void emit_dense_ffn(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                         const LinearHcScratch& sc, uint16_t& msg);
+    void emit_static_shexp(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
+                           const LinearHcScratch& sc, uint16_t& msg);
+    void emit_post_moe_ffn_write(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
+                                 const LinearHcScratch& sc, uint16_t& msg);
     void emit_shexp_and_ffn_write(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                                   const LinearHcScratch& sc, uint16_t& msg);
     void emit_latent_moe_onchip_decode(MultiCoreCmdBuffer& cmd, size_t il,
                                        const LinearHcScratch& sc, uint16_t& msg);
     void emit_head_and_lm(MultiCoreCmdBuffer& cmd, uint32_t n_out,
                           const LinearHcScratch& sc, uint16_t& msg);
+
+    void assemble_moe_wave(int buf_slot, const LatentMoePrefillConfig& pc, const MoeRouteResult& route,
+                           uint64_t kv_stream_off, uint64_t idx_stream_off,
+                           MultiCoreCmdBuffer& cmd_tmp, MultiFullnetRequest& out_req,
+                           double& out_jit_ms, size_t& out_bdc_b, size_t& out_gdma_b, bool do_prof);
 
     std::vector<TensorBinding> make_bindings(uint64_t kv_stream_off, uint64_t idx_stream_off,
                                              uint64_t kv_w_shift, uint64_t idx_w_shift,
@@ -763,6 +823,9 @@ struct LinearHcRequest {
                                     const std::function<void(MultiCoreCmdBuffer&)>& emit);
 
     ggml_status run_decode_m1();
+    void run_decode_waterfall(const LinearHcScratch& sc, uint64_t kv_stream_off,
+                              uint64_t idx_stream_off, uint64_t kv_w_shift,
+                              uint64_t idx_w_shift, uint32_t kv_bucket);
     ggml_status run_prefill();
     ggml_status publish_logits(uint32_t n_out);
 };
@@ -1139,6 +1202,7 @@ void LinearHcRequest::emit_gdp_layer(MultiCoreCmdBuffer& cmd, size_t il, uint32_
     gc.has_decay_clamp = (l.gdp.decay_min < 0.0f);
     gc.decay_min = l.gdp.decay_min;
     gc.use_chunkwise_wy = ((cur_M / std::max(1u, cur_n_seqs)) > 8u);
+    gc.use_fused_decode_m1 = (cur_M == 1u && cur_n_seqs == 1u && !env_flag("CV84X6_LHC_NO_FUSED_GDP"));
 
     gc.tag_act = kTagActNeuron;
     gc.offset_q_in = sc.gdp_q_in;
@@ -1180,7 +1244,8 @@ void LinearHcRequest::emit_gdp_layer(MultiCoreCmdBuffer& cmd, size_t il, uint32_
 
 void LinearHcRequest::emit_fa_prefix(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                                      const LinearHcScratch& sc, bool is_decode_m1,
-                                     const std::vector<KvWriteRun>& kv_runs, uint16_t& msg) {
+                                     const std::vector<KvWriteRun>& kv_runs, uint16_t& msg,
+                                     uint32_t idx_score_n_kv, bool use_shifted_kv_write) {
     const auto& l = g.layers[il];
     const auto& la = aux->layers[il];
 
@@ -1253,13 +1318,22 @@ void LinearHcRequest::emit_fa_prefix(MultiCoreCmdBuffer& cmd, size_t il, uint32_
         emit_layernorm_4core(cmd, lnk);
 
         if (!is_decode_m1) {
-            for (const auto& run : kv_runs) {
+            if (use_shifted_kv_write) {
                 emit_bf16_s2s_2d_core0(
-                    cmd, run.tok_len, l.direct_idx.idx_head_dim,
+                    cmd, cur_M, l.direct_idx.idx_head_dim,
                     l.direct_idx.idx_head_dim, l.direct_idx.idx_head_dim,
-                    kTagActNeuron, sc.idx_k_norm + static_cast<uint64_t>(run.tok_start) * l.direct_idx.idx_head_dim * 2ULL,
-                    kTagIdxKvRead, idx_base_off + run.cell_offset * l.direct_idx.idx_head_dim * 2ULL,
+                    kTagActNeuron, sc.idx_k_norm,
+                    kTagIdxKvWrite, idx_base_off,
                     msg);
+            } else {
+                for (const auto& run : kv_runs) {
+                    emit_bf16_s2s_2d_core0(
+                        cmd, run.tok_len, l.direct_idx.idx_head_dim,
+                        l.direct_idx.idx_head_dim, l.direct_idx.idx_head_dim,
+                        kTagActNeuron, sc.idx_k_norm + static_cast<uint64_t>(run.tok_start) * l.direct_idx.idx_head_dim * 2ULL,
+                        kTagIdxKvRead, idx_base_off + run.cell_offset * l.direct_idx.idx_head_dim * 2ULL,
+                        msg);
+                }
             }
         }
 
@@ -1289,7 +1363,7 @@ void LinearHcRequest::emit_fa_prefix(MultiCoreCmdBuffer& cmd, size_t il, uint32_
 
             WeightedIndexerScoreConfig scfg;
             scfg.M = cur_M;
-            scfg.n_kv = n_kv_active;
+            scfg.n_kv = (idx_score_n_kv > 0u) ? idx_score_n_kv : n_kv_active;
             scfg.idx_n_heads = l.direct_idx.idx_n_heads;
             scfg.idx_head_dim = l.direct_idx.idx_head_dim;
             scfg.w_scale = l.direct_idx.w_scale;
@@ -1313,7 +1387,8 @@ void LinearHcRequest::emit_fa_prefix(MultiCoreCmdBuffer& cmd, size_t il, uint32_
 void LinearHcRequest::emit_fa_attention_and_o(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                                               const LinearHcScratch& sc, uint32_t kv_bucket,
                                               bool sparse_gathered, bool is_decode_m1,
-                                              const std::vector<KvWriteRun>& kv_runs, uint16_t& msg) {
+                                              const std::vector<KvWriteRun>& kv_runs, uint16_t& msg,
+                                              bool use_shifted_kv_write, uint8_t attn_mask_tag) {
     const auto& l = g.layers[il];
     const uint64_t k_base_off = kv_buf->offset_of(l.k_cache);
     const uint64_t v_base_off = kv_buf->offset_of(l.v_cache);
@@ -1336,7 +1411,7 @@ void LinearHcRequest::emit_fa_attention_and_o(MultiCoreCmdBuffer& cmd, size_t il
     gqa.offset_k = sc.fa_k;
     gqa.offset_v = sc.fa_v;
     gqa.offset_out = sc.fa_out;
-    gqa.tag_rope_mask = kTagRopeMask;
+    gqa.tag_rope_mask = attn_mask_tag;
     gqa.offset_attn_mask = 0;
 
     if (sparse_gathered) {
@@ -1350,14 +1425,18 @@ void LinearHcRequest::emit_fa_attention_and_o(MultiCoreCmdBuffer& cmd, size_t il
     } else {
         gqa.tag_kv_k_read = kTagKvKRead;
         gqa.tag_kv_v_read = kTagKvVRead;
-        gqa.tag_kv_k_write = is_decode_m1 ? kTagKvKWrite : kTagKvKRead;
-        gqa.tag_kv_v_write = is_decode_m1 ? kTagKvVWrite : kTagKvVRead;
+        gqa.tag_kv_k_write = (is_decode_m1 || use_shifted_kv_write) ? kTagKvKWrite : kTagKvKRead;
+        gqa.tag_kv_v_write = (is_decode_m1 || use_shifted_kv_write) ? kTagKvVWrite : kTagKvVRead;
         gqa.offset_kv_k_read = k_base_off;
         gqa.offset_kv_v_read = v_base_off;
         gqa.offset_kv_k_write = k_base_off;
         gqa.offset_kv_v_write = v_base_off;
         if (!is_decode_m1) {
-            gqa.kv_write_runs = kv_runs;
+            if (use_shifted_kv_write) {
+                gqa.kv_write_runs = {{0u, cur_M, 0ULL}};
+            } else {
+                gqa.kv_write_runs = kv_runs;
+            }
         }
     }
     if (gqa.can_shard_queries(rt->num_cores())) {
@@ -1373,25 +1452,54 @@ void LinearHcRequest::emit_fa_attention_and_o(MultiCoreCmdBuffer& cmd, size_t il
 void LinearHcRequest::emit_dense_ffn(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
                                      const LinearHcScratch& sc, uint16_t& msg) {
     const auto& l = g.layers[il];
-    emit_dq2_proj(cmd, wtable, l.w_up, cur_M, kTagActNeuron, sc.x_in, kTagActNeuron, sc.ffn_mid, msg);
-
-    ReluSqrConfig rc;
-    rc.M = cur_M;
-    rc.N = l.ffn_size;
-    rc.cap_limit = l.ffn_relu_cap_limit;
-    rc.tag_input = kTagActNeuron;
-    rc.tag_output = kTagActNeuron;
-    rc.offset_input = sc.ffn_mid;
-    rc.offset_output = sc.ffn_mid;
-    rc.emit_end_barrier = true;
-    rc.barrier_msg_id = msg++;
-    emit_relu_sqr_4core(cmd, rc);
-
+    if (!env_flag("CV84X6_LHC_NO_FUSED_RELU2")) {
+        emit_dq2_relu_sqr_proj(cmd, wtable, l.w_up, cur_M, l.ffn_relu_cap_limit,
+                               kTagActNeuron, sc.x_in, kTagActNeuron, sc.ffn_mid, msg);
+    } else {
+        emit_dq2_proj(cmd, wtable, l.w_up, cur_M, kTagActNeuron, sc.x_in, kTagActNeuron, sc.ffn_mid, msg);
+        ReluSqrConfig rc;
+        rc.M = cur_M;
+        rc.N = l.ffn_size;
+        rc.cap_limit = l.ffn_relu_cap_limit;
+        rc.tag_input = kTagActNeuron;
+        rc.tag_output = kTagActNeuron;
+        rc.offset_input = sc.ffn_mid;
+        rc.offset_output = sc.ffn_mid;
+        rc.emit_end_barrier = true;
+        rc.barrier_msg_id = msg++;
+        emit_relu_sqr_4core(cmd, rc);
+    }
     emit_dq2_proj(cmd, wtable, l.w_down, cur_M, kTagActNeuron, sc.ffn_mid, kTagActNeuron, sc.update, msg);
 }
 
-void LinearHcRequest::emit_shexp_and_ffn_write(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
-                                               const LinearHcScratch& sc, uint16_t& msg) {
+void LinearHcRequest::emit_static_shexp(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
+                                        const LinearHcScratch& sc, uint16_t& msg) {
+    const auto& l = g.layers[il];
+    // Shared expert on x_in: fused (shexp_up + ReLU^2) -> shexp_down -> shexp_out
+    if (!env_flag("CV84X6_LHC_NO_FUSED_RELU2")) {
+        emit_dq2_relu_sqr_proj(cmd, wtable, l.moe.shexp_up_w, cur_M, l.moe.shexp_relu_cap_limit,
+                               kTagActNeuron, sc.x_in, kTagActNeuron, sc.shexp_mid, msg);
+    } else {
+        emit_dq2_proj(cmd, wtable, l.moe.shexp_up_w, cur_M,
+                      kTagActNeuron, sc.x_in, kTagActNeuron, sc.shexp_mid, msg);
+        ReluSqrConfig rc;
+        rc.M = cur_M;
+        rc.N = l.moe.ffn_shexp_size;
+        rc.cap_limit = l.moe.shexp_relu_cap_limit;
+        rc.tag_input = kTagActNeuron;
+        rc.tag_output = kTagActNeuron;
+        rc.offset_input = sc.shexp_mid;
+        rc.offset_output = sc.shexp_mid;
+        rc.emit_end_barrier = true;
+        rc.barrier_msg_id = msg++;
+        emit_relu_sqr_4core(cmd, rc);
+    }
+    emit_dq2_proj(cmd, wtable, l.moe.shexp_down_w, cur_M,
+                  kTagActNeuron, sc.shexp_mid, kTagActNeuron, sc.shexp_out, msg);
+}
+
+void LinearHcRequest::emit_post_moe_ffn_write(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
+                                              const LinearHcScratch& sc, uint16_t& msg) {
     const auto& l = g.layers[il];
     const auto& la = aux->layers[il];
 
@@ -1412,38 +1520,7 @@ void LinearHcRequest::emit_shexp_and_ffn_write(MultiCoreCmdBuffer& cmd, size_t i
     emit_dq2_proj(cmd, wtable, l.moe.latent_up_w, cur_M,
                   kTagActNeuron, sc.latent_norm, kTagActNeuron, sc.routed_out, msg);
 
-    // 2. Shared expert on x_in: shexp_up -> ReLU^2 -> shexp_down -> shexp_out
-    emit_dq2_proj(cmd, wtable, l.moe.shexp_up_w, cur_M,
-                  kTagActNeuron, sc.x_in, kTagActNeuron, sc.shexp_mid, msg);
-    ReluSqrConfig rc;
-    rc.M = cur_M;
-    rc.N = l.moe.ffn_shexp_size;
-    rc.cap_limit = l.moe.shexp_relu_cap_limit;
-    rc.tag_input = kTagActNeuron;
-    rc.tag_output = kTagActNeuron;
-    rc.offset_input = sc.shexp_mid;
-    rc.offset_output = sc.shexp_mid;
-    rc.emit_end_barrier = true;
-    rc.barrier_msg_id = msg++;
-    emit_relu_sqr_4core(cmd, rc);
-    emit_dq2_proj(cmd, wtable, l.moe.shexp_down_w, cur_M,
-                  kTagActNeuron, sc.shexp_mid, kTagActNeuron, sc.shexp_out, msg);
-
-    // 3. update = shexp_out + routed_out
-    ResidualAddConfig ra;
-    ra.M = cur_M;
-    ra.hidden = g.hidden_size;
-    ra.tag_a = kTagActNeuron;
-    ra.tag_b = kTagActNeuron;
-    ra.tag_output = kTagActNeuron;
-    ra.offset_a = sc.shexp_out;
-    ra.offset_b = sc.routed_out;
-    ra.offset_output = sc.update;
-    ra.emit_end_barrier = true;
-    ra.barrier_msg_id = msg++;
-    emit_residual_add_4core(cmd, ra);
-
-    // 4. Linear HC FFN write
+    // 2. Fused dual-update Linear HC FFN write: streams = mix @ streams + w_write * (shexp_out + routed_out)
     LinearHcWriteConfig wc;
     wc.M = cur_M;
     wc.hidden_size = g.hidden_size;
@@ -1452,11 +1529,20 @@ void LinearHcRequest::emit_shexp_and_ffn_write(MultiCoreCmdBuffer& cmd, size_t i
     wc.w_write = la.ffn_write;
     wc.tag_act = kTagActNeuron;
     wc.offset_streams_in = sc.streams;
-    wc.offset_update = sc.update;
+    wc.offset_update = sc.shexp_out;
+    wc.has_second_update = true;
+    wc.offset_update2 = sc.routed_out;
     wc.offset_streams_out = sc.streams;
+    wc.vectorize_m1 = (cur_M == 1u);
     wc.emit_end_barrier = true;
     wc.barrier_msg_id = msg++;
     emit_linear_hc_write_4core(cmd, wc);
+}
+
+void LinearHcRequest::emit_shexp_and_ffn_write(MultiCoreCmdBuffer& cmd, size_t il, uint32_t cur_M,
+                                               const LinearHcScratch& sc, uint16_t& msg) {
+    emit_static_shexp(cmd, il, cur_M, sc, msg);
+    emit_post_moe_ffn_write(cmd, il, cur_M, sc, msg);
 }
 
 void LinearHcRequest::emit_latent_moe_onchip_decode(MultiCoreCmdBuffer& cmd, size_t il,
@@ -1534,6 +1620,8 @@ void LinearHcRequest::emit_latent_moe_onchip_decode(MultiCoreCmdBuffer& cmd, siz
     mc.offset_latent_out = sc.latent_out;
     mc.emit_start_barrier = false;
     mc.emit_end_barrier = true;
+    mc.flatten_phase2 = !env_flag("CV84X6_LHC_NO_FLAT_MOE");
+    mc.max_phase1_tn = env_flag("CV84X6_LHC_NO_TN512") ? 256u : 512u;
     emit_latent_moe_decode_onchip_4core(cmd, mc, msg);
 
     // 4. Routed norm + latent_up + shared expert + residual add + HC write
@@ -1551,6 +1639,7 @@ void LinearHcRequest::emit_head_and_lm(MultiCoreCmdBuffer& cmd, uint32_t n_out,
     hr.tag_act = kTagActNeuron;
     hr.offset_streams = sc.streams;
     hr.offset_out = sc.x_in;
+    hr.vectorize_m1 = (n_out == 1u);
     wtable.resolve_raw(g.lhc_head_read.norm_w, hr.tag_norm_w, hr.offset_norm_w);
     hr.emit_end_barrier = true;
     hr.barrier_msg_id = msg++;
@@ -1558,6 +1647,107 @@ void LinearHcRequest::emit_head_and_lm(MultiCoreCmdBuffer& cmd, uint32_t n_out,
 
     if (g.has_lm_head) {
         emit_dq2_proj(cmd, wtable, g.lm_head_w, n_out, kTagActNeuron, sc.x_in, kTagLogitsOut, 0, msg);
+    }
+}
+
+void LinearHcRequest::assemble_moe_wave(int buf_slot, const LatentMoePrefillConfig& pc,
+                                        const MoeRouteResult& route,
+                                        uint64_t kv_stream_off, uint64_t idx_stream_off,
+                                        MultiCoreCmdBuffer& cmd_tmp, MultiFullnetRequest& out_req,
+                                        double& out_jit_ms, size_t& out_bdc_b, size_t& out_gdma_b,
+                                        bool do_prof) {
+    const double t0 = do_prof ? now_ms() : 0.0;
+    const bool use_direct_mmap = ctx.opt_mmap_ion && !env_flag("CV84X6_LHC_NO_MMAP_CMD");
+    const uint32_t nc = rt->num_cores();
+    auto& bdc_pool = ctx.moe_prefill_bdc[buf_slot];
+    auto& gdma_pool = ctx.moe_prefill_gdma[buf_slot];
+
+    out_req = MultiFullnetRequest{};
+    out_req.num_cores = nc;
+    out_req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
+
+    uint16_t msg = 0x18;
+    if (use_direct_mmap) {
+        std::array<size_t, kCoreNum> bdc_cap{}, gdma_cap{};
+        estimate_latent_moe_prefill_bytes(pc, route, bdc_cap, gdma_cap, nc);
+        for (uint32_t c = 0; c < nc; ++c) {
+            ctx.ensure_ion(bdc_pool[c], std::max<size_t>(bdc_cap[c], 65536u));
+            ctx.ensure_ion(gdma_pool[c], std::max<size_t>(gdma_cap[c], 65536u));
+            uint8_t* bp = static_cast<uint8_t*>(bdc_pool[c].map());
+            uint8_t* gp = static_cast<uint8_t*>(gdma_pool[c].map());
+            cmd_tmp.core(c).bind_external_buffers(bp, bdc_pool[c].size(), gp, gdma_pool[c].size());
+        }
+        emit_latent_moe_prefill_4core(
+            cmd_tmp, pc, route, msg, /*finalize_in_workers=*/true,
+            [&](uint32_t c, size_t b_sz, size_t g_sz) {
+                bdc_pool[c].flush(0, b_sz);
+                gdma_pool[c].flush(0, g_sz);
+            });
+        for (uint32_t c = 0; c < nc; ++c) {
+            const size_t b_sz = cmd_tmp.core(c).bdc_size();
+            const size_t g_sz = cmd_tmp.core(c).gdma_size();
+            out_bdc_b += b_sz;
+            out_gdma_b += g_sz;
+            out_req.bdc_cmd_addrs[c] = bdc_pool[c].device_addr();
+            out_req.gdma_cmd_addrs[c] = gdma_pool[c].device_addr();
+            out_req.cmd_groups[c].push_back(CmdGroupDesc{
+                static_cast<int32_t>(cmd_tmp.core(c).bdc_cmd_count()),
+                static_cast<int32_t>(cmd_tmp.core(c).gdma_cmd_count()),
+                static_cast<uint32_t>(b_sz),
+                static_cast<uint32_t>(g_sz),
+            });
+            cmd_tmp.core(c).unbind_external_buffers();
+        }
+        if (do_prof) out_jit_ms += now_ms() - t0;
+    } else {
+        for (uint32_t c = 0; c < nc; ++c) cmd_tmp.core(c).unbind_external_buffers();
+        cmd_tmp.reset();
+        emit_latent_moe_prefill_4core(cmd_tmp, pc, route, msg, /*finalize_in_workers=*/true);
+
+        std::array<size_t, kCoreNum> bdc_off{}, gdma_off{};
+        size_t total_pack = 0;
+        for (uint32_t c = 0; c < nc; ++c) {
+            const size_t b_sz = cmd_tmp.core(c).bdc_size();
+            const size_t g_sz = cmd_tmp.core(c).gdma_size();
+            out_bdc_b += b_sz;
+            out_gdma_b += g_sz;
+            total_pack = align_up_sz(total_pack, 256u);
+            bdc_off[c] = total_pack;
+            total_pack += b_sz;
+            total_pack = align_up_sz(total_pack, 256u);
+            gdma_off[c] = total_pack;
+            total_pack += g_sz;
+        }
+        total_pack = align_up_sz(std::max<size_t>(total_pack, 4096u), 256u);
+        if (ctx.host_cmd_pack_buf.size() < total_pack) {
+            ctx.host_cmd_pack_buf.resize(total_pack);
+        }
+        uint8_t* pack_dst = ctx.host_cmd_pack_buf.data();
+        if (nc > 1u && total_pack >= 65536u) {
+            g_thread_pool().run_ncore(nc, [&](uint32_t c) {
+                std::memcpy(pack_dst + bdc_off[c], cmd_tmp.core(c).bdc_data(), cmd_tmp.core(c).bdc_size());
+                std::memcpy(pack_dst + gdma_off[c], cmd_tmp.core(c).gdma_data(), cmd_tmp.core(c).gdma_size());
+            });
+        } else {
+            for (uint32_t c = 0; c < nc; ++c) {
+                std::memcpy(pack_dst + bdc_off[c], cmd_tmp.core(c).bdc_data(), cmd_tmp.core(c).bdc_size());
+                std::memcpy(pack_dst + gdma_off[c], cmd_tmp.core(c).gdma_data(), cmd_tmp.core(c).gdma_size());
+            }
+        }
+        auto& packed_ion = ctx.moe_prefill_cmd_packed[buf_slot];
+        ctx.ensure_ion(packed_ion, total_pack);
+        packed_ion.upload(pack_dst, total_pack, 0);
+        for (uint32_t c = 0; c < nc; ++c) {
+            out_req.bdc_cmd_addrs[c] = packed_ion.device_addr() + bdc_off[c];
+            out_req.gdma_cmd_addrs[c] = packed_ion.device_addr() + gdma_off[c];
+            out_req.cmd_groups[c].push_back(CmdGroupDesc{
+                static_cast<int32_t>(cmd_tmp.core(c).bdc_cmd_count()),
+                static_cast<int32_t>(cmd_tmp.core(c).gdma_cmd_count()),
+                static_cast<uint32_t>(cmd_tmp.core(c).bdc_size()),
+                static_cast<uint32_t>(cmd_tmp.core(c).gdma_size()),
+            });
+        }
+        if (do_prof) out_jit_ms += now_ms() - t0;
     }
 }
 
@@ -1579,6 +1769,13 @@ ggml_status LinearHcRequest::run_decode_m1() {
         fa_nh, fa_nkv, fa_hd, idx_nh, idx_hd,
         max_ffn_dense, lat_dim, max_ffn_exp, max_ffn_shexp, max_experts, max_top_k,
         /*is_onchip_decode=*/true);
+
+    const uint32_t sp_kv_bucket = first_fa ? std::min(max_seq, align_up(n_kv_active, 128u)) : 64u;
+    const bool can_onchip_sparse =
+        any_sparse_active && first_fa && !env_flag("CV84X6_LHC_NO_ONCHIP_SPARSE") &&
+        (sp_kv_bucket % 64u) == 0 && sp_kv_bucket > idx_top_k &&
+        (sp_kv_bucket - idx_top_k) <= 512u && sp_kv_bucket <= aux->iota_1based_cap &&
+        (sp_kv_bucket * 4u) <= 40960u;
 
     // Build causal mask for dense decode (or sparse gathered decode)
     uint32_t kv_bucket = 64u;
@@ -1607,6 +1804,8 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 hmask.assign(kv_bucket, -1e9f);
                 for (uint32_t c = 0; c <= kv_pos0 && c < kv_bucket; ++c) hmask[c] = 0.0f;
             }
+        } else if (can_onchip_sparse) {
+            kv_bucket = sp_kv_bucket;
         } else {
             kv_bucket = align_up(idx_top_k, 64u);
             hmask.assign(kv_bucket, -1e9f);
@@ -1614,9 +1813,12 @@ ggml_status LinearHcRequest::run_decode_m1() {
         }
     }
 
-    const size_t mask_bytes = align_up_sz(hmask.size() * sizeof(float), 256u);
+    const size_t mask_bytes = align_up_sz(static_cast<size_t>(kv_bucket) * sizeof(float), 256u);
     const uint64_t idx_sel_off = mask_bytes;
-    const size_t idx_sel_bytes = any_sparse_active ? align_up_sz(static_cast<size_t>(kv_bucket) * sizeof(uint32_t), 256u) : 0u;
+    const size_t idx_sel_bytes =
+        (any_sparse_active && !can_onchip_sparse)
+            ? align_up_sz(static_cast<size_t>(kv_bucket) * sizeof(uint32_t), 256u)
+            : 0u;
     ctx.ensure_ion(ctx.neuron_ion, sc.total_bytes);
     ctx.ensure_ion(ctx.rope_mask_ion, std::max<size_t>(mask_bytes + idx_sel_bytes, 4096u));
     if (g.has_lm_head) {
@@ -1632,7 +1834,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
         ctx.neuron_ion.upload(ctx.host_bf16_in.data(), in_bytes, static_cast<size_t>(sc.x_in));
     }
 
-    // Upload attention mask -> rope_mask_ion[0]
+    // Upload attention mask -> rope_mask_ion[0] (dense & gathered-sparse paths)
     if (!hmask.empty()) {
         const size_t mb = hmask.size() * sizeof(float);
         if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
@@ -1643,110 +1845,145 @@ ggml_status LinearHcRequest::run_decode_m1() {
         }
     }
 
+    auto emit_full_1launch = [&](MultiCoreCmdBuffer& cmd, bool onchip_sparse) {
+        uint16_t msg = 0x18;
+        HcInitConfig hic;
+        hic.M = 1u;
+        hic.hidden_size = g.hidden_size;
+        hic.hc_mult = g.hc_mult;
+        hic.tag_input = kTagActNeuron;
+        hic.tag_output = kTagActNeuron;
+        hic.offset_input = sc.x_in;
+        hic.offset_output = sc.streams;
+        hic.emit_end_barrier = true;
+        hic.barrier_msg_id = msg++;
+        emit_hc_init_4core(cmd, hic);
+
+        const std::vector<KvWriteRun> no_runs;
+        for (size_t il = 0; il < g.layers.size(); ++il) {
+            const auto& l = g.layers[il];
+            const auto& la = aux->layers[il];
+
+            LinearHcReadConfig ar;
+            ar.M = 1u;
+            ar.hidden_size = g.hidden_size;
+            ar.n_stream = g.hc_mult;
+            ar.w_read = la.attn_read;
+            ar.rms_eps = l.lhc_attn_read.norm_eps;
+            ar.tag_act = kTagActNeuron;
+            ar.offset_streams = sc.streams;
+            ar.offset_out = sc.x_in;
+            ar.vectorize_m1 = true;
+            wtable.resolve_raw(l.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
+            if (l.lhc_moe_read.active) {
+                ar.has_second_read = true;
+                ar.w_read2 = la.moe_read;
+                ar.rms_eps2 = l.lhc_moe_read.norm_eps;
+                ar.offset_out2 = sc.shortcut;
+                wtable.resolve_raw(l.lhc_moe_read.norm_w, ar.tag_norm_w2, ar.offset_norm_w2);
+            }
+            ar.emit_end_barrier = true;
+            ar.barrier_msg_id = msg++;
+            emit_linear_hc_read_rmsnorm_4core(cmd, ar);
+
+            if (l.is_gdp) {
+                emit_gdp_layer(cmd, il, 1u, 1u, sc, msg);
+            } else if (onchip_sparse && l.direct_idx.sparse_active) {
+                emit_fa_prefix(cmd, il, 1u, sc, /*is_decode_m1=*/true, no_runs, msg,
+                               /*idx_score_n_kv=*/sp_kv_bucket);
+                IndexerBottomKMaskConfig bk;
+                bk.kv_bucket = sp_kv_bucket;
+                bk.top_k = l.direct_idx.top_k_tokens;
+                bk.tag_scores = kTagIdxScores;
+                bk.offset_scores = 0;
+                bk.tag_base_mask = kTagIdxMask;
+                bk.offset_base_mask = 0;
+                bk.tag_out_mask = kTagRopeMask;
+                bk.offset_out_mask = 0;
+                bk.tag_aux = 13u;
+                bk.offset_iota_u32 = aux->iota_1based_u32_off;
+                bk.emit_end_barrier = true;
+                bk.barrier_msg_id = msg++;
+                emit_indexer_bottomk_mask_4core(cmd, bk);
+                emit_fa_attention_and_o(cmd, il, 1u, sc, sp_kv_bucket, /*sparse_gathered=*/false,
+                                        /*is_decode_m1=*/true, no_runs, msg, false, kTagRopeMask);
+            } else {
+                emit_fa_prefix(cmd, il, 1u, sc, /*is_decode_m1=*/true, no_runs, msg);
+                emit_fa_attention_and_o(cmd, il, 1u, sc, kv_bucket, /*sparse_gathered=*/false,
+                                        /*is_decode_m1=*/true, no_runs, msg, false,
+                                        onchip_sparse ? kTagIdxMask : kTagRopeMask);
+            }
+
+            LinearHcWriteConfig aw;
+            aw.M = 1u;
+            aw.hidden_size = g.hidden_size;
+            aw.n_stream = g.hc_mult;
+            aw.mix = la.attn_mix;
+            aw.w_write = la.attn_write;
+            aw.tag_act = kTagActNeuron;
+            aw.offset_streams_in = sc.streams;
+            aw.offset_update = sc.update;
+            aw.offset_streams_out = sc.streams;
+            aw.vectorize_m1 = true;
+            aw.emit_end_barrier = true;
+            aw.barrier_msg_id = msg++;
+            emit_linear_hc_write_4core(cmd, aw);
+
+            if (l.has_ffn) {
+                LinearHcReadConfig fr;
+                fr.M = 1u;
+                fr.hidden_size = g.hidden_size;
+                fr.n_stream = g.hc_mult;
+                fr.w_read = la.ffn_read;
+                fr.rms_eps = l.lhc_ffn_read.norm_eps;
+                fr.tag_act = kTagActNeuron;
+                fr.offset_streams = sc.streams;
+                fr.offset_out = sc.x_in;
+                fr.vectorize_m1 = true;
+                wtable.resolve_raw(l.lhc_ffn_read.norm_w, fr.tag_norm_w, fr.offset_norm_w);
+                fr.emit_end_barrier = true;
+                fr.barrier_msg_id = msg++;
+                emit_linear_hc_read_rmsnorm_4core(cmd, fr);
+
+                if (!l.is_moe) {
+                    emit_dense_ffn(cmd, il, 1u, sc, msg);
+                    LinearHcWriteConfig fw;
+                    fw.M = 1u;
+                    fw.hidden_size = g.hidden_size;
+                    fw.n_stream = g.hc_mult;
+                    fw.mix = la.ffn_mix;
+                    fw.w_write = la.ffn_write;
+                    fw.tag_act = kTagActNeuron;
+                    fw.offset_streams_in = sc.streams;
+                    fw.offset_update = sc.update;
+                    fw.offset_streams_out = sc.streams;
+                    fw.vectorize_m1 = true;
+                    fw.emit_end_barrier = true;
+                    fw.barrier_msg_id = msg++;
+                    emit_linear_hc_write_4core(cmd, fw);
+                } else {
+                    emit_latent_moe_onchip_decode(cmd, il, sc, msg);
+                }
+            }
+        }
+
+        emit_head_and_lm(cmd, 1u, sc, msg);
+    };
+
     // Case A: 1-LAUNCH DECODE FOR ENTIRE MODEL (n_kv <= indexer_top_k)!
     if (!any_sparse_active) {
+        if (env_flag("CV84X6_LINEAR_HC_DECODE_WATERFALL")) {
+            static bool waterfall_done = false;
+            if (!waterfall_done) {
+                waterfall_done = true;
+                run_decode_waterfall(sc, kv_stream_off, idx_stream_off, kv_w_shift, idx_w_shift, kv_bucket);
+            }
+        }
         const BackendContext::SparseKey key{
             g.structural_hash, 0x4C484301ULL, 1u, kv_bucket, max_seq,
             g.has_lm_head ? 1u : 0u, g.vocab_size, 0, 0, 0, 0, 0};
         auto prog = get_or_build_program(key, [&](MultiCoreCmdBuffer& cmd) {
-            uint16_t msg = 0x18;
-            HcInitConfig hic;
-            hic.M = 1u;
-            hic.hidden_size = g.hidden_size;
-            hic.hc_mult = g.hc_mult;
-            hic.tag_input = kTagActNeuron;
-            hic.tag_output = kTagActNeuron;
-            hic.offset_input = sc.x_in;
-            hic.offset_output = sc.streams;
-            hic.emit_end_barrier = true;
-            hic.barrier_msg_id = msg++;
-            emit_hc_init_4core(cmd, hic);
-
-            const std::vector<KvWriteRun> no_runs;
-            for (size_t il = 0; il < g.layers.size(); ++il) {
-                const auto& l = g.layers[il];
-                const auto& la = aux->layers[il];
-
-                LinearHcReadConfig ar;
-                ar.M = 1u;
-                ar.hidden_size = g.hidden_size;
-                ar.n_stream = g.hc_mult;
-                ar.w_read = la.attn_read;
-                ar.rms_eps = l.lhc_attn_read.norm_eps;
-                ar.tag_act = kTagActNeuron;
-                ar.offset_streams = sc.streams;
-                ar.offset_out = sc.x_in;
-                wtable.resolve_raw(l.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
-                if (l.lhc_moe_read.active) {
-                    ar.has_second_read = true;
-                    ar.w_read2 = la.moe_read;
-                    ar.rms_eps2 = l.lhc_moe_read.norm_eps;
-                    ar.offset_out2 = sc.shortcut;
-                    wtable.resolve_raw(l.lhc_moe_read.norm_w, ar.tag_norm_w2, ar.offset_norm_w2);
-                }
-                ar.emit_end_barrier = true;
-                ar.barrier_msg_id = msg++;
-                emit_linear_hc_read_rmsnorm_4core(cmd, ar);
-
-                if (l.is_gdp) {
-                    emit_gdp_layer(cmd, il, 1u, 1u, sc, msg);
-                } else {
-                    emit_fa_prefix(cmd, il, 1u, sc, /*is_decode_m1=*/true, no_runs, msg);
-                    emit_fa_attention_and_o(cmd, il, 1u, sc, kv_bucket, /*sparse_gathered=*/false,
-                                            /*is_decode_m1=*/true, no_runs, msg);
-                }
-
-                LinearHcWriteConfig aw;
-                aw.M = 1u;
-                aw.hidden_size = g.hidden_size;
-                aw.n_stream = g.hc_mult;
-                aw.mix = la.attn_mix;
-                aw.w_write = la.attn_write;
-                aw.tag_act = kTagActNeuron;
-                aw.offset_streams_in = sc.streams;
-                aw.offset_update = sc.update;
-                aw.offset_streams_out = sc.streams;
-                aw.emit_end_barrier = true;
-                aw.barrier_msg_id = msg++;
-                emit_linear_hc_write_4core(cmd, aw);
-
-                if (l.has_ffn) {
-                    LinearHcReadConfig fr;
-                    fr.M = 1u;
-                    fr.hidden_size = g.hidden_size;
-                    fr.n_stream = g.hc_mult;
-                    fr.w_read = la.ffn_read;
-                    fr.rms_eps = l.lhc_ffn_read.norm_eps;
-                    fr.tag_act = kTagActNeuron;
-                    fr.offset_streams = sc.streams;
-                    fr.offset_out = sc.x_in;
-                    wtable.resolve_raw(l.lhc_ffn_read.norm_w, fr.tag_norm_w, fr.offset_norm_w);
-                    fr.emit_end_barrier = true;
-                    fr.barrier_msg_id = msg++;
-                    emit_linear_hc_read_rmsnorm_4core(cmd, fr);
-
-                    if (!l.is_moe) {
-                        emit_dense_ffn(cmd, il, 1u, sc, msg);
-                        LinearHcWriteConfig fw;
-                        fw.M = 1u;
-                        fw.hidden_size = g.hidden_size;
-                        fw.n_stream = g.hc_mult;
-                        fw.mix = la.ffn_mix;
-                        fw.w_write = la.ffn_write;
-                        fw.tag_act = kTagActNeuron;
-                        fw.offset_streams_in = sc.streams;
-                        fw.offset_update = sc.update;
-                        fw.offset_streams_out = sc.streams;
-                        fw.emit_end_barrier = true;
-                        fw.barrier_msg_id = msg++;
-                        emit_linear_hc_write_4core(cmd, fw);
-                    } else {
-                        emit_latent_moe_onchip_decode(cmd, il, sc, msg);
-                    }
-                }
-            }
-
-            emit_head_and_lm(cmd, 1u, sc, msg);
+            emit_full_1launch(cmd, /*onchip_sparse=*/false);
         });
 
         auto req = prog->request;
@@ -1758,14 +1995,10 @@ ggml_status LinearHcRequest::run_decode_m1() {
         return publish_logits(1u);
     }
 
-    // Case B: SPARSE DIRECT INDEXER DECODE (n_kv > indexer_top_k) — cached stage-split at Full Attention layers!
-    const size_t sp_v_off = align_up_sz(static_cast<size_t>(fa_nkv) * kv_bucket * fa_hd * 2ULL, 4096u);
-    ctx.ensure_ion(ctx.qsa_sparse_kv_ion, sp_v_off * 2u);
-    ctx.ensure_ion(ctx.qsa_scores_ion, align_up_sz(static_cast<size_t>(n_kv_active) * sizeof(float), 4096u));
-    ctx.ensure_ion(ctx.qsa_mask_ion, align_up_sz(static_cast<size_t>(n_kv_active) * sizeof(float), 4096u));
-
-    // Upload raw causal indexer mask [1, n_kv_active] F32 to qsa_mask_ion
-    std::vector<float> imask(n_kv_active, -1e9f);
+    // Prepare raw causal base mask [sp_kv_bucket] F32 in qsa_mask_ion (Tag 20)
+    ctx.ensure_ion(ctx.qsa_scores_ion, align_up_sz(static_cast<size_t>(sp_kv_bucket) * sizeof(float), 4096u));
+    ctx.ensure_ion(ctx.qsa_mask_ion, align_up_sz(static_cast<size_t>(sp_kv_bucket) * sizeof(float), 4096u));
+    std::vector<float> imask(sp_kv_bucket, -1e9f);
     {
         const ggml_tensor* raw_m = first_fa->direct_idx.raw_mask;
         if (raw_m && static_cast<uint32_t>(raw_m->ne[0]) >= n_kv_active) {
@@ -1780,10 +2013,46 @@ ggml_status LinearHcRequest::run_decode_m1() {
         } else {
             for (uint32_t c = 0; c <= kv_pos0 && c < n_kv_active; ++c) imask[c] = 0.0f;
         }
-        ctx.qsa_mask_ion.upload(imask.data(), imask.size() * sizeof(float), 0);
+        const size_t ib = imask.size() * sizeof(float);
+        if (ctx.opt_mmap_ion && ctx.qsa_mask_ion.is_mapped()) {
+            std::memcpy(ctx.qsa_mask_ion.map(), imask.data(), ib);
+            ctx.qsa_mask_ion.flush(0, ib);
+        } else {
+            ctx.qsa_mask_ion.upload(imask.data(), ib, 0);
+        }
     }
 
-    // Partition layers into stages ending at each sparse Full Attention layer's indexer score
+    // Case B1: 1-LAUNCH ON-CHIP SPARSE DECODE (eliminates all 9 stages & host round-trips!)
+    if (can_onchip_sparse) {
+        const BackendContext::SparseKey key{
+            g.structural_hash, 0x4C484303ULL, 1u, sp_kv_bucket, max_seq,
+            idx_top_k, g.has_lm_head ? 1u : 0u, g.vocab_size, 0, 0, 0, 0};
+        auto prog = get_or_build_program(key, [&](MultiCoreCmdBuffer& cmd) {
+            emit_full_1launch(cmd, /*onchip_sparse=*/true);
+        });
+        auto req = prog->request;
+        req.inputs = make_bindings(kv_stream_off, idx_stream_off, kv_w_shift, idx_w_shift,
+                                   /*with_router=*/false, /*with_logits=*/g.has_lm_head,
+                                   /*with_sparse_kv=*/false, /*with_idx_scores=*/true);
+        const bool do_prof = env_flag("CV84X6_LINEAR_HC_PROFILE");
+        const double t0 = do_prof ? now_ms() : 0.0;
+        rt->launch_sync(req);
+        if (do_prof) {
+            static uint32_t onchip_sp_cnt = 0;
+            if (onchip_sp_cnt++ < 3u) {
+                std::fprintf(stderr,
+                             "[cv84x6-lhc-prof] onchip_1launch_sparse_decode n_kv=%u sp_bkt=%u n_drop=%u: total=%.2fms\n",
+                             n_kv_active, sp_kv_bucket, sp_kv_bucket - idx_top_k, now_ms() - t0);
+            }
+        }
+        ctx.stats.multi_fullnet_launches++;
+        return publish_logits(1u);
+    }
+
+    // Case B2: SPARSE DIRECT INDEXER DECODE FALLBACK (n_drop > 512) — cached by sp_kv_bucket (100% cache hit!)
+    const size_t sp_v_off = align_up_sz(static_cast<size_t>(fa_nkv) * kv_bucket * fa_hd * 2ULL, 4096u);
+    ctx.ensure_ion(ctx.qsa_sparse_kv_ion, sp_v_off * 2u);
+
     std::vector<size_t> sparse_fa_layers;
     for (size_t il = 0; il < g.layers.size(); ++il) {
         if (!g.layers[il].is_gdp && g.layers[il].direct_idx.sparse_active) {
@@ -1795,6 +2064,8 @@ ggml_status LinearHcRequest::run_decode_m1() {
     std::vector<uint32_t> sel_indices;
     const std::vector<KvWriteRun> no_runs;
 
+    const bool do_prof = env_flag("CV84X6_LINEAR_HC_PROFILE");
+    double sp_npu_ms = 0.0, sp_host_ms = 0.0;
     for (size_t st = 0; st <= sparse_fa_layers.size(); ++st) {
         const size_t start_il = (st == 0) ? 0 : sparse_fa_layers[st - 1];
         const bool resume_fa = (st > 0);
@@ -1802,7 +2073,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
         const size_t end_il = ends_at_fa ? sparse_fa_layers[st] : g.layers.size();
 
         const BackendContext::SparseKey skey{
-            g.structural_hash, 0x4C484302ULL, st, kv_bucket, n_kv_active, max_seq,
+            g.structural_hash, 0x4C484302ULL, st, kv_bucket, sp_kv_bucket, max_seq,
             idx_top_k, g.has_lm_head ? 1u : 0u, 0, 0, 0, 0};
 
         auto prog = get_or_build_program(skey, [&](MultiCoreCmdBuffer& cmd) {
@@ -1824,7 +2095,6 @@ ggml_status LinearHcRequest::run_decode_m1() {
             if (resume_fa) {
                 const auto& fl = g.layers[start_il];
                 const auto& fla = aux->layers[start_il];
-                // 1. Gather selected top_k K/V rows into qsa_sparse_kv_ion (Tag 18)
                 QsaSparseGatherKvConfig gcfg;
                 gcfg.n_kv_heads = fl.n_kv_heads;
                 gcfg.head_dim = fl.head_dim;
@@ -1842,7 +2112,6 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 gcfg.barrier_msg_id = msg++;
                 emit_qsa_indexed_gather_kv(cmd, gcfg, kTagRopeMask, idx_sel_off);
 
-                // 2. Sparse attention over gathered KV + wo + HC write + FFN
                 emit_fa_attention_and_o(cmd, start_il, 1u, sc, kv_bucket, /*sparse_gathered=*/true,
                                         /*is_decode_m1=*/true, no_runs, msg);
 
@@ -1856,6 +2125,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 aw.offset_streams_in = sc.streams;
                 aw.offset_update = sc.update;
                 aw.offset_streams_out = sc.streams;
+                aw.vectorize_m1 = true;
                 aw.emit_end_barrier = true;
                 aw.barrier_msg_id = msg++;
                 emit_linear_hc_write_4core(cmd, aw);
@@ -1870,6 +2140,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                     fr.tag_act = kTagActNeuron;
                     fr.offset_streams = sc.streams;
                     fr.offset_out = sc.x_in;
+                    fr.vectorize_m1 = true;
                     wtable.resolve_raw(fl.lhc_ffn_read.norm_w, fr.tag_norm_w, fr.offset_norm_w);
                     fr.emit_end_barrier = true;
                     fr.barrier_msg_id = msg++;
@@ -1886,6 +2157,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                         fw.offset_streams_in = sc.streams;
                         fw.offset_update = sc.update;
                         fw.offset_streams_out = sc.streams;
+                        fw.vectorize_m1 = true;
                         fw.emit_end_barrier = true;
                         fw.barrier_msg_id = msg++;
                         emit_linear_hc_write_4core(cmd, fw);
@@ -1909,6 +2181,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 ar.tag_act = kTagActNeuron;
                 ar.offset_streams = sc.streams;
                 ar.offset_out = sc.x_in;
+                ar.vectorize_m1 = true;
                 wtable.resolve_raw(l.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
                 if (l.lhc_moe_read.active) {
                     ar.has_second_read = true;
@@ -1933,6 +2206,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 aw.offset_streams_in = sc.streams;
                 aw.offset_update = sc.update;
                 aw.offset_streams_out = sc.streams;
+                aw.vectorize_m1 = true;
                 aw.emit_end_barrier = true;
                 aw.barrier_msg_id = msg++;
                 emit_linear_hc_write_4core(cmd, aw);
@@ -1947,6 +2221,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                     fr.tag_act = kTagActNeuron;
                     fr.offset_streams = sc.streams;
                     fr.offset_out = sc.x_in;
+                    fr.vectorize_m1 = true;
                     wtable.resolve_raw(l.lhc_ffn_read.norm_w, fr.tag_norm_w, fr.offset_norm_w);
                     fr.emit_end_barrier = true;
                     fr.barrier_msg_id = msg++;
@@ -1963,6 +2238,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                         fw.offset_streams_in = sc.streams;
                         fw.offset_update = sc.update;
                         fw.offset_streams_out = sc.streams;
+                        fw.vectorize_m1 = true;
                         fw.emit_end_barrier = true;
                         fw.barrier_msg_id = msg++;
                         emit_linear_hc_write_4core(cmd, fw);
@@ -1985,6 +2261,7 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 ar.tag_act = kTagActNeuron;
                 ar.offset_streams = sc.streams;
                 ar.offset_out = sc.x_in;
+                ar.vectorize_m1 = true;
                 wtable.resolve_raw(fl.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
                 if (fl.lhc_moe_read.active) {
                     ar.has_second_read = true;
@@ -1997,10 +2274,9 @@ ggml_status LinearHcRequest::run_decode_m1() {
                 ar.barrier_msg_id = msg++;
                 emit_linear_hc_read_rmsnorm_4core(cmd, ar);
 
-                // Q/K/V/idx_k/idx_q/idx_w + idx_cache write + indexer scoring
-                emit_fa_prefix(cmd, end_il, 1u, sc, /*is_decode_m1=*/true, no_runs, msg);
+                emit_fa_prefix(cmd, end_il, 1u, sc, /*is_decode_m1=*/true, no_runs, msg,
+                               /*idx_score_n_kv=*/sp_kv_bucket);
 
-                // Also write K/V for this token into persistent KV cache BEFORE sparse gather!
                 GqaAttentionConfig kw;
                 kw.M = 1u;
                 kw.kv_bucket = 64u;
@@ -2035,12 +2311,22 @@ ggml_status LinearHcRequest::run_decode_m1() {
         req.inputs = make_bindings(kv_stream_off, idx_stream_off, kv_w_shift, idx_w_shift,
                                    /*with_router=*/false, /*with_logits=*/(!ends_at_fa && g.has_lm_head),
                                    /*with_sparse_kv=*/resume_fa, /*with_idx_scores=*/ends_at_fa);
+        const double t_launch0 = do_prof ? now_ms() : 0.0;
         rt->launch_sync(req);
+        if (do_prof) sp_npu_ms += now_ms() - t_launch0;
         ctx.stats.multi_fullnet_launches++;
 
         if (ends_at_fa) {
-            ctx.qsa_scores_ion.download(host_scores.data(), static_cast<size_t>(n_kv_active) * sizeof(float), 0);
-            select_top_k_cells(host_scores.data(), n_kv_active, idx_top_k, sel_indices);
+            const double t_h0 = do_prof ? now_ms() : 0.0;
+            const float* sc_ptr = nullptr;
+            if (ctx.opt_mmap_ion && ctx.qsa_scores_ion.is_mapped()) {
+                ctx.qsa_scores_ion.invalidate(0, static_cast<size_t>(n_kv_active) * sizeof(float));
+                sc_ptr = static_cast<const float*>(ctx.qsa_scores_ion.map());
+            } else {
+                ctx.qsa_scores_ion.download(host_scores.data(), static_cast<size_t>(n_kv_active) * sizeof(float), 0);
+                sc_ptr = host_scores.data();
+            }
+            select_top_k_cells(sc_ptr, n_kv_active, idx_top_k, sel_indices);
             hmask.assign(kv_bucket, -1e9f);
             for (uint32_t c = 0; c < sel_indices.size(); ++c) {
                 const uint32_t cell = sel_indices[c];
@@ -2048,14 +2334,240 @@ ggml_status LinearHcRequest::run_decode_m1() {
                     hmask[c] = imask[cell];
                 }
             }
-            ctx.rope_mask_ion.upload(hmask.data(), hmask.size() * sizeof(float), 0);
-            sel_indices.resize(kv_bucket, max_seq); // Pad unused slots with sentinel == max_seq (zero-filled)
-            ctx.rope_mask_ion.upload(sel_indices.data(), sel_indices.size() * sizeof(uint32_t),
-                                     static_cast<size_t>(idx_sel_off));
+            sel_indices.resize(kv_bucket, max_seq);
+            if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
+                uint8_t* rp = static_cast<uint8_t*>(ctx.rope_mask_ion.map());
+                std::memcpy(rp, hmask.data(), hmask.size() * sizeof(float));
+                std::memcpy(rp + idx_sel_off, sel_indices.data(), sel_indices.size() * sizeof(uint32_t));
+                ctx.rope_mask_ion.flush(0, static_cast<size_t>(idx_sel_off) + sel_indices.size() * sizeof(uint32_t));
+            } else {
+                ctx.rope_mask_ion.upload(hmask.data(), hmask.size() * sizeof(float), 0);
+                ctx.rope_mask_ion.upload(sel_indices.data(), sel_indices.size() * sizeof(uint32_t),
+                                         static_cast<size_t>(idx_sel_off));
+            }
+            if (do_prof) sp_host_ms += now_ms() - t_h0;
+        }
+    }
+    if (do_prof) {
+        static uint32_t sp_cnt = 0;
+        if (sp_cnt++ < 3u) {
+            std::fprintf(stderr,
+                         "[cv84x6-lhc-prof] sparse_decode n_kv=%u kv_bkt=%u stages=%zu: npu=%.2fms host_topk=%.2fms total=%.2fms\n",
+                         n_kv_active, kv_bucket, sparse_fa_layers.size() + 1u, sp_npu_ms, sp_host_ms, sp_npu_ms + sp_host_ms);
         }
     }
 
     return publish_logits(1u);
+}
+
+void LinearHcRequest::run_decode_waterfall(const LinearHcScratch& sc, uint64_t kv_stream_off,
+                                           uint64_t idx_stream_off, uint64_t kv_w_shift,
+                                           uint64_t idx_w_shift, uint32_t kv_bucket) {
+    auto bench_op = [&](const char* name, bool with_logits,
+                        const std::function<void(MultiCoreCmdBuffer&, uint16_t&)>& fn,
+                        int reps = 5) -> double {
+        MultiCoreCmdBuffer cmd(rt->topology());
+        uint16_t msg = 0x18;
+        fn(cmd, msg);
+        cmd.finalize();
+        auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
+        auto req = prog.request;
+        req.inputs = make_bindings(kv_stream_off, idx_stream_off, kv_w_shift, idx_w_shift,
+                                   false, with_logits, false, false);
+        rt->launch_sync(req); // warmup
+        const double t0 = now_ms();
+        for (int r = 0; r < reps; ++r) rt->launch_sync(req);
+        const double dt_us = (now_ms() - t0) * 1000.0 / reps;
+        std::fprintf(stderr, "[cv84x6-lhc-wf] %-24s = %8.1f us\n", name, dt_us);
+        return dt_us;
+    };
+
+    const double base_us = bench_op("empty_barrier_overhead", false, [](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+        cmd.emit_all_cores_barrier(msg++);
+    }, 10);
+
+    size_t idx_gdp = SIZE_MAX, idx_fa = SIZE_MAX, idx_dense = SIZE_MAX, idx_moe = SIZE_MAX;
+    uint32_t n_gdp = 0, n_fa = 0, n_dense = 0, n_moe = 0;
+    for (size_t i = 0; i < g.layers.size(); ++i) {
+        if (g.layers[i].is_gdp) { ++n_gdp; if (idx_gdp == SIZE_MAX) idx_gdp = i; }
+        else { ++n_fa; if (idx_fa == SIZE_MAX) idx_fa = i; }
+        if (g.layers[i].has_ffn) {
+            if (g.layers[i].is_moe) { ++n_moe; if (idx_moe == SIZE_MAX) idx_moe = i; }
+            else { ++n_dense; if (idx_dense == SIZE_MAX) idx_dense = i; }
+        }
+    }
+    const std::vector<KvWriteRun> no_runs;
+    double us_hc_r = 0, us_hc_w = 0, us_gdp_proj = 0, us_gdp_core = 0, us_gdp_wo = 0;
+    double us_fa = 0, us_dense = 0, us_moe_rtk = 0, us_moe_ld = 0, us_moe_exps = 0, us_moe_post = 0, us_head = 0;
+
+    if (idx_moe != SIZE_MAX) {
+        const auto& l = g.layers[idx_moe];
+        const auto& la = aux->layers[idx_moe];
+        us_hc_r = std::max(0.0, bench_op("hc_dual_read_rmsnorm", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            LinearHcReadConfig ar;
+            ar.M = 1u; ar.hidden_size = g.hidden_size; ar.n_stream = g.hc_mult;
+            ar.w_read = la.attn_read; ar.rms_eps = l.lhc_attn_read.norm_eps;
+            ar.tag_act = kTagActNeuron; ar.offset_streams = sc.streams; ar.offset_out = sc.x_in;
+            ar.vectorize_m1 = true;
+            wtable.resolve_raw(l.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
+            ar.has_second_read = true; ar.w_read2 = la.moe_read; ar.rms_eps2 = l.lhc_moe_read.norm_eps;
+            ar.offset_out2 = sc.shortcut;
+            wtable.resolve_raw(l.lhc_moe_read.norm_w, ar.tag_norm_w2, ar.offset_norm_w2);
+            ar.emit_end_barrier = true; ar.barrier_msg_id = msg++;
+            emit_linear_hc_read_rmsnorm_4core(cmd, ar);
+        }) - base_us);
+        us_hc_w = std::max(0.0, bench_op("hc_write", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            LinearHcWriteConfig aw;
+            aw.M = 1u; aw.hidden_size = g.hidden_size; aw.n_stream = g.hc_mult;
+            aw.mix = la.attn_mix; aw.w_write = la.attn_write; aw.tag_act = kTagActNeuron;
+            aw.offset_streams_in = sc.streams; aw.offset_update = sc.update; aw.offset_streams_out = sc.streams;
+            aw.vectorize_m1 = true;
+            aw.emit_end_barrier = true; aw.barrier_msg_id = msg++;
+            emit_linear_hc_write_4core(cmd, aw);
+        }) - base_us);
+    }
+    if (idx_gdp != SIZE_MAX) {
+        const auto& l = g.layers[idx_gdp];
+        const auto& la = aux->layers[idx_gdp];
+        us_gdp_proj = std::max(0.0, bench_op("gdp_qkvgab_proj", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            Dq2MultiMatMulConfig mcfg;
+            mcfg.M = 1u; mcfg.K = g.hidden_size; mcfg.tag_input = kTagActNeuron; mcfg.offset_input = sc.x_in;
+            mcfg.emit_barriers = true; mcfg.start_msg_id = msg++; mcfg.end_msg_id = msg++;
+            auto add_q = [&](const ggml_tensor* wt, uint64_t out_off) {
+                uint8_t wtag = 0; RepackedTensorInfo meta{};
+                wtable.resolve_repacked(wt, wtag, meta);
+                Dq2MultiProjSpec sp;
+                sp.N = static_cast<uint32_t>(wt->ne[1]); sp.group_size = meta.group_size;
+                sp.weight_bits = meta.weight_bits; sp.sym_zp_bf16 = meta.sym_zp_bf16;
+                sp.tag_output = kTagActNeuron; sp.offset_output = out_off;
+                sp.tag_weight = wtag; sp.tag_scale_zp = wtag;
+                sp.offset_weight = meta.w_offset; sp.offset_scale_zp = meta.q_offset;
+                mcfg.projs.push_back(sp);
+            };
+            add_q(l.gdp.wq, sc.gdp_q_in); add_q(l.gdp.wk, sc.gdp_k_in);
+            add_q(l.gdp.wv, sc.gdp_v_in); add_q(l.gdp.wg, sc.gdp_g_out);
+            if (la.gdp_alpha.is_quantized) add_q(l.gdp.walpha, sc.gdp_alpha);
+            if (la.gdp_beta.is_quantized) add_q(l.gdp.wbeta, sc.gdp_beta);
+            emit_dq2_multi_matmul_4core(cmd, mcfg);
+            if (!la.gdp_alpha.is_quantized) emit_linear_proj(cmd, la.gdp_alpha, 1u, kTagActNeuron, sc.x_in, kTagActNeuron, sc.gdp_alpha, sc.gdp_alpha_pad, msg);
+            if (!la.gdp_beta.is_quantized) emit_linear_proj(cmd, la.gdp_beta, 1u, kTagActNeuron, sc.x_in, kTagActNeuron, sc.gdp_beta, sc.gdp_beta_pad, msg);
+        }) - base_us);
+        us_gdp_core = std::max(0.0, bench_op("gdp_core_m1", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            GdpCoreConfig gc;
+            gc.M = 1u; gc.n_seqs = 1u; gc.num_heads = l.gdp.num_heads;
+            gc.head_k_dim = l.gdp.state_dim; gc.head_v_dim = l.gdp.val_dim;
+            gc.r_steps = l.gdp.householder; gc.conv_kernel = l.gdp.conv_kernel;
+            gc.rms_eps = l.gdp.norm_eps; gc.l2_eps = l.gdp.l2_eps;
+            gc.has_decay_clamp = (l.gdp.decay_min < 0.0f); gc.decay_min = l.gdp.decay_min;
+            gc.use_chunkwise_wy = false;
+            gc.use_fused_decode_m1 = !env_flag("CV84X6_LHC_NO_FUSED_GDP");
+            gc.tag_act = kTagActNeuron;
+            gc.offset_q_in = sc.gdp_q_in; gc.offset_k_in = sc.gdp_k_in; gc.offset_v_in = sc.gdp_v_in;
+            gc.offset_g_out = sc.gdp_g_out; gc.offset_alpha = sc.gdp_alpha; gc.offset_beta = sc.gdp_beta;
+            gc.offset_conv_buf = sc.gdp_conv_buf; gc.offset_q_act = sc.gdp_q_act; gc.offset_k_act = sc.gdp_k_act;
+            gc.offset_v_act = sc.gdp_v_act; gc.offset_g_buf = sc.gdp_g_buf; gc.offset_beta_buf = sc.gdp_beta_buf;
+            gc.offset_o_buf = sc.gdp_o_buf; gc.offset_out = sc.gdp_out; gc.offset_wy_const = sc.gdp_wy_const;
+            gc.tag_conv_w = 13u; gc.offset_conv_w = la.gdp_conv_w_off;
+            wtable.resolve_raw(l.gdp.ssm_a, gc.tag_ssm_a, gc.offset_ssm_a);
+            wtable.resolve_raw(l.gdp.dt_bias, gc.tag_dt_bias, gc.offset_dt_bias);
+            wtable.resolve_raw(l.gdp.ssm_norm, gc.tag_ssm_norm, gc.offset_ssm_norm);
+            gc.tag_conv_state = kTagGdnConvState; gc.offset_conv_state = gdp_conv4_layer_offs[idx_gdp];
+            gc.conv_state_slot_stride = gdp_conv4_slot_bytes;
+            gc.tag_rec_state = kTagGdnRecState; gc.offset_rec_state = rec_buf->offset_of(l.gdp.ssm_states_all);
+            gc.rec_state_slot_stride = gdp_rec_slot_bytes;
+            gc.rec_head_stride_bytes = static_cast<uint64_t>(l.gdp.state_dim) * l.gdp.state_dim * sizeof(float);
+            gc.emit_end_barrier = true; gc.barrier_msg_id = msg++;
+            emit_gdp_core_4core(cmd, gc);
+        }) - base_us);
+        us_gdp_wo = std::max(0.0, bench_op("gdp_wo_proj", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            emit_dq2_proj(cmd, wtable, l.gdp.wo, 1u, kTagActNeuron, sc.gdp_out, kTagActNeuron, sc.update, msg);
+        }) - base_us);
+    }
+    if (idx_fa != SIZE_MAX) {
+        us_fa = std::max(0.0, bench_op("fa_full_layer", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            emit_fa_prefix(cmd, idx_fa, 1u, sc, true, no_runs, msg);
+            emit_fa_attention_and_o(cmd, idx_fa, 1u, sc, kv_bucket, false, true, no_runs, msg);
+        }) - base_us);
+    }
+    if (idx_dense != SIZE_MAX) {
+        us_dense = std::max(0.0, bench_op("dense_ffn_layer", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            emit_dense_ffn(cmd, idx_dense, 1u, sc, msg);
+        }) - base_us);
+    }
+    if (idx_moe != SIZE_MAX) {
+        const auto& l = g.layers[idx_moe];
+        const auto& la = aux->layers[idx_moe];
+        us_moe_rtk = std::max(0.0, bench_op("moe_router_topk_512", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            MoeRouterTopKConfig rk;
+            rk.M = 1u; rk.hidden_size = g.hidden_size; rk.n_experts = l.moe.n_experts; rk.top_k = l.moe.top_k;
+            rk.weight_is_quantized = la.router_w.is_quantized;
+            if (la.router_w.is_quantized) {
+                rk.weight_bits = la.router_w.qmeta.weight_bits; rk.group_size = la.router_w.qmeta.group_size;
+                rk.sym_zp_bf16 = la.router_w.qmeta.sym_zp_bf16; rk.tag_weight = la.router_w.tag;
+                rk.tag_scale_zp = la.router_w.tag; rk.offset_weight = la.router_w.qmeta.w_offset;
+                rk.offset_scale_zp = la.router_w.qmeta.q_offset;
+            } else { rk.tag_weight = 13u; rk.offset_weight = la.router_w.bf16_off; }
+            rk.gating_func = l.moe.gating_func; rk.normalize_weights = l.moe.normalize_weights;
+            rk.norm_eps = l.moe.norm_eps; rk.clamp_min = l.moe.clamp_min; rk.weights_scale = l.moe.weights_scale;
+            rk.has_exp_probs_bias = la.has_exp_probs_b; rk.tag_input = kTagActNeuron; rk.offset_input = sc.shortcut;
+            rk.tag_aux = 13u; rk.offset_iota_u32 = aux->iota_u32_off; rk.offset_exp_probs_bias = la.exp_probs_b_off;
+            rk.tag_scratch = kTagActNeuron; rk.offset_router_scores = sc.router_scores;
+            rk.offset_top_idx_eu = sc.top_idx_eu; rk.offset_top_w_eu = sc.top_w_eu;
+            rk.emit_end_barrier = true;
+            emit_moe_router_topk_4core(cmd, rk, msg);
+        }) - base_us);
+        us_moe_ld = std::max(0.0, bench_op("moe_latent_down", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            emit_dq2_proj(cmd, wtable, l.moe.latent_down_w, 1u, kTagActNeuron, sc.shortcut, kTagActNeuron, sc.latent_in, msg);
+        }) - base_us);
+        us_moe_exps = std::max(0.0, bench_op("moe_onchip_10exps", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            uint8_t up_tag = 0, down_tag = 0; RepackedTensorInfo um{}, dm{};
+            wtable.resolve_repacked(l.moe.up_exps_w, up_tag, um);
+            wtable.resolve_repacked(l.moe.down_exps_w, down_tag, dm);
+            LatentMoeOnChipDecodeConfig mc;
+            mc.latent_dim = l.moe.latent_dim; mc.ffn_exp_size = l.moe.ffn_exp_size;
+            mc.n_experts = l.moe.n_experts; mc.top_k = l.moe.top_k;
+            mc.group_size = um.group_size; mc.up_bits = um.weight_bits; mc.down_bits = dm.weight_bits;
+            mc.up_sym_zp = um.sym_zp_bf16; mc.down_sym_zp = dm.sym_zp_bf16;
+            mc.relu_cap_limit = l.moe.relu_cap_limit;
+            mc.up_sliced = um.moe_sliced; mc.down_sliced = dm.moe_sliced;
+            mc.tag_act = kTagActNeuron; mc.tag_up_weights = up_tag; mc.tag_down_weights = down_tag;
+            mc.offset_latent_in = sc.latent_in; mc.offset_top_idx_eu = sc.top_idx_eu;
+            mc.offset_top_w_eu = sc.top_w_eu; mc.offset_exp_act = sc.exp_act;
+            mc.offset_latent_out = sc.latent_out; mc.emit_start_barrier = false; mc.emit_end_barrier = true;
+            mc.flatten_phase2 = !env_flag("CV84X6_LHC_NO_FLAT_MOE");
+            mc.max_phase1_tn = env_flag("CV84X6_LHC_NO_TN512") ? 256u : 512u;
+            emit_latent_moe_decode_onchip_4core(cmd, mc, msg);
+        }) - base_us);
+        us_moe_post = std::max(0.0, bench_op("moe_shexp_latup_hcw", false, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            emit_shexp_and_ffn_write(cmd, idx_moe, 1u, sc, msg);
+        }) - base_us);
+    }
+    if (g.has_lm_head) {
+        us_head = std::max(0.0, bench_op("head_and_262k_lm", true, [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
+            emit_head_and_lm(cmd, 1u, sc, msg);
+        }) - base_us);
+    }
+    const double sum_ms =
+        (n_gdp * (us_gdp_proj + us_gdp_core + us_gdp_wo) +
+         n_fa * us_fa +
+         n_dense * us_dense +
+         n_moe * (us_moe_rtk + us_moe_ld + us_moe_exps + us_moe_post) +
+         (n_gdp + n_fa + n_dense + n_moe) * us_hc_r +
+         (n_gdp + n_fa + n_dense) * us_hc_w +
+         us_head + base_us) / 1000.0;
+    std::fprintf(stderr,
+                 "[cv84x6-lhc-wf] SUMMARY: GDP(%uL)=%.2fms (proj=%.2f core=%.2f wo=%.2f) "
+                 "FA(%uL)=%.2fms Dense(%uL)=%.2fms MoE(%uL)=%.2fms (rtk=%.2f ld=%.2f exps=%.2f post=%.2f) "
+                 "HC=%.2fms Head=%.2fms => EstTotal=%.2fms (%.2f t/s)\n",
+                 n_gdp, n_gdp * (us_gdp_proj + us_gdp_core + us_gdp_wo) / 1000.0,
+                 n_gdp * us_gdp_proj / 1000.0, n_gdp * us_gdp_core / 1000.0, n_gdp * us_gdp_wo / 1000.0,
+                 n_fa, n_fa * us_fa / 1000.0,
+                 n_dense, n_dense * us_dense / 1000.0,
+                 n_moe, n_moe * (us_moe_rtk + us_moe_ld + us_moe_exps + us_moe_post) / 1000.0,
+                 n_moe * us_moe_rtk / 1000.0, n_moe * us_moe_ld / 1000.0,
+                 n_moe * us_moe_exps / 1000.0, n_moe * us_moe_post / 1000.0,
+                 ((n_gdp + n_fa + n_dense + n_moe) * us_hc_r + (n_gdp + n_fa + n_dense) * us_hc_w) / 1000.0,
+                 us_head / 1000.0, sum_ms, sum_ms > 0.0 ? 1000.0 / sum_ms : 0.0);
 }
 
 // ----------------------------------------------------------------------------
@@ -2065,7 +2577,39 @@ ggml_status LinearHcRequest::run_decode_m1() {
 
 ggml_status LinearHcRequest::run_prefill() {
     const uint32_t total_M = g.M;
-    const uint32_t chunk_cap = (gdp_n_seqs > 1u) ? total_M : std::min(total_M, kPrefillMaxChunk);
+    const uint32_t max_chunk_cfg = static_cast<uint32_t>(
+        std::max(64, env_int("CV84X6_LHC_MAX_CHUNK", static_cast<int>(kPrefillDefaultMaxChunk))));
+    const uint32_t chunk_cap = (gdp_n_seqs > 1u) ? total_M : std::min(total_M, max_chunk_cfg);
+
+    const bool use_cb_zb = !env_flag("CV84X6_LHC_NO_CB_ZB");
+    const bool use_direct_gather = use_cb_zb && !env_flag("CV84X6_LHC_NO_DIRECT_GATHER");
+    const bool use_vec_scatter = !env_flag("CV84X6_LHC_NO_VEC_SCATTER");
+    const bool use_wave_split = !env_flag("CV84X6_LHC_NO_WAVE_SPLIT");
+    const bool use_static_shexp = !env_flag("CV84X6_LHC_NO_STATIC_SHEXP");
+
+    // Helper for per-category bounded caches (avoids evicting across 40 layers!)
+    auto get_cached = [&](auto& cache, const BackendContext::SparseKey& key,
+                          const std::function<void(MultiCoreCmdBuffer&)>& emit) -> ProgramPtr {
+        auto prog = cache.find(key);
+        if (!prog) {
+            MultiCoreCmdBuffer cmd(rt->topology());
+            emit(cmd);
+            cmd.finalize();
+            auto uploaded = std::make_shared<detail::StaticProgram>(
+                detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion));
+            const size_t bytes = uploaded->storage.size();
+            prog = cache.insert(key, std::move(uploaded), bytes);
+        }
+        return prog;
+    };
+
+    bool has_non_sparse_fa = false;
+    for (const auto& l : g.layers) {
+        if (!l.is_gdp && !l.direct_idx.sparse_active) {
+            has_non_sparse_fa = true;
+            break;
+        }
+    }
 
     // Read full raw F16 attention mask once (for FA layers)
     uint32_t raw_mask_cols = 0;
@@ -2094,7 +2638,14 @@ ggml_status LinearHcRequest::run_prefill() {
                              : o;
     }
 
+    const bool do_prof = env_flag("CV84X6_LINEAR_HC_PROFILE");
+    MultiCoreCmdBuffer moe_cmd(rt->topology());
+
     for (uint32_t tok_off = 0; tok_off < total_M; tok_off += chunk_cap) {
+        const double tc0 = do_prof ? now_ms() : 0.0;
+        double tp_stage = 0.0, tp_gdp = 0.0, tp_fa = 0.0, tp_dense = 0.0;
+        double tp_rt_npu = 0.0, tp_rt_host = 0.0, tp_moe_jit = 0.0, tp_moe_npu = 0.0, tp_moe_post = 0.0;
+        size_t tot_buckets = 0, tot_waves = 0, tot_bdc = 0, tot_gdma = 0;
         const uint32_t cur_M = std::min(chunk_cap, total_M - tok_off);
         const uint32_t cur_n_seqs = (gdp_n_seqs > 1u) ? gdp_n_seqs : 1u;
 
@@ -2127,13 +2678,17 @@ ggml_status LinearHcRequest::run_prefill() {
         }
         const uint64_t kv_stream_off = static_cast<uint64_t>(strm0) * kv_stream_bytes;
         const uint64_t idx_stream_off = static_cast<uint64_t>(strm0) * idx_stream_bytes;
+        const bool single_contig_kv =
+            first_fa && kv_runs.size() == 1u && kv_runs[0].tok_start == 0u && kv_runs[0].tok_len == cur_M;
+        const uint64_t chunk_kv_w_shift = single_contig_kv ? (kv_runs[0].cell_offset * fa_hd * 2ULL) : 0ULL;
+        const uint64_t chunk_idx_w_shift = single_contig_kv ? (kv_runs[0].cell_offset * idx_hd * 2ULL) : 0ULL;
         const uint32_t kv_bucket = first_fa ? choose_kv_bucket(max_vis_col + 1u, max_seq, /*is_prefill=*/true) : 64u;
 
         const LinearHcScratch sc = plan_linear_hc_scratch(
             cur_M, g.hidden_size, g.hc_mult, gdp_h, gdp_d, gdp_v, gdp_r,
             fa_nh, fa_nkv, fa_hd, idx_nh, idx_hd,
             max_ffn_dense, lat_dim, max_ffn_exp, max_ffn_shexp, max_experts, max_top_k,
-            /*is_onchip_decode=*/false);
+            /*is_onchip_decode=*/false, /*direct_gather=*/use_direct_gather);
 
         // Compute routing metadata offsets in rope_mask_ion (Tag 10)
         const size_t mask_bytes = align_up_sz(static_cast<size_t>(cur_M) * kv_bucket * sizeof(float), 256u);
@@ -2141,7 +2696,9 @@ ggml_status LinearHcRequest::run_prefill() {
         const uint64_t gather_tok_off = mask_bytes;
         const uint64_t scatter_pos_off = gather_tok_off + align_up_sz(static_cast<size_t>(P) * sizeof(uint32_t), 256u);
         const uint64_t scatter_w_off = scatter_pos_off + align_up_sz(static_cast<size_t>(P) * sizeof(uint32_t), 256u);
-        const size_t rope_need = static_cast<size_t>(scatter_w_off + align_up_sz(static_cast<size_t>(P) * sizeof(float), 256u));
+        const uint64_t scatter_t_off = scatter_w_off + align_up_sz(static_cast<size_t>(P) * sizeof(float), 256u);
+        const uint64_t routing_w_t_off = scatter_t_off + align_up_sz(static_cast<size_t>(P) * sizeof(uint32_t), 256u);
+        const size_t rope_need = static_cast<size_t>(routing_w_t_off + align_up_sz(static_cast<size_t>(P) * sizeof(float), 256u));
 
         ctx.ensure_ion(ctx.neuron_ion, sc.total_bytes);
         ctx.ensure_ion(ctx.rope_mask_ion, std::max<size_t>(rope_need, 4096u));
@@ -2160,7 +2717,12 @@ ggml_status LinearHcRequest::run_prefill() {
             detail::stage_gdn_wy_constants(
                 ctx.cached_gdn_wy_bytes, sc.gdp_wy_const,
                 [&](const void* src, size_t bytes, uint64_t off) {
-                    ctx.neuron_ion.upload(src, bytes, static_cast<size_t>(off));
+                    if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
+                        std::memcpy(static_cast<uint8_t*>(ctx.neuron_ion.map()) + off, src, bytes);
+                        ctx.neuron_ion.flush(static_cast<size_t>(off), bytes);
+                    } else {
+                        ctx.neuron_ion.upload(src, bytes, static_cast<size_t>(off));
+                    }
                 });
         }
 
@@ -2168,10 +2730,15 @@ ggml_status LinearHcRequest::run_prefill() {
         {
             const size_t in_bytes = static_cast<size_t>(cur_M) * g.hidden_size * sizeof(uint16_t);
             const uint16_t* src_p = ctx.host_bf16_in.data() + static_cast<size_t>(tok_off) * g.hidden_size;
-            ctx.neuron_ion.upload(src_p, in_bytes, static_cast<size_t>(sc.x_in));
+            if (ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped()) {
+                std::memcpy(static_cast<uint8_t*>(ctx.neuron_ion.map()) + sc.x_in, src_p, in_bytes);
+                ctx.neuron_ion.flush(static_cast<size_t>(sc.x_in), in_bytes);
+            } else {
+                ctx.neuron_ion.upload(src_p, in_bytes, static_cast<size_t>(sc.x_in));
+            }
         }
 
-        // Build base causal mask [cur_M, kv_bucket] F32 and upload
+        // Build base causal mask [cur_M, kv_bucket] F32 and upload via mmap when available
         std::vector<float> base_mask;
         if (first_fa) {
             base_mask.assign(static_cast<size_t>(cur_M) * kv_bucket, -1e9f);
@@ -2189,23 +2756,43 @@ ggml_status LinearHcRequest::run_prefill() {
                     for (uint32_t c = 0; c <= pos && c < kv_bucket; ++c) dst_row[c] = 0.0f;
                 }
             }
-            ctx.rope_mask_ion.upload(base_mask.data(), base_mask.size() * sizeof(float), 0);
+            const size_t bm_bytes = base_mask.size() * sizeof(float);
+            if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
+                std::memcpy(ctx.rope_mask_ion.map(), base_mask.data(), bm_bytes);
+                ctx.rope_mask_ion.flush(0, bm_bytes);
+            } else {
+                ctx.rope_mask_ion.upload(base_mask.data(), bm_bytes, 0);
+            }
 
             if (any_sparse_active) {
-                std::vector<float> imask(static_cast<size_t>(cur_M) * n_kv_active, -1e9f);
-                for (uint32_t m = 0; m < cur_M; ++m) {
-                    float* dst_row = imask.data() + static_cast<size_t>(m) * n_kv_active;
-                    const uint32_t lim = std::min(kv_bucket, n_kv_active);
-                    std::memcpy(dst_row, base_mask.data() + static_cast<size_t>(m) * kv_bucket, lim * sizeof(float));
+                const size_t im_elems = static_cast<size_t>(cur_M) * n_kv_active;
+                const size_t im_bytes = im_elems * sizeof(float);
+                if (ctx.opt_mmap_ion && ctx.qsa_mask_ion.is_mapped()) {
+                    float* im_dst = static_cast<float*>(ctx.qsa_mask_ion.map());
+                    for (uint32_t m = 0; m < cur_M; ++m) {
+                        float* dst_row = im_dst + static_cast<size_t>(m) * n_kv_active;
+                        const uint32_t lim = std::min(kv_bucket, n_kv_active);
+                        std::memcpy(dst_row, base_mask.data() + static_cast<size_t>(m) * kv_bucket, lim * sizeof(float));
+                        for (uint32_t c = lim; c < n_kv_active; ++c) dst_row[c] = -1e9f;
+                    }
+                    ctx.qsa_mask_ion.flush(0, im_bytes);
+                } else {
+                    std::vector<float> imask(im_elems, -1e9f);
+                    for (uint32_t m = 0; m < cur_M; ++m) {
+                        float* dst_row = imask.data() + static_cast<size_t>(m) * n_kv_active;
+                        const uint32_t lim = std::min(kv_bucket, n_kv_active);
+                        std::memcpy(dst_row, base_mask.data() + static_cast<size_t>(m) * kv_bucket, lim * sizeof(float));
+                    }
+                    ctx.qsa_mask_ion.upload(imask.data(), im_bytes, 0);
                 }
-                ctx.qsa_mask_ion.upload(imask.data(), imask.size() * sizeof(float), 0);
             }
         }
 
         // Step 0: Broadcast input embeddings -> streams [cur_M, S * H]
+        bool npu_busy = false;
         {
             const BackendContext::SparseKey ikey{g.structural_hash, 0x4C484310ULL, cur_M, sc.x_in, sc.streams, 0, 0, 0, 0, 0, 0, 0};
-            auto prog = get_or_build_program(ikey, [&](MultiCoreCmdBuffer& cmd) {
+            auto prog = get_cached(ctx.sparse_stage_plans, ikey, [&](MultiCoreCmdBuffer& cmd) {
                 HcInitConfig hic;
                 hic.M = cur_M;
                 hic.hidden_size = g.hidden_size;
@@ -2220,16 +2807,19 @@ ggml_status LinearHcRequest::run_prefill() {
             });
             auto req = prog->request;
             req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
-            rt->launch_sync(req);
+            rt->launch_async(req);
+            npu_busy = true;
             ctx.stats.multi_fullnet_launches++;
         }
+        if (do_prof) tp_stage = now_ms() - tc0;
 
         std::vector<float> host_router_scores;
         std::vector<float> host_idx_scores;
         std::vector<float> sparse_mask;
-        std::vector<uint32_t> row_sel;
+        std::vector<uint32_t> host_scatter_t;
+        std::vector<float> host_routing_w_t;
 
-        // Run each layer on 4-core NPU
+        // Run each layer on 4-core NPU with chained async FIFO submission
         for (size_t il = 0; il < g.layers.size(); ++il) {
             const auto& l = g.layers[il];
             const auto& la = aux->layers[il];
@@ -2238,8 +2828,8 @@ ggml_status LinearHcRequest::run_prefill() {
             if (l.is_gdp) {
                 const BackendContext::SparseKey gkey{
                     g.structural_hash, 0x4C484311ULL, il, cur_M, cur_n_seqs,
-                    l.has_ffn && !l.is_moe ? 1u : 0u, 0, 0, 0, 0, 0, 0};
-                auto prog = get_or_build_program(gkey, [&](MultiCoreCmdBuffer& cmd) {
+                    l.has_ffn && !l.is_moe ? 1u : 0u, use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0};
+                auto prog = get_cached(ctx.sparse_gdn_plans, gkey, [&](MultiCoreCmdBuffer& cmd) {
                     uint16_t msg = 0x18;
                     LinearHcReadConfig ar;
                     ar.M = cur_M;
@@ -2313,63 +2903,16 @@ ggml_status LinearHcRequest::run_prefill() {
                 });
                 auto req = prog->request;
                 req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
-                rt->launch_sync(req);
+                const double t0 = do_prof ? now_ms() : 0.0;
+                rt->launch_async(req);
+                npu_busy = true;
+                if (do_prof) tp_gdp += now_ms() - t0;
                 ctx.stats.multi_fullnet_launches++;
             } else {
-                // Full Attention (+ Direct Indexer)
+                const double tfa0 = do_prof ? now_ms() : 0.0;
+                // Full Attention (+ Direct Indexer) — cached via shifted KV write tags when contiguous!
                 if (!l.direct_idx.sparse_active) {
-                    MultiCoreCmdBuffer cmd(rt->topology());
-                    uint16_t msg = 0x18;
-                    LinearHcReadConfig ar;
-                    ar.M = cur_M;
-                    ar.hidden_size = g.hidden_size;
-                    ar.n_stream = g.hc_mult;
-                    ar.w_read = la.attn_read;
-                    ar.rms_eps = l.lhc_attn_read.norm_eps;
-                    ar.tag_act = kTagActNeuron;
-                    ar.offset_streams = sc.streams;
-                    ar.offset_out = sc.x_in;
-                    wtable.resolve_raw(l.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
-                    if (l.lhc_moe_read.active) {
-                        ar.has_second_read = true;
-                        ar.w_read2 = la.moe_read;
-                        ar.rms_eps2 = l.lhc_moe_read.norm_eps;
-                        ar.offset_out2 = sc.shortcut;
-                        wtable.resolve_raw(l.lhc_moe_read.norm_w, ar.tag_norm_w2, ar.offset_norm_w2);
-                    }
-                    ar.emit_end_barrier = true;
-                    ar.barrier_msg_id = msg++;
-                    emit_linear_hc_read_rmsnorm_4core(cmd, ar);
-
-                    emit_fa_prefix(cmd, il, cur_M, sc, /*is_decode_m1=*/false, kv_runs, msg);
-                    emit_fa_attention_and_o(cmd, il, cur_M, sc, kv_bucket, /*sparse_gathered=*/false,
-                                            /*is_decode_m1=*/false, kv_runs, msg);
-
-                    LinearHcWriteConfig aw;
-                    aw.M = cur_M;
-                    aw.hidden_size = g.hidden_size;
-                    aw.n_stream = g.hc_mult;
-                    aw.mix = la.attn_mix;
-                    aw.w_write = la.attn_write;
-                    aw.tag_act = kTagActNeuron;
-                    aw.offset_streams_in = sc.streams;
-                    aw.offset_update = sc.update;
-                    aw.offset_streams_out = sc.streams;
-                    aw.emit_end_barrier = true;
-                    aw.barrier_msg_id = msg++;
-                    emit_linear_hc_write_4core(cmd, aw);
-                    cmd.finalize();
-
-                    auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
-                    auto req = prog.request;
-                    req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
-                    rt->launch_sync(req);
-                    ctx.stats.multi_fullnet_launches++;
-                } else {
-                    // Sparse Direct Indexer Prefill:
-                    // Stage 1: HC read + Q/K/V/idx_k/idx_q/idx_w + idx_cache write + indexer scoring
-                    {
-                        MultiCoreCmdBuffer cmd(rt->topology());
+                    auto emit_fa_full = [&](MultiCoreCmdBuffer& cmd, bool shifted) {
                         uint16_t msg = 0x18;
                         LinearHcReadConfig ar;
                         ar.M = cur_M;
@@ -2392,35 +2935,10 @@ ggml_status LinearHcRequest::run_prefill() {
                         ar.barrier_msg_id = msg++;
                         emit_linear_hc_read_rmsnorm_4core(cmd, ar);
 
-                        emit_fa_prefix(cmd, il, cur_M, sc, /*is_decode_m1=*/false, kv_runs, msg);
-                        cmd.finalize();
-                        auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
-                        auto req = prog.request;
-                        req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, true);
-                        rt->launch_sync(req);
-                        ctx.stats.multi_fullnet_launches++;
-                    }
-                    // Host Top-K per row -> exact sparse causal mask [cur_M, kv_bucket] F32
-                    host_idx_scores.resize(static_cast<size_t>(cur_M) * n_kv_active);
-                    ctx.qsa_scores_ion.download(host_idx_scores.data(), host_idx_scores.size() * sizeof(float), 0);
-                    sparse_mask.assign(static_cast<size_t>(cur_M) * kv_bucket, -1e9f);
-                    for (uint32_t m = 0; m < cur_M; ++m) {
-                        select_top_k_cells(host_idx_scores.data() + static_cast<size_t>(m) * n_kv_active,
-                                           n_kv_active, l.direct_idx.top_k_tokens, row_sel);
-                        const float* base_row = base_mask.data() + static_cast<size_t>(m) * kv_bucket;
-                        float* dst_row = sparse_mask.data() + static_cast<size_t>(m) * kv_bucket;
-                        for (uint32_t c : row_sel) {
-                            if (c < kv_bucket) dst_row[c] = base_row[c];
-                        }
-                    }
-                    ctx.rope_mask_ion.upload(sparse_mask.data(), sparse_mask.size() * sizeof(float), 0);
-
-                    // Stage 2: 4-core Q-sharded MQA with sparse causal mask + wo + HC write
-                    {
-                        MultiCoreCmdBuffer cmd(rt->topology());
-                        uint16_t msg = 0x18;
+                        emit_fa_prefix(cmd, il, cur_M, sc, /*is_decode_m1=*/false, kv_runs, msg, 0u, shifted);
                         emit_fa_attention_and_o(cmd, il, cur_M, sc, kv_bucket, /*sparse_gathered=*/false,
-                                                /*is_decode_m1=*/false, kv_runs, msg);
+                                                /*is_decode_m1=*/false, kv_runs, msg, shifted);
+
                         LinearHcWriteConfig aw;
                         aw.M = cur_M;
                         aw.hidden_size = g.hidden_size;
@@ -2434,21 +2952,205 @@ ggml_status LinearHcRequest::run_prefill() {
                         aw.emit_end_barrier = true;
                         aw.barrier_msg_id = msg++;
                         emit_linear_hc_write_4core(cmd, aw);
+                    };
+
+                    if (single_contig_kv) {
+                        const BackendContext::SparseKey fkey{
+                            g.structural_hash, 0x4C484330ULL, il, cur_M, kv_bucket, max_seq,
+                            use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0};
+                        auto prog = get_cached(ctx.sparse_fa_plans, fkey, [&](MultiCoreCmdBuffer& cmd) {
+                            emit_fa_full(cmd, /*shifted=*/true);
+                        });
+                        auto req = prog->request;
+                        req.inputs = make_bindings(kv_stream_off, idx_stream_off,
+                                                   chunk_kv_w_shift, chunk_idx_w_shift,
+                                                   false, false, false, false);
+                        rt->launch_async(req);
+                        npu_busy = true;
+                    } else {
+                        MultiCoreCmdBuffer cmd(rt->topology());
+                        emit_fa_full(cmd, /*shifted=*/false);
                         cmd.finalize();
                         auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
                         auto req = prog.request;
                         req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
                         rt->launch_sync(req);
-                        ctx.stats.multi_fullnet_launches++;
+                        npu_busy = false;
                     }
-                    // Restore dense base_mask if subsequent non-sparse FA layers exist
-                    ctx.rope_mask_ion.upload(base_mask.data(), base_mask.size() * sizeof(float), 0);
+                    ctx.stats.multi_fullnet_launches++;
+                } else {
+                    // Sparse Direct Indexer Prefill:
+                    // Stage 1: HC read + Q/K/V/idx_k/idx_q/idx_w + idx_cache write + indexer scoring
+                    auto emit_sp_s1 = [&](MultiCoreCmdBuffer& cmd, bool shifted) {
+                        uint16_t msg = 0x18;
+                        LinearHcReadConfig ar;
+                        ar.M = cur_M;
+                        ar.hidden_size = g.hidden_size;
+                        ar.n_stream = g.hc_mult;
+                        ar.w_read = la.attn_read;
+                        ar.rms_eps = l.lhc_attn_read.norm_eps;
+                        ar.tag_act = kTagActNeuron;
+                        ar.offset_streams = sc.streams;
+                        ar.offset_out = sc.x_in;
+                        wtable.resolve_raw(l.lhc_attn_read.norm_w, ar.tag_norm_w, ar.offset_norm_w);
+                        if (l.lhc_moe_read.active) {
+                            ar.has_second_read = true;
+                            ar.w_read2 = la.moe_read;
+                            ar.rms_eps2 = l.lhc_moe_read.norm_eps;
+                            ar.offset_out2 = sc.shortcut;
+                            wtable.resolve_raw(l.lhc_moe_read.norm_w, ar.tag_norm_w2, ar.offset_norm_w2);
+                        }
+                        ar.emit_end_barrier = true;
+                        ar.barrier_msg_id = msg++;
+                        emit_linear_hc_read_rmsnorm_4core(cmd, ar);
+                        emit_fa_prefix(cmd, il, cur_M, sc, /*is_decode_m1=*/false, kv_runs, msg, 0u, shifted);
+                    };
+
+                    if (single_contig_kv) {
+                        const BackendContext::SparseKey f1key{
+                            g.structural_hash, 0x4C484331ULL, il, cur_M, kv_bucket, n_kv_active,
+                            max_seq, use_direct_gather ? 1u : 0u, 0, 0, 0, 0};
+                        auto prog = get_cached(ctx.sparse_fa_plans, f1key, [&](MultiCoreCmdBuffer& cmd) {
+                            emit_sp_s1(cmd, /*shifted=*/true);
+                        });
+                        auto req = prog->request;
+                        req.inputs = make_bindings(kv_stream_off, idx_stream_off,
+                                                   chunk_kv_w_shift, chunk_idx_w_shift,
+                                                   false, false, false, true);
+                        rt->launch_sync(req);
+                        npu_busy = false;
+                    } else {
+                        MultiCoreCmdBuffer cmd(rt->topology());
+                        emit_sp_s1(cmd, /*shifted=*/false);
+                        cmd.finalize();
+                        auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
+                        auto req = prog.request;
+                        req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, true);
+                        rt->launch_sync(req);
+                        npu_busy = false;
+                    }
+                    ctx.stats.multi_fullnet_launches++;
+
+                    // Parallel Host Top-K per row -> exact sparse causal mask [cur_M, kv_bucket] F32 (mmap!)
+                    const size_t sc_elems = static_cast<size_t>(cur_M) * n_kv_active;
+                    const float* sc_ptr = nullptr;
+                    if (ctx.opt_mmap_ion && ctx.qsa_scores_ion.is_mapped()) {
+                        ctx.qsa_scores_ion.invalidate(0, sc_elems * sizeof(float));
+                        sc_ptr = static_cast<const float*>(ctx.qsa_scores_ion.map());
+                    } else {
+                        host_idx_scores.resize(sc_elems);
+                        ctx.qsa_scores_ion.download(host_idx_scores.data(), sc_elems * sizeof(float), 0);
+                        sc_ptr = host_idx_scores.data();
+                    }
+
+                    const size_t sm_elems = static_cast<size_t>(cur_M) * kv_bucket;
+                    float* sm_dst = nullptr;
+                    const bool mapped_rm = ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped();
+                    if (mapped_rm) {
+                        sm_dst = static_cast<float*>(ctx.rope_mask_ion.map());
+                    } else {
+                        sparse_mask.resize(sm_elems);
+                        sm_dst = sparse_mask.data();
+                    }
+
+                    const uint32_t top_k_tok = l.direct_idx.top_k_tokens;
+                    auto fill_rows = [&](uint32_t m_beg, uint32_t m_end) {
+                        std::vector<uint32_t> local_sel;
+                        local_sel.reserve(top_k_tok);
+                        for (uint32_t m = m_beg; m < m_end; ++m) {
+                            select_top_k_cells(sc_ptr + static_cast<size_t>(m) * n_kv_active,
+                                               n_kv_active, top_k_tok, local_sel);
+                            const float* base_row = base_mask.data() + static_cast<size_t>(m) * kv_bucket;
+                            float* dst_row = sm_dst + static_cast<size_t>(m) * kv_bucket;
+                            std::fill(dst_row, dst_row + kv_bucket, -1e9f);
+                            for (uint32_t c : local_sel) {
+                                if (c < kv_bucket) dst_row[c] = base_row[c];
+                            }
+                        }
+                    };
+                    if (cur_M >= 16u) {
+                        const uint32_t nt = std::min<uint32_t>(4u, cur_M);
+                        g_thread_pool().run_ncore(nt, [&](uint32_t tid) {
+                            const uint32_t mb = (cur_M * tid) / nt;
+                            const uint32_t me = (cur_M * (tid + 1u)) / nt;
+                            fill_rows(mb, me);
+                        });
+                    } else {
+                        fill_rows(0u, cur_M);
+                    }
+                    if (mapped_rm) {
+                        ctx.rope_mask_ion.flush(0, sm_elems * sizeof(float));
+                    } else {
+                        ctx.rope_mask_ion.upload(sparse_mask.data(), sm_elems * sizeof(float), 0);
+                    }
+
+                    // Stage 2: 4-core Q-sharded MQA with sparse causal mask + wo + HC write
+                    auto emit_sp_s2 = [&](MultiCoreCmdBuffer& cmd, bool shifted) {
+                        uint16_t msg = 0x18;
+                        emit_fa_attention_and_o(cmd, il, cur_M, sc, kv_bucket, /*sparse_gathered=*/false,
+                                                /*is_decode_m1=*/false, kv_runs, msg, shifted);
+                        LinearHcWriteConfig aw;
+                        aw.M = cur_M;
+                        aw.hidden_size = g.hidden_size;
+                        aw.n_stream = g.hc_mult;
+                        aw.mix = la.attn_mix;
+                        aw.w_write = la.attn_write;
+                        aw.tag_act = kTagActNeuron;
+                        aw.offset_streams_in = sc.streams;
+                        aw.offset_update = sc.update;
+                        aw.offset_streams_out = sc.streams;
+                        aw.emit_end_barrier = true;
+                        aw.barrier_msg_id = msg++;
+                        emit_linear_hc_write_4core(cmd, aw);
+                    };
+
+                    if (single_contig_kv) {
+                        const BackendContext::SparseKey f2key{
+                            g.structural_hash, 0x4C484332ULL, il, cur_M, kv_bucket, max_seq,
+                            use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0};
+                        auto prog = get_cached(ctx.sparse_fa_plans, f2key, [&](MultiCoreCmdBuffer& cmd) {
+                            emit_sp_s2(cmd, /*shifted=*/true);
+                        });
+                        auto req = prog->request;
+                        req.inputs = make_bindings(kv_stream_off, idx_stream_off,
+                                                   chunk_kv_w_shift, chunk_idx_w_shift,
+                                                   false, false, false, false);
+                        if (has_non_sparse_fa) {
+                            rt->launch_sync(req);
+                            npu_busy = false;
+                        } else {
+                            rt->launch_async(req);
+                            npu_busy = true;
+                        }
+                    } else {
+                        MultiCoreCmdBuffer cmd(rt->topology());
+                        emit_sp_s2(cmd, /*shifted=*/false);
+                        cmd.finalize();
+                        auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
+                        auto req = prog.request;
+                        req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
+                        rt->launch_sync(req);
+                        npu_busy = false;
+                    }
+                    ctx.stats.multi_fullnet_launches++;
+
+                    if (has_non_sparse_fa) {
+                        const size_t bm_bytes = base_mask.size() * sizeof(float);
+                        if (mapped_rm) {
+                            std::memcpy(ctx.rope_mask_ion.map(), base_mask.data(), bm_bytes);
+                            ctx.rope_mask_ion.flush(0, bm_bytes);
+                        } else {
+                            ctx.rope_mask_ion.upload(base_mask.data(), bm_bytes, 0);
+                        }
+                    }
                 }
+                if (do_prof) tp_fa += now_ms() - tfa0;
 
                 // Dense FFN after Full Attention (if any)
                 if (l.has_ffn && !l.is_moe) {
-                    const BackendContext::SparseKey dkey{g.structural_hash, 0x4C484312ULL, il, cur_M, 0, 0, 0, 0, 0, 0, 0, 0};
-                    auto prog = get_or_build_program(dkey, [&](MultiCoreCmdBuffer& cmd) {
+                    const BackendContext::SparseKey dkey{
+                        g.structural_hash, 0x4C484312ULL, il, cur_M, use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0};
+                    auto prog = get_cached(ctx.sparse_stage_plans, dkey, [&](MultiCoreCmdBuffer& cmd) {
                         uint16_t msg = 0x18;
                         LinearHcReadConfig fr;
                         fr.M = cur_M;
@@ -2480,7 +3182,10 @@ ggml_status LinearHcRequest::run_prefill() {
                     });
                     auto req = prog->request;
                     req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
-                    rt->launch_sync(req);
+                    const double td0 = do_prof ? now_ms() : 0.0;
+                    rt->launch_async(req);
+                    npu_busy = true;
+                    if (do_prof) tp_dense += now_ms() - td0;
                     ctx.stats.multi_fullnet_launches++;
                 }
             }
@@ -2493,8 +3198,9 @@ ggml_status LinearHcRequest::run_prefill() {
 
                 // 1. FFN HC read + Router MatMul + latent_down projection (cached!)
                 const BackendContext::SparseKey rkey{
-                    g.structural_hash, 0x4C484313ULL, il, cur_M, apply_gate_npu ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0};
-                auto rprog = get_or_build_program(rkey, [&](MultiCoreCmdBuffer& cmd) {
+                    g.structural_hash, 0x4C484313ULL, il, cur_M, apply_gate_npu ? 1u : 0u,
+                    use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0, 0};
+                auto rprog = get_cached(ctx.sparse_stage_plans, rkey, [&](MultiCoreCmdBuffer& cmd) {
                     uint16_t msg = 0x18;
                     LinearHcReadConfig fr;
                     fr.M = cur_M;
@@ -2544,14 +3250,42 @@ ggml_status LinearHcRequest::run_prefill() {
                     auto req = rprog->request;
                     req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0,
                                                /*with_router=*/true, false, false, false);
+                    const double trn0 = do_prof ? now_ms() : 0.0;
                     rt->launch_sync(req);
+                    npu_busy = false;
+                    if (do_prof) tp_rt_npu += now_ms() - trn0;
                     ctx.stats.multi_fullnet_launches++;
                 }
 
-                // 2. Host Top-K routing & token-to-expert bucketing
+                // 2. Immediately launch Static Shared Expert asynchronously on NPU!
+                //    Overlaps 100% with Host Top-K routing + routing table staging + Wave 0 assembly!
+                if (use_static_shexp) {
+                    const BackendContext::SparseKey shkey{
+                        g.structural_hash, 0x4C484315ULL, il, cur_M, use_direct_gather ? 1u : 0u,
+                        0, 0, 0, 0, 0, 0, 0};
+                    auto shprog = get_cached(ctx.sparse_shexp_plans, shkey, [&](MultiCoreCmdBuffer& cmd) {
+                        uint16_t msg = 0x18;
+                        emit_static_shexp(cmd, il, cur_M, sc, msg);
+                    });
+                    auto sreq = shprog->request;
+                    sreq.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
+                    rt->launch_async(sreq);
+                    npu_busy = true;
+                    ctx.stats.multi_fullnet_launches++;
+                }
+
+                // 3. Host Top-K routing & token-to-expert bucketing (mmap + invalidate!)
+                const double trh0 = do_prof ? now_ms() : 0.0;
                 const size_t r_elems = static_cast<size_t>(cur_M) * l.moe.n_experts;
-                host_router_scores.resize(r_elems);
-                ctx.router_ion.download(host_router_scores.data(), r_elems * sizeof(float), 0);
+                const float* router_ptr = nullptr;
+                if (ctx.opt_mmap_ion && ctx.router_ion.is_mapped()) {
+                    ctx.router_ion.invalidate(0, r_elems * sizeof(float));
+                    router_ptr = static_cast<const float*>(ctx.router_ion.map());
+                } else {
+                    host_router_scores.resize(r_elems);
+                    ctx.router_ion.download(host_router_scores.data(), r_elems * sizeof(float), 0);
+                    router_ptr = host_router_scores.data();
+                }
 
                 MoeRoutingParams rp;
                 rp.n_experts = l.moe.n_experts;
@@ -2564,19 +3298,6 @@ ggml_status LinearHcRequest::run_prefill() {
 
                 MoeRouteResult route;
                 if (l.moe.router_bias_on_logits && la.has_exp_probs_b) {
-                    // Selection on (logits + bias), weights from gating_func(logits)
-                    std::vector<float> probs(r_elems);
-                    std::vector<float> sel_scores(r_elems);
-                    for (uint32_t m = 0; m < cur_M; ++m) {
-                        const float* lrow = host_router_scores.data() + static_cast<size_t>(m) * l.moe.n_experts;
-                        float* prow = probs.data() + static_cast<size_t>(m) * l.moe.n_experts;
-                        float* srow = sel_scores.data() + static_cast<size_t>(m) * l.moe.n_experts;
-                        for (uint32_t e = 0; e < l.moe.n_experts; ++e) {
-                            prow[e] = 1.0f / (1.0f + std::exp(-lrow[e]));
-                            srow[e] = lrow[e] + la.exp_probs_b_host[e];
-                        }
-                    }
-                    // Route using bias-adjusted logits via temporary difference bias = sel_scores - probs
                     route.M = cur_M;
                     route.top_k = l.moe.top_k;
                     route.expert_ids.resize(static_cast<size_t>(cur_M) * l.moe.top_k);
@@ -2584,24 +3305,29 @@ ggml_status LinearHcRequest::run_prefill() {
                     std::vector<std::vector<uint32_t>> exp_toks(l.moe.n_experts);
                     std::vector<std::vector<uint32_t>> exp_slots(l.moe.n_experts);
                     std::vector<uint32_t> ord(l.moe.n_experts);
+                    std::vector<float> probs(l.moe.n_experts);
+                    std::vector<float> sel_scores(l.moe.n_experts);
                     for (uint32_t m = 0; m < cur_M; ++m) {
-                        const float* srow = sel_scores.data() + static_cast<size_t>(m) * l.moe.n_experts;
-                        const float* prow = probs.data() + static_cast<size_t>(m) * l.moe.n_experts;
+                        const float* lrow = router_ptr + static_cast<size_t>(m) * l.moe.n_experts;
+                        for (uint32_t e = 0; e < l.moe.n_experts; ++e) {
+                            probs[e] = 1.0f / (1.0f + std::exp(-lrow[e]));
+                            sel_scores[e] = lrow[e] + la.exp_probs_b_host[e];
+                        }
                         std::iota(ord.begin(), ord.end(), 0u);
                         std::nth_element(ord.begin(), ord.begin() + l.moe.top_k, ord.end(),
                                          [&](uint32_t a, uint32_t b) {
-                                             return (srow[a] != srow[b]) ? (srow[a] > srow[b]) : (a < b);
+                                             return (sel_scores[a] != sel_scores[b]) ? (sel_scores[a] > sel_scores[b]) : (a < b);
                                          });
                         std::sort(ord.begin(), ord.begin() + l.moe.top_k,
                                   [&](uint32_t a, uint32_t b) {
-                                      return (srow[a] != srow[b]) ? (srow[a] > srow[b]) : (a < b);
+                                      return (sel_scores[a] != sel_scores[b]) ? (sel_scores[a] > sel_scores[b]) : (a < b);
                                   });
                         double sum_w = 0.0;
                         for (uint32_t k = 0; k < l.moe.top_k; ++k) {
                             const uint32_t e = ord[k];
                             route.expert_ids[m * l.moe.top_k + k] = e;
-                            route.expert_weights[m * l.moe.top_k + k] = prow[e];
-                            sum_w += prow[e];
+                            route.expert_weights[m * l.moe.top_k + k] = probs[e];
+                            sum_w += probs[e];
                             exp_toks[e].push_back(m);
                             exp_slots[e].push_back(m * l.moe.top_k + k);
                         }
@@ -2632,111 +3358,231 @@ ggml_status LinearHcRequest::run_prefill() {
                     }
                 } else {
                     const float* bias_p = la.has_exp_probs_b ? la.exp_probs_b_host.data() : nullptr;
-                    route = moe_route_tokens(host_router_scores.data(), cur_M, rp,
+                    route = moe_route_tokens(router_ptr, cur_M, rp,
                                              apply_gate_npu, bias_p, /*max_bucket_tm=*/64u);
                 }
 
-                // Upload gather_tok, scatter_pos, scatter_w -> rope_mask_ion
-                ctx.rope_mask_ion.upload(route.gather_tok.data(),
-                                         route.gather_tok.size() * sizeof(uint32_t),
-                                         static_cast<size_t>(gather_tok_off));
-                ctx.rope_mask_ion.upload(route.scatter_pos.data(),
-                                         route.scatter_pos.size() * sizeof(uint32_t),
-                                         static_cast<size_t>(scatter_pos_off));
-                ctx.rope_mask_ion.upload(route.expert_weights.data(),
-                                         route.expert_weights.size() * sizeof(float),
-                                         static_cast<size_t>(scatter_w_off));
+                // Stage routing metadata directly into mapped rope_mask_ion (1 flush, 0 s2d syscalls!)
+                const bool do_batch_scatter = use_vec_scatter && cur_M >= 8u;
+                const uint32_t top_k = route.top_k;
+                if (ctx.opt_mmap_ion && ctx.rope_mask_ion.is_mapped()) {
+                    uint8_t* rp_base = static_cast<uint8_t*>(ctx.rope_mask_ion.map());
+                    std::memcpy(rp_base + gather_tok_off, route.gather_tok.data(),
+                                route.gather_tok.size() * sizeof(uint32_t));
+                    if (do_batch_scatter) {
+                        auto* st_dst = reinterpret_cast<uint32_t*>(rp_base + scatter_t_off);
+                        auto* wt_dst = reinterpret_cast<float*>(rp_base + routing_w_t_off);
+                        for (uint32_t m = 0; m < cur_M; ++m) {
+                            for (uint32_t k = 0; k < top_k; ++k) {
+                                st_dst[static_cast<size_t>(k) * cur_M + m] = route.scatter_pos[static_cast<size_t>(m) * top_k + k];
+                                wt_dst[static_cast<size_t>(k) * cur_M + m] = route.expert_weights[static_cast<size_t>(m) * top_k + k];
+                            }
+                        }
+                        ctx.rope_mask_ion.flush(static_cast<size_t>(gather_tok_off),
+                                                rope_need - static_cast<size_t>(gather_tok_off));
+                    } else {
+                        std::memcpy(rp_base + scatter_pos_off, route.scatter_pos.data(),
+                                    route.scatter_pos.size() * sizeof(uint32_t));
+                        std::memcpy(rp_base + scatter_w_off, route.expert_weights.data(),
+                                    route.expert_weights.size() * sizeof(float));
+                        ctx.rope_mask_ion.flush(static_cast<size_t>(gather_tok_off),
+                                                static_cast<size_t>(scatter_t_off - gather_tok_off));
+                    }
+                } else {
+                    ctx.rope_mask_ion.upload(route.gather_tok.data(),
+                                             route.gather_tok.size() * sizeof(uint32_t),
+                                             static_cast<size_t>(gather_tok_off));
+                    if (do_batch_scatter) {
+                        host_scatter_t.resize(route.scatter_pos.size());
+                        host_routing_w_t.resize(route.expert_weights.size());
+                        for (uint32_t m = 0; m < cur_M; ++m) {
+                            for (uint32_t k = 0; k < top_k; ++k) {
+                                host_scatter_t[static_cast<size_t>(k) * cur_M + m] = route.scatter_pos[static_cast<size_t>(m) * top_k + k];
+                                host_routing_w_t[static_cast<size_t>(k) * cur_M + m] = route.expert_weights[static_cast<size_t>(m) * top_k + k];
+                            }
+                        }
+                        ctx.rope_mask_ion.upload(host_scatter_t.data(), host_scatter_t.size() * sizeof(uint32_t),
+                                                 static_cast<size_t>(scatter_t_off));
+                        ctx.rope_mask_ion.upload(host_routing_w_t.data(), host_routing_w_t.size() * sizeof(float),
+                                                 static_cast<size_t>(routing_w_t_off));
+                    } else {
+                        ctx.rope_mask_ion.upload(route.scatter_pos.data(),
+                                                 route.scatter_pos.size() * sizeof(uint32_t),
+                                                 static_cast<size_t>(scatter_pos_off));
+                        ctx.rope_mask_ion.upload(route.expert_weights.data(),
+                                                 route.expert_weights.size() * sizeof(float),
+                                                 static_cast<size_t>(scatter_w_off));
+                    }
+                }
+                if (do_prof) {
+                    tp_rt_host += now_ms() - trh0;
+                    tot_buckets += route.buckets.size();
+                }
 
-                // 3. Wave-bounded bucketed 4-core Latent MoE execution
+                // 4. Wave-pipelined Cross-Bucket Zero-Bubble 4-core Latent MoE execution!
                 uint8_t up_tag = 0, down_tag = 0;
                 RepackedTensorInfo um{}, dm{};
                 wtable.resolve_repacked(l.moe.up_exps_w, up_tag, um);
                 wtable.resolve_repacked(l.moe.down_exps_w, down_tag, dm);
 
-                size_t b_idx = 0;
-                while (b_idx < route.buckets.size()) {
-                    const size_t b_start = b_idx;
-                    const uint32_t row_base = route.buckets[b_start].row_offset;
-                    uint32_t wave_rows = 0;
-                    while (b_idx < route.buckets.size()) {
-                        const uint32_t next_cnt = route.buckets[b_idx].count;
-                        if (wave_rows > 0 && wave_rows + next_cnt > sc.wave_cap_rows) break;
-                        wave_rows += next_cnt;
-                        ++b_idx;
+                struct WaveRange { size_t beg; size_t end; uint32_t row_base; };
+                std::vector<WaveRange> waves;
+                const size_t nb = route.buckets.size();
+                uint32_t total_act_rows = 0;
+                for (const auto& bk : route.buckets) total_act_rows += bk.count;
+
+                if (nb > 0) {
+                    if (total_act_rows <= sc.wave_cap_rows) {
+                        if (use_wave_split && nb >= 16u) {
+                            const size_t split_b = std::max<size_t>(2u, nb / 4u);
+                            waves.push_back({0u, split_b, route.buckets[0].row_offset});
+                            waves.push_back({split_b, nb, route.buckets[split_b].row_offset});
+                        } else {
+                            waves.push_back({0u, nb, route.buckets[0].row_offset});
+                        }
+                    } else {
+                        // Multi-wave (> wave_cap_rows): size Wave 0 to ~max(total - cap, total / 4) for 25%/75% overlap!
+                        const uint32_t target_w0 = std::min(
+                            sc.wave_cap_rows,
+                            std::max(total_act_rows - sc.wave_cap_rows, total_act_rows / 4u));
+                        size_t b_idx = 0;
+                        while (b_idx < nb) {
+                            const size_t b_start = b_idx;
+                            const uint32_t cap_this = (waves.empty() && use_wave_split) ? target_w0 : sc.wave_cap_rows;
+                            uint32_t wrows = 0;
+                            while (b_idx < nb) {
+                                const uint32_t nc_rows = route.buckets[b_idx].count;
+                                if (wrows > 0 && wrows + nc_rows > cap_this) break;
+                                wrows += nc_rows;
+                                ++b_idx;
+                            }
+                            waves.push_back({b_start, b_idx, route.buckets[b_start].row_offset});
+                        }
                     }
-                    const bool is_first_wave = (b_start == 0);
-                    const bool is_last_wave = (b_idx == route.buckets.size());
+                }
 
-                    MultiCoreCmdBuffer cmd(rt->topology());
-                    uint16_t msg = 0x18;
-                    LatentMoePrefillConfig pc;
-                    pc.M = cur_M;
-                    pc.latent_dim = l.moe.latent_dim;
-                    pc.ffn_exp_size = l.moe.ffn_exp_size;
-                    pc.n_experts = l.moe.n_experts;
-                    pc.group_size = um.group_size;
-                    pc.up_bits = um.weight_bits;
-                    pc.down_bits = dm.weight_bits;
-                    pc.up_sym_zp = um.sym_zp_bf16;
-                    pc.down_sym_zp = dm.sym_zp_bf16;
-                    pc.relu_cap_limit = l.moe.relu_cap_limit;
-                    pc.up_sliced = um.moe_sliced;
-                    pc.down_sliced = dm.moe_sliced;
-                    pc.tag_act = kTagActNeuron;
-                    pc.tag_up_weights = up_tag;
-                    pc.tag_down_weights = down_tag;
-                    pc.tag_routing = kTagRopeMask;
-                    pc.offset_latent_in = sc.latent_in;
-                    pc.offset_packed_in = sc.packed_in;
-                    pc.offset_packed_act = sc.packed_act;
-                    pc.offset_packed_out = sc.packed_out;
-                    pc.offset_latent_out = sc.latent_out;
-                    pc.offset_gather_tok = gather_tok_off;
-                    pc.offset_scatter_pos = scatter_pos_off;
-                    pc.offset_scatter_w = scatter_w_off;
-                    pc.bucket_begin = b_start;
-                    pc.bucket_end = b_idx;
-                    pc.act_row_base = row_base;
-                    pc.emit_stage1_gather = is_first_wave;
-                    pc.emit_stage3_scatter = is_last_wave;
-                    pc.emit_end_barrier = true;
-                    emit_latent_moe_prefill_4core(cmd, pc, route, msg);
-                    cmd.finalize();
+                LatentMoePrefillConfig base_pc;
+                base_pc.M = cur_M;
+                base_pc.latent_dim = l.moe.latent_dim;
+                base_pc.ffn_exp_size = l.moe.ffn_exp_size;
+                base_pc.n_experts = l.moe.n_experts;
+                base_pc.group_size = um.group_size;
+                base_pc.up_bits = um.weight_bits;
+                base_pc.down_bits = dm.weight_bits;
+                base_pc.up_sym_zp = um.sym_zp_bf16;
+                base_pc.down_sym_zp = dm.sym_zp_bf16;
+                base_pc.relu_cap_limit = l.moe.relu_cap_limit;
+                base_pc.up_sliced = um.moe_sliced;
+                base_pc.down_sliced = dm.moe_sliced;
+                base_pc.tag_act = kTagActNeuron;
+                base_pc.tag_up_weights = up_tag;
+                base_pc.tag_down_weights = down_tag;
+                base_pc.tag_routing = kTagRopeMask;
+                base_pc.offset_latent_in = sc.latent_in;
+                base_pc.offset_packed_in = sc.packed_in;
+                base_pc.offset_packed_act = sc.packed_act;
+                base_pc.offset_packed_out = sc.packed_out;
+                base_pc.offset_latent_out = sc.latent_out;
+                base_pc.offset_gather_tok = gather_tok_off;
+                base_pc.offset_scatter_pos = scatter_pos_off;
+                base_pc.offset_scatter_w = scatter_w_off;
+                base_pc.offset_scatter_t = do_batch_scatter ? scatter_t_off : UINT64_MAX;
+                base_pc.offset_routing_w_t = do_batch_scatter ? routing_w_t_off : UINT64_MAX;
+                base_pc.cross_bucket_zero_bubble = use_cb_zb;
+                base_pc.direct_gather = use_direct_gather;
+                base_pc.vectorize_scatter_64lane = do_batch_scatter;
+                base_pc.emit_end_barrier = true;
 
-                    auto prog = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
-                    auto req = prog.request;
-                    req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
-                    rt->launch_sync(req);
+                bool slot_in_flight[2] = {false, false};
+                for (size_t wi = 0; wi < waves.size(); ++wi) {
+                    const int slot = static_cast<int>(wi & 1u);
+                    if (slot_in_flight[slot]) {
+                        const double tn0 = do_prof ? now_ms() : 0.0;
+                        rt->sync();
+                        if (do_prof) tp_moe_npu += now_ms() - tn0;
+                        slot_in_flight[0] = slot_in_flight[1] = false;
+                    }
+                    LatentMoePrefillConfig wpc = base_pc;
+                    wpc.bucket_begin = waves[wi].beg;
+                    wpc.bucket_end = waves[wi].end;
+                    wpc.act_row_base = waves[wi].row_base;
+                    wpc.emit_stage1_gather = (!use_direct_gather && wi == 0u);
+                    wpc.emit_stage3_scatter = (wi + 1u == waves.size());
+
+                    MultiFullnetRequest wreq;
+                    assemble_moe_wave(slot, wpc, route, kv_stream_off, idx_stream_off,
+                                      moe_cmd, wreq, tp_moe_jit, tot_bdc, tot_gdma, do_prof);
+                    ++tot_waves;
+                    rt->launch_async(wreq);
+                    slot_in_flight[slot] = true;
+                    npu_busy = true;
                     ctx.stats.multi_fullnet_launches++;
                 }
 
-                // 4. Routed norm + latent_up + shared expert + residual add + HC FFN write (cached!)
-                const BackendContext::SparseKey pkey{g.structural_hash, 0x4C484314ULL, il, cur_M, 0, 0, 0, 0, 0, 0, 0, 0};
-                auto pprog = get_or_build_program(pkey, [&](MultiCoreCmdBuffer& cmd) {
+                // 5. Post-MoE (routed_norm + latent_up + fused dual-update HC write) queued async behind Wave N-1!
+                const BackendContext::SparseKey pkey{
+                    g.structural_hash, use_static_shexp ? 0x4C484316ULL : 0x4C484314ULL,
+                    il, cur_M, use_direct_gather ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0};
+                auto pprog = get_cached(ctx.sparse_shexp_plans, pkey, [&](MultiCoreCmdBuffer& cmd) {
                     uint16_t msg = 0x18;
-                    emit_shexp_and_ffn_write(cmd, il, cur_M, sc, msg);
+                    if (use_static_shexp) {
+                        emit_post_moe_ffn_write(cmd, il, cur_M, sc, msg);
+                    } else {
+                        emit_shexp_and_ffn_write(cmd, il, cur_M, sc, msg);
+                    }
                 });
                 {
                     auto req = pprog->request;
                     req.inputs = make_bindings(kv_stream_off, idx_stream_off, 0, 0, false, false, false, false);
-                    rt->launch_sync(req);
+                    const double tp0 = do_prof ? now_ms() : 0.0;
+                    rt->launch_async(req);
+                    npu_busy = true;
+                    if (do_prof) tp_moe_post += now_ms() - tp0;
                     ctx.stats.multi_fullnet_launches++;
                 }
             }
+        }
+        if (npu_busy) {
+            const double tn0 = do_prof ? now_ms() : 0.0;
+            rt->sync();
+            if (do_prof) tp_moe_npu += now_ms() - tn0;
+            npu_busy = false;
+        }
+        if (do_prof) {
+            const double tot_ms = now_ms() - tc0;
+            std::fprintf(stderr,
+                         "[cv84x6-lhc-prof] prefill chunk M=%u kv_bkt=%u sparse=%d (cbzb=%d dg=%d vs=%d ws=%d sh=%d): "
+                         "total=%.1fms (%.2f t/s) | stage=%.1f gdp=%.1f fa=%.1f dense=%.1f rt_sync=%.1f rt_host=%.1f "
+                         "moe_jit=%.1f tail_sync=%.1f moe_post=%.1f | bkts=%zu waves=%zu bdc=%.1fMB gdma=%.1fMB\n",
+                         cur_M, kv_bucket, any_sparse_active ? 1 : 0,
+                         use_cb_zb ? 1 : 0, use_direct_gather ? 1 : 0, use_vec_scatter ? 1 : 0,
+                         use_wave_split ? 1 : 0, use_static_shexp ? 1 : 0,
+                         tot_ms, tot_ms > 0.0 ? (cur_M * 1000.0 / tot_ms) : 0.0,
+                         tp_stage, tp_gdp, tp_fa, tp_dense, tp_rt_npu, tp_rt_host,
+                         tp_moe_jit, tp_moe_npu, tp_moe_post,
+                         tot_buckets, tot_waves, tot_bdc / 1e6, tot_gdma / 1e6);
         }
 
         // Capture any requested output rows belonging to this chunk
         if (n_out > 0) {
             const size_t row_elems = static_cast<size_t>(g.hc_mult) * g.hidden_size;
             const size_t row_bytes = row_elems * sizeof(uint16_t);
+            const bool mapped_n = ctx.opt_mmap_ion && ctx.neuron_ion.is_mapped();
             for (uint32_t o = 0; o < n_out; ++o) {
                 const uint32_t r = out_row_map[o];
                 if (r >= tok_off && r < tok_off + cur_M) {
                     const uint32_t local_r = r - tok_off;
-                    ctx.neuron_ion.download(
-                        final_streams_out.data() + static_cast<size_t>(o) * row_elems,
-                        row_bytes,
-                        static_cast<size_t>(sc.streams) + static_cast<size_t>(local_r) * row_bytes);
+                    const size_t off = static_cast<size_t>(sc.streams) + static_cast<size_t>(local_r) * row_bytes;
+                    if (mapped_n) {
+                        ctx.neuron_ion.invalidate(off, row_bytes);
+                        std::memcpy(final_streams_out.data() + static_cast<size_t>(o) * row_elems,
+                                    static_cast<const uint8_t*>(ctx.neuron_ion.map()) + off,
+                                    row_bytes);
+                    } else {
+                        ctx.neuron_ion.download(
+                            final_streams_out.data() + static_cast<size_t>(o) * row_elems,
+                            row_bytes, off);
+                    }
                 }
             }
         }

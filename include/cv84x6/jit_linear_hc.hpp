@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace cv84x6 {
@@ -55,6 +56,7 @@ struct LinearHcReadConfig {
     uint8_t tag_norm_w2 = 9;
     uint64_t offset_norm_w2 = 0; // [hidden_size] F32 (when has_second_read)
 
+    bool vectorize_m1 = true;    // 16-lane vectorized M==1 path
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
 };
@@ -74,8 +76,11 @@ struct LinearHcWriteConfig {
     uint8_t tag_act = 4;
     uint64_t offset_streams_in = 0;  // [M, n_stream, hidden_size] BF16
     uint64_t offset_update = 0;      // [M, hidden_size] BF16
+    bool has_second_update = false;  // If true: effective update = update + update2 (fused residual add!)
+    uint64_t offset_update2 = 0;     // [M, hidden_size] BF16 (when has_second_update)
     uint64_t offset_streams_out = 0; // [M, n_stream, hidden_size] BF16 (may alias streams_in)
 
+    bool vectorize_m1 = true;        // 64-lane vectorized M==1 path
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
 };
@@ -102,6 +107,34 @@ struct ReluSqrConfig {
 };
 
 uint32_t emit_relu_sqr_4core(MultiCoreCmdBuffer& cmd_buf, const ReluSqrConfig& cfg);
+
+// LMEM-fused DQ2 MatMul + Soft-Capped ReLU^2: out = relu_sqr(X @ W^T, cap_limit)
+// Eliminates intermediate DDR round-trip and barrier between UpProj and ReluSqr.
+struct Dq2ReluSqrConfig {
+    uint32_t M = 1;
+    uint32_t K = 3072;
+    uint32_t N = 4096;
+    uint32_t group_size = 32;
+    uint32_t weight_bits = 8;
+    uint16_t sym_zp_bf16 = 0;
+    float cap_limit = 16.0f;
+
+    uint8_t tag_input = 4;
+    uint8_t tag_output = 4;
+    uint8_t tag_weight = 9;
+    uint8_t tag_scale_zp = 9;
+
+    uint64_t offset_input = 0;
+    uint64_t offset_output = 0;
+    uint64_t offset_weight = 0;
+    uint64_t offset_weight_hi = 0;
+    uint64_t offset_scale_zp = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_dq2_relu_sqr_4core(MultiCoreCmdBuffer& cmd_buf, const Dq2ReluSqrConfig& cfg);
 
 // Low-level in-LMEM FP32 -> BF16 soft-capped ReLU^2 helper (uses 4 FP32 scratch slots)
 void emit_lmem_fp32_relu_sqr_to_bf16(CoreCmdStream& st, uint32_t c, uint32_t w,
@@ -142,6 +175,31 @@ struct WeightedIndexerScoreConfig {
 uint32_t emit_weighted_indexer_score_4core(MultiCoreCmdBuffer& cmd_buf,
                                            const WeightedIndexerScoreConfig& cfg);
 
+// On-chip exact Top-K sparse mask generator for M==1 decode via bottom-n_drop selection:
+//   Given `scores [kv_bucket]` F32 (valid tokens in [0..n_kv_active), invalid padded with <= -1e9f)
+//   and `base_mask [kv_bucket]` F32, drops the `n_drop = kv_bucket - top_k` smallest scores
+//   (exact tie-break: larger index dropped first) and writes `out_mask [kv_bucket]` F32
+//   with dropped positions set to -1e9f. Runs in 1 launch with zero host round-trip!
+struct IndexerBottomKMaskConfig {
+    uint32_t kv_bucket = 2176; // Multiple of 16
+    uint32_t top_k = 2048;     // 0 < top_k < kv_bucket
+
+    uint8_t tag_scores = 19;
+    uint64_t offset_scores = 0;    // [kv_bucket] F32
+    uint8_t tag_base_mask = 20;
+    uint64_t offset_base_mask = 0; // [kv_bucket] F32
+    uint8_t tag_out_mask = 10;
+    uint64_t offset_out_mask = 0;  // [kv_bucket] F32
+    uint8_t tag_aux = 13;
+    uint64_t offset_iota_u32 = 0;  // [kv_bucket] U32 containing 1, 2, ..., kv_bucket (1-based!)
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_indexer_bottomk_mask_4core(MultiCoreCmdBuffer& cmd_buf,
+                                         const IndexerBottomKMaskConfig& cfg);
+
 // ----------------------------------------------------------------------------
 // 4. Gated DeltaProduct Core (Multi-Step Householder Recurrent Attention)
 // ----------------------------------------------------------------------------
@@ -159,6 +217,7 @@ struct GdpCoreConfig {
     bool has_decay_clamp = false;
     float decay_min = 0.0f;      // Negative lower bound when has_decay_clamp == true
     bool use_chunkwise_wy = true;// Use 64-step Chunkwise WY when n_seq_tokens > 8
+    bool use_fused_decode_m1 = true; // Single-pass 16-lane LMEM-resident decode for M==1, n_seqs==1
 
     // Activations in tag_act
     uint8_t tag_act = 4;
@@ -238,6 +297,8 @@ struct LatentMoeOnChipDecodeConfig {
 
     bool emit_start_barrier = false;
     bool emit_end_barrier = true;
+    bool flatten_phase2 = true; // Cross-expert continuous ping-pong in Phase 2
+    uint32_t max_phase1_tn = 512u;
 };
 
 uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
@@ -246,8 +307,9 @@ uint32_t emit_latent_moe_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
 
 // Prefill (M >= 1) Bucketed Non-Gated Clamped ReLU^2 Sparse MoE on sliced expert weights:
 //   Stage 1 (optional): 4-core gather latent_in [M, latent_dim] -> packed_in [P, latent_dim]
+//                       (eliminated completely when direct_gather == true via hardware GDMA_gather)
 //   Stage 2: Per active bucket [bucket_begin..bucket_end):
-//              packed_act = relu_sqr(packed_in @ up_exps[e]^T, cap_limit)
+//              packed_act = relu_sqr(packed_in @ up_exps[e]^T, cap_limit)  (LMEM-fused when cross_bucket_zero_bubble!)
 //              packed_out = packed_act @ down_exps[e]^T
 //   Stage 3 (optional): 4-core weighted scatter-reduce packed_out -> latent_out [M, latent_dim]
 struct LatentMoePrefillConfig {
@@ -270,27 +332,44 @@ struct LatentMoePrefillConfig {
     uint8_t tag_down_weights = 9;
     uint8_t tag_routing = 10;
 
-    uint64_t offset_latent_in = 0;   // [M, latent_dim] BF16
-    uint64_t offset_packed_in = 0;   // [P, latent_dim] BF16
-    uint64_t offset_packed_act = 0;  // [wave_rows, ffn_exp_size] BF16 (bucket rows shifted by -wave_row_base)
-    uint64_t offset_packed_out = 0;  // [P, latent_dim] BF16
-    uint64_t offset_latent_out = 0;  // [M, latent_dim] BF16
-    uint64_t offset_gather_tok = 0;  // [P] U32 in tag_routing
-    uint64_t offset_scatter_pos = 0; // [M * top_k] U32 in tag_routing
-    uint64_t offset_scatter_w = 0;   // [M * top_k] F32 in tag_routing
+    uint64_t offset_latent_in = 0;      // [M, latent_dim] BF16
+    uint64_t offset_packed_in = 0;      // [P, latent_dim] BF16
+    uint64_t offset_packed_act = 0;     // [wave_rows, ffn_exp_size] BF16 (bucket rows shifted by -act_row_base)
+    uint64_t offset_packed_out = 0;     // [P, latent_dim] BF16
+    uint64_t offset_latent_out = 0;     // [M, latent_dim] BF16
+    uint64_t offset_gather_tok = 0;     // [P] U32 in tag_routing
+    uint64_t offset_scatter_pos = 0;    // [M * top_k] U32 in tag_routing
+    uint64_t offset_scatter_w = 0;      // [M * top_k] F32 in tag_routing
+    uint64_t offset_scatter_t = UINT64_MAX;   // [top_k, M] U32 in tag_routing (transposed scatter_pos for batched gather)
+    uint64_t offset_routing_w_t = UINT64_MAX; // [top_k, M] F32 in tag_routing (transposed weights for batched scatter)
 
     size_t bucket_begin = 0;
     size_t bucket_end = SIZE_MAX;
-    uint32_t act_row_base = 0;       // Subtracted from bk.row_offset when indexing offset_packed_act
+    uint32_t act_row_base = 0;          // Subtracted from bk.row_offset when indexing offset_packed_act
     bool emit_stage1_gather = true;
     bool emit_stage3_scatter = true;
     bool emit_end_barrier = true;
+
+    // High-throughput fast-path toggles (default false in struct to keep legacy barrier test unchanged;
+    // enabled by default in backend executor with env fallback switches for A/B ablation):
+    bool direct_gather = false;             // Hardware GDMA_gather directly from latent_in (skips Stage 1!)
+    bool cross_bucket_zero_bubble = false;  // LMEM-fused Up+ReluSqr & Down cross-bucket ping-pong micro-templates
+    bool vectorize_scatter_64lane = false;  // 64-lane batched double-buffered scatter-reduce
 };
 
-uint32_t emit_latent_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
-                                       const LatentMoePrefillConfig& cfg,
+void estimate_latent_moe_prefill_bytes(const LatentMoePrefillConfig& cfg,
                                        const MoeRouteResult& route,
-                                       uint16_t& msg);
+                                       std::array<size_t, kCoreNum>& out_bdc_cap,
+                                       std::array<size_t, kCoreNum>& out_gdma_cap,
+                                       uint32_t num_cores);
+
+uint32_t emit_latent_moe_prefill_4core(
+    MultiCoreCmdBuffer& cmd_buf,
+    const LatentMoePrefillConfig& cfg,
+    const MoeRouteResult& route,
+    uint16_t& msg,
+    bool finalize_in_workers = false,
+    const std::function<void(uint32_t, size_t, size_t)>& on_core_finalized = nullptr);
 
 // ----------------------------------------------------------------------------
 // Pure C++17 FP32 CPU References for Unit Testing
