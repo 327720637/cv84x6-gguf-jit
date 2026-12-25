@@ -5,7 +5,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
-> - **非系统依赖全景清单（`libbmlib` 24 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
+> - **非系统依赖全景清单（`libbmlib` 25 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
 > - **演进路线图与 P0/P1/P2/P3 模型生态适配清单** → [TODO.md](TODO.md)
 > - **已测社区模型源链接、单路 / 1–8 路并发性能与精度汇总** → [MODELS.md](MODELS.md)
 > - **给 Code Agent 的架构导览、硬件红线、构建测试与经验沉淀契约** → [AGENTS.md](AGENTS.md)
@@ -26,34 +26,84 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ---
 
-## 快速安装（推荐：Release 单一整合 `.deb` 包，开箱即用）
+## 快速上手：下载安装 `.deb` → 跑通 2B–4B 模型
 
-在 CV84X6 开发板（Ubuntu 22.04 `arm64`，已预装 `sophon-soc-libsophon`）上，可直接从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 下载对应版本的 `cv84x6-gguf-jit_<VERSION>_arm64.deb` 与 `SHA256SUMS`。
+> **前置环境**：CV84X6 开发板（Ubuntu 22.04 `arm64`，已预装 `sophon-soc-libsophon`），可用 NPU ION `>= 4 GiB`（以 4B 模型 `Qwen3.5-4B-Q4_K_M` 为例，静态占用约 `3.6 GiB` ION，16GB / 32GB / 64GB 机型均可直接运行）。
 
-单包已完整内置三大零改动上游正式 Release（锁定版本见 [`packaging/upstream.env`](packaging/upstream.env)：`llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp`）与配套双 ABI（GGML Backend API v3/v4）`libggml-cv84x6.so` 插件：
+### 第 1 步：下载并校验单一整合 `.deb` 包
+
+从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.2.1` 为例，升级新版只需替换 `VER`）：
 
 ```bash
-# 1. 校验安装包完整性
+VER=1.2.1
+BASE_URL="https://github.com/zfsopv/cv84x6-gguf-jit/releases/download/v${VER}"
+
+curl -fL -C - -O "${BASE_URL}/cv84x6-gguf-jit_${VER}_arm64.deb"
+curl -fL -O "${BASE_URL}/SHA256SUMS"
 sha256sum -c SHA256SUMS
-
-# 2. 一条命令安装单一整合包（自动处理依赖、互斥检查及旧双包平滑替换）
-sudo apt-get install -y ./cv84x6-gguf-jit_<VERSION>_arm64.deb
-
-# 3. 生效全局环境变量（或重新打开登录终端）
-source /etc/profile
-
-# 4. 零手动环境变量即可直接发现 CV84X6 4 核 NPU 并运行三大套件
-llama-cli --list-devices
-llama-cli -hf unsloth/Qwen3.5-4B-GGUF:Q4_K_M -ngl 99 -fa on --single-turn -p "你好"
-whisper-cli -m ggml-large-v3-turbo-q5_0.bin -f sample.wav
-sd-cli -m model.gguf -p "a photo of a mountain lake at sunrise" -o out.png
 ```
 
-> **版本说明**：首个历史发行版 `v1.0.0` 采用双 `.deb` 模式（`cv84x6-llama-cpp` + `libggml-cv84x6`）；自 `v1.1.0+` 起统一为上述单一整合包 `cv84x6-gguf-jit_<VERSION>_arm64.deb`。已装 `v1.0.0` 双包的设备直接 `apt-get install ./cv84x6-gguf-jit_*.deb` 即可自动平滑替换并保留 `/data/llama-data` 下的已有模型。
+### 第 2 步：安装 `.deb` 并确认识别 CV84X6 NPU
 
-- **隔离安装路径**：所有文件独立安装在 `/opt/sophon/cv84x6-gguf-jit`（`bin/` 下提供 16 个带前缀的 `llama-*` / `whisper-*` / `sd-*` 路由包装器，自动为每个套件切换对应 ABI v3/v4 插件；真实二进制与私有共享库隔离在 `libexec/{llama,whisper,sd}/{bin,lib}`，私有 `$ORIGIN` `RUNPATH`，不写入 `/usr/bin`、`/usr/lib` 或 `/etc/ld.so.conf.d/`）。
-- **自动全局配置**：安装后自动通过 `/etc/profile.d/cv84x6-gguf-jit.sh` 与 `/etc/environment.d/90-cv84x6-gguf-jit.conf` 配置 `PATH`、默认 `GGML_BACKEND_PATH=/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` 与 **`LLAMA_CACHE=/data/llama-data`**（自动拉取的 GGUF 默认缓存在 `/data/llama-data`）。
-- **冲突保护与保数据卸载**：通过 APT `Conflicts`/`Breaks`（覆盖三大生态 25 个关联包）与 `preinst` 自动拦截系统中可能命令重合的其他包或同名 `llama-*` / `whisper-*` / `sd-*` 文件；卸载命令 `sudo apt-get purge -y cv84x6-gguf-jit` 会彻底清理安装目录与全局配置，同时**安全保留 `/data/llama-data` 中用户已下载的模型文件**。
+单包已完整内置零改动上游 `llama.cpp`、`whisper.cpp`、`stable-diffusion.cpp`（锁定版本见 [`packaging/upstream.env`](packaging/upstream.env)）及双 ABI（GGML Backend API v3/v4）`libggml-cv84x6.so` 插件：
+
+```bash
+# 一条命令安装（自动处理依赖、互斥检查及旧双包平滑替换）
+sudo apt-get install -y "./cv84x6-gguf-jit_${VER}_arm64.deb"
+
+# 生效全局环境变量（或重新打开登录终端）
+source /etc/profile
+
+# 零手动环境变量验证识别 CV84X6 4 核 NPU（输出应包含 CV84X6:0）
+llama-cli --list-devices
+```
+
+### 第 3 步：下载一个 2B–4B 模型权重（以 `Qwen3.5-4B-Q4_K_M` 为例，`2.55 GiB`）
+
+默认模型缓存目录为 `/data/llama-data`（也可改为任意剩余空间充足的目录；如需更轻量的 2B 模型如 `MiniCPM5-2B`、`Gemma-4-E2B` 等，完整源链接见 [MODELS.md](MODELS.md)）：
+
+```bash
+mkdir -p /data/llama-data
+
+# 国内推荐：ModelScope 直链下载（支持断点续传）
+curl -fL -C - -o /data/llama-data/Qwen3.5-4B-Q4_K_M.gguf \
+  "https://www.modelscope.cn/models/unsloth/Qwen3.5-4B-GGUF/resolve/master/Qwen3.5-4B-Q4_K_M.gguf"
+
+# 海外网络也可使用 Hugging Face 直链（或直接通过 llama-cli -hf unsloth/Qwen3.5-4B-GGUF:Q4_K_M 自动拉取）：
+# curl -fL -C - -o /data/llama-data/Qwen3.5-4B-Q4_K_M.gguf \
+#   "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main/Qwen3.5-4B-Q4_K_M.gguf"
+```
+
+### 第 4 步：跑通模型（对话 / 测速 / OpenAI 服务任选其一）
+
+```bash
+# 方式 A：命令行单轮快速对话验证（实测生成速率约 ~35 tokens/s）
+llama-cli -m /data/llama-data/Qwen3.5-4B-Q4_K_M.gguf \
+  -ngl 99 -fa on -c 4096 -n 128 --single-turn -p "用三句话介绍一下你自己"
+
+# 方式 B：一键基准测速（参考实测值：pp512 ~2,285 t/s，tg128 ~35 t/s）
+llama-bench -m /data/llama-data/Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -p 512 -n 128
+
+# 方式 C：启动 OpenAI 兼容 HTTP 服务（浏览器打开 http://<板卡IP>:18080 即可使用内置 Web 对话页）
+llama-server -m /data/llama-data/Qwen3.5-4B-Q4_K_M.gguf \
+  -ngl 99 -fa on -c 8192 --host 0.0.0.0 --port 18080
+```
+
+若使用**方式 C** 启动了服务，可在另一终端通过标准 OpenAI 接口验证：
+
+```bash
+curl -s http://127.0.0.1:18080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{"model":"qwen3.5-4b","messages":[{"role":"user","content":"你好，用一句话介绍 CV84X6"}],"max_tokens":128}'
+```
+
+> **如何确认已跑在 NPU 上**：启动日志中出现 `loaded CV84X6 backend` 与 `offloaded 33/33 layers to GPU`（全部权重已卸载至 CV84X6 NPU），且生成速率达到 `~35 t/s` 即表明 4 核 NPU 正常运行。同包内置的语音与文生图工具亦可零配置直接运行：`whisper-cli -m ggml-large-v3-turbo-q5_0.bin -f sample.wav`、`sd-cli -m model.gguf -p "a photo of a mountain lake at sunrise" -o out.png`。
+
+> **包管理与卸载说明**：
+> - **版本演进**：首个历史发行版 `v1.0.0` 采用双 `.deb` 模式（`cv84x6-llama-cpp` + `libggml-cv84x6`）；自 `v1.1.0+` 起统一为上述单一整合包 `cv84x6-gguf-jit_<VERSION>_arm64.deb`。已装 `v1.0.0` 双包的设备直接 `apt-get install ./cv84x6-gguf-jit_*.deb` 即可自动平滑替换并保留 `/data/llama-data` 下的已有模型。
+> - **隔离安装路径**：所有文件独立安装在 `/opt/sophon/cv84x6-gguf-jit`（`bin/` 下提供 16 个带前缀的 `llama-*` / `whisper-*` / `sd-*` 路由包装器，自动为每个套件切换对应 ABI v3/v4 插件；真实二进制与私有共享库隔离在 `libexec/{llama,whisper,sd}/{bin,lib}`，私有 `$ORIGIN` `RUNPATH`，不写入 `/usr/bin`、`/usr/lib` 或 `/etc/ld.so.conf.d/`）。
+> - **自动全局配置**：安装后自动通过 `/etc/profile.d/cv84x6-gguf-jit.sh` 与 `/etc/environment.d/90-cv84x6-gguf-jit.conf` 配置 `PATH`、默认 `GGML_BACKEND_PATH=/opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so` 与 **`LLAMA_CACHE=/data/llama-data`**。
+> - **冲突保护与保数据卸载**：通过 APT `Conflicts`/`Breaks`（覆盖三大生态 25 个关联包）与 `preinst` 自动拦截系统中可能命令重合的其他包或同名 `llama-*` / `whisper-*` / `sd-*` 文件；卸载命令 `sudo apt-get purge -y cv84x6-gguf-jit` 会彻底清理安装目录与全局配置，同时**安全保留 `/data/llama-data` 中用户已下载的模型文件**。
 
 ---
 
@@ -212,7 +262,7 @@ tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试�
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
 VERSION           唯一版本源（SemVer，当前 1.2.1）
-packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、24 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
+packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、25 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
 AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
 skills/           面向 Code Agent 的代码编写规范、算子适配、性能优化与多 GGML 前端对接实战经验库（随 PR 持续自动沉淀）
