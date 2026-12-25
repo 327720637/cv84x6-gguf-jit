@@ -1567,6 +1567,75 @@ TEST_CASE(test_shared_expert_batched_gate_scale_124_cores) {
     }
 }
 
+TEST_CASE(hc_merged_gate_up_sliced_lane_major_and_cb_tn512) {
+    // 1. Merged gate_up_exps [2*F, H] with slice_mult=8 (half_s=4) enables lane_major on 1c & TP=2
+    for (uint32_t F : {256u, 512u}) {
+        MoeSlicedWeightLayout sl;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(
+            2u * F, 2048u, 256u, 4u, 32u, 0u, sl, /*lane_major=*/true, /*slice_mult=*/8u));
+        ASSERT_TRUE(sl.enabled());
+        ASSERT_TRUE(sl.lane_major);
+        ASSERT_EQ(sl.n_slices % 8u, 0u);
+        ASSERT_TRUE(sl.slice_n >= kNpuNum);
+        ASSERT_TRUE((sl.slice_n % kNpuNum) == 0u);
+        ASSERT_TRUE(sl.w0_exp_stride / 4u <= 65535u);
+        ASSERT_TRUE(sl.q_exp_stride / sl.q_elem_bytes <= 65535u);
+    }
+
+    // 2. Router M>1 x_lmem hoist + on-chip select_k=8 (H=2048, E=256)
+    {
+        MultiCoreCmdBuffer cmd(4, 0);
+        MoeRouterConfig rcfg;
+        rcfg.M = 64u;
+        rcfg.hidden_size = 2048u;
+        rcfg.n_experts = 256u;
+        rcfg.weight_is_quantized = false;
+        rcfg.apply_gating_on_npu = true;
+        rcfg.gating_func = MoeGatingFunc::Softmax;
+        rcfg.select_k = 8u;
+        rcfg.offset_iota_u32 = align_up_sz(64u * 256u * 4u, 64u);
+        const uint32_t rpeak = emit_moe_router_4core(cmd, rcfg);
+        ASSERT_TRUE(rpeak > 0u && rpeak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0u);
+        }
+    }
+
+    // 3. Prefill FFN cb_down_lmem TN=512 path (M=64, H=2048, F=512, W4)
+    {
+        MoeRoutingParams rp;
+        rp.n_experts = 16u;
+        rp.top_k = 4u;
+        std::vector<float> logits(64u * rp.n_experts, 0.0f);
+        for (uint32_t m = 0; m < 64u; ++m) {
+            for (uint32_t k = 0; k < 4u; ++k) logits[m * rp.n_experts + ((m + k) % rp.n_experts)] = 2.0f + 0.1f * k;
+        }
+        auto route = moe_route_tokens(logits.data(), 64u, rp, false, nullptr, 64u);
+        MoeFfnPrefillConfig pc;
+        pc.M = 64u;
+        pc.hidden_size = 2048u;
+        pc.ffn_exp_size = 512u;
+        pc.gate_bits = 4u; pc.up_bits = 4u; pc.down_bits = 4u;
+        pc.stride_gate = 512u * 1152u;
+        pc.stride_up = 512u * 1152u;
+        pc.stride_down = 2048u * 288u;
+        auto scr = plan_moe_scratch_layout(64u, 2048u, 512u, 4u, 0u, true);
+        pc.offset_packed_in = scr.packed_in;
+        pc.offset_packed_swiglu = scr.packed_swiglu;
+        pc.offset_packed_out = scr.packed_out;
+        MultiCoreCmdBuffer cmd(4, 0);
+        const uint32_t peak = emit_moe_ffn_prefill_4core(cmd, pc, route);
+        ASSERT_TRUE(peak > 0u && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20u);
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_moe");
 }

@@ -157,7 +157,8 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
                                    uint32_t weight_bits, uint32_t group_size,
                                    uint16_t sym_zp_bf16,
                                    MoeSlicedWeightLayout& out,
-                                   bool lane_major = false);
+                                   bool lane_major = false,
+                                   uint32_t slice_mult = kCoreNum);
 
 // On-Chip 1/2/4-Core Router MatMul + Gating + Iterative Exact Top-K + Weight Renorm (M = 1..8):
 //   Single-token decode consumes selections on chip. CB reads them to bucket experts.

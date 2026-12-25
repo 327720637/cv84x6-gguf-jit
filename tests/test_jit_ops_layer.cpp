@@ -1076,8 +1076,20 @@ TEST_CASE(gdn_history_aliases_projection_without_overwriting_the_next_sequence) 
             cfg.offset_conv_buf = layout.total_bytes;
             ASSERT_TRUE(emit_gdn_core_4core(separate, cfg) <= kLaneSize);
             for (unsigned c = 0; c < nc; ++c) {
-                ASSERT_TRUE(aliased.core(c).gdma_cmd_count() < separate.core(c).gdma_cmd_count());
+                ASSERT_TRUE(aliased.core(c).gdma_cmd_count() <= separate.core(c).gdma_cmd_count());
                 ASSERT_EQ(aliased.core(c).bdc_cmd_count(), separate.core(c).bdc_cmd_count());
+            }
+            // Legacy 4-tap path (CV84X6_NO_GDN_CONV_1PASS=1) still avoids staging copy when aliased.
+            ::setenv("CV84X6_NO_GDN_CONV_1PASS", "1", 1);
+            MultiCoreCmdBuffer aliased_leg(nc, 4 - nc), separate_leg(nc, 4 - nc);
+            cfg.offset_conv_buf = layout.gdn_conv_buf;
+            ASSERT_TRUE(emit_gdn_core_4core(aliased_leg, cfg) <= kLaneSize);
+            cfg.offset_conv_buf = layout.total_bytes;
+            ASSERT_TRUE(emit_gdn_core_4core(separate_leg, cfg) <= kLaneSize);
+            ::unsetenv("CV84X6_NO_GDN_CONV_1PASS");
+            for (unsigned c = 0; c < nc; ++c) {
+                ASSERT_TRUE(aliased_leg.core(c).gdma_cmd_count() < separate_leg.core(c).gdma_cmd_count());
+                ASSERT_EQ(aliased_leg.core(c).bdc_cmd_count(), separate_leg.core(c).bdc_cmd_count());
             }
         }
     }

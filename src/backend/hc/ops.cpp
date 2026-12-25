@@ -382,7 +382,9 @@ void emit_qwen4_fa_qkv_proj_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer
 void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmGraph& g, size_t i, uint32_t M,
                                           const NeuronLayout& nlayout, const Qwen4ScratchLayout& q4,
                                           uint64_t q4_base, BufferContext* wbuf0, const MoeAuxPack& aux,
-                                          bool emit_wo, uint16_t& msg, const MoeRouterTopKConfig* route) {
+                                          bool emit_wo, uint16_t& msg, const MoeRouterTopKConfig* route,
+                                          bool skip_router, uint32_t prefill_select_k,
+                                          uint64_t prefill_iota_off) {
     const auto& l = g.layers[i];
     auto next_m = [&]() {
         uint16_t c = msg;
@@ -457,8 +459,15 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd, const Matched
         msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 6u) & 0x3Fu));
     }
 
+    if (skip_router) return;
     if (route) {
         emit_moe_router_topk_4core(cmd, *route, msg);
+    } else if (prefill_select_k > 0u) {
+        MoeRouterConfig rc = moe_router_config(g, i, M, nlayout, aux);
+        rc.select_k = prefill_select_k;
+        rc.offset_iota_u32 = prefill_iota_off;
+        rc.barrier_msg_id = next_m();
+        emit_moe_router_4core(cmd, rc);
     } else {
         emit_moe_layer_router_step(cmd, g, i, M, nlayout, aux, msg);
     }

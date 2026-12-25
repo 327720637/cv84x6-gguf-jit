@@ -1480,6 +1480,133 @@ TEST_CASE(c2c_broadcast_and_exchange_dual_rank_sim) {
     }
 }
 
+// ============================================================================
+// 11. C2C L2 Ping-Pong (Multi-Chunk + Tail) & Fused Prefill AR + ResidualRmsNorm
+// ============================================================================
+TEST_CASE(c2c_pingpong_allreduce_and_fused_prefill_resnorm_bit_exact) {
+    // 1. Multi-chunk 512 KiB L2 SRAM ping-pong + uneven tail (2 full chunks + 128 elems = 524,416 BF16 = 1.0 MiB + 256 B)
+    {
+        const uint32_t n_elems = 524288u + 128u;
+        const uint64_t off = 4096ULL;
+        const size_t n_bytes = static_cast<size_t>(n_elems) * sizeof(uint16_t);
+        std::vector<uint16_t> a0(n_elems), a1(n_elems), expected(n_elems);
+        for (uint32_t i = 0; i < n_elems; ++i) {
+            const float v0 = -1.5f + 0.003125f * static_cast<float>(i % 997u);
+            const float v1 =  1.25f - 0.0025f * static_cast<float>((i * 7u) % 883u);
+            a0[i] = f32_to_bf16(v0);
+            a1[i] = f32_to_bf16(v1);
+            expected[i] = f32_to_bf16(bf16_to_f32(a0[i]) + bf16_to_f32(a1[i]));
+        }
+
+        auto run_ar = [&](bool disable_pingpong) -> std::vector<uint16_t> {
+            if (disable_pingpong) setenv("CV84X6_NO_C2C_PINGPONG", "1", 1);
+            else unsetenv("CV84X6_NO_C2C_PINGPONG");
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18;
+            uint32_t seq = 0;
+            emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off, off, n_elems, msg, seq, true);
+            cmd.finalize();
+            unsetenv("CV84X6_NO_C2C_PINGPONG");
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            DualRankC2cSim sim;
+            sim.init(off + n_bytes + 4096ULL, cmd);
+            std::memcpy(sim.chips[0].ddr.data() + off, a0.data(), n_bytes);
+            std::memcpy(sim.chips[1].ddr.data() + off, a1.data(), n_bytes);
+            sim.run();
+
+            std::vector<uint16_t> out0(n_elems), out1(n_elems);
+            std::memcpy(out0.data(), sim.chips[0].ddr.data() + off, n_bytes);
+            std::memcpy(out1.data(), sim.chips[1].ddr.data() + off, n_bytes);
+            ASSERT_EQ(std::memcmp(out0.data(), out1.data(), n_bytes), 0);
+            return out0;
+        };
+
+        const auto out_pp = run_ar(/*disable_pingpong=*/false);
+        const auto out_sb = run_ar(/*disable_pingpong=*/true);
+        ASSERT_EQ(std::memcmp(out_pp.data(), expected.data(), n_bytes), 0);
+        ASSERT_EQ(std::memcmp(out_pp.data(), out_sb.data(), n_bytes), 0);
+    }
+
+    // 2. Fused Prefill C2C_AR + Double-Buffered ResidualRmsNorm (M=64, H=256) bit-exact across ranks
+    {
+        const uint32_t M = 64u, H = 256u;
+        const size_t n_elems = static_cast<size_t>(M) * H;
+        const size_t n_bytes = n_elems * sizeof(uint16_t);
+        const uint64_t off_hid = 4096ULL;
+        const uint64_t off_proj = align_up_sz(off_hid + n_bytes, 4096ULL);
+        const uint64_t off_norm = align_up_sz(off_proj + n_bytes, 4096ULL);
+        const uint64_t off_w = 0ULL;
+        const float eps = 1e-6f;
+
+        std::vector<uint16_t> hid(n_elems), p0(n_elems), p1(n_elems);
+        std::vector<float> w(H);
+        for (uint32_t j = 0; j < H; ++j) w[j] = 0.75f + 0.002f * static_cast<float>(j);
+        for (size_t i = 0; i < n_elems; ++i) {
+            hid[i] = f32_to_bf16(-0.5f + 0.004f * static_cast<float>(i % 251u));
+            p0[i] = f32_to_bf16(0.25f - 0.002f * static_cast<float>((i * 5u) % 199u));
+            p1[i] = f32_to_bf16(-0.15f + 0.003f * static_cast<float>((i * 11u) % 173u));
+        }
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        uint32_t seq = 0;
+        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, off_proj, off_proj, M * H, msg, seq, true);
+        ResidualRmsNormConfig rrn;
+        rrn.M = M; rrn.hidden = H; rrn.eps = eps;
+        rrn.tag_a = rrn.tag_b = rrn.tag_hidden_out = rrn.tag_norm_out = kTagActNeuron;
+        rrn.tag_weight = kTagLayerWeights;
+        rrn.offset_a = off_hid; rrn.offset_b = off_proj;
+        rrn.offset_hidden_out = off_hid; rrn.offset_norm_out = off_norm;
+        rrn.offset_weight = off_w;
+        rrn.emit_end_barrier = true; rrn.barrier_msg_id = msg++;
+        emit_residual_rmsnorm_4core(cmd, rrn);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator e0, e1;
+        for (auto* e : {&e0, &e1}) {
+            e->alloc_region(kTagActNeuron, off_norm + n_bytes + 4096ULL);
+            e->alloc_region(kTagLayerWeights, H * sizeof(float) + 4096ULL);
+            e->write_region(kTagActNeuron, off_hid, hid.data(), n_bytes);
+            e->write_region(kTagLayerWeights, off_w, w.data(), H * sizeof(float));
+        }
+        e0.write_region(kTagActNeuron, off_proj, p0.data(), n_bytes);
+        e1.write_region(kTagActNeuron, off_proj, p1.data(), n_bytes);
+
+        auto res = IsaEmulator::execute_dual_rank_c2c(e0, e1, cmd, cmd);
+        ASSERT_TRUE(res.ok);
+
+        std::vector<uint16_t> h0(n_elems), h1(n_elems), n0(n_elems), n1(n_elems);
+        e0.read_region(kTagActNeuron, off_hid, h0.data(), n_bytes);
+        e1.read_region(kTagActNeuron, off_hid, h1.data(), n_bytes);
+        e0.read_region(kTagActNeuron, off_norm, n0.data(), n_bytes);
+        e1.read_region(kTagActNeuron, off_norm, n1.data(), n_bytes);
+        ASSERT_EQ(std::memcmp(h0.data(), h1.data(), n_bytes), 0);
+        ASSERT_EQ(std::memcmp(n0.data(), n1.data(), n_bytes), 0);
+
+        for (uint32_t m = 0; m < M; ++m) {
+            double ss = 0.0;
+            std::vector<float> href(H);
+            for (uint32_t j = 0; j < H; ++j) {
+                const size_t idx = static_cast<size_t>(m) * H + j;
+                const float ar = bf16_to_f32(f32_to_bf16(bf16_to_f32(p0[idx]) + bf16_to_f32(p1[idx])));
+                const uint16_t h_exp = f32_to_bf16(bf16_to_f32(hid[idx]) + ar);
+                ASSERT_EQ(h0[idx], h_exp);
+                href[j] = bf16_to_f32(h_exp);
+                ss += static_cast<double>(href[j]) * static_cast<double>(href[j]);
+            }
+            const float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + eps);
+            for (uint32_t j = 0; j < H; ++j) {
+                const size_t idx = static_cast<size_t>(m) * H + j;
+                const float ref_n = href[j] * inv * w[j];
+                const float got_n = bf16_to_f32(n0[idx]);
+                ASSERT_TRUE(std::fabs(got_n - ref_n) <= 2e-2f * std::max(1.0f, std::fabs(ref_n)));
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }

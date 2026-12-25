@@ -170,12 +170,15 @@ bool HcRequest::project_fa(const HcPrefill& opts, size_t i) {
             emit_gqa_attention_4core(cmd, ac);
 
             if (!use_qsa_sparse) {
+                const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
                 emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                     wbuf0, aux, /*emit_wo=*/true, msg);
+                                                     wbuf0, aux, /*emit_wo=*/true, msg, nullptr, false,
+                                                     sk, opts.prefill_iota_off);
             }
         };
         if (opts.linear_write) {
-            run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Projection, 0), fa_inputs, emit_projection);
+            const uint32_t sk = (!use_qsa_sparse && i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
+            run_sparse_plan(ctx.sparse_stage_plans, make_stage_key(i, SparseStage::Projection, 0, sk), fa_inputs, emit_projection);
         } else {
             MultiCoreCmdBuffer cmd(rt->topology());
             emit_projection(cmd);

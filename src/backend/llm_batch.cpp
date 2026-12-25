@@ -111,6 +111,33 @@ bool LlmBatch::prepare_attention(BackendContext& ctx, const MatchedLlmGraph& g) 
     return true;
 }
 
+void LlmBatch::mirror_attention_from(BackendContext& dst_ctx, const BackendContext& src_ctx,
+                                     const LlmBatch& src, const MatchedLlmGraph& g) {
+    max_seq = src.max_seq;
+    n_kv_streams = src.n_kv_streams;
+    kv_stream_bytes =
+        static_cast<uint64_t>(first_fa->n_kv_heads) * max_seq * first_fa->head_dim * 2ULL;
+    mrope_used = src.mrope_used;
+    has_kq_mask = src.has_kq_mask;
+    has_kv_rows = src.has_kv_rows;
+    mask_cols = src.mask_cols;
+    kv_rows_slices = src.kv_rows_slices;
+    shifted = src.shifted;
+    dst_ctx.host_kidxs_buf = src_ctx.host_kidxs_buf;
+    dst_ctx.host_pos_buf = src_ctx.host_pos_buf;
+    if (src.freq_factors_ptr) {
+        dst_ctx.host_freq_factors = src_ctx.host_freq_factors;
+        freq_factors_ptr = dst_ctx.host_freq_factors.data();
+    } else {
+        freq_factors_ptr = nullptr;
+    }
+    if (has_kv_rows) dst_ctx.host_kv_rows_buf = src_ctx.host_kv_rows_buf;
+    mask_view.emplace(dst_ctx.host_kidxs_buf.data(),
+                      has_kq_mask ? src_ctx.host_mask_f16.data() : nullptr,
+                      has_kv_rows ? dst_ctx.host_kv_rows_buf.data() : nullptr,
+                      max_seq, mask_cols, g.M, kv_rows_slices);
+}
+
 bool LlmEmbeddings::prepare(BackendContext& ctx, const MatchedLlmGraph& g) {
     use_fused_get_rows =
         ctx.opt_fused_get_rows && g.has_fused_get_rows &&

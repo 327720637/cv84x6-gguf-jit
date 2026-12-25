@@ -16,6 +16,8 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
                           (static_cast<uint64_t>(opts.gdn_fp32_p ? 1u : 0u) << 57) ^
                           (static_cast<uint64_t>(opts.static_shexp_en ? 1u : 0u) << 58) ^
                           (static_cast<uint64_t>(opts.equal_multistream_write ? 1u : 0u) << 59) ^
+                          (static_cast<uint64_t>(opts.prefill_iota_off != 0 ? 1u : 0u) << 60) ^
+                          (static_cast<uint64_t>(scratch.rope.diagonal_mask ? 1u : 0u) << 61) ^
                           0x51573450ULL;
     CachedMoePrefillAttnPlan* pplan = nullptr;
     auto pit = ctx.moe_prefill_plans.find(pkey);
@@ -172,7 +174,7 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
                 auto& cmd = attn_bufs[i];
                 if (l.is_gdn) {
                     if (!built.q4_gdn_cmds[i]) {
-                        emit_gdn(cmd, i);
+                        emit_gdn(cmd, i, opts);
                         cmd.finalize();
                     }
                 } else {
@@ -245,12 +247,16 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
                     ac.offset_rope_cos = scratch.rope.cos_off;
                     ac.offset_rope_sin = scratch.rope.sin_off;
                     ac.offset_attn_mask = scratch.rope.mask_off;
+                    ac.causal_suffix = scratch.rope.diagonal_mask;
+                    ac.diagonal_mask = scratch.rope.diagonal_mask;
                     ac.emit_end_barrier = true;
                     if (ac.can_shard_queries(cmd.num_cores())) ac.kv_ready_msg_id = msg++;
                     ac.barrier_msg_id = msg++;
                     emit_gqa_attention_4core(cmd, ac);
+                    const uint32_t sk = (i < opts.prefill_selection.size()) ? opts.prefill_selection[i] : 0u;
                     emit_qwen4_post_attn_to_router_4core(cmd, g, i, M, scratch.neuron, scratch.hc, scratch.q4_base,
-                                                         wbuf0, aux, /*emit_wo=*/true, msg);
+                                                         wbuf0, aux, /*emit_wo=*/true, msg, nullptr, false,
+                                                         sk, opts.prefill_iota_off);
                     cmd.finalize();
                 }
 

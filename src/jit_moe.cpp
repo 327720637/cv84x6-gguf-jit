@@ -1450,18 +1450,29 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
             const uint32_t m_abs = m_base + lm;
             const uint32_t e_eu = f32_eu_stride(E);
 
+            // Hoist X[tm, K] load outside e_off loop when tk == K (eliminates 4x redundant DDR reads!)
+            if (tk == K) {
+                st.emit_dma_tensor(
+                    make_s2l_2d(tm, K, K, DmaFormat::Bf16,
+                                cfg.tag_input,
+                                cfg.offset_input + static_cast<uint64_t>(m_abs) * K * 2ULL,
+                                x_lmem),
+                    PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+            }
             // Compute y_all[tm, E] F32 tile-by-tile along E (copying each tile into y_all slice!)
             for (uint32_t e_off = 0; e_off < E; e_off += chosen_tn) {
                 const uint32_t cur_tn = std::min(chosen_tn, E - e_off);
                 for (uint32_t k_off = 0; k_off < K; k_off += tk) {
                     const uint32_t cur_tk = std::min(tk, K - k_off);
                     const bool is_first_k = (k_off == 0);
-                    st.emit_dma_tensor(
-                        make_s2l_2d(tm, cur_tk, K, DmaFormat::Bf16,
-                                    cfg.tag_input,
-                                    cfg.offset_input + (static_cast<uint64_t>(m_abs) * K + k_off) * 2ULL,
-                                    x_lmem),
-                        PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+                    if (tk < K) {
+                        st.emit_dma_tensor(
+                            make_s2l_2d(tm, cur_tk, K, DmaFormat::Bf16,
+                                        cfg.tag_input,
+                                        cfg.offset_input + (static_cast<uint64_t>(m_abs) * K + k_off) * 2ULL,
+                                        x_lmem),
+                            PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+                    }
 
                     uint32_t w_use = w_lmem;
                     if (cfg.weight_is_quantized) {
@@ -1593,7 +1604,8 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
                                    uint32_t weight_bits, uint32_t group_size,
                                    uint16_t sym_zp_bf16,
                                    MoeSlicedWeightLayout& out,
-                                   bool lane_major) {
+                                   bool lane_major,
+                                   uint32_t slice_mult) {
     out = MoeSlicedWeightLayout{};
     if (E <= 1u || E > 65535u || N == 0 || K == 0 ||
         (weight_bits != 4 && weight_bits != 5 && weight_bits != 6 && weight_bits != 8) ||
@@ -1613,8 +1625,12 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
     }
 
     const uint32_t total_n_blocks = N / kNpuNum; // Multiple of kCoreNum (4)
+    const uint32_t step = (slice_mult >= kCoreNum && (slice_mult % kCoreNum) == 0 &&
+                           (total_n_blocks % slice_mult) == 0)
+                              ? slice_mult
+                              : kCoreNum;
     uint32_t chosen_slices = 0;
-    for (uint32_t ns = kCoreNum; ns <= total_n_blocks; ns += kCoreNum) {
+    for (uint32_t ns = step; ns <= total_n_blocks; ns += step) {
         if ((total_n_blocks % ns) != 0) continue;
         const uint32_t sn = N / ns;
         if (static_cast<uint64_t>(sn) * (p0_kb / 4u) > 65535ULL) continue;
@@ -4792,7 +4808,10 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
                            is_mxfp4_weight(u_bits, u_sym_zp);
     const uint32_t ng = H / gs;
 
-    for (uint32_t cand : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+    const bool allow_tn512 = !std::getenv("CV84X6_MOE_NO_CB_TN512") ||
+                             std::getenv("CV84X6_MOE_NO_CB_TN512")[0] == '0';
+    for (uint32_t cand : {512u, 256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+        if (cand == 512u && !allow_tn512) continue;
         uint32_t tn = std::min(cand, max_n);
         if (tn == 0 || (tn % kNpuNum) != 0) continue;
         if (max_slice_n > 0 && (max_slice_n % tn) != 0) continue;
@@ -4835,7 +4854,10 @@ bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
     const bool needs_u8q = (p1 > 0u) || is_mxfp4_weight(d_bits, d_sym_zp);
     const uint32_t ng = ffn_exp / gs;
 
-    for (uint32_t cand : {256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+    const bool allow_tn512 = !std::getenv("CV84X6_MOE_NO_CB_TN512") ||
+                             std::getenv("CV84X6_MOE_NO_CB_TN512")[0] == '0';
+    for (uint32_t cand : {512u, 256u, 192u, 128u, 96u, 64u, 48u, 32u, 16u}) {
+        if (cand == 512u && !allow_tn512) continue;
         uint32_t tn = std::min(cand, max_n);
         if (tn == 0 || (tn % kNpuNum) != 0) continue;
         if (max_slice_n > 0 && (max_slice_n % tn) != 0) continue;

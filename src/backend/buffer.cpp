@@ -215,10 +215,14 @@ ggml_status cv84x6_buffer_init_tensor(ggml_backend_buffer_t buffer, ggml_tensor*
 #ifdef CV84X6_ENABLE_BMLIB
     if (!tensor->view_src && is_repackable_weight(tensor)) {
         std::lock_guard<std::mutex> lock(ctx->mu);
-        // HC decode patches the expert base address, requiring contiguous
-        // per-expert layout. Do not mix sliced and strided addressing.
-        if (std::strstr(tensor->name, ".hc_attn_") ||
-            std::strstr(tensor->name, ".ffn_gate_up_exps.")) ctx->needs_expert_stride = true;
+        // HC decode defaults to on-chip gather with sliced lane_major expert
+        // weights; retain contiguous per-expert stride only when gather/sliced
+        // is explicitly disabled via diagnostic fallback switches.
+        if ((std::strstr(tensor->name, ".hc_attn_") ||
+             std::strstr(tensor->name, ".ffn_gate_up_exps.")) &&
+            (env_flag("CV84X6_NO_HC_GATHER") || env_flag("CV84X6_NO_HC_SLICED"))) {
+            ctx->needs_expert_stride = true;
+        }
         const auto key = scale_group_key(tensor);
         if (!key.empty()) ctx->scale_groups[key].offsets.push_back(ctx->offset_of(tensor));
     }
@@ -1152,10 +1156,11 @@ size_t cv84x6_buft_get_max_size(ggml_backend_buffer_type_t buft) {
                 max_heap = std::max(max_heap, hp.total_bytes);
             }
             // When multiple ION heaps are active (e.g. TPU heap 0 + VPP heap 1), cap each
-            // single buffer just below the largest heap so models <= heap 0 stay contiguous
-            // while larger models split cleanly across heap 0 and overflow into heap 1.
+            // single buffer just below the largest heap (64 MiB alignment margin) so models
+            // fitting in heap 0 (e.g. 23.6 GiB on a 23.75 GiB TPU heap) stay contiguous while
+            // KV/compute/scratch and larger models overflow cleanly into heap 1.
             if (heaps.size() >= 2u && max_heap > (4ULL << 30)) {
-                return max_heap - (2ULL << 30);
+                return max_heap - (64ULL << 20);
             }
             if (max_heap > (28ULL << 30)) {
                 return max_heap - (1ULL << 30);

@@ -41,6 +41,8 @@ struct LlmBatch {
 
     void observe(const MatchedLlmLayer& l);
     bool prepare_attention(BackendContext& ctx, const MatchedLlmGraph& g);
+    void mirror_attention_from(BackendContext& dst_ctx, const BackendContext& src_ctx,
+                               const LlmBatch& src, const MatchedLlmGraph& g);
     bool prepare_outputs(BackendContext& ctx, const MatchedLlmGraph& g);
     void prepare_rope(BackendContext& ctx, uint32_t rotary_dim);
 

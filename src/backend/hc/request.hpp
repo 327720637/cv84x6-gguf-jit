@@ -41,6 +41,13 @@ struct HcInputs {
     bool stage(BackendContext& ctx, const MatchedLlmGraph& g);
 };
 
+// Returns true iff build_qsa_dense_mask(graph, kidxs, qsa_n_kv, M, kv_b) is bit-exact
+// equivalent to a causal-suffix mask (col <= cell0 + m for 0 <= m < M, cell0 + M == kv_b)
+// and eligible for tiled diagonal_mask in emit_gqa_attention_4core.
+bool is_qsa_dense_causal_suffix(const HcInputs& graph, const int64_t* kidxs,
+                                uint32_t qsa_n_kv, uint32_t M, uint32_t kv_b,
+                                uint32_t cell0);
+
 struct HcHistory {
     std::vector<uint64_t> gdn_conv4_layer_offs;
     uint64_t gdn_conv4_base = 0;
@@ -87,8 +94,11 @@ struct HcPrefill {
     bool use_direct_mmap_moe, wave_split_en, static_shexp_en, vec_s4, cb_zb;
     MultiCoreCmdBuffer moe_cmd;
     bool gdn_fp32_p;
+    uint32_t wave_div = 4u;
     bool linear_write = false, equal_multistream_write = false;
     bool dense_qsa_prefill = false;
+    std::vector<uint32_t> prefill_selection{};
+    uint64_t prefill_iota_off = 0;
 };
 
 // A single graph_compute invocation. The backend owns all caches and
@@ -162,7 +172,7 @@ struct HcRequest {
     BackendContext::SparseKey gdn_key(const HcPrefill& opts, size_t i);
     BackendContext::SparseKey shexp_key(size_t i);
     uint16_t emit_hc_prefix(MultiCoreCmdBuffer& cmd, size_t i);
-    void emit_gdn(MultiCoreCmdBuffer& cmd, size_t i);
+    void emit_gdn(MultiCoreCmdBuffer& cmd, size_t i, const HcPrefill& opts);
 
     CachedMoePrefillAttnPlan* prefill_plan(const HcPrefill& opts);
 
@@ -173,7 +183,8 @@ struct HcRequest {
     void run_experts(HcPrefill& opts, size_t i, std::vector<float>& rscores_fallback);
 
     bool sparse_prefill(HcPrefill& opts);
-    BackendContext::SparseKey make_stage_key(size_t layer_idx, SparseStage phase, uint32_t bucket);
+    BackendContext::SparseKey make_stage_key(size_t layer_idx, SparseStage phase, uint32_t bucket,
+                                             uint32_t select_k = 0);
     void prepare_qsa_plans(HcPrefill& opts);
     ProgramPtr run_ple(const HcPrefill& opts, size_t i);
 

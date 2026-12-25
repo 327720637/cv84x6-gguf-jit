@@ -563,14 +563,37 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
             throw std::invalid_argument("alloc_ion_with_mask: empty effective heap mask");
         }
         // Prefer lower heap IDs first (heap 0 = TPU) and transparently overflow to higher heaps (heap 1 = VPP).
+        // When multiple heaps are active, pre-check available bytes so full heaps do not spam bmlib errors.
+        uint32_t skipped_mask = 0u;
         for (uint32_t hid = 0; hid < total_heaps_; ++hid) {
             if ((eff_mask & (1u << hid)) == 0u) continue;
+            if (total_heaps_ >= 2u && (eff_mask & ~(1u << hid)) != 0u) {
+                bm_heap_stat_byte_t hst{};
+                const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(device_->handle, &hst, hid);
+                if ((qst == BM_SUCCESS || (hst.mem_total > 0 && hst.mem_avail <= hst.mem_total)) &&
+                    hst.mem_total > 0 && static_cast<size_t>(hst.mem_avail) < alloc_sz) {
+                    skipped_mask |= (1u << hid);
+                    continue;
+                }
+            }
             st = bm_malloc_device_byte_heap_mask_u64(
                 device_->handle, &mem, static_cast<int>(1u << hid),
                 static_cast<unsigned long long>(alloc_sz));
             if (st == BM_SUCCESS) {
                 chosen_heap = static_cast<int>(hid);
                 break;
+            }
+        }
+        if (st != BM_SUCCESS && skipped_mask != 0u) {
+            for (uint32_t hid = 0; hid < total_heaps_; ++hid) {
+                if ((skipped_mask & (1u << hid)) == 0u) continue;
+                st = bm_malloc_device_byte_heap_mask_u64(
+                    device_->handle, &mem, static_cast<int>(1u << hid),
+                    static_cast<unsigned long long>(alloc_sz));
+                if (st == BM_SUCCESS) {
+                    chosen_heap = static_cast<int>(hid);
+                    break;
+                }
             }
         }
     }

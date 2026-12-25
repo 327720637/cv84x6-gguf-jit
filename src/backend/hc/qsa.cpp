@@ -205,4 +205,63 @@ void HcRequest::stage_indices(const QsaGroupSelection& gs, uint32_t rows, size_t
     upload_indices(offset);
 }
 
+bool is_qsa_dense_causal_suffix(const HcInputs& graph, const int64_t* kidxs,
+                                uint32_t qsa_n_kv, uint32_t M, uint32_t kv_b,
+                                uint32_t cell0) {
+    if (env_flag("CV84X6_NO_HC_CAUSAL_MASK")) return false;
+    if (M < 16u || kv_b < M || cell0 + M != kv_b || qsa_n_kv < kv_b) return false;
+    if (!GqaAttentionConfig::can_tile_mask(M, kv_b)) return false;
+    if (graph.n_qsa_layers == 0u) {
+        for (uint32_t m = 0; m < M; ++m) {
+            if (static_cast<uint32_t>(kidxs[m] % graph.max_seq) != cell0 + m) return false;
+        }
+        return true;
+    }
+    const uint32_t kpool = graph.qsa_kpool;
+    const uint32_t max_vis_p = (kpool > 0u) ? (kv_b / kpool) : 0u;
+    if (kpool == 0u || kpool > 32u || max_vis_p > graph.n_pool) {
+        return false;
+    }
+    for (uint32_t p = 0; p < max_vis_p; ++p) {
+        const int32_t* prow = graph.host_pool_idxs.data() + static_cast<size_t>(p) * kpool;
+        const int32_t base = static_cast<int32_t>(p * kpool);
+        for (uint32_t j = 0; j < kpool; ++j) {
+            if (prow[j] != base + static_cast<int32_t>(j)) return false;
+        }
+    }
+    auto f16_visible = [](uint16_t h) noexcept -> bool {
+        if (h == 0x0000u) return true;
+        if (h == 0xFC00u) return false;
+        return f16_to_f32(h) > -1e4f;
+    };
+    for (uint32_t m = 0; m < M; ++m) {
+        const uint32_t end_c = cell0 + m + 1u;
+        const uint32_t full_p = end_c / kpool;
+        const uint32_t rem = end_c % kpool;
+        if (full_p > graph.n_pool) return false;
+        const uint16_t* pmrow =
+            graph.host_pool_mask_f16.data() + static_cast<size_t>(m) * graph.n_pool;
+        for (uint32_t p = 0; p < full_p; ++p) {
+            if (!f16_visible(pmrow[p])) return false;
+        }
+        for (uint32_t p = full_p; p < graph.n_pool; ++p) {
+            if (f16_visible(pmrow[p])) return false;
+        }
+        const uint32_t base_c = full_p * kpool;
+        uint32_t seen_mask = 0u;
+        const int32_t* trow =
+            graph.host_tail_idxs.data() + static_cast<size_t>(m) * (kpool - 1u);
+        for (uint32_t j = 0; j < kpool - 1u; ++j) {
+            const int32_t c = trow[j];
+            if (c < 0 || static_cast<uint32_t>(c) >= kv_b) continue;
+            const uint32_t uc = static_cast<uint32_t>(c);
+            if (uc >= end_c) return false;
+            if (uc >= base_c) seen_mask |= (1u << (uc - base_c));
+        }
+        const uint32_t expected_mask = (rem == 0u) ? 0u : ((1u << rem) - 1u);
+        if (seen_mask != expected_mask) return false;
+    }
+    return true;
+}
+
 } // namespace cv84x6::backend

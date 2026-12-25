@@ -187,11 +187,12 @@ struct BackendContext {
     IonBuffer qsa_kpool_ion;
     IonBuffer qsa_scores_ion;
     IonBuffer qsa_sparse_kv_ion;
-    // Double-buffered mapped ION command pools for zero-copy MoE Prefill/CB wave pipelining!
-    std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_bdc;
-    std::array<std::array<IonBuffer, kCoreNum>, 2> moe_prefill_gdma;
+    // Triple-buffered mapped ION command pools for zero-copy MoE Prefill/CB wave pipelining!
+    std::array<std::array<IonBuffer, kCoreNum>, 3> moe_prefill_bdc;
+    std::array<std::array<IonBuffer, kCoreNum>, 3> moe_prefill_gdma;
+    std::array<IonBuffer, 3> moe_prefill_cdma;
     // Packed single-DMA command pools for non-mmap (PCIe EP) MoE wave uploads (1 s2d per wave vs 8)
-    std::array<IonBuffer, 2> moe_prefill_cmd_packed;
+    std::array<IonBuffer, 3> moe_prefill_cmd_packed;
     std::vector<uint8_t> cached_gdn_wy_bytes;
 
     // Incremental decode causal mask state (4-byte mask update per decode step!)

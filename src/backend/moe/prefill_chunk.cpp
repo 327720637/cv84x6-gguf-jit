@@ -174,14 +174,22 @@ void MoeRequest::run_moe_prefill_chunk(const PrefillConfig& config, const std::v
 void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefillAttnPlan* plan, uint32_t cur_M,
                                     uint64_t moe_base, const AttentionRequest& make_attn_req) {
     const bool do_prof = env_flag("CV84X6_MOE_PROFILE");
+    const bool do_wf = env_flag("CV84X6_PREFILL_WATERFALL");
     double tp_attn0 = 0.0, tp_route = 0.0, tp_jit_w0 = 0.0, tp_jit_w1 = 0.0, tp_upload = 0.0, tp_npu = 0.0;
+    double wf_gdn_ms = 0.0, wf_fa_ms = 0.0, wf_shexp_ms = 0.0, wf_moe_ms = 0.0;
+    size_t wf_gdn_cnt = 0, wf_fa_cnt = 0;
     size_t tot_buckets = 0, tot_bdc_bytes = 0, tot_gdma_bytes = 0;
 
     // Launch Layer 0 Attention + Router
     {
-        const double t0 = do_prof ? now_ms() : 0.0;
+        const double t0 = (do_prof || do_wf) ? now_ms() : 0.0;
         submit(make_attn_req(0));
-        if (do_prof) tp_attn0 += now_ms() - t0;
+        const double dt = (do_prof || do_wf) ? (now_ms() - t0) : 0.0;
+        if (do_prof) tp_attn0 += dt;
+        if (do_wf) {
+            if (g.layers[0].is_gdn) { wf_gdn_ms += dt; ++wf_gdn_cnt; }
+            else { wf_fa_ms += dt; ++wf_fa_cnt; }
+        }
     }
 
     const float* mapped_router =
@@ -208,7 +216,13 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
             sreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
             sreq.inputs.push_back({wbuf0->base_addr + plan->shared_bases[i], make_tagged_addr(kTagLayerWeights, 0), 0});
             plan->shexp_cmds[i]->fill_request(sreq);
-            enqueue(sreq);
+            if (do_wf) {
+                const double ts0 = now_ms();
+                submit(sreq);
+                wf_shexp_ms += now_ms() - ts0;
+            } else {
+                enqueue(sreq);
+            }
         }
 
         // 2. Host Top-K routing + bucketing
@@ -334,8 +348,18 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
             MultiFullnetRequest req1;
             assemble_wave(1, w1, route, moe_cmd, req1,
                                       tp_jit_w1, tp_upload, tot_bdc_bytes, tot_gdma_bytes, do_prof);
-            const double tn0 = do_prof ? now_ms() : 0.0;
-            if (i + 1u < n_layers) {
+            const double tn0 = (do_prof || do_wf) ? now_ms() : 0.0;
+            if (do_wf) {
+                submit(req1);
+                wf_moe_ms += now_ms() - tn0;
+                if (i + 1u < n_layers) {
+                    const double ta0 = now_ms();
+                    submit(make_attn_req(i + 1u));
+                    const double dta = now_ms() - ta0;
+                    if (g.layers[i + 1u].is_gdn) { wf_gdn_ms += dta; ++wf_gdn_cnt; }
+                    else { wf_fa_ms += dta; ++wf_fa_cnt; }
+                }
+            } else if (i + 1u < n_layers) {
                 submit_pair(req1, [&] { return make_attn_req(i + 1u); });
             } else {
                 submit(req1);
@@ -345,14 +369,34 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
             MultiFullnetRequest mreq;
             assemble_wave(static_cast<int>(i & 1u), pc, route, moe_cmd, mreq,
                                       tp_jit_w0, tp_upload, tot_bdc_bytes, tot_gdma_bytes, do_prof);
-            const double tn0 = do_prof ? now_ms() : 0.0;
-            if (i + 1u < n_layers) {
+            const double tn0 = (do_prof || do_wf) ? now_ms() : 0.0;
+            if (do_wf) {
+                submit(mreq);
+                wf_moe_ms += now_ms() - tn0;
+                if (i + 1u < n_layers) {
+                    const double ta0 = now_ms();
+                    submit(make_attn_req(i + 1u));
+                    const double dta = now_ms() - ta0;
+                    if (g.layers[i + 1u].is_gdn) { wf_gdn_ms += dta; ++wf_gdn_cnt; }
+                    else { wf_fa_ms += dta; ++wf_fa_cnt; }
+                }
+            } else if (i + 1u < n_layers) {
                 submit_pair(mreq, [&] { return make_attn_req(i + 1u); });
             } else {
                 submit(mreq);
             }
             if (do_prof) tp_npu += now_ms() - tn0;
         }
+    }
+    if (do_wf) {
+        std::fprintf(stderr,
+                     "[cv84x6-prefill-wf] M=%u kv=%u: gdn(%zu)=%.2fms(%.2f/L) fa(%zu)=%.2fms(%.2f/L) "
+                     "shexp=%.2fms moe_npu=%.2fms route=%.2fms jit_w0=%.2fms jit_w1=%.2fms buckets=%zu\n",
+                     cur_M, plan->kv_bucket, wf_gdn_cnt, wf_gdn_ms,
+                     wf_gdn_cnt ? wf_gdn_ms / wf_gdn_cnt : 0.0,
+                     wf_fa_cnt, wf_fa_ms,
+                     wf_fa_cnt ? wf_fa_ms / wf_fa_cnt : 0.0,
+                     wf_shexp_ms, wf_moe_ms, tp_route, tp_jit_w0, tp_jit_w1, tot_buckets);
     }
     if (do_prof) {
         std::fprintf(stderr,

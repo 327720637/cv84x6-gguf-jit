@@ -104,9 +104,11 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
     if (E > 1u && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
         MoeSlicedWeightLayout sl;
         const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
+        const uint32_t slice_mult =
+            (std::strstr(t->name, ".ffn_gate_up_exps.") != nullptr) ? (2u * kCoreNum) : kCoreNum;
         if (plan_moe_sliced_weight_layout(static_cast<uint32_t>(N), static_cast<uint32_t>(K),
                                           static_cast<uint32_t>(E), out_bits, out_group_size,
-                                          sym_zp, sl, want_lm)) {
+                                          sym_zp, sl, want_lm, slice_mult)) {
             out_total_bytes = std::max(out_total_bytes, static_cast<size_t>(sl.total_bytes));
         }
     }
@@ -351,8 +353,10 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
     if (ggml_is_contiguous(tensor) && !env_flag("CV84X6_NO_DIRECT_PACK") &&
         !env_flag("CV84X6_NO_MMAP_ION")) {
         const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
+        const uint32_t slice_mult =
+            (std::strstr(tensor->name, ".ffn_gate_up_exps.") != nullptr) ? (2u * kCoreNum) : kCoreNum;
         const bool sliced = E > 1u && !ctx->needs_expert_stride && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
-            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced, want_lm);
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, meta.moe_sliced, want_lm, slice_mult);
         if (pack_mapped_weight(ctx->ion, raw_data, gt, ropts, meta, exp_tot, sliced)) {
             const bool fold = sym_zp && K <= 4096u && !env_flag("CV84X6_NO_G128") &&
                 has_exact_g128_scales(gt, raw_data, ggml_nbytes(tensor), K);
@@ -455,12 +459,14 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
         const uint32_t chunk_e = std::min<uint32_t>(E, std::min<uint32_t>(16u, max_e_for_ram));
         MoeSlicedWeightLayout sl;
         const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
+        const uint32_t slice_mult =
+            (std::strstr(tensor->name, ".ffn_gate_up_exps.") != nullptr) ? (2u * kCoreNum) : kCoreNum;
         const bool use_sliced =
 #ifdef CV84X6_ENABLE_BMLIB
             !ctx->needs_expert_stride &&
 #endif
             !env_flag("CV84X6_MOE_HOST_ROUTE") &&
-            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl, want_lm);
+            plan_moe_sliced_weight_layout(N, K, E, exp_bits, exp_gs, sym_zp, sl, want_lm, slice_mult);
 #ifndef CV84X6_ENABLE_BMLIB
         meta.host_packed_exps.resize(E);
 #endif

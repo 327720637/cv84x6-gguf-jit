@@ -42,8 +42,12 @@ void HcRequest::prepare_scratch() {
         g.hc_head.active && g.has_lm_head && identity_out_ids &&
         graph.all_fast_tag_shift && !env_flag("CV84X6_NO_BATCHED_1LAUNCH");
 
-    // Retain the input layout for fallback and prefill. The scaled gather
-    // view changes only address generation in the 1-launch decode program.
+    // Retain the input layout for fallback and prefill. When sliced
+    // (lane_major) expert weights are available, gather directly from them;
+    // otherwise use the scaled gather view over contiguous expert strides.
+    const bool any_sliced = std::any_of(graph.moe_w.begin(), graph.moe_w.end(), [](const ResolvedMoeWeights& w) {
+        return w.gate_sliced.enabled() || w.up_sliced.enabled() || w.down_sliced.enabled();
+    });
     scratch.gather = (fast_decode_m1 || batched_cb_decode) && !env_flag("CV84X6_MOE_HOST_ROUTE") &&
                   !env_flag("CV84X6_NO_HC_GATHER") && g.layers.front().is_gdn &&
                   g.layers.size() <= 64 && parse_moe_decode_mode() == MoeDecodeMode::ZeroBubble;
@@ -53,20 +57,29 @@ void HcRequest::prepare_scratch() {
             const auto& w = graph.moe_w[i];
             const auto& m = g.layers[i].moe;
             const uint32_t h = g.hidden_size, n = m.ffn_exp_size;
-            if (w.gate_sliced.enabled() || w.up_sliced.enabled() || w.down_sliced.enabled() ||
-                aux.layers[i].has_exp_probs_b || m.gating_func != MoeGatingFunc::Softmax ||
-                m.norm_eps != 0 || m.clamp_min * m.n_experts > 0.5f ||
-                !detail::ExpertGatherView::plan({{
-                    {n, h, w.gate_bits, w.gate_sym_zp, w.gate_w, w.gate_q, w.stride_gate},
-                    {n, h, w.up_bits, w.up_sym_zp, w.up_w, w.up_q, w.stride_up},
-                    {h, n, w.down_bits, w.down_sym_zp, w.down_w, w.down_q, w.stride_down}}},
-                    m.n_experts, w.group_size, scratch.views[i])) {
+            if (aux.layers[i].has_exp_probs_b || m.gating_func != MoeGatingFunc::Softmax ||
+                m.norm_eps != 0 || m.clamp_min * m.n_experts > 0.5f) {
+                scratch.gather = false;
+                break;
+            }
+            if (w.gate_sliced.enabled() && w.up_sliced.enabled() && w.down_sliced.enabled()) {
+                scratch.views[i].scale = 1u;
+                scratch.views[i].projections = {{w.gate_sliced, w.up_sliced, w.down_sliced}};
+            } else if (w.gate_sliced.enabled() || w.up_sliced.enabled() || w.down_sliced.enabled() ||
+                       !detail::ExpertGatherView::plan({{
+                           {n, h, w.gate_bits, w.gate_sym_zp, w.gate_w, w.gate_q, w.stride_gate},
+                           {n, h, w.up_bits, w.up_sym_zp, w.up_w, w.up_q, w.stride_up},
+                           {h, n, w.down_bits, w.down_sym_zp, w.down_w, w.down_q, w.stride_down}}},
+                           m.n_experts, w.group_size, scratch.views[i])) {
                 scratch.gather = false;
                 break;
             }
         }
     }
-    scratch.fast_decode = fast_decode_m1 || (batched_cb_decode && scratch.gather);
+    // Legacy tag-shift decode patches per-expert stride bases and cannot read
+    // sliced weights; route to prefill (which supports sliced) if gather is off.
+    scratch.fast_decode = (fast_decode_m1 && (!any_sliced || scratch.gather)) ||
+                          (batched_cb_decode && scratch.gather);
     // Before sparse selection begins, all layers can run at once. Keep
     // each index key alive until the final fence. Sparse steps must wait
     // for the selected IDs after each index projection.
@@ -85,12 +98,36 @@ void HcRequest::prepare_scratch() {
     scratch.n_pool_aligned = (graph.n_qsa_layers > 0)
                                         ? align_up(std::max<uint32_t>(graph.n_pool, 64u), 64u)
                                         : 0u;
+    // Build KV write runs for FA layers first so prefill can detect causal_suffix mask eligibility.
+    scratch.fa_kv_write_runs.clear();
+    for (uint32_t m = 0; m < M;) {
+        uint64_t cell0 = static_cast<uint64_t>(ctx.host_kidxs_buf[m]);
+        uint32_t len = 1u;
+        while (m + len < M &&
+               static_cast<uint64_t>(ctx.host_kidxs_buf[m + len]) == cell0 + len &&
+               ((cell0 % graph.max_seq) + len) < graph.max_seq) {
+            ++len;
+        }
+        scratch.fa_kv_write_runs.push_back(KvWriteRun{m, len, cell0 % graph.max_seq});
+        m += len;
+    }
+    const bool dense_causal_suffix =
+        !scratch.fast_decode && !use_qsa_sparse && all_same_stream &&
+        scratch.fa_kv_write_runs.size() == 1u &&
+        scratch.fa_kv_write_runs[0].tok_start == 0u &&
+        scratch.fa_kv_write_runs[0].tok_len == M &&
+        is_qsa_dense_causal_suffix(graph, ctx.host_kidxs_buf.data(), qsa_n_kv, M, kv_bucket_full,
+                                   static_cast<uint32_t>(scratch.fa_kv_write_runs[0].cell_offset));
     // The pool mask has its own binding. Sparse decode only needs the
     // gathered window; a growing archive must not move the route weights
     // and force the entire decode plan to be rebuilt.
-    const uint32_t mask_span = scratch.fast_decode && use_qsa_sparse ? scratch.qsa_sparse_kv_b : kv_bucket_full;
-    const uint32_t max_mask_cols = std::max({64u, scratch.half_R, mask_span, scratch.qsa_sparse_kv_b});
-    scratch.rope = plan_rope_mask_layout(M, graph.rotary_dim, max_mask_cols);
+    if (dense_causal_suffix) {
+        scratch.rope = plan_rope_mask_layout(M, graph.rotary_dim, kv_bucket_full, /*causal_suffix=*/true);
+    } else {
+        const uint32_t mask_span = scratch.fast_decode && use_qsa_sparse ? scratch.qsa_sparse_kv_b : kv_bucket_full;
+        const uint32_t max_mask_cols = std::max({64u, scratch.half_R, mask_span, scratch.qsa_sparse_kv_b});
+        scratch.rope = plan_rope_mask_layout(M, graph.rotary_dim, max_mask_cols);
+    }
     scratch.routing_w_off = scratch.rope.total_bytes;
     const size_t rw_bytes = align_up_sz(static_cast<size_t>(graph.max_top_k) * kEuBytes, 256u);
 
@@ -151,19 +188,6 @@ void HcRequest::prepare_scratch() {
             ctx.rope_mask_ion.upload(hcos.data(), cs_bytes, static_cast<size_t>(scratch.rope.cos_off));
             ctx.rope_mask_ion.upload(hsin.data(), cs_bytes, static_cast<size_t>(scratch.rope.sin_off));
         }
-    }
-
-    // Build KV write runs for FA layers (works for M=1 decode, M>1 prefill, and multi-seq CB!)
-    for (uint32_t m = 0; m < M;) {
-        uint64_t cell0 = static_cast<uint64_t>(ctx.host_kidxs_buf[m]);
-        uint32_t len = 1u;
-        while (m + len < M &&
-               static_cast<uint64_t>(ctx.host_kidxs_buf[m + len]) == cell0 + len &&
-               ((cell0 % graph.max_seq) + len) < graph.max_seq) {
-            ++len;
-        }
-        scratch.fa_kv_write_runs.push_back(KvWriteRun{m, len, cell0 % graph.max_seq});
-        m += len;
     }
 }
 
