@@ -107,6 +107,8 @@ struct KvTagTable {
 struct LoopSharedPlanCache {
     detail::BoundedCache<BackendContext::SparseKey, detail::StaticProgram, BackendContext::ShapeHash>
         plans{256, 256u << 20};
+    IonBuffer dyn_cmd_ion;
+    size_t dyn_slot_stride = 0;
 };
 
 struct LoopCtrlAux {
@@ -1174,6 +1176,63 @@ void launch_program(BackendContext& ctx, BareRuntime& rt, const detail::StaticPr
     ctx.stats.multi_fullnet_launches++;
 }
 
+// Upload and launch an ephemeral per-visit command buffer in a fixed-slot reusable ION buffer.
+// Reusing the same 2*num_cores physical stream addresses avoids per-visit ION alloc/free IOCTLs
+// and keeps firmware/simulator stream decode caches O(1) across long prefill sequences.
+void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCache& cache,
+                        const MultiCoreCmdBuffer& cmd, const std::vector<TensorBinding>& bindings) {
+    const uint32_t nc = cmd.num_cores();
+    size_t max_stream = 4096u;
+    for (uint32_t c = 0; c < nc; ++c) {
+        max_stream = std::max<size_t>(max_stream, cmd.core(c).bdc_size());
+        max_stream = std::max<size_t>(max_stream, cmd.core(c).gdma_size());
+    }
+    const size_t need_stride = align_up_sz(max_stream, 4096u);
+    if (!cache.dyn_cmd_ion.valid() || need_stride > cache.dyn_slot_stride) {
+        size_t stride = std::max<size_t>(cache.dyn_slot_stride ? cache.dyn_slot_stride : (1u << 20), need_stride);
+        // Round up to next power-of-two (4 KiB multiple) to avoid repeated growth reallocations.
+        size_t p2 = 4096u;
+        while (p2 < stride) p2 <<= 1;
+        cache.dyn_slot_stride = p2;
+        cache.dyn_cmd_ion = rt.alloc_ion(static_cast<size_t>(kCoreNum) * 2u * p2);
+    }
+
+    const size_t stride = cache.dyn_slot_stride;
+    const uint64_t base = cache.dyn_cmd_ion.device_addr();
+    MultiFullnetRequest req;
+    req.num_cores = nc;
+    req.inputs = bindings;
+
+    auto* dst = ctx.opt_mmap_ion ? static_cast<uint8_t*>(cache.dyn_cmd_ion.map()) : nullptr;
+    for (uint32_t c = 0; c < nc; ++c) {
+        const auto& core = cmd.core(c);
+        const size_t bdc_off = static_cast<size_t>(2u * c) * stride;
+        const size_t gdma_off = static_cast<size_t>(2u * c + 1u) * stride;
+        req.bdc_cmd_addrs[c] = base + bdc_off;
+        req.gdma_cmd_addrs[c] = base + gdma_off;
+        req.cmd_groups[c].push_back({
+            static_cast<int32_t>(core.bdc_cmd_count()), static_cast<int32_t>(core.gdma_cmd_count()),
+            static_cast<uint32_t>(core.bdc_size()), static_cast<uint32_t>(core.gdma_size())});
+        if (dst) {
+            if (core.bdc_size()) {
+                std::memcpy(dst + bdc_off, core.bdc_data(), core.bdc_size());
+                cache.dyn_cmd_ion.flush(bdc_off, align_up_sz(core.bdc_size(), 64u));
+            }
+            if (core.gdma_size()) {
+                std::memcpy(dst + gdma_off, core.gdma_data(), core.gdma_size());
+                cache.dyn_cmd_ion.flush(gdma_off, align_up_sz(core.gdma_size(), 64u));
+            }
+        } else {
+            if (core.bdc_size()) cache.dyn_cmd_ion.upload(core.bdc_data(), core.bdc_size(), bdc_off);
+            if (core.gdma_size()) cache.dyn_cmd_ion.upload(core.gdma_data(), core.gdma_size(), gdma_off);
+        }
+    }
+    if (dst) cache.dyn_cmd_ion.unmap();
+
+    rt.launch_sync(req);
+    ctx.stats.multi_fullnet_launches++;
+}
+
 } // namespace
 
 ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGraph& g) {
@@ -1510,8 +1569,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             }
             if (cmd.core(0).bdc_cmd_count() > 0 || cmd.core(0).gdma_cmd_count() > 0) {
                 cmd.finalize();
-                auto prog = detail::StaticProgram::upload(rt, cmd, ctx.opt_mmap_ion);
-                launch_program(ctx, rt, prog, make_bindings(false, false));
+                launch_dynamic_cmd(ctx, rt, *aux->shared_plans, cmd, make_bindings(false, false));
             }
         }
     }
@@ -1566,8 +1624,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
                 MultiCoreCmdBuffer cmd(rt.topology());
                 emit_seg(cmd);
                 cmd.finalize();
-                auto prog = detail::StaticProgram::upload(rt, cmd, ctx.opt_mmap_ion);
-                launch_program(ctx, rt, prog, base_bindings);
+                launch_dynamic_cmd(ctx, rt, *aux->shared_plans, cmd, base_bindings);
             }
         }
     } else {
@@ -1578,28 +1635,17 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             const auto& v = g.visits[vi];
             const auto& va = aux->visits[vi];
             const auto& vb = vbinds[vi];
-            const auto& dom = domains[vb.domain_idx];
 
             // Part A: Attention + Pre-FFN + FP32 Sigmoid Router -> Tag 11
-            auto emit_a = [&](MultiCoreCmdBuffer& cmd) {
+            // Prefill kv_bucket advances on every chunk, so use the fixed-slot reusable dynamic
+            // command buffer instead of allocating one-shot cached StaticPrograms per (vi, kv_bucket).
+            {
+                MultiCoreCmdBuffer cmd_a(rt.topology());
                 uint16_t msg = 0x18;
-                emit_visit_pre_moe(cmd, wtable, g, *aux, sc, domains, vbinds,
+                emit_visit_pre_moe(cmd_a, wtable, g, *aux, sc, domains, vbinds,
                                    tau_dyn_off, vi, M, /*onchip_moe_decode=*/false, msg);
-            };
-            if (dom.single_shifted_write) {
-                BackendContext::SparseKey key = {
-                    0x4C4F4F5050524501ULL, g.structural_hash, topo_id,
-                    vi, M, dom.kv_bucket, v.conv_rs_head, v.conv_n_seqs, v.conv_n_seq_tokens,
-                    0, 0, 0
-                };
-                auto prog = get_or_build(key, emit_a);
-                launch_program(ctx, rt, *prog, base_bindings);
-            } else {
-                MultiCoreCmdBuffer cmd(rt.topology());
-                emit_a(cmd);
-                cmd.finalize();
-                auto prog = detail::StaticProgram::upload(rt, cmd, ctx.opt_mmap_ion);
-                launch_program(ctx, rt, prog, base_bindings);
+                cmd_a.finalize();
+                launch_dynamic_cmd(ctx, rt, *aux->shared_plans, cmd_a, base_bindings);
             }
 
             // Host Top-K routing from FP32 sigmoid probs on Tag 11
@@ -1616,7 +1662,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
 
             MoeRouteResult route = moe_route_tokens(
                 router_probs.data(), M, rp, /*scores_are_probs=*/true,
-                va.has_exp_probs_b ? va.exp_probs_b_host.data() : nullptr, /*max_bucket_tm=*/16u);
+                va.has_exp_probs_b ? va.exp_probs_b_host.data() : nullptr, /*max_bucket_tm=*/128u);
             ctx.neuron_ion.upload(route.gather_tok.data(), route.gather_tok.size() * sizeof(uint32_t),
                                   static_cast<size_t>(sc.gather_tok));
             ctx.rope_mask_ion.upload(route.expert_weights.data(), route.expert_weights.size() * sizeof(float),
@@ -1627,8 +1673,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             uint16_t msg = 0x18;
             emit_visit_post_moe_prefill(cmd_b, wtable, g, *aux, sc, vb, vi, M, route, routing_w_dyn_off, msg);
             cmd_b.finalize();
-            auto prog_b = detail::StaticProgram::upload(rt, cmd_b, ctx.opt_mmap_ion);
-            launch_program(ctx, rt, prog_b, base_bindings);
+            launch_dynamic_cmd(ctx, rt, *aux->shared_plans, cmd_b, base_bindings);
         }
     }
 
