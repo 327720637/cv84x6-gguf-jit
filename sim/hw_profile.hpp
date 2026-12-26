@@ -449,6 +449,12 @@ struct InterconnectProfile {
             return interp_curve_us(pingpong ? c2c_ar_pp_us : c2c_ar_nopp_us, bytes);
         }
         if (is_switch_topology) {
+            if (bytes <= 32768u) {
+                // 4-chip Switch small-packet 2-step Butterfly (Recursive Doubling) with L2 residency:
+                // Step 0: (0<->1, 2<->3) Add; Step 1: (0<->2, 1<->3) Add -> strictly 2 non-blocking hops.
+                const double step_bf = interp_curve_us(c2c_ar_pp_us, bytes) + switch_hop_overhead_us;
+                return 2.0 * step_bf;
+            }
             // 4-chip Switch Ring Reduce-Scatter (3 steps of N/4) + AllGather (3 steps of N/4):
             // 6 non-blocking 1-hop ring steps, total volume = 2*(N-1)/N = 1.5x payload per port.
             const size_t slice_b = bytes / n_chips + (bytes % n_chips != 0);
@@ -458,8 +464,15 @@ struct InterconnectProfile {
                                    switch_hop_overhead_us;
             return static_cast<double>(n_chips - 1u) * (step_rs + step_ag);
         }
-        // 4-chip Cascade Meet-in-the-Middle 3-stage AllReduce (0->1 & 3->2, 1<->2, 1->0 & 2->3):
-        // Strictly 1-hop adjacent links with zero multi-flow link contention per stage!
+        // 4-chip Cascade: full-duplex 3-link Block-Pipelined (2N+1 rounds) for large payloads (>32 KiB)
+        // when pingpong is active, or 3-stage Meet-in-the-Middle for small/unpipelined payloads.
+        if (pingpong && bytes > 32768u) {
+            const size_t chunk_b = std::min<size_t>(524288u, std::max<size_t>(32768u, (bytes + 7u) / 8u));
+            const size_t n_chunks = (bytes + chunk_b - 1u) / chunk_b;
+            const double r_chunk = interp_curve_us(c2c_ar_pp_us, chunk_b);
+            const double b_chunk = interp_curve_us(c2c_sr_pp_us, chunk_b);
+            return static_cast<double>(2u * n_chunks) * r_chunk + b_chunk;
+        }
         const double stage_reduce = interp_curve_us(pingpong ? c2c_ar_pp_us : c2c_ar_nopp_us, bytes);
         const double stage_bcast  = interp_curve_us(pingpong ? c2c_sr_pp_us : c2c_sr_nopp_us, bytes);
         return 2.0 * stage_reduce + stage_bcast;

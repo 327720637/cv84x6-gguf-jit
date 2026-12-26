@@ -2453,31 +2453,68 @@ std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
         const size_t p1_kb = packed.plane1_k_bytes();
         const uint8_t* p0_base = packed.weights.data();
         const uint8_t* p1_base = packed.weights.data() + packed.plane1_byte_offset();
-        const uint32_t nb = packed.K / 256u;
-        for (uint32_t n = 0; n < packed.N; ++n) {
-            const uint8_t* wlo = p0_base + static_cast<size_t>(n) * p0_kb;
-            const uint8_t* whi = p1_base + static_cast<size_t>(n) * p1_kb;
-            const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;
-            float* orow = out.data() + static_cast<size_t>(n) * packed.K;
-            for (uint32_t bk = 0; bk < nb; ++bk) {
-                const uint8_t* qs = wlo + bk * 128u;
-                const uint8_t* qh = whi + bk * 32u;
-                for (int j = 0; j < 4; ++j) {
-                    const uint32_t g0 = bk * 8u + static_cast<uint32_t>(2 * j);
-                    const uint32_t g1 = g0 + 1u;
-                    float zp0 = bf16_to_f32(static_cast<uint16_t>(qrow[g0] & 0xFFFFu));
-                    float sc0 = bf16_to_f32(static_cast<uint16_t>((qrow[g0] >> 16) & 0xFFFFu));
-                    float zp1 = bf16_to_f32(static_cast<uint16_t>(qrow[g1] & 0xFFFFu));
-                    float sc1 = bf16_to_f32(static_cast<uint16_t>((qrow[g1] >> 16) & 0xFFFFu));
-                    for (int l = 0; l < 32; ++l) {
-                        uint8_t q_lo = static_cast<uint8_t>((qs[j * 32 + l] & 0x0Fu) |
-                                                            (((qh[l] >> (2 * j)) & 1u) << 4));
-                        uint8_t q_hi = static_cast<uint8_t>(((qs[j * 32 + l] >> 4) & 0x0Fu) |
-                                                            (((qh[l] >> (2 * j + 1)) & 1u) << 4));
-                        float d0 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_lo) - zp0));
-                        float d1 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_hi) - zp1));
-                        orow[bk * 256u + j * 64u + l] = bf16_to_f32(f32_to_bf16(d0 * sc0));
-                        orow[bk * 256u + j * 64u + 32u + l] = bf16_to_f32(f32_to_bf16(d1 * sc1));
+        if ((packed.K % 256u) == 0) {
+            const uint32_t nb = packed.K / 256u;
+            for (uint32_t n = 0; n < packed.N; ++n) {
+                const uint8_t* wlo = p0_base + static_cast<size_t>(n) * p0_kb;
+                const uint8_t* whi = p1_base + static_cast<size_t>(n) * p1_kb;
+                const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;
+                float* orow = out.data() + static_cast<size_t>(n) * packed.K;
+                for (uint32_t bk = 0; bk < nb; ++bk) {
+                    const uint8_t* qs = wlo + bk * 128u;
+                    const uint8_t* qh = whi + bk * 32u;
+                    for (int j = 0; j < 4; ++j) {
+                        const uint32_t g0 = bk * 8u + static_cast<uint32_t>(2 * j);
+                        const uint32_t g1 = g0 + 1u;
+                        float zp0 = bf16_to_f32(static_cast<uint16_t>(qrow[g0] & 0xFFFFu));
+                        float sc0 = bf16_to_f32(static_cast<uint16_t>((qrow[g0] >> 16) & 0xFFFFu));
+                        float zp1 = bf16_to_f32(static_cast<uint16_t>(qrow[g1] & 0xFFFFu));
+                        float sc1 = bf16_to_f32(static_cast<uint16_t>((qrow[g1] >> 16) & 0xFFFFu));
+                        for (int l = 0; l < 32; ++l) {
+                            uint8_t q_lo = static_cast<uint8_t>((qs[j * 32 + l] & 0x0Fu) |
+                                                                (((qh[l] >> (2 * j)) & 1u) << 4));
+                            uint8_t q_hi = static_cast<uint8_t>(((qs[j * 32 + l] >> 4) & 0x0Fu) |
+                                                                (((qh[l] >> (2 * j + 1)) & 1u) << 4));
+                            float d0 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_lo) - zp0));
+                            float d1 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_hi) - zp1));
+                            orow[bk * 256u + j * 64u + l] = bf16_to_f32(f32_to_bf16(d0 * sc0));
+                            orow[bk * 256u + j * 64u + 32u + l] = bf16_to_f32(f32_to_bf16(d1 * sc1));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Sub-superblock W5-g32 layout (K % 256 == 128): 128-element half-blocks with
+            // 64B qs + 16B nibble-packed qh (low nibble = l in 0..15, high nibble = l in 16..31).
+            const uint32_t nh = packed.K / 128u;
+            for (uint32_t n = 0; n < packed.N; ++n) {
+                const uint8_t* wlo = p0_base + static_cast<size_t>(n) * p0_kb;
+                const uint8_t* whi = p1_base + static_cast<size_t>(n) * p1_kb;
+                const uint32_t* qrow = packed.scale_zp.data() + static_cast<size_t>(n) * ng;
+                float* orow = out.data() + static_cast<size_t>(n) * packed.K;
+                for (uint32_t hb = 0; hb < nh; ++hb) {
+                    const uint8_t* qs = wlo + hb * 64u;
+                    const uint8_t* qh = whi + hb * 16u;
+                    for (uint32_t j = 0; j < 2u; ++j) {
+                        const uint32_t g0 = hb * 4u + 2u * j;
+                        const uint32_t g1 = g0 + 1u;
+                        float zp0 = bf16_to_f32(static_cast<uint16_t>(qrow[g0] & 0xFFFFu));
+                        float sc0 = bf16_to_f32(static_cast<uint16_t>((qrow[g0] >> 16) & 0xFFFFu));
+                        float zp1 = bf16_to_f32(static_cast<uint16_t>(qrow[g1] & 0xFFFFu));
+                        float sc1 = bf16_to_f32(static_cast<uint16_t>((qrow[g1] >> 16) & 0xFFFFu));
+                        for (uint32_t l = 0; l < 32u; ++l) {
+                            const uint8_t hb_byte = qh[l & 15u];
+                            const uint8_t hi_nib = (l < 16u) ? (hb_byte & 0x0Fu)
+                                                             : static_cast<uint8_t>((hb_byte >> 4u) & 0x0Fu);
+                            uint8_t q_lo = static_cast<uint8_t>((qs[j * 32u + l] & 0x0Fu) |
+                                                                (((hi_nib >> (2u * j)) & 1u) << 4u));
+                            uint8_t q_hi = static_cast<uint8_t>(((qs[j * 32u + l] >> 4u) & 0x0Fu) |
+                                                                (((hi_nib >> (2u * j + 1u)) & 1u) << 4u));
+                            float d0 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_lo) - zp0));
+                            float d1 = bf16_to_f32(f32_to_bf16(static_cast<float>(q_hi) - zp1));
+                            orow[hb * 128u + j * 64u + l] = bf16_to_f32(f32_to_bf16(d0 * sc0));
+                            orow[hb * 128u + j * 64u + 32u + l] = bf16_to_f32(f32_to_bf16(d1 * sc1));
+                        }
                     }
                 }
             }
@@ -2490,7 +2527,7 @@ std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
         const size_t p1_kb = packed.plane1_k_bytes();
         const uint8_t* p0_base = packed.weights.data();
         const uint8_t* p1_base = packed.weights.data() + packed.plane1_byte_offset();
-        const uint32_t nb = packed.K / 256u;
+        const uint32_t nh = packed.K / 128u;
         for (uint32_t n = 0; n < packed.N; ++n) {
             const uint8_t* wlo = p0_base + static_cast<size_t>(n) * p0_kb;
             const uint8_t* whi = p1_base + static_cast<size_t>(n) * p1_kb;
@@ -2501,25 +2538,23 @@ std::vector<float> simulate_dq2_to_f32(const Dq2PackedWeight& packed) {
                 uint16_t b = static_cast<uint16_t>((g16 & 1u) ? (word >> 16) : (word & 0xFFFFu));
                 return bf16_to_f32(b);
             };
-            for (uint32_t bk = 0; bk < nb; ++bk) {
-                for (uint32_t h = 0; h < 2u; ++h) {
-                    const uint8_t* ql = wlo + bk * 128u + h * 64u;
-                    const uint8_t* qh = whi + bk * 64u + h * 32u;
-                    const uint32_t base_k = bk * 256u + h * 128u;
-                    for (uint32_t l = 0; l < 32u; ++l) {
-                        int q0 = static_cast<int>((ql[l] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
-                        int q1 = static_cast<int>((ql[l + 32u] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
-                        int q2 = static_cast<int>(((ql[l] >> 4) & 0x0Fu) | (((qh[l] >> 4) & 3u) << 4)) - 32;
-                        int q3 = static_cast<int>(((ql[l + 32u] >> 4) & 0x0Fu) | (((qh[l] >> 6) & 3u) << 4)) - 32;
-                        auto apply = [&](uint32_t k, int q) {
-                            float qf = bf16_to_f32(f32_to_bf16(static_cast<float>(q)));
-                            orow[k] = bf16_to_f32(f32_to_bf16(qf * get_sc16(k / 16u)));
-                        };
-                        apply(base_k + l, q0);
-                        apply(base_k + 32u + l, q1);
-                        apply(base_k + 64u + l, q2);
-                        apply(base_k + 96u + l, q3);
-                    }
+            for (uint32_t hb = 0; hb < nh; ++hb) {
+                const uint8_t* ql = wlo + hb * 64u;
+                const uint8_t* qh = whi + hb * 32u;
+                const uint32_t base_k = hb * 128u;
+                for (uint32_t l = 0; l < 32u; ++l) {
+                    int q0 = static_cast<int>((ql[l] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    int q1 = static_cast<int>((ql[l + 32u] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    int q2 = static_cast<int>(((ql[l] >> 4) & 0x0Fu) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    int q3 = static_cast<int>(((ql[l + 32u] >> 4) & 0x0Fu) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    auto apply = [&](uint32_t k, int q) {
+                        float qf = bf16_to_f32(f32_to_bf16(static_cast<float>(q)));
+                        orow[k] = bf16_to_f32(f32_to_bf16(qf * get_sc16(k / 16u)));
+                    };
+                    apply(base_k + l, q0);
+                    apply(base_k + 32u + l, q1);
+                    apply(base_k + 64u + l, q2);
+                    apply(base_k + 96u + l, q3);
                 }
             }
         }
