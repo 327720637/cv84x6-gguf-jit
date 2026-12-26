@@ -41,12 +41,12 @@ struct PpC2cTransferEntry {
     detail::StaticProgram prog[2];
 };
 
-// Persistent 2-stage async ping-pong + inter-ubatch pipeline owned by BackendContext::pp_async_state.
+// Persistent N-stage (N=2, 4, ...) async ping-pong + inter-ubatch pipeline owned by BackendContext::pp_async_state.
 // Thread safety contract:
-//   - Main thread (Rank 0) owns sc0, stage_out_ions[0..1], and submits Stage 1 work packets.
-//   - Transfer thread owns DeviceLink::copy_d2d from sc0.stage_out[slot] -> sc1.stage_in[slot].
-//   - Stage 1 thread owns sc1 exclusively while any task is in flight.
-//   - drain() waits for all in-flight tasks across both threads and rethrows any captured error.
+//   - Main thread (Rank 0) owns sc[0], stage_out_ions[0][0..1], and submits N-stage work packets.
+//   - Transfer thread `hop` owns DeviceLink::copy_d2d from sc[hop].stage_out[slot] -> sc[hop+1].stage_in[slot].
+//   - Stage thread `r - 1` owns sc[r] exclusively while any task is in flight (r = 1 .. N-1).
+//   - drain() waits for all in-flight tasks across all hops and stages and rethrows any captured error.
 class PpAsyncPipeline {
 public:
     PpAsyncPipeline(BackendContext& parent, MultiDeviceGroup& group);
@@ -55,21 +55,25 @@ public:
     PpAsyncPipeline(const PpAsyncPipeline&) = delete;
     PpAsyncPipeline& operator=(const PpAsyncPipeline&) = delete;
 
-    // Ensure double-buffered staging ION on Rank 0 (stage_out) and Rank 1 (stage_in) >= bytes.
+    // Ensure double-buffered staging ION on ranks 0..N-2 (stage_out) and ranks 1..N-1 (stage_in) >= bytes.
     // Drains only if reallocation is actually needed (steady state: zero overhead!).
     void ensure_handoff_capacity(size_t bytes);
 
-    // Acquire next ping-pong slot (0/1) for Stage 0 output copy (waits only if xfer still holds slot).
+    // Acquire next ping-pong slot (0/1) for Stage 0 output copy (waits only if xfer[0] still holds slot).
     uint32_t acquire_out_slot();
 
-    // Submit a completed Stage 0 output in sc0's stage_out[slot] for async transfer + Stage 1 exec.
+    // Submit a completed Stage 0 output in sc0's stage_out[slot] for N-stage async execution.
+    // `stage_fns` has size == n_ranks - 1 (stage_fns[r - 1] executes rank r).
+    void submit_handoff(uint32_t slot, size_t bytes, std::vector<std::function<void()>> stage_fns);
+
+    // Convenience 2-stage overload (N == 2).
     void submit_handoff(uint32_t slot, size_t bytes, std::function<void()> stage1_fn);
 
-    // Wait for all queued transfers and Stage 1 jobs to complete. Rethrows first captured exception.
+    // Wait for all queued transfers and downstream stage jobs to complete. Rethrows first captured exception.
     void drain();
 
     bool has_inflight() const noexcept {
-        return inflight_tasks_.load(std::memory_order_acquire) > 0u;
+        return sched_.has_inflight();
     }
 
     // Register / consume deferred logits materialization for the most recently submitted async ubatch.
@@ -85,55 +89,21 @@ public:
                          size_t bytes);
 
     // Timing stats for CV84X6_PP_PROFILE=1
-    std::atomic<uint64_t> xfer_us_total{0};
-    std::atomic<uint64_t> xfer_count{0};
-    std::atomic<uint64_t> stage1_us_total{0};
-    std::atomic<uint64_t> stage1_count{0};
+    uint64_t xfer_us_total() const noexcept { return sched_.xfer_us_total.load(std::memory_order_relaxed); }
+    uint64_t xfer_count() const noexcept { return sched_.xfer_count.load(std::memory_order_relaxed); }
+    uint64_t stage_us_total() const noexcept { return sched_.stage_us_total.load(std::memory_order_relaxed); }
+    uint64_t stage_count() const noexcept { return sched_.stage_count.load(std::memory_order_relaxed); }
 
 private:
-    struct XferItem {
-        uint32_t slot = 0;
-        size_t bytes = 0;
-        std::function<void()> stage1_fn;
-    };
-    struct Stage1Item {
-        uint32_t slot = 0;
-        std::function<void()> stage1_fn;
-    };
-
-    void start_workers_locked();
-    void xfer_loop();
-    void stage1_loop();
-
     BackendContext& parent_;
     MultiDeviceGroup& group_;
+    PpAsyncScheduler sched_;
 
-    std::mutex mu_;
-    std::condition_variable cv_out_free_;
-    std::condition_variable cv_in_free_;
-    std::condition_variable cv_xfer_;
-    std::condition_variable cv_stage1_;
-    std::condition_variable cv_drain_;
-
-    bool started_ = false;
-    bool stop_ = false;
-    bool slot_out_busy_[2] = {false, false};
-    bool slot_in_busy_[2] = {false, false};
-    uint32_t next_slot_ = 0;
     size_t allocated_cap_ = 0;
-    std::atomic<size_t> inflight_tasks_{0};
 
-    static constexpr uint32_t kTailSlot = UINT32_MAX;
-
-    std::deque<XferItem> xfer_q_;
-    std::deque<Stage1Item> stage1_q_;
-    std::exception_ptr err_;
-
+    std::mutex logits_mu_;
     const ggml_tensor* pending_logits_tensor_ = nullptr;
     AsyncLogitsFn pending_logits_fn_;
-
-    std::thread xfer_thr_;
-    std::thread stage1_thr_;
 
     std::mutex c2c_mu_;
     std::unordered_map<uint64_t, PpC2cTransferEntry> c2c_cache_;
@@ -142,7 +112,26 @@ private:
 // Obtain (or lazily create & register drain hook for) the parent BackendContext's PpAsyncPipeline.
 PpAsyncPipeline& ensure_pp_async_pipeline(BackendContext& ctx, MultiDeviceGroup& group);
 
-// Native HC + QSA + PLE PP=2 execution (Decode M<=8 + Micro-batched & Inter-ubatch Async Prefill M>8).
+// Stage-output intra-device copy helper: matches DeviceLink's HostStaging tile granularity
+// when neither hop endpoint supports ION mmap so multi-MiB handoffs stay 1:1 pipelined.
+inline void copy_pp_stage_out_for_hop(IonBuffer& out_buf,
+                                      const IonBuffer& neuron_ion,
+                                      size_t src_off,
+                                      size_t bytes,
+                                      bool dst_supports_mmap,
+                                      bool force_host_xfer) {
+    const bool host_staging_hop = force_host_xfer || (!out_buf.supports_mmap() && !dst_supports_mmap);
+    if (!host_staging_hop || bytes <= DeviceLink::kStagingChunkBytes) {
+        out_buf.copy_from(neuron_ion, 0, src_off, bytes);
+        return;
+    }
+    for (size_t off = 0; off < bytes; off += DeviceLink::kStagingChunkBytes) {
+        const size_t chunk = std::min(DeviceLink::kStagingChunkBytes, bytes - off);
+        out_buf.copy_from(neuron_ion, off, src_off + off, chunk);
+    }
+}
+
+// Native HC + QSA + PLE PP=2/4 execution (Decode M<=8 + Micro-batched & Inter-ubatch Async Prefill M>8).
 ggml_status execute_multi_pp_hc(BackendContext& ctx,
                                 MultiDeviceGroup& group,
                                 const MatchedLlmGraph& g,

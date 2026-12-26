@@ -1046,6 +1046,107 @@ TEST_CASE(gdn_wy_scratch_overlap_and_unconditional_refresh) {
     ASSERT_EQ(std::memcmp(shared_scratch.data() + wy11, expected_wy.data(), expected_wy.size()), 0);
 }
 
+TEST_CASE(ddr_bf16_zero_fill_and_qsa_mask_bf16_to_f32_expand_isa_valid) {
+    // Verify 4-core DDR BF16 zero-fill (DmaGeneralDesc fill_constant_en=1) and
+    // 4-core tiled BF16->FP32 mask expansion (sDMA_tensor + ArEuType::Cast)
+    // emit valid hardware descriptors across 1/2/4-core topologies, and verify
+    // BF16 QSA mask packing preserves exact visible (0.0f) and masked (<-1e8f) semantics.
+    auto f32_to_bf16 = [](float v) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &v, sizeof(u));
+        return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+    };
+    auto bf16_to_f32 = [](uint16_t b) -> float {
+        uint32_t u = static_cast<uint32_t>(b) << 16;
+        float v = 0.0f;
+        std::memcpy(&v, &u, sizeof(v));
+        return v;
+    };
+
+    const uint16_t vis_bf16 = f32_to_bf16(0.0f);
+    const uint16_t mask_bf16 = f32_to_bf16(-1e9f);
+    ASSERT_EQ(vis_bf16, uint16_t(0x0000u));
+    ASSERT_EQ(bf16_to_f32(vis_bf16), 0.0f);
+    ASSERT_TRUE(bf16_to_f32(mask_bf16) < -9e8f);
+    ASSERT_EQ(std::exp(bf16_to_f32(mask_bf16)), 0.0f);
+
+    for (const auto& topo : all_topologies()) {
+        MultiCoreCmdBuffer cmd(topo);
+        const uint32_t nc = cmd.num_cores();
+        const uint32_t n_elems = 2048u * 64u; // 131072 elems
+
+        // 1. Multi-core DDR BF16 zero-fill via DmaGeneralDesc
+        const uint32_t q = n_elems / nc;
+        const uint32_t rem = n_elems % nc;
+        for (uint32_t c = 0; c < nc; ++c) {
+            const uint32_t cnt = q + (c < rem ? 1u : 0u);
+            if (cnt == 0u) continue;
+            const uint32_t local_elem = c * q + std::min(c, rem);
+            DmaGeneralDesc dg;
+            dg.fill_constant_en = 1;
+            dg.constant_value = 0;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.dst_addr = make_tagged_addr(kTagRopeMask, static_cast<uint64_t>(local_elem) * 2ULL);
+            cmd.core(c).emit_dma_general(dg);
+        }
+        cmd.emit_all_cores_barrier(0x18);
+
+        // 2. Multi-core tiled BF16->FP32 cast (rows=64 lanes, cols=tile_blocks)
+        const uint32_t total_blocks = n_elems / kNpuNum;
+        constexpr uint32_t kMaxTileBlocks = 512u;
+        uint32_t peak_lmem = 0u;
+        for (uint32_t c = 0; c < nc; ++c) {
+            const uint32_t b0 = (total_blocks * c) / nc;
+            const uint32_t b1 = (total_blocks * (c + 1u)) / nc;
+            auto& st = cmd.core(c);
+            for (uint32_t b = b0; b < b1; b += kMaxTileBlocks) {
+                const uint32_t cols = std::min(kMaxTileBlocks, b1 - b);
+                const uint32_t w_eu_bf16 = align_up(cols, kEuBytes / 2u);
+                const uint32_t w_eu_f32 = align_up(cols, kEuBytes / 4u);
+                const uint32_t l_bf16 = 0u;
+                const uint32_t l_f32 = align_up(w_eu_bf16 * 2u, kEuBytes);
+                peak_lmem = std::max(peak_lmem, l_f32 + w_eu_f32 * 4u);
+                const uint64_t elem_base = static_cast<uint64_t>(b) * kNpuNum;
+
+                DmaTensorDesc ld;
+                ld.stride_enable = 1;
+                ld.src_data_format = DmaFormat::Bf16;
+                ld.src_nsize = 1; ld.src_csize = kNpuNum; ld.src_hsize = 1; ld.src_wsize = static_cast<uint16_t>(cols);
+                ld.src_nstride = kNpuNum * cols; ld.src_cstride = cols; ld.src_hstride = cols; ld.src_wstride = 1;
+                ld.dst_nsize = 1; ld.dst_csize = kNpuNum; ld.dst_hsize = 1; ld.dst_wsize = static_cast<uint16_t>(cols);
+                ld.dst_nstride = w_eu_bf16; ld.dst_cstride = w_eu_bf16; ld.dst_hstride = w_eu_bf16; ld.dst_wstride = 1;
+                ld.src_addr = make_tagged_addr(kTagRopeMask, 65536ULL + elem_base * 2ULL);
+                ld.dst_addr = make_lmem_dma_addr(l_bf16);
+                st.emit_dma_tensor(ld);
+
+                ArDesc cast;
+                cast.tsk_eu_typ = ArEuType::Cast;
+                cast.tsk_opd_num = 1;
+                cast.opt_res0_prec = TiuPrec::Fp32;
+                cast.opt_opd0_prec = TiuPrec::Bf16;
+                cast.res0_n = 1; cast.res0_c = kNpuNum; cast.res0_w = static_cast<uint16_t>(cols);
+                cast.res0_addr = l_f32;
+                cast.opd0_addr = l_bf16;
+                st.emit_ar(cast);
+
+                DmaTensorDesc sv;
+                sv.stride_enable = 1;
+                sv.src_data_format = DmaFormat::Fp32;
+                sv.src_nsize = 1; sv.src_csize = kNpuNum; sv.src_hsize = 1; sv.src_wsize = static_cast<uint16_t>(cols);
+                sv.src_nstride = w_eu_f32; sv.src_cstride = w_eu_f32; sv.src_hstride = w_eu_f32; sv.src_wstride = 1;
+                sv.dst_nsize = 1; sv.dst_csize = kNpuNum; sv.dst_hsize = 1; sv.dst_wsize = static_cast<uint16_t>(cols);
+                sv.dst_nstride = kNpuNum * cols; sv.dst_cstride = cols; sv.dst_hstride = cols; sv.dst_wstride = 1;
+                sv.src_addr = make_lmem_dma_addr(l_f32);
+                sv.dst_addr = make_tagged_addr(kTagRopeMask, elem_base * 4ULL);
+                st.emit_dma_tensor(sv);
+            }
+        }
+        cmd.emit_all_cores_barrier(0x19);
+        verify_cmd_valid(cmd, peak_lmem);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_qwen4_primitives");
 }
