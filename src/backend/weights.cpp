@@ -26,6 +26,7 @@ bool map_ggml_quant_type(ggml_type tp, GgmlType& out) {
         case GGML_TYPE_IQ4_NL: out = GgmlType::IQ4_NL; return true;
         case GGML_TYPE_IQ4_XS: out = GgmlType::IQ4_XS; return true;
         case GGML_TYPE_MXFP4: out = GgmlType::MXFP4; return true;
+        case GGML_TYPE_NVFP4: out = GgmlType::NVFP4; return true;
         default: return false;
     }
 }
@@ -38,6 +39,9 @@ bool is_repackable_weight(const ggml_tensor* t) {
     const uint64_t K = static_cast<uint64_t>(t->ne[0]);
     const uint64_t N = static_cast<uint64_t>(t->ne[1]);
     if (N == 0 || K == 0 || (K % 32u) != 0) return false;
+    if (gt == GgmlType::NVFP4 && (K % 64u) != 0) {
+        return false;
+    }
     if ((gt == GgmlType::Q5_K || gt == GgmlType::Q6_K) && (K % 128u) != 0) {
         return false;
     }
@@ -49,7 +53,7 @@ bool is_repackable_weight(const ggml_tensor* t) {
 }
 
 inline uint16_t sym_zp_for_ggml_type(ggml_type t) {
-    if (t == GGML_TYPE_MXFP4) return kSymZpMxfp4;
+    if (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) return kSymZpMxfp4;
     if (env_flag("CV84X6_DISABLE_SYM_SCALE_2B")) return 0;
     if (t == GGML_TYPE_Q4_0) return kSymZpQ4_0;
     if (t == GGML_TYPE_Q8_0) return kSymZpQ8_0;
@@ -69,6 +73,11 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
         case GGML_TYPE_Q4_1:
         case GGML_TYPE_IQ3_S:
         case GGML_TYPE_MXFP4:
+            out_bits = 4u;
+            out_w_bytes = N * (K / 2u);
+            break;
+        case GGML_TYPE_NVFP4:
+            out_group_size = 16u;
             out_bits = 4u;
             out_w_bytes = N * (K / 2u);
             break;
@@ -257,6 +266,47 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
             info.gguf_dims = {K, nr};
             info.nbytes = nr * row_bytes;
             info.data = src + ((e * N + slice * slice_rows) + r) * row_bytes;
+            if (type == GgmlType::NVFP4) {
+                const size_t p0 = K / 2u;
+                const size_t nb64 = K / 64u;
+                const size_t ng_row = K / 16u;
+                const size_t qb = ng_row * sizeof(uint16_t);
+                const size_t off = e * meta.expert_stride;
+                const size_t w0 = sliced ? sl.w0_base + slice * sl.w0_slice_stride + e * sl.w0_exp_stride
+                                         : base + off;
+                const size_t q = sliced ? sl.q_base + slice * sl.q_slice_stride + e * sl.q_exp_stride
+                                        : meta.q_offset + off;
+                const uint8_t* sp = info.data;
+                if (sliced && sl.lane_major) {
+                    const size_t n_per_lane = sl.slice_n / kNpuNum;
+                    for (uint32_t i = 0; i < nr; ++i) {
+                        const uint32_t row = r + i;
+                        const size_t lm_idx = (row % kNpuNum) * n_per_lane + (row / kNpuNum);
+                        uint8_t* dst_w = dst + w0 + lm_idx * p0;
+                        uint16_t* dst_s = reinterpret_cast<uint16_t*>(dst + q + lm_idx * qb);
+                        const uint8_t* sp_row = sp + static_cast<size_t>(i) * nb64 * 36u;
+                        for (size_t b = 0; b < nb64; ++b) {
+                            const uint8_t* blk = sp_row + b * 36u;
+                            for (size_t s = 0; s < 4u; ++s) {
+                                dst_s[b * 4u + s] = f32_to_bf16(ue4m3_to_fp32_half(blk[s]));
+                            }
+                            std::memcpy(dst_w + b * 32u, blk + 4u, 32u);
+                        }
+                    }
+                } else {
+                    uint8_t* dst_w = dst + w0 + r * p0;
+                    uint16_t* dst_s = reinterpret_cast<uint16_t*>(dst + q + r * qb);
+                    const size_t total_blks = static_cast<size_t>(nr) * nb64;
+                    for (size_t b = 0; b < total_blks; ++b) {
+                        const uint8_t* blk = sp + b * 36u;
+                        for (size_t s = 0; s < 4u; ++s) {
+                            dst_s[b * 4u + s] = f32_to_bf16(ue4m3_to_fp32_half(blk[s]));
+                        }
+                        std::memcpy(dst_w + b * 32u, blk + 4u, 32u);
+                    }
+                }
+                continue;
+            }
             if (type == GgmlType::MXFP4) {
                 const size_t p0 = K / 2u;
                 const size_t ng_row = K / 32u;

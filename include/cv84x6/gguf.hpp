@@ -29,6 +29,7 @@ enum class GgmlType : uint32_t {
     IQ4_XS = 23,
     BF16 = 30,
     MXFP4 = 39,
+    NVFP4 = 40,
 };
 
 inline float e8m0_to_fp32_half(uint8_t x) {
@@ -36,6 +37,17 @@ inline float e8m0_to_fp32_half(uint8_t x) {
     float result = 0.0f;
     std::memcpy(&result, &bits, sizeof(float));
     return result;
+}
+
+inline float ue4m3_to_fp32_half(uint8_t x) {
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const uint32_t exp = (x >> 3) & 0xFu;
+    const uint32_t man = x & 0x7u;
+    const float raw = (exp == 0u)
+                          ? static_cast<float>(man) * (1.0f / 512.0f)
+                          : (1.0f + static_cast<float>(man) * 0.125f) *
+                                (static_cast<float>(1u << exp) * (1.0f / 128.0f));
+    return raw * 0.5f;
 }
 
 const char* ggml_type_name(GgmlType t);
@@ -135,6 +147,10 @@ constexpr uint16_t kSymZpMxfp4 = 0x4140u; // bf16(12.0f) for lossless 4-bit MXFP
 
 inline constexpr bool is_mxfp4_weight(uint32_t weight_bits, uint16_t sym_zp_bf16) {
     return weight_bits == 4u && sym_zp_bf16 == kSymZpMxfp4;
+}
+
+inline constexpr bool is_nvfp4_weight(uint32_t weight_bits, uint16_t sym_zp_bf16, uint32_t group_size) {
+    return weight_bits == 4u && sym_zp_bf16 == kSymZpMxfp4 && group_size == 16u;
 }
 
 struct Dq2PackedWeight {
@@ -290,6 +306,9 @@ Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32
 
 // Repack MXFP4 [N, K] -> compact 4-bit + 2B BF16 scale (sym_zp_bf16 = kSymZpMxfp4 = 12.0, 0.5625 B/elem)
 Dq2PackedWeight repack_mxfp4_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack NVFP4 [N, K] -> compact 4-bit + 2B BF16 g=16 scale (sym_zp_bf16 = kSymZpMxfp4, 0.625 B/elem)
+Dq2PackedWeight repack_nvfp4_to_dq2_w4_g16(const uint8_t* raw, uint32_t N, uint32_t K);
 
 // Repack Q3_K [N, K] -> compact 6-bit split-plane (exact g16 BF16 scales + 3-bit signed quants, zero requantization)
 Dq2PackedWeight repack_q3k_to_dq2_w6_g16(const uint8_t* raw, uint32_t N, uint32_t K);

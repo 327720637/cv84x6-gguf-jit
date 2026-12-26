@@ -1427,6 +1427,164 @@ struct MatchedConvTdnnPoolGraph {
 
 bool match_conv_tdnn_pool_graph(const ggml_cgraph* cgraph, MatchedConvTdnnPoolGraph& out);
 
+// ============================================================================
+// Pure-DAG Loop Transformer with Depth-Attention Residuals, ShortConv,
+// Indexed Relative-Position Bias Attention, and SiTU Sparse MoE
+// (Zero model-name hardcoding — matched strictly by op topology & dataflow)
+// ============================================================================
+
+struct MatchedDepthMix {
+    bool active = false;
+    std::vector<int32_t> state_slots;   // Physical activation slot IDs in exact concat order
+    const ggml_tensor* query = nullptr; // [hidden, n_queries] F32
+    uint32_t n_queries = 0;
+    float rms_eps = 1e-6f;
+    float score_scale = 0.0f;
+};
+
+struct MatchedLoopControl {
+    bool active = false;
+    const ggml_tensor* ctrl_down = nullptr;   // [2 * hidden, gate_rank]
+    const ggml_tensor* ctrl_gain = nullptr;   // [gate_rank, hidden]
+    const ggml_tensor* ctrl_forget = nullptr; // [gate_rank, hidden]
+    uint32_t gate_rank = 0;
+    float rms_eps = 1e-6f;
+};
+
+struct MatchedResidualConv {
+    const ggml_tensor* conv_w = nullptr;     // [l_cache, channels] F32
+    const ggml_tensor* dyn_proj_w = nullptr; // Optional [hidden, l_cache * n_dyn_heads]
+    uint32_t channels = 0;
+    uint32_t conv_kernel = 0;
+    uint32_t n_dyn_heads = 0;
+    float out_scale = 0.0f;
+    size_t state_slice_bytes = 0;
+};
+
+struct MatchedLoopVisit {
+    int32_t inp_slot = -1;       // Slot holding inpSA
+    int32_t out_slot = -1;       // Slot written with visit output l_out
+    bool is_swa = true;
+    bool has_tau = false;
+    bool attn_has_residual = true;
+
+    // Recurrent conv state for this visit's cache slot
+    const ggml_tensor* conv_states_all = nullptr;
+    const ggml_tensor* conv_s_copy = nullptr;
+    uint32_t conv_n_seqs = 1;
+    uint32_t conv_n_seq_tokens = 1;
+    uint32_t conv_rs_head = 0;
+    int32_t conv_rs_zero = -1;
+    bool conv_rs_in_place = true;
+
+    // Cross-pass loop messages & 4 low-rank controllers (0=Q, 1=K, 2=V, 3=FFN)
+    MatchedDepthMix loop_msg_mix;
+    std::array<MatchedLoopControl, 4> loop_ctrl;
+
+    // Pre-attention depth mix (inactive on visit 0)
+    MatchedDepthMix attn_res_mix;
+
+    // Pre-attention RMSNorms (SWA: all 3 point to attn_norm; Full: q/k/v_inp_norm)
+    const ggml_tensor* attn_norm_w[3] = {nullptr, nullptr, nullptr};
+    float attn_norm_eps = 1e-6f;
+
+    // Attention projections, L2 clips, sink projection, relative bias
+    const ggml_tensor* wq = nullptr;
+    const ggml_tensor* wk = nullptr;
+    const ggml_tensor* wv = nullptr;
+    const ggml_tensor* wo = nullptr;
+    const ggml_tensor* wqkv_gate = nullptr;
+    const ggml_tensor* attn_q_clip = nullptr;
+    const ggml_tensor* attn_sink_proj = nullptr;
+    const ggml_tensor* attn_rel = nullptr;
+    const ggml_tensor* attn_rel_bias = nullptr;
+    const ggml_tensor* attn_rel_clip = nullptr;
+    float qk_clip = 22.6274166f;
+    float rel_clip = 8.0f;
+    float v_norm_eps = 1e-6f;
+
+    // 4 residual causal short convolutions
+    MatchedResidualConv k_conv;
+    MatchedResidualConv v_conv;
+    MatchedResidualConv attn_post_conv;
+    MatchedResidualConv ffn_post_conv;
+
+    // Attention KV cache, mask, indexed relative bias
+    const ggml_tensor* k_cache = nullptr;
+    const ggml_tensor* v_cache = nullptr;
+    const ggml_tensor* k_cache_view = nullptr;
+    const ggml_tensor* k_idxs = nullptr;
+    const ggml_tensor* v_idxs = nullptr;
+    const ggml_tensor* kq_mask = nullptr;
+    const ggml_tensor* bias_idxs = nullptr;
+    const ggml_tensor* kv_rows = nullptr;
+    uint32_t fa_n_streams = 1;
+    uint32_t fa_n_tps = 1;
+    float attn_scale = 0.0f;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t n_rel = 0;
+    uint32_t rel_extent = 0;
+
+    // Pre-FFN depth mix, RMSNorm, SiTU Sparse MoE
+    MatchedDepthMix ffn_res_mix;
+    const ggml_tensor* ffn_norm_w = nullptr;
+    float ffn_norm_eps = 1e-6f;
+    const ggml_tensor* ffn_gate_inp = nullptr;
+    const ggml_tensor* ffn_exp_probs_b = nullptr;
+    const ggml_tensor* ffn_gate_up_exps = nullptr;
+    const ggml_tensor* ffn_gate_up_scale = nullptr;
+    const ggml_tensor* ffn_down_exps = nullptr;
+    const ggml_tensor* ffn_down_scale = nullptr;
+    uint32_t n_experts = 0;
+    uint32_t top_k = 0;
+    uint32_t ffn_exp_size = 0;
+    float situ_beta = 4.0f;
+    float situ_linear_beta = 25.0f;
+    float expert_weights_scale = 1.0f;
+    float expert_norm_eps = 1e-20f;
+
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedLoopGraph {
+    const ggml_tensor* input_embd = nullptr;
+    bool has_fused_get_rows = false;
+    const ggml_tensor* tok_embd_weight = nullptr;
+    const ggml_tensor* tok_embd_ids = nullptr;
+    const ggml_tensor* tok_norm_w = nullptr;
+    float tok_norm_eps = 1e-6f;
+
+    const ggml_tensor* inp_pos = nullptr;
+    float log_scale_floor = 8192.0f;
+    float log_scale_alpha = 0.1f;
+
+    uint32_t hidden_size = 0;
+    uint32_t M = 0;
+    uint32_t n_outputs = 0;
+    uint32_t n_slots = 0;
+
+    std::vector<MatchedLoopVisit> visits;
+
+    MatchedDepthMix output_res_mix;
+    const ggml_tensor* output_norm_w = nullptr;
+    float output_norm_eps = 1e-6f;
+    const ggml_tensor* output_norm_tensor = nullptr;
+    const ggml_tensor* inp_out_ids = nullptr;
+    const ggml_tensor* lm_head_w = nullptr;
+    const ggml_tensor* logits_tensor = nullptr;
+    float logit_softcap = 0.0f;
+    uint32_t vocab_padded = 0;
+    uint32_t vocab_unpadded = 0;
+
+    int first_node_idx = 0;
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+bool match_loop_transformer_graph(const ggml_cgraph* cgraph, MatchedLoopGraph& out, int max_node_idx = -1);
+
 // Precomputed RoPE inverse frequencies (eliminates per-step std::pow & yarn_corr_dims!)
 struct RopeFreqTable {
     bool valid = false;

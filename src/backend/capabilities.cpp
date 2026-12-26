@@ -173,16 +173,29 @@ bool supports_attention(const ggml_tensor* dst) {
     const auto* k = dst->src[1];
     const auto* v = dst->src[2];
     const auto* mask = dst->src[3];
+    const auto* sinks = dst->src[4];
     const auto* rows = dst->src[5];
+    const auto* bias = dst->src[6];
+    const auto* bias_idxs = dst->src[7];
     if (!q || !k || !v || dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16) ||
         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16)) return false;
-    if (dst->src[4] || dst->src[6] || dst->src[7] ||
-        op_param_f32(dst, 1) != 0.0f || op_param_f32(dst, 2) != 0.0f) return false;
+    if (op_param_f32(dst, 1) != 0.0f || op_param_f32(dst, 2) != 0.0f) return false;
+    if (sinks && (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks) ||
+                  !shape_is(sinks, q->ne[2], 1))) return false;
+    if ((bias != nullptr) != (bias_idxs != nullptr)) return false;
     const int64_t batches = q->ne[3], cols = rows ? rows->ne[0] : k->ne[1];
     if (rows && (!mask || rows->type != GGML_TYPE_I32 || !shape_is(rows, cols, batches))) return false;
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] < cols || mask->ne[1] < q->ne[1] ||
                  ggml_is_empty(mask) || q->ne[2] % mask->ne[2] || batches % mask->ne[3])) return false;
+    if (bias) {
+        if (!mask || !ggml_is_contiguous(mask) || mask->ne[0] != cols || mask->ne[1] != q->ne[1] ||
+            mask->ne[2] != 1 || mask->ne[3] != batches) return false;
+        if (bias->type != GGML_TYPE_F32 || !ggml_is_contiguous(bias) || bias->ne[0] <= 0 ||
+            bias->ne[1] != q->ne[2] || bias->ne[2] != q->ne[1] * batches || bias->ne[3] != 1) return false;
+        if (bias_idxs->type != GGML_TYPE_I32 || !ggml_is_contiguous(bias_idxs) || !ggml_is_matrix(bias_idxs) ||
+            bias_idxs->ne[0] != cols || bias_idxs->ne[1] != bias->ne[2]) return false;
+    }
     return batches > 0 && k->ne[0] == q->ne[0] && k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 &&
            k->ne[3] == (rows ? 1 : batches) && shape_is(v, v->ne[0], k->ne[1], k->ne[2], k->ne[3]) &&
            shape_is(dst, v->ne[0], q->ne[2], q->ne[1], batches);
@@ -348,9 +361,10 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (op->src[1]->type != GGML_TYPE_F32) return false;
             if (op->src[0]->type == GGML_TYPE_BF16) {
                 const auto* w = op->src[0];
-                const bool scalar_gate = w->op == GGML_OP_NONE && w->ne[1] == 1 &&
-                                         w->ne[2] == 1 && w->ne[3] == 1 && ggml_is_contiguous(w);
-                return (w->ne[0] % 16) == 0 && (scalar_gate || (w->ne[1] % 16) == 0);
+                const bool aligned_nd = (w->ne[0] % 16) == 0 && (w->ne[1] % 16) == 0;
+                const bool unaligned_2d = w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 &&
+                                          ggml_is_contiguous(w) && (w->ne[0] % 16) == 0 && w->ne[1] > 0;
+                return aligned_nd || unaligned_2d;
             }
             if (op->src[0]->type == GGML_TYPE_F32 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 &&

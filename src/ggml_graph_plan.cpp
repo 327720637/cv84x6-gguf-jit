@@ -83,6 +83,7 @@ bool is_supported_mm_weight_type(ggml_type tp) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
         case GGML_TYPE_BF16:
         case GGML_TYPE_F16:
         case GGML_TYPE_F32:
@@ -106,6 +107,7 @@ bool is_quantized_mm_weight(const ggml_tensor* w) {
         case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
             return true;
         default:
             return false;
@@ -9882,6 +9884,1117 @@ bool match_conv_tdnn_pool_graph(const ggml_cgraph* cgraph, MatchedConvTdnnPoolGr
     for (const auto& blk : out.blocks) {
         hash_combine(h, static_cast<uint64_t>(blk.layers.size()));
         hash_combine(h, reinterpret_cast<uintptr_t>(blk.transit_w));
+    }
+    out.structural_hash = h;
+    return true;
+}
+
+// ============================================================================
+// Pure-DAG Loop Transformer Matcher (Depth-Mix + ShortConv + RelBias FA + SiTU MoE)
+// ============================================================================
+
+namespace {
+
+bool match_l2_clip_node(const ggml_tensor* node,
+                        const ggml_tensor*& out_x,
+                        const ggml_tensor*& out_scale_w,
+                        float& out_threshold) {
+    out_x = nullptr;
+    out_scale_w = nullptr;
+    out_threshold = 0.0f;
+    const ggml_tensor* sc = unwrap_single_view(node);
+    if (!sc || sc->op != GGML_OP_SCALE || !sc->src[0] || op_param_f32(sc, 1) != 0.0f) return false;
+    const float thresh = op_param_f32(sc, 0);
+    if (!(thresh > 0.0f) || !std::isfinite(thresh)) return false;
+    const ggml_tensor* l2 = unwrap_single_view(sc->src[0]);
+    if (!l2 || l2->op != GGML_OP_L2_NORM || !l2->src[0]) return false;
+    const float eps = op_param_f32(l2, 0);
+    if (std::fabs(eps - thresh) > 1e-3f * thresh) return false;
+    const ggml_tensor* cur = l2->src[0];
+    if (cur->op == GGML_OP_MUL && cur->src[0] && cur->src[1]) {
+        if (is_leaf_weight(cur->src[1]) && cur->src[1]->type == GGML_TYPE_F32) {
+            out_scale_w = cur->src[1];
+            cur = cur->src[0];
+        } else if (is_leaf_weight(cur->src[0]) && cur->src[0]->type == GGML_TYPE_F32) {
+            out_scale_w = cur->src[0];
+            cur = cur->src[1];
+        }
+    }
+    out_x = unwrap_single_view(cur);
+    out_threshold = thresh;
+    return out_x != nullptr;
+}
+
+bool match_log_tau_chain(const ggml_tensor* tau_node,
+                         const ggml_tensor*& out_pos,
+                         float& out_floor,
+                         float& out_alpha) {
+    const ggml_tensor* sb2 = unwrap_single_view(tau_node);
+    if (!sb2 || sb2->op != GGML_OP_SCALE || !sb2->src[0]) return false;
+    const float alpha = op_param_f32(sb2, 0);
+    const float bias2 = op_param_f32(sb2, 1);
+    if (std::fabs(bias2 - 1.0f) > 1e-5f || alpha < 0.0f || !std::isfinite(alpha)) return false;
+
+    const ggml_tensor* lg = unwrap_single_view(sb2->src[0]);
+    if (!lg || lg->op != GGML_OP_LOG || !lg->src[0]) return false;
+
+    const ggml_tensor* cl = unwrap_single_view(lg->src[0]);
+    if (!cl || cl->op != GGML_OP_CLAMP || !cl->src[0]) return false;
+    if (std::fabs(op_param_f32(cl, 0) - 1.0f) > 1e-5f) return false;
+
+    const ggml_tensor* sc1 = unwrap_single_view(cl->src[0]);
+    if (!sc1 || sc1->op != GGML_OP_SCALE || !sc1->src[0] || op_param_f32(sc1, 1) != 0.0f) return false;
+    const float inv_floor = op_param_f32(sc1, 0);
+    if (!(inv_floor > 0.0f) || !std::isfinite(inv_floor)) return false;
+
+    const ggml_tensor* sb1 = unwrap_single_view(sc1->src[0]);
+    if (!sb1 || sb1->op != GGML_OP_SCALE || !sb1->src[0]) return false;
+    if (std::fabs(op_param_f32(sb1, 0) - 1.0f) > 1e-5f ||
+        std::fabs(op_param_f32(sb1, 1) - 1.0f) > 1e-5f) return false;
+
+    const ggml_tensor* cast_n = unwrap_single_view(sb1->src[0]);
+    if (!cast_n || cast_n->op != GGML_OP_CPY || !cast_n->src[0]) return false;
+    const ggml_tensor* pos = unwrap_single_view(cast_n->src[0]);
+    if (!pos || pos->type != GGML_TYPE_I32) return false;
+
+    out_pos = pos;
+    out_floor = 1.0f / inv_floor;
+    out_alpha = alpha;
+    return true;
+}
+
+bool collect_mix_states(const ggml_tensor* states_node,
+                        std::vector<const ggml_tensor*>& out_states,
+                        float& out_eps) {
+    if (!states_node) return false;
+    if (states_node->op == GGML_OP_CONCAT && states_node->src[0] && states_node->src[1] &&
+        op_param_i32(states_node, 0) == 1) {
+        return collect_mix_states(states_node->src[0], out_states, out_eps) &&
+               collect_mix_states(states_node->src[1], out_states, out_eps);
+    }
+    if (states_node->op == GGML_OP_RMS_NORM && states_node->src[0]) {
+        const float eps = op_param_f32(states_node, 0);
+        if (out_states.empty()) out_eps = eps;
+        out_states.push_back(unwrap_single_view(states_node->src[0]));
+        return out_states.back() != nullptr;
+    }
+    return false;
+}
+
+bool match_depth_mix_node(const ggml_tensor* mix_node,
+                          std::vector<const ggml_tensor*>& out_states,
+                          const ggml_tensor*& out_query,
+                          float& out_eps,
+                          float& out_score_scale) {
+    out_states.clear();
+    out_query = nullptr;
+    out_eps = 1e-6f;
+    out_score_scale = 0.0f;
+    const ggml_tensor* mm_out = unwrap_single_view(mix_node);
+    if (!mm_out || mm_out->op != GGML_OP_MUL_MAT || !mm_out->src[0] || !mm_out->src[1]) return false;
+
+    const ggml_tensor* sm = mm_out->src[0];
+    const ggml_tensor* st_tr = mm_out->src[1];
+    if (sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
+    out_score_scale = op_param_f32(sm, 0);
+
+    const ggml_tensor* mm_sc = sm->src[0];
+    if (mm_sc->op != GGML_OP_MUL_MAT || !mm_sc->src[0] || !mm_sc->src[1]) return false;
+
+    const ggml_tensor* states = mm_sc->src[0];
+    if (strip_views(st_tr, /*strip_cont=*/true) != states) return false;
+
+    const ggml_tensor* q_in = mm_sc->src[1];
+    if (q_in->op == GGML_OP_REPEAT && q_in->src[0]) {
+        q_in = q_in->src[0];
+    }
+    if (!is_leaf_weight(q_in) || q_in->type != GGML_TYPE_F32) return false;
+    out_query = q_in;
+
+    if (!collect_mix_states(states, out_states, out_eps) || out_states.empty()) return false;
+    return true;
+}
+
+// Match mix slice: either RESHAPE(CONT(VIEW(mix_node, offset = q_idx * nb0))) or RESHAPE(mix_node)
+bool unwrap_mix_slice(const ggml_tensor* node,
+                      const ggml_tensor*& out_mix_node,
+                      uint32_t& out_q_idx) {
+    const ggml_tensor* u = unwrap_single_view(node);
+    if (!u) return false;
+    if (u->op == GGML_OP_CONT && u->src[0] && u->src[0]->op == GGML_OP_VIEW && u->src[0]->src[0]) {
+        const ggml_tensor* v = u->src[0];
+        const ggml_tensor* src = v->src[0];
+        if (src->nb[0] == 0 || (v->view_offs % src->nb[0]) != 0) return false;
+        out_mix_node = src;
+        out_q_idx = static_cast<uint32_t>(v->view_offs / src->nb[0]);
+        return true;
+    }
+    if (u->op == GGML_OP_MUL_MAT) {
+        out_mix_node = u;
+        out_q_idx = 0;
+        return true;
+    }
+    return false;
+}
+
+// Match low-rank loop controller:
+//   ADD(SUB(cur, MUL(TANH(MUL_MAT(forget, gate)), cur)), MUL(TANH(MUL_MAT(gain, gate)), msg))
+bool match_loop_control_node(const ggml_tensor* node,
+                             const ggml_tensor*& out_cur,
+                             const ggml_tensor*& out_msg,
+                             MatchedLoopControl& out_ctrl) {
+    out_ctrl = MatchedLoopControl{};
+    const ggml_tensor* add_n = unwrap_single_view(node);
+    if (!add_n || add_n->op != GGML_OP_ADD || !add_n->src[0] || !add_n->src[1]) return false;
+
+    const ggml_tensor* sub_n = add_n->src[0];
+    const ggml_tensor* gain_mul = add_n->src[1];
+    if (sub_n->op != GGML_OP_SUB && gain_mul->op == GGML_OP_SUB) {
+        std::swap(sub_n, gain_mul);
+    }
+    if (!sub_n || sub_n->op != GGML_OP_SUB || !sub_n->src[0] || !sub_n->src[1]) return false;
+    if (!gain_mul || gain_mul->op != GGML_OP_MUL || !gain_mul->src[0] || !gain_mul->src[1]) return false;
+
+    const ggml_tensor* cur = sub_n->src[0];
+    const ggml_tensor* fg_mul = sub_n->src[1];
+    if (fg_mul->op != GGML_OP_MUL || !fg_mul->src[0] || !fg_mul->src[1]) return false;
+
+    const ggml_tensor* fg_tanh = nullptr;
+    if (fg_mul->src[1] == cur) fg_tanh = fg_mul->src[0];
+    else if (fg_mul->src[0] == cur) fg_tanh = fg_mul->src[1];
+    else return false;
+
+    if (!fg_tanh || fg_tanh->op != GGML_OP_UNARY ||
+        ggml_get_unary_op(fg_tanh) != GGML_UNARY_OP_TANH || !fg_tanh->src[0]) return false;
+
+    const ggml_tensor* gn_tanh = nullptr;
+    const ggml_tensor* msg = nullptr;
+    if (gain_mul->src[0]->op == GGML_OP_UNARY && ggml_get_unary_op(gain_mul->src[0]) == GGML_UNARY_OP_TANH) {
+        gn_tanh = gain_mul->src[0];
+        msg = gain_mul->src[1];
+    } else if (gain_mul->src[1]->op == GGML_OP_UNARY && ggml_get_unary_op(gain_mul->src[1]) == GGML_UNARY_OP_TANH) {
+        gn_tanh = gain_mul->src[1];
+        msg = gain_mul->src[0];
+    } else {
+        return false;
+    }
+
+    const ggml_tensor *w_fg = nullptr, *b_fg = nullptr, *gate_fg = nullptr;
+    const ggml_tensor *w_gn = nullptr, *b_gn = nullptr, *gate_gn = nullptr;
+    if (!match_linear(fg_tanh->src[0], w_fg, b_fg, gate_fg) || b_fg != nullptr) return false;
+    if (!match_linear(gn_tanh->src[0], w_gn, b_gn, gate_gn) || b_gn != nullptr) return false;
+    if (!gate_fg || gate_fg != gate_gn) return false;
+
+    const ggml_tensor *w_dn = nullptr, *b_dn = nullptr, *gate_in = nullptr;
+    if (!match_linear(gate_fg, w_dn, b_dn, gate_in) || b_dn != nullptr) return false;
+
+    const ggml_tensor* rn = unwrap_single_view(gate_in);
+    if (!rn || rn->op != GGML_OP_RMS_NORM || !rn->src[0]) return false;
+    const ggml_tensor* cat = unwrap_single_view(rn->src[0]);
+    if (!cat || cat->op != GGML_OP_CONCAT || !cat->src[0] || !cat->src[1] ||
+        op_param_i32(cat, 0) != 1) return false;
+    if (unwrap_single_view(cat->src[0]) != unwrap_single_view(cur) ||
+        unwrap_single_view(cat->src[1]) != unwrap_single_view(msg)) return false;
+
+    out_cur = cur;
+    out_msg = msg;
+    out_ctrl.active = true;
+    out_ctrl.ctrl_down = w_dn;
+    out_ctrl.ctrl_gain = w_gn;
+    out_ctrl.ctrl_forget = w_fg;
+    out_ctrl.gate_rank = static_cast<uint32_t>(w_dn->ne[1]);
+    out_ctrl.rms_eps = op_param_f32(rn, 0);
+    return out_ctrl.gate_rank > 0;
+}
+
+// Match residual causal shortconv:
+//   SCALE(ADD(cur, ssm_conv(CONCAT(VIEW(history), TRANSPOSE(cur)), w) [+ sum_lag dynamic]), out_scale)
+bool match_residual_convolve_node(const ggml_tensor* out_node,
+                                 const GdnRsNodeMaps& rs_maps,
+                                 const ggml_tensor*& out_cur_in,
+                                 const ggml_tensor*& out_dyn_in,
+                                 MatchedResidualConv& out_conv,
+                                 const ggml_tensor*& out_states_base,
+                                 const ggml_tensor*& out_s_copy,
+                                 uint32_t& out_n_seqs,
+                                 uint32_t& out_n_seq_tokens,
+                                 uint32_t& out_rs_head,
+                                 int32_t& out_rs_zero,
+                                 bool& out_rs_in_place) {
+    out_conv = MatchedResidualConv{};
+    out_cur_in = nullptr;
+    out_dyn_in = nullptr;
+    const ggml_tensor* sc = unwrap_single_view(out_node);
+    if (!sc || sc->op != GGML_OP_SCALE || !sc->src[0] || op_param_f32(sc, 1) != 0.0f) return false;
+    out_conv.out_scale = op_param_f32(sc, 0);
+
+    const ggml_tensor* res_add = unwrap_single_view(sc->src[0]);
+    if (!res_add || res_add->op != GGML_OP_ADD || !res_add->src[0] || !res_add->src[1]) return false;
+
+    // Identify which branch of ADD(cur, conv_sum) is the conv_sum chain ending in SSM_CONV
+    auto unwind_conv_sum = [&](const ggml_tensor* node,
+                               const ggml_tensor*& ssm_conv_out,
+                               const ggml_tensor*& dyn_mm_out,
+                               uint32_t& dyn_lags) -> bool {
+        ssm_conv_out = nullptr;
+        dyn_mm_out = nullptr;
+        dyn_lags = 0;
+        const ggml_tensor* cur = unwrap_single_view(node);
+        while (cur && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+            const ggml_tensor* term = unwrap_single_view(cur->src[1]);
+            if (!term || term->op != GGML_OP_MUL || !term->src[0] || !term->src[1]) return false;
+            const ggml_tensor* tap_v = term->src[1];
+            const ggml_tensor* tap_base = strip_views(tap_v, /*strip_cont=*/false);
+            if (!tap_base || tap_base->op != GGML_OP_MUL_MAT) return false;
+            if (dyn_mm_out == nullptr) dyn_mm_out = tap_base;
+            else if (dyn_mm_out != tap_base) return false;
+            ++dyn_lags;
+            cur = unwrap_single_view(cur->src[0]);
+        }
+        if (cur && cur->op == GGML_OP_SSM_CONV) {
+            ssm_conv_out = cur;
+            return true;
+        }
+        return false;
+    };
+
+    const ggml_tensor *ssm_conv = nullptr, *dyn_mm = nullptr;
+    uint32_t dyn_lags = 0;
+    if (unwind_conv_sum(res_add->src[1], ssm_conv, dyn_mm, dyn_lags)) {
+        out_cur_in = res_add->src[0];
+    } else if (unwind_conv_sum(res_add->src[0], ssm_conv, dyn_mm, dyn_lags)) {
+        out_cur_in = res_add->src[1];
+    } else {
+        return false;
+    }
+
+    if (!ssm_conv->src[0] || !ssm_conv->src[1]) return false;
+    const ggml_tensor* conv_w = ssm_conv->src[1];
+    if (!is_leaf_weight(conv_w) || conv_w->type != GGML_TYPE_F32) return false;
+    const uint32_t l_cache = static_cast<uint32_t>(conv_w->ne[0]);
+    const uint32_t channels = static_cast<uint32_t>(conv_w->ne[1]);
+    if (l_cache < 2u || l_cache > 8u || channels == 0) return false;
+    if (dyn_mm != nullptr) {
+        if (dyn_lags != l_cache) return false;
+        const ggml_tensor *dw = nullptr, *db = nullptr, *dx = nullptr;
+        if (!match_linear(dyn_mm, dw, db, dx) || db != nullptr) return false;
+        if ((static_cast<uint32_t>(dw->ne[1]) % l_cache) != 0) return false;
+        out_conv.dyn_proj_w = dw;
+        out_conv.n_dyn_heads = static_cast<uint32_t>(dw->ne[1]) / l_cache;
+        out_dyn_in = dx;
+    }
+
+    out_conv.conv_w = conv_w;
+    out_conv.channels = channels;
+    out_conv.conv_kernel = l_cache;
+
+    const ggml_tensor* x_cat = unwrap_single_view(ssm_conv->src[0]);
+    if (!x_cat || x_cat->op != GGML_OP_CONCAT || !x_cat->src[0] || !x_cat->src[1] ||
+        op_param_i32(x_cat, 0) != 0) return false;
+    if (strip_views(x_cat->src[1], /*strip_cont=*/false) != strip_views(out_cur_in, /*strip_cont=*/false)) {
+        return false;
+    }
+
+    const ggml_tensor* past = x_cat->src[0];
+    if (static_cast<uint32_t>(past->ne[0]) != l_cache - 1u) return false;
+    out_n_seq_tokens = static_cast<uint32_t>(std::max<int64_t>(1, ssm_conv->ne[1]));
+    out_n_seqs = static_cast<uint32_t>(std::max<int64_t>(1, ssm_conv->ne[2]));
+
+    // Extract slice byte offset within one cell from past = VIEW(history, offset = ch_off * history->nb[1])
+    out_conv.state_slice_bytes = (past->op == GGML_OP_VIEW) ? past->view_offs : 0u;
+
+    const ggml_tensor* hist = past->src[0] ? past->src[0] : past->view_src;
+    const ggml_tensor* cs_base = strip_views(hist, /*strip_cont=*/true);
+    if (cs_base && cs_base->op == GGML_OP_GET_ROWS) {
+        cs_base = strip_views(cs_base->src[0], /*strip_cont=*/false);
+    }
+    if (!cs_base || cs_base->op != GGML_OP_NONE) return false;
+    out_states_base = cs_base;
+
+    out_rs_head = 0;
+    out_rs_zero = -1;
+    out_rs_in_place = true;
+    out_s_copy = nullptr;
+    const size_t row_bytes = static_cast<size_t>(cs_base->nb[1]);
+    if (row_bytes > 0) {
+        auto it_cpy = rs_maps.cpy_dst_node.find(cs_base);
+        if (it_cpy != rs_maps.cpy_dst_node.end() && it_cpy->second->src[1]) {
+            out_rs_head = static_cast<uint32_t>(total_view_offset(it_cpy->second->src[1]) / row_bytes);
+        } else if (strip_views(hist, /*strip_cont=*/false) == cs_base) {
+            out_rs_head = static_cast<uint32_t>(total_view_offset(hist) / row_bytes);
+        }
+        auto it_fill = rs_maps.fill_node.find(cs_base);
+        if (it_fill != rs_maps.fill_node.end() && it_fill->second->src[0] &&
+            it_fill->second->src[0]->ne[0] > 0) {
+            out_rs_zero = static_cast<int32_t>(total_view_offset(it_fill->second->src[0]) / row_bytes);
+        }
+        auto it_gr = rs_maps.get_rows_node.find(cs_base);
+        if (it_gr != rs_maps.get_rows_node.end() && it_gr->second->src[1]) {
+            const ggml_tensor* sc_t = it_gr->second->src[1];
+            out_rs_in_place = (sc_t->ne[0] == 0);
+            out_s_copy = strip_views(sc_t, /*strip_cont=*/false);
+        }
+    }
+    return true;
+}
+
+// Match SiTU Sparse MoE FFN (merged gate_up_exps + optional per-expert .scale + SIGMOID router + exp_probs_b)
+bool match_situ_moe_ffn(const ggml_tensor* moe_out,
+                        const ggml_tensor* expected_inp,
+                        MatchedLoopVisit& v) {
+    // 1. Unwind sum over top_k views: ADD(...ADD(VIEW(weighted, 0), VIEW(weighted, 1))..., VIEW(weighted, k-1))
+    const ggml_tensor* weighted = nullptr;
+    uint32_t n_views = 0;
+    const ggml_tensor* cur = unwrap_single_view(moe_out);
+    if (cur && cur->op == GGML_OP_CONT && cur->src[0]) cur = cur->src[0];
+    while (cur && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        const ggml_tensor* rhs = cur->src[1];
+        if (rhs->op != GGML_OP_VIEW || !rhs->src[0]) return false;
+        if (!weighted) weighted = rhs->src[0];
+        else if (weighted != rhs->src[0]) return false;
+        ++n_views;
+        cur = cur->src[0];
+    }
+    if (!cur || cur->op != GGML_OP_VIEW || !cur->src[0]) return false;
+    if (!weighted) weighted = cur->src[0];
+    else if (weighted != cur->src[0]) return false;
+    ++n_views;
+
+    // 2. weighted = MUL(down_mm_id, weights)
+    if (weighted->op != GGML_OP_MUL || !weighted->src[0] || !weighted->src[1]) return false;
+    const ggml_tensor* down_node = weighted->src[0];
+    const ggml_tensor* w_node = weighted->src[1];
+    if (down_node->op != GGML_OP_MUL_MAT_ID && w_node->op == GGML_OP_MUL_MAT_ID) {
+        std::swap(down_node, w_node);
+    }
+    if (!down_node || down_node->op != GGML_OP_MUL_MAT_ID ||
+        !down_node->src[0] || !down_node->src[1] || !down_node->src[2]) return false;
+
+    const ggml_tensor* down_w = down_node->src[0];
+    if (!is_leaf_weight(down_w) || !is_quantized_mm_weight(down_w)) return false;
+    v.ffn_down_exps = down_w;
+    v.ffn_down_scale = down_node->src[3]; // Optional [n_experts] F32 weight scale
+    v.ffn_exp_size = static_cast<uint32_t>(down_w->ne[0]);
+    v.n_experts = static_cast<uint32_t>(down_w->ne[2]);
+    v.top_k = n_views;
+    if (v.top_k == 0 || v.n_experts == 0 || v.ffn_exp_size == 0) return false;
+
+    const ggml_tensor* sel_experts = down_node->src[2];
+
+    // 3. SiTU activation: MUL(MUL(SCALE(TANH(SCALE(gate, 1/beta)), beta), SIGMOID(gate)),
+    //                         [SCALE(TANH(SCALE(up, 1/lb)), lb) | up])
+    const ggml_tensor* situ_mul = unwrap_single_view(down_node->src[1]);
+    if (!situ_mul || situ_mul->op != GGML_OP_MUL || !situ_mul->src[0] || !situ_mul->src[1]) return false;
+
+    const ggml_tensor* act_mul = unwrap_single_view(situ_mul->src[0]);
+    const ggml_tensor* up_branch = unwrap_single_view(situ_mul->src[1]);
+    if (!act_mul || act_mul->op != GGML_OP_MUL || !act_mul->src[0] || !act_mul->src[1]) return false;
+
+    const ggml_tensor *g_cap_in = nullptr, *g_sig_in = nullptr;
+    float situ_beta = 0.0f;
+    auto is_sig = [](const ggml_tensor* n, const ggml_tensor*& x) {
+        if (n && n->op == GGML_OP_UNARY && ggml_get_unary_op(n) == GGML_UNARY_OP_SIGMOID && n->src[0]) {
+            x = n->src[0];
+            return true;
+        }
+        return false;
+    };
+    if (match_logit_softcap(act_mul->src[0], g_cap_in, situ_beta) && is_sig(act_mul->src[1], g_sig_in)) {
+        // matched
+    } else if (match_logit_softcap(act_mul->src[1], g_cap_in, situ_beta) && is_sig(act_mul->src[0], g_sig_in)) {
+        // matched
+    } else {
+        return false;
+    }
+    if (unwrap_single_view(g_cap_in) != unwrap_single_view(g_sig_in)) return false;
+
+    const ggml_tensor* up_in = up_branch;
+    float situ_lb = 0.0f;
+    if (match_logit_softcap(up_branch, up_in, situ_lb)) {
+        v.situ_linear_beta = situ_lb;
+    } else {
+        v.situ_linear_beta = 0.0f;
+    }
+    v.situ_beta = situ_beta;
+
+    // 4. Merged gate_up_exps: gate_view (offs=0) and up_view (offs=ffn_exp*4) of MUL_MAT_ID
+    const ggml_tensor* gu_from_g = strip_views(g_sig_in, /*strip_cont=*/false);
+    const ggml_tensor* gu_from_u = strip_views(up_in, /*strip_cont=*/false);
+    if (!gu_from_g || gu_from_g != gu_from_u || gu_from_g->op != GGML_OP_MUL_MAT_ID) return false;
+    if (!gu_from_g->src[0] || !gu_from_g->src[1] || gu_from_g->src[2] != sel_experts) return false;
+    if (!is_leaf_weight(gu_from_g->src[0]) || !is_quantized_mm_weight(gu_from_g->src[0])) return false;
+    if (static_cast<uint32_t>(gu_from_g->src[0]->ne[1]) != 2u * v.ffn_exp_size ||
+        static_cast<uint32_t>(gu_from_g->src[0]->ne[2]) != v.n_experts) return false;
+    if (unwrap_single_view(gu_from_g->src[1]) != unwrap_single_view(expected_inp)) return false;
+
+    v.ffn_gate_up_exps = gu_from_g->src[0];
+    v.ffn_gate_up_scale = gu_from_g->src[3]; // Optional [n_experts] F32 weight scale
+
+    // 5. Router weights: optional SCALE(w_scale) -> DIV(w_raw, SCALE_BIAS(SUM_ROWS(w_raw), 1, eps))
+    //    -> GET_ROWS(SIGMOID(MUL_MAT(gate_inp, expected_inp)), sel_experts)
+    v.expert_weights_scale = 1.0f;
+    v.expert_norm_eps = 1e-20f;
+    const ggml_tensor* wn = unwrap_single_view(w_node);
+    if (wn && wn->op == GGML_OP_SCALE && wn->src[0] && op_param_f32(wn, 1) == 0.0f) {
+        v.expert_weights_scale = op_param_f32(wn, 0);
+        wn = unwrap_single_view(wn->src[0]);
+    }
+    if (!wn || wn->op != GGML_OP_DIV || !wn->src[0] || !wn->src[1]) return false;
+    const ggml_tensor* w_den = unwrap_single_view(wn->src[1]);
+    if (w_den && w_den->op == GGML_OP_SCALE && w_den->src[0]) {
+        v.expert_norm_eps = op_param_f32(w_den, 1);
+    }
+    const ggml_tensor* w_gr = unwrap_single_view(wn->src[0]);
+    if (!w_gr || w_gr->op != GGML_OP_GET_ROWS || !w_gr->src[0] || w_gr->src[1] != sel_experts) return false;
+    const ggml_tensor* probs = unwrap_single_view(w_gr->src[0]);
+    if (!probs || probs->op != GGML_OP_UNARY || ggml_get_unary_op(probs) != GGML_UNARY_OP_SIGMOID ||
+        !probs->src[0]) return false;
+
+    const ggml_tensor *r_w = nullptr, *r_b = nullptr, *r_x = nullptr;
+    if (!match_linear(probs->src[0], r_w, r_b, r_x) || r_b != nullptr) return false;
+    if (unwrap_single_view(r_x) != unwrap_single_view(expected_inp)) return false;
+    v.ffn_gate_inp = r_w;
+
+    // Optional exp_probs_b on sel_experts = VIEW(ARGSORT(ADD(probs, exp_probs_b))) or TOP_K(...)
+    v.ffn_exp_probs_b = nullptr;
+    const ggml_tensor* sel_op = unwrap_single_view(sel_experts);
+    if (sel_op && (sel_op->op == GGML_OP_ARGSORT || sel_op->op == GGML_OP_TOP_K) && sel_op->src[0]) {
+        const ggml_tensor* sp = unwrap_single_view(sel_op->src[0]);
+        if (sp && sp->op == GGML_OP_ADD && sp->src[0] && sp->src[1]) {
+            if (is_leaf_weight(sp->src[1]) && sp->src[1]->type == GGML_TYPE_F32) {
+                v.ffn_exp_probs_b = sp->src[1];
+            } else if (is_leaf_weight(sp->src[0]) && sp->src[0]->type == GGML_TYPE_F32) {
+                v.ffn_exp_probs_b = sp->src[0];
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace
+
+bool match_loop_transformer_graph(const ggml_cgraph* cgraph, MatchedLoopGraph& out, int max_node_idx) {
+    out = MatchedLoopGraph{};
+    const int total_nodes = cgraph ? ggml_graph_n_nodes(const_cast<ggml_cgraph*>(cgraph)) : 0;
+    const int n_nodes = (max_node_idx >= 0 && max_node_idx < total_nodes) ? (max_node_idx + 1) : total_nodes;
+    if (n_nodes < 32) return false;
+
+    // 1. Index graph nodes, consumers, KV SET_ROWS, and recurrent state maps
+    std::unordered_map<const ggml_tensor*, int> node_idx;
+    std::unordered_map<const ggml_tensor*, std::vector<const ggml_tensor*>> consumers;
+    std::unordered_map<const ggml_tensor*, const ggml_tensor*> cache_set_rows;
+    GdnRsNodeMaps rs_maps;
+    std::vector<const ggml_tensor*> rel_fa_nodes;
+
+    node_idx.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* n = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+        node_idx[n] = i;
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (n->src[s] != nullptr) consumers[n->src[s]].push_back(n);
+        }
+        if (n->op == GGML_OP_FLASH_ATTN_EXT &&
+            n->src[4] != nullptr && n->src[6] != nullptr && n->src[7] != nullptr) {
+            rel_fa_nodes.push_back(n);
+        } else if (n->op == GGML_OP_SET_ROWS && n->src[2] != nullptr) {
+            const ggml_tensor* dst_base = strip_views(n->src[2], /*strip_cont=*/false);
+            if (dst_base && total_view_offset(n->src[2]) == 0) {
+                cache_set_rows[dst_base] = n;
+            }
+        } else if (n->op == GGML_OP_FILL && n->src[0] != nullptr) {
+            const ggml_tensor* dst_base = strip_views(n->src[0], /*strip_cont=*/false);
+            if (dst_base && dst_base->op == GGML_OP_NONE) rs_maps.fill_node[dst_base] = n;
+        } else if (n->op == GGML_OP_GET_ROWS && n->src[0] != nullptr && n->src[1] != nullptr) {
+            const ggml_tensor* src_base = strip_views(n->src[0], /*strip_cont=*/false);
+            if (src_base && src_base->op == GGML_OP_NONE) rs_maps.get_rows_node[src_base] = n;
+        } else if (n->op == GGML_OP_CPY && n->src[0] != nullptr && n->src[1] != nullptr && n->src[1] != n) {
+            const ggml_tensor* src_base = strip_views(n->src[0], /*strip_cont=*/false);
+            const ggml_tensor* dst_base = strip_views(n->src[1], /*strip_cont=*/false);
+            if (dst_base && dst_base->op == GGML_OP_NONE && src_base &&
+                (src_base->op == GGML_OP_CONCAT || src_base->op == GGML_OP_VIEW)) {
+                if (rs_maps.cpy_dst_node.find(dst_base) == rs_maps.cpy_dst_node.end()) {
+                    rs_maps.cpy_dst_node[dst_base] = n;
+                }
+            }
+        }
+    }
+
+    if (rel_fa_nodes.empty()) return false;
+
+    // 2. Match each visit anchored by its indexed-relative-bias FLASH_ATTN_EXT node
+    struct RawVisitMixes {
+        const ggml_tensor* inp_tensor = nullptr;
+        const ggml_tensor* out_tensor = nullptr;
+        std::vector<const ggml_tensor*> loop_msg_states;
+        std::vector<const ggml_tensor*> attn_res_states;
+        std::vector<const ggml_tensor*> ffn_res_states;
+    };
+    const size_t n_visits = rel_fa_nodes.size();
+    out.visits.resize(n_visits);
+    std::vector<RawVisitMixes> raw_mixes(n_visits);
+
+    auto find_single_consumer = [&](const ggml_tensor* t, ggml_op op) -> const ggml_tensor* {
+        auto it = consumers.find(t);
+        if (it == consumers.end()) return nullptr;
+        for (const ggml_tensor* c : it->second) {
+            if (c->op == op) return c;
+        }
+        return nullptr;
+    };
+
+    for (size_t vi = 0; vi < n_visits; ++vi) {
+        const ggml_tensor* fa = rel_fa_nodes[vi];
+        auto& v = out.visits[vi];
+        auto& rm = raw_mixes[vi];
+
+        v.attn_scale = op_param_f32(fa, 0);
+        if (op_param_f32(fa, 1) != 0.0f || op_param_f32(fa, 2) != 0.0f) return false;
+        v.kq_mask = fa->src[3];
+        v.kv_rows = fa->src[5];
+        v.bias_idxs = fa->src[7];
+        v.k_cache_view = fa->src[1];
+        if (!fa->src[0] || !fa->src[1] || !fa->src[2] || !v.kq_mask || !v.bias_idxs) return false;
+
+        // Zero sink check (FILL(0.0f))
+        const ggml_tensor* sink_fill = unwrap_single_view(fa->src[4]);
+        if (!sink_fill || sink_fill->op != GGML_OP_FILL || op_param_f32(sink_fill, 0) != 0.0f) {
+            return false;
+        }
+
+        v.head_dim = static_cast<uint32_t>(fa->src[0]->ne[0]);
+        v.fa_n_tps = static_cast<uint32_t>(std::max<int64_t>(1, fa->src[0]->ne[1]));
+        v.n_heads = static_cast<uint32_t>(fa->src[0]->ne[2]);
+        v.fa_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, fa->src[0]->ne[3]));
+        v.n_kv_heads = static_cast<uint32_t>(fa->src[1]->ne[2]);
+        if (v.head_dim == 0 || (v.head_dim % 16u) != 0 || v.n_heads == 0 || v.n_kv_heads == 0 ||
+            (v.n_heads % v.n_kv_heads) != 0) return false;
+
+        const uint32_t M_cur = v.fa_n_tps * v.fa_n_streams;
+        if (vi == 0) out.M = M_cur;
+        else if (out.M != M_cur) return false;
+
+        // 2a. Relative bias: fa->src[6] = SUB(MUL_MAT(PAD(attn_rel_bias, 0, 1, 0, 0), Rcur), RESHAPE(MUL_MAT(sink_proj, inp0)))
+        const ggml_tensor* bias_sub = unwrap_single_view(fa->src[6]);
+        if (!bias_sub || bias_sub->op != GGML_OP_SUB || !bias_sub->src[0] || !bias_sub->src[1]) return false;
+        const ggml_tensor* rb_mm = unwrap_single_view(bias_sub->src[0]);
+        if (!rb_mm || rb_mm->op != GGML_OP_MUL_MAT || !rb_mm->src[0] || !rb_mm->src[1]) return false;
+        const ggml_tensor* rb_pad = unwrap_single_view(rb_mm->src[0]);
+        if (!rb_pad || rb_pad->op != GGML_OP_PAD || !rb_pad->src[0] || !is_leaf_weight(rb_pad->src[0])) return false;
+        v.attn_rel_bias = rb_pad->src[0];
+        v.n_rel = static_cast<uint32_t>(v.attn_rel_bias->ne[0]);
+        v.rel_extent = static_cast<uint32_t>(v.attn_rel_bias->ne[1]);
+        if (v.n_rel == 0 || (v.n_rel % 16u) != 0 || v.rel_extent == 0) return false;
+
+        const ggml_tensor *sink_w = nullptr, *sink_b = nullptr, *inp0_normed = nullptr;
+        if (!match_linear(unwrap_single_view(bias_sub->src[1]), sink_w, sink_b, inp0_normed) || sink_b != nullptr) {
+            return false;
+        }
+        v.attn_sink_proj = sink_w;
+
+        // 2b. Qcur & Rcur (with optional tau multiplier on full-attention layers)
+        const ggml_tensor* q_cur = unwrap_single_view(fa->src[0]);
+        const ggml_tensor* r_cur = unwrap_single_view(rb_mm->src[1]);
+        if (!q_cur || !r_cur) return false;
+        if (q_cur->op == GGML_OP_MUL && q_cur->src[0] && q_cur->src[1]) {
+            const ggml_tensor* tau_cand = nullptr;
+            const ggml_tensor* q_inner = nullptr;
+            const ggml_tensor* pos_t = nullptr;
+            float fl = 0.0f, al = 0.0f;
+            if (match_log_tau_chain(q_cur->src[1], pos_t, fl, al)) {
+                tau_cand = q_cur->src[1];
+                q_inner = q_cur->src[0];
+            } else if (match_log_tau_chain(q_cur->src[0], pos_t, fl, al)) {
+                tau_cand = q_cur->src[0];
+                q_inner = q_cur->src[1];
+            }
+            if (tau_cand) {
+                v.has_tau = true;
+                q_cur = q_inner;
+                if (!out.inp_pos) {
+                    out.inp_pos = pos_t;
+                    out.log_scale_floor = fl;
+                    out.log_scale_alpha = al;
+                }
+                // Rcur must also multiply by tau
+                if (r_cur->op != GGML_OP_MUL || !r_cur->src[0] || !r_cur->src[1]) return false;
+                if (r_cur->src[1] == tau_cand) r_cur = r_cur->src[0];
+                else if (r_cur->src[0] == tau_cand) r_cur = r_cur->src[1];
+                else return false;
+            }
+        }
+
+        const ggml_tensor *q_mm_node = nullptr, *r_mm_node = nullptr;
+        if (!match_l2_clip_node(q_cur, q_mm_node, v.attn_q_clip, v.qk_clip) || !v.attn_q_clip) return false;
+        if (!match_l2_clip_node(r_cur, r_mm_node, v.attn_rel_clip, v.rel_clip) || !v.attn_rel_clip) return false;
+
+        const ggml_tensor *wq_b = nullptr, *wq_x = nullptr, *wr_b = nullptr, *wr_x = nullptr;
+        if (!match_linear(q_mm_node, v.wq, wq_b, wq_x) || wq_b != nullptr) return false;
+        if (!match_linear(r_mm_node, v.attn_rel, wr_b, wr_x) || wr_b != nullptr) return false;
+        if (unwrap_single_view(wq_x) != unwrap_single_view(inp0_normed) ||
+            unwrap_single_view(wr_x) != unwrap_single_view(inp0_normed)) return false;
+
+        const uint32_t H = static_cast<uint32_t>(v.wq->ne[0]);
+        if (H == 0 || (H % 64u) != 0) return false;
+        if (vi == 0) out.hidden_size = H;
+        else if (out.hidden_size != H) return false;
+
+        // 2c. K & V cache SET_ROWS -> clip/rms -> convolve -> wk/wv
+        v.k_cache = strip_views(fa->src[1], /*strip_cont=*/false);
+        v.v_cache = strip_views(fa->src[2], /*strip_cont=*/false);
+        auto it_k = cache_set_rows.find(v.k_cache);
+        auto it_v = cache_set_rows.find(v.v_cache);
+        if (it_k == cache_set_rows.end() || it_v == cache_set_rows.end()) return false;
+        v.k_idxs = it_k->second->src[1];
+        v.v_idxs = it_v->second->src[1];
+
+        const ggml_tensor *k_conv_out = nullptr, *k_clip_w = nullptr;
+        float k_thresh = 0.0f;
+        if (!match_l2_clip_node(it_k->second->src[0], k_conv_out, k_clip_w, k_thresh) || k_clip_w != nullptr) {
+            return false;
+        }
+        const ggml_tensor* v_rn = unwrap_single_view(it_v->second->src[0]);
+        if (!v_rn || v_rn->op != GGML_OP_RMS_NORM || !v_rn->src[0]) return false;
+        v.v_norm_eps = op_param_f32(v_rn, 0);
+        const ggml_tensor* v_conv_out = unwrap_single_view(v_rn->src[0]);
+
+        const ggml_tensor *k_mm_node = nullptr, *k_dyn_in = nullptr;
+        if (!match_residual_convolve_node(k_conv_out, rs_maps, k_mm_node, k_dyn_in, v.k_conv,
+                                         v.conv_states_all, v.conv_s_copy,
+                                         v.conv_n_seqs, v.conv_n_seq_tokens,
+                                         v.conv_rs_head, v.conv_rs_zero, v.conv_rs_in_place)) {
+            return false;
+        }
+        const ggml_tensor *v_mm_node = nullptr, *v_dyn_in = nullptr;
+        const ggml_tensor *v_st_base = nullptr, *v_sc = nullptr;
+        uint32_t v_ns = 0, v_nt = 0, v_rh = 0;
+        int32_t v_rz = -1;
+        bool v_rip = true;
+        if (!match_residual_convolve_node(v_conv_out, rs_maps, v_mm_node, v_dyn_in, v.v_conv,
+                                         v_st_base, v_sc, v_ns, v_nt, v_rh, v_rz, v_rip)) {
+            return false;
+        }
+        if (v_st_base != v.conv_states_all) return false;
+
+        const ggml_tensor *wk_b = nullptr, *inp1_normed = nullptr;
+        const ggml_tensor *wv_b = nullptr, *inp2_normed = nullptr;
+        if (!match_linear(k_mm_node, v.wk, wk_b, inp1_normed) || wk_b != nullptr) return false;
+        if (!match_linear(v_mm_node, v.wv, wv_b, inp2_normed) || wv_b != nullptr) return false;
+        if (k_dyn_in && unwrap_single_view(k_dyn_in) != unwrap_single_view(inp1_normed)) return false;
+        if (v_dyn_in && unwrap_single_view(v_dyn_in) != unwrap_single_view(inp2_normed)) return false;
+
+        // 2d. Pre-attention norms (3 branches: Q, K, V) + optional loop control + optional attn_res mix
+        const ggml_tensor* inp_pre[3] = {nullptr, nullptr, nullptr};
+        const ggml_tensor* inp_normed[3] = {inp0_normed, inp1_normed, inp2_normed};
+        for (int j = 0; j < 3; ++j) {
+            float eps_j = 1e-6f;
+            if (!match_rmsnorm_mul(unwrap_single_view(inp_normed[j]), inp_pre[j], v.attn_norm_w[j], eps_j)) {
+                return false;
+            }
+            if (j == 0) v.attn_norm_eps = eps_j;
+        }
+        v.is_swa = (v.attn_norm_w[0] == v.attn_norm_w[1] && v.attn_norm_w[0] == v.attn_norm_w[2]);
+
+        const ggml_tensor* loop_msg_node = nullptr;
+        const ggml_tensor* base_inp[3] = {inp_pre[0], inp_pre[1], inp_pre[2]};
+        for (int j = 0; j < 3; ++j) {
+            const ggml_tensor *ctrl_cur = nullptr, *ctrl_msg = nullptr;
+            MatchedLoopControl mc;
+            if (match_loop_control_node(inp_pre[j], ctrl_cur, ctrl_msg, mc)) {
+                v.loop_ctrl[j] = mc;
+                base_inp[j] = ctrl_cur;
+                const ggml_tensor* mn = nullptr;
+                uint32_t qidx = 0;
+                if (!unwrap_mix_slice(ctrl_msg, mn, qidx) || qidx != static_cast<uint32_t>(j)) return false;
+                if (!loop_msg_node) loop_msg_node = mn;
+                else if (loop_msg_node != mn) return false;
+            }
+        }
+        if (loop_msg_node) {
+            if (!v.loop_ctrl[0].active || !v.loop_ctrl[1].active || !v.loop_ctrl[2].active) return false;
+            if (!match_depth_mix_node(loop_msg_node, rm.loop_msg_states, v.loop_msg_mix.query,
+                                      v.loop_msg_mix.rms_eps, v.loop_msg_mix.score_scale)) return false;
+            v.loop_msg_mix.active = true;
+            v.loop_msg_mix.n_queries = static_cast<uint32_t>(v.loop_msg_mix.query->ne[1]);
+            if (v.loop_msg_mix.n_queries != 4u) return false;
+        }
+
+        // Check whether base_inp[0..2] come from attn_res mix or directly from inpSA (visit 0)
+        const ggml_tensor* attn_mix_node = nullptr;
+        uint32_t qidx0 = 0;
+        if (unwrap_mix_slice(base_inp[0], attn_mix_node, qidx0) && qidx0 == 0u &&
+            match_depth_mix_node(attn_mix_node, rm.attn_res_states, v.attn_res_mix.query,
+                                 v.attn_res_mix.rms_eps, v.attn_res_mix.score_scale)) {
+            v.attn_res_mix.active = true;
+            v.attn_res_mix.n_queries = static_cast<uint32_t>(v.attn_res_mix.query->ne[1]);
+            for (int j = 1; j < 3; ++j) {
+                const ggml_tensor* mj = nullptr;
+                uint32_t qj = 0;
+                if (!unwrap_mix_slice(base_inp[j], mj, qj) || mj != attn_mix_node ||
+                    qj != (v.is_swa ? 0u : static_cast<uint32_t>(j))) return false;
+            }
+            // Last state in attn_res mix is ALWAYS inpSA!
+            rm.inp_tensor = rm.attn_res_states.back();
+        } else {
+            if (unwrap_single_view(base_inp[0]) != unwrap_single_view(base_inp[1]) ||
+                unwrap_single_view(base_inp[0]) != unwrap_single_view(base_inp[2])) return false;
+            rm.inp_tensor = unwrap_single_view(base_inp[0]);
+        }
+
+        // 2e. Forward from FA: [RESHAPE/CONT] -> MUL(fa_out, SIGMOID(MUL_MAT(wqkv_gate, inp0_normed)))
+        //     -> MUL_MAT(wo) -> attn_post_conv -> [optional ADD(inpSA, attn_conv)]
+        const ggml_tensor* fa_after = fa;
+        while (true) {
+            const ggml_tensor* nxt = find_single_consumer(fa_after, GGML_OP_RESHAPE);
+            if (!nxt) nxt = find_single_consumer(fa_after, GGML_OP_PERMUTE);
+            if (!nxt) nxt = find_single_consumer(fa_after, GGML_OP_CONT);
+            if (!nxt) break;
+            fa_after = nxt;
+        }
+        const ggml_tensor* gate_mul = find_single_consumer(fa_after, GGML_OP_MUL);
+        if (!gate_mul || !gate_mul->src[0] || !gate_mul->src[1]) return false;
+        const ggml_tensor* g_sig = (gate_mul->src[0] == fa_after) ? gate_mul->src[1] : gate_mul->src[0];
+        if (!g_sig || g_sig->op != GGML_OP_UNARY || ggml_get_unary_op(g_sig) != GGML_UNARY_OP_SIGMOID ||
+            !g_sig->src[0]) return false;
+        const ggml_tensor *wg_b = nullptr, *wg_x = nullptr;
+        if (!match_linear(g_sig->src[0], v.wqkv_gate, wg_b, wg_x) || wg_b != nullptr ||
+            unwrap_single_view(wg_x) != unwrap_single_view(inp0_normed)) return false;
+
+        const ggml_tensor* wo_mm = find_single_consumer(gate_mul, GGML_OP_MUL_MAT);
+        if (!wo_mm || !wo_mm->src[0] || !is_leaf_weight(wo_mm->src[0])) return false;
+        v.wo = wo_mm->src[0];
+
+        // Find attn_post_conv: consumer of wo_mm that is ADD -> SCALE (matching convolve)
+        const ggml_tensor* attn_conv_add = find_single_consumer(wo_mm, GGML_OP_ADD);
+        const ggml_tensor* attn_conv_out = attn_conv_add ? find_single_consumer(attn_conv_add, GGML_OP_SCALE) : nullptr;
+        if (!attn_conv_out) return false;
+        const ggml_tensor *ac_in = nullptr, *ac_dyn = nullptr, *ac_st = nullptr, *ac_sc = nullptr;
+        uint32_t ac_ns = 0, ac_nt = 0, ac_rh = 0;
+        int32_t ac_rz = -1;
+        bool ac_rip = true;
+        if (!match_residual_convolve_node(attn_conv_out, rs_maps, ac_in, ac_dyn, v.attn_post_conv,
+                                         ac_st, ac_sc, ac_ns, ac_nt, ac_rh, ac_rz, ac_rip)) return false;
+        if (ac_in != wo_mm || ac_dyn != nullptr || ac_st != v.conv_states_all) return false;
+
+        // Check for optional post-attention residual ADD(inpSA, attn_conv_out)
+        const ggml_tensor* ffn_inp = attn_conv_out;
+        v.attn_has_residual = false;
+        if (auto it_c = consumers.find(attn_conv_out); it_c != consumers.end()) {
+            for (const ggml_tensor* cn : it_c->second) {
+                if (cn->op == GGML_OP_ADD &&
+                    ((cn->src[0] == rm.inp_tensor && cn->src[1] == attn_conv_out) ||
+                     (cn->src[1] == rm.inp_tensor && cn->src[0] == attn_conv_out))) {
+                    ffn_inp = cn;
+                    v.attn_has_residual = true;
+                    break;
+                }
+            }
+        }
+
+        // 2f. Forward from ffn_inp to l_out = ADD(ffn_inp, ffn_post_conv)
+        const ggml_tensor* l_out = nullptr;
+        const ggml_tensor* ffn_conv_out = nullptr;
+        if (auto it_c = consumers.find(ffn_inp); it_c != consumers.end()) {
+            for (const ggml_tensor* cn : it_c->second) {
+                if (cn->op == GGML_OP_ADD && cn->src[0] && cn->src[1]) {
+                    const ggml_tensor* other = (cn->src[0] == ffn_inp) ? cn->src[1] : cn->src[0];
+                    if (other->op == GGML_OP_SCALE) {
+                        l_out = cn;
+                        ffn_conv_out = other;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!l_out || !ffn_conv_out) return false;
+
+        const ggml_tensor *fc_in = nullptr, *fc_dyn = nullptr, *fc_st = nullptr, *fc_sc = nullptr;
+        uint32_t fc_ns = 0, fc_nt = 0, fc_rh = 0;
+        int32_t fc_rz = -1;
+        bool fc_rip = true;
+        if (!match_residual_convolve_node(ffn_conv_out, rs_maps, fc_in, fc_dyn, v.ffn_post_conv,
+                                         fc_st, fc_sc, fc_ns, fc_nt, fc_rh, fc_rz, fc_rip)) return false;
+        if (fc_dyn != nullptr || fc_st != v.conv_states_all) return false;
+
+        // Trace back from fc_in (MoE output) -> ffn_norm -> [optional loop_ctrl[3]] -> ffn_res_mix
+        // First find ffn_normed by tracing fc_in -> weighted -> down -> gate_up -> ffn_normed!
+        const ggml_tensor* ffn_normed = nullptr;
+        {
+            // Peek down_node->src[1] -> situ -> gate_up -> src[1]
+            const ggml_tensor* c0 = unwrap_single_view(fc_in);
+            if (c0 && c0->op == GGML_OP_CONT && c0->src[0]) c0 = c0->src[0];
+            while (c0 && c0->op == GGML_OP_ADD && c0->src[0]) c0 = c0->src[0];
+            if (!c0 || c0->op != GGML_OP_VIEW || !c0->src[0]) return false;
+            const ggml_tensor* wm = c0->src[0];
+            if (wm->op != GGML_OP_MUL || !wm->src[0] || !wm->src[1]) return false;
+            const ggml_tensor* dn = (wm->src[0]->op == GGML_OP_MUL_MAT_ID) ? wm->src[0] : wm->src[1];
+            if (!dn || dn->op != GGML_OP_MUL_MAT_ID || !dn->src[1]) return false;
+            const ggml_tensor* smul = unwrap_single_view(dn->src[1]);
+            if (!smul || smul->op != GGML_OP_MUL || !smul->src[0]) return false;
+            const ggml_tensor* amul = unwrap_single_view(smul->src[0]);
+            if (!amul || amul->op != GGML_OP_MUL || !amul->src[1]) return false;
+            const ggml_tensor* sig_cand = (amul->src[1]->op == GGML_OP_UNARY &&
+                                           ggml_get_unary_op(amul->src[1]) == GGML_UNARY_OP_SIGMOID)
+                                              ? amul->src[1]
+                                              : amul->src[0];
+            if (!sig_cand || !sig_cand->src[0]) return false;
+            const ggml_tensor* gu = strip_views(sig_cand->src[0], /*strip_cont=*/false);
+            if (!gu || gu->op != GGML_OP_MUL_MAT_ID || !gu->src[1]) return false;
+            ffn_normed = unwrap_single_view(gu->src[1]);
+        }
+        if (!ffn_normed || !match_situ_moe_ffn(fc_in, ffn_normed, v)) return false;
+
+        const ggml_tensor* ffn_pre = nullptr;
+        if (!match_rmsnorm_mul(ffn_normed, ffn_pre, v.ffn_norm_w, v.ffn_norm_eps)) return false;
+
+        const ggml_tensor* ffn_mix_in = ffn_pre;
+        {
+            const ggml_tensor *cc = nullptr, *cm = nullptr;
+            MatchedLoopControl mc;
+            if (match_loop_control_node(ffn_pre, cc, cm, mc)) {
+                if (!loop_msg_node) return false;
+                const ggml_tensor* mn = nullptr;
+                uint32_t qidx = 0;
+                if (!unwrap_mix_slice(cm, mn, qidx) || mn != loop_msg_node || qidx != 3u) return false;
+                v.loop_ctrl[3] = mc;
+                ffn_mix_in = cc;
+            } else if (loop_msg_node) {
+                return false;
+            }
+        }
+
+        const ggml_tensor* ffn_mix_node = nullptr;
+        uint32_t ffn_qidx = 0;
+        if (!unwrap_mix_slice(ffn_mix_in, ffn_mix_node, ffn_qidx) || ffn_qidx != 0u ||
+            !match_depth_mix_node(ffn_mix_node, rm.ffn_res_states, v.ffn_res_mix.query,
+                                  v.ffn_res_mix.rms_eps, v.ffn_res_mix.score_scale)) return false;
+        v.ffn_res_mix.active = true;
+        v.ffn_res_mix.n_queries = static_cast<uint32_t>(v.ffn_res_mix.query->ne[1]);
+        if (v.ffn_res_mix.n_queries != 1u || rm.ffn_res_states.back() != ffn_inp) return false;
+        // Remove trailing ffn_inp from ffn_res_states (executor supplies ffn_inp explicitly!)
+        rm.ffn_res_states.pop_back();
+
+        v.layer_out = l_out;
+        rm.out_tensor = l_out;
+    }
+
+    // 3. Match input prologue (visit 0 inp_tensor): optional tok_norm -> optional GET_ROWS(tok_embd, ids)
+    const ggml_tensor* init_hidden = raw_mixes[0].inp_tensor;
+    if (!init_hidden) return false;
+    {
+        const ggml_tensor* cur_in = init_hidden;
+        const ggml_tensor *tn_x = nullptr, *tn_w = nullptr;
+        float tn_eps = 1e-6f;
+        if (match_rmsnorm_mul(cur_in, tn_x, tn_w, tn_eps)) {
+            out.tok_norm_w = tn_w;
+            out.tok_norm_eps = tn_eps;
+            cur_in = unwrap_single_view(tn_x);
+        }
+        if (cur_in && cur_in->op == GGML_OP_GET_ROWS && cur_in->src[0] && cur_in->src[1] &&
+            is_leaf_weight(cur_in->src[0]) && cur_in->src[1]->type == GGML_TYPE_I32) {
+            out.has_fused_get_rows = true;
+            out.tok_embd_weight = cur_in->src[0];
+            out.tok_embd_ids = cur_in->src[1];
+            out.input_embd = cur_in;
+        } else {
+            out.input_embd = cur_in;
+        }
+    }
+
+    // 4. Match output head from last visit output (or backwards from last lm_head / vocab crop)
+    const ggml_tensor* last_out = raw_mixes.back().out_tensor;
+    // Locate output_res_mix -> output_norm -> [optional GET_ROWS(inp_out_ids)] -> lm_head -> [softcap] -> [vocab crop]
+    const ggml_tensor* out_mix_node = nullptr;
+    std::vector<const ggml_tensor*> out_res_states;
+    {
+        // Find RMS_NORM consumer of last_out, then trace up to MUL_MAT(scores, CONT(TRANSPOSE(states)))
+        const ggml_tensor* rn_last = find_single_consumer(unwrap_single_view(last_out), GGML_OP_RMS_NORM);
+        if (!rn_last) {
+            // May go through RESHAPE first
+            if (auto it = consumers.find(last_out); it != consumers.end()) {
+                for (const ggml_tensor* cn : it->second) {
+                    if (cn->op == GGML_OP_RESHAPE) {
+                        rn_last = find_single_consumer(cn, GGML_OP_RMS_NORM);
+                        if (rn_last) break;
+                    }
+                }
+            }
+        }
+        // Scan forward after last_out for the final depth mix -> output_norm -> lm_head
+        const int last_v_idx = node_idx.count(last_out) ? node_idx[last_out] : 0;
+        for (int i = last_v_idx + 1; i < n_nodes; ++i) {
+            const ggml_tensor* nd = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), i);
+            const ggml_tensor *on_x = nullptr, *on_w = nullptr;
+            float on_eps = 1e-6f;
+            if (match_rmsnorm_mul(nd, on_x, on_w, on_eps)) {
+                const ggml_tensor* mx = nullptr;
+                uint32_t qidx = 0;
+                std::vector<const ggml_tensor*> st;
+                const ggml_tensor* q = nullptr;
+                float meps = 1e-6f, msc = 0.0f;
+                if (unwrap_mix_slice(on_x, mx, qidx) && qidx == 0u &&
+                    match_depth_mix_node(mx, st, q, meps, msc) && !st.empty() && st.back() == last_out) {
+                    out_mix_node = mx;
+                    out_res_states = std::move(st);
+                    out.output_res_mix.active = true;
+                    out.output_res_mix.query = q;
+                    out.output_res_mix.n_queries = static_cast<uint32_t>(q->ne[1]);
+                    out.output_res_mix.rms_eps = meps;
+                    out.output_res_mix.score_scale = msc;
+                    out.output_norm_w = on_w;
+                    out.output_norm_eps = on_eps;
+                    out.output_norm_tensor = nd;
+                    break;
+                }
+            }
+        }
+    }
+    if (!out_mix_node || !out.output_norm_tensor) return false;
+
+    const ggml_tensor* head_in = out.output_norm_tensor;
+    if (const ggml_tensor* gr = find_single_consumer(head_in, GGML_OP_GET_ROWS);
+        gr && gr->src[0] == head_in && gr->src[1] && gr->src[1]->type == GGML_TYPE_I32) {
+        out.inp_out_ids = gr->src[1];
+        out.output_norm_tensor = gr;
+        head_in = gr;
+        out.n_outputs = static_cast<uint32_t>(gr->ne[1]);
+    } else {
+        out.n_outputs = out.M;
+    }
+
+    const ggml_tensor* lm_mm = find_single_consumer(head_in, GGML_OP_MUL_MAT);
+    if (!lm_mm || !lm_mm->src[0] || !is_leaf_weight(lm_mm->src[0]) ||
+        !is_supported_mm_weight_type(lm_mm->src[0]->type)) {
+        return false;
+    }
+    out.lm_head_w = lm_mm->src[0];
+    out.vocab_padded = static_cast<uint32_t>(out.lm_head_w->ne[1]);
+    out.vocab_unpadded = out.vocab_padded;
+
+    const ggml_tensor* logit_cur = lm_mm;
+    // Optional final logit softcapping: SCALE(TANH(SCALE(lm_mm, 1/c)), c)
+    if (const ggml_tensor* sc1 = find_single_consumer(logit_cur, GGML_OP_SCALE)) {
+        if (const ggml_tensor* th = find_single_consumer(sc1, GGML_OP_UNARY);
+            th && ggml_get_unary_op(th) == GGML_UNARY_OP_TANH) {
+            if (const ggml_tensor* sc2 = find_single_consumer(th, GGML_OP_SCALE)) {
+                const ggml_tensor* chk = nullptr;
+                float cap = 0.0f;
+                if (match_logit_softcap(sc2, chk, cap) && chk == lm_mm) {
+                    out.logit_softcap = cap;
+                    logit_cur = sc2;
+                }
+            }
+        }
+    }
+    // Optional unpadded vocab crop: CONT(VIEW(logit_cur, ne0=vocab_unpadded, offset=0))
+    if (const ggml_tensor* vw = find_single_consumer(logit_cur, GGML_OP_VIEW);
+        vw && vw->view_offs == 0 && vw->ne[0] < out.vocab_padded && vw->ne[1] == out.n_outputs) {
+        if (const ggml_tensor* ct = find_single_consumer(vw, GGML_OP_CONT)) {
+            out.vocab_unpadded = static_cast<uint32_t>(vw->ne[0]);
+            logit_cur = ct;
+        }
+    }
+    out.logits_tensor = logit_cur;
+    if (!node_idx.count(logit_cur)) return false;
+    out.last_node_idx = node_idx[logit_cur];
+
+    // 5. Pure-DAG Liveness Analysis -> Recycled Physical Slot Allocation (O(live_blocks) memory!)
+    // Map every producer tensor (init_hidden + visit[v].out_tensor) -> producer visit index (-1 .. n_visits-1)
+    std::unordered_map<const ggml_tensor*, int> producer_of;
+    producer_of[init_hidden] = -1;
+    for (size_t vi = 0; vi < n_visits; ++vi) {
+        producer_of[raw_mixes[vi].out_tensor] = static_cast<int>(vi);
+    }
+
+    // Compute last-use visit index for each producer (-1 -> idx 0, visit v -> idx v+1)
+    std::vector<int> last_use(n_visits + 1, -2);
+    auto record_use = [&](const ggml_tensor* t, int use_visit) -> bool {
+        auto it = producer_of.find(t);
+        if (it == producer_of.end()) return false;
+        const int pid = it->second + 1;
+        last_use[pid] = std::max(last_use[pid], use_visit);
+        return true;
+    };
+    for (size_t vi = 0; vi < n_visits; ++vi) {
+        const int iv = static_cast<int>(vi);
+        if (!record_use(raw_mixes[vi].inp_tensor, iv)) return false;
+        for (const ggml_tensor* t : raw_mixes[vi].loop_msg_states) {
+            if (!record_use(t, iv)) return false;
+        }
+        for (const ggml_tensor* t : raw_mixes[vi].attn_res_states) {
+            if (!record_use(t, iv)) return false;
+        }
+        for (const ggml_tensor* t : raw_mixes[vi].ffn_res_states) {
+            if (!record_use(t, iv)) return false;
+        }
+    }
+    for (const ggml_tensor* t : out_res_states) {
+        if (!record_use(t, static_cast<int>(n_visits))) return false;
+    }
+
+    std::vector<int32_t> slot_of(n_visits + 1, -1);
+    std::vector<int> slot_owner; // producer index currently occupying each slot, or -1 if free
+    auto alloc_slot = [&](int prod_idx) -> int32_t {
+        for (size_t s = 0; s < slot_owner.size(); ++s) {
+            if (slot_owner[s] < 0) {
+                slot_owner[s] = prod_idx;
+                return static_cast<int32_t>(s);
+            }
+        }
+        slot_owner.push_back(prod_idx);
+        return static_cast<int32_t>(slot_owner.size() - 1u);
+    };
+    slot_of[0] = alloc_slot(0); // Slot 0 = initial hidden state
+
+    for (size_t vi = 0; vi < n_visits; ++vi) {
+        const int iv = static_cast<int>(vi);
+        // Free slots whose current owner's last use was strictly BEFORE this visit
+        for (size_t s = 0; s < slot_owner.size(); ++s) {
+            const int p = slot_owner[s];
+            if (p >= 0 && last_use[p] < iv) {
+                slot_owner[s] = -1;
+            }
+        }
+        auto resolve = [&](const ggml_tensor* t) -> int32_t {
+            return slot_of[producer_of.at(t) + 1];
+        };
+        auto& v = out.visits[vi];
+        v.inp_slot = resolve(raw_mixes[vi].inp_tensor);
+        for (const ggml_tensor* t : raw_mixes[vi].loop_msg_states) {
+            v.loop_msg_mix.state_slots.push_back(resolve(t));
+        }
+        for (const ggml_tensor* t : raw_mixes[vi].attn_res_states) {
+            v.attn_res_mix.state_slots.push_back(resolve(t));
+        }
+        for (const ggml_tensor* t : raw_mixes[vi].ffn_res_states) {
+            v.ffn_res_mix.state_slots.push_back(resolve(t));
+        }
+        // Allocate out_slot (guaranteed distinct from all live inputs at iv!)
+        slot_of[iv + 1] = alloc_slot(iv + 1);
+        v.out_slot = slot_of[iv + 1];
+    }
+    for (const ggml_tensor* t : out_res_states) {
+        out.output_res_mix.state_slots.push_back(slot_of[producer_of.at(t) + 1]);
+    }
+    out.n_slots = static_cast<uint32_t>(slot_owner.size());
+
+    // 6. Compute structural hash
+    uint64_t h = 0x4c4f4f505452414eULL;
+    hash_combine(h, (static_cast<uint64_t>(out.hidden_size) << 32) | out.M);
+    hash_combine(h, (static_cast<uint64_t>(out.n_outputs) << 32) | out.n_slots);
+    hash_combine(h, (static_cast<uint64_t>(out.vocab_padded) << 32) | out.vocab_unpadded);
+    hash_combine(h, static_cast<uint64_t>(out.visits.size()));
+    hash_combine(h, reinterpret_cast<uintptr_t>(out.tok_norm_w));
+    hash_combine(h, reinterpret_cast<uintptr_t>(out.output_norm_w));
+    hash_combine(h, reinterpret_cast<uintptr_t>(out.lm_head_w));
+    for (const auto& v : out.visits) {
+        hash_combine(h, reinterpret_cast<uintptr_t>(v.wq));
+        hash_combine(h, reinterpret_cast<uintptr_t>(v.k_cache));
+        hash_combine(h, reinterpret_cast<uintptr_t>(v.conv_states_all));
+        hash_combine(h, reinterpret_cast<uintptr_t>(v.ffn_gate_up_exps));
+        hash_combine(h, (static_cast<uint64_t>(v.inp_slot) << 16) |
+                        (static_cast<uint64_t>(v.out_slot) << 8) |
+                        (v.is_swa ? 1u : 0u) | (v.has_tau ? 2u : 0u) | (v.attn_has_residual ? 4u : 0u));
+        hash_combine(h, static_cast<uint64_t>(v.loop_msg_mix.state_slots.size()));
     }
     out.structural_hash = h;
     return true;

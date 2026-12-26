@@ -47,6 +47,7 @@ add_library(cv84x6_core STATIC
     src/jit_qwen4_primitives.cpp
     src/jit_linear_hc.cpp
     src/jit_bidir_shortconv.cpp
+    src/jit_loop.cpp
     src/jit_layer.cpp
     src/vision.cpp
     src/cpu_ref.cpp
@@ -260,6 +261,16 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_jit_diffusion_2d PRIVATE cv84x6_core)
     target_compile_options(test_jit_diffusion_2d PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_jit_diffusion_2d COMMAND test_jit_diffusion_2d)
+
+    add_executable(test_jit_loop
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_jit_loop.cpp
+    )
+    target_include_directories(test_jit_loop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_jit_loop PRIVATE cv84x6_core)
+    target_compile_options(test_jit_loop PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_jit_loop COMMAND test_jit_loop)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)
@@ -391,6 +402,15 @@ if(CV84X6_BUILD_GGML_BACKEND)
         set_property(TARGET test_jit_bidir_shortconv APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
     endif()
 
+    if(TARGET test_jit_loop AND _CV84X6_GGML_LIB_DIR)
+        target_compile_definitions(test_jit_loop PRIVATE CV84X6_HAS_GGML_PLAN)
+        target_link_libraries(test_jit_loop PRIVATE
+            cv84x6_ggml_plan
+            "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+        )
+        set_property(TARGET test_jit_loop APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
+    endif()
+
     # Out-of-tree dynamic GGML backend plugin: libggml-cv84x6.so
     # Loaded by unmodified llama.cpp / stable-diffusion.cpp via GGML_BACKEND_PATH=/path/to/libggml-cv84x6.so
     add_library(ggml-cv84x6 SHARED src/ggml_backend_cv84x6.cpp)
@@ -454,6 +474,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/dense_prefill.cpp
             src/backend/dense_chunk.cpp
             src/backend/linear_hc/execute.cpp
+            src/backend/loop/execute.cpp
             src/backend/multi/pp_exec.cpp
             src/backend/multi/pp_hc.cpp
             src/backend/multi/tp_exec.cpp
