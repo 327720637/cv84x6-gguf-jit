@@ -1875,13 +1875,51 @@ uint32_t emit_layout_transform_2d_4core(MultiCoreCmdBuffer& cmd_buf, const Layou
     uint32_t hw_start[kCoreNum] = {0}, hw_len[kCoreNum] = {0};
     partition_balanced(HW, num_cores, hw_start, hw_len);
 
-    // Tiled 2D transpose in LMEM using WcTs (dst [tw_hw, tw_c] <-> [tw_c, tw_hw])
+    // Tiled 2D transpose in LMEM using WcTs (dst [tw_hw, tw_c] <-> [tw_c, tw_hw]).
+    // Widen spatial tile up to 256 when LMEM permits (4x fewer GDMA/TIU cmds & 512B bursts).
+    // When !nchw_to_nhwc and post_act != None, apply FP32 activation in-LMEM before L2S store!
+    const bool has_act = (!cfg.nchw_to_nhwc && cfg.post_act != DiffusionActKind::None);
+    const uint32_t max_hw = std::max<uint32_t>(1u, *std::max_element(hw_len, hw_len + num_cores));
     const uint32_t tc_cap = std::min<uint32_t>(C, 64u);
-    const uint32_t thw_cap = std::min<uint32_t>(std::max<uint32_t>(1u, *std::max_element(hw_len, hw_len + num_cores)), 64u);
+    auto calc_lmem = [&](uint32_t tc, uint32_t thw) -> uint32_t {
+        uint32_t used = align64(lmem_tensor_bytes(tc, thw, TiuPrec::Bf16)) +
+                        align64(lmem_tensor_bytes(thw, tc, TiuPrec::Bf16));
+        if (has_act) {
+            const uint32_t f32_sz = align64(lmem_tensor_bytes(tc, thw, TiuPrec::Fp32));
+            uint32_t n_f32 = 1u;
+            if (cfg.post_act == DiffusionActKind::Silu || cfg.post_act == DiffusionActKind::GeluErf) {
+                n_f32 = 6u;
+            } else if (cfg.post_act == DiffusionActKind::GeluTanh) {
+                n_f32 = 5u;
+            }
+            used += n_f32 * f32_sz;
+        }
+        return used;
+    };
+    uint32_t thw_cap = std::min<uint32_t>(max_hw, 256u);
+    while (thw_cap > 64u && calc_lmem(tc_cap, thw_cap) > kLaneSize) {
+        thw_cap /= 2u;
+    }
+    while (thw_cap > 16u && calc_lmem(tc_cap, thw_cap) > kLaneSize) {
+        thw_cap = std::max<uint32_t>(16u, thw_cap / 2u);
+    }
+
     uint32_t cur = 0;
     auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
-    const uint32_t a_l = alloc(lmem_tensor_bytes(std::max(tc_cap, thw_cap), std::max(tc_cap, thw_cap), TiuPrec::Bf16));
-    const uint32_t b_l = alloc(lmem_tensor_bytes(std::max(tc_cap, thw_cap), std::max(tc_cap, thw_cap), TiuPrec::Bf16));
+    const uint32_t a_l = alloc(cfg.nchw_to_nhwc ? lmem_tensor_bytes(tc_cap, thw_cap, TiuPrec::Bf16)
+                                                : lmem_tensor_bytes(thw_cap, tc_cap, TiuPrec::Bf16));
+    const uint32_t b_l = alloc(cfg.nchw_to_nhwc ? lmem_tensor_bytes(thw_cap, tc_cap, TiuPrec::Bf16)
+                                                : lmem_tensor_bytes(tc_cap, thw_cap, TiuPrec::Bf16));
+    uint32_t x_f = 0, t0 = 0, t1 = 0, t2 = 0, t3 = 0, t4 = 0;
+    if (has_act) {
+        const uint32_t f32_sz = lmem_tensor_bytes(tc_cap, thw_cap, TiuPrec::Fp32);
+        x_f = alloc(f32_sz);
+        if (cfg.post_act == DiffusionActKind::Silu || cfg.post_act == DiffusionActKind::GeluErf) {
+            t0 = alloc(f32_sz); t1 = alloc(f32_sz); t2 = alloc(f32_sz); t3 = alloc(f32_sz); t4 = alloc(f32_sz);
+        } else if (cfg.post_act == DiffusionActKind::GeluTanh) {
+            t0 = alloc(f32_sz); t1 = alloc(f32_sz); t2 = alloc(f32_sz); t3 = alloc(f32_sz);
+        }
+    }
 
     for (uint32_t core = 0; core < num_cores; ++core) {
         if (hw_len[core] == 0) continue;
@@ -1918,6 +1956,19 @@ uint32_t emit_layout_transform_2d_4core(MultiCoreCmdBuffer& cmd_buf, const Layou
                     } else {
                         st.emit_dma_tensor(make_s2l_2d(tp, tc, C_pad, DmaFormat::Bf16, cfg.tag_in, cfg.offset_in + nhwc_off, a_l));
                         emit_wc_ts_2d(st, TiuPrec::Bf16, tc, tp, b_l, a_l);
+                        if (has_act) {
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tc, tp, x_f, b_l);
+                            if (cfg.post_act == DiffusionActKind::Silu) {
+                                emit_lmem_fp32_silu(st, tc, tp, x_f, x_f, t4, t0, t1, t2, t3);
+                            } else if (cfg.post_act == DiffusionActKind::GeluTanh) {
+                                emit_lmem_fp32_gelu_tanh(st, tc, tp, x_f, x_f, t0, t1, t2, t3);
+                            } else if (cfg.post_act == DiffusionActKind::GeluErf) {
+                                emit_lmem_fp32_gelu_erf(st, tc, tp, x_f, x_f, t0, t1, t2, t3, t4);
+                            } else if (cfg.post_act == DiffusionActKind::Relu) {
+                                emit_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tc, tp, x_f, x_f, f32_bits(0.0f));
+                            }
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tc, tp, b_l, x_f);
+                        }
                         st.emit_dma_tensor(make_l2s_2d(tc, tp, HW, DmaFormat::Bf16, b_l, cfg.tag_out, cfg.offset_out + nchw_off));
                     }
                 }
@@ -2182,9 +2233,18 @@ uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg)
             }
         };
 
-        std::array<uint32_t, kCoreNum> zero_m_rows = {0, 0, 0, 0};
         if (sp.skip_im2col) {
-            emit_gemm_tile(sp.OH * sp.OW, nhwc_in_tag, n_in_off, n_out_off, false, zero_m_rows, true);
+            const uint32_t total_m = sp.OH * sp.OW;
+            const bool shard_1x1_m = (!cfg.is_quantized && num_cores > 1u &&
+                                      total_m >= num_cores &&
+                                      static_cast<uint64_t>(total_m) >= 4ULL * sp.oc_pad);
+            std::array<uint32_t, kCoreNum> m_rows = {0, 0, 0, 0};
+            if (shard_1x1_m) {
+                uint32_t r0[kCoreNum] = {0}, rlen[kCoreNum] = {0};
+                partition_balanced(total_m, num_cores, r0, rlen);
+                for (uint32_t c = 0; c < num_cores; ++c) m_rows[c] = rlen[c];
+            }
+            emit_gemm_tile(total_m, nhwc_in_tag, n_in_off, n_out_off, shard_1x1_m, m_rows, true);
         } else {
             uint32_t prev_cur_oh = 0;
             bool need_batch_end_barrier = false;
@@ -2248,9 +2308,10 @@ uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg)
                                      cfg.post_act == DiffusionActKind::Relu));
     const bool need_res = cfg.fuse_residual && !already_fused_res;
     const bool need_act = (cfg.post_act != DiffusionActKind::None) && !already_fused_act;
-    const bool has_step4 = (need_res || need_act);
+    const bool fuse_act_in_lt = (cfg.output_is_nchw && !need_res && need_act);
+    const bool has_step4 = (need_res || (need_act && !fuse_act_in_lt));
 
-    // Step 3: Optional NHWC -> NCHW transform (or unpad OC_pad -> OC)
+    // Step 3: Optional NHWC -> NCHW transform (with optional in-LMEM post_act fusion!)
     bool step3_emitted_end = false;
     if (cfg.output_is_nchw) {
         LayoutTransform2dConfig lt;
@@ -2260,6 +2321,7 @@ uint32_t emit_conv2d_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dConfig& cfg)
         lt.H = sp.OH;
         lt.W = sp.OW;
         lt.nchw_to_nhwc = false;
+        lt.post_act = fuse_act_in_lt ? cfg.post_act : DiffusionActKind::None;
         lt.tag_in = nhwc_out_tag;
         lt.offset_in = nhwc_out_base;
         lt.tag_out = cfg.tag_out;

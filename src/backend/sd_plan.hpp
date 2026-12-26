@@ -214,15 +214,19 @@ struct SdGraphSegment {
     bool conv1d_clamp = false;
     float conv1d_clamp_min = -1.0f;
     float conv1d_clamp_max = 1.0f;
+    bool conv1d_has_pad_right = false;
+    uint32_t conv1d_pad_right = 0;
     uint32_t ct1d_stride = 1;
     uint32_t ct1d_crop_left = 0;
     uint32_t ct1d_crop_right = 0;
     const ggml_tensor* snake_alpha = nullptr;
     const ggml_tensor* snake_beta = nullptr;
     bool snake_exp_params = true;
+    bool snake_inv_beta = false;
     float snake_eps = 1e-9f;
     const ggml_tensor* act1d_up_filter = nullptr;
     const ggml_tensor* act1d_down_filter = nullptr;
+    bool act1d_up_filter_reversed = false;
 
     // FusedViTBlock (reuses weight/bias for W_qkv, weight0/bias0 for W_out,
     // weight2/bias2 for W_fc1, norm_rms/eps/norm_w/norm_b for Norm1, attn_* for JointAttention,

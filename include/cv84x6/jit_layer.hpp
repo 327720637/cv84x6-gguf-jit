@@ -259,6 +259,7 @@ struct TransformerLayerConfig {
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
     bool has_v_norm = false;       // Unweighted per-head RMSNorm on V before KV cache write
     float v_norm_eps = 0.0f;       // 0.0 = use rms_eps
+    bool fused_qkv = false;        // Single packed QKV projection [hidden, q_dim + 2*kv_dim] stored in q_w/q_q/q_b
     bool k_eq_v = false;           // Reuse K projection output as V input (wv == nullptr)
     bool fa_skip_kv_write = false; // KV-shared layer: read existing KV cache without K/V proj or write
     bool has_attn_post_norm = false;
@@ -273,6 +274,7 @@ struct TransformerLayerConfig {
     bool has_o_bias = false;
     bool attn_output_gate = false;
     bool attn_output_gate_separate = false;
+    bool attn_output_gate_per_head = false;
     bool has_attn_gate_bias = false;
 
     // Optional explicit KV read/write tags (defaults preserve legacy Tags 5..8)
@@ -440,7 +442,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 bool separate_attn_gate = false,
                                 uint32_t ple_dim = 0,
                                 uint32_t ple_n_layers = 0,
-                                bool allocate_shortconv = false);
+                                bool allocate_shortconv = false,
+                                bool fused_qkv = false);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
                                      bool causal_suffix = false, uint32_t index_streams = 0);

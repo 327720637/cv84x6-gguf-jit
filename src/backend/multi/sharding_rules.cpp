@@ -26,8 +26,9 @@ bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_r
     if ((K % blck) != 0) return false;
     const int64_t k_sub = K / static_cast<int64_t>(n_ranks);
     if ((k_sub % blck) == 0 || (k_sub % 32) != 0) return false;
-    // Full-block K-quants that unpack losslessly to single-plane group_size=32 DQ2
-    // (W4-g32 for Q4_K/IQ3_S, W8-g32 for Q5_K/Q6_K) can be sliced along K at any 32-element boundary.
+    // Full-block K-quants that unpack losslessly to group_size=32 DQ2 (W4-g32 for Q4_K/IQ3_S,
+    // compact split-plane W5-g32/W6-g16 for Q5_K/Q6_K when k_sub % 128 == 0, else W8-g32)
+    // can be sliced along K at any 32-element boundary.
     return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
            type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S;
 }

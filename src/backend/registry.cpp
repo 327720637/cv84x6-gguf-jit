@@ -205,7 +205,9 @@ void cv84x6_dev_get_props(ggml_backend_dev_t dev, ggml_backend_dev_props* props)
     props->caps.host_buffer = false;
     props->caps.buffer_from_host_ptr = false;
     props->caps.events = true;
+#ifdef CV84X6_GGML_HAS_MMAP_SUPPORT
     props->caps.mmap_support = true;
+#endif
 #if GGML_BACKEND_API_VERSION == 3
     props->caps.fast_async_host_input = false;
 #endif

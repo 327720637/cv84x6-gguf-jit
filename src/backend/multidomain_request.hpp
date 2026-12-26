@@ -65,7 +65,7 @@ struct MultiDomainRequest {
     std::vector<uint32_t> layer_domain{};
     uint32_t max_ffn = 0, max_n_heads = 0, max_n_kv_heads = 0, max_head_dim = 0;
     uint32_t max_ffn_exp = 0, max_top_k = 0, max_experts = 0;
-    bool any_attn_gate = false, any_sep_attn_gate = false;
+    bool any_attn_gate = false, any_sep_attn_gate = false, any_fused_qkv = false;
     bool all_pmoe_sliced = true;
     std::vector<ResolvedMoeWeights> pmoe_w{};
     const MoeAuxPack* pmoe_aux = nullptr;

@@ -3,12 +3,20 @@
 #include "sd_plan.hpp"
 #include "common.hpp"
 #include "weights.hpp"
+#include "ggml-backend.h"
 
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 namespace cv84x6::backend::sd_exec {
+
+inline bool is_static_weight_buf(ggml_backend_buffer_t buf) noexcept {
+    if (!buf) return false;
+    const enum ggml_backend_buffer_usage usage = ggml_backend_buffer_get_usage(buf);
+    return usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+           (usage == GGML_BACKEND_BUFFER_USAGE_ANY && !ggml_backend_buffer_is_host(buf));
+}
 
 inline const ggml_tensor* peel_reshape_view(const ggml_tensor* t) {
     while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0]) {
@@ -75,6 +83,7 @@ struct SegmentPlanner {
     void match_activation_or_snake_1d(int i, const ggml_tensor* n);
     void match_conv_transpose_1d(int i, const ggml_tensor* n);
     void match_conv(int i, const ggml_tensor* n);
+    void match_conv1x1_nhwc(int i, const ggml_tensor* n);
     void match_group_norm(int i, const ggml_tensor* n);
     void match_upscale(int i, const ggml_tensor* n);
     void match_adaln(int i, const ggml_tensor* n);

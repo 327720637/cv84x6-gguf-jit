@@ -1,4 +1,5 @@
 #include "fallback.hpp"
+#include "audio_ops.hpp"
 #include "cv84x6/ggml_graph_plan.hpp"
 #include "sd.hpp"
 #include "stats.hpp"
@@ -26,6 +27,7 @@ ggml_status unsupported_fallback(const ggml_tensor* node) {
 
 namespace {
 
+#ifdef CV84X6_GGML_HAS_DSV4_HC
 ggml_status hc_fallback(const ggml_tensor* dst) {
     if (!supports_hc(dst)) return unsupported_fallback(dst);
     const auto x = fetch_tensor_as_f32_flat(dst->src[0]);
@@ -74,7 +76,9 @@ ggml_status hc_fallback(const ggml_tensor* dst) {
     store_f32_to_tensor(dst, out);
     return GGML_STATUS_SUCCESS;
 }
+#endif
 
+#ifdef CV84X6_GGML_HAS_LIGHTNING_INDEXER
 ggml_status indexer_fallback(const ggml_tensor* dst) {
     if (!supports_indexer(dst)) return unsupported_fallback(dst);
     const auto q = fetch_tensor_as_f32_flat(dst->src[0]);
@@ -104,6 +108,7 @@ ggml_status indexer_fallback(const ggml_tensor* dst) {
     store_f32_to_tensor(dst, out);
     return GGML_STATUS_SUCCESS;
 }
+#endif
 
 ggml_status selection_fallback(const ggml_tensor* dst) {
     const TopSelection sel(dst);
@@ -180,6 +185,10 @@ ggml_status selection_fallback(const ggml_tensor* dst) {
 ggml_status execute_single_op_fallback(const ggml_tensor* node) {
     if (!node) return GGML_STATUS_FAILED;
     {
+        ggml_status audio_st = GGML_STATUS_SUCCESS;
+        if (try_execute_audio_single_op_fallback(node, audio_st)) return audio_st;
+    }
+    {
         ggml_status sd_st = GGML_STATUS_SUCCESS;
         if (sd_exec::try_execute_sd_single_op_fallback(node, sd_st)) return sd_st;
     }
@@ -199,12 +208,16 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
 
         case GGML_OP_CONV_2D_DW:
             return depthwise_fallback(node);
+#ifdef CV84X6_GGML_HAS_DSV4_HC
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             return hc_fallback(node);
+#endif
+#ifdef CV84X6_GGML_HAS_LIGHTNING_INDEXER
         case GGML_OP_LIGHTNING_INDEXER:
             return indexer_fallback(node);
-#if GGML_BACKEND_API_VERSION >= 3
+#endif
+#ifdef CV84X6_GGML_HAS_TOP_K_MASK
         case GGML_OP_TOP_K_MASK:
 #endif
         case GGML_OP_CUSTOM:
@@ -415,6 +428,9 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
 
         case GGML_OP_POOL_1D:
             return pool_1d_fallback(node);
+
+        case GGML_OP_POOL_2D:
+            return pool_2d_fallback(node);
 
         case GGML_OP_UPSCALE:
             return upscale_fallback(node);

@@ -38,8 +38,10 @@ bool is_repackable_weight(const ggml_tensor* t) {
     const uint64_t K = static_cast<uint64_t>(t->ne[0]);
     const uint64_t N = static_cast<uint64_t>(t->ne[1]);
     if (N == 0 || K == 0 || (K % 32u) != 0) return false;
-    if ((gt == GgmlType::Q3_K || gt == GgmlType::Q5_K || gt == GgmlType::Q6_K ||
-         gt == GgmlType::IQ3_S || gt == GgmlType::IQ4_XS) &&
+    if ((gt == GgmlType::Q5_K || gt == GgmlType::Q6_K) && (K % 128u) != 0) {
+        return false;
+    }
+    if ((gt == GgmlType::Q3_K || gt == GgmlType::IQ3_S || gt == GgmlType::IQ4_XS) &&
         (K % 256u) != 0) {
         return false;
     }
@@ -70,10 +72,19 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
             out_bits = 4u;
             out_w_bytes = N * (K / 2u);
             break;
-        case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_Q5_K:
+            // Split-plane W5-g32 supports K % 128 == 0 (full 256-elem superblocks and 128-elem half-superblocks).
+            if (K % 128u != 0 || ((K % 256u != 0) && env_flag("CV84X6_NO_SUBBLOCK_W5"))) {
+                out_bits = 8u;
+                out_w_bytes = N * K;
+                break;
+            }
+            out_bits = 5u;
+            out_w_bytes = N * (K / 2u) + N * (K / 8u);
+            break;
+        case GGML_TYPE_IQ4_NL:
         case GGML_TYPE_IQ4_XS:
-            // Split-plane W5 requires K % 256 == 0; fall back to lossless W8-g32 for partial 256-element tiles.
+            // IQ4 split-plane W5 requires K % 256 == 0; fall back to lossless W8-g32 for partial 256-element tiles.
             if (K % 256u != 0) {
                 out_bits = 8u;
                 out_w_bytes = N * K;
@@ -82,8 +93,17 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
             out_bits = 5u;
             out_w_bytes = N * (K / 2u) + N * (K / 8u);
             break;
-        case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q6_K:
+            // Split-plane W6-g16 natively partitions into independent 128-element half-superblocks.
+            if (K % 128u != 0 || ((K % 256u != 0) && env_flag("CV84X6_NO_SUBBLOCK_W5"))) {
+                out_bits = 8u;
+                out_w_bytes = N * K;
+                break;
+            }
+            out_bits = 6u;
+            out_w_bytes = N * (K / 2u) + N * (K / 4u);
+            break;
+        case GGML_TYPE_Q3_K:
             // Split-plane W6 requires K % 256 == 0; fall back to lossless W8-g32 for partial 256-element tiles.
             if (K % 256u != 0) {
                 out_bits = 8u;
@@ -304,7 +324,13 @@ bool pack_mapped_weight(IonBuffer& ion, const uint8_t* src, GgmlType type, const
                                                         : static_cast<const void*>(part.scale_zp.data());
             if (sliced && sl.lane_major) {
                 scatter_rows_lane_major(dst + w0, part.weights.data(), r, nr, sl.slice_n, p0);
-                if (p1) scatter_rows_lane_major(dst + w1, part.weights.data() + nr * p0, r, nr, sl.slice_n, p1);
+                if (p1) {
+                    if ((p1 % kEuBytes) == 0) {
+                        scatter_rows_lane_major(dst + w1, part.weights.data() + nr * p0, r, nr, sl.slice_n, p1);
+                    } else {
+                        std::memcpy(dst + w1 + r * p1, part.weights.data() + nr * p0, nr * p1);
+                    }
+                }
                 scatter_rows_lane_major(dst + q, static_cast<const uint8_t*>(scales), r, nr, sl.slice_n, qb);
             } else {
                 std::memcpy(dst + w0 + r * p0, part.weights.data(), nr * p0);
@@ -511,8 +537,13 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
                                 if (sl.p1_kb > 0) {
                                     uint8_t* w1_dst = w1_chunk.data() +
                                                       (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
-                                    scatter_rows_lane_major(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
-                                                            0, sl.slice_n, sl.slice_n, sl.p1_kb);
+                                    if ((sl.p1_kb % kEuBytes) == 0) {
+                                        scatter_rows_lane_major(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                                0, sl.slice_n, sl.slice_n, sl.p1_kb);
+                                    } else {
+                                        std::memcpy(w1_dst, p1_src + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                    sl.w1_exp_stride);
+                                    }
                                 }
                                 scatter_rows_lane_major(q_dst, q_src + static_cast<size_t>(s) * sl.q_exp_stride,
                                                         0, sl.slice_n, sl.slice_n,
@@ -636,12 +667,6 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
     const size_t full_row_src_bytes = (static_cast<size_t>(K_full) / bs) * ts;
     const size_t full_exp_src_bytes = static_cast<size_t>(N) * full_row_src_bytes;
 
-    // Single-plane lossless DQ2 unpack on full K (W4-g32 for Q4_K/IQ3_S, W8-g32 for Q5_K/Q6_K).
-    RepackOptions ropts;
-    ropts.compact_q5k = false;
-    ropts.compact_q6k = false;
-    ropts.compact_sym_scale = !env_flag("CV84X6_DISABLE_SYM_SCALE_2B");
-
     struct RankLayout {
         uint64_t base_off = 0;
         size_t q_rel = 0;
@@ -689,8 +714,19 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
     const uint32_t exp_bits = rls[0].bits;
     const uint32_t exp_gs = rls[0].gs;
     const uint16_t sym_zp = rls[0].sym_zp;
+
+    // Lossless DQ2 unpack on full K: compact split-plane W5-g32 / W6-g16 whenever K_r % 128 == 0,
+    // W4-g32 for Q4_K/IQ3_S, or lossless W8-g32 fallback for narrower K_r (< 128 or odd % 128).
+    RepackOptions ropts;
+    ropts.compact_q5k = (exp_bits == 5u);
+    ropts.compact_q6k = (exp_bits == 6u);
+    ropts.compact_sym_scale = !env_flag("CV84X6_DISABLE_SYM_SCALE_2B");
+
     const size_t p0_full = (exp_bits == 8u) ? K_full : (K_full / 2u);
     const size_t p0_r = (exp_bits == 8u) ? K_r : (K_r / 2u);
+    const size_t p1_full = (exp_bits == 5u) ? (K_full / 8u) : ((exp_bits == 6u) ? (K_full / 4u) : 0u);
+    const size_t p1_r = (exp_bits == 5u) ? (K_r / 8u) : ((exp_bits == 6u) ? (K_r / 4u) : 0u);
+    const bool w5_half_pack = (exp_bits == 5u && (K_r % 256u) == 128u);
     const size_t q_elem_b = (sym_zp != 0) ? sizeof(uint16_t) : sizeof(uint32_t);
     const size_t ng_full = K_full / exp_gs;
     const size_t ng_r = K_r / exp_gs;
@@ -698,34 +734,58 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
     const size_t q_row_r = ng_r * q_elem_b;
 
     auto extract_rank_slice = [&](const Dq2PackedWeight& full, uint32_t rows, size_t r,
-                                  uint8_t* dst_w, uint8_t* dst_q) {
+                                  uint8_t* dst_w0, uint8_t* dst_w1, uint8_t* dst_q) {
         if (full.weight_bits != exp_bits || full.group_size != exp_gs ||
-            full.plane1_k_bytes() != 0u || full.sym_zp_bf16 != sym_zp) {
+            full.plane1_k_bytes() != p1_full || full.sym_zp_bf16 != sym_zp) {
             throw std::logic_error("repack_and_upload_row_k_slices: repacked layout mismatch");
         }
-        const uint8_t* w_src = full.weights.data();
+        const uint8_t* w0_src = full.weights.data();
+        const uint8_t* w1_src = (p1_full > 0u) ? (full.weights.data() + full.plane1_byte_offset()) : nullptr;
         const uint8_t* q_src = full.has_sym_scale_2b()
                                    ? reinterpret_cast<const uint8_t*>(full.scale_bf16.data())
                                    : reinterpret_cast<const uint8_t*>(full.scale_zp.data());
+        const uint32_t nh_r = K_r / 128u;
         for (uint32_t row = 0; row < rows; ++row) {
-            std::memcpy(dst_w + static_cast<size_t>(row) * p0_r,
-                        w_src + static_cast<size_t>(row) * p0_full + r * p0_r, p0_r);
+            std::memcpy(dst_w0 + static_cast<size_t>(row) * p0_r,
+                        w0_src + static_cast<size_t>(row) * p0_full + r * p0_r, p0_r);
+            if (p1_r > 0u) {
+                uint8_t* d1 = dst_w1 + static_cast<size_t>(row) * p1_r;
+                const uint8_t* s1_row = w1_src + static_cast<size_t>(row) * p1_full;
+                if (w5_half_pack) {
+                    for (uint32_t hb = 0; hb < nh_r; ++hb) {
+                        const uint32_t h_idx = static_cast<uint32_t>(r) * nh_r + hb;
+                        const uint32_t sb = h_idx >> 1;
+                        const uint32_t shift = (h_idx & 1u) ? 4u : 0u;
+                        const uint8_t* qh = s1_row + static_cast<size_t>(sb) * 32u;
+                        uint8_t* whi = d1 + static_cast<size_t>(hb) * 16u;
+                        for (uint32_t l = 0; l < 16u; ++l) {
+                            const uint8_t lo_nib = static_cast<uint8_t>((qh[l] >> shift) & 0x0Fu);
+                            const uint8_t hi_nib = static_cast<uint8_t>((qh[l + 16u] >> shift) & 0x0Fu);
+                            whi[l] = static_cast<uint8_t>(lo_nib | (hi_nib << 4u));
+                        }
+                    }
+                } else {
+                    std::memcpy(d1, s1_row + r * p1_r, p1_r);
+                }
+            }
             std::memcpy(dst_q + static_cast<size_t>(row) * q_row_r,
                         q_src + static_cast<size_t>(row) * q_row_full + r * q_row_r, q_row_r);
         }
     };
 
     if (E == 1u) {
-        const size_t row_out_b = p0_r + q_row_r;
+        const size_t row_out_b = p0_r + p1_r + q_row_r;
         const uint32_t chunk_rows = std::max<uint32_t>(
             1u, std::min<uint32_t>(N, static_cast<uint32_t>(
                                           (4ULL * 1024ULL * 1024ULL) /
                                           std::max<size_t>(1u, row_out_b * n_ranks))));
         const uint32_t tile_rows = std::max<uint32_t>(1u, (256u * 1024u) / std::max<uint32_t>(1u, K_full));
-        std::vector<std::vector<uint8_t>> w_chunks(n_ranks);
+        std::vector<std::vector<uint8_t>> w0_chunks(n_ranks);
+        std::vector<std::vector<uint8_t>> w1_chunks(n_ranks);
         std::vector<std::vector<uint8_t>> q_chunks(n_ranks);
         for (size_t r = 0; r < n_ranks; ++r) {
-            w_chunks[r].resize(static_cast<size_t>(chunk_rows) * p0_r);
+            w0_chunks[r].resize(static_cast<size_t>(chunk_rows) * p0_r);
+            if (p1_r > 0u) w1_chunks[r].resize(static_cast<size_t>(chunk_rows) * p1_r);
             q_chunks[r].resize(static_cast<size_t>(chunk_rows) * q_row_r);
 #ifndef CV84X6_ENABLE_BMLIB
             auto& hp = rls[r].meta.host_packed_exps[0];
@@ -734,7 +794,7 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
             hp.group_size = exp_gs;
             hp.weight_bits = exp_bits;
             hp.sym_zp_bf16 = sym_zp;
-            hp.weights.resize(static_cast<size_t>(N) * p0_r);
+            hp.weights.resize(static_cast<size_t>(N) * (p0_r + p1_r));
             if (sym_zp != 0) hp.scale_bf16.resize(static_cast<size_t>(N) * ng_r);
             else hp.scale_zp.resize(static_cast<size_t>(N) * ng_r);
 #endif
@@ -756,20 +816,31 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                     const auto full = repack_tensor_to_dq2(info, ropts);
                     for (size_t r = 0; r < n_ranks; ++r) {
                         extract_rank_slice(full, nr, r,
-                                           w_chunks[r].data() + static_cast<size_t>(lr) * p0_r,
+                                           w0_chunks[r].data() + static_cast<size_t>(lr) * p0_r,
+                                           p1_r ? (w1_chunks[r].data() + static_cast<size_t>(lr) * p1_r) : nullptr,
                                            q_chunks[r].data() + static_cast<size_t>(lr) * q_row_r);
                     }
                 }
             }, detail::WorkerPool::host_workers());
             for (size_t r = 0; r < n_ranks; ++r) {
                 rank_bufs[r]->write_raw(rls[r].base_off + static_cast<uint64_t>(r0) * p0_r,
-                                        w_chunks[r].data(), static_cast<size_t>(cur_rows) * p0_r);
+                                        w0_chunks[r].data(), static_cast<size_t>(cur_rows) * p0_r);
+                if (p1_r > 0u) {
+                    rank_bufs[r]->write_raw(rls[r].base_off + static_cast<uint64_t>(N) * p0_r +
+                                                static_cast<uint64_t>(r0) * p1_r,
+                                            w1_chunks[r].data(), static_cast<size_t>(cur_rows) * p1_r);
+                }
                 rank_bufs[r]->write_raw(rls[r].base_off + rls[r].q_rel + static_cast<uint64_t>(r0) * q_row_r,
                                         q_chunks[r].data(), static_cast<size_t>(cur_rows) * q_row_r);
 #ifndef CV84X6_ENABLE_BMLIB
                 auto& hp = rls[r].meta.host_packed_exps[0];
                 std::memcpy(hp.weights.data() + static_cast<size_t>(r0) * p0_r,
-                            w_chunks[r].data(), static_cast<size_t>(cur_rows) * p0_r);
+                            w0_chunks[r].data(), static_cast<size_t>(cur_rows) * p0_r);
+                if (p1_r > 0u) {
+                    std::memcpy(hp.weights.data() + static_cast<size_t>(N) * p0_r +
+                                    static_cast<size_t>(r0) * p1_r,
+                                w1_chunks[r].data(), static_cast<size_t>(cur_rows) * p1_r);
+                }
                 if (sym_zp != 0) {
                     std::memcpy(hp.scale_bf16.data() + static_cast<size_t>(r0) * ng_r,
                                 q_chunks[r].data(), static_cast<size_t>(cur_rows) * q_row_r);
@@ -789,15 +860,20 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
         if (all_sliced) {
             const auto& sl0 = rls[0].sl;
             std::vector<std::vector<uint8_t>> w0_chunks(n_ranks);
+            std::vector<std::vector<uint8_t>> w1_chunks(n_ranks);
             std::vector<std::vector<uint8_t>> q_chunks(n_ranks);
             for (size_t r = 0; r < n_ranks; ++r) {
                 w0_chunks[r].assign(static_cast<size_t>(sl0.n_slices) * chunk_e * sl0.w0_exp_stride, 0);
+                if (sl0.p1_kb > 0u) {
+                    w1_chunks[r].assign(static_cast<size_t>(sl0.n_slices) * chunk_e * sl0.w1_exp_stride, 0);
+                }
                 q_chunks[r].assign(static_cast<size_t>(sl0.n_slices) * chunk_e * sl0.q_exp_stride, 0);
             }
             for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
                 const uint32_t cur_e = std::min(chunk_e, E - e0);
                 g_thread_pool().parallel_for(cur_e, 1u, [&](size_t lb, size_t le_end) {
-                    std::vector<uint8_t> w_tmp(static_cast<size_t>(N) * p0_r);
+                    std::vector<uint8_t> w0_tmp(static_cast<size_t>(N) * p0_r);
+                    std::vector<uint8_t> w1_tmp(p1_r ? (static_cast<size_t>(N) * p1_r) : 0u);
                     std::vector<uint8_t> q_tmp(static_cast<size_t>(N) * q_row_r);
                     for (size_t le = lb; le < le_end; ++le) {
                         const uint32_t e = e0 + static_cast<uint32_t>(le);
@@ -811,7 +887,8 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                         info.data = raw_full + static_cast<size_t>(e) * full_exp_src_bytes;
                         const auto full = repack_tensor_to_dq2(info, ropts);
                         for (size_t r = 0; r < n_ranks; ++r) {
-                            extract_rank_slice(full, N, r, w_tmp.data(), q_tmp.data());
+                            extract_rank_slice(full, N, r, w0_tmp.data(),
+                                               p1_r ? w1_tmp.data() : nullptr, q_tmp.data());
                             const auto& sl = rls[r].sl;
                             for (uint32_t s = 0; s < sl.n_slices; ++s) {
                                 uint8_t* w0_dst = w0_chunks[r].data() +
@@ -820,15 +897,33 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                                                  (static_cast<size_t>(s) * cur_e + le) * sl.q_exp_stride;
                                 if (sl.lane_major) {
                                     scatter_rows_lane_major(w0_dst,
-                                                            w_tmp.data() + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                                            w0_tmp.data() + static_cast<size_t>(s) * sl.w0_exp_stride,
                                                             0, sl.slice_n, sl.slice_n, sl.p0_kb);
+                                    if (sl.p1_kb > 0u) {
+                                        uint8_t* w1_dst = w1_chunks[r].data() +
+                                                          (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
+                                        if ((sl.p1_kb % kEuBytes) == 0u) {
+                                            scatter_rows_lane_major(
+                                                w1_dst, w1_tmp.data() + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                0, sl.slice_n, sl.slice_n, sl.p1_kb);
+                                        } else {
+                                            std::memcpy(w1_dst, w1_tmp.data() + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                        sl.w1_exp_stride);
+                                        }
+                                    }
                                     scatter_rows_lane_major(q_dst,
                                                             q_tmp.data() + static_cast<size_t>(s) * sl.q_exp_stride,
                                                             0, sl.slice_n, sl.slice_n,
                                                             static_cast<size_t>(sl.ng) * sl.q_elem_bytes);
                                 } else {
-                                    std::memcpy(w0_dst, w_tmp.data() + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                    std::memcpy(w0_dst, w0_tmp.data() + static_cast<size_t>(s) * sl.w0_exp_stride,
                                                 sl.w0_exp_stride);
+                                    if (sl.p1_kb > 0u) {
+                                        uint8_t* w1_dst = w1_chunks[r].data() +
+                                                          (static_cast<size_t>(s) * cur_e + le) * sl.w1_exp_stride;
+                                        std::memcpy(w1_dst, w1_tmp.data() + static_cast<size_t>(s) * sl.w1_exp_stride,
+                                                    sl.w1_exp_stride);
+                                    }
                                     std::memcpy(q_dst, q_tmp.data() + static_cast<size_t>(s) * sl.q_exp_stride,
                                                 sl.q_exp_stride);
                                 }
@@ -840,7 +935,11 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                             hp.group_size = exp_gs;
                             hp.weight_bits = exp_bits;
                             hp.sym_zp_bf16 = sym_zp;
-                            hp.weights = w_tmp;
+                            hp.weights.resize(w0_tmp.size() + w1_tmp.size());
+                            std::memcpy(hp.weights.data(), w0_tmp.data(), w0_tmp.size());
+                            if (!w1_tmp.empty()) {
+                                std::memcpy(hp.weights.data() + w0_tmp.size(), w1_tmp.data(), w1_tmp.size());
+                            }
                             if (sym_zp != 0) {
                                 hp.scale_bf16.resize(static_cast<size_t>(N) * ng_r);
                                 std::memcpy(hp.scale_bf16.data(), q_tmp.data(), q_tmp.size());
@@ -860,6 +959,13 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                                 static_cast<uint64_t>(e0) * sl.w0_exp_stride,
                             w0_chunks[r].data() + static_cast<size_t>(s) * cur_e * sl.w0_exp_stride,
                             static_cast<size_t>(cur_e) * sl.w0_exp_stride);
+                        if (sl.p1_kb > 0u) {
+                            rank_bufs[r]->write_raw(
+                                rls[r].base_off + sl.w1_base + static_cast<uint64_t>(s) * sl.w1_slice_stride +
+                                    static_cast<uint64_t>(e0) * sl.w1_exp_stride,
+                                w1_chunks[r].data() + static_cast<size_t>(s) * cur_e * sl.w1_exp_stride,
+                                static_cast<size_t>(cur_e) * sl.w1_exp_stride);
+                        }
                         rank_bufs[r]->write_raw(
                             rls[r].base_off + sl.q_base + static_cast<uint64_t>(s) * sl.q_slice_stride +
                                 static_cast<uint64_t>(e0) * sl.q_exp_stride,
@@ -870,6 +976,7 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
             }
             for (size_t r = 0; r < n_ranks; ++r) {
                 rls[r].sl.w0_base += rls[r].base_off;
+                if (rls[r].sl.p1_kb > 0u) rls[r].sl.w1_base += rls[r].base_off;
                 rls[r].sl.q_base += rls[r].base_off;
                 rls[r].meta.moe_sliced = rls[r].sl;
             }
@@ -894,7 +1001,8 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                         const auto full = repack_tensor_to_dq2(info, ropts);
                         for (size_t r = 0; r < n_ranks; ++r) {
                             uint8_t* dst = chunk_bufs[r].data() + static_cast<size_t>(le) * rls[r].exp_stride;
-                            extract_rank_slice(full, N, r, dst, dst + rls[r].q_rel);
+                            uint8_t* dst_w1 = (p1_r > 0u) ? (dst + static_cast<size_t>(N) * p0_r) : nullptr;
+                            extract_rank_slice(full, N, r, dst, dst_w1, dst + rls[r].q_rel);
 #ifndef CV84X6_ENABLE_BMLIB
                             auto& hp = rls[r].meta.host_packed_exps[e];
                             hp.N = N;
@@ -902,7 +1010,7 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
                             hp.group_size = exp_gs;
                             hp.weight_bits = exp_bits;
                             hp.sym_zp_bf16 = sym_zp;
-                            hp.weights.assign(dst, dst + static_cast<size_t>(N) * p0_r);
+                            hp.weights.assign(dst, dst + static_cast<size_t>(N) * (p0_r + p1_r));
                             if (sym_zp != 0) {
                                 hp.scale_bf16.resize(static_cast<size_t>(N) * ng_r);
                                 std::memcpy(hp.scale_bf16.data(), dst + rls[r].q_rel,

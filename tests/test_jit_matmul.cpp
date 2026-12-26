@@ -370,16 +370,33 @@ TEST_CASE(test_w5_and_w6_compact_split_plane_jit_and_patching) {
         }
     }
 
-    // Reject K not divisible by 256 for W5/W6
-    bool threw = false;
-    try {
-        Dq2MatMulConfig bad;
-        bad.M = 1; bad.K = 128; bad.N = 256; bad.weight_bits = 5;
-        (void)plan_dq2_matmul_tiling(bad);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    // Sub-superblock K % 128 == 0 (TP=4 ffn_exp=512 -> K/4=128) must succeed for both W5 and W6!
+    for (uint32_t bits : {5u, 6u}) {
+        for (uint32_t K : {128u, 256u, 384u, 512u}) {
+            for (uint32_t M : {1u, 16u, 64u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = M;
+                cfg.K = K;
+                cfg.N = 2048u;
+                cfg.group_size = 32u;
+                cfg.weight_bits = bits;
+                verify_config(cfg);
+            }
+        }
     }
-    ASSERT_TRUE(threw);
+
+    // Reject K not divisible by 128 for W5/W6
+    for (uint32_t bits : {5u, 6u}) {
+        bool threw = false;
+        try {
+            Dq2MatMulConfig bad;
+            bad.M = 1; bad.K = 64; bad.N = 256; bad.weight_bits = bits;
+            (void)plan_dq2_matmul_tiling(bad);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+    }
 }
 
 TEST_CASE(test_small_batch_transposed_smm2_sweep) {

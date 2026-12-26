@@ -4602,6 +4602,169 @@ TEST_CASE(pp_nstage_async_scheduler_4stage_overlap_tail_ordering_and_error_recov
     }
 }
 
+TEST_CASE(match_fused_qkv_per_head_scalar_gate_3to1_swa_partial_rope_gelu_erf) {
+    // Pure-DAG 3:1 SWA(rotary_dim=256, freq_base=10000) + Full(rotary_dim=64, freq_base=5000000)
+    // + fused wqkv (Q6_K) + per-head scalar attn_gate (BF16 {H, n_head} -> sigmoid -> [1, n_head, M'])
+    // + GELU_ERF GLU + last-layer inp_out_ids crop before attn_gate/mul/wo
+    auto build_graph = [&](int M, bool with_out_ids, bool with_argmax,
+                           bool bad_gate_shape, bool bad_qkv_off, bool bad_gate_crop,
+                           bool per_elem_gate, MatchedLlmGraph& out) -> bool {
+        const int H = 256, FFN = 512, V = 512;
+        const int MAX_SWA = 64, MAX_FULL = 128, NH = 4, NKV = 2, D = 64;
+        const int Q_DIM = NH * D, KV_DIM = NKV * D;
+        std::vector<uint8_t> mem(48 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, V);
+        ggml_tensor* inp_tok = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* inp_out_ids = with_out_ids ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        ggml_tensor* alt_out_ids = bad_gate_crop ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+        ggml_tensor* k_idxs_swa = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* k_idxs_full = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, MAX_SWA, M);
+        ggml_tensor* mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, MAX_FULL, M);
+
+        ggml_tensor* inpL = ggml_get_rows(ctx, tok_embd, inp_tok);
+        std::vector<ggml_tensor*> kv_writes;
+
+        for (int il = 0; il < 4; ++il) {
+            const bool is_swa = (il < 3);
+            const int max_seq = is_swa ? MAX_SWA : MAX_FULL;
+            const int rdim = is_swa ? D : (D / 2);
+            const float fbase = is_swa ? 10000.0f : 5000000.0f;
+
+            ggml_tensor* inpSA = inpL;
+            ggml_tensor* attn_inp = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+
+            ggml_tensor* wqkv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, Q_DIM + 2 * KV_DIM);
+            ggml_tensor* qkv = ggml_mul_mat(ctx, wqkv, attn_inp);
+            const size_t k_off_bytes = static_cast<size_t>(Q_DIM + (bad_qkv_off && il == 0 ? 16 : 0)) * sizeof(float);
+            const size_t v_off_bytes = static_cast<size_t>(Q_DIM + KV_DIM) * sizeof(float);
+            ggml_tensor* q = ggml_view_3d(ctx, qkv, D, NH, M, D * sizeof(float), qkv->nb[1], 0);
+            ggml_tensor* k = ggml_view_3d(ctx, qkv, D, NKV, M, D * sizeof(float), qkv->nb[1], k_off_bytes);
+            ggml_tensor* v = ggml_view_3d(ctx, qkv, D, NKV, M, D * sizeof(float), qkv->nb[1], v_off_bytes);
+
+            q = ggml_rope_ext(ctx, q, inp_pos, nullptr, rdim, GGML_ROPE_TYPE_NEOX, 0, fbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(ctx, k, inp_pos, nullptr, rdim, GGML_ROPE_TYPE_NEOX, 0, fbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor* kc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, KV_DIM, max_seq, 1);
+            ggml_tensor* vc = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, KV_DIM, max_seq, 1);
+            // Cover both llama_kv_cache::cpy_k/cpy_v nested VIEW_2D(VIEW_3D(qkv)) (!v_trans) and CONT paths.
+            ggml_tensor* k_flat = (il % 2 == 0)
+                ? ggml_view_2d(ctx, k, KV_DIM, M, k->nb[2], 0)
+                : ggml_reshape_2d(ctx, ggml_cont(ctx, k), KV_DIM, M);
+            ggml_tensor* v_flat = (il % 2 == 0)
+                ? ggml_view_2d(ctx, v, KV_DIM, M, v->nb[2], 0)
+                : ggml_reshape_2d(ctx, ggml_cont(ctx, v), KV_DIM, M);
+            ggml_tensor* ks = ggml_set_rows(ctx, kc, k_flat, is_swa ? k_idxs_swa : k_idxs_full);
+            ggml_tensor* vs = ggml_set_rows(ctx, vc, v_flat, is_swa ? k_idxs_swa : k_idxs_full);
+            kv_writes.push_back(ks);
+            kv_writes.push_back(vs);
+
+            ggml_tensor* kv_k = ggml_permute(ctx, ggml_view_3d(ctx, kc, D, NKV, max_seq, D * 2, KV_DIM * 2, 0), 0, 2, 1, 3);
+            ggml_tensor* kv_v = ggml_permute(ctx, ggml_view_3d(ctx, vc, D, NKV, max_seq, D * 2, KV_DIM * 2, 0), 0, 2, 1, 3);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), kv_k, kv_v,
+                                                  is_swa ? mask_swa : mask_full, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+            ggml_tensor* cur = ggml_reshape_2d(ctx, fa, Q_DIM, M);
+
+            if (il == 3 && inp_out_ids) {
+                cur = ggml_get_rows(ctx, cur, inp_out_ids);
+                attn_inp = ggml_get_rows(ctx, attn_inp, bad_gate_crop ? alt_out_ids : inp_out_ids);
+                inpSA = ggml_get_rows(ctx, inpSA, inp_out_ids);
+            }
+
+            const int64_t m_cur = cur->ne[1];
+            if (per_elem_gate) {
+                ggml_tensor* gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, Q_DIM), attn_inp));
+                cur = ggml_mul(ctx, cur, gate);
+            } else if (bad_gate_shape && il == 0) {
+                // Invalid broadcast shape: [2, NH, M] instead of [1, NH, M]
+                ggml_tensor* gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, 2 * NH), attn_inp));
+                cur = ggml_reshape_3d(ctx, cur, D, NH, m_cur);
+                gate = ggml_reshape_3d(ctx, gate, 2, NH, m_cur);
+                cur = ggml_mul(ctx, cur, gate);
+                cur = ggml_reshape_2d(ctx, cur, Q_DIM, m_cur);
+            } else {
+                ggml_tensor* gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, NH), attn_inp));
+                cur = ggml_reshape_3d(ctx, cur, D, NH, m_cur);
+                gate = ggml_reshape_3d(ctx, gate, 1, NH, m_cur);
+                cur = ggml_mul(ctx, cur, gate);
+                cur = ggml_reshape_2d(ctx, cur, Q_DIM, m_cur);
+            }
+
+            cur = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, Q_DIM, H), cur);
+            ggml_tensor* ffn_inp = ggml_add(ctx, cur, inpSA);
+
+            ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f),
+                                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* fg = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN), fn);
+            ggml_tensor* fu = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN), fn);
+            ggml_tensor* fd = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, FFN, H), ggml_geglu_erf_split(ctx, fg, fu));
+            inpL = ggml_add(ctx, fd, ffn_inp);
+        }
+
+        ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-6f),
+                                         ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V), out_norm);
+        ggml_tensor* term = with_argmax ? ggml_argmax(ctx, logits) : logits;
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        for (auto* kw : kv_writes) ggml_build_forward_expand(gf, kw);
+        ggml_build_forward_expand(gf, term);
+
+        const bool ok = match_transformer_llm_graph(gf, out);
+        if (ok && !per_elem_gate) {
+            for (const auto& ly : out.layers) {
+                ASSERT_TRUE(ly.attn_gate_w != nullptr && ly.attn_gate_w->ne[1] == NH);
+                ASSERT_TRUE(ly.wqkv != nullptr && ly.wqkv->ne[1] == Q_DIM + 2 * KV_DIM);
+            }
+        }
+        ggml_free(ctx);
+        return ok;
+    };
+
+    // 1. Prefill M=4 with last-layer inp_out_ids crop before per-head scalar gate
+    {
+        MatchedLlmGraph m;
+        ASSERT_TRUE(build_graph(4, true, false, false, false, false, false, m));
+        ASSERT_TRUE(m.crop_before_last_ffn);
+        ASSERT_EQ(m.M, 4u);
+        ASSERT_EQ(m.n_outputs, 1u);
+        ASSERT_EQ(m.layers.size(), 4u);
+        for (size_t i = 0; i < 4; ++i) {
+            ASSERT_TRUE(m.layers[i].wqkv != nullptr);
+            ASSERT_TRUE(m.layers[i].wq == nullptr && m.layers[i].wk == nullptr && m.layers[i].wv == nullptr);
+            ASSERT_TRUE(m.layers[i].attn_output_gate);
+            ASSERT_TRUE(m.layers[i].attn_output_gate_per_head);
+            ASSERT_TRUE(m.layers[i].attn_gate_w != nullptr);
+            ASSERT_TRUE(m.layers[i].ffn_glu_act == GluAct::GeluErf);
+            ASSERT_EQ(m.layers[i].rope.n_dims, (i < 3) ? 64 : 32);
+        }
+    }
+
+    // 2. Decode M=1 with argmax sampling tail + distinct structural hash vs per-element gate
+    {
+        MatchedLlmGraph m_head, m_elem;
+        ASSERT_TRUE(build_graph(1, false, true, false, false, false, false, m_head));
+        ASSERT_TRUE(build_graph(1, false, true, false, false, false, true, m_elem));
+        ASSERT_TRUE(m_head.sampling_tail.valid && !m_head.has_unhandled_tail);
+        ASSERT_TRUE(m_head.layers[0].attn_output_gate_per_head);
+        ASSERT_TRUE(!m_elem.layers[0].attn_output_gate_per_head);
+        ASSERT_TRUE(m_head.structural_hash != m_elem.structural_hash);
+    }
+
+    // 3. Negative counterexamples: bad broadcast shape, shifted wqkv slice offset, mismatched crop ids
+    {
+        MatchedLlmGraph b1, b2, b3;
+        ASSERT_TRUE(!build_graph(4, false, false, true, false, false, false, b1));
+        ASSERT_TRUE(!build_graph(4, false, false, false, true, false, false, b2));
+        ASSERT_TRUE(!build_graph(4, true, false, false, false, true, false, b3));
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

@@ -47,7 +47,9 @@ inline bool is_static_weight_tensor(const ggml_tensor* t) noexcept {
     const ggml_tensor* base = t;
     while (base->view_src) base = base->view_src;
     return base->op == GGML_OP_NONE && base->buffer != nullptr &&
-           base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+           (base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            (base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY &&
+             !ggml_backend_buffer_is_host(base->buffer)));
 }
 #endif
 
@@ -141,6 +143,18 @@ struct SdRuntimeState {
         bool valid() const noexcept { return base_addr != 0; }
     };
 
+    struct LinearDq2Binding {
+        std::shared_ptr<IonBuffer> owned;
+        uint64_t w_base = 0;
+        uint64_t w_rem = 0;
+        uint64_t q_base = 0;
+        uint64_t q_rem = 0;
+        uint32_t weight_bits = 0;
+        uint32_t group_size = 0;
+        uint16_t sym_zp_bf16 = 0;
+        bool valid() const noexcept { return w_base != 0 && q_base != 0; }
+    };
+
     // Buffer destruction may invalidate a different backend's cached weights.
     // Lookups retain the allocation through submission, even after eviction.
     CachedWeight find_cached_weight(uint64_t key);
@@ -160,6 +174,7 @@ struct SdRuntimeState {
                                          uint32_t& out_k_pad);
     LinearBf16Binding bind_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w, uint32_t N,
                                                uint32_t K, bool mmap);
+    LinearDq2Binding bind_or_pack_linear_dq2(BareRuntime& rt, const ggml_tensor* w, bool mmap);
 
     // Persistent static F32 aux cache (eliminates per-step/per-tile fetch + flush ioctls).
     bool get_or_stage_static_f32_vec(BareRuntime& rt, uint64_t key, ggml_backend_buffer_t owner_buf,
@@ -199,8 +214,20 @@ private:
         uint64_t pe_ion_off = 0;
     };
 
+    struct CachedDq2Weight {
+        std::shared_ptr<IonBuffer> ion;
+        uint64_t w_arena_off = 0;
+        uint64_t q_arena_off = 0;
+        ggml_backend_buffer_t owner_buf = nullptr;
+        uint32_t weight_bits = 0;
+        uint32_t group_size = 0;
+        uint16_t sym_zp_bf16 = 0;
+        uint64_t bytes = 0;
+    };
+
     std::mutex weight_mutex;
     std::unordered_map<uint64_t, CachedWeight> weight_cache;
+    std::unordered_map<uint64_t, CachedDq2Weight> dq2_weight_cache;
     std::deque<uint64_t> weight_lru;
     std::unordered_map<ggml_backend_buffer_t, std::vector<WeightArena>> weight_arenas;
     uint64_t weight_cache_bytes = 0;

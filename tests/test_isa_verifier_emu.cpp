@@ -2439,6 +2439,274 @@ TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
     }
 }
 
+TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
+    DetRng rng(20261226u);
+    const std::vector<CoreTopology> topos = {
+        {0, 1, false}, {0, 2, false}, {2, 2, false}, {0, 4, false}
+    };
+
+    // 1. G2 + G3 NaN-poisoned emulation of per-head scalar attn_gate + fused QKV layout:
+    //    - Decode M=1 (normal & split-K when n_kv < num_cores and kv_bucket >= 512)
+    //    - Multi-stream CB Decode (M=4, n_streams=4)
+    //    - Prefill (M=5 with heads_per_tile>1, and M=17 with heads_per_tile==1)
+    struct CaseSpec {
+        uint32_t M;
+        uint32_t n_streams;
+        uint32_t n_h;
+        uint32_t n_kv;
+        uint32_t D;
+        uint32_t R;
+        uint32_t kv_b;
+        uint32_t max_seq;
+        bool use_splitk;
+    };
+    const std::vector<CaseSpec> cases = {
+        {1,  1, 8, 2, 64, 64, 64,  128, false}, // decode M=1, full RoPE
+        {1,  1, 8, 2, 64, 32, 512, 512, true},  // decode M=1, partial RoPE + Split-K on 4-core
+        {4,  4, 8, 2, 64, 32, 64,  128, false}, // CB decode M=4, n_streams=4, partial RoPE
+        {5,  1, 8, 2, 64, 64, 64,  128, false}, // short prefill (heads_per_tile > 1)
+        {17, 1, 8, 2, 64, 32, 64,  128, false}, // multi-tile prefill
+    };
+
+    for (const auto& cs : cases) {
+        const uint32_t q_dim = cs.n_h * cs.D;
+        const uint32_t kv_dim = cs.n_kv * cs.D;
+        const uint32_t qkv_dim = q_dim + 2u * kv_dim;
+        const uint32_t gqa = cs.n_h / cs.n_kv;
+        const uint32_t half_R = cs.R / 2u;
+        const uint32_t n_tps = cs.M / cs.n_streams;
+        const uint32_t pos_start = 4u; // even cell so pos_start*D*2 = 512B (256B aligned)
+
+        auto qkv_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.M * qkv_dim, -0.7f, 0.7f));
+        auto gate_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.M * cs.n_h, -2.5f, 2.5f));
+        auto k_cache_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.n_kv * cs.max_seq * cs.D, -0.5f, 0.5f));
+        auto v_cache_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.n_kv * cs.max_seq * cs.D, -0.5f, 0.5f));
+
+        auto qkv_f = bf16_vec_to_f32(qkv_bf16);
+        auto gate_f = bf16_vec_to_f32(gate_bf16);
+
+        // Prepare RoPE cos/sin and causal/valid mask
+        RopeMaskLayout rope_layout = plan_rope_mask_layout(cs.M, cs.R, cs.kv_b);
+        std::vector<uint8_t> rope_buf(static_cast<size_t>(rope_layout.total_bytes), 0);
+        std::vector<float> cos_f(cs.M * half_R), sin_f(cs.M * half_R);
+        for (uint32_t m = 0; m < cs.M; ++m) {
+            const float pos = static_cast<float>(pos_start + (m % n_tps));
+            for (uint32_t i = 0; i < half_R; ++i) {
+                float theta = pos / std::pow(10000.0f, 2.0f * i / static_cast<float>(cs.R));
+                cos_f[m * half_R + i] = std::cos(theta);
+                sin_f[m * half_R + i] = std::sin(theta);
+            }
+        }
+        std::memcpy(rope_buf.data() + rope_layout.cos_off, cos_f.data(), cos_f.size() * sizeof(float));
+        std::memcpy(rope_buf.data() + rope_layout.sin_off, sin_f.data(), sin_f.size() * sizeof(float));
+
+        std::vector<float> mask_f(cs.M * cs.kv_b, -1e9f);
+        for (uint32_t m = 0; m < cs.M; ++m) {
+            const uint32_t valid_end = (cs.n_streams > 1u)
+                                           ? (pos_start + m + 1u)
+                                           : (pos_start + (m % n_tps) + 1u);
+            for (uint32_t p = 0; p < std::min(valid_end, cs.kv_b); ++p) {
+                mask_f[m * cs.kv_b + p] = 0.0f;
+            }
+        }
+        std::memcpy(rope_buf.data() + rope_layout.mask_off, mask_f.data(), mask_f.size() * sizeof(float));
+
+        // Exact FP32 CPU reference
+        auto apply_rope_neox = [&](std::vector<float>& vec, uint32_t m) {
+            for (uint32_t i = 0; i < half_R; ++i) {
+                float x0 = vec[i], x1 = vec[i + half_R];
+                float c = cos_f[m * half_R + i], s = sin_f[m * half_R + i];
+                vec[i] = x0 * c - x1 * s;
+                vec[i + half_R] = x1 * c + x0 * s;
+            }
+        };
+        auto kc_f = bf16_vec_to_f32(k_cache_bf16);
+        auto vc_f = bf16_vec_to_f32(v_cache_bf16);
+        for (uint32_t m = 0; m < cs.M; ++m) {
+            const uint32_t cell = pos_start + m;
+            for (uint32_t hkv = 0; hkv < cs.n_kv; ++hkv) {
+                std::vector<float> kv_k(cs.D), kv_v(cs.D);
+                for (uint32_t d = 0; d < cs.D; ++d) {
+                    kv_k[d] = qkv_f[m * qkv_dim + q_dim + hkv * cs.D + d];
+                    kv_v[d] = qkv_f[m * qkv_dim + q_dim + kv_dim + hkv * cs.D + d];
+                }
+                apply_rope_neox(kv_k, m);
+                for (uint32_t d = 0; d < cs.D; ++d) {
+                    kc_f[(hkv * cs.max_seq + cell) * cs.D + d] = bf16_to_f32(f32_to_bf16(kv_k[d]));
+                    vc_f[(hkv * cs.max_seq + cell) * cs.D + d] = kv_v[d];
+                }
+            }
+        }
+
+        const float scale = 1.0f / std::sqrt(static_cast<float>(cs.D));
+        std::vector<float> ref_out(cs.M * q_dim, 0.0f);
+        for (uint32_t m = 0; m < cs.M; ++m) {
+            for (uint32_t h = 0; h < cs.n_h; ++h) {
+                const uint32_t hkv = h / gqa;
+                std::vector<float> qv(cs.D);
+                for (uint32_t d = 0; d < cs.D; ++d) qv[d] = qkv_f[m * qkv_dim + h * cs.D + d];
+                apply_rope_neox(qv, m);
+                for (uint32_t d = 0; d < cs.D; ++d) qv[d] = bf16_to_f32(f32_to_bf16(qv[d]));
+
+                std::vector<double> scores(cs.kv_b);
+                double mx = -1e30;
+                for (uint32_t p = 0; p < cs.kv_b; ++p) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < cs.D; ++d) dot += qv[d] * kc_f[(hkv * cs.max_seq + p) * cs.D + d];
+                    scores[p] = dot * scale + mask_f[m * cs.kv_b + p];
+                    mx = std::max(mx, scores[p]);
+                }
+                double sum = 0.0;
+                for (uint32_t p = 0; p < cs.kv_b; ++p) { scores[p] = std::exp(scores[p] - mx); sum += scores[p]; }
+                const float sg = 1.0f / (1.0f + std::exp(-gate_f[m * cs.n_h + h]));
+                for (uint32_t d = 0; d < cs.D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = 0; p < cs.kv_b; ++p) acc += (scores[p] / sum) * vc_f[(hkv * cs.max_seq + p) * cs.D + d];
+                    ref_out[(m * cs.n_h + h) * cs.D + d] = static_cast<float>(acc) * sg;
+                }
+            }
+        }
+
+        for (const CoreTopology& topo : topos) {
+            GqaAttentionConfig ac;
+            ac.M = cs.M; ac.n_streams = cs.n_streams;
+            ac.kv_bucket = cs.kv_b; ac.max_seq = cs.max_seq;
+            ac.n_heads = cs.n_h; ac.n_kv_heads = cs.n_kv; ac.head_dim = cs.D; ac.rotary_dim = cs.R;
+            ac.has_rope = true; ac.has_qk_norm = false;
+            ac.attn_output_gate = true;
+            ac.attn_output_gate_separate = true;
+            ac.attn_output_gate_per_head = true;
+            ac.offset_q = 0x0;
+            ac.offset_k = static_cast<uint64_t>(q_dim) * 2ULL;
+            ac.offset_v = static_cast<uint64_t>(q_dim + kv_dim) * 2ULL;
+            ac.q_row_stride_elems = qkv_dim;
+            ac.kv_row_stride_elems = qkv_dim;
+            ac.offset_attn_gate = 0x20000;
+            ac.offset_out = 0x30000;
+            ac.offset_rope_cos = rope_layout.cos_off;
+            ac.offset_rope_sin = rope_layout.sin_off;
+            ac.offset_attn_mask = rope_layout.mask_off;
+            if (cs.n_streams > 1u) {
+                ac.per_token_kv_write = true;
+                for (uint32_t s = 0; s < cs.n_streams; ++s) ac.kv_write_tags[s] = static_cast<uint8_t>(20u + s);
+            }
+            if (cs.use_splitk) {
+                ac.offset_splitk_scratch = 0x48000;
+                if (ac.can_shard_splitk(topo.num_cores)) {
+                    ac.kv_ready_msg_id = 0x19;
+                    ac.splitk_ready_msg_id = 0x1A;
+                }
+            } else if (ac.can_shard_queries(topo.num_cores) || ac.can_shard_streams(topo.num_cores)) {
+                ac.kv_ready_msg_id = 0x19;
+            }
+
+            MultiCoreCmdBuffer cmd(topo);
+            emit_gqa_attention_4core(cmd, ac);
+            cmd.finalize();
+            auto vr = verify_cmd_buffer(cmd);
+            if (!vr.ok) std::printf("  [VERIFY-FAIL] per_head_gate M=%u %s: %s\n", cs.M, topo.to_string().c_str(), vr.errors[0].c_str());
+            ASSERT_TRUE(vr.ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, 0x60000);
+            emu.alloc_region(5, k_cache_bf16.size() * 2u + 256u);
+            emu.alloc_region(6, v_cache_bf16.size() * 2u + 256u);
+            if (cs.n_streams > 1u) {
+                for (uint32_t s = 0; s < cs.n_streams; ++s) {
+                    const uint64_t shift = static_cast<uint64_t>(pos_start + s) * cs.D * 2ULL;
+                    emu.bind_alias_region(static_cast<uint8_t>(20u + s), 5, shift, k_cache_bf16.size() * 2u - shift);
+                }
+                // V write shares same per-token tag in unified KV; keep V separate via distinct cache offset
+                // For unit test with separate tag 5 (K) and tag 6 (V), set per_token_kv_write=false and use kv_write_runs
+            } else {
+                const uint64_t shift = static_cast<uint64_t>(pos_start) * cs.D * 2ULL;
+                emu.bind_alias_region(7, 5, shift, k_cache_bf16.size() * 2u - shift);
+                emu.bind_alias_region(8, 6, shift, v_cache_bf16.size() * 2u - shift);
+            }
+            emu.alloc_region(10, rope_buf.size() + 256u);
+
+            if (cs.n_streams > 1u) {
+                // Re-emit with single unified K/V buffer (Tag 5 holds K at 0 and V at v_base) so per_token_kv_write tags work identically to runtime
+                const uint64_t kv_sz = align_up_sz(k_cache_bf16.size() * 2u, 4096u);
+                ac.tag_kv_k_read = 5; ac.tag_kv_v_read = 5;
+                ac.offset_kv_k_read = 0; ac.offset_kv_v_read = kv_sz;
+                ac.offset_kv_k_write = 0; ac.offset_kv_v_write = kv_sz;
+                MultiCoreCmdBuffer ucmd(topo);
+                emit_gqa_attention_4core(ucmd, ac);
+                ucmd.finalize();
+                ASSERT_TRUE(verify_cmd_buffer(ucmd).ok);
+
+                IsaEmulator uemu;
+                uemu.alloc_region(4, 0x60000);
+                uemu.alloc_region(5, kv_sz * 2u + 256u);
+                for (uint32_t s = 0; s < cs.n_streams; ++s) {
+                    const uint64_t shift = static_cast<uint64_t>(pos_start + s) * cs.D * 2ULL;
+                    uemu.bind_alias_region(static_cast<uint8_t>(20u + s), 5, shift, kv_sz * 2u - shift);
+                }
+                uemu.alloc_region(10, rope_buf.size() + 256u);
+                uemu.write_region(4, ac.offset_q, qkv_bf16.data(), qkv_bf16.size() * 2u);
+                uemu.write_region(4, ac.offset_attn_gate, gate_bf16.data(), gate_bf16.size() * 2u);
+                uemu.write_region(5, 0, k_cache_bf16.data(), k_cache_bf16.size() * 2u);
+                uemu.write_region(5, kv_sz, v_cache_bf16.data(), v_cache_bf16.size() * 2u);
+                uemu.write_region(10, 0, rope_buf.data(), rope_buf.size());
+
+                auto er = uemu.execute(ucmd, true);
+                if (!er.ok) std::printf("  [EMU-FAIL] per_head_gate CB M=%u %s: %s\n", cs.M, topo.to_string().c_str(), er.error.c_str());
+                ASSERT_TRUE(er.ok);
+                std::vector<uint16_t> got(cs.M * q_dim);
+                uemu.read_region(4, ac.offset_out, got.data(), got.size() * 2u);
+                assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "per_head_gate_fused_qkv_cb");
+                continue;
+            }
+
+            emu.write_region(4, ac.offset_q, qkv_bf16.data(), qkv_bf16.size() * 2u);
+            emu.write_region(4, ac.offset_attn_gate, gate_bf16.data(), gate_bf16.size() * 2u);
+            emu.write_region(5, 0, k_cache_bf16.data(), k_cache_bf16.size() * 2u);
+            emu.write_region(6, 0, v_cache_bf16.data(), v_cache_bf16.size() * 2u);
+            emu.write_region(10, 0, rope_buf.data(), rope_buf.size());
+
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] per_head_gate M=%u %s: %s\n", cs.M, topo.to_string().c_str(), er.error.c_str());
+            ASSERT_TRUE(er.ok);
+
+            std::vector<uint16_t> got(cs.M * q_dim);
+            emu.read_region(4, ac.offset_out, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "per_head_gate_fused_qkv");
+        }
+    }
+
+    // 2. Full TransformerLayer G2 static verification for fused QKV (W6) + BF16 per-head gate (N=16)
+    //    + GELU_ERF GLU + heterogeneous rotary_dim (64 / 256) across 1/2/4 cores & M=1,4,32
+    for (const CoreTopology& topo : topos) {
+        for (uint32_t M : {1u, 4u, 32u}) {
+            for (uint32_t rdim : {64u, 256u}) {
+                TransformerLayerConfig tc;
+                tc.M = M; tc.kv_bucket = 64; tc.max_seq = 512;
+                tc.hidden_size = 2560; tc.ffn_size = 10240;
+                tc.n_heads = 16; tc.n_kv_heads = 4; tc.head_dim = 256; tc.rotary_dim = rdim;
+                tc.has_rope = true; tc.has_qk_norm = false;
+                tc.fused_qkv = true;
+                tc.attn_output_gate = true;
+                tc.attn_output_gate_separate = true;
+                tc.attn_output_gate_per_head = true;
+                tc.ffn_glu_act = GluAct::GeluErf;
+                tc.quant.q_bits = 6;
+                tc.quant.attn_gate_bits = 16;
+                tc.quant.o_bits = 8;
+                tc.quant.gate_bits = 4;
+                tc.quant.up_bits = 4;
+                tc.quant.down_bits = 6;
+                tc.neuron = plan_neuron_layout(tc.M, tc.hidden_size, tc.ffn_size, tc.n_heads, tc.n_kv_heads,
+                                               tc.head_dim, true, 0, 0, 0, false, true, 0, 0, false, true);
+                tc.rope_mask = plan_rope_mask_layout(tc.M, tc.rotary_dim, tc.kv_bucket);
+                auto lcmd = jit_transformer_layer_4core(tc, topo.num_cores, topo.core_start);
+                auto vr = verify_cmd_buffer(lcmd);
+                ASSERT_TRUE(vr.ok);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

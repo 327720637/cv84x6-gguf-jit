@@ -272,8 +272,9 @@ struct MatchedLlmLayer {
     bool kv_shared = false;        // Layer reads upstream KV cache without own K/V projection or SET_ROWS
     int32_t kv_owner_layer = -1;   // Upstream layer index owning k_cache/v_cache when kv_shared == true
     bool attn_output_gate = false;
-    const ggml_tensor* attn_gate_w = nullptr; // Optional separate attention output gate weight [hidden, q_dim]
-    const ggml_tensor* attn_gate_b = nullptr; // Optional separate attention output gate bias [q_dim]
+    bool attn_output_gate_per_head = false;   // True when attn_gate_w is [hidden, n_heads] scalar per-head broadcast
+    const ggml_tensor* attn_gate_w = nullptr; // Optional separate attention output gate weight [hidden, q_dim or n_heads]
+    const ggml_tensor* attn_gate_b = nullptr; // Optional separate attention output gate bias [q_dim or n_heads]
     bool has_rope = true;                     // false when Q/K skip rotary positional embedding (NoPE)
     RopeOpSpec rope;
     const ggml_tensor* k_cache = nullptr; // Persistent KV cache K tensor

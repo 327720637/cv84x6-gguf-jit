@@ -197,8 +197,8 @@ void validate_config(const Dq2MatMulConfig& cfg) {
     if (cfg.K % cfg.group_size != 0) {
         throw std::invalid_argument("Dq2MatMulConfig K must be a multiple of group_size");
     }
-    if (is_split_plane_bits(cfg.weight_bits) && (cfg.K % 256u) != 0) {
-        throw std::invalid_argument("Dq2MatMulConfig K must be a multiple of 256 for W5/W6");
+    if (is_split_plane_bits(cfg.weight_bits) && (cfg.K % 128u) != 0) {
+        throw std::invalid_argument("Dq2MatMulConfig K must be a multiple of 128 for W5/W6");
     }
 }
 
@@ -626,7 +626,8 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                               uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                               uint32_t w_lo_lmem, uint32_t w_hi_lmem,
                               uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem,
-                              uint16_t sym_zp_bf16 = 0, bool scale_preexpanded = false) {
+                              uint16_t sym_zp_bf16 = 0, bool scale_preexpanded = false,
+                              bool w5_half_block = false) {
     auto emit_u8_const_strided = [&](ArEuType op, uint32_t h, uint32_t w,
                                      uint32_t dst, uint32_t r_cstr, uint32_t r_hstr,
                                      uint32_t src0, uint32_t s0_cstr, uint32_t s0_hstr,
@@ -758,32 +759,53 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
         return;
     }
 
-    assert((tk % 256u) == 0);
+    assert((tk % 128u) == 0);
     const uint32_t u8_h_lmem = dq_lmem;
 
-    const uint32_t hi_bits = weight_bits - 4u;
-    const uint32_t slices = 8u / hi_bits;
-    const uint32_t block = 32u * slices;
     const uint32_t lo_width = weight_bits == 5u ? 32u : 64u;
     const uint32_t lo_h = tk / (lo_width * 2u);
+    const uint32_t lo_cstr = u8_eu_stride(tk / 2u);
     // Low nibbles retain GGUF's interleave (32 bytes for Q5_K, 64 for Q6_K).
     emit_u8_const_strided(ArEuType::And, lo_h, lo_width,
                           u8_q_lmem, tk, lo_width * 2u,
-                          w_lo_lmem, tk / 2u, lo_width, 0x0fu, false);
+                          w_lo_lmem, lo_cstr, lo_width, 0x0fu, false);
     emit_u8_const_strided(ArEuType::LogicShift, lo_h, lo_width,
                           u8_q_lmem + lo_width, tk, lo_width * 2u,
-                          w_lo_lmem, tk / 2u, lo_width, static_cast<uint8_t>(-4), true);
+                          w_lo_lmem, lo_cstr, lo_width, static_cast<uint8_t>(-4), true);
 
     // Write each high slice straight to its final position. All slices use
     // the same mask after shifting, so one contiguous pass removes stray bits
     // instead of serializing a temporary copy and an AND per 32-byte slice.
     const uint8_t mask = weight_bits == 5u ? 0x10u : 0x30u;
-    for (uint32_t b = 0; b < slices; ++b) {
-        const int sh = 4 - static_cast<int>(b * hi_bits);
-        emit_u8_const_strided(sh ? ArEuType::LogicShift : ArEuType::And, tk / block, 32u,
-                              u8_h_lmem + b * 32u, tk, block,
-                              w_hi_lmem, tk / slices, 32u,
-                              sh ? static_cast<uint8_t>(sh) : mask, sh != 0);
+    const uint32_t hi_cstr = u8_eu_stride(plane1_k_bytes_for(tk, weight_bits));
+    if (weight_bits == 5u && w5_half_block) {
+        // Sub-superblock W5-g32 layout (K % 256 == 128): 16B nibble-packed high plane per 128 elems
+        // (low nibble = groups 0..3 for l=0..15; high nibble = groups 0..3 for l=16..31).
+        const uint32_t nh = tk / 128u;
+        for (uint32_t g = 0; g < 4u; ++g) {
+            const int sh_lo = 4 - static_cast<int>(g);
+            emit_u8_const_strided(ArEuType::LogicShift, nh, 16u,
+                                  u8_h_lmem + g * 32u, tk, 128u,
+                                  w_hi_lmem, hi_cstr, 16u,
+                                  static_cast<uint8_t>(sh_lo), true);
+            const int sh_hi = -static_cast<int>(g);
+            emit_u8_const_strided(sh_hi ? ArEuType::LogicShift : ArEuType::And, nh, 16u,
+                                  u8_h_lmem + g * 32u + 16u, tk, 128u,
+                                  w_hi_lmem, hi_cstr, 16u,
+                                  sh_hi ? static_cast<uint8_t>(sh_hi) : mask, sh_hi != 0);
+        }
+    } else {
+        assert(weight_bits == 6u || (tk % 256u) == 0);
+        const uint32_t hi_bits = weight_bits - 4u;
+        const uint32_t slices = 8u / hi_bits;
+        const uint32_t block = 32u * slices;
+        for (uint32_t b = 0; b < slices; ++b) {
+            const int sh = 4 - static_cast<int>(b * hi_bits);
+            emit_u8_const_strided(sh ? ArEuType::LogicShift : ArEuType::And, tk / block, 32u,
+                                  u8_h_lmem + b * 32u, tk, block,
+                                  w_hi_lmem, hi_cstr, 32u,
+                                  sh ? static_cast<uint8_t>(sh) : mask, sh != 0);
+        }
     }
     emit_u8_const_strided(ArEuType::And, 1u, tk, u8_h_lmem, tk, tk,
                           u8_h_lmem, tk, tk, mask, false);
@@ -922,16 +944,18 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
     }
 
     // Candidate Tk values: prefer full K (single K-tile, zero K-reduction overhead!)
-    const uint32_t tk_align = is_split_plane_bits(cfg.weight_bits) ? 256u : cfg.group_size;
+    const uint32_t tk_align = (cfg.weight_bits == 5u)
+                                  ? (((cfg.K % 256u) == 0) ? 256u : 128u)
+                                  : ((cfg.weight_bits == 6u) ? 128u : cfg.group_size);
     std::vector<uint32_t> tk_candidates;
     if (cfg.force_tk > 0) {
         if (cfg.force_tk % tk_align != 0) {
-            throw std::invalid_argument("force_tk must be a multiple of group_size (and 256 for W5/W6)");
+            throw std::invalid_argument("force_tk must be a multiple of group_size (and 128/256 for W5/W6)");
         }
         tk_candidates.push_back(std::min(cfg.force_tk, cfg.K));
     } else {
         tk_candidates.push_back(cfg.K);
-        for (uint32_t cand : {4096u, 3072u, 2048u, 1024u, 512u, 256u}) {
+        for (uint32_t cand : {4096u, 3072u, 2048u, 1024u, 512u, 256u, 128u}) {
             if (cand < cfg.K && (cand % tk_align) == 0) {
                 tk_candidates.push_back(cand);
             }
@@ -1085,7 +1109,7 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                 }
             }
         }
-        for (uint32_t cand : {4096u, 3072u, 2304u, 2048u, 1536u, 1024u, 512u, 256u}) {
+        for (uint32_t cand : {4096u, 3072u, 2304u, 2048u, 1536u, 1024u, 512u, 256u, 128u}) {
             if (cand < cfg.K && (cand % tk_align) == 0 &&
                 std::find(kouter_tks.begin(), kouter_tks.end(), cand) == kouter_tks.end()) {
                 kouter_tks.push_back(cand);
@@ -1240,12 +1264,13 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
                     if (K_p1 > 0) {
                         st.emit_dma_tensor(
-                            lm_sn ? make_s2l_weight_lane_major(tn, lm_sn, K_p1,
-                                                               cfg.tag_weight, core_whi_off,
-                                                               w_n_base + local_n_off, lmem.w_hi_addr[buf])
-                                  : make_s2l_weight(tn, K_p1, K_p1,
-                                                    cfg.tag_weight, core_whi_off,
-                                                    w_n_base + local_n_off, 0, lmem.w_hi_addr[buf]),
+                            (lm_sn && (K_p1 % kEuBytes) == 0)
+                                ? make_s2l_weight_lane_major(tn, lm_sn, K_p1,
+                                                             cfg.tag_weight, core_whi_off,
+                                                             w_n_base + local_n_off, lmem.w_hi_addr[buf])
+                                : make_s2l_weight(tn, K_p1, K_p1,
+                                                  cfg.tag_weight, core_whi_off,
+                                                  w_n_base + local_n_off, 0, lmem.w_hi_addr[buf]),
                             PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
                     }
                     if (!tiling.preload_all_scale_zp) {
@@ -1295,7 +1320,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                              cfg.weight_bits, cfg.weight_signed,
                                              lmem.w_addr[buf], lmem.w_hi_addr[buf],
                                              lmem.u8_q_addr, q_lmem, dq,
-                                             cfg.sym_zp_bf16, expand_all);
+                                             cfg.sym_zp_bf16, expand_all,
+                                             cfg.weight_bits == 5u && (cfg.K % 256u) != 0);
                     if (tiling.use_decode_transpose_path) {
                         st.emit_mm2(make_mm2_nt(tn, cfg.K, tm,
                                                 dq, lmem.x_addr[0],
@@ -1391,7 +1417,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                  cfg.weight_bits, cfg.weight_signed,
                                                  lmem.w_addr[buf], lmem.w_hi_addr[buf],
                                                  lmem.u8_q_addr, lmem.q_addr[buf], dq,
-                                                 cfg.sym_zp_bf16);
+                                                 cfg.sym_zp_bf16, false,
+                                                 cfg.weight_bits == 5u && (cfg.K % 256u) != 0);
                         if (!accum) {
                             st.emit_mm2(make_mm2_nt(tm, tk, tn,
                                                     lmem.x_addr[0], dq,
@@ -1485,7 +1512,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                  cfg.weight_bits, cfg.weight_signed,
                                                  lmem.w_addr[kb], lmem.w_hi_addr[kb],
                                                  lmem.u8_q_addr, lmem.q_addr[kb], lmem.dq_addr,
-                                                 cfg.sym_zp_bf16);
+                                                 cfg.sym_zp_bf16, false,
+                                                 cfg.weight_bits == 5u && (cfg.K % 256u) != 0);
                         if (tiling.use_decode_transpose_path) {
                             if (!accum) {
                                 st.emit_mm2(make_mm2_nt(tn, tk, tm,
@@ -1973,7 +2001,8 @@ uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                 emit_dequant_weight_tile(st, ti.tn, cfg.K, pr.group_size,
                                          pr.weight_bits, pr.weight_signed,
                                          w_addr[buf], whi_addr[buf],
-                                         u8q_addr, q_addr[buf], dq_addr, pr.sym_zp_bf16);
+                                         u8q_addr, q_addr[buf], dq_addr, pr.sym_zp_bf16, false,
+                                         pr.weight_bits == 5u && (cfg.K % 256u) != 0);
                 if (decode_path) {
                     st.emit_mm2(make_mm2_nt(ti.tn, cfg.K, tm, dq_addr, x_addr, yt_addr, false));
                     st.emit_cw_bc(make_wc_ts_2d(tm, ti.tn, yt_addr, y_addr[buf]));
@@ -2269,10 +2298,11 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                     PatchRole::Weight, PatchRole::None, cfg.slot_gate);
                 if (gate_p1 > 0) {
                     st.emit_dma_tensor(
-                        g_lm ? make_s2l_weight_lane_major(tn, g_lm, gate_p1, cfg.tag_weight, core_gwhi,
-                                                          w_n_base + local_n, lmem.whi_addr[0])
-                             : make_s2l_weight(tn, gate_p1, gate_p1, cfg.tag_weight, core_gwhi,
-                                               w_n_base + local_n, 0, lmem.whi_addr[0]),
+                        (g_lm && (gate_p1 % kEuBytes) == 0)
+                            ? make_s2l_weight_lane_major(tn, g_lm, gate_p1, cfg.tag_weight, core_gwhi,
+                                                         w_n_base + local_n, lmem.whi_addr[0])
+                            : make_s2l_weight(tn, gate_p1, gate_p1, cfg.tag_weight, core_gwhi,
+                                              w_n_base + local_n, 0, lmem.whi_addr[0]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_gate);
                 }
                 st.emit_dma_tensor(
@@ -2296,10 +2326,11 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                     PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 if (up_p1 > 0) {
                     st.emit_dma_tensor(
-                        u_lm ? make_s2l_weight_lane_major(tn, u_lm, up_p1, tag_up_w, core_uwhi,
-                                                          w_n_base + local_n, lmem.whi_addr[1])
-                             : make_s2l_weight(tn, up_p1, up_p1, tag_up_w, core_uwhi,
-                                               w_n_base + local_n, 0, lmem.whi_addr[1]),
+                        (u_lm && (up_p1 % kEuBytes) == 0)
+                            ? make_s2l_weight_lane_major(tn, u_lm, up_p1, tag_up_w, core_uwhi,
+                                                         w_n_base + local_n, lmem.whi_addr[1])
+                            : make_s2l_weight(tn, up_p1, up_p1, tag_up_w, core_uwhi,
+                                              w_n_base + local_n, 0, lmem.whi_addr[1]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 }
                 st.emit_dma_tensor(
@@ -2335,7 +2366,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                          cfg.gate_bits, cfg.weight_signed,
                                          lmem.w_addr[0], lmem.whi_addr[0],
                                          lmem.u8q_addr, lmem.q_addr[0], lmem.dq_and_sw_addr,
-                                         cfg.gate_sym_zp_bf16);
+                                         cfg.gate_sym_zp_bf16, false,
+                                         cfg.gate_bits == 5u && (cfg.K % 256u) != 0);
                 if (decode_path) {
                     st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
                                             lmem.gate_bf_addr, false));
@@ -2354,7 +2386,8 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                          cfg.up_bits, cfg.weight_signed,
                                          lmem.w_addr[1], lmem.whi_addr[1],
                                          lmem.u8q_addr, lmem.q_addr[1], lmem.dq_and_sw_addr,
-                                         cfg.up_sym_zp_bf16);
+                                         cfg.up_sym_zp_bf16, false,
+                                         cfg.up_bits == 5u && (cfg.K % 256u) != 0);
                 if (decode_path) {
                     st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
                                             lmem.up_bf_addr, false));
@@ -3006,7 +3039,8 @@ void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                                    uint16_t sym_zp_bf16, bool scale_preexpanded) {
     emit_dequant_weight_tile(st, tn, tk, group_size, weight_bits, weight_signed,
                              w_lo_lmem, w_hi_lmem, u8_q_lmem, q_lmem, dq_lmem,
-                             sym_zp_bf16, scale_preexpanded);
+                             sym_zp_bf16, scale_preexpanded,
+                             weight_bits == 5u && (tk % 256u) != 0);
 }
 
 } // namespace cv84x6

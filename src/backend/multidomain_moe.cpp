@@ -87,7 +87,8 @@ PmoeLayout plan_pmoe_layout(const MultiDomainRequest& req, uint32_t M, bool is_p
         req.any_attn_gate,
         /*gdn=*/0u, 0u, 0u,
         /*allocate_gate_up=*/!out.dense_fused_glu,
-        req.any_sep_attn_gate);
+        req.any_sep_attn_gate,
+        0u, 0u, false, req.any_fused_qkv);
     out.moe_scratch = plan_moe_scratch_layout(
         M, req.g.hidden_size, req.max_ffn_exp, req.max_top_k, 0u,
         /*reuse_input_rows=*/is_prefill);
@@ -135,17 +136,22 @@ void fill_pmoe_attn_tcfg(const MultiDomainRequest& req, size_t i, uint32_t M,
         if (l.out_scale) woff.out_scale = req.wbuf0->offset_of(l.out_scale);
     }
 
-    bind_pmoe_linear_w(req.wbuf0, l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.group_size, qs.q_sym_zp);
+    if (l.wqkv != nullptr) {
+        bind_pmoe_linear_w(req.wbuf0, l.wqkv, woff.q_w, woff.q_q, qs.q_bits, qs.group_size, qs.q_sym_zp);
+        if (l.wqkv_b) woff.q_b = req.wbuf0->offset_of(l.wqkv_b);
+    } else {
+        bind_pmoe_linear_w(req.wbuf0, l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.group_size, qs.q_sym_zp);
+        if (!l.kv_shared) {
+            bind_pmoe_linear_w(req.wbuf0, l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.group_size, qs.k_sym_zp);
+            if (!l.k_eq_v) {
+                bind_pmoe_linear_w(req.wbuf0, l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.group_size, qs.v_sym_zp);
+            }
+        }
+    }
     if (l.attn_output_gate && l.attn_gate_w != nullptr) {
         bind_pmoe_linear_w(req.wbuf0, l.attn_gate_w, woff.attn_gate_w, woff.attn_gate_q,
                            qs.attn_gate_bits, qs.group_size, qs.attn_gate_sym_zp);
         if (l.attn_gate_b) woff.attn_gate_b = req.wbuf0->offset_of(l.attn_gate_b);
-    }
-    if (!l.kv_shared) {
-        bind_pmoe_linear_w(req.wbuf0, l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.group_size, qs.k_sym_zp);
-        if (!l.k_eq_v) {
-            bind_pmoe_linear_w(req.wbuf0, l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.group_size, qs.v_sym_zp);
-        }
     }
     bind_pmoe_linear_w(req.wbuf0, l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.group_size, qs.o_sym_zp);
     if (!l.is_parallel_dense_moe) {
@@ -155,9 +161,11 @@ void fill_pmoe_attn_tcfg(const MultiDomainRequest& req, size_t i, uint32_t M,
     }
     if (l.q_norm_w) woff.q_norm_w = req.wbuf0->offset_of(l.q_norm_w);
     if (l.k_norm_w) woff.k_norm_w = req.wbuf0->offset_of(l.k_norm_w);
-    if (l.wq_b) woff.q_b = req.wbuf0->offset_of(l.wq_b);
-    if (l.wk_b) woff.k_b = req.wbuf0->offset_of(l.wk_b);
-    if (l.wv_b) woff.v_b = req.wbuf0->offset_of(l.wv_b);
+    if (l.wqkv == nullptr) {
+        if (l.wq_b) woff.q_b = req.wbuf0->offset_of(l.wq_b);
+        if (l.wk_b) woff.k_b = req.wbuf0->offset_of(l.wk_b);
+        if (l.wv_b) woff.v_b = req.wbuf0->offset_of(l.wv_b);
+    }
     if (l.wo_b) woff.o_b = req.wbuf0->offset_of(l.wo_b);
 
     tcfg = TransformerLayerConfig{};
@@ -178,6 +186,7 @@ void fill_pmoe_attn_tcfg(const MultiDomainRequest& req, size_t i, uint32_t M,
     tcfg.has_full_qk_norm = l.has_full_qk_norm;
     tcfg.has_v_norm = l.has_v_norm;
     tcfg.v_norm_eps = l.v_norm_eps;
+    tcfg.fused_qkv = (l.wqkv != nullptr);
     tcfg.k_eq_v = l.k_eq_v;
     tcfg.fa_skip_kv_write = l.kv_shared;
     tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
@@ -186,12 +195,13 @@ void fill_pmoe_attn_tcfg(const MultiDomainRequest& req, size_t i, uint32_t M,
     tcfg.ffn_post_norm_eps = l.ffn_post_norm_eps;
     tcfg.has_out_scale = !l.is_parallel_dense_moe && (l.out_scale != nullptr);
     tcfg.ffn_glu_act = l.ffn_glu_act;
-    tcfg.has_q_bias = (l.wq_b != nullptr);
-    tcfg.has_k_bias = (l.wk_b != nullptr);
-    tcfg.has_v_bias = (l.wv_b != nullptr);
+    tcfg.has_q_bias = (l.wqkv != nullptr) ? (l.wqkv_b != nullptr) : (l.wq_b != nullptr);
+    tcfg.has_k_bias = (l.wqkv == nullptr) && (l.wk_b != nullptr);
+    tcfg.has_v_bias = (l.wqkv == nullptr) && (l.wv_b != nullptr);
     tcfg.has_o_bias = (l.wo_b != nullptr);
     tcfg.attn_output_gate = l.attn_output_gate;
     tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
+    tcfg.attn_output_gate_per_head = (l.attn_output_gate && l.attn_output_gate_per_head);
     tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
     tcfg.skip_start_barrier = skip_start_barrier;
     tcfg.skip_post_attn_res_norm = out_manual_res_norm;

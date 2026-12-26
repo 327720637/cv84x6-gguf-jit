@@ -1,0 +1,566 @@
+// Comprehensive parity and boundary test for all audio.cpp GGML extension ops.
+#include "test_framework.hpp"
+
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <limits>
+#include <memory>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using Tensor = ggml_tensor*;
+using Bytes = std::vector<uint8_t>;
+using Backend = std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)>;
+
+struct Fixture {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> owner{
+        ggml_init({4 * 1024 * 1024, nullptr, true}), ggml_free};
+    ggml_context* ctx = owner.get();
+    std::vector<std::pair<Tensor, Bytes>> inputs;
+
+    template<class T>
+    Tensor data(Tensor t, const std::vector<T>& values) {
+        Bytes bytes(ggml_nbytes(t));
+        ASSERT_EQ(bytes.size(), values.size() * sizeof(T));
+        std::memcpy(bytes.data(), values.data(), bytes.size());
+        inputs.emplace_back(t, std::move(bytes));
+        return t;
+    }
+
+    Tensor i8_s(int x, int y = 1, int z = 1, int w = 1, int seed = 0, float scale = 0.02f) {
+        Tensor t = ggml_new_tensor_4d(ctx, GGML_TYPE_I8_S, x, y, z, w);
+        const size_t total = ggml_nbytes(t);
+        const size_t n = static_cast<size_t>(ggml_nelements(t));
+        Bytes bytes(total, 0u);
+        for (size_t i = 0; i < n; ++i) {
+            int v = static_cast<int>((i * 29 + static_cast<size_t>(seed) * 13) % 101) - 50;
+            bytes[i] = static_cast<uint8_t>(static_cast<int8_t>(v));
+        }
+        std::memcpy(bytes.data() + total - 32u, &scale, sizeof(float));
+        inputs.emplace_back(t, std::move(bytes));
+        return t;
+    }
+
+    Tensor values(ggml_type type, int x, int y = 1, int z = 1, int w = 1, int seed = 0, float scale = 1.0f) {
+        Tensor t = ggml_new_tensor_4d(ctx, type, x, y, z, w);
+        const int64_t n = ggml_nelements(t);
+        std::vector<float> v(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) {
+            v[static_cast<size_t>(i)] = scale * static_cast<float>((i * 17 + seed * 7) % 43 - 21) / 16.0f;
+        }
+        if (type == GGML_TYPE_F32) return data(t, v);
+        if (type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> h(static_cast<size_t>(n));
+            ggml_fp32_to_fp16_row(v.data(), h.data(), n);
+            return data(t, h);
+        }
+        if (type == GGML_TYPE_I8) {
+            std::vector<int8_t> q(static_cast<size_t>(n));
+            for (int64_t i = 0; i < n; ++i) {
+                q[static_cast<size_t>(i)] = static_cast<int8_t>(((i * 23 + seed * 11) % 63) - 31);
+            }
+            return data(t, q);
+        }
+        if (type == GGML_TYPE_I32) {
+            std::vector<int32_t> a(static_cast<size_t>(n));
+            for (int64_t i = 0; i < n; ++i) a[static_cast<size_t>(i)] = static_cast<int32_t>(i);
+            return data(t, a);
+        }
+        ASSERT_TRUE(false);
+        return t;
+    }
+};
+
+struct Result {
+    ggml_type type = GGML_TYPE_F32;
+    Bytes bytes;
+    std::vector<float> as_f32() const {
+        if (type == GGML_TYPE_F32) {
+            std::vector<float> out(bytes.size() / sizeof(float));
+            std::memcpy(out.data(), bytes.data(), bytes.size());
+            return out;
+        }
+        if (type == GGML_TYPE_F16) {
+            const size_t n = bytes.size() / sizeof(ggml_fp16_t);
+            std::vector<float> out(n);
+            ggml_fp16_to_fp32_row(reinterpret_cast<const ggml_fp16_t*>(bytes.data()), out.data(), static_cast<int64_t>(n));
+            return out;
+        }
+        return {};
+    }
+};
+
+using Build = std::function<Tensor(Fixture&)>;
+
+struct Suite {
+    Backend cpu{nullptr, ggml_backend_free};
+    ggml_backend_dev_t dev = nullptr;
+    Backend cv{nullptr, ggml_backend_free};
+    int passed = 0;
+    int failed = 0;
+
+    Suite(ggml_backend_dev_t device, ggml_backend_t cpu_be)
+        : cpu(cpu_be, ggml_backend_free),
+          dev(device),
+          cv(ggml_backend_dev_init(dev, nullptr), ggml_backend_free) {
+        ASSERT_TRUE(cpu && cv);
+    }
+
+    Result run(ggml_backend_t backend, const Build& build) {
+        Fixture f;
+        Tensor y = build(f);
+        if (backend == cv.get()) {
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+        }
+        auto* graph = ggml_new_graph_custom(f.ctx, 128, false);
+        ggml_build_forward_expand(graph, y);
+        std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf{
+            ggml_backend_alloc_ctx_tensors(f.ctx, backend), ggml_backend_buffer_free};
+        ASSERT_TRUE(buf);
+        const uint8_t sentinel = (backend == cpu.get()) ? 0x5a : 0xc5;
+        ggml_backend_buffer_clear(buf.get(), sentinel);
+        for (const auto& input : f.inputs) {
+            ggml_backend_tensor_set(input.first, input.second.data(), 0, input.second.size());
+        }
+        const auto st = ggml_backend_graph_compute(backend, graph);
+        ASSERT_EQ(st, GGML_STATUS_SUCCESS);
+        Tensor storage = y->view_src ? y->view_src : y;
+        Bytes out(ggml_nbytes(storage));
+        ggml_backend_tensor_get(storage, out.data(), 0, out.size());
+        return {storage->type, std::move(out)};
+    }
+
+    void test(const std::string& name, const std::function<void()>& body) {
+        try {
+            body();
+            std::printf("[PASS] %s\n", name.c_str());
+            ++passed;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[FAIL] %s: %s\n", name.c_str(), e.what());
+            ++failed;
+        }
+    }
+
+    void check_vs_cpu(const std::string& name, const Build& build, float tol = 1e-4f) {
+        test(name, [&] {
+            const auto ref = run(cpu.get(), build);
+            const auto got = run(cv.get(), build);
+            ASSERT_EQ(ref.type, got.type);
+            ASSERT_EQ(ref.bytes.size(), got.bytes.size());
+            if (ref.type == GGML_TYPE_I8_S) {
+                const size_t extra = 32u;
+                const size_t n = ref.bytes.size() - extra;
+                float sr = 0.0f, sg = 0.0f;
+                std::memcpy(&sr, ref.bytes.data() + n, sizeof(float));
+                std::memcpy(&sg, got.bytes.data() + n, sizeof(float));
+                ASSERT_TRUE(std::fabs(sr - sg) <= tol * (1.0f + std::fabs(sr)));
+                for (size_t i = 0; i < n; ++i) {
+                    const int8_t a = static_cast<int8_t>(ref.bytes[i]);
+                    const int8_t b = static_cast<int8_t>(got.bytes[i]);
+                    ASSERT_TRUE(std::abs(int(a) - int(b)) <= 1);
+                }
+                return;
+            }
+            if (ref.type != GGML_TYPE_F32 && ref.type != GGML_TYPE_F16) {
+                ASSERT_TRUE(ref.bytes == got.bytes);
+                return;
+            }
+            const auto a = ref.as_f32();
+            const auto b = got.as_f32();
+            ASSERT_EQ(a.size(), b.size());
+            for (size_t i = 0; i < a.size(); ++i) {
+                if (a[i] == b[i] || (std::isnan(a[i]) && std::isnan(b[i]))) continue;
+                ASSERT_TRUE(std::isfinite(a[i]) && std::isfinite(b[i]));
+                ASSERT_TRUE(std::fabs(a[i] - b[i]) <= tol * (1.0f + std::fabs(a[i])));
+            }
+        });
+    }
+
+    void check_vs_ref(const std::string& name, const Build& build,
+                      const std::vector<float>& expected, float tol = 1e-3f) {
+        test(name, [&] {
+            const auto got = run(cv.get(), build).as_f32();
+            ASSERT_EQ(got.size(), expected.size());
+            for (size_t i = 0; i < expected.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(got[i]));
+                ASSERT_TRUE(std::fabs(got[i] - expected[i]) <= tol * (1.0f + std::fabs(expected[i])));
+            }
+        });
+    }
+};
+
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc < 3) {
+        std::fprintf(stderr, "Usage: %s <libggml-cv84x6.so> <ggml-lib-dir>\n", argv[0]);
+        return 2;
+    }
+    ggml_backend_load_all_from_path(argv[2]);
+    if (!ggml_backend_load(argv[1])) {
+        std::fprintf(stderr, "Failed to load plugin %s\n", argv[1]);
+        return 1;
+    }
+    auto* dev = ggml_backend_dev_by_name("CV84X6");
+    auto* cpu = ggml_backend_init_by_type(GGML_BACKEND_DEVICE_TYPE_CPU, nullptr);
+    if (!dev || !cpu) {
+        std::fprintf(stderr, "Missing CV84X6 (%p) or CPU (%p) backend\n", (void*)dev, (void*)cpu);
+        return 1;
+    }
+
+    Suite s(dev, cpu);
+
+    // 1. CPU-backed audio.cpp extension ops (exact parity vs audio.cpp CPU backend)
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+    s.check_vs_cpu("ADD1", [](Fixture& f) {
+        return ggml_add1(f.ctx, f.values(GGML_TYPE_F32, 8, 3), f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 1), std::vector<float>{2.25f}));
+    });
+#if defined(__GNUC__) || defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
+    s.check_vs_cpu("MUL_MAT_PACK4", [](Fixture& f) {
+        return ggml_mul_mat_pack4(f.ctx, f.values(GGML_TYPE_F32, 16, 8, 1, 1, 1), f.values(GGML_TYPE_F32, 16, 5, 1, 1, 2));
+    });
+    s.check_vs_cpu("DIAG_MASK_INF", [](Fixture& f) {
+        return ggml_diag_mask_inf(f.ctx, f.values(GGML_TYPE_F32, 6, 4, 2), 1);
+    });
+    s.check_vs_cpu("DIAG_MASK_ZERO", [](Fixture& f) {
+        return ggml_diag_mask_zero(f.ctx, f.values(GGML_TYPE_F32, 6, 4, 2), 1);
+    });
+    s.check_vs_cpu("IM2COL_FAST_1D (direct)", [](Fixture& f) {
+        ggml_tensor* im = ggml_im2col(f.ctx, f.values(GGML_TYPE_F16, 3, 4, 6), f.values(GGML_TYPE_F32, 10, 4, 1), 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F16);
+        im->op = GGML_OP_IM2COL_FAST_1D;
+        return im;
+    }, 1e-3f);
+    s.check_vs_cpu("ADD_SCALED (I8_S)", [](Fixture& f) {
+        return ggml_add_scaled(f.ctx, f.i8_s(16, 4, 1, 1, 1, 0.03f), f.i8_s(16, 4, 1, 1, 2, 0.02f),
+                               f.values(GGML_TYPE_F32, 16, 1, 1, 1, 3));
+    }, 1e-3f);
+    s.check_vs_cpu("RMS_NORM_SCALED (I8_S)", [](Fixture& f) {
+        return ggml_rms_norm_scaled(f.ctx, f.i8_s(16, 4, 1, 1, 5, 0.04f),
+                                    f.values(GGML_TYPE_F32, 16, 1, 1, 1, 6), 1e-5f);
+    }, 1e-3f);
+    s.check_vs_cpu("MUL_MAT_ADD (I8_S)", [](Fixture& f) {
+        return ggml_mul_mat_add(f.ctx, f.i8_s(16, 8, 1, 1, 1, 0.02f), f.i8_s(16, 5, 1, 1, 2, 0.03f),
+                                f.values(GGML_TYPE_F32, 8, 1, 1, 1, 3));
+    }, 1e-3f);
+    s.check_vs_cpu("MUL_MAT_ADD_RELU (I8_S)", [](Fixture& f) {
+        return ggml_mul_mat_add_relu(f.ctx, f.i8_s(16, 8, 1, 1, 4, 0.02f), f.i8_s(16, 5, 1, 1, 5, 0.03f),
+                                     f.values(GGML_TYPE_F32, 8, 1, 1, 1, 6));
+    }, 1e-3f);
+    s.check_vs_cpu("IM2COL_ASYM (I8_S)", [](Fixture& f) {
+        auto k = f.i8_s(3, 4, 6, 1, 1, 0.02f);
+        auto x = f.i8_s(9, 4, 1, 1, 2, 0.03f);
+        return ggml_im2col_asym(f.ctx, k, x, 1, 0, 2, 0, 0, 1, 0, false, GGML_TYPE_I8_S);
+    }, 1e-3f);
+    s.check_vs_cpu("SNAKE_1D", [](Fixture& f) {
+        std::vector<float> a = {0.5f, 1.25f, 2.0f, 0.75f, 1.5f, 3.0f};
+        return ggml_snake_1d(f.ctx, f.values(GGML_TYPE_F32, 6, 5, 1, 1, 7),
+                             f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 6), a));
+    });
+    s.check_vs_cpu("MUL_MAT_ACC", [](Fixture& f) {
+        auto dst = f.values(GGML_TYPE_F32, 6, 4, 1, 1, 9);
+        return ggml_mul_mat_acc(f.ctx, f.values(GGML_TYPE_F32, 8, 6, 1, 1, 1),
+                                f.values(GGML_TYPE_F32, 8, 4, 1, 1, 2), dst);
+    });
+    s.check_vs_cpu("SSM_CONV_CAUSAL_SILU", [](Fixture& f) {
+        return ggml_ssm_conv_causal_silu(f.ctx, f.values(GGML_TYPE_F32, 7, 8, 2, 1, 1),
+                                         f.values(GGML_TYPE_F32, 4, 8, 1, 1, 2),
+                                         f.values(GGML_TYPE_F32, 8, 1, 1, 1, 3));
+    });
+    s.check_vs_cpu("SSM_SCAN_MAMBA1", [](Fixture& f) {
+        const int d_state = 4, d_inner = 6, seq_len = 5, n_seq = 2, dt_rank = 3;
+        auto init = f.values(GGML_TYPE_F32, d_state, 1, d_inner, n_seq, 1, 0.25f);
+        auto x = f.values(GGML_TYPE_F32, 1, d_inner, seq_len, n_seq, 2, 0.25f);
+        auto proj = f.values(GGML_TYPE_F32, dt_rank + 2 * d_state, seq_len, n_seq, 1, 3, 0.25f);
+        std::vector<float> av(d_state * d_inner, -0.5f);
+        auto A = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, d_state, d_inner), av);
+        auto ids = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_I32, n_seq), std::vector<int32_t>{0, 1});
+        auto dw = f.values(GGML_TYPE_F32, dt_rank, d_inner, 1, 1, 4, 0.25f);
+        auto db = f.values(GGML_TYPE_F32, d_inner, 1, 1, 1, 5, 0.25f);
+        auto D = f.values(GGML_TYPE_F32, d_inner, 1, 1, 1, 6, 0.25f);
+        auto gate = f.values(GGML_TYPE_F32, d_inner, seq_len, n_seq, 1, 7, 0.25f);
+        return ggml_ssm_scan_mamba1(f.ctx, init, x, proj, A, ids, dw, db, D, gate);
+    });
+    s.check_vs_cpu("GRU_SCAN bidirectional", [](Fixture& f) {
+        const int h = 4, b = 2, frames = 5, dirs = 2;
+        return ggml_gru_scan(f.ctx,
+                             f.values(GGML_TYPE_F32, 3 * h, b, frames, dirs, 1, 0.25f),
+                             f.values(GGML_TYPE_F32, 3 * h, h, dirs, 1, 2, 0.25f),
+                             f.values(GGML_TYPE_F32, 3 * h, 1, dirs, 1, 3, 0.25f),
+                             f.values(GGML_TYPE_F32, h, b, dirs, 1, 4, 0.25f));
+    });
+    s.check_vs_cpu("GRU_CELL store frame=1", [](Fixture& f) {
+        const int h = 4, b = 2, frames = 3, dirs = 1;
+        auto seq = f.values(GGML_TYPE_F32, h, b, dirs, frames, 9, 0.25f);
+        return ggml_gru_cell_store(f.ctx,
+                                   f.values(GGML_TYPE_F32, 3 * h, b, dirs, 1, 1, 0.25f),
+                                   f.values(GGML_TYPE_F32, 3 * h, b, dirs, 1, 2, 0.25f),
+                                   f.values(GGML_TYPE_F32, 3 * h, 1, dirs, 1, 3, 0.25f),
+                                   f.values(GGML_TYPE_F32, h, b, dirs, 1, 4, 0.25f),
+                                   seq, 1);
+    });
+    s.check_vs_cpu("AFFINE axis=2", [](Fixture& f) {
+        return ggml_affine(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 5, 2, 1),
+                           f.values(GGML_TYPE_F32, 5, 1, 1, 1, 2),
+                           f.values(GGML_TYPE_F32, 5, 1, 1, 1, 3), 2);
+    });
+    s.check_vs_cpu("CONV_2D_DW_SPARSE", [](Fixture& f) {
+        auto offs = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, 2, 3),
+                           std::vector<int32_t>{-1, 0, 0, 0, 1, -1});
+        return ggml_conv_2d_dw_sparse(f.ctx, f.values(GGML_TYPE_F32, 3, 4, 1, 1, 1),
+                                      f.values(GGML_TYPE_F32, 6, 5, 4, 2, 2), offs);
+    });
+
+    // 2. Standard audio ops & extended unary/GLU/FA/softmax ops
+    s.check_vs_cpu("LEAKY_RELU", [](Fixture& f) {
+        return ggml_leaky_relu(f.ctx, f.values(GGML_TYPE_F32, 16, 3), 0.1f, false);
+    });
+    s.check_vs_cpu("PAD_REFLECT_1D", [](Fixture& f) {
+        return ggml_pad_reflect_1d(f.ctx, f.values(GGML_TYPE_F32, 7, 4), 2, 3);
+    });
+    s.check_vs_cpu("ROLL", [](Fixture& f) {
+        return ggml_roll(f.ctx, f.values(GGML_TYPE_F32, 5, 4, 3, 2), 2, -1, 1, 0);
+    });
+    s.check_vs_cpu("ROUND_BF16", [](Fixture& f) {
+        return ggml_round_bf16(f.ctx, f.values(GGML_TYPE_F32, 16, 3));
+    });
+    s.check_vs_cpu("RSQRT", [](Fixture& f) {
+        std::vector<float> pos = {0.25f, 1.0f, 4.0f, 16.0f, 0.5f, 2.5f, 9.0f, 25.0f};
+        return ggml_unary(f.ctx, f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 8), pos), GGML_UNARY_OP_RSQRT);
+    });
+    s.check_vs_cpu("GELU_ERF_APPROX", [](Fixture& f) {
+        return ggml_unary(f.ctx, f.values(GGML_TYPE_F32, 16, 2), GGML_UNARY_OP_GELU_ERF_APPROX);
+    }, 1e-3f);
+    s.check_vs_cpu("FLASH_ATTN_EXT F32 KV", [](Fixture& f) {
+        return ggml_flash_attn_ext(f.ctx,
+                                   f.values(GGML_TYPE_F32, 16, 3, 2, 1, 1),
+                                   f.values(GGML_TYPE_F32, 16, 5, 2, 1, 2),
+                                   f.values(GGML_TYPE_F32, 16, 5, 2, 1, 3),
+                                   nullptr, 0.25f, 0.0f, 0.0f);
+    });
+
+    // 3. GPU-only audio.cpp extension ops (verified against exact analytical golden references)
+    // COL2IM_1D: OC=2, K=2, T_in=3, s0=2, p0=0 -> T_out = (3-1)*2 + 2 = 6
+    {
+        // col layout: [K*OC, T_in] = [4, 3], col[(oc*K + k) + t_in * 4]
+        std::vector<float> col = {
+            1, 2, 10, 20,   // t_in=0: oc0=[1,2], oc1=[10,20]
+            3, 4, 30, 40,   // t_in=1: oc0=[3,4], oc1=[30,40]
+            5, 6, 50, 60,   // t_in=2: oc0=[5,6], oc1=[50,60]
+        };
+        std::vector<float> exp_out = {1, 2, 3, 4, 5, 6, 10, 20, 30, 40, 50, 60};
+        s.check_vs_ref("COL2IM_1D", [=](Fixture& f) {
+            return ggml_col2im_1d(f.ctx, f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 4, 3), col), 2, 2, 0);
+        }, exp_out);
+    }
+    // ROPE_INTERLEAVED_PAIRS
+    {
+        std::vector<float> ev = {1.0f, 2.0f}, od = {3.0f, 4.0f}, co = {0.0f, 1.0f}, si = {1.0f, 0.0f};
+        std::vector<float> exp_out = {-3.0f, 1.0f, 2.0f, 4.0f};
+        s.check_vs_ref("ROPE_INTERLEAVED_PAIRS", [=](Fixture& f) {
+            return ggml_rope_interleaved_pairs(f.ctx,
+                                               f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, 2), ev),
+                                               f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, 2), od),
+                                               f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, 2), co),
+                                               f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, 2), si));
+        }, exp_out);
+    }
+    // RMS_NORM_CHANNELS / SILU / ADD_BIAS_SILU
+    {
+        // shape [1, 1, 1, 2]: x = [3, 4], gamma = [2, 1], eps = 0 -> rms = sqrt(12.5)
+        const float rms_inv = 1.0f / std::sqrt(12.5f);
+        const float y0 = 3.0f * rms_inv * 2.0f;
+        const float y1 = 4.0f * rms_inv * 1.0f;
+        const auto silu = [](float v) { return v / (1.0f + std::exp(-v)); };
+        s.check_vs_ref("RMS_NORM_CHANNELS", [](Fixture& f) {
+            return ggml_rms_norm_channels(f.ctx,
+                                          f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 1, 1, 1, 2), std::vector<float>{3.0f, 4.0f}),
+                                          f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 2), std::vector<float>{2.0f, 1.0f}),
+                                          0.0f);
+        }, {y0, y1});
+        s.check_vs_ref("RMS_NORM_CHANNELS_SILU", [](Fixture& f) {
+            return ggml_rms_norm_channels_silu(f.ctx,
+                                               f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 1, 1, 1, 2), std::vector<float>{3.0f, 4.0f}),
+                                               f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 2), std::vector<float>{2.0f, 1.0f}),
+                                               0.0f);
+        }, {silu(y0), silu(y1)});
+        s.check_vs_ref("RMS_NORM_CHANNELS_ADD_BIAS_SILU", [](Fixture& f) {
+            return ggml_rms_norm_channels_add_bias_silu(f.ctx,
+                                                        f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 1, 1, 1, 2), std::vector<float>{2.0f, 2.0f}),
+                                                        f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 2), std::vector<float>{1.0f, 2.0f}),
+                                                        f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 2), std::vector<float>{2.0f, 1.0f}),
+                                                        0.0f);
+        }, {silu(y0), silu(y1)});
+    }
+    // CONV_3D_CONCAT_PAD_SPATIAL_GEMM: 1x1x1 output with all-1 inputs and all-1 weights -> sum = 27
+    {
+        s.check_vs_ref("CONV_3D_CONCAT_PAD_SPATIAL_GEMM", [](Fixture& f) {
+            auto a = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 3, 3, 1, 1), std::vector<float>(9, 1.0f));
+            auto b = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 3, 3, 2, 1), std::vector<float>(18, 1.0f));
+            auto w = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 3, 3, 3, 1), std::vector<float>(27, 1.0f));
+            return ggml_conv_3d_concat_pad_spatial_gemm(f.ctx, a, b, w, 0, 0, 0, 0, 0, 0);
+        }, {27.0f});
+    }
+    // FLASH_ATTN_F16_HEAD40 & SAGE_ATTN2 & SAGE_ATTN2_I8 (uniform Q/K -> exact mean of V)
+    {
+        std::vector<float> v_row(40, 2.5f);
+        s.check_vs_ref("FLASH_ATTN_F16_HEAD40", [](Fixture& f) {
+            std::vector<ggml_fp16_t> z(40 * 2, ggml_fp32_to_fp16(0.0f));
+            std::vector<ggml_fp16_t> q(40, ggml_fp32_to_fp16(0.0f));
+            std::vector<ggml_fp16_t> v(40 * 2);
+            for (int i = 0; i < 40; ++i) {
+                v[i] = ggml_fp32_to_fp16(1.0f);
+                v[40 + i] = ggml_fp32_to_fp16(4.0f);
+            }
+            return ggml_flash_attn_f16_head40(f.ctx,
+                                              f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 40, 1, 1, 1), q),
+                                              f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 40, 2, 1, 1), z),
+                                              f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 40, 2, 1, 1), v),
+                                              0.125f);
+        }, v_row, 1e-2f);
+        std::vector<float> v64(64, 3.0f);
+        s.check_vs_ref("SAGE_ATTN2", [](Fixture& f) {
+            std::vector<ggml_fp16_t> z(64 * 2, ggml_fp32_to_fp16(0.0f));
+            std::vector<ggml_fp16_t> q(64, ggml_fp32_to_fp16(0.0f));
+            std::vector<ggml_fp16_t> v(64 * 2);
+            for (int i = 0; i < 64; ++i) {
+                v[i] = ggml_fp32_to_fp16(2.0f);
+                v[64 + i] = ggml_fp32_to_fp16(4.0f);
+            }
+            return ggml_sage_attn2(f.ctx,
+                                   f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 64, 1, 1, 1), q),
+                                   f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 64, 2, 1, 1), z),
+                                   f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 64, 2, 1, 1), v),
+                                   0.125f, false);
+        }, v64, 1e-2f);
+        s.check_vs_ref("SAGE_ATTN2_I8", [](Fixture& f) {
+            std::vector<int8_t> q(64, 0), k(64 * 2, 0);
+            std::vector<ggml_fp16_t> v(64 * 2);
+            for (int i = 0; i < 64; ++i) {
+                v[i] = ggml_fp32_to_fp16(2.0f);
+                v[64 + i] = ggml_fp32_to_fp16(4.0f);
+            }
+            return ggml_sage_attn2_i8(f.ctx,
+                                      f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_I8, 64, 1, 1, 1), q),
+                                      f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_I8, 64, 2, 1, 1), k),
+                                      f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 64, 2, 1, 1), v),
+                                      f.data(ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, 4, 1, 1), std::vector<float>(4, 1.0f)),
+                                      f.data(ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, 1, 1, 1), std::vector<float>{1.0f}),
+                                      0.125f, false);
+        }, v64, 1e-2f);
+    }
+    // CONVROT_LINEAR: constant input [1, 1, ..., 1] (K=256) under 4-stage H4/2 rotation ->
+    // each stage maps all-1s to all-1s (0.5*(1+1+1-1)=1), so qx=[127,...], scale=1/127.
+    // With weight_i8 row0 = all 1s, weight_scale = 1.0, bias = 0.5 -> out = 256 * 127 * (1/127) + 0.5 = 256.5!
+    {
+        s.check_vs_ref("CONVROT_LINEAR", [](Fixture& f) {
+            auto w = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_I8, 256, 2), std::vector<int8_t>(512, 1));
+            auto x = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 256, 1), std::vector<float>(256, 1.0f));
+            auto ws = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 2), std::vector<float>{1.0f, 0.5f});
+            auto b = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 2), std::vector<float>{0.5f, -1.0f});
+            return ggml_convrot_linear(f.ctx, w, x, ws, b, 256);
+        }, {256.5f, 127.0f}, 1e-3f);
+    }
+
+    // 3. Fused audio graph topologies (direct N=1 Conv1D + causal PAD, multiplicative SnakeBeta1D)
+    //    and zero/boundary finite-output protection
+    s.check_vs_cpu("AudioConv1D direct N=1 + causal PAD + bias", [](Fixture& f) {
+        auto x = f.values(GGML_TYPE_F32, 12, 16, 1, 1, 11);
+        auto w = f.values(GGML_TYPE_F16, 3, 16, 16, 1, 12);
+        auto b = f.values(GGML_TYPE_F32, 1, 16, 1, 1, 13);
+        auto xp = ggml_pad_ext(f.ctx, x, 2, 0, 0, 0, 0, 0, 0, 0);
+        auto y = ggml_conv_1d(f.ctx, w, xp, 1, 0, 1);
+        return ggml_add(f.ctx, y, b);
+    }, 5e-3f);
+    s.check_vs_cpu("SnakeBeta1D multiplicative inv_beta", [](Fixture& f) {
+        auto x = f.values(GGML_TYPE_F32, 16, 8, 1, 1, 21);
+        std::vector<float> a_exp(8), inv_b(8);
+        for (int c = 0; c < 8; ++c) {
+            a_exp[static_cast<size_t>(c)] = 0.4f + 0.15f * static_cast<float>(c);
+            inv_b[static_cast<size_t>(c)] = 1.0f / (0.8f + 0.2f * static_cast<float>(c));
+        }
+        auto a = f.data(ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, 1, 8, 1), a_exp);
+        auto ib = f.data(ggml_new_tensor_3d(f.ctx, GGML_TYPE_F32, 1, 8, 1), inv_b);
+        auto p = ggml_sqr(f.ctx, ggml_sin(f.ctx, ggml_mul(f.ctx, x, a)));
+        return ggml_add(f.ctx, x, ggml_mul(f.ctx, p, ib));
+    }, 1e-4f);
+    s.check_vs_cpu("AudioConv1D reshape-weight + IM2COL_FAST_1D + 2D bias", [](Fixture& f) {
+        auto x = f.values(GGML_TYPE_F32, 16, 8, 1, 1, 31);
+        auto w_flat = f.values(GGML_TYPE_F16, 3 * 8 * 16, 1, 1, 1, 32);
+        auto b_flat = f.values(GGML_TYPE_F32, 16, 1, 1, 1, 33);
+        auto w3 = ggml_reshape_3d(f.ctx, w_flat, 3, 8, 16);
+        auto x3 = ggml_reshape_3d(f.ctx, x, 16, 8, 1);
+        auto y3 = ggml_conv_1d_fast_1d_im2col(f.ctx, w3, x3, 1, 1, 1);
+        auto y2 = ggml_reshape_2d(f.ctx, y3, y3->ne[0], y3->ne[1]);
+        return ggml_add(f.ctx, y2, ggml_reshape_2d(f.ctx, b_flat, 1, 16));
+    }, 5e-3f);
+    s.check_vs_cpu("Activation1D BigVGAN CONV_2D_DW + inv_beta", [](Fixture& f) {
+        constexpr int L = 12, C = 4;
+        auto x = f.values(GGML_TYPE_F32, L, C, 1, 1, 41);
+        std::vector<float> uf12(12), df12(12);
+        for (int k = 0; k < 12; ++k) {
+            uf12[static_cast<size_t>(k)] = 0.08f * std::cos(0.4f * static_cast<float>(k - 5));
+            df12[static_cast<size_t>(k)] = 0.08f * std::cos(0.35f * static_cast<float>(k - 5));
+        }
+        std::vector<float> uf_c(12 * C), df_c(12 * C);
+        for (int c = 0; c < C; ++c) {
+            std::copy(uf12.begin(), uf12.end(), uf_c.begin() + c * 12);
+            std::copy(df12.begin(), df12.end(), df_c.begin() + c * 12);
+        }
+        auto up_f = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 12, 1, 1, C), uf_c);
+        auto dn_f = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 12, 1, 1, C), df_c);
+        auto alpha = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, C), std::vector<float>{0.5f, 0.8f, 1.1f, 1.4f});
+        auto inv_b = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, C), std::vector<float>{0.9f, 0.7f, 0.6f, 0.5f});
+        auto rep_pad = [&](ggml_tensor* t, int64_t pl, int64_t pr) {
+            auto vl = ggml_view_2d(f.ctx, t, 1, t->ne[1], t->nb[1], 0);
+            auto vr = ggml_view_2d(f.ctx, t, 1, t->ne[1], t->nb[1], static_cast<size_t>(t->ne[0] - 1) * t->nb[0]);
+            auto cl = ggml_concat(f.ctx, ggml_repeat_4d(f.ctx, vl, pl, t->ne[1], 1, 1), t, 0);
+            return ggml_concat(f.ctx, cl, ggml_repeat_4d(f.ctx, vr, pr, t->ne[1], 1, 1), 0);
+        };
+        auto up_p = rep_pad(x, 5, 5);
+        auto x3 = ggml_reshape_3d(f.ctx, up_p, 1, up_p->ne[0], C);
+        auto pairs = ggml_concat(f.ctx, x3, ggml_scale(f.ctx, x3, 0.0f), 0);
+        auto il = ggml_reshape_2d(f.ctx, pairs, up_p->ne[0] * 2, C);
+        auto sl = ggml_view_2d(f.ctx, il, up_p->ne[0] * 2 - 1, C, il->nb[1], 0);
+        auto in4 = ggml_reshape_4d(f.ctx, ggml_cont(f.ctx, sl), sl->ne[0], 1, C, 1);
+        auto y4 = ggml_conv_2d_dw_direct(f.ctx, up_f, in4, 1, 1, 11, 0, 1, 1);
+        auto up_sc = ggml_scale(f.ctx, ggml_reshape_2d(f.ctx, ggml_cont(f.ctx, y4), y4->ne[0], y4->ne[2]), 2.0f);
+        auto mid = ggml_view_2d(f.ctx, up_sc, L * 2, C, up_sc->nb[1], 15u * sizeof(float));
+        auto a2 = ggml_reshape_2d(f.ctx, alpha, 1, C);
+        auto ib2 = ggml_reshape_2d(f.ctx, inv_b, 1, C);
+        auto act = ggml_add(f.ctx, mid, ggml_mul(f.ctx, ggml_sqr(f.ctx, ggml_sin(f.ctx, ggml_mul(f.ctx, mid, a2))), ib2));
+        auto dn_p = rep_pad(act, 5, 6);
+        auto dn4 = ggml_reshape_4d(f.ctx, dn_p, dn_p->ne[0], 1, C, 1);
+        auto out4 = ggml_conv_2d_dw_direct(f.ctx, dn_f, dn4, 2, 1, 0, 0, 1, 1);
+        return ggml_reshape_2d(f.ctx, ggml_cont(f.ctx, out4), out4->ne[0], out4->ne[2]);
+    }, 5e-3f);
+    s.check_vs_cpu("SET_ROWS in-place F16 KV update", [](Fixture& f) {
+        auto dst = f.values(GGML_TYPE_F16, 16, 8, 2, 1, 51);
+        auto src = f.values(GGML_TYPE_F32, 16, 2, 2, 1, 52);
+        auto idx = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_I64, 2), std::vector<int64_t>{2, 5});
+        return ggml_set_rows(f.ctx, dst, src, idx);
+    }, 2e-3f);
+    s.check_vs_ref("RMS_NORM_CHANNELS zero-input finite guard", [](Fixture& f) {
+        auto x = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 2, 2, 1, 3), std::vector<float>(12, 0.0f));
+        auto w = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 3), std::vector<float>{1.0f, 2.0f, 3.0f});
+        return ggml_rms_norm_channels(f.ctx, x, w, 1e-5f);
+    }, std::vector<float>(12, 0.0f), 1e-6f);
+
+    std::printf("Audio ops parity: %d passed, %d failed\n", s.passed, s.failed);
+    return s.failed == 0 ? 0 : 1;
+}

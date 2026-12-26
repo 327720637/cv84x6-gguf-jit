@@ -925,7 +925,9 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
 
     const bool is_switch_topo = (topo_.kind == SimTopoKind::QuadPcieSw);
     const bool is_cascade_topo = (topo_.kind == SimTopoKind::QuadPcieCascade);
-    std::array<uint32_t, 4> cascade_round = {0u, 0u, 0u, 0u};
+    std::array<bool, 4> cascade_expect_inner = {false, false, false, false};
+    std::array<bool, 4> cascade_just_did_inner = {false, false, false, false};
+    uint32_t butterfly_step = 0u;
 
     auto at_send_recv = [&](uint32_t r) -> bool {
         return r < rank_cdma.size() &&
@@ -1085,7 +1087,8 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
 
         bool use_cascade_step = (nr == 4u && is_cascade_topo);
         if (!use_cascade_step && nr == 4u) {
-            if ((cascade_round[1] % 3u) != 0u || (cascade_round[2] % 3u) != 0u) {
+            if (cascade_expect_inner[1] || cascade_expect_inner[2] ||
+                cascade_just_did_inner[1] || cascade_just_did_inner[2]) {
                 use_cascade_step = true;
             } else if (at_send_recv(0u) && at_send_recv(1u)) {
                 const auto& s0 = rank_cdma[0][ranks[0].cdma_pc].send;
@@ -1122,55 +1125,126 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                 ranks[a].cdma_pc += 2u;
                 ranks[b].cdma_pc += 2u;
                 total_cdma += 4u;
-                cascade_round[a]++;
-                cascade_round[b]++;
                 progressed = true;
             };
 
-            if (at_send_recv(0u) && at_send_recv(1u) && (cascade_round[1] % 3u) != 1u) {
+            if (at_send_recv(0u) && at_send_recv(1u) && !cascade_expect_inner[1]) {
+                const bool inner_add = (rank_cdma[1][ranks[1].cdma_pc + 1u].recv.reduce_op == CdmaReduceOp::Add);
                 time_bidir_pair(0u, 1u);
                 if (!out.valid) return out;
+                if (inner_add) {
+                    cascade_expect_inner[1] = true;
+                    cascade_just_did_inner[1] = false;
+                } else if (cascade_just_did_inner[1]) {
+                    cascade_expect_inner[1] = false;
+                    cascade_just_did_inner[1] = false;
+                } else {
+                    cascade_expect_inner[1] = true;
+                }
             }
-            if (at_send_recv(2u) && at_send_recv(3u) && (cascade_round[2] % 3u) != 1u) {
+            if (at_send_recv(2u) && at_send_recv(3u) && !cascade_expect_inner[2]) {
+                const bool inner_add = (rank_cdma[2][ranks[2].cdma_pc + 1u].recv.reduce_op == CdmaReduceOp::Add);
                 time_bidir_pair(2u, 3u);
                 if (!out.valid) return out;
+                if (inner_add) {
+                    cascade_expect_inner[2] = true;
+                    cascade_just_did_inner[2] = false;
+                } else if (cascade_just_did_inner[2]) {
+                    cascade_expect_inner[2] = false;
+                    cascade_just_did_inner[2] = false;
+                } else {
+                    cascade_expect_inner[2] = true;
+                }
             }
             if (at_send_recv(1u) && at_send_recv(2u) &&
-                (cascade_round[1] % 3u) == 1u && (cascade_round[2] % 3u) == 1u) {
+                cascade_expect_inner[1] && cascade_expect_inner[2]) {
                 time_bidir_pair(1u, 2u);
                 if (!out.valid) return out;
+                cascade_expect_inner[1] = false;
+                cascade_expect_inner[2] = false;
+                cascade_just_did_inner[1] = true;
+                cascade_just_did_inner[2] = true;
             }
         } else {
-            // Synchronized cross-chip CDMA Send+Recv rendezvous across all ranks (Dual C2C or 4-chip Switch Ring)
+            // Synchronized cross-chip CDMA Send+Recv rendezvous across all ranks
+            // (Dual C2C, 4-chip Switch Butterfly, or 4-chip Switch Ring)
             bool all_cdma_ready = (rank_cdma.size() >= nr);
             for (uint32_t r = 0; r < nr && all_cdma_ready; ++r) {
                 if (!at_send_recv(r)) all_cdma_ready = false;
             }
             if (all_cdma_ready) {
-                double rendezvous_start = 0.0;
-                uint64_t max_bytes = 0;
-                bool any_reduce = false;
-                for (uint32_t r = 0; r < nr; ++r) {
-                    rendezvous_start = std::max(rendezvous_start, ranks[r].t_cdma);
-                    const auto& s = rank_cdma[r][ranks[r].cdma_pc].send;
-                    const auto& rc = rank_cdma[r][ranks[r].cdma_pc + 1u].recv;
-                    const uint32_t dst = (r + 1u) % nr;
-                    if (!sim_cdma_supported(s, rank_cdma[dst][ranks[dst].cdma_pc + 1u].recv)) {
-                        out.valid = false;
-                        return out;
+                bool is_butterfly = (nr == 4u);
+                if (is_butterfly) {
+                    const auto& s0 = rank_cdma[0][ranks[0].cdma_pc].send;
+                    for (uint32_t r = 1u; r < 4u; ++r) {
+                        const auto& sr = rank_cdma[r][ranks[r].cdma_pc].send;
+                        if (sr.src_addr != s0.src_addr || sr.n_elems != s0.n_elems) {
+                            is_butterfly = false;
+                            break;
+                        }
                     }
-                    const uint64_t elem_b = sim_dma_format_bits(s.src_data_format) / 8u;
-                    max_bytes = std::max(max_bytes, static_cast<uint64_t>(s.n_elems) * elem_b);
-                    if (rc.reduce_op != CdmaReduceOp::Nop) any_reduce = true;
                 }
-                const double xfer_ns = cdma_transfer_ns(max_bytes, any_reduce, is_switch_topo, is_cascade_topo, 1u);
-                for (uint32_t r = 0; r < nr; ++r) {
-                    ranks[r].t_cdma = rendezvous_start + xfer_ns;
-                    ranks[r].active_cdma += xfer_ns;
-                    ranks[r].cdma_pc += 2u;
-                    total_cdma += 2u;
+                if (is_butterfly) {
+                    const uint32_t xor_mask = (butterfly_step & 1u) ? 2u : 1u;
+                    const std::array<std::pair<uint32_t, uint32_t>, 2> pairs = {
+                        std::make_pair(0u, xor_mask),
+                        std::make_pair(3u ^ xor_mask, 3u),
+                    };
+                    for (const auto& pr : pairs) {
+                        const uint32_t a = pr.first;
+                        const uint32_t b = pr.second;
+                        const auto& sa = rank_cdma[a][ranks[a].cdma_pc].send;
+                        const auto& ra = rank_cdma[a][ranks[a].cdma_pc + 1u].recv;
+                        const auto& sb = rank_cdma[b][ranks[b].cdma_pc].send;
+                        const auto& rb = rank_cdma[b][ranks[b].cdma_pc + 1u].recv;
+                        if (!sim_cdma_supported(sa, rb) || !sim_cdma_supported(sb, ra)) {
+                            out.valid = false;
+                            return out;
+                        }
+                        const uint64_t ba = static_cast<uint64_t>(sa.n_elems) *
+                                            std::max<uint64_t>(1u, sim_dma_format_bits(sa.src_data_format) / 8u);
+                        const uint64_t bb = static_cast<uint64_t>(sb.n_elems) *
+                                            std::max<uint64_t>(1u, sim_dma_format_bits(sb.src_data_format) / 8u);
+                        const bool is_red = (ra.reduce_op != CdmaReduceOp::Nop || rb.reduce_op != CdmaReduceOp::Nop);
+                        const double xfer_ns = cdma_transfer_ns(std::max(ba, bb), is_red,
+                                                                is_switch_topo, is_cascade_topo, 1u);
+                        const double start = std::max(ranks[a].t_cdma, ranks[b].t_cdma);
+                        ranks[a].t_cdma = start + xfer_ns;
+                        ranks[b].t_cdma = start + xfer_ns;
+                        ranks[a].active_cdma += xfer_ns;
+                        ranks[b].active_cdma += xfer_ns;
+                        ranks[a].cdma_pc += 2u;
+                        ranks[b].cdma_pc += 2u;
+                        total_cdma += 4u;
+                    }
+                    ++butterfly_step;
+                    progressed = true;
+                } else {
+                    double rendezvous_start = 0.0;
+                    uint64_t max_bytes = 0;
+                    bool any_reduce = false;
+                    for (uint32_t r = 0; r < nr; ++r) {
+                        rendezvous_start = std::max(rendezvous_start, ranks[r].t_cdma);
+                        const auto& s = rank_cdma[r][ranks[r].cdma_pc].send;
+                        const auto& rc = rank_cdma[r][ranks[r].cdma_pc + 1u].recv;
+                        const uint32_t dst = (r + 1u) % nr;
+                        if (!sim_cdma_supported(s, rank_cdma[dst][ranks[dst].cdma_pc + 1u].recv)) {
+                            out.valid = false;
+                            return out;
+                        }
+                        const uint64_t elem_b = sim_dma_format_bits(s.src_data_format) / 8u;
+                        max_bytes = std::max(max_bytes, static_cast<uint64_t>(s.n_elems) * elem_b);
+                        if (rc.reduce_op != CdmaReduceOp::Nop) any_reduce = true;
+                    }
+                    const double xfer_ns = cdma_transfer_ns(max_bytes, any_reduce, is_switch_topo, is_cascade_topo, 1u);
+                    for (uint32_t r = 0; r < nr; ++r) {
+                        ranks[r].t_cdma = rendezvous_start + xfer_ns;
+                        ranks[r].active_cdma += xfer_ns;
+                        ranks[r].cdma_pc += 2u;
+                        total_cdma += 2u;
+                    }
+                    progressed = true;
                 }
-                progressed = true;
             }
         }
 

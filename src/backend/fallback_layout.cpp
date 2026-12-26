@@ -714,18 +714,76 @@ ggml_status rope_fallback(const ggml_tensor* node) {
 
 ggml_status set_rows_fallback(const ggml_tensor* node) {
     // node = set_rows(src=src[0], row_idxs=src[1], dst=src[2])
-    auto vals = fetch_tensor_as_f32_flat(node->src[0]);
-    auto dst = fetch_tensor_as_f32_flat(node->src[2]);
-    auto idxs = fetch_tensor_i64_flat(node->src[1]);
-    const size_t D = static_cast<size_t>(node->src[0]->ne[0]);
-    const size_t ne01 = static_cast<size_t>(node->src[0]->ne[1]);
-    const size_t ne02 = static_cast<size_t>(node->src[0]->ne[2]);
-    const size_t ne03 = static_cast<size_t>(node->src[0]->ne[3]);
-    const size_t ne10 = static_cast<size_t>(node->src[1]->ne[0]);
-    const size_t ne11 = static_cast<size_t>(node->src[1]->ne[1]);
-    const size_t ne12 = static_cast<size_t>(node->src[1]->ne[2]);
-    const size_t dst_ne1 = static_cast<size_t>(node->src[2]->ne[1]);
-    const size_t dst_ne2 = static_cast<size_t>(node->src[2]->ne[2]);
+    const ggml_tensor* src_t = node->src[0];
+    const ggml_tensor* idx_t = node->src[1];
+    const ggml_tensor* dst_t = node->src[2];
+    const size_t D = static_cast<size_t>(src_t->ne[0]);
+    const size_t ne01 = static_cast<size_t>(src_t->ne[1]);
+    const size_t ne02 = static_cast<size_t>(src_t->ne[2]);
+    const size_t ne03 = static_cast<size_t>(src_t->ne[3]);
+    const size_t ne10 = static_cast<size_t>(idx_t->ne[0]);
+    const size_t ne11 = static_cast<size_t>(idx_t->ne[1]);
+    const size_t ne12 = static_cast<size_t>(idx_t->ne[2]);
+    const size_t dst_ne1 = static_cast<size_t>(dst_t->ne[1]);
+    const size_t dst_ne2 = static_cast<size_t>(dst_t->ne[2]);
+
+    // Fast in-place row-wise update via DirectTensorView: avoids copying the entire
+    // KV cache (several MB) in and out on every single-token decode step.
+    const bool in_place_node = (node == dst_t || node->view_src == dst_t || node->data == dst_t->data);
+    const ggml_type dt = dst_t->type;
+    const bool fast_dtype = (dt == GGML_TYPE_F32 || dt == GGML_TYPE_F16 || dt == GGML_TYPE_BF16);
+    DirectTensorView dst_view;
+    if (in_place_node && fast_dtype && dst_t->nb[0] == ggml_type_size(dt) &&
+        DirectTensorView::try_bind(dst_t, /*for_write=*/true, dst_view)) {
+        auto vals = fetch_tensor_as_f32_flat(src_t);
+        auto idxs = fetch_tensor_i64_flat(idx_t);
+        const size_t row_bytes = D * ggml_type_size(dt);
+        for (size_t i3 = 0; i3 < ne03; ++i3) {
+            const size_t i12 = (ne12 > 0) ? (i3 % ne12) : 0;
+            for (size_t i2 = 0; i2 < ne02; ++i2) {
+                const size_t i11 = (ne11 > 0) ? (i2 % ne11) : 0;
+                for (size_t i = 0; i < ne01; ++i) {
+                    const size_t idx_pos = (i12 * ne11 + i11) * ne10 + i;
+                    if (idx_pos >= idxs.size()) return GGML_STATUS_FAILED;
+                    const int64_t ri = idxs[idx_pos];
+                    if (ri < 0 || static_cast<size_t>(ri) >= dst_ne1) return GGML_STATUS_FAILED;
+                    const size_t rel = i3 * dst_t->nb[3] + i2 * dst_t->nb[2] + static_cast<size_t>(ri) * dst_t->nb[1];
+                    const size_t src_row = (i3 * ne02 + i2) * ne01 + i;
+                    const float* sp = vals.data() + src_row * D;
+                    uint8_t* dp = dst_view.ptr + rel;
+#ifdef CV84X6_ENABLE_BMLIB
+                    if (dst_view.bctx && row_bytes > 0u) {
+                        const uint64_t abs_off = dst_view.span_lo + rel;
+                        if ((abs_off & 63ULL) != 0ULL || (row_bytes & 63u) != 0u) {
+                            dst_view.bctx->ion.invalidate(static_cast<size_t>(abs_off), row_bytes);
+                        }
+                    }
+#endif
+                    if (dt == GGML_TYPE_F32) {
+                        std::memcpy(dp, sp, row_bytes);
+                    } else if (dt == GGML_TYPE_F16) {
+                        convert_f32_to_f16_contig(sp, reinterpret_cast<uint16_t*>(dp), D);
+                    } else {
+                        convert_f32_to_bf16_contig(sp, reinterpret_cast<uint16_t*>(dp), D);
+                    }
+#ifdef CV84X6_ENABLE_BMLIB
+                    if (dst_view.bctx && row_bytes > 0u) {
+                        dst_view.bctx->ion.flush(static_cast<size_t>(dst_view.span_lo + rel), row_bytes);
+                    }
+#endif
+                    if (dst_view.bctx && row_bytes > 0u) {
+                        std::lock_guard<std::mutex> lk(dst_view.bctx->mu);
+                        dst_view.bctx->invalidate_writes(dst_view.span_lo + rel, row_bytes);
+                    }
+                }
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    auto vals = fetch_tensor_as_f32_flat(src_t);
+    auto dst = fetch_tensor_as_f32_flat(dst_t);
+    auto idxs = fetch_tensor_i64_flat(idx_t);
     for (size_t i3 = 0; i3 < ne03; ++i3) {
         const size_t i12 = (ne12 > 0) ? (i3 % ne12) : 0;
         for (size_t i2 = 0; i2 < ne02; ++i2) {
@@ -741,8 +799,8 @@ ggml_status set_rows_fallback(const ggml_tensor* node) {
             }
         }
     }
-    store_f32_to_tensor(node->src[2], dst);
-    if (node != node->src[2] && node->view_src == nullptr) {
+    store_f32_to_tensor(dst_t, dst);
+    if (node != dst_t && node->view_src == nullptr) {
         store_f32_to_tensor(node, dst);
     }
     return GGML_STATUS_SUCCESS;
@@ -1001,6 +1059,71 @@ ggml_status pool_1d_fallback(const ggml_tensor* node) {
             }
             drow[x] = res;
         }
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_status pool_2d_fallback(const ggml_tensor* node) {
+    if (!node || !node->src[0] || node->type != GGML_TYPE_F32) return unsupported_fallback(node);
+    const ggml_tensor* src_t = node->src[0];
+    if (src_t->type != GGML_TYPE_F32 && src_t->type != GGML_TYPE_F16) return unsupported_fallback(node);
+    const int32_t pop = op_param_i32(node, 0);
+    const int32_t k0 = op_param_i32(node, 1);
+    const int32_t k1 = op_param_i32(node, 2);
+    const int32_t s0 = op_param_i32(node, 3);
+    const int32_t s1 = op_param_i32(node, 4);
+    const int32_t p0 = op_param_i32(node, 5);
+    const int32_t p1 = op_param_i32(node, 6);
+    if ((pop != static_cast<int32_t>(GGML_OP_POOL_AVG) &&
+         pop != static_cast<int32_t>(GGML_OP_POOL_MAX)) ||
+        k0 <= 0 || k1 <= 0 || s0 <= 0 || s1 <= 0 || p0 < 0 || p1 < 0) {
+        return unsupported_fallback(node);
+    }
+
+    const auto src = fetch_tensor_as_f32_flat(src_t);
+    const int64_t iw = src_t->ne[0];
+    const int64_t ih = src_t->ne[1];
+    const int64_t ow = node->ne[0];
+    const int64_t oh = node->ne[1];
+    const int64_t planes = node->ne[2] * node->ne[3];
+    const size_t in_plane = static_cast<size_t>(ih * iw);
+    const size_t out_plane = static_cast<size_t>(oh * ow);
+    std::vector<float> out(static_cast<size_t>(planes) * out_plane, 0.0f);
+    const bool is_avg = (pop == static_cast<int32_t>(GGML_OP_POOL_AVG));
+    const float inv_ka = 1.0f / static_cast<float>(k0 * k1);
+
+    auto run_planes = [&](size_t pb, size_t pe) {
+        for (size_t pl = pb; pl < pe; ++pl) {
+            const float* sp = src.data() + pl * in_plane;
+            float* dp = out.data() + pl * out_plane;
+            for (int64_t oy = 0; oy < oh; ++oy) {
+                const int64_t iy0 = oy * s1 - p1;
+                const int64_t ky_lo = std::max<int64_t>(0, -iy0);
+                const int64_t ky_hi = std::min<int64_t>(k1, ih - iy0);
+                float* drow = dp + static_cast<size_t>(oy * ow);
+                for (int64_t ox = 0; ox < ow; ++ox) {
+                    const int64_t ix0 = ox * s0 - p0;
+                    const int64_t kx_lo = std::max<int64_t>(0, -ix0);
+                    const int64_t kx_hi = std::min<int64_t>(k0, iw - ix0);
+                    float res = is_avg ? 0.0f : -std::numeric_limits<float>::max();
+                    for (int64_t ky = ky_lo; ky < ky_hi; ++ky) {
+                        const float* srow = sp + static_cast<size_t>((iy0 + ky) * iw);
+                        for (int64_t kx = kx_lo; kx < kx_hi; ++kx) {
+                            const float v = srow[ix0 + kx];
+                            if (is_avg) res += v * inv_ka;
+                            else res = std::max(res, v);
+                        }
+                    }
+                    drow[ox] = res;
+                }
+            }
+        }
+    };
+    if (planes >= 8 && static_cast<size_t>(planes) * out_plane * static_cast<size_t>(k0 * k1) >= 65536u) {
+        g_thread_pool().parallel_for(static_cast<size_t>(planes), 4u, run_planes, detail::WorkerPool::host_workers());
+    } else {
+        run_planes(0u, static_cast<size_t>(planes));
     }
     store_f32_to_tensor(node, out);
     return GGML_STATUS_SUCCESS;

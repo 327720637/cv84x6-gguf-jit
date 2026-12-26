@@ -2611,7 +2611,9 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
                                    : nullptr;
 
     const bool is_quad_cascade_topo = nr == 4u && group.sccl_algo == 1u;
-    std::array<uint32_t, 4> cascade_round = {0u, 0u, 0u, 0u};
+    std::array<bool, 4> cascade_expect_inner = {false, false, false, false};
+    std::array<bool, 4> cascade_just_did_inner = {false, false, false, false};
+    uint32_t butterfly_step = 0u;
 
     auto at_send_recv = [&](size_t r) -> bool {
         return ranks[r].cdma_pc + 1u < ranks[r].cdma.size() &&
@@ -2784,11 +2786,12 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
             }
         }
 
-        // Determine if current 4-chip step uses Cascade 3-stage Meet-in-the-Middle
-        // (either topology is QuadPcieCascade, or Ring fell back to Cascade for tiny n_elems < 4).
+        // Determine if current 4-chip step uses Cascade (either topology is QuadPcieCascade,
+        // or Ring fell back to Cascade when butterfly is disabled for tiny n_elems < 4).
         bool use_cascade_step = is_quad_cascade_topo;
         if (!use_cascade_step && nr == 4u) {
-            if ((cascade_round[1] % 3u) != 0u || (cascade_round[2] % 3u) != 0u) {
+            if (cascade_expect_inner[1] || cascade_expect_inner[2] ||
+                cascade_just_did_inner[1] || cascade_just_did_inner[2]) {
                 use_cascade_step = true;
             } else if (at_send_recv(0u) && at_send_recv(1u)) {
                 const auto& s0 = ranks[0].cdma[ranks[0].cdma_pc].send;
@@ -2812,25 +2815,46 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
                 ranks[a].cdma_pc += 2u;
                 ranks[b].cdma_pc += 2u;
                 res.stats.cdma_executed += 4u;
-                cascade_round[a]++;
-                cascade_round[b]++;
                 progressed = true;
                 return true;
             };
 
-            if (at_send_recv(0u) && at_send_recv(1u) && (cascade_round[1] % 3u) != 1u) {
+            if (at_send_recv(0u) && at_send_recv(1u) && !cascade_expect_inner[1]) {
+                const bool inner_add = (ranks[1].cdma[ranks[1].cdma_pc + 1u].recv.reduce_op == CdmaReduceOp::Add);
                 if (!exec_bidir_pair(0u, 1u)) return res;
+                if (inner_add) {
+                    cascade_expect_inner[1] = true;
+                    cascade_just_did_inner[1] = false;
+                } else if (cascade_just_did_inner[1]) {
+                    cascade_expect_inner[1] = false;
+                    cascade_just_did_inner[1] = false;
+                } else {
+                    cascade_expect_inner[1] = true;
+                }
             }
-            if (at_send_recv(2u) && at_send_recv(3u) && (cascade_round[2] % 3u) != 1u) {
+            if (at_send_recv(2u) && at_send_recv(3u) && !cascade_expect_inner[2]) {
+                const bool inner_add = (ranks[2].cdma[ranks[2].cdma_pc + 1u].recv.reduce_op == CdmaReduceOp::Add);
                 if (!exec_bidir_pair(2u, 3u)) return res;
+                if (inner_add) {
+                    cascade_expect_inner[2] = true;
+                    cascade_just_did_inner[2] = false;
+                } else if (cascade_just_did_inner[2]) {
+                    cascade_expect_inner[2] = false;
+                    cascade_just_did_inner[2] = false;
+                } else {
+                    cascade_expect_inner[2] = true;
+                }
             }
             if (at_send_recv(1u) && at_send_recv(2u) &&
-                (cascade_round[1] % 3u) == 1u && (cascade_round[2] % 3u) == 1u) {
+                cascade_expect_inner[1] && cascade_expect_inner[2]) {
                 if (!exec_bidir_pair(1u, 2u)) return res;
+                cascade_expect_inner[1] = false;
+                cascade_expect_inner[2] = false;
+                cascade_just_did_inner[1] = true;
+                cascade_just_did_inner[2] = true;
             }
         } else {
-            // Cross-chip ring/paired CDMA Send+Recv rendezvous across all nr ranks:
-            // Rank r sends to Rank (r + 1) % nr (exact pair swap for nr == 2, ring step for nr == 4).
+            // Cross-chip Butterfly or Ring/paired CDMA Send+Recv rendezvous across all nr ranks.
             bool all_cdma_ready = true;
             for (size_t r = 0; r < nr; ++r) {
                 if (!at_send_recv(r)) {
@@ -2839,18 +2863,47 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
                 }
             }
             if (all_cdma_ready) {
-                std::vector<std::vector<uint8_t>> tx_bufs(nr);
-                for (size_t r = 0; r < nr; ++r) {
-                    if (!check_transfer(r, (r + 1u) % nr) ||
-                        !snapshot_cdma_send(r, tx_bufs[r], res.error)) return res;
+                bool is_butterfly = (nr == 4u);
+                if (is_butterfly) {
+                    const auto& s0 = ranks[0].cdma[ranks[0].cdma_pc].send;
+                    for (size_t r = 1u; r < 4u; ++r) {
+                        const auto& sr = ranks[r].cdma[ranks[r].cdma_pc].send;
+                        if (sr.src_addr != s0.src_addr || sr.n_elems != s0.n_elems) {
+                            is_butterfly = false;
+                            break;
+                        }
+                    }
                 }
-                for (size_t r = 0; r < nr; ++r) {
-                    const size_t src_rank = (r + nr - 1u) % nr;
-                    if (!apply_cdma_recv(r, tx_bufs[src_rank], res.error)) return res;
-                    ranks[r].cdma_pc += 2u;
-                    res.stats.cdma_executed += 2u;
+                if (is_butterfly) {
+                    const size_t xor_mask = (butterfly_step & 1u) ? 2u : 1u;
+                    std::vector<std::vector<uint8_t>> tx_bufs(nr);
+                    for (size_t r = 0; r < nr; ++r) {
+                        const size_t peer = r ^ xor_mask;
+                        if (!check_transfer(r, peer) ||
+                            !snapshot_cdma_send(r, tx_bufs[r], res.error)) return res;
+                    }
+                    for (size_t r = 0; r < nr; ++r) {
+                        const size_t peer = r ^ xor_mask;
+                        if (!apply_cdma_recv(r, tx_bufs[peer], res.error)) return res;
+                        ranks[r].cdma_pc += 2u;
+                        res.stats.cdma_executed += 2u;
+                    }
+                    ++butterfly_step;
+                    progressed = true;
+                } else {
+                    std::vector<std::vector<uint8_t>> tx_bufs(nr);
+                    for (size_t r = 0; r < nr; ++r) {
+                        if (!check_transfer(r, (r + 1u) % nr) ||
+                            !snapshot_cdma_send(r, tx_bufs[r], res.error)) return res;
+                    }
+                    for (size_t r = 0; r < nr; ++r) {
+                        const size_t src_rank = (r + nr - 1u) % nr;
+                        if (!apply_cdma_recv(r, tx_bufs[src_rank], res.error)) return res;
+                        ranks[r].cdma_pc += 2u;
+                        res.stats.cdma_executed += 2u;
+                    }
+                    progressed = true;
                 }
-                progressed = true;
             }
         }
 

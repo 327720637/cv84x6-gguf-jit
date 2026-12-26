@@ -1,4 +1,5 @@
 #include "capabilities.hpp"
+#include "audio_ops.hpp"
 #include "common.hpp"
 #include "device.hpp"
 #include "weights.hpp"
@@ -53,6 +54,7 @@ bool supports_depthwise(const ggml_tensor* dst) {
 }
 
 bool supports_hc(const ggml_tensor* dst) {
+#ifdef CV84X6_GGML_HAS_DSV4_HC
     const auto* x = dst->src[0];
     const auto* w = dst->src[1];
     if (!x || !w || dst->type != GGML_TYPE_F32 || x->type != dst->type || w->type != dst->type ||
@@ -68,6 +70,10 @@ bool supports_hc(const ggml_tensor* dst) {
     return x->ne[2] == 1 && shape_is(w, x->ne[0], h, t) && ggml_are_same_shape(dst, w) &&
            shape_is(post, h, t) && post->type == dst->type &&
            (!comb || (comb->type == dst->type && shape_is(comb, h, h, t)));
+#else
+    (void)dst;
+    return false;
+#endif
 }
 
 bool readable_quant(const ggml_tensor* t) {
@@ -93,7 +99,7 @@ bool supports_indexer(const ggml_tensor* dst) {
 }
 
 TopSelection::TopSelection(const ggml_tensor* dst) {
-#if GGML_BACKEND_API_VERSION >= 3
+#ifdef CV84X6_GGML_HAS_TOP_K_MASK
     const int start = dst->op == GGML_OP_TOP_K_MASK ? 1 : 0;
 #else
     const int start = 0;
@@ -123,7 +129,7 @@ bool TopSelection::valid(const ggml_tensor* dst) const {
     if (blocks && (blocks->type != GGML_TYPE_I32 || !shape_is(blocks, width, picks))) return false;
     if (extra && (extra->type != GGML_TYPE_I32 || !shape_is(extra, extras, n[1], n[2], n[3]))) return false;
     const bool float_mask = dst->type == GGML_TYPE_F32 || dst->type == GGML_TYPE_F16;
-#if GGML_BACKEND_API_VERSION >= 3
+#ifdef CV84X6_GGML_HAS_TOP_K_MASK
     if (dst->op == GGML_OP_TOP_K_MASK) {
         return mask && float_mask && mask->type == dst->type && !ggml_is_empty(mask) &&
                shape_is(dst, cells, n[1], n[2], n[3]) && ggml_can_repeat(mask, dst);
@@ -253,6 +259,11 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
     };
     if (op->op != GGML_OP_GET_ROWS && op->op != GGML_OP_ROPE && !is_tiny_host_1d_add() && has_host_weight_src()) {
         return false;
+    }
+
+    bool audio_supported = false;
+    if (try_supports_audio_op(op, audio_supported)) {
+        return audio_supported;
     }
 
     switch (op->op) {
@@ -465,6 +476,21 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    k0 > 0 && s0 > 0 && p0 >= 0;
         }
 
+        case GGML_OP_POOL_2D: {
+            const int32_t pop = op_param_i32(op, 0);
+            const int32_t k0 = op_param_i32(op, 1);
+            const int32_t k1 = op_param_i32(op, 2);
+            const int32_t s0 = op_param_i32(op, 3);
+            const int32_t s1 = op_param_i32(op, 4);
+            const int32_t p0 = op_param_i32(op, 5);
+            const int32_t p1 = op_param_i32(op, 6);
+            return op->type == GGML_TYPE_F32 && op->src[0] &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   (pop == static_cast<int32_t>(GGML_OP_POOL_AVG) ||
+                    pop == static_cast<int32_t>(GGML_OP_POOL_MAX)) &&
+                   k0 > 0 && k1 > 0 && s0 > 0 && s1 > 0 && p0 >= 0 && p1 >= 0;
+        }
+
         case GGML_OP_ARGMAX:
             return op->type == GGML_TYPE_I32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
 
@@ -515,14 +541,18 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         case GGML_OP_SQRT:
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
 
+#ifdef CV84X6_GGML_HAS_DSV4_HC
         case GGML_OP_DSV4_HC_PRE:
         case GGML_OP_DSV4_HC_POST:
             return supports_hc(op);
+#endif
 
+#ifdef CV84X6_GGML_HAS_LIGHTNING_INDEXER
         case GGML_OP_LIGHTNING_INDEXER:
             return supports_indexer(op);
+#endif
 
-#if GGML_BACKEND_API_VERSION >= 3
+#ifdef CV84X6_GGML_HAS_TOP_K_MASK
         case GGML_OP_TOP_K_MASK:
 #endif
         case GGML_OP_CUSTOM:
@@ -593,6 +623,10 @@ bool cv84x6_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         return b->buffer != nullptr && !ggml_backend_buffer_is_host(b->buffer);
     };
     if (op->op == GGML_OP_MUL_MAT || op->op == GGML_OP_MUL_MAT_ID ||
+#ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
+        op->op == GGML_OP_MUL_MAT_PACK4 || op->op == GGML_OP_IM2COL_FAST_1D ||
+        op->op == GGML_OP_COL2IM_1D || op->op == GGML_OP_SNAKE_1D ||
+#endif
         op->op == GGML_OP_CONV_2D_DW || op->op == GGML_OP_CONV_2D || op->op == GGML_OP_CONV_3D ||
         op->op == GGML_OP_CONV_TRANSPOSE_1D || op->op == GGML_OP_IM2COL || op->op == GGML_OP_IM2COL_3D) {
         if (on_dev(op->src[0])) return true;
@@ -606,7 +640,8 @@ bool cv84x6_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         return false;
     }
     if (op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_GATED_DELTA_NET ||
-        op->op == GGML_OP_GROUP_NORM || op->op == GGML_OP_UPSCALE) {
+        op->op == GGML_OP_GROUP_NORM || op->op == GGML_OP_UPSCALE ||
+        op->op == GGML_OP_POOL_1D || op->op == GGML_OP_POOL_2D) {
         return on_dev(op->src[0]) || on_dev(op->src[1]);
     }
     if (op->op == GGML_OP_GET_ROWS && !env_flag("CV84X6_NO_FUSED_GET_ROWS") &&
