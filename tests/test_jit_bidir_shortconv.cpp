@@ -1706,9 +1706,16 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
             ggml_tensor* mn = make_rmsn(ctx, cur, m_pnw, 1e-6f);
             ggml_tensor* mn3 = ggml_reshape_3d(ctx, mn, H, 1, M);
             ggml_tensor* me_act = ggml_geglu_split(ctx, ggml_mul_mat_id(ctx, m_wg, mn3, sel), ggml_mul_mat_id(ctx, m_wu, mn3, sel));
-            ggml_tensor* me = with_down_scale
+            ggml_tensor* me = nullptr;
+#ifdef CV84X6_GGML_HAS_MUL_MAT_ID_EXT
+            me = with_down_scale
                 ? ggml_mul_mat_id_ext(ctx, m_wd, me_act, sel, m_wd_s, nullptr)
                 : ggml_mul_mat_id(ctx, m_wd, me_act, sel);
+#else
+            (void)m_wd_s;
+            (void)with_down_scale;
+            me = ggml_mul_mat_id(ctx, m_wd, me_act, sel);
+#endif
             me = ggml_mul(ctx, me, ggml_reshape_3d(ctx, wts, 1, K, M));
             ggml_tensor* m_sum = ggml_add(ctx, ggml_view_2d(ctx, me, H, M, me->nb[2], 0),
                                           ggml_view_2d(ctx, me, H, M, me->nb[2], me->nb[1]));
@@ -1739,15 +1746,21 @@ TEST_CASE(ggml_matcher_lfm2_shortconv_parallel_moe_and_embd_norm_swa_zero_collis
     build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 0.5f, 64, true, false, m_fs);
     build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 32, true, false, m_nd);
     build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, false, false, m_mask);
+#ifdef CV84X6_GGML_HAS_MUL_MAT_ID_EXT
     build_and_match_dual_rope_parallel_moe(1e-6f, 1000000.0f, 1.0f, 64, true, true, m_dscale);
     ASSERT_TRUE(m_dscale.layers[0].parallel_moe.moe.down_exps_scale != nullptr);
+#else
+    (void)m_dscale;
+#endif
 
     ASSERT_TRUE(m_base.structural_hash != m_eps.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_fb.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_fs.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_nd.structural_hash);
     ASSERT_TRUE(m_base.structural_hash != m_mask.structural_hash);
+#ifdef CV84X6_GGML_HAS_MUL_MAT_ID_EXT
     ASSERT_TRUE(m_base.structural_hash != m_dscale.structural_hash);
+#endif
 }
 
 TEST_CASE(bidir_imrope_sections_structural_hash) {

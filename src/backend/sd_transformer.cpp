@@ -540,20 +540,14 @@ bool SegmentRun::linear() {
     const uint64_t in_rem = in_off & 255ULL;
 
     const bool is_dq2 = is_repackable_weight(seg.weight);
-    RepackedTensorInfo rmeta;
-    bool has_repacked = false;
+    SdRuntimeState::LinearDq2Binding dq2;
     if (is_dq2) {
-        std::lock_guard<std::mutex> lk(wbuf->mu);
-        auto rit = wbuf->repacked_map.find(wbuf->offset_of(seg.weight));
-        if (rit != wbuf->repacked_map.end()) {
-            rmeta = rit->second;
-            has_repacked = true;
-        }
+        dq2 = st.bind_or_pack_linear_dq2(*rt, seg.weight, mmap);
     }
 
-    if (is_dq2 && has_repacked) {
-        if ((K % rmeta.group_size) != 0) return false;
-        if ((rmeta.weight_bits == 5u || rmeta.weight_bits == 6u) && (K % 256u) != 0) return false;
+    if (is_dq2 && dq2.valid()) {
+        if ((K % dq2.group_size) != 0) return false;
+        if ((dq2.weight_bits == 5u || dq2.weight_bits == 6u) && (K % 256u) != 0) return false;
         const size_t out_elems = static_cast<size_t>(M) * N_out;
         const bool fuse_bias_npu = (seg.bias != nullptr && (N_out % 16u) == 0);
         if (seg.bias && !fuse_bias_npu) return false; // Rare non-16-aligned bias falls back cleanly
@@ -569,23 +563,23 @@ bool SegmentRun::linear() {
             }
         }
 
-        const uint64_t w_base = wbuf->base_addr + (rmeta.w_offset & ~255ULL);
-        const uint64_t w_rem = rmeta.w_offset & 255ULL;
-        const uint64_t q_base = wbuf->base_addr + (rmeta.q_offset & ~255ULL);
-        const uint64_t q_rem = rmeta.q_offset & 255ULL;
+        const uint64_t w_base = dq2.w_base;
+        const uint64_t w_rem = dq2.w_rem;
+        const uint64_t q_base = dq2.q_base;
+        const uint64_t q_rem = dq2.q_rem;
 
         uint64_t pk = hash_mix(0xD0210018ULL, topo_hash);
         pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
-        pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 32) | (rmeta.weight_bits << 16) |
-                              (rmeta.group_size << 4) | (fuse_bias_npu ? 1ULL : 0ULL));
-        pk = hash_mix(pk, (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 32) | (w_rem << 16) | q_rem | (in_rem << 24));
+        pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 32) | (dq2.weight_bits << 16) |
+                              (dq2.group_size << 4) | (fuse_bias_npu ? 1ULL : 0ULL));
+        pk = hash_mix(pk, (static_cast<uint64_t>(dq2.sym_zp_bf16) << 32) | (w_rem << 16) | q_rem | (in_rem << 24));
 
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             Dq2MatMulConfig mm;
             mm.M = M; mm.K = K; mm.N = N_out;
-            mm.weight_bits = rmeta.weight_bits;
-            mm.group_size = rmeta.group_size;
-            mm.sym_zp_bf16 = rmeta.sym_zp_bf16;
+            mm.weight_bits = dq2.weight_bits;
+            mm.group_size = dq2.group_size;
+            mm.sym_zp_bf16 = dq2.sym_zp_bf16;
             mm.tag_input = kTagSdIn; mm.offset_input = in_rem;
             mm.tag_output = kTagSdOut; mm.offset_output = 0;
             mm.tag_weight = kTagSdWeight; mm.offset_weight = w_rem;

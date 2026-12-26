@@ -714,18 +714,76 @@ ggml_status rope_fallback(const ggml_tensor* node) {
 
 ggml_status set_rows_fallback(const ggml_tensor* node) {
     // node = set_rows(src=src[0], row_idxs=src[1], dst=src[2])
-    auto vals = fetch_tensor_as_f32_flat(node->src[0]);
-    auto dst = fetch_tensor_as_f32_flat(node->src[2]);
-    auto idxs = fetch_tensor_i64_flat(node->src[1]);
-    const size_t D = static_cast<size_t>(node->src[0]->ne[0]);
-    const size_t ne01 = static_cast<size_t>(node->src[0]->ne[1]);
-    const size_t ne02 = static_cast<size_t>(node->src[0]->ne[2]);
-    const size_t ne03 = static_cast<size_t>(node->src[0]->ne[3]);
-    const size_t ne10 = static_cast<size_t>(node->src[1]->ne[0]);
-    const size_t ne11 = static_cast<size_t>(node->src[1]->ne[1]);
-    const size_t ne12 = static_cast<size_t>(node->src[1]->ne[2]);
-    const size_t dst_ne1 = static_cast<size_t>(node->src[2]->ne[1]);
-    const size_t dst_ne2 = static_cast<size_t>(node->src[2]->ne[2]);
+    const ggml_tensor* src_t = node->src[0];
+    const ggml_tensor* idx_t = node->src[1];
+    const ggml_tensor* dst_t = node->src[2];
+    const size_t D = static_cast<size_t>(src_t->ne[0]);
+    const size_t ne01 = static_cast<size_t>(src_t->ne[1]);
+    const size_t ne02 = static_cast<size_t>(src_t->ne[2]);
+    const size_t ne03 = static_cast<size_t>(src_t->ne[3]);
+    const size_t ne10 = static_cast<size_t>(idx_t->ne[0]);
+    const size_t ne11 = static_cast<size_t>(idx_t->ne[1]);
+    const size_t ne12 = static_cast<size_t>(idx_t->ne[2]);
+    const size_t dst_ne1 = static_cast<size_t>(dst_t->ne[1]);
+    const size_t dst_ne2 = static_cast<size_t>(dst_t->ne[2]);
+
+    // Fast in-place row-wise update via DirectTensorView: avoids copying the entire
+    // KV cache (several MB) in and out on every single-token decode step.
+    const bool in_place_node = (node == dst_t || node->view_src == dst_t || node->data == dst_t->data);
+    const ggml_type dt = dst_t->type;
+    const bool fast_dtype = (dt == GGML_TYPE_F32 || dt == GGML_TYPE_F16 || dt == GGML_TYPE_BF16);
+    DirectTensorView dst_view;
+    if (in_place_node && fast_dtype && dst_t->nb[0] == ggml_type_size(dt) &&
+        DirectTensorView::try_bind(dst_t, /*for_write=*/true, dst_view)) {
+        auto vals = fetch_tensor_as_f32_flat(src_t);
+        auto idxs = fetch_tensor_i64_flat(idx_t);
+        const size_t row_bytes = D * ggml_type_size(dt);
+        for (size_t i3 = 0; i3 < ne03; ++i3) {
+            const size_t i12 = (ne12 > 0) ? (i3 % ne12) : 0;
+            for (size_t i2 = 0; i2 < ne02; ++i2) {
+                const size_t i11 = (ne11 > 0) ? (i2 % ne11) : 0;
+                for (size_t i = 0; i < ne01; ++i) {
+                    const size_t idx_pos = (i12 * ne11 + i11) * ne10 + i;
+                    if (idx_pos >= idxs.size()) return GGML_STATUS_FAILED;
+                    const int64_t ri = idxs[idx_pos];
+                    if (ri < 0 || static_cast<size_t>(ri) >= dst_ne1) return GGML_STATUS_FAILED;
+                    const size_t rel = i3 * dst_t->nb[3] + i2 * dst_t->nb[2] + static_cast<size_t>(ri) * dst_t->nb[1];
+                    const size_t src_row = (i3 * ne02 + i2) * ne01 + i;
+                    const float* sp = vals.data() + src_row * D;
+                    uint8_t* dp = dst_view.ptr + rel;
+#ifdef CV84X6_ENABLE_BMLIB
+                    if (dst_view.bctx && row_bytes > 0u) {
+                        const uint64_t abs_off = dst_view.span_lo + rel;
+                        if ((abs_off & 63ULL) != 0ULL || (row_bytes & 63u) != 0u) {
+                            dst_view.bctx->ion.invalidate(static_cast<size_t>(abs_off), row_bytes);
+                        }
+                    }
+#endif
+                    if (dt == GGML_TYPE_F32) {
+                        std::memcpy(dp, sp, row_bytes);
+                    } else if (dt == GGML_TYPE_F16) {
+                        convert_f32_to_f16_contig(sp, reinterpret_cast<uint16_t*>(dp), D);
+                    } else {
+                        convert_f32_to_bf16_contig(sp, reinterpret_cast<uint16_t*>(dp), D);
+                    }
+#ifdef CV84X6_ENABLE_BMLIB
+                    if (dst_view.bctx && row_bytes > 0u) {
+                        dst_view.bctx->ion.flush(static_cast<size_t>(dst_view.span_lo + rel), row_bytes);
+                    }
+#endif
+                    if (dst_view.bctx && row_bytes > 0u) {
+                        std::lock_guard<std::mutex> lk(dst_view.bctx->mu);
+                        dst_view.bctx->invalidate_writes(dst_view.span_lo + rel, row_bytes);
+                    }
+                }
+            }
+        }
+        return GGML_STATUS_SUCCESS;
+    }
+
+    auto vals = fetch_tensor_as_f32_flat(src_t);
+    auto dst = fetch_tensor_as_f32_flat(dst_t);
+    auto idxs = fetch_tensor_i64_flat(idx_t);
     for (size_t i3 = 0; i3 < ne03; ++i3) {
         const size_t i12 = (ne12 > 0) ? (i3 % ne12) : 0;
         for (size_t i2 = 0; i2 < ne02; ++i2) {
@@ -741,8 +799,8 @@ ggml_status set_rows_fallback(const ggml_tensor* node) {
             }
         }
     }
-    store_f32_to_tensor(node->src[2], dst);
-    if (node != node->src[2] && node->view_src == nullptr) {
+    store_f32_to_tensor(dst_t, dst);
+    if (node != dst_t && node->view_src == nullptr) {
         store_f32_to_tensor(node, dst);
     }
     return GGML_STATUS_SUCCESS;
