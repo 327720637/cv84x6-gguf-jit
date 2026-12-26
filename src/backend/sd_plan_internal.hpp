@@ -84,6 +84,7 @@ struct SegmentPlanner {
     void match_conv_transpose_1d(int i, const ggml_tensor* n);
     void match_conv(int i, const ggml_tensor* n);
     void match_conv1x1_nhwc(int i, const ggml_tensor* n);
+    void match_conv3d(int i, const ggml_tensor* n);
     void match_group_norm(int i, const ggml_tensor* n);
     void match_upscale(int i, const ggml_tensor* n);
     void match_adaln(int i, const ggml_tensor* n);
@@ -100,6 +101,7 @@ struct SegmentPlanner {
     // P1 fused attention, 2D/3D PE RoPE & block-level merging (sd_plan_fusion.cpp)
     bool try_match_pe_rope(const ggml_tensor* reshape_out, PeRopeMatch& out) const;
     void match_attention_fused(int i, const ggml_tensor* n);
+    void match_manual_attention_fused(int i, const ggml_tensor* n);
     void match_standalone_rope(int i, const ggml_tensor* n);
     bool merge_all(std::vector<SdGraphSegment>& out);
     bool plan(std::vector<SdGraphSegment>& out);

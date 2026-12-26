@@ -39,6 +39,7 @@ struct BidirRequest {
         uint32_t rotary_dim = 0;
     };
     std::vector<const ggml_tensor*> mask_domains{};
+    std::vector<uint32_t> mask_domain_heads{};
     std::vector<uint32_t> layer_mask_dom{};
     std::vector<BidirRopeDomain> rope_domains{};
     std::vector<int32_t> layer_rope_dom{};

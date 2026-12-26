@@ -108,7 +108,8 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
         };
         std::vector<uint64_t> mask_offs(mask_domains.size(), 0ULL);
         for (size_t d = 0; d < mask_domains.size(); ++d) {
-            mask_offs[d] = alloc_rm(static_cast<uint64_t>(S) * kv_bucket * sizeof(float));
+            const uint32_t mh = std::max<uint32_t>(1u, mask_domain_heads[d]);
+            mask_offs[d] = alloc_rm(static_cast<uint64_t>(mh) * S * kv_bucket * sizeof(float));
         }
         std::vector<uint64_t> cos_offs(rope_domains.size(), 0ULL);
         std::vector<uint64_t> sin_offs(rope_domains.size(), 0ULL);
@@ -281,7 +282,10 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
                     if (l.k_norm_b) ba.offset_k_norm_b = qnb->offset_of(l.k_norm_b);
                 }
                 ba.tag_rope_mask = kTagRopeMask;
-                ba.offset_attn_mask = mask_offs[layer_mask_dom[li]];
+                const uint32_t mdom = layer_mask_dom[li];
+                ba.offset_attn_mask = mask_offs[mdom];
+                ba.attn_mask_head_stride =
+                    (mask_domain_heads[mdom] > 1u) ? (static_cast<uint64_t>(S) * kv_bucket * sizeof(float)) : 0ULL;
                 if (l.has_rope && layer_rope_dom[li] >= 0) {
                     const size_t rd = static_cast<size_t>(layer_rope_dom[li]);
                     ba.offset_rope_cos = cos_offs[rd];

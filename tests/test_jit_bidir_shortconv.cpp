@@ -2215,6 +2215,105 @@ TEST_CASE(g3_transformer_layer_shortconv_and_sub256_kv_write) {
     }
 }
 
+TEST_CASE(bidir_attention_per_head_rel_pos_bias_1_2_4_cores) {
+    DetRng rng(0xB1D175AAULL);
+    const uint32_t S = 24, H = 6, D = 64;
+    uint32_t kv_bucket = 0, b_kv = 0;
+    plan_bidir_attention_scratch(S, D, kv_bucket, b_kv);
+    (void)b_kv;
+
+    std::vector<uint16_t> q_bf(S * H * D), k_bf(S * H * D), v_bf(S * H * D);
+    for (auto& x : q_bf) x = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+    for (auto& x : k_bf) x = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+    for (auto& x : v_bf) x = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+
+    std::vector<float> mask(static_cast<size_t>(H) * S * kv_bucket, -1e9f);
+    for (uint32_t h = 0; h < H; ++h) {
+        for (uint32_t i = 0; i < S; ++i) {
+            for (uint32_t j = 0; j < S; ++j) {
+                const float b = 0.3f * std::cos(0.4f * static_cast<float>(int(j) - int(i)) + 0.5f * float(h));
+                mask[(static_cast<size_t>(h) * S + i) * kv_bucket + j] = (j >= S - 2u) ? -1e9f : b;
+            }
+        }
+    }
+
+    // Exact FP32 reference
+    std::vector<float> ref(static_cast<size_t>(S) * H * D, 0.0f);
+    for (uint32_t h = 0; h < H; ++h) {
+        for (uint32_t i = 0; i < S; ++i) {
+            std::vector<float> sc(S, 0.0f);
+            float m = -1e30f;
+            for (uint32_t j = 0; j < S; ++j) {
+                double acc = 0.0;
+                for (uint32_t d = 0; d < D; ++d) {
+                    acc += static_cast<double>(bf16_to_f32(q_bf[(i * H + h) * D + d])) *
+                           static_cast<double>(bf16_to_f32(k_bf[(j * H + h) * D + d]));
+                }
+                sc[j] = static_cast<float>(acc) + mask[(static_cast<size_t>(h) * S + i) * kv_bucket + j];
+                m = std::max(m, sc[j]);
+            }
+            double sum = 0.0;
+            for (uint32_t j = 0; j < S; ++j) { sc[j] = std::exp(sc[j] - m); sum += sc[j]; }
+            for (uint32_t d = 0; d < D; ++d) {
+                double o = 0.0;
+                for (uint32_t j = 0; j < S; ++j) {
+                    o += (sc[j] / sum) * static_cast<double>(bf16_to_f32(v_bf[(j * H + h) * D + d]));
+                }
+                ref[(i * H + h) * D + d] = static_cast<float>(o);
+            }
+        }
+    }
+
+    const uint64_t q_bytes = align_up(static_cast<uint64_t>(S) * H * D * 2ULL, 4096ULL);
+    const uint64_t kv_scr_bytes = align_up(static_cast<uint64_t>(H) * kv_bucket * D * 2ULL, 4096ULL);
+    const uint64_t off_q = 0, off_k = q_bytes, off_v = 2u * q_bytes;
+    const uint64_t off_k_scr = 3u * q_bytes, off_v_scr = off_k_scr + kv_scr_bytes;
+    const uint64_t off_out = off_v_scr + kv_scr_bytes;
+    const uint64_t head_stride = static_cast<uint64_t>(S) * kv_bucket * sizeof(float);
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        BidirAttentionConfig ba;
+        ba.S = S; ba.n_heads = H; ba.n_kv_heads = H; ba.head_dim = D;
+        ba.attn_scale = 1.0f;
+        ba.qkv_planar = true;
+        ba.apply_rope = false;
+        ba.tag_act = kTagActNeuron;
+        ba.offset_q = off_q; ba.offset_k = off_k; ba.offset_v = off_v;
+        ba.offset_k_scratch = off_k_scr; ba.offset_v_scratch = off_v_scr;
+        ba.offset_out = off_out;
+        ba.tag_rope_mask = kTagRopeMask;
+        ba.offset_attn_mask = 0;
+        ba.attn_mask_head_stride = head_stride;
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_bidir_attention_4core(cmd, ba);
+        cmd.finalize();
+
+        IsaEmulator emu;
+        emu.alloc_region(kTagActNeuron, static_cast<size_t>(off_out + q_bytes));
+        emu.alloc_region(kTagRopeMask, align_up(mask.size() * sizeof(float), 4096u));
+        emu.write_region(kTagActNeuron, off_q, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(kTagActNeuron, off_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(kTagActNeuron, off_v, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(kTagRopeMask, 0, mask.data(), mask.size() * sizeof(float));
+
+        run_emu_checked(emu, cmd, ("bidir_attn_t5_rel_bias_" + std::to_string(nc) + "c").c_str());
+
+        std::vector<uint16_t> got_bf(S * H * D);
+        emu.read_region(kTagActNeuron, off_out, got_bf.data(), got_bf.size() * 2u);
+        std::vector<float> got(got_bf.size());
+        for (size_t i = 0; i < got.size(); ++i) got[i] = bf16_to_f32(got_bf[i]);
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            dot += static_cast<double>(ref[i]) * got[i];
+            nr += static_cast<double>(ref[i]) * ref[i];
+            ng += static_cast<double>(got[i]) * got[i];
+        }
+        const double cos = dot / std::sqrt(nr * ng + 1e-30);
+        ASSERT_TRUE(cos > 0.9998);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_bidir_shortconv");
 }

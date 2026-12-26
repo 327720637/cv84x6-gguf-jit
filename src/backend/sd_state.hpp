@@ -165,6 +165,9 @@ struct SdRuntimeState {
     CachedWeight get_or_pack_conv_weight(BareRuntime& rt, const ggml_tensor* w, uint32_t IC,
                                          uint32_t OC, uint32_t KH, uint32_t KW, bool mmap,
                                          uint32_t& out_oc_pad, uint32_t& out_k_pad);
+    CachedWeight get_or_pack_conv3d_weight(BareRuntime& rt, const ggml_tensor* w, uint32_t IC,
+                                           uint32_t OC, uint32_t KD, uint32_t KH, uint32_t KW,
+                                           bool mmap, uint32_t& out_oc_pad, uint32_t& out_k_pad);
     CachedWeight get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml_tensor* w,
                                                       uint32_t K, uint32_t OC, uint32_t IC,
                                                       uint32_t stride, bool mmap,

@@ -331,6 +331,109 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_conv_weight(BareRuntime
 }
 
 SdRuntimeState::CachedWeight
+SdRuntimeState::get_or_pack_conv3d_weight(BareRuntime& rt, const ggml_tensor* w, uint32_t IC,
+                                          uint32_t OC, uint32_t KD, uint32_t KH, uint32_t KW,
+                                          bool mmap, uint32_t& out_oc_pad, uint32_t& out_k_pad) {
+    const ggml_tensor* w_base = root_base_tensor(w);
+    ggml_backend_buffer_t w_buf = w_base ? w_base->buffer : w->buffer;
+    uint64_t k = reinterpret_cast<uintptr_t>(w->data) ^
+                 (reinterpret_cast<uintptr_t>(w_buf) * 0x9e3779b97f4a7c15ULL);
+    k = hash_mix(k, (static_cast<uint64_t>(OC) << 32) | (static_cast<uint64_t>(IC) << 16) |
+                        (static_cast<uint64_t>(KD) << 8) | (KH << 4) | KW);
+    k = hash_mix(k, 0xC03D3D01ULL);
+    if (auto hit = find_cached_weight(k); hit.ion) {
+        stats.weight_cache_hits++;
+        out_oc_pad = hit.oc_pad;
+        out_k_pad = hit.k_pad;
+        return hit;
+    }
+    stats.weight_cache_misses++;
+    const auto t0 = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const uint32_t k_raw = KH * KW * IC;
+    out_k_pad = align_up_u32(k_raw, 16u);
+    out_oc_pad = align_up_u32(OC, 16u);
+
+    uint64_t free_b = 0, total_b = 0;
+    uint64_t max_budget = kMaxSdWeightBytes;
+    if (rt.query_ion_memory(free_b, total_b) && total_b >= (24ULL << 30)) max_budget = 8ULL << 30;
+
+    // Pack KD independent 256B-aligned 2D conv weight slices [OC_pad, K_pad] BF16.
+    const size_t slice_bytes = align_up_sz(static_cast<size_t>(out_oc_pad) * out_k_pad * sizeof(uint16_t), 256u);
+    const size_t slice_elems = slice_bytes / sizeof(uint16_t);
+    const size_t total_bytes = static_cast<size_t>(KD) * slice_bytes;
+    auto [ion, arena_off] = alloc_weight_slice(rt, w_buf, total_bytes, mmap, max_budget);
+    uint16_t* mapped_dst = (mmap && ion->map())
+                               ? reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ion->map()) + arena_off)
+                               : nullptr;
+    std::vector<uint16_t> tmp_packed;
+    uint16_t* dst = mapped_dst;
+    if (!dst) {
+        tmp_packed.assign(static_cast<size_t>(KD) * slice_elems, 0u);
+        dst = tmp_packed.data();
+    } else {
+        std::memset(dst, 0, total_bytes);
+    }
+
+    auto pack_loop = [&](auto read_bf16_at) {
+        g_thread_pool().parallel_for(OC, 4u, [&](size_t oc_b, size_t oc_e) {
+            for (size_t oc = oc_b; oc < oc_e; ++oc) {
+                for (uint32_t ic = 0; ic < IC; ++ic) {
+                    for (uint32_t kd = 0; kd < KD; ++kd) {
+                        uint16_t* dst_row = dst + static_cast<size_t>(kd) * slice_elems + oc * out_k_pad;
+                        for (uint32_t ky = 0; ky < KH; ++ky) {
+                            for (uint32_t kx = 0; kx < KW; ++kx) {
+                                const size_t sidx = ((((oc * IC + ic) * KD + kd) * KH + ky) * KW + kx);
+                                const size_t didx = (static_cast<size_t>(ky) * KW + kx) * IC + ic;
+                                dst_row[didx] = read_bf16_at(sidx);
+                            }
+                        }
+                    }
+                }
+            }
+        });
+    };
+
+    const size_t total_src_elems = static_cast<size_t>(OC) * IC * KD * KH * KW;
+    if (w->type == GGML_TYPE_F16 && ggml_is_contiguous(w)) {
+        const size_t src_bytes = total_src_elems * sizeof(uint16_t);
+        const uint8_t* ro = try_map_contiguous_ro(w, src_bytes, mmap);
+        std::vector<uint8_t> raw_owned;
+        const uint16_t* src = ro ? reinterpret_cast<const uint16_t*>(ro) : nullptr;
+        if (!src) {
+            raw_owned = fetch_tensor_bytes(w);
+            src = reinterpret_cast<const uint16_t*>(raw_owned.data() + total_view_offset(w));
+        }
+        pack_loop([&](size_t sidx) { return f32_to_bf16(f16_to_f32(src[sidx])); });
+    } else if (w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w)) {
+        const size_t src_bytes = total_src_elems * sizeof(uint16_t);
+        const uint8_t* ro = try_map_contiguous_ro(w, src_bytes, mmap);
+        std::vector<uint8_t> raw_owned;
+        const uint16_t* src = ro ? reinterpret_cast<const uint16_t*>(ro) : nullptr;
+        if (!src) {
+            raw_owned = fetch_tensor_bytes(w);
+            src = reinterpret_cast<const uint16_t*>(raw_owned.data() + total_view_offset(w));
+        }
+        pack_loop([&](size_t sidx) { return src[sidx]; });
+    } else {
+        auto w_f32 = fetch_tensor_as_f32_flat(w);
+        pack_loop([&](size_t sidx) { return f32_to_bf16(w_f32[sidx]); });
+    }
+
+    if (mapped_dst) {
+        ion->flush(static_cast<size_t>(arena_off), total_bytes);
+    } else {
+        ion->upload(tmp_packed.data(), total_bytes, static_cast<size_t>(arena_off));
+    }
+    const size_t aligned = align_up_sz(total_bytes, 256u);
+    insert_cached_weight(k, ion, arena_off, w_buf, out_oc_pad, out_k_pad, aligned, max_budget);
+    if (profile_enabled) {
+        prof.weight_pack_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
+    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_pad, out_k_pad, aligned};
+}
+
+SdRuntimeState::CachedWeight
 SdRuntimeState::get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml_tensor* w,
                                                      uint32_t K, uint32_t OC, uint32_t IC,
                                                      uint32_t stride, bool mmap,

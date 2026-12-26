@@ -51,6 +51,8 @@ struct SdGraphSegment {
         ConvTranspose1D,          // 4-core NPU polyphase ConvTranspose1D (+ optional slice crop & bias)
         Snake1D,                  // 4-core NPU Snake1D / SnakeBeta1D
         Activation1D,             // 4-core LMEM-fused anti-aliased Activation1D (up2x + SnakeBeta1D + down2x)
+        // P2 3D Video VAE NPU primitive (zero CPU IM2COL_3D/MUL_MAT)
+        FusedConv3D,              // 4-core NPU 3D Causal/Standard Conv (temporal slice Conv2D + in-LMEM accumulation)
     };
 
     struct BatchBranchSpec {
@@ -85,6 +87,7 @@ struct SdGraphSegment {
 
     uint32_t sh = 1, sw = 1, ph = 0, pw = 0, dh = 1, dw = 1;
     uint32_t pt = 0, pb = 0, pl = 0, pr = 0;
+    uint32_t sd = 1, pd_l = 0, pd_r = 0, dd = 1;
     uint32_t conv_ic = 0, conv_n = 0;
 
     uint32_t num_groups = 32;
@@ -100,16 +103,20 @@ struct SdGraphSegment {
     const ggml_tensor* adaln_norm_b = nullptr;
     const ggml_tensor* adaln_scale = nullptr;
     const ggml_tensor* adaln_shift = nullptr;
+    uint32_t adaln_mod_frames = 1; // >1 when scale/shift are [H, 1, T, 1] per-frame broadcast
 
     const ggml_tensor* gres_residual = nullptr;
     const ggml_tensor* gres_gate = nullptr;
     bool gres_tanh = false;
+    uint32_t gres_mod_frames = 1;  // >1 when gate is [H, 1, T, 1] per-frame broadcast
 
     // JointAttention (supports raw head-major, direct token-major, or fused QKV+QKNorm+3DRoPE)
     const ggml_tensor* attn_q = nullptr;
     const ggml_tensor* attn_k = nullptr;
     const ggml_tensor* attn_v = nullptr;
     const ggml_tensor* attn_mask = nullptr;
+    const ggml_tensor* attn_rel_bias_table = nullptr;   // Optional T5 [n_heads, n_buckets] relative bias table
+    const ggml_tensor* attn_rel_bias_buckets = nullptr; // Optional T5 [S_kv, S_q] I32 bucket indices
     float attn_scale = 0.0f;
     bool attn_direct_token_major = false; // Q/K/V already [B, S, H, D] token-major
     bool attn_v_is_token_major = false;   // Raw head-major Q/K, but V already [B, S_kv, H_kv, D] token-major

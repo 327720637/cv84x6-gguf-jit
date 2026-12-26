@@ -30,8 +30,9 @@ struct SegmentRun {
     bool mmap;
     uint64_t topo_hash;
 
-    // 2D/1D Convolution / Spatial (sd_convolution.cpp)
+    // 2D/1D/3D Convolution / Spatial (sd_convolution.cpp)
     bool conv();
+    bool conv3d();
     bool conv1d_gemm();
     bool audio_conv1d();
     bool conv_transpose_1d();
