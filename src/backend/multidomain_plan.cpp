@@ -47,7 +47,9 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         /*allocate_gate_up=*/!fused_glu,
         any_sep_attn_gate,
         g.has_gated_ple ? g.gated_ple_dim : 0u,
-        g.has_gated_ple ? static_cast<uint32_t>(g.layers.size()) : 0u);
+        g.has_gated_ple ? static_cast<uint32_t>(g.layers.size()) : 0u,
+        /*allocate_shortconv=*/false,
+        any_fused_qkv);
 
     // Pack all domains' RopeMaskLayouts sequentially inside Tag 10
     plan.domain_rope_layouts.resize(domains.size());
@@ -177,17 +179,22 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         if (l.out_scale) woff.out_scale = wbuf0->offset_of(l.out_scale);
 
         uint8_t dummy_tag = kTagLayerWeights;
-        bind_any_w(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, qs.group_size, dummy_tag);
+        if (l.wqkv != nullptr) {
+            bind_any_w(l.wqkv, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, qs.group_size, dummy_tag);
+            if (l.wqkv_b) woff.q_b = wbuf0->offset_of(l.wqkv_b);
+        } else {
+            bind_any_w(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, qs.group_size, dummy_tag);
+            if (!l.kv_shared) {
+                bind_any_w(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, qs.group_size, dummy_tag);
+                if (!l.k_eq_v) {
+                    bind_any_w(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, qs.group_size, dummy_tag);
+                }
+            }
+        }
         if (l.attn_output_gate && l.attn_gate_w != nullptr) {
             bind_any_w(l.attn_gate_w, woff.attn_gate_w, woff.attn_gate_q,
                        qs.attn_gate_bits, qs.attn_gate_sym_zp, qs.group_size, dummy_tag);
             if (l.attn_gate_b) woff.attn_gate_b = wbuf0->offset_of(l.attn_gate_b);
-        }
-        if (!l.kv_shared) {
-            bind_any_w(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, qs.group_size, dummy_tag);
-            if (!l.k_eq_v) {
-                bind_any_w(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, qs.group_size, dummy_tag);
-            }
         }
         bind_any_w(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp, qs.group_size, dummy_tag);
         bind_any_w(l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.gate_sym_zp, qs.group_size, dummy_tag);
@@ -230,6 +237,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.has_full_qk_norm = l.has_full_qk_norm;
         tcfg.has_v_norm = l.has_v_norm;
         tcfg.v_norm_eps = l.v_norm_eps;
+        tcfg.fused_qkv = (l.wqkv != nullptr);
         tcfg.k_eq_v = l.k_eq_v;
         tcfg.fa_skip_kv_write = l.kv_shared;
         tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
@@ -238,12 +246,13 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.ffn_post_norm_eps = l.ffn_post_norm_eps;
         tcfg.has_out_scale = (l.out_scale != nullptr);
         tcfg.ffn_glu_act = l.ffn_glu_act;
-        tcfg.has_q_bias = (l.wq_b != nullptr);
-        tcfg.has_k_bias = (l.wk_b != nullptr);
-        tcfg.has_v_bias = (l.wv_b != nullptr);
+        tcfg.has_q_bias = (l.wqkv != nullptr) ? (l.wqkv_b != nullptr) : (l.wq_b != nullptr);
+        tcfg.has_k_bias = (l.wqkv == nullptr) && (l.wk_b != nullptr);
+        tcfg.has_v_bias = (l.wqkv == nullptr) && (l.wv_b != nullptr);
         tcfg.has_o_bias = (l.wo_b != nullptr);
         tcfg.attn_output_gate = l.attn_output_gate;
         tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
+        tcfg.attn_output_gate_per_head = (l.attn_output_gate && l.attn_output_gate_per_head);
         tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
         tcfg.has_gated_ple = l.has_gated_ple;
         tcfg.ple_dim = g.gated_ple_dim;

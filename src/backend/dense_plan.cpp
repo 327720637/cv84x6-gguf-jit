@@ -25,6 +25,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
     uint32_t gdn_nk = 0, gdn_nv = 0, gdn_hd = 0;
     bool any_attn_gate = false;
     bool any_sep_attn_gate = false;
+    bool any_fused_qkv = false;
     for (const auto& l : g.layers) {
         max_ffn = std::max(max_ffn, l.ffn_size);
         if (l.is_gdn) {
@@ -37,6 +38,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             head_dim = l.head_dim;
             any_attn_gate |= l.attn_output_gate;
             any_sep_attn_gate |= (l.attn_output_gate && l.attn_gate_w != nullptr);
+            any_fused_qkv |= (l.wqkv != nullptr);
         }
     }
 
@@ -55,7 +57,8 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
                                               any_attn_gate,
                                               gdn_nk, gdn_nv, gdn_hd,
                                               alloc_gate_up,
-                                              any_sep_attn_gate);
+                                              any_sep_attn_gate,
+                                              0u, 0u, false, any_fused_qkv);
     uint32_t rotary_dim = head_dim ? head_dim : 128u;
     for (const auto& l : g.layers) {
         if (!l.is_gdn && l.rope.n_dims > 0) {
@@ -285,38 +288,45 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             out_need_gdn_conv_w_ext_tag = true;
             ++gdn_idx;
         } else {
-            bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, kSlotQProj);
+            if (l.wqkv != nullptr) {
+                bind_q(l.wqkv, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, kSlotQProj);
+                if (l.wqkv_b) woff.q_b = wbuf0->offset_of(l.wqkv_b);
+            } else {
+                bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp, kSlotQProj);
+                bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, kSlotKProj);
+                if (!l.k_eq_v) {
+                    bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, kSlotVProj);
+                }
+                if (l.wq_b) woff.q_b = wbuf0->offset_of(l.wq_b);
+                if (l.wk_b) woff.k_b = wbuf0->offset_of(l.wk_b);
+                if (l.wv_b) woff.v_b = wbuf0->offset_of(l.wv_b);
+            }
             if (l.attn_output_gate && l.attn_gate_w != nullptr) {
                 bind_q(l.attn_gate_w, woff.attn_gate_w, woff.attn_gate_q,
                        qs.attn_gate_bits, qs.attn_gate_sym_zp, kSlotAttnGateProj);
                 if (l.attn_gate_b) woff.attn_gate_b = wbuf0->offset_of(l.attn_gate_b);
             }
-            bind_q(l.wk, woff.k_w, woff.k_q, qs.k_bits, qs.k_sym_zp, kSlotKProj);
-            if (!l.k_eq_v) {
-                bind_q(l.wv, woff.v_w, woff.v_q, qs.v_bits, qs.v_sym_zp, kSlotVProj);
-            }
             bind_q(l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.o_sym_zp, kSlotOProj);
             if (l.q_norm_w) woff.q_norm_w = wbuf0->offset_of(l.q_norm_w);
             if (l.k_norm_w) woff.k_norm_w = wbuf0->offset_of(l.k_norm_w);
-            if (l.wq_b) woff.q_b = wbuf0->offset_of(l.wq_b);
-            if (l.wk_b) woff.k_b = wbuf0->offset_of(l.wk_b);
-            if (l.wv_b) woff.v_b = wbuf0->offset_of(l.wv_b);
             if (l.wo_b) woff.o_b = wbuf0->offset_of(l.wo_b);
 
             tcfg.has_qk_norm = (l.q_norm_w != nullptr);
             tcfg.has_full_qk_norm = l.has_full_qk_norm;
             tcfg.has_v_norm = l.has_v_norm;
             tcfg.v_norm_eps = l.v_norm_eps;
+            tcfg.fused_qkv = (l.wqkv != nullptr);
             tcfg.k_eq_v = l.k_eq_v;
             tcfg.attn_output_gate = l.attn_output_gate;
             tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
+            tcfg.attn_output_gate_per_head = (l.attn_output_gate && l.attn_output_gate_per_head);
             tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
             tcfg.has_rope = l.has_rope;
             tcfg.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
             tcfg.attn_scale = l.attn_scale;
-            tcfg.has_q_bias = (l.wq_b != nullptr);
-            tcfg.has_k_bias = (l.wk_b != nullptr);
-            tcfg.has_v_bias = (l.wv_b != nullptr);
+            tcfg.has_q_bias = (l.wqkv != nullptr) ? (l.wqkv_b != nullptr) : (l.wq_b != nullptr);
+            tcfg.has_k_bias = (l.wqkv == nullptr) && (l.wk_b != nullptr);
+            tcfg.has_v_bias = (l.wqkv == nullptr) && (l.wv_b != nullptr);
             tcfg.has_o_bias = (l.wo_b != nullptr);
             tcfg.quant = qs;
 

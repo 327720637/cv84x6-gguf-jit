@@ -17,7 +17,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 bool separate_attn_gate,
                                 uint32_t ple_dim,
                                 uint32_t ple_n_layers,
-                                bool allocate_shortconv) {
+                                bool allocate_shortconv,
+                                bool fused_qkv) {
     NeuronLayout l;
     uint64_t cur = 0;
     auto alloc_bf16 = [&](uint64_t elems) {
@@ -31,8 +32,11 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
         return off;
     };
     const uint64_t q_dim = static_cast<uint64_t>(n_heads) * head_dim;
-    const uint64_t q_proj_dim = (attn_output_gate && !separate_attn_gate) ? (q_dim * 2ULL) : q_dim;
     const uint64_t kv_dim = static_cast<uint64_t>(n_kv_heads) * head_dim;
+    uint64_t q_proj_dim = (attn_output_gate && !separate_attn_gate) ? (q_dim * 2ULL) : q_dim;
+    if (fused_qkv) {
+        q_proj_dim = std::max<uint64_t>(q_proj_dim, q_dim + 2ULL * kv_dim);
+    }
     const uint64_t gdn_key_dim = static_cast<uint64_t>(gdn_num_k_heads) * gdn_head_dim;
     const uint64_t gdn_val_dim = static_cast<uint64_t>(gdn_num_v_heads) * gdn_head_dim;
     const uint64_t gdn_conv_dim = 2ULL * gdn_key_dim + gdn_val_dim;
@@ -423,9 +427,11 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
                     cfg.neuron.attn_out, cfg.neuron.proj_tmp,
                     cfg.weights.sc_out_w, cfg.weights.sc_out_q, kSlotScOutProj, /*end_barrier=*/true);
     } else {
-        // 2. Q (or interleaved [Q, Gate]), optional separate Gate, and optional K, V projections
-        const bool need_k = !cfg.fa_skip_kv_write;
-        const bool need_v = !cfg.fa_skip_kv_write && !cfg.k_eq_v;
+        // 2. Q (or interleaved [Q, Gate], or fused [Q, K, V]), optional separate Gate, and optional K, V projections
+        const bool need_k = !cfg.fa_skip_kv_write && !cfg.fused_qkv;
+        const bool need_v = !cfg.fa_skip_kv_write && !cfg.k_eq_v && !cfg.fused_qkv;
+        const uint32_t q_emit_dim = cfg.fused_qkv ? (q_dim + 2u * kv_dim) : q_proj_dim;
+        const uint32_t gate_dim = cfg.attn_output_gate_per_head ? cfg.n_heads : q_dim;
         bool qkv_bias_fused = false;
         if (cfg.use_multi_proj && cfg.quant.q_bits != 16u &&
             (!need_k || cfg.quant.k_bits != 16u) && (!need_v || cfg.quant.v_bits != 16u) &&
@@ -438,7 +444,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             multi.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
             multi.emit_barriers = false;
             multi.projs.push_back(
-                {q_proj_dim, cfg.quant.group_size, cfg.quant.q_bits, false,
+                {q_emit_dim, cfg.quant.group_size, cfg.quant.q_bits, false,
                  kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
                  cfg.neuron.q, cfg.weights.q_q, cfg.weights.q_w, kSlotQProj,
                  cfg.has_q_bias, kTagLayerWeights, cfg.weights.q_b, kSlotQBias, 0, cfg.quant.q_sym_zp});
@@ -458,7 +464,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             }
             if (sep_gate) {
                 multi.projs.push_back(
-                    {q_dim, cfg.quant.group_size, cfg.quant.attn_gate_bits, false,
+                    {gate_dim, cfg.quant.group_size, cfg.quant.attn_gate_bits, false,
                      kTagActNeuron, kTagLayerWeights, kTagLayerWeights,
                      cfg.neuron.attn_gate, cfg.weights.attn_gate_q, cfg.weights.attn_gate_w, kSlotAttnGateProj,
                      cfg.has_attn_gate_bias, kTagLayerWeights, cfg.weights.attn_gate_b, kSlotAttnGateBias, 0,
@@ -468,12 +474,12 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             cmd.emit_all_cores_barrier(next_msg());
             qkv_bias_fused = true;
         } else {
-            emit_linear(cfg.hidden_size, q_proj_dim, cfg.quant.q_bits, cfg.quant.q_sym_zp,
+            emit_linear(cfg.hidden_size, q_emit_dim, cfg.quant.q_bits, cfg.quant.q_sym_zp,
                         cfg.neuron.norm, cfg.neuron.q,
                         cfg.weights.q_w, cfg.weights.q_q, kSlotQProj,
                         /*end_barrier=*/(!sep_gate && !need_k && !need_v));
             if (sep_gate) {
-                emit_linear(cfg.hidden_size, q_dim, cfg.quant.attn_gate_bits, cfg.quant.attn_gate_sym_zp,
+                emit_linear(cfg.hidden_size, gate_dim, cfg.quant.attn_gate_bits, cfg.quant.attn_gate_sym_zp,
                             cfg.neuron.norm, cfg.neuron.attn_gate,
                             cfg.weights.attn_gate_w, cfg.weights.attn_gate_q, kSlotAttnGateProj,
                             /*end_barrier=*/(!need_k && !need_v));
@@ -496,7 +502,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             if (cfg.has_q_bias) {
                 BiasAddConfig bq;
                 bq.M = cfg.M;
-                bq.N = q_proj_dim;
+                bq.N = q_emit_dim;
                 bq.tag_input = kTagActNeuron;
                 bq.tag_output = kTagActNeuron;
                 bq.tag_bias = kTagLayerWeights;
@@ -511,7 +517,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
             if (sep_gate && cfg.has_attn_gate_bias) {
                 BiasAddConfig bg;
                 bg.M = cfg.M;
-                bg.N = q_dim;
+                bg.N = gate_dim;
                 bg.tag_input = kTagActNeuron;
                 bg.tag_output = kTagActNeuron;
                 bg.tag_bias = kTagLayerWeights;
@@ -614,6 +620,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.skip_kv_write = cfg.fa_skip_kv_write;
     attn.attn_output_gate = cfg.attn_output_gate;
     attn.attn_output_gate_separate = cfg.attn_output_gate_separate;
+    attn.attn_output_gate_per_head = cfg.attn_output_gate_per_head;
     attn.rms_eps = cfg.rms_eps;
     attn.n_streams = cfg.fa_n_streams;
     attn.per_token_kv_write = cfg.fa_per_token_kv_write;
@@ -634,8 +641,18 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.tag_out = kTagActNeuron;
     attn.offset_q = cfg.neuron.q;
     attn.offset_attn_gate = cfg.neuron.attn_gate;
-    attn.offset_k = cfg.neuron.k;
-    attn.offset_v = cfg.k_eq_v ? cfg.neuron.k : cfg.neuron.v;
+    if (cfg.fused_qkv) {
+        const uint32_t q_dim = cfg.n_heads * cfg.head_dim;
+        const uint32_t kv_dim = cfg.n_kv_heads * cfg.head_dim;
+        const uint32_t qkv_dim = q_dim + 2u * kv_dim;
+        attn.offset_k = cfg.neuron.q + static_cast<uint64_t>(q_dim) * 2ULL;
+        attn.offset_v = cfg.neuron.q + static_cast<uint64_t>(q_dim + kv_dim) * 2ULL;
+        attn.q_row_stride_elems = qkv_dim;
+        attn.kv_row_stride_elems = qkv_dim;
+    } else {
+        attn.offset_k = cfg.neuron.k;
+        attn.offset_v = cfg.k_eq_v ? cfg.neuron.k : cfg.neuron.v;
+    }
     attn.offset_out = cfg.neuron.attn_out;
 
     attn.tag_qk_norm_w = kTagLayerWeights;
