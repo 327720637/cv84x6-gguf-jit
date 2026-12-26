@@ -1,4 +1,5 @@
 #include "cv84x6/jit_layer.hpp"
+#include "cv84x6/jit_bidir_shortconv.hpp"
 #include "layer_bindings.hpp"
 
 #include <cmath>
@@ -15,7 +16,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 bool allocate_gate_up,
                                 bool separate_attn_gate,
                                 uint32_t ple_dim,
-                                uint32_t ple_n_layers) {
+                                uint32_t ple_n_layers,
+                                bool allocate_shortconv) {
     NeuronLayout l;
     uint64_t cur = 0;
     auto alloc_bf16 = [&](uint64_t elems) {
@@ -34,7 +36,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
     const uint64_t gdn_key_dim = static_cast<uint64_t>(gdn_num_k_heads) * gdn_head_dim;
     const uint64_t gdn_val_dim = static_cast<uint64_t>(gdn_num_v_heads) * gdn_head_dim;
     const uint64_t gdn_conv_dim = 2ULL * gdn_key_dim + gdn_val_dim;
-    const uint64_t attn_out_dim = std::max(q_dim, gdn_val_dim);
+    const uint64_t attn_out_dim = std::max<uint64_t>(
+        {q_dim, gdn_val_dim, allocate_shortconv ? static_cast<uint64_t>(hidden_size) : uint64_t{0}});
 
     l.hidden = alloc_bf16(static_cast<uint64_t>(max_M) * hidden_size);
     l.norm = alloc_bf16(static_cast<uint64_t>(max_M) * hidden_size);
@@ -75,6 +78,10 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
         l.ple_tok_embd = alloc_bf16(static_cast<uint64_t>(max_M) * ple_total);
         l.ple_inp = alloc_bf16(static_cast<uint64_t>(max_M) * ple_total);
         l.ple_gate = alloc_bf16(static_cast<uint64_t>(max_M) * ple_dim);
+    }
+
+    if (allocate_shortconv) {
+        l.shortconv_bcx = alloc_bf16(static_cast<uint64_t>(max_M) * 3ULL * hidden_size);
     }
 
     if (max_M <= 8u && n_kv_heads > 0u && n_kv_heads < kCoreNum && (n_heads % n_kv_heads) == 0u) {
@@ -147,7 +154,7 @@ static auto layer_projection(MultiCoreCmdBuffer& cmd, const TransformerLayerConf
             mm.tag_scale_zp = kTagLayerWeights;
             mm.offset_scale_zp = q_off;
             mm.allow_k_outer_resident_y = cfg.use_k_outer_resident_y;
-            const auto streams = std::max(cfg.gdn_n_seqs, cfg.fa_n_streams);
+            const auto streams = std::max({cfg.gdn_n_seqs, cfg.shortconv_n_seqs, cfg.fa_n_streams});
             if (streams > 1 && cfg.M % streams == 0)
                 mm.rows_per_sequence = cfg.M / streams;
             emit_dq2_matmul_4core(cmd, mm);
@@ -380,6 +387,41 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         emit_linear(gdn_val_dim, cfg.hidden_size, cfg.quant.ssm_out_bits, cfg.quant.ssm_out_sym_zp,
                     cfg.neuron.attn_out, cfg.neuron.proj_tmp,
                     cfg.weights.ssm_out_w, cfg.weights.ssm_out_q, kSlotGdnOutProj, /*end_barrier=*/true);
+    } else if (cfg.is_shortconv) {
+        // 2. ShortConv in_proj: norm [M, hidden] -> shortconv_bcx [M, 3 * hidden]
+        emit_linear(cfg.hidden_size, 3u * cfg.hidden_size, cfg.quant.sc_in_bits, cfg.quant.sc_in_sym_zp,
+                    cfg.neuron.norm, cfg.neuron.shortconv_bcx,
+                    cfg.weights.sc_in_w, cfg.weights.sc_in_q, kSlotScInProj, /*end_barrier=*/true);
+
+        // 3. Gated Causal Short Convolution core: shortconv_bcx -> attn_out [M, hidden]
+        {
+            GatedShortConvConfig sc;
+            sc.hidden = cfg.hidden_size;
+            sc.conv_kernel = cfg.shortconv_kernel;
+            sc.n_seqs = cfg.shortconv_n_seqs;
+            sc.n_seq_tokens = cfg.M / std::max<uint32_t>(1u, cfg.shortconv_n_seqs);
+            sc.has_state = cfg.shortconv_has_state;
+            sc.tag_act = kTagActNeuron;
+            sc.offset_bcx = cfg.neuron.shortconv_bcx;
+            sc.offset_out = cfg.neuron.attn_out;
+            sc.tag_weights = cfg.shortconv_conv_w_tag;
+            sc.offset_conv_w = cfg.weights.sc_conv_w;
+            sc.conv_w_role = PatchRole::Weight;
+            sc.slot_conv_w = kSlotScConvW;
+            sc.tag_conv_state = kTagGdnConvState;
+            sc.offset_conv_state = cfg.shortconv_state_layer_offset;
+            sc.conv_state_slot_stride = cfg.shortconv_state_slot_stride;
+            sc.conv_state_role = PatchRole::Custom;
+            sc.slot_conv_state = kSlotScConvState;
+            sc.emit_end_barrier = true;
+            sc.barrier_msg_id = next_msg();
+            emit_gated_shortconv_4core(cmd, sc);
+        }
+
+        // 4. ShortConv out_proj: attn_out [M, hidden] -> proj_tmp [M, hidden]
+        emit_linear(cfg.hidden_size, cfg.hidden_size, cfg.quant.sc_out_bits, cfg.quant.sc_out_sym_zp,
+                    cfg.neuron.attn_out, cfg.neuron.proj_tmp,
+                    cfg.weights.sc_out_w, cfg.weights.sc_out_q, kSlotScOutProj, /*end_barrier=*/true);
     } else {
         // 2. Q (or interleaved [Q, Gate]), optional separate Gate, and optional K, V projections
         const bool need_k = !cfg.fa_skip_kv_write;
@@ -582,6 +624,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
         attn.kv_read_tags[s] = cfg.fa_kv_read_tags[s];
         attn.kv_write_tags[s] = cfg.fa_kv_write_tags[s];
+        attn.kv_write_sub256_offs[s] = cfg.fa_kv_write_sub256_offs[s];
     }
     attn.kv_write_runs = cfg.fa_kv_write_runs;
 
@@ -633,7 +676,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
 
 template<class Next>
 static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg) {
-    if (!cfg.is_gdn) {
+    if (!cfg.is_gdn && !cfg.is_shortconv) {
         const auto emit_linear = layer_projection(cmd, cfg, next_msg);
         const uint32_t q_dim = cfg.n_heads * cfg.head_dim;
         // 4. O-proj: attn_out [M, q_dim] -> proj_tmp [M, hidden]
@@ -747,7 +790,7 @@ void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
     };
 
     emit_layer_inputs(cmd, cfg, next_msg);
-    if (!cfg.is_gdn) emit_layer_fa(cmd, cfg, next_msg);
+    if (!cfg.is_gdn && !cfg.is_shortconv) emit_layer_fa(cmd, cfg, next_msg);
     emit_layer_output(cmd, cfg, next_msg);
 }
 
@@ -983,7 +1026,8 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
 MultiCoreCmdBuffer detail::jit_layer_part_4core(const TransformerLayerConfig& cfg, LayerPart part,
                                                  uint32_t num_cores, uint32_t core_start) {
     if ((part == LayerPart::Recurrent && !cfg.is_gdn) ||
-        (cfg.is_gdn && part != LayerPart::Whole && part != LayerPart::Recurrent && part != LayerPart::Ffn))
+        (cfg.is_gdn && part != LayerPart::Whole && part != LayerPart::Recurrent && part != LayerPart::Ffn) ||
+        (cfg.is_shortconv && part != LayerPart::Whole && part != LayerPart::Ffn))
         throw std::invalid_argument("only full attention has a separate KV-dependent program");
     MultiCoreCmdBuffer cmd(num_cores, core_start);
     uint16_t msg = 0x18;

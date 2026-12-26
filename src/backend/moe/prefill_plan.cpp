@@ -46,17 +46,22 @@ CachedMoePrefillAttnPlan MoeRequest::build_prefill_attn_plan(const PrefillConfig
     // Recurrent layers and shared experts have no dependency on the KV
     // window. Share their immutable programs with a live, compatible plan.
     // No separate cache holds ION after the last referencing plan expires.
-    p.prefill_owner = {g.structural_hash, cur_M, cb.gdn_n_seqs,
-        cb.gdn_conv_slot_stride, cb.gdn_rec_slot_stride, config.gdn_fp32, config.static_shexp,
+    const uint64_t owner_n_seqs = batch.n_shortconv_layers ? cb.shortconv_n_seqs : cb.gdn_n_seqs;
+    const uint64_t owner_slot_stride = batch.n_shortconv_layers ? cb.shortconv_slot_stride : cb.gdn_conv_slot_stride;
+    const uint64_t owner_rec_base = batch.n_shortconv_layers
+                                        ? (batch.rec_buf ? batch.rec_buf->base_addr : 0ULL)
+                                        : state.gdn_conv4_base;
+    p.prefill_owner = {g.structural_hash, cur_M, owner_n_seqs,
+        owner_slot_stride, cb.gdn_rec_slot_stride, config.gdn_fp32, config.static_shexp,
         cb.skip_start_barrier, nlayout.total_bytes, mscratch.total_bytes,
-        aux.aux_ion.device_addr(), state.gdn_conv4_base, cb.replay_key};
+        aux.aux_ion.device_addr(), owner_rec_base, cb.replay_key};
     for (const auto& kv : ctx.moe_prefill_plans) {
         const auto& other = kv.second;
         if (other.prefill_owner != p.prefill_owner || other.attn_router_cmds.size() != n_layers ||
             other.prefill_selection != p.prefill_selection || other.prefill_iota_offset != p.prefill_iota_offset)
             continue;
         for (size_t i = 0; i < n_layers; ++i) {
-            if (g.layers[i].is_gdn) {
+            if (g.layers[i].is_gdn || g.layers[i].is_shortconv) {
                 p.attn_router_cmds[i] = other.attn_router_cmds[i];
                 p.attn_bases[i] = other.attn_bases[i];
             }

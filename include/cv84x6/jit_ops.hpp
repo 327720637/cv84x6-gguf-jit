@@ -351,6 +351,8 @@ struct GqaAttentionConfig {
     uint64_t kv_read_stream_stride = 0; // Optional byte stride per stream when !per_stream_kv_read (1 read tag)
     uint8_t kv_read_tags[kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
     uint8_t kv_write_tags[kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
+    // Optional per-stream sub-256B KV write offset (for head_dim=64 odd cells where Tag base is 256B-aligned down)
+    uint16_t kv_write_sub256_offs[kMaxTagStreams] = {0, 0, 0, 0, 0, 0, 0, 0};
     // Optional explicit scatter runs (for arbitrary mixed Prefill+Decode or B > 8 batches)
     std::vector<KvWriteRun> kv_write_runs;
     // QSA sparse attention support: allow splitting KV-cache write from sparse-KV attention read

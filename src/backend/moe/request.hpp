@@ -22,6 +22,7 @@ struct MoeLayers {
     uint32_t gdn_nk = 0, gdn_nv = 0, gdn_hd = 0;
     bool any_attn_gate = false;
     bool any_sep_attn_gate = false;
+    bool any_shortconv = false;
     std::vector<ResolvedMoeWeights> moe_w;
 
     bool resolve(const BackendContext& ctx, const MatchedLlmGraph& g, BufferContext* wbuf0, LlmBatch& batch);
@@ -46,6 +47,7 @@ struct MoeRequest {
     std::vector<uint64_t> gdn_conv4_layer_offs{};
     uint64_t gdn_conv4_run_base = 0;
     uint64_t gdn_rec_run_base = 0;
+    uint64_t sc_rec_run_base = 0;
     std::vector<float> host_router_scores{};
 
     ggml_status run();
@@ -61,6 +63,7 @@ struct MoeRequest {
         uint32_t kv_bucket, p2_tn;
         bool cb_gather, per_stream_read, gdn_fp32;
         size_t score_bytes, guard_stride;
+        std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams> kv_w_sub256{};
     };
     CachedMoeOnChipPlan* gather_plan(const GatherConfig& config, const detail::DecodeRows& compact);
     void profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint32_t local_c0, double total_ms);
@@ -78,6 +81,7 @@ struct MoeRequest {
         uint32_t kv_bucket;
         bool per_stream_read, gdn_fp32, static_shexp, pair_cb, device_topk;
         size_t id_base, weight_base;
+        std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams> kv_w_sub256{};
     };
     CachedMoePrefillAttnPlan* union_plan(const UnionConfig& config, const detail::DecodeRows& compact);
 

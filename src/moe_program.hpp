@@ -37,13 +37,13 @@ struct MoeProgramKey {
     }
 
     // Rebase only references actually used by this projection (offset zero
-    // is a valid weight). Preserve at least 64-byte alignment of each base.
+    // is a valid weight). Preserve 256-byte alignment required by TPU Tag bases.
     uint64_t relative(const std::vector<uint64_t*>& offsets) {
         fields.push_back(offsets.size());
         if (offsets.empty()) return 0;
         uint64_t base = *offsets.front();
         for (auto* off : offsets) base = std::min(base, *off);
-        base &= ~uint64_t{63};
+        base &= ~uint64_t{255};
         for (auto* off : offsets) {
             *off -= base;
             fields.push_back(*off);
@@ -58,6 +58,8 @@ struct MoeProgramKey {
         k.fields = {
             cfg.is_gdn, cfg.gdn_num_k_heads, cfg.gdn_num_v_heads, cfg.gdn_head_dim,
             cfg.gdn_conv_kernel, cfg.gdn_alpha_is_bf16, cfg.gdn_beta_is_bf16,
+            cfg.is_shortconv, cfg.shortconv_has_state, cfg.shortconv_kernel,
+            cfg.shortconv_n_seqs, cfg.shortconv_conv_w_tag, cfg.shortconv_state_slot_stride,
             cfg.attn_output_gate, cfg.attn_output_gate_separate, cfg.has_attn_gate_bias,
             cfg.has_qk_norm, cfg.has_full_qk_norm, cfg.rope_interleaved,
             cfg.has_q_bias, cfg.has_k_bias, cfg.has_v_bias, cfg.has_o_bias,
@@ -66,6 +68,9 @@ struct MoeProgramKey {
             static_cast<uint64_t>(router.gating_func), router.tag_weight, router.tag_scale_zp,
             router.select_k, router.offset_iota_u32,
         };
+        for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+            k.fields.push_back(cfg.fa_kv_write_sub256_offs[s]);
+        }
         k.fields.push_back(float_bits(cfg.rms_eps));
         k.fields.push_back(float_bits(cfg.attn_scale));
         auto& w = cfg.weights;
@@ -92,6 +97,15 @@ struct MoeProgramKey {
                 bases.shift[kTagGdnSpk] = k.relative({&cfg.gdn_spk_layer_offset});
                 bases.shift[kTagGdnSpv] = k.relative({&cfg.gdn_spv_layer_offset});
                 bases.shift[kTagGdnSpgb] = k.relative({&cfg.gdn_spgb_layer_offset});
+            }
+        } else if (cfg.is_shortconv) {
+            weights.push_back(&w.sc_in_w);
+            if (cfg.quant.sc_in_bits != 16u) weights.push_back(&w.sc_in_q);
+            weights.push_back(&w.sc_out_w);
+            if (cfg.quant.sc_out_bits != 16u) weights.push_back(&w.sc_out_q);
+            aux.push_back(&w.sc_conv_w);
+            if (cfg.shortconv_has_state) {
+                bases.shift[kTagGdnConvState] = k.relative({&cfg.shortconv_state_layer_offset});
             }
         } else {
             weights.insert(weights.end(), {&w.q_w, &w.q_q, &w.k_w, &w.k_q, &w.v_w, &w.v_q, &w.o_w, &w.o_q});

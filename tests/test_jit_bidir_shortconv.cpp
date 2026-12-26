@@ -2,6 +2,7 @@
 #include "cv84x6/gguf.hpp"
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_bidir_shortconv.hpp"
+#include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -1803,7 +1804,403 @@ TEST_CASE(bidir_imrope_sections_structural_hash) {
     ASSERT_TRUE(g1.structural_hash != g2.structural_hash);
 }
 
+TEST_CASE(ggml_matcher_shortconv_plus_moe_and_crop_before_last_ffn) {
+    auto build_and_match = [](uint32_t l_cache, bool with_bias, bool with_crop, MatchedLlmGraph& out_m) {
+        ScopedGgmlCtx sc;
+        ggml_context* ctx = sc.ctx;
+        const int64_t H = 256, F = 512, E = 8, K = 2, ef = 256;
+        const int64_t n_seqs = 2, n_tps = 2, M = n_seqs * n_tps, n_out = with_crop ? 2 : M;
+        const int64_t nh = 4, nkv = 2, hd = 64, V = 512, max_seq = 64;
+        const int64_t d_conv = static_cast<int64_t>(l_cache - 1u);
+
+        ggml_tensor* tok_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, V);
+        ggml_tensor* tok_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* kq_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, max_seq, M);
+        ggml_tensor* out_ids = with_crop ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_out) : nullptr;
+        ggml_tensor* s_copy = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 0);
+
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        ggml_tensor* cur = ggml_get_rows(ctx, tok_w, tok_ids);
+
+        auto add_shortconv = [&](ggml_tensor* x_in, uint32_t rs_head, int32_t rs_zero) -> ggml_tensor* {
+            ggml_tensor* win = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, 3 * H);
+            ggml_tensor* cw = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, l_cache, H);
+            ggml_tensor* wout = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, H);
+            ggml_tensor* r_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d_conv * H, 4);
+
+            if (rs_zero >= 0) {
+                ggml_tensor* zview = ggml_view_1d(ctx, r_l, d_conv * H, static_cast<size_t>(rs_zero) * r_l->nb[1]);
+                ggml_build_forward_expand(gf, ggml_fill(ctx, zview, 0.0f));
+            }
+            ggml_tensor* bcx = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, win, x_in), 3 * H, n_tps, n_seqs);
+            ggml_tensor* b = ggml_view_3d(ctx, bcx, H, n_tps, n_seqs, bcx->nb[1], bcx->nb[2], 0);
+            ggml_tensor* c = ggml_view_3d(ctx, bcx, H, n_tps, n_seqs, bcx->nb[1], bcx->nb[2], H * sizeof(float));
+            ggml_tensor* x = ggml_view_3d(ctx, bcx, H, n_tps, n_seqs, bcx->nb[1], bcx->nb[2], 2 * H * sizeof(float));
+            ggml_tensor* bx = ggml_transpose(ctx, ggml_mul(ctx, b, x));
+            ggml_tensor* rs_gr = ggml_get_rows(ctx, r_l, s_copy);
+            ggml_build_forward_expand(gf, rs_gr);
+            ggml_tensor* conv_rs = ggml_view_2d(ctx, r_l, d_conv * H, n_seqs, r_l->nb[1],
+                                                static_cast<size_t>(rs_head) * r_l->nb[1]);
+            ggml_tensor* conv_s = ggml_reshape_3d(ctx, conv_rs, d_conv, H, n_seqs);
+            bx = ggml_concat(ctx, conv_s, bx, 0);
+            ggml_tensor* new_s = ggml_view_3d(ctx, bx, d_conv, H, n_seqs, bx->nb[1], bx->nb[2], n_tps * bx->nb[0]);
+            ggml_tensor* dst_s = ggml_view_2d(ctx, r_l, d_conv * H, n_seqs, r_l->nb[1],
+                                              static_cast<size_t>(rs_head) * r_l->nb[1]);
+            ggml_build_forward_expand(gf, ggml_cpy(ctx, ggml_cont(ctx, new_s), dst_s));
+            ggml_tensor* cout = ggml_ssm_conv(ctx, bx, cw);
+            ggml_tensor* y = ggml_reshape_2d(ctx, ggml_mul(ctx, c, cout), H, M);
+            return ggml_mul_mat(ctx, wout, y);
+        };
+
+        auto add_moe = [&](ggml_tensor* fn_in) -> ggml_tensor* {
+            const int64_t rows = fn_in->ne[1];
+            ggml_tensor* ginp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, E);
+            ggml_tensor* gexp = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, H, ef, E);
+            ggml_tensor* uexp = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, H, ef, E);
+            ggml_tensor* dexp = ggml_new_tensor_3d(ctx, GGML_TYPE_Q6_K, ef, H, E);
+            ggml_tensor* logits = ggml_mul_mat(ctx, ginp, fn_in);
+            ggml_tensor* probs = ggml_sigmoid(ctx, logits);
+            ggml_tensor* sel_p = probs;
+            if (with_bias) {
+                ggml_tensor* epb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E);
+                sel_p = ggml_add(ctx, probs, epb);
+            }
+            ggml_tensor* sel = ggml_view_2d(ctx, ggml_argsort(ctx, sel_p, GGML_SORT_ORDER_DESC),
+                                            K, rows, E * sizeof(int32_t), 0);
+            ggml_tensor* w = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, E, rows), sel);
+            w = ggml_div(ctx, w, ggml_clamp(ctx, ggml_sum_rows(ctx, w), 6.103515625e-5f, INFINITY));
+            ggml_tensor* u = ggml_mul_mat_id(ctx, uexp, ggml_reshape_3d(ctx, fn_in, H, 1, rows), sel);
+            ggml_tensor* g = ggml_mul_mat_id(ctx, gexp, ggml_reshape_3d(ctx, fn_in, H, 1, rows), sel);
+            ggml_tensor* d = ggml_mul_mat_id(ctx, dexp, ggml_swiglu_split(ctx, g, u), sel);
+            d = ggml_mul(ctx, d, ggml_reshape_3d(ctx, w, 1, K, rows));
+            ggml_tensor* sum = ggml_view_2d(ctx, d, H, rows, d->nb[2], 0);
+            for (int64_t k = 1; k < K; ++k) {
+                sum = ggml_add(ctx, sum, ggml_view_2d(ctx, d, H, rows, d->nb[2], static_cast<size_t>(k) * d->nb[1]));
+            }
+            return sum;
+        };
+
+        // Layer 0: shortconv + Dense SwiGLU
+        {
+            ggml_tensor* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* fnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, F);
+            ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, F);
+            ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, F, H);
+            cur = ggml_add(ctx, cur, add_shortconv(make_rmsn(ctx, cur, anw, 1e-5f), 1u, 0));
+            ggml_tensor* fn = make_rmsn(ctx, cur, fnw, 1e-5f);
+            cur = ggml_add(ctx, cur, ggml_mul_mat(ctx, wd, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, fn), ggml_mul_mat(ctx, wu, fn))));
+        }
+
+        // Layer 1: GQA Full Attention (head_dim=64) + Sparse MoE (SIGMOID + exp_probs_b)
+        {
+            ggml_tensor* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, nh * hd);
+            ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, nkv * hd);
+            ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, nkv * hd);
+            ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, nh * hd, H);
+            ggml_tensor* qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+            ggml_tensor* knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hd);
+            ggml_tensor* k_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nkv * hd, max_seq);
+            ggml_tensor* v_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, nkv * hd, max_seq);
+            ggml_tensor* fnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+
+            ggml_tensor* an = make_rmsn(ctx, cur, anw, 1e-5f);
+            ggml_tensor* q = ggml_rope_ext(ctx, make_rmsn(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, an), hd, nh, M), qnw, 1e-5f),
+                                           pos_ids, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, 10000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            ggml_tensor* k = ggml_rope_ext(ctx, make_rmsn(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, an), hd, nkv, M), knw, 1e-5f),
+                                           pos_ids, nullptr, hd, GGML_ROPE_TYPE_NEOX, 0, 10000000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            ggml_tensor* v = ggml_mul_mat(ctx, wv, an);
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, ggml_reshape_2d(ctx, k, nkv * hd, M), k_idxs));
+            ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, v, k_idxs));
+            ggml_tensor* kv_k = ggml_permute(ctx, ggml_reshape_3d(ctx, k_cache, hd, nkv, max_seq), 0, 2, 1, 3);
+            ggml_tensor* kv_v = ggml_permute(ctx, ggml_reshape_3d(ctx, v_cache, hd, nkv, max_seq), 0, 2, 1, 3);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), kv_k, kv_v, kq_mask, 1.0f / std::sqrt(float(hd)), 0.0f, 0.0f);
+            cur = ggml_add(ctx, cur, ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, nh * hd, M)));
+            cur = ggml_add(ctx, cur, add_moe(make_rmsn(ctx, cur, fnw, 1e-5f)));
+        }
+
+        // Layer 2: shortconv + Sparse MoE
+        {
+            ggml_tensor* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* fnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            cur = ggml_add(ctx, cur, add_shortconv(make_rmsn(ctx, cur, anw, 1e-5f), 1u, 0));
+            cur = ggml_add(ctx, cur, add_moe(make_rmsn(ctx, cur, fnw, 1e-5f)));
+        }
+
+        // Layer 3 (last): shortconv + optional crop_before_last_ffn + Sparse MoE
+        {
+            ggml_tensor* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* fnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* prev_cur = cur;
+            ggml_tensor* sc_out = add_shortconv(make_rmsn(ctx, cur, anw, 1e-5f), 1u, 0);
+            if (with_crop) {
+                sc_out = ggml_get_rows(ctx, sc_out, out_ids);
+                prev_cur = ggml_get_rows(ctx, prev_cur, out_ids);
+            }
+            cur = ggml_add(ctx, prev_cur, sc_out);
+            cur = ggml_add(ctx, cur, add_moe(make_rmsn(ctx, cur, fnw, 1e-5f)));
+        }
+
+        ggml_tensor* onw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* lm_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, V);
+        cur = ggml_mul_mat(ctx, lm_w, make_rmsn(ctx, cur, onw, 1e-5f));
+        ggml_build_forward_expand(gf, cur);
+
+        ASSERT_TRUE(match_transformer_llm_graph(gf, out_m));
+    };
+
+    MatchedLlmGraph m_full, m_crop, m_k4;
+    build_and_match(3u, true, false, m_full);
+    build_and_match(3u, true, true, m_crop);
+    build_and_match(4u, true, false, m_k4);
+
+    ASSERT_EQ(m_full.layers.size(), 4u);
+    ASSERT_TRUE(m_full.has_shortconv);
+    ASSERT_TRUE(m_full.has_moe);
+    ASSERT_TRUE(!m_full.crop_before_last_ffn);
+    ASSERT_TRUE(m_full.layers[0].is_shortconv && !m_full.layers[0].is_moe);
+    ASSERT_TRUE(!m_full.layers[1].is_shortconv && m_full.layers[1].is_moe);
+    ASSERT_EQ(m_full.layers[1].head_dim, 64u);
+    ASSERT_EQ(static_cast<uint32_t>(m_full.layers[1].moe.gating_func),
+              static_cast<uint32_t>(MoeGatingFunc::Sigmoid));
+    ASSERT_TRUE(m_full.layers[1].moe.exp_probs_b != nullptr);
+    ASSERT_TRUE(m_full.layers[1].moe.normalize_weights);
+    ASSERT_TRUE(m_full.layers[2].is_shortconv && m_full.layers[2].is_moe);
+    ASSERT_EQ(m_full.layers[2].shortconv_n_seqs, 2u);
+    ASSERT_EQ(m_full.layers[2].shortconv_rs_head, 1u);
+    ASSERT_EQ(m_full.layers[2].shortconv_rs_zero, 0);
+    ASSERT_TRUE(m_full.layers[3].is_shortconv && m_full.layers[3].is_moe);
+
+    ASSERT_TRUE(m_crop.has_shortconv && m_crop.has_moe && m_crop.crop_before_last_ffn);
+    ASSERT_EQ(m_crop.M, 4u);
+    ASSERT_EQ(m_crop.n_outputs, 2u);
+    ASSERT_TRUE(m_crop.inp_out_ids != nullptr);
+    // Changing shortconv_kernel must change structural_hash (zero cache collision)
+    ASSERT_TRUE(m_full.structural_hash != m_k4.structural_hash);
+}
+
 #endif // CV84X6_HAS_GGML_PLAN
+
+TEST_CASE(g3_transformer_layer_shortconv_and_sub256_kv_write) {
+    // Part A: TransformerLayerConfig with is_shortconv=true across 1/2/4-core, multi-stream (n_seqs=2),
+    // verifying emit_transformer_attn_and_resnorm_4core against exact FP32 CPU reference under poisoned DDR!
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        DetRng rng(0x5C0A0000ULL + nc);
+        const uint32_t H = 128, K = 3, d_conv = K - 1u, n_seqs = 2, n_tps = 2, M = n_seqs * n_tps;
+        const uint32_t slot_stride = align_up(d_conv * H * 4u, 256u);
+
+        NeuronLayout nl = plan_neuron_layout(M, H, 256u, 4u, 2u, 64u, false, 0, 0, 0, false, false, 0, 0,
+                                             /*allocate_shortconv=*/true);
+        RopeMaskLayout rl = plan_rope_mask_layout(M, 64u, 64u);
+
+        std::vector<float> x_f(M * H), anw(H), fnw(H), win_f(3 * H * H), wout_f(H * H);
+        std::vector<float> cw_f(K * H), st_init(n_seqs * d_conv * H);
+        for (auto& v : x_f) v = rng.uniform_f32(-1.0f, 1.0f);
+        for (auto& v : anw) v = rng.uniform_f32(0.7f, 1.3f);
+        for (auto& v : fnw) v = rng.uniform_f32(0.7f, 1.3f);
+        for (auto& v : win_f) v = rng.uniform_f32(-0.15f, 0.15f);
+        for (auto& v : wout_f) v = rng.uniform_f32(-0.15f, 0.15f);
+        for (auto& v : cw_f) v = rng.uniform_f32(-0.5f, 0.5f);
+        for (auto& v : st_init) v = rng.uniform_f32(-0.5f, 0.5f);
+
+        std::vector<uint16_t> x_bf(M * H), win_bf(3 * H * H), wout_bf(H * H);
+        for (size_t i = 0; i < x_f.size(); ++i) x_bf[i] = f32_to_bf16(x_f[i]);
+        for (size_t i = 0; i < win_f.size(); ++i) win_bf[i] = f32_to_bf16(win_f[i]);
+        for (size_t i = 0; i < wout_f.size(); ++i) wout_bf[i] = f32_to_bf16(wout_f[i]);
+
+        // CPU FP32 reference
+        std::vector<float> norm0(M * H);
+        for (uint32_t m = 0; m < M; ++m) {
+            float ss = 0.0f;
+            for (uint32_t j = 0; j < H; ++j) ss += x_f[m * H + j] * x_f[m * H + j];
+            const float inv = 1.0f / std::sqrt(ss / float(H) + 1e-5f);
+            for (uint32_t j = 0; j < H; ++j) norm0[m * H + j] = x_f[m * H + j] * inv * anw[j];
+        }
+        std::vector<float> bcx_ref(M * 3 * H, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < 3 * H; ++n) {
+                float s = 0.0f;
+                for (uint32_t k = 0; k < H; ++k) s += norm0[m * H + k] * win_f[n * H + k];
+                bcx_ref[m * 3 * H + n] = s;
+            }
+        }
+        std::vector<float> sc_out_ref(M * H, 0.0f);
+        std::vector<float> st_ref = st_init;
+        cpu_ref_gated_shortconv(bcx_ref.data(), cw_f.data(), st_ref.data(),
+                                H, K, n_seqs, n_tps, true, sc_out_ref.data());
+        std::vector<float> hid_ref(M * H, 0.0f), norm1_ref(M * H, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t n = 0; n < H; ++n) {
+                float s = 0.0f;
+                for (uint32_t k = 0; k < H; ++k) s += sc_out_ref[m * H + k] * wout_f[n * H + k];
+                hid_ref[m * H + n] = x_f[m * H + n] + s;
+            }
+            float ss = 0.0f;
+            for (uint32_t j = 0; j < H; ++j) ss += hid_ref[m * H + j] * hid_ref[m * H + j];
+            const float inv = 1.0f / std::sqrt(ss / float(H) + 1e-5f);
+            for (uint32_t j = 0; j < H; ++j) norm1_ref[m * H + j] = hid_ref[m * H + j] * inv * fnw[j];
+        }
+
+        // Pack Tag 9 (weights), Tag 13 (aux conv_w), Tag 14 (state)
+        const uint64_t off_anw = 0;
+        const uint64_t off_fnw = align_up(H * 4u, 256u);
+        const uint64_t off_win = align_up(off_fnw + H * 4u, 256u);
+        const uint64_t off_wout = align_up(off_win + win_bf.size() * 2u, 256u);
+        const size_t w_bytes = align_up(off_wout + wout_bf.size() * 2u, 4096u);
+
+        TransformerLayerConfig tcfg;
+        tcfg.M = M;
+        tcfg.hidden_size = H;
+        tcfg.rms_eps = 1e-5f;
+        tcfg.is_shortconv = true;
+        tcfg.shortconv_has_state = true;
+        tcfg.shortconv_kernel = K;
+        tcfg.shortconv_n_seqs = n_seqs;
+        tcfg.shortconv_conv_w_tag = 13u;
+        tcfg.shortconv_state_layer_offset = 0;
+        tcfg.shortconv_state_slot_stride = slot_stride;
+        tcfg.quant.is_shortconv = true;
+        tcfg.quant.sc_in_bits = 16u;
+        tcfg.quant.sc_out_bits = 16u;
+        tcfg.neuron = nl;
+        tcfg.rope_mask = rl;
+        tcfg.weights.attn_norm_w = off_anw;
+        tcfg.weights.ffn_norm_w = off_fnw;
+        tcfg.weights.sc_in_w = off_win;
+        tcfg.weights.sc_out_w = off_wout;
+        tcfg.weights.sc_conv_w = 0;
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        uint16_t msg = 0x18;
+        emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
+        cmd.finalize();
+
+        IsaEmulator emu;
+        emu.alloc_region(kTagActNeuron, static_cast<size_t>(nl.total_bytes));
+        std::vector<uint8_t> poison_act(static_cast<size_t>(nl.total_bytes), 0x7Fu);
+        emu.write_region(kTagActNeuron, 0u, poison_act.data(), poison_act.size());
+        emu.write_region(kTagActNeuron, nl.hidden, x_bf.data(), x_bf.size() * 2u);
+
+        emu.alloc_region(kTagLayerWeights, w_bytes);
+        emu.write_region(kTagLayerWeights, off_anw, anw.data(), anw.size() * 4u);
+        emu.write_region(kTagLayerWeights, off_fnw, fnw.data(), fnw.size() * 4u);
+        emu.write_region(kTagLayerWeights, off_win, win_bf.data(), win_bf.size() * 2u);
+        emu.write_region(kTagLayerWeights, off_wout, wout_bf.data(), wout_bf.size() * 2u);
+
+        emu.alloc_region(13u, align_up(cw_f.size() * 4u, 4096u));
+        emu.write_region(13u, 0u, cw_f.data(), cw_f.size() * 4u);
+
+        emu.alloc_region(kTagGdnConvState, static_cast<size_t>(n_seqs) * slot_stride);
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            emu.write_region(kTagGdnConvState, static_cast<uint64_t>(s) * slot_stride,
+                             st_init.data() + s * d_conv * H, d_conv * H * 4u);
+        }
+
+        run_emu_checked(emu, cmd, "transformer_layer_shortconv_multistream");
+
+        std::vector<uint16_t> h_bf(M * H), n_bf(M * H);
+        emu.read_region(kTagActNeuron, nl.hidden, h_bf.data(), h_bf.size() * 2u);
+        emu.read_region(kTagActNeuron, nl.norm, n_bf.data(), n_bf.size() * 2u);
+        std::vector<float> got_hid(M * H), got_norm(M * H), got_st(n_seqs * d_conv * H);
+        for (size_t i = 0; i < M * H; ++i) {
+            got_hid[i] = bf16_to_f32(h_bf[i]);
+            got_norm[i] = bf16_to_f32(n_bf[i]);
+        }
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            emu.read_region(kTagGdnConvState, static_cast<uint64_t>(s) * slot_stride,
+                            got_st.data() + s * d_conv * H, d_conv * H * 4u);
+        }
+        assert_accuracy_ok(hid_ref, got_hid, 0.999, "layer_shortconv_hidden");
+        assert_accuracy_ok(norm1_ref, got_norm, 0.999, "layer_shortconv_norm");
+        assert_accuracy_ok(st_ref, got_st, 0.9995, "layer_shortconv_state");
+    }
+
+    // Part B: head_dim=64 odd-cell kv_write_sub256_offs={0, 128} multi-stream CB decode G2/G3 check!
+    {
+        DetRng rng(0x640DD256ULL);
+        const uint32_t M = 2, n_streams = 2, nh = 4, nkv = 2, D = 64, max_seq = 64, kv_bucket = 64;
+        const uint64_t kv_stream_bytes = static_cast<uint64_t>(nkv) * max_seq * D * 2ULL;
+
+        GqaAttentionConfig ga;
+        ga.M = M;
+        ga.kv_bucket = kv_bucket;
+        ga.max_seq = max_seq;
+        ga.n_heads = nh;
+        ga.n_kv_heads = nkv;
+        ga.head_dim = D;
+        ga.rotary_dim = D;
+        ga.has_rope = false;
+        ga.has_qk_norm = false;
+        ga.attn_scale = 1.0f / std::sqrt(float(D));
+        ga.n_streams = n_streams;
+        ga.per_stream_kv_read = true;
+        ga.per_token_kv_write = true;
+        ga.kv_read_tags[0] = 5u; ga.kv_read_tags[1] = 6u;
+        ga.kv_write_tags[0] = 22u; ga.kv_write_tags[1] = 23u;
+        // Stream 0 writes even cell 2 (256B aligned -> sub=0); Stream 1 writes odd cell 1 (128B -> sub=128)
+        ga.kv_write_sub256_offs[0] = 0u;
+        ga.kv_write_sub256_offs[1] = 128u;
+        ga.tag_q = ga.tag_k = ga.tag_v = ga.tag_out = kTagActNeuron;
+        ga.offset_q = 0;
+        ga.offset_k = 4096;
+        ga.offset_v = 8192;
+        ga.offset_out = 12288;
+        ga.tag_rope_mask = kTagRopeMask;
+        ga.offset_attn_mask = 0;
+        ga.kv_ready_msg_id = 0x18;
+        ga.barrier_msg_id = 0x19;
+
+        MultiCoreCmdBuffer cmd(4, 0);
+        emit_gqa_attention_4core(cmd, ga);
+        cmd.finalize();
+
+        IsaEmulator emu;
+        emu.alloc_region(kTagActNeuron, 16384u);
+        std::vector<uint16_t> q_bf(M * nh * D), k_bf(M * nkv * D), v_bf(M * nkv * D);
+        for (auto& x : q_bf) x = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+        for (auto& x : k_bf) x = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+        for (auto& x : v_bf) x = f32_to_bf16(rng.uniform_f32(-0.5f, 0.5f));
+        emu.write_region(kTagActNeuron, ga.offset_q, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(kTagActNeuron, ga.offset_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(kTagActNeuron, ga.offset_v, v_bf.data(), v_bf.size() * 2u);
+
+        const size_t rm_bytes = align_up(M * kv_bucket * 4u, 4096u);
+        emu.alloc_region(kTagRopeMask, rm_bytes);
+        std::vector<float> mask(M * kv_bucket, -1e9f);
+        mask[0 * kv_bucket + 2] = 0.0f;
+        mask[1 * kv_bucket + 1] = 0.0f;
+        emu.write_region(kTagRopeMask, 0u, mask.data(), mask.size() * 4u);
+
+        emu.alloc_region(5u, static_cast<size_t>(kv_stream_bytes * 2u));
+        emu.alloc_region(6u, static_cast<size_t>(kv_stream_bytes * 2u));
+        emu.alloc_region(22u, static_cast<size_t>(kv_stream_bytes * 2u));
+        emu.alloc_region(23u, static_cast<size_t>(kv_stream_bytes * 2u));
+        for (uint32_t kh = 0; kh < nkv; ++kh) {
+            const uint64_t h_off = static_cast<uint64_t>(kh) * max_seq * D * 2ULL;
+            emu.write_region(5u, h_off + 2ULL * D * 2ULL, v_bf.data() + (0 * nkv + kh) * D, D * 2u);
+            emu.write_region(6u, h_off + 1ULL * D * 2ULL, v_bf.data() + (1 * nkv + kh) * D, D * 2u);
+        }
+
+        run_emu_checked(emu, cmd, "gqa_head64_sub256_kv_write");
+
+        // Verify exact KV write landed at offset 0 on Tag 22 (even cell) and offset +128B on Tag 23 (odd cell)!
+        std::vector<uint16_t> w0_got(D), w1_got(D);
+        for (uint32_t kh = 0; kh < nkv; ++kh) {
+            const uint64_t h_off = static_cast<uint64_t>(kh) * max_seq * D * 2ULL;
+            emu.read_region(22u, h_off + 0ULL, w0_got.data(), D * 2u);
+            emu.read_region(23u, h_off + 128ULL, w1_got.data(), D * 2u);
+            const uint16_t* k0_exp = k_bf.data() + (0 * nkv + kh) * D;
+            const uint16_t* k1_exp = k_bf.data() + (1 * nkv + kh) * D;
+            for (uint32_t d = 0; d < D; ++d) {
+                ASSERT_EQ(w0_got[d], k0_exp[d]);
+                ASSERT_EQ(w1_got[d], k1_exp[d]);
+            }
+        }
+    }
+}
 
 int main() {
     return test_fw::run_all("test_jit_bidir_shortconv");

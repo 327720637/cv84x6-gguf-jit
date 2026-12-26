@@ -3380,20 +3380,22 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 auto store_v_a = [&](size_t idx, uint32_t slot) {
                     const auto& it = fa_items[idx];
                     const uint8_t w_tag_v = cfg.per_token_kv_write ? cfg.kv_write_tags[it.s] : cfg.tag_kv_v_write;
+                    const uint64_t sub_off = cfg.per_token_kv_write ? cfg.kv_write_sub256_offs[it.s] : cfg.kv_write_sub256_offs[0];
                     const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     const uint32_t v_src = cfg.has_v_norm ? v_blk_bf_addr[slot] : k_blk_bf_addr[slot];
                     st.emit_dma_tensor(
                         make_l2s_2d(1, D, D, DmaFormat::Bf16,
-                                    v_src, w_tag_v, cfg.offset_kv_v_write + kv_head_off),
+                                    v_src, w_tag_v, cfg.offset_kv_v_write + kv_head_off + sub_off),
                         PatchRole::None, PatchRole::KvCacheV, cfg.slot_kv_v_write);
                 };
                 auto store_k_a = [&](size_t idx, uint32_t slot) {
                     const auto& it = fa_items[idx];
                     const uint8_t w_tag_k = cfg.per_token_kv_write ? cfg.kv_write_tags[it.s] : cfg.tag_kv_k_write;
+                    const uint64_t sub_off = cfg.per_token_kv_write ? cfg.kv_write_sub256_offs[it.s] : cfg.kv_write_sub256_offs[0];
                     const uint64_t kv_head_off = static_cast<uint64_t>(it.h_kv) * kv_head_stride_bytes;
                     st.emit_dma_tensor(
                         make_l2s_2d(1, D, D, DmaFormat::Bf16,
-                                    o_out_bf_addr[slot], w_tag_k, cfg.offset_kv_k_write + kv_head_off),
+                                    o_out_bf_addr[slot], w_tag_k, cfg.offset_kv_k_write + kv_head_off + sub_off),
                         PatchRole::None, PatchRole::KvCacheK, cfg.slot_kv_k_write);
                 };
 
@@ -3912,9 +3914,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                         for (uint32_t s = 0; s < cfg.n_streams; ++s) {
                             const uint8_t w_tag_k = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_k_write;
                             const uint8_t w_tag_v = cfg.per_token_kv_write ? cfg.kv_write_tags[s] : cfg.tag_kv_v_write;
+                            const uint64_t sub_off = cfg.per_token_kv_write ? cfg.kv_write_sub256_offs[s] : cfg.kv_write_sub256_offs[0];
                             for (uint32_t local = 0; local < n_tps; local += B_q) {
                                 uint32_t tm = std::min(B_q, n_tps - local);
-                                uint64_t kv_dst_off = kv_head_off + static_cast<uint64_t>(local) * D * 2ULL;
+                                uint64_t kv_dst_off = kv_head_off + static_cast<uint64_t>(local) * D * 2ULL + sub_off;
                                 emit_kv_write_chunk(s * n_tps + local, tm, kv_dst_off, w_tag_k, w_tag_v);
                             }
                         }

@@ -115,6 +115,7 @@ void fill_moe_attn_layer_cfg(const BackendContext& ctx, const MatchedLlmGraph& g
     const auto& ao = aux.layers[i];
     LayerQuantSpec qs;
     qs.is_gdn = l.is_gdn;
+    qs.is_shortconv = l.is_shortconv;
     LayerWeightOffsets woff;
     woff.attn_norm_w = wbuf0->offset_of(l.attn_norm_w);
     woff.ffn_norm_w = wbuf0->offset_of(l.ffn_norm_w);
@@ -151,6 +152,12 @@ void fill_moe_attn_layer_cfg(const BackendContext& ctx, const MatchedLlmGraph& g
     tcfg.rotary_dim = rotary_dim;
     tcfg.rms_eps = l.attn_norm_eps;
     tcfg.is_gdn = l.is_gdn;
+    tcfg.is_shortconv = l.is_shortconv;
+    tcfg.shortconv_has_state = (l.shortconv_states_all != nullptr);
+    tcfg.shortconv_kernel = l.shortconv_kernel;
+    tcfg.shortconv_n_seqs = cb.shortconv_n_seqs;
+    tcfg.shortconv_conv_w_tag = 13u;
+    tcfg.shortconv_state_slot_stride = cb.shortconv_slot_stride;
     tcfg.gdn_chunkwise_wy = true;
     tcfg.gdn_serial_short = l.is_gdn && consistent_short_gdn(g);
     tcfg.gdn_num_k_heads = l.gdn_num_k_heads;
@@ -172,6 +179,7 @@ void fill_moe_attn_layer_cfg(const BackendContext& ctx, const MatchedLlmGraph& g
     for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
         tcfg.fa_kv_read_tags[s] = cb.fa_per_stream_kv_read ? kMoeMultiKvReadTags[s] : kTagKvKRead;
         tcfg.fa_kv_write_tags[s] = cb.fa_per_token_kv_write ? kMoeMultiKvWriteTags[s] : kTagKvKWrite;
+        tcfg.fa_kv_write_sub256_offs[s] = cb.fa_kv_write_sub256_offs[s];
     }
     tcfg.skip_start_barrier = cb.skip_start_barrier;
     tcfg.use_multi_proj = ctx.opt_multi_proj;
@@ -212,6 +220,13 @@ void fill_moe_attn_layer_cfg(const BackendContext& ctx, const MatchedLlmGraph& g
             tcfg.gdn_spk_layer_offset = rec_buf->offset_of(l.gdn_spk);
             tcfg.gdn_spv_layer_offset = rec_buf->offset_of(l.gdn_spv);
             tcfg.gdn_spgb_layer_offset = rec_buf->offset_of(l.gdn_spgb);
+        }
+    } else if (l.is_shortconv) {
+        bind_q(l.shortconv_in_proj, woff.sc_in_w, woff.sc_in_q, qs.sc_in_bits, qs.sc_in_sym_zp);
+        bind_q(l.shortconv_out_proj, woff.sc_out_w, woff.sc_out_q, qs.sc_out_bits, qs.sc_out_sym_zp);
+        woff.sc_conv_w = ao.sc_conv_w_off;
+        if (l.shortconv_states_all && rec_buf) {
+            tcfg.shortconv_state_layer_offset = rec_buf->offset_of(l.shortconv_states_all);
         }
     } else {
         bind_q(l.wq, woff.q_w, woff.q_q, qs.q_bits, qs.q_sym_zp);

@@ -20,6 +20,13 @@ CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const d
                         (static_cast<uint64_t>(config.gdn_fp32 ? 1u : 0u) << 57) ^
                         0x4D4F4547ULL ^ make_cb().replay_key; // "MOEG"
     plan_key ^= (static_cast<uint64_t>(compact.rows != 0) << 60);
+    for (uint32_t r = 0; r < g.M && r < GqaAttentionConfig::kMaxTagStreams; ++r) {
+        if (config.kv_w_sub256[r] != 0u) {
+            plan_key ^= (static_cast<uint64_t>(config.kv_w_sub256[r]) + (static_cast<uint64_t>(r) << 8)) *
+                        0xbf58476d1ce4e5b9ULL;
+            plan_key = (plan_key << 13) | (plan_key >> 51);
+        }
+    }
 
     CachedMoeOnChipPlan* plan = nullptr;
     auto it = ctx.moe_onchip_plans.find(plan_key);
@@ -54,9 +61,12 @@ CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const d
             cb0.fa_n_streams = g.M;
             cb0.fa_per_stream_kv_read = config.per_stream_read;
             cb0.fa_per_token_kv_write = config.cb_gather;
+            cb0.fa_kv_write_sub256_offs = config.kv_w_sub256;
             cb0.gdn_n_seqs = state.gdn_n_seqs;
             cb0.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
             cb0.gdn_rec_slot_stride = state.gdn_rec_slot_bytes;
+            cb0.shortconv_n_seqs = state.sc_n_seqs;
+            cb0.shortconv_slot_stride = state.sc_slot_bytes;
             const auto& l = g.layers[i];
             const auto& ao = aux.layers[i];
             const auto& mw = layers.moe_w[i];
@@ -165,7 +175,17 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
     const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
     const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
 
-    const GatherConfig config{kv_bucket, p2_tn, cb_gather, per_stream_read, gdn_fp32, score_bytes, guard_stride};
+    std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams> kv_w_sub256{};
+    for (uint32_t row = 0; row < g.M && row < GqaAttentionConfig::kMaxTagStreams; ++row) {
+        const uint64_t stream = ctx.host_kidxs_buf[row] / batch.max_seq;
+        const uint64_t cell = ctx.host_kidxs_buf[row] % batch.max_seq;
+        const uint64_t raw_w = batch.kv_buf->base_addr + stream * batch.kv_stream_bytes +
+                               cell * batch.first_fa->head_dim * 2ULL;
+        kv_w_sub256[row] = static_cast<uint16_t>(raw_w & 255ULL);
+    }
+
+    const GatherConfig config{kv_bucket, p2_tn, cb_gather, per_stream_read, gdn_fp32, score_bytes, guard_stride,
+                              kv_w_sub256};
     auto* plan = gather_plan(config, compact);
 
     const bool has_head = g.has_output_norm && g.has_lm_head;
@@ -287,7 +307,7 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
     const uint64_t addrs_hash =
         ctx.neuron_ion.device_addr() ^ (ctx.rope_mask_ion.device_addr() * 0x9e3779b97f4a7c15ULL) ^
         (ctx.logits_ion.device_addr() << 13) ^ (batch.kv_buf->base_addr << 3) ^
-        (gdn_conv4_run_base << 5) ^ (gdn_rec_run_base << 11) ^
+        (gdn_conv4_run_base << 5) ^ (gdn_rec_run_base << 11) ^ (sc_rec_run_base << 19) ^
         (wbuf0->base_addr << 17) ^ aux_base;
     auto fill_gather_req = [&](MultiFullnetRequest& req, bool use_live_kv) {
         req.reset_keep_capacity();
@@ -316,7 +336,7 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
                 const uint64_t stream = ctx.host_kidxs_buf[row] / batch.max_seq;
                 const uint64_t cell = ctx.host_kidxs_buf[row] % batch.max_seq;
                 const uint64_t write = use_live_kv
-                    ? (batch.kv_buf->base_addr + stream * batch.kv_stream_bytes + cell * batch.first_fa->head_dim * 2ULL)
+                    ? ((batch.kv_buf->base_addr + stream * batch.kv_stream_bytes + cell * batch.first_fa->head_dim * 2ULL) & ~255ULL)
                     : batch.kv_buf->base_addr;
                 req.inputs.push_back({write, make_tagged_addr(kMoeMultiKvWriteTags[row], 0), 0});
             }
@@ -324,7 +344,7 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
             const uint64_t stream = ctx.host_kidxs_buf[0] / batch.max_seq;
             const uint64_t cell = ctx.host_kidxs_buf[0] % batch.max_seq;
             const uint64_t write = use_live_kv
-                ? (batch.kv_buf->base_addr + stream * batch.kv_stream_bytes + cell * batch.first_fa->head_dim * 2ULL)
+                ? ((batch.kv_buf->base_addr + stream * batch.kv_stream_bytes + cell * batch.first_fa->head_dim * 2ULL) & ~255ULL)
                 : batch.kv_buf->base_addr;
             req.inputs.push_back({write, make_tagged_addr(kTagKvKWrite, 0), 0});
             req.inputs.push_back({write, make_tagged_addr(kTagKvVWrite, 0), 0});
@@ -333,6 +353,8 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
             req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
             req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
             state.bind_pending(req);
+        } else if (batch.n_shortconv_layers > 0 && state.has_shortconv_state) {
+            req.inputs.push_back({sc_rec_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
         }
         if (has_head) {
             req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
@@ -351,7 +373,7 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
         const uint64_t stream = ctx.host_kidxs_buf[row] / batch.max_seq;
         const uint64_t cell = ctx.host_kidxs_buf[row] % batch.max_seq;
         const uint64_t read = batch.kv_buf->base_addr + stream * batch.kv_stream_bytes;
-        const uint64_t write = read + cell * batch.first_fa->head_dim * 2ULL;
+        const uint64_t write = (read + cell * batch.first_fa->head_dim * 2ULL) & ~255ULL;
         if (!cb_gather) {
             patched_ok = patched_ok &&
                 plan->prepared_launch.patch_input_addr(plan->payload_kv_r_idx, read) &&

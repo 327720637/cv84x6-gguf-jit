@@ -76,7 +76,12 @@ enum LayerPatchSlot : uint32_t {
     kSlotGatedPleProj = 40,
     kSlotGatedPlePostNormW = 41,
     kSlotGatedPleInp = 42,
-    kSlotMax = kSlotGatedPleInp,
+    // Gated ShortConv projection & state slots
+    kSlotScInProj = 43,
+    kSlotScOutProj = 44,
+    kSlotScConvW = 45,
+    kSlotScConvState = 46,
+    kSlotMax = kSlotScConvState,
 };
 
 struct LayerQuantSpec {
@@ -118,10 +123,17 @@ struct LayerQuantSpec {
     uint32_t ple_proj_bits = 4;
     uint16_t ple_gate_sym_zp = 0;
     uint16_t ple_proj_sym_zp = 0;
+    // Gated ShortConv projections
+    bool is_shortconv = false;
+    uint32_t sc_in_bits = 4;
+    uint32_t sc_out_bits = 4;
+    uint16_t sc_in_sym_zp = 0;
+    uint16_t sc_out_sym_zp = 0;
 
     bool operator==(const LayerQuantSpec& o) const {
         return half_pair_slots == o.half_pair_slots &&
-               is_gdn == o.is_gdn && q_bits == o.q_bits && attn_gate_bits == o.attn_gate_bits &&
+               is_gdn == o.is_gdn && is_shortconv == o.is_shortconv &&
+               q_bits == o.q_bits && attn_gate_bits == o.attn_gate_bits &&
                k_bits == o.k_bits &&
                v_bits == o.v_bits && o_bits == o.o_bits && gate_bits == o.gate_bits &&
                up_bits == o.up_bits && down_bits == o.down_bits &&
@@ -136,7 +148,9 @@ struct LayerQuantSpec {
                z_sym_zp == o.z_sym_zp && alpha_sym_zp == o.alpha_sym_zp &&
                beta_sym_zp == o.beta_sym_zp && ssm_out_sym_zp == o.ssm_out_sym_zp &&
                ple_gate_bits == o.ple_gate_bits && ple_proj_bits == o.ple_proj_bits &&
-               ple_gate_sym_zp == o.ple_gate_sym_zp && ple_proj_sym_zp == o.ple_proj_sym_zp;
+               ple_gate_sym_zp == o.ple_gate_sym_zp && ple_proj_sym_zp == o.ple_proj_sym_zp &&
+               sc_in_bits == o.sc_in_bits && sc_out_bits == o.sc_out_bits &&
+               sc_in_sym_zp == o.sc_in_sym_zp && sc_out_sym_zp == o.sc_out_sym_zp;
     }
 };
 
@@ -176,6 +190,10 @@ struct LayerWeightOffsets {
     uint64_t ple_proj_w = 0, ple_proj_q = 0;
     uint64_t ple_post_norm_w = 0;  // F32 [hidden]
     uint64_t ple_inp_off = 0;      // Byte offset of layer slice inside kTagActNeuron
+    // Gated ShortConv weights
+    uint64_t sc_in_w = 0, sc_in_q = 0;
+    uint64_t sc_out_w = 0, sc_out_q = 0;
+    uint64_t sc_conv_w = 0;        // F32 [L_cache, hidden] (time-major in aux tag)
 };
 
 // Activation scratch offsets inside kTagActNeuron ION buffer (4096B aligned)
@@ -205,6 +223,8 @@ struct NeuronLayout {
     uint64_t ple_tok_embd = 0; // [M, n_layers * ple_dim] BF16 (host-gathered + scaled token embd)
     uint64_t ple_inp = 0;      // [M, n_layers * ple_dim] BF16 (projected + normed + ple_tok_embd)
     uint64_t ple_gate = 0;     // [M, ple_dim] BF16 (per-layer gated projection scratch)
+    // Gated ShortConv scratch (allocated only when allocate_shortconv == true)
+    uint64_t shortconv_bcx = 0; // [M, 3 * hidden_size] BF16
     // Decode Split-K FlashAttention partial scratch (allocated only when max_M <= 8 && n_kv_heads < 4)
     uint64_t fa_splitk = UINT64_MAX;
     uint64_t total_bytes = 0;
@@ -290,7 +310,16 @@ struct TransformerLayerConfig {
     uint64_t fa_kv_read_stream_stride = 0;
     uint8_t fa_kv_read_tags[GqaAttentionConfig::kMaxTagStreams] = {5, 5, 5, 5, 5, 5, 5, 5};
     uint8_t fa_kv_write_tags[GqaAttentionConfig::kMaxTagStreams] = {7, 7, 7, 7, 7, 7, 7, 7};
+    uint16_t fa_kv_write_sub256_offs[GqaAttentionConfig::kMaxTagStreams] = {0, 0, 0, 0, 0, 0, 0, 0};
     std::vector<KvWriteRun> fa_kv_write_runs;
+    // Gated ShortConv layer configuration (when is_shortconv == true)
+    bool is_shortconv = false;
+    bool shortconv_has_state = true;
+    uint32_t shortconv_kernel = 3;
+    uint32_t shortconv_n_seqs = 1;
+    uint8_t shortconv_conv_w_tag = 13;
+    uint64_t shortconv_state_layer_offset = 0;
+    uint64_t shortconv_state_slot_stride = 0;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
@@ -410,7 +439,8 @@ NeuronLayout plan_neuron_layout(uint32_t max_M, uint32_t hidden_size, uint32_t f
                                 bool allocate_gate_up = true,
                                 bool separate_attn_gate = false,
                                 uint32_t ple_dim = 0,
-                                uint32_t ple_n_layers = 0);
+                                uint32_t ple_n_layers = 0,
+                                bool allocate_shortconv = false);
 
 RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_bucket,
                                      bool causal_suffix = false, uint32_t index_streams = 0);

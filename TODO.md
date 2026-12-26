@@ -31,8 +31,8 @@
   - [x] 标准 LayerNorm（含可选 bias）/ RMSNorm + Post-Norm / Pre-Norm / Sandwich + 绝对位置嵌入 / RoPE / 双 RoPE SWA + Plain MLP / GLU / Split-GLU 纯拓扑识别
   - [x] 句向量 `CLS` / `MEAN` / `LAST` / `RANK` 池化 + L2 归一化零回退闭环与真机实测（`bge-m3-q8_0` `B=1..8` `62.65–101.77 vec/s`、`13.5×–22.8×` vs CPU、cos `0.999400`；`nomic-embed-text-v1.5.Q8_0` `B=1..8` `127.70–207.43 vec/s`、`13.6×–19.7×` vs CPU、cos `0.999390`；均 `fallback=0` 且 `1024 MiB` 投毒逐位一致）
 - [x] **首批高 ROI 通用 LLM/Hybrid/MoE 原语补齐**：
-  - [x] 门控短卷积原语（Gated `shortconv`，覆盖 LFM2 / LFM2-MoE / LFM3 等轻量混合架构，支持 1/2/4 核与多流 `n_seq` 状态复用；实测 `LFM2-1.2B-Q4_K_M` 4 核 `pp512=6610.18 t/s` `196.1×`、`tg128=120.16 t/s` `13.4×`、`B=4` `S_TG=119.78 t/s`、`|ΔPPL|=0.476%`、`fallback=0`、`1024 MiB` 投毒逐位一致）
-  - [x] 并行 Dense + Sparse MoE 双分支 FFN 融合原语（纯 DAG 拓扑自动识别，覆盖 Gemma 4 / MiniCPM5 / MiniCPM-V-4.7-1B 类并行双分支结构，1/2/4 核 `GDMA_gather` + Dense 通道通过 G2/G3 虚拟 NaN 投毒验证）
+  - [x] 门控短卷积原语（Gated `shortconv`，覆盖 LFM2 / LFM2-MoE / LFM3 等轻量与 MoE 混合架构，支持 1/2/4 核与多流 `n_seq` 状态复用；PR #52 实测 `LFM2-1.2B-Q4_K_M` 4 核 `pp512=6610.18 t/s`、`tg128=120.16 t/s`；PR #102 打通 `shortconv + MoE` 统一接线与 `head_dim=64` 256B 对齐子偏移 KV 写，实测 **`LFM2.5-24B-A2B-Q4_K_M`** 4 核 `pp512=1723.38 t/s`、`pp2048=1693.89 t/s`、`tg128=58.66 t/s`、`d=8192` `52.75 t/s`、`B=8 S_TG=114.33 t/s`、`-np 8 -cb` 同质/错峰异质零串扰、`ΔPPL=-2.17%`、`fallback=0`、`1/2/4-core` 与 `1024 MiB` 投毒逐字节一致）
+  - [x] 并行 Dense + Sparse MoE 双分支 FFN 融合原语与端到端多域执行器（PR #100：补齐 `pmoe_decode`/`pmoe_prefill`、`GGML_OP_MUL_MAT_ID src[3]` 专家输出缩放、MoE 广义 `GeGLU` 及 `emit_rmsnorm_4core` 双缓冲缩放修复；实测 **`Gemma-4-26B-A4B-it`** QAT `Q4_0` 峰值 ION `14.39 GiB`、`pp512=1217.68 t/s`、`tg128=41.60 t/s`、`d=2048` `36.25 t/s`、`B=8 S_TG=87.17 t/s`、`gemma4v` VQA 准确，及 **`Gemma-4-12B-it`** 零改动 `pp512=903.01 t/s`、`tg128=14.26 t/s`、`gemma4ua` 音频 `8–10 ms`，均 `fallback=0` 且 `1/2/4-core` 与 `1024 MiB` 投毒逐字节一致）
   - [x] **无权重输入归一化（`embd_norm`）+ 滑动窗口注意力（SWA）+ NoPE + 4-Norm + 缩放 `logit_softcap` 通用原语（PR #82）**：纯 DAG 拓扑支持 3:1 SWA+Full NoPE、独立 `attn_gate_w` 前置行裁剪、独立 `attn_post_norm_eps`/`ffn_post_norm_eps` 与 `logit_scale` 折叠 `softcap`；`Muse-Glimmer-1.5-30B-UD-Q4_K_XL` 单芯 4 核 `pp512=350.02–475.67 t/s`、`tg64=7.10–7.16 t/s`、`ΔPPL=-0.076%`、`fallback=0`、`1/2/4-core` 与 `1024 MiB` 投毒逐字节一致
 - [x] **双芯硬件 C2C AllReduce + 单发射整图融合 `TP=2` 与 Multi-Domain `PP=2`/`TP=2`（PR #79 + PR #84）**：通过 `RTLD_LOCAL` 安全的 `tpuRtSetupTopology`/`tpuRtGetTopologyV2` 探测、CDMA 硬件片间通信与单发射融合，消除双芯 `TP=2` Host AllReduce 同步开销（`ar_pct=0.0%`）；实测 `Qwen3.5-4B` `61.21 t/s`（`1.72×` vs 单芯 / `2.23×` vs `C2C=0`）、`Qwen3.8-27B` `11.26 t/s`（`1.86×`）、`Muse-Glimmer-1.5-30B` `13.30 t/s`（`1.86×`，`16`-对齐词表列切分）、`Qwen3.6-35B-A3B` `56.29 t/s`（`2.43×` vs `C2C=0`），全部 `|ΔPPL| <= 0.115%` 且 `1024 MiB` 双卡投毒逐字节一致
 
@@ -49,9 +49,9 @@
 
 | # | 模型大类 | 代表架构 / 能力 | 状态 | 备注 |
 |---|---|---|---|---|
-| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 (`0.6B/8B`) / MiniCPM5-1B·2B / Gemma-4-E2B·E4B / Muse-Glimmer-1.5-30B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、NoPE/4-Norm、MTP、`1/2/4-core` 绑核与双芯硬件 C2C `TP=2`（`1.86×`） |
-| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / OLMoE / MiniCPM-V-4.7-35B-A3B / MiniCPM5-15B-A2.5B / LFM2 | `[x]` | 1-Launch `GDMA_gather` + Dense/MoE 混排 + GDN/`shortconv` 环缓 + QSA/HC/0-ION Host PLE + MTP |
-| 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / MiniCPM-V-4.7-1B / Gemma-4 Vision / Qwen2.5-VL / Qwen3-VL | `[x]` | 1-Template 动态分辨率 ViT + 同网格 `B=4` 合批 + 非 RoPE ViT/Resampler |
+| 1 | Dense LLM | Llama 3.x / Qwen2.5 / Qwen3 (`0.6B/8B`) / MiniCPM5-1B·2B / Gemma-4 (`E2B/E4B/12B`) / Muse-Glimmer-1.5-30B | `[x]` | 全图融合 `fallback=0`，含 `B=1..8` 连续合批、0-ION PLE、NoPE/4-Norm、MTP、`1/2/4-core` 绑核与双芯硬件 C2C `TP=2`（`1.86×`） |
+| 2 | Sparse MoE & Hybrid SSM/GDN | Qwen3.5 / Qwen3.6-35B-A3B / Qwen4-35B-A3B / NemoChonk-95B / Gemma-4-26B-A4B / LFM2.5-24B-A2B / OLMoE / MiniCPM5-15B-A2.5B / LFM2 | `[x]` | 1-Launch `GDMA_gather` + 并行 Dense/MoE + GDN/`shortconv` 环缓 + QSA/HC/0-ION Host PLE + `TPU+VPP` 双堆 + MTP |
+| 3 | VLM 图像 / 视频多模态 | Qwen3.5-VL / Qwen3-VL-8B (3×DeepStack) / MiniCPM-V-4.7-1B / Gemma-4 (`E2B/E4B/26B-A4B`) Vision | `[x]` | 1-Template 动态分辨率 ViT + 多分支分段 `VitStack` & 3×DeepStack（PR #99）+ 同网格 `B=4` 合批 + 非 RoPE ViT/Resampler |
 | 4 | Embedding & Reranker | 因果型 Qwen3-Embedding/Reranker、WeMM-Omni；双向 BERT/BGE/ModernBERT/Nomic/Jina/EmbeddingGemma | `[x]` | 因果、多模态与双向 Encoder 均已实现 `fallback=0` 与实硅闭环 |
 | 5 | 音频 / ASR 多模态 & 声纹 | `Qwen3-ASR-1.7B` (`qwen3a`) + `CAM++` (`chatterbox_spkenc` / `funasr/campplus`) + Gemma-4 Audio | `[x]` | PR #80 已合入并真机闭环（`Qwen3-ASR` Enc `123×–138×` / `RTF 0.068–0.183`；`CAM++` 1-Launch `7.1×–50.4×`） |
 | 6 | 原生 TTS | LLM-TTS 声学 token 与解码管线 | `[ ]` | 排入 P0.3 |
@@ -96,6 +96,8 @@
 
 ### P2-C 后续重点扩展验证目标
 - [x] **`MiniMax-H3-Image`（文生图）与 `MiniMax-H3`（T2VA 音视频联合生成）**：基于零改动上游 `stable-diffusion.cpp`（`96eeca1`）完成 50L Qwen3-VL-32B TE + 50L DiT/FL2VA + 24L Image VAE / 36L Video VAE / BigVGAN Audio VAE 端到端 64GB EVB 实硅验证（PR #71），并完成 4 核扩展性与全 4 核 NPU 1D Audio VAE 深度加速（PR #76：BigVGAN Audio VAE `66.71 → 1.30–1.33 s` **`51.3×`**、`FusedViTBlock` 1-launch/层令 Image VAE `+57%` / Video VAE `-21.9%` 且稳态 4c **`3.39×`**、`BatchedMlpBlock` 令 T2VA FL2VA DiT 4c **`3.00×`** / 端到端 DGL **`1.60×–1.83×`**，详见 [`MODELS.md`](MODELS.md) 第 6.3–6.4 节）
+- [x] **`Qwen-Image-2.1-Turbo`（文生图 + 多图编辑 + 原生透明 RGBA）与 `Qwen3-VL-8B-Instruct`（PR #99）**：纯拓扑补齐 16× 因果 RGBA VAE 融合、前缀缓存 DiT K/V `CPY` 剥离与 `MultiAxisRope` 提前融合（`512²` DiT 稳态 `8.97 → 1.27 s/it` **`7.06×` 无损加速**、`PSNR=inf`），以及 3 层 `DeepStack` LLM + 多分支分段 ViT（`Qwen3-VL-8B` 单图编码 `1.26 s` 冷 / `0.83 s` 热，`65.5×` vs CPU）；实硅实现 32GB 等效常驻 `512²` 热启 **`17.71 s`**、16GB 等效 `--offload-to-cpu` 仅 **`4.91 GiB` ION**、图像编辑与 4 通道原生透明 RGBA 全通、SD 1.5 / Z-Image-Turbo 零回归（详见 [`MODELS.md`](MODELS.md) 第 3.7、6.5 节）
+- [ ] **已定位的 `sd_*` 多模态专项优化**：排查并修复 `Gemma-4-12B-it` `gemma4uv` 在默认 `cv84x6-sd` 融合路径下的视觉嵌入异常（当前 `CV84X6_NO_SD_FUSION=1` 可 100% 正常绕过），并按需补齐 `sd.cpp` 图像编辑内置 Qwen3-VL ViT 条件编码的 `VitStack` 融合加速
 
 ---
 

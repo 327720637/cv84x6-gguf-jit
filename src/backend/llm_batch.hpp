@@ -24,7 +24,9 @@ struct LlmBatch {
     BufferContext* rec_buf = nullptr;
     const MatchedLlmLayer* first_fa = nullptr;
     const MatchedLlmLayer* first_gdn = nullptr;
+    const MatchedLlmLayer* first_shortconv = nullptr;
     size_t n_gdn_layers = 0;
+    size_t n_shortconv_layers = 0;
     uint32_t gdn_conv_dim = 0;
     uint32_t max_seq = 0, n_kv_streams = 0;
     uint64_t kv_stream_bytes = 0;

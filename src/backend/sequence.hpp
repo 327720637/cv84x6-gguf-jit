@@ -30,9 +30,15 @@ struct RecurrentBatch {
     uint64_t gdn_spk_slot_bytes = 0;
     uint64_t gdn_spv_slot_bytes = 0;
     uint64_t gdn_spgb_slot_bytes = 0;
+    uint32_t sc_n_seqs = 1;
+    uint32_t sc_rs_head = 0;
+    uint64_t sc_slot_bytes = 0;
+    bool has_shortconv_state = false;
 
     bool prepare(BackendContext& ctx, BareRuntime* rt, BufferContext* rec_buf, const MatchedLlmGraph& g,
                  const MatchedLlmLayer* first_gdn, size_t n_gdn_layers, uint32_t gdn_conv_dim);
+    bool prepare_shortconv(BackendContext& ctx, BareRuntime* rt, BufferContext* rec_buf, const MatchedLlmGraph& g,
+                           const MatchedLlmLayer* first_shortconv, size_t n_shortconv_layers);
     void bind_pending(MultiFullnetRequest& req) const;
 };
 

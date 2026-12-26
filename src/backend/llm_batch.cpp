@@ -13,6 +13,10 @@ void LlmBatch::observe(const MatchedLlmLayer& l) {
         if (!first_gdn) first_gdn = &l;
         if (!rec_buf) rec_buf = find_buffer(l.gdn_ssm_states_all->buffer);
         gdn_conv_dim = static_cast<uint32_t>(l.gdn_conv_w->ne[1]);
+    } else if (l.is_shortconv) {
+        ++n_shortconv_layers;
+        if (!first_shortconv) first_shortconv = &l;
+        if (!rec_buf && l.shortconv_states_all) rec_buf = find_buffer(l.shortconv_states_all->buffer);
     } else {
         if (!first_fa) first_fa = &l;
         if (!kv_buf) kv_buf = find_buffer(l.k_cache->buffer);
@@ -21,7 +25,9 @@ void LlmBatch::observe(const MatchedLlmLayer& l) {
 
 bool LlmBatch::prepare_attention(BackendContext& ctx, const MatchedLlmGraph& g) {
     if (!first_fa || !kv_buf) return false;
+    if (n_gdn_layers > 0 && n_shortconv_layers > 0) return false;
     if (n_gdn_layers > 0 && (!rec_buf || !first_gdn)) return false;
+    if (n_shortconv_layers > 0 && (!first_shortconv || (first_shortconv->shortconv_states_all && !rec_buf))) return false;
 
     max_seq = static_cast<uint32_t>(first_fa->k_cache->ne[1]);
     n_kv_streams = static_cast<uint32_t>(std::max<int64_t>(1, first_fa->k_cache->ne[2]));
@@ -34,7 +40,7 @@ bool LlmBatch::prepare_attention(BackendContext& ctx, const MatchedLlmGraph& g) 
         if (kv_buf->kv_layouts.empty()) {
             const uint64_t total_kv_tensor_bytes = static_cast<uint64_t>(n_kv_streams) * kv_stream_bytes;
             for (const auto& l : g.layers) {
-                if (l.is_gdn) continue;
+                if (l.is_gdn || l.is_shortconv) continue;
                 for (const ggml_tensor* kt : {l.k_cache, l.v_cache}) {
                     if (!kt) continue;
                     const uint64_t boff = kv_buf->offset_of(kt);
@@ -151,7 +157,7 @@ void LlmBatch::mirror_attention_owned(BackendContext& dst_ctx, const LlmBatch& s
         if (kv_buf->kv_layouts.empty()) {
             const uint64_t total_kv_tensor_bytes = static_cast<uint64_t>(n_kv_streams) * kv_stream_bytes;
             for (const auto& l : g.layers) {
-                if (l.is_gdn) continue;
+                if (l.is_gdn || l.is_shortconv) continue;
                 for (const ggml_tensor* kt : {l.k_cache, l.v_cache}) {
                     if (!kt) continue;
                     const uint64_t boff = kv_buf->offset_of(kt);

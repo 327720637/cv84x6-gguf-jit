@@ -11,7 +11,7 @@ namespace cv84x6::backend {
 void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint32_t local_c0, double total_ms) {
     if (!state.gdn_is_replay && g.M == 1 && env_int("CV84X6_MOE_WATERFALL", 0) >= 2 && !ctx.probed_onchip && local_c0 >= 8u) {
         const uint64_t kv_read_base = batch.kv_buf->base_addr + (ctx.host_kidxs_buf[0] / batch.max_seq) * batch.kv_stream_bytes;
-        const uint64_t kv_write_base = kv_read_base + uint64_t(local_c0) * batch.first_fa->head_dim * 2ULL;
+        const uint64_t kv_write_base = (kv_read_base + uint64_t(local_c0) * batch.first_fa->head_dim * 2ULL) & ~255ULL;
         ctx.probed_onchip = true;
         auto bench_cmd = [&](const MultiCoreCmdBuffer& cbuf, const MultiFullnetRequest& base_req, int reps) -> double {
             detail::StaticProgram up = detail::StaticProgram::upload(*rt, cbuf, ctx.opt_mmap_ion);
@@ -39,6 +39,8 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
         if (batch.n_gdn_layers > 0) {
             brq.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
             brq.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+        } else if (batch.n_shortconv_layers > 0 && state.has_shortconv_state) {
+            brq.inputs.push_back({sc_rec_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
         }
         // A probe reruns lm_head with synthetic activations. Keep the
         // pending graph result intact until GGML materializes its logits.
@@ -168,7 +170,7 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
             size_t gdn_i = n_layers, fa_i = n_layers;
             for (size_t i = 0; i < n_layers; ++i) {
                 if (g.layers[i].is_gdn && gdn_i == n_layers) gdn_i = i;
-                if (!g.layers[i].is_gdn && fa_i == n_layers) fa_i = i;
+                if (!g.layers[i].is_gdn && !g.layers[i].is_shortconv && fa_i == n_layers) fa_i = i;
             }
             auto sub_pure = [&](double raw) { return std::max(0.0, raw - launch_ovh_us); };
             if (gdn_i < n_layers) {

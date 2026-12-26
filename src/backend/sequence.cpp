@@ -242,6 +242,88 @@ bool RecurrentBatch::prepare(BackendContext& ctx, BareRuntime* rt, BufferContext
     return true;
 }
 
+bool RecurrentBatch::prepare_shortconv(BackendContext& ctx, BareRuntime* rt, BufferContext* rec_buf,
+                                       const MatchedLlmGraph& g, const MatchedLlmLayer* first_shortconv,
+                                       size_t n_shortconv_layers) {
+    if (!n_shortconv_layers) return true;
+    if (!first_shortconv) return false;
+    sc_n_seqs = first_shortconv->shortconv_n_seqs;
+    sc_rs_head = first_shortconv->shortconv_rs_head;
+    if (!first_shortconv->shortconv_states_all) {
+        has_shortconv_state = false;
+        sc_slot_bytes = 0;
+        for (const auto& l : g.layers) {
+            if (!l.is_shortconv) continue;
+            if (l.shortconv_states_all != nullptr || l.shortconv_n_seqs != sc_n_seqs) return false;
+        }
+        return true;
+    }
+    if (!rec_buf) return false;
+    has_shortconv_state = true;
+    const uint32_t total_cells = static_cast<uint32_t>(std::max<int64_t>(1, first_shortconv->shortconv_states_all->ne[1]));
+    sc_slot_bytes = static_cast<uint64_t>(first_shortconv->shortconv_states_all->nb[1]);
+    if (!sc_n_seqs || sc_n_seqs > total_cells || sc_rs_head > total_cells - sc_n_seqs ||
+        (sc_slot_bytes % 256ULL) != 0ULL) {
+        return false;
+    }
+    for (const auto& l : g.layers) {
+        if (!l.is_shortconv) continue;
+        if (!l.shortconv_states_all ||
+            l.shortconv_states_all->buffer != first_shortconv->shortconv_states_all->buffer ||
+            l.shortconv_n_seqs != sc_n_seqs || l.shortconv_rs_head != sc_rs_head ||
+            static_cast<uint64_t>(l.shortconv_states_all->nb[1]) != sc_slot_bytes) {
+            return false;
+        }
+    }
+
+    uint32_t scopy_cnt = 0;
+    if (!first_shortconv->shortconv_rs_in_place && ctx.has_prestaged_scopy) {
+        scopy_cnt = static_cast<uint32_t>(ctx.host_scopy_buf.size());
+        ctx.has_prestaged_scopy = false;
+        if (scopy_cnt > total_cells) return false;
+    } else if (!first_shortconv->shortconv_rs_in_place && first_shortconv->shortconv_s_copy) {
+        if (first_shortconv->shortconv_s_copy->ne[0] < 0 ||
+            first_shortconv->shortconv_s_copy->ne[0] > static_cast<int64_t>(total_cells)) {
+            return false;
+        }
+        scopy_cnt = static_cast<uint32_t>(first_shortconv->shortconv_s_copy->ne[0]);
+        ctx.host_scopy_buf.resize(scopy_cnt);
+        if (scopy_cnt > 0 &&
+            !read_tensor_to_host(first_shortconv->shortconv_s_copy, ctx.host_scopy_buf.data(),
+                                 static_cast<size_t>(scopy_cnt) * sizeof(int32_t))) {
+            return false;
+        }
+    }
+
+    int32_t zero_row = first_shortconv->shortconv_rs_zero;
+    if (!scopy_cnt && zero_row < 0 && !first_shortconv->shortconv_s_copy && total_cells == 1u &&
+        !ctx.host_kidxs_buf.empty() && ctx.host_kidxs_buf[0] == 0) {
+        zero_row = 0;
+    }
+    if (scopy_cnt > 0 || zero_row >= 0) {
+        const detail::RecurrentMove move(total_cells, zero_row, sc_rs_head, ctx.host_scopy_buf.data(), scopy_cnt);
+        if (!move.writes.empty()) {
+            MultiCoreCmdBuffer mcmd(rt->topology());
+            mcmd.emit_all_cores_barrier(0x18);
+            for (const auto& l : g.layers) {
+                if (!l.is_shortconv || !l.shortconv_states_all) continue;
+                const uint64_t pitch = static_cast<uint64_t>(l.shortconv_states_all->nb[1]);
+                move.emit(mcmd, 4, rec_buf->offset_of(l.shortconv_states_all),
+                          rec_buf->ion.size(), pitch, pitch);
+            }
+            mcmd.emit_all_cores_barrier(0x19);
+            mcmd.finalize();
+            const auto program = detail::StaticProgram::upload(*rt, mcmd, ctx.opt_mmap_ion);
+            MultiFullnetRequest mreq;
+            mreq.inputs.push_back({rec_buf->ion.device_addr(), make_tagged_addr(4, 0), 0});
+            program.fill_request(mreq);
+            rt->launch_sync(mreq);
+            ctx.stats.multi_fullnet_launches++;
+        }
+    }
+    return true;
+}
+
 void RecurrentBatch::bind_pending(MultiFullnetRequest& req) const {
     if (!gdn_is_replay) return;
     auto bind = [&](uint8_t tag, uint64_t stride) {

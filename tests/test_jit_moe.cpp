@@ -101,6 +101,50 @@ TEST_CASE(moe_prefill_tag_rebasing_preserves_addresses_and_shape) {
         ASSERT_TRUE(!(initial == key(4096, gdn, false, false, true)));
     }
     ASSERT_TRUE(!(key(0, false, true, false, false) == key(4096, false, true, false, false)));
+    // ShortConv rebasing & 256B alignment & fa_kv_write_sub256_offs differentiation
+    {
+        auto sc_key = [](uint64_t delta, uint32_t sc_k) {
+            TransformerLayerConfig c;
+            c.is_shortconv = c.quant.is_shortconv = true;
+            c.shortconv_has_state = true;
+            c.shortconv_kernel = sc_k;
+            c.shortconv_n_seqs = 2;
+            c.shortconv_conv_w_tag = 13;
+            c.shortconv_state_slot_stride = 16384;
+            c.weights.attn_norm_w = delta;
+            c.weights.ffn_norm_w = delta + 256;
+            c.weights.sc_in_w = delta + 4096;
+            c.weights.sc_in_q = delta + 8192;
+            c.weights.sc_out_w = delta + 12288;
+            c.weights.sc_out_q = delta + 16384;
+            c.weights.sc_conv_w = delta * 2 + 512;
+            c.shortconv_state_layer_offset = delta + 1024;
+            MoeRouterConfig r;
+            r.tag_weight = 13;
+            r.offset_weight = delta * 2 + 128;
+            uint64_t conv = 0;
+            MoeProgramBases shifts;
+            const auto k = MoeProgramKey::attention(c, r, conv, shifts);
+            for (auto s : shifts.shift) {
+                ASSERT_EQ(s & 255ULL, 0ULL);
+            }
+            ASSERT_EQ(shifts.shift[kTagLayerWeights] + c.weights.sc_in_w, delta + 4096);
+            ASSERT_EQ(shifts.shift[13] + c.weights.sc_conv_w, delta * 2 + 512);
+            ASSERT_EQ(shifts.shift[kTagGdnConvState] + c.shortconv_state_layer_offset, delta + 1024);
+            return k;
+        };
+        ASSERT_TRUE(sc_key(0, 3) == sc_key(0x20000000ULL, 3));
+        ASSERT_TRUE(!(sc_key(0, 3) == sc_key(0, 4)));
+
+        TransformerLayerConfig fa_even, fa_odd;
+        fa_even.fa_kv_write_sub256_offs[0] = 0;
+        fa_odd.fa_kv_write_sub256_offs[0] = 128;
+        MoeRouterConfig r0, r1;
+        uint64_t c0 = 0, c1 = 0;
+        MoeProgramBases b0, b1;
+        ASSERT_TRUE(!(MoeProgramKey::attention(fa_even, r0, c0, b0) ==
+                      MoeProgramKey::attention(fa_odd, r1, c1, b1)));
+    }
     MoeFfnPrefillConfig shared;
     uint64_t shift = 0;
     auto k = MoeProgramKey::shared(shared, shift);

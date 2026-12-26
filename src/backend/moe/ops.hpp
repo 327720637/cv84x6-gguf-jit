@@ -18,11 +18,14 @@ struct MoeAttnCbParams {
     uint32_t fa_n_streams = 1;
     bool fa_per_stream_kv_read = false;
     bool fa_per_token_kv_write = false;
+    std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams> fa_kv_write_sub256_offs{};
     std::vector<KvWriteRun> fa_kv_write_runs;
     bool fa_causal_suffix = false;
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;
+    uint32_t shortconv_n_seqs = 1;
+    uint64_t shortconv_slot_stride = 0;
     bool skip_start_barrier = false;
 };
 

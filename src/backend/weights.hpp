@@ -37,6 +37,7 @@ struct RepackedTensorInfo {
 struct MoeAuxLayerOffsets {
     uint64_t gdn_conv_w_off = 0;
     uint64_t ple_conv_w_off = 0;
+    uint64_t sc_conv_w_off = 0;
     uint64_t gdn_alpha_bf16_off = 0;
     uint64_t gdn_beta_bf16_off = 0;
     uint64_t router_w_bf16_off = 0;

@@ -123,12 +123,16 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
     };
     for (const auto& l : g.layers) {
         mix((l.is_gdn ? 1u : 0u) | (l.is_moe ? 2u : 0u) | (l.ple.active ? 4u : 0u) |
-            (l.is_parallel_dense_moe ? 8u : 0u));
+            (l.is_parallel_dense_moe ? 8u : 0u) | (l.is_shortconv ? 16u : 0u));
         if (l.is_gdn) {
             mix_t(l.gdn_conv_w);
             mix_t(l.gdn_wbeta_alpha);
             mix_t(l.gdn_walpha);
             mix_t(l.gdn_wbeta);
+        }
+        if (l.is_shortconv) {
+            mix_t(l.shortconv_conv_w);
+            mix(l.shortconv_kernel);
         }
         if (l.ple.active) {
             mix_t(l.ple.ple_conv1d);
@@ -185,6 +189,9 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
         if (l.ple.active && l.ple.ple_conv1d != nullptr) {
             const size_t hc_dim = static_cast<size_t>(g.hc_mult) * g.hidden_size;
             o.ple_conv_w_off = reserve(static_cast<size_t>(l.ple.conv_kernel) * hc_dim * sizeof(float));
+        }
+        if (l.is_shortconv && l.shortconv_conv_w != nullptr) {
+            o.sc_conv_w_off = reserve(static_cast<size_t>(l.shortconv_kernel) * g.hidden_size * sizeof(float));
         }
         if (l.is_moe || l.is_parallel_dense_moe) {
             const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
@@ -251,6 +258,21 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
                 }
             }
             aux_ion.upload(tmaj.data(), tmaj.size() * sizeof(float), static_cast<size_t>(o.ple_conv_w_off));
+        }
+        if (l.is_shortconv && l.shortconv_conv_w != nullptr) {
+            const uint32_t K = l.shortconv_kernel;
+            const uint32_t H = g.hidden_size;
+            auto raw = fetch_tensor_as_f32_flat(l.shortconv_conv_w);
+            std::vector<float> tmaj(static_cast<size_t>(K) * H, 0.0f);
+            for (uint32_t c = 0; c < H; ++c) {
+                for (uint32_t k = 0; k < K; ++k) {
+                    const size_t src_idx = static_cast<size_t>(c) * K + k;
+                    if (src_idx < raw.size()) {
+                        tmaj[static_cast<size_t>(k) * H + c] = raw[src_idx];
+                    }
+                }
+            }
+            aux_ion.upload(tmaj.data(), tmaj.size() * sizeof(float), static_cast<size_t>(o.sc_conv_w_off));
         }
         if (l.is_moe || l.is_parallel_dense_moe) {
             const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;

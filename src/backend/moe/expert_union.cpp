@@ -20,6 +20,13 @@ CachedMoePrefillAttnPlan* MoeRequest::union_plan(const UnionConfig& config, cons
                         (static_cast<uint64_t>(config.device_topk) << 53) ^
                         0x4D4F4543ULL;
     plan_key ^= (static_cast<uint64_t>(compact.rows != 0) << 60);
+    for (uint32_t r = 0; r < g.M && r < GqaAttentionConfig::kMaxTagStreams; ++r) {
+        if (config.kv_w_sub256[r] != 0u) {
+            plan_key ^= (static_cast<uint64_t>(config.kv_w_sub256[r]) + (static_cast<uint64_t>(r) << 8)) *
+                        0xbf58476d1ce4e5b9ULL;
+            plan_key = (plan_key << 13) | (plan_key >> 51);
+        }
+    }
 
     CachedMoePrefillAttnPlan* plan = nullptr;
     auto it = ctx.moe_prefill_plans.find(plan_key);
@@ -59,9 +66,12 @@ CachedMoePrefillAttnPlan* MoeRequest::union_plan(const UnionConfig& config, cons
         cb.fa_n_streams = g.M;
         cb.fa_per_stream_kv_read = config.per_stream_read;
         cb.fa_per_token_kv_write = true;
+        cb.fa_kv_write_sub256_offs = config.kv_w_sub256;
         cb.gdn_n_seqs = (batch.n_gdn_layers > 0) ? state.gdn_n_seqs : 1u;
         cb.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
         cb.gdn_rec_slot_stride = state.gdn_rec_slot_bytes;
+        cb.shortconv_n_seqs = (batch.n_shortconv_layers > 0) ? state.sc_n_seqs : 1u;
+        cb.shortconv_slot_stride = state.sc_slot_bytes;
 
         for (size_t i = 0; i < n_layers; ++i) {
             MultiCoreCmdBuffer cmd(rt->topology());
@@ -143,8 +153,17 @@ ggml_status MoeRequest::union_decode() {
     const size_t route_bytes = device_topk ? weight_base + (weight_base - id_base) : id_base;
     const bool pair_cb = g.M <= 4u && !env_flag("CV84X6_MOE_NO_CB_PAIR");
 
+    std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams> kv_w_sub256{};
+    for (uint32_t s = 0; s < g.M && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+        const uint32_t strm = static_cast<uint32_t>(ctx.host_kidxs_buf[s] / batch.max_seq);
+        const uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[s] % batch.max_seq);
+        const uint64_t raw_w = batch.kv_buf->base_addr + static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
+                               static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
+        kv_w_sub256[s] = static_cast<uint16_t>(raw_w & 255ULL);
+    }
+
     const UnionConfig config{kv_bucket, per_stream_read, gdn_fp32, static_shexp, pair_cb, device_topk,
-                             id_base, weight_base};
+                             id_base, weight_base, kv_w_sub256};
     auto* plan = union_plan(config, compact);
     if (!plan) return GGML_STATUS_FAILED;
 
@@ -207,6 +226,10 @@ ggml_status MoeRequest::union_decode() {
         if (g.layers[li].is_gdn) {
             req.inputs.push_back({gdn_conv4_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
             req.inputs.push_back({gdn_rec_run_base, make_tagged_addr(kTagGdnRecState, 0), 0});
+        } else if (g.layers[li].is_shortconv) {
+            if (state.has_shortconv_state) {
+                req.inputs.push_back({sc_rec_run_base, make_tagged_addr(kTagGdnConvState, 0), 0});
+            }
         } else {
             if (per_stream_read) {
                 for (uint32_t s = 0; s < g.M; ++s) {
@@ -223,7 +246,7 @@ ggml_status MoeRequest::union_decode() {
                 uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[s] % batch.max_seq);
                 uint64_t w_shift = static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
                                    static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
-                req.inputs.push_back({batch.kv_buf->base_addr + w_shift,
+                req.inputs.push_back({(batch.kv_buf->base_addr + w_shift) & ~255ULL,
                                       make_tagged_addr(kMoeMultiKvWriteTags[s], 0), 0});
             }
         }

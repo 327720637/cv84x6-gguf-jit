@@ -188,7 +188,7 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
         const double dt = (do_prof || do_wf) ? (now_ms() - t0) : 0.0;
         if (do_prof) tp_attn0 += dt;
         if (do_wf) {
-            if (g.layers[0].is_gdn) { wf_gdn_ms += dt; ++wf_gdn_cnt; }
+            if (g.layers[0].is_gdn || g.layers[0].is_shortconv) { wf_gdn_ms += dt; ++wf_gdn_cnt; }
             else { wf_fa_ms += dt; ++wf_fa_cnt; }
         }
     }
@@ -360,7 +360,7 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
                     const double ta0 = now_ms();
                     submit(make_attn_req(i + 1u));
                     const double dta = now_ms() - ta0;
-                    if (g.layers[i + 1u].is_gdn) { wf_gdn_ms += dta; ++wf_gdn_cnt; }
+                    if (g.layers[i + 1u].is_gdn || g.layers[i + 1u].is_shortconv) { wf_gdn_ms += dta; ++wf_gdn_cnt; }
                     else { wf_fa_ms += dta; ++wf_fa_cnt; }
                 }
             } else if (i + 1u < n_layers) {
@@ -381,7 +381,7 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
                     const double ta0 = now_ms();
                     submit(make_attn_req(i + 1u));
                     const double dta = now_ms() - ta0;
-                    if (g.layers[i + 1u].is_gdn) { wf_gdn_ms += dta; ++wf_gdn_cnt; }
+                    if (g.layers[i + 1u].is_gdn || g.layers[i + 1u].is_shortconv) { wf_gdn_ms += dta; ++wf_gdn_cnt; }
                     else { wf_fa_ms += dta; ++wf_fa_cnt; }
                 }
             } else if (i + 1u < n_layers) {
