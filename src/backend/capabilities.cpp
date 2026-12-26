@@ -465,6 +465,21 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    k0 > 0 && s0 > 0 && p0 >= 0;
         }
 
+        case GGML_OP_POOL_2D: {
+            const int32_t pop = op_param_i32(op, 0);
+            const int32_t k0 = op_param_i32(op, 1);
+            const int32_t k1 = op_param_i32(op, 2);
+            const int32_t s0 = op_param_i32(op, 3);
+            const int32_t s1 = op_param_i32(op, 4);
+            const int32_t p0 = op_param_i32(op, 5);
+            const int32_t p1 = op_param_i32(op, 6);
+            return op->type == GGML_TYPE_F32 && op->src[0] &&
+                   (op->src[0]->type == GGML_TYPE_F32 || op->src[0]->type == GGML_TYPE_F16) &&
+                   (pop == static_cast<int32_t>(GGML_OP_POOL_AVG) ||
+                    pop == static_cast<int32_t>(GGML_OP_POOL_MAX)) &&
+                   k0 > 0 && k1 > 0 && s0 > 0 && s1 > 0 && p0 >= 0 && p1 >= 0;
+        }
+
         case GGML_OP_ARGMAX:
             return op->type == GGML_TYPE_I32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32;
 
@@ -606,7 +621,8 @@ bool cv84x6_dev_offload_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
         return false;
     }
     if (op->op == GGML_OP_FLASH_ATTN_EXT || op->op == GGML_OP_GATED_DELTA_NET ||
-        op->op == GGML_OP_GROUP_NORM || op->op == GGML_OP_UPSCALE) {
+        op->op == GGML_OP_GROUP_NORM || op->op == GGML_OP_UPSCALE ||
+        op->op == GGML_OP_POOL_1D || op->op == GGML_OP_POOL_2D) {
         return on_dev(op->src[0]) || on_dev(op->src[1]);
     }
     if (op->op == GGML_OP_GET_ROWS && !env_flag("CV84X6_NO_FUSED_GET_ROWS") &&

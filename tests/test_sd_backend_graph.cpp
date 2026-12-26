@@ -1854,6 +1854,105 @@ TEST_CASE(sd_causal_vae_conv_scale_bias_adaln_and_prefix_kv_cpy) {
     }
 }
 
+TEST_CASE(sd_conv2d_silu_pool2d_and_q8_conv) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    // 1. Conv2D(1x1, spatial M-sharded) + Bias + SiLU -> Pool2D(Max 5x5 s=1 p=2)
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t N = 1, IC = 32, OC = 32, H = 16, W = 16;
+        ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W, H, IC, N);
+        ggml_tensor* w = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 1, 1, IC, OC);
+        ggml_tensor* b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, OC, 1);
+        ggml_tensor* c = ggml_conv_2d_direct(ctx, w, x, 1, 1, 0, 0, 1, 1);
+        ggml_tensor* cb = ggml_add(ctx, c, b);
+        ggml_tensor* s = ggml_silu(ctx, cb);
+        ggml_tensor* out = ggml_pool_2d(ctx, s, GGML_OP_POOL_MAX, 5, 5, 1, 1, 2.0f, 2.0f);
+
+        auto xv = rand_vec(rng, N * IC * H * W, -1.0f, 1.0f);
+        auto wf = rand_vec(rng, OC * IC, -0.25f, 0.25f);
+        auto bv = rand_vec(rng, OC, -0.1f, 0.1f);
+        std::vector<ggml_fp16_t> wh(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = ggml_fp32_to_fp16(wf[i]);
+            wf[i] = ggml_fp16_to_fp32(wh[i]);
+        }
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}, {b, bv}}, {{w, wh}}, got);
+
+        auto conv_ref = cpu_ref_conv2d_nchw(xv, wf, bv.data(), N, IC, H, W, OC, 1, 1,
+                                            1, 1, 0, 0, 0, 0, 1, 1, nullptr, DiffusionActKind::Silu);
+        std::vector<float> ref(conv_ref.size(), -std::numeric_limits<float>::max());
+        for (uint32_t ch = 0; ch < OC; ++ch) {
+            for (uint32_t oy = 0; oy < H; ++oy) {
+                for (uint32_t ox = 0; ox < W; ++ox) {
+                    float best = -std::numeric_limits<float>::max();
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        const int iy = static_cast<int>(oy) + dy;
+                        if (iy < 0 || iy >= static_cast<int>(H)) continue;
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            const int ix = static_cast<int>(ox) + dx;
+                            if (ix < 0 || ix >= static_cast<int>(W)) continue;
+                            best = std::max(best, conv_ref[(ch * H + static_cast<uint32_t>(iy)) * W + static_cast<uint32_t>(ix)]);
+                        }
+                    }
+                    ref[(ch * H + oy) * W + ox] = best;
+                }
+            }
+        }
+        assert_close(ref, got, 5e-2f, "sd_conv2d_silu_pool2d");
+        ggml_free(ctx);
+    }
+
+    // 2. Q8_0 weight-first 1x1 NHWC Conv2D + Bias + SiLU (matches FusedConv2D DQ2 W8G32)
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t N = 1, IC = 32, OC = 32, H = 8, W = 8;
+        ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, W, H, IC, N);
+        ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, IC, OC);
+        ggml_tensor* b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, OC, 1);
+
+        ggml_tensor* nhwc = ggml_cont(ctx, ggml_permute(ctx, x, 1, 2, 0, 3));
+        ggml_tensor* x2 = ggml_reshape_2d(ctx, nhwc, IC, N * H * W);
+        ggml_tensor* mm = ggml_mul_mat(ctx, w, x2);
+        ggml_tensor* y4 = ggml_reshape_4d(ctx, mm, OC, W, H, N);
+        ggml_tensor* y_nchw = ggml_cont(ctx, ggml_permute(ctx, y4, 2, 0, 1, 3));
+        ggml_tensor* out = ggml_silu(ctx, ggml_add(ctx, y_nchw, b));
+
+        auto xv = rand_vec(rng, N * IC * H * W, -1.0f, 1.0f);
+        auto wf = rand_vec(rng, OC * IC, -0.25f, 0.25f);
+        auto bv = rand_vec(rng, OC, -0.1f, 0.1f);
+        std::vector<uint8_t> wq(ggml_nbytes(w));
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, wf.data(), wq.data(), 0, OC, IC, nullptr);
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(backend != nullptr);
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ASSERT_TRUE(wbuf != nullptr);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_tensor_set(w, wq.data(), 0, wq.size());
+        ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+        ggml_backend_tensor_set(b, bv.data(), 0, bv.size() * sizeof(float));
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+        ggml_build_forward_expand(gf, out);
+        ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+        std::vector<float> got(N * OC * H * W);
+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+        auto ref = cpu_ref_conv2d_nchw(xv, wf, bv.data(), N, IC, H, W, OC, 1, 1,
+                                       1, 1, 0, 0, 0, 0, 1, 1, nullptr, DiffusionActKind::Silu);
+        assert_close(ref, got, 6e-2f, "sd_q8_conv1x1_nhwc_silu");
+
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

@@ -258,6 +258,7 @@ struct LayoutTransform2dConfig {
     uint32_t H = 32;
     uint32_t W = 32;
     bool nchw_to_nhwc = true;        // True: [N,C,H,W] -> [N,H,W,C_pad]; False: reverse
+    DiffusionActKind post_act = DiffusionActKind::None; // Optional in-LMEM activation (on NHWC->NCHW)
 
     uint8_t tag_in = 4;
     uint8_t tag_out = 4;
