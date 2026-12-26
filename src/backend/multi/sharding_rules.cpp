@@ -20,20 +20,35 @@ bool contains_substr(const std::string& s, const char* sub) {
 
 } // namespace
 
+bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_ranks) {
+    if (n_ranks <= 1u || K <= 0 || (K % static_cast<int64_t>(n_ranks)) != 0) return false;
+    const int64_t blck = std::max<int64_t>(1, static_cast<int64_t>(ggml_blck_size(type)));
+    if ((K % blck) != 0) return false;
+    const int64_t k_sub = K / static_cast<int64_t>(n_ranks);
+    if ((k_sub % blck) == 0 || (k_sub % 32) != 0) return false;
+    // Full-block K-quants that unpack losslessly to single-plane group_size=32 DQ2
+    // (W4-g32 for Q4_K/IQ3_S, W8-g32 for Q5_K/Q6_K) can be sliced along K at any 32-element boundary.
+    return type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K ||
+           type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ3_S;
+}
+
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks) {
     if (n_ranks <= 1u || K <= 0 || (K % static_cast<int64_t>(n_ranks)) != 0) return false;
     const int64_t k_sub = K / static_cast<int64_t>(n_ranks);
     const int64_t blck = std::max<int64_t>(1, static_cast<int64_t>(ggml_blck_size(type)));
-    if ((k_sub % blck) != 0) return false;
-    if (ggml_is_quantized(type)) {
-        if ((k_sub % 32) != 0) return false;
-        if ((type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
-             type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) &&
-            (k_sub % 256) != 0) {
-            return false;
+    if ((K % blck) != 0) return false;
+    if ((k_sub % blck) == 0) {
+        if (ggml_is_quantized(type)) {
+            if ((k_sub % 32) != 0) return false;
+            if ((type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                 type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) &&
+                (k_sub % 256) != 0) {
+                return false;
+            }
         }
+        return true;
     }
-    return true;
+    return k_divisible_for_sub_block_row_split(type, K, n_ranks);
 }
 
 std::optional<uint32_t> parse_blk_layer_index(const char* name) {

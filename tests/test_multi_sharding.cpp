@@ -317,8 +317,28 @@ TEST_CASE(quad_chip_tp_sharding_and_pp_policy) {
                 TensorShardKind::RowSplit);
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q8_0, ne_exp_dn_small, 4, false, true) ==
                 TensorShardKind::RowSplit);
-    // K=512 / 4 = 128 is not Q4_K superblock-aligned (256), so safely falls back to Replicated.
+    // K=512 / 4 = 128 is 32-aligned for lossless sub-superblock DQ2 K-slice on Q4_K/Q5_K/Q6_K/IQ3_S,
+    // while Q3_K/IQ4_XS (split-plane only) and unaligned K/4 still fall back to Replicated.
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q4_K, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q4_K, 512, 4));
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q5_K, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q5_K, 512, 4));
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q6_K, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q6_K, 512, 4));
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_IQ3_S, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_IQ3_S, 512, 4));
+    ASSERT_TRUE(!k_divisible_for_sub_block_row_split(GGML_TYPE_Q4_K, 1024, 4));
+    ASSERT_TRUE(!k_divisible_for_sub_block_row_split(GGML_TYPE_Q5_K, 512, 2));
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q3_K, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_IQ4_XS, ne_exp_dn_small, 4, false, true) ==
+                TensorShardKind::Replicated);
+    const int64_t ne_exp_dn_unaligned[4] = {192, 2048, 256, 1};
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q5_K, ne_exp_dn_unaligned, 4, false, true) ==
                 TensorShardKind::Replicated);
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_qkv_gate.weight", GGML_TYPE_Q4_K, ne_qkvz, 4, false, true) ==
                 TensorShardKind::GdnQkvZSplit);

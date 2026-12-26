@@ -71,20 +71,25 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
             out_w_bytes = N * (K / 2u);
             break;
         case GGML_TYPE_IQ4_NL:
-            // The split-plane packer falls back to W8 for partial 256-element tiles.
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_IQ4_XS:
+            // Split-plane W5 requires K % 256 == 0; fall back to lossless W8-g32 for partial 256-element tiles.
             if (K % 256u != 0) {
                 out_bits = 8u;
                 out_w_bytes = N * K;
                 break;
             }
-            [[fallthrough]];
-        case GGML_TYPE_Q5_K:
-        case GGML_TYPE_IQ4_XS:
             out_bits = 5u;
             out_w_bytes = N * (K / 2u) + N * (K / 8u);
             break;
         case GGML_TYPE_Q3_K:
         case GGML_TYPE_Q6_K:
+            // Split-plane W6 requires K % 256 == 0; fall back to lossless W8-g32 for partial 256-element tiles.
+            if (K % 256u != 0) {
+                out_bits = 8u;
+                out_w_bytes = N * K;
+                break;
+            }
             out_bits = 6u;
             out_w_bytes = N * (K / 2u) + N * (K / 4u);
             break;
@@ -605,6 +610,324 @@ void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uin
         if (fold) finish_scale_group(*ctx, tensor);
     }
 #endif
+}
+
+void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs,
+                                    const std::vector<ggml_tensor*>& rank_views,
+                                    const uint8_t* raw_full,
+                                    ggml_type type,
+                                    uint32_t K_full,
+                                    uint32_t N,
+                                    uint32_t E) {
+    const size_t n_ranks = rank_bufs.size();
+    if (n_ranks == 0 || rank_views.size() != n_ranks || (K_full % n_ranks) != 0) {
+        throw std::invalid_argument("repack_and_upload_row_k_slices: invalid rank count or K");
+    }
+    GgmlType gt{};
+    if (!map_ggml_quant_type(type, gt)) {
+        throw std::invalid_argument("repack_and_upload_row_k_slices: unsupported quant type");
+    }
+    const uint32_t K_r = K_full / static_cast<uint32_t>(n_ranks);
+    size_t bs = 0, ts = 0;
+    ggml_type_block_info(gt, bs, ts);
+    if ((K_full % bs) != 0 || (K_r % 32u) != 0) {
+        throw std::invalid_argument("repack_and_upload_row_k_slices: unaligned K_full or K_r");
+    }
+    const size_t full_row_src_bytes = (static_cast<size_t>(K_full) / bs) * ts;
+    const size_t full_exp_src_bytes = static_cast<size_t>(N) * full_row_src_bytes;
+
+    // Single-plane lossless DQ2 unpack on full K (W4-g32 for Q4_K/IQ3_S, W8-g32 for Q5_K/Q6_K).
+    RepackOptions ropts;
+    ropts.compact_q5k = false;
+    ropts.compact_q6k = false;
+    ropts.compact_sym_scale = !env_flag("CV84X6_DISABLE_SYM_SCALE_2B");
+
+    struct RankLayout {
+        uint64_t base_off = 0;
+        size_t q_rel = 0;
+        size_t exp_stride = 0;
+        uint32_t bits = 0;
+        uint32_t gs = 0;
+        uint16_t sym_zp = 0;
+        bool use_sliced = false;
+        MoeSlicedWeightLayout sl{};
+        RepackedTensorInfo meta{};
+    };
+    std::vector<RankLayout> rls(n_ranks);
+    const bool want_lm = !env_flag("CV84X6_NO_MOE_LANE_MAJOR");
+    const uint32_t slice_mult =
+        (std::strstr(rank_views[0]->name, ".ffn_gate_up_exps.") != nullptr) ? (2u * kCoreNum) : kCoreNum;
+    for (size_t r = 0; r < n_ranks; ++r) {
+        auto& rl = rls[r];
+        size_t exp_w = 0, exp_q = 0, exp_tot = 0;
+        calc_repacked_layout(rank_views[r], exp_w, rl.q_rel, exp_q, rl.exp_stride, exp_tot, rl.bits, rl.gs);
+        rl.sym_zp = sym_zp_for_ggml_type(type);
+        rl.base_off = rank_bufs[r]->offset_of(rank_views[r]);
+        rl.meta.w_offset = rl.base_off;
+        rl.meta.q_offset = rl.base_off + rl.q_rel;
+        rl.meta.expert_stride = rl.exp_stride;
+        rl.meta.N = N;
+        rl.meta.K = K_r;
+        rl.meta.E = E;
+        rl.meta.weight_bits = rl.bits;
+        rl.meta.group_size = rl.gs;
+        rl.meta.sym_zp_bf16 = rl.sym_zp;
+        rl.meta.orig_type = type;
+        if (E > 1u) {
+            rl.use_sliced =
+#ifdef CV84X6_ENABLE_BMLIB
+                !rank_bufs[r]->needs_expert_stride &&
+#endif
+                !env_flag("CV84X6_MOE_HOST_ROUTE") &&
+                plan_moe_sliced_weight_layout(N, K_r, E, rl.bits, rl.gs, rl.sym_zp, rl.sl, want_lm, slice_mult);
+        }
+#ifndef CV84X6_ENABLE_BMLIB
+        rl.meta.host_packed_exps.resize(E);
+#endif
+    }
+
+    const uint32_t exp_bits = rls[0].bits;
+    const uint32_t exp_gs = rls[0].gs;
+    const uint16_t sym_zp = rls[0].sym_zp;
+    const size_t p0_full = (exp_bits == 8u) ? K_full : (K_full / 2u);
+    const size_t p0_r = (exp_bits == 8u) ? K_r : (K_r / 2u);
+    const size_t q_elem_b = (sym_zp != 0) ? sizeof(uint16_t) : sizeof(uint32_t);
+    const size_t ng_full = K_full / exp_gs;
+    const size_t ng_r = K_r / exp_gs;
+    const size_t q_row_full = ng_full * q_elem_b;
+    const size_t q_row_r = ng_r * q_elem_b;
+
+    auto extract_rank_slice = [&](const Dq2PackedWeight& full, uint32_t rows, size_t r,
+                                  uint8_t* dst_w, uint8_t* dst_q) {
+        if (full.weight_bits != exp_bits || full.group_size != exp_gs ||
+            full.plane1_k_bytes() != 0u || full.sym_zp_bf16 != sym_zp) {
+            throw std::logic_error("repack_and_upload_row_k_slices: repacked layout mismatch");
+        }
+        const uint8_t* w_src = full.weights.data();
+        const uint8_t* q_src = full.has_sym_scale_2b()
+                                   ? reinterpret_cast<const uint8_t*>(full.scale_bf16.data())
+                                   : reinterpret_cast<const uint8_t*>(full.scale_zp.data());
+        for (uint32_t row = 0; row < rows; ++row) {
+            std::memcpy(dst_w + static_cast<size_t>(row) * p0_r,
+                        w_src + static_cast<size_t>(row) * p0_full + r * p0_r, p0_r);
+            std::memcpy(dst_q + static_cast<size_t>(row) * q_row_r,
+                        q_src + static_cast<size_t>(row) * q_row_full + r * q_row_r, q_row_r);
+        }
+    };
+
+    if (E == 1u) {
+        const size_t row_out_b = p0_r + q_row_r;
+        const uint32_t chunk_rows = std::max<uint32_t>(
+            1u, std::min<uint32_t>(N, static_cast<uint32_t>(
+                                          (4ULL * 1024ULL * 1024ULL) /
+                                          std::max<size_t>(1u, row_out_b * n_ranks))));
+        const uint32_t tile_rows = std::max<uint32_t>(1u, (256u * 1024u) / std::max<uint32_t>(1u, K_full));
+        std::vector<std::vector<uint8_t>> w_chunks(n_ranks);
+        std::vector<std::vector<uint8_t>> q_chunks(n_ranks);
+        for (size_t r = 0; r < n_ranks; ++r) {
+            w_chunks[r].resize(static_cast<size_t>(chunk_rows) * p0_r);
+            q_chunks[r].resize(static_cast<size_t>(chunk_rows) * q_row_r);
+#ifndef CV84X6_ENABLE_BMLIB
+            auto& hp = rls[r].meta.host_packed_exps[0];
+            hp.N = N;
+            hp.K = K_r;
+            hp.group_size = exp_gs;
+            hp.weight_bits = exp_bits;
+            hp.sym_zp_bf16 = sym_zp;
+            hp.weights.resize(static_cast<size_t>(N) * p0_r);
+            if (sym_zp != 0) hp.scale_bf16.resize(static_cast<size_t>(N) * ng_r);
+            else hp.scale_zp.resize(static_cast<size_t>(N) * ng_r);
+#endif
+        }
+        for (uint32_t r0 = 0; r0 < N; r0 += chunk_rows) {
+            const uint32_t cur_rows = std::min(chunk_rows, N - r0);
+            const uint32_t tiles = div_up(cur_rows, tile_rows);
+            g_thread_pool().parallel_for(tiles, 1u, [&](size_t tb, size_t te) {
+                GgufTensorInfo info;
+                info.ndim = 2;
+                info.type = gt;
+                for (size_t ti = tb; ti < te; ++ti) {
+                    const uint32_t lr = static_cast<uint32_t>(ti) * tile_rows;
+                    const uint32_t nr = std::min(tile_rows, cur_rows - lr);
+                    info.shape = {nr, K_full};
+                    info.gguf_dims = {K_full, nr};
+                    info.nbytes = static_cast<size_t>(nr) * full_row_src_bytes;
+                    info.data = raw_full + static_cast<size_t>(r0 + lr) * full_row_src_bytes;
+                    const auto full = repack_tensor_to_dq2(info, ropts);
+                    for (size_t r = 0; r < n_ranks; ++r) {
+                        extract_rank_slice(full, nr, r,
+                                           w_chunks[r].data() + static_cast<size_t>(lr) * p0_r,
+                                           q_chunks[r].data() + static_cast<size_t>(lr) * q_row_r);
+                    }
+                }
+            }, detail::WorkerPool::host_workers());
+            for (size_t r = 0; r < n_ranks; ++r) {
+                rank_bufs[r]->write_raw(rls[r].base_off + static_cast<uint64_t>(r0) * p0_r,
+                                        w_chunks[r].data(), static_cast<size_t>(cur_rows) * p0_r);
+                rank_bufs[r]->write_raw(rls[r].base_off + rls[r].q_rel + static_cast<uint64_t>(r0) * q_row_r,
+                                        q_chunks[r].data(), static_cast<size_t>(cur_rows) * q_row_r);
+#ifndef CV84X6_ENABLE_BMLIB
+                auto& hp = rls[r].meta.host_packed_exps[0];
+                std::memcpy(hp.weights.data() + static_cast<size_t>(r0) * p0_r,
+                            w_chunks[r].data(), static_cast<size_t>(cur_rows) * p0_r);
+                if (sym_zp != 0) {
+                    std::memcpy(hp.scale_bf16.data() + static_cast<size_t>(r0) * ng_r,
+                                q_chunks[r].data(), static_cast<size_t>(cur_rows) * q_row_r);
+                } else {
+                    std::memcpy(hp.scale_zp.data() + static_cast<size_t>(r0) * ng_r,
+                                q_chunks[r].data(), static_cast<size_t>(cur_rows) * q_row_r);
+                }
+#endif
+            }
+        }
+    } else {
+        const uint32_t max_e_for_ram = static_cast<uint32_t>(
+            std::max<size_t>(1u, (12ULL * 1024ULL * 1024ULL) /
+                                     std::max<size_t>(1u, rls[0].exp_stride * n_ranks)));
+        const uint32_t chunk_e = std::min<uint32_t>(E, std::min<uint32_t>(16u, max_e_for_ram));
+        const bool all_sliced = rls[0].use_sliced;
+        if (all_sliced) {
+            const auto& sl0 = rls[0].sl;
+            std::vector<std::vector<uint8_t>> w0_chunks(n_ranks);
+            std::vector<std::vector<uint8_t>> q_chunks(n_ranks);
+            for (size_t r = 0; r < n_ranks; ++r) {
+                w0_chunks[r].assign(static_cast<size_t>(sl0.n_slices) * chunk_e * sl0.w0_exp_stride, 0);
+                q_chunks[r].assign(static_cast<size_t>(sl0.n_slices) * chunk_e * sl0.q_exp_stride, 0);
+            }
+            for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
+                const uint32_t cur_e = std::min(chunk_e, E - e0);
+                g_thread_pool().parallel_for(cur_e, 1u, [&](size_t lb, size_t le_end) {
+                    std::vector<uint8_t> w_tmp(static_cast<size_t>(N) * p0_r);
+                    std::vector<uint8_t> q_tmp(static_cast<size_t>(N) * q_row_r);
+                    for (size_t le = lb; le < le_end; ++le) {
+                        const uint32_t e = e0 + static_cast<uint32_t>(le);
+                        GgufTensorInfo info;
+                        info.name = rank_views[0]->name;
+                        info.ndim = 2;
+                        info.gguf_dims = {K_full, N};
+                        info.shape = {N, K_full};
+                        info.type = gt;
+                        info.nbytes = full_exp_src_bytes;
+                        info.data = raw_full + static_cast<size_t>(e) * full_exp_src_bytes;
+                        const auto full = repack_tensor_to_dq2(info, ropts);
+                        for (size_t r = 0; r < n_ranks; ++r) {
+                            extract_rank_slice(full, N, r, w_tmp.data(), q_tmp.data());
+                            const auto& sl = rls[r].sl;
+                            for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                                uint8_t* w0_dst = w0_chunks[r].data() +
+                                                  (static_cast<size_t>(s) * cur_e + le) * sl.w0_exp_stride;
+                                uint8_t* q_dst = q_chunks[r].data() +
+                                                 (static_cast<size_t>(s) * cur_e + le) * sl.q_exp_stride;
+                                if (sl.lane_major) {
+                                    scatter_rows_lane_major(w0_dst,
+                                                            w_tmp.data() + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                                            0, sl.slice_n, sl.slice_n, sl.p0_kb);
+                                    scatter_rows_lane_major(q_dst,
+                                                            q_tmp.data() + static_cast<size_t>(s) * sl.q_exp_stride,
+                                                            0, sl.slice_n, sl.slice_n,
+                                                            static_cast<size_t>(sl.ng) * sl.q_elem_bytes);
+                                } else {
+                                    std::memcpy(w0_dst, w_tmp.data() + static_cast<size_t>(s) * sl.w0_exp_stride,
+                                                sl.w0_exp_stride);
+                                    std::memcpy(q_dst, q_tmp.data() + static_cast<size_t>(s) * sl.q_exp_stride,
+                                                sl.q_exp_stride);
+                                }
+                            }
+#ifndef CV84X6_ENABLE_BMLIB
+                            auto& hp = rls[r].meta.host_packed_exps[e];
+                            hp.N = N;
+                            hp.K = K_r;
+                            hp.group_size = exp_gs;
+                            hp.weight_bits = exp_bits;
+                            hp.sym_zp_bf16 = sym_zp;
+                            hp.weights = w_tmp;
+                            if (sym_zp != 0) {
+                                hp.scale_bf16.resize(static_cast<size_t>(N) * ng_r);
+                                std::memcpy(hp.scale_bf16.data(), q_tmp.data(), q_tmp.size());
+                            } else {
+                                hp.scale_zp.resize(static_cast<size_t>(N) * ng_r);
+                                std::memcpy(hp.scale_zp.data(), q_tmp.data(), q_tmp.size());
+                            }
+#endif
+                        }
+                    }
+                }, detail::WorkerPool::host_workers());
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    const auto& sl = rls[r].sl;
+                    for (uint32_t s = 0; s < sl.n_slices; ++s) {
+                        rank_bufs[r]->write_raw(
+                            rls[r].base_off + sl.w0_base + static_cast<uint64_t>(s) * sl.w0_slice_stride +
+                                static_cast<uint64_t>(e0) * sl.w0_exp_stride,
+                            w0_chunks[r].data() + static_cast<size_t>(s) * cur_e * sl.w0_exp_stride,
+                            static_cast<size_t>(cur_e) * sl.w0_exp_stride);
+                        rank_bufs[r]->write_raw(
+                            rls[r].base_off + sl.q_base + static_cast<uint64_t>(s) * sl.q_slice_stride +
+                                static_cast<uint64_t>(e0) * sl.q_exp_stride,
+                            q_chunks[r].data() + static_cast<size_t>(s) * cur_e * sl.q_exp_stride,
+                            static_cast<size_t>(cur_e) * sl.q_exp_stride);
+                    }
+                }
+            }
+            for (size_t r = 0; r < n_ranks; ++r) {
+                rls[r].sl.w0_base += rls[r].base_off;
+                rls[r].sl.q_base += rls[r].base_off;
+                rls[r].meta.moe_sliced = rls[r].sl;
+            }
+        } else {
+            std::vector<std::vector<uint8_t>> chunk_bufs(n_ranks);
+            for (size_t r = 0; r < n_ranks; ++r) {
+                chunk_bufs[r].assign(static_cast<size_t>(chunk_e) * rls[r].exp_stride, 0);
+            }
+            for (uint32_t e0 = 0; e0 < E; e0 += chunk_e) {
+                const uint32_t cur_e = std::min(chunk_e, E - e0);
+                g_thread_pool().parallel_for(cur_e, 1u, [&](size_t lb, size_t le_end) {
+                    for (size_t le = lb; le < le_end; ++le) {
+                        const uint32_t e = e0 + static_cast<uint32_t>(le);
+                        GgufTensorInfo info;
+                        info.name = rank_views[0]->name;
+                        info.ndim = 2;
+                        info.gguf_dims = {K_full, N};
+                        info.shape = {N, K_full};
+                        info.type = gt;
+                        info.nbytes = full_exp_src_bytes;
+                        info.data = raw_full + static_cast<size_t>(e) * full_exp_src_bytes;
+                        const auto full = repack_tensor_to_dq2(info, ropts);
+                        for (size_t r = 0; r < n_ranks; ++r) {
+                            uint8_t* dst = chunk_bufs[r].data() + static_cast<size_t>(le) * rls[r].exp_stride;
+                            extract_rank_slice(full, N, r, dst, dst + rls[r].q_rel);
+#ifndef CV84X6_ENABLE_BMLIB
+                            auto& hp = rls[r].meta.host_packed_exps[e];
+                            hp.N = N;
+                            hp.K = K_r;
+                            hp.group_size = exp_gs;
+                            hp.weight_bits = exp_bits;
+                            hp.sym_zp_bf16 = sym_zp;
+                            hp.weights.assign(dst, dst + static_cast<size_t>(N) * p0_r);
+                            if (sym_zp != 0) {
+                                hp.scale_bf16.resize(static_cast<size_t>(N) * ng_r);
+                                std::memcpy(hp.scale_bf16.data(), dst + rls[r].q_rel,
+                                            static_cast<size_t>(N) * q_row_r);
+                            } else {
+                                hp.scale_zp.resize(static_cast<size_t>(N) * ng_r);
+                                std::memcpy(hp.scale_zp.data(), dst + rls[r].q_rel,
+                                            static_cast<size_t>(N) * q_row_r);
+                            }
+#endif
+                        }
+                    }
+                }, detail::WorkerPool::host_workers());
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    rank_bufs[r]->write_raw(rls[r].base_off + static_cast<uint64_t>(e0) * rls[r].exp_stride,
+                                            chunk_bufs[r].data(), static_cast<size_t>(cur_e) * rls[r].exp_stride);
+                }
+            }
+        }
+    }
+
+    for (size_t r = 0; r < n_ranks; ++r) {
+        std::lock_guard<std::mutex> lk(rank_bufs[r]->mu);
+        rank_bufs[r]->repacked_map[rls[r].base_off] = std::move(rls[r].meta);
+    }
 }
 
 #ifdef CV84X6_ENABLE_BMLIB

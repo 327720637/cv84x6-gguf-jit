@@ -22,6 +22,7 @@ std::optional<uint32_t> parse_blk_layer_index(const char* name);
 std::optional<uint32_t> parse_cache_layer_index(const char* name);
 bool is_nextn_tensor_name(const char* name);
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
+bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
 
 enum class TensorShardKind : uint8_t {
     Replicated = 0,        // Identical full copy on every rank (norms, routers, biases)
@@ -79,6 +80,7 @@ struct MultiTensorPlacement {
     uint32_t gdn_k_dim = 0;  // Valid for GdnQkvSplit / GdnConvSplit
     uint32_t gdn_v_dim = 0;
     uint32_t gdn_ratio = 1;  // >1 for GDN V-head tensors (vh = rep * num_k_heads + kh)
+    uint32_t kv_group_rep = 1; // >1 when n_kv_heads < n_ranks (rank r owns KV slice r / kv_group_rep)
     std::vector<uint64_t> rank_off;      // Byte offset inside rank_bufs[r] (UINT64_MAX if absent)
     std::vector<size_t> rank_alloc_size; // Allocated bytes inside rank_bufs[r]
     std::vector<ggml_tensor> rank_views; // Synthetic ggml_tensor descriptors bound to rank_bufs[r]
