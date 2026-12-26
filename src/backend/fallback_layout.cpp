@@ -1006,6 +1006,71 @@ ggml_status pool_1d_fallback(const ggml_tensor* node) {
     return GGML_STATUS_SUCCESS;
 }
 
+ggml_status pool_2d_fallback(const ggml_tensor* node) {
+    if (!node || !node->src[0] || node->type != GGML_TYPE_F32) return unsupported_fallback(node);
+    const ggml_tensor* src_t = node->src[0];
+    if (src_t->type != GGML_TYPE_F32 && src_t->type != GGML_TYPE_F16) return unsupported_fallback(node);
+    const int32_t pop = op_param_i32(node, 0);
+    const int32_t k0 = op_param_i32(node, 1);
+    const int32_t k1 = op_param_i32(node, 2);
+    const int32_t s0 = op_param_i32(node, 3);
+    const int32_t s1 = op_param_i32(node, 4);
+    const int32_t p0 = op_param_i32(node, 5);
+    const int32_t p1 = op_param_i32(node, 6);
+    if ((pop != static_cast<int32_t>(GGML_OP_POOL_AVG) &&
+         pop != static_cast<int32_t>(GGML_OP_POOL_MAX)) ||
+        k0 <= 0 || k1 <= 0 || s0 <= 0 || s1 <= 0 || p0 < 0 || p1 < 0) {
+        return unsupported_fallback(node);
+    }
+
+    const auto src = fetch_tensor_as_f32_flat(src_t);
+    const int64_t iw = src_t->ne[0];
+    const int64_t ih = src_t->ne[1];
+    const int64_t ow = node->ne[0];
+    const int64_t oh = node->ne[1];
+    const int64_t planes = node->ne[2] * node->ne[3];
+    const size_t in_plane = static_cast<size_t>(ih * iw);
+    const size_t out_plane = static_cast<size_t>(oh * ow);
+    std::vector<float> out(static_cast<size_t>(planes) * out_plane, 0.0f);
+    const bool is_avg = (pop == static_cast<int32_t>(GGML_OP_POOL_AVG));
+    const float inv_ka = 1.0f / static_cast<float>(k0 * k1);
+
+    auto run_planes = [&](size_t pb, size_t pe) {
+        for (size_t pl = pb; pl < pe; ++pl) {
+            const float* sp = src.data() + pl * in_plane;
+            float* dp = out.data() + pl * out_plane;
+            for (int64_t oy = 0; oy < oh; ++oy) {
+                const int64_t iy0 = oy * s1 - p1;
+                const int64_t ky_lo = std::max<int64_t>(0, -iy0);
+                const int64_t ky_hi = std::min<int64_t>(k1, ih - iy0);
+                float* drow = dp + static_cast<size_t>(oy * ow);
+                for (int64_t ox = 0; ox < ow; ++ox) {
+                    const int64_t ix0 = ox * s0 - p0;
+                    const int64_t kx_lo = std::max<int64_t>(0, -ix0);
+                    const int64_t kx_hi = std::min<int64_t>(k0, iw - ix0);
+                    float res = is_avg ? 0.0f : -std::numeric_limits<float>::max();
+                    for (int64_t ky = ky_lo; ky < ky_hi; ++ky) {
+                        const float* srow = sp + static_cast<size_t>((iy0 + ky) * iw);
+                        for (int64_t kx = kx_lo; kx < kx_hi; ++kx) {
+                            const float v = srow[ix0 + kx];
+                            if (is_avg) res += v * inv_ka;
+                            else res = std::max(res, v);
+                        }
+                    }
+                    drow[ox] = res;
+                }
+            }
+        }
+    };
+    if (planes >= 8 && static_cast<size_t>(planes) * out_plane * static_cast<size_t>(k0 * k1) >= 65536u) {
+        g_thread_pool().parallel_for(static_cast<size_t>(planes), 4u, run_planes, detail::WorkerPool::host_workers());
+    } else {
+        run_planes(0u, static_cast<size_t>(planes));
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
 ggml_status upscale_fallback(const ggml_tensor* node) {
     if (!supports_bilinear(node)) return unsupported_fallback(node);
     auto src = fetch_tensor_as_f32_flat(node->src[0]);

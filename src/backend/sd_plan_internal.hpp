@@ -75,6 +75,7 @@ struct SegmentPlanner {
     void match_activation_or_snake_1d(int i, const ggml_tensor* n);
     void match_conv_transpose_1d(int i, const ggml_tensor* n);
     void match_conv(int i, const ggml_tensor* n);
+    void match_conv1x1_nhwc(int i, const ggml_tensor* n);
     void match_group_norm(int i, const ggml_tensor* n);
     void match_upscale(int i, const ggml_tensor* n);
     void match_adaln(int i, const ggml_tensor* n);

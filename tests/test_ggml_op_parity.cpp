@@ -523,6 +523,17 @@ void convolution(Suite& s) {
     s.reject("POOL_1D unsupported bf16", [](Fixture& f) {
         return ggml_pool_1d(f.ctx, f.values(GGML_TYPE_BF16, 12, 2), GGML_OP_POOL_AVG, 3, 2, 0);
     });
+    for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16}) {
+        s.check(std::string("POOL_2D avg ") + ggml_type_name(type), [=](Fixture& f) {
+            return ggml_pool_2d(f.ctx, f.values(type, 9, 7, 4, 2, 3), GGML_OP_POOL_AVG, 3, 2, 2, 2, 1.0f, 0.0f);
+        });
+        s.check(std::string("POOL_2D max ") + ggml_type_name(type), [=](Fixture& f) {
+            return ggml_pool_2d(f.ctx, f.values(type, 11, 9, 4, 2, 7), GGML_OP_POOL_MAX, 5, 5, 1, 1, 2.0f, 2.0f);
+        });
+    }
+    s.reject("POOL_2D unsupported bf16", [](Fixture& f) {
+        return ggml_pool_2d(f.ctx, f.values(GGML_TYPE_BF16, 8, 8, 2, 1), GGML_OP_POOL_MAX, 3, 3, 1, 1, 1.0f, 1.0f);
+    });
     for (int width = 2; width <= 8; ++width) {
         s.check("SSM_CONV width " + std::to_string(width), [=](Fixture& f) {
             return ggml_ssm_conv(f.ctx, f.values(GGML_TYPE_F32, 12, 5, 2), f.values(GGML_TYPE_F32, width, 5));
