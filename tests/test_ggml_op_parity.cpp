@@ -534,9 +534,9 @@ void convolution(Suite& s) {
     s.reject("POOL_2D unsupported bf16", [](Fixture& f) {
         return ggml_pool_2d(f.ctx, f.values(GGML_TYPE_BF16, 8, 8, 2, 1), GGML_OP_POOL_MAX, 3, 3, 1, 1, 1.0f, 1.0f);
     });
-    for (int width = 2; width <= 8; ++width) {
+    for (int width : {2, 3, 4, 5, 6, 7, 8, 9, 15}) {
         s.check("SSM_CONV width " + std::to_string(width), [=](Fixture& f) {
-            return ggml_ssm_conv(f.ctx, f.values(GGML_TYPE_F32, 12, 5, 2), f.values(GGML_TYPE_F32, width, 5));
+            return ggml_ssm_conv(f.ctx, f.values(GGML_TYPE_F32, 20, 5, 2), f.values(GGML_TYPE_F32, width, 5));
         });
     }
 }

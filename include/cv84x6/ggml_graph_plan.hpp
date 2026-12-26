@@ -1098,6 +1098,237 @@ bool match_cross_kv_graph(const ggml_cgraph* cgraph, MatchedCrossKvGraph& out);
 bool match_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedEncDecDecoderGraph& out);
 
 // ============================================================================
+// Pure-DAG Macaron Conformer Audio Encoder Plan
+// (Conv2D/DW Subsampling Stem -> N x [Half-FFN1 + QK-Norm/RoPE Self-Attn
+//  + GLU-DepthwiseConv1D-Affine-SiLU + Half-FFN2] -> RMSNorm -> Linear Bridge)
+// ============================================================================
+
+struct MatchedConformerStemStage {
+    const ggml_tensor* weight = nullptr; // [KW, KH, IC, OC] or [KW, KH, 1, C] (DW)
+    const ggml_tensor* bias = nullptr;   // Optional [OC] or [1, 1, OC, 1] F32
+    bool is_depthwise = false;
+    uint32_t kw = 0;
+    uint32_t kh = 0;
+    uint32_t in_channels = 0;
+    uint32_t out_channels = 0;
+    uint32_t in_w = 0;
+    uint32_t in_h = 0;
+    uint32_t out_w = 0;
+    uint32_t out_h = 0;
+    uint32_t stride_w = 1;
+    uint32_t stride_h = 1;
+    uint32_t pad_w = 0;
+    uint32_t pad_h = 0;
+    uint32_t dil_w = 1;
+    uint32_t dil_h = 1;
+    bool has_silu = false;
+    bool has_relu = false;
+};
+
+struct MatchedConformerFfn {
+    const ggml_tensor* norm_w = nullptr;
+    float norm_eps = 1e-6f;
+    const ggml_tensor* gate_w = nullptr;
+    const ggml_tensor* gate_b = nullptr;
+    const ggml_tensor* up_w = nullptr;
+    const ggml_tensor* up_b = nullptr;
+    const ggml_tensor* down_w = nullptr;
+    const ggml_tensor* down_b = nullptr;
+    uint32_t ffn_size = 0;
+    float res_scale = 0.5f;
+};
+
+struct MatchedConformerLayer {
+    MatchedConformerFfn ffn1;
+
+    // Self-Attention (optional QK-Norm + RoPE)
+    const ggml_tensor* attn_norm_w = nullptr;
+    float attn_norm_eps = 1e-6f;
+    const ggml_tensor* q_w = nullptr;
+    const ggml_tensor* q_b = nullptr;
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
+    const ggml_tensor* o_w = nullptr;
+    const ggml_tensor* o_b = nullptr;
+    const ggml_tensor* q_norm_w = nullptr;
+    const ggml_tensor* k_norm_w = nullptr;
+    float qk_norm_eps = 1e-6f;
+    bool has_rope = false;
+    RopeOpSpec rope;
+    float attn_scale = 0.0f;
+
+    // Conformer Conv Module: RMSNorm -> PW1 -> SplitGLU(sigmoid) -> DWConv1D -> Affine -> SiLU -> PW2
+    const ggml_tensor* conv_norm_pre_w = nullptr;
+    float conv_norm_pre_eps = 1e-6f;
+    const ggml_tensor* conv_pw1_w = nullptr;
+    const ggml_tensor* conv_pw1_b = nullptr;
+    const ggml_tensor* conv_dw_w = nullptr;   // [kernel_size, H] F32
+    const ggml_tensor* conv_dw_b = nullptr;   // [H] F32
+    uint32_t conv_kernel_size = 9;
+    uint32_t conv_pad_left = 4;
+    uint32_t conv_pad_right = 4;
+    const ggml_tensor* conv_bn_w = nullptr;   // [H] F32
+    const ggml_tensor* conv_bn_b = nullptr;   // [H] F32
+    const ggml_tensor* conv_pw2_w = nullptr;
+    const ggml_tensor* conv_pw2_b = nullptr;
+
+    MatchedConformerFfn ffn2;
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedConformerEncoderGraph {
+    const ggml_tensor* input_tensor = nullptr; // [T_mel, n_mel] F32 (before transpose)
+    const ggml_tensor* pos_tensor = nullptr;   // [S] I32 (RoPE positions)
+    uint32_t raw_frames = 0;
+    uint32_t n_mel = 0;
+
+    std::vector<MatchedConformerStemStage> stem_stages;
+    const ggml_tensor* pre_enc_out_w = nullptr;
+    const ggml_tensor* pre_enc_out_b = nullptr;
+
+    uint32_t S = 0;
+    uint32_t hidden_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    bool uses_flash_attn = true;
+
+    std::vector<MatchedConformerLayer> layers;
+
+    const ggml_tensor* post_norm_w = nullptr;
+    float post_norm_eps = 1e-6f;
+    const ggml_tensor* out_proj_w = nullptr;
+    const ggml_tensor* out_proj_b = nullptr;
+    uint32_t out_dim = 0;
+
+    const ggml_tensor* output_tensor = nullptr;
+    uint64_t structural_hash = 0;
+};
+
+// ============================================================================
+// Pure-DAG RMSNorm + RoPE + QK-Norm Cross-Attention Enc-Dec Decoder Plan
+// (GQA Self-Attention with SET_ROWS KV cache + Inline-Cross-KV MHA/GQA
+//  Cross-Attention with optional QK-Norm + SwiGLU FFN + Output Head)
+// ============================================================================
+
+struct MatchedRopeEncDecLayer {
+    // Self-Attention
+    const ggml_tensor* self_norm_w = nullptr;
+    float self_norm_eps = 1e-6f;
+    const ggml_tensor* self_q_w = nullptr;
+    const ggml_tensor* self_q_b = nullptr;
+    const ggml_tensor* self_k_w = nullptr;
+    const ggml_tensor* self_k_b = nullptr;
+    const ggml_tensor* self_v_w = nullptr;
+    const ggml_tensor* self_v_b = nullptr;
+    const ggml_tensor* self_o_w = nullptr;
+    const ggml_tensor* self_o_b = nullptr;
+    const ggml_tensor* self_q_norm_w = nullptr;
+    const ggml_tensor* self_k_norm_w = nullptr;
+    float self_qk_norm_eps = 1e-6f;
+    bool self_has_rope = true;
+    RopeOpSpec self_rope;
+    float self_attn_scale = 0.0f;
+    const ggml_tensor* self_k_cache = nullptr;
+    const ggml_tensor* self_v_cache = nullptr;
+    const ggml_tensor* self_k_cache_view = nullptr;
+    const ggml_tensor* self_k_idxs = nullptr;
+    const ggml_tensor* self_v_idxs = nullptr;
+    const ggml_tensor* self_kq_mask = nullptr;
+
+    // Cross-Attention (inline K/V from embd_enc, optional QK-Norm, no RoPE)
+    const ggml_tensor* cross_norm_w = nullptr;
+    float cross_norm_eps = 1e-6f;
+    const ggml_tensor* cross_q_w = nullptr;
+    const ggml_tensor* cross_q_b = nullptr;
+    const ggml_tensor* cross_k_w = nullptr;
+    const ggml_tensor* cross_k_b = nullptr;
+    const ggml_tensor* cross_v_w = nullptr;
+    const ggml_tensor* cross_v_b = nullptr;
+    const ggml_tensor* cross_o_w = nullptr;
+    const ggml_tensor* cross_o_b = nullptr;
+    const ggml_tensor* cross_q_norm_w = nullptr;
+    const ggml_tensor* cross_k_norm_w = nullptr;
+    float cross_qk_norm_eps = 1e-6f;
+    float cross_attn_scale = 0.0f;
+    const ggml_tensor* cross_kq_mask = nullptr;
+
+    // SwiGLU FFN
+    const ggml_tensor* ffn_norm_w = nullptr;
+    float ffn_norm_eps = 1e-6f;
+    const ggml_tensor* ffn_gate_w = nullptr;
+    const ggml_tensor* ffn_gate_b = nullptr;
+    const ggml_tensor* ffn_up_w = nullptr;
+    const ggml_tensor* ffn_up_b = nullptr;
+    const ggml_tensor* ffn_down_w = nullptr;
+    const ggml_tensor* ffn_down_b = nullptr;
+    uint32_t ffn_size = 0;
+
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedRopeEncDecDecoderGraph {
+    const ggml_tensor* tok_embd_w = nullptr;
+    const ggml_tensor* tok_ids = nullptr;        // Optional I32 [M]
+    const ggml_tensor* input_embd = nullptr;     // Layer 0 input [H, M] F32
+    const ggml_tensor* embd_enc = nullptr;       // Encoder hidden [H, n_enc] F32
+    const ggml_tensor* inp_pos = nullptr;        // I32 [M]
+    const ggml_tensor* inp_out_ids = nullptr;    // Optional I32 [n_outputs]
+
+    uint32_t M = 0;
+    uint32_t n_outputs = 0;
+    uint32_t n_enc = 0;
+    uint32_t n_kv = 0;
+    uint32_t max_seq = 0;
+    uint32_t hidden_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t n_cross_heads = 0;
+    uint32_t n_cross_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t vocab_size = 0;
+    bool uses_flash_attn = true;
+
+    std::vector<MatchedRopeEncDecLayer> layers;
+
+    const ggml_tensor* output_norm_w = nullptr;
+    float output_norm_eps = 1e-6f;
+    const ggml_tensor* result_norm_tensor = nullptr;
+    const ggml_tensor* lm_head_w = nullptr;
+    const ggml_tensor* lm_head_b = nullptr;
+    const ggml_tensor* logits_tensor = nullptr;
+
+    int last_node_idx = -1;
+    uint64_t structural_hash = 0;
+};
+
+struct MatchedStftMelGraph {
+    const ggml_tensor* inp_samples = nullptr; // [N_samples] F32 (or strided view base)
+    const ggml_tensor* frames_view = nullptr; // VIEW [frame_size, n_frames] with hop stride
+    const ggml_tensor* inp_dft = nullptr;     // [frame_size, 2 * n_fft_bins] F32
+    const ggml_tensor* inp_filters = nullptr; // [n_fft_bins, n_mel] F32
+    const ggml_tensor* output_tensor = nullptr;
+
+    uint32_t frame_size = 0;
+    uint32_t n_frames = 0;
+    uint32_t hop_length = 0;
+    uint32_t n_fft_bins = 0;
+    uint32_t n_mel = 0;
+    float scale = 1.0f;
+    float bias = 0.0f;
+    bool has_clamp = false;
+    float clamp_min = 0.0f;
+    float clamp_max = 0.0f;
+
+    uint64_t structural_hash = 0;
+};
+
+bool match_stft_mel_graph(const ggml_cgraph* cgraph, MatchedStftMelGraph& out);
+bool match_conformer_encoder_graph(const ggml_cgraph* cgraph, MatchedConformerEncoderGraph& out);
+bool match_rope_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedRopeEncDecDecoderGraph& out);
+
+// ============================================================================
 // Pure-DAG 2D-BN-ResNet + Context-Gated Dense TDNN + StatsPool Encoder Plan
 // (Generic 2D-BN-ResNet frontend -> Strided Conv1D -> Dense Context-Gated
 //  Dilated TDNN blocks -> Mean/Std StatsPool -> Linear+BN1D head)

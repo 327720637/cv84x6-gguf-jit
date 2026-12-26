@@ -932,7 +932,502 @@ TEST_CASE(dag_matcher_conv1d_encoder_cross_decoder) {
     }
 }
 
+TEST_CASE(dag_matcher_conformer_encoder_and_rope_encdec_decoder) {
+    const size_t mem_sz = 32u * 1024u * 1024u;
+    std::vector<uint8_t> mem(mem_sz);
+
+    // Conformer Encoder (5-stage Conv2D/DW stem + 2 layers: FFN1 + QK-Norm/NeoX-RoPE Attn + DWConv k=9 + FFN2)
+    for (bool use_fa : {true, false}) {
+        ggml_init_params p{mem_sz, mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+
+        const int T_raw = 64, F_mel = 128, C_stem = 64, H = 256, FFN = 512, n_head = 4, d_head = 64, out_dim = 192;
+        const int dw_k = 9, dw_pad = 4;
+        const float eps = 2.44140625e-10f;
+
+        auto* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_raw, F_mel);
+        auto* cur = ggml_cont(ctx, ggml_transpose(ctx, inp));
+        auto* w0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 3, 1, C_stem);
+        auto* b0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, C_stem, 1);
+        cur = ggml_silu(ctx, ggml_add(ctx, ggml_conv_2d(ctx, w0, cur, 2, 2, 1, 1, 1, 1), b0));
+        for (int s = 0; s < 2; ++s) {
+            auto* wdw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 3, 1, C_stem);
+            auto* bdw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, C_stem, 1);
+            auto* wpw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, C_stem, C_stem);
+            auto* bpw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, C_stem, 1);
+            cur = ggml_add(ctx, ggml_conv_2d_dw_direct(ctx, wdw, cur, 2, 2, 1, 1, 1, 1), bdw);
+            cur = ggml_silu(ctx, ggml_add(ctx, ggml_conv_2d(ctx, wpw, cur, 1, 1, 0, 0, 1, 1), bpw));
+        }
+        cur = ggml_cont(ctx, ggml_permute(ctx, cur, 0, 2, 1, 3));
+        cur = ggml_reshape_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
+        auto* pre_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, cur->ne[0], H);
+        auto* pre_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        cur = ggml_add(ctx, ggml_mul_mat(ctx, pre_w, cur), pre_b);
+
+        const int64_t n_pos = cur->ne[1];
+        auto* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_pos);
+
+        auto build_ffn_half = [&](ggml_tensor* x_in) {
+            auto* nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* uw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, FFN);
+            auto* ub = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, FFN);
+            auto* gw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, FFN);
+            auto* gb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, FFN);
+            auto* dw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, FFN, H);
+            auto* db = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* xn = ggml_mul(ctx, ggml_rms_norm(ctx, x_in, eps), nw);
+            auto* u = ggml_add(ctx, ggml_mul_mat(ctx, uw, xn), ub);
+            auto* g = ggml_add(ctx, ggml_mul_mat(ctx, gw, xn), gb);
+            auto* m = ggml_swiglu_split(ctx, g, u);
+            auto* d = ggml_add(ctx, ggml_mul_mat(ctx, dw, m), db);
+            return ggml_add(ctx, x_in, ggml_scale(ctx, d, 0.5f));
+        };
+
+        for (int il = 0; il < 2; ++il) {
+            cur = build_ffn_half(cur);
+
+            auto* ln1w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* qw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+            auto* kw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+            auto* vw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+            auto* ow = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+            auto* ob = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+            auto* knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+            auto* x = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), ln1w);
+            auto* q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, qw, x), d_head, n_head, n_pos);
+            auto* k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, kw, x), d_head, n_head, n_pos);
+            auto* v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, vw, x), d_head, n_head, n_pos);
+            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, eps), qnw);
+            k = ggml_mul(ctx, ggml_rms_norm(ctx, k, eps), knw);
+            q = ggml_rope_ext(ctx, q, pos, nullptr, d_head, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(ctx, k, pos, nullptr, d_head, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            auto* qp = ggml_permute(ctx, q, 0, 2, 1, 3);
+            ggml_tensor* ao = nullptr;
+            if (use_fa) {
+                auto* kp = ggml_permute(ctx, ggml_cast(ctx, k, GGML_TYPE_F16), 0, 2, 1, 3);
+                auto* vp = ggml_permute(ctx, ggml_cast(ctx, v, GGML_TYPE_F16), 0, 2, 1, 3);
+                ao = ggml_reshape_2d(ctx, ggml_flash_attn_ext(ctx, qp, kp, vp, nullptr, 1.0f / std::sqrt((float)d_head), 0.0f, 0.0f), H, n_pos);
+            } else {
+                auto* kp = ggml_permute(ctx, k, 0, 2, 1, 3);
+                auto* vp = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));
+                auto* kq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, kp, qp), nullptr, 1.0f / std::sqrt((float)d_head), 0.0f);
+                ao = ggml_cont_2d(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, vp, kq), 0, 2, 1, 3), H, n_pos);
+            }
+            cur = ggml_add(ctx, cur, ggml_add(ctx, ggml_mul_mat(ctx, ow, ao), ob));
+
+            auto* cnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* pw1w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, 2 * H);
+            auto* pw1b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * H);
+            auto* dww = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, dw_k, H);
+            auto* dwb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* bnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* bnb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* pw2w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+            auto* pw2b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* cx = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), cnw);
+            cx = ggml_add(ctx, ggml_mul_mat(ctx, pw1w, cx), pw1b);
+            auto* val = ggml_view_2d(ctx, cx, H, cx->ne[1], cx->nb[1], 0);
+            auto* gate = ggml_view_2d(ctx, cx, H, cx->ne[1], cx->nb[1], H * cx->nb[0]);
+            cx = ggml_mul(ctx, val, ggml_sigmoid(ctx, gate));
+            cx = ggml_cont(ctx, ggml_transpose(ctx, cx));
+            cx = ggml_pad_ext(ctx, cx, dw_pad, dw_pad, 0, 0, 0, 0, 0, 0);
+            cx = ggml_ssm_conv(ctx, cx, dww);
+            cx = ggml_add(ctx, cx, dwb);
+            cx = ggml_add(ctx, ggml_mul(ctx, cx, bnw), bnb);
+            cx = ggml_silu(ctx, cx);
+            cx = ggml_add(ctx, ggml_mul_mat(ctx, pw2w, cx), pw2b);
+            cur = ggml_add(ctx, cur, cx);
+
+            cur = build_ffn_half(cur);
+        }
+        auto* post_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        auto* fc_w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, out_dim);
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), post_w);
+        cur = ggml_mul_mat(ctx, fc_w, cur);
+        ggml_build_forward_expand(gf, cur);
+
+        MatchedConformerEncoderGraph mc;
+        ASSERT_TRUE(match_conformer_encoder_graph(gf, mc));
+        ASSERT_EQ(mc.stem_stages.size(), 5u);
+        ASSERT_TRUE(!mc.stem_stages[0].is_depthwise);
+        ASSERT_TRUE(mc.stem_stages[1].is_depthwise);
+        ASSERT_TRUE(mc.stem_stages[3].is_depthwise);
+        ASSERT_EQ(mc.layers.size(), 2u);
+        ASSERT_EQ(mc.S, static_cast<uint32_t>(n_pos));
+        ASSERT_EQ(mc.hidden_size, static_cast<uint32_t>(H));
+        ASSERT_EQ(mc.n_heads, static_cast<uint32_t>(n_head));
+        ASSERT_EQ(mc.head_dim, static_cast<uint32_t>(d_head));
+        ASSERT_EQ(mc.out_dim, static_cast<uint32_t>(out_dim));
+        ASSERT_EQ(mc.layers[0].conv_kernel_size, 9u);
+        ASSERT_EQ(mc.uses_flash_attn, use_fa);
+        ggml_free(ctx);
+    }
+
+    // RMSNorm + RoPE + QK-Norm GQA Self-Attn + Inline QK-Norm Cross-Attn + SwiGLU FFN Decoder
+    for (bool use_fa : {true, false}) {
+        for (bool use_out_ids : {false, true}) {
+            ggml_init_params p{mem_sz, mem.data(), true};
+            ggml_context* ctx = ggml_init(p);
+            ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+
+            const int H = 256, FFN = 512, n_head = 4, n_head_kv = 2, d_head = 64;
+            const int n_vocab = 1024, max_seq = 128, n_kv = 64, n_enc = 16;
+            const int M = use_out_ids ? 4 : 1;
+            const float eps = 2.44140625e-10f;
+            const float kq_scale = 1.0f / std::sqrt(static_cast<float>(d_head));
+
+            auto* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_vocab);
+            auto* tok_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+            auto* embd_enc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, n_enc);
+            auto* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+            auto* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+            auto* self_mask = ggml_new_tensor_4d(ctx, use_fa ? GGML_TYPE_F16 : GGML_TYPE_F32, n_kv, M, 1, 1);
+            auto* cross_mask = ggml_new_tensor_4d(ctx, use_fa ? GGML_TYPE_F16 : GGML_TYPE_F32, n_enc, M, 1, 1);
+            auto* out_ids = use_out_ids ? ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1) : nullptr;
+
+            auto* inpL = ggml_get_rows(ctx, tok_embd, tok_ids);
+            for (int il = 0; il < 2; ++il) {
+                auto* k_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_head_kv * d_head, max_seq);
+                auto* v_cache = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, n_head_kv * d_head, max_seq);
+                auto* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                auto* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+                auto* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_head_kv * d_head);
+                auto* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, n_head_kv * d_head);
+                auto* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+                auto* qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+                auto* knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+
+                auto* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, eps), anw);
+                auto* Q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, cur), d_head, n_head, M);
+                auto* K = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, cur), d_head, n_head_kv, M);
+                auto* V = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, cur), d_head, n_head_kv, M);
+                Q = ggml_rope_ext(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, Q, eps), qnw),
+                                  inp_pos, nullptr, d_head, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                K = ggml_rope_ext(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, K, eps), knw),
+                                  inp_pos, nullptr, d_head, GGML_ROPE_TYPE_NEOX, 0, 10000.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, ggml_reshape_2d(ctx, K, n_head_kv * d_head, M), k_idxs));
+                ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, ggml_reshape_2d(ctx, V, n_head_kv * d_head, M), k_idxs));
+
+                auto* qp = ggml_permute(ctx, Q, 0, 2, 1, 3);
+                auto* kv_k = ggml_view_3d(ctx, k_cache, d_head, n_kv, n_head_kv, k_cache->nb[1], d_head * 2, 0);
+                auto* kv_v = ggml_view_3d(ctx, v_cache, d_head, n_kv, n_head_kv, v_cache->nb[1], d_head * 2, 0);
+                if (use_fa) {
+                    cur = ggml_reshape_2d(ctx, ggml_flash_attn_ext(ctx, qp, kv_k, kv_v, self_mask, kq_scale, 0.0f, 0.0f), H, M);
+                } else {
+                    auto* kq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, kv_k, qp), self_mask, kq_scale, 0.0f);
+                    auto* vt = ggml_cont(ctx, ggml_transpose(ctx, kv_v));
+                    cur = ggml_cont_2d(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, vt, kq), 0, 2, 1, 3), H, M);
+                }
+                auto* inpCA = ggml_add(ctx, ggml_mul_mat(ctx, wo, cur), inpL);
+
+                auto* canw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                auto* cwq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+                auto* cwk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+                auto* cwv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+                auto* cwo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, H);
+                auto* cqnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+                auto* cknw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+                cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpCA, eps), canw);
+                auto* CQ = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, cwq, cur), d_head, n_head, M), eps), cqnw);
+                auto* CK = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, cwk, embd_enc), d_head, n_head, n_enc), eps), cknw);
+                auto* CV = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, cwv, embd_enc), d_head, n_head, n_enc);
+                auto* cqp = ggml_permute(ctx, CQ, 0, 2, 1, 3);
+                if (use_fa) {
+                    auto* ckp = ggml_permute(ctx, ggml_cast(ctx, CK, GGML_TYPE_F16), 0, 2, 1, 3);
+                    auto* cvp = ggml_permute(ctx, ggml_cast(ctx, CV, GGML_TYPE_F16), 0, 2, 1, 3);
+                    cur = ggml_reshape_2d(ctx, ggml_flash_attn_ext(ctx, cqp, ckp, cvp, cross_mask, kq_scale, 0.0f, 0.0f), H, M);
+                } else {
+                    auto* ckp = ggml_permute(ctx, CK, 0, 2, 1, 3);
+                    auto* cvp = ggml_cont(ctx, ggml_permute(ctx, CV, 1, 2, 0, 3));
+                    auto* ckq = ggml_soft_max_ext(ctx, ggml_mul_mat(ctx, ckp, cqp), cross_mask, kq_scale, 0.0f);
+                    cur = ggml_cont_2d(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, cvp, ckq), 0, 2, 1, 3), H, M);
+                }
+                cur = ggml_mul_mat(ctx, cwo, cur);
+                if (il == 1 && out_ids) {
+                    cur = ggml_get_rows(ctx, cur, out_ids);
+                    inpCA = ggml_get_rows(ctx, inpCA, out_ids);
+                }
+                auto* ffn_inp = ggml_add(ctx, cur, inpCA);
+
+                auto* fnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+                auto* fgw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, FFN);
+                auto* fuw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, FFN);
+                auto* fdw = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, FFN, H);
+                cur = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, eps), fnw);
+                cur = ggml_mul_mat(ctx, fdw, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, fgw, cur), ggml_mul_mat(ctx, fuw, cur)));
+                inpL = ggml_add(ctx, cur, ffn_inp);
+            }
+            auto* onw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* rn = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, eps), onw);
+            auto* logits = ggml_mul_mat(ctx, tok_embd, rn);
+            ggml_build_forward_expand(gf, logits);
+
+            MatchedRopeEncDecDecoderGraph md;
+            ASSERT_TRUE(match_rope_encdec_decoder_graph(gf, md));
+            ASSERT_EQ(md.layers.size(), 2u);
+            ASSERT_EQ(md.M, static_cast<uint32_t>(M));
+            ASSERT_EQ(md.n_outputs, use_out_ids ? 1u : static_cast<uint32_t>(M));
+            ASSERT_EQ(md.n_enc, static_cast<uint32_t>(n_enc));
+            ASSERT_EQ(md.n_heads, static_cast<uint32_t>(n_head));
+            ASSERT_EQ(md.n_kv_heads, static_cast<uint32_t>(n_head_kv));
+            ASSERT_EQ(md.n_cross_heads, static_cast<uint32_t>(n_head));
+            ASSERT_EQ(md.head_dim, static_cast<uint32_t>(d_head));
+            ASSERT_EQ(md.vocab_size, static_cast<uint32_t>(n_vocab));
+            ASSERT_EQ(md.uses_flash_attn, use_fa);
+            ASSERT_TRUE(md.embd_enc == embd_enc);
+            ASSERT_TRUE(md.tok_embd_w == tok_embd);
+            ASSERT_TRUE(md.layers[0].self_q_norm_w != nullptr);
+            ASSERT_TRUE(md.layers[0].cross_q_norm_w != nullptr);
+            ggml_free(ctx);
+        }
+    }
+
+    // Negative counterexamples: must reject graphs missing Conformer conv / cross-attn
+    {
+        ggml_init_params p{mem_sz, mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 1024, false);
+        auto* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 64, 8);
+        auto* w = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, 64, 64);
+        auto* y = ggml_mul_mat(ctx, w, x);
+        ggml_build_forward_expand(gf, y);
+        MatchedConformerEncoderGraph mc;
+        MatchedRopeEncDecDecoderGraph md;
+        MatchedStftMelGraph ms;
+        ASSERT_TRUE(!match_conformer_encoder_graph(gf, mc));
+        ASSERT_TRUE(!match_rope_encdec_decoder_graph(gf, md));
+        ASSERT_TRUE(!match_stft_mel_graph(gf, ms));
+        ggml_free(ctx);
+    }
+
+    // STFT-Mel pure-topology DAG matcher
+    {
+        ggml_init_params p{mem_sz, mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 1024, false);
+        const int frame_size = 64, hop = 32, n_frames = 16, n_fft = 33, n_mel = 16;
+        auto* inp_samples = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_frames - 1) * hop + frame_size);
+        auto* inp_dft = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, frame_size, 2 * n_fft);
+        auto* inp_filters = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_fft, n_mel);
+        auto* cur = ggml_cont(ctx, ggml_view_2d(ctx, inp_samples, frame_size, n_frames, hop * sizeof(float), 0));
+        cur = ggml_mul_mat(ctx, inp_dft, cur);
+        cur = ggml_sqr(ctx, cur);
+        cur = ggml_add(ctx,
+                       ggml_view_2d(ctx, cur, n_fft, n_frames, cur->nb[1], 0),
+                       ggml_view_2d(ctx, cur, n_fft, n_frames, cur->nb[1], n_fft * sizeof(float)));
+        cur = ggml_mul_mat(ctx, cur, inp_filters);
+        cur = ggml_scale_bias(ctx, cur, 1.0f, 1e-5f);
+        ggml_build_forward_expand(gf, cur);
+        MatchedStftMelGraph ms;
+        ASSERT_TRUE(match_stft_mel_graph(gf, ms));
+        ASSERT_EQ(ms.frame_size, static_cast<uint32_t>(frame_size));
+        ASSERT_EQ(ms.n_frames, static_cast<uint32_t>(n_frames));
+        ASSERT_EQ(ms.hop_length, static_cast<uint32_t>(hop));
+        ASSERT_EQ(ms.n_fft_bins, static_cast<uint32_t>(n_fft));
+        ASSERT_EQ(ms.n_mel, static_cast<uint32_t>(n_mel));
+        ASSERT_NEAR(ms.scale, 1.0f, 1e-6f);
+        ASSERT_NEAR(ms.bias, 1e-5f, 1e-9f);
+        ggml_free(ctx);
+    }
+}
+
 #endif // CV84X6_HAS_GGML_PLAN
+
+TEST_CASE(conformer_primitives_1_2_4core_g2_g3_poison) {
+    // 1. NHWC Depthwise Conv2D (3x3, stride=2, pad=1, C=64, bias + SiLU/None) across 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t IH = 19, IW = 32, C = 64, KH = 3, KW = 3;
+        auto x_f32 = rand_vec(IH * IW * C, 801 + nc, -1.5f, 1.5f);
+        auto w_raw = rand_vec(C * KH * KW, 811 + nc, -0.5f, 0.5f);
+        auto w_packed = pack_conv2d_dw_weight_to_f32(w_raw.data(), KW, KH, C);
+        auto b_f32 = rand_vec(C, 821 + nc, -0.2f, 0.2f);
+        auto y_ref = cpu_ref_conv2d_dw(x_f32.data(), IH, IW, C, w_packed.data(), KH, KW,
+                                       2, 2, 1, 1, 1, 1, b_f32.data(), AudioConvAct::Silu);
+
+        Conv2dDwConfig cfg;
+        cfg.IH = IH; cfg.IW = IW; cfg.C = C; cfg.KH = KH; cfg.KW = KW;
+        cfg.stride_h = 2; cfg.stride_w = 2; cfg.pad_h = 1; cfg.pad_w = 1;
+        cfg.has_bias = true; cfg.post_act = AudioConvAct::Silu;
+        cfg.tag_in = 4; cfg.tag_out = 5; cfg.tag_scratch = 6; cfg.tag_weight = 9; cfg.tag_bias = 10;
+        const auto sp = plan_conv2d_dw_scratch(cfg);
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_conv2d_dw_4core(cmd, cfg);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, align_up(x_f32.size() * 2u, 4096u), true, true);
+        emu.alloc_region(5, align_up(y_ref.size() * 2u, 4096u), true, true);
+        emu.alloc_region(6, static_cast<size_t>(sp.scratch_bytes), true, true);
+        emu.alloc_region(9, align_up(w_packed.size() * 4u, 4096u), true, true);
+        emu.alloc_region(10, align_up(b_f32.size() * 4u, 4096u), true, true);
+        auto x_bf = to_bf16(x_f32);
+        emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(9, 0, w_packed.data(), w_packed.size() * 4u);
+        emu.write_region(10, 0, b_f32.data(), b_f32.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> out_bf(y_ref.size());
+        emu.read_region(5, 0, out_bf.data(), out_bf.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(out_bf), y_ref) >= 0.9998);
+    }
+
+    // 2. Conformer Depthwise Conv1D Module Core (Split-GLU(sigmoid) + k=9 DWConv1D + bias + Affine + SiLU)
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t S = 37, C = 128, K = 9, pad = 4;
+        auto x_f32 = rand_vec(S * 2u * C, 901 + nc, -2.0f, 2.0f);
+        auto w_ck = rand_vec(C * K, 911 + nc, -0.4f, 0.4f);
+        auto w_tm = pack_dw_conv1d_weight_kc_to_time_major(w_ck.data(), K, C);
+        auto dw_b = rand_vec(C, 921 + nc, -0.2f, 0.2f);
+        auto nw = rand_vec(C, 931 + nc, 0.5f, 1.5f);
+        auto nb = rand_vec(C, 941 + nc, -0.3f, 0.3f);
+        auto y_ref = cpu_ref_conformer_dw_conv(x_f32.data(), S, C, w_tm.data(), K, pad, pad, true,
+                                               dw_b.data(), nw.data(), nb.data(), AudioConvAct::Silu);
+
+        ConformerDwConvConfig cfg;
+        cfg.S = S; cfg.C = C; cfg.kernel_size = K; cfg.pad_left = pad; cfg.pad_right = pad;
+        cfg.fused_glu_sigmoid = true; cfg.has_dw_bias = true; cfg.has_affine = true;
+        cfg.post_act = AudioConvAct::Silu;
+        cfg.tag_in = 4; cfg.tag_out = 5; cfg.tag_scratch = 6; cfg.tag_dw_w = 9; cfg.tag_params = 10;
+        cfg.offset_dw_b = 0;
+        cfg.offset_norm_w = align_up(C * 4u, 256u);
+        cfg.offset_norm_b = align_up(cfg.offset_norm_w + C * 4u, 256u);
+        const uint64_t sc_bytes = plan_conformer_dw_conv_scratch(cfg);
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_conformer_dw_conv_4core(cmd, cfg);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, align_up(x_f32.size() * 2u, 4096u), true, true);
+        emu.alloc_region(5, align_up(y_ref.size() * 2u, 4096u), true, true);
+        emu.alloc_region(6, static_cast<size_t>(sc_bytes), true, true);
+        emu.alloc_region(9, align_up(w_tm.size() * 4u, 4096u), true, true);
+        emu.alloc_region(10, align_up(cfg.offset_norm_b + C * 4u, 4096u), true, true);
+        auto x_bf = to_bf16(x_f32);
+        emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(9, 0, w_tm.data(), w_tm.size() * 4u);
+        emu.write_region(10, cfg.offset_dw_b, dw_b.data(), C * 4u);
+        emu.write_region(10, cfg.offset_norm_w, nw.data(), C * 4u);
+        emu.write_region(10, cfg.offset_norm_b, nb.data(), C * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> out_bf(y_ref.size());
+        emu.read_region(5, 0, out_bf.data(), out_bf.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(out_bf), y_ref) >= 0.9998);
+    }
+
+    // 3. Scaled Residual Add (in-place a + 0.5*b) + Permute [C,H,W] -> [H,C,W]
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t M = 23, N = 128;
+        auto a = rand_vec(M * N, 1001 + nc, -2.0f, 2.0f);
+        auto b = rand_vec(M * N, 1011 + nc, -2.0f, 2.0f);
+        std::vector<float> ref(M * N);
+        for (size_t i = 0; i < ref.size(); ++i) ref[i] = a[i] + 0.5f * b[i];
+
+        ScaledResidualAddConfig rc;
+        rc.M = M; rc.N = N; rc.scale_a = 1.0f; rc.scale_b = 0.5f;
+        rc.tag_a = 4; rc.tag_b = 5; rc.tag_out = 4;
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_scaled_residual_add_4core(cmd, rc);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, align_up(M * N * 2u, 4096u), true, true);
+        emu.alloc_region(5, align_up(M * N * 2u, 4096u), true, true);
+        auto abf = to_bf16(a); auto bbf = to_bf16(b);
+        emu.write_region(4, 0, abf.data(), abf.size() * 2u);
+        emu.write_region(5, 0, bbf.data(), bbf.size() * 2u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> out_bf(M * N);
+        emu.read_region(4, 0, out_bf.data(), out_bf.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(out_bf), ref) >= 0.9999);
+    }
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t C = 32, H = 19, W = 16;
+        auto in = rand_vec(C * H * W, 1101 + nc, -3.0f, 3.0f);
+        auto in_bf = to_bf16(in);
+        std::vector<uint16_t> ref_bf(C * H * W);
+        for (uint32_t c = 0; c < C; ++c)
+            for (uint32_t h = 0; h < H; ++h)
+                for (uint32_t w = 0; w < W; ++w)
+                    ref_bf[(h * C + c) * W + w] = in_bf[(c * H + h) * W + w];
+
+        PermuteChwToHcwConfig pc;
+        pc.C = C; pc.H = H; pc.W = W; pc.tag_in = 4; pc.tag_out = 5;
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_permute_chw_to_hcw_4core(cmd, pc);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, align_up(in_bf.size() * 2u, 4096u), true, true);
+        emu.alloc_region(5, align_up(ref_bf.size() * 2u, 4096u), true, true);
+        emu.write_region(4, 0, in_bf.data(), in_bf.size() * 2u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> out_bf(ref_bf.size());
+        emu.read_region(5, 0, out_bf.data(), out_bf.size() * 2u);
+        ASSERT_TRUE(out_bf == ref_bf);
+    }
+
+    // 5. Exact-FP32 STFT Power Spectrum + Mel Filterbank across 1/2/4 cores with NaN poisoning
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t n_frames = 71, f_pad = 64, n_fft_pad = 128, n_mel_pad = 64;
+        auto frames = rand_vec(n_frames * f_pad, 901 + nc, -0.5f, 0.5f);
+        auto w_re = rand_vec(n_fft_pad * f_pad, 911 + nc, -0.2f, 0.2f);
+        auto w_im = rand_vec(n_fft_pad * f_pad, 921 + nc, -0.2f, 0.2f);
+        auto w_mel = rand_vec(n_mel_pad * n_fft_pad, 931 + nc, 0.0f, 0.1f);
+        auto y_ref = cpu_ref_stft_mel_f32(frames.data(), n_frames, f_pad,
+                                          w_re.data(), w_im.data(), n_fft_pad,
+                                          w_mel.data(), n_mel_pad, 1.0f, 1e-5f);
+
+        StftMelF32Config sc;
+        sc.n_frames = n_frames;
+        sc.frame_size_pad = f_pad;
+        sc.n_fft_pad = n_fft_pad;
+        sc.n_mel_pad = n_mel_pad;
+        sc.scale = 1.0f;
+        sc.bias = 1e-5f;
+        sc.tag_in = 4;
+        sc.tag_w = 9;
+        sc.tag_out = 5;
+        sc.offset_w_re = 0;
+        sc.offset_w_im = align_up(static_cast<uint64_t>(n_fft_pad) * f_pad * 4ULL, 4096ULL);
+        sc.offset_w_mel = sc.offset_w_im * 2ULL;
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_stft_mel_f32_4core(cmd, sc);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, align_up(frames.size() * 4u, 4096u), true, true);
+        emu.alloc_region(5, align_up(y_ref.size() * 4u, 4096u), true, true);
+        emu.alloc_region(9, align_up(sc.offset_w_mel + w_mel.size() * 4u, 4096u), true, true);
+        emu.write_region(4, 0, frames.data(), frames.size() * 4u);
+        emu.write_region(9, sc.offset_w_re, w_re.data(), w_re.size() * 4u);
+        emu.write_region(9, sc.offset_w_im, w_im.data(), w_im.size() * 4u);
+        emu.write_region(9, sc.offset_w_mel, w_mel.data(), w_mel.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<float> y_got(y_ref.size(), 0.0f);
+        emu.read_region(5, 0, y_got.data(), y_got.size() * 4u);
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < y_ref.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(y_got[i]));
+            max_diff = std::max(max_diff, std::abs(y_got[i] - y_ref[i]));
+        }
+        ASSERT_TRUE(max_diff < 1e-4f);
+    }
+}
 
 int main() {
     return test_fw::run_all("test_jit_audio_encdec");
