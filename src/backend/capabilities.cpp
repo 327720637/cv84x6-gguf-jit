@@ -591,7 +591,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             if (is_host_buf(op->src[0])) return false;
             return op->src[0] && op->src[1] &&
                    op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
-                   op->src[1]->ne[0] >= 2 && op->src[1]->ne[0] <= 8;
+                   op->src[1]->ne[0] >= 2 && op->src[1]->ne[0] <= 64;
 
         case GGML_OP_GATED_DELTA_NET:
             return !is_host_buf(op->src[5]) && supports_gdn(op);

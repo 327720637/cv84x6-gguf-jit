@@ -514,6 +514,8 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/whisper_encoder.cpp
             src/backend/whisper_cross_kv.cpp
             src/backend/whisper_decoder.cpp
+            src/backend/conformer_encoder.cpp
+            src/backend/conformer_decoder.cpp
             src/backend/tdnn_encoder.cpp
             src/backend/sd_npu.cpp
             src/backend/sd_resident.cpp

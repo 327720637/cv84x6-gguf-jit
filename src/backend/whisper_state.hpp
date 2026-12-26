@@ -7,6 +7,8 @@
 
 namespace cv84x6::backend {
 
+struct ConformerBackendState;
+
 constexpr uint8_t kTagWhisperPackW = 17u;
 constexpr uint8_t kTagWhisperCrossK = 11u;
 constexpr uint8_t kTagWhisperCrossV = 13u;
@@ -209,6 +211,8 @@ struct WhisperBackendState {
     uint64_t last_enc_out_sig = 0;
     uint64_t last_enc_plan_key = 0;
 
+    std::shared_ptr<ConformerBackendState> conformer_state;
+
     void reset() {
         conv_plans.clear();
         enc_plans.clear();
@@ -230,6 +234,7 @@ struct WhisperBackendState {
         self_kv.valid = false;
         last_conv_out_ptr = nullptr;
         last_enc_out_ptr = nullptr;
+        conformer_state.reset();
     }
 };
 

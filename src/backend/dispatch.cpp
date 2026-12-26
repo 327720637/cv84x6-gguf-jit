@@ -19,6 +19,7 @@
 #include "tdnn_encoder.hpp"
 #include "vision.hpp"
 #include "whisper.hpp"
+#include "conformer.hpp"
 #endif
 
 #include <algorithm>
@@ -154,6 +155,38 @@ bool prepare_llm_rows(BackendContext& ctx, const MatchedLlmGraph& g, LlmExecutor
 }
 
 Result GraphDispatch::try_audio_frontend() const {
+    if (n_nodes >= 1 && n_nodes <= 8) {
+        const ggml_tensor* nd = ggml_graph_node(cgraph, n_nodes - 1);
+        if (nd && nd->op == GGML_OP_CONT && nd->src[0] && nd->src[0]->op == GGML_OP_NONE &&
+            nd->type == GGML_TYPE_F32 && nd->src[0]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(nd->src[0]) && ggml_are_same_shape(nd, nd->src[0]) &&
+            nd->ne[0] >= 64 && (nd->ne[0] % 16) == 0 && nd->ne[2] == 1 && nd->ne[3] == 1) {
+            auto data = fetch_tensor_as_f32_flat(nd->src[0]);
+            store_f32_to_tensor(nd, data);
+            ctx.stats.llm_fused_calls++;
+            return GGML_STATUS_SUCCESS;
+        }
+    }
+    MatchedStftMelGraph stft;
+    if (match_stft_mel_graph(cgraph, stft)) {
+        try {
+            auto st = execute_matched_stft_mel(ctx, stft);
+            if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] fused stft-mel error: %s\n", e.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
+    MatchedRopeEncDecDecoderGraph rdec;
+    if (match_rope_encdec_decoder_graph(cgraph, rdec)) {
+        try {
+            auto st = execute_matched_rope_encdec_decoder(ctx, rdec);
+            if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] fused rope enc-dec decoder error: %s\n", e.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
     MatchedEncDecDecoderGraph dec;
     if (match_encdec_decoder_graph(cgraph, dec)) {
         try {
@@ -494,6 +527,16 @@ Result GraphDispatch::try_audio_encoder() const {
             return GGML_STATUS_FAILED;
         }
     }
+    MatchedConformerEncoderGraph conf;
+    if (match_conformer_encoder_graph(cgraph, conf)) {
+        try {
+            auto st = execute_matched_conformer_encoder(ctx, conf);
+            if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] fused conformer encoder error: %s\n", e.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
     return std::nullopt;
 }
 
@@ -532,8 +575,10 @@ bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
     if (match_bidir_encoder_graph(cgraph, bidir)) return true;
     MatchedConv1dStemGraph conv;
     MatchedAudioEncoderGraph enc;
+    MatchedConformerEncoderGraph conf;
     MatchedCrossKvGraph cross;
     MatchedEncDecDecoderGraph dec;
+    MatchedRopeEncDecDecoderGraph rdec;
     MatchedConvTdnnPoolGraph tdnn;
     if (match_conv1d_stem_graph(cgraph, conv)) return true;
     if (match_audio_encoder_graph(cgraph, enc)) {
@@ -544,7 +589,15 @@ bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
         }
         return true;
     }
-    if (match_cross_kv_graph(cgraph, cross) || match_encdec_decoder_graph(cgraph, dec)) return true;
+    if (match_conformer_encoder_graph(cgraph, conf)) {
+        if (ctx.debug) {
+            std::fprintf(stderr, "[cv84x6-ggml] matched conformer_encoder: S=%u H=%u layers=%zu stem=%zu out=%u\n",
+                         conf.S, conf.hidden_size, conf.layers.size(), conf.stem_stages.size(), conf.out_dim);
+        }
+        return true;
+    }
+    if (match_cross_kv_graph(cgraph, cross) || match_encdec_decoder_graph(cgraph, dec) ||
+        match_rope_encdec_decoder_graph(cgraph, rdec)) return true;
     if (match_conv_tdnn_pool_graph(cgraph, tdnn)) {
         if (ctx.debug) {
             std::fprintf(stderr, "[cv84x6-ggml] matched conv_tdnn_pool: T=%u F=%u T1=%u S=%u res2d=%zu blocks=%zu out_dim=%u\n",
