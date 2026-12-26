@@ -74,6 +74,13 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
                           size_t& out_expert_stride, size_t& out_total_bytes, uint32_t& out_bits,
                           uint32_t& out_group_size);
 void repack_and_upload_tensor(BufferContext* ctx, ggml_tensor* tensor, const uint8_t* raw_data);
+void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs,
+                                    const std::vector<ggml_tensor*>& rank_views,
+                                    const uint8_t* raw_full,
+                                    ggml_type type,
+                                    uint32_t K_full,
+                                    uint32_t N,
+                                    uint32_t E);
 
 #ifdef CV84X6_ENABLE_BMLIB
 std::string scale_group_key(const ggml_tensor* t);

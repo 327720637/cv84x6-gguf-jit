@@ -3725,7 +3725,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         MultiCoreCmdBuffer cmd(st.rt->topology());
                         uint16_t msg = 0x18;
                         emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-                        if (rg.layers[i].is_moe) emit_router_with_select(cmd, i, msg);
+                        if (rg.layers[i].is_moe && r == 0u) emit_router_with_select(cmd, i, msg);
                         cmd.finalize();
                         pl.attn_cmds[i] = detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion);
                     } else {
@@ -3756,7 +3756,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                         rrn.emit_end_barrier = true;
                         rrn.barrier_msg_id = msg++;
                         emit_residual_rmsnorm_4core(rcmd, rrn);
-                        if (rg.layers[i].is_moe) emit_router_with_select(rcmd, i, msg);
+                        if (rg.layers[i].is_moe && r == 0u) emit_router_with_select(rcmd, i, msg);
                         rcmd.finalize();
                         pl.moe_cmds[i] = detail::StaticProgram::upload(*st.rt, rcmd, sc.opt_mmap_ion);
                     }

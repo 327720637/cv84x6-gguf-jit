@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace cv84x6::backend {
@@ -34,6 +35,7 @@ struct DeviceContext {
     std::vector<DeviceMode> multi_dev_modes;
     std::vector<std::unique_ptr<DeviceContext>> multi_sub_devs;
     std::vector<size_t> pp_stage_counts;
+    std::unordered_map<uint32_t, uint32_t> tp_kv_group_rep;
 #ifdef CV84X6_ENABLE_BMLIB
     std::unique_ptr<BareRuntime> rt;
     std::unique_ptr<MultiDeviceGroup> multi_group;

@@ -43,7 +43,9 @@ void init_synthetic_tensor(ggml_tensor& dst,
     const size_t blck = static_cast<size_t>(ggml_blck_size(rec.type));
     const size_t tsz = ggml_type_size(rec.type);
     dst.nb[0] = tsz;
-    dst.nb[1] = (static_cast<size_t>(ne_local[0]) / std::max<size_t>(1u, blck)) * tsz;
+    const size_t n_blcks = std::max<size_t>(1u, (static_cast<size_t>(ne_local[0]) + std::max<size_t>(1u, blck) - 1u) /
+                                                    std::max<size_t>(1u, blck));
+    dst.nb[1] = n_blcks * tsz;
     dst.nb[2] = dst.nb[1] * static_cast<size_t>(ne_local[1]);
     dst.nb[3] = dst.nb[2] * static_cast<size_t>(ne_local[2]);
     dst.op = GGML_OP_NONE;
@@ -111,6 +113,13 @@ void MultiBufferState::finalize_layout() {
     std::unordered_map<uint32_t, uint32_t> layer_gdn_qkvdim;
     std::unordered_map<uint32_t, uint32_t> layer_gdn_qkvzdim;
     std::unordered_map<uint32_t, uint32_t> layer_gdn_ratio;
+    std::unordered_map<uint32_t, uint32_t> layer_attn_head_dim;
+    std::unordered_map<uint32_t, uint32_t> layer_attn_kv_dim;
+    std::unordered_map<uint32_t, uint32_t> layer_kv_group_rep;
+    std::unordered_map<uint32_t, bool> layer_kv_unshardable;
+    std::unordered_map<uint32_t, bool> layer_ffn_down_replicated;
+    std::unordered_map<uint32_t, bool> layer_moe_down_replicated;
+    std::unordered_map<uint32_t, bool> layer_shexp_down_replicated;
     std::unordered_map<uint32_t, bool> layer_is_nextn;
     for (const auto& rec : registered) {
         if (rec.name == "output.weight") has_separate_output = true;
@@ -126,6 +135,12 @@ void MultiBufferState::finalize_layout() {
             }
             if (ends_with(rec.name, ".attn_qkv_gate.weight")) {
                 layer_gdn_qkvzdim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
+            }
+            if (ends_with(rec.name, ".attn_k_norm.weight") || ends_with(rec.name, ".attn_q_norm.weight")) {
+                layer_attn_head_dim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[0]);
+            }
+            if (ends_with(rec.name, ".attn_k.weight") || ends_with(rec.name, ".attn_v.weight")) {
+                layer_attn_kv_dim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
             }
         }
     }
@@ -171,6 +186,56 @@ void MultiBufferState::finalize_layout() {
                             ? vdev->resolved_auto_mode
                             : (tp_ok ? MultiChipMode::Tp : MultiChipMode::Pp);
         mode = resolved_mode;
+    }
+
+    // Resolve per-layer GQA KV-head group replication (when n_kv_heads < n_ranks) and
+    // FFN down-projection divisibility so paired gate/up projections never mismatch down.K.
+    if (resolved_mode == MultiChipMode::Tp && !tp_ffn_only) {
+        if (is_weights) {
+            for (const auto& kv : layer_attn_kv_dim) {
+                const uint32_t li = kv.first;
+                const uint32_t kv_dim = kv.second;
+                uint32_t hd = 0;
+                auto it_hd = layer_attn_head_dim.find(li);
+                if (it_hd != layer_attn_head_dim.end() && it_hd->second > 0) {
+                    hd = it_hd->second;
+                } else if (kv_dim / static_cast<uint32_t>(n_ranks) < 64u && kv_dim >= 64u && (kv_dim % 64u) == 0) {
+                    // Without QK-norm, minimum GQA head_dim is 64; guard against sub-head splitting.
+                    hd = 64u;
+                }
+                if (hd > 0 && (kv_dim % hd) == 0) {
+                    const uint32_t n_kv = kv_dim / hd;
+                    if (n_kv > 0 && n_kv < static_cast<uint32_t>(n_ranks)) {
+                        if ((static_cast<uint32_t>(n_ranks) % n_kv) == 0) {
+                            layer_kv_group_rep[li] = static_cast<uint32_t>(n_ranks) / n_kv;
+                        } else {
+                            layer_kv_unshardable[li] = true;
+                        }
+                    } else if (n_kv > static_cast<uint32_t>(n_ranks) && (n_kv % static_cast<uint32_t>(n_ranks)) != 0) {
+                        layer_kv_unshardable[li] = true;
+                    }
+                }
+            }
+            vdev->tp_kv_group_rep = layer_kv_group_rep;
+        } else {
+            layer_kv_group_rep = vdev->tp_kv_group_rep;
+        }
+    }
+    if (resolved_mode == MultiChipMode::Tp && is_weights) {
+        for (const auto& rec : registered) {
+            if (!rec.layer_idx.has_value() || rec.is_nextn) continue;
+            const uint32_t li = *rec.layer_idx;
+            if (ends_with(rec.name, ".ffn_down.weight") &&
+                !k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
+                layer_ffn_down_replicated[li] = true;
+            } else if (ends_with(rec.name, ".ffn_down_exps.weight") &&
+                       !k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
+                layer_moe_down_replicated[li] = true;
+            } else if (ends_with(rec.name, ".ffn_down_shexp.weight") &&
+                       !k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
+                layer_shexp_down_replicated[li] = true;
+            }
+        }
     }
 
     // Compute PP stage boundaries (remember on vdev so KV/Recurrent buffers match weight buffer!).
@@ -290,13 +355,65 @@ void MultiBufferState::finalize_layout() {
                         ends_with(rec.name, ".ssm_dt.bias") ||
                         ends_with(rec.name, ".ssm_out.weight")) {
                         pl.gdn_ratio = it_rat->second;
+                        if (ends_with(rec.name, ".ssm_out.weight") && pl.kind == TensorShardKind::RowSplit) {
+                            const int64_t blck = std::max<int64_t>(1, static_cast<int64_t>(ggml_blck_size(rec.type)));
+                            const int64_t k_blk_r = (rec.ne[0] / static_cast<int64_t>(pl.gdn_ratio)) /
+                                                    static_cast<int64_t>(n_ranks);
+                            if ((k_blk_r % blck) != 0) {
+                                pl.kind = TensorShardKind::Replicated;
+                            }
+                        }
                     }
                 }
             }
 
+            if (rec.layer_idx.has_value() && !rec.is_nextn) {
+                const uint32_t li = *rec.layer_idx;
+                // Keep gate/up sharding coupled to down-projection RowSplit divisibility.
+                if (is_weights) {
+                    if (layer_ffn_down_replicated[li] &&
+                        (ends_with(rec.name, ".ffn_gate.weight") || ends_with(rec.name, ".ffn_up.weight"))) {
+                        pl.kind = TensorShardKind::Replicated;
+                    }
+                    if (layer_moe_down_replicated[li] &&
+                        (ends_with(rec.name, ".ffn_gate_exps.weight") ||
+                         ends_with(rec.name, ".ffn_up_exps.weight") ||
+                         ends_with(rec.name, ".ffn_gate_up_exps.weight"))) {
+                        pl.kind = TensorShardKind::Replicated;
+                    }
+                    if (layer_shexp_down_replicated[li] &&
+                        (ends_with(rec.name, ".ffn_gate_shexp.weight") ||
+                         ends_with(rec.name, ".ffn_up_shexp.weight"))) {
+                        pl.kind = TensorShardKind::Replicated;
+                    }
+                }
+                // Apply GQA KV-head group replication when n_kv_heads < n_ranks.
+                const bool is_kv_weight = is_weights &&
+                    (ends_with(rec.name, ".attn_k.weight") || ends_with(rec.name, ".attn_v.weight") ||
+                     ends_with(rec.name, ".attn_k.bias") || ends_with(rec.name, ".attn_v.bias"));
+                const bool is_kv_cache = !is_weights && pl.kind == TensorShardKind::KvHeadSplit;
+                if (is_kv_weight || is_kv_cache) {
+                    if (layer_kv_unshardable[li]) {
+                        pl.kind = TensorShardKind::Replicated;
+                    } else {
+                        auto it_rep = layer_kv_group_rep.find(li);
+                        if (it_rep != layer_kv_group_rep.end() && it_rep->second > 1u) {
+                            pl.kv_group_rep = it_rep->second;
+                            if (pl.kv_group_rep >= static_cast<uint32_t>(n_ranks)) {
+                                pl.kind = TensorShardKind::Replicated;
+                                pl.kv_group_rep = 1u;
+                            }
+                        }
+                    }
+                }
+            }
+
+            const int64_t n_slices = static_cast<int64_t>(n_ranks / std::max<uint32_t>(1u, pl.kv_group_rep));
             int64_t ne_local[4] = {rec.ne[0], rec.ne[1], rec.ne[2], rec.ne[3]};
             switch (pl.kind) {
                 case TensorShardKind::ColSplit:
+                    ne_local[1] = rec.ne[1] / n_slices;
+                    break;
                 case TensorShardKind::GdnQkvSplit:
                 case TensorShardKind::GdnConvSplit:
                 case TensorShardKind::GdnQkvZSplit:
@@ -304,9 +421,11 @@ void MultiBufferState::finalize_layout() {
                 case TensorShardKind::GateUpExpsSplit:
                     ne_local[1] = rec.ne[1] / static_cast<int64_t>(n_ranks);
                     break;
-                case TensorShardKind::RowSplit:
                 case TensorShardKind::GdnHead1dSplit:
                 case TensorShardKind::KvHeadSplit:
+                    ne_local[0] = rec.ne[0] / n_slices;
+                    break;
+                case TensorShardKind::RowSplit:
                 case TensorShardKind::GdnStateSplit:
                     ne_local[0] = rec.ne[0] / static_cast<int64_t>(n_ranks);
                     break;
@@ -363,11 +482,14 @@ void MultiBufferState::finalize_layout() {
     // Populate synthetic ggml_tensor views bound to each rank's real BufferContext
     for (auto& kv : placements) {
         auto& pl = kv.second;
+        const int64_t n_slices = static_cast<int64_t>(n_ranks / std::max<uint32_t>(1u, pl.kv_group_rep));
         for (size_t r = 0; r < n_ranks; ++r) {
             if (pl.rank_off[r] == UINT64_MAX) continue;
             int64_t ne_local[4] = {pl.rec.ne[0], pl.rec.ne[1], pl.rec.ne[2], pl.rec.ne[3]};
             switch (pl.kind) {
                 case TensorShardKind::ColSplit:
+                    ne_local[1] = pl.rec.ne[1] / n_slices;
+                    break;
                 case TensorShardKind::GdnQkvSplit:
                 case TensorShardKind::GdnConvSplit:
                 case TensorShardKind::GdnQkvZSplit:
@@ -375,9 +497,11 @@ void MultiBufferState::finalize_layout() {
                 case TensorShardKind::GateUpExpsSplit:
                     ne_local[1] = pl.rec.ne[1] / static_cast<int64_t>(n_ranks);
                     break;
-                case TensorShardKind::RowSplit:
                 case TensorShardKind::GdnHead1dSplit:
                 case TensorShardKind::KvHeadSplit:
+                    ne_local[0] = pl.rec.ne[0] / n_slices;
+                    break;
+                case TensorShardKind::RowSplit:
                 case TensorShardKind::GdnStateSplit:
                     ne_local[0] = pl.rec.ne[0] / static_cast<int64_t>(n_ranks);
                     break;
@@ -467,17 +591,20 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     }
 
     // Non-weight sharded state tensors (KV cache / GDN recurrent state checkpoint restore):
-    // symmetric inverse of get_tensor partitioned evenly across ranks.
+    // symmetric inverse of get_tensor partitioned evenly across slices (with optional KV group replication).
     if (!is_weights &&
         (pl->kind == TensorShardKind::KvHeadSplit || pl->kind == TensorShardKind::GdnStateSplit ||
          pl->kind == TensorShardKind::GdnConvSplit)) {
-        const size_t chunk = size / n_ranks;
-        const size_t r_off = eff_off / n_ranks;
+        const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
+        const size_t n_slices = n_ranks / rep;
+        const size_t chunk = size / n_slices;
+        const size_t r_off = eff_off / n_slices;
         for (size_t r = 0; r < n_ranks; ++r) {
             if (pl->rank_off[r] == UINT64_MAX || r_off >= pl->rank_alloc_size[r]) continue;
+            const size_t s_idx = r / rep;
             const size_t avail = std::min(chunk, pl->rank_alloc_size[r] - r_off);
             if (avail > 0) {
-                rank_bufs[r]->write_raw(pl->rank_off[r] + r_off, raw + r * chunk, avail);
+                rank_bufs[r]->write_raw(pl->rank_off[r] + r_off, raw + s_idx * chunk, avail);
             }
         }
         return true;
@@ -496,13 +623,16 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     const size_t row_b = (static_cast<size_t>(K) / blck) * tsz;
 
     if (pl->kind == TensorShardKind::ColSplit) {
-        const uint32_t N_r = N / static_cast<uint32_t>(n_ranks);
+        const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
+        const uint32_t n_slices = static_cast<uint32_t>(n_ranks / rep);
+        const uint32_t N_r = N / n_slices;
         if (E == 1u && pl->gdn_ratio <= 1u) {
             // Zero-copy slice directly from raw_data!
             for (size_t r = 0; r < n_ranks; ++r) {
                 auto* rbuf = rank_bufs[r].get();
                 ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);
-                const uint8_t* slice_ptr = raw + r * static_cast<size_t>(N_r) * row_b;
+                const size_t s_idx = r / rep;
+                const uint8_t* slice_ptr = raw + s_idx * static_cast<size_t>(N_r) * row_b;
                 if (is_weights && is_repackable_weight(rview)) {
                     repack_and_upload_tensor(rbuf, rview, slice_ptr);
                 } else {
@@ -554,6 +684,18 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
 
     if (pl->kind == TensorShardKind::RowSplit) {
         const uint32_t K_r = K / static_cast<uint32_t>(n_ranks);
+        if ((K_r % blck) != 0) {
+            // Sub-superblock K-quant RowSplit: unpack full rows once to single-plane DQ2
+            // (W4-g32 for Q4_K/IQ3_S, lossless W8-g32 for Q5_K/Q6_K) and slice per rank.
+            std::vector<BufferContext*> rbufs(n_ranks);
+            std::vector<ggml_tensor*> rviews(n_ranks);
+            for (size_t r = 0; r < n_ranks; ++r) {
+                rbufs[r] = rank_bufs[r].get();
+                rviews[r] = const_cast<ggml_tensor*>(&pl->rank_views[r]);
+            }
+            repack_and_upload_row_k_slices(rbufs, rviews, raw, pl->rec.type, K, N, E);
+            return true;
+        }
         const size_t exp_src_b = static_cast<size_t>(N) * row_b;
         const size_t dst_row_b = (static_cast<size_t>(K_r) / blck) * tsz;
         const size_t exp_dst_b = static_cast<size_t>(N) * dst_row_b;
@@ -726,23 +868,26 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     }
 
     if (pl->kind == TensorShardKind::GdnHead1dSplit) {
-        const size_t part_b = size / n_ranks;
+        const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
+        const size_t n_slices = n_ranks / rep;
+        const size_t part_b = size / n_slices;
         if (pl->gdn_ratio > 1u) {
             const uint32_t ratio = pl->gdn_ratio;
             const size_t blk_b = size / ratio;
             const size_t blk_r_b = blk_b / n_ranks;
             std::vector<uint8_t> tmp(part_b);
             for (size_t r = 0; r < n_ranks; ++r) {
-                for (uint32_t rep = 0; rep < ratio; ++rep) {
-                    std::memcpy(tmp.data() + static_cast<size_t>(rep) * blk_r_b,
-                                raw + static_cast<size_t>(rep) * blk_b + r * blk_r_b,
+                for (uint32_t rep_i = 0; rep_i < ratio; ++rep_i) {
+                    std::memcpy(tmp.data() + static_cast<size_t>(rep_i) * blk_r_b,
+                                raw + static_cast<size_t>(rep_i) * blk_b + r * blk_r_b,
                                 blk_r_b);
                 }
                 rank_bufs[r]->write_raw(pl->rank_off[r], tmp.data(), tmp.size());
             }
         } else {
             for (size_t r = 0; r < n_ranks; ++r) {
-                rank_bufs[r]->write_raw(pl->rank_off[r], raw + r * part_b, part_b);
+                const size_t s_idx = r / rep;
+                rank_bufs[r]->write_raw(pl->rank_off[r], raw + s_idx * part_b, part_b);
             }
         }
         return true;
@@ -790,16 +935,19 @@ bool MultiBufferState::get_tensor(const ggml_tensor* t,
         return true;
     }
     // Sharded KV / GDN state tensors (e.g. llama-server prompt checkpoint save):
-    // gather rank slices symmetrically with set_tensor.
+    // gather unique rank slices symmetrically with set_tensor.
     auto* dst = static_cast<uint8_t*>(data);
     std::memset(dst, 0, size);
-    const size_t chunk = size / n_ranks;
-    const size_t r_off = eff_off / n_ranks;
-    for (size_t r = 0; r < n_ranks; ++r) {
+    const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
+    const size_t n_slices = n_ranks / rep;
+    const size_t chunk = size / n_slices;
+    const size_t r_off = eff_off / n_slices;
+    for (size_t s = 0; s < n_slices; ++s) {
+        const size_t r = s * rep;
         if (pl->rank_off[r] == UINT64_MAX || r_off >= pl->rank_alloc_size[r]) continue;
         const size_t avail = std::min(chunk, pl->rank_alloc_size[r] - r_off);
         if (avail > 0) {
-            rank_bufs[r]->read_raw(pl->rank_off[r] + r_off, dst + r * chunk, avail);
+            rank_bufs[r]->read_raw(pl->rank_off[r] + r_off, dst + s * chunk, avail);
         }
     }
     return true;
@@ -820,13 +968,14 @@ void MultiBufferState::memset_tensor(const ggml_tensor* t,
         return;
     }
     const size_t n_ranks = rank_bufs.size();
+    const size_t n_slices = n_ranks / std::max<size_t>(1u, pl->kv_group_rep);
     for (size_t r = 0; r < n_ranks; ++r) {
         if (pl->rank_off[r] == UINT64_MAX) continue;
         auto* rbuf = rank_bufs[r].get();
         const size_t r_sz = std::min(size, pl->rank_alloc_size[r]);
         const size_t r_off = (pl->kind == TensorShardKind::StageOwned || pl->kind == TensorShardKind::Replicated)
                                  ? offset
-                                 : std::min(offset / n_ranks, pl->rank_alloc_size[r] - r_sz);
+                                 : std::min(offset / n_slices, pl->rank_alloc_size[r] - r_sz);
 #ifdef CV84X6_ENABLE_BMLIB
         if (value == 0 && rbuf->ion.valid()) {
             rbuf->ion.zero_range(static_cast<size_t>(pl->rank_off[r] + r_off), r_sz);
