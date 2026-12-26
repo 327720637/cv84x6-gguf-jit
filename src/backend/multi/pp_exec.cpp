@@ -856,104 +856,113 @@ void sync_host_batch_to_sub_ctx(const BackendContext& parent, BackendContext& su
 }
 
 // ============================================================================
-// PpAsyncPipeline — Double-Buffered Ping-Pong & Inter-Ubatch Async PP=2 Engine
+// PpAsyncPipeline — Double-Buffered Ping-Pong & Inter-Ubatch Async PP=2/4 Engine
 // ============================================================================
 
 PpAsyncPipeline::PpAsyncPipeline(BackendContext& parent, MultiDeviceGroup& group)
-    : parent_(parent), group_(group) {}
+    : parent_(parent),
+      group_(group),
+      sched_(
+          group.size(),
+          [this](size_t hop, uint32_t slot, size_t bytes) {
+              auto& sc_src = *parent_.multi_sub_ctxs[hop];
+              auto& sc_dst = *parent_.multi_sub_ctxs[hop + 1u];
+              IonBuffer& src = (slot == 1u) ? sc_src.stage_out_ion_b : sc_src.stage_out_ion;
+              IonBuffer& dst = (slot == 1u) ? sc_dst.stage_in_ion_b : sc_dst.stage_in_ion;
+              parent_.multi_link.copy_d2d(dst, 0, src, 0, bytes);
+          },
+          [this](size_t rank, uint32_t out_slot, size_t bytes) {
+              auto& sc = *parent_.multi_sub_ctxs[rank];
+              auto& sc_next = *parent_.multi_sub_ctxs[rank + 1u];
+              BareRuntime* rt = sc.dev_ctx->ensure_runtime();
+              if (!rt) throw std::runtime_error("cv84x6-pp: missing intermediate rank runtime");
+              IonBuffer& out_buf = (out_slot == 1u) ? sc.stage_out_ion_b : sc.stage_out_ion;
+              copy_pp_stage_out_for_hop(out_buf, sc.neuron_ion,
+                                        static_cast<size_t>(sc.stage_out_hidden_off), bytes,
+                                        sc_next.dev_ctx->supports_mmap(),
+                                        parent_.multi_link.force_host_xfer());
+              rt->sync_all();
+          }) {}
 
-PpAsyncPipeline::~PpAsyncPipeline() {
-    try {
-        drain();
-    } catch (...) {
-    }
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        stop_ = true;
-    }
-    cv_out_free_.notify_all();
-    cv_in_free_.notify_all();
-    cv_xfer_.notify_all();
-    cv_stage1_.notify_all();
-    if (xfer_thr_.joinable()) xfer_thr_.join();
-    if (stage1_thr_.joinable()) stage1_thr_.join();
-}
-
-void PpAsyncPipeline::start_workers_locked() {
-    if (started_) return;
-    started_ = true;
-    xfer_thr_ = std::thread(&PpAsyncPipeline::xfer_loop, this);
-    stage1_thr_ = std::thread(&PpAsyncPipeline::stage1_loop, this);
-}
+PpAsyncPipeline::~PpAsyncPipeline() = default;
 
 void PpAsyncPipeline::ensure_handoff_capacity(size_t bytes) {
     if (bytes == 0u) return;
     if (bytes <= allocated_cap_) return;
-    // Grow staging buffers only when idle so neither worker thread touches the reallocated IonBuffers.
+    // Grow staging buffers only when idle so no worker thread touches reallocated IonBuffers.
     drain();
     const size_t alloc_sz = std::max<size_t>(bytes, 8ULL * 1024ULL * 1024ULL);
-    auto& sc0 = *parent_.multi_sub_ctxs[0];
-    auto& sc1 = *parent_.multi_sub_ctxs[1];
-    sc0.dev_ctx->ensure_runtime();
-    sc1.dev_ctx->ensure_runtime();
-    sc0.ensure_ion(sc0.stage_out_ion, alloc_sz);
-    sc0.ensure_ion(sc0.stage_out_ion_b, alloc_sz);
-    sc1.ensure_ion(sc1.stage_in_ion, alloc_sz);
-    sc1.ensure_ion(sc1.stage_in_ion_b, alloc_sz);
+    const size_t n_ranks = parent_.multi_sub_ctxs.size();
+    for (size_t r = 0; r < n_ranks; ++r) {
+        auto& sc = *parent_.multi_sub_ctxs[r];
+        sc.dev_ctx->ensure_runtime();
+        if (r + 1u < n_ranks) {
+            sc.ensure_ion(sc.stage_out_ion, alloc_sz);
+            sc.ensure_ion(sc.stage_out_ion_b, alloc_sz);
+        }
+        if (r > 0u) {
+            sc.ensure_ion(sc.stage_in_ion, alloc_sz);
+            sc.ensure_ion(sc.stage_in_ion_b, alloc_sz);
+        }
+    }
     allocated_cap_ = alloc_sz;
 }
 
 uint32_t PpAsyncPipeline::acquire_out_slot() {
-    std::unique_lock<std::mutex> lk(mu_);
-    start_workers_locked();
-    const uint32_t slot = next_slot_;
-    cv_out_free_.wait(lk, [&]() { return !slot_out_busy_[slot] || err_ != nullptr; });
-    if (err_) {
-        std::exception_ptr e = err_;
-        err_ = nullptr;
-        lk.unlock();
-        drain();
-        std::rethrow_exception(e);
+    return sched_.acquire_out_slot();
+}
+
+void PpAsyncPipeline::submit_handoff(uint32_t slot,
+                                     size_t bytes,
+                                     std::vector<std::function<void()>> stage_fns) {
+    const size_t n_hops = sched_.num_hops();
+    if (stage_fns.size() != n_hops) {
+        throw std::invalid_argument("PpAsyncPipeline::submit_handoff stage_fns size mismatch");
     }
-    next_slot_ ^= 1u;
-    return slot;
+    std::vector<PpAsyncScheduler::StageFn> wrapped;
+    wrapped.reserve(n_hops);
+    for (size_t h = 0; h < n_hops; ++h) {
+        const size_t rank = h + 1u;
+        auto fn = std::move(stage_fns[h]);
+        wrapped.emplace_back([this, rank, fn = std::move(fn)](uint32_t in_slot,
+                                                              const std::function<void()>& release_in) {
+            auto& sc = *parent_.multi_sub_ctxs[rank];
+            struct StageInSlotGuard {
+                BackendContext& c;
+                StageInSlotGuard(BackendContext& bc, uint32_t s, const std::function<void()>& rel)
+                    : c(bc) {
+                    c.stage_in_slot = s;
+                    c.on_stage_in_consumed = rel;
+                }
+                ~StageInSlotGuard() {
+                    c.on_stage_in_consumed = nullptr;
+                    c.stage_in_slot = 0u;
+                }
+            } slot_guard(sc, in_slot, release_in);
+            fn();
+        });
+    }
+    sched_.submit_handoff(slot, bytes, std::move(wrapped));
 }
 
 void PpAsyncPipeline::submit_handoff(uint32_t slot, size_t bytes, std::function<void()> stage1_fn) {
-    {
-        std::lock_guard<std::mutex> lk(mu_);
-        start_workers_locked();
-        slot_out_busy_[slot] = true;
-        inflight_tasks_.fetch_add(1u, std::memory_order_release);
-        xfer_q_.push_back(XferItem{slot, bytes, std::move(stage1_fn)});
-    }
-    cv_xfer_.notify_one();
+    std::vector<std::function<void()>> fns;
+    fns.push_back(std::move(stage1_fn));
+    submit_handoff(slot, bytes, std::move(fns));
 }
 
 void PpAsyncPipeline::drain() {
-    std::exception_ptr e;
-    {
-        std::unique_lock<std::mutex> lk(mu_);
-        cv_drain_.wait(lk, [&]() {
-            return inflight_tasks_.load(std::memory_order_acquire) == 0u &&
-                   xfer_q_.empty() && stage1_q_.empty();
-        });
-        if (err_) {
-            e = err_;
-            err_ = nullptr;
-        }
-    }
-    if (e) std::rethrow_exception(e);
+    sched_.drain();
 }
 
 void PpAsyncPipeline::set_pending_async_logits(const ggml_tensor* tensor, AsyncLogitsFn fn) {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> lk(logits_mu_);
     pending_logits_tensor_ = tensor;
     pending_logits_fn_ = std::move(fn);
 }
 
 void PpAsyncPipeline::clear_pending_async_logits() {
-    std::lock_guard<std::mutex> lk(mu_);
+    std::lock_guard<std::mutex> lk(logits_mu_);
     pending_logits_tensor_ = nullptr;
     pending_logits_fn_ = nullptr;
 }
@@ -963,23 +972,19 @@ bool PpAsyncPipeline::try_enqueue_get_tensor_async(const ggml_tensor* tensor,
                                                    size_t offset,
                                                    size_t size) {
     if (!tensor || !data) return false;
+    AsyncLogitsFn fn;
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(logits_mu_);
         if (pending_logits_tensor_ != tensor || !pending_logits_fn_) {
             return false;
         }
-        start_workers_locked();
-        AsyncLogitsFn fn = std::move(pending_logits_fn_);
+        fn = std::move(pending_logits_fn_);
         pending_logits_tensor_ = nullptr;
         pending_logits_fn_ = nullptr;
-        inflight_tasks_.fetch_add(1u, std::memory_order_release);
-        xfer_q_.push_back(XferItem{
-            kTailSlot, 0u,
-            [fn = std::move(fn), data, offset, size]() {
-                fn(data, offset, size);
-            }});
     }
-    cv_xfer_.notify_one();
+    sched_.submit_tail([fn = std::move(fn), data, offset, size]() {
+        fn(data, offset, size);
+    });
     return true;
 }
 
@@ -990,7 +995,7 @@ bool PpAsyncPipeline::try_materialize_sync_logits(const ggml_tensor* tensor,
     if (!tensor || !data) return false;
     AsyncLogitsFn fn;
     {
-        std::lock_guard<std::mutex> lk(mu_);
+        std::lock_guard<std::mutex> lk(logits_mu_);
         if (pending_logits_tensor_ != tensor || !pending_logits_fn_) {
             return false;
         }
@@ -1001,151 +1006,6 @@ bool PpAsyncPipeline::try_materialize_sync_logits(const ggml_tensor* tensor,
     drain();
     fn(data, offset, size);
     return true;
-}
-
-void PpAsyncPipeline::xfer_loop() {
-    for (;;) {
-        XferItem item;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_xfer_.wait(lk, [&]() { return stop_ || !xfer_q_.empty(); });
-            if (stop_ && xfer_q_.empty()) return;
-            item = std::move(xfer_q_.front());
-            xfer_q_.pop_front();
-            if (item.slot == kTailSlot) {
-                if (err_) {
-                    if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                        cv_drain_.notify_all();
-                    }
-                    continue;
-                }
-                stage1_q_.push_back(Stage1Item{kTailSlot, std::move(item.stage1_fn)});
-                lk.unlock();
-                cv_stage1_.notify_one();
-                continue;
-            }
-            // Wait until Stage 1 has consumed stage_in[item.slot] before overwriting it.
-            cv_in_free_.wait(lk, [&]() { return stop_ || !slot_in_busy_[item.slot] || err_ != nullptr; });
-            if (err_) {
-                slot_out_busy_[item.slot] = false;
-                if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                    cv_drain_.notify_all();
-                }
-                cv_out_free_.notify_all();
-                continue;
-            }
-            if (stop_) {
-                slot_out_busy_[item.slot] = false;
-                if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                    cv_drain_.notify_all();
-                }
-                cv_out_free_.notify_all();
-                return;
-            }
-            slot_in_busy_[item.slot] = true;
-        }
-
-        std::exception_ptr xfer_err;
-        const auto t0 = std::chrono::steady_clock::now();
-        try {
-            auto& sc0 = *parent_.multi_sub_ctxs[0];
-            auto& sc1 = *parent_.multi_sub_ctxs[1];
-            IonBuffer& src = (item.slot == 1u) ? sc0.stage_out_ion_b : sc0.stage_out_ion;
-            IonBuffer& dst = (item.slot == 1u) ? sc1.stage_in_ion_b : sc1.stage_in_ion;
-            parent_.multi_link.copy_d2d(dst, 0, src, 0, item.bytes);
-        } catch (...) {
-            xfer_err = std::current_exception();
-        }
-        const uint64_t dt_us = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-        xfer_us_total.fetch_add(dt_us, std::memory_order_relaxed);
-        xfer_count.fetch_add(1u, std::memory_order_relaxed);
-
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            slot_out_busy_[item.slot] = false;
-            if (xfer_err) {
-                if (!err_) err_ = xfer_err;
-                slot_in_busy_[item.slot] = false;
-                if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                    cv_drain_.notify_all();
-                }
-                cv_out_free_.notify_all();
-                cv_in_free_.notify_all();
-                continue;
-            }
-            stage1_q_.push_back(Stage1Item{item.slot, std::move(item.stage1_fn)});
-        }
-        cv_out_free_.notify_all();
-        cv_stage1_.notify_one();
-    }
-}
-
-void PpAsyncPipeline::stage1_loop() {
-    for (;;) {
-        Stage1Item item;
-        {
-            std::unique_lock<std::mutex> lk(mu_);
-            cv_stage1_.wait(lk, [&]() { return stop_ || !stage1_q_.empty(); });
-            if (stop_ && stage1_q_.empty()) return;
-            item = std::move(stage1_q_.front());
-            stage1_q_.pop_front();
-        }
-
-        bool released_in = (item.slot == kTailSlot);
-        auto release_in = [&]() {
-            if (released_in) return;
-            released_in = true;
-            {
-                std::lock_guard<std::mutex> lk(mu_);
-                slot_in_busy_[item.slot] = false;
-            }
-            cv_in_free_.notify_all();
-        };
-
-        std::exception_ptr s1_err;
-        const auto t0 = std::chrono::steady_clock::now();
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (err_) s1_err = err_;
-        }
-        if (!s1_err) {
-            auto& sc1 = *parent_.multi_sub_ctxs[1];
-            if (item.slot == kTailSlot) {
-                try {
-                    item.stage1_fn();
-                } catch (...) {
-                    s1_err = std::current_exception();
-                }
-            } else {
-                sc1.stage_in_slot = item.slot;
-                sc1.on_stage_in_consumed = release_in;
-                try {
-                    item.stage1_fn();
-                } catch (...) {
-                    s1_err = std::current_exception();
-                }
-                sc1.on_stage_in_consumed = nullptr;
-                sc1.stage_in_slot = 0u;
-            }
-        }
-        release_in();
-
-        if (item.slot != kTailSlot) {
-            const uint64_t dt_us = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
-            stage1_us_total.fetch_add(dt_us, std::memory_order_relaxed);
-            stage1_count.fetch_add(1u, std::memory_order_relaxed);
-        }
-
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            if (s1_err && !err_) err_ = s1_err;
-            if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
-                cv_drain_.notify_all();
-            }
-        }
-    }
 }
 
 bool PpAsyncPipeline::try_c2c_handoff(IonBuffer& dst, size_t dst_off,
@@ -1491,7 +1351,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                              (g.h_nextn_dev != nullptr) || g.embedding_output ||
                              g.sampling_tail.valid || !g.sampled_rows.empty();
     const bool async_enabled =
-        (n_ranks == 2u) && ctx.pp_inter_ubatch_allowed &&
+        (n_ranks >= 2u) && ctx.pp_inter_ubatch_allowed &&
         !env_flag("CV84X6_NO_PP_ASYNC") && !env_flag("CV84X6_NO_PP_INTER_UBATCH");
     const bool can_inter_ubatch_zero_out = async_enabled && !has_outputs;
     const bool can_inter_ubatch_async_logits =
@@ -1499,7 +1359,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         g.has_output_norm && g.has_lm_head && (g.h_nextn_dev == nullptr) &&
         !g.embedding_output && !g.sampling_tail.valid && g.sampled_rows.empty();
     const bool stage1_already_busy = pipe.has_inflight();
-    const bool use_async = (n_ranks == 2u) && !env_flag("CV84X6_NO_PP_ASYNC");
+    const bool use_async = (n_ranks >= 2u) && !env_flag("CV84X6_NO_PP_ASYNC");
 
     struct StageDenseState {
         std::unique_ptr<DenseRequest> req;
@@ -1592,7 +1452,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
     };
 
     // ------------------------------------------------------------------------
-    // Async 2-chip Ping-Pong + Inter-Ubatch Async Pipeline Path
+    // Async N-Stage (N=2, 4, ...) Ping-Pong + Inter-Ubatch Async Pipeline Path
     // ------------------------------------------------------------------------
     if (use_async && !use_c2c) {
         auto& sc0 = *ctx.multi_sub_ctxs[0];
@@ -1663,6 +1523,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             return GGML_STATUS_FAILED;
         }
 
+        const size_t final_r = n_ranks - 1u;
         const LlmBatch& ref_batch = is_moe ? m0.batch : d0.req->batch;
         const RecurrentBatch& ref_state = is_moe ? m0.state : d0.req->state;
         const bool has_scopy =
@@ -1674,11 +1535,13 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         RepackedTensorInfo head_meta{};
         const bool allow_async_logits =
             can_inter_ubatch_async_logits && !need_sync_rs && !ref_state.gdn_is_replay &&
-            resolve_weight_meta(stage_g[1].lm_head_w, head_hb, head_meta);
+            resolve_weight_meta(stage_g[final_r].lm_head_w, head_hb, head_meta);
         const bool leave_inflight = allow_inter_ubatch || allow_async_logits;
 
-        const uint32_t chunk_cap = choose_pp_micro_chunk(
-            g.M, is_moe, /*inter_ubatch_async=*/(allow_inter_ubatch || (stage1_already_busy && g.M <= 1024u)));
+        const bool inter_ubatch_chunk =
+            allow_inter_ubatch ||
+            (stage1_already_busy && (n_ranks >= 4u ? (g.M <= 2048u) : (g.M <= 1024u)));
+        const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, is_moe, inter_ubatch_chunk, n_ranks);
         std::vector<PpChunkSpec> chunks;
         uint32_t effective_chunk_cap = chunk_cap;
         if (!build_chunks_for_stage0(sc0, ref_batch, ref_state, chunk_cap, chunks, effective_chunk_cap)) {
@@ -1691,10 +1554,19 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         const size_t max_handoff_bytes = static_cast<size_t>(max_ck_M) * g.hidden_size * sizeof(uint16_t);
         pipe.ensure_handoff_capacity(max_handoff_bytes);
 
-        // Owned packet for Stage 1 (zero pointers into transient cgraph tensors when inter-ubatch async!)
-        struct Stage1Packet {
-            MatchedLlmGraph sg1;
-            BufferContext* wbuf1 = nullptr;
+        // Owned packet for Stages 1..N-1 (zero pointers into transient cgraph tensors when inter-ubatch async!).
+        // Shared metadata fields are read-only once submitted; each `ranks[r]` entry is touched exclusively
+        // by rank `r`'s dedicated stage worker thread (zero cross-stage data races!).
+        struct RankStageState {
+            MatchedLlmGraph sg;
+            BufferContext* wbuf = nullptr;
+            bool prepared = false;
+            StageDenseState d;
+            StageMoeState m;
+        };
+        struct MultiStagePacket {
+            size_t n_ranks = 2;
+            std::vector<RankStageState> ranks;
             LlmBatch src_batch_meta;
             std::vector<int64_t> kidxs;
             std::vector<int32_t> pos;
@@ -1711,16 +1583,24 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             bool need_h_nextn_all = false;
             bool want_all_outputs = false;
             MoeRequest::PrefillConfig moe_cfg{};
-            bool prepared = false;
-            StageDenseState d1;
-            StageMoeState m1;
         };
-        auto pkt = std::make_shared<Stage1Packet>();
-        pkt->sg1 = stage_g[1];
-        pkt->wbuf1 = find_buffer(pkt->sg1.layers[0].attn_norm_w->buffer);
-        if (!pkt->wbuf1) {
-            sc0.stage_output_keep_in_ion = false;
-            return GGML_STATUS_FAILED;
+        auto pkt = std::make_shared<MultiStagePacket>();
+        pkt->n_ranks = n_ranks;
+        pkt->ranks.resize(n_ranks);
+        for (size_t r = 1u; r < n_ranks; ++r) {
+            pkt->ranks[r].sg = stage_g[r];
+            pkt->ranks[r].wbuf = find_buffer(pkt->ranks[r].sg.layers[0].attn_norm_w->buffer);
+            if (!pkt->ranks[r].wbuf) {
+                sc0.stage_output_keep_in_ion = false;
+                return GGML_STATUS_FAILED;
+            }
+            if (leave_inflight) {
+                for (auto& l : pkt->ranks[r].sg.layers) {
+                    l.k_cache_view = nullptr;
+                    l.gdn_s_copy = nullptr;
+                    l.gdn_rep_n = nullptr;
+                }
+            }
         }
         pkt->src_batch_meta = ref_batch;
         pkt->kidxs = sc0.host_kidxs_buf;
@@ -1737,19 +1617,13 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         pkt->rotary_dim = rotary_dim;
         pkt->effective_chunk_cap = effective_chunk_cap;
         pkt->has_outputs = has_outputs;
+        const auto& sg_last = pkt->ranks[final_r].sg;
         pkt->need_h_nextn_all =
-            pkt->sg1.h_nextn_dev != nullptr || (ref_state.gdn_is_replay && pkt->sg1.h_nextn_tensor != nullptr);
-        pkt->want_all_outputs = has_outputs && (!pkt->sg1.inp_out_ids || pkt->need_h_nextn_all);
+            sg_last.h_nextn_dev != nullptr || (ref_state.gdn_is_replay && sg_last.h_nextn_tensor != nullptr);
+        pkt->want_all_outputs = has_outputs && (!sg_last.inp_out_ids || pkt->need_h_nextn_all);
         if (is_moe) {
             pkt->moe_cfg = m0.cfg;
             pkt->moe_cfg.want_all_outputs = pkt->want_all_outputs;
-        }
-        if (leave_inflight) {
-            for (auto& l : pkt->sg1.layers) {
-                l.k_cache_view = nullptr;
-                l.gdn_s_copy = nullptr;
-                l.gdn_rep_n = nullptr;
-            }
         }
         if (need_sync_rs) pipe.drain();
 
@@ -1777,116 +1651,127 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                 // Copy Stage 0 output [cur_M, H] -> ping-pong stage_out_ion[slot]
                 const uint32_t slot = pipe.acquire_out_slot();
                 IonBuffer& out_buf = (slot == 1u) ? sc0.stage_out_ion_b : sc0.stage_out_ion;
-                out_buf.copy_from(sc0.neuron_ion, 0, static_cast<size_t>(sc0.stage_out_hidden_off), handoff_bytes);
+                copy_pp_stage_out_for_hop(out_buf, sc0.neuron_ion,
+                                          static_cast<size_t>(sc0.stage_out_hidden_off), handoff_bytes,
+                                          ctx.multi_sub_ctxs[1]->dev_ctx->supports_mmap(),
+                                          ctx.multi_link.force_host_xfer());
                 rt0->sync_all();
 
-                const PpChunkSpec ck_copy = ck;
-                pipe.submit_handoff(slot, handoff_bytes, [&, pkt, ck_copy, is_moe, use_split_pool]() {
-                    auto& sc1 = *ctx.multi_sub_ctxs[1];
-                    BareRuntime* rt1 = sc1.dev_ctx->ensure_runtime();
-                    if (!rt1) throw std::runtime_error("cv84x6-pp: missing rank 1 runtime");
-                    MoeWorkerPoolSlotGuard pool_guard(1u, use_split_pool);
+                std::vector<std::function<void()>> stage_fns;
+                stage_fns.reserve(n_ranks - 1u);
+                for (size_t r = 1u; r < n_ranks; ++r) {
+                    const PpChunkSpec ck_copy = ck;
+                    const bool is_last_rank = (r + 1u == n_ranks);
+                    stage_fns.emplace_back([&, pkt, ck_copy, r, is_last_rank, is_moe, use_split_pool]() {
+                        auto& sc = *ctx.multi_sub_ctxs[r];
+                        auto& rs = pkt->ranks[r];
+                        BareRuntime* rt = sc.dev_ctx->ensure_runtime();
+                        if (!rt) throw std::runtime_error("cv84x6-pp: missing rank runtime");
+                        MoeWorkerPoolSlotGuard pool_guard(static_cast<uint32_t>(r & 1u), use_split_pool);
 
-                    if (!pkt->prepared) {
-                        sc1.host_kidxs_buf = pkt->kidxs;
-                        sc1.host_pos_buf = pkt->pos;
-                        sc1.host_mask_f16 = pkt->mask_f16;
-                        sc1.host_kv_rows_buf = pkt->kv_rows;
-                        sc1.host_freq_factors = pkt->freq_factors;
-                        sc1.host_outids_buf = pkt->outids;
-                        if (pkt->has_prestaged_scopy) {
-                            sc1.host_scopy_buf = pkt->scopy;
-                            sc1.has_prestaged_scopy = true;
-                        } else {
-                            sc1.has_prestaged_scopy = false;
-                        }
-                        sc1.llm_rope_table = pkt->llm_rope;
-                        sc1.last_mask_kv_bucket = 0;
-
-                        if (!is_moe) {
-                            auto req = std::make_unique<DenseRequest>(
-                                DenseRequest{sc1, pkt->sg1, rt1, pkt->wbuf1, sc1.profile, false});
-                            for (const auto& l : pkt->sg1.layers) req->batch.observe(l);
-                            req->batch.mirror_attention_owned(sc1, pkt->src_batch_meta, pkt->sg1);
-                            if (!req->state.prepare(sc1, rt1, req->batch.rec_buf, pkt->sg1,
-                                                    req->batch.first_gdn, req->batch.n_gdn_layers,
-                                                    req->batch.gdn_conv_dim)) {
-                                throw std::runtime_error("cv84x6-pp: rank 1 dense recurrent prepare failed");
-                            }
-                            req->pack_conv_weights();
-                            req->batch.graph_fa_streams = pkt->src_batch_meta.graph_fa_streams;
-                            req->batch.graph_fa_tps = pkt->src_batch_meta.graph_fa_tps;
-                            req->batch.outids_identity = pkt->src_batch_meta.outids_identity;
-                            req->batch.half_R = pkt->rotary_dim / 2u;
-                            if (pkt->has_outputs) {
-                                sc1.begin_logits_generation();
-                                const uint32_t collect_rows = pkt->want_all_outputs ? pkt->sg1.M : pkt->sg1.n_outputs;
-                                sc1.pending_hidden_bf16.assign(
-                                    static_cast<size_t>(collect_rows) * pkt->sg1.hidden_size, 0);
+                        if (!rs.prepared) {
+                            sc.host_kidxs_buf = pkt->kidxs;
+                            sc.host_pos_buf = pkt->pos;
+                            sc.host_mask_f16 = pkt->mask_f16;
+                            sc.host_kv_rows_buf = pkt->kv_rows;
+                            sc.host_freq_factors = pkt->freq_factors;
+                            sc.host_outids_buf = pkt->outids;
+                            if (pkt->has_prestaged_scopy) {
+                                sc.host_scopy_buf = pkt->scopy;
+                                sc.has_prestaged_scopy = true;
                             } else {
-                                sc1.pending_hidden_bf16.clear();
+                                sc.has_prestaged_scopy = false;
                             }
-                            pkt->d1.req = std::move(req);
-                        } else {
-                            auto& ms = pkt->m1;
-                            if (!ms.layers.resolve(sc1, pkt->sg1, pkt->wbuf1, ms.batch)) {
-                                throw std::runtime_error("cv84x6-pp: rank 1 moe layers resolve failed");
-                            }
-                            ms.batch.mirror_attention_owned(sc1, pkt->src_batch_meta, pkt->sg1);
-                            ms.aux = &ensure_moe_aux_pack(pkt->wbuf1, *rt1, pkt->sg1);
-                            if (!ms.state.prepare(sc1, rt1, ms.batch.rec_buf, pkt->sg1,
-                                                  ms.batch.first_gdn, ms.batch.n_gdn_layers,
-                                                  ms.batch.gdn_conv_dim)) {
-                                throw std::runtime_error("cv84x6-pp: rank 1 moe recurrent prepare failed");
-                            }
-                            ms.batch.graph_fa_streams = pkt->src_batch_meta.graph_fa_streams;
-                            ms.batch.graph_fa_tps = pkt->src_batch_meta.graph_fa_tps;
-                            ms.batch.outids_identity = pkt->src_batch_meta.outids_identity;
-                            ms.batch.half_R = ms.layers.rotary_dim / 2u;
-                            ms.req = std::make_unique<MoeRequest>(
-                                MoeRequest{sc1, pkt->sg1, rt1, pkt->wbuf1, ms.layers, ms.batch, ms.state, *ms.aux});
-                            ms.req->gdn_conv4_layer_offs.resize(pkt->sg1.layers.size());
-                            for (size_t i = 0, gi = 0; i < pkt->sg1.layers.size(); ++i) {
-                                if (pkt->sg1.layers[i].is_gdn) {
-                                    ms.req->gdn_conv4_layer_offs[i] = ms.state.gdn_conv4_layer_offs[gi++];
+                            sc.llm_rope_table = pkt->llm_rope;
+                            sc.last_mask_kv_bucket = 0;
+
+                            if (!is_moe) {
+                                auto req = std::make_unique<DenseRequest>(
+                                    DenseRequest{sc, rs.sg, rt, rs.wbuf, sc.profile, false});
+                                for (const auto& l : rs.sg.layers) req->batch.observe(l);
+                                req->batch.mirror_attention_owned(sc, pkt->src_batch_meta, rs.sg);
+                                if (!req->state.prepare(sc, rt, req->batch.rec_buf, rs.sg,
+                                                        req->batch.first_gdn, req->batch.n_gdn_layers,
+                                                        req->batch.gdn_conv_dim)) {
+                                    throw std::runtime_error("cv84x6-pp: rank dense recurrent prepare failed");
+                                }
+                                req->pack_conv_weights();
+                                req->batch.graph_fa_streams = pkt->src_batch_meta.graph_fa_streams;
+                                req->batch.graph_fa_tps = pkt->src_batch_meta.graph_fa_tps;
+                                req->batch.outids_identity = pkt->src_batch_meta.outids_identity;
+                                req->batch.half_R = pkt->rotary_dim / 2u;
+                                if (is_last_rank && pkt->has_outputs) {
+                                    sc.begin_logits_generation();
+                                    const uint32_t collect_rows = pkt->want_all_outputs ? rs.sg.M : rs.sg.n_outputs;
+                                    sc.pending_hidden_bf16.assign(
+                                        static_cast<size_t>(collect_rows) * rs.sg.hidden_size, 0);
+                                } else {
+                                    sc.pending_hidden_bf16.clear();
+                                }
+                                rs.d.req = std::move(req);
+                            } else {
+                                auto& ms = rs.m;
+                                if (!ms.layers.resolve(sc, rs.sg, rs.wbuf, ms.batch)) {
+                                    throw std::runtime_error("cv84x6-pp: rank moe layers resolve failed");
+                                }
+                                ms.batch.mirror_attention_owned(sc, pkt->src_batch_meta, rs.sg);
+                                ms.aux = &ensure_moe_aux_pack(rs.wbuf, *rt, rs.sg);
+                                if (!ms.state.prepare(sc, rt, ms.batch.rec_buf, rs.sg,
+                                                      ms.batch.first_gdn, ms.batch.n_gdn_layers,
+                                                      ms.batch.gdn_conv_dim)) {
+                                    throw std::runtime_error("cv84x6-pp: rank moe recurrent prepare failed");
+                                }
+                                ms.batch.graph_fa_streams = pkt->src_batch_meta.graph_fa_streams;
+                                ms.batch.graph_fa_tps = pkt->src_batch_meta.graph_fa_tps;
+                                ms.batch.outids_identity = pkt->src_batch_meta.outids_identity;
+                                ms.batch.half_R = ms.layers.rotary_dim / 2u;
+                                ms.req = std::make_unique<MoeRequest>(
+                                    MoeRequest{sc, rs.sg, rt, rs.wbuf, ms.layers, ms.batch, ms.state, *ms.aux});
+                                ms.req->gdn_conv4_layer_offs.resize(rs.sg.layers.size());
+                                for (size_t i = 0, gi = 0; i < rs.sg.layers.size(); ++i) {
+                                    if (rs.sg.layers[i].is_gdn) {
+                                        ms.req->gdn_conv4_layer_offs[i] = ms.state.gdn_conv4_layer_offs[gi++];
+                                    }
+                                }
+                                ms.req->gdn_conv4_run_base =
+                                    ms.state.gdn_conv4_base +
+                                    static_cast<uint64_t>(ms.state.gdn_rs_head) * ms.state.gdn_conv4_slot_bytes;
+                                ms.req->gdn_rec_run_base =
+                                    (ms.batch.rec_buf ? ms.batch.rec_buf->base_addr : 0ULL) +
+                                    static_cast<uint64_t>(ms.state.gdn_rs_head) * ms.state.gdn_rec_slot_bytes;
+                                ms.cfg = pkt->moe_cfg;
+                                ms.cfg.want_all_outputs = is_last_rank && pkt->want_all_outputs;
+                                if (is_last_rank && pkt->has_outputs) {
+                                    sc.begin_logits_generation();
+                                    const size_t rows = pkt->want_all_outputs ? rs.sg.M : rs.sg.n_outputs;
+                                    sc.pending_hidden_bf16.assign(rows * rs.sg.hidden_size, 0);
+                                } else {
+                                    sc.pending_hidden_bf16.clear();
                                 }
                             }
-                            ms.req->gdn_conv4_run_base =
-                                ms.state.gdn_conv4_base +
-                                static_cast<uint64_t>(ms.state.gdn_rs_head) * ms.state.gdn_conv4_slot_bytes;
-                            ms.req->gdn_rec_run_base =
-                                (ms.batch.rec_buf ? ms.batch.rec_buf->base_addr : 0ULL) +
-                                static_cast<uint64_t>(ms.state.gdn_rs_head) * ms.state.gdn_rec_slot_bytes;
-                            ms.cfg = pkt->moe_cfg;
-                            if (pkt->has_outputs) {
-                                sc1.begin_logits_generation();
-                                const size_t rows = pkt->want_all_outputs ? pkt->sg1.M : pkt->sg1.n_outputs;
-                                sc1.pending_hidden_bf16.assign(rows * pkt->sg1.hidden_size, 0);
-                            } else {
-                                sc1.pending_hidden_bf16.clear();
+                            rs.prepared = true;
+                        }
+
+                        struct StageInFlagGuard {
+                            BackendContext& c;
+                            StageInFlagGuard(BackendContext& bc, bool keep_out) : c(bc) {
+                                c.use_stage_in_ion = true;
+                                c.stage_output_keep_in_ion = keep_out;
                             }
-                        }
-                        pkt->prepared = true;
-                    }
+                            ~StageInFlagGuard() {
+                                c.use_stage_in_ion = false;
+                                c.stage_output_keep_in_ion = false;
+                            }
+                        } sr_guard(sc, !is_last_rank);
 
-                    struct StageInFlagGuard {
-                        BackendContext& c;
-                        StageInFlagGuard(BackendContext& bc) : c(bc) {
-                            c.use_stage_in_ion = true;
-                            c.stage_output_keep_in_ion = false;
+                        if (!is_moe) {
+                            run_dense_pp_stage_chunk(*rs.d.req, ck_copy, pkt->effective_chunk_cap);
+                        } else {
+                            run_moe_pp_stage_chunk(*rs.m.req, rs.m.cfg, ck_copy, pkt->effective_chunk_cap);
                         }
-                        ~StageInFlagGuard() {
-                            c.use_stage_in_ion = false;
-                            c.stage_output_keep_in_ion = false;
-                        }
-                    } s1_guard(sc1);
-
-                    if (!is_moe) {
-                        run_dense_pp_stage_chunk(*pkt->d1.req, ck_copy, pkt->effective_chunk_cap);
-                    } else {
-                        run_moe_pp_stage_chunk(*pkt->m1.req, pkt->m1.cfg, ck_copy, pkt->effective_chunk_cap);
-                    }
-                });
+                    });
+                }
+                pipe.submit_handoff(slot, handoff_bytes, std::move(stage_fns));
             }
         } catch (...) {
             sc0.stage_output_keep_in_ion = false;
@@ -1896,29 +1781,30 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         sc0.stage_output_keep_in_ion = false;
 
         if (allow_async_logits) {
+            const auto& rs_last = pkt->ranks[final_r];
             PendingLogitsEntry pe;
             pe.kind = PendingLogitsKind::DeferredHead;
-            pe.backend_ctx = ctx.multi_sub_ctxs[1].get();
-            pe.n_outputs = pkt->sg1.n_outputs;
-            pe.hidden_size = pkt->sg1.hidden_size;
-            pe.vocab_size = pkt->sg1.vocab_size;
-            pe.structural_hash = pkt->sg1.structural_hash;
-            pe.wbuf_handle = pkt->sg1.layers[0].attn_norm_w->buffer;
-            pe.output_norm_w_off = pkt->wbuf1->offset_of(pkt->sg1.output_norm_w);
-            pe.output_norm_eps = pkt->sg1.output_norm_eps;
+            pe.backend_ctx = ctx.multi_sub_ctxs[final_r].get();
+            pe.n_outputs = rs_last.sg.n_outputs;
+            pe.hidden_size = rs_last.sg.hidden_size;
+            pe.vocab_size = rs_last.sg.vocab_size;
+            pe.structural_hash = rs_last.sg.structural_hash;
+            pe.wbuf_handle = rs_last.sg.layers[0].attn_norm_w->buffer;
+            pe.output_norm_w_off = rs_last.wbuf->offset_of(rs_last.sg.output_norm_w);
+            pe.output_norm_eps = rs_last.sg.output_norm_eps;
             pe.lm_head_w_off = head_meta.w_offset;
             pe.lm_head_q_off = head_meta.q_offset;
             pe.lm_head_bits = head_meta.weight_bits;
             pe.lm_head_gs = head_meta.group_size;
             pe.lm_head_sym_zp = head_meta.sym_zp_bf16;
-            pe.has_output_bias = (pkt->sg1.lm_head_b != nullptr);
-            if (pkt->sg1.lm_head_b) pe.output_b_off = pkt->wbuf1->offset_of(pkt->sg1.lm_head_b);
-            pe.logit_scale = pkt->sg1.logit_scale;
-            pe.logit_softcap = pkt->sg1.logit_softcap;
+            pe.has_output_bias = (rs_last.sg.lm_head_b != nullptr);
+            if (rs_last.sg.lm_head_b) pe.output_b_off = rs_last.wbuf->offset_of(rs_last.sg.lm_head_b);
+            pe.logit_scale = rs_last.sg.logit_scale;
+            pe.logit_softcap = rs_last.sg.logit_softcap;
             pipe.set_pending_async_logits(
                 g.logits_tensor,
-                [pkt, pe, use_split_pool](void* dst, size_t offset, size_t size) {
-                    MoeWorkerPoolSlotGuard pool_guard(1u, use_split_pool);
+                [pkt, pe, final_r, use_split_pool](void* dst, size_t offset, size_t size) {
+                    MoeWorkerPoolSlotGuard pool_guard(static_cast<uint32_t>(final_r & 1u), use_split_pool);
                     if (!materialize_deferred_head_direct(pe, dst, offset, size)) {
                         throw std::runtime_error("cv84x6-pp: async deferred head materialization failed");
                     }
@@ -1927,12 +1813,13 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             pipe.drain();
             if (has_outputs) {
                 ggml_status head_st = GGML_STATUS_SUCCESS;
+                auto& rs_last = pkt->ranks[final_r];
                 if (!is_moe) {
-                    auto& last_req = *pkt->d1.req;
+                    auto& last_req = *rs_last.d.req;
                     last_req.nextn.prefill(last_req.need_h_nextn_all);
                     head_st = last_req.nextn.finish_prefill(*last_req.rt, NextTokenRows::HeadPolicy::Dense);
                 } else {
-                    auto& last_ms = pkt->m1;
+                    auto& last_ms = rs_last.m;
                     last_ms.req->nextn.prefill(pkt->need_h_nextn_all);
                     head_st = last_ms.req->nextn.finish_prefill(*last_ms.req->rt, NextTokenRows::HeadPolicy::MoE);
                 }
@@ -1943,21 +1830,21 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             const double wall_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
             std::fprintf(stderr,
-                         "[cv84x6-pp-prof] %s M=%u chunks=%zu inter_async=%d async_logits=%d s0=%.2fms wall=%.2fms "
-                         "s1_cum=%.2fms(%llu) xfer_cum=%.2fms(%llu)\n",
-                         is_moe ? "moe" : "dense", g.M, chunks.size(),
+                         "[cv84x6-pp-prof] %s N=%zu M=%u chunks=%zu inter_async=%d async_logits=%d s0=%.2fms wall=%.2fms "
+                         "sN_cum=%.2fms(%llu) xfer_cum=%.2fms(%llu)\n",
+                         is_moe ? "moe" : "dense", n_ranks, g.M, chunks.size(),
                          leave_inflight ? 1 : 0, allow_async_logits ? 1 : 0, s0_ms, wall_ms,
-                         pipe.stage1_us_total.load() / 1000.0,
-                         (unsigned long long)pipe.stage1_count.load(),
-                         pipe.xfer_us_total.load() / 1000.0,
-                         (unsigned long long)pipe.xfer_count.load());
+                         pipe.stage_us_total() / 1000.0,
+                         (unsigned long long)pipe.stage_count(),
+                         pipe.xfer_us_total() / 1000.0,
+                         (unsigned long long)pipe.xfer_count());
         }
         ctx.stats.llm_fused_calls++;
         return GGML_STATUS_SUCCESS;
     }
 
     // ------------------------------------------------------------------------
-    // Synchronous Lockstep Fallback (CV84X6_NO_PP_ASYNC=1, CV84X6_PP_C2C=1, or N > 2)
+    // Synchronous Lockstep Fallback (CV84X6_NO_PP_ASYNC=1 or CV84X6_PP_C2C=1)
     // ------------------------------------------------------------------------
     if (ctx.pp_async_state) ctx.drain_pp_async();
     const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, is_moe, /*inter_ubatch_async=*/false, n_ranks);

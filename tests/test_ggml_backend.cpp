@@ -4,16 +4,21 @@
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
 #include "../src/sampling_prefix.hpp"
+#include "../src/backend/multi/pp_policy.hpp"
 #include "test_framework.hpp"
 
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
 
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 #include <unistd.h>
 
@@ -4431,6 +4436,170 @@ TEST_CASE(plan_vision_deepstack_stack_split_and_reshaped_mlp) {
     ASSERT_EQ(total_vit_layers, 6u);
     ASSERT_EQ(n_mlp, 2u);
     ggml_free(ctx);
+}
+
+TEST_CASE(pp4_micro_chunk_policy_preserves_pp2_and_avoids_over_splitting_inter_ubatch) {
+    using cv84x6::backend::build_pp_pingpong_schedule;
+    using cv84x6::backend::choose_pp_micro_chunk_policy;
+
+    // 1. PP=2 policy must remain 100% unchanged (zero regression).
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  true,  false, true,  0, 2u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true,  false, true,  0, 2u), 2048u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(4096u, true,  false, true,  0, 2u), 1024u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  false, false, true,  0, 2u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, false, false, true,  0, 2u), 256u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true,  true,  false, 0, 2u), 1024u);
+
+    // 2. PP=4 inter_ubatch_async: avoid chopping MoE/HC -ub 512 into 4x128 while keeping
+    //    M=2048 well-pipelined across 4 stages (K=4 per ubatch -> 8 chunks over pp4K).
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  true,  false, true,  0, 4u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  true,  true,  true,  0, 4u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true,  false, true,  0, 4u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true,  true,  true,  0, 4u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  false, false, true,  0, 4u), 256u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, false, false, true,  0, 4u), 256u);
+
+    // 3. PP=4 single-ubatch: preserve K >= n_ranks to bound pipeline bubble.
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  true,  false, false, 0, 4u), 128u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true,  false, false, 0, 4u), 512u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(4096u, true,  true,  false, 0, 4u), 1024u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(512u,  false, false, false, 0, 4u), 128u);
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, false, false, false, 0, 4u), 256u);
+
+    // 4. Env override always respected.
+    ASSERT_EQ(choose_pp_micro_chunk_policy(2048u, true, false, true, 1024, 4u), 1024u);
+
+    const auto sched4 = build_pp_pingpong_schedule(8u, 4u);
+    ASSERT_EQ(sched4.n_steps, 11u);
+    ASSERT_NEAR(sched4.bubble_fraction, 3.0 / 11.0, 1e-9);
+}
+
+TEST_CASE(pp_nstage_async_scheduler_4stage_overlap_tail_ordering_and_error_recovery) {
+    using cv84x6::backend::PpAsyncScheduler;
+
+    for (size_t n_stages : {size_t(2), size_t(4)}) {
+        const size_t n_hops = n_stages - 1u;
+        constexpr uint32_t kChunks = 8u;
+
+        // Per-hop double-buffered handoff slots (tested under TSan for zero data races!).
+        std::vector<std::array<uint64_t, 2>> stage_out_buf(n_hops, {0u, 0u});
+        std::vector<std::array<uint64_t, 2>> stage_in_buf(n_hops, {0u, 0u});
+        std::vector<uint64_t> stage_local(n_stages, 0u);
+        std::vector<std::vector<uint64_t>> stage_seen(n_stages);
+
+        std::atomic<int> active_stages{0};
+        std::atomic<int> max_active_stages{0};
+        std::atomic<uint64_t> tail_ran_after_count{0};
+        std::atomic<bool> tail_ran{false};
+
+        auto xfer_fn = [&](size_t hop, uint32_t slot, size_t bytes) {
+            ASSERT_EQ(bytes, sizeof(uint64_t));
+            stage_in_buf[hop][slot] = stage_out_buf[hop][slot];
+        };
+        auto copy_out_fn = [&](size_t rank, uint32_t out_slot, size_t bytes) {
+            ASSERT_EQ(bytes, sizeof(uint64_t));
+            stage_out_buf[rank][out_slot] = stage_local[rank];
+        };
+
+        PpAsyncScheduler sched(n_stages, xfer_fn, copy_out_fn);
+
+        for (uint32_t k = 0; k < kChunks; ++k) {
+            const uint64_t v0 = static_cast<uint64_t>(k + 1u) * 100u;
+            stage_local[0] = v0;
+            stage_seen[0].push_back(v0);
+
+            const uint32_t slot0 = sched.acquire_out_slot();
+            stage_out_buf[0][slot0] = stage_local[0];
+
+            std::vector<PpAsyncScheduler::StageFn> fns(n_hops);
+            for (size_t r = 1; r < n_stages; ++r) {
+                fns[r - 1u] = [&, r](uint32_t in_slot, const std::function<void()>& release_in) {
+                    const uint64_t in_val = stage_in_buf[r - 1u][in_slot];
+                    release_in(); // Early release of upstream slot before compute!
+                    const int cur = active_stages.fetch_add(1, std::memory_order_acq_rel) + 1;
+                    int prev = max_active_stages.load(std::memory_order_relaxed);
+                    while (cur > prev && !max_active_stages.compare_exchange_weak(prev, cur)) {}
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    const uint64_t out_val = in_val + static_cast<uint64_t>(r);
+                    stage_local[r] = out_val;
+                    stage_seen[r].push_back(out_val);
+                    active_stages.fetch_sub(1, std::memory_order_acq_rel);
+                };
+            }
+            sched.submit_handoff(slot0, sizeof(uint64_t), std::move(fns));
+        }
+
+        sched.submit_tail([&]() {
+            tail_ran_after_count.store(stage_seen[n_stages - 1u].size(), std::memory_order_release);
+            tail_ran.store(true, std::memory_order_release);
+        });
+        sched.drain();
+
+        ASSERT_TRUE(!sched.has_inflight());
+        ASSERT_TRUE(tail_ran.load());
+        ASSERT_EQ(tail_ran_after_count.load(), size_t(kChunks));
+        for (size_t r = 0; r < n_stages; ++r) {
+            ASSERT_EQ(stage_seen[r].size(), size_t(kChunks));
+            for (uint32_t k = 0; k < kChunks; ++k) {
+                const uint64_t expected = static_cast<uint64_t>(k + 1u) * 100u + (r * (r + 1u)) / 2u;
+                ASSERT_EQ(stage_seen[r][k], expected);
+            }
+        }
+        if (n_stages == 4u) {
+            ASSERT_TRUE(max_active_stages.load() >= 2);
+        }
+
+        // Verify exception propagation at every stage & hop + clean recovery after drain().
+        for (size_t fail_stage = 1; fail_stage < n_stages; ++fail_stage) {
+            bool caught = false;
+            for (uint32_t k = 0; k < 3u; ++k) {
+                uint32_t s = 0;
+                try {
+                    s = sched.acquire_out_slot();
+                } catch (const std::runtime_error& ex) {
+                    if (std::string(ex.what()) == "injected-stage-error") caught = true;
+                    break;
+                }
+                stage_out_buf[0][s] = 777u;
+                std::vector<PpAsyncScheduler::StageFn> fns(n_hops);
+                for (size_t r = 1; r < n_stages; ++r) {
+                    fns[r - 1u] = [&, r, k, fail_stage](uint32_t in_slot, const std::function<void()>& release_in) {
+                        const uint64_t v = stage_in_buf[r - 1u][in_slot];
+                        release_in();
+                        if (k == 0u && r == fail_stage) {
+                            throw std::runtime_error("injected-stage-error");
+                        }
+                        stage_local[r] = v + 1u;
+                    };
+                }
+                sched.submit_handoff(s, sizeof(uint64_t), std::move(fns));
+            }
+            try {
+                sched.drain();
+            } catch (const std::runtime_error& ex) {
+                if (std::string(ex.what()) == "injected-stage-error") caught = true;
+            }
+            ASSERT_TRUE(caught);
+            ASSERT_TRUE(!sched.has_inflight());
+
+            // Post-error recovery: next normal chunk must succeed!
+            uint64_t recovered = 0;
+            const uint32_t s_ok = sched.acquire_out_slot();
+            stage_out_buf[0][s_ok] = 900u;
+            std::vector<PpAsyncScheduler::StageFn> fns_ok(n_hops);
+            for (size_t r = 1; r < n_stages; ++r) {
+                fns_ok[r - 1u] = [&, r](uint32_t in_slot, const std::function<void()>& release_in) {
+                    const uint64_t v = stage_in_buf[r - 1u][in_slot];
+                    release_in();
+                    stage_local[r] = v + 1u;
+                    if (r + 1u == n_stages) recovered = stage_local[r];
+                };
+            }
+            sched.submit_handoff(s_ok, sizeof(uint64_t), std::move(fns_ok));
+            sched.drain();
+            ASSERT_EQ(recovered, 900u + static_cast<uint64_t>(n_hops));
+        }
+    }
 }
 
 int main(int argc, char** argv) {

@@ -241,24 +241,25 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
     }
 
     // ------------------------------------------------------------------------
-    // Path 2: Prefill (M > 8) — Micro-Batched Async Ping-Pong & Inter-Ubatch Async PP=2
+    // Path 2: Prefill (M > 8) — Micro-Batched Async Ping-Pong & Inter-Ubatch Async PP=2/4
     // ------------------------------------------------------------------------
     auto& pipe = ensure_pp_async_pipeline(ctx, group);
     pipe.clear_pending_async_logits();
+    const size_t final_r = n_ranks - 1u;
     const bool has_outputs = (g.n_outputs > 0u) || g.final_hidden_tensor != nullptr ||
                              g.h_nextn_dev != nullptr || !g.sampled_rows.empty() ||
                              g.sampling_tail.valid;
     const bool async_enabled =
-        (n_ranks == 2u) && ctx.pp_inter_ubatch_allowed &&
+        (n_ranks >= 2u) && ctx.pp_inter_ubatch_allowed &&
         !env_flag("CV84X6_NO_PP_ASYNC") && !env_flag("CV84X6_NO_PP_INTER_UBATCH");
     const bool can_inter_ubatch_zero_out = async_enabled && !has_outputs;
     const bool can_inter_ubatch_async_logits =
         async_enabled && (g.n_outputs > 0u) && (g.logits_tensor != nullptr) &&
-        stage_g[1].hc_head.active && stage_g[1].has_lm_head &&
+        stage_g[final_r].hc_head.active && stage_g[final_r].has_lm_head &&
         (g.final_hidden_tensor == nullptr) && (g.h_nextn_dev == nullptr) &&
         g.sampled_rows.empty() && !g.sampling_tail.valid;
     const bool stage1_already_busy = pipe.has_inflight();
-    const bool use_async = (n_ranks == 2u) && !env_flag("CV84X6_NO_PP_ASYNC");
+    const bool use_async = (n_ranks >= 2u) && !env_flag("CV84X6_NO_PP_ASYNC");
 
     // Stage 0 preparation on main thread (NEVER touches sc1 while stage1_thr_ may be running!)
     auto& sc0 = *ctx.multi_sub_ctxs[0];
@@ -288,9 +289,12 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
     const bool leave_inflight = allow_inter_ubatch || allow_async_logits;
 
     // Build micro-chunk schedule
+    const bool inter_ubatch_chunk =
+        allow_inter_ubatch ||
+        (stage1_already_busy && use_async && (n_ranks >= 4u ? (g.M <= 2048u) : (g.M <= 1024u)));
     const uint32_t chunk_cap = choose_pp_micro_chunk_policy(
         g.M, /*is_moe=*/true, /*is_hc=*/true,
-        /*inter_ubatch_async=*/(allow_inter_ubatch || (stage1_already_busy && use_async && g.M <= 1024u)),
+        inter_ubatch_chunk,
         env_int("CV84X6_PP_CHUNK", 0),
         n_ranks);
 
@@ -387,15 +391,24 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
     const auto full_qsa_rope = sc0.qsa_rope_table;
 
     // ------------------------------------------------------------------------
-    // Async 2-chip Ping-Pong + Inter-Ubatch Async Pipeline Path
+    // Async N-Stage (N=2, 4, ...) Ping-Pong + Inter-Ubatch Async Pipeline Path
     // ------------------------------------------------------------------------
     if (use_async && !use_c2c) {
         pipe.ensure_handoff_capacity(max_handoff_bytes);
 
-        // Owned packet for Stage 1 (zero pointers into transient llama.cpp cgraph tensors!).
-        struct Stage1Packet {
-            MatchedLlmGraph sg1;
-            HcInputs in1;
+        // Owned packet for Stages 1..N-1 (zero pointers into transient llama.cpp cgraph tensors!).
+        // Each `ranks[r]` entry is touched exclusively by rank `r`'s dedicated stage thread.
+        struct RankHcState {
+            MatchedLlmGraph sg;
+            HcInputs in;
+            bool history_prepared = false;
+            HcHistory history;
+            const MoeAuxPack* aux = nullptr;
+            BufferContext* wbuf = nullptr;
+        };
+        struct MultiStageHcPacket {
+            size_t n_ranks = 2;
+            std::vector<RankHcState> ranks;
             std::vector<int64_t> kidxs;
             std::vector<int32_t> pos;
             std::vector<int32_t> outids;
@@ -407,51 +420,57 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
             RopeFreqTable llm_rope;
             RopeFreqTable qsa_rope;
             bool mrope_used = false;
-            bool history_prepared = false;
-            HcHistory history;
-            const MoeAuxPack* aux1 = nullptr;
-            BufferContext* wbuf1 = nullptr;
             std::vector<uint16_t> collected_hc_rows;
             uint32_t full_n_outputs = 0;
             bool need_collect_rows = false;
         };
-        auto pkt = std::make_shared<Stage1Packet>();
-        pkt->sg1 = stage_g[1];
-        pkt->wbuf1 = find_buffer(pkt->sg1.layers[0].attn_norm_w->buffer);
-        if (!pkt->wbuf1 || !pkt->in1.resolve(pkt->sg1, pkt->wbuf1)) {
-            sc0.stage_output_keep_in_ion = false;
-            return GGML_STATUS_FAILED;
-        }
-        // Copy staged metadata from in0 (identical QSA/KV batch metadata across stages, zero sc1 touch!)
-        pkt->in1.max_seq = in0.max_seq;
-        pkt->in1.n_kv_streams = in0.n_kv_streams;
-        pkt->in1.qsa_n_kv_override = in0.qsa_n_kv_override;
-        pkt->in1.kv_stream_bytes =
-            static_cast<uint64_t>(pkt->in1.first_fa->n_kv_heads) * pkt->in1.max_seq *
-            pkt->in1.first_fa->head_dim * 2ULL;
-        pkt->in1.n_pool = in0.n_pool;
-        pkt->in1.n_new_pools = in0.n_new_pools;
-        pkt->in1.host_idx_k_idxs = in0.host_idx_k_idxs;
-        pkt->in1.host_pool_cells = in0.host_pool_cells;
-        pkt->in1.host_pool_idxs = in0.host_pool_idxs;
-        pkt->in1.host_pool_mask_f16 = in0.host_pool_mask_f16;
-        pkt->in1.host_tail_idxs = in0.host_tail_idxs;
-        pkt->in1.host_new_pool_idxs = in0.host_new_pool_idxs;
-        pkt->in1.host_new_pool_rep = in0.host_new_pool_rep;
-        pkt->in1.host_new_pool_pos = in0.host_new_pool_pos;
-        // Clear transient cgraph pointers on pkt->sg1 when running inter-ubatch async!
-        if (leave_inflight) {
-            for (auto& l : pkt->sg1.layers) {
-                l.k_cache_view = nullptr;
-                l.gdn_s_copy = nullptr;
+        auto pkt = std::make_shared<MultiStageHcPacket>();
+        pkt->n_ranks = n_ranks;
+        pkt->ranks.resize(n_ranks);
+        for (size_t r = 1u; r < n_ranks; ++r) {
+            auto& rs = pkt->ranks[r];
+            rs.sg = stage_g[r];
+            rs.wbuf = find_buffer(rs.sg.layers[0].attn_norm_w->buffer);
+            if (!rs.wbuf || !rs.in.resolve(rs.sg, rs.wbuf)) {
+                sc0.stage_output_keep_in_ion = false;
+                return GGML_STATUS_FAILED;
+            }
+            // Copy staged metadata from in0 (identical QSA/KV batch metadata across stages, zero downstream sc touch!)
+            rs.in.max_seq = in0.max_seq;
+            rs.in.n_kv_streams = in0.n_kv_streams;
+            rs.in.qsa_n_kv_override = in0.qsa_n_kv_override;
+            rs.in.kv_stream_bytes =
+                static_cast<uint64_t>(rs.in.first_fa->n_kv_heads) * rs.in.max_seq *
+                rs.in.first_fa->head_dim * 2ULL;
+            rs.in.n_pool = in0.n_pool;
+            rs.in.n_new_pools = in0.n_new_pools;
+            rs.in.host_idx_k_idxs = in0.host_idx_k_idxs;
+            rs.in.host_pool_cells = in0.host_pool_cells;
+            rs.in.host_pool_idxs = in0.host_pool_idxs;
+            rs.in.host_pool_mask_f16 = in0.host_pool_mask_f16;
+            rs.in.host_tail_idxs = in0.host_tail_idxs;
+            rs.in.host_new_pool_idxs = in0.host_new_pool_idxs;
+            rs.in.host_new_pool_rep = in0.host_new_pool_rep;
+            rs.in.host_new_pool_pos = in0.host_new_pool_pos;
+            if (leave_inflight) {
+                for (auto& l : rs.sg.layers) {
+                    l.k_cache_view = nullptr;
+                    l.gdn_s_copy = nullptr;
+                }
             }
         }
         pkt->kidxs = full_kidxs;
         pkt->pos = full_pos;
         pkt->outids = full_outids;
-        if (pkt->sg1.has_ple && !full_ple_bf16.empty() && full_ple_emb_dim > 0u) {
-            pkt->ple_bf16 = full_ple_bf16;
-            pkt->ple_emb_dim = full_ple_emb_dim;
+        if (!full_ple_bf16.empty() && full_ple_emb_dim > 0u) {
+            bool any_downstream_ple = false;
+            for (size_t r = 1u; r < n_ranks; ++r) {
+                any_downstream_ple |= pkt->ranks[r].sg.has_ple;
+            }
+            if (any_downstream_ple) {
+                pkt->ple_bf16 = full_ple_bf16;
+                pkt->ple_emb_dim = full_ple_emb_dim;
+            }
         }
         if (has_scopy) {
             pkt->scopy = sc0.host_scopy_buf;
@@ -468,139 +487,169 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
                 static_cast<size_t>(g.n_outputs) * g.hc_mult * g.hidden_size, 0u);
         }
 
-        // If recurrent sync is needed, drain first so Stage 1 can safely read gdn_s_copy.
+        // If recurrent sync is needed, drain first so downstream ranks can safely read gdn_s_copy.
         if (need_sync_rs) pipe.drain();
 
         const auto t_start = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         double s0_ms = 0.0;
 
-        for (size_t k = 0; k < chunks.size(); ++k) {
-            const auto& ck = chunks[k];
-            const uint32_t cur_M = static_cast<uint32_t>(ck.tok_list.size());
-            const size_t handoff_bytes =
-                static_cast<size_t>(cur_M) * g.hc_mult * g.hidden_size * sizeof(uint16_t);
+        try {
+            for (size_t k = 0; k < chunks.size(); ++k) {
+                const auto& ck = chunks[k];
+                const uint32_t cur_M = static_cast<uint32_t>(ck.tok_list.size());
+                const size_t handoff_bytes =
+                    static_cast<size_t>(cur_M) * g.hc_mult * g.hidden_size * sizeof(uint16_t);
 
-            // 1. Run Stage 0 on chunk k
-            const auto ts0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            {
-                MoeWorkerPoolSlotGuard pool_guard(0u, use_split_pool);
-                auto ck0 = slice_hc_chunk(stage_g[0], in0, full_kidxs, full_pos, mrope_used,
-                                          full_bf16_in,
-                                          stage_g[0].has_ple ? full_ple_bf16 : std::vector<uint16_t>{},
-                                          stage_g[0].has_ple ? full_ple_emb_dim : 0u, ck,
-                                          (in0.n_qsa_layers > 0u) ? &qsa_slices[k] : nullptr);
-                run_hc_stage_chunk_exec(sc0, rt0, wbuf0, aux0, prep0.history, ck0,
-                                        /*is_stage_in=*/false, /*keep_out_in_ion=*/true,
-                                        nullptr, ck.tok_list, full_outids, 0u);
-            }
-            if (do_prof) {
-                s0_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
-            }
+                // 1. Run Stage 0 on chunk k
+                const auto ts0 = do_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+                {
+                    MoeWorkerPoolSlotGuard pool_guard(0u, use_split_pool);
+                    auto ck0 = slice_hc_chunk(stage_g[0], in0, full_kidxs, full_pos, mrope_used,
+                                              full_bf16_in,
+                                              stage_g[0].has_ple ? full_ple_bf16 : std::vector<uint16_t>{},
+                                              stage_g[0].has_ple ? full_ple_emb_dim : 0u, ck,
+                                              (in0.n_qsa_layers > 0u) ? &qsa_slices[k] : nullptr);
+                    run_hc_stage_chunk_exec(sc0, rt0, wbuf0, aux0, prep0.history, ck0,
+                                            /*is_stage_in=*/false, /*keep_out_in_ion=*/true,
+                                            nullptr, ck.tok_list, full_outids, 0u);
+                }
+                if (do_prof) {
+                    s0_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts0).count();
+                }
 
-            // 2. Copy Stage 0 output [cur_M, 4*H] -> ping-pong stage_out_ion[slot] (fast same-device D2D)
-            const uint32_t slot = pipe.acquire_out_slot();
-            IonBuffer& out_buf = (slot == 1u) ? sc0.stage_out_ion_b : sc0.stage_out_ion;
-            out_buf.copy_from(sc0.neuron_ion, 0, static_cast<size_t>(sc0.stage_out_hidden_off), handoff_bytes);
-            rt0->sync_all();
+                // 2. Copy Stage 0 output [cur_M, 4*H] -> ping-pong stage_out_ion[slot] (fast same-device D2D)
+                const uint32_t slot = pipe.acquire_out_slot();
+                IonBuffer& out_buf = (slot == 1u) ? sc0.stage_out_ion_b : sc0.stage_out_ion;
+                copy_pp_stage_out_for_hop(out_buf, sc0.neuron_ion,
+                                          static_cast<size_t>(sc0.stage_out_hidden_off), handoff_bytes,
+                                          ctx.multi_sub_ctxs[1]->dev_ctx->supports_mmap(),
+                                          ctx.multi_link.force_host_xfer());
+                rt0->sync_all();
 
-            // 3. Enqueue async transfer + Stage 1 execution for chunk k
-            const bool is_last_chunk = (k + 1u == chunks.size());
-            const QsaPoolChunkSlice qslice_copy = (in0.n_qsa_layers > 0u) ? qsa_slices[k] : QsaPoolChunkSlice{};
-            const PpChunkSpec ck_copy = ck;
-            pipe.submit_handoff(slot, handoff_bytes, [&, pkt, ck_copy, qslice_copy, is_last_chunk]() {
-                auto& sc1 = *ctx.multi_sub_ctxs[1];
-                BareRuntime* rt1 = sc1.dev_ctx->ensure_runtime();
-                if (!rt1) throw std::runtime_error("cv84x6-pp-hc: missing rank 1 runtime");
-                MoeWorkerPoolSlotGuard pool_guard(1u, use_split_pool);
+                // 3. Enqueue async transfer + Stages 1..N-1 execution for chunk k
+                const bool is_last_chunk = (k + 1u == chunks.size());
+                const QsaPoolChunkSlice qslice_copy = (in0.n_qsa_layers > 0u) ? qsa_slices[k] : QsaPoolChunkSlice{};
+                std::vector<std::function<void()>> stage_fns;
+                stage_fns.reserve(n_ranks - 1u);
+                for (size_t r = 1u; r < n_ranks; ++r) {
+                    const PpChunkSpec ck_copy = ck;
+                    const bool is_last_rank = (r + 1u == n_ranks);
+                    stage_fns.emplace_back([&, pkt, ck_copy, qslice_copy, r, is_last_rank, is_last_chunk,
+                                            allow_async_logits, use_split_pool]() {
+                        auto& sc = *ctx.multi_sub_ctxs[r];
+                        auto& rs = pkt->ranks[r];
+                        BareRuntime* rt = sc.dev_ctx->ensure_runtime();
+                        if (!rt) throw std::runtime_error("cv84x6-pp-hc: missing rank runtime");
+                        MoeWorkerPoolSlotGuard pool_guard(static_cast<uint32_t>(r & 1u), use_split_pool);
 
-                if (!pkt->history_prepared) {
-                    sc1.host_kidxs_buf = pkt->kidxs;
-                    sc1.host_pos_buf = pkt->pos;
-                    sc1.host_outids_buf = pkt->outids;
-                    if (pkt->has_prestaged_scopy) {
-                        sc1.host_scopy_buf = pkt->scopy;
-                        sc1.has_prestaged_scopy = true;
-                    } else {
-                        sc1.has_prestaged_scopy = false;
-                    }
-                    sc1.host_freq_factors = pkt->freq_factors;
-                    sc1.llm_rope_table = pkt->llm_rope;
-                    sc1.qsa_rope_table = pkt->qsa_rope;
-                    // Register KV layouts once on rank 1's kv_buf
-                    {
-                        std::lock_guard<std::mutex> lk(pkt->in1.kv_buf->mu);
-                        if (pkt->in1.kv_buf->kv_layouts.empty()) {
-                            const uint64_t total_kv_b =
-                                static_cast<uint64_t>(pkt->in1.n_kv_streams) * pkt->in1.kv_stream_bytes;
-                            for (const auto& l : pkt->sg1.layers) {
-                                if (l.is_gdn) continue;
-                                for (const ggml_tensor* kt : {l.k_cache, l.v_cache}) {
-                                    if (!kt) continue;
-                                    const uint64_t boff = pkt->in1.kv_buf->offset_of(kt);
-                                    KvTensorLayout kvl;
-                                    kvl.base_off = boff;
-                                    kvl.end_off = boff + total_kv_b;
-                                    kvl.n_kv_heads = l.n_kv_heads;
-                                    kvl.max_seq = pkt->in1.max_seq;
-                                    kvl.head_dim = l.head_dim;
-                                    kvl.n_streams = pkt->in1.n_kv_streams;
-                                    pkt->in1.kv_buf->kv_layouts[boff] = kvl;
+                        if (!rs.history_prepared) {
+                            sc.host_kidxs_buf = pkt->kidxs;
+                            sc.host_pos_buf = pkt->pos;
+                            sc.host_outids_buf = pkt->outids;
+                            if (pkt->has_prestaged_scopy) {
+                                sc.host_scopy_buf = pkt->scopy;
+                                sc.has_prestaged_scopy = true;
+                            } else {
+                                sc.has_prestaged_scopy = false;
+                            }
+                            sc.host_freq_factors = pkt->freq_factors;
+                            sc.llm_rope_table = pkt->llm_rope;
+                            sc.qsa_rope_table = pkt->qsa_rope;
+                            // Register KV layouts once on rank r's kv_buf
+                            {
+                                std::lock_guard<std::mutex> lk(rs.in.kv_buf->mu);
+                                if (rs.in.kv_buf->kv_layouts.empty()) {
+                                    const uint64_t total_kv_b =
+                                        static_cast<uint64_t>(rs.in.n_kv_streams) * rs.in.kv_stream_bytes;
+                                    for (const auto& l : rs.sg.layers) {
+                                        if (l.is_gdn) continue;
+                                        for (const ggml_tensor* kt : {l.k_cache, l.v_cache}) {
+                                            if (!kt) continue;
+                                            const uint64_t boff = rs.in.kv_buf->offset_of(kt);
+                                            KvTensorLayout kvl;
+                                            kvl.base_off = boff;
+                                            kvl.end_off = boff + total_kv_b;
+                                            kvl.n_kv_heads = l.n_kv_heads;
+                                            kvl.max_seq = rs.in.max_seq;
+                                            kvl.head_dim = l.head_dim;
+                                            kvl.n_streams = rs.in.n_kv_streams;
+                                            rs.in.kv_buf->kv_layouts[boff] = kvl;
+                                        }
+                                    }
                                 }
                             }
+                            rs.aux = &ensure_moe_aux_pack(rs.wbuf, *rt, rs.sg);
+                            HcRequest hprep{sc, rs.sg, rt, rs.wbuf, rs.in, *rs.aux};
+                            if (!hprep.prepare_history()) {
+                                throw std::runtime_error("cv84x6-pp-hc: rank prepare_history failed");
+                            }
+                            rs.history = hprep.history;
+                            rs.history_prepared = true;
                         }
-                    }
-                    pkt->aux1 = &ensure_moe_aux_pack(pkt->wbuf1, *rt1, pkt->sg1);
-                    HcRequest hprep{sc1, pkt->sg1, rt1, pkt->wbuf1, pkt->in1, *pkt->aux1};
-                    if (!hprep.prepare_history()) {
-                        throw std::runtime_error("cv84x6-pp-hc: rank 1 prepare_history failed");
-                    }
-                    pkt->history = hprep.history;
-                    pkt->history_prepared = true;
-                }
 
-                auto ck1 = slice_hc_chunk(pkt->sg1, pkt->in1, pkt->kidxs, pkt->pos, pkt->mrope_used,
-                                          {}, pkt->ple_bf16, pkt->ple_emb_dim, ck_copy,
-                                          (pkt->in1.n_qsa_layers > 0u) ? &qslice_copy : nullptr);
-                const bool single_chunk_direct_head =
-                    !pkt->need_collect_rows && is_last_chunk && (pkt->full_n_outputs > 0u);
-                if (single_chunk_direct_head) {
-                    sc1.host_outids_buf = pkt->outids;
-                }
-                run_hc_stage_chunk_exec(
-                    sc1, rt1, pkt->wbuf1, *pkt->aux1, pkt->history, ck1,
-                    /*is_stage_in=*/true,
-                    /*keep_out_in_ion=*/!single_chunk_direct_head,
-                    pkt->need_collect_rows ? pkt->collected_hc_rows.data() : nullptr,
-                    ck_copy.tok_list, pkt->outids, pkt->full_n_outputs);
+                        struct HcStageFlagGuard {
+                            BackendContext& c;
+                            explicit HcStageFlagGuard(BackendContext& bc) : c(bc) {}
+                            ~HcStageFlagGuard() {
+                                c.use_stage_in_ion = false;
+                                c.stage_output_keep_in_ion = false;
+                            }
+                        } flag_guard(sc);
 
-                // Final chunk with multi-chunk output collection -> run hc_head + lm_head ONCE (unless deferred to async logits!)
-                if (is_last_chunk && pkt->need_collect_rows && pkt->full_n_outputs > 0u && !allow_async_logits) {
-                    HcRequest head_req{sc1, pkt->sg1, rt1, pkt->wbuf1, pkt->in1, *pkt->aux1};
-                    head_req.history = pkt->history;
-                    head_req.scratch.neuron = plan_neuron_layout(
-                        std::max(pkt->full_n_outputs, static_cast<uint32_t>(ck_copy.tok_list.size())),
-                        pkt->sg1.hidden_size, pkt->in1.max_ffn_exp,
-                        pkt->in1.n_heads ? pkt->in1.n_heads : 16u,
-                        pkt->in1.n_kv_heads ? pkt->in1.n_kv_heads : 2u,
-                        pkt->in1.head_dim ? pkt->in1.head_dim : 256u,
-                        pkt->in1.any_attn_gate, pkt->in1.gdn_nk, pkt->in1.gdn_nv, pkt->in1.gdn_hd, false);
-                    head_req.scratch.moe = plan_moe_scratch_layout(
-                        std::max(pkt->full_n_outputs, static_cast<uint32_t>(ck_copy.tok_list.size())),
-                        pkt->sg1.hidden_size, pkt->in1.max_ffn_exp, pkt->in1.max_top_k,
-                        pkt->in1.max_ffn_shexp, true);
-                    head_req.scratch.hc = plan_qwen4_scratch_layout(
-                        std::max(pkt->full_n_outputs, static_cast<uint32_t>(ck_copy.tok_list.size())),
-                        pkt->sg1.hidden_size, pkt->sg1.hc_mult, pkt->sg1.hc_low_rank,
-                        0u, 0u, pkt->history.gdn_n_seqs, pkt->in1.idx_n_heads, pkt->in1.idx_head_dim);
-                    head_req.scratch.moe_base = head_req.scratch.neuron.total_bytes;
-                    head_req.scratch.q4_base = head_req.scratch.moe_base + head_req.scratch.moe.total_bytes;
-                    ggml_status hst = head_req.publish_prefill_hc_rows(
-                        pkt->collected_hc_rows.data(), pkt->full_n_outputs);
-                    if (hst != GGML_STATUS_SUCCESS) {
-                        throw std::runtime_error("cv84x6-pp-hc: publish_prefill_hc_rows failed");
-                    }
+                        auto ckr = slice_hc_chunk(
+                            rs.sg, rs.in, pkt->kidxs, pkt->pos, pkt->mrope_used,
+                            {},
+                            rs.sg.has_ple ? pkt->ple_bf16 : std::vector<uint16_t>{},
+                            rs.sg.has_ple ? pkt->ple_emb_dim : 0u,
+                            ck_copy,
+                            (rs.in.n_qsa_layers > 0u) ? &qslice_copy : nullptr);
+                        const bool single_chunk_direct_head =
+                            is_last_rank && !pkt->need_collect_rows && is_last_chunk && (pkt->full_n_outputs > 0u);
+                        if (single_chunk_direct_head) {
+                            sc.host_outids_buf = pkt->outids;
+                        }
+                        run_hc_stage_chunk_exec(
+                            sc, rt, rs.wbuf, *rs.aux, rs.history, ckr,
+                            /*is_stage_in=*/true,
+                            /*keep_out_in_ion=*/(!is_last_rank || !single_chunk_direct_head),
+                            (is_last_rank && pkt->need_collect_rows) ? pkt->collected_hc_rows.data() : nullptr,
+                            ck_copy.tok_list, pkt->outids, is_last_rank ? pkt->full_n_outputs : 0u);
+
+                        // Final chunk on final rank with multi-chunk output collection -> run hc_head + lm_head ONCE
+                        if (is_last_rank && is_last_chunk && pkt->need_collect_rows &&
+                            pkt->full_n_outputs > 0u && !allow_async_logits) {
+                            HcRequest head_req{sc, rs.sg, rt, rs.wbuf, rs.in, *rs.aux};
+                            head_req.history = rs.history;
+                            const uint32_t head_M =
+                                std::max(pkt->full_n_outputs, static_cast<uint32_t>(ck_copy.tok_list.size()));
+                            head_req.scratch.neuron = plan_neuron_layout(
+                                head_M, rs.sg.hidden_size, rs.in.max_ffn_exp,
+                                rs.in.n_heads ? rs.in.n_heads : 16u,
+                                rs.in.n_kv_heads ? rs.in.n_kv_heads : 2u,
+                                rs.in.head_dim ? rs.in.head_dim : 256u,
+                                rs.in.any_attn_gate, rs.in.gdn_nk, rs.in.gdn_nv, rs.in.gdn_hd, false);
+                            head_req.scratch.moe = plan_moe_scratch_layout(
+                                head_M, rs.sg.hidden_size, rs.in.max_ffn_exp, rs.in.max_top_k,
+                                rs.in.max_ffn_shexp, true);
+                            head_req.scratch.hc = plan_qwen4_scratch_layout(
+                                head_M, rs.sg.hidden_size, rs.sg.hc_mult, rs.sg.hc_low_rank,
+                                0u, 0u, rs.history.gdn_n_seqs, rs.in.idx_n_heads, rs.in.idx_head_dim);
+                            head_req.scratch.moe_base = head_req.scratch.neuron.total_bytes;
+                            head_req.scratch.q4_base = head_req.scratch.moe_base + head_req.scratch.moe.total_bytes;
+                            ggml_status hst = head_req.publish_prefill_hc_rows(
+                                pkt->collected_hc_rows.data(), pkt->full_n_outputs);
+                            if (hst != GGML_STATUS_SUCCESS) {
+                                throw std::runtime_error("cv84x6-pp-hc: publish_prefill_hc_rows failed");
+                            }
+                        }
+                    });
                 }
-            });
+                pipe.submit_handoff(slot, handoff_bytes, std::move(stage_fns));
+            }
+        } catch (...) {
+            sc0.stage_output_keep_in_ion = false;
+            pipe.drain();
+            throw;
         }
 
         sc0.stage_output_keep_in_ion = false;
@@ -608,27 +657,28 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
             const uint32_t max_rows_for_head = std::max(pkt->full_n_outputs, max_ck_M);
             pipe.set_pending_async_logits(
                 g.logits_tensor,
-                [&, pkt, max_rows_for_head, use_split_pool](void* dst, size_t offset, size_t size) {
-                    auto& sc1 = *ctx.multi_sub_ctxs[1];
-                    BareRuntime* rt1 = sc1.dev_ctx->ensure_runtime();
-                    if (!rt1 || !pkt->aux1) {
-                        throw std::runtime_error("cv84x6-pp-hc: missing rank 1 state for async logits");
+                [&, pkt, final_r, max_rows_for_head, use_split_pool](void* dst, size_t offset, size_t size) {
+                    auto& sc = *ctx.multi_sub_ctxs[final_r];
+                    auto& rs = pkt->ranks[final_r];
+                    BareRuntime* rt = sc.dev_ctx->ensure_runtime();
+                    if (!rt || !rs.aux) {
+                        throw std::runtime_error("cv84x6-pp-hc: missing final rank state for async logits");
                     }
-                    MoeWorkerPoolSlotGuard pool_guard(1u, use_split_pool);
-                    HcRequest head_req{sc1, pkt->sg1, rt1, pkt->wbuf1, pkt->in1, *pkt->aux1};
-                    head_req.history = pkt->history;
+                    MoeWorkerPoolSlotGuard pool_guard(static_cast<uint32_t>(final_r & 1u), use_split_pool);
+                    HcRequest head_req{sc, rs.sg, rt, rs.wbuf, rs.in, *rs.aux};
+                    head_req.history = rs.history;
                     head_req.scratch.neuron = plan_neuron_layout(
-                        max_rows_for_head, pkt->sg1.hidden_size, pkt->in1.max_ffn_exp,
-                        pkt->in1.n_heads ? pkt->in1.n_heads : 16u,
-                        pkt->in1.n_kv_heads ? pkt->in1.n_kv_heads : 2u,
-                        pkt->in1.head_dim ? pkt->in1.head_dim : 256u,
-                        pkt->in1.any_attn_gate, pkt->in1.gdn_nk, pkt->in1.gdn_nv, pkt->in1.gdn_hd, false);
+                        max_rows_for_head, rs.sg.hidden_size, rs.in.max_ffn_exp,
+                        rs.in.n_heads ? rs.in.n_heads : 16u,
+                        rs.in.n_kv_heads ? rs.in.n_kv_heads : 2u,
+                        rs.in.head_dim ? rs.in.head_dim : 256u,
+                        rs.in.any_attn_gate, rs.in.gdn_nk, rs.in.gdn_nv, rs.in.gdn_hd, false);
                     head_req.scratch.moe = plan_moe_scratch_layout(
-                        max_rows_for_head, pkt->sg1.hidden_size, pkt->in1.max_ffn_exp, pkt->in1.max_top_k,
-                        pkt->in1.max_ffn_shexp, true);
+                        max_rows_for_head, rs.sg.hidden_size, rs.in.max_ffn_exp, rs.in.max_top_k,
+                        rs.in.max_ffn_shexp, true);
                     head_req.scratch.hc = plan_qwen4_scratch_layout(
-                        max_rows_for_head, pkt->sg1.hidden_size, pkt->sg1.hc_mult, pkt->sg1.hc_low_rank,
-                        0u, 0u, pkt->history.gdn_n_seqs, pkt->in1.idx_n_heads, pkt->in1.idx_head_dim);
+                        max_rows_for_head, rs.sg.hidden_size, rs.sg.hc_mult, rs.sg.hc_low_rank,
+                        0u, 0u, rs.history.gdn_n_seqs, rs.in.idx_n_heads, rs.in.idx_head_dim);
                     head_req.scratch.moe_base = head_req.scratch.neuron.total_bytes;
                     head_req.scratch.q4_base = head_req.scratch.moe_base + head_req.scratch.moe.total_bytes;
                     if (!head_req.publish_prefill_hc_rows_to_host(
@@ -643,20 +693,20 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
             const double wall_ms =
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_start).count();
             std::fprintf(stderr,
-                         "[cv84x6-pp-prof] hc M=%u chunks=%zu inter_async=%d async_logits=%d s0=%.2fms wall=%.2fms "
-                         "s1_cum=%.2fms(%llu) xfer_cum=%.2fms(%llu)\n",
-                         g.M, chunks.size(), leave_inflight ? 1 : 0, allow_async_logits ? 1 : 0, s0_ms, wall_ms,
-                         pipe.stage1_us_total.load() / 1000.0,
-                         (unsigned long long)pipe.stage1_count.load(),
-                         pipe.xfer_us_total.load() / 1000.0,
-                         (unsigned long long)pipe.xfer_count.load());
+                         "[cv84x6-pp-prof] hc N=%zu M=%u chunks=%zu inter_async=%d async_logits=%d s0=%.2fms wall=%.2fms "
+                         "sN_cum=%.2fms(%llu) xfer_cum=%.2fms(%llu)\n",
+                         n_ranks, g.M, chunks.size(), leave_inflight ? 1 : 0, allow_async_logits ? 1 : 0, s0_ms, wall_ms,
+                         pipe.stage_us_total() / 1000.0,
+                         (unsigned long long)pipe.stage_count(),
+                         pipe.xfer_us_total() / 1000.0,
+                         (unsigned long long)pipe.xfer_count());
         }
         ctx.stats.llm_fused_calls++;
         return GGML_STATUS_SUCCESS;
     }
 
     // ------------------------------------------------------------------------
-    // Synchronous Lockstep Fallback (CV84X6_NO_PP_ASYNC=1, CV84X6_PP_C2C=1, or N > 2)
+    // Synchronous Lockstep Fallback (CV84X6_NO_PP_ASYNC=1 or CV84X6_PP_C2C=1)
     // ------------------------------------------------------------------------
     if (ctx.pp_async_state) ctx.drain_pp_async();
     std::vector<HcInputs> stage_in(n_ranks);
