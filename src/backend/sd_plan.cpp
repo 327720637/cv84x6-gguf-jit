@@ -253,14 +253,17 @@ void SegmentPlanner::match_conv_transpose_1d(int i, const ggml_tensor* n) {
             badd->src[1]->type == GGML_TYPE_F32 &&
             badd->src[1]->ne[0] == 1 && badd->src[1]->ne[1] == static_cast<int64_t>(OC) &&
             badd->src[1]->ne[2] == 1 && badd->src[1]->ne[3] == 1) {
-            bias = peel_reshape_view(badd->src[1]);
-            int bit = -1;
-            if (is_unclaimed_node(badd->src[1], bit) && badd->src[1]->op == GGML_OP_RESHAPE &&
-                use_count(badd->src[1]) == 1) {
-                owned.push_back(bit);
+            const ggml_tensor* cand_b = peel_reshape_view(badd->src[1]);
+            if (cand_b && cand_b->op == GGML_OP_NONE && is_static_weight_buf(cand_b->buffer)) {
+                bias = cand_b;
+                int bit = -1;
+                if (is_unclaimed_node(badd->src[1], bit) && badd->src[1]->op == GGML_OP_RESHAPE &&
+                    use_count(badd->src[1]) == 1) {
+                    owned.push_back(bit);
+                }
+                owned.push_back(badd_idx);
+                cur = badd;
             }
-            owned.push_back(badd_idx);
-            cur = badd;
         }
     }
 
@@ -2133,7 +2136,9 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
                 if (badd_idx >= 0) {
                     const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
                     if (badd->op == GGML_OP_ADD && badd->src[0] == cur &&
-                        badd->src[1] && badd->src[1]->ne[0] == N_out &&
+                        badd->src[1] && badd->src[1]->op == GGML_OP_NONE &&
+                        is_static_weight_buf(badd->src[1]->buffer) &&
+                        badd->src[1]->ne[0] == N_out &&
                         ggml_nrows(badd->src[1]) == 1 && badd->src[1]->type == GGML_TYPE_F32) {
                         bias = badd->src[1];
                         owned.push_back(badd_idx);

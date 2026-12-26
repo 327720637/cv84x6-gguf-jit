@@ -652,6 +652,7 @@ bool SegmentRun::linear() {
         uint64_t bias_dev_addr = 0;
         if (fuse_bias_npu) {
             if (!st.get_or_stage_static_f32(*rt, seg.bias, N_out, mmap, bias_dev_addr)) {
+                pool.prepare_cpu_read(seg.bias);
                 auto b_host = fetch_tensor_as_f32_flat(seg.bias);
                 const uint64_t aux_base = pool.alloc_aux(b_host.size() * sizeof(float));
                 upload_f32_to_ion(pool.aux_ion(), aux_base, b_host.data(), b_host.size(), mmap);
@@ -720,6 +721,7 @@ bool SegmentRun::linear() {
         uint64_t bias_dev_addr = 0;
         if (seg.bias) {
             if (!st.get_or_stage_static_f32(*rt, seg.bias, wb.n_pad, mmap, bias_dev_addr)) {
+                pool.prepare_cpu_read(seg.bias);
                 auto b_f32 = fetch_tensor_as_f32_flat(seg.bias);
                 b_f32.resize(wb.n_pad, 0.0f);
                 const uint64_t aux_base = pool.alloc_aux(b_f32.size() * sizeof(float));

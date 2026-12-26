@@ -2172,6 +2172,48 @@ TEST_CASE(sd_umt5_rel_bias_wan_per_frame_and_causal_conv3d) {
         assert_close(ref, got, 5e-2f, "sd_wan_vae_causal_conv3d_and_rmsnorm");
         ggml_free(ctx);
     }
+
+    // 10. M=1 dynamic residual ADD after Linear (e.g. dual time_in + ref_time_in embedders)
+    //     must NOT be misclassified as a static bias leaf.
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t K = 512, N = 512;
+        ggml_tensor* x1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor* x2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, K, 1);
+        ggml_tensor* w1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, N);
+        ggml_tensor* w2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, K, N);
+        ggml_tensor* y1 = ggml_mul_mat(ctx, w1, x1);
+        ggml_tensor* y2 = ggml_mul_mat(ctx, w2, x2);
+        ggml_tensor* out = ggml_add(ctx, y1, y2);
+
+        auto x1v = rand_vec(rng, K, -0.5f, 0.5f);
+        auto x2v = rand_vec(rng, K, -0.5f, 0.5f);
+        auto w1f = rand_vec(rng, N * K, -0.1f, 0.1f);
+        auto w2f = rand_vec(rng, N * K, -0.1f, 0.1f);
+        std::vector<ggml_fp16_t> w1h(w1f.size()), w2h(w2f.size());
+        for (size_t i = 0; i < w1f.size(); ++i) {
+            w1h[i] = ggml_fp32_to_fp16(w1f[i]);
+            w1f[i] = ggml_fp16_to_fp32(w1h[i]);
+            w2h[i] = ggml_fp32_to_fp16(w2f[i]);
+            w2f[i] = ggml_fp16_to_fp32(w2h[i]);
+        }
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x1, x1v}, {x2, x2v}}, {{w1, w1h}, {w2, w2h}}, got);
+
+        std::vector<float> ref(N, 0.0f);
+        for (uint32_t n = 0; n < N; ++n) {
+            double acc = 0.0;
+            for (uint32_t k = 0; k < K; ++k) {
+                acc += static_cast<double>(x1v[k]) * w1f[n * K + k] +
+                       static_cast<double>(x2v[k]) * w2f[n * K + k];
+            }
+            ref[n] = static_cast<float>(acc);
+        }
+        assert_close(ref, got, 4e-2f, "sd_m1_linear_dynamic_add_not_static_bias");
+        ggml_free(ctx);
+    }
 }
 
 int main(int argc, char** argv) {
