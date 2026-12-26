@@ -44,6 +44,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
     if (part == LayerPart::Attention)
         return a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
                a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
+               a.fused_qkv == b.fused_qkv &&
                a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&
                a.kv_bucket == b.kv_bucket && a.max_seq == b.max_seq &&
                a.fa_tag_kv_k_read == b.fa_tag_kv_k_read && a.fa_tag_kv_v_read == b.fa_tag_kv_v_read &&
@@ -53,6 +54,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
                a.rope_mask.mask_off == b.rope_mask.mask_off && a.rope_mask.kv_rows_off == b.rope_mask.kv_rows_off &&
                a.attn_output_gate == b.attn_output_gate &&
                a.attn_output_gate_separate == b.attn_output_gate_separate &&
+               a.attn_output_gate_per_head == b.attn_output_gate_per_head &&
                a.has_rope == b.has_rope &&
                a.rope_interleaved == b.rope_interleaved &&
                a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps;
@@ -74,6 +76,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
            a.prev_ffn_post_norm_eps == b.prev_ffn_post_norm_eps &&
            a.has_out_scale == b.has_out_scale &&
            a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
+           a.fused_qkv == b.fused_qkv &&
            a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&
            a.kv_bucket == b.kv_bucket && a.max_seq == b.max_seq &&
            a.fa_tag_kv_k_read == b.fa_tag_kv_k_read && a.fa_tag_kv_v_read == b.fa_tag_kv_v_read &&
@@ -90,6 +93,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
            a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
            a.attn_output_gate == b.attn_output_gate &&
            a.attn_output_gate_separate == b.attn_output_gate_separate &&
+           a.attn_output_gate_per_head == b.attn_output_gate_per_head &&
            a.has_rope == b.has_rope &&
            a.rope_interleaved == b.rope_interleaved &&
            a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps &&

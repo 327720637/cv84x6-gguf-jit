@@ -122,6 +122,35 @@ bool is_dense_projection(const ggml_tensor* w, bool native_projection) {
            ggml_is_contiguous(w) && w->ne[0] % 16 == 0 && w->ne[1] % 16 == 0;
 }
 
+bool is_attn_gate_projection(const ggml_tensor* w, bool native_projection, bool per_head) {
+    if (!per_head) return is_dense_projection(w, native_projection);
+    if (is_quantized_mm_weight(w)) return true;
+    return w && (w->type == GGML_TYPE_BF16 ||
+           (native_projection && w->type == GGML_TYPE_F16 && w->ne[0] <= 4096)) && ggml_is_matrix(w) &&
+           ggml_is_contiguous(w) && w->ne[0] % 16 == 0 && w->ne[1] >= 1;
+}
+
+bool view_offset_to_producer(const ggml_tensor* t, const ggml_tensor* target, size_t& out_off) {
+    size_t off = 0;
+    int guard = 0;
+    while (t != nullptr && t != target && guard++ < 16) {
+        if (t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            off += t->view_offs;
+            t = t->view_src ? t->view_src : t->src[0];
+            continue;
+        }
+        if (t->op == GGML_OP_CONT || t->op == GGML_OP_DUP || t->op == GGML_OP_CPY) {
+            t = t->src[0];
+            continue;
+        }
+        return false;
+    }
+    if (t != target) return false;
+    out_off = off;
+    return true;
+}
+
 void hash_combine(uint64_t& h, uint64_t v) {
     h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
 }
@@ -1672,34 +1701,60 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const ggml_tensor* gate_view_src = nullptr;
     const ggml_tensor* gate_input = nullptr;
     const ggml_tensor* sep_gate_crop_x = nullptr;
+    int64_t gate_other_d0 = 0;
+    int64_t gate_other_d1 = 0;
     if (fa_reshaped && fa_reshaped->op == GGML_OP_MUL && fa_reshaped->src[0] && fa_reshaped->src[1]) {
         const ggml_tensor* sig = nullptr;
+        const ggml_tensor* sig_mul_operand = nullptr;
         const ggml_tensor* other = nullptr;
         const ggml_tensor* s0 = unwrap_single_view(fa_reshaped->src[0]);
         const ggml_tensor* s1 = unwrap_single_view(fa_reshaped->src[1]);
         if (s0 && s0->op == GGML_OP_UNARY &&
             ggml_get_unary_op(s0) == GGML_UNARY_OP_SIGMOID) {
             sig = s0;
+            sig_mul_operand = fa_reshaped->src[0];
             other = fa_reshaped->src[1];
         } else if (s1 && s1->op == GGML_OP_UNARY &&
                    ggml_get_unary_op(s1) == GGML_UNARY_OP_SIGMOID) {
             sig = s1;
+            sig_mul_operand = fa_reshaped->src[1];
             other = fa_reshaped->src[0];
         }
         if (sig && other) {
+            bool is_per_head_gate = false;
+            int64_t expected_gate_cols = wo->ne[0];
+            if (!ggml_are_same_shape(sig_mul_operand, other)) {
+                // Pure-DAG per-head scalar broadcast gate:
+                //   other:           [head_dim, n_head, M', 1]
+                //   sig_mul_operand: [1,        n_head, M', 1] = reshape(sigmoid([n_head, M']))
+                if (other->ne[0] > 1 && other->ne[1] >= 1 && other->ne[3] == 1 &&
+                    sig_mul_operand->ne[0] == 1 && sig_mul_operand->ne[1] == other->ne[1] &&
+                    sig_mul_operand->ne[2] == other->ne[2] && sig_mul_operand->ne[3] == 1 &&
+                    other->ne[0] * other->ne[1] == wo->ne[0] &&
+                    ggml_is_contiguous(other) && ggml_is_contiguous(sig_mul_operand) &&
+                    unwrap_flatten(sig_mul_operand) == sig &&
+                    sig->src[0] != nullptr && ggml_are_same_shape(sig, sig->src[0])) {
+                    is_per_head_gate = true;
+                    expected_gate_cols = other->ne[1];
+                    gate_other_d0 = other->ne[0];
+                    gate_other_d1 = other->ne[1];
+                } else {
+                    return false;
+                }
+            }
             const ggml_tensor* crop_a = nullptr;
             const ggml_tensor* crop_b = nullptr;
             const ggml_tensor* g_raw = sig->src[0];
-            const auto* raw = other;
-            if (!take_output_rows(raw, crop_a, wo->ne[0], rows) ||
-                !take_output_rows(g_raw, crop_b, wo->ne[0], rows)) return false;
+            const ggml_tensor* raw = is_per_head_gate ? unwrap_flatten(other) : other;
+            if (!raw || !take_output_rows(raw, crop_a, wo->ne[0], rows) ||
+                !take_output_rows(g_raw, crop_b, expected_gate_cols, rows)) return false;
             // Separate attention output gate may crop norm_inp BEFORE wqkv_gate projection:
             //   gate = linear(w_gate, GET_ROWS(norm_inp, inp_out_ids))
             if (crop_a && !crop_b && g_raw && g_raw->op != GGML_OP_GET_ROWS) {
                 const ggml_tensor *wg = nullptr, *wgb = nullptr, *xg = nullptr;
                 if (match_linear(g_raw, wg, wgb, xg) &&
-                    is_dense_projection(wg, native_projection) &&
-                    wg->ne[1] == wo->ne[0]) {
+                    is_attn_gate_projection(wg, native_projection, is_per_head_gate) &&
+                    wg->ne[1] == expected_gate_cols) {
                     const ggml_tensor* xg_uncropped = xg;
                     if (take_output_rows(xg_uncropped, crop_b, norm_inp->ne[0], rows) &&
                         crop_b == crop_a &&
@@ -1711,14 +1766,24 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
             if (crop_a != crop_b || (crop_a && gate_ids)) return false;
             if (crop_a) gate_ids = crop_a;
             if (gate_ids) {
-                if (out_crop_ids || !g_raw || !ggml_are_same_shape(sig, other) ||
-                    !ggml_are_same_shape(sig, sig->src[0]) || !ggml_are_same_shape(fa_reshaped, other) ||
-                    unwrap_flatten(pre_o) != fa_reshaped ||
-                    (sig != fa_reshaped->src[0] && sig != fa_reshaped->src[1])) return false;
+                const bool shape_ok = is_per_head_gate
+                    ? (other->ne[0] * other->ne[1] == wo->ne[0] &&
+                       sig_mul_operand->ne[0] == 1 && sig_mul_operand->ne[1] == other->ne[1] &&
+                       sig_mul_operand->ne[2] == other->ne[2] && sig_mul_operand->ne[3] == 1 &&
+                       unwrap_flatten(sig_mul_operand) == sig &&
+                       ggml_are_same_shape(sig, sig->src[0]) &&
+                       ggml_are_same_shape(fa_reshaped, other))
+                    : (ggml_are_same_shape(sig, other) &&
+                       ggml_are_same_shape(sig, sig->src[0]) &&
+                       ggml_are_same_shape(fa_reshaped, other) &&
+                       (sig == fa_reshaped->src[0] || sig == fa_reshaped->src[1]));
+                if (out_crop_ids || !g_raw || !shape_ok ||
+                    unwrap_flatten(pre_o) != fa_reshaped) return false;
                 // The old gate path materializes the interleaved view as a matrix.
                 gate_input = g_raw->op == GGML_OP_CONT ? g_raw->src[0] : g_raw;
             }
             layer.attn_output_gate = true;
+            layer.attn_output_gate_per_head = is_per_head_gate;
             fa_reshaped = gate_ids ? unwrap_flatten(raw) : unwrap_single_view(raw);
             gate_view_src = strip_views(g_raw, /*strip_cont=*/true);
         }
@@ -1785,12 +1850,20 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         // Support independent attention output gate projection: gate = linear(w_attn_gate, norm_inp)
         const ggml_tensor *wg = nullptr, *wgb = nullptr, *xg = nullptr;
         if (!match_linear(gate_view_src, wg, wgb, xg)) return false;
-        if (!is_dense_projection(wg, native_projection)) return false;
+        if (!is_attn_gate_projection(wg, native_projection, layer.attn_output_gate_per_head)) return false;
         const ggml_tensor* xg_match = sep_gate_crop_x ? sep_gate_crop_x : xg;
         if (unwrap_single_view(xg_match) != unwrap_single_view(norm_inp)) return false;
-        if (static_cast<uint32_t>(wg->ne[1]) != layer.n_heads * layer.head_dim) return false;
+        const uint32_t expect_gate_out = layer.attn_output_gate_per_head
+                                             ? layer.n_heads
+                                             : (layer.n_heads * layer.head_dim);
+        if (static_cast<uint32_t>(wg->ne[1]) != expect_gate_out) return false;
+        if (layer.attn_output_gate_per_head &&
+            (static_cast<uint32_t>(gate_other_d0) != layer.head_dim ||
+             static_cast<uint32_t>(gate_other_d1) != layer.n_heads)) return false;
         layer.attn_gate_w = wg;
         layer.attn_gate_b = wgb;
+    } else if (layer.attn_output_gate_per_head) {
+        return false;
     }
 
     const ggml_tensor *wq = nullptr, *wq_b = nullptr, *x_q = nullptr;
@@ -1813,9 +1886,10 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const ggml_tensor *wk = nullptr, *wk_b = nullptr, *x_k = nullptr;
     const ggml_tensor *wv = nullptr, *wv_b = nullptr, *x_v = nullptr;
     const ggml_tensor* k_proj_node = nullptr;
+    const ggml_tensor* k_pre_strip = nullptr;
     if (it_k != cache_set_rows.end() && it_v != cache_set_rows.end()) {
         const ggml_tensor* set_k = it_k->second;
-        const ggml_tensor* k_rot = unwrap_single_view(set_k->src[0]);
+        const ggml_tensor* k_rot = strip_views(set_k->src[0], /*strip_cont=*/true);
         const bool k_has_rope = (k_rot && k_rot->op == GGML_OP_ROPE && k_rot->src[0] != nullptr);
         const ggml_tensor* k_pre_rope = k_has_rope ? k_rot->src[0] : k_rot;
         if (k_pre_rope) {
@@ -1841,6 +1915,7 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
                 }
                 owns_kv = true;
                 k_proj_node = k_cand;
+                k_pre_strip = k_pre_rope;
                 layer.k_idxs = set_k->src[1];
                 layer.v_idxs = it_v->second->src[1];
                 if (k_head_dim != layer.head_dim) return false;
@@ -1868,17 +1943,20 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         }
 
         // Optional unweighted V-RMSNorm: set_v->src[0] -> [view] -> RMS_NORM(v_raw, eps)
-        const ggml_tensor* v_src = strip_views(set_v->src[0], /*strip_cont=*/true);
+        const ggml_tensor* v_pre_strip = set_v->src[0];
+        const ggml_tensor* v_src = strip_views(v_pre_strip, /*strip_cont=*/true);
         if (v_src && v_src->op == GGML_OP_RMS_NORM && v_src->src[0]) {
             layer.has_v_norm = true;
             layer.v_norm_eps = op_param_f32(v_src, 0);
-            v_src = strip_views(v_src->src[0], /*strip_cont=*/true);
+            v_pre_strip = v_src->src[0];
+            v_src = strip_views(v_pre_strip, /*strip_cont=*/true);
         }
 
         if (!is_dense_projection(wk, native_projection)) return false;
 
         // Optional k_eq_v (when wv == nullptr, V reuses K projection output directly!)
-        if (v_src == k_proj_node) {
+        bool is_fused_qkv = false;
+        if (v_src == k_proj_node && wq != wk) {
             layer.k_eq_v = true;
             wv = nullptr;
             wv_b = nullptr;
@@ -1886,19 +1964,50 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
             if (!match_linear(v_src, wv, wv_b, x_v)) return false;
             if (!is_dense_projection(wv, native_projection)) return false;
             if (unwrap_single_view(x_v) != unwrap_single_view(norm_inp)) return false;
-            // Check fused QKV vs separate Q/K/V
+            // Fused QKV projection: single wqkv [hidden, q_dim + 2*kv_dim] sliced at 0 / q_dim / q_dim+kv_dim
             if (wq == wk && wk == wv) {
-                return false;
+                const uint32_t q_dim = layer.n_heads * layer.head_dim;
+                const uint32_t kv_dim = layer.n_kv_heads * layer.head_dim;
+                if (wq_b != wk_b || wk_b != wv_b) return false;
+                if (q_proj_node != k_proj_node || k_proj_node != v_src) return false;
+                if (layer.has_full_qk_norm) return false;
+                if (layer.attn_output_gate && layer.attn_gate_w == nullptr) return false;
+                if (static_cast<uint32_t>(wq->ne[1]) != q_dim + 2u * kv_dim) return false;
+                size_t q_off = 0, k_off = 0, v_off = 0;
+                const size_t elem_sz = ggml_type_size(q_proj_node->type);
+                if (elem_sz == 0 ||
+                    !view_offset_to_producer(q_pre_rope, q_proj_node, q_off) ||
+                    !view_offset_to_producer(k_pre_strip, q_proj_node, k_off) ||
+                    !view_offset_to_producer(v_pre_strip, q_proj_node, v_off)) {
+                    return false;
+                }
+                if (q_off != 0 ||
+                    k_off != static_cast<size_t>(q_dim) * elem_sz ||
+                    v_off != static_cast<size_t>(q_dim + kv_dim) * elem_sz) {
+                    return false;
+                }
+                is_fused_qkv = true;
             }
         }
-        layer.wq = wq;
-        layer.wq_b = wq_b;
-        layer.wk = wk;
-        layer.wk_b = wk_b;
-        layer.wv = wv;
-        layer.wv_b = wv_b;
-        if (static_cast<uint32_t>(wk->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
-        if (wv && static_cast<uint32_t>(wv->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
+        if (is_fused_qkv) {
+            layer.wqkv = wq;
+            layer.wqkv_b = wq_b;
+            layer.wq = nullptr;
+            layer.wq_b = nullptr;
+            layer.wk = nullptr;
+            layer.wk_b = nullptr;
+            layer.wv = nullptr;
+            layer.wv_b = nullptr;
+        } else {
+            layer.wq = wq;
+            layer.wq_b = wq_b;
+            layer.wk = wk;
+            layer.wk_b = wk_b;
+            layer.wv = wv;
+            layer.wv_b = wv_b;
+            if (static_cast<uint32_t>(wk->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
+            if (wv && static_cast<uint32_t>(wv->ne[1]) != layer.n_kv_heads * layer.head_dim) return false;
+        }
     } else {
         // Cross-layer KV sharing: layer reads existing k_cache/v_cache without own K/V proj or SET_ROWS
         if (!fa_reshaped->src[1] || static_cast<uint32_t>(fa_reshaped->src[1]->ne[0]) != layer.head_dim) {
@@ -1930,15 +2039,20 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     const uint32_t R = (layer.rope.n_dims > 0) ? static_cast<uint32_t>(layer.rope.n_dims) : layer.head_dim;
     if (R == 0 || R > layer.head_dim || (R % 16u) != 0) return false;
     // Check Q projection output dim matches expected
-    const uint32_t expect_q_out =
-        layer.n_heads * layer.head_dim * ((layer.attn_output_gate && layer.attn_gate_w == nullptr) ? 2u : 1u);
-    if (static_cast<uint32_t>(wq->ne[1]) != expect_q_out) return false;
+    if (!layer.wqkv) {
+        const uint32_t expect_q_out =
+            layer.n_heads * layer.head_dim * ((layer.attn_output_gate && layer.attn_gate_w == nullptr) ? 2u : 1u);
+        if (static_cast<uint32_t>(wq->ne[1]) != expect_q_out) return false;
+    }
     if (gate_ids) {
         if (wo->ne[0] != int64_t(layer.n_heads) * layer.head_dim ||
             fa_reshaped->ne[0] != layer.head_dim || fa_reshaped->ne[1] != layer.n_heads) return false;
         if (layer.attn_gate_w) {
+            const int64_t expect_g_cols = layer.attn_output_gate_per_head
+                                              ? static_cast<int64_t>(layer.n_heads)
+                                              : wo->ne[0];
             if (unwrap_flatten(gate_input) != gate_view_src ||
-                !is_f32_matrix(gate_view_src, wo->ne[0], sep_gate_crop_x ? gate_ids->ne[0] : rows)) return false;
+                !is_f32_matrix(gate_view_src, expect_g_cols, sep_gate_crop_x ? gate_ids->ne[0] : rows)) return false;
         } else if (!is_query_gate_pair(q_pre_rope, gate_input, q_proj_node, layer.head_dim, layer.n_heads, rows)) {
             return false;
         }
@@ -4386,15 +4500,23 @@ bool LlmMatcher::match() {
                 } else if (crop_sa || crop_attn) {
                     // proj(gated[I]) + residual[I] commutes with computing all
                     // rows only when both operands select exactly the same I.
+                    const int64_t expected_out =
+                        (out.has_lm_head || out.has_output_norm)
+                            ? static_cast<int64_t>(out.n_outputs)
+                            : (crop_attn ? crop_attn->ne[0] : 0);
                     if (!rev_layers.empty() || out.inp_out_ids || out.inp_prune_keep ||
-                        crop_sa != crop_attn || (has_gple && gple_slice_crop_ids != crop_sa) ||
+                        crop_sa != crop_attn || expected_out < 0 ||
+                        (has_gple && gple_slice_crop_ids != crop_sa) ||
                         !is_f32_matrix(inp_sa_for_prev, width, rows) ||
                         unwrap_single_view(inp_sa_for_prev) != unwrap_flatten(inp_sa_for_prev) ||
-                        !is_f32_matrix(cand_attn, width, out.n_outputs) ||
-                        !is_f32_matrix(res1, width, out.n_outputs) ||
-                        !is_f32_matrix(layer_out_node, width, out.n_outputs)) return false;
+                        !is_f32_matrix(cand_attn, width, expected_out) ||
+                        !is_f32_matrix(res1, width, expected_out) ||
+                        !is_f32_matrix(layer_out_node, width, expected_out)) return false;
                     out.crop_before_last_ffn = true;
                     out.inp_out_ids = crop_attn;
+                    if (!out.has_lm_head && !out.has_output_norm) {
+                        out.n_outputs = static_cast<uint32_t>(expected_out);
+                    }
                 }
                 layer = tmp;
                 prev_layer_out = inp_sa_for_prev;
@@ -4482,6 +4604,10 @@ bool LlmMatcher::match() {
                     break;
                 }
             }
+            // Standalone LLM execution requires every KV-shared layer to resolve to an
+            // in-graph owner; external-KV assistant drafts are matched via match_mtp_graph
+            // (which passes max_node_idx >= 0).
+            if (max_node_idx < 0 && l.kv_owner_layer < 0) return false;
         }
     }
 
@@ -4549,8 +4675,9 @@ bool LlmMatcher::match() {
     if (out.inp_out_ids && ggml_nelements(out.inp_out_ids) < out.n_outputs) return false;
     if (out.inp_out_ids && !out.has_hc) {
         if (out.inp_out_ids->ne[0] != out.n_outputs || out.inp_prune_keep ||
-            !is_f32_matrix(out.output_norm_tensor, out.hidden_size,
-                           out.crop_before_last_ffn ? out.n_outputs : out.M)) return false;
+            (out.has_output_norm &&
+             !is_f32_matrix(out.output_norm_tensor, out.hidden_size,
+                            out.crop_before_last_ffn ? out.n_outputs : out.M))) return false;
     }
     if (out.has_ple && out.ple_rows_ids != nullptr && out.M > 0) {
         out.ple_n_heads = static_cast<uint32_t>(out.ple_rows_ids->ne[0] / out.M);
@@ -4642,7 +4769,9 @@ bool LlmMatcher::match() {
                         (l.is_gdp ? (1ULL << 22) : 0ULL) | (l.direct_idx.active ? (1ULL << 23) : 0ULL) |
                         (l.direct_idx.sparse_active ? (1ULL << 24) : 0ULL) |
                         (l.ffn_is_non_gated_relu_sqr ? (1ULL << 25) : 0ULL) |
-                        (l.deepstack_add ? (1ULL << 26) : 0ULL));
+                        (l.deepstack_add ? (1ULL << 26) : 0ULL) |
+                        (l.wqkv ? (1ULL << 27) : 0ULL) |
+                        (l.attn_output_gate_per_head ? (1ULL << 28) : 0ULL));
         hash_combine(h, static_cast<uint64_t>(l.head_dim));
         hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
         hash_combine(h, static_cast<uint64_t>(l.ffn_size));
@@ -4694,7 +4823,8 @@ bool LlmMatcher::match() {
             hash_combine(h, l.shortconv_states_all ? reinterpret_cast<uintptr_t>(l.shortconv_states_all->data) : 0ULL);
         } else {
             if (!first_fa_mask && l.kq_mask) first_fa_mask = l.kq_mask;
-            hash_combine(h, reinterpret_cast<uintptr_t>(l.wq->data));
+            const ggml_tensor* q_key = l.wqkv ? l.wqkv : l.wq;
+            hash_combine(h, q_key ? reinterpret_cast<uintptr_t>(q_key->data) : 0ULL);
             hash_combine(h, l.attn_gate_w ? reinterpret_cast<uintptr_t>(l.attn_gate_w->data) : 0ULL);
             hash_combine(h, l.attn_gate_b ? reinterpret_cast<uintptr_t>(l.attn_gate_b->data) : 0ULL);
             hash_combine(h, reinterpret_cast<uintptr_t>(l.k_cache->data));

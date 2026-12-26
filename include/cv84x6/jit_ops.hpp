@@ -341,7 +341,8 @@ struct GqaAttentionConfig {
     bool has_v_norm = false;                // Unweighted per-head RMSNorm on V before KV cache write
     float v_norm_eps = 0.0f;                // 0.0 = use rms_eps
     bool attn_output_gate = false;          // out *= sigmoid(Gate) (interleaved in Q or separate attn_gate buffer)
-    bool attn_output_gate_separate = false; // True when Gate lives in offset_attn_gate [M, q_dim] instead of interleaved in Q
+    bool attn_output_gate_separate = false; // True when Gate lives in offset_attn_gate [M, q_dim or n_heads] instead of interleaved in Q
+    bool attn_output_gate_per_head = false; // True when Gate is [M, n_heads] scalar broadcast across head_dim
     float rms_eps = 1e-6f;
 
     // Continuous Batching / Multi-Sequence support (100% backward compatible when n_streams==1)
@@ -409,10 +410,12 @@ struct GqaAttentionConfig {
     uint8_t tag_v = 4;
     uint8_t tag_out = 4;
     uint64_t offset_q = 0;
-    uint64_t offset_attn_gate = 0; // [M, q_dim] BF16 in tag_q when attn_output_gate_separate
+    uint64_t offset_attn_gate = 0; // [M, q_dim] or [M, n_heads] BF16 in tag_q when attn_output_gate_separate
     uint64_t offset_k = 0;
     uint64_t offset_v = 0;
     uint64_t offset_out = 0;
+    uint32_t q_row_stride_elems = 0;  // 0 = default q_proj_total_dim; >0 for fused QKV [M, q_dim + 2*kv_dim]
+    uint32_t kv_row_stride_elems = 0; // 0 = default kv_total_dim; >0 for fused QKV [M, q_dim + 2*kv_dim]
 
     // QK-Norm F32 weights
     uint8_t tag_qk_norm_w = 9;

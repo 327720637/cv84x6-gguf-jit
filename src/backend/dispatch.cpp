@@ -115,7 +115,8 @@ bool can_bind_dense_projections(const MatchedLlmGraph& g) {
         if (l.is_gdn) {
             if (!binds(l.gdn_wqkv) || !binds(l.gdn_wz) || !binds(l.gdn_walpha) ||
                 !binds(l.gdn_wbeta) || !binds(l.gdn_wout)) return false;
-        } else if (!binds(l.wq) || !binds(l.wk) || (!l.k_eq_v && !binds(l.wv)) ||
+        } else if ((l.wqkv ? !binds(l.wqkv)
+                           : (!binds(l.wq) || !binds(l.wk) || (!l.k_eq_v && !binds(l.wv)))) ||
                    !binds(l.wo) || (l.attn_gate_w && !binds(l.attn_gate_w))) return false;
     }
     return !g.has_lm_head || (binds(g.lm_head_w) && ggml_is_quantized(g.lm_head_w->type));

@@ -104,6 +104,7 @@ bool MultiDomainRequest::discover() {
         max_head_dim = std::max(max_head_dim, l.head_dim);
         any_attn_gate |= l.attn_output_gate;
         any_sep_attn_gate |= (l.attn_output_gate && l.attn_gate_w != nullptr);
+        any_fused_qkv |= (l.wqkv != nullptr);
 
         BufferContext* lkv = find_buffer(l.k_cache->buffer);
         if (!lkv) return false;

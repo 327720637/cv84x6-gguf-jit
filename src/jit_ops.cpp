@@ -2886,6 +2886,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     if (cfg.head_dim == 0 || (cfg.head_dim % 32) != 0) {
         throw std::invalid_argument("GqaAttentionConfig: head_dim must be multiple of 32");
     }
+    if (cfg.attn_output_gate_per_head && (!cfg.attn_output_gate || !cfg.attn_output_gate_separate)) {
+        throw std::invalid_argument("GqaAttentionConfig: per-head gate requires attn_output_gate && attn_output_gate_separate");
+    }
 
     const uint32_t n_tps = cfg.M / cfg.n_streams;
     const uint32_t D = cfg.head_dim;
@@ -2925,8 +2928,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
     const uint32_t q_total_dim = cfg.n_heads * D;
     const bool interleaved_gate = cfg.attn_output_gate && !cfg.attn_output_gate_separate;
     const uint32_t q_proj_total_dim = interleaved_gate ? (q_total_dim * 2u) : q_total_dim;
+    const uint32_t q_row_stride = (cfg.q_row_stride_elems > 0u) ? cfg.q_row_stride_elems : q_proj_total_dim;
     const uint32_t q_head_stride_in_q = interleaved_gate ? (D * 2u) : D;
     const uint32_t kv_total_dim = cfg.n_kv_heads * D;
+    const uint32_t kv_row_stride = (cfg.kv_row_stride_elems > 0u) ? cfg.kv_row_stride_elems : kv_total_dim;
     const uint64_t kv_head_stride_bytes = static_cast<uint64_t>(cfg.max_seq) * D * 2ULL;
     const float attn_scale = (cfg.attn_scale > 0.0f)
                                  ? cfg.attn_scale
@@ -3368,13 +3373,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
             if (!cfg.skip_kv_write && (!split_k || (c % k_shards) == 0u)) {
                 auto load_kv_a = [&](size_t idx, uint32_t slot) {
                     const auto& it = fa_items[idx];
-                    const uint64_t kv_in_off = (static_cast<uint64_t>(it.s) * kv_total_dim +
+                    const uint64_t kv_in_off = (static_cast<uint64_t>(it.s) * kv_row_stride +
                                                 static_cast<uint64_t>(it.h_kv) * D) * 2ULL;
                     st.emit_dma_tensor(
-                        make_s2l_2d(1, D, kv_total_dim, DmaFormat::Bf16,
+                        make_s2l_2d(1, D, kv_row_stride, DmaFormat::Bf16,
                                     cfg.tag_v, cfg.offset_v + kv_in_off, k_blk_bf_addr[slot]));
                     st.emit_dma_tensor(
-                        make_s2l_2d(1, D, kv_total_dim, DmaFormat::Bf16,
+                        make_s2l_2d(1, D, kv_row_stride, DmaFormat::Bf16,
                                     cfg.tag_k, cfg.offset_k + kv_in_off, q_in_bf_addr[slot]));
                 };
                 auto store_v_a = [&](size_t idx, uint32_t slot) {
@@ -3460,7 +3465,13 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     make_s2l_2d(gqa, D, q_head_stride_in_q, DmaFormat::Bf16,
                                 cfg.tag_q, cfg.offset_q + q_in_off, q_in_bf_addr[0]));
                 if (s_k == 0u && cfg.attn_output_gate) {
-                    if (cfg.attn_output_gate_separate) {
+                    if (cfg.attn_output_gate_per_head) {
+                        st.emit_dma_tensor(
+                            make_s2l_2d(gqa, 1, 1, DmaFormat::Bf16,
+                                        cfg.tag_q,
+                                        cfg.offset_attn_gate + static_cast<uint64_t>(h_q0) * 2ULL,
+                                        gate_in_bf_addr[0]));
+                    } else if (cfg.attn_output_gate_separate) {
                         st.emit_dma_tensor(
                             make_s2l_2d(gqa, D, D, DmaFormat::Bf16,
                                         cfg.tag_q,
@@ -3660,10 +3671,19 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     emit_rcp_pos_fp32(st, gqa, 1, alpha_addr, l_prev_addr);
                     emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D, o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
                     if (cfg.attn_output_gate) {
-                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, gate_in_bf_addr[0]);
-                        emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
-                                               pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
-                        detail::multiply_to_bf16(st, gqa, D, o_out_bf_addr[0], o_acc_f32_addr, qk_rot_f32_addr);
+                        if (cfg.attn_output_gate_per_head) {
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, 1, qk_f32_addr, gate_in_bf_addr[0]);
+                            emit_lmem_fp32_sigmoid(st, gqa, 1, qk_f32_addr, qk_rot_f32_addr,
+                                                   pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                            emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
+                                            o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
+                            emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, o_out_bf_addr[0], o_acc_f32_addr);
+                        } else {
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, gate_in_bf_addr[0]);
+                            emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
+                                                   pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                            detail::multiply_to_bf16(st, gqa, D, o_out_bf_addr[0], o_acc_f32_addr, qk_rot_f32_addr);
+                        }
                     } else {
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, o_out_bf_addr[0], o_acc_f32_addr);
                     }
@@ -3677,13 +3697,20 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 auto load_q_and_gate = [&](size_t idx, uint32_t q_slot) {
                     const auto& it = fa_items[idx];
                     const uint32_t h_q0 = it.h_kv * gqa;
-                    const uint64_t q_in_off = (static_cast<uint64_t>(it.s) * q_proj_total_dim +
+                    const uint64_t q_in_off = (static_cast<uint64_t>(it.s) * q_row_stride +
                                                static_cast<uint64_t>(h_q0) * q_head_stride_in_q) * 2ULL;
                     st.emit_dma_tensor(
                         make_s2l_2d(gqa, D, q_head_stride_in_q, DmaFormat::Bf16,
                                     cfg.tag_q, cfg.offset_q + q_in_off, q_in_bf_addr[q_slot]));
                     if (cfg.attn_output_gate) {
-                        if (cfg.attn_output_gate_separate) {
+                        if (cfg.attn_output_gate_per_head) {
+                            const uint64_t g_in_off = (static_cast<uint64_t>(it.s) * cfg.n_heads + h_q0) * 2ULL;
+                            st.emit_dma_tensor(
+                                make_s2l_2d(gqa, 1, 1, DmaFormat::Bf16,
+                                            cfg.tag_q,
+                                            cfg.offset_attn_gate + g_in_off,
+                                            gate_in_bf_addr[q_slot]));
+                        } else if (cfg.attn_output_gate_separate) {
                             const uint64_t g_in_off = (static_cast<uint64_t>(it.s) * q_total_dim +
                                                        static_cast<uint64_t>(h_q0) * D) * 2ULL;
                             st.emit_dma_tensor(
@@ -3822,12 +3849,23 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
                                             o_acc_f32_addr, o_acc_f32_addr, alpha_addr);
                             if (cfg.attn_output_gate) {
-                                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D,
-                                             qk_f32_addr, gate_in_bf_addr[q_slot]);
-                                emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
-                                                       pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
-                                detail::multiply_to_bf16(st, gqa, D, o_out_bf_addr[q_slot],
-                                                          o_acc_f32_addr, qk_rot_f32_addr);
+                                if (cfg.attn_output_gate_per_head) {
+                                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, 1,
+                                                 qk_f32_addr, gate_in_bf_addr[q_slot]);
+                                    emit_lmem_fp32_sigmoid(st, gqa, 1, qk_f32_addr, qk_rot_f32_addr,
+                                                           pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                                    emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, gqa, D,
+                                                    o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
+                                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D,
+                                                 o_out_bf_addr[q_slot], o_acc_f32_addr);
+                                } else {
+                                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D,
+                                                 qk_f32_addr, gate_in_bf_addr[q_slot]);
+                                    emit_lmem_fp32_sigmoid(st, gqa, D, qk_f32_addr, qk_rot_f32_addr,
+                                                           pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                                    detail::multiply_to_bf16(st, gqa, D, o_out_bf_addr[q_slot],
+                                                              o_acc_f32_addr, qk_rot_f32_addr);
+                                }
                             } else {
                                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D,
                                              o_out_bf_addr[q_slot], o_acc_f32_addr);
@@ -3849,11 +3887,11 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                 auto emit_kv_write_chunk = [&](uint32_t m_off, uint32_t tm,
                                                uint64_t kv_dst_off,
                                                uint8_t w_tag_k, uint8_t w_tag_v) {
-                    uint64_t kv_in_off = (static_cast<uint64_t>(m_off) * kv_total_dim +
+                    uint64_t kv_in_off = (static_cast<uint64_t>(m_off) * kv_row_stride +
                                           static_cast<uint64_t>(h_kv) * D) * 2ULL;
 
                     st.emit_dma_tensor(
-                        make_s2l_2d(tm, D, kv_total_dim, DmaFormat::Bf16,
+                        make_s2l_2d(tm, D, kv_row_stride, DmaFormat::Bf16,
                                     cfg.tag_v, cfg.offset_v + kv_in_off, qk_bf_addr));
                     if (cfg.has_v_norm) {
                         emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, qk_f32_addr, qk_bf_addr);
@@ -3876,7 +3914,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     }
 
                     st.emit_dma_tensor(
-                        make_s2l_2d(tm, D, kv_total_dim, DmaFormat::Bf16,
+                        make_s2l_2d(tm, D, kv_row_stride, DmaFormat::Bf16,
                                     cfg.tag_k, cfg.offset_k + kv_in_off, qk_bf_addr));
                     if (cfg.has_qk_norm || cfg.has_rope) {
                         emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, qk_f32_addr, qk_bf_addr);
@@ -3945,7 +3983,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             const uint32_t cur_bq = tokens * heads;
                             uint32_t q_off = s * n_tps + q_local;
                             uint64_t cs_off = static_cast<uint64_t>(q_off) * half_R * 4ULL;
-                            uint64_t q_in_off = (static_cast<uint64_t>(q_off) * q_proj_total_dim +
+                            uint64_t q_in_off = (static_cast<uint64_t>(q_off) * q_row_stride +
                                                  static_cast<uint64_t>(h_q) * q_head_stride_in_q) * 2ULL;
                             uint64_t out_off = (static_cast<uint64_t>(q_off) * q_total_dim +
                                                 static_cast<uint64_t>(h_q) * D) * 2ULL;
@@ -3956,7 +3994,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                 transfer_heads(st, tokens, heads, half_R, half_R, 0, DmaFormat::Fp32,
                                                cfg.tag_rope_mask, cfg.offset_rope_sin + cs_off, sin0_addr);
                             }
-                            transfer_heads(st, tokens, heads, D, q_proj_total_dim, q_head_stride_in_q,
+                            transfer_heads(st, tokens, heads, D, q_row_stride, q_head_stride_in_q,
                                            DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + q_in_off, qk_bf_addr);
                             if (cfg.has_qk_norm || cfg.has_rope) {
                                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, qk_f32_addr, qk_bf_addr);
@@ -3978,23 +4016,38 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                             emit_online_flash_blocks(st, h_kv, cur_bq, q_off, heads, r_tag_k, r_tag_v);
 
                             if (cfg.attn_output_gate) {
-                                if (cfg.attn_output_gate_separate) {
-                                    uint64_t gate_in_off = (static_cast<uint64_t>(q_off) * q_total_dim +
-                                                            static_cast<uint64_t>(h_q) * D) * 2ULL;
-                                    transfer_heads(st, tokens, heads, D, q_total_dim, D,
+                                if (cfg.attn_output_gate_per_head) {
+                                    uint64_t gate_in_off = (static_cast<uint64_t>(q_off) * cfg.n_heads + h_q) * 2ULL;
+                                    transfer_heads(st, tokens, heads, 1, cfg.n_heads, 1,
                                                    DmaFormat::Bf16, cfg.tag_q,
                                                    cfg.offset_attn_gate + gate_in_off, qk_bf_addr);
+                                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, 1,
+                                                 qk_f32_addr, qk_bf_addr);
+                                    emit_lmem_fp32_sigmoid(st, cur_bq, 1, qk_f32_addr, qk_rot_f32_addr,
+                                                           pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                                    emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, D,
+                                                    o_acc_f32_addr, o_acc_f32_addr, qk_rot_f32_addr);
+                                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D,
+                                                 pv_bf_addr, o_acc_f32_addr);
                                 } else {
-                                    uint64_t gate_in_off = q_in_off + static_cast<uint64_t>(D) * 2ULL;
-                                    transfer_heads(st, tokens, heads, D, q_proj_total_dim, q_head_stride_in_q,
-                                                   DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + gate_in_off, qk_bf_addr);
+                                    if (cfg.attn_output_gate_separate) {
+                                        uint64_t gate_in_off = (static_cast<uint64_t>(q_off) * q_total_dim +
+                                                                static_cast<uint64_t>(h_q) * D) * 2ULL;
+                                        transfer_heads(st, tokens, heads, D, q_total_dim, D,
+                                                       DmaFormat::Bf16, cfg.tag_q,
+                                                       cfg.offset_attn_gate + gate_in_off, qk_bf_addr);
+                                    } else {
+                                        uint64_t gate_in_off = q_in_off + static_cast<uint64_t>(D) * 2ULL;
+                                        transfer_heads(st, tokens, heads, D, q_row_stride, q_head_stride_in_q,
+                                                       DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + gate_in_off, qk_bf_addr);
+                                    }
+                                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D,
+                                                 qk_f32_addr, qk_bf_addr);
+                                    emit_lmem_fp32_sigmoid(st, cur_bq, D, qk_f32_addr, qk_rot_f32_addr,
+                                                           pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
+                                    detail::multiply_to_bf16(st, cur_bq, D, pv_bf_addr,
+                                                              o_acc_f32_addr, qk_rot_f32_addr);
                                 }
-                                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D,
-                                             qk_f32_addr, qk_bf_addr);
-                                emit_lmem_fp32_sigmoid(st, cur_bq, D, qk_f32_addr, qk_rot_f32_addr,
-                                                       pv_f32_addr, gate_t0_addr, gate_t1_addr, qk_f32_addr);
-                                detail::multiply_to_bf16(st, cur_bq, D, pv_bf_addr,
-                                                          o_acc_f32_addr, qk_rot_f32_addr);
                             }
 
                             transfer_heads<true>(st, tokens, heads, D, q_total_dim, D, DmaFormat::Bf16,
