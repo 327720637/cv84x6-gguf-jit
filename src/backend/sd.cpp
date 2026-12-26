@@ -104,7 +104,7 @@ void release_state(BackendContext& ctx) {
             "FusedLinearResidual", "FusedAdaLnLinear", "FusedLinearNormGatedRes",
             "FusedNormLinear", "FusedNormLinearGlu", "FusedLinearGatedRes",
             "FusedAdaLnLinearGlu", "BatchedLinear2D", "BatchedMlpBlock", "FusedViTBlock",
-            "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D",
+            "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D", "FusedConv3D",
         };
         const auto& p = doomed->prof;
         auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };

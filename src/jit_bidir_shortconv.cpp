@@ -1045,6 +1045,7 @@ uint32_t emit_bidir_attention_4core(MultiCoreCmdBuffer& cmd_buf, const BidirAtte
                 for (uint32_t blk = 0; blk < num_kv_blocks; ++blk) {
                     const uint32_t slot = blk & 1u;
                     const uint64_t mask_off = cfg.offset_attn_mask +
+                                              static_cast<uint64_t>(qh) * cfg.attn_mask_head_stride +
                                               (static_cast<uint64_t>(q_off) * kv_bucket + blk * B_kv) * 4ULL;
                     // Load 2D mask tile [cur_bq, B_kv] F32 before adding to scores
                     st.emit_dma_tensor(make_s2l_2d(cur_bq, B_kv, kv_bucket, DmaFormat::Fp32,

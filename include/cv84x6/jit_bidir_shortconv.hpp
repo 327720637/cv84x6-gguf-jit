@@ -74,7 +74,8 @@ struct BidirAttentionConfig {
     uint8_t tag_rope_mask = 10;
     uint64_t offset_rope_cos = 0;  // [S, rotary_dim / 2] F32
     uint64_t offset_rope_sin = 0;  // [S, rotary_dim / 2] F32
-    uint64_t offset_attn_mask = 0; // [S, kv_bucket] F32 (0.0 visible, -1e9 masked)
+    uint64_t offset_attn_mask = 0; // [S, kv_bucket] F32 or [n_heads, S, kv_bucket] F32 (0.0 visible, -1e9 masked)
+    uint64_t attn_mask_head_stride = 0; // Byte stride between adjacent heads' masks (0 = broadcast 2D mask across heads)
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

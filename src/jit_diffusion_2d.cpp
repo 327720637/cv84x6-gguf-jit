@@ -1552,7 +1552,8 @@ uint32_t emit_joint_attention_4core(MultiCoreCmdBuffer& cmd_buf, const JointAtte
             for (uint32_t blk = 0; blk < num_kv_blocks; ++blk) {
                 const uint32_t slot = blk & 1u;
                 if (cfg.has_attn_mask) {
-                    const uint64_t m_off = (static_cast<uint64_t>(q_off) * S_pad + static_cast<uint64_t>(blk) * B_kv) * 4ULL;
+                    const uint64_t m_off = static_cast<uint64_t>(qh) * cfg.attn_mask_head_stride +
+                                           (static_cast<uint64_t>(q_off) * S_pad + static_cast<uint64_t>(blk) * B_kv) * 4ULL;
                     st.emit_dma_tensor(make_s2l_2d(cur_bq, B_kv, S_pad, DmaFormat::Fp32,
                                                    cfg.tag_dynamic, cfg.offset_attn_mask + m_off, amask_l));
                 }

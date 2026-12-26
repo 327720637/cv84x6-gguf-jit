@@ -1953,6 +1953,227 @@ TEST_CASE(sd_conv2d_silu_pool2d_and_q8_conv) {
     }
 }
 
+TEST_CASE(sd_umt5_rel_bias_wan_per_frame_and_causal_conv3d) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    // 7. UMT5-XXL manual attention with per-head T5 relative position bias + pad mask + K sqrt(D) scale
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t D = 64, H = 4, C = D * H, S = 16, n_bkt = 32;
+        const float k_sc = std::sqrt(static_cast<float>(D));
+        const float inv_sc = 1.0f / k_sc;
+
+        ggml_tensor* q_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, S, 1);
+        ggml_tensor* k_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, S, 1);
+        ggml_tensor* v_in = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, S, 1);
+        ggml_tensor* rel_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, n_bkt);
+        ggml_tensor* bkt = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, S, S);
+        ggml_tensor* pad_m = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, S, S, 1, 1);
+
+        ggml_tensor* bkt_1d = ggml_reshape_3d(ctx, ggml_reshape_1d(ctx, bkt, S * S), S * S, 1, 1);
+        ggml_tensor* bias_emb = ggml_reshape_3d(ctx, ggml_get_rows(ctx, rel_w, bkt_1d), H, S, S);
+        ggml_tensor* bias = ggml_cont(ctx, ggml_permute(ctx, bias_emb, 2, 0, 1, 3));
+        ggml_tensor* mask = ggml_add(ctx, ggml_repeat(ctx, pad_m, bias), bias);
+
+        ggml_tensor* k_scaled = ggml_scale(ctx, k_in, k_sc);
+        ggml_tensor* qh = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, q_in, D, H, S, 1), 0, 2, 1, 3)), D, S, H);
+        ggml_tensor* kh = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, k_scaled, D, H, S, 1), 0, 2, 1, 3)), D, S, H);
+        ggml_tensor* vh = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, v_in, D, H, S, 1), 1, 2, 0, 3)), S, D, H);
+
+        ggml_tensor* kq = ggml_mul_mat(ctx, kh, qh);
+        kq = ggml_scale(ctx, kq, inv_sc);
+        kq = ggml_add(ctx, kq, mask);
+        kq = ggml_soft_max(ctx, kq);
+        ggml_tensor* kqv = ggml_mul_mat(ctx, vh, kq);
+        kqv = ggml_reshape_4d(ctx, kqv, D, S, H, 1);
+        kqv = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3));
+        ggml_tensor* out = ggml_reshape_3d(ctx, kqv, C, S, 1);
+
+        auto qv = rand_vec(rng, S * C, -0.5f, 0.5f);
+        auto kv = rand_vec(rng, S * C, -0.5f, 0.5f);
+        auto vv = rand_vec(rng, S * C, -0.5f, 0.5f);
+        auto rw = rand_vec(rng, n_bkt * H, -0.4f, 0.4f);
+        std::vector<float> pm(S * S, 0.0f);
+        std::vector<int32_t> bv(S * S, 0);
+        for (uint32_t iq = 0; iq < S; ++iq) {
+            for (uint32_t ik = 0; ik < S; ++ik) {
+                pm[iq * S + ik] = (ik >= S - 2u) ? -1e9f : 0.0f;
+                bv[iq * S + ik] = static_cast<int32_t>((iq * 3u + ik * 5u) % n_bkt);
+            }
+        }
+
+        // Run graph with I32 buckets tensor uploaded manually
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(be != nullptr);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        ASSERT_TRUE(buf != nullptr);
+        ggml_backend_tensor_set(q_in, qv.data(), 0, qv.size() * sizeof(float));
+        ggml_backend_tensor_set(k_in, kv.data(), 0, kv.size() * sizeof(float));
+        ggml_backend_tensor_set(v_in, vv.data(), 0, vv.size() * sizeof(float));
+        ggml_backend_tensor_set(rel_w, rw.data(), 0, rw.size() * sizeof(float));
+        ggml_backend_tensor_set(bkt, bv.data(), 0, bv.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(pad_m, pm.data(), 0, pm.size() * sizeof(float));
+        ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+        std::vector<float> got(S * C);
+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+        ggml_backend_free(be);
+
+        // Exact FP32 reference
+        std::vector<float> ref(S * C, 0.0f);
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t iq = 0; iq < S; ++iq) {
+                std::vector<float> sc(S, 0.0f);
+                float mx = -1e30f;
+                for (uint32_t ik = 0; ik < S; ++ik) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < D; ++d)
+                        dot += static_cast<double>(qv[(iq * H + h) * D + d]) * kv[(ik * H + h) * D + d];
+                    const int32_t bi = bv[iq * S + ik];
+                    sc[ik] = static_cast<float>(dot) + pm[iq * S + ik] + rw[static_cast<size_t>(bi) * H + h];
+                    mx = std::max(mx, sc[ik]);
+                }
+                double sum = 0.0;
+                for (uint32_t ik = 0; ik < S; ++ik) { sc[ik] = std::exp(sc[ik] - mx); sum += sc[ik]; }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t ik = 0; ik < S; ++ik)
+                        acc += (sc[ik] / sum) * static_cast<double>(vv[(ik * H + h) * D + d]);
+                    ref[(iq * H + h) * D + d] = static_cast<float>(acc);
+                }
+            }
+        }
+        assert_close(ref, got, 4e-2f, "sd_umt5_manual_attn_rel_pos_bias");
+        ggml_free(ctx);
+    }
+
+    // 8. Wan2.2-TI2V per-frame 3D AdaLN + GatedResidual ([H, 1, T, 1] modulation)
+    {
+        std::vector<uint8_t> mem(8 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t H = 64, Sf = 8, T = 3, M = Sf * T;
+        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, M, 1);
+        ggml_tensor* scale = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, 1, T, 1);
+        ggml_tensor* shift = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, 1, T, 1);
+        ggml_tensor* gate = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, H, 1, T, 1);
+
+        ggml_tensor* xn = ggml_reshape_4d(ctx, ggml_norm(ctx, x, 1e-6f), H, Sf, T, 1);
+        ggml_tensor* y = ggml_add(ctx, ggml_add(ctx, xn, ggml_mul(ctx, xn, scale)), shift);
+        y = ggml_reshape_3d(ctx, y, H, M, 1);
+        ggml_tensor* y4 = ggml_reshape_4d(ctx, y, H, Sf, T, 1);
+        ggml_tensor* gmul = ggml_reshape_3d(ctx, ggml_mul(ctx, y4, gate), H, M, 1);
+        ggml_tensor* out = ggml_add(ctx, x, gmul);
+
+        auto xv = rand_vec(rng, M * H, -1.0f, 1.0f);
+        auto scv = rand_vec(rng, T * H, -0.3f, 0.3f);
+        auto shv = rand_vec(rng, T * H, -0.2f, 0.2f);
+        auto gtv = rand_vec(rng, T * H, -0.5f, 0.5f);
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}, {scale, scv}, {shift, shv}, {gate, gtv}}, {}, got);
+
+        std::vector<float> ref(M * H, 0.0f);
+        for (uint32_t t = 0; t < T; ++t) {
+            std::vector<float> xf(xv.begin() + static_cast<ptrdiff_t>(t * Sf * H),
+                                  xv.begin() + static_cast<ptrdiff_t>((t + 1u) * Sf * H));
+            auto yf = cpu_ref_adaln_zero(xf, nullptr, nullptr,
+                                         scv.data() + t * H, shv.data() + t * H,
+                                         Sf, H, DiffusionNormKind::LayerNorm, 1e-6f, false);
+            for (uint32_t m = 0; m < Sf; ++m)
+                for (uint32_t h = 0; h < H; ++h)
+                    ref[(t * Sf + m) * H + h] = xf[m * H + h] + yf[m * H + h] * gtv[t * H + h];
+        }
+        assert_close(ref, got, 4e-2f, "sd_wan_per_frame_3d_adaln_gres");
+        ggml_free(ctx);
+    }
+
+    // 9. Wan2.2_VAE CausalConv3D (PAD + IM2COL_3D + MUL_MAT + bias + SiLU) + 3D RMS_norm permute
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t IW = 6, IH = 4, ID = 3, IC = 16, OC = 16, KW = 3, KH = 3, KD = 3;
+        ggml_tensor* x = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, IW, IH, ID, IC);
+        ggml_tensor* w = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, KW, KH, KD, IC * OC);
+        ggml_tensor* b = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, 1, 1, OC);
+        ggml_tensor* gamma = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, OC);
+
+        // Causal pad: lp0=1,rp0=1, lp1=1,rp1=1, lp2=2,rp2=0
+        ggml_tensor* xp = ggml_pad_ext(ctx, x, 1, 1, 1, 1, 2, 0, 0, 0);
+        ggml_tensor* c3 = ggml_conv_3d(ctx, w, xp, IC, 1, 1, 1, 0, 0, 0, 1, 1, 1);
+        c3 = ggml_silu(ctx, ggml_add(ctx, c3, b));
+        // 3D RMS_norm: permute [W,H,T,C] -> [C,W,H,T] -> rms_norm -> mul(gamma) -> permute back
+        ggml_tensor* nhwc = ggml_cont(ctx, ggml_permute(ctx, c3, 1, 2, 3, 0));
+        nhwc = ggml_mul(ctx, ggml_rms_norm(ctx, nhwc, 1e-6f), gamma);
+        ggml_tensor* out = ggml_cont(ctx, ggml_permute(ctx, nhwc, 3, 0, 1, 2));
+
+        auto xv = rand_vec(rng, IC * ID * IH * IW, -0.5f, 0.5f);
+        auto wf = rand_vec(rng, OC * IC * KD * KH * KW, -0.15f, 0.15f);
+        std::vector<ggml_fp16_t> wh(wf.size());
+        for (size_t i = 0; i < wf.size(); ++i) {
+            wh[i] = ggml_fp32_to_fp16(wf[i]);
+            wf[i] = ggml_fp16_to_fp32(wh[i]);
+        }
+        auto bv = rand_vec(rng, OC, -0.1f, 0.1f);
+        auto gv = rand_vec(rng, OC, 0.5f, 1.5f);
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}, {b, bv}, {gamma, gv}}, {{w, wh}}, got);
+
+        // Exact FP32 reference for CausalConv3D + SiLU + 3D channel RMS_norm
+        std::vector<float> conv_ref(OC * ID * IH * IW, 0.0f);
+        for (uint32_t oc = 0; oc < OC; ++oc) {
+            for (uint32_t od = 0; od < ID; ++od) {
+                for (uint32_t oy = 0; oy < IH; ++oy) {
+                    for (uint32_t ox = 0; ox < IW; ++ox) {
+                        double acc = bv[oc];
+                        for (uint32_t ic = 0; ic < IC; ++ic) {
+                            for (uint32_t kd = 0; kd < KD; ++kd) {
+                                const int id = static_cast<int>(od) + static_cast<int>(kd) - 2;
+                                if (id < 0 || id >= static_cast<int>(ID)) continue;
+                                for (uint32_t ky = 0; ky < KH; ++ky) {
+                                    const int iy = static_cast<int>(oy) + static_cast<int>(ky) - 1;
+                                    if (iy < 0 || iy >= static_cast<int>(IH)) continue;
+                                    for (uint32_t kx = 0; kx < KW; ++kx) {
+                                        const int ix = static_cast<int>(ox) + static_cast<int>(kx) - 1;
+                                        if (ix < 0 || ix >= static_cast<int>(IW)) continue;
+                                        const size_t xidx = (((size_t(ic) * ID + size_t(id)) * IH + size_t(iy)) * IW + size_t(ix));
+                                        const size_t widx = ((((size_t(oc) * IC + ic) * KD + kd) * KH + ky) * KW + kx);
+                                        acc += static_cast<double>(xv[xidx]) * wf[widx];
+                                    }
+                                }
+                            }
+                        }
+                        const float v = static_cast<float>(acc);
+                        conv_ref[(((size_t(oc) * ID + od) * IH + oy) * IW + ox)] = v / (1.0f + std::exp(-v));
+                    }
+                }
+            }
+        }
+        std::vector<float> ref(OC * ID * IH * IW, 0.0f);
+        for (uint32_t od = 0; od < ID; ++od) {
+            for (uint32_t oy = 0; oy < IH; ++oy) {
+                for (uint32_t ox = 0; ox < IW; ++ox) {
+                    double sq = 0.0;
+                    for (uint32_t oc = 0; oc < OC; ++oc) {
+                        const float v = conv_ref[(((size_t(oc) * ID + od) * IH + oy) * IW + ox)];
+                        sq += static_cast<double>(v) * v;
+                    }
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(sq / OC) + 1e-6f);
+                    for (uint32_t oc = 0; oc < OC; ++oc) {
+                        const size_t idx = (((size_t(oc) * ID + od) * IH + oy) * IW + ox);
+                        ref[idx] = conv_ref[idx] * inv * gv[oc];
+                    }
+                }
+            }
+        }
+        assert_close(ref, got, 5e-2f, "sd_wan_vae_causal_conv3d_and_rmsnorm");
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

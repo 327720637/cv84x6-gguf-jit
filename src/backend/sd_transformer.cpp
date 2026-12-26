@@ -10,7 +10,9 @@ namespace cv84x6::backend::sd_exec {
 bool SegmentRun::adaln() {
     const uint32_t H = static_cast<uint32_t>(seg.input->ne[0]);
     const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.input));
-    if (M == 0 || H == 0 || (H % 16u) != 0) return false;
+    const uint32_t T = std::max<uint32_t>(1u, seg.adaln_mod_frames);
+    if (M == 0 || H == 0 || (H % 16u) != 0 || (M % T) != 0) return false;
+    const uint32_t M_frame = M / T;
     const size_t elems = static_cast<size_t>(M) * H;
 
     uint64_t in_off = 0;
@@ -27,7 +29,7 @@ bool SegmentRun::adaln() {
     const bool mod_resident = sc_is_res && sh_is_res;
 
     AdaLnZeroConfig cfg;
-    cfg.M = M;
+    cfg.M = M_frame;
     cfg.hidden = H;
     cfg.eps = seg.eps;
     cfg.norm_kind = seg.adaln_rms ? DiffusionNormKind::RmsNorm : DiffusionNormKind::LayerNorm;
@@ -35,7 +37,7 @@ bool SegmentRun::adaln() {
     cfg.has_bias = (!seg.adaln_rms && seg.adaln_norm_b != nullptr);
     cfg.has_scale = true;
     cfg.has_shift = (seg.adaln_shift != nullptr);
-    cfg.per_token_mod = (ggml_nrows(seg.adaln_scale) == M && M > 1u);
+    cfg.per_token_mod = (T == 1u && ggml_nrows(seg.adaln_scale) == M && M > 1u);
     cfg.mod_is_fp32 = !mod_resident;
     cfg.tag_input = kTagSdIn;
     cfg.tag_output = kTagSdOut;
@@ -62,7 +64,7 @@ bool SegmentRun::adaln() {
     }
 
     uint64_t aoff = 0;
-    const size_t mod_elems = cfg.per_token_mod ? elems : static_cast<size_t>(H);
+    const size_t mod_elems = cfg.per_token_mod ? elems : (static_cast<size_t>(T) * H);
     if (!mod_resident) {
         cfg.offset_scale = aoff; aoff += align_up_sz(mod_elems * sizeof(float), 256u);
         if (cfg.has_shift) { cfg.offset_shift = aoff; aoff += align_up_sz(mod_elems * sizeof(float), 256u); }
@@ -126,7 +128,7 @@ bool SegmentRun::adaln() {
     std::memcpy(&eps_bits, &cfg.eps, sizeof(eps_bits));
     uint64_t pk = hash_mix(0xADA10015ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | H);
-    pk = hash_mix(pk, eps_bits);
+    pk = hash_mix(pk, (static_cast<uint64_t>(T) << 32) | eps_bits);
     const uint64_t fl = (seg.adaln_rms ? 1ULL : 0ULL) | (cfg.has_weight ? 2ULL : 0ULL) |
                         (cfg.has_bias ? 4ULL : 0ULL) | (cfg.has_shift ? 8ULL : 0ULL) |
                         (cfg.per_token_mod ? 16ULL : 0ULL) | (mod_resident ? 32ULL : 0ULL) |
@@ -134,7 +136,22 @@ bool SegmentRun::adaln() {
     pk = hash_mix(pk, fl);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
-        emit_adaln_zero_4core(cmd, cfg);
+        if (T == 1u) {
+            emit_adaln_zero_4core(cmd, cfg);
+        } else {
+            const uint64_t frame_bytes = static_cast<uint64_t>(M_frame) * H * sizeof(uint16_t);
+            const uint64_t mod_stride = static_cast<uint64_t>(H) * (mod_resident ? sizeof(uint16_t) : sizeof(float));
+            for (uint32_t t = 0; t < T; ++t) {
+                AdaLnZeroConfig fc = cfg;
+                fc.offset_input = cfg.offset_input + static_cast<uint64_t>(t) * frame_bytes;
+                fc.offset_output = cfg.offset_output + static_cast<uint64_t>(t) * frame_bytes;
+                fc.offset_scale = cfg.offset_scale + static_cast<uint64_t>(t) * mod_stride;
+                if (fc.has_shift) fc.offset_shift = cfg.offset_shift + static_cast<uint64_t>(t) * mod_stride;
+                fc.emit_end_barrier = (t + 1u == T);
+                fc.barrier_msg_id = static_cast<uint16_t>(0x18u + (t % 20u));
+                emit_adaln_zero_4core(cmd, fc);
+            }
+        }
     });
 
     MultiFullnetRequest& req = ctx.launch_req;
@@ -154,7 +171,9 @@ bool SegmentRun::adaln() {
 bool SegmentRun::gated_residual() {
     const uint32_t H = static_cast<uint32_t>(seg.input->ne[0]);
     const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.input));
-    if (M == 0 || H == 0 || (H % 16u) != 0) return false;
+    const uint32_t T = std::max<uint32_t>(1u, seg.gres_mod_frames);
+    if (M == 0 || H == 0 || (H % 16u) != 0 || (M % T) != 0) return false;
+    const uint32_t M_frame = M / T;
     const size_t elems = static_cast<size_t>(M) * H;
 
     uint64_t x_off = 0, r_off = 0;
@@ -169,9 +188,9 @@ bool SegmentRun::gated_residual() {
     const bool gate_resident = pool.lookup_resident_bf16(seg.gres_gate, g_res_off, g_res_el);
 
     GatedResidualConfig cfg;
-    cfg.M = M;
+    cfg.M = M_frame;
     cfg.hidden = H;
-    cfg.per_token_gate = (ggml_nrows(seg.gres_gate) == M && M > 1u);
+    cfg.per_token_gate = (T == 1u && ggml_nrows(seg.gres_gate) == M && M > 1u);
     cfg.gate_is_fp32 = !gate_resident;
     cfg.apply_tanh = seg.gres_tanh;
     cfg.tag_residual = kTagSdIn2;
@@ -189,11 +208,10 @@ bool SegmentRun::gated_residual() {
         g_rem = g_res_off & 255ULL;
         cfg.offset_gate = g_rem;
     } else {
-        const size_t g_elems = cfg.per_token_gate ? elems : static_cast<size_t>(H);
+        const size_t g_elems = cfg.per_token_gate ? elems : (static_cast<size_t>(T) * H);
         if (!st.get_or_stage_static_f32(*rt, seg.gres_gate, g_elems, mmap, gate_aux_dev_addr)) {
             pool.prepare_cpu_read(seg.gres_gate);
             const uint64_t aux_base = pool.alloc_aux(g_elems * sizeof(float));
-            pool.prepare_cpu_read(seg.gres_gate);
             upload_f32_to_ion(pool.aux_ion(), aux_base, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
             gate_aux_dev_addr = pool.aux_ion().device_addr() + aux_base;
         }
@@ -204,11 +222,27 @@ bool SegmentRun::gated_residual() {
 
     uint64_t pk = hash_mix(0x6A7E0016ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | H);
-    pk = hash_mix(pk, (cfg.per_token_gate ? 1ULL : 0ULL) | (cfg.apply_tanh ? 2ULL : 0ULL) |
+    pk = hash_mix(pk, (static_cast<uint64_t>(T) << 32) |
+                          (cfg.per_token_gate ? 1ULL : 0ULL) | (cfg.apply_tanh ? 2ULL : 0ULL) |
                           (gate_resident ? 4ULL : 0ULL) | (x_rem << 8) | (r_rem << 16) | (g_rem << 24));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
-        emit_gated_residual_4core(cmd, cfg);
+        if (T == 1u) {
+            emit_gated_residual_4core(cmd, cfg);
+        } else {
+            const uint64_t frame_bytes = static_cast<uint64_t>(M_frame) * H * sizeof(uint16_t);
+            const uint64_t g_stride = static_cast<uint64_t>(H) * (gate_resident ? sizeof(uint16_t) : sizeof(float));
+            for (uint32_t t = 0; t < T; ++t) {
+                GatedResidualConfig fc = cfg;
+                fc.offset_x = cfg.offset_x + static_cast<uint64_t>(t) * frame_bytes;
+                fc.offset_residual = cfg.offset_residual + static_cast<uint64_t>(t) * frame_bytes;
+                fc.offset_output = cfg.offset_output + static_cast<uint64_t>(t) * frame_bytes;
+                fc.offset_gate = cfg.offset_gate + static_cast<uint64_t>(t) * g_stride;
+                fc.emit_end_barrier = (t + 1u == T);
+                fc.barrier_msg_id = static_cast<uint16_t>(0x18u + (t % 20u));
+                emit_gated_residual_4core(cmd, fc);
+            }
+        }
     });
 
     MultiFullnetRequest& req = ctx.launch_req;
@@ -236,7 +270,15 @@ bool SegmentRun::attention() {
     const uint32_t S_kv = seg.attn_s_kv ? seg.attn_s_kv : static_cast<uint32_t>(seg.attn_k->ne[1]);
     const uint32_t H_kv = seg.attn_n_kv_heads ? seg.attn_n_kv_heads : static_cast<uint32_t>(seg.attn_k->ne[2]);
     if (D == 0 || (D % 8u) != 0 || S_q == 0 || S_kv == 0 || H_q == 0 || H_kv == 0 || (H_q % H_kv) != 0) return false;
-    if (seg.attn_mask != nullptr && (seg.attn_mask->ne[2] != 1 || seg.attn_mask->ne[3] != 1)) return false;
+    const bool has_rel_bias = (seg.attn_rel_bias_table != nullptr && seg.attn_rel_bias_buckets != nullptr);
+    const bool has_any_mask = (seg.attn_mask != nullptr || has_rel_bias);
+    if (seg.attn_mask != nullptr &&
+        ((seg.attn_mask->ne[2] != 1 && seg.attn_mask->ne[2] != static_cast<int64_t>(H_q)) ||
+         seg.attn_mask->ne[3] != 1)) {
+        return false;
+    }
+    const bool is_per_head_mask = has_rel_bias ||
+                                  (seg.attn_mask != nullptr && seg.attn_mask->ne[2] == static_cast<int64_t>(H_q) && H_q > 1u);
 
     uint64_t q_off = 0, k_off = 0, v_off = 0;
     size_t q_el = 0, k_el = 0, v_el = 0;
@@ -246,14 +288,20 @@ bool SegmentRun::attention() {
 
     const size_t out_b_elems = static_cast<size_t>(S_q) * H_q * D;
 
-    // Bound per-launch FlashAttention tile count per core (< ~150K BDC cmds, < 20 MiB/core).
+    // Bound per-launch FlashAttention tile count per core (< ~150K BDC cmds, < 20 MiB/core)
+    // and cap per-chunk 3D per-head mask slab to <= 64 MiB.
     const uint32_t num_cores = rt->topology().num_cores;
     const uint32_t heads_per_core = std::max<uint32_t>(1u, (H_q + num_cores - 1u) / num_cores);
     const uint32_t kv_tiles = std::max<uint32_t>(1u, (S_kv + 63u) / 64u);
     const uint32_t max_q_tiles = std::max<uint32_t>(1u, 3072u / (heads_per_core * kv_tiles));
-    const uint32_t q_chunk_cap = std::min<uint32_t>(S_q, max_q_tiles * 64u);
-
-    auto sp_max = plan_joint_attention_scratch(q_chunk_cap, S_kv, H_kv, D, seg.attn_mask != nullptr);
+    uint32_t q_chunk_cap = std::min<uint32_t>(S_q, max_q_tiles * 64u);
+    auto sp_max = plan_joint_attention_scratch(q_chunk_cap, S_kv, H_kv, D, has_any_mask);
+    if (is_per_head_mask) {
+        const size_t row_bytes = static_cast<size_t>(H_q) * sp_max.s_kv_pad * sizeof(float);
+        const uint32_t mem_cap_q = static_cast<uint32_t>(std::max<size_t>(64u, (64ULL << 20) / std::max<size_t>(1u, row_bytes)));
+        q_chunk_cap = std::min<uint32_t>(q_chunk_cap, std::max<uint32_t>(64u, (mem_cap_q / 64u) * 64u));
+        sp_max = plan_joint_attention_scratch(q_chunk_cap, S_kv, H_kv, D, has_any_mask);
+    }
 
     // Scratch layout: [optional Q/K/V NPU-transposed buffers (when !direct_token_major)] + k_scratch + v_scratch
     uint64_t soff = 0;
@@ -307,22 +355,62 @@ bool SegmentRun::attention() {
     // Persistent cached tail_mask (zero alloc/flush when no full attention mask is used!)
     const uint32_t tail_valid = ((S_kv % sp_max.b_kv) == 0u) ? sp_max.b_kv : (S_kv % sp_max.b_kv);
     const uint64_t cached_tmask_dev_addr =
-        seg.attn_mask ? 0ULL : st.get_or_stage_tail_mask(*rt, sp_max.b_kv, tail_valid, mmap);
+        has_any_mask ? 0ULL : st.get_or_stage_tail_mask(*rt, sp_max.b_kv, tail_valid, mmap);
     std::vector<float> tail_mask;
-    std::vector<float> full_mask_all;
-    if (seg.attn_mask != nullptr) {
+    std::vector<float> full_mask_all; // [mask_heads, S_q, s_kv_pad]
+    const uint32_t mask_heads = is_per_head_mask ? H_q : 1u;
+    if (has_any_mask) {
         tail_mask.assign(sp_max.b_kv, 0.0f);
         for (uint32_t c = tail_valid; c < sp_max.b_kv; ++c) tail_mask[c] = -1e9f;
-        auto m_f32 = fetch_tensor_as_f32_flat(seg.attn_mask);
-        const size_t m_cols = static_cast<size_t>(seg.attn_mask->ne[0]);
-        const size_t m_rows = static_cast<size_t>(seg.attn_mask->ne[1]);
-        full_mask_all.assign(static_cast<size_t>(S_q) * sp_max.s_kv_pad, -1e9f);
-        for (uint32_t iq = 0; iq < S_q; ++iq) {
-            const float* mr = m_f32.data() + (iq % m_rows) * m_cols;
-            float* dst = full_mask_all.data() + static_cast<size_t>(iq) * sp_max.s_kv_pad;
-            for (uint32_t ik = 0; ik < S_kv; ++ik) {
-                const float mv = (ik < m_cols) ? mr[ik] : -1e9f;
-                dst[ik] = (!std::isfinite(mv) || mv < -1e8f) ? -1e9f : mv;
+        full_mask_all.assign(static_cast<size_t>(mask_heads) * S_q * sp_max.s_kv_pad, -1e9f);
+
+        std::vector<float> m_f32;
+        size_t m_cols = 0, m_rows = 0, m_planes = 0;
+        if (seg.attn_mask != nullptr) {
+            pool.prepare_cpu_read(seg.attn_mask);
+            m_f32 = fetch_tensor_as_f32_flat(seg.attn_mask);
+            m_cols = static_cast<size_t>(seg.attn_mask->ne[0]);
+            m_rows = static_cast<size_t>(seg.attn_mask->ne[1]);
+            m_planes = static_cast<size_t>(seg.attn_mask->ne[2]);
+        }
+
+        std::vector<float> rel_tbl_f32;
+        std::vector<int32_t> rel_bkt_i32;
+        int64_t rel_n_buckets = 0;
+        if (has_rel_bias) {
+            pool.prepare_cpu_read(seg.attn_rel_bias_table);
+            pool.prepare_cpu_read(seg.attn_rel_bias_buckets);
+            rel_tbl_f32 = fetch_tensor_as_f32_flat(seg.attn_rel_bias_table);
+            rel_n_buckets = seg.attn_rel_bias_table->ne[1];
+            rel_bkt_i32.resize(static_cast<size_t>(S_q) * S_kv);
+            if (!read_tensor_to_host(seg.attn_rel_bias_buckets, rel_bkt_i32.data(),
+                                     rel_bkt_i32.size() * sizeof(int32_t))) {
+                return false;
+            }
+        }
+
+        for (uint32_t mh = 0; mh < mask_heads; ++mh) {
+            const size_t src_plane = (m_planes > 1u) ? static_cast<size_t>(mh) : 0u;
+            for (uint32_t iq = 0; iq < S_q; ++iq) {
+                float* dst = full_mask_all.data() +
+                             (static_cast<size_t>(mh) * S_q + iq) * sp_max.s_kv_pad;
+                const float* mr = (seg.attn_mask != nullptr)
+                                      ? (m_f32.data() + (src_plane * m_rows + (iq % m_rows)) * m_cols)
+                                      : nullptr;
+                const int32_t* br = has_rel_bias ? (rel_bkt_i32.data() + static_cast<size_t>(iq) * S_kv) : nullptr;
+                for (uint32_t ik = 0; ik < S_kv; ++ik) {
+                    float mv = 0.0f;
+                    if (mr != nullptr) {
+                        mv = (ik < m_cols) ? mr[ik] : -1e9f;
+                    }
+                    if (br != nullptr) {
+                        int32_t bkt = br[ik];
+                        if (bkt < 0) bkt = 0;
+                        if (bkt >= rel_n_buckets) bkt = static_cast<int32_t>(rel_n_buckets - 1);
+                        mv += rel_tbl_f32[static_cast<size_t>(bkt) * H_q + mh];
+                    }
+                    dst[ik] = (!std::isfinite(mv) || mv < -1e8f) ? -1e9f : mv;
+                }
             }
         }
     }
@@ -406,16 +494,22 @@ bool SegmentRun::attention() {
 
             uint64_t dyn_dev_addr = cached_tmask_dev_addr;
             uint64_t rel_tmask = 0, rel_amask = 0, rel_qcos = 0, rel_qsin = 0, rel_kcos = 0, rel_ksin = 0;
-            if (seg.attn_mask) {
+            const uint64_t head_mask_stride =
+                is_per_head_mask ? (static_cast<uint64_t>(cur_sq) * sp_max.s_kv_pad * sizeof(float)) : 0ULL;
+            if (has_any_mask) {
                 const size_t tmask_sz = align_up_sz(sp_max.b_kv * sizeof(float), 256u);
-                const size_t amask_sz = align_up_sz(static_cast<size_t>(cur_sq) * sp_max.s_kv_pad * sizeof(float), 256u);
+                const size_t amask_elems = static_cast<size_t>(mask_heads) * cur_sq * sp_max.s_kv_pad;
+                const size_t amask_sz = align_up_sz(amask_elems * sizeof(float), 256u);
                 const uint64_t dyn_base = pool.alloc_aux(tmask_sz + amask_sz);
                 rel_tmask = 0;
                 rel_amask = tmask_sz;
                 stage_f32_to_ion(pool.aux_ion(), dyn_base + rel_tmask, tail_mask.data(), sp_max.b_kv, mmap);
-                stage_f32_to_ion(pool.aux_ion(), dyn_base + rel_amask,
-                                 full_mask_all.data() + static_cast<size_t>(q0) * sp_max.s_kv_pad,
-                                 static_cast<size_t>(cur_sq) * sp_max.s_kv_pad, mmap);
+                for (uint32_t mh = 0; mh < mask_heads; ++mh) {
+                    const size_t src_off = (static_cast<size_t>(mh) * S_q + q0) * sp_max.s_kv_pad;
+                    const uint64_t dst_off = dyn_base + rel_amask + static_cast<uint64_t>(mh) * head_mask_stride;
+                    stage_f32_to_ion(pool.aux_ion(), dst_off, full_mask_all.data() + src_off,
+                                     static_cast<size_t>(cur_sq) * sp_max.s_kv_pad, mmap);
+                }
                 if (mmap && pool.aux_ion().is_mapped()) {
                     pool.aux_ion().flush(static_cast<size_t>(dyn_base), tmask_sz + amask_sz);
                 }
@@ -443,7 +537,7 @@ bool SegmentRun::attention() {
             cfg.qk_norm_eps = seg.attn_qk_norm_eps;
             cfg.apply_rope = seg.attn_apply_rope;
             cfg.rope_interleaved = seg.attn_rope_interleaved;
-            cfg.has_attn_mask = (seg.attn_mask != nullptr);
+            cfg.has_attn_mask = has_any_mask;
             cfg.q_row_stride = q_stride;
             cfg.k_row_stride = k_stride;
             cfg.v_row_stride = v_stride;
@@ -473,6 +567,7 @@ bool SegmentRun::attention() {
             cfg.offset_k_sin = rel_ksin;
             cfg.offset_tail_mask = rel_tmask;
             cfg.offset_attn_mask = rel_amask;
+            cfg.attn_mask_head_stride = head_mask_stride;
             cfg.emit_end_barrier = true;
 
             uint64_t pk = hash_mix(0xA77E0017ULL, topo_hash);
@@ -488,7 +583,8 @@ bool SegmentRun::attention() {
                                   (cfg.apply_rope ? 2ULL : 0ULL) |
                                   (cfg.rope_interleaved ? 4ULL : 0ULL) |
                                   (cfg.has_attn_mask ? 8ULL : 0ULL) |
-                                  (cfg.has_qk_norm_weight ? 16ULL : 0ULL));
+                                  (cfg.has_qk_norm_weight ? 16ULL : 0ULL) |
+                                  (is_per_head_mask ? 32ULL : 0ULL));
             pk = hash_mix(pk, qb_rem | (kb_rem << 8) | (vb_rem << 16) | (ob_rem << 24) |
                                   (static_cast<uint64_t>(q0) << 32));
             pk = hash_mix(pk, off_k_scratch ^ (off_v_scratch << 1));

@@ -154,6 +154,214 @@ bool SegmentRun::conv() {
     return true;
 }
 
+bool SegmentRun::conv3d() {
+    const uint32_t IW = static_cast<uint32_t>(seg.input->ne[0]);
+    const uint32_t IH = static_cast<uint32_t>(seg.input->ne[1]);
+    const uint32_t ID = static_cast<uint32_t>(seg.input->ne[2]);
+    const uint32_t IC = seg.conv_ic;
+    const uint32_t N = seg.conv_n;
+    const uint32_t KW = static_cast<uint32_t>(seg.weight->ne[0]);
+    const uint32_t KH = static_cast<uint32_t>(seg.weight->ne[1]);
+    const uint32_t KD = static_cast<uint32_t>(seg.weight->ne[2]);
+    if (N != 1u || IC == 0 || KD == 0 || (seg.weight->ne[3] % IC) != 0 ||
+        seg.dw != 1u || seg.dh != 1u || seg.dd != 1u || seg.sd == 0) {
+        return false;
+    }
+    const uint32_t OC = static_cast<uint32_t>(seg.weight->ne[3] / IC);
+    if (OC == 0 || ID + seg.pd_l + seg.pd_r < KD) return false;
+    const uint32_t OD = (ID + seg.pd_l + seg.pd_r - KD) / seg.sd + 1u;
+    if (OD == 0) return false;
+
+    // Pre-validate every output temporal frame has at least one in-bounds input tap.
+    std::vector<std::vector<std::pair<uint32_t, uint32_t>>> frame_taps(OD);
+    for (uint32_t od = 0; od < OD; ++od) {
+        for (uint32_t kd = 0; kd < KD; ++kd) {
+            const int64_t id = static_cast<int64_t>(od) * seg.sd + static_cast<int64_t>(kd) -
+                               static_cast<int64_t>(seg.pd_l);
+            if (id >= 0 && id < static_cast<int64_t>(ID)) {
+                frame_taps[od].emplace_back(kd, static_cast<uint32_t>(id));
+            }
+        }
+        if (frame_taps[od].empty()) return false;
+    }
+
+    uint64_t in_off = 0;
+    size_t in_elems = 0;
+    if (!pool.ensure_input_bf16(seg.input, in_off, in_elems)) return false;
+    const uint64_t in_base_off = in_off & ~255ULL;
+    const uint64_t in_rem = in_off & 255ULL;
+
+    uint32_t oc_pad = 0, k_pad = 0;
+    auto w_cw = st.get_or_pack_conv3d_weight(*rt, seg.weight, IC, OC, KD, KH, KW, mmap, oc_pad, k_pad);
+    const uint64_t w_slice_bytes =
+        align_up_sz(static_cast<size_t>(oc_pad) * k_pad * sizeof(uint16_t), 256u);
+
+    Conv2dConfig slice_cfg;
+    slice_cfg.N = 1u;
+    slice_cfg.IC = IC;
+    slice_cfg.IH = IH;
+    slice_cfg.IW = IW;
+    slice_cfg.OC = oc_pad; // Keep write_nhwc_scratch=false so fuse_residual works in-LMEM!
+    slice_cfg.KH = KH;
+    slice_cfg.KW = KW;
+    slice_cfg.stride_h = seg.sh;
+    slice_cfg.stride_w = seg.sw;
+    slice_cfg.pad_top = seg.pt;
+    slice_cfg.pad_bottom = seg.pb;
+    slice_cfg.pad_left = seg.pl;
+    slice_cfg.pad_right = seg.pr;
+    slice_cfg.dil_h = 1u;
+    slice_cfg.dil_w = 1u;
+    slice_cfg.input_is_nchw = false;
+    slice_cfg.output_is_nchw = false;
+    slice_cfg.is_quantized = false;
+    slice_cfg.post_act = DiffusionActKind::None;
+    slice_cfg.tag_in = kTagSdScratch;
+    slice_cfg.tag_out = kTagSdScratch;
+    slice_cfg.tag_scratch = kTagSdScratch;
+    slice_cfg.tag_weight = kTagSdWeight;
+    slice_cfg.tag_bias = kTagSdAux;
+    slice_cfg.tag_residual = kTagSdScratch;
+
+    const auto sp = plan_conv2d_scratch(slice_cfg);
+    if (sp.OH == 0 || sp.OW == 0 || sp.oc_pad != oc_pad || sp.k_pad != k_pad) return false;
+
+    const uint32_t ic_nhwc = sp.skip_im2col ? sp.k_pad : IC;
+    const size_t nhwc_in_frame_bytes = static_cast<size_t>(IH) * IW * ic_nhwc * sizeof(uint16_t);
+    const size_t nhwc_out_frame_bytes = static_cast<size_t>(sp.OH) * sp.OW * oc_pad * sizeof(uint16_t);
+    uint64_t soff = 0;
+    const uint64_t off_nhwc_in = soff;
+    soff += align_up_sz(static_cast<size_t>(ID) * nhwc_in_frame_bytes, 4096u);
+    const uint64_t off_nhwc_out = soff;
+    soff += align_up_sz(static_cast<size_t>(OD) * nhwc_out_frame_bytes, 4096u);
+    const uint64_t off_im2col = soff;
+    soff += sp.im2col_bytes;
+    auto& scratch = pool.scratch_ion(static_cast<size_t>(std::max<uint64_t>(soff, 4096u)));
+
+    const size_t out_elems = static_cast<size_t>(OC) * OD * sp.OH * sp.OW;
+    const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
+
+    uint64_t bias_dev_addr = 0;
+    if (seg.bias != nullptr) {
+        if (!st.get_or_stage_static_f32(*rt, seg.bias, oc_pad, mmap, bias_dev_addr)) {
+            auto b_f32 = fetch_tensor_as_f32_flat(seg.bias);
+            b_f32.resize(oc_pad, 0.0f);
+            const uint64_t aux_off = pool.alloc_aux(b_f32.size() * sizeof(float));
+            upload_f32_to_ion(pool.aux_ion(), aux_off, b_f32.data(), b_f32.size(), mmap);
+            bias_dev_addr = pool.aux_ion().device_addr() + aux_off;
+        }
+    }
+
+    uint64_t pk = hash_mix(0xC03D003FULL, topo_hash);
+    pk = hash_mix(pk, (static_cast<uint64_t>(ID) << 48) | (static_cast<uint64_t>(IC) << 32) |
+                          (static_cast<uint64_t>(IH) << 16) | IW);
+    pk = hash_mix(pk, (static_cast<uint64_t>(OC) << 32) | (static_cast<uint64_t>(KD) << 16) |
+                          (static_cast<uint64_t>(KH) << 8) | KW);
+    pk = hash_mix(pk, (static_cast<uint64_t>(seg.sd) << 48) | (static_cast<uint64_t>(seg.sh) << 40) |
+                          (static_cast<uint64_t>(seg.sw) << 32) | (static_cast<uint64_t>(seg.pd_l) << 24) |
+                          (static_cast<uint64_t>(seg.pd_r) << 16) | (static_cast<uint64_t>(seg.pt) << 8) |
+                          seg.pb);
+    pk = hash_mix(pk, (static_cast<uint64_t>(seg.pl) << 24) | (static_cast<uint64_t>(seg.pr) << 16) |
+                          (seg.bias ? 16ULL : 0ULL) | static_cast<uint64_t>(seg.act) | (in_rem << 8));
+
+    auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+        uint16_t msg_seq = 0;
+        auto next_msg = [&]() -> uint16_t { return static_cast<uint16_t>(0x18u + (msg_seq++ % 20u)); };
+
+        // 1. NCHW-3D [IC, ID*IH*IW] -> NHWC-3D [ID, IH, IW, ic_nhwc]
+        {
+            LayoutTransform2dConfig lt;
+            lt.N = 1u;
+            lt.C = IC;
+            lt.C_padded = ic_nhwc;
+            lt.H = ID;
+            lt.W = IH * IW;
+            lt.nchw_to_nhwc = true;
+            lt.tag_in = kTagSdIn;
+            lt.tag_out = kTagSdScratch;
+            lt.offset_in = in_rem;
+            lt.offset_out = off_nhwc_in;
+            lt.emit_end_barrier = true;
+            lt.barrier_msg_id = next_msg();
+            emit_layout_transform_2d_4core(cmd, lt);
+        }
+
+        // 2. Per output frame od: sum valid temporal slices kd via 4-core Conv2D + in-LMEM residual accumulation
+        for (uint32_t od = 0; od < OD; ++od) {
+            const uint64_t od_out_off = off_nhwc_out + static_cast<uint64_t>(od) * nhwc_out_frame_bytes;
+            const auto& taps = frame_taps[od];
+            for (size_t ti = 0; ti < taps.size(); ++ti) {
+                const uint32_t kd = taps[ti].first;
+                const uint32_t id = taps[ti].second;
+                const bool is_first = (ti == 0u);
+                const bool is_last = (ti + 1u == taps.size());
+
+                Conv2dConfig sc = slice_cfg;
+                sc.offset_in = off_nhwc_in + static_cast<uint64_t>(id) * nhwc_in_frame_bytes;
+                sc.offset_out = od_out_off;
+                sc.offset_im2col = off_im2col;
+                sc.offset_weight = static_cast<uint64_t>(kd) * w_slice_bytes;
+                sc.has_bias = (is_last && seg.bias != nullptr);
+                sc.offset_bias = 0;
+                sc.fuse_residual = !is_first;
+                sc.offset_residual = od_out_off;
+                sc.emit_end_barrier = true;
+                sc.barrier_msg_id = next_msg();
+                emit_conv2d_4core(cmd, sc);
+            }
+        }
+
+        // 3. Optional fused post-activation on NHWC-3D [OD*OH*OW, oc_pad] (oc_pad % 16 == 0)
+        if (seg.act != DiffusionActKind::None) {
+            UnaryActConfig ua;
+            ua.M = OD * sp.OH * sp.OW;
+            ua.N = oc_pad;
+            ua.kind = (seg.act == DiffusionActKind::Silu) ? UnaryActKind::Silu
+                    : (seg.act == DiffusionActKind::GeluTanh) ? UnaryActKind::GeluTanh
+                    : (seg.act == DiffusionActKind::GeluErf) ? UnaryActKind::GeluErf
+                    : UnaryActKind::Relu;
+            ua.tag_input = kTagSdScratch;
+            ua.tag_output = kTagSdScratch;
+            ua.offset_input = off_nhwc_out;
+            ua.offset_output = off_nhwc_out;
+            ua.emit_end_barrier = true;
+            ua.barrier_msg_id = next_msg();
+            emit_unary_act_4core(cmd, ua);
+        }
+
+        // 4. NHWC-3D [OD, OH, OW, oc_pad] -> NCHW-3D [OC, OD*OH*OW]
+        {
+            LayoutTransform2dConfig lt;
+            lt.N = 1u;
+            lt.C = OC;
+            lt.C_padded = oc_pad;
+            lt.H = OD;
+            lt.W = sp.OH * sp.OW;
+            lt.nchw_to_nhwc = false;
+            lt.tag_in = kTagSdScratch;
+            lt.tag_out = kTagSdOut;
+            lt.offset_in = off_nhwc_out;
+            lt.offset_out = 0;
+            lt.emit_end_barrier = true;
+            lt.barrier_msg_id = next_msg();
+            emit_layout_transform_2d_4core(cmd, lt);
+        }
+    });
+
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
+    req.inputs.push_back({pool.resident_ion().device_addr() + in_base_off, make_tagged_addr(kTagSdIn, 0), 0});
+    req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
+    req.inputs.push_back({w_cw.device_addr(), make_tagged_addr(kTagSdWeight, 0), 0});
+    if (seg.bias != nullptr) req.inputs.push_back({bias_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
+    req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+    prog.fill_request(req);
+    rt->launch_async(req);
+    ctx.stats.multi_fullnet_launches++;
+    st.stats.npu_conv2d_calls++;
+    return true;
+}
+
 bool SegmentRun::conv1d_gemm() {
     const uint32_t K = static_cast<uint32_t>(seg.input->ne[0]);
     const uint32_t OL = seg.lt_w;

@@ -31,15 +31,19 @@ const ggml_tensor* resolve_bidir_mask_source(const ggml_tensor* m) {
     return m;
 }
 
-// Convert GGML F16/F32 bidirectional attention mask [mask_cols, S] into CV84X6 F32 [S, kv_bucket]
+// Convert GGML F16/F32 bidirectional attention mask [mask_cols, S] or per-head [mask_cols, S, n_heads]
+// into CV84X6 F32 [mask_heads, S, kv_bucket]
 void fill_bidir_mask_f32_from_ggml(const ggml_tensor* kq_mask, uint32_t S, uint32_t kv_bucket,
-                                   std::vector<float>& out_mask) {
-    out_mask.assign(static_cast<size_t>(S) * kv_bucket, -1e9f);
+                                   uint32_t mask_heads, std::vector<float>& out_mask) {
+    const uint32_t planes = std::max<uint32_t>(1u, mask_heads);
+    out_mask.assign(static_cast<size_t>(planes) * S * kv_bucket, -1e9f);
     kq_mask = resolve_bidir_mask_source(kq_mask);
     if (!kq_mask) {
-        for (uint32_t i = 0; i < S; ++i) {
-            for (uint32_t j = 0; j < S; ++j) {
-                out_mask[static_cast<size_t>(i) * kv_bucket + j] = 0.0f;
+        for (uint32_t h = 0; h < planes; ++h) {
+            for (uint32_t i = 0; i < S; ++i) {
+                for (uint32_t j = 0; j < S; ++j) {
+                    out_mask[(static_cast<size_t>(h) * S + i) * kv_bucket + j] = 0.0f;
+                }
             }
         }
         return;
@@ -47,29 +51,37 @@ void fill_bidir_mask_f32_from_ggml(const ggml_tensor* kq_mask, uint32_t S, uint3
 
     const uint32_t mask_cols = static_cast<uint32_t>(kq_mask->ne[0]);
     const uint32_t mask_rows = static_cast<uint32_t>(kq_mask->ne[1]);
+    const uint32_t src_planes = std::max<uint32_t>(1u, static_cast<uint32_t>(kq_mask->ne[2]));
     const uint32_t copy_rows = std::min(S, mask_rows);
     const uint32_t copy_cols = std::min(S, mask_cols);
+    const uint32_t copy_planes = std::min(planes, src_planes);
 
     if (kq_mask->type == GGML_TYPE_F16) {
-        std::vector<uint16_t> raw(static_cast<size_t>(copy_rows) * mask_cols);
+        std::vector<uint16_t> raw(static_cast<size_t>(copy_planes) * mask_rows * mask_cols);
         read_tensor_to_host(kq_mask, raw.data(), raw.size() * sizeof(uint16_t));
-        for (uint32_t i = 0; i < copy_rows; ++i) {
-            const uint16_t* src_row = raw.data() + static_cast<size_t>(i) * mask_cols;
-            float* dst_row = out_mask.data() + static_cast<size_t>(i) * kv_bucket;
-            for (uint32_t j = 0; j < copy_cols; ++j) {
-                float v = f16_to_f32(src_row[j]);
-                dst_row[j] = (std::isfinite(v) && v > -1e4f) ? v : -1e9f;
+        for (uint32_t h = 0; h < planes; ++h) {
+            const uint32_t sh = (src_planes > 1u) ? std::min(h, copy_planes - 1u) : 0u;
+            for (uint32_t i = 0; i < copy_rows; ++i) {
+                const uint16_t* src_row = raw.data() + (static_cast<size_t>(sh) * mask_rows + i) * mask_cols;
+                float* dst_row = out_mask.data() + (static_cast<size_t>(h) * S + i) * kv_bucket;
+                for (uint32_t j = 0; j < copy_cols; ++j) {
+                    float v = f16_to_f32(src_row[j]);
+                    dst_row[j] = (std::isfinite(v) && v > -1e4f) ? v : -1e9f;
+                }
             }
         }
     } else if (kq_mask->type == GGML_TYPE_F32) {
-        std::vector<float> raw(static_cast<size_t>(copy_rows) * mask_cols);
+        std::vector<float> raw(static_cast<size_t>(copy_planes) * mask_rows * mask_cols);
         read_tensor_to_host(kq_mask, raw.data(), raw.size() * sizeof(float));
-        for (uint32_t i = 0; i < copy_rows; ++i) {
-            const float* src_row = raw.data() + static_cast<size_t>(i) * mask_cols;
-            float* dst_row = out_mask.data() + static_cast<size_t>(i) * kv_bucket;
-            for (uint32_t j = 0; j < copy_cols; ++j) {
-                float v = src_row[j];
-                dst_row[j] = (std::isfinite(v) && v > -1e4f) ? v : -1e9f;
+        for (uint32_t h = 0; h < planes; ++h) {
+            const uint32_t sh = (src_planes > 1u) ? std::min(h, copy_planes - 1u) : 0u;
+            for (uint32_t i = 0; i < copy_rows; ++i) {
+                const float* src_row = raw.data() + (static_cast<size_t>(sh) * mask_rows + i) * mask_cols;
+                float* dst_row = out_mask.data() + (static_cast<size_t>(h) * S + i) * kv_bucket;
+                for (uint32_t j = 0; j < copy_cols; ++j) {
+                    float v = src_row[j];
+                    dst_row[j] = (std::isfinite(v) && v > -1e4f) ? v : -1e9f;
+                }
             }
         }
     }
@@ -237,13 +249,19 @@ void BidirRequest::discover_domains() {
         if (l.ffn_kind == BidirFfnKind::SplitGlu) any_split_glu = true;
 
         const ggml_tensor* eff_mask = resolve_bidir_mask_source(l.kq_mask);
+        const uint32_t eff_mask_heads =
+            (eff_mask && eff_mask->ne[2] == static_cast<int64_t>(l.n_heads) && l.n_heads > 1u) ? l.n_heads : 1u;
         int found_m = -1;
         for (size_t d = 0; d < mask_domains.size(); ++d) {
-            if (mask_domains[d] == eff_mask) { found_m = static_cast<int>(d); break; }
+            if (mask_domains[d] == eff_mask && mask_domain_heads[d] == eff_mask_heads) {
+                found_m = static_cast<int>(d);
+                break;
+            }
         }
         if (found_m < 0) {
             found_m = static_cast<int>(mask_domains.size());
             mask_domains.push_back(eff_mask);
+            mask_domain_heads.push_back(eff_mask_heads);
         }
         layer_mask_dom[i] = static_cast<uint32_t>(found_m);
 
@@ -450,7 +468,7 @@ ggml_status BidirRequest::run(const CachedBidirPlan& plan) {
     std::vector<uint8_t> rm_host(plan.rope_mask_total_bytes, 0);
     std::vector<float> tmp_mask;
     for (size_t d = 0; d < mask_domains.size(); ++d) {
-        fill_bidir_mask_f32_from_ggml(mask_domains[d], S, kv_bucket, tmp_mask);
+        fill_bidir_mask_f32_from_ggml(mask_domains[d], S, kv_bucket, mask_domain_heads[d], tmp_mask);
         std::memcpy(rm_host.data() + plan.mask_domain_offs[d], tmp_mask.data(),
                     tmp_mask.size() * sizeof(float));
     }

@@ -200,7 +200,8 @@ struct JointAttentionConfig {
     uint64_t offset_k_cos = 0;       // [S_kv, rot_dim/2] F32 (0 -> reuse offset_q_cos)
     uint64_t offset_k_sin = 0;       // [S_kv, rot_dim/2] F32 (0 -> reuse offset_q_sin)
     uint64_t offset_tail_mask = 0;   // [1, B_kv] F32 (0 valid, -1e9 padded)
-    uint64_t offset_attn_mask = 0;   // [S_q, S_kv_pad] F32 (when has_attn_mask)
+    uint64_t offset_attn_mask = 0;   // [S_q, S_kv_pad] F32 or [n_heads, S_q, S_kv_pad] F32 (when has_attn_mask)
+    uint64_t attn_mask_head_stride = 0; // Byte stride between adjacent heads' masks (0 = broadcast 2D mask across heads)
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;

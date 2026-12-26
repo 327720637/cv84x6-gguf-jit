@@ -1373,6 +1373,105 @@ TEST_CASE(audio_1d_conv_convtranspose_snake_activation_g2_g3) {
     }
 }
 
+TEST_CASE(joint_attention_per_head_rel_pos_bias_1_2_4_cores) {
+    DetRng rng(0x75B1A52DULL);
+    for (auto [H, D, Sq, Skv] : std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t>>{
+             {6u, 64u, 20u, 28u}, {8u, 64u, 32u, 32u}}) {
+        const float scale = 1.0f; // T5 unscaled attention (k * sqrt(D) folded into scale=1.0)
+        auto q_bf = f32_to_bf16_v(make_rand_f32(rng, Sq * H * D, -0.5f, 0.5f));
+        auto k_bf = f32_to_bf16_v(make_rand_f32(rng, Skv * H * D, -0.5f, 0.5f));
+        auto v_bf = f32_to_bf16_v(make_rand_f32(rng, Skv * H * D, -0.5f, 0.5f));
+        auto q_f = bf16_to_f32_v(q_bf), k_f = bf16_to_f32_v(k_bf), v_f = bf16_to_f32_v(v_bf);
+
+        const auto sp = plan_joint_attention_scratch(Sq, Skv, H, D, /*has_attn_mask=*/true);
+        const uint32_t tail_valid = ((Skv % sp.b_kv) == 0u) ? sp.b_kv : (Skv % sp.b_kv);
+        std::vector<float> tmask(sp.b_kv, 0.0f);
+        for (uint32_t c = tail_valid; c < sp.b_kv; ++c) tmask[c] = -1e9f;
+
+        // Distinct per-head T5 relative position bias [H, Sq, s_kv_pad] + padding mask on last 3 keys
+        std::vector<float> rel_bias(static_cast<size_t>(H) * Sq * sp.s_kv_pad, -1e9f);
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t iq = 0; iq < Sq; ++iq) {
+                for (uint32_t ik = 0; ik < Skv; ++ik) {
+                    const float pad = (ik + 3u >= Skv) ? -1e9f : 0.0f;
+                    const int dist = static_cast<int>(ik) - static_cast<int>(iq);
+                    const float b = 0.25f * std::sin(0.3f * static_cast<float>(dist) + 0.7f * static_cast<float>(h));
+                    rel_bias[(static_cast<size_t>(h) * Sq + iq) * sp.s_kv_pad + ik] = (pad < -1e8f) ? -1e9f : b;
+                }
+            }
+        }
+
+        // Exact FP32 CPU reference with per-head additive bias
+        std::vector<float> ref(static_cast<size_t>(Sq) * H * D, 0.0f);
+        for (uint32_t h = 0; h < H; ++h) {
+            for (uint32_t iq = 0; iq < Sq; ++iq) {
+                std::vector<float> scores(Skv, 0.0f);
+                float max_s = -1e30f;
+                for (uint32_t ik = 0; ik < Skv; ++ik) {
+                    double acc = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        acc += static_cast<double>(q_f[(iq * H + h) * D + d]) *
+                               static_cast<double>(k_f[(ik * H + h) * D + d]);
+                    }
+                    scores[ik] = static_cast<float>(acc) * scale +
+                                 rel_bias[(static_cast<size_t>(h) * Sq + iq) * sp.s_kv_pad + ik];
+                    max_s = std::max(max_s, scores[ik]);
+                }
+                double sum_e = 0.0;
+                for (uint32_t ik = 0; ik < Skv; ++ik) {
+                    scores[ik] = std::exp(scores[ik] - max_s);
+                    sum_e += scores[ik];
+                }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double o = 0.0;
+                    for (uint32_t ik = 0; ik < Skv; ++ik) {
+                        o += (scores[ik] / sum_e) * static_cast<double>(v_f[(ik * H + h) * D + d]);
+                    }
+                    ref[(iq * H + h) * D + d] = static_cast<float>(o);
+                }
+            }
+        }
+
+        const uint64_t head_mask_stride = static_cast<uint64_t>(Sq) * sp.s_kv_pad * sizeof(float);
+        const uint64_t tmask_sz = align_up_sz(sp.b_kv * sizeof(float), 256u);
+        const uint64_t amask_sz = align_up_sz(static_cast<size_t>(H) * head_mask_stride, 256u);
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            JointAttentionConfig cfg;
+            cfg.S_q = Sq; cfg.S_kv = Skv; cfg.n_heads = H; cfg.n_kv_heads = H; cfg.head_dim = D;
+            cfg.attn_scale = scale;
+            cfg.has_attn_mask = true;
+            cfg.tag_act = 4; cfg.tag_q = 5; cfg.tag_k = 6; cfg.tag_v = 7; cfg.tag_out = 8;
+            cfg.offset_k_scratch = 0;
+            cfg.offset_v_scratch = sp.k_scratch_bytes;
+            cfg.tag_dynamic = 10;
+            cfg.offset_tail_mask = 0;
+            cfg.offset_attn_mask = tmask_sz;
+            cfg.attn_mask_head_stride = head_mask_stride;
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_joint_attention_4core(cmd, cfg);
+            IsaEmulator emu;
+            emu.alloc_region(cfg.tag_act, sp.k_scratch_bytes + sp.v_scratch_bytes + 4096u, true, true);
+            emu.alloc_region(cfg.tag_q, q_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(cfg.tag_k, k_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(cfg.tag_v, v_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(cfg.tag_out, q_bf.size() * 2u + 256u, true, true);
+            emu.alloc_region(cfg.tag_dynamic, tmask_sz + amask_sz + 256u, false, true);
+            emu.write_region(cfg.tag_q, 0, q_bf.data(), q_bf.size() * 2u);
+            emu.write_region(cfg.tag_k, 0, k_bf.data(), k_bf.size() * 2u);
+            emu.write_region(cfg.tag_v, 0, v_bf.data(), v_bf.size() * 2u);
+            emu.write_region(cfg.tag_dynamic, 0, tmask.data(), tmask.size() * sizeof(float));
+            emu.write_region(cfg.tag_dynamic, tmask_sz, rel_bias.data(), rel_bias.size() * sizeof(float));
+
+            verify_and_run(cmd, emu, ("joint_attn_t5_rel_bias_h" + std::to_string(H) + "_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> got(Sq * H * D);
+            emu.read_region(cfg.tag_out, 0, got.data(), got.size() * 2u);
+            assert_acc(ref, bf16_to_f32_v(got), 0.9998, "joint_attn_per_head_rel_bias");
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_diffusion_2d");
 }
