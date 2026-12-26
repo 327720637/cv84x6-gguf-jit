@@ -10,18 +10,10 @@ namespace cv84x6::backend::sd_exec {
 
 namespace {
 
-bool lookup_dq2_meta(const ggml_tensor* w, BufferContext*& out_buf, RepackedTensorInfo& out_meta) {
-    if (!w || !w->buffer || !is_repackable_weight(w)) return false;
-    out_buf = find_buffer(w->buffer);
-    if (!out_buf) return false;
-    std::lock_guard<std::mutex> lk(out_buf->mu);
-    auto it = out_buf->repacked_map.find(out_buf->offset_of(w));
-    if (it == out_buf->repacked_map.end()) return false;
-    const uint32_t K = static_cast<uint32_t>(w->ne[0]);
-    if (K == 0 || (K % it->second.group_size) != 0) return false;
-    if ((it->second.weight_bits == 5u || it->second.weight_bits == 6u) && (K % 256u) != 0) return false;
-    out_meta = it->second;
-    return true;
+bool bind_dq2_for_sd(SdRuntimeState& st, BareRuntime& rt, bool mmap,
+                     const ggml_tensor* w, SdRuntimeState::LinearDq2Binding& out) {
+    out = st.bind_or_pack_linear_dq2(rt, w, mmap);
+    return out.valid();
 }
 
 } // namespace
@@ -486,9 +478,9 @@ bool SegmentRun::concat() {
 }
 
 bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
-    BufferContext *wb1 = nullptr, *wb2 = nullptr;
-    RepackedTensorInfo rm1, rm2;
-    if (!lookup_dq2_meta(seg.weight, wb1, rm1) || !lookup_dq2_meta(seg.weight2, wb2, rm2)) return false;
+    SdRuntimeState::LinearDq2Binding rm1, rm2;
+    if (!bind_dq2_for_sd(st, *rt, mmap, seg.weight, rm1) ||
+        !bind_dq2_for_sd(st, *rt, mmap, seg.weight2, rm2)) return false;
     if (rm1.group_size != rm2.group_size) return false;
 
     const uint32_t K = static_cast<uint32_t>(seg.weight->ne[0]);
@@ -599,10 +591,10 @@ bool SegmentRun::fused_dual_linear_glu(bool with_adaln) {
     }
 
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N_out);
-    const uint64_t w1_base = wb1->base_addr + (rm1.w_offset & ~255ULL), w1_rem = rm1.w_offset & 255ULL;
-    const uint64_t q1_base = wb1->base_addr + (rm1.q_offset & ~255ULL), q1_rem = rm1.q_offset & 255ULL;
-    const uint64_t w2_base = wb2->base_addr + (rm2.w_offset & ~255ULL), w2_rem = rm2.w_offset & 255ULL;
-    const uint64_t q2_base = wb2->base_addr + (rm2.q_offset & ~255ULL), q2_rem = rm2.q_offset & 255ULL;
+    const uint64_t w1_base = rm1.w_base, w1_rem = rm1.w_rem;
+    const uint64_t q1_base = rm1.q_base, q1_rem = rm1.q_rem;
+    const uint64_t w2_base = rm2.w_base, w2_rem = rm2.w_rem;
+    const uint64_t q2_base = rm2.q_base, q2_rem = rm2.q_rem;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);
@@ -674,9 +666,8 @@ bool SegmentRun::fused_linear_glu() {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -699,10 +690,10 @@ bool SegmentRun::fused_linear_glu() {
         }
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint64_t pk = hash_mix(0xF1610032ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
@@ -784,9 +775,8 @@ bool SegmentRun::fused_linear_residual() {
     const uint64_t r_base = r_off & ~255ULL, r_rem = r_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -809,10 +799,10 @@ bool SegmentRun::fused_linear_residual() {
         }
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint64_t pk = hash_mix(0xF18E0033ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
@@ -896,9 +886,8 @@ bool SegmentRun::fused_adaln_linear() {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -997,10 +986,10 @@ bool SegmentRun::fused_adaln_linear() {
         }
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);
@@ -1086,9 +1075,8 @@ bool SegmentRun::fused_linear_norm_gated_res() {
     const uint64_t r_base = r_off & ~255ULL, r_rem = r_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -1139,10 +1127,10 @@ bool SegmentRun::fused_linear_norm_gated_res() {
 
     const uint64_t g_base = gate_resident ? (g_res_off & ~255ULL) : 0ULL;
     const uint64_t g_rem = gate_resident ? (g_res_off & 255ULL) : 0ULL;
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);
@@ -1234,9 +1222,8 @@ bool SegmentRun::fused_norm_linear(bool with_glu) {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -1277,10 +1264,10 @@ bool SegmentRun::fused_norm_linear(bool with_glu) {
         }
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);
@@ -1406,9 +1393,8 @@ bool SegmentRun::fused_linear_gated_res() {
     const uint64_t r_base = r_off & ~255ULL, r_rem = r_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -1456,10 +1442,10 @@ bool SegmentRun::fused_linear_gated_res() {
 
     const uint64_t g_base = gate_resident ? (g_res_off & ~255ULL) : 0ULL;
     const uint64_t g_rem = gate_resident ? (g_res_off & 255ULL) : 0ULL;
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint64_t pk = hash_mix(0xF1690037ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
@@ -1551,9 +1537,8 @@ bool SegmentRun::fused_adaln_linear_glu() {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -1651,10 +1636,10 @@ bool SegmentRun::fused_adaln_linear_glu() {
         }
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);
@@ -1751,9 +1736,8 @@ bool SegmentRun::batched_linear() {
     if (with_post_gres && (N_proj % 16u) != 0) return false;
 
     SdRuntimeState::LinearBf16Binding wb_bf16;
-    BufferContext* wbuf = nullptr;
-    RepackedTensorInfo rmeta;
-    const bool is_dq2 = lookup_dq2_meta(seg.weight, wbuf, rmeta);
+    SdRuntimeState::LinearDq2Binding rmeta;
+    const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
@@ -1867,10 +1851,10 @@ bool SegmentRun::batched_linear() {
         }
     }
 
-    const uint64_t w_base = is_dq2 ? (wbuf->base_addr + (rmeta.w_offset & ~255ULL)) : wb_bf16.base_addr;
-    const uint64_t w_rem = is_dq2 ? (rmeta.w_offset & 255ULL) : wb_bf16.rem_bytes;
-    const uint64_t q_base = is_dq2 ? (wbuf->base_addr + (rmeta.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q_rem = is_dq2 ? (rmeta.q_offset & 255ULL) : 0ULL;
+    const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
+    const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
+    const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
+    const uint64_t q_rem = is_dq2 ? rmeta.q_rem : 0ULL;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);
@@ -2042,11 +2026,10 @@ bool SegmentRun::batched_mlp_block() {
     if (seg.bias0 && (seg.bias || seg.bias2)) return false;
 
     SdRuntimeState::LinearBf16Binding wb0_bf16, wb1_bf16, wb2_bf16;
-    BufferContext *wbuf0 = nullptr, *wbuf1 = nullptr, *wbuf2 = nullptr;
-    RepackedTensorInfo rm0, rm1, rm2;
-    const bool dq2_0 = has_w0 && lookup_dq2_meta(seg.weight0, wbuf0, rm0);
-    const bool dq2_1 = lookup_dq2_meta(seg.weight, wbuf1, rm1);
-    const bool dq2_2 = lookup_dq2_meta(seg.weight2, wbuf2, rm2);
+    SdRuntimeState::LinearDq2Binding rm0, rm1, rm2;
+    const bool dq2_0 = has_w0 && bind_dq2_for_sd(st, *rt, mmap, seg.weight0, rm0);
+    const bool dq2_1 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rm1);
+    const bool dq2_2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight2, rm2);
     if (has_w0 && !dq2_0) {
         if (seg.weight0->type != GGML_TYPE_BF16 && seg.weight0->type != GGML_TYPE_F16 &&
             seg.weight0->type != GGML_TYPE_F32) return false;
@@ -2163,20 +2146,20 @@ bool SegmentRun::batched_mlp_block() {
         }
     }
 
-    const uint64_t w0_base = has_w0 ? (dq2_0 ? (wbuf0->base_addr + (rm0.w_offset & ~255ULL)) : wb0_bf16.base_addr) : 0ULL;
-    const uint64_t w0_rem = has_w0 ? (dq2_0 ? (rm0.w_offset & 255ULL) : wb0_bf16.rem_bytes) : 0ULL;
-    const uint64_t q0_base = (has_w0 && dq2_0) ? (wbuf0->base_addr + (rm0.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q0_rem = (has_w0 && dq2_0) ? (rm0.q_offset & 255ULL) : 0ULL;
+    const uint64_t w0_base = has_w0 ? (dq2_0 ? rm0.w_base : wb0_bf16.base_addr) : 0ULL;
+    const uint64_t w0_rem = has_w0 ? (dq2_0 ? rm0.w_rem : wb0_bf16.rem_bytes) : 0ULL;
+    const uint64_t q0_base = (has_w0 && dq2_0) ? rm0.q_base : 0ULL;
+    const uint64_t q0_rem = (has_w0 && dq2_0) ? rm0.q_rem : 0ULL;
 
-    const uint64_t w1_base = dq2_1 ? (wbuf1->base_addr + (rm1.w_offset & ~255ULL)) : wb1_bf16.base_addr;
-    const uint64_t w1_rem = dq2_1 ? (rm1.w_offset & 255ULL) : wb1_bf16.rem_bytes;
-    const uint64_t q1_base = dq2_1 ? (wbuf1->base_addr + (rm1.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q1_rem = dq2_1 ? (rm1.q_offset & 255ULL) : 0ULL;
+    const uint64_t w1_base = dq2_1 ? rm1.w_base : wb1_bf16.base_addr;
+    const uint64_t w1_rem = dq2_1 ? rm1.w_rem : wb1_bf16.rem_bytes;
+    const uint64_t q1_base = dq2_1 ? rm1.q_base : 0ULL;
+    const uint64_t q1_rem = dq2_1 ? rm1.q_rem : 0ULL;
 
-    const uint64_t w2_base = dq2_2 ? (wbuf2->base_addr + (rm2.w_offset & ~255ULL)) : wb2_bf16.base_addr;
-    const uint64_t w2_rem = dq2_2 ? (rm2.w_offset & 255ULL) : wb2_bf16.rem_bytes;
-    const uint64_t q2_base = dq2_2 ? (wbuf2->base_addr + (rm2.q_offset & ~255ULL)) : 0ULL;
-    const uint64_t q2_rem = dq2_2 ? (rm2.q_offset & 255ULL) : 0ULL;
+    const uint64_t w2_base = dq2_2 ? rm2.w_base : wb2_bf16.base_addr;
+    const uint64_t w2_rem = dq2_2 ? rm2.w_rem : wb2_bf16.rem_bytes;
+    const uint64_t q2_base = dq2_2 ? rm2.q_base : 0ULL;
+    const uint64_t q2_rem = dq2_2 ? rm2.q_rem : 0ULL;
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, 4);

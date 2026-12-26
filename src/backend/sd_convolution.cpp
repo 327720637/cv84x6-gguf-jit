@@ -240,7 +240,10 @@ bool SegmentRun::audio_conv1d() {
 
     AudioConv1dConfig cfg;
     cfg.N = N; cfg.IC = IC; cfg.L_in = L_in; cfg.OC = OC; cfg.K = K;
-    cfg.stride = seg.sw; cfg.pad_left = seg.pw; cfg.pad_right = seg.pw; cfg.dil = seg.dw;
+    cfg.stride = seg.sw;
+    cfg.pad_left = seg.pw;
+    cfg.pad_right = seg.conv1d_has_pad_right ? seg.conv1d_pad_right : seg.pw;
+    cfg.dil = seg.dw;
     cfg.has_bias = (seg.bias != nullptr);
     cfg.clamp_output = seg.conv1d_clamp;
     cfg.clamp_min = seg.conv1d_clamp_min;
@@ -288,7 +291,9 @@ bool SegmentRun::audio_conv1d() {
     pk = hash_mix(pk, (static_cast<uint64_t>(N) << 48) | (static_cast<uint64_t>(IC) << 32) | L_in);
     pk = hash_mix(pk, (static_cast<uint64_t>(OC) << 32) | (static_cast<uint64_t>(K) << 16) |
                           (static_cast<uint64_t>(cfg.stride) << 8) | cfg.dil);
-    pk = hash_mix(pk, (static_cast<uint64_t>(cfg.pad_left) << 24) | (cfg.has_bias ? 1ULL : 0ULL) |
+    pk = hash_mix(pk, (static_cast<uint64_t>(cfg.pad_left) << 24) |
+                          (static_cast<uint64_t>(cfg.pad_right) << 40) |
+                          (cfg.has_bias ? 1ULL : 0ULL) |
                           (cfg.clamp_output ? 2ULL : 0ULL) | (in_rem << 8));
     if (cfg.clamp_output) pk = hash_mix(pk, (static_cast<uint64_t>(cmin_b) << 32) | cmax_b);
 
@@ -420,18 +425,23 @@ bool SegmentRun::snake_1d() {
     const uint64_t ak = hash_mix(
         hash_mix(reinterpret_cast<uintptr_t>(seg.snake_alpha->data),
                  reinterpret_cast<uintptr_t>(seg.snake_beta->data)),
-        (static_cast<uint64_t>(C) << 33) | (static_cast<uint64_t>(eps_bits) << 1) |
-            (seg.snake_exp_params ? 1ULL : 0ULL));
+        (static_cast<uint64_t>(C) << 34) | (static_cast<uint64_t>(eps_bits) << 2) |
+            (seg.snake_inv_beta ? 2ULL : 0ULL) | (seg.snake_exp_params ? 1ULL : 0ULL));
     auto build_slab = [&]() -> std::vector<float> {
         auto al = fetch_tensor_as_f32_flat(seg.snake_alpha);
         auto bt = fetch_tensor_as_f32_flat(seg.snake_beta);
         std::vector<float> slab(slab_floats, 0.0f);
         const double eps_d = static_cast<double>(seg.snake_eps);
         for (uint32_t c = 0; c < C; ++c) {
-            const double a = seg.snake_exp_params ? std::exp(static_cast<double>(al[c])) : static_cast<double>(al[c]);
-            const double b = seg.snake_exp_params ? std::exp(static_cast<double>(bt[c])) : static_cast<double>(bt[c]);
-            slab[c] = static_cast<float>(a);
-            slab[ib_rel / sizeof(float) + c] = static_cast<float>(1.0 / (b + eps_d));
+            if (seg.snake_inv_beta) {
+                slab[c] = al[c];
+                slab[ib_rel / sizeof(float) + c] = bt[c];
+            } else {
+                const double a = seg.snake_exp_params ? std::exp(static_cast<double>(al[c])) : static_cast<double>(al[c]);
+                const double b = seg.snake_exp_params ? std::exp(static_cast<double>(bt[c])) : static_cast<double>(bt[c]);
+                slab[c] = static_cast<float>(a);
+                slab[ib_rel / sizeof(float) + c] = static_cast<float>(1.0 / (b + eps_d));
+            }
         }
         return slab;
     };
@@ -496,22 +506,63 @@ bool SegmentRun::activation_1d() {
                            reinterpret_cast<uintptr_t>(seg.snake_beta->data));
     ak = hash_mix(ak, hash_mix(reinterpret_cast<uintptr_t>(seg.act1d_up_filter->data),
                                reinterpret_cast<uintptr_t>(seg.act1d_down_filter->data)));
-    ak = hash_mix(ak, (static_cast<uint64_t>(C) << 32) | eps_bits);
+    ak = hash_mix(ak, (static_cast<uint64_t>(C) << 35) | (static_cast<uint64_t>(eps_bits) << 3) |
+                          (seg.act1d_up_filter_reversed ? 4ULL : 0ULL) |
+                          (seg.snake_inv_beta ? 2ULL : 0ULL) |
+                          (seg.snake_exp_params ? 1ULL : 0ULL));
 
+    // Validate shared 12-tap filters across channels if stored as channel-expanded [12, 1, 1, C]
+    bool filter_ok = true;
     auto build_slab = [&]() -> std::vector<float> {
         auto al = fetch_tensor_as_f32_flat(seg.snake_alpha);
         auto bt = fetch_tensor_as_f32_flat(seg.snake_beta);
-        auto uf = fetch_tensor_as_f32_flat(seg.act1d_up_filter);
-        auto df = fetch_tensor_as_f32_flat(seg.act1d_down_filter);
+        auto uf_raw = fetch_tensor_as_f32_flat(seg.act1d_up_filter);
+        auto df_raw = fetch_tensor_as_f32_flat(seg.act1d_down_filter);
+        if (uf_raw.size() < 12u || df_raw.size() < 12u) {
+            filter_ok = false;
+            return {};
+        }
+        if (uf_raw.size() >= 12u * C) {
+            for (uint32_t c = 1; c < C; ++c) {
+                for (uint32_t k = 0; k < 12u; ++k) {
+                    if (std::fabs(uf_raw[c * 12u + k] - uf_raw[k]) > 1e-6f) {
+                        filter_ok = false;
+                        return {};
+                    }
+                }
+            }
+        }
+        if (df_raw.size() >= 12u * C) {
+            for (uint32_t c = 1; c < C; ++c) {
+                for (uint32_t k = 0; k < 12u; ++k) {
+                    if (std::fabs(df_raw[c * 12u + k] - df_raw[k]) > 1e-6f) {
+                        filter_ok = false;
+                        return {};
+                    }
+                }
+            }
+        }
+        float uf12[12], df12[12];
+        for (uint32_t k = 0; k < 12u; ++k) {
+            uf12[k] = seg.act1d_up_filter_reversed ? uf_raw[11u - k] : uf_raw[k];
+            df12[k] = df_raw[k];
+        }
         std::vector<float> f24;
-        pack_activation_1d_filters_f32(uf.data(), df.data(), f24);
+        pack_activation_1d_filters_f32(uf12, df12, f24);
         std::vector<float> slab(slab_floats, 0.0f);
         const double eps_d = static_cast<double>(seg.snake_eps);
         for (uint32_t c = 0; c < C; ++c) {
-            const double a = std::exp(static_cast<double>(al[c]));
-            const double b = std::exp(static_cast<double>(bt[c]));
-            slab[c] = static_cast<float>(a);
-            slab[ib_rel / sizeof(float) + c] = static_cast<float>(1.0 / (b + eps_d));
+            if (seg.snake_inv_beta) {
+                slab[c] = al[c];
+                slab[ib_rel / sizeof(float) + c] = bt[c];
+            } else {
+                const double a = seg.snake_exp_params ? std::exp(static_cast<double>(al[c]))
+                                                      : static_cast<double>(al[c]);
+                const double b = seg.snake_exp_params ? std::exp(static_cast<double>(bt[c]))
+                                                      : static_cast<double>(bt[c]);
+                slab[c] = static_cast<float>(a);
+                slab[ib_rel / sizeof(float) + c] = static_cast<float>(1.0 / (b + eps_d));
+            }
         }
         std::memcpy(slab.data() + fl_rel / sizeof(float), f24.data(), 24u * sizeof(float));
         return slab;
@@ -522,9 +573,12 @@ bool SegmentRun::activation_1d() {
     while (a_base->view_src) a_base = a_base->view_src;
     if (!st.get_or_stage_static_f32_vec(*rt, ak, a_base->buffer, build_slab, mmap, aux_dev_addr)) {
         auto slab = build_slab();
+        if (!filter_ok || slab.empty()) return false;
         const uint64_t aux_off = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), aux_off, slab.data(), slab.size(), mmap);
         aux_dev_addr = pool.aux_ion().device_addr() + aux_off;
+    } else if (!filter_ok) {
+        return false;
     }
 
     Activation1dConfig cfg;

@@ -111,6 +111,18 @@ void SdRuntimeState::evict_weights_for_buffer(ggml_backend_buffer_t buf) {
                            [&](uint64_t k) { return weight_cache.find(k) == weight_cache.end(); }),
             weight_lru.end());
     }
+    if (!dq2_weight_cache.empty()) {
+        for (auto it = dq2_weight_cache.begin(); it != dq2_weight_cache.end(); ) {
+            if (it->second.owner_buf == buf) {
+                weight_cache_bytes = (weight_cache_bytes >= it->second.bytes)
+                                         ? (weight_cache_bytes - it->second.bytes)
+                                         : 0ULL;
+                it = dq2_weight_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     weight_arenas.erase(buf);
 
     if (std::find(static_f32_owners.begin(), static_f32_owners.end(), buf) != static_f32_owners.end()) {
@@ -564,6 +576,144 @@ SdRuntimeState::LinearBf16Binding SdRuntimeState::bind_or_pack_linear_bf16(
     return b;
 }
 
+SdRuntimeState::LinearDq2Binding SdRuntimeState::bind_or_pack_linear_dq2(
+    BareRuntime& rt, const ggml_tensor* w, bool mmap) {
+    LinearDq2Binding b;
+    if (!w || !w->buffer || !is_repackable_weight(w) || w->ne[2] != 1 || w->ne[3] != 1 ||
+        !ggml_is_contiguous(w)) {
+        return b;
+    }
+    const uint32_t K = static_cast<uint32_t>(w->ne[0]);
+    const uint32_t N = static_cast<uint32_t>(w->ne[1]);
+    if (K == 0 || N == 0) return b;
+
+    if (auto* wbuf = find_buffer(w->buffer)) {
+        std::lock_guard<std::mutex> lk(wbuf->mu);
+        auto it = wbuf->repacked_map.find(wbuf->offset_of(w));
+        if (it != wbuf->repacked_map.end()) {
+            const auto& rm = it->second;
+            if ((K % rm.group_size) != 0) return b;
+            if ((rm.weight_bits == 5u || rm.weight_bits == 6u) && (K % 256u) != 0) return b;
+            b.w_base = wbuf->base_addr + (rm.w_offset & ~255ULL);
+            b.w_rem = rm.w_offset & 255ULL;
+            b.q_base = wbuf->base_addr + (rm.q_offset & ~255ULL);
+            b.q_rem = rm.q_offset & 255ULL;
+            b.weight_bits = rm.weight_bits;
+            b.group_size = rm.group_size;
+            b.sym_zp_bf16 = rm.sym_zp_bf16;
+            return b;
+        }
+    }
+
+    // Lazy lossless DQ2 repack for USAGE_ANY quantized weight buffers (e.g. audio.cpp / whisper.cpp).
+    if (!is_static_weight_tensor(w)) return b;
+    GgmlType gt{};
+    if (!map_ggml_quant_type(w->type, gt)) return b;
+
+    const ggml_tensor* w_base = root_base_tensor(w);
+    ggml_backend_buffer_t w_buf = w_base ? w_base->buffer : w->buffer;
+    const uint64_t key = hash_mix(tensor_static_key(w),
+                                  (static_cast<uint64_t>(N) << 32) | K | 0xD0200001ULL);
+    {
+        std::lock_guard<std::mutex> lock(weight_mutex);
+        auto it = dq2_weight_cache.find(key);
+        if (it != dq2_weight_cache.end() && it->second.ion) {
+            stats.weight_cache_hits++;
+            const auto& e = it->second;
+            b.owned = e.ion;
+            b.w_base = e.ion->device_addr() + e.w_arena_off;
+            b.w_rem = 0ULL;
+            b.q_base = e.ion->device_addr() + e.q_arena_off;
+            b.q_rem = 0ULL;
+            b.weight_bits = e.weight_bits;
+            b.group_size = e.group_size;
+            b.sym_zp_bf16 = e.sym_zp_bf16;
+            return b;
+        }
+    }
+
+    stats.weight_cache_misses++;
+    const auto t0 = profile_enabled ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const size_t raw_bytes = ggml_nbytes(w);
+    const uint8_t* ro = try_map_contiguous_ro(w, raw_bytes, mmap);
+    std::vector<uint8_t> raw_owned;
+    const uint8_t* raw_ptr = ro;
+    if (!raw_ptr) {
+        raw_owned = fetch_tensor_bytes(w);
+        const size_t voff = static_cast<size_t>(total_view_offset(w));
+        if (voff + raw_bytes > raw_owned.size()) return b;
+        raw_ptr = raw_owned.data() + voff;
+    }
+
+    GgufTensorInfo info;
+    info.name = w->name;
+    info.ndim = 2;
+    info.gguf_dims = {K, N};
+    info.shape = {N, K};
+    info.type = gt;
+    info.nbytes = raw_bytes;
+    info.data = raw_ptr;
+    RepackOptions ropts;
+    ropts.compact_sym_scale = true;
+    Dq2PackedWeight packed = repack_tensor_to_dq2_parallel(info, static_cast<int>(detail::WorkerPool::host_workers()), ropts);
+    if ((K % packed.group_size) != 0) return b;
+    if ((packed.weight_bits == 5u || packed.weight_bits == 6u) && (K % 256u) != 0) return b;
+
+    const size_t w_sz = packed.weights.size();
+    const size_t q_sz = packed.has_sym_scale_2b()
+                            ? (packed.scale_bf16.size() * sizeof(uint16_t))
+                            : (packed.scale_zp.size() * sizeof(uint32_t));
+    const size_t w_aligned = align_up_sz(w_sz, 256u);
+    const size_t total_payload = w_aligned + align_up_sz(q_sz, 256u);
+
+    uint64_t free_b = 0, total_b = 0;
+    uint64_t max_budget = kMaxSdWeightBytes;
+    if (rt.query_ion_memory(free_b, total_b) && total_b >= (24ULL << 30)) max_budget = 8ULL << 30;
+
+    auto [ion, arena_off] = alloc_weight_slice(rt, w_buf, total_payload, mmap, max_budget);
+    const uint64_t w_off = arena_off;
+    const uint64_t q_off = arena_off + w_aligned;
+    uint8_t* mapped = (mmap && ion->map()) ? static_cast<uint8_t*>(ion->map()) : nullptr;
+    if (mapped) {
+        std::memcpy(mapped + w_off, packed.weights.data(), w_sz);
+        if (packed.has_sym_scale_2b()) {
+            std::memcpy(mapped + q_off, packed.scale_bf16.data(), q_sz);
+        } else {
+            std::memcpy(mapped + q_off, packed.scale_zp.data(), q_sz);
+        }
+        ion->flush(static_cast<size_t>(arena_off), total_payload);
+    } else {
+        ion->upload(packed.weights.data(), w_sz, static_cast<size_t>(w_off));
+        if (packed.has_sym_scale_2b()) {
+            ion->upload(packed.scale_bf16.data(), q_sz, static_cast<size_t>(q_off));
+        } else {
+            ion->upload(packed.scale_zp.data(), q_sz, static_cast<size_t>(q_off));
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(weight_mutex);
+        dq2_weight_cache.emplace(key, CachedDq2Weight{
+            ion, w_off, q_off, w_buf, packed.weight_bits, packed.group_size, packed.sym_zp_bf16, total_payload
+        });
+        weight_cache_bytes += total_payload;
+    }
+    if (profile_enabled) {
+        prof.weight_pack_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+    }
+
+    b.owned = std::move(ion);
+    b.w_base = b.owned->device_addr() + w_off;
+    b.w_rem = 0ULL;
+    b.q_base = b.owned->device_addr() + q_off;
+    b.q_rem = 0ULL;
+    b.weight_bits = packed.weight_bits;
+    b.group_size = packed.group_size;
+    b.sym_zp_bf16 = packed.sym_zp_bf16;
+    return b;
+}
+
 uint64_t SdRuntimeState::alloc_static_f32(BareRuntime& rt, size_t bytes, bool mmap) {
     const size_t aligned = align_up_sz(std::max<size_t>(bytes, 256u), 256u);
     if (!static_f32_ion.valid() || static_f32_cursor + aligned > static_f32_ion.size()) {
@@ -594,7 +744,11 @@ bool SdRuntimeState::get_or_stage_static_f32_vec(BareRuntime& rt, uint64_t key,
                                                 ggml_backend_buffer_t owner_buf,
                                                 const std::function<std::vector<float>()>& build_fn,
                                                 bool mmap, uint64_t& out_dev_addr) {
-    if (!owner_buf || owner_buf->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) return false;
+    if (!owner_buf ||
+        (owner_buf->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+         !(owner_buf->usage == GGML_BACKEND_BUFFER_USAGE_ANY && !ggml_backend_buffer_is_host(owner_buf)))) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(weight_mutex);
     auto it = static_f32_cache.find(key);
     if (it != static_f32_cache.end()) {

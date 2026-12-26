@@ -254,6 +254,9 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
         ctx->dev_ctx->rt->sync_if_inflight();
     }
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+        sd_exec::on_buffer_freed(buffer);
+    }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->half_terms.reset();
@@ -370,6 +373,9 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
 #ifdef CV84X6_ENABLE_BMLIB
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
         ctx->dev_ctx->rt->sync_if_inflight();
+    }
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+        sd_exec::on_buffer_freed(buffer);
     }
 #endif
     const uint64_t base_off = ctx->offset_of(tensor);
