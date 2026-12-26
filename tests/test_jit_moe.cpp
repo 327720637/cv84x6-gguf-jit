@@ -1,3 +1,4 @@
+#include "cv84x6/jit_c2c.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/gguf.hpp"
 #include "test_framework.hpp"
@@ -1178,6 +1179,9 @@ TEST_CASE(test_moe_sliced_layout_router_topk_and_onchip_decode_ncores) {
         {256,  512, 2048, 8, kSymZpQ8_0}, // Qwen3.6 gate/up W8 2B sym
         {256, 2048,  512, 4, kSymZpQ4_0}, // Qwen3.6 down W4 2B sym
         {256, 2048,  512, 5, 0},          // Qwen3.6 down W5
+        {256, 2048,  128, 5, 0},          // TP=4 sub-superblock down W5 (K=128)
+        {256, 2048,  384, 5, 0},          // TP=4 sub-superblock down W5 (K=384)
+        {256, 2048,  128, 6, 0},          // TP=4 sub-superblock down W6 (K=128)
         { 64, 1024, 2048, 4, 0},          // OLMoE gate/up W4
         { 64, 2048, 1024, 6, 0},          // OLMoE down W6
     };
@@ -1676,6 +1680,58 @@ TEST_CASE(hc_merged_gate_up_sliced_lane_major_and_cb_tn512) {
         for (uint32_t c = 0; c < kCoreNum; ++c) {
             ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 20u);
             ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 20u);
+        }
+    }
+}
+
+TEST_CASE(tp4_subblock_w5_moe_decode_and_4way_sharded_router) {
+    // 1. TP=4 MoE On-Chip Decode with sub-superblock W5/W6 ffn_exp_size = 128
+    for (uint32_t bits : {5u, 6u}) {
+        MultiCoreCmdBuffer cmd(4);
+        MoeFfnOnChipDecodeConfig cfg;
+        cfg.hidden_size = 2048u;
+        cfg.ffn_exp_size = 128u;
+        cfg.n_experts = 256u;
+        cfg.top_k = 8u;
+        cfg.group_size = 32u;
+        cfg.gate_bits = 4u;
+        cfg.up_bits = 4u;
+        cfg.down_bits = bits;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(128u, 2048u, 256u, 4u, 32u, 0u, cfg.gate_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(128u, 2048u, 256u, 4u, 32u, 0u, cfg.up_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(2048u, 128u, 256u, bits, 32u, 0u, cfg.down_sliced));
+        uint16_t msg = 0x18u;
+        const uint32_t peak = emit_moe_ffn_decode_onchip_4core(cmd, cfg, msg);
+        ASSERT_TRUE(peak > 0u && peak <= kLaneSize);
+        cmd.finalize();
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_cmd_count() > 0u);
+            ASSERT_TRUE(cmd.core(c).gdma_cmd_count() > 0u);
+        }
+    }
+
+    // 2. 4-way Sharded Router Top-K (Switch Ring AllGather & Cascade 3-Stage AllGather)
+    for (bool is_cascade : {false, true}) {
+        for (uint32_t r = 0; r < 4u; ++r) {
+            MultiCoreCmdBuffer cmd(4, 0);
+            MoeRouterTopKConfig rcfg;
+            rcfg.M = 1u;
+            rcfg.hidden_size = 2048u;
+            rcfg.n_experts = 256u;
+            rcfg.top_k = 8u;
+            rcfg.gating_func = MoeGatingFunc::Softmax;
+            rcfg.normalize_weights = true;
+            rcfg.router_shard_count = 4u;
+            rcfg.router_shard_rank = r | (is_cascade ? kRouterShardCascadeFlag : 0u);
+            uint16_t msg = 0x18u;
+            uint32_t c2c_seq = 0u;
+            rcfg.router_c2c_seq = &c2c_seq;
+            const uint32_t peak = emit_moe_router_topk_4core(cmd, rcfg, msg);
+            ASSERT_TRUE(peak > 0u && peak <= kLaneSize);
+            ASSERT_TRUE(cmd.has_cdma());
+            const uint32_t expected_steps = is_cascade ? ((r == 1u || r == 2u) ? 3u : 2u) : 3u;
+            ASSERT_EQ(cmd.cdma().cmd_count(), expected_steps * 10u);
+            cmd.finalize();
         }
     }
 }

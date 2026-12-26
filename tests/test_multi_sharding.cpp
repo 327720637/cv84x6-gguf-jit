@@ -328,6 +328,8 @@ TEST_CASE(quad_chip_tp_sharding_and_pp_policy) {
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q6_K, ne_exp_dn_small, 4, false, true) ==
                 TensorShardKind::RowSplit);
     ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q6_K, 512, 4));
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q5_K, 1536, 4)); // K/4=384 (K%128==0)
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q6_K, 1536, 4));
     ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_IQ3_S, ne_exp_dn_small, 4, false, true) ==
                 TensorShardKind::RowSplit);
     ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_IQ3_S, 512, 4));

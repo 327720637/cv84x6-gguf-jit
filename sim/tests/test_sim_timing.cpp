@@ -1,4 +1,5 @@
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_c2c.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/runtime.hpp"
 #include "sim_isa_decode.hpp"
@@ -731,6 +732,76 @@ TEST_CASE(timing_profile_and_report_strict_json) {
         ASSERT_TRUE(!SimTimingEngine::from_json(bad, out));
         ASSERT_EQ(out.total_ddr_bytes, UINT64_MAX);
     }
+}
+
+TEST_CASE(timing_4chip_butterfly_pingpong_and_cascade_pipeline) {
+    auto sim_4chip_ar = [](SimTopoKind tk, C2cAllReduceAlgo algo, uint32_t n_elems) -> LaunchTimingSample {
+        const auto prof = load_default_profile(tk, false);
+        const auto topo = build_topology_config(tk);
+        SimTimingEngine eng(prof, topo);
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(4);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(4);
+        std::vector<std::vector<SimDecodedCdma>> cdma(4);
+        for (uint32_t r = 0; r < 4u; ++r) {
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            emit_c2c_allreduce_4chip(cmd, r, algo, kTagUserStart, 4096ULL, 4096ULL, n_elems, msg, seq);
+            cmd.finalize();
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                ASSERT_TRUE(decode_sim_bdc_stream(cmd.core(c).bdc_data(), cmd.core(c).bdc_size(), bdc[r][c]));
+                ASSERT_TRUE(decode_sim_gdma_stream(cmd.core(c).gdma_data(), cmd.core(c).gdma_size(), gdma[r][c]));
+            }
+            ASSERT_TRUE(decode_sim_cdma_stream(cmd.cdma().data(), cmd.cdma().size(),
+                                               cmd.cdma().cmd_count(), cdma[r]));
+        }
+        return eng.simulate_multi_chip_launch(4u, kCoreNum, bdc, gdma, cdma);
+    };
+
+    struct EnvGuard {
+        const char* k;
+        explicit EnvGuard(const char* name) : k(name) { ::setenv(k, "1", 1); }
+        ~EnvGuard() { ::unsetenv(k); }
+    };
+
+    // 1. Small packet (5 KiB Decode): Switch 2-step Butterfly MUST beat both 6-step Ring and Cascade!
+    const auto sw_bf = sim_4chip_ar(SimTopoKind::QuadPcieSw, C2cAllReduceAlgo::Ring, 2560u);
+    const auto cas_sm = sim_4chip_ar(SimTopoKind::QuadPcieCascade, C2cAllReduceAlgo::Cascade, 2560u);
+    ASSERT_TRUE(sw_bf.valid && cas_sm.valid);
+    ASSERT_TRUE(sw_bf.interconnect_ms > 0.0 && sw_bf.interconnect_ms < cas_sm.interconnect_ms);
+    {
+        EnvGuard g("CV84X6_NO_C2C_BUTTERFLY");
+        const auto sw_ring_sm = sim_4chip_ar(SimTopoKind::QuadPcieSw, C2cAllReduceAlgo::Ring, 2560u);
+        ASSERT_TRUE(sw_ring_sm.valid);
+        ASSERT_TRUE(sw_bf.interconnect_ms < sw_ring_sm.interconnect_ms);
+        ASSERT_TRUE(sw_bf.total_ms < sw_ring_sm.total_ms);
+    }
+
+    // 2. Large packet (1 MiB Prefill): Block-Pipelined Cascade beats unpipelined 3-stage Cascade!
+    const auto cas_pipe = sim_4chip_ar(SimTopoKind::QuadPcieCascade, C2cAllReduceAlgo::Cascade, 524288u);
+    ASSERT_TRUE(cas_pipe.valid);
+    {
+        EnvGuard g("CV84X6_NO_C2C_CASCADE_PIPE");
+        const auto cas_nopipe = sim_4chip_ar(SimTopoKind::QuadPcieCascade, C2cAllReduceAlgo::Cascade, 524288u);
+        ASSERT_TRUE(cas_nopipe.valid);
+        ASSERT_TRUE(cas_pipe.total_ms < cas_nopipe.total_ms);
+    }
+
+    // 3. Large packet (2 MiB Prefill): Switch Ring L2 Ping-Pong beats unbuffered Ring!
+    const auto sw_pp = sim_4chip_ar(SimTopoKind::QuadPcieSw, C2cAllReduceAlgo::Ring, 1048576u);
+    ASSERT_TRUE(sw_pp.valid);
+    {
+        EnvGuard g("CV84X6_NO_C2C_PINGPONG");
+        const auto sw_nopp = sim_4chip_ar(SimTopoKind::QuadPcieSw, C2cAllReduceAlgo::Ring, 1048576u);
+        ASSERT_TRUE(sw_nopp.valid);
+        ASSERT_TRUE(sw_pp.total_ms <= sw_nopp.total_ms);
+    }
+
+    // 4. hw_profile analytical estimate agrees: Switch Butterfly < Cascade for 4 KiB
+    const auto p_sw = get_hw_profile(HwTopologyKind::QuadPcieSw);
+    const auto p_cas = get_hw_profile(HwTopologyKind::QuadPcieCascade);
+    ASSERT_TRUE(p_sw.interconnect.estimate_c2c_allreduce_us(4096u) <
+                p_cas.interconnect.estimate_c2c_allreduce_us(4096u));
 }
 
 } // namespace
