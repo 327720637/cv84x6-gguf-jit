@@ -333,8 +333,14 @@ void emit_c2c_broadcast_2chip(MultiCoreCmdBuffer& cmd,
     constexpr uint32_t kSingleCoreCopyMaxElems = 8192u; // <= 16 KiB via Core 3 alone (zero GDMA-only barriers)
     const uint32_t total_elems = n_bytes / 2u;
 
+    auto next_barrier_msg = [&]() -> uint16_t {
+        uint16_t m = (msg >= 0x18u && msg < kC2cGdmaBarrierBase) ? msg : uint16_t{0x18u};
+        msg = static_cast<uint16_t>(0x18u + ((m - 0x18u + 1u) % (kC2cGdmaBarrierBase - 0x18u)));
+        return m;
+    };
+
     if (!skip_start_barrier) {
-        cmd.emit_all_cores_barrier(msg++);
+        cmd.emit_all_cores_barrier(next_barrier_msg());
     }
 
     auto& cdma = cmd.cdma();
@@ -407,7 +413,7 @@ void emit_c2c_broadcast_2chip(MultiCoreCmdBuffer& cmd,
             }
         }
 
-        cmd.emit_all_cores_barrier(msg++);
+        cmd.emit_all_cores_barrier(next_barrier_msg());
         ++c2c_seq;
     }
 }
@@ -649,8 +655,14 @@ void emit_c2c_exchange_halves_f32_2chip(MultiCoreCmdBuffer& cmd,
     const uint64_t send_off = base_off + (rank == 0u ? 0ULL : half_bytes);
     const uint64_t recv_off = base_off + (rank == 0u ? half_bytes : 0ULL);
 
+    auto next_barrier_msg = [&]() -> uint16_t {
+        uint16_t m = (msg >= 0x18u && msg < kC2cGdmaBarrierBase) ? msg : uint16_t{0x18u};
+        msg = static_cast<uint16_t>(0x18u + ((m - 0x18u + 1u) % (kC2cGdmaBarrierBase - 0x18u)));
+        return m;
+    };
+
     if (!skip_start_barrier) {
-        cmd.emit_all_cores_barrier(msg++);
+        cmd.emit_all_cores_barrier(next_barrier_msg());
     }
 
     const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
@@ -696,7 +708,7 @@ void emit_c2c_exchange_halves_f32_2chip(MultiCoreCmdBuffer& cmd,
     dg.dst_addr = make_tagged_addr(ddr_tag, recv_off);
     cmd.core(kCoreNum - 1u).emit_dma_general(dg);
 
-    cmd.emit_all_cores_barrier(msg++);
+    cmd.emit_all_cores_barrier(next_barrier_msg());
     ++c2c_seq;
 }
 
