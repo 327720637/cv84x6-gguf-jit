@@ -1,5 +1,6 @@
 #include "execute.hpp"
 #include "sharding.hpp"
+#include "tp_plan_cache.hpp"
 #include "cv84x6/jit_c2c.hpp"
 #include "backend/buffer.hpp"
 #include "backend/conversion.hpp"
@@ -17,10 +18,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace cv84x6::backend {
@@ -214,10 +213,8 @@ struct TpCachedGraphEntry {
 
 struct MultiTpCache {
     static constexpr size_t kMaxPlans = 24;
-    std::unordered_map<uint64_t, std::vector<TpDenseRankPlan>> dense_plans;
-    std::deque<uint64_t> dense_lru;
-    std::unordered_map<uint64_t, std::vector<TpMoeRankPlan>> moe_plans;
-    std::deque<uint64_t> moe_lru;
+    TpPlanCache<TpDenseRankPlan, kMaxPlans> dense_plans;
+    TpPlanCache<TpMoeRankPlan, kMaxPlans> moe_plans;
     std::vector<TpHeadRankPlan> head_plans;
     TpCachedGraphEntry graph_cache;
     TpProfileStats prof;
@@ -1227,19 +1224,7 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                             detail::recurrent_plan_key(st0.gdn_n_seqs, compact.rows, st0.gdn_replay_n_pend,
                                                        st0.gdn_replay_keep, st0.gdn_replay_n_rep);
 
-        std::vector<TpDenseRankPlan>* plans = nullptr;
-        auto it = cache.dense_plans.find(plan_key);
-        if (it != cache.dense_plans.end()) {
-            plans = &it->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (cache.dense_plans.size() >= MultiTpCache::kMaxPlans && !cache.dense_lru.empty()) {
-                uint64_t ev = cache.dense_lru.front();
-                cache.dense_lru.pop_front();
-                cache.dense_plans.erase(ev);
-            }
-            std::vector<TpDenseRankPlan> built(n_ranks);
+        auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 LlmPlanExecConfig pcfg;
                 pcfg.M = g.M;
@@ -1269,10 +1254,7 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                                                     use_c2c, n_ranks, static_cast<uint32_t>(r),
                                                     group.c2c_status().topology_kind);
             });
-            auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
-            cache.dense_lru.push_back(plan_key);
-            plans = &ins.first->second;
-        }
+        });
 
         // Size IONs, upload hidden + RoPE/mask, and build/patch PreparedLaunches in parallel across ranks
         group.parallel_run([&](size_t r) {
@@ -1793,19 +1775,7 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                                   (static_cast<uint64_t>(use_c2c_pp ? 1u : 0u) << 52) ^
                                   0x54505050ULL;
 
-        std::vector<TpDenseRankPlan>* plans = nullptr;
-        auto it = cache.dense_plans.find(plan_key);
-        if (it != cache.dense_plans.end()) {
-            plans = &it->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (cache.dense_plans.size() >= MultiTpCache::kMaxPlans && !cache.dense_lru.empty()) {
-                uint64_t ev = cache.dense_lru.front();
-                cache.dense_lru.pop_front();
-                cache.dense_plans.erase(ev);
-            }
-            std::vector<TpDenseRankPlan> built(n_ranks);
+        auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 LlmPlanExecConfig pcfg;
                 pcfg.M = cur_M;
@@ -1830,10 +1800,7 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                                                     use_c2c_pp, n_ranks, static_cast<uint32_t>(r),
                                                     group.c2c_status().topology_kind);
             });
-            auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
-            cache.dense_lru.push_back(plan_key);
-            plans = &ins.first->second;
-        }
+        });
 
         // Stage inputs & RoPE/mask for slot A (and slot B when overlapping) in parallel across ranks!
         auto tp_p0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -2504,19 +2471,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                                   (static_cast<uint64_t>(compact.rows != 0) << 60) ^
                                   0x54504D47ULL;
 
-        std::vector<TpMoeRankPlan>* plans = nullptr;
-        auto it = cache.moe_plans.find(plan_key);
-        if (it != cache.moe_plans.end()) {
-            plans = &it->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (cache.moe_plans.size() >= MultiTpCache::kMaxPlans && !cache.moe_lru.empty()) {
-                uint64_t ev = cache.moe_lru.front();
-                cache.moe_lru.pop_front();
-                cache.moe_plans.erase(ev);
-            }
-            std::vector<TpMoeRankPlan> built(n_ranks);
+        auto* plans = cache.moe_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 const auto& rg = rank_g[r];
@@ -2778,10 +2733,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                 MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, st.rt->num_cores(), st.rt->core_start());
                 pl.head_cmd = detail::StaticProgram::upload(*st.rt, hcmd, sc.opt_mmap_ion);
             });
-            auto ins = cache.moe_plans.emplace(plan_key, std::move(built));
-            cache.moe_lru.push_back(plan_key);
-            plans = &ins.first->second;
-        }
+        });
 
         // Upload hidden & RoPE/mask and prepare/patch PreparedLaunches on all ranks.
         // For M == 1 decode, dequantize the single token ONCE and run inline across ranks
@@ -3685,19 +3637,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                                   (static_cast<uint64_t>(want_select_rows ? 1u : 0u) << 58) ^
                                   0x54504D55ULL;
 
-        std::vector<TpMoeRankPlan>* plans = nullptr;
-        auto it = cache.moe_plans.find(plan_key);
-        if (it != cache.moe_plans.end()) {
-            plans = &it->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (cache.moe_plans.size() >= MultiTpCache::kMaxPlans && !cache.moe_lru.empty()) {
-                uint64_t ev = cache.moe_lru.front();
-                cache.moe_lru.pop_front();
-                cache.moe_plans.erase(ev);
-            }
-            std::vector<TpMoeRankPlan> built(n_ranks);
+        auto* plans = cache.moe_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 const auto& rg = rank_g[r];
@@ -3894,10 +3834,7 @@ ggml_status execute_tp_moe(BackendContext& ctx,
                     pl.ffn_ar_cmd = detail::StaticProgram::upload(*st.rt, arcmd, sc.opt_mmap_ion);
                 }
             });
-            auto ins = cache.moe_plans.emplace(plan_key, std::move(built));
-            cache.moe_lru.push_back(plan_key);
-            plans = &ins.first->second;
-        }
+        });
 
         const auto stage_t0 = do_moe_prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         // Upload chunk hidden (dequant ONCE into r=0 mmap ION and DMA to r=1!) + RoPE/mask + GDN WY + iota
@@ -5594,19 +5531,7 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
             plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
         }
 
-        std::vector<TpDenseRankPlan>* plans = nullptr;
-        auto it = cache.dense_plans.find(plan_key);
-        if (it != cache.dense_plans.end()) {
-            plans = &it->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (cache.dense_plans.size() >= MultiTpCache::kMaxPlans && !cache.dense_lru.empty()) {
-                uint64_t ev = cache.dense_lru.front();
-                cache.dense_lru.pop_front();
-                cache.dense_plans.erase(ev);
-            }
-            std::vector<TpDenseRankPlan> built(n_ranks);
+        auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 MultiDomainPlanReq mreq;
                 mreq.layer_begin = 0;
@@ -5625,10 +5550,7 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
                                                           static_cast<uint32_t>(r),
                                                           group.c2c_status().topology_kind);
             });
-            auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
-            cache.dense_lru.push_back(plan_key);
-            plans = &ins.first->second;
-        }
+        });
 
         group.parallel_run([&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
@@ -5913,18 +5835,7 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
         std::vector<TpDenseRankPlan>* plans = nullptr;
         const bool use_cache = (all_single_contig && cur_tps == chunk_cap);
         if (use_cache) {
-            auto it = cache.dense_plans.find(plan_key);
-            if (it != cache.dense_plans.end()) {
-                plans = &it->second;
-                ctx.stats.plan_cache_hits++;
-            } else {
-                ctx.stats.plan_cache_misses++;
-                if (cache.dense_plans.size() >= MultiTpCache::kMaxPlans && !cache.dense_lru.empty()) {
-                    uint64_t ev = cache.dense_lru.front();
-                    cache.dense_lru.pop_front();
-                    cache.dense_plans.erase(ev);
-                }
-                std::vector<TpDenseRankPlan> built(n_ranks);
+            plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
                 group.parallel_run([&](size_t r) {
                     MultiDomainPlanReq mreq;
                     mreq.layer_begin = 0;
@@ -5944,10 +5855,7 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
                                                               static_cast<uint32_t>(r),
                                                               group.c2c_status().topology_kind);
                 });
-                auto ins = cache.dense_plans.emplace(plan_key, std::move(built));
-                cache.dense_lru.push_back(plan_key);
-                plans = &ins.first->second;
-            }
+            });
         } else {
             ctx.stats.plan_cache_misses++;
             temp_plans.resize(n_ranks);

@@ -1,5 +1,6 @@
 #include "execute.hpp"
 #include "sharding.hpp"
+#include "tp_plan_cache.hpp"
 #include "backend/buffer.hpp"
 #include "backend/conversion.hpp"
 #include "backend/hc/ops.hpp"
@@ -20,10 +21,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <deque>
 #include <memory>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 #ifdef __linux__
@@ -290,10 +289,8 @@ struct TpHcPrefillRankPlan {
 struct TpHcCache {
     static constexpr size_t kMaxPlans = 16;
     PleIonCache ple_ion;
-    std::unordered_map<uint64_t, std::vector<TpHcRankPlan>> c2c_plans;
-    std::deque<uint64_t> c2c_lru;
-    std::unordered_map<uint64_t, std::vector<TpHcPrefillRankPlan>> prefill_plans;
-    std::deque<uint64_t> prefill_lru;
+    TpPlanCache<TpHcRankPlan, kMaxPlans> c2c_plans;
+    TpPlanCache<TpHcPrefillRankPlan, kMaxPlans> prefill_plans;
 };
 
 TpHcCache& ensure_tp_hc_cache(BackendContext& ctx) {
@@ -1158,19 +1155,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                   (static_cast<uint64_t>(gr0.max_seq) * 0x94d049bb133111ebULL) ^
                                   0x54504843ULL;
 
-        std::vector<TpHcRankPlan>* plans = nullptr;
-        auto it = tp_hc_cache.c2c_plans.find(plan_key);
-        if (it != tp_hc_cache.c2c_plans.end()) {
-            plans = &it->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (tp_hc_cache.c2c_plans.size() >= TpHcCache::kMaxPlans && !tp_hc_cache.c2c_lru.empty()) {
-                uint64_t ev = tp_hc_cache.c2c_lru.front();
-                tp_hc_cache.c2c_lru.pop_front();
-                tp_hc_cache.c2c_plans.erase(ev);
-            }
-            std::vector<TpHcRankPlan> built(n_ranks);
+        auto* plans = tp_hc_cache.c2c_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 const auto& rg = rank_g[r];
@@ -1607,10 +1592,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 cmd.finalize();
                 pl.fused_segs.push_back(detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion));
             });
-            auto ins = tp_hc_cache.c2c_plans.emplace(plan_key, std::move(built));
-            tp_hc_cache.c2c_lru.push_back(plan_key);
-            plans = &ins.first->second;
-        }
+        });
 
         // Prepare RoPE cos/sin + dense mask (or QSA pool mask) once on Host
         const uint32_t half_R = gr0.rotary_dim / 2u;
@@ -2079,19 +2061,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                               (static_cast<uint64_t>(want_qsa_mask_c2c_bcast ? 1u : 0u) << 59) ^
                               0x54505134ULL;
 
-        std::vector<TpHcPrefillRankPlan>* plans = nullptr;
-        auto pit = tp_hc_cache.prefill_plans.find(pkey);
-        if (pit != tp_hc_cache.prefill_plans.end()) {
-            plans = &pit->second;
-            ctx.stats.plan_cache_hits++;
-        } else {
-            ctx.stats.plan_cache_misses++;
-            if (tp_hc_cache.prefill_plans.size() >= TpHcCache::kMaxPlans && !tp_hc_cache.prefill_lru.empty()) {
-                uint64_t ev = tp_hc_cache.prefill_lru.front();
-                tp_hc_cache.prefill_lru.pop_front();
-                tp_hc_cache.prefill_plans.erase(ev);
-            }
-            std::vector<TpHcPrefillRankPlan> built(n_ranks);
+        auto* plans = tp_hc_cache.prefill_plans.get_or_build(pkey, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 auto& st = rs[r];
@@ -2505,10 +2475,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     }
                 }
             });
-            auto ins = tp_hc_cache.prefill_plans.emplace(pkey, std::move(built));
-            tp_hc_cache.prefill_lru.push_back(pkey);
-            plans = &ins.first->second;
-        }
+        });
 
         const bool do_hc_prof = env_flag("CV84X6_MOE_PROFILE");
         const auto hc_now_ms = []() {
