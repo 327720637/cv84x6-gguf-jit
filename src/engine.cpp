@@ -217,7 +217,7 @@ bool GgufJitEngine::load(const std::string& gguf_path, const EngineOptions& opts
         return false;
     }
     if (opts_.prefill_chunk == 0) {
-        if (mc.is_qwen35() && opts_.enable_wy_prefill) {
+        if (mc.prefer_wy_prefill_chunk(opts_.enable_wy_prefill)) {
             opts_.prefill_chunk = 512u;
         } else {
             // Model-agnostic chunk sizing: pick largest chunk in {256, 128, 64} within 16 MiB scratch

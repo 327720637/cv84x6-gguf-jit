@@ -305,7 +305,8 @@ int main(int argc, char** argv) {
     const size_t kv_bytes = static_cast<size_t>(mc.n_kv_heads) * max_seq * mc.head_dim * 2ULL;
 
     IonBuffer gdn_conv_ion, gdn_rec_ion;
-    if (mc.is_qwen35()) {
+    const bool has_gdn = mc.has_gdn_hybrid();
+    if (has_gdn) {
         const size_t conv_dim = (2u * mc.ssm_group_count + mc.ssm_time_step_rank) * mc.ssm_state_size;
         gdn_conv_ion = rt.alloc_ion(static_cast<size_t>(mc.ssm_conv_kernel) * conv_dim * 4ULL);
         gdn_rec_ion = rt.alloc_ion(static_cast<size_t>(mc.ssm_time_step_rank) *
@@ -324,41 +325,41 @@ int main(int argc, char** argv) {
         auto kv_v = rt.alloc_ion(kv_bytes);
         kv_k.zero();
         kv_v.zero();
-        if (mc.is_qwen35()) { gdn_conv_ion.zero(); gdn_rec_ion.zero(); }
+        if (has_gdn) { gdn_conv_ion.zero(); gdn_rec_ion.zero(); }
 
         CpuRefKvCache ref_kv;
         ref_kv.init(mc.n_layers, mc.n_kv_heads, max_seq, mc.head_dim);
 
         all_pass &= verify_layer(rt, gguf, 0, 64, 64, 0, blob0, w_ion, kv_k, kv_v,
-                                 mc.is_qwen35() ? &gdn_conv_ion : nullptr,
-                                 mc.is_qwen35() ? &gdn_rec_ion : nullptr,
+                                 has_gdn ? &gdn_conv_ion : nullptr,
+                                 has_gdn ? &gdn_rec_ion : nullptr,
                                  ref_kv, max_seq, false);
         all_pass &= verify_layer(rt, gguf, 0, 1, 128, 64, blob0, w_ion, kv_k, kv_v,
-                                 mc.is_qwen35() ? &gdn_conv_ion : nullptr,
-                                 mc.is_qwen35() ? &gdn_rec_ion : nullptr,
+                                 has_gdn ? &gdn_conv_ion : nullptr,
+                                 has_gdn ? &gdn_rec_ion : nullptr,
                                  ref_kv, max_seq, false);
         all_pass &= verify_layer(rt, gguf, 0, 1, 128, 65, blob0, w_ion, kv_k, kv_v,
-                                 mc.is_qwen35() ? &gdn_conv_ion : nullptr,
-                                 mc.is_qwen35() ? &gdn_rec_ion : nullptr,
+                                 has_gdn ? &gdn_conv_ion : nullptr,
+                                 has_gdn ? &gdn_rec_ion : nullptr,
                                  ref_kv, max_seq, false);
 
         kv_k.zero(); kv_v.zero();
-        if (mc.is_qwen35()) { gdn_conv_ion.zero(); gdn_rec_ion.zero(); }
+        if (has_gdn) { gdn_conv_ion.zero(); gdn_rec_ion.zero(); }
         ref_kv.clear();
         all_pass &= verify_layer(rt, gguf, 0, 1, 64, 0, blob0, w_ion, kv_k, kv_v,
-                                 mc.is_qwen35() ? &gdn_conv_ion : nullptr,
-                                 mc.is_qwen35() ? &gdn_rec_ion : nullptr,
+                                 has_gdn ? &gdn_conv_ion : nullptr,
+                                 has_gdn ? &gdn_rec_ion : nullptr,
                                  ref_kv, max_seq, true);
 
         kv_k.zero(); kv_v.zero();
-        if (mc.is_qwen35()) { gdn_conv_ion.zero(); gdn_rec_ion.zero(); }
+        if (has_gdn) { gdn_conv_ion.zero(); gdn_rec_ion.zero(); }
         ref_kv.clear();
         all_pass &= verify_layer(rt, gguf, 0, 64, 64, 0, blob0, w_ion, kv_k, kv_v,
-                                 mc.is_qwen35() ? &gdn_conv_ion : nullptr,
-                                 mc.is_qwen35() ? &gdn_rec_ion : nullptr,
+                                 has_gdn ? &gdn_conv_ion : nullptr,
+                                 has_gdn ? &gdn_rec_ion : nullptr,
                                  ref_kv, max_seq, true);
 
-        if (mc.is_qwen35()) {
+        if (has_gdn) {
             for (uint32_t wy_m : {256u, 512u}) {
                 kv_k.zero(); kv_v.zero();
                 gdn_conv_ion.zero(); gdn_rec_ion.zero();

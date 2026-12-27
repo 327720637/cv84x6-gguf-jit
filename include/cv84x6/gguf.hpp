@@ -74,22 +74,29 @@ struct ModelConfig {
     uint32_t ssm_group_count = 0;          // Qwen3.5 = 16 (linear_num_key_heads)
     uint32_t ssm_time_step_rank = 0;       // Qwen3.5 = 32 (linear_num_value_heads)
     uint32_t ssm_inner_size = 0;           // Qwen3.5 = 4096 (linear_value_dim)
+    bool has_gdn_tensors = false;          // Pure-topology fallback inferred from GDN/SSM tensors
 
     // 3D M-RoPE section metadata (from *.rope.dimension_sections, e.g. [11, 11, 10])
     uint32_t mrope_section[3] = {0, 0, 0};
     bool mrope_interleaved = false;
 
-    bool is_qwen35() const {
-        return architecture == "qwen35" || ssm_inner_size > 0;
+    bool has_gdn_hybrid() const {
+        return ssm_inner_size > 0 || has_gdn_tensors;
+    }
+    bool prefer_wy_prefill_chunk(bool enable_wy_prefill = true) const {
+        return has_gdn_hybrid() && enable_wy_prefill;
     }
     bool has_mrope() const {
         return (mrope_section[0] + mrope_section[1] + mrope_section[2]) > 0;
     }
     uint32_t effective_rotary_dim() const {
-        return (rotary_dim > 0 && rotary_dim <= head_dim) ? rotary_dim : head_dim;
+        if (rotary_dim > 0 && (head_dim == 0 || rotary_dim <= head_dim)) {
+            return rotary_dim;
+        }
+        return head_dim;
     }
     bool is_gdn_layer(uint32_t layer_idx) const {
-        return ssm_inner_size > 0 && full_attention_interval > 0 &&
+        return has_gdn_hybrid() && full_attention_interval > 0 &&
                ((layer_idx + 1u) % full_attention_interval != 0u);
     }
 };

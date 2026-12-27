@@ -130,7 +130,6 @@ violations = []
 # (never allowed in ggml_graph_plan, ggml_backend, jit_*, engine, vision).
 ALLOWED_GGUF_PARSER_LINES = {
     ("src/gguf.cpp", 'key == "general.architecture"'),
-    ("include/cv84x6/gguf.hpp", 'architecture == "qwen35"'),
 }
 
 re_arch_key = re.compile(r'\bgeneral\.architecture\b')
