@@ -558,12 +558,6 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
     if (vision_cfg_.head_dim == 0 && vision_cfg_.n_heads > 0 && vision_cfg_.hidden_size > 0) {
         vision_cfg_.head_dim = vision_cfg_.hidden_size / vision_cfg_.n_heads;
     }
-    if (model_cfg_.is_qwen35() && !model_cfg_.has_mrope()) {
-        model_cfg_.mrope_section[0] = 11;
-        model_cfg_.mrope_section[1] = 11;
-        model_cfg_.mrope_section[2] = 10;
-        model_cfg_.mrope_interleaved = true;
-    }
 
     // Even an empty tensor name with zero dimensions needs length, rank,
     // type and offset. Reject impossible counts before reserving memory.
@@ -636,6 +630,27 @@ bool GgufFile::parse_buffer(std::string* err_msg) {
     }
     if (const auto* pe = find_tensor("v.position_embd.weight"); pe && !pe->shape.empty()) {
         vision_cfg_.num_position_embeddings = static_cast<uint32_t>(pe->shape[0]);
+    }
+    // Pure-topology fallback for hybrid GDN/SSM GGUFs with omitted ssm.inner_size KV.
+    for (const auto& info : tensors_) {
+        if (ends_with(info.name, ".ssm_conv1d.weight") ||
+            ends_with(info.name, ".ssm_a") ||
+            ends_with(info.name, ".ssm_out.weight")) {
+            model_cfg_.has_gdn_tensors = true;
+            if (model_cfg_.ssm_inner_size == 0 &&
+                ends_with(info.name, ".ssm_out.weight") &&
+                info.shape.size() == 2 && info.shape[1] > 0 &&
+                info.shape[1] <= std::numeric_limits<uint32_t>::max()) {
+                model_cfg_.ssm_inner_size = static_cast<uint32_t>(info.shape[1]);
+            }
+        }
+    }
+    if (model_cfg_.has_gdn_hybrid() && !model_cfg_.has_mrope() &&
+        model_cfg_.effective_rotary_dim() == 64u) {
+        model_cfg_.mrope_section[0] = 11;
+        model_cfg_.mrope_section[1] = 11;
+        model_cfg_.mrope_section[2] = 10;
+        model_cfg_.mrope_interleaved = true;
     }
     return true;
 }

@@ -5,6 +5,9 @@
 #include "cv84x6/jit_ops.hpp"
 #include "../src/sampling_prefix.hpp"
 #include "../src/backend/multi/pp_policy.hpp"
+#define CV84X6_PP_C2C_CACHE_ONLY
+#include "../src/backend/multi/pp_internal.hpp"
+#undef CV84X6_PP_C2C_CACHE_ONLY
 #include "test_framework.hpp"
 
 #include "ggml-backend.h"
@@ -4600,6 +4603,53 @@ TEST_CASE(pp_nstage_async_scheduler_4stage_overlap_tail_ordering_and_error_recov
             ASSERT_EQ(recovered, 900u + static_cast<uint64_t>(n_hops));
         }
     }
+}
+
+TEST_CASE(pp_c2c_program_cache_concurrent_eviction_and_inflight_safety) {
+    using cv84x6::backend::PpC2cProgramCache;
+    struct FakeProgEntry {
+        uint64_t key = 0;
+        uint64_t magic = 0;
+        std::atomic<int>* live = nullptr;
+        FakeProgEntry(uint64_t k, std::atomic<int>* l)
+            : key(k), magic(k * 0x9e3779b97f4a7c15ULL), live(l) {
+            live->fetch_add(1, std::memory_order_relaxed);
+        }
+        ~FakeProgEntry() {
+            live->fetch_sub(1, std::memory_order_relaxed);
+        }
+    };
+
+    std::atomic<int> live{0};
+    {
+        PpC2cProgramCache<FakeProgEntry> cache(8u, 1024u);
+        constexpr int kThreads = 6;
+        constexpr int kIters = 180;
+        std::vector<std::thread> workers;
+        workers.reserve(kThreads);
+        for (int t = 0; t < kThreads; ++t) {
+            workers.emplace_back([&, t]() {
+                for (int i = 0; i < kIters; ++i) {
+                    const uint64_t k = static_cast<uint64_t>((i * 5 + t * 2) % 20 + 1);
+                    auto entry = cache.get_or_build(k, [&, k]() {
+                        return std::make_pair(std::make_shared<FakeProgEntry>(k, &live), size_t(96));
+                    });
+                    ASSERT_TRUE(entry != nullptr);
+                    std::this_thread::yield();
+                    ASSERT_EQ(entry->key, k);
+                    ASSERT_EQ(entry->magic, k * 0x9e3779b97f4a7c15ULL);
+                    ASSERT_TRUE(cache.size() <= 8u);
+                    ASSERT_TRUE(cache.total_bytes() <= 1024u);
+                }
+            });
+        }
+        for (auto& w : workers) w.join();
+        ASSERT_TRUE(cache.evictions() > 0u);
+        cache.clear();
+        ASSERT_EQ(cache.size(), 0u);
+        ASSERT_EQ(cache.total_bytes(), 0u);
+    }
+    ASSERT_EQ(live.load(), 0);
 }
 
 TEST_CASE(match_fused_qkv_per_head_scalar_gate_3to1_swa_partial_rope_gelu_erf) {

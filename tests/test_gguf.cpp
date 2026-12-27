@@ -477,7 +477,7 @@ TEST_CASE(test_qwen35_real_gguf_if_present) {
     ASSERT_TRUE(gf.open(path, &err));
     const auto& mc = gf.model_config();
     ASSERT_EQ(mc.architecture, "qwen35");
-    ASSERT_TRUE(mc.is_qwen35());
+    ASSERT_TRUE(mc.has_gdn_hybrid());
     ASSERT_EQ(mc.n_layers, 32u);
     ASSERT_EQ(mc.hidden_size, 2560u);
     ASSERT_EQ(mc.ffn_size, 9216u);
@@ -943,6 +943,195 @@ TEST_CASE(test_mxfp4_repack_and_dequant_exact) {
     ASSERT_EQ(par.sym_zp_bf16, kSymZpMxfp4);
     ASSERT_TRUE(par.weights == packed.weights);
     ASSERT_TRUE(par.scale_bf16 == packed.scale_bf16);
+}
+
+TEST_CASE(test_pure_topology_gdn_and_mrope_metadata_fallbacks) {
+    struct SyntheticSpec {
+        std::string arch;
+        uint32_t head_dim = 256;
+        uint32_t rotary_dim = 64;
+        uint32_t full_attention_interval = 4;
+        uint32_t ssm_inner_size = 0; // 0 => omit KV
+        bool emit_mrope = false;
+        uint32_t mrope[3] = {0, 0, 0};
+        struct TensorSpec {
+            std::string name;
+            std::vector<uint64_t> gguf_dims; // innermost first
+        };
+        std::vector<TensorSpec> tensors;
+    };
+
+    auto build_gguf = [](const SyntheticSpec& spec) {
+        std::vector<uint8_t> buf;
+        push_bytes(buf, "GGUF", 4);
+        push_pod<uint32_t>(buf, 3); // version 3
+        push_pod<uint64_t>(buf, spec.tensors.size());
+
+        uint64_t n_kv = 4; // architecture, block_count, key_length, rope.dimension_count
+        if (spec.full_attention_interval > 0) ++n_kv;
+        if (spec.ssm_inner_size > 0) ++n_kv;
+        if (spec.emit_mrope) ++n_kv;
+        push_pod<uint64_t>(buf, n_kv);
+
+        const std::string pfx = spec.arch + ".";
+        push_gguf_str(buf, "general.architecture"); push_pod<uint32_t>(buf, 8); push_gguf_str(buf, spec.arch);
+        push_gguf_str(buf, pfx + "block_count"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, 4);
+        push_gguf_str(buf, pfx + "attention.key_length"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, spec.head_dim);
+        push_gguf_str(buf, pfx + "rope.dimension_count"); push_pod<uint32_t>(buf, 4); push_pod<uint32_t>(buf, spec.rotary_dim);
+        if (spec.full_attention_interval > 0) {
+            push_gguf_str(buf, pfx + "full_attention_interval");
+            push_pod<uint32_t>(buf, 4);
+            push_pod<uint32_t>(buf, spec.full_attention_interval);
+        }
+        if (spec.ssm_inner_size > 0) {
+            push_gguf_str(buf, pfx + "ssm.inner_size");
+            push_pod<uint32_t>(buf, 4);
+            push_pod<uint32_t>(buf, spec.ssm_inner_size);
+        }
+        if (spec.emit_mrope) {
+            push_gguf_str(buf, pfx + "rope.dimension_sections");
+            push_pod<uint32_t>(buf, 9); // Array
+            push_pod<uint32_t>(buf, 4); // U32
+            push_pod<uint64_t>(buf, 3);
+            push_pod<uint32_t>(buf, spec.mrope[0]);
+            push_pod<uint32_t>(buf, spec.mrope[1]);
+            push_pod<uint32_t>(buf, spec.mrope[2]);
+        }
+
+        uint64_t offset = 0;
+        for (const auto& t : spec.tensors) {
+            push_gguf_str(buf, t.name);
+            push_pod<uint32_t>(buf, static_cast<uint32_t>(t.gguf_dims.size()));
+            uint64_t numel = 1;
+            for (uint64_t d : t.gguf_dims) {
+                push_pod<uint64_t>(buf, d);
+                numel *= d;
+            }
+            push_pod<uint32_t>(buf, static_cast<uint32_t>(GgmlType::F32));
+            push_pod<uint64_t>(buf, offset);
+            offset = align_up_sz(static_cast<size_t>(offset + numel * sizeof(float)), 32);
+        }
+
+        buf.resize(align_up_sz(buf.size(), 32) + static_cast<size_t>(offset), 0);
+        return buf;
+    };
+
+    // Case 1: ssm.inner_size > 0 + explicit rope.dimension_sections -> preserve explicit sections
+    {
+        SyntheticSpec spec;
+        spec.arch = "custom_hybrid_explicit";
+        spec.rotary_dim = 64;
+        spec.ssm_inner_size = 4096;
+        spec.emit_mrope = true;
+        spec.mrope[0] = 16;
+        spec.mrope[1] = 8;
+        spec.mrope[2] = 8;
+        GgufFile gf;
+        std::string err;
+        ASSERT_TRUE(gf.open_memory(build_gguf(spec), &err));
+        const auto& mc = gf.model_config();
+        ASSERT_TRUE(mc.has_gdn_hybrid());
+        ASSERT_TRUE(mc.prefer_wy_prefill_chunk(true));
+        ASSERT_TRUE(!mc.prefer_wy_prefill_chunk(false));
+        ASSERT_TRUE(mc.has_mrope());
+        ASSERT_EQ(mc.mrope_section[0], 16u);
+        ASSERT_EQ(mc.mrope_section[1], 8u);
+        ASSERT_EQ(mc.mrope_section[2], 8u);
+        ASSERT_TRUE(mc.mrope_interleaved);
+        ASSERT_TRUE(mc.is_gdn_layer(0));
+        ASSERT_TRUE(!mc.is_gdn_layer(3));
+    }
+
+    // Case 2: ssm.inner_size > 0 + missing rope.dimension_sections (rotary_dim=64) -> backfill [11, 11, 10]
+    {
+        SyntheticSpec spec;
+        spec.arch = "custom_hybrid_nomrope";
+        spec.rotary_dim = 64;
+        spec.ssm_inner_size = 4096;
+        GgufFile gf;
+        std::string err;
+        ASSERT_TRUE(gf.open_memory(build_gguf(spec), &err));
+        const auto& mc = gf.model_config();
+        ASSERT_TRUE(mc.has_gdn_hybrid());
+        ASSERT_TRUE(mc.prefer_wy_prefill_chunk(true));
+        ASSERT_TRUE(mc.has_mrope());
+        ASSERT_EQ(mc.mrope_section[0], 11u);
+        ASSERT_EQ(mc.mrope_section[1], 11u);
+        ASSERT_EQ(mc.mrope_section[2], 10u);
+        ASSERT_TRUE(mc.mrope_interleaved);
+    }
+
+    // Case 2b: ssm.inner_size > 0 + missing rope.dimension_sections (rotary_dim=128 != 64) -> no [11,11,10] backfill
+    {
+        SyntheticSpec spec;
+        spec.arch = "custom_hybrid_rot128";
+        spec.head_dim = 128;
+        spec.rotary_dim = 128;
+        spec.ssm_inner_size = 4096;
+        GgufFile gf;
+        std::string err;
+        ASSERT_TRUE(gf.open_memory(build_gguf(spec), &err));
+        const auto& mc = gf.model_config();
+        ASSERT_TRUE(mc.has_gdn_hybrid());
+        ASSERT_TRUE(mc.prefer_wy_prefill_chunk(true));
+        ASSERT_TRUE(!mc.has_mrope());
+        ASSERT_TRUE(!mc.mrope_interleaved);
+    }
+
+    // Case 3: Missing ssm.inner_size KV, arbitrary non-"qwen35" arch, but GDN tensors present
+    for (const char* tensor_name : {"blk.0.ssm_a", "blk.0.ssm_conv1d.weight", "blk.0.ssm_out.weight"}) {
+        SyntheticSpec spec;
+        spec.arch = "arbitrary_vendor_hybrid";
+        spec.rotary_dim = 64;
+        spec.ssm_inner_size = 0; // Omit KV!
+        if (std::strcmp(tensor_name, "blk.0.ssm_out.weight") == 0) {
+            spec.tensors.push_back({tensor_name, {4096, 16}}); // gguf_dims [in=4096, out=16]
+        } else if (std::strcmp(tensor_name, "blk.0.ssm_conv1d.weight") == 0) {
+            spec.tensors.push_back({tensor_name, {4, 16}});
+        } else {
+            spec.tensors.push_back({tensor_name, {32}});
+        }
+        GgufFile gf;
+        std::string err;
+        ASSERT_TRUE(gf.open_memory(build_gguf(spec), &err));
+        const auto& mc = gf.model_config();
+        ASSERT_TRUE(mc.has_gdn_tensors);
+        ASSERT_TRUE(mc.has_gdn_hybrid());
+        ASSERT_TRUE(mc.prefer_wy_prefill_chunk(true));
+        ASSERT_TRUE(mc.is_gdn_layer(0));
+        ASSERT_TRUE(!mc.is_gdn_layer(3));
+        ASSERT_TRUE(mc.has_mrope());
+        ASSERT_EQ(mc.mrope_section[0], 11u);
+        ASSERT_EQ(mc.mrope_section[1], 11u);
+        ASSERT_EQ(mc.mrope_section[2], 10u);
+        ASSERT_TRUE(mc.mrope_interleaved);
+        if (std::strcmp(tensor_name, "blk.0.ssm_out.weight") == 0) {
+            ASSERT_EQ(mc.ssm_inner_size, 4096u);
+        }
+    }
+
+    // Case 4: Pure standard Transformer (no SSM KV, no GDN tensors) -> NEVER misclassified regardless of arch string!
+    for (const char* arch_name : {"llama", "qwen3", "qwen35", "totally_custom_transformer"}) {
+        SyntheticSpec spec;
+        spec.arch = arch_name;
+        spec.head_dim = 128;
+        spec.rotary_dim = 64; // Even with rotary_dim==64!
+        spec.full_attention_interval = 0;
+        spec.ssm_inner_size = 0;
+        spec.tensors.push_back({"blk.0.attn_q.weight", {16, 16}});
+        GgufFile gf;
+        std::string err;
+        ASSERT_TRUE(gf.open_memory(build_gguf(spec), &err));
+        const auto& mc = gf.model_config();
+        ASSERT_TRUE(!mc.has_gdn_tensors);
+        ASSERT_TRUE(!mc.has_gdn_hybrid());
+        ASSERT_TRUE(!mc.prefer_wy_prefill_chunk(true));
+        ASSERT_TRUE(!mc.has_mrope());
+        ASSERT_EQ(mc.mrope_section[0], 0u);
+        ASSERT_EQ(mc.mrope_section[1], 0u);
+        ASSERT_EQ(mc.mrope_section[2], 0u);
+        ASSERT_TRUE(!mc.mrope_interleaved);
+    }
 }
 
 int main() {

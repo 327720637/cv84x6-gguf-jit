@@ -862,6 +862,7 @@ void sync_host_batch_to_sub_ctx(const BackendContext& parent, BackendContext& su
 PpAsyncPipeline::PpAsyncPipeline(BackendContext& parent, MultiDeviceGroup& group)
     : parent_(parent),
       group_(group),
+      c2c_cache_(kMaxC2cEntries, kMaxC2cCmdBytes),
       sched_(
           group.size(),
           [this](size_t hop, uint32_t slot, size_t bytes) {
@@ -1017,15 +1018,16 @@ bool PpAsyncPipeline::try_c2c_handoff(IonBuffer& dst, size_t dst_off,
     if (bytes > UINT32_MAX) return false;
 
     const uint64_t key = static_cast<uint64_t>(bytes);
-    PpC2cTransferEntry* entry = nullptr;
-    {
-        std::lock_guard<std::mutex> lk(c2c_mu_);
-        auto it = c2c_cache_.find(key);
-        if (it == c2c_cache_.end()) {
-            PpC2cTransferEntry built;
+    auto entry = c2c_cache_.get_or_build(
+        key,
+        [&]() -> std::pair<std::shared_ptr<PpC2cTransferEntry>, size_t> {
+            auto built = std::make_shared<PpC2cTransferEntry>();
+            size_t cmd_bytes = 0u;
             for (uint32_t r = 0; r < 2u; ++r) {
                 BareRuntime* rt = group_.runtime(r);
-                if (!rt || rt->num_cores() != kCoreNum || rt->core_start() != 0u) return false;
+                if (!rt || rt->num_cores() != kCoreNum || rt->core_start() != 0u) {
+                    return {nullptr, 0u};
+                }
                 MultiCoreCmdBuffer cmd(rt->topology());
                 uint16_t msg = 0x18u;
                 uint32_t c2c_seq = 0u;
@@ -1033,15 +1035,13 @@ bool PpAsyncPipeline::try_c2c_handoff(IonBuffer& dst, size_t dst_off,
                                          static_cast<uint32_t>(bytes), msg, c2c_seq,
                                          /*skip_start_barrier=*/true);
                 cmd.finalize();
-                built.prog[r] = detail::StaticProgram::upload(
+                built->prog[r] = detail::StaticProgram::upload(
                     *rt, cmd, parent_.multi_sub_ctxs[r]->opt_mmap_ion);
+                cmd_bytes += built->prog[r].storage.size();
             }
-            auto ins = c2c_cache_.emplace(key, std::move(built));
-            entry = &ins.first->second;
-        } else {
-            entry = &it->second;
-        }
-    }
+            return {std::move(built), cmd_bytes};
+        });
+    if (!entry) return false;
 
     const uint64_t addrs[2] = {src.device_addr() + src_off, dst.device_addr() + dst_off};
     group_.parallel_run([&](size_t r) {

@@ -247,7 +247,7 @@ int run_verify_ref(GgufJitEngine& engine, uint32_t greedy_steps, bool enable_thi
     for (const auto& pc : cases) {
         std::vector<ChatMessage> msgs = {{"user", pc.user_text}};
         std::string formatted = BpeTokenizer::format_qwen3_chat(
-            msgs, true, enable_thinking, mc.is_qwen35() && enable_thinking);
+            msgs, true, enable_thinking, mc.has_gdn_hybrid() && enable_thinking);
         auto prompt_ids = tok.encode(formatted, true);
 
         // 1. Prefill logits comparison (all 28 layers + output_norm + lm_head)
@@ -379,7 +379,7 @@ void run_benchmark(GgufJitEngine& engine) {
     if (engine.max_seq() >= 640u) ctx_tiers.push_back({"kv~512", 480u});
     if (engine.max_seq() >= 2176u) ctx_tiers.push_back({"kv~2048", 2016u});
 
-    const uint32_t decode_steps = mc.is_qwen35() ? 64u : 128u;
+    const uint32_t decode_steps = mc.has_gdn_hybrid() ? 64u : 128u;
     for (const auto& tier : ctx_tiers) {
         const char* label = tier.first;
         uint32_t plen = tier.second;
@@ -554,10 +554,10 @@ int main(int argc, char** argv) {
         }
     }
 
-    // Default max_seq to 4096 for Qwen3.5 (hybrid 8-layer KV cache uses only 128 MiB at 4096!)
+    // Default max_seq to 4096 for hybrid GDN models (sparse full-attention KV cache stays compact!)
     if (!max_seq_set) {
         GgufFile probe;
-        if (probe.open(gguf_path) && probe.model_config().is_qwen35()) {
+        if (probe.open(gguf_path) && probe.model_config().has_gdn_hybrid()) {
             opts.max_seq = 4096;
         }
     }
@@ -677,7 +677,7 @@ int main(int argc, char** argv) {
     if (!turns.empty()) {
         engine.reset_kv();
         const auto& tok = engine.tokenizer();
-        const bool is_q35 = engine.model_config().is_qwen35();
+        const bool is_q35 = engine.model_config().has_gdn_hybrid();
 
         // Pre-encode any --image inputs on 4-core NPU before Turn 0
         std::vector<VisionEncodeResult> encoded_images;
