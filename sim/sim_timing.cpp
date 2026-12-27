@@ -888,6 +888,7 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
     bool r0_touched_anchor = false;
     bool writes_logits_tag = false;
     uint64_t logits_write_bytes = 0ULL;
+    std::array<uint64_t, 4> rank_logits_write_bytes{};
 
     struct RankClock {
         std::array<size_t, kCoreNum> bdc_pc{};
@@ -1034,13 +1035,20 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                         rk.active_gdma[c] += dur;
                         total_ddr_b += ddr_b;
                         total_l2_b += l2_b;
+                        uint64_t r_logits_b = 0ULL;
                         if (r == 0u) {
                             r0_weight_trackers[c].observe_gdma(g, /*track_weights=*/true, r0_tag9_phys_base,
-                                                               writes_logits_tag, logits_write_bytes);
+                                                               writes_logits_tag, r_logits_b);
                         } else {
                             CoreWeightTracker dummy;
                             dummy.observe_gdma(g, /*track_weights=*/false, 0ULL,
-                                               writes_logits_tag, logits_write_bytes);
+                                               writes_logits_tag, r_logits_b);
+                        }
+                        if (r_logits_b > 0ULL) {
+                            if (r < rank_logits_write_bytes.size()) {
+                                rank_logits_write_bytes[r] += r_logits_b;
+                            }
+                            logits_write_bytes += r_logits_b;
                         }
                     }
                     rk.gdma_pc[c]++;
@@ -1293,6 +1301,7 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
 
     out.writes_logits_tag = writes_logits_tag;
     out.logits_write_bytes = logits_write_bytes;
+    out.rank_logits_write_bytes = rank_logits_write_bytes;
     if (out.phase == SimPhaseKind::Prefill) {
         out.anchor_weight_tokens =
             resolve_anchor_weight_tokens(r0_mm2_weight_hits, prefill_anchor_w_addr_);
@@ -1454,18 +1463,37 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
     if (kind == SimHostXferKind::S2D) {
         last_s2d_bytes_[d] = bytes;
     }
-    // ReadyMultiIon reads equal-sized Tag-12 shards in parallel. Only
-    // classify a sharded head when every rank actually downloads its part.
-    if (n_devs_u > 1 && !samples_.empty() && samples_.back().writes_logits_tag && xfer_us > 0 &&
-        !dev_inflight_launches_[d] && bytes * n_devs_u == observed_isa_logits_bytes_ &&
+    // ReadyMultiIon reads Tag-12 shards in parallel across all ranks (even or 16-aligned uneven),
+    // while Replicated multi-chip LM head only downloads Rank 0. Match each rank against its exact
+    // observed ISA Tag-12 write byte count so both uneven sharded and Replicated heads are exact.
+    if (n_devs_u > 1 && isa_logits_n_writers_ > 1u && !samples_.empty() &&
+        samples_.back().writes_logits_tag && xfer_us > 0 && !dev_inflight_launches_[d] &&
         (kind == SimHostXferKind::D2S || kind == SimHostXferKind::Invalidate)) {
-        logits_read_mask_ |= 1u << d;
-        logits_read_us_[d] = xfer_us;
-        if (logits_read_mask_ == all_mask) {
-            observed_sharded_logits_bytes_ = observed_isa_logits_bytes_;
-            observed_sharded_read_us_ = *std::max_element(logits_read_us_.begin(), logits_read_us_.end());
+        uint64_t expected_d = last_isa_rank_logits_bytes_[d];
+        if (expected_d == 0u && observed_isa_logits_bytes_ > 0u &&
+            (observed_isa_logits_bytes_ % n_devs_u) == 0u) {
+            expected_d = observed_isa_logits_bytes_ / n_devs_u;
         }
-        return;
+        if (expected_d > 0u && bytes == expected_d) {
+            logits_read_mask_ |= 1u << d;
+            logits_read_us_[d] = xfer_us;
+            logits_read_bytes_[d] = bytes;
+            if (logits_read_mask_ == all_mask) {
+                uint64_t sum_bytes = 0u;
+                double max_us = 0.0;
+                for (uint32_t r = 0; r < n_devs_u; ++r) {
+                    sum_bytes += logits_read_bytes_[r];
+                    max_us = std::max(max_us, logits_read_us_[r]);
+                }
+                if (sum_bytes == observed_isa_logits_bytes_) {
+                    observed_sharded_logits_bytes_ = sum_bytes;
+                    observed_sharded_read_us_ = max_us;
+                    observed_replicated_logits_bytes_ = 0u;
+                    observed_replicated_read_us_ = 0.0;
+                }
+            }
+            return;
+        }
     }
     if (recent_xfers_.size() >= 16u) recent_xfers_.erase(recent_xfers_.begin());
     recent_xfers_.push_back(HostXferEvent{dev_id, kind, bytes, dev_clock_ms_[d]});
@@ -1841,7 +1869,17 @@ void SimTimingEngine::notify_device_launch(int dev_id) {
     const uint32_t d = static_cast<uint32_t>(std::clamp(dev_id, 0, 3));
     // Host-staged AR joins both transfer phases before the next launch.
     // Expire stale downloads in both matchers, including the PP fallback.
+    // If the previous multi-rank Tag-12 launch only observed a Rank-0 readback before
+    // the next launch began, latch it as a Replicated LM head (1x vocab read, not Nx).
+    if (isa_logits_n_writers_ > 1u && logits_read_mask_ == 1u &&
+        observed_sharded_logits_bytes_ == 0u && logits_read_bytes_[0] > 0u &&
+        logits_read_bytes_[0] < observed_isa_logits_bytes_) {
+        observed_replicated_logits_bytes_ = logits_read_bytes_[0];
+        observed_replicated_read_us_ = logits_read_us_[0];
+    }
     logits_read_mask_ = 0;
+    logits_read_bytes_.fill(0);
+    logits_read_us_.fill(0.0);
     host_ar_bytes_ = 0;
     pending_host_ar_.clear();
     if (!saw_pp_handoff_) recent_xfers_.clear();
@@ -1920,6 +1958,25 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
             dev_input_ready_ms_[r] = sample.end_ms;
         }
         if (sample.writes_logits_tag && sample.logits_write_bytes > 0u) {
+            last_isa_rank_logits_bytes_.fill(0);
+            uint32_t writers = 0u;
+            const size_t nr_mc = limit - first;
+            for (size_t r = 0; r < nr_mc; ++r) {
+                const uint64_t rb = (r < sample.rank_logits_write_bytes.size())
+                                        ? sample.rank_logits_write_bytes[r]
+                                        : 0ULL;
+                if (rb > 0u) {
+                    last_isa_rank_logits_bytes_[first + r] = rb;
+                    ++writers;
+                }
+            }
+            if (writers == 0u && nr_mc > 0u && (sample.logits_write_bytes % nr_mc) == 0u) {
+                for (size_t r = 0; r < nr_mc; ++r) {
+                    last_isa_rank_logits_bytes_[first + r] = sample.logits_write_bytes / nr_mc;
+                }
+                writers = static_cast<uint32_t>(nr_mc);
+            }
+            isa_logits_n_writers_ = std::max(writers, 1u);
             observed_isa_logits_bytes_ = std::max(observed_isa_logits_bytes_, sample.logits_write_bytes);
             observed_isa_logits_dev_ = sample.dev_id;
         }
@@ -1975,15 +2032,24 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
         // step (matching seq, ddr_bytes, tiu_flops) as a peer rank that just launched, share the
         // peer's exact t_start so interleaved background AR tiles never artificially serialize ranks.
         const uint64_t next_seq = dev_launch_seq_[d] + 1u;
-        bool matched_tp_sibling = false;
+        auto close_within_2pct = [](uint64_t a, uint64_t b) -> bool {
+            if (a == b) return true;
+            const uint64_t mx = std::max(a, b);
+            const uint64_t diff = (a > b) ? (a - b) : (b - a);
+            return mx > 0u && diff * 50ULL <= mx;
+        };
         if (n_devs > 1u && !saw_pp_handoff_ && sample.tiu_flops > 0) {
             for (size_t r = 0; r < n_devs; ++r) {
                 if (r == d) continue;
+                const bool exact_match =
+                    (dev_last_ddr_[r] == sample.ddr_bytes && dev_last_flops_[r] == sample.tiu_flops);
+                const bool uneven_head_match =
+                    sample.writes_logits_tag && dev_last_writes_logits_[r] &&
+                    close_within_2pct(dev_last_ddr_[r], sample.ddr_bytes) &&
+                    close_within_2pct(dev_last_flops_[r], sample.tiu_flops);
                 if (dev_launch_seq_[r] == next_seq &&
-                    dev_last_ddr_[r] == sample.ddr_bytes &&
-                    dev_last_flops_[r] == sample.tiu_flops &&
+                    (exact_match || uneven_head_match) &&
                     std::abs(dev_last_start_ms_[r] - t_start) <= 5.0) {
-                    matched_tp_sibling = true;
                     matched_tp_sibling_ever_ = true;
                     t_start = std::max(t_start, dev_last_start_ms_[r]);
                     break;
@@ -1997,13 +2063,40 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
         dev_last_start_ms_[d] = t_start;
         dev_last_ddr_[d] = sample.ddr_bytes;
         dev_last_flops_[d] = sample.tiu_flops;
+        dev_last_writes_logits_[d] = sample.writes_logits_tag;
 
         if (sample.writes_logits_tag && sample.logits_write_bytes > 0u) {
-            // In TP sharded lm_head, each rank writes vocab/N to Tag 12; combine across ranks.
-            const uint64_t total_logits_b =
-                matched_tp_sibling ? (sample.logits_write_bytes * n_devs) : sample.logits_write_bytes;
-            observed_isa_logits_bytes_ = std::max(observed_isa_logits_bytes_, total_logits_b);
-            observed_isa_logits_dev_ = matched_tp_sibling ? 0 : sample.dev_id;
+            // In TP lm_head, combine actual per-rank Tag-12 write bytes across sibling ranks
+            // (supports both equal and 16-aligned uneven sharding, plus Replicated detection).
+            if (n_devs > 1u && !saw_pp_handoff_) {
+                last_isa_rank_logits_bytes_[d] = sample.logits_write_bytes;
+                last_isa_rank_logits_seq_[d] = next_seq;
+                uint32_t writers = 0u;
+                uint64_t sum_b = 0u;
+                for (size_t r = 0; r < n_devs; ++r) {
+                    if (last_isa_rank_logits_seq_[r] == next_seq && last_isa_rank_logits_bytes_[r] > 0u) {
+                        ++writers;
+                        sum_b += last_isa_rank_logits_bytes_[r];
+                    }
+                }
+                if (writers > 1u) {
+                    isa_logits_n_writers_ = writers;
+                    observed_isa_logits_bytes_ = std::max(observed_isa_logits_bytes_, sum_b);
+                    observed_isa_logits_dev_ = 0;
+                } else {
+                    if (isa_logits_n_writers_ == 0u) isa_logits_n_writers_ = 1u;
+                    observed_isa_logits_bytes_ = std::max(observed_isa_logits_bytes_, sample.logits_write_bytes);
+                    if (isa_logits_n_writers_ <= 1u) observed_isa_logits_dev_ = sample.dev_id;
+                }
+            } else {
+                last_isa_rank_logits_bytes_.fill(0);
+                last_isa_rank_logits_seq_.fill(0);
+                last_isa_rank_logits_bytes_[d] = sample.logits_write_bytes;
+                last_isa_rank_logits_seq_[d] = next_seq;
+                isa_logits_n_writers_ = 1u;
+                observed_isa_logits_bytes_ = std::max(observed_isa_logits_bytes_, sample.logits_write_bytes);
+                observed_isa_logits_dev_ = sample.dev_id;
+            }
             // In PP mode, lm_head on the final stage marks a pipe.drain() + logits materialization
             // boundary (e.g. end of warmup pass / end of prefill pass) so Pass 2 never overlaps Pass 1.
             if (n_devs > 1u && saw_pp_handoff_ && !saw_tp_ar_) {
@@ -2086,6 +2179,7 @@ void SimTimingEngine::reset() {
     dev_last_start_ms_.fill(0.0);
     dev_last_ddr_.fill(0);
     dev_last_flops_.fill(0);
+    dev_last_writes_logits_.fill(false);
     dev_synced_since_launch_.fill(true);
     last_ar_launch_seq_.fill(0);
     host_ar_bytes_ = 0;
@@ -2108,9 +2202,15 @@ void SimTimingEngine::reset() {
     logits_read_mask_ = 0;
     observed_sharded_logits_bytes_ = 0;
     observed_sharded_read_us_ = 0;
+    observed_replicated_logits_bytes_ = 0;
+    observed_replicated_read_us_ = 0.0;
     logits_read_us_.fill(0);
+    logits_read_bytes_.fill(0);
     observed_isa_logits_bytes_ = 0;
     observed_isa_logits_dev_ = 0;
+    isa_logits_n_writers_ = 0;
+    last_isa_rank_logits_bytes_.fill(0);
+    last_isa_rank_logits_seq_.fill(0);
     prefill_host_xfer_ms_ = 0.0;
     decode_host_xfer_ms_ = 0.0;
     prefill_interconnect_ms_ = 0.0;
@@ -2404,20 +2504,42 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
     // Apply per-decode-token ARM A55 fixed host graph+sampling overhead + BF16 logits readback/argmax ONCE per token
     // (only for real ISA-executed runs with decoded BDC/GDMA commands, not synthetic pre-populated samples).
     double per_tok_host_ms = 0.0;
-    const uint64_t eff_logits_bytes =
+    uint64_t eff_logits_bytes =
         (observed_isa_logits_bytes_ > 0u) ? observed_isa_logits_bytes_ : observed_logits_bytes_;
-    const int eff_logits_dev =
+    int eff_logits_dev =
         (observed_isa_logits_bytes_ > 0u) ? observed_isa_logits_dev_ : observed_logits_dev_;
+    bool is_replicated_logits = false;
+    double replicated_read_us = 0.0;
+    if (observed_isa_logits_bytes_ > 0u && observed_sharded_logits_bytes_ != observed_isa_logits_bytes_) {
+        if (observed_replicated_logits_bytes_ > 0u &&
+            observed_replicated_logits_bytes_ < observed_isa_logits_bytes_) {
+            eff_logits_bytes = observed_replicated_logits_bytes_;
+            eff_logits_dev = 0;
+            is_replicated_logits = true;
+            replicated_read_us = observed_replicated_read_us_;
+        } else if (isa_logits_n_writers_ > 1u && logits_read_mask_ == 1u &&
+                   logits_read_bytes_[0] > 0u && logits_read_bytes_[0] < observed_isa_logits_bytes_) {
+            eff_logits_bytes = logits_read_bytes_[0];
+            eff_logits_dev = 0;
+            is_replicated_logits = true;
+            replicated_read_us = logits_read_us_[0];
+        }
+    }
     if (s.decode_tokens > 0 && (s.total_bdc_cmds > 0 || s.total_gdma_cmds > 0)) {
         const auto& host_l = profile_.hw.host_for_chip(static_cast<uint32_t>(std::clamp(eff_logits_dev, 0, 3)));
         per_tok_host_ms = (profile_.host_dispatch_us + 220.0) * 1e-3;
         if (eff_logits_bytes > 0) {
             // parallel_run joins the actual rank reads. The slowest one
             // gates sampling, not a serial read of the entire head on rank 0.
-            const double read_us = observed_sharded_logits_bytes_ == eff_logits_bytes
-                ? observed_sharded_read_us_
-                : InterconnectProfile::interp_curve_us(host_l.supports_mmap ? host_l.mmap_d2s_us : host_l.dma_d2s_us,
-                                                       static_cast<size_t>(eff_logits_bytes));
+            // Replicated multi-chip LM head only reads Rank 0 once (1x vocab).
+            const double read_us =
+                (observed_sharded_logits_bytes_ == eff_logits_bytes && observed_sharded_logits_bytes_ > 0u)
+                    ? observed_sharded_read_us_
+                    : (is_replicated_logits
+                           ? replicated_read_us
+                           : InterconnectProfile::interp_curve_us(
+                                 host_l.supports_mmap ? host_l.mmap_d2s_us : host_l.dma_d2s_us,
+                                 static_cast<size_t>(eff_logits_bytes)));
             // Logits tensor on CV84X6 is BF16 (2 bytes/elem), matching hw_profile host_logits_argmax_ns_per_elem
             const double vocab_elems = static_cast<double>(eff_logits_bytes) / 2.0;
             const double argmax_us = vocab_elems * host_l.host_logits_argmax_ns_per_elem * 1e-3;

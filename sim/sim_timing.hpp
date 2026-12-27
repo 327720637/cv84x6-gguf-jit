@@ -67,6 +67,7 @@ struct LaunchTimingSample {
     bool touches_anchor_weight = false;
     bool writes_logits_tag = false;
     uint64_t logits_write_bytes = 0;
+    std::array<uint64_t, 4> rank_logits_write_bytes{};
     uint64_t dynamic_jit_bytes = 0;
     bool valid = true; // False for malformed ranks or an unsatisfiable dependency graph.
 };
@@ -232,6 +233,7 @@ private:
     std::array<double, 4> dev_last_start_ms_ = {0.0, 0.0, 0.0, 0.0};
     std::array<uint64_t, 4> dev_last_ddr_ = {0, 0, 0, 0};
     std::array<uint64_t, 4> dev_last_flops_ = {0, 0, 0, 0};
+    std::array<bool, 4> dev_last_writes_logits_ = {false, false, false, false};
     std::array<bool, 4> dev_synced_since_launch_ = {true, true, true, true};
     std::array<uint64_t, 4> last_ar_launch_seq_ = {0, 0, 0, 0};
     uint64_t host_ar_bytes_ = 0;
@@ -267,11 +269,17 @@ private:
     uint64_t observed_logits_bytes_ = 0;
     int observed_logits_dev_ = 0;
     std::array<double, 4> logits_read_us_{};
+    std::array<uint64_t, 4> logits_read_bytes_{};
     uint32_t logits_read_mask_ = 0;
     double observed_sharded_read_us_ = 0;
     uint64_t observed_sharded_logits_bytes_ = 0;
+    uint64_t observed_replicated_logits_bytes_ = 0;
+    double observed_replicated_read_us_ = 0.0;
     uint64_t observed_isa_logits_bytes_ = 0;
     int observed_isa_logits_dev_ = 0;
+    uint32_t isa_logits_n_writers_ = 0;
+    std::array<uint64_t, 4> last_isa_rank_logits_bytes_{};
+    std::array<uint64_t, 4> last_isa_rank_logits_seq_{};
     double prefill_host_xfer_ms_ = 0.0;
     double decode_host_xfer_ms_ = 0.0;
     double prefill_interconnect_ms_ = 0.0;
