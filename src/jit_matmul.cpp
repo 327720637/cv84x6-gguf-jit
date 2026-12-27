@@ -191,8 +191,9 @@ void validate_config(const Dq2MatMulConfig& cfg) {
         throw std::invalid_argument("Dq2MatMulConfig weight_bits must be 4, 5, 6, or 8");
     }
     if (cfg.group_size != 32 && cfg.group_size != 64 &&
-        cfg.group_size != 128 && cfg.group_size != 256) {
-        throw std::invalid_argument("Dq2MatMulConfig group_size must be 32/64/128/256");
+        cfg.group_size != 128 && cfg.group_size != 256 &&
+        !is_nvfp4_weight(cfg.weight_bits, cfg.sym_zp_bf16, cfg.group_size)) {
+        throw std::invalid_argument("Dq2MatMulConfig group_size must be 32/64/128/256 (or 16 for NVFP4)");
     }
     if (cfg.K % cfg.group_size != 0) {
         throw std::invalid_argument("Dq2MatMulConfig K must be a multiple of group_size");
@@ -666,6 +667,128 @@ void emit_dequant_weight_tile(CoreCmdStream& st, uint32_t tn, uint32_t tk,
     };
 
     if (!is_split_plane_bits(weight_bits)) {
+        if (is_nvfp4_weight(weight_bits, sym_zp_bf16, group_size)) {
+            assert(group_size == 16u && (tk % 32u) == 0);
+            // Verbatim GGUF block_nvfp4 nibbles: 8 bytes -> 16 weights per sub-block
+            // (low nibbles = [0..7], high nibbles = [8..15]), lossless UE4M3->BF16 scale per 16 elems.
+            const uint32_t s0_cstr = u8_eu_stride(tk / 2u);
+            emit_u8_const_strided(ArEuType::And, tk / 16u, 8u,
+                                  u8_q_lmem, tk, 16u,
+                                  w_lo_lmem, s0_cstr, 8u, 0x0fu, false);
+            emit_u8_const_strided(ArEuType::LogicShift, tk / 16u, 8u,
+                                  u8_q_lmem + 8u, tk, 16u,
+                                  w_lo_lmem, s0_cstr, 8u, static_cast<uint8_t>(-4), true);
+
+            // Decode FP4 E2M1 nibble u in [0..15] -> signed INT8 kvalues_mxfp4[u] in [-12..+12]
+            const uint32_t t1 = dq_lmem;
+            const uint32_t t2 = dq_lmem + div_up(tn, kNpuNum) * u8_eu_stride(tk);
+            auto emit_i8_imm = [&](ArEuType op, uint32_t dst, uint32_t src0, uint8_t imm,
+                                   bool is_signed = false, bool opd1_signed = false) {
+                ArDesc a;
+                a.tsk_eu_typ = op;
+                a.tsk_opd_num = 2;
+                a.opt_opd1_const = 1;
+                a.opt_res0_prec = TiuPrec::Int8;
+                a.opt_opd0_prec = TiuPrec::Int8;
+                a.opt_opd1_prec = TiuPrec::Int8;
+                a.opt_res0_sign = is_signed ? 1u : 0u;
+                a.opt_opd0_sign = is_signed ? 1u : 0u;
+                a.opt_opd1_sign = (is_signed || opd1_signed) ? 1u : 0u;
+                if (op == ArEuType::LogicShift) a.opd2_n_str = 3u;
+                a.res0_n = 1;
+                a.res0_c = static_cast<uint16_t>(tn);
+                a.res0_h = 1;
+                a.res0_w = static_cast<uint16_t>(tk);
+                a.res0_addr = dst;
+                a.opd0_addr = src0;
+                a.opd1_addr = imm;
+                st.emit_ar(a);
+            };
+            auto emit_i8_bin = [&](ArEuType op, uint32_t dst, uint32_t src0, uint32_t src1,
+                                   bool is_signed = false) {
+                ArDesc a;
+                a.tsk_eu_typ = op;
+                a.tsk_opd_num = 2;
+                a.opt_res0_prec = TiuPrec::Int8;
+                a.opt_opd0_prec = TiuPrec::Int8;
+                a.opt_opd1_prec = TiuPrec::Int8;
+                a.opt_res0_sign = is_signed ? 1u : 0u;
+                a.opt_opd0_sign = is_signed ? 1u : 0u;
+                a.opt_opd1_sign = is_signed ? 1u : 0u;
+                a.res0_n = 1;
+                a.res0_c = static_cast<uint16_t>(tn);
+                a.res0_h = 1;
+                a.res0_w = static_cast<uint16_t>(tk);
+                a.res0_addr = dst;
+                a.opd0_addr = src0;
+                a.opd1_addr = src1;
+                st.emit_ar(a);
+            };
+            emit_i8_imm(ArEuType::And, t1, u8_q_lmem, 7u);
+            emit_i8_imm(ArEuType::Max, t2, t1, 4u);
+            emit_i8_imm(ArEuType::Sub, t2, t2, 4u);
+            emit_i8_bin(ArEuType::Add, t1, t1, t2);
+            emit_i8_imm(ArEuType::Max, t2, t1, 8u);
+            emit_i8_imm(ArEuType::Sub, t2, t2, 8u);
+            emit_i8_bin(ArEuType::Add, t1, t1, t2);
+            emit_i8_imm(ArEuType::LogicShift, t2, u8_q_lmem, static_cast<uint8_t>(-3), false, true);
+            emit_i8_imm(ArEuType::Sub, t2, t2, 1u, true);
+            emit_i8_bin(ArEuType::Xor, t1, t1, t2, false);
+            emit_i8_bin(ArEuType::Sub, u8_q_lmem, t2, t1, true);
+
+            // Signed INT8 [1, tn, 1, tk] -> BF16 [1, tn, 1, tk]
+            {
+                ArDesc c;
+                c.tsk_eu_typ = ArEuType::Cast;
+                c.tsk_opd_num = 1;
+                c.opt_res0_prec = TiuPrec::Bf16;
+                c.opt_opd0_prec = TiuPrec::Int8;
+                c.opt_res0_sign = 1;
+                c.opt_opd0_sign = 1;
+                c.res0_n = 1;
+                c.res0_c = static_cast<uint16_t>(tn);
+                c.res0_h = 1;
+                c.res0_w = static_cast<uint16_t>(tk);
+                c.res0_addr = dq_lmem;
+                c.opd0_addr = u8_q_lmem;
+                st.emit_ar(c);
+            }
+
+            // Broadcast-multiply BF16 [1, tn, tk/16, 16] *= compact BF16 scales [1, tn, tk/16, 1]
+            {
+                const uint32_t ng = tk / 16u;
+                ArDesc m;
+                m.tsk_eu_typ = ArEuType::Mul;
+                m.tsk_opd_num = 2;
+                m.opt_res0_prec = TiuPrec::Bf16;
+                m.opt_opd0_prec = TiuPrec::Bf16;
+                m.opt_opd1_prec = TiuPrec::Bf16;
+                m.opt_res0_sign = 1;
+                m.opt_opd0_sign = 1;
+                m.opt_opd1_sign = 1;
+                m.short_res0_str = ShortStride::UserStride;
+                m.short_opd0_str = ShortStride::UserStride;
+                m.short_opd1_str = ShortStride::UserStride;
+                m.res0_n = 1;
+                m.res0_c = static_cast<uint16_t>(tn);
+                m.res0_h = static_cast<uint16_t>(ng);
+                m.res0_w = 16u;
+                m.res0_c_str = tk;
+                m.res0_h_str = 16u;
+                m.res0_w_str = 1u;
+                m.opd0_c_str = tk;
+                m.opd0_h_str = 16u;
+                m.opd0_w_str = 1u;
+                m.opd1_c_str = scale_preexpanded ? (2u * ng) : ng;
+                m.opd1_h_str = scale_preexpanded ? 2u : 1u;
+                m.opd1_w_str = 0u;
+                m.res0_addr = dq_lmem;
+                m.opd0_addr = dq_lmem;
+                m.opd1_addr = scale_preexpanded ? (q_lmem + 2u) : q_lmem;
+                st.emit_ar(m);
+            }
+            return;
+        }
         if (is_mxfp4_weight(weight_bits, sym_zp_bf16)) {
             assert(group_size == 32u && (tk % 32u) == 0);
             // Verbatim GGUF block_mxfp4 nibbles: 16 bytes -> 32 weights per group
@@ -946,7 +1069,11 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
     // Candidate Tk values: prefer full K (single K-tile, zero K-reduction overhead!)
     const uint32_t tk_align = (cfg.weight_bits == 5u)
                                   ? (((cfg.K % 256u) == 0) ? 256u : 128u)
-                                  : ((cfg.weight_bits == 6u) ? 128u : cfg.group_size);
+                                  : ((cfg.weight_bits == 6u)
+                                         ? 128u
+                                         : (is_nvfp4_weight(cfg.weight_bits, cfg.sym_zp_bf16, cfg.group_size)
+                                                ? 32u
+                                                : cfg.group_size));
     std::vector<uint32_t> tk_candidates;
     if (cfg.force_tk > 0) {
         if (cfg.force_tk % tk_align != 0) {
@@ -1233,7 +1360,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             }
 
             const uint32_t num_n_tiles = div_up(n_len, tiling.tn);
-            const bool expand_all = tiling.preload_all_scale_zp && cfg.sym_zp_bf16;
+            const bool is_nvfp4 = is_nvfp4_weight(cfg.weight_bits, cfg.sym_zp_bf16, cfg.group_size);
+            const bool expand_all = tiling.preload_all_scale_zp && cfg.sym_zp_bf16 && !is_nvfp4;
             for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm) {
                 const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
 
@@ -1306,8 +1434,9 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     uint32_t local_n_off = t * tiling.tn;
                     uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
                     uint32_t buf = t & 1u;
+                    const uint32_t q_elem_b = is_nvfp4 ? 2u : 4u;
                     uint32_t q_lmem = tiling.preload_all_scale_zp
-                                          ? (lmem.q_addr[0] + (local_n_off / kNpuNum) * ng_total * 4u)
+                                          ? (lmem.q_addr[0] + (local_n_off / kNpuNum) * ng_total * q_elem_b)
                                           : lmem.q_addr[buf];
 
                     st.parallel_begin();

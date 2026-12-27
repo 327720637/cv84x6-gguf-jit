@@ -153,9 +153,20 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
     std::vector<float> mask;
     const bool has_mask = (node->src[3] != nullptr);
     if (has_mask) mask = fetch_tensor_as_f32_flat(node->src[3]);
+    std::vector<float> sinks;
+    const bool has_sinks = (node->src[4] != nullptr);
+    if (has_sinks) sinks = fetch_tensor_as_f32_flat(node->src[4]);
     std::vector<int64_t> kv_rows;
     const bool has_kv_rows = (node->src[5] != nullptr);
     if (has_kv_rows) kv_rows = fetch_tensor_i64_flat(node->src[5]);
+    std::vector<float> bias;
+    std::vector<int64_t> bias_idxs;
+    const bool has_bias = (node->src[6] != nullptr && node->src[7] != nullptr);
+    if (has_bias) {
+        bias = fetch_tensor_as_f32_flat(node->src[6]);
+        bias_idxs = fetch_tensor_i64_flat(node->src[7]);
+    }
+    const size_t n_bins = has_bias ? static_cast<size_t>(node->src[6]->ne[0]) : 0u;
     const size_t D = static_cast<size_t>(node->src[0]->ne[0]);
     const size_t n_q = static_cast<size_t>(node->src[0]->ne[1]);
     const size_t n_hq = static_cast<size_t>(node->src[0]->ne[2]);
@@ -235,7 +246,7 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
         for (; d < n; ++d) dst_v[d] += p * vr[d];
     };
     std::vector<float> out(B * n_q * n_hq * D_v, 0.0f);
-    if (!has_mask && !has_kv_rows && n_q >= 4u) {
+    if (!has_mask && !has_kv_rows && !has_sinks && !has_bias && n_q >= 4u) {
         const size_t q_blocks = (n_q + 3u) / 4u;
         const size_t total_blocks = B * n_hq * q_blocks;
         auto run_blocks = [&](size_t w_begin, size_t w_end) {
@@ -420,9 +431,12 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
             const int64_t* krows = has_kv_rows
                                        ? (kv_rows.data() + (b % kr1) * n_cols)
                                        : nullptr;
+            const size_t flat_q = b * n_q + iq;
+            const float* __restrict__ brow = has_bias ? (bias.data() + (flat_q * n_hq + hq) * n_bins) : nullptr;
+            const int64_t* __restrict__ bbins = has_bias ? (bias_idxs.data() + flat_q * n_cols) : nullptr;
             float* __restrict__ dst = out.data() + ((b * n_q + iq) * n_hq + hq) * D_v;
 
-            if (!has_mask && !has_kv_rows) {
+            if (!has_mask && !has_kv_rows && !has_sinks && !has_bias) {
                 float max_s = -std::numeric_limits<float>::infinity();
                 for (size_t ic = 0; ic < n_cols; ++ic) {
                     const float s = dot_f32(qr, kb + ic * D, D) * scale;
@@ -448,8 +462,14 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
             float max_s = -std::numeric_limits<float>::infinity();
             active_ks.clear();
             for (size_t ic = 0; ic < n_cols; ++ic) {
-                const float mv = (mr && ic < m0) ? mr[ic] : 0.0f;
+                float mv = (mr && ic < m0) ? mr[ic] : 0.0f;
                 if (mr && (mv <= -1e8f || (std::isinf(mv) && mv < 0.0f))) continue;
+                if (brow) {
+                    const int64_t bin = bbins[ic];
+                    if (bin < 0 || static_cast<size_t>(bin) >= n_bins) continue;
+                    mv += brow[static_cast<size_t>(bin)];
+                    if (std::isinf(mv) && mv < 0.0f) continue;
+                }
                 const int64_t ik_i64 = krows ? krows[ic] : static_cast<int64_t>(ic);
                 if (ik_i64 < 0 || static_cast<size_t>(ik_i64) >= n_kv) continue;
                 const size_t ik = static_cast<size_t>(ik_i64);
@@ -459,7 +479,8 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
                 if (s > max_s) max_s = s;
             }
             if (active_ks.empty() || !std::isfinite(max_s)) continue;
-            double sum_exp = 0.0;
+            if (has_sinks && sinks[hq] > max_s) max_s = sinks[hq];
+            double sum_exp = has_sinks ? std::exp(static_cast<double>(sinks[hq] - max_s)) : 0.0;
             for (size_t j = 0; j < active_ks.size(); ++j) {
                 const float w_e = std::exp(scores[j] - max_s);
                 scores[j] = w_e;

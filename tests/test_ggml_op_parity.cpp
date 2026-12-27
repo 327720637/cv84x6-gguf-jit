@@ -799,7 +799,28 @@ void attention(Suite& s) {
             auto m = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 4, 2, 1, 2), mask);
             return ggml_flash_attn_ext_rows(f.ctx, q, k, v, m, rows, 0.25f, 0.0f, 0.0f);
         });
+        s.check(label + " sinks + indexed bias", [=](Fixture& f) {
+            auto q = f.values(GGML_TYPE_F32, 32, 2, 4, 2);
+            auto k = f.values(type, 32, 6, 2, 2, 3);
+            auto v = f.values(type, 32, 6, 2, 2, 6);
+            std::vector<ggml_fp16_t> mask(6 * 2 * 2, ggml_fp32_to_fp16(0.0f));
+            mask[5] = ggml_fp32_to_fp16(-std::numeric_limits<float>::infinity());
+            auto m = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F16, 6, 2, 1, 2), mask);
+            auto sinks = f.f32({-0.5f, 0.0f, 0.25f, 1.5f});
+            auto bias = f.values(GGML_TYPE_F32, 5, 4, 4, 1, 9);
+            auto bidxs = f.i32({0, 1, 2, 3, 4, 4, 4, 3, 2, 1, 0, 2,
+                                1, 0, 4, 2, 3, 1, 2, 4, 1, 0, 3, 2}, 4);
+            auto out = ggml_flash_attn_ext(f.ctx, q, k, v, m, 0.1767767f, 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_sinks(out, sinks);
+            ggml_flash_attn_ext_set_bias(out, bias, bidxs);
+            return out;
+        });
     }
+    s.check("MUL_MAT BF16 unaligned 2D [32,24]", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_BF16, 32, 24, 1, 1, 2);
+        auto x = f.values(GGML_TYPE_F32, 32, 3, 1, 1, 5);
+        return ggml_mul_mat(f.ctx, w, x);
+    });
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int gates : {1, 128}) {
             const std::string name = std::string("GATED_DELTA_NET D=128 ") + ggml_type_name(type) + " g=" + std::to_string(gates);

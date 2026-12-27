@@ -1666,7 +1666,8 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
     out = MoeSlicedWeightLayout{};
     if (E <= 1u || E > 65535u || N == 0 || K == 0 ||
         (weight_bits != 4 && weight_bits != 5 && weight_bits != 6 && weight_bits != 8) ||
-        (group_size != 32 && group_size != 64 && group_size != 128 && group_size != 256) ||
+        (group_size != 32 && group_size != 64 && group_size != 128 && group_size != 256 &&
+         !is_nvfp4_weight(weight_bits, sym_zp_bf16, group_size)) ||
         ((weight_bits == 5 || weight_bits == 6) && (K % 128u || sym_zp_bf16)) ||
         (K % group_size) != 0) {
         return false;

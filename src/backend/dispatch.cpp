@@ -10,6 +10,7 @@
 #include "bidir.hpp"
 #include "dense.hpp"
 #include "linear_hc/execute.hpp"
+#include "loop/execute.hpp"
 #include "moe/execute.hpp"
 #include "multi/execute.hpp"
 #include "mtp.hpp"
@@ -68,6 +69,7 @@ struct GraphDispatch {
     int after(const ggml_tensor* target) const;
     Result try_audio_frontend() const;
     Result try_mtp(const CachedCgraphMtpEntry* mcached) const;
+    Result try_loop_llm() const;
     Result try_llm(const CachedCgraphLlmEntry* cached) const;
     Result try_bidir() const;
     Result try_vit() const;
@@ -263,6 +265,30 @@ Result GraphDispatch::try_mtp(const CachedCgraphMtpEntry* mcached) const {
         }
     }
     return std::nullopt;
+}
+
+Result GraphDispatch::try_loop_llm() const {
+    MatchedLoopGraph loop_g;
+    if (!match_loop_transformer_graph(cgraph, loop_g)) return std::nullopt;
+    if (ctx.debug && ctx.stats.llm_fused_calls == 0) {
+        std::fprintf(stderr,
+                     "[cv84x6-ggml] FUSED Loop Transformer graph: visits=%zu hidden=%u M=%u n_out=%u "
+                     "slots=%u vocab=%u/%u fused_get_rows=%d tail_fallback=%d\n",
+                     loop_g.visits.size(), loop_g.hidden_size, loop_g.M, loop_g.n_outputs,
+                     loop_g.n_slots, loop_g.vocab_unpadded, loop_g.vocab_padded,
+                     loop_g.has_fused_get_rows ? 1 : 0, (loop_g.last_node_idx < n_nodes - 1) ? 1 : 0);
+    }
+    try {
+        auto st = execute_matched_loop_graph(ctx, loop_g);
+        if (st == GGML_STATUS_SUCCESS) {
+            return fallback(loop_g.last_node_idx + 1, n_nodes);
+        }
+        return st;
+    } catch (const std::exception& e) {
+        ctx.drain_after_error();
+        std::fprintf(stderr, "[cv84x6-ggml] fused Loop Transformer execution error: %s\n", e.what());
+        return GGML_STATUS_FAILED;
+    }
 }
 
 Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
@@ -571,6 +597,8 @@ bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
         matched = &insert_cgraph_llm_cache(ctx, cgraph, n_nodes, 0, std::move(llm)).matched;
         return true;
     }
+    MatchedLoopGraph loop_g;
+    if (match_loop_transformer_graph(cgraph, loop_g)) return true;
     MatchedBidirEncoderGraph bidir;
     if (match_bidir_encoder_graph(cgraph, bidir)) return true;
     MatchedConv1dStemGraph conv;
@@ -630,6 +658,7 @@ ggml_status GraphDispatch::run() const {
         if (auto status = try_mtp(mcached)) return *status;
     }
     if (auto status = try_llm(cached)) return *status;
+    if (auto status = try_loop_llm()) return *status;
     if (ctx.pp_async_state) ctx.drain_pp_async();
     if (auto status = try_bidir()) return *status;
     if (auto status = try_audio_encoder()) return *status;
