@@ -14,6 +14,7 @@
 #include <stdexcept>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace cv84x6::backend {
@@ -272,37 +273,19 @@ public:
     // Submit a completed Stage 0 output in stage_out[0][slot] for N-stage async execution.
     // `stage_fns` must have size == n_stages - 1 (stage_fns[r - 1] runs on rank r).
     void submit_handoff(uint32_t slot, size_t bytes, std::vector<StageFn> stage_fns) {
+        if (slot >= 2u) {
+            throw std::invalid_argument("PpAsyncScheduler::submit_handoff invalid ping-pong slot");
+        }
         if (stage_fns.size() != n_hops_) {
             throw std::invalid_argument("PpAsyncScheduler::submit_handoff stage_fns size mismatch");
         }
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            start_workers_locked();
-            hops_[0].slot_out_busy[slot] = true;
-            inflight_tasks_.fetch_add(1u, std::memory_order_release);
-            Item item;
-            item.slot = slot;
-            item.bytes = bytes;
-            item.seq = next_seq_++;
-            item.stage_fns = std::move(stage_fns);
-            hops_[0].xfer_q.push_back(std::move(item));
-        }
-        hops_[0].cv_xfer.notify_one();
+        submit({slot, bytes, 0, std::move(stage_fns), {}});
     }
 
     // Enqueue a FIFO tail callback that runs on the final stage (rank N - 1) strictly after
     // all previously submitted chunks complete on rank N - 1.
     void submit_tail(TailFn fn) {
-        {
-            std::lock_guard<std::mutex> lk(mu_);
-            start_workers_locked();
-            inflight_tasks_.fetch_add(1u, std::memory_order_release);
-            Item item;
-            item.slot = kTailSlot;
-            item.tail_fn = std::move(fn);
-            hops_[0].xfer_q.push_back(std::move(item));
-        }
-        hops_[0].cv_xfer.notify_one();
+        submit({kTailSlot, 0, 0, {}, std::move(fn)});
     }
 
     // Wait for all queued transfers and stages across all N ranks to complete.
@@ -320,10 +303,7 @@ public:
             });
             next_seq_ = 0;
             for (auto& h : hops_) h.completed_xfer_seq = 0;
-            if (err_) {
-                e = err_;
-                err_ = nullptr;
-            }
+            e = std::exchange(err_, nullptr);
         }
         if (e) std::rethrow_exception(e);
     }
@@ -355,6 +335,23 @@ private:
         std::deque<Item> stage_q;
     };
 
+    void submit(Item item) {
+        auto& first = hops_.front();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            start_workers_locked();
+            // Queue growth can throw. Only a queued item owns a slot, wave or
+            // in-flight count, otherwise a subsequent drain could wait forever.
+            auto& queued = first.xfer_q.emplace_back(std::move(item));
+            if (queued.slot != kTailSlot) {
+                first.slot_out_busy[queued.slot] = true;
+                queued.seq = next_seq_++;
+            }
+            inflight_tasks_.fetch_add(1u, std::memory_order_release);
+        }
+        first.cv_xfer.notify_one();
+    }
+
     void notify_all_locked() {
         for (auto& h : hops_) {
             h.cv_out_free.notify_all();
@@ -366,19 +363,42 @@ private:
         cv_drain_.notify_all();
     }
 
-    void finish_one_inflight_locked() {
+    void finish_one_inflight_locked(std::exception_ptr error = nullptr) {
+        if (error && !err_) {
+            // Hand off the exception before the caller can wake up and rethrow.
+            err_ = std::move(error);
+            notify_all_locked();
+        }
         if (inflight_tasks_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) {
             cv_drain_.notify_all();
         }
     }
 
+    // An item already in flight must complete exactly once, even if the next
+    // queue cannot grow. Route the error back through drain() on the caller.
+    bool forward_locked(std::deque<Item>& queue, Item&& item, std::exception_ptr error = nullptr) {
+        if (!error) {
+            try {
+                queue.push_back(std::move(item));
+                return true;
+            } catch (...) {
+                error = std::current_exception();
+            }
+        }
+        finish_one_inflight_locked(std::move(error));
+        return false;
+    }
+
     void start_workers_locked() {
-        if (started_) return;
-        started_ = true;
+        if (stage_thrs_.size() == n_hops_) return;
         xfer_thrs_.reserve(n_hops_);
         stage_thrs_.reserve(n_hops_);
-        for (size_t h = 0; h < n_hops_; ++h) {
-            xfer_thrs_.emplace_back(&PpAsyncScheduler::xfer_loop, this, h);
+        // A failed thread start may leave the last transfer without its stage.
+        // Resume there on retry, before accepting any work.
+        for (size_t h = stage_thrs_.size(); h < n_hops_; ++h) {
+            if (xfer_thrs_.size() == h) {
+                xfer_thrs_.emplace_back(&PpAsyncScheduler::xfer_loop, this, h);
+            }
             stage_thrs_.emplace_back(&PpAsyncScheduler::stage_loop, this, h);
         }
     }
@@ -399,7 +419,7 @@ private:
                         finish_one_inflight_locked();
                         continue;
                     }
-                    hs.stage_q.push_back(std::move(item));
+                    if (!forward_locked(hs.stage_q, std::move(item))) continue;
                     lk.unlock();
                     hs.cv_stage.notify_one();
                     continue;
@@ -462,16 +482,13 @@ private:
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                hs.slot_out_busy[item.slot] = false;
-                if (xfer_err) {
-                    if (!err_) err_ = xfer_err;
-                    hs.slot_in_busy[item.slot] = false;
-                    finish_one_inflight_locked();
-                    notify_all_locked();
+                const auto slot = item.slot;
+                hs.slot_out_busy[slot] = false;
+                if (!forward_locked(hs.stage_q, std::move(item), std::move(xfer_err))) {
+                    hs.slot_in_busy[slot] = false;
                     continue;
                 }
-                hs.completed_xfer_seq = item.seq + 1u;
-                hs.stage_q.push_back(std::move(item));
+                hs.completed_xfer_seq = hs.stage_q.back().seq + 1u;
             }
             cv_wave_.notify_all();
             hs.cv_out_free.notify_all();
@@ -502,8 +519,9 @@ private:
                     has_err = (err_ != nullptr);
                     if (!has_err && !is_final) {
                         // Forward FIFO tail marker to downstream hop (rank -> rank + 1).
-                        hops_[rank].xfer_q.push_back(std::move(item));
-                        hops_[rank].cv_xfer.notify_one();
+                        if (forward_locked(hops_[rank].xfer_q, std::move(item))) {
+                            hops_[rank].cv_xfer.notify_one();
+                        }
                         continue;
                     }
                     if (has_err) {
@@ -518,11 +536,7 @@ private:
                 }
                 {
                     std::lock_guard<std::mutex> lk(mu_);
-                    if (tail_err && !err_) {
-                        err_ = tail_err;
-                        notify_all_locked();
-                    }
-                    finish_one_inflight_locked();
+                    finish_one_inflight_locked(std::move(tail_err));
                 }
                 continue;
             }
@@ -540,11 +554,12 @@ private:
 
             std::exception_ptr stage_err;
             const auto t0 = std::chrono::steady_clock::now();
+            bool cancelled;
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (err_) stage_err = err_;
+                cancelled = err_ != nullptr;
             }
-            if (!stage_err) {
+            if (!cancelled) {
                 try {
                     if (item.stage_fns[stage_idx]) {
                         item.stage_fns[stage_idx](item.slot, release_in);
@@ -563,13 +578,9 @@ private:
             stage_us_total.fetch_add(dt_us, std::memory_order_relaxed);
             stage_count.fetch_add(1u, std::memory_order_relaxed);
 
-            if (stage_err || is_final) {
+            if (cancelled || stage_err || is_final) {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (stage_err && !err_) {
-                    err_ = stage_err;
-                    notify_all_locked();
-                }
-                finish_one_inflight_locked();
+                finish_one_inflight_locked(std::move(stage_err));
                 continue;
             }
 
@@ -603,15 +614,9 @@ private:
 
             {
                 std::lock_guard<std::mutex> lk(mu_);
-                if (copy_err) {
-                    if (!err_) err_ = copy_err;
-                    finish_one_inflight_locked();
-                    notify_all_locked();
-                    continue;
-                }
-                next_hs.slot_out_busy[out_slot] = true;
                 item.slot = out_slot;
-                next_hs.xfer_q.push_back(std::move(item));
+                if (!forward_locked(next_hs.xfer_q, std::move(item), std::move(copy_err))) continue;
+                next_hs.slot_out_busy[out_slot] = true;
             }
             next_hs.cv_xfer.notify_one();
         }
@@ -625,7 +630,6 @@ private:
     std::mutex mu_;
     std::condition_variable cv_wave_;
     std::condition_variable cv_drain_;
-    bool started_ = false;
     bool stop_ = false;
     uint64_t next_seq_ = 0;
     std::atomic<size_t> inflight_tasks_{0};

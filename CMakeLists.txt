@@ -148,7 +148,14 @@ if(CV84X6_BUILD_TESTS)
     set_target_properties(test_runtime_fault_inject PROPERTIES ENABLE_EXPORTS ON)
     target_compile_options(test_runtime_fault_inject PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_runtime_fault_inject COMMAND test_runtime_fault_inject)
-    set_tests_properties(test_runtime_fault_inject PROPERTIES TIMEOUT 30)
+
+    # Only the isolated fault-injection executables replace operator new.
+    add_executable(test_pp_scheduler_fault tests/test_pp_scheduler_fault.cpp tests/allocation_fault.cpp)
+    target_include_directories(test_pp_scheduler_fault PRIVATE src)
+    target_link_libraries(test_pp_scheduler_fault PRIVATE cv84x6_core)
+    target_compile_options(test_pp_scheduler_fault PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_pp_scheduler_fault COMMAND test_pp_scheduler_fault)
+    set_tests_properties(test_runtime_fault_inject test_pp_scheduler_fault PROPERTIES TIMEOUT 30)
 
     add_executable(host_eval_ref tools/host_eval_ref.cpp)
     target_link_libraries(host_eval_ref PRIVATE cv84x6_core)
