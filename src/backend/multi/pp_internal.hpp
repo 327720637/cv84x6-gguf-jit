@@ -1,5 +1,17 @@
 #pragma once
 
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <list>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(CV84X6_ENABLE_BMLIB) && !defined(CV84X6_PP_C2C_CACHE_ONLY)
 #include "execute.hpp"
 #include "pp_policy.hpp"
 #include "backend/buffer.hpp"
@@ -9,19 +21,220 @@
 #include "static_program.hpp"
 
 #include <atomic>
-#include <condition_variable>
 #include <deque>
-#include <exception>
 #include <functional>
-#include <memory>
-#include <mutex>
 #include <thread>
-#include <unordered_map>
-#include <vector>
+#endif
 
 namespace cv84x6::backend {
 
-#ifdef CV84X6_ENABLE_BMLIB
+inline constexpr size_t kMaxC2cEntries = 24u;
+inline constexpr size_t kMaxC2cCmdBytes = 4ULL * 1024ULL * 1024ULL;
+
+// Thread-safe bounded LRU cache with strong-reference in-flight lifetime protection
+// and per-key single-flight miss deduplication.
+// - Cache hits copy std::shared_ptr<Entry> and release the mutex immediately before use.
+// - Eviction or clear() only drops the cache's reference (outside the mutex), so any
+//   in-flight caller keeps its Entry (and its StaticProgram ION storage) alive until done.
+// - Concurrent misses for the same key share a single unlocked build_fn() execution.
+template <typename Entry>
+class PpC2cProgramCache {
+public:
+    explicit PpC2cProgramCache(size_t max_entries = kMaxC2cEntries,
+                               size_t max_bytes = kMaxC2cCmdBytes)
+        : max_entries_(max_entries), max_bytes_(max_bytes) {}
+
+    PpC2cProgramCache(const PpC2cProgramCache&) = delete;
+    PpC2cProgramCache& operator=(const PpC2cProgramCache&) = delete;
+
+    // Look up `key` or invoke `build_fn() -> std::pair<std::shared_ptr<Entry>, size_t>`.
+    template <typename BuildFn>
+    std::shared_ptr<Entry> get_or_build(uint64_t key, BuildFn&& build_fn) {
+        std::shared_ptr<InflightState> state;
+        std::vector<std::shared_ptr<Entry>> evicted;
+        uint64_t build_gen = 0u;
+
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            for (;;) {
+                if (auto it = entries_.find(key); it != entries_.end()) {
+                    order_.splice(order_.begin(), order_, it->second.order_it);
+                    ++hits_;
+                    return it->second.entry;
+                }
+                if (auto inf = inflight_.find(key); inf != inflight_.end()) {
+                    auto wait_state = inf->second;
+                    wait_state->cv.wait(lk, [&]() { return wait_state->done; });
+                    if (wait_state->error) {
+                        std::rethrow_exception(wait_state->error);
+                    }
+                    return wait_state->result;
+                }
+
+                // Register single-flight slot before pre-evicting so OOM here leaves cache intact.
+                auto new_state = std::make_shared<InflightState>();
+                inflight_.emplace(key, new_state);
+                state = std::move(new_state);
+                ++misses_;
+                build_gen = generation_;
+                if (max_entries_ > 0u && entries_.size() >= max_entries_) {
+                    evict_lru_locked(evicted);
+                }
+                break;
+            }
+        }
+
+        // Release any pre-evicted entries outside the mutex before allocating the replacement.
+        evicted.clear();
+
+        std::shared_ptr<Entry> built_entry;
+        size_t entry_bytes = 0u;
+        std::exception_ptr build_err;
+        try {
+            auto res = build_fn();
+            built_entry = std::move(res.first);
+            entry_bytes = res.second;
+        } catch (...) {
+            build_err = std::current_exception();
+        }
+
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            if (!build_err && built_entry && build_gen == generation_ && max_entries_ > 0u &&
+                (max_bytes_ == 0u || entry_bytes <= max_bytes_)) {
+                while (!entries_.empty() &&
+                       (entries_.size() >= max_entries_ ||
+                        (max_bytes_ > 0u && total_bytes_ + entry_bytes > max_bytes_))) {
+                    evict_lru_locked(evicted);
+                }
+                try {
+                    order_.push_front(key);
+                    try {
+                        auto [it, inserted] = entries_.emplace(
+                            key, CacheNode{built_entry, entry_bytes, order_.begin()});
+                        if (inserted) {
+                            total_bytes_ += entry_bytes;
+                        } else {
+                            order_.pop_front();
+                            order_.splice(order_.begin(), order_, it->second.order_it);
+                        }
+                    } catch (...) {
+                        order_.pop_front();
+                        throw;
+                    }
+                } catch (...) {
+                    // Metadata allocation failed; keep cache invariants intact and still return built_entry.
+                }
+            }
+            state->result = built_entry;
+            state->error = build_err;
+            state->done = true;
+            inflight_.erase(key);
+        }
+
+        state->cv.notify_all();
+        evicted.clear();
+
+        if (build_err) {
+            std::rethrow_exception(build_err);
+        }
+        return built_entry;
+    }
+
+    void clear() {
+        std::vector<std::shared_ptr<Entry>> dropped;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++generation_;
+            try {
+                dropped.reserve(entries_.size());
+            } catch (...) {
+            }
+            for (auto& kv : entries_) {
+                try {
+                    dropped.push_back(std::move(kv.second.entry));
+                } catch (...) {
+                }
+            }
+            entries_.clear();
+            order_.clear();
+            total_bytes_ = 0u;
+        }
+        // Destroy dropped references outside mu_.
+    }
+
+    size_t size() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return entries_.size();
+    }
+
+    size_t total_bytes() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return total_bytes_;
+    }
+
+    size_t max_entries() const noexcept { return max_entries_; }
+    size_t max_bytes() const noexcept { return max_bytes_; }
+
+    uint64_t hits() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return hits_;
+    }
+
+    uint64_t misses() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return misses_;
+    }
+
+    uint64_t evictions() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        return evictions_;
+    }
+
+private:
+    struct CacheNode {
+        std::shared_ptr<Entry> entry;
+        size_t bytes = 0u;
+        std::list<uint64_t>::iterator order_it;
+    };
+
+    struct InflightState {
+        std::condition_variable cv;
+        bool done = false;
+        std::shared_ptr<Entry> result;
+        std::exception_ptr error;
+    };
+
+    void evict_lru_locked(std::vector<std::shared_ptr<Entry>>& evicted) noexcept {
+        if (order_.empty()) return;
+        const uint64_t victim_key = order_.back();
+        order_.pop_back();
+        auto it = entries_.find(victim_key);
+        if (it == entries_.end()) return;
+        total_bytes_ -= it->second.bytes;
+        std::shared_ptr<Entry> victim = std::move(it->second.entry);
+        entries_.erase(it);
+        ++evictions_;
+        try {
+            evicted.push_back(std::move(victim));
+        } catch (...) {
+        }
+    }
+
+    mutable std::mutex mu_;
+    size_t max_entries_ = kMaxC2cEntries;
+    size_t max_bytes_ = kMaxC2cCmdBytes;
+    size_t total_bytes_ = 0u;
+    uint64_t generation_ = 0u;
+    uint64_t hits_ = 0u;
+    uint64_t misses_ = 0u;
+    uint64_t evictions_ = 0u;
+    std::list<uint64_t> order_;
+    std::unordered_map<uint64_t, CacheNode> entries_;
+    std::unordered_map<uint64_t, std::shared_ptr<InflightState>> inflight_;
+};
+
+#if defined(CV84X6_ENABLE_BMLIB) && !defined(CV84X6_PP_C2C_CACHE_ONLY)
 
 struct PpChunkSpec {
     std::vector<uint32_t> tok_list;
@@ -97,7 +310,6 @@ public:
 private:
     BackendContext& parent_;
     MultiDeviceGroup& group_;
-    PpAsyncScheduler sched_;
 
     size_t allocated_cap_ = 0;
 
@@ -105,8 +317,10 @@ private:
     const ggml_tensor* pending_logits_tensor_ = nullptr;
     AsyncLogitsFn pending_logits_fn_;
 
-    std::mutex c2c_mu_;
-    std::unordered_map<uint64_t, PpC2cTransferEntry> c2c_cache_;
+    PpC2cProgramCache<PpC2cTransferEntry> c2c_cache_;
+
+    // Declared last so worker threads drain and join before cache/logits members destroy.
+    PpAsyncScheduler sched_;
 };
 
 // Obtain (or lazily create & register drain hook for) the parent BackendContext's PpAsyncPipeline.
