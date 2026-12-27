@@ -4,6 +4,7 @@
 #include "../src/static_program.hpp"
 
 #include "cv84x6/gguf.hpp"
+#include "cv84x6/jit_c2c.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -1144,6 +1145,78 @@ TEST_CASE(ddr_bf16_zero_fill_and_qsa_mask_bf16_to_f32_expand_isa_valid) {
         }
         cmd.emit_all_cores_barrier(0x19);
         verify_cmd_valid(cmd, peak_lmem);
+    }
+}
+
+// ============================================================================
+// 11. TP=4 HC+PLE+QSA Native C2C Broadcast & 4-Rank Sharded Router Verification
+// ============================================================================
+
+TEST_CASE(tp_hc_4rank_native_bcast_and_sharded_router_emit) {
+    for (C2cTopologyKind topo : {C2cTopologyKind::QuadSwitch, C2cTopologyKind::QuadCascade}) {
+        const bool is_cascade = (topo == C2cTopologyKind::QuadCascade);
+        for (uint32_t r = 0; r < 4u; ++r) {
+            MultiCoreCmdBuffer cmd(4u, 0u);
+            uint16_t msg = 0x18u;
+            uint32_t c2c_seq = 0u;
+
+            // 1. Native 4-rank C2C broadcast of hidden + PLE + RoPE/QSA mask+indices (zero DDR zero-fill)
+            constexpr uint32_t H = 2048u;
+            constexpr uint32_t ple_dim = 2048u;
+            constexpr uint32_t rope_bytes = 16384u;
+            constexpr uint32_t qsa_bytes = 8704u; // 1088 * (4B mask + 4B indices)
+            emit_c2c_broadcast_nchip(cmd, 4u, r, topo, kTagActNeuron, 0ULL, H * 2u, msg, c2c_seq, true);
+            emit_c2c_broadcast_nchip(cmd, 4u, r, topo, kTagActNeuron, 65536ULL, ple_dim * 2u, msg, c2c_seq, true);
+            emit_c2c_broadcast_nchip(cmd, 4u, r, topo, kTagRopeMask, 0ULL, rope_bytes, msg, c2c_seq, true);
+            emit_c2c_broadcast_nchip(cmd, 4u, r, topo, kTagRopeMask, 4096ULL, qsa_bytes, msg, c2c_seq, true);
+
+            HcInitConfig ic;
+            ic.M = 1u;
+            ic.hidden_size = H;
+            ic.hc_mult = 4u;
+            ic.tag_input = kTagActNeuron;
+            ic.offset_input = 0ULL;
+            ic.tag_output = kTagActNeuron;
+            ic.offset_output = 131072ULL;
+            ic.emit_end_barrier = true;
+            ic.barrier_msg_id = msg;
+            msg = static_cast<uint16_t>(0x18u + ((msg - 0x18u + 1u) % (kC2cGdmaBarrierBase - 0x18u)));
+            emit_hc_init_4core(cmd, ic);
+
+            // 2. 4-rank Sharded Router Top-K (E=256 -> 64/rank + emit_c2c_allgather_f32_nchip)
+            MoeRouterTopKConfig rt;
+            rt.M = 1u;
+            rt.hidden_size = H;
+            rt.n_experts = 256u;
+            rt.top_k = 8u;
+            rt.gating_func = MoeGatingFunc::Softmax;
+            rt.normalize_weights = true;
+            rt.compensated_norm = true;
+            rt.tag_input = kTagActNeuron;
+            rt.offset_input = 0ULL;
+            rt.tag_weight = kTagLayerWeights;
+            rt.offset_weight = 0ULL;
+            rt.tag_scratch = kTagActNeuron;
+            rt.offset_router_scores = 262144ULL;
+            rt.offset_top_idx_eu = 278528ULL;
+            rt.offset_top_w_eu = 294912ULL;
+            rt.router_shard_count = 4u;
+            rt.router_shard_rank = r | (is_cascade ? kRouterShardCascadeFlag : 0u);
+            rt.router_c2c_seq = &c2c_seq;
+            rt.emit_end_barrier = true;
+            const uint32_t peak = emit_moe_router_topk_4core(cmd, rt, msg);
+            ASSERT_TRUE(peak > 0u && peak <= kLaneSize);
+
+            // Exact CDMA command count:
+            //   4 native broadcasts: Switch=2 steps each (80 cmds), Cascade=2 or 3 steps each (80 or 120 cmds)
+            //   1 4-rank FP32 AllGather: Switch Ring=3 steps (30 cmds), Cascade=2 or 3 steps (20 or 30 cmds)
+            const uint32_t expected_bcast_steps = is_cascade ? ((r == 1u || r == 2u) ? 12u : 8u) : 8u;
+            const uint32_t expected_ag_steps = is_cascade ? ((r == 1u || r == 2u) ? 3u : 2u) : 3u;
+            ASSERT_EQ(cmd.cdma().cmd_count(), (expected_bcast_steps + expected_ag_steps) * 10u);
+            ASSERT_TRUE(msg >= 0x18u && msg < kC2cGdmaBarrierBase);
+
+            verify_cmd_valid(cmd, peak);
+        }
     }
 }
 

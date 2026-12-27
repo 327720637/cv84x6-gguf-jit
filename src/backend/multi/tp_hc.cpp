@@ -278,7 +278,6 @@ struct TpHcPrefillRankPlan {
     std::vector<uint32_t> prefill_selection;
     uint64_t prefill_iota_off = 0;
 
-    detail::StaticProgram hc_init_cmd;
     detail::StaticProgram ple_cmd;
     size_t ple_layer_idx = SIZE_MAX;
     detail::StaticProgram last_combine_cmd;
@@ -302,55 +301,6 @@ TpHcCache& ensure_tp_hc_cache(BackendContext& ctx) {
         ctx.tp_hc_cache = std::make_shared<TpHcCache>();
     }
     return *static_cast<TpHcCache*>(ctx.tp_hc_cache.get());
-}
-
-// Fast 4-core DDR BF16 zero-fill using 1 GDMA general descriptor per core.
-void emit_ddr_zero_bf16_4core(MultiCoreCmdBuffer& cmd,
-                              uint8_t ddr_tag,
-                              uint64_t byte_off,
-                              uint32_t n_elems) {
-    if (n_elems == 0u) return;
-    const uint32_t nc = cmd.num_cores();
-    const uint32_t q = n_elems / nc;
-    const uint32_t rem = n_elems % nc;
-    for (uint32_t c = 0; c < nc; ++c) {
-        const uint32_t cnt = q + (c < rem ? 1u : 0u);
-        if (cnt == 0u) continue;
-        const uint32_t local_elem = c * q + std::min(c, rem);
-        DmaGeneralDesc dg;
-        dg.fill_constant_en = 1;
-        dg.constant_value = 0;
-        dg.src_data_format = DmaFormat::Bf16;
-        dg.src_wsize = cnt;
-        dg.dst_addr = make_tagged_addr(ddr_tag, byte_off + static_cast<uint64_t>(local_elem) * 2ULL);
-        cmd.core(c).emit_dma_general(dg);
-    }
-}
-
-// Pure-topology N-chip (N=2 or N=4) BF16 broadcast from Rank 0 to Ranks 1..N-1 over C2C.
-// N=2 uses direct emit_c2c_broadcast_2chip; N=4 zeroes ranks 1..3 on-chip and runs
-// emit_c2c_allreduce_bf16_nchip (x + 0 + 0 + 0 == x in BF16, zero extra ION, zero Host PCIe!).
-void emit_c2c_broadcast_bf16_nchip(MultiCoreCmdBuffer& cmd,
-                                   size_t n_ranks,
-                                   uint32_t rank,
-                                   C2cTopologyKind topo_kind,
-                                   uint8_t ddr_tag,
-                                   uint64_t byte_off,
-                                   uint32_t n_elems,
-                                   uint16_t& msg,
-                                   uint32_t& c2c_seq,
-                                   bool skip_start_barrier) {
-    if (n_elems == 0u) return;
-    if (n_ranks == 2u) {
-        emit_c2c_broadcast_2chip(cmd, rank, ddr_tag, byte_off, n_elems * 2u, msg, c2c_seq, skip_start_barrier);
-        return;
-    }
-    if (rank > 0u) {
-        emit_ddr_zero_bf16_4core(cmd, ddr_tag, byte_off, n_elems);
-    }
-    // Always sync before CDMA so rank 1..N-1 GDMA zero-fills complete before reading DDR.
-    emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, topo_kind, ddr_tag, byte_off, byte_off,
-                                  n_elems, msg, c2c_seq, /*skip_start_barrier=*/false);
 }
 
 // Fast 4-core tiled DDR BF16 -> DDR FP32 conversion (n_elems must be a multiple of kNpuNum=64).
@@ -1181,7 +1131,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
         const bool gdn_fp32 = env_flag("CV84X6_GDN_FP32_STATE");
         const bool want_c2c_bcast = (n_ranks == 2u || n_ranks == 4u) && !env_flag("CV84X6_NO_C2C_BCAST");
-        const bool want_sharded_router = (n_ranks == 2u) && !is_batched && !env_flag("CV84X6_NO_SHARDED_ROUTER");
+        const bool want_sharded_router =
+            (n_ranks == 2u || n_ranks == 4u) && !is_batched && !env_flag("CV84X6_NO_SHARDED_ROUTER");
         const bool direct_archive = use_qsa_sparse && !is_batched && !env_flag("CV84X6_NO_QSA_DIRECT");
         const bool join_scores = use_qsa_sparse && !is_batched && !env_flag("CV84X6_NO_QSA_JOIN");
         const bool settled = join_scores && detail::qsa_pool_settled(gr0.host_pool_cells, gr0.host_new_pool_rep);
@@ -1281,36 +1232,41 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 };
 
                 const size_t ple_b_plan = g.has_ple ? (static_cast<size_t>(M) * ple_emb_dim * sizeof(uint16_t)) : 0u;
-                pl.c2c_bcast_inputs = want_c2c_bcast && (n_ranks == 2u) &&
+                pl.c2c_bcast_inputs = want_c2c_bcast &&
                                       pl.rope_total_bytes <= 512u * 1024u &&
                                       (pl.rope_total_bytes & 1u) == 0u &&
                                       ple_b_plan <= 512u * 1024u;
-                pl.c2c_bcast_bf16_only = want_c2c_bcast && (n_ranks == 4u) &&
+                pl.c2c_bcast_bf16_only = !pl.c2c_bcast_inputs && want_c2c_bcast &&
                                          ple_b_plan <= 512u * 1024u;
                 if (pl.c2c_bcast_inputs) {
-                    emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagActNeuron,
+                    emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                             group.c2c_status().topology_kind, kTagActNeuron,
                                              pl.neuron.hidden,
                                              M * rg.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
                                              msg, c2c_seq, /*skip_start_barrier=*/true);
                     if (ple_b_plan > 0) {
-                        emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagActNeuron,
+                        emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                 group.c2c_status().topology_kind, kTagActNeuron,
                                                  pl.q4_base + pl.hc.ple_emb,
                                                  static_cast<uint32_t>(ple_b_plan),
                                                  msg, c2c_seq, /*skip_start_barrier=*/true);
                     }
-                    emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagRopeMask,
+                    emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                             group.c2c_status().topology_kind, kTagRopeMask,
                                              0ULL, static_cast<uint32_t>(pl.rope.total_bytes),
                                              msg, c2c_seq, /*skip_start_barrier=*/true);
                 } else if (pl.c2c_bcast_bf16_only) {
-                    emit_c2c_broadcast_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
-                                                  group.c2c_status().topology_kind,
-                                                  kTagActNeuron, pl.neuron.hidden,
-                                                  M * rg.hidden_size, msg, c2c_seq, /*skip_start_barrier=*/true);
+                    emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                             group.c2c_status().topology_kind, kTagActNeuron,
+                                             pl.neuron.hidden,
+                                             M * rg.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
+                                             msg, c2c_seq, /*skip_start_barrier=*/true);
                     if (ple_b_plan > 0) {
-                        emit_c2c_broadcast_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
-                                                      group.c2c_status().topology_kind,
-                                                      kTagActNeuron, pl.q4_base + pl.hc.ple_emb,
-                                                      M * ple_emb_dim, msg, c2c_seq, /*skip_start_barrier=*/true);
+                        emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                 group.c2c_status().topology_kind, kTagActNeuron,
+                                                 pl.q4_base + pl.hc.ple_emb,
+                                                 static_cast<uint32_t>(ple_b_plan),
+                                                 msg, c2c_seq, /*skip_start_barrier=*/true);
                     }
                 }
 
@@ -1477,7 +1433,8 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                             msg = 0x18;
                             c2c_seq = 0;
                             if (pl.c2c_bcast_inputs) {
-                                emit_c2c_broadcast_2chip(cmd, static_cast<uint32_t>(r), kTagRopeMask,
+                                emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                         group.c2c_status().topology_kind, kTagRopeMask,
                                                          pl.rope.mask_off,
                                                          pl.qsa_bcast_bytes,
                                                          msg, c2c_seq, /*skip_start_barrier=*/true);
@@ -1519,8 +1476,11 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                                          : (pl.moe_base + pl.moe.top_idx_eu);
                     route.offset_top_w_eu = route.offset_router_scores + pl.route_score_bytes;
                     if (want_sharded_router) {
-                        route.router_shard_count = 2u;
-                        route.router_shard_rank = static_cast<uint32_t>(r);
+                        route.router_shard_count = static_cast<uint32_t>(n_ranks);
+                        const bool cas_flag =
+                            (n_ranks == 4u && group.c2c_status().topology_kind == C2cTopologyKind::QuadCascade);
+                        route.router_shard_rank =
+                            static_cast<uint32_t>(r) | (cas_flag ? kRouterShardCascadeFlag : 0u);
                         route.router_c2c_seq = &c2c_seq;
                     }
                     const bool defer_router = !is_batched;
@@ -1573,6 +1533,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                                                   group.c2c_status().topology_kind, kTagActNeuron,
                                                   pl.neuron.hidden, pl.neuron.hidden,
                                                   ar_elems, msg, c2c_seq, /*skip_start_barrier=*/true);
+                    msg = 0x18;
 
                     // 7. HcCombine_ffn (fused with next layer's HcMix_attn or HcHead RMSNorm!)
                     const bool has_next = (i + 1u < n_layers);
@@ -2180,34 +2141,35 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 }
                 const uint32_t ar_elems = M * rg.hidden_size;
 
-                // 1. HcInit cmd (+ optional 1x Rank-0 -> N-rank C2C broadcast of hidden & PLE embeddings!)
-                {
-                    MultiCoreCmdBuffer cmd(st.rt->topology());
-                    uint16_t bmsg = 0x18;
-                    uint32_t bc2c = 0;
+                // 1. Helper: emit optional 1x Rank-0 -> N-rank C2C broadcast of hidden/PLE + HcInit.
+                //    Fused directly into Layer 0's first launch (ple_cmd if ple_layer_idx==0, else
+                //    attn_cmds[0]/qsa_pre_cmds[0]) to eliminate 1 full SCCL launch + FW barrier per prefill!
+                auto emit_prefill_init = [&](MultiCoreCmdBuffer& cmd, uint16_t& imsg, uint32_t& ic2c) {
                     if (pl.c2c_bcast_inputs) {
-                        emit_c2c_broadcast_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
-                                                      group.c2c_status().topology_kind,
-                                                      kTagActNeuron, pl.neuron.hidden,
-                                                      M * rg.hidden_size, bmsg, bc2c,
-                                                      /*skip_start_barrier=*/true);
+                        emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                 group.c2c_status().topology_kind,
+                                                 kTagActNeuron, pl.neuron.hidden,
+                                                 M * rg.hidden_size * static_cast<uint32_t>(sizeof(uint16_t)),
+                                                 imsg, ic2c, /*skip_start_barrier=*/true);
                         if (g.has_ple && ple_emb_dim > 0u) {
-                            emit_c2c_broadcast_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
-                                                          group.c2c_status().topology_kind,
-                                                          kTagActNeuron, pl.q4_base + pl.hc.ple_emb,
-                                                          M * ple_emb_dim, bmsg, bc2c,
-                                                          /*skip_start_barrier=*/true);
+                            emit_c2c_broadcast_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
+                                                     group.c2c_status().topology_kind,
+                                                     kTagActNeuron, pl.q4_base + pl.hc.ple_emb,
+                                                     M * ple_emb_dim * static_cast<uint32_t>(sizeof(uint16_t)),
+                                                     imsg, ic2c, /*skip_start_barrier=*/true);
                         }
                     }
+                    const uint16_t init_bar =
+                        (imsg >= 0x18u && imsg < kC2cGdmaBarrierBase) ? imsg : uint16_t{0x18u};
                     HcInitConfig ic;
                     ic.M = M; ic.hidden_size = rg.hidden_size; ic.hc_mult = rg.hc_mult;
                     ic.tag_input = kTagActNeuron; ic.offset_input = pl.neuron.hidden;
                     ic.tag_output = kTagActNeuron; ic.offset_output = pl.q4_base + pl.hc.hc_res;
-                    ic.emit_end_barrier = true; ic.barrier_msg_id = bmsg;
+                    ic.emit_end_barrier = true; ic.barrier_msg_id = init_bar;
                     emit_hc_init_4core(cmd, ic);
-                    cmd.finalize();
-                    pl.hc_init_cmd = detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion);
-                }
+                    // Reset into low safe range without reusing init_bar back-to-back.
+                    imsg = (init_bar == 0x18u) ? uint16_t{0x19u} : uint16_t{0x18u};
+                };
 
                 // 2. Last C2C_AR_ffn + HcCombine_ffn cmd
                 {
@@ -2239,7 +2201,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     MultiCoreCmdBuffer cmd(st.rt->topology());
                     uint16_t pmsg = 0x18;
                     uint32_t c2c_seq = 0;
-                    if (i > 0u) {
+                    if (i == 0u) {
+                        emit_prefill_init(cmd, pmsg, c2c_seq);
+                    } else {
                         emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
                                                       group.c2c_status().topology_kind, kTagActNeuron,
                                                       pl.neuron.hidden, pl.neuron.hidden,
@@ -2270,6 +2234,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
 
                 auto emit_prefix_c2c_hc = [&](MultiCoreCmdBuffer& cmd, size_t i, uint16_t& msg, uint32_t& c2c_seq) {
                     const auto& l = rg.layers[i];
+                    if (i == 0u && pl.ple_layer_idx != 0u) {
+                        emit_prefill_init(cmd, msg, c2c_seq);
+                    }
                     const bool fuse_prev = (i > 0u && !l.ple.active);
                     if (fuse_prev) {
                         emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r),
@@ -2397,14 +2364,15 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                             uint16_t msg = 0x18;
                             uint32_t c2c_seq = 0;
                             if (pl.c2c_bcast_qsa_mask) {
-                                emit_c2c_broadcast_bf16_nchip(acmd, n_ranks, static_cast<uint32_t>(r),
-                                                              group.c2c_status().topology_kind,
-                                                              kTagRopeMask, pl.qsa_mask_bf16_off,
-                                                              M * kv_bucket, msg, c2c_seq,
-                                                              /*skip_start_barrier=*/true);
+                                emit_c2c_broadcast_nchip(acmd, n_ranks, static_cast<uint32_t>(r),
+                                                         group.c2c_status().topology_kind,
+                                                         kTagRopeMask, pl.qsa_mask_bf16_off,
+                                                         M * kv_bucket * static_cast<uint32_t>(sizeof(uint16_t)),
+                                                         msg, c2c_seq, /*skip_start_barrier=*/true);
                                 emit_ddr_bf16_to_f32_4core(acmd, kTagRopeMask, pl.qsa_mask_bf16_off,
                                                            kTagRopeMask, pl.rope.mask_off,
                                                            M * kv_bucket, msg);
+                                msg = 0x18;
                             }
                             GqaAttentionConfig ac;
                             ac.M = M; ac.kv_bucket = kv_bucket; ac.max_seq = st.graph.max_seq;
@@ -2669,20 +2637,23 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 MultiFullnetRequest preq;
                 preq.inputs = make_layer_inputs(r, false, false, true, false);
                 pl.ple_cmd.fill_request(preq);
-                if (next_i > 0u) preq.sccl = group.sccl_info(r);
+                if (next_i > 0u || pl.c2c_bcast_inputs) preq.sccl = group.sccl_info(r);
                 rs[r].rt->launch_async(preq);
                 sc.stats.multi_fullnet_launches++;
             }
             const bool is_g = rank_g[r].layers[next_i].is_gdn;
+            const bool fused_init_here = (next_i == 0u && pl.ple_layer_idx != 0u && pl.c2c_bcast_inputs);
             MultiFullnetRequest req;
             if (is_sparse_fa(next_i)) {
                 req.inputs = make_layer_inputs(r, true, false, false, false);
                 pl.qsa_pre_cmds[next_i].fill_request(req);
-                if (next_i > 0u && next_i != pl.ple_layer_idx) req.sccl = group.sccl_info(r);
+                if ((next_i > 0u && next_i != pl.ple_layer_idx) || fused_init_here) req.sccl = group.sccl_info(r);
             } else {
                 req.inputs = make_layer_inputs(r, !is_g, is_g, false, true);
                 pl.attn_cmds[next_i].fill_request(req);
-                if ((next_i > 0u && next_i != pl.ple_layer_idx) || !ffn_only) req.sccl = group.sccl_info(r);
+                if ((next_i > 0u && next_i != pl.ple_layer_idx) || fused_init_here || !ffn_only) {
+                    req.sccl = group.sccl_info(r);
+                }
             }
             rs[r].rt->launch_async(req);
             sc.stats.multi_fullnet_launches++;
@@ -2766,17 +2737,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
         double hc_attn0_ms = 0.0, hc_qsa_ms = 0.0, hc_route_ms = 0.0;
         double hc_jit_ms = 0.0, hc_r1_ms = 0.0, hc_sync_ms = 0.0;
         uint32_t hc_shared_cnt = 0u, hc_wave3_cnt = 0u;
-        // Kick off HcInit (+ optional C2C input/PLE bcast + PLE_0) + Layer 0 Attn across all ranks
+        // Kick off fused [C2C input/PLE bcast + HcInit + PLE_0/Layer-0 Attn] across all ranks
         const double hc_ta0 = do_hc_prof ? hc_now_ms() : 0.0;
         for (size_t r = 0; r < n_ranks; ++r) {
-            auto& sc = *ctx.multi_sub_ctxs[r];
-            const auto& pl = (*plans)[r];
-            MultiFullnetRequest hreq;
-            hreq.inputs = {{sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0}};
-            pl.hc_init_cmd.fill_request(hreq);
-            if (pl.c2c_bcast_inputs) hreq.sccl = group.sccl_info(r);
-            rs[r].rt->launch_async(hreq);
-            sc.stats.multi_fullnet_launches++;
             push_next_layer_attn(r, 0u);
         }
         if (is_sparse_fa(0u)) {

@@ -2,6 +2,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_c2c.hpp"
 #include "cv84x6/jit_layer.hpp"
+#include "cv84x6/jit_moe.hpp"
 #include "cv84x6/runtime.hpp"
 #include "../sim/hw_profile.hpp"
 #include "isa_emulator.hpp"
@@ -2501,6 +2502,116 @@ TEST_CASE(w5_w6_subblock_k128_isa_emulator_parity) {
                     }
                 }
             }
+        }
+    }
+}
+
+// ============================================================================
+// Multi-Chunk N-Chip Broadcast (msg-ID Wrap Safety & 4-Rank Bit-Exact Parity)
+// ============================================================================
+TEST_CASE(c2c_nchip_multichunk_bcast_and_msg_wrap) {
+    // 1. 2-Chip multi-chunk (> 9 MiB = > 18 chunks) broadcast must wrap msg strictly in [0x18, kC2cGdmaBarrierBase)
+    //    and never collide with kC2cGdmaBarrierBase (0x2A..0x2B) or kC2cCdmaSyncBase (0x2C..0x2F).
+    {
+        const uint32_t big_bytes = 12u * 1024u * 1024u; // 24 chunks of 512 KiB
+        const uint64_t off = 4096ULL;
+        for (uint32_t r = 0; r < 2u; ++r) {
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            emit_c2c_broadcast_nchip(cmd, 2u, r, C2cTopologyKind::DualDirect, kTagRopeMask,
+                                     off, big_bytes, msg, seq, /*skip_start_barrier=*/true);
+            ASSERT_TRUE(msg >= 0x18u && msg < kC2cGdmaBarrierBase);
+            cmd.finalize();
+            std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagRopeMask, 0), 0}};
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
+        }
+    }
+
+    // 2. 4-Chip multi-chunk (> 512 KiB, non-uniform tail) broadcast across Switch (Butterfly) & Cascade (3-stage)
+    for (C2cTopologyKind topo : {C2cTopologyKind::QuadSwitch, C2cTopologyKind::QuadCascade}) {
+        const C2cAllReduceAlgo sim_algo = (topo == C2cTopologyKind::QuadCascade)
+                                              ? C2cAllReduceAlgo::Cascade
+                                              : C2cAllReduceAlgo::Ring;
+        const uint32_t n_bytes = 1024u * 1024u + 16384u; // 2 full 512 KiB chunks + 16 KiB tail
+        const uint64_t off = 4096ULL;
+        std::array<MultiCoreCmdBuffer, 4> cmds = {
+            MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+            MultiCoreCmdBuffer(4, 0), MultiCoreCmdBuffer(4, 0),
+        };
+        for (uint32_t r = 0; r < 4u; ++r) {
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            emit_c2c_broadcast_nchip(cmds[r], 4u, r, topo, kTagActNeuron, off, n_bytes, msg, seq,
+                                     /*skip_start_barrier=*/true);
+            ASSERT_TRUE(msg >= 0x18u && msg < kC2cGdmaBarrierBase);
+            // Native 4-rank broadcast uses 2 CDMA steps/chunk on Switch (20 cmds/chunk) and
+            // 2 or 3 steps/chunk on Cascade, vs 6 steps/chunk for Ring AllReduce!
+            const uint32_t expected_steps =
+                (topo == C2cTopologyKind::QuadSwitch) ? 6u : ((r == 1u || r == 2u) ? 9u : 6u);
+            ASSERT_EQ(cmds[r].cdma().cmd_count(), expected_steps * 10u);
+            cmds[r].finalize();
+            std::vector<TensorBinding> binds = {{0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0}};
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            ASSERT_TRUE(verify_cmd_buffer(cmds[r], binds, vopts).ok);
+        }
+        QuadRankC2cSim sim;
+        sim.init(off + n_bytes + 4096u, cmds, sim_algo);
+        std::vector<uint8_t> payload(n_bytes);
+        for (uint32_t i = 0; i < n_bytes; ++i) payload[i] = static_cast<uint8_t>((i * 53u + 19u) & 0xFFu);
+        std::memcpy(sim.chips[0].ddr.data() + off, payload.data(), n_bytes);
+        for (size_t r = 1u; r < 4u; ++r) {
+            std::memset(sim.chips[r].ddr.data() + off, static_cast<int>(0xC0u + r), n_bytes);
+        }
+        sim.run();
+        for (size_t r = 0u; r < 4u; ++r) {
+            ASSERT_EQ(std::memcmp(sim.chips[r].ddr.data() + off, payload.data(), n_bytes), 0);
+        }
+    }
+
+    // 3. 4-Chip Sharded Router Top-K (router_shard_count=4, Switch Ring & Cascade kRouterShardCascadeFlag)
+    //    ISA verification + exact CDMA step count across all 4 ranks.
+    for (C2cTopologyKind topo : {C2cTopologyKind::QuadSwitch, C2cTopologyKind::QuadCascade}) {
+        const bool is_cascade = (topo == C2cTopologyKind::QuadCascade);
+        for (uint32_t r = 0u; r < 4u; ++r) {
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18u;
+            uint32_t seq = 0u;
+            MoeRouterTopKConfig rt;
+            rt.M = 1u;
+            rt.hidden_size = 2048u;
+            rt.n_experts = 256u;
+            rt.top_k = 8u;
+            rt.gating_func = MoeGatingFunc::Softmax;
+            rt.normalize_weights = true;
+            rt.compensated_norm = true;
+            rt.tag_input = kTagActNeuron;
+            rt.offset_input = 0ULL;
+            rt.tag_weight = kTagLayerWeights;
+            rt.offset_weight = 0ULL;
+            rt.tag_scratch = kTagActNeuron;
+            rt.offset_router_scores = 65536ULL;
+            rt.offset_top_idx_eu = 81920ULL;
+            rt.offset_top_w_eu = 98304ULL;
+            rt.router_shard_count = 4u;
+            rt.router_shard_rank = r | (is_cascade ? kRouterShardCascadeFlag : 0u);
+            rt.router_c2c_seq = &seq;
+            rt.emit_end_barrier = true;
+            emit_moe_router_topk_4core(cmd, rt, msg);
+            const uint32_t expected_steps = is_cascade ? ((r == 1u || r == 2u) ? 3u : 2u) : 3u;
+            ASSERT_EQ(cmd.cdma().cmd_count(), expected_steps * 10u);
+            cmd.finalize();
+            std::vector<TensorBinding> binds = {
+                {0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0},
+                {0x200000000ULL, make_tagged_addr(kTagLayerWeights, 0), 0},
+                {0x300000000ULL, make_tagged_addr(13u, 0), 0},
+            };
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
         }
     }
 }
