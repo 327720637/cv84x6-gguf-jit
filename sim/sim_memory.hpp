@@ -108,6 +108,7 @@ public:
     uint32_t total_heaps() const noexcept { return static_cast<uint32_t>(heaps_.size()); }
     bool query_heap_stat(uint32_t heap_id, uint64_t& total_bytes, uint64_t& avail_bytes,
                          uint64_t& used_bytes, uint64_t& start_addr) const;
+    uint64_t heap_peak_bytes(uint32_t heap_id) const;
     uint64_t total_used_bytes() const;
     uint64_t total_peak_bytes() const;
     bool supports_mmap() const noexcept { return supports_mmap_; }

@@ -103,6 +103,7 @@ echo "  MODEL_DIR : ${MODEL_DIR:-<not provided; real-model gates skipped>}"
 # [S1] 6-Topology Probe & Core Simulator Unit Tests
 # ---------------------------------------------------------------------------
 echo "--- [S1] 6-Topology Probe & Simulator Unit Tests ---"
+declare -A S1_UT_PIDS=()
 for ut in test_sim_topologies test_sim_isa test_sim_timing test_sim_e2e_bmlib; do
     BIN="${SIM_DIR}/${ut}"
     if [[ ! -x "${BIN}" ]]; then
@@ -111,9 +112,19 @@ for ut in test_sim_topologies test_sim_isa test_sim_timing test_sim_e2e_bmlib; d
     fi
     if [[ "${ut}" == "test_sim_e2e_bmlib" ]]; then
         [[ -x "${SIM_DIR}/cv84x6-sim-report" ]] || { echo "ERROR: missing report CLI" >&2; exit 1; }
-        "${BIN}" "${SIM_DIR}/cv84x6-sim-report"
+        "${BIN}" "${SIM_DIR}/cv84x6-sim-report" > "${TMP_WORK}/ut_${ut}.log" 2>&1 &
     else
-        "${BIN}"
+        "${BIN}" > "${TMP_WORK}/ut_${ut}.log" 2>&1 &
+    fi
+    S1_UT_PIDS["${ut}"]=$!
+done
+for ut in test_sim_topologies test_sim_isa test_sim_timing test_sim_e2e_bmlib; do
+    rc=0
+    wait "${S1_UT_PIDS[${ut}]}" || rc=$?
+    cat "${TMP_WORK}/ut_${ut}.log"
+    if [[ ${rc} -ne 0 ]]; then
+        echo "ERROR: ${ut} failed (rc=${rc})" >&2
+        exit "${rc}"
     fi
 done
 
@@ -122,14 +133,26 @@ if [[ -n "$LLAMA_BIN" ]]; then
         echo "ERROR: device probes require the plugin and llama-cli" >&2
         exit 1
     fi
+    declare -A S1_PROBE_PIDS=()
+    for topo in single_soc single_ep dual_c2c dual_pcie quad_pcie_sw quad_pcie_cascade; do
+        timeout -k 5 30 env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
+            GGML_BACKEND_PATH="${PLUGIN_SO}" LD_PRELOAD="${SIM_SO}" \
+            CV84X6_SIM_TOPO="${topo}" CV84X6_SIM_EXEC_MODE=timing_only CV84X6_SIM_CUDA=0 \
+            "${LLAMA_BIN}/llama-cli" --list-devices < /dev/null > "${TMP_WORK}/probe_${topo}.out" 2>&1 &
+        S1_PROBE_PIDS["${topo}"]=$!
+    done
     for topo in single_soc single_ep dual_c2c dual_pcie quad_pcie_sw quad_pcie_cascade; do
         exp_devs=1
         [[ "${topo}" == dual_* ]] && exp_devs=2
         [[ "${topo}" == quad_* ]] && exp_devs=4
-        PROBE_OUT="$(timeout -k 5 30 env LD_LIBRARY_PATH="${SIM_DIR}:${LLAMA_BIN}:${LD_LIBRARY_PATH:-}" \
-            GGML_BACKEND_PATH="${PLUGIN_SO}" LD_PRELOAD="${SIM_SO}" \
-            CV84X6_SIM_TOPO="${topo}" CV84X6_SIM_EXEC_MODE=timing_only CV84X6_SIM_CUDA=0 \
-            "${LLAMA_BIN}/llama-cli" --list-devices < /dev/null 2>&1)"
+        rc=0
+        wait "${S1_PROBE_PIDS[${topo}]}" || rc=$?
+        PROBE_OUT="$(cat "${TMP_WORK}/probe_${topo}.out")"
+        if [[ ${rc} -ne 0 ]]; then
+            echo "ERROR: $topo probe failed (rc=${rc})" >&2
+            echo "${PROBE_OUT}" >&2
+            exit 1
+        fi
         found_devs="$(awk '$1 == "CV84X6:" {print "CV84X6:0:"} $1 ~ /^CV84X6:[0-9]+:$/ {print $1}' <<< "$PROBE_OUT" | sort)"
         expected="$(for ((d=0; d<exp_devs; ++d)); do echo "CV84X6:$d:"; done)"
         if [[ "$found_devs" != "$expected" ]]; then

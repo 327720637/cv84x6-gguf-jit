@@ -16,11 +16,17 @@ permissions:
 
 env:
   INSTALL_PREFIX: /opt/sophon/cv84x6-gguf-jit
+  CCACHE_BASEDIR: ${{ github.workspace }}
+  CCACHE_NOHASHDIR: 'true'
+  CCACHE_SLOPPINESS: pch_defines,time_macros
+  CCACHE_MAXSIZE: 512M
 
 jobs:
   host-gates:
     name: G1–G4 + G6 Host Build, Sanitizers & Compliance
     runs-on: ubuntu-22.04
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -43,7 +49,7 @@ jobs:
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
-            cmake ninja-build g++ clang libssl-dev python3
+            cmake ninja-build g++ clang ccache libssl-dev python3
 
       - name: Run G6 compliance gate (pre-build)
         run: |
@@ -95,18 +101,29 @@ jobs:
             test-backend-tensor test-backend-sched test-backend-sampler \
             test-backend-ops test-llama-archs test-mtmd-model
 
+      - name: Cache ccache (release-host)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ runner.os }}-ubuntu2204-ccache-release-host-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ubuntu2204-ccache-release-host-
+
       - name: GCC Release (-Wall -Wextra -Werror) + CTest
         run: |
           set -euo pipefail
+          ccache --zero-stats
           cmake -S . -B build-gcc-rel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_SIM=ON \
             -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
             -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-gcc-rel -j"$(nproc)"
-          ctest --test-dir build-gcc-rel --output-on-failure
+          CV84X6_SIM_CUDA=0 ctest --test-dir build-gcc-rel --output-on-failure -j"$(nproc)"
 
       - name: Clang Release (-Wall -Wextra -Werror) + CTest
         run: |
@@ -114,12 +131,14 @@ jobs:
           cmake -S . -B build-clang-rel -G Ninja \
             -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_CXX_COMPILER=clang++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_SIM=ON \
             -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
             -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-clang-rel -j"$(nproc)"
-          ctest --test-dir build-clang-rel --output-on-failure
+          CV84X6_SIM_CUDA=0 ctest --test-dir build-clang-rel --output-on-failure -j"$(nproc)"
 
       - name: GCC Debug ASan + UBSan + LSan (-Wall -Wextra -Werror) + CTest
         run: |
@@ -127,15 +146,19 @@ jobs:
           cmake -S . -B build-gcc-asan -G Ninja \
             -DCMAKE_BUILD_TYPE=Debug \
             -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCV84X6_ENABLE_SANITIZERS=ON \
             -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_SIM=ON \
             -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
             -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-gcc-asan -j"$(nproc)"
+          ccache --show-stats
           ASAN_OPTIONS=detect_leaks=1 \
           UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1 \
-            ctest --test-dir build-gcc-asan --output-on-failure
+          CV84X6_SIM_CUDA=0 \
+            ctest --test-dir build-gcc-asan --output-on-failure -j"$(nproc)"
 
       - name: G4 Synthetic GGUF E2E regression (when present)
         run: |
@@ -157,10 +180,122 @@ jobs:
           CV84X6_BUILD_DIR="${PWD}/build-gcc-rel" \
             bash tools/run_upstream_plugin_ci.sh
 
+  sim-fullstack-e2e:
+    name: Full-Stack Simulator E2E Gate (C1–C7, Real NPU ISA)
+    runs-on: ubuntu-22.04
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load pinned upstream manifest
+        id: upstream
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source packaging/upstream.env
+          for var in LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT; do
+            echo "${var}=${!var}" >> "${GITHUB_ENV}"
+            echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
+          done
+
+      - name: Install GCC toolchain + ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build g++ ccache libssl-dev python3
+
+      - name: Cache upstream llama.cpp host build
+        id: cache-llama-host
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/llama.cpp
+            ${{ runner.temp }}/llama-build-host
+          key: ${{ runner.os }}-ubuntu2204-llama-host-${{ steps.upstream.outputs.LLAMA_CPP_COMMIT }}-v3
+
+      - name: Fetch and build unmodified upstream llama.cpp (host)
+        if: steps.cache-llama-host.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          LLAMA_DIR="${RUNNER_TEMP}/llama.cpp"
+          LLAMA_BUILD="${RUNNER_TEMP}/llama-build-host"
+          rm -rf "${LLAMA_DIR}" "${LLAMA_BUILD}"
+          git init "${LLAMA_DIR}"
+          git -C "${LLAMA_DIR}" remote add origin "${LLAMA_CPP_REPO}"
+          git -C "${LLAMA_DIR}" fetch --depth 1 origin "${LLAMA_CPP_COMMIT}"
+          git -C "${LLAMA_DIR}" checkout --detach FETCH_HEAD
+          cmake -S "${LLAMA_DIR}" -B "${LLAMA_BUILD}" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_NATIVE=OFF \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=ON \
+            -DLLAMA_BUILD_TESTS=ON \
+            -DLLAMA_BUILD_EXAMPLES=ON \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_APP=OFF \
+            -DLLAMA_CONNECT=OFF
+          cmake --build "${LLAMA_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu llama llama-common mtmd \
+            llama-cli llama-server llama-bench \
+            llama-batched-bench llama-embedding \
+            test-backend-tensor test-backend-sched test-backend-sampler \
+            test-backend-ops test-llama-archs test-mtmd-model
+
+      - name: Cache ccache (sim-fullstack-e2e)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ runner.os }}-ubuntu2204-ccache-sim-fullstack-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ubuntu2204-ccache-sim-fullstack-
+
+      - name: Build host 25-symbol link-only libbmlib.so.0 ABI stub
+        run: |
+          bash packaging/ci_bmlib_stub/build_stub.sh \
+            --cc gcc \
+            --out-dir "${RUNNER_TEMP}/ci-bmlib-stub-host"
+
+      - name: Build BMLIB + Full-Stack Simulator (-Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          ccache --zero-stats
+          cmake -S . -B build-sim-e2e -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCV84X6_ENABLE_BMLIB=ON \
+            -DCV84X6_BUILD_SIM=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_SOPHON_DIR="${RUNNER_TEMP}/ci-bmlib-stub-host" \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/llama-build-host" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-sim-e2e -j"$(nproc)" --target \
+            ggml-cv84x6 cv84x6_sim_bmlib cv84x6-sim-report \
+            test_sim_topologies test_sim_isa test_sim_timing \
+            test_sim_e2e_bmlib test_sim_cuda_parity
+          ccache --show-stats
+
+      - name: Run Full-Stack Simulator CI Suite (C1–C7)
+        run: |
+          set -euo pipefail
+          bash tools/run_sim_ci.sh \
+            --build-dir "${PWD}/build-sim-e2e" \
+            --llama-bin "${RUNNER_TEMP}/llama-build-host/bin" \
+            --llama-cpp-dir "${RUNNER_TEMP}/llama.cpp" \
+            --tier full \
+            -j "$(nproc)"
+
   package-and-qemu-gate:
     name: G5/G6 AArch64 Unified Single-.deb Build, QEMU Container Gate & Draft Release
-    needs: [host-gates]
+    needs: [host-gates, sim-fullstack-e2e]
     runs-on: ubuntu-22.04
+    env:
+      CCACHE_DIR: ${{ runner.temp }}/ccache
     permissions:
       contents: write
     steps:
@@ -347,7 +482,7 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
-            binutils-aarch64-linux-gnu patchelf dpkg-dev python3 \
+            binutils-aarch64-linux-gnu patchelf dpkg-dev ccache python3 \
             libssl-dev:arm64
 
       - name: Cache upstream llama.cpp arm64 release build
@@ -486,7 +621,15 @@ jobs:
           cmake --build "${SD_BUILD}" -j"$(nproc)" --target \
             ggml ggml-base ggml-cpu sd-cli sd-server
 
-      - name: Build 22-symbol link-only libbmlib.so.0 ABI stub
+      - name: Cache ccache (release-aarch64)
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: ${{ runner.os }}-ubuntu2204-ccache-release-aarch64-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-ubuntu2204-ccache-release-aarch64-
+
+      - name: Build 25-symbol link-only libbmlib.so.0 ABI stub
         run: |
           bash packaging/ci_bmlib_stub/build_stub.sh \
             --out-dir "${RUNNER_TEMP}/ci-bmlib-stub"
@@ -494,12 +637,15 @@ jobs:
       - name: Cross-compile ABI v3 libggml-cv84x6.so (arm64, -Wall -Wextra -Werror)
         run: |
           set -euo pipefail
+          ccache --zero-stats
           cmake -S . -B build-aarch64-v3 -G Ninja \
             -DCMAKE_SYSTEM_NAME=Linux \
             -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
             -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCV84X6_BUILD_SIM=OFF \
             -DCV84X6_ENABLE_BMLIB=ON \
             -DCV84X6_BUILD_GGML_BACKEND=ON \
             -DCV84X6_BUILD_TESTS=OFF \
@@ -517,7 +663,9 @@ jobs:
             -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
             -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
             -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_BUILD_TYPE=Release \
+            -DCV84X6_BUILD_SIM=OFF \
             -DCV84X6_ENABLE_BMLIB=ON \
             -DCV84X6_BUILD_GGML_BACKEND=ON \
             -DCV84X6_BUILD_TESTS=OFF \
@@ -527,6 +675,7 @@ jobs:
             -DCV84X6_GGML_MAX_NAME=160 \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-aarch64-v4 -j"$(nproc)" --target ggml-cv84x6
+          ccache --show-stats
 
       - name: Build unified arm64 .deb package & SHA256SUMS (static ELF/RUNPATH gates)
         run: |
@@ -542,7 +691,7 @@ jobs:
           OUT_DIR="${PWD}/out/deb" \
             bash packaging/build_debs.sh
 
-      - name: Run G6 compliance, dual-ABI 22-symbol allowlist & stub-isolation gate
+      - name: Run G6 compliance, dual-ABI 25-symbol allowlist & stub-isolation gate
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
@@ -603,8 +752,9 @@ jobs:
           Automated hardware-free Release Gate (G1–G6) passed for \`${TAG}\`.
 
           - Host GCC/Clang Release (\`-Werror\`) + ASan/UBSan/LSan: PASS
+          - Full-Stack Simulator E2E Gate (C1–C7, real NPU ISA, 1/2/4-chip TP/PP/C2C/poison): PASS
           - Unmodified upstream frontends bundled: \`llama.cpp ${LLAMA_CPP_TAG}\`, \`whisper.cpp ${WHISPER_CPP_TAG}\`, \`stable-diffusion.cpp ${SD_CPP_TAG}\`
-          - AArch64 cross-compile + dual-ABI (v3 & v4) 22-symbol \`libbmlib.so.0\` allowlist: PASS
+          - AArch64 cross-compile + dual-ABI (v3 & v4) 25-symbol \`libbmlib.so.0\` allowlist: PASS
           - Unified single \`arm64\` \`.deb\` (\`cv84x6-gguf-jit\`) static ELF/RUNPATH/OpenSSL/isolation gates: PASS
           - Ubuntu 22.04 \`linux/arm64\` QEMU container install/conflict/upgrade/zero-env/dual-ABI \`dlopen\`/purge-preserve gate: PASS
 

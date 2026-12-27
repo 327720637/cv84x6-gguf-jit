@@ -442,6 +442,55 @@ TEST_CASE(topo_quad_pcie_sw_and_cascade) {
     ASSERT_EQ(cfg.route(0, 3).path_hops[2], 2);
 }
 
+TEST_CASE(topo_custom_heap_limits_spill_and_oom) {
+    struct EnvRestore {
+        ~EnvRestore() {
+            ::unsetenv("CV84X6_SIM_HEAP0_MIB");
+            ::unsetenv("CV84X6_SIM_HEAP1_MIB");
+            cv84x6_sim_reset_from_env();
+        }
+    } guard;
+
+    // 1. Small heap 0 (1 MiB) + heap 1 (4 MiB): 512 KiB fits heap 0, 2 MiB spills to heap 1 (VPP).
+    ::setenv("CV84X6_SIM_HEAP0_MIB", "1", 1);
+    ::setenv("CV84X6_SIM_HEAP1_MIB", "4", 1);
+    configure_topo_env("single_soc");
+
+    bm_handle_t h = nullptr;
+    ASSERT_EQ(bm_dev_request(&h, 0), BM_SUCCESS);
+    unsigned int n_heaps = 0;
+    ASSERT_EQ(bm_get_gmem_total_heap_num(h, &n_heaps), BM_SUCCESS);
+    ASSERT_EQ(n_heaps, 2u);
+
+    bm_heap_stat_byte_t st0{}, st1{};
+    ASSERT_EQ(bm_get_gmem_heap_stat_byte_by_id(h, &st0, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_get_gmem_heap_stat_byte_by_id(h, &st1, 1), BM_SUCCESS);
+    ASSERT_EQ(st0.mem_total, 1ULL << 20);
+    ASSERT_EQ(st1.mem_total, 4ULL << 20);
+
+    bm_device_mem_u64_t m0{}, m1{}, m_oom{};
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &m0, 512ULL << 10), BM_SUCCESS);
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &m1, 2ULL << 20), BM_SUCCESS);
+    ASSERT_TRUE(bm_mem_get_device_addr_u64(m0) < 0x2000000000ULL);
+    ASSERT_TRUE(bm_mem_get_device_addr_u64(m1) >= 0x2000000000ULL);
+    // Exceeds remaining space on both heaps -> clean OOM failure without crash.
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &m_oom, 3ULL << 20), BM_ERR_FAILURE);
+
+    bm_free_device_u64(h, m1);
+    bm_free_device_u64(h, m0);
+    bm_dev_free(h);
+
+    // 2. Heap 1 disabled (CV84X6_SIM_HEAP1_MIB=0): only 1 heap exposed and >1 MiB fails cleanly.
+    ::setenv("CV84X6_SIM_HEAP0_MIB", "1", 1);
+    ::setenv("CV84X6_SIM_HEAP1_MIB", "0", 1);
+    configure_topo_env("single_soc");
+    ASSERT_EQ(bm_dev_request(&h, 0), BM_SUCCESS);
+    ASSERT_EQ(bm_get_gmem_total_heap_num(h, &n_heaps), BM_SUCCESS);
+    ASSERT_EQ(n_heaps, 1u);
+    ASSERT_EQ(bm_malloc_device_byte_u64(h, &m_oom, 2ULL << 20), BM_ERR_FAILURE);
+    bm_dev_free(h);
+}
+
 } // namespace
 
 int main() {

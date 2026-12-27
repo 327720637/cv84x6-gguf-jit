@@ -17,6 +17,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(CV84X6_ENABLE_BMLIB "Build bare libbmlib runtime and EVB tools (aarch64 EVB)" OFF)
 option(CV84X6_ENABLE_SANITIZERS "Enable ASan + UBSan + LSan for host unit tests" OFF)
+option(CV84X6_ENABLE_TSAN "Enable ThreadSanitizer for host concurrency tests" OFF)
 option(CV84X6_BUILD_TESTS "Build unit tests" ON)
 option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend plugin libggml-cv84x6.so" OFF)
 option(CV84X6_BUILD_SIM "Build CV84X6 full-stack simulator" OFF)
@@ -61,10 +62,18 @@ target_compile_options(cv84x6_core PRIVATE
 )
 target_link_libraries(cv84x6_core PUBLIC pthread)
 
+if(CV84X6_ENABLE_SANITIZERS AND CV84X6_ENABLE_TSAN)
+    message(FATAL_ERROR "CV84X6_ENABLE_SANITIZERS and CV84X6_ENABLE_TSAN cannot be enabled simultaneously")
+endif()
+
 if(CV84X6_ENABLE_SANITIZERS)
     set(SAN_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer -g)
     target_compile_options(cv84x6_core PUBLIC ${SAN_FLAGS})
     target_link_options(cv84x6_core PUBLIC ${SAN_FLAGS})
+elseif(CV84X6_ENABLE_TSAN)
+    set(TSAN_FLAGS -fsanitize=thread -fno-omit-frame-pointer -g)
+    target_compile_options(cv84x6_core PUBLIC ${TSAN_FLAGS})
+    target_link_options(cv84x6_core PUBLIC ${TSAN_FLAGS})
 endif()
 
 if(CV84X6_ENABLE_BMLIB)
@@ -559,7 +568,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
         target_link_libraries(ggml-cv84x6 PRIVATE "${_CV84X6_GGML_LIB_DIR}/libggml-base.so")
         # Catch missing cross-unit definitions before the plugin reaches dlopen.
         # Sanitized DSOs may resolve instrumentation in the host executable.
-        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CV84X6_ENABLE_SANITIZERS)
+        if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT CV84X6_ENABLE_SANITIZERS AND NOT CV84X6_ENABLE_TSAN)
             target_link_options(ggml-cv84x6 PRIVATE "LINKER:-z,defs")
         endif()
         set_property(TARGET ggml-cv84x6 APPEND PROPERTY BUILD_RPATH "${_CV84X6_GGML_LIB_DIR}")
