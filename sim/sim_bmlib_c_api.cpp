@@ -150,6 +150,29 @@ struct SimGlobalRuntime {
     void emit_exit_report() {
         if (!initialized || !timing) return;
         update_timing_meta();
+        const char* h0_env = std::getenv("CV84X6_SIM_HEAP0_MIB");
+        const char* h1_env = std::getenv("CV84X6_SIM_HEAP1_MIB");
+        const char* mem_stats_env = std::getenv("CV84X6_SIM_MEM_STATS");
+        const bool want_mem_stats = (h0_env && h0_env[0] != '\0') ||
+                                    (h1_env && h1_env[0] != '\0') ||
+                                    (mem_stats_env && mem_stats_env[0] != '\0' && std::strcmp(mem_stats_env, "0") != 0);
+        if (want_mem_stats) {
+            for (const auto& ch : chips) {
+                if (!ch || !ch->ion) continue;
+                const uint32_t nh = ch->ion->total_heaps();
+                for (uint32_t hid = 0; hid < nh; ++hid) {
+                    uint64_t total = 0, avail = 0, used = 0, start = 0;
+                    if (ch->ion->query_heap_stat(hid, total, avail, used, start)) {
+                        const uint64_t peak = ch->ion->heap_peak_bytes(hid);
+                        std::fprintf(stderr,
+                                     "[cv84x6-sim] dev %d ION heap %u peak=%.2f MiB / total=%.2f MiB\n",
+                                     ch->dev_id, hid,
+                                     static_cast<double>(peak) / (1024.0 * 1024.0),
+                                     static_cast<double>(total) / (1024.0 * 1024.0));
+                    }
+                }
+            }
+        }
         const char* rep_json = std::getenv("CV84X6_SIM_REPORT_JSON");
         const char* rep_flag = std::getenv("CV84X6_SIM_REPORT");
         const bool want_json = (rep_json && rep_json[0] != '\0');

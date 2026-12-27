@@ -27,11 +27,13 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 LLAMA_BUILD_DIR="${LLAMA_BUILD_DIR:-}"
 CV84X6_BUILD_DIR="${CV84X6_BUILD_DIR:-}"
 KEEP_TMP="${KEEP_TMP:-0}"
+JOBS="${JOBS:-$(nproc 2>/dev/null || echo 4)}"
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --llama-build-dir)  LLAMA_BUILD_DIR="$2"; shift 2 ;;
         --cv84x6-build-dir) CV84X6_BUILD_DIR="$2"; shift 2 ;;
+        -j|--jobs)          JOBS="$2"; shift 2 ;;
         --keep-tmp)         KEEP_TMP=1; shift ;;
         -h|--help)
             sed -n '3,22p' "$0"
@@ -89,8 +91,9 @@ echo "  PLUGIN_SO       = ${PLUGIN_SO}"
 echo "  LLAMA_BIN       = ${LLAMA_BIN}"
 echo "  TMP_DIR         = ${TMP_DIR}"
 
-# Step 0: Generate tiny synthetic GGUF models
-python3 "${SCRIPT_DIR}/gen_synthetic_gguf.py" --out-dir "${TMP_DIR}/models"
+# Step 0: Generate tiny synthetic GGUF models needed by G4
+python3 "${SCRIPT_DIR}/gen_synthetic_gguf.py" --out-dir "${TMP_DIR}/models" \
+    --topologies dense_gqa,hybrid_gdn_fa,hybrid_gdn_fa_alpha_f32,hybrid_gdn_fa_beta_f32,hybrid_gdn_fa_q8,hybrid_gdn_fa_wide,sparse_moe,mixed_dense_moe,dense_qkv_bias,embedding_pool,unsupported_q2k
 
 # Step 1: Verify dynamic device registration
 echo "--- [G4.1] Device discovery (llama-cli --list-devices) ---"
@@ -117,17 +120,39 @@ run_topology() {
             -p "hello test" --single-turn --simple-io --no-display-prompt \
             < /dev/null > "${2}.out" 2> "$2"
 }
-echo "--- [G4.2] Synthetic topology graph matching (fallback=0) ---"
-for topo in dense_gqa hybrid_gdn_fa_q8 hybrid_gdn_fa_wide sparse_moe mixed_dense_moe dense_qkv_bias; do
-    log="${TMP_DIR}/${topo}_cli.log"
-    run_topology "${topo}" "${log}"
-    check_host_match "${topo}/llama-cli" "${log}"
+echo "--- [G4.2] Synthetic topology graph matching (fallback=0, jobs=${JOBS}) ---"
+MATCHED_TOPOS=(dense_gqa hybrid_gdn_fa_q8 hybrid_gdn_fa_wide sparse_moe mixed_dense_moe dense_qkv_bias)
+FALLBACK_TOPOS=(hybrid_gdn_fa hybrid_gdn_fa_alpha_f32 hybrid_gdn_fa_beta_f32)
+
+# Run independent matched and fallback topologies in parallel with isolated logs.
+declare -A G4_PIDS=()
+for topo in "${MATCHED_TOPOS[@]}" "${FALLBACK_TOPOS[@]}"; do
+    while (( $(jobs -pr | wc -l) >= JOBS )); do
+        wait -n 2>/dev/null || true
+    done
+    (
+        run_topology "${topo}" "${TMP_DIR}/${topo}_cli.log"
+    ) &
+    G4_PIDS["${topo}"]=$!
+done
+
+for topo in "${MATCHED_TOPOS[@]}"; do
+    if ! wait "${G4_PIDS[${topo}]}"; then
+        echo "FAIL [${topo}/llama-cli]: execution failed" >&2
+        tail -n 30 "${TMP_DIR}/${topo}_cli.log" >&2
+        exit 1
+    fi
+    check_host_match "${topo}/llama-cli" "${TMP_DIR}/${topo}_cli.log"
 done
 echo "[PASS] G4.2 All 6 synthetic LLM topologies matched with fallback=0"
 
-for topo in hybrid_gdn_fa hybrid_gdn_fa_alpha_f32 hybrid_gdn_fa_beta_f32; do
+for topo in "${FALLBACK_TOPOS[@]}"; do
     log="${TMP_DIR}/${topo}_cli.log"
-    run_topology "${topo}" "${log}"
+    if ! wait "${G4_PIDS[${topo}]}"; then
+        echo "FAIL [${topo}/llama-cli]: execution failed" >&2
+        tail -n 30 "${log}" >&2
+        exit 1
+    fi
     python3 - "${log}" <<'PY'
 import sys
 
@@ -158,11 +183,22 @@ if [[ -n "${LLAMA_CPP_DIR:-}" ]]; then
         -I"${LLAMA_CPP_DIR}/include" -I"${LLAMA_CPP_DIR}/ggml/include" \
         "${REPO_ROOT}/tests/test_ggml_logits_readback.cpp" -L"${LLAMA_BIN}" \
         -lllama -lggml -lggml-base -o "${TMP_DIR}/test_logits"
+    declare -A LOGITS_PIDS=()
+    for topo in hybrid_gdn_fa_q8 mixed_dense_moe; do
+        (
+            log="${TMP_DIR}/${topo}_logits.log"
+            GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
+                timeout -k 5 120 "${TMP_DIR}/test_logits" "${TMP_DIR}/models/${topo}.gguf" "${LLAMA_BIN}" \
+                    > "${log}.out" 2> "${log}"
+        ) &
+        LOGITS_PIDS["${topo}"]=$!
+    done
     for topo in hybrid_gdn_fa_q8 mixed_dense_moe; do
         log="${TMP_DIR}/${topo}_logits.log"
-        GGML_BACKEND_PATH="${PLUGIN_SO}" CV84X6_GGML_STATS=1 \
-            timeout -k 5 120 "${TMP_DIR}/test_logits" "${TMP_DIR}/models/${topo}.gguf" "${LLAMA_BIN}" \
-                > "${log}.out" 2> "${log}" || { tail -n 25 "${log}" >&2; exit 1; }
+        if ! wait "${LOGITS_PIDS[${topo}]}"; then
+            tail -n 25 "${log}" >&2
+            exit 1
+        fi
         check_host_match "${topo}/logits" "${log}"
     done
     echo "[PASS] G4.2 Selected logits match full outputs byte for byte"

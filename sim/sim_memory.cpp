@@ -335,6 +335,14 @@ bool VirtualIonPool::query_heap_stat(uint32_t heap_id, uint64_t& total_bytes, ui
     return false;
 }
 
+uint64_t VirtualIonPool::heap_peak_bytes(uint32_t heap_id) const {
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& h : heaps_) {
+        if (h.heap_id == heap_id) return h.peak_used_bytes;
+    }
+    return 0ULL;
+}
+
 uint64_t VirtualIonPool::total_used_bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t s = 0;

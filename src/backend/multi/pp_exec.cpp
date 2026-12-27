@@ -1187,7 +1187,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                                             handoff_bytes);
                 }
             }
-            if (r > 0u && !ctx.host_outids_buf.empty()) {
+            if (r > 0u) {
                 sc.host_outids_buf = ctx.host_outids_buf;
             }
             ggml_status st = stage_g[r].has_moe

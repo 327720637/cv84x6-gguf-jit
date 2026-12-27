@@ -8,7 +8,7 @@
 #   2. Apache-2.0 LICENSE and NOTICE presence and non-emptiness.
 #   3. Zero hardcoded model-architecture / model-type branching in src/ and include/.
 #   4. Zero local-path, private-IP, secret-token, internal-ticket, or disallowed-term leakage.
-#   5. Optional libggml-cv84x6.so NEEDED & 22-symbol libbmlib ABI allowlist audit.
+#   5. Optional libggml-cv84x6.so NEEDED & 25-symbol libbmlib ABI allowlist audit.
 #   6. Optional .deb directory audit confirming no CI stub files are bundled.
 set -euo pipefail
 
@@ -311,7 +311,7 @@ else
 fi
 
 # ==============================================================================
-# Check 5: Optional libggml-cv84x6.so NEEDED & 22-symbol libbmlib ABI allowlist
+# Check 5: Optional libggml-cv84x6.so NEEDED & 25-symbol libbmlib ABI allowlist
 # ==============================================================================
 if [ "${#PLUGIN_SOS[@]}" -gt 0 ]; then
     if [ ! -f "${ALLOWLIST}" ]; then

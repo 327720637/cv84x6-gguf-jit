@@ -1,6 +1,7 @@
 #include "sim_topology.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -216,6 +217,23 @@ SimTopologyConfig build_topology_config(SimTopoKind kind, SimMemTier tier, bool 
     return cfg;
 }
 
+namespace {
+
+bool parse_optional_heap_mib_env(const char* name, bool allow_zero, uint64_t& out_bytes) {
+    const char* raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return false;
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long mib = std::strtoull(raw, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || (!allow_zero && mib == 0ULL) || mib > 262144ULL) {
+        throw std::invalid_argument(std::string("Invalid ") + name + ": '" + raw + "'");
+    }
+    out_bytes = static_cast<uint64_t>(mib) * kMiB;
+    return true;
+}
+
+} // namespace
+
 SimTopologyConfig build_topology_from_env() {
     const char* raw_topo = std::getenv("CV84X6_SIM_TOPO");
     const char* raw_tier = std::getenv("CV84X6_SIM_MEM_TIER");
@@ -223,7 +241,36 @@ SimTopologyConfig build_topology_from_env() {
     const SimTopoKind kind = raw_topo ? parse_topo_kind(raw_topo) : SimTopoKind::SingleSoc;
     const SimMemTier tier = raw_tier ? parse_mem_tier(raw_tier) : SimMemTier::Mem32G;
     const bool dual_ep = (raw_dual_ep && raw_dual_ep[0] != '\0' && std::strcmp(raw_dual_ep, "0") != 0);
-    return build_topology_config(kind, tier, dual_ep);
+    SimTopologyConfig cfg = build_topology_config(kind, tier, dual_ep);
+
+    uint64_t h0_override = 0;
+    uint64_t h1_override = 0;
+    const bool has_h0 = parse_optional_heap_mib_env("CV84X6_SIM_HEAP0_MIB", /*allow_zero=*/false, h0_override);
+    const bool has_h1 = parse_optional_heap_mib_env("CV84X6_SIM_HEAP1_MIB", /*allow_zero=*/true, h1_override);
+    if (has_h0 || has_h1) {
+        constexpr uint64_t kHeap0Base = 0x100000000ULL;
+        constexpr uint64_t kHeap1Base = 0x2000000000ULL;
+        for (auto& dev : cfg.devices) {
+            if (has_h0 && !dev.heaps.empty()) {
+                dev.heaps[0].total_bytes = h0_override;
+            }
+            if (has_h1) {
+                auto it = std::find_if(dev.heaps.begin(), dev.heaps.end(),
+                                       [](const VirtualHeapSpec& h) { return h.heap_id == 1u; });
+                if (h1_override == 0ULL) {
+                    if (it != dev.heaps.end()) dev.heaps.erase(it);
+                } else if (it != dev.heaps.end()) {
+                    it->total_bytes = h1_override;
+                } else {
+                    const uint64_t base1 = (dev.heaps.empty() || dev.heaps[0].base_phys_addr + dev.heaps[0].total_bytes <= kHeap1Base)
+                                               ? kHeap1Base
+                                               : (kHeap0Base + dev.heaps[0].total_bytes + kGiB);
+                    dev.heaps.push_back(VirtualHeapSpec{1u, base1, h1_override});
+                }
+            }
+        }
+    }
+    return cfg;
 }
 
 VirtualC2cIniDir::~VirtualC2cIniDir() {

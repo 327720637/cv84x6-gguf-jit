@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build the clean-room 22-symbol link-only libbmlib.so.0 ABI stub for
+# Build the clean-room 25-symbol link-only libbmlib.so.0 ABI stub for
 # hardware-free AArch64 CI cross-compilation and QEMU dlopen verification.
 #
 # Output layout matches CV84X6_SOPHON_DIR:
@@ -17,7 +17,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
-Build the 22-symbol link-only libbmlib.so.0 ABI stub.
+Build the 25-symbol link-only libbmlib.so.0 ABI stub.
 
 Options:
   --out-dir DIR   Output prefix directory (default: ${OUT_DIR})
@@ -78,7 +78,7 @@ fi
 "${CC}" "${CFLAGS[@]}" "${SOURCE}" -o "${OUT_DIR}/lib/libbmlib.so.0"
 ln -sfn libbmlib.so.0 "${OUT_DIR}/lib/libbmlib.so"
 
-# Verify SONAME and exact 22-symbol export set against allowed_bmlib_symbols.txt
+# Verify SONAME and exact 25-symbol export set against allowed_bmlib_symbols.txt
 SONAME="$(readelf -d "${OUT_DIR}/lib/libbmlib.so.0" | sed -nE 's/.*\(SONAME\).*Library soname: \[([^]]+)\].*/\1/p')"
 [ "${SONAME}" = "libbmlib.so.0" ] || die "Unexpected SONAME '${SONAME}' (expected libbmlib.so.0)"
 
