@@ -1,15 +1,33 @@
 #include "cv84x6/jit_loop.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 namespace cv84x6 {
 
 namespace {
+
+template <typename Fn>
+inline void run_for_cores(uint32_t num_cores, bool parallel, Fn&& fn) {
+    if (!parallel || num_cores <= 1u) {
+        for (uint32_t c = 0; c < num_cores; ++c) fn(c);
+        return;
+    }
+    std::array<std::thread, kCoreNum> workers;
+    for (uint32_t c = 1; c < num_cores; ++c) {
+        workers[c] = std::thread([&fn, c]() { fn(c); });
+    }
+    fn(0);
+    for (uint32_t c = 1; c < num_cores; ++c) {
+        workers[c].join();
+    }
+}
 
 inline uint32_t align64(uint32_t v) { return align_up(v, 64u); }
 
@@ -1384,6 +1402,12 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
     const uint32_t B_kv = 64u;
     const uint32_t B_q = std::min<uint32_t>(kNpuNum, n_tps);
     const uint32_t num_kv_blocks = kv_bucket / B_kv;
+    const uint32_t B_rb = 256u;
+    const bool use_rel_tbl_hoist =
+        (cfg.offset_rel_tbl_scratch != UINT64_MAX) &&
+        (cfg.rel_tbl_core_stride_b >= static_cast<uint64_t>(B_q) * cfg.rel_bins * 4ULL) &&
+        (num_kv_blocks >= 2u) &&
+        (cfg.rel_bins <= 2048u);
 
     // LMEM layout (~24 KiB/lane for D=128, B_q=16, B_kv=64, R=16)
     uint32_t cur = 0;
@@ -1398,15 +1422,22 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
         alloc(lmem_tensor_bytes(B_kv, D, TiuPrec::Bf16)),
     };
     const uint32_t r_bf_addr = alloc(lmem_tensor_bytes(B_q, R, TiuPrec::Bf16));
-    const uint32_t r_f32_addr = alloc(lmem_tensor_bytes(B_q, R, TiuPrec::Fp32));
+    const uint32_t r_f32_addr = use_rel_tbl_hoist ? 0u : alloc(lmem_tensor_bytes(B_q, R, TiuPrec::Fp32));
     const uint32_t sink_bf_addr = alloc(lmem_tensor_bytes(B_q, 1u, TiuPrec::Bf16));
     const uint32_t sink_f32_addr = alloc(lmem_tensor_bytes(B_q, 1u, TiuPrec::Fp32));
+    const uint32_t rel_bias_tbl_bf_addr =
+        use_rel_tbl_hoist ? alloc(lmem_tensor_bytes(cfg.rel_bins, R, TiuPrec::Bf16)) : 0u;
+    const uint32_t rel_tbl_blk_f32_addr =
+        use_rel_tbl_hoist ? alloc(lmem_tensor_bytes(B_q, std::min(B_rb, cfg.rel_bins), TiuPrec::Fp32)) : 0u;
     const uint32_t rb_bf_addr[2] = {
-        alloc(lmem_tensor_bytes(B_q, B_kv * R, TiuPrec::Bf16)),
-        alloc(lmem_tensor_bytes(B_q, B_kv * R, TiuPrec::Bf16)),
+        use_rel_tbl_hoist ? 0u : alloc(lmem_tensor_bytes(B_q, B_kv * R, TiuPrec::Bf16)),
+        use_rel_tbl_hoist ? 0u : alloc(lmem_tensor_bytes(B_q, B_kv * R, TiuPrec::Bf16)),
     };
-    const uint32_t rb_f32_addr = alloc(lmem_tensor_bytes(B_q, B_kv * R, TiuPrec::Fp32));
-    const uint32_t rb_s_addr = alloc(lmem_tensor_bytes(B_q, B_kv, TiuPrec::Fp32));
+    const uint32_t rb_f32_addr = use_rel_tbl_hoist ? 0u : alloc(lmem_tensor_bytes(B_q, B_kv * R, TiuPrec::Fp32));
+    const uint32_t rb_s_addr[2] = {
+        alloc(lmem_tensor_bytes(B_q, B_kv, TiuPrec::Fp32)),
+        use_rel_tbl_hoist ? alloc(lmem_tensor_bytes(B_q, B_kv, TiuPrec::Fp32)) : 0u,
+    };
     const uint32_t mask_f32_addr = alloc(lmem_tensor_bytes(B_q, B_kv, TiuPrec::Fp32));
     const uint32_t s_f32_addr = alloc(lmem_tensor_bytes(B_q, B_kv, TiuPrec::Fp32));
     const uint32_t p_f32_addr = alloc(lmem_tensor_bytes(B_q, B_kv, TiuPrec::Fp32));
@@ -1440,11 +1471,19 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
                 const uint64_t head_kv_off = static_cast<uint64_t>(kh) * kv_head_stride_b;
                 if (!cfg.kv_write_runs.empty()) {
                     for (const auto& run : cfg.kv_write_runs) {
-                        for (uint32_t off = 0; off < run.tok_len; off += B_q) {
-                            const uint32_t tm = std::min(B_q, run.tok_len - off);
+                        uint32_t off = 0;
+                        while (off < run.tok_len) {
+                            const uint64_t abs_cell = run.cell_offset + off;
+                            const uint64_t strm = (cfg.kv_stream_stride_b > 0ULL) ? (abs_cell / cfg.max_seq) : 0ULL;
+                            const uint64_t loc = (cfg.kv_stream_stride_b > 0ULL) ? (abs_cell % cfg.max_seq) : abs_cell;
+                            uint32_t tm = std::min(B_q, run.tok_len - off);
+                            if (cfg.kv_stream_stride_b > 0ULL) {
+                                tm = std::min<uint32_t>(tm, cfg.max_seq - static_cast<uint32_t>(loc));
+                            }
                             const uint32_t m_abs = run.tok_start + off;
                             const uint64_t src_off = (static_cast<uint64_t>(m_abs) * kv_dim + kh * D) * 2ULL;
-                            const uint64_t dst_off = head_kv_off + (run.cell_offset + off) * D * 2ULL;
+                            const uint64_t dst_off =
+                                strm * cfg.kv_stream_stride_b + head_kv_off + loc * D * 2ULL;
                             st.emit_dma_tensor(make_s2l_2d(tm, D, kv_dim, DmaFormat::Bf16,
                                                            cfg.tag_act, cfg.offset_k + src_off, q_bf_addr));
                             st.emit_dma_tensor(make_l2s_2d(tm, D, D, DmaFormat::Bf16,
@@ -1455,6 +1494,7 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
                             st.emit_dma_tensor(make_l2s_2d(tm, D, D, DmaFormat::Bf16,
                                                            q_bf_addr, cfg.tag_kv_v_write,
                                                            cfg.offset_kv_v + dst_off));
+                            off += tm;
                         }
                     }
                 } else {
@@ -1488,16 +1528,27 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
     }
 
     // Phase B: Double-Buffered Online FlashAttention + Indexed Relative Bias + Zero Sink + Output Gate
-    for (uint32_t c = 0; c < num_cores; ++c) {
+    const uint32_t rb_row_b = align_up(R, prec_eu_elems(TiuPrec::Bf16)) * 2u;
+    run_for_cores(num_cores, /*parallel=*/(M >= 32u), [&](uint32_t c) {
         auto& st = cmd_buf.core(c);
+        if (use_rel_tbl_hoist && !core_q_heads[c].empty()) {
+            st.emit_dma_tensor(make_s2l_2d(cfg.rel_bins, R, R, DmaFormat::Bf16,
+                                           cfg.tag_aux, cfg.offset_rel_bias_bf16, rel_bias_tbl_bf_addr));
+        }
+        const uint64_t core_rel_tbl_off =
+            use_rel_tbl_hoist ? (cfg.offset_rel_tbl_scratch + static_cast<uint64_t>(c) * cfg.rel_tbl_core_stride_b)
+                              : 0ULL;
+
         for (uint32_t s = 0; s < n_streams; ++s) {
             const uint8_t kr_tag = cfg.per_stream_kv_read ? cfg.kv_read_k_tags[s] : cfg.tag_kv_k_read;
             const uint8_t vr_tag = cfg.per_stream_kv_read ? cfg.kv_read_v_tags[s] : cfg.tag_kv_v_read;
             const uint32_t stream_tok_base = s * n_tps;
+            const uint64_t stream_kv_base =
+                cfg.kv_read_base_off + static_cast<uint64_t>(s) * cfg.kv_read_stream_stride_b;
 
             for (uint32_t qh : core_q_heads[c]) {
                 const uint32_t kh = qh / gqa_ratio;
-                const uint64_t head_kv_off = static_cast<uint64_t>(kh) * kv_head_stride_b;
+                const uint64_t head_kv_off = stream_kv_base + static_cast<uint64_t>(kh) * kv_head_stride_b;
 
                 for (uint32_t q_off = 0; q_off < n_tps; q_off += B_q) {
                     const uint32_t cur_bq = std::min(B_q, n_tps - q_off);
@@ -1513,10 +1564,26 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
                                                    cfg.tag_act, cfg.offset_q + q_in_off, q_bf_addr));
                     st.emit_dma_tensor(make_s2l_2d(cur_bq, R, r_dim, DmaFormat::Bf16,
                                                    cfg.tag_act, cfg.offset_r + r_in_off, r_bf_addr));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, R, r_f32_addr, r_bf_addr);
                     st.emit_dma_tensor(make_s2l_2d(cur_bq, 1u, sk_stride, DmaFormat::Bf16,
                                                    cfg.tag_act, cfg.offset_sink_proj + sk_in_off, sink_bf_addr));
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, 1u, sink_f32_addr, sink_bf_addr);
+
+                    if (use_rel_tbl_hoist) {
+                        // Precompute S_rel[cur_bq, rel_bins] = R @ rel_bias^T - sink_proj once per (qh, q_tile)
+                        for (uint32_t rb0 = 0; rb0 < cfg.rel_bins; rb0 += B_rb) {
+                            const uint32_t tb = std::min(B_rb, cfg.rel_bins - rb0);
+                            const uint32_t tbl_sub = rel_bias_tbl_bf_addr + (rb0 / kNpuNum) * rb_row_b;
+                            st.emit_mm2(make_mm2(Mm2EuType::NT, cur_bq, tb, tb, R,
+                                                 r_bf_addr, tbl_sub, rel_tbl_blk_f32_addr, TiuPrec::Fp32));
+                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, tb,
+                                            rel_tbl_blk_f32_addr, rel_tbl_blk_f32_addr, sink_f32_addr);
+                            st.emit_dma_tensor(make_l2s_2d(cur_bq, tb, cfg.rel_bins, DmaFormat::Fp32,
+                                                           rel_tbl_blk_f32_addr, cfg.tag_act,
+                                                           core_rel_tbl_off + static_cast<uint64_t>(rb0) * 4ULL));
+                        }
+                    } else {
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, R, r_f32_addr, r_bf_addr);
+                    }
 
                     auto load_kv_rb_blk = [&](uint32_t blk) {
                         const uint32_t slot = blk & 1u;
@@ -1526,30 +1593,53 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
                         st.emit_dma_tensor(make_s2l_2d(B_kv, D, D, DmaFormat::Bf16,
                                                        vr_tag, cfg.offset_kv_v + kv_blk_off, v_blk_bf[slot]));
 
-                        // Gather rel_bias_bf16[bias_idxs[m_abs..+cur_bq, blk*B_kv..+B_kv], 0..R-1] -> rb_bf_addr[slot]
-                        DmaGatherDesc gd;
-                        gd.stride_enable = 1;
-                        gd.src_data_format = DmaFormat::Bf16;
-                        gd.src_csize = 1;
-                        gd.src_hsize = cfg.rel_bins;
-                        gd.src_wsize = static_cast<uint16_t>(R);
-                        gd.src_cstride = cfg.rel_bins * R;
-                        gd.src_hstride = static_cast<uint16_t>(R);
-                        gd.dst_csize = cur_bq;
-                        gd.dst_hsize = B_kv;
-                        gd.dst_wsize = static_cast<uint16_t>(R);
-                        gd.dst_cstride = B_kv * R;
-                        gd.dst_hstride = static_cast<uint16_t>(R);
-                        gd.index_csize = cur_bq;
-                        gd.index_hsize = B_kv;
-                        gd.index_cstride = kv_bucket;
-                        gd.src_addr = make_tagged_addr(cfg.tag_aux, cfg.offset_rel_bias_bf16);
-                        gd.dst_addr = make_lmem_dma_addr(rb_bf_addr[slot]);
-                        gd.index_addr = make_tagged_addr(
-                            cfg.tag_dyn,
-                            cfg.offset_bias_idxs +
-                                (static_cast<uint64_t>(m_abs) * kv_bucket + static_cast<uint64_t>(blk) * B_kv) * 4ULL);
-                        st.emit_dma_gather(gd);
+                        const uint64_t idx_off = cfg.offset_bias_idxs +
+                            (static_cast<uint64_t>(m_abs) * kv_bucket + static_cast<uint64_t>(blk) * B_kv) * 4ULL;
+                        if (use_rel_tbl_hoist) {
+                            // Gather scalar precomputed bias [cur_bq, B_kv] FP32 directly into rb_s_addr[slot]
+                            DmaGatherDesc gd;
+                            gd.stride_enable = 1;
+                            gd.src_data_format = DmaFormat::Fp32;
+                            gd.src_csize = cur_bq;
+                            gd.src_hsize = cfg.rel_bins;
+                            gd.src_wsize = 1;
+                            gd.src_cstride = cfg.rel_bins;
+                            gd.src_hstride = 1;
+                            gd.dst_csize = cur_bq;
+                            gd.dst_hsize = B_kv;
+                            gd.dst_wsize = 1;
+                            gd.dst_cstride = B_kv;
+                            gd.dst_hstride = 1;
+                            gd.index_csize = cur_bq;
+                            gd.index_hsize = B_kv;
+                            gd.index_cstride = kv_bucket;
+                            gd.src_addr = make_tagged_addr(cfg.tag_act, core_rel_tbl_off);
+                            gd.dst_addr = make_lmem_dma_addr(rb_s_addr[slot]);
+                            gd.index_addr = make_tagged_addr(cfg.tag_dyn, idx_off);
+                            st.emit_dma_gather(gd);
+                        } else {
+                            // Gather rel_bias_bf16[bias_idxs[m_abs..+cur_bq, blk*B_kv..+B_kv], 0..R-1] -> rb_bf_addr[slot]
+                            DmaGatherDesc gd;
+                            gd.stride_enable = 1;
+                            gd.src_data_format = DmaFormat::Bf16;
+                            gd.src_csize = 1;
+                            gd.src_hsize = cfg.rel_bins;
+                            gd.src_wsize = static_cast<uint16_t>(R);
+                            gd.src_cstride = cfg.rel_bins * R;
+                            gd.src_hstride = static_cast<uint16_t>(R);
+                            gd.dst_csize = cur_bq;
+                            gd.dst_hsize = B_kv;
+                            gd.dst_wsize = static_cast<uint16_t>(R);
+                            gd.dst_cstride = B_kv * R;
+                            gd.dst_hstride = static_cast<uint16_t>(R);
+                            gd.index_csize = cur_bq;
+                            gd.index_hsize = B_kv;
+                            gd.index_cstride = kv_bucket;
+                            gd.src_addr = make_tagged_addr(cfg.tag_aux, cfg.offset_rel_bias_bf16);
+                            gd.dst_addr = make_lmem_dma_addr(rb_bf_addr[slot]);
+                            gd.index_addr = make_tagged_addr(cfg.tag_dyn, idx_off);
+                            st.emit_dma_gather(gd);
+                        }
                     };
 
                     load_kv_rb_blk(0u);
@@ -1574,84 +1664,89 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
                         emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, B_kv,
                                     s_f32_addr, s_f32_addr, mask_f32_addr);
 
-                        // Relative bias: dot(R[cur_bq, R], rb_bf[cur_bq, B_kv, R]) - sink_proj[cur_bq, 1]
-                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, B_kv * R,
-                                     rb_f32_addr, rb_bf_addr[slot]);
-                        {
-                            ArDesc mul;
-                            mul.tsk_eu_typ = ArEuType::Mul;
-                            mul.tsk_opd_num = 2;
-                            mul.opt_res0_prec = TiuPrec::Fp32;
-                            mul.opt_opd0_prec = TiuPrec::Fp32;
-                            mul.opt_opd1_prec = TiuPrec::Fp32;
-                            mul.short_res0_str = ShortStride::UserStride;
-                            mul.short_opd0_str = ShortStride::UserStride;
-                            mul.short_opd1_str = ShortStride::UserStride;
-                            mul.res0_n = 1;
-                            mul.res0_c = static_cast<uint16_t>(cur_bq);
-                            mul.res0_h = static_cast<uint16_t>(B_kv);
-                            mul.res0_w = static_cast<uint16_t>(R);
-                            mul.res0_c_str = B_kv * R;
-                            mul.res0_h_str = R;
-                            mul.res0_w_str = 1;
-                            mul.opd0_c_str = B_kv * R;
-                            mul.opd0_h_str = R;
-                            mul.opd0_w_str = 1;
-                            mul.opd1_c_str = align_up(R, prec_eu_elems(TiuPrec::Fp32));
-                            mul.opd1_h_str = 0;
-                            mul.opd1_w_str = 1;
-                            mul.res0_addr = rb_f32_addr;
-                            mul.opd0_addr = rb_f32_addr;
-                            mul.opd1_addr = r_f32_addr;
-                            st.emit_ar(mul);
-                        }
-                        // Sum over R along inner stride: rb_s[q, b] = sum_{r=0}^{R-1} rb_f32[q, b, r]
-                        for (uint32_t r = 0; r < R; ++r) {
-                            if (r == 0u) {
-                                ArDesc cp;
-                                cp.tsk_eu_typ = ArEuType::Copy;
-                                cp.tsk_opd_num = 1;
-                                cp.opt_res0_prec = TiuPrec::Fp32;
-                                cp.opt_opd0_prec = TiuPrec::Fp32;
-                                cp.short_res0_str = ShortStride::AlignEu;
-                                cp.short_opd0_str = ShortStride::UserStride;
-                                cp.res0_n = 1;
-                                cp.res0_c = static_cast<uint16_t>(cur_bq);
-                                cp.res0_h = 1;
-                                cp.res0_w = static_cast<uint16_t>(B_kv);
-                                cp.opd0_c_str = B_kv * R;
-                                cp.opd0_h_str = 0;
-                                cp.opd0_w_str = R;
-                                cp.res0_addr = rb_s_addr;
-                                cp.opd0_addr = rb_f32_addr;
-                                st.emit_ar(cp);
-                            } else {
-                                ArDesc add;
-                                add.tsk_eu_typ = ArEuType::Add;
-                                add.tsk_opd_num = 2;
-                                add.opt_res0_prec = TiuPrec::Fp32;
-                                add.opt_opd0_prec = TiuPrec::Fp32;
-                                add.opt_opd1_prec = TiuPrec::Fp32;
-                                add.short_res0_str = ShortStride::AlignEu;
-                                add.short_opd0_str = ShortStride::AlignEu;
-                                add.short_opd1_str = ShortStride::UserStride;
-                                add.res0_n = 1;
-                                add.res0_c = static_cast<uint16_t>(cur_bq);
-                                add.res0_h = 1;
-                                add.res0_w = static_cast<uint16_t>(B_kv);
-                                add.opd1_c_str = B_kv * R;
-                                add.opd1_h_str = 0;
-                                add.opd1_w_str = R;
-                                add.res0_addr = rb_s_addr;
-                                add.opd0_addr = rb_s_addr;
-                                add.opd1_addr = rb_f32_addr + r * 4u;
-                                st.emit_ar(add);
+                        if (use_rel_tbl_hoist) {
+                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, B_kv,
+                                        s_f32_addr, s_f32_addr, rb_s_addr[slot]);
+                        } else {
+                            // Relative bias: dot(R[cur_bq, R], rb_bf[cur_bq, B_kv, R]) - sink_proj[cur_bq, 1]
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, B_kv * R,
+                                         rb_f32_addr, rb_bf_addr[slot]);
+                            {
+                                ArDesc mul;
+                                mul.tsk_eu_typ = ArEuType::Mul;
+                                mul.tsk_opd_num = 2;
+                                mul.opt_res0_prec = TiuPrec::Fp32;
+                                mul.opt_opd0_prec = TiuPrec::Fp32;
+                                mul.opt_opd1_prec = TiuPrec::Fp32;
+                                mul.short_res0_str = ShortStride::UserStride;
+                                mul.short_opd0_str = ShortStride::UserStride;
+                                mul.short_opd1_str = ShortStride::UserStride;
+                                mul.res0_n = 1;
+                                mul.res0_c = static_cast<uint16_t>(cur_bq);
+                                mul.res0_h = static_cast<uint16_t>(B_kv);
+                                mul.res0_w = static_cast<uint16_t>(R);
+                                mul.res0_c_str = B_kv * R;
+                                mul.res0_h_str = R;
+                                mul.res0_w_str = 1;
+                                mul.opd0_c_str = B_kv * R;
+                                mul.opd0_h_str = R;
+                                mul.opd0_w_str = 1;
+                                mul.opd1_c_str = align_up(R, prec_eu_elems(TiuPrec::Fp32));
+                                mul.opd1_h_str = 0;
+                                mul.opd1_w_str = 1;
+                                mul.res0_addr = rb_f32_addr;
+                                mul.opd0_addr = rb_f32_addr;
+                                mul.opd1_addr = r_f32_addr;
+                                st.emit_ar(mul);
                             }
+                            // Sum over R along inner stride: rb_s[q, b] = sum_{r=0}^{R-1} rb_f32[q, b, r]
+                            for (uint32_t r = 0; r < R; ++r) {
+                                if (r == 0u) {
+                                    ArDesc cp;
+                                    cp.tsk_eu_typ = ArEuType::Copy;
+                                    cp.tsk_opd_num = 1;
+                                    cp.opt_res0_prec = TiuPrec::Fp32;
+                                    cp.opt_opd0_prec = TiuPrec::Fp32;
+                                    cp.short_res0_str = ShortStride::AlignEu;
+                                    cp.short_opd0_str = ShortStride::UserStride;
+                                    cp.res0_n = 1;
+                                    cp.res0_c = static_cast<uint16_t>(cur_bq);
+                                    cp.res0_h = 1;
+                                    cp.res0_w = static_cast<uint16_t>(B_kv);
+                                    cp.opd0_c_str = B_kv * R;
+                                    cp.opd0_h_str = 0;
+                                    cp.opd0_w_str = R;
+                                    cp.res0_addr = rb_s_addr[0];
+                                    cp.opd0_addr = rb_f32_addr;
+                                    st.emit_ar(cp);
+                                } else {
+                                    ArDesc add;
+                                    add.tsk_eu_typ = ArEuType::Add;
+                                    add.tsk_opd_num = 2;
+                                    add.opt_res0_prec = TiuPrec::Fp32;
+                                    add.opt_opd0_prec = TiuPrec::Fp32;
+                                    add.opt_opd1_prec = TiuPrec::Fp32;
+                                    add.short_res0_str = ShortStride::AlignEu;
+                                    add.short_opd0_str = ShortStride::AlignEu;
+                                    add.short_opd1_str = ShortStride::UserStride;
+                                    add.res0_n = 1;
+                                    add.res0_c = static_cast<uint16_t>(cur_bq);
+                                    add.res0_h = 1;
+                                    add.res0_w = static_cast<uint16_t>(B_kv);
+                                    add.opd1_c_str = B_kv * R;
+                                    add.opd1_h_str = 0;
+                                    add.opd1_w_str = R;
+                                    add.res0_addr = rb_s_addr[0];
+                                    add.opd0_addr = rb_s_addr[0];
+                                    add.opd1_addr = rb_f32_addr + r * 4u;
+                                    st.emit_ar(add);
+                                }
+                            }
+                            emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, B_kv,
+                                            rb_s_addr[0], rb_s_addr[0], sink_f32_addr);
+                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, B_kv,
+                                        s_f32_addr, s_f32_addr, rb_s_addr[0]);
                         }
-                        emit_ar_bcast_w(st, ArEuType::Sub, TiuPrec::Fp32, cur_bq, B_kv,
-                                        rb_s_addr, rb_s_addr, sink_f32_addr);
-                        emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_bq, B_kv,
-                                    s_f32_addr, s_f32_addr, rb_s_addr);
 
                         // Online FlashAttention update
                         const uint32_t prev_max = (blk & 1u) ? m_new_addr : m_prev_addr;
@@ -1731,7 +1826,7 @@ uint32_t emit_rel_bias_fa_4core(MultiCoreCmdBuffer& cmd_buf, const RelBiasFaConf
                 }
             }
         }
-    }
+    });
 
     if (cfg.emit_end_barrier) {
         cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
@@ -2414,8 +2509,8 @@ uint32_t emit_situ_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         };
 
         struct NTile { uint32_t n_abs, tn; };
-        for (uint32_t c = 0; c < num_cores; ++c) {
-            if (exp_n_len[c] == 0) continue;
+        run_for_cores(num_cores, /*parallel=*/(M >= 32u), [&](uint32_t c) {
+            if (exp_n_len[c] == 0) return;
             auto& st = cmd_buf.core(c);
             std::vector<NTile> n_tiles;
             {
@@ -2499,7 +2594,7 @@ uint32_t emit_situ_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
                     }
                 }
             }
-        }
+        });
         cmd_buf.emit_all_cores_barrier(msg++);
     }
 
@@ -2617,8 +2712,8 @@ uint32_t emit_situ_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         };
 
         struct HTile { uint32_t h_abs, tn; };
-        for (uint32_t c = 0; c < num_cores; ++c) {
-            if (h_len[c] == 0) continue;
+        run_for_cores(num_cores, /*parallel=*/(M >= 32u), [&](uint32_t c) {
+            if (h_len[c] == 0) return;
             auto& st = cmd_buf.core(c);
             std::vector<HTile> h_tiles;
             {
@@ -2688,7 +2783,7 @@ uint32_t emit_situ_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
                     }
                 }
             }
-        }
+        });
         cmd_buf.emit_all_cores_barrier(msg++);
     }
 
@@ -2709,8 +2804,8 @@ uint32_t emit_situ_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t wt_bc = alloc(lmem_tensor_bytes(kNpuNum, top_k, TiuPrec::Fp32));
         peak_lmem = std::max(peak_lmem, cur);
 
-        for (uint32_t c = 0; c < num_cores; ++c) {
-            if (m_len[c] == 0) continue;
+        run_for_cores(num_cores, /*parallel=*/(M >= 32u), [&](uint32_t c) {
+            if (m_len[c] == 0) return;
             auto& st = cmd_buf.core(c);
             for (uint32_t lm = 0; lm < m_len[c]; ++lm) {
                 const uint32_t m = m_start[c] + lm;
@@ -2758,7 +2853,7 @@ uint32_t emit_situ_moe_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
                     1u, w_lane, H, DmaFormat::Bf16,
                     bf_addr, cfg.tag_act, cfg.offset_out + static_cast<uint64_t>(m) * H * 2ULL));
             }
-        }
+        });
     }
 
     if (cfg.emit_end_barrier) {

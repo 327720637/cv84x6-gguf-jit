@@ -634,59 +634,204 @@ void test_rel_bias_fa() {
         }
     }
 
-    std::vector<uint16_t> first_out;
-    for (uint32_t nc : {1u, 2u, 4u}) {
-        MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
-        RelBiasFaConfig cfg;
-        cfg.M = M; cfg.n_streams = 1;
-        cfg.kv_bucket = kv_bucket; cfg.max_seq = max_seq;
-        cfg.n_heads = Hq; cfg.n_kv_heads = Hkv; cfg.head_dim = D;
-        cfg.n_rel = R; cfg.rel_bins = rel_bins;
-        cfg.has_zero_sink = true; cfg.has_output_gate = true;
-        cfg.write_kv_cache = true;
-        cfg.kv_write_runs.push_back(KvWriteRun{0, M, past});
-        cfg.tag_act = 4;
-        cfg.offset_q = 0;
-        cfg.offset_k = 4096;
-        cfg.offset_v = 8192;
-        cfg.offset_r = 12288;
-        cfg.offset_sink_proj = 16384;
-        cfg.offset_attn_gate = 20480;
-        cfg.offset_out = 24576;
-        cfg.tag_aux = 13; cfg.offset_rel_bias_bf16 = 0;
-        cfg.tag_kv_k_read = 5; cfg.tag_kv_v_read = 6;
-        cfg.tag_kv_k_write = 5; cfg.tag_kv_v_write = 6;
-        cfg.tag_dyn = 10; cfg.offset_attn_mask = 0; cfg.offset_bias_idxs = 4096;
-        emit_rel_bias_fa_4core(cmd, cfg);
+    for (bool hoist : {false, true}) {
+        std::vector<uint16_t> first_out;
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            RelBiasFaConfig cfg;
+            cfg.M = M; cfg.n_streams = 1;
+            cfg.kv_bucket = kv_bucket; cfg.max_seq = max_seq;
+            cfg.n_heads = Hq; cfg.n_kv_heads = Hkv; cfg.head_dim = D;
+            cfg.n_rel = R; cfg.rel_bins = rel_bins;
+            cfg.has_zero_sink = true; cfg.has_output_gate = true;
+            cfg.write_kv_cache = true;
+            cfg.kv_write_runs.push_back(KvWriteRun{0, M, past});
+            cfg.tag_act = 4;
+            cfg.offset_q = 0;
+            cfg.offset_k = 4096;
+            cfg.offset_v = 8192;
+            cfg.offset_r = 12288;
+            cfg.offset_sink_proj = 16384;
+            cfg.offset_attn_gate = 20480;
+            cfg.offset_out = 24576;
+            if (hoist) {
+                cfg.offset_rel_tbl_scratch = 32768;
+                cfg.rel_tbl_core_stride_b = 4096;
+            }
+            cfg.tag_aux = 13; cfg.offset_rel_bias_bf16 = 0;
+            cfg.tag_kv_k_read = 5; cfg.tag_kv_v_read = 6;
+            cfg.tag_kv_k_write = 5; cfg.tag_kv_v_write = 6;
+            cfg.tag_dyn = 10; cfg.offset_attn_mask = 0; cfg.offset_bias_idxs = 4096;
+            emit_rel_bias_fa_4core(cmd, cfg);
 
-        IsaEmulator emu;
-        emu.alloc_region(4, 32768, true, true);
-        emu.write_region(4, 0, q_bf.data(), q_bf.size() * 2);
-        emu.write_region(4, 4096, k_bf.data(), k_bf.size() * 2);
-        emu.write_region(4, 8192, v_bf.data(), v_bf.size() * 2);
-        emu.write_region(4, 12288, r_bf.data(), r_bf.size() * 2);
-        emu.write_region(4, 16384, sink_bf.data(), sink_bf.size() * 2);
-        emu.write_region(4, 20480, gate_bf.data(), gate_bf.size() * 2);
-        emu.alloc_region(13, 8192, false, true);
-        emu.write_region(13, 0, rb_tbl_bf.data(), rb_tbl_bf.size() * 2);
-        emu.alloc_region(5, kv_k_bf.size() * 2, true, true);
-        emu.write_region(5, 0, kv_k_bf.data(), kv_k_bf.size() * 2);
-        emu.alloc_region(6, kv_v_bf.size() * 2, true, true);
-        emu.write_region(6, 0, kv_v_bf.data(), kv_v_bf.size() * 2);
-        emu.alloc_region(10, 8192, false, true);
-        emu.write_region(10, 0, mask.data(), mask.size() * 4);
-        emu.write_region(10, 4096, bias_idxs.data(), bias_idxs.size() * 4);
+            IsaEmulator emu;
+            emu.alloc_region(4, 65536, true, true);
+            emu.write_region(4, 0, q_bf.data(), q_bf.size() * 2);
+            emu.write_region(4, 4096, k_bf.data(), k_bf.size() * 2);
+            emu.write_region(4, 8192, v_bf.data(), v_bf.size() * 2);
+            emu.write_region(4, 12288, r_bf.data(), r_bf.size() * 2);
+            emu.write_region(4, 16384, sink_bf.data(), sink_bf.size() * 2);
+            emu.write_region(4, 20480, gate_bf.data(), gate_bf.size() * 2);
+            emu.alloc_region(13, 8192, false, true);
+            emu.write_region(13, 0, rb_tbl_bf.data(), rb_tbl_bf.size() * 2);
+            emu.alloc_region(5, kv_k_bf.size() * 2, true, true);
+            emu.write_region(5, 0, kv_k_bf.data(), kv_k_bf.size() * 2);
+            emu.alloc_region(6, kv_v_bf.size() * 2, true, true);
+            emu.write_region(6, 0, kv_v_bf.data(), kv_v_bf.size() * 2);
+            emu.alloc_region(10, 8192, false, true);
+            emu.write_region(10, 0, mask.data(), mask.size() * 4);
+            emu.write_region(10, 4096, bias_idxs.data(), bias_idxs.size() * 4);
 
-        std::string lbl = "RelBiasFA_" + std::to_string(nc) + "core";
-        verify_and_exec(cmd, emu, lbl.c_str());
+            std::string lbl = std::string(hoist ? "RelBiasFA_Hoist_" : "RelBiasFA_") + std::to_string(nc) + "core";
+            verify_and_exec(cmd, emu, lbl.c_str());
 
-        std::vector<uint16_t> out_bf(M * Hq * D);
-        emu.read_region(4, 24576, out_bf.data(), out_bf.size() * 2);
-        check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref_out), 0.9995, 0.03f);
-        if (first_out.empty()) first_out = out_bf;
-        else if (first_out != out_bf) {
-            std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
-            std::exit(1);
+            std::vector<uint16_t> out_bf(M * Hq * D);
+            emu.read_region(4, 24576, out_bf.data(), out_bf.size() * 2);
+            check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref_out), 0.9995, 0.03f);
+            if (first_out.empty()) first_out = out_bf;
+            else if (first_out != out_bf) {
+                std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                std::exit(1);
+            }
+        }
+    }
+
+    // Multi-stream non-unified KV cache test (n_streams=2, n_kv_streams=2, stream-isolated write & read)
+    {
+        const uint32_t NS = 2, n_tps = 2, M2 = NS * n_tps;
+        const uint32_t ms2 = 128, kb2 = 128;
+        const uint64_t stream_b = static_cast<uint64_t>(Hkv) * ms2 * D * 2ULL;
+        auto q2 = to_bf16_vec(gen(M2 * Hq * D));
+        auto k2 = to_bf16_vec(gen(M2 * Hkv * D));
+        auto v2 = to_bf16_vec(gen(M2 * Hkv * D));
+        auto r2 = to_bf16_vec(gen(M2 * Hq * R));
+        auto sk2 = to_bf16_vec(gen(M2 * Hq));
+        auto g2 = to_bf16_vec(gen(M2 * Hq * D));
+        auto kv_k2 = to_bf16_vec(gen(NS * Hkv * ms2 * D));
+        auto kv_v2 = to_bf16_vec(gen(NS * Hkv * ms2 * D));
+
+        const uint32_t past_s[2] = {10u, 70u};
+        std::vector<float> mask2(M2 * kb2, -1e9f);
+        std::vector<uint32_t> bidx2(M2 * kb2, rel_bins - 1);
+        auto kv_k2_ref = kv_k2;
+        auto kv_v2_ref = kv_v2;
+        for (uint32_t s = 0; s < NS; ++s) {
+            for (uint32_t t = 0; t < n_tps; ++t) {
+                const uint32_t m = s * n_tps + t;
+                const uint32_t q_pos = past_s[s] + t;
+                for (uint32_t p = 0; p <= q_pos; ++p) {
+                    mask2[m * kb2 + p] = 0.0f;
+                    bidx2[m * kb2 + p] = std::min<uint32_t>(q_pos - p, rel_bins - 2);
+                }
+                for (uint32_t kh = 0; kh < Hkv; ++kh) {
+                    for (uint32_t d = 0; d < D; ++d) {
+                        const size_t idx = ((s * Hkv + kh) * ms2 + q_pos) * D + d;
+                        kv_k2_ref[idx] = k2[(m * Hkv + kh) * D + d];
+                        kv_v2_ref[idx] = v2[(m * Hkv + kh) * D + d];
+                    }
+                }
+            }
+        }
+        auto q2f = from_bf16_vec(q2), r2f = from_bf16_vec(r2), sk2f = from_bf16_vec(sk2);
+        auto g2f = from_bf16_vec(g2), kk2f = from_bf16_vec(kv_k2_ref), kv2f = from_bf16_vec(kv_v2_ref);
+        std::vector<float> ref2(M2 * Hq * D, 0.0f);
+        for (uint32_t s = 0; s < NS; ++s) {
+            for (uint32_t t = 0; t < n_tps; ++t) {
+                const uint32_t m = s * n_tps + t;
+                for (uint32_t qh = 0; qh < Hq; ++qh) {
+                    const uint32_t kh = qh / gqa;
+                    std::vector<float> logits(kb2);
+                    float mx = 0.0f;
+                    for (uint32_t p = 0; p < kb2; ++p) {
+                        double qk = 0.0;
+                        for (uint32_t d = 0; d < D; ++d) {
+                            qk += static_cast<double>(q2f[(m * Hq + qh) * D + d]) *
+                                  kk2f[((s * Hkv + kh) * ms2 + p) * D + d];
+                        }
+                        double rb = 0.0;
+                        const uint32_t bi = bidx2[m * kb2 + p];
+                        for (uint32_t r = 0; r < R; ++r) {
+                            rb += static_cast<double>(r2f[(m * Hq + qh) * R + r]) * rb_f[bi * R + r];
+                        }
+                        logits[p] = static_cast<float>(qk) * sc + mask2[m * kb2 + p] +
+                                    static_cast<float>(rb) - sk2f[m * Hq + qh];
+                        mx = std::max(mx, logits[p]);
+                    }
+                    double sum = std::exp(0.0 - mx);
+                    std::vector<float> probs(kb2);
+                    for (uint32_t p = 0; p < kb2; ++p) { probs[p] = std::exp(logits[p] - mx); sum += probs[p]; }
+                    for (uint32_t d = 0; d < D; ++d) {
+                        double o = 0.0;
+                        for (uint32_t p = 0; p < kb2; ++p) {
+                            o += (probs[p] / sum) * kv2f[((s * Hkv + kh) * ms2 + p) * D + d];
+                        }
+                        float g = g2f[(m * Hq + qh) * D + d];
+                        ref2[(m * Hq + qh) * D + d] = static_cast<float>(o) / (1.0f + std::exp(-g));
+                    }
+                }
+            }
+        }
+
+        std::vector<uint16_t> ms_first;
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            RelBiasFaConfig cfg;
+            cfg.M = M2; cfg.n_streams = NS;
+            cfg.kv_bucket = kb2; cfg.max_seq = ms2;
+            cfg.n_heads = Hq; cfg.n_kv_heads = Hkv; cfg.head_dim = D;
+            cfg.n_rel = R; cfg.rel_bins = rel_bins;
+            cfg.has_zero_sink = true; cfg.has_output_gate = true;
+            cfg.write_kv_cache = true;
+            cfg.kv_write_runs.push_back(KvWriteRun{0, n_tps, past_s[0]});
+            cfg.kv_write_runs.push_back(KvWriteRun{n_tps, n_tps, ms2 + past_s[1]});
+            cfg.kv_stream_stride_b = stream_b;
+            cfg.kv_read_base_off = 0;
+            cfg.kv_read_stream_stride_b = stream_b;
+            cfg.tag_act = 4;
+            cfg.offset_q = 0;
+            cfg.offset_k = 4096;
+            cfg.offset_v = 8192;
+            cfg.offset_r = 12288;
+            cfg.offset_sink_proj = 16384;
+            cfg.offset_attn_gate = 20480;
+            cfg.offset_out = 24576;
+            cfg.offset_rel_tbl_scratch = 32768;
+            cfg.rel_tbl_core_stride_b = 4096;
+            cfg.tag_aux = 13; cfg.offset_rel_bias_bf16 = 0;
+            cfg.tag_kv_k_read = 5; cfg.tag_kv_v_read = 6;
+            cfg.tag_kv_k_write = 5; cfg.tag_kv_v_write = 6;
+            cfg.tag_dyn = 10; cfg.offset_attn_mask = 0; cfg.offset_bias_idxs = 4096;
+            emit_rel_bias_fa_4core(cmd, cfg);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, 65536, true, true);
+            emu.write_region(4, 0, q2.data(), q2.size() * 2);
+            emu.write_region(4, 4096, k2.data(), k2.size() * 2);
+            emu.write_region(4, 8192, v2.data(), v2.size() * 2);
+            emu.write_region(4, 12288, r2.data(), r2.size() * 2);
+            emu.write_region(4, 16384, sk2.data(), sk2.size() * 2);
+            emu.write_region(4, 20480, g2.data(), g2.size() * 2);
+            emu.alloc_region(13, 8192, false, true);
+            emu.write_region(13, 0, rb_tbl_bf.data(), rb_tbl_bf.size() * 2);
+            emu.alloc_region(5, kv_k2.size() * 2, true, true);
+            emu.write_region(5, 0, kv_k2.data(), kv_k2.size() * 2);
+            emu.alloc_region(6, kv_v2.size() * 2, true, true);
+            emu.write_region(6, 0, kv_v2.data(), kv_v2.size() * 2);
+            emu.alloc_region(10, 8192, false, true);
+            emu.write_region(10, 0, mask2.data(), mask2.size() * 4);
+            emu.write_region(10, 4096, bidx2.data(), bidx2.size() * 4);
+
+            std::string lbl = "RelBiasFA_MultiStream_" + std::to_string(nc) + "core";
+            verify_and_exec(cmd, emu, lbl.c_str());
+
+            std::vector<uint16_t> out_bf(M2 * Hq * D);
+            emu.read_region(4, 24576, out_bf.data(), out_bf.size() * 2);
+            check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref2), 0.9995, 0.03f);
+            if (ms_first.empty()) ms_first = out_bf;
+            else if (ms_first != out_bf) {
+                std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                std::exit(1);
+            }
         }
     }
 }

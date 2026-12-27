@@ -174,6 +174,17 @@ struct RelBiasFaConfig {
     uint8_t tag_kv_v_write = 8;
     uint64_t offset_kv_k = 0;
     uint64_t offset_kv_v = 0;
+    // Non-unified multi-stream KV support (when k_cache->ne[2] > 1):
+    //   - kv_stream_stride_b > 0 splits KvWriteRun::cell_offset into (strm = cell / max_seq, loc = cell % max_seq)
+    //     and writes to strm * kv_stream_stride_b + head_kv_off + loc * head_dim * 2.
+    //   - kv_read_base_off / kv_read_stream_stride_b offset Phase B reads per active FA stream s.
+    uint64_t kv_stream_stride_b = 0;
+    uint64_t kv_read_base_off = 0;
+    uint64_t kv_read_stream_stride_b = 0;
+    // Optional per-core DDR scratch in tag_act for hoisted R @ rel_bias^T - sink precomputation
+    // (requires >= B_q * rel_bins * 4 bytes per core; eliminates inner-loop rel_bias matmul/reduction).
+    uint64_t offset_rel_tbl_scratch = UINT64_MAX;
+    uint64_t rel_tbl_core_stride_b = 0;
 
     uint8_t tag_dyn = 10;
     uint64_t offset_attn_mask = 0; // [M, kv_bucket] F32 (0.0 visible, -1e9 masked)

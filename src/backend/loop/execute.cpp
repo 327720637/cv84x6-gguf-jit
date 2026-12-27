@@ -478,6 +478,8 @@ struct LoopScratch {
     uint64_t gate_buf = 0;
     uint64_t fa_out = 0;
     uint64_t wo_out = 0;
+    uint64_t rel_tbl_scratch = 0;
+    uint64_t rel_tbl_core_stride = 0;
 
     // FFN / MoE temporaries
     uint64_t ffn_mixed = 0;
@@ -516,12 +518,13 @@ LoopScratch plan_loop_scratch(const MatchedLoopGraph& g, uint32_t M, bool is_onc
     s.work_base = off;
 
     uint32_t max_q_dim = 0, max_kv_dim = 0, max_r_dim = 0, max_sink_pad = 0, max_dyn_pad = 0;
-    uint32_t max_rank = 64, max_e = 0, max_k = 0, max_exp = 0;
+    uint32_t max_rank = 64, max_e = 0, max_k = 0, max_exp = 0, max_rel_bins = 0;
     for (const auto& v : g.visits) {
         max_q_dim = std::max(max_q_dim, v.n_heads * v.head_dim);
         max_kv_dim = std::max(max_kv_dim, v.n_kv_heads * v.head_dim);
         max_r_dim = std::max(max_r_dim, v.n_heads * v.n_rel);
         max_sink_pad = std::max(max_sink_pad, align_up(v.n_heads, 16u));
+        max_rel_bins = std::max(max_rel_bins, v.rel_extent + 1u);
         if (v.k_conv.dyn_proj_w) {
             max_dyn_pad = std::max(max_dyn_pad, align_up(v.k_conv.n_dyn_heads * v.k_conv.conv_kernel, 16u));
         }
@@ -555,6 +558,9 @@ LoopScratch plan_loop_scratch(const MatchedLoopGraph& g, uint32_t M, bool is_onc
         s.gate_buf = alloc(a, static_cast<size_t>(M) * max_q_dim * 2u);
         s.fa_out = alloc(a, static_cast<size_t>(M) * max_q_dim * 2u);
         s.wo_out = alloc(a, mh_b);
+        const uint32_t bq_cap = std::min<uint32_t>(kNpuNum, M);
+        s.rel_tbl_core_stride = align_up_sz(static_cast<size_t>(bq_cap) * std::max(1u, max_rel_bins) * sizeof(float), 256u);
+        s.rel_tbl_scratch = alloc(a, static_cast<size_t>(kCoreNum) * s.rel_tbl_core_stride);
         peak = std::max(peak, a);
     }
 
@@ -596,6 +602,8 @@ struct KvDomainInfo {
     const ggml_tensor* kq_mask = nullptr;
     const ggml_tensor* bias_idxs = nullptr;
     uint32_t max_seq = 0;
+    uint32_t n_kv_streams = 1;
+    uint64_t kv_stream_bytes = 0;
     uint32_t n_kv = 0;
     uint32_t kv_bucket = 64;
     uint32_t rel_extent = 0;
@@ -603,7 +611,7 @@ struct KvDomainInfo {
 
     std::vector<KvWriteRun> write_runs;
     bool single_shifted_write = false;
-    uint64_t shifted_write_bytes = 0; // cell0 * head_dim * 2 (multiple of 256 when head_dim % 128 == 0)
+    uint64_t shifted_write_bytes = 0; // strm * kv_stream_bytes + loc * head_dim * 2 (multiple of 256)
 
     uint64_t mask_dyn_off = 0;        // [M, kv_bucket] F32 in rope_mask_ion (Tag 10)
     uint64_t bias_idxs_dyn_off = 0;   // [M, kv_bucket] U32 in rope_mask_ion (Tag 10)
@@ -732,6 +740,8 @@ struct LoopVisitRuntimeBinding {
     uint8_t kv_v_write_tag = 6;
     uint64_t kv_k_off = 0;
     uint64_t kv_v_off = 0;
+    uint64_t kv_read_base_off = 0;
+    uint64_t kv_read_stream_stride_b = 0;
     uint64_t conv_state_base_off = 0;
     uint64_t conv_state_slot_stride = 0;
 };
@@ -936,9 +946,15 @@ void emit_visit_pre_moe(MultiCoreCmdBuffer& cmd, WeightTagTable& wtable,
         fa.write_kv_cache = true;
         if (dom.single_shifted_write) {
             fa.kv_write_runs = {KvWriteRun{0u, M, 0ULL}};
+            fa.kv_stream_stride_b = 0ULL;
         } else {
             fa.kv_write_runs = dom.write_runs;
+            fa.kv_stream_stride_b = dom.kv_stream_bytes;
         }
+        fa.kv_read_base_off = vb.kv_read_base_off;
+        fa.kv_read_stream_stride_b = vb.kv_read_stream_stride_b;
+        fa.offset_rel_tbl_scratch = sc.rel_tbl_scratch;
+        fa.rel_tbl_core_stride_b = sc.rel_tbl_core_stride;
         fa.tag_act = kTagActNeuron;
         fa.offset_q = sc.q_buf;
         fa.offset_k = sc.k_buf;
@@ -1203,6 +1219,8 @@ void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCach
     req.num_cores = nc;
     req.inputs = bindings;
 
+    // Keep dyn_cmd_ion persistently mapped across visits (auto-unmapped on resize or destructor)
+    // to avoid per-visit mmap/munmap + ARM soft page-fault storms during long prefills.
     auto* dst = ctx.opt_mmap_ion ? static_cast<uint8_t*>(cache.dyn_cmd_ion.map()) : nullptr;
     for (uint32_t c = 0; c < nc; ++c) {
         const auto& core = cmd.core(c);
@@ -1227,7 +1245,6 @@ void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCach
             if (core.gdma_size()) cache.dyn_cmd_ion.upload(core.gdma_data(), core.gdma_size(), gdma_off);
         }
     }
-    if (dst) cache.dyn_cmd_ion.unmap();
 
     rt.launch_sync(req);
     ctx.stats.multi_fullnet_launches++;
@@ -1318,10 +1335,20 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
         }
 
         const uint32_t max_seq = static_cast<uint32_t>(v.k_cache->ne[1]);
+        const uint32_t n_kv_streams = static_cast<uint32_t>(std::max<int64_t>(1, v.k_cache->ne[2]));
+        const uint64_t kv_stream_bytes =
+            (n_kv_streams > 1u) ? (static_cast<uint64_t>(v.n_kv_heads) * max_seq * v.head_dim * 2ULL) : 0ULL;
+        vb.kv_read_base_off =
+            (v.k_cache_view && n_kv_streams > 1u && kb->offset_of(v.k_cache_view) >= vb.kv_k_off)
+                ? (kb->offset_of(v.k_cache_view) - vb.kv_k_off)
+                : 0ULL;
+        vb.kv_read_stream_stride_b = (v.fa_n_streams > 1u && n_kv_streams > 1u) ? kv_stream_bytes : 0ULL;
+
         size_t dom_i = domains.size();
         for (size_t di = 0; di < domains.size(); ++di) {
             if (domains[di].k_idxs == v.k_idxs && domains[di].kq_mask == v.kq_mask &&
-                domains[di].bias_idxs == v.bias_idxs && domains[di].max_seq == max_seq) {
+                domains[di].bias_idxs == v.bias_idxs && domains[di].max_seq == max_seq &&
+                domains[di].n_kv_streams == n_kv_streams) {
                 dom_i = di;
                 break;
             }
@@ -1332,6 +1359,8 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             d.kq_mask = v.kq_mask;
             d.bias_idxs = v.bias_idxs;
             d.max_seq = max_seq;
+            d.n_kv_streams = n_kv_streams;
+            d.kv_stream_bytes = kv_stream_bytes;
             d.n_kv = static_cast<uint32_t>(v.kq_mask->ne[0]);
             d.kv_bucket = align_up(std::max(64u, d.n_kv), 64u);
             d.rel_extent = v.rel_extent;
@@ -1343,7 +1372,10 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             }
             for (uint32_t m = 0; m < M; ++m) {
                 const uint64_t cell = static_cast<uint64_t>(ctx.host_kidxs_buf[m]);
-                if (!d.write_runs.empty() &&
+                const bool same_stream =
+                    d.write_runs.empty() || n_kv_streams <= 1u ||
+                    ((d.write_runs.back().cell_offset / max_seq) == (cell / max_seq));
+                if (!d.write_runs.empty() && same_stream &&
                     d.write_runs.back().cell_offset + d.write_runs.back().tok_len == cell &&
                     d.write_runs.back().tok_start + d.write_runs.back().tok_len == m) {
                     d.write_runs.back().tok_len++;
@@ -1352,7 +1384,10 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
                 }
             }
             if (d.write_runs.size() == 1u && d.write_runs[0].tok_start == 0u && d.write_runs[0].tok_len == M) {
-                const uint64_t sh = d.write_runs[0].cell_offset * static_cast<uint64_t>(d.head_dim) * 2ULL;
+                const uint64_t c0 = d.write_runs[0].cell_offset;
+                const uint64_t strm0 = (n_kv_streams > 1u) ? (c0 / max_seq) : 0ULL;
+                const uint64_t loc0 = (n_kv_streams > 1u) ? (c0 % max_seq) : c0;
+                const uint64_t sh = strm0 * kv_stream_bytes + loc0 * static_cast<uint64_t>(d.head_dim) * 2ULL;
                 if ((sh & 255ULL) == 0ULL) {
                     d.single_shifted_write = true;
                     d.shifted_write_bytes = sh;
@@ -1616,7 +1651,8 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
                     seg_start, seg_end, dom0_b, dom1_b,
                     static_cast<uint64_t>(vbinds[seg_start].conv_state_base_off),
                     static_cast<uint64_t>(g.visits[seg_start].conv_rs_head),
-                    0, 0, 0
+                    vbinds[seg_start].kv_read_base_off,
+                    vbinds[seg_start].kv_read_stream_stride_b, 0
                 };
                 auto prog = get_or_build(key, emit_seg);
                 launch_program(ctx, rt, *prog, base_bindings);
