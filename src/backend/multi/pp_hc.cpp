@@ -62,7 +62,7 @@ HcChunkContext slice_hc_chunk(const MatchedLlmGraph& stage_g,
                         static_cast<size_t>(stage_g.hidden_size) * sizeof(uint16_t));
         }
     }
-    if (!full_ple_bf16.empty() && ple_emb_dim > 0u) {
+    if (stage_g.has_ple && !full_ple_bf16.empty() && ple_emb_dim > 0u) {
         out.ple_bf16.resize(static_cast<size_t>(cur_M) * ple_emb_dim);
         for (uint32_t i = 0; i < cur_M; ++i) {
             std::memcpy(out.ple_bf16.data() + static_cast<size_t>(i) * ple_emb_dim,
@@ -505,9 +505,7 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
                 {
                     MoeWorkerPoolSlotGuard pool_guard(0u, use_split_pool);
                     auto ck0 = slice_hc_chunk(stage_g[0], in0, full_kidxs, full_pos, mrope_used,
-                                              full_bf16_in,
-                                              stage_g[0].has_ple ? full_ple_bf16 : std::vector<uint16_t>{},
-                                              stage_g[0].has_ple ? full_ple_emb_dim : 0u, ck,
+                                              full_bf16_in, full_ple_bf16, full_ple_emb_dim, ck,
                                               (in0.n_qsa_layers > 0u) ? &qsa_slices[k] : nullptr);
                     run_hc_stage_chunk_exec(sc0, rt0, wbuf0, aux0, prep0.history, ck0,
                                             /*is_stage_in=*/false, /*keep_out_in_ion=*/true,
@@ -528,14 +526,14 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
 
                 // 3. Enqueue async transfer + Stages 1..N-1 execution for chunk k
                 const bool is_last_chunk = (k + 1u == chunks.size());
-                const QsaPoolChunkSlice qslice_copy = (in0.n_qsa_layers > 0u) ? qsa_slices[k] : QsaPoolChunkSlice{};
+                const QsaPoolChunkSlice empty_slice;
+                const auto& slice = in0.n_qsa_layers > 0u ? qsa_slices[k] : empty_slice;
                 std::vector<std::function<void()>> stage_fns;
                 stage_fns.reserve(n_ranks - 1u);
                 for (size_t r = 1u; r < n_ranks; ++r) {
-                    const PpChunkSpec ck_copy = ck;
                     const bool is_last_rank = (r + 1u == n_ranks);
-                    stage_fns.emplace_back([&, pkt, ck_copy, qslice_copy, r, is_last_rank, is_last_chunk,
-                                            allow_async_logits, use_split_pool]() {
+                    stage_fns.emplace_back([&ctx, pkt, ck_copy = ck, qslice_copy = slice, r, is_last_rank,
+                                            is_last_chunk, allow_async_logits, use_split_pool]() {
                         auto& sc = *ctx.multi_sub_ctxs[r];
                         auto& rs = pkt->ranks[r];
                         BareRuntime* rt = sc.dev_ctx->ensure_runtime();
@@ -598,10 +596,7 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
 
                         auto ckr = slice_hc_chunk(
                             rs.sg, rs.in, pkt->kidxs, pkt->pos, pkt->mrope_used,
-                            {},
-                            rs.sg.has_ple ? pkt->ple_bf16 : std::vector<uint16_t>{},
-                            rs.sg.has_ple ? pkt->ple_emb_dim : 0u,
-                            ck_copy,
+                            {}, pkt->ple_bf16, pkt->ple_emb_dim, ck_copy,
                             (rs.in.n_qsa_layers > 0u) ? &qslice_copy : nullptr);
                         const bool single_chunk_direct_head =
                             is_last_rank && !pkt->need_collect_rows && is_last_chunk && (pkt->full_n_outputs > 0u);
@@ -657,7 +652,7 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
             const uint32_t max_rows_for_head = std::max(pkt->full_n_outputs, max_ck_M);
             pipe.set_pending_async_logits(
                 g.logits_tensor,
-                [&, pkt, final_r, max_rows_for_head, use_split_pool](void* dst, size_t offset, size_t size) {
+                [&ctx, pkt, final_r, max_rows_for_head, use_split_pool](void* dst, size_t offset, size_t size) {
                     auto& sc = *ctx.multi_sub_ctxs[final_r];
                     auto& rs = pkt->ranks[final_r];
                     BareRuntime* rt = sc.dev_ctx->ensure_runtime();
@@ -742,6 +737,8 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
     std::vector<uint16_t> collected_rows(
         need_collect ? (static_cast<size_t>(g.n_outputs) * g.hc_mult * g.hidden_size) : 0u, 0u);
 
+    // Both conditional operands must be lvalues to borrow the full input.
+    const std::vector<uint16_t> no_input;
     const size_t K = chunks.size();
     for (size_t step = 0; step < K + n_ranks - 1u; ++step) {
         group.parallel_run([&](size_t r) {
@@ -751,9 +748,7 @@ ggml_status execute_multi_pp_hc(BackendContext& ctx,
             MoeWorkerPoolSlotGuard pool_guard(static_cast<uint32_t>(r & 1u), use_split_pool);
             auto ck_ctx = slice_hc_chunk(
                 stage_g[r], stage_in[r], full_kidxs, full_pos, mrope_used,
-                (r == 0u) ? full_bf16_in : std::vector<uint16_t>{},
-                stage_g[r].has_ple ? full_ple_bf16 : std::vector<uint16_t>{},
-                stage_g[r].has_ple ? full_ple_emb_dim : 0u,
+                (r == 0u) ? full_bf16_in : no_input, full_ple_bf16, full_ple_emb_dim,
                 chunks[k], (stage_in[r].n_qsa_layers > 0u) ? &qsa_slices[k] : nullptr);
             const bool is_last_rank = (r + 1u == n_ranks);
             const bool direct_head = is_last_rank && !need_collect && (k + 1u == K) && (g.n_outputs > 0u);

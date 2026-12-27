@@ -1660,9 +1660,8 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                 std::vector<std::function<void()>> stage_fns;
                 stage_fns.reserve(n_ranks - 1u);
                 for (size_t r = 1u; r < n_ranks; ++r) {
-                    const PpChunkSpec ck_copy = ck;
                     const bool is_last_rank = (r + 1u == n_ranks);
-                    stage_fns.emplace_back([&, pkt, ck_copy, r, is_last_rank, is_moe, use_split_pool]() {
+                    stage_fns.emplace_back([&ctx, pkt, ck_copy = ck, r, is_last_rank, is_moe, use_split_pool]() {
                         auto& sc = *ctx.multi_sub_ctxs[r];
                         auto& rs = pkt->ranks[r];
                         BareRuntime* rt = sc.dev_ctx->ensure_runtime();
