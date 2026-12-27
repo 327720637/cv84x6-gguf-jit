@@ -3,6 +3,7 @@
 #include "cv84x6/runtime.hpp"
 #include "ggml-backend.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -23,6 +24,38 @@ std::optional<uint32_t> parse_cache_layer_index(const char* name);
 bool is_nextn_tensor_name(const char* name);
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
 bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
+
+// Generic aligned 1D/column partitioning across `n_slices` ranks (zero vocab/model hardcoding).
+// When full_n >= n_slices * align and full_n % align == 0, splits full_n / align blocks evenly
+// with remainder blocks distributed to the first `rem` slices. Degenerates to exact equal split
+// whenever full_n % (n_slices * align) == 0.
+inline bool is_aligned_shardable(int64_t full_n, uint32_t n_slices, uint32_t align = 16u) noexcept {
+    return n_slices > 1u && align >= 1u &&
+           full_n >= static_cast<int64_t>(n_slices) * static_cast<int64_t>(align) &&
+           (full_n % static_cast<int64_t>(align)) == 0;
+}
+
+inline uint32_t aligned_shard_len(uint32_t full_n, uint32_t n_slices, uint32_t slice_idx,
+                                  uint32_t align = 16u) noexcept {
+    if (n_slices <= 1u) return (slice_idx == 0u) ? full_n : 0u;
+    if (slice_idx >= n_slices) return 0u;
+    const uint32_t a = std::max<uint32_t>(1u, align);
+    const uint32_t total_blocks = full_n / a;
+    const uint32_t base = total_blocks / n_slices;
+    const uint32_t rem = total_blocks % n_slices;
+    return (base + (slice_idx < rem ? 1u : 0u)) * a;
+}
+
+inline uint32_t aligned_shard_offset(uint32_t full_n, uint32_t n_slices, uint32_t slice_idx,
+                                     uint32_t align = 16u) noexcept {
+    if (n_slices <= 1u) return 0u;
+    const uint32_t s = std::min(slice_idx, n_slices);
+    const uint32_t a = std::max<uint32_t>(1u, align);
+    const uint32_t total_blocks = full_n / a;
+    const uint32_t base = total_blocks / n_slices;
+    const uint32_t rem = total_blocks % n_slices;
+    return (s * base + std::min(s, rem)) * a;
+}
 
 enum class TensorShardKind : uint8_t {
     Replicated = 0,        // Identical full copy on every rank (norms, routers, biases)
@@ -81,6 +114,7 @@ struct MultiTensorPlacement {
     uint32_t gdn_v_dim = 0;
     uint32_t gdn_ratio = 1;  // >1 for GDN V-head tensors (vh = rep * num_k_heads + kh)
     uint32_t kv_group_rep = 1; // >1 when n_kv_heads < n_ranks (rank r owns KV slice r / kv_group_rep)
+    uint32_t split_align = 1;  // 16 for 16-aligned uneven vocab ColSplit/GdnHead1dSplit, else 1
     std::vector<uint64_t> rank_off;      // Byte offset inside rank_bufs[r] (UINT64_MAX if absent)
     std::vector<size_t> rank_alloc_size; // Allocated bytes inside rank_bufs[r]
     std::vector<ggml_tensor> rank_views; // Synthetic ggml_tensor descriptors bound to rank_bufs[r]

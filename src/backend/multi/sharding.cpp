@@ -55,6 +55,43 @@ void init_synthetic_tensor(ggml_tensor& dst,
     dst.name[copy_len] = '\0';
 }
 
+void compute_rank_ne_local(const MultiTensorPlacement& pl,
+                           size_t n_ranks,
+                           size_t rank,
+                           int64_t ne_local[4]) {
+    for (int d = 0; d < 4; ++d) ne_local[d] = pl.rec.ne[d];
+    const uint32_t rep = std::max<uint32_t>(1u, pl.kv_group_rep);
+    const uint32_t n_slices = static_cast<uint32_t>(n_ranks / rep);
+    const uint32_t s_idx = static_cast<uint32_t>(rank / rep);
+    switch (pl.kind) {
+        case TensorShardKind::ColSplit:
+            ne_local[1] = static_cast<int64_t>(
+                aligned_shard_len(static_cast<uint32_t>(pl.rec.ne[1]), n_slices, s_idx, pl.split_align));
+            break;
+        case TensorShardKind::GdnQkvSplit:
+        case TensorShardKind::GdnConvSplit:
+        case TensorShardKind::GdnQkvZSplit:
+        case TensorShardKind::GdnBetaAlphaSplit:
+        case TensorShardKind::GateUpExpsSplit:
+            ne_local[1] = pl.rec.ne[1] / static_cast<int64_t>(n_ranks);
+            break;
+        case TensorShardKind::GdnHead1dSplit:
+            ne_local[0] = static_cast<int64_t>(
+                aligned_shard_len(static_cast<uint32_t>(pl.rec.ne[0]), n_slices, s_idx, pl.split_align));
+            break;
+        case TensorShardKind::KvHeadSplit:
+            ne_local[0] = pl.rec.ne[0] / static_cast<int64_t>(n_slices);
+            break;
+        case TensorShardKind::RowSplit:
+        case TensorShardKind::GdnStateSplit:
+            ne_local[0] = pl.rec.ne[0] / static_cast<int64_t>(n_ranks);
+            break;
+        case TensorShardKind::Replicated:
+        case TensorShardKind::StageOwned:
+            break;
+    }
+}
+
 } // namespace
 
 // ============================================================================
@@ -408,35 +445,16 @@ void MultiBufferState::finalize_layout() {
                 }
             }
 
-            const int64_t n_slices = static_cast<int64_t>(n_ranks / std::max<uint32_t>(1u, pl.kv_group_rep));
-            int64_t ne_local[4] = {rec.ne[0], rec.ne[1], rec.ne[2], rec.ne[3]};
-            switch (pl.kind) {
-                case TensorShardKind::ColSplit:
-                    ne_local[1] = rec.ne[1] / n_slices;
-                    break;
-                case TensorShardKind::GdnQkvSplit:
-                case TensorShardKind::GdnConvSplit:
-                case TensorShardKind::GdnQkvZSplit:
-                case TensorShardKind::GdnBetaAlphaSplit:
-                case TensorShardKind::GateUpExpsSplit:
-                    ne_local[1] = rec.ne[1] / static_cast<int64_t>(n_ranks);
-                    break;
-                case TensorShardKind::GdnHead1dSplit:
-                case TensorShardKind::KvHeadSplit:
-                    ne_local[0] = rec.ne[0] / n_slices;
-                    break;
-                case TensorShardKind::RowSplit:
-                case TensorShardKind::GdnStateSplit:
-                    ne_local[0] = rec.ne[0] / static_cast<int64_t>(n_ranks);
-                    break;
-                case TensorShardKind::Replicated:
-                case TensorShardKind::StageOwned:
-                    break;
+            if ((pl.kind == TensorShardKind::ColSplit || pl.kind == TensorShardKind::GdnHead1dSplit) &&
+                (rec.name == "output.weight" || rec.name == "output.bias" || rec.name == "token_embd.weight")) {
+                pl.split_align = 16u;
             }
-            ggml_tensor dummy{};
-            init_synthetic_tensor(dummy, rec, ne_local, nullptr, 0, 0);
-            const size_t sz = compute_local_alloc_size(&dummy, is_weights);
             for (size_t r = 0; r < n_ranks; ++r) {
+                int64_t ne_local[4];
+                compute_rank_ne_local(pl, n_ranks, r, ne_local);
+                ggml_tensor dummy{};
+                init_synthetic_tensor(dummy, rec, ne_local, nullptr, 0, 0);
+                const size_t sz = compute_local_alloc_size(&dummy, is_weights);
                 pl.rank_off[r] = rank_totals[r];
                 pl.rank_alloc_size[r] = sz;
                 rank_totals[r] += sz;
@@ -482,33 +500,10 @@ void MultiBufferState::finalize_layout() {
     // Populate synthetic ggml_tensor views bound to each rank's real BufferContext
     for (auto& kv : placements) {
         auto& pl = kv.second;
-        const int64_t n_slices = static_cast<int64_t>(n_ranks / std::max<uint32_t>(1u, pl.kv_group_rep));
         for (size_t r = 0; r < n_ranks; ++r) {
             if (pl.rank_off[r] == UINT64_MAX) continue;
-            int64_t ne_local[4] = {pl.rec.ne[0], pl.rec.ne[1], pl.rec.ne[2], pl.rec.ne[3]};
-            switch (pl.kind) {
-                case TensorShardKind::ColSplit:
-                    ne_local[1] = pl.rec.ne[1] / n_slices;
-                    break;
-                case TensorShardKind::GdnQkvSplit:
-                case TensorShardKind::GdnConvSplit:
-                case TensorShardKind::GdnQkvZSplit:
-                case TensorShardKind::GdnBetaAlphaSplit:
-                case TensorShardKind::GateUpExpsSplit:
-                    ne_local[1] = pl.rec.ne[1] / static_cast<int64_t>(n_ranks);
-                    break;
-                case TensorShardKind::GdnHead1dSplit:
-                case TensorShardKind::KvHeadSplit:
-                    ne_local[0] = pl.rec.ne[0] / n_slices;
-                    break;
-                case TensorShardKind::RowSplit:
-                case TensorShardKind::GdnStateSplit:
-                    ne_local[0] = pl.rec.ne[0] / static_cast<int64_t>(n_ranks);
-                    break;
-                case TensorShardKind::Replicated:
-                case TensorShardKind::StageOwned:
-                    break;
-            }
+            int64_t ne_local[4];
+            compute_rank_ne_local(pl, n_ranks, r, ne_local);
             init_synthetic_tensor(pl.rank_views[r], pl.rec, ne_local,
                                   &rank_ggml_bufs[r], rank_bufs[r]->base_addr, pl.rank_off[r]);
 #ifdef CV84X6_ENABLE_BMLIB
@@ -625,21 +620,23 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     if (pl->kind == TensorShardKind::ColSplit) {
         const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
         const uint32_t n_slices = static_cast<uint32_t>(n_ranks / rep);
-        const uint32_t N_r = N / n_slices;
         if (E == 1u && pl->gdn_ratio <= 1u) {
-            // Zero-copy slice directly from raw_data!
+            // Zero-copy slice directly from raw_data (supports both equal and 16-aligned uneven splits)!
             for (size_t r = 0; r < n_ranks; ++r) {
                 auto* rbuf = rank_bufs[r].get();
                 ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);
-                const size_t s_idx = r / rep;
-                const uint8_t* slice_ptr = raw + s_idx * static_cast<size_t>(N_r) * row_b;
+                const uint32_t s_idx = static_cast<uint32_t>(r / rep);
+                const uint32_t row_off = aligned_shard_offset(N, n_slices, s_idx, pl->split_align);
+                const uint32_t row_len = aligned_shard_len(N, n_slices, s_idx, pl->split_align);
+                const uint8_t* slice_ptr = raw + static_cast<size_t>(row_off) * row_b;
                 if (is_weights && is_repackable_weight(rview)) {
                     repack_and_upload_tensor(rbuf, rview, slice_ptr);
                 } else {
-                    rbuf->write_raw(pl->rank_off[r], slice_ptr, static_cast<size_t>(N_r) * row_b);
+                    rbuf->write_raw(pl->rank_off[r], slice_ptr, static_cast<size_t>(row_len) * row_b);
                 }
             }
         } else if (E == 1u && pl->gdn_ratio > 1u) {
+            const uint32_t N_r = N / n_slices;
             // GDN V-head tiled ColSplit: [ratio, block_full] -> rank r owns [rep, r*block_r..+block_r]
             const uint32_t ratio = pl->gdn_ratio;
             const uint32_t blk_full = N / ratio;
@@ -661,6 +658,7 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
             }
         } else {
             // 3D MoE [K, N, E]: slice N_r rows per expert into one bounded temp buffer per rank
+            const uint32_t N_r = N / n_slices;
             const size_t exp_src_b = static_cast<size_t>(N) * row_b;
             const size_t exp_dst_b = static_cast<size_t>(N_r) * row_b;
             std::vector<uint8_t> tmp(static_cast<size_t>(E) * exp_dst_b);
@@ -870,8 +868,8 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     if (pl->kind == TensorShardKind::GdnHead1dSplit) {
         const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
         const size_t n_slices = n_ranks / rep;
-        const size_t part_b = size / n_slices;
         if (pl->gdn_ratio > 1u) {
+            const size_t part_b = size / n_slices;
             const uint32_t ratio = pl->gdn_ratio;
             const size_t blk_b = size / ratio;
             const size_t blk_r_b = blk_b / n_ranks;
@@ -885,9 +883,16 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
                 rank_bufs[r]->write_raw(pl->rank_off[r], tmp.data(), tmp.size());
             }
         } else {
+            const uint32_t full_elems = static_cast<uint32_t>(pl->rec.ne[0]);
+            const size_t elem_b = (full_elems > 0u) ? (size / full_elems) : 0u;
             for (size_t r = 0; r < n_ranks; ++r) {
-                const size_t s_idx = r / rep;
-                rank_bufs[r]->write_raw(pl->rank_off[r], raw + s_idx * part_b, part_b);
+                const uint32_t s_idx = static_cast<uint32_t>(r / rep);
+                const uint32_t e_off = aligned_shard_offset(full_elems, static_cast<uint32_t>(n_slices),
+                                                            s_idx, pl->split_align);
+                const uint32_t e_len = aligned_shard_len(full_elems, static_cast<uint32_t>(n_slices),
+                                                         s_idx, pl->split_align);
+                rank_bufs[r]->write_raw(pl->rank_off[r], raw + static_cast<size_t>(e_off) * elem_b,
+                                        static_cast<size_t>(e_len) * elem_b);
             }
         }
         return true;
@@ -934,12 +939,42 @@ bool MultiBufferState::get_tensor(const ggml_tensor* t,
         if (avail < size) std::memset(static_cast<uint8_t*>(data) + avail, 0, size - avail);
         return true;
     }
-    // Sharded KV / GDN state tensors (e.g. llama-server prompt checkpoint save):
+    // Sharded KV / GDN state / 1D / 2D ColSplit tensors:
     // gather unique rank slices symmetrically with set_tensor.
     auto* dst = static_cast<uint8_t*>(data);
     std::memset(dst, 0, size);
     const size_t rep = std::max<size_t>(1u, pl->kv_group_rep);
     const size_t n_slices = n_ranks / rep;
+    if ((pl->kind == TensorShardKind::ColSplit && pl->rec.ne[2] <= 1 && pl->gdn_ratio <= 1u) ||
+        (pl->kind == TensorShardKind::GdnHead1dSplit && pl->gdn_ratio <= 1u)) {
+        const uint32_t full_n = static_cast<uint32_t>(
+            pl->kind == TensorShardKind::ColSplit ? pl->rec.ne[1] : pl->rec.ne[0]);
+        const size_t unit_b = (full_n > 0u) ? (pl->rec.orig_nbytes / full_n) : 0u;
+        const size_t req_lo = eff_off;
+        const size_t req_hi = eff_off + size;
+        for (uint32_t s = 0; s < static_cast<uint32_t>(n_slices); ++s) {
+            const size_t r = static_cast<size_t>(s) * rep;
+            if (pl->rank_off[r] == UINT64_MAX) continue;
+            const size_t s_lo =
+                static_cast<size_t>(aligned_shard_offset(full_n, static_cast<uint32_t>(n_slices), s, pl->split_align)) *
+                unit_b;
+            const size_t s_len =
+                static_cast<size_t>(aligned_shard_len(full_n, static_cast<uint32_t>(n_slices), s, pl->split_align)) *
+                unit_b;
+            const size_t s_hi = s_lo + s_len;
+            const size_t ov_lo = std::max(req_lo, s_lo);
+            const size_t ov_hi = std::min(req_hi, s_hi);
+            if (ov_lo < ov_hi) {
+                const size_t r_off = ov_lo - s_lo;
+                const size_t avail =
+                    (r_off < pl->rank_alloc_size[r]) ? std::min(ov_hi - ov_lo, pl->rank_alloc_size[r] - r_off) : 0u;
+                if (avail > 0) {
+                    rank_bufs[r]->read_raw(pl->rank_off[r] + r_off, dst + (ov_lo - req_lo), avail);
+                }
+            }
+        }
+        return true;
+    }
     const size_t chunk = size / n_slices;
     const size_t r_off = eff_off / n_slices;
     for (size_t s = 0; s < n_slices; ++s) {

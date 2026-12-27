@@ -2,6 +2,7 @@
 #include "buffer.hpp"
 #include "context.hpp"
 #include "conversion.hpp"
+#include "multi/sharding.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -58,8 +59,11 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
         const size_t n_ranks = ctx.multi_sub_ctxs.size();
         if (n_ranks == 0) return false;
         const bool replicated_head = (entry.multi_vocab_rank == entry.vocab_size);
-        if (!replicated_head && (entry.vocab_size % static_cast<uint32_t>(n_ranks)) != 0) return false;
-        const uint32_t v_rank = replicated_head ? entry.vocab_size : (entry.vocab_size / static_cast<uint32_t>(n_ranks));
+        const bool align16_ok = is_aligned_shardable(entry.vocab_size, static_cast<uint32_t>(n_ranks), 16u);
+        if (!replicated_head && !align16_ok && (entry.vocab_size % static_cast<uint32_t>(n_ranks)) != 0) {
+            return false;
+        }
+        const uint32_t split_align = align16_ok ? 16u : 1u;
         const bool full_aligned = aligned && offset == 0 && size == total_f32_bytes;
         if (!full_aligned) {
             ctx.host_f32_out.resize(total_elems);
@@ -68,6 +72,15 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
         auto read_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
             if (sc.dev_ctx && sc.dev_ctx->rt) sc.dev_ctx->rt->sync_if_inflight();
+            const uint32_t v_rank = replicated_head
+                                        ? entry.vocab_size
+                                        : aligned_shard_len(entry.vocab_size, static_cast<uint32_t>(n_ranks),
+                                                            static_cast<uint32_t>(r), split_align);
+            const uint32_t v_off = replicated_head
+                                       ? 0u
+                                       : aligned_shard_offset(entry.vocab_size, static_cast<uint32_t>(n_ranks),
+                                                              static_cast<uint32_t>(r), split_align);
+            if (v_rank == 0u) return;
             const size_t rank_elems = static_cast<size_t>(entry.n_outputs) * v_rank;
             const uint16_t* mapped = sc.opt_mmap_ion
                                          ? static_cast<const uint16_t*>(sc.logits_ion.map())
@@ -83,8 +96,7 @@ bool try_materialize_pending_logits(BufferContext* bctx, uint64_t base_off, void
             }
             for (uint32_t row = 0; row < entry.n_outputs; ++row) {
                 bf16_to_f32_vec(src_bf + static_cast<size_t>(row) * v_rank,
-                                out_base + static_cast<size_t>(row) * entry.vocab_size +
-                                    r * static_cast<size_t>(v_rank),
+                                out_base + static_cast<size_t>(row) * entry.vocab_size + v_off,
                                 v_rank);
             }
         };

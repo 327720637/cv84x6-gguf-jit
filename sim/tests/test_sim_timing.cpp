@@ -804,6 +804,156 @@ TEST_CASE(timing_4chip_butterfly_pingpong_and_cascade_pipeline) {
                 p_cas.interconnect.estimate_c2c_allreduce_us(4096u));
 }
 
+TEST_CASE(timing_replicated_multichip_tag12_and_uneven_sharded_readback) {
+    // Helper: build a 1-core stream writing `bytes` of BF16 to Tag 12 (kTagLogitsOut)
+    auto make_tag12_stream = [](uint32_t bytes,
+                                std::array<std::vector<SimDecodedBdc>, kCoreNum>& bdc,
+                                std::array<std::vector<SimDecodedGdma>, kCoreNum>& gdma) {
+        MultiCoreCmdBuffer cmd(1u, 0u);
+        auto& s = cmd.core(0);
+        // Each BF16 element is 2 bytes; split bytes/2 into c=16, h=1, w=(bytes/2)/16
+        ASSERT_EQ(bytes % 32u, 0u);
+        const uint32_t w = (bytes / 2u) / 16u;
+        DmaTensorDesc out_dma{};
+        out_dma.src_data_format = DmaFormat::Bf16;
+        out_dma.src_nsize = 1; out_dma.src_csize = 16; out_dma.src_hsize = 1; out_dma.src_wsize = w;
+        out_dma.dst_nsize = 1; out_dma.dst_csize = 16; out_dma.dst_hsize = 1; out_dma.dst_wsize = w;
+        out_dma.src_addr = make_lmem_dma_addr(0u);
+        out_dma.dst_addr = make_tagged_addr(12u, 0ULL);
+        s.emit_dma_tensor(out_dma);
+        // Add 1 minimal BDC op so tiu_flops > 0
+        ArDesc ar{};
+        ar.tsk_eu_typ = ArEuType::Copy;
+        ar.opt_opd0_prec = TiuPrec::Bf16;
+        ar.opt_res0_prec = TiuPrec::Bf16;
+        ar.res0_n = 1; ar.res0_c = 16; ar.res0_h = 1; ar.res0_w = 16;
+        ar.opd0_addr = 0; ar.res0_addr = 4096;
+        s.emit_ar(ar);
+        cmd.finalize();
+        ASSERT_TRUE(decode_sim_bdc_stream(cmd.core(0).bdc_data(), cmd.core(0).bdc_size(), bdc[0]));
+        ASSERT_TRUE(decode_sim_gdma_stream(cmd.core(0).gdma_data(), cmd.core(0).gdma_size(), gdma[0]));
+    };
+
+    // 1. Replicated 4-chip LM head: every rank writes full vocab 248144*2 = 496288 B,
+    //    but host ONLY reads Rank 0 (496288 B). Must NOT bill 4x read_us + 4x argmax_us!
+    {
+        const auto prof = load_default_profile(SimTopoKind::QuadPcieSw);
+        SimTimingEngine eng(prof, build_topology_config(SimTopoKind::QuadPcieSw));
+        constexpr uint32_t full_bytes = 248144u * 2u; // 496288 B
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(4);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(4);
+        std::vector<std::vector<SimDecodedCdma>> cdma(4);
+        for (uint32_t r = 0; r < 4u; ++r) make_tag12_stream(full_bytes, bdc[r], gdma[r]);
+
+        // Run 2 decode tokens: on each token only Rank 0 reads back full_bytes
+        double launch_host_ms = 0.0;
+        for (int tok = 0; tok < 2; ++tok) {
+            for (int d = 0; d < 4; ++d) eng.notify_device_launch(d);
+            auto smp = eng.simulate_multi_chip_launch(4u, 1u, bdc, gdma, cdma);
+            ASSERT_TRUE(smp.valid && smp.writes_logits_tag);
+            launch_host_ms += smp.host_ms;
+            eng.commit_sample(smp);
+            for (int d = 0; d < 4; ++d) eng.notify_device_sync(d);
+            eng.observe_host_transfer(0, SimHostXferKind::D2S, full_bytes, true);
+        }
+        const auto sum = eng.summarize();
+        ASSERT_EQ(sum.decode_tokens, 2u);
+        const auto& host_l = prof.hw.host_for_chip(0);
+        const double exp_read_us = InterconnectProfile::interp_curve_us(host_l.dma_d2s_us, full_bytes);
+        const double exp_argmax_us = (static_cast<double>(full_bytes) / 2.0) * host_l.host_logits_argmax_ns_per_elem * 1e-3;
+        const double exp_per_tok_ms = (prof.host_dispatch_us + 220.0 + exp_read_us + exp_argmax_us) * 1e-3;
+        const double exp_host_ms = launch_host_ms + 2.0 * exp_per_tok_ms;
+        ASSERT_TRUE(std::abs(sum.host_ms - exp_host_ms) < 1e-6);
+    }
+
+    // 2. Uneven 4-chip Sharded LM head (C2C=1): 62048*2 + 3 * 62032*2 = 496288 B.
+    //    All 4 ranks read back their uneven shards in parallel -> read_us = max(rank0..3), vocab = 248144.
+    {
+        const auto prof = load_default_profile(SimTopoKind::QuadPcieSw);
+        SimTimingEngine eng(prof, build_topology_config(SimTopoKind::QuadPcieSw));
+        const uint32_t shard_b[4] = {62048u * 2u, 62032u * 2u, 62032u * 2u, 62032u * 2u};
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(4);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(4);
+        std::vector<std::vector<SimDecodedCdma>> cdma(4);
+        for (uint32_t r = 0; r < 4u; ++r) make_tag12_stream(shard_b[r], bdc[r], gdma[r]);
+
+        for (int d = 0; d < 4; ++d) eng.notify_device_launch(d);
+        auto smp = eng.simulate_multi_chip_launch(4u, 1u, bdc, gdma, cdma);
+        ASSERT_TRUE(smp.valid && smp.writes_logits_tag);
+        ASSERT_EQ(smp.logits_write_bytes, 248144u * 2u);
+        eng.commit_sample(smp);
+        for (int d = 0; d < 4; ++d) eng.notify_device_sync(d);
+        for (int d = 0; d < 4; ++d) {
+            eng.observe_host_transfer(d, SimHostXferKind::D2S, shard_b[d], true);
+        }
+        const auto sum = eng.summarize();
+        ASSERT_EQ(sum.decode_tokens, 1u);
+        const auto& host_l = prof.hw.host_for_chip(0);
+        const double exp_read_us = InterconnectProfile::interp_curve_us(host_l.dma_d2s_us, shard_b[0]);
+        const double exp_argmax_us = 248144.0 * host_l.host_logits_argmax_ns_per_elem * 1e-3;
+        const double exp_host_ms = smp.host_ms + (prof.host_dispatch_us + 220.0 + exp_read_us + exp_argmax_us) * 1e-3;
+        ASSERT_TRUE(std::abs(sum.host_ms - exp_host_ms) < 1e-6);
+    }
+
+    // 3. Uneven 4-chip Sharded LM head (C2C=0): 4 separate single-chip commits with uneven bytes & slightly
+    //    different ddr/flops -> must match as TP siblings, sum to 496288 B, and recognize uneven readback!
+    {
+        const auto prof = load_default_profile(SimTopoKind::QuadPcieSw);
+        SimTimingEngine eng(prof, build_topology_config(SimTopoKind::QuadPcieSw));
+        const uint32_t shard_b[4] = {62048u * 2u, 62032u * 2u, 62032u * 2u, 62032u * 2u};
+        for (int d = 0; d < 4; ++d) eng.notify_device_launch(d);
+        for (int d = 0; d < 4; ++d) {
+            LaunchTimingSample s{};
+            s.dev_id = d;
+            s.tiu_flops = (d == 0) ? 254148608ULL : 254083072ULL; // ~0.025% uneven diff
+            s.ddr_bytes = (d == 0) ? 116500000ULL : 116470000ULL;
+            s.bdc_cmds = 10;
+            s.gdma_cmds = 10;
+            s.tiu_ms = 1.0;
+            s.total_ms = 1.0;
+            s.writes_logits_tag = true;
+            s.logits_write_bytes = shard_b[d];
+            eng.commit_sample(s);
+        }
+        for (int d = 0; d < 4; ++d) eng.notify_device_sync(d);
+        for (int d = 0; d < 4; ++d) {
+            eng.observe_host_transfer(d, SimHostXferKind::D2S, shard_b[d], true);
+        }
+        const auto sum = eng.summarize();
+        ASSERT_EQ(sum.decode_tokens, 1u);
+        const auto& host_l = prof.hw.host_for_chip(0);
+        const double exp_read_us = InterconnectProfile::interp_curve_us(host_l.dma_d2s_us, shard_b[0]);
+        const double exp_argmax_us = 248144.0 * host_l.host_logits_argmax_ns_per_elem * 1e-3;
+        const double exp_host_ms = (prof.host_dispatch_us + 220.0 + exp_read_us + exp_argmax_us) * 1e-3;
+        ASSERT_TRUE(std::abs(sum.host_ms - exp_host_ms) < 1e-6);
+    }
+
+    // 4. Replicated 2-chip DualC2C (SoC mmap Invalidate on Rank 0 only): must bill 1x vocab, not 2x!
+    {
+        const auto prof = load_default_profile(SimTopoKind::DualC2c);
+        SimTimingEngine eng(prof, build_topology_config(SimTopoKind::DualC2c));
+        constexpr uint32_t full_bytes = 248144u * 2u;
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(2);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(2);
+        std::vector<std::vector<SimDecodedCdma>> cdma(2);
+        for (uint32_t r = 0; r < 2u; ++r) make_tag12_stream(full_bytes, bdc[r], gdma[r]);
+
+        for (int d = 0; d < 2; ++d) eng.notify_device_launch(d);
+        auto smp = eng.simulate_multi_chip_launch(2u, 1u, bdc, gdma, cdma);
+        ASSERT_TRUE(smp.valid && smp.writes_logits_tag);
+        eng.commit_sample(smp);
+        for (int d = 0; d < 2; ++d) eng.notify_device_sync(d);
+        eng.observe_host_transfer(0, SimHostXferKind::Invalidate, full_bytes, true);
+        const auto sum = eng.summarize();
+        ASSERT_EQ(sum.decode_tokens, 1u);
+        const auto& host_l = prof.hw.host_for_chip(0);
+        const double exp_read_us = InterconnectProfile::interp_curve_us(host_l.mmap_d2s_us, full_bytes);
+        const double exp_argmax_us = 248144.0 * host_l.host_logits_argmax_ns_per_elem * 1e-3;
+        const double exp_host_ms = smp.host_ms + (prof.host_dispatch_us + 220.0 + exp_read_us + exp_argmax_us) * 1e-3;
+        ASSERT_TRUE(std::abs(sum.host_ms - exp_host_ms) < 1e-6);
+    }
+}
+
 } // namespace
 
 int main() {

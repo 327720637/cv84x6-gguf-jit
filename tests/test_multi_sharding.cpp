@@ -429,4 +429,118 @@ TEST_CASE(quad_chip_tp_sharding_and_pp_policy) {
     ASSERT_TRUE(std::fabs(sched4.theoretical_speedup - (32.0 / 11.0)) < 1e-9);
 }
 
+TEST_CASE(uneven_vocab_16_aligned_colsplit_and_bias) {
+    // Non-divisible-by-(N*16) yet 16-aligned vocab: 248144 = 16 * 15509
+    // TP=2: 124080 + 124064; TP=4: 62048 + 62032 * 3
+    const int64_t ne_lm_248144[4] = {2048, 248144, 1, 1};
+    const int64_t ne_bias_248144[4] = {248144, 1, 1, 1};
+    for (uint32_t nr : {2u, 4u}) {
+        ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q6_K, ne_lm_248144, nr, false, true) ==
+                    TensorShardKind::ColSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q6_K, ne_lm_248144, nr, true, true) ==
+                    TensorShardKind::ColSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("token_embd.weight", GGML_TYPE_Q6_K, ne_lm_248144, nr, false, false) ==
+                    TensorShardKind::ColSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("token_embd.weight", GGML_TYPE_Q6_K, ne_lm_248144, nr, false, true) ==
+                    TensorShardKind::Replicated);
+        ASSERT_TRUE(classify_tp_weight_tensor("output.bias", GGML_TYPE_F32, ne_bias_248144, nr, false, true) ==
+                    TensorShardKind::GdnHead1dSplit);
+    }
+
+    // Arbitrary 16*(k*N + r) with r in {1, 2, 3} for N=4
+    for (uint32_t rem = 1u; rem < 4u; ++rem) {
+        const int64_t v = static_cast<int64_t>((100u * 4u + rem) * 16u);
+        const int64_t ne_w[4] = {1024, v, 1, 1};
+        const int64_t ne_b[4] = {v, 1, 1, 1};
+        ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q4_K, ne_w, 4u, false, true) ==
+                    TensorShardKind::ColSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("output.bias", GGML_TYPE_F32, ne_b, 4u, false, true) ==
+                    TensorShardKind::GdnHead1dSplit);
+    }
+
+    // Extreme edge cases must remain Replicated: not 16-aligned, or smaller than n_ranks * 16
+    const int64_t ne_unaligned[4] = {1024, 248152, 1, 1};
+    const int64_t ne_too_small[4] = {1024, 48, 1, 1};
+    const int64_t ne_bias_small[4] = {48, 1, 1, 1};
+    ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q6_K, ne_unaligned, 2u, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q6_K, ne_unaligned, 4u, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("output.weight", GGML_TYPE_Q6_K, ne_too_small, 4u, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("output.bias", GGML_TYPE_F32, ne_bias_small, 4u, false, true) ==
+                TensorShardKind::Replicated);
+
+    // Unified aligned_shard_len / aligned_shard_offset math invariants
+    // 1) Exact even case (248320): degenerates to identical equal split
+    for (uint32_t nr : {2u, 4u}) {
+        ASSERT_TRUE(is_aligned_shardable(248320, nr, 16u));
+        for (uint32_t r = 0; r < nr; ++r) {
+            ASSERT_EQ(aligned_shard_len(248320u, nr, r, 16u), 248320u / nr);
+            ASSERT_EQ(aligned_shard_offset(248320u, nr, r, 16u), r * (248320u / nr));
+        }
+    }
+    // 2) Uneven 16-aligned vocab 248144 = 16 * 15509
+    ASSERT_TRUE(is_aligned_shardable(248144, 2u, 16u));
+    ASSERT_EQ(aligned_shard_len(248144u, 2u, 0u, 16u), 124080u);
+    ASSERT_EQ(aligned_shard_offset(248144u, 2u, 0u, 16u), 0u);
+    ASSERT_EQ(aligned_shard_len(248144u, 2u, 1u, 16u), 124064u);
+    ASSERT_EQ(aligned_shard_offset(248144u, 2u, 1u, 16u), 124080u);
+
+    ASSERT_TRUE(is_aligned_shardable(248144, 4u, 16u));
+    const uint32_t exp_len4[4] = {62048u, 62032u, 62032u, 62032u};
+    const uint32_t exp_off4[4] = {0u, 62048u, 124080u, 186112u};
+    for (uint32_t r = 0; r < 4u; ++r) {
+        ASSERT_EQ(aligned_shard_len(248144u, 4u, r, 16u), exp_len4[r]);
+        ASSERT_EQ(aligned_shard_offset(248144u, 4u, r, 16u), exp_off4[r]);
+        ASSERT_EQ(aligned_shard_len(248144u, 4u, r, 16u) % 16u, 0u);
+    }
+
+    // 3) Exhaustive coverage + contiguity + ReadyMultiIon-style multi-row scatter/gather for all rem in [0..N-1]
+    for (uint32_t nr : {2u, 4u}) {
+        for (uint32_t rem = 0u; rem < nr; ++rem) {
+            const uint32_t full_v = (7u * nr + rem) * 16u;
+            ASSERT_TRUE(is_aligned_shardable(full_v, nr, 16u));
+            uint32_t cursor = 0u;
+            std::vector<std::vector<float>> rank_shards(nr);
+            const uint32_t n_rows = 3u;
+            for (uint32_t r = 0; r < nr; ++r) {
+                const uint32_t len = aligned_shard_len(full_v, nr, r, 16u);
+                const uint32_t off = aligned_shard_offset(full_v, nr, r, 16u);
+                ASSERT_EQ(len % 16u, 0u);
+                ASSERT_EQ(off, cursor);
+                cursor += len;
+                rank_shards[r].resize(static_cast<size_t>(n_rows) * len);
+                for (uint32_t row = 0; row < n_rows; ++row) {
+                    for (uint32_t c = 0; c < len; ++c) {
+                        rank_shards[r][row * len + c] = static_cast<float>(row * full_v + off + c);
+                    }
+                }
+            }
+            ASSERT_EQ(cursor, full_v);
+            // Reassemble into [n_rows, full_v] and verify exact element-by-element match (incl. partial byte slice)
+            std::vector<float> full_out(static_cast<size_t>(n_rows) * full_v, -1.0f);
+            for (uint32_t r = 0; r < nr; ++r) {
+                const uint32_t len = aligned_shard_len(full_v, nr, r, 16u);
+                const uint32_t off = aligned_shard_offset(full_v, nr, r, 16u);
+                for (uint32_t row = 0; row < n_rows; ++row) {
+                    std::memcpy(full_out.data() + row * full_v + off,
+                                rank_shards[r].data() + row * len,
+                                static_cast<size_t>(len) * sizeof(float));
+                }
+            }
+            for (size_t i = 0; i < full_out.size(); ++i) {
+                ASSERT_EQ(full_out[i], static_cast<float>(i));
+            }
+        }
+    }
+    // Non-16-aligned head count with align=1 (e.g. GDN ssm_a = 48 / 4 = 12) stays exact
+    for (uint32_t r = 0; r < 4u; ++r) {
+        ASSERT_EQ(aligned_shard_len(48u, 4u, r, 1u), 12u);
+        ASSERT_EQ(aligned_shard_offset(48u, 4u, r, 1u), r * 12u);
+    }
+    ASSERT_TRUE(!is_aligned_shardable(248152, 2u, 16u));
+    ASSERT_TRUE(!is_aligned_shardable(48, 4u, 16u));
+}
+
 int main() { return test_fw::run_all("multi-chip sharding"); }
