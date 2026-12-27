@@ -256,15 +256,27 @@ GGML_BACKEND_PATH=./build-sim/libggml-cv84x6.so \
 CV84X6_SIM_TOPO=quad_pcie_sw CV84X6_MULTI_MODE=tp CV84X6_SIM_CUDA=auto \
   /path/to/llama-build-host/bin/llama-completion -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -no-cnv -n 16 -p "Hello"
 
-# 3. 秒级性能预测（timing_only：完整解码硬件指令流并运行 9 引擎离散事件计时）
+# 3. 多流与多 chunk 打包仿真校验（提前拦截非统一 KV k_cache->ne[2] > 1 跨流偏移）
+LD_PRELOAD=./build-sim/sim/libcv84x6_sim_bmlib.so \
+GGML_BACKEND_PATH=./build-sim/libggml-cv84x6.so \
+CV84X6_SIM_CUDA=auto \
+  /path/to/llama-build-host/bin/llama-batched-bench -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -npp 128 -ntg 16 -npl 1,4
+LD_PRELOAD=./build-sim/sim/libcv84x6_sim_bmlib.so \
+GGML_BACKEND_PATH=./build-sim/libggml-cv84x6.so \
+CV84X6_SIM_CUDA=auto \
+  /path/to/llama-build-host/bin/llama-perplexity -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -c 128 --chunks 2 -f tools/eval/ppl_corpus.txt
+
+# 4. 秒级性能预测（timing_only：完整解码硬件指令流并运行 9 引擎离散事件计时）
 LD_PRELOAD=./build-sim/sim/libcv84x6_sim_bmlib.so \
 GGML_BACKEND_PATH=./build-sim/libggml-cv84x6.so \
 CV84X6_SIM_TOPO=dual_c2c CV84X6_MULTI_MODE=tp CV84X6_SIM_EXEC_MODE=timing_only \
   /path/to/llama-build-host/bin/llama-bench -m Qwen3.5-4B-Q4_K_M.gguf -ngl 99 -fa 1 -p 512 -n 128 -r 1
 
-# 4. 一键无 EVB 全模式自测套件（6 拓扑 + CUDA 对齐 + 1/2/4 芯投毒一致 + <5% 标定回归）
+# 5. 一键无 EVB 全模式自测套件（6 拓扑 + CUDA 对齐 + 1/2/4 芯投毒一致 + <5% 标定回归）
 bash tools/run_sim_selftest.sh --build-dir ./build-sim --llama-bin /path/to/llama-build-host/bin --model-dir /path/to/gguf_models
 ```
+
+> **仿真与实硅边界提示**：仿真器在功能、`fallback=0`、精度、投毒一致性、峰值 ION（实测误差 `< 4.5%`）及 NPU 主导的静态大图（误差 `±12%`）上高度可信；`timing_only` 仅建模 NPU 9 引擎周期、不含 EVB 端 ARM Cortex-A53 主机侧动态构图/邮箱提交/大词表后处理开销（小解码器或高频动态图实硅可能慢 `1.6×–4.7×`），正式性能标定须以实体 EVB 实测为准（详见 [AGENTS.md §5.1](AGENTS.md)）。
 
 ### 6. 常用运行时环境变量
 
