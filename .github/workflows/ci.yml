@@ -18,7 +18,6 @@ env:
   LLAMA_CPP_REPO: https://github.com/ggml-org/llama.cpp.git
   LLAMA_CPP_TAG: v1.2.0
   LLAMA_CPP_COMMIT: 7b923e60af99239b876f33c192b736623ab573cf
-  CCACHE_BASEDIR: ${{ github.workspace }}
   CCACHE_NOHASHDIR: 'true'
   CCACHE_SLOPPINESS: pch_defines,time_macros
   CCACHE_MAXSIZE: 512M
@@ -78,8 +77,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -89,6 +86,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ ccache libssl-dev python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp host build
         id: cache-llama-host
@@ -177,8 +176,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -188,6 +185,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build clang ccache libssl-dev python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp host build
         id: cache-llama-host
@@ -258,8 +257,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.run_host == 'true'
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -269,6 +266,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ ccache libssl-dev python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp host build
         id: cache-llama-host
@@ -361,8 +360,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.run_sim == 'true'
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -372,6 +369,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ ccache libssl-dev python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp host build
         id: cache-llama-host
@@ -462,8 +461,6 @@ jobs:
     needs: [changes]
     if: needs.changes.outputs.run_aarch64 == 'true'
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -474,6 +471,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu ccache python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp aarch64 ggml-base build
         id: cache-llama-aarch64-base

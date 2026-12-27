@@ -16,7 +16,6 @@ permissions:
 
 env:
   INSTALL_PREFIX: /opt/sophon/cv84x6-gguf-jit
-  CCACHE_BASEDIR: ${{ github.workspace }}
   CCACHE_NOHASHDIR: 'true'
   CCACHE_SLOPPINESS: pch_defines,time_macros
   CCACHE_MAXSIZE: 512M
@@ -25,8 +24,6 @@ jobs:
   host-gates:
     name: G1–G4 + G6 Host Build, Sanitizers & Compliance
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -50,6 +47,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ clang ccache libssl-dev python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Run G6 compliance gate (pre-build)
         run: |
@@ -183,8 +182,6 @@ jobs:
   sim-fullstack-e2e:
     name: Full-Stack Simulator E2E Gate (C1–C7, Real NPU ISA)
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -205,6 +202,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends \
             cmake ninja-build g++ ccache libssl-dev python3
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp host build
         id: cache-llama-host
@@ -294,8 +293,6 @@ jobs:
     name: G5/G6 AArch64 Unified Single-.deb Build, QEMU Container Gate & Draft Release
     needs: [host-gates, sim-fullstack-e2e]
     runs-on: ubuntu-22.04
-    env:
-      CCACHE_DIR: ${{ runner.temp }}/ccache
     permissions:
       contents: write
     steps:
@@ -484,6 +481,8 @@ jobs:
             cmake ninja-build gcc-aarch64-linux-gnu g++-aarch64-linux-gnu \
             binutils-aarch64-linux-gnu patchelf dpkg-dev ccache python3 \
             libssl-dev:arm64
+          echo "CCACHE_DIR=${RUNNER_TEMP}/ccache" >> "${GITHUB_ENV}"
+          echo "CCACHE_BASEDIR=${GITHUB_WORKSPACE}" >> "${GITHUB_ENV}"
 
       - name: Cache upstream llama.cpp arm64 release build
         id: cache-llama-arm64
