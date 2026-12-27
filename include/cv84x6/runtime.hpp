@@ -5,7 +5,6 @@
 
 #include <array>
 #include <atomic>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -977,8 +976,10 @@ public:
     DeviceLink(const DeviceLink&) = delete;
     DeviceLink& operator=(const DeviceLink&) = delete;
 
-    bool force_host_xfer() const noexcept { return force_host_xfer_; }
-    void set_force_host_xfer(bool force) noexcept { force_host_xfer_ = force; }
+    // PP workers can still be transferring the previous batch when the caller
+    // refreshes this independent policy bit. It publishes no buffer state.
+    bool force_host_xfer() const noexcept { return force_host_xfer_.load(std::memory_order_relaxed); }
+    void set_force_host_xfer(bool force) noexcept { force_host_xfer_.store(force, std::memory_order_relaxed); }
 
     TransferPath copy_d2d(IonBuffer& dst, size_t dst_off,
                           IonBuffer& src, size_t src_off,
@@ -997,7 +998,7 @@ public:
     const DeviceLinkStats& stats() const noexcept { return stats_; }
 
 private:
-    bool force_host_xfer_ = false;
+    std::atomic<bool> force_host_xfer_{false};
     std::mutex staging_mu_;
     std::vector<uint8_t> staging_a_;
     std::vector<uint8_t> staging_b_;
@@ -1036,23 +1037,17 @@ public:
     void refresh_c2c_topology(bool force_host_xfer);
 
     // Execute fn(rank) simultaneously across all ranks [0..N-1].
-    // Waits for all ranks to finish and rethrows the first exception (if any).
+    // Multi-rank groups serialize submissions. Each round joins all ranks
+    // before rethrowing the first exception in rank order.
+    // A callback must not submit recursively to this group.
     void parallel_run(const std::function<void(size_t rank)>& fn);
 
     // Drain in-flight work on all devices in parallel.
     void sync_all();
 
 private:
-    struct WorkerState {
-        std::mutex mu;
-        std::condition_variable cv_start;
-        std::condition_variable cv_done;
-        uint64_t epoch = 0;
-        size_t done_count = 0;
-        bool stop = false;
-        const std::function<void(size_t)>* active_fn = nullptr;
-        std::vector<std::exception_ptr> exceptions;
-    };
+    struct WorkerState;
+    void stop_workers() noexcept;
 
     std::vector<BareRuntime*> runtimes_;
     DeviceLink link_;

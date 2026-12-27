@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <exception>
@@ -903,7 +904,7 @@ TransferPath DeviceLink::copy_d2d(IonBuffer& dst, size_t dst_off,
                                   size_t bytes) {
     validate_copy_bounds(dst, dst_off, src, src_off, bytes);
     const TransferPath path = select_transfer_path(
-        src.dev_id(), src.supports_mmap(), dst.dev_id(), dst.supports_mmap(), force_host_xfer_);
+        src.dev_id(), src.supports_mmap(), dst.dev_id(), dst.supports_mmap(), force_host_xfer());
     if (bytes == 0) return path;
 
     if (path == TransferPath::SameDeviceD2d) {
@@ -994,7 +995,7 @@ TransferPath DeviceLink::copy_d2d(IonBuffer& dst, size_t dst_off,
     validate_copy_bounds(dst, dst_off, src, src_off, bytes);
     const bool src_has_mmap = src.supports_mmap() && src.mapped_ptr() != nullptr;
     const TransferPath path = select_transfer_path(
-        src.dev_id(), src_has_mmap, dst.dev_id(), dst.supports_mmap(), force_host_xfer_);
+        src.dev_id(), src_has_mmap, dst.dev_id(), dst.supports_mmap(), force_host_xfer());
     if (bytes == 0) return path;
 
     if (path == TransferPath::SameDeviceD2d) {
@@ -1045,6 +1046,9 @@ TransferPath DeviceLink::allreduce_bf16_sum(IonBuffer* const* bufs,
     if (!bufs || !offs) {
         throw std::invalid_argument("DeviceLink::allreduce_bf16_sum null pointer argument");
     }
+    if (n_elems > std::numeric_limits<size_t>::max() / sizeof(uint16_t)) {
+        throw std::overflow_error("DeviceLink::allreduce_bf16_sum byte count overflow");
+    }
     const size_t total_bytes = n_elems * sizeof(uint16_t);
     for (size_t r = 0; r < n_devs; ++r) {
         if (!bufs[r] || !bufs[r]->valid()) {
@@ -1080,12 +1084,14 @@ TransferPath DeviceLink::allreduce_bf16_sum(IonBuffer* const* bufs,
     // Fast path for N == 2 when one endpoint supports ION mmap and Host staging is not forced:
     // Single-shot DMA + 4-core NEON reduction up to 2 MiB (zero per-tile thread creation).
     constexpr size_t kFastDirectElems = 1048576u; // 2 MiB
-    if (n_devs == 2u && !force_host_xfer_ &&
+    if (n_devs == 2u && !force_host_xfer() &&
         (bufs[0]->supports_mmap() || bufs[1]->supports_mmap())) {
         const size_t m_rank = bufs[0]->supports_mmap() ? 0u : 1u;
         const size_t p_rank = m_rank ^ 1u;
         void* m_ptr_raw = bufs[m_rank]->map();
-        if (m_ptr_raw != nullptr) {
+        // Byte offsets need not be BF16-aligned. Stage those copies instead of
+        // dereferencing an unaligned uint16_t pointer on the mapped endpoint.
+        if (m_ptr_raw && (reinterpret_cast<uintptr_t>(m_ptr_raw) + offs[m_rank]) % alignof(uint16_t) == 0) {
             auto* m_base = reinterpret_cast<uint16_t*>(
                 static_cast<uint8_t*>(m_ptr_raw) + offs[m_rank]);
             if (ar_staging_.size() < 2u) ar_staging_.resize(2u);
@@ -1125,60 +1131,49 @@ TransferPath DeviceLink::allreduce_bf16_sum(IonBuffer* const* bufs,
         if (ar_staging_[r].size() < tile) ar_staging_[r].resize(tile);
     }
 
+    // Reuse the bookkeeping for both DMA phases and every tile. Rank 0 stays
+    // on the caller. Even a partial thread start must join before unwinding.
+    std::vector<std::exception_ptr> errors(n_devs);
+    std::vector<std::thread> workers;
+    workers.reserve(n_devs - 1u);
+    auto transfer_all = [&](auto transfer) {
+        auto invoke = [&](size_t rank) {
+            try {
+                transfer(rank);
+            } catch (...) {
+                errors[rank] = std::current_exception();
+            }
+        };
+        workers.clear();
+        try {
+            for (size_t r = 1u; r < n_devs; ++r) workers.emplace_back(invoke, r);
+            invoke(0);
+        } catch (...) {
+            errors[0] = std::current_exception();
+        }
+        for (auto& worker : workers) worker.join();
+        for (const auto& error : errors) {
+            if (error) std::rethrow_exception(error);
+        }
+    };
+
     for (size_t off_e = 0; off_e < n_elems; off_e += tile) {
         const size_t cur_e = std::min(tile, n_elems - off_e);
         const size_t cur_b = cur_e * sizeof(uint16_t);
         const size_t byte_off = off_e * sizeof(uint16_t);
 
-        // Parallel d2s across ranks 0..N-1 (rank 0 on caller thread)
-        std::vector<std::exception_ptr> errs(n_devs);
-        std::vector<std::thread> thrs;
-        thrs.reserve(n_devs - 1u);
-        for (size_t r = 1u; r < n_devs; ++r) {
-            thrs.emplace_back([&, r]() {
-                try {
-                    bufs[r]->download(ar_staging_[r].data(), cur_b, offs[r] + byte_off);
-                } catch (...) {
-                    errs[r] = std::current_exception();
-                }
-            });
-        }
-        try {
-            bufs[0]->download(ar_staging_[0].data(), cur_b, offs[0] + byte_off);
-        } catch (...) {
-            errs[0] = std::current_exception();
-        }
-        for (auto& t : thrs) t.join();
-        for (auto& e : errs) {
-            if (e) std::rethrow_exception(e);
-        }
+        transfer_all([&](size_t r) {
+            bufs[r]->download(ar_staging_[r].data(), cur_b, offs[r] + byte_off);
+        });
 
         // Deterministic left-to-right FP32-accumulated BF16 reduction (rank 0 + rank 1 + ... + rank N-1)
         for (size_t r = 1u; r < n_devs; ++r) {
             bf16_add_inplace(ar_staging_[0].data(), ar_staging_[r].data(), cur_e);
         }
 
-        // Parallel s2d broadcast across ranks 0..N-1
-        thrs.clear();
-        std::fill(errs.begin(), errs.end(), std::exception_ptr{});
-        for (size_t r = 1u; r < n_devs; ++r) {
-            thrs.emplace_back([&, r]() {
-                try {
-                    bufs[r]->upload(ar_staging_[0].data(), cur_b, offs[r] + byte_off);
-                } catch (...) {
-                    errs[r] = std::current_exception();
-                }
-            });
-        }
-        try {
-            bufs[0]->upload(ar_staging_[0].data(), cur_b, offs[0] + byte_off);
-        } catch (...) {
-            errs[0] = std::current_exception();
-        }
-        for (auto& t : thrs) t.join();
-        for (auto& e : errs) {
-            if (e) std::rethrow_exception(e);
-        }
+        transfer_all([&](size_t r) {
+            bufs[r]->upload(ar_staging_[0].data(), cur_b, offs[r] + byte_off);
+        });
     }
 
     stats_.allreduces.fetch_add(1u, std::memory_order_relaxed);
@@ -1312,6 +1307,40 @@ C2cTopologyStatus probe_c2c_topology(const std::vector<BareRuntime*>& runtimes,
 
 } // namespace
 
+struct MultiDeviceGroup::WorkerState {
+    // Only callers take submit_mu. Workers need mu to finish the active round.
+    std::mutex submit_mu;
+    std::mutex mu;
+    std::condition_variable cv_start;
+    std::condition_variable cv_done;
+    uint64_t epoch = 0;
+    size_t done_count = 0;
+    bool stop = false;
+    const std::function<void(size_t)>* active_fn = nullptr;
+    std::vector<std::exception_ptr> exceptions;
+
+    void worker_loop(size_t rank) {
+        uint64_t seen = 0;
+        std::unique_lock<std::mutex> lk(mu);
+        for (;;) {
+            cv_start.wait(lk, [&] { return stop || epoch != seen; });
+            if (stop) return;
+            seen = epoch;
+            const auto* fn = active_fn;
+            lk.unlock();
+            std::exception_ptr err;
+            try {
+                (*fn)(rank);
+            } catch (...) {
+                err = std::current_exception();
+            }
+            lk.lock();
+            exceptions[rank] = std::move(err);
+            if (++done_count + 1u == exceptions.size()) cv_done.notify_one();
+        }
+    }
+};
+
 MultiDeviceGroup::MultiDeviceGroup(std::vector<BareRuntime*> runtimes, bool force_host_xfer)
     : runtimes_(std::move(runtimes)),
       link_(force_host_xfer),
@@ -1326,47 +1355,28 @@ MultiDeviceGroup::MultiDeviceGroup(std::vector<BareRuntime*> runtimes, bool forc
     }
     refresh_c2c_topology(force_host_xfer);
     state_->exceptions.resize(runtimes_.size());
-    if (runtimes_.size() > 1u) {
-        workers_.reserve(runtimes_.size() - 1u);
+    workers_.reserve(runtimes_.size() - 1u);
+    try {
         for (size_t rank = 1u; rank < runtimes_.size(); ++rank) {
-            workers_.emplace_back([st = state_.get(), rank]() {
-                uint64_t seen = 0;
-                for (;;) {
-                    const std::function<void(size_t)>* fn = nullptr;
-                    {
-                        std::unique_lock<std::mutex> lk(st->mu);
-                        st->cv_start.wait(lk, [&]() { return st->stop || st->epoch > seen; });
-                        if (st->stop) return;
-                        seen = st->epoch;
-                        fn = st->active_fn;
-                    }
-                    std::exception_ptr err;
-                    try {
-                        (*fn)(rank);
-                    } catch (...) {
-                        err = std::current_exception();
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(st->mu);
-                        st->exceptions[rank] = err;
-                        if (++st->done_count + 1u == st->exceptions.size()) {
-                            st->cv_done.notify_one();
-                        }
-                    }
-                }
-            });
+            workers_.emplace_back(&WorkerState::worker_loop, state_.get(), rank);
         }
+    } catch (...) {
+        // The group destructor won't run if a later thread fails to start.
+        stop_workers();
+        throw;
     }
 }
 
 MultiDeviceGroup::~MultiDeviceGroup() {
-    if (state_) {
-        {
-            std::lock_guard<std::mutex> lk(state_->mu);
-            state_->stop = true;
-        }
-        state_->cv_start.notify_all();
+    stop_workers();
+}
+
+void MultiDeviceGroup::stop_workers() noexcept {
+    {
+        std::lock_guard<std::mutex> lk(state_->mu);
+        state_->stop = true;
     }
+    state_->cv_start.notify_all();
     for (auto& t : workers_) {
         if (t.joinable()) t.join();
     }
@@ -1377,6 +1387,9 @@ void MultiDeviceGroup::parallel_run(const std::function<void(size_t rank)>& fn) 
         fn(0u);
         return;
     }
+    // One device group is shared by all backend instances. Keep the borrowed
+    // callback and its results exclusive until the submitting caller consumes them.
+    std::lock_guard<std::mutex> submission(state_->submit_mu);
     {
         std::lock_guard<std::mutex> lk(state_->mu);
         state_->active_fn = &fn;

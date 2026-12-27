@@ -1,16 +1,19 @@
 // Link the real runtime against the CI ABI declarations and this executable's
 // own fault points. No mock definitions are linked into the plugin.
 #include "cv84x6/runtime.hpp"
+#include "allocation_fault.hpp"
 #include "bmlib_runtime.h"
 #include "test_framework.hpp"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <unordered_map>
@@ -794,6 +797,131 @@ TEST_CASE(multi_chip_mode_and_split_helpers) {
     ASSERT_TRUE(cv84x6::select_transfer_path(0, true, 1, false, true) == cv84x6::TransferPath::HostStaging);
 }
 
+TEST_CASE(device_link_policy_refresh_during_transfer) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_flush_inv = true;
+    driver.dev_count = 2;
+    {
+        cv84x6::BareRuntime rt0(0, "fw.so", {0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", {0, 4});
+        auto src = rt0.alloc_ion(4096);
+        auto dst = rt1.alloc_ion(4096);
+        std::array<uint8_t, 256> input{}, output{};
+        input.fill(0xa5);
+        src.upload(input.data(), input.size());
+
+        // The next PP submission can refresh the policy while the previous hop is copying.
+        cv84x6::DeviceLink link(false);
+        auto transfer = std::async(std::launch::async, [&] {
+            for (unsigned i = 0; i < 64; ++i) {
+                link.copy_d2d(dst, 0, src, 0, input.size());
+            }
+        });
+        for (unsigned i = 0; i < 64; ++i) link.set_force_host_xfer((i & 1u) != 0);
+        transfer.get();
+
+        dst.download(output.data(), output.size());
+        ASSERT_TRUE(input == output);
+        ASSERT_TRUE(link.force_host_xfer());
+        ASSERT_EQ(link.stats().direct_copies.load() + link.stats().host_copies.load(), 64u);
+        ASSERT_EQ(link.stats().bytes_transferred.load(), 64u * input.size());
+    }
+    driver.verify();
+}
+
+TEST_CASE(multi_device_group_joins_partially_started_workers) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.dev_count = 4;
+    {
+        cv84x6::BareRuntime rt0(0, "fw.so", {0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", {0, 4});
+        cv84x6::BareRuntime rt2(2, "fw.so", {0, 4});
+        cv84x6::BareRuntime rt3(3, "fw.so", {0, 4});
+        ASSERT_TRUE(test_fw::sweep_allocation_failures([&] {
+            cv84x6::MultiDeviceGroup group({&rt0, &rt1, &rt2, &rt3}, true);
+        }));
+    }
+    driver.verify();
+}
+
+TEST_CASE(multi_device_group_isolates_concurrent_submissions) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.dev_count = 2;
+    {
+        cv84x6::BareRuntime rt0(0, "fw.so", {0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", {0, 4});
+        cv84x6::MultiDeviceGroup group({&rt0, &rt1}, true);
+        std::promise<void> first_worker, second_ready;
+        auto ready = first_worker.get_future();
+        auto submitting = second_ready.get_future();
+        auto second = std::async(std::launch::async, [&] {
+            ready.wait();
+            second_ready.set_value();
+            try {
+                group.parallel_run([](size_t rank) {
+                    if (rank == 1) throw std::runtime_error("second request");
+                });
+            } catch (const std::runtime_error& e) {
+                return std::string(e.what());
+            }
+            return std::string{};
+        });
+        group.parallel_run([&](size_t rank) {
+            if (rank == 1) {
+                first_worker.set_value();
+            } else {
+                // Keep rank 0 busy while the other caller tries to publish a new round.
+                submitting.wait();
+                ASSERT_TRUE(second.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout);
+            }
+        });
+        ASSERT_EQ(second.get(), "second request");
+        group.sync_all();
+    }
+    driver.verify();
+}
+
+TEST_CASE(allreduce_accepts_unaligned_byte_offsets_across_tiles) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_flush_inv = true;
+    driver.dev_count = 2;
+    {
+        cv84x6::BareRuntime rt0(0, "fw.so", {0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", {0, 4});
+        constexpr size_t count = cv84x6::DeviceLink::kAllReduceChunkElems + 1u;
+        constexpr size_t bytes = count * sizeof(uint16_t);
+        auto a = rt0.alloc_ion(bytes + 2);
+        auto b = rt1.alloc_ion(bytes + 2);
+        cv84x6::IonBuffer* bufs[] = {&a, &b};
+        const size_t offsets[] = {1, 2};
+        std::vector<uint16_t> values(count, 0x3f80); // BF16 1.0
+        values.back() = 0x4000; // BF16 2.0 in the final, partial tile
+        for (size_t r = 0; r < 2; ++r) bufs[r]->upload(values.data(), bytes, offsets[r]);
+
+        cv84x6::DeviceLink link(false);
+        bool rejected = false;
+        try {
+            link.allreduce_bf16_sum(bufs, offsets, 2, std::numeric_limits<size_t>::max() / 2 + 1);
+        } catch (const std::overflow_error&) {
+            rejected = true;
+        }
+        ASSERT_TRUE(rejected);
+        ASSERT_TRUE(link.allreduce_bf16_sum(bufs, offsets, 2, count) == cv84x6::TransferPath::HostStaging);
+        for (size_t r = 0; r < 2; ++r) {
+            bufs[r]->download(values.data(), bytes, offsets[r]);
+            ASSERT_EQ(values.front(), 0x4000);
+            ASSERT_EQ(values[count - 2], 0x4000);
+            ASSERT_EQ(values.back(), 0x4080);
+        }
+        ASSERT_EQ(link.stats().allreduces.load(), 1u);
+    }
+    driver.verify();
+}
+
 TEST_CASE(device_link_copy_and_allreduce_multi_topology) {
     auto f32_to_bf16 = [](float x) -> uint16_t {
         uint32_t u = 0;
@@ -918,6 +1046,12 @@ TEST_CASE(device_link_copy_and_allreduce_multi_topology) {
             bufs[r].download(rd.data(), rd.size() * sizeof(uint16_t), 0);
             for (size_t i = 0; i < kN; ++i) ASSERT_EQ(rd[i], exp10);
         }
+
+        // Fail starts in both DMA phases. Each partial launch must join before
+        // unwinding, and the same link must be reusable on the next attempt.
+        ASSERT_TRUE(test_fw::sweep_allocation_failures([&] {
+            link.allreduce_bf16_sum(ptrs, offs, 4, kN);
+        }));
 
         // Exception propagation from worker rank 2
         bool propagated = false;
