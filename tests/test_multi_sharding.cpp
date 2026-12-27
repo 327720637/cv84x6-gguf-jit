@@ -1,13 +1,53 @@
 #include "backend/multi/pp_policy.hpp"
 #include "backend/multi/sharding.hpp"
+#include "backend/multi/tp_plan_cache.hpp"
 #include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
 
 #include <cmath>
 #include <cstring>
+#include <memory>
+#include <new>
 #include <vector>
 
 using namespace cv84x6::backend;
+
+TEST_CASE(tp_plan_cache_evicts_before_build_and_recovers_in_fifo_order) {
+    TpPlanCache<std::shared_ptr<int>, 2> cache;
+    BackendStats stats;
+    auto lookup = [&](uint64_t key) {
+        return cache.get_or_build(key, stats, 2, [](auto& plans) {
+            ASSERT_EQ(plans.size(), 2u);
+            for (auto& plan : plans) plan = std::make_shared<int>(0);
+        });
+    };
+    auto* first = lookup(0);
+    auto* second = lookup(1);
+    std::weak_ptr<int> oldest = first->at(0);
+    std::weak_ptr<int> next = second->at(1);
+    ASSERT_TRUE(lookup(0) == first); // A hit must not refresh FIFO order.
+
+    bool failed = false;
+    try {
+        cache.get_or_build(2, stats, 2, [&](auto& plans) {
+            ASSERT_TRUE(oldest.expired());
+            plans[0] = std::make_shared<int>(1);
+            throw std::bad_alloc();
+        });
+    } catch (const std::bad_alloc&) {
+        failed = true;
+    }
+    ASSERT_TRUE(failed);
+    ASSERT_TRUE(lookup(1) == second);
+    auto* third = lookup(2);
+    ASSERT_EQ(*third->at(0), 0);
+    ASSERT_TRUE(!next.expired());
+    lookup(3);
+    ASSERT_TRUE(next.expired());
+    ASSERT_TRUE(lookup(2) == third);
+    ASSERT_EQ(stats.plan_cache_hits, 3u);
+    ASSERT_EQ(stats.plan_cache_misses, 5u);
+}
 
 TEST_CASE(parse_layer_indices_and_nextn) {
     ASSERT_TRUE(parse_blk_layer_index("blk.0.attn_norm.weight").value() == 0u);
