@@ -130,6 +130,7 @@ struct MultiAxisRopeConfig {
     uint32_t row_stride_elems = 0;   // 0 = n_heads * head_dim
 
     uint8_t tag_act = 4;
+    uint8_t tag_out = 0;             // 0 -> reuse tag_act
     uint8_t tag_rope = 10;
 
     uint64_t offset_in = 0;          // [S, row_stride_elems] BF16
@@ -474,8 +475,12 @@ struct ElemwiseBin2dConfig {
     uint32_t M = 1;
     uint32_t N = 64;
     DiffusionBinOp op = DiffusionBinOp::Add;
-    bool b_broadcast_row = false; // True: B is [1, N]; False: B is [M, N]
-    bool b_is_fp32 = false;       // True: B is F32 (e.g. aux weight/bias); False: BF16
+    bool b_broadcast_row = false;    // True: B is [1, N]; False: B is [M, N] (unless col/scalar bcast)
+    bool b_broadcast_col = false;    // True: B is [M, 1] (one scalar per row m)
+    bool b_broadcast_scalar = false; // True: B is [1, 1] (single scalar for whole tensor)
+    bool b_is_fp32 = false;          // True: B is F32 (e.g. aux weight/bias); False: BF16
+    bool b_apply_sigmoid = false;    // True: compute b_post_scale * sigmoid(B) in FP32 before op
+    float b_post_scale = 1.0f;
 
     uint8_t tag_a = 4;
     uint8_t tag_b = 4;
@@ -497,6 +502,7 @@ struct Scale2dConfig {
     uint32_t cols = 64;
     float scale = 1.0f;
     float bias = 0.0f;
+    bool apply_sigmoid = false;      // True: out = bf16(sigmoid(fp32(in)) * scale + bias)
 
     uint8_t tag_in = 4;
     uint8_t tag_out = 4;

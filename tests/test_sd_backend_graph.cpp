@@ -2216,6 +2216,195 @@ TEST_CASE(sd_umt5_rel_bias_wan_per_frame_and_causal_conv3d) {
     }
 }
 
+TEST_CASE(sd_ltxav_neox_rope_gated_attn_and_gemma4_manual_sdpa) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    // 1. Single-head flattened NeoX PE RoPE (H=1 Pattern B + CONT(PERMUTE)) +
+    //    Per-head attention gating: out4 [D,H,S,1] * (2 * sigmoid(gate_logits [H,S,1]))
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t S = 8, H = 4, D = 64, half = D / 2u;
+        const uint32_t SH = S * H;
+        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H * D, S, 1);
+        ggml_tensor* pe = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 2, 2, half, SH);
+        ggml_tensor* g_logits = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, S, 1);
+
+        // apply_hidden_rope (per-head flattened [D, 1, S*H, 1] -> CONT(PERMUTE) -> NeoX Pattern B)
+        ggml_tensor* x_flat = ggml_reshape_4d(ctx, x, D, 1, SH, 1);
+        ggml_tensor* x_perm = ggml_cont(ctx, ggml_permute(ctx, x_flat, 0, 2, 1, 3));
+        ggml_tensor* x_0 = ggml_view_3d(ctx, x_perm, half, SH, 1, x_perm->nb[1], x_perm->nb[2], 0);
+        ggml_tensor* x_1 = ggml_view_3d(ctx, x_perm, half, SH, 1, x_perm->nb[1], x_perm->nb[2], half * x_perm->nb[0]);
+        ggml_tensor* pe_2 = ggml_cont(ctx, ggml_permute(ctx, pe, 2, 3, 0, 1));
+        ggml_tensor* c_t = ggml_view_2d(ctx, pe_2, half, SH, pe_2->nb[1], 0);
+        ggml_tensor* s_t = ggml_view_2d(ctx, pe_2, half, SH, pe_2->nb[1], pe_2->nb[3]);
+        ggml_tensor* p0 = ggml_sub(ctx, ggml_mul(ctx, x_0, c_t), ggml_mul(ctx, x_1, s_t));
+        ggml_tensor* p1 = ggml_add(ctx, ggml_mul(ctx, x_0, s_t), ggml_mul(ctx, x_1, c_t));
+        ggml_tensor* roped = ggml_concat(ctx, p0, p1, 0);
+        ggml_tensor* out4 = ggml_reshape_4d(ctx, roped, D, H, S, 1);
+
+        // Per-head gating: sigmoid(g_logits) * 2.0 -> reshape [1, H, S, 1] -> mul(out4, gates) -> [H*D, S, 1]
+        ggml_tensor* gates = ggml_sigmoid(ctx, g_logits);
+        gates = ggml_scale(ctx, gates, 2.0f);
+        gates = ggml_reshape_4d(ctx, gates, 1, H, S, 1);
+        ggml_tensor* gated = ggml_mul(ctx, out4, gates);
+        ggml_tensor* out = ggml_reshape_3d(ctx, gated, H * D, S, 1);
+
+        auto xv = rand_vec(rng, S * H * D, -1.0f, 1.0f);
+        auto gv = rand_vec(rng, S * H, -1.5f, 1.5f);
+        std::vector<float> pev(static_cast<size_t>(SH) * half * 4u, 0.0f);
+        for (uint32_t t = 0; t < SH; ++t) {
+            for (uint32_t p = 0; p < half; ++p) {
+                const float ang = 0.07f * static_cast<float>(t) * (1.0f + 0.05f * static_cast<float>(p));
+                const float cv = std::cos(ang), sv = std::sin(ang);
+                const size_t base = (static_cast<size_t>(t) * half + p) * 4u;
+                pev[base + 0] = cv;
+                pev[base + 1] = -sv;
+                pev[base + 2] = sv;
+                pev[base + 3] = cv;
+            }
+        }
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out, {{x, xv}, {pe, pev}, {g_logits, gv}}, {}, got);
+
+        std::vector<float> ref(S * H * D, 0.0f);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < H; ++h) {
+                const uint32_t row = s * H + h;
+                const float gate = 2.0f / (1.0f + std::exp(-gv[row]));
+                for (uint32_t p = 0; p < half; ++p) {
+                    const size_t base = (static_cast<size_t>(row) * half + p) * 4u;
+                    const float cv = pev[base + 0];
+                    const float sv = pev[base + 2];
+                    const float x0 = xv[row * D + p];
+                    const float x1 = xv[row * D + half + p];
+                    ref[row * D + p] = (x0 * cv - x1 * sv) * gate;
+                    ref[row * D + half + p] = (x0 * sv + x1 * cv) * gate;
+                }
+            }
+        }
+        assert_close(ref, got, 4e-2f, "sd_ltxav_neox_rope_and_gated_head_mul");
+        ggml_free(ctx);
+    }
+
+    // 2. Native GGML_OP_ROPE (with freq_factors) + 4D Q-scaled/V-normed manual GQA SDPA + layer_scalar MUL
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t S = 12, H_q = 4, H_kv = 2, D = 64;
+        ggml_tensor* q_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H_q, S, 1);
+        ggml_tensor* k_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H_kv, S, 1);
+        ggml_tensor* v_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, H_kv, S, 1);
+        ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S);
+        ggml_tensor* ff = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D / 2u);
+        ggml_tensor* mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, S, S);
+        ggml_tensor* lscalar = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 1);
+
+        ggml_tensor* v_n = ggml_rms_norm(ctx, v_in, 1e-6f);
+        ggml_tensor* q_r = ggml_rope_ext(ctx, q_in, pos, ff, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
+                                         8192, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_tensor* k_r = ggml_rope_ext(ctx, k_in, pos, ff, static_cast<int>(D), GGML_ROPE_TYPE_NEOX,
+                                         8192, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        // Unscaled attention pattern: scale Q by sqrt(D), then scale KQ by 1/sqrt(D) -> effective scale = 1.0
+        ggml_tensor* q_sc = ggml_scale(ctx, q_r, std::sqrt(static_cast<float>(D)));
+        ggml_tensor* q_h = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, q_sc, 0, 2, 1, 3)), D, S, H_q);
+        ggml_tensor* k_h = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, k_r, 0, 2, 1, 3)), D, S, H_kv);
+        ggml_tensor* v_h = ggml_reshape_3d(ctx, ggml_cont(ctx, ggml_permute(ctx, v_n, 1, 2, 0, 3)), S, D, H_kv);
+        ggml_tensor* kq = ggml_mul_mat(ctx, k_h, q_h);
+        kq = ggml_scale(ctx, kq, 1.0f / std::sqrt(static_cast<float>(D)));
+        kq = ggml_add(ctx, kq, mask);
+        kq = ggml_soft_max(ctx, kq);
+        ggml_tensor* kqv = ggml_mul_mat(ctx, v_h, kq);
+        kqv = ggml_reshape_4d(ctx, kqv, D, S, H_q, 1);
+        kqv = ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3));
+        kqv = ggml_reshape_3d(ctx, kqv, H_q * D, S, 1);
+        ggml_tensor* out = ggml_mul(ctx, kqv, lscalar);
+
+        auto qv = rand_vec(rng, S * H_q * D, -0.4f, 0.4f);
+        auto kv = rand_vec(rng, S * H_kv * D, -0.4f, 0.4f);
+        auto vv = rand_vec(rng, S * H_kv * D, -0.5f, 0.5f);
+        std::vector<int32_t> pos_v(S);
+        for (uint32_t s = 0; s < S; ++s) pos_v[s] = static_cast<int32_t>(s);
+        std::vector<float> ff_v(D / 2u, 1.0f);
+        for (uint32_t p = D / 4u; p < D / 2u; ++p) ff_v[p] = 1e30f; // partial rotary (Gemma4 global style)
+        std::vector<float> mask_v(S * S, 0.0f);
+        for (uint32_t iq = 0; iq < S; ++iq)
+            for (uint32_t ik = iq + 1u; ik < S; ++ik)
+                mask_v[iq * S + ik] = -1e9f;
+        std::vector<float> ls_v{0.625f};
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out,
+                           {{q_in, qv}, {k_in, kv}, {v_in, vv}, {ff, ff_v}, {mask, mask_v}, {lscalar, ls_v}},
+                           {}, got, {{pos, pos_v}});
+
+        // Exact FP32 reference: partial NeoX RoPE (freq_factors) + v_norm + unscaled causal GQA SDPA + layer_scalar
+        auto apply_neox_rope_ref = [&](const std::vector<float>& src, uint32_t H) {
+            std::vector<float> dst = src;
+            const uint32_t half_d = D / 2u;
+            for (uint32_t s = 0; s < S; ++s) {
+                for (uint32_t p = 0; p < half_d; ++p) {
+                    const float inv_f = std::pow(10000.0f, -2.0f * static_cast<float>(p) / static_cast<float>(D)) / ff_v[p];
+                    const float ang = static_cast<float>(pos_v[s]) * inv_f;
+                    const float cv = std::cos(ang), sv = std::sin(ang);
+                    for (uint32_t h = 0; h < H; ++h) {
+                        const size_t base = (static_cast<size_t>(s) * H + h) * D;
+                        const float x0 = src[base + p];
+                        const float x1 = src[base + half_d + p];
+                        dst[base + p] = x0 * cv - x1 * sv;
+                        dst[base + half_d + p] = x0 * sv + x1 * cv;
+                    }
+                }
+            }
+            return dst;
+        };
+        auto qr_ref = apply_neox_rope_ref(qv, H_q);
+        auto kr_ref = apply_neox_rope_ref(kv, H_kv);
+        std::vector<float> vn_ref(vv.size(), 0.0f);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < H_kv; ++h) {
+                const size_t base = (static_cast<size_t>(s) * H_kv + h) * D;
+                double sq = 0.0;
+                for (uint32_t d = 0; d < D; ++d) sq += static_cast<double>(vv[base + d]) * vv[base + d];
+                const float inv = 1.0f / std::sqrt(static_cast<float>(sq / D) + 1e-6f);
+                for (uint32_t d = 0; d < D; ++d) vn_ref[base + d] = vv[base + d] * inv;
+            }
+        }
+        std::vector<float> ref(static_cast<size_t>(S) * H_q * D, 0.0f);
+        const uint32_t gqa = H_q / H_kv;
+        for (uint32_t h = 0; h < H_q; ++h) {
+            const uint32_t kh = h / gqa;
+            for (uint32_t iq = 0; iq < S; ++iq) {
+                std::vector<float> sc(S, 0.0f);
+                float mx = -1e30f;
+                for (uint32_t ik = 0; ik < S; ++ik) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        dot += static_cast<double>(qr_ref[(iq * H_q + h) * D + d]) *
+                               static_cast<double>(kr_ref[(ik * H_kv + kh) * D + d]);
+                    }
+                    // Effective scale = sqrt(D) * (1/sqrt(D)) = 1.0
+                    sc[ik] = static_cast<float>(dot) + mask_v[iq * S + ik];
+                    mx = std::max(mx, sc[ik]);
+                }
+                double se = 0.0;
+                for (uint32_t ik = 0; ik < S; ++ik) { sc[ik] = std::exp(sc[ik] - mx); se += sc[ik]; }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t ik = 0; ik < S; ++ik) {
+                        acc += (sc[ik] / se) * static_cast<double>(vn_ref[(ik * H_kv + kh) * D + d]);
+                    }
+                    ref[(iq * H_q + h) * D + d] = static_cast<float>(acc) * ls_v[0];
+                }
+            }
+        }
+        assert_close(ref, got, 4e-2f, "sd_gemma4_rope_4d_sdpa_layer_scalar");
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

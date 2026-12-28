@@ -146,7 +146,7 @@ struct SdGraphSegment {
     const ggml_tensor* attn_pe = nullptr; // [2, 2, rot_dim/2, S_pe] F32 leaf or computed tensor
     uint32_t attn_pe_tok_offset = 0;      // Starting token index into attn_pe
 
-    // MultiAxisRope (standalone 2D/3D PE RoPE)
+    // MultiAxisRope (standalone 2D/3D PE RoPE or native GGML_OP_ROPE)
     const ggml_tensor* rope_pe = nullptr;
     uint32_t rope_pe_tok_offset = 0;
     uint32_t rope_n_heads = 0;
@@ -155,6 +155,8 @@ struct SdGraphSegment {
     uint32_t rope_seq = 0;
     bool rope_interleaved = true;
     bool rope_head_major = false;         // True if input/output are [D, S, H, 1] head-major
+    bool rope_is_ggml_op = false;         // True for native GGML_OP_ROPE (token-major in & out)
+    const ggml_tensor* rope_node = nullptr;
 
     // Norm2D (standalone RMSNorm / LayerNorm)
     bool norm_rms = false;
@@ -189,6 +191,13 @@ struct SdGraphSegment {
     };
     ElemKind elem_kind = ElemKind::Add;
     const ggml_tensor* elem_b = nullptr;
+    uint32_t elem_m = 0;                  // Optional explicit M/N override (0 = infer from input)
+    uint32_t elem_n = 0;
+    bool elem_b_col_bcast = false;        // B is [M, 1] broadcast across N
+    bool elem_b_scalar_bcast = false;     // B is [1] broadcast across [M, N]
+    bool elem_b_sigmoid = false;          // Apply sigmoid(B) * elem_b_post_scale before Add/Mul
+    float elem_b_post_scale = 1.0f;
+    bool elem_scale_sigmoid = false;      // Apply sigmoid(in) before scale/bias (ElemKind::Scale)
     float elem_scale = 1.0f;
     float elem_bias = 0.0f;
     UnaryActKind elem_unary = UnaryActKind::Silu;

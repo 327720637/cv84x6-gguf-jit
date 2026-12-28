@@ -1472,6 +1472,154 @@ TEST_CASE(joint_attention_per_head_rel_pos_bias_1_2_4_cores) {
     }
 }
 
+TEST_CASE(elemwise_col_scalar_sigmoid_and_direct_rope_1_2_4_cores) {
+    DetRng rng(0x17A25001u);
+
+    // 1. Per-row column-broadcast Mul with fused 2*sigmoid(B) (per-head attention gating)
+    {
+        const uint32_t M = 96;  // S=3, H=32
+        const uint32_t N = 128; // D=128
+        auto a_f = make_rand_f32(rng, M * N, -1.5f, 1.5f);
+        auto b_f = make_rand_f32(rng, M, -2.0f, 2.0f);
+        auto a_bf = f32_to_bf16_v(a_f);
+        auto b_bf = f32_to_bf16_v(b_f);
+        auto a_q = bf16_to_f32_v(a_bf);
+        auto b_q = bf16_to_f32_v(b_bf);
+
+        std::vector<float> ref(M * N, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            const float g = 2.0f / (1.0f + std::exp(-b_q[m]));
+            for (uint32_t n = 0; n < N; ++n) {
+                ref[m * N + n] = a_q[m * N + n] * g;
+            }
+        }
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            ElemwiseBin2dConfig cfg;
+            cfg.M = M; cfg.N = N;
+            cfg.op = DiffusionBinOp::Mul;
+            cfg.b_broadcast_col = true;
+            cfg.b_is_fp32 = false;
+            cfg.b_apply_sigmoid = true;
+            cfg.b_post_scale = 2.0f;
+            cfg.tag_a = 4; cfg.tag_b = 5; cfg.tag_out = 6;
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_elemwise_bin_4core(cmd, cfg);
+            IsaEmulator emu;
+            emu.alloc_region(cfg.tag_a, a_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(cfg.tag_b, b_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(cfg.tag_out, a_bf.size() * 2u + 256u, true, true);
+            emu.write_region(cfg.tag_a, 0, a_bf.data(), a_bf.size() * 2u);
+            emu.write_region(cfg.tag_b, 0, b_bf.data(), b_bf.size() * 2u);
+
+            verify_and_run(cmd, emu, ("elemwise_col_sigmoid_mul_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> got(M * N);
+            emu.read_region(cfg.tag_out, 0, got.data(), got.size() * 2u);
+            assert_acc(ref, bf16_to_f32_v(got), 0.9999, "elemwise_col_sigmoid_mul");
+        }
+    }
+
+    // 2. Scalar-broadcast FP32 Mul (layer_scalar) + Sigmoid Scale2D
+    {
+        const uint32_t M = 37, N = 256;
+        auto a_f = make_rand_f32(rng, M * N, -2.0f, 2.0f);
+        auto a_bf = f32_to_bf16_v(a_f);
+        auto a_q = bf16_to_f32_v(a_bf);
+        const float scalar = 0.375f;
+
+        std::vector<float> ref_mul(M * N, 0.0f);
+        std::vector<float> ref_sig(M * N, 0.0f);
+        for (size_t i = 0; i < M * N; ++i) {
+            ref_mul[i] = a_q[i] * scalar;
+            ref_sig[i] = (1.0f / (1.0f + std::exp(-a_q[i]))) * 2.0f;
+        }
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            ElemwiseBin2dConfig cfg;
+            cfg.M = M; cfg.N = N;
+            cfg.op = DiffusionBinOp::Mul;
+            cfg.b_broadcast_scalar = true;
+            cfg.b_is_fp32 = true;
+            cfg.tag_a = 4; cfg.tag_b = 5; cfg.tag_out = 6;
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_elemwise_bin_4core(cmd, cfg);
+            IsaEmulator emu;
+            emu.alloc_region(cfg.tag_a, a_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(cfg.tag_b, 256u, false, true);
+            emu.alloc_region(cfg.tag_out, a_bf.size() * 2u + 256u, true, true);
+            emu.write_region(cfg.tag_a, 0, a_bf.data(), a_bf.size() * 2u);
+            emu.write_region(cfg.tag_b, 0, &scalar, sizeof(float));
+            verify_and_run(cmd, emu, ("elemwise_scalar_fp32_mul_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> got(M * N);
+            emu.read_region(cfg.tag_out, 0, got.data(), got.size() * 2u);
+            assert_acc(ref_mul, bf16_to_f32_v(got), 0.9999, "elemwise_scalar_fp32_mul");
+
+            Scale2dConfig sc;
+            sc.rows = M; sc.cols = N; sc.scale = 2.0f; sc.bias = 0.0f; sc.apply_sigmoid = true;
+            sc.tag_in = 4; sc.tag_out = 6;
+            MultiCoreCmdBuffer cmd2(nc, 0);
+            emit_scale_4core(cmd2, sc);
+            IsaEmulator emu2;
+            emu2.alloc_region(sc.tag_in, a_bf.size() * 2u + 256u, false, true);
+            emu2.alloc_region(sc.tag_out, a_bf.size() * 2u + 256u, true, true);
+            emu2.write_region(sc.tag_in, 0, a_bf.data(), a_bf.size() * 2u);
+            verify_and_run(cmd2, emu2, ("scale_sigmoid_" + std::to_string(nc) + "c").c_str());
+            emu2.read_region(sc.tag_out, 0, got.data(), got.size() * 2u);
+            assert_acc(ref_sig, bf16_to_f32_v(got), 0.9999, "scale_sigmoid");
+        }
+    }
+
+    // 3. Direct tag_out != tag_act single-head NeoX MultiAxisRope (zero-transpose per-head path)
+    {
+        const uint32_t S = 128, H = 1, D = 128, half = D / 2u;
+        auto x_f = make_rand_f32(rng, S * H * D, -1.0f, 1.0f);
+        auto x_bf = f32_to_bf16_v(x_f);
+        auto x_q = bf16_to_f32_v(x_bf);
+        std::vector<float> cos_v(S * half), sin_v(S * half);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t p = 0; p < half; ++p) {
+                const float ang = 0.05f * static_cast<float>(s) * (1.0f + 0.1f * static_cast<float>(p));
+                cos_v[s * half + p] = std::cos(ang);
+                sin_v[s * half + p] = std::sin(ang);
+            }
+        }
+        std::vector<float> ref(S * D, 0.0f);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t p = 0; p < half; ++p) {
+                const float x0 = x_q[s * D + p];
+                const float x1 = x_q[s * D + half + p];
+                const float c = cos_v[s * half + p];
+                const float sn = sin_v[s * half + p];
+                ref[s * D + p] = x0 * c - x1 * sn;
+                ref[s * D + half + p] = x0 * sn + x1 * c;
+            }
+        }
+        const uint64_t cs_stride = align_up_sz(cos_v.size() * sizeof(float), 256u);
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiAxisRopeConfig rc;
+            rc.S = S; rc.n_heads = H; rc.head_dim = D; rc.rot_dim = D;
+            rc.interleaved = false;
+            rc.tag_act = 4; rc.tag_out = 6; rc.tag_rope = 10;
+            rc.offset_in = 0; rc.offset_out = 0;
+            rc.offset_cos = 0; rc.offset_sin = cs_stride;
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_multiaxis_rope_4core(cmd, rc);
+            IsaEmulator emu;
+            emu.alloc_region(rc.tag_act, x_bf.size() * 2u + 256u, false, true);
+            emu.alloc_region(rc.tag_out, x_bf.size() * 2u + 256u, true, true);
+            emu.alloc_region(rc.tag_rope, cs_stride * 2u + 256u, false, true);
+            emu.write_region(rc.tag_act, 0, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(rc.tag_rope, 0, cos_v.data(), cos_v.size() * sizeof(float));
+            emu.write_region(rc.tag_rope, cs_stride, sin_v.data(), sin_v.size() * sizeof(float));
+            verify_and_run(cmd, emu, ("direct_neox_rope_h1_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> got(S * D);
+            emu.read_region(rc.tag_out, 0, got.data(), got.size() * 2u);
+            assert_acc(ref, bf16_to_f32_v(got), 0.9999, "direct_neox_rope_h1");
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_diffusion_2d");
 }
