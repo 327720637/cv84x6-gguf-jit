@@ -11,6 +11,7 @@
 #include "cv84x6/jit_ops.hpp"
 #include "command_buffer.hpp"
 #include "recurrent_move.hpp"
+#include "weight_key.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1141,7 +1142,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
     BufferContext* wbuf0 = g.visits.front().wq ? find_buffer(g.visits.front().wq->buffer) : nullptr;
     if (!wbuf0) return fail("no_wbuf0");
 
-    auto aux = wbuf0->loop_packs.get_or_build(g.structural_hash, [&] { return build_loop_aux_pack(rt, g); });
+    auto aux = wbuf0->loop_packs.get_or_build(loop_weight_key(g), [&] { return build_loop_aux_pack(rt, g); });
     WeightTagTable wtable = aux->weights;
 
     const uint32_t M = g.M;

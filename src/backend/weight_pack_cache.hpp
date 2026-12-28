@@ -8,7 +8,7 @@
 namespace cv84x6::backend {
 
 // One cache per weight buffer and executor. Variants share the model's plan
-// budget, but each graph shape publishes its own immutable bindings and layout.
+// budget, but each distinct weight layout publishes its own immutable bindings.
 template<class Pack, class Plans>
 class WeightPackCache {
 public:

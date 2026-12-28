@@ -3,6 +3,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "backend/loop/weight_key.hpp"
 #include "backend/weight_pack_cache.hpp"
 #include "backend/weight_tags.hpp"
 #include "../src/sampling_prefix.hpp"
@@ -26,6 +27,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -3512,6 +3514,43 @@ TEST_CASE(generic_geglu_4norm_kvshare_ple_prune_softcap_and_vit_match) {
         ASSERT_NEAR(vit.layers[0].down_clamp.in_max, 7.0f, 1e-5f);
         ggml_free(ctx);
     }
+}
+
+TEST_CASE(loop_weight_key_tracks_packed_inputs_across_request_shapes) {
+    ggml_tensor a{}, b{};
+    MatchedLoopGraph graph;
+    graph.hidden_size = 256;
+    graph.visits.resize(2);
+    graph.visits[0].wq = &a;
+    graph.visits[1].wq = &b;
+    const auto key = backend::loop_weight_key(graph);
+    graph.M = 128;
+    graph.n_outputs = 1;
+    graph.structural_hash = 123;
+    graph.visits[0].k_cache = &b;
+    graph.visits[0].conv_states_all = &a;
+    graph.visits[1].conv_n_seqs = 4;
+    graph.visits[1].conv_n_seq_tokens = 32;
+    ASSERT_EQ(backend::loop_weight_key(graph), key);
+
+    auto distinct = [&](auto change) {
+        auto other = graph;
+        change(other);
+        ASSERT_TRUE(backend::loop_weight_key(other) != key);
+    };
+    distinct([&](auto& g) { g.output_res_mix.query = &a; });
+    distinct([&](auto& g) { g.visits[0].attn_norm_w[2] = &b; });
+    distinct([&](auto& g) { g.visits[1].loop_ctrl[3].ctrl_forget = &a; });
+    distinct([&](auto& g) { g.visits[1].v_conv.dyn_proj_w = &b; });
+    distinct([&](auto& g) { g.visits[0].ffn_gate_up_scale = &a; });
+    distinct([](auto& g) { g.visits[1].rel_extent = 256; });
+    distinct([](auto& g) { std::swap(g.visits[0], g.visits[1]); });
+    ggml_backend_buffer buffer{};
+    a.buffer = &buffer;
+    ASSERT_TRUE(backend::loop_weight_key(graph) != key);
+    a.buffer = nullptr;
+    a.data = &b;
+    ASSERT_TRUE(backend::loop_weight_key(graph) != key);
 }
 
 TEST_CASE(weight_pack_publishes_complete_metadata_and_reuses_one_plan_budget) {
