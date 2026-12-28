@@ -7,6 +7,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
 > 文档导航：
+> - **常见报错、排障指南与使用问答（安装 / 驱动 / ION / 多芯 / 精度 / 调优 / 仿真器）** → [FAQ.md](FAQ.md)
 > - **非系统依赖全景清单（`libbmlib` 25 符号 / 固件协议 / TPU 硬件指令集）** → [docs/dependencies.md](docs/dependencies.md)
 > - **演进路线图与 P0/P1/P2/P3 模型生态适配清单** → [TODO.md](TODO.md)
 > - **已测社区模型源链接、单路 / 1–8 路并发性能与精度汇总** → [MODELS.md](MODELS.md)
@@ -311,6 +312,7 @@ AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经�
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
 skills/           面向 Code Agent 的代码编写规范、算子适配、性能优化与多 GGML 前端对接实战经验库（随 PR 持续自动沉淀）
 MODELS.md         已测开源社区模型源链接、性能（单路 + 1-8 路并发）与精度总表
+FAQ.md            常见报错、排障指南与使用问答（安装 / 驱动 / ION / 多芯 / 精度 / 调优 / 仿真器）
 LICENSE / NOTICE  Apache-2.0 开源协议与第三方许可声明
 ```
 
