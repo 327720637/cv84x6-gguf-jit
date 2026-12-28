@@ -77,24 +77,30 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
     }
 
     if (moe.has_shared_expert) {
-        const auto* sgm = lookup(moe.shexp_gate_w);
-        const auto* sum = lookup(moe.shexp_up_w);
-        const auto* sdm = lookup(moe.shexp_down_w);
-        if (!sgm || !sum || !sdm || sgm->group_size != dm->group_size ||
-            sum->group_size != dm->group_size || sdm->group_size != dm->group_size) return false;
+        auto resolve_sh = [&](const ggml_tensor* t, uint64_t& w_off, uint64_t& q_off,
+                              uint32_t& bits, uint16_t& sym_zp) -> bool {
+            if (!t || t->buffer != l.attn_norm_w->buffer) return false;
+            if (t->type == GGML_TYPE_BF16 && ggml_is_matrix(t) && ggml_is_contiguous(t)) {
+                w_off = wbuf0->offset_of(t);
+                q_off = 0;
+                bits = 16u;
+                sym_zp = 0;
+                return true;
+            }
+            const auto* m = lookup(t);
+            if (!m || m->group_size != dm->group_size) return false;
+            w_off = m->w_offset;
+            q_off = m->q_offset;
+            bits = m->weight_bits;
+            sym_zp = m->sym_zp_bf16;
+            return true;
+        };
+        if (!resolve_sh(moe.shexp_gate_w, out.sh_gate_w, out.sh_gate_q, out.sh_gate_bits, out.sh_gate_sym_zp) ||
+            !resolve_sh(moe.shexp_up_w, out.sh_up_w, out.sh_up_q, out.sh_up_bits, out.sh_up_sym_zp) ||
+            !resolve_sh(moe.shexp_down_w, out.sh_down_w, out.sh_down_q, out.sh_down_bits, out.sh_down_sym_zp)) {
+            return false;
+        }
         out.has_shared = true;
-        out.sh_gate_w = sgm->w_offset;
-        out.sh_gate_q = sgm->q_offset;
-        out.sh_gate_bits = sgm->weight_bits;
-        out.sh_gate_sym_zp = sgm->sym_zp_bf16;
-        out.sh_up_w = sum->w_offset;
-        out.sh_up_q = sum->q_offset;
-        out.sh_up_bits = sum->weight_bits;
-        out.sh_up_sym_zp = sum->sym_zp_bf16;
-        out.sh_down_w = sdm->w_offset;
-        out.sh_down_q = sdm->q_offset;
-        out.sh_down_bits = sdm->weight_bits;
-        out.sh_down_sym_zp = sdm->sym_zp_bf16;
         if (moe.shexp_gate_inp_w != nullptr) {
             if (moe.shexp_gate_inp_w->buffer != l.attn_norm_w->buffer) return false;
             out.has_shared_gate = true;

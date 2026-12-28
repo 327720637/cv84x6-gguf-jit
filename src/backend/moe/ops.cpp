@@ -246,6 +246,7 @@ void fill_moe_attn_layer_cfg(const BackendContext& ctx, const MatchedLlmGraph& g
         if (l.wo_b) woff.o_b = wbuf0->offset_of(l.wo_b);
         tcfg.has_qk_norm = (l.q_norm_w != nullptr);
         tcfg.has_full_qk_norm = l.has_full_qk_norm;
+        tcfg.qk_norm_post_rope = l.qk_norm_post_rope;
         tcfg.attn_output_gate = l.attn_output_gate;
         tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
         tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);

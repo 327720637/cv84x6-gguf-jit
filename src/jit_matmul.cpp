@@ -2188,10 +2188,19 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     {
         Dq2MatMulConfig c1;
         c1.M = cfg.M; c1.K = cfg.K; c1.N = cfg.N;
-        c1.group_size = cfg.group_size; c1.weight_bits = cfg.gate_bits;
-        validate_config(c1);
-        c1.weight_bits = cfg.up_bits;
-        validate_config(c1);
+        c1.group_size = cfg.group_size;
+        if (cfg.gate_bits == 16u) {
+            if ((cfg.K % 16u) != 0) throw std::invalid_argument("Dq2FusedSwiGluConfig: BF16 gate K must be multiple of 16");
+        } else {
+            c1.weight_bits = cfg.gate_bits;
+            validate_config(c1);
+        }
+        if (cfg.up_bits == 16u) {
+            if ((cfg.K % 16u) != 0) throw std::invalid_argument("Dq2FusedSwiGluConfig: BF16 up K must be multiple of 16");
+        } else {
+            c1.weight_bits = cfg.up_bits;
+            validate_config(c1);
+        }
     }
 
     const bool decode_path = (cfg.M <= kNpuNum);
@@ -2199,10 +2208,10 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     partition_n_cores(cfg.N, num_cores, core_n_start, core_n_len);
     const uint32_t max_core_n = *std::max_element(core_n_len, core_n_len + num_cores);
 
-    const uint32_t gate_p0 = plane0_k_bytes_for(cfg.K, cfg.gate_bits);
-    const uint32_t gate_p1 = plane1_k_bytes_for(cfg.K, cfg.gate_bits);
-    const uint32_t up_p0 = plane0_k_bytes_for(cfg.K, cfg.up_bits);
-    const uint32_t up_p1 = plane1_k_bytes_for(cfg.K, cfg.up_bits);
+    const uint32_t gate_p0 = (cfg.gate_bits == 16u) ? (cfg.K * 2u) : plane0_k_bytes_for(cfg.K, cfg.gate_bits);
+    const uint32_t gate_p1 = (cfg.gate_bits == 16u) ? 0u : plane1_k_bytes_for(cfg.K, cfg.gate_bits);
+    const uint32_t up_p0 = (cfg.up_bits == 16u) ? (cfg.K * 2u) : plane0_k_bytes_for(cfg.K, cfg.up_bits);
+    const uint32_t up_p1 = (cfg.up_bits == 16u) ? 0u : plane1_k_bytes_for(cfg.K, cfg.up_bits);
     const uint32_t max_p0 = std::max(gate_p0, up_p0);
     const uint32_t max_p1 = std::max(gate_p1, up_p1);
     const bool any_split = (max_p1 > 0);
@@ -2434,12 +2443,14 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                               w_n_base + local_n, 0, lmem.whi_addr[0]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_gate);
                 }
-                st.emit_dma_tensor(
-                    g_lm ? make_s2l_scale_zp_lane_major(tn, g_lm, ng_total, cfg.tag_scale_zp, core_gq,
-                                                        w_n_base + local_n, lmem.q_addr[0], cfg.gate_sym_zp_bf16)
-                         : make_s2l_scale_zp(tn, ng_total, ng_total, cfg.tag_scale_zp, core_gq,
-                                             w_n_base + local_n, 0, lmem.q_addr[0], cfg.gate_sym_zp_bf16),
-                    PatchRole::ScaleZp, PatchRole::None, cfg.slot_gate);
+                if (cfg.gate_bits != 16u) {
+                    st.emit_dma_tensor(
+                        g_lm ? make_s2l_scale_zp_lane_major(tn, g_lm, ng_total, cfg.tag_scale_zp, core_gq,
+                                                            w_n_base + local_n, lmem.q_addr[0], cfg.gate_sym_zp_bf16)
+                             : make_s2l_scale_zp(tn, ng_total, ng_total, cfg.tag_scale_zp, core_gq,
+                                                 w_n_base + local_n, 0, lmem.q_addr[0], cfg.gate_sym_zp_bf16),
+                        PatchRole::ScaleZp, PatchRole::None, cfg.slot_gate);
+                }
             };
 
             const uint8_t tag_up_w = cfg.tag_up_weight ? cfg.tag_up_weight : cfg.tag_weight;
@@ -2462,12 +2473,14 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                               w_n_base + local_n, 0, lmem.whi_addr[1]),
                         PatchRole::Weight, PatchRole::None, cfg.slot_up);
                 }
-                st.emit_dma_tensor(
-                    u_lm ? make_s2l_scale_zp_lane_major(tn, u_lm, ng_total, tag_up_q, core_uq,
-                                                        w_n_base + local_n, lmem.q_addr[1], cfg.up_sym_zp_bf16)
-                         : make_s2l_scale_zp(tn, ng_total, ng_total, tag_up_q, core_uq,
-                                             w_n_base + local_n, 0, lmem.q_addr[1], cfg.up_sym_zp_bf16),
-                    PatchRole::ScaleZp, PatchRole::None, cfg.slot_up);
+                if (cfg.up_bits != 16u) {
+                    st.emit_dma_tensor(
+                        u_lm ? make_s2l_scale_zp_lane_major(tn, u_lm, ng_total, tag_up_q, core_uq,
+                                                            w_n_base + local_n, lmem.q_addr[1], cfg.up_sym_zp_bf16)
+                             : make_s2l_scale_zp(tn, ng_total, ng_total, tag_up_q, core_uq,
+                                                 w_n_base + local_n, 0, lmem.q_addr[1], cfg.up_sym_zp_bf16),
+                        PatchRole::ScaleZp, PatchRole::None, cfg.slot_up);
+                }
             };
 
             auto store_out = [&](uint32_t t_idx) {
@@ -2491,17 +2504,20 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                 load_up(t);
                 if (t > 0) store_out(t - 1);
 
-                emit_dequant_weight_tile(st, tn, cfg.K, cfg.group_size,
-                                         cfg.gate_bits, cfg.weight_signed,
-                                         lmem.w_addr[0], lmem.whi_addr[0],
-                                         lmem.u8q_addr, lmem.q_addr[0], lmem.dq_and_sw_addr,
-                                         cfg.gate_sym_zp_bf16, false,
-                                         cfg.gate_bits == 5u && (cfg.K % 256u) != 0);
+                const uint32_t gate_w_mm = (cfg.gate_bits == 16u) ? lmem.w_addr[0] : lmem.dq_and_sw_addr;
+                if (cfg.gate_bits != 16u) {
+                    emit_dequant_weight_tile(st, tn, cfg.K, cfg.group_size,
+                                             cfg.gate_bits, cfg.weight_signed,
+                                             lmem.w_addr[0], lmem.whi_addr[0],
+                                             lmem.u8q_addr, lmem.q_addr[0], lmem.dq_and_sw_addr,
+                                             cfg.gate_sym_zp_bf16, false,
+                                             cfg.gate_bits == 5u && (cfg.K % 256u) != 0);
+                }
                 if (decode_path) {
-                    st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
+                    st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, gate_w_mm, lmem.x_addr,
                                             lmem.gate_bf_addr, false));
                 } else {
-                    st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.dq_and_sw_addr,
+                    st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, gate_w_mm,
                                             lmem.gate_bf_addr, false));
                 }
                 st.parallel_end();
@@ -2511,20 +2527,23 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                 st.parallel_begin();
                 if (t + 1 < num_n_tiles) load_gate(t + 1);
 
-                emit_dequant_weight_tile(st, tn, cfg.K, cfg.group_size,
-                                         cfg.up_bits, cfg.weight_signed,
-                                         lmem.w_addr[1], lmem.whi_addr[1],
-                                         lmem.u8q_addr, lmem.q_addr[1], lmem.dq_and_sw_addr,
-                                         cfg.up_sym_zp_bf16, false,
-                                         cfg.up_bits == 5u && (cfg.K % 256u) != 0);
+                const uint32_t up_w_mm = (cfg.up_bits == 16u) ? lmem.w_addr[1] : lmem.dq_and_sw_addr;
+                if (cfg.up_bits != 16u) {
+                    emit_dequant_weight_tile(st, tn, cfg.K, cfg.group_size,
+                                             cfg.up_bits, cfg.weight_signed,
+                                             lmem.w_addr[1], lmem.whi_addr[1],
+                                             lmem.u8q_addr, lmem.q_addr[1], lmem.dq_and_sw_addr,
+                                             cfg.up_sym_zp_bf16, false,
+                                             cfg.up_bits == 5u && (cfg.K % 256u) != 0);
+                }
                 if (decode_path) {
-                    st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, lmem.dq_and_sw_addr, lmem.x_addr,
+                    st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, up_w_mm, lmem.x_addr,
                                             lmem.up_bf_addr, false));
                     // 64-lane in-LMEM FP32 GLU directly on [tn, tm], followed by 1 single WcTs!
                     emit_glu_tile(st, tn, tm, lmem.gate_bf_addr, lmem.up_bf_addr, lmem.gate_bf_addr);
                     st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.gate_bf_addr, lmem.y_out_addr[out_slot]));
                 } else {
-                    st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, lmem.dq_and_sw_addr,
+                    st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, up_w_mm,
                                             lmem.up_bf_addr, false));
 
                     // In-LMEM FP32 GLU: out = act(gate) * up (exact parity with emit_swiglu_4core!)

@@ -86,6 +86,7 @@ void repack_and_upload_row_k_slices(const std::vector<BufferContext*>& rank_bufs
 #ifdef CV84X6_ENABLE_BMLIB
 std::string scale_group_key(const ggml_tensor* t);
 bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta);
+bool resolve_head_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta);
 uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w, BareRuntime& rt);
 bool map_ggml_embd_type(ggml_type tp, GgmlType& out);
 void dequant_embd_rows_to_bf16(const ggml_tensor* embd_w, GgmlType gt, const int32_t* tok_ids, uint32_t n_rows,

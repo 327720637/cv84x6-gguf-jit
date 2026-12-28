@@ -239,6 +239,7 @@ struct MatchedLlmLayer {
     bool ffn_is_non_gated_relu_sqr = false;
     float ffn_relu_cap_limit = 0.0f;
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
+    bool qk_norm_post_rope = false; // Per-head QK-Norm applied after RoPE (RMSNorm(RoPE(x)))
 
     // Pre-attention RMSNorm (standard Pre-Norm) OR Hyper-Connections Mixers (when is_hc / is_linear_hc)
     const ggml_tensor* attn_norm_w = nullptr;

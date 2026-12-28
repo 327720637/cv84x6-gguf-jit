@@ -61,7 +61,7 @@ struct MoeProgramKey {
             cfg.is_shortconv, cfg.shortconv_has_state, cfg.shortconv_kernel,
             cfg.shortconv_n_seqs, cfg.shortconv_conv_w_tag, cfg.shortconv_state_slot_stride,
             cfg.attn_output_gate, cfg.attn_output_gate_separate, cfg.has_attn_gate_bias,
-            cfg.has_qk_norm, cfg.has_full_qk_norm, cfg.rope_interleaved,
+            cfg.has_qk_norm, cfg.has_full_qk_norm, cfg.qk_norm_post_rope, cfg.rope_interleaved,
             cfg.has_q_bias, cfg.has_k_bias, cfg.has_v_bias, cfg.has_o_bias,
             router.n_experts, router.weight_is_quantized, router.weight_bits,
             router.group_size, router.sym_zp_bf16, router.apply_gating_on_npu,

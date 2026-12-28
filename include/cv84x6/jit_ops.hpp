@@ -338,6 +338,7 @@ struct GqaAttentionConfig {
     bool rope_interleaved = false; // false = NEOX half-split (Qwen2/3/3.5); true = adjacent pairs (Llama 3)
     float attn_scale = 0.0f;   // 0.0 = 1/sqrt(head_dim)
     bool has_qk_norm = true;
+    bool qk_norm_post_rope = false;         // Apply per-head QK-Norm after RoPE instead of before
     bool has_v_norm = false;                // Unweighted per-head RMSNorm on V before KV cache write
     float v_norm_eps = 0.0f;                // 0.0 = use rms_eps
     bool attn_output_gate = false;          // out *= sigmoid(Gate) (interleaved in Q or separate attn_gate buffer)

@@ -1157,6 +1157,26 @@ bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, Repacked
     return true;
 }
 
+bool resolve_head_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta) {
+    if (resolve_weight_meta(t, out_buf, out_meta)) return true;
+    if (!t || !t->buffer || t->type != GGML_TYPE_BF16 || !ggml_is_matrix(t) || !ggml_is_contiguous(t)) {
+        return false;
+    }
+    out_buf = find_buffer(t->buffer);
+    if (!out_buf) return false;
+    out_meta = RepackedTensorInfo{};
+    out_meta.orig_type = GGML_TYPE_BF16;
+    out_meta.K = static_cast<uint32_t>(t->ne[0]);
+    out_meta.N = static_cast<uint32_t>(t->ne[1]);
+    out_meta.E = 1;
+    out_meta.group_size = 32;
+    out_meta.weight_bits = 16;
+    out_meta.w_offset = out_buf->offset_of(t);
+    out_meta.q_offset = 0;
+    out_meta.sym_zp_bf16 = 0;
+    return true;
+}
+
 uint64_t ensure_gdn_conv_w_transposed_addr(BufferContext* wbuf, const ggml_tensor* conv_w, BareRuntime& rt) {
     uint64_t off = wbuf->offset_of(conv_w);
     std::lock_guard<std::mutex> lk(wbuf->mu);

@@ -3425,7 +3425,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1, D, v_blk_bf_addr[slot], qk_f32_addr);
                     }
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, D, qk_f32_addr, q_in_bf_addr[slot]);
-                    if (cfg.has_qk_norm) {
+                    if (cfg.has_qk_norm && !cfg.qk_norm_post_rope) {
                         emit_lmem_rmsnorm_fp32(st, 1, D, cfg.rms_eps, qk_f32_addr, knw_bc_addr, m_blk_addr);
                     }
                     uint32_t k_out_f32 = qk_f32_addr;
@@ -3434,6 +3434,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                             cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
                                             /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
                         k_out_f32 = qk_rot_f32_addr;
+                    }
+                    if (cfg.has_qk_norm && cfg.qk_norm_post_rope) {
+                        emit_lmem_rmsnorm_fp32(st, 1, D, cfg.rms_eps, k_out_f32, knw_bc_addr, m_blk_addr);
                     }
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, 1, D, o_out_bf_addr[slot], k_out_f32);
                     st.parallel_end();
@@ -3509,7 +3512,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                     }
                     if (lb == 0u) {
                         emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, q_in_bf_addr[0]);
-                        if (cfg.has_qk_norm) {
+                        if (cfg.has_qk_norm && !cfg.qk_norm_post_rope) {
                             emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, qk_f32_addr, qnw_bc_addr, m_blk_addr);
                         }
                         uint32_t q_out_f32 = qk_f32_addr;
@@ -3518,6 +3521,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                                 cos_bc_base, sin_bc_base,
                                                 /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
                             q_out_f32 = qk_rot_f32_addr;
+                        }
+                        if (cfg.has_qk_norm && cfg.qk_norm_post_rope) {
+                            emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, q_out_f32, qnw_bc_addr, m_blk_addr);
                         }
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, qk_bf_addr, q_out_f32);
                     }
@@ -3780,7 +3786,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                         // TIU: on blk==0, prepare Q_rot in qk_bf_addr
                         if (blk == 0u) {
                             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, gqa, D, qk_f32_addr, q_in_bf_addr[q_slot]);
-                            if (cfg.has_qk_norm) {
+                            if (cfg.has_qk_norm && !cfg.qk_norm_post_rope) {
                                 emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, qk_f32_addr, qnw_bc_addr, m_blk_addr);
                             }
                             uint32_t q_out_f32 = qk_f32_addr;
@@ -3789,6 +3795,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                                     cos_bc_base + s * rope_bc_stride, sin_bc_base + s * rope_bc_stride,
                                                     /*bcast_cos_c=*/true, rope_t0_addr, rope_t1_addr);
                                 q_out_f32 = qk_rot_f32_addr;
+                            }
+                            if (cfg.has_qk_norm && cfg.qk_norm_post_rope) {
+                                emit_lmem_rmsnorm_fp32(st, gqa, D, cfg.rms_eps, q_out_f32, qnw_bc_addr, m_blk_addr);
                             }
                             emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, gqa, D, qk_bf_addr, q_out_f32);
                         }
@@ -3918,7 +3927,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                     cfg.tag_k, cfg.offset_k + kv_in_off, qk_bf_addr));
                     if (cfg.has_qk_norm || cfg.has_rope) {
                         emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, D, qk_f32_addr, qk_bf_addr);
-                        if (cfg.has_qk_norm) {
+                        if (cfg.has_qk_norm && !cfg.qk_norm_post_rope) {
                             emit_lmem_rmsnorm_fp32(st, tm, D, cfg.rms_eps, qk_f32_addr, knw_bc_addr, m_blk_addr);
                         }
                         uint32_t k_out_f32 = qk_f32_addr;
@@ -3927,6 +3936,9 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                                 cos0_addr, sin0_addr, /*bcast_cos_c=*/false,
                                                 rope_t0_addr, rope_t1_addr);
                             k_out_f32 = qk_rot_f32_addr;
+                        }
+                        if (cfg.has_qk_norm && cfg.qk_norm_post_rope) {
+                            emit_lmem_rmsnorm_fp32(st, tm, D, cfg.rms_eps, k_out_f32, knw_bc_addr, m_blk_addr);
                         }
                         emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, D, qk_bf_addr, k_out_f32);
                     }
@@ -3998,7 +4010,7 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                            DmaFormat::Bf16, cfg.tag_q, cfg.offset_q + q_in_off, qk_bf_addr);
                             if (cfg.has_qk_norm || cfg.has_rope) {
                                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, D, qk_f32_addr, qk_bf_addr);
-                                if (cfg.has_qk_norm) {
+                                if (cfg.has_qk_norm && !cfg.qk_norm_post_rope) {
                                     emit_lmem_rmsnorm_fp32(st, cur_bq, D, cfg.rms_eps,
                                                            qk_f32_addr, qnw_bc_addr, m_blk_addr);
                                 }
@@ -4008,6 +4020,10 @@ uint32_t emit_gqa_attention_4core(MultiCoreCmdBuffer& cmd_buf, const GqaAttentio
                                                         cos0_addr, sin0_addr, /*bcast_cos_c=*/false,
                                                         rope_t0_addr, rope_t1_addr);
                                     q_out_f32 = qk_rot_f32_addr;
+                                }
+                                if (cfg.has_qk_norm && cfg.qk_norm_post_rope) {
+                                    emit_lmem_rmsnorm_fp32(st, cur_bq, D, cfg.rms_eps,
+                                                           q_out_f32, qnw_bc_addr, m_blk_addr);
                                 }
                                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D,
                                              qk_bf_addr, q_out_f32);
