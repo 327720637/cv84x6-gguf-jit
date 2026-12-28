@@ -4,6 +4,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -51,20 +52,21 @@ public:
     template <typename BuildFn>
     std::shared_ptr<Entry> get_or_build(uint64_t key, BuildFn&& build_fn) {
         std::shared_ptr<InflightState> state;
-        std::vector<std::shared_ptr<Entry>> evicted;
+        std::list<CacheNode> evicted;
         uint64_t build_gen = 0u;
 
         {
             std::unique_lock<std::mutex> lk(mu_);
             for (;;) {
                 if (auto it = entries_.find(key); it != entries_.end()) {
-                    order_.splice(order_.begin(), order_, it->second.order_it);
+                    order_.splice(order_.begin(), order_, it->second);
                     ++hits_;
-                    return it->second.entry;
+                    return it->second->entry;
                 }
                 if (auto inf = inflight_.find(key); inf != inflight_.end()) {
                     auto wait_state = inf->second;
                     wait_state->cv.wait(lk, [&]() { return wait_state->done; });
+                    lk.unlock();
                     if (wait_state->error) {
                         std::rethrow_exception(wait_state->error);
                     }
@@ -104,22 +106,21 @@ public:
                 (max_bytes_ == 0u || entry_bytes <= max_bytes_)) {
                 while (!entries_.empty() &&
                        (entries_.size() >= max_entries_ ||
-                        (max_bytes_ > 0u && total_bytes_ + entry_bytes > max_bytes_))) {
+                        (max_bytes_ > 0u && total_bytes_ > max_bytes_ - entry_bytes))) {
                     evict_lru_locked(evicted);
                 }
                 try {
-                    order_.push_front(key);
+                    order_.emplace_front(CacheNode{key, built_entry, entry_bytes});
                     try {
-                        auto [it, inserted] = entries_.emplace(
-                            key, CacheNode{built_entry, entry_bytes, order_.begin()});
+                        auto [it, inserted] = entries_.emplace(key, order_.begin());
                         if (inserted) {
                             total_bytes_ += entry_bytes;
                         } else {
-                            order_.pop_front();
-                            order_.splice(order_.begin(), order_, it->second.order_it);
+                            evicted.splice(evicted.end(), order_, order_.begin());
+                            order_.splice(order_.begin(), order_, it->second);
                         }
                     } catch (...) {
-                        order_.pop_front();
+                        evicted.splice(evicted.end(), order_, order_.begin());
                         throw;
                     }
                 } catch (...) {
@@ -142,22 +143,12 @@ public:
     }
 
     void clear() {
-        std::vector<std::shared_ptr<Entry>> dropped;
+        std::list<CacheNode> dropped;
         {
             std::lock_guard<std::mutex> lk(mu_);
             ++generation_;
-            try {
-                dropped.reserve(entries_.size());
-            } catch (...) {
-            }
-            for (auto& kv : entries_) {
-                try {
-                    dropped.push_back(std::move(kv.second.entry));
-                } catch (...) {
-                }
-            }
             entries_.clear();
-            order_.clear();
+            dropped.splice(dropped.end(), order_);
             total_bytes_ = 0u;
         }
         // Destroy dropped references outside mu_.
@@ -193,9 +184,9 @@ public:
 
 private:
     struct CacheNode {
+        uint64_t key = 0u;
         std::shared_ptr<Entry> entry;
         size_t bytes = 0u;
-        std::list<uint64_t>::iterator order_it;
     };
 
     struct InflightState {
@@ -205,20 +196,15 @@ private:
         std::exception_ptr error;
     };
 
-    void evict_lru_locked(std::vector<std::shared_ptr<Entry>>& evicted) noexcept {
+    void evict_lru_locked(std::list<CacheNode>& evicted) noexcept {
         if (order_.empty()) return;
-        const uint64_t victim_key = order_.back();
-        order_.pop_back();
-        auto it = entries_.find(victim_key);
-        if (it == entries_.end()) return;
-        total_bytes_ -= it->second.bytes;
-        std::shared_ptr<Entry> victim = std::move(it->second.entry);
-        entries_.erase(it);
-        ++evictions_;
-        try {
-            evicted.push_back(std::move(victim));
-        } catch (...) {
+        auto victim_it = std::prev(order_.end());
+        if (auto it = entries_.find(victim_it->key); it != entries_.end()) {
+            entries_.erase(it);
+            total_bytes_ -= victim_it->bytes;
         }
+        evicted.splice(evicted.end(), order_, victim_it);
+        ++evictions_;
     }
 
     mutable std::mutex mu_;
@@ -229,8 +215,8 @@ private:
     uint64_t hits_ = 0u;
     uint64_t misses_ = 0u;
     uint64_t evictions_ = 0u;
-    std::list<uint64_t> order_;
-    std::unordered_map<uint64_t, CacheNode> entries_;
+    std::list<CacheNode> order_;
+    std::unordered_map<uint64_t, typename std::list<CacheNode>::iterator> entries_;
     std::unordered_map<uint64_t, std::shared_ptr<InflightState>> inflight_;
 };
 
