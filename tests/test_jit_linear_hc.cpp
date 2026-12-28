@@ -1103,6 +1103,215 @@ TEST_CASE(g3_emu_latent_moe_fast_decode_and_prefill_zb) {
     }
 }
 
+TEST_CASE(g3_emu_bf16_s2s_2d_lmem_tag31_and_indexer_prefill) {
+    // Regression for Linear HC 2D strided BF16 copy via Core 0 LMEM (S2L -> L2S):
+    //   1) Bare 0u LMEM addresses lack Tag 31 and must be rejected by G2 strict verifier & G3 emulator.
+    //   2) Tagged make_lmem_dma_addr(0u) passes G2/G3 with S2L dst Tag==31, L2S src Tag==31,
+    //      zero Tag-0 accesses, and LMEM capacity <= kLaneSize.
+    //   3) Multi-row non-16-aligned projection cropping (M>1, N not multiple of 16) and Direct
+    //      Indexer K prefill writes (contiguous + multi-run scattered) match reference 100% bit-exact.
+    auto emit_2d_copy = [](MultiCoreCmdBuffer& cmd, uint32_t rows, uint32_t cols,
+                           uint32_t src_stride, uint32_t dst_stride,
+                           uint8_t src_tag, uint64_t src_off,
+                           uint8_t dst_tag, uint64_t dst_off,
+                           uint16_t& msg, bool use_lmem_tag) {
+        if (rows == 0 || cols == 0) return;
+        const uint32_t w_eu = align_up(cols, kEuBytes / 2u);
+        ASSERT_TRUE(static_cast<uint64_t>(w_eu) * 2ULL <= kLaneSize);
+        const uint32_t max_slices = kLaneSize / (w_eu * 2u);
+        const uint32_t max_rows_u16 = (UINT16_MAX / kNpuNum) * kNpuNum;
+        const uint32_t tile_rows = std::min<uint32_t>(rows, std::min<uint32_t>(max_slices * kNpuNum, max_rows_u16));
+        auto& st = cmd.core(0);
+        const uint64_t lmem_addr = use_lmem_tag ? make_lmem_dma_addr(0u) : 0ULL;
+        for (uint32_t r0 = 0; r0 < rows; r0 += tile_rows) {
+            const uint32_t tr = std::min(tile_rows, rows - r0);
+            const uint32_t n_slices = div_up(tr, kNpuNum);
+            ASSERT_TRUE(static_cast<uint64_t>(n_slices) * w_eu * 2ULL <= kLaneSize);
+            const uint64_t s_off = src_off + static_cast<uint64_t>(r0) * src_stride * 2ULL;
+            const uint64_t d_off = dst_off + static_cast<uint64_t>(r0) * dst_stride * 2ULL;
+
+            DmaTensorDesc s2l;
+            s2l.stride_enable = 1;
+            s2l.src_data_format = DmaFormat::Bf16;
+            s2l.src_nsize = 1;
+            s2l.src_csize = static_cast<uint16_t>(tr);
+            s2l.src_hsize = 1;
+            s2l.src_wsize = static_cast<uint16_t>(cols);
+            s2l.src_nstride = tr * src_stride;
+            s2l.src_cstride = src_stride;
+            s2l.src_hstride = src_stride;
+            s2l.src_wstride = 1;
+            s2l.dst_nsize = 1;
+            s2l.dst_csize = static_cast<uint16_t>(tr);
+            s2l.dst_hsize = 1;
+            s2l.dst_wsize = static_cast<uint16_t>(cols);
+            s2l.dst_nstride = n_slices * w_eu;
+            s2l.dst_cstride = w_eu;
+            s2l.dst_hstride = w_eu;
+            s2l.dst_wstride = 1;
+            s2l.src_addr = make_tagged_addr(src_tag, s_off);
+            s2l.dst_addr = lmem_addr;
+            st.emit_dma_tensor(s2l);
+
+            DmaTensorDesc l2s;
+            l2s.stride_enable = 1;
+            l2s.src_data_format = DmaFormat::Bf16;
+            l2s.src_nsize = 1;
+            l2s.src_csize = static_cast<uint16_t>(tr);
+            l2s.src_hsize = 1;
+            l2s.src_wsize = static_cast<uint16_t>(cols);
+            l2s.src_nstride = n_slices * w_eu;
+            l2s.src_cstride = w_eu;
+            l2s.src_hstride = w_eu;
+            l2s.src_wstride = 1;
+            l2s.dst_nsize = 1;
+            l2s.dst_csize = static_cast<uint16_t>(tr);
+            l2s.dst_hsize = 1;
+            l2s.dst_wsize = static_cast<uint16_t>(cols);
+            l2s.dst_nstride = tr * dst_stride;
+            l2s.dst_cstride = dst_stride;
+            l2s.dst_hstride = dst_stride;
+            l2s.dst_wstride = 1;
+            l2s.src_addr = lmem_addr;
+            l2s.dst_addr = make_tagged_addr(dst_tag, d_off);
+            st.emit_dma_tensor(l2s);
+        }
+        cmd.emit_all_cores_barrier(msg++);
+    };
+
+    // 1. Negative check: bare 0u (missing LMEM Tag 31) must be rejected by strict verifier & emulator
+    {
+        MultiCoreCmdBuffer bad_cmd(CoreTopology{0, 4, true});
+        uint16_t msg = 0x18;
+        emit_2d_copy(bad_cmd, 4u, 4u, 16u, 4u, 4u, 0ULL, 4u, 256ULL, msg, /*use_lmem_tag=*/false);
+        bad_cmd.finalize();
+        VerifyOptions vopts;
+        vopts.strict_bindings = true;
+        std::vector<TensorBinding> binds = {{0x100000ULL, make_tagged_addr(4u, 0ULL), 4096u}};
+        auto vrep = verify_cmd_buffer(bad_cmd, binds, vopts);
+        ASSERT_TRUE(!vrep.ok);
+        IsaEmulator emu;
+        emu.alloc_region(4u, 4096u);
+        auto er = emu.execute(bad_cmd, true);
+        ASSERT_TRUE(!er.ok);
+    }
+
+    // 2. Positive multi-row non-16-aligned projection crop across 1/2/4 cores
+    DetRng rng(0xBADC0FFEE1234ULL);
+    struct CropCase { uint32_t M; uint32_t N; };
+    const std::vector<CropCase> crop_cases = {{2u, 4u}, {4u, 4u}, {4u, 12u}, {17u, 7u}, {37u, 20u}, {19u, 33u}};
+    for (const auto& cc : crop_cases) {
+        const uint32_t N_pad = align_up(cc.N, 16u);
+        std::vector<uint16_t> src_pad(static_cast<size_t>(cc.M) * N_pad, 0x7FC0u);
+        std::vector<uint16_t> ref_crop(static_cast<size_t>(cc.M) * cc.N, 0u);
+        for (uint32_t r = 0; r < cc.M; ++r) {
+            for (uint32_t c = 0; c < cc.N; ++c) {
+                const uint16_t v = f32_to_bf16(rng.uniform_f32(-3.0f, 3.0f));
+                src_pad[static_cast<size_t>(r) * N_pad + c] = v;
+                ref_crop[static_cast<size_t>(r) * cc.N + c] = v;
+            }
+            for (uint32_t c = cc.N; c < N_pad; ++c) {
+                src_pad[static_cast<size_t>(r) * N_pad + c] = f32_to_bf16((c & 1u) ? -512.0f : 512.0f);
+            }
+        }
+
+        const uint64_t off_src = 0ULL;
+        const uint64_t off_dst = align_up_sz(src_pad.size() * 2u, 256u);
+        const size_t total_b = static_cast<size_t>(off_dst) + align_up_sz(ref_crop.size() * 2u, 256u);
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc, true});
+            uint16_t msg = 0x18;
+            emit_2d_copy(cmd, cc.M, cc.N, N_pad, cc.N, 4u, off_src, 4u, off_dst, msg, /*use_lmem_tag=*/true);
+            cmd.finalize();
+
+            VerifyOptions vopts;
+            vopts.strict_bindings = true;
+            std::vector<TensorBinding> binds = {{0x200000ULL, make_tagged_addr(4u, 0ULL), static_cast<uint32_t>(total_b)}};
+            auto vrep = verify_cmd_buffer(cmd, binds, vopts);
+            ASSERT_TRUE(vrep.ok);
+
+            std::vector<DecodedGdma> gcmds;
+            std::string derr;
+            ASSERT_TRUE(decode_gdma_stream(cmd.core(0).gdma_data(), cmd.core(0).gdma_size(), gcmds, &derr));
+            uint32_t tensor_pairs = 0;
+            for (const auto& g : gcmds) {
+                if (g.kind != GdmaKind::Tensor) continue;
+                const auto& d = g.tensor;
+                ASSERT_TRUE(extract_tag(d.src_addr) != 0u);
+                ASSERT_TRUE(extract_tag(d.dst_addr) != 0u);
+                if (extract_tag(d.src_addr) == 4u) {
+                    ASSERT_EQ(extract_tag(d.dst_addr), kTagLocalMem);
+                    ASSERT_EQ(extract_offset(d.dst_addr), 0ULL);
+                } else {
+                    ASSERT_EQ(extract_tag(d.src_addr), kTagLocalMem);
+                    ASSERT_EQ(extract_offset(d.src_addr), 0ULL);
+                    ASSERT_EQ(extract_tag(d.dst_addr), 4u);
+                    tensor_pairs++;
+                }
+            }
+            ASSERT_TRUE(tensor_pairs >= 1u);
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, total_b + 256u);
+            emu.write_region(4u, off_src, src_pad.data(), src_pad.size() * 2u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> got(ref_crop.size(), 0u);
+            emu.read_region(4u, off_dst, got.data(), got.size() * 2u);
+            ASSERT_TRUE(got == ref_crop);
+        }
+    }
+
+    // 3. Direct Indexer K prefill writes (contiguous shifted write + scattered multi-run write)
+    for (uint32_t idx_hd : {64u, 128u}) {
+        const uint32_t M = 17u;
+        const uint32_t max_seq = 64u;
+        auto idx_k = to_bf16(rand_f32(rng, static_cast<size_t>(M) * idx_hd, -2.0f, 2.0f));
+        const uint16_t sentinel = f32_to_bf16(-123.5f);
+        std::vector<uint16_t> cache_init(static_cast<size_t>(max_seq) * idx_hd, sentinel);
+        auto cache_ref = cache_init;
+
+        // Multi-run scatter: rows [0..5) -> cells [3..8), rows [5..17) -> cells [20..32)
+        const std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t>>> runs = {
+            {0u, {5u, 3u}}, {5u, {12u, 20u}}
+        };
+        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+        uint16_t msg = 0x18;
+        for (const auto& rn : runs) {
+            const uint32_t tok0 = rn.first, len = rn.second.first, cell0 = rn.second.second;
+            emit_2d_copy(cmd, len, idx_hd, idx_hd, idx_hd,
+                         4u, static_cast<uint64_t>(tok0) * idx_hd * 2ULL,
+                         12u, static_cast<uint64_t>(cell0) * idx_hd * 2ULL,
+                         msg, /*use_lmem_tag=*/true);
+            for (uint32_t i = 0; i < len; ++i) {
+                std::memcpy(cache_ref.data() + static_cast<size_t>(cell0 + i) * idx_hd,
+                            idx_k.data() + static_cast<size_t>(tok0 + i) * idx_hd,
+                            idx_hd * sizeof(uint16_t));
+            }
+        }
+        cmd.finalize();
+        VerifyOptions vopts;
+        vopts.strict_bindings = true;
+        std::vector<TensorBinding> binds = {
+            {0x300000ULL, make_tagged_addr(4u, 0ULL), static_cast<uint32_t>(idx_k.size() * 2u)},
+            {0x400000ULL, make_tagged_addr(12u, 0ULL), static_cast<uint32_t>(cache_init.size() * 2u)},
+        };
+        ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4u, idx_k.size() * 2u + 256u);
+        emu.alloc_region(12u, cache_init.size() * 2u + 256u);
+        emu.write_region(4u, 0ULL, idx_k.data(), idx_k.size() * 2u);
+        emu.write_region(12u, 0ULL, cache_init.data(), cache_init.size() * 2u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> cache_got(cache_init.size(), 0u);
+        emu.read_region(12u, 0ULL, cache_got.data(), cache_got.size() * 2u);
+        ASSERT_TRUE(cache_got == cache_ref);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_linear_hc");
 }

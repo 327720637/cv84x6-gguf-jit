@@ -542,6 +542,261 @@ void test_residual_shortconv() {
     }
 }
 
+void test_residual_shortconv_dyn_stride_and_precheck() {
+    // 1. Negative validation: invalid dyn_stride and invalid core/head divisibility must throw
+    //    std::invalid_argument BEFORE emitting any BDC or GDMA descriptors.
+    {
+        auto expect_reject = [](uint32_t nc, const ResidualShortConvConfig& bad, const char* label) {
+            std::string pre_err;
+            if (validate_residual_shortconv_config(bad, nc, &pre_err) || pre_err.empty()) {
+                std::cerr << "[FAIL] " << label << ": validate_residual_shortconv_config did not reject\n";
+                std::exit(1);
+            }
+            // Simulate pre-populated KV/conv state and verify zero bytes are modified on rejection
+            const std::vector<uint8_t> sentinel_state(4096u, 0xA5u);
+            IsaEmulator emu;
+            emu.alloc_region(14u, sentinel_state.size(), true, true);
+            emu.write_region(14u, 0u, sentinel_state.data(), sentinel_state.size());
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            bool threw = false;
+            try {
+                emit_residual_shortconv_4core(cmd, bad);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            if (!threw) {
+                std::cerr << "[FAIL] " << label << ": expected std::invalid_argument\n";
+                std::exit(1);
+            }
+            for (uint32_t c = 0; c < nc; ++c) {
+                if (cmd.core(c).bdc_cmd_count() != 0 || cmd.core(c).gdma_cmd_count() != 0) {
+                    std::cerr << "[FAIL] " << label << ": emitted commands before rejecting!\n";
+                    std::exit(1);
+                }
+            }
+            std::vector<uint8_t> after_state(sentinel_state.size(), 0u);
+            emu.read_region(14u, 0u, after_state.data(), after_state.size());
+            if (after_state != sentinel_state) {
+                std::cerr << "[FAIL] " << label << ": state bytes modified after pre-check rejection!\n";
+                std::exit(1);
+            }
+            std::cout << "[PASS] " << label << "\n";
+        };
+
+        // 2 dynamic heads on 4 cores (non-divisible core layout)
+        ResidualShortConvConfig bad_cores;
+        bad_cores.channels = 256;
+        bad_cores.conv_kernel = 4;
+        bad_cores.n_seqs = 1;
+        bad_cores.n_seq_tokens = 4;
+        bad_cores.has_dynamic = true;
+        bad_cores.n_dyn_heads = 2;
+        bad_cores.dyn_stride = 16;
+        expect_reject(4u, bad_cores, "ShortConv_Reject_2DynHeads_4Core");
+
+        // dyn_stride explicitly non-zero but smaller than n_dyn_heads * K
+        ResidualShortConvConfig bad_stride = bad_cores;
+        bad_stride.dyn_stride = 7; // < 2 * 4 = 8
+        expect_reject(2u, bad_stride, "ShortConv_Reject_SmallDynStride");
+
+        // Per-head channels not multiple of 16
+        ResidualShortConvConfig bad_hch = bad_cores;
+        bad_hch.channels = 64;
+        bad_hch.n_dyn_heads = 8;
+        bad_hch.dyn_stride = 32;
+        expect_reject(4u, bad_hch, "ShortConv_Reject_UnalignedHeadCh");
+    }
+
+    // 2. Positive padded dyn_stride regression: widths 8 (2x4), 12 (4x3), 16 (4x4) with
+    //    multi-sequence multi-token inputs (n_seqs=2, n_seq_tokens=4 -> M=8), poisoned padding
+    //    columns, GDMA descriptor decoding assertions, and exact CPU reference comparison.
+    struct StrideCase {
+        const char* name;
+        uint32_t C;
+        uint32_t n_heads;
+        uint32_t K;
+        uint32_t dyn_stride;
+        std::vector<uint32_t> cores;
+    };
+    const std::vector<StrideCase> cases = {
+        {"Width8_2x4_Stride16",  128u, 2u, 4u, 16u, {1u, 2u}},
+        {"Width12_4x3_Stride16", 256u, 4u, 3u, 16u, {1u, 2u, 4u}},
+        {"Width16_4x4_Stride16", 256u, 4u, 4u, 16u, {1u, 2u, 4u}},
+        {"Width8_2x4_Compact0",  128u, 2u, 4u,  0u, {1u, 2u}},
+    };
+
+    std::mt19937 rng(4042);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+
+    for (const auto& tc : cases) {
+        const uint32_t n_seqs = 2u;
+        const uint32_t n_toks = 4u;
+        const uint32_t M = n_seqs * n_toks;
+        const uint32_t C = tc.C;
+        const uint32_t K = tc.K;
+        const uint32_t d_conv = K - 1u;
+        const uint32_t dyn_w = tc.n_heads * K;
+        const uint32_t eff_stride = (tc.dyn_stride != 0u) ? tc.dyn_stride : dyn_w;
+
+        std::vector<float> x_all(M * C), w_conv(K * C), init_st(n_seqs * d_conv * C);
+        std::vector<float> dyn_padded(M * eff_stride, 0.0f);
+        for (auto& v : x_all) v = dist(rng);
+        for (auto& v : w_conv) v = dist(rng) * 0.4f;
+        for (auto& v : init_st) v = dist(rng) * 0.5f;
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t j = 0; j < dyn_w; ++j) {
+                dyn_padded[m * eff_stride + j] = dist(rng) * 0.4f;
+            }
+            // Poison padded tail columns so any compact-stride misread immediately fails!
+            for (uint32_t j = dyn_w; j < eff_stride; ++j) {
+                dyn_padded[m * eff_stride + j] = (j & 1u) ? -777.0f : 999.0f;
+            }
+        }
+
+        auto x_bf = to_bf16_vec(x_all);
+        auto dyn_bf = to_bf16_vec(dyn_padded);
+        auto x_q = from_bf16_vec(x_bf);
+        auto dyn_q = from_bf16_vec(dyn_bf);
+
+        const float sc_dyn = 1.0f / std::sqrt(static_cast<float>(2u * K + 1u));
+        const uint32_t head_ch = C / tc.n_heads;
+        std::vector<float> ref_y(M * C, 0.0f);
+        std::vector<float> ref_final_st(n_seqs * d_conv * C, 0.0f);
+        for (uint32_t s = 0; s < n_seqs; ++s) {
+            std::vector<float> win((d_conv + n_toks) * C);
+            std::copy(init_st.begin() + s * d_conv * C,
+                      init_st.begin() + (s + 1u) * d_conv * C, win.begin());
+            std::copy(x_q.begin() + s * n_toks * C,
+                      x_q.begin() + (s + 1u) * n_toks * C, win.begin() + d_conv * C);
+            for (uint32_t t = 0; t < n_toks; ++t) {
+                const uint32_t m_abs = s * n_toks + t;
+                for (uint32_t ch = 0; ch < C; ++ch) {
+                    const uint32_t h = ch / head_ch;
+                    float acc = 0.0f;
+                    for (uint32_t k = 0; k < K; ++k) acc += win[(t + k) * C + ch] * w_conv[k * C + ch];
+                    for (uint32_t lag = 0; lag < K; ++lag) {
+                        acc += win[(t + (K - 1u - lag)) * C + ch] *
+                               dyn_q[m_abs * eff_stride + h * K + lag];
+                    }
+                    ref_y[m_abs * C + ch] = (win[(t + d_conv) * C + ch] + acc) * sc_dyn;
+                }
+            }
+            std::copy(win.begin() + n_toks * C, win.end(),
+                      ref_final_st.begin() + s * d_conv * C);
+        }
+
+        const uint64_t off_in = 0;
+        const uint64_t off_dyn = align_up_sz(x_bf.size() * 2u, 256u);
+        const uint64_t off_out = align_up_sz(off_dyn + dyn_bf.size() * 2u, 256u);
+        const uint64_t act_total = align_up_sz(off_out + M * C * 2u, 256u);
+        const uint64_t state_slot_stride = static_cast<uint64_t>(d_conv) * C * 4ULL;
+
+        std::vector<uint16_t> first_out;
+        for (uint32_t nc : tc.cores) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            ResidualShortConvConfig cc;
+            cc.channels = C;
+            cc.conv_kernel = K;
+            cc.n_seqs = n_seqs;
+            cc.n_seq_tokens = n_toks;
+            cc.has_state = true;
+            cc.has_dynamic = true;
+            cc.n_dyn_heads = tc.n_heads;
+            cc.dyn_stride = tc.dyn_stride;
+            cc.tag_act = 4;
+            cc.offset_in = off_in;
+            cc.offset_dynamic = off_dyn;
+            cc.offset_out = off_out;
+            cc.tag_aux = 13;
+            cc.offset_conv_w = 0;
+            cc.tag_conv_state = 14;
+            cc.offset_conv_state = 0;
+            cc.conv_state_slot_stride = state_slot_stride;
+            cc.barrier_msg_id = 0x18;
+            emit_residual_shortconv_4core(cmd, cc);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, act_total + 4096u, true, true);
+            emu.write_region(4, off_in, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(4, off_dyn, dyn_bf.data(), dyn_bf.size() * 2u);
+            emu.alloc_region(13, align_up_sz(w_conv.size() * 4u, 256u), false, true);
+            emu.write_region(13, 0, w_conv.data(), w_conv.size() * 4u);
+            emu.alloc_region(14, align_up_sz(init_st.size() * 4u, 256u), true, true);
+            emu.write_region(14, 0, init_st.data(), init_st.size() * 4u);
+
+            std::string lbl = std::string("ShortConvDynStride_") + tc.name + "_" + std::to_string(nc) + "c";
+            verify_and_exec(cmd, emu, lbl.c_str());
+
+            // Decode GDMA streams on every core and verify exact dynamic-tap source offsets
+            const uint32_t heads_per_core = tc.n_heads / nc;
+            for (uint32_t core = 0; core < nc; ++core) {
+                std::vector<DecodedGdma> gcmds;
+                std::string derr;
+                if (!decode_gdma_stream(cmd.core(core).gdma_data(), cmd.core(core).gdma_size(), gcmds, &derr)) {
+                    std::cerr << "[FAIL] " << lbl << " decode core " << core << ": " << derr << "\n";
+                    std::exit(1);
+                }
+                std::vector<uint64_t> dyn_src_offs;
+                for (const auto& gd : gcmds) {
+                    if (gd.kind != GdmaKind::Tensor) continue;
+                    const auto& d = gd.tensor;
+                    if (extract_tag(d.src_addr) == cc.tag_act &&
+                        extract_tag(d.dst_addr) == kTagLocalMem &&
+                        d.src_csize == 1u && d.src_wsize == K) {
+                        const uint64_t off = extract_offset(d.src_addr);
+                        if (off >= off_dyn && off < off_out) {
+                            dyn_src_offs.push_back(off);
+                        }
+                    }
+                }
+                std::vector<uint64_t> expected_offs;
+                expected_offs.reserve(heads_per_core * M);
+                for (uint32_t hs = 0; hs < heads_per_core; ++hs) {
+                    const uint32_t head_abs = core * heads_per_core + hs;
+                    for (uint32_t s = 0; s < n_seqs; ++s) {
+                        for (uint32_t t = 0; t < n_toks; ++t) {
+                            const uint32_t m_abs = s * n_toks + t;
+                            expected_offs.push_back(
+                                off_dyn + (static_cast<uint64_t>(m_abs) * eff_stride +
+                                           static_cast<uint64_t>(head_abs) * K) * 2ULL);
+                        }
+                    }
+                }
+                if (dyn_src_offs != expected_offs) {
+                    std::cerr << "[FAIL] " << lbl << " core " << core
+                              << ": decoded dyn_tap GDMA offsets mismatch! got=" << dyn_src_offs.size()
+                              << " expected=" << expected_offs.size() << "\n";
+                    if (!dyn_src_offs.empty() && !expected_offs.empty()) {
+                        for (size_t i = 0; i < std::min(dyn_src_offs.size(), expected_offs.size()); ++i) {
+                            if (dyn_src_offs[i] != expected_offs[i]) {
+                                std::cerr << "  first diff at idx=" << i
+                                          << " got=" << dyn_src_offs[i]
+                                          << " expected=" << expected_offs[i] << "\n";
+                                break;
+                            }
+                        }
+                    }
+                    std::exit(1);
+                }
+            }
+
+            std::vector<uint16_t> out_bf(M * C);
+            emu.read_region(4, off_out, out_bf.data(), out_bf.size() * 2u);
+            std::vector<float> got_st(n_seqs * d_conv * C);
+            emu.read_region(14, 0, got_st.data(), got_st.size() * 4u);
+
+            check_pass((lbl + "_y").c_str(), compare_f32(from_bf16_vec(out_bf), ref_y), 0.9999, 0.04f);
+            check_pass((lbl + "_state").c_str(), compare_f32(got_st, ref_final_st), 0.99999, 0.01f);
+            if (first_out.empty()) first_out = out_bf;
+            else if (first_out != out_bf) {
+                std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                std::exit(1);
+            }
+        }
+    }
+}
+
 // ============================================================================
 // 6. NoPE GQA RelBias FlashAttention + Zero Sink + Sigmoid Gate (multi-block)
 // ============================================================================
@@ -1356,6 +1611,7 @@ int main() {
     test_depth_mix();
     test_loop_control_blend();
     test_residual_shortconv();
+    test_residual_shortconv_dyn_stride_and_precheck();
     test_rel_bias_fa();
     test_situ_moe_nvfp4();
 #ifdef CV84X6_HAS_GGML_PLAN

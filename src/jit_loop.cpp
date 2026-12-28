@@ -1123,20 +1123,43 @@ uint32_t emit_loop_control_blend_4core(MultiCoreCmdBuffer& cmd_buf, const LoopCo
 // 4. Residual Causal Short Convolution (+ optional dynamic per-head taps)
 // ============================================================================
 
-uint32_t emit_residual_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualShortConvConfig& cfg) {
-    const uint32_t num_cores = cmd_buf.num_cores();
+bool validate_residual_shortconv_config(const ResidualShortConvConfig& cfg,
+                                        uint32_t num_cores,
+                                        std::string* err) {
+    auto fail = [&](const char* msg) {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!CoreTopology::is_supported_width(num_cores)) {
+        return fail("ResidualShortConvConfig: unsupported num_cores");
+    }
     const uint32_t C = cfg.channels;
     const uint32_t K = cfg.conv_kernel;
     if (C == 0 || (C % (num_cores * kNpuNum)) != 0 || K < 2u || K > 8u ||
         cfg.n_seqs == 0 || cfg.n_seq_tokens == 0) {
-        throw std::invalid_argument("ResidualShortConvConfig: invalid dimensions");
+        return fail("ResidualShortConvConfig: invalid dimensions");
     }
     if (cfg.has_dynamic) {
         if (cfg.n_dyn_heads == 0 || (C % cfg.n_dyn_heads) != 0 ||
             (cfg.n_dyn_heads % num_cores) != 0 || ((C / cfg.n_dyn_heads) % kNpuNum) != 0) {
-            throw std::invalid_argument("ResidualShortConvConfig: invalid dynamic head layout");
+            return fail("ResidualShortConvConfig: invalid dynamic head layout");
+        }
+        const uint32_t dyn_width = cfg.n_dyn_heads * K;
+        if (cfg.dyn_stride != 0u && cfg.dyn_stride < dyn_width) {
+            return fail("ResidualShortConvConfig: dyn_stride < n_dyn_heads * conv_kernel");
         }
     }
+    return true;
+}
+
+uint32_t emit_residual_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualShortConvConfig& cfg) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    std::string err;
+    if (!validate_residual_shortconv_config(cfg, num_cores, &err)) {
+        throw std::invalid_argument(err);
+    }
+    const uint32_t C = cfg.channels;
+    const uint32_t K = cfg.conv_kernel;
 
     const uint32_t d_conv = K - 1u;
     const uint32_t C_core = C / num_cores;
@@ -1195,7 +1218,8 @@ uint32_t emit_residual_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const Residu
     (void)row_f32_b;
     (void)row_bf16_b;
 
-    const uint32_t dyn_stride = cfg.n_dyn_heads * K;
+    const uint32_t dyn_stride =
+        cfg.has_dynamic ? ((cfg.dyn_stride != 0u) ? cfg.dyn_stride : (cfg.n_dyn_heads * K)) : 0u;
 
     for (uint32_t c = 0; c < num_cores; ++c) {
         auto& st = cmd_buf.core(c);
