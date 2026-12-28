@@ -150,7 +150,7 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
                             if (sl.p1_kb > 0) {
                                 const size_t w1_off = static_cast<size_t>(sl.w1_base + static_cast<uint64_t>(s) * sl.w1_slice_stride +
                                                                           static_cast<uint64_t>(e) * sl.w1_exp_stride);
-                                if (sl.lane_major) {
+                                if (sl.lane_major && (sl.p1_kb % kEuBytes) == 0) {
                                     tmp_lm.resize(sl.w1_exp_stride);
                                     bctx->ion.download(tmp_lm.data(), sl.w1_exp_stride, w1_off);
                                     unpermute_lane_major(p1_dst + static_cast<size_t>(s) * sl.w1_exp_stride,

@@ -31,7 +31,10 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
     if (moe.gate_up_exps_w != nullptr) {
         const auto* gum = lookup(moe.gate_up_exps_w);
         if (!gum || gum->group_size != dm->group_size) return false;
-        if (gum->weight_bits == 5u || gum->weight_bits == 6u) return false; // split-plane merged unsupported
+        const bool gum_sliced_ok =
+            gum->moe_sliced.enabled() && (gum->moe_sliced.n_slices % 2u) == 0 &&
+            ((gum->moe_sliced.n_slices / 2u) % kCoreNum) == 0;
+        if ((gum->weight_bits == 5u || gum->weight_bits == 6u) && !gum_sliced_ok) return false;
         const uint32_t p0 = (gum->weight_bits == 8u) ? gum->K : (gum->K / 2u);
         const uint32_t ng = gum->K / gum->group_size;
         const uint64_t q_eb = (gum->sym_zp_bf16 != 0) ? 2ULL : 4ULL;
@@ -45,8 +48,7 @@ bool resolve_moe_layer_weights(const MatchedLlmLayer& l, BufferContext* wbuf0, R
         out.up_bits = gum->weight_bits;
         out.gate_sym_zp = gum->sym_zp_bf16;
         out.up_sym_zp = gum->sym_zp_bf16;
-        if (gum->moe_sliced.enabled() && (gum->moe_sliced.n_slices % 2u) == 0 &&
-            ((gum->moe_sliced.n_slices / 2u) % kCoreNum) == 0) {
+        if (gum_sliced_ok) {
             const uint32_t half_s = gum->moe_sliced.n_slices / 2u;
             out.gate_sliced = gum->moe_sliced;
             out.gate_sliced.n_slices = half_s;

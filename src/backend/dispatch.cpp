@@ -579,6 +579,16 @@ Result GraphDispatch::try_audio_encoder() const {
             return GGML_STATUS_FAILED;
         }
     }
+    MatchedStreamingConformerGraph sconf;
+    if (match_streaming_conformer_graph(cgraph, sconf)) {
+        try {
+            auto st = execute_matched_streaming_conformer(ctx, sconf);
+            if (st == GGML_STATUS_SUCCESS) return GGML_STATUS_SUCCESS;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] fused streaming conformer error: %s\n", e.what());
+            return GGML_STATUS_FAILED;
+        }
+    }
     return std::nullopt;
 }
 
@@ -620,6 +630,7 @@ bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
     MatchedConv1dStemGraph conv;
     MatchedAudioEncoderGraph enc;
     MatchedConformerEncoderGraph conf;
+    MatchedStreamingConformerGraph sconf;
     MatchedCrossKvGraph cross;
     MatchedEncDecDecoderGraph dec;
     MatchedRopeEncDecDecoderGraph rdec;
@@ -637,6 +648,14 @@ bool GraphDispatch::match_host_graph(const MatchedLlmGraph*& matched) const {
         if (ctx.debug) {
             std::fprintf(stderr, "[cv84x6-ggml] matched conformer_encoder: S=%u H=%u layers=%zu stem=%zu out=%u\n",
                          conf.S, conf.hidden_size, conf.layers.size(), conf.stem_stages.size(), conf.out_dim);
+        }
+        return true;
+    }
+    if (match_streaming_conformer_graph(cgraph, sconf)) {
+        if (ctx.debug) {
+            std::fprintf(stderr, "[cv84x6-ggml] matched streaming_conformer: S=%u H=%u layers=%zu stem=%zu C=%u P=%u out=%u\n",
+                         sconf.S, sconf.hidden_size, sconf.layers.size(), sconf.stem_stages.size(),
+                         sconf.chunk_size, sconf.max_past, sconf.out_dim);
         }
         return true;
     }

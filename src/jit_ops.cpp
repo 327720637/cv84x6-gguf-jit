@@ -802,16 +802,17 @@ void emit_lmem_neox_rope_fp32(CoreCmdStream& st, uint32_t c, uint32_t head_dim,
 }
 
 // In-LMEM Split-Half 2D NEOX RoPE (pairs [0..D/4) with [D/4..D/2) using cos/sin[0..D/4),
-// and [D/2..3D/4) with [3D/4..D) using cos/sin[D/4..D/2)). Requires D % 32 == 0.
+// and [D/2..3D/4) with [3D/4..D) using cos/sin[D/4..D/2)). Supports any D % 8 == 0 (e.g. 64, 72, 128).
 void emit_lmem_split_2d_neox_rope_fp32(CoreCmdStream& st, uint32_t c, uint32_t head_dim,
                                        uint32_t x_f32, uint32_t y_f32,
                                        uint32_t cos_addr, uint32_t sin_addr,
                                        uint32_t t0, uint32_t t1) {
     const uint32_t quarter = head_dim / 4u;
     const uint32_t half = head_dim / 2u;
-    assert((quarter * 4u) % kEuBytes == 0 && "head_dim/4 * 4 must be EU-aligned");
+    assert((head_dim % 8u) == 0 && "head_dim must be a multiple of 8 for split-2D NEOX RoPE");
     const uint32_t q_bytes = quarter * 4u;
     const uint32_t slices = div_up(c, kNpuNum);
+    const uint32_t x_c_str = align_up(head_dim, kEuBytes / 4u);
     const uint32_t cs_c_str = align_up(half, kEuBytes / 4u);
 
     auto mul_q = [&](uint32_t dst, uint32_t x_q_addr, uint32_t cs_q_addr) {
@@ -823,8 +824,8 @@ void emit_lmem_split_2d_neox_rope_fp32(CoreCmdStream& st, uint32_t c, uint32_t h
         a.opt_opd1_prec = TiuPrec::Fp32;
         a.short_res0_str = ShortStride::AlignEu;
         a.short_opd0_str = ShortStride::UserStride;
-        a.opd0_n_str = slices * head_dim;
-        a.opd0_c_str = head_dim;
+        a.opd0_n_str = slices * x_c_str;
+        a.opd0_c_str = x_c_str;
         a.opd0_h_str = 0;
         a.opd0_w_str = 1;
         a.short_opd1_str = ShortStride::UserStride;
@@ -848,8 +849,8 @@ void emit_lmem_split_2d_neox_rope_fp32(CoreCmdStream& st, uint32_t c, uint32_t h
         a.opt_opd0_prec = TiuPrec::Fp32;
         a.opt_opd1_prec = TiuPrec::Fp32;
         a.short_res0_str = ShortStride::UserStride;
-        a.res0_n_str = slices * head_dim;
-        a.res0_c_str = head_dim;
+        a.res0_n_str = slices * x_c_str;
+        a.res0_c_str = x_c_str;
         a.res0_h_str = 0;
         a.res0_w_str = 1;
         a.short_opd0_str = ShortStride::AlignEu;
@@ -1996,7 +1997,7 @@ uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAt
     const uint32_t S_kv = (cfg.S_kv > 0u) ? cfg.S_kv : S;
     const uint32_t D = cfg.head_dim;
     const uint32_t half_D = D / 2u;
-    const bool aligned_half_rope = ((half_D * 4u) % kEuBytes) == 0u;
+    const bool aligned_half_rope = (((half_D * 4u) % kEuBytes) == 0u) || cfg.rope_split_2d;
     const uint32_t H = cfg.n_heads * D;
     const uint32_t qkv_stride = cfg.qkv_planar ? H : (3u * H);
     const uint64_t base_q_in = cfg.offset_qkv;
@@ -2385,21 +2386,170 @@ uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAt
     }
     return peak_lmem;
 }
+
+uint32_t emit_vit_spatial_avg_pool_norm_4core(MultiCoreCmdBuffer& cmd_buf,
+                                              const VitSpatialAvgPoolNormConfig& cfg) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    if (cfg.grid_w == 0 || cfg.grid_h == 0 || cfg.kernel == 0 ||
+        (cfg.grid_w % cfg.kernel) != 0 || (cfg.grid_h % cfg.kernel) != 0 ||
+        cfg.hidden == 0 || (cfg.hidden % 16u) != 0) {
+        throw std::invalid_argument("VitSpatialAvgPoolNormConfig: invalid dimensions");
+    }
+
+    const uint32_t k = cfg.kernel;
+    const uint32_t out_w = cfg.grid_w / k;
+    const uint32_t out_h = cfg.grid_h / k;
+    const uint32_t H = cfg.hidden;
+    const float inv_kk_scale = cfg.post_scale / static_cast<float>(k * k);
+
+    uint32_t tw_cap = std::min<uint32_t>(out_w, 64u);
+    auto calc_lmem = [&](uint32_t tw) {
+        uint32_t cur = 0;
+        auto add = [&](uint32_t sz) { cur += align64(sz); };
+        if (cfg.has_std_affine) {
+            add(lmem_tensor_bytes(1, H, TiuPrec::Fp32));       // bias0
+            add(lmem_tensor_bytes(kNpuNum, H, TiuPrec::Fp32)); // bias_bc
+            add(lmem_tensor_bytes(1, H, TiuPrec::Fp32));       // scale0
+            add(lmem_tensor_bytes(kNpuNum, H, TiuPrec::Fp32)); // scale_bc
+        }
+        add(lmem_tensor_bytes(tw, H, TiuPrec::Bf16)); // x_bf
+        add(lmem_tensor_bytes(tw, H, TiuPrec::Fp32)); // acc_f32
+        add(lmem_tensor_bytes(tw, H, TiuPrec::Fp32)); // tmp_f32
+        add(lmem_tensor_bytes(tw, 1, TiuPrec::Fp32)); // rms_col
+        return cur;
+    };
+    while (tw_cap > 16u && calc_lmem(tw_cap) > kLaneSize) {
+        tw_cap = std::max<uint32_t>(16u, tw_cap / 2u);
+    }
+
+    uint32_t cur = 0;
+    auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+    const uint32_t bias0_addr = cfg.has_std_affine ? alloc(lmem_tensor_bytes(1, H, TiuPrec::Fp32)) : 0u;
+    const uint32_t bias_bc_addr = cfg.has_std_affine ? alloc(lmem_tensor_bytes(kNpuNum, H, TiuPrec::Fp32)) : 0u;
+    const uint32_t scale0_addr = cfg.has_std_affine ? alloc(lmem_tensor_bytes(1, H, TiuPrec::Fp32)) : 0u;
+    const uint32_t scale_bc_addr = cfg.has_std_affine ? alloc(lmem_tensor_bytes(kNpuNum, H, TiuPrec::Fp32)) : 0u;
+    const uint32_t x_bf_addr = alloc(lmem_tensor_bytes(tw_cap, H, TiuPrec::Bf16));
+    const uint32_t acc_f32_addr = alloc(lmem_tensor_bytes(tw_cap, H, TiuPrec::Fp32));
+    const uint32_t tmp_f32_addr = alloc(lmem_tensor_bytes(tw_cap, H, TiuPrec::Fp32));
+    const uint32_t rms_col_addr = alloc(lmem_tensor_bytes(tw_cap, 1, TiuPrec::Fp32));
+
+    const uint32_t peak_lmem = cur;
+    if (peak_lmem > kLaneSize) {
+        throw std::runtime_error("VitSpatialAvgPoolNorm LMEM exceeds 256 KiB/lane");
+    }
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        const uint32_t oy_begin = (out_h * c) / num_cores;
+        const uint32_t oy_end = (out_h * (c + 1u)) / num_cores;
+        if (oy_begin >= oy_end) continue;
+        auto& st = cmd_buf.core(c);
+
+        if (cfg.has_std_affine) {
+            st.emit_dma_tensor(make_s2l_2d(1, H, H, DmaFormat::Fp32,
+                                           cfg.tag_params, cfg.offset_std_bias, bias0_addr));
+            emit_lane_bcast(st, TiuPrec::Fp32, H, bias_bc_addr, bias0_addr);
+            st.emit_dma_tensor(make_s2l_2d(1, H, H, DmaFormat::Fp32,
+                                           cfg.tag_params, cfg.offset_std_scale, scale0_addr));
+            emit_lane_bcast(st, TiuPrec::Fp32, H, scale_bc_addr, scale0_addr);
+        }
+
+        for (uint32_t oy = oy_begin; oy < oy_end; ++oy) {
+            for (uint32_t ox = 0; ox < out_w; ox += tw_cap) {
+                const uint32_t tw = std::min(tw_cap, out_w - ox);
+                bool first = true;
+                for (uint32_t dy = 0; dy < k; ++dy) {
+                    const uint32_t iy = oy * k + dy;
+                    for (uint32_t dx = 0; dx < k; ++dx) {
+                        const uint32_t ix = ox * k + dx;
+                        const uint64_t in_row = static_cast<uint64_t>(iy) * cfg.grid_w + ix;
+                        const uint64_t in_off = cfg.offset_input + in_row * H * 2ULL;
+                        st.emit_dma_tensor(make_s2l_2d(tw, H, k * H, DmaFormat::Bf16,
+                                                       cfg.tag_input, in_off, x_bf_addr));
+                        if (first) {
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tw, H, acc_f32_addr, x_bf_addr);
+                            first = false;
+                        } else {
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tw, H, tmp_f32_addr, x_bf_addr);
+                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tw, H,
+                                        acc_f32_addr, acc_f32_addr, tmp_f32_addr);
+                        }
+                    }
+                }
+                if (inv_kk_scale != 1.0f) {
+                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tw, H,
+                                  acc_f32_addr, acc_f32_addr, f32_bits(inv_kk_scale));
+                }
+                if (cfg.has_std_affine) {
+                    emit_ar_bcast_c(st, ArEuType::Sub, TiuPrec::Fp32, tw, H,
+                                    acc_f32_addr, acc_f32_addr, bias_bc_addr);
+                    emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tw, H,
+                                    acc_f32_addr, acc_f32_addr, scale_bc_addr);
+                }
+                if (cfg.has_rms_norm) {
+                    emit_lmem_rmsnorm_unweighted_fp32(st, tw, H, cfg.rms_eps, acc_f32_addr, rms_col_addr);
+                }
+                if (cfg.has_out_clamp) {
+                    ArDesc cl;
+                    cl.tsk_eu_typ = ArEuType::Clamp;
+                    cl.tsk_opd_num = 3;
+                    cl.opt_opd1_const = 1;
+                    cl.opt_opd2_const = 1;
+                    cl.opt_opd2_sign = 1;
+                    cl.opt_res0_prec = TiuPrec::Fp32;
+                    cl.opt_opd0_prec = TiuPrec::Fp32;
+                    cl.opt_opd1_prec = TiuPrec::Fp32;
+                    cl.opt_opd2_prec = TiuPrec::Fp32;
+                    cl.res0_c = static_cast<uint16_t>(tw);
+                    cl.res0_w = static_cast<uint16_t>(H);
+                    cl.res0_addr = acc_f32_addr;
+                    cl.opd0_addr = acc_f32_addr;
+                    cl.opd1_addr = f32_bits(cfg.out_clamp_min);
+                    cl.opd2_addr = f32_bits(cfg.out_clamp_max);
+                    st.emit_ar(cl);
+                }
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tw, H, x_bf_addr, acc_f32_addr);
+                const uint64_t out_row = static_cast<uint64_t>(oy) * out_w + ox;
+                st.emit_dma_tensor(make_l2s_2d(tw, H, H, DmaFormat::Bf16,
+                                               x_bf_addr, cfg.tag_output,
+                                               cfg.offset_output + out_row * H * 2ULL));
+            }
+        }
+    }
+
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+    return peak_lmem;
+}
 // ============================================================================
 
 uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg) {
     const uint32_t num_cores = cmd_buf.num_cores();
-    if (cfg.M == 0 || cfg.ffn_size == 0 || (cfg.ffn_size % (num_cores * 16u)) != 0) {
-        throw std::invalid_argument("SwiGluConfig: M > 0 and ffn_size must be multiple of (num_cores*16)");
+    if (cfg.M == 0 || cfg.ffn_size == 0 || (cfg.ffn_size % 16u) != 0) {
+        throw std::invalid_argument("SwiGluConfig: M > 0 and ffn_size must be multiple of 16");
     }
 
-    const uint32_t w_core = cfg.ffn_size / num_cores;
+    const uint32_t total_blks = cfg.ffn_size / 16u;
+    const uint32_t base_blks = total_blks / num_cores;
+    const uint32_t rem_blks = total_blks % num_cores;
+    uint32_t core_w[kCoreNum] = {0, 0, 0, 0};
+    uint32_t core_col[kCoreNum] = {0, 0, 0, 0};
+    uint32_t max_w_core = 0;
+    {
+        uint32_t col = 0;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            core_col[c] = col;
+            core_w[c] = (base_blks + (c < rem_blks ? 1u : 0u)) * 16u;
+            col += core_w[c];
+            max_w_core = std::max(max_w_core, core_w[c]);
+        }
+    }
     // Choose (tm_cap, w_tile_cap) so 2 BF16 + 7 FP32 buffers fit <= 256 KiB/lane even on 1-core!
     auto calc_sw_lmem = [&](uint32_t tm, uint32_t wt) {
         return 2u * lmem_tensor_bytes(tm, wt, TiuPrec::Bf16) +
                7u * lmem_tensor_bytes(tm, wt, TiuPrec::Fp32);
     };
-    uint32_t w_tile_cap = w_core;
+    uint32_t w_tile_cap = max_w_core;
     uint32_t tm_cap = std::min<uint32_t>(cfg.M, 32u);
     while (tm_cap > 16u && calc_sw_lmem(tm_cap, w_tile_cap) > kLaneSize) {
         tm_cap = std::max<uint32_t>(16u, tm_cap / 2u);
@@ -2426,8 +2576,10 @@ uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg)
 
     const uint32_t up_stride = cfg.up_row_stride ? cfg.up_row_stride : cfg.ffn_size;
     for (uint32_t c = 0; c < num_cores; ++c) {
+        if (core_w[c] == 0) continue;
         auto& st = cmd_buf.core(c);
-        const uint32_t core_col_base = c * w_core;
+        const uint32_t core_col_base = core_col[c];
+        const uint32_t w_core = core_w[c];
 
         for (uint32_t local_w = 0; local_w < w_core; local_w += w_tile_cap) {
             const uint32_t wt = std::min(w_tile_cap, w_core - local_w);

@@ -292,10 +292,17 @@ struct CachedParallelMoePrefillPlan {
     uint64_t total_act_bytes = 0;
     uint32_t chunk_M = 1;
     uint32_t max_experts = 0;
+    bool includes_head = false;
     std::vector<uint32_t> prefill_selection;
     uint64_t prefill_iota_offset = 0;
+    size_t route_id_base = 0;
+    size_t route_weight_base = 0;
+    size_t route_bytes = 0;
     std::vector<detail::StaticProgram> pre_cmds;
+    std::vector<detail::StaticProgram> dense_cmds;
     std::vector<MultiCoreCmdBuffer> post_cmds;
+    std::vector<MultiCoreCmdBuffer> pair_tails;
+    detail::StaticProgram head_cmd;
 };
 
 } // namespace cv84x6::backend

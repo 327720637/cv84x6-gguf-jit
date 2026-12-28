@@ -500,6 +500,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/multi/tp_exec_moe_decode.cpp
             src/backend/multi/tp_exec_moe_prefill.cpp
             src/backend/multi/tp_exec_multidomain.cpp
+            src/backend/multi/tp_exec_pmoe.cpp
             src/backend/multi/tp_hc.cpp
             src/backend/multi/tp_hc_helpers.cpp
             src/backend/multi/tp_hc_decode.cpp

@@ -175,6 +175,7 @@ enum class MatMulPostAct : uint8_t {
     GeluErf = 2,  // 0.5 * x * (1 + erf(x / sqrt(2)))
     Relu = 3,     // max(0, x)
     Sigmoid = 4,  // 1 / (1 + exp(-x))
+    Silu = 5,     // x * sigmoid(x)
 };
 
 struct Bf16MatMulConfig {
@@ -195,6 +196,9 @@ struct Bf16MatMulConfig {
     uint64_t offset_residual = 0;
 
     bool has_bias = false;
+    bool has_in_clamp = false;
+    float in_clamp_min = -1e9f;
+    float in_clamp_max = 1e9f;
     bool has_out_clamp = false;
     float out_clamp_min = -1e9f;
     float out_clamp_max = 1e9f;
@@ -255,6 +259,7 @@ void emit_dequant_weight_tile_lmem(CoreCmdStream& st, uint32_t tn, uint32_t tk,
                                    uint32_t group_size, uint32_t weight_bits, bool weight_signed,
                                    uint32_t w_lo_lmem, uint32_t w_hi_lmem,
                                    uint32_t u8_q_lmem, uint32_t q_lmem, uint32_t dq_lmem,
-                                   uint16_t sym_zp_bf16 = 0, bool scale_preexpanded = false);
+                                   uint16_t sym_zp_bf16 = 0, bool scale_preexpanded = false,
+                                   uint32_t full_k = 0);
 
 } // namespace cv84x6

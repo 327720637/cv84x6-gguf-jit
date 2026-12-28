@@ -187,7 +187,8 @@ bool supports_attention(const ggml_tensor* dst) {
     const int64_t batches = q->ne[3], cols = rows ? rows->ne[0] : k->ne[1];
     if (rows && (!mask || rows->type != GGML_TYPE_I32 || !shape_is(rows, cols, batches))) return false;
     if (mask && (mask->type != GGML_TYPE_F16 || mask->ne[0] < cols || mask->ne[1] < q->ne[1] ||
-                 ggml_is_empty(mask) || q->ne[2] % mask->ne[2] || batches % mask->ne[3])) return false;
+                 (!ggml_is_empty(q) && ggml_is_empty(mask)) || mask->ne[2] <= 0 || mask->ne[3] <= 0 ||
+                 q->ne[2] % mask->ne[2] || batches % mask->ne[3])) return false;
     if (bias) {
         if (!mask || !ggml_is_contiguous(mask) || mask->ne[0] != cols || mask->ne[1] != q->ne[1] ||
             mask->ne[2] != 1 || mask->ne[3] != batches) return false;
@@ -371,15 +372,27 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 ((op->src[0]->ne[0] % 16) == 0 || op->src[0]->ne[1] <= 16)) {
                 return true; // Router / shared-expert gate / F32 ssm_alpha & ssm_beta / tiny classifier heads / SD F32 linear weights
             }
-            // Accept F32 mean-pooling contraction and batched 3D F32 activation MUL_MAT
-            // (e.g. non-flash attention probe K*Q and V*P) without relaxing leaf weight guards.
+            // Accept F32 mean-pooling contraction and batched 3D/4D F32 activation MUL_MAT
+            // (e.g. non-flash attention probe K*Q and V*P, chunked local RPE attention) without relaxing leaf weight guards.
             if (op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F32 &&
                 op->src[0]->op != GGML_OP_NONE &&
-                op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1 &&
                 op->src[0]->ne[2] >= 1 && op->src[1]->ne[2] >= op->src[0]->ne[2] &&
                 (op->src[1]->ne[2] % op->src[0]->ne[2]) == 0 &&
+                op->src[0]->ne[3] >= 1 && op->src[1]->ne[3] >= op->src[0]->ne[3] &&
+                (op->src[1]->ne[3] % op->src[0]->ne[3]) == 0 &&
                 op->src[0]->ne[0] == op->src[1]->ne[0]) {
-                return true;
+                if (op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1) {
+                    return true;
+                }
+                const ggml_tensor* root = op->src[0];
+                while (root && (root->op == GGML_OP_RESHAPE || root->op == GGML_OP_VIEW ||
+                                root->op == GGML_OP_PERMUTE || root->op == GGML_OP_TRANSPOSE) &&
+                       root->src[0]) {
+                    root = root->src[0];
+                }
+                if (root && root->op != GGML_OP_NONE) {
+                    return true;
+                }
             }
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[0] <= 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[3] == 1) {

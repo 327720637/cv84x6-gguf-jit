@@ -1141,13 +1141,12 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         while (tk > 2048u && (tk % 2u) == 0) tk /= 2u;
         const uint32_t sp_align =
             (cfg.weight_is_quantized && (cfg.weight_bits == 5u || cfg.weight_bits == 6u))
-                ? ((cfg.weight_bits == 5u && (K % 256u) == 0) ? 256u : 128u)
+                ? ((cfg.weight_bits == 5u)
+                       ? (((K % 256u) == 0) ? 256u : (((K % 128u) == 0) ? 128u : 32u))
+                       : 128u)
                 : 0u;
         if (sp_align > 0u) {
             tk = std::max(sp_align, (tk / sp_align) * sp_align);
-            if (cfg.weight_bits == 5u && (K % 256u) != 0 && (tk % 256u) == 0 && tk > 128u) {
-                tk -= 128u;
-            }
         }
         uint32_t tn = (tk == K && max_e >= 64u) ? 32u : std::min<uint32_t>(max_e, 64u);
         auto calc_dec_lmem = [&](uint32_t t_n, uint32_t t_k) {
@@ -1175,8 +1174,8 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         while (calc_dec_lmem(tn, tk) > kLaneSize && tn > 16u) tn /= 2u;
         const uint32_t min_tk = (sp_align > 0u) ? sp_align : 256u;
         while (calc_dec_lmem(tn, tk) > kLaneSize && tk > min_tk) {
-            if (cfg.weight_is_quantized && cfg.weight_bits == 5u && (K % 256u) != 0) {
-                tk = (tk > 256u) ? (tk - 256u) : 128u;
+            if (sp_align > 0u) {
+                tk = std::max(min_tk, ((tk / 2u) / sp_align) * sp_align);
             } else {
                 tk /= 2u;
             }
@@ -1344,7 +1343,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                         emit_dequant_weight_tile_lmem(st, cur_tn, cur_tk, cfg.group_size,
                                                       cfg.weight_bits, false,
                                                       w_lmem[0], whi_lmem[0], u8q_lmem, q_lmem[0], dq_lmem,
-                                                      cfg.sym_zp_bf16);
+                                                      cfg.sym_zp_bf16, false, K);
                         w_use = dq_lmem;
                     } else {
                         st.emit_dma_tensor(
@@ -1415,11 +1414,10 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     uint32_t tk = K;
     while (tk > 2048u && (tk % 2u) == 0) tk /= 2u;
     if (cfg.weight_is_quantized && (cfg.weight_bits == 5u || cfg.weight_bits == 6u)) {
-        const uint32_t sp_align = (cfg.weight_bits == 5u && (K % 256u) == 0) ? 256u : 128u;
+        const uint32_t sp_align = (cfg.weight_bits == 5u)
+                                      ? (((K % 256u) == 0) ? 256u : (((K % 128u) == 0) ? 128u : 32u))
+                                      : 128u;
         tk = std::max(sp_align, (tk / sp_align) * sp_align);
-        if (cfg.weight_bits == 5u && (K % 256u) != 0 && (tk % 256u) == 0 && tk > 128u) {
-            tk -= 128u;
-        }
     }
 
     uint32_t chosen_tm = 0, chosen_tn = 0;
@@ -1561,7 +1559,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                         emit_dequant_weight_tile_lmem(st, cur_tn, cur_tk, cfg.group_size,
                                                       cfg.weight_bits, false,
                                                       w_lmem, whi_lmem, u8q_lmem, q_lmem, dq_lmem,
-                                                      cfg.sym_zp_bf16);
+                                                      cfg.sym_zp_bf16, false, K);
                         w_use = dq_lmem;
                     } else {
                         st.emit_dma_tensor(
@@ -1669,7 +1667,8 @@ bool plan_moe_sliced_weight_layout(uint32_t N, uint32_t K, uint32_t E,
         (weight_bits != 4 && weight_bits != 5 && weight_bits != 6 && weight_bits != 8) ||
         (group_size != 32 && group_size != 64 && group_size != 128 && group_size != 256 &&
          !is_nvfp4_weight(weight_bits, sym_zp_bf16, group_size)) ||
-        ((weight_bits == 5 || weight_bits == 6) && (K % 128u || sym_zp_bf16)) ||
+        (weight_bits == 6 && (K % 128u || sym_zp_bf16)) ||
+        (weight_bits == 5 && (K % 32u)) ||
         (K % group_size) != 0) {
         return false;
     }

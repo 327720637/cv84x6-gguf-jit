@@ -46,13 +46,18 @@ struct VitRequest {
     const uint32_t D = g.layers[0].head_dim;
     const uint32_t n_heads = g.layers[0].n_heads;
     const uint32_t ffn = g.layers[0].ffn_size;
-    const uint32_t out_tokens = g.has_merger ? (S / g.merge_factor) : S;
-    const uint32_t out_dim = g.has_merger ? g.projection_dim : H;
+    const uint32_t out_tokens = g.has_merger
+                                    ? (S / g.merge_factor)
+                                    : (g.has_pool_proj
+                                           ? ((g.pool_grid_w / g.pool_kernel) * (g.pool_grid_h / g.pool_kernel))
+                                           : S);
+    const uint32_t out_dim = (g.has_merger || g.has_pool_proj) ? g.projection_dim : H;
     const uint32_t patch_k = g.has_patch_embed ? (3u * g.patch_size * g.patch_size) : 0u;
 
     uint64_t patch_w_dev_addr = 0;
     std::vector<HalfProjection> vit_parts{};
     std::unordered_map<uint64_t, size_t> vit_indices{};
+    std::unordered_map<uint64_t, RepackedTensorInfo> vit_dq2{};
     std::shared_ptr<IonBuffer> vit_pack{};
     CachedVitPlan* vplan = nullptr;
     uint8_t* act_mapped = nullptr;
@@ -62,6 +67,14 @@ struct VitRequest {
     ggml_status launch();
     uint8_t vit_w_tag(const ggml_tensor* t) const;
     uint64_t vit_w_off(const ggml_tensor* t) const;
+    const RepackedTensorInfo* find_vit_dq2(const ggml_tensor* t) const;
+    void emit_vit_linear(MultiCoreCmdBuffer& cmd, uint32_t M, uint32_t K, uint32_t N,
+                         uint64_t in_off, uint8_t out_tag, uint64_t out_off,
+                         const ggml_tensor* w, const ggml_tensor* b,
+                         const MatchedVitClamp& cl, MatMulPostAct post_act,
+                         bool fuse_residual, uint64_t res_off,
+                         bool as_template, uint32_t w_slot, uint32_t b_slot,
+                         bool skip_in_clamp, uint16_t& msg) const;
     VitLayout scratch_layout() const;
     void lookup_plan();
     MultiCoreCmdBuffer build_vit_block_cmd(const VitLayout& layout, const MatchedVitLayer& l, bool as_template,

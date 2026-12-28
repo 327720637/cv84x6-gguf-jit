@@ -196,6 +196,34 @@ struct VisionAttentionConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+// Generic 4-Core Spatial 2D AvgPool + Scale + Optional Affine (x - bias) * scale + Optional Unweighted RMSNorm + Clamp.
+// Input: [grid_h * grid_w, hidden] BF16 -> Output: [(grid_h / kernel) * (grid_w / kernel), hidden] BF16.
+struct VitSpatialAvgPoolNormConfig {
+    uint32_t grid_w = 0;
+    uint32_t grid_h = 0;
+    uint32_t kernel = 1;       // Square pooling window k x k (stride == kernel)
+    uint32_t hidden = 0;       // Multiple of 16
+    float post_scale = 1.0f;   // Scalar multiplier applied after average pooling (e.g. sqrt(hidden))
+
+    bool has_std_affine = false; // Optional (x - std_bias) * std_scale (F32 [hidden])
+    bool has_rms_norm = false;   // Optional weightless RMSNorm(eps)
+    float rms_eps = 1e-6f;
+    bool has_out_clamp = false;
+    float out_clamp_min = -1e9f;
+    float out_clamp_max = 1e9f;
+
+    uint8_t tag_input = 4;
+    uint64_t offset_input = 0;
+    uint8_t tag_output = 4;
+    uint64_t offset_output = 0;
+    uint8_t tag_params = 9;
+    uint64_t offset_std_bias = 0;
+    uint64_t offset_std_scale = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
 struct SwiGluConfig {
     uint32_t M = 1;
     uint32_t ffn_size = 3072; // Multiple of (num_cores * 16)
@@ -605,6 +633,10 @@ void plan_vision_attention_scratch(uint32_t S, uint32_t head_dim,
 
 // Emit 4-core 2D Vision RoPE + Bidirectional Multi-Head Online FlashAttention
 uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAttentionConfig& cfg);
+
+// Emit 4-core Fused Spatial 2D AvgPool + Scale + Optional Affine + Unweighted RMSNorm + Clamp
+uint32_t emit_vit_spatial_avg_pool_norm_4core(MultiCoreCmdBuffer& cmd_buf,
+                                              const VitSpatialAvgPoolNormConfig& cfg);
 
 // Emit 4-core SwiGLU: out = silu(gate) * up (FP32 internal, BF16 I/O)
 uint32_t emit_swiglu_4core(MultiCoreCmdBuffer& cmd_buf, const SwiGluConfig& cfg);

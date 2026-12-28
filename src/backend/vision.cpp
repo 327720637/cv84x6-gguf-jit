@@ -83,22 +83,38 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
     }
 
     // Only the command plan depends on S. Reuse the converted F16 weights
-    // (tag 17) across all resolutions of this model, including fresh views.
+    // (tag 17) across all resolutions of this model, including fresh views,
+    // and zero-copy reuse wbuf->repacked_map for quantized (e.g. Q8_0) weights.
     auto add_projection = [&](const ggml_tensor* t) {
         if (!t || t->buffer != ref_w->buffer ||
             !ggml_is_matrix(t) || !ggml_is_contiguous(t) || ggml_is_empty(t)) return false;
-        if (t->type != GGML_TYPE_F16) return t->type == GGML_TYPE_BF16;
+        if (t->type == GGML_TYPE_BF16) return true;
         const uint64_t src = wbuf->offset_of(t);
-        if (t->ne[0] > UINT32_MAX || t->ne[1] > UINT32_MAX) return false;
-        const uint64_t dest = vit_parts.empty() ? 0 : align_up_sz(vit_parts.back().end(false), 256u);
-        const auto [it, inserted] = vit_indices.emplace(src, vit_parts.size());
-        if (inserted)
-            vit_parts.push_back({src, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
-        else {
-            const auto& prior = vit_parts[it->second];
-            if (prior.width != t->ne[0] || prior.rows != t->ne[1]) return false;
+        if (t->type == GGML_TYPE_F16) {
+            if (t->ne[0] > UINT32_MAX || t->ne[1] > UINT32_MAX) return false;
+            const uint64_t dest = vit_parts.empty() ? 0 : align_up_sz(vit_parts.back().end(false), 256u);
+            const auto [it, inserted] = vit_indices.emplace(src, vit_parts.size());
+            if (inserted)
+                vit_parts.push_back({src, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
+            else {
+                const auto& prior = vit_parts[it->second];
+                if (prior.width != t->ne[0] || prior.rows != t->ne[1]) return false;
+            }
+            return true;
         }
-        return true;
+        if (ggml_is_quantized(t->type)) {
+            std::lock_guard<std::mutex> lk(wbuf->mu);
+            auto rit = wbuf->repacked_map.find(src);
+            if (rit == wbuf->repacked_map.end()) return false;
+            const auto& meta = rit->second;
+            if (meta.orig_type != t->type || meta.K != static_cast<uint32_t>(t->ne[0]) ||
+                meta.N != static_cast<uint32_t>(t->ne[1]) || meta.E != 1u) {
+                return false;
+            }
+            vit_dq2.emplace(src, meta);
+            return true;
+        }
+        return false;
     };
     for (const auto& l : g.layers) {
         if (l.separate_qkv) {
@@ -113,6 +129,12 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
     }
     if (g.has_merger && (!add_projection(g.mm0_w) || !add_projection(g.mm1_w)))
         return false;
+    if (g.has_pool_proj) {
+        if (!add_projection(g.mm_proj_w)) return false;
+        if (g.mm_proj_b && g.mm_proj_b->buffer != ref_w->buffer) return false;
+        if (g.std_bias && g.std_bias->buffer != ref_w->buffer) return false;
+        if (g.std_scale && g.std_scale->buffer != ref_w->buffer) return false;
+    }
     if (!vit_parts.empty())
         vit_pack = wbuf->pack_half(*rt, vit_parts, false, ctx.opt_mmap_ion);
     return true;
@@ -147,7 +169,11 @@ bool VitRequest::stage_inputs() {
             ctx.host_bf16_in.resize(patch_elems);
             dst_p = ctx.host_bf16_in.data();
         }
+        const bool need_affine = (g.patch_in_scale != 1.0f || g.patch_in_bias != 0.0f);
+        const float in_sc = g.patch_in_scale;
+        const float in_bi = g.patch_in_bias;
         g_thread_pool().parallel_for(S, 16u, [&](size_t s_begin, size_t s_end) {
+            std::vector<float> scaled_row(need_affine ? P : 0u);
             for (size_t s = s_begin; s < s_end; ++s) {
                 uint32_t gy = 0, gx = 0;
                 if (g.patch_spatial_merge_2x2) {
@@ -167,7 +193,14 @@ bool VitRequest::stage_inputs() {
                     const float* ch_plane = raw_p + static_cast<size_t>(c) * img_h * img_w;
                     for (uint32_t py = 0; py < P; ++py) {
                         const float* src_row = ch_plane + static_cast<size_t>(gy * P + py) * img_w + gx * P;
-                        f32_to_bf16_range(src_row, row + k_idx, P);
+                        if (need_affine) {
+                            for (uint32_t px = 0; px < P; ++px) {
+                                scaled_row[px] = src_row[px] * in_sc + in_bi;
+                            }
+                            f32_to_bf16_range(scaled_row.data(), row + k_idx, P);
+                        } else {
+                            f32_to_bf16_range(src_row, row + k_idx, P);
+                        }
                         k_idx += P;
                     }
                 }
@@ -179,7 +212,7 @@ bool VitRequest::stage_inputs() {
             vplan->act_ion.upload(dst_p, patch_elems * sizeof(uint16_t), vplan->act_patch_in_off);
         }
 
-        // 2. Bilinear interpolate learned position embeddings into BF16 [S, H] (4-thread NEON, cached source!)
+        // 2. Learned position embeddings (split-2D lookup tables or bilinear interpolation) into BF16 [S, H]
         // NOTE: unlock wbuf->mu before fetch_tensor_as_f32_flat() to avoid self-deadlock.
         if (g.pos_embd != nullptr) {
             const uint64_t pe_key = reinterpret_cast<uintptr_t>(g.pos_embd->data);
@@ -197,7 +230,6 @@ bool VitRequest::stage_inputs() {
                 auto [it, inserted] = wbuf->vit_pos_embd_host.try_emplace(pe_key, std::move(loaded));
                 pe_src = &it->second;
             }
-            const uint32_t n_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(g.pos_embd->ne[1]))));
             const size_t pos_elems = static_cast<size_t>(S) * H;
             uint16_t* pos_dst = nullptr;
             if (act_mapped) {
@@ -207,6 +239,34 @@ bool VitRequest::stage_inputs() {
                 pos_dst = ctx.host_bf16_pos.data();
             }
             const float* pe_data = pe_src->data();
+            if (g.pos_embd_split_2d) {
+                std::vector<int32_t> px_ids(S), py_ids(S);
+                if (!read_tensor_to_host(g.pos_embd_ids_x, px_ids.data(), S * sizeof(int32_t)) ||
+                    !read_tensor_to_host(g.pos_embd_ids_y, py_ids.data(), S * sizeof(int32_t))) {
+                    return false;
+                }
+                const size_t pos_size = static_cast<size_t>(g.pos_embd->ne[1]);
+                const float* tbl_x = pe_data;
+                const float* tbl_y = pe_data + pos_size * H;
+                g_thread_pool().parallel_for(S, 16u, [&](size_t s_begin, size_t s_end) {
+                    std::vector<float> tmp_row(H);
+                    for (size_t s = s_begin; s < s_end; ++s) {
+                        const uint32_t ix = static_cast<uint32_t>(px_ids[s]);
+                        const uint32_t iy = static_cast<uint32_t>(py_ids[s]);
+                        const float* rx = tbl_x + static_cast<size_t>(ix) * H;
+                        const float* ry = tbl_y + static_cast<size_t>(iy) * H;
+                        uint32_t h = 0;
+#if defined(__aarch64__)
+                        for (; h + 4 <= H; h += 4) {
+                            vst1q_f32(tmp_row.data() + h, vaddq_f32(vld1q_f32(rx + h), vld1q_f32(ry + h)));
+                        }
+#endif
+                        for (; h < H; ++h) tmp_row[h] = rx[h] + ry[h];
+                        f32_to_bf16_range(tmp_row.data(), pos_dst + s * H, H);
+                    }
+                });
+            } else {
+            const uint32_t n_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(g.pos_embd->ne[1]))));
             const bool ac = g.pos_embd_align_corners;
             const float sx = ac
                                  ? ((g.grid_w > 1) ? static_cast<float>(n_side - 1) / static_cast<float>(g.grid_w - 1) : 0.0f)
@@ -273,6 +333,7 @@ bool VitRequest::stage_inputs() {
                     }
                 }
             });
+            }
             if (act_mapped) {
                 vplan->act_ion.flush(vplan->act_pos_res_off, pos_elems * sizeof(uint16_t));
             } else {
@@ -385,7 +446,7 @@ ggml_status VitRequest::launch() {
     auto tp_vpost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const size_t out_elems = static_cast<size_t>(out_tokens) * out_dim;
     ctx.host_f32_out.resize(out_elems);
-    if (g.has_merger) {
+    if (g.has_merger || g.has_pool_proj) {
         const uint16_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(vplan->out_ion.map()) : nullptr;
         if (m_out) {
             vplan->out_ion.invalidate(0, out_elems * sizeof(uint16_t));

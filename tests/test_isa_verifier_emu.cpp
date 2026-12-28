@@ -3080,6 +3080,360 @@ TEST_CASE(bf16_shared_expert_moe_124_core) {
     }
 }
 
+TEST_CASE(g3_emu_q5_0_q5_1_w5_block32_and_moe_k704) {
+    DetRng rng(0x05050704ULL);
+    auto to_f16 = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, 4);
+        const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+        const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+        const uint32_t mant = (u >> 13) & 0x3FFu;
+        if (exp <= 0) return sign;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) | mant);
+    };
+    auto make_raw_q5_0 = [&](uint32_t N, uint32_t K) {
+        const size_t nb = static_cast<size_t>(N) * (K / 32u);
+        std::vector<uint8_t> raw(nb * 22u, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = raw.data() + b * 22u;
+            const uint16_t dh = to_f16(0.01f + 0.04f * rng.uniform_f32(0.0f, 1.0f));
+            std::memcpy(blk, &dh, 2);
+            const uint32_t qh = static_cast<uint32_t>(rng.next_u64());
+            std::memcpy(blk + 2, &qh, 4);
+            for (int j = 0; j < 16; ++j) blk[6 + j] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        }
+        return raw;
+    };
+    auto make_raw_q5_1 = [&](uint32_t N, uint32_t K) {
+        const size_t nb = static_cast<size_t>(N) * (K / 32u);
+        std::vector<uint8_t> raw(nb * 24u, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = raw.data() + b * 24u;
+            const uint16_t dh = to_f16(0.01f + 0.03f * rng.uniform_f32(0.0f, 1.0f));
+            const uint16_t mh = to_f16(rng.uniform_f32(-0.2f, 0.2f));
+            std::memcpy(blk, &dh, 2);
+            std::memcpy(blk + 2, &mh, 2);
+            const uint32_t qh = static_cast<uint32_t>(rng.next_u64());
+            std::memcpy(blk + 4, &qh, 4);
+            for (int j = 0; j < 16; ++j) blk[8 + j] = static_cast<uint8_t>(rng.next_u64() & 0xFFu);
+        }
+        return raw;
+    };
+
+    const std::vector<CoreTopology> topos = {{0, 1, true}, {2, 2, true}, {0, 4, true}};
+    struct Case { uint32_t M, K, N; bool is_q5_1; bool sym2b; };
+    const Case cases[] = {
+        {1u, 704u, 128u, false, true},   // Block32 Q5_0 2B sym scale decode (K=704)
+        {8u, 704u, 128u, false, true},   // Block32 Q5_0 2B sym scale CB B=8
+        {17u, 704u, 128u, false, false}, // Block32 Q5_0 4B scale prefill
+        {1u, 704u, 128u, true, false},   // Block32 Q5_1 4B scale decode
+        {9u, 384u, 128u, false, true},   // Half128 Q5_0 2B sym scale
+        {4u, 256u, 128u, true, false},   // Full256 Q5_1 4B scale
+        {2u, 64u, 64u, false, true},     // Small Block32 K=64
+    };
+    for (const auto& cs : cases) {
+        Dq2PackedWeight pk;
+        std::vector<float> ref_w;
+        if (cs.is_q5_1) {
+            auto raw = make_raw_q5_1(cs.N, cs.K);
+            ref_w = dequantize_raw_to_f32(raw.data(), static_cast<size_t>(cs.N) * cs.K, GgmlType::Q5_1);
+            pk = repack_q5_1_to_dq2_w5_g32(raw.data(), cs.N, cs.K);
+        } else {
+            auto raw = make_raw_q5_0(cs.N, cs.K);
+            ref_w = dequantize_raw_to_f32(raw.data(), static_cast<size_t>(cs.N) * cs.K, GgmlType::Q5_0);
+            pk = repack_q5_0_to_dq2_w5_g32(raw.data(), cs.N, cs.K, cs.sym2b);
+        }
+        auto x_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.M * cs.K, -0.8f, 0.8f));
+        auto ref_y = matmul_nt_f32(bf16_vec_to_f32(x_bf16), ref_w, cs.M, cs.K, cs.N);
+
+        for (const CoreTopology& topo : topos) {
+            Dq2MatMulConfig mc;
+            mc.M = cs.M; mc.K = cs.K; mc.N = cs.N;
+            mc.group_size = 32u; mc.weight_bits = 5u;
+            mc.sym_zp_bf16 = pk.sym_zp_bf16;
+            mc.tag_input = 4; mc.tag_output = 5; mc.tag_scale_zp = 6; mc.tag_weight = 7;
+            mc.offset_weight_hi = pk.plane1_byte_offset();
+            auto cmd = jit_dq2_matmul_4core(mc, nullptr, topo.num_cores, topo.core_start);
+            auto vr = verify_cmd_buffer(cmd);
+            ASSERT_TRUE(vr.ok);
+
+            const size_t q_bytes = pk.has_sym_scale_2b()
+                                       ? pk.scale_bf16.size() * sizeof(uint16_t)
+                                       : pk.scale_zp.size() * sizeof(uint32_t);
+            IsaEmulator emu;
+            emu.alloc_region(4, x_bf16.size() * 2u + 256u, false, true);
+            emu.alloc_region(5, cs.M * cs.N * 2u + 256u, true, true);
+            emu.alloc_region(6, q_bytes + 256u, false, true);
+            emu.alloc_region(7, pk.weights.size() + 256u, false, true);
+            emu.write_region(4, 0, x_bf16.data(), x_bf16.size() * 2u);
+            if (pk.has_sym_scale_2b()) emu.write_region(6, 0, pk.scale_bf16.data(), q_bytes);
+            else emu.write_region(6, 0, pk.scale_zp.data(), q_bytes);
+            emu.write_region(7, 0, pk.weights.data(), pk.weights.size());
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> got(cs.M * cs.N);
+            emu.read_region(5, 0, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_y, bf16_vec_to_f32(got), 0.999, "q5_0_q5_1_w5_matmul");
+        }
+    }
+
+    // Verify sliced MoE layout planning for Q5_0 down_exps at K=704, N=2816, E=128 (2B sym scale!)
+    MoeSlicedWeightLayout sl_dn;
+    ASSERT_TRUE(plan_moe_sliced_weight_layout(2816u, 704u, 128u, 5u, 32u, kSymZpQ5_0, sl_dn, true));
+    ASSERT_TRUE(sl_dn.enabled());
+    ASSERT_EQ(sl_dn.p0_kb, 352u);
+    ASSERT_EQ(sl_dn.p1_kb, 88u);
+    ASSERT_EQ(sl_dn.q_elem_bytes, 2u);
+    ASSERT_TRUE(sl_dn.lane_major); // p0_kb = 352 = 11*32 is EU-aligned!
+}
+
+TEST_CASE(g3_emu_vit_d72_split2d_rope_and_pool_norm_and_clamped_bf16_mm) {
+    DetRng rng(20261228u);
+    const std::vector<CoreTopology> topos = {
+        {0, 1, false}, {0, 2, false}, {0, 4, false}
+    };
+
+    // 1. VisionAttention with D=72 (non-64 multiple!), split-2D NEOX RoPE, QK-Norm, V-Norm
+    {
+        const uint32_t S = 36u, n_heads = 8u, D = 72u, H = n_heads * D;
+        const uint32_t half_D = D / 2u, quarter = D / 4u;
+        const float eps = 1e-6f;
+        uint32_t s_pad = 0, b_kv = 0;
+        plan_vision_attention_scratch(S, D, s_pad, b_kv);
+
+        auto q_bf = f32_vec_to_bf16(make_rand_f32(rng, S * H, -0.8f, 0.8f));
+        auto k_bf = f32_vec_to_bf16(make_rand_f32(rng, S * H, -0.8f, 0.8f));
+        auto v_bf = f32_vec_to_bf16(make_rand_f32(rng, S * H, -0.8f, 0.8f));
+        auto qnw = make_rand_f32(rng, D, 0.7f, 1.3f);
+        auto knw = make_rand_f32(rng, D, 0.7f, 1.3f);
+        std::vector<float> cos_f(S * half_D), sin_f(S * half_D);
+        for (uint32_t s = 0; s < S; ++s) {
+            const float px = static_cast<float>(s % 6u);
+            const float py = static_cast<float>(s / 6u);
+            for (uint32_t i = 0; i < quarter; ++i) {
+                float inv = 1.0f / std::pow(10000.0f, 2.0f * i / static_cast<float>(half_D));
+                cos_f[s * half_D + i] = std::cos(px * inv);
+                sin_f[s * half_D + i] = std::sin(px * inv);
+                cos_f[s * half_D + quarter + i] = std::cos(py * inv);
+                sin_f[s * half_D + quarter + i] = std::sin(py * inv);
+            }
+        }
+        std::vector<float> tmask(b_kv, 0.0f);
+        const uint32_t valid_tail = S % b_kv;
+        for (uint32_t k = 0; k < b_kv; ++k) {
+            tmask[k] = (valid_tail == 0u || k < valid_tail) ? 0.0f : -1e9f;
+        }
+
+        // Exact FP32 CPU reference
+        auto q_f = bf16_vec_to_f32(q_bf);
+        auto k_f = bf16_vec_to_f32(k_bf);
+        auto v_f = bf16_vec_to_f32(v_bf);
+        auto apply_rmsnorm = [&](float* row, const float* w) {
+            double ss = 0.0;
+            for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(row[d]) * row[d];
+            float inv = 1.0f / std::sqrt(static_cast<float>(ss / D) + eps);
+            for (uint32_t d = 0; d < D; ++d) row[d] = row[d] * inv * (w ? w[d] : 1.0f);
+        };
+        auto apply_split2d = [&](float* row, const float* c, const float* s) {
+            std::vector<float> tmp(D);
+            for (uint32_t hi = 0; hi < 2u; ++hi) {
+                const uint32_t b = hi * 2u * quarter;
+                const uint32_t cb = hi * quarter;
+                for (uint32_t i = 0; i < quarter; ++i) {
+                    tmp[b + i] = row[b + i] * c[cb + i] - row[b + quarter + i] * s[cb + i];
+                    tmp[b + quarter + i] = row[b + quarter + i] * c[cb + i] + row[b + i] * s[cb + i];
+                }
+            }
+            std::memcpy(row, tmp.data(), D * sizeof(float));
+        };
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < n_heads; ++h) {
+                apply_rmsnorm(&q_f[s * H + h * D], qnw.data());
+                apply_rmsnorm(&k_f[s * H + h * D], knw.data());
+                apply_rmsnorm(&v_f[s * H + h * D], nullptr);
+                apply_split2d(&q_f[s * H + h * D], &cos_f[s * half_D], &sin_f[s * half_D]);
+                apply_split2d(&k_f[s * H + h * D], &cos_f[s * half_D], &sin_f[s * half_D]);
+            }
+        }
+        std::vector<float> ref_out(S * H, 0.0f);
+        for (uint32_t h = 0; h < n_heads; ++h) {
+            for (uint32_t i = 0; i < S; ++i) {
+                std::vector<float> sc(S);
+                float mx = -1e30f;
+                for (uint32_t j = 0; j < S; ++j) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) dot += q_f[i * H + h * D + d] * k_f[j * H + h * D + d];
+                    sc[j] = static_cast<float>(dot);
+                    mx = std::max(mx, sc[j]);
+                }
+                double sum = 0.0;
+                for (uint32_t j = 0; j < S; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0; j < S; ++j) acc += (sc[j] / sum) * v_f[j * H + h * D + d];
+                    ref_out[i * H + h * D + d] = static_cast<float>(acc);
+                }
+            }
+        }
+
+        const uint64_t plane_b = align_up_sz(static_cast<size_t>(S) * H * 2u, 4096u);
+        const uint64_t off_qkv = 0ULL;
+        const uint64_t off_k_rot = align_up_sz(static_cast<size_t>(S) * 3u * H * 2u, 4096u);
+        const uint64_t off_v_pad = off_k_rot + align_up_sz(static_cast<size_t>(n_heads) * s_pad * D * 2u, 4096u);
+        const uint64_t off_out = off_v_pad + align_up_sz(static_cast<size_t>(n_heads) * s_pad * D * 2u, 4096u);
+        const uint64_t act_total = off_out + plane_b;
+        const uint64_t off_cos = 0ULL;
+        const uint64_t off_sin = align_up_sz(cos_f.size() * 4u, 256u);
+        const uint64_t off_tmask = off_sin + align_up_sz(sin_f.size() * 4u, 256u);
+        const uint64_t dyn_total = align_up_sz(off_tmask + tmask.size() * 4u, 4096u);
+        const uint64_t off_knw = align_up_sz(D * 4u, 256u);
+
+        std::vector<uint16_t> out_4c;
+        for (const CoreTopology& topo : topos) {
+            VisionAttentionConfig va;
+            va.S = S; va.S_kv = S; va.n_heads = n_heads; va.head_dim = D;
+            va.apply_rope = true; va.rope_split_2d = true; va.qkv_planar = true;
+            va.attn_scale = 1.0f;
+            va.has_qk_norm = true; va.has_v_norm = true; va.rms_eps = eps;
+            va.tag_qk_norm_w = 9; va.offset_q_norm_w = 0; va.offset_k_norm_w = off_knw;
+            va.tag_act = 4; va.offset_qkv = off_qkv; va.offset_k_rot = off_k_rot;
+            va.offset_v_pad = off_v_pad; va.offset_out = off_out;
+            va.tag_rope_mask = 10; va.offset_rope_cos = off_cos; va.offset_rope_sin = off_sin;
+            va.offset_tail_mask = off_tmask;
+            MultiCoreCmdBuffer cmd(topo);
+            emit_vision_attention_4core(cmd, va);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, act_total, true, true);
+            emu.alloc_region(9, off_knw + 4096u, false, true);
+            emu.alloc_region(10, dyn_total, false, true);
+            emu.write_region(4, off_qkv, q_bf.data(), q_bf.size() * 2u);
+            emu.write_region(4, off_qkv + static_cast<uint64_t>(S) * H * 2ULL, k_bf.data(), k_bf.size() * 2u);
+            emu.write_region(4, off_qkv + static_cast<uint64_t>(2u * S) * H * 2ULL, v_bf.data(), v_bf.size() * 2u);
+            emu.write_region(9, 0, qnw.data(), qnw.size() * 4u);
+            emu.write_region(9, off_knw, knw.data(), knw.size() * 4u);
+            emu.write_region(10, off_cos, cos_f.data(), cos_f.size() * 4u);
+            emu.write_region(10, off_sin, sin_f.data(), sin_f.size() * 4u);
+            emu.write_region(10, off_tmask, tmask.data(), tmask.size() * 4u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> got(S * H);
+            emu.read_region(4, off_out, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "vit_d72_split2d_rope");
+            if (out_4c.empty()) out_4c = got;
+            else ASSERT_TRUE(got == out_4c);
+        }
+    }
+
+    // 2. VitSpatialAvgPoolNorm (k=3, std_bias/scale, weightless RMSNorm, clamp) across 1/2/4 cores
+    {
+        const uint32_t gw = 12u, gh = 9u, k = 3u, H = 128u;
+        const uint32_t S = gw * gh, out_w = gw / k, out_h = gh / k, out_S = out_w * out_h;
+        const float pscale = std::sqrt(static_cast<float>(H));
+        const float eps = 1e-6f;
+        const float cmin = -1.5f, cmax = 1.5f;
+        auto x_bf = f32_vec_to_bf16(make_rand_f32(rng, S * H, -1.0f, 1.0f));
+        auto sb = make_rand_f32(rng, H, -0.3f, 0.3f);
+        auto ss = make_rand_f32(rng, H, 0.5f, 1.5f);
+        auto x_f = bf16_vec_to_f32(x_bf);
+
+        std::vector<float> ref(out_S * H, 0.0f);
+        for (uint32_t oy = 0; oy < out_h; ++oy) {
+            for (uint32_t ox = 0; ox < out_w; ++ox) {
+                float* dst = &ref[(oy * out_w + ox) * H];
+                for (uint32_t dy = 0; dy < k; ++dy)
+                    for (uint32_t dx = 0; dx < k; ++dx)
+                        for (uint32_t h = 0; h < H; ++h)
+                            dst[h] += x_f[((oy * k + dy) * gw + (ox * k + dx)) * H + h];
+                double ssq = 0.0;
+                for (uint32_t h = 0; h < H; ++h) {
+                    dst[h] = (dst[h] * (pscale / (k * k)) - sb[h]) * ss[h];
+                    ssq += static_cast<double>(dst[h]) * dst[h];
+                }
+                float inv = 1.0f / std::sqrt(static_cast<float>(ssq / H) + eps);
+                for (uint32_t h = 0; h < H; ++h) {
+                    dst[h] = std::max(cmin, std::min(cmax, dst[h] * inv));
+                }
+            }
+        }
+
+        const uint64_t off_ss = align_up_sz(H * 4u, 256u);
+        for (const CoreTopology& topo : topos) {
+            VitSpatialAvgPoolNormConfig pc;
+            pc.grid_w = gw; pc.grid_h = gh; pc.kernel = k; pc.hidden = H;
+            pc.post_scale = pscale;
+            pc.has_std_affine = true; pc.has_rms_norm = true; pc.rms_eps = eps;
+            pc.has_out_clamp = true; pc.out_clamp_min = cmin; pc.out_clamp_max = cmax;
+            pc.tag_input = 4; pc.tag_output = 5; pc.tag_params = 9;
+            pc.offset_std_bias = 0; pc.offset_std_scale = off_ss;
+
+            MultiCoreCmdBuffer cmd(topo);
+            emit_vit_spatial_avg_pool_norm_4core(cmd, pc);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, align_up_sz(x_bf.size() * 2u, 4096u), false, true);
+            emu.alloc_region(5, align_up_sz(out_S * H * 2u, 4096u), true, true);
+            emu.alloc_region(9, off_ss + 4096u, false, true);
+            emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(9, 0, sb.data(), sb.size() * 4u);
+            emu.write_region(9, off_ss, ss.data(), ss.size() * 4u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> got(out_S * H);
+            emu.read_region(5, 0, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref, bf16_vec_to_f32(got), 0.9999, "vit_spatial_avg_pool_norm");
+        }
+    }
+
+    // 3. Bf16MatMul with fused in_clamp + out_clamp + SiLU post_act across 1/2/4 cores
+    {
+        const uint32_t M = 25u, K = 128u, N = 128u;
+        auto x_bf = f32_vec_to_bf16(make_rand_f32(rng, M * K, -3.0f, 3.0f));
+        auto w_bf = f32_vec_to_bf16(make_rand_f32(rng, N * K, -0.4f, 0.4f));
+        auto x_f = bf16_vec_to_f32(x_bf);
+        auto w_f = bf16_vec_to_f32(w_bf);
+        const float imin = -1.25f, imax = 1.25f, omin = -2.0f, omax = 2.0f;
+        for (float& v : x_f) v = std::max(imin, std::min(imax, v));
+        auto ref = matmul_nt_f32(x_f, w_f, M, K, N);
+        for (float& v : ref) {
+            float c = std::max(omin, std::min(omax, v));
+            v = c / (1.0f + std::exp(-c));
+        }
+
+        for (const CoreTopology& topo : topos) {
+            Bf16MatMulConfig mm;
+            mm.M = M; mm.K = K; mm.N = N;
+            mm.tag_input = 4; mm.tag_output = 5; mm.tag_weight = 9;
+            mm.has_in_clamp = true; mm.in_clamp_min = imin; mm.in_clamp_max = imax;
+            mm.has_out_clamp = true; mm.out_clamp_min = omin; mm.out_clamp_max = omax;
+            mm.post_act = MatMulPostAct::Silu;
+            mm.emit_barriers = true;
+
+            MultiCoreCmdBuffer cmd(topo);
+            emit_bf16_matmul_4core(cmd, mm);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, align_up_sz(x_bf.size() * 2u, 4096u), false, true);
+            emu.alloc_region(5, align_up_sz(M * N * 2u, 4096u), true, true);
+            emu.alloc_region(9, align_up_sz(w_bf.size() * 2u, 4096u), false, true);
+            emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+            emu.write_region(9, 0, w_bf.data(), w_bf.size() * 2u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> got(M * N);
+            emu.read_region(5, 0, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref, bf16_vec_to_f32(got), 0.9995, "bf16_mm_clamped_silu");
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

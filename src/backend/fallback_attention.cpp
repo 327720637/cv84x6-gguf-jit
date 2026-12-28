@@ -143,6 +143,7 @@ __attribute__((target("avx2,fma"))) void fa_q4_pv_avx2(const float* __restrict__
 
 ggml_status flash_attention_fallback(const ggml_tensor* node) {
     if (!supports_attention(node)) return unsupported_fallback(node);
+    if (ggml_is_empty(node)) return GGML_STATUS_SUCCESS;
     // Exact FlashAttention fallback: Q [D, n_q, n_hq, B], K [D, n_kv, n_hkv, B_k],
     // V [D_v, n_kv, n_hkv, B_v], optional mask [m0, n_q_mask, m2, m3],
     // optional kv_rows [n_cols, kr1] -> [D_v, n_hq, n_q, B].

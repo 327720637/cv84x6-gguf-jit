@@ -22,6 +22,8 @@ bool map_ggml_quant_type(ggml_type tp, GgmlType& out) {
         case GGML_TYPE_Q8_0: out = GgmlType::Q8_0; return true;
         case GGML_TYPE_Q4_0: out = GgmlType::Q4_0; return true;
         case GGML_TYPE_Q4_1: out = GgmlType::Q4_1; return true;
+        case GGML_TYPE_Q5_0: out = GgmlType::Q5_0; return true;
+        case GGML_TYPE_Q5_1: out = GgmlType::Q5_1; return true;
         case GGML_TYPE_IQ3_S: out = GgmlType::IQ3_S; return true;
         case GGML_TYPE_IQ4_NL: out = GgmlType::IQ4_NL; return true;
         case GGML_TYPE_IQ4_XS: out = GgmlType::IQ4_XS; return true;
@@ -56,6 +58,7 @@ inline uint16_t sym_zp_for_ggml_type(ggml_type t) {
     if (t == GGML_TYPE_MXFP4 || t == GGML_TYPE_NVFP4) return kSymZpMxfp4;
     if (env_flag("CV84X6_DISABLE_SYM_SCALE_2B")) return 0;
     if (t == GGML_TYPE_Q4_0) return kSymZpQ4_0;
+    if (t == GGML_TYPE_Q5_0) return kSymZpQ5_0;
     if (t == GGML_TYPE_Q8_0) return kSymZpQ8_0;
     return 0;
 }
@@ -80,6 +83,11 @@ void calc_repacked_layout(const ggml_tensor* t, size_t& out_w_bytes, size_t& out
             out_group_size = 16u;
             out_bits = 4u;
             out_w_bytes = N * (K / 2u);
+            break;
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+            out_bits = 5u;
+            out_w_bytes = N * (K / 2u) + N * (K / 8u);
             break;
         case GGML_TYPE_Q5_K:
             // Split-plane W5-g32 supports K % 128 == 0 (full 256-elem superblocks and 128-elem half-superblocks).
