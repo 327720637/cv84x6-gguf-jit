@@ -2,6 +2,9 @@
 
 #include "logits.hpp"
 #include "weights.hpp"
+#ifdef CV84X6_ENABLE_BMLIB
+#include "weight_pack_cache.hpp"
+#endif
 #include "attention_plan.hpp"
 #include "ggml-backend-impl.h"
 
@@ -16,6 +19,10 @@ namespace cv84x6::backend {
 
 struct DeviceContext;
 struct MultiBufferState;
+struct LinearHcAuxPack;
+struct LinearHcSharedPlanCache;
+struct LoopAuxPack;
+struct LoopSharedPlanCache;
 
 struct HostShadowEntry {
     std::vector<uint8_t> bytes;
@@ -131,8 +138,8 @@ struct BufferContext {
     std::unordered_map<uint64_t, uint64_t> gdn_conv4_offsets;
     // Unified MoE + GDN auxiliary ION pack (Tag 13: transposed conv_w, BF16 alpha/beta/router)
     std::unordered_map<uint64_t, MoeAuxPack> moe_aux_packs;
-    // Auxiliary ION pack for linear multi-stream HC graphs (RAII-released on buffer free)
-    std::unordered_map<uint64_t, std::shared_ptr<void>> linear_hc_aux_packs;
+    WeightPackCache<LinearHcAuxPack, LinearHcSharedPlanCache> linear_hc_packs{mu};
+    WeightPackCache<LoopAuxPack, LoopSharedPlanCache> loop_packs{mu};
 #endif
 
     // Caller holds mu. Views may start *inside* a cached tensor, and GGML

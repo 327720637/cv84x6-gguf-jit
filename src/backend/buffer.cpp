@@ -100,7 +100,8 @@ BufferContext::~BufferContext() {
     half_terms.reset();
     d2t_host_cache.clear();
     moe_aux_packs.clear();
-    linear_hc_aux_packs.clear();
+    linear_hc_packs.clear();
+    loop_packs.clear();
     ple_conv_shadow.release();
     gdn_conv4_shadow.release();
     ion.release();

@@ -15,8 +15,6 @@ namespace cv84x6::backend {
 // when restoring a model's table. The graph owns the borrowed GGML buffers.
 class WeightTagTable {
 public:
-    bool empty() const noexcept { return count_ == 0; }
-
     bool register_buf(BufferContext* buf, uint8_t& tag) noexcept {
         if (!buf) return false;
         for (size_t i = 0; i < count_; ++i) {

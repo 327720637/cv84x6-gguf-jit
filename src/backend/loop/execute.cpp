@@ -17,7 +17,6 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -52,9 +51,9 @@ struct KvTagTable {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Model-Scoped Deduplicated Auxiliary ION Pack (cached once per model)
-// ----------------------------------------------------------------------------
+} // namespace
+
+// Model-scoped auxiliary ION pack and host scalars.
 
 struct LoopSharedPlanCache {
     detail::BoundedCache<BackendContext::SparseKey, detail::StaticProgram, BackendContext::ShapeHash>
@@ -125,21 +124,11 @@ struct LoopAuxPack {
     std::shared_ptr<LoopSharedPlanCache> shared_plans;
 };
 
-std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRuntime& rt,
-                                                  const MatchedLoopGraph& g,
-                                                  WeightTagTable& wtable) {
-    const uint64_t key = 0x4C4F4F5041555800ULL ^ g.structural_hash;
-    {
-        std::lock_guard<std::mutex> lk(wbuf0->mu);
-        auto it = wbuf0->linear_hc_aux_packs.find(key);
-        if (it != wbuf0->linear_hc_aux_packs.end()) {
-            auto pack = std::static_pointer_cast<LoopAuxPack>(it->second);
-            wtable = pack->weights;
-            return pack;
-        }
-    }
+namespace {
 
+std::shared_ptr<LoopAuxPack> build_loop_aux_pack(BareRuntime& rt, const MatchedLoopGraph& g) {
     auto pack = std::make_shared<LoopAuxPack>();
+    auto& wtable = pack->weights;
     pack->visits.resize(g.visits.size());
 
     size_t total_bytes = 0;
@@ -384,18 +373,7 @@ std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRunt
         }
     }
 
-    pack->weights = wtable;
-    std::lock_guard<std::mutex> lk(wbuf0->mu);
-    constexpr uint64_t kSharedPlansKey = 0x4C4F4F50504C414EULL;
-    auto sp_it = wbuf0->linear_hc_aux_packs.find(kSharedPlansKey);
-    if (sp_it != wbuf0->linear_hc_aux_packs.end()) {
-        pack->shared_plans = std::static_pointer_cast<LoopSharedPlanCache>(sp_it->second);
-    } else {
-        pack->shared_plans = std::make_shared<LoopSharedPlanCache>();
-        wbuf0->linear_hc_aux_packs.emplace(kSharedPlansKey, pack->shared_plans);
-    }
-    auto [it, ins] = wbuf0->linear_hc_aux_packs.try_emplace(key, pack);
-    return std::static_pointer_cast<LoopAuxPack>(it->second);
+    return pack;
 }
 
 // ----------------------------------------------------------------------------
@@ -1215,8 +1193,8 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
     BufferContext* wbuf0 = g.visits.front().wq ? find_buffer(g.visits.front().wq->buffer) : nullptr;
     if (!wbuf0) return fail("no_wbuf0");
 
-    WeightTagTable wtable;
-    auto aux = ensure_loop_aux_pack(wbuf0, rt, g, wtable);
+    auto aux = wbuf0->loop_packs.get_or_build(g.structural_hash, [&] { return build_loop_aux_pack(rt, g); });
+    WeightTagTable wtable = aux->weights;
 
     const uint32_t M = g.M;
     const uint32_t H = g.hidden_size;

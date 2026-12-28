@@ -3,6 +3,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "backend/weight_pack_cache.hpp"
 #include "backend/weight_tags.hpp"
 #include "../src/sampling_prefix.hpp"
 #include "../src/backend/multi/pp_policy.hpp"
@@ -20,6 +21,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -3510,6 +3512,51 @@ TEST_CASE(generic_geglu_4norm_kvshare_ple_prune_softcap_and_vit_match) {
         ASSERT_NEAR(vit.layers[0].down_clamp.in_max, 7.0f, 1e-5f);
         ggml_free(ctx);
     }
+}
+
+TEST_CASE(weight_pack_publishes_complete_metadata_and_reuses_one_plan_budget) {
+    struct Plans {};
+    struct Pack {
+        uint32_t heads = 0;
+        std::shared_ptr<Plans> shared_plans;
+    };
+    std::mutex mu;
+    backend::WeightPackCache<Pack, Plans> cache(mu);
+    using Handle = std::shared_ptr<const Pack>;
+    Handle winner;
+    std::weak_ptr<Pack> discarded;
+    auto result = cache.get_or_build(7, [&] {
+        auto partial = std::make_shared<Pack>();
+        discarded = partial;
+        // A different backend finishes the same shape while this build is incomplete.
+        winner = std::async(std::launch::async, [&] {
+            ASSERT_TRUE(!cache.find(7));
+            return cache.get_or_build(7, [] {
+                auto pack = std::make_shared<Pack>();
+                pack->heads = 16;
+                return pack;
+            });
+        }).get();
+        partial->heads = 32;
+        return partial;
+    });
+    ASSERT_TRUE(discarded.expired());
+    ASSERT_TRUE(result && result == winner && result->shared_plans);
+    ASSERT_EQ(result->heads, 16u);
+    auto fail = []() -> std::shared_ptr<Pack> { throw std::bad_alloc(); };
+    ASSERT_TRUE(cache.get_or_build(7, fail) == winner);
+    bool threw = false;
+    try {
+        cache.get_or_build(8, fail);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw && !cache.find(8));
+    auto variant = cache.get_or_build(8, [] { return std::make_shared<Pack>(); });
+    ASSERT_TRUE(variant != winner && variant->shared_plans == winner->shared_plans);
+    cache.clear();
+    ASSERT_TRUE(!cache.find(7) && !cache.find(8));
+    ASSERT_EQ(winner->heads, 16u);
 }
 
 TEST_CASE(weight_buffer_tags_preserve_order_capacity_and_bindings) {
