@@ -1,6 +1,6 @@
 # cv84x6-gguf-jit
 
-## ⚠️ 本项目为100% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
+## ⚠️ 本项目为99% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
 
 CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`** 与 **`onnxruntime-ggml`**。
 
