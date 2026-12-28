@@ -3,6 +3,7 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "backend/weight_tags.hpp"
 #include "../src/sampling_prefix.hpp"
 #include "../src/backend/multi/pp_policy.hpp"
 #define CV84X6_PP_C2C_CACHE_ONLY
@@ -19,6 +20,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -3507,6 +3509,45 @@ TEST_CASE(generic_geglu_4norm_kvshare_ple_prune_softcap_and_vit_match) {
         ASSERT_TRUE(vit.layers[0].q_clamp.has_in && vit.layers[0].q_clamp.has_out);
         ASSERT_NEAR(vit.layers[0].down_clamp.in_max, 7.0f, 1e-5f);
         ggml_free(ctx);
+    }
+}
+
+TEST_CASE(weight_buffer_tags_preserve_order_capacity_and_bindings) {
+    auto* dev = ggml_backend_dev_by_name("CV84X6");
+    if (!dev) {
+        ggml_backend_load(g_plugin_path.c_str());
+        dev = ggml_backend_dev_by_name("CV84X6");
+    }
+    ASSERT_TRUE(dev);
+    auto* type = ggml_backend_dev_buffer_type(dev);
+    using Buf = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+    std::vector<Buf> buffers;
+    for (int i = 0; i < 9; ++i) {
+        buffers.emplace_back(ggml_backend_buft_alloc_buffer(type, 4096), ggml_backend_buffer_free);
+        ASSERT_TRUE(buffers.back());
+    }
+    auto buffer = [&](size_t i) { return static_cast<backend::BufferContext*>(buffers[i]->context); };
+    backend::WeightTagTable tags;
+    uint8_t tag = 0;
+    ASSERT_TRUE(!tags.register_buf(nullptr, tag));
+    constexpr uint8_t expected[] = {9, 21, 22, 23, 24, 25, 26, 27};
+    for (size_t i = 0; i < 8; ++i) {
+        ASSERT_TRUE(tags.register_buf(buffer(i), tag));
+        ASSERT_EQ(tag, expected[i]);
+    }
+    auto restored = tags;
+    ASSERT_TRUE(!restored.register_buf(buffer(8), tag));
+    ASSERT_EQ(tag, 27u);
+    ASSERT_TRUE(restored.register_buf(buffer(1), tag));
+    ASSERT_EQ(tag, 21u);
+    std::vector<TensorBinding> inputs(1);
+    restored.bind(inputs);
+    ASSERT_EQ(inputs.size(), 9u);
+    for (size_t i = 0; i < 8; ++i) {
+        const auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buffers[i].get()));
+        ASSERT_EQ(inputs[i + 1].user_addr, base);
+        ASSERT_EQ(inputs[i + 1].compiled_addr, make_tagged_addr(expected[i], 0));
+        ASSERT_EQ(inputs[i + 1].bytes, 0u);
     }
 }
 

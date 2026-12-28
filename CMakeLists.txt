@@ -612,6 +612,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
                 target_compile_definitions(test_ggml_backend PRIVATE CV84X6_ENABLE_BMLIB)
             endif()
             target_include_directories(test_ggml_backend PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
                 ${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CV84X6_GGML_INCLUDE_DIRS}
             )

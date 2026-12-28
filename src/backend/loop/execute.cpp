@@ -4,6 +4,7 @@
 #include "backend/conversion.hpp"
 #include "backend/sequence.hpp"
 #include "backend/tensor.hpp"
+#include "backend/weight_tags.hpp"
 #include "cv84x6/jit_loop.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_moe.hpp"
@@ -30,57 +31,8 @@ constexpr uint8_t kTagAux = 13u;
 constexpr uint8_t kTagConvState = 14u;
 constexpr std::array<uint8_t, 4> kKvReadTags = {5u, 6u, 7u, 8u};
 constexpr std::array<uint8_t, 4> kKvWriteTags = {16u, 17u, 18u, 19u};
-constexpr std::array<uint8_t, 8> kWeightBufTags = {9u, 21u, 22u, 23u, 24u, 25u, 26u, 27u};
 
 constexpr uint32_t kDecodeVisitsPerSegment = 12u; // Keeps cmd_id_dep well below 20-bit HW limit even on 1-core
-
-// ----------------------------------------------------------------------------
-// Multi-Buffer Weight & KV Tag Tables
-// ----------------------------------------------------------------------------
-
-struct WeightTagTable {
-    std::vector<BufferContext*> bufs;
-
-    bool register_buf(BufferContext* b, uint8_t& out_tag) {
-        if (!b) return false;
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            if (bufs[i] == b) {
-                out_tag = kWeightBufTags[i];
-                return true;
-            }
-        }
-        if (bufs.size() >= kWeightBufTags.size()) return false;
-        out_tag = kWeightBufTags[bufs.size()];
-        bufs.push_back(b);
-        return true;
-    }
-
-    bool resolve_raw(const ggml_tensor* t, uint8_t& out_tag, uint64_t& out_off) {
-        if (!t || !t->buffer) return false;
-        BufferContext* b = find_buffer(t->buffer);
-        if (!b || !register_buf(b, out_tag)) return false;
-        out_off = b->offset_of(t);
-        return true;
-    }
-
-    bool resolve_repacked(const ggml_tensor* t, uint8_t& out_tag, RepackedTensorInfo& out_meta) {
-        if (!t || !t->buffer) return false;
-        BufferContext* b = find_buffer(t->buffer);
-        if (!b || !register_buf(b, out_tag)) return false;
-        const uint64_t off = b->offset_of(t);
-        std::lock_guard<std::mutex> lk(b->mu);
-        auto it = b->repacked_map.find(off);
-        if (it == b->repacked_map.end()) return false;
-        out_meta = it->second;
-        return true;
-    }
-
-    void bind(std::vector<TensorBinding>& inputs) const {
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            inputs.push_back({bufs[i]->base_addr, make_tagged_addr(kWeightBufTags[i], 0), 0});
-        }
-    }
-};
 
 struct KvTagTable {
     std::vector<BufferContext*> read_bufs;
@@ -168,7 +120,7 @@ struct LoopAuxPack {
     uint64_t output_norm_off = 0;
 
     std::vector<LoopVisitAux> visits;
-    std::vector<BufferContext*> wbufs;
+    WeightTagTable weights;
     std::unordered_map<const ggml_tensor*, uint64_t> bf16_proj_fallback;
     std::shared_ptr<LoopSharedPlanCache> shared_plans;
 };
@@ -182,7 +134,7 @@ std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRunt
         auto it = wbuf0->linear_hc_aux_packs.find(key);
         if (it != wbuf0->linear_hc_aux_packs.end()) {
             auto pack = std::static_pointer_cast<LoopAuxPack>(it->second);
-            wtable.bufs = pack->wbufs;
+            wtable = pack->weights;
             return pack;
         }
     }
@@ -269,7 +221,7 @@ std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRunt
         return {o0, o1};
     };
 
-    // Register all quantized weight buffers first so wtable.bufs is complete;
+    // Register all quantized weight buffers first so wtable is complete;
     // unquantized BF16/F16/F32 projections fall back cleanly to aux_ion BF16 storage.
     auto reg_q = [&](const ggml_tensor* t, bool allow_bf16_fallback = true) {
         if (!t) return;
@@ -432,7 +384,7 @@ std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRunt
         }
     }
 
-    pack->wbufs = wtable.bufs;
+    pack->weights = wtable;
     std::lock_guard<std::mutex> lk(wbuf0->mu);
     constexpr uint64_t kSharedPlansKey = 0x4C4F4F50504C414EULL;
     auto sp_it = wbuf0->linear_hc_aux_packs.find(kSharedPlansKey);
