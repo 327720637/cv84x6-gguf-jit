@@ -9,6 +9,7 @@
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "command_buffer.hpp"
 #include "recurrent_move.hpp"
 
 #include <algorithm>
@@ -58,8 +59,7 @@ struct KvTagTable {
 struct LoopSharedPlanCache {
     detail::BoundedCache<BackendContext::SparseKey, detail::StaticProgram, BackendContext::ShapeHash>
         plans{256, 256u << 20};
-    IonBuffer dyn_cmd_ion;
-    size_t dyn_slot_stride = 0;
+    LoopCommandBuffer commands;
 };
 
 struct LoopCtrlAux {
@@ -1122,61 +1122,9 @@ void launch_program(BackendContext& ctx, BareRuntime& rt, const detail::StaticPr
     ctx.stats.multi_fullnet_launches++;
 }
 
-// Upload and launch an ephemeral per-visit command buffer in a fixed-slot reusable ION buffer.
-// Reusing the same 2*num_cores physical stream addresses avoids per-visit ION alloc/free IOCTLs
-// and keeps firmware/simulator stream decode caches O(1) across long prefill sequences.
 void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCache& cache,
                         const MultiCoreCmdBuffer& cmd, const std::vector<TensorBinding>& bindings) {
-    const uint32_t nc = cmd.num_cores();
-    size_t max_stream = 4096u;
-    for (uint32_t c = 0; c < nc; ++c) {
-        max_stream = std::max<size_t>(max_stream, cmd.core(c).bdc_size());
-        max_stream = std::max<size_t>(max_stream, cmd.core(c).gdma_size());
-    }
-    const size_t need_stride = align_up_sz(max_stream, 4096u);
-    if (!cache.dyn_cmd_ion.valid() || need_stride > cache.dyn_slot_stride) {
-        size_t stride = std::max<size_t>(cache.dyn_slot_stride ? cache.dyn_slot_stride : (1u << 20), need_stride);
-        // Round up to next power-of-two (4 KiB multiple) to avoid repeated growth reallocations.
-        size_t p2 = 4096u;
-        while (p2 < stride) p2 <<= 1;
-        cache.dyn_slot_stride = p2;
-        cache.dyn_cmd_ion = rt.alloc_ion(static_cast<size_t>(kCoreNum) * 2u * p2);
-    }
-
-    const size_t stride = cache.dyn_slot_stride;
-    const uint64_t base = cache.dyn_cmd_ion.device_addr();
-    MultiFullnetRequest req;
-    req.num_cores = nc;
-    req.inputs = bindings;
-
-    // Keep dyn_cmd_ion persistently mapped across visits (auto-unmapped on resize or destructor)
-    // to avoid per-visit mmap/munmap + ARM soft page-fault storms during long prefills.
-    auto* dst = ctx.opt_mmap_ion ? static_cast<uint8_t*>(cache.dyn_cmd_ion.map()) : nullptr;
-    for (uint32_t c = 0; c < nc; ++c) {
-        const auto& core = cmd.core(c);
-        const size_t bdc_off = static_cast<size_t>(2u * c) * stride;
-        const size_t gdma_off = static_cast<size_t>(2u * c + 1u) * stride;
-        req.bdc_cmd_addrs[c] = base + bdc_off;
-        req.gdma_cmd_addrs[c] = base + gdma_off;
-        req.cmd_groups[c].push_back({
-            static_cast<int32_t>(core.bdc_cmd_count()), static_cast<int32_t>(core.gdma_cmd_count()),
-            static_cast<uint32_t>(core.bdc_size()), static_cast<uint32_t>(core.gdma_size())});
-        if (dst) {
-            if (core.bdc_size()) {
-                std::memcpy(dst + bdc_off, core.bdc_data(), core.bdc_size());
-                cache.dyn_cmd_ion.flush(bdc_off, align_up_sz(core.bdc_size(), 64u));
-            }
-            if (core.gdma_size()) {
-                std::memcpy(dst + gdma_off, core.gdma_data(), core.gdma_size());
-                cache.dyn_cmd_ion.flush(gdma_off, align_up_sz(core.gdma_size(), 64u));
-            }
-        } else {
-            if (core.bdc_size()) cache.dyn_cmd_ion.upload(core.bdc_data(), core.bdc_size(), bdc_off);
-            if (core.gdma_size()) cache.dyn_cmd_ion.upload(core.gdma_data(), core.gdma_size(), gdma_off);
-        }
-    }
-
-    rt.launch_sync(req);
+    cache.commands.launch(rt, cmd, bindings, ctx.opt_mmap_ion);
     ctx.stats.multi_fullnet_launches++;
 }
 
