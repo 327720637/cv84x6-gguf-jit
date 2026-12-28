@@ -7,7 +7,9 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -384,6 +386,330 @@ TEST_CASE(c2c_cache_concurrent_same_key_singleflight_and_eviction_stress) {
         cache.clear();
         ASSERT_EQ(cache.size(), 0u);
         ASSERT_EQ(cache.total_bytes(), 0u);
+    }
+    ASSERT_EQ(live.load(), 0);
+}
+
+struct ProbingC2cEntry;
+
+class C2cUnlockProbeCoordinator {
+public:
+    using CacheType = PpC2cProgramCache<ProbingC2cEntry>;
+
+    C2cUnlockProbeCoordinator(CacheType& cache, uint64_t probe_key)
+        : cache_(cache), probe_key_(probe_key) {
+        worker_ = std::thread([this]() { worker_loop(); });
+        worker_id_ = worker_.get_id();
+    }
+
+    ~C2cUnlockProbeCoordinator() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+            ++req_seq_;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    C2cUnlockProbeCoordinator(const C2cUnlockProbeCoordinator&) = delete;
+    C2cUnlockProbeCoordinator& operator=(const C2cUnlockProbeCoordinator&) = delete;
+
+    // Invoked from ProbingC2cEntry::~ProbingC2cEntry(). Performs zero heap allocations.
+    void verify_unlocked_in_dtor() noexcept {
+        if (std::this_thread::get_id() == worker_id_) return;
+        dtor_calls_.fetch_add(1, std::memory_order_relaxed);
+
+        uint64_t target_seq = 0u;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            target_seq = ++req_seq_;
+        }
+        cv_.notify_all();
+
+        bool peer_completed = false;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            peer_completed = cv_.wait_for(lk, std::chrono::milliseconds(200), [&]() {
+                return done_seq_ >= target_seq;
+            });
+        }
+        if (!peer_completed) {
+            lock_held_failures_.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Peer acquired and released cache mutex, so same-thread query cannot deadlock.
+        (void)cache_.size();
+        same_thread_size_calls_.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void sync_idle() {
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_.wait(lk, [&]() { return done_seq_ >= req_seq_; });
+    }
+
+    int dtor_calls() const noexcept { return dtor_calls_.load(std::memory_order_relaxed); }
+    int lock_held_failures() const noexcept { return lock_held_failures_.load(std::memory_order_relaxed); }
+    int same_thread_size_calls() const noexcept { return same_thread_size_calls_.load(std::memory_order_relaxed); }
+    int peer_queries() const noexcept { return peer_queries_.load(std::memory_order_relaxed); }
+
+private:
+    void worker_loop() {
+        uint64_t seen = 0u;
+        for (;;) {
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&]() { return stop_ || req_seq_ > seen; });
+                if (stop_) return;
+                seen = req_seq_;
+            }
+            (void)cache_.size();
+            (void)cache_.get_or_build(probe_key_, []() -> std::pair<std::shared_ptr<ProbingC2cEntry>, size_t> {
+                return {nullptr, 0u};
+            });
+            peer_queries_.fetch_add(1, std::memory_order_relaxed);
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                done_seq_ = seen;
+            }
+            cv_.notify_all();
+        }
+    }
+
+    CacheType& cache_;
+    uint64_t probe_key_ = 0u;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    uint64_t req_seq_ = 0u;
+    uint64_t done_seq_ = 0u;
+    bool stop_ = false;
+    std::thread worker_;
+    std::thread::id worker_id_;
+    std::atomic<int> dtor_calls_{0};
+    std::atomic<int> lock_held_failures_{0};
+    std::atomic<int> same_thread_size_calls_{0};
+    std::atomic<int> peer_queries_{0};
+};
+
+struct ProbingC2cEntry {
+    uint64_t key = 0u;
+    std::atomic<int>* live_counter = nullptr;
+    C2cUnlockProbeCoordinator* probe = nullptr;
+
+    ProbingC2cEntry(uint64_t k, std::atomic<int>* live, C2cUnlockProbeCoordinator* p)
+        : key(k), live_counter(live), probe(p) {
+        if (live_counter) live_counter->fetch_add(1, std::memory_order_relaxed);
+    }
+
+    ~ProbingC2cEntry() {
+        if (probe) probe->verify_unlocked_in_dtor();
+        if (live_counter) live_counter->fetch_sub(1, std::memory_order_relaxed);
+    }
+};
+
+TEST_CASE(c2c_cache_oom_eviction_destroys_entries_outside_mutex) {
+    std::atomic<int> live{0};
+
+    // 1. Post-build byte-budget eviction under immediate AllocationFault(1) armed in build_fn.
+    {
+        PpC2cProgramCache<ProbingC2cEntry> cache(16u, 256u);
+        constexpr uint64_t kHitKey = 1u;
+        C2cUnlockProbeCoordinator probe(cache, kHitKey);
+        struct CacheClearGuard {
+            PpC2cProgramCache<ProbingC2cEntry>& c;
+            ~CacheClearGuard() { c.clear(); }
+        } clear_guard{cache};
+
+        // Pin hit key externally so peer cache.get_or_build(kHitKey) hits without destroying it.
+        auto pinned_hit = cache.get_or_build(kHitKey, [&]() {
+            return std::make_pair(std::make_shared<ProbingC2cEntry>(kHitKey, &live, nullptr), size_t(64));
+        });
+        ASSERT_TRUE(pinned_hit != nullptr);
+
+        // Populate two probe victims (keys 2, 3 -> total 256 B).
+        for (uint64_t k : {uint64_t(2), uint64_t(3)}) {
+            auto sp = cache.get_or_build(k, [&]() {
+                return std::make_pair(std::make_shared<ProbingC2cEntry>(k, &live, &probe), size_t(96));
+            });
+            ASSERT_TRUE(sp != nullptr);
+        }
+        // Touch kHitKey so LRU order (MRU -> LRU) is [1, 3, 2].
+        auto hit = cache.get_or_build(kHitKey, [&]() -> std::pair<std::shared_ptr<ProbingC2cEntry>, size_t> {
+            ASSERT_TRUE(false);
+            return {nullptr, 0u};
+        });
+        ASSERT_EQ(hit.get(), pinned_hit.get());
+        ASSERT_EQ(cache.size(), 3u);
+        ASSERT_EQ(cache.total_bytes(), 256u);
+
+        // Trigger byte-budget eviction of both victims (keys 2 & 3) under AllocationFault(1).
+        std::shared_ptr<ProbingC2cEntry> sp4;
+        {
+            struct FaultResetGuard {
+                ~FaultResetGuard() { test_fw::fail_after = 0; }
+            } reset_guard;
+            sp4 = cache.get_or_build(4u, [&]() {
+                auto entry = std::make_shared<ProbingC2cEntry>(4u, &live, nullptr);
+                test_fw::fail_after = 1; // Fail the very next heap allocation inside publish/evict.
+                return std::make_pair(std::move(entry), size_t(192));
+            });
+        }
+        probe.sync_idle();
+
+        ASSERT_TRUE(sp4 != nullptr);
+        ASSERT_EQ(sp4->key, 4u);
+        ASSERT_EQ(cache.evictions(), 2u);
+        ASSERT_EQ(probe.dtor_calls(), 2);
+        ASSERT_EQ(probe.lock_held_failures(), 0);
+        ASSERT_EQ(probe.same_thread_size_calls(), 2);
+        ASSERT_EQ(probe.peer_queries(), 2);
+        ASSERT_EQ(cache.size(), 1u);
+        ASSERT_EQ(cache.total_bytes(), 64u);
+    }
+    ASSERT_EQ(live.load(), 0);
+
+    // 2. Sweep AllocationFault(1..12) across pre-eviction and publish-eviction paths.
+    {
+        PpC2cProgramCache<ProbingC2cEntry> cache(3u, 256u);
+        constexpr uint64_t kHitKey = 1u;
+        C2cUnlockProbeCoordinator probe(cache, kHitKey);
+        struct CacheClearGuard {
+            PpC2cProgramCache<ProbingC2cEntry>& c;
+            ~CacheClearGuard() { c.clear(); }
+        } clear_guard{cache};
+
+        auto pinned_hit = cache.get_or_build(kHitKey, [&]() {
+            return std::make_pair(std::make_shared<ProbingC2cEntry>(kHitKey, &live, nullptr), size_t(32));
+        });
+        ASSERT_TRUE(pinned_hit != nullptr);
+
+        uint64_t next_key = 10u;
+        for (size_t n = 1; n <= 12; ++n) {
+            // Ensure cache is at capacity with kHitKey as MRU before injecting fault n.
+            while (cache.size() < 3u) {
+                const uint64_t fill_key = next_key++;
+                auto sp = cache.get_or_build(fill_key, [&]() {
+                    return std::make_pair(std::make_shared<ProbingC2cEntry>(fill_key, &live, &probe), size_t(64));
+                });
+                ASSERT_TRUE(sp != nullptr);
+            }
+            (void)cache.get_or_build(kHitKey, [&]() {
+                return std::make_pair(pinned_hit, size_t(32));
+            });
+            const uint64_t k = next_key++;
+            try {
+                test_fw::AllocationFault fault(n);
+                auto sp = cache.get_or_build(k, [&]() {
+                    return std::make_pair(std::make_shared<ProbingC2cEntry>(k, &live, &probe), size_t(64));
+                });
+                ASSERT_TRUE(sp != nullptr);
+            } catch (const std::bad_alloc&) {
+            }
+            probe.sync_idle();
+            ASSERT_TRUE(cache.size() <= 3u);
+            ASSERT_TRUE(cache.total_bytes() <= 256u);
+        }
+
+        // Continuous AllocationFault(1) pressure during repeated byte-budget evictions.
+        for (int iter = 0; iter < 8; ++iter) {
+            const uint64_t fill_key = next_key++;
+            auto fill_sp = cache.get_or_build(fill_key, [&]() {
+                return std::make_pair(std::make_shared<ProbingC2cEntry>(fill_key, &live, &probe), size_t(128));
+            });
+            ASSERT_TRUE(fill_sp != nullptr);
+            fill_sp.reset();
+            (void)cache.get_or_build(kHitKey, [&]() {
+                return std::make_pair(pinned_hit, size_t(32));
+            });
+
+            const uint64_t evict_key = next_key++;
+            {
+                struct FaultResetGuard {
+                    ~FaultResetGuard() { test_fw::fail_after = 0; }
+                } reset_guard;
+                auto sp = cache.get_or_build(evict_key, [&]() {
+                    auto entry = std::make_shared<ProbingC2cEntry>(evict_key, &live, nullptr);
+                    test_fw::fail_after = 1;
+                    return std::make_pair(std::move(entry), size_t(200));
+                });
+                ASSERT_TRUE(sp != nullptr);
+            }
+            probe.sync_idle();
+            ASSERT_TRUE(cache.size() <= 3u);
+            ASSERT_TRUE(cache.total_bytes() <= 256u);
+        }
+
+        ASSERT_TRUE(probe.dtor_calls() > 0);
+        ASSERT_EQ(probe.lock_held_failures(), 0);
+        ASSERT_EQ(probe.same_thread_size_calls(), probe.dtor_calls());
+        cache.clear();
+        probe.sync_idle();
+        ASSERT_EQ(probe.lock_held_failures(), 0);
+    }
+    ASSERT_EQ(live.load(), 0);
+}
+
+TEST_CASE(c2c_cache_oom_clear_zero_alloc_and_destroys_outside_mutex) {
+    std::atomic<int> live{0};
+    {
+        PpC2cProgramCache<ProbingC2cEntry> cache(8u, 1024u);
+        constexpr uint64_t kProbeMissKey = 88888u;
+        C2cUnlockProbeCoordinator probe(cache, kProbeMissKey);
+        struct CacheClearGuard {
+            PpC2cProgramCache<ProbingC2cEntry>& c;
+            ~CacheClearGuard() { c.clear(); }
+        } clear_guard{cache};
+
+        for (uint64_t k = 1; k <= 6; ++k) {
+            auto sp = cache.get_or_build(k, [&]() {
+                return std::make_pair(std::make_shared<ProbingC2cEntry>(k, &live, &probe), size_t(64));
+            });
+            ASSERT_TRUE(sp != nullptr);
+        }
+        ASSERT_EQ(cache.size(), 6u);
+        ASSERT_EQ(cache.total_bytes(), 384u);
+        ASSERT_EQ(live.load(), 6);
+
+        // clear() must perform zero heap allocations and destroy all 6 entries outside mu_.
+        std::size_t remaining_fault = 0u;
+        {
+            test_fw::AllocationFault fault(1);
+            cache.clear();
+            remaining_fault = test_fw::fail_after;
+        }
+        probe.sync_idle();
+
+        ASSERT_EQ(remaining_fault, 1u);
+        ASSERT_EQ(probe.dtor_calls(), 6);
+        ASSERT_EQ(probe.lock_held_failures(), 0);
+        ASSERT_EQ(probe.same_thread_size_calls(), 6);
+        ASSERT_EQ(probe.peer_queries(), 6);
+        ASSERT_EQ(cache.size(), 0u);
+        ASSERT_EQ(cache.total_bytes(), 0u);
+        ASSERT_EQ(live.load(), 0);
+
+        // Cache remains fully usable after OOM-injected clear().
+        auto sp_after = cache.get_or_build(42u, [&]() {
+            return std::make_pair(std::make_shared<ProbingC2cEntry>(42u, &live, &probe), size_t(128));
+        });
+        ASSERT_TRUE(sp_after != nullptr);
+        ASSERT_EQ(cache.size(), 1u);
+        ASSERT_EQ(cache.total_bytes(), 128u);
+        sp_after.reset();
+
+        std::size_t remaining_fault_2 = 0u;
+        {
+            test_fw::AllocationFault fault(1);
+            cache.clear();
+            remaining_fault_2 = test_fw::fail_after;
+        }
+        probe.sync_idle();
+        ASSERT_EQ(remaining_fault_2, 1u);
+        ASSERT_EQ(probe.dtor_calls(), 7);
+        ASSERT_EQ(probe.lock_held_failures(), 0);
+        ASSERT_EQ(probe.same_thread_size_calls(), 7);
     }
     ASSERT_EQ(live.load(), 0);
 }
