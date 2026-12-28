@@ -4,6 +4,7 @@
 #include "common.hpp"
 #include "cv84x6/types.hpp"
 #include "fallback_ops.hpp"
+#include "fallback_view.hpp"
 #include "tensor.hpp"
 #include "workers.hpp"
 
@@ -13,6 +14,10 @@
 #include <cstring>
 #include <limits>
 #include <vector>
+
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 namespace cv84x6::backend {
 
@@ -192,6 +197,11 @@ ggml_status exec_sdpa_f32(const ggml_tensor* node,
             const float* vb = v.data() + static_cast<size_t>(((b * Hk + hk) * Sk) * Dv);
             for (int64_t iq = 0; iq < Sq; ++iq) {
                 const float* qr = qb + static_cast<size_t>(iq * D);
+                const float* mrow = nullptr;
+                if (!mask.empty()) {
+                    const int64_t mb = b % m3, mh = hq % m2, mq = iq % m1;
+                    mrow = mask.data() + static_cast<size_t>(((mb * m2 + mh) * m1 + mq) * m0);
+                }
                 float max_s = -std::numeric_limits<float>::infinity();
                 const int64_t k_lim = causal ? std::min<int64_t>(Sk, iq + 1 + (Sk - Sq)) : Sk;
                 for (int64_t ik = 0; ik < Sk; ++ik) {
@@ -199,14 +209,27 @@ ggml_status exec_sdpa_f32(const ggml_tensor* node,
                         scores[static_cast<size_t>(ik)] = -std::numeric_limits<float>::infinity();
                         continue;
                     }
+                    float mv = 0.0f;
+                    if (mrow) {
+                        mv = mrow[static_cast<size_t>(ik)];
+                        if (mv <= -1e8f) {
+                            scores[static_cast<size_t>(ik)] = -std::numeric_limits<float>::infinity();
+                            continue;
+                        }
+                    }
                     const float* kr = kb + static_cast<size_t>(ik * D);
                     float dot = 0.0f;
-                    for (int64_t d = 0; d < D; ++d) dot += qr[d] * kr[d];
-                    float s = dot * scale;
-                    if (!mask.empty()) {
-                        const int64_t mb = b % m3, mh = hq % m2, mq = iq % m1;
-                        s += mask[static_cast<size_t>(((mb * m2 + mh) * m1 + mq) * m0 + ik)];
+                    int64_t d = 0;
+#if defined(__aarch64__)
+                    float32x4_t vd0 = vdupq_n_f32(0.0f), vd1 = vdupq_n_f32(0.0f);
+                    for (; d + 8 <= D; d += 8) {
+                        vd0 = vfmaq_f32(vd0, vld1q_f32(qr + d), vld1q_f32(kr + d));
+                        vd1 = vfmaq_f32(vd1, vld1q_f32(qr + d + 4), vld1q_f32(kr + d + 4));
                     }
+                    dot = vaddvq_f32(vaddq_f32(vd0, vd1));
+#endif
+                    for (; d < D; ++d) dot += qr[d] * kr[d];
+                    const float s = dot * scale + mv;
                     scores[static_cast<size_t>(ik)] = s;
                     if (s > max_s) max_s = s;
                 }
@@ -227,7 +250,18 @@ ggml_status exec_sdpa_f32(const ggml_tensor* node,
                     const float p = scores[static_cast<size_t>(ik)] * inv;
                     if (p == 0.0f) continue;
                     const float* vr = vb + static_cast<size_t>(ik * Dv);
-                    for (int64_t d = 0; d < Dv; ++d) dst_r[d] += p * vr[d];
+                    int64_t d = 0;
+#if defined(__aarch64__)
+                    const float32x4_t vp = vdupq_n_f32(p);
+                    for (; d + 8 <= Dv; d += 8) {
+                        vst1q_f32(dst_r + d, vfmaq_f32(vld1q_f32(dst_r + d), vp, vld1q_f32(vr + d)));
+                        vst1q_f32(dst_r + d + 4, vfmaq_f32(vld1q_f32(dst_r + d + 4), vp, vld1q_f32(vr + d + 4)));
+                    }
+                    for (; d + 4 <= Dv; d += 4) {
+                        vst1q_f32(dst_r + d, vfmaq_f32(vld1q_f32(dst_r + d), vp, vld1q_f32(vr + d)));
+                    }
+#endif
+                    for (; d < Dv; ++d) dst_r[d] += p * vr[d];
                 }
             }
         }
@@ -1293,44 +1327,272 @@ ggml_status exec_softmax_extended(const ggml_tensor* node) {
     const float m1 = std::pow(2.0f, -(max_bias * 0.5f) / static_cast<float>(n_head_log2));
 
     std::vector<float> out(x.size(), 0.0f);
-    for (int64_t i3 = 0; i3 < ne3; ++i3) {
-        for (int64_t i2 = 0; i2 < ne2; ++i2) {
+    const size_t total_rows = static_cast<size_t>(ne3 * ne2 * ne1);
+    auto run_rows = [&](size_t r_begin, size_t r_end) {
+        for (size_t r = r_begin; r < r_end; ++r) {
+            const int64_t i1 = static_cast<int64_t>(r) % ne1;
+            const int64_t t23 = static_cast<int64_t>(r) / ne1;
+            const int64_t i2 = t23 % ne2;
+            const int64_t i3 = t23 / ne2;
             const float slope = (max_bias > 0.0f)
                 ? (static_cast<uint32_t>(i2) < n_head_log2
                        ? std::pow(m0, static_cast<float>(i2 + 1))
                        : std::pow(m1, static_cast<float>(2 * (i2 - static_cast<int64_t>(n_head_log2)) + 1)))
                 : 1.0f;
-            for (int64_t i1 = 0; i1 < ne1; ++i1) {
-                const size_t row = static_cast<size_t>(((i3 * ne2 + i2) * ne1 + i1) * ne0);
-                float mx = -std::numeric_limits<float>::infinity();
-                for (int64_t i0 = 0; i0 < ne0; ++i0) {
-                    float v = x[row + static_cast<size_t>(i0)] * scale;
-                    if (mask_t) {
-                        const int64_t m3 = i3 % mask_t->ne[3];
-                        const int64_t m2 = i2 % mask_t->ne[2];
-                        const int64_t m1i = i1 % mask_t->ne[1];
-                        const size_t mi = static_cast<size_t>(((m3 * mask_t->ne[2] + m2) * mask_t->ne[1] + m1i) * mask_t->ne[0] + i0);
-                        v += slope * mask[mi];
-                    }
-                    out[row + static_cast<size_t>(i0)] = v;
-                    if (v > mx) mx = v;
-                }
-                double sum = 0.0;
-                for (int64_t i0 = 0; i0 < ne0; ++i0) {
-                    const float v = out[row + static_cast<size_t>(i0)];
-                    const float w = (v == -std::numeric_limits<float>::infinity() ||
-                                     mx == -std::numeric_limits<float>::infinity())
-                                        ? 0.0f
-                                        : std::exp(v - mx);
-                    out[row + static_cast<size_t>(i0)] = w;
-                    sum += static_cast<double>(w);
-                }
-                const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
-                for (int64_t i0 = 0; i0 < ne0; ++i0) out[row + static_cast<size_t>(i0)] *= inv;
+            const size_t row = r * static_cast<size_t>(ne0);
+            const float* mrow = nullptr;
+            if (mask_t) {
+                const int64_t m3 = i3 % mask_t->ne[3];
+                const int64_t m2 = i2 % mask_t->ne[2];
+                const int64_t m1i = i1 % mask_t->ne[1];
+                mrow = mask.data() + static_cast<size_t>(((m3 * mask_t->ne[2] + m2) * mask_t->ne[1] + m1i) * mask_t->ne[0]);
             }
+            float mx = -std::numeric_limits<float>::infinity();
+            for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                float v = x[row + static_cast<size_t>(i0)] * scale;
+                if (mrow) v += slope * mrow[static_cast<size_t>(i0)];
+                out[row + static_cast<size_t>(i0)] = v;
+                if (v > mx) mx = v;
+            }
+            double sum = 0.0;
+            for (int64_t i0 = 0; i0 < ne0; ++i0) {
+                const float v = out[row + static_cast<size_t>(i0)];
+                const float w = (v == -std::numeric_limits<float>::infinity() ||
+                                 mx == -std::numeric_limits<float>::infinity())
+                                    ? 0.0f
+                                    : std::exp(v - mx);
+                out[row + static_cast<size_t>(i0)] = w;
+                sum += static_cast<double>(w);
+            }
+            const float inv = (sum > 0.0) ? static_cast<float>(1.0 / sum) : 0.0f;
+            for (int64_t i0 = 0; i0 < ne0; ++i0) out[row + static_cast<size_t>(i0)] *= inv;
         }
+    };
+    if (total_rows >= 4u && total_rows * static_cast<size_t>(ne0) >= 4096u) {
+        g_thread_pool().parallel_for(total_rows, 2u, run_rows, detail::WorkerPool::host_workers());
+    } else {
+        run_rows(0u, total_rows);
     }
     store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
+
+bool is_audio_gdn_3d_state(const ggml_tensor* op) {
+    if (!op || op->op != GGML_OP_GATED_DELTA_NET || op->type != GGML_TYPE_F32) return false;
+    for (int i = 0; i < 6; ++i) {
+        if (!op->src[i] || op->src[i]->type != GGML_TYPE_F32) return false;
+    }
+    if (op->src[6] || op->src[7] || op->src[8] || op->src[9]) return false;
+    const ggml_tensor* q = op->src[0];
+    const ggml_tensor* k = op->src[1];
+    const ggml_tensor* v = op->src[2];
+    const ggml_tensor* g = op->src[3];
+    const ggml_tensor* beta = op->src[4];
+    const ggml_tensor* state = op->src[5];
+    const int64_t S_v = v->ne[0];
+    const int64_t H = v->ne[1];
+    const int64_t n_tokens = v->ne[2];
+    const int64_t n_seqs = v->ne[3];
+    if (S_v <= 0 || H <= 0 || n_tokens <= 0 || n_seqs <= 0) return false;
+    // audio.cpp encodes GDN state as 3D [S_v*S_v*H, K, n_seqs, 1] (vs llama.cpp 4D [d, d, h, b]).
+    if (state->ne[0] != S_v * S_v * H || state->ne[1] < 1 || state->ne[2] != n_seqs || state->ne[3] != 1) {
+        return false;
+    }
+    const int64_t K = state->ne[1];
+    if (op->ne[0] != S_v * H || op->ne[1] != (n_tokens + K * S_v) * n_seqs ||
+        op->ne[2] != 1 || op->ne[3] != 1) {
+        return false;
+    }
+    for (const ggml_tensor* x : {q, k}) {
+        if (x->ne[0] != S_v || x->ne[1] < 1 || (H % x->ne[1]) != 0 ||
+            x->ne[2] != n_tokens || x->ne[3] < 1 || (n_seqs % x->ne[3]) != 0) {
+            return false;
+        }
+    }
+    if ((g->ne[0] != 1 && g->ne[0] != S_v) || g->ne[1] != H || g->ne[2] != n_tokens || g->ne[3] != n_seqs) {
+        return false;
+    }
+    if (beta->ne[0] != 1 || beta->ne[1] != H || beta->ne[2] != n_tokens || beta->ne[3] != n_seqs) {
+        return false;
+    }
+    return true;
+}
+
+ggml_status exec_audio_gated_delta_net(const ggml_tensor* node) {
+    if (!is_audio_gdn_3d_state(node)) return GGML_STATUS_FAILED;
+    const ggml_tensor* src_q = node->src[0];
+    const ggml_tensor* src_k = node->src[1];
+    const ggml_tensor* src_v = node->src[2];
+    const ggml_tensor* src_g = node->src[3];
+    const ggml_tensor* src_beta = node->src[4];
+    const ggml_tensor* src_state = node->src[5];
+
+    const int64_t S_v = src_v->ne[0];
+    const int64_t H = src_v->ne[1];
+    const int64_t n_tokens = src_v->ne[2];
+    const int64_t n_seqs = src_v->ne[3];
+    const int64_t neq1 = src_q->ne[1];
+    const int64_t nek1 = src_k->ne[1];
+    const int64_t rq3 = n_seqs / src_q->ne[3];
+    const int64_t rk3 = n_seqs / src_k->ne[3];
+    const int64_t g_dim = src_g->ne[0];
+    const bool kda = (g_dim == S_v);
+    const int64_t K = src_state->ne[1];
+
+    // Prefer DirectTensorView for contiguous inputs/output to eliminate per-step heap allocations.
+    DirectTensorView qv, kv, vv, gv, bv, sv, dv;
+    const bool dq = ggml_is_contiguous(src_q) && DirectTensorView::try_bind(src_q, false, qv);
+    const bool dk = ggml_is_contiguous(src_k) && DirectTensorView::try_bind(src_k, false, kv);
+    const bool dv_in = ggml_is_contiguous(src_v) && DirectTensorView::try_bind(src_v, false, vv);
+    const bool dg = ggml_is_contiguous(src_g) && DirectTensorView::try_bind(src_g, false, gv);
+    const bool db = ggml_is_contiguous(src_beta) && DirectTensorView::try_bind(src_beta, false, bv);
+    const bool ds = ggml_is_contiguous(src_state) && DirectTensorView::try_bind(src_state, false, sv);
+    const bool dd = ggml_is_contiguous(node) && DirectTensorView::try_bind(node, true, dv) &&
+                    (!dq || !DirectTensorView::overlaps(qv, dv)) &&
+                    (!dk || !DirectTensorView::overlaps(kv, dv)) &&
+                    (!dv_in || !DirectTensorView::overlaps(vv, dv)) &&
+                    (!dg || !DirectTensorView::overlaps(gv, dv)) &&
+                    (!db || !DirectTensorView::overlaps(bv, dv)) &&
+                    (!ds || !DirectTensorView::overlaps(sv, dv));
+
+    std::vector<float> q_own, k_own, v_own, g_own, b_own, s_own, out_own;
+    const float* qp = nullptr;
+    const float* kp = nullptr;
+    const float* vp = nullptr;
+    const float* gp = nullptr;
+    const float* bp = nullptr;
+    const float* sp = nullptr;
+    if (dq) { qv.prepare_read(); qp = reinterpret_cast<const float*>(qv.ptr); }
+    else { q_own = fetch_tensor_as_f32_flat(src_q); qp = q_own.data(); }
+    if (dk) { kv.prepare_read(); kp = reinterpret_cast<const float*>(kv.ptr); }
+    else { k_own = fetch_tensor_as_f32_flat(src_k); kp = k_own.data(); }
+    if (dv_in) { vv.prepare_read(); vp = reinterpret_cast<const float*>(vv.ptr); }
+    else { v_own = fetch_tensor_as_f32_flat(src_v); vp = v_own.data(); }
+    if (dg) { gv.prepare_read(); gp = reinterpret_cast<const float*>(gv.ptr); }
+    else { g_own = fetch_tensor_as_f32_flat(src_g); gp = g_own.data(); }
+    if (db) { bv.prepare_read(); bp = reinterpret_cast<const float*>(bv.ptr); }
+    else { b_own = fetch_tensor_as_f32_flat(src_beta); bp = b_own.data(); }
+    if (ds) { sv.prepare_read(); sp = reinterpret_cast<const float*>(sv.ptr); }
+    else { s_own = fetch_tensor_as_f32_flat(src_state); sp = s_own.data(); }
+
+    const size_t total_out = static_cast<size_t>(ggml_nelements(node));
+    float* out_p = nullptr;
+    if (dd) { dv.prepare_write(); out_p = reinterpret_cast<float*>(dv.ptr); }
+    else { out_own.assign(total_out, 0.0f); out_p = out_own.data(); }
+
+    const size_t attn_elems = static_cast<size_t>(S_v * H * n_tokens * n_seqs);
+    const size_t state_per_snap = static_cast<size_t>(S_v * S_v * H * n_seqs);
+    const size_t state_seq_stride = static_cast<size_t>(S_v * S_v * H * K);
+    float* attn_out_base = out_p;
+    float* state_out_base = out_p + attn_elems;
+    const int64_t shift = n_tokens - K;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(S_v));
+
+    const size_t total_hs = static_cast<size_t>(n_seqs * H);
+    auto run_hs = [&](size_t hs_begin, size_t hs_end) {
+        std::vector<float> s_work(K > 1 ? static_cast<size_t>(S_v * S_v) : 0u);
+        std::vector<float> delta(static_cast<size_t>(S_v));
+        for (size_t ir = hs_begin; ir < hs_end; ++ir) {
+            const int64_t iv1 = static_cast<int64_t>(ir) % H;
+            const int64_t iv3 = static_cast<int64_t>(ir) / H;
+            const int64_t iq1 = iv1 % neq1;
+            const int64_t ik1 = iv1 % nek1;
+            const int64_t iq3 = iv3 / rq3;
+            const int64_t ik3 = iv3 / rk3;
+
+            float* s_out = (K > 1)
+                ? s_work.data()
+                : state_out_base + static_cast<size_t>((iv3 * H + iv1) * S_v * S_v);
+            const float* s_in = sp + static_cast<size_t>(iv3) * state_seq_stride +
+                                static_cast<size_t>(iv1 * S_v * S_v);
+            std::memcpy(s_out, s_in, static_cast<size_t>(S_v * S_v) * sizeof(float));
+
+            for (int64_t t = 0; t < n_tokens; ++t) {
+                const float* q_d = qp + static_cast<size_t>(((iq3 * n_tokens + t) * neq1 + iq1) * S_v);
+                const float* k_d = kp + static_cast<size_t>(((ik3 * n_tokens + t) * nek1 + ik1) * S_v);
+                const float* v_d = vp + static_cast<size_t>(((iv3 * n_tokens + t) * H + iv1) * S_v);
+                const float* g_d = gp + static_cast<size_t>(((iv3 * n_tokens + t) * H + iv1) * g_dim);
+                const float beta_val = bp[static_cast<size_t>((iv3 * n_tokens + t) * H + iv1)];
+
+                if (kda) {
+                    for (int64_t i = 0; i < S_v; ++i) delta[static_cast<size_t>(i)] = std::exp(g_d[i]);
+                    for (int64_t j = 0; j < S_v; ++j) {
+                        float* row = s_out + static_cast<size_t>(j * S_v);
+                        int64_t i = 0;
+#if defined(__aarch64__)
+                        for (; i + 4 <= S_v; i += 4) {
+                            vst1q_f32(row + i, vmulq_f32(vld1q_f32(row + i), vld1q_f32(delta.data() + i)));
+                        }
+#endif
+                        for (; i < S_v; ++i) row[i] *= delta[static_cast<size_t>(i)];
+                    }
+                } else {
+                    const float eg = std::exp(g_d[0]);
+                    const int64_t nn = S_v * S_v;
+                    int64_t idx = 0;
+#if defined(__aarch64__)
+                    const float32x4_t veg = vdupq_n_f32(eg);
+                    for (; idx + 4 <= nn; idx += 4) {
+                        vst1q_f32(s_out + idx, vmulq_f32(vld1q_f32(s_out + idx), veg));
+                    }
+#endif
+                    for (; idx < nn; ++idx) s_out[idx] *= eg;
+                }
+
+                // Fused per-row dot(S[j], k) -> delta[j], rank-1 update S[j] += delta[j]*k,
+                // and dot(S[j], q) * scale -> attn_out[j] (keeps each row of S hot in L1).
+                float* ao = attn_out_base + static_cast<size_t>(((iv3 * n_tokens + t) * H + iv1) * S_v);
+                for (int64_t j = 0; j < S_v; ++j) {
+                    float* row = s_out + static_cast<size_t>(j * S_v);
+                    float dot_k = 0.0f;
+                    int64_t i = 0;
+#if defined(__aarch64__)
+                    float32x4_t sk0 = vdupq_n_f32(0.0f), sk1 = vdupq_n_f32(0.0f);
+                    for (; i + 8 <= S_v; i += 8) {
+                        sk0 = vfmaq_f32(sk0, vld1q_f32(row + i), vld1q_f32(k_d + i));
+                        sk1 = vfmaq_f32(sk1, vld1q_f32(row + i + 4), vld1q_f32(k_d + i + 4));
+                    }
+                    dot_k = vaddvq_f32(vaddq_f32(sk0, sk1));
+#endif
+                    for (; i < S_v; ++i) dot_k += row[i] * k_d[i];
+                    const float dj = (v_d[j] - dot_k) * beta_val;
+                    float dot_q = 0.0f;
+                    i = 0;
+#if defined(__aarch64__)
+                    const float32x4_t vdj = vdupq_n_f32(dj);
+                    float32x4_t sq0 = vdupq_n_f32(0.0f), sq1 = vdupq_n_f32(0.0f);
+                    for (; i + 8 <= S_v; i += 8) {
+                        const float32x4_t r0 = vfmaq_f32(vld1q_f32(row + i), vld1q_f32(k_d + i), vdj);
+                        const float32x4_t r1 = vfmaq_f32(vld1q_f32(row + i + 4), vld1q_f32(k_d + i + 4), vdj);
+                        vst1q_f32(row + i, r0);
+                        vst1q_f32(row + i + 4, r1);
+                        sq0 = vfmaq_f32(sq0, r0, vld1q_f32(q_d + i));
+                        sq1 = vfmaq_f32(sq1, r1, vld1q_f32(q_d + i + 4));
+                    }
+                    dot_q = vaddvq_f32(vaddq_f32(sq0, sq1));
+#endif
+                    for (; i < S_v; ++i) {
+                        const float rv = row[i] + dj * k_d[i];
+                        row[i] = rv;
+                        dot_q += rv * q_d[i];
+                    }
+                    ao[j] = dot_q * scale;
+                }
+
+                if (K > 1) {
+                    const int64_t target_slot = t - shift;
+                    if (target_slot >= 0 && target_slot < K) {
+                        std::memcpy(state_out_base + static_cast<size_t>(target_slot) * state_per_snap +
+                                        static_cast<size_t>((iv3 * H + iv1) * S_v * S_v),
+                                    s_out, static_cast<size_t>(S_v * S_v) * sizeof(float));
+                    }
+                }
+            }
+        }
+    };
+    g_thread_pool().parallel_for(total_hs, 1u, run_hs);
+    if (dd) dv.commit_write();
+    else store_f32_to_tensor(node, out_own);
     return GGML_STATUS_SUCCESS;
 }
 
@@ -1614,6 +1876,24 @@ bool try_supports_audio_op(const ggml_tensor* op, bool& out_supported) {
             }
             return false;
 
+        case GGML_OP_GATED_DELTA_NET:
+            if (is_audio_gdn_3d_state(op)) {
+                out_supported = true;
+                return true;
+            }
+            return false;
+
+        case GGML_OP_MUL_MAT_ID:
+            if (op->src[0] && op->src[1] && op->src[2] && op->src[4] == nullptr &&
+                op->src[1]->type == GGML_TYPE_F32 && op->src[2]->type == GGML_TYPE_I32 &&
+                op->type == GGML_TYPE_F32 && op->src[0]->view_src == nullptr &&
+                ggml_is_contiguous(op->src[0]) && op->src[0]->ne[2] >= 2 &&
+                (fallback_float(op->src[0]->type) || readable_quant(op->src[0]))) {
+                out_supported = true;
+                return true;
+            }
+            return false;
+
         default:
             return false;
     }
@@ -1792,6 +2072,13 @@ bool try_execute_audio_single_op_fallback(const ggml_tensor* node, ggml_status& 
             }
             return false;
         }
+
+        case GGML_OP_GATED_DELTA_NET:
+            if (is_audio_gdn_3d_state(node)) {
+                out_status = exec_audio_gated_delta_net(node);
+                return true;
+            }
+            return false;
 
         default:
             return false;

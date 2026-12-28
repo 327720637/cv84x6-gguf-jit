@@ -140,6 +140,7 @@ struct BufferContext {
     std::unordered_map<uint64_t, MoeAuxPack> moe_aux_packs;
     WeightPackCache<LinearHcAuxPack, LinearHcSharedPlanCache> linear_hc_packs{mu};
     WeightPackCache<LoopAuxPack, LoopSharedPlanCache> loop_packs{mu};
+    std::shared_ptr<void> audio_npu_state;
 #endif
 
     // Caller holds mu. Views may start *inside* a cached tensor, and GGML
