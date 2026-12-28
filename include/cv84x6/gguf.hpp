@@ -149,6 +149,7 @@ struct GgufTensorInfo {
 
 // Packed weight ready for CV84X6 hardware dq2 (W4-g32, W8-g32) or LMEM bit-unpack (W5-g32, W6-g16)
 constexpr uint16_t kSymZpQ4_0 = 0x4100u;  // bf16(8.0f)
+constexpr uint16_t kSymZpQ5_0 = 0x4180u;  // bf16(16.0f) for lossless Q5_0 dq2
 constexpr uint16_t kSymZpQ8_0 = 0x4300u;  // bf16(128.0f)
 constexpr uint16_t kSymZpMxfp4 = 0x4140u; // bf16(12.0f) for lossless 4-bit MXFP4 E2M1
 
@@ -162,9 +163,9 @@ inline constexpr bool is_nvfp4_weight(uint32_t weight_bits, uint16_t sym_zp_bf16
 
 struct Dq2PackedWeight {
     uint32_t N = 0;              // Output features (rows of W)
-    uint32_t K = 0;              // Input features (cols of W, multiple of group_size; multiple of 256 for W5/W6)
+    uint32_t K = 0;              // Input features (cols of W, multiple of group_size; 128 for W6, 32 for W5)
     uint32_t group_size = 32;    // 32 / 64 / 128 / 256 (for W6, each u32 holds 2 packed BF16 g=16 scales)
-    uint32_t weight_bits = 4;    // 4 (W4), 5 (compact Q5_K), 6 (compact Q6_K), or 8 (W8)
+    uint32_t weight_bits = 4;    // 4 (W4), 5 (compact Q5_K/Q5_0/Q5_1), 6 (compact Q6_K), or 8 (W8)
     bool weight_signed = false;  // false = unsigned (uint4/uint8)
 
     // Weight bytes:
@@ -306,6 +307,15 @@ Dq2PackedWeight repack_q4_0_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32
 
 // Repack Q4_1 [N, K] -> CV84X6 dq2 W4-g32 (exact, scale=d, zp=-m/d with d==0 guard)
 Dq2PackedWeight repack_q4_1_to_dq2_w4_g32(const uint8_t* raw, uint32_t N, uint32_t K);
+
+// Repack Q5_0 [N, K] -> compact 5-bit split-plane W5-g32 for any K % 32 == 0
+// (Full256 / Half128 / Block32 layouts, exact zp=16.0, optional 2B symmetric scale)
+Dq2PackedWeight repack_q5_0_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K,
+                                          bool compact_sym_scale = false);
+
+// Repack Q5_1 [N, K] -> compact 5-bit split-plane W5-g32 for any K % 32 == 0
+// (Full256 / Half128 / Block32 layouts, exact scale=d, zp=-m/d with d==0 guard)
+Dq2PackedWeight repack_q5_1_to_dq2_w5_g32(const uint8_t* raw, uint32_t N, uint32_t K);
 
 // Repack Q8_0 [N, K] -> CV84X6 dq2 W8-g32 (exact, q_u8 = q_s8 + 128, zp=128.0; optional 2B symmetric scale)
 Dq2PackedWeight repack_q8_0_to_dq2_w8_g32(const uint8_t* raw, uint32_t N, uint32_t K,

@@ -18,7 +18,7 @@ namespace cv84x6 {
 // Decoder), Multimodal Audio Projectors, and Seq2Seq Encoder-Decoder graphs.
 // ============================================================================
 
-constexpr uint16_t kSymZpQ5_0 = 0x4180u; // bf16(16.0f) for lossless Q5_0 dq2
+// kSymZpQ5_0 is defined in cv84x6/gguf.hpp (0x4180u = bf16(16.0f)).
 
 // Compute exact output length for 1D convolution:
 //   L_out = (L_in + 2 * padding - dilation * (kernel_size - 1) - 1) / stride + 1
@@ -233,11 +233,19 @@ struct ConformerDwConvConfig {
     bool has_affine = true;
     AudioConvAct post_act = AudioConvAct::Silu;
 
+    // Optional streaming left-context state:
+    //   has_left_state:   copy [pad_left, C] BF16 from (tag_state_in, offset_state_in) into scratch[0..pad_left)
+    //   write_left_state: copy scratch[S..S+pad_left) to (tag_state_out, offset_state_out)
+    bool has_left_state = false;
+    bool write_left_state = false;
+
     uint8_t tag_in = 4;
     uint8_t tag_out = 4;
     uint8_t tag_scratch = 4;   // Holds [(pad_left + S + pad_right), C] BF16
     uint8_t tag_dw_w = 9;      // [kernel_size, C] F32 time-major
     uint8_t tag_params = 9;    // F32 dw_bias / norm_w / norm_b
+    uint8_t tag_state_in = 4;
+    uint8_t tag_state_out = 4;
 
     uint64_t offset_in = 0;
     uint64_t offset_out = 0;
@@ -246,6 +254,49 @@ struct ConformerDwConvConfig {
     uint64_t offset_dw_b = 0;
     uint64_t offset_norm_w = 0;
     uint64_t offset_norm_b = 0;
+    uint64_t offset_state_in = 0;
+    uint64_t offset_state_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 1/2/4-Core Chunked Local Self-Attention with Blocked Relative Position Encoding,
+// Optional Softcap, Per-Dim Q/K Scales, and Streaming Past-KV State Update.
+//   C = chunk_size, P = max_past, S_ctx = C + P, R = P + 1, B = ceil(S_pos / C).
+struct ChunkedLocalRpeAttnConfig {
+    uint32_t S_pos = 1;
+    uint32_t n_heads = 8;
+    uint32_t head_dim = 128;      // Multiple of 8
+    uint32_t chunk_size = 12;     // C
+    uint32_t max_past = 12;       // P
+    float q_scale = 1.0f;
+    float k_scale = 1.0f;
+    float softcap = 50.0f;        // > 0 applies softcap * tanh(score / softcap)
+    bool has_q_dim_scale = false; // Optional [head_dim] F32 multiplier on Q
+    bool has_k_dim_scale = false; // Optional [head_dim] F32 multiplier on K
+    bool has_rpe = true;          // Optional blocked RPE scores from P_rel [R, H] BF16
+    bool has_kv_state = true;     // Prepend state_in_{k,v} [P, H] and write state_out_{k,v} [P, H]
+
+    uint8_t tag_act = 4;
+    uint64_t offset_q = 0;          // [S_pos, H] BF16
+    uint64_t offset_k = 0;          // [S_pos, H] BF16
+    uint64_t offset_v = 0;          // [S_pos, H] BF16
+    uint64_t offset_p_rel = 0;      // [R, H] BF16 (when has_rpe)
+    uint64_t offset_k_hm = 0;       // Scratch [n_heads, B*C + P, head_dim] BF16
+    uint64_t offset_v_hm = 0;       // Scratch [n_heads, B*C + P, head_dim] BF16
+    uint64_t offset_out = 0;        // [S_pos, H] BF16
+    uint64_t offset_state_in_k = 0; // [P, H] BF16
+    uint64_t offset_state_in_v = 0; // [P, H] BF16
+    uint64_t offset_state_out_k = 0;// [P, H] BF16
+    uint64_t offset_state_out_v = 0;// [P, H] BF16
+
+    uint8_t tag_weights = 9;
+    uint64_t offset_q_dim_scale = 0;// [head_dim] F32
+    uint64_t offset_k_dim_scale = 0;// [head_dim] F32
+
+    uint8_t tag_dynamic = 10;
+    uint64_t offset_kq_mask = 0;    // [B, C, S_ctx] F32
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
@@ -299,6 +350,7 @@ struct StftMelF32Config {
     uint32_t n_mel_pad = 128;
     float scale = 1.0f;
     float bias = 0.0f;
+    bool use_magnitude = false; // true: sqrt(re^2 + im^2) magnitude spectrum before Mel filterbank
 
     uint8_t tag_in = 4;
     uint8_t tag_w = 9;
@@ -361,6 +413,12 @@ uint32_t emit_conv2d_dw_4core(MultiCoreCmdBuffer& cmd_buf, const Conv2dDwConfig&
 // Plan & emit 1/2/4-core Conformer Depthwise Conv1D Module Core (returns peak LMEM bytes/lane).
 uint64_t plan_conformer_dw_conv_scratch(const ConformerDwConvConfig& cfg);
 uint32_t emit_conformer_dw_conv_4core(MultiCoreCmdBuffer& cmd_buf, const ConformerDwConvConfig& cfg);
+
+// Plan & emit 1/2/4-core Chunked Local RPE Self-Attention with streaming KV state.
+uint64_t plan_chunked_local_rpe_attn_kv_bytes(uint32_t S_pos, uint32_t n_heads, uint32_t head_dim,
+                                              uint32_t chunk_size, uint32_t max_past);
+uint32_t emit_chunked_local_rpe_attn_4core(MultiCoreCmdBuffer& cmd_buf,
+                                           const ChunkedLocalRpeAttnConfig& cfg);
 
 // Emit 1/2/4-core Scaled Residual Add (returns peak LMEM bytes/lane).
 uint32_t emit_scaled_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ScaledResidualAddConfig& cfg);
@@ -431,9 +489,20 @@ std::vector<float> cpu_ref_conformer_dw_conv(const float* x_in, uint32_t S, uint
                                              const float* norm_w, const float* norm_b,
                                              AudioConvAct post_act);
 
+std::vector<float> cpu_ref_chunked_local_rpe_attn(
+    const float* q, const float* k, const float* v,
+    const float* p_rel, const float* kq_mask,
+    const float* state_in_k, const float* state_in_v,
+    const float* q_dim_scale, const float* k_dim_scale,
+    uint32_t S_pos, uint32_t n_heads, uint32_t head_dim,
+    uint32_t chunk_size, uint32_t max_past,
+    float q_scale, float k_scale, float softcap,
+    std::vector<float>* out_state_k = nullptr,
+    std::vector<float>* out_state_v = nullptr);
+
 std::vector<float> cpu_ref_stft_mel_f32(const float* frames, uint32_t n_frames, uint32_t frame_size_pad,
                                         const float* w_re, const float* w_im, uint32_t n_fft_pad,
                                         const float* w_mel, uint32_t n_mel_pad,
-                                        float scale, float bias);
+                                        float scale, float bias, bool use_magnitude = false);
 
 } // namespace cv84x6

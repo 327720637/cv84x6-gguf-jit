@@ -1134,6 +1134,94 @@ TEST_CASE(test_pure_topology_gdn_and_mrope_metadata_fallbacks) {
     }
 }
 
+TEST_CASE(test_q5_0_and_q5_1_all_w5_layouts) {
+    // Cover Full256 (K=256), Half128 (K=384), and Block32 (K=64, 352, 704) for Q5_0 & Q5_1
+    auto to_f16 = [](float x) -> uint16_t {
+        uint32_t u = 0;
+        std::memcpy(&u, &x, 4);
+        const uint16_t sign = static_cast<uint16_t>((u >> 16) & 0x8000u);
+        const int32_t exp = static_cast<int32_t>((u >> 23) & 0xFFu) - 127 + 15;
+        const uint32_t mant = (u >> 13) & 0x3FFu;
+        if (exp <= 0) return sign;
+        if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+        return static_cast<uint16_t>(sign | (static_cast<uint16_t>(exp) << 10) | mant);
+    };
+
+    const uint32_t N = 16u;
+    for (uint32_t K : {64u, 128u, 256u, 352u, 384u, 704u}) {
+        const size_t nb = static_cast<size_t>(N) * (K / 32u);
+        // Q5_0: 22B/block
+        std::vector<uint8_t> raw50(nb * 22u, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = raw50.data() + b * 22u;
+            const float d = (b % 7 == 0) ? 0.0f : (0.01f + 0.003f * static_cast<float>((b * 11) % 19));
+            const uint16_t dh = to_f16(d);
+            std::memcpy(blk, &dh, 2);
+            const uint32_t qh = static_cast<uint32_t>(0xA53C91E7u ^ (b * 0x9e3779b9u));
+            std::memcpy(blk + 2, &qh, 4);
+            for (int j = 0; j < 16; ++j) {
+                blk[6 + j] = static_cast<uint8_t>(((b * 7 + j * 13) & 0xFFu));
+            }
+        }
+        auto ref50 = dequantize_raw_to_f32(raw50.data(), static_cast<size_t>(N) * K, GgmlType::Q5_0);
+        std::vector<uint16_t> bf50(ref50.size(), 0);
+        dequantize_raw_to_bf16(raw50.data(), ref50.size(), GgmlType::Q5_0, bf50.data(), 1.0f);
+        for (size_t i = 0; i < ref50.size(); ++i) {
+            ASSERT_NEAR(bf16_to_f32(bf50[i]), ref50[i], std::fabs(ref50[i]) * 1e-2f + 1e-5f);
+        }
+        for (bool sym2b : {false, true}) {
+            auto pk = repack_q5_0_to_dq2_w5_g32(raw50.data(), N, K, sym2b);
+            ASSERT_EQ(pk.weight_bits, 5u);
+            ASSERT_EQ(pk.sym_zp_bf16, sym2b ? kSymZpQ5_0 : uint16_t(0u));
+            auto sim = simulate_dq2_to_f32(pk);
+            ASSERT_EQ(sim.size(), ref50.size());
+            for (size_t i = 0; i < ref50.size(); ++i) {
+                ASSERT_NEAR(sim[i], ref50[i], std::fabs(ref50[i]) * 1e-2f + 1e-5f);
+            }
+        }
+        GgufTensorInfo info50;
+        info50.name = "q5_0_test";
+        info50.type = GgmlType::Q5_0;
+        info50.ndim = 2;
+        info50.shape = {N, K};
+        info50.data = raw50.data();
+        info50.nbytes = raw50.size();
+        RepackOptions opts;
+        opts.compact_sym_scale = true;
+        auto p_seq = repack_tensor_to_dq2(info50, opts);
+        auto p_par = repack_tensor_to_dq2_parallel(info50, 2, opts);
+        ASSERT_EQ(p_par.sym_zp_bf16, kSymZpQ5_0);
+        ASSERT_TRUE(p_par.weights == p_seq.weights);
+        ASSERT_TRUE(p_par.scale_bf16 == p_seq.scale_bf16);
+
+        // Q5_1: 24B/block (including d==0 && m!=0 and d==0 && m==0 edge cases!)
+        std::vector<uint8_t> raw51(nb * 24u, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t* blk = raw51.data() + b * 24u;
+            const float d = (b == 0 || b == 1) ? 0.0f : (0.015f + 0.002f * static_cast<float>((b * 5) % 17));
+            const float m = (b == 0) ? -0.25f : ((b == 1) ? 0.0f : (-0.1f + 0.02f * static_cast<float>(b % 9)));
+            const uint16_t dh = to_f16(d);
+            const uint16_t mh = to_f16(m);
+            std::memcpy(blk, &dh, 2);
+            std::memcpy(blk + 2, &mh, 2);
+            const uint32_t qh = static_cast<uint32_t>(0x5C3A19F0u ^ (b * 0x85ebca6bu));
+            std::memcpy(blk + 4, &qh, 4);
+            for (int j = 0; j < 16; ++j) {
+                blk[8 + j] = static_cast<uint8_t>(((b * 11 + j * 17) & 0xFFu));
+            }
+        }
+        auto ref51 = dequantize_raw_to_f32(raw51.data(), static_cast<size_t>(N) * K, GgmlType::Q5_1);
+        auto pk51 = repack_q5_1_to_dq2_w5_g32(raw51.data(), N, K);
+        ASSERT_EQ(pk51.weight_bits, 5u);
+        ASSERT_EQ(pk51.sym_zp_bf16, uint16_t(0u));
+        auto sim51 = simulate_dq2_to_f32(pk51);
+        ASSERT_EQ(sim51.size(), ref51.size());
+        for (size_t i = 0; i < ref51.size(); ++i) {
+            ASSERT_NEAR(sim51[i], ref51[i], std::fabs(ref51[i]) * 2e-2f + 2e-3f);
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_gguf");
 }

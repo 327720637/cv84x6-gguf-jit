@@ -2042,6 +2042,12 @@ void synthesize_router(const TagAddressTable& tags, const VirtualIonPool& ion, u
     uint32_t row_w = 0u;
     uint64_t max_end_bytes = 0u;
     bool saw_write = false;
+    uint32_t eu_scores_w = 0u;
+    uint32_t eu_k = 0u;
+    uint64_t eu_id_off = UINT64_MAX;
+    uint64_t eu_id_end = 0u;
+    uint64_t eu_w_off = UINT64_MAX;
+    uint64_t eu_w_end = 0u;
     for (uint32_t c = 0; c < nc; ++c) {
         if (!gptrs[c]) continue;
         for (const auto& gd : *gptrs[c]) {
@@ -2066,7 +2072,35 @@ void synthesize_router(const TagAddressTable& tags, const VirtualIonPool& ion, u
                         : static_cast<uint64_t>(w) * 4ULL;
                 row_w = std::max<uint32_t>(row_w, w);
                 if (rows > (SIZE_MAX - off_b) / stride_b) return;
-                max_end_bytes = std::max(max_end_bytes, off_b + rows * stride_b);
+                const uint64_t end_b = off_b + rows * stride_b;
+                max_end_bytes = std::max(max_end_bytes, end_b);
+                if (t.src_data_format == DmaFormat::Int32 && rows == 1u && off_b > 0ULL &&
+                    w >= 8u && (w % 8u) == 0u) {
+                    eu_k = std::max<uint32_t>(eu_k, w / 8u);
+                    eu_id_off = std::min(eu_id_off, off_b);
+                    eu_id_end = std::max(eu_id_end, end_b);
+                } else if (t.src_data_format == DmaFormat::Fp32 && off_b == 0ULL && w >= 4u) {
+                    eu_scores_w = std::max<uint32_t>(eu_scores_w, w);
+                }
+            }
+        }
+    }
+    if (eu_id_off != UINT64_MAX && eu_k > 0u) {
+        for (uint32_t c = 0; c < nc; ++c) {
+            if (!gptrs[c]) continue;
+            for (const auto& gd : *gptrs[c]) {
+                if (gd.kind != SimGdmaKind::Tensor) continue;
+                const auto& t = gd.tensor;
+                if (extract_tag(t.dst_addr) != kRouterTag || t.src_data_format != DmaFormat::Fp32) continue;
+                const uint64_t off_b = extract_offset(t.dst_addr);
+                const uint32_t w = std::max<uint32_t>(1u, t.dst_wsize);
+                const uint64_t rows = std::max<uint64_t>(
+                    1u, static_cast<uint64_t>(t.dst_nsize) * t.dst_csize * t.dst_hsize);
+                if (rows == 1u && off_b >= eu_id_end && w == eu_k * 8u) {
+                    const uint64_t end_b = off_b + static_cast<uint64_t>(w) * 4ULL;
+                    eu_w_off = std::min(eu_w_off, off_b);
+                    eu_w_end = std::max(eu_w_end, end_b);
+                }
             }
         }
     }
@@ -2087,7 +2121,60 @@ void synthesize_router(const TagAddressTable& tags, const VirtualIonPool& ion, u
         return z ^ (z >> 31);
     };
 
-    if (iota_e >= 8u && row_w > 1u && (row_w & 1u) && row_w <= 33u) {
+    if (eu_id_off != UINT64_MAX && eu_id_end > eu_id_off &&
+        eu_w_off != UINT64_MAX && eu_w_end > eu_w_off && eu_k > 0u && eu_scores_w >= eu_k) {
+        // On-chip RouterTopK layout (emit_moe_router_topk_4core):
+        //   [0, eu_id_off): FP32 scores [M, E] (eu_scores_w == E)
+        //   [eu_id_off, eu_id_end): M * (K * 32B) EU-strided uint32_t top-k expert IDs (< E)
+        //   [eu_w_off, eu_w_end):   M * (K * 32B) EU-strided float top-k normalized weights
+        const uint32_t E = eu_scores_w;
+        const uint32_t K = eu_k;
+        const uint64_t n_score_f = eu_id_off / 4ULL;
+        for (uint64_t i = 0; i < n_score_f; ++i) {
+            store_scalar(dst, i, 0.05f + static_cast<float>(next_u64() & 0xFFFFu) * (0.90f / 65535.0f));
+        }
+        const uint64_t n_slots = std::min((eu_id_end - eu_id_off) / 32ULL, (eu_w_end - eu_w_off) / 32ULL);
+        constexpr double alpha = 0.72;
+        std::vector<uint32_t> perm(E);
+        std::vector<double> cdf(E, 0.0);
+        for (uint32_t e = 0; e < E; ++e) perm[e] = e;
+        for (uint32_t e = E - 1u; e > 0u; --e) {
+            const uint32_t sw = static_cast<uint32_t>(next_u64() % (e + 1u));
+            std::swap(perm[e], perm[sw]);
+        }
+        double csum = 0.0;
+        for (uint32_t e = 0; e < E; ++e) {
+            csum += std::pow(static_cast<double>(e + 1u), -alpha);
+            cdf[e] = csum;
+        }
+        const double inv_csum = (csum > 0.0) ? (1.0 / csum) : 1.0;
+        for (uint32_t e = 0; e < E; ++e) cdf[e] *= inv_csum;
+        cdf.back() = 1.0;
+        std::vector<uint32_t> picked(K);
+        for (uint64_t m = 0; m * K < n_slots; ++m) {
+            const uint32_t cur_k = static_cast<uint32_t>(std::min<uint64_t>(K, n_slots - m * K));
+            for (uint32_t j = 0; j < cur_k; ++j) {
+                const double u = static_cast<double>(next_u64() >> 11) * (1.0 / 9007199254740992.0);
+                auto it = std::lower_bound(cdf.begin(), cdf.end(), u);
+                uint32_t rank_idx = static_cast<uint32_t>(
+                    std::min<size_t>(E - 1u, static_cast<size_t>(it - cdf.begin())));
+                uint32_t cand = perm[rank_idx];
+                for (uint32_t tries = 0; tries < E; ++tries) {
+                    bool dup = false;
+                    for (uint32_t p = 0; p < j; ++p) {
+                        if (picked[p] == cand) { dup = true; break; }
+                    }
+                    if (!dup) break;
+                    rank_idx = (rank_idx + 1u) % E;
+                    cand = perm[rank_idx];
+                }
+                picked[j] = cand;
+                const uint64_t s = m * K + j;
+                store_scalar(dst + eu_id_off + s * 32ULL, 0, cand);
+                store_scalar(dst + eu_w_off + s * 32ULL, 0, 1.0f / static_cast<float>(cur_k));
+            }
+        }
+    } else if (iota_e >= 8u && row_w > 1u && (row_w & 1u) && row_w <= 33u) {
         const uint32_t K = (row_w - 1u) / 2u;
         if (K > iota_e) return;
         const uint64_t row_bytes = static_cast<uint64_t>(row_w) * 4ULL;

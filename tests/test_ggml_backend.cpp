@@ -3803,6 +3803,24 @@ TEST_CASE(fallback_ops_and_supports_op_regression) {
         }
     }
 
+    // 3b. GGML_OP_FLASH_ATTN_EXT with 0-row pruned query & mask (intermediate prefill ubatch with n_outputs == 0)
+    {
+        std::vector<uint8_t> mem(2 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ggml_tensor* q0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 0, 4, 1);
+        ggml_tensor* k0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 16, 32, 2, 1);
+        ggml_tensor* v0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 16, 32, 2, 1);
+        ggml_tensor* m0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 0, 1, 1);
+        ggml_tensor* y0 = ggml_flash_attn_ext(ctx, q0, k0, v0, m0, 0.25f, 0.0f, 0.0f);
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y0));
+        // Non-empty query with empty mask must still be rejected
+        ggml_tensor* q1 = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 16, 2, 4, 1);
+        ggml_tensor* m_bad = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, 32, 0, 1, 1);
+        ggml_tensor* y_bad = ggml_flash_attn_ext(ctx, q1, k0, v0, m_bad, 0.25f, 0.0f, 0.0f);
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(dev, y_bad));
+        ggml_free(ctx);
+    }
+
     // 4. GGML_OP_SET_ROWS multi-dim (ne[2]>1, ne[3]>1, broadcast + view idxs) vs CPU reference
     {
         const int64_t D = 8, dst_rows = 5, r = 4, d2 = 2, d3 = 2;
@@ -3858,6 +3876,33 @@ TEST_CASE(fallback_ops_and_supports_op_regression) {
         ASSERT_EQ(ref.size(), got.size());
         for (size_t i = 0; i < ref.size(); ++i) {
             ASSERT_NEAR(got[i], ref[i], 1e-3f);
+        }
+
+        // 5b. 4D batched F32 activation MUL_MAT (e.g. chunked local RPE attention [D, S, B, H] x [D, C, B, H])
+        {
+            const int64_t D = 16, S = 6, C = 4, B = 2, H = 8;
+            std::vector<float> a_v(D * S * B * H);
+            std::vector<float> b_v(D * C * B * H);
+            for (size_t i = 0; i < a_v.size(); ++i) a_v[i] = 0.05f * static_cast<float>(static_cast<int>(i % 11) - 5);
+            for (size_t i = 0; i < b_v.size(); ++i) b_v[i] = 0.07f * static_cast<float>(static_cast<int>(i % 9) - 4);
+            auto run_mm4d = [&](ggml_backend_t bk) {
+                std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+                ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+                ggml_tensor* a_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, S, B, H);
+                ggml_tensor* a_act = ggml_scale(ctx, a_in, 1.0f); // non-leaf activation tensor
+                ggml_tensor* b_in = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, C, B, H);
+                ggml_tensor* y = ggml_mul_mat(ctx, a_act, b_in);
+                ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
+                auto res = run_graph_and_get(bk, ctx, y, {{a_in, to_bytes(a_v)}, {b_in, to_bytes(b_v)}});
+                ggml_free(ctx);
+                return res;
+            };
+            auto ref4 = run_mm4d(cpu);
+            auto got4 = run_mm4d(backend);
+            ASSERT_EQ(ref4.size(), got4.size());
+            for (size_t i = 0; i < ref4.size(); ++i) {
+                ASSERT_NEAR(got4[i], ref4[i], 1e-4f);
+            }
         }
 
         // Quantized non-contiguous views must be rejected by supports_op() for MUL_MAT and MUL_MAT_ID

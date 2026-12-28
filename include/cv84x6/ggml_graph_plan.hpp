@@ -585,13 +585,18 @@ struct MatchedVitGraph {
     uint32_t hidden_size = 0;
     uint32_t n_patches = 0;
 
-    // Optional fused Patch-Embed (conv2d + bias) + Bilinear Pos-Embd prologue
+    // Optional fused Patch-Embed (conv2d + bias) + Bilinear or Split-2D Lookup Pos-Embd prologue
     bool has_patch_embed = false;
     const ggml_tensor* raw_image = nullptr;        // [img_w, img_h, 3] F32 planar CHW
+    float patch_in_scale = 1.0f;                   // Optional pre-conv affine scale (e.g. 2.0)
+    float patch_in_bias = 0.0f;                    // Optional pre-conv affine bias (e.g. -1.0)
     const ggml_tensor* patch_embd_0 = nullptr;     // [P, P, 3, H] F32/F16/BF16
     const ggml_tensor* patch_embd_1 = nullptr;     // optional temporal frame 2 [P, P, 3, H]
     const ggml_tensor* patch_bias = nullptr;       // optional [H] F32
-    const ggml_tensor* pos_embd = nullptr;         // optional [H, N*N] F32
+    const ggml_tensor* pos_embd = nullptr;         // optional [H, N*N] or [H, pos_size, 2] F32
+    bool pos_embd_split_2d = false;                // true = get_rows(tbl_x, ids_x) + get_rows(tbl_y, ids_y)
+    const ggml_tensor* pos_embd_ids_x = nullptr;   // I32 [S] (when pos_embd_split_2d)
+    const ggml_tensor* pos_embd_ids_y = nullptr;   // I32 [S] (when pos_embd_split_2d)
     uint32_t patch_size = 16;
     uint32_t grid_w = 0;
     uint32_t grid_h = 0;
@@ -614,6 +619,20 @@ struct MatchedVitGraph {
     const ggml_tensor* mm1_w = nullptr;
     const ggml_tensor* mm1_b = nullptr;
     uint32_t projection_dim = 0;
+
+    // Optional Spatial AvgPool2D + Scale + Optional (x - std_bias)*std_scale + Unweighted RMSNorm + Linear Proj tail
+    bool has_pool_proj = false;
+    uint32_t pool_grid_w = 0;
+    uint32_t pool_grid_h = 0;
+    uint32_t pool_kernel = 1;
+    float pool_scale = 1.0f;
+    const ggml_tensor* std_bias = nullptr;         // optional [H] F32
+    const ggml_tensor* std_scale = nullptr;        // optional [H] F32
+    bool pool_rms_norm = false;
+    float pool_rms_eps = 1e-6f;
+    const ggml_tensor* mm_proj_w = nullptr;
+    const ggml_tensor* mm_proj_b = nullptr;
+    MatchedVitClamp mm_proj_clamp;
 
     const ggml_tensor* output_tensor = nullptr;
     int first_node_idx = 0;
@@ -1207,6 +1226,133 @@ struct MatchedConformerEncoderGraph {
     uint64_t structural_hash = 0;
 };
 
+// Pure-DAG Streaming Chunked-RPE Macaron Conformer Encoder (with optional input/output clamps,
+// non-gated SiLU half-step FFNs, blocked RPE + softcap local self-attention, causal streaming
+// DW Conv1D, and explicit state_in_* / state_out_* tensors).
+struct MatchedStreamConfStemStage {
+    const ggml_tensor* state_in = nullptr;  // [freq, in_ch] F32
+    const ggml_tensor* state_out = nullptr; // [freq, in_ch] F32
+    const ggml_tensor* conv_w = nullptr;    // [kw, kh, in_ch, out_ch]
+    const ggml_tensor* conv_b = nullptr;    // optional [out_ch] F32
+    const ggml_tensor* norm_w = nullptr;    // optional [out_ch] F32 (channel LayerNorm weight)
+    float norm_eps = 1e-6f;
+    bool has_relu = true;
+    uint32_t in_w = 0, in_h = 0, in_ch = 0; // in_h = T_in (before state_in concat)
+    uint32_t out_w = 0, out_h = 0, out_ch = 0;
+    uint32_t kw = 3, kh = 3;
+    uint32_t stride_w = 2, stride_h = 2;
+    uint32_t pad_left = 1, pad_right = 1, pad_top = 0, pad_bottom = 1;
+};
+
+struct MatchedStreamConfFfn {
+    const ggml_tensor* norm_w = nullptr;
+    float norm_eps = 1e-6f;
+    const ggml_tensor* up_w = nullptr;
+    const ggml_tensor* up_b = nullptr;
+    MatchedVitClamp up_clamp;
+    const ggml_tensor* down_w = nullptr;
+    const ggml_tensor* down_b = nullptr;
+    MatchedVitClamp down_clamp;
+    const ggml_tensor* post_norm_w = nullptr;
+    float post_norm_eps = 1e-6f;
+    uint32_t ffn_size = 0;
+    float res_scale = 0.5f;
+};
+
+struct MatchedStreamConfLayer {
+    MatchedStreamConfFfn ffn1;
+
+    // Chunked Local RPE Self-Attention + streaming KV state
+    const ggml_tensor* attn_norm_w = nullptr;
+    float attn_norm_eps = 1e-6f;
+    const ggml_tensor* q_w = nullptr;
+    const ggml_tensor* q_b = nullptr;
+    MatchedVitClamp q_clamp;
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    MatchedVitClamp k_clamp;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
+    MatchedVitClamp v_clamp;
+    const ggml_tensor* o_w = nullptr;
+    const ggml_tensor* o_b = nullptr;
+    MatchedVitClamp o_clamp;
+    const ggml_tensor* attn_post_norm_w = nullptr;
+    float attn_post_norm_eps = 1e-6f;
+    const ggml_tensor* per_dim_q_scale_w = nullptr; // optional [D] F32
+    const ggml_tensor* per_dim_k_scale_w = nullptr; // optional [D] F32
+    const ggml_tensor* attn_k_rel_w = nullptr;      // optional [H, H]
+    float q_scale = 1.0f;
+    float k_scale = 1.0f;
+    float softcap = 50.0f;
+    const ggml_tensor* state_in_k = nullptr;  // [H, P] F32
+    const ggml_tensor* state_out_k = nullptr; // [H, P] F32
+    const ggml_tensor* state_in_v = nullptr;  // [H, P] F32
+    const ggml_tensor* state_out_v = nullptr; // [H, P] F32
+
+    // Causal Streaming Depthwise Conv1D Module
+    const ggml_tensor* conv_norm_pre_w = nullptr;
+    float conv_norm_pre_eps = 1e-6f;
+    const ggml_tensor* conv_pw1_w = nullptr;
+    const ggml_tensor* conv_pw1_b = nullptr;
+    MatchedVitClamp conv_pw1_clamp;
+    const ggml_tensor* conv_dw_w = nullptr;   // [K, H] F32
+    const ggml_tensor* conv_dw_b = nullptr;   // optional [H] F32
+    uint32_t conv_kernel_size = 5;
+    const ggml_tensor* conv_norm_w = nullptr; // optional [H] F32 (RMSNorm)
+    float conv_norm_eps = 1e-6f;
+    const ggml_tensor* conv_pw2_w = nullptr;
+    const ggml_tensor* conv_pw2_b = nullptr;
+    MatchedVitClamp conv_pw2_clamp;
+    const ggml_tensor* state_in_conv = nullptr;  // [K-1, H] F32
+    const ggml_tensor* state_out_conv = nullptr; // [K-1, H] F32
+
+    MatchedStreamConfFfn ffn2;
+
+    const ggml_tensor* ln2_w = nullptr; // optional layer-end RMSNorm
+    float ln2_eps = 1e-6f;
+    const ggml_tensor* layer_out = nullptr;
+};
+
+struct MatchedStreamingConformerGraph {
+    const ggml_tensor* input_tensor = nullptr;  // [T_raw, n_mel] F32
+    const ggml_tensor* state_in_pos = nullptr;  // optional [1, 1] F32
+    const ggml_tensor* state_out_pos = nullptr; // optional [1, 1] F32
+    const ggml_tensor* pos_emb = nullptr;       // [H, R] F32
+    const ggml_tensor* kq_mask = nullptr;       // [S_ctx, C, B] F32
+    uint32_t raw_frames = 0;
+    uint32_t n_mel = 0;
+
+    std::vector<MatchedStreamConfStemStage> stem_stages;
+    const ggml_tensor* sscp_inp_proj_w = nullptr;
+    const ggml_tensor* sscp_inp_proj_b = nullptr;
+    MatchedVitClamp sscp_inp_proj_clamp;
+
+    uint32_t S = 0;          // n_pos after stem
+    uint32_t hidden_size = 0;
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t chunk_size = 0; // C
+    uint32_t max_past = 0;   // P (S_ctx = C + P, R = P + 1)
+
+    std::vector<MatchedStreamConfLayer> layers;
+
+    // Optional output projection + RMSNorm + multimodal projection
+    const ggml_tensor* audio_out_proj_w = nullptr;
+    const ggml_tensor* audio_out_proj_b = nullptr;
+    MatchedVitClamp audio_out_proj_clamp;
+    bool has_final_rms_norm = false;
+    float final_rms_eps = 1e-6f;
+    const ggml_tensor* final_rms_w = nullptr; // optional mm_soft_emb_norm_w
+    const ggml_tensor* mm_input_proj_w = nullptr;
+    const ggml_tensor* mm_input_proj_b = nullptr;
+    MatchedVitClamp mm_input_proj_clamp;
+    uint32_t out_dim = 0;
+
+    const ggml_tensor* output_tensor = nullptr;
+    uint64_t structural_hash = 0;
+};
+
 // ============================================================================
 // Pure-DAG RMSNorm + RoPE + QK-Norm Cross-Attention Enc-Dec Decoder Plan
 // (GQA Self-Attention with SET_ROWS KV cache + Inline-Cross-KV MHA/GQA
@@ -1318,6 +1464,7 @@ struct MatchedStftMelGraph {
     uint32_t n_mel = 0;
     float scale = 1.0f;
     float bias = 0.0f;
+    bool use_magnitude = false;
     bool has_clamp = false;
     float clamp_min = 0.0f;
     float clamp_max = 0.0f;
@@ -1327,6 +1474,7 @@ struct MatchedStftMelGraph {
 
 bool match_stft_mel_graph(const ggml_cgraph* cgraph, MatchedStftMelGraph& out);
 bool match_conformer_encoder_graph(const ggml_cgraph* cgraph, MatchedConformerEncoderGraph& out);
+bool match_streaming_conformer_graph(const ggml_cgraph* cgraph, MatchedStreamingConformerGraph& out);
 bool match_rope_encdec_decoder_graph(const ggml_cgraph* cgraph, MatchedRopeEncDecDecoderGraph& out);
 
 // ============================================================================

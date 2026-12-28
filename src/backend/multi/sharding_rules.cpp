@@ -34,22 +34,33 @@ bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_r
 }
 
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks) {
-    if (n_ranks <= 1u || K <= 0 || (K % static_cast<int64_t>(n_ranks)) != 0) return false;
-    const int64_t k_sub = K / static_cast<int64_t>(n_ranks);
+    if (n_ranks <= 1u || K <= 0) return false;
     const int64_t blck = std::max<int64_t>(1, static_cast<int64_t>(ggml_blck_size(type)));
     if ((K % blck) != 0) return false;
-    if ((k_sub % blck) == 0) {
-        if (ggml_is_quantized(type)) {
-            if ((k_sub % 32) != 0) return false;
-            if ((type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
-                 type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) &&
-                (k_sub % 256) != 0) {
-                return false;
+    if ((K % static_cast<int64_t>(n_ranks)) == 0) {
+        const int64_t k_sub = K / static_cast<int64_t>(n_ranks);
+        if ((k_sub % blck) == 0) {
+            if (ggml_is_quantized(type)) {
+                if ((k_sub % 32) != 0) return false;
+                if ((type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K ||
+                     type == GGML_TYPE_IQ3_S || type == GGML_TYPE_IQ4_XS) &&
+                    (k_sub % 256) != 0) {
+                    return false;
+                }
             }
+            return true;
         }
+        if (k_divisible_for_sub_block_row_split(type, K, n_ranks)) {
+            return true;
+        }
+    }
+    // 64-aligned uneven RowSplit (e.g. K=704 -> [384,320] for TP=2 or [192,192,192,128] for TP=4;
+    // K=2112 -> [1088,1024] or [576,512,512,512]) for any dense or <=64-elem block quant type
+    // (Q4_0/Q4_1/Q5_0/Q5_1/Q8_0/IQ4_NL/MXFP4/NVFP4).
+    if (is_aligned_shardable(K, n_ranks, 64u) && blck <= 64 && (64 % blck) == 0) {
         return true;
     }
-    return k_divisible_for_sub_block_row_split(type, K, n_ranks);
+    return false;
 }
 
 std::optional<uint32_t> parse_blk_layer_index(const char* name) {
@@ -112,9 +123,7 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
     }
 
     if (ends_with(s, ".ffn_gate_up_exps.weight")) {
-        if (ne[1] >= static_cast<int64_t>(n_ranks) * 128 &&
-            (ne[1] % static_cast<int64_t>(2u * n_ranks)) == 0 &&
-            ((ne[1] / static_cast<int64_t>(2u * n_ranks)) % 64) == 0) {
+        if ((ne[1] % 2) == 0 && is_aligned_shardable(ne[1] / 2, n_ranks, 64u)) {
             return TensorShardKind::GateUpExpsSplit;
         }
         return TensorShardKind::Replicated;
@@ -122,9 +131,7 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
     if (ends_with(s, ".ffn_gate.weight") || ends_with(s, ".ffn_up.weight") ||
         ends_with(s, ".ffn_gate_exps.weight") || ends_with(s, ".ffn_up_exps.weight") ||
         ends_with(s, ".ffn_gate_shexp.weight") || ends_with(s, ".ffn_up_shexp.weight")) {
-        if (ne[1] >= static_cast<int64_t>(n_ranks) * 64 &&
-            (ne[1] % static_cast<int64_t>(n_ranks)) == 0 &&
-            ((ne[1] / static_cast<int64_t>(n_ranks)) % 64) == 0) {
+        if (is_aligned_shardable(ne[1], n_ranks, 64u)) {
             return TensorShardKind::ColSplit;
         }
         return TensorShardKind::Replicated;

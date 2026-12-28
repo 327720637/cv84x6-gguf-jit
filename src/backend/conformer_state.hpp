@@ -118,10 +118,44 @@ struct ConformerStftPlan {
     uint32_t core_start = 0;
 };
 
+struct StreamConfEncPlan {
+    uint64_t hash = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    std::vector<detail::StaticProgram> progs;
+    WhisperPackedSlab wslab;
+    IonBuffer conv_w_ion;
+    IonBuffer act_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_stem_in[2] = {0, 0};
+    uint64_t off_stem1_last = 0;
+    uint64_t off_pos_emb = 0;
+    uint64_t off_kq_mask = 0;
+    uint64_t off_enc_out = 0;
+    std::vector<uint64_t> off_state_in_k;
+    std::vector<uint64_t> off_state_in_v;
+    std::vector<uint64_t> off_state_out_k;
+    std::vector<uint64_t> off_state_out_v;
+    std::vector<uint64_t> off_state_in_conv;
+    std::vector<uint64_t> off_state_out_conv;
+    uint32_t raw_frames = 0;
+    uint32_t n_mel = 0;
+    uint32_t S = 0;
+    uint32_t H = 0;
+    uint32_t out_dim = 0;
+    uint32_t out_dim_pad = 0;
+    uint32_t C = 0;
+    uint32_t P = 0;
+    uint32_t stem1_w = 0;
+    uint32_t stem1_ch = 0;
+};
+
 struct ConformerBackendState {
     std::unordered_map<uint64_t, ConformerStftPlan> stft_plans;
     std::unordered_map<uint64_t, ConformerEncPlan> enc_plans;
     std::deque<uint64_t> enc_plan_lru;
+    std::unordered_map<uint64_t, StreamConfEncPlan> stream_enc_plans;
+    std::deque<uint64_t> stream_enc_plan_lru;
     static constexpr size_t kMaxEncPlans = 8;
 
     WhisperPackedSlab dec_wslab;

@@ -1378,54 +1378,490 @@ TEST_CASE(conformer_primitives_1_2_4core_g2_g3_poison) {
         ASSERT_TRUE(out_bf == ref_bf);
     }
 
-    // 5. Exact-FP32 STFT Power Spectrum + Mel Filterbank across 1/2/4 cores with NaN poisoning
-    for (uint32_t nc : {1u, 2u, 4u}) {
-        const uint32_t n_frames = 71, f_pad = 64, n_fft_pad = 128, n_mel_pad = 64;
-        auto frames = rand_vec(n_frames * f_pad, 901 + nc, -0.5f, 0.5f);
-        auto w_re = rand_vec(n_fft_pad * f_pad, 911 + nc, -0.2f, 0.2f);
-        auto w_im = rand_vec(n_fft_pad * f_pad, 921 + nc, -0.2f, 0.2f);
-        auto w_mel = rand_vec(n_mel_pad * n_fft_pad, 931 + nc, 0.0f, 0.1f);
-        auto y_ref = cpu_ref_stft_mel_f32(frames.data(), n_frames, f_pad,
-                                          w_re.data(), w_im.data(), n_fft_pad,
-                                          w_mel.data(), n_mel_pad, 1.0f, 1e-5f);
+    // 5. Exact-FP32 STFT Power & Magnitude Spectrum + Mel Filterbank across 1/2/4 cores with NaN poisoning
+    for (bool use_mag : {false, true}) {
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            const uint32_t n_frames = 71, f_pad = 64, n_fft_pad = 128, n_mel_pad = 64;
+            auto frames = rand_vec(n_frames * f_pad, 901 + nc + (use_mag ? 100 : 0), -0.5f, 0.5f);
+            // Force first frame to exact silence (0.0f) to verify NaN-free sqrt(0)
+            std::fill(frames.begin(), frames.begin() + f_pad, 0.0f);
+            auto w_re = rand_vec(n_fft_pad * f_pad, 911 + nc, -0.2f, 0.2f);
+            auto w_im = rand_vec(n_fft_pad * f_pad, 921 + nc, -0.2f, 0.2f);
+            auto w_mel = rand_vec(n_mel_pad * n_fft_pad, 931 + nc, 0.0f, 0.1f);
+            auto y_ref = cpu_ref_stft_mel_f32(frames.data(), n_frames, f_pad,
+                                              w_re.data(), w_im.data(), n_fft_pad,
+                                              w_mel.data(), n_mel_pad, 1.0f, 1e-5f, use_mag);
 
-        StftMelF32Config sc;
-        sc.n_frames = n_frames;
-        sc.frame_size_pad = f_pad;
-        sc.n_fft_pad = n_fft_pad;
-        sc.n_mel_pad = n_mel_pad;
-        sc.scale = 1.0f;
-        sc.bias = 1e-5f;
-        sc.tag_in = 4;
-        sc.tag_w = 9;
-        sc.tag_out = 5;
-        sc.offset_w_re = 0;
-        sc.offset_w_im = align_up(static_cast<uint64_t>(n_fft_pad) * f_pad * 4ULL, 4096ULL);
-        sc.offset_w_mel = sc.offset_w_im * 2ULL;
+            StftMelF32Config sc;
+            sc.n_frames = n_frames;
+            sc.frame_size_pad = f_pad;
+            sc.n_fft_pad = n_fft_pad;
+            sc.n_mel_pad = n_mel_pad;
+            sc.scale = 1.0f;
+            sc.bias = 1e-5f;
+            sc.use_magnitude = use_mag;
+            sc.tag_in = 4;
+            sc.tag_w = 9;
+            sc.tag_out = 5;
+            sc.offset_w_re = 0;
+            sc.offset_w_im = align_up(static_cast<uint64_t>(n_fft_pad) * f_pad * 4ULL, 4096ULL);
+            sc.offset_w_mel = sc.offset_w_im * 2ULL;
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_stft_mel_f32_4core(cmd, sc);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, align_up(frames.size() * 4u, 4096u), true, true);
+            emu.alloc_region(5, align_up(y_ref.size() * 4u, 4096u), true, true);
+            emu.alloc_region(9, align_up(sc.offset_w_mel + w_mel.size() * 4u, 4096u), true, true);
+            emu.write_region(4, 0, frames.data(), frames.size() * 4u);
+            emu.write_region(9, sc.offset_w_re, w_re.data(), w_re.size() * 4u);
+            emu.write_region(9, sc.offset_w_im, w_im.data(), w_im.size() * 4u);
+            emu.write_region(9, sc.offset_w_mel, w_mel.data(), w_mel.size() * 4u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<float> y_got(y_ref.size(), 0.0f);
+            emu.read_region(5, 0, y_got.data(), y_got.size() * 4u);
+            float max_diff = 0.0f;
+            for (size_t i = 0; i < y_ref.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(y_got[i]));
+                max_diff = std::max(max_diff, std::abs(y_got[i] - y_ref[i]));
+            }
+            ASSERT_TRUE(max_diff < 1e-4f);
+        }
+    }
+
+    // 5b. Magnitude STFT-Mel + Clamp graph matcher regression
+    {
+        std::vector<uint8_t> mem(2 * 1024 * 1024, 0);
+        ggml_init_params p{mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        const int frame_size = 320, hop = 160, n_frames = 32, n_fft = 161, n_mel = 128;
+        auto* samples = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, (n_frames - 1) * hop + frame_size);
+        auto* dft = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, frame_size, 2 * n_fft);
+        auto* filters = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_fft, n_mel);
+        auto* cur = ggml_cont(ctx, ggml_view_2d(ctx, samples, frame_size, n_frames, hop * sizeof(float), 0));
+        cur = ggml_sqr(ctx, ggml_mul_mat(ctx, dft, cur));
+        cur = ggml_add(ctx,
+                       ggml_view_2d(ctx, cur, n_fft, n_frames, cur->nb[1], 0),
+                       ggml_view_2d(ctx, cur, n_fft, n_frames, cur->nb[1], n_fft * sizeof(float)));
+        cur = ggml_sqrt(ctx, cur);
+        cur = ggml_clamp(ctx, ggml_mul_mat(ctx, cur, filters), 1e-5f, 1e30f);
+        ggml_build_forward_expand(gf, cur);
+
+        MatchedStftMelGraph sm;
+        ASSERT_TRUE(match_stft_mel_graph(gf, sm));
+        ASSERT_TRUE(sm.use_magnitude);
+        ASSERT_TRUE(sm.has_clamp);
+        ASSERT_EQ(sm.frame_size, static_cast<uint32_t>(frame_size));
+        ASSERT_EQ(sm.n_fft_bins, static_cast<uint32_t>(n_fft));
+        ASSERT_EQ(sm.n_mel, static_cast<uint32_t>(n_mel));
+        ggml_free(ctx);
+    }
+}
+
+TEST_CASE(streaming_conformer_primitives_g2_g3_and_graph_matcher) {
+    // 1. Chunked Local RPE Self-Attention with streaming KV state & softcap=50 across 1/2/4 cores (NaN-poisoned)
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t S_pos = 29u, n_heads = 4u, D = 64u, H = n_heads * D;
+        const uint32_t C = 12u, P = 12u, S_ctx = C + P, R = P + 1u;
+        const uint32_t B = (S_pos + C - 1u) / C;
+        const float q_scale = (1.0f / std::sqrt(static_cast<float>(D))) / std::log(2.0f);
+        const float k_scale = std::log(1.0f + std::exp(1.0f)) / std::log(2.0f);
+        const float softcap = 50.0f;
+
+        auto q_f = rand_vec(S_pos * H, 2001 + nc, -0.7f, 0.7f);
+        auto k_f = rand_vec(S_pos * H, 2002 + nc, -0.7f, 0.7f);
+        auto v_f = rand_vec(S_pos * H, 2003 + nc, -0.7f, 0.7f);
+        auto pr_f = rand_vec(R * H, 2004 + nc, -0.5f, 0.5f);
+        auto sk_in = rand_vec(P * H, 2005 + nc, -0.5f, 0.5f);
+        auto sv_in = rand_vec(P * H, 2006 + nc, -0.5f, 0.5f);
+        auto qds = rand_vec(D, 2007 + nc, 0.6f, 1.4f);
+        auto kds = rand_vec(D, 2008 + nc, 0.6f, 1.4f);
+        std::vector<float> kq_mask(B * C * S_ctx, 0.0f);
+        for (uint32_t b = 0; b < B; ++b) {
+            for (uint32_t r = 0; r < C; ++r) {
+                for (uint32_t s = 0; s < S_ctx; ++s) {
+                    const bool valid_k = (b * C + s) < (P + S_pos);
+                    const bool causal = (s <= r + P);
+                    kq_mask[(b * C + r) * S_ctx + s] = (valid_k && causal) ? 0.0f : -1e9f;
+                }
+            }
+        }
+
+        auto q_bf = to_bf16(q_f), k_bf = to_bf16(k_f), v_bf = to_bf16(v_f);
+        auto pr_bf = to_bf16(pr_f), ski_bf = to_bf16(sk_in), svi_bf = to_bf16(sv_in);
+        std::vector<float> ref_sk_out, ref_sv_out;
+        auto ref_out = cpu_ref_chunked_local_rpe_attn(
+            from_bf16(q_bf).data(), from_bf16(k_bf).data(), from_bf16(v_bf).data(),
+            from_bf16(pr_bf).data(), kq_mask.data(),
+            from_bf16(ski_bf).data(), from_bf16(svi_bf).data(),
+            qds.data(), kds.data(),
+            S_pos, n_heads, D, C, P, q_scale, k_scale, softcap,
+            &ref_sk_out, &ref_sv_out);
+
+        const uint64_t kv_hm_b = plan_chunked_local_rpe_attn_kv_bytes(S_pos, n_heads, D, C, P);
+        uint64_t cur = 0;
+        auto alloc_b = [&](uint64_t nb) { uint64_t o = cur; cur += align_up(nb, 4096ULL); return o; };
+        const uint64_t off_q = alloc_b(q_bf.size() * 2u);
+        const uint64_t off_k = alloc_b(k_bf.size() * 2u);
+        const uint64_t off_v = alloc_b(v_bf.size() * 2u);
+        const uint64_t off_pr = alloc_b(pr_bf.size() * 2u);
+        const uint64_t off_k_hm = alloc_b(kv_hm_b);
+        const uint64_t off_v_hm = alloc_b(kv_hm_b);
+        const uint64_t off_out = alloc_b(S_pos * H * 2u);
+        const uint64_t off_ski = alloc_b(P * H * 2u);
+        const uint64_t off_svi = alloc_b(P * H * 2u);
+        const uint64_t off_sko = alloc_b(P * H * 2u);
+        const uint64_t off_svo = alloc_b(P * H * 2u);
+        const uint64_t off_kds = align_up(D * 4ULL, 256ULL);
+
+        ChunkedLocalRpeAttnConfig ac;
+        ac.S_pos = S_pos; ac.n_heads = n_heads; ac.head_dim = D;
+        ac.chunk_size = C; ac.max_past = P;
+        ac.q_scale = q_scale; ac.k_scale = k_scale; ac.softcap = softcap;
+        ac.has_q_dim_scale = true; ac.has_k_dim_scale = true;
+        ac.has_rpe = true; ac.has_kv_state = true;
+        ac.tag_act = 4; ac.offset_q = off_q; ac.offset_k = off_k; ac.offset_v = off_v;
+        ac.offset_p_rel = off_pr; ac.offset_k_hm = off_k_hm; ac.offset_v_hm = off_v_hm;
+        ac.offset_out = off_out; ac.offset_state_in_k = off_ski; ac.offset_state_in_v = off_svi;
+        ac.offset_state_out_k = off_sko; ac.offset_state_out_v = off_svo;
+        ac.tag_weights = 9; ac.offset_q_dim_scale = 0; ac.offset_k_dim_scale = off_kds;
+        ac.tag_dynamic = 10; ac.offset_kq_mask = 0;
 
         MultiCoreCmdBuffer cmd(nc, 0);
-        emit_stft_mel_f32_4core(cmd, sc);
+        emit_chunked_local_rpe_attn_4core(cmd, ac);
         cmd.finalize();
         ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
 
         IsaEmulator emu;
-        emu.alloc_region(4, align_up(frames.size() * 4u, 4096u), true, true);
-        emu.alloc_region(5, align_up(y_ref.size() * 4u, 4096u), true, true);
-        emu.alloc_region(9, align_up(sc.offset_w_mel + w_mel.size() * 4u, 4096u), true, true);
-        emu.write_region(4, 0, frames.data(), frames.size() * 4u);
-        emu.write_region(9, sc.offset_w_re, w_re.data(), w_re.size() * 4u);
-        emu.write_region(9, sc.offset_w_im, w_im.data(), w_im.size() * 4u);
-        emu.write_region(9, sc.offset_w_mel, w_mel.data(), w_mel.size() * 4u);
+        emu.alloc_region(4, cur, true, true);
+        emu.alloc_region(9, off_kds + 4096u, false, true);
+        emu.alloc_region(10, align_up(kq_mask.size() * 4u, 4096u), false, true);
+        emu.write_region(4, off_q, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(4, off_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(4, off_v, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(4, off_pr, pr_bf.data(), pr_bf.size() * 2u);
+        emu.write_region(4, off_ski, ski_bf.data(), ski_bf.size() * 2u);
+        emu.write_region(4, off_svi, svi_bf.data(), svi_bf.size() * 2u);
+        emu.write_region(9, 0, qds.data(), qds.size() * 4u);
+        emu.write_region(9, off_kds, kds.data(), kds.size() * 4u);
+        emu.write_region(10, 0, kq_mask.data(), kq_mask.size() * 4u);
         ASSERT_TRUE(emu.execute(cmd, true).ok);
 
-        std::vector<float> y_got(y_ref.size(), 0.0f);
-        emu.read_region(5, 0, y_got.data(), y_got.size() * 4u);
-        float max_diff = 0.0f;
-        for (size_t i = 0; i < y_ref.size(); ++i) {
-            ASSERT_TRUE(std::isfinite(y_got[i]));
-            max_diff = std::max(max_diff, std::abs(y_got[i] - y_ref[i]));
+        std::vector<uint16_t> got_o(S_pos * H), got_sk(P * H), got_sv(P * H);
+        emu.read_region(4, off_out, got_o.data(), got_o.size() * 2u);
+        emu.read_region(4, off_sko, got_sk.data(), got_sk.size() * 2u);
+        emu.read_region(4, off_svo, got_sv.data(), got_sv.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_o), ref_out) >= 0.9995);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_sk), ref_sk_out) >= 0.9999);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_sv), ref_sv_out) >= 0.9999);
+    }
+
+    // 2. Causal Streaming Conformer DWConv1D (has_left_state + write_left_state) across 1/2/4 cores
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        const uint32_t S = 29u, C = 64u, K = 5u, d_conv = K - 1u;
+        auto x_f = rand_vec(S * 2u * C, 2101 + nc, -1.5f, 1.5f);
+        auto st_in = rand_vec(d_conv * C, 2102 + nc, -1.0f, 1.0f);
+        auto dw_w = rand_vec(K * C, 2103 + nc, -0.5f, 0.5f);
+        auto x_bf = to_bf16(x_f), st_bf = to_bf16(st_in);
+
+        // Reference: SplitGLU -> concat(st_in, glu) -> causal DWConv1D -> SiLU
+        auto xf = from_bf16(x_bf);
+        auto sf = from_bf16(st_bf);
+        std::vector<float> buf((d_conv + S) * C, 0.0f);
+        std::memcpy(buf.data(), sf.data(), d_conv * C * sizeof(float));
+        for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t c = 0; c < C; ++c) {
+                float val = xf[t * 2u * C + c];
+                float gate = xf[t * 2u * C + C + c];
+                buf[(d_conv + t) * C + c] = val / (1.0f + std::exp(-gate));
+            }
         }
-        ASSERT_TRUE(max_diff < 1e-4f);
+        std::vector<float> ref_st_out(buf.begin() + S * C, buf.end());
+        std::vector<float> ref_y(S * C, 0.0f);
+        for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t c = 0; c < C; ++c) {
+                float acc = 0.0f;
+                for (uint32_t k = 0; k < K; ++k) acc += buf[(t + k) * C + c] * dw_w[k * C + c];
+                ref_y[t * C + c] = acc / (1.0f + std::exp(-acc));
+            }
+        }
+
+        const uint64_t sc_b = align_up(static_cast<uint64_t>(d_conv + S) * C * 2u, 4096ULL);
+        const uint64_t off_in = 0ULL;
+        const uint64_t off_out = align_up(x_bf.size() * 2u, 4096ULL);
+        const uint64_t off_sc = off_out + align_up(S * C * 2u, 4096ULL);
+        const uint64_t off_sti = off_sc + sc_b;
+        const uint64_t off_sto = off_sti + align_up(d_conv * C * 2u, 4096ULL);
+        const uint64_t total_act = off_sto + align_up(d_conv * C * 2u, 4096ULL);
+
+        ConformerDwConvConfig cdc;
+        cdc.S = S; cdc.C = C; cdc.kernel_size = K; cdc.pad_left = d_conv; cdc.pad_right = 0u;
+        cdc.fused_glu_sigmoid = true; cdc.has_dw_bias = false; cdc.has_affine = false;
+        cdc.post_act = AudioConvAct::Silu;
+        cdc.has_left_state = true; cdc.write_left_state = true;
+        cdc.tag_in = 4; cdc.tag_out = 4; cdc.tag_scratch = 4;
+        cdc.tag_state_in = 4; cdc.tag_state_out = 4; cdc.tag_dw_w = 9;
+        cdc.offset_in = off_in; cdc.offset_out = off_out; cdc.offset_scratch = off_sc;
+        cdc.offset_state_in = off_sti; cdc.offset_state_out = off_sto; cdc.offset_dw_w = 0;
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_conformer_dw_conv_4core(cmd, cdc);
+        cmd.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, total_act, true, true);
+        emu.alloc_region(9, align_up(dw_w.size() * 4u, 4096u), false, true);
+        emu.write_region(4, off_in, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(4, off_sti, st_bf.data(), st_bf.size() * 2u);
+        emu.write_region(9, 0, dw_w.data(), dw_w.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> got_y(S * C), got_st(d_conv * C);
+        emu.read_region(4, off_out, got_y.data(), got_y.size() * 2u);
+        emu.read_region(4, off_sto, got_st.data(), got_st.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_y), ref_y) >= 0.9995);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_st), ref_st_out) >= 0.9999);
+    }
+
+    // 3. Pure-DAG Streaming Conformer graph matcher (BF16 & Q8_0, clamped linears, all state_out_*)
+    const size_t mem_sz = 128u * 1024u * 1024u;
+    std::vector<uint8_t> mem(mem_sz);
+    for (ggml_type wtp : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        ggml_init_params p{mem_sz, mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+
+        const int T_raw = 48, n_mel = 64, C0 = 32, C1 = 16;
+        const int H = 256, FFN = 512, n_head = 4, d_head = 64, out_mid = 192, out_dim = 256;
+        const int C_blk = 12, P_blk = 12, S_ctx = C_blk + P_blk, R_blk = P_blk + 1;
+        const float eps = 1e-6f;
+
+        auto build_mm = [&](ggml_tensor* w, ggml_tensor* x) {
+            auto* c = ggml_clamp(ctx, x, -4.0f, 4.0f);
+            auto* y = ggml_mul_mat(ctx, w, c);
+            return ggml_clamp(ctx, y, -8.0f, 8.0f);
+        };
+
+        auto* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_raw, n_mel);
+        auto* st_in_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, 1);
+        auto* st_in_s0 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_mel, 1);
+        auto* st_in_s1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, (n_mel - 1) / 2 + 1, C0);
+
+        std::vector<ggml_tensor*> state_outs;
+        auto* cur = ggml_cont(ctx, ggml_transpose(ctx, inp));
+        {
+            const int chs[2] = {C0, C1};
+            ggml_tensor* sins[2] = {st_in_s0, st_in_s1};
+            for (int i = 0; i < 2; ++i) {
+                auto* left = ggml_reshape_3d(ctx, sins[i], cur->ne[0], 1, cur->ne[2]);
+                cur = ggml_concat(ctx, left, cur, 1);
+                auto* last = ggml_view_3d(ctx, cur, cur->ne[0], 1, cur->ne[2], cur->nb[1], cur->nb[2], (cur->ne[1] - 1) * cur->nb[1]);
+                state_outs.push_back(ggml_reshape_2d(ctx, ggml_cont(ctx, last), cur->ne[0], cur->ne[2]));
+                cur = ggml_pad_ext(ctx, cur, 0, 0, 0, 1, 0, 0, 0, 0);
+                auto* cw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 3, cur->ne[2], chs[i]);
+                auto* nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, chs[i]);
+                cur = ggml_conv_2d(ctx, cw, cur, 2, 2, 1, 0, 1, 1);
+                cur = ggml_cont(ctx, ggml_permute(ctx, cur, 1, 2, 0, 3));
+                cur = ggml_mul(ctx, ggml_norm(ctx, cur, eps), nw);
+                cur = ggml_cont(ctx, ggml_permute(ctx, cur, 2, 0, 1, 3));
+                cur = ggml_relu(ctx, cur);
+            }
+            cur = ggml_cont(ctx, ggml_permute(ctx, cur, 1, 2, 0, 3));
+            cur = ggml_reshape_2d(ctx, cur, cur->ne[0] * cur->ne[1], cur->ne[2]);
+            auto* proj_w = ggml_new_tensor_2d(ctx, wtp, cur->ne[0], H);
+            cur = build_mm(proj_w, cur);
+        }
+        const int64_t n_pos = cur->ne[1];
+        const int64_t B_blk = (n_pos + C_blk - 1) / C_blk;
+        const int64_t Np = B_blk * C_blk;
+        const int64_t pad_seq = Np - n_pos;
+        state_outs.push_back(ggml_scale_bias(ctx, st_in_pos, 1.0f, (float)n_pos));
+        auto* pos_emb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, R_blk);
+        auto* kq_mask = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S_ctx, C_blk, B_blk);
+
+        auto build_half_ffn = [&](ggml_tensor* x_in) {
+            auto* nw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* uw = ggml_new_tensor_2d(ctx, wtp, H, FFN);
+            auto* dw = ggml_new_tensor_2d(ctx, wtp, FFN, H);
+            auto* pnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* h = ggml_mul(ctx, ggml_rms_norm(ctx, x_in, eps), nw);
+            h = build_mm(dw, ggml_silu(ctx, build_mm(uw, h)));
+            h = ggml_mul(ctx, ggml_rms_norm(ctx, h, eps), pnw);
+            return ggml_add(ctx, x_in, ggml_scale(ctx, h, 0.5f));
+        };
+
+        for (int il = 0; il < 2; ++il) {
+            cur = build_half_ffn(cur);
+            auto* anw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* qw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* kw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* vw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* ow = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* apnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* qdsw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+            auto* relw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* sink = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, P_blk);
+            auto* sinv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, P_blk);
+
+            auto* x = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), anw);
+            auto* Q = ggml_reshape_3d(ctx, build_mm(qw, x), d_head, n_head, n_pos);
+            auto* K = ggml_reshape_3d(ctx, build_mm(kw, x), d_head, n_head, n_pos);
+            auto* V = ggml_reshape_3d(ctx, build_mm(vw, x), d_head, n_head, n_pos);
+            Q = ggml_mul(ctx, ggml_scale(ctx, Q, 0.18f), ggml_reshape_3d(ctx, qdsw, d_head, 1, 1));
+            K = ggml_scale(ctx, K, 1.89f);
+            Q = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, ggml_pad(ctx, Q, 0, 0, pad_seq, 0), d_head, n_head, C_blk, B_blk), 0, 3, 1, 2));
+            auto mk_kv = [&](ggml_tensor* t, ggml_tensor* sin) {
+                t = ggml_concat(ctx, ggml_reshape_3d(ctx, sin, d_head, n_head, P_blk), t, 2);
+                auto* tail = ggml_view_3d(ctx, t, d_head, n_head, P_blk, t->nb[1], t->nb[2], n_pos * t->nb[2]);
+                state_outs.push_back(ggml_reshape_2d(ctx, ggml_cont(ctx, tail), H, P_blk));
+                t = ggml_pad_ext(ctx, t, 0, 0, 0, 0, 0, S_ctx * B_blk - P_blk - n_pos, 0, 0);
+                return ggml_cont(ctx, ggml_view_4d(ctx, t, d_head, n_head, S_ctx, B_blk, t->nb[1], t->nb[2], C_blk * t->nb[2], 0));
+            };
+            auto* Kblk = ggml_cont(ctx, ggml_permute(ctx, mk_kv(K, sink), 0, 3, 1, 2));
+            auto* Vblk = ggml_cont(ctx, ggml_permute(ctx, mk_kv(V, sinv), 1, 3, 0, 2));
+            auto* ac = ggml_mul_mat(ctx, Kblk, Q);
+            auto* rp = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, relw, pos_emb), d_head, n_head, R_blk), 0, 2, 1, 3));
+            auto* bd = ggml_reshape_4d(ctx, ggml_mul_mat(ctx, rp, ggml_reshape_3d(ctx, Q, d_head, C_blk * B_blk, n_head)), R_blk, C_blk, B_blk, n_head);
+            bd = ggml_pad(ctx, bd, S_ctx + 1 - R_blk, 0, 0, 0);
+            bd = ggml_reshape_3d(ctx, bd, (S_ctx + 1) * C_blk, B_blk, n_head);
+            bd = ggml_reshape_4d(ctx, ggml_cont(ctx, ggml_view_3d(ctx, bd, C_blk * S_ctx, B_blk, n_head, bd->nb[1], bd->nb[2], 0)), S_ctx, C_blk, B_blk, n_head);
+            auto* sc = ggml_add(ctx, ac, bd);
+            sc = ggml_scale(ctx, ggml_tanh(ctx, ggml_scale(ctx, sc, 1.0f / 50.0f)), 50.0f);
+            sc = ggml_add(ctx, sc, kq_mask);
+            auto* ao = ggml_cont_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, Vblk, ggml_soft_max(ctx, sc)), 0, 2, 3, 1)), H, C_blk * B_blk);
+            if (pad_seq > 0) ao = ggml_cont(ctx, ggml_view_2d(ctx, ao, H, n_pos, ao->nb[1], 0));
+            ao = ggml_mul(ctx, ggml_rms_norm(ctx, build_mm(ow, ao), eps), apnw);
+            cur = ggml_add(ctx, cur, ao);
+
+            // Conv module
+            auto* cnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* pw1 = ggml_new_tensor_2d(ctx, wtp, H, 2 * H);
+            auto* dww = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 5, H);
+            auto* crnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* pw2 = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* sinc = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, H);
+            auto* cx = build_mm(pw1, ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), cnw));
+            auto* gate = ggml_sigmoid(ctx, ggml_cont(ctx, ggml_view_2d(ctx, cx, H, n_pos, cx->nb[1], H * cx->nb[0])));
+            cx = ggml_cont(ctx, ggml_transpose(ctx, ggml_mul(ctx, ggml_view_2d(ctx, cx, H, n_pos, cx->nb[1], 0), gate)));
+            cx = ggml_concat(ctx, sinc, cx, 0);
+            state_outs.push_back(ggml_cont(ctx, ggml_view_2d(ctx, cx, 4, H, cx->nb[1], n_pos * cx->nb[0])));
+            cx = ggml_ssm_conv(ctx, cx, dww);
+            cx = ggml_silu(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, cx, eps), crnw));
+            cur = ggml_add(ctx, cur, build_mm(pw2, cx));
+
+            cur = build_half_ffn(cur);
+            auto* ln2w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), ln2w);
+        }
+        auto* aop_w = ggml_new_tensor_2d(ctx, wtp, H, out_mid);
+        auto* aop_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, out_mid);
+        auto* mip_w = ggml_new_tensor_2d(ctx, wtp, out_mid, out_dim);
+        cur = ggml_add(ctx, build_mm(aop_w, cur), aop_b);
+        cur = build_mm(mip_w, ggml_rms_norm(ctx, cur, eps));
+        for (auto* so : state_outs) ggml_build_forward_expand(gf, so);
+        ggml_build_forward_expand(gf, cur);
+
+        MatchedStreamingConformerGraph sc;
+        ASSERT_TRUE(match_streaming_conformer_graph(gf, sc));
+        ASSERT_EQ(sc.stem_stages.size(), 2u);
+        ASSERT_TRUE(sc.stem_stages[0].state_in == st_in_s0 && sc.stem_stages[0].state_out != nullptr);
+        ASSERT_TRUE(sc.stem_stages[1].state_in == st_in_s1 && sc.stem_stages[1].state_out != nullptr);
+        ASSERT_TRUE(sc.state_in_pos == st_in_pos && sc.state_out_pos != nullptr);
+        ASSERT_EQ(sc.layers.size(), 2u);
+        ASSERT_EQ(sc.S, static_cast<uint32_t>(n_pos));
+        ASSERT_EQ(sc.hidden_size, static_cast<uint32_t>(H));
+        ASSERT_EQ(sc.chunk_size, static_cast<uint32_t>(C_blk));
+        ASSERT_EQ(sc.max_past, static_cast<uint32_t>(P_blk));
+        ASSERT_EQ(sc.out_dim, static_cast<uint32_t>(out_dim));
+        ASSERT_TRUE(sc.layers[0].state_out_k != nullptr && sc.layers[0].state_out_v != nullptr &&
+                    sc.layers[0].state_out_conv != nullptr);
+        ASSERT_TRUE(sc.layers[0].q_clamp.has_in && sc.layers[0].q_clamp.has_out);
+        ggml_free(ctx);
+    }
+
+    // 4. Pure-DAG Split-2D-Pos + D=72 Split-2D-RoPE + AvgPool2D-Proj ViT graph matcher (BF16 & Q8_0)
+    for (ggml_type wtp : {GGML_TYPE_BF16, GGML_TYPE_Q8_0}) {
+        ggml_init_params p{mem_sz, mem.data(), true};
+        ggml_context* ctx = ggml_init(p);
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+
+        const int P = 16, gw = 6, gh = 6, n_patches = gw * gh;
+        const int n_head = 8, d_head = 72, H = n_head * d_head, FFN = 1152, out_dim = 512;
+        const float eps = 1e-6f;
+        auto* raw = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, gw * P, gh * P, 3);
+        auto* pw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, P, P, 3, H);
+        auto* pos_emb = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, 16, 2);
+        auto* pos_x = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_patches);
+        auto* pos_y = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_patches);
+
+        auto* inp = ggml_conv_2d(ctx, pw, ggml_scale_bias(ctx, raw, 2.0f, -1.0f), P, P, 0, 0, 1, 1);
+        inp = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_3d(ctx, inp, n_patches, H, 1)));
+        const size_t nb1 = ggml_row_size(pos_emb->type, H);
+        auto* tbl_x = ggml_view_2d(ctx, pos_emb, H, 16, nb1, 0);
+        auto* tbl_y = ggml_view_2d(ctx, pos_emb, H, 16, nb1, 16 * nb1);
+        auto* cur = ggml_add(ctx, ggml_add(ctx, inp, ggml_get_rows(ctx, tbl_x, pos_x)), ggml_get_rows(ctx, tbl_y, pos_y));
+
+        for (int il = 0; il < 2; ++il) {
+            auto* ln1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* qw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* kw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* vw = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* ow = ggml_new_tensor_2d(ctx, wtp, H, H);
+            auto* qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+            auto* knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d_head);
+            auto* apn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* x = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), ln1);
+            auto* Q = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, qw, x), d_head, n_head, n_patches), eps), qnw);
+            auto* K = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, kw, x), d_head, n_head, n_patches), eps), knw);
+            auto* V = ggml_rms_norm(ctx, ggml_reshape_3d(ctx, ggml_mul_mat(ctx, vw, x), d_head, n_head, n_patches), eps);
+            Q = ggml_rope_set_offset(ggml_rope_ext(ctx, ggml_rope_ext(ctx, Q, pos_x, nullptr, d_head / 2, GGML_ROPE_TYPE_NEOX, 0, 100.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), pos_y, nullptr, d_head / 2, GGML_ROPE_TYPE_NEOX, 0, 100.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), d_head / 2);
+            K = ggml_rope_set_offset(ggml_rope_ext(ctx, ggml_rope_ext(ctx, K, pos_x, nullptr, d_head / 2, GGML_ROPE_TYPE_NEOX, 0, 100.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), pos_y, nullptr, d_head / 2, GGML_ROPE_TYPE_NEOX, 0, 100.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f), d_head / 2);
+            auto* ao = ggml_reshape_2d(ctx, ggml_flash_attn_ext(ctx, ggml_permute(ctx, Q, 0, 2, 1, 3), ggml_permute(ctx, K, 0, 2, 1, 3), ggml_permute(ctx, V, 0, 2, 1, 3), nullptr, 1.0f, 0.0f, 0.0f), H, n_patches);
+            cur = ggml_add(ctx, cur, ggml_mul(ctx, ggml_rms_norm(ctx, ggml_mul_mat(ctx, ow, ao), eps), apn));
+
+            auto* ln2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* gw_t = ggml_new_tensor_2d(ctx, wtp, H, FFN);
+            auto* uw_t = ggml_new_tensor_2d(ctx, wtp, H, FFN);
+            auto* dw_t = ggml_new_tensor_2d(ctx, wtp, FFN, H);
+            auto* fpn = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* fx = ggml_mul(ctx, ggml_rms_norm(ctx, cur, eps), ln2);
+            auto* fm = ggml_mul(ctx, ggml_gelu(ctx, ggml_mul_mat(ctx, gw_t, fx)), ggml_mul_mat(ctx, uw_t, fx));
+            cur = ggml_add(ctx, cur, ggml_mul(ctx, ggml_rms_norm(ctx, ggml_mul_mat(ctx, dw_t, fm), eps), fpn));
+        }
+
+        // Pool2D (k=3) + scale(sqrt(H)) + (x - std_bias) * std_scale + weightless RMSNorm + mm_proj
+        auto* sb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        auto* ss = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        auto* mpw = ggml_new_tensor_2d(ctx, wtp, H, out_dim);
+        cur = ggml_cont_4d(ctx, ggml_transpose(ctx, cur), gw, gh, H, 1);
+        cur = ggml_pool_2d(ctx, cur, GGML_OP_POOL_AVG, 3, 3, 3, 3, 0, 0);
+        cur = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_3d(ctx, cur, (gw / 3) * (gh / 3), H, 1)));
+        cur = ggml_scale(ctx, cur, std::sqrt(static_cast<float>(H)));
+        cur = ggml_mul(ctx, ggml_sub(ctx, cur, sb), ss);
+        cur = ggml_mul_mat(ctx, mpw, ggml_rms_norm(ctx, cur, eps));
+        ggml_build_forward_expand(gf, cur);
+
+        MatchedVitGraph vit;
+        ASSERT_TRUE(match_vision_vit_graph(gf, vit));
+        ASSERT_TRUE(vit.has_patch_embed && vit.pos_embd_split_2d);
+        ASSERT_NEAR(vit.patch_in_scale, 2.0f, 1e-6f);
+        ASSERT_NEAR(vit.patch_in_bias, -1.0f, 1e-6f);
+        ASSERT_TRUE(vit.has_pool_proj && vit.pool_kernel == 3u && vit.std_bias == sb && vit.std_scale == ss);
+        ASSERT_EQ(vit.layers.size(), 2u);
+        ASSERT_EQ(vit.layers[0].head_dim, 72u);
+        ASSERT_TRUE(vit.layers[0].rope_split_2d);
+        ASSERT_EQ(vit.projection_dim, static_cast<uint32_t>(out_dim));
+
+        std::vector<VisionGraphSegment> segs;
+        ASSERT_TRUE(plan_vision_graph_segments(gf, segs));
+        ASSERT_EQ(segs.size(), 1u);
+        ggml_free(ctx);
     }
 }
 

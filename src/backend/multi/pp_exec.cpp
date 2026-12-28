@@ -82,6 +82,7 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     if (l.is_moe) {
         R(l.moe.gate_inp_w);
         R(l.moe.exp_probs_b);
+        R(l.moe.down_exps_scale);
         R(l.moe.gate_exps_w);
         R(l.moe.up_exps_w);
         R(l.moe.gate_up_exps_w);
@@ -91,6 +92,29 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
         R(l.moe.shexp_up_w);
         R(l.moe.shexp_down_w);
         R(l.moe.shexp_gate_inp_w);
+    }
+    if (l.is_parallel_dense_moe) {
+        auto& pm = l.parallel_moe;
+        R(pm.dense_pre_norm_w);
+        R(pm.dense_gate_w);
+        R(pm.dense_up_w);
+        R(pm.dense_down_w);
+        R(pm.dense_post_norm_w);
+        R(pm.moe_pre_norm_w);
+        R(pm.moe_post_norm_w);
+        R(pm.combined_post_norm_w);
+        R(pm.moe.gate_inp_w);
+        R(pm.moe.exp_probs_b);
+        R(pm.moe.down_exps_scale);
+        R(pm.moe.gate_exps_w);
+        R(pm.moe.up_exps_w);
+        R(pm.moe.gate_up_exps_w);
+        R(pm.moe.down_exps_w);
+        R(pm.moe.router_pre_norm_w);
+        R(pm.moe.shexp_gate_w);
+        R(pm.moe.shexp_up_w);
+        R(pm.moe.shexp_down_w);
+        R(pm.moe.shexp_gate_inp_w);
     }
 
     if (l.is_hc) {
@@ -147,7 +171,14 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
             }
         }
     }
-    if (l.is_moe) {
+    if (l.is_parallel_dense_moe) {
+        if (l.parallel_moe.dense_down_w) {
+            l.parallel_moe.dense_ffn_size = static_cast<uint32_t>(l.parallel_moe.dense_down_w->ne[0]);
+        }
+        if (l.parallel_moe.moe.down_exps_w) {
+            l.parallel_moe.moe.ffn_exp_size = static_cast<uint32_t>(l.parallel_moe.moe.down_exps_w->ne[0]);
+        }
+    } else if (l.is_moe) {
         if (l.moe.down_exps_w) {
             l.moe.ffn_exp_size = static_cast<uint32_t>(l.moe.down_exps_w->ne[0]);
         }
@@ -1158,7 +1189,8 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         return execute_multi_pp_hc(ctx, *group, g, stage_g);
     }
 
-    const bool is_multidomain = !g.has_moe && !g.has_hc && is_multidomain_llm(g);
+    const bool is_pmoe = g.has_parallel_dense_moe;
+    const bool is_multidomain = !g.has_hc && (is_pmoe || (!g.has_moe && is_multidomain_llm(g)));
     const bool use_c2c = env_flag("CV84X6_PP_C2C") && n_ranks == 2u && group->c2c_allreduce_ready() &&
                          !ctx.multi_link.force_host_xfer();
     const bool use_split_pool = !env_flag("CV84X6_NO_PP_SPLIT_POOL");
@@ -1190,7 +1222,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             if (r > 0u) {
                 sc.host_outids_buf = ctx.host_outids_buf;
             }
-            ggml_status st = stage_g[r].has_moe
+            ggml_status st = (stage_g[r].has_moe && !stage_g[r].has_parallel_dense_moe)
                                  ? execute_matched_moe_llm_graph(sc, stage_g[r])
                                  : (is_multidomain
                                         ? execute_matched_multidomain_llm_graph(sc, stage_g[r])
@@ -1209,7 +1241,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         if (g.has_gated_ple || g.prune_ids != nullptr || g.inp_prune_keep != nullptr) {
             return GGML_STATUS_FAILED;
         }
-        const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, /*is_moe=*/false, /*inter_ubatch_async=*/false, n_ranks);
+        const uint32_t chunk_cap = choose_pp_micro_chunk(g.M, /*is_moe=*/is_pmoe, /*inter_ubatch_async=*/false, n_ranks);
         std::vector<std::unique_ptr<MultiDomainRequest>> md_stages(n_ranks);
         auto clear_md_flags = [&]() {
             for (size_t r = 0; r < n_ranks; ++r) {
@@ -1311,12 +1343,28 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             ctx.multi_sub_ctxs[r]->ensure_ion(ctx.multi_sub_ctxs[r]->stage_in_ion, max_handoff_bytes);
         }
 
+        std::vector<std::vector<float>> stage_router_bufs(n_ranks);
+        std::vector<MultiCoreCmdBuffer> stage_moe_cmds;
+        if (is_pmoe) {
+            stage_moe_cmds.reserve(n_ranks);
+            for (size_t r = 0; r < n_ranks; ++r) {
+                stage_moe_cmds.emplace_back(md_stages[r]->rt->topology());
+            }
+        }
+
         const size_t K = chunks.size();
         try {
             for (size_t step = 0; step < K + n_ranks - 1u; ++step) {
                 group->parallel_run([&](size_t r) {
                     if (step < r || step - r >= K) return;
-                    run_multidomain_pp_stage_chunk(*md_stages[r], chunks[step - r], eff_cap, stage_shared_bkts[r]);
+                    const auto& ck = chunks[step - r];
+                    if (is_pmoe) {
+                        md_stages[r]->run_pmoe_prefill_chunk(ck.tok_list, ck.c0, ck.tps, eff_cap,
+                                                             /*allow_lru=*/true, stage_router_bufs[r],
+                                                             stage_moe_cmds[r]);
+                    } else {
+                        run_multidomain_pp_stage_chunk(*md_stages[r], ck, eff_cap, stage_shared_bkts[r]);
+                    }
                 });
                 for (size_t r = n_ranks - 1u; r >= 1u; --r) {
                     if (step < (r - 1u) || step - (r - 1u) >= K) continue;

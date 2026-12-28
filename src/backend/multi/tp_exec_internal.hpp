@@ -302,6 +302,12 @@ ggml_status execute_tp_multidomain(BackendContext& ctx,
                                    const std::vector<MatchedLlmGraph>& rank_g,
                                    bool ffn_only);
 
+ggml_status execute_tp_pmoe(BackendContext& ctx,
+                            MultiDeviceGroup& group,
+                            const MatchedLlmGraph& g,
+                            const std::vector<MatchedLlmGraph>& rank_g,
+                            bool ffn_only);
+
 #endif
 
 } // namespace cv84x6::backend

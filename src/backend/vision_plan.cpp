@@ -1,4 +1,5 @@
 #include "vision_request.hpp"
+#include "workers.hpp"
 
 namespace cv84x6::backend {
 
@@ -51,6 +52,12 @@ uint8_t VitRequest::vit_w_tag(const ggml_tensor* t) const {
 uint64_t VitRequest::vit_w_off(const ggml_tensor* t) const {
     const uint64_t src = wbuf->offset_of(t);
     return t->type == GGML_TYPE_F16 ? vit_parts[vit_indices.at(src)].dest : src;
+}
+
+const RepackedTensorInfo* VitRequest::find_vit_dq2(const ggml_tensor* t) const {
+    if (!t || !ggml_is_quantized(t->type)) return nullptr;
+    auto it = vit_dq2.find(wbuf->offset_of(t));
+    return it != vit_dq2.end() ? &it->second : nullptr;
 }
 
 VitLayout VitRequest::scratch_layout() const {
@@ -145,88 +152,112 @@ void VitRequest::lookup_plan() {
             cmds.push_back(std::move(prolog));
         }
 
-        std::vector<std::pair<VitTemplateKey, MultiCoreCmdBuffer>> vit_templates;
-        for (size_t i = 0; i < g.layers.size(); ++i) {
-            const auto& l = g.layers[i];
-            const bool need_start = (!g.has_patch_embed && i == 0u);
-            const bool custom_block = l.is_rmsnorm || l.is_glu_ffn || l.q_norm_w != nullptr ||
-                                      l.has_v_norm || l.rope_split_2d ||
-                                      l.attn_post_norm_w != nullptr || l.ffn_post_norm_w != nullptr ||
-                                      l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
-                                      l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() ||
-                                      l.down_clamp.any();
-            if (!ctx.opt_vit_template || custom_block) {
-                cmds.push_back(build_vit_block_cmd(layout, l, /*as_template=*/false, need_start));
-                continue;
-            }
-            VitTemplateKey tk;
-            tk.ffn_size = l.ffn_size;
-            tk.ln1_eps = l.ln1_eps;
-            tk.ln2_eps = l.ln2_eps;
-            tk.attn_scale = l.attn_scale;
-            tk.has_rope = l.has_rope;
-            tk.separate_qkv = l.separate_qkv;
-            tk.has_ln1_b = (l.ln1_b != nullptr);
-            tk.has_qkv_b = (l.qkv_b != nullptr);
-            tk.has_q_b = (l.q_b != nullptr);
-            tk.has_k_b = (l.k_b != nullptr);
-            tk.has_v_b = (l.v_b != nullptr);
-            tk.has_o_b = (l.o_b != nullptr);
-            tk.has_ln2_b = (l.ln2_b != nullptr);
-            tk.has_fc1_b = (l.fc1_b != nullptr);
-            tk.has_fc2_b = (l.fc2_b != nullptr);
-            tk.fc1_gelu_erf = l.fc1_gelu_erf;
-            tk.qkv_tag = l.qkv_w ? vit_w_tag(l.qkv_w) : 0u;
-            tk.q_tag = l.q_w ? vit_w_tag(l.q_w) : 0u;
-            tk.k_tag = l.k_w ? vit_w_tag(l.k_w) : 0u;
-            tk.v_tag = l.v_w ? vit_w_tag(l.v_w) : 0u;
-            tk.o_tag = vit_w_tag(l.o_w);
-            tk.fc1_tag = vit_w_tag(l.fc1_w);
-            tk.fc2_tag = vit_w_tag(l.fc2_w);
+        auto is_custom_block = [&](const MatchedVitLayer& l) -> bool {
+            return !ctx.opt_vit_template || l.is_rmsnorm || l.is_glu_ffn || l.q_norm_w != nullptr ||
+                   l.has_v_norm || l.rope_split_2d ||
+                   l.attn_post_norm_w != nullptr || l.ffn_post_norm_w != nullptr ||
+                   l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
+                   l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() ||
+                   l.down_clamp.any() || !vit_dq2.empty();
+        };
 
-            if (need_start) {
-                cmds.push_back(build_vit_block_cmd(layout, l, /*as_template=*/false, /*emit_start_barrier=*/true));
-                continue;
+        bool all_custom = true;
+        for (const auto& l : g.layers) {
+            if (!is_custom_block(l)) {
+                all_custom = false;
+                break;
             }
-            const MultiCoreCmdBuffer* tmpl = nullptr;
-            for (const auto& kv : vit_templates) {
-                if (kv.first == tk) {
-                    tmpl = &kv.second;
-                    break;
-                }
-            }
-            if (!tmpl) {
-                vit_templates.emplace_back(tk, build_vit_block_cmd(layout, l, /*as_template=*/true, /*emit_start_barrier=*/false));
-                tmpl = &vit_templates.back().second;
-            }
-            MultiCoreCmdBuffer cmd = *tmpl;
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln1_w), kVitSlotLn1W);
-            if (l.ln1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln1_b), kVitSlotLn1B);
-            if (l.separate_qkv) {
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.q_w), vit_w_off(l.q_w), kVitSlotQW);
-                if (l.q_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.q_b), kVitSlotQB);
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.k_w), vit_w_off(l.k_w), kVitSlotKW);
-                if (l.k_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.k_b), kVitSlotKB);
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.v_w), vit_w_off(l.v_w), kVitSlotVW);
-                if (l.v_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.v_b), kVitSlotVB);
-            } else {
-                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.qkv_w), vit_w_off(l.qkv_w), kVitSlotQkvW);
-                if (l.qkv_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.qkv_b), kVitSlotQkvB);
-            }
-            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.o_w), vit_w_off(l.o_w), kVitSlotOW);
-            if (l.o_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.o_b), kVitSlotOB);
-            cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln2_w), kVitSlotLn2W);
-            if (l.ln2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln2_b), kVitSlotLn2B);
-            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc1_w), vit_w_off(l.fc1_w), kVitSlotFc1W);
-            if (l.fc1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc1_b), kVitSlotFc1B);
-            cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc2_w), vit_w_off(l.fc2_w), kVitSlotFc2W);
-            if (l.fc2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc2_b), kVitSlotFc2B);
-            cmds.push_back(std::move(cmd));
         }
 
-        // Optional Post-LN + 2x2 Spatial Merger group (previous ViT block ended with all-cores barrier)
-        if (g.has_post_ln || g.has_merger) {
+        if (all_custom && g.layers.size() >= 2u) {
+            // Parallelize non-template block JIT compilation across worker threads!
+            std::vector<MultiCoreCmdBuffer> layer_cmds(g.layers.size());
+            g_thread_pool().parallel_for(g.layers.size(), 1u, [&](size_t b, size_t e) {
+                for (size_t i = b; i < e; ++i) {
+                    const bool need_start = (!g.has_patch_embed && i == 0u);
+                    layer_cmds[i] = build_vit_block_cmd(layout, g.layers[i], /*as_template=*/false, need_start);
+                }
+            });
+            for (auto& lc : layer_cmds) cmds.push_back(std::move(lc));
+        } else {
+            std::vector<std::pair<VitTemplateKey, MultiCoreCmdBuffer>> vit_templates;
+            for (size_t i = 0; i < g.layers.size(); ++i) {
+                const auto& l = g.layers[i];
+                const bool need_start = (!g.has_patch_embed && i == 0u);
+                if (is_custom_block(l)) {
+                    cmds.push_back(build_vit_block_cmd(layout, l, /*as_template=*/false, need_start));
+                    continue;
+                }
+                VitTemplateKey tk;
+                tk.ffn_size = l.ffn_size;
+                tk.ln1_eps = l.ln1_eps;
+                tk.ln2_eps = l.ln2_eps;
+                tk.attn_scale = l.attn_scale;
+                tk.has_rope = l.has_rope;
+                tk.separate_qkv = l.separate_qkv;
+                tk.has_ln1_b = (l.ln1_b != nullptr);
+                tk.has_qkv_b = (l.qkv_b != nullptr);
+                tk.has_q_b = (l.q_b != nullptr);
+                tk.has_k_b = (l.k_b != nullptr);
+                tk.has_v_b = (l.v_b != nullptr);
+                tk.has_o_b = (l.o_b != nullptr);
+                tk.has_ln2_b = (l.ln2_b != nullptr);
+                tk.has_fc1_b = (l.fc1_b != nullptr);
+                tk.has_fc2_b = (l.fc2_b != nullptr);
+                tk.fc1_gelu_erf = l.fc1_gelu_erf;
+                tk.qkv_tag = l.qkv_w ? vit_w_tag(l.qkv_w) : 0u;
+                tk.q_tag = l.q_w ? vit_w_tag(l.q_w) : 0u;
+                tk.k_tag = l.k_w ? vit_w_tag(l.k_w) : 0u;
+                tk.v_tag = l.v_w ? vit_w_tag(l.v_w) : 0u;
+                tk.o_tag = vit_w_tag(l.o_w);
+                tk.fc1_tag = vit_w_tag(l.fc1_w);
+                tk.fc2_tag = vit_w_tag(l.fc2_w);
+
+                if (need_start) {
+                    cmds.push_back(build_vit_block_cmd(layout, l, /*as_template=*/false, /*emit_start_barrier=*/true));
+                    continue;
+                }
+                const MultiCoreCmdBuffer* tmpl = nullptr;
+                for (const auto& kv : vit_templates) {
+                    if (kv.first == tk) {
+                        tmpl = &kv.second;
+                        break;
+                    }
+                }
+                if (!tmpl) {
+                    vit_templates.emplace_back(tk, build_vit_block_cmd(layout, l, /*as_template=*/true, /*emit_start_barrier=*/false));
+                    tmpl = &vit_templates.back().second;
+                }
+                MultiCoreCmdBuffer cmd = *tmpl;
+                cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln1_w), kVitSlotLn1W);
+                if (l.ln1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln1_b), kVitSlotLn1B);
+                if (l.separate_qkv) {
+                    cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.q_w), vit_w_off(l.q_w), kVitSlotQW);
+                    if (l.q_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.q_b), kVitSlotQB);
+                    cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.k_w), vit_w_off(l.k_w), kVitSlotKW);
+                    if (l.k_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.k_b), kVitSlotKB);
+                    cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.v_w), vit_w_off(l.v_w), kVitSlotVW);
+                    if (l.v_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.v_b), kVitSlotVB);
+                } else {
+                    cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.qkv_w), vit_w_off(l.qkv_w), kVitSlotQkvW);
+                    if (l.qkv_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.qkv_b), kVitSlotQkvB);
+                }
+                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.o_w), vit_w_off(l.o_w), kVitSlotOW);
+                if (l.o_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.o_b), kVitSlotOB);
+                cmd.patch_addresses(PatchRole::Weight, kTagLayerWeights, wbuf->offset_of(l.ln2_w), kVitSlotLn2W);
+                if (l.ln2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.ln2_b), kVitSlotLn2B);
+                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc1_w), vit_w_off(l.fc1_w), kVitSlotFc1W);
+                if (l.fc1_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc1_b), kVitSlotFc1B);
+                cmd.patch_addresses(PatchRole::Weight, vit_w_tag(l.fc2_w), vit_w_off(l.fc2_w), kVitSlotFc2W);
+                if (l.fc2_b) cmd.patch_addresses(PatchRole::Bias, kTagLayerWeights, wbuf->offset_of(l.fc2_b), kVitSlotFc2B);
+                cmds.push_back(std::move(cmd));
+            }
+        }
+
+        // Optional Post-LN + 2x2 Spatial Merger OR Spatial AvgPool2D + RMSNorm + Projection tail
+        if (g.has_post_ln || g.has_merger || g.has_pool_proj) {
             MultiCoreCmdBuffer tail(rt->topology());
+            uint16_t tmsg = 0x19;
             uint64_t cur_off = layout.off_hidden;
             if (g.has_post_ln) {
                 LayerNormConfig ln;
@@ -245,47 +276,55 @@ void VitRequest::lookup_plan() {
                 ln.weight_role = PatchRole::None;
                 ln.bias_role = PatchRole::None;
                 ln.emit_end_barrier = true;
-                ln.barrier_msg_id = 0x19;
+                ln.barrier_msg_id = tmsg++;
                 emit_layernorm_4core(tail, ln);
                 cur_off = layout.off_norm;
             }
             if (g.has_merger) {
                 const uint32_t merge_in_dim = H * g.merge_factor;
                 const uint32_t merge_mid_dim = static_cast<uint32_t>(g.mm0_w->ne[1]);
-                Bf16MatMulConfig m0;
-                m0.M = out_tokens;
-                m0.K = merge_in_dim;
-                m0.N = merge_mid_dim;
-                m0.tag_input = kTagActNeuron;
-                m0.offset_input = cur_off;
-                m0.tag_output = kTagActNeuron;
-                m0.offset_output = layout.off_merge_h;
-                m0.tag_weight = vit_w_tag(g.mm0_w);
-                m0.offset_weight = vit_w_off(g.mm0_w);
-                m0.has_bias = (g.mm0_b != nullptr);
-                m0.tag_bias = kTagLayerWeights;
-                m0.offset_bias = g.mm0_b ? wbuf->offset_of(g.mm0_b) : 0ULL;
-                m0.post_act = g.mm0_gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh;
-                m0.emit_barriers = false;
-                emit_bf16_matmul_4core(tail, m0);
-                tail.emit_all_cores_barrier(0x1A);
+                MatchedVitClamp no_clamp;
+                emit_vit_linear(tail, out_tokens, merge_in_dim, merge_mid_dim,
+                                cur_off, kTagActNeuron, layout.off_merge_h,
+                                g.mm0_w, g.mm0_b, no_clamp,
+                                g.mm0_gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh,
+                                false, 0ULL, false, 0u, 0u, true, tmsg);
+                tail.emit_all_cores_barrier(tmsg++);
 
-                Bf16MatMulConfig m1;
-                m1.M = out_tokens;
-                m1.K = merge_mid_dim;
-                m1.N = g.projection_dim;
-                m1.tag_input = kTagActNeuron;
-                m1.offset_input = layout.off_merge_h;
-                m1.tag_output = kTagLogitsOut;
-                m1.offset_output = 0;
-                m1.tag_weight = vit_w_tag(g.mm1_w);
-                m1.offset_weight = vit_w_off(g.mm1_w);
-                m1.has_bias = (g.mm1_b != nullptr);
-                m1.tag_bias = kTagLayerWeights;
-                m1.offset_bias = g.mm1_b ? wbuf->offset_of(g.mm1_b) : 0ULL;
-                m1.emit_barriers = false;
-                emit_bf16_matmul_4core(tail, m1);
-                tail.emit_all_cores_barrier(0x1B);
+                emit_vit_linear(tail, out_tokens, merge_mid_dim, g.projection_dim,
+                                layout.off_merge_h, kTagLogitsOut, 0ULL,
+                                g.mm1_w, g.mm1_b, no_clamp, MatMulPostAct::None,
+                                false, 0ULL, false, 0u, 0u, true, tmsg);
+                tail.emit_all_cores_barrier(tmsg++);
+            } else if (g.has_pool_proj) {
+                VitSpatialAvgPoolNormConfig pc;
+                pc.grid_w = g.pool_grid_w;
+                pc.grid_h = g.pool_grid_h;
+                pc.kernel = g.pool_kernel;
+                pc.hidden = H;
+                pc.post_scale = g.pool_scale;
+                pc.has_std_affine = (g.std_bias != nullptr && g.std_scale != nullptr);
+                pc.has_rms_norm = g.pool_rms_norm;
+                pc.rms_eps = g.pool_rms_eps;
+                pc.has_out_clamp = g.mm_proj_clamp.has_in;
+                pc.out_clamp_min = g.mm_proj_clamp.in_min;
+                pc.out_clamp_max = g.mm_proj_clamp.in_max;
+                pc.tag_input = kTagActNeuron;
+                pc.offset_input = cur_off;
+                pc.tag_output = kTagActNeuron;
+                pc.offset_output = layout.off_norm;
+                pc.tag_params = kTagLayerWeights;
+                pc.offset_std_bias = g.std_bias ? wbuf->offset_of(g.std_bias) : 0ULL;
+                pc.offset_std_scale = g.std_scale ? wbuf->offset_of(g.std_scale) : 0ULL;
+                pc.emit_end_barrier = true;
+                pc.barrier_msg_id = tmsg++;
+                emit_vit_spatial_avg_pool_norm_4core(tail, pc);
+
+                emit_vit_linear(tail, out_tokens, H, g.projection_dim,
+                                layout.off_norm, kTagLogitsOut, 0ULL,
+                                g.mm_proj_w, g.mm_proj_b, g.mm_proj_clamp, MatMulPostAct::None,
+                                false, 0ULL, false, 0u, 0u, /*skip_in_clamp=*/true, tmsg);
+                tail.emit_all_cores_barrier(tmsg++);
             }
             tail.finalize();
             cmds.push_back(std::move(tail));

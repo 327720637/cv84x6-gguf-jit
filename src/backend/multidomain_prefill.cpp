@@ -52,7 +52,9 @@ ggml_status MultiDomainRequest::prefill() {
 
 void MultiDomainRequest::prefill_prefix() {
     // Segment 1: layers [0 .. seg1_end) on all g.M input tokens (chunked)
-    const uint32_t chunk_cap = all_unified_kv ? 256u : std::max<uint32_t>(1u, 256u / graph_fa_streams);
+    const uint32_t env_cap = static_cast<uint32_t>(std::max(0, env_int("CV84X6_MD_PREFILL_CHUNK", 0)));
+    const uint32_t base_cap = (env_cap > 0u) ? env_cap : 512u;
+    const uint32_t chunk_cap = all_unified_kv ? base_cap : std::max<uint32_t>(1u, base_cap / graph_fa_streams);
     const uint32_t total_steps = all_unified_kv ? g.M : (g.M / graph_fa_streams);
     for (uint32_t c0 = 0; c0 < total_steps; c0 += chunk_cap) {
         const uint32_t cur_tps = std::min(chunk_cap, total_steps - c0);
@@ -254,7 +256,9 @@ void MultiDomainRequest::prefill_prefix() {
 void MultiDomainRequest::prefill_suffix() {
     const uint32_t seg2_streams = all_unified_kv ? 1u : graph_fa_streams;
     const uint32_t seg2_tps_total = post_prune_M / seg2_streams;
-    const uint32_t seg2_cap = all_unified_kv ? 256u : std::max<uint32_t>(1u, 256u / seg2_streams);
+    const uint32_t env_cap = static_cast<uint32_t>(std::max(0, env_int("CV84X6_MD_PREFILL_CHUNK", 0)));
+    const uint32_t base_cap = (env_cap > 0u) ? env_cap : 512u;
+    const uint32_t seg2_cap = all_unified_kv ? base_cap : std::max<uint32_t>(1u, base_cap / seg2_streams);
     std::vector<uint16_t> seg2_out_bf16(static_cast<size_t>(post_prune_M) * g.hidden_size, 0);
 
     for (uint32_t p0 = 0; p0 < seg2_tps_total; p0 += seg2_cap) {

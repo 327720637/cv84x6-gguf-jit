@@ -583,4 +583,39 @@ TEST_CASE(uneven_vocab_16_aligned_colsplit_and_bias) {
     ASSERT_TRUE(!is_aligned_shardable(48, 4u, 16u));
 }
 
+TEST_CASE(uneven_64_aligned_pmoe_ffn_and_experts_tp2_tp4) {
+    // Odd-multiple-of-64 FFN=2112 (33*64) and MoE ef=704 (11*64, Q5_0/Q5_1 down_exps + Q4_K gate_up_exps)
+    const int64_t ne_dense_up[4] = {2816, 2112, 1, 1};
+    const int64_t ne_dense_dn[4] = {2112, 2816, 1, 1};
+    const int64_t ne_exp_gu[4]   = {2816, 1408, 128, 1};
+    const int64_t ne_exp_dn[4]   = {704, 2816, 128, 1};
+
+    for (uint32_t nr : {2u, 4u}) {
+        ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate.weight", GGML_TYPE_Q8_0, ne_dense_up, nr, false, true) ==
+                    TensorShardKind::ColSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_up.weight", GGML_TYPE_Q8_0, ne_dense_up, nr, false, true) ==
+                    TensorShardKind::ColSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q8_0, ne_dense_dn, nr, false, true) ==
+                    TensorShardKind::RowSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_up_exps.weight", GGML_TYPE_Q4_K, ne_exp_gu, nr, false, true) ==
+                    TensorShardKind::GateUpExpsSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q5_0, ne_exp_dn, nr, false, true) ==
+                    TensorShardKind::RowSplit);
+        ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_Q5_1, ne_exp_dn, nr, false, true) ==
+                    TensorShardKind::RowSplit);
+    }
+
+    // Exact 64-aligned uneven partition math:
+    // TP=2: 2112 -> [1088, 1024], 704 -> [384, 320]
+    ASSERT_EQ(aligned_shard_len(2112u, 2u, 0u, 64u), 1088u);
+    ASSERT_EQ(aligned_shard_len(2112u, 2u, 1u, 64u), 1024u);
+    ASSERT_EQ(aligned_shard_len(704u, 2u, 0u, 64u), 384u);
+    ASSERT_EQ(aligned_shard_len(704u, 2u, 1u, 64u), 320u);
+    // TP=4: 2112 -> [576, 512, 512, 512], 704 -> [192, 192, 192, 128]
+    ASSERT_EQ(aligned_shard_len(2112u, 4u, 0u, 64u), 576u);
+    ASSERT_EQ(aligned_shard_len(2112u, 4u, 1u, 64u), 512u);
+    ASSERT_EQ(aligned_shard_len(704u, 4u, 0u, 64u), 192u);
+    ASSERT_EQ(aligned_shard_len(704u, 4u, 3u, 64u), 128u);
+}
+
 int main() { return test_fw::run_all("multi-chip sharding"); }

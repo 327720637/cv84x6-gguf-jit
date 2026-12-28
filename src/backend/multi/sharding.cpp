@@ -72,8 +72,12 @@ void compute_rank_ne_local(const MultiTensorPlacement& pl,
         case TensorShardKind::GdnConvSplit:
         case TensorShardKind::GdnQkvZSplit:
         case TensorShardKind::GdnBetaAlphaSplit:
-        case TensorShardKind::GateUpExpsSplit:
             ne_local[1] = pl.rec.ne[1] / static_cast<int64_t>(n_ranks);
+            break;
+        case TensorShardKind::GateUpExpsSplit:
+            ne_local[1] = 2 * static_cast<int64_t>(
+                aligned_shard_len(static_cast<uint32_t>(pl.rec.ne[1] / 2),
+                                  static_cast<uint32_t>(n_ranks), static_cast<uint32_t>(rank), pl.split_align));
             break;
         case TensorShardKind::GdnHead1dSplit:
             ne_local[0] = static_cast<int64_t>(
@@ -83,6 +87,10 @@ void compute_rank_ne_local(const MultiTensorPlacement& pl,
             ne_local[0] = pl.rec.ne[0] / static_cast<int64_t>(n_slices);
             break;
         case TensorShardKind::RowSplit:
+            ne_local[0] = static_cast<int64_t>(
+                aligned_shard_len(static_cast<uint32_t>(pl.rec.ne[0]),
+                                  static_cast<uint32_t>(n_ranks), static_cast<uint32_t>(rank), pl.split_align));
+            break;
         case TensorShardKind::GdnStateSplit:
             ne_local[0] = pl.rec.ne[0] / static_cast<int64_t>(n_ranks);
             break;
@@ -448,6 +456,16 @@ void MultiBufferState::finalize_layout() {
             if ((pl.kind == TensorShardKind::ColSplit || pl.kind == TensorShardKind::GdnHead1dSplit) &&
                 (rec.name == "output.weight" || rec.name == "output.bias" || rec.name == "token_embd.weight")) {
                 pl.split_align = 16u;
+            } else if ((pl.kind == TensorShardKind::ColSplit &&
+                        (ends_with(rec.name, ".ffn_gate.weight") || ends_with(rec.name, ".ffn_up.weight") ||
+                         ends_with(rec.name, ".ffn_gate_exps.weight") || ends_with(rec.name, ".ffn_up_exps.weight") ||
+                         ends_with(rec.name, ".ffn_gate_shexp.weight") || ends_with(rec.name, ".ffn_up_shexp.weight"))) ||
+                       pl.kind == TensorShardKind::GateUpExpsSplit ||
+                       (pl.kind == TensorShardKind::RowSplit &&
+                        (ends_with(rec.name, ".ffn_down.weight") || ends_with(rec.name, ".ffn_down_exps.weight") ||
+                         ends_with(rec.name, ".ffn_down_shexp.weight")) &&
+                        is_aligned_shardable(rec.ne[0], static_cast<uint32_t>(n_ranks), 64u))) {
+                pl.split_align = 64u;
             }
             for (size_t r = 0; r < n_ranks; ++r) {
                 int64_t ne_local[4];
@@ -658,14 +676,17 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
             }
         } else {
             // 3D MoE [K, N, E]: slice N_r rows per expert into one bounded temp buffer per rank
-            const uint32_t N_r = N / n_slices;
             const size_t exp_src_b = static_cast<size_t>(N) * row_b;
-            const size_t exp_dst_b = static_cast<size_t>(N_r) * row_b;
-            std::vector<uint8_t> tmp(static_cast<size_t>(E) * exp_dst_b);
+            std::vector<uint8_t> tmp;
             for (size_t r = 0; r < n_ranks; ++r) {
+                const uint32_t row_off = aligned_shard_offset(N, n_slices, static_cast<uint32_t>(r), pl->split_align);
+                const uint32_t N_r = aligned_shard_len(N, n_slices, static_cast<uint32_t>(r), pl->split_align);
+                const size_t exp_dst_b = static_cast<size_t>(N_r) * row_b;
+                const size_t src_off_b = static_cast<size_t>(row_off) * row_b;
+                tmp.resize(static_cast<size_t>(E) * exp_dst_b);
                 for (uint32_t e = 0; e < E; ++e) {
                     std::memcpy(tmp.data() + static_cast<size_t>(e) * exp_dst_b,
-                                raw + static_cast<size_t>(e) * exp_src_b + r * exp_dst_b,
+                                raw + static_cast<size_t>(e) * exp_src_b + src_off_b,
                                 exp_dst_b);
                 }
                 auto* rbuf = rank_bufs[r].get();
@@ -681,8 +702,10 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     }
 
     if (pl->kind == TensorShardKind::RowSplit) {
-        const uint32_t K_r = K / static_cast<uint32_t>(n_ranks);
-        if ((K_r % blck) != 0) {
+        const bool is_equal = (K % static_cast<uint32_t>(n_ranks)) == 0 &&
+                              ((K / static_cast<uint32_t>(n_ranks)) % pl->split_align) == 0;
+        const uint32_t K_r0 = aligned_shard_len(K, static_cast<uint32_t>(n_ranks), 0u, pl->split_align);
+        if (is_equal && (K_r0 % blck) != 0) {
             // Sub-superblock K-quant RowSplit: unpack full rows once to single-plane DQ2
             // (W4-g32 for Q4_K/IQ3_S, lossless W8-g32 for Q5_K/Q6_K) and slice per rank.
             std::vector<BufferContext*> rbufs(n_ranks);
@@ -695,11 +718,16 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
             return true;
         }
         const size_t exp_src_b = static_cast<size_t>(N) * row_b;
-        const size_t dst_row_b = (static_cast<size_t>(K_r) / blck) * tsz;
-        const size_t exp_dst_b = static_cast<size_t>(N) * dst_row_b;
-        std::vector<uint8_t> tmp(static_cast<size_t>(E) * exp_dst_b);
+        std::vector<uint8_t> tmp;
         std::vector<uint8_t> exp_tmp;
         for (size_t r = 0; r < n_ranks; ++r) {
+            const uint32_t k_start = aligned_shard_offset(K, static_cast<uint32_t>(n_ranks),
+                                                          static_cast<uint32_t>(r), pl->split_align);
+            const uint32_t K_r = aligned_shard_len(K, static_cast<uint32_t>(n_ranks),
+                                                   static_cast<uint32_t>(r), pl->split_align);
+            const size_t dst_row_b = (static_cast<size_t>(K_r) / blck) * tsz;
+            const size_t exp_dst_b = static_cast<size_t>(N) * dst_row_b;
+            tmp.resize(static_cast<size_t>(E) * exp_dst_b);
             if (pl->gdn_ratio > 1u && E == 1u) {
                 // GDN ssm_out tiled RowSplit: K = ratio * k_dim; rank r gathers rep*k_dim + r*k_dim_r
                 const uint32_t ratio = pl->gdn_ratio;
@@ -716,7 +744,6 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
                     }
                 }
             } else {
-                const uint32_t k_start = static_cast<uint32_t>(r) * K_r;
                 for (uint32_t e = 0; e < E; ++e) {
                     extract_row_k_slice(raw + static_cast<size_t>(e) * exp_src_b,
                                         pl->rec.type, K, N, k_start, K_r, exp_tmp);
@@ -772,17 +799,22 @@ bool MultiBufferState::set_tensor(const ggml_tensor* t,
     if (pl->kind == TensorShardKind::GateUpExpsSplit) {
         // 3D merged MoE [K, 2 * ffn_exp, E]: split both gate and up halves per expert across ranks
         const uint32_t half_N = N / 2u;
-        const uint32_t half_N_r = half_N / static_cast<uint32_t>(n_ranks);
         const size_t exp_src_b = static_cast<size_t>(N) * row_b;
-        const size_t half_dst_b = static_cast<size_t>(half_N_r) * row_b;
-        const size_t exp_dst_b = 2u * half_dst_b;
-        std::vector<uint8_t> tmp(static_cast<size_t>(E) * exp_dst_b);
+        std::vector<uint8_t> tmp;
         for (size_t r = 0; r < n_ranks; ++r) {
+            const uint32_t half_off = aligned_shard_offset(half_N, static_cast<uint32_t>(n_ranks),
+                                                           static_cast<uint32_t>(r), pl->split_align);
+            const uint32_t half_N_r = aligned_shard_len(half_N, static_cast<uint32_t>(n_ranks),
+                                                        static_cast<uint32_t>(r), pl->split_align);
+            const size_t half_off_b = static_cast<size_t>(half_off) * row_b;
+            const size_t half_dst_b = static_cast<size_t>(half_N_r) * row_b;
+            const size_t exp_dst_b = 2u * half_dst_b;
+            tmp.resize(static_cast<size_t>(E) * exp_dst_b);
             for (uint32_t e = 0; e < E; ++e) {
                 const uint8_t* esrc = raw + static_cast<size_t>(e) * exp_src_b;
                 uint8_t* edst = tmp.data() + static_cast<size_t>(e) * exp_dst_b;
-                std::memcpy(edst, esrc + r * half_dst_b, half_dst_b);
-                std::memcpy(edst + half_dst_b, esrc + static_cast<size_t>(half_N) * row_b + r * half_dst_b, half_dst_b);
+                std::memcpy(edst, esrc + half_off_b, half_dst_b);
+                std::memcpy(edst + half_dst_b, esrc + static_cast<size_t>(half_N) * row_b + half_off_b, half_dst_b);
             }
             auto* rbuf = rank_bufs[r].get();
             ggml_tensor* rview = const_cast<ggml_tensor*>(&pl->rank_views[r]);

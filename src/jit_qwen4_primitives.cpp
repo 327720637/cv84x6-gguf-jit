@@ -934,7 +934,7 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
                                                               cfg.down_bits, false,
                                                               lmem.w_lo[buf], lmem.whi_lo[buf],
                                                               lmem.u8q, lmem.q_lo[buf], lmem.dq,
-                                                              cfg.down_sym_zp);
+                                                              cfg.down_sym_zp, false, hc_dim);
                                 st.emit_mm2(make_mm2(Mm2EuType::NT, tm, ll, ll, chosen_tk,
                                                      lmem.x[buf], lmem.dq,
                                                      (k_idx == 0u) ? lmem.y_lo : lmem.part_f,
@@ -949,7 +949,7 @@ uint32_t emit_hc_mix_4core(MultiCoreCmdBuffer& cmd_buf, const HcMixConfig& cfg) 
                                                               cfg.inject_bits, false,
                                                               lmem.w_inj[buf], lmem.whi_inj[buf],
                                                               lmem.u8q, lmem.q_inj[buf], lmem.dq,
-                                                              cfg.inject_sym_zp);
+                                                              cfg.inject_sym_zp, false, hc_dim);
                                 st.emit_mm2(make_mm2(Mm2EuType::NT, tm, sl, sl, chosen_tk,
                                                      lmem.x[buf], lmem.dq,
                                                      (k_idx == 0u) ? lmem.y_inj : lmem.part_f,

@@ -385,17 +385,43 @@ TEST_CASE(test_w5_and_w6_compact_split_plane_jit_and_patching) {
         }
     }
 
-    // Reject K not divisible by 128 for W5/W6
-    for (uint32_t bits : {5u, 6u}) {
-        bool threw = false;
+    // W5 Block32 supports any K % 32 == 0 (e.g. K=64, K=704 with optional 2B sym scale)
+    for (uint32_t K : {64u, 352u, 704u}) {
+        for (uint16_t zp : {uint16_t(0u), kSymZpQ5_0}) {
+            for (uint32_t M : {1u, 8u, 32u}) {
+                Dq2MatMulConfig cfg;
+                cfg.M = M;
+                cfg.K = K;
+                cfg.N = 256u;
+                cfg.group_size = 32u;
+                cfg.weight_bits = 5u;
+                cfg.sym_zp_bf16 = zp;
+                verify_config(cfg);
+            }
+        }
+    }
+
+    // Reject K not divisible by 128 for W6, or K not divisible by 32 for W5
+    {
+        bool threw_w6 = false;
         try {
             Dq2MatMulConfig bad;
-            bad.M = 1; bad.K = 64; bad.N = 256; bad.weight_bits = bits;
+            bad.M = 1; bad.K = 64; bad.N = 256; bad.weight_bits = 6u;
             (void)plan_dq2_matmul_tiling(bad);
         } catch (const std::invalid_argument&) {
-            threw = true;
+            threw_w6 = true;
         }
-        ASSERT_TRUE(threw);
+        ASSERT_TRUE(threw_w6);
+
+        bool threw_w5 = false;
+        try {
+            Dq2MatMulConfig bad;
+            bad.M = 1; bad.K = 48; bad.N = 256; bad.weight_bits = 5u;
+            (void)plan_dq2_matmul_tiling(bad);
+        } catch (const std::invalid_argument&) {
+            threw_w5 = true;
+        }
+        ASSERT_TRUE(threw_w5);
     }
 }
 

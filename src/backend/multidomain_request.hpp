@@ -99,7 +99,7 @@ struct MultiDomainRequest {
     static constexpr uint8_t kDomSingleWriteTags[2] = {7u, 8u};
     static constexpr uint8_t kDomUnifiedWriteTags[2][8] = {
         {22u, 23u, 24u, 25u, 26u, 27u, 28u, 29u},
-        {7u,  8u,  11u, 13u, 14u, 15u, 17u, 18u},
+        {7u,  8u,  13u, 14u, 15u, 17u, 18u, 19u},
     };
     static constexpr uint8_t kDomMsReadTags[2][4] = {
         {5u, 19u, 20u, 21u},
@@ -107,10 +107,10 @@ struct MultiDomainRequest {
     };
     static constexpr uint8_t kDomMsWriteTags[2][4] = {
         {22u, 23u, 24u, 25u},
-        {7u,  8u,  11u, 13u},
+        {7u,  8u,  13u, 14u},
     };
-    static constexpr uint8_t kTagPmoeRouter = 16u;
-    static constexpr uint8_t kTagPmoeAux = 30u;
+    static constexpr uint8_t kTagPmoeRouter = 11u;
+    static constexpr uint8_t kTagPmoeAux = 16u;
 
     bool discover();
     bool prepare_masks();
@@ -131,7 +131,11 @@ struct MultiDomainRequest {
     ggml_status run();
     ggml_status run_parallel_moe();
     ggml_status pmoe_decode(bool decode_streams_identity);
+    ggml_status pmoe_union_decode(bool decode_streams_identity);
     ggml_status pmoe_prefill();
+    void run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok_list, uint32_t c0, uint32_t cur_tps,
+                                uint32_t chunk_cap, bool allow_lru,
+                                std::vector<float>& host_router_scores, MultiCoreCmdBuffer& moe_cmd);
     ggml_status decode(bool decode_streams_identity);
     ggml_status prefill();
     void prefill_prefix();
