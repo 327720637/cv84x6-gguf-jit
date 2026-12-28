@@ -408,7 +408,7 @@ LinearHcScratch plan_linear_hc_scratch(uint32_t M, uint32_t H, uint32_t S,
             s.idx_q_norm = alloc(f, static_cast<size_t>(M) * H * 2u);
             s.idx_q = alloc(f, static_cast<size_t>(M) * std::max(1u, idx_nh) * idx_hd * 2u);
             s.idx_w_pad = alloc(f, static_cast<size_t>(M) * align_up(std::max(1u, idx_nh), 16u) * 2u);
-            s.idx_w = alloc(f, static_cast<size_t>(M) * std::max(1u, idx_nh) * 2u);
+            s.idx_w = alloc(f, static_cast<size_t>(M) * align_up(std::max(1u, idx_nh), 16u) * 2u);
         }
         peak = std::max(peak, f);
     }
@@ -457,13 +457,23 @@ void emit_bf16_s2s_2d_core0(MultiCoreCmdBuffer& cmd, uint32_t rows, uint32_t col
                             uint8_t src_tag, uint64_t src_off,
                             uint8_t dst_tag, uint64_t dst_off, uint16_t& msg) {
     if (rows == 0 || cols == 0) return;
+    if (src_stride < cols || dst_stride < cols) {
+        throw std::invalid_argument("emit_bf16_s2s_2d_core0: stride < cols");
+    }
     const uint32_t w_eu = align_up(cols, kEuBytes / 2u);
-    const uint32_t max_slices = std::max<uint32_t>(1u, kLaneSize / (w_eu * 2u));
-    const uint32_t tile_rows = std::min<uint32_t>(rows, max_slices * kNpuNum);
+    if (cols > UINT16_MAX || static_cast<uint64_t>(w_eu) * 2ULL > kLaneSize) {
+        throw std::invalid_argument("emit_bf16_s2s_2d_core0: row width exceeds LMEM lane capacity");
+    }
+    const uint32_t max_slices = kLaneSize / (w_eu * 2u);
+    const uint32_t max_tile_rows = std::min<uint32_t>(max_slices, UINT16_MAX / kNpuNum) * kNpuNum;
+    const uint32_t tile_rows = std::min<uint32_t>(rows, max_tile_rows);
     auto& st = cmd.core(0);
     for (uint32_t r0 = 0; r0 < rows; r0 += tile_rows) {
         const uint32_t tr = std::min(tile_rows, rows - r0);
         const uint32_t n_slices = div_up(tr, kNpuNum);
+        if (static_cast<uint64_t>(n_slices) * w_eu * 2ULL > kLaneSize) {
+            throw std::runtime_error("emit_bf16_s2s_2d_core0: LMEM tile overflow");
+        }
         const uint64_t s_off = src_off + static_cast<uint64_t>(r0) * src_stride * 2ULL;
         const uint64_t d_off = dst_off + static_cast<uint64_t>(r0) * dst_stride * 2ULL;
 
@@ -487,7 +497,7 @@ void emit_bf16_s2s_2d_core0(MultiCoreCmdBuffer& cmd, uint32_t rows, uint32_t col
         s2l.dst_hstride = w_eu;
         s2l.dst_wstride = 1;
         s2l.src_addr = make_tagged_addr(src_tag, s_off);
-        s2l.dst_addr = 0u;
+        s2l.dst_addr = make_lmem_dma_addr(0u);
         st.emit_dma_tensor(s2l);
 
         DmaTensorDesc l2s;
@@ -509,7 +519,7 @@ void emit_bf16_s2s_2d_core0(MultiCoreCmdBuffer& cmd, uint32_t rows, uint32_t col
         l2s.dst_cstride = dst_stride;
         l2s.dst_hstride = dst_stride;
         l2s.dst_wstride = 1;
-        l2s.src_addr = 0u;
+        l2s.src_addr = make_lmem_dma_addr(0u);
         l2s.dst_addr = make_tagged_addr(dst_tag, d_off);
         st.emit_dma_tensor(l2s);
     }
