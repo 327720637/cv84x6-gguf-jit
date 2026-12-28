@@ -122,11 +122,13 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         bool empty_crop = false;
         int tokens = 4;
         bool mid_crop = false;
+        bool qk_norm_post_rope = false;
     };
     const Case cases[] = {
         {"Llama-3.2-3B", GGML_ROPE_TYPE_NORMAL, true,  false, false, false, 24, 8, 128, 128},
         {"Qwen2.5-3B",   GGML_ROPE_TYPE_NEOX,   false, true,  false, false, 16, 2, 128, 128},
         {"Qwen3-0.6B",   GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128},
+        {"PostRoPE-QKN", GGML_ROPE_TYPE_NEOX,   false, false, true,  false, 16, 8, 128, 128, false, false, false, 4, false, true},
         {"Qwen3.5-FA",   GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64},
         {"No-output",    GGML_ROPE_TYPE_IMROPE, false, false, true,  true,  16, 4, 256, 64, false, false, true},
         {"Paired rows",  GGML_ROPE_TYPE_NEOX,   false, false, true,  true,   4, 4, 128, 64, false, false, false, 8},
@@ -204,7 +206,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
             K = ggml_reshape_3d(ctx, K, tc.head_dim, tc.n_kv_heads, M);
             V = ggml_reshape_3d(ctx, V, tc.head_dim, tc.n_kv_heads, M);
 
-            if (tc.has_qk_norm) {
+            if (tc.has_qk_norm && !tc.qk_norm_post_rope) {
                 Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, 1e-6f),
                              ggml_new_tensor_1d(ctx, GGML_TYPE_F32, tc.head_dim));
                 K = ggml_mul(ctx, ggml_rms_norm(ctx, K, 1e-6f),
@@ -221,6 +223,13 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
                                   tc.rope_mode, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
                 K = ggml_rope_ext(ctx, K, inp_pos, freq_fac, tc.rotary_dim,
                                   tc.rope_mode, 0, 500000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            }
+
+            if (tc.has_qk_norm && tc.qk_norm_post_rope) {
+                Q = ggml_mul(ctx, ggml_rms_norm(ctx, Q, 1e-6f),
+                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, tc.head_dim));
+                K = ggml_mul(ctx, ggml_rms_norm(ctx, K, 1e-6f),
+                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, tc.head_dim));
             }
 
             ggml_tensor* k_cache = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, kv_dim, n_kv, 1);
@@ -361,6 +370,7 @@ TEST_CASE(match_llama3_qwen25_qwen3_graphs) {
         ASSERT_EQ(matched.layers[0].rope.freq_factors != nullptr, tc.has_freq_factors);
         ASSERT_EQ(matched.layers[0].wq_b != nullptr, tc.has_qkv_bias);
         ASSERT_EQ(matched.layers[0].q_norm_w != nullptr, tc.has_qk_norm);
+        ASSERT_EQ(matched.layers[0].qk_norm_post_rope, tc.qk_norm_post_rope);
         ASSERT_EQ(matched.layers[0].attn_output_gate, tc.has_out_gate);
         ASSERT_EQ(matched.layers[0].n_heads, static_cast<uint32_t>(tc.n_heads));
         ASSERT_EQ(matched.layers[0].n_kv_heads, static_cast<uint32_t>(tc.n_kv_heads));

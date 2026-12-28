@@ -116,7 +116,7 @@ CachedMoePrefillAttnPlan* MoeRequest::union_plan(const UnionConfig& config, cons
         if (built.has_head) {
             BufferContext* hb = nullptr;
             RepackedTensorInfo hmeta;
-            if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
+            if (!resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) {
                 return nullptr;
             }
             auto hc = nextn.head_config(hmeta, g.M, nlayout.hidden, nlayout.norm);

@@ -257,6 +257,7 @@ struct TransformerLayerConfig {
     float rms_eps = 1e-6f;
     bool has_qk_norm = true;
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
+    bool qk_norm_post_rope = false; // Per-head QK-Norm applied after RoPE (RMSNorm(RoPE(x)))
     bool has_v_norm = false;       // Unweighted per-head RMSNorm on V before KV cache write
     float v_norm_eps = 0.0f;       // 0.0 = use rms_eps
     bool fused_qkv = false;        // Single packed QKV projection [hidden, q_dim + 2*kv_dim] stored in q_w/q_q/q_b

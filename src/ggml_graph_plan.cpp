@@ -1814,9 +1814,24 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         layer.fa_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, fa_reshaped->src[0]->ne[3]));
     }
 
-    // 5. Trace Q: permute -> [optional PAD for QSA row-groups] -> view -> [optional ROPE] -> [optional Q-Norm] -> [optional QG view] -> MUL_MAT(wq, norm_inp)
+    // 5. Trace Q: permute -> [optional PAD for QSA row-groups] -> view -> [optional post-RoPE Q-Norm] -> [optional ROPE] -> [optional pre-RoPE Q-Norm] -> [optional QG view] -> MUL_MAT(wq, norm_inp)
     const ggml_tensor* q_cur = unwrap_optional_pad(fa_reshaped->src[0]);
     if (!q_cur) return false;
+    // Optional post-RoPE Q-Norm: RMSNorm(ROPE(Q), q_norm_w)
+    {
+        const ggml_tensor* q_post_in = nullptr;
+        const ggml_tensor* q_post_w = nullptr;
+        float q_post_eps = 1e-6f;
+        if (match_rmsnorm_mul(unwrap_single_view(q_cur), q_post_in, q_post_w, q_post_eps)) {
+            const ggml_tensor* q_post_u = unwrap_single_view(q_post_in);
+            if (q_post_u && q_post_u->op == GGML_OP_ROPE) {
+                layer.q_norm_w = q_post_w;
+                layer.qk_norm_eps = q_post_eps;
+                layer.qk_norm_post_rope = true;
+                q_cur = q_post_u;
+            }
+        }
+    }
     const ggml_tensor* q_pre_rope = nullptr;
     if (q_cur->op == GGML_OP_ROPE) {
         layer.has_rope = true;
@@ -1837,14 +1852,16 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         q_pre_rope = q_cur;
     }
 
-    // Optional Q-Norm
-    const ggml_tensor* q_norm_in = nullptr;
-    const ggml_tensor* q_norm_w = nullptr;
-    float q_norm_eps = 1e-6f;
-    if (match_rmsnorm_mul(unwrap_single_view(q_pre_rope), q_norm_in, q_norm_w, q_norm_eps)) {
-        layer.q_norm_w = q_norm_w;
-        layer.qk_norm_eps = q_norm_eps;
-        q_pre_rope = q_norm_in;
+    // Optional pre-RoPE Q-Norm (mutually exclusive with post-RoPE Q-Norm)
+    if (!layer.qk_norm_post_rope) {
+        const ggml_tensor* q_norm_in = nullptr;
+        const ggml_tensor* q_norm_w = nullptr;
+        float q_norm_eps = 1e-6f;
+        if (match_rmsnorm_mul(unwrap_single_view(q_pre_rope), q_norm_in, q_norm_w, q_norm_eps)) {
+            layer.q_norm_w = q_norm_w;
+            layer.qk_norm_eps = q_norm_eps;
+            q_pre_rope = q_norm_in;
+        }
     }
 
     const ggml_tensor* q_proj_node = strip_views(q_pre_rope, /*strip_cont=*/true);
@@ -1892,19 +1909,37 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
     if (it_k != cache_set_rows.end() && it_v != cache_set_rows.end()) {
         const ggml_tensor* set_k = it_k->second;
         const ggml_tensor* k_rot = strip_views(set_k->src[0], /*strip_cont=*/true);
+        bool k_post_rope = false;
+        const ggml_tensor* k_norm_w = nullptr;
+        float k_norm_eps = 1e-6f;
+        if (k_rot) {
+            const ggml_tensor* k_post_in = nullptr;
+            const ggml_tensor* k_post_w = nullptr;
+            float k_post_eps = 1e-6f;
+            if (match_rmsnorm_mul(unwrap_single_view(k_rot), k_post_in, k_post_w, k_post_eps)) {
+                const ggml_tensor* k_post_u = unwrap_single_view(k_post_in);
+                if (k_post_u && k_post_u->op == GGML_OP_ROPE) {
+                    k_post_rope = true;
+                    k_norm_w = k_post_w;
+                    k_norm_eps = k_post_eps;
+                    k_rot = k_post_u;
+                }
+            }
+        }
         const bool k_has_rope = (k_rot && k_rot->op == GGML_OP_ROPE && k_rot->src[0] != nullptr);
         const ggml_tensor* k_pre_rope = k_has_rope ? k_rot->src[0] : k_rot;
         if (k_pre_rope) {
-            const ggml_tensor* k_norm_in = nullptr;
-            const ggml_tensor* k_norm_w = nullptr;
-            float k_norm_eps = 1e-6f;
-            if (match_rmsnorm_mul(unwrap_single_view(k_pre_rope), k_norm_in, k_norm_w, k_norm_eps)) {
-                k_pre_rope = k_norm_in;
+            if (!k_post_rope) {
+                const ggml_tensor* k_norm_in = nullptr;
+                if (match_rmsnorm_mul(unwrap_single_view(k_pre_rope), k_norm_in, k_norm_w, k_norm_eps)) {
+                    k_pre_rope = k_norm_in;
+                }
             }
             const ggml_tensor* k_cand = strip_views(k_pre_rope, /*strip_cont=*/true);
             if (match_linear(k_cand, wk, wk_b, x_k) &&
                 unwrap_single_view(x_k) == unwrap_single_view(norm_inp)) {
                 if (k_has_rope != layer.has_rope) return false;
+                if (k_post_rope != layer.qk_norm_post_rope) return false;
                 uint32_t k_head_dim = 0;
                 uint32_t k_n_kv_heads = 0;
                 if (k_has_rope) {
@@ -1935,7 +1970,8 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
             const uint32_t kn_dim = static_cast<uint32_t>(layer.k_norm_w->ne[0]);
             if (qn_dim == layer.head_dim && kn_dim == layer.head_dim) {
                 layer.has_full_qk_norm = false;
-            } else if (qn_dim == layer.n_heads * layer.head_dim &&
+            } else if (!layer.qk_norm_post_rope &&
+                       qn_dim == layer.n_heads * layer.head_dim &&
                        kn_dim == layer.n_kv_heads * layer.head_dim &&
                        (!layer.attn_output_gate || layer.attn_gate_w != nullptr)) {
                 layer.has_full_qk_norm = true;
@@ -2026,7 +2062,8 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
             const uint32_t qn_dim = static_cast<uint32_t>(layer.q_norm_w->ne[0]);
             if (qn_dim == layer.head_dim) {
                 layer.has_full_qk_norm = false;
-            } else if (qn_dim == layer.n_heads * layer.head_dim &&
+            } else if (!layer.qk_norm_post_rope &&
+                       qn_dim == layer.n_heads * layer.head_dim &&
                        (!layer.attn_output_gate || layer.attn_gate_w != nullptr)) {
                 layer.has_full_qk_norm = true;
             } else {
@@ -4773,7 +4810,8 @@ bool LlmMatcher::match() {
                         (l.ffn_is_non_gated_relu_sqr ? (1ULL << 25) : 0ULL) |
                         (l.deepstack_add ? (1ULL << 26) : 0ULL) |
                         (l.wqkv ? (1ULL << 27) : 0ULL) |
-                        (l.attn_output_gate_per_head ? (1ULL << 28) : 0ULL));
+                        (l.attn_output_gate_per_head ? (1ULL << 28) : 0ULL) |
+                        (l.qk_norm_post_rope ? (1ULL << 29) : 0ULL));
         hash_combine(h, static_cast<uint64_t>(l.head_dim));
         hash_combine(h, static_cast<uint64_t>(l.n_kv_heads));
         hash_combine(h, static_cast<uint64_t>(l.ffn_size));

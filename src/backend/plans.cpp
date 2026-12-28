@@ -43,6 +43,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
     // layout, flags, stream and mask). No projection weights are read.
     if (part == LayerPart::Attention)
         return a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
+               a.qk_norm_post_rope == b.qk_norm_post_rope &&
                a.has_v_norm == b.has_v_norm && a.v_norm_eps == b.v_norm_eps &&
                a.fused_qkv == b.fused_qkv &&
                a.k_eq_v == b.k_eq_v && a.fa_skip_kv_write == b.fa_skip_kv_write &&
@@ -91,6 +92,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
            a.has_v_bias == b.has_v_bias && a.has_o_bias == b.has_o_bias &&
            a.has_attn_gate_bias == b.has_attn_gate_bias &&
            a.has_qk_norm == b.has_qk_norm && a.has_full_qk_norm == b.has_full_qk_norm &&
+           a.qk_norm_post_rope == b.qk_norm_post_rope &&
            a.attn_output_gate == b.attn_output_gate &&
            a.attn_output_gate_separate == b.attn_output_gate_separate &&
            a.attn_output_gate_per_head == b.attn_output_gate_per_head &&

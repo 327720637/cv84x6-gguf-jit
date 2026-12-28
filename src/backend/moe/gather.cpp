@@ -107,7 +107,7 @@ CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const d
             if (!(g.has_output_norm && g.has_lm_head)) return;
             BufferContext* hb = nullptr;
             RepackedTensorInfo hmeta;
-            if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
+            if (!resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) {
                 throw std::runtime_error("cv84x6-ggml-moe: missing lm_head repacked meta");
             }
             auto hc = nextn.head_config(hmeta, g.M, nlayout.hidden, nlayout.norm);

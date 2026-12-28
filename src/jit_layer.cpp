@@ -615,6 +615,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.rope_interleaved = cfg.rope_interleaved;
     attn.attn_scale = cfg.attn_scale;
     attn.has_qk_norm = cfg.has_qk_norm && !cfg.has_full_qk_norm;
+    attn.qk_norm_post_rope = cfg.qk_norm_post_rope && !cfg.has_full_qk_norm;
     attn.has_v_norm = cfg.has_v_norm;
     attn.v_norm_eps = cfg.v_norm_eps;
     attn.skip_kv_write = cfg.fa_skip_kv_write;

@@ -87,7 +87,7 @@ ggml_status NextTokenRows::finish_prefill(BareRuntime& rt, HeadPolicy policy) {
     if (!g.has_output_norm || !g.has_lm_head || !g.n_outputs) return GGML_STATUS_SUCCESS;
     BufferContext* hb = nullptr;
     RepackedTensorInfo hmeta;
-    if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) return GGML_STATUS_FAILED;
+    if (!resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) return GGML_STATUS_FAILED;
 
     PendingLogitsEntry pe;
     pe.kind = PendingLogitsKind::DeferredHead;

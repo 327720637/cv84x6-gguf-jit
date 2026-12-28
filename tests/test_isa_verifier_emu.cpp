@@ -2707,6 +2707,379 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
     }
 }
 
+TEST_CASE(post_rope_qk_norm_gqa_124_core) {
+    DetRng rng(0x5052514BULL);
+    const std::vector<CoreTopology> topos = {{0, 1, true}, {2, 2, true}, {0, 4, true}};
+    const uint32_t n_h = 8, n_kv = 2, D = 128, max_seq = 512;
+    const float eps = 1e-5f;
+    const float rope_theta = 100000.0f;
+
+    // Strongly asymmetric weights across halves so RoPE(RMSNorm(x)) != RMSNorm(RoPE(x))
+    std::vector<float> qnw(D), knw(D);
+    for (uint32_t d = 0; d < D; ++d) {
+        qnw[d] = (d < D / 2u) ? (2.5f + 0.02f * float(d)) : (0.25f + 0.005f * float(d - D / 2u));
+        knw[d] = (d < D / 2u) ? (0.30f + 0.01f * float(d)) : (2.2f + 0.015f * float(d - D / 2u));
+    }
+
+    auto apply_neox_rope = [&](std::vector<float>& v, uint32_t pos) {
+        const uint32_t half = D / 2u;
+        for (uint32_t i = 0; i < half; ++i) {
+            double inv_f = 1.0 / std::pow(static_cast<double>(rope_theta), (2.0 * i) / static_cast<double>(D));
+            double ang = static_cast<double>(pos) * inv_f;
+            float c = static_cast<float>(std::cos(ang));
+            float s = static_cast<float>(std::sin(ang));
+            float x0 = v[i], x1 = v[i + half];
+            v[i] = x0 * c - x1 * s;
+            v[i + half] = x1 * c + x0 * s;
+        }
+    };
+    auto apply_rmsnorm = [&](std::vector<float>& v, const std::vector<float>& w) {
+        double ss = 0.0;
+        for (float x : v) ss += double(x) * double(x);
+        float inv = 1.0f / std::sqrt(static_cast<float>(ss / double(D)) + eps);
+        for (uint32_t d = 0; d < D; ++d) v[d] = v[d] * inv * w[d];
+    };
+
+    struct Case { uint32_t M; uint32_t kv_b; uint32_t pos_start; };
+    const Case cases[] = {
+        {1u, 64u, 7u},
+        {1u, 256u, 193u}, // exercises split-K on 4-core when n_kv=2
+        {4u, 64u, 8u},    // prefill path
+    };
+
+    for (const auto& cs : cases) {
+        auto q_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.M * n_h * D, -2.0f, 2.0f));
+        auto k_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.M * n_kv * D, -2.0f, 2.0f));
+        auto v_bf16 = f32_vec_to_bf16(make_rand_f32(rng, cs.M * n_kv * D, -2.0f, 2.0f));
+        auto kc_bf16 = f32_vec_to_bf16(make_rand_f32(rng, n_kv * max_seq * D, -1.0f, 1.0f));
+        auto vc_bf16 = f32_vec_to_bf16(make_rand_f32(rng, n_kv * max_seq * D, -1.0f, 1.0f));
+
+        auto q_f = bf16_vec_to_f32(q_bf16);
+        auto k_f = bf16_vec_to_f32(k_bf16);
+        auto v_f = bf16_vec_to_f32(v_bf16);
+        auto kc_f = bf16_vec_to_f32(kc_bf16);
+        auto vc_f = bf16_vec_to_f32(vc_bf16);
+
+        // Reference: RoPE FIRST, then RMSNorm with qnw/knw
+        std::vector<float> ref_k_post = kc_f;
+        std::vector<float> ref_v_post = vc_f;
+        for (uint32_t hkv = 0; hkv < n_kv; ++hkv) {
+            for (uint32_t m = 0; m < cs.M; ++m) {
+                std::vector<float> kv(k_f.begin() + (m * n_kv + hkv) * D, k_f.begin() + (m * n_kv + hkv + 1u) * D);
+                apply_neox_rope(kv, cs.pos_start + m);
+                apply_rmsnorm(kv, knw);
+                for (uint32_t d = 0; d < D; ++d) {
+                    ref_k_post[(hkv * max_seq + cs.pos_start + m) * D + d] = kv[d];
+                    ref_v_post[(hkv * max_seq + cs.pos_start + m) * D + d] = v_f[(m * n_kv + hkv) * D + d];
+                }
+            }
+        }
+        const uint32_t gqa = n_h / n_kv;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        std::vector<float> ref_out(cs.M * n_h * D, 0.0f);
+        for (uint32_t m = 0; m < cs.M; ++m) {
+            const uint32_t valid_len = cs.pos_start + m + 1u;
+            for (uint32_t h = 0; h < n_h; ++h) {
+                const uint32_t hkv = h / gqa;
+                std::vector<float> qv(q_f.begin() + (m * n_h + h) * D, q_f.begin() + (m * n_h + h + 1u) * D);
+                apply_neox_rope(qv, cs.pos_start + m);
+                apply_rmsnorm(qv, qnw);
+                std::vector<double> scores(cs.kv_b, -1e9);
+                double mx = -1e30;
+                for (uint32_t p = 0; p < valid_len && p < cs.kv_b; ++p) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) dot += qv[d] * ref_k_post[(hkv * max_seq + p) * D + d];
+                    scores[p] = dot * scale;
+                    if (scores[p] > mx) mx = scores[p];
+                }
+                double sum = 0.0;
+                for (uint32_t p = 0; p < cs.kv_b; ++p) { scores[p] = std::exp(scores[p] - mx); sum += scores[p]; }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t p = 0; p < cs.kv_b; ++p) acc += (scores[p] / sum) * ref_v_post[(hkv * max_seq + p) * D + d];
+                    ref_out[(m * n_h + h) * D + d] = static_cast<float>(acc);
+                }
+            }
+        }
+
+        RopeMaskLayout rlayout = plan_rope_mask_layout(cs.M, D, cs.kv_b);
+        std::vector<uint8_t> rope_buf;
+        fill_rope_and_mask_buffer(rope_buf, rlayout, cs.pos_start, cs.M, D, cs.kv_b, rope_theta);
+
+        for (const CoreTopology& topo : topos) {
+            GqaAttentionConfig ac;
+            ac.M = cs.M; ac.kv_bucket = cs.kv_b; ac.max_seq = max_seq;
+            ac.n_heads = n_h; ac.n_kv_heads = n_kv; ac.head_dim = D; ac.rotary_dim = D;
+            ac.has_rope = true; ac.rope_interleaved = false;
+            ac.has_qk_norm = true; ac.qk_norm_post_rope = true; ac.rms_eps = eps;
+            ac.offset_q = 0x0; ac.offset_k = 0x20000; ac.offset_v = 0x28000; ac.offset_out = 0x30000;
+            ac.offset_q_norm_w = 0; ac.offset_k_norm_w = 0x1000;
+            ac.offset_rope_cos = rlayout.cos_off; ac.offset_rope_sin = rlayout.sin_off;
+            ac.offset_attn_mask = rlayout.mask_off;
+            ac.offset_splitk_scratch = 0x40000;
+            if (ac.can_shard_queries(topo.num_cores) || ac.can_shard_splitk(topo.num_cores)) {
+                ac.kv_ready_msg_id = 0x19;
+            }
+            if (ac.can_shard_splitk(topo.num_cores)) ac.splitk_ready_msg_id = 0x1A;
+
+            MultiCoreCmdBuffer cmd(topo);
+            emit_gqa_attention_4core(cmd, ac);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, 0x60000);
+            emu.alloc_region(5, kc_bf16.size() * 2u + 256u);
+            emu.alloc_region(6, vc_bf16.size() * 2u + 256u);
+            emu.bind_alias_region(7, 5, cs.pos_start * D * 2u, kc_bf16.size() * 2u - cs.pos_start * D * 2u);
+            emu.bind_alias_region(8, 6, cs.pos_start * D * 2u, vc_bf16.size() * 2u - cs.pos_start * D * 2u);
+            emu.alloc_region(9, 0x4000);
+            emu.alloc_region(10, rope_buf.size() + 256u);
+
+            emu.write_region(4, ac.offset_q, q_bf16.data(), q_bf16.size() * 2u);
+            emu.write_region(4, ac.offset_k, k_bf16.data(), k_bf16.size() * 2u);
+            emu.write_region(4, ac.offset_v, v_bf16.data(), v_bf16.size() * 2u);
+            emu.write_region(5, 0, kc_bf16.data(), kc_bf16.size() * 2u);
+            emu.write_region(6, 0, vc_bf16.data(), vc_bf16.size() * 2u);
+            emu.write_region(9, ac.offset_q_norm_w, qnw.data(), qnw.size() * 4u);
+            emu.write_region(9, ac.offset_k_norm_w, knw.data(), knw.size() * 4u);
+            emu.write_region(10, 0, rope_buf.data(), rope_buf.size());
+
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] post_rope_qk_norm M=%u kv=%u %s: %s\n",
+                                    cs.M, cs.kv_b, topo.to_string().c_str(), er.error.c_str());
+            ASSERT_TRUE(er.ok);
+
+            std::vector<uint16_t> got(cs.M * n_h * D);
+            emu.read_region(4, ac.offset_out, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "post_rope_qk_norm_gqa");
+        }
+    }
+}
+
+TEST_CASE(bf16_shared_expert_moe_124_core) {
+    DetRng rng(0xBF1654E0ULL);
+    const std::vector<CoreTopology> topos = {{0, 1, true}, {2, 2, true}, {0, 4, true}};
+    const uint32_t H = 256, FFN_E = 128, FFN_SH = 128, E = 8, K_TOP = 2;
+
+    // 1. Standalone emit_dq2_fused_swiglu_4core with BF16 weights (M=1 decode & M=4 prefill, 1/2/4-core)
+    auto sh_g_bf = f32_vec_to_bf16(make_rand_f32(rng, FFN_SH * H, -0.5f, 0.5f));
+    auto sh_u_bf = f32_vec_to_bf16(make_rand_f32(rng, FFN_SH * H, -0.5f, 0.5f));
+    auto sh_d_bf = f32_vec_to_bf16(make_rand_f32(rng, H * FFN_SH, -0.5f, 0.5f));
+    auto sh_g_f = bf16_vec_to_f32(sh_g_bf);
+    auto sh_u_f = bf16_vec_to_f32(sh_u_bf);
+    auto sh_d_f = bf16_vec_to_f32(sh_d_bf);
+
+    for (uint32_t M : {1u, 4u}) {
+        auto x_bf = f32_vec_to_bf16(make_rand_f32(rng, M * H, -0.6f, 0.6f));
+        auto x_f = bf16_vec_to_f32(x_bf);
+        auto gv = matmul_nt_f32(x_f, sh_g_f, M, H, FFN_SH);
+        auto uv = matmul_nt_f32(x_f, sh_u_f, M, H, FFN_SH);
+        std::vector<float> ref_sw(M * FFN_SH);
+        for (size_t i = 0; i < ref_sw.size(); ++i) {
+            ref_sw[i] = (gv[i] / (1.0f + std::exp(-gv[i]))) * uv[i];
+        }
+        auto ref_dn = matmul_nt_f32(ref_sw, sh_d_f, M, FFN_SH, H);
+
+        const uint64_t off_g = 0;
+        const uint64_t off_u = align_up_sz(off_g + sh_g_bf.size() * 2u, 4096u);
+        const uint64_t off_d = align_up_sz(off_u + sh_u_bf.size() * 2u, 4096u);
+        const uint64_t w_sz = align_up_sz(off_d + sh_d_bf.size() * 2u, 4096u);
+
+        for (const CoreTopology& topo : topos) {
+            // Standalone fused SwiGLU (BF16)
+            {
+                Dq2FusedSwiGluConfig fc;
+                fc.M = M; fc.K = H; fc.N = FFN_SH; fc.group_size = 32u;
+                fc.gate_bits = 16u; fc.up_bits = 16u;
+                fc.tag_input = 4; fc.tag_output = 5; fc.tag_weight = 9; fc.tag_scale_zp = 9;
+                fc.offset_gate_w = off_g; fc.offset_up_w = off_u;
+                MultiCoreCmdBuffer cmd(topo);
+                emit_dq2_fused_swiglu_4core(cmd, fc);
+                cmd.finalize();
+                ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+                IsaEmulator emu;
+                emu.alloc_region(4, M * H * 2u + 256u);
+                emu.alloc_region(5, M * FFN_SH * 2u + 256u);
+                emu.alloc_region(9, w_sz);
+                emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+                emu.write_region(9, off_g, sh_g_bf.data(), sh_g_bf.size() * 2u);
+                emu.write_region(9, off_u, sh_u_bf.data(), sh_u_bf.size() * 2u);
+                ASSERT_TRUE(emu.execute(cmd, true).ok);
+                std::vector<uint16_t> got(M * FFN_SH);
+                emu.read_region(5, 0, got.data(), got.size() * 2u);
+                assert_accuracy_ok(ref_sw, bf16_vec_to_f32(got), 0.999, "bf16_fused_swiglu");
+            }
+            // Shared expert prefill helper (ungated BF16 gate/up/down)
+            {
+                MoeFfnPrefillConfig pc;
+                pc.M = M; pc.hidden_size = H; pc.ffn_shexp_size = FFN_SH; pc.group_size = 32u;
+                pc.has_shared_expert = true; pc.has_shared_gate = false;
+                pc.shexp_gate_bits = 16u; pc.shexp_up_bits = 16u; pc.shexp_down_bits = 16u;
+                pc.tag_act = 4; pc.tag_weights = 9;
+                pc.offset_norm_x = 0; pc.offset_shexp_swiglu = 0x4000; pc.offset_shexp_out = 0x8000;
+                pc.offset_shexp_gate_w = off_g; pc.offset_shexp_up_w = off_u; pc.offset_shexp_down_w = off_d;
+                MultiCoreCmdBuffer cmd(topo);
+                emit_moe_shared_expert_prefill_4core(cmd, pc);
+                cmd.finalize();
+                ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+                IsaEmulator emu;
+                emu.alloc_region(4, 0x10000);
+                emu.alloc_region(9, w_sz);
+                emu.write_region(4, pc.offset_norm_x, x_bf.data(), x_bf.size() * 2u);
+                emu.write_region(9, off_g, sh_g_bf.data(), sh_g_bf.size() * 2u);
+                emu.write_region(9, off_u, sh_u_bf.data(), sh_u_bf.size() * 2u);
+                emu.write_region(9, off_d, sh_d_bf.data(), sh_d_bf.size() * 2u);
+                ASSERT_TRUE(emu.execute(cmd, true).ok);
+                std::vector<uint16_t> got(M * H);
+                emu.read_region(4, pc.offset_shexp_out, got.data(), got.size() * 2u);
+                assert_accuracy_ok(ref_dn, bf16_vec_to_f32(got), 0.999, "bf16_shexp_prefill");
+            }
+        }
+    }
+
+    // 2. Full Sparse MoE Decode (emit_moe_routed_rows: early overlap + onchip gather + ungated BF16 shexp)
+    //    with SIGMOID + exp_probs_b + routed_weight_scale across 1/2/4-core
+    {
+        std::vector<Dq2PackedWeight> g_exps, u_exps, d_exps;
+        for (uint32_t e = 0; e < E; ++e) {
+            g_exps.push_back(make_rand_dq2_weight(rng, FFN_E, H, 4u, 32u));
+            u_exps.push_back(make_rand_dq2_weight(rng, FFN_E, H, 4u, 32u));
+            d_exps.push_back(make_rand_dq2_weight(rng, H, FFN_E, 4u, 32u));
+        }
+        MoeSlicedWeightLayout sl_g, sl_u, sl_d;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(FFN_E, H, E, 4u, 32u, 0, sl_g));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(FFN_E, H, E, 4u, 32u, 0, sl_u));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(H, FFN_E, E, 4u, 32u, 0, sl_d));
+        std::vector<uint8_t> buf_g, buf_u, buf_d;
+        pack_moe_sliced_weight(g_exps, sl_g, buf_g);
+        pack_moe_sliced_weight(u_exps, sl_u, buf_u);
+        pack_moe_sliced_weight(d_exps, sl_d, buf_d);
+
+        const uint64_t off_g = 0;
+        const uint64_t off_u = align_up_sz(off_g + buf_g.size(), 4096u);
+        const uint64_t off_d = align_up_sz(off_u + buf_u.size(), 4096u);
+        const uint64_t off_sh_g = align_up_sz(off_d + buf_d.size(), 4096u);
+        const uint64_t off_sh_u = align_up_sz(off_sh_g + sh_g_bf.size() * 2u, 4096u);
+        const uint64_t off_sh_d = align_up_sz(off_sh_u + sh_u_bf.size() * 2u, 4096u);
+        const uint64_t off_router = align_up_sz(off_sh_d + sh_d_bf.size() * 2u, 4096u);
+        auto shift_layout = [](MoeSlicedWeightLayout l, uint64_t base) {
+            l.w0_base += base;
+            if (l.p1_kb > 0) l.w1_base += base;
+            l.q_base += base;
+            return l;
+        };
+        auto sl_g_s = shift_layout(sl_g, off_g);
+        auto sl_u_s = shift_layout(sl_u, off_u);
+        auto sl_d_s = shift_layout(sl_d, off_d);
+
+        auto w_router_bf16 = f32_vec_to_bf16(make_rand_f32(rng, E * H, -0.4f, 0.4f));
+        auto exp_bias = make_rand_f32(rng, E, -0.3f, 0.3f);
+        auto x_bf16 = f32_vec_to_bf16(make_rand_f32(rng, H, -0.5f, 0.5f));
+        auto hid_bf16 = f32_vec_to_bf16(make_rand_f32(rng, H, -0.5f, 0.5f));
+        std::vector<uint32_t> iota(E);
+        for (uint32_t e = 0; e < E; ++e) iota[e] = e;
+
+        auto x_f = bf16_vec_to_f32(x_bf16);
+        auto ref_out = bf16_vec_to_f32(hid_bf16);
+        auto router_logits = matmul_nt_f32(x_f, bf16_vec_to_f32(w_router_bf16), 1u, H, E);
+        MoeRoutingParams rp;
+        rp.n_experts = E; rp.top_k = K_TOP;
+        rp.gating_func = MoeGatingFunc::Sigmoid;
+        rp.normalize_weights = true;
+        rp.weights_scale = 2.826f;
+        auto route = moe_route_tokens(router_logits.data(), 1u, rp, false, exp_bias.data());
+        for (uint32_t k = 0; k < K_TOP; ++k) {
+            const uint32_t eid = route.expert_ids[k];
+            const float ew = route.expert_weights[k];
+            auto gv = matmul_nt_f32(x_f, simulate_dq2_to_f32(g_exps[eid]), 1u, H, FFN_E);
+            auto uv = matmul_nt_f32(x_f, simulate_dq2_to_f32(u_exps[eid]), 1u, H, FFN_E);
+            std::vector<float> sw(FFN_E);
+            for (uint32_t i = 0; i < FFN_E; ++i) sw[i] = (gv[i] / (1.0f + std::exp(-gv[i]))) * uv[i];
+            auto dv = matmul_nt_f32(sw, simulate_dq2_to_f32(d_exps[eid]), 1u, FFN_E, H);
+            for (uint32_t i = 0; i < H; ++i) ref_out[i] += ew * dv[i];
+        }
+        // Ungated BF16 shared expert contribution
+        {
+            auto gv = matmul_nt_f32(x_f, sh_g_f, 1u, H, FFN_SH);
+            auto uv = matmul_nt_f32(x_f, sh_u_f, 1u, H, FFN_SH);
+            std::vector<float> sw(FFN_SH);
+            for (uint32_t i = 0; i < FFN_SH; ++i) sw[i] = (gv[i] / (1.0f + std::exp(-gv[i]))) * uv[i];
+            auto dv = matmul_nt_f32(sw, sh_d_f, 1u, FFN_SH, H);
+            for (uint32_t i = 0; i < H; ++i) ref_out[i] += dv[i];
+        }
+
+        for (const CoreTopology& topo : topos) {
+            MultiCoreCmdBuffer cmd(topo);
+            uint16_t msg = 0x18;
+            MoeRouterTopKConfig rc;
+            rc.hidden_size = H; rc.n_experts = E; rc.top_k = K_TOP;
+            rc.gating_func = MoeGatingFunc::Sigmoid;
+            rc.normalize_weights = true;
+            rc.weights_scale = 2.826f;
+            rc.has_exp_probs_bias = true;
+            rc.offset_exp_probs_bias = 0x1000;
+            rc.tag_input = 4; rc.offset_input = 0;
+            rc.tag_weight = 9; rc.offset_weight = off_router;
+            rc.tag_aux = 13; rc.offset_iota_u32 = 0;
+            rc.tag_scratch = 4;
+            rc.offset_router_scores = 0x8000;
+            rc.offset_top_idx_eu = 0x9000;
+            rc.offset_top_w_eu = 0xA000;
+
+            MoeFfnOnChipDecodeConfig oc;
+            oc.hidden_size = H; oc.ffn_exp_size = FFN_E; oc.n_experts = E; oc.top_k = K_TOP;
+            oc.gate_bits = 4; oc.up_bits = 4; oc.down_bits = 4;
+            oc.tag_weights = 9;
+            oc.gate_sliced = sl_g_s; oc.up_sliced = sl_u_s; oc.down_sliced = sl_d_s;
+            oc.has_shared_expert = true; oc.has_shared_gate = false;
+            oc.ffn_shexp_size = FFN_SH;
+            oc.shexp_gate_bits = 16u; oc.shexp_up_bits = 16u; oc.shexp_down_bits = 16u;
+            oc.tag_shexp_weights = 9;
+            oc.offset_shexp_gate_w = off_sh_g;
+            oc.offset_shexp_up_w = off_sh_u;
+            oc.offset_shexp_down_w = off_sh_d;
+            oc.offset_shexp_swiglu = 0x5000;
+            oc.tag_routing = 4;
+            oc.offset_top_idx_eu = rc.offset_top_idx_eu;
+            oc.offset_top_w_eu = rc.offset_top_w_eu;
+            oc.tag_act = 4;
+            oc.offset_norm_x = 0;
+            oc.offset_hidden = 0x1000;
+            oc.offset_moe_swiglu = 0x2000;
+            oc.fuse_residual_add = true;
+            emit_moe_routed_rows(cmd, rc, oc, msg);
+            cmd.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, 0x20000);
+            emu.alloc_region(9, off_router + w_router_bf16.size() * 2u + 4096u);
+            emu.alloc_region(13, 0x2000);
+            emu.write_region(4, oc.offset_norm_x, x_bf16.data(), x_bf16.size() * 2u);
+            emu.write_region(4, oc.offset_hidden, hid_bf16.data(), hid_bf16.size() * 2u);
+            emu.write_region(9, off_g, buf_g.data(), buf_g.size());
+            emu.write_region(9, off_u, buf_u.data(), buf_u.size());
+            emu.write_region(9, off_d, buf_d.data(), buf_d.size());
+            emu.write_region(9, off_sh_g, sh_g_bf.data(), sh_g_bf.size() * 2u);
+            emu.write_region(9, off_sh_u, sh_u_bf.data(), sh_u_bf.size() * 2u);
+            emu.write_region(9, off_sh_d, sh_d_bf.data(), sh_d_bf.size() * 2u);
+            emu.write_region(9, off_router, w_router_bf16.data(), w_router_bf16.size() * 2u);
+            emu.write_region(13, 0, iota.data(), iota.size() * 4u);
+            emu.write_region(13, rc.offset_exp_probs_bias, exp_bias.data(), exp_bias.size() * 4u);
+
+            auto er = emu.execute(cmd, true);
+            if (!er.ok) std::printf("  [EMU-FAIL] bf16_shexp_onchip %s: %s\n",
+                                    topo.to_string().c_str(), er.error.c_str());
+            ASSERT_TRUE(er.ok);
+
+            std::vector<uint16_t> got(H);
+            emu.read_region(4, oc.offset_hidden, got.data(), got.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "bf16_shexp_moe_decode");
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_isa_verifier_emu");
 }

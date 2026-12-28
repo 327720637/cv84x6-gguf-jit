@@ -69,6 +69,7 @@ inline uint32_t u8_eu_stride(uint32_t w) {
 }
 
 inline uint32_t plane0_k_bytes(uint32_t K, uint32_t bits) {
+    if (bits == 16u) return K * 2u;
     return (bits == 8u) ? K : (K / 2u);
 }
 
@@ -2462,8 +2463,10 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
                                                    jb.tag_w, p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
                                                    whi_addr[buf]));
                 }
-                st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, jb.tag_q, off_q,
-                                                     jb.n_abs, 0, q_addr[buf], sym_zp));
+                if (bits != 16u) {
+                    st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, jb.tag_q, off_q,
+                                                         jb.n_abs, 0, q_addr[buf], sym_zp));
+                }
             };
             auto store_job = [&](const P1Job& jb, uint32_t slot) {
                 st.emit_dma_tensor(make_l2s_2d(1u, jb.tn, jb.N_out, DmaFormat::Bf16,
@@ -2483,20 +2486,30 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
                 load_half(jb, /*is_up=*/true, 1);
                 if (j > 0) store_job(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.g_bits, false,
-                                              w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
-                                              jb.g_sym_zp);
-                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, gate_bf, false, TiuPrec::Bf16));
+                uint32_t g_w_bf = dq_sw_addr;
+                if (jb.g_bits == 16u) {
+                    g_w_bf = w_addr[0];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.g_bits, false,
+                                                  w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
+                                                  jb.g_sym_zp);
+                }
+                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, g_w_bf, x_addr, gate_bf, false, TiuPrec::Bf16));
                 st.parallel_end();
 
                 // Phase B: compute up(j) + 64-lane SwiGLU + WcTs || prefetch W_gate(j+1) into buf 0!
                 st.parallel_begin();
                 if (j + 1 < jobs.size()) load_half(jobs[j + 1], /*is_up=*/false, 0);
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.u_bits, false,
-                                              w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
-                                              jb.u_sym_zp);
-                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, up_bf, false, TiuPrec::Bf16));
+                uint32_t u_w_bf = dq_sw_addr;
+                if (jb.u_bits == 16u) {
+                    u_w_bf = w_addr[1];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.u_bits, false,
+                                                  w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
+                                                  jb.u_sym_zp);
+                }
+                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, u_w_bf, x_addr, up_bf, false, TiuPrec::Bf16));
                 emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot],
                                             cfg.glu_act);
                 st.parallel_end();
@@ -2771,8 +2784,10 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
                                                    jb.tag_w, p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
                                                    whi_lmem[buf]));
                 }
-                st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng, ng, jb.tag_q, jb.off_q,
-                                                     jb.n_abs, 0, q_lmem[buf], jb.sym_zp));
+                if (jb.bits != 16u) {
+                    st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng, ng, jb.tag_q, jb.off_q,
+                                                         jb.n_abs, 0, q_lmem[buf], jb.sym_zp));
+                }
             };
 
             // Prologue: prefetch W_down(job 0) into buf 0
@@ -2812,11 +2827,16 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
                     load_p2_w(jobs[j + 1], static_cast<uint32_t>((j + 1) & 1u));
                 }
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, jb.K_in, cfg.group_size, jb.bits, false,
-                                              w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
-                                              jb.sym_zp);
+                uint32_t p2_w_bf = dq_lmem;
+                if (jb.bits == 16u) {
+                    p2_w_bf = w_lmem[buf];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, jb.tn, jb.K_in, cfg.group_size, jb.bits, false,
+                                                  w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
+                                                  jb.sym_zp);
+                }
                 // Match CB/Prefill DownProj BF16 rounding + 16-lane FP32 weighted accum -> bit-exact vs B=2..8!
-                st.emit_mm2(make_mm2_nt(jb.tn, jb.K_in, 1u, dq_lmem, jb.x_lmem, yt_bf, false, TiuPrec::Bf16));
+                st.emit_mm2(make_mm2_nt(jb.tn, jb.K_in, 1u, p2_w_bf, jb.x_lmem, yt_bf, false, TiuPrec::Bf16));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, jb.tn, 1u, yt_f32, yt_bf);
                 if (jb.apply_ws) {
                     emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, jb.tn, 1u, yt_f32, yt_f32, jb.ws_bc_addr);
@@ -3035,7 +3055,9 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                                                    tag_w, p1_base + static_cast<uint64_t>(n_abs) * p1,
                                                    whi_lmem[buf]));
                 }
-                st.emit_dma_tensor(make_s2l_scale_zp(tn, ng_h, ng_h, tag_q, off_q, n_abs, 0, q_lmem[buf], sym_zp));
+                if (bits != 16u) {
+                    st.emit_dma_tensor(make_s2l_scale_zp(tn, ng_h, ng_h, tag_q, off_q, n_abs, 0, q_lmem[buf], sym_zp));
+                }
             };
             auto load_dn_w = [&](const MoeDecodeExpertSlot& sl, uint32_t n_abs, uint32_t tn, uint32_t buf) {
                 st.emit_dma_tensor(make_s2l_2d(tn, dn_p0, dn_p0, DmaFormat::Int8,
@@ -3164,10 +3186,15 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                               cfg.ffn_shexp_size, n_abs, stn, cfg.shexp_up_bits,
                               cfg.shexp_up_sym_zp, 1);
 
-                    emit_dequant_weight_tile_lmem(st, stn, H, cfg.group_size, cfg.shexp_gate_bits, false,
-                                                  w_lmem[0], whi_lmem[0], u8q_lmem, q_lmem[0], dq_sw_addr,
-                                                  cfg.shexp_gate_sym_zp);
-                    st.emit_mm2(make_mm2_nt(stn, H, 1u, dq_sw_addr, x_norm, gate_bf, false, TiuPrec::Bf16));
+                    uint32_t sh_g_bf = dq_sw_addr;
+                    if (cfg.shexp_gate_bits == 16u) {
+                        sh_g_bf = w_lmem[0];
+                    } else {
+                        emit_dequant_weight_tile_lmem(st, stn, H, cfg.group_size, cfg.shexp_gate_bits, false,
+                                                      w_lmem[0], whi_lmem[0], u8q_lmem, q_lmem[0], dq_sw_addr,
+                                                      cfg.shexp_gate_sym_zp);
+                    }
+                    st.emit_mm2(make_mm2_nt(stn, H, 1u, sh_g_bf, x_norm, gate_bf, false, TiuPrec::Bf16));
                     st.parallel_end();
 
                     st.parallel_begin();
@@ -3179,10 +3206,15 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                                   cfg.ffn_shexp_size, sh_n_start[c] + nln, nstn, cfg.shexp_gate_bits,
                                   cfg.shexp_gate_sym_zp, 0);
                     }
-                    emit_dequant_weight_tile_lmem(st, stn, H, cfg.group_size, cfg.shexp_up_bits, false,
-                                                  w_lmem[1], whi_lmem[1], u8q_lmem, q_lmem[1], dq_sw_addr,
-                                                  cfg.shexp_up_sym_zp);
-                    st.emit_mm2(make_mm2_nt(stn, H, 1u, dq_sw_addr, x_norm, up_bf, false, TiuPrec::Bf16));
+                    uint32_t sh_u_bf = dq_sw_addr;
+                    if (cfg.shexp_up_bits == 16u) {
+                        sh_u_bf = w_lmem[1];
+                    } else {
+                        emit_dequant_weight_tile_lmem(st, stn, H, cfg.group_size, cfg.shexp_up_bits, false,
+                                                      w_lmem[1], whi_lmem[1], u8q_lmem, q_lmem[1], dq_sw_addr,
+                                                      cfg.shexp_up_sym_zp);
+                    }
+                    st.emit_mm2(make_mm2_nt(stn, H, 1u, sh_u_bf, x_norm, up_bf, false, TiuPrec::Bf16));
                     emit_lmem_swiglu_transposed(st, stn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, sh_y_out[oslot]);
                     st.parallel_end();
                 }
@@ -3343,9 +3375,11 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                                                        p1_base + static_cast<uint64_t>(n_base + ln) * sh_p1,
                                                        sh_whi[buf]));
                     }
-                    st.emit_dma_tensor(make_s2l_scale_zp(tn, sh_ng, sh_ng, cfg.tag_shexp_weights,
-                                                         cfg.offset_shexp_down_q, n_base + ln, 0, sh_q[buf],
-                                                         cfg.shexp_down_sym_zp));
+                    if (cfg.shexp_down_bits != 16u) {
+                        st.emit_dma_tensor(make_s2l_scale_zp(tn, sh_ng, sh_ng, cfg.tag_shexp_weights,
+                                                             cfg.offset_shexp_down_q, n_base + ln, 0, sh_q[buf],
+                                                             cfg.shexp_down_sym_zp));
+                    }
                 };
 
                 load_sh_dn(0);
@@ -3355,11 +3389,16 @@ uint32_t emit_moe_ffn_decode_ep_4core(MultiCoreCmdBuffer& cmd_buf,
                     const uint32_t buf = t & 1u;
                     st.parallel_begin();
                     if (t + 1 < n_tiles) load_sh_dn(t + 1);
-                    emit_dequant_weight_tile_lmem(st, tn, sh_k, cfg.group_size, cfg.shexp_down_bits, false,
-                                                  sh_w[buf], sh_whi[buf], sh_u8q, sh_q[buf], sh_dq,
-                                                  cfg.shexp_down_sym_zp);
+                    uint32_t sh_d_bf = sh_dq;
+                    if (cfg.shexp_down_bits == 16u) {
+                        sh_d_bf = sh_w[buf];
+                    } else {
+                        emit_dequant_weight_tile_lmem(st, tn, sh_k, cfg.group_size, cfg.shexp_down_bits, false,
+                                                      sh_w[buf], sh_whi[buf], sh_u8q, sh_q[buf], sh_dq,
+                                                      cfg.shexp_down_sym_zp);
+                    }
                     const uint32_t dst_t = sh_acc_t + (ln / kNpuNum) * kEuBytes;
-                    st.emit_mm2(make_mm2_nt(tn, sh_k, 1u, sh_dq, sh_x, sh_yt_bf, false, TiuPrec::Bf16));
+                    st.emit_mm2(make_mm2_nt(tn, sh_k, 1u, sh_d_bf, sh_x, sh_yt_bf, false, TiuPrec::Bf16));
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, 1u, sh_yt_f, sh_yt_bf);
                     if (cfg.has_shared_gate) {
                         emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, tn, 1u, dst_t, sh_yt_f, sh_ws_bc);
@@ -3635,8 +3674,10 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
                                     tag_w, p1_addr_off + static_cast<uint64_t>(n_base + local_n) * p1,
                                     whi_lmem[buf]));
                 }
-                st.emit_dma_tensor(
-                    make_s2l_scale_zp(tn, ng, ng, tag_q, off_q, n_base + local_n, 0, q_lmem[buf], sym_zp));
+                if (bits != 16u) {
+                    st.emit_dma_tensor(
+                        make_s2l_scale_zp(tn, ng, ng, tag_q, off_q, n_base + local_n, 0, q_lmem[buf], sym_zp));
+                }
             };
 
             load_w_tile(0);
@@ -3648,10 +3689,15 @@ uint32_t emit_moe_ffn_decode_4core(MultiCoreCmdBuffer& cmd_buf, const MoeFfnDeco
                 st.parallel_begin();
                 if (t + 1 < num_n_tiles) load_w_tile(t + 1);
 
-                emit_dequant_weight_tile_lmem(st, tn, K_in, cfg.group_size, bits, false,
-                                              w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
-                                              sym_zp);
-                st.emit_mm2(make_mm2_nt(tn, K_in, 1u, dq_lmem, x_bf, yt_lmem, false, TiuPrec::Bf16));
+                uint32_t dn_w_bf = dq_lmem;
+                if (bits == 16u) {
+                    dn_w_bf = w_lmem[buf];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, tn, K_in, cfg.group_size, bits, false,
+                                                  w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
+                                                  sym_zp);
+                }
+                st.emit_mm2(make_mm2_nt(tn, K_in, 1u, dn_w_bf, x_bf, yt_lmem, false, TiuPrec::Bf16));
                 st.emit_cw_bc(make_wc_ts_1d(tn, yt_lmem, y_bf_lmem, TiuPrec::Bf16));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1u, tn, y_f32_lmem, y_bf_lmem);
                 if (apply_ws_scale) {
@@ -3845,8 +3891,11 @@ void emit_moe_routed_rows(MultiCoreCmdBuffer& cmd, const MoeRouterTopKConfig& ro
                                                        p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
                                                        whi_addr[buf]));
                     }
-                    st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, ffn.tag_shexp_weights, off_q,
-                                                         jb.n_abs, 0, q_addr[buf], sym_zp));
+                    const uint32_t ebits = is_up ? ffn.shexp_up_bits : ffn.shexp_gate_bits;
+                    if (ebits != 16u) {
+                        st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, ffn.tag_shexp_weights, off_q,
+                                                             jb.n_abs, 0, q_addr[buf], sym_zp));
+                    }
                 };
                 auto store_ejob = [&](const EarlyJob& jb, uint32_t slot) {
                     st.emit_dma_tensor(make_l2s_2d(1u, jb.tn, ffn.ffn_shexp_size, DmaFormat::Bf16,
@@ -3860,18 +3909,28 @@ void emit_moe_routed_rows(MultiCoreCmdBuffer& cmd, const MoeRouterTopKConfig& ro
                     st.parallel_begin();
                     load_ehalf(jb, /*is_up=*/true, 1u);
                     if (j > 0u) store_ejob(ejobs[j - 1u], static_cast<uint32_t>((j - 1u) & 1u));
-                    emit_dequant_weight_tile_lmem(st, jb.tn, H, ffn.group_size, ffn.shexp_gate_bits, false,
-                                                  w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
-                                                  ffn.shexp_gate_sym_zp);
-                    st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, gate_bf, false, TiuPrec::Bf16));
+                    uint32_t eg_w_bf = dq_sw_addr;
+                    if (ffn.shexp_gate_bits == 16u) {
+                        eg_w_bf = w_addr[0];
+                    } else {
+                        emit_dequant_weight_tile_lmem(st, jb.tn, H, ffn.group_size, ffn.shexp_gate_bits, false,
+                                                      w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
+                                                      ffn.shexp_gate_sym_zp);
+                    }
+                    st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, eg_w_bf, x_addr, gate_bf, false, TiuPrec::Bf16));
                     st.parallel_end();
 
                     st.parallel_begin();
                     if (j + 1u < ejobs.size()) load_ehalf(ejobs[j + 1u], /*is_up=*/false, 0u);
-                    emit_dequant_weight_tile_lmem(st, jb.tn, H, ffn.group_size, ffn.shexp_up_bits, false,
-                                                  w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
-                                                  ffn.shexp_up_sym_zp);
-                    st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, up_bf, false, TiuPrec::Bf16));
+                    uint32_t eu_w_bf = dq_sw_addr;
+                    if (ffn.shexp_up_bits == 16u) {
+                        eu_w_bf = w_addr[1];
+                    } else {
+                        emit_dequant_weight_tile_lmem(st, jb.tn, H, ffn.group_size, ffn.shexp_up_bits, false,
+                                                      w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
+                                                      ffn.shexp_up_sym_zp);
+                    }
+                    st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, eu_w_bf, x_addr, up_bf, false, TiuPrec::Bf16));
                     emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot]);
                     st.parallel_end();
                 }
@@ -4116,8 +4175,10 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                                        p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
                                                        whi_addr[buf]));
                     }
-                    st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, cfg.tag_shexp_weights, off_q,
-                                                         jb.n_abs, 0, q_addr[buf], sym_zp));
+                    if (bits != 16u) {
+                        st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng_h, ng_h, cfg.tag_shexp_weights, off_q,
+                                                             jb.n_abs, 0, q_addr[buf], sym_zp));
+                    }
                 }
             };
             auto store_job = [&](const P1Job& jb, uint32_t slot) {
@@ -4135,19 +4196,29 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 load_half(jb, /*is_up=*/true, 1);
                 if (j > 0) store_job(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.g_bits, false,
-                                              w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
-                                              jb.g_sym_zp);
-                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, gate_bf, false, TiuPrec::Bf16));
+                uint32_t g_w_bf = dq_sw_addr;
+                if (jb.g_bits == 16u) {
+                    g_w_bf = w_addr[0];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.g_bits, false,
+                                                  w_addr[0], whi_addr[0], u8q_addr, q_addr[0], dq_sw_addr,
+                                                  jb.g_sym_zp);
+                }
+                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, g_w_bf, x_addr, gate_bf, false, TiuPrec::Bf16));
                 st.parallel_end();
 
                 st.parallel_begin();
                 if (j + 1 < jobs.size()) load_half(jobs[j + 1], /*is_up=*/false, 0);
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.u_bits, false,
-                                              w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
-                                              jb.u_sym_zp);
-                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, dq_sw_addr, x_addr, up_bf, false, TiuPrec::Bf16));
+                uint32_t u_w_bf = dq_sw_addr;
+                if (jb.u_bits == 16u) {
+                    u_w_bf = w_addr[1];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, jb.tn, H, cfg.group_size, jb.u_bits, false,
+                                                  w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw_addr,
+                                                  jb.u_sym_zp);
+                }
+                st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, u_w_bf, x_addr, up_bf, false, TiuPrec::Bf16));
                 emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot],
                                             cfg.glu_act);
                 st.parallel_end();
@@ -4444,9 +4515,11 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                                        p1_base + static_cast<uint64_t>(jb.n_abs) * p1,
                                                        whi_lmem[buf]));
                     }
-                    st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng, ng, cfg.tag_shexp_weights,
-                                                         cfg.offset_shexp_down_q,
-                                                         jb.n_abs, 0, q_lmem[buf], jb.sym_zp));
+                    if (jb.bits != 16u) {
+                        st.emit_dma_tensor(make_s2l_scale_zp(jb.tn, ng, ng, cfg.tag_shexp_weights,
+                                                             cfg.offset_shexp_down_q,
+                                                             jb.n_abs, 0, q_lmem[buf], jb.sym_zp));
+                    }
                 }
             };
 
@@ -4486,10 +4559,15 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                     load_p2_w(jobs[j + 1], static_cast<uint32_t>((j + 1) & 1u));
                 }
 
-                emit_dequant_weight_tile_lmem(st, jb.tn, jb.K_in, cfg.group_size, jb.bits, false,
-                                              w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
-                                              jb.sym_zp);
-                st.emit_mm2(make_mm2_nt(jb.tn, jb.K_in, 1u, dq_lmem, jb.x_lmem, yt_bf, false, TiuPrec::Bf16));
+                uint32_t oc_w_bf = dq_lmem;
+                if (jb.bits == 16u) {
+                    oc_w_bf = w_lmem[buf];
+                } else {
+                    emit_dequant_weight_tile_lmem(st, jb.tn, jb.K_in, cfg.group_size, jb.bits, false,
+                                                  w_lmem[buf], whi_lmem[buf], u8q_lmem, q_lmem[buf], dq_lmem,
+                                                  jb.sym_zp);
+                }
+                st.emit_mm2(make_mm2_nt(jb.tn, jb.K_in, 1u, oc_w_bf, jb.x_lmem, yt_bf, false, TiuPrec::Bf16));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, jb.tn, 1u, yt_f32, yt_bf);
                 if (jb.apply_ws) {
                     emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, jb.tn, 1u, yt_f32, yt_f32, jb.ws_bc_addr);
@@ -4690,6 +4768,21 @@ std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const Bucket
         }
         fsg.emit_barriers = false;
         built->peak_lmem = emit_dq2_fused_swiglu_4core(tmp, fsg);
+    } else if (!key.sliced && key.bits_a == 16u) {
+        // Legacy BF16 DownProj: 0=in, 1=out, 2=w
+        num_kinds = 3;
+        Bf16MatMulConfig bm;
+        bm.M = key.M;
+        bm.K = key.K;
+        bm.N = key.N;
+        bm.tag_input = 4;
+        bm.offset_input = tpl_sentinel_base(0);
+        bm.tag_output = 4;
+        bm.offset_output = tpl_sentinel_base(1);
+        bm.tag_weight = 9;
+        bm.offset_weight = tpl_sentinel_base(2);
+        bm.emit_barriers = false;
+        built->peak_lmem = emit_bf16_matmul_4core(tmp, bm);
     } else {
         Dq2MatMulConfig dm;
         dm.M = key.M;
@@ -4849,7 +4942,20 @@ uint32_t emit_moe_shared_expert_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
     }
     cmd_buf.emit_all_cores_barrier(next_msg());
 
-    {
+    if (cfg.shexp_down_bits == 16u) {
+        Bf16MatMulConfig bm;
+        bm.M = cfg.M;
+        bm.K = cfg.ffn_shexp_size;
+        bm.N = cfg.hidden_size;
+        bm.tag_input = cfg.tag_act;
+        bm.offset_input = cfg.offset_shexp_swiglu;
+        bm.tag_output = cfg.tag_act;
+        bm.offset_output = cfg.offset_shexp_out;
+        bm.tag_weight = cfg.tag_weights;
+        bm.offset_weight = cfg.offset_shexp_down_w;
+        bm.emit_barriers = false;
+        peak_lmem = std::max(peak_lmem, emit_bf16_matmul_4core(cmd_buf, bm));
+    } else {
         Dq2MatMulConfig dm;
         dm.M = cfg.M;
         dm.K = cfg.ffn_shexp_size;

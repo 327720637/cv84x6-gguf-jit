@@ -122,7 +122,8 @@ bool can_bind_dense_projections(const MatchedLlmGraph& g) {
                            : (!binds(l.wq) || !binds(l.wk) || (!l.k_eq_v && !binds(l.wv)))) ||
                    !binds(l.wo) || (l.attn_gate_w && !binds(l.attn_gate_w))) return false;
     }
-    return !g.has_lm_head || (binds(g.lm_head_w) && ggml_is_quantized(g.lm_head_w->type));
+    return !g.has_lm_head || (binds(g.lm_head_w) &&
+                              (ggml_is_quantized(g.lm_head_w->type) || g.lm_head_w->type == GGML_TYPE_BF16));
 }
 
 using LlmExecutor = decltype(&execute_matched_dense_graph);
@@ -298,6 +299,15 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
         MatchedLlmGraph llm;
         if (!match_transformer_llm_graph(cgraph, llm)) return std::nullopt;
         execute = select_llm_executor(ctx, llm);
+        const bool any_post_rope_qkn = std::any_of(
+            llm.layers.begin(), llm.layers.end(),
+            [](const MatchedLlmLayer& l) { return l.qk_norm_post_rope; });
+        if (any_post_rope_qkn &&
+            execute != execute_matched_dense_graph &&
+            execute != execute_matched_moe_llm_graph) {
+            ++ctx.stats.fallback_graph_calls;
+            return fallback(0, n_nodes);
+        }
         if (!prepare_llm_rows(ctx, llm, execute)) return GGML_STATUS_FAILED;
         // Check actual packing once, before admitting this graph to the cache.
         // A cache hit must not lock or walk the weight map on every token.

@@ -131,7 +131,7 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
         }
         {
             BufferContext* hb = nullptr; RepackedTensorInfo hmeta;
-            if (resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
+            if (resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) {
                 OutputHeadConfig hc;
                 hc.M = 1u; hc.hidden_size = g.hidden_size; hc.vocab_size = g.vocab_size;
                 hc.lm_head_bits = hmeta.weight_bits; hc.group_size = hmeta.group_size;
@@ -354,7 +354,8 @@ void MoeRequest::profile_gather(CachedMoeOnChipPlan* plan, uint32_t p2_tn, uint3
                     ac.M = 1u; ac.kv_bucket = plan->kv_bucket; ac.max_seq = batch.max_seq;
                     ac.n_heads = tcfg.n_heads; ac.n_kv_heads = tcfg.n_kv_heads;
                     ac.head_dim = tcfg.head_dim; ac.rotary_dim = tcfg.rotary_dim;
-                    ac.has_qk_norm = tcfg.has_qk_norm; ac.attn_output_gate = tcfg.attn_output_gate;
+                    ac.has_qk_norm = tcfg.has_qk_norm; ac.qk_norm_post_rope = tcfg.qk_norm_post_rope;
+                    ac.attn_output_gate = tcfg.attn_output_gate;
                     ac.rms_eps = tcfg.rms_eps;
                     ac.tag_q = kTagActNeuron; ac.offset_q = plan->neuron_layout.q;
                     ac.tag_k = kTagActNeuron; ac.offset_k = plan->neuron_layout.k;
@@ -517,7 +518,7 @@ void MoeRequest::profile_host(CachedMoeDecodePlan* plan, const HostConfig& confi
         {
             BufferContext* hb = nullptr;
             RepackedTensorInfo hmeta;
-            if (resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
+            if (resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) {
                 OutputHeadConfig hc;
                 hc.M = 1u; hc.hidden_size = g.hidden_size; hc.vocab_size = g.vocab_size;
                 hc.lm_head_bits = hmeta.weight_bits; hc.group_size = hmeta.group_size;

@@ -313,6 +313,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
 
             tcfg.has_qk_norm = (l.q_norm_w != nullptr);
             tcfg.has_full_qk_norm = l.has_full_qk_norm;
+            tcfg.qk_norm_post_rope = l.qk_norm_post_rope;
             tcfg.has_v_norm = l.has_v_norm;
             tcfg.v_norm_eps = l.v_norm_eps;
             tcfg.fused_qkv = (l.wqkv != nullptr);
@@ -396,7 +397,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
     if (fuse_head && g.has_output_norm && g.has_lm_head) {
         BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
-        if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
+        if (!resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) {
             throw std::runtime_error("cv84x6-ggml: missing lm_head repacked meta");
         }
         OutputHeadConfig hc;
