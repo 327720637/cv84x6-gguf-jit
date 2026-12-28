@@ -278,11 +278,17 @@ Result GraphDispatch::try_loop_llm() const {
                      loop_g.n_slots, loop_g.vocab_unpadded, loop_g.vocab_padded,
                      loop_g.has_fused_get_rows ? 1 : 0, (loop_g.last_node_idx < n_nodes - 1) ? 1 : 0);
     }
+    const auto launches = ctx.stats.multi_fullnet_launches;
     try {
         auto st = execute_matched_loop_graph(ctx, loop_g);
         if (st == GGML_STATUS_SUCCESS) {
             return fallback(loop_g.last_node_idx + 1, n_nodes);
         }
+        if (ctx.stats.multi_fullnet_launches == launches) {
+            ++ctx.stats.fallback_graph_calls;
+            return fallback(0, n_nodes);
+        }
+        ctx.drain_after_error();
         return st;
     } catch (const std::exception& e) {
         ctx.drain_after_error();

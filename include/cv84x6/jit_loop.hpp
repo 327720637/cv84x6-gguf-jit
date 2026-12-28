@@ -107,6 +107,7 @@ struct ResidualShortConvConfig {
     bool has_state = true;
     bool has_dynamic = false;    // Input-dependent per-head taps
     uint32_t n_dyn_heads = 0;    // Must divide channels; (channels / n_dyn_heads) % 16 == 0
+    uint32_t dyn_stride = 0;     // Row stride of offset_dynamic in BF16 elems (0 -> n_dyn_heads * conv_kernel)
     float out_scale = 0.0f;      // 0.0f -> 1 / sqrt((has_dynamic ? 2 : 1) * conv_kernel + 1)
     bool fuse_residual_add = false;
 
@@ -127,6 +128,9 @@ struct ResidualShortConvConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+bool validate_residual_shortconv_config(const ResidualShortConvConfig& cfg,
+                                        uint32_t num_cores,
+                                        std::string* err = nullptr);
 uint32_t emit_residual_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualShortConvConfig& cfg);
 
 struct RelBiasFaConfig {

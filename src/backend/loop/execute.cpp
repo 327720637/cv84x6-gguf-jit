@@ -459,6 +459,9 @@ LoopScratch plan_loop_scratch(const MatchedLoopGraph& g, uint32_t M, bool is_onc
         if (v.k_conv.dyn_proj_w) {
             max_dyn_pad = std::max(max_dyn_pad, align_up(v.k_conv.n_dyn_heads * v.k_conv.conv_kernel, 16u));
         }
+        if (v.v_conv.dyn_proj_w) {
+            max_dyn_pad = std::max(max_dyn_pad, align_up(v.v_conv.n_dyn_heads * v.v_conv.conv_kernel, 16u));
+        }
         for (int c = 0; c < 4; ++c) {
             if (v.loop_ctrl[c].active) max_rank = std::max(max_rank, v.loop_ctrl[c].gate_rank);
         }
@@ -801,6 +804,7 @@ void emit_visit_pre_moe(MultiCoreCmdBuffer& cmd, WeightTagTable& wtable,
         cc.has_state = (v.conv_states_all != nullptr);
         cc.has_dynamic = (mc.dyn_proj_w != nullptr);
         cc.n_dyn_heads = mc.n_dyn_heads;
+        cc.dyn_stride = cc.has_dynamic ? align_up(mc.n_dyn_heads * mc.conv_kernel, 16u) : 0u;
         cc.out_scale = mc.out_scale;
         cc.fuse_residual_add = fuse_res;
         cc.tag_act = kTagActNeuron;
@@ -1129,6 +1133,126 @@ void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCach
     ctx.stats.multi_fullnet_launches++;
 }
 
+// Pre-launch admission check across ALL visits and global dimensions so an unsupported
+// core layout (e.g. 2 dynamic conv heads on 4 cores) or dimension mismatch declines with
+// zero NPU launches and zero KV/conv state mutations.
+bool validate_loop_graph_layout(const MatchedLoopGraph& g, uint32_t num_cores, const char*& why) {
+    if (!CoreTopology::is_supported_width(num_cores)) {
+        why = "unsupported_num_cores";
+        return false;
+    }
+    const uint32_t M = g.M;
+    const uint32_t H = g.hidden_size;
+    if (M == 0 || H == 0 || (H % (num_cores * kNpuNum)) != 0 || (H % 64u) != 0) {
+        why = "invalid_global_dims";
+        return false;
+    }
+    if (g.n_slots == 0 || g.visits.empty()) {
+        why = "empty_slots_or_visits";
+        return false;
+    }
+    auto slots_valid = [&](const std::vector<int32_t>& slots, uint32_t max_states) -> bool {
+        if (slots.empty() || slots.size() > max_states) return false;
+        for (int32_t s : slots) {
+            if (s < 0 || static_cast<uint32_t>(s) >= g.n_slots) return false;
+        }
+        return true;
+    };
+    if (g.n_outputs > 0) {
+        if (!slots_valid(g.output_res_mix.state_slots, DepthMixConfig::kMaxStates) ||
+            !g.output_res_mix.query || !g.output_norm_w || !g.lm_head_w || !g.logits_tensor ||
+            g.vocab_unpadded > g.vocab_padded) {
+            why = "invalid_output_head_layout";
+            return false;
+        }
+    }
+
+    auto conv_valid = [&](const MatchedResidualConv& mc, uint32_t n_seqs, uint32_t n_seq_tokens) -> bool {
+        if (!mc.conv_w || static_cast<uint64_t>(n_seqs) * n_seq_tokens != M) {
+            return false;
+        }
+        ResidualShortConvConfig cc;
+        cc.channels = mc.channels;
+        cc.conv_kernel = mc.conv_kernel;
+        cc.n_seqs = n_seqs;
+        cc.n_seq_tokens = n_seq_tokens;
+        cc.has_dynamic = (mc.dyn_proj_w != nullptr);
+        cc.n_dyn_heads = mc.n_dyn_heads;
+        cc.dyn_stride = cc.has_dynamic ? align_up(mc.n_dyn_heads * mc.conv_kernel, 16u) : 0u;
+        return validate_residual_shortconv_config(cc, num_cores);
+    };
+
+    for (const auto& v : g.visits) {
+        if (v.inp_slot < 0 || static_cast<uint32_t>(v.inp_slot) >= g.n_slots ||
+            v.out_slot < 0 || static_cast<uint32_t>(v.out_slot) >= g.n_slots) {
+            why = "visit_slot_oob";
+            return false;
+        }
+        if (!v.wq || !v.wk || !v.wv || !v.wo || !v.wqkv_gate || !v.attn_rel ||
+            !v.attn_rel_bias || !v.attn_sink_proj || !v.k_cache || !v.v_cache ||
+            !v.k_idxs || !v.kq_mask || !v.bias_idxs ||
+            !v.ffn_gate_inp || !v.ffn_gate_up_exps || !v.ffn_down_exps ||
+            !v.ffn_norm_w || !v.ffn_res_mix.query) {
+            why = "visit_missing_tensor";
+            return false;
+        }
+        if (v.n_heads == 0 || v.n_kv_heads == 0 || (v.n_heads % v.n_kv_heads) != 0 ||
+            v.head_dim == 0 || (v.head_dim % 16u) != 0 ||
+            v.n_rel == 0 || (v.n_rel % 16u) != 0 ||
+            v.qk_clip <= 0.0f || v.rel_clip <= 0.0f ||
+            v.fa_n_streams == 0 || (M % v.fa_n_streams) != 0) {
+            why = "visit_invalid_attn_dims";
+            return false;
+        }
+        if (v.n_experts == 0 || v.top_k == 0 || v.top_k > v.n_experts ||
+            v.ffn_exp_size == 0 || (v.ffn_exp_size % 64u) != 0) {
+            why = "visit_invalid_moe_dims";
+            return false;
+        }
+        if (v.loop_msg_mix.active) {
+            if (!v.loop_msg_mix.query || v.loop_msg_mix.n_queries != 4u ||
+                !slots_valid(v.loop_msg_mix.state_slots, DepthMixConfig::kMaxStates)) {
+                why = "visit_invalid_loop_msg_mix";
+                return false;
+            }
+            for (int c = 0; c < 4; ++c) {
+                const auto& lc = v.loop_ctrl[c];
+                if (!lc.active || lc.gate_rank == 0 || (lc.gate_rank % 16u) != 0 ||
+                    !lc.ctrl_down || !lc.ctrl_gain || !lc.ctrl_forget) {
+                    why = "visit_invalid_loop_ctrl";
+                    return false;
+                }
+            }
+        }
+        if (v.attn_res_mix.active) {
+            if (!v.attn_res_mix.query ||
+                (v.attn_res_mix.n_queries != 1u && v.attn_res_mix.n_queries != 3u) ||
+                !slots_valid(v.attn_res_mix.state_slots, DepthMixConfig::kMaxStates)) {
+                why = "visit_invalid_attn_res_mix";
+                return false;
+            }
+        }
+        if (v.ffn_res_mix.state_slots.size() + 1u > DepthMixConfig::kMaxStates) {
+            why = "visit_invalid_ffn_res_mix";
+            return false;
+        }
+        for (int32_t s : v.ffn_res_mix.state_slots) {
+            if (s < 0 || static_cast<uint32_t>(s) >= g.n_slots) {
+                why = "visit_ffn_res_slot_oob";
+                return false;
+            }
+        }
+        if (!conv_valid(v.k_conv, v.conv_n_seqs, v.conv_n_seq_tokens) ||
+            !conv_valid(v.v_conv, v.conv_n_seqs, v.conv_n_seq_tokens) ||
+            !conv_valid(v.attn_post_conv, v.conv_n_seqs, v.conv_n_seq_tokens) ||
+            !conv_valid(v.ffn_post_conv, v.conv_n_seqs, v.conv_n_seq_tokens)) {
+            why = "visit_invalid_conv_core_layout";
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGraph& g) {
@@ -1138,6 +1262,11 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
     };
     if (!ctx.dev_ctx || !ctx.dev_ctx->rt || g.visits.empty()) return fail("no_rt_or_visits");
     BareRuntime& rt = *ctx.dev_ctx->rt;
+
+    const char* layout_err = nullptr;
+    if (!validate_loop_graph_layout(g, rt.num_cores(), layout_err)) {
+        return fail(layout_err);
+    }
 
     BufferContext* wbuf0 = g.visits.front().wq ? find_buffer(g.visits.front().wq->buffer) : nullptr;
     if (!wbuf0) return fail("no_wbuf0");
@@ -1157,7 +1286,9 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             uint8_t tg = 0;
             RepackedTensorInfo gum{}, dnm{};
             if (!wtable.resolve_repacked(v.ffn_gate_up_exps, tg, gum) || !gum.moe_sliced.enabled() ||
-                !wtable.resolve_repacked(v.ffn_down_exps, tg, dnm) || !dnm.moe_sliced.enabled()) {
+                (v.ffn_exp_size % gum.moe_sliced.slice_n) != 0 ||
+                !wtable.resolve_repacked(v.ffn_down_exps, tg, dnm) || !dnm.moe_sliced.enabled() ||
+                (H % dnm.moe_sliced.slice_n) != 0) {
                 can_onchip_decode = false;
                 break;
             }
@@ -1370,12 +1501,17 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
         ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(n_out) * g.vocab_padded * sizeof(uint16_t));
     }
 
-    // Read inp_out_ids if present
+    // Read inp_out_ids if present (validate bounds BEFORE first NPU launch!)
     std::vector<int32_t> out_ids;
     if (g.inp_out_ids && n_out > 0) {
         out_ids.resize(n_out);
         if (!read_tensor_to_host(g.inp_out_ids, out_ids.data(), n_out * sizeof(int32_t))) {
             return fail("read_out_ids");
+        }
+        for (uint32_t r = 0; r < n_out; ++r) {
+            if (out_ids[r] < 0 || static_cast<uint32_t>(out_ids[r]) >= M) {
+                return fail("out_id_oob");
+            }
         }
     }
 
