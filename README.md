@@ -2,7 +2,7 @@
 
 ## ⚠️ 本项目为99% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`** 与 **`onnxruntime-ggml`**。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **60 款开源社区模型**（覆盖 LLM / MoE / VLM / Omni / Embedding / Rerank / ASR / TTS / Diffusion / ONNX）。
 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
@@ -22,7 +22,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 - **零改动对接多代上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v2/v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）、`sd-*`（文生图与音视频联合生成 Diffusion/DiT）及 `onnxruntime-ggml`（ONNX Runtime GGML EP）。
 - **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / 3:1 SWA+NoPE 4-Norm / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ Linear-HC + GDP + Latent MoE（`MXFP4`）/ ViT / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
 - **双芯硬件 C2C AllReduce 与异步流水协同**：支持 SoC + PCIe EP 及多 PCIe EP 双芯 `TP=2` / `PP=2`；`TP=2` 具备硬件 CDMA C2C BF16 AllReduce + 单发射整图融合（实测 `Qwen3.5-4B 61.21 t/s`、`Qwen3.8-27B 11.26 t/s (1.86×)`、`Muse-Glimmer-1.5-30B 13.30 t/s (1.86×)`、`Qwen3.6-35B-A3B` `tg128 64.84 t/s / pp2048 2,116 t/s`、`Qwen4-35B-A3B` `tg128 43.50 t/s / pp2048 1,261 t/s`，`ar_pct=0.0%`）；`PP=2` 具备常驻双线程异步乒乓流水线与原生 HC+QSA+PLE 4-stream 支持（实测 `Qwen3.6` `pp8192 2,272.5 t/s` / `SPLIT=19,21` **`2,349.5 t/s`**、`Qwen4` `pp4096 1,214.5 t/s` / `SPLIT=18,22` **`1,244.7 t/s`**、`Qwen3-0.6B` `pp2048 10,306.9 t/s (2.28×)`），无 C2C 拓扑下无感回退 `DeviceLink`（`FORCE_HOST_XFER=1` 衰减 `<0.7%`）。
-- **零二次量化直通与 TPU+VPP 双堆协同**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `MXFP4` / `BF16` / `F16` 原生无损重排与 `TPU + VPP` 双 ION 堆无缝扩展（64GB 单芯实测 95B `NemoChonk-Nano-95B-A7B` `pp512 592.8 t/s / tg128 17.78 t/s`），全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
+- **零二次量化直通与 TPU+VPP 双堆协同**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_0` / `Q5_1` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `MXFP4` / `NVFP4` / `BF16` / `F16` 原生无损重排与 `TPU + VPP` 双 ION 堆无缝扩展（64GB 单芯实测 95B `NemoChonk-Nano-95B-A7B` `pp512 592.8 t/s / tg128 17.78 t/s`），全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
 - **高并发连续合批与极速 MoE**：支持 `B=1..8` 跨架构 Continuous Batching（16 无冲突 KV Tag、小批量转置 64-Lane `sMM2`、Unified KV 零串扰），Sparse MoE 具备片上迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码与静态命令复用。
 - **`1/2/4-Core` 运行时物理绑核共存**：同一份 `.gguf` 免离线重编，启动时设置 `CV84X6_CORE_LIST`（如 `3`、`0,1`、`2,3`）即可现场切核并隔离硬件 `MsgSync`，与传统 BModel 同板满载零干扰共存。
 - **极简运行依赖**：`libggml-cv84x6.so` 仅直接链接 `libggml-base.so.1`、`libbmlib.so.0` 与系统标准库（0 `libbmrt.so`、0 `tpu-mlir`、0 `libgomp.so`）。
@@ -35,10 +35,10 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ### 第 1 步：下载并校验单一整合 `.deb` 包
 
-从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.2.1` 为例，升级新版只需替换 `VER`）：
+从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.3.0` 为例，升级新版只需替换 `VER`）：
 
 ```bash
-VER=1.2.1
+VER=1.3.0
 BASE_URL="https://github.com/zfsopv/cv84x6-gguf-jit/releases/download/v${VER}"
 
 curl -fL -C - -O "${BASE_URL}/cv84x6-gguf-jit_${VER}_arm64.deb"
@@ -135,7 +135,7 @@ cmake --build build-evb -j8
 ctest --test-dir build-evb --output-on-failure
 ```
 
-### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 22 组单测）
+### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 31 组单测）
 
 ```bash
 # Release (-Werror)
@@ -302,11 +302,11 @@ bash tools/run_sim_selftest.sh --build-dir ./build-sim --llama-bin /path/to/llam
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
 src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
 sim/              可选无 EVB 全链路仿真器（Drop-in libcv84x6_sim_bmlib.so：6 拓扑、CUDA 加速核、9 引擎离散事件计时与实硅标定档位 sim/hw_profile.hpp）
-tests/            23 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双/四 Rank 仿真、HC PP=2/4 切分仿真、TDNN/转换器单测与 50-op 奇偶校验）
-tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审、无 EVB 仿真自测（run_sim_selftest.sh）与评测工具
+tests/            31 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双/四 Rank 仿真、HC PP=2/4 切分仿真、Q5_0/Q5_1/NVFP4、流式 Conformer 与 50-op 奇偶校验）
+tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审、无 EVB 仿真自测（run_sim_selftest.sh / run_sim_ci.sh）与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
-VERSION           唯一版本源（SemVer，当前 1.2.1）
+VERSION           唯一版本源（SemVer，当前 1.3.0）
 packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、25 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
 AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
