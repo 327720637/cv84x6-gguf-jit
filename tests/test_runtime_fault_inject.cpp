@@ -2,6 +2,7 @@
 // own fault points. No mock definitions are linked into the plugin.
 #include "cv84x6/runtime.hpp"
 #include "allocation_fault.hpp"
+#include "backend/loop/command_buffer.hpp"
 #include "bmlib_runtime.h"
 #include "test_framework.hpp"
 
@@ -491,6 +492,75 @@ TEST_CASE(normal_unwind) {
         cv84x6::BareRuntime runtime;
         cv84x6::IonBuffer buffer(runtime.alloc_ion(4096));
         ASSERT_TRUE(buffer.valid());
+    }
+    driver.verify();
+}
+
+TEST_CASE(loop_command_slots_survive_failed_growth_and_retry) {
+    for (bool mapped : {false, true}) {
+        driver = {};
+        driver.multi_ctx = driver.allow_launch = driver.allow_dma = driver.allow_flush_inv = true;
+        {
+            cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+            cv84x6::backend::LoopCommandBuffer slots;
+            cv84x6::MultiCoreCmdBuffer small(rt.topology()), large(rt.topology());
+            small.emit_all_cores_barrier(0x18);
+            small.finalize();
+            // The mock records uploads without interpreting the synthetic stream.
+            std::vector<uint8_t> data((1u << 20) + 128u, 0x55);
+            large.core(3).emit_raw_gdma_dep(data.data(), data.size());
+            large.finalize();
+
+            slots.launch(rt, small, {}, mapped);
+            const auto payload = driver.last_launch_bytes;
+            const auto allocations = driver.allocations;
+            driver.heap_oom.fill(true);
+            bool threw = false;
+            try {
+                slots.launch(rt, large, {}, mapped);
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            ASSERT_TRUE(threw);
+            ASSERT_EQ(driver.launch_calls, 1u);
+            // A small retry must use the original addresses even during OOM.
+            slots.launch(rt, small, {}, mapped);
+            ASSERT_TRUE(driver.last_launch_bytes == payload);
+            ASSERT_EQ(driver.allocations, allocations);
+
+            driver.heap_oom.fill(false);
+            slots.launch(rt, large, {}, mapped);
+            ASSERT_EQ(driver.launch_calls, 3u);
+            ASSERT_EQ(driver.allocations, allocations + 1u);
+            ASSERT_EQ(driver.multi_mem.size(), 1u);
+            const auto& mem = driver.multi_mem.begin()->second;
+            ASSERT_EQ(mem.size(), 16u << 20);
+            const auto& last = large.core(3);
+            ASSERT_TRUE(std::memcmp(mem.data() + (14u << 20), last.gdma_data(), last.gdma_size()) == 0);
+        }
+        driver.verify();
+    }
+}
+
+TEST_CASE(loop_concurrent_visits_share_one_mapped_allocation) {
+    driver = {};
+    driver.multi_ctx = driver.allow_launch = driver.allow_dma = driver.allow_flush_inv = true;
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::backend::LoopCommandBuffer slots;
+        auto visit = [&](uint16_t msg_id) {
+            cv84x6::MultiCoreCmdBuffer cmd(rt.topology());
+            cmd.emit_all_cores_barrier(msg_id);
+            cmd.finalize();
+            for (int i = 0; i < 32; ++i) slots.launch(rt, cmd, {}, true);
+        };
+        auto other = std::async(std::launch::async, visit, 0x18);
+        visit(0x19);
+        other.get();
+        ASSERT_EQ(driver.launch_calls, 64u);
+        ASSERT_EQ(driver.mmap_calls, 1u);
+        ASSERT_EQ(driver.multi_mem.size(), 1u);
+        ASSERT_TRUE(!rt.has_inflight());
     }
     driver.verify();
 }

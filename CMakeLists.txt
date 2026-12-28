@@ -143,7 +143,7 @@ if(CV84X6_BUILD_TESTS)
     # fault-injection symbols into cv84x6_runtime or the loadable backend.
     add_executable(test_runtime_fault_inject
         tests/test_runtime_fault_inject.cpp tests/allocation_fault.cpp src/runtime.cpp)
-    target_include_directories(test_runtime_fault_inject PRIVATE packaging/ci_bmlib_stub/include)
+    target_include_directories(test_runtime_fault_inject PRIVATE src packaging/ci_bmlib_stub/include)
     target_link_libraries(test_runtime_fault_inject PRIVATE cv84x6_core ${CMAKE_DL_LIBS})
     set_target_properties(test_runtime_fault_inject PROPERTIES ENABLE_EXPORTS ON)
     target_compile_options(test_runtime_fault_inject PRIVATE -Wall -Wextra -Wpedantic)
@@ -612,6 +612,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
                 target_compile_definitions(test_ggml_backend PRIVATE CV84X6_ENABLE_BMLIB)
             endif()
             target_include_directories(test_ggml_backend PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/src
                 ${CMAKE_CURRENT_SOURCE_DIR}/include
                 ${CV84X6_GGML_INCLUDE_DIRS}
             )

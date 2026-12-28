@@ -4,11 +4,14 @@
 #include "backend/conversion.hpp"
 #include "backend/sequence.hpp"
 #include "backend/tensor.hpp"
+#include "backend/weight_tags.hpp"
 #include "cv84x6/jit_loop.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_moe.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "command_buffer.hpp"
 #include "recurrent_move.hpp"
+#include "weight_key.hpp"
 
 #include <algorithm>
 #include <array>
@@ -16,7 +19,6 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
@@ -30,57 +32,8 @@ constexpr uint8_t kTagAux = 13u;
 constexpr uint8_t kTagConvState = 14u;
 constexpr std::array<uint8_t, 4> kKvReadTags = {5u, 6u, 7u, 8u};
 constexpr std::array<uint8_t, 4> kKvWriteTags = {16u, 17u, 18u, 19u};
-constexpr std::array<uint8_t, 8> kWeightBufTags = {9u, 21u, 22u, 23u, 24u, 25u, 26u, 27u};
 
 constexpr uint32_t kDecodeVisitsPerSegment = 12u; // Keeps cmd_id_dep well below 20-bit HW limit even on 1-core
-
-// ----------------------------------------------------------------------------
-// Multi-Buffer Weight & KV Tag Tables
-// ----------------------------------------------------------------------------
-
-struct WeightTagTable {
-    std::vector<BufferContext*> bufs;
-
-    bool register_buf(BufferContext* b, uint8_t& out_tag) {
-        if (!b) return false;
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            if (bufs[i] == b) {
-                out_tag = kWeightBufTags[i];
-                return true;
-            }
-        }
-        if (bufs.size() >= kWeightBufTags.size()) return false;
-        out_tag = kWeightBufTags[bufs.size()];
-        bufs.push_back(b);
-        return true;
-    }
-
-    bool resolve_raw(const ggml_tensor* t, uint8_t& out_tag, uint64_t& out_off) {
-        if (!t || !t->buffer) return false;
-        BufferContext* b = find_buffer(t->buffer);
-        if (!b || !register_buf(b, out_tag)) return false;
-        out_off = b->offset_of(t);
-        return true;
-    }
-
-    bool resolve_repacked(const ggml_tensor* t, uint8_t& out_tag, RepackedTensorInfo& out_meta) {
-        if (!t || !t->buffer) return false;
-        BufferContext* b = find_buffer(t->buffer);
-        if (!b || !register_buf(b, out_tag)) return false;
-        const uint64_t off = b->offset_of(t);
-        std::lock_guard<std::mutex> lk(b->mu);
-        auto it = b->repacked_map.find(off);
-        if (it == b->repacked_map.end()) return false;
-        out_meta = it->second;
-        return true;
-    }
-
-    void bind(std::vector<TensorBinding>& inputs) const {
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            inputs.push_back({bufs[i]->base_addr, make_tagged_addr(kWeightBufTags[i], 0), 0});
-        }
-    }
-};
 
 struct KvTagTable {
     std::vector<BufferContext*> read_bufs;
@@ -100,15 +53,14 @@ struct KvTagTable {
     }
 };
 
-// ----------------------------------------------------------------------------
-// Model-Scoped Deduplicated Auxiliary ION Pack (cached once per model)
-// ----------------------------------------------------------------------------
+} // namespace
+
+// Model-scoped auxiliary ION pack and host scalars.
 
 struct LoopSharedPlanCache {
     detail::BoundedCache<BackendContext::SparseKey, detail::StaticProgram, BackendContext::ShapeHash>
         plans{256, 256u << 20};
-    IonBuffer dyn_cmd_ion;
-    size_t dyn_slot_stride = 0;
+    LoopCommandBuffer commands;
 };
 
 struct LoopCtrlAux {
@@ -168,26 +120,16 @@ struct LoopAuxPack {
     uint64_t output_norm_off = 0;
 
     std::vector<LoopVisitAux> visits;
-    std::vector<BufferContext*> wbufs;
+    WeightTagTable weights;
     std::unordered_map<const ggml_tensor*, uint64_t> bf16_proj_fallback;
     std::shared_ptr<LoopSharedPlanCache> shared_plans;
 };
 
-std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRuntime& rt,
-                                                  const MatchedLoopGraph& g,
-                                                  WeightTagTable& wtable) {
-    const uint64_t key = 0x4C4F4F5041555800ULL ^ g.structural_hash;
-    {
-        std::lock_guard<std::mutex> lk(wbuf0->mu);
-        auto it = wbuf0->linear_hc_aux_packs.find(key);
-        if (it != wbuf0->linear_hc_aux_packs.end()) {
-            auto pack = std::static_pointer_cast<LoopAuxPack>(it->second);
-            wtable.bufs = pack->wbufs;
-            return pack;
-        }
-    }
+namespace {
 
+std::shared_ptr<LoopAuxPack> build_loop_aux_pack(BareRuntime& rt, const MatchedLoopGraph& g) {
     auto pack = std::make_shared<LoopAuxPack>();
+    auto& wtable = pack->weights;
     pack->visits.resize(g.visits.size());
 
     size_t total_bytes = 0;
@@ -269,7 +211,7 @@ std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRunt
         return {o0, o1};
     };
 
-    // Register all quantized weight buffers first so wtable.bufs is complete;
+    // Register all quantized weight buffers first so wtable is complete;
     // unquantized BF16/F16/F32 projections fall back cleanly to aux_ion BF16 storage.
     auto reg_q = [&](const ggml_tensor* t, bool allow_bf16_fallback = true) {
         if (!t) return;
@@ -432,18 +374,7 @@ std::shared_ptr<LoopAuxPack> ensure_loop_aux_pack(BufferContext* wbuf0, BareRunt
         }
     }
 
-    pack->wbufs = wtable.bufs;
-    std::lock_guard<std::mutex> lk(wbuf0->mu);
-    constexpr uint64_t kSharedPlansKey = 0x4C4F4F50504C414EULL;
-    auto sp_it = wbuf0->linear_hc_aux_packs.find(kSharedPlansKey);
-    if (sp_it != wbuf0->linear_hc_aux_packs.end()) {
-        pack->shared_plans = std::static_pointer_cast<LoopSharedPlanCache>(sp_it->second);
-    } else {
-        pack->shared_plans = std::make_shared<LoopSharedPlanCache>();
-        wbuf0->linear_hc_aux_packs.emplace(kSharedPlansKey, pack->shared_plans);
-    }
-    auto [it, ins] = wbuf0->linear_hc_aux_packs.try_emplace(key, pack);
-    return std::static_pointer_cast<LoopAuxPack>(it->second);
+    return pack;
 }
 
 // ----------------------------------------------------------------------------
@@ -1192,61 +1123,9 @@ void launch_program(BackendContext& ctx, BareRuntime& rt, const detail::StaticPr
     ctx.stats.multi_fullnet_launches++;
 }
 
-// Upload and launch an ephemeral per-visit command buffer in a fixed-slot reusable ION buffer.
-// Reusing the same 2*num_cores physical stream addresses avoids per-visit ION alloc/free IOCTLs
-// and keeps firmware/simulator stream decode caches O(1) across long prefill sequences.
 void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCache& cache,
                         const MultiCoreCmdBuffer& cmd, const std::vector<TensorBinding>& bindings) {
-    const uint32_t nc = cmd.num_cores();
-    size_t max_stream = 4096u;
-    for (uint32_t c = 0; c < nc; ++c) {
-        max_stream = std::max<size_t>(max_stream, cmd.core(c).bdc_size());
-        max_stream = std::max<size_t>(max_stream, cmd.core(c).gdma_size());
-    }
-    const size_t need_stride = align_up_sz(max_stream, 4096u);
-    if (!cache.dyn_cmd_ion.valid() || need_stride > cache.dyn_slot_stride) {
-        size_t stride = std::max<size_t>(cache.dyn_slot_stride ? cache.dyn_slot_stride : (1u << 20), need_stride);
-        // Round up to next power-of-two (4 KiB multiple) to avoid repeated growth reallocations.
-        size_t p2 = 4096u;
-        while (p2 < stride) p2 <<= 1;
-        cache.dyn_slot_stride = p2;
-        cache.dyn_cmd_ion = rt.alloc_ion(static_cast<size_t>(kCoreNum) * 2u * p2);
-    }
-
-    const size_t stride = cache.dyn_slot_stride;
-    const uint64_t base = cache.dyn_cmd_ion.device_addr();
-    MultiFullnetRequest req;
-    req.num_cores = nc;
-    req.inputs = bindings;
-
-    // Keep dyn_cmd_ion persistently mapped across visits (auto-unmapped on resize or destructor)
-    // to avoid per-visit mmap/munmap + ARM soft page-fault storms during long prefills.
-    auto* dst = ctx.opt_mmap_ion ? static_cast<uint8_t*>(cache.dyn_cmd_ion.map()) : nullptr;
-    for (uint32_t c = 0; c < nc; ++c) {
-        const auto& core = cmd.core(c);
-        const size_t bdc_off = static_cast<size_t>(2u * c) * stride;
-        const size_t gdma_off = static_cast<size_t>(2u * c + 1u) * stride;
-        req.bdc_cmd_addrs[c] = base + bdc_off;
-        req.gdma_cmd_addrs[c] = base + gdma_off;
-        req.cmd_groups[c].push_back({
-            static_cast<int32_t>(core.bdc_cmd_count()), static_cast<int32_t>(core.gdma_cmd_count()),
-            static_cast<uint32_t>(core.bdc_size()), static_cast<uint32_t>(core.gdma_size())});
-        if (dst) {
-            if (core.bdc_size()) {
-                std::memcpy(dst + bdc_off, core.bdc_data(), core.bdc_size());
-                cache.dyn_cmd_ion.flush(bdc_off, align_up_sz(core.bdc_size(), 64u));
-            }
-            if (core.gdma_size()) {
-                std::memcpy(dst + gdma_off, core.gdma_data(), core.gdma_size());
-                cache.dyn_cmd_ion.flush(gdma_off, align_up_sz(core.gdma_size(), 64u));
-            }
-        } else {
-            if (core.bdc_size()) cache.dyn_cmd_ion.upload(core.bdc_data(), core.bdc_size(), bdc_off);
-            if (core.gdma_size()) cache.dyn_cmd_ion.upload(core.gdma_data(), core.gdma_size(), gdma_off);
-        }
-    }
-
-    rt.launch_sync(req);
+    cache.commands.launch(rt, cmd, bindings, ctx.opt_mmap_ion);
     ctx.stats.multi_fullnet_launches++;
 }
 
@@ -1263,8 +1142,8 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
     BufferContext* wbuf0 = g.visits.front().wq ? find_buffer(g.visits.front().wq->buffer) : nullptr;
     if (!wbuf0) return fail("no_wbuf0");
 
-    WeightTagTable wtable;
-    auto aux = ensure_loop_aux_pack(wbuf0, rt, g, wtable);
+    auto aux = wbuf0->loop_packs.get_or_build(loop_weight_key(g), [&] { return build_loop_aux_pack(rt, g); });
+    WeightTagTable wtable = aux->weights;
 
     const uint32_t M = g.M;
     const uint32_t H = g.hidden_size;

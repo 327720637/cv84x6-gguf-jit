@@ -5,6 +5,7 @@
 #include "backend/sampling.hpp"
 #include "backend/sequence.hpp"
 #include "backend/tensor.hpp"
+#include "backend/weight_tags.hpp"
 #include "backend/workers.hpp"
 #include "cv84x6/jit_linear_hc.hpp"
 #include "cv84x6/jit_matmul.hpp"
@@ -33,63 +34,14 @@ constexpr uint8_t kTagIdxKvWrite = 17u;
 constexpr uint8_t kTagSparseKv = 18u;
 constexpr uint8_t kTagIdxScores = 19u;
 constexpr uint8_t kTagIdxMask = 20u;
-constexpr std::array<uint8_t, 8> kWeightBufTags = {9u, 21u, 22u, 23u, 24u, 25u, 26u, 27u};
 
 constexpr uint32_t kPrefillDefaultMaxChunk = 2048u;
 constexpr uint32_t kPrefillWaveCapRows = 16384u; // 16384 * 4096 * 2B = 128 MiB bounded packed_act (fits M=2048 in 2 waves!)
 constexpr uint32_t kIota1BasedDefaultCap = 16384u; // 64 KiB U32 [1..16384] for on-chip sparse bottom-K decode
 
-// ----------------------------------------------------------------------------
-// Multi-Buffer Weight Table (binds 1..8 weight ION buffers across TPU + VPP heaps)
-// ----------------------------------------------------------------------------
+} // namespace
 
-struct WeightTagTable {
-    std::vector<BufferContext*> bufs;
-
-    bool register_buf(BufferContext* b, uint8_t& out_tag) {
-        if (!b) return false;
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            if (bufs[i] == b) {
-                out_tag = kWeightBufTags[i];
-                return true;
-            }
-        }
-        if (bufs.size() >= kWeightBufTags.size()) return false;
-        out_tag = kWeightBufTags[bufs.size()];
-        bufs.push_back(b);
-        return true;
-    }
-
-    bool resolve_raw(const ggml_tensor* t, uint8_t& out_tag, uint64_t& out_off) {
-        if (!t || !t->buffer) return false;
-        BufferContext* b = find_buffer(t->buffer);
-        if (!b || !register_buf(b, out_tag)) return false;
-        out_off = b->offset_of(t);
-        return true;
-    }
-
-    bool resolve_repacked(const ggml_tensor* t, uint8_t& out_tag, RepackedTensorInfo& out_meta) {
-        if (!t || !t->buffer) return false;
-        BufferContext* b = find_buffer(t->buffer);
-        if (!b || !register_buf(b, out_tag)) return false;
-        const uint64_t off = b->offset_of(t);
-        std::lock_guard<std::mutex> lk(b->mu);
-        auto it = b->repacked_map.find(off);
-        if (it == b->repacked_map.end()) return false;
-        out_meta = it->second;
-        return true;
-    }
-
-    void bind(std::vector<TensorBinding>& inputs) const {
-        for (size_t i = 0; i < bufs.size(); ++i) {
-            inputs.push_back({bufs[i]->base_addr, make_tagged_addr(kWeightBufTags[i], 0), 0});
-        }
-    }
-};
-
-// ----------------------------------------------------------------------------
-// Model-Scoped Auxiliary ION Pack & Host Scalars (cached once per model)
-// ----------------------------------------------------------------------------
+// Model-scoped auxiliary ION pack and host scalars.
 
 struct LinearWeightBinding {
     bool is_quantized = false;
@@ -147,7 +99,7 @@ struct LinearHcAuxPack {
 
     // Model-scoped cached weight-buffer table & static topology metadata (eliminates
     // ~450 mutex locks + repacked_map hash lookups on every M==1 decode token!)
-    std::vector<BufferContext*> wbufs;
+    WeightTagTable weights;
     size_t first_fa_idx = SIZE_MAX;
     size_t first_gdp_idx = SIZE_MAX;
     size_t n_gdp_layers = 0;
@@ -162,6 +114,8 @@ struct LinearHcAuxPack {
     std::shared_ptr<LinearHcSharedPlanCache> shared_plans;
 };
 
+namespace {
+
 bool is_float_linear(const ggml_tensor* t) {
     return t && (t->type == GGML_TYPE_F32 || t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16);
 }
@@ -173,23 +127,8 @@ void fetch_small_f32(const ggml_tensor* t, float* dst, size_t max_elems) {
     for (size_t i = 0; i < n; ++i) dst[i] = vals[i];
 }
 
-std::shared_ptr<LinearHcAuxPack> ensure_linear_hc_aux_pack(BufferContext* wbuf0, BareRuntime& rt,
-                                                           const MatchedLlmGraph& g,
-                                                           WeightTagTable& wtable) {
-    const uint64_t key = 0x4C48434100000000ULL ^ g.structural_hash;
-    std::shared_ptr<LinearHcAuxPack> cached_pack;
-    {
-        std::lock_guard<std::mutex> lk(wbuf0->mu);
-        auto it = wbuf0->linear_hc_aux_packs.find(key);
-        if (it != wbuf0->linear_hc_aux_packs.end()) {
-            cached_pack = std::static_pointer_cast<LinearHcAuxPack>(it->second);
-        }
-    }
-    if (cached_pack) {
-        wtable.bufs = cached_pack->wbufs;
-        return cached_pack;
-    }
-
+std::shared_ptr<LinearHcAuxPack> build_linear_hc_aux_pack(BareRuntime& rt, const MatchedLlmGraph& g,
+                                                          WeightTagTable& wtable) {
     auto pack = std::make_shared<LinearHcAuxPack>();
     pack->layers.resize(g.layers.size());
     fetch_small_f32(g.lhc_head_read.w_read, pack->head_read.data(), g.hc_mult);
@@ -332,18 +271,8 @@ std::shared_ptr<LinearHcAuxPack> ensure_linear_hc_aux_pack(BufferContext* wbuf0,
         }
     }
 
-    pack->wbufs = wtable.bufs;
-    std::lock_guard<std::mutex> lk(wbuf0->mu);
-    constexpr uint64_t kSharedPlansKey = 0x4C48435000000001ULL;
-    auto sp_it = wbuf0->linear_hc_aux_packs.find(kSharedPlansKey);
-    if (sp_it != wbuf0->linear_hc_aux_packs.end()) {
-        pack->shared_plans = std::static_pointer_cast<LinearHcSharedPlanCache>(sp_it->second);
-    } else {
-        pack->shared_plans = std::make_shared<LinearHcSharedPlanCache>();
-        wbuf0->linear_hc_aux_packs.emplace(kSharedPlansKey, pack->shared_plans);
-    }
-    auto [it, ins] = wbuf0->linear_hc_aux_packs.try_emplace(key, pack);
-    return std::static_pointer_cast<LinearHcAuxPack>(it->second);
+    pack->weights = wtable;
+    return pack;
 }
 
 // ----------------------------------------------------------------------------
@@ -767,7 +696,7 @@ struct LinearHcRequest {
     BareRuntime* rt;
     BufferContext* wbuf0;
     WeightTagTable wtable{};
-    std::shared_ptr<LinearHcAuxPack> aux{};
+    std::shared_ptr<const LinearHcAuxPack> aux{};
     uint64_t aux_base = 0;
 
     BufferContext* kv_buf = nullptr;
@@ -847,18 +776,8 @@ struct LinearHcRequest {
 bool LinearHcRequest::resolve_and_stage() {
     // Fast path: reuse model-scoped cached weight-buffer table & static topology metadata
     // (eliminates ~450 mutex locks + repacked_map hash lookups on every M==1 decode token!)
-    {
-        const uint64_t key = 0x4C48434100000000ULL ^ g.structural_hash;
-        std::lock_guard<std::mutex> lk(wbuf0->mu);
-        auto it = wbuf0->linear_hc_aux_packs.find(key);
-        if (it != wbuf0->linear_hc_aux_packs.end()) {
-            aux = std::static_pointer_cast<LinearHcAuxPack>(it->second);
-        }
-    }
-
-    if (aux && !aux->wbufs.empty()) {
-        aux_base = aux->aux_ion.device_addr();
-        wtable.bufs = aux->wbufs;
+    aux = wbuf0->linear_hc_packs.find(g.structural_hash);
+    if (aux) {
         n_gdp_layers = aux->n_gdp_layers;
         gdp_h = aux->gdp_h; gdp_d = aux->gdp_d; gdp_v = aux->gdp_v; gdp_r = aux->gdp_r; gdp_ch = aux->gdp_ch;
         fa_nh = aux->fa_nh; fa_nkv = aux->fa_nkv; fa_hd = aux->fa_hd;
@@ -990,21 +909,26 @@ bool LinearHcRequest::resolve_and_stage() {
             if (!wtable.resolve_repacked(g.lm_head_w, tag, meta)) return false;
         }
 
-        aux = ensure_linear_hc_aux_pack(wbuf0, *rt, g, wtable);
-        aux->first_fa_idx = first_fa_idx;
-        aux->first_gdp_idx = first_gdp_idx;
-        aux->n_gdp_layers = n_gdp_layers;
-        aux->gdp_h = gdp_h; aux->gdp_d = gdp_d; aux->gdp_v = gdp_v; aux->gdp_r = gdp_r; aux->gdp_ch = gdp_ch;
-        aux->fa_nh = fa_nh; aux->fa_nkv = fa_nkv; aux->fa_hd = fa_hd;
-        aux->idx_hd = idx_hd;
-        aux->max_ffn_dense = max_ffn_dense; aux->lat_dim = lat_dim;
-        aux->max_ffn_exp = max_ffn_exp; aux->max_ffn_shexp = max_ffn_shexp;
-        aux->max_experts = max_experts; aux->max_top_k = max_top_k;
-        aux->any_logit_bias = any_logit_bias;
-        aux->all_moe_sliced = all_moe_sliced;
-        aux->wbufs = wtable.bufs;
-        aux_base = aux->aux_ion.device_addr();
+        // Another backend may have published this shape while we resolved
+        // its weights. Recheck before uploading, and never mutate a cache hit.
+        aux = wbuf0->linear_hc_packs.get_or_build(g.structural_hash, [&] {
+            auto pack = build_linear_hc_aux_pack(*rt, g, wtable);
+            pack->first_fa_idx = first_fa_idx;
+            pack->first_gdp_idx = first_gdp_idx;
+            pack->n_gdp_layers = n_gdp_layers;
+            pack->gdp_h = gdp_h; pack->gdp_d = gdp_d; pack->gdp_v = gdp_v; pack->gdp_r = gdp_r; pack->gdp_ch = gdp_ch;
+            pack->fa_nh = fa_nh; pack->fa_nkv = fa_nkv; pack->fa_hd = fa_hd;
+            pack->idx_hd = idx_hd;
+            pack->max_ffn_dense = max_ffn_dense; pack->lat_dim = lat_dim;
+            pack->max_ffn_exp = max_ffn_exp; pack->max_ffn_shexp = max_ffn_shexp;
+            pack->max_experts = max_experts; pack->max_top_k = max_top_k;
+            pack->any_logit_bias = any_logit_bias;
+            pack->all_moe_sliced = all_moe_sliced;
+            return pack;
+        });
     }
+    wtable = aux->weights;
+    aux_base = aux->aux_ion.device_addr();
 
     // Register KV + Direct Indexer cache layouts
     if (first_fa && kv_buf) {

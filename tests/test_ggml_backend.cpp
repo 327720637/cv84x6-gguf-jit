@@ -3,6 +3,9 @@
 #include "cv84x6/isa.hpp"
 #include "cv84x6/jit_layer.hpp"
 #include "cv84x6/jit_ops.hpp"
+#include "backend/loop/weight_key.hpp"
+#include "backend/weight_pack_cache.hpp"
+#include "backend/weight_tags.hpp"
 #include "../src/sampling_prefix.hpp"
 #include "../src/backend/multi/pp_policy.hpp"
 #define CV84X6_PP_C2C_CACHE_ONLY
@@ -19,9 +22,12 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <future>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 #include <unistd.h>
 
@@ -3507,6 +3513,127 @@ TEST_CASE(generic_geglu_4norm_kvshare_ple_prune_softcap_and_vit_match) {
         ASSERT_TRUE(vit.layers[0].q_clamp.has_in && vit.layers[0].q_clamp.has_out);
         ASSERT_NEAR(vit.layers[0].down_clamp.in_max, 7.0f, 1e-5f);
         ggml_free(ctx);
+    }
+}
+
+TEST_CASE(loop_weight_key_tracks_packed_inputs_across_request_shapes) {
+    ggml_tensor a{}, b{};
+    MatchedLoopGraph graph;
+    graph.hidden_size = 256;
+    graph.visits.resize(2);
+    graph.visits[0].wq = &a;
+    graph.visits[1].wq = &b;
+    const auto key = backend::loop_weight_key(graph);
+    graph.M = 128;
+    graph.n_outputs = 1;
+    graph.structural_hash = 123;
+    graph.visits[0].k_cache = &b;
+    graph.visits[0].conv_states_all = &a;
+    graph.visits[1].conv_n_seqs = 4;
+    graph.visits[1].conv_n_seq_tokens = 32;
+    ASSERT_EQ(backend::loop_weight_key(graph), key);
+
+    auto distinct = [&](auto change) {
+        auto other = graph;
+        change(other);
+        ASSERT_TRUE(backend::loop_weight_key(other) != key);
+    };
+    distinct([&](auto& g) { g.output_res_mix.query = &a; });
+    distinct([&](auto& g) { g.visits[0].attn_norm_w[2] = &b; });
+    distinct([&](auto& g) { g.visits[1].loop_ctrl[3].ctrl_forget = &a; });
+    distinct([&](auto& g) { g.visits[1].v_conv.dyn_proj_w = &b; });
+    distinct([&](auto& g) { g.visits[0].ffn_gate_up_scale = &a; });
+    distinct([](auto& g) { g.visits[1].rel_extent = 256; });
+    distinct([](auto& g) { std::swap(g.visits[0], g.visits[1]); });
+    ggml_backend_buffer buffer{};
+    a.buffer = &buffer;
+    ASSERT_TRUE(backend::loop_weight_key(graph) != key);
+    a.buffer = nullptr;
+    a.data = &b;
+    ASSERT_TRUE(backend::loop_weight_key(graph) != key);
+}
+
+TEST_CASE(weight_pack_publishes_complete_metadata_and_reuses_one_plan_budget) {
+    struct Plans {};
+    struct Pack {
+        uint32_t heads = 0;
+        std::shared_ptr<Plans> shared_plans;
+    };
+    std::mutex mu;
+    backend::WeightPackCache<Pack, Plans> cache(mu);
+    using Handle = std::shared_ptr<const Pack>;
+    Handle winner;
+    std::weak_ptr<Pack> discarded;
+    auto result = cache.get_or_build(7, [&] {
+        auto partial = std::make_shared<Pack>();
+        discarded = partial;
+        // A different backend finishes the same shape while this build is incomplete.
+        winner = std::async(std::launch::async, [&] {
+            ASSERT_TRUE(!cache.find(7));
+            return cache.get_or_build(7, [] {
+                auto pack = std::make_shared<Pack>();
+                pack->heads = 16;
+                return pack;
+            });
+        }).get();
+        partial->heads = 32;
+        return partial;
+    });
+    ASSERT_TRUE(discarded.expired());
+    ASSERT_TRUE(result && result == winner && result->shared_plans);
+    ASSERT_EQ(result->heads, 16u);
+    auto fail = []() -> std::shared_ptr<Pack> { throw std::bad_alloc(); };
+    ASSERT_TRUE(cache.get_or_build(7, fail) == winner);
+    bool threw = false;
+    try {
+        cache.get_or_build(8, fail);
+    } catch (const std::bad_alloc&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw && !cache.find(8));
+    auto variant = cache.get_or_build(8, [] { return std::make_shared<Pack>(); });
+    ASSERT_TRUE(variant != winner && variant->shared_plans == winner->shared_plans);
+    cache.clear();
+    ASSERT_TRUE(!cache.find(7) && !cache.find(8));
+    ASSERT_EQ(winner->heads, 16u);
+}
+
+TEST_CASE(weight_buffer_tags_preserve_order_capacity_and_bindings) {
+    auto* dev = ggml_backend_dev_by_name("CV84X6");
+    if (!dev) {
+        ggml_backend_load(g_plugin_path.c_str());
+        dev = ggml_backend_dev_by_name("CV84X6");
+    }
+    ASSERT_TRUE(dev);
+    auto* type = ggml_backend_dev_buffer_type(dev);
+    using Buf = std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)>;
+    std::vector<Buf> buffers;
+    for (int i = 0; i < 9; ++i) {
+        buffers.emplace_back(ggml_backend_buft_alloc_buffer(type, 4096), ggml_backend_buffer_free);
+        ASSERT_TRUE(buffers.back());
+    }
+    auto buffer = [&](size_t i) { return static_cast<backend::BufferContext*>(buffers[i]->context); };
+    backend::WeightTagTable tags;
+    uint8_t tag = 0;
+    ASSERT_TRUE(!tags.register_buf(nullptr, tag));
+    constexpr uint8_t expected[] = {9, 21, 22, 23, 24, 25, 26, 27};
+    for (size_t i = 0; i < 8; ++i) {
+        ASSERT_TRUE(tags.register_buf(buffer(i), tag));
+        ASSERT_EQ(tag, expected[i]);
+    }
+    auto restored = tags;
+    ASSERT_TRUE(!restored.register_buf(buffer(8), tag));
+    ASSERT_EQ(tag, 27u);
+    ASSERT_TRUE(restored.register_buf(buffer(1), tag));
+    ASSERT_EQ(tag, 21u);
+    std::vector<TensorBinding> inputs(1);
+    restored.bind(inputs);
+    ASSERT_EQ(inputs.size(), 9u);
+    for (size_t i = 0; i < 8; ++i) {
+        const auto base = reinterpret_cast<uintptr_t>(ggml_backend_buffer_get_base(buffers[i].get()));
+        ASSERT_EQ(inputs[i + 1].user_addr, base);
+        ASSERT_EQ(inputs[i + 1].compiled_addr, make_tagged_addr(expected[i], 0));
+        ASSERT_EQ(inputs[i + 1].bytes, 0u);
     }
 }
 
