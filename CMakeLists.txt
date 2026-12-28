@@ -571,6 +571,7 @@ if(CV84X6_BUILD_GGML_BACKEND)
             src/backend/sd_convolution.cpp
             src/backend/sd_transformer.cpp
             src/backend/sd_ops.cpp
+            src/backend/audio_npu_ops.cpp
         )
         target_compile_definitions(ggml-cv84x6 PRIVATE CV84X6_ENABLE_BMLIB)
         target_link_libraries(ggml-cv84x6 PRIVATE cv84x6_ggml_plan cv84x6_runtime)

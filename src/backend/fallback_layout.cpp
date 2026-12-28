@@ -483,66 +483,136 @@ ggml_status copy_or_repeat(const ggml_tensor* dst) {
 
 ggml_status depthwise_fallback(const ggml_tensor* dst) {
     if (!supports_depthwise(dst)) return unsupported_fallback(dst);
-    const auto kernel = fetch_tensor_as_f32_flat(dst->src[0]);
-    const auto image = fetch_tensor_as_f32_flat(dst->src[1]);
-    const auto* k = dst->src[0]->ne;
-    const auto* x = dst->src[1]->ne;
+    const ggml_tensor* tk = dst->src[0];
+    const ggml_tensor* tx = dst->src[1];
+    DirectTensorView kv, xv, dv;
+    const bool dk = tk->type == GGML_TYPE_F32 && ggml_is_contiguous(tk) &&
+                    DirectTensorView::try_bind(tk, false, kv);
+    const bool dx = tx->type == GGML_TYPE_F32 && ggml_is_contiguous(tx) &&
+                    DirectTensorView::try_bind(tx, false, xv);
+    const bool dd = dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst) &&
+                    DirectTensorView::try_bind(dst, true, dv) &&
+                    (!dk || !DirectTensorView::overlaps(kv, dv)) &&
+                    (!dx || !DirectTensorView::overlaps(xv, dv));
+    std::vector<float> k_own, x_own, out_own;
+    const float* kp = nullptr;
+    const float* xp = nullptr;
+    if (dk) { kv.prepare_read(); kp = reinterpret_cast<const float*>(kv.ptr); }
+    else { k_own = fetch_tensor_as_f32_flat(tk); kp = k_own.data(); }
+    if (dx) { xv.prepare_read(); xp = reinterpret_cast<const float*>(xv.ptr); }
+    else { x_own = fetch_tensor_as_f32_flat(tx); xp = x_own.data(); }
+
+    const auto* k = tk->ne;
+    const auto* x = tx->ne;
     const auto* p = dst->op_params;
-    std::vector<float> out(ggml_nelements(dst));
-    size_t idx = 0;
-    for (int64_t b = 0; b < x[3]; ++b) {
-        for (int64_t c = 0; c < x[2]; ++c) {
-            for (int64_t oy = 0; oy < dst->ne[1]; ++oy) {
-                for (int64_t ox = 0; ox < dst->ne[0]; ++ox) {
-                    float acc = 0.0f;
-                    for (int64_t ky = 0; ky < k[1]; ++ky) {
-                        const int64_t iy = oy * p[1] - p[3] + ky * p[5];
-                        if (iy < 0 || iy >= x[1]) continue;
-                        for (int64_t kx = 0; kx < k[0]; ++kx) {
-                            const int64_t ix = ox * p[0] - p[2] + kx * p[4];
-                            if (ix < 0 || ix >= x[0]) continue;
-                            acc += image[ix + x[0] * (iy + x[1] * (c + x[2] * b))] *
-                                   kernel[kx + k[0] * (ky + k[1] * c)];
-                        }
+    const int64_t ow_n = dst->ne[0], oh_n = dst->ne[1], C = x[2], B = x[3];
+    float* out_p = nullptr;
+    if (dd) { dv.prepare_write(); out_p = reinterpret_cast<float*>(dv.ptr); }
+    else { out_own.assign(static_cast<size_t>(ggml_nelements(dst)), 0.0f); out_p = out_own.data(); }
+
+    const size_t total_bc = static_cast<size_t>(B * C);
+    const bool fast_1d = (k[1] == 1 && oh_n == 1 && x[1] == 1 && p[0] == 1 && p[2] == 0 && p[4] == 1);
+    auto run_bc = [&](size_t bc_begin, size_t bc_end) {
+        for (size_t bc = bc_begin; bc < bc_end; ++bc) {
+            const int64_t c = static_cast<int64_t>(bc) % C;
+            const float* kb = kp + static_cast<size_t>(c * k[1] * k[0]);
+            const float* xb = xp + bc * static_cast<size_t>(x[1] * x[0]);
+            float* ob = out_p + bc * static_cast<size_t>(oh_n * ow_n);
+            if (fast_1d) {
+                const int64_t kw = k[0];
+                int64_t ox = 0;
+#if defined(__aarch64__)
+                for (; ox + 4 <= ow_n; ox += 4) {
+                    float32x4_t acc = vdupq_n_f32(0.0f);
+                    for (int64_t kx = 0; kx < kw; ++kx) {
+                        acc = vfmaq_f32(acc, vld1q_f32(xb + ox + kx), vdupq_n_f32(kb[kx]));
                     }
-                    out[idx++] = acc;
+                    vst1q_f32(ob + ox, acc);
+                }
+#endif
+                for (; ox < ow_n; ++ox) {
+                    float acc = 0.0f;
+                    for (int64_t kx = 0; kx < kw; ++kx) acc += xb[ox + kx] * kb[kx];
+                    ob[ox] = acc;
+                }
+            } else {
+                for (int64_t oy = 0; oy < oh_n; ++oy) {
+                    float* orow = ob + static_cast<size_t>(oy * ow_n);
+                    for (int64_t ox = 0; ox < ow_n; ++ox) {
+                        float acc = 0.0f;
+                        for (int64_t ky = 0; ky < k[1]; ++ky) {
+                            const int64_t iy = oy * p[1] - p[3] + ky * p[5];
+                            if (iy < 0 || iy >= x[1]) continue;
+                            const float* xrow = xb + static_cast<size_t>(iy * x[0]);
+                            const float* krow = kb + static_cast<size_t>(ky * k[0]);
+                            for (int64_t kx = 0; kx < k[0]; ++kx) {
+                                const int64_t ix = ox * p[0] - p[2] + kx * p[4];
+                                if (ix < 0 || ix >= x[0]) continue;
+                                acc += xrow[ix] * krow[kx];
+                            }
+                        }
+                        orow[ox] = acc;
+                    }
                 }
             }
         }
+    };
+    if (total_bc >= 4u && static_cast<size_t>(ggml_nelements(dst)) >= 4096u) {
+        g_thread_pool().parallel_for(total_bc, 4u, run_bc, detail::WorkerPool::host_workers());
+    } else {
+        run_bc(0u, total_bc);
     }
-    store_f32_to_tensor(dst, out);
+    if (dd) dv.commit_write();
+    else store_f32_to_tensor(dst, out_own);
     return GGML_STATUS_SUCCESS;
 }
 
 ggml_status pad_fallback(const ggml_tensor* node) {
-    auto src = fetch_tensor_as_f32_flat(node->src[0]);
-    const int64_t s0 = node->src[0]->ne[0], s1 = node->src[0]->ne[1];
-    const int64_t s2 = node->src[0]->ne[2], s3 = node->src[0]->ne[3];
+    const ggml_tensor* ts = node->src[0];
+    DirectTensorView sv, dv;
+    const bool ds = ts->type == GGML_TYPE_F32 && ggml_is_contiguous(ts) &&
+                    DirectTensorView::try_bind(ts, false, sv);
+    const bool dd = node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+                    DirectTensorView::try_bind(node, true, dv) &&
+                    (!ds || !DirectTensorView::overlaps(sv, dv));
+    std::vector<float> s_own, out_own;
+    const float* sp = nullptr;
+    if (ds) { sv.prepare_read(); sp = reinterpret_cast<const float*>(sv.ptr); }
+    else { s_own = fetch_tensor_as_f32_flat(ts); sp = s_own.data(); }
+
+    const int64_t s0 = ts->ne[0], s1 = ts->ne[1], s2 = ts->ne[2], s3 = ts->ne[3];
     const int64_t d0 = node->ne[0], d1 = node->ne[1], d2 = node->ne[2], d3 = node->ne[3];
     const int32_t lp0 = op_param_i32(node, 0);
     const int32_t lp1 = op_param_i32(node, 2);
     const int32_t lp2 = op_param_i32(node, 4);
     const int32_t lp3 = op_param_i32(node, 6);
-    std::vector<float> out(static_cast<size_t>(d0 * d1 * d2 * d3), 0.0f);
-    for (int64_t i3 = 0; i3 < s3; ++i3) {
-        const int64_t o3 = i3 + lp3;
-        if (o3 < 0 || o3 >= d3) continue;
-        for (int64_t i2 = 0; i2 < s2; ++i2) {
-            const int64_t o2 = i2 + lp2;
-            if (o2 < 0 || o2 >= d2) continue;
-            for (int64_t i1 = 0; i1 < s1; ++i1) {
-                const int64_t o1 = i1 + lp1;
-                if (o1 < 0 || o1 >= d1) continue;
-                for (int64_t i0 = 0; i0 < s0; ++i0) {
-                    const int64_t o0 = i0 + lp0;
-                    if (o0 < 0 || o0 >= d0) continue;
-                    out[static_cast<size_t>(((o3 * d2 + o2) * d1 + o1) * d0 + o0)] =
-                        src[static_cast<size_t>(((i3 * s2 + i2) * s1 + i1) * s0 + i0)];
+    const size_t total = static_cast<size_t>(d0 * d1 * d2 * d3);
+    float* out_p = nullptr;
+    if (dd) { dv.prepare_write(); out_p = reinterpret_cast<float*>(dv.ptr); std::memset(out_p, 0, total * sizeof(float)); }
+    else { out_own.assign(total, 0.0f); out_p = out_own.data(); }
+
+    const int64_t i0_lo = std::max<int64_t>(0, -static_cast<int64_t>(lp0));
+    const int64_t i0_hi = std::min<int64_t>(s0, d0 - static_cast<int64_t>(lp0));
+    if (i0_hi > i0_lo) {
+        const size_t copy_elems = static_cast<size_t>(i0_hi - i0_lo);
+        for (int64_t i3 = 0; i3 < s3; ++i3) {
+            const int64_t o3 = i3 + lp3;
+            if (o3 < 0 || o3 >= d3) continue;
+            for (int64_t i2 = 0; i2 < s2; ++i2) {
+                const int64_t o2 = i2 + lp2;
+                if (o2 < 0 || o2 >= d2) continue;
+                for (int64_t i1 = 0; i1 < s1; ++i1) {
+                    const int64_t o1 = i1 + lp1;
+                    if (o1 < 0 || o1 >= d1) continue;
+                    const float* srow = sp + static_cast<size_t>(((i3 * s2 + i2) * s1 + i1) * s0 + i0_lo);
+                    float* drow = out_p + static_cast<size_t>(((o3 * d2 + o2) * d1 + o1) * d0 + (i0_lo + lp0));
+                    std::memcpy(drow, srow, copy_elems * sizeof(float));
                 }
             }
         }
     }
-    store_f32_to_tensor(node, out);
+    if (dd) dv.commit_write();
+    else store_f32_to_tensor(node, out_own);
     return GGML_STATUS_SUCCESS;
 }
 

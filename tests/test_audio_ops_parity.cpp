@@ -77,6 +77,11 @@ struct Fixture {
             for (int64_t i = 0; i < n; ++i) a[static_cast<size_t>(i)] = static_cast<int32_t>(i);
             return data(t, a);
         }
+        if (type == GGML_TYPE_Q4_0 || type == GGML_TYPE_Q8_0) {
+            Bytes q(ggml_nbytes(t), 0);
+            ggml_quantize_chunk(type, v.data(), q.data(), 0, n / t->ne[0], t->ne[0], nullptr);
+            return data(t, q);
+        }
         ASSERT_TRUE(false);
         return t;
     }
@@ -560,6 +565,73 @@ int main(int argc, char** argv) {
         auto w = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_F32, 3), std::vector<float>{1.0f, 2.0f, 3.0f});
         return ggml_rms_norm_channels(f.ctx, x, w, 1e-5f);
     }, std::vector<float>(12, 0.0f), 1e-6f);
+
+    // 4. ZONOS3-Mini & Parakeet-TDT core ops: 3D-state GATED_DELTA_NET (S_v=64/128, K=1/2, KDA),
+    //    selected-expert MUL_MAT_ID (F16 & F32, with skipped -1 id), SSM_CONV, and
+    //    ggml_flash_attn_ext_with_bias_mask.
+    s.check_vs_cpu("GATED_DELTA_NET audio.cpp 3D state (S_v=64, H=4, T=5, K=1)", [](Fixture& f) {
+        constexpr int S_v = 64, H = 4, T = 5, B = 1, K = 1;
+        auto q = f.values(GGML_TYPE_F32, S_v, H, T, B, 61, 0.25f);
+        auto k = f.values(GGML_TYPE_F32, S_v, H, T, B, 62, 0.25f);
+        auto v = f.values(GGML_TYPE_F32, S_v, H, T, B, 63, 0.25f);
+        auto g = f.values(GGML_TYPE_F32, 1, H, T, B, 64, -0.2f);
+        auto beta = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 1, H, T, B), std::vector<float>(H * T * B, 0.35f));
+        auto st = f.values(GGML_TYPE_F32, S_v * S_v * H, K, B, 1, 65, 0.1f);
+        return ggml_gated_delta_net(f.ctx, q, k, v, g, beta, st);
+    }, 1e-4f);
+    s.check_vs_cpu("GATED_DELTA_NET audio.cpp 3D state KDA + multi-snapshot (S_v=32, K=2, B=2)", [](Fixture& f) {
+        constexpr int S_v = 32, H = 4, T = 4, B = 2, K = 2;
+        auto q = f.values(GGML_TYPE_F32, S_v, 2, T, B, 71, 0.2f);
+        auto k = f.values(GGML_TYPE_F32, S_v, 2, T, B, 72, 0.2f);
+        auto v = f.values(GGML_TYPE_F32, S_v, H, T, B, 73, 0.2f);
+        auto g = f.values(GGML_TYPE_F32, S_v, H, T, B, 74, -0.15f);
+        auto beta = f.data(ggml_new_tensor_4d(f.ctx, GGML_TYPE_F32, 1, H, T, B), std::vector<float>(H * T * B, 0.4f));
+        auto st = f.values(GGML_TYPE_F32, S_v * S_v * H, K, B, 1, 75, 0.1f);
+        return ggml_gated_delta_net(f.ctx, q, k, v, g, beta, st);
+    }, 1e-4f);
+    s.check_vs_cpu("MUL_MAT_ID sparse selected experts (F16, E=8, k=2, M=3)", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_F16, 32, 24, 8, 1, 81, 0.5f);
+        auto x = f.values(GGML_TYPE_F32, 32, 1, 3, 1, 82, 0.5f);
+        auto ids = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, 2, 3),
+                          std::vector<int32_t>{1, 6, 3, 1, 7, 2});
+        return ggml_mul_mat_id(f.ctx, w, x, ids);
+    }, 2e-3f);
+    s.check_vs_cpu("SSM_CONV k=4 multi-seq", [](Fixture& f) {
+        auto sx = f.values(GGML_TYPE_F32, 11, 32, 2, 1, 91, 0.5f);
+        auto c = f.values(GGML_TYPE_F32, 4, 32, 1, 1, 92, 0.5f);
+        return ggml_ssm_conv(f.ctx, sx, c);
+    }, 1e-4f);
+    s.check_vs_cpu("FLASH_ATTN_EXT with bias and mask (Parakeet-TDT style)", [](Fixture& f) {
+        constexpr int D = 64, S = 12, H = 4;
+        auto q = f.values(GGML_TYPE_F32, D, S, H, 1, 101, 0.3f);
+        auto k = f.values(GGML_TYPE_F32, D, S, H, 1, 102, 0.3f);
+        auto v = f.values(GGML_TYPE_F32, D, S, H, 1, 103, 0.3f);
+        auto bias = f.values(GGML_TYPE_F32, S, S, H, 1, 104, 0.2f);
+        auto mask = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, S, S), std::vector<float>(S * S, 0.0f));
+        return ggml_flash_attn_ext_with_bias_mask(f.ctx, q, k, v, bias, mask, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+    }, 5e-3f);
+    s.check_vs_cpu("MUL_MAT F16 direct unaligned N=23 (AttnRes/head style)", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_F16, 128, 23, 1, 1, 111, 0.4f);
+        auto x = f.values(GGML_TYPE_F32, 128, 3, 1, 1, 112, 0.4f);
+        return ggml_mul_mat(f.ctx, w, x);
+    }, 2e-3f);
+    s.check_vs_cpu("GET_ROWS F16 row-only device table gather", [](Fixture& f) {
+        auto tbl = f.values(GGML_TYPE_F16, 128, 64, 1, 1, 113, 0.5f);
+        auto idx = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_I32, 5), std::vector<int32_t>{0, 17, 63, 5, 31});
+        return ggml_get_rows(f.ctx, tbl, idx);
+    }, 1e-4f);
+    s.check_vs_cpu("MUL_MAT_ID Q4_0 sparse selected experts (E=8, k=2, M=3)", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_Q4_0, 64, 64, 8, 1, 115, 0.5f);
+        auto x = f.values(GGML_TYPE_F32, 64, 1, 3, 1, 116, 0.5f);
+        auto ids = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_I32, 2, 3),
+                          std::vector<int32_t>{2, 5, 0, 7, 4, 2});
+        return ggml_mul_mat_id(f.ctx, w, x, ids);
+    }, 2e-2f);
+    s.check_vs_cpu("MUL_MAT Q8_0 unaligned N=38 (Parakeet-TDT joint.head style)", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_Q8_0, 64, 38, 1, 1, 117, 0.5f);
+        auto x = f.values(GGML_TYPE_F32, 64, 2, 1, 1, 118, 0.5f);
+        return ggml_mul_mat(f.ctx, w, x);
+    }, 2e-2f);
 
     std::printf("Audio ops parity: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;

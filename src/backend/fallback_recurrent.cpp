@@ -1,4 +1,5 @@
 #include "fallback_ops.hpp"
+#include "fallback_view.hpp"
 #include "buffer.hpp"
 #include "capabilities.hpp"
 #include "common.hpp"
@@ -13,28 +14,64 @@
 namespace cv84x6::backend {
 
 ggml_status ssm_conv_fallback(const ggml_tensor* node) {
-    auto s0 = fetch_tensor_as_f32_flat(node->src[0]);
-    auto w1 = fetch_tensor_as_f32_flat(node->src[1]);
-    const int64_t nc = node->src[1]->ne[0];
-    const int64_t ncs = node->src[0]->ne[0];
-    const int64_t nr = node->src[0]->ne[1];
+    const ggml_tensor* ts0 = node->src[0];
+    const ggml_tensor* tw1 = node->src[1];
+    DirectTensorView sv, wv, dv;
+    const bool ds = ts0->type == GGML_TYPE_F32 && ggml_is_contiguous(ts0) &&
+                    DirectTensorView::try_bind(ts0, false, sv);
+    const bool dw = tw1->type == GGML_TYPE_F32 && ggml_is_contiguous(tw1) &&
+                    DirectTensorView::try_bind(tw1, false, wv);
+    const bool dd = node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+                    DirectTensorView::try_bind(node, true, dv) &&
+                    (!ds || !DirectTensorView::overlaps(sv, dv)) &&
+                    (!dw || !DirectTensorView::overlaps(wv, dv));
+    std::vector<float> s_own, w_own, out_own;
+    const float* sp = nullptr;
+    const float* wp = nullptr;
+    if (ds) { sv.prepare_read(); sp = reinterpret_cast<const float*>(sv.ptr); }
+    else { s_own = fetch_tensor_as_f32_flat(ts0); sp = s_own.data(); }
+    if (dw) { wv.prepare_read(); wp = reinterpret_cast<const float*>(wv.ptr); }
+    else { w_own = fetch_tensor_as_f32_flat(tw1); wp = w_own.data(); }
+
+    const int64_t nc = tw1->ne[0];
+    const int64_t ncs = ts0->ne[0];
+    const int64_t nr = ts0->ne[1];
     const int64_t n_t = node->ne[1];
     const int64_t n_s = node->ne[2];
-    std::vector<float> out(static_cast<size_t>(nr * n_t * n_s), 0.0f);
-    for (int64_t i3 = 0; i3 < n_s; ++i3) {
-        for (int64_t i2 = 0; i2 < n_t; ++i2) {
-            for (int64_t i1 = 0; i1 < nr; ++i1) {
-                float sumf = 0.0f;
-                const float* s_row = s0.data() + static_cast<size_t>((i3 * nr + i1) * ncs + i2);
-                const float* c_row = w1.data() + static_cast<size_t>(i1 * nc);
-                for (int64_t i0 = 0; i0 < nc; ++i0) {
-                    sumf += s_row[i0] * c_row[i0];
+    float* out_p = nullptr;
+    if (dd) { dv.prepare_write(); out_p = reinterpret_cast<float*>(dv.ptr); }
+    else { out_own.assign(static_cast<size_t>(nr * n_t * n_s), 0.0f); out_p = out_own.data(); }
+
+    auto run_rows = [&](size_t r_begin, size_t r_end) {
+        for (int64_t i3 = 0; i3 < n_s; ++i3) {
+            for (int64_t i2 = 0; i2 < n_t; ++i2) {
+                float* dst_row = out_p + static_cast<size_t>((i3 * n_t + i2) * nr);
+                if (nc == 4) {
+                    for (size_t i1 = r_begin; i1 < r_end; ++i1) {
+                        const float* s_row = sp + static_cast<size_t>((i3 * nr + static_cast<int64_t>(i1)) * ncs + i2);
+                        const float* c_row = wp + i1 * 4u;
+                        dst_row[i1] = s_row[0] * c_row[0] + s_row[1] * c_row[1] +
+                                      s_row[2] * c_row[2] + s_row[3] * c_row[3];
+                    }
+                } else {
+                    for (size_t i1 = r_begin; i1 < r_end; ++i1) {
+                        const float* s_row = sp + static_cast<size_t>((i3 * nr + static_cast<int64_t>(i1)) * ncs + i2);
+                        const float* c_row = wp + i1 * static_cast<size_t>(nc);
+                        float sumf = 0.0f;
+                        for (int64_t i0 = 0; i0 < nc; ++i0) sumf += s_row[i0] * c_row[i0];
+                        dst_row[i1] = sumf;
+                    }
                 }
-                out[static_cast<size_t>((i3 * n_t + i2) * nr + i1)] = sumf;
             }
         }
+    };
+    if (nr * n_t * n_s >= 4096) {
+        g_thread_pool().parallel_for(static_cast<size_t>(nr), 64u, run_rows, detail::WorkerPool::host_workers());
+    } else {
+        run_rows(0u, static_cast<size_t>(nr));
     }
-    store_f32_to_tensor(node, out);
+    if (dd) dv.commit_write();
+    else store_f32_to_tensor(node, out_own);
     return GGML_STATUS_SUCCESS;
 }
 
