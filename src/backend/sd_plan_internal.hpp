@@ -99,10 +99,12 @@ struct SegmentPlanner {
     void match_elementwise(int i, const ggml_tensor* n);
 
     // P1 fused attention, 2D/3D PE RoPE & block-level merging (sd_plan_fusion.cpp)
-    bool try_match_pe_rope(const ggml_tensor* reshape_out, PeRopeMatch& out) const;
+    bool try_match_pe_rope(const ggml_tensor* reshape_out, PeRopeMatch& out,
+                           bool allow_absorb_tok_major = true) const;
     void match_attention_fused(int i, const ggml_tensor* n);
     void match_manual_attention_fused(int i, const ggml_tensor* n);
     void match_standalone_rope(int i, const ggml_tensor* n);
+    void match_gated_head_mul(int i, const ggml_tensor* n);
     bool merge_all(std::vector<SdGraphSegment>& out);
     bool plan(std::vector<SdGraphSegment>& out);
 };

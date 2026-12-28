@@ -1,4 +1,5 @@
 #include "sd_npu.hpp"
+#include "cv84x6/ggml_graph_plan.hpp"
 #include "cv84x6/jit_bidir_shortconv.hpp"
 #include "cv84x6/jit_matmul.hpp"
 #include "cv84x6/jit_ops.hpp"
@@ -23,9 +24,11 @@ bool SegmentRun::multiaxis_rope() {
     const uint32_t R = seg.rope_rot_dim ? seg.rope_rot_dim : D;
     const uint32_t S = seg.rope_seq;
     const uint32_t H = seg.rope_n_heads;
-    if (D == 0 || (D % 8u) != 0 || R == 0 || R > D || (R % 2u) != 0 || S == 0 || H == 0 || !seg.rope_pe) {
+    if (D == 0 || (D % 8u) != 0 || R == 0 || R > D || (R % 2u) != 0 || S == 0 || H == 0) {
         return false;
     }
+    if (!seg.rope_is_ggml_op && !seg.rope_pe) return false;
+    if (seg.rope_is_ggml_op && (!seg.rope_node || !seg.rope_node->src[1])) return false;
 
     uint64_t in_off = 0;
     size_t in_el = 0;
@@ -33,21 +36,98 @@ bool SegmentRun::multiaxis_rope() {
     const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
 
     const uint32_t half_R = R / 2u;
+    const uint64_t cs_stride = align_up_sz(static_cast<size_t>(S) * half_R * sizeof(float), 256u);
     uint64_t pe_cos_dev_addr = 0;
-    if (!pool.get_or_stage_pe_cos_sin(seg.rope_pe, seg.rope_pe_tok_offset, S, half_R, pe_cos_dev_addr)) {
-        return false;
+    if (seg.rope_is_ggml_op) {
+        const ggml_tensor* rn = seg.rope_node;
+        const int32_t n_dims = op_param_i32(rn, 1);
+        const int32_t mode = op_param_i32(rn, 2);
+        const bool is_multi_pos = (mode & (GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
+        const size_t pos_n = is_multi_pos ? (4u * static_cast<size_t>(S)) : static_cast<size_t>(S);
+        pool.prepare_cpu_read(rn->src[1]);
+        auto pos_i64 = fetch_tensor_i64_flat(rn->src[1]);
+        if (pos_i64.size() < pos_n) return false;
+        std::vector<int32_t> pos(pos_n, 0);
+        for (size_t pi = 0; pi < pos_n; ++pi) pos[pi] = static_cast<int32_t>(pos_i64[pi]);
+        std::vector<float> freq_factors;
+        const float* ff_ptr = nullptr;
+        if (rn->src[2] != nullptr) {
+            pool.prepare_cpu_read(rn->src[2]);
+            freq_factors = fetch_tensor_as_f32_flat(rn->src[2]);
+            ff_ptr = freq_factors.data();
+        }
+        RopeOpSpec spec{};
+        spec.n_dims = n_dims;
+        spec.mode = mode;
+        spec.no_trunc = op_param_i32(rn, 3);
+        spec.n_ctx_orig = op_param_i32(rn, 4);
+        spec.freq_base = op_param_f32(rn, 5);
+        spec.freq_scale = op_param_f32(rn, 6);
+        spec.ext_factor = op_param_f32(rn, 7);
+        spec.attn_factor = op_param_f32(rn, 8);
+        spec.beta_fast = op_param_f32(rn, 9);
+        spec.beta_slow = op_param_f32(rn, 10);
+        for (int k = 0; k < 4; ++k) spec.sections[k] = op_param_i32(rn, 11 + k);
+        std::vector<float> cos_v(static_cast<size_t>(S) * half_R, 1.0f);
+        std::vector<float> sin_v(static_cast<size_t>(S) * half_R, 0.0f);
+        compute_ggml_rope_cos_sin(spec, pos.data(), ff_ptr, S, R, cos_v.data(), sin_v.data());
+        const size_t aux_sz = static_cast<size_t>(cs_stride * 2u);
+        const uint64_t aux_base = pool.alloc_aux(aux_sz);
+        stage_f32_to_ion(pool.aux_ion(), aux_base, cos_v.data(), cos_v.size(), mmap);
+        stage_f32_to_ion(pool.aux_ion(), aux_base + cs_stride, sin_v.data(), sin_v.size(), mmap);
+        if (mmap && pool.aux_ion().is_mapped()) {
+            pool.aux_ion().flush(static_cast<size_t>(aux_base), aux_sz);
+        }
+        pe_cos_dev_addr = pool.aux_ion().device_addr() + aux_base;
+    } else {
+        if (!pool.get_or_stage_pe_cos_sin(seg.rope_pe, seg.rope_pe_tok_offset, S, half_R, pe_cos_dev_addr)) {
+            return false;
+        }
     }
 
     const size_t elems = static_cast<size_t>(S) * H * D;
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, elems);
-    const uint64_t cs_stride = align_up_sz(static_cast<size_t>(S) * half_R * sizeof(float), 256u);
-    auto& scratch = pool.scratch_ion(align_up_sz(elems * 2u, 256u));
+    // Zero-transpose direct path when input & output are both token-major (native GGML_OP_ROPE)
+    // OR when H == 1 (head-major [D, S, 1] and token-major [D, 1, S] are byte-identical!).
+    const bool direct_io = seg.rope_is_ggml_op || (H == 1u);
 
     uint64_t pk = hash_mix(0x909E0021ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(S) << 32) | (static_cast<uint64_t>(H) << 16) | D);
     pk = hash_mix(pk, (static_cast<uint64_t>(R) << 24) |
                           (seg.rope_head_major ? 1ULL : 0ULL) |
-                          (seg.rope_interleaved ? 2ULL : 0ULL) | (in_rem << 8));
+                          (seg.rope_interleaved ? 2ULL : 0ULL) |
+                          (direct_io ? 4ULL : 0ULL) | (in_rem << 8));
+
+    if (direct_io) {
+        auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+            MultiAxisRopeConfig rc;
+            rc.S = S; rc.n_heads = H; rc.head_dim = D; rc.rot_dim = R;
+            rc.interleaved = seg.rope_interleaved;
+            rc.tag_act = kTagSdIn;
+            rc.tag_out = kTagSdOut;
+            rc.tag_rope = kTagSdAux;
+            rc.offset_in = in_rem;
+            rc.offset_out = 0;
+            rc.offset_cos = 0;
+            rc.offset_sin = cs_stride;
+            rc.emit_end_barrier = true;
+            rc.barrier_msg_id = 0x1A;
+            emit_multiaxis_rope_4core(cmd, rc);
+        });
+
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
+        req.inputs.push_back({pe_cos_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
+        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+        prog.fill_request(req);
+        rt->launch_async(req);
+        ctx.stats.multi_fullnet_launches++;
+        st.stats.npu_rope_calls++;
+        return true;
+    }
+
+    auto& scratch = pool.scratch_ion(align_up_sz(elems * 2u, 256u));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (seg.rope_head_major) {
@@ -290,8 +370,8 @@ bool SegmentRun::layout_transform() {
 }
 
 bool SegmentRun::elementwise() {
-    const uint32_t N = static_cast<uint32_t>(seg.input->ne[0]);
-    const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.input));
+    const uint32_t N = seg.elem_n ? seg.elem_n : static_cast<uint32_t>(seg.input->ne[0]);
+    const uint32_t M = seg.elem_m ? seg.elem_m : static_cast<uint32_t>(ggml_nrows(seg.input));
     if (M == 0 || N == 0) return false;
 
     uint64_t a_off = 0;
@@ -300,27 +380,59 @@ bool SegmentRun::elementwise() {
     const uint64_t a_base = a_off & ~255ULL, a_rem = a_off & 255ULL;
 
     if (seg.elem_kind == SdGraphSegment::ElemKind::Add || seg.elem_kind == SdGraphSegment::ElemKind::Mul) {
-        uint64_t b_off = 0;
-        size_t b_el = 0;
-        if (!pool.ensure_input_bf16(seg.elem_b, b_off, b_el)) return false;
-        const uint64_t b_base = b_off & ~255ULL, b_rem = b_off & 255ULL;
-        const bool bcast_row = !ggml_are_same_shape(seg.input, seg.elem_b);
+        const bool bcast_col = seg.elem_b_col_bcast;
+        const bool bcast_scalar = seg.elem_b_scalar_bcast;
+        const bool bcast_row = (!bcast_col && !bcast_scalar && !ggml_are_same_shape(seg.input, seg.elem_b));
+        bool b_is_fp32 = false;
+        uint64_t b_dev_addr = 0;
+        uint64_t b_rem = 0;
+        if (bcast_scalar && is_static_weight_tensor(seg.elem_b)) {
+            if (!st.get_or_stage_static_f32(*rt, seg.elem_b, 1u, mmap, b_dev_addr)) {
+                pool.prepare_cpu_read(seg.elem_b);
+                auto bf = fetch_tensor_as_f32_flat(seg.elem_b);
+                if (bf.empty()) return false;
+                const uint64_t aux_base = pool.alloc_aux(sizeof(float));
+                upload_f32_to_ion(pool.aux_ion(), aux_base, bf.data(), 1u, mmap);
+                b_dev_addr = pool.aux_ion().device_addr() + aux_base;
+            }
+            b_is_fp32 = true;
+            b_rem = 0;
+        } else {
+            uint64_t b_off = 0;
+            size_t b_el = 0;
+            if (!pool.ensure_input_bf16(seg.elem_b, b_off, b_el)) return false;
+            const uint64_t b_base = b_off & ~255ULL;
+            b_rem = b_off & 255ULL;
+            b_dev_addr = pool.resident_ion().device_addr() + b_base;
+        }
         const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N);
 
         ElemwiseBin2dConfig cfg;
         cfg.M = M; cfg.N = N;
         cfg.op = (seg.elem_kind == SdGraphSegment::ElemKind::Mul) ? DiffusionBinOp::Mul : DiffusionBinOp::Add;
         cfg.b_broadcast_row = bcast_row;
-        cfg.b_is_fp32 = false;
+        cfg.b_broadcast_col = bcast_col;
+        cfg.b_broadcast_scalar = bcast_scalar;
+        cfg.b_is_fp32 = b_is_fp32;
+        cfg.b_apply_sigmoid = seg.elem_b_sigmoid;
+        cfg.b_post_scale = seg.elem_b_post_scale;
         cfg.tag_a = kTagSdIn; cfg.offset_a = a_rem;
-        cfg.tag_b = kTagSdIn2; cfg.offset_b = b_rem;
+        cfg.tag_b = b_is_fp32 ? kTagSdAux : kTagSdIn2; cfg.offset_b = b_rem;
         cfg.tag_out = kTagSdOut; cfg.offset_out = 0;
         cfg.emit_end_barrier = true;
 
+        uint32_t ps_bits = 0;
+        std::memcpy(&ps_bits, &cfg.b_post_scale, 4);
         uint64_t pk = hash_mix(0xE1E20025ULL, topo_hash);
         pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | N);
-        pk = hash_mix(pk, (static_cast<uint64_t>(cfg.op) << 1) | (bcast_row ? 1ULL : 0ULL) |
+        pk = hash_mix(pk, (static_cast<uint64_t>(cfg.op) << 1) |
+                              (bcast_row ? 1ULL : 0ULL) |
+                              (bcast_col ? 4ULL : 0ULL) |
+                              (bcast_scalar ? 8ULL : 0ULL) |
+                              (b_is_fp32 ? 16ULL : 0ULL) |
+                              (cfg.b_apply_sigmoid ? 32ULL : 0ULL) |
                               (a_rem << 8) | (b_rem << 16));
+        pk = hash_mix(pk, ps_bits);
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             emit_elemwise_bin_4core(cmd, cfg);
         });
@@ -328,7 +440,7 @@ bool SegmentRun::elementwise() {
         MultiFullnetRequest& req = ctx.launch_req;
         req.reset_keep_capacity();
         req.inputs.push_back({pool.resident_ion().device_addr() + a_base, make_tagged_addr(kTagSdIn, 0), 0});
-        req.inputs.push_back({pool.resident_ion().device_addr() + b_base, make_tagged_addr(kTagSdIn2, 0), 0});
+        req.inputs.push_back({b_dev_addr, make_tagged_addr(cfg.tag_b, 0), 0});
         req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
         prog.fill_request(req);
         rt->launch_async(req);
@@ -341,6 +453,7 @@ bool SegmentRun::elementwise() {
     if (seg.elem_kind == SdGraphSegment::ElemKind::Scale) {
         Scale2dConfig cfg;
         cfg.rows = M; cfg.cols = N; cfg.scale = seg.elem_scale; cfg.bias = seg.elem_bias;
+        cfg.apply_sigmoid = seg.elem_scale_sigmoid;
         cfg.tag_in = kTagSdIn; cfg.offset_in = a_rem;
         cfg.tag_out = kTagSdOut; cfg.offset_out = 0;
         cfg.emit_end_barrier = true;
@@ -350,7 +463,7 @@ bool SegmentRun::elementwise() {
         uint64_t pk = hash_mix(0x5CA10026ULL, topo_hash);
         pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | N);
         pk = hash_mix(pk, (static_cast<uint64_t>(sb) << 32) | bb);
-        pk = hash_mix(pk, a_rem);
+        pk = hash_mix(pk, (cfg.apply_sigmoid ? 1ULL : 0ULL) | (a_rem << 8));
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             emit_scale_4core(cmd, cfg);
         });

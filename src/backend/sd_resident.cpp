@@ -90,13 +90,22 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
             use_cnt[src]++;
             auto& lu = last_use_[src];
             if (eff_use_idx > lu) lu = eff_use_idx;
-            // Extend lifetime of underlying view_src ancestors too
+            // Extend lifetime of underlying view_src ancestors (and contiguous CONT chains) too
             const ggml_tensor* anc = src->view_src;
+            if (!anc && src->op == GGML_OP_CONT && src->src[0] && ggml_is_contiguous(src->src[0])) {
+                anc = src->src[0];
+            }
             int guard = 0;
             while (anc && guard++ < 64) {
                 auto& alu = last_use_[anc];
                 if (eff_use_idx > alu) alu = eff_use_idx;
-                anc = anc->view_src;
+                if (anc->view_src) {
+                    anc = anc->view_src;
+                } else if (anc->op == GGML_OP_CONT && anc->src[0] && ggml_is_contiguous(anc->src[0])) {
+                    anc = anc->src[0];
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -160,10 +169,19 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
             is_sink_[n] = 1u;
             last_use_[n] = n_nodes;
             const ggml_tensor* anc = n->view_src;
+            if (!anc && n->op == GGML_OP_CONT && n->src[0] && ggml_is_contiguous(n->src[0])) {
+                anc = n->src[0];
+            }
             int guard = 0;
             while (anc && guard++ < 64) {
                 last_use_[anc] = n_nodes;
-                anc = anc->view_src;
+                if (anc->view_src) {
+                    anc = anc->view_src;
+                } else if (anc->op == GGML_OP_CONT && anc->src[0] && ggml_is_contiguous(anc->src[0])) {
+                    anc = anc->src[0];
+                } else {
+                    break;
+                }
             }
         }
     }
@@ -336,9 +354,14 @@ void ResidentBf16Pool::materialize_entry(ResidentEntry& e) {
         st_.prof.materialize_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
-    // Clear dirty flag on any alias pointing to the exact same (bf16_off, elems)
+    // Clear dirty flag ONLY on aliases pointing to the exact same (bf16_off, elems)
+    // AND the exact same GGML RAM range (a contiguous CONT alias has its own GGML buffer!).
     for (auto& kv : by_tensor_) {
-        if (kv.second.bf16_off == e.bf16_off && kv.second.elems == e.elems) {
+        if (kv.second.bf16_off == e.bf16_off && kv.second.elems == e.elems &&
+            kv.second.range.valid() && e.range.valid() &&
+            kv.second.range.buf == e.range.buf &&
+            kv.second.range.off == e.range.off &&
+            kv.second.range.bytes == e.range.bytes) {
             kv.second.dirty_ggml = false;
         }
     }
@@ -388,12 +411,26 @@ void ResidentBf16Pool::invalidate_overlapping(const GgmlRange& r, const ggml_ten
 
 bool ResidentBf16Pool::try_propagate_alias(const ggml_tensor* node) {
     if (!node || !node->src[0]) return false;
-    if (node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW &&
+    const bool is_cont = (node->op == GGML_OP_CONT);
+    if (!is_cont &&
+        node->op != GGML_OP_RESHAPE && node->op != GGML_OP_VIEW &&
         node->op != GGML_OP_PERMUTE && node->op != GGML_OP_TRANSPOSE) {
         return false;
     }
-    if (node->type != GGML_TYPE_F32 || !ggml_is_contiguous(node)) return false;
+    if (node->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(node)) {
+        return false;
+    }
+    if (is_cont && (!ggml_is_contiguous(node->src[0]) ||
+                    ggml_nelements(node) != ggml_nelements(node->src[0]))) {
+        return false;
+    }
 
+    if (by_tensor_.find(node->src[0]) == by_tensor_.end()) return false;
+    const GgmlRange nr = ggml_range_of(node);
+    if (is_cont) {
+        invalidate_overlapping(nr, node, nullptr);
+    }
     auto it = by_tensor_.find(node->src[0]);
     if (it == by_tensor_.end()) return false;
     const auto parent = it->second;
@@ -412,13 +449,13 @@ bool ResidentBf16Pool::try_propagate_alias(const ggml_tensor* node) {
 
     ResidentEntry e;
     e.tensor = node;
-    e.range = ggml_range_of(node);
+    e.range = nr;
     e.bf16_off = parent.bf16_off + static_cast<uint64_t>(elem_off) * sizeof(uint16_t);
     e.slot_bytes = 0;
     e.elems = n_elems;
     auto luit = last_use_.find(node);
     e.last_use_idx = (luit != last_use_.end()) ? luit->second : cur_node_idx_;
-    e.dirty_ggml = parent.dirty_ggml;
+    e.dirty_ggml = is_cont ? true : parent.dirty_ggml;
     e.is_alias = true;
     e.is_sink = (is_sink_.find(node) != is_sink_.end());
     by_tensor_[node] = e;

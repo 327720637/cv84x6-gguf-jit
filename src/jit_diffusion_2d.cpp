@@ -1222,6 +1222,7 @@ uint32_t emit_multiaxis_rope_4core(MultiCoreCmdBuffer& cmd_buf, const MultiAxisR
     }
     const uint32_t half = R / 2u;
     const uint32_t stride = (cfg.row_stride_elems > 0u) ? cfg.row_stride_elems : (cfg.n_heads * D);
+    const uint8_t out_tag = (cfg.tag_out != 0u) ? cfg.tag_out : cfg.tag_act;
     const uint32_t num_cores = cmd_buf.num_cores();
 
     uint32_t s_start[kCoreNum] = {0}, s_len[kCoreNum] = {0};
@@ -1274,7 +1275,7 @@ uint32_t emit_multiaxis_rope_4core(MultiCoreCmdBuffer& cmd_buf, const MultiAxisR
                         emit_lmem_neox_half_rope_fp32(st, ts, D, R, x_f, y_f, cos_l, sin_l, t0, t1);
                     }
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, ts, D, x_bf, y_f);
-                    st.emit_dma_tensor(make_l2s_2d(ts, D, stride, DmaFormat::Bf16, x_bf, cfg.tag_act, cfg.offset_out + base_off));
+                    st.emit_dma_tensor(make_l2s_2d(ts, D, stride, DmaFormat::Bf16, x_bf, out_tag, cfg.offset_out + base_off));
                 } else {
                     // Non-EU-aligned NeoX half-split fallback via split DMA halves
                     st.emit_dma_tensor(make_s2l_2d(ts, half, stride, DmaFormat::Bf16, cfg.tag_act, cfg.offset_in + base_off, x_bf));
@@ -1287,19 +1288,19 @@ uint32_t emit_multiaxis_rope_4core(MultiCoreCmdBuffer& cmd_buf, const MultiAxisR
                     emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, ts, half, t1, y_f, sin_l);
                     emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, ts, half, t0, t0, t1);
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, ts, half, x_bf, t0);
-                    st.emit_dma_tensor(make_l2s_2d(ts, half, stride, DmaFormat::Bf16, x_bf, cfg.tag_act, cfg.offset_out + base_off));
+                    st.emit_dma_tensor(make_l2s_2d(ts, half, stride, DmaFormat::Bf16, x_bf, out_tag, cfg.offset_out + base_off));
 
                     emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, ts, half, t0, y_f, cos_l);
                     emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, ts, half, t1, x_f, sin_l);
                     emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, ts, half, t0, t0, t1);
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, ts, half, x_bf, t0);
-                    st.emit_dma_tensor(make_l2s_2d(ts, half, stride, DmaFormat::Bf16, x_bf, cfg.tag_act,
+                    st.emit_dma_tensor(make_l2s_2d(ts, half, stride, DmaFormat::Bf16, x_bf, out_tag,
                                                    cfg.offset_out + base_off + static_cast<uint64_t>(half) * 2ULL));
-                    if (R < D && cfg.offset_in != cfg.offset_out) {
+                    if (R < D && (cfg.offset_in != cfg.offset_out || out_tag != cfg.tag_act)) {
                         const uint32_t tail = D - R;
                         st.emit_dma_tensor(make_s2l_2d(ts, tail, stride, DmaFormat::Bf16, cfg.tag_act,
                                                        cfg.offset_in + base_off + static_cast<uint64_t>(R) * 2ULL, x_bf));
-                        st.emit_dma_tensor(make_l2s_2d(ts, tail, stride, DmaFormat::Bf16, x_bf, cfg.tag_act,
+                        st.emit_dma_tensor(make_l2s_2d(ts, tail, stride, DmaFormat::Bf16, x_bf, out_tag,
                                                        cfg.offset_out + base_off + static_cast<uint64_t>(R) * 2ULL));
                     }
                 }
@@ -2640,23 +2641,35 @@ uint32_t emit_elemwise_bin_4core(MultiCoreCmdBuffer& cmd_buf, const ElemwiseBin2
     if (cfg.M == 0 || cfg.N == 0) {
         throw std::invalid_argument("ElemwiseBin2dConfig: M and N must be > 0");
     }
+    const int bcast_modes = (cfg.b_broadcast_row ? 1 : 0) +
+                            (cfg.b_broadcast_col ? 1 : 0) +
+                            (cfg.b_broadcast_scalar ? 1 : 0);
+    if (bcast_modes > 1) {
+        throw std::invalid_argument("ElemwiseBin2dConfig: broadcast modes are mutually exclusive");
+    }
     const uint32_t num_cores = cmd_buf.num_cores();
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
     partition_balanced(cfg.M, num_cores, m_start, m_len);
     const uint32_t max_m = *std::max_element(m_len, m_len + num_cores);
     const uint32_t w_tile = std::min<uint32_t>(cfg.N, 1024u);
 
+    auto b_shape_for = [&](uint32_t tm, uint32_t& br, uint32_t& bw) {
+        if (cfg.b_broadcast_scalar) { br = 1u; bw = 1u; }
+        else if (cfg.b_broadcast_row) { br = 1u; bw = w_tile; }
+        else if (cfg.b_broadcast_col) { br = tm; bw = 1u; }
+        else { br = tm; bw = w_tile; }
+    };
+
     auto calc_lmem = [&](uint32_t tm) -> uint32_t {
         uint32_t used = lmem_tensor_bytes(tm, w_tile, TiuPrec::Bf16) +
                         lmem_tensor_bytes(tm, w_tile, TiuPrec::Fp32);
-        if (cfg.b_broadcast_row) {
-            used += lmem_tensor_bytes(1, w_tile, TiuPrec::Fp32) +
-                    lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32);
-            if (!cfg.b_is_fp32) used += lmem_tensor_bytes(1, w_tile, TiuPrec::Bf16);
-        } else {
-            used += lmem_tensor_bytes(tm, w_tile, TiuPrec::Fp32);
-            if (!cfg.b_is_fp32) used += lmem_tensor_bytes(tm, w_tile, TiuPrec::Bf16);
-        }
+        uint32_t br = 1u, bw = 1u;
+        b_shape_for(tm, br, bw);
+        used += lmem_tensor_bytes(br, bw, TiuPrec::Fp32);
+        if (!cfg.b_is_fp32) used += lmem_tensor_bytes(br, bw, TiuPrec::Bf16);
+        if (cfg.b_broadcast_row) used += lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32);
+        if (cfg.b_broadcast_scalar) used += lmem_tensor_bytes(kNpuNum, 1u, TiuPrec::Fp32);
+        if (cfg.b_apply_sigmoid) used += 5u * lmem_tensor_bytes(br, bw, TiuPrec::Fp32);
         return used;
     };
 
@@ -2668,13 +2681,22 @@ uint32_t emit_elemwise_bin_4core(MultiCoreCmdBuffer& cmd_buf, const ElemwiseBin2
     auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
     const uint32_t a_bf = alloc(lmem_tensor_bytes(tm_cap, w_tile, TiuPrec::Bf16));
     const uint32_t a_f  = alloc(lmem_tensor_bytes(tm_cap, w_tile, TiuPrec::Fp32));
-    const uint32_t b_bf = (!cfg.b_is_fp32)
-                              ? alloc(lmem_tensor_bytes(cfg.b_broadcast_row ? 1u : tm_cap, w_tile, TiuPrec::Bf16))
-                              : 0u;
-    const uint32_t b_f  = alloc(lmem_tensor_bytes(cfg.b_broadcast_row ? 1u : tm_cap, w_tile, TiuPrec::Fp32));
+    uint32_t br_cap = 1u, bw_cap = 1u;
+    b_shape_for(tm_cap, br_cap, bw_cap);
+    const uint32_t b_bf = (!cfg.b_is_fp32) ? alloc(lmem_tensor_bytes(br_cap, bw_cap, TiuPrec::Bf16)) : 0u;
+    const uint32_t b_f  = alloc(lmem_tensor_bytes(br_cap, bw_cap, TiuPrec::Fp32));
     const uint32_t b_bc = cfg.b_broadcast_row
                               ? alloc(lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32))
-                              : 0u;
+                              : (cfg.b_broadcast_scalar ? alloc(lmem_tensor_bytes(kNpuNum, 1u, TiuPrec::Fp32)) : 0u);
+    uint32_t sig_out = 0u, st0 = 0u, st1 = 0u, st2 = 0u, st3 = 0u;
+    if (cfg.b_apply_sigmoid) {
+        const uint32_t sb = lmem_tensor_bytes(br_cap, bw_cap, TiuPrec::Fp32);
+        sig_out = alloc(sb);
+        st0 = alloc(sb);
+        st1 = alloc(sb);
+        st2 = alloc(sb);
+        st3 = alloc(sb);
+    }
     if (cur > kLaneSize) {
         throw std::runtime_error("emit_elemwise_bin_4core LMEM exceeds 256 KiB/lane");
     }
@@ -2682,41 +2704,101 @@ uint32_t emit_elemwise_bin_4core(MultiCoreCmdBuffer& cmd_buf, const ElemwiseBin2
     const ArEuType ar_op = (cfg.op == DiffusionBinOp::Mul) ? ArEuType::Mul : ArEuType::Add;
     const uint64_t b_elem_bytes = cfg.b_is_fp32 ? 4ULL : 2ULL;
 
+    auto apply_opt_b_transform = [&](CoreCmdStream& st, uint32_t br, uint32_t bw) -> uint32_t {
+        uint32_t out_addr = b_f;
+        if (cfg.b_apply_sigmoid) {
+            emit_lmem_fp32_sigmoid(st, br, bw, b_f, sig_out, st0, st1, st2, st3);
+            out_addr = sig_out;
+        }
+        if (cfg.b_post_scale != 1.0f) {
+            emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, br, bw, out_addr, out_addr, f32_bits(cfg.b_post_scale));
+        }
+        return out_addr;
+    };
+
     for (uint32_t c = 0; c < num_cores; ++c) {
         if (m_len[c] == 0) continue;
         auto& st = cmd_buf.core(c);
-        for (uint32_t cw = 0; cw < cfg.N; cw += w_tile) {
-            const uint32_t tw = std::min(w_tile, cfg.N - cw);
-            if (cfg.b_broadcast_row) {
-                const uint64_t boff = static_cast<uint64_t>(cw) * b_elem_bytes;
-                if (cfg.b_is_fp32) {
-                    st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.N, DmaFormat::Fp32, cfg.tag_b, cfg.offset_b + boff, b_f));
-                } else {
-                    st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.N, DmaFormat::Bf16, cfg.tag_b, cfg.offset_b + boff, b_bf));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, tw, b_f, b_bf);
-                }
-                emit_lane_bcast(st, TiuPrec::Fp32, tw, b_bc, b_f);
+        if (cfg.b_broadcast_scalar) {
+            if (cfg.b_is_fp32) {
+                st.emit_dma_tensor(make_s2l_2d(1, 1, 1, DmaFormat::Fp32, cfg.tag_b, cfg.offset_b, b_f));
+            } else {
+                st.emit_dma_tensor(make_s2l_2d(1, 1, 1, DmaFormat::Bf16, cfg.tag_b, cfg.offset_b, b_bf));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, 1, b_f, b_bf);
             }
+            const uint32_t b_ready = apply_opt_b_transform(st, 1u, 1u);
+            emit_lane_bcast(st, TiuPrec::Fp32, 1u, b_bc, b_ready);
             for (uint32_t lm = 0; lm < m_len[c]; lm += tm_cap) {
                 const uint32_t tm = std::min(tm_cap, m_len[c] - lm);
                 const uint32_t row0 = m_start[c] + lm;
-                const uint64_t aoff = (static_cast<uint64_t>(row0) * cfg.N + cw) * 2ULL;
-                st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Bf16, cfg.tag_a, cfg.offset_a + aoff, a_bf));
-                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, a_f, a_bf);
-                if (cfg.b_broadcast_row) {
-                    emit_ar_bcast_c(st, ar_op, TiuPrec::Fp32, tm, tw, a_f, a_f, b_bc);
-                } else {
-                    const uint64_t boff = (static_cast<uint64_t>(row0) * cfg.N + cw) * b_elem_bytes;
-                    if (cfg.b_is_fp32) {
-                        st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Fp32, cfg.tag_b, cfg.offset_b + boff, b_f));
-                    } else {
-                        st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Bf16, cfg.tag_b, cfg.offset_b + boff, b_bf));
-                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, b_f, b_bf);
-                    }
-                    emit_ar_bin(st, ar_op, TiuPrec::Fp32, tm, tw, a_f, a_f, b_f);
+                for (uint32_t cw = 0; cw < cfg.N; cw += w_tile) {
+                    const uint32_t tw = std::min(w_tile, cfg.N - cw);
+                    const uint64_t aoff = (static_cast<uint64_t>(row0) * cfg.N + cw) * 2ULL;
+                    st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Bf16, cfg.tag_a, cfg.offset_a + aoff, a_bf));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, a_f, a_bf);
+                    emit_ar_bcast_scalar(st, ar_op, TiuPrec::Fp32, tm, tw, a_f, a_f, b_bc);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tw, a_bf, a_f);
+                    st.emit_dma_tensor(make_l2s_2d(tm, tw, cfg.N, DmaFormat::Bf16, a_bf, cfg.tag_out, cfg.offset_out + aoff));
                 }
-                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tw, a_bf, a_f);
-                st.emit_dma_tensor(make_l2s_2d(tm, tw, cfg.N, DmaFormat::Bf16, a_bf, cfg.tag_out, cfg.offset_out + aoff));
+            }
+        } else if (cfg.b_broadcast_col) {
+            for (uint32_t lm = 0; lm < m_len[c]; lm += tm_cap) {
+                const uint32_t tm = std::min(tm_cap, m_len[c] - lm);
+                const uint32_t row0 = m_start[c] + lm;
+                const uint64_t boff = static_cast<uint64_t>(row0) * b_elem_bytes;
+                if (cfg.b_is_fp32) {
+                    st.emit_dma_tensor(make_s2l_2d(tm, 1, 1, DmaFormat::Fp32, cfg.tag_b, cfg.offset_b + boff, b_f));
+                } else {
+                    st.emit_dma_tensor(make_s2l_2d(tm, 1, 1, DmaFormat::Bf16, cfg.tag_b, cfg.offset_b + boff, b_bf));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, 1, b_f, b_bf);
+                }
+                const uint32_t b_ready = apply_opt_b_transform(st, tm, 1u);
+                for (uint32_t cw = 0; cw < cfg.N; cw += w_tile) {
+                    const uint32_t tw = std::min(w_tile, cfg.N - cw);
+                    const uint64_t aoff = (static_cast<uint64_t>(row0) * cfg.N + cw) * 2ULL;
+                    st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Bf16, cfg.tag_a, cfg.offset_a + aoff, a_bf));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, a_f, a_bf);
+                    emit_ar_bcast_w(st, ar_op, TiuPrec::Fp32, tm, tw, a_f, a_f, b_ready);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tw, a_bf, a_f);
+                    st.emit_dma_tensor(make_l2s_2d(tm, tw, cfg.N, DmaFormat::Bf16, a_bf, cfg.tag_out, cfg.offset_out + aoff));
+                }
+            }
+        } else {
+            for (uint32_t cw = 0; cw < cfg.N; cw += w_tile) {
+                const uint32_t tw = std::min(w_tile, cfg.N - cw);
+                if (cfg.b_broadcast_row) {
+                    const uint64_t boff = static_cast<uint64_t>(cw) * b_elem_bytes;
+                    if (cfg.b_is_fp32) {
+                        st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.N, DmaFormat::Fp32, cfg.tag_b, cfg.offset_b + boff, b_f));
+                    } else {
+                        st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.N, DmaFormat::Bf16, cfg.tag_b, cfg.offset_b + boff, b_bf));
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, tw, b_f, b_bf);
+                    }
+                    const uint32_t b_ready = apply_opt_b_transform(st, 1u, tw);
+                    emit_lane_bcast(st, TiuPrec::Fp32, tw, b_bc, b_ready);
+                }
+                for (uint32_t lm = 0; lm < m_len[c]; lm += tm_cap) {
+                    const uint32_t tm = std::min(tm_cap, m_len[c] - lm);
+                    const uint32_t row0 = m_start[c] + lm;
+                    const uint64_t aoff = (static_cast<uint64_t>(row0) * cfg.N + cw) * 2ULL;
+                    st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Bf16, cfg.tag_a, cfg.offset_a + aoff, a_bf));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, a_f, a_bf);
+                    if (cfg.b_broadcast_row) {
+                        emit_ar_bcast_c(st, ar_op, TiuPrec::Fp32, tm, tw, a_f, a_f, b_bc);
+                    } else {
+                        const uint64_t boff = (static_cast<uint64_t>(row0) * cfg.N + cw) * b_elem_bytes;
+                        if (cfg.b_is_fp32) {
+                            st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Fp32, cfg.tag_b, cfg.offset_b + boff, b_f));
+                        } else {
+                            st.emit_dma_tensor(make_s2l_2d(tm, tw, cfg.N, DmaFormat::Bf16, cfg.tag_b, cfg.offset_b + boff, b_bf));
+                            emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, b_f, b_bf);
+                        }
+                        const uint32_t b_ready = apply_opt_b_transform(st, tm, tw);
+                        emit_ar_bin(st, ar_op, TiuPrec::Fp32, tm, tw, a_f, a_f, b_ready);
+                    }
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tw, a_bf, a_f);
+                    st.emit_dma_tensor(make_l2s_2d(tm, tw, cfg.N, DmaFormat::Bf16, a_bf, cfg.tag_out, cfg.offset_out + aoff));
+                }
             }
         }
     }
@@ -2727,7 +2809,7 @@ uint32_t emit_elemwise_bin_4core(MultiCoreCmdBuffer& cmd_buf, const ElemwiseBin2
 }
 
 // ============================================================================
-// 12. emit_scale_4core: out = bf16(fp32(in) * scale + bias)
+// 12. emit_scale_4core: out = bf16([sigmoid(]fp32(in)[)] * scale + bias)
 // ============================================================================
 
 uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg) {
@@ -2741,8 +2823,10 @@ uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg)
     const uint32_t w_tile = std::min<uint32_t>(cfg.cols, 1024u);
 
     auto calc_lmem = [&](uint32_t tr) -> uint32_t {
-        return lmem_tensor_bytes(tr, w_tile, TiuPrec::Bf16) +
-               lmem_tensor_bytes(tr, w_tile, TiuPrec::Fp32);
+        uint32_t used = lmem_tensor_bytes(tr, w_tile, TiuPrec::Bf16) +
+                        lmem_tensor_bytes(tr, w_tile, TiuPrec::Fp32);
+        if (cfg.apply_sigmoid) used += 5u * lmem_tensor_bytes(tr, w_tile, TiuPrec::Fp32);
+        return used;
     };
     uint32_t tr_cap = std::min<uint32_t>(std::max<uint32_t>(1u, max_r), 64u);
     while (tr_cap > 16u && calc_lmem(tr_cap) > kLaneSize) tr_cap = std::max<uint32_t>(16u, tr_cap / 2u);
@@ -2752,6 +2836,15 @@ uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg)
     auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
     const uint32_t x_bf = alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Bf16));
     const uint32_t x_f  = alloc(lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Fp32));
+    uint32_t sig_out = 0u, st0 = 0u, st1 = 0u, st2 = 0u, st3 = 0u;
+    if (cfg.apply_sigmoid) {
+        const uint32_t sb = lmem_tensor_bytes(tr_cap, w_tile, TiuPrec::Fp32);
+        sig_out = alloc(sb);
+        st0 = alloc(sb);
+        st1 = alloc(sb);
+        st2 = alloc(sb);
+        st3 = alloc(sb);
+    }
     if (cur > kLaneSize) {
         throw std::runtime_error("emit_scale_4core LMEM exceeds 256 KiB/lane");
     }
@@ -2769,13 +2862,18 @@ uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg)
                 const uint64_t boff = (static_cast<uint64_t>(row0) * cfg.cols + cw) * 2ULL;
                 st.emit_dma_tensor(make_s2l_2d(tr, tw, cfg.cols, DmaFormat::Bf16, cfg.tag_in, cfg.offset_in + boff, x_bf));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tr, tw, x_f, x_bf);
+                uint32_t val_f = x_f;
+                if (cfg.apply_sigmoid) {
+                    emit_lmem_fp32_sigmoid(st, tr, tw, x_f, sig_out, st0, st1, st2, st3);
+                    val_f = sig_out;
+                }
                 if (do_scale) {
-                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tr, tw, x_f, x_f, f32_bits(cfg.scale));
+                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tr, tw, val_f, val_f, f32_bits(cfg.scale));
                 }
                 if (do_bias) {
-                    emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, tr, tw, x_f, x_f, f32_bits(cfg.bias));
+                    emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, tr, tw, val_f, val_f, f32_bits(cfg.bias));
                 }
-                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tr, tw, x_bf, x_f);
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tr, tw, x_bf, val_f);
                 st.emit_dma_tensor(make_l2s_2d(tr, tw, cfg.cols, DmaFormat::Bf16, x_bf, cfg.tag_out, cfg.offset_out + boff));
             }
         }

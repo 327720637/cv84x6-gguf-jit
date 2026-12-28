@@ -63,7 +63,8 @@ struct AttnBranchTrace {
 
 } // namespace
 
-bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out) const {
+bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out,
+                                       bool allow_absorb_tok_major) const {
     if (!root || root->type != GGML_TYPE_F32 || root->ne[3] != 1) return false;
     int r_idx = -1;
     if (!is_unclaimed_node(root, r_idx)) return false;
@@ -182,7 +183,7 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
         bool input_tok_major = false;
         // Optionally absorb feeding token-major -> head-major CONT(PERMUTE(x_tok, 0, 2, 1, 3))
         // so MultiAxisRope reads token-major resident BF16 directly without a CPU CONT round-trip!
-        {
+        if (allow_absorb_tok_major) {
             int ci = -1, pi = -1;
             if (rope_in && rope_in->op == GGML_OP_CONT && is_unclaimed_node(rope_in, ci) &&
                 use_count(rope_in) == 1 && rope_in->src[0] &&
@@ -301,7 +302,33 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
             if (is_unclaimed_node(pe_perm, pp_i) && use_count(pe_perm) == 1) owned.push_back(pp_i);
         }
 
-        out.input = x_src;
+        const ggml_tensor* rope_in = x_src;
+        bool input_tok_major = false;
+        // Optionally absorb feeding token-major -> head-major CONT(PERMUTE(x_tok, 0, 2, 1, 3))
+        // so MultiAxisRope reads token-major resident BF16 directly without a CPU CONT round-trip!
+        if (allow_absorb_tok_major) {
+            int xc_i = -1, xp_i = -1;
+            if (rope_in && rope_in->op == GGML_OP_CONT && is_unclaimed_node(rope_in, xc_i) &&
+                use_count(rope_in) == 2 && rope_in->src[0] &&
+                rope_in->src[0]->op == GGML_OP_PERMUTE && is_unclaimed_node(rope_in->src[0], xp_i) &&
+                use_count(rope_in->src[0]) == 1) {
+                const ggml_tensor* pm = rope_in->src[0];
+                if (op_param_i32(pm, 0) == 0 && op_param_i32(pm, 1) == 2 &&
+                    op_param_i32(pm, 2) == 1 && op_param_i32(pm, 3) == 3 &&
+                    pm->src[0] && pm->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(pm->src[0]) &&
+                    pm->src[0]->ne[0] == static_cast<int64_t>(D) &&
+                    pm->src[0]->ne[1] == static_cast<int64_t>(H) &&
+                    pm->src[0]->ne[2] == static_cast<int64_t>(S) &&
+                    pm->src[0]->ne[3] == 1) {
+                    owned.push_back(xc_i);
+                    owned.push_back(xp_i);
+                    rope_in = pm->src[0];
+                    input_tok_major = true;
+                }
+            }
+        }
+
+        out.input = rope_in;
         out.pe_leaf = pe_leaf;
         out.pe_tok_offset = pe_tok_off;
         out.D = D;
@@ -309,7 +336,7 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
         out.S = S;
         out.H = H;
         out.interleaved = false;
-        out.input_is_token_major = false;
+        out.input_is_token_major = input_tok_major;
         out.owned = std::move(owned);
         return true;
     }
@@ -324,7 +351,7 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
     if (p0->ne[0] < static_cast<int64_t>(D) && (p0->ne[0] % 8) == 0 && p0->ne[0] >= 16 &&
         use_count(p0) == 1 && use_count(p1) == 1) {
         PeRopeMatch sub;
-        if (!try_match_pe_rope(p0, sub) || sub.input_is_token_major) return false;
+        if (!try_match_pe_rope(p0, sub, /*allow_absorb_tok_major=*/false) || sub.input_is_token_major) return false;
         const uint32_t R = sub.rot_dim;
         if (R != static_cast<uint32_t>(p0->ne[0]) || sub.S != S || sub.H != H) return false;
 
@@ -402,7 +429,44 @@ bool SegmentPlanner::try_match_pe_rope(const ggml_tensor* root, PeRopeMatch& out
 }
 
 void SegmentPlanner::match_standalone_rope(int i, const ggml_tensor* n) {
-    (void)i;
+    if (n->op == GGML_OP_ROPE) {
+        if (!n->src[0] || !n->src[1] || n->type != GGML_TYPE_F32 ||
+            n->src[0]->type != GGML_TYPE_F32 || !ggml_is_contiguous(n->src[0]) ||
+            n->ne[3] != 1 || n->ne[0] < 16 || (n->ne[0] % 8) != 0 ||
+            n->ne[1] < 1 || n->ne[2] < 1) {
+            return;
+        }
+        const int32_t n_dims = op_param_i32(n, 1);
+        const int32_t mode = op_param_i32(n, 2);
+        const int32_t n_offs = op_param_i32(n, 15);
+        if (n_offs != 0) return;
+        const uint32_t D = static_cast<uint32_t>(n->ne[0]);
+        const uint32_t H = static_cast<uint32_t>(n->ne[1]);
+        const uint32_t S = static_cast<uint32_t>(n->ne[2]);
+        const uint32_t rot_dim = (mode == GGML_ROPE_TYPE_VISION)
+                                     ? D
+                                     : ((n_dims > 0) ? static_cast<uint32_t>(n_dims) : D);
+        if (rot_dim == 0 || rot_dim > D || (rot_dim % 2u) != 0) return;
+        const bool is_multi_pos = (mode & (GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
+        const size_t need_pos = is_multi_pos ? (4u * static_cast<size_t>(S)) : static_cast<size_t>(S);
+        if (static_cast<size_t>(ggml_nelements(n->src[1])) < need_pos) return;
+        const bool is_neox = (mode & (GGML_ROPE_TYPE_NEOX | GGML_ROPE_TYPE_MROPE | GGML_ROPE_TYPE_VISION)) != 0;
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::MultiAxisRope;
+        seg.input = n->src[0];
+        seg.output = n;
+        seg.rope_is_ggml_op = true;
+        seg.rope_node = n;
+        seg.rope_n_heads = H;
+        seg.rope_head_dim = D;
+        seg.rope_rot_dim = rot_dim;
+        seg.rope_seq = S;
+        seg.rope_interleaved = !is_neox;
+        seg.rope_head_major = false;
+        std::vector<int> owned{i};
+        claim(seg, owned);
+        return;
+    }
     PeRopeMatch rm;
     if (!try_match_pe_rope(n, rm)) return;
     SdGraphSegment seg;
@@ -1063,13 +1127,14 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
         }
         if (!take_excl(p, idx)) return nullptr;
         p = p->src[0];
-        if (p->op == GGML_OP_RESHAPE && p->src[0] &&
-            p->ne[0] == static_cast<int64_t>(D) &&
+        if (p->ne[0] == static_cast<int64_t>(D) &&
             p->ne[1] == static_cast<int64_t>(expect_h) &&
             p->ne[2] == static_cast<int64_t>(expect_s) &&
             p->ne[3] == static_cast<int64_t>(B)) {
-            if (!take_excl(p, idx)) return nullptr;
-            p = p->src[0];
+            if (p->op == GGML_OP_RESHAPE && p->src[0] && is_unclaimed_node(p, idx) && uses[p] == 1) {
+                owned.push_back(idx);
+                p = p->src[0];
+            }
         } else {
             return nullptr;
         }
@@ -1104,13 +1169,14 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
         }
         if (!take_excl(p, idx)) return nullptr;
         p = p->src[0];
-        if (p->op == GGML_OP_RESHAPE && p->src[0] &&
-            p->ne[0] == static_cast<int64_t>(D) &&
+        if (p->ne[0] == static_cast<int64_t>(D) &&
             p->ne[1] == static_cast<int64_t>(H_kv) &&
             p->ne[2] == static_cast<int64_t>(S_kv) &&
             p->ne[3] == static_cast<int64_t>(B)) {
-            if (!take_excl(p, idx)) return nullptr;
-            p = p->src[0];
+            if (p->op == GGML_OP_RESHAPE && p->src[0] && is_unclaimed_node(p, idx) && uses[p] == 1) {
+                owned.push_back(idx);
+                p = p->src[0];
+            }
         } else {
             return nullptr;
         }
@@ -1122,7 +1188,7 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
     };
 
     float q_scale = 1.0f, k_scale = 1.0f;
-    const ggml_tensor* q_tok = trace_qk_tok(q_head, H_q, S_q, /*allow_scale=*/false, q_scale);
+    const ggml_tensor* q_tok = trace_qk_tok(q_head, H_q, S_q, /*allow_scale=*/true, q_scale);
     const ggml_tensor* k_tok = trace_qk_tok(k_head, H_kv, S_kv, /*allow_scale=*/true, k_scale);
     const ggml_tensor* v_tok = trace_v_tok(v_head);
     if (!q_tok || !k_tok || !v_tok) return;
@@ -1224,7 +1290,7 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
     seg.attn_mask = base_mask;
     seg.attn_rel_bias_table = rel_table;
     seg.attn_rel_bias_buckets = rel_buckets;
-    seg.attn_scale = attn_scale * k_scale;
+    seg.attn_scale = attn_scale * q_scale * k_scale;
     seg.attn_direct_token_major = true;
     seg.attn_batch = B;
     seg.attn_n_heads = H_q;

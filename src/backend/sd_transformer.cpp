@@ -718,6 +718,15 @@ bool SegmentRun::linear() {
         const size_t out_elems = static_cast<size_t>(M) * N_out;
         const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
 
+        // Large-K BF16 matmul (e.g. multi-layer concatenated projections with K > 8192)
+        // cannot fit single-K in 256 KiB LMEM; emit_bf16_matmul_4core only enables K-outer
+        // tiling outside its decode_path (M > 16, or M > 1 with bias). Pad M <= 16 -> 32
+        // in scratch_ion with zeroed padding rows so K-outer runs cleanly on 1/2/4 cores.
+        const bool pad_large_k_m = (wb.k_pad > 8192u) &&
+                                   (M == 1u || (M <= 16u && seg.bias == nullptr));
+        const uint32_t M_run = pad_large_k_m ? 32u : M;
+        const uint64_t eff_in_rem = pad_large_k_m ? 0ULL : in_rem;
+
         uint64_t bias_dev_addr = 0;
         if (seg.bias) {
             if (!st.get_or_stage_static_f32(*rt, seg.bias, wb.n_pad, mmap, bias_dev_addr)) {
@@ -731,14 +740,14 @@ bool SegmentRun::linear() {
         }
 
         uint64_t pk = hash_mix(0xBF160019ULL, topo_hash);
-        pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | wb.k_pad);
+        pk = hash_mix(pk, (static_cast<uint64_t>(M_run) << 32) | wb.k_pad);
         pk = hash_mix(pk, (static_cast<uint64_t>(wb.n_pad) << 1) | (seg.bias ? 1ULL : 0ULL) |
-                              (in_rem << 24) | (wb.rem_bytes << 32));
+                              (eff_in_rem << 24) | (wb.rem_bytes << 32));
 
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             Bf16MatMulConfig mm;
-            mm.M = M; mm.K = wb.k_pad; mm.N = wb.n_pad;
-            mm.tag_input = kTagSdIn; mm.offset_input = in_rem;
+            mm.M = M_run; mm.K = wb.k_pad; mm.N = wb.n_pad;
+            mm.tag_input = kTagSdIn; mm.offset_input = eff_in_rem;
             mm.tag_output = kTagSdOut; mm.offset_output = 0;
             mm.tag_weight = kTagSdWeight; mm.offset_weight = wb.rem_bytes;
             mm.has_bias = (seg.bias != nullptr);
@@ -749,12 +758,30 @@ bool SegmentRun::linear() {
 
         MultiFullnetRequest& req = ctx.launch_req;
         req.reset_keep_capacity();
-        req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
-        req.inputs.push_back({wb.base_addr, make_tagged_addr(kTagSdWeight, 0), 0});
-        if (seg.bias) req.inputs.push_back({bias_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
-        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
-        prog.fill_request(req);
-        rt->launch_async(req);
+        if (pad_large_k_m) {
+            pool.sync_npu();
+            const size_t valid_in_bytes = static_cast<size_t>(M) * wb.k_pad * 2u;
+            const size_t total_in_bytes = static_cast<size_t>(M_run) * wb.k_pad * 2u;
+            const size_t out_sc_off = (total_in_bytes + 255u) & ~255ULL;
+            const size_t total_out_bytes = static_cast<size_t>(M_run) * wb.n_pad * 2u;
+            IonBuffer& sc = pool.scratch_ion(out_sc_off + total_out_bytes);
+            sc.copy_from(pool.resident_ion(), 0, in_off, valid_in_bytes);
+            sc.zero_range(valid_in_bytes, total_in_bytes - valid_in_bytes);
+            req.inputs.push_back({sc.device_addr(), make_tagged_addr(kTagSdIn, 0), 0});
+            req.inputs.push_back({wb.base_addr, make_tagged_addr(kTagSdWeight, 0), 0});
+            if (seg.bias) req.inputs.push_back({bias_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
+            req.outputs.push_back({sc.device_addr() + out_sc_off, make_tagged_addr(kTagSdOut, 0), 0});
+            prog.fill_request(req);
+            rt->launch_sync(req);
+            pool.resident_ion().copy_from(sc, out_off, out_sc_off, out_elems * 2u);
+        } else {
+            req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
+            req.inputs.push_back({wb.base_addr, make_tagged_addr(kTagSdWeight, 0), 0});
+            if (seg.bias) req.inputs.push_back({bias_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
+            req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+            prog.fill_request(req);
+            rt->launch_async(req);
+        }
         ctx.stats.multi_fullnet_launches++;
         st.stats.npu_linear_bf16_calls++;
         return true;
