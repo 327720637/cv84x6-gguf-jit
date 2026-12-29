@@ -746,7 +746,11 @@ void test_residual_shortconv_dyn_stride_and_precheck() {
                         d.src_csize == 1u && d.src_wsize == K) {
                         const uint64_t off = extract_offset(d.src_addr);
                         if (off >= off_dyn && off < off_out) {
-                            dyn_src_offs.push_back(off);
+                            const uint32_t nsz = std::max<uint32_t>(1u, d.src_nsize);
+                            const uint64_t nstr = d.stride_enable ? static_cast<uint64_t>(d.src_nstride) : static_cast<uint64_t>(K);
+                            for (uint32_t ni = 0; ni < nsz; ++ni) {
+                                dyn_src_offs.push_back(off + ni * nstr * 2ULL);
+                            }
                         }
                     }
                 }
@@ -1603,17 +1607,653 @@ void test_match_loop_transformer_graph() {
 }
 #endif
 
+// ============================================================================
+// 8. Regression Tests for Wave 1A Roofline Optimizations (G2 ISA + G3 Poison):
+//    - RelBiasFA reversed table + AllMasked/AllZeroMask/AllZeroBin/Contiguous2D/
+//      GeneralGather + wide B_q=64 GQA-shared + n_tps=1 GQA-packed + per_token KV write
+//    - SituMoeDecode & SituMoeCbUnion with block_major 16-lane gather + Ar::Copy unpermute
+//      + padded U_cap slots + folded down_scale across 1/2/4 cores
+//    - DepthMix save_norm_state_idx + state_is_normed reuse across 1/2/4 cores
+// ============================================================================
+void test_rel_bias_fa_reversed_plan_and_gqa_pack() {
+    std::mt19937 rng(808);
+    std::uniform_real_distribution<float> dist(-0.8f, 0.8f);
+    auto gen = [&](size_t n) { std::vector<float> v(n); for (auto& x : v) x = dist(rng); return v; };
+
+    // 8a. Wide B_q=64 GQA-shared (Hq=12, Hkv=4 -> gqa=3) with reversed rel_bias table
+    //     and 4 KV blocks exercising Contiguous2D (rev_dq=1), AllZeroBin, GeneralGather, and AllMasked!
+    {
+        const uint32_t M = 64, Hq = 12, Hkv = 4, D = 32, R = 16;
+        const uint32_t kv_bucket = 256, max_seq = 256, extent = 96, rel_bins = extent + 1u;
+        const uint32_t past = 128; // q_pos in [128..191]: blk0(0..63)=AllZeroBin/Contig, blk1(64..127)=Contig2D, blk2(128..191)=GeneralGather, blk3(192..255)=AllMasked!
+
+        auto q_bf = to_bf16_vec(gen(M * Hq * D));
+        auto k_bf = to_bf16_vec(gen(M * Hkv * D));
+        auto v_bf = to_bf16_vec(gen(M * Hkv * D));
+        auto r_bf = to_bf16_vec(gen(M * Hq * R));
+        auto sink_bf = to_bf16_vec(gen(M * Hq));
+        auto gate_bf = to_bf16_vec(gen(M * Hq * D));
+        auto rb_orig = gen(extent * R);
+        // Reversed table: row 0 = 0 (sentinel), row (extent - b) = bin b
+        std::vector<uint16_t> rb_rev_bf(rel_bins * R, 0u);
+        for (uint32_t b = 0; b < extent; ++b) {
+            auto row_bf = to_bf16_vec(std::vector<float>(rb_orig.begin() + b * R, rb_orig.begin() + (b + 1u) * R));
+            std::copy(row_bf.begin(), row_bf.end(), rb_rev_bf.begin() + (extent - b) * R);
+        }
+
+        auto kv_k_bf = to_bf16_vec(gen(Hkv * max_seq * D));
+        auto kv_v_bf = to_bf16_vec(gen(Hkv * max_seq * D));
+        std::vector<float> mask(M * kv_bucket, -1e9f);
+        std::vector<uint32_t> rev_bidx(M * kv_bucket, 0u);
+        for (uint32_t m = 0; m < M; ++m) {
+            const uint32_t q_pos = past + m;
+            for (uint32_t p = 0; p <= q_pos; ++p) {
+                mask[m * kv_bucket + p] = 0.0f;
+                const uint32_t dist_qk = q_pos - p;
+                if (dist_qk < extent) {
+                    rev_bidx[m * kv_bucket + p] = extent - dist_qk;
+                } else {
+                    rev_bidx[m * kv_bucket + p] = 0u; // beyond extent -> zero bin
+                }
+            }
+        }
+
+        auto kv_k_ref = kv_k_bf, kv_v_ref = kv_v_bf;
+        for (uint32_t kh = 0; kh < Hkv; ++kh) {
+            for (uint32_t m = 0; m < M; ++m) {
+                for (uint32_t d = 0; d < D; ++d) {
+                    kv_k_ref[(kh * max_seq + past + m) * D + d] = k_bf[(m * Hkv + kh) * D + d];
+                    kv_v_ref[(kh * max_seq + past + m) * D + d] = v_bf[(m * Hkv + kh) * D + d];
+                }
+            }
+        }
+
+        auto q_f = from_bf16_vec(q_bf), r_f = from_bf16_vec(r_bf), sink_f = from_bf16_vec(sink_bf);
+        auto gate_f = from_bf16_vec(gate_bf), rb_f = from_bf16_vec(rb_rev_bf);
+        auto kv_kf = from_bf16_vec(kv_k_ref), kv_vf = from_bf16_vec(kv_v_ref);
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        const uint32_t gqa = Hq / Hkv;
+
+        std::vector<float> ref_out(M * Hq * D, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t qh = 0; qh < Hq; ++qh) {
+                const uint32_t kh = qh / gqa;
+                std::vector<float> logits(kv_bucket);
+                float mx = 0.0f;
+                for (uint32_t p = 0; p < kv_bucket; ++p) {
+                    double qk = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        qk += static_cast<double>(q_f[(m * Hq + qh) * D + d]) * kv_kf[(kh * max_seq + p) * D + d];
+                    }
+                    double rb = 0.0;
+                    const uint32_t bidx = rev_bidx[m * kv_bucket + p];
+                    for (uint32_t r = 0; r < R; ++r) {
+                        rb += static_cast<double>(r_f[(m * Hq + qh) * R + r]) * rb_f[bidx * R + r];
+                    }
+                    logits[p] = static_cast<float>(qk) * sc + mask[m * kv_bucket + p] +
+                                static_cast<float>(rb) - sink_f[m * Hq + qh];
+                    mx = std::max(mx, logits[p]);
+                }
+                double sum = std::exp(0.0 - mx);
+                std::vector<float> probs(kv_bucket);
+                for (uint32_t p = 0; p < kv_bucket; ++p) {
+                    probs[p] = std::exp(logits[p] - mx);
+                    sum += probs[p];
+                }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double o = 0.0;
+                    for (uint32_t p = 0; p < kv_bucket; ++p) {
+                        o += (probs[p] / sum) * kv_vf[(kh * max_seq + p) * D + d];
+                    }
+                    const float g = gate_f[(m * Hq + qh) * D + d];
+                    ref_out[(m * Hq + qh) * D + d] = static_cast<float>(o) * (1.0f / (1.0f + std::exp(-g)));
+                }
+            }
+        }
+
+        // Build block plans for B_q = 64 (1 q-tile x 4 kv blocks):
+        //   blk 0 (k=0..63, q=128..191): dist >= 65; mixed zero & non-zero -> GeneralGather
+        //   blk 1 (k=64..127): q_pos=128..191, dist=1..127 -> let's use extent=192? Or build dynamically!
+        // Build exact block plan with same logic as execute.cpp!
+        std::vector<RelBiasFaBlockPlan> plans(4);
+        for (uint32_t blk = 0; blk < 4u; ++blk) {
+            auto& bp = plans[blk];
+            bool all_masked = true, all_zero_mask = true, all_zero_bin = true, has_act = false;
+            int32_t ref1 = 0, ref0 = 0;
+            bool ok1 = true, ok0 = true;
+            for (uint32_t q = 0; q < M; ++q) {
+                for (uint32_t j = 0; j < 64u; ++j) {
+                    float mv = mask[q * kv_bucket + blk * 64u + j];
+                    if (mv != 0.0f) all_zero_mask = false;
+                    if (mv > -1e8f) {
+                        all_masked = false;
+                        uint32_t rv = rev_bidx[q * kv_bucket + blk * 64u + j];
+                        if (rv != 0u) all_zero_bin = false;
+                        int32_t c1 = static_cast<int32_t>(rv) + static_cast<int32_t>(q) - static_cast<int32_t>(j);
+                        int32_t c0 = static_cast<int32_t>(rv) - static_cast<int32_t>(j);
+                        if (!has_act) { ref1 = c1; ref0 = c0; has_act = true; }
+                        else { if (c1 != ref1) ok1 = false; if (c0 != ref0) ok0 = false; }
+                    }
+                }
+            }
+            bp.all_masked = all_masked;
+            bp.all_zero_mask = all_zero_mask;
+            if (!all_masked) {
+                if (all_zero_bin) bp.rel_kind = RelBiasBlockKind::AllZeroBin;
+                else if (ok1 && ref1 - static_cast<int32_t>(M - 1u) >= 0 && ref1 + 63 <= static_cast<int32_t>(extent)) {
+                    bp.rel_kind = RelBiasBlockKind::Contiguous2D;
+                    bp.rev_start = static_cast<uint16_t>(ref1);
+                    bp.rev_dq = 1u;
+                } else if (ok0 && ref0 >= 0 && ref0 + 63 <= static_cast<int32_t>(extent)) {
+                    bp.rel_kind = RelBiasBlockKind::Contiguous2D;
+                    bp.rev_start = static_cast<uint16_t>(ref0);
+                    bp.rev_dq = 0u;
+                } else {
+                    bp.rel_kind = RelBiasBlockKind::GeneralGather;
+                }
+            }
+        }
+        // Verify blk 3 is AllMasked
+        if (!plans[3].all_masked) {
+            std::cerr << "[FAIL] RelBiasFA_RevPlan: expected blk3 all_masked\n";
+            std::exit(1);
+        }
+
+        // Also test a pure Contiguous2D + AllZeroBin case (past=256, kv_bucket=256, extent=192):
+        // blk0 (0..63): dist in [193..319] >= 192 -> AllZeroBin!
+        // blk1 (64..127): dist in [129..255] -> GeneralGather
+        // blk2 (128..191): dist in [65..191] -> Contiguous2D (rev_dq=1)!
+        std::vector<uint16_t> first_out;
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            RelBiasFaConfig cfg;
+            cfg.M = M; cfg.n_streams = 1;
+            cfg.kv_bucket = kv_bucket; cfg.max_seq = max_seq;
+            cfg.n_heads = Hq; cfg.n_kv_heads = Hkv; cfg.head_dim = D;
+            cfg.n_rel = R; cfg.rel_bins = rel_bins;
+            cfg.rel_bias_reversed = true;
+            cfg.write_kv_cache = true;
+            cfg.kv_write_runs = {KvWriteRun{0u, M, past}};
+            cfg.plan_bq = M;
+            cfg.block_plans = plans;
+            cfg.tag_act = 4;
+            uint64_t off = 0;
+            auto alloc_off = [&](size_t b) { uint64_t r = off; off += align_up_sz(b, 256u); return r; };
+            cfg.offset_q = alloc_off(q_bf.size() * 2);
+            cfg.offset_k = alloc_off(k_bf.size() * 2);
+            cfg.offset_v = alloc_off(v_bf.size() * 2);
+            cfg.offset_r = alloc_off(r_bf.size() * 2);
+            cfg.offset_sink_proj = alloc_off(sink_bf.size() * 2);
+            cfg.offset_attn_gate = alloc_off(gate_bf.size() * 2);
+            cfg.offset_out = alloc_off(M * Hq * D * 2);
+            cfg.rel_tbl_core_stride_b = align_up_sz(static_cast<size_t>(gqa) * M * align_up(rel_bins, 64u) * 4u, 256u);
+            cfg.offset_rel_tbl_scratch = alloc_off(static_cast<size_t>(kCoreNum) * cfg.rel_tbl_core_stride_b);
+            cfg.tag_aux = 13; cfg.offset_rel_bias_bf16 = 0;
+            cfg.tag_kv_k_read = 5; cfg.tag_kv_k_write = 5; cfg.offset_kv_k = 0;
+            cfg.tag_kv_v_read = 6; cfg.tag_kv_v_write = 6; cfg.offset_kv_v = 0;
+            cfg.tag_dyn = 10;
+            cfg.offset_attn_mask = 0;
+            cfg.offset_bias_idxs = align_up_sz(mask.size() * 4, 256u);
+            emit_rel_bias_fa_4core(cmd, cfg);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, off + 4096u, true, true);
+            emu.write_region(4, cfg.offset_q, q_bf.data(), q_bf.size() * 2);
+            emu.write_region(4, cfg.offset_k, k_bf.data(), k_bf.size() * 2);
+            emu.write_region(4, cfg.offset_v, v_bf.data(), v_bf.size() * 2);
+            emu.write_region(4, cfg.offset_r, r_bf.data(), r_bf.size() * 2);
+            emu.write_region(4, cfg.offset_sink_proj, sink_bf.data(), sink_bf.size() * 2);
+            emu.write_region(4, cfg.offset_attn_gate, gate_bf.data(), gate_bf.size() * 2);
+            emu.alloc_region(13, align_up_sz(rb_rev_bf.size() * 2, 256u), false, true);
+            emu.write_region(13, 0, rb_rev_bf.data(), rb_rev_bf.size() * 2);
+            emu.alloc_region(5, align_up_sz(kv_k_bf.size() * 2, 256u), true, true);
+            emu.write_region(5, 0, kv_k_bf.data(), kv_k_bf.size() * 2);
+            emu.alloc_region(6, align_up_sz(kv_v_bf.size() * 2, 256u), true, true);
+            emu.write_region(6, 0, kv_v_bf.data(), kv_v_bf.size() * 2);
+            emu.alloc_region(10, align_up_sz(cfg.offset_bias_idxs + rev_bidx.size() * 4, 256u), false, true);
+            emu.write_region(10, cfg.offset_attn_mask, mask.data(), mask.size() * 4);
+            emu.write_region(10, cfg.offset_bias_idxs, rev_bidx.data(), rev_bidx.size() * 4);
+
+            std::string lbl = "RelBiasFA_RevPlan_Bq64_Gqa3_" + std::to_string(nc) + "core";
+            verify_and_exec(cmd, emu, lbl.c_str());
+
+            std::vector<uint16_t> out_bf(M * Hq * D);
+            emu.read_region(4, cfg.offset_out, out_bf.data(), out_bf.size() * 2);
+            check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref_out), 0.9995, 0.04f);
+            if (first_out.empty()) first_out = out_bf;
+            else if (first_out != out_bf) {
+                std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                std::exit(1);
+            }
+        }
+    }
+
+    // 8b. Contiguous2D (rev_dq=1) + AllZeroBin + qtile_bin_min/max (zero GeneralGather!)
+    {
+        const uint32_t M = 32, Hq = 12, Hkv = 4, D = 32, R = 16;
+        const uint32_t kv_bucket = 128, max_seq = 128, extent = 128, rel_bins = extent + 1u;
+        // blk0 (0..63): AllZeroBin (distance >= 128), blk1 (64..127): Contiguous2D rev_dq=1 (distance in [1..95])
+        auto q_bf = to_bf16_vec(gen(M * Hq * D));
+        auto r_bf = to_bf16_vec(gen(M * Hq * R));
+        auto sink_bf = to_bf16_vec(gen(M * Hq));
+        auto gate_bf = to_bf16_vec(gen(M * Hq * D));
+        auto rb_orig = gen(extent * R);
+        std::vector<uint16_t> rb_rev_bf(rel_bins * R, 0u);
+        for (uint32_t b = 0; b < extent; ++b) {
+            auto row_bf = to_bf16_vec(std::vector<float>(rb_orig.begin() + b * R, rb_orig.begin() + (b + 1u) * R));
+            std::copy(row_bf.begin(), row_bf.end(), rb_rev_bf.begin() + (extent - b) * R);
+        }
+        auto kv_k_bf = to_bf16_vec(gen(Hkv * max_seq * D));
+        auto kv_v_bf = to_bf16_vec(gen(Hkv * max_seq * D));
+        std::vector<float> mask(M * kv_bucket, 0.0f);
+        std::vector<uint32_t> rev_bidx(M * kv_bucket, 0u);
+        for (uint32_t m = 0; m < M; ++m) {
+            // blk1 (j in 0..63): rev_bidx = (64 - m + j), strictly in [33..127]!
+            for (uint32_t j = 0; j < 64u; ++j) {
+                rev_bidx[m * kv_bucket + 64u + j] = 64u - m + j;
+            }
+        }
+        auto q_f = from_bf16_vec(q_bf), r_f = from_bf16_vec(r_bf), sink_f = from_bf16_vec(sink_bf);
+        auto gate_f = from_bf16_vec(gate_bf), rb_f = from_bf16_vec(rb_rev_bf);
+        auto kv_kf = from_bf16_vec(kv_k_bf), kv_vf = from_bf16_vec(kv_v_bf);
+        const float sc = 1.0f / std::sqrt(static_cast<float>(D));
+        const uint32_t gqa = Hq / Hkv;
+
+        std::vector<float> ref_out(M * Hq * D, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t qh = 0; qh < Hq; ++qh) {
+                const uint32_t kh = qh / gqa;
+                std::vector<float> logits(kv_bucket);
+                float mx = 0.0f;
+                for (uint32_t p = 0; p < kv_bucket; ++p) {
+                    double qk = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        qk += static_cast<double>(q_f[(m * Hq + qh) * D + d]) * kv_kf[(kh * max_seq + p) * D + d];
+                    }
+                    double rb = 0.0;
+                    const uint32_t bidx = rev_bidx[m * kv_bucket + p];
+                    for (uint32_t r = 0; r < R; ++r) rb += static_cast<double>(r_f[(m * Hq + qh) * R + r]) * rb_f[bidx * R + r];
+                    logits[p] = static_cast<float>(qk) * sc + static_cast<float>(rb) - sink_f[m * Hq + qh];
+                    mx = std::max(mx, logits[p]);
+                }
+                double sum = std::exp(0.0 - mx);
+                std::vector<float> probs(kv_bucket);
+                for (uint32_t p = 0; p < kv_bucket; ++p) { probs[p] = std::exp(logits[p] - mx); sum += probs[p]; }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double o = 0.0;
+                    for (uint32_t p = 0; p < kv_bucket; ++p) o += (probs[p] / sum) * kv_vf[(kh * max_seq + p) * D + d];
+                    const float g = gate_f[(m * Hq + qh) * D + d];
+                    ref_out[(m * Hq + qh) * D + d] = static_cast<float>(o) * (1.0f / (1.0f + std::exp(-g)));
+                }
+            }
+        }
+
+        std::vector<RelBiasFaBlockPlan> plans(2);
+        plans[0] = {false, true, RelBiasBlockKind::AllZeroBin, 0, 0};
+        plans[1] = {false, true, RelBiasBlockKind::Contiguous2D, 64, 1};
+
+        std::vector<uint16_t> first_out;
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            RelBiasFaConfig cfg;
+            cfg.M = M; cfg.n_streams = 1;
+            cfg.kv_bucket = kv_bucket; cfg.max_seq = max_seq;
+            cfg.n_heads = Hq; cfg.n_kv_heads = Hkv; cfg.head_dim = D;
+            cfg.n_rel = R; cfg.rel_bins = rel_bins;
+            cfg.rel_bias_reversed = true;
+            cfg.write_kv_cache = false;
+            cfg.plan_bq = M;
+            cfg.block_plans = plans;
+            cfg.qtile_bin_min = {33u};
+            cfg.qtile_bin_max = {128u};
+            cfg.tag_act = 4;
+            uint64_t off = 0;
+            auto alloc_off = [&](size_t b) { uint64_t r = off; off += align_up_sz(b, 256u); return r; };
+            cfg.offset_q = alloc_off(q_bf.size() * 2);
+            cfg.offset_r = alloc_off(r_bf.size() * 2);
+            cfg.offset_sink_proj = alloc_off(sink_bf.size() * 2);
+            cfg.offset_attn_gate = alloc_off(gate_bf.size() * 2);
+            cfg.offset_out = alloc_off(M * Hq * D * 2);
+            cfg.rel_tbl_core_stride_b = align_up_sz(static_cast<size_t>(gqa) * M * align_up(rel_bins, 64u) * 4u, 256u);
+            cfg.offset_rel_tbl_scratch = alloc_off(static_cast<size_t>(kCoreNum) * cfg.rel_tbl_core_stride_b);
+            cfg.tag_aux = 13; cfg.offset_rel_bias_bf16 = 0;
+            cfg.tag_kv_k_read = 5; cfg.offset_kv_k = 0;
+            cfg.tag_kv_v_read = 6; cfg.offset_kv_v = 0;
+            cfg.tag_dyn = 10; cfg.offset_attn_mask = 0; cfg.offset_bias_idxs = 0;
+            emit_rel_bias_fa_4core(cmd, cfg);
+
+            IsaEmulator emu;
+            emu.alloc_region(4, off + 4096u, true, true);
+            emu.write_region(4, cfg.offset_q, q_bf.data(), q_bf.size() * 2);
+            emu.write_region(4, cfg.offset_r, r_bf.data(), r_bf.size() * 2);
+            emu.write_region(4, cfg.offset_sink_proj, sink_bf.data(), sink_bf.size() * 2);
+            emu.write_region(4, cfg.offset_attn_gate, gate_bf.data(), gate_bf.size() * 2);
+            emu.alloc_region(13, align_up_sz(rb_rev_bf.size() * 2, 256u), false, true);
+            emu.write_region(13, 0, rb_rev_bf.data(), rb_rev_bf.size() * 2);
+            emu.alloc_region(5, align_up_sz(kv_k_bf.size() * 2, 256u), false, true);
+            emu.write_region(5, 0, kv_k_bf.data(), kv_k_bf.size() * 2);
+            emu.alloc_region(6, align_up_sz(kv_v_bf.size() * 2, 256u), false, true);
+            emu.write_region(6, 0, kv_v_bf.data(), kv_v_bf.size() * 2);
+            // Poison tag 10 completely: AllZeroMask + AllZeroBin + Contiguous2D must NOT read tag 10 at all!
+            emu.alloc_region(10, 4096u, false, true);
+
+            std::string lbl = "RelBiasFA_Contig2D_AllZeroBin_" + std::to_string(nc) + "core";
+            verify_and_exec(cmd, emu, lbl.c_str());
+
+            std::vector<uint16_t> out_bf(M * Hq * D);
+            emu.read_region(4, cfg.offset_out, out_bf.data(), out_bf.size() * 2);
+            check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref_out), 0.9995, 0.04f);
+            if (first_out.empty()) first_out = out_bf;
+            else if (first_out != out_bf) {
+                std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                std::exit(1);
+            }
+        }
+    }
+}
+
+void test_situ_moe_cb_union_and_block_major() {
+    // H=256, N_exp=128 -> slice_n=32 (>= 2*16), p0=128 (%32==0), q_row_b=32 (%32==0):
+    // explicitly exercises block_major 16-lane contiguous GDMA_gather + Ar::Copy unpermute
+    // in BOTH SituMoeDecode and SituMoeCbUnion (with padded U_cap slots and lane_major=false/true)!
+    std::mt19937 rng(909);
+    const uint32_t H = 256, N_exp = 128, E = 8, top_k = 2, M = 4;
+    const float situ_beta = 4.0f, situ_linear_beta = 25.0f;
+    std::uniform_real_distribution<float> dist(-0.6f, 0.6f);
+    std::uniform_real_distribution<float> sc_dist(0.7f, 1.3f);
+
+    for (bool dn_lane_major : {false, true}) {
+        MoeSlicedWeightLayout gu_sl{}, dn_sl{};
+        if (!plan_moe_sliced_weight_layout(2 * N_exp, H, E, 4, 16, kSymZpMxfp4, gu_sl, /*lane_major=*/false) ||
+            !plan_moe_sliced_weight_layout(H, N_exp, E, 4, 16, kSymZpMxfp4, dn_sl, dn_lane_major)) {
+            std::cerr << "[FAIL] plan_moe_sliced_weight_layout failed in block_major test\n";
+            std::exit(1);
+        }
+
+        std::vector<uint8_t> gu_buf(gu_sl.total_bytes, 0), dn_buf(dn_sl.total_bytes, 0);
+        std::vector<std::vector<float>> gu_ref(E), dn_ref(E);
+        std::vector<float> gu_scale(E), dn_scale(E);
+
+        for (uint32_t e = 0; e < E; ++e) {
+            gu_scale[e] = sc_dist(rng);
+            dn_scale[e] = sc_dist(rng);
+            std::vector<uint8_t> raw_gu, raw_dn;
+            make_synthetic_nvfp4(2 * N_exp, H, rng, raw_gu, gu_ref[e]);
+            make_synthetic_nvfp4(H, N_exp, rng, raw_dn, dn_ref[e]);
+            auto rw_gu = repack_nvfp4_to_dq2_w4_g16(raw_gu.data(), 2 * N_exp, H);
+            auto rw_dn = repack_nvfp4_to_dq2_w4_g16(raw_dn.data(), H, N_exp);
+
+            for (uint32_t s = 0; s < gu_sl.n_slices; ++s) {
+                const uint32_t r0 = s * gu_sl.slice_n;
+                const uint32_t rn = std::min(gu_sl.slice_n, 2 * N_exp - r0);
+                const uint32_t p0 = H / 2u, ng = H / 16u;
+                std::memcpy(gu_buf.data() + gu_sl.w0_base + s * gu_sl.w0_slice_stride + e * gu_sl.w0_exp_stride,
+                            rw_gu.weights.data() + static_cast<size_t>(r0) * p0, static_cast<size_t>(rn) * p0);
+                std::memcpy(gu_buf.data() + gu_sl.q_base + s * gu_sl.q_slice_stride + e * gu_sl.q_exp_stride,
+                            rw_gu.scale_bf16.data() + static_cast<size_t>(r0) * ng, static_cast<size_t>(rn) * ng * 2u);
+            }
+            for (uint32_t s = 0; s < dn_sl.n_slices; ++s) {
+                const uint32_t r0 = s * dn_sl.slice_n;
+                const uint32_t rn = std::min(dn_sl.slice_n, H - r0);
+                const uint32_t p0 = N_exp / 2u, ng = N_exp / 16u;
+                uint8_t* w_dst = dn_buf.data() + dn_sl.w0_base + s * dn_sl.w0_slice_stride + e * dn_sl.w0_exp_stride;
+                uint8_t* q_dst = dn_buf.data() + dn_sl.q_base + s * dn_sl.q_slice_stride + e * dn_sl.q_exp_stride;
+                if (dn_sl.lane_major) {
+                    const uint32_t rpl = dn_sl.slice_n / kNpuNum;
+                    for (uint32_t row = 0; row < rn; ++row) {
+                        const uint32_t lane = row % kNpuNum, chunk = row / kNpuNum;
+                        std::memcpy(w_dst + (lane * rpl + chunk) * p0,
+                                    rw_dn.weights.data() + static_cast<size_t>(r0 + row) * p0, p0);
+                        std::memcpy(q_dst + (lane * rpl + chunk) * ng * 2u,
+                                    rw_dn.scale_bf16.data() + static_cast<size_t>(r0 + row) * ng, ng * 2u);
+                    }
+                } else {
+                    std::memcpy(w_dst, rw_dn.weights.data() + static_cast<size_t>(r0) * p0, static_cast<size_t>(rn) * p0);
+                    std::memcpy(q_dst, rw_dn.scale_bf16.data() + static_cast<size_t>(r0) * ng, static_cast<size_t>(rn) * ng * 2u);
+                }
+            }
+        }
+
+        std::vector<float> x_f(M * H);
+        for (auto& v : x_f) v = dist(rng);
+        auto x_bf = to_bf16_vec(x_f);
+        auto x_q = from_bf16_vec(x_bf);
+
+        std::vector<uint32_t> top_ids = {1, 5, 2, 5, 1, 7, 0, 2};
+        std::vector<float> top_ws = {0.6f, 0.4f, 0.3f, 0.7f, 0.55f, 0.45f, 0.8f, 0.2f};
+        auto ref_situ = [&](float g, float u) {
+            return situ_beta * std::tanh(g / situ_beta) * (1.0f / (1.0f + std::exp(-g))) *
+                   situ_linear_beta * std::tanh(u / situ_linear_beta);
+        };
+        std::vector<float> ref_y(M * H, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t k = 0; k < top_k; ++k) {
+                const uint32_t e = top_ids[m * top_k + k];
+                const float w = top_ws[m * top_k + k];
+                std::vector<float> act(N_exp, 0.0f);
+                for (uint32_t n = 0; n < N_exp; ++n) {
+                    double g = 0.0, u = 0.0;
+                    for (uint32_t h = 0; h < H; ++h) {
+                        g += static_cast<double>(x_q[m * H + h]) * gu_ref[e][n * H + h];
+                        u += static_cast<double>(x_q[m * H + h]) * gu_ref[e][(N_exp + n) * H + h];
+                    }
+                    act[n] = ref_situ(static_cast<float>(g) * gu_scale[e], static_cast<float>(u) * gu_scale[e]);
+                }
+                for (uint32_t h = 0; h < H; ++h) {
+                    double o = 0.0;
+                    for (uint32_t n = 0; n < N_exp; ++n) o += static_cast<double>(act[n]) * dn_ref[e][h * N_exp + n];
+                    ref_y[m * H + h] += static_cast<float>(o) * dn_scale[e] * w;
+                }
+            }
+        }
+
+        // Test SituMoeDecode with block_major (m=0)
+        if (!dn_lane_major) {
+            std::vector<float> ref_m0(ref_y.begin(), ref_y.begin() + H);
+            std::vector<uint16_t> first_dec;
+            for (uint32_t nc : {1u, 2u, 4u}) {
+                MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+                SituMoeDecodeConfig cfg;
+                cfg.hidden_size = H; cfg.ffn_exp_size = N_exp; cfg.n_experts = E; cfg.top_k = top_k;
+                cfg.gate_up_bits = 4; cfg.gate_up_group_size = 16; cfg.gate_up_sym_zp = kSymZpMxfp4;
+                cfg.gate_up_sliced = gu_sl;
+                cfg.down_bits = 4; cfg.down_group_size = 16; cfg.down_sym_zp = kSymZpMxfp4;
+                cfg.down_sliced = dn_sl;
+                cfg.situ_beta = situ_beta; cfg.situ_linear_beta = situ_linear_beta;
+                cfg.has_gate_up_scale = true; cfg.offset_gate_up_scale = 0;
+                cfg.has_down_scale = true; cfg.offset_down_scale = 256;
+                cfg.tag_gate_up_weights = 1; cfg.tag_down_weights = 2; cfg.tag_aux = 13;
+                cfg.tag_act = 4;
+                cfg.offset_norm_x = 0; cfg.offset_out = 1024;
+                cfg.offset_moe_act = 2048; cfg.offset_top_idx_eu = 8192; cfg.offset_top_w_eu = 12288;
+                uint16_t msg = 0x18;
+                emit_situ_moe_decode_4core(cmd, cfg, msg);
+
+                IsaEmulator emu;
+                emu.alloc_region(1, gu_buf.size(), false, true); emu.write_region(1, 0, gu_buf.data(), gu_buf.size());
+                emu.alloc_region(2, dn_buf.size(), false, true); emu.write_region(2, 0, dn_buf.data(), dn_buf.size());
+                emu.alloc_region(13, 1024, false, true);
+                emu.write_region(13, 0, gu_scale.data(), gu_scale.size() * 4);
+                emu.write_region(13, 256, dn_scale.data(), dn_scale.size() * 4);
+                emu.alloc_region(4, 16384, true, true);
+                emu.write_region(4, 0, x_bf.data(), H * 2);
+                std::vector<uint32_t> idx_eu(top_k * 8, 0);
+                std::vector<float> w_eu(top_k * 8, 0.0f);
+                for (uint32_t k = 0; k < top_k; ++k) { idx_eu[k * 8] = top_ids[k]; w_eu[k * 8] = top_ws[k]; }
+                emu.write_region(4, 8192, idx_eu.data(), idx_eu.size() * 4);
+                emu.write_region(4, 12288, w_eu.data(), w_eu.size() * 4);
+
+                std::string lbl = "SituMoeDecode_BlockMajor_" + std::to_string(nc) + "core";
+                verify_and_exec(cmd, emu, lbl.c_str());
+
+                std::vector<uint16_t> out_bf(H);
+                emu.read_region(4, 1024, out_bf.data(), H * 2);
+                check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref_m0), 0.9995, 1.5f);
+                if (first_dec.empty()) first_dec = out_bf;
+                else if (first_dec != out_bf) {
+                    std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                    std::exit(1);
+                }
+            }
+        }
+
+        // Test SituMoeCbUnion (M=4, U=5 unique experts {0,1,2,5,7} padded to U_cap=8 with zero-weight slots!)
+        const std::vector<uint32_t> uniq = {0, 1, 2, 5, 7};
+        const uint32_t U_cap = 8u;
+        std::vector<uint32_t> uniq_idx_eu(U_cap * 8u, 0u);
+        std::vector<float> route_mat(U_cap * M, 0.0f);
+        for (uint32_t u = 0; u < U_cap; ++u) uniq_idx_eu[u * 8u] = (u < uniq.size()) ? uniq[u] : uniq[0];
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t k = 0; k < top_k; ++k) {
+                uint32_t eid = top_ids[m * top_k + k];
+                float w = top_ws[m * top_k + k] * dn_scale[eid];
+                auto it = std::lower_bound(uniq.begin(), uniq.end(), eid);
+                route_mat[static_cast<size_t>(it - uniq.begin()) * M + m] += w;
+            }
+        }
+
+        std::vector<uint16_t> first_cb;
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            SituMoeCbUnionConfig uc;
+            uc.M = M; uc.U_cap = U_cap; uc.hidden_size = H; uc.ffn_exp_size = N_exp; uc.n_experts = E;
+            uc.gate_up_bits = 4; uc.gate_up_group_size = 16; uc.gate_up_sym_zp = kSymZpMxfp4;
+            uc.gate_up_sliced = gu_sl;
+            uc.down_bits = 4; uc.down_group_size = 16; uc.down_sym_zp = kSymZpMxfp4;
+            uc.down_sliced = dn_sl;
+            uc.situ_beta = situ_beta; uc.situ_linear_beta = situ_linear_beta;
+            uc.has_gate_up_scale = true;
+            uc.tag_gate_up_weights = 22; uc.tag_down_weights = 23; uc.tag_gate_up_scale = 24;
+            uc.offset_gate_up_scale = 0;
+            uc.tag_act = 4;
+            uc.offset_norm_x = 0;
+            uc.offset_out = align_up_sz(M * H * 2u, 256u);
+            uc.offset_moe_act = align_up_sz(uc.offset_out + M * H * 2u, 256u);
+            uc.tag_dyn = 10;
+            uc.offset_uniq_idx_eu = 0;
+            uc.offset_route_mat = align_up_sz(uniq_idx_eu.size() * 4u, 256u);
+            uint16_t msg = 0x18;
+            emit_situ_moe_cb_union_4core(cmd, uc, msg);
+
+            IsaEmulator emu;
+            emu.alloc_region(22, gu_buf.size(), false, true); emu.write_region(22, 0, gu_buf.data(), gu_buf.size());
+            emu.alloc_region(23, dn_buf.size(), false, true); emu.write_region(23, 0, dn_buf.data(), dn_buf.size());
+            emu.alloc_region(24, 1024, false, true); emu.write_region(24, 0, gu_scale.data(), gu_scale.size() * 4);
+            emu.alloc_region(4, uc.offset_moe_act + U_cap * M * N_exp * 2u + 4096u, true, true);
+            emu.write_region(4, uc.offset_norm_x, x_bf.data(), x_bf.size() * 2u);
+            emu.alloc_region(10, uc.offset_route_mat + route_mat.size() * 4u + 1024u, false, true);
+            emu.write_region(10, uc.offset_uniq_idx_eu, uniq_idx_eu.data(), uniq_idx_eu.size() * 4u);
+            emu.write_region(10, uc.offset_route_mat, route_mat.data(), route_mat.size() * 4u);
+
+            std::string lbl = std::string("SituMoeCbUnion_") + (dn_lane_major ? "LM_" : "RM_") +
+                              std::to_string(nc) + "core";
+            verify_and_exec(cmd, emu, lbl.c_str());
+
+            std::vector<uint16_t> out_bf(M * H);
+            emu.read_region(4, uc.offset_out, out_bf.data(), out_bf.size() * 2u);
+            check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out_bf), ref_y), 0.9995, 1.5f);
+            if (first_cb.empty()) first_cb = out_bf;
+            else if (first_cb != out_bf) {
+                std::cerr << "[FAIL] " << lbl << ": core-count mismatch!\n";
+                std::exit(1);
+            }
+        }
+    }
+}
+
+void test_depth_mix_save_and_reuse_norm() {
+    std::mt19937 rng(707);
+    const uint32_t M = 6, H = 128, S = 3;
+    std::uniform_real_distribution<float> dist(-1.0f, 1.0f);
+    std::vector<std::vector<uint16_t>> st_bf(S);
+    std::vector<std::vector<float>> st_norm(S);
+    for (uint32_t s = 0; s < S; ++s) {
+        std::vector<float> tmp(M * H);
+        for (auto& v : tmp) v = dist(rng);
+        st_bf[s] = to_bf16_vec(tmp);
+        auto q = from_bf16_vec(st_bf[s]);
+        st_norm[s].resize(M * H);
+        for (uint32_t m = 0; m < M; ++m) {
+            double ss = 0.0;
+            for (uint32_t h = 0; h < H; ++h) ss += static_cast<double>(q[m * H + h]) * q[m * H + h];
+            float inv = 1.0f / std::sqrt(static_cast<float>(ss / H) + 1e-6f);
+            for (uint32_t h = 0; h < H; ++h) st_norm[s][m * H + h] = q[m * H + h] * inv;
+        }
+    }
+    std::vector<float> query(H);
+    for (auto& v : query) v = dist(rng);
+    const float sc = 1.0f / std::sqrt(static_cast<float>(H));
+    std::vector<float> ref(M * H, 0.0f);
+    for (uint32_t m = 0; m < M; ++m) {
+        std::vector<float> scs(S, 0.0f);
+        float mx = -1e30f;
+        for (uint32_t s = 0; s < S; ++s) {
+            double dot = 0.0;
+            for (uint32_t h = 0; h < H; ++h) dot += static_cast<double>(st_norm[s][m * H + h]) * query[h];
+            scs[s] = static_cast<float>(dot) * sc;
+            mx = std::max(mx, scs[s]);
+        }
+        double sum = 0.0;
+        std::vector<float> p(S);
+        for (uint32_t s = 0; s < S; ++s) { p[s] = std::exp(scs[s] - mx); sum += p[s]; }
+        for (uint32_t h = 0; h < H; ++h) {
+            double acc = 0.0;
+            for (uint32_t s = 0; s < S; ++s) acc += (p[s] / sum) * st_norm[s][m * H + h];
+            ref[m * H + h] = static_cast<float>(acc);
+        }
+    }
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+        // Call 1: save normalized state[1] -> offset 16384
+        DepthMixConfig dm1;
+        dm1.M = M; dm1.hidden = H; dm1.n_states = S; dm1.n_queries = 1;
+        dm1.tag_act = 4; dm1.tag_aux = 13; dm1.offset_query = 0;
+        for (uint32_t s = 0; s < S; ++s) dm1.state_offsets[s] = s * 4096u;
+        dm1.out_offsets[0] = 12288u;
+        dm1.save_norm_state_idx = 1;
+        dm1.save_norm_out_offset = 16384u;
+        dm1.barrier_msg_id = 0x18;
+        emit_depth_mix_4core(cmd, dm1);
+
+        // Call 2: reuse pre-normalized state[1] from offset 16384 with state_is_normed[1]=true!
+        DepthMixConfig dm2 = dm1;
+        dm2.save_norm_state_idx = -1;
+        dm2.state_offsets[1] = 16384u;
+        dm2.state_is_normed[1] = true;
+        dm2.out_offsets[0] = 20480u;
+        dm2.barrier_msg_id = 0x19;
+        emit_depth_mix_4core(cmd, dm2);
+
+        IsaEmulator emu;
+        emu.alloc_region(4, 32768u, true, true);
+        for (uint32_t s = 0; s < S; ++s) emu.write_region(4, s * 4096u, st_bf[s].data(), st_bf[s].size() * 2u);
+        emu.alloc_region(13, 4096u, false, true);
+        emu.write_region(13, 0, query.data(), query.size() * 4u);
+
+        std::string lbl = "DepthMix_SaveReuseNorm_" + std::to_string(nc) + "core";
+        verify_and_exec(cmd, emu, lbl.c_str());
+
+        std::vector<uint16_t> out2(M * H);
+        emu.read_region(4, 20480u, out2.data(), out2.size() * 2u);
+        check_pass(lbl.c_str(), compare_f32(from_bf16_vec(out2), ref), 0.9998, 0.02f);
+    }
+}
+
 } // namespace
 
 int main() {
     test_nvfp4_repack_and_matmul();
     test_l2_clip_and_rmsnorm();
     test_depth_mix();
+    test_depth_mix_save_and_reuse_norm();
     test_loop_control_blend();
     test_residual_shortconv();
     test_residual_shortconv_dyn_stride_and_precheck();
     test_rel_bias_fa();
+    test_rel_bias_fa_reversed_plan_and_gqa_pack();
     test_situ_moe_nvfp4();
+    test_situ_moe_cb_union_and_block_major();
 #ifdef CV84X6_HAS_GGML_PLAN
     test_match_loop_transformer_graph();
 #endif

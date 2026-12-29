@@ -133,6 +133,27 @@ bool validate_residual_shortconv_config(const ResidualShortConvConfig& cfg,
                                         std::string* err = nullptr);
 uint32_t emit_residual_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualShortConvConfig& cfg);
 
+enum class RelBiasBlockKind : uint8_t {
+    GeneralGather = 0, // Fallback: GDMA_gather from S_rel using offset_bias_idxs
+    AllZeroBin = 1,    // Every active entry maps to the zero-padded bin (bias = 0 - sink)
+    Contiguous2D = 2,  // Reversed S_rel_rev: col(q, j) = rev_start - q * rev_dq + j (rev_dq in {0, 1})
+};
+
+struct RelBiasFaBlockPlan {
+    bool all_masked = false;    // Entire [cur_bq, B_kv] block is <= -1e8f (skip block)
+    bool all_zero_mask = false; // Entire [cur_bq, B_kv] block has mask == 0.0f (skip mask DMA+Add)
+    RelBiasBlockKind rel_kind = RelBiasBlockKind::GeneralGather;
+    uint16_t rev_start = 0;     // For Contiguous2D: column in S_rel_rev for (q=0, j=0)
+    uint8_t rev_dq = 0;         // For Contiguous2D: 0 (cstride=L) or 1 (cstride=L-1)
+};
+
+// Recommended Q-tile height B_q and GQA-shared group count for emit_rel_bias_fa_4core.
+uint32_t rel_bias_fa_recommended_bq(uint32_t n_tps, uint32_t gqa_ratio,
+                                    uint32_t head_dim, uint32_t n_rel, uint32_t rel_bins);
+uint32_t rel_bias_fa_recommended_gqa_group(uint32_t n_tps, uint32_t gqa_ratio,
+                                           uint32_t head_dim, uint32_t n_rel, uint32_t rel_bins,
+                                           uint32_t num_cores, uint32_t n_kv_heads);
+
 struct RelBiasFaConfig {
     static constexpr uint32_t kMaxTagStreams = 8;
 
@@ -144,11 +165,12 @@ struct RelBiasFaConfig {
     uint32_t n_kv_heads = 8;
     uint32_t head_dim = 128;
     uint32_t n_rel = 16;      // Relative bias embedding dim (16)
-    uint32_t rel_bins = 1025; // extent + 1 (last bin is 0-padded)
+    uint32_t rel_bins = 1025; // extent + 1 (last bin is 0-padded, or row 0 when rel_bias_reversed)
     uint32_t sink_proj_stride = 0; // Row stride of offset_sink_proj in BF16 elems (0 -> n_heads)
     float attn_scale = 0.0f;  // 0.0f -> 1 / sqrt(head_dim)
     bool has_zero_sink = true;
     bool has_output_gate = true;
+    bool rel_bias_reversed = false; // True: row 0 = 0 (out-of-range), row (rel_bins-1-b) = bin b
 
     bool write_kv_cache = true;
     bool per_token_kv_write = false;
@@ -170,7 +192,7 @@ struct RelBiasFaConfig {
     uint64_t offset_out = 0;       // [M, n_heads * head_dim] BF16
 
     uint8_t tag_aux = 13;
-    uint64_t offset_rel_bias_bf16 = 0; // [rel_bins, n_rel] BF16 (last row = 0)
+    uint64_t offset_rel_bias_bf16 = 0; // [rel_bins, n_rel] BF16
 
     uint8_t tag_kv_k_read = 5;
     uint8_t tag_kv_v_read = 6;
@@ -186,13 +208,20 @@ struct RelBiasFaConfig {
     uint64_t kv_read_base_off = 0;
     uint64_t kv_read_stream_stride_b = 0;
     // Optional per-core DDR scratch in tag_act for hoisted R @ rel_bias^T - sink precomputation
-    // (requires >= B_q * rel_bins * 4 bytes per core; eliminates inner-loop rel_bias matmul/reduction).
+    // (requires >= gqa_group * B_q * align64(rel_bins) * 4 bytes per core).
     uint64_t offset_rel_tbl_scratch = UINT64_MAX;
     uint64_t rel_tbl_core_stride_b = 0;
 
     uint8_t tag_dyn = 10;
     uint64_t offset_attn_mask = 0; // [M, kv_bucket] F32 (0.0 visible, -1e9 masked)
     uint64_t offset_bias_idxs = 0; // [M, kv_bucket] U32 in [0 .. rel_bins - 1]
+
+    // Optional per-(stream, q_tile, kv_block) sparsity & contiguous rel-bias plan (size = n_streams * n_qtiles * n_blks).
+    uint32_t plan_bq = 0;
+    std::vector<RelBiasFaBlockPlan> block_plans;
+    // Optional per-(stream, q_tile) active bin range [bin_min, bin_max) in rel_bias table.
+    std::vector<uint32_t> qtile_bin_min;
+    std::vector<uint32_t> qtile_bin_max;
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
@@ -243,6 +272,54 @@ struct SituMoeDecodeConfig {
 uint32_t emit_situ_moe_decode_4core(MultiCoreCmdBuffer& cmd_buf,
                                     const SituMoeDecodeConfig& cfg,
                                     uint16_t& msg);
+
+// Statically-cacheable Union-Expert SiTU MoE for Continuous Batching (M = 2..8):
+//   Gathers the U_cap unique active experts via hardware GDMA_gather (zero per-step
+//   dynamic command generation/flush!), computes SiTU across all M tokens in parallel
+//   on the 16-row systolic array, and accumulates weighted outputs via route_mat [U_cap, M] F32.
+struct SituMoeCbUnionConfig {
+    uint32_t M = 8;              // Active batch size (2..8)
+    uint32_t U_cap = 8;          // Active expert union slots (1..64)
+    uint32_t hidden_size = 2304;
+    uint32_t ffn_exp_size = 1152;
+    uint32_t n_experts = 128;
+
+    uint32_t gate_up_bits = 4;
+    uint32_t gate_up_group_size = 16;
+    uint16_t gate_up_sym_zp = kSymZpMxfp4;
+    MoeSlicedWeightLayout gate_up_sliced;
+
+    uint32_t down_bits = 4;
+    uint32_t down_group_size = 16;
+    uint16_t down_sym_zp = kSymZpMxfp4;
+    MoeSlicedWeightLayout down_sliced;
+
+    float situ_beta = 4.0f;
+    float situ_linear_beta = 25.0f;
+    bool has_gate_up_scale = false;
+
+    uint8_t tag_gate_up_weights = 22;
+    uint8_t tag_down_weights = 23;
+    uint8_t tag_gate_up_scale = 24;
+    uint64_t offset_gate_up_scale = 0; // [n_experts] F32
+
+    uint8_t tag_act = 4;
+    uint64_t offset_norm_x = 0;        // [M, hidden_size] BF16
+    uint64_t offset_out = 0;           // [M, hidden_size] BF16
+    uint64_t offset_moe_act = 0;       // Scratch [U_cap, M, ffn_exp_size] BF16
+
+    uint8_t tag_dyn = 10;
+    uint64_t offset_uniq_idx_eu = 0;   // [U_cap * 8] U32 (EU-padded expert IDs)
+    uint64_t offset_route_mat = 0;     // [U_cap, M] F32 (folds down_exps_scale; 0.0f if unselected)
+
+    bool emit_start_barrier = false;
+    bool emit_end_barrier = true;
+    uint16_t base_msg_id = 0x18;
+};
+
+uint32_t emit_situ_moe_cb_union_4core(MultiCoreCmdBuffer& cmd_buf,
+                                      const SituMoeCbUnionConfig& cfg,
+                                      uint16_t& msg);
 
 struct SituMoePrefillConfig {
     uint32_t M = 1;

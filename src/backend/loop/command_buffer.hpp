@@ -13,12 +13,26 @@
 
 namespace cv84x6::backend {
 
-// Reuse one BDC/GDMA slot pair per core across visits. Stable physical
-// addresses also bound the firmware and simulator stream decode caches.
+// Reusable BDC/GDMA command slots per core across visits.
+// Stable physical addresses bound firmware/simulator stream decode caches.
+// Sync launches use `storage_` (exact single-slot layout); async launches use a
+// separate `async_storage_` slot so the CPU can emit & flush the next sync
+// launch into `storage_` while an earlier async launch executes on NPU.
 class LoopCommandBuffer {
 public:
     void launch(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
                 const std::vector<TensorBinding>& bindings, bool use_mmap) {
+        launch_impl(rt, cmd, bindings, use_mmap, /*sync=*/true);
+    }
+
+    void launch_async(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
+                      const std::vector<TensorBinding>& bindings, bool use_mmap) {
+        launch_impl(rt, cmd, bindings, use_mmap, /*sync=*/false);
+    }
+
+private:
+    void launch_impl(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
+                     const std::vector<TensorBinding>& bindings, bool use_mmap, bool sync) {
         MultiFullnetRequest req;
         req.num_cores = cmd.num_cores();
         req.inputs = bindings;
@@ -35,18 +49,24 @@ public:
         }
 
         // Backends sharing model weights share these writable slots. Protect
-        // the entire upload through completion, including any ION replacement.
+        // slot selection, growth, upload, and submission under mu_.
         std::lock_guard<std::mutex> lock(mu_);
-        const size_t stride = ensure_capacity(rt, max_stream);
-        const uint64_t base = storage_.device_addr();
-        auto* dst = use_mmap ? static_cast<uint8_t*>(storage_.map()) : nullptr;
+        if (!sync && async_inflight_) {
+            rt.sync_if_inflight();
+            async_inflight_ = false;
+        }
+        IonBuffer& buf = sync ? storage_ : async_storage_;
+        const size_t stride = ensure_capacity(rt, buf, max_stream);
+
+        const uint64_t base = buf.device_addr();
+        auto* dst = use_mmap ? static_cast<uint8_t*>(buf.map()) : nullptr;
         auto upload = [&](size_t off, const void* data, size_t bytes) {
             if (!bytes) return;
             if (dst) {
                 std::memcpy(dst + off, data, bytes);
-                storage_.flush(off, align_up_sz(bytes, 64u));
+                buf.flush(off, align_up_sz(bytes, 64u));
             } else {
-                storage_.upload(data, bytes, off);
+                buf.upload(data, bytes, off);
             }
         };
         for (uint32_t c = 0; c < req.num_cores; ++c) {
@@ -58,29 +78,40 @@ public:
             upload(bdc_off, core.bdc_data(), core.bdc_size());
             upload(gdma_off, core.gdma_data(), core.gdma_size());
         }
-        rt.launch_sync(req);
+        if (sync) {
+            rt.launch_sync(req);
+            async_inflight_ = false;
+        } else {
+            rt.launch_async(req);
+            async_inflight_ = true;
+        }
     }
 
-private:
-    size_t ensure_capacity(BareRuntime& rt, size_t bytes) {
-        // Derive the stride from the live allocation. If growth fails, the
-        // old slots still have their original size and remain usable.
-        constexpr size_t slots = 2u * kCoreNum;
-        const size_t stride = storage_.size() / slots;
+    size_t ensure_capacity(BareRuntime& rt, IonBuffer& buf, size_t bytes) {
+        // Derive the stride from the live allocation. Drain any in-flight
+        // async launches before replacing ION storage so DMA never reads freed ION.
+        constexpr size_t total_streams = 2u * kCoreNum;
+        const size_t stride = buf.size() / total_streams;
         if (bytes <= stride) return stride;
+        if (async_inflight_) {
+            rt.sync_if_inflight();
+            async_inflight_ = false;
+        }
         size_t next = 1u << 20;
         while (next < bytes) {
-            if (next > std::numeric_limits<size_t>::max() / slots / 2u) {
+            if (next > std::numeric_limits<size_t>::max() / total_streams / 2u) {
                 throw std::overflow_error("loop: command ION size overflow");
             }
             next *= 2u;
         }
-        storage_ = rt.alloc_ion(slots * next);
+        buf = rt.alloc_ion(total_streams * next);
         return next;
     }
 
     std::mutex mu_;
     IonBuffer storage_;
+    IonBuffer async_storage_;
+    bool async_inflight_ = false;
 };
 
 } // namespace cv84x6::backend
