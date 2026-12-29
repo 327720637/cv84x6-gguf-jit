@@ -120,6 +120,7 @@ struct SdGraphSegment {
 
     UpsampleMode2d up_mode = UpsampleMode2d::Nearest;
     bool up_align_corners = false;
+    uint32_t up_1d_rate = 0; // >1 when matching 1D nearest REPEAT([1, L, C, N] -> [rate, L, C, N])
 
     bool adaln_rms = false;
     const ggml_tensor* adaln_norm_w = nullptr;
@@ -297,6 +298,7 @@ struct SdGraphSegment {
     uint32_t conv1d_pad_right = 0;
     bool conv1d_input_nlc = false;
     bool conv1d_output_nlc = false;
+    bool conv1d_pre_snake = false; // Fuse preceding Snake1D (+ optional strided view) into AudioConv1D launch
     uint32_t ct1d_stride = 1;
     uint32_t ct1d_crop_left = 0;
     uint32_t ct1d_crop_right = 0;

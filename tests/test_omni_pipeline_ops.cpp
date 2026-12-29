@@ -1056,6 +1056,90 @@ TEST_CASE(streaming_f16_kv_cache_append_joint_attention_parity) {
     ASSERT_TRUE(me1 <= 0.03f);
 }
 
+TEST_CASE(causal_zero_pad_concat_snake_conv1d_upsample_repeat_parity) {
+    // Exercises pure-topological causal zero-pad CONCAT folding into AudioConv1D (including
+    // strided time_suffix VIEW), Snake1D -> AudioConv1D fusion, 1D nearest-neighbor REPEAT
+    // upsampling, and non-multiple-of-16 contiguous UNARY GELU flattening.
+    constexpr int T = 25, C = 32, RATE = 2;
+
+    auto run_once = [&](bool use_npu) -> std::vector<float> {
+        XorShift rng;
+        std::vector<uint8_t> wmeta(128 * ggml_tensor_overhead());
+        std::vector<uint8_t> gmeta(2048 * ggml_tensor_overhead() + ggml_graph_overhead_custom(2048, false));
+        ggml_context* ctx_w = ggml_init({wmeta.size(), wmeta.data(), true});
+        ggml_context* ctx_g = ggml_init({gmeta.size(), gmeta.data(), true});
+
+        std::vector<TensorInit> w_inits;
+        auto add_f32_3d = [&](int64_t ne0, int64_t ne1, int64_t ne2) {
+            ggml_tensor* t = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, ne0, ne1, ne2);
+            w_inits.push_back(make_init(t, rand_f32(rng, static_cast<size_t>(ne0 * ne1 * ne2), -0.12f, 0.12f)));
+            return t;
+        };
+        auto add_f32_1d = [&](int64_t ne0, float lo, float hi) {
+            ggml_tensor* t = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, ne0);
+            w_inits.push_back(make_init(t, rand_f32(rng, static_cast<size_t>(ne0), lo, hi)));
+            return t;
+        };
+
+        ggml_tensor* w1 = add_f32_3d(3, C, C); ggml_tensor* b1 = add_f32_1d(C, -0.05f, 0.05f);
+        ggml_tensor* w2 = add_f32_3d(3, C, C); ggml_tensor* b2 = add_f32_1d(C, -0.05f, 0.05f);
+        ggml_tensor* alpha = add_f32_1d(C, 0.5f, 1.4f);
+
+        ggml_tensor* x_in = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, T, C, 1);
+        std::vector<TensorInit> g_inits = { make_init(x_in, rand_f32(rng, static_cast<size_t>(T * C), -0.8f, 0.8f)) };
+
+        auto time_zeros = [&](ggml_tensor* t, int64_t frames) {
+            ggml_tensor* one = ggml_cont(ctx_g, ggml_view_3d(ctx_g, t, 1, t->ne[1], t->ne[2], t->nb[1], t->nb[2], 0));
+            ggml_tensor* zero = ggml_scale(ctx_g, one, 0.0f);
+            ggml_tensor* shape = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, frames, t->ne[1], t->ne[2]);
+            return ggml_repeat(ctx_g, zero, shape);
+        };
+        auto conv_pad_concat = [&](ggml_tensor* t, ggml_tensor* w, ggml_tensor* b, int64_t pl, int64_t pr) {
+            if (pl > 0) t = ggml_concat(ctx_g, time_zeros(t, pl), t, 0);
+            if (pr > 0) t = ggml_concat(ctx_g, t, time_zeros(t, pr), 0);
+            if (!ggml_is_contiguous(t)) t = ggml_cont(ctx_g, t);
+            ggml_tensor* col = ggml_im2col(ctx_g, w, t, 1, 0, 0, 0, 1, 0, false, GGML_TYPE_F32);
+            ggml_tensor* col2 = ggml_reshape_2d(ctx_g, col, col->ne[0], col->ne[1]);
+            ggml_tensor* w2d = ggml_reshape_2d(ctx_g, w, w->ne[0] * w->ne[1], w->ne[2]);
+            ggml_tensor* mm = ggml_mul_mat(ctx_g, col2, w2d);
+            ggml_tensor* y = ggml_reshape_3d(ctx_g, mm, mm->ne[0], w->ne[2], 1);
+            return ggml_add(ctx_g, y, ggml_reshape_3d(ctx_g, b, 1, b->ne[0], 1));
+        };
+
+        // 1D nearest-neighbor upsample via REPEAT([1, T, C, 1] -> [RATE, T, C, 1]) -> [50, 32, 1]
+        ggml_tensor* single = ggml_reshape_4d(ctx_g, x_in, 1, T, C, 1);
+        ggml_tensor* rep_shape = ggml_new_tensor_4d(ctx_g, GGML_TYPE_F32, RATE, T, C, 1);
+        ggml_tensor* up = ggml_reshape_3d(ctx_g, ggml_repeat(ctx_g, single, rep_shape), RATE * T, C, 1);
+        // Non-multiple-of-16 row width (ne[0] = 50, total = 1600 % 16 == 0) contiguous GELU
+        ggml_tensor* g = ggml_gelu(ctx_g, up);
+        // Strided time_suffix view -> Snake1D -> zero-pad CONCAT AudioConv1D (fused Snake1D + AudioConv1D)
+        ggml_tensor* suf = ggml_view_3d(ctx_g, g, RATE * T - 2, C, 1, g->nb[1], g->nb[2], 2 * g->nb[0]);
+        ggml_tensor* a_rep = ggml_repeat(ctx_g, ggml_reshape_3d(ctx_g, alpha, 1, C, 1), suf);
+        ggml_tensor* s = ggml_sin(ctx_g, ggml_mul(ctx_g, suf, a_rep));
+        ggml_tensor* sn = ggml_add(ctx_g, suf, ggml_div(ctx_g, ggml_mul(ctx_g, s, s), ggml_scale_bias(ctx_g, a_rep, 1.0f, 1e-9f)));
+        ggml_tensor* c1 = conv_pad_concat(sn, w1, b1, 2, 0);
+        // Strided time_suffix directly into zero-pad CONCAT AudioConv1D (left + right pad)
+        ggml_tensor* suf2 = ggml_view_3d(ctx_g, c1, c1->ne[0] - 4, C, 1, c1->nb[1], c1->nb[2], 4 * c1->nb[0]);
+        ggml_tensor* out = conv_pad_concat(suf2, w2, b2, 1, 1);
+
+        ggml_backend_t be = use_npu ? ggml_backend_dev_init(load_cv84x6_dev(), nullptr) : ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr);
+        if (!use_npu) ggml_backend_cpu_set_n_threads(be, 1);
+        auto out_v = exec_graph_on_backend(be, ctx_w, ctx_g, out, w_inits, g_inits);
+        ggml_backend_free(be);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+        return out_v;
+    };
+
+    auto ref = run_once(false);
+    auto got = run_once(true);
+    float max_e = 0.0f;
+    double cos = cosine_sim(ref, got, max_e);
+    ASSERT_TRUE(cos >= 0.999);
+    ASSERT_TRUE(max_e <= 0.05f);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path/to/libggml-cv84x6.so>\n", argv[0]);

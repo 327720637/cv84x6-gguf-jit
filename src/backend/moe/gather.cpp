@@ -12,6 +12,7 @@ namespace cv84x6::backend {
 // Device Top-K and GDMA gather share one launch across all layers.
 
 CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const detail::DecodeRows& compact) {
+    const bool emit_lm_head = g.has_output_norm && g.has_lm_head && g.n_outputs == g.M;
     uint64_t plan_key = g.structural_hash ^
                         (static_cast<uint64_t>(config.kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                         (static_cast<uint64_t>(g.M) << 32) ^
@@ -20,6 +21,7 @@ CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const d
                         (static_cast<uint64_t>(config.gdn_fp32 ? 1u : 0u) << 57) ^
                         0x4D4F4547ULL ^ make_cb().replay_key; // "MOEG"
     plan_key ^= (static_cast<uint64_t>(compact.rows != 0) << 60);
+    plan_key ^= (static_cast<uint64_t>(emit_lm_head ? 1u : 0u) << 61);
     for (uint32_t r = 0; r < g.M && r < GqaAttentionConfig::kMaxTagStreams; ++r) {
         if (config.kv_w_sub256[r] != 0u) {
             plan_key ^= (static_cast<uint64_t>(config.kv_w_sub256[r]) + (static_cast<uint64_t>(r) << 8)) *
@@ -104,7 +106,7 @@ CachedMoeOnChipPlan* MoeRequest::gather_plan(const GatherConfig& config, const d
         };
 
         auto emit_head = [&](MultiCoreCmdBuffer& cmd, uint16_t& msg) {
-            if (!(g.has_output_norm && g.has_lm_head)) return;
+            if (!emit_lm_head) return;
             BufferContext* hb = nullptr;
             RepackedTensorInfo hmeta;
             if (!resolve_head_weight_meta(g.lm_head_w, hb, hmeta)) {
@@ -188,7 +190,7 @@ ggml_status MoeRequest::gather_decode(bool cb_gather) {
                               kv_w_sub256};
     auto* plan = gather_plan(config, compact);
 
-    const bool has_head = g.has_output_norm && g.has_lm_head;
+    const bool has_head = g.has_output_norm && g.has_lm_head && g.n_outputs == g.M;
     const size_t need_neuron = static_cast<size_t>(plan->neuron_layout.total_bytes + plan->moe_scratch.total_bytes);
     ctx.ensure_ion(ctx.neuron_ion, need_neuron + guard_bytes);
     ctx.ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);

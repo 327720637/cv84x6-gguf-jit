@@ -2354,9 +2354,10 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             for (size_t s = 0; s < raw_segs.size(); ++s) {
                 if (!alive[s] || raw_segs[s].owned_nodes.size() < 2u) continue;
                 const auto& seg = raw_segs[s];
-                std::unordered_set<const ggml_tensor*> safe_inputs;
+                const ggml_tensor* safe_inputs[12];
+                size_t n_safe_inputs = 0;
                 auto add_if_res = [&](const ggml_tensor* t) {
-                    if (t && resident_outs.count(t) > 0) safe_inputs.insert(t);
+                    if (t && resident_outs.count(t) > 0 && n_safe_inputs < 12u) safe_inputs[n_safe_inputs++] = t;
                 };
                 add_if_res(seg.input);
                 add_if_res(seg.attn_q);
@@ -2368,7 +2369,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 add_if_res(seg.glu_up_input);
                 add_if_res(seg.lin_residual);
                 add_if_res(seg.gres_residual);
-                if (has_deferral_hazard(seg.owned_nodes, &safe_inputs)) {
+                if (has_deferral_hazard(seg.owned_nodes, safe_inputs, n_safe_inputs)) {
                     // Downgrade multi-node JointAttention to single-node raw FLASH_ATTN_EXT (0 deferral)
                     bool downgraded = false;
                     if (seg.kind == SdGraphSegment::Kind::JointAttention) {
@@ -2427,11 +2428,38 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         seg.owned_nodes.erase(std::unique(seg.owned_nodes.begin(), seg.owned_nodes.end()), seg.owned_nodes.end());
         seg.last_node_idx = seg.owned_nodes.back();
     };
+    // Precompute per-node memory ranges once for O(1)-stamp merge safety verification.
+    struct NodeMemRange {
+        const void* buf = nullptr;
+        uintptr_t lo = 0;
+        uintptr_t hi = 0;
+        bool writes = false;
+    };
+    std::vector<NodeMemRange> node_mem(static_cast<size_t>(n_nodes));
+    std::vector<int> write_nodes;
+    write_nodes.reserve(static_cast<size_t>(n_nodes));
+    for (int ni = 0; ni < n_nodes; ++ni) {
+        const ggml_tensor* nd = ggml_graph_node(cgraph, ni);
+        auto& nm = node_mem[static_cast<size_t>(ni)];
+        if (nd && nd->data &&
+            nd->op != GGML_OP_NONE && nd->op != GGML_OP_VIEW && nd->op != GGML_OP_RESHAPE &&
+            nd->op != GGML_OP_PERMUTE && nd->op != GGML_OP_TRANSPOSE) {
+            nm.buf = nd->buffer;
+            nm.lo = reinterpret_cast<uintptr_t>(nd->data);
+            nm.hi = nm.lo + ggml_nbytes(nd);
+            nm.writes = true;
+            write_nodes.push_back(ni);
+        }
+    }
+    std::vector<uint32_t> own_stamp(static_cast<size_t>(n_nodes), 0u);
+    uint32_t cur_own_stamp = 0u;
+
     // Verify that deferring all nodes in `cand_owned` to `cand_owned.back()` is safe against
     // any intervening unowned node `k` (both topological consumer inversions and ggml_gallocr
     // buffer reuse clobbering an external input before the merged segment executes).
     auto is_merge_safe_multi = [&](const std::vector<int>& cand_owned,
                                    const std::vector<const ggml_tensor*>& seg_outs) -> bool {
+        (void)seg_outs;
         if (cand_owned.size() <= 1) return true;
         std::vector<int> sorted = cand_owned;
         std::sort(sorted.begin(), sorted.end());
@@ -2440,62 +2468,74 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         const int last = sorted.back();
         if (last - first + 1 == static_cast<int>(sorted.size())) return true; // Contiguous: zero intervening nodes
 
-        std::unordered_set<int> own_set(sorted.begin(), sorted.end());
-        std::unordered_set<const ggml_tensor*> own_ptrs;
-        std::unordered_set<const ggml_tensor*> out_ptrs(seg_outs.begin(), seg_outs.end());
+        if (++cur_own_stamp == 0u) {
+            std::fill(own_stamp.begin(), own_stamp.end(), 0u);
+            cur_own_stamp = 1u;
+        }
+        for (int oi : sorted) {
+            if (oi >= 0 && oi < n_nodes) own_stamp[static_cast<size_t>(oi)] = cur_own_stamp;
+        }
+
+        // 1. O(owned) check: no intervening unowned node may consume any owned node.
+        for (int oi : sorted) {
+            const ggml_tensor* on = ggml_graph_node(cgraph, oi);
+            auto cit = consumers.find(on);
+            if (cit == consumers.end()) continue;
+            for (int cj : cit->second) {
+                if (cj > first && cj < last && own_stamp[static_cast<size_t>(cj)] != cur_own_stamp) {
+                    return false;
+                }
+            }
+        }
+
+        // 2. Collect unique external non-weight inputs that may be overwritten by intervening nodes.
         struct ExtInput {
             const ggml_tensor* tensor;
             const ggml_tensor* base;
+            const void* buf;
+            uintptr_t lo;
+            uintptr_t hi;
             int prod_idx;
         };
         std::vector<ExtInput> ext_inputs;
-        own_ptrs.reserve(sorted.size() * 2u);
-        for (int oi : sorted) own_ptrs.insert(ggml_graph_node(cgraph, oi));
+        ext_inputs.reserve(sorted.size());
         for (int oi : sorted) {
             const ggml_tensor* on = ggml_graph_node(cgraph, oi);
             for (int s = 0; s < GGML_MAX_SRC; ++s) {
                 const ggml_tensor* src = on->src[s];
-                if (!src || own_ptrs.count(src)) continue;
+                if (!src || !src->data) continue;
+                const int sidx = node_index(src);
+                if (sidx >= 0 && own_stamp[static_cast<size_t>(sidx)] == cur_own_stamp) continue;
                 if (src->buffer && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
                 const ggml_tensor* base = src;
                 while (base->view_src) base = base->view_src;
-                int pidx = std::max(node_index(src), node_index(base));
-                ext_inputs.push_back({src, base, pidx});
+                const int pidx = std::max(sidx, node_index(base));
+                if (pidx >= last - 1) continue;
+                const uintptr_t i_lo = reinterpret_cast<uintptr_t>(src->data);
+                const uintptr_t i_hi = i_lo + ggml_nbytes(src);
+                bool dup = false;
+                for (auto& ex : ext_inputs) {
+                    if (ex.tensor == src) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) ext_inputs.push_back({src, base, src->buffer, i_lo, i_hi, pidx});
             }
         }
+        if (ext_inputs.empty()) return true;
 
-        for (int k = first + 1; k < last; ++k) {
-            if (own_set.count(k)) continue;
+        // 3. Scan only compute-writing nodes in (first, last).
+        auto it_w = std::upper_bound(write_nodes.begin(), write_nodes.end(), first);
+        for (; it_w != write_nodes.end() && *it_w < last; ++it_w) {
+            const int k = *it_w;
+            if (own_stamp[static_cast<size_t>(k)] == cur_own_stamp) continue;
             const ggml_tensor* kn = ggml_graph_node(cgraph, k);
-            // 1. No intervening node may read ANY node owned by the merged segment (including outputs,
-            //    since outputs are not produced until `last`!).
-            for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                const ggml_tensor* src = kn->src[s];
-                if (src && own_ptrs.count(src)) {
-                    // Only pure metadata views of an external-output node could be safe, but rejecting
-                    // all intervening consumers of owned nodes is strictly safer and avoids stale aliases.
-                    (void)out_ptrs;
-                    return false;
-                }
-            }
-            // 2. Skip pure metadata views that do not write memory.
-            if (kn->op == GGML_OP_NONE || kn->op == GGML_OP_VIEW || kn->op == GGML_OP_RESHAPE ||
-                kn->op == GGML_OP_PERMUTE || kn->op == GGML_OP_TRANSPOSE) {
-                continue;
-            }
-            // 3. No intervening compute node executing AFTER an external input's producer may
-            //    overwrite that external input's GGML buffer.
-            if (!kn->data) continue;
-            const uintptr_t k_lo = reinterpret_cast<uintptr_t>(kn->data);
-            const uintptr_t k_hi = k_lo + ggml_nbytes(kn);
+            const auto& nm = node_mem[static_cast<size_t>(k)];
             for (const auto& ext : ext_inputs) {
                 if (kn == ext.tensor || kn == ext.base || k <= ext.prod_idx) continue;
-                const ggml_tensor* inp = ext.tensor;
-                if (!inp->data) continue;
-                if (kn->buffer && inp->buffer && kn->buffer != inp->buffer) continue;
-                const uintptr_t i_lo = reinterpret_cast<uintptr_t>(inp->data);
-                const uintptr_t i_hi = i_lo + ggml_nbytes(inp);
-                if (k_lo < i_hi && i_lo < k_hi) return false;
+                if (nm.buf && ext.buf && nm.buf != ext.buf) continue;
+                if (nm.lo < ext.hi && ext.lo < nm.hi) return false;
             }
         }
         return true;
@@ -2891,6 +2931,35 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     }
 
     // 2f. Linear2D (+bias) + same-shape Elementwise2D(Add) -> 1 launch!
+    for (size_t se = 0; se < raw_segs.size(); ++se) {
+        if (merged[se] || raw_segs[se].kind != SdGraphSegment::Kind::AudioConv1D ||
+            raw_segs[se].conv1d_input_nlc || raw_segs[se].copy_src_4d.valid) {
+            continue;
+        }
+        auto it_sn = seg_by_out.find(raw_segs[se].input);
+        if (it_sn == seg_by_out.end() || merged[it_sn->second]) continue;
+        const auto& sn = raw_segs[it_sn->second];
+        if (sn.kind != SdGraphSegment::Kind::Snake1D || uses[sn.output] != 1) continue;
+        auto& cv = raw_segs[se];
+        std::vector<int> cand_owned;
+        append_owned_sorted(cand_owned, sn.owned_nodes);
+        append_owned_sorted(cand_owned, cv.owned_nodes);
+        if (!is_merge_safe(cand_owned, cv.output)) continue;
+        SdGraphSegment f = cv;
+        f.input = sn.input;
+        f.copy_src_4d = sn.copy_src_4d;
+        f.conv1d_pre_snake = true;
+        f.snake_alpha = sn.snake_alpha;
+        f.snake_beta = sn.snake_beta;
+        f.snake_exp_params = sn.snake_exp_params;
+        f.snake_inv_beta = sn.snake_inv_beta;
+        f.snake_eps = sn.snake_eps;
+        f.owned_nodes = std::move(cand_owned);
+        finalize_owned(f);
+        merged[it_sn->second] = merged[se] = 1u;
+        stage1.push_back(std::move(f));
+    }
+
     for (size_t se = 0; se < raw_segs.size(); ++se) {
         if (merged[se] || raw_segs[se].kind != SdGraphSegment::Kind::Elementwise2D ||
             raw_segs[se].elem_kind != SdGraphSegment::ElemKind::Add ||

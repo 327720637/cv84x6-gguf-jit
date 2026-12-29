@@ -435,9 +435,15 @@ bool SegmentRun::conv1d_gemm() {
 }
 
 bool SegmentRun::audio_conv1d() {
-    const uint32_t L_in = static_cast<uint32_t>(seg.conv1d_input_nlc ? seg.input->ne[1] : seg.input->ne[0]);
-    const uint32_t IC = static_cast<uint32_t>(seg.conv1d_input_nlc ? seg.input->ne[0] : seg.input->ne[1]);
-    const uint32_t N = static_cast<uint32_t>(seg.input->ne[2]);
+    const bool pre_snake = seg.conv1d_pre_snake && seg.snake_alpha && seg.snake_beta && !seg.conv1d_input_nlc;
+    const bool has_strided_in = seg.copy_src_4d.valid && !seg.conv1d_input_nlc;
+    const uint32_t L_in = has_strided_in
+                              ? seg.copy_src_4d.ne[0]
+                              : static_cast<uint32_t>(seg.conv1d_input_nlc ? seg.input->ne[1] : seg.input->ne[0]);
+    const uint32_t IC = has_strided_in
+                            ? seg.copy_src_4d.ne[1]
+                            : static_cast<uint32_t>(seg.conv1d_input_nlc ? seg.input->ne[0] : seg.input->ne[1]);
+    const uint32_t N = has_strided_in ? seg.copy_src_4d.ne[2] : static_cast<uint32_t>(seg.input->ne[2]);
     const uint32_t K = static_cast<uint32_t>(seg.weight->ne[0]);
     const uint32_t OC = static_cast<uint32_t>(seg.weight->ne[2]);
     if (N == 0 || IC == 0 || OC == 0 || K == 0 || L_in == 0) return false;
@@ -445,7 +451,8 @@ bool SegmentRun::audio_conv1d() {
     uint64_t in_off = 0;
     size_t in_el = 0;
     if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
-    const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
+    const uint64_t in_eff = in_off + (has_strided_in ? (seg.copy_src_4d.elem_off * sizeof(uint16_t)) : 0ULL);
+    const uint64_t in_base = in_eff & ~255ULL, in_rem = in_eff & 255ULL;
 
     AudioConv1dConfig cfg;
     cfg.N = N; cfg.IC = IC; cfg.L_in = L_in; cfg.OC = OC; cfg.K = K;
@@ -457,7 +464,7 @@ bool SegmentRun::audio_conv1d() {
     cfg.clamp_output = seg.conv1d_clamp;
     cfg.clamp_min = seg.conv1d_clamp_min;
     cfg.clamp_max = seg.conv1d_clamp_max;
-    cfg.tag_in = seg.conv1d_input_nlc ? kTagSdScratch : kTagSdIn;
+    cfg.tag_in = (seg.conv1d_input_nlc || has_strided_in || pre_snake) ? kTagSdScratch : kTagSdIn;
     cfg.tag_out = seg.conv1d_output_nlc ? kTagSdScratch : kTagSdOut;
     cfg.tag_scratch = kTagSdScratch;
     cfg.tag_weight = kTagSdWeight;
@@ -477,11 +484,18 @@ bool SegmentRun::audio_conv1d() {
     cfg.offset_nlc_in = s_cur; s_cur += sp.nlc_in_bytes;
     cfg.offset_im2col = s_cur; s_cur += sp.im2col_bytes;
     cfg.offset_nlc_out = s_cur; s_cur += sp.nlc_out_bytes;
+    const size_t in_plane_bytes = align_up_sz(static_cast<size_t>(N) * IC * L_in * sizeof(uint16_t), 256u);
     uint64_t ncl_in_tmp_off = 0;
-    if (seg.conv1d_input_nlc) {
+    uint64_t snake_in_tmp_off = 0;
+    if (seg.conv1d_input_nlc || has_strided_in || pre_snake) {
         s_cur = align_up_sz(static_cast<size_t>(s_cur), 256u);
         ncl_in_tmp_off = s_cur;
-        s_cur += align_up_sz(static_cast<size_t>(N) * IC * L_in * sizeof(uint16_t), 256u);
+        s_cur += in_plane_bytes;
+    }
+    if (pre_snake && has_strided_in) {
+        s_cur = align_up_sz(static_cast<size_t>(s_cur), 256u);
+        snake_in_tmp_off = s_cur;
+        s_cur += in_plane_bytes;
     }
     uint64_t ncl_out_tmp_off = 0;
     if (seg.conv1d_output_nlc) {
@@ -489,20 +503,69 @@ bool SegmentRun::audio_conv1d() {
         ncl_out_tmp_off = s_cur;
         s_cur += align_up_sz(static_cast<size_t>(N) * OC * sp.L_out * sizeof(uint16_t), 256u);
     }
-    cfg.offset_in = seg.conv1d_input_nlc ? ncl_in_tmp_off : in_rem;
+    cfg.offset_in = (seg.conv1d_input_nlc || has_strided_in || pre_snake) ? ncl_in_tmp_off : in_rem;
     cfg.offset_out = seg.conv1d_output_nlc ? ncl_out_tmp_off : 0ULL;
     cfg.offset_weight = 0;
     cfg.offset_bias = 0;
     auto& scratch = pool.scratch_ion(static_cast<size_t>(std::max<uint64_t>(s_cur, 4096u)));
 
-    uint64_t bias_dev_addr = 0;
-    if (cfg.has_bias) {
-        if (!st.get_or_stage_static_f32(*rt, seg.bias, sp.oc_pad, mmap, bias_dev_addr)) {
+    uint64_t aux_dev_addr = 0;
+    uint64_t snake_ib_rel = 0;
+    uint64_t conv_bias_rel = 0;
+    if (pre_snake) {
+        snake_ib_rel = align_up_sz(IC * sizeof(float), 256u);
+        conv_bias_rel = align_up_sz(snake_ib_rel + IC * sizeof(float), 256u);
+        const size_t total_floats = static_cast<size_t>(conv_bias_rel / sizeof(float)) + (cfg.has_bias ? sp.oc_pad : 0u);
+        uint32_t eps_bits = 0;
+        std::memcpy(&eps_bits, &seg.snake_eps, 4);
+        uint64_t ak = hash_mix(
+            hash_mix(reinterpret_cast<uintptr_t>(seg.snake_alpha->data),
+                     reinterpret_cast<uintptr_t>(seg.snake_beta->data)),
+            (static_cast<uint64_t>(IC) << 34) | (static_cast<uint64_t>(eps_bits) << 2) |
+                (seg.snake_inv_beta ? 2ULL : 0ULL) | (seg.snake_exp_params ? 1ULL : 0ULL));
+        if (cfg.has_bias) {
+            ak = hash_mix(ak, reinterpret_cast<uintptr_t>(seg.bias->data) ^ (static_cast<uint64_t>(sp.oc_pad) << 40));
+        }
+        auto build_slab = [&]() -> std::vector<float> {
+            auto al = fetch_tensor_as_f32_flat(seg.snake_alpha);
+            auto bt = fetch_tensor_as_f32_flat(seg.snake_beta);
+            std::vector<float> slab(total_floats, 0.0f);
+            const double eps_d = static_cast<double>(seg.snake_eps);
+            for (uint32_t c = 0; c < IC; ++c) {
+                if (seg.snake_inv_beta) {
+                    slab[c] = al[c];
+                    slab[snake_ib_rel / sizeof(float) + c] = bt[c];
+                } else {
+                    const double a = seg.snake_exp_params ? std::exp(static_cast<double>(al[c])) : static_cast<double>(al[c]);
+                    const double b = seg.snake_exp_params ? std::exp(static_cast<double>(bt[c])) : static_cast<double>(bt[c]);
+                    slab[c] = static_cast<float>(a);
+                    slab[snake_ib_rel / sizeof(float) + c] = static_cast<float>(1.0 / (b + eps_d));
+                }
+            }
+            if (cfg.has_bias) {
+                auto bf = fetch_tensor_as_f32_flat(seg.bias);
+                for (size_t i = 0; i < bf.size() && i < sp.oc_pad; ++i) {
+                    slab[conv_bias_rel / sizeof(float) + i] = bf[i];
+                }
+            }
+            return slab;
+        };
+        const ggml_tensor* a_base = seg.snake_alpha;
+        while (a_base->view_src) a_base = a_base->view_src;
+        if (!st.get_or_stage_static_f32_vec(*rt, ak, a_base->buffer, build_slab, mmap, aux_dev_addr)) {
+            auto slab = build_slab();
+            const uint64_t aux_off = pool.alloc_aux(slab.size() * sizeof(float));
+            upload_f32_to_ion(pool.aux_ion(), aux_off, slab.data(), slab.size(), mmap);
+            aux_dev_addr = pool.aux_ion().device_addr() + aux_off;
+        }
+        cfg.offset_bias = conv_bias_rel;
+    } else if (cfg.has_bias) {
+        if (!st.get_or_stage_static_f32(*rt, seg.bias, sp.oc_pad, mmap, aux_dev_addr)) {
             auto b_f32 = fetch_tensor_as_f32_flat(seg.bias);
             b_f32.resize(sp.oc_pad, 0.0f);
             const uint64_t aux_off = pool.alloc_aux(b_f32.size() * sizeof(float));
             upload_f32_to_ion(pool.aux_ion(), aux_off, b_f32.data(), b_f32.size(), mmap);
-            bias_dev_addr = pool.aux_ion().device_addr() + aux_off;
+            aux_dev_addr = pool.aux_ion().device_addr() + aux_off;
         }
     }
 
@@ -518,10 +581,45 @@ bool SegmentRun::audio_conv1d() {
                           (cfg.has_bias ? 1ULL : 0ULL) |
                           (cfg.clamp_output ? 2ULL : 0ULL) |
                           (seg.conv1d_input_nlc ? 4ULL : 0ULL) |
-                          (seg.conv1d_output_nlc ? 8ULL : 0ULL) | (in_rem << 8));
+                          (seg.conv1d_output_nlc ? 8ULL : 0ULL) |
+                          (has_strided_in ? 16ULL : 0ULL) |
+                          (pre_snake ? 32ULL : 0ULL) | (in_rem << 8));
     if (cfg.clamp_output) pk = hash_mix(pk, (static_cast<uint64_t>(cmin_b) << 32) | cmax_b);
+    if (has_strided_in) {
+        const auto& vs = seg.copy_src_4d;
+        pk = hash_mix(pk, (static_cast<uint64_t>(vs.ne[3]) << 48) | (static_cast<uint64_t>(vs.ne[2]) << 32) |
+                              (static_cast<uint64_t>(vs.ne[1]) << 16) | vs.ne[0]);
+        pk = hash_mix(pk, (static_cast<uint64_t>(vs.stride[1]) << 32) | vs.stride[2]);
+        pk = hash_mix(pk, vs.stride[3]);
+    }
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+        if (has_strided_in) {
+            const auto& vs = seg.copy_src_4d;
+            StridedCopy4dConfig sc;
+            sc.N = vs.ne[3]; sc.C = vs.ne[2]; sc.H = vs.ne[1]; sc.W = vs.ne[0];
+            sc.src_nstride = vs.stride[3]; sc.src_cstride = vs.stride[2]; sc.src_hstride = vs.stride[1];
+            sc.dst_hstride = vs.ne[0];
+            sc.dst_cstride = vs.ne[0] * vs.ne[1];
+            sc.dst_nstride = vs.ne[0] * vs.ne[1] * vs.ne[2];
+            sc.fmt = DmaFormat::Bf16;
+            sc.tag_in = kTagSdIn; sc.offset_in = in_rem;
+            sc.tag_out = kTagSdScratch; sc.offset_out = pre_snake ? snake_in_tmp_off : ncl_in_tmp_off;
+            sc.emit_end_barrier = true;
+            sc.barrier_msg_id = 0x19;
+            emit_strided_copy_4d_4core(cmd, sc);
+        }
+        if (pre_snake) {
+            Snake1dConfig sn;
+            sn.N = N; sn.C = IC; sn.L = L_in;
+            sn.tag_in = has_strided_in ? kTagSdScratch : kTagSdIn;
+            sn.offset_in = has_strided_in ? snake_in_tmp_off : in_rem;
+            sn.tag_out = kTagSdScratch; sn.offset_out = ncl_in_tmp_off;
+            sn.tag_aux = kTagSdAux; sn.offset_alpha = 0; sn.offset_inv_beta = snake_ib_rel;
+            sn.emit_end_barrier = true;
+            sn.barrier_msg_id = 0x1B;
+            emit_snake_1d_4core(cmd, sn);
+        }
         if (seg.conv1d_input_nlc) {
             const uint64_t batch_bytes = static_cast<uint64_t>(L_in) * IC * sizeof(uint16_t);
             for (uint32_t b = 0; b < N; ++b) {
@@ -560,7 +658,7 @@ bool SegmentRun::audio_conv1d() {
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
     req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     req.inputs.push_back({w_cw.device_addr(), make_tagged_addr(kTagSdWeight, 0), 0});
-    if (cfg.has_bias) req.inputs.push_back({bias_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
+    if (pre_snake || cfg.has_bias) req.inputs.push_back({aux_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
     req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
     rt->launch_async(req);
@@ -1215,12 +1313,21 @@ bool SegmentRun::resnet() {
 
 bool SegmentRun::upsample() {
     Upsample2dConfig cfg;
-    cfg.N = static_cast<uint32_t>(seg.input->ne[3]);
-    cfg.C = static_cast<uint32_t>(seg.input->ne[2]);
-    cfg.IH = static_cast<uint32_t>(seg.input->ne[1]);
-    cfg.IW = static_cast<uint32_t>(seg.input->ne[0]);
-    cfg.OH = static_cast<uint32_t>(seg.output->ne[1]);
-    cfg.OW = static_cast<uint32_t>(seg.output->ne[0]);
+    if (seg.up_1d_rate > 1u) {
+        cfg.N = seg.lt_n;
+        cfg.C = seg.lt_c;
+        cfg.IH = 1u;
+        cfg.IW = seg.lt_w;
+        cfg.OH = 1u;
+        cfg.OW = seg.lt_w * seg.up_1d_rate;
+    } else {
+        cfg.N = static_cast<uint32_t>(seg.input->ne[3]);
+        cfg.C = static_cast<uint32_t>(seg.input->ne[2]);
+        cfg.IH = static_cast<uint32_t>(seg.input->ne[1]);
+        cfg.IW = static_cast<uint32_t>(seg.input->ne[0]);
+        cfg.OH = static_cast<uint32_t>(seg.output->ne[1]);
+        cfg.OW = static_cast<uint32_t>(seg.output->ne[0]);
+    }
     cfg.mode = seg.up_mode;
     cfg.align_corners = seg.up_align_corners;
     cfg.tag_in = kTagSdIn;

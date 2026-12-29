@@ -33,9 +33,23 @@ uint8_t* MoeRequest::write_decode_input(const NeuronLayout& layout) {
 }
 
 ggml_status MoeRequest::finish_decode(const NeuronLayout& layout) {
-    if (g.has_output_norm && g.has_lm_head) {
-        if (state.gdn_is_replay || g.h_nextn_dev) nextn.publish(layout);
+    if (g.has_output_norm && g.has_lm_head && g.n_outputs == g.M) {
+        const bool norm_is_output =
+            g.h_nextn_tensor != nullptr && (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+        if (state.gdn_is_replay || g.h_nextn_dev || norm_is_output) nextn.publish(layout);
         nextn.ready(NextTokenRows::HeadPolicy::MoE);
+    } else if (g.has_output_norm && !g.has_lm_head && g.n_outputs > 0u) {
+        const size_t n_elems = static_cast<size_t>(g.M) * g.hidden_size;
+        const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (m_neu) {
+            ctx.neuron_ion.invalidate(layout.hidden, n_elems * sizeof(uint16_t));
+            nextn.materialize_h_nextn_from_hidden_bf16(
+                reinterpret_cast<const uint16_t*>(m_neu + layout.hidden), g.M);
+        } else {
+            ctx.host_bf16_out.resize(n_elems);
+            ctx.neuron_ion.download(ctx.host_bf16_out.data(), n_elems * sizeof(uint16_t), layout.hidden);
+            nextn.materialize_h_nextn_from_hidden_bf16(ctx.host_bf16_out.data(), g.M);
+        }
     } else if (ctx.stage_output_keep_in_ion) {
         ctx.stage_out_hidden_off = layout.hidden;
     } else if (g.final_hidden_tensor != nullptr) {

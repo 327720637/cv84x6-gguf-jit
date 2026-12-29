@@ -261,7 +261,13 @@ ggml_status MoeRequest::run() {
         (g.M <= 4 && std::all_of(g.layers.begin(), g.layers.end(), [&](const auto& l) {
             return !l.is_moe || uint64_t(g.M) * l.moe.top_k * 2 < l.moe.n_experts;
         }))));
-    if (((g.M == 1u && ((g.has_output_norm && g.has_lm_head && g.n_outputs == 1u) || is_stage_output)) || cb_gather) &&
+    const bool m1_gather = (g.M == 1u) && (
+        (g.has_output_norm && g.has_lm_head && g.n_outputs == 1u) ||
+        is_stage_output ||
+        (!g.h_nextn_dev && !state.gdn_is_replay &&
+         (g.n_outputs == 0u ||
+          (g.has_output_norm && !g.has_lm_head && g.n_outputs == 1u && batch.outids_identity))));
+    if ((m1_gather || cb_gather) &&
         layers.all_moe_sliced && !env_flag("CV84X6_MOE_HOST_ROUTE")) {
         return gather_decode(cb_gather);
     }

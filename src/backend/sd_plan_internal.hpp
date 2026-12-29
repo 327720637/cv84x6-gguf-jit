@@ -63,6 +63,14 @@ struct SegmentPlanner {
     std::unordered_map<const ggml_tensor*, std::vector<int>> consumers;
     std::vector<uint8_t> claimed;
     std::vector<SdGraphSegment> raw_segs;
+    struct NodeBufInfo {
+        const void* buf = nullptr;
+        uint64_t lo = 0;
+        uint64_t hi = 0;
+        bool is_weight = false;
+    };
+    std::vector<NodeBufInfo> node_buf;
+    std::vector<int> write_nodes;
 
     SegmentPlanner(ggml_cgraph* graph, int count) : cgraph(graph), n_nodes(count) {}
 
@@ -77,7 +85,8 @@ struct SegmentPlanner {
     void try_attach_unary_act(const ggml_tensor*& cur, int& cur_idx, std::vector<int>& owned,
                               DiffusionActKind& act) const;
     bool has_deferral_hazard(const std::vector<int>& owned,
-                             const std::unordered_set<const ggml_tensor*>* resident_safe = nullptr) const;
+                             const ggml_tensor* const* resident_safe = nullptr,
+                             size_t n_resident_safe = 0) const;
     bool claim(SdGraphSegment& seg, std::vector<int>& owned);
 
     // Core structural matchers (sd_plan.cpp)
