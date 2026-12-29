@@ -420,16 +420,17 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
     CachedVisionAuxPlan* plan = nullptr;
     auto it = ctx.vision_aux_plans.find(key);
     if (it == ctx.vision_aux_plans.end()) {
+        uint32_t s_kv_pad = 0, b_kv = 0;
+        if (window_size > 0) {
+            b_kv = plan_vision_window_attention_tile(r.num_queries, window_size, r.head_dim);
+            if (b_kv == 0) return GGML_STATUS_FAILED;
+        } else {
+            plan_vision_attention_scratch(r.num_kv, r.head_dim, s_kv_pad, b_kv);
+        }
         ctx.stats.plan_cache_misses++;
         if (ctx.vision_aux_plans.size() >= BackendContext::kMaxVisionAuxPlans && !ctx.vision_aux_lru.empty()) {
             ctx.vision_aux_plans.erase(ctx.vision_aux_lru.front());
             ctx.vision_aux_lru.pop_front();
-        }
-        uint32_t s_kv_pad = 0, b_kv = 0;
-        if (window_size > 0) {
-            b_kv = plan_vision_window_attention_tile(r.num_queries, window_size, r.head_dim);
-        } else {
-            plan_vision_attention_scratch(r.num_kv, r.head_dim, s_kv_pad, b_kv);
         }
         uint64_t cur = 0;
         auto alloc_bf16 = [&](uint64_t elems) {

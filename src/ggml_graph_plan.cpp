@@ -5923,7 +5923,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             if (!gr || gr->op != GGML_OP_GET_ROWS || !gr->src[0] || !gr->src[1]) return false;
             const ggml_tensor* tbl = gr->src[0];
             const ggml_tensor* ids = gr->src[1];
-            if (tbl->op != GGML_OP_NONE || ids->type != GGML_TYPE_I32) return false;
+            if (tbl->op != GGML_OP_NONE || ids->type != GGML_TYPE_I32 || !ggml_is_contiguous(ids)) return false;
             if (static_cast<uint32_t>(tbl->ne[0]) != out.hidden_size || tbl->ne[2] != 1 || tbl->ne[3] != 1) {
                 return false;
             }
@@ -6364,7 +6364,8 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
                             const ggml_tensor* ix = ps[k]->src[1];
                             if (bx->type != GGML_TYPE_F32 || !ggml_is_contiguous(bx) ||
                                 bx->ne[2] != 1 || bx->ne[3] != 1 ||
-                                ix->type != GGML_TYPE_I32 || static_cast<uint32_t>(ix->ne[0]) != M || ix->ne[1] != 1) {
+                                ix->type != GGML_TYPE_I32 || !ggml_is_contiguous(ix) ||
+                                static_cast<uint32_t>(ix->ne[0]) != M || ix->ne[1] != 1) {
                                 all_gr = false;
                                 break;
                             }
@@ -6482,7 +6483,8 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
             // Optional trailing row un-reorder: GET_ROWS(o_out, gather_out_idx)
             const ggml_tensor* g_out_idx = nullptr;
             if (cur->op == GGML_OP_GET_ROWS && cur->src[0] && cur->src[1] &&
-                cur->src[1]->type == GGML_TYPE_I32 && cur->src[1]->ne[1] == 1) {
+                cur->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(cur->src[1]) &&
+                cur->src[1]->ne[1] == 1) {
                 g_out_idx = cur->src[1];
                 cur = unwrap_single_view(cur->src[0]);
             }
@@ -6568,7 +6570,7 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
             }
             if (mask_t) {
                 // Masked attention in VisionResampler is restricted to square 2D self-attention masks [S, S]
-                if (n_q != n_kv || mask_t->ne[0] != n_q || mask_t->ne[1] != n_q ||
+                if (!ggml_is_contiguous(mask_t) || n_q != n_kv || mask_t->ne[0] != n_q || mask_t->ne[1] != n_q ||
                     mask_t->ne[2] != 1 || mask_t->ne[3] != 1) {
                     return false;
                 }
@@ -6592,7 +6594,7 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
             if (q_in_t == k_in_t && k_in_t == v_in_t && q_in_t != nullptr) {
                 const ggml_tensor* shared_in = q_in_t;
                 if (shared_in->op == GGML_OP_GET_ROWS && shared_in->src[0] && shared_in->src[1] &&
-                    shared_in->src[1]->type == GGML_TYPE_I32 &&
+                    shared_in->src[1]->type == GGML_TYPE_I32 && ggml_is_contiguous(shared_in->src[1]) &&
                     static_cast<uint32_t>(shared_in->src[1]->ne[0]) == n_q && shared_in->src[1]->ne[1] == 1) {
                     g_in_idx = shared_in->src[1];
                     shared_in = unwrap_single_view(shared_in->src[0]);
