@@ -200,6 +200,33 @@ struct IndexerBottomKMaskConfig {
 uint32_t emit_indexer_bottomk_mask_4core(MultiCoreCmdBuffer& cmd_buf,
                                          const IndexerBottomKMaskConfig& cfg);
 
+// On-chip 4-core exact Top-K sparse causal mask generator for prefill (M >= 1):
+//   Given `scores [M, kv_bucket]` F32 (from weighted_indexer_score) and `base_mask [M, kv_bucket]` F32,
+//   selects the exact top `top_k` entries per row using 32-bit order-preserving IEEE-754 signed key
+//   binary search + exact smallest-index tie-break (100% bit-exact with Host Top-K, NaN-poison safe),
+//   writing `out_mask [M, kv_bucket]` F32 with dropped positions set to -1e9f.
+//   Eliminates all Host D2S/S2D mask transfers and launch_sync stalls across sparse FA layers!
+struct IndexerTopKMaskPrefillConfig {
+    uint32_t M = 0;            // Query rows (>= 1)
+    uint32_t kv_bucket = 0;    // Width (> top_k, fits 5 * kv_bucket * 4 B + scalars <= LMEM)
+    uint32_t top_k = 2048;     // 0 < top_k < kv_bucket
+
+    uint8_t tag_scores = 19;
+    uint64_t offset_scores = 0;    // [M, kv_bucket] F32
+    uint8_t tag_base_mask = 20;
+    uint64_t offset_base_mask = 0; // [M, kv_bucket] F32
+    uint8_t tag_out_mask = 10;
+    uint64_t offset_out_mask = 0;  // [M, kv_bucket] F32
+    uint8_t tag_aux = 13;
+    uint64_t offset_iota_1based = 0; // [1, kv_bucket] U32 containing 1, 2, ..., kv_bucket
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_indexer_topk_mask_prefill_4core(MultiCoreCmdBuffer& cmd_buf,
+                                              const IndexerTopKMaskPrefillConfig& cfg);
+
 // ----------------------------------------------------------------------------
 // 4. Gated DeltaProduct Core (Multi-Step Householder Recurrent Attention)
 // ----------------------------------------------------------------------------
@@ -219,8 +246,16 @@ struct GdpCoreConfig {
     bool use_chunkwise_wy = true;// Use 64-step Chunkwise WY when n_seq_tokens > 8
     bool use_fused_decode_m1 = true; // Single-pass 16-lane LMEM-resident decode for M==1, n_seqs==1
 
-    // Activations in tag_act
+    // Activations in tag_act (optional per-I/O & WY-const tag overrides; 0 = inherit tag_act)
     uint8_t tag_act = 4;
+    uint8_t tag_q_in = 0;
+    uint8_t tag_k_in = 0;
+    uint8_t tag_v_in = 0;
+    uint8_t tag_g_out = 0;
+    uint8_t tag_alpha = 0;
+    uint8_t tag_beta = 0;
+    uint8_t tag_out = 0;
+    uint8_t tag_wy_const = 0;
     uint64_t offset_q_in = 0;     // Input  [M, h * d] BF16
     uint64_t offset_k_in = 0;     // Input  [M, r * h * d] BF16
     uint64_t offset_v_in = 0;     // Input  [M, r * h * v] BF16

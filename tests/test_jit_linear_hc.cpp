@@ -10,6 +10,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
+#include <tuple>
 #include <vector>
 
 using namespace cv84x6;
@@ -1310,6 +1312,521 @@ TEST_CASE(g3_emu_bf16_s2s_2d_lmem_tag31_and_indexer_prefill) {
         emu.read_region(12u, 0ULL, cache_got.data(), cache_got.size() * 2u);
         ASSERT_TRUE(cache_got == cache_ref);
     }
+}
+
+TEST_CASE(g3_emu_gdp_core_shared_subchunk_parity) {
+    // Regression for layer-agnostic shared GDP core with per-I/O tag overrides and sub-chunking:
+    //   Compile ONE shared gdp_core(sub_M=32) program and run it twice consecutively with shifted
+    //   I/O tag bases to process M=64 tokens; output and final conv/rec states must match a single
+    //   M=64 call 100% bit-for-bit across 1/2/4 cores (even with NaN-poisoned scratch!).
+    DetRng rng(0x55AB12349876CDEFULL);
+    const uint32_t M = 64u, sub_M = 32u;
+    const uint32_t H = 4u, D = 16u, V = 16u, R = 2u, K = 4u;
+    const uint32_t q_dim = H * D;
+    const uint32_t k_dim = R * H * D;
+    const uint32_t v_dim = R * H * V;
+    const uint32_t g_dim = H * V;
+    const uint32_t conv_ch = q_dim + k_dim + v_dim;
+
+    auto q_in = to_bf16(rand_f32(rng, static_cast<size_t>(M) * q_dim, -0.8f, 0.8f));
+    auto k_in = to_bf16(rand_f32(rng, static_cast<size_t>(M) * k_dim, -0.8f, 0.8f));
+    auto v_in = to_bf16(rand_f32(rng, static_cast<size_t>(M) * v_dim, -0.8f, 0.8f));
+    auto g_out = to_bf16(rand_f32(rng, static_cast<size_t>(M) * g_dim, -0.8f, 0.8f));
+    auto alpha = to_bf16(rand_f32(rng, static_cast<size_t>(M) * H, -0.5f, 0.5f));
+    auto beta = to_bf16(rand_f32(rng, static_cast<size_t>(M) * R * H, -0.5f, 0.5f));
+    auto conv_w = rand_f32(rng, static_cast<size_t>(K) * conv_ch, -0.4f, 0.4f);
+    auto ssm_a = rand_f32(rng, H, -1.2f, -0.1f);
+    auto dt_b = rand_f32(rng, H, -0.3f, 0.3f);
+    auto ssm_norm = rand_f32(rng, static_cast<size_t>(H) * V, 0.5f, 1.5f);
+    auto conv_st_init = rand_f32(rng, static_cast<size_t>(K) * conv_ch, -0.5f, 0.5f);
+    auto rec_st_init = rand_f32(rng, static_cast<size_t>(H) * D * V, -0.3f, 0.3f);
+
+    std::vector<uint8_t> wy_const;
+    fill_gdn_wy_constants(wy_const, kGdnWyChunkSize);
+
+    // Pack contiguous aux block (conv_w, ssm_a, dt_b, ssm_norm)
+    const size_t conv_b = align_up_sz(conv_w.size() * 4u, 256u);
+    const size_t ssm_a_b = align_up_sz(ssm_a.size() * 4u, 256u);
+    const size_t dt_b_b = align_up_sz(dt_b.size() * 4u, 256u);
+    const size_t norm_b = align_up_sz(ssm_norm.size() * 4u, 256u);
+    std::vector<uint8_t> aux_blob(conv_b + ssm_a_b + dt_b_b + norm_b, 0u);
+    std::memcpy(aux_blob.data(), conv_w.data(), conv_w.size() * 4u);
+    std::memcpy(aux_blob.data() + conv_b, ssm_a.data(), ssm_a.size() * 4u);
+    std::memcpy(aux_blob.data() + conv_b + ssm_a_b, dt_b.data(), dt_b.size() * 4u);
+    std::memcpy(aux_blob.data() + conv_b + ssm_a_b + dt_b_b, ssm_norm.data(), ssm_norm.size() * 4u);
+
+    auto run_single = [&](uint32_t nc) {
+        GdpCoreConfig gc;
+        gc.M = M;
+        gc.n_seqs = 1u;
+        gc.num_heads = H;
+        gc.head_k_dim = D;
+        gc.head_v_dim = V;
+        gc.r_steps = R;
+        gc.conv_kernel = K;
+        gc.has_decay_clamp = true;
+        gc.decay_min = -2.0f;
+        gc.use_chunkwise_wy = true;
+        gc.tag_act = 4u;
+        gc.tag_conv_w = 13u;
+        gc.tag_ssm_a = 13u;
+        gc.tag_dt_bias = 13u;
+        gc.tag_ssm_norm = 13u;
+        gc.offset_conv_w = 0u;
+        gc.offset_ssm_a = conv_b;
+        gc.offset_dt_bias = conv_b + ssm_a_b;
+        gc.offset_ssm_norm = conv_b + ssm_a_b + dt_b_b;
+        gc.tag_conv_state = 14u;
+        gc.tag_rec_state = 15u;
+        gc.rec_head_stride_bytes = static_cast<uint64_t>(D) * V * 4u;
+
+        uint64_t off = 0;
+        auto alloc = [&](size_t bytes) { uint64_t r = off; off += align_up_sz(bytes, 256u); return r; };
+        gc.offset_q_in = alloc(q_in.size() * 2u);
+        gc.offset_k_in = alloc(k_in.size() * 2u);
+        gc.offset_v_in = alloc(v_in.size() * 2u);
+        gc.offset_g_out = alloc(g_out.size() * 2u);
+        gc.offset_alpha = alloc(alpha.size() * 2u);
+        gc.offset_beta = alloc(beta.size() * 2u);
+        gc.offset_out = alloc(static_cast<size_t>(M) * g_dim * 2u);
+        gc.offset_wy_const = alloc(wy_const.size());
+        const size_t core_cbuf = align_up_sz(static_cast<size_t>(3u + M) * D * 2u, 256u);
+        gc.offset_conv_buf = alloc(static_cast<size_t>(kCoreNum) * core_cbuf);
+        gc.offset_q_act = alloc(static_cast<size_t>(H) * M * std::max<size_t>(4u, static_cast<size_t>(R) * 2u) * D);
+        gc.offset_k_act = alloc(static_cast<size_t>(H) * M * R * D * 4u);
+        gc.offset_v_act = alloc(static_cast<size_t>(H) * M * R * V * 4u);
+        gc.offset_g_buf = alloc(static_cast<size_t>(H) * M * R * 4u);
+        gc.offset_beta_buf = alloc(static_cast<size_t>(H) * M * R * 4u);
+        gc.offset_o_buf = alloc(static_cast<size_t>(H) * M * R * V * 4u);
+
+        MultiCoreCmdBuffer cmd(CoreTopology{0, nc, true});
+        emit_gdp_core_4core(cmd, gc);
+        cmd.finalize();
+
+        IsaEmulator emu;
+        emu.alloc_region(4u, static_cast<size_t>(off) + 256u);
+        emu.alloc_region(13u, aux_blob.size() + 256u);
+        emu.alloc_region(14u, conv_st_init.size() * 4u + 256u);
+        emu.alloc_region(15u, rec_st_init.size() * 4u + 256u);
+        emu.write_region(4u, gc.offset_q_in, q_in.data(), q_in.size() * 2u);
+        emu.write_region(4u, gc.offset_k_in, k_in.data(), k_in.size() * 2u);
+        emu.write_region(4u, gc.offset_v_in, v_in.data(), v_in.size() * 2u);
+        emu.write_region(4u, gc.offset_g_out, g_out.data(), g_out.size() * 2u);
+        emu.write_region(4u, gc.offset_alpha, alpha.data(), alpha.size() * 2u);
+        emu.write_region(4u, gc.offset_beta, beta.data(), beta.size() * 2u);
+        emu.write_region(4u, gc.offset_wy_const, wy_const.data(), wy_const.size());
+        emu.write_region(13u, 0u, aux_blob.data(), aux_blob.size());
+        emu.write_region(14u, 0u, conv_st_init.data(), conv_st_init.size() * 4u);
+        emu.write_region(15u, 0u, rec_st_init.data(), rec_st_init.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> out(static_cast<size_t>(M) * g_dim);
+        std::vector<float> cst(conv_st_init.size());
+        std::vector<float> rst(rec_st_init.size());
+        emu.read_region(4u, gc.offset_out, out.data(), out.size() * 2u);
+        emu.read_region(14u, 0u, cst.data(), cst.size() * 4u);
+        emu.read_region(15u, 0u, rst.data(), rst.size() * 4u);
+        return std::make_tuple(std::move(out), std::move(cst), std::move(rst));
+    };
+
+    const auto [ref_out, ref_cst, ref_rst] = run_single(4u);
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        // Build ONE shared sub_M=32 program using per-I/O tags 16..23 + scratch tag 4
+        GdpCoreConfig gc;
+        gc.M = sub_M;
+        gc.n_seqs = 1u;
+        gc.num_heads = H;
+        gc.head_k_dim = D;
+        gc.head_v_dim = V;
+        gc.r_steps = R;
+        gc.conv_kernel = K;
+        gc.has_decay_clamp = true;
+        gc.decay_min = -2.0f;
+        gc.use_chunkwise_wy = true;
+        gc.tag_act = 4u;
+        gc.tag_q_in = 16u;
+        gc.tag_k_in = 17u;
+        gc.tag_v_in = 18u;
+        gc.tag_g_out = 19u;
+        gc.tag_alpha = 20u;
+        gc.tag_beta = 21u;
+        gc.tag_out = 22u;
+        gc.tag_wy_const = 23u;
+        gc.tag_conv_w = 13u;
+        gc.tag_ssm_a = 13u;
+        gc.tag_dt_bias = 13u;
+        gc.tag_ssm_norm = 13u;
+        gc.offset_conv_w = 0u;
+        gc.offset_ssm_a = conv_b;
+        gc.offset_dt_bias = conv_b + ssm_a_b;
+        gc.offset_ssm_norm = conv_b + ssm_a_b + dt_b_b;
+        gc.tag_conv_state = 14u;
+        gc.tag_rec_state = 15u;
+        gc.rec_head_stride_bytes = static_cast<uint64_t>(D) * V * 4u;
+
+        uint64_t sc_off = 0;
+        auto salloc = [&](size_t bytes) { uint64_t r = sc_off; sc_off += align_up_sz(bytes, 256u); return r; };
+        const size_t core_cbuf = align_up_sz(static_cast<size_t>(3u + sub_M) * D * 2u, 256u);
+        gc.offset_conv_buf = salloc(static_cast<size_t>(kCoreNum) * core_cbuf);
+        gc.offset_q_act = salloc(static_cast<size_t>(H) * sub_M * std::max<size_t>(4u, static_cast<size_t>(R) * 2u) * D);
+        gc.offset_k_act = salloc(static_cast<size_t>(H) * sub_M * R * D * 4u);
+        gc.offset_v_act = salloc(static_cast<size_t>(H) * sub_M * R * V * 4u);
+        gc.offset_g_buf = salloc(static_cast<size_t>(H) * sub_M * R * 4u);
+        gc.offset_beta_buf = salloc(static_cast<size_t>(H) * sub_M * R * 4u);
+        gc.offset_o_buf = salloc(static_cast<size_t>(H) * sub_M * R * V * 4u);
+
+        MultiCoreCmdBuffer cmd(CoreTopology{0, nc, true});
+        emit_gdp_core_4core(cmd, gc);
+        cmd.finalize();
+
+        // G2 strict verifier must accept all separate I/O tags 16..23
+        VerifyOptions vopts;
+        vopts.strict_bindings = true;
+        std::vector<TensorBinding> binds = {
+            {0x100000ULL, make_tagged_addr(4u, 0ULL), static_cast<uint32_t>(sc_off)},
+            {0x200000ULL, make_tagged_addr(13u, 0ULL), static_cast<uint32_t>(aux_blob.size())},
+            {0x300000ULL, make_tagged_addr(14u, 0ULL), static_cast<uint32_t>(conv_st_init.size() * 4u)},
+            {0x400000ULL, make_tagged_addr(15u, 0ULL), static_cast<uint32_t>(rec_st_init.size() * 4u)},
+            {0x500000ULL, make_tagged_addr(16u, 0ULL), static_cast<uint32_t>(sub_M * q_dim * 2u)},
+            {0x600000ULL, make_tagged_addr(17u, 0ULL), static_cast<uint32_t>(sub_M * k_dim * 2u)},
+            {0x700000ULL, make_tagged_addr(18u, 0ULL), static_cast<uint32_t>(sub_M * v_dim * 2u)},
+            {0x800000ULL, make_tagged_addr(19u, 0ULL), static_cast<uint32_t>(sub_M * g_dim * 2u)},
+            {0x900000ULL, make_tagged_addr(20u, 0ULL), static_cast<uint32_t>(sub_M * H * 2u)},
+            {0xA00000ULL, make_tagged_addr(21u, 0ULL), static_cast<uint32_t>(sub_M * R * H * 2u)},
+            {0xB00000ULL, make_tagged_addr(22u, 0ULL), static_cast<uint32_t>(sub_M * g_dim * 2u)},
+            {0xC00000ULL, make_tagged_addr(23u, 0ULL), static_cast<uint32_t>(wy_const.size())},
+        };
+        ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
+
+        // Execute TWO consecutive sub-chunks reusing the SAME program with NaN-poisoned scratch
+        IsaEmulator emu;
+        emu.alloc_region(4u, static_cast<size_t>(sc_off) + 256u);
+        emu.alloc_region(13u, aux_blob.size() + 256u);
+        emu.alloc_region(14u, conv_st_init.size() * 4u + 256u);
+        emu.alloc_region(15u, rec_st_init.size() * 4u + 256u);
+        emu.alloc_region(16u, sub_M * q_dim * 2u + 256u);
+        emu.alloc_region(17u, sub_M * k_dim * 2u + 256u);
+        emu.alloc_region(18u, sub_M * v_dim * 2u + 256u);
+        emu.alloc_region(19u, sub_M * g_dim * 2u + 256u);
+        emu.alloc_region(20u, sub_M * H * 2u + 256u);
+        emu.alloc_region(21u, sub_M * R * H * 2u + 256u);
+        emu.alloc_region(22u, sub_M * g_dim * 2u + 256u);
+        emu.alloc_region(23u, wy_const.size() + 256u);
+        emu.write_region(13u, 0u, aux_blob.data(), aux_blob.size());
+        emu.write_region(14u, 0u, conv_st_init.data(), conv_st_init.size() * 4u);
+        emu.write_region(15u, 0u, rec_st_init.data(), rec_st_init.size() * 4u);
+        emu.write_region(23u, 0u, wy_const.data(), wy_const.size());
+
+        std::vector<uint32_t> nan_poison(static_cast<size_t>(sc_off) / 4u, 0x7FC01234u);
+        std::vector<uint16_t> got_out(static_cast<size_t>(M) * g_dim, 0u);
+        for (uint32_t s = 0; s < 2u; ++s) {
+            const uint32_t r0 = s * sub_M;
+            emu.write_region(4u, 0u, nan_poison.data(), nan_poison.size() * 4u);
+            emu.write_region(16u, 0u, q_in.data() + static_cast<size_t>(r0) * q_dim, sub_M * q_dim * 2u);
+            emu.write_region(17u, 0u, k_in.data() + static_cast<size_t>(r0) * k_dim, sub_M * k_dim * 2u);
+            emu.write_region(18u, 0u, v_in.data() + static_cast<size_t>(r0) * v_dim, sub_M * v_dim * 2u);
+            emu.write_region(19u, 0u, g_out.data() + static_cast<size_t>(r0) * g_dim, sub_M * g_dim * 2u);
+            emu.write_region(20u, 0u, alpha.data() + static_cast<size_t>(r0) * H, sub_M * H * 2u);
+            emu.write_region(21u, 0u, beta.data() + static_cast<size_t>(r0) * R * H, sub_M * R * H * 2u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+            emu.read_region(22u, 0u, got_out.data() + static_cast<size_t>(r0) * g_dim, sub_M * g_dim * 2u);
+        }
+        std::vector<float> got_cst(conv_st_init.size());
+        std::vector<float> got_rst(rec_st_init.size());
+        emu.read_region(14u, 0u, got_cst.data(), got_cst.size() * 4u);
+        emu.read_region(15u, 0u, got_rst.data(), got_rst.size() * 4u);
+
+        ASSERT_TRUE(got_out == ref_out);
+        ASSERT_TRUE(got_cst == ref_cst);
+        ASSERT_TRUE(got_rst == ref_rst);
+    }
+}
+
+TEST_CASE(g3_emu_indexer_topk_mask_prefill_onchip) {
+    // Regression for 4-core on-chip exact Top-K prefill mask generator:
+    //   Covers non-multiple-of-16 M=37, positive/negative/-0.0f/+0.0f scores, huge dynamic range,
+    //   dense ties at the Top-K threshold (exact smallest-index tie-breaker), n_valid <= top_k rows,
+    //   and NaN-poisoned scores at masked positions (base_mask == -1e9f) across 1/2/4 cores.
+    DetRng rng(0x13572468ACE0BDF1ULL);
+    const uint32_t M = 37u;
+    const uint32_t W = 512u;
+    const uint32_t top_k = 128u;
+
+    std::vector<float> scores(static_cast<size_t>(M) * W, 0.0f);
+    std::vector<float> base_mask(static_cast<size_t>(M) * W, -1e9f);
+    std::vector<float> ref_mask(static_cast<size_t>(M) * W, -1e9f);
+    std::vector<uint32_t> iota1(W);
+    for (uint32_t c = 0; c < W; ++c) iota1[c] = c + 1u;
+
+    const float qnan = std::numeric_limits<float>::quiet_NaN();
+    for (uint32_t m = 0; m < M; ++m) {
+        // Vary valid prefix length across n_valid < top_k, == top_k, == top_k+1, and == W
+        uint32_t n_valid = W;
+        if (m == 0) n_valid = 64u;
+        else if (m == 1) n_valid = top_k;
+        else if (m == 2) n_valid = top_k + 1u;
+        else if (m == 3) n_valid = top_k + 17u;
+        else if (m < 10) n_valid = top_k + m * 31u;
+        n_valid = std::min(n_valid, W);
+
+        for (uint32_t c = 0; c < W; ++c) {
+            const size_t idx = static_cast<size_t>(m) * W + c;
+            if (c < n_valid) {
+                base_mask[idx] = 0.0f;
+                if (m == 4) {
+                    // Dense ties at +0.0f / -0.0f around threshold
+                    scores[idx] = (c % 5u == 0u) ? rng.uniform_f32(0.1f, 10.0f)
+                                                 : ((c & 1u) ? -0.0f : 0.0f);
+                } else if (m == 5) {
+                    // All negative with ties at -3.5f
+                    scores[idx] = (c % 3u == 0u) ? -3.5f : rng.uniform_f32(-1e5f, -0.01f);
+                } else if (m == 6) {
+                    // Extreme dynamic range [-1e6, +1e6]
+                    scores[idx] = (c % 7u == 0u) ? 1e6f : ((c % 7u == 1u) ? -1e6f : rng.uniform_f32(-1e-3f, 1e-3f));
+                } else {
+                    scores[idx] = rng.uniform_f32(-20.0f, 50.0f);
+                }
+            } else {
+                base_mask[idx] = -1e9f;
+                // Poison masked slots with NaN or +Inf to verify poison guard
+                scores[idx] = (c & 1u) ? qnan : 1e30f;
+            }
+        }
+
+        // Exact CPU reference: keep top_k valid entries (descending score, tie-break smallest index)
+        std::vector<uint32_t> order(n_valid);
+        for (uint32_t c = 0; c < n_valid; ++c) order[c] = c;
+        const float* sc_row = scores.data() + static_cast<size_t>(m) * W;
+        std::stable_sort(order.begin(), order.end(), [&](uint32_t a, uint32_t b) {
+            return sc_row[a] > sc_row[b];
+        });
+        const uint32_t keep_n = std::min(n_valid, top_k);
+        for (uint32_t i = 0; i < keep_n; ++i) {
+            ref_mask[static_cast<size_t>(m) * W + order[i]] = 0.0f;
+        }
+    }
+
+    IndexerTopKMaskPrefillConfig cfg;
+    cfg.M = M;
+    cfg.kv_bucket = W;
+    cfg.top_k = top_k;
+    cfg.tag_scores = 19u;
+    cfg.tag_base_mask = 20u;
+    cfg.tag_out_mask = 10u;
+    cfg.tag_aux = 13u;
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        MultiCoreCmdBuffer cmd(CoreTopology{0, nc, true});
+        const uint32_t lmem_used = emit_indexer_topk_mask_prefill_4core(cmd, cfg);
+        ASSERT_TRUE(lmem_used <= kLaneSize);
+        cmd.finalize();
+
+        VerifyOptions vopts;
+        vopts.strict_bindings = true;
+        std::vector<TensorBinding> binds = {
+            {0x100000ULL, make_tagged_addr(19u, 0ULL), static_cast<uint32_t>(scores.size() * 4u)},
+            {0x200000ULL, make_tagged_addr(20u, 0ULL), static_cast<uint32_t>(base_mask.size() * 4u)},
+            {0x300000ULL, make_tagged_addr(10u, 0ULL), static_cast<uint32_t>(ref_mask.size() * 4u)},
+            {0x400000ULL, make_tagged_addr(13u, 0ULL), static_cast<uint32_t>(iota1.size() * 4u)},
+        };
+        ASSERT_TRUE(verify_cmd_buffer(cmd, binds, vopts).ok);
+
+        IsaEmulator emu;
+        emu.alloc_region(19u, scores.size() * 4u + 256u);
+        emu.alloc_region(20u, base_mask.size() * 4u + 256u);
+        emu.alloc_region(10u, ref_mask.size() * 4u + 256u);
+        emu.alloc_region(13u, iota1.size() * 4u + 256u);
+        emu.write_region(19u, 0u, scores.data(), scores.size() * 4u);
+        emu.write_region(20u, 0u, base_mask.data(), base_mask.size() * 4u);
+        emu.write_region(13u, 0u, iota1.data(), iota1.size() * 4u);
+        // Poison output buffer before execution
+        std::vector<uint32_t> out_poison(ref_mask.size(), 0x7FC0DEADu);
+        emu.write_region(10u, 0u, out_poison.data(), out_poison.size() * 4u);
+
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+        std::vector<float> got_mask(ref_mask.size(), 0.0f);
+        emu.read_region(10u, 0u, got_mask.data(), got_mask.size() * 4u);
+        ASSERT_TRUE(std::memcmp(got_mask.data(), ref_mask.data(), ref_mask.size() * sizeof(float)) == 0);
+    }
+}
+
+TEST_CASE(g3_emu_upgraded_tiles_and_ub2048_plan_cache_budget) {
+    // 1. Numerical parity at upgraded tile sizes:
+    //    - emit_linear_hc_write_4core (M=200 hitting tm=192 + tail=8)
+    //    - emit_weighted_indexer_score_4core (M=140, n_kv=544 hitting tm=128, tk=512 + tails)
+    DetRng rng(0xFEEDFACE01020304ULL);
+    {
+        const uint32_t M = 200u, H = 64u, S = 3u;
+        auto streams = rand_f32(rng, static_cast<size_t>(M) * S * H, -1.0f, 1.0f);
+        auto upd = rand_f32(rng, static_cast<size_t>(M) * H, -1.0f, 1.0f);
+        auto upd2 = rand_f32(rng, static_cast<size_t>(M) * H, -1.0f, 1.0f);
+        LinearHcWriteConfig wc;
+        wc.M = M;
+        wc.hidden_size = H;
+        wc.n_stream = S;
+        wc.mix = {0.7f, 0.2f, 0.1f, -0.1f, 0.8f, 0.3f, 0.2f, -0.2f, 0.9f};
+        wc.w_write = {0.5f, -0.3f, 0.7f};
+        wc.tag_act = 4u;
+        wc.has_second_update = true;
+        wc.offset_streams_in = 0u;
+        wc.offset_update = align_up_sz(streams.size() * 2u, 256u);
+        wc.offset_update2 = wc.offset_update + align_up_sz(upd.size() * 2u, 256u);
+        wc.offset_streams_out = wc.offset_update2 + align_up_sz(upd2.size() * 2u, 256u);
+        const size_t total_b = static_cast<size_t>(wc.offset_streams_out) + align_up_sz(streams.size() * 2u, 256u);
+
+        std::vector<float> ref(streams.size(), 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t s = 0; s < S; ++s) {
+                for (uint32_t h = 0; h < H; ++h) {
+                    float acc = wc.w_write[s] * (upd[static_cast<size_t>(m) * H + h] +
+                                                 upd2[static_cast<size_t>(m) * H + h]);
+                    for (uint32_t j = 0; j < S; ++j) {
+                        acc += wc.mix[s * S + j] * streams[(static_cast<size_t>(m) * S + j) * H + h];
+                    }
+                    ref[(static_cast<size_t>(m) * S + s) * H + h] = acc;
+                }
+            }
+        }
+
+        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+        emit_linear_hc_write_4core(cmd, wc);
+        cmd.finalize();
+        IsaEmulator emu;
+        emu.alloc_region(4u, total_b + 256u);
+        auto st_bf = to_bf16(streams), u1_bf = to_bf16(upd), u2_bf = to_bf16(upd2);
+        emu.write_region(4u, wc.offset_streams_in, st_bf.data(), st_bf.size() * 2u);
+        emu.write_region(4u, wc.offset_update, u1_bf.data(), u1_bf.size() * 2u);
+        emu.write_region(4u, wc.offset_update2, u2_bf.data(), u2_bf.size() * 2u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+        std::vector<uint16_t> got_bf(streams.size());
+        emu.read_region(4u, wc.offset_streams_out, got_bf.data(), got_bf.size() * 2u);
+        check_cos(ref, from_bf16(got_bf), 0.9995, "hc_write_tm192_tail8");
+    }
+
+    {
+        const uint32_t M = 140u, n_kv = 544u, nh = 4u, hd = 32u;
+        const float w_scale = 0.125f;
+        auto q_f = rand_f32(rng, static_cast<size_t>(M) * nh * hd, -0.6f, 0.6f);
+        auto w_f = rand_f32(rng, static_cast<size_t>(M) * nh, -0.5f, 0.5f);
+        auto k_f = rand_f32(rng, static_cast<size_t>(n_kv) * hd, -0.6f, 0.6f);
+        std::vector<float> mask(static_cast<size_t>(M) * n_kv, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t c = 400u + m; c < n_kv; ++c) mask[static_cast<size_t>(m) * n_kv + c] = -1e9f;
+        }
+        std::vector<float> ref(static_cast<size_t>(M) * n_kv, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t c = 0; c < n_kv; ++c) {
+                float sum = mask[static_cast<size_t>(m) * n_kv + c];
+                for (uint32_t h = 0; h < nh; ++h) {
+                    float dot = 0.0f;
+                    for (uint32_t d = 0; d < hd; ++d) {
+                        dot += q_f[(static_cast<size_t>(m) * nh + h) * hd + d] * k_f[static_cast<size_t>(c) * hd + d];
+                    }
+                    if (dot > 0.0f) sum += w_f[static_cast<size_t>(m) * nh + h] * w_scale * dot;
+                }
+                ref[static_cast<size_t>(m) * n_kv + c] = sum;
+            }
+        }
+
+        WeightedIndexerScoreConfig sc;
+        sc.M = M;
+        sc.n_kv = n_kv;
+        sc.idx_n_heads = nh;
+        sc.idx_head_dim = hd;
+        sc.w_scale = w_scale;
+        sc.tag_q_idx = 4u;
+        sc.tag_w_idx = 4u;
+        sc.offset_q_idx = 0u;
+        sc.offset_w_idx = align_up_sz(q_f.size() * 2u, 256u);
+        sc.tag_k_cache = 12u;
+        sc.tag_mask = 20u;
+        sc.tag_scores = 19u;
+
+        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+        emit_weighted_indexer_score_4core(cmd, sc);
+        cmd.finalize();
+        IsaEmulator emu;
+        emu.alloc_region(4u, static_cast<size_t>(sc.offset_w_idx) + align_up_sz(w_f.size() * 2u, 256u) + 256u);
+        emu.alloc_region(12u, k_f.size() * 2u + 256u);
+        emu.alloc_region(20u, mask.size() * 4u + 256u);
+        emu.alloc_region(19u, ref.size() * 4u + 256u);
+        auto q_bf = to_bf16(q_f), w_bf = to_bf16(w_f), k_bf = to_bf16(k_f);
+        emu.write_region(4u, sc.offset_q_idx, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(4u, sc.offset_w_idx, w_bf.data(), w_bf.size() * 2u);
+        emu.write_region(12u, 0u, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(20u, 0u, mask.data(), mask.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+        std::vector<float> got(ref.size(), 0.0f);
+        emu.read_region(19u, 0u, got.data(), got.size() * 4u);
+        // Check unmasked entries for high cosine similarity
+        std::vector<float> ref_v, got_v;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (mask[i] > -1e4f) { ref_v.push_back(ref[i]); got_v.push_back(got[i]); }
+        }
+        check_cos(ref_v, got_v, 0.999, "weighted_indexer_tm128_tk512");
+    }
+
+    // 2. -ub 2048 shared plan-cache budget guard (prevents 320 MiB thrash regression):
+    //    Shared gdp_core(sub_M=512) + shared weighted_indexer_score(2048, 4096) +
+    //    shared indexer_topk_mask_prefill(2048, 4096) must total < 16 MiB (vs >1,050 MiB unshared!).
+    auto cmd_bytes = [](const MultiCoreCmdBuffer& cmd) {
+        size_t tot = 0;
+        for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+            tot += cmd.core(c).bdc_size() + cmd.core(c).gdma_size();
+        }
+        return tot;
+    };
+    size_t gdp_shared_b = 0, idx_shared_b = 0;
+    {
+        GdpCoreConfig gc;
+        gc.M = 512u;
+        gc.n_seqs = 1u;
+        gc.num_heads = 24u;
+        gc.head_k_dim = 128u;
+        gc.head_v_dim = 128u;
+        gc.r_steps = 2u;
+        gc.conv_kernel = 4u;
+        gc.use_chunkwise_wy = true;
+        gc.tag_act = 4u;
+        gc.tag_q_in = 16u; gc.tag_k_in = 17u; gc.tag_v_in = 18u; gc.tag_g_out = 19u;
+        gc.tag_alpha = 20u; gc.tag_beta = 21u; gc.tag_out = 22u; gc.tag_wy_const = 23u;
+        gc.tag_conv_w = 13u; gc.tag_ssm_a = 13u; gc.tag_dt_bias = 13u; gc.tag_ssm_norm = 13u;
+        gc.tag_conv_state = 14u; gc.tag_rec_state = 15u;
+        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+        emit_gdp_core_4core(cmd, gc);
+        cmd.finalize();
+        gdp_shared_b = cmd_bytes(cmd);
+    }
+    {
+        WeightedIndexerScoreConfig sc;
+        sc.M = 2048u;
+        sc.n_kv = 4096u;
+        sc.idx_n_heads = 8u;
+        sc.idx_head_dim = 128u;
+        sc.w_scale = 0.088388f;
+        sc.tag_q_idx = 4u; sc.tag_w_idx = 4u; sc.tag_k_cache = 12u; sc.tag_mask = 20u; sc.tag_scores = 19u;
+        sc.emit_end_barrier = true;
+        sc.barrier_msg_id = 0x18;
+
+        IndexerTopKMaskPrefillConfig tk;
+        tk.M = 2048u;
+        tk.kv_bucket = 4096u;
+        tk.top_k = 2048u;
+        tk.tag_scores = 19u; tk.tag_base_mask = 20u; tk.tag_out_mask = 10u; tk.tag_aux = 13u;
+        tk.emit_end_barrier = true;
+        tk.barrier_msg_id = 0x19;
+
+        MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+        emit_weighted_indexer_score_4core(cmd, sc);
+        emit_indexer_topk_mask_prefill_4core(cmd, tk);
+        cmd.finalize();
+        idx_shared_b = cmd_bytes(cmd);
+    }
+    std::printf("  [budget] shared gdp_core(512)=%.2f MiB, shared idx+topk(2048x4096)=%.2f MiB\n",
+                gdp_shared_b / (1024.0 * 1024.0), idx_shared_b / (1024.0 * 1024.0));
+    ASSERT_TRUE(gdp_shared_b < (10u << 20));
+    ASSERT_TRUE(idx_shared_b < (6u << 20));
 }
 
 int main() {
