@@ -1620,6 +1620,207 @@ TEST_CASE(elemwise_col_scalar_sigmoid_and_direct_rope_1_2_4_cores) {
     }
 }
 
+TEST_CASE(direct_conv3x3_strided_copy_sub_and_strided_mod_4core) {
+    DetRng rng(0x2B00C01DULL);
+
+    // 1. Direct 3x3 stride=1 pad=1 BF16 Conv2D across 1/2/4 cores (including OC=3 tail + fuse_residual)
+    for (uint32_t OC : {3u, 32u}) {
+        const uint32_t N = 1, IC = 32, IH = 32, IW = 32;
+        const bool with_res = (OC == 32u);
+        Conv2dConfig cfg;
+        cfg.N = N; cfg.IC = IC; cfg.IH = IH; cfg.IW = IW;
+        cfg.OC = OC; cfg.KH = 3; cfg.KW = 3;
+        cfg.stride_h = 1; cfg.stride_w = 1;
+        cfg.pad_top = cfg.pad_bottom = cfg.pad_left = cfg.pad_right = 1;
+        cfg.has_bias = true;
+        cfg.fuse_residual = with_res;
+        cfg.tag_in = 4; cfg.tag_out = 4; cfg.tag_scratch = 4;
+        cfg.tag_residual = 4; cfg.tag_weight = 9; cfg.tag_bias = 10;
+
+        auto sp = plan_conv2d_scratch(cfg);
+        ASSERT_TRUE(sp.use_direct_3x3);
+        auto x_f = make_rand_f32(rng, N * IC * IH * IW, -1.0f, 1.0f);
+        auto x_bf = f32_to_bf16_v(x_f);
+        auto w_f = make_rand_f32(rng, 9u * IC * OC, -0.25f, 0.25f);
+        auto b_f = make_rand_f32(rng, OC, -0.15f, 0.15f);
+        auto r_f = with_res ? make_rand_f32(rng, N * OC * IH * IW, -0.5f, 0.5f) : std::vector<float>{};
+        auto r_bf = with_res ? f32_to_bf16_v(r_f) : std::vector<uint16_t>{};
+
+        std::vector<uint16_t> w_pack;
+        repack_conv2d_weight_f32_to_bf16(w_f.data(), 3, 3, IC, OC, sp.k_pad, sp.oc_pad, w_pack);
+        std::vector<float> b_pad(sp.oc_pad, 0.0f);
+        std::memcpy(b_pad.data(), b_f.data(), OC * sizeof(float));
+
+        uint64_t off = 0;
+        cfg.offset_in = off; off += align_up_sz(x_bf.size() * 2u, 256u);
+        cfg.offset_out = off; off += align_up_sz(N * OC * IH * IW * 2u, 256u);
+        if (with_res) { cfg.offset_residual = off; off += align_up_sz(r_bf.size() * 2u, 256u); }
+        cfg.offset_nhwc_in = off; off += sp.nhwc_in_bytes;
+        cfg.offset_im2col = off; off += sp.im2col_bytes;
+        cfg.offset_nhwc_out = off; off += sp.nhwc_out_bytes;
+
+        auto ref = cpu_ref_conv2d_nchw(bf16_to_f32_v(x_bf), w_f, b_f.data(),
+                                       N, IC, IH, IW, OC, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1,
+                                       with_res ? bf16_to_f32_v(r_bf).data() : nullptr,
+                                       DiffusionActKind::None);
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_conv2d_4core(cmd, cfg);
+            IsaEmulator emu;
+            emu.alloc_region(4, off + 4096u, true, true);
+            emu.alloc_region(9, w_pack.size() * 2u + 256u, false, true);
+            emu.alloc_region(10, b_pad.size() * 4u + 256u, false, true);
+            emu.write_region(4, cfg.offset_in, x_bf.data(), x_bf.size() * 2u);
+            if (with_res) emu.write_region(4, cfg.offset_residual, r_bf.data(), r_bf.size() * 2u);
+            emu.write_region(9, 0, w_pack.data(), w_pack.size() * 2u);
+            emu.write_region(10, 0, b_pad.data(), b_pad.size() * 4u);
+            verify_and_run(cmd, emu, ("direct_3x3_oc" + std::to_string(OC) + "_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> got(N * OC * IH * IW);
+            emu.read_region(4, cfg.offset_out, got.data(), got.size() * 2u);
+            assert_acc(ref, bf16_to_f32_v(got), 0.999, "direct_3x3_conv2d");
+        }
+    }
+
+    // 2. DiffusionBinOp::Sub + StridedCopy2D + strided ConcatDim0 across 1/2/4 cores
+    {
+        const uint32_t rows = 20, W1 = 6, W2 = 26, stride = 32;
+        auto base_bf = f32_to_bf16_v(make_rand_f32(rng, rows * stride, -2.0f, 2.0f));
+        auto a_bf = f32_to_bf16_v(make_rand_f32(rng, rows * W1, -2.0f, 2.0f));
+        auto sub_b_bf = f32_to_bf16_v(make_rand_f32(rng, rows * W1, -2.0f, 2.0f));
+        auto af = bf16_to_f32_v(a_bf), bf = bf16_to_f32_v(sub_b_bf);
+        std::vector<float> sub_ref(rows * W1);
+        for (size_t i = 0; i < sub_ref.size(); ++i) sub_ref[i] = af[i] - bf[i];
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            // Sub
+            ElemwiseBin2dConfig ec;
+            ec.M = rows; ec.N = W1; ec.op = DiffusionBinOp::Sub;
+            ec.tag_a = 4; ec.tag_b = 5; ec.tag_out = 6;
+            MultiCoreCmdBuffer cmd_s(nc, 0);
+            emit_elemwise_bin_4core(cmd_s, ec);
+            IsaEmulator emu_s;
+            emu_s.alloc_region(4, a_bf.size() * 2u + 256u, false, true);
+            emu_s.alloc_region(5, sub_b_bf.size() * 2u + 256u, false, true);
+            emu_s.alloc_region(6, a_bf.size() * 2u + 256u, true, true);
+            emu_s.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+            emu_s.write_region(5, 0, sub_b_bf.data(), sub_b_bf.size() * 2u);
+            verify_and_run(cmd_s, emu_s, ("elemwise_sub_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> sub_got(rows * W1);
+            emu_s.read_region(6, 0, sub_got.data(), sub_got.size() * 2u);
+            assert_acc(sub_ref, bf16_to_f32_v(sub_got), 0.9999, "elemwise_sub");
+
+            // StridedCopy2D (col_off = 6, cols = 26, stride = 32)
+            StridedCopy2dConfig sc;
+            sc.rows = rows; sc.cols = W2; sc.src_row_stride = stride;
+            sc.tag_in = 4; sc.offset_in = W1 * 2u;
+            sc.tag_out = 6; sc.offset_out = 0;
+            MultiCoreCmdBuffer cmd_c(nc, 0);
+            emit_strided_copy_2d_4core(cmd_c, sc);
+            IsaEmulator emu_c;
+            emu_c.alloc_region(4, base_bf.size() * 2u + 256u, false, true);
+            emu_c.alloc_region(6, rows * W2 * 2u + 256u, true, true);
+            emu_c.write_region(4, 0, base_bf.data(), base_bf.size() * 2u);
+            verify_and_run(cmd_c, emu_c, ("strided_copy_2d_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> sc_got(rows * W2);
+            emu_c.read_region(6, 0, sc_got.data(), sc_got.size() * 2u);
+            for (uint32_t r = 0; r < rows; ++r)
+                for (uint32_t c = 0; c < W2; ++c)
+                    ASSERT_EQ(sc_got[r * W2 + c], base_bf[r * stride + W1 + c]);
+
+            // Strided ConcatDim0 ([rows, 6] + strided [rows, 26] from stride 32 -> [rows, 32])
+            ConcatDim0Config cc;
+            cc.rows = rows; cc.W1 = W1; cc.W2 = W2;
+            cc.src_stride_a = 0; cc.src_stride_b = stride;
+            cc.tag_a = 4; cc.offset_a = 0;
+            cc.tag_b = 5; cc.offset_b = W1 * 2u;
+            cc.tag_out = 6; cc.offset_out = 0;
+            MultiCoreCmdBuffer cmd_k(nc, 0);
+            emit_concat_dim0_4core(cmd_k, cc);
+            IsaEmulator emu_k;
+            emu_k.alloc_region(4, a_bf.size() * 2u + 256u, false, true);
+            emu_k.alloc_region(5, base_bf.size() * 2u + 256u, false, true);
+            emu_k.alloc_region(6, rows * (W1 + W2) * 2u + 256u, true, true);
+            emu_k.write_region(4, 0, a_bf.data(), a_bf.size() * 2u);
+            emu_k.write_region(5, 0, base_bf.data(), base_bf.size() * 2u);
+            verify_and_run(cmd_k, emu_k, ("strided_concat_dim0_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> cat_got(rows * (W1 + W2));
+            emu_k.read_region(6, 0, cat_got.data(), cat_got.size() * 2u);
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t c = 0; c < W1; ++c) ASSERT_EQ(cat_got[r * (W1 + W2) + c], a_bf[r * W1 + c]);
+                for (uint32_t c = 0; c < W2; ++c) ASSERT_EQ(cat_got[r * (W1 + W2) + W1 + c], base_bf[r * stride + W1 + c]);
+            }
+        }
+    }
+
+    // 3. Strided per-token AdaLnZero + GatedResidual (coeff=6 packed modulation slab) across 1/2/4 cores
+    {
+        const uint32_t M = 19, H = 64, coeff = 6, mod_stride = coeff * H;
+        auto x_bf = f32_to_bf16_v(make_rand_f32(rng, M * H, -1.5f, 1.5f));
+        auto res_bf = f32_to_bf16_v(make_rand_f32(rng, M * H, -1.5f, 1.5f));
+        auto mod_bf = f32_to_bf16_v(make_rand_f32(rng, M * mod_stride, -0.4f, 0.4f));
+        auto x_q = bf16_to_f32_v(x_bf), res_q = bf16_to_f32_v(res_bf), mod_q = bf16_to_f32_v(mod_bf);
+        std::vector<float> sc_flat(M * H), sh_flat(M * H), gt_flat(M * H);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::memcpy(sh_flat.data() + m * H, mod_q.data() + m * mod_stride + 0u * H, H * sizeof(float));
+            std::memcpy(sc_flat.data() + m * H, mod_q.data() + m * mod_stride + 1u * H, H * sizeof(float));
+            std::memcpy(gt_flat.data() + m * H, mod_q.data() + m * mod_stride + 2u * H, H * sizeof(float));
+        }
+        auto ad_ref = cpu_ref_adaln_zero(x_q, nullptr, nullptr, sc_flat.data(), sh_flat.data(),
+                                         M, H, DiffusionNormKind::RmsNorm, 1e-6f, /*per_token=*/true);
+        std::vector<float> gr_ref(M * H);
+        for (size_t i = 0; i < gr_ref.size(); ++i) gr_ref[i] = res_q[i] + x_q[i] * gt_flat[i];
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            AdaLnZeroConfig ac;
+            ac.M = M; ac.hidden = H; ac.eps = 1e-6f;
+            ac.norm_kind = DiffusionNormKind::RmsNorm;
+            ac.has_weight = false; ac.has_bias = false;
+            ac.has_scale = true; ac.has_shift = true;
+            ac.per_token_mod = true; ac.mod_is_fp32 = false;
+            ac.mod_row_stride = mod_stride;
+            ac.tag_input = 4; ac.offset_input = 0;
+            ac.tag_mod = 5; ac.offset_scale = 1u * H * 2u;
+            ac.tag_shift = 5; ac.offset_shift = 0u * H * 2u;
+            ac.tag_output = 6; ac.offset_output = 0;
+            MultiCoreCmdBuffer cmd_a(nc, 0);
+            emit_adaln_zero_4core(cmd_a, ac);
+            IsaEmulator emu_a;
+            emu_a.alloc_region(4, x_bf.size() * 2u + 256u, false, true);
+            emu_a.alloc_region(5, mod_bf.size() * 2u + 256u, false, true);
+            emu_a.alloc_region(6, x_bf.size() * 2u + 256u, true, true);
+            emu_a.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+            emu_a.write_region(5, 0, mod_bf.data(), mod_bf.size() * 2u);
+            verify_and_run(cmd_a, emu_a, ("strided_adaln_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> ad_got(M * H);
+            emu_a.read_region(6, 0, ad_got.data(), ad_got.size() * 2u);
+            assert_acc(ad_ref, bf16_to_f32_v(ad_got), 0.9995, "strided_adaln");
+
+            GatedResidualConfig gc;
+            gc.M = M; gc.hidden = H; gc.apply_tanh = false;
+            gc.per_token_gate = true; gc.gate_is_fp32 = false;
+            gc.gate_row_stride = mod_stride;
+            gc.tag_residual = 4; gc.offset_residual = 0;
+            gc.tag_x = 5; gc.offset_x = 0;
+            gc.tag_gate = 6; gc.offset_gate = 2u * H * 2u;
+            gc.tag_output = 7; gc.offset_output = 0;
+            MultiCoreCmdBuffer cmd_g(nc, 0);
+            emit_gated_residual_4core(cmd_g, gc);
+            IsaEmulator emu_g;
+            emu_g.alloc_region(4, res_bf.size() * 2u + 256u, false, true);
+            emu_g.alloc_region(5, x_bf.size() * 2u + 256u, false, true);
+            emu_g.alloc_region(6, mod_bf.size() * 2u + 256u, false, true);
+            emu_g.alloc_region(7, x_bf.size() * 2u + 256u, true, true);
+            emu_g.write_region(4, 0, res_bf.data(), res_bf.size() * 2u);
+            emu_g.write_region(5, 0, x_bf.data(), x_bf.size() * 2u);
+            emu_g.write_region(6, 0, mod_bf.data(), mod_bf.size() * 2u);
+            verify_and_run(cmd_g, emu_g, ("strided_gated_res_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> gr_got(M * H);
+            emu_g.read_region(7, 0, gr_got.data(), gr_got.size() * 2u);
+            assert_acc(gr_ref, bf16_to_f32_v(gr_got), 0.9995, "strided_gated_res");
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_diffusion_2d");
 }

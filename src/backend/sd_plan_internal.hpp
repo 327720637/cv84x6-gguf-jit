@@ -82,6 +82,7 @@ struct SegmentPlanner {
     // Core structural matchers (sd_plan.cpp)
     void match_activation_or_snake_1d(int i, const ggml_tensor* n);
     void match_conv_transpose_1d(int i, const ggml_tensor* n);
+    void match_expanded_conv_transpose_1d(int i, const ggml_tensor* n);
     void match_conv(int i, const ggml_tensor* n);
     void match_conv1x1_nhwc(int i, const ggml_tensor* n);
     void match_conv3d(int i, const ggml_tensor* n);

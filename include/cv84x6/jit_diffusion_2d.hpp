@@ -64,6 +64,7 @@ struct AdaLnZeroConfig {
     bool has_shift = true;           // Add shift after scaling
     bool per_token_mod = false;      // False: [1, hidden]; True: [M, hidden]
     bool mod_is_fp32 = true;         // True: scale/shift stored as F32; False: BF16
+    uint32_t mod_row_stride = 0;     // 0 -> contiguous (hidden); >0 -> element stride per token row (e.g. coeff*hidden)
 
     uint8_t tag_input = 4;
     uint8_t tag_weight = 9;
@@ -100,6 +101,7 @@ struct GatedResidualConfig {
     bool apply_tanh = false;
     bool per_token_gate = false;     // False: [1, hidden]; True: [M, hidden]
     bool gate_is_fp32 = true;        // True: gate in F32; False: BF16
+    uint32_t gate_row_stride = 0;    // 0 -> contiguous (hidden); >0 -> element stride per token row (e.g. coeff*hidden)
 
     uint8_t tag_residual = 4;
     uint8_t tag_x = 4;
@@ -260,7 +262,11 @@ struct LayoutTransform2dConfig {
     uint32_t H = 32;
     uint32_t W = 32;
     bool nchw_to_nhwc = true;        // True: [N,C,H,W] -> [N,H,W,C_pad]; False: reverse
+    uint32_t spatial_pad = 0;        // When >0 on nchw_to_nhwc: write [N, H+2p, W+2p, C_pad] with zero border
     DiffusionActKind post_act = DiffusionActKind::None; // Optional in-LMEM activation (on NHWC->NCHW)
+    bool fuse_residual = false;      // Optional in-LMEM residual add on NHWC->NCHW (same NCHW shape)
+    uint8_t tag_residual = 0;
+    uint64_t offset_residual = 0;
 
     uint8_t tag_in = 4;
     uint8_t tag_out = 4;
@@ -384,6 +390,7 @@ struct Conv2dScratchPlan {
     uint32_t oc_pad = 0;
     uint32_t tile_oh = 0;
     bool skip_im2col = false;
+    bool use_direct_3x3 = false;
     uint64_t nhwc_in_bytes = 0;
     uint64_t im2col_bytes = 0;
     uint64_t nhwc_out_bytes = 0;
@@ -469,6 +476,7 @@ struct ResNetBlock2dConfig {
 enum class DiffusionBinOp : uint8_t {
     Add = 0,
     Mul = 1,
+    Sub = 2,
 };
 
 struct ElemwiseBin2dConfig {
@@ -560,12 +568,28 @@ struct ConcatDim0Config {
     uint32_t rows = 1;
     uint32_t W1 = 64;
     uint32_t W2 = 64;
+    uint32_t src_stride_a = 0; // 0 -> contiguous (W1)
+    uint32_t src_stride_b = 0; // 0 -> contiguous (W2)
 
     uint8_t tag_a = 4;
     uint8_t tag_b = 4;
     uint8_t tag_out = 4;
     uint64_t offset_a = 0;
     uint64_t offset_b = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+struct StridedCopy2dConfig {
+    uint32_t rows = 1;
+    uint32_t cols = 64;
+    uint32_t src_row_stride = 64; // >= cols (in BF16 elements)
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
     uint64_t offset_out = 0;
 
     bool emit_end_barrier = true;
@@ -809,6 +833,7 @@ uint32_t emit_scale_4core(MultiCoreCmdBuffer& cmd_buf, const Scale2dConfig& cfg)
 uint32_t emit_transpose_hsd_4core(MultiCoreCmdBuffer& cmd_buf, const TransposeHsdConfig& cfg);
 uint32_t emit_concat_dim2_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim2Config& cfg);
 uint32_t emit_concat_dim0_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim0Config& cfg);
+uint32_t emit_strided_copy_2d_4core(MultiCoreCmdBuffer& cmd_buf, const StridedCopy2dConfig& cfg);
 uint32_t emit_audio_conv1d_4core(MultiCoreCmdBuffer& cmd_buf, const AudioConv1dConfig& cfg);
 uint32_t emit_conv_transpose_1d_4core(MultiCoreCmdBuffer& cmd_buf, const ConvTranspose1dConfig& cfg);
 uint32_t emit_snake_1d_4core(MultiCoreCmdBuffer& cmd_buf, const Snake1dConfig& cfg);

@@ -1,6 +1,7 @@
 #include "sd.hpp"
 #include "buffer.hpp"
 #include "common.hpp"
+#include "conversion.hpp"
 #include "tensor.hpp"
 #include "cv84x6/jit_diffusion_2d.hpp"
 
@@ -257,17 +258,78 @@ bool try_execute_sd_single_op_fallback(const ggml_tensor* node, ggml_status& out
 
 #ifdef CV84X6_ENABLE_BMLIB
         case GGML_OP_GET_ROWS: {
-            // Fast row-only DQ2 lookup for device-resident quantized embedding tables (e.g. Qwen3 TE embed_tokens)
-            // so we never download/dequantize 150K+ vocabulary rows on CPU!
+            // Fast row-only ION lookup for device-resident embedding tables (both DQ2 quantized
+            // and unpacked F32/F16/BF16, including 2D views) so we never download the entire table!
             const ggml_tensor* src_t = node->src[0];
             if (!src_t || !node->src[1] || node->src[1]->type != GGML_TYPE_I32 ||
                 node->type != GGML_TYPE_F32 || node->ne[2] != 1 || node->ne[3] != 1 ||
-                src_t->ne[2] != 1 || src_t->ne[3] != 1 || !is_repackable_weight(src_t) ||
+                src_t->ne[2] != 1 || src_t->ne[3] != 1 ||
                 !src_t->buffer || ggml_backend_buffer_is_host(src_t->buffer)) {
                 return false;
             }
             auto* bctx = find_buffer(src_t->buffer);
             if (!bctx || !bctx->ion.valid()) return false;
+
+            if (!is_repackable_weight(src_t)) {
+                const bool ok_type = (src_t->type == GGML_TYPE_F32 ||
+                                      src_t->type == GGML_TYPE_F16 ||
+                                      src_t->type == GGML_TYPE_BF16);
+                const size_t elem_sz = ggml_type_size(src_t->type);
+                const size_t K = static_cast<size_t>(src_t->ne[0]);
+                const int64_t n_rows = src_t->ne[1];
+                if (!ok_type || K == 0 || n_rows <= 0 || src_t->nb[0] != elem_sz ||
+                    src_t->nb[1] < K * elem_sz) {
+                    return false;
+                }
+                const size_t n_idx = static_cast<size_t>(ggml_nelements(node->src[1]));
+                std::vector<int32_t> idxs(n_idx, 0);
+                if (!read_tensor_to_host(node->src[1], idxs.data(), n_idx * sizeof(int32_t))) return false;
+                const uint64_t base_off = bctx->offset_of(src_t);
+                const size_t row_bytes = K * elem_sz;
+                const size_t row_stride = src_t->nb[1];
+                std::vector<float> out(n_idx * K, 0.0f);
+                const uint64_t table_bytes = static_cast<uint64_t>(n_rows - 1) * row_stride + row_bytes;
+                const bool bulk_download =
+                    (n_idx > 4u && table_bytes <= 16ULL * 1024ULL * 1024ULL &&
+                     static_cast<uint64_t>(n_idx) * row_bytes * 2ULL >= static_cast<uint64_t>(n_rows) * row_bytes);
+                auto decode_row = [&](const uint8_t* src_p, float* dst_row) {
+                    if (src_t->type == GGML_TYPE_F32) {
+                        std::memcpy(dst_row, src_p, row_bytes);
+                    } else if (src_t->type == GGML_TYPE_F16) {
+                        const auto* sp = reinterpret_cast<const uint16_t*>(src_p);
+                        for (size_t c = 0; c < K; ++c) dst_row[c] = f16_to_f32(sp[c]);
+                    } else {
+                        const auto* sp = reinterpret_cast<const uint16_t*>(src_p);
+                        for (size_t c = 0; c < K; ++c) dst_row[c] = bf16_to_f32(sp[c]);
+                    }
+                };
+                if (bulk_download) {
+                    std::vector<uint8_t> tbl(static_cast<size_t>(table_bytes));
+                    bctx->ion.download(tbl.data(), tbl.size(), static_cast<size_t>(base_off));
+                    for (size_t r = 0; r < n_idx; ++r) {
+                        const int32_t ri = idxs[r];
+                        if (ri < 0 || static_cast<int64_t>(ri) >= n_rows) continue;
+                        decode_row(tbl.data() + static_cast<size_t>(ri) * row_stride, out.data() + r * K);
+                    }
+                } else {
+                    std::vector<uint8_t> raw(row_bytes);
+                    for (size_t r = 0; r < n_idx; ++r) {
+                        const int32_t ri = idxs[r];
+                        if (ri < 0 || static_cast<int64_t>(ri) >= n_rows) continue;
+                        const size_t off = static_cast<size_t>(base_off) + static_cast<size_t>(ri) * row_stride;
+                        float* dst_row = out.data() + r * K;
+                        if (src_t->type == GGML_TYPE_F32) {
+                            bctx->ion.download(dst_row, row_bytes, off);
+                        } else {
+                            bctx->ion.download(raw.data(), row_bytes, off);
+                            decode_row(raw.data(), dst_row);
+                        }
+                    }
+                }
+                store_f32_to_tensor(node, out);
+                out_status = GGML_STATUS_SUCCESS;
+                return true;
+            }
             RepackedTensorInfo rmeta;
             {
                 std::lock_guard<std::mutex> lk(bctx->mu);

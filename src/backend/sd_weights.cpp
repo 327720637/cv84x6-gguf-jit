@@ -93,6 +93,10 @@ SdRuntimeState::CachedWeight SdRuntimeState::find_cached_weight(uint64_t key) {
 }
 
 void SdRuntimeState::evict_weights_for_buffer(ggml_backend_buffer_t buf) {
+    {
+        std::lock_guard<std::mutex> gp_lock(graph_plan_mutex);
+        graph_plan_cache.clear();
+    }
     std::lock_guard<std::mutex> lock(weight_mutex);
     if (!buf) return;
     if (!weight_cache.empty()) {
@@ -437,11 +441,12 @@ SdRuntimeState::CachedWeight
 SdRuntimeState::get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml_tensor* w,
                                                      uint32_t K, uint32_t OC, uint32_t IC,
                                                      uint32_t stride, bool mmap,
-                                                     uint32_t& out_oc_total_pad, uint32_t& out_k_pad) {
+                                                     uint32_t& out_oc_total_pad, uint32_t& out_k_pad,
+                                                     bool ic_koc_layout) {
     const uint32_t M_sub = (K + stride - 1u) / stride;
     out_oc_total_pad = align_up_u32(OC * stride, 16u);
     out_k_pad = align_up_u32(M_sub * IC, 16u);
-    uint64_t k = hash_mix(tensor_static_key(w), 0xC71D0001ULL);
+    uint64_t k = hash_mix(tensor_static_key(w), ic_koc_layout ? 0xC71D0002ULL : 0xC71D0001ULL);
     k = hash_mix(k, (static_cast<uint64_t>(OC) << 32) | (static_cast<uint64_t>(IC) << 16) | (K << 4) | stride);
     if (auto cw = find_cached_weight(k); cw.ion) {
         stats.weight_cache_hits++;
@@ -483,8 +488,10 @@ SdRuntimeState::get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml
                         const uint32_t k_idx = r + m * stride;
                         if (k_idx >= K) continue;
                         for (uint32_t ci = 0; ci < IC; ++ci) {
-                            const float wv = src[(static_cast<size_t>(ci) * OC + co) * K + k_idx];
-                            dst_row[m * IC + ci] = f32_to_bf16(wv);
+                            const size_t src_i = ic_koc_layout
+                                                     ? ((co * K + k_idx) * IC + ci)
+                                                     : ((static_cast<size_t>(ci) * OC + co) * K + k_idx);
+                            dst_row[m * IC + ci] = f32_to_bf16(src[src_i]);
                         }
                     }
                 }
@@ -492,10 +499,25 @@ SdRuntimeState::get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml
         });
     } else {
         auto w_f32 = fetch_tensor_as_f32_flat(w);
-        std::vector<uint16_t> w_bf16;
-        repack_conv_transpose_1d_weight_f32_to_bf16(w_f32.data(), K, OC, IC, stride,
-                                                    out_k_pad, out_oc_total_pad, w_bf16);
-        std::memcpy(dst, w_bf16.data(), payload);
+        if (ic_koc_layout) {
+            for (size_t co = 0; co < OC; ++co) {
+                for (uint32_t r = 0; r < stride; ++r) {
+                    uint16_t* dst_row = dst + (co * stride + r) * out_k_pad;
+                    for (uint32_t m = 0; m < M_sub; ++m) {
+                        const uint32_t k_idx = r + m * stride;
+                        if (k_idx >= K) continue;
+                        for (uint32_t ci = 0; ci < IC; ++ci) {
+                            dst_row[m * IC + ci] = f32_to_bf16(w_f32[(co * K + k_idx) * IC + ci]);
+                        }
+                    }
+                }
+            }
+        } else {
+            std::vector<uint16_t> w_bf16;
+            repack_conv_transpose_1d_weight_f32_to_bf16(w_f32.data(), K, OC, IC, stride,
+                                                        out_k_pad, out_oc_total_pad, w_bf16);
+            std::memcpy(dst, w_bf16.data(), payload);
+        }
     }
 
     if (mapped_dst) {

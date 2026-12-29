@@ -26,13 +26,53 @@ const ggml_tensor* root_base_tensor(const ggml_tensor* t) {
 
 ResidentBf16Pool::ResidentBf16Pool(BareRuntime& rt, SdRuntimeState& st, ggml_cgraph* cgraph,
                                    const std::vector<int>& owner, const std::vector<SdGraphSegment>& segs,
-                                   bool mmap)
+                                   bool mmap, SdRuntimeState::CachedGraphPlan* cached_plan)
     : rt_(rt), st_(st), cgraph_(cgraph), mmap_(mmap) {
-    compute_liveness(owner, segs);
-    // Size initial ION lazily for small graphs (e.g. auto-probe) to avoid stalling probes,
-    // while pre-sizing full diffusion graphs (n_nodes >= 64) to avoid mid-graph realloc.
     const int n_nodes = cgraph_ ? ggml_graph_n_nodes(cgraph_) : 0;
-    const size_t init_res = (n_nodes >= 64) ? kInitialResidentBytes : (4ULL << 20);
+    size_t init_res = (n_nodes >= 64) ? kInitialResidentBytes : (4ULL << 20);
+    if (cached_plan && cached_plan->has_liveness) {
+        last_use_ = cached_plan->last_use;
+        is_sink_ = cached_plan->is_sink;
+        init_res = cached_plan->init_res_bytes;
+    } else {
+        compute_liveness(owner, segs);
+        // Size initial ION lazily for small graphs (e.g. auto-probe) to avoid stalling probes,
+        // while pre-sizing full diffusion graphs (n_nodes >= 64) from exact liveness peak to
+        // eliminate mid-graph resident_ion reallocation + D2D copy + cache invalidation overhead.
+        if (n_nodes >= 64 && !segs.empty()) {
+            struct LiveSpan { int start; int end; size_t bytes; };
+            std::vector<LiveSpan> spans;
+            spans.reserve(segs.size());
+            for (const auto& s : segs) {
+                if (!s.output) continue;
+                const size_t b = align_up_sz(static_cast<size_t>(ggml_nelements(s.output)) * 2ULL, 4096u);
+                auto it = last_use_.find(s.output);
+                const int end_idx = (it != last_use_.end()) ? it->second : n_nodes;
+                spans.push_back(LiveSpan{s.last_node_idx, end_idx, b});
+            }
+            size_t peak_live = 0;
+            for (const auto& s : segs) {
+                size_t live = 0;
+                const int idx = s.last_node_idx;
+                for (const auto& sp : spans) {
+                    if (sp.start <= idx && sp.end >= idx) live += sp.bytes;
+                }
+                if (live > peak_live) peak_live = live;
+            }
+            // Add 25% headroom for fragmentation/aliasing, capped at 2 GiB
+            const size_t est = align_up_sz(peak_live + peak_live / 4u + (16ULL << 20), 4096u);
+            const size_t kMaxPrealloc = 2ULL << 30;
+            if (est > init_res) {
+                init_res = std::min(est, kMaxPrealloc);
+            }
+        }
+        if (cached_plan) {
+            cached_plan->last_use = last_use_;
+            cached_plan->is_sink = is_sink_;
+            cached_plan->init_res_bytes = init_res;
+            cached_plan->has_liveness = true;
+        }
+    }
     const size_t init_aux = (n_nodes >= 64) ? kInitialAuxBytes : (1ULL << 20);
     if (!st_.resident_ion.valid() || st_.resident_ion.size() < init_res) {
         st_.ensure_resident_ion_preserve(rt_, init_res, 0u, mmap_);
@@ -107,6 +147,30 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
                     break;
                 }
             }
+        }
+    }
+    // Also extend liveness for segment inputs rewritten during planning (e.g. substituting an
+    // earlier contiguous CONT(v) for a strided VIEW operand, or unwrapping strided per-token mod views)
+    // so their resident_ion slots are never reclaimed before the consuming segment executes.
+    auto extend_lu = [&](const ggml_tensor* t, int u) {
+        if (!t) return;
+        use_cnt[t]++;
+        auto& lu = last_use_[t];
+        if (u > lu) lu = u;
+    };
+    for (const auto& s : segs) {
+        const int u = s.last_node_idx;
+        const ggml_tensor* seg_ins[] = {s.input, s.elem_b, s.concat_b, s.lin_residual, s.gres_residual,
+                                        s.adaln_scale, s.adaln_shift, s.gres_gate};
+        for (const ggml_tensor* t : seg_ins) extend_lu(t, u);
+        for (const auto& bi : s.batch_items) {
+            extend_lu(bi.input, u);
+            extend_lu(bi.pre_gres_residual, u);
+            extend_lu(bi.pre_gres_gate, u);
+            extend_lu(bi.adaln_scale, u);
+            extend_lu(bi.adaln_shift, u);
+            extend_lu(bi.post_gres_residual, u);
+            extend_lu(bi.post_gres_gate, u);
         }
     }
     // Compute per-node GGML byte ranges once so we can detect which nodes' output buffers

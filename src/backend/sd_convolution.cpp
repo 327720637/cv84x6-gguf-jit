@@ -573,8 +573,8 @@ bool SegmentRun::conv_transpose_1d() {
     const uint32_t L_in = static_cast<uint32_t>(seg.input->ne[0]);
     const uint32_t IC = static_cast<uint32_t>(seg.input->ne[1]);
     const uint32_t N = static_cast<uint32_t>(seg.input->ne[2]);
-    const uint32_t K = static_cast<uint32_t>(seg.weight->ne[0]);
-    const uint32_t OC = static_cast<uint32_t>(seg.weight->ne[1]);
+    const uint32_t K = seg.ct1d_weight_ic_koc ? seg.ct1d_kernel : static_cast<uint32_t>(seg.weight->ne[0]);
+    const uint32_t OC = seg.ct1d_weight_ic_koc ? seg.ct1d_oc : static_cast<uint32_t>(seg.weight->ne[1]);
     if (N != 1u || IC == 0 || OC == 0 || K == 0 || L_in == 0 || seg.ct1d_stride == 0) return false;
 
     uint64_t in_off = 0;
@@ -600,7 +600,7 @@ bool SegmentRun::conv_transpose_1d() {
 
     uint32_t oc_total_pad = 0, k_pad = 0;
     auto w_cw = st.get_or_pack_conv_transpose_1d_weight(*rt, seg.weight, K, OC, IC, cfg.stride, mmap,
-                                                        oc_total_pad, k_pad);
+                                                        oc_total_pad, k_pad, seg.ct1d_weight_ic_koc);
 
     const size_t out_elems = static_cast<size_t>(N) * OC * sp.L_out;
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
@@ -1049,10 +1049,21 @@ bool SegmentRun::resnet() {
     uint64_t soff = 0;
     cfg.offset_in = in_rem;
     cfg.offset_out = 0;
-    cfg.offset_h1 = soff; soff += align_up_sz(static_cast<size_t>(N) * IC * H * W * 2u, 256u);
-    cfg.offset_h2 = soff; soff += align_up_sz(out_elems * 2u, 256u);
-    cfg.offset_h3 = soff; soff += align_up_sz(out_elems * 2u, 256u);
-    cfg.offset_skip = soff; soff += align_up_sz(out_elems * 2u, 256u);
+    const size_t h1_sz = align_up_sz(static_cast<size_t>(N) * IC * H * W * 2u, 256u);
+    const size_t out_sz = align_up_sz(out_elems * 2u, 256u);
+    cfg.offset_h1 = soff; soff += h1_sz;
+    cfg.offset_h2 = soff; soff += out_sz;
+    // h1 is dead once Conv1 produces h2; reuse h1's slot for h3 when h1 >= out_sz!
+    if (h1_sz >= out_sz) {
+        cfg.offset_h3 = cfg.offset_h1;
+    } else {
+        cfg.offset_h3 = soff; soff += out_sz;
+    }
+    if (cfg.has_shortcut) {
+        cfg.offset_skip = soff; soff += out_sz;
+    } else {
+        cfg.offset_skip = 0;
+    }
     const uint64_t off_nhwc_in = soff; soff += std::max(sp1.nhwc_in_bytes, sp2.nhwc_in_bytes);
     const uint64_t off_im2col = soff; soff += std::max(sp1.im2col_bytes, sp2.im2col_bytes);
     const uint64_t off_nhwc_out = soff; soff += std::max(sp1.nhwc_out_bytes, sp2.nhwc_out_bytes);

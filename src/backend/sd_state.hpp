@@ -116,6 +116,45 @@ struct SdRuntimeState {
     SdProfile prof;
     bool profile_enabled = false;
 #ifdef CV84X6_ENABLE_BMLIB
+    struct CachedGraphPlan {
+        struct NodeSig {
+            const ggml_tensor* ptr = nullptr;
+            int32_t op = 0;
+            int32_t type = 0;
+            int32_t flags = 0;
+            int64_t ne[4] = {0, 0, 0, 0};
+            size_t nb[4] = {0, 0, 0, 0};
+            const ggml_tensor* src[4] = {nullptr, nullptr, nullptr, nullptr};
+            const ggml_tensor* view_src = nullptr;
+            size_t view_offs = 0;
+            ggml_backend_buffer_t buffer = nullptr;
+            void* data = nullptr;
+            int32_t op_params[4] = {0, 0, 0, 0};
+            bool operator==(const NodeSig& o) const noexcept {
+                return ptr == o.ptr && op == o.op && type == o.type && flags == o.flags &&
+                       ne[0] == o.ne[0] && ne[1] == o.ne[1] && ne[2] == o.ne[2] && ne[3] == o.ne[3] &&
+                       nb[0] == o.nb[0] && nb[1] == o.nb[1] && nb[2] == o.nb[2] && nb[3] == o.nb[3] &&
+                       src[0] == o.src[0] && src[1] == o.src[1] && src[2] == o.src[2] && src[3] == o.src[3] &&
+                       view_src == o.view_src && view_offs == o.view_offs &&
+                       buffer == o.buffer && data == o.data &&
+                       op_params[0] == o.op_params[0] && op_params[1] == o.op_params[1] &&
+                       op_params[2] == o.op_params[2] && op_params[3] == o.op_params[3];
+            }
+        };
+        uint64_t sig_hash = 0;
+        std::vector<NodeSig> sigs;
+        bool matched = false;
+        std::vector<SdGraphSegment> segs;
+        std::vector<int> owner;
+        bool has_liveness = false;
+        std::unordered_map<const ggml_tensor*, int> last_use;
+        std::unordered_map<const ggml_tensor*, uint8_t> is_sink;
+        size_t init_res_bytes = 0;
+    };
+
+    std::mutex graph_plan_mutex;
+    std::deque<std::shared_ptr<CachedGraphPlan>> graph_plan_cache;
+
     std::unordered_map<uint64_t, detail::StaticProgram> prog_cache;
     std::deque<uint64_t> prog_lru;
     IonBuffer act_ion;      // Reusable scratch ION (im2col / nhwc / kv_scratch / fused mid)
@@ -171,7 +210,8 @@ struct SdRuntimeState {
     CachedWeight get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml_tensor* w,
                                                       uint32_t K, uint32_t OC, uint32_t IC,
                                                       uint32_t stride, bool mmap,
-                                                      uint32_t& out_oc_total_pad, uint32_t& out_k_pad);
+                                                      uint32_t& out_oc_total_pad, uint32_t& out_k_pad,
+                                                      bool ic_koc_layout = false);
     CachedWeight get_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w, uint32_t N,
                                          uint32_t K, bool mmap, uint32_t& out_n_pad,
                                          uint32_t& out_k_pad);

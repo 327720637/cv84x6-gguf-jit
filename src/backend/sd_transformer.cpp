@@ -22,10 +22,16 @@ bool SegmentRun::adaln() {
     const uint64_t in_rem = in_off & 255ULL;
 
     // Check if scale (and optional shift) are already resident BF16 in resident_ion!
+    // When strided per-token views are unwrapped, ensure base is resident in BF16 (uploaded once, reused by all slices).
     uint64_t sc_res_off = 0, sh_res_off = 0;
     size_t sc_res_el = 0, sh_res_el = 0;
-    const bool sc_is_res = pool.lookup_resident_bf16(seg.adaln_scale, sc_res_off, sc_res_el);
-    const bool sh_is_res = (!seg.adaln_shift) || pool.lookup_resident_bf16(seg.adaln_shift, sh_res_off, sh_res_el);
+    const bool strided_mod = (seg.adaln_mod_row_stride > 0u);
+    const bool sc_is_res = strided_mod ? pool.ensure_input_bf16(seg.adaln_scale, sc_res_off, sc_res_el)
+                                       : pool.lookup_resident_bf16(seg.adaln_scale, sc_res_off, sc_res_el);
+    const bool sh_is_res = (!seg.adaln_shift) ||
+                           (strided_mod ? pool.ensure_input_bf16(seg.adaln_shift, sh_res_off, sh_res_el)
+                                        : pool.lookup_resident_bf16(seg.adaln_shift, sh_res_off, sh_res_el));
+    if (strided_mod && (!sc_is_res || !sh_is_res)) return false;
     const bool mod_resident = sc_is_res && sh_is_res;
 
     AdaLnZeroConfig cfg;
@@ -37,8 +43,9 @@ bool SegmentRun::adaln() {
     cfg.has_bias = (!seg.adaln_rms && seg.adaln_norm_b != nullptr);
     cfg.has_scale = true;
     cfg.has_shift = (seg.adaln_shift != nullptr);
-    cfg.per_token_mod = (T == 1u && ggml_nrows(seg.adaln_scale) == M && M > 1u);
+    cfg.per_token_mod = strided_mod || (T == 1u && ggml_nrows(seg.adaln_scale) == M && M > 1u);
     cfg.mod_is_fp32 = !mod_resident;
+    cfg.mod_row_stride = seg.adaln_mod_row_stride;
     cfg.tag_input = kTagSdIn;
     cfg.tag_output = kTagSdOut;
     cfg.tag_weight = kTagSdAux;
@@ -53,12 +60,14 @@ bool SegmentRun::adaln() {
 
     uint64_t mod_base = 0, mod_rem = 0, sh_base = 0, sh_rem = 0;
     if (mod_resident) {
-        mod_base = sc_res_off & ~255ULL;
-        mod_rem = sc_res_off & 255ULL;
+        const uint64_t sc_eff = sc_res_off + seg.adaln_scale_elem_off * sizeof(uint16_t);
+        mod_base = sc_eff & ~255ULL;
+        mod_rem = sc_eff & 255ULL;
         cfg.offset_scale = mod_rem;
         if (cfg.has_shift) {
-            sh_base = sh_res_off & ~255ULL;
-            sh_rem = sh_res_off & 255ULL;
+            const uint64_t sh_eff = sh_res_off + seg.adaln_shift_elem_off * sizeof(uint16_t);
+            sh_base = sh_eff & ~255ULL;
+            sh_rem = sh_eff & 255ULL;
             cfg.offset_shift = sh_rem;
         }
     }
@@ -134,6 +143,7 @@ bool SegmentRun::adaln() {
                         (cfg.per_token_mod ? 16ULL : 0ULL) | (mod_resident ? 32ULL : 0ULL) |
                         (in_rem << 8) | (mod_rem << 16) | (sh_rem << 24);
     pk = hash_mix(pk, fl);
+    if (cfg.mod_row_stride > 0u) pk = hash_mix(pk, cfg.mod_row_stride);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (T == 1u) {
@@ -185,13 +195,17 @@ bool SegmentRun::gated_residual() {
 
     uint64_t g_res_off = 0;
     size_t g_res_el = 0;
-    const bool gate_resident = pool.lookup_resident_bf16(seg.gres_gate, g_res_off, g_res_el);
+    const bool strided_gate = (seg.gres_gate_row_stride > 0u);
+    const bool gate_resident = strided_gate ? pool.ensure_input_bf16(seg.gres_gate, g_res_off, g_res_el)
+                                            : pool.lookup_resident_bf16(seg.gres_gate, g_res_off, g_res_el);
+    if (strided_gate && !gate_resident) return false;
 
     GatedResidualConfig cfg;
     cfg.M = M_frame;
     cfg.hidden = H;
-    cfg.per_token_gate = (T == 1u && ggml_nrows(seg.gres_gate) == M && M > 1u);
+    cfg.per_token_gate = strided_gate || (T == 1u && ggml_nrows(seg.gres_gate) == M && M > 1u);
     cfg.gate_is_fp32 = !gate_resident;
+    cfg.gate_row_stride = seg.gres_gate_row_stride;
     cfg.apply_tanh = seg.gres_tanh;
     cfg.tag_residual = kTagSdIn2;
     cfg.tag_x = kTagSdIn;
@@ -204,8 +218,9 @@ bool SegmentRun::gated_residual() {
 
     uint64_t g_base = 0, g_rem = 0, gate_aux_dev_addr = 0;
     if (gate_resident) {
-        g_base = g_res_off & ~255ULL;
-        g_rem = g_res_off & 255ULL;
+        const uint64_t g_eff = g_res_off + seg.gres_gate_elem_off * sizeof(uint16_t);
+        g_base = g_eff & ~255ULL;
+        g_rem = g_eff & 255ULL;
         cfg.offset_gate = g_rem;
     } else {
         const size_t g_elems = cfg.per_token_gate ? elems : (static_cast<size_t>(T) * H);
@@ -225,6 +240,7 @@ bool SegmentRun::gated_residual() {
     pk = hash_mix(pk, (static_cast<uint64_t>(T) << 32) |
                           (cfg.per_token_gate ? 1ULL : 0ULL) | (cfg.apply_tanh ? 2ULL : 0ULL) |
                           (gate_resident ? 4ULL : 0ULL) | (x_rem << 8) | (r_rem << 16) | (g_rem << 24));
+    if (cfg.gate_row_stride > 0u) pk = hash_mix(pk, cfg.gate_row_stride);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (T == 1u) {
@@ -596,7 +612,7 @@ bool SegmentRun::attention() {
                                   (cfg.has_qk_norm_weight ? 16ULL : 0ULL) |
                                   (is_per_head_mask ? 32ULL : 0ULL));
             pk = hash_mix(pk, qb_rem | (kb_rem << 8) | (vb_rem << 16) | (ob_rem << 24) |
-                                  (static_cast<uint64_t>(q0) << 32));
+                                  (cfg.apply_rope ? (static_cast<uint64_t>(q0) << 32) : 0ULL));
             pk = hash_mix(pk, off_k_scratch ^ (off_v_scratch << 1));
 
             auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {

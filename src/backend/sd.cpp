@@ -1,12 +1,16 @@
 #include "sd.hpp"
 #include "sd_state.hpp"
 #include "sd_resident.hpp"
+#ifdef CV84X6_ENABLE_BMLIB
+#include "sd_npu.hpp"
+#endif
 #include "common.hpp"
 #include "context.hpp"
 #include "fallback.hpp"
 
 #include <chrono>
 #include <cstdio>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <unordered_set>
@@ -104,7 +108,7 @@ void release_state(BackendContext& ctx) {
             "FusedLinearResidual", "FusedAdaLnLinear", "FusedLinearNormGatedRes",
             "FusedNormLinear", "FusedNormLinearGlu", "FusedLinearGatedRes",
             "FusedAdaLnLinearGlu", "BatchedLinear2D", "BatchedMlpBlock", "FusedViTBlock",
-            "FusedCfgDitBlock", "FusedNormMlpRes", "RelPosSelfAttn",
+            "FusedCfgDitBlock", "FusedPostLnEncoderBlock", "FusedAdaLnMlpStack", "FusedNormMlpRes", "RelPosSelfAttn",
             "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D", "FusedConv3D",
         };
         const auto& p = doomed->prof;
@@ -149,18 +153,90 @@ void release_state(BackendContext& ctx) {
 bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
     if (env_flag("CV84X6_NO_SD_FUSION")) return false;
     const auto t_plan0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    std::vector<SdGraphSegment> segs;
-    if (!plan_diffusion_2d_segments(cgraph, segs)) return false;
-
     auto& st = get_state(ctx);
     st.profile_enabled = ctx.profile;
+
+    const int n_nodes = ggml_graph_n_nodes(cgraph);
+#ifdef CV84X6_ENABLE_BMLIB
+    std::shared_ptr<SdRuntimeState::CachedGraphPlan> cached_plan;
+    {
+        std::vector<SdRuntimeState::CachedGraphPlan::NodeSig> sigs;
+        sigs.resize(static_cast<size_t>(std::max(0, n_nodes)));
+        uint64_t sh = hash_mix(0x69A90001ULL, static_cast<uint64_t>(n_nodes));
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor* nd = ggml_graph_node(cgraph, i);
+            auto& s = sigs[static_cast<size_t>(i)];
+            s.ptr = nd;
+            s.op = static_cast<int32_t>(nd->op);
+            s.type = static_cast<int32_t>(nd->type);
+            s.flags = nd->flags;
+            for (int d = 0; d < 4; ++d) {
+                s.ne[d] = nd->ne[d];
+                s.nb[d] = nd->nb[d];
+                s.src[d] = nd->src[d];
+            }
+            s.view_src = nd->view_src;
+            s.view_offs = nd->view_offs;
+            s.buffer = nd->buffer;
+            s.data = nd->data;
+            std::memcpy(s.op_params, nd->op_params, sizeof(s.op_params));
+            sh = hash_mix(sh, reinterpret_cast<uintptr_t>(nd));
+            sh = hash_mix(sh, (static_cast<uint64_t>(static_cast<uint32_t>(s.op)) << 32) |
+                                  static_cast<uint32_t>(s.flags));
+            sh = hash_mix(sh, static_cast<uint64_t>(s.ne[0]) ^ (static_cast<uint64_t>(s.ne[1]) << 17) ^
+                                  reinterpret_cast<uintptr_t>(s.data));
+        }
+        {
+            std::lock_guard<std::mutex> lk(st.graph_plan_mutex);
+            for (auto it = st.graph_plan_cache.begin(); it != st.graph_plan_cache.end(); ++it) {
+                if ((*it)->sig_hash == sh && (*it)->sigs == sigs) {
+                    cached_plan = *it;
+                    if (it != st.graph_plan_cache.begin()) {
+                        st.graph_plan_cache.erase(it);
+                        st.graph_plan_cache.push_front(cached_plan);
+                    }
+                    break;
+                }
+            }
+        }
+        if (!cached_plan) {
+            auto plan = std::make_shared<SdRuntimeState::CachedGraphPlan>();
+            plan->sig_hash = sh;
+            plan->sigs = std::move(sigs);
+            plan->matched = plan_diffusion_2d_segments(cgraph, plan->segs);
+            if (plan->matched) {
+                plan->owner.assign(static_cast<size_t>(n_nodes), -1);
+                for (size_t s = 0; s < plan->segs.size(); ++s) {
+                    for (int idx : plan->segs[s].owned_nodes) {
+                        if (idx >= 0 && idx < n_nodes) plan->owner[static_cast<size_t>(idx)] = static_cast<int>(s);
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(st.graph_plan_mutex);
+                st.graph_plan_cache.push_front(plan);
+                constexpr size_t kMaxCachedGraphPlans = 8u;
+                while (st.graph_plan_cache.size() > kMaxCachedGraphPlans) {
+                    st.graph_plan_cache.pop_back();
+                }
+            }
+            cached_plan = std::move(plan);
+        }
+    }
+    if (!cached_plan->matched) return false;
+    const auto& segs = cached_plan->segs;
+    const auto& owner = cached_plan->owner;
+#else
+    std::vector<SdGraphSegment> segs;
+    if (!plan_diffusion_2d_segments(cgraph, segs)) return false;
+#endif
+
     if (ctx.profile) {
         st.prof.plan_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_plan0).count());
     }
     st.stats.graphs_matched++;
 
-    const int n_nodes = ggml_graph_n_nodes(cgraph);
     if (ctx.debug && st.stats.graphs_matched <= 4) {
         std::fprintf(stderr, "[cv84x6-sd] matched diffusion/2D graph: segments=%zu n_nodes=%d\n",
                      segs.size(), n_nodes);
@@ -180,18 +256,11 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
     out_status = GGML_STATUS_SUCCESS;
     return true;
 #else
-    std::vector<int> owner(static_cast<size_t>(n_nodes), -1);
-    for (size_t s = 0; s < segs.size(); ++s) {
-        for (int idx : segs[s].owned_nodes) {
-            if (idx >= 0 && idx < n_nodes) owner[static_cast<size_t>(idx)] = static_cast<int>(s);
-        }
-    }
-
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return false;
     AsyncScopeGuard async_guard(*rt);
     const auto t_live0 = ctx.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    ResidentBf16Pool pool(*rt, st, cgraph, owner, segs, ctx.opt_mmap_ion);
+    ResidentBf16Pool pool(*rt, st, cgraph, owner, segs, ctx.opt_mmap_ion, cached_plan.get());
     if (ctx.profile) {
         st.prof.liveness_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_live0).count());

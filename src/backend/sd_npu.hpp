@@ -67,6 +67,8 @@ struct SegmentRun {
     bool batched_mlp_block();
     bool fused_vit_block();
     bool fused_cfg_dit_block();
+    bool fused_post_ln_encoder_block();
+    bool fused_adaln_mlp_stack();
     bool fused_norm_mlp_res();
     bool relpos_self_attn();
 };

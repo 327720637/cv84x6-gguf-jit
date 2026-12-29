@@ -319,6 +319,252 @@ void SegmentPlanner::match_conv_transpose_1d(int i, const ggml_tensor* n) {
     claim(seg, owned);
 }
 
+void SegmentPlanner::match_expanded_conv_transpose_1d(int i, const ggml_tensor* n) {
+    // Pure-topological expanded 1D transposed convolution (matmul + K strided ACCs):
+    //   x ([L_in, IC]) -> [RESHAPE] -> TRANSPOSE -> CONT -> MUL_MAT(W [IC, OC*K], xt)
+    //   -> RESHAPE([K, OC, L_in]) -> PERMUTE(2,0,1,3) -> CONT ([OC, L_in, K])
+    //   -> K x (VIEW([OC, L_in]) + ACC into REPEAT(0.0, [OC, L_full]))
+    //   -> TRANSPOSE -> CONT ([L_full, OC]) [+ optional VIEW slice] [+ optional ADD(bias)]
+    if (n->op != GGML_OP_MUL_MAT || !n->src[0] || !n->src[1] ||
+        n->type != GGML_TYPE_F32 || n->ne[2] != 1 || n->ne[3] != 1) {
+        return;
+    }
+    const ggml_tensor* w = n->src[0];
+    const ggml_tensor* xt = n->src[1];
+    if (w->op != GGML_OP_NONE || !is_static_weight_buf(w->buffer)) return;
+    if (w->type != GGML_TYPE_F32 && w->type != GGML_TYPE_F16 && w->type != GGML_TYPE_BF16) return;
+    if (w->ne[2] != 1 || w->ne[3] != 1 || xt->type != GGML_TYPE_F32 || xt->ne[2] != 1 || xt->ne[3] != 1) return;
+
+    const uint32_t IC = static_cast<uint32_t>(w->ne[0]);
+    const uint32_t OC_K = static_cast<uint32_t>(w->ne[1]);
+    const uint32_t L_in = static_cast<uint32_t>(xt->ne[1]);
+    if (IC == 0 || OC_K == 0 || L_in == 0 || xt->ne[0] != static_cast<int64_t>(IC)) return;
+
+    // 1. Trace input: x_in ([L_in, IC]) -> [RESHAPE] -> TRANSPOSE -> CONT -> xt
+    int xt_ci = -1, tr_in_i = -1;
+    if (!is_unclaimed_node(xt, xt_ci) || xt->op != GGML_OP_CONT || use_count(xt) != 1 || !xt->src[0]) return;
+    const ggml_tensor* tr_in = xt->src[0];
+    if (!is_unclaimed_node(tr_in, tr_in_i) || tr_in->op != GGML_OP_TRANSPOSE || use_count(tr_in) != 1 || !tr_in->src[0]) return;
+    std::vector<int> owned{xt_ci, tr_in_i, i};
+    const ggml_tensor* x_in = tr_in->src[0];
+    int xr_i = -1;
+    if (x_in->op == GGML_OP_RESHAPE && x_in->src[0] && is_unclaimed_node(x_in, xr_i) && use_count(x_in) == 1 &&
+        x_in->src[0]->ne[0] == static_cast<int64_t>(L_in) && x_in->src[0]->ne[1] == static_cast<int64_t>(IC) &&
+        x_in->src[0]->ne[2] == 1 && x_in->src[0]->ne[3] == 1) {
+        owned.push_back(xr_i);
+        x_in = x_in->src[0];
+    }
+    if (!x_in || x_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(x_in) ||
+        x_in->ne[0] != static_cast<int64_t>(L_in) || x_in->ne[1] != static_cast<int64_t>(IC) ||
+        x_in->ne[2] != 1 || x_in->ne[3] != 1) {
+        return;
+    }
+
+    // 2. Forward: MUL_MAT -> RESHAPE([K, OC, L_in]) -> PERMUTE(2,0,1,3) -> CONT([OC, L_in, K])
+    const int r3_i = find_single_consumer(n, i);
+    if (r3_i < 0) return;
+    const ggml_tensor* r3 = ggml_graph_node(cgraph, r3_i);
+    if (r3->op != GGML_OP_RESHAPE || r3->ne[3] != 1 || r3->ne[2] != static_cast<int64_t>(L_in)) return;
+    const uint32_t K = static_cast<uint32_t>(r3->ne[0]);
+    const uint32_t OC = static_cast<uint32_t>(r3->ne[1]);
+    if (K < 2u || K > 64u || OC == 0 || K * OC != OC_K) return;
+
+    const int pm_i = find_single_consumer(r3, r3_i);
+    if (pm_i < 0) return;
+    const ggml_tensor* pm = ggml_graph_node(cgraph, pm_i);
+    if (pm->op != GGML_OP_PERMUTE ||
+        op_param_i32(pm, 0) != 2 || op_param_i32(pm, 1) != 0 ||
+        op_param_i32(pm, 2) != 1 || op_param_i32(pm, 3) != 3) {
+        return;
+    }
+    const int ct_i = find_single_consumer(pm, pm_i);
+    if (ct_i < 0) return;
+    const ggml_tensor* ct = ggml_graph_node(cgraph, ct_i);
+    if (ct->op != GGML_OP_CONT || use_count(ct) != static_cast<int>(K) ||
+        ct->ne[0] != static_cast<int64_t>(OC) || ct->ne[1] != static_cast<int64_t>(L_in) ||
+        ct->ne[2] != static_cast<int64_t>(K) || ct->ne[3] != 1) {
+        return;
+    }
+    owned.push_back(r3_i);
+    owned.push_back(pm_i);
+    owned.push_back(ct_i);
+
+    // 3. Match K x (VIEW([OC, L_in], off=kk*OC*L_in*4) -> ACC(prev, view, stride*OC*4, ..., kk*OC*4))
+    auto cit = consumers.find(ct);
+    if (cit == consumers.end() || cit->second.size() != static_cast<size_t>(K)) return;
+
+    std::vector<int> view_by_k(K, -1);
+    std::vector<int> acc_by_k(K, -1);
+    const size_t slice_bytes = static_cast<size_t>(OC) * L_in * sizeof(float);
+    for (int vi : cit->second) {
+        if (claimed[static_cast<size_t>(vi)]) return;
+        const ggml_tensor* v = ggml_graph_node(cgraph, vi);
+        if (v->op != GGML_OP_VIEW || use_count(v) != 1 ||
+            v->ne[0] != static_cast<int64_t>(OC) || v->ne[1] != static_cast<int64_t>(L_in) ||
+            v->ne[2] != 1 || v->ne[3] != 1 || v->nb[1] != static_cast<size_t>(OC) * sizeof(float)) {
+            return;
+        }
+        size_t rel_off = 0;
+        std::memcpy(&rel_off, v->op_params, sizeof(rel_off));
+        if ((rel_off % slice_bytes) != 0) return;
+        const uint32_t kk = static_cast<uint32_t>(rel_off / slice_bytes);
+        if (kk >= K || view_by_k[kk] >= 0) return;
+        const int ai = find_single_consumer(v, vi);
+        if (ai < 0) return;
+        const ggml_tensor* acc = ggml_graph_node(cgraph, ai);
+        if (acc->op != GGML_OP_ACC || acc->src[1] != v || !acc->src[0]) return;
+        view_by_k[kk] = vi;
+        acc_by_k[kk] = ai;
+    }
+
+    uint32_t stride = 0;
+    uint32_t L_full = 0;
+    const ggml_tensor* prev_acc = nullptr;
+    for (uint32_t kk = 0; kk < K; ++kk) {
+        if (view_by_k[kk] < 0 || acc_by_k[kk] < 0) return;
+        const ggml_tensor* acc = ggml_graph_node(cgraph, acc_by_k[kk]);
+        if (kk == 0) {
+            const ggml_tensor* zrep = acc->src[0];
+            if (zrep->op != GGML_OP_REPEAT || !zrep->src[0] || ggml_nelements(zrep->src[0]) != 1 ||
+                zrep->src[0]->op != GGML_OP_NONE || !zrep->src[0]->data ||
+                zrep->src[0]->type != GGML_TYPE_F32 ||
+                zrep->ne[0] != static_cast<int64_t>(OC) || zrep->ne[2] != 1 || zrep->ne[3] != 1) {
+                return;
+            }
+            float zv = 1.0f;
+            if (zrep->src[0]->buffer) {
+                ggml_backend_tensor_get(zrep->src[0], &zv, 0, sizeof(float));
+            } else {
+                std::memcpy(&zv, zrep->src[0]->data, sizeof(float));
+            }
+            if (zv != 0.0f) return;
+            L_full = static_cast<uint32_t>(zrep->ne[1]);
+            int zrep_i = -1;
+            if (is_unclaimed_node(zrep, zrep_i) && use_count(zrep) == 1) owned.push_back(zrep_i);
+        } else {
+            if (acc->src[0] != prev_acc) return;
+        }
+        if (kk + 1u < K && use_count(acc) != 1) return;
+        const uint32_t nb1 = static_cast<uint32_t>(op_param_i32(acc, 0));
+        const uint32_t acc_off = static_cast<uint32_t>(op_param_i32(acc, 3));
+        const uint32_t row_bytes = OC * static_cast<uint32_t>(sizeof(float));
+        if ((nb1 % row_bytes) != 0 || acc_off != kk * row_bytes) return;
+        const uint32_t st_k = nb1 / row_bytes;
+        if (st_k < 1u || st_k > 16u) return;
+        if (kk == 0) stride = st_k;
+        else if (st_k != stride) return;
+        if (acc->ne[0] != static_cast<int64_t>(OC) || acc->ne[1] != static_cast<int64_t>(L_full) ||
+            acc->ne[2] != 1 || acc->ne[3] != 1) {
+            return;
+        }
+        owned.push_back(view_by_k[kk]);
+        owned.push_back(acc_by_k[kk]);
+        prev_acc = acc;
+    }
+    if (stride == 0 || L_full != (L_in - 1u) * stride + K) return;
+
+    // 4. Final ACC -> TRANSPOSE([L_full, OC]) -> CONT([L_full, OC])
+    const int last_acc_i = acc_by_k[K - 1u];
+    const int tr_out_i = find_single_consumer(prev_acc, last_acc_i);
+    if (tr_out_i < 0) return;
+    const ggml_tensor* tr_out = ggml_graph_node(cgraph, tr_out_i);
+    if (tr_out->op != GGML_OP_TRANSPOSE || tr_out->ne[0] != static_cast<int64_t>(L_full) ||
+        tr_out->ne[1] != static_cast<int64_t>(OC) || tr_out->ne[2] != 1 || tr_out->ne[3] != 1) {
+        return;
+    }
+    const int ct_out_i = find_single_consumer(tr_out, tr_out_i);
+    if (ct_out_i < 0) return;
+    const ggml_tensor* ct_out = ggml_graph_node(cgraph, ct_out_i);
+    if (ct_out->op != GGML_OP_CONT) return;
+    owned.push_back(tr_out_i);
+    owned.push_back(ct_out_i);
+
+    const ggml_tensor* cur = ct_out;
+    int cur_idx = ct_out_i;
+    uint32_t crop_left = 0, crop_right = 0;
+
+    // 5. Optional symmetric/asymmetric slice along dim 0: VIEW(cur, off=crop_left*4) -> CONT
+    const int sl_v_idx = find_single_consumer(cur, cur_idx);
+    if (sl_v_idx >= 0) {
+        const ggml_tensor* v = ggml_graph_node(cgraph, sl_v_idx);
+        if (v->op == GGML_OP_VIEW && v->src[0] == cur && v->type == GGML_TYPE_F32 &&
+            v->ne[1] == cur->ne[1] && v->ne[2] == 1 && v->ne[3] == 1 && v->ne[0] < cur->ne[0]) {
+            size_t rel_bytes = 0;
+            std::memcpy(&rel_bytes, v->op_params, sizeof(rel_bytes));
+            if ((rel_bytes % sizeof(float)) == 0) {
+                const uint32_t cl = static_cast<uint32_t>(rel_bytes / sizeof(float));
+                if (cl + static_cast<uint32_t>(v->ne[0]) <= static_cast<uint32_t>(cur->ne[0])) {
+                    const uint32_t cr = static_cast<uint32_t>(cur->ne[0]) - cl - static_cast<uint32_t>(v->ne[0]);
+                    const int c_idx = find_single_consumer(v, sl_v_idx);
+                    if (c_idx >= 0 && ggml_graph_node(cgraph, c_idx)->op == GGML_OP_CONT) {
+                        crop_left = cl;
+                        crop_right = cr;
+                        owned.push_back(sl_v_idx);
+                        owned.push_back(c_idx);
+                        cur = ggml_graph_node(cgraph, c_idx);
+                        cur_idx = c_idx;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Optional + ADD(cur, bias [1, OC, 1, 1])
+    const ggml_tensor* bias = nullptr;
+    const int badd_idx = find_single_consumer(cur, cur_idx);
+    if (badd_idx >= 0) {
+        const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
+        if (badd->op == GGML_OP_ADD && (badd->src[0] == cur || badd->src[1] == cur)) {
+            const ggml_tensor* b_arg = (badd->src[0] == cur) ? badd->src[1] : badd->src[0];
+            if (b_arg && b_arg->type == GGML_TYPE_F32 && b_arg->ne[1] == static_cast<int64_t>(OC) &&
+                b_arg->ne[2] == 1 && b_arg->ne[3] == 1) {
+                std::vector<int> b_owned;
+                const ggml_tensor* bp = b_arg;
+                if (bp->op == GGML_OP_REPEAT && bp->src[0] && bp->ne[0] == cur->ne[0]) {
+                    int ridx = -1;
+                    if (is_unclaimed_node(bp, ridx) && use_count(bp) == 1) b_owned.push_back(ridx);
+                    bp = bp->src[0];
+                }
+                if (bp && bp->ne[0] == 1 && bp->ne[1] == static_cast<int64_t>(OC) &&
+                    bp->ne[2] == 1 && bp->ne[3] == 1) {
+                    for (int depth = 0; depth < 3 && bp; ++depth) {
+                        int pidx = -1;
+                        if ((bp->op == GGML_OP_CONT || bp->op == GGML_OP_RESHAPE || bp->op == GGML_OP_VIEW) &&
+                            bp->src[0]) {
+                            if (is_unclaimed_node(bp, pidx) && use_count(bp) == 1) b_owned.push_back(pidx);
+                            bp = bp->src[0];
+                        } else {
+                            break;
+                        }
+                    }
+                    if (bp && bp->op == GGML_OP_NONE && is_static_weight_buf(bp->buffer) &&
+                        ggml_nelements(bp) == static_cast<int64_t>(OC)) {
+                        bias = bp;
+                        owned.insert(owned.end(), b_owned.begin(), b_owned.end());
+                        owned.push_back(badd_idx);
+                        cur = badd;
+                        cur_idx = badd_idx;
+                    }
+                }
+            }
+        }
+    }
+
+    SdGraphSegment seg;
+    seg.kind = SdGraphSegment::Kind::ConvTranspose1D;
+    seg.input = x_in;
+    seg.output = cur;
+    seg.weight = w;
+    seg.bias = bias;
+    seg.ct1d_stride = stride;
+    seg.ct1d_crop_left = crop_left;
+    seg.ct1d_crop_right = crop_right;
+    seg.ct1d_weight_ic_koc = true;
+    seg.ct1d_kernel = K;
+    seg.ct1d_oc = OC;
+    claim(seg, owned);
+}
+
 void SegmentPlanner::match_activation_or_snake_1d(int i, const ggml_tensor* sin_n) {
     if (sin_n->op != GGML_OP_SIN || !sin_n->src[0] || sin_n->type != GGML_TYPE_F32) return;
     if (sin_n->ne[2] < 1 || sin_n->ne[3] != 1 || sin_n->ne[0] < 1 || sin_n->ne[1] < 1) return;
@@ -1153,6 +1399,34 @@ void SegmentPlanner::match_conv(int i, const ggml_tensor* n) {
                     owned1d.push_back(maybe_rc);
                     c_cur = ggml_graph_node(cgraph, maybe_rc);
                     c_cur_idx = maybe_rc;
+                }
+                // If immediately transposed back to NCL [OL, OC, N] (PERMUTE(1,0,2,3) [+ CONT]),
+                // absorb it so AudioConv1D outputs NCL directly (zero extra transpose + enables NCL bias fusion!).
+                const int maybe_perm = find_single_consumer(c_cur, c_cur_idx);
+                if (maybe_perm >= 0) {
+                    const ggml_tensor* perm = ggml_graph_node(cgraph, maybe_perm);
+                    if (perm->op == GGML_OP_PERMUTE &&
+                        op_param_i32(perm, 0) == 1 && op_param_i32(perm, 1) == 0 &&
+                        op_param_i32(perm, 2) == 2 && op_param_i32(perm, 3) == 3 &&
+                        perm->ne[0] == static_cast<int64_t>(OL) &&
+                        perm->ne[1] == static_cast<int64_t>(OC) &&
+                        perm->ne[2] == static_cast<int64_t>(N) && perm->ne[3] == 1) {
+                        const int maybe_pc = find_single_consumer(perm, maybe_perm);
+                        if (maybe_pc >= 0 && ggml_graph_node(cgraph, maybe_pc)->op == GGML_OP_CONT) {
+                            owned1d.push_back(maybe_perm);
+                            owned1d.push_back(maybe_pc);
+                            c_cur = ggml_graph_node(cgraph, maybe_pc);
+                            c_cur_idx = maybe_pc;
+                            output_is_nlc = false;
+                            matched_perm_cont = true;
+                        } else if (ggml_is_contiguous(perm)) {
+                            owned1d.push_back(maybe_perm);
+                            c_cur = perm;
+                            c_cur_idx = maybe_perm;
+                            output_is_nlc = false;
+                            matched_perm_cont = true;
+                        }
+                    }
                 }
             } else {
                 const int perm_idx = find_single_consumer(r3, r3_idx);
@@ -2043,6 +2317,83 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
                 }
             }
 
+            uint32_t mod_row_stride = 0;
+            uint64_t sc_elem_off = 0, sh_elem_off = 0;
+            if (mod_frames == 1u) {
+                const uint32_t M_rows = static_cast<uint32_t>(ggml_nrows(n->src[0]));
+                const uint32_t H_cols = static_cast<uint32_t>(n->src[0]->ne[0]);
+                auto unwrap_strided_mod = [&](const ggml_tensor* t, const ggml_tensor*& out_base,
+                                              uint32_t& out_stride, uint64_t& out_off,
+                                              std::vector<int>& extra_owned) -> bool {
+                    if (!t || t->type != GGML_TYPE_F32 || ggml_is_contiguous(t)) return false;
+                    const ggml_tensor* vw = t;
+                    int perm_i = -1;
+                    if (t->op == GGML_OP_PERMUTE && t->src[0] &&
+                        op_param_i32(t, 0) == 0 && op_param_i32(t, 1) == 2 &&
+                        op_param_i32(t, 2) == 1 && op_param_i32(t, 3) == 3 &&
+                        t->ne[0] == static_cast<int64_t>(H_cols) &&
+                        t->ne[1] == static_cast<int64_t>(M_rows) &&
+                        t->ne[2] == 1 && t->ne[3] == 1) {
+                        if (is_unclaimed_node(t, perm_i) && use_count(t) == 1) extra_owned.push_back(perm_i);
+                        vw = t->src[0];
+                    }
+                    if (!vw || vw->op != GGML_OP_VIEW || !vw->src[0] || vw->nb[0] != sizeof(float)) return false;
+                    size_t row_stride_b = 0;
+                    if (vw->ne[0] == static_cast<int64_t>(H_cols) && vw->ne[1] == 1 &&
+                        vw->ne[2] == static_cast<int64_t>(M_rows) && vw->ne[3] == 1) {
+                        row_stride_b = vw->nb[2];
+                    } else if (vw->ne[0] == static_cast<int64_t>(H_cols) &&
+                               vw->ne[1] == static_cast<int64_t>(M_rows) &&
+                               vw->ne[2] == 1 && vw->ne[3] == 1) {
+                        row_stride_b = vw->nb[1];
+                    } else {
+                        return false;
+                    }
+                    if ((row_stride_b % sizeof(float)) != 0) return false;
+                    const uint32_t st_el = static_cast<uint32_t>(row_stride_b / sizeof(float));
+                    if (st_el < H_cols) return false;
+                    size_t rel_off_b = 0;
+                    std::memcpy(&rel_off_b, vw->op_params, sizeof(rel_off_b));
+                    if ((rel_off_b % sizeof(float)) != 0) return false;
+                    const uint64_t off_el = static_cast<uint64_t>(rel_off_b / sizeof(float));
+                    const ggml_tensor* base = vw->src[0];
+                    for (int d = 0; d < 4 && base && base->op == GGML_OP_RESHAPE && base->src[0]; ++d) {
+                        base = base->src[0];
+                    }
+                    if (!base || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) return false;
+                    if (off_el + static_cast<uint64_t>(M_rows - 1u) * st_el + H_cols >
+                        static_cast<uint64_t>(ggml_nelements(base))) {
+                        return false;
+                    }
+                    int vw_i = -1;
+                    if (is_unclaimed_node(vw, vw_i) && use_count(vw) == 1) extra_owned.push_back(vw_i);
+                    out_base = base;
+                    out_stride = st_el;
+                    out_off = off_el;
+                    return true;
+                };
+                const ggml_tensor *sc_base = nullptr, *sh_base = nullptr;
+                uint32_t sc_st = 0, sh_st = 0;
+                uint64_t sc_off = 0, sh_off = 0;
+                std::vector<int> mod_owned;
+                if (M_rows > 1u && unwrap_strided_mod(scale_t, sc_base, sc_st, sc_off, mod_owned)) {
+                    if (!shift_t) {
+                        scale_t = sc_base;
+                        mod_row_stride = sc_st;
+                        sc_elem_off = sc_off;
+                        owned.insert(owned.end(), mod_owned.begin(), mod_owned.end());
+                    } else if (unwrap_strided_mod(shift_t, sh_base, sh_st, sh_off, mod_owned) &&
+                               sh_st == sc_st) {
+                        scale_t = sc_base;
+                        shift_t = sh_base;
+                        mod_row_stride = sc_st;
+                        sc_elem_off = sc_off;
+                        sh_elem_off = sh_off;
+                        owned.insert(owned.end(), mod_owned.begin(), mod_owned.end());
+                    }
+                }
+            }
+
             SdGraphSegment seg;
             seg.kind = SdGraphSegment::Kind::AdaLNZero;
             seg.input = n->src[0];
@@ -2055,6 +2406,9 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
             seg.adaln_scale = scale_t;
             seg.adaln_shift = shift_t;
             seg.adaln_mod_frames = mod_frames;
+            seg.adaln_mod_row_stride = mod_row_stride;
+            seg.adaln_scale_elem_off = sc_elem_off;
+            seg.adaln_shift_elem_off = sh_elem_off;
             claim(seg, owned);
         };
 
@@ -2237,6 +2591,61 @@ void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
                             owned.push_back(tidx);
                             raw_gate = raw_gate->src[0];
                         }
+                        uint32_t gate_row_stride = 0;
+                        uint64_t gate_elem_off = 0;
+                        if (mod_frames == 1u && raw_gate && !ggml_is_contiguous(raw_gate) &&
+                            raw_gate->type == GGML_TYPE_F32) {
+                            const uint32_t M_rows = static_cast<uint32_t>(ggml_nrows(x_t));
+                            const uint32_t H_cols = static_cast<uint32_t>(x_t->ne[0]);
+                            const ggml_tensor* vw = raw_gate;
+                            std::vector<int> g_owned;
+                            int perm_i = -1;
+                            if (raw_gate->op == GGML_OP_PERMUTE && raw_gate->src[0] &&
+                                op_param_i32(raw_gate, 0) == 0 && op_param_i32(raw_gate, 1) == 2 &&
+                                op_param_i32(raw_gate, 2) == 1 && op_param_i32(raw_gate, 3) == 3 &&
+                                raw_gate->ne[0] == static_cast<int64_t>(H_cols) &&
+                                raw_gate->ne[1] == static_cast<int64_t>(M_rows) &&
+                                raw_gate->ne[2] == 1 && raw_gate->ne[3] == 1) {
+                                if (is_unclaimed_node(raw_gate, perm_i) && use_count(raw_gate) == 1) {
+                                    g_owned.push_back(perm_i);
+                                }
+                                vw = raw_gate->src[0];
+                            }
+                            if (M_rows > 1u && vw && vw->op == GGML_OP_VIEW && vw->src[0] &&
+                                vw->nb[0] == sizeof(float)) {
+                                size_t row_stride_b = 0;
+                                if (vw->ne[0] == static_cast<int64_t>(H_cols) && vw->ne[1] == 1 &&
+                                    vw->ne[2] == static_cast<int64_t>(M_rows) && vw->ne[3] == 1) {
+                                    row_stride_b = vw->nb[2];
+                                } else if (vw->ne[0] == static_cast<int64_t>(H_cols) &&
+                                           vw->ne[1] == static_cast<int64_t>(M_rows) &&
+                                           vw->ne[2] == 1 && vw->ne[3] == 1) {
+                                    row_stride_b = vw->nb[1];
+                                }
+                                size_t rel_off_b = 0;
+                                std::memcpy(&rel_off_b, vw->op_params, sizeof(rel_off_b));
+                                if (row_stride_b > 0 && (row_stride_b % sizeof(float)) == 0 &&
+                                    (rel_off_b % sizeof(float)) == 0) {
+                                    const uint32_t st_el = static_cast<uint32_t>(row_stride_b / sizeof(float));
+                                    const uint64_t off_el = static_cast<uint64_t>(rel_off_b / sizeof(float));
+                                    const ggml_tensor* base = vw->src[0];
+                                    for (int d = 0; d < 4 && base && base->op == GGML_OP_RESHAPE && base->src[0]; ++d) {
+                                        base = base->src[0];
+                                    }
+                                    if (st_el >= H_cols && base && base->type == GGML_TYPE_F32 &&
+                                        ggml_is_contiguous(base) &&
+                                        off_el + static_cast<uint64_t>(M_rows - 1u) * st_el + H_cols <=
+                                            static_cast<uint64_t>(ggml_nelements(base))) {
+                                        int vw_i = -1;
+                                        if (is_unclaimed_node(vw, vw_i) && use_count(vw) == 1) g_owned.push_back(vw_i);
+                                        raw_gate = base;
+                                        gate_row_stride = st_el;
+                                        gate_elem_off = off_el;
+                                        owned.insert(owned.end(), g_owned.begin(), g_owned.end());
+                                    }
+                                }
+                            }
+                        }
                         SdGraphSegment seg;
                         seg.kind = SdGraphSegment::Kind::GatedResidual;
                         seg.input = x_t;
@@ -2245,6 +2654,8 @@ void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
                         seg.gres_gate = raw_gate;
                         seg.gres_tanh = use_tanh;
                         seg.gres_mod_frames = mod_frames;
+                        seg.gres_gate_row_stride = gate_row_stride;
+                        seg.gres_gate_elem_off = gate_elem_off;
                         claim(seg, owned);
                     }
                 }
@@ -2278,7 +2689,7 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
                                n->src[0]->type == GGML_TYPE_F16 ||
                                n->src[0]->type == GGML_TYPE_F32) &&
                               (K % 16u) == 0 && K >= 16u;
-        if ((is_dq2 || is_dense) && (M >= 4u || (static_cast<uint64_t>(N_out) * K >= 262144ULL))) {
+        if ((is_dq2 || is_dense) && (M >= 4u || (static_cast<uint64_t>(N_out) * K >= 16384ULL))) {
             std::vector<int> owned = {i};
             if (n->src[0] != w_leaf) {
                 int wr_idx = -1;
@@ -2365,11 +2776,138 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
 }
 
 void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
-    if ((n->op != GGML_OP_NORM && n->op != GGML_OP_RMS_NORM) || !n->src[0] ||
-        n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(n->src[0]) || n->ne[0] < 64 || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 2) {
+    // Also match decomposed LayerNorm:
+    //   DIV(SUB(x, m0), SQRT(ADD(MEAN(MUL(d, d)), eps))) [+ optional * gamma + beta]
+    // where m0 = MEAN(x), d = SUB(x, m1) with m1 = MEAN(x) (or m1 == m0).
+    if (n->op == GGML_OP_DIV) {
+        if (!n->src[0] || !n->src[1] || n->type != GGML_TYPE_F32 ||
+            n->ne[0] < 64 || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 1) {
+            return;
+        }
+        const ggml_tensor* num = n->src[0];
+        const ggml_tensor* den = n->src[1];
+        int num_i = -1, den_i = -1;
+        if (!is_unclaimed_node(num, num_i) || !is_unclaimed_node(den, den_i) ||
+            num->op != GGML_OP_SUB || den->op != GGML_OP_SQRT ||
+            use_count(num) != 1 || use_count(den) != 1 ||
+            !num->src[0] || !num->src[1] || !den->src[0]) {
+            return;
+        }
+        const ggml_tensor* x = num->src[0];
+        const ggml_tensor* m0 = num->src[1];
+        if (!x || x->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_are_same_shape(x, n)) return;
+        int m0_i = -1;
+        if (!is_unclaimed_node(m0, m0_i) || m0->op != GGML_OP_MEAN || m0->src[0] != x ||
+            m0->ne[0] != 1 || ggml_nrows(m0) != ggml_nrows(x)) {
+            return;
+        }
+        const ggml_tensor* vadd = den->src[0];
+        int vadd_i = -1;
+        if (!is_unclaimed_node(vadd, vadd_i) || vadd->op != GGML_OP_ADD || use_count(vadd) != 1 ||
+            !vadd->src[0] || !vadd->src[1]) {
+            return;
+        }
+        const ggml_tensor* vmean = nullptr;
+        const ggml_tensor* eps_t = nullptr;
+        if (vadd->src[0]->op == GGML_OP_MEAN && ggml_nelements(vadd->src[1]) == 1) {
+            vmean = vadd->src[0]; eps_t = vadd->src[1];
+        } else if (vadd->src[1]->op == GGML_OP_MEAN && ggml_nelements(vadd->src[0]) == 1) {
+            vmean = vadd->src[1]; eps_t = vadd->src[0];
+        } else {
+            return;
+        }
+        const ggml_tensor* eps_leaf = peel_reshape_view(eps_t);
+        if (!eps_leaf || eps_leaf->op != GGML_OP_NONE || eps_leaf->type != GGML_TYPE_F32 ||
+            !eps_leaf->buffer || !is_static_weight_buf(eps_leaf->buffer)) {
+            return;
+        }
+        float eps = 1e-6f;
+        ggml_backend_tensor_get(eps_leaf, &eps, 0, sizeof(float));
+        if (!(eps > 0.0f && eps < 1.0f)) return;
+
+        int vmean_i = -1, sq_i = -1;
+        if (!is_unclaimed_node(vmean, vmean_i) || use_count(vmean) != 1 || !vmean->src[0]) return;
+        const ggml_tensor* sq = vmean->src[0];
+        if (!is_unclaimed_node(sq, sq_i) || sq->op != GGML_OP_MUL || use_count(sq) != 1 ||
+            !sq->src[0] || sq->src[0] != sq->src[1]) {
+            return;
+        }
+        const ggml_tensor* d = sq->src[0];
+        std::vector<int> owned{i, num_i, den_i, m0_i, vadd_i, vmean_i, sq_i};
+        if (d == num) {
+            // Reuses same SUB(x, m0) — use_count(num) would have been 3, so handled only if distinct
+            return;
+        }
+        int d_i = -1;
+        if (!is_unclaimed_node(d, d_i) || d->op != GGML_OP_SUB || use_count(d) != 2 ||
+            d->src[0] != x || !d->src[1]) {
+            return;
+        }
+        owned.push_back(d_i);
+        const ggml_tensor* m1 = d->src[1];
+        if (m1 != m0) {
+            int m1_i = -1;
+            if (!is_unclaimed_node(m1, m1_i) || m1->op != GGML_OP_MEAN || m1->src[0] != x ||
+                use_count(m1) != 1 || m1->ne[0] != 1 || ggml_nrows(m1) != ggml_nrows(x) ||
+                use_count(m0) != 1) {
+                return;
+            }
+            owned.push_back(m1_i);
+        } else if (use_count(m0) != 2) {
+            return;
+        }
+        if (eps_t != eps_leaf) {
+            int er_i = -1;
+            if (is_unclaimed_node(eps_t, er_i) && use_count(eps_t) == 1) owned.push_back(er_i);
+        }
+        const bool single_row = (ggml_nrows(n) == 1);
+        const ggml_tensor* cur = n;
+        int cur_idx = i;
+        const ggml_tensor* nw = nullptr;
+        const ggml_tensor* nb = nullptr;
+        int m_idx = find_single_consumer(cur, cur_idx);
+        if (m_idx >= 0) {
+            const ggml_tensor* mn = ggml_graph_node(cgraph, m_idx);
+            if (mn->op == GGML_OP_MUL && mn->src[0] == cur && mn->src[1] &&
+                mn->src[1]->ne[0] == n->ne[0] && ggml_nrows(mn->src[1]) == 1 &&
+                mn->src[1]->type == GGML_TYPE_F32 &&
+                (!single_row || mn->src[1]->op == GGML_OP_NONE)) {
+                nw = mn->src[1];
+                owned.push_back(m_idx);
+                cur = mn;
+                cur_idx = m_idx;
+                int a_idx = find_single_consumer(cur, cur_idx);
+                if (a_idx >= 0) {
+                    const ggml_tensor* an = ggml_graph_node(cgraph, a_idx);
+                    if (an->op == GGML_OP_ADD && an->src[0] == cur && an->src[1] &&
+                        an->src[1]->ne[0] == n->ne[0] && ggml_nrows(an->src[1]) == 1 &&
+                        an->src[1]->type == GGML_TYPE_F32 &&
+                        (!single_row || an->src[1]->op == GGML_OP_NONE)) {
+                        nb = an->src[1];
+                        owned.push_back(a_idx);
+                        cur = an;
+                    }
+                }
+            }
+        }
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::Norm2D;
+        seg.input = x;
+        seg.output = cur;
+        seg.norm_rms = false;
+        seg.eps = eps;
+        seg.norm_w = nw;
+        seg.norm_b = nb;
+        claim(seg, owned);
         return;
     }
+
+    if ((n->op != GGML_OP_NORM && n->op != GGML_OP_RMS_NORM) || !n->src[0] ||
+        n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 ||
+        !ggml_is_contiguous(n->src[0]) || n->ne[0] < 64 || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 1) {
+        return;
+    }
+    const bool single_row = (ggml_nrows(n) == 1);
     const bool is_rms = (n->op == GGML_OP_RMS_NORM);
     std::vector<int> owned{i};
     const ggml_tensor* cur = n;
@@ -2382,7 +2920,8 @@ void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
         const ggml_tensor* mn = ggml_graph_node(cgraph, m_idx);
         if (mn->op == GGML_OP_MUL && mn->src[0] == cur && mn->src[1] &&
             mn->src[1]->ne[0] == n->ne[0] && ggml_nrows(mn->src[1]) == 1 &&
-            mn->src[1]->type == GGML_TYPE_F32) {
+            mn->src[1]->type == GGML_TYPE_F32 &&
+            (!single_row || mn->src[1]->op == GGML_OP_NONE)) {
             nw = mn->src[1];
             owned.push_back(m_idx);
             cur = mn;
@@ -2393,7 +2932,8 @@ void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
                     const ggml_tensor* an = ggml_graph_node(cgraph, a_idx);
                     if (an->op == GGML_OP_ADD && an->src[0] == cur && an->src[1] &&
                         an->src[1]->ne[0] == n->ne[0] && ggml_nrows(an->src[1]) == 1 &&
-                        an->src[1]->type == GGML_TYPE_F32) {
+                        an->src[1]->type == GGML_TYPE_F32 &&
+                        (!single_row || an->src[1]->op == GGML_OP_NONE)) {
                         nb = an->src[1];
                         owned.push_back(a_idx);
                         cur = an;
@@ -2453,7 +2993,87 @@ void SegmentPlanner::match_glu(int i, const ggml_tensor* n) {
     claim(seg, owned);
 }
 
+namespace {
+
+bool try_parse_2d_strided_view(const ggml_tensor* v, const ggml_tensor*& out_base,
+                               uint32_t& out_rows, uint32_t& out_cols,
+                               uint32_t& out_stride, uint64_t& out_elem_off) {
+    if (!v || v->type != GGML_TYPE_F32) return false;
+    if (v->op == GGML_OP_PERMUTE && v->src[0] &&
+        op_param_i32(v, 0) == 0 && op_param_i32(v, 1) == 2 &&
+        op_param_i32(v, 2) == 1 && op_param_i32(v, 3) == 3 &&
+        v->ne[2] == 1 && v->ne[3] == 1 &&
+        v->src[0]->ne[0] == v->ne[0] && v->src[0]->ne[1] == 1 &&
+        v->src[0]->ne[2] == v->ne[1] && v->src[0]->ne[3] == 1) {
+        v = v->src[0];
+    }
+    if (!v || v->op != GGML_OP_VIEW || v->type != GGML_TYPE_F32 || !v->src[0] ||
+        v->nb[0] != sizeof(float)) {
+        return false;
+    }
+    uint32_t cols = 0, rows = 0;
+    size_t row_stride_b = 0;
+    if (v->ne[2] == 1 && v->ne[3] == 1 && v->ne[1] >= 1) {
+        cols = static_cast<uint32_t>(v->ne[0]);
+        rows = static_cast<uint32_t>(v->ne[1]);
+        row_stride_b = v->nb[1];
+    } else if (v->ne[1] == 1 && v->ne[3] == 1 && v->ne[2] >= 1) {
+        cols = static_cast<uint32_t>(v->ne[0]);
+        rows = static_cast<uint32_t>(v->ne[2]);
+        row_stride_b = v->nb[2];
+    } else {
+        return false;
+    }
+    if (cols == 0 || cols > 65535u || rows == 0 || (row_stride_b % sizeof(float)) != 0) return false;
+    const uint32_t stride = static_cast<uint32_t>(row_stride_b / sizeof(float));
+    if (stride < cols) return false;
+    size_t rel_off_b = 0;
+    std::memcpy(&rel_off_b, v->op_params, sizeof(rel_off_b));
+    if ((rel_off_b % sizeof(float)) != 0) return false;
+    const uint64_t elem_off = static_cast<uint64_t>(rel_off_b / sizeof(float));
+
+    const ggml_tensor* base = v->src[0];
+    for (int d = 0; d < 4 && base && base->op == GGML_OP_RESHAPE && base->src[0]; ++d) {
+        base = base->src[0];
+    }
+    if (!base || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) return false;
+    const uint64_t base_elems = static_cast<uint64_t>(ggml_nelements(base));
+    if (elem_off + static_cast<uint64_t>(rows - 1u) * stride + cols > base_elems) return false;
+
+    out_base = base;
+    out_rows = rows;
+    out_cols = cols;
+    out_stride = stride;
+    out_elem_off = elem_off;
+    return true;
+}
+
+} // namespace
+
 void SegmentPlanner::match_layout_transform(int i, const ggml_tensor* n) {
+    if (n->op == GGML_OP_CONT && n->type == GGML_TYPE_F32 && n->src[0] &&
+        n->src[0]->op == GGML_OP_VIEW && ggml_nelements(n) >= 2048) {
+        const ggml_tensor* base = nullptr;
+        uint32_t rows = 0, cols = 0, stride = 0;
+        uint64_t elem_off = 0;
+        if (try_parse_2d_strided_view(n->src[0], base, rows, cols, stride, elem_off)) {
+            SdGraphSegment seg;
+            seg.kind = SdGraphSegment::Kind::LayoutTransform2D;
+            seg.lt_strided_copy = true;
+            seg.input = base;
+            seg.output = n;
+            seg.lt_n = 1u;
+            seg.lt_c = stride;
+            seg.lt_h = rows;
+            seg.lt_w = cols;
+            seg.lt_src_elem_off = elem_off;
+            std::vector<int> owned{i};
+            int vi = -1;
+            if (is_unclaimed_node(n->src[0], vi) && use_count(n->src[0]) == 1) owned.push_back(vi);
+            claim(seg, owned);
+        }
+        return;
+    }
     if (n->op != GGML_OP_PERMUTE || !n->src[0] || n->src[0]->type != GGML_TYPE_F32 ||
         !ggml_is_contiguous(n->src[0])) {
         return;
@@ -2532,24 +3152,48 @@ void SegmentPlanner::match_layout_transform(int i, const ggml_tensor* n) {
 void SegmentPlanner::match_concat(int i, const ggml_tensor* n) {
     if (n->op != GGML_OP_CONCAT || !n->src[0] || !n->src[1] ||
         n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 || n->src[1]->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(n->src[0]) || !ggml_is_contiguous(n->src[1]) ||
         ggml_nelements(n) < 256) {
         return;
     }
     const int32_t dim = op_param_i32(n, 0);
     const ggml_tensor* a = n->src[0];
     const ggml_tensor* b = n->src[1];
+    uint32_t a_stride = 0, b_stride = 0;
+    uint64_t a_off = 0, b_off = 0;
+    const uint32_t w1 = static_cast<uint32_t>(a->ne[0]);
+    const uint32_t w2 = static_cast<uint32_t>(b->ne[0]);
+    const uint32_t rows = static_cast<uint32_t>(ggml_nrows(a));
     if (dim == 0) {
         if (a->ne[1] != b->ne[1] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
-            a->ne[0] < 16 || b->ne[0] < 16 || a->ne[0] > 65535 || b->ne[0] > 65535) {
+            a->ne[0] < 1 || b->ne[0] < 1 || a->ne[0] > 65535 || b->ne[0] > 65535) {
             return;
         }
+        if (!ggml_is_contiguous(a)) {
+            const ggml_tensor* base = nullptr;
+            uint32_t vr = 0, vc = 0, vs = 0;
+            uint64_t vo = 0;
+            if (!try_parse_2d_strided_view(a, base, vr, vc, vs, vo) || vr != rows || vc != w1) return;
+            a = base;
+            a_stride = vs;
+            a_off = vo;
+        }
+        if (!ggml_is_contiguous(b)) {
+            const ggml_tensor* base = nullptr;
+            uint32_t vr = 0, vc = 0, vs = 0;
+            uint64_t vo = 0;
+            if (!try_parse_2d_strided_view(b, base, vr, vc, vs, vo) || vr != rows || vc != w2) return;
+            b = base;
+            b_stride = vs;
+            b_off = vo;
+        }
     } else if (dim == 1) {
+        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b)) return;
         if (a->ne[0] != b->ne[0] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
             a->ne[0] > 65535) {
             return;
         }
     } else if (dim == 2) {
+        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b)) return;
         if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || a->ne[3] != b->ne[3] ||
             a->ne[0] > 65535) {
             return;
@@ -2562,6 +3206,13 @@ void SegmentPlanner::match_concat(int i, const ggml_tensor* n) {
     seg.input = a;
     seg.concat_b = b;
     seg.concat_dim = dim;
+    seg.concat_rows = rows;
+    seg.concat_w1 = w1;
+    seg.concat_w2 = w2;
+    seg.concat_a_stride = a_stride;
+    seg.concat_a_elem_off = a_off;
+    seg.concat_b_stride = b_stride;
+    seg.concat_b_elem_off = b_off;
     seg.output = n;
     std::vector<int> owned{i};
     claim(seg, owned);
@@ -2658,19 +3309,117 @@ void SegmentPlanner::match_gated_head_mul(int i, const ggml_tensor* n) {
 
 void SegmentPlanner::match_elementwise(int i, const ggml_tensor* n) {
     if (n->type != GGML_TYPE_F32 || ggml_nelements(n) < 1024) return;
-    if ((n->op == GGML_OP_ADD || n->op == GGML_OP_MUL) && n->src[0] && n->src[1] &&
+    // Pure-topological broadcast ADD over repeated 3D modulation tables:
+    //   ADD(REPEAT(table [H, coeff, 1] -> [H, coeff, M]), [REPEAT(]t [H, coeff, M][)])
+    //   -> 1-launch NPU Elementwise2D(Add, b_row_bcast=true, M=M, N=H*coeff) so per-token
+    //   modulation tables stay 100% resident in resident_ion without CPU REPEAT/ADD round-trips!
+    if (n->op == GGML_OP_ADD && n->src[0] && n->src[1] &&
         n->src[0]->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32 &&
-        ggml_is_contiguous(n->src[0]) && ggml_is_contiguous(n->src[1])) {
+        n->ne[2] >= 2 && n->ne[3] == 1 && ggml_are_same_shape(n->src[0], n) &&
+        ggml_are_same_shape(n->src[1], n)) {
+        const uint32_t M_rep = static_cast<uint32_t>(n->ne[2]);
+        const uint64_t N_rep_64 = static_cast<uint64_t>(n->ne[0]) * static_cast<uint64_t>(n->ne[1]);
+        if (N_rep_64 >= 16u && N_rep_64 <= 65535u) {
+            const uint32_t N_rep = static_cast<uint32_t>(N_rep_64);
+            auto try_bcast_pair = [&](const ggml_tensor* rep_s, const ggml_tensor* tok_t) -> bool {
+                int rs_i = -1;
+                if (!is_unclaimed_node(rep_s, rs_i) || rep_s->op != GGML_OP_REPEAT ||
+                    use_count(rep_s) != 1 || !rep_s->src[0] || rep_s->src[0]->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(rep_s->src[0]) ||
+                    rep_s->src[0]->ne[0] != n->ne[0] || rep_s->src[0]->ne[1] != n->ne[1] ||
+                    rep_s->src[0]->ne[2] != 1 || rep_s->src[0]->ne[3] != 1) {
+                    return false;
+                }
+                std::vector<int> owned{i, rs_i};
+                const ggml_tensor* b_in = rep_s->src[0];
+                int br_i = -1;
+                if (b_in->op == GGML_OP_RESHAPE && b_in->src[0] && is_unclaimed_node(b_in, br_i) &&
+                    use_count(b_in) == 1 && b_in->src[0]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(b_in->src[0]) && ggml_nelements(b_in->src[0]) == static_cast<int64_t>(N_rep)) {
+                    owned.push_back(br_i);
+                    b_in = b_in->src[0];
+                }
+                const ggml_tensor* a_in = tok_t;
+                int rt_i = -1;
+                if (a_in->op == GGML_OP_REPEAT && a_in->src[0] && is_unclaimed_node(a_in, rt_i) &&
+                    use_count(a_in) == 1 && ggml_are_same_shape(a_in->src[0], a_in) &&
+                    a_in->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(a_in->src[0])) {
+                    owned.push_back(rt_i);
+                    a_in = a_in->src[0];
+                }
+                int ar_i = -1;
+                if (a_in->op == GGML_OP_RESHAPE && a_in->src[0] && is_unclaimed_node(a_in, ar_i) &&
+                    use_count(a_in) == 1 && a_in->src[0]->type == GGML_TYPE_F32 &&
+                    ggml_is_contiguous(a_in->src[0]) && ggml_nelements(a_in->src[0]) == ggml_nelements(n)) {
+                    owned.push_back(ar_i);
+                    a_in = a_in->src[0];
+                }
+                if (!ggml_is_contiguous(a_in) || ggml_nelements(a_in) != ggml_nelements(n)) return false;
+                SdGraphSegment seg;
+                seg.kind = SdGraphSegment::Kind::Elementwise2D;
+                seg.elem_kind = SdGraphSegment::ElemKind::Add;
+                seg.input = a_in;
+                seg.elem_b = b_in;
+                seg.elem_m = M_rep;
+                seg.elem_n = N_rep;
+                seg.output = n;
+                return claim(seg, owned);
+            };
+            if (try_bcast_pair(n->src[0], n->src[1]) || try_bcast_pair(n->src[1], n->src[0])) {
+                return;
+            }
+        }
+    }
+    if ((n->op == GGML_OP_ADD || n->op == GGML_OP_MUL || n->op == GGML_OP_SUB) && n->src[0] && n->src[1] &&
+        n->src[0]->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32) {
         const ggml_tensor* a = n->src[0];
         const ggml_tensor* b = n->src[1];
         const bool same_shape = ggml_are_same_shape(a, b);
         const bool b_row_bcast = (!same_shape && b->ne[0] == a->ne[0] && ggml_nrows(b) == 1 && ggml_nrows(a) >= 2);
         if (!same_shape && !b_row_bcast) return;
+        const uint32_t rows = static_cast<uint32_t>(ggml_nrows(a));
+        const uint32_t cols = static_cast<uint32_t>(a->ne[0]);
+        uint32_t a_stride = 0, b_stride = 0;
+        uint64_t a_off = 0, b_off = 0;
+        auto resolve_strided = [&](const ggml_tensor*& op_t, uint32_t& st, uint64_t& off) -> bool {
+            if (ggml_is_contiguous(op_t)) return true;
+            // Prefer an already-computed earlier CONT(op_t) (zero duplicate copy!)
+            if (auto cit = consumers.find(op_t); cit != consumers.end()) {
+                for (int ci : cit->second) {
+                    if (ci < i) {
+                        const ggml_tensor* cn = ggml_graph_node(cgraph, ci);
+                        if (cn->op == GGML_OP_CONT && cn->src[0] == op_t &&
+                            ggml_are_same_shape(cn, op_t) && ggml_is_contiguous(cn)) {
+                            op_t = cn;
+                            return true;
+                        }
+                    }
+                }
+            }
+            if (!same_shape) return false;
+            const ggml_tensor* base = nullptr;
+            uint32_t vr = 0, vc = 0, vs = 0;
+            uint64_t vo = 0;
+            if (!try_parse_2d_strided_view(op_t, base, vr, vc, vs, vo) || vr != rows || vc != cols) return false;
+            op_t = base;
+            st = vs;
+            off = vo;
+            return true;
+        };
+        if (!resolve_strided(a, a_stride, a_off) || !resolve_strided(b, b_stride, b_off)) return;
         SdGraphSegment seg;
         seg.kind = SdGraphSegment::Kind::Elementwise2D;
-        seg.elem_kind = (n->op == GGML_OP_ADD) ? SdGraphSegment::ElemKind::Add : SdGraphSegment::ElemKind::Mul;
+        seg.elem_kind = (n->op == GGML_OP_ADD) ? SdGraphSegment::ElemKind::Add
+                      : (n->op == GGML_OP_MUL) ? SdGraphSegment::ElemKind::Mul
+                                               : SdGraphSegment::ElemKind::Sub;
         seg.input = a;
         seg.elem_b = b;
+        seg.elem_m = rows;
+        seg.elem_n = cols;
+        seg.elem_a_stride = a_stride;
+        seg.elem_a_elem_off = a_off;
+        seg.elem_b_stride = b_stride;
+        seg.elem_b_elem_off = b_off;
         seg.output = n;
         std::vector<int> owned{i};
         claim(seg, owned);
@@ -2805,10 +3554,14 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
             case GGML_OP_RMS_NORM:        match_adaln(i, n); break;
             case GGML_OP_MUL:             match_gated_residual(i, n); break;
             case GGML_OP_MUL_MAT:
+                match_expanded_conv_transpose_1d(i, n);
+                if (!claimed[static_cast<size_t>(i)]) match_linear(i, n);
+                break;
 #ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
             case GGML_OP_MUL_MAT_PACK4:
+                match_linear(i, n);
+                break;
 #endif
-                                          match_linear(i, n); break;
             default: break;
         }
     }
@@ -2879,12 +3632,15 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
         const ggml_tensor* n = ggml_graph_node(cgraph, i);
         switch (n->op) {
             case GGML_OP_NORM:
-            case GGML_OP_RMS_NORM:   match_norm(i, n); break;
+            case GGML_OP_RMS_NORM:
+            case GGML_OP_DIV:        match_norm(i, n); break;
             case GGML_OP_GLU:        match_glu(i, n); break;
-            case GGML_OP_PERMUTE:    match_layout_transform(i, n); break;
+            case GGML_OP_PERMUTE:
+            case GGML_OP_CONT:       match_layout_transform(i, n); break;
             case GGML_OP_CONCAT:     match_concat(i, n); break;
             case GGML_OP_ADD:
             case GGML_OP_MUL:
+            case GGML_OP_SUB:
             case GGML_OP_SCALE:
             case GGML_OP_LEAKY_RELU:
             case GGML_OP_UNARY:      match_elementwise(i, n); break;

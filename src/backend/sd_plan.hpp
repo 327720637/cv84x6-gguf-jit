@@ -48,6 +48,8 @@ struct SdGraphSegment {
         BatchedMlpBlock,          // k>=2 independent [GatedRes->]AdaLN->Linear(W1)+GLU->Linear(W2)->GatedRes [+Concat]
         FusedViTBlock,            // Full ViT block: Norm1+QKV -> JointAttn -> Out+Gres1 -> Norm2+FC1+GLU -> FC2+Gres2 (1 launch!)
         FusedCfgDitBlock,         // Full AdaLN-Zero DiT block (B>=1 CFG): AdaLN+QKV+QKNorm+Attn+Gres -> [Conv1D+LN+Mish+Conv1D+Gres] -> AdaLN+MLP+Gres (1 launch!)
+        FusedPostLnEncoderBlock,  // Full Post-LN Encoder block: Q/K/V -> JointAttn(mask) -> OutProj+Res -> LN1 -> FC1+Act -> FC2+Res -> LN2 (1 launch!)
+        FusedAdaLnMlpStack,       // Stack of 1..K AdaLN-MLP ResBlocks sharing cond: (cond->W_ada->AdaLN->FC1+Act->FC2->GatedRes) x K (1 launch!)
         FusedNormMlpRes,          // Norm2D -> Linear(W1,+b1) -> UnaryAct -> Linear(W2,+b2) -> ResidualAdd (1 launch!)
         RelPosSelfAttn,           // Multi-head Transformer-XL relative-position self-attention (1 launch!)
         // P2 1D Audio VAE NPU primitives (zero CPU IM2COL/MUL_MAT/SIN/CONV_TRANSPOSE_1D)
@@ -66,6 +68,8 @@ struct SdGraphSegment {
         const ggml_tensor* pre_gres_residual = nullptr;
         const ggml_tensor* pre_gres_gate = nullptr;
         bool pre_gres_tanh = false;
+        uint32_t pre_gres_gate_row_stride = 0;
+        uint64_t pre_gres_gate_elem_off = 0;
         bool has_adaln = false;
         bool adaln_rms = false;
         float adaln_eps = 1e-6f;
@@ -73,10 +77,15 @@ struct SdGraphSegment {
         const ggml_tensor* adaln_norm_b = nullptr;
         const ggml_tensor* adaln_scale = nullptr;
         const ggml_tensor* adaln_shift = nullptr;
+        uint32_t adaln_mod_row_stride = 0;
+        uint64_t adaln_scale_elem_off = 0;
+        uint64_t adaln_shift_elem_off = 0;
         bool has_post_gres = false;
         const ggml_tensor* post_gres_residual = nullptr;
         const ggml_tensor* post_gres_gate = nullptr;
         bool post_gres_tanh = false;
+        uint32_t post_gres_gate_row_stride = 0;
+        uint64_t post_gres_gate_elem_off = 0;
     };
 
     Kind kind = Kind::Linear2D;
@@ -108,11 +117,16 @@ struct SdGraphSegment {
     const ggml_tensor* adaln_scale = nullptr;
     const ggml_tensor* adaln_shift = nullptr;
     uint32_t adaln_mod_frames = 1; // >1 when scale/shift are [H, 1, T, 1] per-frame broadcast
+    uint32_t adaln_mod_row_stride = 0; // >0 when scale/shift are strided per-token views of a base tensor
+    uint64_t adaln_scale_elem_off = 0;
+    uint64_t adaln_shift_elem_off = 0;
 
     const ggml_tensor* gres_residual = nullptr;
     const ggml_tensor* gres_gate = nullptr;
     bool gres_tanh = false;
     uint32_t gres_mod_frames = 1;  // >1 when gate is [H, 1, T, 1] per-frame broadcast
+    uint32_t gres_gate_row_stride = 0; // >0 when gate is a strided per-token view of a base tensor
+    uint64_t gres_gate_elem_off = 0;
 
     // JointAttention (supports raw head-major, direct token-major, or fused QKV+QKNorm+3DRoPE)
     const ggml_tensor* attn_q = nullptr;
@@ -154,8 +168,10 @@ struct SdGraphSegment {
     const ggml_tensor* attn_pe = nullptr; // [2, 2, rot_dim/2, S_pe] F32 leaf or computed tensor
     uint32_t attn_pe_tok_offset = 0;      // Starting token index into attn_pe
 
-    // MultiAxisRope (standalone 2D/3D PE RoPE or native GGML_OP_ROPE)
+    // MultiAxisRope (standalone 2D/3D PE RoPE, direct cos/sin interleaved RoPE, or native GGML_OP_ROPE)
     const ggml_tensor* rope_pe = nullptr;
+    const ggml_tensor* rope_cos = nullptr;
+    const ggml_tensor* rope_sin = nullptr;
     uint32_t rope_pe_tok_offset = 0;
     uint32_t rope_n_heads = 0;
     uint32_t rope_head_dim = 0;
@@ -183,14 +199,16 @@ struct SdGraphSegment {
     bool batch_concat_out = false;             // True when BatchedLinear2D/BatchedMlpBlock absorbs trailing Concat(dim=1)
     std::vector<BatchBranchSpec> batch_items;
 
-    // LayoutTransform2D (NCHW <-> NHWC)
+    // LayoutTransform2D (NCHW <-> NHWC, or 2D strided slice copy when lt_strided_copy=true)
     uint32_t lt_n = 1;
     uint32_t lt_c = 0;
     uint32_t lt_h = 0;
     uint32_t lt_w = 0;
     bool lt_nchw_to_nhwc = true;
+    bool lt_strided_copy = false;
+    uint64_t lt_src_elem_off = 0;
 
-    // Elementwise2D (Add / Mul / Scale / Unary)
+    // Elementwise2D (Add / Mul / Sub / Scale / Unary)
     enum class ElemKind : uint8_t {
         Add = 0,
         Mul = 1,
@@ -199,6 +217,7 @@ struct SdGraphSegment {
         Mish = 4,
         LeakyRelu = 5,
         Elu = 6,
+        Sub = 7,
     };
     ElemKind elem_kind = ElemKind::Add;
     const ggml_tensor* elem_b = nullptr;
@@ -212,10 +231,21 @@ struct SdGraphSegment {
     float elem_scale = 1.0f;
     float elem_bias = 0.0f;
     UnaryActKind elem_unary = UnaryActKind::Silu;
+    uint32_t elem_a_stride = 0;           // >0 when input is a 2D strided VIEW of base
+    uint64_t elem_a_elem_off = 0;
+    uint32_t elem_b_stride = 0;           // >0 when elem_b is a 2D strided VIEW of base
+    uint64_t elem_b_elem_off = 0;
 
     // Concat2D (dim=0 inner, dim=1 row/token, or dim=2 channel)
     const ggml_tensor* concat_b = nullptr;
     int32_t concat_dim = 2;
+    uint32_t concat_rows = 0;             // Explicit dim=0 shape when strided VIEW operands are used
+    uint32_t concat_w1 = 0;
+    uint32_t concat_w2 = 0;
+    uint32_t concat_a_stride = 0;
+    uint64_t concat_a_elem_off = 0;
+    uint32_t concat_b_stride = 0;
+    uint64_t concat_b_elem_off = 0;
 
     // FusedLinearResidual
     const ggml_tensor* lin_residual = nullptr;
@@ -248,6 +278,9 @@ struct SdGraphSegment {
     uint32_t ct1d_stride = 1;
     uint32_t ct1d_crop_left = 0;
     uint32_t ct1d_crop_right = 0;
+    bool ct1d_weight_ic_koc = false;
+    uint32_t ct1d_kernel = 0;
+    uint32_t ct1d_oc = 0;
     const ggml_tensor* snake_alpha = nullptr;
     const ggml_tensor* snake_beta = nullptr;
     bool snake_exp_params = true;
@@ -305,6 +338,41 @@ struct SdGraphSegment {
         const ggml_tensor* fc2_w = nullptr; const ggml_tensor* fc2_b = nullptr;
     };
     std::shared_ptr<CfgDitSpec> cfg_dit;
+
+    // FusedPostLnEncoderBlock (pure-topological Post-LN Transformer encoder block)
+    struct PostLnEncSpec {
+        const ggml_tensor* w_q = nullptr; const ggml_tensor* b_q = nullptr;
+        const ggml_tensor* w_k = nullptr; const ggml_tensor* b_k = nullptr;
+        const ggml_tensor* w_v = nullptr; const ggml_tensor* b_v = nullptr;
+        const ggml_tensor* w_proj = nullptr; const ggml_tensor* b_proj = nullptr;
+        bool norm1_rms = false;
+        float norm1_eps = 1e-12f;
+        const ggml_tensor* norm1_w = nullptr; const ggml_tensor* norm1_b = nullptr;
+        const ggml_tensor* fc1_w = nullptr; const ggml_tensor* fc1_b = nullptr;
+        UnaryActKind mlp_act = UnaryActKind::GeluErf;
+        const ggml_tensor* fc2_w = nullptr; const ggml_tensor* fc2_b = nullptr;
+        bool norm2_rms = false;
+        float norm2_eps = 1e-12f;
+        const ggml_tensor* norm2_w = nullptr; const ggml_tensor* norm2_b = nullptr;
+    };
+    std::shared_ptr<PostLnEncSpec> post_ln_enc;
+
+    // FusedAdaLnMlpStack (1..K chained AdaLN-Zero MLP ResBlocks sharing cond)
+    struct AdaLnMlpLayer {
+        const ggml_tensor* ada_w = nullptr; const ggml_tensor* ada_b = nullptr;
+        uint32_t shift_idx = 0, scale_idx = 1, gate_idx = 2;
+        bool norm_rms = false;
+        float norm_eps = 1e-6f;
+        const ggml_tensor* norm_w = nullptr; const ggml_tensor* norm_b = nullptr;
+        const ggml_tensor* fc1_w = nullptr; const ggml_tensor* fc1_b = nullptr;
+        UnaryActKind mlp_act = UnaryActKind::Silu;
+        const ggml_tensor* fc2_w = nullptr; const ggml_tensor* fc2_b = nullptr;
+    };
+    struct AdaLnMlpStackSpec {
+        const ggml_tensor* cond_in = nullptr;
+        std::vector<AdaLnMlpLayer> layers;
+    };
+    std::shared_ptr<AdaLnMlpStackSpec> adaln_mlp_stack;
 };
 
 bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>& out);
