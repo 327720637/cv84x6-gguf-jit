@@ -1,6 +1,7 @@
 #include "vision.hpp"
 #include "vision_request.hpp"
 #include "conversion.hpp"
+#include "half_pair.hpp"
 #include "tensor.hpp"
 #include "workers.hpp"
 #include "bf16_neon.hpp"
@@ -10,6 +11,114 @@
 #include <cstring>
 
 namespace cv84x6::backend {
+
+namespace {
+
+constexpr size_t kMaxVisionHalfPacks = 32u;
+
+uint64_t hash_vision_half_parts(const std::vector<HalfProjection>& parts) {
+    uint64_t h = 0x56495448414C4631ULL;
+    auto mix = [&](uint64_t v) {
+        h ^= v;
+        h *= 1099511628211ULL;
+    };
+    mix(parts.size());
+    for (const auto& p : parts) {
+        mix(p.source);
+        mix(p.dest);
+        mix((static_cast<uint64_t>(p.rows) << 32) | p.width);
+    }
+    return h;
+}
+
+} // namespace
+
+VisionHalfPackHandle pack_vision_half_cached(BufferContext& wbuf, BareRuntime& rt,
+                                             const std::vector<HalfProjection>& parts, bool mmap) {
+    if (parts.empty()) return {};
+    for (const auto& p : parts) {
+        if (!p.width || !p.rows || p.source > wbuf.size || (p.source % 2u) != 0 ||
+            uint64_t(p.rows) * p.width > (wbuf.size - p.source) / 2u ||
+            uint64_t(p.rows) * p.width > (SIZE_MAX - p.dest) / 2u) {
+            return {};
+        }
+    }
+    const size_t total_bytes = parts.back().end(/*pair=*/false);
+    if (total_bytes == 0) return {};
+
+    const uint64_t key = hash_vision_half_parts(parts);
+    bool overflow_fallback = false;
+    {
+        std::lock_guard<std::mutex> lk(wbuf.mu);
+        if (!wbuf.half_terms) {
+            wbuf.bf16_converted_weights.clear();
+            wbuf.half_terms = std::make_shared<IonBuffer>();
+        }
+        auto it = wbuf.bf16_converted_weights.find(key);
+        if (it != wbuf.bf16_converted_weights.end() && it->second.valid() &&
+            it->second.size() >= total_bytes) {
+            return {it->second.device_addr(), {}};
+        }
+        overflow_fallback = (wbuf.bf16_converted_weights.size() >= kMaxVisionHalfPacks);
+    }
+    if (overflow_fallback) {
+        auto packed = wbuf.pack_half(rt, parts, /*pair=*/false, mmap);
+        return {packed ? packed->device_addr() : 0ULL, std::move(packed)};
+    }
+
+    IonBuffer packed = rt.alloc_ion(total_bytes);
+    const auto* src = mmap ? static_cast<const uint16_t*>(wbuf.ion.map()) : nullptr;
+    auto* dst = mmap ? static_cast<uint16_t*>(packed.map()) : nullptr;
+    if (src && dst) {
+        if (parts.size() >= 4u) {
+            g_thread_pool().parallel_for(parts.size(), 1u, [&](size_t begin, size_t end) {
+                for (size_t i = begin; i < end; ++i) {
+                    const auto& p = parts[i];
+                    const uint64_t nbytes = uint64_t(p.rows) * p.width * sizeof(uint16_t);
+                    wbuf.ion.invalidate(p.source, nbytes);
+                    detail::round_half_weights(src + p.source / 2u, dst + p.dest / 2u,
+                                               size_t(p.rows) * p.width);
+                    packed.flush(p.dest, nbytes);
+                }
+            });
+        } else {
+            for (const auto& p : parts) {
+                const uint64_t nbytes = uint64_t(p.rows) * p.width * sizeof(uint16_t);
+                wbuf.ion.invalidate(p.source, nbytes);
+                g_thread_pool().parallel_for(p.rows, 32u, [&](size_t r0, size_t r1) {
+                    const size_t elem_off = r0 * p.width;
+                    const size_t elem_cnt = (r1 - r0) * p.width;
+                    detail::round_half_weights(src + p.source / 2u + elem_off,
+                                               dst + p.dest / 2u + elem_off, elem_cnt);
+                });
+                packed.flush(p.dest, nbytes);
+            }
+        }
+    } else {
+        std::vector<uint16_t> input, output;
+        for (const auto& p : parts) {
+            for (uint32_t start = 0; start < p.rows;) {
+                const uint32_t rows = std::min(p.rows - start, std::max(1u, 65536u / p.width));
+                const uint64_t off = uint64_t(start) * p.width * sizeof(uint16_t);
+                const size_t elems = size_t(rows) * p.width;
+                input.resize(elems);
+                output.resize(elems);
+                wbuf.ion.download(input.data(), elems * sizeof(uint16_t), p.source + off);
+                detail::round_half_weights(input.data(), output.data(), elems);
+                packed.upload(output.data(), elems * sizeof(uint16_t), p.dest + off);
+                start += rows;
+            }
+        }
+    }
+
+    std::lock_guard<std::mutex> lk(wbuf.mu);
+    if (!wbuf.half_terms) {
+        wbuf.bf16_converted_weights.clear();
+        wbuf.half_terms = std::make_shared<IonBuffer>();
+    }
+    auto [it, inserted] = wbuf.bf16_converted_weights.try_emplace(key, std::move(packed));
+    return {it->second.device_addr(), {}};
+}
 
 ggml_status execute_matched_vit_graph(BackendContext& ctx, const MatchedVitGraph& g) {
     const bool prof = ctx.profile;
@@ -194,8 +303,10 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
         if (g.std_bias && g.std_bias->buffer != ref_w->buffer) return false;
         if (g.std_scale && g.std_scale->buffer != ref_w->buffer) return false;
     }
-    if (!vit_parts.empty())
-        vit_pack = wbuf->pack_half(*rt, vit_parts, false, ctx.opt_mmap_ion);
+    if (!vit_parts.empty()) {
+        vit_pack = pack_vision_half_cached(*wbuf, *rt, vit_parts, ctx.opt_mmap_ion);
+        if (vit_pack.dev_addr == 0) return false;
+    }
     return true;
 }
 
@@ -511,8 +622,8 @@ ggml_status VitRequest::launch() {
     if (g.has_patch_embed) {
         req.inputs.push_back({patch_w_dev_addr, make_tagged_addr(16u, 0), 0});
     }
-    if (vit_pack) {
-        req.inputs.push_back({vit_pack->device_addr(), make_tagged_addr(17u, 0), 0});
+    if (vit_pack.dev_addr != 0) {
+        req.inputs.push_back({vit_pack.dev_addr, make_tagged_addr(17u, 0), 0});
     }
     if (conv_w_dev_addr != 0) {
         req.inputs.push_back({conv_w_dev_addr, make_tagged_addr(18u, 0), 0});

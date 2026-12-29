@@ -1,4 +1,5 @@
 #include "vision.hpp"
+#include "vision_request.hpp"
 #include "context.hpp"
 #include "conversion.hpp"
 #include "workers.hpp"
@@ -40,8 +41,11 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
         return true;
     };
     if (!add_proj(m.fc1_w) || !add_proj(m.fc2_w)) return GGML_STATUS_FAILED;
-    std::shared_ptr<IonBuffer> half_pack;
-    if (!parts.empty()) half_pack = wbuf->pack_half(*rt, parts, false, ctx.opt_mmap_ion);
+    VisionHalfPackHandle half_pack;
+    if (!parts.empty()) {
+        half_pack = pack_vision_half_cached(*wbuf, *rt, parts, ctx.opt_mmap_ion);
+        if (half_pack.dev_addr == 0) return GGML_STATUS_FAILED;
+    }
     auto w_tag = [](const ggml_tensor* t) -> uint8_t { return t->type == GGML_TYPE_F16 ? 17u : kTagLayerWeights; };
     auto w_off = [&](const ggml_tensor* t) -> uint64_t {
         const uint64_t src = wbuf->offset_of(t);
@@ -274,7 +278,7 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
     req.reset_keep_capacity();
     req.inputs.push_back({plan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-    if (half_pack) req.inputs.push_back({half_pack->device_addr(), make_tagged_addr(17u, 0), 0});
+    if (half_pack.dev_addr != 0) req.inputs.push_back({half_pack.dev_addr, make_tagged_addr(17u, 0), 0});
     req.outputs.push_back({plan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     plan->cmd.fill_request(req);
 
@@ -400,8 +404,11 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
     };
     if (!add_proj(r.q_w) || !add_proj(r.k_w) || !add_proj(r.v_w) || !add_proj(r.o_w)) return GGML_STATUS_FAILED;
     if (r.proj_w && !add_proj(r.proj_w)) return GGML_STATUS_FAILED;
-    std::shared_ptr<IonBuffer> half_pack;
-    if (!parts.empty()) half_pack = wbuf->pack_half(*rt, parts, false, ctx.opt_mmap_ion);
+    VisionHalfPackHandle half_pack;
+    if (!parts.empty()) {
+        half_pack = pack_vision_half_cached(*wbuf, *rt, parts, ctx.opt_mmap_ion);
+        if (half_pack.dev_addr == 0) return GGML_STATUS_FAILED;
+    }
     auto w_tag = [](const ggml_tensor* t) -> uint8_t { return t->type == GGML_TYPE_F16 ? 17u : kTagLayerWeights; };
     auto w_off = [&](const ggml_tensor* t) -> uint64_t {
         const uint64_t src = wbuf->offset_of(t);
@@ -697,7 +704,7 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
     req.inputs.push_back({plan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({plan->dyn_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-    if (half_pack) req.inputs.push_back({half_pack->device_addr(), make_tagged_addr(17u, 0), 0});
+    if (half_pack.dev_addr != 0) req.inputs.push_back({half_pack.dev_addr, make_tagged_addr(17u, 0), 0});
     req.outputs.push_back({plan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     plan->cmd.fill_request(req);
 
@@ -787,12 +794,13 @@ bool try_execute_bf16_matmul_npu(BackendContext& ctx, const ggml_tensor* node) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return false;
 
-    std::shared_ptr<IonBuffer> half_pack;
+    VisionHalfPackHandle half_pack;
     uint8_t w_tag = kTagLayerWeights;
     uint64_t w_off = wbuf->offset_of(w);
     if (w->type == GGML_TYPE_F16) {
         std::vector<HalfProjection> parts = {{w_off, 0ULL, N, K}};
-        half_pack = wbuf->pack_half(*rt, parts, false, ctx.opt_mmap_ion);
+        half_pack = pack_vision_half_cached(*wbuf, *rt, parts, ctx.opt_mmap_ion);
+        if (half_pack.dev_addr == 0) return false;
         w_tag = 17u;
         w_off = 0ULL;
     }
@@ -853,7 +861,7 @@ bool try_execute_bf16_matmul_npu(BackendContext& ctx, const ggml_tensor* node) {
     MultiFullnetRequest req;
     req.inputs.push_back({plan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-    if (half_pack) req.inputs.push_back({half_pack->device_addr(), make_tagged_addr(17u, 0), 0});
+    if (half_pack.dev_addr != 0) req.inputs.push_back({half_pack.dev_addr, make_tagged_addr(17u, 0), 0});
     req.outputs.push_back({plan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     plan->cmd.fill_request(req);
 

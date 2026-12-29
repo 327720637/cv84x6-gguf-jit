@@ -217,7 +217,9 @@ void NextTokenRows::prefill(bool need_h_nextn_all) {
             ctx.pending_hidden_bf16 = std::move(gathered);
         }
     }
-    if (g.has_output_norm && !g.has_lm_head && !need_h_nextn_all && g.n_outputs) {
+    const bool norm_is_output =
+        g.h_nextn_tensor != nullptr && (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT) != 0;
+    if (g.has_output_norm && (!g.has_lm_head || norm_is_output) && !need_h_nextn_all && g.n_outputs) {
         materialize_h_nextn_from_hidden_bf16(ctx.pending_hidden_bf16.data(), g.n_outputs);
     }
     if (!g.has_output_norm && !g.has_lm_head && g.final_hidden_tensor != nullptr) {

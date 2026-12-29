@@ -66,6 +66,9 @@ struct SegmentRun {
     bool batched_linear();
     bool batched_mlp_block();
     bool fused_vit_block();
+    bool fused_cfg_dit_block();
+    bool fused_norm_mlp_res();
+    bool relpos_self_attn();
 };
 
 } // namespace cv84x6::backend::sd_exec

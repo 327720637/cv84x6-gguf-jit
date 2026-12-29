@@ -102,6 +102,7 @@ struct SegmentPlanner {
     bool try_match_pe_rope(const ggml_tensor* reshape_out, PeRopeMatch& out,
                            bool allow_absorb_tok_major = true) const;
     void match_attention_fused(int i, const ggml_tensor* n);
+    void match_relpos_attention_fused(int i, const ggml_tensor* n);
     void match_manual_attention_fused(int i, const ggml_tensor* n);
     void match_standalone_rope(int i, const ggml_tensor* n);
     void match_gated_head_mul(int i, const ggml_tensor* n);

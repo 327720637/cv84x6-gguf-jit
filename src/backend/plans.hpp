@@ -48,6 +48,7 @@ struct CachedLlmPlan {
     std::vector<ProgramPtr> runs;
     std::vector<detail::LayerBindings::Bases> layer_bases;
     std::vector<HalfProjection> half_projections;
+    bool half_paired = true;
 
     // Keep one launch for decode and verification.
     // Submit prefill spans to the same ordered queue, bounding outstanding

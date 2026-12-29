@@ -1273,7 +1273,7 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         mm.offset_input = cfg.offset_norm_tmp;
         mm.tag_output = cfg.tag_logits;
         mm.offset_output = cfg.offset_logits;
-        mm.tag_weight = cfg.tag_head_weights;
+        mm.tag_weight = cfg.tag_lm_head_w ? cfg.tag_lm_head_w : cfg.tag_head_weights;
         mm.offset_weight = cfg.offset_lm_head_w;
         mm.emit_barriers = false;
         emit_bf16_matmul_4core(cmd, mm);
@@ -1290,7 +1290,7 @@ void emit_output_head_4core(MultiCoreCmdBuffer& cmd, const OutputHeadConfig& cfg
         mm.offset_input = cfg.offset_norm_tmp;
         mm.tag_output = cfg.tag_logits;
         mm.offset_output = cfg.offset_logits;
-        mm.tag_weight = cfg.tag_head_weights;
+        mm.tag_weight = cfg.tag_lm_head_w ? cfg.tag_lm_head_w : cfg.tag_head_weights;
         mm.offset_weight = cfg.offset_lm_head_w;
         mm.tag_scale_zp = cfg.tag_head_weights;
         mm.offset_scale_zp = cfg.offset_lm_head_q;

@@ -259,8 +259,10 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
         sd_exec::on_buffer_freed(buffer);
     }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        sd_exec::on_buffer_freed(buffer);
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->half_terms.reset();
+        ctx->bf16_converted_weights.clear();
     }
 #endif
     std::vector<uint8_t> zeros(std::min<size_t>(size, 4ULL * 1024ULL * 1024ULL), value);
@@ -382,9 +384,13 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
     const uint64_t base_off = ctx->offset_of(tensor);
 
 #ifdef CV84X6_ENABLE_BMLIB
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        sd_exec::on_buffer_freed(buffer);
+    }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && tensor->type == GGML_TYPE_F16) {
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->half_terms.reset();
+        ctx->bf16_converted_weights.clear();
     }
 #endif
     // Zero-requantization parallel repack for 2D & 3D quantized weights!
@@ -884,8 +890,10 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
         if (sctx->pending_logits.count(soff - (src->view_src ? src->view_offs : 0))) return false;
     }
     if (dst->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+        sd_exec::on_buffer_freed(dst->buffer);
         std::lock_guard<std::mutex> lk(dctx->mu);
         dctx->half_terms.reset();
+        dctx->bf16_converted_weights.clear();
     }
     if (cross_dev) {
         static DeviceLink g_cross_dev_link;
@@ -1029,6 +1037,7 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
         ctx->host_shadows.clear();
         ctx->pending_logits.clear();
         ctx->half_terms.reset();
+        ctx->bf16_converted_weights.clear();
         ctx->kv_positions.clear();
         if (ctx->gdn_conv4_shadow.valid()) {
             ctx->gdn_conv4_shadow.zero();

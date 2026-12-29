@@ -1,4 +1,7 @@
 #include "plans.hpp"
+#include "vision_request.hpp"
+
+#include <stdexcept>
 
 namespace cv84x6::backend {
 
@@ -113,11 +116,20 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
 
 size_t CachedLlmPlan::launch_prefill(BareRuntime& rt, MultiFullnetRequest& req, BufferContext& weights) const {
     std::shared_ptr<IonBuffer> packed;
+    VisionHalfPackHandle single_pack;
     if (!half_projections.empty()) {
-        // The embedding graph has no logits output. Reuse its reserved
-        // tag; even eight KV streams leave this address available.
-        packed = weights.pack_half(rt, half_projections, true, true);
-        req.inputs.push_back({packed->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        if (half_paired) {
+            // The embedding graph has no logits output. Reuse its reserved
+            // tag; even eight KV streams leave this address available.
+            packed = weights.pack_half(rt, half_projections, true, true);
+            req.inputs.push_back({packed->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        } else {
+            single_pack = pack_vision_half_cached(weights, rt, half_projections, true);
+            if (!single_pack.dev_addr) {
+                throw std::runtime_error("cv84x6-ggml: failed to pack F16 projections");
+            }
+            req.inputs.push_back({single_pack.dev_addr, make_tagged_addr(/*tag=*/16u, 0), 0});
+        }
     }
     if (runs.empty()) {
         cmd.fill_request(req);

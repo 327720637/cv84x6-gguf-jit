@@ -233,6 +233,9 @@ bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, ResidentBf1
         case SdGraphSegment::Kind::BatchedLinear2D: return run.batched_linear();
         case SdGraphSegment::Kind::BatchedMlpBlock: return run.batched_mlp_block();
         case SdGraphSegment::Kind::FusedViTBlock: return run.fused_vit_block();
+        case SdGraphSegment::Kind::FusedCfgDitBlock: return run.fused_cfg_dit_block();
+        case SdGraphSegment::Kind::FusedNormMlpRes: return run.fused_norm_mlp_res();
+        case SdGraphSegment::Kind::RelPosSelfAttn: return run.relpos_self_attn();
         case SdGraphSegment::Kind::AudioConv1D: return run.audio_conv1d();
         case SdGraphSegment::Kind::ConvTranspose1D: return run.conv_transpose_1d();
         case SdGraphSegment::Kind::Snake1D: return run.snake_1d();

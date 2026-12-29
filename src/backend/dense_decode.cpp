@@ -1,5 +1,6 @@
 #include "dense_request.hpp"
 #include "recurrent_move.hpp"
+#include "vision_request.hpp"
 
 #include <cstring>
 
@@ -270,6 +271,23 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
     req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     bind_recurrent(req);
+    VisionHalfPackHandle layer_half_pack;
+    VisionHalfPackHandle head_half_pack;
+    if (!plan->half_projections.empty()) {
+        layer_half_pack = pack_vision_half_cached(*wbuf0, *rt, plan->half_projections, ctx.opt_mmap_ion);
+        if (!layer_half_pack.dev_addr) return GGML_STATUS_FAILED;
+        req.inputs.push_back({layer_half_pack.dev_addr, make_tagged_addr(/*tag=*/16u, 0), 0});
+    }
+    if (has_head && g.lm_head_w != nullptr && g.lm_head_w->type == GGML_TYPE_F16) {
+        const std::vector<HalfProjection> head_part = {{
+            wbuf0->offset_of(g.lm_head_w), 0ULL,
+            static_cast<uint32_t>(g.lm_head_w->ne[1]),
+            static_cast<uint32_t>(g.lm_head_w->ne[0]),
+        }};
+        head_half_pack = pack_vision_half_cached(*wbuf0, *rt, head_part, ctx.opt_mmap_ion);
+        if (!head_half_pack.dev_addr) return GGML_STATUS_FAILED;
+        req.inputs.push_back({head_half_pack.dev_addr, make_tagged_addr(/*tag=*/19u, 0), 0});
+    }
     if (has_head) {
         req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     }

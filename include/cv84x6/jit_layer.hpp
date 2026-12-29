@@ -401,6 +401,7 @@ struct OutputHeadConfig {
     uint64_t offset_prev_ffn_post_norm_w = 0; // Optional F32 [hidden_size] (deferred TP post-AR norm)
 
     uint8_t tag_head_weights = kTagHeadWeights;
+    uint8_t tag_lm_head_w = 0;         // 0 = tag_head_weights; non-zero = separate packed lm_head weight tag
     uint64_t offset_output_norm_w = 0; // F32 [hidden_size]
     uint64_t offset_lm_head_w = 0;
     uint64_t offset_lm_head_q = 0;

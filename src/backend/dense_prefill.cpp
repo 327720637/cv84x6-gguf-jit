@@ -383,7 +383,7 @@ ggml_status DenseRequest::prefill_shared_kv() {
         }
 
         CachedLlmPlan* plan = nullptr;
-        if (single_contiguous && cur_M == chunk_cap) {
+        if (single_contiguous && (cur_M == chunk_cap || cur_M == 1u)) {
             auto it = ctx.prefill_plans.find(plan_key);
             if (it != ctx.prefill_plans.end()) {
                 plan = &it->second;

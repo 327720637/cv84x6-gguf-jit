@@ -35,6 +35,17 @@ inline constexpr uint32_t kVitSlotKB   = 16u;
 inline constexpr uint32_t kVitSlotVW   = 17u;
 inline constexpr uint32_t kVitSlotVB   = 18u;
 
+struct VisionHalfPackHandle {
+    uint64_t dev_addr = 0;
+    std::shared_ptr<IonBuffer> owned{};
+};
+
+// Persistent per-segment F16->BF16 weight pack cache stored on BufferContext.
+// Prevents single-slot pack_half thrashing when a multi-segment vision graph
+// alternates across disjoint F16 projection groups in the same weight buffer.
+VisionHalfPackHandle pack_vision_half_cached(BufferContext& wbuf, BareRuntime& rt,
+                                             const std::vector<HalfProjection>& parts, bool mmap);
+
 struct VitRequest {
     BackendContext& ctx;
     const MatchedVitGraph& g;
@@ -71,7 +82,7 @@ struct VitRequest {
     std::vector<HalfProjection> vit_parts{};
     std::unordered_map<uint64_t, size_t> vit_indices{};
     std::unordered_map<uint64_t, RepackedTensorInfo> vit_dq2{};
-    std::shared_ptr<IonBuffer> vit_pack{};
+    VisionHalfPackHandle vit_pack{};
     CachedVitPlan* vplan = nullptr;
     uint8_t* act_mapped = nullptr;
 

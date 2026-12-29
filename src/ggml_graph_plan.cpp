@@ -3645,7 +3645,7 @@ const ggml_tensor* LlmMatcher::match_terminal() {
                 const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
                 if (base_logits && row == 0 && base_logits->ne[1] == 1 &&
                     match_linear(linear_cand, lw, lb, lx) &&
-                    is_dense_projection(lw, false)) {
+                    is_dense_projection(lw, true)) {
                     // Verify EVERY non-trivial node after base_logits belongs to this single sampling tail!
                     // (Prevents multi-slot -np N graphs with n_outputs==1 from matching only the last
                     // inactive slot's sampler chain while skipping slot 0..N-2!)
@@ -3759,7 +3759,7 @@ bool LlmMatcher::match_head(const ggml_tensor*& cur, bool& embedding) {
             }
             const ggml_tensor *lw = nullptr, *lb = nullptr, *lx = nullptr;
             if (!seen_later_layer_mm &&
-                match_linear(lin_cand, lw, lb, lx) && is_dense_projection(lw, false) &&
+                match_linear(lin_cand, lw, lb, lx) && is_dense_projection(lw, true) &&
                 lw->ne[1] >= kNpuNum) {
                 // Only stop at a linear whose input is RMSNorm, cropped RMSNorm, or HC head mixer (i.e. lm_head!)
                 const ggml_tensor* dummy_ids = nullptr;
@@ -3837,7 +3837,7 @@ bool LlmMatcher::match_head(const ggml_tensor*& cur, bool& embedding) {
             lin_cur = unwrap_single_view(lin_cur->src[0]);
         }
         const ggml_tensor *w = nullptr, *b = nullptr, *x = nullptr;
-        if (match_linear(lin_cur, w, b, x) && is_dense_projection(w, false)) {
+        if (match_linear(lin_cur, w, b, x) && is_dense_projection(w, true)) {
             out.has_lm_head = true;
             out.lm_head_w = w;
             out.lm_head_b = b;
@@ -3987,6 +3987,8 @@ bool LlmMatcher::match() {
     const ggml_tensor* cur = match_terminal();
     bool embedding = false;
     if (!match_head(cur, embedding)) return false;
+    const bool allow_f16_proj =
+        embedding || (out.has_lm_head && out.lm_head_w != nullptr && out.lm_head_w->type == GGML_TYPE_F16);
     match_sampling_rows();
 
     // Keep all normalized rows for NextN when selection occurs at the head.
@@ -4458,7 +4460,7 @@ bool LlmMatcher::match() {
 
             // 1. Try standard Dense GLU FFN (SwiGLU / GEGLU / GEGLU_ERF)
             GluAct gact = GluAct::Silu;
-            if (match_glu_ffn(ffn_core, rn_node, w_up, w_gate, w_down, ffn_size, gact, embedding)) {
+            if (match_glu_ffn(ffn_core, rn_node, w_up, w_gate, w_down, ffn_size, gact, allow_f16_proj)) {
                 is_moe_layer = false;
                 ffn_glu_act = gact;
                 ffn_out = cand_ffn;
@@ -4633,7 +4635,7 @@ bool LlmMatcher::match() {
             tmp.attn_post_norm_w = attn_post_nw;
             tmp.attn_post_norm_eps = attn_post_neps;
 
-            if (match_full_attention_branch(attn_core, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn, embedding) ||
+            if (match_full_attention_branch(attn_core, attn_norm_node, cache_set_rows, idx_scatter_rows, tmp, crop_attn, allow_f16_proj) ||
                 match_gdn_attention_branch(attn_core, attn_norm_node, rs_maps, tmp, embedding) ||
                 match_shortconv_branch(attn_core, attn_norm_node, rs_maps, tmp, embedding)) {
                 if (direct_pruned_sa) {
@@ -4854,6 +4856,15 @@ bool LlmMatcher::match() {
     }
     if (embedding && (out.has_moe || out.has_hc || out.has_linear_hc || !out.has_output_norm ||
                       out.has_lm_head || out.h_nextn_dev)) return false;
+    if (!embedding && out.has_lm_head && out.lm_head_w != nullptr && out.lm_head_w->type == GGML_TYPE_F16) {
+        if (out.has_moe || out.has_hc || out.has_linear_hc || out.has_shortconv ||
+            out.has_parallel_dense_moe || !out.has_output_norm) {
+            return false;
+        }
+        for (const auto& l : out.layers) {
+            if (l.is_gdn) return false;
+        }
+    }
     out.embedding_output = embedding;
 
     // Dense binds separate projections directly. MoE has its own auxiliary

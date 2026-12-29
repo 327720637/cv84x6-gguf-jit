@@ -177,6 +177,7 @@ bool SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
     maybe_add(seg.attn_q);
     maybe_add(seg.attn_k);
     maybe_add(seg.attn_v);
+    maybe_add(seg.attn_p_rel);
     maybe_add(seg.elem_b);
     maybe_add(seg.concat_b);
     maybe_add(seg.glu_up_input);
@@ -2767,7 +2768,10 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
         if (claimed[static_cast<size_t>(i)]) continue;
         const ggml_tensor* n = ggml_graph_node(cgraph, i);
         if (n->op == GGML_OP_FLASH_ATTN_EXT) match_attention_fused(i, n);
-        else if (n->op == GGML_OP_SOFT_MAX) match_manual_attention_fused(i, n);
+        else if (n->op == GGML_OP_SOFT_MAX) {
+            match_relpos_attention_fused(i, n);
+            if (!claimed[static_cast<size_t>(i)]) match_manual_attention_fused(i, n);
+        }
         else if (n->op == GGML_OP_SIN) match_activation_or_snake_1d(i, n);
     }
 

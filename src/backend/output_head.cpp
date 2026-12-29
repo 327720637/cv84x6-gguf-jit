@@ -1,5 +1,6 @@
 #include "next_token.hpp"
 #include "sampling.hpp"
+#include "vision_request.hpp"
 
 #include <algorithm>
 
@@ -22,8 +23,14 @@ OutputHeadConfig NextTokenRows::head_config(const RepackedTensorInfo& meta, uint
     hc.offset_norm_tmp = norm;
     hc.tag_head_weights = kTagLayerWeights;
     hc.offset_output_norm_w = wbuf0->offset_of(g.output_norm_w);
-    hc.offset_lm_head_w = meta.w_offset;
-    hc.offset_lm_head_q = meta.q_offset;
+    if (g.lm_head_w != nullptr && g.lm_head_w->type == GGML_TYPE_F16) {
+        hc.tag_lm_head_w = 19u;
+        hc.offset_lm_head_w = 0;
+        hc.offset_lm_head_q = 0;
+    } else {
+        hc.offset_lm_head_w = meta.w_offset;
+        hc.offset_lm_head_q = meta.q_offset;
+    }
     if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
     hc.tag_logits = kTagLogitsOut;
     hc.offset_logits = 0;
@@ -103,6 +110,7 @@ ggml_status NextTokenRows::finish_prefill(BareRuntime& rt, HeadPolicy policy) {
     pe.lm_head_bits = hmeta.weight_bits;
     pe.lm_head_gs = hmeta.group_size;
     pe.lm_head_sym_zp = hmeta.sym_zp_bf16;
+    pe.lm_head_is_f16 = (g.lm_head_w != nullptr && g.lm_head_w->type == GGML_TYPE_F16);
     pe.has_output_bias = (g.lm_head_b != nullptr);
     if (g.lm_head_b) pe.output_b_off = wbuf0->offset_of(g.lm_head_b);
     pe.logit_scale = g.logit_scale;
@@ -133,7 +141,19 @@ ggml_status NextTokenRows::finish_prefill(BareRuntime& rt, HeadPolicy policy) {
         }
         ctx.neuron_ion.upload(ctx.pending_hidden_bf16.data(),
                               static_cast<size_t>(cur_o) * g.hidden_size * sizeof(uint16_t), 0);
-        rt.launch_sync(head_request(ctx.head_plan.cmd));
+        MultiFullnetRequest hreq = head_request(ctx.head_plan.cmd);
+        VisionHalfPackHandle head_half_pack;
+        if (pe.lm_head_is_f16) {
+            const std::vector<HalfProjection> head_part = {{
+                wbuf0->offset_of(g.lm_head_w), 0ULL,
+                static_cast<uint32_t>(g.lm_head_w->ne[1]),
+                static_cast<uint32_t>(g.lm_head_w->ne[0]),
+            }};
+            head_half_pack = pack_vision_half_cached(*wbuf0, rt, head_part, ctx.opt_mmap_ion);
+            if (!head_half_pack.dev_addr) return GGML_STATUS_FAILED;
+            hreq.inputs.push_back({head_half_pack.dev_addr, make_tagged_addr(/*tag=*/19u, 0), 0});
+        }
+        rt.launch_sync(hreq);
         ctx.stats.multi_fullnet_launches++;
         if (single) sample(cur_o, policy);
         else greedy(cur_o, g.vocab_size);

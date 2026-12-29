@@ -5,6 +5,7 @@
 #include "ggml.h"
 
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 namespace cv84x6::backend::sd_exec {
@@ -46,6 +47,9 @@ struct SdGraphSegment {
         BatchedLinear2D,          // k>=2 independent same-weight Linear/AdaLN-Linear/Linear-GLU/Linear-GatedRes [+Concat]
         BatchedMlpBlock,          // k>=2 independent [GatedRes->]AdaLN->Linear(W1)+GLU->Linear(W2)->GatedRes [+Concat]
         FusedViTBlock,            // Full ViT block: Norm1+QKV -> JointAttn -> Out+Gres1 -> Norm2+FC1+GLU -> FC2+Gres2 (1 launch!)
+        FusedCfgDitBlock,         // Full AdaLN-Zero DiT block (B>=1 CFG): AdaLN+QKV+QKNorm+Attn+Gres -> [Conv1D+LN+Mish+Conv1D+Gres] -> AdaLN+MLP+Gres (1 launch!)
+        FusedNormMlpRes,          // Norm2D -> Linear(W1,+b1) -> UnaryAct -> Linear(W2,+b2) -> ResidualAdd (1 launch!)
+        RelPosSelfAttn,           // Multi-head Transformer-XL relative-position self-attention (1 launch!)
         // P2 1D Audio VAE NPU primitives (zero CPU IM2COL/MUL_MAT/SIN/CONV_TRANSPOSE_1D)
         AudioConv1D,              // 4-core NPU 1D Conv (claims IM2COL, arbitrary IC/OC/K/s/p/d, optional bias & clamp)
         ConvTranspose1D,          // 4-core NPU polyphase ConvTranspose1D (+ optional slice crop & bias)
@@ -118,6 +122,9 @@ struct SdGraphSegment {
     bool attn_mask_per_batch = false;                   // True when attn_mask is [S_kv, S_q, B, 1] per-batch mask
     const ggml_tensor* attn_rel_bias_table = nullptr;   // Optional T5 [n_heads, n_buckets] relative bias table
     const ggml_tensor* attn_rel_bias_buckets = nullptr; // Optional T5 [S_kv, S_q] I32 bucket indices
+    const ggml_tensor* attn_p_rel = nullptr;            // Optional [H, 2*S-1, 1] F32 projected relative position embeddings
+    const ggml_tensor* attn_pos_u = nullptr;            // Optional [D, H_q] F32 content bias
+    const ggml_tensor* attn_pos_v = nullptr;            // Optional [D, H_q] F32 position bias
     float attn_scale = 0.0f;
     bool attn_direct_token_major = false; // Q/K/V already [B, S, H, D] token-major
     bool attn_v_is_token_major = false;   // Raw head-major Q/K, but V already [B, S_kv, H_kv, D] token-major
@@ -263,6 +270,41 @@ struct SdGraphSegment {
     bool vit_gate1_tanh = false;
     const ggml_tensor* vit_gate2 = nullptr;
     bool vit_gate2_tanh = false;
+
+    // FusedCfgDitBlock (pure-topological multi-batch AdaLN-Zero DiT block)
+    struct CfgDitSpec {
+        const ggml_tensor* cond_in = nullptr;
+        const ggml_tensor* ada_w = nullptr;
+        const ggml_tensor* ada_b = nullptr;
+        bool norm1_rms = false, norm2_rms = false, norm3_rms = false;
+        float norm1_eps = 1e-6f, norm2_eps = 1e-6f, norm3_eps = 1e-6f;
+        const ggml_tensor* norm1_w = nullptr; const ggml_tensor* norm1_b = nullptr;
+        const ggml_tensor* norm2_w = nullptr; const ggml_tensor* norm2_b = nullptr;
+        const ggml_tensor* norm3_w = nullptr; const ggml_tensor* norm3_b = nullptr;
+        uint32_t msa_shift_idx = 0, msa_scale_idx = 1, msa_gate_idx = 2;
+        uint32_t conv_shift_idx = 6, conv_scale_idx = 7, conv_gate_idx = 8;
+        uint32_t mlp_shift_idx = 3, mlp_scale_idx = 4, mlp_gate_idx = 5;
+        bool msa_gate_tanh = false, conv_gate_tanh = false, mlp_gate_tanh = false;
+        const ggml_tensor* w_q = nullptr; const ggml_tensor* b_q = nullptr;
+        const ggml_tensor* w_k = nullptr; const ggml_tensor* b_k = nullptr;
+        const ggml_tensor* w_v = nullptr; const ggml_tensor* b_v = nullptr;
+        bool has_qk_norm = false, qk_norm_rms = false;
+        float qk_norm_eps = 1e-5f;
+        const ggml_tensor* q_norm_w = nullptr; const ggml_tensor* q_norm_b = nullptr;
+        const ggml_tensor* k_norm_w = nullptr; const ggml_tensor* k_norm_b = nullptr;
+        const ggml_tensor* w_proj = nullptr; const ggml_tensor* b_proj = nullptr;
+        bool has_conv = false;
+        uint32_t conv_k = 3, conv_pad_l = 2, conv_pad_r = 0;
+        const ggml_tensor* conv1_w = nullptr; const ggml_tensor* conv1_b = nullptr;
+        bool conv_norm_rms = false;
+        float conv_norm_eps = 1e-5f;
+        const ggml_tensor* conv_norm_w = nullptr; const ggml_tensor* conv_norm_b = nullptr;
+        const ggml_tensor* conv2_w = nullptr; const ggml_tensor* conv2_b = nullptr;
+        const ggml_tensor* fc1_w = nullptr; const ggml_tensor* fc1_b = nullptr;
+        UnaryActKind mlp_act = UnaryActKind::GeluTanh;
+        const ggml_tensor* fc2_w = nullptr; const ggml_tensor* fc2_b = nullptr;
+    };
+    std::shared_ptr<CfgDitSpec> cfg_dit;
 };
 
 bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>& out);

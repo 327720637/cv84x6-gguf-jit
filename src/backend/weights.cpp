@@ -1167,13 +1167,14 @@ bool resolve_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, Repacked
 
 bool resolve_head_weight_meta(const ggml_tensor* t, BufferContext*& out_buf, RepackedTensorInfo& out_meta) {
     if (resolve_weight_meta(t, out_buf, out_meta)) return true;
-    if (!t || !t->buffer || t->type != GGML_TYPE_BF16 || !ggml_is_matrix(t) || !ggml_is_contiguous(t)) {
+    if (!t || !t->buffer || (t->type != GGML_TYPE_BF16 && t->type != GGML_TYPE_F16) ||
+        !ggml_is_matrix(t) || !ggml_is_contiguous(t)) {
         return false;
     }
     out_buf = find_buffer(t->buffer);
     if (!out_buf) return false;
     out_meta = RepackedTensorInfo{};
-    out_meta.orig_type = GGML_TYPE_BF16;
+    out_meta.orig_type = t->type;
     out_meta.K = static_cast<uint32_t>(t->ne[0]);
     out_meta.N = static_cast<uint32_t>(t->ne[1]);
     out_meta.E = 1;

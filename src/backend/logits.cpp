@@ -3,6 +3,7 @@
 #include "context.hpp"
 #include "conversion.hpp"
 #include "multi/sharding.hpp"
+#include "vision_request.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -280,8 +281,14 @@ bool materialize_deferred_head_direct(const PendingLogitsEntry& entry, void* dst
             hc.offset_norm_tmp = norm_off;
             hc.tag_head_weights = kTagLayerWeights;
             hc.offset_output_norm_w = entry.output_norm_w_off;
-            hc.offset_lm_head_w = entry.lm_head_w_off;
-            hc.offset_lm_head_q = entry.lm_head_q_off;
+            if (entry.lm_head_is_f16) {
+                hc.tag_lm_head_w = 19u;
+                hc.offset_lm_head_w = 0;
+                hc.offset_lm_head_q = 0;
+            } else {
+                hc.offset_lm_head_w = entry.lm_head_w_off;
+                hc.offset_lm_head_q = entry.lm_head_q_off;
+            }
             if (entry.has_output_bias) hc.offset_output_b = entry.output_b_off;
             hc.tag_logits = kTagLogitsOut;
             hc.offset_logits = 0;
@@ -302,6 +309,15 @@ bool materialize_deferred_head_direct(const PendingLogitsEntry& entry, void* dst
         MultiFullnetRequest hreq;
         hreq.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
         hreq.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+        VisionHalfPackHandle head_half_pack;
+        if (entry.lm_head_is_f16) {
+            const std::vector<HalfProjection> head_part = {{
+                entry.lm_head_w_off, 0ULL, entry.vocab_size, entry.hidden_size,
+            }};
+            head_half_pack = pack_vision_half_cached(*wbuf0, *rt, head_part, ctx.opt_mmap_ion);
+            if (!head_half_pack.dev_addr) return false;
+            hreq.inputs.push_back({head_half_pack.dev_addr, make_tagged_addr(/*tag=*/19u, 0), 0});
+        }
         hreq.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
         ctx.head_plan.cmd.fill_request(hreq);
         rt->launch_sync(hreq);

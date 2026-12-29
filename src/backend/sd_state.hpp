@@ -178,6 +178,12 @@ struct SdRuntimeState {
     LinearBf16Binding bind_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w, uint32_t N,
                                                uint32_t K, bool mmap);
     LinearDq2Binding bind_or_pack_linear_dq2(BareRuntime& rt, const ggml_tensor* w, bool mmap);
+    CachedWeight get_or_pack_bf16_slab(BareRuntime& rt, uint64_t key, ggml_backend_buffer_t owner_buf,
+                                       size_t total_bytes, bool mmap,
+                                       const std::function<void(uint16_t*)>& fill_fn);
+    static void pack_linear_bf16_into(const ggml_tensor* w, uint32_t N, uint32_t K, bool mmap, uint16_t* dst);
+    static void pack_conv1d_bf16_into(const ggml_tensor* w, uint32_t IC, uint32_t OC, uint32_t K,
+                                      bool mmap, uint16_t* dst);
 
     // Persistent static F32 aux cache (eliminates per-step/per-tile fetch + flush ioctls).
     bool get_or_stage_static_f32_vec(BareRuntime& rt, uint64_t key, ggml_backend_buffer_t owner_buf,

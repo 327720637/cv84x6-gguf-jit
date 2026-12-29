@@ -105,9 +105,12 @@ bool can_bind_dense_projections(const MatchedLlmGraph& g) {
     auto* buf = find_buffer(owner);
     if (!buf) return false;
     std::lock_guard<std::mutex> lock(buf->mu);
+    const bool allow_f16 = g.embedding_output ||
+                           (g.has_output_norm && g.has_lm_head && g.lm_head_w != nullptr &&
+                            g.lm_head_w->type == GGML_TYPE_F16);
     auto binds = [&](const ggml_tensor* w) {
         if (!w || w->buffer != owner || !w->data || !ggml_is_matrix(w) || !ggml_is_contiguous(w)) return false;
-        if (w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_F16 && g.embedding_output)) return true;
+        if (w->type == GGML_TYPE_BF16 || (w->type == GGML_TYPE_F16 && allow_f16)) return true;
         const auto it = buf->repacked_map.find(buf->offset_of(w));
         if (it == buf->repacked_map.end()) return false;
         const auto& meta = it->second;
@@ -124,7 +127,9 @@ bool can_bind_dense_projections(const MatchedLlmGraph& g) {
                    !binds(l.wo) || (l.attn_gate_w && !binds(l.attn_gate_w))) return false;
     }
     return !g.has_lm_head || (binds(g.lm_head_w) &&
-                              (ggml_is_quantized(g.lm_head_w->type) || g.lm_head_w->type == GGML_TYPE_BF16));
+                              (ggml_is_quantized(g.lm_head_w->type) ||
+                               g.lm_head_w->type == GGML_TYPE_BF16 ||
+                               g.lm_head_w->type == GGML_TYPE_F16));
 }
 
 using LlmExecutor = decltype(&execute_matched_dense_graph);

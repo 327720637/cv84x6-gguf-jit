@@ -104,6 +104,7 @@ void release_state(BackendContext& ctx) {
             "FusedLinearResidual", "FusedAdaLnLinear", "FusedLinearNormGatedRes",
             "FusedNormLinear", "FusedNormLinearGlu", "FusedLinearGatedRes",
             "FusedAdaLnLinearGlu", "BatchedLinear2D", "BatchedMlpBlock", "FusedViTBlock",
+            "FusedCfgDitBlock", "FusedNormMlpRes", "RelPosSelfAttn",
             "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D", "FusedConv3D",
         };
         const auto& p = doomed->prof;

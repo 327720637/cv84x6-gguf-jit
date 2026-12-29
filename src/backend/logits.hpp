@@ -40,6 +40,7 @@ struct PendingLogitsEntry {
     uint32_t lm_head_bits = 4;
     uint32_t lm_head_gs = 32;
     uint16_t lm_head_sym_zp = 0;
+    bool lm_head_is_f16 = false;
     bool has_output_bias = false;
     uint64_t output_b_off = 0;
     float logit_scale = 1.0f;

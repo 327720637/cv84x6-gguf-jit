@@ -148,12 +148,17 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         if (l.is_gdn && !rec_buf) rec_buf = find_buffer(l.gdn_ssm_states_all->buffer);
     }
 
+    const bool gen_f16 = g.has_output_norm && g.has_lm_head && g.lm_head_w != nullptr &&
+                         g.lm_head_w->type == GGML_TYPE_F16;
+    if (gen_f16) plan.half_paired = false;
+
     size_t gdn_idx = 0;
     for (size_t i = 0; i < g.layers.size(); ++i) {
         const auto& l = g.layers[i];
         detail::LayerBindings layer;
         LayerQuantSpec qs;
         qs.is_gdn = l.is_gdn;
+        uint64_t half_single_slots = 0;
         LayerWeightOffsets woff;
         woff.attn_norm_w = wbuf0->offset_of(l.attn_norm_w);
         woff.ffn_norm_w = wbuf0->offset_of(l.ffn_norm_w);
@@ -164,14 +169,17 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
                           uint16_t& sym_zp, LayerPatchSlot slot) {
             if (t && t->buffer == g.layers.front().attn_norm_w->buffer &&
                 (t->type == GGML_TYPE_BF16 ||
-                 (t->type == GGML_TYPE_F16 && g.has_output_norm && !g.has_lm_head))) {
+                 (t->type == GGML_TYPE_F16 && g.has_output_norm &&
+                  (!g.has_lm_head || (gen_f16 && !l.is_gdn))))) {
                 ow = wbuf0->offset_of(t);
                 if (t->type == GGML_TYPE_F16) {
                     auto& parts = plan.half_projections;
-                    const uint64_t dest = parts.empty() ? 0 : parts.back().end();
+                    const bool pair = !gen_f16;
+                    const uint64_t dest = parts.empty() ? 0 : parts.back().end(pair);
                     parts.push_back({ow, dest, uint32_t(t->ne[1]), uint32_t(t->ne[0])});
                     ow = dest;
-                    qs.half_pair_slots |= uint64_t(1) << slot;
+                    if (pair) qs.half_pair_slots |= uint64_t(1) << slot;
+                    else half_single_slots |= uint64_t(1) << slot;
                 }
                 oq = 0;
                 bits = 16u;
@@ -341,6 +349,8 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
 
         if (qs.half_pair_slots)
             layer.use_weight_tag(qs.half_pair_slots, kTagLogitsOut);
+        if (half_single_slots)
+            layer.use_weight_tag(half_single_slots, /*tag=*/16u);
         auto append = [&](LayerPart part) {
             const bool fixed = l.is_gdn || (part != LayerPart::Whole && part != LayerPart::Attention);
             // Only full attention reads the mask or uses the KV span. Keep
@@ -428,8 +438,14 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         }
         hc.tag_head_weights = kTagLayerWeights;
         hc.offset_output_norm_w = wbuf0->offset_of(g.output_norm_w);
-        hc.offset_lm_head_w = hmeta.w_offset;
-        hc.offset_lm_head_q = hmeta.q_offset;
+        if (g.lm_head_w->type == GGML_TYPE_F16) {
+            hc.tag_lm_head_w = 19u;
+            hc.offset_lm_head_w = 0;
+            hc.offset_lm_head_q = 0;
+        } else {
+            hc.offset_lm_head_w = hmeta.w_offset;
+            hc.offset_lm_head_q = hmeta.q_offset;
+        }
         if (g.lm_head_b) hc.offset_output_b = wbuf0->offset_of(g.lm_head_b);
         hc.tag_logits = kTagLogitsOut;
         hc.offset_logits = 0;
