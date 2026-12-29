@@ -17,6 +17,179 @@ bool bind_dq2_for_sd(SdRuntimeState& st, BareRuntime& rt, bool mmap,
     return out.valid();
 }
 
+inline uint32_t sd_align64(uint32_t v) { return (v + 63u) & ~63u; }
+inline uint32_t sd_f32_bits(float v) { uint32_t u = 0; std::memcpy(&u, &v, 4); return u; }
+
+inline uint32_t sd_eu_align_elems(uint32_t w, uint32_t elem_b) {
+    const uint32_t eu_elems = kEuBytes / elem_b;
+    return ((w + eu_elems - 1u) / eu_elems) * eu_elems;
+}
+
+inline uint32_t sd_lmem_2d_bytes(uint32_t c, uint32_t w, TiuPrec prec) {
+    const uint32_t elem_b = (prec == TiuPrec::Fp32) ? 4u : 2u;
+    const uint32_t c_str = sd_eu_align_elems(w, elem_b);
+    return div_up(c, kNpuNum) * c_str * elem_b;
+}
+
+DmaTensorDesc sd_s2l_2d(uint32_t c, uint32_t w, uint32_t ddr_stride,
+                        DmaFormat fmt, uint8_t tag, uint64_t ddr_off, uint32_t lmem_addr) {
+    const uint32_t c_str = sd_eu_align_elems(w, fmt == DmaFormat::Fp32 ? 4u : 2u);
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = fmt;
+    d.src_nsize = 1; d.src_csize = static_cast<uint16_t>(c); d.src_hsize = 1; d.src_wsize = static_cast<uint16_t>(w);
+    d.src_nstride = c * ddr_stride; d.src_cstride = ddr_stride; d.src_hstride = w; d.src_wstride = 1;
+    d.dst_nsize = 1; d.dst_csize = static_cast<uint16_t>(c); d.dst_hsize = 1; d.dst_wsize = static_cast<uint16_t>(w);
+    d.dst_nstride = div_up(c, kNpuNum) * c_str; d.dst_cstride = c_str; d.dst_hstride = w; d.dst_wstride = 1;
+    d.src_addr = make_tagged_addr(tag, ddr_off);
+    d.dst_addr = make_lmem_dma_addr(lmem_addr);
+    return d;
+}
+
+DmaTensorDesc sd_l2s_2d(uint32_t c, uint32_t w, uint32_t ddr_stride,
+                        DmaFormat fmt, uint32_t lmem_addr, uint8_t tag, uint64_t ddr_off) {
+    const uint32_t c_str = sd_eu_align_elems(w, fmt == DmaFormat::Fp32 ? 4u : 2u);
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = fmt;
+    d.src_nsize = 1; d.src_csize = static_cast<uint16_t>(c); d.src_hsize = 1; d.src_wsize = static_cast<uint16_t>(w);
+    d.src_nstride = div_up(c, kNpuNum) * c_str; d.src_cstride = c_str; d.src_hstride = w; d.src_wstride = 1;
+    d.dst_nsize = 1; d.dst_csize = static_cast<uint16_t>(c); d.dst_hsize = 1; d.dst_wsize = static_cast<uint16_t>(w);
+    d.dst_nstride = c * ddr_stride; d.dst_cstride = ddr_stride; d.dst_hstride = w; d.dst_wstride = 1;
+    d.src_addr = make_lmem_dma_addr(lmem_addr);
+    d.dst_addr = make_tagged_addr(tag, ddr_off);
+    return d;
+}
+
+void sd_ar_bin(CoreCmdStream& st, ArEuType eu, TiuPrec prec, uint32_t c, uint32_t w,
+               uint32_t dst, uint32_t src0, uint32_t src1) {
+    ArDesc a;
+    a.tsk_eu_typ = eu; a.tsk_opd_num = 2;
+    a.opt_res0_prec = prec; a.opt_opd0_prec = prec; a.opt_opd1_prec = prec;
+    a.res0_n = 1; a.res0_c = static_cast<uint16_t>(c); a.res0_h = 1; a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst; a.opd0_addr = src0; a.opd1_addr = src1;
+    st.emit_ar(a);
+}
+
+void sd_ar_const(CoreCmdStream& st, ArEuType eu, TiuPrec prec, uint32_t c, uint32_t w,
+                 uint32_t dst, uint32_t src0, uint32_t imm_bits) {
+    ArDesc a;
+    a.tsk_eu_typ = eu; a.tsk_opd_num = 2; a.opt_opd1_const = 1;
+    a.opt_res0_prec = prec; a.opt_opd0_prec = prec; a.opt_opd1_prec = prec;
+    a.res0_n = 1; a.res0_c = static_cast<uint16_t>(c); a.res0_h = 1; a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst; a.opd0_addr = src0; a.opd1_addr = imm_bits;
+    st.emit_ar(a);
+}
+
+void sd_ar_cast(CoreCmdStream& st, TiuPrec dst_prec, TiuPrec src_prec, uint32_t c, uint32_t w,
+                uint32_t dst, uint32_t src) {
+    ArDesc a;
+    a.tsk_eu_typ = ArEuType::Cast; a.tsk_opd_num = 1;
+    a.opt_res0_prec = dst_prec; a.opt_opd0_prec = src_prec;
+    a.res0_n = 1; a.res0_c = static_cast<uint16_t>(c); a.res0_h = 1; a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst; a.opd0_addr = src;
+    st.emit_ar(a);
+}
+
+void emit_sd_ext_unary_4core(MultiCoreCmdBuffer& cmd_buf,
+                             uint32_t M, uint32_t N,
+                             uint8_t tag_in, uint64_t off_in,
+                             uint8_t tag_out, uint64_t off_out,
+                             SdGraphSegment::ElemKind kind,
+                             float param) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const bool shard_n = ((N % (num_cores * 16u)) == 0);
+    uint32_t c_start[kCoreNum] = {0}, c_len[kCoreNum] = {0};
+    if (shard_n) {
+        const uint32_t total_blocks = N / 16u;
+        const uint32_t base = total_blocks / num_cores;
+        const uint32_t rem = total_blocks % num_cores;
+        uint32_t pos = 0;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            c_start[c] = pos;
+            c_len[c] = (base + (c < rem ? 1u : 0u)) * 16u;
+            pos += c_len[c];
+        }
+    } else {
+        const uint32_t base = M / num_cores;
+        const uint32_t rem = M % num_cores;
+        uint32_t pos = 0;
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            c_start[c] = pos;
+            c_len[c] = base + (c < rem ? 1u : 0u);
+            pos += c_len[c];
+        }
+    }
+
+    const uint32_t max_w = shard_n ? *std::max_element(c_len, c_len + num_cores) : N;
+    const uint32_t max_m = shard_n ? M : *std::max_element(c_len, c_len + num_cores);
+
+    uint32_t tw_cap = std::min<uint32_t>(max_w, 256u);
+    uint32_t tm_cap = std::min<uint32_t>(std::max<uint32_t>(1u, max_m), 64u);
+    auto calc_lmem = [&](uint32_t tm, uint32_t tw) {
+        return sd_align64(sd_lmem_2d_bytes(tm, tw, TiuPrec::Bf16)) +
+               7u * sd_align64(sd_lmem_2d_bytes(tm, tw, TiuPrec::Fp32));
+    };
+    while (calc_lmem(tm_cap, tw_cap) > kLaneSize && tm_cap > 16u) {
+        tm_cap = std::max<uint32_t>(16u, tm_cap / 2u);
+    }
+    while (calc_lmem(tm_cap, tw_cap) > kLaneSize && tw_cap > 16u) {
+        tw_cap = std::max<uint32_t>(16u, tw_cap / 2u);
+    }
+
+    uint32_t cur = 0;
+    auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += sd_align64(sz); return a; };
+    const uint32_t bf_addr = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Bf16));
+    const uint32_t x_f = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+    const uint32_t y_f = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+    const uint32_t t0 = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+    const uint32_t t1 = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+    const uint32_t t2 = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+    const uint32_t t3 = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+    const uint32_t t4 = alloc(sd_lmem_2d_bytes(tm_cap, tw_cap, TiuPrec::Fp32));
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        if (c_len[c] == 0) continue;
+        auto& st = cmd_buf.core(c);
+        const uint32_t m0 = shard_n ? 0u : c_start[c];
+        const uint32_t m_tot = shard_n ? M : c_len[c];
+        const uint32_t n0 = shard_n ? c_start[c] : 0u;
+        const uint32_t n_tot = shard_n ? c_len[c] : N;
+
+        for (uint32_t lm = 0; lm < m_tot; lm += tm_cap) {
+            const uint32_t tm = std::min(tm_cap, m_tot - lm);
+            for (uint32_t ln = 0; ln < n_tot; ln += tw_cap) {
+                const uint32_t tw = std::min(tw_cap, n_tot - ln);
+                const uint64_t elem_off = (static_cast<uint64_t>(m0 + lm) * N + (n0 + ln)) * 2ULL;
+
+                st.emit_dma_tensor(sd_s2l_2d(tm, tw, N, DmaFormat::Bf16,
+                                             tag_in, off_in + elem_off, bf_addr));
+                sd_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, x_f, bf_addr);
+                if (kind == SdGraphSegment::ElemKind::Mish) {
+                    emit_lmem_fp32_softplus(st, tm, tw, x_f, y_f, t0, t1, t2, t3, t4);
+                    emit_lmem_fp32_tanh(st, tm, tw, y_f, y_f, t0, t1, t2, t3);
+                    sd_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, y_f, x_f, y_f);
+                } else if (kind == SdGraphSegment::ElemKind::LeakyRelu) {
+                    sd_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tm, tw, t0, x_f, sd_f32_bits(0.0f));
+                    sd_ar_const(st, ArEuType::Min, TiuPrec::Fp32, tm, tw, t1, x_f, sd_f32_bits(0.0f));
+                    sd_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, t1, t1, sd_f32_bits(param));
+                    sd_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, y_f, t0, t1);
+                } else { // Elu: max(x, 0) + (exp(min(x, 0)) - 1)
+                    sd_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tm, tw, t4, x_f, sd_f32_bits(0.0f));
+                    sd_ar_const(st, ArEuType::Min, TiuPrec::Fp32, tm, tw, t3, x_f, sd_f32_bits(0.0f));
+                    emit_lmem_fp32_exp(st, tm, tw, t3, y_f, t0, t1, t2);
+                    sd_ar_const(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, y_f, y_f, sd_f32_bits(-1.0f));
+                    sd_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, y_f, y_f, t4);
+                }
+                sd_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tw, bf_addr, y_f);
+                st.emit_dma_tensor(sd_l2s_2d(tm, tw, N, DmaFormat::Bf16,
+                                             bf_addr, tag_out, off_out + elem_off));
+            }
+        }
+    }
+    cmd_buf.emit_all_cores_barrier(0x1A);
+}
+
 } // namespace
 
 bool SegmentRun::multiaxis_rope() {
@@ -466,6 +639,30 @@ bool SegmentRun::elementwise() {
         pk = hash_mix(pk, (cfg.apply_sigmoid ? 1ULL : 0ULL) | (a_rem << 8));
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             emit_scale_4core(cmd, cfg);
+        });
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pool.resident_ion().device_addr() + a_base, make_tagged_addr(kTagSdIn, 0), 0});
+        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+        prog.fill_request(req);
+        rt->launch_async(req);
+        ctx.stats.multi_fullnet_launches++;
+        st.stats.npu_elemwise_calls++;
+        return true;
+    }
+
+    if (seg.elem_kind == SdGraphSegment::ElemKind::Mish ||
+        seg.elem_kind == SdGraphSegment::ElemKind::LeakyRelu ||
+        seg.elem_kind == SdGraphSegment::ElemKind::Elu) {
+        uint32_t pb = 0;
+        std::memcpy(&pb, &seg.elem_scale, 4);
+        uint64_t pk = hash_mix(0xE0A20029ULL, topo_hash);
+        pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | N);
+        pk = hash_mix(pk, (static_cast<uint64_t>(seg.elem_kind) << 32) | pb);
+        pk = hash_mix(pk, a_rem);
+        auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+            emit_sd_ext_unary_4core(cmd, M, N, kTagSdIn, a_rem, kTagSdOut, 0,
+                                    seg.elem_kind, seg.elem_scale);
         });
         MultiFullnetRequest& req = ctx.launch_req;
         req.reset_keep_capacity();

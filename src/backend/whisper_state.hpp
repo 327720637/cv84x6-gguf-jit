@@ -66,22 +66,32 @@ struct WhisperEncPlan {
     uint32_t core_start = 0;
     std::vector<detail::StaticProgram> progs; // 1 launch normally; auto-chunked to stay < 2^20 cmd_id limit on 1-core deep encoders
     WhisperPackedSlab wslab;
+    IonBuffer conv1d_w_ion;
     IonBuffer conv2d_w_ion;
     IonBuffer act_ion;
     IonBuffer dyn_ion;
+    bool has_conv1d_stem = false;
     bool has_conv2d_stem = false;
     bool has_mlp_head = false;
+    uint64_t off_conv1d_in = 0;
     uint64_t off_conv2d_in = 0;
     uint64_t off_in_lc = 0;
     uint64_t off_enc_out = 0;
     uint64_t off_pe_bf16 = 0;
     uint64_t off_tail_mask = 0;
+    uint32_t conv1d_pad0 = 0;
+    uint32_t conv1d_c_in = 0;
+    uint32_t conv1d_c_in_pad = 0;
+    uint32_t conv1d_l_in = 0;
     uint32_t stem_n_chunks = 0;
     uint32_t stem_chunk_size = 0;
     uint32_t stem_n_mel = 0;
     uint32_t S = 0;
     uint32_t H = 0;
     uint32_t out_dim = 0;
+    uint32_t avg_pool_k = 0;
+    uint32_t avg_pool_s = 0;
+    uint32_t avg_pool_out = 0;
 };
 
 struct WhisperCrossPlan {

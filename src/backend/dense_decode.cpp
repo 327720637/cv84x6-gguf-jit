@@ -21,11 +21,26 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
     const bool per_stream_read = (batch.n_kv_streams > 1u);
     const bool per_token_write = use_multi_tags;
 
+    uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
+    uint64_t kv_sub256_sig = 0;
+    const uint32_t n_w_slots = per_token_write ? g.M : 1u;
+    for (uint32_t s = 0; s < n_w_slots && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+        const uint32_t strm = static_cast<uint32_t>(ctx.host_kidxs_buf[s] / batch.max_seq);
+        const uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[s] % batch.max_seq);
+        const uint64_t w_shift = static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
+                                 static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
+        kv_w_sub256[s] = static_cast<uint32_t>(w_shift & 255ULL);
+        kv_sub256_sig |= (static_cast<uint64_t>(kv_w_sub256[s] >> 4) << (s * 4u));
+    }
+
     uint64_t plan_key = g.structural_hash;
     plan_key ^= static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL;
     plan_key ^= (static_cast<uint64_t>(g.M) << 32);
     plan_key ^= (static_cast<uint64_t>(per_stream_read ? 1u : 0u) << 48);
     plan_key ^= (static_cast<uint64_t>(per_token_write ? 1u : 0u) << 49);
+    if (kv_sub256_sig != 0) {
+        plan_key ^= (kv_sub256_sig * 0xbf58476d1ce4e5b9ULL);
+    }
     plan_key ^= detail::recurrent_plan_key(state.gdn_n_seqs, compact.rows, state.gdn_replay_n_pend,
                                           state.gdn_replay_keep, state.gdn_replay_n_rep);
 
@@ -50,6 +65,9 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
         pcfg.fa_n_streams = g.M;
         pcfg.fa_per_token_kv_write = per_token_write;
         pcfg.fa_per_stream_kv_read = per_stream_read;
+        for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+            pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
+        }
         pcfg.gdn_n_seqs = (batch.n_gdn_layers > 0) ? state.gdn_n_seqs : 1u;
         pcfg.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
         pcfg.gdn_rec_slot_stride = state.gdn_rec_slot_bytes;
@@ -236,16 +254,16 @@ ggml_status DenseRequest::decode(bool is_single_seq_verify) {
         for (uint32_t s = 0; s < g.M; ++s) {
             uint32_t strm = static_cast<uint32_t>(ctx.host_kidxs_buf[s] / batch.max_seq);
             uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[s] % batch.max_seq);
-            uint64_t w_shift = static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
-                               static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
+            uint64_t w_shift = (static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
+                                static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL) & ~255ULL;
             req.inputs.push_back({batch.kv_buf->base_addr + w_shift,
                                   make_tagged_addr(kMultiKvWriteTags[s], 0), 0});
         }
     } else {
         uint32_t strm = static_cast<uint32_t>(ctx.host_kidxs_buf[0] / batch.max_seq);
         uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[0] % batch.max_seq);
-        uint64_t w_shift = static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
-                           static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
+        uint64_t w_shift = (static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
+                            static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL) & ~255ULL;
         req.inputs.push_back({batch.kv_buf->base_addr + w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
         req.inputs.push_back({batch.kv_buf->base_addr + w_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
     }

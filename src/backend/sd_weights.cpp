@@ -515,8 +515,11 @@ SdRuntimeState::get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml
 SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w,
                                                                      uint32_t N, uint32_t K, bool mmap,
                                                                      uint32_t& out_n_pad, uint32_t& out_k_pad) {
+    const ggml_tensor* w_base = w;
+    while (w_base && w_base->view_src) w_base = w_base->view_src;
+    ggml_backend_buffer_t w_buf = (w_base && w_base->buffer) ? w_base->buffer : w->buffer;
     const uint64_t k = reinterpret_cast<uintptr_t>(w->data) ^
-                       (reinterpret_cast<uintptr_t>(w->buffer) * 0x9e3779b97f4a7c15ULL) ^
+                       (reinterpret_cast<uintptr_t>(w_buf) * 0x9e3779b97f4a7c15ULL) ^
                        (static_cast<uint64_t>(N) << 32) ^
                        (static_cast<uint64_t>(K) << 8) ^
                        static_cast<uint64_t>(w->type) ^ 0xBF161234ULL;
@@ -537,7 +540,7 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_linear_bf16(BareRuntime
 
     const size_t elems = static_cast<size_t>(out_n_pad) * out_k_pad;
     const size_t payload = elems * sizeof(uint16_t);
-    auto [ion, arena_off] = alloc_weight_slice(rt, w->buffer, payload, mmap, max_budget);
+    auto [ion, arena_off] = alloc_weight_slice(rt, w_buf, payload, mmap, max_budget);
     uint16_t* mapped_dst = (mmap && ion->map())
                                ? reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(ion->map()) + arena_off)
                                : nullptr;
@@ -639,21 +642,24 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_linear_bf16(BareRuntime
         ion->upload(tmp_packed.data(), payload, static_cast<size_t>(arena_off));
     }
     const size_t aligned = align_up_sz(payload, 256u);
-    insert_cached_weight(k, ion, arena_off, w->buffer, out_n_pad, out_k_pad, aligned, max_budget);
+    insert_cached_weight(k, ion, arena_off, w_buf, out_n_pad, out_k_pad, aligned, max_budget);
     if (profile_enabled) {
         prof.weight_pack_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
-    return CachedWeight{std::move(ion), arena_off, w->buffer, out_n_pad, out_k_pad, aligned};
+    return CachedWeight{std::move(ion), arena_off, w_buf, out_n_pad, out_k_pad, aligned};
 }
 
 SdRuntimeState::LinearBf16Binding SdRuntimeState::bind_or_pack_linear_bf16(
     BareRuntime& rt, const ggml_tensor* w, uint32_t N, uint32_t K, bool mmap) {
     LinearBf16Binding b;
+    const ggml_tensor* w_base = w;
+    while (w_base && w_base->view_src) w_base = w_base->view_src;
+    ggml_backend_buffer_t w_buf = (w_base && w_base->buffer) ? w_base->buffer : (w ? w->buffer : nullptr);
     if (w && w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) &&
         (K % 16u) == 0 && (N % 16u) == 0 &&
-        w->buffer && !ggml_backend_buffer_is_host(w->buffer)) {
-        if (auto* wb = find_buffer(w->buffer); wb && wb->ion.valid()) {
+        w_buf && !ggml_backend_buffer_is_host(w_buf)) {
+        if (auto* wb = find_buffer(w_buf); wb && wb->ion.valid()) {
             const uint64_t w_off = wb->offset_of(w);
             bool has_shadow = false;
             {

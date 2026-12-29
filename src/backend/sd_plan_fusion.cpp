@@ -986,9 +986,12 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
     //   kq = MUL_MAT(k_head, q_head) -> [SCALE(scale)] -> [ADD(mask / T5 rel_pos_bias)] -> SOFT_MAX
     //   kqv = MUL_MAT(v_head, kq) -> RESHAPE_4D(D, S_q, H_q, B) -> PERMUTE(0, 2, 1, 3) -> CONT -> RESHAPE_3D(H_q*D, S_q, B)
     // Covers T5 / UMT5-XXL (per-head 3D relative position bias) and default-mode SD attention with 0 CPU fallback.
-    if (n->op != GGML_OP_SOFT_MAX || !n->src[0] || n->src[1] != nullptr ||
+    if (n->op != GGML_OP_SOFT_MAX || !n->src[0] ||
         n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 ||
-        op_param_f32(n, 0) != 1.0f || op_param_f32(n, 1) != 0.0f) {
+        op_param_f32(n, 0) <= 0.0f || op_param_f32(n, 1) != 0.0f) {
+        return;
+    }
+    if (n->src[1] != nullptr && n->src[1]->type != GGML_TYPE_F32 && n->src[1]->type != GGML_TYPE_F16) {
         return;
     }
 
@@ -1001,10 +1004,10 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
 
     // 1. Trace backward from SOFT_MAX through optional ADD(mask) and optional SCALE(scale) to MUL_MAT(k, q)
     const ggml_tensor* cur = n->src[0];
-    const ggml_tensor* raw_mask = nullptr;
-    float attn_scale = 1.0f;
+    const ggml_tensor* raw_mask = n->src[1];
+    float attn_scale = op_param_f32(n, 0);
 
-    if (cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1] && cur->type == GGML_TYPE_F32) {
+    if (!raw_mask && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1] && cur->type == GGML_TYPE_F32) {
         int add_i = -1;
         if (!take_excl(cur, add_i)) return;
         const bool s0_kq = (cur->src[0]->op == GGML_OP_SCALE || cur->src[0]->op == GGML_OP_MUL_MAT);
@@ -1024,7 +1027,7 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
     if (cur->op == GGML_OP_SCALE && cur->src[0] && op_param_f32(cur, 1) == 0.0f) {
         int sc_i = -1;
         if (!take_excl(cur, sc_i)) return;
-        attn_scale = op_param_f32(cur, 0);
+        attn_scale *= op_param_f32(cur, 0);
         cur = cur->src[0];
     }
 
@@ -1162,13 +1165,36 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
             if (!take_excl(p, idx)) return nullptr;
             p = p->src[0];
         }
-        if (p->op != GGML_OP_PERMUTE || !p->src[0] ||
-            op_param_i32(p, 0) != 1 || op_param_i32(p, 1) != 2 ||
-            op_param_i32(p, 2) != 0 || op_param_i32(p, 3) != 3) {
+        if (p->op == GGML_OP_PERMUTE && p->src[0] &&
+            op_param_i32(p, 0) == 1 && op_param_i32(p, 1) == 0 &&
+            op_param_i32(p, 2) == 2 && op_param_i32(p, 3) == 3) {
+            // Two-step V flatten: [D, H, S, B] -> permute(0,2,1,3) -> cont -> reshape(D, S, H*B)
+            // -> permute(1,0,2,3) -> cont -> reshape(S, D, H*B)
+            if (!take_excl(p, idx)) return nullptr;
+            p = p->src[0];
+            if (p->op == GGML_OP_RESHAPE && p->src[0]) {
+                if (!take_excl(p, idx)) return nullptr;
+                p = p->src[0];
+            }
+            if (p->op == GGML_OP_CONT && p->src[0]) {
+                if (!take_excl(p, idx)) return nullptr;
+                p = p->src[0];
+            }
+            if (p->op != GGML_OP_PERMUTE || !p->src[0] ||
+                op_param_i32(p, 0) != 0 || op_param_i32(p, 1) != 2 ||
+                op_param_i32(p, 2) != 1 || op_param_i32(p, 3) != 3) {
+                return nullptr;
+            }
+            if (!take_excl(p, idx)) return nullptr;
+            p = p->src[0];
+        } else if (p->op == GGML_OP_PERMUTE && p->src[0] &&
+                   op_param_i32(p, 0) == 1 && op_param_i32(p, 1) == 2 &&
+                   op_param_i32(p, 2) == 0 && op_param_i32(p, 3) == 3) {
+            if (!take_excl(p, idx)) return nullptr;
+            p = p->src[0];
+        } else {
             return nullptr;
         }
-        if (!take_excl(p, idx)) return nullptr;
-        p = p->src[0];
         if (p->ne[0] == static_cast<int64_t>(D) &&
             p->ne[1] == static_cast<int64_t>(H_kv) &&
             p->ne[2] == static_cast<int64_t>(S_kv) &&
@@ -1277,9 +1303,58 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
         }
     }
 
-    // Validate base_mask dimensions if present (2D broadcast or 3D per-head [S_kv, S_q, H_q, 1])
-    if (base_mask && base_mask->ne[2] != 1 && base_mask->ne[2] != static_cast<int64_t>(H_q)) return;
-    if (base_mask && base_mask->ne[3] != 1) return;
+    // Unwrap broadcast-per-head attention mask (exclusive OR shared across layers):
+    //   RESHAPE_3D(T_k, T_q, B*H) <- CONT <- REPEAT([T_k, T_q, H, B]) <- [RESHAPE_4D] <- mask
+    bool mask_per_batch = false;
+    if (base_mask && !rel_table && base_mask->ne[2] == static_cast<int64_t>(B * H_q) && base_mask->ne[3] == 1) {
+        std::vector<int> m_owned;
+        const ggml_tensor* mp = base_mask;
+        int mi = -1;
+        bool ok = true;
+        if (mp->op == GGML_OP_RESHAPE && mp->src[0]) {
+            if (is_unclaimed_node(mp, mi) && uses[mp] == 1) m_owned.push_back(mi);
+            mp = mp->src[0];
+        }
+        if (mp && mp->op == GGML_OP_CONT && mp->src[0]) {
+            if (is_unclaimed_node(mp, mi) && uses[mp] == 1) m_owned.push_back(mi);
+            mp = mp->src[0];
+        }
+        if (mp && mp->op == GGML_OP_REPEAT && mp->src[0] &&
+            mp->ne[2] == static_cast<int64_t>(H_q) && mp->ne[3] == static_cast<int64_t>(B)) {
+            if (is_unclaimed_node(mp, mi) && uses[mp] == 1) m_owned.push_back(mi);
+            mp = mp->src[0];
+            if (mp && mp->op == GGML_OP_RESHAPE && mp->src[0] &&
+                mp->ne[2] == 1 && mp->ne[3] == static_cast<int64_t>(B)) {
+                if (is_unclaimed_node(mp, mi) && uses[mp] == 1) m_owned.push_back(mi);
+                mp = mp->src[0];
+            }
+            const bool mask_3d_ok = (mp && mp->ne[0] == static_cast<int64_t>(S_kv) &&
+                                     mp->ne[1] == static_cast<int64_t>(S_q) &&
+                                     (mp->ne[2] == 1 || mp->ne[2] == static_cast<int64_t>(B)) &&
+                                     mp->ne[3] == 1);
+            const bool mask_4d_ok = (mp && mp->ne[0] == static_cast<int64_t>(S_kv) &&
+                                     mp->ne[1] == static_cast<int64_t>(S_q) &&
+                                     mp->ne[2] == 1 && mp->ne[3] == static_cast<int64_t>(B));
+            if (mask_3d_ok || mask_4d_ok) {
+                owned.insert(owned.end(), m_owned.begin(), m_owned.end());
+                base_mask = mp;
+                mask_per_batch = (B > 1u && (mask_4d_ok || mp->ne[2] == static_cast<int64_t>(B)));
+            } else {
+                ok = false;
+            }
+        } else {
+            ok = false;
+        }
+        if (!ok) return;
+    }
+
+    // Validate base_mask dimensions if present (2D broadcast, 3D per-head [S_kv, S_q, H_q, 1],
+    // or per-batch [S_kv, S_q, B, 1] / [S_kv, S_q, 1, B])
+    if (base_mask && !mask_per_batch &&
+        (base_mask->ne[2] != 1 && base_mask->ne[2] != static_cast<int64_t>(H_q))) {
+        return;
+    }
+    if (base_mask && !mask_per_batch && base_mask->ne[3] != 1) return;
 
     SdGraphSegment seg;
     seg.kind = SdGraphSegment::Kind::JointAttention;
@@ -1288,6 +1363,7 @@ void SegmentPlanner::match_manual_attention_fused(int i, const ggml_tensor* n) {
     seg.attn_k = k_tok;
     seg.attn_v = v_tok;
     seg.attn_mask = base_mask;
+    seg.attn_mask_per_batch = mask_per_batch;
     seg.attn_rel_bias_table = rel_table;
     seg.attn_rel_bias_buckets = rel_buckets;
     seg.attn_scale = attn_scale * q_scale * k_scale;

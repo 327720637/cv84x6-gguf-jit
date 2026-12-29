@@ -490,6 +490,20 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
     const bool use_c2c = group.c2c_allreduce_ready();
     const bool want_c2c_bcast = use_c2c && (n_ranks == 4u) && !env_flag("CV84X6_NO_C2C_BCAST");
 
+    uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
+    uint64_t kv_sub256_sig = 0;
+    if (b0.kv_buf != nullptr && b0.first_fa != nullptr) {
+        const uint32_t n_w_slots = per_token_write ? g.M : 1u;
+        for (uint32_t s = 0; s < n_w_slots && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+            const uint32_t strm = static_cast<uint32_t>(sc0.host_kidxs_buf[s] / b0.max_seq);
+            const uint32_t lc = static_cast<uint32_t>(sc0.host_kidxs_buf[s] % b0.max_seq);
+            const uint64_t w_shift = static_cast<uint64_t>(strm) * b0.kv_stream_bytes +
+                                     static_cast<uint64_t>(lc) * b0.first_fa->head_dim * 2ULL;
+            kv_w_sub256[s] = static_cast<uint32_t>(w_shift & 255ULL);
+            kv_sub256_sig |= (static_cast<uint64_t>(kv_w_sub256[s] >> 4) << (s * 4u));
+        }
+    }
+
     uint64_t plan_key = g.structural_hash ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                         (static_cast<uint64_t>(g.M) << 32) ^
@@ -501,6 +515,9 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                         0x54504445ULL ^
                         detail::recurrent_plan_key(st0.gdn_n_seqs, compact.rows, st0.gdn_replay_n_pend,
                                                    st0.gdn_replay_keep, st0.gdn_replay_n_rep);
+    if (kv_sub256_sig != 0) {
+        plan_key ^= (kv_sub256_sig * 0xbf58476d1ce4e5b9ULL);
+    }
 
     auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
         group.parallel_run([&](size_t r) {
@@ -513,6 +530,9 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
             pcfg.fa_n_streams = g.M;
             pcfg.fa_per_token_kv_write = per_token_write;
             pcfg.fa_per_stream_kv_read = per_stream_read;
+            for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
+            }
             pcfg.gdn_n_seqs = (rs[r].batch.n_gdn_layers > 0) ? rs[r].state.gdn_n_seqs : 1u;
             pcfg.gdn_conv_slot_stride = rs[r].state.gdn_conv4_slot_bytes;
             pcfg.gdn_rec_slot_stride = rs[r].state.gdn_rec_slot_bytes;
@@ -668,16 +688,16 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
             for (uint32_t s = 0; s < g.M; ++s) {
                 const uint32_t strm = static_cast<uint32_t>(sc.host_kidxs_buf[s] / st.batch.max_seq);
                 const uint32_t lc = static_cast<uint32_t>(sc.host_kidxs_buf[s] % st.batch.max_seq);
-                kv_w_addrs[s] = st.batch.kv_buf->base_addr +
-                                static_cast<uint64_t>(strm) * st.batch.kv_stream_bytes +
-                                static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL;
+                const uint64_t w_shift = (static_cast<uint64_t>(strm) * st.batch.kv_stream_bytes +
+                                          static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL) & ~255ULL;
+                kv_w_addrs[s] = st.batch.kv_buf->base_addr + w_shift;
             }
         } else {
             const uint32_t strm = static_cast<uint32_t>(sc.host_kidxs_buf[0] / st.batch.max_seq);
             const uint32_t lc = static_cast<uint32_t>(sc.host_kidxs_buf[0] % st.batch.max_seq);
-            const uint64_t wa = st.batch.kv_buf->base_addr +
-                                static_cast<uint64_t>(strm) * st.batch.kv_stream_bytes +
-                                static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL;
+            const uint64_t w_shift = (static_cast<uint64_t>(strm) * st.batch.kv_stream_bytes +
+                                      static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL) & ~255ULL;
+            const uint64_t wa = st.batch.kv_buf->base_addr + w_shift;
             kv_w_addrs[0] = wa;
             kv_w_addrs[1] = wa;
         }
@@ -1043,10 +1063,36 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         bool is_last = false;
     };
 
+    auto chunk_kv_sub256 = [&](const SubChunk& ck, uint32_t out_sub[GqaAttentionConfig::kMaxTagStreams]) -> uint64_t {
+        uint64_t sig = 0;
+        for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) out_sub[s] = 0;
+        if (b0.kv_buf == nullptr || b0.first_fa == nullptr) return 0;
+        if (ck.equal_ms) {
+            for (uint32_t s = 0; s < ck.streams && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                const uint32_t tok0 = ck.tok_list[s * ck.tps];
+                const uint32_t strm = static_cast<uint32_t>(sc0.host_kidxs_buf[tok0] / b0.max_seq);
+                const uint32_t lc = static_cast<uint32_t>(sc0.host_kidxs_buf[tok0] % b0.max_seq);
+                const uint64_t w_shift = static_cast<uint64_t>(strm) * b0.kv_stream_bytes +
+                                         static_cast<uint64_t>(lc) * b0.first_fa->head_dim * 2ULL;
+                out_sub[s] = static_cast<uint32_t>(w_shift & 255ULL);
+                sig |= (static_cast<uint64_t>(out_sub[s] >> 4) << (s * 4u));
+            }
+        } else {
+            const uint64_t w_shift = static_cast<uint64_t>(sc0.host_kidxs_buf[ck.tok_list[0]]) *
+                                     b0.first_fa->head_dim * 2ULL;
+            out_sub[0] = static_cast<uint32_t>(w_shift & 255ULL);
+            sig = out_sub[0];
+        }
+        return sig;
+    };
+
     auto run_ab_pair = [&](const SubChunk& A, const SubChunk* B) -> ggml_status {
         const uint32_t cur_M = static_cast<uint32_t>(A.tok_list.size());
         const bool has_B = (B != nullptr && B->tok_list.size() == cur_M && !disable_ab);
         const bool equal_ms = A.equal_ms;
+
+        uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
+        const uint64_t kv_sub256_sig = chunk_kv_sub256(A, kv_w_sub256);
 
         // Compute shared kv_bucket covering both A and B so they share ONE compiled plan!
         uint32_t max_col = b0.last_active_kv(A.tok_list);
@@ -1060,14 +1106,17 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
         const bool use_256_bucket = single_contig_A && single_contig_B && !b0.has_kv_rows && st0.gdn_n_seqs == 1u;
         const uint32_t kv_bucket = choose_kv_bucket(max_col + 1u, b0.max_seq, use_256_bucket);
 
-        const uint64_t plan_key = g.structural_hash ^
-                                  (static_cast<uint64_t>(cur_M) << 32) ^
-                                  (static_cast<uint64_t>(equal_ms ? A.streams : 1u) << 44) ^
-                                  (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
-                                  (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 50) ^
-                                  (static_cast<uint64_t>(equal_ms ? 1u : 0u) << 51) ^
-                                  (static_cast<uint64_t>(use_c2c_pp ? 1u : 0u) << 52) ^
-                                  0x54505050ULL;
+        uint64_t plan_key = g.structural_hash ^
+                            (static_cast<uint64_t>(cur_M) << 32) ^
+                            (static_cast<uint64_t>(equal_ms ? A.streams : 1u) << 44) ^
+                            (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
+                            (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 50) ^
+                            (static_cast<uint64_t>(equal_ms ? 1u : 0u) << 51) ^
+                            (static_cast<uint64_t>(use_c2c_pp ? 1u : 0u) << 52) ^
+                            0x54505050ULL;
+        if (kv_sub256_sig != 0) {
+            plan_key ^= (kv_sub256_sig * 0xbf58476d1ce4e5b9ULL);
+        }
 
         auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
             group.parallel_run([&](size_t r) {
@@ -1076,6 +1125,9 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 pcfg.kv_bucket = kv_bucket;
                 pcfg.max_seq = rs[r].batch.max_seq;
                 pcfg.fuse_head = false;
+                for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                    pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
+                }
                 if (equal_ms) {
                     pcfg.fa_n_streams = A.streams;
                     pcfg.fa_per_token_kv_write = (A.streams > 1u);
@@ -1214,7 +1266,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                     const uint32_t strm = static_cast<uint32_t>(sc.host_kidxs_buf[tok0] / st.batch.max_seq);
                     const uint32_t lc = static_cast<uint32_t>(sc.host_kidxs_buf[tok0] % st.batch.max_seq);
                     const uint64_t rb = st.batch.kv_buf->base_addr + static_cast<uint64_t>(strm) * st.batch.kv_stream_bytes;
-                    const uint64_t wb = rb + static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL;
+                    const uint64_t wb = (rb + static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL) & ~255ULL;
                     req.inputs.push_back({rb, make_tagged_addr(kMultiKvReadTags[s], 0), 0});
                     if (ck.streams > 1u) {
                         req.inputs.push_back({wb, make_tagged_addr(kMultiKvWriteTags[s], 0), 0});
@@ -1225,7 +1277,8 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 }
             } else {
                 const uint64_t kv_w_shift =
-                    static_cast<uint64_t>(sc.host_kidxs_buf[ck.tok_list[0]]) * st.batch.first_fa->head_dim * 2ULL;
+                    (static_cast<uint64_t>(sc.host_kidxs_buf[ck.tok_list[0]]) * st.batch.first_fa->head_dim * 2ULL) &
+                    ~255ULL;
                 req.inputs.push_back({st.batch.kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
                 req.inputs.push_back({st.batch.kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
                 req.inputs.push_back({st.batch.kv_buf->base_addr + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
@@ -1297,7 +1350,8 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                             const uint32_t lc = static_cast<uint32_t>(sc.host_kidxs_buf[tok0] % st.batch.max_seq);
                             const uint64_t rb = st.batch.kv_buf->base_addr +
                                                 static_cast<uint64_t>(strm) * st.batch.kv_stream_bytes;
-                            const uint64_t wb = rb + static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL;
+                            const uint64_t wb =
+                                (rb + static_cast<uint64_t>(lc) * st.batch.first_fa->head_dim * 2ULL) & ~255ULL;
                             req.inputs.push_back({rb, make_tagged_addr(kMultiKvReadTags[s], 0), 0});
                             if (A.streams > 1u) {
                                 req.inputs.push_back({wb, make_tagged_addr(kMultiKvWriteTags[s], 0), 0});
@@ -1308,7 +1362,9 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                         }
                     } else {
                         const uint64_t kv_w_shift =
-                            static_cast<uint64_t>(sc.host_kidxs_buf[A.tok_list[0]]) * st.batch.first_fa->head_dim * 2ULL;
+                            (static_cast<uint64_t>(sc.host_kidxs_buf[A.tok_list[0]]) * st.batch.first_fa->head_dim *
+                             2ULL) &
+                            ~255ULL;
                         req.inputs.push_back({st.batch.kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
                         req.inputs.push_back({st.batch.kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
                         req.inputs.push_back({st.batch.kv_buf->base_addr + kv_w_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
@@ -1439,8 +1495,14 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
     }
 
     for (size_t idx = 0; idx < subchunks.size(); ) {
+        uint32_t sub_a[GqaAttentionConfig::kMaxTagStreams] = {};
+        uint32_t sub_b[GqaAttentionConfig::kMaxTagStreams] = {};
+        const bool same_sub256 =
+            (idx + 1u < subchunks.size()) &&
+            (chunk_kv_sub256(subchunks[idx], sub_a) == chunk_kv_sub256(subchunks[idx + 1u], sub_b));
         if (idx + 1u < subchunks.size() &&
             subchunks[idx].tok_list.size() == subchunks[idx + 1u].tok_list.size() &&
+            same_sub256 &&
             !disable_ab) {
             auto st = run_ab_pair(subchunks[idx], &subchunks[idx + 1u]);
             if (st != GGML_STATUS_SUCCESS) return st;

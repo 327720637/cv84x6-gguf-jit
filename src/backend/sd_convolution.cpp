@@ -1,5 +1,6 @@
 #include "sd_npu.hpp"
 #include "conversion.hpp"
+#include "cv84x6/jit_audio_encdec.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -434,8 +435,8 @@ bool SegmentRun::conv1d_gemm() {
 }
 
 bool SegmentRun::audio_conv1d() {
-    const uint32_t L_in = static_cast<uint32_t>(seg.input->ne[0]);
-    const uint32_t IC = static_cast<uint32_t>(seg.input->ne[1]);
+    const uint32_t L_in = static_cast<uint32_t>(seg.conv1d_input_nlc ? seg.input->ne[1] : seg.input->ne[0]);
+    const uint32_t IC = static_cast<uint32_t>(seg.conv1d_input_nlc ? seg.input->ne[0] : seg.input->ne[1]);
     const uint32_t N = static_cast<uint32_t>(seg.input->ne[2]);
     const uint32_t K = static_cast<uint32_t>(seg.weight->ne[0]);
     const uint32_t OC = static_cast<uint32_t>(seg.weight->ne[2]);
@@ -456,8 +457,8 @@ bool SegmentRun::audio_conv1d() {
     cfg.clamp_output = seg.conv1d_clamp;
     cfg.clamp_min = seg.conv1d_clamp_min;
     cfg.clamp_max = seg.conv1d_clamp_max;
-    cfg.tag_in = kTagSdIn;
-    cfg.tag_out = kTagSdOut;
+    cfg.tag_in = seg.conv1d_input_nlc ? kTagSdScratch : kTagSdIn;
+    cfg.tag_out = seg.conv1d_output_nlc ? kTagSdScratch : kTagSdOut;
     cfg.tag_scratch = kTagSdScratch;
     cfg.tag_weight = kTagSdWeight;
     cfg.tag_bias = kTagSdAux;
@@ -472,14 +473,27 @@ bool SegmentRun::audio_conv1d() {
     const size_t out_elems = static_cast<size_t>(N) * OC * sp.L_out;
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
 
-    cfg.offset_in = in_rem;
-    cfg.offset_out = 0;
-    cfg.offset_nlc_in = 0;
-    cfg.offset_im2col = sp.nlc_in_bytes;
-    cfg.offset_nlc_out = sp.nlc_in_bytes + sp.im2col_bytes;
+    uint64_t s_cur = 0;
+    cfg.offset_nlc_in = s_cur; s_cur += sp.nlc_in_bytes;
+    cfg.offset_im2col = s_cur; s_cur += sp.im2col_bytes;
+    cfg.offset_nlc_out = s_cur; s_cur += sp.nlc_out_bytes;
+    uint64_t ncl_in_tmp_off = 0;
+    if (seg.conv1d_input_nlc) {
+        s_cur = align_up_sz(static_cast<size_t>(s_cur), 256u);
+        ncl_in_tmp_off = s_cur;
+        s_cur += align_up_sz(static_cast<size_t>(N) * IC * L_in * sizeof(uint16_t), 256u);
+    }
+    uint64_t ncl_out_tmp_off = 0;
+    if (seg.conv1d_output_nlc) {
+        s_cur = align_up_sz(static_cast<size_t>(s_cur), 256u);
+        ncl_out_tmp_off = s_cur;
+        s_cur += align_up_sz(static_cast<size_t>(N) * OC * sp.L_out * sizeof(uint16_t), 256u);
+    }
+    cfg.offset_in = seg.conv1d_input_nlc ? ncl_in_tmp_off : in_rem;
+    cfg.offset_out = seg.conv1d_output_nlc ? ncl_out_tmp_off : 0ULL;
     cfg.offset_weight = 0;
     cfg.offset_bias = 0;
-    auto& scratch = pool.scratch_ion(static_cast<size_t>(std::max<uint64_t>(sp.total_scratch_bytes, 4096u)));
+    auto& scratch = pool.scratch_ion(static_cast<size_t>(std::max<uint64_t>(s_cur, 4096u)));
 
     uint64_t bias_dev_addr = 0;
     if (cfg.has_bias) {
@@ -502,11 +516,43 @@ bool SegmentRun::audio_conv1d() {
     pk = hash_mix(pk, (static_cast<uint64_t>(cfg.pad_left) << 24) |
                           (static_cast<uint64_t>(cfg.pad_right) << 40) |
                           (cfg.has_bias ? 1ULL : 0ULL) |
-                          (cfg.clamp_output ? 2ULL : 0ULL) | (in_rem << 8));
+                          (cfg.clamp_output ? 2ULL : 0ULL) |
+                          (seg.conv1d_input_nlc ? 4ULL : 0ULL) |
+                          (seg.conv1d_output_nlc ? 8ULL : 0ULL) | (in_rem << 8));
     if (cfg.clamp_output) pk = hash_mix(pk, (static_cast<uint64_t>(cmin_b) << 32) | cmax_b);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+        if (seg.conv1d_input_nlc) {
+            const uint64_t batch_bytes = static_cast<uint64_t>(L_in) * IC * sizeof(uint16_t);
+            for (uint32_t b = 0; b < N; ++b) {
+                Transpose2dBf16Config tc;
+                tc.rows = L_in;
+                tc.cols = IC;
+                tc.tag_input = kTagSdIn;
+                tc.offset_input = in_rem + static_cast<uint64_t>(b) * batch_bytes;
+                tc.tag_output = kTagSdScratch;
+                tc.offset_output = ncl_in_tmp_off + static_cast<uint64_t>(b) * batch_bytes;
+                tc.emit_end_barrier = (b + 1u == N);
+                tc.barrier_msg_id = 0x1A;
+                emit_transpose_2d_4core(cmd, tc);
+            }
+        }
         emit_audio_conv1d_4core(cmd, cfg);
+        if (seg.conv1d_output_nlc) {
+            const uint64_t batch_bytes = static_cast<uint64_t>(OC) * sp.L_out * sizeof(uint16_t);
+            for (uint32_t b = 0; b < N; ++b) {
+                Transpose2dBf16Config tc;
+                tc.rows = OC;
+                tc.cols = sp.L_out;
+                tc.tag_input = kTagSdScratch;
+                tc.offset_input = ncl_out_tmp_off + static_cast<uint64_t>(b) * batch_bytes;
+                tc.tag_output = kTagSdOut;
+                tc.offset_output = static_cast<uint64_t>(b) * batch_bytes;
+                tc.emit_end_barrier = (b + 1u == N);
+                tc.barrier_msg_id = 0x1A;
+                emit_transpose_2d_4core(cmd, tc);
+            }
+        }
     });
 
     MultiFullnetRequest& req = ctx.launch_req;

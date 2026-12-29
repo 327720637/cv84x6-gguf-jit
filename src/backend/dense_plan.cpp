@@ -215,6 +215,7 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
         for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
             tcfg.fa_kv_read_tags[s] = pcfg.fa_per_stream_kv_read ? kMultiKvReadTags[s] : kTagKvKRead;
             tcfg.fa_kv_write_tags[s] = pcfg.fa_per_token_kv_write ? kMultiKvWriteTags[s] : kTagKvKWrite;
+            tcfg.fa_kv_write_sub256_offs[s] = pcfg.fa_kv_write_sub256_offs[s];
         }
         tcfg.fa_kv_write_runs = pcfg.fa_kv_write_runs;
         tcfg.fa_causal_suffix = pcfg.fa_causal_suffix;

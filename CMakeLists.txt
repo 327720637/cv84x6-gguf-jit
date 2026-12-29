@@ -752,6 +752,27 @@ if(CV84X6_BUILD_GGML_BACKEND)
             add_test(NAME test_sd_backend_graph
                      COMMAND test_sd_backend_graph "$<TARGET_FILE:ggml-cv84x6>")
 
+            add_executable(test_omni_pipeline_ops tests/test_omni_pipeline_ops.cpp)
+            target_include_directories(test_omni_pipeline_ops PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CV84X6_GGML_INCLUDE_DIRS}
+            )
+            if(CV84X6_GGML_MAX_NAME)
+                target_compile_definitions(test_omni_pipeline_ops PRIVATE GGML_MAX_NAME=${CV84X6_GGML_MAX_NAME})
+            endif()
+            target_link_libraries(test_omni_pipeline_ops PRIVATE
+                cv84x6_ggml_plan
+                "${_CV84X6_LIBGGML_SO}"
+                "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+                "${_CV84X6_GGML_LIB_DIR}/libggml-cpu.so"
+            )
+            set_target_properties(test_omni_pipeline_ops PROPERTIES
+                BUILD_RPATH "${_CV84X6_GGML_LIB_DIR};${CMAKE_CURRENT_BINARY_DIR}"
+            )
+            target_compile_options(test_omni_pipeline_ops PRIVATE -Wall -Wextra -Wpedantic)
+            add_test(NAME test_omni_pipeline_ops
+                     COMMAND test_omni_pipeline_ops "$<TARGET_FILE:ggml-cv84x6>")
+
             add_executable(test_vision_window_mrope_plan
                 tests/isa_verifier.cpp
                 tests/isa_emulator.cpp

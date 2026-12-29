@@ -109,16 +109,41 @@ bool try_execute_sd_single_op_fallback(const ggml_tensor* node, ggml_status& out
             return true;
         }
 
-        case GGML_OP_UNARY: {
-            if (ggml_get_unary_op(node) != GGML_UNARY_OP_GELU_QUICK) return false;
+        case GGML_OP_LEAKY_RELU: {
             auto x = fetch_tensor_as_f32_flat(node->src[0]);
+            const float neg_slope = op_param_f32(node, 0);
             std::vector<float> out(x.size());
             for (size_t i = 0; i < x.size(); ++i) {
-                out[i] = x[i] / (1.0f + std::exp(-1.702f * x[i]));
+                out[i] = (x[i] >= 0.0f) ? x[i] : (neg_slope * x[i]);
             }
             store_f32_to_tensor(node, out);
             out_status = GGML_STATUS_SUCCESS;
             return true;
+        }
+
+        case GGML_OP_UNARY: {
+            const auto uop = ggml_get_unary_op(node);
+            if (uop == GGML_UNARY_OP_GELU_QUICK) {
+                auto x = fetch_tensor_as_f32_flat(node->src[0]);
+                std::vector<float> out(x.size());
+                for (size_t i = 0; i < x.size(); ++i) {
+                    out[i] = x[i] / (1.0f + std::exp(-1.702f * x[i]));
+                }
+                store_f32_to_tensor(node, out);
+                out_status = GGML_STATUS_SUCCESS;
+                return true;
+            }
+            if (uop == GGML_UNARY_OP_ELU) {
+                auto x = fetch_tensor_as_f32_flat(node->src[0]);
+                std::vector<float> out(x.size());
+                for (size_t i = 0; i < x.size(); ++i) {
+                    out[i] = (x[i] >= 0.0f) ? x[i] : std::expm1(x[i]);
+                }
+                store_f32_to_tensor(node, out);
+                out_status = GGML_STATUS_SUCCESS;
+                return true;
+            }
+            return false;
         }
 
         case GGML_OP_CONCAT: {

@@ -220,6 +220,10 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
     }
     if (g.pos_embd && g.pos_embd->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
     if (g.final_ln_w && g.final_ln_w->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
+    for (const auto& st : g.conv1d_stem) {
+        if (!st.weight || st.weight->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
+        if (st.bias && st.bias->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
+    }
     if (g.conv2d_stem.valid) {
         if (!g.conv2d_stem.proj_w || g.conv2d_stem.proj_w->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
         if (g.conv2d_stem.proj_b && g.conv2d_stem.proj_b->buffer != w_ggml_buf) return GGML_STATUS_FAILED;
@@ -248,11 +252,17 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
         plan.hash = g.structural_hash;
         plan.num_cores = rt->num_cores();
         plan.core_start = rt->core_start();
+        plan.has_conv1d_stem = !g.conv1d_stem.empty();
         plan.has_conv2d_stem = g.conv2d_stem.valid;
         plan.has_mlp_head = g.mlp_head.valid;
         plan.S = g.S;
         plan.H = g.hidden_size;
         plan.out_dim = g.mlp_head.valid ? g.mlp_head.out_size : g.hidden_size;
+        if (g.avg_pool.valid) {
+            plan.avg_pool_k = g.avg_pool.kernel;
+            plan.avg_pool_s = g.avg_pool.stride;
+            plan.avg_pool_out = g.avg_pool.out_tokens;
+        }
 
         std::vector<std::pair<const ggml_tensor*, uint32_t>> wreqs;
         wreqs.reserve(g.layers.size() * 6u + 3u);
@@ -273,6 +283,56 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
         }
         if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, wreqs, pkey, plan.wslab)) {
             return GGML_STATUS_FAILED;
+        }
+
+        // Pack optional inline Conv1D stem weights into conv1d_w_ion
+        struct PackedConv1dStemStage {
+            uint64_t w_offset = 0;
+            uint32_t C_in_pad = 0;
+            uint32_t C_out_pad = 0;
+        };
+        std::vector<PackedConv1dStemStage> conv1d_stages;
+        if (!g.conv1d_stem.empty()) {
+            plan.conv1d_pad0 = g.conv1d_stem[0].padding;
+            plan.conv1d_c_in = g.conv1d_stem[0].in_channels;
+            plan.conv1d_c_in_pad = align_up(g.conv1d_stem[0].in_channels, 16u);
+            plan.conv1d_l_in = g.conv1d_stem[0].in_len;
+            conv1d_stages.resize(g.conv1d_stem.size());
+            std::vector<std::vector<uint16_t>> packed_c1w(g.conv1d_stem.size());
+            uint64_t c1w_total = 0;
+            for (size_t i = 0; i < g.conv1d_stem.size(); ++i) {
+                const auto& s = g.conv1d_stem[i];
+                const uint32_t cin_p = align_up(s.in_channels, 16u);
+                const uint32_t cout_p = align_up(s.out_channels, 16u);
+                conv1d_stages[i].C_in_pad = cin_p;
+                conv1d_stages[i].C_out_pad = cout_p;
+                const size_t raw_bytes = ggml_nbytes(s.weight);
+                std::vector<uint8_t> raw(raw_bytes);
+                wbuf->read_raw(wbuf->offset_of(s.weight), raw.data(), raw_bytes);
+                if (s.weight->type == GGML_TYPE_F16) {
+                    packed_c1w[i] = pack_conv1d_weight_f16_to_bf16(
+                        reinterpret_cast<const uint16_t*>(raw.data()),
+                        s.kernel_size, s.in_channels, s.out_channels, cin_p, cout_p);
+                } else if (s.weight->type == GGML_TYPE_F32) {
+                    packed_c1w[i] = pack_conv1d_weight_f32_to_bf16(
+                        reinterpret_cast<const float*>(raw.data()),
+                        s.kernel_size, s.in_channels, s.out_channels, cin_p, cout_p);
+                } else {
+                    std::vector<float> tmp_f32(raw_bytes / 2u);
+                    bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(raw.data()), tmp_f32.data(), tmp_f32.size());
+                    packed_c1w[i] = pack_conv1d_weight_f32_to_bf16(
+                        tmp_f32.data(), s.kernel_size, s.in_channels, s.out_channels, cin_p, cout_p);
+                }
+                c1w_total = align_up_sz(static_cast<size_t>(c1w_total), 256u);
+                conv1d_stages[i].w_offset = c1w_total;
+                c1w_total += packed_c1w[i].size() * sizeof(uint16_t);
+            }
+            c1w_total = align_up_sz(static_cast<size_t>(std::max<uint64_t>(c1w_total, 4096ULL)), 4096u);
+            plan.conv1d_w_ion = rt->alloc_ion(static_cast<size_t>(c1w_total));
+            for (size_t i = 0; i < g.conv1d_stem.size(); ++i) {
+                plan.conv1d_w_ion.upload(packed_c1w[i].data(), packed_c1w[i].size() * sizeof(uint16_t),
+                                         conv1d_stages[i].w_offset);
+            }
         }
 
         // Pack optional chunked Conv2D stem weights + biases into conv2d_w_ion
@@ -396,6 +456,20 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
                                          ? alloc_bf16(static_cast<uint64_t>(g.S) * align_up(g.mlp_head.out_size, 16u))
                                          : off_post_ln;
 
+        std::vector<uint64_t> conv1d_buf_offs;
+        if (!g.conv1d_stem.empty()) {
+            conv1d_buf_offs.resize(g.conv1d_stem.size() + 1u, 0ULL);
+            for (size_t i = 0; i < g.conv1d_stem.size(); ++i) {
+                const auto& s = g.conv1d_stem[i];
+                uint32_t l_out = 0, pad_r = 0, l_pad = 0;
+                plan_conv1d_input_padding(s.in_len, s.kernel_size, s.stride, s.padding, s.dilation,
+                                          l_out, pad_r, l_pad);
+                conv1d_buf_offs[i] = alloc_bf16(static_cast<uint64_t>(l_pad) * conv1d_stages[i].C_in_pad);
+            }
+            conv1d_buf_offs[g.conv1d_stem.size()] = off_hidden;
+            plan.off_conv1d_in = conv1d_buf_offs[0];
+        }
+
         uint64_t off_stem_ping = 0, off_stem_pong = 0, off_stem_im2col = 0, off_stem_nhwc_out = 0, off_stem_perm = 0;
         if (g.conv2d_stem.valid) {
             uint64_t max_stage_elems = static_cast<uint64_t>(g.conv2d_stem.n_chunks) *
@@ -488,6 +562,39 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
             }
             return false;
         };
+
+        // Optional inline Conv1D stem -> directly produces [S, H] BF16 in off_hidden
+        if (!g.conv1d_stem.empty()) {
+            for (size_t i = 0; i < g.conv1d_stem.size(); ++i) {
+                const auto& s = g.conv1d_stem[i];
+                Conv1dConfig cc;
+                cc.L_in = s.in_len;
+                cc.C_in = conv1d_stages[i].C_in_pad;
+                cc.C_out = conv1d_stages[i].C_out_pad;
+                cc.kernel_size = s.kernel_size;
+                cc.stride = s.stride;
+                cc.padding = s.padding;
+                cc.dilation = s.dilation;
+                cc.tag_input = kTagActNeuron;
+                cc.offset_input = conv1d_buf_offs[i];
+                cc.tag_output = kTagActNeuron;
+                cc.offset_output = conv1d_buf_offs[i + 1u];
+                cc.out_row_offset = (i + 1u < g.conv1d_stem.size()) ? g.conv1d_stem[i + 1u].padding : 0u;
+                cc.tag_weight = kTagAudioConvW;
+                cc.offset_weight = conv1d_stages[i].w_offset;
+                cc.has_bias = (s.bias != nullptr);
+                cc.tag_bias = kTagLayerWeights;
+                cc.offset_bias = s.bias ? wbuf->offset_of(s.bias) : 0ULL;
+                cc.post_act = s.has_gelu
+                                  ? (s.gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh)
+                                  : MatMulPostAct::None;
+                cc.auto_zero_pad_rows = true;
+                cc.emit_barriers = false;
+                emit_conv1d_4core(cmd, cc);
+                cmd.emit_all_cores_barrier(0x18);
+                if (chunk_exceeds_limit()) flush_enc_chunk();
+            }
+        }
 
         // Optional chunked Conv2D stem -> Permute(NCHW->NWCH) -> Linear projection into off_hidden
         if (g.conv2d_stem.valid) {
@@ -696,10 +803,12 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
 
         if (g.mlp_head.valid) {
             if (chunk_exceeds_limit()) flush_enc_chunk();
+            MatMulPostAct mlp_act = MatMulPostAct::GeluTanh;
+            if (g.mlp_head.act == EncoderMlpAct::Relu) mlp_act = MatMulPostAct::Relu;
+            else if (g.mlp_head.act == EncoderMlpAct::GeluErf || g.mlp_head.gelu_erf) mlp_act = MatMulPostAct::GeluErf;
             emit_whisper_linear(cmd, g.S, off_post_ln, kTagActNeuron, off_ffn_mid,
                                 find_whisper_mat(plan.wslab, wbuf, g.mlp_head.fc1_w),
-                                wbuf, g.mlp_head.fc1_b,
-                                g.mlp_head.gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh);
+                                wbuf, g.mlp_head.fc1_b, mlp_act);
             emit_whisper_linear(cmd, g.S, off_ffn_mid, kTagActNeuron, off_enc_out,
                                 find_whisper_mat(plan.wslab, wbuf, g.mlp_head.fc2_w),
                                 wbuf, g.mlp_head.fc2_b);
@@ -712,8 +821,23 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
 
     auto& plan = it->second;
 
-    // Upload input: either chunked 2D mel spectrogram or 2D sequence embeddings
-    if (plan.has_conv2d_stem) {
+    // Upload input: inline Conv1D mel, chunked 2D mel spectrogram, or 2D sequence embeddings
+    if (plan.has_conv1d_stem) {
+        std::vector<float> mel_f32 = fetch_tensor_as_f32_flat(g.input_tensor);
+        const uint32_t L_in = plan.conv1d_l_in;
+        const uint32_t C_in = plan.conv1d_c_in;
+        const uint32_t C_in_pad = plan.conv1d_c_in_pad;
+        std::vector<uint16_t> x0_bf16(static_cast<size_t>(L_in) * C_in_pad, 0u);
+        for (uint32_t c = 0; c < C_in; ++c) {
+            const float* src_row = mel_f32.data() + static_cast<size_t>(c) * L_in;
+            for (uint32_t t = 0; t < L_in; ++t) {
+                x0_bf16[static_cast<size_t>(t) * C_in_pad + c] = f32_to_bf16(src_row[t]);
+            }
+        }
+        const uint64_t x0_data_off = plan.off_conv1d_in +
+                                     static_cast<uint64_t>(plan.conv1d_pad0) * C_in_pad * sizeof(uint16_t);
+        plan.act_ion.upload(x0_bf16.data(), x0_bf16.size() * sizeof(uint16_t), x0_data_off);
+    } else if (plan.has_conv2d_stem) {
         std::vector<float> inp_f32 = fetch_tensor_as_f32_flat(g.input_tensor);
         const uint32_t raw_frames = g.conv2d_stem.raw_frames;
         const uint32_t n_mel = plan.stem_n_mel;
@@ -776,7 +900,9 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
             req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
             req.inputs.push_back({plan.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
             req.inputs.push_back({plan.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
-            if (plan.has_conv2d_stem) {
+            if (plan.has_conv1d_stem) {
+                req.inputs.push_back({plan.conv1d_w_ion.device_addr(), make_tagged_addr(kTagAudioConvW, 0), 0});
+            } else if (plan.has_conv2d_stem) {
                 req.inputs.push_back({plan.conv2d_w_ion.device_addr(), make_tagged_addr(kTagAudioConvW, 0), 0});
             }
             req.outputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
@@ -808,10 +934,32 @@ ggml_status execute_matched_audio_encoder(BackendContext& ctx, const MatchedAudi
                             out_f32.data() + static_cast<size_t>(t) * out_cols, out_cols);
         }
     }
-    store_f32_to_tensor(g.output_tensor, out_f32);
-
-    ws.last_enc_out_ptr = g.output_tensor->data;
-    ws.last_enc_out_sig = whisper_vec_signature(out_f32.data(), enc_elems);
+    if (plan.avg_pool_k > 0u) {
+        const uint32_t pk = plan.avg_pool_k;
+        const uint32_t ps = plan.avg_pool_s;
+        const uint32_t out_t = plan.avg_pool_out;
+        const float inv_k = 1.0f / static_cast<float>(pk);
+        std::vector<float> pooled_f32(static_cast<size_t>(out_t) * out_cols, 0.0f);
+        for (uint32_t t = 0; t < out_t; ++t) {
+            float* dst_row = pooled_f32.data() + static_cast<size_t>(t) * out_cols;
+            for (uint32_t j = 0; j < pk; ++j) {
+                const float* src_row = out_f32.data() + static_cast<size_t>(t * ps + j) * out_cols;
+                for (uint32_t c = 0; c < out_cols; ++c) {
+                    dst_row[c] += src_row[c];
+                }
+            }
+            for (uint32_t c = 0; c < out_cols; ++c) {
+                dst_row[c] *= inv_k;
+            }
+        }
+        store_f32_to_tensor(g.output_tensor, pooled_f32);
+        ws.last_enc_out_ptr = g.output_tensor->data;
+        ws.last_enc_out_sig = whisper_vec_signature(pooled_f32.data(), pooled_f32.size());
+    } else {
+        store_f32_to_tensor(g.output_tensor, out_f32);
+        ws.last_enc_out_ptr = g.output_tensor->data;
+        ws.last_enc_out_sig = whisper_vec_signature(out_f32.data(), enc_elems);
+    }
     ws.last_enc_plan_key = pkey;
 
     ctx.stats.llm_fused_calls++;

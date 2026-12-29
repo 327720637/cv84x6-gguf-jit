@@ -1017,15 +1017,29 @@ struct MatchedChunkedConv2dStem {
     bool pos_repeated_per_chunk = false;
 };
 
+enum class EncoderMlpAct : uint8_t {
+    GeluTanh = 0,
+    GeluErf = 1,
+    Relu = 2,
+};
+
 struct MatchedEncoderMlpHead {
     bool valid = false;
     const ggml_tensor* fc1_w = nullptr;
     const ggml_tensor* fc1_b = nullptr;
     bool gelu_erf = false;
+    EncoderMlpAct act = EncoderMlpAct::GeluTanh;
     uint32_t mid_size = 0;
     const ggml_tensor* fc2_w = nullptr;
     const ggml_tensor* fc2_b = nullptr;
     uint32_t out_size = 0;
+};
+
+struct MatchedAudioAvgPool {
+    bool valid = false;
+    uint32_t kernel = 0;
+    uint32_t stride = 0;
+    uint32_t out_tokens = 0;
 };
 
 struct MatchedAudioEncoderGraph {
@@ -1034,7 +1048,8 @@ struct MatchedAudioEncoderGraph {
     const ggml_tensor* pos_embd = nullptr;     // Optional [H, S_max] F32 leaf
     size_t pos_embd_byte_offset = 0;
 
-    MatchedChunkedConv2dStem conv2d_stem;      // Optional chunked 2D conv stem prologue
+    std::vector<MatchedConv1dStage> conv1d_stem; // Optional inline 1D conv stem prologue
+    MatchedChunkedConv2dStem conv2d_stem;        // Optional chunked 2D conv stem prologue
 
     uint32_t S = 0;
     uint32_t hidden_size = 0;
@@ -1049,6 +1064,7 @@ struct MatchedAudioEncoderGraph {
     float final_ln_eps = 1e-5f;
 
     MatchedEncoderMlpHead mlp_head;            // Optional 2-layer MLP projector tail
+    MatchedAudioAvgPool avg_pool;              // Optional trailing 1D average pool along token dim
 
     const ggml_tensor* output_tensor = nullptr;
     uint64_t structural_hash = 0;

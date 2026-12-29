@@ -7888,7 +7888,44 @@ bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGra
     if (!cur) return false;
     out.output_tensor = cur;
 
-    // Optional 2-layer MLP projector tail: linear(fc2) <- gelu/gelu_erf <- linear(fc1)
+    // Optional trailing 1D average pooling along sequence dim:
+    //   CPY/CONT(PERMUTE(POOL_1D(AVG, k, s, p=0, CPY/CONT(PERMUTE(x, 1, 0, 2, 3))), 1, 0, 2, 3))
+    {
+        auto unwrap_transpose_2d = [](const ggml_tensor* t) -> const ggml_tensor* {
+            if (!t) return nullptr;
+            if ((t->op == GGML_OP_CPY || t->op == GGML_OP_CONT) && t->src[0]) t = t->src[0];
+            if (!t || (t->op != GGML_OP_PERMUTE && t->op != GGML_OP_TRANSPOSE) || !t->src[0]) return nullptr;
+            if (t->op == GGML_OP_PERMUTE) {
+                if (op_param_i32(t, 0) != 1 || op_param_i32(t, 1) != 0 ||
+                    op_param_i32(t, 2) != 2 || op_param_i32(t, 3) != 3) {
+                    return nullptr;
+                }
+            }
+            return t->src[0];
+        };
+        const ggml_tensor* pool = unwrap_transpose_2d(cur);
+        if (pool && pool->op == GGML_OP_POOL_1D && pool->src[0] &&
+            op_param_i32(pool, 0) == static_cast<int32_t>(GGML_OP_POOL_AVG)) {
+            const int32_t pk = op_param_i32(pool, 1);
+            const int32_t ps = op_param_i32(pool, 2);
+            const int32_t pp = op_param_i32(pool, 3);
+            const ggml_tensor* pre_x = unwrap_transpose_2d(pool->src[0]);
+            if (pk >= 1 && ps >= 1 && pp == 0 && pre_x &&
+                pre_x->type == GGML_TYPE_F32 && pre_x->ne[2] == 1 && pre_x->ne[3] == 1 &&
+                pre_x->ne[0] == cur->ne[0] && pre_x->ne[1] >= pk) {
+                const int64_t expected_out_t = (pre_x->ne[1] - pk) / ps + 1;
+                if (expected_out_t > 0 && cur->ne[1] == expected_out_t) {
+                    out.avg_pool.valid = true;
+                    out.avg_pool.kernel = static_cast<uint32_t>(pk);
+                    out.avg_pool.stride = static_cast<uint32_t>(ps);
+                    out.avg_pool.out_tokens = static_cast<uint32_t>(expected_out_t);
+                    cur = strip_views(pre_x, /*strip_cont=*/false);
+                }
+            }
+        }
+    }
+
+    // Optional 2-layer MLP projector tail: linear(fc2) <- gelu/gelu_erf/relu <- linear(fc1)
     {
         const ggml_tensor* fc2_w = nullptr;
         const ggml_tensor* fc2_b = nullptr;
@@ -7896,7 +7933,18 @@ bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGra
         if (match_linear_audio(cur, fc2_w, fc2_b, fc2_in)) {
             const ggml_tensor* act_in = nullptr;
             bool mlp_erf = false;
+            EncoderMlpAct mlp_act = EncoderMlpAct::GeluTanh;
+            bool act_ok = false;
             if (match_gelu_unary(fc2_in, act_in, mlp_erf)) {
+                mlp_act = mlp_erf ? EncoderMlpAct::GeluErf : EncoderMlpAct::GeluTanh;
+                act_ok = true;
+            } else if (fc2_in && fc2_in->op == GGML_OP_UNARY &&
+                       ggml_get_unary_op(fc2_in) == GGML_UNARY_OP_RELU && fc2_in->src[0]) {
+                act_in = fc2_in->src[0];
+                mlp_act = EncoderMlpAct::Relu;
+                act_ok = true;
+            }
+            if (act_ok) {
                 const ggml_tensor* fc1_w = nullptr;
                 const ggml_tensor* fc1_b = nullptr;
                 const ggml_tensor* fc1_in = nullptr;
@@ -7905,7 +7953,8 @@ bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGra
                     out.mlp_head.valid = true;
                     out.mlp_head.fc1_w = fc1_w;
                     out.mlp_head.fc1_b = fc1_b;
-                    out.mlp_head.gelu_erf = mlp_erf;
+                    out.mlp_head.gelu_erf = (mlp_act == EncoderMlpAct::GeluErf);
+                    out.mlp_head.act = mlp_act;
                     out.mlp_head.mid_size = static_cast<uint32_t>(fc1_w->ne[1]);
                     out.mlp_head.fc2_w = fc2_w;
                     out.mlp_head.fc2_b = fc2_b;
@@ -8263,7 +8312,35 @@ bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGra
                 }
                 break;
             }
-            if (!e || e->op != GGML_OP_NONE || e->type != GGML_TYPE_F32) return false;
+            if (!e) return false;
+            if (e->op != GGML_OP_NONE) {
+                // Optional inline 1D Conv stem prologue feeding CONT(TRANSPOSE(conv_out)) + pos_embd
+                if (!saw_transpose) return false;
+                std::vector<MatchedConv1dStage> rev_stages;
+                const ggml_tensor* sc = e;
+                while (sc && sc->op != GGML_OP_NONE) {
+                    MatchedConv1dStage st{};
+                    const ggml_tensor* prev = nullptr;
+                    if (!match_conv1d_stage(sc, st, prev)) break;
+                    rev_stages.push_back(st);
+                    sc = prev;
+                }
+                if (rev_stages.empty() || !sc || sc->op != GGML_OP_NONE || sc->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (rev_stages.front().out_len != expected_S ||
+                    rev_stages.front().out_channels != expected_H) {
+                    return false;
+                }
+                std::reverse(rev_stages.begin(), rev_stages.end());
+                out.pos_embd = pe_base;
+                out.pos_embd_byte_offset = total_view_offset(pe_side);
+                out.input_tensor = sc;
+                out.input_transposed = false;
+                out.conv1d_stem = std::move(rev_stages);
+                return true;
+            }
+            if (e->type != GGML_TYPE_F32) return false;
             if (saw_transpose) {
                 if (e->ne[0] != expected_S || e->ne[1] != expected_H) return false;
             } else {
@@ -8299,6 +8376,21 @@ bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGra
     hash_combine(h, static_cast<uint64_t>(out.layers.size()));
     hash_combine(h, reinterpret_cast<uintptr_t>(out.pos_embd) ^ out.pos_embd_byte_offset);
     hash_combine(h, reinterpret_cast<uintptr_t>(out.final_ln_w));
+    if (!out.conv1d_stem.empty()) {
+        hash_combine(h, 0xC1D57E4ULL);
+        hash_combine(h, static_cast<uint64_t>(out.conv1d_stem.size()));
+        for (const auto& s : out.conv1d_stem) {
+            hash_combine(h, reinterpret_cast<uintptr_t>(s.weight));
+            hash_combine(h, reinterpret_cast<uintptr_t>(s.bias));
+            hash_combine(h, (static_cast<uint64_t>(s.in_len) << 32) | s.out_len);
+            hash_combine(h, (static_cast<uint64_t>(s.in_channels) << 32) | s.out_channels);
+            hash_combine(h, (static_cast<uint64_t>(s.kernel_size) << 24) |
+                            (static_cast<uint64_t>(s.stride) << 16) |
+                            (static_cast<uint64_t>(s.padding) << 8) |
+                            static_cast<uint64_t>(s.dilation));
+            hash_combine(h, (s.has_gelu ? 2ULL : 0ULL) | (s.gelu_erf ? 1ULL : 0ULL));
+        }
+    }
     if (out.conv2d_stem.valid) {
         hash_combine(h, 0xC2D57E4ULL);
         hash_combine(h, (static_cast<uint64_t>(out.conv2d_stem.n_chunks) << 32) |
@@ -8317,6 +8409,11 @@ bool match_audio_encoder_graph(const ggml_cgraph* cgraph, MatchedAudioEncoderGra
         hash_combine(h, reinterpret_cast<uintptr_t>(out.mlp_head.fc1_w));
         hash_combine(h, reinterpret_cast<uintptr_t>(out.mlp_head.fc2_w));
         hash_combine(h, (static_cast<uint64_t>(out.mlp_head.mid_size) << 32) | out.mlp_head.out_size);
+        hash_combine(h, static_cast<uint64_t>(out.mlp_head.act));
+    }
+    if (out.avg_pool.valid) {
+        hash_combine(h, 0xA769001ULL);
+        hash_combine(h, (static_cast<uint64_t>(out.avg_pool.kernel) << 32) | out.avg_pool.stride);
     }
     for (const auto& ly : out.layers) {
         hash_combine(h, reinterpret_cast<uintptr_t>(ly.q_w));

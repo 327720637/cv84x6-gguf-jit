@@ -115,6 +115,7 @@ struct SdGraphSegment {
     const ggml_tensor* attn_k = nullptr;
     const ggml_tensor* attn_v = nullptr;
     const ggml_tensor* attn_mask = nullptr;
+    bool attn_mask_per_batch = false;                   // True when attn_mask is [S_kv, S_q, B, 1] per-batch mask
     const ggml_tensor* attn_rel_bias_table = nullptr;   // Optional T5 [n_heads, n_buckets] relative bias table
     const ggml_tensor* attn_rel_bias_buckets = nullptr; // Optional T5 [S_kv, S_q] I32 bucket indices
     float attn_scale = 0.0f;
@@ -188,6 +189,9 @@ struct SdGraphSegment {
         Mul = 1,
         Scale = 2,
         Unary = 3,
+        Mish = 4,
+        LeakyRelu = 5,
+        Elu = 6,
     };
     ElemKind elem_kind = ElemKind::Add;
     const ggml_tensor* elem_b = nullptr;
@@ -232,6 +236,8 @@ struct SdGraphSegment {
     float conv1d_clamp_max = 1.0f;
     bool conv1d_has_pad_right = false;
     uint32_t conv1d_pad_right = 0;
+    bool conv1d_input_nlc = false;
+    bool conv1d_output_nlc = false;
     uint32_t ct1d_stride = 1;
     uint32_t ct1d_crop_left = 0;
     uint32_t ct1d_crop_right = 0;

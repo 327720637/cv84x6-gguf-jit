@@ -272,13 +272,17 @@ bool SegmentRun::attention() {
     if (D == 0 || (D % 8u) != 0 || S_q == 0 || S_kv == 0 || H_q == 0 || H_kv == 0 || (H_q % H_kv) != 0) return false;
     const bool has_rel_bias = (seg.attn_rel_bias_table != nullptr && seg.attn_rel_bias_buckets != nullptr);
     const bool has_any_mask = (seg.attn_mask != nullptr || has_rel_bias);
-    if (seg.attn_mask != nullptr &&
+    const bool mask_per_batch = seg.attn_mask_per_batch && seg.attn_mask != nullptr && B > 1u &&
+                                ((seg.attn_mask->ne[2] == static_cast<int64_t>(B) && seg.attn_mask->ne[3] == 1) ||
+                                 (seg.attn_mask->ne[2] == 1 && seg.attn_mask->ne[3] == static_cast<int64_t>(B)));
+    if (seg.attn_mask != nullptr && !mask_per_batch &&
         ((seg.attn_mask->ne[2] != 1 && seg.attn_mask->ne[2] != static_cast<int64_t>(H_q)) ||
          seg.attn_mask->ne[3] != 1)) {
         return false;
     }
-    const bool is_per_head_mask = has_rel_bias ||
-                                  (seg.attn_mask != nullptr && seg.attn_mask->ne[2] == static_cast<int64_t>(H_q) && H_q > 1u);
+    const bool is_per_head_mask =
+        has_rel_bias ||
+        (seg.attn_mask != nullptr && !mask_per_batch && seg.attn_mask->ne[2] == static_cast<int64_t>(H_q) && H_q > 1u);
 
     uint64_t q_off = 0, k_off = 0, v_off = 0;
     size_t q_el = 0, k_el = 0, v_el = 0;
@@ -357,12 +361,13 @@ bool SegmentRun::attention() {
     const uint64_t cached_tmask_dev_addr =
         has_any_mask ? 0ULL : st.get_or_stage_tail_mask(*rt, sp_max.b_kv, tail_valid, mmap);
     std::vector<float> tail_mask;
-    std::vector<float> full_mask_all; // [mask_heads, S_q, s_kv_pad]
+    std::vector<float> full_mask_all; // [mask_batches * mask_heads, S_q, s_kv_pad]
     const uint32_t mask_heads = is_per_head_mask ? H_q : 1u;
+    const uint32_t mask_batches = mask_per_batch ? B : 1u;
     if (has_any_mask) {
         tail_mask.assign(sp_max.b_kv, 0.0f);
         for (uint32_t c = tail_valid; c < sp_max.b_kv; ++c) tail_mask[c] = -1e9f;
-        full_mask_all.assign(static_cast<size_t>(mask_heads) * S_q * sp_max.s_kv_pad, -1e9f);
+        full_mask_all.assign(static_cast<size_t>(mask_batches) * mask_heads * S_q * sp_max.s_kv_pad, -1e9f);
 
         std::vector<float> m_f32;
         size_t m_cols = 0, m_rows = 0, m_planes = 0;
@@ -389,27 +394,30 @@ bool SegmentRun::attention() {
             }
         }
 
-        for (uint32_t mh = 0; mh < mask_heads; ++mh) {
-            const size_t src_plane = (m_planes > 1u) ? static_cast<size_t>(mh) : 0u;
-            for (uint32_t iq = 0; iq < S_q; ++iq) {
-                float* dst = full_mask_all.data() +
-                             (static_cast<size_t>(mh) * S_q + iq) * sp_max.s_kv_pad;
-                const float* mr = (seg.attn_mask != nullptr)
-                                      ? (m_f32.data() + (src_plane * m_rows + (iq % m_rows)) * m_cols)
-                                      : nullptr;
-                const int32_t* br = has_rel_bias ? (rel_bkt_i32.data() + static_cast<size_t>(iq) * S_kv) : nullptr;
-                for (uint32_t ik = 0; ik < S_kv; ++ik) {
-                    float mv = 0.0f;
-                    if (mr != nullptr) {
-                        mv = (ik < m_cols) ? mr[ik] : -1e9f;
+        for (uint32_t mb = 0; mb < mask_batches; ++mb) {
+            for (uint32_t mh = 0; mh < mask_heads; ++mh) {
+                const size_t src_plane = mask_per_batch ? static_cast<size_t>(mb)
+                                                        : ((m_planes > 1u) ? static_cast<size_t>(mh) : 0u);
+                const size_t dst_plane = static_cast<size_t>(mb) * mask_heads + mh;
+                for (uint32_t iq = 0; iq < S_q; ++iq) {
+                    float* dst = full_mask_all.data() + (dst_plane * S_q + iq) * sp_max.s_kv_pad;
+                    const float* mr = (seg.attn_mask != nullptr)
+                                          ? (m_f32.data() + (src_plane * m_rows + (iq % m_rows)) * m_cols)
+                                          : nullptr;
+                    const int32_t* br = has_rel_bias ? (rel_bkt_i32.data() + static_cast<size_t>(iq) * S_kv) : nullptr;
+                    for (uint32_t ik = 0; ik < S_kv; ++ik) {
+                        float mv = 0.0f;
+                        if (mr != nullptr) {
+                            mv = (ik < m_cols) ? mr[ik] : -1e9f;
+                        }
+                        if (br != nullptr) {
+                            int32_t bkt = br[ik];
+                            if (bkt < 0) bkt = 0;
+                            if (bkt >= rel_n_buckets) bkt = static_cast<int32_t>(rel_n_buckets - 1);
+                            mv += rel_tbl_f32[static_cast<size_t>(bkt) * H_q + mh];
+                        }
+                        dst[ik] = (!std::isfinite(mv) || mv < -1e8f) ? -1e9f : mv;
                     }
-                    if (br != nullptr) {
-                        int32_t bkt = br[ik];
-                        if (bkt < 0) bkt = 0;
-                        if (bkt >= rel_n_buckets) bkt = static_cast<int32_t>(rel_n_buckets - 1);
-                        mv += rel_tbl_f32[static_cast<size_t>(bkt) * H_q + mh];
-                    }
-                    dst[ik] = (!std::isfinite(mv) || mv < -1e8f) ? -1e9f : mv;
                 }
             }
         }
@@ -504,8 +512,10 @@ bool SegmentRun::attention() {
                 rel_tmask = 0;
                 rel_amask = tmask_sz;
                 stage_f32_to_ion(pool.aux_ion(), dyn_base + rel_tmask, tail_mask.data(), sp_max.b_kv, mmap);
+                const uint32_t cur_mb = mask_per_batch ? b : 0u;
                 for (uint32_t mh = 0; mh < mask_heads; ++mh) {
-                    const size_t src_off = (static_cast<size_t>(mh) * S_q + q0) * sp_max.s_kv_pad;
+                    const size_t src_off =
+                        ((static_cast<size_t>(cur_mb) * mask_heads + mh) * S_q + q0) * sp_max.s_kv_pad;
                     const uint64_t dst_off = dyn_base + rel_amask + static_cast<uint64_t>(mh) * head_mask_stride;
                     stage_f32_to_ion(pool.aux_ion(), dst_off, full_mask_all.data() + src_off,
                                      static_cast<size_t>(cur_sq) * sp_max.s_kv_pad, mmap);

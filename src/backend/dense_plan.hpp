@@ -17,6 +17,7 @@ struct LlmPlanExecConfig {
     uint32_t fa_n_streams = 1;
     bool fa_per_token_kv_write = false;
     bool fa_per_stream_kv_read = false;
+    uint32_t fa_kv_write_sub256_offs[GqaAttentionConfig::kMaxTagStreams] = {0, 0, 0, 0, 0, 0, 0, 0};
     uint32_t index_streams = 0;
     std::vector<KvWriteRun> fa_kv_write_runs;
     bool fa_causal_suffix = false;

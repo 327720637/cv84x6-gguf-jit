@@ -49,6 +49,18 @@ ggml_status DenseRequest::prefill_equal_streams() {
         const uint32_t max_active_col = batch.last_active_kv(tok_list);
         const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, batch.max_seq);
 
+        uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
+        uint64_t kv_sub256_sig = 0;
+        for (uint32_t s = 0; s < batch.graph_fa_streams && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+            const uint32_t tok0 = s * batch.graph_fa_tps + t0;
+            const uint32_t strm = static_cast<uint32_t>(ctx.host_kidxs_buf[tok0] / batch.max_seq);
+            const uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[tok0] % batch.max_seq);
+            const uint64_t w_shift = static_cast<uint64_t>(strm) * batch.kv_stream_bytes +
+                                     static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
+            kv_w_sub256[s] = static_cast<uint32_t>(w_shift & 255ULL);
+            kv_sub256_sig |= (static_cast<uint64_t>(kv_w_sub256[s] >> 4) << (s * 4u));
+        }
+
         const bool chunk_rep_first = (t0 == 0u);
         const bool chunk_rep_last = (t0 + cur_tps >= batch.graph_fa_tps);
         const uint64_t chunk_rep_key = detail::recurrent_plan_key(
@@ -60,6 +72,9 @@ ggml_status DenseRequest::prefill_equal_streams() {
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                             (static_cast<uint64_t>(per_stream_tags ? 3ULL : 1ULL) << 56) ^
                             chunk_rep_key;
+        if (kv_sub256_sig != 0) {
+            plan_key ^= (kv_sub256_sig * 0xbf58476d1ce4e5b9ULL);
+        }
 
         CachedLlmPlan* plan = nullptr;
         auto lookup_or_build = [&](bool use_lru) -> CachedLlmPlan* {
@@ -90,6 +105,9 @@ ggml_status DenseRequest::prefill_equal_streams() {
             pcfg.fa_n_streams = batch.graph_fa_streams;
             pcfg.fa_per_token_kv_write = per_stream_tags;
             pcfg.fa_per_stream_kv_read = true;
+            for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                pcfg.fa_kv_write_sub256_offs[s] = kv_w_sub256[s];
+            }
             pcfg.share_recurrent_runs = batch.n_gdn_layers > 0 && !state.gdn_is_replay;
             pcfg.gdn_n_seqs = (batch.n_gdn_layers > 0) ? batch.graph_fa_streams : 1u;
             pcfg.gdn_conv_slot_stride = state.gdn_conv4_slot_bytes;
@@ -148,7 +166,7 @@ ggml_status DenseRequest::prefill_equal_streams() {
             uint32_t strm = static_cast<uint32_t>(ctx.host_kidxs_buf[tok0] / batch.max_seq);
             uint32_t local_c = static_cast<uint32_t>(ctx.host_kidxs_buf[tok0] % batch.max_seq);
             uint64_t r_base = batch.kv_buf->base_addr + static_cast<uint64_t>(strm) * batch.kv_stream_bytes;
-            uint64_t w_base = r_base + static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL;
+            uint64_t w_base = (r_base + static_cast<uint64_t>(local_c) * batch.first_fa->head_dim * 2ULL) & ~255ULL;
             req.inputs.push_back({r_base, make_tagged_addr(kMultiKvReadTags[s], 0), 0});
             if (per_stream_tags) {
                 req.inputs.push_back({w_base, make_tagged_addr(kMultiKvWriteTags[s], 0), 0});
@@ -326,6 +344,11 @@ ggml_status DenseRequest::prefill_shared_kv() {
         // have the same M, KV span and physical write run. Their recurrent
         // state programs have different slot counts.
         const uint32_t chunk_seqs = batch.n_gdn_layers && cur_M == g.M ? state.gdn_n_seqs : 1u;
+        const uint64_t kv_write_shift_raw =
+            single_contiguous ? (runs[0].cell_offset * batch.first_fa->head_dim * 2ULL) : 0ULL;
+        const uint32_t kv_write_sub256 = static_cast<uint32_t>(kv_write_shift_raw & 255ULL);
+        const uint32_t kv_write_sub_cells =
+            (batch.first_fa->head_dim > 0) ? (kv_write_sub256 / (batch.first_fa->head_dim * 2u)) : 0u;
         auto bind_streams = [&](LlmPlanExecConfig& pcfg) {
             pcfg.gdn_n_seqs = chunk_seqs;
             pcfg.index_streams = packed.view.rows;
@@ -333,9 +356,10 @@ ggml_status DenseRequest::prefill_shared_kv() {
             if (!single_contiguous) {
                 pcfg.fa_kv_write_runs = runs;
             } else if (pcfg.fa_n_streams > 1) {
-                // The contiguous base has already been shifted to the
-                // first cell. One run spans all the query streams.
-                pcfg.fa_kv_write_runs = {{0, cur_M, 0}};
+                // The contiguous base has already been shifted down to a 256B boundary.
+                pcfg.fa_kv_write_runs = {{0, cur_M, kv_write_sub_cells}};
+            } else {
+                pcfg.fa_kv_write_sub256_offs[0] = kv_write_sub256;
             }
         };
         uint64_t plan_key = g.structural_hash ^
@@ -345,6 +369,9 @@ ggml_status DenseRequest::prefill_shared_kv() {
                             detail::recurrent_plan_key(chunk_seqs, packed.view.rows, state.gdn_replay_n_pend,
                                                        state.gdn_replay_keep && chunk_rep_last,
                                                        chunk_rep_first ? state.gdn_replay_n_rep : nullptr);
+        if (kv_write_sub256 != 0) {
+            plan_key ^= (static_cast<uint64_t>(kv_write_sub256) * 0xbf58476d1ce4e5b9ULL);
+        }
         if (!single_contiguous) {
             plan_key ^= 0x52554E53ULL;
             for (const auto& r : runs) {
@@ -453,8 +480,7 @@ ggml_status DenseRequest::prefill_shared_kv() {
         write_chunk_rope_and_mask(plan, chunk_pos_ptr, tok_list, cur_M, kv_bucket, &packed);
         if (prof) ctx.prof.pp_rope_us += us_since(tp_prope);
 
-        const uint64_t kv_write_shift =
-            single_contiguous ? (runs[0].cell_offset * batch.first_fa->head_dim * 2ULL) : 0ULL;
+        const uint64_t kv_write_shift = kv_write_shift_raw & ~255ULL;
         MultiFullnetRequest req;
         req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
         req.inputs.push_back({batch.kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
