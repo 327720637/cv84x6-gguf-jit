@@ -218,8 +218,10 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         if (l.wk_b) woff.k_b = wbuf0->offset_of(l.wk_b);
         if (l.wv_b) woff.v_b = wbuf0->offset_of(l.wv_b);
         if (l.wo_b) woff.o_b = wbuf0->offset_of(l.wo_b);
+        if (l.attn_sinks) woff.attn_sinks = wbuf0->offset_of(l.attn_sinks);
 
         TransformerLayerConfig tcfg;
+        tcfg.has_attn_sinks = (l.attn_sinks != nullptr);
         tcfg.M = mreq.cur_M;
         tcfg.kv_bucket = mreq.dom_kv_buckets[d];
         tcfg.max_seq = dom.max_seq;

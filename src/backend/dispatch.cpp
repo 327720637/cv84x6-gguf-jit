@@ -132,7 +132,12 @@ LlmExecutor select_llm_executor(const BackendContext& ctx, const MatchedLlmGraph
     if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) return execute_multi_llm_graph;
     if (g.has_linear_hc) return execute_matched_linear_hc_llm_graph;
     if (g.has_hc) return execute_matched_qwen4_llm_graph;
-    if (g.has_moe) return execute_matched_moe_llm_graph;
+    if (g.has_moe) {
+        if (is_multidomain_moe_llm(g)) {
+            return execute_matched_multidomain_llm_graph;
+        }
+        return execute_matched_moe_llm_graph;
+    }
     if (is_shortconv_or_embdnorm_llm(g)) return execute_matched_shortconv_llm_graph;
     if (is_multidomain_llm(g)) return execute_matched_multidomain_llm_graph;
     return execute_matched_dense_graph;

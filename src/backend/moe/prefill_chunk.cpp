@@ -322,6 +322,34 @@ void MoeRequest::run_prefill_layers(const PrefillConfig& config, CachedMoePrefil
         pc.emit_start_barrier = false;
         pc.emit_end_barrier = true;
         pc.base_msg_id = 0x18;
+        pc.glu_act = l.moe.glu_act;
+        pc.glu_alpha = l.moe.glu_alpha;
+        pc.glu_limit = l.moe.glu_limit;
+        if (l.moe.gate_up_exps_b) {
+            pc.has_gate_exps_bias = true;
+            pc.has_up_exps_bias = true;
+            pc.tag_exps_bias = kTagLayerWeights;
+            pc.offset_gate_exps_bias = wbuf0->offset_of(l.moe.gate_up_exps_b);
+            pc.offset_up_exps_bias = pc.offset_gate_exps_bias + static_cast<uint64_t>(l.moe.ffn_exp_size) * 4ULL;
+            pc.gate_exps_bias_stride = static_cast<uint64_t>(l.moe.ffn_exp_size) * 8ULL;
+            pc.up_exps_bias_stride = static_cast<uint64_t>(l.moe.ffn_exp_size) * 8ULL;
+        } else {
+            if (l.moe.gate_exps_b) {
+                pc.has_gate_exps_bias = true;
+                pc.tag_exps_bias = kTagLayerWeights;
+                pc.offset_gate_exps_bias = wbuf0->offset_of(l.moe.gate_exps_b);
+            }
+            if (l.moe.up_exps_b) {
+                pc.has_up_exps_bias = true;
+                pc.tag_exps_bias = kTagLayerWeights;
+                pc.offset_up_exps_bias = wbuf0->offset_of(l.moe.up_exps_b);
+            }
+        }
+        if (l.moe.down_exps_b) {
+            pc.has_down_exps_bias = true;
+            pc.tag_exps_bias = kTagLayerWeights;
+            pc.offset_down_exps_bias = wbuf0->offset_of(l.moe.down_exps_b);
+        }
 
         // 3. Wave-split CPU/NPU async overlap when >= 16 buckets:
         //    Wave 0 (slot 0): Gather + first 1/4 buckets by default -> launch_async IMMEDIATELY!

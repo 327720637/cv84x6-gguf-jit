@@ -618,4 +618,39 @@ TEST_CASE(uneven_64_aligned_pmoe_ffn_and_experts_tp2_tp4) {
     ASSERT_EQ(aligned_shard_len(704u, 4u, 3u, 64u), 128u);
 }
 
+TEST_CASE(sharding_uneven_mxfp4_exps_bias_and_attn_sinks_tp2) {
+    // 64-aligned odd-multiple ef=2880 (45*64 -> [1472, 1408] for TP=2) with MXFP4 weights,
+    // per-expert F32 biases, router bias, O-proj bias, and per-head attention sinks.
+    const int64_t ne_exp_w[4]   = {2880, 2880, 32, 1};
+    const int64_t ne_exp_b[4]   = {2880, 32, 1, 1};
+    const int64_t ne_rt_b[4]    = {32, 1, 1, 1};
+    const int64_t ne_o_b[4]     = {2880, 1, 1, 1};
+    const int64_t ne_sinks[4]   = {64, 1, 1, 1};
+
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_exps.weight", GGML_TYPE_MXFP4, ne_exp_w, 2u, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_up_exps.weight", GGML_TYPE_MXFP4, ne_exp_w, 2u, false, true) ==
+                TensorShardKind::ColSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.weight", GGML_TYPE_MXFP4, ne_exp_w, 2u, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_exps.bias", GGML_TYPE_F32, ne_exp_b, 2u, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_up_exps.bias", GGML_TYPE_F32, ne_exp_b, 2u, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down_exps.bias", GGML_TYPE_F32, ne_exp_b, 2u, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_gate_inp.bias", GGML_TYPE_F32, ne_rt_b, 2u, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_output.bias", GGML_TYPE_F32, ne_o_b, 2u, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.attn_sinks.weight", GGML_TYPE_F32, ne_sinks, 2u, false, true) ==
+                TensorShardKind::GdnHead1dSplit);
+
+    ASSERT_EQ(aligned_shard_len(2880u, 2u, 0u, 64u), 1472u);
+    ASSERT_EQ(aligned_shard_len(2880u, 2u, 1u, 64u), 1408u);
+    ASSERT_EQ(aligned_shard_offset(2880u, 2u, 1u, 64u), 1472u);
+    ASSERT_EQ(aligned_shard_len(64u, 2u, 0u, 1u), 32u);
+    ASSERT_EQ(aligned_shard_len(64u, 2u, 1u, 1u), 32u);
+}
+
 int main() { return test_fw::run_all("multi-chip sharding"); }

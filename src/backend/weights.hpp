@@ -41,13 +41,16 @@ struct MoeAuxLayerOffsets {
     uint64_t gdn_alpha_bf16_off = 0;
     uint64_t gdn_beta_bf16_off = 0;
     uint64_t router_w_bf16_off = 0;
+    uint64_t router_bias_off = 0;
     uint64_t exp_probs_b_off = 0;
     uint64_t down_exps_scale_off = 0;
     bool gdn_alpha_is_bf16 = false;
     bool gdn_beta_is_bf16 = false;
     bool router_is_bf16 = false;
+    bool has_router_bias = false;
     bool has_exp_probs_b = false;
     bool has_down_exps_scale = false;
+    std::vector<float> router_bias_host;
     std::vector<float> exp_probs_b_host;
     std::vector<float> down_exps_scale_host;
 };

@@ -463,7 +463,8 @@ void MultiBufferState::finalize_layout() {
                        pl.kind == TensorShardKind::GateUpExpsSplit ||
                        (pl.kind == TensorShardKind::RowSplit &&
                         (ends_with(rec.name, ".ffn_down.weight") || ends_with(rec.name, ".ffn_down_exps.weight") ||
-                         ends_with(rec.name, ".ffn_down_shexp.weight")) &&
+                         ends_with(rec.name, ".ffn_down_shexp.weight") ||
+                         ends_with(rec.name, ".ffn_gate_exps.bias") || ends_with(rec.name, ".ffn_up_exps.bias")) &&
                         is_aligned_shardable(rec.ne[0], static_cast<uint32_t>(n_ranks), 64u))) {
                 pl.split_align = 64u;
             }

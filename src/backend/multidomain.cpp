@@ -23,7 +23,7 @@ bool is_multidomain_llm(const MatchedLlmGraph& g) {
     bool any_attn_gate = false;
     const MatchedLlmLayer* ref_fa = nullptr;
     for (const auto& l : g.layers) {
-        if (l.is_gdn) continue;
+        if (l.is_gdn || l.is_shortconv) continue;
         if (l.kv_shared || !l.has_rope) return true;
         any_attn_gate |= l.attn_output_gate;
         if (!ref_fa) {
@@ -49,6 +49,14 @@ bool is_multidomain_llm(const MatchedLlmGraph& g) {
     return false;
 }
 
+bool is_multidomain_moe_llm(const MatchedLlmGraph& g) {
+    if (!g.has_moe || g.has_shortconv || g.has_hc || g.has_linear_hc) return false;
+    for (const auto& l : g.layers) {
+        if (l.is_gdn || l.is_gdp || l.is_shortconv) return false;
+    }
+    return is_multidomain_llm(g);
+}
+
 ggml_status execute_matched_multidomain_llm_graph(BackendContext& ctx, const MatchedLlmGraph& g) {
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
@@ -62,14 +70,16 @@ ggml_status execute_matched_multidomain_llm_graph(BackendContext& ctx, const Mat
 }
 
 bool MultiDomainRequest::discover() {
-    // Verify all layers are FA (no GDN mixed with multi-domain tags) and share wbuf0
+    // Verify all layers are FA (no GDN/ShortConv/HC mixed with multi-domain tags) and share wbuf0
     for (const auto& l : g.layers) {
-        if (l.is_gdn || l.is_moe || l.is_hc) return false;
+        if (l.is_gdn || l.is_shortconv || l.is_hc) return false;
         if (l.attn_norm_w->buffer != g.layers[0].attn_norm_w->buffer) return false;
         if (l.is_parallel_dense_moe) {
             if (!l.parallel_moe.dense_down_w || !l.parallel_moe.moe.down_exps_w) return false;
             if (l.parallel_moe.dense_down_w->buffer != g.layers[0].attn_norm_w->buffer) return false;
             if (l.parallel_moe.moe.down_exps_w->buffer != g.layers[0].attn_norm_w->buffer) return false;
+        } else if (l.is_moe) {
+            if (!l.moe.down_exps_w || l.moe.down_exps_w->buffer != g.layers[0].attn_norm_w->buffer) return false;
         } else {
             if (!l.w_down || l.w_down->buffer != g.layers[0].attn_norm_w->buffer) return false;
         }
@@ -78,15 +88,16 @@ bool MultiDomainRequest::discover() {
         return false;
     }
 
-    if (g.has_parallel_dense_moe) {
+    if (g.has_parallel_dense_moe || g.has_moe) {
         pmoe_w.resize(g.layers.size());
         for (size_t i = 0; i < g.layers.size(); ++i) {
             const auto& l = g.layers[i];
-            if (!l.is_parallel_dense_moe) continue;
+            if (!l.is_parallel_dense_moe && !l.is_moe) continue;
+            const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
             if (!resolve_moe_layer_weights(l, wbuf0, pmoe_w[i])) return false;
-            max_ffn_exp = std::max(max_ffn_exp, l.parallel_moe.moe.ffn_exp_size);
-            max_top_k = std::max(max_top_k, l.parallel_moe.moe.top_k);
-            max_experts = std::max(max_experts, l.parallel_moe.moe.n_experts);
+            max_ffn_exp = std::max(max_ffn_exp, moe.ffn_exp_size);
+            max_top_k = std::max(max_top_k, moe.top_k);
+            max_experts = std::max(max_experts, moe.n_experts);
             if (!pmoe_w[i].gate_sliced.enabled() || !pmoe_w[i].up_sliced.enabled() ||
                 !pmoe_w[i].down_sliced.enabled()) {
                 all_pmoe_sliced = false;
@@ -424,7 +435,7 @@ bool MultiDomainRequest::stage_inputs() {
 }
 
 ggml_status MultiDomainRequest::run() {
-    if (g.has_parallel_dense_moe) {
+    if (g.has_parallel_dense_moe || g.has_moe) {
         return run_parallel_moe();
     }
     bool all_write_shifts_aligned = true;

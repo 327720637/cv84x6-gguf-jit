@@ -5293,6 +5293,126 @@ TEST_CASE(match_hybrid_conv2d_gqa_vision_tower) {
     ASSERT_TRUE(!neg.layers[0].is_conv2d_layer);
 }
 
+TEST_CASE(graph_match_swa_full_sinks_swiglu_oai_moe_bias) {
+    auto build_graph = [](bool with_sinks, bool with_exps_bias, MatchedLlmGraph& out) -> bool {
+        const int64_t H = 256, D = 64, NH = 8, NKV = 2, Q_DIM = NH * D, KV_DIM = NKV * D;
+        const int64_t E = 8, K_TOP = 2, EF = 256, V = 512, M = 4;
+        const size_t mem_sz = 16u * 1024u * 1024u;
+        ggml_init_params p{mem_sz, nullptr, true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* tok_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V);
+        ggml_tensor* tok_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs_swa = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* k_idxs_full = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 128, M);
+        ggml_tensor* mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 256, M);
+
+        ggml_tensor* inpL = ggml_get_rows(ctx, tok_embd, tok_ids);
+        std::vector<ggml_tensor*> kv_writes;
+        for (int il = 0; il < 2; ++il) {
+            const bool is_swa = (il % 2 == 0);
+            const int64_t max_seq = is_swa ? 128 : 256;
+            ggml_tensor* inpSA = inpL;
+
+            ggml_tensor* cur = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-5f),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* q = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, Q_DIM), cur),
+                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, Q_DIM));
+            ggml_tensor* k = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, KV_DIM), cur),
+                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, KV_DIM));
+            ggml_tensor* v = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, KV_DIM), cur),
+                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, KV_DIM));
+
+            q = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, q, D, NH, M), inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 4096,
+                              150000.0f, 1.0f / 32.0f, 1.0f, 1.0f, 32.0f, 1.0f);
+            k = ggml_rope_ext(ctx, ggml_reshape_3d(ctx, k, D, NKV, M), inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 4096,
+                              150000.0f, 1.0f / 32.0f, 1.0f, 1.0f, 32.0f, 1.0f);
+
+            ggml_tensor* kc = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, KV_DIM, max_seq);
+            ggml_tensor* vc = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, KV_DIM, max_seq);
+            kv_writes.push_back(ggml_set_rows(ctx, kc, ggml_reshape_2d(ctx, k, KV_DIM, M), is_swa ? k_idxs_swa : k_idxs_full));
+            kv_writes.push_back(ggml_set_rows(ctx, vc, ggml_reshape_2d(ctx, v, KV_DIM, M), is_swa ? k_idxs_swa : k_idxs_full));
+
+            ggml_tensor* kv_k = ggml_permute(ctx, ggml_view_3d(ctx, kc, D, NKV, max_seq, D * 2, KV_DIM * 2, 0), 0, 2, 1, 3);
+            ggml_tensor* kv_v = ggml_permute(ctx, ggml_view_3d(ctx, vc, D, NKV, max_seq, D * 2, KV_DIM * 2, 0), 0, 2, 1, 3);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3), kv_k, kv_v,
+                                                  is_swa ? mask_swa : mask_full, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+            if (with_sinks) {
+                ggml_flash_attn_ext_set_sinks(fa, ggml_new_tensor_1d(ctx, GGML_TYPE_F32, NH));
+            }
+            cur = ggml_reshape_2d(ctx, fa, Q_DIM, M);
+            cur = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, Q_DIM, H), cur),
+                           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* ffn_inp = ggml_add(ctx, cur, inpSA);
+
+            ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-5f),
+                                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            // Router with bias + SOFTMAX_WEIGHT (top-k on logits, then softmax on top-k)
+            ggml_tensor* logits = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, E), fn),
+                                           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, E));
+            ggml_tensor* selected = ggml_view_2d(ctx, ggml_argsort(ctx, logits, GGML_SORT_ORDER_DESC), K_TOP, M,
+                                                 E * sizeof(int32_t), 0);
+            ggml_tensor* probs = ggml_soft_max(ctx, ggml_reshape_2d(ctx, ggml_get_rows(ctx, ggml_reshape_3d(ctx, logits, 1, E, M), selected), K_TOP, M));
+            ggml_tensor* weights = ggml_reshape_3d(ctx, probs, 1, K_TOP, M);
+
+            ggml_tensor* fn3 = ggml_reshape_3d(ctx, fn, H, 1, M);
+            ggml_tensor* g_exp = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, H, EF, E), fn3, selected);
+            ggml_tensor* u_exp = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, H, EF, E), fn3, selected);
+            if (with_exps_bias) {
+                g_exp = ggml_add_id(ctx, g_exp, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, EF, E), selected);
+                u_exp = ggml_add_id(ctx, u_exp, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, EF, E), selected);
+            }
+            ggml_tensor* act = ggml_swiglu_oai(ctx, g_exp, u_exp, 1.702f, 7.0f);
+            ggml_tensor* d_exp = ggml_mul_mat_id(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_MXFP4, EF, H, E), act, selected);
+            if (with_exps_bias) {
+                d_exp = ggml_add_id(ctx, d_exp, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, E), selected);
+            }
+            d_exp = ggml_mul(ctx, d_exp, weights);
+            ggml_tensor* e0 = ggml_view_2d(ctx, d_exp, H, M, d_exp->nb[2], 0);
+            ggml_tensor* e1 = ggml_view_2d(ctx, d_exp, H, M, d_exp->nb[2], d_exp->nb[1]);
+            inpL = ggml_add(ctx, ggml_add(ctx, e0, e1), ffn_inp);
+        }
+
+        ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, inpL, 1e-5f),
+                                         ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V), out_norm);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        for (auto* kw : kv_writes) ggml_build_forward_expand(gf, kw);
+        ggml_build_forward_expand(gf, logits);
+
+        const bool ok = match_transformer_llm_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    MatchedLlmGraph m_full, m_nosinks, m_nobias;
+    ASSERT_TRUE(build_graph(true, true, m_full));
+    ASSERT_TRUE(build_graph(false, true, m_nosinks));
+    ASSERT_TRUE(build_graph(true, false, m_nobias));
+
+    ASSERT_EQ(m_full.layers.size(), 2u);
+    ASSERT_TRUE(m_full.has_moe);
+    ASSERT_TRUE(m_full.structural_hash != m_nosinks.structural_hash);
+    ASSERT_TRUE(m_full.structural_hash != m_nobias.structural_hash);
+    for (size_t i = 0; i < 2u; ++i) {
+        const auto& ly = m_full.layers[i];
+        ASSERT_TRUE(ly.attn_sinks != nullptr);
+        ASSERT_TRUE(ly.wo_b != nullptr);
+        ASSERT_TRUE(ly.is_moe);
+        ASSERT_TRUE(ly.moe.gating_func == MoeGatingFunc::SoftmaxWeight);
+        ASSERT_TRUE(ly.moe.gate_inp_b != nullptr);
+        ASSERT_TRUE(ly.moe.gate_exps_b != nullptr);
+        ASSERT_TRUE(ly.moe.up_exps_b != nullptr);
+        ASSERT_TRUE(ly.moe.down_exps_b != nullptr);
+        ASSERT_TRUE(ly.moe.glu_act == GluAct::SwigluOai);
+        ASSERT_TRUE(std::fabs(ly.moe.glu_alpha - 1.702f) < 1e-5f);
+        ASSERT_TRUE(std::fabs(ly.moe.glu_limit - 7.0f) < 1e-5f);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

@@ -684,7 +684,7 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
     if (g.has_hc) {
         return execute_tp_hc(ctx, *group, g, rank_g, ffn_only);
     }
-    if (g.has_parallel_dense_moe) {
+    if (g.has_parallel_dense_moe || is_multidomain_moe_llm(g)) {
         return execute_tp_pmoe(ctx, *group, g, rank_g, ffn_only);
     }
     if (g.has_moe) {

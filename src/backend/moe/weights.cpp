@@ -150,6 +150,7 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
             const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
             mix(moe.n_experts);
             mix_t(moe.gate_inp_w);
+            mix_t(moe.gate_inp_b);
             mix_t(moe.exp_probs_b);
             mix_t(moe.down_exps_scale);
         }
@@ -208,6 +209,10 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
                 o.router_is_bf16 = true;
                 o.router_w_bf16_off = reserve(static_cast<size_t>(moe.gate_inp_w->ne[0]) *
                                               static_cast<size_t>(moe.gate_inp_w->ne[1]) * sizeof(uint16_t));
+            }
+            if (moe.gate_inp_b != nullptr) {
+                o.has_router_bias = true;
+                o.router_bias_off = reserve(static_cast<size_t>(moe.n_experts) * sizeof(float));
             }
             if (moe.exp_probs_b != nullptr) {
                 o.has_exp_probs_b = true;
@@ -285,6 +290,19 @@ const MoeAuxPack& ensure_moe_aux_pack(BufferContext* wbuf0, BareRuntime& rt, con
         if (l.is_moe || l.is_parallel_dense_moe) {
             const auto& moe = l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
             if (o.router_is_bf16) upload_float_as_bf16(moe.gate_inp_w, o.router_w_bf16_off);
+            if (moe.gate_inp_b != nullptr) {
+                o.router_bias_host = fetch_tensor_as_f32_flat(moe.gate_inp_b);
+                if (o.router_bias_host.size() < moe.n_experts ||
+                    !std::all_of(o.router_bias_host.begin(), o.router_bias_host.end(),
+                                 [](float v) { return std::isfinite(v); })) {
+                    throw std::domain_error("invalid MoE gate_inp bias");
+                }
+                if (o.has_router_bias) {
+                    aux_ion.upload(o.router_bias_host.data(),
+                                   static_cast<size_t>(moe.n_experts) * sizeof(float),
+                                   static_cast<size_t>(o.router_bias_off));
+                }
+            }
             if (moe.exp_probs_b != nullptr) {
                 o.exp_probs_b_host = fetch_tensor_as_f32_flat(moe.exp_probs_b);
                 if (o.exp_probs_b_host.size() < moe.n_experts ||

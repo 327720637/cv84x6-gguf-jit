@@ -53,6 +53,7 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     }
     R(l.wo);
     R(l.wo_b);
+    R(l.attn_sinks);
     R(l.attn_post_norm_w);
 
     R(l.gdn_wqkv);
@@ -81,12 +82,17 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
 
     if (l.is_moe) {
         R(l.moe.gate_inp_w);
+        R(l.moe.gate_inp_b);
         R(l.moe.exp_probs_b);
         R(l.moe.down_exps_scale);
         R(l.moe.gate_exps_w);
         R(l.moe.up_exps_w);
         R(l.moe.gate_up_exps_w);
         R(l.moe.down_exps_w);
+        R(l.moe.gate_exps_b);
+        R(l.moe.up_exps_b);
+        R(l.moe.gate_up_exps_b);
+        R(l.moe.down_exps_b);
         R(l.moe.router_pre_norm_w);
         R(l.moe.shexp_gate_w);
         R(l.moe.shexp_up_w);
@@ -104,12 +110,17 @@ MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
         R(pm.moe_post_norm_w);
         R(pm.combined_post_norm_w);
         R(pm.moe.gate_inp_w);
+        R(pm.moe.gate_inp_b);
         R(pm.moe.exp_probs_b);
         R(pm.moe.down_exps_scale);
         R(pm.moe.gate_exps_w);
         R(pm.moe.up_exps_w);
         R(pm.moe.gate_up_exps_w);
         R(pm.moe.down_exps_w);
+        R(pm.moe.gate_exps_b);
+        R(pm.moe.up_exps_b);
+        R(pm.moe.gate_up_exps_b);
+        R(pm.moe.down_exps_b);
         R(pm.moe.router_pre_norm_w);
         R(pm.moe.shexp_gate_w);
         R(pm.moe.shexp_up_w);
@@ -1189,7 +1200,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         return execute_multi_pp_hc(ctx, *group, g, stage_g);
     }
 
-    const bool is_pmoe = g.has_parallel_dense_moe;
+    const bool is_pmoe = g.has_parallel_dense_moe || is_multidomain_moe_llm(g);
     const bool is_multidomain = !g.has_hc && (is_pmoe || (!g.has_moe && is_multidomain_llm(g)));
     const bool use_c2c = env_flag("CV84X6_PP_C2C") && n_ranks == 2u && group->c2c_allreduce_ready() &&
                          !ctx.multi_link.force_host_xfer();
@@ -1222,7 +1233,7 @@ ggml_status execute_multi_pp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             if (r > 0u) {
                 sc.host_outids_buf = ctx.host_outids_buf;
             }
-            ggml_status st = (stage_g[r].has_moe && !stage_g[r].has_parallel_dense_moe)
+            ggml_status st = (stage_g[r].has_moe && !is_pmoe)
                                  ? execute_matched_moe_llm_graph(sc, stage_g[r])
                                  : (is_multidomain
                                         ? execute_matched_multidomain_llm_graph(sc, stage_g[r])

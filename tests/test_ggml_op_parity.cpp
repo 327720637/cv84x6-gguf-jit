@@ -386,6 +386,22 @@ void elementwise(Suite& s) {
             return ggml_glu_split(f.ctx, f.values(GGML_TYPE_F32, 16, 3), f.values(GGML_TYPE_F32, 16, 3, 1, 1, 5), op);
         });
     }
+    s.check("SWIGLU_OAI", [](Fixture& f) {
+        std::vector<float> g_vals(32 * 4), u_vals(32 * 4);
+        for (size_t i = 0; i < g_vals.size(); ++i) {
+            g_vals[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 1.5f; // spans [-13.5, +13.5]
+            u_vals[i] = static_cast<float>(static_cast<int>((i * 7) % 19) - 9) * 1.5f;
+        }
+        auto g = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 32, 4), g_vals);
+        auto u = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 32, 4), u_vals);
+        return ggml_swiglu_oai(f.ctx, g, u, 1.702f, 7.0f);
+    });
+    s.check("ADD_ID", [](Fixture& f) {
+        auto as = f.values(GGML_TYPE_F32, 16, 3, 4);
+        auto b = f.values(GGML_TYPE_F32, 16, 8, 1, 1, 3);
+        auto ids = f.i32({0, 5, -1,  2, 7, 1,  -1, 3, 6,  4, 0, 2}, 4);
+        return ggml_add_id(f.ctx, as, b, ids);
+    });
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16}) {
         s.check(std::string("FILL ") + ggml_type_name(type), [=](Fixture& f) {
             return ggml_fill(f.ctx, f.values(type, 11, 3), -0.375f);

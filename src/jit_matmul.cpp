@@ -1775,6 +1775,70 @@ void emit_mm_ar_bin(CoreCmdStream& st, ArEuType op, TiuPrec prec,
     st.emit_ar(a);
 }
 
+void emit_mm_ar_const(CoreCmdStream& st, ArEuType op, TiuPrec prec,
+                      uint32_t c, uint32_t w, uint32_t dst, uint32_t s0, uint32_t imm) {
+    ArDesc a;
+    a.tsk_eu_typ = op;
+    a.tsk_opd_num = 2;
+    a.opt_opd1_const = 1;
+    a.opt_res0_prec = prec;
+    a.opt_opd0_prec = prec;
+    a.opt_opd1_prec = prec;
+    a.res0_c = static_cast<uint16_t>(c);
+    a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst;
+    a.opd0_addr = s0;
+    a.opd1_addr = imm;
+    st.emit_ar(a);
+}
+
+void emit_mm_ar_clamp_f32(CoreCmdStream& st, uint32_t c, uint32_t w,
+                          uint32_t dst, uint32_t src, float lo, float hi) {
+    uint32_t lo_u = 0, hi_u = 0;
+    std::memcpy(&lo_u, &lo, sizeof(lo_u));
+    std::memcpy(&hi_u, &hi, sizeof(hi_u));
+    ArDesc cl;
+    cl.tsk_eu_typ = ArEuType::Clamp;
+    cl.tsk_opd_num = 3;
+    cl.opt_opd1_const = 1;
+    cl.opt_opd2_const = 1;
+    cl.opt_opd2_sign = 1;
+    cl.opt_res0_prec = TiuPrec::Fp32;
+    cl.opt_opd0_prec = TiuPrec::Fp32;
+    cl.opt_opd1_prec = TiuPrec::Fp32;
+    cl.opt_opd2_prec = TiuPrec::Fp32;
+    cl.res0_c = static_cast<uint16_t>(c);
+    cl.res0_w = static_cast<uint16_t>(w);
+    cl.res0_addr = dst;
+    cl.opd0_addr = src;
+    cl.opd1_addr = lo_u;
+    cl.opd2_addr = hi_u;
+    st.emit_ar(cl);
+}
+
+void emit_mm_ar_bcast_w(CoreCmdStream& st, ArEuType op, TiuPrec prec,
+                        uint32_t c, uint32_t w, uint32_t dst, uint32_t s0, uint32_t s1_col) {
+    const uint32_t eu = kEuBytes / (prec == TiuPrec::Fp32 ? 4u : 2u);
+    const uint32_t slices = div_up(c, kNpuNum);
+    ArDesc a;
+    a.tsk_eu_typ = op;
+    a.tsk_opd_num = 2;
+    a.opt_res0_prec = prec;
+    a.opt_opd0_prec = prec;
+    a.opt_opd1_prec = prec;
+    a.short_opd1_str = ShortStride::UserStride;
+    a.res0_c = static_cast<uint16_t>(c);
+    a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst;
+    a.opd0_addr = s0;
+    a.opd1_addr = s1_col;
+    a.opd1_n_str = slices * eu;
+    a.opd1_c_str = eu;
+    a.opd1_h_str = 0;
+    a.opd1_w_str = 0;
+    st.emit_ar(a);
+}
+
 void emit_mm_ar_bcast_c(CoreCmdStream& st, ArEuType op, TiuPrec prec,
                         uint32_t c, uint32_t w, uint32_t dst, uint32_t s0, uint32_t s1_bc) {
     ArDesc a;
@@ -1821,6 +1885,22 @@ DmaTensorDesc make_s2l_f32_bias(uint32_t tn, uint8_t tag_bias, uint64_t offset_b
     d.src_nstride = tn; d.src_cstride = tn; d.src_hstride = tn; d.src_wstride = 1;
     d.dst_nsize = 1; d.dst_csize = 1; d.dst_hsize = 1; d.dst_wsize = static_cast<uint16_t>(tn);
     d.dst_nstride = w_eu; d.dst_cstride = w_eu; d.dst_hstride = w_eu; d.dst_wstride = 1;
+    d.src_addr = make_tagged_addr(tag_bias, offset_bias + static_cast<uint64_t>(n_abs) * 4ULL);
+    d.dst_addr = make_lmem_dma_addr(dst_lmem);
+    return d;
+}
+
+DmaTensorDesc make_s2l_f32_bias_col(uint32_t tn, uint8_t tag_bias, uint64_t offset_bias,
+                                    uint32_t n_abs, uint32_t dst_lmem) {
+    const uint32_t eu = kEuBytes / 4u;
+    const uint32_t slices = div_up(tn, kNpuNum);
+    DmaTensorDesc d;
+    d.stride_enable = 1;
+    d.src_data_format = DmaFormat::Fp32;
+    d.src_nsize = 1; d.src_csize = static_cast<uint16_t>(tn); d.src_hsize = 1; d.src_wsize = 1;
+    d.src_nstride = tn; d.src_cstride = 1; d.src_hstride = 1; d.src_wstride = 1;
+    d.dst_nsize = 1; d.dst_csize = static_cast<uint16_t>(tn); d.dst_hsize = 1; d.dst_wsize = 1;
+    d.dst_nstride = slices * eu; d.dst_cstride = eu; d.dst_hstride = eu; d.dst_wstride = 1;
     d.src_addr = make_tagged_addr(tag_bias, offset_bias + static_cast<uint64_t>(n_abs) * 4ULL);
     d.dst_addr = make_lmem_dma_addr(dst_lmem);
     return d;
@@ -2305,6 +2385,10 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
         uint32_t up_bf_addr = 0;
         uint32_t yt_addr = 0;
         uint32_t y_out_addr[2] = {0, 0};
+        uint32_t g_bias_addr[2] = {0, 0};
+        uint32_t u_bias_addr = 0;
+        uint32_t g_bias_bc_addr = 0;
+        uint32_t u_bias_bc_addr = 0;
         uint32_t total_bytes = 0;
     };
 
@@ -2340,7 +2424,7 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                ? align64(w_lanes * align_up(tm, kEuBytes / 4u) * 4u)
                                : align64(sw_lanes * align_up(tn, kEuBytes / 4u) * 4u);
         l.sw_f32_stride = f32_one;
-        // Widen up after activation consumes tmp0. Silu and GeluTanh use 5 buffers; GeluErf uses 6.
+        // Widen up after activation consumes tmp0. Silu, SwigluOai and GeluTanh use 5 buffers; GeluErf uses 6.
         const uint32_t sw_bufs = (cfg.act == GluAct::GeluErf) ? 6u : 5u;
         uint32_t sw_bytes = sw_bufs * f32_one;
         l.dq_and_sw_addr = cur;
@@ -2356,6 +2440,14 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             uint32_t y_one = align64(bf16_eu_stride(tn) * 2u);
             l.y_out_addr[0] = cur; cur += y_one;
             l.y_out_addr[1] = cur; cur += y_one;
+            const uint32_t b_col_bytes = align64(w_lanes * kEuBytes);
+            if (cfg.has_gate_bias) {
+                l.g_bias_addr[0] = cur; cur += b_col_bytes;
+                l.g_bias_addr[1] = cur; cur += b_col_bytes;
+            }
+            if (cfg.has_up_bias) {
+                l.u_bias_addr = cur; cur += b_col_bytes;
+            }
         } else {
             uint32_t y_one = align64(x_lanes * bf16_eu_stride(tn) * 2u);
             l.gate_bf_addr = cur; cur += y_one;
@@ -2364,6 +2456,16 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             // overwrite up in place after both inputs have been widened.
             // The phase fence keeps every store ahead of the next up MM.
             l.y_out_addr[0] = l.y_out_addr[1] = l.up_bf_addr;
+            const uint32_t b_row_bytes = align64(align_up(tn, kEuBytes / 4u) * 4u);
+            if (cfg.has_gate_bias) {
+                l.g_bias_addr[0] = cur; cur += b_row_bytes;
+                l.g_bias_addr[1] = cur; cur += b_row_bytes;
+                l.g_bias_bc_addr = cur; cur += b_row_bytes;
+            }
+            if (cfg.has_up_bias) {
+                l.u_bias_addr = cur; cur += b_row_bytes;
+                l.u_bias_bc_addr = cur; cur += b_row_bytes;
+            }
         }
         l.total_bytes = cur;
         return l;
@@ -2410,19 +2512,53 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
     const uint32_t tmp4 = sig_f + lmem.sw_f32_stride;
 
     auto emit_glu_tile = [&](CoreCmdStream& st, uint32_t c_dim, uint32_t w_dim,
-                             uint32_t g_bf, uint32_t u_bf, uint32_t o_bf) {
+                             uint32_t g_bf, uint32_t u_bf, uint32_t o_bf,
+                             uint32_t g_bias, uint32_t u_bias) {
+        auto add_bias = [&](uint32_t dst_f, uint32_t bias_a) {
+            if (!bias_a) return;
+            if (decode_path) {
+                if (w_dim == 1u) {
+                    emit_mm_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, c_dim, 1u, dst_f, dst_f, bias_a);
+                } else {
+                    emit_mm_ar_bcast_w(st, ArEuType::Add, TiuPrec::Fp32, c_dim, w_dim, dst_f, dst_f, bias_a);
+                }
+            } else {
+                emit_mm_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, c_dim, w_dim, dst_f, dst_f, bias_a);
+            }
+        };
         emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, gate_f, g_bf);
+        add_bias(gate_f, g_bias);
         if (cfg.act == GluAct::GeluTanh) {
             emit_lmem_fp32_gelu_tanh(st, c_dim, w_dim, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
             emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            add_bias(up_f, u_bias);
             detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, sig_f, up_f);
         } else if (cfg.act == GluAct::GeluErf) {
             emit_lmem_fp32_gelu_erf(st, c_dim, w_dim, gate_f, gate_f, tmp0, tmp1, tmp2, sig_f, tmp4);
             emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            add_bias(up_f, u_bias);
+            detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
+        } else if (cfg.act == GluAct::SwigluOai) {
+            uint32_t lim_u = 0, alpha_u = 0, one_u = 0;
+            const float lim = cfg.glu_limit;
+            const float alpha = cfg.glu_alpha;
+            const float one = 1.0f;
+            std::memcpy(&lim_u, &lim, sizeof(lim_u));
+            std::memcpy(&alpha_u, &alpha, sizeof(alpha_u));
+            std::memcpy(&one_u, &one, sizeof(one_u));
+            emit_mm_ar_const(st, ArEuType::Min, TiuPrec::Fp32, c_dim, w_dim, gate_f, gate_f, lim_u);
+            emit_mm_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, c_dim, w_dim, sig_f, gate_f, alpha_u);
+            emit_lmem_fp32_sigmoid(st, c_dim, w_dim, sig_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+            emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, c_dim, w_dim, gate_f, gate_f, sig_f);
+            emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            add_bias(up_f, u_bias);
+            emit_mm_ar_clamp_f32(st, c_dim, w_dim, up_f, up_f, -lim, lim);
+            emit_mm_ar_const(st, ArEuType::Add, TiuPrec::Fp32, c_dim, w_dim, up_f, up_f, one_u);
             detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
         } else {
             emit_lmem_fp32_sigmoid(st, c_dim, w_dim, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
             emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            add_bias(up_f, u_bias);
             emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, c_dim, w_dim, gate_f, gate_f, sig_f);
             detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
         }
@@ -2482,6 +2618,13 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                                                  w_n_base + local_n, 0, lmem.q_addr[0], cfg.gate_sym_zp_bf16),
                         PatchRole::ScaleZp, PatchRole::None, cfg.slot_gate);
                 }
+                if (cfg.has_gate_bias) {
+                    const uint32_t gb_dst = lmem.g_bias_addr[t_idx & 1u];
+                    st.emit_dma_tensor(
+                        decode_path ? make_s2l_f32_bias_col(tn, cfg.tag_bias, cfg.offset_gate_bias, n_base + local_n, gb_dst)
+                                    : make_s2l_f32_bias(tn, cfg.tag_bias, cfg.offset_gate_bias, n_base + local_n, gb_dst),
+                        PatchRole::Bias, PatchRole::None, cfg.slot_gate);
+                }
             };
 
             const uint8_t tag_up_w = cfg.tag_up_weight ? cfg.tag_up_weight : cfg.tag_weight;
@@ -2511,6 +2654,12 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                              : make_s2l_scale_zp(tn, ng_total, ng_total, tag_up_q, core_uq,
                                                  w_n_base + local_n, 0, lmem.q_addr[1], cfg.up_sym_zp_bf16),
                         PatchRole::ScaleZp, PatchRole::None, cfg.slot_up);
+                }
+                if (cfg.has_up_bias) {
+                    st.emit_dma_tensor(
+                        decode_path ? make_s2l_f32_bias_col(tn, cfg.tag_bias, cfg.offset_up_bias, n_base + local_n, lmem.u_bias_addr)
+                                    : make_s2l_f32_bias(tn, cfg.tag_bias, cfg.offset_up_bias, n_base + local_n, lmem.u_bias_addr),
+                        PatchRole::Bias, PatchRole::None, cfg.slot_up);
                 }
             };
 
@@ -2571,11 +2720,19 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                     st.emit_mm2(make_mm2_nt(tn, cfg.K, tm, up_w_mm, lmem.x_addr,
                                             lmem.up_bf_addr, false));
                     // 64-lane in-LMEM FP32 GLU directly on [tn, tm], followed by 1 single WcTs!
-                    emit_glu_tile(st, tn, tm, lmem.gate_bf_addr, lmem.up_bf_addr, lmem.gate_bf_addr);
+                    emit_glu_tile(st, tn, tm, lmem.gate_bf_addr, lmem.up_bf_addr, lmem.gate_bf_addr,
+                                  cfg.has_gate_bias ? lmem.g_bias_addr[out_slot] : 0u,
+                                  cfg.has_up_bias ? lmem.u_bias_addr : 0u);
                     st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.gate_bf_addr, lmem.y_out_addr[out_slot]));
                 } else {
                     st.emit_mm2(make_mm2_nt(tm, cfg.K, tn, lmem.x_addr, up_w_mm,
                                             lmem.up_bf_addr, false));
+                    if (cfg.has_gate_bias) {
+                        emit_mm_lane_bcast_f32(st, tn, lmem.g_bias_bc_addr, lmem.g_bias_addr[out_slot]);
+                    }
+                    if (cfg.has_up_bias) {
+                        emit_mm_lane_bcast_f32(st, tn, lmem.u_bias_bc_addr, lmem.u_bias_addr);
+                    }
 
                     // In-LMEM FP32 GLU: out = act(gate) * up (exact parity with emit_swiglu_4core!)
                     const uint32_t tn_eu_bytes = bf16_eu_stride(tn) * 2u;
@@ -2586,7 +2743,9 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
                         const uint32_t u_bf = lmem.up_bf_addr + slice_off;
                         const uint32_t o_bf = lmem.y_out_addr[out_slot] + slice_off;
 
-                        emit_glu_tile(st, cur_r, tn, g_bf, u_bf, o_bf);
+                        emit_glu_tile(st, cur_r, tn, g_bf, u_bf, o_bf,
+                                      cfg.has_gate_bias ? lmem.g_bias_bc_addr : 0u,
+                                      cfg.has_up_bias ? lmem.u_bias_bc_addr : 0u);
                     }
                 }
                 st.parallel_end();
