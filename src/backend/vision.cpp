@@ -64,17 +64,26 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
             }
         }
         if (!found) {
+            const size_t raw_elems = static_cast<size_t>(H) * patch_k_raw;
             const size_t n_elems = static_cast<size_t>(H) * patch_k;
             auto w0_f32 = fetch_tensor_as_f32_flat(g.patch_embd_0);
             std::vector<float> w_sum = std::move(w0_f32);
             if (g.patch_embd_1 != nullptr) {
                 auto w1_f32 = fetch_tensor_as_f32_flat(g.patch_embd_1);
-                for (size_t i = 0; i < n_elems && i < w1_f32.size(); ++i) {
+                for (size_t i = 0; i < raw_elems && i < w1_f32.size(); ++i) {
                     w_sum[i] += w1_f32[i];
                 }
             }
-            std::vector<uint16_t> w_bf16(n_elems);
-            f32_to_bf16_vec(w_sum.data(), w_bf16.data(), n_elems);
+            std::vector<uint16_t> w_bf16(n_elems, 0);
+            if (patch_k == patch_k_raw) {
+                f32_to_bf16_vec(w_sum.data(), w_bf16.data(), n_elems);
+            } else {
+                for (uint32_t h = 0; h < H; ++h) {
+                    f32_to_bf16_range(w_sum.data() + static_cast<size_t>(h) * patch_k_raw,
+                                      w_bf16.data() + static_cast<size_t>(h) * patch_k,
+                                      patch_k_raw);
+                }
+            }
             IonBuffer pib = rt->alloc_ion(n_elems * sizeof(uint16_t));
             pib.upload(w_bf16.data(), n_elems * sizeof(uint16_t), 0);
             std::lock_guard<std::mutex> lk(wbuf->mu);
@@ -254,6 +263,9 @@ bool VitRequest::stage_inputs() {
                         k_idx += P;
                     }
                 }
+                for (; k_idx < patch_k; ++k_idx) {
+                    row[k_idx] = 0;
+                }
             }
         });
         if (act_mapped) {
@@ -289,7 +301,24 @@ bool VitRequest::stage_inputs() {
                 pos_dst = ctx.host_bf16_pos.data();
             }
             const float* pe_data = pe_src->data();
-            if (g.pos_embd_split_2d) {
+            if (g.pos_embd_get_rows) {
+                std::vector<int32_t> pos_ids(S);
+                if (!read_tensor_to_host(g.pos_embd_ids, pos_ids.data(), S * sizeof(int32_t))) {
+                    return false;
+                }
+                const int64_t n_pos_rows = g.pos_embd->ne[1];
+                for (uint32_t s = 0; s < S; ++s) {
+                    if (pos_ids[s] < 0 || static_cast<int64_t>(pos_ids[s]) >= n_pos_rows) {
+                        return false;
+                    }
+                }
+                g_thread_pool().parallel_for(S, 16u, [&](size_t s_begin, size_t s_end) {
+                    for (size_t s = s_begin; s < s_end; ++s) {
+                        const float* src_row = pe_data + static_cast<size_t>(pos_ids[s]) * H;
+                        f32_to_bf16_range(src_row, pos_dst + s * H, H);
+                    }
+                });
+            } else if (g.pos_embd_split_2d) {
                 std::vector<int32_t> px_ids(S), py_ids(S);
                 if (!read_tensor_to_host(g.pos_embd_ids_x, px_ids.data(), S * sizeof(int32_t)) ||
                     !read_tensor_to_host(g.pos_embd_ids_y, py_ids.data(), S * sizeof(int32_t))) {

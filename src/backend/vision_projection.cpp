@@ -1,7 +1,14 @@
 #include "vision.hpp"
 #include "context.hpp"
 #include "conversion.hpp"
+#include "workers.hpp"
+#include "bf16_neon.hpp"
+#include "cv84x6/jit_vision_ops.hpp"
 #include "cv84x6/vision.hpp"
+
+#include <array>
+#include <cmath>
+#include <cstring>
 
 namespace cv84x6::backend {
 
@@ -41,6 +48,19 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
         return t->type == GGML_TYPE_F16 ? parts[part_idx.at(src)].dest : src;
     };
 
+    if (m.has_gather_concat) {
+        if (m.gather_sub_dim == 0 || m.in_dim != 4u * m.gather_sub_dim || (m.gather_sub_dim % 16u) != 0) {
+            return GGML_STATUS_FAILED;
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (!m.gather_idx[k]) return GGML_STATUS_FAILED;
+        }
+        if (m.has_mean_residual && m.out_dim != m.gather_sub_dim) {
+            return GGML_STATUS_FAILED;
+        }
+    }
+    const bool has_res = (m.residual_tensor != nullptr || m.has_mean_residual);
+
     const uint64_t key = m.structural_hash ^ (static_cast<uint64_t>(m.M) * 0x9e3779b97f4a7c15ULL) ^ 0x564d4c50ULL;
     CachedVisionAuxPlan* plan = nullptr;
     auto it = ctx.vision_aux_plans.find(key);
@@ -59,7 +79,7 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
         const uint64_t off_in = alloc_bf16(static_cast<uint64_t>(m.M) * m.in_dim);
         const uint64_t off_norm = m.ln_w ? alloc_bf16(static_cast<uint64_t>(m.M) * m.in_dim) : off_in;
         const uint64_t off_fc1 = alloc_bf16(static_cast<uint64_t>(m.M) * m.hidden_dim);
-        const uint64_t off_res = m.residual_tensor ? alloc_bf16(static_cast<uint64_t>(m.M) * m.out_dim) : 0ULL;
+        const uint64_t off_res = has_res ? alloc_bf16(static_cast<uint64_t>(m.M) * m.out_dim) : 0ULL;
 
         MultiCoreCmdBuffer cmd(rt->topology());
         cmd.emit_all_cores_barrier(0x18);
@@ -116,7 +136,7 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
             mm.has_bias = (m.fc2_b != nullptr);
             mm.tag_bias = kTagLayerWeights;
             mm.offset_bias = m.fc2_b ? wbuf->offset_of(m.fc2_b) : 0ULL;
-            mm.fuse_residual = (m.residual_tensor != nullptr);
+            mm.fuse_residual = has_res;
             mm.tag_residual = kTagActNeuron;
             mm.offset_residual = off_res;
             mm.emit_barriers = false;
@@ -157,10 +177,88 @@ ggml_status execute_matched_vision_mlp(BackendContext& ctx, const MatchedVisionM
         return true;
     };
     const size_t in0_elems = static_cast<size_t>(m.M) * m.in_dim;
-    if (!stage_f32_as_bf16(m.input_tensor, in0_elems, plan->off_in0)) {
-        return GGML_STATUS_FAILED;
-    }
     size_t flush_end = static_cast<size_t>(plan->off_in0) + in0_elems * sizeof(uint16_t);
+    if (m.has_gather_concat) {
+        const size_t src_rows = static_cast<size_t>(m.input_tensor->ne[1]);
+        const uint32_t sub_d = m.gather_sub_dim;
+        const size_t src_elems = src_rows * sub_d;
+        ctx.host_f32_in.resize(src_elems);
+        if (!read_tensor_to_host(m.input_tensor, ctx.host_f32_in.data(), src_elems * sizeof(float))) {
+            return GGML_STATUS_FAILED;
+        }
+        std::array<std::vector<int32_t>, 4> g_idx;
+        for (int k = 0; k < 4; ++k) {
+            g_idx[k].resize(m.M);
+            if (!read_tensor_to_host(m.gather_idx[k], g_idx[k].data(), m.M * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t r = 0; r < m.M; ++r) {
+                if (g_idx[k][r] < 0 || static_cast<size_t>(g_idx[k][r]) >= src_rows) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+        }
+        uint16_t* dst_in = nullptr;
+        uint16_t* dst_res = nullptr;
+        if (mapped_act) {
+            dst_in = reinterpret_cast<uint16_t*>(mapped_act + plan->off_in0);
+            if (m.has_mean_residual) {
+                dst_res = reinterpret_cast<uint16_t*>(mapped_act + plan->off_in1);
+            }
+        } else {
+            ctx.host_bf16_in.resize(in0_elems);
+            dst_in = ctx.host_bf16_in.data();
+            if (m.has_mean_residual) {
+                ctx.host_bf16_pos.resize(static_cast<size_t>(m.M) * m.out_dim);
+                dst_res = ctx.host_bf16_pos.data();
+            }
+        }
+        const float* src_base = ctx.host_f32_in.data();
+        const float mscale = m.mean_res_scale;
+        g_thread_pool().parallel_for(m.M, 16u, [&](size_t r_begin, size_t r_end) {
+            std::vector<float> res_tmp(m.has_mean_residual ? sub_d : 0u);
+            for (size_t r = r_begin; r < r_end; ++r) {
+                const float* p0 = src_base + static_cast<size_t>(g_idx[0][r]) * sub_d;
+                const float* p1 = src_base + static_cast<size_t>(g_idx[1][r]) * sub_d;
+                const float* p2 = src_base + static_cast<size_t>(g_idx[2][r]) * sub_d;
+                const float* p3 = src_base + static_cast<size_t>(g_idx[3][r]) * sub_d;
+                uint16_t* out_row = dst_in + r * m.in_dim;
+                f32_to_bf16_range(p0, out_row + 0u * sub_d, sub_d);
+                f32_to_bf16_range(p1, out_row + 1u * sub_d, sub_d);
+                f32_to_bf16_range(p2, out_row + 2u * sub_d, sub_d);
+                f32_to_bf16_range(p3, out_row + 3u * sub_d, sub_d);
+                if (m.has_mean_residual) {
+                    uint32_t d = 0;
+#if defined(__aarch64__)
+                    const float32x4_t vs = vdupq_n_f32(mscale);
+                    for (; d + 4u <= sub_d; d += 4u) {
+                        float32x4_t acc = vaddq_f32(vaddq_f32(vld1q_f32(p0 + d), vld1q_f32(p1 + d)),
+                                                    vaddq_f32(vld1q_f32(p2 + d), vld1q_f32(p3 + d)));
+                        vst1q_f32(res_tmp.data() + d, vmulq_f32(acc, vs));
+                    }
+#endif
+                    for (; d < sub_d; ++d) {
+                        res_tmp[d] = (p0[d] + p1[d] + p2[d] + p3[d]) * mscale;
+                    }
+                    f32_to_bf16_range(res_tmp.data(), dst_res + r * sub_d, sub_d);
+                }
+            }
+        });
+        if (!mapped_act) {
+            plan->act_ion.upload(dst_in, in0_elems * sizeof(uint16_t), plan->off_in0);
+            if (m.has_mean_residual) {
+                plan->act_ion.upload(dst_res, static_cast<size_t>(m.M) * m.out_dim * sizeof(uint16_t), plan->off_in1);
+            }
+        }
+        if (m.has_mean_residual) {
+            flush_end = std::max(flush_end, static_cast<size_t>(plan->off_in1) +
+                                                static_cast<size_t>(m.M) * m.out_dim * sizeof(uint16_t));
+        }
+    } else {
+        if (!stage_f32_as_bf16(m.input_tensor, in0_elems, plan->off_in0)) {
+            return GGML_STATUS_FAILED;
+        }
+    }
     if (m.residual_tensor) {
         const size_t in1_elems = static_cast<size_t>(m.M) * m.out_dim;
         if (!stage_f32_as_bf16(m.residual_tensor, in1_elems, plan->off_in1)) {
@@ -218,11 +316,73 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         r.o_w->buffer != r.q_w->buffer) {
         return GGML_STATUS_FAILED;
     }
-    if ((r.post_ln_w && r.post_ln_w->buffer != r.q_w->buffer) ||
+    if ((r.pre_ln_w && r.pre_ln_w->buffer != r.q_w->buffer) ||
+        (r.pre_ln_b && r.pre_ln_b->buffer != r.q_w->buffer) ||
+        (r.q_b && r.q_b->buffer != r.q_w->buffer) ||
+        (r.k_b && r.k_b->buffer != r.q_w->buffer) ||
+        (r.v_b && r.v_b->buffer != r.q_w->buffer) ||
+        (r.o_b && r.o_b->buffer != r.q_w->buffer) ||
+        (r.post_ln_w && r.post_ln_w->buffer != r.q_w->buffer) ||
         (r.post_ln_b && r.post_ln_b->buffer != r.q_w->buffer) ||
         (r.proj_w && r.proj_w->buffer != r.q_w->buffer) ||
         (r.proj_b && r.proj_b->buffer != r.q_w->buffer)) {
         return GGML_STATUS_FAILED;
+    }
+    const bool shared_self_in = (r.q_in == r.k_in && r.k_in == r.v_in && r.num_queries == r.num_kv);
+    if ((r.pre_ln_w || r.gather_in_idx || r.attn_mask) && !shared_self_in) {
+        return GGML_STATUS_FAILED;
+    }
+    if (r.pre_ln_w && (q_in_dim % 64u) != 0) {
+        return GGML_STATUS_FAILED;
+    }
+
+    // If a 2D self-attention mask is attached, verify at runtime that it is an exact
+    // uniform block-diagonal window mask (window size 1 <= W <= 64, S % W == 0).
+    uint32_t window_size = 0;
+    if (r.attn_mask != nullptr) {
+        const uint32_t S = r.num_queries;
+        const size_t mask_elems = static_cast<size_t>(S) * S;
+        auto mask_val = [&](size_t idx, const float* mf32, const uint16_t* mf16) -> float {
+            if (mf32) return mf32[idx];
+            return ggml_fp16_to_fp32(mf16[idx]);
+        };
+        std::vector<float> mf32_buf;
+        std::vector<uint16_t> mf16_buf;
+        if (r.attn_mask->type == GGML_TYPE_F32) {
+            mf32_buf.resize(mask_elems);
+            if (!read_tensor_to_host(r.attn_mask, mf32_buf.data(), mask_elems * sizeof(float))) {
+                return GGML_STATUS_FAILED;
+            }
+        } else if (r.attn_mask->type == GGML_TYPE_F16) {
+            mf16_buf.resize(mask_elems);
+            if (!read_tensor_to_host(r.attn_mask, mf16_buf.data(), mask_elems * sizeof(uint16_t))) {
+                return GGML_STATUS_FAILED;
+            }
+        } else {
+            return GGML_STATUS_FAILED;
+        }
+        const float* mf32 = mf32_buf.empty() ? nullptr : mf32_buf.data();
+        const uint16_t* mf16 = mf16_buf.empty() ? nullptr : mf16_buf.data();
+        uint32_t w_cand = 0;
+        while (w_cand < S && w_cand <= 64u && mask_val(w_cand, mf32, mf16) == 0.0f) {
+            ++w_cand;
+        }
+        if (w_cand == 0 || w_cand > 64u || (S % w_cand) != 0) {
+            return GGML_STATUS_FAILED;
+        }
+        for (uint32_t row = 0; row < S; ++row) {
+            const uint32_t rb = row / w_cand;
+            const size_t row_off = static_cast<size_t>(row) * S;
+            for (uint32_t col = 0; col < S; ++col) {
+                const float v = mask_val(row_off + col, mf32, mf16);
+                if (col / w_cand == rb) {
+                    if (v != 0.0f) return GGML_STATUS_FAILED;
+                } else {
+                    if (!(v <= -1e4f || (std::isinf(v) && v < 0.0f))) return GGML_STATUS_FAILED;
+                }
+            }
+        }
+        window_size = w_cand;
     }
 
     std::vector<HalfProjection> parts;
@@ -248,7 +408,8 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         return t->type == GGML_TYPE_F16 ? parts[part_idx.at(src)].dest : src;
     };
 
-    const uint64_t key = r.structural_hash ^ ((static_cast<uint64_t>(r.num_queries) << 20) | r.num_kv) ^ 0x5652534dULL;
+    const uint64_t key = r.structural_hash ^ ((static_cast<uint64_t>(r.num_queries) << 20) | r.num_kv) ^
+                         (static_cast<uint64_t>(window_size) * 0x517cc1b727220a95ULL) ^ 0x5652534dULL;
     CachedVisionAuxPlan* plan = nullptr;
     auto it = ctx.vision_aux_plans.find(key);
     if (it == ctx.vision_aux_plans.end()) {
@@ -258,7 +419,11 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
             ctx.vision_aux_lru.pop_front();
         }
         uint32_t s_kv_pad = 0, b_kv = 0;
-        plan_vision_attention_scratch(r.num_kv, r.head_dim, s_kv_pad, b_kv);
+        if (window_size > 0) {
+            b_kv = plan_vision_window_attention_tile(r.num_queries, window_size, r.head_dim);
+        } else {
+            plan_vision_attention_scratch(r.num_kv, r.head_dim, s_kv_pad, b_kv);
+        }
         uint64_t cur = 0;
         auto alloc_bf16 = [&](uint64_t elems) {
             uint64_t off = cur;
@@ -266,13 +431,18 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
             return off;
         };
         const uint64_t off_q_in = alloc_bf16(static_cast<uint64_t>(r.num_queries) * q_in_dim);
-        const uint64_t off_k_in = alloc_bf16(static_cast<uint64_t>(r.num_kv) * k_in_dim);
-        const uint64_t off_v_in = alloc_bf16(static_cast<uint64_t>(r.num_kv) * v_in_dim);
+        const uint64_t off_k_in = shared_self_in ? off_q_in : alloc_bf16(static_cast<uint64_t>(r.num_kv) * k_in_dim);
+        const uint64_t off_v_in = shared_self_in ? off_q_in : alloc_bf16(static_cast<uint64_t>(r.num_kv) * v_in_dim);
+        const uint64_t off_pre_ln = r.pre_ln_w ? alloc_bf16(static_cast<uint64_t>(r.num_queries) * q_in_dim) : off_q_in;
         const uint64_t off_q = alloc_bf16(static_cast<uint64_t>(r.num_queries) * r.embed_dim);
         const uint64_t off_k = alloc_bf16(static_cast<uint64_t>(r.num_kv) * r.embed_dim);
         const uint64_t off_v = alloc_bf16(static_cast<uint64_t>(r.num_kv) * r.embed_dim);
-        const uint64_t off_k_pad = alloc_bf16(static_cast<uint64_t>(r.n_heads) * s_kv_pad * r.head_dim);
-        const uint64_t off_v_pad = alloc_bf16(static_cast<uint64_t>(r.n_heads) * s_kv_pad * r.head_dim);
+        const uint64_t off_k_pad = (window_size == 0)
+                                       ? alloc_bf16(static_cast<uint64_t>(r.n_heads) * s_kv_pad * r.head_dim)
+                                       : 0ULL;
+        const uint64_t off_v_pad = (window_size == 0)
+                                       ? alloc_bf16(static_cast<uint64_t>(r.n_heads) * s_kv_pad * r.head_dim)
+                                       : 0ULL;
         const uint64_t off_attn_out = alloc_bf16(static_cast<uint64_t>(r.num_queries) * r.embed_dim);
         const uint64_t off_o_out = (r.post_ln_w || r.proj_w)
                                        ? alloc_bf16(static_cast<uint64_t>(r.num_queries) * r.embed_dim)
@@ -283,6 +453,26 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
 
         MultiCoreCmdBuffer cmd(rt->topology());
         cmd.emit_all_cores_barrier(0x18);
+        if (r.pre_ln_w) {
+            LayerNormConfig ln;
+            ln.M = r.num_queries;
+            ln.hidden = q_in_dim;
+            ln.eps = r.pre_ln_eps;
+            ln.has_bias = (r.pre_ln_b != nullptr);
+            ln.tag_input = kTagActNeuron;
+            ln.offset_input = off_q_in;
+            ln.tag_weight = kTagLayerWeights;
+            ln.offset_weight = wbuf->offset_of(r.pre_ln_w);
+            ln.tag_bias = kTagLayerWeights;
+            ln.offset_bias = r.pre_ln_b ? wbuf->offset_of(r.pre_ln_b) : 0ULL;
+            ln.tag_output = kTagActNeuron;
+            ln.offset_output = off_pre_ln;
+            ln.weight_role = PatchRole::None;
+            ln.bias_role = PatchRole::None;
+            ln.emit_end_barrier = true;
+            ln.barrier_msg_id = 0x1E;
+            emit_layernorm_4core(cmd, ln);
+        }
         auto emit_proj = [&](uint32_t M, uint32_t K, uint32_t N, uint64_t in_off,
                              uint8_t out_tag, uint64_t out_off,
                              const ggml_tensor* w, const ggml_tensor* b) {
@@ -302,12 +492,32 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
             mm.emit_barriers = false;
             emit_bf16_matmul_4core(cmd, mm);
         };
-        emit_proj(r.num_queries, q_in_dim, r.embed_dim, off_q_in, kTagActNeuron, off_q, r.q_w, r.q_b);
-        emit_proj(r.num_kv, k_in_dim, r.embed_dim, off_k_in, kTagActNeuron, off_k, r.k_w, r.k_b);
-        emit_proj(r.num_kv, v_in_dim, r.embed_dim, off_v_in, kTagActNeuron, off_v, r.v_w, r.v_b);
+        const uint64_t q_src_off = r.pre_ln_w ? off_pre_ln : off_q_in;
+        const uint64_t k_src_off = r.pre_ln_w ? off_pre_ln : off_k_in;
+        const uint64_t v_src_off = r.pre_ln_w ? off_pre_ln : off_v_in;
+        emit_proj(r.num_queries, q_in_dim, r.embed_dim, q_src_off, kTagActNeuron, off_q, r.q_w, r.q_b);
+        emit_proj(r.num_kv, k_in_dim, r.embed_dim, k_src_off, kTagActNeuron, off_k, r.k_w, r.k_b);
+        emit_proj(r.num_kv, v_in_dim, r.embed_dim, v_src_off, kTagActNeuron, off_v, r.v_w, r.v_b);
         cmd.emit_all_cores_barrier(0x19);
 
-        {
+        if (window_size > 0) {
+            VisionWindowAttentionConfig wa;
+            wa.S = r.num_queries;
+            wa.window_size = window_size;
+            wa.n_heads = r.n_heads;
+            wa.head_dim = r.head_dim;
+            wa.attn_scale = r.attn_scale;
+            wa.tag_act = kTagActNeuron;
+            wa.offset_q = off_q;
+            wa.offset_k = off_k;
+            wa.offset_v = off_v;
+            wa.offset_out = off_attn_out;
+            wa.tag_mask = kTagRopeMask;
+            wa.offset_window_mask = 0ULL;
+            wa.emit_end_barrier = true;
+            wa.barrier_msg_id = 0x1A;
+            emit_vision_window_attention_4core(cmd, wa);
+        } else {
             VisionAttentionConfig va;
             va.S = r.num_queries;
             va.S_kv = r.num_kv;
@@ -365,6 +575,9 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         }
         cmd.finalize();
 
+        const size_t dyn_bytes = (window_size > 0)
+                                     ? align_up_sz(static_cast<size_t>(b_kv) * b_kv * sizeof(float), 4096u)
+                                     : align_up_sz(static_cast<size_t>(b_kv) * sizeof(float), 4096u);
         CachedVisionAuxPlan built;
         built.off_in0 = off_q_in;
         built.off_in1 = off_k_in;
@@ -372,12 +585,17 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         built.dyn_tmask_off = 0ULL;
         built.b_kv = b_kv;
         built.act_ion = rt->alloc_ion(cur);
-        built.dyn_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(b_kv) * sizeof(float), 4096u));
+        built.dyn_ion = rt->alloc_ion(dyn_bytes);
         built.out_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(r.num_queries) * r.out_dim * sizeof(uint16_t), 4096u));
         if (ctx.opt_mmap_ion) {
             built.act_ion.map();
             built.dyn_ion.map();
             built.out_ion.map();
+        }
+        if (window_size > 0) {
+            std::vector<float> wmask(static_cast<size_t>(b_kv) * b_kv);
+            fill_vision_window_mask(b_kv, window_size, wmask.data());
+            built.dyn_ion.upload(wmask.data(), wmask.size() * sizeof(float), 0);
         }
         built.cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
         auto ins = ctx.vision_aux_plans.emplace(key, std::move(built));
@@ -404,18 +622,63 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
     const size_t q_elems = static_cast<size_t>(r.num_queries) * q_in_dim;
     const size_t k_elems = static_cast<size_t>(r.num_kv) * k_in_dim;
     const size_t v_elems = static_cast<size_t>(r.num_kv) * v_in_dim;
-    if (!stage_f32_as_bf16(r.q_in, q_elems, plan->off_in0) ||
-        !stage_f32_as_bf16(r.k_in, k_elems, plan->off_in1) ||
-        !stage_f32_as_bf16(r.v_in, v_elems, plan->off_in2)) {
-        return GGML_STATUS_FAILED;
-    }
-    if (mapped_act) {
-        const size_t flush_end = static_cast<size_t>(plan->off_in2) + v_elems * sizeof(uint16_t);
-        if (flush_end > static_cast<size_t>(plan->off_in0)) {
-            plan->act_ion.flush(static_cast<size_t>(plan->off_in0), flush_end - static_cast<size_t>(plan->off_in0));
+    bool q_raw_cached_in_host_f32 = false;
+    if (shared_self_in) {
+        if (r.gather_in_idx) {
+            const size_t src_rows = static_cast<size_t>(r.q_in->ne[1]);
+            const size_t src_elems = src_rows * q_in_dim;
+            ctx.host_f32_in.resize(src_elems);
+            if (!read_tensor_to_host(r.q_in, ctx.host_f32_in.data(), src_elems * sizeof(float))) {
+                return GGML_STATUS_FAILED;
+            }
+            q_raw_cached_in_host_f32 = (src_rows == r.num_queries);
+            std::vector<int32_t> gin(r.num_queries);
+            if (!read_tensor_to_host(r.gather_in_idx, gin.data(), r.num_queries * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t i = 0; i < r.num_queries; ++i) {
+                if (gin[i] < 0 || static_cast<size_t>(gin[i]) >= src_rows) return GGML_STATUS_FAILED;
+            }
+            uint16_t* dst_p = nullptr;
+            if (mapped_act) {
+                dst_p = reinterpret_cast<uint16_t*>(mapped_act + plan->off_in0);
+            } else {
+                ctx.host_bf16_in.resize(q_elems);
+                dst_p = ctx.host_bf16_in.data();
+            }
+            const float* src_p = ctx.host_f32_in.data();
+            g_thread_pool().parallel_for(r.num_queries, 16u, [&](size_t b, size_t e) {
+                for (size_t i = b; i < e; ++i) {
+                    f32_to_bf16_range(src_p + static_cast<size_t>(gin[i]) * q_in_dim,
+                                      dst_p + i * q_in_dim, q_in_dim);
+                }
+            });
+            if (mapped_act) {
+                plan->act_ion.flush(static_cast<size_t>(plan->off_in0), q_elems * sizeof(uint16_t));
+            } else {
+                plan->act_ion.upload(dst_p, q_elems * sizeof(uint16_t), plan->off_in0);
+            }
+        } else {
+            if (!stage_f32_as_bf16(r.q_in, q_elems, plan->off_in0)) return GGML_STATUS_FAILED;
+            q_raw_cached_in_host_f32 = true;
+            if (mapped_act) {
+                plan->act_ion.flush(static_cast<size_t>(plan->off_in0), q_elems * sizeof(uint16_t));
+            }
+        }
+    } else {
+        if (!stage_f32_as_bf16(r.q_in, q_elems, plan->off_in0) ||
+            !stage_f32_as_bf16(r.k_in, k_elems, plan->off_in1) ||
+            !stage_f32_as_bf16(r.v_in, v_elems, plan->off_in2)) {
+            return GGML_STATUS_FAILED;
+        }
+        if (mapped_act) {
+            const size_t flush_end = static_cast<size_t>(plan->off_in2) + v_elems * sizeof(uint16_t);
+            if (flush_end > static_cast<size_t>(plan->off_in0)) {
+                plan->act_ion.flush(static_cast<size_t>(plan->off_in0), flush_end - static_cast<size_t>(plan->off_in0));
+            }
         }
     }
-    {
+    if (window_size == 0) {
         const uint32_t valid_tail = r.num_kv % plan->b_kv;
         uint8_t* dyn_m = ctx.opt_mmap_ion ? static_cast<uint8_t*>(plan->dyn_ion.map()) : nullptr;
         if (dyn_m) {
@@ -444,13 +707,63 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
     const size_t out_elems = static_cast<size_t>(r.num_queries) * r.out_dim;
     ctx.host_f32_out.resize(out_elems);
     const uint16_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(plan->out_ion.map()) : nullptr;
+    const uint16_t* out_bf16_src = nullptr;
     if (m_out) {
         plan->out_ion.invalidate(0, out_elems * sizeof(uint16_t));
-        bf16_to_f32_vec(m_out, ctx.host_f32_out.data(), out_elems);
+        out_bf16_src = m_out;
     } else {
         ctx.host_bf16_out.resize(out_elems);
         plan->out_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t), 0);
-        bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), out_elems);
+        out_bf16_src = ctx.host_bf16_out.data();
+    }
+
+    if (r.gather_out_idx || r.residual_tensor) {
+        std::vector<int32_t> gout;
+        if (r.gather_out_idx) {
+            gout.resize(r.num_queries);
+            if (!read_tensor_to_host(r.gather_out_idx, gout.data(), r.num_queries * sizeof(int32_t))) {
+                return GGML_STATUS_FAILED;
+            }
+            for (uint32_t i = 0; i < r.num_queries; ++i) {
+                if (gout[i] < 0 || static_cast<uint32_t>(gout[i]) >= r.num_queries) {
+                    return GGML_STATUS_FAILED;
+                }
+            }
+        }
+        const float* res_ptr = nullptr;
+        std::vector<float> res_tmp;
+        if (r.residual_tensor) {
+            if (r.residual_tensor == r.q_in && q_raw_cached_in_host_f32 && r.out_dim == q_in_dim) {
+                res_ptr = ctx.host_f32_in.data();
+            } else {
+                res_tmp.resize(out_elems);
+                if (!read_tensor_to_host(r.residual_tensor, res_tmp.data(), out_elems * sizeof(float))) {
+                    return GGML_STATUS_FAILED;
+                }
+                res_ptr = res_tmp.data();
+            }
+        }
+        float* dst_f32 = ctx.host_f32_out.data();
+        const uint32_t D_out = r.out_dim;
+        g_thread_pool().parallel_for(r.num_queries, 16u, [&](size_t b, size_t e) {
+            for (size_t i = b; i < e; ++i) {
+                const size_t src_row = r.gather_out_idx ? static_cast<size_t>(gout[i]) : i;
+                float* out_r = dst_f32 + i * D_out;
+                bf16_to_f32_range(out_bf16_src + src_row * D_out, out_r, D_out);
+                if (res_ptr) {
+                    const float* rr = res_ptr + i * D_out;
+                    uint32_t d = 0;
+#if defined(__aarch64__)
+                    for (; d + 4u <= D_out; d += 4u) {
+                        vst1q_f32(out_r + d, vaddq_f32(vld1q_f32(out_r + d), vld1q_f32(rr + d)));
+                    }
+#endif
+                    for (; d < D_out; ++d) out_r[d] += rr[d];
+                }
+            }
+        });
+    } else {
+        bf16_to_f32_vec(out_bf16_src, ctx.host_f32_out.data(), out_elems);
     }
     write_tensor_from_host(r.output_tensor, ctx.host_f32_out.data(), out_elems * sizeof(float), /*keep_shadow=*/true);
     ctx.stats.vit_fused_calls++;

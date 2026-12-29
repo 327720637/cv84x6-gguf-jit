@@ -62,7 +62,8 @@ struct VitRequest {
                                            ? ((g.pool_grid_w / g.pool_kernel) * (g.pool_grid_h / g.pool_kernel))
                                            : S);
     const uint32_t out_dim = (g.has_merger || g.has_pool_proj) ? g.projection_dim : H;
-    const uint32_t patch_k = g.has_patch_embed ? (3u * g.patch_size * g.patch_size) : 0u;
+    const uint32_t patch_k_raw = g.has_patch_embed ? (3u * g.patch_size * g.patch_size) : 0u;
+    const uint32_t patch_k = g.has_patch_embed ? ((patch_k_raw + 15u) & ~15u) : 0u;
 
     uint64_t patch_w_dev_addr = 0;
     uint64_t conv_w_dev_addr = 0;

@@ -5905,6 +5905,23 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             return true;
         };
 
+        auto match_pos_get_rows_1d = [&](const ggml_tensor* node,
+                                         const ggml_tensor*& out_tbl,
+                                         const ggml_tensor*& out_ids) -> bool {
+            const ggml_tensor* gr = unwrap_single_view(node);
+            if (!gr || gr->op != GGML_OP_GET_ROWS || !gr->src[0] || !gr->src[1]) return false;
+            const ggml_tensor* tbl = gr->src[0];
+            const ggml_tensor* ids = gr->src[1];
+            if (tbl->op != GGML_OP_NONE || ids->type != GGML_TYPE_I32) return false;
+            if (static_cast<uint32_t>(tbl->ne[0]) != out.hidden_size || tbl->ne[2] != 1 || tbl->ne[3] != 1) {
+                return false;
+            }
+            if (static_cast<uint32_t>(ids->ne[0]) != out.n_patches || ids->ne[1] != 1) return false;
+            out_tbl = tbl;
+            out_ids = ids;
+            return true;
+        };
+
         const ggml_tensor* inp_node = unwrap_single_view(out.input_patches);
         // Optional post-patchifier embedding RMSNorm (e.g. hybrid vision encoder without pos_embd)
         const ggml_tensor* pre_en_w = nullptr;
@@ -5926,8 +5943,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         uint32_t p = 0, gw = 0, gh = 0;
         bool m2 = false, ac = true;
         bool ok = false;
+        bool get_rows_1d_pe = false;
         bool split_2d_pe = false;
-        const ggml_tensor *ids_x = nullptr, *ids_y = nullptr;
+        const ggml_tensor *ids_1d = nullptr, *ids_x = nullptr, *ids_y = nullptr;
 
         if (patch_root && patch_root->op == GGML_OP_ADD && patch_root->src[0] && patch_root->src[1]) {
             if (match_patch_branch(patch_root->src[0], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
@@ -5936,6 +5954,14 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             } else if (match_patch_branch(patch_root->src[1], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
                        match_pos_branch(patch_root->src[0], pe, ac)) {
                 ok = true;
+            } else if (match_patch_branch(patch_root->src[0], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
+                       match_pos_get_rows_1d(patch_root->src[1], pe, ids_1d)) {
+                ok = true;
+                get_rows_1d_pe = true;
+            } else if (match_patch_branch(patch_root->src[1], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
+                       match_pos_get_rows_1d(patch_root->src[0], pe, ids_1d)) {
+                ok = true;
+                get_rows_1d_pe = true;
             } else {
                 // Try split-2D lookup pos embd: ADD(ADD(patch, get_rows(tbl_x, pos_x)), get_rows(tbl_y, pos_y))
                 auto try_split_2d = [&](const ggml_tensor* inner, const ggml_tensor* outer_gr) -> bool {
@@ -5983,7 +6009,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             match_patch_branch(patch_root, img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2)) {
             ok = true;
         }
-        if (ok && ((p * p * 3u) % 16u == 0)) {
+        if (ok && p >= 1u && p <= 64u) {
             out.has_patch_embed = true;
             out.raw_image = img;
             out.patch_in_scale = in_sc;
@@ -5992,6 +6018,8 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             out.patch_embd_1 = w1;
             out.patch_bias = pb;
             out.pos_embd = pe;
+            out.pos_embd_get_rows = get_rows_1d_pe;
+            out.pos_embd_ids = ids_1d;
             out.pos_embd_split_2d = split_2d_pe;
             out.pos_embd_ids_x = ids_x;
             out.pos_embd_ids_y = ids_y;
@@ -6035,7 +6063,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         weight(out.pos_embd);
         scalar(out.patch_in_scale);
         scalar(out.patch_in_bias);
+        hash_combine(h, out.pos_embd_get_rows ? 1ULL : 0ULL);
         hash_combine(h, out.pos_embd_split_2d ? 1ULL : 0ULL);
+        hash_combine(h, out.patch_size);
         hash_combine(h, out.patch_spatial_merge_2x2);
         hash_combine(h, out.pos_embd_align_corners);
         hash_combine(h, out.grid_w);
@@ -6285,8 +6315,100 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
                 return false;
             }
 
-            out_mlp.input_tensor = inp;
-            out_mlp.residual_tensor = res_cand;
+            // Optional 4-way 2x2 spatial gather + dim-0 concat prologue:
+            //   cat = concat(concat(concat(p0, p1, 0), p2, 0), p3, 0), where p_k = GET_ROWS(base_x, idx_k)
+            //   and optional mean residual: res_cand = SCALE(ADD(ADD(ADD(p0, p1), p2), p3), scale)
+            bool has_gather_concat = false;
+            const ggml_tensor* g_idx[4] = {};
+            const ggml_tensor* g_base = nullptr;
+            uint32_t g_sub_dim = 0;
+            bool has_mean_res = false;
+            float mean_scale = 0.25f;
+            if ((in_dim % 4u) == 0 && inp && inp->op == GGML_OP_CONCAT && op_param_i32(inp, 0) == 0 &&
+                inp->src[0] && inp->src[1]) {
+                const ggml_tensor* c2 = inp->src[0];
+                const ggml_tensor* p3 = inp->src[1];
+                if (c2->op == GGML_OP_CONCAT && op_param_i32(c2, 0) == 0 && c2->src[0] && c2->src[1]) {
+                    const ggml_tensor* c1 = c2->src[0];
+                    const ggml_tensor* p2 = c2->src[1];
+                    if (c1->op == GGML_OP_CONCAT && op_param_i32(c1, 0) == 0 && c1->src[0] && c1->src[1]) {
+                        const ggml_tensor* p0 = c1->src[0];
+                        const ggml_tensor* p1 = c1->src[1];
+                        const ggml_tensor* ps[4] = {p0, p1, p2, p3};
+                        const uint32_t sub_d = in_dim / 4u;
+                        bool all_gr = (sub_d % 16u) == 0;
+                        for (int k = 0; k < 4 && all_gr; ++k) {
+                            if (!ps[k] || ps[k]->op != GGML_OP_GET_ROWS || !ps[k]->src[0] || !ps[k]->src[1]) {
+                                all_gr = false;
+                                break;
+                            }
+                            if (ps[k]->type != GGML_TYPE_F32 ||
+                                static_cast<uint32_t>(ps[k]->ne[0]) != sub_d ||
+                                static_cast<uint32_t>(ps[k]->ne[1]) != M ||
+                                ps[k]->ne[2] != 1 || ps[k]->ne[3] != 1) {
+                                all_gr = false;
+                                break;
+                            }
+                            const ggml_tensor* bx = ps[k]->src[0];
+                            const ggml_tensor* ix = ps[k]->src[1];
+                            if (bx->type != GGML_TYPE_F32 || !ggml_is_contiguous(bx) ||
+                                bx->ne[2] != 1 || bx->ne[3] != 1 ||
+                                ix->type != GGML_TYPE_I32 || static_cast<uint32_t>(ix->ne[0]) != M || ix->ne[1] != 1) {
+                                all_gr = false;
+                                break;
+                            }
+                            if (k == 0) g_base = bx;
+                            else if (bx != g_base) all_gr = false;
+                            g_idx[k] = ix;
+                        }
+                        if (all_gr && g_base != nullptr) {
+                            has_gather_concat = true;
+                            g_sub_dim = sub_d;
+                            // Check if res_cand is SCALE(ADD(ADD(ADD(p0,p1),p2),p3), scale)
+                            if (res_cand && res_cand->op == GGML_OP_SCALE && res_cand->src[0] &&
+                                op_param_f32(res_cand, 1) == 0.0f && out_dim == sub_d) {
+                                const float sc = op_param_f32(res_cand, 0);
+                                std::vector<const ggml_tensor*> terms;
+                                std::vector<const ggml_tensor*> work = {res_cand->src[0]};
+                                bool valid_sum = true;
+                                while (!work.empty() && valid_sum) {
+                                    const ggml_tensor* cur_t = work.back();
+                                    work.pop_back();
+                                    if (!cur_t) { valid_sum = false; break; }
+                                    if (cur_t->op == GGML_OP_ADD && cur_t->src[0] && cur_t->src[1] &&
+                                        terms.size() + work.size() < 8u) {
+                                        work.push_back(cur_t->src[0]);
+                                        work.push_back(cur_t->src[1]);
+                                    } else {
+                                        terms.push_back(cur_t);
+                                    }
+                                }
+                                if (valid_sum && terms.size() == 4u) {
+                                    bool matched_all = true;
+                                    for (int k = 0; k < 4; ++k) {
+                                        if (std::find(terms.begin(), terms.end(), ps[k]) == terms.end()) {
+                                            matched_all = false;
+                                            break;
+                                        }
+                                    }
+                                    if (matched_all) {
+                                        has_mean_res = true;
+                                        mean_scale = sc;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            out_mlp.input_tensor = has_gather_concat ? g_base : inp;
+            out_mlp.residual_tensor = has_mean_res ? nullptr : res_cand;
+            out_mlp.has_gather_concat = has_gather_concat;
+            for (int k = 0; k < 4; ++k) out_mlp.gather_idx[k] = has_gather_concat ? g_idx[k] : nullptr;
+            out_mlp.gather_sub_dim = g_sub_dim;
+            out_mlp.has_mean_residual = has_mean_res;
+            out_mlp.mean_res_scale = mean_scale;
             out_mlp.ln_w = lw;
             out_mlp.ln_b = lb;
             out_mlp.ln_eps = leps;
@@ -6305,14 +6427,19 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
             uint64_t h = 0x564D4C50ULL;
             hash_combine(h, M); hash_combine(h, in_dim); hash_combine(h, hid_dim); hash_combine(h, out_dim);
             hash_combine(h, g_erf ? 1ULL : 0ULL);
-            hash_combine(h, res_cand ? 1ULL : 0ULL);
+            hash_combine(h, (res_cand || has_mean_res) ? 1ULL : 0ULL);
+            hash_combine(h, has_gather_concat ? 1ULL : 0ULL);
+            hash_combine(h, has_mean_res ? 1ULL : 0ULL);
             hash_tensor(h, lw); hash_tensor(h, lb);
             hash_tensor(h, w1); hash_tensor(h, b1);
             hash_tensor(h, w2); hash_tensor(h, b2);
             out_mlp.structural_hash = h;
 
-            stops.insert(inp);
-            if (res_cand) stops.insert(res_cand);
+            stops.insert(out_mlp.input_tensor);
+            if (has_gather_concat) {
+                for (int k = 0; k < 4; ++k) stops.insert(g_idx[k]);
+            }
+            if (out_mlp.residual_tensor) stops.insert(out_mlp.residual_tensor);
             return true;
         };
 
@@ -6324,45 +6451,54 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
         return match_core(root, nullptr);
     };
 
-    // Match generic Cross-Attention Resampler ending at node idx:
-    //   [optional proj] <- [optional post_ln] <- O_proj <- CrossAttn(Q_proj(q_in), K_proj(k_in), V_proj(v_in))
+    // Match generic Cross-Attention Resampler OR Masked Window Self-Attention block ending at node idx:
+    //   [optional + residual] <- [optional GET_ROWS(gather_out_idx)] <- [optional proj] <- [optional post_ln]
+    //   <- O_proj <- Attn(Q_proj(q_in), K_proj(k_in), V_proj(v_in), [optional attn_mask])
+    //   where q_in/k_in/v_in may share [optional GET_ROWS(gather_in_idx)] <- [optional pre_ln]
     auto try_match_resampler = [&](int idx, MatchedVisionResampler& out_r,
                                    std::unordered_set<const ggml_tensor*>& stops) -> bool {
         out_r = MatchedVisionResampler{};
         stops.clear();
         const ggml_tensor* root = ggml_graph_node(const_cast<ggml_cgraph*>(cgraph), idx);
         if (!root || root->type != GGML_TYPE_F32) return false;
-        const ggml_tensor* cur = unwrap_single_view(root);
 
-        // Optional final projection: proj(post_ln(attn_out))
-        const ggml_tensor *pw = nullptr, *pb = nullptr, *px = nullptr;
-        if (match_linear(cur, pw, pb, px) && is_vit_w_type(pw->type)) {
-            const ggml_tensor* cand_ln = unwrap_single_view(px);
-            const ggml_tensor *plx = nullptr, *plw = nullptr, *plb = nullptr;
-            float pleps = 1e-6f;
-            if (match_layernorm_affine(cand_ln, plx, plw, plb, pleps)) {
-                out_r.proj_w = pw;
-                out_r.proj_b = pb;
-                out_r.post_ln_w = plw;
-                out_r.post_ln_b = plb;
-                out_r.post_ln_eps = pleps;
-                cur = unwrap_single_view(plx);
+        auto match_body = [&](const ggml_tensor* body_root, const ggml_tensor* res_cand) -> bool {
+            out_r = MatchedVisionResampler{};
+            stops.clear();
+            const ggml_tensor* cur = unwrap_single_view(body_root);
+            if (!cur) return false;
+
+            // Optional trailing row un-reorder: GET_ROWS(o_out, gather_out_idx)
+            const ggml_tensor* g_out_idx = nullptr;
+            if (cur->op == GGML_OP_GET_ROWS && cur->src[0] && cur->src[1] &&
+                cur->src[1]->type == GGML_TYPE_I32 && cur->src[1]->ne[1] == 1) {
+                g_out_idx = cur->src[1];
+                cur = unwrap_single_view(cur->src[0]);
             }
-        }
 
-        // O-proj: linear(o_w, attn) + o_b
-        const ggml_tensor *wo = nullptr, *bo = nullptr, *xo = nullptr;
-        if (!match_linear(cur, wo, bo, xo) || !is_vit_w_type(wo->type)) return false;
-
-        const ggml_tensor* attn_node = strip_views(xo, /*strip_cont=*/true);
-        const ggml_tensor *q_raw = nullptr, *k_raw = nullptr, *v_raw = nullptr, *q_attn = nullptr, *k_attn = nullptr;
-        if (attn_node && attn_node->op == GGML_OP_FLASH_ATTN_EXT) {
-            if (attn_node->src[3] != nullptr || attn_node->src[4] != nullptr || attn_node->src[5] != nullptr) {
-                return false;
+            // Optional final projection: proj(post_ln(attn_out))
+            const ggml_tensor *pw = nullptr, *pb = nullptr, *px = nullptr;
+            if (!g_out_idx && !res_cand && match_linear(cur, pw, pb, px) && is_vit_w_type(pw->type)) {
+                const ggml_tensor* cand_ln = unwrap_single_view(px);
+                const ggml_tensor *plx = nullptr, *plw = nullptr, *plb = nullptr;
+                float pleps = 1e-6f;
+                if (match_layernorm_affine(cand_ln, plx, plw, plb, pleps)) {
+                    out_r.proj_w = pw;
+                    out_r.proj_b = pb;
+                    out_r.post_ln_w = plw;
+                    out_r.post_ln_b = plb;
+                    out_r.post_ln_eps = pleps;
+                    cur = unwrap_single_view(plx);
+                }
             }
-            out_r.attn_scale = op_param_f32(attn_node, 0);
-            q_attn = attn_node->src[0];
-            k_attn = attn_node->src[1];
+
+            // O-proj: linear(o_w, attn) + o_b
+            const ggml_tensor *wo = nullptr, *bo = nullptr, *xo = nullptr;
+            if (!match_linear(cur, wo, bo, xo) || !is_vit_w_type(wo->type)) return false;
+
+            const ggml_tensor* attn_node = strip_views(xo, /*strip_cont=*/true);
+            const ggml_tensor *q_raw = nullptr, *k_raw = nullptr, *v_raw = nullptr;
+            const ggml_tensor *q_attn = nullptr, *k_attn = nullptr, *mask_t = nullptr;
             auto unwrap_qkv = [](const ggml_tensor* t) -> const ggml_tensor* {
                 while (t) {
                     t = strip_views(t, /*strip_cont=*/true);
@@ -6374,71 +6510,158 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
                 }
                 return t;
             };
-            q_raw = unwrap_qkv(attn_node->src[0]);
-            k_raw = unwrap_qkv(attn_node->src[1]);
-            v_raw = unwrap_qkv(attn_node->src[2]);
-        } else {
-            return false;
+            if (attn_node && attn_node->op == GGML_OP_FLASH_ATTN_EXT) {
+                if (attn_node->src[4] != nullptr || attn_node->src[5] != nullptr) return false;
+                mask_t = attn_node->src[3];
+                if (mask_t && (mask_t->type != GGML_TYPE_F16 && mask_t->type != GGML_TYPE_F32)) return false;
+                out_r.attn_scale = op_param_f32(attn_node, 0);
+                q_attn = attn_node->src[0];
+                k_attn = attn_node->src[1];
+                q_raw = unwrap_qkv(attn_node->src[0]);
+                k_raw = unwrap_qkv(attn_node->src[1]);
+                v_raw = unwrap_qkv(attn_node->src[2]);
+            } else if (attn_node && attn_node->op == GGML_OP_MUL_MAT && attn_node->src[0] && attn_node->src[1]) {
+                const ggml_tensor* sm = strip_views(attn_node->src[1], /*strip_cont=*/true);
+                if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
+                mask_t = sm->src[1];
+                if (mask_t && (mask_t->type != GGML_TYPE_F16 && mask_t->type != GGML_TYPE_F32)) return false;
+                out_r.attn_scale = op_param_f32(sm, 0);
+                const ggml_tensor* kq = strip_views(sm->src[0], /*strip_cont=*/true);
+                if (!kq || kq->op != GGML_OP_MUL_MAT || !kq->src[0] || !kq->src[1]) return false;
+                k_attn = kq->src[0];
+                q_attn = kq->src[1];
+                k_raw = unwrap_qkv(kq->src[0]);
+                q_raw = unwrap_qkv(kq->src[1]);
+                v_raw = unwrap_qkv(attn_node->src[0]);
+            } else {
+                return false;
+            }
+            if (!q_raw || !k_raw || !v_raw || q_raw->op == GGML_OP_ROPE || k_raw->op == GGML_OP_ROPE) return false;
+            if (!q_attn || !k_attn) return false;
+
+            const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
+            const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
+            const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
+            if (!match_linear(q_raw, wq, bq, xq) || !is_vit_w_type(wq->type)) return false;
+            if (!match_linear(k_raw, wk, bk, xk) || !is_vit_w_type(wk->type)) return false;
+            if (!match_linear(v_raw, wv, bv, xv) || !is_vit_w_type(wv->type)) return false;
+
+            const uint32_t d_head = static_cast<uint32_t>(q_attn->ne[0]);
+            const uint32_t n_q = static_cast<uint32_t>(q_attn->ne[1]);
+            const uint32_t n_heads = static_cast<uint32_t>(q_attn->ne[2]);
+            const uint32_t n_kv = static_cast<uint32_t>(k_attn->ne[1]);
+            const uint32_t embd = n_heads * d_head;
+            if (n_q == 0 || n_kv == 0 || embd == 0 || (embd % 64u) != 0 ||
+                (n_heads % 4u) != 0 || (d_head % 8u) != 0) {
+                return false;
+            }
+            if (mask_t) {
+                // Masked attention in VisionResampler is restricted to square 2D self-attention masks [S, S]
+                if (n_q != n_kv || mask_t->ne[0] != n_q || mask_t->ne[1] != n_q ||
+                    mask_t->ne[2] != 1 || mask_t->ne[3] != 1) {
+                    return false;
+                }
+            }
+            if (g_out_idx && static_cast<uint32_t>(g_out_idx->ne[0]) != n_q) return false;
+            if (static_cast<uint32_t>(wq->ne[0]) != embd || static_cast<uint32_t>(wq->ne[1]) != embd ||
+                static_cast<uint32_t>(wk->ne[0]) != embd || static_cast<uint32_t>(wk->ne[1]) != embd ||
+                static_cast<uint32_t>(wv->ne[0]) != embd || static_cast<uint32_t>(wv->ne[1]) != embd ||
+                static_cast<uint32_t>(wo->ne[0]) != embd || static_cast<uint32_t>(wo->ne[1]) != embd) {
+                return false;
+            }
+            const uint32_t out_dim = out_r.proj_w ? static_cast<uint32_t>(out_r.proj_w->ne[1]) : embd;
+            if ((out_dim % 16u) != 0) return false;
+
+            const ggml_tensor* q_in_t = unwrap_single_view(xq);
+            const ggml_tensor* k_in_t = unwrap_single_view(xk);
+            const ggml_tensor* v_in_t = unwrap_single_view(xv);
+            const ggml_tensor* g_in_idx = nullptr;
+            const ggml_tensor *pre_ln_w = nullptr, *pre_ln_b = nullptr;
+            float pre_ln_eps = 1e-6f;
+            if (q_in_t == k_in_t && k_in_t == v_in_t && q_in_t != nullptr) {
+                const ggml_tensor* shared_in = q_in_t;
+                if (shared_in->op == GGML_OP_GET_ROWS && shared_in->src[0] && shared_in->src[1] &&
+                    shared_in->src[1]->type == GGML_TYPE_I32 &&
+                    static_cast<uint32_t>(shared_in->src[1]->ne[0]) == n_q && shared_in->src[1]->ne[1] == 1) {
+                    g_in_idx = shared_in->src[1];
+                    shared_in = unwrap_single_view(shared_in->src[0]);
+                }
+                const ggml_tensor *lx = nullptr, *lw = nullptr, *lb = nullptr;
+                float leps = 1e-6f;
+                if (match_layernorm_affine(shared_in, lx, lw, lb, leps) &&
+                    lw->type == GGML_TYPE_F32 && (!lb || lb->type == GGML_TYPE_F32)) {
+                    pre_ln_w = lw;
+                    pre_ln_b = lb;
+                    pre_ln_eps = leps;
+                    shared_in = unwrap_single_view(lx);
+                }
+                if (!shared_in || shared_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(shared_in)) {
+                    return false;
+                }
+                q_in_t = k_in_t = v_in_t = shared_in;
+            } else if (mask_t != nullptr || g_out_idx != nullptr || res_cand != nullptr) {
+                return false;
+            }
+
+            if (res_cand && (!ggml_is_contiguous(res_cand) || res_cand->type != GGML_TYPE_F32 ||
+                             static_cast<uint32_t>(res_cand->ne[0]) != out_dim ||
+                             ggml_nelements(res_cand) != static_cast<int64_t>(n_q) * static_cast<int64_t>(out_dim))) {
+                return false;
+            }
+
+            out_r.q_in = q_in_t;
+            out_r.k_in = k_in_t;
+            out_r.v_in = v_in_t;
+            out_r.pre_ln_w = pre_ln_w;
+            out_r.pre_ln_b = pre_ln_b;
+            out_r.pre_ln_eps = pre_ln_eps;
+            out_r.gather_in_idx = g_in_idx;
+            out_r.gather_out_idx = g_out_idx;
+            out_r.attn_mask = mask_t;
+            out_r.residual_tensor = res_cand;
+            out_r.q_w = wq; out_r.q_b = bq;
+            out_r.k_w = wk; out_r.k_b = bk;
+            out_r.v_w = wv; out_r.v_b = bv;
+            out_r.o_w = wo; out_r.o_b = bo;
+            out_r.output_tensor = root;
+            out_r.num_queries = n_q;
+            out_r.num_kv = n_kv;
+            out_r.embed_dim = embd;
+            out_r.out_dim = out_dim;
+            out_r.n_heads = n_heads;
+            out_r.head_dim = d_head;
+            out_r.last_node_idx = idx;
+
+            uint64_t h = 0x5652534DULL;
+            hash_combine(h, n_q); hash_combine(h, n_kv); hash_combine(h, embd); hash_combine(h, out_dim);
+            hash_combine(h, n_heads); hash_combine(h, d_head);
+            hash_combine(h, (mask_t ? 1ULL : 0ULL) | (g_in_idx ? 2ULL : 0ULL) |
+                            (g_out_idx ? 4ULL : 0ULL) | (res_cand ? 8ULL : 0ULL));
+            hash_tensor(h, pre_ln_w); hash_tensor(h, pre_ln_b);
+            hash_tensor(h, wq); hash_tensor(h, bq);
+            hash_tensor(h, wk); hash_tensor(h, bk);
+            hash_tensor(h, wv); hash_tensor(h, bv);
+            hash_tensor(h, wo); hash_tensor(h, bo);
+            hash_tensor(h, out_r.post_ln_w); hash_tensor(h, out_r.post_ln_b);
+            hash_tensor(h, out_r.proj_w); hash_tensor(h, out_r.proj_b);
+            out_r.structural_hash = h;
+
+            stops.insert(out_r.q_in);
+            stops.insert(out_r.k_in);
+            stops.insert(out_r.v_in);
+            if (mask_t) stops.insert(mask_t);
+            if (g_in_idx) stops.insert(g_in_idx);
+            if (g_out_idx) stops.insert(g_out_idx);
+            if (res_cand) stops.insert(res_cand);
+            return true;
+        };
+
+        if (root->op == GGML_OP_ADD && root->src[0] && root->src[1]) {
+            if (match_body(root->src[0], root->src[1]) || match_body(root->src[1], root->src[0])) {
+                return true;
+            }
         }
-        if (!q_raw || !k_raw || !v_raw || q_raw->op == GGML_OP_ROPE || k_raw->op == GGML_OP_ROPE) return false;
-        if (!q_attn || !k_attn) return false;
-
-        const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
-        const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
-        const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
-        if (!match_linear(q_raw, wq, bq, xq) || !is_vit_w_type(wq->type)) return false;
-        if (!match_linear(k_raw, wk, bk, xk) || !is_vit_w_type(wk->type)) return false;
-        if (!match_linear(v_raw, wv, bv, xv) || !is_vit_w_type(wv->type)) return false;
-
-        const uint32_t d_head = static_cast<uint32_t>(q_attn->ne[0]);
-        const uint32_t n_q = static_cast<uint32_t>(q_attn->ne[1]);
-        const uint32_t n_heads = static_cast<uint32_t>(q_attn->ne[2]);
-        const uint32_t n_kv = static_cast<uint32_t>(k_attn->ne[1]);
-        const uint32_t embd = n_heads * d_head;
-        if (n_q == 0 || n_kv == 0 || embd == 0 || (embd % 64u) != 0 ||
-            (n_heads % 4u) != 0 || (d_head % 8u) != 0) {
-            return false;
-        }
-        if (static_cast<uint32_t>(wq->ne[0]) != embd || static_cast<uint32_t>(wq->ne[1]) != embd ||
-            static_cast<uint32_t>(wk->ne[0]) != embd || static_cast<uint32_t>(wk->ne[1]) != embd ||
-            static_cast<uint32_t>(wv->ne[0]) != embd || static_cast<uint32_t>(wv->ne[1]) != embd ||
-            static_cast<uint32_t>(wo->ne[0]) != embd || static_cast<uint32_t>(wo->ne[1]) != embd) {
-            return false;
-        }
-        const uint32_t out_dim = out_r.proj_w ? static_cast<uint32_t>(out_r.proj_w->ne[1]) : embd;
-        if ((out_dim % 16u) != 0) return false;
-
-        out_r.q_in = unwrap_single_view(xq);
-        out_r.k_in = unwrap_single_view(xk);
-        out_r.v_in = unwrap_single_view(xv);
-        out_r.q_w = wq; out_r.q_b = bq;
-        out_r.k_w = wk; out_r.k_b = bk;
-        out_r.v_w = wv; out_r.v_b = bv;
-        out_r.o_w = wo; out_r.o_b = bo;
-        out_r.output_tensor = root;
-        out_r.num_queries = n_q;
-        out_r.num_kv = n_kv;
-        out_r.embed_dim = embd;
-        out_r.out_dim = out_dim;
-        out_r.n_heads = n_heads;
-        out_r.head_dim = d_head;
-        out_r.last_node_idx = idx;
-
-        uint64_t h = 0x5652534DULL;
-        hash_combine(h, n_q); hash_combine(h, n_kv); hash_combine(h, embd); hash_combine(h, out_dim);
-        hash_combine(h, n_heads); hash_combine(h, d_head);
-        hash_tensor(h, wq); hash_tensor(h, bq);
-        hash_tensor(h, wk); hash_tensor(h, bk);
-        hash_tensor(h, wv); hash_tensor(h, bv);
-        hash_tensor(h, wo); hash_tensor(h, bo);
-        hash_tensor(h, out_r.post_ln_w); hash_tensor(h, out_r.post_ln_b);
-        hash_tensor(h, out_r.proj_w); hash_tensor(h, out_r.proj_b);
-        out_r.structural_hash = h;
-
-        stops.insert(out_r.q_in);
-        stops.insert(out_r.k_in);
-        stops.insert(out_r.v_in);
-        return true;
+        return match_body(root, nullptr);
     };
 
     // Pass 1: Scan backwards for all maximal non-overlapping ViT stacks (>= 2 layers)
@@ -6456,6 +6679,9 @@ bool plan_vision_graph_segments(const ggml_cgraph* cgraph, std::vector<VisionGra
         }
         if (vit.layers[0].rope_split_2d && vit.layers[0].rope_pos_y) {
             stops.insert(vit.layers[0].rope_pos_y);
+        }
+        if (vit.pos_embd_get_rows && vit.pos_embd_ids) {
+            stops.insert(vit.pos_embd_ids);
         }
         if (vit.pos_embd_split_2d) {
             if (vit.pos_embd_ids_x) stops.insert(vit.pos_embd_ids_x);

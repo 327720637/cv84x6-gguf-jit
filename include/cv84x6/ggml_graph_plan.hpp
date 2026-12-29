@@ -613,6 +613,8 @@ struct MatchedVitGraph {
     const ggml_tensor* patch_embd_1 = nullptr;     // optional temporal frame 2 [P, P, 3, H]
     const ggml_tensor* patch_bias = nullptr;       // optional [H] F32
     const ggml_tensor* pos_embd = nullptr;         // optional [H, N*N] or [H, pos_size, 2] F32
+    bool pos_embd_get_rows = false;                // true = get_rows(pos_embd, pos_embd_ids)
+    const ggml_tensor* pos_embd_ids = nullptr;     // I32 [S] (when pos_embd_get_rows)
     bool pos_embd_split_2d = false;                // true = get_rows(tbl_x, ids_x) + get_rows(tbl_y, ids_y)
     const ggml_tensor* pos_embd_ids_x = nullptr;   // I32 [S] (when pos_embd_split_2d)
     const ggml_tensor* pos_embd_ids_y = nullptr;   // I32 [S] (when pos_embd_split_2d)
@@ -672,6 +674,11 @@ struct MatchedVitGraph {
 struct MatchedVisionMlp {
     const ggml_tensor* input_tensor = nullptr;
     const ggml_tensor* residual_tensor = nullptr; // Optional residual add after FC2
+    bool has_gather_concat = false;               // true = 4-way GET_ROWS(input_tensor, gather_idx[0..3]) + CONCAT(dim=0)
+    const ggml_tensor* gather_idx[4] = {};        // I32 [M] row indices into input_tensor (when has_gather_concat)
+    uint32_t gather_sub_dim = 0;                  // input_tensor->ne[0] == in_dim / 4
+    bool has_mean_residual = false;               // true = residual is mean_res_scale * (p0 + p1 + p2 + p3)
+    float mean_res_scale = 0.25f;
     const ggml_tensor* ln_w = nullptr;
     const ggml_tensor* ln_b = nullptr;
     float ln_eps = 1e-6f;
@@ -690,13 +697,23 @@ struct MatchedVisionMlp {
     uint64_t structural_hash = 0;
 };
 
-// Generic BF16/F16 Cross-Attention Resampler block:
-//   Q = linear(q_in)+b, K = linear(k_in)+b, V = linear(v_in)+b
-//   -> CrossAttn(Q, K, V) -> O = linear(attn)+b -> [optional LayerNorm] -> [optional final proj]
+// Generic BF16/F16 Cross-Attention Resampler or Masked Window Self-Attention block:
+//   [optional pre_ln] -> [optional GET_ROWS(gather_in_idx)]
+//   -> Q = linear(q_in)+b, K = linear(k_in)+b, V = linear(v_in)+b
+//   -> Attn(Q, K, V, [optional attn_mask]) -> O = linear(attn)+b
+//   -> [optional GET_ROWS(gather_out_idx)] -> [optional + residual]
+//   -> [optional LayerNorm] -> [optional final proj]
 struct MatchedVisionResampler {
     const ggml_tensor* q_in = nullptr;
     const ggml_tensor* k_in = nullptr;
     const ggml_tensor* v_in = nullptr;
+    const ggml_tensor* pre_ln_w = nullptr;
+    const ggml_tensor* pre_ln_b = nullptr;
+    float pre_ln_eps = 1e-6f;
+    const ggml_tensor* gather_in_idx = nullptr;
+    const ggml_tensor* gather_out_idx = nullptr;
+    const ggml_tensor* attn_mask = nullptr;
+    const ggml_tensor* residual_tensor = nullptr;
     const ggml_tensor* q_w = nullptr;
     const ggml_tensor* q_b = nullptr;
     const ggml_tensor* k_w = nullptr;

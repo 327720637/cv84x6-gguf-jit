@@ -50,6 +50,7 @@ add_library(cv84x6_core STATIC
     src/jit_bidir_shortconv.cpp
     src/jit_loop.cpp
     src/jit_layer.cpp
+    src/jit_vision_ops.cpp
     src/vision.cpp
     src/cpu_ref.cpp
     src/tokenizer.cpp
@@ -289,6 +290,16 @@ if(CV84X6_BUILD_TESTS)
     target_link_libraries(test_jit_loop PRIVATE cv84x6_core)
     target_compile_options(test_jit_loop PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME test_jit_loop COMMAND test_jit_loop)
+
+    add_executable(test_vision_window_mrope
+        tests/isa_verifier.cpp
+        tests/isa_emulator.cpp
+        tests/test_vision_window_mrope.cpp
+    )
+    target_include_directories(test_vision_window_mrope PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(test_vision_window_mrope PRIVATE cv84x6_core)
+    target_compile_options(test_vision_window_mrope PRIVATE -Wall -Wextra -Wpedantic)
+    add_test(NAME test_vision_window_mrope COMMAND test_vision_window_mrope)
 endif()
 
 if(CV84X6_BUILD_GGML_BACKEND)
@@ -740,6 +751,30 @@ if(CV84X6_BUILD_GGML_BACKEND)
             target_compile_options(test_sd_backend_graph PRIVATE -Wall -Wextra -Wpedantic)
             add_test(NAME test_sd_backend_graph
                      COMMAND test_sd_backend_graph "$<TARGET_FILE:ggml-cv84x6>")
+
+            add_executable(test_vision_window_mrope_plan
+                tests/isa_verifier.cpp
+                tests/isa_emulator.cpp
+                tests/test_vision_window_mrope.cpp
+            )
+            target_compile_definitions(test_vision_window_mrope_plan PRIVATE CV84X6_HAS_GGML_PLAN=1)
+            target_include_directories(test_vision_window_mrope_plan PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR}/tests
+                ${CMAKE_CURRENT_SOURCE_DIR}/include
+                ${CV84X6_GGML_INCLUDE_DIRS}
+            )
+            target_link_libraries(test_vision_window_mrope_plan PRIVATE
+                cv84x6_core
+                cv84x6_ggml_plan
+                "${_CV84X6_LIBGGML_SO}"
+                "${_CV84X6_GGML_LIB_DIR}/libggml-base.so"
+                "${_CV84X6_GGML_LIB_DIR}/libggml-cpu.so"
+            )
+            set_target_properties(test_vision_window_mrope_plan PROPERTIES
+                BUILD_RPATH "${_CV84X6_GGML_LIB_DIR};${CMAKE_CURRENT_BINARY_DIR}"
+            )
+            target_compile_options(test_vision_window_mrope_plan PRIVATE -Wall -Wextra -Wpedantic)
+            add_test(NAME test_vision_window_mrope_plan COMMAND test_vision_window_mrope_plan)
         endif()
 
         if(_CV84X6_GGML_HAS_AUDIO_EXT_OPS)
