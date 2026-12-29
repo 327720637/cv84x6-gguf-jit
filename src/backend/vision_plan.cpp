@@ -148,13 +148,31 @@ void VitRequest::lookup_plan() {
             pm.emit_barriers = false;
             emit_bf16_matmul_4core(prolog, pm);
             prolog.emit_all_cores_barrier(0x19);
+            if (g.has_pre_embd_norm && g.pre_embd_norm_w != nullptr) {
+                RmsNormConfig en;
+                en.M = S;
+                en.hidden = H;
+                en.eps = g.pre_embd_norm_eps;
+                en.has_weight = true;
+                en.tag_input = kTagActNeuron;
+                en.offset_input = layout.off_hidden;
+                en.tag_weight = kTagLayerWeights;
+                en.offset_weight = wbuf->offset_of(g.pre_embd_norm_w);
+                en.tag_output = kTagActNeuron;
+                en.offset_output = layout.off_hidden;
+                en.weight_role = PatchRole::None;
+                en.emit_end_barrier = true;
+                en.barrier_msg_id = 0x1A;
+                emit_rmsnorm_4core(prolog, en);
+            }
             prolog.finalize();
             cmds.push_back(std::move(prolog));
         }
 
         auto is_custom_block = [&](const MatchedVitLayer& l) -> bool {
-            return !ctx.opt_vit_template || l.is_rmsnorm || l.is_glu_ffn || l.q_norm_w != nullptr ||
-                   l.has_v_norm || l.rope_split_2d ||
+            return !ctx.opt_vit_template || l.is_rmsnorm || l.is_glu_ffn || l.is_conv2d_layer ||
+                   (l.n_kv_heads > 0u && l.n_kv_heads != l.n_heads) ||
+                   l.q_norm_w != nullptr || l.has_v_norm || l.rope_split_2d ||
                    l.attn_post_norm_w != nullptr || l.ffn_post_norm_w != nullptr ||
                    l.q_clamp.any() || l.k_clamp.any() || l.v_clamp.any() ||
                    l.o_clamp.any() || l.gate_clamp.any() || l.up_clamp.any() ||
@@ -175,7 +193,7 @@ void VitRequest::lookup_plan() {
             g_thread_pool().parallel_for(g.layers.size(), 1u, [&](size_t b, size_t e) {
                 for (size_t i = b; i < e; ++i) {
                     const bool need_start = (!g.has_patch_embed && i == 0u);
-                    layer_cmds[i] = build_vit_block_cmd(layout, g.layers[i], /*as_template=*/false, need_start);
+                    layer_cmds[i] = build_vit_block_cmd(layout, i, g.layers[i], /*as_template=*/false, need_start);
                 }
             });
             for (auto& lc : layer_cmds) cmds.push_back(std::move(lc));
@@ -185,7 +203,7 @@ void VitRequest::lookup_plan() {
                 const auto& l = g.layers[i];
                 const bool need_start = (!g.has_patch_embed && i == 0u);
                 if (is_custom_block(l)) {
-                    cmds.push_back(build_vit_block_cmd(layout, l, /*as_template=*/false, need_start));
+                    cmds.push_back(build_vit_block_cmd(layout, i, l, /*as_template=*/false, need_start));
                     continue;
                 }
                 VitTemplateKey tk;
@@ -214,7 +232,7 @@ void VitRequest::lookup_plan() {
                 tk.fc2_tag = vit_w_tag(l.fc2_w);
 
                 if (need_start) {
-                    cmds.push_back(build_vit_block_cmd(layout, l, /*as_template=*/false, /*emit_start_barrier=*/true));
+                    cmds.push_back(build_vit_block_cmd(layout, i, l, /*as_template=*/false, /*emit_start_barrier=*/true));
                     continue;
                 }
                 const MultiCoreCmdBuffer* tmpl = nullptr;
@@ -225,7 +243,7 @@ void VitRequest::lookup_plan() {
                     }
                 }
                 if (!tmpl) {
-                    vit_templates.emplace_back(tk, build_vit_block_cmd(layout, l, /*as_template=*/true, /*emit_start_barrier=*/false));
+                    vit_templates.emplace_back(tk, build_vit_block_cmd(layout, i, l, /*as_template=*/true, /*emit_start_barrier=*/false));
                     tmpl = &vit_templates.back().second;
                 }
                 MultiCoreCmdBuffer cmd = *tmpl;
@@ -281,6 +299,22 @@ void VitRequest::lookup_plan() {
                 cur_off = layout.off_norm;
             }
             if (g.has_merger) {
+                if (g.merger_interleave_2x2) {
+                    // Permute raster-scan [gh, gw, H] -> 2x2 block-interleaved [gh/2, gw/2, 4*H] on NPU
+                    const uint64_t il_dst = (cur_off == layout.off_hidden) ? layout.off_norm : layout.off_hidden;
+                    VitSpatialInterleave2x2Config il;
+                    il.grid_h = g.merger_grid_h;
+                    il.grid_w = g.merger_grid_w;
+                    il.hidden = H;
+                    il.tag_input = kTagActNeuron;
+                    il.offset_input = cur_off;
+                    il.tag_output = kTagActNeuron;
+                    il.offset_output = il_dst;
+                    il.emit_end_barrier = true;
+                    il.barrier_msg_id = tmsg++;
+                    emit_vit_spatial_interleave_2x2_4core(tail, il);
+                    cur_off = il_dst;
+                }
                 const uint32_t merge_in_dim = H * g.merge_factor;
                 const uint32_t merge_mid_dim = static_cast<uint32_t>(g.mm0_w->ne[1]);
                 MatchedVitClamp no_clamp;

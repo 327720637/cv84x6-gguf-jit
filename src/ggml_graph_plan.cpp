@@ -4522,6 +4522,17 @@ bool LlmMatcher::match() {
             const ggml_tensor* crop_attn = nullptr;
             const int64_t width = attn_norm_node->ne[0], rows = attn_norm_node->ne[1];
             if (!take_output_rows(attn_core, crop_attn, width, rows)) return false;
+            // Pure-DAG: post-attention RMSNorm may precede GET_ROWS(cur, inp_out_ids) on the
+            // last layer. RMSNorm is row-wise so GET_ROWS(RMSNorm(x), ids) == RMSNorm(GET_ROWS(x, ids)).
+            if (crop_attn != nullptr && attn_post_nw == nullptr) {
+                const ggml_tensor *pn_x = nullptr, *pn_w = nullptr;
+                float pn_eps = 1e-6f;
+                if (match_rmsnorm_mul(unwrap_single_view(attn_core), pn_x, pn_w, pn_eps)) {
+                    attn_core = pn_x;
+                    attn_post_nw = pn_w;
+                    attn_post_neps = pn_eps;
+                }
+            }
             MatchedLlmLayer tmp = layer;
             tmp.attn_norm_w = attn_norm_w;
             tmp.attn_norm_eps = attn_norm_eps;
@@ -4937,7 +4948,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         return true;
     };
     {
-        // 1a. Try 2x2 Spatial Merger: mm1(GELU(mm0(reshape(post_ln(last_layer)))))
+        // 1a. Try 2x2 Spatial Merger: mm1(GELU(mm0(reshape([optional 2x2 interleave](post_ln(last_layer))))))
         const ggml_tensor *w1 = nullptr, *b1 = nullptr, *x1 = nullptr;
         if (match_linear(cur, w1, b1, x1) && is_vit_w_type(w1->type)) {
             const ggml_tensor* act = unwrap_single_view(x1);
@@ -4947,9 +4958,41 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                 const ggml_tensor *w0 = nullptr, *b0 = nullptr, *x0 = nullptr;
                 if (match_linear(unwrap_single_view(act->src[0]), w0, b0, x0) && is_vit_w_type(w0->type)) {
                     const ggml_tensor* pre_merge = unwrap_single_view(x0);
+                    // Detect optional post-norm 2x2 spatial interleave right before mm_0:
+                    //   cont_3d(H, S, 1) <- permute(0,2,1,3) <- reshape_4d(2*H, gw/2, 2, gh/2) <- cont_4d(2*H, gw/2, gh, 1)
+                    bool interleave_2x2 = false;
+                    uint32_t il_gw = 0, il_gh = 0;
+                    if (pre_merge && pre_merge->op == GGML_OP_CONT && pre_merge->src[0] &&
+                        pre_merge->src[0]->op == GGML_OP_PERMUTE && pre_merge->src[0]->src[0]) {
+                        const ggml_tensor* perm = pre_merge->src[0];
+                        const ggml_tensor* r4 = perm->src[0];
+                        if (op_param_i32(perm, 0) == 0 && op_param_i32(perm, 1) == 2 &&
+                            op_param_i32(perm, 2) == 1 && op_param_i32(perm, 3) == 3 &&
+                            r4->op == GGML_OP_RESHAPE && r4->src[0] &&
+                            r4->ne[0] == pre_merge->ne[0] * 2 && r4->ne[2] == 2 &&
+                            r4->ne[1] > 0 && r4->ne[3] > 0 &&
+                            (r4->ne[1] * 2) * (r4->ne[3] * 2) == pre_merge->ne[1]) {
+                            const ggml_tensor* c4 = r4->src[0];
+                            if (c4->op == GGML_OP_CONT && c4->src[0] &&
+                                c4->ne[0] == r4->ne[0] && c4->ne[1] == r4->ne[1] &&
+                                c4->ne[2] == r4->ne[3] * 2 && c4->ne[3] == 1) {
+                                const ggml_tensor* pre_il = unwrap_single_view(c4->src[0]);
+                                if (pre_il && pre_il->ne[0] == pre_merge->ne[0] &&
+                                    pre_il->ne[1] == pre_merge->ne[1]) {
+                                    interleave_2x2 = true;
+                                    il_gw = static_cast<uint32_t>(r4->ne[1] * 2);
+                                    il_gh = static_cast<uint32_t>(r4->ne[3] * 2);
+                                    pre_merge = pre_il;
+                                }
+                            }
+                        }
+                    }
                     // Check 2x2 spatial merge: pre_merge has ne[0] * 4 == x0->ne[0]
                     if (pre_merge && x0->ne[0] == pre_merge->ne[0] * 4) {
                         out.has_merger = true;
+                        out.merger_interleave_2x2 = interleave_2x2;
+                        out.merger_grid_w = il_gw;
+                        out.merger_grid_h = il_gh;
                         out.merge_factor = 4;
                         out.mm0_w = w0;
                         out.mm0_b = b0;
@@ -5334,9 +5377,10 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                 blk.qkv_w = wqkv;
                 blk.qkv_b = bqkv;
                 blk.q_clamp = qkv_c;
+                blk.n_kv_heads = blk.n_heads;
                 ln1_out = unwrap_single_view(xqkv);
             } else {
-                // Separate Q, K, V projections sharing the same LN1 output
+                // Separate Q, K, V projections sharing the same LN1 output (MHA or GQA)
                 const ggml_tensor *wq = nullptr, *bq = nullptr, *xq = nullptr;
                 const ggml_tensor *wk = nullptr, *bk = nullptr, *xk = nullptr;
                 const ggml_tensor *wv = nullptr, *bv = nullptr, *xv = nullptr;
@@ -5348,12 +5392,16 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                     unwrap_single_view(xq) != unwrap_single_view(xv)) {
                     return false;
                 }
-                const uint32_t expect_h = blk.n_heads * blk.head_dim;
-                if (static_cast<uint32_t>(wq->ne[1]) != expect_h ||
-                    static_cast<uint32_t>(wk->ne[1]) != expect_h ||
-                    static_cast<uint32_t>(wv->ne[1]) != expect_h) {
+                const uint32_t expect_q = blk.n_heads * blk.head_dim;
+                const uint32_t k_dim = static_cast<uint32_t>(wk->ne[1]);
+                const uint32_t v_dim = static_cast<uint32_t>(wv->ne[1]);
+                if (static_cast<uint32_t>(wq->ne[1]) != expect_q ||
+                    k_dim != v_dim || k_dim == 0 || (k_dim % blk.head_dim) != 0) {
                     return false;
                 }
+                const uint32_t n_kv = k_dim / blk.head_dim;
+                if (n_kv == 0 || (blk.n_heads % n_kv) != 0) return false;
+                blk.n_kv_heads = n_kv;
                 blk.separate_qkv = true;
                 blk.q_w = wq; blk.q_b = bq; blk.q_clamp = qc;
                 blk.k_w = wk; blk.k_b = bk; blk.k_clamp = kc;
@@ -5380,7 +5428,133 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             return true;
         };
 
-        if (!try_vit_attn(res1->src[0], res1->src[1]) && !try_vit_attn(res1->src[1], res1->src[0])) {
+        auto try_vit_conv2d = [&](const ggml_tensor* cand_op, const ggml_tensor* cand_inpL) -> bool {
+            const ggml_tensor *wout = nullptr, *bout = nullptr, *xout = nullptr;
+            MatchedVitClamp oc;
+            if (!match_vit_linear(cand_op, wout, bout, xout, oc)) return false;
+            if (bout != nullptr || oc.any() || wout->ne[0] != wout->ne[1]) return false;
+            const uint32_t hidden = static_cast<uint32_t>(wout->ne[0]);
+            if (hidden == 0 || (hidden % 64u) != 0) return false;
+
+            const ggml_tensor* y_mul = unwrap_single_view(xout);
+            if (!y_mul || y_mul->op != GGML_OP_MUL || !y_mul->src[0] || !y_mul->src[1]) return false;
+
+            auto try_order = [&](const ggml_tensor* cand_mid, const ggml_tensor* cand_conv) -> bool {
+                const ggml_tensor* gated_mul = nullptr;
+                const ggml_tensor* spatial_w = nullptr;
+                uint32_t gw = 0, gh = 0, kw = 0, kh = 0;
+
+                const ggml_tensor* conv_core = strip_views(cand_conv, /*strip_cont=*/true);
+                if (conv_core && conv_core->op == GGML_OP_CONV_2D_DW &&
+                    conv_core->src[0] && conv_core->src[1]) {
+                    const ggml_tensor* sw = conv_core->src[0];
+                    const ggml_tensor* dw_in = conv_core->src[1];
+                    if (!is_leaf_weight(sw) ||
+                        (sw->type != GGML_TYPE_F32 && sw->type != GGML_TYPE_F16 && sw->type != GGML_TYPE_BF16)) {
+                        return false;
+                    }
+                    const int32_t s0 = op_param_i32(conv_core, 0);
+                    const int32_t s1 = op_param_i32(conv_core, 1);
+                    const int32_t p0 = op_param_i32(conv_core, 2);
+                    const int32_t p1 = op_param_i32(conv_core, 3);
+                    const int32_t d0 = op_param_i32(conv_core, 4);
+                    const int32_t d1 = op_param_i32(conv_core, 5);
+                    if (s0 != 1 || s1 != 1 || d0 != 1 || d1 != 1) return false;
+                    if (sw->ne[0] <= 0 || sw->ne[1] <= 0 || (sw->ne[0] & 1) == 0 || (sw->ne[1] & 1) == 0 ||
+                        sw->ne[0] > 5 || sw->ne[1] > 5 || sw->ne[2] != 1 ||
+                        static_cast<uint32_t>(sw->ne[3]) != hidden) {
+                        return false;
+                    }
+                    if (p0 != sw->ne[0] / 2 || p1 != sw->ne[1] / 2) return false;
+                    if (dw_in->ne[0] <= 0 || dw_in->ne[1] <= 0 ||
+                        static_cast<uint32_t>(dw_in->ne[2]) != hidden || dw_in->ne[3] != 1) {
+                        return false;
+                    }
+                    // Verify output permute(1,2,0,3) and input permute(2,0,1,3)
+                    bool out_perm_ok = false;
+                    for (const ggml_tensor* w = cand_conv; w && w != conv_core; w = w->src[0]) {
+                        if (w->op == GGML_OP_PERMUTE &&
+                            op_param_i32(w, 0) == 1 && op_param_i32(w, 1) == 2 &&
+                            op_param_i32(w, 2) == 0 && op_param_i32(w, 3) == 3) {
+                            out_perm_ok = true;
+                        }
+                    }
+                    bool in_perm_ok = false;
+                    const ggml_tensor* g_walk = dw_in;
+                    while (g_walk && (g_walk->op == GGML_OP_CONT || g_walk->op == GGML_OP_PERMUTE ||
+                                      g_walk->op == GGML_OP_RESHAPE || g_walk->op == GGML_OP_VIEW)) {
+                        if (g_walk->op == GGML_OP_PERMUTE &&
+                            op_param_i32(g_walk, 0) == 2 && op_param_i32(g_walk, 1) == 0 &&
+                            op_param_i32(g_walk, 2) == 1 && op_param_i32(g_walk, 3) == 3) {
+                            in_perm_ok = true;
+                        }
+                        g_walk = g_walk->src[0];
+                    }
+                    if (!out_perm_ok || !in_perm_ok) return false;
+                    spatial_w = sw;
+                    gw = static_cast<uint32_t>(dw_in->ne[0]);
+                    gh = static_cast<uint32_t>(dw_in->ne[1]);
+                    kw = static_cast<uint32_t>(sw->ne[0]);
+                    kh = static_cast<uint32_t>(sw->ne[1]);
+                    gated_mul = g_walk;
+                } else {
+                    gated_mul = unwrap_single_view(cand_conv);
+                }
+
+                if (!gated_mul || gated_mul->op != GGML_OP_MUL ||
+                    !gated_mul->src[0] || !gated_mul->src[1]) {
+                    return false;
+                }
+                const ggml_tensor* proj_m = strip_views(cand_mid, /*strip_cont=*/false);
+                const ggml_tensor* proj_0 = strip_views(gated_mul->src[0], /*strip_cont=*/false);
+                const ggml_tensor* proj_1 = strip_views(gated_mul->src[1], /*strip_cont=*/false);
+                if (!proj_m || proj_m != proj_0 || proj_m != proj_1) return false;
+
+                const size_t chunk_b = static_cast<size_t>(hidden) * sizeof(float);
+                const size_t off_m = total_view_offset(cand_mid);
+                const size_t off_0 = total_view_offset(gated_mul->src[0]);
+                const size_t off_1 = total_view_offset(gated_mul->src[1]);
+                if (off_m != chunk_b) return false;
+                if (!((off_0 == 0 && off_1 == 2u * chunk_b) || (off_1 == 0 && off_0 == 2u * chunk_b))) {
+                    return false;
+                }
+
+                const ggml_tensor *win = nullptr, *bin = nullptr, *xin = nullptr;
+                MatchedVitClamp ic;
+                if (!match_vit_linear(proj_m, win, bin, xin, ic)) return false;
+                if (bin != nullptr || ic.any() ||
+                    static_cast<uint32_t>(win->ne[0]) != hidden ||
+                    static_cast<uint32_t>(win->ne[1]) != 3u * hidden) {
+                    return false;
+                }
+
+                const ggml_tensor *l1x = nullptr, *l1w = nullptr, *l1b = nullptr;
+                float l1eps = 1e-6f;
+                bool l1_rms = false;
+                if (!match_vit_norm(unwrap_single_view(xin), l1x, l1w, l1b, l1eps, l1_rms)) return false;
+                if (l1_rms != blk.is_rmsnorm) return false;
+                if (unwrap_single_view(l1x) != unwrap_single_view(cand_inpL)) return false;
+
+                blk.is_conv2d_layer = true;
+                blk.ln1_w = l1w;
+                blk.ln1_b = l1b;
+                blk.ln1_eps = l1eps;
+                blk.conv2d_in_proj_w = win;
+                blk.conv2d_spatial_w = spatial_w;
+                blk.conv2d_out_proj_w = wout;
+                blk.conv2d_grid_w = gw;
+                blk.conv2d_grid_h = gh;
+                blk.conv2d_kw = kw;
+                blk.conv2d_kh = kh;
+                prev_inpL = cand_inpL;
+                return true;
+            };
+
+            return try_order(y_mul->src[0], y_mul->src[1]) || try_order(y_mul->src[1], y_mul->src[0]);
+        };
+
+        if (!try_vit_attn(res1->src[0], res1->src[1]) && !try_vit_attn(res1->src[1], res1->src[0]) &&
+            !try_vit_conv2d(res1->src[0], res1->src[1]) && !try_vit_conv2d(res1->src[1], res1->src[0])) {
             break;
         }
 
@@ -5421,14 +5595,35 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         return false;
     }
 
-    // Verify all ViT layers match VisionAttention constraints (n_heads % 4 == 0, head_dim % 8 == 0, consistent has_rope)
-    const bool first_rope = out.layers[0].has_rope;
+    // Verify all ViT layers match constraints (attention: n_heads % 4 == 0, head_dim % 8 == 0, consistent has_rope;
+    // conv2d: spatial grid matches n_patches)
+    bool have_attn = false;
+    bool first_rope = false;
+    uint32_t first_heads = 0, first_dim = 0;
     for (const auto& l : out.layers) {
+        if (l.is_conv2d_layer) {
+            if (l.conv2d_spatial_w != nullptr && l.conv2d_grid_w * l.conv2d_grid_h != out.n_patches) {
+                return false;
+            }
+            continue;
+        }
         if ((l.n_heads % 4u) != 0 || (l.head_dim % 8u) != 0 ||
             l.n_heads * l.head_dim != out.hidden_size ||
-            l.has_rope != first_rope) {
+            l.n_kv_heads == 0 || (l.n_heads % l.n_kv_heads) != 0) {
             return false;
         }
+        if (!have_attn) {
+            have_attn = true;
+            first_rope = l.has_rope;
+            first_heads = l.n_heads;
+            first_dim = l.head_dim;
+        } else if (l.has_rope != first_rope || l.n_heads != first_heads || l.head_dim != first_dim) {
+            return false;
+        }
+    }
+    if (out.has_merger && out.merger_interleave_2x2 &&
+        out.merger_grid_w * out.merger_grid_h != out.n_patches) {
+        return false;
     }
 
     // Optional Patch-Embed (conv2d + optional scale_bias + bias + 2x2 spatial merge) +
@@ -5601,20 +5796,35 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         };
 
         const ggml_tensor* inp_node = unwrap_single_view(out.input_patches);
-        if (inp_node && inp_node->op == GGML_OP_ADD && inp_node->src[0] && inp_node->src[1]) {
-            const ggml_tensor *img = nullptr, *w0 = nullptr, *w1 = nullptr, *pb = nullptr, *pe = nullptr;
-            float in_sc = 1.0f, in_bi = 0.0f;
-            uint32_t p = 0, gw = 0, gh = 0;
-            bool m2 = false, ac = true;
-            bool ok = false;
-            bool split_2d_pe = false;
-            const ggml_tensor *ids_x = nullptr, *ids_y = nullptr;
+        // Optional post-patchifier embedding RMSNorm (e.g. hybrid vision encoder without pos_embd)
+        const ggml_tensor* pre_en_w = nullptr;
+        float pre_en_eps = 1e-6f;
+        const ggml_tensor* patch_root = inp_node;
+        {
+            const ggml_tensor* enx = nullptr;
+            const ggml_tensor* enw = nullptr;
+            float eneps = 1e-6f;
+            if (match_rmsnorm_mul(inp_node, enx, enw, eneps)) {
+                pre_en_w = enw;
+                pre_en_eps = eneps;
+                patch_root = unwrap_single_view(enx);
+            }
+        }
 
-            if (match_patch_branch(inp_node->src[0], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
-                match_pos_branch(inp_node->src[1], pe, ac)) {
+        const ggml_tensor *img = nullptr, *w0 = nullptr, *w1 = nullptr, *pb = nullptr, *pe = nullptr;
+        float in_sc = 1.0f, in_bi = 0.0f;
+        uint32_t p = 0, gw = 0, gh = 0;
+        bool m2 = false, ac = true;
+        bool ok = false;
+        bool split_2d_pe = false;
+        const ggml_tensor *ids_x = nullptr, *ids_y = nullptr;
+
+        if (patch_root && patch_root->op == GGML_OP_ADD && patch_root->src[0] && patch_root->src[1]) {
+            if (match_patch_branch(patch_root->src[0], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
+                match_pos_branch(patch_root->src[1], pe, ac)) {
                 ok = true;
-            } else if (match_patch_branch(inp_node->src[1], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
-                       match_pos_branch(inp_node->src[0], pe, ac)) {
+            } else if (match_patch_branch(patch_root->src[1], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
+                       match_pos_branch(patch_root->src[0], pe, ac)) {
                 ok = true;
             } else {
                 // Try split-2D lookup pos embd: ADD(ADD(patch, get_rows(tbl_x, pos_x)), get_rows(tbl_y, pos_y))
@@ -5652,30 +5862,40 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                     split_2d_pe = true;
                     return true;
                 };
-                if (try_split_2d(inp_node->src[0], inp_node->src[1]) ||
-                    try_split_2d(inp_node->src[1], inp_node->src[0])) {
+                if (try_split_2d(patch_root->src[0], patch_root->src[1]) ||
+                    try_split_2d(patch_root->src[1], patch_root->src[0])) {
                     ok = true;
                 }
             }
-            if (ok && ((p * p * 3u) % 16u == 0)) {
-                out.has_patch_embed = true;
-                out.raw_image = img;
-                out.patch_in_scale = in_sc;
-                out.patch_in_bias = in_bi;
-                out.patch_embd_0 = w0;
-                out.patch_embd_1 = w1;
-                out.patch_bias = pb;
-                out.pos_embd = pe;
-                out.pos_embd_split_2d = split_2d_pe;
-                out.pos_embd_ids_x = ids_x;
-                out.pos_embd_ids_y = ids_y;
-                out.patch_size = p;
-                out.grid_w = gw;
-                out.grid_h = gh;
-                out.patch_spatial_merge_2x2 = m2;
-                out.pos_embd_align_corners = ac;
-                out.input_patches = img;
+        }
+        // Fallback: patchifier without learned pos_embd (e.g. 2D RoPE + optional embedding RMSNorm)
+        if (!ok && patch_root &&
+            match_patch_branch(patch_root, img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2)) {
+            ok = true;
+        }
+        if (ok && ((p * p * 3u) % 16u == 0)) {
+            out.has_patch_embed = true;
+            out.raw_image = img;
+            out.patch_in_scale = in_sc;
+            out.patch_in_bias = in_bi;
+            out.patch_embd_0 = w0;
+            out.patch_embd_1 = w1;
+            out.patch_bias = pb;
+            out.pos_embd = pe;
+            out.pos_embd_split_2d = split_2d_pe;
+            out.pos_embd_ids_x = ids_x;
+            out.pos_embd_ids_y = ids_y;
+            out.patch_size = p;
+            out.grid_w = gw;
+            out.grid_h = gh;
+            out.patch_spatial_merge_2x2 = m2;
+            out.pos_embd_align_corners = ac;
+            if (pre_en_w != nullptr) {
+                out.has_pre_embd_norm = true;
+                out.pre_embd_norm_w = pre_en_w;
+                out.pre_embd_norm_eps = pre_en_eps;
             }
+            out.input_patches = img;
         }
     }
 
@@ -5711,6 +5931,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         hash_combine(h, out.grid_w);
         hash_combine(h, out.grid_h);
     }
+    hash_combine(h, out.has_pre_embd_norm ? 1ULL : 0ULL);
+    weight(out.pre_embd_norm_w);
+    scalar(out.pre_embd_norm_eps);
     weight(out.post_ln_w);
     weight(out.post_ln_b);
     scalar(out.post_ln_eps);
@@ -5719,6 +5942,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
     weight(out.mm1_w);
     weight(out.mm1_b);
     hash_combine(h, out.mm0_gelu_erf);
+    hash_combine(h, out.merger_interleave_2x2 ? 1ULL : 0ULL);
+    hash_combine(h, out.merger_grid_w);
+    hash_combine(h, out.merger_grid_h);
     auto hash_clamp = [&](const MatchedVitClamp& c) {
         hash_combine(h, (c.has_in ? 1ULL : 0ULL) | (c.has_out ? 2ULL : 0ULL));
         if (c.has_in) { scalar(c.in_min); scalar(c.in_max); }
@@ -5741,15 +5967,21 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
     for (const auto& l : out.layers) {
         for (auto* t : {l.ln1_w, l.ln1_b, l.qkv_w, l.qkv_b, l.q_w, l.q_b, l.k_w, l.k_b, l.v_w, l.v_b,
                         l.q_norm_w, l.k_norm_w, l.o_w, l.o_b, l.attn_post_norm_w,
+                        l.conv2d_in_proj_w, l.conv2d_spatial_w, l.conv2d_out_proj_w,
                         l.ln2_w, l.ln2_b, l.ffn_gate_w, l.ffn_gate_b, l.fc1_w, l.fc1_b, l.fc2_w, l.fc2_b,
                         l.ffn_post_norm_w})
             weight(t);
         hash_combine(h, (l.has_rope ? 1ULL : 0ULL) | (l.separate_qkv ? 2ULL : 0ULL) |
                         (l.is_rmsnorm ? 4ULL : 0ULL) | (l.is_glu_ffn ? 8ULL : 0ULL) |
-                        (l.has_v_norm ? 16ULL : 0ULL) | (l.rope_split_2d ? 32ULL : 0ULL));
+                        (l.has_v_norm ? 16ULL : 0ULL) | (l.rope_split_2d ? 32ULL : 0ULL) |
+                        (l.is_conv2d_layer ? 64ULL : 0ULL));
         hash_combine(h, static_cast<uint64_t>(l.ffn_glu_act));
         hash_combine(h, l.n_heads);
+        hash_combine(h, l.n_kv_heads);
         hash_combine(h, l.head_dim);
+        hash_combine(h, l.conv2d_grid_w);
+        hash_combine(h, l.conv2d_grid_h);
+        hash_combine(h, (static_cast<uint64_t>(l.conv2d_kh) << 8) | l.conv2d_kw);
         hash_combine(h, l.fc1_gelu_erf);
         scalar(l.ln1_eps);
         scalar(l.ln2_eps);

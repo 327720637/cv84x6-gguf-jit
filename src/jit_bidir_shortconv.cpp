@@ -1525,6 +1525,298 @@ uint32_t emit_gated_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const GatedShor
 }
 
 // ============================================================================
+// 3b. 1/2/4-Core Gated Depthwise Spatial 2D Convolution & 2x2 Spatial Interleave
+// ============================================================================
+
+uint32_t emit_gated_conv2d_dw_4core(MultiCoreCmdBuffer& cmd_buf, const GatedConv2dDwConfig& cfg) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    const uint32_t H = cfg.hidden;
+    const uint32_t gh = cfg.grid_h;
+    const uint32_t gw = cfg.grid_w;
+    if (H == 0 || (H % (num_cores * kNpuNum)) != 0 || gh == 0 || gw == 0) {
+        throw std::invalid_argument("GatedConv2dDwConfig: invalid dimensions");
+    }
+    if (cfg.has_spatial_conv &&
+        (cfg.kh == 0 || cfg.kw == 0 || (cfg.kh & 1u) == 0 || (cfg.kw & 1u) == 0 ||
+         cfg.kh > 5u || cfg.kw > 5u)) {
+        throw std::invalid_argument("GatedConv2dDwConfig: kernel must be odd in [1..5]");
+    }
+
+    const uint32_t H_core = H / num_cores;
+    const uint32_t w_lane = H_core / kNpuNum;
+    const uint32_t w_eu_f32 = align_up(w_lane, prec_eu_elems(TiuPrec::Fp32));
+    const uint32_t row_f32_bytes = w_eu_f32 * 4u;
+    const uint32_t row_bf16_bytes = align_up(w_lane, prec_eu_elems(TiuPrec::Bf16)) * 2u;
+    const uint32_t proj_stride = 3u * H;
+
+    if (!cfg.has_spatial_conv) {
+        const uint32_t S = gh * gw;
+        uint32_t t_blk = std::min<uint32_t>(S, 64u);
+        auto calc_pw = [&](uint32_t tb) -> uint32_t {
+            return align64(tb * row_bf16_bytes) * 2u + align64(tb * row_f32_bytes) * 3u;
+        };
+        while (calc_pw(t_blk) > kLaneSize && t_blk > 1u) {
+            t_blk = std::max<uint32_t>(1u, t_blk / 2u);
+        }
+        uint32_t cur = 0;
+        auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+        const uint32_t bf0 = alloc(t_blk * row_bf16_bytes);
+        const uint32_t bf1 = alloc(t_blk * row_bf16_bytes);
+        const uint32_t f0 = alloc(t_blk * row_f32_bytes);
+        const uint32_t f1 = alloc(t_blk * row_f32_bytes);
+        const uint32_t acc = alloc(t_blk * row_f32_bytes);
+        if (cur > kLaneSize) {
+            throw std::runtime_error("GatedConv2dDw pointwise LMEM exceeds 256 KiB/lane");
+        }
+        for (uint32_t c = 0; c < num_cores; ++c) {
+            auto& st = cmd_buf.core(c);
+            const uint32_t ch_base = c * H_core;
+            for (uint32_t t0 = 0; t0 < S; t0 += t_blk) {
+                const uint32_t tb = std::min(t_blk, S - t0);
+                const uint64_t b_off = cfg.offset_proj + (static_cast<uint64_t>(t0) * proj_stride + ch_base) * 2ULL;
+                const uint64_t m_off = b_off + static_cast<uint64_t>(H) * 2ULL;
+                const uint64_t x_off = b_off + static_cast<uint64_t>(2u * H) * 2ULL;
+                const uint64_t y_off = cfg.offset_out + (static_cast<uint64_t>(t0) * H + ch_base) * 2ULL;
+                st.emit_dma_tensor(make_s2l_3d_16lane_strided(tb, w_lane, proj_stride, DmaFormat::Bf16,
+                                                              cfg.tag_act, b_off, bf0));
+                st.emit_dma_tensor(make_s2l_3d_16lane_strided(tb, w_lane, proj_stride, DmaFormat::Bf16,
+                                                              cfg.tag_act, x_off, bf1));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, f0, bf0, tb);
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, f1, bf1, tb);
+                st.parallel_begin();
+                st.emit_dma_tensor(make_s2l_3d_16lane_strided(tb, w_lane, proj_stride, DmaFormat::Bf16,
+                                                              cfg.tag_act, m_off, bf0));
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, acc, f0, f1, tb);
+                st.parallel_end();
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, f0, bf0, tb);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, acc, acc, f0, tb);
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, bf1, acc, tb);
+                st.emit_dma_tensor(make_l2s_3d_16lane_strided(tb, w_lane, H, DmaFormat::Bf16,
+                                                              bf1, cfg.tag_act, y_off));
+            }
+        }
+        if (cfg.emit_end_barrier) {
+            cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+        }
+        return cur;
+    }
+
+    const uint32_t kh = cfg.kh;
+    const uint32_t kw = cfg.kw;
+    const uint32_t n_taps = kh * kw;
+    const uint32_t pad_y = kh / 2u;
+    const uint32_t pad_x = kw / 2u;
+
+    uint32_t x_blk = std::min<uint32_t>(gw, 64u);
+    auto calc_lmem = [&](uint32_t xb) -> uint32_t {
+        const uint32_t win_w = xb + 2u * pad_x;
+        uint32_t sz = 0;
+        sz += align64(n_taps * row_f32_bytes);
+        sz += kh * align64(win_w * row_f32_bytes);
+        sz += align64(win_w * row_bf16_bytes);
+        sz += align64(win_w * row_bf16_bytes);
+        sz += align64(win_w * row_f32_bytes);
+        sz += align64(win_w * row_f32_bytes);
+        sz += align64(xb * row_f32_bytes);
+        return sz;
+    };
+    while (calc_lmem(x_blk) > kLaneSize && x_blk > 1u) {
+        x_blk = std::max<uint32_t>(1u, x_blk / 2u);
+    }
+
+    const uint32_t win_w_cap = x_blk + 2u * pad_x;
+    uint32_t cur = 0;
+    auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+    const uint32_t w_lmem = alloc(n_taps * row_f32_bytes);
+    uint32_t win_lmem[5] = {0, 0, 0, 0, 0};
+    for (uint32_t r = 0; r < kh; ++r) {
+        win_lmem[r] = alloc(win_w_cap * row_f32_bytes);
+    }
+    const uint32_t bf_tmp0 = alloc(win_w_cap * row_bf16_bytes);
+    const uint32_t bf_tmp1 = alloc(win_w_cap * row_bf16_bytes);
+    const uint32_t f_tmp0 = alloc(win_w_cap * row_f32_bytes);
+    const uint32_t f_tmp1 = alloc(win_w_cap * row_f32_bytes);
+    const uint32_t acc_lmem = alloc(x_blk * row_f32_bytes);
+    const uint32_t peak_lmem = cur;
+    if (peak_lmem > kLaneSize) {
+        throw std::runtime_error("GatedConv2dDw LMEM exceeds 256 KiB/lane: " + std::to_string(peak_lmem));
+    }
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        auto& st = cmd_buf.core(c);
+        const uint32_t ch_base = c * H_core;
+
+        st.emit_dma_tensor(
+            make_s2l_3d_16lane_strided(n_taps, w_lane, H, DmaFormat::Fp32,
+                                       cfg.tag_weights,
+                                       cfg.offset_conv_w + static_cast<uint64_t>(ch_base) * 4ULL,
+                                       w_lmem));
+
+        for (uint32_t x0 = 0; x0 < gw; x0 += x_blk) {
+            const uint32_t xb = std::min(x_blk, gw - x0);
+            const uint32_t x_load_start = (x0 >= pad_x) ? (x0 - pad_x) : 0u;
+            const uint32_t x_load_end = std::min(gw, x0 + xb + pad_x);
+            const uint32_t x_load_len = x_load_end - x_load_start;
+            const uint32_t left_zeros = (x0 < pad_x) ? (pad_x - x0) : 0u;
+            const uint32_t right_zeros = (x0 + xb + pad_x > gw) ? (x0 + xb + pad_x - gw) : 0u;
+
+            for (uint32_t r = 0; r < kh; ++r) {
+                if (left_zeros > 0u) {
+                    emit_ar_zero_f32(st, kNpuNum, w_lane, win_lmem[r], left_zeros);
+                }
+                if (right_zeros > 0u) {
+                    emit_ar_zero_f32(st, kNpuNum, w_lane,
+                                     win_lmem[r] + (left_zeros + x_load_len) * row_f32_bytes,
+                                     right_zeros);
+                }
+            }
+
+            auto load_gated_row = [&](uint32_t yi) {
+                const uint32_t slot = yi % kh;
+                const uint32_t tok_start = yi * gw + x_load_start;
+                const uint64_t f_off =
+                    cfg.offset_proj + (static_cast<uint64_t>(tok_start) * proj_stride + ch_base) * 2ULL;
+                const uint64_t t_off = f_off + static_cast<uint64_t>(2u * H) * 2ULL;
+                st.emit_dma_tensor(make_s2l_3d_16lane_strided(x_load_len, w_lane, proj_stride, DmaFormat::Bf16,
+                                                              cfg.tag_act, f_off, bf_tmp0));
+                st.emit_dma_tensor(make_s2l_3d_16lane_strided(x_load_len, w_lane, proj_stride, DmaFormat::Bf16,
+                                                              cfg.tag_act, t_off, bf_tmp1));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, f_tmp0, bf_tmp0, x_load_len);
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, f_tmp1, bf_tmp1, x_load_len);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane,
+                            win_lmem[slot] + left_zeros * row_f32_bytes, f_tmp0, f_tmp1, x_load_len);
+            };
+
+            for (uint32_t yi = 0; yi < pad_y && yi < gh; ++yi) {
+                load_gated_row(yi);
+            }
+
+            for (uint32_t y = 0; y < gh; ++y) {
+                if (y + pad_y < gh) {
+                    load_gated_row(y + pad_y);
+                }
+
+                const uint32_t out_tok = y * gw + x0;
+                const uint64_t mid_off =
+                    cfg.offset_proj + (static_cast<uint64_t>(out_tok) * proj_stride + H + ch_base) * 2ULL;
+                const uint64_t out_off =
+                    cfg.offset_out + (static_cast<uint64_t>(out_tok) * H + ch_base) * 2ULL;
+
+                st.parallel_begin();
+                st.emit_dma_tensor(make_s2l_3d_16lane_strided(xb, w_lane, proj_stride, DmaFormat::Bf16,
+                                                              cfg.tag_act, mid_off, bf_tmp0));
+                bool first_tap = true;
+                for (uint32_t ky = 0; ky < kh; ++ky) {
+                    const int32_t yi = static_cast<int32_t>(y) + static_cast<int32_t>(ky) -
+                                       static_cast<int32_t>(pad_y);
+                    if (yi < 0 || yi >= static_cast<int32_t>(gh)) continue;
+                    const uint32_t row_base = win_lmem[static_cast<uint32_t>(yi) % kh];
+                    for (uint32_t kx = 0; kx < kw; ++kx) {
+                        const uint32_t src_win = row_base + kx * row_f32_bytes;
+                        const uint32_t tap_w = w_lmem + (ky * kw + kx) * row_f32_bytes;
+                        ArDesc mul;
+                        mul.tsk_eu_typ = ArEuType::Mul;
+                        mul.tsk_opd_num = 2;
+                        mul.opt_res0_prec = TiuPrec::Fp32;
+                        mul.opt_opd0_prec = TiuPrec::Fp32;
+                        mul.opt_opd1_prec = TiuPrec::Fp32;
+                        mul.short_res0_str = ShortStride::AlignEu;
+                        mul.short_opd0_str = ShortStride::AlignEu;
+                        mul.short_opd1_str = ShortStride::UserStride;
+                        mul.opd1_n_str = 0;
+                        mul.opd1_c_str = w_eu_f32;
+                        mul.opd1_h_str = 0;
+                        mul.opd1_w_str = 1;
+                        mul.res0_n = static_cast<uint16_t>(xb);
+                        mul.res0_c = static_cast<uint16_t>(kNpuNum);
+                        mul.res0_w = static_cast<uint16_t>(w_lane);
+                        mul.res0_addr = first_tap ? acc_lmem : f_tmp0;
+                        mul.opd0_addr = src_win;
+                        mul.opd1_addr = tap_w;
+                        st.emit_ar(mul);
+                        if (!first_tap) {
+                            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w_lane,
+                                        acc_lmem, acc_lmem, f_tmp0, xb);
+                        }
+                        first_tap = false;
+                    }
+                }
+                st.parallel_end();
+
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, f_tmp0, bf_tmp0, xb);
+                emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, acc_lmem, acc_lmem, f_tmp0, xb);
+                emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, bf_tmp1, acc_lmem, xb);
+                st.emit_dma_tensor(make_l2s_3d_16lane_strided(xb, w_lane, H, DmaFormat::Bf16,
+                                                              bf_tmp1, cfg.tag_act, out_off));
+            }
+        }
+    }
+
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+    return peak_lmem;
+}
+
+void emit_vit_spatial_interleave_2x2_4core(MultiCoreCmdBuffer& cmd_buf,
+                                           const VitSpatialInterleave2x2Config& cfg) {
+    const uint32_t num_cores = cmd_buf.num_cores();
+    if (cfg.grid_h < 2u || (cfg.grid_h & 1u) != 0 ||
+        cfg.grid_w < 2u || (cfg.grid_w & 1u) != 0 ||
+        cfg.hidden == 0 || (cfg.hidden % 16u) != 0 ||
+        2u * cfg.hidden > 65535u) {
+        throw std::invalid_argument("VitSpatialInterleave2x2Config: invalid dimensions");
+    }
+
+    const uint32_t by_total = cfg.grid_h / 2u;
+    const uint32_t bx_total = cfg.grid_w / 2u;
+    const uint32_t H = cfg.hidden;
+    const uint32_t pair_elems = 2u * H;
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        const uint32_t by_start = (c * by_total) / num_cores;
+        const uint32_t by_end = ((c + 1u) * by_total) / num_cores;
+        if (by_start >= by_end) continue;
+        const uint32_t by_len = by_end - by_start;
+        auto& st = cmd_buf.core(c);
+
+        for (uint32_t dy = 0; dy < 2u; ++dy) {
+            DmaTensorDesc d;
+            d.stride_enable = 1;
+            d.src_data_format = DmaFormat::Bf16;
+            d.src_nsize = static_cast<uint16_t>(by_len);
+            d.src_csize = static_cast<uint16_t>(bx_total);
+            d.src_hsize = 1;
+            d.src_wsize = static_cast<uint16_t>(pair_elems);
+            d.src_nstride = 2u * cfg.grid_w * H;
+            d.src_cstride = pair_elems;
+            d.src_hstride = pair_elems;
+            d.src_wstride = 1;
+
+            d.dst_nsize = static_cast<uint16_t>(by_len);
+            d.dst_csize = static_cast<uint16_t>(bx_total);
+            d.dst_hsize = 1;
+            d.dst_wsize = static_cast<uint16_t>(pair_elems);
+            d.dst_nstride = bx_total * 4u * H;
+            d.dst_cstride = 4u * H;
+            d.dst_hstride = 4u * H;
+            d.dst_wstride = 1;
+
+            const uint64_t src_elems = static_cast<uint64_t>(2u * by_start + dy) * cfg.grid_w * H;
+            const uint64_t dst_elems = static_cast<uint64_t>(by_start) * bx_total * 4u * H +
+                                       static_cast<uint64_t>(dy) * pair_elems;
+            d.src_addr = make_tagged_addr(cfg.tag_input, cfg.offset_input + src_elems * 2ULL);
+            d.dst_addr = make_tagged_addr(cfg.tag_output, cfg.offset_output + dst_elems * 2ULL);
+            st.emit_dma_tensor(d);
+        }
+    }
+
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+}
+
+// ============================================================================
 // 4. 1/2/4-Core Parallel Dense + Sparse MoE Dual-Branch FFN
 // ============================================================================
 
@@ -2191,6 +2483,59 @@ void cpu_ref_gated_shortconv(const float* bcx, const float* conv_w_time_major,
         if (has_state && st_s) {
             std::memcpy(st_s, win.data() + static_cast<size_t>(n_seq_tokens) * hidden,
                         static_cast<size_t>(d_conv) * hidden * sizeof(float));
+        }
+    }
+}
+
+void cpu_ref_gated_conv2d_dw(const float* proj, const float* conv_w_tap_major,
+                             uint32_t grid_h, uint32_t grid_w, uint32_t hidden,
+                             uint32_t kh, uint32_t kw, bool has_spatial_conv,
+                             float* out) {
+    const uint32_t S = grid_h * grid_w;
+    const uint32_t proj_stride = 3u * hidden;
+    std::vector<float> gated(static_cast<size_t>(S) * hidden, 0.0f);
+    for (uint32_t i = 0; i < S; ++i) {
+        const float* row = proj + static_cast<size_t>(i) * proj_stride;
+        const float* first = row;
+        const float* third = row + 2u * hidden;
+        float* g = gated.data() + static_cast<size_t>(i) * hidden;
+        for (uint32_t ch = 0; ch < hidden; ++ch) {
+            g[ch] = first[ch] * third[ch];
+        }
+    }
+    if (!has_spatial_conv) {
+        for (uint32_t i = 0; i < S; ++i) {
+            const float* mid = proj + static_cast<size_t>(i) * proj_stride + hidden;
+            const float* g = gated.data() + static_cast<size_t>(i) * hidden;
+            float* dst = out + static_cast<size_t>(i) * hidden;
+            for (uint32_t ch = 0; ch < hidden; ++ch) {
+                dst[ch] = mid[ch] * g[ch];
+            }
+        }
+        return;
+    }
+    const int32_t pad_y = static_cast<int32_t>(kh / 2u);
+    const int32_t pad_x = static_cast<int32_t>(kw / 2u);
+    for (uint32_t y = 0; y < grid_h; ++y) {
+        for (uint32_t x = 0; x < grid_w; ++x) {
+            const uint32_t tok = y * grid_w + x;
+            const float* mid = proj + static_cast<size_t>(tok) * proj_stride + hidden;
+            float* dst = out + static_cast<size_t>(tok) * hidden;
+            for (uint32_t ch = 0; ch < hidden; ++ch) {
+                float acc = 0.0f;
+                for (uint32_t ky = 0; ky < kh; ++ky) {
+                    const int32_t yi = static_cast<int32_t>(y) + static_cast<int32_t>(ky) - pad_y;
+                    if (yi < 0 || yi >= static_cast<int32_t>(grid_h)) continue;
+                    for (uint32_t kx = 0; kx < kw; ++kx) {
+                        const int32_t xi = static_cast<int32_t>(x) + static_cast<int32_t>(kx) - pad_x;
+                        if (xi < 0 || xi >= static_cast<int32_t>(grid_w)) continue;
+                        const uint32_t src_tok = static_cast<uint32_t>(yi) * grid_w + static_cast<uint32_t>(xi);
+                        acc += gated[static_cast<size_t>(src_tok) * hidden + ch] *
+                               conv_w_tap_major[static_cast<size_t>(ky * kw + kx) * hidden + ch];
+                    }
+                }
+                dst[ch] = mid[ch] * acc;
+            }
         }
     }
 }

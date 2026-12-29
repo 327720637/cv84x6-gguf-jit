@@ -41,11 +41,21 @@ struct VitRequest {
     BareRuntime* rt;
     BufferContext* wbuf;
     bool prof;
+    const MatchedVitLayer* first_attn = [] (const MatchedVitGraph& gr) -> const MatchedVitLayer* {
+        for (const auto& l : gr.layers) {
+            if (!l.is_conv2d_layer) return &l;
+        }
+        return nullptr;
+    }(g);
     const uint32_t S = g.n_patches;
     const uint32_t H = g.hidden_size;
-    const uint32_t D = g.layers[0].head_dim;
-    const uint32_t n_heads = g.layers[0].n_heads;
-    const uint32_t ffn = g.layers[0].ffn_size;
+    const uint32_t D = first_attn ? first_attn->head_dim : 64u;
+    const uint32_t n_heads = first_attn ? first_attn->n_heads : (H / 64u);
+    const uint32_t ffn = [] (const MatchedVitGraph& gr) -> uint32_t {
+        uint32_t mf = 0;
+        for (const auto& l : gr.layers) mf = std::max(mf, l.ffn_size);
+        return mf;
+    }(g);
     const uint32_t out_tokens = g.has_merger
                                     ? (S / g.merge_factor)
                                     : (g.has_pool_proj
@@ -55,6 +65,8 @@ struct VitRequest {
     const uint32_t patch_k = g.has_patch_embed ? (3u * g.patch_size * g.patch_size) : 0u;
 
     uint64_t patch_w_dev_addr = 0;
+    uint64_t conv_w_dev_addr = 0;
+    std::vector<uint64_t> conv_w_layer_offs{};
     std::vector<HalfProjection> vit_parts{};
     std::unordered_map<uint64_t, size_t> vit_indices{};
     std::unordered_map<uint64_t, RepackedTensorInfo> vit_dq2{};
@@ -77,7 +89,8 @@ struct VitRequest {
                          bool skip_in_clamp, uint16_t& msg) const;
     VitLayout scratch_layout() const;
     void lookup_plan();
-    MultiCoreCmdBuffer build_vit_block_cmd(const VitLayout& layout, const MatchedVitLayer& l, bool as_template,
+    MultiCoreCmdBuffer build_vit_block_cmd(const VitLayout& layout, size_t layer_idx,
+                                           const MatchedVitLayer& l, bool as_template,
                                            bool emit_start_barrier);
 };
 

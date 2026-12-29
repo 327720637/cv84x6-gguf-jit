@@ -245,11 +245,17 @@ struct CachedBidirPlan {
 struct CachedShortConvLlmPlan {
     uint64_t key = 0;
     uint32_t M = 0;
-    uint32_t kv_bucket = 0;
+    uint32_t sc_n_seqs = 1;
+    bool batched_decode = false;
+    std::vector<uint32_t> dom_kv_buckets;
+    std::vector<uint64_t> dom_kv_read_strides;
+    std::vector<std::vector<KvWriteRun>> dom_runs;
+    std::vector<std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams>> dom_sub256_offs;
     uint32_t num_cores = 0;
     uint32_t core_start = 0;
     bool includes_head = false;
     uint32_t head_M = 0;
+    uint32_t head_row_start = 0;
 
     uint64_t act_total_bytes = 0;
     uint64_t off_hidden = 0;

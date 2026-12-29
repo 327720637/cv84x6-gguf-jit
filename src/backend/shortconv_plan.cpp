@@ -8,16 +8,45 @@
 namespace cv84x6::backend {
 
 const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const ShortConvPlanParams& params) {
-    const bool is_m1_decode = params.cur_M == 1u;
+    const bool is_m1_decode = (!params.batched_decode && params.cur_M == 1u);
+    std::vector<uint64_t> want_strides(domains.size(), 0ULL);
+    if (params.batched_decode) {
+        for (size_t d = 0; d < domains.size(); ++d) {
+            if (domains[d].n_kv_streams > 1u) want_strides[d] = domains[d].kv_stream_bytes;
+        }
+    }
+    auto runs_equal = [](const std::vector<std::vector<KvWriteRun>>& a,
+                         const std::vector<std::vector<KvWriteRun>>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t d = 0; d < a.size(); ++d) {
+            if (a[d].size() != b[d].size()) return false;
+            for (size_t i = 0; i < a[d].size(); ++i) {
+                if (a[d][i].tok_start != b[d][i].tok_start ||
+                    a[d][i].tok_len != b[d][i].tok_len ||
+                    a[d][i].cell_offset != b[d][i].cell_offset) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    };
     auto& cache = ctx.shortconv_plans;
     auto it = cache.find(pkey);
-    if (it != cache.end() && it->second.M == params.cur_M && it->second.kv_bucket == params.chunk_kv_bucket &&
+    if (it != cache.end() && it->second.M == params.cur_M &&
+        it->second.sc_n_seqs == params.sc_n_seqs &&
+        it->second.batched_decode == params.batched_decode &&
+        it->second.dom_kv_buckets == params.dom_kv_buckets &&
+        it->second.dom_kv_read_strides == want_strides &&
+        it->second.dom_sub256_offs == params.dom_sub256_offs &&
+        runs_equal(it->second.dom_runs, params.dom_runs) &&
         it->second.num_cores == num_cores && it->second.core_start == core_start &&
-        it->second.includes_head == params.fuse_head_here && it->second.head_M == params.head_M) {
+        it->second.includes_head == params.fuse_head_here &&
+        it->second.head_M == params.head_M &&
+        it->second.head_row_start == params.head_row_start) {
         ctx.stats.plan_cache_hits++;
     } else {
         ctx.stats.plan_cache_misses++;
-        if (cache.size() >= 16u && !ctx.shortconv_lru.empty()) {
+        if (cache.size() >= 24u && !ctx.shortconv_lru.empty()) {
             cache.erase(ctx.shortconv_lru.front());
             ctx.shortconv_lru.pop_front();
         }
@@ -30,6 +59,8 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
         const uint64_t off_q = alloc_a(static_cast<uint64_t>(params.cur_M) * max_q_dim * 2ULL);
         const uint64_t off_k = alloc_a(static_cast<uint64_t>(params.cur_M) * max_kv_dim * 2ULL);
         const uint64_t off_v = alloc_a(static_cast<uint64_t>(params.cur_M) * max_kv_dim * 2ULL);
+        const uint64_t off_attn_gate =
+            any_attn_gate ? alloc_a(static_cast<uint64_t>(params.cur_M) * max_gate_dim * 2ULL) : 0ULL;
         const uint64_t off_attn_out = alloc_a(static_cast<uint64_t>(params.cur_M) * std::max(max_q_dim, H) * 2ULL);
         const uint64_t off_proj_tmp = alloc_a(static_cast<uint64_t>(params.cur_M) * H * 2ULL);
         const uint64_t off_ffn_act = alloc_a(static_cast<uint64_t>(params.cur_M) * max_ffn * 2ULL);
@@ -44,13 +75,18 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
             const uint64_t cs_b = static_cast<uint64_t>(params.cur_M) * (domains[d].rotary_dim / 2u) * sizeof(float);
             cos_offs[d] = alloc_rm(cs_b);
             sin_offs[d] = alloc_rm(cs_b);
-            mask_offs[d] = alloc_rm(static_cast<uint64_t>(params.cur_M) * params.chunk_kv_bucket * sizeof(float));
+            mask_offs[d] = alloc_rm(static_cast<uint64_t>(params.cur_M) * params.dom_kv_buckets[d] * sizeof(float));
         }
         const uint64_t rm_total = std::max<uint64_t>(4096ULL, align_up(rmcur, 4096ULL));
 
         MultiCoreCmdBuffer cmd(rt->topology());
         uint16_t msg = 0x18;
-        cmd.emit_all_cores_barrier(msg++);
+        auto next_msg = [&]() -> uint16_t {
+            uint16_t m = msg;
+            msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
+            return m;
+        };
+        cmd.emit_all_cores_barrier(next_msg());
 
         // Optional weightless input embd_norm on NPU
         if (g.has_embd_norm) {
@@ -64,7 +100,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
             en.offset_input = off_hidden;
             en.offset_output = off_hidden;
             en.emit_end_barrier = true;
-            en.barrier_msg_id = msg++;
+            en.barrier_msg_id = next_msg();
             emit_rmsnorm_4core(cmd, en);
         }
 
@@ -85,7 +121,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 rn.offset_weight = wbuf0->offset_of(l.attn_norm_w);
                 rn.offset_output = off_norm;
                 rn.emit_end_barrier = true;
-                rn.barrier_msg_id = msg++;
+                rn.barrier_msg_id = next_msg();
                 emit_rmsnorm_4core(cmd, rn);
             }
 
@@ -96,12 +132,12 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                                        kTagLayerWeights, msg, true)) {
                     return nullptr;
                 }
-                // 2. Gated Causal Short Convolution core (single-stream slice; slot shifted via Tag base!)
+                // 2. Gated Causal Short Convolution core (single-stream or batched B=2..8 via contiguous slots!)
                 GatedShortConvConfig sc;
                 sc.hidden = H;
                 sc.conv_kernel = l.shortconv_kernel;
-                sc.n_seqs = 1u;
-                sc.n_seq_tokens = params.cur_M;
+                sc.n_seqs = params.sc_n_seqs;
+                sc.n_seq_tokens = params.cur_M / std::max<uint32_t>(1u, params.sc_n_seqs);
                 sc.has_state = (l.shortconv_states_all != nullptr);
                 sc.tag_act = kTagActNeuron;
                 sc.offset_bcx = off_bcx;
@@ -117,7 +153,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 }
                 sc.conv_state_role = PatchRole::None;
                 sc.emit_end_barrier = true;
-                sc.barrier_msg_id = msg++;
+                sc.barrier_msg_id = next_msg();
                 emit_gated_shortconv_4core(cmd, sc);
 
                 // 3. out_proj: [cur_M, H] -> [cur_M, H]
@@ -127,58 +163,82 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                     return nullptr;
                 }
             } else {
-                // Standard GQA Full Attention layer
+                // Standard GQA Full / Sliding-Window Attention layer (with optional per-head/full attn_gate!)
                 const size_t di = static_cast<size_t>(layer_dom[li]);
                 const auto& dm = domains[di];
                 const uint8_t kv_r_tag = kDomKvReadTag[di];
                 const uint8_t kv_w_tag = is_m1_decode ? kDomKvWriteTag[di] : kDomKvReadTag[di];
+                const bool has_sep_gate = (l.attn_output_gate && l.attn_gate_w != nullptr);
+                const uint32_t gate_dim = l.attn_output_gate_per_head ? l.n_heads : (l.n_heads * l.head_dim);
 
-                // Q, K, V projections (multi-proj when all quantized)
-                RepackedTensorInfo qm{}, km{}, vm{};
-                BufferContext *qb = nullptr, *kb = nullptr, *vb = nullptr;
-                if (resolve_weight_meta(l.wq, qb, qm) && qb == wbuf0 &&
+                // Q, K, V (+ optional separate attn_gate) projections
+                RepackedTensorInfo qm{}, km{}, vm{}, gm_attn{};
+                BufferContext *qb = nullptr, *kb = nullptr, *vb = nullptr, *gb_attn = nullptr;
+                const bool can_multi =
+                    ctx.opt_multi_proj && !l.wqkv &&
+                    resolve_weight_meta(l.wq, qb, qm) && qb == wbuf0 &&
                     resolve_weight_meta(l.wk, kb, km) && kb == wbuf0 &&
                     resolve_weight_meta(l.wv, vb, vm) && vb == wbuf0 &&
-                    !l.wq_b && !l.wk_b && !l.wv_b) {
+                    (!has_sep_gate || (resolve_weight_meta(l.attn_gate_w, gb_attn, gm_attn) && gb_attn == wbuf0));
+                if (can_multi) {
                     Dq2MultiMatMulConfig mm;
                     mm.M = params.cur_M;
                     mm.K = H;
                     mm.tag_input = kTagActNeuron;
                     mm.offset_input = off_norm;
+                    mm.allow_k_outer_resident_y = ctx.opt_k_outer;
                     mm.emit_barriers = false;
-                    Dq2MultiProjSpec pq;
-                    pq.N = l.n_heads * l.head_dim; pq.group_size = qm.group_size; pq.weight_bits = qm.weight_bits;
-                    pq.sym_zp_bf16 = qm.sym_zp_bf16; pq.tag_output = kTagActNeuron; pq.offset_output = off_q;
-                    pq.tag_weight = kTagLayerWeights; pq.tag_scale_zp = kTagLayerWeights;
-                    pq.offset_weight = qm.w_offset; pq.offset_scale_zp = qm.q_offset;
-                    Dq2MultiProjSpec pk;
-                    pk.N = l.n_kv_heads * l.head_dim; pk.group_size = km.group_size; pk.weight_bits = km.weight_bits;
-                    pk.sym_zp_bf16 = km.sym_zp_bf16; pk.tag_output = kTagActNeuron; pk.offset_output = off_k;
-                    pk.tag_weight = kTagLayerWeights; pk.tag_scale_zp = kTagLayerWeights;
-                    pk.offset_weight = km.w_offset; pk.offset_scale_zp = km.q_offset;
-                    Dq2MultiProjSpec pv;
-                    pv.N = l.n_kv_heads * l.head_dim; pv.group_size = vm.group_size; pv.weight_bits = vm.weight_bits;
-                    pv.sym_zp_bf16 = vm.sym_zp_bf16; pv.tag_output = kTagActNeuron; pv.offset_output = off_v;
-                    pv.tag_weight = kTagLayerWeights; pv.tag_scale_zp = kTagLayerWeights;
-                    pv.offset_weight = vm.w_offset; pv.offset_scale_zp = vm.q_offset;
-                    mm.projs = {pq, pk, pv};
+                    auto make_spec = [&](uint32_t N, const RepackedTensorInfo& ri, uint64_t out_off,
+                                         const ggml_tensor* bias_t) {
+                        Dq2MultiProjSpec sp;
+                        sp.N = N;
+                        sp.group_size = ri.group_size;
+                        sp.weight_bits = ri.weight_bits;
+                        sp.sym_zp_bf16 = ri.sym_zp_bf16;
+                        sp.tag_output = kTagActNeuron;
+                        sp.offset_output = out_off;
+                        sp.tag_weight = kTagLayerWeights;
+                        sp.tag_scale_zp = kTagLayerWeights;
+                        sp.offset_weight = ri.w_offset;
+                        sp.offset_scale_zp = ri.q_offset;
+                        if (bias_t != nullptr) {
+                            sp.has_bias = true;
+                            sp.tag_bias = kTagLayerWeights;
+                            sp.offset_bias = wbuf0->offset_of(bias_t);
+                        }
+                        return sp;
+                    };
+                    mm.projs.push_back(make_spec(l.n_heads * l.head_dim, qm, off_q, l.wq_b));
+                    mm.projs.push_back(make_spec(l.n_kv_heads * l.head_dim, km, off_k, l.wk_b));
+                    mm.projs.push_back(make_spec(l.n_kv_heads * l.head_dim, vm, off_v, l.wv_b));
+                    if (has_sep_gate) {
+                        mm.projs.push_back(make_spec(gate_dim, gm_attn, off_attn_gate, l.attn_gate_b));
+                    }
                     emit_dq2_multi_matmul_4core(cmd, mm);
-                    cmd.emit_all_cores_barrier(msg++);
+                    cmd.emit_all_cores_barrier(next_msg());
                 } else {
+                    if (l.wqkv != nullptr) return nullptr;
                     if (!emit_bidir_linear(cmd, wbuf0, *rt, l.wq, l.wq_b, params.cur_M,
                                            kTagActNeuron, off_norm, kTagActNeuron, off_q, kTagLayerWeights, msg, false) ||
                         !emit_bidir_linear(cmd, wbuf0, *rt, l.wk, l.wk_b, params.cur_M,
                                            kTagActNeuron, off_norm, kTagActNeuron, off_k, kTagLayerWeights, msg, false) ||
                         !emit_bidir_linear(cmd, wbuf0, *rt, l.wv, l.wv_b, params.cur_M,
-                                           kTagActNeuron, off_norm, kTagActNeuron, off_v, kTagLayerWeights, msg, true)) {
+                                           kTagActNeuron, off_norm, kTagActNeuron, off_v, kTagLayerWeights, msg,
+                                           !has_sep_gate)) {
+                        return nullptr;
+                    }
+                    if (has_sep_gate &&
+                        !emit_bidir_linear(cmd, wbuf0, *rt, l.attn_gate_w, l.attn_gate_b, params.cur_M,
+                                           kTagActNeuron, off_norm, kTagActNeuron, off_attn_gate,
+                                           kTagLayerWeights, msg, true)) {
                         return nullptr;
                     }
                 }
 
-                // GQA FlashAttention (reusing existing battle-tested emit_gqa_attention_4core!)
+                // GQA FlashAttention (supports per-domain kv_bucket, per-head scalar attn_gate, and B=1..8 CB decode!)
                 GqaAttentionConfig ga;
                 ga.M = params.cur_M;
-                ga.kv_bucket = params.chunk_kv_bucket;
+                ga.kv_bucket = params.dom_kv_buckets[di];
                 ga.max_seq = dm.max_seq;
                 ga.n_heads = l.n_heads;
                 ga.n_kv_heads = l.n_kv_heads;
@@ -187,10 +247,18 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ga.rope_interleaved = ((l.rope.mode & GGML_ROPE_TYPE_NEOX) == 0);
                 ga.attn_scale = l.attn_scale;
                 ga.has_qk_norm = (l.q_norm_w != nullptr && l.k_norm_w != nullptr);
+                ga.qk_norm_post_rope = l.qk_norm_post_rope;
                 ga.has_v_norm = l.has_v_norm;
                 ga.v_norm_eps = l.v_norm_eps;
                 ga.rms_eps = l.qk_norm_eps;
-                ga.n_streams = 1u;
+                ga.attn_output_gate = l.attn_output_gate;
+                ga.attn_output_gate_separate = has_sep_gate;
+                ga.attn_output_gate_per_head = (l.attn_output_gate && l.attn_output_gate_per_head);
+                ga.n_streams = params.batched_decode ? params.cur_M : 1u;
+                ga.per_token_kv_write = params.batched_decode;
+                ga.per_stream_kv_read = false;
+                ga.kv_read_stream_stride =
+                    (params.batched_decode && dm.n_kv_streams > 1u) ? dm.kv_stream_bytes : 0ULL;
                 ga.kv_write_runs = params.dom_runs[di];
                 ga.tag_q = kTagActNeuron;
                 ga.tag_k = kTagActNeuron;
@@ -199,6 +267,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ga.offset_q = off_q;
                 ga.offset_k = off_k;
                 ga.offset_v = off_v;
+                ga.offset_attn_gate = off_attn_gate;
                 ga.offset_out = off_attn_out;
                 ga.tag_qk_norm_w = kTagLayerWeights;
                 if (ga.has_qk_norm) {
@@ -209,17 +278,28 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ga.tag_kv_v_read = kv_r_tag;
                 ga.tag_kv_k_write = kv_w_tag;
                 ga.tag_kv_v_write = kv_w_tag;
-                ga.offset_kv_k_read = dm.kv_buf->offset_of(l.k_cache);
-                ga.offset_kv_v_read = dm.kv_buf->offset_of(l.v_cache);
-                ga.offset_kv_k_write = dm.kv_buf->offset_of(l.k_cache) + params.dom_m1_sub256_off[di];
-                ga.offset_kv_v_write = dm.kv_buf->offset_of(l.v_cache) + params.dom_m1_sub256_off[di];
+                const uint64_t k_base_off = dm.kv_buf->offset_of(l.k_cache);
+                const uint64_t v_base_off = dm.kv_buf->offset_of(l.v_cache);
+                ga.offset_kv_k_read = k_base_off;
+                ga.offset_kv_v_read = v_base_off;
+                if (params.batched_decode) {
+                    ga.offset_kv_k_write = k_base_off;
+                    ga.offset_kv_v_write = v_base_off;
+                    for (uint32_t s = 0; s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                        ga.kv_write_tags[s] = kDomUnifiedWriteTags[di][s];
+                        ga.kv_write_sub256_offs[s] = params.dom_sub256_offs[di][s];
+                    }
+                } else {
+                    ga.offset_kv_k_write = k_base_off + params.dom_sub256_offs[di][0];
+                    ga.offset_kv_v_write = v_base_off + params.dom_sub256_offs[di][0];
+                }
                 ga.tag_rope_mask = kTagRopeMask;
                 ga.offset_rope_cos = cos_offs[di];
                 ga.offset_rope_sin = sin_offs[di];
                 ga.offset_attn_mask = mask_offs[di];
                 ga.emit_end_barrier = true;
-                ga.kv_ready_msg_id = msg++;
-                ga.barrier_msg_id = msg++;
+                ga.kv_ready_msg_id = next_msg();
+                ga.barrier_msg_id = next_msg();
                 emit_gqa_attention_4core(cmd, ga);
 
                 // O projection
@@ -236,7 +316,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 pn.M = params.cur_M; pn.hidden = H; pn.eps = l.attn_post_norm_eps;
                 pn.tag_input = kTagActNeuron; pn.tag_weight = kTagLayerWeights; pn.tag_output = kTagActNeuron;
                 pn.offset_input = off_proj_tmp; pn.offset_weight = wbuf0->offset_of(l.attn_post_norm_w);
-                pn.offset_output = off_proj_tmp; pn.emit_end_barrier = true; pn.barrier_msg_id = msg++;
+                pn.offset_output = off_proj_tmp; pn.emit_end_barrier = true; pn.barrier_msg_id = next_msg();
                 emit_rmsnorm_4core(cmd, pn);
             }
 
@@ -257,7 +337,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 rr.offset_hidden_out = off_hidden;
                 rr.offset_norm_out = off_norm;
                 rr.emit_end_barrier = true;
-                rr.barrier_msg_id = msg++;
+                rr.barrier_msg_id = next_msg();
                 emit_residual_rmsnorm_4core(cmd, rr);
             }
 
@@ -282,7 +362,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 fg.offset_up_w = um.w_offset; fg.offset_up_q = um.q_offset;
                 fg.emit_barriers = false;
                 emit_dq2_fused_swiglu_4core(cmd, fg);
-                cmd.emit_all_cores_barrier(msg++);
+                cmd.emit_all_cores_barrier(next_msg());
             }
             if (!emit_bidir_linear(cmd, wbuf0, *rt, l.w_down, nullptr, params.cur_M,
                                    kTagActNeuron, off_ffn_act, kTagActNeuron, off_proj_tmp,
@@ -295,7 +375,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 pn.M = params.cur_M; pn.hidden = H; pn.eps = l.ffn_post_norm_eps;
                 pn.tag_input = kTagActNeuron; pn.tag_weight = kTagLayerWeights; pn.tag_output = kTagActNeuron;
                 pn.offset_input = off_proj_tmp; pn.offset_weight = wbuf0->offset_of(l.ffn_post_norm_w);
-                pn.offset_output = off_proj_tmp; pn.emit_end_barrier = true; pn.barrier_msg_id = msg++;
+                pn.offset_output = off_proj_tmp; pn.emit_end_barrier = true; pn.barrier_msg_id = next_msg();
                 emit_rmsnorm_4core(cmd, pn);
             }
 
@@ -305,7 +385,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ra.M = params.cur_M; ra.hidden = H;
                 ra.tag_a = kTagActNeuron; ra.tag_b = kTagActNeuron; ra.tag_output = kTagActNeuron;
                 ra.offset_a = off_hidden; ra.offset_b = off_proj_tmp; ra.offset_output = off_hidden;
-                ra.emit_end_barrier = true; ra.barrier_msg_id = msg++;
+                ra.emit_end_barrier = true; ra.barrier_msg_id = next_msg();
                 emit_residual_add_4core(cmd, ra);
             }
         }
@@ -327,33 +407,47 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                                    : head_buf->offset_of(g.output_norm_w);
             on.offset_output = off_norm;
             on.emit_end_barrier = true;
-            on.barrier_msg_id = msg++;
+            on.barrier_msg_id = next_msg();
             emit_rmsnorm_4core(cmd, on);
 
-            Dq2MatMulConfig lm;
-            lm.M = params.head_M; lm.K = H; lm.N = g.vocab_size;
-            lm.group_size = lm_meta.group_size;
-            lm.weight_bits = lm_meta.weight_bits;
-            lm.sym_zp_bf16 = lm_meta.sym_zp_bf16;
-            lm.tag_input = kTagActNeuron;
-            lm.tag_output = kTagLogitsOut;
-            lm.tag_weight = kTagHeadWeights;
-            lm.tag_scale_zp = kTagHeadWeights;
-            lm.offset_input = off_norm;
-            lm.offset_output = 0ULL;
-            lm.offset_weight = lm_meta.w_offset;
-            lm.offset_scale_zp = lm_meta.q_offset;
-            lm.emit_barriers = false;
-            emit_dq2_matmul_4core(cmd, lm);
+            if (lm_head_bf16) {
+                Bf16MatMulConfig lm;
+                lm.M = params.head_M; lm.K = H; lm.N = g.vocab_size;
+                lm.tag_input = kTagActNeuron;
+                lm.tag_output = kTagLogitsOut;
+                lm.tag_weight = kTagHeadWeights;
+                lm.offset_input = off_norm;
+                lm.offset_output = 0ULL;
+                lm.offset_weight = lm_meta.w_offset;
+                lm.emit_barriers = false;
+                emit_bf16_matmul_4core(cmd, lm);
+            } else {
+                Dq2MatMulConfig lm;
+                lm.M = params.head_M; lm.K = H; lm.N = g.vocab_size;
+                lm.group_size = lm_meta.group_size;
+                lm.weight_bits = lm_meta.weight_bits;
+                lm.sym_zp_bf16 = lm_meta.sym_zp_bf16;
+                lm.tag_input = kTagActNeuron;
+                lm.tag_output = kTagLogitsOut;
+                lm.tag_weight = kTagHeadWeights;
+                lm.tag_scale_zp = kTagHeadWeights;
+                lm.offset_input = off_norm;
+                lm.offset_output = 0ULL;
+                lm.offset_weight = lm_meta.w_offset;
+                lm.offset_scale_zp = lm_meta.q_offset;
+                lm.allow_k_outer_resident_y = ctx.opt_k_outer;
+                lm.emit_barriers = false;
+                emit_dq2_matmul_4core(cmd, lm);
+            }
             if (g.logit_softcap > 0.0f) {
-                cmd.emit_all_cores_barrier(msg++);
+                cmd.emit_all_cores_barrier(next_msg());
                 LogitSoftcapConfig sc;
                 sc.M = params.head_M; sc.N = g.vocab_size; sc.cap = g.logit_softcap;
                 sc.tag_input = kTagLogitsOut; sc.tag_output = kTagLogitsOut;
-                sc.emit_end_barrier = true; sc.barrier_msg_id = msg++;
+                sc.emit_end_barrier = true; sc.barrier_msg_id = next_msg();
                 emit_logit_softcap_4core(cmd, sc);
             } else {
-                cmd.emit_all_cores_barrier(msg++);
+                cmd.emit_all_cores_barrier(next_msg());
             }
             logits_b = align_up(static_cast<uint64_t>(params.head_M) * g.vocab_size * 2ULL, 4096ULL);
         }
@@ -362,11 +456,17 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
         CachedShortConvLlmPlan plan;
         plan.key = pkey;
         plan.M = params.cur_M;
-        plan.kv_bucket = params.chunk_kv_bucket;
+        plan.sc_n_seqs = params.sc_n_seqs;
+        plan.batched_decode = params.batched_decode;
+        plan.dom_kv_buckets = params.dom_kv_buckets;
+        plan.dom_kv_read_strides = want_strides;
+        plan.dom_runs = params.dom_runs;
+        plan.dom_sub256_offs = params.dom_sub256_offs;
         plan.num_cores = num_cores;
         plan.core_start = core_start;
         plan.includes_head = params.fuse_head_here;
         plan.head_M = params.head_M;
+        plan.head_row_start = params.head_row_start;
         plan.act_total_bytes = act_total;
         plan.off_hidden = off_hidden;
         plan.off_norm = off_norm;

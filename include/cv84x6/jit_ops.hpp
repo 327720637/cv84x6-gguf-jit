@@ -164,6 +164,7 @@ struct VisionAttentionConfig {
     uint32_t S = 196;           // Query sequence length (>= 1)
     uint32_t S_kv = 0;          // KV sequence length (0 = self-attention == S; >0 = cross-attention)
     uint32_t n_heads = 16;      // Multiple of num_cores
+    uint32_t n_kv_heads = 0;    // 0 = MHA (== n_heads); >0 = GQA (divides n_heads, requires qkv_planar)
     uint32_t head_dim = 64;     // Multiple of 8
     bool apply_rope = true;     // False skips 2D Vision RoPE (discrete pos embd / cross-attention)
     bool rope_split_2d = false; // True = split-half 2D NEOX RoPE (pairs [0..D/4)+D/4 and [D/2..3D/4)+D/4)

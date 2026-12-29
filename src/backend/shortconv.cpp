@@ -57,11 +57,17 @@ bool ShortConvRequest::discover_domains() {
         }
         max_q_dim = std::max(max_q_dim, l.n_heads * l.head_dim);
         max_kv_dim = std::max(max_kv_dim, l.n_kv_heads * l.head_dim);
+        if (l.attn_output_gate) {
+            any_attn_gate = true;
+            const uint32_t gdim = l.attn_output_gate_per_head ? l.n_heads : (l.n_heads * l.head_dim);
+            max_gate_dim = std::max(max_gate_dim, gdim);
+        }
 
         BufferContext* lkv = find_buffer(l.k_cache->buffer);
         if (!lkv) return false;
         const uint32_t l_max_seq = static_cast<uint32_t>(l.k_cache->ne[1]);
         const uint32_t l_n_streams = static_cast<uint32_t>(std::max<int64_t>(1, l.k_cache->ne[2]));
+        if (l_n_streams > 1u) all_unified_kv = false;
         const uint32_t rdim = (l.rope.n_dims > 0) ? static_cast<uint32_t>(l.rope.n_dims) : l.head_dim;
 
         int found = -1;
@@ -96,6 +102,7 @@ bool ShortConvRequest::discover_domains() {
         }
         layer_dom[i] = found;
     }
+    if (domains.size() > 2u) return false;
     return true;
 }
 
@@ -208,17 +215,23 @@ bool ShortConvRequest::stage_inputs() {
         }
     }
 
-    uint32_t global_kv_bucket = 64u;
     for (auto& dm : domains) {
         const auto& l0 = *dm.first_layer;
         if (!l0.k_idxs) return false;
         dm.k_idxs.resize(g.M);
         if (!read_tensor_to_host(l0.k_idxs, dm.k_idxs.data(), g.M * sizeof(int64_t))) return false;
 
-        uint32_t max_cell = 0;
-        for (int64_t idx : dm.k_idxs) {
-            if (idx >= 0) max_cell = std::max(max_cell, static_cast<uint32_t>(idx) + 1u);
+        const float* ff_ptr = nullptr;
+        if (dm.rope.freq_factors) {
+            dm.freq_factors.resize(dm.rotary_dim / 2u);
+            if (!read_tensor_to_host(dm.rope.freq_factors, dm.freq_factors.data(),
+                                     dm.freq_factors.size() * sizeof(float))) {
+                return false;
+            }
+            ff_ptr = dm.freq_factors.data();
         }
+        build_rope_freq_table(dm.rope, ff_ptr, dm.head_dim, dm.rope_table);
+
         if (dm.kq_mask) {
             dm.mask_cols = static_cast<uint32_t>(dm.kq_mask->ne[0]);
             dm.mask_f16.resize(static_cast<size_t>(g.M) * dm.mask_cols);
@@ -231,18 +244,7 @@ bool ShortConvRequest::stage_inputs() {
                 if (!read_tensor_to_host(dm.kq_mask, mf.data(), mf.size() * sizeof(float))) return false;
                 for (size_t k = 0; k < mf.size(); ++k) dm.mask_f16[k] = f32_to_f16(mf[k]);
             }
-            for (uint32_t r = 0; r < g.M; ++r) {
-                for (uint32_t c = dm.mask_cols; c > max_cell; --c) {
-                    float v = f16_to_f32(dm.mask_f16[static_cast<size_t>(r) * dm.mask_cols + (c - 1u)]);
-                    if (std::isfinite(v) && v > -1e4f) {
-                        max_cell = c;
-                        break;
-                    }
-                }
-            }
         }
-        const uint32_t db = choose_kv_bucket(max_cell, dm.max_seq, g.M > 1u);
-        global_kv_bucket = std::max(global_kv_bucket, db);
     }
 
     // Read positions [g.M]
@@ -282,57 +284,112 @@ bool ShortConvRequest::stage_inputs() {
 
     // Resolve output head buffer (may differ from wbuf0 for tied output.weight)
     if (g.has_lm_head) {
-        if (!resolve_weight_meta(g.lm_head_w, head_buf, lm_meta)) return false;
+        if (g.lm_head_w->type == GGML_TYPE_BF16) {
+            head_buf = find_buffer(g.lm_head_w->buffer);
+            if (!head_buf) return false;
+            lm_head_bf16 = true;
+            lm_meta = {};
+            lm_meta.w_offset = head_buf->offset_of(g.lm_head_w);
+            lm_meta.weight_bits = 16u;
+            lm_meta.group_size = 32u;
+        } else if (!resolve_weight_meta(g.lm_head_w, head_buf, lm_meta)) {
+            return false;
+        }
     }
     return true;
 }
 
 ggml_status ShortConvRequest::run() {
-    // Process per-sequence in 256-token chunks so both single-stream and multi-stream (e.g. llama-perplexity n_seq=4)
-    // reuse a single cached plan via 256B-aligned Tag base shifts!
-    const uint32_t seq_tokens = g.M / std::max<uint32_t>(1u, sc_n_seqs);
-    if (seq_tokens * std::max<uint32_t>(1u, sc_n_seqs) != g.M) return GGML_STATUS_FAILED;
+    // Process per-sequence in 256-token chunks for prefill, or 1-launch batched decode for B=1..8 unified KV!
+    const uint32_t n_seqs = std::max<uint32_t>(1u, sc_n_seqs);
+    const uint32_t seq_tokens = g.M / n_seqs;
+    if (seq_tokens * n_seqs != g.M) return GGML_STATUS_FAILED;
     const uint32_t chunk_cap = std::min<uint32_t>(seq_tokens, 256u);
-    const bool single_chunk = (sc_n_seqs == 1u && seq_tokens <= chunk_cap);
-    if (!single_chunk && g.has_lm_head && g.n_outputs > 0) {
-        all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
-    }
-
-    // Determine if we can fuse output head directly into the single launch!
-    uint32_t fused_head_row0 = 0;
-    if (single_chunk && g.has_lm_head && g.n_outputs > 0) {
-        if (!g.inp_out_ids) {
-            head_fused_directly = true;
-            fused_head_row0 = 0;
-        } else if (g.n_outputs == 1u && out_ids_host[0] >= 0 &&
-                   static_cast<uint32_t>(out_ids_host[0]) < g.M) {
-            head_fused_directly = true;
-            fused_head_row0 = static_cast<uint32_t>(out_ids_host[0]);
-        } else {
-            // Check contiguous range [r0 .. r0 + n_outputs - 1]
-            bool contig = (out_ids_host[0] >= 0);
-            for (uint32_t i = 1; contig && i < g.n_outputs; ++i) {
-                if (out_ids_host[i] != out_ids_host[0] + static_cast<int32_t>(i)) contig = false;
+    bool can_batched_decode =
+        (n_seqs >= 2u && n_seqs <= GqaAttentionConfig::kMaxTagStreams &&
+         seq_tokens == 1u && domains.size() <= 2u &&
+         (!rec_buf || !first_sc || !first_sc->shortconv_states_all ||
+          ((static_cast<uint64_t>(sc_rs_head) *
+            static_cast<uint64_t>(first_sc->shortconv_states_all->nb[1])) & 255ULL) == 0ULL));
+    if (can_batched_decode && !all_unified_kv) {
+        for (size_t d = 0; d < domains.size(); ++d) {
+            const auto& dm = domains[d];
+            if (dm.n_kv_streams <= 1u) continue;
+            if (dm.k_idxs[0] < 0) { can_batched_decode = false; break; }
+            const uint64_t base_strm = static_cast<uint64_t>(dm.k_idxs[0]) / dm.max_seq;
+            if (((base_strm * dm.kv_stream_bytes) & 255ULL) != 0ULL) {
+                can_batched_decode = false;
+                break;
             }
-            if (contig && static_cast<uint32_t>(out_ids_host[0]) + g.n_outputs <= g.M) {
-                head_fused_directly = true;
-                fused_head_row0 = static_cast<uint32_t>(out_ids_host[0]);
+            for (uint32_t s = 0; s < n_seqs; ++s) {
+                if (dm.k_idxs[s] < 0 ||
+                    static_cast<uint64_t>(dm.k_idxs[s]) / dm.max_seq != base_strm + s) {
+                    can_batched_decode = false;
+                    break;
+                }
             }
+            if (!can_batched_decode) break;
         }
+    }
+    const bool single_chunk = (n_seqs == 1u && seq_tokens <= chunk_cap);
+
+    auto check_contig_head_in_range = [&](uint32_t range_start, uint32_t range_len, uint32_t& out_rel_row0) -> bool {
+        if (!g.has_lm_head || g.n_outputs == 0) return false;
+        if (!g.inp_out_ids) {
+            if (range_start == 0u && g.n_outputs <= range_len) {
+                out_rel_row0 = 0u;
+                return true;
+            }
+            return false;
+        }
+        if (out_ids_host.empty() || out_ids_host[0] < 0) return false;
+        const uint32_t r0 = static_cast<uint32_t>(out_ids_host[0]);
+        if (r0 < range_start || r0 + g.n_outputs > range_start + range_len) return false;
+        for (uint32_t i = 1u; i < g.n_outputs; ++i) {
+            if (out_ids_host[i] != out_ids_host[0] + static_cast<int32_t>(i)) return false;
+        }
+        out_rel_row0 = r0 - range_start;
+        return true;
+    };
+
+    if (can_batched_decode) {
+        uint32_t rel_row0 = 0;
+        head_fused_directly = check_contig_head_in_range(0u, g.M, rel_row0);
+        if (!head_fused_directly && g.has_lm_head && g.n_outputs > 0) {
+            all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
+        }
+        auto st = run_batched_decode(head_fused_directly, head_fused_directly ? g.n_outputs : 0u, rel_row0);
+        if (st != GGML_STATUS_SUCCESS) return st;
+        return output();
     }
 
     if (single_chunk) {
+        uint32_t rel_row0 = 0;
+        head_fused_directly = check_contig_head_in_range(0u, g.M, rel_row0);
         auto st = run_chunk(0, g.M, sc_rs_head, head_fused_directly,
-                            head_fused_directly ? g.n_outputs : 0u, fused_head_row0);
+                            head_fused_directly ? g.n_outputs : 0u, rel_row0);
         if (st != GGML_STATUS_SUCCESS) return st;
-    } else {
-        for (uint32_t s = 0; s < std::max<uint32_t>(1u, sc_n_seqs); ++s) {
-            const uint32_t seq_base = s * seq_tokens;
-            for (uint32_t t0 = 0; t0 < seq_tokens; t0 += chunk_cap) {
-                const uint32_t cm = std::min(chunk_cap, seq_tokens - t0);
-                auto st = run_chunk(seq_base + t0, cm, sc_rs_head + s, false, 0u, 0u);
-                if (st != GGML_STATUS_SUCCESS) return st;
-            }
+        return output();
+    }
+
+    // Multi-chunk single-stream prefill: fuse lm_head directly into the final chunk if all out_ids lie there!
+    uint32_t last_t0 = ((seq_tokens - 1u) / chunk_cap) * chunk_cap;
+    uint32_t last_cm = seq_tokens - last_t0;
+    uint32_t tail_head_row0 = 0;
+    if (n_seqs == 1u && check_contig_head_in_range(last_t0, last_cm, tail_head_row0)) {
+        head_fused_directly = true;
+    } else if (g.has_lm_head && g.n_outputs > 0) {
+        all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
+    }
+
+    for (uint32_t s = 0; s < n_seqs; ++s) {
+        const uint32_t seq_base = s * seq_tokens;
+        for (uint32_t t0 = 0; t0 < seq_tokens; t0 += chunk_cap) {
+            const uint32_t cm = std::min(chunk_cap, seq_tokens - t0);
+            const bool fuse_tail = head_fused_directly && (n_seqs == 1u) && (t0 == last_t0);
+            auto st = run_chunk(seq_base + t0, cm, sc_rs_head + s, fuse_tail,
+                                fuse_tail ? g.n_outputs : 0u, fuse_tail ? tail_head_row0 : 0u);
+            if (st != GGML_STATUS_SUCCESS) return st;
         }
     }
 
@@ -379,16 +436,27 @@ ggml_status ShortConvRequest::output() {
         on.barrier_msg_id = msg++;
         emit_rmsnorm_4core(hcmd, on);
 
-        Dq2MatMulConfig lm;
-        lm.M = g.n_outputs; lm.K = H; lm.N = g.vocab_size;
-        lm.group_size = lm_meta.group_size; lm.weight_bits = lm_meta.weight_bits;
-        lm.sym_zp_bf16 = lm_meta.sym_zp_bf16;
-        lm.tag_input = kTagActNeuron; lm.tag_output = kTagLogitsOut;
-        lm.tag_weight = kTagHeadWeights; lm.tag_scale_zp = kTagHeadWeights;
-        lm.offset_input = n_off; lm.offset_output = 0ULL;
-        lm.offset_weight = lm_meta.w_offset; lm.offset_scale_zp = lm_meta.q_offset;
-        lm.emit_barriers = false;
-        emit_dq2_matmul_4core(hcmd, lm);
+        if (lm_head_bf16) {
+            Bf16MatMulConfig lm;
+            lm.M = g.n_outputs; lm.K = H; lm.N = g.vocab_size;
+            lm.tag_input = kTagActNeuron; lm.tag_output = kTagLogitsOut;
+            lm.tag_weight = kTagHeadWeights;
+            lm.offset_input = n_off; lm.offset_output = 0ULL;
+            lm.offset_weight = lm_meta.w_offset;
+            lm.emit_barriers = false;
+            emit_bf16_matmul_4core(hcmd, lm);
+        } else {
+            Dq2MatMulConfig lm;
+            lm.M = g.n_outputs; lm.K = H; lm.N = g.vocab_size;
+            lm.group_size = lm_meta.group_size; lm.weight_bits = lm_meta.weight_bits;
+            lm.sym_zp_bf16 = lm_meta.sym_zp_bf16;
+            lm.tag_input = kTagActNeuron; lm.tag_output = kTagLogitsOut;
+            lm.tag_weight = kTagHeadWeights; lm.tag_scale_zp = kTagHeadWeights;
+            lm.offset_input = n_off; lm.offset_output = 0ULL;
+            lm.offset_weight = lm_meta.w_offset; lm.offset_scale_zp = lm_meta.q_offset;
+            lm.emit_barriers = false;
+            emit_dq2_matmul_4core(hcmd, lm);
+        }
         if (g.logit_softcap > 0.0f) {
             hcmd.emit_all_cores_barrier(msg++);
             LogitSoftcapConfig sc;
@@ -418,15 +486,22 @@ ggml_status ShortConvRequest::output() {
     // 6. Deliver logits / backend sampling
     if (g.has_lm_head && g.n_outputs > 0 && g.logits_tensor) {
         const size_t total_elems = static_cast<size_t>(g.n_outputs) * g.vocab_size;
-        std::vector<uint16_t> log_bf16(total_elems);
-        ctx.logits_ion.download(log_bf16.data(), total_elems * sizeof(uint16_t), 0);
+        const uint16_t* log_ptr = nullptr;
+        if (ctx.opt_mmap_ion && ctx.logits_ion.map() != nullptr) {
+            ctx.logits_ion.invalidate(0, total_elems * sizeof(uint16_t));
+            log_ptr = static_cast<const uint16_t*>(ctx.logits_ion.map());
+        } else {
+            ctx.host_bf16_out.resize(total_elems);
+            ctx.logits_ion.download(ctx.host_bf16_out.data(), total_elems * sizeof(uint16_t), 0);
+            log_ptr = ctx.host_bf16_out.data();
+        }
 
         if (g.sampling_tail.valid && ctx.opt_stoch_sampling) {
-            execute_bf16_sampling_chain(ctx, g, log_bf16.data(), g.vocab_size);
+            execute_bf16_sampling_chain(ctx, g, log_ptr, g.vocab_size);
         } else if (!g.sampled_rows.empty()) {
             for (const auto& sr : g.sampled_rows) {
                 const uint32_t r = std::min(sr.row_idx, g.n_outputs - 1u);
-                const uint16_t* row_ptr = log_bf16.data() + static_cast<size_t>(r) * g.vocab_size;
+                const uint16_t* row_ptr = log_ptr + static_cast<size_t>(r) * g.vocab_size;
                 const uint32_t best = argmax_bf16_neon(row_ptr, g.vocab_size);
                 int32_t tok = static_cast<int32_t>(best);
                 if (sr.is_temp0_greedy) {
@@ -440,9 +515,9 @@ ggml_status ShortConvRequest::output() {
             }
             ctx.stats.backend_argmax_hits += g.sampled_rows.size();
         } else {
-            std::vector<float> log_f32(total_elems);
-            bf16_to_f32_vec(log_bf16.data(), log_f32.data(), total_elems);
-            write_tensor_from_host(g.logits_tensor, log_f32.data(), total_elems * sizeof(float), /*cache_only=*/true);
+            ctx.host_f32_out.resize(total_elems);
+            bf16_to_f32_vec(log_ptr, ctx.host_f32_out.data(), total_elems);
+            write_tensor_from_host(g.logits_tensor, ctx.host_f32_out.data(), total_elems * sizeof(float), /*cache_only=*/true);
         }
     }
 
@@ -450,23 +525,178 @@ ggml_status ShortConvRequest::output() {
     return GGML_STATUS_SUCCESS;
 }
 
+ggml_status ShortConvRequest::run_batched_decode(bool fuse_head_here, uint32_t head_M, uint32_t head_row_start) {
+    const uint32_t B = g.M;
+    std::vector<std::vector<KvWriteRun>> empty_runs(domains.size());
+    std::vector<uint32_t> dom_kv_buckets(domains.size(), 64u);
+    std::vector<uint64_t> dom_kv_read_shift(domains.size(), 0ULL);
+    std::vector<std::array<uint64_t, GqaAttentionConfig::kMaxTagStreams>> dom_aligned_shifts(domains.size());
+    std::vector<std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams>> dom_sub256_offs(domains.size());
+
+    for (size_t d = 0; d < domains.size(); ++d) {
+        dom_aligned_shifts[d].fill(0ULL);
+        dom_sub256_offs[d].fill(0u);
+        uint32_t max_c = 0;
+        const auto& dm = domains[d];
+        const uint64_t base_strm = (dm.n_kv_streams > 1u && dm.k_idxs[0] >= 0)
+                                       ? (static_cast<uint64_t>(dm.k_idxs[0]) / dm.max_seq)
+                                       : 0ULL;
+        dom_kv_read_shift[d] = base_strm * dm.kv_stream_bytes;
+        if ((dom_kv_read_shift[d] & 255ULL) != 0ULL) return GGML_STATUS_FAILED;
+        for (uint32_t s = 0; s < B; ++s) {
+            const int64_t cell = dm.k_idxs[s];
+            if (cell < 0) return GGML_STATUS_FAILED;
+            const uint64_t uc = static_cast<uint64_t>(cell);
+            const uint64_t strm = (dm.n_kv_streams > 1u) ? (uc / dm.max_seq) : 0ULL;
+            const uint64_t local_c = (dm.n_kv_streams > 1u) ? (uc % dm.max_seq) : uc;
+            if (local_c >= dm.max_seq) return GGML_STATUS_FAILED;
+            if (dm.n_kv_streams > 1u && strm != base_strm + s) return GGML_STATUS_FAILED;
+            max_c = std::max(max_c, static_cast<uint32_t>(local_c) + 1u);
+            const uint64_t raw_shift = strm * dm.kv_stream_bytes +
+                                       local_c * static_cast<uint64_t>(dm.head_dim) * 2ULL;
+            dom_aligned_shifts[d][s] = raw_shift & ~255ULL;
+            dom_sub256_offs[d][s] = static_cast<uint16_t>(raw_shift & 255ULL);
+        }
+        if (dm.kq_mask) {
+            const uint32_t m_lim = std::min(dm.mask_cols, dm.max_seq);
+            for (uint32_t s = 0; s < B; ++s) {
+                const uint16_t* mrow = dm.mask_f16.data() + static_cast<size_t>(s) * dm.mask_cols;
+                for (uint32_t c = m_lim; c > max_c; --c) {
+                    float v = f16_to_f32(mrow[c - 1u]);
+                    if (std::isfinite(v) && v > -1e4f) { max_c = c; break; }
+                }
+            }
+        }
+        dom_kv_buckets[d] = choose_kv_bucket(max_c, dm.max_seq, /*is_prefill=*/false);
+    }
+
+    auto hash_mix = [](uint64_t& h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
+    uint64_t pkey = g.structural_hash ^ 0xB47C4ED000000000ULL;
+    hash_mix(pkey, B);
+    hash_mix(pkey, (static_cast<uint64_t>(num_cores) << 8) | core_start);
+    hash_mix(pkey, (fuse_head_here ? 1ULL : 0ULL) | (static_cast<uint64_t>(head_M) << 1) |
+                       (static_cast<uint64_t>(head_row_start) << 24));
+    for (size_t d = 0; d < domains.size(); ++d) {
+        hash_mix(pkey, (static_cast<uint64_t>(d) << 32) | dom_kv_buckets[d]);
+        hash_mix(pkey, (domains[d].n_kv_streams > 1u) ? domains[d].kv_stream_bytes : 0ULL);
+        for (uint32_t s = 0; s < B; ++s) {
+            hash_mix(pkey, (static_cast<uint64_t>(d) << 24) | (static_cast<uint64_t>(s) << 16) |
+                               dom_sub256_offs[d][s]);
+        }
+    }
+
+    const ShortConvPlanParams params{B, B, /*batched_decode=*/true, dom_kv_buckets,
+                                     fuse_head_here, head_M, head_row_start,
+                                     empty_runs, dom_sub256_offs};
+    const auto* cached = lookup_plan(pkey, params);
+    if (!cached) return GGML_STATUS_FAILED;
+    const auto& plan = *cached;
+
+    ctx.ensure_ion(ctx.neuron_ion, static_cast<size_t>(plan.act_total_bytes), BackendContext::ScratchPolicy::MapOnGrowth);
+    ctx.ensure_ion(ctx.rope_mask_ion, static_cast<size_t>(plan.rm_total_bytes), BackendContext::ScratchPolicy::MapOnGrowth);
+    if (plan.logits_bytes > 0) {
+        ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(plan.logits_bytes), BackendContext::ScratchPolicy::MapOnGrowth);
+    }
+
+    const size_t inp_bytes = static_cast<size_t>(B) * H * sizeof(uint16_t);
+    uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+    if (m_neu) {
+        std::memcpy(m_neu + plan.off_hidden, full_inp_bf16.data(), inp_bytes);
+        ctx.neuron_ion.flush(plan.off_hidden, inp_bytes);
+    } else {
+        ctx.neuron_ion.upload(full_inp_bf16.data(), inp_bytes, plan.off_hidden);
+    }
+
+    uint8_t* m_rm = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
+    std::vector<uint8_t> rm_host;
+    uint8_t* rm_ptr = m_rm;
+    if (!rm_ptr) {
+        rm_host.assign(plan.rm_total_bytes, 0);
+        rm_ptr = rm_host.data();
+    }
+    for (size_t d = 0; d < domains.size(); ++d) {
+        const auto& dm = domains[d];
+        const uint32_t d_kv_bucket = dom_kv_buckets[d];
+        float* cos_dst = reinterpret_cast<float*>(rm_ptr + plan.dom_cos_offs[d]);
+        float* sin_dst = reinterpret_cast<float*>(rm_ptr + plan.dom_sin_offs[d]);
+        compute_ggml_rope_cos_sin_fast(dm.rope_table, pos_host.data(), B, cos_dst, sin_dst);
+
+        float* m_dst = reinterpret_cast<float*>(rm_ptr + plan.dom_mask_offs[d]);
+        std::fill(m_dst, m_dst + static_cast<size_t>(B) * d_kv_bucket, -1e9f);
+        const uint32_t copy_c = std::min(d_kv_bucket, dm.mask_cols);
+        for (uint32_t s = 0; s < B; ++s) {
+            const uint16_t* src_r = dm.mask_f16.data() + static_cast<size_t>(s) * dm.mask_cols;
+            float* dst_r = m_dst + static_cast<size_t>(s) * d_kv_bucket;
+            for (uint32_t c = 0; c < copy_c; ++c) {
+                float v = f16_to_f32(src_r[c]);
+                dst_r[c] = (std::isfinite(v) && v > -1e4f) ? v : -1e9f;
+            }
+        }
+    }
+    if (m_rm) {
+        ctx.rope_mask_ion.flush(0, plan.rm_total_bytes);
+        ctx.last_mask_kv_bucket = 0;
+    } else {
+        ctx.rope_mask_ion.upload(rm_host.data(), rm_host.size(), 0);
+        ctx.last_mask_kv_bucket = 0;
+    }
+
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
+    req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+    req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+    req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+    for (size_t d = 0; d < domains.size(); ++d) {
+        req.inputs.push_back({domains[d].kv_buf->base_addr + dom_kv_read_shift[d],
+                              make_tagged_addr(kDomKvReadTag[d], 0), 0});
+        for (uint32_t s = 0; s < B; ++s) {
+            req.inputs.push_back({domains[d].kv_buf->base_addr + dom_aligned_shifts[d][s],
+                                  make_tagged_addr(kDomUnifiedWriteTags[d][s], 0), 0});
+        }
+    }
+    if (rec_buf && first_sc && first_sc->shortconv_states_all) {
+        const uint64_t sc_slot_shift = static_cast<uint64_t>(sc_rs_head) *
+                                       static_cast<uint64_t>(first_sc->shortconv_states_all->nb[1]);
+        req.inputs.push_back({rec_buf->base_addr + sc_slot_shift,
+                              make_tagged_addr(kTagGdnConvState, 0), 0});
+    }
+    if (sc_w_base != 0) {
+        req.inputs.push_back({sc_w_base, make_tagged_addr(16u, 0), 0});
+    }
+    if (plan.includes_head && head_buf) {
+        req.inputs.push_back({head_buf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
+        req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+    }
+
+    plan.cmd.fill_request(req);
+    rt->launch_sync(req);
+    ctx.stats.multi_fullnet_launches++;
+
+    if (!all_hidden_bf16.empty()) {
+        ctx.neuron_ion.download(all_hidden_bf16.data(),
+                                static_cast<size_t>(B) * H * sizeof(uint16_t), plan.off_hidden);
+    }
+    return GGML_STATUS_SUCCESS;
+}
+
 ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint32_t sc_slot_idx,
                                         bool fuse_head_here, uint32_t head_M, uint32_t head_row_start) {
     const bool is_m1_decode = (cur_M == 1u);
-    // Compute kv_write_runs (prefill) or 256B-aligned base + sub-256B write offset (M=1 decode).
-    // TPU coprocessor firmware requires every Tag user_addr to be 256-byte aligned; for head_dim=64 (128B/cell),
-    // odd cells carry sub_256_off=128 inside the command stream (at most 2 cached plans: even/odd).
     std::vector<std::vector<KvWriteRun>> dom_runs(domains.size());
+    std::vector<uint32_t> dom_kv_buckets(domains.size(), 64u);
     std::vector<uint64_t> dom_kv_read_shift(domains.size(), 0ULL);
     std::vector<uint64_t> dom_m1_aligned_shift(domains.size(), 0ULL);
-    std::vector<uint64_t> dom_m1_sub256_off(domains.size(), 0ULL);
-    uint32_t chunk_kv_bucket = 64u;
+    std::vector<std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams>> dom_sub256_offs(domains.size());
     for (size_t d = 0; d < domains.size(); ++d) {
+        dom_sub256_offs[d].fill(0u);
         uint32_t max_c = 0;
         auto& runs = dom_runs[d];
         const int64_t c0 = domains[d].k_idxs[tok_start];
         const uint64_t kv_strm = (c0 >= 0) ? (static_cast<uint64_t>(c0) / domains[d].max_seq) : 0ULL;
         dom_kv_read_shift[d] = kv_strm * domains[d].kv_stream_bytes;
+        if ((dom_kv_read_shift[d] & 255ULL) != 0ULL) return GGML_STATUS_FAILED;
         for (uint32_t t = 0; t < cur_M; ++t) {
             const int64_t cell = domains[d].k_idxs[tok_start + t];
             if (cell < 0) continue;
@@ -479,7 +709,7 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
                 const uint64_t raw_shift = strm * domains[d].kv_stream_bytes +
                                            local_c * static_cast<uint64_t>(domains[d].head_dim) * 2ULL;
                 dom_m1_aligned_shift[d] = raw_shift & ~255ULL;
-                dom_m1_sub256_off[d] = raw_shift & 255ULL;
+                dom_sub256_offs[d][0] = static_cast<uint16_t>(raw_shift & 255ULL);
             } else {
                 if (!runs.empty() &&
                     runs.back().tok_start + runs.back().tok_len == t &&
@@ -500,30 +730,37 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
                 }
             }
         }
-        chunk_kv_bucket = std::max(chunk_kv_bucket, choose_kv_bucket(max_c, domains[d].max_seq, !is_m1_decode));
+        dom_kv_buckets[d] = choose_kv_bucket(max_c, domains[d].max_seq, !is_m1_decode);
     }
 
+    auto hash_mix = [](uint64_t& h, uint64_t v) {
+        h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    };
     uint64_t pkey = g.structural_hash;
-    pkey ^= (static_cast<uint64_t>(cur_M) * 0x9e3779b97f4a7c15ULL);
-    pkey ^= (static_cast<uint64_t>(chunk_kv_bucket) << 20);
-    pkey ^= (static_cast<uint64_t>(num_cores) << 40) | (static_cast<uint64_t>(core_start) << 44);
-    pkey ^= (fuse_head_here ? (1ULL << 50) : 0ULL) ^ (static_cast<uint64_t>(head_M) << 51) ^
-            (static_cast<uint64_t>(head_row_start) << 30);
+    hash_mix(pkey, cur_M);
+    hash_mix(pkey, (static_cast<uint64_t>(num_cores) << 8) | core_start);
+    hash_mix(pkey, (fuse_head_here ? 1ULL : 0ULL) | (static_cast<uint64_t>(head_M) << 1) |
+                       (static_cast<uint64_t>(head_row_start) << 24));
+    for (size_t d = 0; d < domains.size(); ++d) {
+        hash_mix(pkey, (static_cast<uint64_t>(d) << 32) | dom_kv_buckets[d]);
+    }
     if (is_m1_decode) {
         for (size_t d = 0; d < domains.size(); ++d) {
-            pkey ^= (dom_m1_sub256_off[d] << (3u + d * 9u)) * 0xbf58476d1ce4e5b9ULL;
+            hash_mix(pkey, (static_cast<uint64_t>(d) << 16) | dom_sub256_offs[d][0]);
         }
     } else {
         for (size_t d = 0; d < dom_runs.size(); ++d) {
+            hash_mix(pkey, (static_cast<uint64_t>(d) << 32) | dom_runs[d].size());
             for (const auto& r : dom_runs[d]) {
-                pkey ^= (static_cast<uint64_t>(r.tok_start) << 7) ^ (static_cast<uint64_t>(r.tok_len) << 17) ^
-                        (r.cell_offset * 0x517cc1b727220a95ULL);
+                hash_mix(pkey, (static_cast<uint64_t>(r.tok_start) << 32) | r.tok_len);
+                hash_mix(pkey, r.cell_offset);
             }
         }
     }
 
-    const ShortConvPlanParams params{cur_M, chunk_kv_bucket, fuse_head_here, head_M,
-                                     head_row_start, dom_runs, dom_m1_sub256_off};
+    const ShortConvPlanParams params{cur_M, /*sc_n_seqs=*/1u, /*batched_decode=*/false, dom_kv_buckets,
+                                     fuse_head_here, head_M, head_row_start,
+                                     dom_runs, dom_sub256_offs};
     const auto* cached = lookup_plan(pkey, params);
     if (!cached) return GGML_STATUS_FAILED;
     const auto& plan = *cached;
@@ -556,26 +793,27 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
     }
     for (size_t d = 0; d < domains.size(); ++d) {
         const auto& dm = domains[d];
-        std::vector<float> ff_h;
-        const float* ff_ptr = nullptr;
-        if (dm.rope.freq_factors) {
-            ff_h.resize(dm.rotary_dim / 2u);
-            if (!read_tensor_to_host(dm.rope.freq_factors, ff_h.data(), ff_h.size() * sizeof(float))) {
-                return GGML_STATUS_FAILED;
-            }
-            ff_ptr = ff_h.data();
-        }
+        const uint32_t d_kv_bucket = dom_kv_buckets[d];
         float* cos_dst = reinterpret_cast<float*>(rm_ptr + plan.dom_cos_offs[d]);
         float* sin_dst = reinterpret_cast<float*>(rm_ptr + plan.dom_sin_offs[d]);
-        compute_ggml_rope_cos_sin(dm.rope, pos_host.data() + tok_start, ff_ptr,
-                                  cur_M, dm.head_dim, cos_dst, sin_dst);
+        if ((dm.rope.mode & GGML_ROPE_TYPE_MROPE) != 0) {
+            std::vector<int32_t> mpos(4u * cur_M);
+            for (uint32_t plane = 0; plane < 4u; ++plane) {
+                std::memcpy(mpos.data() + static_cast<size_t>(plane) * cur_M,
+                            pos_host.data() + static_cast<size_t>(plane) * g.M + tok_start,
+                            cur_M * sizeof(int32_t));
+            }
+            compute_ggml_rope_cos_sin_fast(dm.rope_table, mpos.data(), cur_M, cos_dst, sin_dst);
+        } else {
+            compute_ggml_rope_cos_sin_fast(dm.rope_table, pos_host.data() + tok_start, cur_M, cos_dst, sin_dst);
+        }
 
         float* m_dst = reinterpret_cast<float*>(rm_ptr + plan.dom_mask_offs[d]);
-        std::fill(m_dst, m_dst + static_cast<size_t>(cur_M) * chunk_kv_bucket, -1e9f);
-        const uint32_t copy_c = std::min(chunk_kv_bucket, dm.mask_cols);
+        std::fill(m_dst, m_dst + static_cast<size_t>(cur_M) * d_kv_bucket, -1e9f);
+        const uint32_t copy_c = std::min(d_kv_bucket, dm.mask_cols);
         for (uint32_t t = 0; t < cur_M; ++t) {
             const uint16_t* src_r = dm.mask_f16.data() + static_cast<size_t>(tok_start + t) * dm.mask_cols;
-            float* dst_r = m_dst + static_cast<size_t>(t) * chunk_kv_bucket;
+            float* dst_r = m_dst + static_cast<size_t>(t) * d_kv_bucket;
             for (uint32_t c = 0; c < copy_c; ++c) {
                 float v = f16_to_f32(src_r[c]);
                 dst_r[c] = (std::isfinite(v) && v > -1e4f) ? v : -1e9f;
@@ -590,7 +828,8 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
         ctx.last_mask_kv_bucket = 0;
     }
 
-    MultiFullnetRequest req;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
     req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
@@ -605,6 +844,7 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
     if (rec_buf && first_sc && first_sc->shortconv_states_all) {
         const uint64_t sc_slot_shift = static_cast<uint64_t>(sc_slot_idx) *
                                        static_cast<uint64_t>(first_sc->shortconv_states_all->nb[1]);
+        if ((sc_slot_shift & 255ULL) != 0ULL) return GGML_STATUS_FAILED;
         req.inputs.push_back({rec_buf->base_addr + sc_slot_shift,
                               make_tagged_addr(kTagGdnConvState, 0), 0});
     }

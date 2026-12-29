@@ -2314,6 +2314,321 @@ TEST_CASE(bidir_attention_per_head_rel_pos_bias_1_2_4_cores) {
     }
 }
 
+TEST_CASE(gated_shortconv_l7_multi_stream_124_core) {
+    DetRng rng(2026122901ULL);
+    const uint32_t H = 256;
+    const uint32_t K = 7; // L_cache=7, d_conv=6
+    const uint32_t d_conv = K - 1u;
+
+    struct Case { uint32_t n_seqs; uint32_t n_tok; };
+    const Case cases[] = {{1u, 1u}, {1u, 9u}, {4u, 1u}, {4u, 5u}};
+
+    for (const auto& cs : cases) {
+        const uint32_t M = cs.n_seqs * cs.n_tok;
+        const auto bcx_f = make_rand_f32(rng, static_cast<size_t>(M) * 3u * H, -0.7f, 0.7f);
+        const auto bcx_bf = f32_to_bf16_vec(bcx_f);
+        const auto bcx_q = bf16_to_f32_vec(bcx_bf);
+        const auto cw = make_rand_f32(rng, static_cast<size_t>(K) * H, -0.5f, 0.5f);
+        const auto st_init = make_rand_f32(rng, static_cast<size_t>(cs.n_seqs) * d_conv * H, -0.6f, 0.6f);
+
+        std::vector<float> ref_state = st_init;
+        std::vector<float> ref_out(static_cast<size_t>(M) * H, 0.0f);
+        cpu_ref_gated_shortconv(bcx_q.data(), cw.data(), ref_state.data(),
+                                H, K, cs.n_seqs, cs.n_tok, true, ref_out.data());
+
+        const uint64_t bcx_b = align_up(static_cast<uint64_t>(M) * 3u * H * 2ULL, 4096ULL);
+        const uint64_t out_b = align_up(static_cast<uint64_t>(M) * H * 2ULL, 4096ULL);
+        const uint64_t slot_stride = align_up(static_cast<uint64_t>(d_conv) * H * 4ULL, 256ULL);
+        const uint64_t state_b = align_up(static_cast<uint64_t>(cs.n_seqs) * slot_stride, 4096ULL);
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            GatedShortConvConfig sc;
+            sc.hidden = H;
+            sc.conv_kernel = K;
+            sc.n_seqs = cs.n_seqs;
+            sc.n_seq_tokens = cs.n_tok;
+            sc.has_state = true;
+            sc.tag_act = kTagActNeuron;
+            sc.offset_bcx = 0;
+            sc.offset_out = bcx_b;
+            sc.tag_weights = 16u;
+            sc.offset_conv_w = 0;
+            sc.conv_w_role = PatchRole::None;
+            sc.tag_conv_state = kTagGdnConvState;
+            sc.offset_conv_state = 0;
+            sc.conv_state_slot_stride = slot_stride;
+            sc.conv_state_role = PatchRole::None;
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_gated_shortconv_4core(cmd, sc);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(kTagActNeuron, static_cast<size_t>(bcx_b + out_b));
+            emu.alloc_region(16u, align_up(cw.size() * 4u, 4096u));
+            emu.alloc_region(kTagGdnConvState, static_cast<size_t>(state_b));
+            emu.write_region(kTagActNeuron, 0, bcx_bf.data(), bcx_bf.size() * 2u);
+            emu.write_region(16u, 0, cw.data(), cw.size() * 4u);
+            for (uint32_t s = 0; s < cs.n_seqs; ++s) {
+                emu.write_region(kTagGdnConvState, static_cast<uint64_t>(s) * slot_stride,
+                                 st_init.data() + static_cast<size_t>(s) * d_conv * H,
+                                 static_cast<size_t>(d_conv) * H * 4u);
+            }
+
+            run_emu_checked(emu, cmd, ("shortconv_l7_s" + std::to_string(cs.n_seqs) + "_t" +
+                                       std::to_string(cs.n_tok) + "_" + std::to_string(nc) + "c").c_str());
+
+            std::vector<uint16_t> got_bf(static_cast<size_t>(M) * H);
+            emu.read_region(kTagActNeuron, bcx_b, got_bf.data(), got_bf.size() * 2u);
+            const auto got = bf16_to_f32_vec(got_bf);
+            double dot = 0.0, nr = 0.0, ng = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(got[i]));
+                dot += static_cast<double>(ref_out[i]) * got[i];
+                nr += static_cast<double>(ref_out[i]) * ref_out[i];
+                ng += static_cast<double>(got[i]) * got[i];
+            }
+            ASSERT_TRUE(dot / std::sqrt(nr * ng + 1e-30) > 0.9998);
+
+            for (uint32_t s = 0; s < cs.n_seqs; ++s) {
+                std::vector<float> got_st(static_cast<size_t>(d_conv) * H);
+                emu.read_region(kTagGdnConvState, static_cast<uint64_t>(s) * slot_stride,
+                                got_st.data(), got_st.size() * 4u);
+                const float* exp_st = ref_state.data() + static_cast<size_t>(s) * d_conv * H;
+                for (size_t i = 0; i < got_st.size(); ++i) {
+                    ASSERT_NEAR(got_st[i], exp_st[i], 1e-4f);
+                }
+            }
+        }
+    }
+}
+
+TEST_CASE(gated_conv2d_dw_124_core) {
+    DetRng rng(2026122902ULL);
+    struct Case { uint32_t gh; uint32_t gw; uint32_t H; uint32_t kh; uint32_t kw; bool spatial; };
+    const Case cases[] = {
+        {8u, 8u, 128u, 3u, 3u, true},
+        {5u, 10u, 256u, 3u, 3u, true},
+        {4u, 6u, 128u, 1u, 1u, false},
+    };
+
+    for (const auto& cs : cases) {
+        const uint32_t S = cs.gh * cs.gw;
+        const auto proj_f = make_rand_f32(rng, static_cast<size_t>(S) * 3u * cs.H, -0.8f, 0.8f);
+        const auto proj_bf = f32_to_bf16_vec(proj_f);
+        const auto proj_q = bf16_to_f32_vec(proj_bf);
+        const auto cw = make_rand_f32(rng, static_cast<size_t>(cs.kh) * cs.kw * cs.H, -0.5f, 0.5f);
+
+        std::vector<float> ref(static_cast<size_t>(S) * cs.H, 0.0f);
+        cpu_ref_gated_conv2d_dw(proj_q.data(), cs.spatial ? cw.data() : nullptr,
+                                cs.gh, cs.gw, cs.H, cs.kh, cs.kw, cs.spatial, ref.data());
+
+        const uint64_t in_b = align_up(static_cast<uint64_t>(S) * 3u * cs.H * 2ULL, 4096ULL);
+        const uint64_t out_b = align_up(static_cast<uint64_t>(S) * cs.H * 2ULL, 4096ULL);
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            GatedConv2dDwConfig cfg;
+            cfg.grid_h = cs.gh;
+            cfg.grid_w = cs.gw;
+            cfg.hidden = cs.H;
+            cfg.kh = cs.kh;
+            cfg.kw = cs.kw;
+            cfg.has_spatial_conv = cs.spatial;
+            cfg.tag_act = kTagActNeuron;
+            cfg.offset_proj = 0;
+            cfg.offset_out = in_b;
+            cfg.tag_weights = 18u;
+            cfg.offset_conv_w = 0;
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_gated_conv2d_dw_4core(cmd, cfg);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(kTagActNeuron, static_cast<size_t>(in_b + out_b));
+            emu.alloc_region(18u, align_up(std::max<size_t>(4096u, cw.size() * 4u), 4096u));
+            emu.write_region(kTagActNeuron, 0, proj_bf.data(), proj_bf.size() * 2u);
+            if (cs.spatial) emu.write_region(18u, 0, cw.data(), cw.size() * 4u);
+
+            run_emu_checked(emu, cmd, ("gated_conv2d_dw_" + std::to_string(cs.gh) + "x" +
+                                       std::to_string(cs.gw) + "_" + std::to_string(nc) + "c").c_str());
+
+            std::vector<uint16_t> got_bf(static_cast<size_t>(S) * cs.H);
+            emu.read_region(kTagActNeuron, in_b, got_bf.data(), got_bf.size() * 2u);
+            const auto got = bf16_to_f32_vec(got_bf);
+            double dot = 0.0, nr = 0.0, ng = 0.0;
+            for (size_t i = 0; i < got.size(); ++i) {
+                ASSERT_TRUE(std::isfinite(got[i]));
+                dot += static_cast<double>(ref[i]) * got[i];
+                nr += static_cast<double>(ref[i]) * ref[i];
+                ng += static_cast<double>(got[i]) * got[i];
+            }
+            ASSERT_TRUE(dot / std::sqrt(nr * ng + 1e-30) > 0.9998);
+        }
+    }
+}
+
+TEST_CASE(vit_spatial_interleave_2x2_124_core) {
+    DetRng rng(2026122903ULL);
+    const uint32_t gh = 6, gw = 8, H = 64;
+    const uint32_t S = gh * gw;
+    const auto in_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * H, -2.0f, 2.0f));
+
+    std::vector<uint16_t> ref_bf(in_bf.size(), 0);
+    for (uint32_t by = 0; by < gh / 2u; ++by) {
+        for (uint32_t bx = 0; bx < gw / 2u; ++bx) {
+            const uint32_t dst_blk = by * (gw / 2u) + bx;
+            for (uint32_t dy = 0; dy < 2u; ++dy) {
+                for (uint32_t dx = 0; dx < 2u; ++dx) {
+                    const uint32_t src_tok = (2u * by + dy) * gw + (2u * bx + dx);
+                    const uint32_t dst_tok = dst_blk * 4u + dy * 2u + dx;
+                    std::memcpy(ref_bf.data() + static_cast<size_t>(dst_tok) * H,
+                                in_bf.data() + static_cast<size_t>(src_tok) * H,
+                                H * sizeof(uint16_t));
+                }
+            }
+        }
+    }
+
+    const uint64_t bytes = align_up(static_cast<uint64_t>(S) * H * 2ULL, 4096ULL);
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        VitSpatialInterleave2x2Config il;
+        il.grid_h = gh;
+        il.grid_w = gw;
+        il.hidden = H;
+        il.tag_input = kTagActNeuron;
+        il.offset_input = 0;
+        il.tag_output = kTagActNeuron;
+        il.offset_output = bytes;
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_vit_spatial_interleave_2x2_4core(cmd, il);
+        cmd.finalize();
+
+        IsaEmulator emu;
+        emu.alloc_region(kTagActNeuron, static_cast<size_t>(2u * bytes));
+        emu.write_region(kTagActNeuron, 0, in_bf.data(), in_bf.size() * 2u);
+        run_emu_checked(emu, cmd, ("vit_interleave_2x2_" + std::to_string(nc) + "c").c_str());
+
+        std::vector<uint16_t> got_bf(in_bf.size());
+        emu.read_region(kTagActNeuron, bytes, got_bf.data(), got_bf.size() * 2u);
+        ASSERT_TRUE(got_bf == ref_bf);
+    }
+}
+
+TEST_CASE(vision_attention_gqa_qk_norm_124_core) {
+    DetRng rng(2026122904ULL);
+    const uint32_t S = 19; // Non-multiple of 16 -> exercises tail zero-pad & tail mask
+    const uint32_t n_heads = 16, n_kv_heads = 8, D = 64;
+    const uint32_t H = n_heads * D;
+    const uint32_t H_kv = n_kv_heads * D;
+    const float eps = 1e-6f;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+    const auto q_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * H, -0.8f, 0.8f));
+    const auto k_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * H_kv, -0.8f, 0.8f));
+    const auto v_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * H_kv, -0.8f, 0.8f));
+    const auto qnw = make_rand_f32(rng, D, 0.5f, 1.5f);
+    const auto knw = make_rand_f32(rng, D, 0.5f, 1.5f);
+    const auto q_f = bf16_to_f32_vec(q_bf);
+    const auto k_f = bf16_to_f32_vec(k_bf);
+    const auto v_f = bf16_to_f32_vec(v_bf);
+
+    auto rms_norm_heads = [&](const std::vector<float>& src, const std::vector<float>& w, uint32_t nh) {
+        std::vector<float> dst(src.size());
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < nh; ++h) {
+                const float* r = src.data() + (static_cast<size_t>(s) * nh + h) * D;
+                float ms = 0.0f;
+                for (uint32_t d = 0; d < D; ++d) ms += r[d] * r[d];
+                const float inv = 1.0f / std::sqrt(ms / static_cast<float>(D) + eps);
+                float* o = dst.data() + (static_cast<size_t>(s) * nh + h) * D;
+                for (uint32_t d = 0; d < D; ++d) o[d] = r[d] * inv * w[d];
+            }
+        }
+        return dst;
+    };
+    const auto qn = rms_norm_heads(q_f, qnw, n_heads);
+    const auto kn = rms_norm_heads(k_f, knw, n_kv_heads);
+
+    std::vector<float> ref(static_cast<size_t>(S) * H, 0.0f);
+    cpu_ref_bidir_attention(qn.data(), kn.data(), v_f.data(), nullptr,
+                            S, S, n_heads, n_kv_heads, D, scale, ref.data());
+
+    uint32_t s_pad = 0, b_kv = 0;
+    plan_vision_attention_scratch(S, D, s_pad, b_kv);
+    std::vector<float> tmask(b_kv, 0.0f);
+    const uint32_t valid_tail = S % b_kv;
+    for (uint32_t i = 0; i < b_kv; ++i) {
+        tmask[i] = (valid_tail == 0 || i < valid_tail) ? 0.0f : -1e9f;
+    }
+
+    const uint64_t q_b = align_up(static_cast<uint64_t>(S) * H * 2ULL, 4096ULL);
+    const uint64_t kv_in_b = align_up(static_cast<uint64_t>(S) * H_kv * 2ULL, 4096ULL);
+    const uint64_t kv_scr_b = align_up(static_cast<uint64_t>(n_heads) * s_pad * D * 2ULL, 4096ULL);
+    const uint64_t off_k = q_b;
+    const uint64_t off_v = off_k + kv_in_b;
+    const uint64_t off_krot = off_v + kv_in_b;
+    const uint64_t off_vpad = off_krot + kv_scr_b;
+    const uint64_t off_out = off_vpad + kv_scr_b;
+    const uint64_t w_stride = align_up(D * 4ULL, 256ULL);
+
+    for (uint32_t nc : {1u, 2u, 4u}) {
+        VisionAttentionConfig va;
+        va.S = S;
+        va.S_kv = S;
+        va.n_heads = n_heads;
+        va.n_kv_heads = n_kv_heads;
+        va.head_dim = D;
+        va.apply_rope = false;
+        va.qkv_planar = true;
+        va.attn_scale = scale;
+        va.has_qk_norm = true;
+        va.rms_eps = eps;
+        va.tag_act = kTagActNeuron;
+        va.offset_qkv = 0;
+        va.offset_k_in = off_k;
+        va.offset_v_in = off_v;
+        va.offset_k_rot = off_krot;
+        va.offset_v_pad = off_vpad;
+        va.offset_out = off_out;
+        va.tag_qk_norm_w = kTagLayerWeights;
+        va.offset_q_norm_w = 0;
+        va.offset_k_norm_w = w_stride;
+        va.tag_rope_mask = kTagRopeMask;
+        va.offset_tail_mask = 0;
+
+        MultiCoreCmdBuffer cmd(nc, 0);
+        emit_vision_attention_4core(cmd, va);
+        cmd.finalize();
+
+        IsaEmulator emu;
+        emu.alloc_region(kTagActNeuron, static_cast<size_t>(off_out + q_b));
+        emu.alloc_region(kTagLayerWeights, static_cast<size_t>(align_up(2u * w_stride, 4096ULL)));
+        emu.alloc_region(kTagRopeMask, align_up(tmask.size() * 4u, 4096u));
+        emu.write_region(kTagActNeuron, 0, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(kTagActNeuron, off_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(kTagActNeuron, off_v, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(kTagLayerWeights, 0, qnw.data(), qnw.size() * 4u);
+        emu.write_region(kTagLayerWeights, w_stride, knw.data(), knw.size() * 4u);
+        emu.write_region(kTagRopeMask, 0, tmask.data(), tmask.size() * 4u);
+
+        run_emu_checked(emu, cmd, ("vision_attn_gqa_qknorm_" + std::to_string(nc) + "c").c_str());
+
+        std::vector<uint16_t> got_bf(static_cast<size_t>(S) * H);
+        emu.read_region(kTagActNeuron, off_out, got_bf.data(), got_bf.size() * 2u);
+        const auto got = bf16_to_f32_vec(got_bf);
+        double dot = 0.0, nr = 0.0, ng = 0.0;
+        for (size_t i = 0; i < got.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(got[i]));
+            dot += static_cast<double>(ref[i]) * got[i];
+            nr += static_cast<double>(ref[i]) * ref[i];
+            ng += static_cast<double>(got[i]) * got[i];
+        }
+        ASSERT_TRUE(dot / std::sqrt(nr * ng + 1e-30) > 0.9995);
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_bidir_shortconv");
 }
