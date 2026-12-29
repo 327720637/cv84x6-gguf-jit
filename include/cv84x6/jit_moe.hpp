@@ -515,6 +515,13 @@ struct MoeFfnPrefillConfig {
     uint64_t offset_down_exps_bias = 0;
     uint64_t gate_exps_bias_stride = 0; // 0 = ffn_exp_size * 4ULL (override for merged gate_up_exps_b)
     uint64_t up_exps_bias_stride = 0;   // 0 = ffn_exp_size * 4ULL
+
+    // Optional concurrent 2-chip C2C BF16 AllReduce overlapped inside Stage 2+3 on Core 3 GDMA + CDMA.
+    // Caller guarantees target buffer is ready in DDR before launch and disjoint from MoE buffers.
+    uint32_t overlap_c2c_ar_elems = 0;
+    uint8_t overlap_c2c_ar_tag = 4;
+    uint64_t overlap_c2c_ar_offset = 0;
+    uint32_t overlap_c2c_ar_seq_base = 0;
 };
 
 // Emit static Shared Expert Prefill/CB command buffer (FusedSwiGLU + SharedGate + DownProj).

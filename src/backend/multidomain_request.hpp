@@ -48,9 +48,20 @@ struct MultiDomainPlanReq {
     bool use_stride_read = false;
     bool include_embd_norm = false;
     bool include_ple_prologue = false;
+    bool ple_prologue_from_norm = false;
+    uint32_t ple_n_layers = 0; // 0 = all g.layers.size()
     bool include_head = false;
     std::vector<uint32_t> dom_kv_buckets;
+    std::vector<bool> dom_causal;
     std::vector<std::vector<KvWriteRun>> dom_write_runs;
+    // Optional Attention-only sub-chunking for a non-causal unified sliding-window domain:
+    // runs Qkv once at cur_M, Attention in (cur_M / swa_sub_M) sub-chunks, and Output+FFN once at cur_M!
+    int swa_sub_domain = -1;
+    uint32_t swa_sub_M = 0;
+    uint64_t swa_k0 = 0;
+    std::vector<uint32_t> swa_sub_r_shifts;
+    std::vector<uint32_t> swa_sub_bkts;
+    std::vector<bool> swa_sub_causal;
 };
 
 struct MultiDomainRequest {
@@ -90,6 +101,7 @@ struct MultiDomainRequest {
     // A pruned prompt has a full prefix and an optional read-only KV suffix.
     bool prefill_use_stride_read = false;
     bool do_2seg_prune = false;
+    bool slice_prefix_ple = false;
     bool want_all_outputs = false;
     size_t seg1_end = 0;
     const bool need_h_nextn_all = g.h_nextn_dev != nullptr;
@@ -115,14 +127,24 @@ struct MultiDomainRequest {
     bool discover();
     bool prepare_masks();
     bool stage_inputs();
-    void upload_ple_tok_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list);
-    void upload_hidden_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list);
+    void upload_ple_tok_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list,
+                             uint32_t ple_layers = 0);
+    void upload_hidden_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list,
+                            uint64_t dst_off_override = UINT64_MAX);
     void fill_domains_rope_mask(const std::vector<RopeMaskLayout>& dom_layouts, uint64_t total_rope_bytes,
                                 const int32_t* pos_ptr, const std::vector<uint32_t>& tok_list, uint32_t cur_M,
-                                const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks);
+                                const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks,
+                                const std::vector<uint32_t>* dom_r_shifts = nullptr,
+                                int swa_sub_domain = -1, uint32_t swa_sub_M = 0,
+                                const std::vector<uint32_t>* swa_sub_bkts = nullptr,
+                                const std::vector<uint32_t>* swa_sub_r_shifts = nullptr);
     void fill_all_domains_rope_mask(const CachedLlmPlan& plan, const int32_t* pos_ptr,
                                     const std::vector<uint32_t>& tok_list, uint32_t cur_M,
-                                    const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks);
+                                    const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks,
+                                    const std::vector<uint32_t>* dom_r_shifts = nullptr,
+                                    int swa_sub_domain = -1, uint32_t swa_sub_M = 0,
+                                    const std::vector<uint32_t>* swa_sub_bkts = nullptr,
+                                    const std::vector<uint32_t>* swa_sub_r_shifts = nullptr);
     std::vector<uint32_t> compute_dom_buckets(const std::vector<uint32_t>& tok_list, bool use_pruned_masks,
                                               bool use_256_align);
     bool resolve_head_w(uint64_t& w_off, uint64_t& q_off, uint32_t& bits, uint32_t& gs, uint16_t& sym_zp);

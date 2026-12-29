@@ -6049,6 +6049,11 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
             eb += stpl->cores[c].bdc_bytes.size() + dtpl->cores[c].bdc_bytes.size() + 16384u;
             eg += stpl->cores[c].gdma_bytes.size() + dtpl->cores[c].gdma_bytes.size() + 16384u;
         }
+        if (cfg.overlap_c2c_ar_elems > 0u && c + 1u == num_cores) {
+            constexpr uint32_t kMaxC2cChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u);
+            const size_t n_c2c = div_up(cfg.overlap_c2c_ar_elems, kMaxC2cChunkElems);
+            eg += (n_c2c + 2u) * 512u;
+        }
         out_bdc_cap[c] = align_up_sz(eb + 16384u, 4096u);
         out_gdma_cap[c] = align_up_sz(eg + 16384u, 4096u);
     }
@@ -6614,6 +6619,108 @@ uint32_t emit_moe_ffn_prefill_4core(
             emit_core_barrier(msg_after_gather);
         }
 
+        // Optional concurrent 2-chip C2C BF16 AllReduce on Core 3 GDMA + CDMA (zero cross-core barriers!):
+        // Ping-pongs 512 KiB chunks through L2[0..1] while Cores 0..3 execute MoE Stage 2 & Stage 3.
+        const bool do_overlap_c2c =
+            (cfg.overlap_c2c_ar_elems > 0u) && (num_cores == kCoreNum) && (cmd_buf.core_start() == 0u) &&
+            (c + 1u == num_cores);
+        constexpr uint32_t kC2cChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u); // 262144 BF16 = 512 KiB
+        constexpr uint64_t kC2cL2HalfBytes = kL2SramSizeBytes / 2u;
+        const uint32_t c2c_n_chunks = do_overlap_c2c ? div_up(cfg.overlap_c2c_ar_elems, kC2cChunkElems) : 0u;
+        uint32_t c2c_next_k = 0u;
+        uint32_t c2c_seq = cfg.overlap_c2c_ar_seq_base;
+        auto c2c_emit_stage = [&](uint32_t k) {
+            const uint32_t elem_off = k * kC2cChunkElems;
+            const uint32_t cnt = std::min(kC2cChunkElems, cfg.overlap_c2c_ar_elems - elem_off);
+            const uint64_t l2_addr = kL2SramBaseAddr + static_cast<uint64_t>(k & 1u) * kC2cL2HalfBytes;
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.src_addr = make_tagged_addr(cfg.overlap_c2c_ar_tag,
+                                           cfg.overlap_c2c_ar_offset + static_cast<uint64_t>(elem_off) * 2ULL);
+            dg.dst_addr = l2_addr;
+            dg.cmd_id_dep = 0;
+            st.emit_dma_general(dg, PatchRole::None, PatchRole::None, 0, /*keep_dep=*/true);
+        };
+        auto c2c_emit_drain = [&](uint32_t k) {
+            const uint32_t elem_off = k * kC2cChunkElems;
+            const uint32_t cnt = std::min(kC2cChunkElems, cfg.overlap_c2c_ar_elems - elem_off);
+            const uint64_t l2_addr = kL2SramBaseAddr + static_cast<uint64_t>(k & 1u) * kC2cL2HalfBytes;
+            DmaGeneralDesc dg;
+            dg.src_data_format = DmaFormat::Bf16;
+            dg.src_wsize = cnt;
+            dg.src_addr = l2_addr;
+            dg.dst_addr = make_tagged_addr(cfg.overlap_c2c_ar_tag,
+                                           cfg.overlap_c2c_ar_offset + static_cast<uint64_t>(elem_off) * 2ULL);
+            dg.cmd_id_dep = 0;
+            st.emit_dma_general(dg, PatchRole::None, PatchRole::None, 0, /*keep_dep=*/true);
+        };
+        auto c2c_gdma_sync = [&](uint8_t mid) {
+            st.emit_dma_sys(DmaSysDesc::send_msg(mid, 2u, 0u));
+            st.emit_dma_sys(DmaSysDesc::wait_msg(mid, 2u, 0u));
+        };
+        auto c2c_kick_cdma = [&](uint32_t k) {
+            auto& cdma = cmd_buf.cdma();
+            const uint32_t elem_off = k * kC2cChunkElems;
+            const uint32_t cnt = std::min(kC2cChunkElems, cfg.overlap_c2c_ar_elems - elem_off);
+            const uint64_t l2_addr = kL2SramBaseAddr + static_cast<uint64_t>(k & 1u) * kC2cL2HalfBytes;
+            const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
+            const uint8_t ccl_post = static_cast<uint8_t>(ccl_pre + 1u);
+            c2c_gdma_sync(ccl_pre);
+            cdma.emit_nop();
+            cdma.emit_tx_send_msg(ccl_pre, 2u);
+            cdma.emit_tx_wait_msg(ccl_pre, 2u);
+            cdma.emit_nop();
+
+            CdmaSendDesc sd;
+            sd.intr_en = 1;
+            sd.stride_enable = 1;
+            sd.nchw_copy = 1;
+            sd.src_data_format = DmaFormat::Bf16;
+            sd.psum_op = 1;
+            sd.n_elems = cnt;
+            sd.src_addr = make_tagged_addr(cfg.overlap_c2c_ar_tag,
+                                           cfg.overlap_c2c_ar_offset + static_cast<uint64_t>(elem_off) * 2ULL);
+            cdma.emit_send(sd);
+
+            CdmaRecvDesc rd;
+            rd.intr_en = 0;
+            rd.stride_enable = 1;
+            rd.nchw_copy = 0;
+            rd.dst_data_format = DmaFormat::Bf16;
+            rd.reduce_op = CdmaReduceOp::Add;
+            rd.n_elems = cnt;
+            rd.dst_addr = l2_addr;
+            cdma.emit_recv(rd);
+
+            cdma.emit_nop();
+            cdma.emit_tx_send_msg(ccl_post, 2u);
+            cdma.emit_tx_wait_msg(ccl_post, 2u);
+            cdma.emit_nop();
+        };
+        auto c2c_finish_and_advance = [&]() {
+            if (c2c_next_k >= c2c_n_chunks) return;
+            const uint32_t k = c2c_next_k;
+            const uint8_t ccl_pre = static_cast<uint8_t>(kC2cCdmaSyncBase + ((c2c_seq & 1u) ? 2u : 0u));
+            const uint8_t ccl_post = static_cast<uint8_t>(ccl_pre + 1u);
+            if (k + 1u < c2c_n_chunks) {
+                c2c_emit_stage(k + 1u);
+            }
+            c2c_gdma_sync(ccl_post);
+            ++c2c_seq;
+            ++c2c_next_k;
+            if (c2c_next_k < c2c_n_chunks) {
+                c2c_kick_cdma(c2c_next_k);
+            }
+            c2c_emit_drain(k);
+        };
+        const size_t c2c_total_slots = large_sw_bks.size() + large_dn_bks.size();
+        size_t c2c_slot_idx = 0u;
+        if (do_overlap_c2c && c2c_n_chunks > 0u) {
+            c2c_emit_stage(0u);
+            c2c_kick_cdma(0u);
+        }
+
         // Stage 2: Barrier-free FusedSwiGLU (cross-bucket zero-bubble for small buckets + cached templates!)
         if (!small_bks.empty()) {
             emit_cb_small_buckets_swiglu_core(st, c, num_cores, cfg, small_bks, cb_sw_tn, *cb_sw_ms);
@@ -6713,6 +6820,12 @@ uint32_t emit_moe_ffn_prefill_4core(
                 }
                 st.append_template(swiglu_tpls[bi]->cores[c], sw_tags_buf, sw_bases_buf);
             }
+            if (do_overlap_c2c && c2c_total_slots > 0u) {
+                ++c2c_slot_idx;
+                const uint32_t target_done = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(c2c_slot_idx) * c2c_n_chunks) / c2c_total_slots);
+                while (c2c_next_k < target_done) c2c_finish_and_advance();
+            }
         }
         if (sh_swiglu_tpl) {
             const uint64_t sh_bases[6] = {
@@ -6784,6 +6897,15 @@ uint32_t emit_moe_ffn_prefill_4core(
                 }
                 st.append_template(down_tpls[bi]->cores[c], dn_tags_buf, dn_bases_buf);
             }
+            if (do_overlap_c2c && c2c_total_slots > 0u) {
+                ++c2c_slot_idx;
+                const uint32_t target_done = static_cast<uint32_t>(
+                    (static_cast<uint64_t>(c2c_slot_idx) * c2c_n_chunks) / c2c_total_slots);
+                while (c2c_next_k < target_done) c2c_finish_and_advance();
+            }
+        }
+        if (do_overlap_c2c) {
+            while (c2c_next_k < c2c_n_chunks) c2c_finish_and_advance();
         }
         if (sh_down_tpl) {
             const uint64_t sh_dn_bases[4] = {
@@ -7097,6 +7219,9 @@ uint32_t emit_moe_ffn_prefill_4core(
         }
         if (finalize_in_workers) {
             st.finalize();
+            if (do_overlap_c2c && cmd_buf.cdma().cmd_count() > 0u && !cmd_buf.cdma().finalized()) {
+                cmd_buf.cdma().finalize();
+            }
             if (on_core_finalized) {
                 on_core_finalized(c, st.bdc_size(), st.gdma_size());
             }

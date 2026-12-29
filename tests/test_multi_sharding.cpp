@@ -653,4 +653,23 @@ TEST_CASE(sharding_uneven_mxfp4_exps_bias_and_attn_sinks_tp2) {
     ASSERT_EQ(aligned_shard_len(64u, 2u, 1u, 1u), 32u);
 }
 
+TEST_CASE(pmoe_tp2_tp4_attention_sharding_and_42l_ple_slice_alignment) {
+    // Parallel Dense+MoE 5:1 SWA/Full topology (SWA kv_heads=8 hd=256, Full kv_heads=2 hd=512 k_eq_v):
+    // TP=2 shards both SWA (8->4) and Full (2->1) KV caches cleanly; TP=4 uses ffn_only for KV=2.
+    const int64_t ne_swa_k[4] = {8 * 256, 4096, 1, 1};
+    const int64_t ne_full_k[4] = {2 * 512, 4096, 1, 1};
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l0", ne_swa_k, 2u, false) == TensorShardKind::KvHeadSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l5", ne_full_k, 2u, false) == TensorShardKind::KvHeadSplit);
+    ASSERT_TRUE(classify_tp_cache_tensor("cache_k_l5", ne_full_k, 4u, true) == TensorShardKind::Replicated);
+
+    // 42L PLE=256 pruned-segment slicing (seg1_end=24 < 42): prefix PLE dim = 24*256 = 6144
+    // must stay 64-aligned (4 cores * 16 lanes) and 256-aligned (K-quant superblock safe).
+    constexpr uint32_t kPleDim = 256u;
+    constexpr uint32_t kSeg1End = 24u;
+    constexpr uint32_t kPrefixPleDim = kSeg1End * kPleDim;
+    ASSERT_EQ(kPrefixPleDim, 6144u);
+    ASSERT_EQ(kPrefixPleDim % 64u, 0u);
+    ASSERT_EQ(kPrefixPleDim % 256u, 0u);
+}
+
 int main() { return test_fw::run_all("multi-chip sharding"); }

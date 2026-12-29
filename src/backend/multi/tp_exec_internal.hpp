@@ -130,6 +130,40 @@ struct TpMoeRankPlan {
     uint32_t n_kv_w_slots = 0;
 };
 
+struct TpPmoeRankPlan {
+    NeuronLayout neuron_layout;
+    MoeScratchLayout moe_scratch;
+    std::vector<RopeMaskLayout> domain_rope_layouts;
+    uint64_t total_rope_bytes = 0;
+    uint64_t off_dense_act = 0;
+    uint64_t off_dense_out = 0;
+    uint64_t off_moe_out = 0;
+    uint64_t off_moe_norm = 0;
+    uint64_t off_router_in = 0;
+    uint64_t total_act_bytes = 0;
+    bool dense_fused_glu = false;
+    bool contiguous_ar_pair = false;
+    uint32_t M = 1;
+    uint32_t max_experts = 0;
+    bool ffn_only = false;
+    bool c2c_prefill = false;
+    bool overlap_dense_c2c = false;
+    uint32_t swa_sub_M = 0;
+    std::vector<uint32_t> swa_sub_r_shifts;
+    std::vector<uint32_t> swa_sub_bkts;
+    std::vector<bool> swa_sub_causal;
+    std::vector<RopeMaskLayout> swa_sub_ropes;
+    int swa_sub_domain = -1;
+    std::vector<uint32_t> prefill_selection;
+    size_t prefill_iota_offset = 0;
+    std::vector<detail::StaticProgram> attn_cmds;
+    std::vector<detail::StaticProgram> post_attn_router_cmds;
+    std::vector<detail::StaticProgram> dense_cmds;
+    std::vector<detail::StaticProgram> combine_cmds;
+    detail::StaticProgram ffn_ar_combine_cmd;
+    std::array<IonBuffer, 2> moe_cdma_ion;
+};
+
 struct TpHeadRankPlan {
     detail::StaticProgram cmd;
     uint32_t M = 0;
@@ -171,6 +205,7 @@ struct MultiTpCache {
     static constexpr size_t kMaxPlans = 24;
     TpPlanCache<TpDenseRankPlan, kMaxPlans> dense_plans;
     TpPlanCache<TpMoeRankPlan, kMaxPlans> moe_plans;
+    TpPlanCache<TpPmoeRankPlan, kMaxPlans> pmoe_plans;
     std::vector<TpHeadRankPlan> head_plans;
     TpCachedGraphEntry graph_cache;
     TpProfileStats prof;

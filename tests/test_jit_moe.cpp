@@ -1736,6 +1736,62 @@ TEST_CASE(tp4_subblock_w5_moe_decode_and_4way_sharded_router) {
     }
 }
 
+TEST_CASE(prefill_overlap_c2c_ar_core3_cdma_and_estimate) {
+    constexpr uint32_t kMaxC2cChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u);
+    for (uint32_t M : {8u, 64u, 512u}) {
+        MoeRoutingParams rp;
+        rp.n_experts = 128u;
+        rp.top_k = 8u;
+        rp.gating_func = MoeGatingFunc::Softmax;
+        rp.normalize_weights = true;
+        std::vector<float> logits(static_cast<size_t>(M) * rp.n_experts, -5.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t k = 0; k < rp.top_k; ++k) {
+                logits[static_cast<size_t>(m) * rp.n_experts + ((m * 3u + k * 7u) % rp.n_experts)] =
+                    3.0f - 0.1f * static_cast<float>(k);
+            }
+        }
+        auto route = moe_route_tokens(logits.data(), M, rp, false, nullptr, 2048u);
+
+        MoeFfnPrefillConfig pc;
+        pc.M = M;
+        pc.hidden_size = 2816u;
+        pc.ffn_exp_size = 384u;
+        pc.group_size = 32u;
+        pc.gate_bits = 4u;
+        pc.up_bits = 4u;
+        pc.down_bits = 4u;
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(384u, 2816u, 128u, 4u, 32u, 0u, pc.gate_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(384u, 2816u, 128u, 4u, 32u, 0u, pc.up_sliced));
+        ASSERT_TRUE(plan_moe_sliced_weight_layout(2816u, 384u, 128u, 4u, 32u, 0u, pc.down_sliced));
+        auto scr = plan_moe_scratch_layout(M, 2816u, 384u, 8u, 0u, /*reuse_input_rows=*/true);
+        pc.offset_packed_in = scr.packed_in;
+        pc.offset_packed_swiglu = scr.packed_swiglu;
+        pc.offset_packed_out = scr.packed_out;
+        pc.fuse_residual_add = false;
+        pc.emit_start_barrier = false;
+        pc.emit_end_barrier = true;
+        pc.overlap_c2c_ar_elems = M * 2816u;
+        pc.overlap_c2c_ar_tag = kTagActNeuron;
+        pc.overlap_c2c_ar_offset = 4096u;
+
+        std::array<size_t, kCoreNum> bdc_cap{}, gdma_cap{};
+        estimate_moe_ffn_prefill_bytes(pc, route, bdc_cap, gdma_cap, kCoreNum);
+
+        MultiCoreCmdBuffer cmd(kCoreNum, 0u);
+        const uint32_t peak = emit_moe_ffn_prefill_4core(cmd, pc, route, /*finalize_in_workers=*/true);
+        ASSERT_TRUE(peak > 0u && peak <= kLaneSize);
+        const uint32_t expected_chunks = div_up(pc.overlap_c2c_ar_elems, kMaxC2cChunkElems);
+        ASSERT_TRUE(cmd.has_cdma());
+        // 10 CDMA cmds per chunk + 1 chain_end emitted by finalize()
+        ASSERT_EQ(cmd.cdma().cmd_count(), expected_chunks * 10u + 1u);
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_TRUE(cmd.core(c).bdc_size() <= bdc_cap[c]);
+            ASSERT_TRUE(cmd.core(c).gdma_size() <= gdma_cap[c]);
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_moe");
 }

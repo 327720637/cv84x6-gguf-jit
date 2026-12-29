@@ -37,6 +37,11 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
                         return l.w_gate && l.w_up && ggml_is_quantized(l.w_gate->type) &&
                                ggml_is_quantized(l.w_up->type);
                     });
+    const uint32_t eff_ple_layers = g.has_gated_ple
+                                        ? ((mreq.ple_n_layers > 0u) ? mreq.ple_n_layers
+                                                                    : static_cast<uint32_t>(g.layers.size()))
+                                        : 0u;
+    const uint32_t eff_ple_total_dim = eff_ple_layers * g.gated_ple_dim;
     NeuronLayout nlayout = plan_neuron_layout(
         mreq.cur_M, g.hidden_size, max_ffn,
         max_n_heads ? max_n_heads : 8u,
@@ -47,21 +52,40 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         /*allocate_gate_up=*/!fused_glu,
         any_sep_attn_gate,
         g.has_gated_ple ? g.gated_ple_dim : 0u,
-        g.has_gated_ple ? static_cast<uint32_t>(g.layers.size()) : 0u,
+        eff_ple_layers,
         /*allocate_shortconv=*/false,
         any_fused_qkv);
 
-    // Pack all domains' RopeMaskLayouts sequentially inside Tag 10
-    plan.domain_rope_layouts.resize(domains.size());
+    // Pack all domains' RopeMaskLayouts sequentially inside Tag 10.
+    // If swa_sub_domain >= 0, append its n_sub sub-chunk layouts at [domains.size() .. domains.size()+n_sub).
+    const bool has_swa_sub = (mreq.swa_sub_domain >= 0) && (mreq.swa_sub_M > 0u) && !mreq.swa_sub_bkts.empty();
+    plan.domain_rope_layouts.resize(domains.size() + (has_swa_sub ? mreq.swa_sub_bkts.size() : 0u));
     uint64_t rope_cursor = 0;
     for (size_t d = 0; d < domains.size(); ++d) {
-        RopeMaskLayout rl = plan_rope_mask_layout(mreq.cur_M, domains[d].rotary_dim, mreq.dom_kv_buckets[d]);
-        rl.cos_off += rope_cursor;
-        rl.sin_off += rope_cursor;
-        rl.mask_off += rope_cursor;
-        if (rl.kv_rows_off) rl.kv_rows_off += rope_cursor;
-        plan.domain_rope_layouts[d] = rl;
-        rope_cursor += align_up_sz(static_cast<size_t>(rl.total_bytes), 4096u);
+        if (has_swa_sub && static_cast<int>(d) == mreq.swa_sub_domain) {
+            for (size_t s = 0; s < mreq.swa_sub_bkts.size(); ++s) {
+                const bool causal_s = (s < mreq.swa_sub_causal.size()) ? mreq.swa_sub_causal[s] : false;
+                RopeMaskLayout rl = plan_rope_mask_layout(mreq.swa_sub_M, domains[d].rotary_dim,
+                                                          mreq.swa_sub_bkts[s], causal_s, 0);
+                rl.cos_off += rope_cursor;
+                rl.sin_off += rope_cursor;
+                rl.mask_off += rope_cursor;
+                if (rl.kv_rows_off) rl.kv_rows_off += rope_cursor;
+                plan.domain_rope_layouts[domains.size() + s] = rl;
+                rope_cursor += align_up_sz(static_cast<size_t>(rl.total_bytes), 4096u);
+            }
+            plan.domain_rope_layouts[d] = plan.domain_rope_layouts[domains.size()];
+        } else {
+            const bool causal_d = (d < mreq.dom_causal.size()) ? mreq.dom_causal[d] : false;
+            RopeMaskLayout rl = plan_rope_mask_layout(mreq.cur_M, domains[d].rotary_dim, mreq.dom_kv_buckets[d],
+                                                      causal_d, 0);
+            rl.cos_off += rope_cursor;
+            rl.sin_off += rope_cursor;
+            rl.mask_off += rope_cursor;
+            if (rl.kv_rows_off) rl.kv_rows_off += rope_cursor;
+            plan.domain_rope_layouts[d] = rl;
+            rope_cursor += align_up_sz(static_cast<size_t>(rl.total_bytes), 4096u);
+        }
     }
     plan.total_rope_bytes = rope_cursor;
     plan.rope_layout = plan.domain_rope_layouts[0];
@@ -69,7 +93,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
     std::vector<const MultiCoreCmdBuffer*> cmd_ptrs;
     MultiCoreCmdBuffer ple_cmd(rt->topology());
     MultiCoreCmdBuffer embd_norm_cmd(rt->topology());
-    if (mreq.layer_begin == 0 && mreq.include_embd_norm && g.has_embd_norm) {
+    if ((mreq.layer_begin == 0 || mreq.ple_prologue_from_norm) && mreq.include_embd_norm && g.has_embd_norm) {
         RmsNormConfig en;
         en.M = mreq.cur_M;
         en.hidden = g.hidden_size;
@@ -77,8 +101,8 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         en.has_weight = false;
         en.tag_input = kTagActNeuron;
         en.tag_output = kTagActNeuron;
-        en.offset_input = nlayout.hidden;
-        en.offset_output = nlayout.hidden;
+        en.offset_input = mreq.ple_prologue_from_norm ? nlayout.norm : nlayout.hidden;
+        en.offset_output = mreq.ple_prologue_from_norm ? nlayout.norm : nlayout.hidden;
         en.emit_end_barrier = true;
         en.barrier_msg_id = 0x18;
         emit_rmsnorm_4core(embd_norm_cmd, en);
@@ -91,11 +115,11 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         pcfg.M = mreq.cur_M;
         pcfg.hidden_size = g.hidden_size;
         pcfg.ple_dim = g.gated_ple_dim;
-        pcfg.n_layers = static_cast<uint32_t>(g.layers.size());
+        pcfg.n_layers = eff_ple_layers;
         pcfg.proj_eps = g.gated_ple_proj_norm_eps;
         pcfg.proj_norm_scale = g.gated_ple_proj_norm_scale;
         pcfg.tag_act = kTagActNeuron;
-        pcfg.offset_hidden = nlayout.hidden;
+        pcfg.offset_hidden = mreq.ple_prologue_from_norm ? nlayout.norm : nlayout.hidden;
         pcfg.offset_ple_tok_embd = nlayout.ple_tok_embd;
         pcfg.offset_ple_inp = nlayout.ple_inp;
         pcfg.tag_norm_w = kTagLayerWeights;
@@ -132,7 +156,18 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
     const size_t layer_cmd_base = cmd_ptrs.size();
     std::vector<std::shared_ptr<DenseLayerTemplate>> pending;
     std::vector<detail::LayerBindings> bindings;
-    bindings.reserve(mreq.layer_end - mreq.layer_begin);
+    bindings.reserve((mreq.layer_end - mreq.layer_begin) * 3u);
+
+    // Guard against the 8192B MULTI_FULLNET coprocessor payload limit (~114 cmd_groups max).
+    size_t swa_sub_layers_cnt = 0;
+    if (has_swa_sub) {
+        for (size_t i = mreq.layer_begin; i < mreq.layer_end; ++i) {
+            if (static_cast<int>(layer_domain[i]) == mreq.swa_sub_domain) ++swa_sub_layers_cnt;
+        }
+    }
+    const size_t projected_groups = cmd_ptrs.size() + (mreq.layer_end - mreq.layer_begin) +
+                                    swa_sub_layers_cnt * 2u + (mreq.include_head ? 1u : 0u);
+    const bool allow_swa_sub_groups = has_swa_sub && (projected_groups <= 108u);
 
     auto bind_any_w = [&](const ggml_tensor* t, uint64_t& ow, uint64_t& oq,
                           uint32_t& bits, uint16_t& sym_zp, uint32_t& gs, uint8_t& out_tag) {
@@ -258,7 +293,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.has_attn_gate_bias = (l.attn_gate_b != nullptr);
         tcfg.has_gated_ple = l.has_gated_ple;
         tcfg.ple_dim = g.gated_ple_dim;
-        tcfg.ple_total_dim = ple_total_dim;
+        tcfg.ple_total_dim = eff_ple_total_dim;
         tcfg.ple_glu_act = l.gated_ple_glu_act;
         tcfg.ple_gate_tag = ple_gate_tag;
         tcfg.ple_proj_tag = ple_proj_tag;
@@ -266,6 +301,7 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.fa_n_streams = mreq.fa_n_streams;
         tcfg.fa_per_token_kv_write = mreq.per_token_write && !l.kv_shared;
         tcfg.fa_per_stream_kv_read = mreq.per_stream_read;
+        tcfg.fa_causal_suffix = (d < mreq.dom_causal.size()) ? mreq.dom_causal[d] : false;
         tcfg.fa_kv_read_stream_stride = (mreq.use_stride_read && dom.n_kv_streams > 1u) ? dom.kv_stream_bytes : 0ULL;
         tcfg.fa_tag_kv_k_read = kDomReadTags[d];
         tcfg.fa_tag_kv_v_read = kDomReadTags[d];
@@ -291,38 +327,182 @@ CachedLlmPlan MultiDomainRequest::build_md_plan(const MultiDomainPlanReq& mreq) 
         tcfg.neuron = nlayout;
         tcfg.rope_mask = plan.domain_rope_layouts[d];
 
-        const MultiCoreCmdBuffer* tmpl_ptr = nullptr;
-        for (const auto& t : pending) {
-            if (t->matches(tcfg, LayerPart::Whole)) {
-                tmpl_ptr = &t->code;
-                break;
-            }
-        }
-        if (!tmpl_ptr) {
-            auto t = std::make_shared<DenseLayerTemplate>();
-            t->cfg = tcfg;
-            t->part = LayerPart::Whole;
-            tmpl_ptr = &t->code;
-            pending.push_back(std::move(t));
-        }
-        cmd_ptrs.push_back(tmpl_ptr);
-
         uint64_t kv_k_off = dom.kv_buf->offset_of(l.k_cache);
         uint64_t kv_v_off = dom.kv_buf->offset_of(l.v_cache);
-        auto lb = detail::LayerBindings::attention(woff, kv_k_off, kv_v_off);
-        if (l.has_gated_ple && ple_gate_tag != kTagLayerWeights) {
-            lb.set(PatchRole::Weight, ple_gate_tag, woff.ple_gate_w, kSlotGatedPleGateProj);
+
+        auto add_part = [&](const TransformerLayerConfig& pcfg, LayerPart part, uint64_t kk_off, uint64_t kv_off) {
+            const MultiCoreCmdBuffer* tmpl_ptr = nullptr;
+            for (const auto& t : pending) {
+                if (t->matches(pcfg, part) &&
+                    t->cfg.M == pcfg.M &&
+                    t->cfg.fa_causal_suffix == pcfg.fa_causal_suffix &&
+                    t->cfg.neuron.q == pcfg.neuron.q &&
+                    t->cfg.neuron.k == pcfg.neuron.k &&
+                    t->cfg.neuron.v == pcfg.neuron.v &&
+                    t->cfg.neuron.attn_out == pcfg.neuron.attn_out &&
+                    t->cfg.fa_kv_write_runs.size() == pcfg.fa_kv_write_runs.size() &&
+                    (pcfg.fa_kv_write_runs.empty() ||
+                     (t->cfg.fa_kv_write_runs[0].tok_start == pcfg.fa_kv_write_runs[0].tok_start &&
+                      t->cfg.fa_kv_write_runs[0].tok_len == pcfg.fa_kv_write_runs[0].tok_len &&
+                      t->cfg.fa_kv_write_runs[0].cell_offset == pcfg.fa_kv_write_runs[0].cell_offset))) {
+                    tmpl_ptr = &t->code;
+                    break;
+                }
+            }
+            if (!tmpl_ptr) {
+                auto t = std::make_shared<DenseLayerTemplate>();
+                t->cfg = pcfg;
+                t->part = part;
+                tmpl_ptr = &t->code;
+                pending.push_back(std::move(t));
+            }
+            cmd_ptrs.push_back(tmpl_ptr);
+
+            auto lb = detail::LayerBindings::attention(woff, kk_off, kv_off);
+            if (l.has_gated_ple && ple_gate_tag != kTagLayerWeights) {
+                lb.set(PatchRole::Weight, ple_gate_tag, woff.ple_gate_w, kSlotGatedPleGateProj);
+            }
+            if (l.has_gated_ple && ple_proj_tag != kTagLayerWeights) {
+                lb.set(PatchRole::Weight, ple_proj_tag, woff.ple_proj_w, kSlotGatedPleProj);
+            }
+            bindings.push_back(std::move(lb));
+        };
+
+        const bool use_swa_sub_layer =
+            allow_swa_sub_groups && static_cast<int>(d) == mreq.swa_sub_domain &&
+            !tcfg.fused_qkv && !tcfg.attn_output_gate;
+        if (use_swa_sub_layer) {
+            // Read Q/K/V weights ONCE at full cur_M, run all sub_M FlashAttention sub-chunks
+            // inside ONE combined cmd_group (only 3 groups/layer -> well under 8192B payload limit!),
+            // then Output+FFN+PLE ONCE at full cur_M!
+            add_part(tcfg, LayerPart::Qkv, kv_k_off, kv_v_off);
+
+            // Deduplicate the combined sub-chunk Attention cmd buffer across identical SWA layers
+            const MultiCoreCmdBuffer* combined_ptr = nullptr;
+            for (const auto& t : pending) {
+                if (t->part == LayerPart::Attention && t->matches(tcfg, LayerPart::Attention)) {
+                    combined_ptr = &t->code;
+                    break;
+                }
+            }
+            if (!combined_ptr) {
+                auto t = std::make_shared<DenseLayerTemplate>();
+                t->cfg = tcfg;
+                t->part = LayerPart::Attention;
+                MultiCoreCmdBuffer acmd(rt->topology());
+                uint16_t amsg = 0x18;
+                auto next_amsg = [&]() -> uint16_t {
+                    uint16_t m = amsg;
+                    amsg = static_cast<uint16_t>(0x18 + ((amsg - 0x18 + 1) & 0x3F));
+                    return m;
+                };
+                const uint64_t q_sub_b = static_cast<uint64_t>(mreq.swa_sub_M) * l.n_heads * l.head_dim * 2ULL;
+                const uint64_t kv_sub_b = static_cast<uint64_t>(mreq.swa_sub_M) * l.n_kv_heads * l.head_dim * 2ULL;
+                const uint64_t hd_b = static_cast<uint64_t>(dom.head_dim) * 2ULL;
+                for (size_t s = 0; s < mreq.swa_sub_bkts.size(); ++s) {
+                    const RopeMaskLayout& srl = plan.domain_rope_layouts[domains.size() + s];
+                    const uint64_t rsh_b = static_cast<uint64_t>(mreq.swa_sub_r_shifts[s]) * hd_b;
+                    GqaAttentionConfig attn;
+                    attn.M = mreq.swa_sub_M;
+                    attn.kv_bucket = mreq.swa_sub_bkts[s];
+                    attn.max_seq = dom.max_seq;
+                    attn.n_heads = l.n_heads;
+                    attn.n_kv_heads = l.n_kv_heads;
+                    attn.head_dim = l.head_dim;
+                    attn.rotary_dim = dom.rotary_dim;
+                    attn.has_rope = l.has_rope;
+                    attn.rope_interleaved = (l.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                    attn.attn_scale = l.attn_scale;
+                    attn.has_qk_norm = (l.q_norm_w != nullptr) && !l.has_full_qk_norm;
+                    attn.has_v_norm = l.has_v_norm;
+                    attn.v_norm_eps = l.v_norm_eps;
+                    attn.skip_kv_write = l.kv_shared;
+                    attn.rms_eps = l.attn_norm_eps;
+                    attn.n_streams = 1u;
+                    attn.per_token_kv_write = false;
+                    attn.causal_suffix = (s < mreq.swa_sub_causal.size()) ? mreq.swa_sub_causal[s] : false;
+                    attn.diagonal_mask = srl.diagonal_mask;
+                    attn.per_stream_kv_read = false;
+                    attn.kv_read_stream_stride = 0ULL;
+                    for (uint32_t st = 0; st < GqaAttentionConfig::kMaxTagStreams; ++st) {
+                        attn.kv_read_tags[st] = kDomReadTags[d];
+                        attn.kv_write_tags[st] = kDomSingleWriteTags[d];
+                    }
+                    if (!l.kv_shared) {
+                        attn.kv_write_runs = {KvWriteRun{
+                            0u, mreq.swa_sub_M,
+                            static_cast<uint32_t>(mreq.swa_k0 + s * mreq.swa_sub_M - mreq.swa_sub_r_shifts[s])}};
+                    }
+                    attn.tag_q = kTagActNeuron;
+                    attn.tag_k = kTagActNeuron;
+                    attn.tag_v = kTagActNeuron;
+                    attn.tag_out = kTagActNeuron;
+                    attn.offset_q = nlayout.q + s * q_sub_b;
+                    attn.offset_k = nlayout.k + s * kv_sub_b;
+                    attn.offset_v = l.k_eq_v ? (nlayout.k + s * kv_sub_b) : (nlayout.v + s * kv_sub_b);
+                    attn.offset_out = nlayout.attn_out + s * q_sub_b;
+                    attn.tag_qk_norm_w = kTagLayerWeights;
+                    attn.offset_q_norm_w = 0ULL;
+                    attn.offset_k_norm_w = 0ULL;
+                    attn.slot_q_norm_w = kSlotQNormW;
+                    attn.slot_k_norm_w = kSlotKNormW;
+                    attn.has_attn_sinks = (l.attn_sinks != nullptr);
+                    attn.tag_attn_sinks = kTagLayerWeights;
+                    attn.offset_attn_sinks = 0ULL;
+                    attn.slot_attn_sinks = kSlotAttnSinks;
+                    attn.tag_kv_k_read = kDomReadTags[d];
+                    attn.tag_kv_v_read = kDomReadTags[d];
+                    attn.tag_kv_k_write = kDomSingleWriteTags[d];
+                    attn.tag_kv_v_write = kDomSingleWriteTags[d];
+                    // Bake rsh_b into the template; LayerBindings::apply adds kv_k_off / kv_v_off!
+                    attn.offset_kv_k_read = rsh_b;
+                    attn.offset_kv_v_read = rsh_b;
+                    attn.offset_kv_k_write = rsh_b;
+                    attn.offset_kv_v_write = rsh_b;
+                    attn.slot_kv_k_read = kSlotKvKRead;
+                    attn.slot_kv_v_read = kSlotKvVRead;
+                    attn.slot_kv_k_write = kSlotKvKWrite;
+                    attn.slot_kv_v_write = kSlotKvVWrite;
+                    attn.tag_rope_mask = kTagRopeMask;
+                    attn.offset_rope_cos = srl.cos_off;
+                    attn.offset_rope_sin = srl.sin_off;
+                    attn.offset_attn_mask = srl.mask_off;
+                    attn.offset_kv_rows = srl.kv_rows_off;
+                    attn.offset_splitk_scratch = nlayout.fa_splitk;
+                    attn.emit_end_barrier = true;
+                    const bool use_splitk = attn.can_shard_splitk(acmd.num_cores());
+                    if (attn.can_shard_queries(acmd.num_cores()) || attn.can_shard_streams(acmd.num_cores()) || use_splitk) {
+                        attn.kv_ready_msg_id = next_amsg();
+                    }
+                    if (use_splitk) {
+                        attn.splitk_ready_msg_id = next_amsg();
+                    }
+                    attn.barrier_msg_id = next_amsg();
+                    emit_gqa_attention_4core(acmd, attn);
+                }
+                acmd.finalize();
+                t->code = std::move(acmd);
+                combined_ptr = &t->code;
+                pending.push_back(std::move(t));
+            }
+            cmd_ptrs.push_back(combined_ptr);
+            auto lb_attn = detail::LayerBindings::attention(woff, kv_k_off, kv_v_off);
+            bindings.push_back(std::move(lb_attn));
+
+            add_part(tcfg, LayerPart::Output, kv_k_off, kv_v_off);
+        } else {
+            add_part(tcfg, LayerPart::Whole, kv_k_off, kv_v_off);
         }
-        if (l.has_gated_ple && ple_proj_tag != kTagLayerWeights) {
-            lb.set(PatchRole::Weight, ple_proj_tag, woff.ple_proj_w, kSlotGatedPleProj);
-        }
-        bindings.push_back(std::move(lb));
     }
 
     g_thread_pool().parallel_for(pending.size(), 1, [&](size_t begin, size_t end) {
         for (size_t i = begin; i < end; ++i) {
+            if (pending[i]->code.core(0).bdc_cmd_count() > 0u ||
+                pending[i]->code.core(0).gdma_cmd_count() > 0u) {
+                continue; // Already built (combined SWA sub-chunk Attention)
+            }
             pending[i]->code = detail::jit_layer_part_4core(
-                pending[i]->cfg, LayerPart::Whole, rt->num_cores(), rt->core_start());
+                pending[i]->cfg, pending[i]->part, rt->num_cores(), rt->core_start());
         }
     });
 
