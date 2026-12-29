@@ -240,6 +240,8 @@ struct SdRuntimeState {
     uint64_t get_or_stage_tail_mask(BareRuntime& rt, uint32_t b_kv, uint32_t tail_valid, bool mmap);
     bool get_or_stage_pe_persistent(BareRuntime& rt, const ggml_tensor* pe_leaf, uint32_t tok_off,
                                     uint32_t S, uint32_t half_d, bool mmap, uint64_t& out_cos_dev_addr);
+    std::shared_ptr<IonBuffer> get_or_alloc_kv_mirror(BareRuntime& rt, const ggml_tensor* base_t,
+                                                      size_t bytes, bool mmap, bool& out_created);
 
     IonBuffer& ensure_act_ion(BareRuntime& rt, size_t need_bytes, bool mmap);
     IonBuffer& ensure_aux_ion(BareRuntime& rt, size_t need_bytes, bool mmap);
@@ -274,9 +276,16 @@ private:
         uint64_t bytes = 0;
     };
 
+    struct KvMirrorEntry {
+        ggml_backend_buffer_t owner_buf = nullptr;
+        std::shared_ptr<IonBuffer> ion;
+        size_t bytes = 0;
+    };
+
     std::mutex weight_mutex;
     std::unordered_map<uint64_t, CachedWeight> weight_cache;
     std::unordered_map<uint64_t, CachedDq2Weight> dq2_weight_cache;
+    std::unordered_map<uint64_t, KvMirrorEntry> kv_mirror_cache;
     std::deque<uint64_t> weight_lru;
     std::unordered_map<ggml_backend_buffer_t, std::vector<WeightArena>> weight_arenas;
     uint64_t weight_cache_bytes = 0;

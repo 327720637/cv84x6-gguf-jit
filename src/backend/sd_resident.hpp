@@ -58,6 +58,12 @@ public:
     // Must be called BEFORE reading a tensor on host CPU (materializes any overlapping dirty entry).
     void prepare_cpu_read(const ggml_tensor* t);
 
+    // Must be called BEFORE reading a tensor directly from its CV84X6 ION buffer on NPU.
+    void prepare_device_ion_read(const ggml_tensor* t);
+
+    // Must be called AFTER NPU writes directly into an external CV84X6 ION buffer (e.g. CPY).
+    void on_direct_device_write(const ggml_tensor* dst_base, uint64_t byte_off, uint64_t byte_len);
+
     // Must be called BEFORE executing any CPU fallback node:
     // syncs in-flight NPU work and materializes any dirty resident input read by `node`.
     void before_cpu_fallback(const ggml_tensor* node);
@@ -139,6 +145,7 @@ private:
     std::unordered_map<const ggml_tensor*, uint8_t> is_sink_;
     std::unordered_map<const ggml_tensor*, ResidentEntry> by_tensor_;
     std::vector<FreeBlock> free_blocks_;
+    std::vector<GgmlRange> direct_device_dirty_;
     uint64_t resident_cursor_ = 0;
     uint64_t inflight_tail_hi_ = 0;
     uint64_t aux_cursor_ = 0;

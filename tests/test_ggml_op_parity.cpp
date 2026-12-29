@@ -352,7 +352,7 @@ void copies(Suite& s) {
         return y;
     });
     s.reject("unimplemented DIAG", [](Fixture& f) { return ggml_diag(f.ctx, f.f32({2, 3})); });
-    s.reject("unimplemented UNARY", [](Fixture& f) { return ggml_floor(f.ctx, f.f32({2.5f, -3.5f})); });
+    s.reject("unimplemented UNARY", [](Fixture& f) { return ggml_ceil(f.ctx, f.f32({2.5f, -3.5f})); });
     s.reject("unimplemented GLU", [](Fixture& f) {
         return ggml_reglu_split(f.ctx, f.f32({2, 3}), f.f32({4, 5}));
     });
@@ -362,11 +362,14 @@ void elementwise(Suite& s) {
     for (auto op : {GGML_UNARY_OP_SILU, GGML_UNARY_OP_SIGMOID, GGML_UNARY_OP_SOFTPLUS, GGML_UNARY_OP_GELU,
                     GGML_UNARY_OP_GELU_ERF, GGML_UNARY_OP_GELU_QUICK, GGML_UNARY_OP_STEP, GGML_UNARY_OP_TANH,
                     GGML_UNARY_OP_ABS, GGML_UNARY_OP_SGN, GGML_UNARY_OP_RELU, GGML_UNARY_OP_ELU,
-                    GGML_UNARY_OP_NEG, GGML_UNARY_OP_EXP}) {
+                    GGML_UNARY_OP_NEG, GGML_UNARY_OP_EXP, GGML_UNARY_OP_FLOOR}) {
         s.check(ggml_unary_op_name(op), [=](Fixture& f) {
-            return ggml_unary(f.ctx, f.f32({-30, -2, -0.25f, 0, 0.5f, 3, 24}), op);
+            return ggml_unary(f.ctx, f.f32({-30, -2.5f, -0.25f, 0, 0.5f, 3.7f, 24}), op);
         });
     }
+    s.check("PAD_REFLECT_1D", [](Fixture& f) {
+        return ggml_pad_reflect_1d(f.ctx, f.values(GGML_TYPE_F32, 13, 3, 2, 1, 7), 4, 5);
+    });
     s.check("COS", [](Fixture& f) { return ggml_cos(f.ctx, f.values(GGML_TYPE_F32, 13, 2)); });
     s.check("SIN", [](Fixture& f) { return ggml_sin(f.ctx, f.values(GGML_TYPE_F32, 13, 2, 1, 1, 3)); });
     s.check("SQR", [](Fixture& f) { return ggml_sqr(f.ctx, f.values(GGML_TYPE_F32, 13, 2, 1, 1, 5)); });

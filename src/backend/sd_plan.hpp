@@ -59,6 +59,16 @@ struct SdGraphSegment {
         Activation1D,             // 4-core LMEM-fused anti-aliased Activation1D (up2x + SnakeBeta1D + down2x)
         // P2 3D Video VAE NPU primitive (zero CPU IM2COL_3D/MUL_MAT)
         FusedConv3D,              // 4-core NPU 3D Causal/Standard Conv (temporal slice Conv2D + in-LMEM accumulation)
+        // P2 4D strided GDMA CONT / direct ION CPY primitive
+        DirectCopy4D,             // 4-core NPU 4D strided CONT or direct ION F32/BF16 CPY
+    };
+
+    struct Strided4dViewSpec {
+        const ggml_tensor* base = nullptr;
+        uint32_t ne[4] = {1, 1, 1, 1};
+        uint32_t stride[4] = {1, 1, 1, 1}; // element strides (stride[0] == 1)
+        uint64_t elem_off = 0;             // element offset from base
+        bool valid = false;
     };
 
     struct BatchBranchSpec {
@@ -139,9 +149,14 @@ struct SdGraphSegment {
     const ggml_tensor* attn_p_rel = nullptr;            // Optional [H, 2*S-1, 1] F32 projected relative position embeddings
     const ggml_tensor* attn_pos_u = nullptr;            // Optional [D, H_q] F32 content bias
     const ggml_tensor* attn_pos_v = nullptr;            // Optional [D, H_q] F32 position bias
+    bool attn_relpos_shift = true;                      // RelPosSelfAttn: true when Tp == 2*S_kv-1 (rel_shift), false when Tp == S_kv
     float attn_scale = 0.0f;
     bool attn_direct_token_major = false; // Q/K/V already [B, S, H, D] token-major
     bool attn_v_is_token_major = false;   // Raw head-major Q/K, but V already [B, S_kv, H_kv, D] token-major
+    const ggml_tensor* attn_kv_k_cache = nullptr; // Persistent F16 token-major K cache [max_T * H]
+    const ggml_tensor* attn_kv_v_cache = nullptr; // Persistent F16 channel-major V cache [max_T, H]
+    uint32_t attn_kv_write_pos = 0;       // Token offset t_write for Kcur/Vcur append
+    uint32_t attn_kv_max_tokens = 0;      // Cache capacity max_T
     uint32_t attn_batch = 1;
     uint32_t attn_n_heads = 0;
     uint32_t attn_n_kv_heads = 0;
@@ -246,6 +261,13 @@ struct SdGraphSegment {
     uint64_t concat_a_elem_off = 0;
     uint32_t concat_b_stride = 0;
     uint64_t concat_b_elem_off = 0;
+    Strided4dViewSpec concat_a_4d;
+    Strided4dViewSpec concat_b_4d;
+
+    // DirectCopy4D (4D strided CONT or direct ION CPY)
+    Strided4dViewSpec copy_src_4d;
+    Strided4dViewSpec copy_dst_4d;
+    bool copy_is_cpy = false;
 
     // FusedLinearResidual
     const ggml_tensor* lin_residual = nullptr;
@@ -309,6 +331,7 @@ struct SdGraphSegment {
         const ggml_tensor* cond_in = nullptr;
         const ggml_tensor* ada_w = nullptr;
         const ggml_tensor* ada_b = nullptr;
+        const ggml_tensor* ada_precomputed = nullptr; // Static precomputed [N_ada, 1, B] F32 when !(flags & COMPUTE)
         bool norm1_rms = false, norm2_rms = false, norm3_rms = false;
         float norm1_eps = 1e-6f, norm2_eps = 1e-6f, norm3_eps = 1e-6f;
         const ggml_tensor* norm1_w = nullptr; const ggml_tensor* norm1_b = nullptr;
@@ -318,6 +341,7 @@ struct SdGraphSegment {
         uint32_t conv_shift_idx = 6, conv_scale_idx = 7, conv_gate_idx = 8;
         uint32_t mlp_shift_idx = 3, mlp_scale_idx = 4, mlp_gate_idx = 5;
         bool msa_gate_tanh = false, conv_gate_tanh = false, mlp_gate_tanh = false;
+        const ggml_tensor* w_qkv = nullptr; const ggml_tensor* b_qkv = nullptr; // Optional fused [H, 3*H] QKV
         const ggml_tensor* w_q = nullptr; const ggml_tensor* b_q = nullptr;
         const ggml_tensor* w_k = nullptr; const ggml_tensor* b_k = nullptr;
         const ggml_tensor* w_v = nullptr; const ggml_tensor* b_v = nullptr;
@@ -326,6 +350,18 @@ struct SdGraphSegment {
         const ggml_tensor* q_norm_w = nullptr; const ggml_tensor* q_norm_b = nullptr;
         const ggml_tensor* k_norm_w = nullptr; const ggml_tensor* k_norm_b = nullptr;
         const ggml_tensor* w_proj = nullptr; const ggml_tensor* b_proj = nullptr;
+        // Optional streaming external KV attention cache (direct ION F32 read & writeback)
+        struct AttCacheWrite {
+            bool is_v = false;
+            uint32_t src_t_off = 0;
+            uint32_t frames = 0;
+            Strided4dViewSpec dst; // [D, frames, H_q, B] in external ION F32
+        };
+        bool has_att_cache = false;
+        uint32_t att_t_cache = 0;
+        Strided4dViewSpec att_k_in; // [D, t_cache, H_q, B] in external ION F32
+        Strided4dViewSpec att_v_in; // [D, H_q, t_cache, B] (permuted) in external ION F32
+        std::vector<AttCacheWrite> att_writes;
         bool has_conv = false;
         uint32_t conv_k = 3, conv_pad_l = 2, conv_pad_r = 0;
         const ggml_tensor* conv1_w = nullptr; const ggml_tensor* conv1_b = nullptr;
@@ -333,6 +369,13 @@ struct SdGraphSegment {
         float conv_norm_eps = 1e-5f;
         const ggml_tensor* conv_norm_w = nullptr; const ggml_tensor* conv_norm_b = nullptr;
         const ggml_tensor* conv2_w = nullptr; const ggml_tensor* conv2_b = nullptr;
+        // Optional streaming external causal-conv cache (direct ION F32 read & writeback)
+        bool has_cnn_cache = false;
+        uint32_t cnn_pad = 0;
+        Strided4dViewSpec cnn_c1_in; // [H, pad, B, 1] in external ION F32
+        Strided4dViewSpec cnn_c2_in; // [H, pad, B, 1] in external ION F32
+        bool has_cnn_write = false;
+        Strided4dViewSpec cnn_dst;   // [2*H, pad, B, 1] in external ION F32
         const ggml_tensor* fc1_w = nullptr; const ggml_tensor* fc1_b = nullptr;
         UnaryActKind mlp_act = UnaryActKind::GeluTanh;
         const ggml_tensor* fc2_w = nullptr; const ggml_tensor* fc2_b = nullptr;

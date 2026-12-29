@@ -5413,6 +5413,230 @@ TEST_CASE(graph_match_swa_full_sinks_swiglu_oai_moe_bias) {
     }
 }
 
+TEST_CASE(gdn_3d_state_and_pre_norm_output_crop_matching_and_fallback) {
+    // 1. Matcher test: 3D GDN state [d*d*H, K, B, 1] (op_params[0] = 0) + trailing RESHAPE_2D
+    //    on linear_attn_out + pre-output_norm GET_ROWS(cur, inp_out_ids).
+    auto build_3d_gdn_llm = [](int64_t K_snaps, int64_t n_out, MatchedLlmGraph& out,
+                               ggml_tensor*& out_ids_ptr) -> bool {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const int64_t H = 512, FFN = 512, V = 512, M = 4;
+        const int64_t d = 128, nk = 2, nv = 4, conv_k = 4;
+        const int64_t v_dim = d * nv;
+        const int64_t qkv_dim = d * nk * 2 + v_dim;
+        const int64_t s_row = d * d * nv;
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_tensor* inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* r_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, qkv_dim * (conv_k - 1), 1);
+        ggml_tensor* s_l = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, s_row * K_snaps, 1);
+
+        ggml_tensor* an = ggml_mul(ctx, ggml_rms_norm(ctx, inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* qkv = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, qkv_dim), an);
+        ggml_tensor* z = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, v_dim), an);
+        ggml_tensor* alpha = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, nv), an);
+        ggml_tensor* beta_lin = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, nv), an);
+
+        ggml_tensor* conv_state = ggml_view_3d(ctx, r_l, conv_k - 1, qkv_dim, 1,
+                                               sizeof(float) * (conv_k - 1), r_l->nb[1], 0);
+        ggml_tensor* qkv_3d = ggml_permute(ctx, ggml_reshape_3d(ctx, qkv, qkv_dim, M, 1), 1, 0, 2, 3);
+        ggml_tensor* conv_in = ggml_concat(ctx, conv_state, ggml_cont(ctx, qkv_3d), 0);
+        ggml_tensor* new_conv = ggml_view_3d(ctx, conv_in, conv_k - 1, qkv_dim, 1,
+                                             conv_in->nb[1], conv_in->nb[2], sizeof(float) * M);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_conv, conv_state));
+
+        ggml_tensor* conv_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, conv_k, qkv_dim);
+        ggml_tensor* conv_out = ggml_silu(ctx, ggml_ssm_conv(ctx, conv_in, conv_w));
+        ggml_tensor* q_s = ggml_l2_norm(ctx, ggml_view_4d(ctx, conv_out, d, nk, M, 1,
+                                                          sizeof(float) * d, conv_out->nb[1], conv_out->nb[2], 0), 1e-6f);
+        ggml_tensor* k_s = ggml_l2_norm(ctx, ggml_view_4d(ctx, conv_out, d, nk, M, 1,
+                                                          sizeof(float) * d, conv_out->nb[1], conv_out->nb[2],
+                                                          sizeof(float) * nk * d), 1e-6f);
+        ggml_tensor* v_s = ggml_view_4d(ctx, conv_out, d, nv, M, 1,
+                                        sizeof(float) * d, conv_out->nb[1], conv_out->nb[2],
+                                        sizeof(float) * 2 * nk * d);
+        ggml_tensor* dt_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nv);
+        ggml_tensor* ssm_a = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nv);
+        ggml_tensor* g = ggml_reshape_4d(ctx, ggml_mul(ctx, ggml_softplus(ctx, ggml_add(ctx, alpha, dt_b)), ssm_a),
+                                         1, nv, M, 1);
+        ggml_tensor* beta = ggml_reshape_4d(ctx, ggml_sigmoid(ctx, beta_lin), 1, nv, M, 1);
+
+        // 3D snapshot state [d*d*H, K, B, 1] with op_params[0] = 0
+        ggml_tensor* s_state = ggml_view_3d(ctx, s_l, s_row, K_snaps, 1,
+                                            sizeof(float) * s_row, s_l->nb[1], 0);
+        ggml_tensor* gdn_out = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, v_dim * M + s_row * K_snaps);
+        gdn_out->op = GGML_OP_GATED_DELTA_NET;
+        gdn_out->src[0] = q_s;
+        gdn_out->src[1] = k_s;
+        gdn_out->src[2] = v_s;
+        gdn_out->src[3] = g;
+        gdn_out->src[4] = beta;
+        gdn_out->src[5] = s_state;
+        const int32_t zero_param = 0;
+        std::memcpy(gdn_out->op_params, &zero_param, sizeof(zero_param));
+
+        ggml_tensor* attn = ggml_view_4d(ctx, gdn_out, d, nv, M, 1,
+                                         sizeof(float) * d, sizeof(float) * v_dim, sizeof(float) * v_dim * M, 0);
+        ggml_tensor* new_s = ggml_view_3d(ctx, gdn_out, s_row, K_snaps, 1,
+                                          sizeof(float) * s_row, sizeof(float) * s_row * K_snaps,
+                                          sizeof(float) * v_dim * M);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx, new_s, s_state));
+
+        ggml_tensor* norm = ggml_mul(ctx, ggml_rms_norm(ctx, attn, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, d));
+        ggml_tensor* act = ggml_silu(ctx, ggml_reshape_4d(ctx, z, d, nv, M, 1));
+        ggml_tensor* gated = ggml_reshape_3d(ctx, ggml_mul(ctx, norm, act), v_dim, M, 1);
+        ggml_tensor* ssm_o = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, v_dim, H), gated);
+        // Trailing reshape_2d on linear_attn_out (as in ggml 0.13.1 hybrid graphs)
+        ssm_o = ggml_reshape_2d(ctx, ssm_o, H, M);
+
+        ggml_tensor* ffn_inp = ggml_add(ctx, ssm_o, inp);
+        ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, ffn_inp, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* ffn_act = ggml_swiglu_split(ctx,
+                                                 ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN), fn),
+                                                 ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN), fn));
+        ggml_tensor* inpL = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, FFN, H), ffn_act), ffn_inp);
+
+        // Pre-output_norm row selection: GET_ROWS(inpL, inp_out_ids) -> output_norm -> lm_head
+        ggml_tensor* ids_base = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, std::max<int64_t>(1, n_out));
+        ggml_tensor* out_ids = (n_out == 0) ? ggml_view_1d(ctx, ids_base, 0, 0) : ids_base;
+        out_ids_ptr = out_ids;
+        ggml_tensor* cropped = ggml_get_rows(ctx, inpL, out_ids);
+        ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, cropped, 1e-6f),
+                                         ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, H, V), out_norm);
+        ggml_build_forward_expand(gf, logits);
+
+        const bool ok = match_transformer_llm_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    MatchedLlmGraph m_k1, m_k1_zero, m_k2;
+    ggml_tensor *ids1 = nullptr, *ids0 = nullptr, *ids2 = nullptr;
+    ASSERT_TRUE(build_3d_gdn_llm(1, 1, m_k1, ids1));
+    ASSERT_EQ(m_k1.layers.size(), 1u);
+    ASSERT_TRUE(m_k1.layers[0].is_gdn);
+    ASSERT_TRUE(m_k1.inp_out_ids == ids1);
+    ASSERT_TRUE(m_k1.inp_prune_keep == nullptr);
+    ASSERT_EQ(m_k1.n_outputs, 1u);
+
+    ASSERT_TRUE(build_3d_gdn_llm(1, 0, m_k1_zero, ids0));
+    ASSERT_EQ(m_k1_zero.layers.size(), 1u);
+    ASSERT_TRUE(m_k1_zero.inp_out_ids == ids0);
+    ASSERT_TRUE(m_k1_zero.inp_prune_keep == nullptr);
+    ASSERT_EQ(m_k1_zero.n_outputs, 0u);
+
+    ASSERT_TRUE(!build_3d_gdn_llm(2, 1, m_k2, ids2));
+
+    // 2. Backend supports_op & numerical fallback parity for 3D GDN (K=2, B=2)
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    if (!dev && !g_plugin_path.empty()) {
+        ggml_backend_load(g_plugin_path.c_str());
+        dev = ggml_backend_dev_by_name("CV84X6");
+    }
+    ASSERT_TRUE(dev != nullptr);
+    ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+    ASSERT_TRUE(be != nullptr);
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const int64_t d = 128, H = 2, T = 3, B = 2, K = 2;
+        const int64_t s_row = d * d * H;
+        ggml_tensor* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, 1, T, B);
+        ggml_tensor* k = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, 1, T, B);
+        ggml_tensor* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, d, H, T, B);
+        ggml_tensor* g = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, B);
+        ggml_tensor* beta = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 1, H, T, B);
+        ggml_tensor* st = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, s_row, K, B);
+
+        ggml_tensor* out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, d * H, (T + K * d) * B);
+        out->op = GGML_OP_GATED_DELTA_NET;
+        out->src[0] = q;
+        out->src[1] = k;
+        out->src[2] = v;
+        out->src[3] = g;
+        out->src[4] = beta;
+        out->src[5] = st;
+        const int32_t zero_param = 0;
+        std::memcpy(out->op_params, &zero_param, sizeof(zero_param));
+        ASSERT_TRUE(ggml_backend_dev_supports_op(dev, out));
+
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, be);
+        ASSERT_TRUE(buf != nullptr);
+        auto fill_det = [](ggml_tensor* t, int seed, float scale) {
+            std::vector<float> vals(static_cast<size_t>(ggml_nelements(t)));
+            for (size_t i = 0; i < vals.size(); ++i) {
+                vals[i] = std::sin(static_cast<float>((i + 1) * seed) * 0.17f) * scale;
+            }
+            ggml_backend_tensor_set(t, vals.data(), 0, vals.size() * sizeof(float));
+            return vals;
+        };
+        auto qv = fill_det(q, 3, 0.1f);
+        auto kv = fill_det(k, 5, 0.1f);
+        auto vv = fill_det(v, 7, 0.2f);
+        auto gv = fill_det(g, 11, -0.05f);
+        auto bv = fill_det(beta, 13, 0.25f);
+        for (float& x : bv) x = std::fabs(x) + 0.1f;
+        ggml_backend_tensor_set(beta, bv.data(), 0, bv.size() * sizeof(float));
+        auto sv = fill_det(st, 17, 0.05f);
+
+        ggml_cgraph* gf = ggml_new_graph(ctx);
+        ggml_build_forward_expand(gf, out);
+        ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+
+        std::vector<float> got(static_cast<size_t>(ggml_nelements(out)), 0.0f);
+        ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+
+        // Exact scalar reference for 3D GDN (K=2 snapshots = last 2 tokens in chronological order)
+        std::vector<float> ref(got.size(), 0.0f);
+        const float scale = 1.0f / std::sqrt(static_cast<float>(d));
+        const size_t attn_elems = static_cast<size_t>(d * H * T * B);
+        const size_t snap_elems = static_cast<size_t>(s_row * B);
+        for (int64_t b_i = 0; b_i < B; ++b_i) {
+            for (int64_t h_i = 0; h_i < H; ++h_i) {
+                std::vector<float> sw(static_cast<size_t>(d * d));
+                std::memcpy(sw.data(),
+                            sv.data() + static_cast<size_t>(b_i * s_row * K + h_i * d * d),
+                            sw.size() * sizeof(float));
+                for (int64_t t_i = 0; t_i < T; ++t_i) {
+                    const float* qd = qv.data() + static_cast<size_t>((b_i * T + t_i) * d);
+                    const float* kd = kv.data() + static_cast<size_t>((b_i * T + t_i) * d);
+                    const float* vd = vv.data() + static_cast<size_t>(((b_i * T + t_i) * H + h_i) * d);
+                    const float eg = std::exp(gv[static_cast<size_t>((b_i * T + t_i) * H + h_i)]);
+                    const float bval = bv[static_cast<size_t>((b_i * T + t_i) * H + h_i)];
+                    for (float& x : sw) x *= eg;
+                    for (int64_t j = 0; j < d; ++j) {
+                        float sum = 0.0f;
+                        for (int64_t i = 0; i < d; ++i) sum += sw[static_cast<size_t>(j * d + i)] * kd[i];
+                        const float dj = (vd[j] - sum) * bval;
+                        for (int64_t i = 0; i < d; ++i) sw[static_cast<size_t>(j * d + i)] += dj * kd[i];
+                    }
+                    float* ao = ref.data() + static_cast<size_t>(((b_i * T + t_i) * H + h_i) * d);
+                    for (int64_t j = 0; j < d; ++j) {
+                        float sum = 0.0f;
+                        for (int64_t i = 0; i < d; ++i) sum += sw[static_cast<size_t>(j * d + i)] * qd[i];
+                        ao[j] = sum * scale;
+                    }
+                    const int64_t slot = t_i - (T - K);
+                    if (slot >= 0 && slot < K) {
+                        std::memcpy(ref.data() + attn_elems + static_cast<size_t>(slot) * snap_elems +
+                                        static_cast<size_t>((b_i * H + h_i) * d * d),
+                                    sw.data(), sw.size() * sizeof(float));
+                    }
+                }
+            }
+        }
+        float max_diff = 0.0f;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(ref[i] - got[i]));
+        }
+        ASSERT_TRUE(max_diff < 1e-4f);
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+    }
+    ggml_backend_free(be);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

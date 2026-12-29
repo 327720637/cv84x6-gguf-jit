@@ -24,8 +24,21 @@ bool SegmentPlanner::index_graph() {
     uses[ggml_graph_node(cgraph, n_nodes - 1)]++;
 
     bool has_sd_op = false;
+    n_weight_mm = 0;
     for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* n = ggml_graph_node(cgraph, i);
+        if ((n->op == GGML_OP_MUL_MAT
+#ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
+             || n->op == GGML_OP_MUL_MAT_PACK4
+#endif
+             ) && n->src[0] && n->src[1]) {
+            const ggml_tensor* wl = peel_reshape_view(n->src[0]);
+            if (wl && wl->op == GGML_OP_NONE && is_static_weight_buf(wl->buffer)) {
+                ++n_weight_mm;
+                has_sd_op = true;
+            }
+        }
+        if (has_sd_op) continue;
         if (n->op == GGML_OP_GROUP_NORM || n->op == GGML_OP_CONV_2D || n->op == GGML_OP_IM2COL ||
 #ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
             n->op == GGML_OP_IM2COL_FAST_1D ||
@@ -35,16 +48,6 @@ bool SegmentPlanner::index_graph() {
             n->op == GGML_OP_FLASH_ATTN_EXT || n->op == GGML_OP_SOFT_MAX ||
             ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && ggml_nrows(n) >= 4 && n->ne[0] >= 64)) {
             has_sd_op = true;
-            break;
-        }
-        if ((n->op == GGML_OP_MUL_MAT
-#ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
-             || n->op == GGML_OP_MUL_MAT_PACK4
-#endif
-             ) && n->src[0] && n->src[1] &&
-            n->src[0]->op == GGML_OP_NONE && is_static_weight_buf(n->src[0]->buffer)) {
-            has_sd_op = true;
-            break;
         }
     }
     return has_sd_op;
@@ -161,6 +164,8 @@ bool SegmentPlanner::has_deferral_hazard(
     }
     return false;
 }
+
+static bool try_parse_4d_strided_view(const ggml_tensor* t, SdGraphSegment::Strided4dViewSpec& out);
 
 bool SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
     std::sort(owned.begin(), owned.end());
@@ -613,6 +618,7 @@ void SegmentPlanner::match_activation_or_snake_1d(int i, const ggml_tensor* sin_
     const ggml_tensor* alpha_leaf = nullptr;
     bool exp_params = false;
     std::vector<int> a_rep_owned;
+    int a_shared_reshape_idx = -1;
     {
         const ggml_tensor* p = a_bcast;
         int pidx = -1;
@@ -620,8 +626,10 @@ void SegmentPlanner::match_activation_or_snake_1d(int i, const ggml_tensor* sin_
             if (is_unclaimed_node(p, pidx) && use_count(p) <= 2) a_rep_owned.push_back(pidx);
             p = p->src[0];
         }
-        if (is_unclaimed_node(p, pidx) && p->op == GGML_OP_RESHAPE && use_count(p) == 1 && p->src[0]) {
-            (a_is_repeated ? a_rep_owned : snake_owned).push_back(pidx);
+        if (is_unclaimed_node(p, pidx) && p->op == GGML_OP_RESHAPE && p->src[0] &&
+            (use_count(p) == 1 || (!a_is_repeated && p == a_bcast && use_count(p) == 2))) {
+            if (use_count(p) == 1) (a_is_repeated ? a_rep_owned : snake_owned).push_back(pidx);
+            else a_shared_reshape_idx = pidx;
             p = p->src[0];
         }
         if (is_unclaimed_node(p, pidx) && p->op == GGML_OP_UNARY &&
@@ -662,6 +670,7 @@ void SegmentPlanner::match_activation_or_snake_1d(int i, const ggml_tensor* sin_
             snake_owned.push_back(den_idx);
             eps_val = op_param_f32(den, 1);
             beta_leaf = alpha_leaf;
+            if (a_shared_reshape_idx >= 0) snake_owned.push_back(a_shared_reshape_idx);
             if (a_is_repeated && use_count(a_bcast) == 2) {
                 snake_owned.insert(snake_owned.end(), a_rep_owned.begin(), a_rep_owned.end());
             }
@@ -1303,12 +1312,18 @@ void SegmentPlanner::match_activation_or_snake_1d(int i, const ggml_tensor* sin_
 
     if (sin_n->ne[2] == 1 && (try_match_activation_1d() || try_match_bigvgan_activation_1d())) return;
 
-    // Fallback: standalone Snake1D / SnakeBeta1D on NPU
-    if (!ggml_is_contiguous(x_mid)) return;
+    // Fallback: standalone Snake1D / SnakeBeta1D on NPU (supports contiguous & 4D strided views)
+    SdGraphSegment::Strided4dViewSpec snake_s4;
+    const ggml_tensor* snake_in = x_mid;
+    if (!ggml_is_contiguous(snake_in)) {
+        if (!try_parse_4d_strided_view(snake_in, snake_s4)) return;
+        snake_in = snake_s4.base;
+    }
     SdGraphSegment seg;
     seg.kind = SdGraphSegment::Kind::Snake1D;
-    seg.input = x_mid;
+    seg.input = snake_in;
     seg.output = snake_out;
+    seg.copy_src_4d = snake_s4;
     seg.snake_alpha = alpha_leaf;
     seg.snake_beta = beta_leaf;
     seg.snake_exp_params = exp_params;
@@ -1345,7 +1360,80 @@ void SegmentPlanner::match_conv(int i, const ggml_tensor* n) {
             const bool is_static_w = (w_root && w_root->op == GGML_OP_NONE &&
                                       is_static_weight_buf(w_root->buffer) && ggml_is_contiguous(w));
             const int r_i2c_idx = find_single_consumer(n, i);
-            if (r_i2c_idx < 0 || ggml_graph_node(cgraph, r_i2c_idx)->op != GGML_OP_RESHAPE) return;
+            if (r_i2c_idx < 0) return;
+            // Expanded broadcast-dot 1D conv form:
+            //   IM2COL(w, x) -> REPEAT_4D([K*IC, OL, OC, 1]) -> MUL(expanded, RESHAPE_4D(w, K*IC, 1, OC, 1))
+            //   -> SUM_ROWS([1, OL, OC, 1]) -> RESHAPE_3D([OL, OC, 1]) [+ ADD(bias)]
+            if (is_static_w && N == 1u && ggml_is_contiguous(x) &&
+                ggml_graph_node(cgraph, r_i2c_idx)->op == GGML_OP_REPEAT) {
+                const ggml_tensor* rep = ggml_graph_node(cgraph, r_i2c_idx);
+                if (rep->ne[0] == static_cast<int64_t>(K * IC) && rep->ne[1] == static_cast<int64_t>(OL) &&
+                    rep->ne[2] == static_cast<int64_t>(OC) && rep->ne[3] == 1) {
+                    const int mul_idx = find_single_consumer(rep, r_i2c_idx);
+                    const ggml_tensor* mul_n = (mul_idx >= 0) ? ggml_graph_node(cgraph, mul_idx) : nullptr;
+                    if (mul_n && mul_n->op == GGML_OP_MUL && (mul_n->src[0] == rep || mul_n->src[1] == rep)) {
+                        const ggml_tensor* w4 = (mul_n->src[0] == rep) ? mul_n->src[1] : mul_n->src[0];
+                        if (w4 && peel_reshape_view(w4) == w_root &&
+                            w4->ne[0] == static_cast<int64_t>(K * IC) && w4->ne[1] == 1 &&
+                            w4->ne[2] == static_cast<int64_t>(OC) && w4->ne[3] == 1) {
+                            const int sr_idx = find_single_consumer(mul_n, mul_idx);
+                            const ggml_tensor* sr_n = (sr_idx >= 0) ? ggml_graph_node(cgraph, sr_idx) : nullptr;
+                            if (sr_n && sr_n->op == GGML_OP_SUM_ROWS && sr_n->src[0] == mul_n) {
+                                const int out_r_idx = find_single_consumer(sr_n, sr_idx);
+                                const ggml_tensor* out_r = (out_r_idx >= 0) ? ggml_graph_node(cgraph, out_r_idx) : nullptr;
+                                if (out_r && out_r->op == GGML_OP_RESHAPE && out_r->src[0] == sr_n &&
+                                    out_r->ne[0] == static_cast<int64_t>(OL) && out_r->ne[1] == static_cast<int64_t>(OC) &&
+                                    out_r->ne[2] == 1 && out_r->ne[3] == 1) {
+                                    std::vector<int> owned1d{i, r_i2c_idx, mul_idx, sr_idx, out_r_idx};
+                                    int w4_idx = -1;
+                                    if (is_unclaimed_node(w4, w4_idx) && uses[w4] == 1) owned1d.push_back(w4_idx);
+                                    const ggml_tensor* c_cur = out_r;
+                                    int c_cur_idx = out_r_idx;
+                                    const ggml_tensor* c_bias = nullptr;
+                                    const int badd_idx = find_single_consumer(c_cur, c_cur_idx);
+                                    if (badd_idx >= 0) {
+                                        const ggml_tensor* badd = ggml_graph_node(cgraph, badd_idx);
+                                        if (badd->op == GGML_OP_ADD && (badd->src[0] == c_cur || badd->src[1] == c_cur)) {
+                                            const ggml_tensor* bo = (badd->src[0] == c_cur) ? badd->src[1] : badd->src[0];
+                                            if (bo && bo->type == GGML_TYPE_F32 && bo->ne[0] == 1 &&
+                                                bo->ne[1] == static_cast<int64_t>(OC) && bo->ne[2] == 1 && bo->ne[3] == 1) {
+                                                std::vector<int> b_owned;
+                                                const ggml_tensor* bp = bo;
+                                                for (int d = 0; d < 3 && bp; ++d) {
+                                                    int pidx = -1;
+                                                    if ((bp->op == GGML_OP_CONT || bp->op == GGML_OP_RESHAPE || bp->op == GGML_OP_VIEW) && bp->src[0]) {
+                                                        if (is_unclaimed_node(bp, pidx) && uses[bp] == 1) b_owned.push_back(pidx);
+                                                        bp = bp->src[0];
+                                                    } else break;
+                                                }
+                                                if (bp && bp->op == GGML_OP_NONE && is_static_weight_buf(bp->buffer) &&
+                                                    ggml_nelements(bp) == static_cast<int64_t>(OC)) {
+                                                    c_bias = bp;
+                                                    owned1d.insert(owned1d.end(), b_owned.begin(), b_owned.end());
+                                                    owned1d.push_back(badd_idx);
+                                                    c_cur = badd;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    SdGraphSegment seg;
+                                    seg.kind = SdGraphSegment::Kind::AudioConv1D;
+                                    seg.input = x;
+                                    seg.output = c_cur;
+                                    seg.weight = w;
+                                    seg.bias = c_bias;
+                                    seg.sw = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 0)));
+                                    seg.pw = static_cast<uint32_t>(std::max<int32_t>(0, op_param_i32(n, 2)));
+                                    seg.dw = static_cast<uint32_t>(std::max<int32_t>(1, op_param_i32(n, 4)));
+                                    claim(seg, owned1d);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (ggml_graph_node(cgraph, r_i2c_idx)->op != GGML_OP_RESHAPE) return;
             const ggml_tensor* r_i2c = ggml_graph_node(cgraph, r_i2c_idx);
             std::vector<int> pre_mm_owned{r_i2c_idx};
             int i2c_feed_idx = r_i2c_idx;
@@ -2665,6 +2753,7 @@ void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
 }
 
 void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
+    if (!(n->flags & GGML_TENSOR_FLAG_COMPUTE)) return;
     const bool is_mm = (n->op == GGML_OP_MUL_MAT)
 #ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
                        || (n->op == GGML_OP_MUL_MAT_PACK4)
@@ -2679,11 +2768,12 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
         const uint32_t N_out = static_cast<uint32_t>(n->src[0]->ne[1]);
         const uint32_t M = static_cast<uint32_t>(ggml_nrows(n->src[1]));
         const bool is_dq2 = is_repackable_weight(n->src[0]);
-        // Honor explicit GGML_PREC_F32 on F32xF32 matmuls instead of silently
-        // truncating F32 weights and activations to 7-bit BF16 on the NPU.
+        // Honor explicit GGML_PREC_F32 on standalone F32xF32 matmuls (n_weight_mm < 4), while
+        // allowing BF16 TIU (which natively accumulates in FP32) on multi-layer neural networks.
         const bool force_f32_prec =
             n->src[0]->type == GGML_TYPE_F32 && n->src[1]->type == GGML_TYPE_F32 &&
-            op_param_i32(n, 0) == static_cast<int32_t>(GGML_PREC_F32);
+            op_param_i32(n, 0) == static_cast<int32_t>(GGML_PREC_F32) &&
+            (n_weight_mm < 4 || env_flag("CV84X6_STRICT_F32_MATMUL"));
         const bool is_dense = !force_f32_prec &&
                               (n->src[0]->type == GGML_TYPE_BF16 ||
                                n->src[0]->type == GGML_TYPE_F16 ||
@@ -2774,6 +2864,8 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
         }
     }
 }
+
+static bool try_parse_4d_strided_view(const ggml_tensor* t, SdGraphSegment::Strided4dViewSpec& out);
 
 void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
     // Also match decomposed LayerNorm:
@@ -2904,8 +2996,14 @@ void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
 
     if ((n->op != GGML_OP_NORM && n->op != GGML_OP_RMS_NORM) || !n->src[0] ||
         n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 ||
-        !ggml_is_contiguous(n->src[0]) || n->ne[0] < 64 || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 1) {
+        n->ne[0] < 64 || (n->ne[0] % 16) != 0 || ggml_nrows(n) < 1) {
         return;
+    }
+    SdGraphSegment::Strided4dViewSpec strided_in;
+    const ggml_tensor* norm_inp = n->src[0];
+    if (!ggml_is_contiguous(norm_inp)) {
+        if (!try_parse_4d_strided_view(norm_inp, strided_in)) return;
+        norm_inp = strided_in.base;
     }
     const bool single_row = (ggml_nrows(n) == 1);
     const bool is_rms = (n->op == GGML_OP_RMS_NORM);
@@ -2946,13 +3044,14 @@ void SegmentPlanner::match_norm(int i, const ggml_tensor* n) {
     // Unweighted LayerNorm is executed on NPU via emit_adaln_zero_4core (has_weight=false).
     SdGraphSegment seg;
     seg.kind = SdGraphSegment::Kind::Norm2D;
-    seg.input = n->src[0];
+    seg.input = norm_inp;
     seg.output = cur;
     seg.norm_rms = is_rms;
     seg.eps = op_param_f32(n, 0);
     if (seg.eps <= 0.0f) seg.eps = 1e-6f;
     seg.norm_w = nw;
     seg.norm_b = nb;
+    if (strided_in.valid) seg.copy_src_4d = strided_in;
     claim(seg, owned);
 }
 
@@ -3027,16 +3126,17 @@ bool try_parse_2d_strided_view(const ggml_tensor* v, const ggml_tensor*& out_bas
     if (cols == 0 || cols > 65535u || rows == 0 || (row_stride_b % sizeof(float)) != 0) return false;
     const uint32_t stride = static_cast<uint32_t>(row_stride_b / sizeof(float));
     if (stride < cols) return false;
-    size_t rel_off_b = 0;
-    std::memcpy(&rel_off_b, v->op_params, sizeof(rel_off_b));
-    if ((rel_off_b % sizeof(float)) != 0) return false;
-    const uint64_t elem_off = static_cast<uint64_t>(rel_off_b / sizeof(float));
-
-    const ggml_tensor* base = v->src[0];
-    for (int d = 0; d < 4 && base && base->op == GGML_OP_RESHAPE && base->src[0]; ++d) {
-        base = base->src[0];
+    // Walk view_src all the way to the root tensor (ggml_new_tensor_impl accumulates view_offs).
+    const ggml_tensor* base = v;
+    uint64_t total_offs = 0;
+    int guard = 0;
+    while (base && base->view_src && guard++ < 16) {
+        total_offs += static_cast<uint64_t>(base->view_offs);
+        base = base->view_src;
     }
-    if (!base || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) return false;
+    if (!base || base->view_src != nullptr || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) return false;
+    if ((total_offs % sizeof(float)) != 0) return false;
+    const uint64_t elem_off = total_offs / sizeof(float);
     const uint64_t base_elems = static_cast<uint64_t>(ggml_nelements(base));
     if (elem_off + static_cast<uint64_t>(rows - 1u) * stride + cols > base_elems) return false;
 
@@ -3149,13 +3249,48 @@ void SegmentPlanner::match_layout_transform(int i, const ggml_tensor* n) {
     claim(seg, owned);
 }
 
+static bool try_parse_4d_strided_view(const ggml_tensor* t, SdGraphSegment::Strided4dViewSpec& out) {
+    out = SdGraphSegment::Strided4dViewSpec{};
+    if (!t || t->type != GGML_TYPE_F32 || t->nb[0] != sizeof(float)) return false;
+    for (int d = 0; d < 4; ++d) {
+        if (t->ne[d] < 1 || t->ne[d] > 65535) return false;
+        if ((t->nb[d] % sizeof(float)) != 0) return false;
+        const uint64_t st_el = static_cast<uint64_t>(t->nb[d] / sizeof(float));
+        if (st_el > 0xFFFFFFFFULL) return false;
+        out.ne[d] = static_cast<uint32_t>(t->ne[d]);
+        out.stride[d] = static_cast<uint32_t>(st_el);
+    }
+    const ggml_tensor* base = t;
+    uint64_t total_offs = 0;
+    int guard = 0;
+    while (base && base->view_src && guard++ < 16) {
+        total_offs += static_cast<uint64_t>(base->view_offs);
+        base = base->view_src;
+    }
+    if (!base || base->view_src != nullptr || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) {
+        return false;
+    }
+    if ((total_offs % sizeof(float)) != 0) return false;
+    out.base = base;
+    out.elem_off = total_offs / sizeof(float);
+    const uint64_t max_idx = out.elem_off +
+                             static_cast<uint64_t>(out.ne[0] - 1u) +
+                             static_cast<uint64_t>(out.ne[1] - 1u) * out.stride[1] +
+                             static_cast<uint64_t>(out.ne[2] - 1u) * out.stride[2] +
+                             static_cast<uint64_t>(out.ne[3] - 1u) * out.stride[3];
+    if (max_idx >= static_cast<uint64_t>(ggml_nelements(base))) return false;
+    out.valid = true;
+    return true;
+}
+
 void SegmentPlanner::match_concat(int i, const ggml_tensor* n) {
     if (n->op != GGML_OP_CONCAT || !n->src[0] || !n->src[1] ||
         n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 || n->src[1]->type != GGML_TYPE_F32 ||
-        ggml_nelements(n) < 256) {
+        ggml_nelements(n) < 64) {
         return;
     }
     const int32_t dim = op_param_i32(n, 0);
+    if (dim < 0 || dim > 3) return;
     const ggml_tensor* a = n->src[0];
     const ggml_tensor* b = n->src[1];
     uint32_t a_stride = 0, b_stride = 0;
@@ -3163,59 +3298,117 @@ void SegmentPlanner::match_concat(int i, const ggml_tensor* n) {
     const uint32_t w1 = static_cast<uint32_t>(a->ne[0]);
     const uint32_t w2 = static_cast<uint32_t>(b->ne[0]);
     const uint32_t rows = static_cast<uint32_t>(ggml_nrows(a));
-    if (dim == 0) {
+    bool fast_ok = (ggml_nelements(n) >= 256);
+    if (fast_ok && dim == 0) {
         if (a->ne[1] != b->ne[1] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
             a->ne[0] < 1 || b->ne[0] < 1 || a->ne[0] > 65535 || b->ne[0] > 65535) {
-            return;
+            fast_ok = false;
         }
-        if (!ggml_is_contiguous(a)) {
+        if (fast_ok && !ggml_is_contiguous(a)) {
             const ggml_tensor* base = nullptr;
             uint32_t vr = 0, vc = 0, vs = 0;
             uint64_t vo = 0;
-            if (!try_parse_2d_strided_view(a, base, vr, vc, vs, vo) || vr != rows || vc != w1) return;
-            a = base;
-            a_stride = vs;
-            a_off = vo;
+            if (!try_parse_2d_strided_view(a, base, vr, vc, vs, vo) || vr != rows || vc != w1) fast_ok = false;
+            else { a = base; a_stride = vs; a_off = vo; }
         }
-        if (!ggml_is_contiguous(b)) {
+        if (fast_ok && !ggml_is_contiguous(b)) {
             const ggml_tensor* base = nullptr;
             uint32_t vr = 0, vc = 0, vs = 0;
             uint64_t vo = 0;
-            if (!try_parse_2d_strided_view(b, base, vr, vc, vs, vo) || vr != rows || vc != w2) return;
-            b = base;
-            b_stride = vs;
-            b_off = vo;
+            if (!try_parse_2d_strided_view(b, base, vr, vc, vs, vo) || vr != rows || vc != w2) fast_ok = false;
+            else { b = base; b_stride = vs; b_off = vo; }
         }
-    } else if (dim == 1) {
-        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b)) return;
-        if (a->ne[0] != b->ne[0] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
+    } else if (fast_ok && dim == 1) {
+        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+            a->ne[0] != b->ne[0] || a->ne[2] != b->ne[2] || a->ne[3] != b->ne[3] ||
             a->ne[0] > 65535) {
-            return;
+            fast_ok = false;
         }
-    } else if (dim == 2) {
-        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b)) return;
-        if (a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || a->ne[3] != b->ne[3] ||
+    } else if (fast_ok && dim == 2) {
+        if (!ggml_is_contiguous(a) || !ggml_is_contiguous(b) ||
+            a->ne[0] != b->ne[0] || a->ne[1] != b->ne[1] || a->ne[3] != b->ne[3] ||
             a->ne[0] > 65535) {
-            return;
+            fast_ok = false;
         }
     } else {
+        fast_ok = false;
+    }
+
+    if (fast_ok) {
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::Concat2D;
+        seg.input = a;
+        seg.concat_b = b;
+        seg.concat_dim = dim;
+        seg.concat_rows = rows;
+        seg.concat_w1 = w1;
+        seg.concat_w2 = w2;
+        seg.concat_a_stride = a_stride;
+        seg.concat_a_elem_off = a_off;
+        seg.concat_b_stride = b_stride;
+        seg.concat_b_elem_off = b_off;
+        seg.output = n;
+        std::vector<int> owned{i};
+        claim(seg, owned);
         return;
     }
-    SdGraphSegment seg;
-    seg.kind = SdGraphSegment::Kind::Concat2D;
-    seg.input = a;
-    seg.concat_b = b;
-    seg.concat_dim = dim;
-    seg.concat_rows = rows;
-    seg.concat_w1 = w1;
-    seg.concat_w2 = w2;
-    seg.concat_a_stride = a_stride;
-    seg.concat_a_elem_off = a_off;
-    seg.concat_b_stride = b_stride;
-    seg.concat_b_elem_off = b_off;
-    seg.output = n;
-    std::vector<int> owned{i};
-    claim(seg, owned);
+
+    // General 4D strided / permuted CONCAT (dim 0..3) on NPU GDMA (supports resident BF16 & direct ION F32)
+    SdGraphSegment::Strided4dViewSpec a4, b4;
+    if (n->ne[0] <= 65535 && n->ne[1] <= 65535 && n->ne[2] <= 65535 && n->ne[3] <= 65535 &&
+        try_parse_4d_strided_view(n->src[0], a4) && try_parse_4d_strided_view(n->src[1], b4)) {
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::Concat2D;
+        seg.input = a4.base;
+        seg.concat_b = b4.base;
+        seg.concat_dim = dim;
+        seg.concat_a_4d = a4;
+        seg.concat_b_4d = b4;
+        seg.output = n;
+        std::vector<int> owned{i};
+        claim(seg, owned);
+    }
+}
+
+void SegmentPlanner::match_direct_copy_4d(int i, const ggml_tensor* n) {
+    if (!n || !(n->flags & GGML_TENSOR_FLAG_COMPUTE)) return;
+    if (n->op == GGML_OP_CONT) {
+        if (!n->src[0] || n->type != GGML_TYPE_F32 || n->src[0]->type != GGML_TYPE_F32 ||
+            !ggml_is_contiguous(n) || ggml_is_contiguous(n->src[0]) || ggml_nelements(n) < 64) {
+            return;
+        }
+        SdGraphSegment::Strided4dViewSpec s4;
+        if (!try_parse_4d_strided_view(n->src[0], s4)) return;
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::DirectCopy4D;
+        seg.input = s4.base;
+        seg.output = n;
+        seg.copy_src_4d = s4;
+        seg.copy_is_cpy = false;
+        std::vector<int> owned{i};
+        claim(seg, owned);
+        return;
+    }
+    if (n->op == GGML_OP_CPY) {
+        if (!n->src[0] || !n->src[1] || n->type != GGML_TYPE_F32 ||
+            n->src[0]->type != GGML_TYPE_F32 || n->src[1]->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(n->src[0], n->src[1]) || ggml_nelements(n) < 64) {
+            return;
+        }
+        SdGraphSegment::Strided4dViewSpec s4, d4;
+        if (!try_parse_4d_strided_view(n->src[0], s4) || !try_parse_4d_strided_view(n->src[1], d4)) return;
+        if (!d4.base || !d4.base->buffer || ggml_backend_buffer_is_host(d4.base->buffer)) return;
+        if (s4.base == d4.base) return; // Avoid in-place overlap hazard
+        SdGraphSegment seg;
+        seg.kind = SdGraphSegment::Kind::DirectCopy4D;
+        seg.input = s4.base;
+        seg.output = n;
+        seg.copy_src_4d = s4;
+        seg.copy_dst_4d = d4;
+        seg.copy_is_cpy = true;
+        std::vector<int> owned{i};
+        claim(seg, owned);
+    }
 }
 
 void SegmentPlanner::match_gated_head_mul(int i, const ggml_tensor* n) {
@@ -3582,6 +3775,21 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
                         ggml_get_unary_op(th) != GGML_UNARY_OP_TANH || use_count(th) != 1 || !th->src[0]) {
                         return false;
                     }
+                    // Direct Mish form: MUL(x, TANH(SOFTPLUS(x)))
+                    const ggml_tensor* sp = th->src[0];
+                    int sp_i = -1;
+                    if (is_unclaimed_node(sp, sp_i) && sp->op == GGML_OP_UNARY &&
+                        ggml_get_unary_op(sp) == GGML_UNARY_OP_SOFTPLUS &&
+                        use_count(sp) == 1 && sp->src[0] == x) {
+                        SdGraphSegment seg;
+                        seg.kind = SdGraphSegment::Kind::Elementwise2D;
+                        seg.elem_kind = SdGraphSegment::ElemKind::Mish;
+                        seg.input = x;
+                        seg.output = n;
+                        std::vector<int> owned{sp_i, th_i, i};
+                        claim(seg, owned);
+                        return true;
+                    }
                     const ggml_tensor* lg = th->src[0];
                     if (!is_unclaimed_node(lg, lg_i) || lg->op != GGML_OP_LOG ||
                         use_count(lg) != 1 || !lg->src[0]) {
@@ -3636,7 +3844,11 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
             case GGML_OP_DIV:        match_norm(i, n); break;
             case GGML_OP_GLU:        match_glu(i, n); break;
             case GGML_OP_PERMUTE:
-            case GGML_OP_CONT:       match_layout_transform(i, n); break;
+            case GGML_OP_CONT:
+                if (n->op == GGML_OP_CONT) match_direct_copy_4d(i, n);
+                if (!claimed[static_cast<size_t>(i)]) match_layout_transform(i, n);
+                break;
+            case GGML_OP_CPY:        match_direct_copy_4d(i, n); break;
             case GGML_OP_CONCAT:     match_concat(i, n); break;
             case GGML_OP_ADD:
             case GGML_OP_MUL:

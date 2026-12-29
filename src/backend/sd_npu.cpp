@@ -243,6 +243,7 @@ bool execute_sd_segment_npu(BackendContext& ctx, SdRuntimeState& st, ResidentBf1
         case SdGraphSegment::Kind::Snake1D: return run.snake_1d();
         case SdGraphSegment::Kind::Activation1D: return run.activation_1d();
         case SdGraphSegment::Kind::FusedConv3D: return run.conv3d();
+        case SdGraphSegment::Kind::DirectCopy4D: return run.direct_copy_4d();
     }
     return false;
 }

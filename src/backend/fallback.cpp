@@ -347,6 +347,31 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_CONCAT:
             return concat_fallback(node);
 
+        case GGML_OP_PAD_REFLECT_1D: {
+            const ggml_tensor* s = node->src[0];
+            const int32_t p0 = op_param_i32(node, 0);
+            const int32_t p1 = op_param_i32(node, 1);
+            const int64_t s0 = s->ne[0], d0 = node->ne[0];
+            if (s0 <= 1 || p0 < 0 || p1 < 0 || d0 != s0 + p0 + p1) return GGML_STATUS_FAILED;
+            auto x = fetch_tensor_as_f32_flat(s);
+            const int64_t rows = ggml_nrows(s);
+            std::vector<float> out(static_cast<size_t>(rows * d0), 0.0f);
+            for (int64_t r = 0; r < rows; ++r) {
+                const float* sr = x.data() + static_cast<size_t>(r * s0);
+                float* dr = out.data() + static_cast<size_t>(r * d0);
+                for (int64_t i = 0; i < d0; ++i) {
+                    int64_t idx = i - p0;
+                    while (idx < 0 || idx >= s0) {
+                        if (idx < 0) idx = -idx;
+                        if (idx >= s0) idx = 2 * (s0 - 1) - idx;
+                    }
+                    dr[static_cast<size_t>(i)] = sr[static_cast<size_t>(idx)];
+                }
+            }
+            store_f32_to_tensor(node, out);
+            return GGML_STATUS_SUCCESS;
+        }
+
         case GGML_OP_ARGSORT: {
             auto x = fetch_tensor_as_f32_flat(node->src[0]);
             const size_t cols = static_cast<size_t>(node->src[0]->ne[0]);

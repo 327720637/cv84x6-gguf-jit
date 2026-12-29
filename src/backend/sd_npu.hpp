@@ -55,6 +55,7 @@ struct SegmentRun {
     bool layout_transform();
     bool elementwise();
     bool concat();
+    bool direct_copy_4d();
     bool fused_dual_linear_glu(bool with_adaln);
     bool fused_linear_glu();
     bool fused_linear_residual();

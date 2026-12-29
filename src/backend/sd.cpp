@@ -109,7 +109,7 @@ void release_state(BackendContext& ctx) {
             "FusedNormLinear", "FusedNormLinearGlu", "FusedLinearGatedRes",
             "FusedAdaLnLinearGlu", "BatchedLinear2D", "BatchedMlpBlock", "FusedViTBlock",
             "FusedCfgDitBlock", "FusedPostLnEncoderBlock", "FusedAdaLnMlpStack", "FusedNormMlpRes", "RelPosSelfAttn",
-            "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D", "FusedConv3D",
+            "AudioConv1D", "ConvTranspose1D", "Snake1D", "Activation1D", "FusedConv3D", "DirectCopy4D",
         };
         const auto& p = doomed->prof;
         auto ms = [](uint64_t ns) { return static_cast<double>(ns) * 1e-6; };
@@ -333,6 +333,9 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
             }
         } else {
             ggml_tensor* node = ggml_graph_node(cgraph, i);
+            if (!(node->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                continue;
+            }
             if (pool.try_propagate_alias(node)) {
                 continue;
             }

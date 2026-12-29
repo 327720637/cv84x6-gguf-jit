@@ -105,9 +105,15 @@ ggml_status gdn_fallback(const ggml_tensor* node) {
     const int64_t rk3 = std::max<int64_t>(1, n_seqs / std::max<int64_t>(1, src_k->ne[3]));
     const int64_t g_dim = src_g->ne[0];
     const bool kda = (g_dim == S_v);
-    const int64_t K = std::max<int64_t>(1, op_param_i32(node, 0));
+    const bool is_3d_state = !src_pk && op_param_i32(node, 0) == 0 && op_param_i32(node, 1) == 0 &&
+                             src_state->ne[0] == S_v * S_v * H && src_state->ne[1] >= 1 &&
+                             src_state->ne[2] == n_seqs && src_state->ne[3] == 1;
+    const int64_t K = is_3d_state ? src_state->ne[1] : std::max<int64_t>(1, op_param_i32(node, 0));
     const int64_t n_pend = src_pk ? op_param_i32(node, 1) : 0;
     const bool keep = src_pk != nullptr && op_param_i32(node, 2) != 0;
+    const size_t state_seq_stride = is_3d_state
+        ? static_cast<size_t>(S_v * S_v * H * K)
+        : static_cast<size_t>(S_v * S_v * H);
 
     std::vector<float> pk_v, pv_v, pgb_v;
     std::vector<int64_t> n_rep_v;
@@ -141,7 +147,8 @@ ggml_status gdn_fallback(const ggml_tensor* node) {
             const int64_t iq3 = iv3 / rq3;
             const int64_t ik3 = iv3 / rk3;
 
-            const float* s_in = st_v.data() + static_cast<size_t>((iv3 * H + iv1) * S_v * S_v);
+            const float* s_in = st_v.data() + static_cast<size_t>(iv3) * state_seq_stride +
+                                static_cast<size_t>(iv1 * S_v * S_v);
             std::memcpy(s_work.data(), s_in, static_cast<size_t>(S_v * S_v) * sizeof(float));
 
             auto step_state = [&](const float* k_d, const float* v_d, const float* g_d, float beta_val) {
@@ -203,7 +210,7 @@ ggml_status gdn_fallback(const ggml_tensor* node) {
                     ao[j] = sum * scale;
                 }
                 if (K > 1) {
-                    const int64_t target_slot = n_tokens - 1 - t;
+                    const int64_t target_slot = is_3d_state ? (t - (n_tokens - K)) : (n_tokens - 1 - t);
                     if (target_slot >= 0 && target_slot < K) {
                         std::memcpy(state_out + static_cast<size_t>(target_slot) * state_per_snap +
                                         static_cast<size_t>((iv3 * H + iv1) * S_v * S_v),

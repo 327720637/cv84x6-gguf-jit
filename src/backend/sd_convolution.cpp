@@ -661,16 +661,21 @@ bool SegmentRun::conv_transpose_1d() {
 }
 
 bool SegmentRun::snake_1d() {
-    const uint32_t L = static_cast<uint32_t>(seg.input->ne[0]);
-    const uint32_t C = static_cast<uint32_t>(seg.input->ne[1]);
-    const uint32_t N = static_cast<uint32_t>(seg.input->ne[2]);
+    const bool has_strided_in = seg.copy_src_4d.valid;
+    const uint32_t L = static_cast<uint32_t>(seg.output->ne[0]);
+    const uint32_t C = static_cast<uint32_t>(seg.output->ne[1]);
+    const uint32_t N = static_cast<uint32_t>(seg.output->ne[2]);
     if (N == 0 || C == 0 || L == 0 || !seg.snake_alpha || !seg.snake_beta) return false;
 
     uint64_t in_off = 0;
     size_t in_el = 0;
     if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
-    const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
+    const uint64_t in_eff = in_off + (has_strided_in ? (seg.copy_src_4d.elem_off * sizeof(uint16_t)) : 0ULL);
+    const uint64_t in_base = in_eff & ~255ULL, in_rem = in_eff & 255ULL;
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(N) * C * L);
+    IonBuffer* scratch_p = has_strided_in
+        ? &pool.scratch_ion(align_up_sz(static_cast<size_t>(N) * C * L * sizeof(uint16_t), 4096u))
+        : nullptr;
 
     const uint64_t ib_rel = align_up_sz(C * sizeof(float), 256u);
     const size_t slab_floats = static_cast<size_t>(ib_rel / sizeof(float)) + C;
@@ -711,22 +716,46 @@ bool SegmentRun::snake_1d() {
 
     Snake1dConfig cfg;
     cfg.N = N; cfg.C = C; cfg.L = L;
-    cfg.tag_in = kTagSdIn; cfg.offset_in = in_rem;
+    cfg.tag_in = has_strided_in ? kTagSdScratch : kTagSdIn;
+    cfg.offset_in = has_strided_in ? 0ULL : in_rem;
     cfg.tag_out = kTagSdOut; cfg.offset_out = 0;
     cfg.tag_aux = kTagSdAux; cfg.offset_alpha = 0; cfg.offset_inv_beta = ib_rel;
     cfg.emit_end_barrier = true;
 
     uint64_t pk = hash_mix(0x52A4003DULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(N) << 48) | (static_cast<uint64_t>(C) << 32) | L);
-    pk = hash_mix(pk, in_rem);
+    pk = hash_mix(pk, in_rem | (has_strided_in ? (1ULL << 16) : 0ULL));
+    if (has_strided_in) {
+        const auto& vs = seg.copy_src_4d;
+        pk = hash_mix(pk, (static_cast<uint64_t>(vs.ne[3]) << 48) | (static_cast<uint64_t>(vs.ne[2]) << 32) |
+                              (static_cast<uint64_t>(vs.ne[1]) << 16) | vs.ne[0]);
+        pk = hash_mix(pk, (static_cast<uint64_t>(vs.stride[1]) << 32) | vs.stride[2]);
+        pk = hash_mix(pk, vs.stride[3]);
+    }
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+        if (has_strided_in) {
+            const auto& vs = seg.copy_src_4d;
+            StridedCopy4dConfig sc;
+            sc.N = vs.ne[3]; sc.C = vs.ne[2]; sc.H = vs.ne[1]; sc.W = vs.ne[0];
+            sc.src_nstride = vs.stride[3]; sc.src_cstride = vs.stride[2]; sc.src_hstride = vs.stride[1];
+            sc.dst_hstride = vs.ne[0];
+            sc.dst_cstride = vs.ne[0] * vs.ne[1];
+            sc.dst_nstride = vs.ne[0] * vs.ne[1] * vs.ne[2];
+            sc.fmt = DmaFormat::Bf16;
+            sc.tag_in = kTagSdIn; sc.offset_in = in_rem;
+            sc.tag_out = kTagSdScratch; sc.offset_out = 0ULL;
+            sc.emit_end_barrier = true;
+            sc.barrier_msg_id = 0x19;
+            emit_strided_copy_4d_4core(cmd, sc);
+        }
         emit_snake_1d_4core(cmd, cfg);
     });
 
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
+    if (scratch_p) req.inputs.push_back({scratch_p->device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     req.inputs.push_back({aux_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
     req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);

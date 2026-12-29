@@ -127,6 +127,15 @@ void SdRuntimeState::evict_weights_for_buffer(ggml_backend_buffer_t buf) {
             }
         }
     }
+    if (!kv_mirror_cache.empty()) {
+        for (auto it = kv_mirror_cache.begin(); it != kv_mirror_cache.end(); ) {
+            if (it->second.owner_buf == buf) {
+                it = kv_mirror_cache.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     weight_arenas.erase(buf);
 
     if (std::find(static_f32_owners.begin(), static_f32_owners.end(), buf) != static_f32_owners.end()) {
@@ -1194,6 +1203,27 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_bf16_slab(
     }
     insert_cached_weight(key, ion, arena_off, owner_buf, 0u, 0u, total_bytes, max_budget);
     return CachedWeight{ion, arena_off, owner_buf, 0u, 0u, total_bytes};
+}
+
+std::shared_ptr<IonBuffer> SdRuntimeState::get_or_alloc_kv_mirror(BareRuntime& rt, const ggml_tensor* base_t,
+                                                                  size_t bytes, bool mmap, bool& out_created) {
+    out_created = false;
+    if (!base_t || !base_t->buffer || bytes == 0) return nullptr;
+    const uint64_t key = reinterpret_cast<uintptr_t>(base_t->data) ^
+                         (reinterpret_cast<uintptr_t>(base_t->buffer) * 0x9e3779b97f4a7c15ULL);
+    const size_t alloc_bytes = align_up_sz(bytes, 4096u);
+    std::lock_guard<std::mutex> lock(weight_mutex);
+    auto it = kv_mirror_cache.find(key);
+    if (it != kv_mirror_cache.end() && it->second.ion && it->second.bytes >= alloc_bytes) {
+        return it->second.ion;
+    }
+    auto ion = std::make_shared<IonBuffer>();
+    *ion = rt.alloc_ion(alloc_bytes);
+    if (!ion->valid()) return nullptr;
+    if (mmap) (void)ion->map();
+    out_created = true;
+    kv_mirror_cache[key] = KvMirrorEntry{base_t->buffer, ion, alloc_bytes};
+    return ion;
 }
 
 #endif // CV84X6_ENABLE_BMLIB

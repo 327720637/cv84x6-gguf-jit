@@ -2682,8 +2682,14 @@ bool match_gdp_attention_branch(const ggml_tensor* attn_out,
         }
     }
 
-    // 5. Trace state tensor & multi-slot rs metadata
+    // 5. Trace state tensor & multi-slot rs metadata (supports both 4D [d,d,H,B] and 3D [d*d*H,K,B,1])
     const ggml_tensor* s_node = gdn->src[5];
+    const bool s_is_3d = (op_param_i32(gdn, 0) == 0 && s_node->ne[0] == static_cast<int64_t>(d) * d * h &&
+                          s_node->ne[2] == static_cast<int64_t>(n_seqs) && s_node->ne[3] == 1);
+    if (s_is_3d) {
+        if (s_node->ne[1] != 1) return false; // Multi-snapshot rollback (K>1) handled by fallback
+        if (s_node->op == GGML_OP_PAD && s_node->src[0]) s_node = s_node->src[0];
+    }
     const ggml_tensor* s_base = strip_views(s_node, /*strip_cont=*/true);
     if (s_base && s_base->op == GGML_OP_GET_ROWS) {
         s_base = strip_views(s_base->src[0], /*strip_cont=*/false);
@@ -2863,9 +2869,9 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
                                 const GdnRsNodeMaps& rs_maps,
                                 MatchedLlmLayer& layer,
                                 bool native_projection = false) {
-    // 1. ssm_out projection: MUL_MAT(ssm_out, final_output)
+    // 1. ssm_out projection: [RESHAPE_2D(]MUL_MAT(ssm_out, final_output)[)]
     const ggml_tensor *wout = nullptr, *bout = nullptr, *out_in = nullptr;
-    if (!match_linear(attn_out, wout, bout, out_in)) return false;
+    if (!match_linear(unwrap_single_view(attn_out), wout, bout, out_in)) return false;
     if (bout != nullptr || !is_dense_projection(wout, native_projection)) return false;
     layer.gdn_wout = wout;
 
@@ -2957,7 +2963,16 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
     layer.gdn_n_seqs = static_cast<uint32_t>(std::max<int64_t>(1, q_l2->ne[3]));
 
     // 5. Trace ssm_states_all and multi-slot rs_head / rs_zero / s_copy / in_place metadata!
-    const ggml_tensor* s_base = strip_views(s_node, /*strip_cont=*/true);
+    // Supports both legacy 4D state [d, d, H, B] and ggml 0.13.1 3D snapshot state [d*d*H, K, B, 1].
+    const ggml_tensor* s_node_raw = s_node;
+    const bool s_is_3d = (op_param_i32(gdn, 0) == 0 &&
+                          s_node->ne[0] == static_cast<int64_t>(layer.gdn_head_dim) * layer.gdn_head_dim * layer.gdn_num_v_heads &&
+                          s_node->ne[2] == static_cast<int64_t>(layer.gdn_n_seqs) && s_node->ne[3] == 1);
+    if (s_is_3d) {
+        if (s_node->ne[1] != 1) return false; // Multi-snapshot rollback (K>1) handled by fallback
+        if (s_node->op == GGML_OP_PAD && s_node->src[0]) s_node_raw = s_node->src[0];
+    }
+    const ggml_tensor* s_base = strip_views(s_node_raw, /*strip_cont=*/true);
     if (s_base && s_base->op == GGML_OP_GET_ROWS) {
         s_base = strip_views(s_base->src[0], /*strip_cont=*/false);
     }
@@ -2969,8 +2984,8 @@ bool match_gdn_attention_branch(const ggml_tensor* attn_out,
         auto it_cpy = rs_maps.cpy_dst_node.find(s_base);
         if (it_cpy != rs_maps.cpy_dst_node.end() && it_cpy->second->src[1]) {
             layer.gdn_rs_head = static_cast<uint32_t>(total_view_offset(it_cpy->second->src[1]) / rec_row_bytes);
-        } else if (strip_views(s_node, /*strip_cont=*/false) == s_base) {
-            layer.gdn_rs_head = static_cast<uint32_t>(total_view_offset(s_node) / rec_row_bytes);
+        } else if (strip_views(s_node_raw, /*strip_cont=*/false) == s_base) {
+            layer.gdn_rs_head = static_cast<uint32_t>(total_view_offset(s_node_raw) / rec_row_bytes);
         }
 
         auto it_fill = rs_maps.fill_node.find(s_base);
@@ -3992,6 +4007,7 @@ bool LlmMatcher::match() {
     match_sampling_rows();
 
     // Keep all normalized rows for NextN when selection occurs at the head.
+    const ggml_tensor* pre_norm_crop_node = nullptr;
     if (cur && cur->op == GGML_OP_GET_ROWS &&
         (!cur->src[0] || !take_output_rows(cur, out.inp_out_ids, cur->ne[0], cur->src[0]->ne[1]))) return false;
 
@@ -4012,7 +4028,9 @@ bool LlmMatcher::match() {
                 out.n_outputs = static_cast<uint32_t>(cur->ne[1]);
             }
             cur = unwrap_single_view(x);
-            // Optional pre-output_norm row selection (inp_prune_keep after mid-graph prune_shared)
+            // Optional pre-output_norm row selection (inp_prune_keep after mid-graph prune_shared,
+            // or pre-norm inp_out_ids when no mid-graph prune_shared is present).
+            pre_norm_crop_node = (cur && cur->op == GGML_OP_GET_ROWS) ? cur : nullptr;
             cur = unwrap_single_view(unwrap_optional_crop(cur, out.inp_prune_keep));
             // Detect linear multi-stream Hyper-Connection head read: MUL_MAT(w_head_read [S], streams [S, H*M])
             const ggml_tensor* head_w_read = nullptr;
@@ -4810,6 +4828,18 @@ bool LlmMatcher::match() {
     out.hidden_size = static_cast<uint32_t>(out.input_embd->ne[0]);
     out.M = static_cast<uint32_t>(out.input_embd->ne[1]);
     if (out.hidden_size == 0 || (out.hidden_size % 64u) != 0 || out.M == 0) return false;
+    bool crop_before_output_norm = false;
+    if (out.inp_prune_keep != nullptr && out.prune_ids == nullptr && out.inp_out_ids == nullptr &&
+        !out.has_gated_ple && !out.has_hc && !out.has_linear_hc && pre_norm_crop_node != nullptr) {
+        const ggml_tensor* tmp_crop = pre_norm_crop_node;
+        const ggml_tensor* promoted_ids = nullptr;
+        if (take_output_rows(tmp_crop, promoted_ids, out.hidden_size, out.M) &&
+            promoted_ids == out.inp_prune_keep) {
+            out.inp_out_ids = promoted_ids;
+            out.inp_prune_keep = nullptr;
+            crop_before_output_norm = true;
+        }
+    }
     // A cropped head with no requested rows is common in intermediate
     // ubatches with backend sampling. The full hidden stream still feeds
     // NextN but out_ids has zero bytes. Any dummy sampler sees PAD zeros.
@@ -4827,7 +4857,7 @@ bool LlmMatcher::match() {
         if (out.inp_out_ids->ne[0] != out.n_outputs || out.inp_prune_keep ||
             (out.has_output_norm &&
              !is_f32_matrix(out.output_norm_tensor, out.hidden_size,
-                            out.crop_before_last_ffn ? out.n_outputs : out.M))) return false;
+                            (out.crop_before_last_ffn || crop_before_output_norm) ? out.n_outputs : out.M))) return false;
     }
     if (out.has_ple && out.ple_rows_ids != nullptr && out.M > 0) {
         out.ple_n_heads = static_cast<uint32_t>(out.ple_rows_ids->ne[0] / out.M);

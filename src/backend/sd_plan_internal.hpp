@@ -57,6 +57,7 @@ struct PeRopeMatch {
 struct SegmentPlanner {
     ggml_cgraph* cgraph;
     int n_nodes;
+    int n_weight_mm = 0;
     std::unordered_map<const ggml_tensor*, int> idx_of;
     std::unordered_map<const ggml_tensor*, int> uses;
     std::unordered_map<const ggml_tensor*, std::vector<int>> consumers;
@@ -97,6 +98,7 @@ struct SegmentPlanner {
     void match_glu(int i, const ggml_tensor* n);
     void match_layout_transform(int i, const ggml_tensor* n);
     void match_concat(int i, const ggml_tensor* n);
+    void match_direct_copy_4d(int i, const ggml_tensor* n);
     void match_elementwise(int i, const ggml_tensor* n);
 
     // P1 fused attention, 2D/3D PE RoPE & block-level merging (sd_plan_fusion.cpp)

@@ -161,8 +161,18 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
     for (const auto& s : segs) {
         const int u = s.last_node_idx;
         const ggml_tensor* seg_ins[] = {s.input, s.elem_b, s.concat_b, s.lin_residual, s.gres_residual,
-                                        s.adaln_scale, s.adaln_shift, s.gres_gate};
+                                        s.adaln_scale, s.adaln_shift, s.gres_gate,
+                                        s.attn_q, s.attn_k, s.attn_v,
+                                        s.concat_a_4d.base, s.concat_b_4d.base, s.copy_src_4d.base};
         for (const ggml_tensor* t : seg_ins) extend_lu(t, u);
+        if (s.cfg_dit) {
+            extend_lu(s.cfg_dit->cond_in, u);
+            extend_lu(s.cfg_dit->ada_precomputed, u);
+            extend_lu(s.cfg_dit->att_k_in.base, u);
+            extend_lu(s.cfg_dit->att_v_in.base, u);
+            extend_lu(s.cfg_dit->cnn_c1_in.base, u);
+            extend_lu(s.cfg_dit->cnn_c2_in.base, u);
+        }
         for (const auto& bi : s.batch_items) {
             extend_lu(bi.input, u);
             extend_lu(bi.pre_gres_residual, u);
@@ -254,6 +264,7 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
 void ResidentBf16Pool::sync_npu() {
     rt_.sync_if_inflight();
     inflight_tail_hi_ = 0;
+    direct_device_dirty_.clear();
 }
 
 IonBuffer& ResidentBf16Pool::scratch_ion(size_t need_bytes) {
@@ -563,9 +574,18 @@ bool ResidentBf16Pool::ensure_input_bf16(const ggml_tensor* t, uint64_t& out_bf1
         st_.stats.resident_hits++;
         return true;
     }
-    // If `t` overlaps a dirty resident entry (e.g. non-contiguous view of a dirty NPU output),
-    // materialize that dirty entry first so CPU fetch reads fresh values.
+    // If `t` overlaps a dirty resident entry (e.g. non-contiguous view of a dirty NPU output)
+    // or an in-flight direct device write (e.g. NPU CPY into external ION), sync/materialize first
+    // so the CPU upload reads coherent data!
     const GgmlRange tr = ggml_range_of(t);
+    if (tr.valid()) {
+        for (const auto& dr : direct_device_dirty_) {
+            if (ranges_overlap(dr, tr)) {
+                sync_npu();
+                break;
+            }
+        }
+    }
     materialize_overlapping_dirty(tr);
 
     const size_t n = static_cast<size_t>(ggml_nelements(t));
@@ -667,6 +687,45 @@ bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint3
 
 void ResidentBf16Pool::prepare_cpu_read(const ggml_tensor* t) {
     if (!t) return;
+    const GgmlRange tr = ggml_range_of(t);
+    if (tr.valid()) {
+        for (const auto& dr : direct_device_dirty_) {
+            if (ranges_overlap(dr, tr)) {
+                sync_npu();
+                break;
+            }
+        }
+    }
+    auto it = by_tensor_.find(t);
+    if (it != by_tensor_.end() && it->second.dirty_ggml) {
+        materialize_entry(it->second);
+    }
+    materialize_overlapping_dirty(tr);
+    const ggml_tensor* anc = t->view_src;
+    int guard = 0;
+    while (anc && guard++ < 8) {
+        const GgmlRange ar = ggml_range_of(anc);
+        if (ar.valid()) {
+            for (const auto& dr : direct_device_dirty_) {
+                if (ranges_overlap(dr, ar)) {
+                    sync_npu();
+                    break;
+                }
+            }
+        }
+        auto vit = by_tensor_.find(anc);
+        if (vit != by_tensor_.end() && vit->second.dirty_ggml) {
+            materialize_entry(vit->second);
+        }
+        materialize_overlapping_dirty(ar);
+        anc = anc->view_src;
+    }
+}
+
+void ResidentBf16Pool::prepare_device_ion_read(const ggml_tensor* t) {
+    if (!t) return;
+    // NPU-to-NPU direct ION reads are already ordered after earlier in-flight NPU writes on the same
+    // command queue, so only materialize dirty resident_ion entries that overlap `t`.
     auto it = by_tensor_.find(t);
     if (it != by_tensor_.end() && it->second.dirty_ggml) {
         materialize_entry(it->second);
@@ -681,6 +740,23 @@ void ResidentBf16Pool::prepare_cpu_read(const ggml_tensor* t) {
         }
         materialize_overlapping_dirty(ggml_range_of(anc));
         anc = anc->view_src;
+    }
+}
+
+void ResidentBf16Pool::on_direct_device_write(const ggml_tensor* dst_base, uint64_t byte_off, uint64_t byte_len) {
+    if (!dst_base || !dst_base->buffer) return;
+    const ggml_tensor* root = root_base_tensor(dst_base);
+    if (!root || !root->buffer) return;
+    if (auto* bctx = find_buffer(root->buffer)) {
+        const uint64_t root_off = bctx->offset_of(root);
+        GgmlRange wr;
+        wr.buf = root->buffer;
+        wr.off = root_off + byte_off;
+        wr.bytes = byte_len;
+        invalidate_overlapping(wr, nullptr, nullptr);
+        direct_device_dirty_.push_back(wr);
+        std::lock_guard<std::mutex> lk(bctx->mu);
+        bctx->host_shadows.erase(root_off);
     }
 }
 

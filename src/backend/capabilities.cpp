@@ -208,18 +208,32 @@ bool supports_gdn(const ggml_tensor* dst) {
     const auto* k = dst->src[1];
     const auto* v = dst->src[2];
     const auto* g = dst->src[3];
+    const auto* beta = dst->src[4];
+    const auto* state = dst->src[5];
     const int64_t d = v->ne[0], h = v->ne[1], t = v->ne[2], b = v->ne[3];
-    const int64_t slots = op_param_i32(dst, 0), pending = op_param_i32(dst, 1);
-    if (d != 128 || slots < 1 || pending < 0 || dst->type != GGML_TYPE_F32 ||
-        (v->type != GGML_TYPE_F32 && v->type != GGML_TYPE_BF16) ||
-        !shape_is(dst, d * h, (t + slots * d) * b)) return false;
+    if (d <= 0 || h <= 0 || t <= 0 || b <= 0 || dst->type != GGML_TYPE_F32 ||
+        (v->type != GGML_TYPE_F32 && v->type != GGML_TYPE_BF16)) return false;
     for (const auto* x : {q, k}) {
         if (x->type != v->type || x->ne[0] != d || x->ne[1] < 1 || h % x->ne[1] || x->ne[2] != t ||
             x->ne[3] < 1 || b % x->ne[3]) return false;
     }
     for (int i = 3; i < 6; ++i) if (dst->src[i]->type != GGML_TYPE_F32) return false;
     if ((g->ne[0] != 1 && g->ne[0] != d) || !shape_is(g, g->ne[0], h, t, b) ||
-        !shape_is(dst->src[4], 1, h, t, b) || !shape_is(dst->src[5], d, d, h, b)) return false;
+        !shape_is(beta, 1, h, t, b)) return false;
+
+    const int64_t slots = op_param_i32(dst, 0), pending = op_param_i32(dst, 1);
+
+    // 3D snapshot state layout (ggml >= 0.13.1): state=[d*d*h, K, b, 1], op_params[0..1]==0.
+    if (slots == 0 && pending == 0 && !dst->src[6] && !dst->src[7] && !dst->src[8] && !dst->src[9] &&
+        state->ne[0] == d * d * h && state->ne[1] >= 1 && state->ne[2] == b && state->ne[3] == 1) {
+        const int64_t K = state->ne[1];
+        return shape_is(dst, d * h, (t + K * d) * b);
+    }
+
+    // Legacy 4D state layout (llama.cpp v1.2.0 / replay): state=[d, d, h, b], d==128, slots>=1.
+    if (d != 128 || slots < 1 || pending < 0 ||
+        !shape_is(dst, d * h, (t + slots * d) * b) ||
+        !shape_is(state, d, d, h, b)) return false;
     if (!dst->src[6]) return pending == 0 && !dst->src[7] && !dst->src[8] && !dst->src[9];
     for (int i = 6; i <= 8; ++i) if (!dst->src[i] || dst->src[i]->type != GGML_TYPE_F32) return false;
     return slots == 1 && shape_is(dst->src[6], d, k->ne[1], pending, b) &&
@@ -394,6 +408,15 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                     return true;
                 }
             }
+            // Accept batched 3D non-leaf F16 activation / KV-cache view MUL_MAT (e.g. cached encoder attention K*Q and V*P).
+            if (op->type == GGML_TYPE_F32 && op->src[0]->type == GGML_TYPE_F16 &&
+                op->src[0]->op != GGML_OP_NONE &&
+                op->src[0]->ne[2] >= 2 && op->src[1]->ne[2] >= op->src[0]->ne[2] &&
+                (op->src[1]->ne[2] % op->src[0]->ne[2]) == 0 &&
+                op->src[0]->ne[3] == 1 && op->src[1]->ne[3] == 1 &&
+                op->src[0]->ne[0] == op->src[1]->ne[0]) {
+                return true;
+            }
             if (op->src[0]->type == GGML_TYPE_F16 && op->src[0]->op == GGML_OP_NONE &&
                 op->src[0]->ne[0] <= 16 && op->src[0]->ne[1] == 1 && op->src[0]->ne[3] == 1) {
                 return true; // Tiny F16 depthwise conv1d kernels (e.g. PLE conv1d [K, 1, hc_dim])
@@ -531,6 +554,16 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
             return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
                    op_param_i32(op, 8) == 0; // zero-padding only (not circular)
 
+        case GGML_OP_PAD_REFLECT_1D: {
+            const int32_t p0 = op_param_i32(op, 0);
+            const int32_t p1 = op_param_i32(op, 1);
+            return op->type == GGML_TYPE_F32 && op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[0]->ne[0] > 1 && p0 >= 0 && p1 >= 0 &&
+                   op->ne[0] == op->src[0]->ne[0] + p0 + p1 &&
+                   op->ne[1] == op->src[0]->ne[1] && op->ne[2] == op->src[0]->ne[2] &&
+                   op->ne[3] == op->src[0]->ne[3];
+        }
+
         case GGML_OP_ROPE:
             return supports_rope(op);
 
@@ -626,7 +659,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                    uop == GGML_UNARY_OP_GELU_ERF || uop == GGML_UNARY_OP_GELU_QUICK ||
                    uop == GGML_UNARY_OP_STEP || uop == GGML_UNARY_OP_TANH || uop == GGML_UNARY_OP_RELU ||
                    uop == GGML_UNARY_OP_ELU || uop == GGML_UNARY_OP_ABS || uop == GGML_UNARY_OP_SGN ||
-                   uop == GGML_UNARY_OP_NEG || uop == GGML_UNARY_OP_EXP;
+                   uop == GGML_UNARY_OP_NEG || uop == GGML_UNARY_OP_EXP || uop == GGML_UNARY_OP_FLOOR;
         }
 
         case GGML_OP_SSM_CONV:

@@ -596,6 +596,53 @@ struct StridedCopy2dConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+// ----------------------------------------------------------------------------
+// 16. 4-Core GDMA 4D Strided Copy (BF16 or FP32) & 4D Strided Cast (FP32 <-> BF16)
+// ----------------------------------------------------------------------------
+struct StridedCopy4dConfig {
+    uint32_t N = 1;
+    uint32_t C = 1;
+    uint32_t H = 1;
+    uint32_t W = 1;               // inner contiguous dim 0 (<= 65535)
+    uint32_t src_nstride = 0;     // element strides (wstride == 1)
+    uint32_t src_cstride = 0;
+    uint32_t src_hstride = 0;
+    uint32_t dst_nstride = 0;
+    uint32_t dst_cstride = 0;
+    uint32_t dst_hstride = 0;
+    DmaFormat fmt = DmaFormat::Bf16;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint64_t offset_in = 0;       // byte offset
+    uint64_t offset_out = 0;      // byte offset
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+struct CastStrided4dConfig {
+    uint32_t N = 1;
+    uint32_t C = 1;
+    uint32_t H = 1;
+    uint32_t W = 1;               // inner contiguous dim 0
+    uint32_t src_nstride = 0;     // element strides (wstride == 1)
+    uint32_t src_cstride = 0;
+    uint32_t src_hstride = 0;
+    uint32_t dst_nstride = 0;
+    uint32_t dst_cstride = 0;
+    uint32_t dst_hstride = 0;
+    bool src_is_f32 = true;       // true: FP32 -> BF16; false: BF16 -> FP32
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint64_t offset_in = 0;       // byte offset
+    uint64_t offset_out = 0;      // byte offset
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
 // ============================================================================
 // Planning & Helper Functions (Host / Pure C++17)
 // ============================================================================
@@ -834,6 +881,43 @@ uint32_t emit_transpose_hsd_4core(MultiCoreCmdBuffer& cmd_buf, const TransposeHs
 uint32_t emit_concat_dim2_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim2Config& cfg);
 uint32_t emit_concat_dim0_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim0Config& cfg);
 uint32_t emit_strided_copy_2d_4core(MultiCoreCmdBuffer& cmd_buf, const StridedCopy2dConfig& cfg);
+uint32_t emit_strided_copy_4d_4core(MultiCoreCmdBuffer& cmd_buf, const StridedCopy4dConfig& cfg);
+uint32_t emit_cast_strided_4d_4core(MultiCoreCmdBuffer& cmd_buf, const CastStrided4dConfig& cfg);
+struct RelPosBdPrepConfig {
+    uint32_t S_q = 0;
+    uint32_t S_kv = 0;
+    uint32_t Tp = 0;       // S_kv (no shift) or 2*S_kv - 1 (rel_shift)
+    uint32_t S_pad = 0;    // align_up(S_kv, b_kv)
+    uint32_t n_heads = 0;
+    uint32_t head_dim = 0;
+    float attn_scale = 1.0f;
+    bool apply_rel_shift = false;
+    bool has_pos_bias = true;
+    bool has_key_mask = false;
+    bool mask_is_2d = false;
+
+    uint8_t tag_q = 4;
+    uint8_t tag_p = 7;
+    uint8_t tag_aux = 18;         // pos_u [H, D] F32 + pos_v [H, D] F32
+    uint8_t tag_mask = 16;        // [S_pad] or [S_q, S_pad] F32 additive mask (0 / -1e9)
+    uint8_t tag_scratch = 12;     // Q_u [S_q, H*D] BF16 + bd [H, S_q, S_pad] F32 + optional raw [num_cores, 64, Tp] F32
+
+    uint64_t offset_q = 0;
+    uint64_t offset_p = 0;
+    uint64_t offset_pos_u = 0;
+    uint64_t offset_pos_v = 0;
+    uint64_t offset_mask = 0;
+    uint64_t offset_out_qu = 0;
+    uint64_t offset_out_bd = 0;
+    uint64_t offset_raw_scratch = 0;
+    uint64_t offset_zero_tmask = 0; // Optional [64] F32 zeroed in scratch for JointAttention tail_mask
+    bool init_zero_tmask = false;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x19;
+};
+
+uint32_t emit_relpos_bd_prep_4core(MultiCoreCmdBuffer& cmd_buf, const RelPosBdPrepConfig& cfg);
 uint32_t emit_audio_conv1d_4core(MultiCoreCmdBuffer& cmd_buf, const AudioConv1dConfig& cfg);
 uint32_t emit_conv_transpose_1d_4core(MultiCoreCmdBuffer& cmd_buf, const ConvTranspose1dConfig& cfg);
 uint32_t emit_snake_1d_4core(MultiCoreCmdBuffer& cmd_buf, const Snake1dConfig& cfg);

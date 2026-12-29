@@ -306,6 +306,116 @@ bool SegmentRun::attention() {
     if (!pool.ensure_input_bf16(seg.attn_k, k_off, k_el)) return false;
     if (!pool.ensure_input_bf16(seg.attn_v, v_off, v_el)) return false;
 
+    // Fast path: Persistent BF16 KV-cache mirror for streaming F16 encoder self-attention
+    // (appends Kcur/Vcur into token-major [max_T, H] BF16 mirror and runs 4-core JointAttention in 1 launch!)
+    if (seg.attn_kv_k_cache != nullptr && seg.attn_kv_v_cache != nullptr) {
+        if (B != 1u || H_kv != H_q || has_any_mask || seg.attn_has_qk_norm || seg.attn_apply_rope) return false;
+        const uint32_t H_dim = H_q * D;
+        const uint32_t max_t = seg.attn_kv_max_tokens;
+        const uint32_t t_write = seg.attn_kv_write_pos;
+        if (max_t == 0 || t_write + S_q > max_t || S_kv > max_t) return false;
+        const size_t mir_bytes = static_cast<size_t>(max_t) * H_dim * sizeof(uint16_t);
+        bool k_created = false, v_created = false;
+        auto k_mir = st.get_or_alloc_kv_mirror(*rt, seg.attn_kv_k_cache, mir_bytes, mmap, k_created);
+        auto v_mir = st.get_or_alloc_kv_mirror(*rt, seg.attn_kv_v_cache, mir_bytes, mmap, v_created);
+        if (!k_mir || !v_mir) return false;
+        // If a caller pre-populated [0..t_write) externally before the first graph run, seed mirror once.
+        if (k_created && t_write > 0) {
+            auto kf = fetch_tensor_as_f32_flat(seg.attn_kv_k_cache);
+            const size_t n_seed = std::min(kf.size(), static_cast<size_t>(t_write) * H_dim);
+            if (n_seed > 0) upload_bf16_to_ion(*k_mir, 0, kf.data(), n_seed, mmap);
+        }
+        if (v_created && t_write > 0) {
+            auto vf = fetch_tensor_as_f32_flat(seg.attn_kv_v_cache);
+            std::vector<float> v_tok(static_cast<size_t>(t_write) * H_dim, 0.0f);
+            for (uint32_t c = 0; c < H_dim; ++c) {
+                for (uint32_t t = 0; t < t_write; ++t) {
+                    const size_t sidx = static_cast<size_t>(c) * max_t + t;
+                    if (sidx < vf.size()) v_tok[static_cast<size_t>(t) * H_dim + c] = vf[sidx];
+                }
+            }
+            upload_bf16_to_ion(*v_mir, 0, v_tok.data(), v_tok.size(), mmap);
+        }
+
+        const auto sp_kv = plan_joint_attention_scratch(S_q, S_kv, H_kv, D, /*has_attn_mask=*/false);
+        const uint32_t tail_valid = ((S_kv % sp_kv.b_kv) == 0u) ? sp_kv.b_kv : (S_kv % sp_kv.b_kv);
+        const uint64_t tmask_dev = st.get_or_stage_tail_mask(*rt, sp_kv.b_kv, tail_valid, mmap);
+        auto& scratch = pool.scratch_ion(static_cast<size_t>(
+            std::max<uint64_t>(sp_kv.k_scratch_bytes + sp_kv.v_scratch_bytes, 4096u)));
+        const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(S_q) * H_dim);
+
+        const uint64_t q_base = q_off & ~255ULL, q_rem = q_off & 255ULL;
+        const uint64_t k_base = k_off & ~255ULL, k_rem = k_off & 255ULL;
+        const uint64_t v_base = v_off & ~255ULL, v_rem = v_off & 255ULL;
+        const uint64_t w_byte_off = static_cast<uint64_t>(t_write) * H_dim * sizeof(uint16_t);
+        const uint64_t kw_dev = k_mir->device_addr() + w_byte_off;
+        const uint64_t vw_dev = v_mir->device_addr() + w_byte_off;
+        const uint64_t kw_base = kw_dev & ~255ULL, kw_rem = kw_dev & 255ULL;
+        const uint64_t vw_base = vw_dev & ~255ULL, vw_rem = vw_dev & 255ULL;
+
+        uint32_t sc_bits = 0;
+        std::memcpy(&sc_bits, &seg.attn_scale, sizeof(sc_bits));
+        uint64_t pk = hash_mix(0xA77E9F16ULL, topo_hash);
+        pk = hash_mix(pk, (static_cast<uint64_t>(H_q) << 32) | D);
+        pk = hash_mix(pk, (static_cast<uint64_t>(S_q) << 32) | S_kv);
+        pk = hash_mix(pk, sc_bits);
+        pk = hash_mix(pk, q_rem | (k_rem << 8) | (v_rem << 16) | (kw_rem << 24) | (vw_rem << 32));
+
+        auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+            StridedCopy4dConfig cp;
+            cp.N = 1u; cp.C = 1u; cp.H = S_q; cp.W = H_dim;
+            cp.src_nstride = S_q * H_dim; cp.src_cstride = S_q * H_dim; cp.src_hstride = H_dim;
+            cp.dst_nstride = S_q * H_dim; cp.dst_cstride = S_q * H_dim; cp.dst_hstride = H_dim;
+            cp.fmt = DmaFormat::Bf16;
+            cp.tag_in = kTagSdIn2; cp.offset_in = k_rem;
+            cp.tag_out = kTagSdWeight; cp.offset_out = kw_rem;
+            cp.emit_end_barrier = false;
+            emit_strided_copy_4d_4core(cmd, cp);
+
+            cp.tag_in = kTagSdIn3; cp.offset_in = v_rem;
+            cp.tag_out = kTagSdScale; cp.offset_out = vw_rem;
+            cp.emit_end_barrier = true; cp.barrier_msg_id = 0x18;
+            emit_strided_copy_4d_4core(cmd, cp);
+
+            JointAttentionConfig ac;
+            ac.S_q = S_q; ac.S_kv = S_kv;
+            ac.n_heads = H_q; ac.n_kv_heads = H_kv;
+            ac.head_dim = D; ac.rot_dim = D;
+            ac.attn_scale = seg.attn_scale;
+            ac.has_qk_norm = false; ac.apply_rope = false; ac.has_attn_mask = false;
+            ac.q_row_stride = H_dim; ac.k_row_stride = H_dim; ac.v_row_stride = H_dim;
+            ac.q_head_stride = D; ac.k_head_stride = D; ac.v_head_stride = D;
+            ac.out_row_stride = H_dim;
+            ac.tag_act = kTagSdScratch;
+            ac.tag_q = kTagSdIn; ac.offset_q = q_rem;
+            ac.tag_k = kTagSdWeight2; ac.offset_k = 0ULL;
+            ac.tag_v = kTagSdScale2; ac.offset_v = 0ULL;
+            ac.tag_out = kTagSdOut; ac.offset_out = 0ULL;
+            ac.offset_k_scratch = 0ULL; ac.offset_v_scratch = sp_kv.k_scratch_bytes;
+            ac.tag_dynamic = kTagSdAux; ac.offset_tail_mask = 0ULL;
+            ac.emit_end_barrier = true; ac.barrier_msg_id = 0x1A;
+            emit_joint_attention_4core(cmd, ac);
+        });
+
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pool.resident_ion().device_addr() + q_base, make_tagged_addr(kTagSdIn, 0), 0});
+        req.inputs.push_back({pool.resident_ion().device_addr() + k_base, make_tagged_addr(kTagSdIn2, 0), 0});
+        req.inputs.push_back({pool.resident_ion().device_addr() + v_base, make_tagged_addr(kTagSdIn3, 0), 0});
+        req.inputs.push_back({k_mir->device_addr(), make_tagged_addr(kTagSdWeight2, 0), 0});
+        req.inputs.push_back({v_mir->device_addr(), make_tagged_addr(kTagSdScale2, 0), 0});
+        req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
+        req.inputs.push_back({tmask_dev, make_tagged_addr(kTagSdAux, 0), 0});
+        req.outputs.push_back({kw_base, make_tagged_addr(kTagSdWeight, 0), 0});
+        req.outputs.push_back({vw_base, make_tagged_addr(kTagSdScale, 0), 0});
+        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+        prog.fill_request(req);
+        rt->launch_async(req);
+        ctx.stats.multi_fullnet_launches++;
+        st.stats.npu_attn_calls++;
+        return true;
+    }
+
     const size_t out_b_elems = static_cast<size_t>(S_q) * H_q * D;
 
     // Bound per-launch FlashAttention tile count per core (< ~150K BDC cmds, < 20 MiB/core)
