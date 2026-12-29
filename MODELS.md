@@ -97,7 +97,7 @@
 | 20 | [**Tencent Hy-MT2-7B**](#model-hy-mt2-7b) | LLM (Dense 翻译) | `llama.cpp` | `hunyuan-dense` (Post-RoPE QK-Norm) | 7.50B | `Q4_K_M` (`4.30 GiB`) | [HF](https://huggingface.co/tencent/Hy-MT2-7B-GGUF) | SoC (16G 单芯) / 8K 长文 / 切核 |
 | 21 | [**Tencent Hy-MT3-30B-A3B**](#model-hy-mt3-30b-a3b) | LLM (MoE 翻译) | `llama.cpp` | `hy_v3` (`E128/k8` + BF16 共享专家/`lm_head`) | 30.06B / A3B | `Q4_K_M` (`18.16 GiB`) | [HF](https://huggingface.co/tencent/Hy-MT3-30B-A3B-GGUF) · [MS](https://www.modelscope.cn/models/Tencent-Hunyuan/Hy-MT3-30B-A3B-GGUF) | SoC (32G 单芯) / 8K 长文 / 切核 |
 | 22 | [**LiquidAI LFM3-1.7B**](#model-lfm3-17b) | LLM (Hybrid) | `llama.cpp` | `lfm3` (13×SC `L=7` + 11×SWA/Full GQA + `attn_gate` + 4-Norm) | 1.7B | `Q4_K_M` (`1.02 GiB`) | [HF](https://huggingface.co/LiquidAI/LFM3-1.7B-GGUF) · [MS](https://www.modelscope.cn/models/LiquidAI/LFM3-1.7B-GGUF) | SoC / 8K 长文 / 切核 |
-| 23 | [**MiniCPM-V-4.7-35B-A3B**](#model-minicpm-v-47-35b-a3b) | VLM (MoE) | `llama.cpp` | `qwen35moe` (`E256/k8`) | 35B / A3B | `Q4_K_M` (`19.71 GiB`) | [HF](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) · [MS](https://www.modelscope.cn/models/OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf) | SoC |
+| 23 | [**MiniCPM-V-4.7-35B-A3B**](#model-minicpm-v-47-35b-a3b) | VLM (MoE) | `llama.cpp` | `qwen35moe` (`E256/k8`) | 35B / A3B | `Q4_K_M` (`19.71 GiB`) + ViT | [HF](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) · [MS](https://www.modelscope.cn/models/OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf) | SoC / ViT / 切核 |
 | 24 | [**MiniCPM-V-4.7-1B**](#model-minicpm-v-47-1b) | VLM (Hybrid) | `llama.cpp` | GDN+FA + ViT/Resampler | 1B | `Q4_K_M` (`641 MiB`) + ViT | [HF](https://huggingface.co/openbmb/MiniCPM-V-4.7-1B-gguf) | SoC / ViT / 切核 |
 | 25 | [**Gemma-4-E2B-it**](#model-gemma4-e2b) | Omni (V+A+T) | `llama.cpp` | `gemma4` (4-Norm+PLE) | E2B | `Q4_0/Q4_K_M/Q8_0` (`2.6–4.6G`) | [HF: ggml](https://huggingface.co/ggml-org/gemma-4-E2B-it-GGUF) · [HF: unsloth](https://huggingface.co/unsloth/gemma-4-E2B-it-GGUF) | SoC / V+A / MTP / 切核 |
 | 26 | [**Gemma-4-E4B-it**](#model-gemma4-e4b) | Omni (V+A+T) | `llama.cpp` | `gemma4` (4-Norm+PLE) | E4B | `Q4_0/Q4_K_M/Q8_0` (`4.3–7.5G`) | [HF: ggml](https://huggingface.co/ggml-org/gemma-4-E4B-it-GGUF) · [HF: unsloth](https://huggingface.co/unsloth/gemma-4-E4B-it-GGUF) | SoC / V+A / MTP |
@@ -692,7 +692,7 @@
 <a id="model-minicpm-v-47-35b-a3b"></a>
 ### 3.1 MiniCPM-V-4.7-35B-A3B
 
-- **规格与来源**：`qwen35moe`（30×GDN + 10×FA，`E256/k8`，35B/A3B），`MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf`（`19.713 GiB`）；静态 / 峰值 ION（`-c 9728`）：`22.22 / 23.01 GiB`（其 SigLIP `mmproj-f16` 暂安全回退 CPU）；来源：[HF](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) · [MS](https://www.modelscope.cn/models/OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf)。
+- **规格与来源**：`qwen35moe`（30×GDN + 10×FA，`E256/k8`，35B/A3B）+ 27L SigLIP + Layer-6 窗口注意力 `vit_merger` + 2×2 `DownsampleMLP`（16× / 4× 双模式），`MiniCPM-V-4_7-35B-A3B-Q4_K_M.gguf`（`19.713 GiB`）+ `mmproj-model-f16.gguf`（16×，`1.04 GiB`）/ `mmproj-model-f16-4x.gguf`（4×）；静态 / 峰值 ION（`-c 9728`）：`22.22 / 23.01 GiB`；来源：[HF](https://huggingface.co/openbmb/MiniCPM-V-4.7-35B-A3B-gguf) · [MS](https://www.modelscope.cn/models/OpenBMB/MiniCPM-V-4.7-35B-A3B-gguf)。
 
 #### 条件 A：单芯 SoC 4 核 — 单流服务与精度（最多 5 条）
 | 版本 | 负载规格 | TTFT (s) | 独立 Prefill (t/s) | TPS (t/s) | PPL (ΔPPL) | Cos / 客观集 | 投毒 |
@@ -706,6 +706,16 @@
 |---|---|---:|---:|---:|---:|---:|---|
 | PR #35 | `llama-batched-bench` | 42.22 | 59.63 | 75.24 | **101.39** | 1,284.05 | `23.01 GiB` / `fallback=0` |
 | PR #35 | `llama-server` (`-np 8 -cb`) | 40.70 | 56.60 | 67.22 | 75.14 | — | 启动 `18.41 s` / `8/8 EXACT` |
+
+#### 条件 B：单芯 SoC 多模态视觉塔（16× / 4×）与 `1/2/4-Core` 切核（PR #136，实硅，最多 5 条）
+| 版本 | 模式与分辨率 | 8 核 ARM CPU (ms) | 4 核 NPU 冷态 (ms) | 4 核 NPU 热态 (ms) | vs CPU 加速比 | 2 核 / 1 核热态 (ms) | 视觉输出 Cos | 端到端 `zyxt` Logits Cos | 2c=4c 与 `1024 MiB` 投毒 |
+|---|---|---:|---:|---:|---:|---|---:|---:|---|
+| PR #136 | 16× `448×448` (`65 tok`) | 189,560.10 | 319.61 | **99.77** | **1,900×** | `170.49` / `252.96` | **0.999851** | **0.999301**（Top-5 100%） | 逐字节一致 |
+| PR #136 | 4× `448×448` (`257 tok`) | 370,348.62 | 419.34 | **125.00** | **2,963×** | `194.20` / `385.95` | **0.999841** | **0.999134**（Top-5 100%） | 逐字节一致 |
+| PR #136 | 16× HD `1280×960`（7 切片） | — | 1,073.55 | **705.71** | 亚秒级 | — | **0.999809** | `fallback=0` | PASS |
+| PR #136 | 4× HD `1280×960`（7 切片） | — | 1,381.29 | **897.04** | 亚秒级 | — | **0.999788** | `fallback=0` | PASS |
+
+> 注：PR #136 同期在 `llama-bench`（最新上游 `llama.cpp`）复测文本主干零退化：`pp512 = 1,340.84 t/s`、`tg128 = 44.48 t/s`（`B=4 S_TG = 73.58 t/s`，`fallback=0`）。
 
 ---
 
