@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cv84x6/runtime.hpp"
+#include "../workers.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -21,25 +22,30 @@ namespace cv84x6::backend {
 class LoopCommandBuffer {
 public:
     void launch(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
-                const std::vector<TensorBinding>& bindings, bool use_mmap) {
-        launch_impl(rt, cmd, bindings, use_mmap, /*sync=*/true);
+                const std::vector<TensorBinding>& bindings, bool use_mmap,
+                detail::WorkerPool* pool = nullptr) {
+        launch_impl(rt, cmd, bindings, use_mmap, /*sync=*/true, pool);
     }
 
     void launch_async(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
-                      const std::vector<TensorBinding>& bindings, bool use_mmap) {
-        launch_impl(rt, cmd, bindings, use_mmap, /*sync=*/false);
+                      const std::vector<TensorBinding>& bindings, bool use_mmap,
+                      detail::WorkerPool* pool = nullptr) {
+        launch_impl(rt, cmd, bindings, use_mmap, /*sync=*/false, pool);
     }
 
 private:
     void launch_impl(BareRuntime& rt, const MultiCoreCmdBuffer& cmd,
-                     const std::vector<TensorBinding>& bindings, bool use_mmap, bool sync) {
+                     const std::vector<TensorBinding>& bindings, bool use_mmap, bool sync,
+                     detail::WorkerPool* pool) {
         MultiFullnetRequest req;
         req.num_cores = cmd.num_cores();
         req.inputs = bindings;
         size_t max_stream = 4096u;
+        size_t total_upload_bytes = 0u;
         for (uint32_t c = 0; c < req.num_cores; ++c) {
             const auto& core = cmd.core(c);
             max_stream = std::max({max_stream, core.bdc_size(), core.gdma_size()});
+            total_upload_bytes += core.bdc_size() + core.gdma_size();
             if (max_stream > std::numeric_limits<uint32_t>::max()) {
                 throw std::overflow_error("loop: command stream exceeds descriptor size");
             }
@@ -70,13 +76,30 @@ private:
             }
         };
         for (uint32_t c = 0; c < req.num_cores; ++c) {
-            const auto& core = cmd.core(c);
             const size_t bdc_off = 2u * c * stride;
             const size_t gdma_off = bdc_off + stride;
             req.bdc_cmd_addrs[c] = base + bdc_off;
             req.gdma_cmd_addrs[c] = base + gdma_off;
-            upload(bdc_off, core.bdc_data(), core.bdc_size());
-            upload(gdma_off, core.gdma_data(), core.gdma_size());
+        }
+        // Parallelize per-core memcpy + cache flush across host cores for large dynamic streams.
+        if (dst && pool && req.num_cores > 1u && total_upload_bytes >= (128u << 10)) {
+            pool->parallel_for(req.num_cores, 1u, [&](size_t cb, size_t ce) {
+                for (size_t c = cb; c < ce; ++c) {
+                    const auto& core = cmd.core(static_cast<uint32_t>(c));
+                    const size_t bdc_off = 2u * c * stride;
+                    const size_t gdma_off = bdc_off + stride;
+                    upload(bdc_off, core.bdc_data(), core.bdc_size());
+                    upload(gdma_off, core.gdma_data(), core.gdma_size());
+                }
+            });
+        } else {
+            for (uint32_t c = 0; c < req.num_cores; ++c) {
+                const auto& core = cmd.core(c);
+                const size_t bdc_off = 2u * c * stride;
+                const size_t gdma_off = bdc_off + stride;
+                upload(bdc_off, core.bdc_data(), core.bdc_size());
+                upload(gdma_off, core.gdma_data(), core.gdma_size());
+            }
         }
         if (sync) {
             rt.launch_sync(req);

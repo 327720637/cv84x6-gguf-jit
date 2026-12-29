@@ -5659,7 +5659,7 @@ bool ac_match_unrolled_lstm_seq(const ggml_tensor* seq_node, MatchedUnrolledLstm
         cur = ac_strip_reshape_cont(cur->src[0]);
     }
     if (cur) rev_steps.push_back(cur);
-    if (rev_steps.size() < 2u || rev_steps.size() > 1024u) return false;
+    if (rev_steps.size() < 2u || rev_steps.size() > 4096u) return false;
     std::vector<const ggml_tensor*> steps(rev_steps.rbegin(), rev_steps.rend());
     out.T = static_cast<uint32_t>(steps.size());
 
@@ -5839,10 +5839,33 @@ std::vector<uint16_t> pack_2d_weight_to_bf16(const ggml_tensor* w, uint32_t N_pa
     return out;
 }
 
+// Hardware budget guardrails for unrolled LSTM/BiLSTM fusion:
+// - 20-bit hardware cmd_id_dep counter limit is 1,048,575; keep a safe 900,000-cmd ceiling per chunk.
+// - Bound total plan ION working set (weights + activations + dynamic buffers) to 256 MiB.
+constexpr uint64_t kAudioLstmCmdBudgetLimit = 900000ULL;
+constexpr uint64_t kAudioLstmMaxIonBytes = 256ULL << 20;
+
+uint64_t estimate_audio_lstm_dir_cmds(uint32_t T, uint32_t H, uint32_t num_cores) {
+    const uint32_t nc = std::max<uint32_t>(1u, num_cores);
+    const uint32_t h_per_core = (H + nc - 1u) / nc;
+    const uint32_t n_tiles = std::max<uint32_t>(1u, (h_per_core + 15u) / 16u);
+    return static_cast<uint64_t>(T) * (140ULL * static_cast<uint64_t>(n_tiles) + 64ULL) + 4096ULL;
+}
+
+bool audio_lstm_within_ion_budget(uint64_t act_bytes, uint64_t dyn_bytes, uint64_t w_bytes) {
+    if (act_bytes > kAudioLstmMaxIonBytes || dyn_bytes > kAudioLstmMaxIonBytes || w_bytes > kAudioLstmMaxIonBytes) {
+        return false;
+    }
+    const uint64_t sum1 = act_bytes + dyn_bytes;
+    if (sum1 < act_bytes || sum1 > kAudioLstmMaxIonBytes) return false;
+    const uint64_t sum2 = sum1 + w_bytes;
+    return sum2 >= sum1 && sum2 <= kAudioLstmMaxIonBytes;
+}
+
 bool try_execute_audio_unrolled_lstm_family(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
     if (!cgraph) return false;
     const int n_nodes = ggml_graph_n_nodes(cgraph);
-    if (n_nodes < 100 || n_nodes > 25000) return false;
+    if (n_nodes < 100) return false;
 
     BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
     if (!rt) return false;
@@ -5898,6 +5921,16 @@ bool try_execute_audio_unrolled_lstm_family(BackendContext& ctx, ggml_cgraph* cg
                 break;
             }
             if (only_lstm) {
+                const uint64_t est_dir_cmds = estimate_audio_lstm_dir_cmds(lm.T, lm.H, rt->num_cores());
+                const uint64_t est_w_bytes =
+                    (static_cast<uint64_t>(lm.H_in) + static_cast<uint64_t>(lm.H)) * (4ULL * lm.H) * 2ULL;
+                const uint64_t est_act_bytes =
+                    static_cast<uint64_t>(lm.T) * (static_cast<uint64_t>(lm.H_in) + 5ULL * lm.H) * 2ULL + 65536ULL;
+                const uint64_t est_dyn_bytes = static_cast<uint64_t>(lm.T) * 4ULL + 4096ULL;
+                if (est_dir_cmds > kAudioLstmCmdBudgetLimit ||
+                    !audio_lstm_within_ion_budget(est_act_bytes, est_dyn_bytes, est_w_bytes)) {
+                    return false;
+                }
                 auto& cs = get_conformer_state(ctx);
                 uint64_t pkey = 0x4C53544D30303031ULL;
                 pkey = mix_hash(pkey, (static_cast<uint64_t>(lm.T) << 32) | (static_cast<uint64_t>(lm.H_in) << 16) | lm.H);
@@ -6141,6 +6174,26 @@ bool try_execute_audio_unrolled_lstm_family(BackendContext& ctx, ggml_cgraph* cg
                         const float clamp_min = ac_op_f32(dur_clamped, 0);
                         const float clamp_max = ac_op_f32(dur_clamped, 1);
 
+                        const uint64_t est_dir_cmds = estimate_audio_lstm_dir_cmds(T, H, rt->num_cores());
+                        const uint64_t est_n_bilstm = static_cast<uint64_t>(blocks.size()) + 1ULL;
+                        const uint64_t est_w_bytes =
+                            est_n_bilstm * 2ULL * (static_cast<uint64_t>(H_cat) + static_cast<uint64_t>(H)) *
+                                (4ULL * H) * 2ULL +
+                            static_cast<uint64_t>(H_bi) * static_cast<uint64_t>(dur_pad) * 2ULL;
+                        const uint64_t est_act_bytes =
+                            static_cast<uint64_t>(T) *
+                                (2ULL * H_cat + static_cast<uint64_t>(H_bi) + 4ULL * H + dur_pad) * 2ULL +
+                            65536ULL;
+                        const uint64_t est_dyn_bytes =
+                            static_cast<uint64_t>(T) * 4ULL +
+                            static_cast<uint64_t>(blocks.size()) * (2ULL * H_bi * 4ULL + 512ULL) + 8192ULL;
+                        if (est_dir_cmds > kAudioLstmCmdBudgetLimit ||
+                            !audio_lstm_within_ion_budget(est_act_bytes, est_dyn_bytes, est_w_bytes)) {
+                            return false;
+                        }
+                        const uint32_t dir_flush_watermark = static_cast<uint32_t>(
+                            std::min<uint64_t>(500000ULL, kAudioLstmCmdBudgetLimit - est_dir_cmds));
+
                         auto& cs = get_conformer_state(ctx);
                         uint64_t pkey = 0x4455524C53544D31ULL;
                         pkey = mix_hash(pkey, (static_cast<uint64_t>(T) << 32) | (static_cast<uint64_t>(H) << 16) | style_dim);
@@ -6278,7 +6331,7 @@ bool try_execute_audio_unrolled_lstm_family(BackendContext& ctx, ggml_cgraph* cg
                                     max_id = std::max(max_id, std::max(cmd_ptr->core(c).bdc_cmd_count(),
                                                                        cmd_ptr->core(c).gdma_cmd_count()));
                                 }
-                                if (max_id >= watermark) {
+                                if (max_id > 0u && max_id >= watermark) {
                                     cmd_ptr->finalize();
                                     pl.progs.push_back(detail::StaticProgram::upload(*rt, *cmd_ptr, mmap));
                                     cmd_ptr = std::make_unique<MultiCoreCmdBuffer>(rt->topology());
@@ -6290,7 +6343,7 @@ bool try_execute_audio_unrolled_lstm_family(BackendContext& ctx, ggml_cgraph* cg
                                                    const BiOffs& bo, bool has_mask, bool has_fb, bool has_rb) {
                                 for (int dir = 0; dir < 2; ++dir) {
                                     // Keep per-chunk cmd_id_dep strictly below 20-bit HW limit (1,048,575)
-                                    maybe_flush_cmd(500000u);
+                                    maybe_flush_cmd(dir_flush_watermark);
                                     auto& cmd = *cmd_ptr;
                                     // Reset h_state, c_state to zero
                                     emit_copy_2d_bf16_4core(cmd, 1u, H, 10u, off_zero_hc, H, 0u, 4u, off_h_st, H, 0u, take_msg());

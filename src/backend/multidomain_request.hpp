@@ -128,23 +128,25 @@ struct MultiDomainRequest {
     bool prepare_masks();
     bool stage_inputs();
     void upload_ple_tok_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list,
-                             uint32_t ple_layers = 0);
+                             uint32_t ple_layers = 0, IonBuffer* neu_override = nullptr);
     void upload_hidden_rows(const NeuronLayout& nl, const std::vector<uint32_t>& tok_list,
-                            uint64_t dst_off_override = UINT64_MAX);
+                            uint64_t dst_off_override = UINT64_MAX, IonBuffer* neu_override = nullptr);
     void fill_domains_rope_mask(const std::vector<RopeMaskLayout>& dom_layouts, uint64_t total_rope_bytes,
                                 const int32_t* pos_ptr, const std::vector<uint32_t>& tok_list, uint32_t cur_M,
                                 const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks,
                                 const std::vector<uint32_t>* dom_r_shifts = nullptr,
                                 int swa_sub_domain = -1, uint32_t swa_sub_M = 0,
                                 const std::vector<uint32_t>* swa_sub_bkts = nullptr,
-                                const std::vector<uint32_t>* swa_sub_r_shifts = nullptr);
+                                const std::vector<uint32_t>* swa_sub_r_shifts = nullptr,
+                                IonBuffer* rope_override = nullptr);
     void fill_all_domains_rope_mask(const CachedLlmPlan& plan, const int32_t* pos_ptr,
                                     const std::vector<uint32_t>& tok_list, uint32_t cur_M,
                                     const std::vector<uint32_t>& dom_buckets, bool use_pruned_masks,
                                     const std::vector<uint32_t>* dom_r_shifts = nullptr,
                                     int swa_sub_domain = -1, uint32_t swa_sub_M = 0,
                                     const std::vector<uint32_t>* swa_sub_bkts = nullptr,
-                                    const std::vector<uint32_t>* swa_sub_r_shifts = nullptr);
+                                    const std::vector<uint32_t>* swa_sub_r_shifts = nullptr,
+                                    IonBuffer* rope_override = nullptr);
     std::vector<uint32_t> compute_dom_buckets(const std::vector<uint32_t>& tok_list, bool use_pruned_masks,
                                               bool use_256_align);
     bool resolve_head_w(uint64_t& w_off, uint64_t& q_off, uint32_t& bits, uint32_t& gs, uint16_t& sym_zp);

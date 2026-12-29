@@ -64,7 +64,9 @@ ggml_status execute_matched_multidomain_llm_graph(BackendContext& ctx, const Mat
     BufferContext* wbuf0 = find_buffer(g.layers[0].attn_norm_w->buffer);
     if (!wbuf0) return GGML_STATUS_FAILED;
     MultiDomainRequest request{ctx, g, rt, wbuf0};
-    if (!request.discover() || !request.prepare_masks() || !request.stage_inputs()) return GGML_STATUS_FAILED;
+    if (!request.discover()) return GGML_STATUS_FAILED;
+    if (!request.prepare_masks()) return GGML_STATUS_FAILED;
+    if (!request.stage_inputs()) return GGML_STATUS_FAILED;
     ctx.begin_logits_generation();
     return request.run();
 }

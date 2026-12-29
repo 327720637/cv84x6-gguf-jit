@@ -155,8 +155,10 @@ bool VirtualIonPool::free(uint64_t phys_addr) {
     return true;
 }
 
-bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_bytes, bool* out_repeated) {
+bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_bytes,
+                           bool* out_repeated, uint64_t* out_alloc_id) {
     if (out_repeated) *out_repeated = false;
+    if (out_alloc_id) *out_alloc_id = 0;
     if (size_bytes == 0) return true;
     if (!src) return false;
     std::lock_guard<std::mutex> lk(mu_);
@@ -168,6 +170,7 @@ bool VirtualIonPool::write(uint64_t phys_addr, const void* src, uint64_t size_by
     ++a->generation;
     const bool repeated = a->writes.repeated(off) && !a->is_cmd_buf;
     if (out_repeated) *out_repeated = repeated;
+    if (out_alloc_id) *out_alloc_id = a->is_cmd_buf ? 0ULL : a->allocation_id;
     return true;
 }
 
@@ -241,8 +244,10 @@ bool VirtualIonPool::unmap_vaddr(void* vaddr, uint64_t size_bytes) {
     return true;
 }
 
-bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes, bool* out_repeated) {
+bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes,
+                                 bool* out_repeated, uint64_t* out_alloc_id) {
     if (out_repeated) *out_repeated = false;
+    if (out_alloc_id) *out_alloc_id = 0;
     std::lock_guard<std::mutex> lk(mu_);
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) return false;
@@ -255,6 +260,7 @@ bool VirtualIonPool::flush_range(uint64_t phys_addr, uint64_t offset, uint64_t s
     const uint64_t key_off = base_off + offset;
     const bool repeated = a->writes.repeated(key_off) && !a->is_cmd_buf;
     if (out_repeated) *out_repeated = repeated;
+    if (out_alloc_id) *out_alloc_id = a->is_cmd_buf ? 0ULL : a->allocation_id;
     return true;
 }
 

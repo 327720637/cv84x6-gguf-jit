@@ -2590,7 +2590,8 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
     std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> timing_gdma(nr);
     std::vector<std::vector<SimDecodedCdma>> timing_cdma(nr);
     std::vector<TagAddressTable> tags(nr);
-    uint64_t mc_dyn_jit_bytes = 0;
+    uint64_t max_rank_dyn = 0;
+    uint64_t sum_rank_dyn = 0;
     for (size_t r = 0; r < nr; ++r) {
         const auto& req = reqs[r];
         if (!ions[r] || !caches[r] || req.num_cores != nc || req.sccl.chip_num != nr ||
@@ -2623,7 +2624,8 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
             timing_bdc[r][c] = *bsp;
             timing_gdma[r][c] = *gsp;
         }
-        mc_dyn_jit_bytes = std::max(mc_dyn_jit_bytes, rank_dyn);
+        max_rank_dyn = std::max(max_rank_dyn, rank_dyn);
+        sum_rank_dyn += rank_dyn;
         uint8_t* ptr = nullptr;
         uint64_t available = 0;
         if (!ions[r]->resolve_slice(req.cdma_cmd_addrs[0], ptr, available)) {
@@ -2641,6 +2643,9 @@ SimExecResult SimIsaExecutor::execute_multi_chip_sccl(
         }
     }
     if (timing_) {
+        // Multi-rank dynamic JIT command emission runs in parallel across threads sharing the
+        // single Cortex-A55 host DDR controller (~1.61x effective speedup across 2+ threads).
+        const uint64_t mc_dyn_jit_bytes = std::max<uint64_t>(max_rank_dyn, (sum_rank_dyn * uint64_t{62}) / uint64_t{100});
         const uint64_t tag9 = tags[0].valid[9u] ? tags[0].base_phys[9u] : 0;
         res.timing = timing_->simulate_multi_chip_launch(
             static_cast<uint32_t>(nr), nc, timing_bdc, timing_gdma, timing_cdma, mc_dyn_jit_bytes, tag9,

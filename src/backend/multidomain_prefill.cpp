@@ -84,24 +84,31 @@ ggml_status MultiDomainRequest::prefill() {
 
 void MultiDomainRequest::prefill_prefix() {
     // Segment 1: layers [0 .. seg1_end) on all g.M input tokens (chunked).
-    // Raise default unified chunk cap from 512 -> 2048 so -ub 2048 reads layer weights ONCE
-    // instead of 4x (eliminating the -25% -ub 2048 regression on 42L PLE / multi-domain models!).
+    // For gated-PLE models, keep default chunk cap at 512 with A/B double-buffered async
+    // CPU-NPU overlap: DQ2 matmul tiles Tm <= 512 anyway, so 512 avoids 4x PLE/activation/mask
+    // DDR bloat and SWA 3-group overhead while hiding chunk k+1 Host PLE dequant + RoPE/mask
+    // completely inside chunk k NPU execution.
     const uint32_t env_cap = static_cast<uint32_t>(std::max(0, env_int("CV84X6_MD_PREFILL_CHUNK", 0)));
-    const uint32_t base_cap = (env_cap > 0u) ? env_cap : (all_unified_kv ? 2048u : 512u);
+    const uint32_t default_unified_cap = g.has_gated_ple ? 512u : 2048u;
+    const uint32_t base_cap = (env_cap > 0u) ? env_cap : (all_unified_kv ? default_unified_cap : 512u);
     const uint32_t chunk_cap = all_unified_kv ? base_cap : std::max<uint32_t>(1u, base_cap / graph_fa_streams);
     const uint32_t total_steps = all_unified_kv ? g.M : (g.M / graph_fa_streams);
     const bool allow_dom_opt = !env_flag("CV84X6_NO_MD_CAUSAL_MASK");
 
     auto find_min_active_col = [](const KvDomain& dom, const std::vector<uint32_t>& tok_list) -> uint32_t {
-        if (!dom.has_full_mask || dom.full_mask_f16.empty() || dom.full_mask_cols == 0u) return 0u;
-        uint32_t min_c = dom.full_mask_cols;
+        if (!dom.has_full_mask || dom.full_mask_f16.empty() || dom.full_mask_cols == 0u || tok_list.empty()) return 0u;
         const uint32_t cols = dom.full_mask_cols;
         const uint16_t* mf = dom.full_mask_f16.data();
+        // FP16 values <= -1e4f are negative with exponent/mantissa >= 0xF0E2 (-10000 in FP16 is 0xF0E2; -inf is 0xFC00).
+        auto is_active_f16 = [](uint16_t h) noexcept -> bool {
+            return (h & 0x8000u) == 0u || h < 0xF0E2u;
+        };
+        uint32_t min_c = cols;
         for (uint32_t tok : tok_list) {
             const uint16_t* row = mf + static_cast<size_t>(tok) * cols;
             const uint32_t limit = std::min(min_c, cols);
             for (uint32_t c = 0; c < limit; ++c) {
-                if (f16_to_f32(row[c]) > -1e4f) {
+                if (is_active_f16(row[c])) {
                     min_c = c;
                     break;
                 }
@@ -110,63 +117,113 @@ void MultiDomainRequest::prefill_prefix() {
         }
         return (min_c < cols) ? min_c : 0u;
     };
+    auto find_max_active_col_fast = [](const KvDomain& dom, const std::vector<uint32_t>& tok_list) -> uint32_t {
+        const uint32_t cols = dom.full_mask_cols;
+        const uint16_t* mf = dom.full_mask_f16.data();
+        auto is_active_f16 = [](uint16_t h) noexcept -> bool {
+            return (h & 0x8000u) == 0u || h < 0xF0E2u;
+        };
+        uint32_t max_c = 0u;
+        // Scan in reverse token order so causal/SWA masks immediately raise max_c on the last token,
+        // pruning the scan range of every preceding row down to O(1) elements.
+        for (size_t ri = tok_list.size(); ri > 0u; --ri) {
+            const uint16_t* row = mf + static_cast<size_t>(tok_list[ri - 1u]) * cols;
+            for (uint32_t c = cols; c > max_c + 1u; --c) {
+                if (is_active_f16(row[c - 1u])) {
+                    max_c = c - 1u;
+                    break;
+                }
+            }
+            if (max_c + 1u >= cols) return cols - 1u;
+        }
+        return max_c;
+    };
+
+    struct ChunkDesc {
+        uint32_t c0 = 0;
+        uint32_t cur_tps = 0;
+        uint32_t cur_M = 0;
+        std::vector<uint32_t> tok_list;
+        bool all_single_contig = false;
+        std::vector<uint32_t> dom_bkts;
+        std::vector<uint32_t> dom_r_shifts;
+        int swa_sub_domain = -1;
+        uint32_t swa_sub_M = 0;
+        std::vector<uint32_t> swa_sub_r_shifts;
+        std::vector<uint32_t> swa_sub_bkts;
+        uint64_t plan_key = 0;
+        MultiDomainPlanReq mreq;
+        bool use_lru = false;
+        CachedLlmPlan* plan = nullptr;
+    };
+
+    const uint32_t prefix_ple_layers = slice_prefix_ple ? static_cast<uint32_t>(seg1_end) : 0u;
+    const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
+
+    std::vector<ChunkDesc> chunks;
+    chunks.reserve((total_steps + chunk_cap - 1u) / chunk_cap);
+    size_t non_lru_chunks = 0u;
 
     for (uint32_t c0 = 0; c0 < total_steps; c0 += chunk_cap) {
-        const uint32_t cur_tps = std::min(chunk_cap, total_steps - c0);
-        const uint32_t cur_M = all_unified_kv ? cur_tps : (graph_fa_streams * cur_tps);
-        std::vector<uint32_t> tok_list;
-        tok_list.reserve(cur_M);
+        ChunkDesc ck;
+        ck.c0 = c0;
+        ck.cur_tps = std::min(chunk_cap, total_steps - c0);
+        ck.cur_M = all_unified_kv ? ck.cur_tps : (graph_fa_streams * ck.cur_tps);
+        ck.tok_list.reserve(ck.cur_M);
         if (all_unified_kv) {
-            for (uint32_t i = 0; i < cur_M; ++i) tok_list.push_back(c0 + i);
+            for (uint32_t i = 0; i < ck.cur_M; ++i) ck.tok_list.push_back(c0 + i);
         } else {
             const uint32_t tps_total = g.M / graph_fa_streams;
             for (uint32_t s = 0; s < graph_fa_streams; ++s) {
-                for (uint32_t i = 0; i < cur_tps; ++i) tok_list.push_back(s * tps_total + c0 + i);
+                for (uint32_t i = 0; i < ck.cur_tps; ++i) ck.tok_list.push_back(s * tps_total + c0 + i);
             }
         }
 
         std::vector<std::vector<KvWriteRun>> dom_runs(domains.size());
-        bool all_single_contig = all_unified_kv;
+        ck.all_single_contig = all_unified_kv;
         for (size_t d = 0; d < domains.size(); ++d) {
             if (!domains[d].has_owner) continue;
             if (all_unified_kv) {
-                auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
-                    return domains[d].k_idxs[tok_list[i]];
+                auto runs = detail::kv_write_runs(ck.cur_M, [&](uint32_t i) {
+                    return domains[d].k_idxs[ck.tok_list[i]];
                 });
                 const uint64_t ws0 = runs.empty() ? 0ULL : (runs[0].cell_offset * domains[d].head_dim * 2ULL);
                 if (runs.size() == 1u && (ws0 & 255ULL) == 0ULL) {
                     // Single contiguous aligned write: use shifted write tag!
                 } else {
-                    all_single_contig = false;
+                    ck.all_single_contig = false;
                     dom_runs[d] = std::move(runs);
                 }
             }
         }
-        // If any domain needs explicit write_runs, pass explicit write_runs for all owning domains
-        if (all_unified_kv && !all_single_contig) {
+        if (all_unified_kv && !ck.all_single_contig) {
             for (size_t d = 0; d < domains.size(); ++d) {
                 if (!domains[d].has_owner || !dom_runs[d].empty()) continue;
-                dom_runs[d] = detail::kv_write_runs(cur_M, [&](uint32_t i) {
-                    return domains[d].k_idxs[tok_list[i]];
+                dom_runs[d] = detail::kv_write_runs(ck.cur_M, [&](uint32_t i) {
+                    return domains[d].k_idxs[ck.tok_list[i]];
                 });
             }
         }
 
-        // Compute per-domain active-window KV read shift (for SWA), KV bucket, and causal suffix!
-        std::vector<uint32_t> dom_bkts(domains.size(), 64u);
-        std::vector<uint32_t> dom_r_shifts(domains.size(), 0u);
+        ck.dom_bkts.assign(domains.size(), 64u);
+        ck.dom_r_shifts.assign(domains.size(), 0u);
         std::vector<bool> dom_causal(domains.size(), false);
         for (size_t d = 0; d < domains.size(); ++d) {
             const auto& dom = domains[d];
-            const detail::AttentionMask mv(
-                dom.k_idxs.empty() ? nullptr : dom.k_idxs.data(),
-                dom.has_full_mask ? dom.full_mask_f16.data() : nullptr,
-                dom.has_full_kv_rows ? dom.full_kv_rows.data() : nullptr,
-                dom.max_seq, dom.full_mask_cols, g.M, dom.full_kv_rows_slices);
-            const uint32_t max_col = mv.last(tok_list.size(), [&](size_t ii) { return tok_list[ii]; });
+            uint32_t max_col = 0u;
+            if (!dom.has_full_kv_rows && dom.has_full_mask && !dom.full_mask_f16.empty() && dom.full_mask_cols > 0u) {
+                max_col = find_max_active_col_fast(dom, ck.tok_list);
+            } else {
+                const detail::AttentionMask mv(
+                    dom.k_idxs.empty() ? nullptr : dom.k_idxs.data(),
+                    dom.has_full_mask ? dom.full_mask_f16.data() : nullptr,
+                    dom.has_full_kv_rows ? dom.full_kv_rows.data() : nullptr,
+                    dom.max_seq, dom.full_mask_cols, g.M, dom.full_kv_rows_slices);
+                max_col = mv.last(ck.tok_list.size(), [&](size_t ii) { return ck.tok_list[ii]; });
+            }
             uint32_t r_shift = 0u;
             if (allow_dom_opt && all_unified_kv && !dom.has_full_kv_rows && dom.has_full_mask) {
-                const uint32_t min_col = find_min_active_col(dom, tok_list);
+                const uint32_t min_col = find_min_active_col(dom, ck.tok_list);
                 if (min_col >= 64u && min_col <= max_col) {
                     uint32_t col_align = 64u;
                     while (((static_cast<uint64_t>(col_align) * dom.head_dim * 2ULL) & 255ULL) != 0ULL) {
@@ -182,32 +239,25 @@ void MultiDomainRequest::prefill_prefix() {
                 r_shift = 0u;
                 bkt = choose_kv_bucket(max_col + 1u, dom.max_seq, /*use_256_align=*/all_unified_kv);
             }
-            dom_r_shifts[d] = r_shift;
-            dom_bkts[d] = bkt;
-            if (allow_dom_opt && all_unified_kv && all_single_contig && !dom.has_full_kv_rows &&
-                dom.has_owner && cur_M > 1u) {
-                const uint64_t k0 = static_cast<uint64_t>(dom.k_idxs[tok_list[0]] % dom.max_seq);
+            ck.dom_r_shifts[d] = r_shift;
+            ck.dom_bkts[d] = bkt;
+            if (allow_dom_opt && all_unified_kv && ck.all_single_contig && !dom.has_full_kv_rows &&
+                dom.has_owner && ck.cur_M > 1u) {
+                const uint64_t k0 = static_cast<uint64_t>(dom.k_idxs[ck.tok_list[0]] % dom.max_seq);
                 if (k0 >= r_shift && (!dom.has_full_mask || r_shift + bkt <= dom.full_mask_cols)) {
                     const uint16_t* mptr = dom.has_full_mask
                                                ? (dom.full_mask_f16.data() +
-                                                  static_cast<size_t>(tok_list[0]) * dom.full_mask_cols + r_shift)
+                                                  static_cast<size_t>(ck.tok_list[0]) * dom.full_mask_cols + r_shift)
                                                : nullptr;
-                    dom_causal[d] = detail::causal_suffix(cur_M, k0 - r_shift, bkt, mptr, dom.full_mask_cols);
+                    dom_causal[d] = detail::causal_suffix(ck.cur_M, k0 - r_shift, bkt, mptr, dom.full_mask_cols);
                 }
             }
         }
 
-        // Optional Attention-only sub-chunking for a non-causal unified sliding-window domain
-        // (e.g. E4B SWA window=512 at cur_M=2048 -> 4x512 FA with active-window r_shift & causal_suffix,
-        // while Q/K/V/O/FFN/PLE weights are STILL read strictly ONCE at full cur_M=2048!).
-        int swa_sub_domain = -1;
-        uint32_t swa_sub_M = 0u;
         uint64_t swa_k0 = 0ULL;
-        std::vector<uint32_t> swa_sub_r_shifts;
-        std::vector<uint32_t> swa_sub_bkts;
         std::vector<bool> swa_sub_causal;
-        if (allow_dom_opt && all_unified_kv && all_single_contig && !mrope_used &&
-            !any_fused_qkv && !any_attn_gate && cur_M >= 1024u && (cur_M % 512u) == 0u &&
+        if (allow_dom_opt && all_unified_kv && ck.all_single_contig && !mrope_used &&
+            !any_fused_qkv && !any_attn_gate && ck.cur_M >= 1024u && (ck.cur_M % 512u) == 0u &&
             !env_flag("CV84X6_NO_SWA_SUBCHUNK")) {
             for (size_t d = 0; d < domains.size(); ++d) {
                 const auto& dom = domains[d];
@@ -217,10 +267,10 @@ void MultiDomainRequest::prefill_prefix() {
                     if (layer_domain[li] == d) ++d_layers;
                 }
                 if (seg1_end + d_layers * 2u + 3u > 108u) continue;
-                const uint64_t k0 = static_cast<uint64_t>(dom.k_idxs[tok_list[0]] % dom.max_seq);
-                if (k0 + cur_M > dom.max_seq) continue;
+                const uint64_t k0 = static_cast<uint64_t>(dom.k_idxs[ck.tok_list[0]] % dom.max_seq);
+                if (k0 + ck.cur_M > dom.max_seq) continue;
                 const uint32_t sub_m = 512u;
-                const uint32_t n_sub = cur_M / sub_m;
+                const uint32_t n_sub = ck.cur_M / sub_m;
                 std::vector<uint32_t> rsh(n_sub, 0u), bks(n_sub, 64u);
                 std::vector<bool> csl(n_sub, false);
                 uint64_t sub_pairs = 0ULL;
@@ -234,8 +284,8 @@ void MultiDomainRequest::prefill_prefix() {
                 }
                 bool ok_sub = true;
                 for (uint32_t s = 0; s < n_sub; ++s) {
-                    std::vector<uint32_t> sub_toks(tok_list.begin() + static_cast<ptrdiff_t>(s * sub_m),
-                                                   tok_list.begin() + static_cast<ptrdiff_t>((s + 1u) * sub_m));
+                    std::vector<uint32_t> sub_toks(ck.tok_list.begin() + static_cast<ptrdiff_t>(s * sub_m),
+                                                   ck.tok_list.begin() + static_cast<ptrdiff_t>((s + 1u) * sub_m));
                     const uint32_t max_c = mv.last(sub_toks.size(), [&](size_t ii) { return sub_toks[ii]; });
                     const uint32_t min_c = find_min_active_col(dom, sub_toks);
                     uint32_t rs_s = 0u;
@@ -261,91 +311,95 @@ void MultiDomainRequest::prefill_prefix() {
                     }
                     sub_pairs += static_cast<uint64_t>(sub_m) * (csl[s] ? (bk_s / 2u) : bk_s);
                 }
-                const uint64_t full_pairs = static_cast<uint64_t>(cur_M) * dom_bkts[d];
+                const uint64_t full_pairs = static_cast<uint64_t>(ck.cur_M) * ck.dom_bkts[d];
                 if (ok_sub && sub_pairs * 4ULL <= full_pairs * 3ULL) {
-                    swa_sub_domain = static_cast<int>(d);
-                    swa_sub_M = sub_m;
+                    ck.swa_sub_domain = static_cast<int>(d);
+                    ck.swa_sub_M = sub_m;
                     swa_k0 = k0;
-                    swa_sub_r_shifts = std::move(rsh);
-                    swa_sub_bkts = std::move(bks);
+                    ck.swa_sub_r_shifts = std::move(rsh);
+                    ck.swa_sub_bkts = std::move(bks);
                     swa_sub_causal = std::move(csl);
                     break;
                 }
             }
         }
 
-        const uint32_t prefix_ple_layers = slice_prefix_ple ? static_cast<uint32_t>(seg1_end) : 0u;
-        const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
         uint64_t plan_key = g.structural_hash ^ 0x4D505231ULL;
-        plan_key ^= (static_cast<uint64_t>(cur_M) << 32) ^ (static_cast<uint64_t>(seg1_end) << 44);
+        plan_key ^= (static_cast<uint64_t>(ck.cur_M) << 32) ^ (static_cast<uint64_t>(seg1_end) << 44);
         plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : graph_fa_streams) << 52);
         plan_key ^= (static_cast<uint64_t>(prefill_use_stride_read ? 1u : 0u) << 56);
         plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 57);
         plan_key ^= (static_cast<uint64_t>(slice_prefix_ple ? 1u : 0u) << 58);
-        plan_key ^= (static_cast<uint64_t>(swa_sub_domain >= 0 ? 1u : 0u) << 59);
+        plan_key ^= (static_cast<uint64_t>(ck.swa_sub_domain >= 0 ? 1u : 0u) << 59);
         for (size_t d = 0; d < domains.size(); ++d) {
-            plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
+            plan_key = (plan_key ^ ck.dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
             plan_key = (plan_key ^ (dom_causal[d] ? 1ULL : 0ULL)) * 0xbf58476d1ce4e5b9ULL;
             for (const auto& r : dom_runs[d]) {
                 plan_key = (plan_key ^ (static_cast<uint64_t>(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
                 plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
             }
         }
-        if (swa_sub_domain >= 0) {
-            plan_key = (plan_key ^ static_cast<uint64_t>(swa_sub_domain) ^ (swa_k0 << 8)) * 0x9e3779b97f4a7c15ULL;
-            for (size_t s = 0; s < swa_sub_bkts.size(); ++s) {
-                plan_key = (plan_key ^ swa_sub_bkts[s] ^ (static_cast<uint64_t>(swa_sub_r_shifts[s]) << 20) ^
+        if (ck.swa_sub_domain >= 0) {
+            plan_key = (plan_key ^ static_cast<uint64_t>(ck.swa_sub_domain) ^ (swa_k0 << 8)) * 0x9e3779b97f4a7c15ULL;
+            for (size_t s = 0; s < ck.swa_sub_bkts.size(); ++s) {
+                plan_key = (plan_key ^ ck.swa_sub_bkts[s] ^ (static_cast<uint64_t>(ck.swa_sub_r_shifts[s]) << 20) ^
                             (swa_sub_causal[s] ? (1ULL << 40) : 0ULL)) * 0xbf58476d1ce4e5b9ULL;
             }
         }
+        ck.plan_key = plan_key;
 
-        MultiDomainPlanReq mreq;
-        mreq.layer_begin = 0;
-        mreq.layer_end = seg1_end;
-        mreq.cur_M = cur_M;
-        mreq.fa_n_streams = all_unified_kv ? 1u : graph_fa_streams;
-        mreq.per_token_write = (!all_unified_kv && graph_fa_streams > 1u);
-        mreq.per_stream_read = (!all_unified_kv && !prefill_use_stride_read);
-        mreq.use_stride_read = (!all_unified_kv && prefill_use_stride_read);
-        mreq.include_embd_norm = include_embd_norm;
-        mreq.include_ple_prologue = g.has_gated_ple;
-        mreq.ple_n_layers = prefix_ple_layers;
-        mreq.include_head = false;
-        mreq.dom_kv_buckets = dom_bkts;
-        mreq.dom_causal = dom_causal;
-        mreq.dom_write_runs = dom_runs;
-        mreq.swa_sub_domain = swa_sub_domain;
-        mreq.swa_sub_M = swa_sub_M;
-        mreq.swa_k0 = swa_k0;
-        mreq.swa_sub_r_shifts = swa_sub_r_shifts;
-        mreq.swa_sub_bkts = swa_sub_bkts;
-        mreq.swa_sub_causal = swa_sub_causal;
+        ck.mreq.layer_begin = 0;
+        ck.mreq.layer_end = seg1_end;
+        ck.mreq.cur_M = ck.cur_M;
+        ck.mreq.fa_n_streams = all_unified_kv ? 1u : graph_fa_streams;
+        ck.mreq.per_token_write = (!all_unified_kv && graph_fa_streams > 1u);
+        ck.mreq.per_stream_read = (!all_unified_kv && !prefill_use_stride_read);
+        ck.mreq.use_stride_read = (!all_unified_kv && prefill_use_stride_read);
+        ck.mreq.include_embd_norm = include_embd_norm;
+        ck.mreq.include_ple_prologue = g.has_gated_ple;
+        ck.mreq.ple_n_layers = prefix_ple_layers;
+        ck.mreq.include_head = false;
+        ck.mreq.dom_kv_buckets = ck.dom_bkts;
+        ck.mreq.dom_causal = std::move(dom_causal);
+        ck.mreq.dom_write_runs = std::move(dom_runs);
+        ck.mreq.swa_sub_domain = ck.swa_sub_domain;
+        ck.mreq.swa_sub_M = ck.swa_sub_M;
+        ck.mreq.swa_k0 = swa_k0;
+        ck.mreq.swa_sub_r_shifts = ck.swa_sub_r_shifts;
+        ck.mreq.swa_sub_bkts = ck.swa_sub_bkts;
+        ck.mreq.swa_sub_causal = std::move(swa_sub_causal);
 
-        const bool use_lru = all_single_contig &&
-                             (cur_tps == chunk_cap || cur_tps == total_steps || (cur_tps >= 64u && (cur_tps & 63u) == 0u));
-        CachedLlmPlan* plan = lookup_or_build_md_prefill(plan_key, mreq, use_lru);
+        ck.use_lru = ck.all_single_contig &&
+                     (ck.cur_tps == chunk_cap || ck.cur_tps == total_steps ||
+                      (ck.cur_tps >= 64u && (ck.cur_tps & 63u) == 0u));
+        if (!ck.use_lru) ++non_lru_chunks;
+        chunks.push_back(std::move(ck));
+    }
 
-        ctx.ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes, BackendContext::ScratchPolicy::AttentionOnly);
-        ctx.ensure_ion(ctx.rope_mask_ion, plan->total_rope_bytes, BackendContext::ScratchPolicy::AttentionOnly);
-        upload_hidden_rows(plan->neuron_layout, tok_list);
-        upload_ple_tok_rows(plan->neuron_layout, tok_list, prefix_ple_layers);
+    auto prepare_chunk_inputs = [&](const ChunkDesc& ck, IonBuffer& neu_ion, IonBuffer& rope_ion) {
+        upload_hidden_rows(ck.plan->neuron_layout, ck.tok_list, UINT64_MAX, &neu_ion);
+        upload_ple_tok_rows(ck.plan->neuron_layout, ck.tok_list, prefix_ple_layers, &neu_ion);
 
-        std::vector<int32_t> chunk_pos(mrope_used ? (4u * cur_M) : cur_M);
-        for (uint32_t idx = 0; idx < cur_M; ++idx) {
-            const uint32_t m = tok_list[idx];
+        std::vector<int32_t> chunk_pos(mrope_used ? (4u * ck.cur_M) : ck.cur_M);
+        for (uint32_t idx = 0; idx < ck.cur_M; ++idx) {
+            const uint32_t m = ck.tok_list[idx];
             if (!mrope_used) {
                 chunk_pos[idx] = ctx.host_pos_buf[m];
             } else {
-                for (uint32_t ax = 0; ax < 4u; ++ax) chunk_pos[ax * cur_M + idx] = ctx.host_pos_buf[ax * g.M + m];
+                for (uint32_t ax = 0; ax < 4u; ++ax) chunk_pos[ax * ck.cur_M + idx] = ctx.host_pos_buf[ax * g.M + m];
             }
         }
-        fill_all_domains_rope_mask(*plan, chunk_pos.data(), tok_list, cur_M, dom_bkts, false, &dom_r_shifts,
-                                   swa_sub_domain, swa_sub_M,
-                                   swa_sub_domain >= 0 ? &swa_sub_bkts : nullptr,
-                                   swa_sub_domain >= 0 ? &swa_sub_r_shifts : nullptr);
+        fill_all_domains_rope_mask(*ck.plan, chunk_pos.data(), ck.tok_list, ck.cur_M, ck.dom_bkts, false,
+                                   &ck.dom_r_shifts, ck.swa_sub_domain, ck.swa_sub_M,
+                                   ck.swa_sub_domain >= 0 ? &ck.swa_sub_bkts : nullptr,
+                                   ck.swa_sub_domain >= 0 ? &ck.swa_sub_r_shifts : nullptr,
+                                   &rope_ion);
+    };
 
+    auto build_chunk_request = [&](const ChunkDesc& ck, const IonBuffer& neu_ion,
+                                   const IonBuffer& rope_ion) -> MultiFullnetRequest {
         MultiFullnetRequest req;
-        req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+        req.inputs.push_back({neu_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
         for (size_t d = 0; d < domains.size(); ++d) {
             const auto& dom = domains[d];
             if (!all_unified_kv && prefill_use_stride_read) {
@@ -353,7 +407,7 @@ void MultiDomainRequest::prefill_prefix() {
                 if (dom.has_owner) {
                     const uint32_t tps_total = g.M / graph_fa_streams;
                     for (uint32_t s = 0; s < graph_fa_streams; ++s) {
-                        const uint32_t t0 = s * tps_total + c0;
+                        const uint32_t t0 = s * tps_total + ck.c0;
                         const uint32_t strm = (dom.n_kv_streams > 1u)
                                                   ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq)
                                                   : 0u;
@@ -368,7 +422,7 @@ void MultiDomainRequest::prefill_prefix() {
             } else if (!all_unified_kv) {
                 const uint32_t tps_total = g.M / graph_fa_streams;
                 for (uint32_t s = 0; s < graph_fa_streams; ++s) {
-                    const uint32_t t0 = s * tps_total + c0;
+                    const uint32_t t0 = s * tps_total + ck.c0;
                     const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq) : s;
                     const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
                     req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
@@ -379,41 +433,41 @@ void MultiDomainRequest::prefill_prefix() {
                         req.inputs.push_back({wb, make_tagged_addr(wtag, 0), 0});
                     }
                 }
-            } else if (static_cast<int>(d) == swa_sub_domain) {
+            } else if (static_cast<int>(d) == ck.swa_sub_domain) {
                 req.inputs.push_back({dom.kv_buf->base_addr, make_tagged_addr(kDomReadTags[d], 0), 0});
                 if (dom.has_owner) {
                     req.inputs.push_back({dom.kv_buf->base_addr, make_tagged_addr(kDomSingleWriteTags[d], 0), 0});
                 }
             } else {
-                const uint64_t r_shift_b = static_cast<uint64_t>(dom_r_shifts[d]) * dom.head_dim * 2ULL;
+                const uint64_t r_shift_b = static_cast<uint64_t>(ck.dom_r_shifts[d]) * dom.head_dim * 2ULL;
                 req.inputs.push_back({dom.kv_buf->base_addr + r_shift_b, make_tagged_addr(kDomReadTags[d], 0), 0});
                 if (dom.has_owner) {
-                    const uint64_t w_shift = all_single_contig
-                                                 ? (static_cast<uint64_t>(dom.k_idxs[tok_list[0]] % dom.max_seq) * dom.head_dim * 2ULL)
+                    const uint64_t w_shift = ck.all_single_contig
+                                                 ? (static_cast<uint64_t>(dom.k_idxs[ck.tok_list[0]] % dom.max_seq) * dom.head_dim * 2ULL)
                                                  : 0ULL;
                     req.inputs.push_back({dom.kv_buf->base_addr + w_shift, make_tagged_addr(kDomSingleWriteTags[d], 0), 0});
                 }
             }
         }
         req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-        req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+        req.inputs.push_back({rope_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
         if (aux_bf16_base != 0) {
             req.inputs.push_back({aux_bf16_base, make_tagged_addr(16u, 0), 0});
         }
-        plan->cmd.fill_request(req);
-        rt->launch_sync(req);
-        ctx.stats.multi_fullnet_launches++;
+        ck.plan->cmd.fill_request(req);
+        return req;
+    };
 
-        // Collect outputs from Segment 1
+    auto collect_chunk_outputs = [&](const ChunkDesc& ck, IonBuffer& neu_ion) {
         const size_t h_row_bytes = static_cast<size_t>(g.hidden_size) * sizeof(uint16_t);
-        const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(neu_ion.map()) : nullptr;
         auto download_row = [&](uint64_t base_off, uint32_t local_idx, size_t row_b, void* dst) {
             const uint64_t off = base_off + static_cast<uint64_t>(local_idx) * row_b;
             if (m_neu) {
-                ctx.neuron_ion.invalidate(off, row_b);
+                neu_ion.invalidate(off, row_b);
                 std::memcpy(dst, m_neu + off, row_b);
             } else {
-                ctx.neuron_ion.download(dst, row_b, off);
+                neu_ion.download(dst, row_b, off);
             }
         };
 
@@ -422,12 +476,12 @@ void MultiDomainRequest::prefill_prefix() {
                 const size_t ple_row_bytes = static_cast<size_t>(ple_total_dim) * sizeof(uint16_t);
                 for (uint32_t p = 0; p < post_prune_M; ++p) {
                     const int32_t tgt = prune_ids_host[p];
-                    for (uint32_t local = 0; local < cur_M; ++local) {
-                        if (static_cast<int32_t>(tok_list[local]) == tgt) {
-                            download_row(plan->neuron_layout.hidden, local, h_row_bytes,
+                    for (uint32_t local = 0; local < ck.cur_M; ++local) {
+                        if (static_cast<int32_t>(ck.tok_list[local]) == tgt) {
+                            download_row(ck.plan->neuron_layout.hidden, local, h_row_bytes,
                                          pruned_hidden_bf16.data() + static_cast<size_t>(p) * g.hidden_size);
                             if (g.has_gated_ple && !slice_prefix_ple) {
-                                download_row(plan->neuron_layout.ple_inp, local, ple_row_bytes,
+                                download_row(ck.plan->neuron_layout.ple_inp, local, ple_row_bytes,
                                              pruned_ple_inp_bf16.data() + static_cast<size_t>(p) * ple_total_dim);
                             }
                             break;
@@ -437,17 +491,17 @@ void MultiDomainRequest::prefill_prefix() {
             }
         } else if ((g.has_output_norm || g.has_lm_head) && !ctx.pending_hidden_bf16.empty()) {
             if (want_all_outputs) {
-                for (uint32_t local = 0; local < cur_M; ++local) {
-                    download_row(plan->neuron_layout.hidden, local, h_row_bytes,
-                                 ctx.pending_hidden_bf16.data() + static_cast<size_t>(tok_list[local]) * g.hidden_size);
+                for (uint32_t local = 0; local < ck.cur_M; ++local) {
+                    download_row(ck.plan->neuron_layout.hidden, local, h_row_bytes,
+                                 ctx.pending_hidden_bf16.data() + static_cast<size_t>(ck.tok_list[local]) * g.hidden_size);
                 }
             } else {
                 const auto& sel_ids = !prune_keep_host.empty() ? prune_keep_host : ctx.host_outids_buf;
                 for (uint32_t oi = 0; oi < g.n_outputs && oi < sel_ids.size(); ++oi) {
                     const int32_t tgt = sel_ids[oi];
-                    for (uint32_t local = 0; local < cur_M; ++local) {
-                        if (static_cast<int32_t>(tok_list[local]) == tgt) {
-                            download_row(plan->neuron_layout.hidden, local, h_row_bytes,
+                    for (uint32_t local = 0; local < ck.cur_M; ++local) {
+                        if (static_cast<int32_t>(ck.tok_list[local]) == tgt) {
+                            download_row(ck.plan->neuron_layout.hidden, local, h_row_bytes,
                                          ctx.pending_hidden_bf16.data() + static_cast<size_t>(oi) * g.hidden_size);
                             break;
                         }
@@ -455,6 +509,59 @@ void MultiDomainRequest::prefill_prefix() {
                 }
             }
         }
+    };
+
+    // Safe to pre-resolve all chunks into distinct plans whenever at most ONE chunk uses
+    // the ephemeral (non-LRU) plan slot (e.g. a trailing partial chunk like 512+512+512+505).
+    const bool use_ab_overlap =
+        chunks.size() >= 2u && non_lru_chunks <= 1u && !ctx.use_stage_in_ion &&
+        chunks.size() <= BackendContext::kMaxPrefillPlans &&
+        !env_flag("CV84X6_NO_MD_AB_OVERLAP");
+
+    if (use_ab_overlap) {
+        size_t max_neu_bytes = 0;
+        size_t max_rope_bytes = 0;
+        for (auto& ck : chunks) {
+            ck.plan = lookup_or_build_md_prefill(ck.plan_key, ck.mreq, ck.use_lru);
+            max_neu_bytes = std::max(max_neu_bytes, static_cast<size_t>(ck.plan->neuron_layout.total_bytes));
+            max_rope_bytes = std::max(max_rope_bytes, static_cast<size_t>(ck.plan->total_rope_bytes));
+        }
+        ctx.ensure_ion(ctx.neuron_ion, max_neu_bytes, BackendContext::ScratchPolicy::AttentionOnly);
+        ctx.ensure_ion(ctx.neuron_ion_b, max_neu_bytes, BackendContext::ScratchPolicy::AttentionOnly);
+        ctx.ensure_ion(ctx.rope_mask_ion, max_rope_bytes, BackendContext::ScratchPolicy::AttentionOnly);
+        ctx.ensure_ion(ctx.rope_mask_ion_b, max_rope_bytes, BackendContext::ScratchPolicy::AttentionOnly);
+
+        auto neu_slot = [&](size_t ci) -> IonBuffer& { return (ci & 1u) ? ctx.neuron_ion_b : ctx.neuron_ion; };
+        auto rope_slot = [&](size_t ci) -> IonBuffer& { return (ci & 1u) ? ctx.rope_mask_ion_b : ctx.rope_mask_ion; };
+
+        prepare_chunk_inputs(chunks[0], neu_slot(0), rope_slot(0));
+        {
+            MultiFullnetRequest req0 = build_chunk_request(chunks[0], neu_slot(0), rope_slot(0));
+            rt->launch_async(req0);
+            ctx.stats.multi_fullnet_launches++;
+        }
+        for (size_t ci = 1u; ci < chunks.size(); ++ci) {
+            prepare_chunk_inputs(chunks[ci], neu_slot(ci), rope_slot(ci));
+            rt->sync_all();
+            collect_chunk_outputs(chunks[ci - 1u], neu_slot(ci - 1u));
+            MultiFullnetRequest req_i = build_chunk_request(chunks[ci], neu_slot(ci), rope_slot(ci));
+            rt->launch_async(req_i);
+            ctx.stats.multi_fullnet_launches++;
+        }
+        rt->sync_all();
+        collect_chunk_outputs(chunks.back(), neu_slot(chunks.size() - 1u));
+        return;
+    }
+
+    for (auto& ck : chunks) {
+        ck.plan = lookup_or_build_md_prefill(ck.plan_key, ck.mreq, ck.use_lru);
+        ctx.ensure_ion(ctx.neuron_ion, ck.plan->neuron_layout.total_bytes, BackendContext::ScratchPolicy::AttentionOnly);
+        ctx.ensure_ion(ctx.rope_mask_ion, ck.plan->total_rope_bytes, BackendContext::ScratchPolicy::AttentionOnly);
+        prepare_chunk_inputs(ck, ctx.neuron_ion, ctx.rope_mask_ion);
+        MultiFullnetRequest req = build_chunk_request(ck, ctx.neuron_ion, ctx.rope_mask_ion);
+        rt->launch_sync(req);
+        ctx.stats.multi_fullnet_launches++;
+        collect_chunk_outputs(ck, ctx.neuron_ion);
     }
 }
 

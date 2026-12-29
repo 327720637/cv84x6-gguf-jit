@@ -85,14 +85,16 @@ public:
     void retire(uint64_t base);
     bool free(uint64_t phys_addr);
 
-    bool write(uint64_t phys_addr, const void* src, uint64_t size_bytes, bool* out_repeated = nullptr);
+    bool write(uint64_t phys_addr, const void* src, uint64_t size_bytes,
+               bool* out_repeated = nullptr, uint64_t* out_alloc_id = nullptr);
     bool read(uint64_t phys_addr, void* dst, uint64_t size_bytes, bool* out_repeated = nullptr) const;
     bool copy_d2d(uint64_t dst_phys, uint64_t src_phys, uint64_t size_bytes);
     bool memset_dev(uint64_t phys_addr, int value, uint64_t size_bytes);
 
     bool mmap_addr(uint64_t phys_addr, uint64_t& out_vaddr);
     bool unmap_vaddr(void* vaddr, uint64_t size_bytes);
-    bool flush_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes, bool* out_repeated = nullptr);
+    bool flush_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes,
+                     bool* out_repeated = nullptr, uint64_t* out_alloc_id = nullptr);
     bool invalidate_range(uint64_t phys_addr, uint64_t offset, uint64_t size_bytes, bool* out_repeated = nullptr) const;
 
     // Resolve a physical ION range [phys_addr, phys_addr + size_bytes) to a direct host pointer.

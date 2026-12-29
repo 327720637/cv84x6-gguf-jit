@@ -954,6 +954,281 @@ TEST_CASE(timing_replicated_multichip_tag12_and_uneven_sharded_readback) {
     }
 }
 
+TEST_CASE(timing_int8_raw_chain_and_narrow_eu_scaling) {
+    const auto prof = load_default_profile(SimTopoKind::SingleSoc);
+    const auto topo = build_topology_config(SimTopoKind::SingleSoc);
+    SimTimingEngine eng(prof, topo);
+
+    auto run_ar_stream = [&](bool dependent_chain, ShortStride stride, uint16_t width) {
+        std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc;
+        std::array<std::vector<SimDecodedGdma>, kCoreNum> gdma;
+        for (int i = 0; i < 12; ++i) {
+            SimDecodedBdc cmd{};
+            cmd.kind = SimBdcKind::Ar;
+            cmd.ar.tsk_eu_typ = (i % 2 == 0) ? ArEuType::And : ArEuType::Add;
+            cmd.ar.opt_res0_prec = TiuPrec::Int8;
+            cmd.ar.opt_opd0_prec = TiuPrec::Int8;
+            cmd.ar.opt_opd1_prec = TiuPrec::Int8;
+            cmd.ar.short_res0_str = stride;
+            cmd.ar.short_opd0_str = stride;
+            cmd.ar.short_opd1_str = stride;
+            cmd.ar.res0_n = 1; cmd.ar.res0_c = 16; cmd.ar.res0_h = 1; cmd.ar.res0_w = width;
+            const uint32_t addr = dependent_chain ? 0u : static_cast<uint32_t>(i * 4096u);
+            cmd.ar.res0_addr = addr;
+            cmd.ar.opd0_addr = addr;
+            cmd.ar.opd1_addr = addr + 1024u;
+            bdc[0].push_back(cmd);
+        }
+        return eng.simulate_single_chip_launch(0, 1u, bdc, gdma, 1u);
+    };
+
+    // 1. Deep dependent Int8 RAW chain (>= 4 ops on same LMEM dst) must incur pipeline stall
+    //    compared to independent ops of identical shape/precision.
+    const auto s_indep = run_ar_stream(false, ShortStride::AlignEu, 128u);
+    const auto s_chain = run_ar_stream(true, ShortStride::AlignEu, 128u);
+    ASSERT_TRUE(s_chain.valid && s_indep.valid);
+    ASSERT_TRUE(s_chain.tiu_ms > s_indep.tiu_ms * 1.30);
+
+    // 2. Narrow UserStride row (w=16) under-utilizes the 64-lane Int8 EU vs full-width (w=128),
+    //    so per-element duration must be strictly higher.
+    const auto s_narrow = run_ar_stream(false, ShortStride::UserStride, 16u);
+    const auto s_wide = run_ar_stream(false, ShortStride::UserStride, 128u);
+    ASSERT_TRUE(s_narrow.valid && s_wide.valid);
+    ASSERT_TRUE((s_narrow.tiu_ms / 16.0) > (s_wide.tiu_ms / 128.0) * 1.5);
+
+    // 3. GDMA_gather: broadcast contiguous burst vs large scattered gather (>= 256 KiB)
+    //    and sub-256B random gather efficiency scaling.
+    auto run_gather = [&](uint32_t dst_c, uint32_t dst_w, bool broadcast_contig) {
+        std::array<std::vector<SimDecodedBdc>, kCoreNum> bdc;
+        std::array<std::vector<SimDecodedGdma>, kCoreNum> gdma;
+        SimDecodedGdma g{};
+        g.kind = SimGdmaKind::Gather;
+        g.gather.src_data_format = DmaFormat::Bf16;
+        g.gather.dst_csize = dst_c;
+        g.gather.dst_hsize = 1u;
+        g.gather.dst_wsize = dst_w;
+        g.gather.src_wsize = dst_w;
+        g.gather.src_cstride = broadcast_contig ? dst_w : (dst_w * 4u);
+        g.gather.index_csize = broadcast_contig ? 1u : dst_c;
+        g.gather.index_hsize = 1u;
+        g.gather.src_addr = make_tagged_addr(kTagUserStart, 0u);
+        g.gather.dst_addr = make_lmem_dma_addr(0u);
+        gdma[0].push_back(g);
+        return eng.simulate_single_chip_launch(0, 1u, bdc, gdma, 1u);
+    };
+
+    // 128 rows x 2048 BF16 elements = 512 KiB total
+    const auto g_contig = run_gather(128u, 2048u, true);
+    const auto g_scatt = run_gather(128u, 2048u, false);
+    ASSERT_TRUE(g_contig.valid && g_scatt.valid);
+    ASSERT_TRUE(g_scatt.gdma_ms > g_contig.gdma_ms * 1.5);
+    ASSERT_TRUE(prof.hw.soc_mem.gdma_gather_efficiency(64u) < prof.hw.soc_mem.gdma_gather_efficiency(256u));
+}
+
+TEST_CASE(timing_cortex_a55_prelaunch_staging_and_pass0_recovery) {
+    const auto prof = load_default_profile(SimTopoKind::SingleSoc);
+    const auto topo = build_topology_config(SimTopoKind::SingleSoc);
+
+    auto make_prefill_sample = [](uint64_t dyn_jit_bytes) {
+        LaunchTimingSample s{};
+        s.valid = true;
+        s.dev_id = 0;
+        s.phase = SimPhaseKind::Prefill;
+        s.tiu_flops = 8000000000ULL;
+        s.ddr_bytes = 64ULL * 1024ULL * 1024ULL;
+        s.bdc_cmds = 200;
+        s.gdma_cmds = 200;
+        s.tiu_ms = 5.0;
+        s.gdma_ms = 4.0;
+        s.total_ms = 5.5;
+        s.dynamic_jit_bytes = dyn_jit_bytes;
+        return s;
+    };
+
+    // 1. Pass-0 recovery: static weight upload (alloc_id=101, seen only before Launch #0) must NOT
+    //    be billed, while runtime input staging (alloc_id=202, seen again before Launch #1) MUST be
+    //    recovered into prefill_total_ms and host_ms.
+    SimTimingEngine eng_with_staging(prof, topo);
+    eng_with_staging.observe_host_transfer(0, SimHostXferKind::S2D, 16ULL << 20, false, 101u); // static weight
+    eng_with_staging.observe_host_transfer(0, SimHostXferKind::S2D, 4ULL << 20, false, 202u);  // Pass-0 input
+    eng_with_staging.notify_device_launch(0);
+    eng_with_staging.commit_sample(make_prefill_sample(0u));
+    eng_with_staging.notify_device_sync(0);
+    eng_with_staging.observe_host_transfer(0, SimHostXferKind::S2D, 4ULL << 20, true, 202u);   // Pass-1 input
+    eng_with_staging.notify_device_launch(0);
+    eng_with_staging.commit_sample(make_prefill_sample(0u));
+    eng_with_staging.notify_device_sync(0);
+
+    SimTimingEngine eng_static_only(prof, topo);
+    eng_static_only.observe_host_transfer(0, SimHostXferKind::S2D, 16ULL << 20, false, 101u);  // static weight only
+    eng_static_only.notify_device_launch(0);
+    eng_static_only.commit_sample(make_prefill_sample(0u));
+    eng_static_only.notify_device_sync(0);
+    eng_static_only.notify_device_launch(0);
+    eng_static_only.commit_sample(make_prefill_sample(0u));
+    eng_static_only.notify_device_sync(0);
+
+    const auto sum_staged = eng_with_staging.summarize();
+    const auto sum_static = eng_static_only.summarize();
+    ASSERT_TRUE(sum_static.host_ms < 0.01); // static weight upload excluded
+    // Pass-0 (4 MiB) + Pass-1 (4 MiB) staging + Cortex-A55 CPU prep must be billed twice
+    const double min_expected_prep_ms = 2.0 * static_cast<double>(4ULL << 20) *
+                                        prof.hw.soc_host.host_cpu_prep_ns_per_byte * 1e-6;
+    ASSERT_TRUE(sum_staged.host_ms >= min_expected_prep_ms);
+    ASSERT_TRUE(sum_staged.prefill_total_ms > sum_static.prefill_total_ms + min_expected_prep_ms);
+
+    // 2. Dynamic JIT command emission tax must scale proportionally with dynamic_jit_bytes.
+    SimTimingEngine eng_dyn(prof, topo);
+    eng_dyn.notify_device_launch(0);
+    eng_dyn.commit_sample(make_prefill_sample(8ULL << 20)); // 8 MiB dynamic command stream
+    eng_dyn.notify_device_sync(0);
+    const auto sum_dyn = eng_dyn.summarize();
+    const double exp_jit_ms = static_cast<double>(8ULL << 20) *
+                              prof.hw.soc_host.host_dynamic_jit_ns_per_byte * 1e-6;
+    ASSERT_TRUE(sum_dyn.host_ms >= exp_jit_ms * 0.99);
+}
+
+TEST_CASE(timing_multichip_active_ddr_cores_and_cdma_overlap) {
+    const auto prof = load_default_profile(SimTopoKind::DualC2c);
+    const auto topo = build_topology_config(SimTopoKind::DualC2c);
+    SimTimingEngine eng(prof, topo);
+
+    auto make_mc_streams = [&](bool all_cores_ddr) {
+        std::vector<std::array<std::vector<SimDecodedBdc>, kCoreNum>> bdc(2);
+        std::vector<std::array<std::vector<SimDecodedGdma>, kCoreNum>> gdma(2);
+        std::vector<std::vector<SimDecodedCdma>> cdma(2);
+        for (uint32_t r = 0; r < 2u; ++r) {
+            for (uint32_t c = 0; c < 4u; ++c) {
+                SimDecodedBdc mm{};
+                mm.kind = SimBdcKind::Mm2;
+                mm.mm2.tsk_eu_typ = Mm2EuType::NT;
+                mm.mm2.opt_opd0_prec = TiuPrec::Bf16;
+                mm.mm2.opt_opd1_prec = TiuPrec::Bf16;
+                mm.mm2.opt_res0_prec = TiuPrec::Bf16;
+                mm.mm2.res0_c = 16; mm.mm2.res0_w = 128;
+                mm.mm2.opd1_c = 128; mm.mm2.opd1_w = 128;
+                mm.mm2.opd0_addr = 0; mm.mm2.opd1_addr = 16384; mm.mm2.res0_addr = 32768;
+                for (int k = 0; k < 4; ++k) bdc[r][c].push_back(mm);
+
+                if (all_cores_ddr || c == 0u) {
+                    SimDecodedGdma g{};
+                    g.kind = SimGdmaKind::Tensor;
+                    g.tensor.src_data_format = DmaFormat::Bf16;
+                    g.tensor.src_nsize = 1; g.tensor.src_csize = 16;
+                    g.tensor.src_hsize = 1; g.tensor.src_wsize = 512;
+                    g.tensor.dst_nsize = 1; g.tensor.dst_csize = 16;
+                    g.tensor.dst_hsize = 1; g.tensor.dst_wsize = 512;
+                    g.tensor.src_addr = make_tagged_addr(kTagUserStart, 0u);
+                    g.tensor.dst_addr = make_lmem_dma_addr(0u);
+                    for (int k = 0; k < 4; ++k) gdma[r][c].push_back(g);
+                }
+            }
+            // Add paired CDMA Send+Recv AllReduce overlapped on Core 3
+            SimDecodedCdma cs{}, cr{};
+            cs.kind = SimCdmaKind::Send;
+            cs.send.n_elems = 4096u;
+            cr.kind = SimCdmaKind::Recv;
+            cr.recv.n_elems = 4096u;
+            cdma[r].push_back(cs);
+            cdma[r].push_back(cr);
+        }
+        return std::make_tuple(std::move(bdc), std::move(gdma), std::move(cdma));
+    };
+
+    auto [bdc1, gdma1, cdma1] = make_mc_streams(false);
+    auto [bdc4, gdma4, cdma4] = make_mc_streams(true);
+    const auto s_1ddr = eng.simulate_multi_chip_launch(2u, 4u, bdc1, gdma1, cdma1, 0u);
+    const auto s_4ddr = eng.simulate_multi_chip_launch(2u, 4u, bdc4, gdma4, cdma4, 2ULL << 20);
+    ASSERT_TRUE(s_1ddr.valid && s_4ddr.valid);
+    // 4 cores simultaneously touching DDR incurs higher aggregate DDR contention than 1 active core
+    ASSERT_TRUE(s_4ddr.gdma_ms > s_1ddr.gdma_ms);
+    // Multi-chip dynamic JIT bytes are carried on the sample and billed on commit/summarize
+    ASSERT_EQ(s_1ddr.dynamic_jit_bytes, 0u);
+    ASSERT_EQ(s_4ddr.dynamic_jit_bytes, 2ULL << 20);
+    SimTimingEngine eng_a(prof, topo);
+    SimTimingEngine eng_b(prof, topo);
+    eng_a.commit_sample(s_1ddr);
+    eng_b.commit_sample(s_4ddr);
+    ASSERT_TRUE(eng_b.summarize().host_ms > eng_a.summarize().host_ms);
+}
+
+TEST_CASE(timing_unfused_audio_dispatch_and_tag12_vocab_filter) {
+    const auto prof = load_default_profile(SimTopoKind::SingleSoc);
+    const auto topo = build_topology_config(SimTopoKind::SingleSoc);
+
+    // 1. Non-LLM unfused multi-launch audio graph (no Tag-12 logits, >8 prefill launches + decode
+    //    launches + D2S->S2D CPU fallback round-trip) must bill Cortex-A55 dispatch & fallback.
+    {
+        SimTimingEngine eng(prof, topo);
+        for (int i = 0; i < 20; ++i) {
+            eng.notify_device_launch(0);
+            LaunchTimingSample s{};
+            s.valid = true; s.dev_id = 0;
+            s.phase = SimPhaseKind::Prefill;
+            s.tiu_flops = 20000000ULL; s.ddr_bytes = 256u << 10;
+            s.bdc_cmds = 20; s.gdma_cmds = 20;
+            s.tiu_ms = 0.4; s.gdma_ms = 0.3; s.total_ms = 0.5;
+            eng.commit_sample(s);
+            eng.notify_device_sync(0);
+            if (i == 5) {
+                eng.observe_host_transfer(0, SimHostXferKind::D2S, 64u << 10, true, 77u);
+                eng.observe_host_transfer(0, SimHostXferKind::S2D, 64u << 10, true, 77u);
+            }
+        }
+        for (int i = 0; i < 10; ++i) {
+            eng.notify_device_launch(0);
+            LaunchTimingSample s{};
+            s.valid = true; s.dev_id = 0;
+            s.phase = SimPhaseKind::Decode;
+            s.tiu_flops = 10000000ULL; s.ddr_bytes = 128u << 10;
+            s.bdc_cmds = 10; s.gdma_cmds = 10;
+            s.tiu_ms = 0.2; s.gdma_ms = 0.2; s.total_ms = 0.3;
+            eng.commit_sample(s);
+            eng.notify_device_sync(0);
+        }
+        const auto sum = eng.summarize();
+        ASSERT_EQ(sum.prefill_launches, 20u);
+        ASSERT_EQ(sum.decode_launches, 10u);
+        // Must bill unfused prefill (20 * 180 us = 3.6 ms) + decode (10 * 220 us = 2.2 ms)
+        ASSERT_TRUE(sum.host_ms >= 5.8);
+        ASSERT_TRUE(sum.prefill_total_ms >= 20.0 * 0.5 + 3.6);
+        ASSERT_TRUE(sum.decode_total_ms >= 10.0 * 0.3 + 2.2);
+    }
+
+    // 2. Tag-12 intermediate router writes (200 KiB) mixed with real vocab logits write (2.4 MiB):
+    //    only the real vocab write (>= max/4) must be counted as a decode token.
+    {
+        SimTimingEngine eng(prof, topo);
+        for (int i = 0; i < 16; ++i) {
+            eng.notify_device_launch(0);
+            LaunchTimingSample s{};
+            s.valid = true; s.dev_id = 0;
+            s.phase = SimPhaseKind::Decode;
+            s.tiu_flops = 50000000ULL; s.ddr_bytes = 2ULL << 20;
+            s.bdc_cmds = 16; s.gdma_cmds = 16;
+            s.tiu_ms = 0.5; s.gdma_ms = 0.5; s.total_ms = 0.6;
+            s.writes_logits_tag = true;
+            s.logits_write_bytes = 200u * 1024u; // small intermediate router write
+            eng.commit_sample(s);
+            eng.notify_device_sync(0);
+        }
+        eng.notify_device_launch(0);
+        LaunchTimingSample s_head{};
+        s_head.valid = true; s_head.dev_id = 0;
+        s_head.phase = SimPhaseKind::Decode;
+        s_head.tiu_flops = 50000000ULL; s_head.ddr_bytes = 4ULL << 20;
+        s_head.bdc_cmds = 16; s_head.gdma_cmds = 16;
+        s_head.tiu_ms = 0.5; s_head.gdma_ms = 0.5; s_head.total_ms = 0.6;
+        s_head.writes_logits_tag = true;
+        s_head.logits_write_bytes = 2400u * 1024u; // real vocabulary logits
+        eng.commit_sample(s_head);
+        eng.notify_device_sync(0);
+
+        const auto sum = eng.summarize();
+        ASSERT_EQ(sum.decode_tokens, 1u);
+    }
+}
+
 } // namespace
 
 int main() {

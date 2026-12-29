@@ -238,7 +238,13 @@ struct MemoryProfile {
     }
 
     // Efficiency factor in (0, 1] for GDMA_gather as a function of per-lane row width (bytes).
+    // Sub-256B random gathers under-utilize LPDDR5X 4-channel burst granularity and incur
+    // higher row-activate overhead, scaling down smoothly below the 256B silicon anchor.
     double gdma_gather_efficiency(uint32_t row_bytes) const noexcept {
+        if (row_bytes < 256u) {
+            const double scale = std::max(0.25, static_cast<double>(row_bytes) / 256.0);
+            return gather_eff_256b * scale;
+        }
         if (row_bytes <= 256u) return gather_eff_256b;
         if (row_bytes <= 512u) {
             const double t = static_cast<double>(row_bytes - 256u) / 256.0;
@@ -248,7 +254,11 @@ struct MemoryProfile {
             const double t = static_cast<double>(row_bytes - 512u) / 1536.0;
             return gather_eff_512b + t * (gather_eff_2048b - gather_eff_512b);
         }
-        return gather_eff_2048b;
+        if (row_bytes < 8192u) {
+            const double t = static_cast<double>(row_bytes - 2048u) / 6144.0;
+            return gather_eff_2048b + t * (0.955 - gather_eff_2048b);
+        }
+        return 0.955;
     }
 
     // Efficiency factor in (0, 1] for strided DMA_tensor relative to contiguous burst.
@@ -314,9 +324,9 @@ struct LaunchAndHostProfile {
     uint32_t host_cpu_cores = 8;
     double serialize_fullnet_us = 0.33;       // build_multi_fullnet_payload_into (1 KiB)
     double host_bf16_add_rw_gbs = 2.95;       // Single-thread NEON bf16_add_inplace (2R+1W GB/s)
-    double host_logits_argmax_ns_per_elem = 3.50; // BF16 -> FP32 + argmax
-    double host_dynamic_jit_ns_per_byte = 0.25;   // ARM A55 dynamic BDC/GDMA emit + routing + flush (~0.58 cyc/B)
-    double host_cpu_prep_ns_per_byte = 1.60;      // ARM A55 host input/RoPE/mask/PLE generation (~3.7 cyc/B)
+    double host_logits_argmax_ns_per_elem = 1.80; // Multi-core NEON BF16 -> FP32 + argmax on 8x Cortex-A55
+    double host_dynamic_jit_ns_per_byte = 0.72;   // 8-core ARM A55 parallel dynamic BDC/GDMA emit + routing (~1.7 cyc/B)
+    double host_cpu_prep_ns_per_byte = 0.96;      // ARM A55 host input/RoPE/mask/PLE generation (~2.2 cyc/B)
     double host_graph_dispatch_us_per_layer = 3.8; // Non-overlapped host prep/dispatch per layer (us)
     double host_decode_step_fixed_us = 140.0; // Non-overlapped GGML host graph build + sampling per token
 

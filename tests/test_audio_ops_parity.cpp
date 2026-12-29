@@ -24,10 +24,13 @@ using Bytes = std::vector<uint8_t>;
 using Backend = std::unique_ptr<ggml_backend, decltype(&ggml_backend_free)>;
 
 struct Fixture {
-    std::unique_ptr<ggml_context, decltype(&ggml_free)> owner{
-        ggml_init({4 * 1024 * 1024, nullptr, true}), ggml_free};
-    ggml_context* ctx = owner.get();
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> owner;
+    ggml_context* ctx = nullptr;
     std::vector<std::pair<Tensor, Bytes>> inputs;
+
+    explicit Fixture(size_t mem_bytes = 4 * 1024 * 1024)
+        : owner(ggml_init({mem_bytes, nullptr, true}), ggml_free),
+          ctx(owner.get()) {}
 
     template<class T>
     Tensor data(Tensor t, const std::vector<T>& values) {
@@ -122,13 +125,14 @@ struct Suite {
         ASSERT_TRUE(cpu && cv);
     }
 
-    Result run(ggml_backend_t backend, const Build& build) {
-        Fixture f;
+    Result run(ggml_backend_t backend, const Build& build,
+               size_t ctx_bytes = 4 * 1024 * 1024, size_t max_nodes = 512) {
+        Fixture f(ctx_bytes);
         Tensor y = build(f);
         if (backend == cv.get()) {
             ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
         }
-        auto* graph = ggml_new_graph_custom(f.ctx, 512, false);
+        auto* graph = ggml_new_graph_custom(f.ctx, max_nodes, false);
         ggml_build_forward_expand(graph, y);
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf{
             ggml_backend_alloc_ctx_tensors(f.ctx, backend), ggml_backend_buffer_free};
@@ -157,10 +161,11 @@ struct Suite {
         }
     }
 
-    void check_vs_cpu(const std::string& name, const Build& build, float tol = 1e-4f) {
+    void check_vs_cpu(const std::string& name, const Build& build, float tol = 1e-4f,
+                      size_t ctx_bytes = 4 * 1024 * 1024, size_t max_nodes = 512) {
         test(name, [&] {
-            const auto ref = run(cpu.get(), build);
-            const auto got = run(cv.get(), build);
+            const auto ref = run(cpu.get(), build, ctx_bytes, max_nodes);
+            const auto got = run(cv.get(), build, ctx_bytes, max_nodes);
             ASSERT_EQ(ref.type, got.type);
             ASSERT_EQ(ref.bytes.size(), got.bytes.size());
             if (ref.type == GGML_TYPE_I8_S) {
@@ -669,6 +674,41 @@ int main(int argc, char** argv) {
         }
         return seq;
     }, 3e-2f);
+    s.check_vs_cpu("Unrolled masked LSTM large graph (>25000 nodes, T=1100, H=16)", [](Fixture& f) {
+        constexpr int T = 1100, Hin = 16, H = 16;
+        auto x = f.values(GGML_TYPE_F32, Hin, T, 1, 1, 141, 0.25f);
+        auto w_ih = f.values(GGML_TYPE_F32, Hin, 4 * H, 1, 1, 142, 0.1f);
+        auto b_ih = f.values(GGML_TYPE_F32, 4 * H, 1, 1, 1, 143, 0.05f);
+        auto w_hh = f.values(GGML_TYPE_F32, H, 4 * H, 1, 1, 144, 0.08f);
+        auto h = f.values(GGML_TYPE_F32, H, 1, 1, 1, 145, 0.15f);
+        auto c = f.values(GGML_TYPE_F32, H, 1, 1, 1, 146, 0.15f);
+        std::vector<float> mask_v(T, 1.0f);
+        for (int t = T - 16; t < T; ++t) mask_v[t] = 0.0f;
+        auto m = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, T), mask_v);
+        auto px = ggml_add(f.ctx, ggml_mul_mat(f.ctx, w_ih, x), b_ih);
+        ggml_tensor* seq = nullptr;
+        for (int t = 0; t < T; ++t) {
+            auto prev_h = h;
+            auto prev_c = c;
+            auto pxt = ggml_cont(f.ctx, ggml_view_2d(f.ctx, px, 4 * H, 1, px->nb[1], static_cast<size_t>(t) * px->nb[1]));
+            auto gates = ggml_add(f.ctx, pxt, ggml_mul_mat(f.ctx, w_hh, h));
+            auto ig = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], 0)));
+            auto fg = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], H * sizeof(float))));
+            auto cg = ggml_tanh(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], 2 * H * sizeof(float))));
+            auto og = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], 3 * H * sizeof(float))));
+            c = ggml_add(f.ctx, ggml_mul(f.ctx, fg, c), ggml_mul(f.ctx, ig, cg));
+            h = ggml_mul(f.ctx, og, ggml_tanh(f.ctx, c));
+            auto mt = ggml_cont(f.ctx, ggml_view_2d(f.ctx, m, 1, 1, m->nb[1], static_cast<size_t>(t) * m->nb[1]));
+            auto ah = ggml_repeat(f.ctx, mt, h);
+            auto ih = ggml_scale_bias(f.ctx, ah, -1.0f, 1.0f);
+            h = ggml_add(f.ctx, ggml_mul(f.ctx, h, ah), ggml_mul(f.ctx, prev_h, ih));
+            auto ac = ggml_repeat(f.ctx, mt, c);
+            auto ic = ggml_scale_bias(f.ctx, ac, -1.0f, 1.0f);
+            c = ggml_add(f.ctx, ggml_mul(f.ctx, c, ac), ggml_mul(f.ctx, prev_c, ic));
+            seq = seq ? ggml_concat(f.ctx, seq, h, 1) : h;
+        }
+        return seq;
+    }, 5e-2f, 64 * 1024 * 1024, 40000);
     s.check_vs_cpu("Shared-input multi-projection batch (4x MUL_MAT)", [](Fixture& f) {
         auto pos = f.values(GGML_TYPE_F32, 64, 15, 1, 1, 131, 0.4f);
         ggml_tensor* acc = nullptr;

@@ -160,7 +160,7 @@ public:
     // Observe host<->device transfers during active inference (after first launch) to track
     // PP handoffs, C2C=0 host AllReduce, host PLE/QSA/RoPE transfers, and logits readback causally.
     void observe_host_transfer(int dev_id, SimHostXferKind kind, uint64_t bytes,
-                               bool is_repeated_buf = true);
+                               bool is_repeated_buf = true, uint64_t alloc_id = 0);
 
     // Observe an intra-device D2D copy (bm_memcpy_d2d_byte_u64), modeling 1-core MCU GDMA latency
     // and marking exact PP stage chunk-end handoff timestamps on `dev_id`.
@@ -241,7 +241,10 @@ private:
     bool last_ar_was_async_ = false;
     std::array<uint64_t, 4> last_s2d_bytes_ = {0, 0, 0, 0};
     double xfer_bus_clock_ms_ = 0.0;
-    std::array<double, 4> dev_host_cpu_clock_ms_ = {0.0, 0.0, 0.0, 0.0};
+    double host_cpu_clock_ms_ = 0.0;
+    std::array<double, 4> dev_last_readback_ready_ms_ = {0.0, 0.0, 0.0, 0.0};
+    std::array<double, 4> dev_host_staged_ready_ms_ = {0.0, 0.0, 0.0, 0.0};
+    std::array<bool, 4> dev_saw_host_d2s_ = {false, false, false, false};
     bool has_any_launch_ = false;
     bool saw_pp_handoff_ = false;
     bool saw_tp_ar_ = false;
@@ -255,6 +258,24 @@ private:
     };
     // Several equal-sized tiles may complete downloads before any upload.
     std::deque<PendingHostAr> pending_host_ar_;
+
+    struct PendingPrelaunchXfer {
+        SimHostXferKind kind = SimHostXferKind::Flush;
+        uint64_t bytes = 0;
+        double xfer_ms = 0.0;
+        bool is_cpu_fallback_return = false;
+    };
+    std::array<std::vector<PendingPrelaunchXfer>, 4> pending_prelaunch_xfers_;
+
+    struct PreFirstLaunchXfer {
+        int dev_id = 0;
+        SimHostXferKind kind = SimHostXferKind::Flush;
+        uint64_t bytes = 0;
+        double xfer_ms = 0.0;
+        uint64_t alloc_id = 0;
+    };
+    std::vector<PreFirstLaunchXfer> pre_first_launch_xfers_;
+    std::vector<std::pair<uint64_t, uint64_t>> seen_runtime_alloc_sizes_;
 
     std::vector<std::pair<double, double>> pp_xfer_intervals_;
     std::vector<std::pair<double, double>> tg_xfer_intervals_;

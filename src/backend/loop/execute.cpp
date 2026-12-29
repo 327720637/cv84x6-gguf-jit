@@ -87,7 +87,7 @@ struct KvTagTable {
 
 struct LoopSharedPlanCache {
     detail::BoundedCache<BackendContext::SparseKey, detail::StaticProgram, BackendContext::ShapeHash>
-        plans{256, 256u << 20};
+        plans{512, 2048ULL << 20};
     LoopCommandBuffer commands;
 };
 
@@ -610,6 +610,7 @@ struct KvDomainInfo {
     std::vector<RelBiasFaBlockPlan> block_plans;
     std::vector<uint32_t> qtile_bin_min;
     std::vector<uint32_t> qtile_bin_max;
+    uint64_t plan_hash = 0;
 };
 
 struct CbVisitTags {
@@ -1389,13 +1390,13 @@ void launch_program(BackendContext& ctx, BareRuntime& rt, const detail::StaticPr
 
 void launch_dynamic_cmd(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCache& cache,
                         const MultiCoreCmdBuffer& cmd, const std::vector<TensorBinding>& bindings) {
-    cache.commands.launch(rt, cmd, bindings, ctx.opt_mmap_ion);
+    cache.commands.launch(rt, cmd, bindings, ctx.opt_mmap_ion, &g_thread_pool());
     ctx.stats.multi_fullnet_launches++;
 }
 
 void launch_dynamic_cmd_async(BackendContext& ctx, BareRuntime& rt, LoopSharedPlanCache& cache,
                               const MultiCoreCmdBuffer& cmd, const std::vector<TensorBinding>& bindings) {
-    cache.commands.launch_async(rt, cmd, bindings, ctx.opt_mmap_ion);
+    cache.commands.launch_async(rt, cmd, bindings, ctx.opt_mmap_ion, &g_thread_pool());
     ctx.stats.multi_fullnet_launches++;
 }
 
@@ -1945,12 +1946,21 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             return fail("read_kq_mask");
         }
         tmp_mask.assign(static_cast<size_t>(M) * d.kv_bucket, -1e9f);
-        for (uint32_t m = 0; m < M; ++m) {
-            for (uint32_t k = 0; k < d.n_kv; ++k) {
-                float mv = f16_to_f32(ctx.host_mask_f16[static_cast<size_t>(m) * d.n_kv + k]);
-                if (!std::isfinite(mv) || mv < -1e8f) mv = -1e9f;
-                tmp_mask[static_cast<size_t>(m) * d.kv_bucket + k] = mv;
+        auto convert_mask_rows = [&](size_t mb, size_t me) {
+            for (size_t m = mb; m < me; ++m) {
+                const uint16_t* src = ctx.host_mask_f16.data() + m * d.n_kv;
+                float* dst = tmp_mask.data() + m * d.kv_bucket;
+                for (uint32_t k = 0; k < d.n_kv; ++k) {
+                    float mv = f16_to_f32(src[k]);
+                    if (!std::isfinite(mv) || mv < -1e8f) mv = -1e9f;
+                    dst[k] = mv;
+                }
             }
+        };
+        if (M >= 64u && d.n_kv >= 256u) {
+            g_thread_pool().parallel_for(M, 32u, convert_mask_rows);
+        } else {
+            convert_mask_rows(0, M);
         }
 
         raw_bidx.resize(raw_elems);
@@ -1959,13 +1969,22 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
         }
         // Reversed coordinates matching RelBiasReversedBf16: bin b in [0..extent-1] -> (extent - b), else 0.
         tmp_bidx.assign(static_cast<size_t>(M) * d.kv_bucket, 0u);
-        for (uint32_t m = 0; m < M; ++m) {
-            for (uint32_t k = 0; k < d.n_kv; ++k) {
-                int32_t bi = raw_bidx[static_cast<size_t>(m) * d.n_kv + k];
-                if (bi >= 0 && static_cast<uint32_t>(bi) < d.rel_extent) {
-                    tmp_bidx[static_cast<size_t>(m) * d.kv_bucket + k] = d.rel_extent - static_cast<uint32_t>(bi);
+        auto convert_bidx_rows = [&](size_t mb, size_t me) {
+            for (size_t m = mb; m < me; ++m) {
+                const int32_t* src = raw_bidx.data() + m * d.n_kv;
+                uint32_t* dst = tmp_bidx.data() + m * d.kv_bucket;
+                for (uint32_t k = 0; k < d.n_kv; ++k) {
+                    int32_t bi = src[k];
+                    if (bi >= 0 && static_cast<uint32_t>(bi) < d.rel_extent) {
+                        dst[k] = d.rel_extent - static_cast<uint32_t>(bi);
+                    }
                 }
             }
+        };
+        if (M >= 64u && d.n_kv >= 256u) {
+            g_thread_pool().parallel_for(M, 32u, convert_bidx_rows);
+        } else {
+            convert_bidx_rows(0, M);
         }
 
         bool need_mask_upload = true;
@@ -1974,10 +1993,30 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             build_domain_fa_block_plan(d, M, tmp_mask, tmp_bidx);
             need_mask_upload = false;
             need_bidx_upload = false;
+            uint64_t ph = mix_hash(d.plan_bq, d.single_shifted_write ? 1ULL : 0ULL);
+            ph = mix_hash(ph, d.block_plans.size());
             for (const auto& bp : d.block_plans) {
                 if (!bp.all_masked && !bp.all_zero_mask) need_mask_upload = true;
                 if (!bp.all_masked && bp.rel_kind == RelBiasBlockKind::GeneralGather) need_bidx_upload = true;
+                const uint64_t packed =
+                    (bp.all_masked ? 1ULL : 0ULL) |
+                    (bp.all_zero_mask ? 2ULL : 0ULL) |
+                    (static_cast<uint64_t>(bp.rel_kind) << 2) |
+                    (static_cast<uint64_t>(bp.rev_dq) << 8) |
+                    (static_cast<uint64_t>(bp.rev_start) << 16);
+                ph = mix_hash(ph, packed);
             }
+            for (size_t qi = 0; qi < d.qtile_bin_min.size(); ++qi) {
+                ph = mix_hash(ph, (static_cast<uint64_t>(d.qtile_bin_min[qi]) << 32) | d.qtile_bin_max[qi]);
+            }
+            if (!d.single_shifted_write) {
+                ph = mix_hash(ph, d.kv_stream_bytes);
+                for (const auto& r : d.write_runs) {
+                    ph = mix_hash(ph, (static_cast<uint64_t>(r.tok_start) << 32) | r.tok_len);
+                    ph = mix_hash(ph, r.cell_offset);
+                }
+            }
+            d.plan_hash = ph;
         }
         if (need_mask_upload) {
             write_ion(ctx.rope_mask_ion, tmp_mask.data(), tmp_mask.size() * sizeof(float),
@@ -2157,7 +2196,10 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
     auto get_or_build = [&](const BackendContext::SparseKey& key,
                             const std::function<void(MultiCoreCmdBuffer&)>& emit) -> ProgramPtr {
         auto prog = aux->shared_plans->plans.find(key);
-        if (!prog) {
+        if (prog) {
+            ctx.stats.plan_cache_hits++;
+        } else {
+            ctx.stats.plan_cache_misses++;
             MultiCoreCmdBuffer cmd(rt.topology());
             emit(cmd);
             cmd.finalize();
@@ -2614,41 +2656,76 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
         }
     } else {
         // M > 8 General Prefill:
+        //   - Part A(vi) is statically cached in aux->shared_plans->plans (keyed by visit, M, kv_bucket,
+        //     block_plans hash, KV tags, and conv_rs_head), eliminating per-graph dynamic Part A rebuilds.
         //   - RelBiasFA uses wide B_q, GQA-sharing, block sparsity (AllMasked/AllZeroMask/AllZeroBin/Contiguous2D).
         //   - down_scale_host folded into routing_w (zero Stage 3 FP32 cast/mul).
-        //   - Async pipeline overlap: Part B(vi) launches ASYNC while CPU emits & uploads Part A(vi+1) into next ring slot!
+        //   - Async pipeline overlap: Part B(vi) launches ASYNC (with parallel 4-core flush) while CPU
+        //     looks up (or compiles on cold miss) cached Part A(vi+1)!
         const auto base_bindings = make_bindings(true, false);
         std::vector<float> router_probs;
+        auto* mapped_router = ctx.opt_mmap_ion ? static_cast<const float*>(ctx.router_ion.map()) : nullptr;
 
-        MultiCoreCmdBuffer cmd_a(rt.topology());
         MultiCoreCmdBuffer cmd_b(rt.topology());
 
-        auto emit_part_a = [&](size_t vi) {
-            cmd_a.reset();
-            uint16_t msg = 0x18;
-            if (vi == 0u && fuse_tok_norm) {
-                emit_rmsnorm(cmd_a, M, H, g.tok_norm_eps, true,
-                             aux->tok_norm_tag, aux->tok_norm_off,
-                             sc.slots[0], sc.slots[0], msg);
-            }
-            emit_visit_pre_moe(cmd_a, wtable, g, *aux, sc, domains, vbinds,
-                               tau_dyn_off, vi, M, VisitMoeMode::PrefillRouter,
-                               nullptr, 0, 0, msg);
-            cmd_a.finalize();
+        auto get_prefill_part_a = [&](size_t vi) -> ProgramPtr {
+            const auto& v = g.visits[vi];
+            const auto& vb = vbinds[vi];
+            const auto& dom = domains[vb.domain_idx];
+            const bool do_tok = (vi == 0u && fuse_tok_norm);
+            const uint64_t flags = (static_cast<uint64_t>(v.conv_rs_head) << 32) |
+                                   (static_cast<uint64_t>(v.conv_n_seqs) << 16) |
+                                   (do_tok ? 1ULL : 0ULL) |
+                                   (dom.single_shifted_write ? 2ULL : 0ULL);
+            uint64_t tags_h =
+                (static_cast<uint64_t>(vb.kv_k_read_tag) << 24) |
+                (static_cast<uint64_t>(vb.kv_v_read_tag) << 16) |
+                (static_cast<uint64_t>(vb.kv_k_write_tag) << 8) |
+                static_cast<uint64_t>(vb.kv_v_write_tag);
+            tags_h = mix_hash(tags_h, dom.mask_dyn_off);
+            tags_h = mix_hash(tags_h, dom.bias_idxs_dyn_off);
+            tags_h = mix_hash(tags_h, tau_dyn_off);
+            tags_h = mix_hash(tags_h, vb.kv_k_off);
+            tags_h = mix_hash(tags_h, vb.kv_v_off);
+            BackendContext::SparseKey key = {
+                0x4C4F4F5050465041ULL, g.structural_hash, topo_id,
+                vi, M, dom.kv_bucket, flags,
+                vb.conv_state_base_off, vb.kv_read_base_off, vb.kv_read_stream_stride_b,
+                tags_h, dom.plan_hash
+            };
+            return get_or_build(key, [&](MultiCoreCmdBuffer& cmd) {
+                uint16_t msg = 0x18;
+                if (do_tok) {
+                    emit_rmsnorm(cmd, M, H, g.tok_norm_eps, true,
+                                 aux->tok_norm_tag, aux->tok_norm_off,
+                                 sc.slots[0], sc.slots[0], msg);
+                }
+                emit_visit_pre_moe(cmd, wtable, g, *aux, sc, domains, vbinds,
+                                   tau_dyn_off, vi, M, VisitMoeMode::PrefillRouter,
+                                   nullptr, 0, 0, msg);
+            });
         };
 
-        // Visit 0 Part A
-        emit_part_a(0u);
-        launch_dynamic_cmd(ctx, rt, *aux->shared_plans, cmd_a, base_bindings);
+        // Visit 0 Part A (statically cached)
+        launch_program(ctx, rt, *get_prefill_part_a(0u), base_bindings);
 
         for (size_t vi = 0; vi < g.visits.size(); ++vi) {
             const auto& v = g.visits[vi];
             const auto& va = aux->visits[vi];
             const auto& vb = vbinds[vi];
 
-            router_probs.resize(static_cast<size_t>(M) * v.n_experts);
-            read_ion(ctx.router_ion, router_probs.data(), router_probs.size() * sizeof(float),
-                     0, ctx.opt_mmap_ion);
+            const size_t r_elems = static_cast<size_t>(M) * v.n_experts;
+            const size_t r_bytes = r_elems * sizeof(float);
+            const float* r_ptr = nullptr;
+            if (mapped_router) {
+                const size_t inv = std::min(align_up_sz(r_bytes, 64u), ctx.router_ion.size());
+                ctx.router_ion.invalidate(0, inv);
+                r_ptr = mapped_router;
+            } else {
+                router_probs.resize(r_elems);
+                ctx.router_ion.download(router_probs.data(), r_bytes, 0);
+                r_ptr = router_probs.data();
+            }
 
             MoeRoutingParams rp;
             rp.n_experts = v.n_experts;
@@ -2659,7 +2736,7 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             rp.weights_scale = v.expert_weights_scale;
 
             MoeRouteResult route = moe_route_tokens(
-                router_probs.data(), M, rp, /*scores_are_probs=*/true,
+                r_ptr, M, rp, /*scores_are_probs=*/true,
                 va.has_exp_probs_b ? va.exp_probs_b_host.data() : nullptr,
                 /*max_bucket_tm=*/128u,
                 va.has_down_scale ? va.down_scale_host.data() : nullptr);
@@ -2674,11 +2751,11 @@ ggml_status execute_matched_loop_graph(BackendContext& ctx, const MatchedLoopGra
             emit_visit_post_moe_prefill(cmd_b, wtable, g, *aux, sc, vb, vi, M, route, routing_w_dyn_off, msg);
             cmd_b.finalize();
 
-            // Launch Part B async so CPU emits & flushes Part A(vi+1) completely overlapped with NPU MoE!
+            // Launch Part B async so CPU fetches (or caches on cold miss) Part A(vi+1) overlapped with NPU MoE!
             launch_dynamic_cmd_async(ctx, rt, *aux->shared_plans, cmd_b, base_bindings);
             if (vi + 1u < g.visits.size()) {
-                emit_part_a(vi + 1u);
-                launch_dynamic_cmd(ctx, rt, *aux->shared_plans, cmd_a, base_bindings);
+                auto prog_a = get_prefill_part_a(vi + 1u);
+                launch_program(ctx, rt, *prog_a, base_bindings);
             } else if (n_out > 0 && fused_lm) {
                 const auto head_bindings = make_bindings(false, true);
                 launch_program(ctx, rt, *get_head_prog(), head_bindings);

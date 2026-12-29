@@ -590,10 +590,11 @@ SIM_EXPORT bm_status_t bm_memcpy_s2d_partial_offset_u64(
     std::lock_guard<std::mutex> memory(ch->memory_mu);
     if (!valid_range(*ch, layout, offset, size)) return BM_ERR_FAILURE;
     bool repeated = false;
-    const bool ok = ch->ion->write(layout.dev_addr + offset, src, size, &repeated);
+    uint64_t alloc_id = 0;
+    const bool ok = ch->ion->write(layout.dev_addr + offset, src, size, &repeated, &alloc_id);
     if (ok) {
         auto& rt = sim_rt();
-        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::S2D, size, repeated);
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::S2D, size, repeated, alloc_id);
     }
     return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 } catch (const std::bad_alloc&) {
@@ -684,10 +685,11 @@ SIM_EXPORT bm_status_t bm_mem_flush_partial_device_mem_u64(
     std::lock_guard<std::mutex> memory(ch->memory_mu);
     if (!valid_range(*ch, l, offset, size)) return BM_ERR_FAILURE;
     bool repeated = false;
-    const bool ok = ch->ion->flush_range(l.dev_addr, offset, size, &repeated);
+    uint64_t alloc_id = 0;
+    const bool ok = ch->ion->flush_range(l.dev_addr, offset, size, &repeated, &alloc_id);
     if (ok) {
         auto& rt = sim_rt();
-        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Flush, size, repeated);
+        if (rt.timing) rt.timing->observe_host_transfer(ch->dev_id, SimHostXferKind::Flush, size, repeated, alloc_id);
     }
     return ok ? BM_SUCCESS : BM_ERR_FAILURE;
 } catch (const std::bad_alloc&) {
