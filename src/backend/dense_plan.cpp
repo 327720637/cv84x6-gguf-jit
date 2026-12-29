@@ -310,8 +310,10 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             if (l.q_norm_w) woff.q_norm_w = wbuf0->offset_of(l.q_norm_w);
             if (l.k_norm_w) woff.k_norm_w = wbuf0->offset_of(l.k_norm_w);
             if (l.wo_b) woff.o_b = wbuf0->offset_of(l.wo_b);
+            if (l.attn_sinks) woff.attn_sinks = wbuf0->offset_of(l.attn_sinks);
 
             tcfg.has_qk_norm = (l.q_norm_w != nullptr);
+            tcfg.has_attn_sinks = (l.attn_sinks != nullptr);
             tcfg.has_full_qk_norm = l.has_full_qk_norm;
             tcfg.qk_norm_post_rope = l.qk_norm_post_rope;
             tcfg.has_v_norm = l.has_v_norm;

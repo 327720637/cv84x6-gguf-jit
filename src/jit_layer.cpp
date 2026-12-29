@@ -662,6 +662,11 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.slot_q_norm_w = kSlotQNormW;
     attn.slot_k_norm_w = kSlotKNormW;
 
+    attn.has_attn_sinks = cfg.has_attn_sinks;
+    attn.tag_attn_sinks = kTagLayerWeights;
+    attn.offset_attn_sinks = cfg.weights.attn_sinks;
+    attn.slot_attn_sinks = kSlotAttnSinks;
+
     attn.tag_kv_k_read = cfg.fa_tag_kv_k_read;
     attn.tag_kv_v_read = cfg.fa_tag_kv_v_read;
     attn.tag_kv_k_write = cfg.fa_tag_kv_k_write;

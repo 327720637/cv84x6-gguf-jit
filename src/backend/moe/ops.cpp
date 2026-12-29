@@ -244,7 +244,9 @@ void fill_moe_attn_layer_cfg(const BackendContext& ctx, const MatchedLlmGraph& g
         if (l.wk_b) woff.k_b = wbuf0->offset_of(l.wk_b);
         if (l.wv_b) woff.v_b = wbuf0->offset_of(l.wv_b);
         if (l.wo_b) woff.o_b = wbuf0->offset_of(l.wo_b);
+        if (l.attn_sinks) woff.attn_sinks = wbuf0->offset_of(l.attn_sinks);
         tcfg.has_qk_norm = (l.q_norm_w != nullptr);
+        tcfg.has_attn_sinks = (l.attn_sinks != nullptr);
         tcfg.has_full_qk_norm = l.has_full_qk_norm;
         tcfg.qk_norm_post_rope = l.qk_norm_post_rope;
         tcfg.attn_output_gate = l.attn_output_gate;
@@ -302,6 +304,9 @@ MoeRouterConfig moe_router_config(const MatchedLlmGraph& g, size_t i, uint32_t M
         rc.offset_weight = rm.w_offset;
         rc.offset_scale_zp = rm.q_offset;
     }
+    rc.has_router_bias = ao.has_router_bias;
+    rc.tag_bias = 13u;
+    rc.offset_router_bias = ao.router_bias_off;
     rc.emit_end_barrier = true;
     return rc;
 }
@@ -320,6 +325,7 @@ MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack&
     r.clamp_min = moe.clamp_min;
     r.weights_scale = moe.weights_scale;
     r.has_exp_probs_bias = aux.layers[i].has_exp_probs_b;
+    r.has_router_bias = aux.layers[i].has_router_bias;
     r.has_down_exps_scale = aux.layers[i].has_down_exps_scale;
     r.compensated_norm = r.normalize_weights && !r.has_exp_probs_bias &&
         r.gating_func == MoeGatingFunc::Softmax && r.norm_eps == 0.0f &&
@@ -337,6 +343,7 @@ MoeRouterTopKConfig make_router_topk(const MatchedLlmGraph& g, const MoeAuxPack&
     r.tag_aux = 13u;
     r.offset_iota_u32 = aux.iota_u32_off;
     r.offset_exp_probs_bias = aux.layers[i].exp_probs_b_off;
+    r.offset_router_bias = aux.layers[i].router_bias_off;
     r.offset_down_exps_scale = aux.layers[i].down_exps_scale_off;
     return r;
 }
@@ -392,6 +399,36 @@ MoeFfnOnChipDecodeConfig make_gather_ffn(const MatchedLlmGraph& g, size_t i, con
     omc.offset_top_w_eu = rtk.offset_top_w_eu;
     omc.offset_norm_x = nlayout.norm;
     omc.offset_hidden = nlayout.hidden;
+    omc.glu_act = l.moe.glu_act;
+    omc.glu_alpha = l.moe.glu_alpha;
+    omc.glu_limit = l.moe.glu_limit;
+    if (l.moe.gate_up_exps_b || l.moe.gate_exps_b || l.moe.up_exps_b || l.moe.down_exps_b) {
+        BufferContext* wb = find_buffer(l.attn_norm_w->buffer);
+        if (wb) {
+            omc.tag_exps_bias = kTagLayerWeights;
+            if (l.moe.gate_up_exps_b) {
+                omc.has_gate_exps_bias = true;
+                omc.has_up_exps_bias = true;
+                omc.offset_gate_exps_bias = wb->offset_of(l.moe.gate_up_exps_b);
+                omc.offset_up_exps_bias = omc.offset_gate_exps_bias + static_cast<uint64_t>(l.moe.ffn_exp_size) * 4ULL;
+                omc.gate_exps_bias_stride = static_cast<uint64_t>(l.moe.ffn_exp_size) * 8ULL;
+                omc.up_exps_bias_stride = static_cast<uint64_t>(l.moe.ffn_exp_size) * 8ULL;
+            } else {
+                if (l.moe.gate_exps_b) {
+                    omc.has_gate_exps_bias = true;
+                    omc.offset_gate_exps_bias = wb->offset_of(l.moe.gate_exps_b);
+                }
+                if (l.moe.up_exps_b) {
+                    omc.has_up_exps_bias = true;
+                    omc.offset_up_exps_bias = wb->offset_of(l.moe.up_exps_b);
+                }
+            }
+            if (l.moe.down_exps_b) {
+                omc.has_down_exps_bias = true;
+                omc.offset_down_exps_bias = wb->offset_of(l.moe.down_exps_b);
+            }
+        }
+    }
     return omc;
 }
 

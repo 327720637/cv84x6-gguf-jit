@@ -81,7 +81,9 @@ enum LayerPatchSlot : uint32_t {
     kSlotScOutProj = 44,
     kSlotScConvW = 45,
     kSlotScConvState = 46,
-    kSlotMax = kSlotScConvState,
+    // Per-head learnable attention sinks
+    kSlotAttnSinks = 47,
+    kSlotMax = kSlotAttnSinks,
 };
 
 struct LayerQuantSpec {
@@ -164,6 +166,7 @@ struct LayerWeightOffsets {
     uint64_t v_w = 0, v_q = 0, v_b = 0;
     uint64_t q_norm_w = 0;    // F32 [head_dim]
     uint64_t k_norm_w = 0;    // F32 [head_dim]
+    uint64_t attn_sinks = 0;  // F32 [n_heads]
     uint64_t o_w = 0, o_q = 0, o_b = 0;
     // GDN weights
     uint64_t qkv_w = 0, qkv_q = 0;
@@ -273,6 +276,7 @@ struct TransformerLayerConfig {
     bool has_k_bias = false;
     bool has_v_bias = false;
     bool has_o_bias = false;
+    bool has_attn_sinks = false;
     bool attn_output_gate = false;
     bool attn_output_gate_separate = false;
     bool attn_output_gate_per_head = false;

@@ -635,7 +635,11 @@ ggml_status glu_fallback(const ggml_tensor* node) {
     const auto gop = ggml_get_glu_op(node);
     const int32_t swapped = op_param_i32(node, 1);
     if (!node->src[0] || (gop != GGML_GLU_OP_GEGLU && gop != GGML_GLU_OP_GEGLU_ERF &&
-                          gop != GGML_GLU_OP_SWIGLU)) return unsupported_fallback(node);
+                          gop != GGML_GLU_OP_SWIGLU && gop != GGML_GLU_OP_SWIGLU_OAI)) {
+        return unsupported_fallback(node);
+    }
+    const float oai_alpha = (gop == GGML_GLU_OP_SWIGLU_OAI) ? op_param_f32(node, 2) : 1.702f;
+    const float oai_limit = (gop == GGML_GLU_OP_SWIGLU_OAI) ? op_param_f32(node, 3) : 7.0f;
     const size_t total = static_cast<size_t>(ggml_nelements(node));
     if (total == 0u) return GGML_STATUS_SUCCESS;
 
@@ -657,6 +661,13 @@ ggml_status glu_fallback(const ggml_tensor* node) {
             for (; i < n; ++i) {
                 const float v = g[i];
                 dst[i] = (v / (1.0f + std::exp(-v))) * u[i];
+            }
+        } else if (gop == GGML_GLU_OP_SWIGLU_OAI) {
+            for (; i < n; ++i) {
+                const float x = std::min(g[i], oai_limit);
+                const float y = std::clamp(u[i], -oai_limit, oai_limit);
+                const float out_glu = x / (1.0f + std::exp(oai_alpha * (-x)));
+                dst[i] = out_glu * (y + 1.0f);
             }
         } else if (gop == GGML_GLU_OP_GEGLU) {
 #if defined(__aarch64__)
@@ -737,6 +748,52 @@ ggml_status glu_fallback(const ggml_tensor* node) {
         }
         out_bind.commit();
     }
+    return GGML_STATUS_SUCCESS;
+}
+
+ggml_status add_id_fallback(const ggml_tensor* node) {
+    if (!node || !node->src[0] || !node->src[1] || !node->src[2] ||
+        node->type != GGML_TYPE_F32 || node->src[0]->type != GGML_TYPE_F32 ||
+        node->src[1]->type != GGML_TYPE_F32 || node->src[2]->type != GGML_TYPE_I32 ||
+        node->src[0]->nb[0] != sizeof(float) || node->src[1]->nb[0] != sizeof(float) ||
+        node->nb[0] != sizeof(float) || !ggml_are_same_shape(node, node->src[0]) ||
+        node->src[1]->ne[0] != node->ne[0] ||
+        node->src[2]->ne[0] != node->ne[1] || node->src[2]->ne[1] != node->ne[2]) {
+        return unsupported_fallback(node);
+    }
+    const size_t ne0 = static_cast<size_t>(node->ne[0]);
+    const size_t ne1 = static_cast<size_t>(node->ne[1]);
+    const size_t ne2 = static_cast<size_t>(node->ne[2]);
+    const size_t ne3 = static_cast<size_t>(node->ne[3]);
+    const int64_t ne11 = node->src[1]->ne[1];
+    const size_t total = ne0 * ne1 * ne2 * ne3;
+    if (total == 0u) return GGML_STATUS_SUCCESS;
+
+    const auto src0 = fetch_tensor_as_f32_flat(node->src[0]);
+    const auto src1 = fetch_tensor_as_f32_flat(node->src[1]);
+    const auto ids = fetch_tensor_i64_flat(node->src[2]);
+    std::vector<float> out(total);
+    const size_t nr = ne1 * ne2 * ne3;
+    for (size_t ir = 0; ir < nr; ++ir) {
+        const size_t i3 = ir / (ne2 * ne1);
+        const size_t i2 = (ir - i3 * ne2 * ne1) / ne1;
+        const size_t i1 = ir - i3 * ne2 * ne1 - i2 * ne1;
+        const int64_t id = ids[i2 * ne1 + i1];
+        const float* s0 = src0.data() + ir * ne0;
+        float* d = out.data() + ir * ne0;
+        if (id == -1) {
+            std::memcpy(d, s0, ne0 * sizeof(float));
+            continue;
+        }
+        if (id < 0 || id >= ne11) {
+            return GGML_STATUS_FAILED;
+        }
+        const float* s1 = src1.data() + static_cast<size_t>(id) * ne0;
+        for (size_t k = 0; k < ne0; ++k) {
+            d[k] = s0[k] + s1[k];
+        }
+    }
+    store_f32_to_tensor(node, out);
     return GGML_STATUS_SUCCESS;
 }
 

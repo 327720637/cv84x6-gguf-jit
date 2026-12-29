@@ -1167,6 +1167,7 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                 cur += lmem_bytes(t_n, t_k, TiuPrec::Bf16); // dq
             }
             cur += 2u * lmem_bytes(t_n, 1u, TiuPrec::Fp32); // yt_acc[2]
+            if (cfg.has_router_bias) cur += 2u * lmem_bytes(t_n, 1u, TiuPrec::Fp32); // b_lmem[2]
             if (t_k < K) cur += lmem_bytes(t_n, 1u, TiuPrec::Fp32); // yt_part
             if (do_sigmoid) cur += 4u * lmem_bytes(t_n, 1u, TiuPrec::Fp32);
             return cur;
@@ -1207,6 +1208,11 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         }
         const uint32_t yt_one = lmem_bytes(tn, 1u, TiuPrec::Fp32);
         const uint32_t yt_acc[2] = {cur, cur + yt_one}; cur += 2u * yt_one;
+        uint32_t rb_lmem[2] = {0, 0};
+        if (cfg.has_router_bias) {
+            rb_lmem[0] = cur; cur += yt_one;
+            rb_lmem[1] = cur; cur += yt_one;
+        }
         const uint32_t yt_part = (tk < K) ? cur : 0u;
         if (tk < K) cur += lmem_bytes(tn, 1u, TiuPrec::Fp32);
         uint32_t sig_t[4] = {0, 0, 0, 0};
@@ -1262,6 +1268,14 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                                         w_lmem[buf]),
                             PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
                     }
+                    if (cfg.has_router_bias) {
+                        st.emit_dma_tensor(
+                            make_s2l_2d(cur_tn, 1u, 1u, DmaFormat::Fp32,
+                                        cfg.tag_bias,
+                                        cfg.offset_router_bias + static_cast<uint64_t>(n_abs) * 4ULL,
+                                        rb_lmem[buf]),
+                            PatchRole::Bias, PatchRole::None, cfg.patch_slot_id);
+                    }
                 };
                 auto store_rt_tile = [&](uint32_t t_idx) {
                     const uint32_t ln = t_idx * tn;
@@ -1291,6 +1305,9 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                         w_use = dq_lmem;
                     }
                     st.emit_mm2(make_mm2_nt(cur_tn, K, 1u, w_use, x_lmem, yt_acc[buf], false, TiuPrec::Fp32));
+                    if (cfg.has_router_bias) {
+                        emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_tn, 1u, yt_acc[buf], yt_acc[buf], rb_lmem[buf]);
+                    }
                     if (do_sigmoid) {
                         emit_lmem_fp32_sigmoid(st, cur_tn, 1u, yt_acc[buf], yt_acc[buf],
                                                sig_t[0], sig_t[1], sig_t[2], sig_t[3]);
@@ -1362,6 +1379,15 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                     }
                 }
 
+                if (cfg.has_router_bias) {
+                    st.emit_dma_tensor(
+                        make_s2l_2d(cur_tn, 1u, 1u, DmaFormat::Fp32,
+                                    cfg.tag_bias,
+                                    cfg.offset_router_bias + static_cast<uint64_t>(n_abs) * 4ULL,
+                                    rb_lmem[0]),
+                        PatchRole::Bias, PatchRole::None, cfg.patch_slot_id);
+                    emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, cur_tn, 1u, yt_acc[0], yt_acc[0], rb_lmem[0]);
+                }
                 if (do_sigmoid) {
                     emit_lmem_fp32_sigmoid(st, cur_tn, 1u, yt_acc[0], yt_acc[0],
                                            sig_t[0], sig_t[1], sig_t[2], sig_t[3]);
@@ -1440,6 +1466,10 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         }
         cur += lmem_bytes(tm, E, TiuPrec::Fp32); // y_all [tm, E] F32 (contiguous across E!)
         cur += lmem_bytes(tm, tn, TiuPrec::Fp32); // y_tile [tm, tn] F32
+        if (cfg.has_router_bias) {
+            cur += lmem_bytes(1u, E, TiuPrec::Fp32);
+            cur += lmem_bytes(kNpuNum, E, TiuPrec::Fp32);
+        }
         if (do_softmax || do_sigmoid) {
             // Aliases W/dq after MatMul finishes, or reserve explicitly
             uint32_t gate_b = 4u * lmem_bytes(tm, E, TiuPrec::Fp32) + lmem_bytes(tm, 1u, TiuPrec::Fp32);
@@ -1485,6 +1515,11 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
     }
     const uint32_t y_all_lmem = cur; cur += lmem_bytes(chosen_tm, E, TiuPrec::Fp32);
     const uint32_t y_tile_lmem = cur; cur += lmem_bytes(chosen_tm, chosen_tn, TiuPrec::Fp32);
+    uint32_t rb_row_lmem = 0, rb_bc_lmem = 0;
+    if (cfg.has_router_bias) {
+        rb_row_lmem = cur; cur += lmem_bytes(1u, E, TiuPrec::Fp32);
+        rb_bc_lmem = cur;  cur += lmem_bytes(kNpuNum, E, TiuPrec::Fp32);
+    }
     uint32_t g_red = 0, g_t0 = 0, g_t1 = 0, g_t2 = 0, g_out = 0;
     if (do_softmax || do_sigmoid) {
         g_red = cur; cur += lmem_bytes(chosen_tm, 1u, TiuPrec::Fp32);
@@ -1500,6 +1535,13 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
         const uint32_t m_base = m_start[c];
         const uint32_t m_cnt = m_len[c];
         if (m_cnt == 0) continue;
+
+        if (cfg.has_router_bias) {
+            st.emit_dma_tensor(
+                make_s2l_2d(1u, E, E, DmaFormat::Fp32, cfg.tag_bias, cfg.offset_router_bias, rb_row_lmem),
+                PatchRole::Bias, PatchRole::None, cfg.patch_slot_id);
+            emit_lane_bcast_f32(st, E, rb_bc_lmem, rb_row_lmem);
+        }
 
         for (uint32_t lm = 0; lm < m_cnt; lm += chosen_tm) {
             const uint32_t tm = std::min(chosen_tm, m_cnt - lm);
@@ -1615,6 +1657,26 @@ uint32_t emit_moe_router_4core(MultiCoreCmdBuffer& cmd_buf, const MoeRouterConfi
                         st.emit_ar(ad);
                     }
                 }
+            }
+
+            if (cfg.has_router_bias) {
+                ArDesc ad;
+                ad.tsk_eu_typ = ArEuType::Add;
+                ad.tsk_opd_num = 2;
+                ad.opt_res0_prec = TiuPrec::Fp32;
+                ad.opt_opd0_prec = TiuPrec::Fp32;
+                ad.opt_opd1_prec = TiuPrec::Fp32;
+                ad.short_opd1_str = ShortStride::UserStride;
+                ad.res0_c = static_cast<uint16_t>(tm);
+                ad.res0_w = static_cast<uint16_t>(E);
+                ad.res0_addr = y_all_lmem;
+                ad.opd0_addr = y_all_lmem;
+                ad.opd1_addr = rb_bc_lmem;
+                ad.opd1_n_str = 0;
+                ad.opd1_c_str = 0;
+                ad.opd1_h_str = 0;
+                ad.opd1_w_str = 1;
+                st.emit_ar(ad);
             }
 
             uint32_t out_src = y_all_lmem;
@@ -1849,6 +1911,12 @@ uint32_t emit_moe_router_topk_4core(MultiCoreCmdBuffer& cmd_buf,
                            ? (cfg.offset_router_scores + static_cast<uint64_t>(shard_rank) *
                                                              rc.n_experts * sizeof(float))
                            : cfg.offset_router_scores;
+    rc.has_router_bias = cfg.has_router_bias;
+    rc.tag_bias = cfg.tag_aux;
+    rc.offset_router_bias = sharded_nchip
+                                ? (cfg.offset_router_bias + static_cast<uint64_t>(shard_rank) *
+                                                                rc.n_experts * sizeof(float))
+                                : cfg.offset_router_bias;
     rc.emit_end_barrier = true;
     rc.barrier_msg_id = next_msg();
     uint32_t peak_lmem = emit_moe_router_4core(cmd_buf, rc);
@@ -2265,7 +2333,11 @@ void emit_lmem_swiglu_transposed(CoreCmdStream& st,
                                  uint32_t gate_bf, uint32_t up_bf,
                                  uint32_t sw_scratch_base, uint32_t sw_f32_stride,
                                  uint32_t y_out_bf,
-                                 GluAct act = GluAct::Silu) {
+                                 GluAct act = GluAct::Silu,
+                                 float glu_alpha = 1.702f,
+                                 float glu_limit = 7.0f,
+                                 uint32_t g_bias_f32 = 0,
+                                 uint32_t u_bias_f32 = 0) {
     const uint32_t gate_f = sw_scratch_base;
     const uint32_t up_f = gate_f + sw_f32_stride;
     const uint32_t tmp0 = up_f + sw_f32_stride;
@@ -2273,14 +2345,49 @@ void emit_lmem_swiglu_transposed(CoreCmdStream& st,
     const uint32_t tmp2 = tmp1 + sw_f32_stride;
     const uint32_t sig_f = tmp2 + sw_f32_stride;
 
+    auto add_col_bias = [&](uint32_t dst_f, uint32_t bias_a) {
+        if (!bias_a) return;
+        if (tm == 1u) {
+            emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tn, 1u, dst_f, dst_f, bias_a);
+        } else {
+            emit_ar_bcast_w(st, ArEuType::Add, TiuPrec::Fp32, tn, tm, dst_f, dst_f, bias_a);
+        }
+    };
+
     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, gate_f, gate_bf);
+    add_col_bias(gate_f, g_bias_f32);
     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tn, tm, up_f, up_bf);
+    add_col_bias(up_f, u_bias_f32);
     if (act == GluAct::GeluTanh) {
         emit_lmem_fp32_gelu_tanh(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
         detail::multiply_to_bf16(st, tn, tm, gate_bf, sig_f, up_f);
     } else if (act == GluAct::GeluErf) {
         const uint32_t tmp4 = sig_f + sw_f32_stride;
         emit_lmem_fp32_gelu_erf(st, tn, tm, gate_f, gate_f, tmp0, tmp1, tmp2, sig_f, tmp4);
+        detail::multiply_to_bf16(st, tn, tm, gate_bf, gate_f, up_f);
+    } else if (act == GluAct::SwigluOai) {
+        emit_ar_const(st, ArEuType::Min, TiuPrec::Fp32, tn, tm, gate_f, gate_f, f32_bits(glu_limit));
+        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, sig_f, gate_f, f32_bits(glu_alpha));
+        emit_lmem_fp32_sigmoid(st, tn, tm, sig_f, sig_f, tmp0, tmp1, tmp2, sig_f);
+        emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tn, tm, gate_f, gate_f, sig_f);
+        ArDesc cl;
+        cl.tsk_eu_typ = ArEuType::Clamp;
+        cl.tsk_opd_num = 3;
+        cl.opt_opd1_const = 1;
+        cl.opt_opd2_const = 1;
+        cl.opt_opd2_sign = 1;
+        cl.opt_res0_prec = TiuPrec::Fp32;
+        cl.opt_opd0_prec = TiuPrec::Fp32;
+        cl.opt_opd1_prec = TiuPrec::Fp32;
+        cl.opt_opd2_prec = TiuPrec::Fp32;
+        cl.res0_c = static_cast<uint16_t>(tn);
+        cl.res0_w = static_cast<uint16_t>(tm);
+        cl.res0_addr = up_f;
+        cl.opd0_addr = up_f;
+        cl.opd1_addr = f32_bits(-glu_limit);
+        cl.opd2_addr = f32_bits(glu_limit);
+        st.emit_ar(cl);
+        emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, tn, tm, up_f, up_f, f32_bits(1.0f));
         detail::multiply_to_bf16(st, tn, tm, gate_bf, gate_f, up_f);
     } else {
         emit_lmem_fp32_sigmoid(st, tn, tm, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
@@ -2510,7 +2617,7 @@ uint32_t emit_moe_ffn_decode_zerobubble_4core(MultiCoreCmdBuffer& cmd_buf,
                 }
                 st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, u_w_bf, x_addr, up_bf, false, TiuPrec::Bf16));
                 emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot],
-                                            cfg.glu_act);
+                                            cfg.glu_act, cfg.glu_alpha, cfg.glu_limit);
                 st.parallel_end();
             }
 
@@ -4041,6 +4148,8 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             cur += std::max(dq_b, sw_slabs * sw_one);                  // dq / glu scratch
             cur += 2u * align64(div_up(tn, kNpuNum) * kEuBytes);       // gate_bf, up_bf
             cur += 2u * align64(bf16_eu_stride(tn) * 2u);              // y_out[2]
+            if (cfg.has_gate_exps_bias) cur += 2u * lmem_bytes(tn, 1u, TiuPrec::Fp32); // gb_lmem[2]
+            if (cfg.has_up_exps_bias) cur += lmem_bytes(tn, 1u, TiuPrec::Fp32);        // ub_lmem
             return cur;
         };
 
@@ -4091,6 +4200,15 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t up_bf = cur;   cur += yt_one;
         const uint32_t y_one = align64(bf16_eu_stride(chosen_tn) * 2u);
         const uint32_t y_out[2] = {cur, cur + y_one}; cur += 2u * y_one;
+        uint32_t gb_lmem[2] = {0, 0}, ub_lmem = 0;
+        const uint32_t b_col_bytes = lmem_bytes(chosen_tn, 1u, TiuPrec::Fp32);
+        if (cfg.has_gate_exps_bias) {
+            gb_lmem[0] = cur; cur += b_col_bytes;
+            gb_lmem[1] = cur; cur += b_col_bytes;
+        }
+        if (cfg.has_up_exps_bias) {
+            ub_lmem = cur; cur += b_col_bytes;
+        }
         peak_lmem = std::max(peak_lmem, cur);
 
         struct P1Job {
@@ -4134,7 +4252,7 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             st.emit_dma_tensor(make_s2l_2d(1u, n_slots * 8u, n_slots * 8u, DmaFormat::Int32,
                                            cfg.tag_routing, cfg.offset_top_idx_eu, idx_lmem));
 
-            auto load_half = [&](const P1Job& jb, bool is_up, uint32_t buf) {
+            auto load_half = [&](const P1Job& jb, bool is_up, uint32_t buf, uint32_t gb_slot) {
                 const uint32_t bits = is_up ? jb.u_bits : jb.g_bits;
                 const uint16_t sym_zp = is_up ? jb.u_sym_zp : jb.g_sym_zp;
                 const uint32_t p0 = plane0_k_bytes(H, bits);
@@ -4160,6 +4278,23 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                         jb.tn, ng_h, sl.q_exp_stride, sl.n_experts, sym_zp,
                         cfg.tag_weights, sl.q_base + static_cast<uint64_t>(s_id) * sl.q_slice_stride,
                         ln_in, cur_idx, q_addr[buf], lm_sn));
+                    if (!is_up && cfg.has_gate_exps_bias) {
+                        const uint64_t g_str = cfg.gate_exps_bias_stride
+                                                   ? cfg.gate_exps_bias_stride
+                                                   : static_cast<uint64_t>(cfg.ffn_exp_size) * 4ULL;
+                        st.emit_dma_gather(make_s2l_gather_weight(
+                            jb.tn, 4u, g_str, cfg.n_experts,
+                            cfg.tag_exps_bias, cfg.offset_gate_exps_bias,
+                            jb.n_abs, cur_idx, gb_lmem[gb_slot], 0u));
+                    } else if (is_up && cfg.has_up_exps_bias) {
+                        const uint64_t u_str = cfg.up_exps_bias_stride
+                                                   ? cfg.up_exps_bias_stride
+                                                   : static_cast<uint64_t>(cfg.ffn_exp_size) * 4ULL;
+                        st.emit_dma_gather(make_s2l_gather_weight(
+                            jb.tn, 4u, u_str, cfg.n_experts,
+                            cfg.tag_exps_bias, cfg.offset_up_exps_bias,
+                            jb.n_abs, cur_idx, ub_lmem, 0u));
+                    }
                 } else {
                     const uint64_t off_w = is_up ? cfg.offset_shexp_up_w : cfg.offset_shexp_gate_w;
                     const uint64_t off_q = is_up ? cfg.offset_shexp_up_q : cfg.offset_shexp_gate_q;
@@ -4186,13 +4321,13 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                                                jb.off_out + static_cast<uint64_t>(jb.n_abs) * 2ULL));
             };
 
-            load_half(jobs[0], /*is_up=*/false, 0);
+            load_half(jobs[0], /*is_up=*/false, 0, 0);
             for (size_t j = 0; j < jobs.size(); ++j) {
                 const auto& jb = jobs[j];
                 const uint32_t out_slot = static_cast<uint32_t>(j & 1u);
 
                 st.parallel_begin();
-                load_half(jb, /*is_up=*/true, 1);
+                load_half(jb, /*is_up=*/true, 1, 0);
                 if (j > 0) store_job(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
 
                 uint32_t g_w_bf = dq_sw_addr;
@@ -4207,7 +4342,9 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 st.parallel_end();
 
                 st.parallel_begin();
-                if (j + 1 < jobs.size()) load_half(jobs[j + 1], /*is_up=*/false, 0);
+                if (j + 1 < jobs.size()) {
+                    load_half(jobs[j + 1], /*is_up=*/false, 0, static_cast<uint32_t>((j + 1) & 1u));
+                }
 
                 uint32_t u_w_bf = dq_sw_addr;
                 if (jb.u_bits == 16u) {
@@ -4219,7 +4356,9 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 }
                 st.emit_mm2(make_mm2_nt(jb.tn, H, 1u, u_w_bf, x_addr, up_bf, false, TiuPrec::Bf16));
                 emit_lmem_swiglu_transposed(st, jb.tn, 1u, gate_bf, up_bf, dq_sw_addr, sw_one, y_out[out_slot],
-                                            cfg.glu_act);
+                                            cfg.glu_act, cfg.glu_alpha, cfg.glu_limit,
+                                            (!jb.is_shared && cfg.has_gate_exps_bias) ? gb_lmem[out_slot] : 0u,
+                                            (!jb.is_shared && cfg.has_up_exps_bias) ? ub_lmem : 0u);
                 st.parallel_end();
             }
             store_job(jobs.back(), static_cast<uint32_t>((jobs.size() - 1) & 1u));
@@ -4285,6 +4424,9 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
             pipe_sz += lmem_bytes(tn, max_k, TiuPrec::Bf16);
             pipe_sz += lmem_bytes(tn, 1u, TiuPrec::Bf16);
             pipe_sz += lmem_bytes(tn, 1u, TiuPrec::Fp32);
+            if (cfg.has_down_exps_bias) {
+                pipe_sz += 2u * lmem_bytes(tn, 1u, TiuPrec::Fp32);
+            }
             uint32_t sg_sz = 0;
             if (cfg.has_shared_expert && cfg.has_shared_gate) {
                 sg_sz = lmem_bytes(1u, sg_tk, TiuPrec::Bf16) +
@@ -4368,6 +4510,12 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t dq_lmem = pcur; pcur += lmem_bytes(chosen_tn, max_k, TiuPrec::Bf16);
         const uint32_t yt_bf = pcur;   pcur += lmem_bytes(chosen_tn, 1u, TiuPrec::Bf16);
         const uint32_t yt_f32 = pcur;  pcur += lmem_bytes(chosen_tn, 1u, TiuPrec::Fp32);
+        uint32_t db_lmem[2] = {0, 0};
+        if (cfg.has_down_exps_bias) {
+            const uint32_t db_one = lmem_bytes(chosen_tn, 1u, TiuPrec::Fp32);
+            db_lmem[0] = pcur; pcur += db_one;
+            db_lmem[1] = pcur; pcur += db_one;
+        }
 
         uint32_t sg_xbf = 0, sg_xf = 0, sg_wf = 0, sg_part = 0, sg_t0 = 0, sg_t1 = 0, sg_t2 = 0, sg_t3 = 0;
         const uint32_t sg_need = (cfg.has_shared_expert && cfg.has_shared_gate)
@@ -4502,6 +4650,12 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                         jb.tn, ng, sl.q_exp_stride, sl.n_experts, jb.sym_zp,
                         cfg.tag_weights, sl.q_base + static_cast<uint64_t>(s_id) * sl.q_slice_stride,
                         ln_in, cur_idx, q_lmem[buf], lm_sn));
+                    if (cfg.has_down_exps_bias) {
+                        st.emit_dma_gather(make_s2l_gather_weight(
+                            jb.tn, 4u, static_cast<uint64_t>(H) * 4ULL, cfg.n_experts,
+                            cfg.tag_exps_bias, cfg.offset_down_exps_bias,
+                            jb.n_abs, cur_idx, db_lmem[buf], 0u));
+                    }
                 } else {
                     st.emit_dma_tensor(make_s2l_2d(jb.tn, p0, p0, DmaFormat::Int8,
                                                    cfg.tag_shexp_weights,
@@ -4568,6 +4722,9 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
                 }
                 st.emit_mm2(make_mm2_nt(jb.tn, jb.K_in, 1u, oc_w_bf, jb.x_lmem, yt_bf, false, TiuPrec::Bf16));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, jb.tn, 1u, yt_f32, yt_bf);
+                if (!jb.is_shared && cfg.has_down_exps_bias) {
+                    emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, jb.tn, 1u, yt_f32, yt_f32, db_lmem[buf]);
+                }
                 if (jb.apply_ws) {
                     emit_ar_bcast_cw(st, ArEuType::Mul, TiuPrec::Fp32, jb.tn, 1u, yt_f32, yt_f32, jb.ws_bc_addr);
                 }
@@ -4596,6 +4753,12 @@ uint32_t emit_moe_ffn_decode_onchip_4core(MultiCoreCmdBuffer& cmd_buf,
 
 namespace {
 
+inline float bits_to_f32(uint32_t u) {
+    float f = 0.0f;
+    std::memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
 struct BucketTplKey {
     uint8_t kind = 0; // 0 = FusedSwiGLU, 1 = DownProj (Dq2MatMul)
     uint8_t sliced = 0; // 0 = legacy contiguous, 1 = per-core N-sliced (out_n_stride = full N)
@@ -4613,6 +4776,9 @@ struct BucketTplKey {
     uint32_t lm_slice_a = 0; // >0: gate (or down) lane-major slice_n
     uint32_t lm_slice_b = 0; // >0: up lane-major slice_n
     uint8_t glu_act = 0;     // static_cast<uint8_t>(GluAct) for kind == 0
+    uint8_t bias_flags = 0;  // bit0=gate_bias, bit1=up_bias (kind==0); bit2=down_bias (kind==1)
+    uint32_t glu_alpha_bits = 0;
+    uint32_t glu_limit_bits = 0;
 
     bool operator==(const BucketTplKey& o) const {
         return kind == o.kind && sliced == o.sliced && num_cores == o.num_cores &&
@@ -4620,14 +4786,16 @@ struct BucketTplKey {
                group_size == o.group_size && bits_a == o.bits_a && bits_b == o.bits_b &&
                sym_a == o.sym_a && sym_b == o.sym_b && input_rows == o.input_rows &&
                lm_slice_a == o.lm_slice_a && lm_slice_b == o.lm_slice_b &&
-               glu_act == o.glu_act;
+               glu_act == o.glu_act && bias_flags == o.bias_flags &&
+               glu_alpha_bits == o.glu_alpha_bits && glu_limit_bits == o.glu_limit_bits;
     }
 };
 
 struct BucketTplKeyHash {
     size_t operator()(const BucketTplKey& k) const noexcept {
         uint64_t h = (static_cast<uint64_t>(k.kind) | (static_cast<uint64_t>(k.sliced) << 8) |
-                      (static_cast<uint64_t>(k.glu_act) << 16)) * 0x9e3779b97f4a7c15ULL;
+                      (static_cast<uint64_t>(k.glu_act) << 16) |
+                      (static_cast<uint64_t>(k.bias_flags) << 24)) * 0x9e3779b97f4a7c15ULL;
         auto mix = [&](uint64_t v) {
             h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
         };
@@ -4642,6 +4810,7 @@ struct BucketTplKeyHash {
         mix((static_cast<uint64_t>(k.sym_a) << 16) | k.sym_b);
         mix(k.input_rows);
         mix((static_cast<uint64_t>(k.lm_slice_a) << 32) | k.lm_slice_b);
+        mix((static_cast<uint64_t>(k.glu_alpha_bits) << 32) | k.glu_limit_bits);
         return static_cast<size_t>(h);
     }
 };
@@ -4731,6 +4900,10 @@ std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const Bucket
         fsg.gate_bits = key.bits_a;
         fsg.up_bits = key.bits_b;
         fsg.act = static_cast<GluAct>(key.glu_act);
+        if (fsg.act == GluAct::SwigluOai) {
+            fsg.glu_alpha = bits_to_f32(key.glu_alpha_bits);
+            fsg.glu_limit = bits_to_f32(key.glu_limit_bits);
+        }
         fsg.weight_signed = false;
         fsg.gate_sym_zp_bf16 = key.sym_a;
         fsg.up_sym_zp_bf16 = key.sym_b;
@@ -4765,6 +4938,16 @@ std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const Bucket
             fsg.input_rows = key.input_rows;
             fsg.offset_input_indices = tpl_sentinel_base(num_kinds++);
         }
+        if (key.bias_flags & 1u) {
+            fsg.has_gate_bias = true;
+            fsg.tag_bias = 9;
+            fsg.offset_gate_bias = tpl_sentinel_base(num_kinds++);
+        }
+        if (key.bias_flags & 2u) {
+            fsg.has_up_bias = true;
+            fsg.tag_bias = 9;
+            fsg.offset_up_bias = tpl_sentinel_base(num_kinds++);
+        }
         fsg.emit_barriers = false;
         built->peak_lmem = emit_dq2_fused_swiglu_4core(tmp, fsg);
     } else if (!key.sliced && key.bits_a == 16u) {
@@ -4782,6 +4965,20 @@ std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const Bucket
         bm.offset_weight = tpl_sentinel_base(2);
         bm.emit_barriers = false;
         built->peak_lmem = emit_bf16_matmul_4core(tmp, bm);
+        if (key.bias_flags & 4u) {
+            BiasAddConfig ba;
+            ba.M = key.M;
+            ba.N = key.N;
+            ba.row_stride = key.out_n_stride;
+            ba.tag_input = 4;
+            ba.offset_input = tpl_sentinel_base(1);
+            ba.tag_bias = 9;
+            ba.offset_bias = tpl_sentinel_base(num_kinds++);
+            ba.tag_output = 4;
+            ba.offset_output = tpl_sentinel_base(1);
+            ba.emit_end_barrier = false;
+            built->peak_lmem = std::max(built->peak_lmem, emit_bias_add_4core(tmp, ba));
+        }
     } else {
         Dq2MatMulConfig dm;
         dm.M = key.M;
@@ -4816,6 +5013,20 @@ std::unique_ptr<BucketTemplate4Core> build_bucket_template_uncached(const Bucket
         dm.emit_barriers = false;
         auto tinfo = emit_dq2_matmul_4core(tmp, dm);
         built->peak_lmem = tinfo.peak_lmem_bytes_per_lane;
+        if (key.bias_flags & 4u) {
+            BiasAddConfig ba;
+            ba.M = key.M;
+            ba.N = key.N;
+            ba.row_stride = key.out_n_stride;
+            ba.tag_input = 4;
+            ba.offset_input = tpl_sentinel_base(1);
+            ba.tag_bias = 9;
+            ba.offset_bias = tpl_sentinel_base(num_kinds++);
+            ba.tag_output = 4;
+            ba.offset_output = tpl_sentinel_base(1);
+            ba.emit_end_barrier = false;
+            built->peak_lmem = std::max(built->peak_lmem, emit_bias_add_4core(tmp, ba));
+        }
     }
 
     for (uint32_t c = 0; c < key.num_cores; ++c) {
@@ -5045,7 +5256,8 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
                              uint32_t num_cores, uint32_t max_slice_n,
                              uint32_t& out_tn, uint32_t& out_peak,
                              uint16_t g_sym_zp = 0, uint16_t u_sym_zp = 0,
-                             GluAct glu_act = GluAct::Silu) {
+                             GluAct glu_act = GluAct::Silu,
+                             bool has_gb = false, bool has_ub = false) {
     uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
     partition_cores(ffn_exp, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
     const uint32_t max_n = *std::max_element(n_len, n_len + num_cores);
@@ -5080,6 +5292,8 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
         cur += std::max(lmem_bytes(tn, H, TiuPrec::Bf16), sw_slabs * sw_one); // dq / glu
         cur += 2u * lmem_bytes(tn, kCbRows, TiuPrec::Bf16);               // gate_bf, up_bf
         cur += 2u * lmem_bytes(kCbRows, tn, TiuPrec::Bf16);               // y_out[2]
+        if (has_gb) cur += 2u * lmem_bytes(tn, 1u, TiuPrec::Fp32);         // gb[2]
+        if (has_ub) cur += lmem_bytes(tn, 1u, TiuPrec::Fp32);              // ub
         if (cur <= kLaneSize) {
             out_tn = tn;
             out_peak = cur;
@@ -5099,7 +5313,8 @@ bool try_plan_cb_swiglu_lmem(uint32_t H, uint32_t ffn_exp, uint32_t gs,
 
 bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
                            uint32_t d_bits, uint32_t num_cores, uint32_t max_slice_n,
-                           uint32_t& out_tn, uint32_t& out_peak, uint16_t d_sym_zp = 0) {
+                           uint32_t& out_tn, uint32_t& out_peak, uint16_t d_sym_zp = 0,
+                           bool has_db = false) {
     uint32_t n_start[kCoreNum] = {0}, n_len[kCoreNum] = {0};
     partition_cores(H, num_cores, n_start, n_len, /*prefer_multiple_16=*/true);
     const uint32_t max_n = *std::max_element(n_len, n_len + num_cores);
@@ -5129,6 +5344,10 @@ bool try_plan_cb_down_lmem(uint32_t ffn_exp, uint32_t H, uint32_t gs,
         cur += 2u * align64(div_up(tn, kNpuNum) * ng * 4u);                // q[2]
         cur += lmem_bytes(tn, ffn_exp, TiuPrec::Bf16);                     // dq
         cur += lmem_bytes(tn, kCbRows, TiuPrec::Bf16);                    // y_t
+        if (has_db) {
+            cur += lmem_bytes(tn, kCbRows, TiuPrec::Fp32);                // yt_f32
+            cur += 2u * lmem_bytes(tn, 1u, TiuPrec::Fp32);                // db[2]
+        }
         cur += 2u * lmem_bytes(kCbRows, tn, TiuPrec::Bf16);               // y_out[2]
         if (cur <= kLaneSize) {
             out_tn = tn;
@@ -5160,12 +5379,15 @@ struct CbSwigluMicroKey {
     uint16_t g_sym_zp = 0, u_sym_zp = 0;
     uint32_t g_lm_slice = 0, u_lm_slice = 0;
     uint8_t glu_act = 0;
+    uint8_t has_gb = 0, has_ub = 0;
+    uint32_t glu_alpha_bits = 0, glu_limit_bits = 0;
     bool operator==(const CbSwigluMicroKey& o) const {
         return H == o.H && ffn_exp == o.ffn_exp && gs == o.gs &&
                g_bits == o.g_bits && u_bits == o.u_bits && tn == o.tn &&
                g_sym_zp == o.g_sym_zp && u_sym_zp == o.u_sym_zp &&
                g_lm_slice == o.g_lm_slice && u_lm_slice == o.u_lm_slice &&
-               glu_act == o.glu_act;
+               glu_act == o.glu_act && has_gb == o.has_gb && has_ub == o.has_ub &&
+               glu_alpha_bits == o.glu_alpha_bits && glu_limit_bits == o.glu_limit_bits;
     }
 };
 struct CbSwigluMicroKeyHash {
@@ -5175,7 +5397,9 @@ struct CbSwigluMicroKeyHash {
         mix(k.ffn_exp); mix(k.gs); mix(k.g_bits); mix(k.u_bits); mix(k.tn);
         mix((static_cast<uint64_t>(k.g_sym_zp) << 16) | k.u_sym_zp);
         mix((static_cast<uint64_t>(k.g_lm_slice) << 32) | k.u_lm_slice);
-        mix(k.glu_act);
+        mix(static_cast<uint64_t>(k.glu_act) | (static_cast<uint64_t>(k.has_gb) << 8) |
+            (static_cast<uint64_t>(k.has_ub) << 16));
+        mix((static_cast<uint64_t>(k.glu_alpha_bits) << 32) | k.glu_limit_bits);
         return static_cast<size_t>(h);
     }
 };
@@ -5188,6 +5412,7 @@ struct CbSwigluMicroSet {
     std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kCbRows][2]{};
     std::array<uint8_t, DmaTensorDesc::kSize> dma_gw_p0{}, dma_gw_p1{}, dma_gq{};
     std::array<uint8_t, DmaTensorDesc::kSize> dma_uw_p0{}, dma_uw_p1{}, dma_uq{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_gb[2]{}, dma_ub{};
 };
 
 std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwigluMicroKey& key) {
@@ -5228,8 +5453,12 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     const uint32_t gate_bf = cur; cur += yt_one;
     const uint32_t up_bf = cur;   cur += yt_one;
     const uint32_t y_one = lmem_bytes(kCbRows, tn, TiuPrec::Bf16);
-    if (cur + 2u * y_one > kLaneSize) throw std::logic_error("cross-bucket LMEM overflow");
-    const uint32_t y_out[2] = {cur, cur + y_one};
+    const uint32_t y_out[2] = {cur, cur + y_one}; cur += 2u * y_one;
+    uint32_t gb_addr[2] = {0, 0}, ub_addr = 0;
+    const uint32_t b_col = lmem_bytes(tn, 1u, TiuPrec::Fp32);
+    if (key.has_gb) { gb_addr[0] = cur; cur += b_col; gb_addr[1] = cur; cur += b_col; }
+    if (key.has_ub) { ub_addr = cur; cur += b_col; }
+    if (cur > kLaneSize) throw std::logic_error("cross-bucket LMEM overflow");
 
     ms->dma_gw_p0 = (key.g_lm_slice
                          ? make_s2l_2d_lane_major(tn, key.g_lm_slice, g_p0, 0, 0, w_addr[0])
@@ -5253,6 +5482,17 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
     ms->dma_uq = (key.u_lm_slice
                       ? make_s2l_scale_zp_lane_major(tn, key.u_lm_slice, ng, 0, 0, q_addr[1], key.u_sym_zp)
                       : make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[1], key.u_sym_zp)).encode();
+    if (key.has_gb) {
+        ms->dma_gb[0] = make_s2l_2d(tn, 1u, 1u, DmaFormat::Fp32, 0, 0, gb_addr[0]).encode();
+        ms->dma_gb[1] = make_s2l_2d(tn, 1u, 1u, DmaFormat::Fp32, 0, 0, gb_addr[1]).encode();
+    }
+    if (key.has_ub) {
+        ms->dma_ub = make_s2l_2d(tn, 1u, 1u, DmaFormat::Fp32, 0, 0, ub_addr).encode();
+    }
+
+    const GluAct act_enum = static_cast<GluAct>(key.glu_act);
+    const float g_alpha = (act_enum == GluAct::SwigluOai) ? bits_to_f32(key.glu_alpha_bits) : 1.702f;
+    const float g_limit = (act_enum == GluAct::SwigluOai) ? bits_to_f32(key.glu_limit_bits) : 7.0f;
 
     for (uint32_t tm = 1u; tm <= kCbRows; ++tm) {
         for (uint32_t xb = 0u; xb < 2u; ++xb) {
@@ -5274,7 +5514,9 @@ std::shared_ptr<const CbSwigluMicroSet> get_or_build_cb_swiglu_micro(const CbSwi
                                               w_addr[1], whi_addr[1], u8q_addr, q_addr[1], dq_sw, key.u_sym_zp);
                 cb.emit_mm2(make_mm2_nt(tn, H, tm, dq_sw, x_addr[xb], up_bf, false, TiuPrec::Bf16));
                 emit_lmem_swiglu_transposed(cb, tn, tm, gate_bf, up_bf, dq_sw, sw_one, y_out[os],
-                                            static_cast<GluAct>(key.glu_act));
+                                            act_enum, g_alpha, g_limit,
+                                            key.has_gb ? gb_addr[os] : 0u,
+                                            key.has_ub ? ub_addr : 0u);
                 ms->phase_b[tm - 1u][xb][os].bytes = cb.bdc_bytes();
                 ms->phase_b[tm - 1u][xb][os].cmd_offs = cb.bdc_cmd_offsets();
             }
@@ -5295,16 +5537,17 @@ struct CbDownMicroKey {
     uint32_t K = 0, H = 0, gs = 0, d_bits = 0, tn = 0;
     uint16_t d_sym_zp = 0;
     uint32_t d_lm_slice = 0;
+    uint8_t has_db = 0;
     bool operator==(const CbDownMicroKey& o) const {
         return K == o.K && H == o.H && gs == o.gs && d_bits == o.d_bits && tn == o.tn &&
-               d_sym_zp == o.d_sym_zp && d_lm_slice == o.d_lm_slice;
+               d_sym_zp == o.d_sym_zp && d_lm_slice == o.d_lm_slice && has_db == o.has_db;
     }
 };
 struct CbDownMicroKeyHash {
     size_t operator()(const CbDownMicroKey& k) const noexcept {
         uint64_t h = k.K * 0x9e3779b97f4a7c15ULL;
         auto mix = [&](uint64_t v) { h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2); };
-        mix(k.H); mix(k.gs); mix(k.d_bits); mix(k.tn); mix(k.d_sym_zp); mix(k.d_lm_slice);
+        mix(k.H); mix(k.gs); mix(k.d_bits); mix(k.tn); mix(k.d_sym_zp); mix(k.d_lm_slice); mix(k.has_db);
         return static_cast<size_t>(h);
     }
 };
@@ -5313,7 +5556,7 @@ struct CbDownMicroSet {
     CbBdcBlock bdc_down[kCbRows][2][2]; // [tm-1][x_buf][w_buf]
     std::array<uint8_t, DmaTensorDesc::kSize> dma_x[kCbRows][2]{};
     std::array<uint8_t, DmaTensorDesc::kSize> dma_y[kCbRows][2]{};
-    std::array<uint8_t, DmaTensorDesc::kSize> dma_w_p0[2]{}, dma_w_p1[2]{}, dma_q[2]{};
+    std::array<uint8_t, DmaTensorDesc::kSize> dma_w_p0[2]{}, dma_w_p1[2]{}, dma_q[2]{}, dma_db[2]{};
 };
 
 std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMicroKey& key) {
@@ -5343,6 +5586,13 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
     const uint32_t q_addr[2] = {cur, cur + q_one}; cur += 2u * q_one;
     const uint32_t dq_addr = cur; cur += lmem_bytes(tn, K, TiuPrec::Bf16);
     const uint32_t yt_addr = cur; cur += lmem_bytes(tn, kCbRows, TiuPrec::Bf16);
+    uint32_t yt_f32 = 0, db_addr[2] = {0, 0};
+    if (key.has_db) {
+        yt_f32 = cur; cur += lmem_bytes(tn, kCbRows, TiuPrec::Fp32);
+        const uint32_t db_one = lmem_bytes(tn, 1u, TiuPrec::Fp32);
+        db_addr[0] = cur; cur += db_one;
+        db_addr[1] = cur; cur += db_one;
+    }
     const uint32_t y_one = lmem_bytes(kCbRows, tn, TiuPrec::Bf16);
     if (cur + 2u * y_one > kLaneSize) throw std::logic_error("cross-bucket LMEM overflow");
     const uint32_t y_out[2] = {cur, cur + y_one};
@@ -5359,6 +5609,9 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
         ms->dma_q[b] = (key.d_lm_slice
                             ? make_s2l_scale_zp_lane_major(tn, key.d_lm_slice, ng, 0, 0, q_addr[b], key.d_sym_zp)
                             : make_s2l_scale_zp(tn, ng, ng, 0, 0, 0, 0, q_addr[b], key.d_sym_zp)).encode();
+        if (key.has_db) {
+            ms->dma_db[b] = make_s2l_2d(tn, 1u, 1u, DmaFormat::Fp32, 0, 0, db_addr[b]).encode();
+        }
     }
 
     for (uint32_t tm = 1u; tm <= kCbRows; ++tm) {
@@ -5370,7 +5623,17 @@ std::shared_ptr<const CbDownMicroSet> get_or_build_cb_down_micro(const CbDownMic
                 cd.set_record_cmd_offsets(true);
                 emit_dequant_weight_tile_lmem(cd, tn, K, gs, d_bits, false,
                                               w_addr[wb], whi_addr[wb], u8q_addr, q_addr[wb], dq_addr, key.d_sym_zp);
-                cd.emit_mm2(make_mm2_nt(tn, K, tm, dq_addr, x_addr[xb], yt_addr, false, TiuPrec::Bf16));
+                if (key.has_db) {
+                    cd.emit_mm2(make_mm2_nt(tn, K, tm, dq_addr, x_addr[xb], yt_f32, false, TiuPrec::Fp32));
+                    if (tm == 1u) {
+                        emit_ar_bin(cd, ArEuType::Add, TiuPrec::Fp32, tn, 1u, yt_f32, yt_f32, db_addr[wb]);
+                    } else {
+                        emit_ar_bcast_w(cd, ArEuType::Add, TiuPrec::Fp32, tn, tm, yt_f32, yt_f32, db_addr[wb]);
+                    }
+                    emit_ar_cast(cd, TiuPrec::Bf16, TiuPrec::Fp32, tn, tm, yt_addr, yt_f32);
+                } else {
+                    cd.emit_mm2(make_mm2_nt(tn, K, tm, dq_addr, x_addr[xb], yt_addr, false, TiuPrec::Bf16));
+                }
                 cd.emit_cw_bc(make_wc_ts_2d(tm, tn, yt_addr, y_out[wb]));
                 ms->bdc_down[tm - 1u][xb][wb].bytes = cd.bdc_bytes();
                 ms->bdc_down[tm - 1u][xb][wb].cmd_offs = cd.bdc_cmd_offsets();
@@ -5436,7 +5699,7 @@ void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
                                           cfg.offset_packed_in + static_cast<uint64_t>(bk.row_offset) * H * 2ULL));
         st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
     };
-    auto load_half = [&](const Job& jb, bool is_up) {
+    auto load_half = [&](const Job& jb, bool is_up, uint32_t gb_slot) {
         const uint64_t e = small_bks[jb.bk_idx].expert_id;
         const uint32_t p0 = is_up ? u_p0 : g_p0;
         const uint32_t p1 = is_up ? u_p1 : g_p1;
@@ -5478,6 +5741,25 @@ void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
         dma_tmp = is_up ? ms.dma_uq : ms.dma_gq;
         patch_dma_addr64(dma_tmp.data(), false, make_tagged_addr(cfg.tag_weights, q_addr));
         st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        if (!is_up && cfg.has_gate_exps_bias) {
+            const uint64_t g_str = cfg.gate_exps_bias_stride
+                                       ? cfg.gate_exps_bias_stride
+                                       : static_cast<uint64_t>(cfg.ffn_exp_size) * 4ULL;
+            dma_tmp = ms.dma_gb[gb_slot];
+            patch_dma_addr64(dma_tmp.data(), false,
+                             make_tagged_addr(cfg.tag_exps_bias,
+                                              cfg.offset_gate_exps_bias + e * g_str + static_cast<uint64_t>(jb.n_abs) * 4ULL));
+            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        } else if (is_up && cfg.has_up_exps_bias) {
+            const uint64_t u_str = cfg.up_exps_bias_stride
+                                       ? cfg.up_exps_bias_stride
+                                       : static_cast<uint64_t>(cfg.ffn_exp_size) * 4ULL;
+            dma_tmp = ms.dma_ub;
+            patch_dma_addr64(dma_tmp.data(), false,
+                             make_tagged_addr(cfg.tag_exps_bias,
+                                              cfg.offset_up_exps_bias + e * u_str + static_cast<uint64_t>(jb.n_abs) * 4ULL));
+            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        }
     };
     auto store_y = [&](const Job& jb, uint32_t slot) {
         const auto& bk = small_bks[jb.bk_idx];
@@ -5491,7 +5773,7 @@ void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
 
     // Prologue: load X(0) + W_gate(0)
     load_x(0);
-    load_half(jobs[0], /*is_up=*/false);
+    load_half(jobs[0], /*is_up=*/false, 0u);
 
     for (size_t j = 0; j < jobs.size(); ++j) {
         const auto& jb = jobs[j];
@@ -5501,7 +5783,7 @@ void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
 
         // Phase A: gate(j) || load W_up(j) + store y(j-1)
         st.parallel_begin();
-        load_half(jb, /*is_up=*/true);
+        load_half(jb, /*is_up=*/true, 0u);
         if (j > 0) store_y(jobs[j - 1], static_cast<uint32_t>((j - 1) & 1u));
         const auto& ba = ms.phase_a[tm_idx][xb];
         st.emit_raw_bdc_block_dep(ba.bytes.data(), ba.bytes.size(), ba.cmd_offs);
@@ -5510,7 +5792,7 @@ void emit_cb_small_buckets_swiglu_core(CoreCmdStream& st,
         // Phase B: up(j) + SwiGLU + WcTs || load W_gate(j+1) (+ X(next_bk) if switching bucket!)
         st.parallel_begin();
         if (j + 1 < jobs.size()) {
-            load_half(jobs[j + 1], /*is_up=*/false);
+            load_half(jobs[j + 1], /*is_up=*/false, static_cast<uint32_t>((j + 1) & 1u));
             if (jobs[j + 1].is_first_of_bk) {
                 load_x(jobs[j + 1].bk_idx);
             }
@@ -5603,6 +5885,15 @@ void emit_cb_small_buckets_down_core(CoreCmdStream& st,
         dma_tmp = ms.dma_q[buf];
         patch_dma_addr64(dma_tmp.data(), false, make_tagged_addr(cfg.tag_weights, q_addr));
         st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        if (cfg.has_down_exps_bias) {
+            dma_tmp = ms.dma_db[buf];
+            patch_dma_addr64(dma_tmp.data(), false,
+                             make_tagged_addr(cfg.tag_exps_bias,
+                                              cfg.offset_down_exps_bias +
+                                                  e * static_cast<uint64_t>(H) * 4ULL +
+                                                  static_cast<uint64_t>(jb.n_abs) * 4ULL));
+            st.emit_raw_gdma_dep(dma_tmp.data(), DmaTensorDesc::kSize);
+        }
     };
     auto store_y = [&](const Job& jb, uint32_t slot) {
         const auto& bk = small_bks[jb.bk_idx];
@@ -5675,16 +5966,22 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
                            try_plan_cb_swiglu_lmem(H, cfg.ffn_exp_size, cfg.group_size,
                                                    cfg.gate_bits, cfg.up_bits, num_cores, sw_slice_lim,
                                                    cb_sw_tn, cb_sw_pk, cfg.gate_sym_zp, cfg.up_sym_zp,
-                                                   cfg.glu_act);
+                                                   cfg.glu_act, cfg.has_gate_exps_bias, cfg.has_up_exps_bias);
     const bool use_cb_dn = cfg.cross_bucket_zero_bubble &&
                            try_plan_cb_down_lmem(cfg.ffn_exp_size, H, cfg.group_size,
                                                  cfg.down_bits, num_cores, dn_slice_lim,
-                                                 cb_dn_tn, cb_dn_pk, cfg.down_sym_zp);
+                                                 cb_dn_tn, cb_dn_pk, cfg.down_sym_zp,
+                                                 cfg.has_down_exps_bias);
 
     const uint32_t g_lm_s = (sw_sliced && cfg.gate_sliced.lane_major) ? cfg.gate_sliced.slice_n : 0u;
     const uint32_t u_lm_s = (sw_sliced && cfg.up_sliced.lane_major) ? cfg.up_sliced.slice_n : 0u;
     const uint32_t d_lm_s = (dn_sliced && cfg.down_sliced.lane_major) ? cfg.down_sliced.slice_n : 0u;
     const uint8_t glu_act_u8 = static_cast<uint8_t>(cfg.glu_act);
+    const uint8_t sw_bias_flags = (cfg.has_gate_exps_bias ? uint8_t{1} : uint8_t{0}) |
+                                  (cfg.has_up_exps_bias ? uint8_t{2} : uint8_t{0});
+    const uint8_t dn_bias_flags = cfg.has_down_exps_bias ? uint8_t{4} : uint8_t{0};
+    const uint32_t glu_a_bits = (cfg.glu_act == GluAct::SwigluOai) ? f32_bits(cfg.glu_alpha) : 0u;
+    const uint32_t glu_l_bits = (cfg.glu_act == GluAct::SwigluOai) ? f32_bits(cfg.glu_limit) : 0u;
     std::vector<BucketTplKey> need_keys;
     need_keys.reserve((b_end - b_beg) * 2u + 2u);
     for (size_t bi = b_beg; bi < b_end; ++bi) {
@@ -5693,18 +5990,22 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
             need_keys.push_back(BucketTplKey{0, sw_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                              bk.count, H, sw_grp_n, cfg.ffn_exp_size, cfg.group_size,
                                              cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp,
-                                             cfg.direct_gather ? cfg.M : 0u, g_lm_s, u_lm_s, glu_act_u8});
+                                             cfg.direct_gather ? cfg.M : 0u, g_lm_s, u_lm_s, glu_act_u8,
+                                             sw_bias_flags, glu_a_bits, glu_l_bits});
             need_keys.push_back(BucketTplKey{1, dn_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                              bk.count, cfg.ffn_exp_size, dn_grp_n, H, cfg.group_size,
-                                             cfg.down_bits, 0, cfg.down_sym_zp, 0, 0u, d_lm_s, 0u, 0});
+                                             cfg.down_bits, 0, cfg.down_sym_zp, 0, 0u, d_lm_s, 0u, 0,
+                                             dn_bias_flags, 0u, 0u});
         }
     }
     if (cfg.has_shared_expert && cfg.emit_shared_expert) {
         need_keys.push_back(BucketTplKey{0, 0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.ffn_shexp_size,
                                          cfg.group_size, cfg.shexp_gate_bits, cfg.shexp_up_bits,
-                                         cfg.shexp_gate_sym_zp, cfg.shexp_up_sym_zp, 0u, 0u, 0u, glu_act_u8});
+                                         cfg.shexp_gate_sym_zp, cfg.shexp_up_sym_zp, 0u, 0u, 0u, glu_act_u8,
+                                         0u, glu_a_bits, glu_l_bits});
         need_keys.push_back(BucketTplKey{1, 0, num_cores, cfg.M, cfg.ffn_shexp_size, H, H,
-                                         cfg.group_size, cfg.shexp_down_bits, 0, cfg.shexp_down_sym_zp, 0, 0u, 0u, 0u, 0});
+                                         cfg.group_size, cfg.shexp_down_bits, 0, cfg.shexp_down_sym_zp, 0, 0u, 0u, 0u, 0,
+                                         0u, 0u, 0u});
     }
     const auto templates = resolve_bucket_templates(need_keys);
 
@@ -5726,16 +6027,16 @@ void estimate_moe_ffn_prefill_bytes(const MoeFfnPrefillConfig& cfg,
         for (size_t bi = b_beg; bi < b_end; ++bi) {
             const auto& bk = route.buckets[bi];
             if (bk.count <= kCbRows && use_cb_sw && use_cb_dn) {
-                eb += sw_tiles_est * (cfg.glu_act == GluAct::Silu ? 3200u : 4600u);
-                eg += sw_tiles_est * 1024u + 256u;
+                eb += sw_tiles_est * (cfg.glu_act == GluAct::Silu ? 3200u : 5200u);
+                eg += sw_tiles_est * (sw_bias_flags ? 1408u : 1024u) + 256u;
             } else {
                 const auto& t = templates[tpl++];
                 eb += t->cores[c].bdc_bytes.size() * sw_n_grps;
                 eg += t->cores[c].gdma_bytes.size() * sw_n_grps;
             }
             if (bk.count <= kCbRows && use_cb_sw && use_cb_dn) {
-                eb += dn_tiles_est * 2048u;
-                eg += dn_tiles_est * 768u + 256u;
+                eb += dn_tiles_est * (dn_bias_flags ? 2560u : 2048u);
+                eg += dn_tiles_est * (dn_bias_flags ? 1024u : 768u) + 256u;
             } else {
                 const auto& t = templates[tpl++];
                 eb += t->cores[c].bdc_bytes.size() * dn_n_grps;
@@ -5818,11 +6119,12 @@ uint32_t emit_moe_ffn_prefill_4core(
                            try_plan_cb_swiglu_lmem(H, cfg.ffn_exp_size, cfg.group_size,
                                                    cfg.gate_bits, cfg.up_bits, num_cores, sw_slice_lim,
                                                    cb_sw_tn, cb_sw_pk, cfg.gate_sym_zp, cfg.up_sym_zp,
-                                                   cfg.glu_act);
+                                                   cfg.glu_act, cfg.has_gate_exps_bias, cfg.has_up_exps_bias);
     const bool can_cb_dn = cfg.cross_bucket_zero_bubble &&
                            try_plan_cb_down_lmem(cfg.ffn_exp_size, H, cfg.group_size,
                                                  cfg.down_bits, num_cores, dn_slice_lim,
-                                                 cb_dn_tn, cb_dn_pk, cfg.down_sym_zp);
+                                                 cb_dn_tn, cb_dn_pk, cfg.down_sym_zp,
+                                                 cfg.has_down_exps_bias);
 
     std::vector<MoeExpertBucket> small_bks;
     std::vector<MoeExpertBucket> large_sw_bks;
@@ -5841,13 +6143,22 @@ uint32_t emit_moe_ffn_prefill_4core(
     const uint32_t u_lm_s = (sw_sliced && cfg.up_sliced.lane_major) ? cfg.up_sliced.slice_n : 0u;
     const uint32_t d_lm_s = (dn_sliced && cfg.down_sliced.lane_major) ? cfg.down_sliced.slice_n : 0u;
     const uint8_t glu_act_u8 = static_cast<uint8_t>(cfg.glu_act);
+    const uint8_t sw_bias_flags = (cfg.has_gate_exps_bias ? uint8_t{1} : uint8_t{0}) |
+                                  (cfg.has_up_exps_bias ? uint8_t{2} : uint8_t{0});
+    const uint8_t dn_bias_flags = cfg.has_down_exps_bias ? uint8_t{4} : uint8_t{0};
+    const uint32_t glu_a_bits = (cfg.glu_act == GluAct::SwigluOai) ? f32_bits(cfg.glu_alpha) : 0u;
+    const uint32_t glu_l_bits = (cfg.glu_act == GluAct::SwigluOai) ? f32_bits(cfg.glu_limit) : 0u;
     std::shared_ptr<const CbSwigluMicroSet> cb_sw_ms = nullptr;
     std::shared_ptr<const CbDownMicroSet> cb_dn_ms = nullptr;
     if (!small_bks.empty()) {
         peak_lmem = std::max(peak_lmem, std::max(cb_sw_pk, cb_dn_pk));
         const CbSwigluMicroKey swk{H, cfg.ffn_exp_size, cfg.group_size, cfg.gate_bits, cfg.up_bits, cb_sw_tn,
-                                   cfg.gate_sym_zp, cfg.up_sym_zp, g_lm_s, u_lm_s, glu_act_u8};
-        const CbDownMicroKey dnk{cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, cb_dn_tn, cfg.down_sym_zp, d_lm_s};
+                                   cfg.gate_sym_zp, cfg.up_sym_zp, g_lm_s, u_lm_s, glu_act_u8,
+                                   cfg.has_gate_exps_bias ? uint8_t{1} : uint8_t{0},
+                                   cfg.has_up_exps_bias ? uint8_t{1} : uint8_t{0},
+                                   glu_a_bits, glu_l_bits};
+        const CbDownMicroKey dnk{cfg.ffn_exp_size, H, cfg.group_size, cfg.down_bits, cb_dn_tn, cfg.down_sym_zp, d_lm_s,
+                                 cfg.has_down_exps_bias ? uint8_t{1} : uint8_t{0}};
         cb_sw_ms = get_or_build_cb_swiglu_micro(swk);
         cb_dn_ms = get_or_build_cb_down_micro(dnk);
     }
@@ -5858,19 +6169,23 @@ uint32_t emit_moe_ffn_prefill_4core(
         need_keys.push_back(BucketTplKey{0, sw_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                          bk.count, H, sw_grp_n, cfg.ffn_exp_size, cfg.group_size,
                                          cfg.gate_bits, cfg.up_bits, cfg.gate_sym_zp, cfg.up_sym_zp,
-                                         cfg.direct_gather ? cfg.M : 0u, g_lm_s, u_lm_s, glu_act_u8});
+                                         cfg.direct_gather ? cfg.M : 0u, g_lm_s, u_lm_s, glu_act_u8,
+                                         sw_bias_flags, glu_a_bits, glu_l_bits});
     }
     for (const auto& bk : large_dn_bks) {
         need_keys.push_back(BucketTplKey{1, dn_sliced ? uint8_t{1} : uint8_t{0}, num_cores,
                                          bk.count, cfg.ffn_exp_size, dn_grp_n, H, cfg.group_size,
-                                         cfg.down_bits, 0, cfg.down_sym_zp, 0, 0u, d_lm_s, 0u, 0});
+                                         cfg.down_bits, 0, cfg.down_sym_zp, 0, 0u, d_lm_s, 0u, 0,
+                                         dn_bias_flags, 0u, 0u});
     }
     if (cfg.has_shared_expert && cfg.emit_shared_expert) {
         need_keys.push_back(BucketTplKey{0, 0, num_cores, cfg.M, H, cfg.ffn_shexp_size, cfg.ffn_shexp_size,
                                          cfg.group_size, cfg.shexp_gate_bits, cfg.shexp_up_bits,
-                                         cfg.shexp_gate_sym_zp, cfg.shexp_up_sym_zp, 0u, 0u, 0u, glu_act_u8});
+                                         cfg.shexp_gate_sym_zp, cfg.shexp_up_sym_zp, 0u, 0u, 0u, glu_act_u8,
+                                         0u, glu_a_bits, glu_l_bits});
         need_keys.push_back(BucketTplKey{1, 0, num_cores, cfg.M, cfg.ffn_shexp_size, H, H,
-                                         cfg.group_size, cfg.shexp_down_bits, 0, cfg.shexp_down_sym_zp, 0, 0u, 0u, 0u, 0});
+                                         cfg.group_size, cfg.shexp_down_bits, 0, cfg.shexp_down_sym_zp, 0, 0u, 0u, 0u, 0,
+                                         0u, 0u, 0u});
     }
     const auto templates = resolve_bucket_templates(need_keys);
     const auto swiglu_tpls = templates.begin();
@@ -6303,10 +6618,14 @@ uint32_t emit_moe_ffn_prefill_4core(
         if (!small_bks.empty()) {
             emit_cb_small_buckets_swiglu_core(st, c, num_cores, cfg, small_bks, cb_sw_tn, *cb_sw_ms);
         }
-        const uint8_t sw_tags[7] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
-                                    cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_act};
-        const uint8_t sw_tags8[9] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights,
-                                     cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_act};
+        const uint8_t sh_sw_tags[6] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
+                                       cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
+        const uint64_t g_bias_str = cfg.gate_exps_bias_stride
+                                        ? cfg.gate_exps_bias_stride
+                                        : static_cast<uint64_t>(cfg.ffn_exp_size) * 4ULL;
+        const uint64_t u_bias_str = cfg.up_exps_bias_stride
+                                        ? cfg.up_exps_bias_stride
+                                        : static_cast<uint64_t>(cfg.ffn_exp_size) * 4ULL;
         for (size_t bi = 0; bi < large_sw_bks.size(); ++bi) {
             const auto& bk = large_sw_bks[bi];
             const uint64_t e = bk.expert_id;
@@ -6332,7 +6651,9 @@ uint32_t emit_moe_ffn_prefill_4core(
                     const uint64_t uln_w1_row = (usl.lane_major && (usl.p1_kb % kEuBytes) == 0)
                                                     ? static_cast<uint64_t>(uln / kNpuNum)
                                                     : static_cast<uint64_t>(uln);
-                    const uint64_t sw_bases8[9] = {
+                    uint8_t sw_tags_buf[12] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights,
+                                               cfg.tag_weights, cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
+                    uint64_t sw_bases_buf[12] = {
                         in,
                         cfg.offset_packed_swiglu +
                             (static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size + grp * sw_grp_n) * 2ULL,
@@ -6348,21 +6669,49 @@ uint32_t emit_moe_ffn_prefill_4core(
                             e * usl.w1_exp_stride + uln_w1_row * usl.p1_kb,
                         usl.q_base + static_cast<uint64_t>(us_id) * usl.q_slice_stride +
                             e * usl.q_exp_stride + uln_row * usl.ng * usl.q_elem_bytes,
-                        ids,
                     };
-                    st.append_template(swiglu_tpls[bi]->cores[c], sw_tags8, sw_bases8);
+                    size_t nk = 8;
+                    if (cfg.direct_gather) {
+                        sw_tags_buf[nk] = cfg.tag_act;
+                        sw_bases_buf[nk++] = ids;
+                    }
+                    if (cfg.has_gate_exps_bias) {
+                        sw_tags_buf[nk] = cfg.tag_exps_bias;
+                        sw_bases_buf[nk++] = cfg.offset_gate_exps_bias + e * g_bias_str +
+                                             static_cast<uint64_t>(grp) * sw_grp_n * 4ULL;
+                    }
+                    if (cfg.has_up_exps_bias) {
+                        sw_tags_buf[nk] = cfg.tag_exps_bias;
+                        sw_bases_buf[nk++] = cfg.offset_up_exps_bias + e * u_bias_str +
+                                             static_cast<uint64_t>(grp) * sw_grp_n * 4ULL;
+                    }
+                    st.append_template(swiglu_tpls[bi]->cores[c], sw_tags_buf, sw_bases_buf);
                 }
             } else {
-                const uint64_t sw_bases[7] = {
+                uint8_t sw_tags_buf[12] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights,
+                                           cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
+                uint64_t sw_bases_buf[12] = {
                     in,
                     cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size * 2ULL,
                     cfg.base_gate_w + e * cfg.stride_gate,
                     cfg.base_gate_q + e * cfg.stride_gate,
                     cfg.base_up_w + e * cfg.stride_up,
                     cfg.base_up_q + e * cfg.stride_up,
-                    ids,
                 };
-                st.append_template(swiglu_tpls[bi]->cores[c], sw_tags, sw_bases);
+                size_t nk = 6;
+                if (cfg.direct_gather) {
+                    sw_tags_buf[nk] = cfg.tag_act;
+                    sw_bases_buf[nk++] = ids;
+                }
+                if (cfg.has_gate_exps_bias) {
+                    sw_tags_buf[nk] = cfg.tag_exps_bias;
+                    sw_bases_buf[nk++] = cfg.offset_gate_exps_bias + e * g_bias_str;
+                }
+                if (cfg.has_up_exps_bias) {
+                    sw_tags_buf[nk] = cfg.tag_exps_bias;
+                    sw_bases_buf[nk++] = cfg.offset_up_exps_bias + e * u_bias_str;
+                }
+                st.append_template(swiglu_tpls[bi]->cores[c], sw_tags_buf, sw_bases_buf);
             }
         }
         if (sh_swiglu_tpl) {
@@ -6374,7 +6723,7 @@ uint32_t emit_moe_ffn_prefill_4core(
                 cfg.offset_shexp_up_w,
                 cfg.offset_shexp_up_q,
             };
-            st.append_template(sh_swiglu_tpl->cores[c], sw_tags, sh_bases);
+            st.append_template(sh_swiglu_tpl->cores[c], sh_sw_tags, sh_bases);
             if (cfg.has_shared_gate) {
                 st.append_template(sh_gate_tpls[c], nullptr, nullptr);
             }
@@ -6385,8 +6734,7 @@ uint32_t emit_moe_ffn_prefill_4core(
         if (!small_bks.empty()) {
             emit_cb_small_buckets_down_core(st, c, num_cores, cfg, small_bks, cb_dn_tn, *cb_dn_ms);
         }
-        const uint8_t dn_tags[4] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights};
-        const uint8_t dn_tags5[5] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
+        const uint8_t sh_dn_tags[4] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights};
         for (size_t bi = 0; bi < large_dn_bks.size(); ++bi) {
             const auto& bk = large_dn_bks[bi];
             const uint64_t e = bk.expert_id;
@@ -6394,7 +6742,8 @@ uint32_t emit_moe_ffn_prefill_4core(
                 const auto& dsl = cfg.down_sliced;
                 for (uint32_t grp = 0; grp < dn_n_grps; ++grp) {
                     const uint32_t s_id = grp * num_cores + c;
-                    const uint64_t dn_bases5[5] = {
+                    uint8_t dn_tags_buf[8] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights, cfg.tag_weights};
+                    uint64_t dn_bases_buf[8] = {
                         cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size * 2ULL,
                         cfg.offset_packed_out +
                             (static_cast<uint64_t>(bk.row_offset) * H + grp * dn_grp_n) * 2ULL,
@@ -6402,16 +6751,38 @@ uint32_t emit_moe_ffn_prefill_4core(
                         dsl.w1_base + static_cast<uint64_t>(s_id) * dsl.w1_slice_stride + e * dsl.w1_exp_stride,
                         dsl.q_base + static_cast<uint64_t>(s_id) * dsl.q_slice_stride + e * dsl.q_exp_stride,
                     };
-                    st.append_template(down_tpls[bi]->cores[c], dn_tags5, dn_bases5);
+                    if (cfg.has_down_exps_bias) {
+                        dn_tags_buf[5] = cfg.tag_exps_bias;
+                        dn_bases_buf[5] = cfg.offset_down_exps_bias + e * static_cast<uint64_t>(H) * 4ULL +
+                                          static_cast<uint64_t>(grp) * dn_grp_n * 4ULL;
+                    }
+                    st.append_template(down_tpls[bi]->cores[c], dn_tags_buf, dn_bases_buf);
                 }
+            } else if (cfg.down_bits == 16u) {
+                uint8_t dn_tags_buf[6] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights};
+                uint64_t dn_bases_buf[6] = {
+                    cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size * 2ULL,
+                    cfg.offset_packed_out + static_cast<uint64_t>(bk.row_offset) * H * 2ULL,
+                    cfg.base_down_w + e * cfg.stride_down,
+                };
+                if (cfg.has_down_exps_bias) {
+                    dn_tags_buf[3] = cfg.tag_exps_bias;
+                    dn_bases_buf[3] = cfg.offset_down_exps_bias + e * static_cast<uint64_t>(H) * 4ULL;
+                }
+                st.append_template(down_tpls[bi]->cores[c], dn_tags_buf, dn_bases_buf);
             } else {
-                const uint64_t dn_bases[4] = {
+                uint8_t dn_tags_buf[6] = {cfg.tag_act, cfg.tag_act, cfg.tag_weights, cfg.tag_weights};
+                uint64_t dn_bases_buf[6] = {
                     cfg.offset_packed_swiglu + static_cast<uint64_t>(bk.row_offset) * cfg.ffn_exp_size * 2ULL,
                     cfg.offset_packed_out + static_cast<uint64_t>(bk.row_offset) * H * 2ULL,
                     cfg.base_down_w + e * cfg.stride_down,
                     cfg.base_down_q + e * cfg.stride_down,
                 };
-                st.append_template(down_tpls[bi]->cores[c], dn_tags, dn_bases);
+                if (cfg.has_down_exps_bias) {
+                    dn_tags_buf[4] = cfg.tag_exps_bias;
+                    dn_bases_buf[4] = cfg.offset_down_exps_bias + e * static_cast<uint64_t>(H) * 4ULL;
+                }
+                st.append_template(down_tpls[bi]->cores[c], dn_tags_buf, dn_bases_buf);
             }
         }
         if (sh_down_tpl) {
@@ -6421,7 +6792,7 @@ uint32_t emit_moe_ffn_prefill_4core(
                 cfg.offset_shexp_down_w,
                 cfg.offset_shexp_down_q,
             };
-            st.append_template(sh_down_tpl->cores[c], dn_tags, sh_dn_bases);
+            st.append_template(sh_down_tpl->cores[c], sh_dn_tags, sh_dn_bases);
         }
         // Stage 4: FP32 Weighted Scatter-Reduce + Shared Expert + ResidualAdd2
         if (cfg.emit_stage4_scatter) {

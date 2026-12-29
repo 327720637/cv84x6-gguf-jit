@@ -56,6 +56,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
                a.attn_output_gate == b.attn_output_gate &&
                a.attn_output_gate_separate == b.attn_output_gate_separate &&
                a.attn_output_gate_per_head == b.attn_output_gate_per_head &&
+               a.has_attn_sinks == b.has_attn_sinks &&
                a.has_rope == b.has_rope &&
                a.rope_interleaved == b.rope_interleaved &&
                a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps;
@@ -96,6 +97,7 @@ bool DenseLayerTemplate::matches(const TransformerLayerConfig& b, LayerPart requ
            a.attn_output_gate == b.attn_output_gate &&
            a.attn_output_gate_separate == b.attn_output_gate_separate &&
            a.attn_output_gate_per_head == b.attn_output_gate_per_head &&
+           a.has_attn_sinks == b.has_attn_sinks &&
            a.has_rope == b.has_rope &&
            a.rope_interleaved == b.rope_interleaved &&
            a.attn_scale == b.attn_scale && a.rms_eps == b.rms_eps &&

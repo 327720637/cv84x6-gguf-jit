@@ -17,6 +17,7 @@ enum class GluAct : uint8_t {
     Silu = 0,
     GeluTanh = 1,
     GeluErf = 2,
+    SwigluOai = 3,
 };
 
 struct RmsNormConfig {
@@ -307,6 +308,7 @@ struct ClampConfig {
 struct BiasAddConfig {
     uint32_t M = 1;
     uint32_t N = 1024;
+    uint32_t row_stride = 0; // 0 = N; >0 = full DDR row stride (for sliced MoE groups)
 
     uint8_t tag_input = 4;
     uint8_t tag_bias = 9;
@@ -453,6 +455,12 @@ struct GqaAttentionConfig {
     uint64_t offset_k_norm_w = 0;
     uint32_t slot_q_norm_w = 0;
     uint32_t slot_k_norm_w = 0;
+
+    // Optional per-head learnable attention sinks [n_heads] F32
+    bool has_attn_sinks = false;
+    uint8_t tag_attn_sinks = 9;
+    uint64_t offset_attn_sinks = 0;
+    uint32_t slot_attn_sinks = 0;
 
     // Persistent KV Cache (BF16)
     uint8_t tag_kv_k_read = 5;

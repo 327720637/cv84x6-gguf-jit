@@ -590,10 +590,25 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
 
         case GGML_OP_GLU: {
             const auto gop = ggml_get_glu_op(op);
-            return (gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_GEGLU || gop == GGML_GLU_OP_GEGLU_ERF) &&
+            return (gop == GGML_GLU_OP_SWIGLU || gop == GGML_GLU_OP_SWIGLU_OAI ||
+                    gop == GGML_GLU_OP_GEGLU || gop == GGML_GLU_OP_GEGLU_ERF) &&
                    op->src[0] && op->src[0]->type == GGML_TYPE_F32 &&
                    (op->src[1] == nullptr || op->src[1]->type == GGML_TYPE_F32);
         }
+
+        case GGML_OP_ADD_ID:
+            return op->src[0] && op->src[1] && op->src[2] &&
+                   op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 &&
+                   op->src[1]->type == GGML_TYPE_F32 &&
+                   op->src[2]->type == GGML_TYPE_I32 &&
+                   op->src[0]->nb[0] == sizeof(float) &&
+                   op->src[1]->nb[0] == sizeof(float) &&
+                   op->nb[0] == sizeof(float) &&
+                   ggml_are_same_shape(op, op->src[0]) &&
+                   op->src[1]->ne[0] == op->ne[0] &&
+                   op->src[2]->ne[0] == op->ne[1] &&
+                   op->src[2]->ne[1] == op->ne[2];
 
         case GGML_OP_ACC:
             return op->src[0] && op->src[1] &&

@@ -123,6 +123,8 @@ struct Dq2FusedSwiGluConfig {
     uint32_t gate_bits = 4;
     uint32_t up_bits = 4;
     GluAct act = GluAct::Silu;
+    float glu_alpha = 1.702f;
+    float glu_limit = 7.0f;
     bool weight_signed = false;
     uint16_t gate_sym_zp_bf16 = 0;
     uint16_t up_sym_zp_bf16 = 0;
@@ -145,6 +147,13 @@ struct Dq2FusedSwiGluConfig {
 
     uint32_t slot_gate = 0;
     uint32_t slot_up = 0;
+
+    // Optional per-output F32 biases for gate & up projections ([N] F32)
+    bool has_gate_bias = false;
+    bool has_up_bias = false;
+    uint8_t tag_bias = 9;
+    uint64_t offset_gate_bias = 0;
+    uint64_t offset_up_bias = 0;
 
     // Optional per-core N-sliced weight addressing (for MoE expert-major sliced tensors)
     bool weight_per_core_sliced = false;

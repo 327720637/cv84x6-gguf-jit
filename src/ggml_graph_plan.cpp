@@ -721,15 +721,32 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
     if (static_cast<uint32_t>(experts_3d->ne[1]) != view_cnt) return false;
     out.top_k = view_cnt;
 
-    // 3. Weighted multiply: experts_3d = MUL(down_out, weights)
+    // 3. Weighted multiply: experts_3d = MUL([ADD_ID(]down_out[, down_exps_b, sel_ids)], weights)
     if (experts_3d->op != GGML_OP_MUL || !experts_3d->src[0] || !experts_3d->src[1]) return false;
+    auto unwrap_down_node = [](const ggml_tensor* cand, const ggml_tensor*& out_mm,
+                               const ggml_tensor*& out_bias) -> bool {
+        if (!cand) return false;
+        if (cand->op == GGML_OP_MUL_MAT_ID) {
+            out_mm = cand;
+            out_bias = nullptr;
+            return true;
+        }
+        if (cand->op == GGML_OP_ADD_ID && cand->src[0] && cand->src[1] && cand->src[2] &&
+            cand->src[0]->op == GGML_OP_MUL_MAT_ID && is_leaf_weight(cand->src[1]) &&
+            cand->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(cand->src[1]) &&
+            cand->src[2] == cand->src[0]->src[2]) {
+            out_mm = cand->src[0];
+            out_bias = cand->src[1];
+            return true;
+        }
+        return false;
+    };
     const ggml_tensor* down_node = nullptr;
+    const ggml_tensor* down_bias = nullptr;
     const ggml_tensor* weights_node = nullptr;
-    if (experts_3d->src[0]->op == GGML_OP_MUL_MAT_ID) {
-        down_node = experts_3d->src[0];
+    if (unwrap_down_node(experts_3d->src[0], down_node, down_bias)) {
         weights_node = experts_3d->src[1];
-    } else if (experts_3d->src[1]->op == GGML_OP_MUL_MAT_ID) {
-        down_node = experts_3d->src[1];
+    } else if (unwrap_down_node(experts_3d->src[1], down_node, down_bias)) {
         weights_node = experts_3d->src[0];
     } else {
         return false;
@@ -741,6 +758,13 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
     const ggml_tensor* act = unwrap_single_view(down_node->src[1]);
     const ggml_tensor* sel_ids = down_node->src[2];
     if (!is_leaf_weight(down_w) || !is_quantized_mm_weight(down_w) || down_w->ne[2] < 2) return false;
+    if (down_bias != nullptr) {
+        if (down_bias->ne[0] != down_w->ne[1] || down_bias->ne[1] != down_w->ne[2] ||
+            down_bias->ne[2] != 1 || down_bias->ne[3] != 1) {
+            return false;
+        }
+        out.down_exps_b = down_bias;
+    }
     if (down_node->src[3] != nullptr) {
         const ggml_tensor* ds = down_node->src[3];
         if (!is_leaf_weight(ds) || ds->type != GGML_TYPE_F32 ||
@@ -753,13 +777,20 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
     out.n_experts = static_cast<uint32_t>(down_w->ne[2]);
     if (out.top_k > out.n_experts) return false;
 
-    // 5. GLU activation: SWIGLU / GEGLU / GEGLU_ERF (either GGML_OP_GLU or MUL(UNARY(gate), up))
+    // 5. GLU activation: SWIGLU / SWIGLU_OAI / GEGLU / GEGLU_ERF (either GGML_OP_GLU or MUL(UNARY(gate), up))
     const ggml_tensor* gate_node = nullptr;
     const ggml_tensor* up_node = nullptr;
     if (act && act->op == GGML_OP_GLU && act->src[0] && act->src[1]) {
         const auto gop = ggml_get_glu_op(act);
         if (gop == GGML_GLU_OP_SWIGLU) {
             out.glu_act = GluAct::Silu;
+        } else if (gop == GGML_GLU_OP_SWIGLU_OAI) {
+            out.glu_act = GluAct::SwigluOai;
+            out.glu_alpha = op_param_f32(act, 2);
+            out.glu_limit = op_param_f32(act, 3);
+            if (!std::isfinite(out.glu_alpha) || !std::isfinite(out.glu_limit) || out.glu_limit <= 0.0f) {
+                return false;
+            }
         } else if (gop == GGML_GLU_OP_GEGLU) {
             out.glu_act = GluAct::GeluTanh;
         } else if (gop == GGML_GLU_OP_GEGLU_ERF) {
@@ -792,10 +823,34 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         return false;
     }
 
-    // 6. Gate & Up projections (either separate MUL_MAT_ID or views of one merged gate_up MUL_MAT_ID)
-    const ggml_tensor* g_mm = unwrap_single_view(gate_node);
-    const ggml_tensor* u_mm = unwrap_single_view(up_node);
-    if (!g_mm || !u_mm || g_mm->op != GGML_OP_MUL_MAT_ID || u_mm->op != GGML_OP_MUL_MAT_ID) return false;
+    // 6. Gate & Up projections (either separate MUL_MAT_ID or views of one merged gate_up MUL_MAT_ID,
+    //    each with optional GGML_OP_ADD_ID per-expert bias)
+    auto unwrap_mm_id_bias = [&](const ggml_tensor* cand, const ggml_tensor*& out_mm,
+                                 const ggml_tensor*& out_b) -> bool {
+        const ggml_tensor* u = unwrap_single_view(cand);
+        if (!u) return false;
+        if (u->op == GGML_OP_MUL_MAT_ID) {
+            out_mm = u;
+            out_b = nullptr;
+            return true;
+        }
+        if (u->op == GGML_OP_ADD_ID && u->src[0] && u->src[1] && u->src[2] &&
+            u->src[0]->op == GGML_OP_MUL_MAT_ID && is_leaf_weight(u->src[1]) &&
+            u->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(u->src[1]) &&
+            u->src[2] == sel_ids) {
+            out_mm = u->src[0];
+            out_b = u->src[1];
+            return true;
+        }
+        return false;
+    };
+    const ggml_tensor* g_mm = nullptr;
+    const ggml_tensor* u_mm = nullptr;
+    const ggml_tensor* g_bias = nullptr;
+    const ggml_tensor* u_bias = nullptr;
+    if (!unwrap_mm_id_bias(gate_node, g_mm, g_bias) || !unwrap_mm_id_bias(up_node, u_mm, u_bias)) {
+        return false;
+    }
     if (g_mm->src[3] != nullptr || g_mm->src[4] != nullptr ||
         u_mm->src[3] != nullptr || u_mm->src[4] != nullptr) {
         return false;
@@ -809,6 +864,14 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         }
         if (strip_views(g_mm->src[1], /*strip_cont=*/true) != unwrap_single_view(expected_inp)) return false;
         if (g_mm->src[2] != sel_ids) return false;
+        if (g_bias != u_bias) return false;
+        if (g_bias != nullptr) {
+            if (g_bias->ne[0] != gu_w->ne[1] || g_bias->ne[1] != gu_w->ne[2] ||
+                g_bias->ne[2] != 1 || g_bias->ne[3] != 1) {
+                return false;
+            }
+            out.gate_up_exps_b = g_bias;
+        }
         out.gate_up_exps_w = gu_w;
         out.ffn_exp_size = static_cast<uint32_t>(gu_w->ne[1] / 2);
     } else {
@@ -823,6 +886,20 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         if (strip_views(g_mm->src[1], /*strip_cont=*/true) != unwrap_single_view(expected_inp)) return false;
         if (strip_views(u_mm->src[1], /*strip_cont=*/true) != unwrap_single_view(expected_inp)) return false;
         if (g_mm->src[2] != sel_ids || u_mm->src[2] != sel_ids) return false;
+        if (g_bias != nullptr) {
+            if (g_bias->ne[0] != gw->ne[1] || g_bias->ne[1] != gw->ne[2] ||
+                g_bias->ne[2] != 1 || g_bias->ne[3] != 1) {
+                return false;
+            }
+            out.gate_exps_b = g_bias;
+        }
+        if (u_bias != nullptr) {
+            if (u_bias->ne[0] != uw->ne[1] || u_bias->ne[1] != uw->ne[2] ||
+                u_bias->ne[2] != 1 || u_bias->ne[3] != 1) {
+                return false;
+            }
+            out.up_exps_b = u_bias;
+        }
         out.gate_exps_w = gw;
         out.up_exps_w = uw;
         out.ffn_exp_size = static_cast<uint32_t>(gw->ne[1]);
@@ -927,10 +1004,17 @@ bool match_moe_ffn(const ggml_tensor* ffn_out,
         out.router_bias_on_logits = true;
     }
 
-    // 10. Router linear: MUL_MAT(gate_inp_w, expected_inp OR scaled RMSNorm(router_res_inp))
+    // 10. Router linear: MUL_MAT(gate_inp_w, expected_inp OR scaled RMSNorm(router_res_inp)) [+ optional gate_inp_b]
     const ggml_tensor *wg_inp = nullptr, *bg_inp = nullptr, *xg_inp = nullptr;
     if (!match_linear(logits_node, wg_inp, bg_inp, xg_inp)) return false;
-    if (bg_inp != nullptr) return false;
+    if (bg_inp != nullptr) {
+        if (!is_leaf_weight(bg_inp) || bg_inp->type != GGML_TYPE_F32 || !ggml_is_contiguous(bg_inp) ||
+            static_cast<uint32_t>(bg_inp->ne[0]) != out.n_experts ||
+            bg_inp->ne[1] != 1 || bg_inp->ne[2] != 1 || bg_inp->ne[3] != 1) {
+            return false;
+        }
+        out.gate_inp_b = bg_inp;
+    }
     const ggml_tensor* xgu = unwrap_single_view(xg_inp);
     if (xgu != unwrap_single_view(expected_inp)) {
         // Optional independent router pre-norm: MUL([SCALE(]RMS_NORM(router_res_inp, eps)[, s)], w)
@@ -1802,8 +1886,15 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
                      fa_reshaped->type != GGML_TYPE_F32 || !ggml_is_contiguous(fa_reshaped) ||
                      fa_reshaped->ne[0] * fa_reshaped->ne[1] != wo->ne[0] ||
                      fa_reshaped->ne[2] * fa_reshaped->ne[3] != rows)) return false;
-    // Reject unsupported FA extensions (sinks, alibi bias, softcap); src[5] = optional kv_rows IS supported!
-    if (fa_reshaped->src[4] != nullptr) return false;
+    // Support optional per-head learnable sinks (src[4]) and optional kv_rows (src[5]); reject alibi/softcap
+    if (fa_reshaped->src[4] != nullptr) {
+        const ggml_tensor* sk = unwrap_single_view(fa_reshaped->src[4]);
+        if (!sk || !is_leaf_weight(sk) || sk->type != GGML_TYPE_F32 || !ggml_is_contiguous(sk) ||
+            sk->ne[1] != 1 || sk->ne[2] != 1 || sk->ne[3] != 1) {
+            return false;
+        }
+        layer.attn_sinks = sk;
+    }
     const float fa_scale = op_param_f32(fa_reshaped, 0);
     const float fa_max_bias = op_param_f32(fa_reshaped, 1);
     const float fa_softcap = op_param_f32(fa_reshaped, 2);
@@ -1854,6 +1945,9 @@ bool match_full_attention_branch(const ggml_tensor* attn_out,
         layer.head_dim = static_cast<uint32_t>(fa_reshaped->src[0]->ne[0]);
         layer.n_heads = static_cast<uint32_t>(fa_reshaped->src[0]->ne[2]);
         q_pre_rope = q_cur;
+    }
+    if (layer.attn_sinks && static_cast<uint32_t>(layer.attn_sinks->ne[0]) != layer.n_heads) {
+        return false;
     }
 
     // Optional pre-RoPE Q-Norm (mutually exclusive with post-RoPE Q-Norm)
@@ -4856,6 +4950,20 @@ bool LlmMatcher::match() {
             hash_combine(h, static_cast<uint64_t>(l.moe.n_experts));
             hash_combine(h, static_cast<uint64_t>(l.moe.top_k));
             hash_combine(h, static_cast<uint64_t>(l.moe.glu_act));
+            if (l.moe.glu_act == GluAct::SwigluOai) {
+                hash_combine(h, f32_hash_bits(l.moe.glu_alpha));
+                hash_combine(h, f32_hash_bits(l.moe.glu_limit));
+            }
+            hash_combine(h, l.moe.gate_inp_b ? 1ULL : 0ULL);
+            hash_combine(h, l.moe.gate_inp_b ? reinterpret_cast<uintptr_t>(l.moe.gate_inp_b->data) : 0ULL);
+            hash_combine(h, l.moe.gate_exps_b ? 1ULL : 0ULL);
+            hash_combine(h, l.moe.gate_exps_b ? reinterpret_cast<uintptr_t>(l.moe.gate_exps_b->data) : 0ULL);
+            hash_combine(h, l.moe.up_exps_b ? 1ULL : 0ULL);
+            hash_combine(h, l.moe.up_exps_b ? reinterpret_cast<uintptr_t>(l.moe.up_exps_b->data) : 0ULL);
+            hash_combine(h, l.moe.gate_up_exps_b ? 1ULL : 0ULL);
+            hash_combine(h, l.moe.gate_up_exps_b ? reinterpret_cast<uintptr_t>(l.moe.gate_up_exps_b->data) : 0ULL);
+            hash_combine(h, l.moe.down_exps_b ? 1ULL : 0ULL);
+            hash_combine(h, l.moe.down_exps_b ? reinterpret_cast<uintptr_t>(l.moe.down_exps_b->data) : 0ULL);
             hash_combine(h, static_cast<uint64_t>(l.moe.latent_dim));
         } else if (l.has_ffn && l.w_down) {
             hash_combine(h, reinterpret_cast<uintptr_t>(l.w_down->data));
@@ -4882,6 +4990,8 @@ bool LlmMatcher::match() {
             hash_combine(h, q_key ? reinterpret_cast<uintptr_t>(q_key->data) : 0ULL);
             hash_combine(h, l.attn_gate_w ? reinterpret_cast<uintptr_t>(l.attn_gate_w->data) : 0ULL);
             hash_combine(h, l.attn_gate_b ? reinterpret_cast<uintptr_t>(l.attn_gate_b->data) : 0ULL);
+            hash_combine(h, l.attn_sinks ? 1ULL : 0ULL);
+            hash_combine(h, l.attn_sinks ? reinterpret_cast<uintptr_t>(l.attn_sinks->data) : 0ULL);
             hash_combine(h, reinterpret_cast<uintptr_t>(l.k_cache->data));
             hash_combine(h, static_cast<uint64_t>(l.rope.mode));
             hash_combine(h, static_cast<uint64_t>(l.rope.n_dims));

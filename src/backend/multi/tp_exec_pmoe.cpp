@@ -51,6 +51,44 @@ void bind_tp_pmoe_w(BufferContext* wbuf, const ggml_tensor* t,
     sym_zp = mi.sym_zp_bf16;
 }
 
+inline const MatchedMoeFfn& tp_layer_moe_ref(const MatchedLlmLayer& l) {
+    return l.is_parallel_dense_moe ? l.parallel_moe.moe : l.moe;
+}
+
+template <typename MoeCfg>
+void bind_tp_pmoe_exps_bias(BufferContext* wbuf, const MatchedMoeFfn& moe, size_t rank, MoeCfg& cfg) {
+    cfg.glu_act = moe.glu_act;
+    cfg.glu_alpha = moe.glu_alpha;
+    cfg.glu_limit = moe.glu_limit;
+    if (moe.gate_up_exps_b) {
+        cfg.has_gate_exps_bias = true;
+        cfg.has_up_exps_bias = true;
+        cfg.tag_exps_bias = kTagLayerWeights;
+        cfg.offset_gate_exps_bias = wbuf->offset_of(moe.gate_up_exps_b);
+        cfg.offset_up_exps_bias = cfg.offset_gate_exps_bias + static_cast<uint64_t>(moe.ffn_exp_size) * 4ULL;
+        cfg.gate_exps_bias_stride = static_cast<uint64_t>(moe.ffn_exp_size) * 8ULL;
+        cfg.up_exps_bias_stride = static_cast<uint64_t>(moe.ffn_exp_size) * 8ULL;
+    } else {
+        if (moe.gate_exps_b) {
+            cfg.has_gate_exps_bias = true;
+            cfg.tag_exps_bias = kTagLayerWeights;
+            cfg.offset_gate_exps_bias = wbuf->offset_of(moe.gate_exps_b);
+        }
+        if (moe.up_exps_b) {
+            cfg.has_up_exps_bias = true;
+            cfg.tag_exps_bias = kTagLayerWeights;
+            cfg.offset_up_exps_bias = wbuf->offset_of(moe.up_exps_b);
+        }
+    }
+    if (rank == 0u && moe.down_exps_b) {
+        cfg.has_down_exps_bias = true;
+        cfg.tag_exps_bias = kTagLayerWeights;
+        cfg.offset_down_exps_bias = wbuf->offset_of(moe.down_exps_b);
+    }
+}
+
+using TpDomSub256Vec = std::vector<std::array<uint16_t, GqaAttentionConfig::kMaxTagStreams>>;
+
 struct TpPmoeLayout {
     NeuronLayout neuron;
     MoeScratchLayout moe_scratch;
@@ -75,10 +113,12 @@ TpPmoeLayout plan_tp_pmoe_layout(const MultiDomainRequest& md0, uint32_t M, bool
                        ggml_is_quantized(l.parallel_moe.dense_gate_w->type) &&
                        ggml_is_quantized(l.parallel_moe.dense_up_w->type);
             }
+            if (l.is_moe) return true;
             return l.w_gate && l.w_up && ggml_is_quantized(l.w_gate->type) && ggml_is_quantized(l.w_up->type);
         });
+    const uint32_t eff_max_ffn = std::max<uint32_t>(md0.max_ffn, 64u);
     out.neuron = plan_neuron_layout(
-        M, md0.g.hidden_size, md0.max_ffn,
+        M, md0.g.hidden_size, eff_max_ffn,
         md0.max_n_heads ? md0.max_n_heads : 8u,
         md0.max_n_kv_heads ? md0.max_n_kv_heads : 1u,
         md0.max_head_dim ? md0.max_head_dim : 256u,
@@ -94,32 +134,40 @@ TpPmoeLayout plan_tp_pmoe_layout(const MultiDomainRequest& md0, uint32_t M, bool
     uint64_t cur = align_up_sz(static_cast<size_t>(out.neuron.total_bytes + out.moe_scratch.total_bytes), 4096u);
     const size_t raw_h_bytes = static_cast<size_t>(M) * md0.g.hidden_size * sizeof(uint16_t);
     const size_t h_bytes = align_up_sz(raw_h_bytes, 256u);
-    const size_t ffn_bytes = align_up_sz(static_cast<size_t>(M) * md0.max_ffn * sizeof(uint16_t), 4096u);
-    out.off_dense_act = cur;
-    cur += ffn_bytes;
-    out.off_dense_out = cur;
-    cur += h_bytes;
-    out.off_moe_out = cur;
-    cur += h_bytes;
-    out.off_moe_norm = cur;
-    cur += h_bytes;
-    out.off_router_in = cur;
-    cur += h_bytes;
+    if (md0.g.has_parallel_dense_moe) {
+        const size_t ffn_bytes = align_up_sz(static_cast<size_t>(M) * eff_max_ffn * sizeof(uint16_t), 4096u);
+        out.off_dense_act = cur;
+        cur += ffn_bytes;
+        out.off_dense_out = cur;
+        cur += h_bytes;
+        out.off_moe_out = cur;
+        cur += h_bytes;
+        out.off_moe_norm = cur;
+        cur += h_bytes;
+        out.off_router_in = cur;
+        cur += h_bytes;
+    } else {
+        out.off_moe_out = cur;
+        cur += h_bytes;
+    }
     out.total_act_bytes = align_up_sz(static_cast<size_t>(cur), 4096u);
-    out.contiguous_ar_pair = (h_bytes == raw_h_bytes);
+    out.contiguous_ar_pair = md0.g.has_parallel_dense_moe && (h_bytes == raw_h_bytes);
     return out;
 }
 
-void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t i, uint32_t M,
+void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t rank, bool ffn_only,
+                           size_t i, uint32_t M,
                            const NeuronLayout& nl, const std::vector<RopeMaskLayout>& dom_ropes,
                            const std::vector<uint32_t>& dom_bkts, uint32_t fa_n_streams,
                            bool per_token_write, bool per_stream_read, bool use_stride_read,
                            const std::vector<std::vector<KvWriteRun>>& dom_write_runs,
+                           const TpDomSub256Vec& dom_sub256,
                            bool skip_start_barrier, bool skip_post_attn_res_norm,
                            TransformerLayerConfig& tcfg) {
     const auto& l = md.g.layers[i];
     const uint32_t d = md.layer_domain[i];
     const auto& dom = md.domains[d];
+    const bool is_any_moe = l.is_parallel_dense_moe || l.is_moe;
 
     LayerQuantSpec qs;
     LayerWeightOffsets woff;
@@ -127,7 +175,7 @@ void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t i, uint32_t M,
     if (l.attn_post_norm_w) woff.attn_post_norm_w = md.wbuf0->offset_of(l.attn_post_norm_w);
     const ggml_tensor* ffn_pre_w = l.is_parallel_dense_moe ? l.parallel_moe.dense_pre_norm_w : l.ffn_norm_w;
     if (ffn_pre_w) woff.ffn_norm_w = md.wbuf0->offset_of(ffn_pre_w);
-    if (!l.is_parallel_dense_moe) {
+    if (!is_any_moe) {
         if (l.ffn_post_norm_w) woff.ffn_post_norm_w = md.wbuf0->offset_of(l.ffn_post_norm_w);
         if (l.out_scale) woff.out_scale = md.wbuf0->offset_of(l.out_scale);
     }
@@ -150,7 +198,7 @@ void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t i, uint32_t M,
         if (l.attn_gate_b) woff.attn_gate_b = md.wbuf0->offset_of(l.attn_gate_b);
     }
     bind_tp_pmoe_w(md.wbuf0, l.wo, woff.o_w, woff.o_q, qs.o_bits, qs.group_size, qs.o_sym_zp);
-    if (!l.is_parallel_dense_moe) {
+    if (!is_any_moe) {
         bind_tp_pmoe_w(md.wbuf0, l.w_gate, woff.gate_w, woff.gate_q, qs.gate_bits, qs.group_size, qs.gate_sym_zp);
         bind_tp_pmoe_w(md.wbuf0, l.w_up, woff.up_w, woff.up_q, qs.up_bits, qs.group_size, qs.up_sym_zp);
         bind_tp_pmoe_w(md.wbuf0, l.w_down, woff.down_w, woff.down_q, qs.down_bits, qs.group_size, qs.down_sym_zp);
@@ -163,6 +211,7 @@ void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t i, uint32_t M,
         if (l.wv_b) woff.v_b = md.wbuf0->offset_of(l.wv_b);
     }
     if (l.wo_b) woff.o_b = md.wbuf0->offset_of(l.wo_b);
+    if (l.attn_sinks) woff.attn_sinks = md.wbuf0->offset_of(l.attn_sinks);
 
     tcfg = TransformerLayerConfig{};
     tcfg.M = M;
@@ -187,14 +236,15 @@ void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t i, uint32_t M,
     tcfg.fa_skip_kv_write = l.kv_shared;
     tcfg.has_attn_post_norm = (l.attn_post_norm_w != nullptr);
     tcfg.attn_post_norm_eps = l.attn_post_norm_eps;
-    tcfg.has_ffn_post_norm = !l.is_parallel_dense_moe && (l.ffn_post_norm_w != nullptr);
+    tcfg.has_ffn_post_norm = !is_any_moe && (l.ffn_post_norm_w != nullptr);
     tcfg.ffn_post_norm_eps = l.ffn_post_norm_eps;
-    tcfg.has_out_scale = !l.is_parallel_dense_moe && (l.out_scale != nullptr);
+    tcfg.has_out_scale = !is_any_moe && (l.out_scale != nullptr);
     tcfg.ffn_glu_act = l.ffn_glu_act;
     tcfg.has_q_bias = (l.wqkv != nullptr) ? (l.wqkv_b != nullptr) : (l.wq_b != nullptr);
     tcfg.has_k_bias = (l.wqkv == nullptr) && (l.wk_b != nullptr);
     tcfg.has_v_bias = (l.wqkv == nullptr) && (l.wv_b != nullptr);
-    tcfg.has_o_bias = (l.wo_b != nullptr);
+    tcfg.has_o_bias = (l.wo_b != nullptr) && (ffn_only || rank == 0u);
+    tcfg.has_attn_sinks = (l.attn_sinks != nullptr);
     tcfg.attn_output_gate = l.attn_output_gate;
     tcfg.attn_output_gate_separate = (l.attn_output_gate && l.attn_gate_w != nullptr);
     tcfg.attn_output_gate_per_head = (l.attn_output_gate && l.attn_output_gate_per_head);
@@ -218,6 +268,9 @@ void fill_tp_pmoe_attn_cfg(const MultiDomainRequest& md, size_t i, uint32_t M,
                                        ? ((s < 4u) ? MultiDomainRequest::kDomMsWriteTags[d][s]
                                                    : MultiDomainRequest::kDomSingleWriteTags[d])
                                        : MultiDomainRequest::kDomUnifiedWriteTags[d][s];
+        if (d < dom_sub256.size()) {
+            tcfg.fa_kv_write_sub256_offs[s] = dom_sub256[d][s];
+        }
     }
     if (!l.kv_shared && d < dom_write_runs.size()) {
         tcfg.fa_kv_write_runs = dom_write_runs[d];
@@ -238,7 +291,8 @@ void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainReque
                                  const TpPmoeLayout& pl, uint16_t& msg,
                                  uint64_t& out_moe_in_off, uint64_t& out_router_in_off) {
     const auto& l = md.g.layers[i];
-    const auto& pm = l.parallel_moe;
+    const ggml_tensor* ffn_pre_w = l.is_parallel_dense_moe ? l.parallel_moe.dense_pre_norm_w : l.ffn_norm_w;
+    const float ffn_pre_eps = l.is_parallel_dense_moe ? l.parallel_moe.dense_pre_norm_eps : l.ffn_norm_eps;
 
     if (l.attn_post_norm_w) {
         RmsNormConfig rn;
@@ -256,11 +310,11 @@ void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainReque
         emit_rmsnorm_4core(cmd, rn);
     }
 
-    if (pm.dense_pre_norm_w) {
+    if (ffn_pre_w) {
         ResidualRmsNormConfig rrn;
         rrn.M = M;
         rrn.hidden = md.g.hidden_size;
-        rrn.eps = pm.dense_pre_norm_eps;
+        rrn.eps = ffn_pre_eps;
         rrn.tag_a = kTagActNeuron;
         rrn.tag_b = kTagActNeuron;
         rrn.tag_weight = kTagLayerWeights;
@@ -268,7 +322,7 @@ void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainReque
         rrn.tag_norm_out = kTagActNeuron;
         rrn.offset_a = pl.neuron.hidden;
         rrn.offset_b = pl.neuron.proj_tmp;
-        rrn.offset_weight = md.wbuf0->offset_of(pm.dense_pre_norm_w);
+        rrn.offset_weight = md.wbuf0->offset_of(ffn_pre_w);
         rrn.offset_hidden_out = pl.neuron.hidden;
         rrn.offset_norm_out = pl.neuron.norm;
         rrn.emit_end_barrier = true;
@@ -289,6 +343,13 @@ void emit_tp_post_attn_and_norms(MultiCoreCmdBuffer& cmd, const MultiDomainReque
         emit_residual_add_4core(cmd, add);
     }
 
+    if (!l.is_parallel_dense_moe) {
+        out_moe_in_off = ffn_pre_w ? pl.neuron.norm : pl.neuron.hidden;
+        out_router_in_off = out_moe_in_off;
+        return;
+    }
+
+    const auto& pm = l.parallel_moe;
     if (pm.moe_pre_norm_w == nullptr) {
         out_moe_in_off = pl.neuron.hidden;
     } else if (pm.moe_pre_norm_w == pm.dense_pre_norm_w && pm.moe_pre_norm_eps == pm.dense_pre_norm_eps) {
@@ -432,6 +493,21 @@ void emit_tp_pmoe_dense_partial(MultiCoreCmdBuffer& cmd, const MultiDomainReques
 void emit_tp_pmoe_post_ar_combine(MultiCoreCmdBuffer& cmd, const MultiDomainRequest& md, size_t i, uint32_t M,
                                   const TpPmoeLayout& pl, uint16_t& msg) {
     const auto& l = md.g.layers[i];
+    if (!l.is_parallel_dense_moe) {
+        ResidualAddConfig add;
+        add.M = M; add.hidden = md.g.hidden_size;
+        add.tag_a = kTagActNeuron; add.tag_b = kTagActNeuron; add.tag_output = kTagActNeuron;
+        add.offset_a = pl.neuron.hidden; add.offset_b = pl.off_moe_out; add.offset_output = pl.neuron.hidden;
+        add.has_out_scale = (l.out_scale != nullptr);
+        if (l.out_scale) {
+            add.tag_out_scale = kTagLayerWeights;
+            add.offset_out_scale = md.wbuf0->offset_of(l.out_scale);
+        }
+        add.emit_end_barrier = true;
+        add.barrier_msg_id = adv_tp_pmoe_msg(msg);
+        emit_residual_add_4core(cmd, add);
+        return;
+    }
     const auto& pm = l.parallel_moe;
 
     if (pm.dense_post_norm_w) {
@@ -723,25 +799,27 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
     // ------------------------------------------------------------------------
     // Fast Path 1: M == 1 C2C Fused 1-Launch TP Decode (dual_c2c / quad_c2c)
     // ------------------------------------------------------------------------
-    bool all_write_aligned = true;
-    for (const auto& dom : md0.domains) {
-        if (!dom.has_owner) continue;
-        for (uint32_t m = 0; m < g.M; ++m) {
-            const uint32_t strm = static_cast<uint32_t>(dom.k_idxs[m] / dom.max_seq);
-            const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[m] % dom.max_seq);
-            const uint64_t ws = static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
-                                static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-            if ((ws & 255ULL) != 0ULL) all_write_aligned = false;
-        }
-    }
     const bool use_c2c = group.c2c_allreduce_ready();
     const bool eligible_c2c_m1 =
-        use_c2c && g.M == 1u && all_write_aligned &&
+        use_c2c && g.M == 1u &&
         g.has_output_norm && g.has_lm_head && g.n_outputs == 1u && md0.outids_identity;
 
     if (eligible_c2c_m1) {
         std::vector<uint32_t> all_toks{0u};
         const auto dom_bkts = md0.compute_dom_buckets(all_toks, false, /*use_256_align=*/false);
+        TpDomSub256Vec dom_sub256(md0.domains.size());
+        for (size_t d = 0; d < md0.domains.size(); ++d) {
+            const auto& dom = md0.domains[d];
+            if (!dom.has_owner) continue;
+            const uint32_t strm = (dom.n_kv_streams > 1u)
+                                      ? static_cast<uint32_t>(dom.k_idxs[0] / dom.max_seq)
+                                      : 0u;
+            const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[0] % dom.max_seq);
+            const uint64_t wb = dom.kv_buf->base_addr +
+                                static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
+                                static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
+            dom_sub256[d][0] = static_cast<uint16_t>(wb & 255ULL);
+        }
         const TpPmoeLayout pl = plan_tp_pmoe_layout(md0, 1u, /*is_prefill=*/false);
         const uint32_t p2_tn = static_cast<uint32_t>(std::max(16, env_int("CV84X6_MOE_P2_TN", 512)));
         const C2cTopologyKind c2c_topo = group.c2c_status().topology_kind;
@@ -769,6 +847,9 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
         plan_key ^= (static_cast<uint64_t>(ffn_only ? 1u : 0u) << 52);
         for (size_t d = 0; d < md0.domains.size(); ++d) {
             plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
+            if (dom_sub256[d][0] != 0u) {
+                plan_key = (plan_key ^ dom_sub256[d][0]) * 0xbf58476d1ce4e5b9ULL;
+            }
         }
 
         auto& cache = ensure_tp_cache(ctx);
@@ -804,10 +885,10 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 for (size_t i = 0; i < n_layers; ++i) {
                     const auto& l = md.g.layers[i];
                     TransformerLayerConfig tcfg;
-                    fill_tp_pmoe_attn_cfg(md, i, 1u, pl.neuron, dom_ropes, dom_bkts, 1u,
-                                          false, false, false, no_runs,
+                    fill_tp_pmoe_attn_cfg(md, r, ffn_only, i, 1u, pl.neuron, dom_ropes, dom_bkts, 1u,
+                                          false, false, false, no_runs, dom_sub256,
                                           /*skip_start_barrier=*/(i > 0u || include_embd_norm),
-                                          /*skip_post_attn_res_norm=*/!ffn_only, tcfg);
+                                          /*skip_post_attn_res_norm=*/true, tcfg);
                     emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                     if (!ffn_only) {
                         emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
@@ -816,26 +897,29 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     }
                     uint64_t moe_in_off = 0, router_in_off = 0;
                     emit_tp_post_attn_and_norms(cmd, md, i, 1u, pl, msg, moe_in_off, router_in_off);
-                    if (!l.is_parallel_dense_moe) {
+                    if (!l.is_parallel_dense_moe && !l.is_moe) {
                         continue;
                     }
-                    emit_tp_pmoe_dense_partial(cmd, md, i, 1u, pl, msg);
+                    if (l.is_parallel_dense_moe) {
+                        emit_tp_pmoe_dense_partial(cmd, md, i, 1u, pl, msg);
+                    }
 
-                    const auto& pm = l.parallel_moe;
+                    const auto& moe = tp_layer_moe_ref(l);
                     const auto& ao = md.pmoe_aux->layers[i];
                     const auto& mw = md.pmoe_w[i];
 
                     MoeRouterTopKConfig rtk;
                     rtk.M = 1u;
                     rtk.hidden_size = g.hidden_size;
-                    rtk.n_experts = pm.moe.n_experts;
-                    rtk.top_k = pm.moe.top_k;
-                    rtk.gating_func = pm.moe.gating_func;
-                    rtk.normalize_weights = pm.moe.normalize_weights;
-                    rtk.norm_eps = pm.moe.norm_eps;
-                    rtk.clamp_min = pm.moe.clamp_min;
-                    rtk.weights_scale = pm.moe.weights_scale;
+                    rtk.n_experts = moe.n_experts;
+                    rtk.top_k = moe.top_k;
+                    rtk.gating_func = moe.gating_func;
+                    rtk.normalize_weights = moe.normalize_weights;
+                    rtk.norm_eps = moe.norm_eps;
+                    rtk.clamp_min = moe.clamp_min;
+                    rtk.weights_scale = moe.weights_scale;
                     rtk.has_exp_probs_bias = ao.has_exp_probs_b;
+                    rtk.has_router_bias = ao.has_router_bias;
                     rtk.has_down_exps_scale = ao.has_down_exps_scale;
                     rtk.tag_input = kTagActNeuron;
                     rtk.offset_input = router_in_off;
@@ -846,7 +930,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     } else {
                         BufferContext* tb = nullptr;
                         RepackedTensorInfo rm;
-                        if (!resolve_weight_meta(pm.moe.gate_inp_w, tb, rm)) {
+                        if (!resolve_weight_meta(moe.gate_inp_w, tb, rm)) {
                             throw std::runtime_error("cv84x6-tp-pmoe: missing router weight meta");
                         }
                         rtk.weight_is_quantized = true;
@@ -861,6 +945,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     rtk.tag_aux = MultiDomainRequest::kTagPmoeAux;
                     rtk.offset_iota_u32 = md.pmoe_aux->iota_u32_off;
                     rtk.offset_exp_probs_bias = ao.exp_probs_b_off;
+                    rtk.offset_router_bias = ao.router_bias_off;
                     rtk.offset_down_exps_scale = ao.down_exps_scale_off;
                     rtk.tag_scratch = kTagActNeuron;
                     rtk.offset_router_scores = pl.total_act_bytes + i * guard_stride;
@@ -870,9 +955,9 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
 
                     MoeFfnOnChipDecodeConfig omc;
                     omc.hidden_size = g.hidden_size;
-                    omc.ffn_exp_size = pm.moe.ffn_exp_size;
-                    omc.n_experts = pm.moe.n_experts;
-                    omc.top_k = pm.moe.top_k;
+                    omc.ffn_exp_size = moe.ffn_exp_size;
+                    omc.n_experts = moe.n_experts;
+                    omc.top_k = moe.top_k;
                     omc.group_size = mw.group_size;
                     omc.gate_bits = mw.gate_bits;
                     omc.up_bits = mw.up_bits;
@@ -897,19 +982,24 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     omc.max_phase2_tn = p2_tn;
                     omc.emit_start_barrier = false;
                     omc.emit_end_barrier = true;
-                    omc.glu_act = pm.moe.glu_act;
+                    bind_tp_pmoe_exps_bias(md.wbuf0, moe, r, omc);
 
                     emit_moe_routed_rows(cmd, rtk, omc, msg);
 
-                    // Single C2C AllReduce covering BOTH off_dense_out + off_moe_out!
-                    if (pl.contiguous_ar_pair) {
-                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
-                                                      kTagActNeuron, pl.off_dense_out, pl.off_dense_out,
-                                                      2u * ar_elems, msg, c2c_seq);
+                    if (l.is_parallel_dense_moe) {
+                        if (pl.contiguous_ar_pair) {
+                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
+                                                          kTagActNeuron, pl.off_dense_out, pl.off_dense_out,
+                                                          2u * ar_elems, msg, c2c_seq);
+                        } else {
+                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
+                                                          kTagActNeuron, pl.off_dense_out, pl.off_dense_out,
+                                                          ar_elems, msg, c2c_seq);
+                            emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
+                                                          kTagActNeuron, pl.off_moe_out, pl.off_moe_out,
+                                                          ar_elems, msg, c2c_seq);
+                        }
                     } else {
-                        emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
-                                                      kTagActNeuron, pl.off_dense_out, pl.off_dense_out,
-                                                      ar_elems, msg, c2c_seq);
                         emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, static_cast<uint32_t>(r), c2c_topo,
                                                       kTagActNeuron, pl.off_moe_out, pl.off_moe_out,
                                                       ar_elems, msg, c2c_seq);
@@ -984,7 +1074,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     const uint64_t wb = dom.kv_buf->base_addr +
                                         static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
                                         static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                    req.inputs.push_back({wb, make_tagged_addr(MultiDomainRequest::kDomSingleWriteTags[d], 0), 0});
+                    req.inputs.push_back({wb & ~255ULL, make_tagged_addr(MultiDomainRequest::kDomSingleWriteTags[d], 0), 0});
                 }
             }
             req.inputs.push_back({md.wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
@@ -1066,6 +1156,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
 
         const auto dom_bkts = md0.compute_dom_buckets(tok_list, false, /*use_256_align=*/unified);
         std::vector<std::vector<KvWriteRun>> dom_runs(md0.domains.size());
+        TpDomSub256Vec dom_sub256(md0.domains.size());
         bool all_single_contig = unified;
         for (size_t d = 0; d < md0.domains.size(); ++d) {
             if (!md0.domains[d].has_owner) continue;
@@ -1074,14 +1165,29 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     return md0.domains[d].k_idxs[tok_list[i]];
                 });
                 const uint64_t ws0 = runs.empty() ? 0ULL : (runs[0].cell_offset * md0.domains[d].head_dim * 2ULL);
-                if (!(runs.size() == 1u && (ws0 & 255ULL) == 0ULL)) {
+                if (runs.size() == 1u) {
+                    dom_sub256[d][0] = static_cast<uint16_t>((md0.domains[d].kv_buf->base_addr + ws0) & 255ULL);
+                } else {
                     all_single_contig = false;
                     dom_runs[d] = std::move(runs);
+                }
+            } else {
+                for (uint32_t s = 0; s < streams && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+                    const uint32_t t0 = s * total_steps + c0;
+                    const uint32_t strm = (md0.domains[d].n_kv_streams > 1u)
+                                              ? static_cast<uint32_t>(md0.domains[d].k_idxs[t0] / md0.domains[d].max_seq)
+                                              : 0u;
+                    const uint32_t loc = static_cast<uint32_t>(md0.domains[d].k_idxs[t0] % md0.domains[d].max_seq);
+                    const uint64_t wb = md0.domains[d].kv_buf->base_addr +
+                                        static_cast<uint64_t>(strm) * md0.domains[d].kv_stream_bytes +
+                                        static_cast<uint64_t>(loc) * md0.domains[d].head_dim * 2ULL;
+                    dom_sub256[d][s] = static_cast<uint16_t>(wb & 255ULL);
                 }
             }
         }
         if (unified && !all_single_contig) {
             for (size_t d = 0; d < md0.domains.size(); ++d) {
+                dom_sub256[d].fill(0u);
                 if (!md0.domains[d].has_owner || !dom_runs[d].empty()) continue;
                 dom_runs[d] = detail::kv_write_runs(cur_M, [&](uint32_t i) {
                     return md0.domains[d].k_idxs[tok_list[i]];
@@ -1139,10 +1245,10 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                         emit_rmsnorm_4core(cmd, en);
                     }
                     TransformerLayerConfig tcfg;
-                    fill_tp_pmoe_attn_cfg(md, i, cur_M, pl.neuron, dom_ropes, dom_bkts, fa_streams,
-                                          per_token_write, per_stream_read, use_stride_read, dom_runs,
+                    fill_tp_pmoe_attn_cfg(md, r, ffn_only, i, cur_M, pl.neuron, dom_ropes, dom_bkts, fa_streams,
+                                          per_token_write, per_stream_read, use_stride_read, dom_runs, dom_sub256,
                                           /*skip_start_barrier=*/(i == 0u && include_embd_norm),
-                                          /*skip_post_attn_res_norm=*/!ffn_only, tcfg);
+                                          /*skip_post_attn_res_norm=*/true, tcfg);
                     emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                     cmd.finalize();
                     rp.attn_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
@@ -1153,16 +1259,16 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     uint16_t msg = 0x18;
                     uint64_t moe_in_off = 0, router_in_off = 0;
                     emit_tp_post_attn_and_norms(cmd, md, i, cur_M, pl, msg, moe_in_off, router_in_off);
-                    if (l.is_parallel_dense_moe && r == 0u) {
-                        const auto& pm = l.parallel_moe;
+                    if ((l.is_parallel_dense_moe || l.is_moe) && r == 0u) {
+                        const auto& moe = tp_layer_moe_ref(l);
                         const auto& ao = md.pmoe_aux->layers[i];
                         MoeRouterConfig rc;
                         rc.M = cur_M;
                         rc.hidden_size = g.hidden_size;
-                        rc.n_experts = pm.moe.n_experts;
-                        rc.gating_func = pm.moe.gating_func;
-                        rc.apply_gating_on_npu = (pm.moe.gating_func == MoeGatingFunc::Softmax ||
-                                                  pm.moe.gating_func == MoeGatingFunc::Sigmoid);
+                        rc.n_experts = moe.n_experts;
+                        rc.gating_func = moe.gating_func;
+                        rc.apply_gating_on_npu = (moe.gating_func == MoeGatingFunc::Softmax ||
+                                                  moe.gating_func == MoeGatingFunc::Sigmoid);
                         rc.tag_input = kTagActNeuron;
                         rc.offset_input = router_in_off;
                         rc.tag_output = MultiDomainRequest::kTagPmoeRouter;
@@ -1174,7 +1280,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                         } else {
                             BufferContext* tb = nullptr;
                             RepackedTensorInfo rm;
-                            if (!resolve_weight_meta(pm.moe.gate_inp_w, tb, rm)) {
+                            if (!resolve_weight_meta(moe.gate_inp_w, tb, rm)) {
                                 throw std::runtime_error("cv84x6-tp-pmoe: missing router weight meta");
                             }
                             rc.weight_is_quantized = true;
@@ -1186,6 +1292,9 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                             rc.offset_weight = rm.w_offset;
                             rc.offset_scale_zp = rm.q_offset;
                         }
+                        rc.has_router_bias = ao.has_router_bias;
+                        rc.tag_bias = MultiDomainRequest::kTagPmoeAux;
+                        rc.offset_router_bias = ao.router_bias_off;
                         rc.emit_end_barrier = true;
                         rc.barrier_msg_id = adv_tp_pmoe_msg(msg);
                         emit_moe_router_4core(cmd, rc);
@@ -1202,7 +1311,9 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                         cmd.finalize();
                         rp.dense_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
                     }
-                    // 4. Post-AR Combine (dense_post_norm + moe_post_norm + fused add+combined_post_norm + res)
+                }
+                if (l.is_parallel_dense_moe || l.is_moe) {
+                    // 4. Post-AR Combine (or simple residual add for pure sparse MoE)
                     {
                         MultiCoreCmdBuffer cmd(md.rt->topology());
                         uint16_t msg = 0x18;
@@ -1256,7 +1367,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                                                 static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
                             const uint8_t wtag = (streams > 1u) ? MultiDomainRequest::kDomUnifiedWriteTags[d][s]
                                                                 : MultiDomainRequest::kDomSingleWriteTags[d];
-                            req.inputs.push_back({wb, make_tagged_addr(wtag, 0), 0});
+                            req.inputs.push_back({wb & ~255ULL, make_tagged_addr(wtag, 0), 0});
                         }
                     }
                 } else if (!unified) {
@@ -1270,7 +1381,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                             const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
                             const uint8_t wtag = (streams > 1u) ? MultiDomainRequest::kDomMsWriteTags[d][s]
                                                                 : MultiDomainRequest::kDomSingleWriteTags[d];
-                            req.inputs.push_back({wb, make_tagged_addr(wtag, 0), 0});
+                            req.inputs.push_back({wb & ~255ULL, make_tagged_addr(wtag, 0), 0});
                         }
                     }
                 } else {
@@ -1280,7 +1391,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                                                      ? (static_cast<uint64_t>(dom.k_idxs[tok_list[0]] % dom.max_seq) *
                                                         dom.head_dim * 2ULL)
                                                      : 0ULL;
-                        req.inputs.push_back({dom.kv_buf->base_addr + w_shift,
+                        req.inputs.push_back({(dom.kv_buf->base_addr + w_shift) & ~255ULL,
                                               make_tagged_addr(MultiDomainRequest::kDomSingleWriteTags[d], 0), 0});
                     }
                 }
@@ -1326,22 +1437,24 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
             }
             for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
 
-            if (!g.layers[i].is_parallel_dense_moe) continue;
+            if (!g.layers[i].is_parallel_dense_moe && !g.layers[i].is_moe) continue;
 
             // 3. Launch DenseBranch_i ASYNC on all ranks while CPU computes shared routing!
-            for (size_t r = 0; r < n_ranks; ++r) {
-                auto& sc = *ctx.multi_sub_ctxs[r];
-                MultiFullnetRequest req;
-                req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-                req.inputs.push_back({rs[r]->wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-                rprogs[r].dense_cmds[i].fill_request(req);
-                rs[r]->rt->launch_async(req);
-                sc.stats.multi_fullnet_launches++;
+            if (g.layers[i].is_parallel_dense_moe) {
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    auto& sc = *ctx.multi_sub_ctxs[r];
+                    MultiFullnetRequest req;
+                    req.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+                    req.inputs.push_back({rs[r]->wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+                    rprogs[r].dense_cmds[i].fill_request(req);
+                    rs[r]->rt->launch_async(req);
+                    sc.stats.multi_fullnet_launches++;
+                }
             }
 
-            const auto& pm0 = md0.g.layers[i].parallel_moe;
+            const auto& moe0 = tp_layer_moe_ref(md0.g.layers[i]);
             const auto& ao0 = md0.pmoe_aux->layers[i];
-            const size_t sc_cnt = static_cast<size_t>(cur_M) * pm0.moe.n_experts;
+            const size_t sc_cnt = static_cast<size_t>(cur_M) * moe0.n_experts;
             const float* scores_ptr = nullptr;
             if (mapped_router0) {
                 md0.ctx.router_ion.invalidate(0, sc_cnt * sizeof(float));
@@ -1352,13 +1465,13 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 scores_ptr = host_router_scores.data();
             }
             MoeRoutingParams rp;
-            rp.n_experts = pm0.moe.n_experts;
-            rp.top_k = pm0.moe.top_k;
-            rp.gating_func = pm0.moe.gating_func;
-            rp.normalize_weights = pm0.moe.normalize_weights;
-            rp.norm_eps = pm0.moe.norm_eps;
-            rp.clamp_min = pm0.moe.clamp_min;
-            rp.weights_scale = pm0.moe.weights_scale;
+            rp.n_experts = moe0.n_experts;
+            rp.top_k = moe0.top_k;
+            rp.gating_func = moe0.gating_func;
+            rp.normalize_weights = moe0.normalize_weights;
+            rp.norm_eps = moe0.norm_eps;
+            rp.clamp_min = moe0.clamp_min;
+            rp.weights_scale = moe0.weights_scale;
             const bool npu_gated = (rp.gating_func == MoeGatingFunc::Softmax ||
                                     rp.gating_func == MoeGatingFunc::Sigmoid);
             const float* bias_ptr = ao0.exp_probs_b_host.empty() ? nullptr : ao0.exp_probs_b_host.data();
@@ -1370,20 +1483,25 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
             group.parallel_run([&](size_t r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 const auto& md = *rs[r];
-                const auto& pm = md.g.layers[i].parallel_moe;
+                const auto& l = md.g.layers[i];
+                const auto& moe = tp_layer_moe_ref(l);
                 const auto& mw = md.pmoe_w[i];
 
-                uint64_t moe_in_off = pl.neuron.hidden;
-                if (pm.moe_pre_norm_w != nullptr) {
-                    moe_in_off = (pm.moe_pre_norm_w == pm.dense_pre_norm_w &&
-                                  pm.moe_pre_norm_eps == pm.dense_pre_norm_eps)
-                                     ? pl.neuron.norm
-                                     : pl.off_moe_norm;
+                uint64_t moe_in_off = pl.neuron.norm;
+                if (l.is_parallel_dense_moe) {
+                    const auto& pm = l.parallel_moe;
+                    moe_in_off = pl.neuron.hidden;
+                    if (pm.moe_pre_norm_w != nullptr) {
+                        moe_in_off = (pm.moe_pre_norm_w == pm.dense_pre_norm_w &&
+                                      pm.moe_pre_norm_eps == pm.dense_pre_norm_eps)
+                                         ? pl.neuron.norm
+                                         : pl.off_moe_norm;
+                    }
                 }
                 MoeFfnPrefillConfig pc;
                 pc.M = cur_M;
                 pc.hidden_size = g.hidden_size;
-                pc.ffn_exp_size = pm.moe.ffn_exp_size;
+                pc.ffn_exp_size = moe.ffn_exp_size;
                 pc.group_size = mw.group_size;
                 pc.gate_bits = mw.gate_bits;
                 pc.up_bits = mw.up_bits;
@@ -1415,7 +1533,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 pc.emit_start_barrier = false;
                 pc.emit_end_barrier = true;
                 pc.base_msg_id = 0x18;
-                pc.glu_act = pm.moe.glu_act;
+                bind_tp_pmoe_exps_bias(md.wbuf0, moe, r, pc);
 
                 assemble_tp_pmoe_wave(sc, md.rt, md.wbuf0, static_cast<int>(i & 1u),
                                       pc, route, rank_moe_cmds[r], moe_reqs[r]);
@@ -1426,8 +1544,12 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
             }
             for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
 
-            // 5. Single fused AllReduce(off_dense_out, off_moe_out) + post-AR combine across all ranks
-            do_tp_pmoe_branch_allreduce(ctx.multi_link, ar_bufs, pl, cur_M, g.hidden_size);
+            // 5. AllReduce branch output(s) + post-AR combine across all ranks
+            if (g.layers[i].is_parallel_dense_moe) {
+                do_tp_pmoe_branch_allreduce(ctx.multi_link, ar_bufs, pl, cur_M, g.hidden_size);
+            } else {
+                allreduce_same_off(ctx.multi_link, ar_bufs, static_cast<size_t>(pl.off_moe_out), ar_elems);
+            }
             for (size_t r = 0; r < n_ranks; ++r) {
                 auto& sc = *ctx.multi_sub_ctxs[r];
                 MultiFullnetRequest req;

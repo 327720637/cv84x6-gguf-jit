@@ -469,6 +469,9 @@ ggml_status execute_single_op_fallback(const ggml_tensor* node) {
         case GGML_OP_MUL_MAT_ID:
             return matmul_id_fallback(node);
 
+        case GGML_OP_ADD_ID:
+            return add_id_fallback(node);
+
 #if !defined(CV84X6_ENABLE_BMLIB) && GGML_BACKEND_API_VERSION == 3
         case GGML_OP_SLEEP: {
             const int32_t sleep_us = op_param_i32(node, 0);

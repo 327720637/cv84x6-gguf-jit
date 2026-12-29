@@ -274,9 +274,10 @@ std::vector<float> ref_bidir_attn_full(const float* q_or_qkv, const float* k_in,
 
 float eval_glu_act(float v, GluAct act) {
     switch (act) {
-        case GluAct::Silu:     return v / (1.0f + std::exp(-v));
-        case GluAct::GeluTanh: return 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
-        case GluAct::GeluErf:  return 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+        case GluAct::Silu:      return v / (1.0f + std::exp(-v));
+        case GluAct::GeluTanh:  return 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
+        case GluAct::GeluErf:   return 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
+        case GluAct::SwigluOai: return v / (1.0f + std::exp(-1.702f * v));
     }
     return v;
 }

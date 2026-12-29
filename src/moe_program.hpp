@@ -62,9 +62,10 @@ struct MoeProgramKey {
             cfg.shortconv_n_seqs, cfg.shortconv_conv_w_tag, cfg.shortconv_state_slot_stride,
             cfg.attn_output_gate, cfg.attn_output_gate_separate, cfg.has_attn_gate_bias,
             cfg.has_qk_norm, cfg.has_full_qk_norm, cfg.qk_norm_post_rope, cfg.rope_interleaved,
-            cfg.has_q_bias, cfg.has_k_bias, cfg.has_v_bias, cfg.has_o_bias,
+            cfg.has_q_bias, cfg.has_k_bias, cfg.has_v_bias, cfg.has_o_bias, cfg.has_attn_sinks,
             router.n_experts, router.weight_is_quantized, router.weight_bits,
             router.group_size, router.sym_zp_bf16, router.apply_gating_on_npu,
+            router.has_router_bias,
             static_cast<uint64_t>(router.gating_func), router.tag_weight, router.tag_scale_zp,
             router.select_k, router.offset_iota_u32,
         };
@@ -75,13 +76,16 @@ struct MoeProgramKey {
         k.fields.push_back(float_bits(cfg.attn_scale));
         auto& w = cfg.weights;
         std::vector<uint64_t*> weights, aux;
-        weights.reserve(20);
+        weights.reserve(22);
         weights.push_back(&w.attn_norm_w);
         weights.push_back(&w.ffn_norm_w);
         if (router.weight_is_quantized) {
             weights.insert(weights.end(), {&router.offset_weight, &router.offset_scale_zp});
         } else {
             aux.push_back(&router.offset_weight);
+        }
+        if (router.has_router_bias) {
+            aux.push_back(&router.offset_router_bias);
         }
         if (cfg.is_gdn) {
             weights.insert(weights.end(), {&w.qkv_w, &w.qkv_q, &w.z_w, &w.z_q, &w.neg_a,
@@ -118,6 +122,7 @@ struct MoeProgramKey {
             if (cfg.has_k_bias) weights.push_back(&w.k_b);
             if (cfg.has_v_bias) weights.push_back(&w.v_b);
             if (cfg.has_o_bias) weights.push_back(&w.o_b);
+            if (cfg.has_attn_sinks) weights.push_back(&w.attn_sinks);
             if (cfg.fa_per_stream_kv_read || cfg.fa_per_token_kv_write) {
                 // Stream tags multiplex K and V. Keep layer offsets explicit.
                 k.fields.insert(k.fields.end(), {cfg.kv_k_layer_offset, cfg.kv_v_layer_offset});

@@ -36,17 +36,24 @@ struct RopeOpSpec {
 
 struct MatchedMoeFfn {
     const ggml_tensor* gate_inp_w = nullptr;      // [hidden, n_experts] router weight
+    const ggml_tensor* gate_inp_b = nullptr;      // Optional [n_experts] F32 router linear bias
     const ggml_tensor* exp_probs_b = nullptr;     // Optional [n_experts] F32 selection bias
     const ggml_tensor* gate_exps_w = nullptr;     // [hidden, ffn_exp, n_experts] (when separate)
+    const ggml_tensor* gate_exps_b = nullptr;     // Optional [ffn_exp, n_experts] F32
     const ggml_tensor* up_exps_w = nullptr;       // [hidden, ffn_exp, n_experts] (when separate)
+    const ggml_tensor* up_exps_b = nullptr;       // Optional [ffn_exp, n_experts] F32
     const ggml_tensor* gate_up_exps_w = nullptr;  // [hidden, 2*ffn_exp, n_experts] (when merged)
+    const ggml_tensor* gate_up_exps_b = nullptr;  // Optional [2*ffn_exp, n_experts] F32
     const ggml_tensor* down_exps_w = nullptr;     // [ffn_exp, hidden, n_experts]
+    const ggml_tensor* down_exps_b = nullptr;     // Optional [hidden, n_experts] F32
     const ggml_tensor* down_exps_scale = nullptr; // Optional [n_experts] or [1] F32 per-expert scale (src[3])
 
     uint32_t n_experts = 0;
     uint32_t top_k = 0;
     uint32_t ffn_exp_size = 0;
     GluAct glu_act = GluAct::Silu;
+    float glu_alpha = 1.702f;
+    float glu_limit = 7.0f;
     MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
     bool normalize_weights = false;
     bool router_bias_on_logits = false;
@@ -285,6 +292,7 @@ struct MatchedLlmLayer {
     const ggml_tensor* v_idxs = nullptr;  // I64 KV write indices
     const ggml_tensor* kq_mask = nullptr; // F16 attention mask
     const ggml_tensor* kv_rows = nullptr; // Optional I32 [n_kv_rows, n_slices] cell row list
+    const ggml_tensor* attn_sinks = nullptr; // Optional F32 [n_heads] learnable softmax sinks
     uint32_t fa_n_streams = 1;            // Active FA streams / slices (q->ne[3])
     uint32_t fa_n_tps = 1;                // Tokens per stream (q->ne[1])
     float attn_scale = 0.0f;

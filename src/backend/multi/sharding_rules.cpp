@@ -136,6 +136,12 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
         }
         return TensorShardKind::Replicated;
     }
+    if (ends_with(s, ".ffn_gate_exps.bias") || ends_with(s, ".ffn_up_exps.bias")) {
+        if (is_aligned_shardable(ne[0], n_ranks, 64u)) {
+            return TensorShardKind::RowSplit;
+        }
+        return TensorShardKind::Replicated;
+    }
     if (ends_with(s, ".ffn_down.weight") || ends_with(s, ".ffn_down_exps.weight") ||
         ends_with(s, ".ffn_down_shexp.weight")) {
         if (k_divisible_for_row_split(type, ne[0], n_ranks)) {
@@ -159,6 +165,7 @@ TensorShardKind classify_tp_weight_tensor(const char* name,
     }
     if (ends_with(s, ".attn_q.bias") || ends_with(s, ".attn_k.bias") ||
         ends_with(s, ".attn_v.bias") || ends_with(s, ".attn_gate.bias") ||
+        ends_with(s, ".attn_sinks.weight") ||
         ends_with(s, ".ssm_a") || ends_with(s, ".ssm_dt.bias")) {
         if (ne[0] >= static_cast<int64_t>(n_ranks) &&
             (ne[0] % static_cast<int64_t>(n_ranks)) == 0) {

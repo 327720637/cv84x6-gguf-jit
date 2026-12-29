@@ -100,15 +100,18 @@ struct MoeRouterConfig {
 
     bool apply_gating_on_npu = true;
     MoeGatingFunc gating_func = MoeGatingFunc::Softmax;
+    bool has_router_bias = false;
 
     uint8_t tag_input = 4;
     uint8_t tag_weight = 9;
     uint8_t tag_scale_zp = 9;
+    uint8_t tag_bias = 13;
     uint8_t tag_output = 11;
 
     uint64_t offset_input = 0;
     uint64_t offset_weight = 0;
     uint64_t offset_scale_zp = 0;
+    uint64_t offset_router_bias = 0;
     uint64_t offset_output = 0;
 
     uint32_t patch_slot_id = 0;
@@ -181,12 +184,13 @@ struct MoeRouterTopKConfig {
     float clamp_min = 6.103515625e-5f;
     float weights_scale = 1.0f;
     bool has_exp_probs_bias = false;
+    bool has_router_bias = false;
     bool has_down_exps_scale = false;
 
     uint8_t tag_input = 4;
     uint8_t tag_weight = 9;
     uint8_t tag_scale_zp = 9;
-    uint8_t tag_aux = 13;        // Holds static iota_u32 [E] and optional exp_probs_bias / down_exps_scale [E] F32
+    uint8_t tag_aux = 13;        // Holds static iota_u32 [E] and optional exp_probs_bias / router_bias / down_exps_scale [E] F32
     uint8_t tag_scratch = 4;     // Holds router_scores [E] F32, top_idx_eu [K*8] U32, top_w_eu [K*8] F32
 
     uint64_t offset_input = 0;
@@ -194,6 +198,7 @@ struct MoeRouterTopKConfig {
     uint64_t offset_scale_zp = 0;
     uint64_t offset_iota_u32 = 0;
     uint64_t offset_exp_probs_bias = 0;
+    uint64_t offset_router_bias = 0;
     uint64_t offset_down_exps_scale = 0;
     uint64_t offset_router_scores = 0;
     uint64_t offset_top_idx_eu = 0;
@@ -324,6 +329,8 @@ struct MoeFfnDecodeConfig {
     uint16_t base_msg_id = 0x18;
     bool shared_gate_bf16 = false;
     GluAct glu_act = GluAct::Silu;
+    float glu_alpha = 1.702f;
+    float glu_limit = 7.0f;
 };
 
 // Emit 1/2/4-core Sparse MoE FFN Decode (M=1, host-routed) into an existing MultiCoreCmdBuffer
@@ -388,6 +395,18 @@ struct MoeFfnOnChipDecodeConfig {
     bool emit_end_barrier = true;
     bool shared_gate_bf16 = false;
     GluAct glu_act = GluAct::Silu;
+    float glu_alpha = 1.702f;
+    float glu_limit = 7.0f;
+    // Optional per-expert F32 biases: gate/up [n_experts, ffn_exp_size], down [n_experts, hidden_size]
+    bool has_gate_exps_bias = false;
+    bool has_up_exps_bias = false;
+    bool has_down_exps_bias = false;
+    uint8_t tag_exps_bias = 9;
+    uint64_t offset_gate_exps_bias = 0;
+    uint64_t offset_up_exps_bias = 0;
+    uint64_t offset_down_exps_bias = 0;
+    uint64_t gate_exps_bias_stride = 0; // 0 => ffn_exp_size * 4
+    uint64_t up_exps_bias_stride = 0;   // 0 => ffn_exp_size * 4
     uint32_t shexp_phase1_n_start = 0; // Columns [0..shexp_phase1_n_start) already computed (e.g., overlapped with Core 0 Top-K)
 };
 
@@ -484,6 +503,18 @@ struct MoeFfnPrefillConfig {
     bool shared_gate_bf16 = false;
     bool apply_shared_gate_to_out = false; // Multiply shexp_out [M, H] by shexp_gate_f [M] in-place
     GluAct glu_act = GluAct::Silu;
+    float glu_alpha = 1.702f;
+    float glu_limit = 7.0f;
+    // Optional per-expert F32 biases: gate/up [n_experts, ffn_exp_size], down [n_experts, hidden_size]
+    bool has_gate_exps_bias = false;
+    bool has_up_exps_bias = false;
+    bool has_down_exps_bias = false;
+    uint8_t tag_exps_bias = 9;
+    uint64_t offset_gate_exps_bias = 0;
+    uint64_t offset_up_exps_bias = 0;
+    uint64_t offset_down_exps_bias = 0;
+    uint64_t gate_exps_bias_stride = 0; // 0 = ffn_exp_size * 4ULL (override for merged gate_up_exps_b)
+    uint64_t up_exps_bias_stride = 0;   // 0 = ffn_exp_size * 4ULL
 };
 
 // Emit static Shared Expert Prefill/CB command buffer (FusedSwiGLU + SharedGate + DownProj).
