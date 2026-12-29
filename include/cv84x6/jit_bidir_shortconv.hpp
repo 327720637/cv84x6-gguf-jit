@@ -185,6 +185,56 @@ struct GatedShortConvConfig {
 
 uint32_t emit_gated_shortconv_4core(MultiCoreCmdBuffer& cmd_buf, const GatedShortConvConfig& cfg);
 
+// 1/2/4-Core Gated Depthwise Spatial 2D Convolution (Hybrid Vision Conv2D block):
+//   Input proj: [grid_h * grid_w, 3 * hidden] BF16 (raster-scan [y, x, c])
+//     first = proj[..., 0..H), middle = proj[..., H..2H), third = proj[..., 2H..3H)
+//   Weight conv_w: [kh * kw, hidden] FP32 (tap-major [ky * kw + kx, ch], optional)
+//   Computation (pure FP32 internal, stride=1, symmetric zero-pad = floor(k/2)):
+//     gated[y, x, c]    = fp32(first[y, x, c]) * fp32(third[y, x, c])
+//     conv_out[y, x, c] = has_spatial_conv ? sum_{ky,kx} conv_w[ky,kx,c] * gated_pad[y+ky-py, x+kx-px, c]
+//                                          : gated[y, x, c]
+//     out[y, x, c]      = bf16(fp32(middle[y, x, c]) * conv_out[y, x, c])
+struct GatedConv2dDwConfig {
+    uint32_t grid_h = 32;
+    uint32_t grid_w = 32;
+    uint32_t hidden = 1024;       // Multiple of (num_cores * 16)
+    uint32_t kh = 3;              // Odd spatial kernel height (1..5), pad_y = kh / 2
+    uint32_t kw = 3;              // Odd spatial kernel width  (1..5), pad_x = kw / 2
+    bool has_spatial_conv = true; // False skips spatial conv (out = middle * first * third)
+
+    uint8_t tag_act = 4;
+    uint64_t offset_proj = 0;     // Input  [grid_h * grid_w, 3 * hidden] BF16
+    uint64_t offset_out = 0;      // Output [grid_h * grid_w, hidden] BF16
+
+    uint8_t tag_weights = 18;
+    uint64_t offset_conv_w = 0;   // [kh * kw, hidden] FP32 (tap-major)
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_gated_conv2d_dw_4core(MultiCoreCmdBuffer& cmd_buf, const GatedConv2dDwConfig& cfg);
+
+// 1/2/4-Core 2x2 Spatial Block Interleave (S2S GDMA only, zero TIU):
+//   Input:  [grid_h, grid_w, hidden] BF16 (raster-scan)
+//   Output: [grid_h / 2, grid_w / 2, 2, 2, hidden] BF16 (2x2 spatial blocks of 4*hidden)
+struct VitSpatialInterleave2x2Config {
+    uint32_t grid_h = 32;         // Even >= 2
+    uint32_t grid_w = 32;         // Even >= 2
+    uint32_t hidden = 1024;       // Multiple of 16, 2 * hidden <= 65535
+
+    uint8_t tag_input = 4;
+    uint64_t offset_input = 0;
+    uint8_t tag_output = 4;
+    uint64_t offset_output = 0;   // Must not overlap input range
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+void emit_vit_spatial_interleave_2x2_4core(MultiCoreCmdBuffer& cmd_buf,
+                                           const VitSpatialInterleave2x2Config& cfg);
+
 // 1/2/4-Core Parallel Dense + Sparse MoE Dual-Branch FFN acting on the same residual input:
 //   Dense branch:  [PreNorm1] -> Dense GLU FFN (Silu/GeluTanh/GeluErf) -> [PostNorm1] -> dense_out
 //   MoE branch:    [PreNorm2] -> [RouterNorm] -> On-chip Top-K + 1-Launch GDMA_gather Sparse MoE -> [PostNorm2] -> moe_out
@@ -303,5 +353,10 @@ void cpu_ref_gated_shortconv(const float* bcx, const float* conv_w_time_major,
                              uint32_t hidden, uint32_t conv_kernel,
                              uint32_t n_seqs, uint32_t n_seq_tokens,
                              bool has_state, float* out);
+
+void cpu_ref_gated_conv2d_dw(const float* proj, const float* conv_w_tap_major,
+                             uint32_t grid_h, uint32_t grid_w, uint32_t hidden,
+                             uint32_t kh, uint32_t kw, bool has_spatial_conv,
+                             float* out);
 
 } // namespace cv84x6

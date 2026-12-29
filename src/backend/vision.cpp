@@ -18,6 +18,7 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx, const MatchedVitGraph
     if (!rt) return GGML_STATUS_FAILED;
 
     auto layer_first_w = [](const MatchedVitLayer& l) -> const ggml_tensor* {
+        if (l.is_conv2d_layer) return l.conv2d_in_proj_w;
         return l.separate_qkv ? l.q_w : l.qkv_w;
     };
     const ggml_tensor* ref_w = layer_first_w(g.layers[0]);
@@ -117,15 +118,64 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
         return false;
     };
     for (const auto& l : g.layers) {
-        if (l.separate_qkv) {
+        if (l.is_conv2d_layer) {
+            if (!add_projection(l.conv2d_in_proj_w) || !add_projection(l.conv2d_out_proj_w))
+                return false;
+        } else if (l.separate_qkv) {
             if (!add_projection(l.q_w) || !add_projection(l.k_w) || !add_projection(l.v_w))
                 return false;
+            if (!add_projection(l.o_w)) return false;
         } else {
-            if (!add_projection(l.qkv_w)) return false;
+            if (!add_projection(l.qkv_w) || !add_projection(l.o_w)) return false;
         }
         if (l.is_glu_ffn && !add_projection(l.ffn_gate_w)) return false;
-        if (!add_projection(l.o_w) || !add_projection(l.fc1_w) || !add_projection(l.fc2_w))
+        if (!add_projection(l.fc1_w) || !add_projection(l.fc2_w))
             return false;
+    }
+
+    // Pack tap-major spatial depthwise Conv2D weights [kh*kw, H] F32 into wbuf->transposed_conv_w (Tag 18)
+    conv_w_layer_offs.assign(g.layers.size(), UINT64_MAX);
+    uint64_t conv_total_b = 0;
+    for (size_t i = 0; i < g.layers.size(); ++i) {
+        const auto& l = g.layers[i];
+        if (!l.is_conv2d_layer || !l.conv2d_spatial_w) continue;
+        conv_w_layer_offs[i] = conv_total_b;
+        const uint64_t layer_b = static_cast<uint64_t>(l.conv2d_kh) * l.conv2d_kw * H * sizeof(float);
+        conv_total_b = align_up(conv_total_b + layer_b, 256ULL);
+    }
+    if (conv_total_b > 0) {
+        const uint64_t cw_key = 0xC02D5A1100000000ULL ^ g.structural_hash;
+        bool cw_found = false;
+        {
+            std::lock_guard<std::mutex> lk(wbuf->mu);
+            auto it = wbuf->transposed_conv_w.find(cw_key);
+            if (it != wbuf->transposed_conv_w.end()) {
+                conv_w_dev_addr = it->second.device_addr();
+                cw_found = true;
+            }
+        }
+        if (!cw_found) {
+            // NEVER hold wbuf->mu across fetch_tensor_as_f32_flat()
+            std::vector<uint8_t> host_cw(std::max<uint64_t>(4096ULL, conv_total_b), 0);
+            for (size_t i = 0; i < g.layers.size(); ++i) {
+                const auto& l = g.layers[i];
+                if (!l.is_conv2d_layer || !l.conv2d_spatial_w) continue;
+                auto raw = fetch_tensor_as_f32_flat(l.conv2d_spatial_w);
+                const uint32_t taps = l.conv2d_kh * l.conv2d_kw;
+                if (raw.size() < static_cast<size_t>(taps) * H) return false;
+                float* dst = reinterpret_cast<float*>(host_cw.data() + conv_w_layer_offs[i]);
+                for (uint32_t ch = 0; ch < H; ++ch) {
+                    for (uint32_t tp = 0; tp < taps; ++tp) {
+                        dst[static_cast<size_t>(tp) * H + ch] = raw[static_cast<size_t>(ch) * taps + tp];
+                    }
+                }
+            }
+            IonBuffer cw_ib = rt->alloc_ion(host_cw.size());
+            cw_ib.upload(host_cw.data(), host_cw.size(), 0);
+            std::lock_guard<std::mutex> lk(wbuf->mu);
+            auto [it, inserted] = wbuf->transposed_conv_w.try_emplace(cw_key, std::move(cw_ib));
+            conv_w_dev_addr = it->second.device_addr();
+        }
     }
     if (g.has_merger && (!add_projection(g.mm0_w) || !add_projection(g.mm1_w)))
         return false;
@@ -360,27 +410,27 @@ bool VitRequest::stage_inputs() {
     }
 
     // Compute optional 2D Vision RoPE cos/sin + tail mask
-    const bool any_rope = g.layers[0].has_rope;
-    const bool split_2d_rope = g.layers[0].rope_split_2d;
+    const bool any_rope = (first_attn != nullptr) && first_attn->has_rope;
+    const bool split_2d_rope = (first_attn != nullptr) && first_attn->rope_split_2d;
     std::vector<int32_t> pos_y_buf;
     if (any_rope) {
         if (split_2d_rope) {
             ctx.host_pos_buf.resize(S);
             pos_y_buf.resize(S);
-            if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), S * sizeof(int32_t)) ||
-                !read_tensor_to_host(g.layers[0].rope_pos_y, pos_y_buf.data(), S * sizeof(int32_t))) {
+            if (!read_tensor_to_host(first_attn->rope.pos, ctx.host_pos_buf.data(), S * sizeof(int32_t)) ||
+                !read_tensor_to_host(first_attn->rope_pos_y, pos_y_buf.data(), S * sizeof(int32_t))) {
                 return false;
             }
-            if (!ctx.vit_rope_table.matches(g.layers[0].rope, D / 2u, nullptr)) {
-                build_rope_freq_table(g.layers[0].rope, nullptr, D / 2u, ctx.vit_rope_table);
+            if (!ctx.vit_rope_table.matches(first_attn->rope, D / 2u, nullptr)) {
+                build_rope_freq_table(first_attn->rope, nullptr, D / 2u, ctx.vit_rope_table);
             }
         } else {
             ctx.host_pos_buf.resize(4u * S);
-            if (!read_tensor_to_host(g.layers[0].rope.pos, ctx.host_pos_buf.data(), 4u * S * sizeof(int32_t))) {
+            if (!read_tensor_to_host(first_attn->rope.pos, ctx.host_pos_buf.data(), 4u * S * sizeof(int32_t))) {
                 return false;
             }
-            if (!ctx.vit_rope_table.matches(g.layers[0].rope, D, nullptr)) {
-                build_rope_freq_table(g.layers[0].rope, nullptr, D, ctx.vit_rope_table);
+            if (!ctx.vit_rope_table.matches(first_attn->rope, D, nullptr)) {
+                build_rope_freq_table(first_attn->rope, nullptr, D, ctx.vit_rope_table);
             }
         }
     }
@@ -434,6 +484,9 @@ ggml_status VitRequest::launch() {
     }
     if (vit_pack) {
         req.inputs.push_back({vit_pack->device_addr(), make_tagged_addr(17u, 0), 0});
+    }
+    if (conv_w_dev_addr != 0) {
+        req.inputs.push_back({conv_w_dev_addr, make_tagged_addr(18u, 0), 0});
     }
     req.outputs.push_back({vplan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     vplan->cmd.fill_request(req);

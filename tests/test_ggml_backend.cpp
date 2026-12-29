@@ -4997,6 +4997,302 @@ TEST_CASE(match_fused_qkv_per_head_scalar_gate_3to1_swa_partial_rope_gelu_erf) {
     }
 }
 
+TEST_CASE(match_hybrid_shortconv_l7_swa_scalar_gate_4norm) {
+    // Pure-topology hybrid graph:
+    //   Layer 0: Gated shortconv (L_cache=7, d_conv=6) + Sandwich 4-Norm + SwiGLU
+    //   Layer 1: SWA GQA (16/4, D=128, freq_base=1e4) + QK-Norm + per-head scalar attn_gate + Sandwich 4-Norm + SwiGLU
+    //   Layer 2: Full GQA (16/4, D=128, freq_base=1e6, rope_freqs) + QK-Norm + per-head scalar attn_gate + Sandwich 4-Norm
+    auto build_hybrid = [](int M, bool crop_last_layer, MatchedLlmGraph& out) -> bool {
+        const int H = 256, FFN = 512, NH = 4, NKV = 2, D = 64, V = 128;
+        const int L_CACHE = 7, D_CONV = 6, MAX_SWA = 64, MAX_FULL = 256;
+
+        ggml_init_params p{128 * 1024 * 1024, nullptr, true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* inp_embd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs_swa = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* k_idxs_full = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* mask_swa = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, MAX_SWA, M);
+        ggml_tensor* mask_full = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, MAX_FULL, M);
+        ggml_tensor* rope_freqs = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D / 2);
+
+        std::vector<ggml_tensor*> side_effects;
+        ggml_tensor* cur = inp_embd;
+
+        for (int il = 0; il < 3; ++il) {
+            ggml_tensor* prev = cur;
+            ggml_tensor* an_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* xn = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f), an_w);
+            ggml_tensor* op_out = nullptr;
+
+            if (il == 0) {
+                ggml_tensor* win = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, 3 * H);
+                ggml_tensor* wconv = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, L_CACHE, H);
+                ggml_tensor* wout = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, H);
+                ggml_tensor* state_all = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, D_CONV * H, 4);
+
+                ggml_tensor* bcx = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, win, xn), 3 * H, M, 1);
+                const size_t cb = static_cast<size_t>(H) * sizeof(float);
+                ggml_tensor* b = ggml_view_3d(ctx, bcx, H, M, 1, bcx->nb[1], bcx->nb[2], 0);
+                ggml_tensor* c = ggml_view_3d(ctx, bcx, H, M, 1, bcx->nb[1], bcx->nb[2], cb);
+                ggml_tensor* x = ggml_view_3d(ctx, bcx, H, M, 1, bcx->nb[1], bcx->nb[2], 2 * cb);
+                ggml_tensor* bx = ggml_transpose(ctx, ggml_mul(ctx, b, x));
+                ggml_tensor* cs_view = ggml_view_2d(ctx, state_all, D_CONV * H, 1, state_all->nb[1], 0);
+                ggml_tensor* conv_rs = ggml_reshape_3d(ctx, cs_view, D_CONV, H, 1);
+                ggml_tensor* bx_cat = ggml_concat(ctx, conv_rs, bx, 0);
+                ggml_tensor* new_st = ggml_view_3d(ctx, bx_cat, D_CONV, H, 1, bx_cat->nb[1], bx_cat->nb[2],
+                                                   static_cast<size_t>(M) * bx_cat->nb[0]);
+                side_effects.push_back(ggml_cpy(ctx, new_st, conv_rs));
+                ggml_tensor* conv_out = ggml_ssm_conv(ctx, bx_cat, wconv);
+                ggml_tensor* y = ggml_reshape_2d(ctx, ggml_mul(ctx, c, conv_out), H, M);
+                op_out = ggml_mul_mat(ctx, wout, y);
+            } else {
+                const bool is_swa = (il == 1);
+                const int max_s = is_swa ? MAX_SWA : MAX_FULL;
+                ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NH * D);
+                ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NKV * D);
+                ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, NKV * D);
+                ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, NH * D, H);
+                ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, NH);
+                ggml_tensor* qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+                ggml_tensor* knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+                ggml_tensor* kc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, NKV * D, max_s);
+                ggml_tensor* vc = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, NKV * D, max_s);
+
+                ggml_tensor* q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, xn), D, NH, M);
+                ggml_tensor* k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, xn), D, NKV, M);
+                ggml_tensor* v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, xn), D, NKV, M);
+                q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-5f), qnw);
+                k = ggml_mul(ctx, ggml_rms_norm(ctx, k, 1e-5f), knw);
+                q = ggml_rope_ext(ctx, q, inp_pos, is_swa ? nullptr : rope_freqs, D,
+                                  GGML_ROPE_TYPE_NEOX, 0, is_swa ? 10000.0f : 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+                k = ggml_rope_ext(ctx, k, inp_pos, is_swa ? nullptr : rope_freqs, D,
+                                  GGML_ROPE_TYPE_NEOX, 0, is_swa ? 10000.0f : 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+
+                side_effects.push_back(ggml_set_rows(ctx, kc, ggml_reshape_2d(ctx, k, NKV * D, M),
+                                                     is_swa ? k_idxs_swa : k_idxs_full));
+                side_effects.push_back(ggml_set_rows(ctx, vc, ggml_reshape_2d(ctx, v, NKV * D, M),
+                                                     is_swa ? k_idxs_swa : k_idxs_full));
+
+                ggml_tensor* k_v = ggml_permute(ctx, ggml_reshape_3d(ctx, kc, D, NKV, max_s), 0, 2, 1, 3);
+                ggml_tensor* v_v = ggml_permute(ctx, ggml_reshape_3d(ctx, vc, D, NKV, max_s), 0, 2, 1, 3);
+                ggml_tensor* q_p = ggml_permute(ctx, q, 0, 2, 1, 3);
+                ggml_tensor* fa = ggml_flash_attn_ext(ctx, q_p, k_v, v_v,
+                                                      is_swa ? mask_swa : mask_full,
+                                                      1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+                ggml_tensor* attn_2d = ggml_reshape_2d(ctx, fa, NH * D, M);
+                ggml_tensor* gate = ggml_sigmoid(ctx, ggml_mul_mat(ctx, wg, xn));
+                ggml_tensor* attn_3d = ggml_reshape_3d(ctx, attn_2d, D, NH, M);
+                ggml_tensor* gate_3d = ggml_reshape_3d(ctx, gate, 1, NH, M);
+                ggml_tensor* gated = ggml_reshape_2d(ctx, ggml_mul(ctx, attn_3d, gate_3d), NH * D, M);
+                op_out = ggml_mul_mat(ctx, wo, gated);
+            }
+
+            // Sandwich post-operator norm + optional last-layer GET_ROWS crop + Residual 1
+            ggml_tensor* apn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            op_out = ggml_mul(ctx, ggml_rms_norm(ctx, op_out, 1e-5f), apn_w);
+            if (crop_last_layer && il == 2) {
+                ggml_tensor* out_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+                op_out = ggml_get_rows(ctx, op_out, out_ids);
+                prev = ggml_get_rows(ctx, prev, out_ids);
+            }
+            cur = ggml_add(ctx, op_out, prev);
+
+            // Pre-FFN norm + SwiGLU + Sandwich post-FFN norm + Residual 2
+            ggml_tensor* fn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f), fn_w);
+            ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN);
+            ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_Q4_K, H, FFN);
+            ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, FFN, H);
+            ggml_tensor* ffn = ggml_mul_mat(ctx, wd, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, fn),
+                                                                       ggml_mul_mat(ctx, wu, fn)));
+            ggml_tensor* fpn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ffn = ggml_mul(ctx, ggml_rms_norm(ctx, ffn, 1e-5f), fpn_w);
+            cur = ggml_add(ctx, ffn, cur);
+        }
+
+        ggml_tensor* out_norm = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f),
+                                         ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        ggml_tensor* logits = ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_Q6_K, H, V), out_norm);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        for (auto* se : side_effects) ggml_build_forward_expand(gf, se);
+        ggml_build_forward_expand(gf, logits);
+
+        const bool ok = match_transformer_llm_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    MatchedLlmGraph m;
+    ASSERT_TRUE(build_hybrid(4, false, m));
+    ASSERT_TRUE(m.has_shortconv);
+    ASSERT_EQ(m.layers.size(), 3u);
+    ASSERT_TRUE(m.layers[0].is_shortconv);
+    ASSERT_EQ(m.layers[0].shortconv_kernel, 7u);
+    ASSERT_TRUE(m.layers[0].attn_post_norm_w != nullptr && m.layers[0].ffn_post_norm_w != nullptr);
+    ASSERT_TRUE(!m.layers[1].is_shortconv && !m.layers[2].is_shortconv);
+    ASSERT_TRUE(m.layers[1].attn_output_gate && m.layers[1].attn_output_gate_per_head);
+    ASSERT_TRUE(m.layers[2].attn_output_gate && m.layers[2].attn_output_gate_per_head);
+    ASSERT_TRUE(m.layers[1].q_norm_w != nullptr && m.layers[1].k_norm_w != nullptr);
+    ASSERT_NEAR(m.layers[1].rope.freq_base, 10000.0f, 1e-3f);
+    ASSERT_NEAR(m.layers[2].rope.freq_base, 1000000.0f, 1e-1f);
+    ASSERT_TRUE(m.layers[1].rope.freq_factors == nullptr && m.layers[2].rope.freq_factors != nullptr);
+    ASSERT_TRUE(m.layers[1].kq_mask != m.layers[2].kq_mask);
+
+    // Also verify last-layer post-operator RMSNorm preceding GET_ROWS(inp_out_ids)
+    MatchedLlmGraph m_crop;
+    ASSERT_TRUE(build_hybrid(4, true, m_crop));
+    ASSERT_TRUE(m_crop.has_shortconv);
+    ASSERT_TRUE(m_crop.crop_before_last_ffn);
+    ASSERT_EQ(m_crop.n_outputs, 1u);
+    ASSERT_EQ(m_crop.layers.size(), 3u);
+    ASSERT_TRUE(m_crop.layers[2].attn_post_norm_w != nullptr);
+    ASSERT_TRUE(m_crop.layers[2].ffn_post_norm_w != nullptr);
+}
+
+TEST_CASE(match_hybrid_conv2d_gqa_vision_tower) {
+    // Pure-topology hybrid vision tower:
+    //   patch_conv2d (16x16) -> embedding_rms_norm ->
+    //   Block 0: RMSNorm + Gated Conv2D_DW(3x3) + RMSNorm + SwiGLU
+    //   Block 1: RMSNorm + GQA (16/8, D=64) + QK-Norm + 2D Vision RoPE + RMSNorm + SwiGLU
+    //   Tail: LayerNorm -> 2x2 Spatial Interleave -> mm0 + GELU_ERF + mm1
+    auto build_vis = [](int conv_dil, MatchedVitGraph& out) -> bool {
+        const int P = 16, GW = 8, GH = 8, S = GW * GH;
+        const int H = 1024, FFN = 2560, NH = 16, NKV = 8, D = 64, PROJ = 2048;
+
+        ggml_init_params p{128 * 1024 * 1024, nullptr, true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, GW * P, GH * P, 3, 1);
+        ggml_tensor* pw0 = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, P, P, 3, H);
+        ggml_tensor* en_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S * 4);
+
+        ggml_tensor* inp = ggml_conv_2d(ctx, pw0, raw, P, P, 0, 0, 1, 1);
+        inp = ggml_reshape_2d(ctx, inp, S, H);
+        inp = ggml_cont(ctx, ggml_transpose(ctx, inp));
+        inp = ggml_mul(ctx, ggml_rms_norm(ctx, inp, 1e-5f), en_w);
+
+        ggml_tensor* cur = inp;
+        // Layer 0: Gated Spatial Conv2D_DW(3x3) + SwiGLU
+        {
+            ggml_tensor* ln1 = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* win = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, 3 * H);
+            ggml_tensor* wsp = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, 3, 3, 1, H);
+            ggml_tensor* wout = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, H);
+            ggml_tensor* proj = ggml_mul_mat(ctx, win, ln1);
+            ggml_tensor* first = ggml_view_2d(ctx, proj, H, S, proj->nb[1], 0);
+            ggml_tensor* mid = ggml_view_2d(ctx, proj, H, S, proj->nb[1], ggml_row_size(proj->type, H));
+            ggml_tensor* third = ggml_view_2d(ctx, proj, H, S, proj->nb[1], ggml_row_size(proj->type, 2 * H));
+            ggml_tensor* gated = ggml_mul(ctx, first, third);
+            ggml_tensor* g3 = ggml_reshape_4d(ctx, gated, H, GW, GH, 1);
+            ggml_tensor* g2 = ggml_cont(ctx, ggml_permute(ctx, g3, 2, 0, 1, 3));
+            ggml_tensor* dw = ggml_conv_2d_dw_direct(ctx, wsp, g2, 1, 1, conv_dil, conv_dil, conv_dil, conv_dil);
+            ggml_tensor* cout = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, dw, 1, 2, 0, 3)), H, S);
+            ggml_tensor* op = ggml_mul_mat(ctx, wout, ggml_mul(ctx, mid, cout));
+            cur = ggml_add(ctx, op, cur);
+
+            ggml_tensor* ln2 = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, FFN);
+            ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, FFN);
+            ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, FFN, H);
+            ggml_tensor* ffn = ggml_mul_mat(ctx, wd, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, ln2),
+                                                                       ggml_mul_mat(ctx, wu, ln2)));
+            cur = ggml_add(ctx, cur, ffn);
+        }
+        // Layer 1: GQA (16/8) + QK-Norm + 2D Vision RoPE + SwiGLU
+        {
+            ggml_tensor* ln1 = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, NH * D);
+            ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, NKV * D);
+            ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, NKV * D);
+            ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, NH * D, H);
+            ggml_tensor* qnw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+            ggml_tensor* knw = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, D);
+            ggml_tensor* q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, ln1), D, NH, S);
+            ggml_tensor* k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, ln1), D, NKV, S);
+            ggml_tensor* v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, ln1), D, NKV, S);
+            q = ggml_mul(ctx, ggml_rms_norm(ctx, q, 1e-5f), qnw);
+            k = ggml_mul(ctx, ggml_rms_norm(ctx, k, 1e-5f), knw);
+            int sects[4] = {D / 4, D / 4, 0, 0};
+            q = ggml_rope_multi(ctx, q, positions, nullptr, D / 2, sects, GGML_ROPE_TYPE_VISION,
+                                32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            k = ggml_rope_multi(ctx, k, positions, nullptr, D / 2, sects, GGML_ROPE_TYPE_VISION,
+                                32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q, 0, 2, 1, 3),
+                                                  ggml_cast(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), GGML_TYPE_F16),
+                                                  ggml_cast(ctx, ggml_permute(ctx, v, 0, 2, 1, 3), GGML_TYPE_F16),
+                                                  nullptr, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+            ggml_tensor* op = ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, NH * D, S));
+            cur = ggml_add(ctx, op, cur);
+
+            ggml_tensor* ln2 = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-5f),
+                                        ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* wg = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, FFN);
+            ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, FFN);
+            ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, FFN, H);
+            ggml_tensor* ffn = ggml_mul_mat(ctx, wd, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, wg, ln2),
+                                                                       ggml_mul_mat(ctx, wu, ln2)));
+            cur = ggml_add(ctx, cur, ffn);
+        }
+
+        // Projector input LayerNorm + 2x2 Spatial Interleave + GELU_ERF MLP
+        ggml_tensor* pn_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* pn_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), pn_w), pn_b);
+        cur = ggml_cont_4d(ctx, cur, H * 2, GW / 2, GH, 1);
+        cur = ggml_reshape_4d(ctx, cur, H * 2, GW / 2, 2, GH / 2);
+        cur = ggml_permute(ctx, cur, 0, 2, 1, 3);
+        cur = ggml_cont_3d(ctx, cur, H, S, 1);
+        cur = ggml_reshape_3d(ctx, cur, H * 4, S / 4, 1);
+        ggml_tensor* mm0_w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H * 4, PROJ);
+        ggml_tensor* mm0_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, PROJ);
+        ggml_tensor* mm1_w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, PROJ, PROJ);
+        ggml_tensor* mm1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, PROJ);
+        cur = ggml_add(ctx, ggml_mul_mat(ctx, mm0_w, cur), mm0_b);
+        cur = ggml_gelu_erf(ctx, cur);
+        cur = ggml_add(ctx, ggml_mul_mat(ctx, mm1_w, cur), mm1_b);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_build_forward_expand(gf, cur);
+        const bool ok = match_vision_vit_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    MatchedVitGraph vit;
+    ASSERT_TRUE(build_vis(1, vit));
+    ASSERT_TRUE(vit.has_patch_embed);
+    ASSERT_TRUE(vit.has_pre_embd_norm && vit.pre_embd_norm_w != nullptr);
+    ASSERT_EQ(vit.layers.size(), 2u);
+    ASSERT_TRUE(vit.layers[0].is_conv2d_layer);
+    ASSERT_EQ(vit.layers[0].conv2d_kh, 3u);
+    ASSERT_EQ(vit.layers[0].conv2d_kw, 3u);
+    ASSERT_EQ(vit.layers[0].conv2d_grid_w, 8u);
+    ASSERT_EQ(vit.layers[0].conv2d_grid_h, 8u);
+    ASSERT_TRUE(!vit.layers[1].is_conv2d_layer);
+    ASSERT_EQ(vit.layers[1].n_heads, 16u);
+    ASSERT_EQ(vit.layers[1].n_kv_heads, 8u);
+    ASSERT_EQ(vit.layers[1].head_dim, 64u);
+    ASSERT_TRUE(vit.layers[1].q_norm_w != nullptr && vit.layers[1].k_norm_w != nullptr);
+    ASSERT_TRUE(vit.has_post_ln && vit.post_ln_w != nullptr && vit.post_ln_b != nullptr);
+    ASSERT_TRUE(vit.has_merger && vit.merger_interleave_2x2 && vit.mm0_gelu_erf);
+    ASSERT_EQ(vit.merger_grid_w, 8u);
+    ASSERT_EQ(vit.merger_grid_h, 8u);
+    ASSERT_EQ(vit.projection_dim, 2048u);
+
+    // Negative counterexample: stride=2 conv2d must not match layer 0 (so stack stops at layer 1 only)
+    MatchedVitGraph neg;
+    ASSERT_TRUE(build_vis(2, neg));
+    ASSERT_EQ(neg.layers.size(), 1u);
+    ASSERT_TRUE(!neg.layers[0].is_conv2d_layer);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

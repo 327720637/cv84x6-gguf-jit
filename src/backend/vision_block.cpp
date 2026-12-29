@@ -139,7 +139,8 @@ void VitRequest::emit_vit_linear(MultiCoreCmdBuffer& cmd, uint32_t M, uint32_t K
     }
 }
 
-MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, const MatchedVitLayer& l,
+MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, size_t layer_idx,
+                                                   const MatchedVitLayer& l,
                                                    bool as_template, bool emit_start_barrier) {
     MultiCoreCmdBuffer cmd(rt->topology());
     uint16_t msg = 0x18;
@@ -209,11 +210,69 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
         return dst_off;
     };
 
-    // 2. QKV MatMul + fused LMEM Clamp/Bias: norm -> qkv (fused [S, 3H] or planar [3, S, H])
+    // 2..4. Spatial Gated Conv2D OR Multi-Head/GQA Attention + Residual Add 1 -> hidden / norm
+    bool ln2_fused = false;
+    if (l.is_conv2d_layer) {
+        MatchedVitClamp no_clamp;
+        // 2a. conv2d_in_proj: [S, H] -> [S, 3*H] (reuses layout.off_qkv)
+        emit_vit_linear(cmd, S, H, 3u * H, layout.off_norm, kTagActNeuron, layout.off_qkv,
+                        l.conv2d_in_proj_w, nullptr, no_clamp, MatMulPostAct::None, false, 0ULL,
+                        false, 0u, 0u, true, msg);
+        cmd.emit_all_cores_barrier(next_msg());
+
+        // 2b. Gated Depthwise Spatial 2D Conv: [S, 3*H] -> [S, H]
+        GatedConv2dDwConfig cc;
+        cc.grid_h = l.conv2d_spatial_w ? l.conv2d_grid_h : 1u;
+        cc.grid_w = l.conv2d_spatial_w ? l.conv2d_grid_w : S;
+        cc.hidden = H;
+        cc.kh = l.conv2d_spatial_w ? l.conv2d_kh : 1u;
+        cc.kw = l.conv2d_spatial_w ? l.conv2d_kw : 1u;
+        cc.has_spatial_conv = (l.conv2d_spatial_w != nullptr);
+        cc.tag_act = kTagActNeuron;
+        cc.offset_proj = layout.off_qkv;
+        cc.offset_out = layout.off_attn_out;
+        cc.tag_weights = 18u;
+        cc.offset_conv_w = (layer_idx < conv_w_layer_offs.size() && conv_w_layer_offs[layer_idx] != UINT64_MAX)
+                               ? conv_w_layer_offs[layer_idx]
+                               : 0ULL;
+        cc.emit_end_barrier = true;
+        cc.barrier_msg_id = next_msg();
+        emit_gated_conv2d_dw_4core(cmd, cc);
+
+        // 2c. conv2d_out_proj + Residual Add 1: [S, H] -> hidden
+        const bool out_is_dq = (find_vit_dq2(l.conv2d_out_proj_w) != nullptr);
+        emit_vit_linear(cmd, S, H, H, layout.off_attn_out, kTagActNeuron,
+                        out_is_dq ? layout.off_norm : layout.off_hidden,
+                        l.conv2d_out_proj_w, nullptr, no_clamp, MatMulPostAct::None,
+                        /*fuse_residual=*/!out_is_dq, layout.off_hidden,
+                        false, 0u, 0u, true, msg);
+        cmd.emit_all_cores_barrier(next_msg());
+        if (out_is_dq) {
+            ResidualAddConfig ra;
+            ra.M = S;
+            ra.hidden = H;
+            ra.tag_a = kTagActNeuron;
+            ra.offset_a = layout.off_hidden;
+            ra.tag_b = kTagActNeuron;
+            ra.offset_b = layout.off_norm;
+            ra.tag_output = kTagActNeuron;
+            ra.offset_output = layout.off_hidden;
+            ra.emit_end_barrier = true;
+            ra.barrier_msg_id = next_msg();
+            emit_residual_add_4core(cmd, ra);
+        }
+    } else {
+    // 2. QKV MatMul + fused LMEM Clamp/Bias: norm -> qkv (fused [S, 3H] or planar [Q, K, V])
+    const uint32_t l_n_kv = (l.n_kv_heads > 0u) ? l.n_kv_heads : n_heads;
+    const uint32_t q_dim = n_heads * D;
+    const uint32_t kv_dim = l_n_kv * D;
+    const uint64_t k_planar_off = layout.off_qkv + static_cast<uint64_t>(S) * q_dim * 2ULL;
+    const uint64_t v_planar_off = k_planar_off + static_cast<uint64_t>(S) * kv_dim * 2ULL;
     if (l.separate_qkv) {
-        const uint64_t plane_bytes = static_cast<uint64_t>(S) * H * 2ULL;
         const ggml_tensor* ws[3] = {l.q_w, l.k_w, l.v_w};
         const ggml_tensor* bs[3] = {l.q_b, l.k_b, l.v_b};
+        const uint32_t out_dims[3] = {q_dim, kv_dim, kv_dim};
+        const uint64_t out_offs[3] = {layout.off_qkv, k_planar_off, v_planar_off};
         const MatchedVitClamp cs[3] = {l.q_clamp, l.k_clamp, l.v_clamp};
         const uint32_t wslots[3] = {kVitSlotQW, kVitSlotKW, kVitSlotVW};
         const uint32_t bslots[3] = {kVitSlotQB, kVitSlotKB, kVitSlotVB};
@@ -235,8 +294,7 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
                 }
                 skip_in = true;
             }
-            emit_vit_linear(cmd, S, H, H, in_off, kTagActNeuron,
-                            layout.off_qkv + static_cast<uint64_t>(p) * plane_bytes,
+            emit_vit_linear(cmd, S, H, out_dims[p], in_off, kTagActNeuron, out_offs[p],
                             ws[p], bs[p], cs[p], MatMulPostAct::None, false, 0ULL,
                             as_template, wslots[p], bslots[p], skip_in, msg);
         }
@@ -252,12 +310,13 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
         cmd.emit_all_cores_barrier(next_msg());
     }
 
-    // 3. Optional Q/K/V-Norm + 2D Vision RoPE + Bidirectional FlashAttention: qkv -> attn_out
+    // 3. Optional Q/K/V-Norm + 2D Vision RoPE + Bidirectional FlashAttention (MHA or GQA): qkv -> attn_out
     {
         VisionAttentionConfig va;
         va.S = S;
         va.S_kv = S;
         va.n_heads = n_heads;
+        va.n_kv_heads = l_n_kv;
         va.head_dim = D;
         va.apply_rope = l.has_rope;
         va.rope_split_2d = l.rope_split_2d;
@@ -271,6 +330,8 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
         va.offset_k_norm_w = (as_template || !l.k_norm_w) ? 0ULL : wbuf->offset_of(l.k_norm_w);
         va.tag_act = kTagActNeuron;
         va.offset_qkv = layout.off_qkv;
+        va.offset_k_in = l.separate_qkv ? k_planar_off : 0ULL;
+        va.offset_v_in = l.separate_qkv ? v_planar_off : 0ULL;
         va.offset_k_rot = layout.off_k_rot;
         va.offset_v_pad = layout.off_v_pad;
         va.offset_out = layout.off_attn_out;
@@ -284,18 +345,32 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
     }
 
     // 4. O-proj MatMul + optional Clamp/PostNorm + Residual Add (+ fused LN2 RMSNorm!) -> hidden / norm
-    bool ln2_fused = false;
     {
         const bool is_dq = (find_vit_dq2(l.o_w) != nullptr);
         uint64_t o_in_off = (is_dq && l.o_clamp.has_in)
                                 ? emit_dq2_in_clamp(layout.off_attn_out, layout.off_clamp_tmp, H, l.o_clamp)
                                 : layout.off_attn_out;
         const bool post_attn = (l.attn_post_norm_w != nullptr);
+        const bool sep_res = post_attn || is_dq;
         emit_vit_linear(cmd, S, H, H, o_in_off, kTagActNeuron,
-                        post_attn ? layout.off_norm : layout.off_hidden,
-                        l.o_w, l.o_b, l.o_clamp, MatMulPostAct::None, !post_attn, layout.off_hidden,
+                        sep_res ? layout.off_norm : layout.off_hidden,
+                        l.o_w, l.o_b, l.o_clamp, MatMulPostAct::None, !sep_res, layout.off_hidden,
                         as_template, kVitSlotOW, kVitSlotOB, is_dq, msg);
         cmd.emit_all_cores_barrier(next_msg());
+        if (!post_attn && is_dq) {
+            ResidualAddConfig ra;
+            ra.M = S;
+            ra.hidden = H;
+            ra.tag_a = kTagActNeuron;
+            ra.offset_a = layout.off_hidden;
+            ra.tag_b = kTagActNeuron;
+            ra.offset_b = layout.off_norm;
+            ra.tag_output = kTagActNeuron;
+            ra.offset_output = layout.off_hidden;
+            ra.emit_end_barrier = true;
+            ra.barrier_msg_id = next_msg();
+            emit_residual_add_4core(cmd, ra);
+        }
         if (post_attn) {
             RmsNormConfig pn;
             pn.M = S;
@@ -348,6 +423,7 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
                 emit_residual_add_4core(cmd, ra);
             }
         }
+    }
     }
 
     // 5. Pre-FFN Norm (LayerNorm or RMSNorm): hidden -> norm (skipped when already fused above!)
@@ -451,11 +527,26 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, cons
                                                 l.ffn_size, l.down_clamp)
                             : layout.off_ffn_h;
         const bool post_ffn = (l.ffn_post_norm_w != nullptr);
+        const bool sep_ffn_res = post_ffn || d_dq;
         emit_vit_linear(cmd, S, l.ffn_size, H, d_in, kTagActNeuron,
-                        post_ffn ? layout.off_norm : layout.off_hidden,
+                        sep_ffn_res ? layout.off_norm : layout.off_hidden,
                         l.fc2_w, l.fc2_b, l.down_clamp, MatMulPostAct::None,
-                        !post_ffn, layout.off_hidden, as_template, kVitSlotFc2W, kVitSlotFc2B, d_dq, msg);
+                        !sep_ffn_res, layout.off_hidden, as_template, kVitSlotFc2W, kVitSlotFc2B, d_dq, msg);
         cmd.emit_all_cores_barrier(next_msg());
+        if (!post_ffn && d_dq) {
+            ResidualAddConfig ra;
+            ra.M = S;
+            ra.hidden = H;
+            ra.tag_a = kTagActNeuron;
+            ra.offset_a = layout.off_hidden;
+            ra.tag_b = kTagActNeuron;
+            ra.offset_b = layout.off_norm;
+            ra.tag_output = kTagActNeuron;
+            ra.offset_output = layout.off_hidden;
+            ra.emit_end_barrier = true;
+            ra.barrier_msg_id = next_msg();
+            emit_residual_add_4core(cmd, ra);
+        }
         if (post_ffn) {
             RmsNormConfig pn;
             pn.M = S;

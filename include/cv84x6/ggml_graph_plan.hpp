@@ -519,9 +519,19 @@ struct MatchedVitClamp {
 
 struct MatchedVitLayer {
     bool is_rmsnorm = false;          // false = LayerNorm, true = RMSNorm
+    bool is_conv2d_layer = false;     // true = gated spatial depthwise Conv2D block (instead of Attention)
     const ggml_tensor* ln1_w = nullptr;
     const ggml_tensor* ln1_b = nullptr;
     float ln1_eps = 1e-6f;
+
+    // Gated spatial Conv2D operator fields (when is_conv2d_layer == true)
+    const ggml_tensor* conv2d_in_proj_w = nullptr;   // [H, 3*H]
+    const ggml_tensor* conv2d_spatial_w = nullptr;   // optional [kw, kh, 1, H] F32/F16/BF16
+    const ggml_tensor* conv2d_out_proj_w = nullptr;  // [H, H]
+    uint32_t conv2d_grid_w = 0;
+    uint32_t conv2d_grid_h = 0;
+    uint32_t conv2d_kw = 0;
+    uint32_t conv2d_kh = 0;
 
     bool has_rope = true;
     bool rope_split_2d = false;       // true = split-half 2D NeoX RoPE (pos_x [0..D/2), pos_y [D/2..D))
@@ -543,6 +553,7 @@ struct MatchedVitLayer {
     float v_norm_eps = 1e-6f;
     RopeOpSpec rope;
     uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;          // 0 or == n_heads for MHA; < n_heads for GQA
     uint32_t head_dim = 0;
     float attn_scale = 0.0f;
 
@@ -603,6 +614,11 @@ struct MatchedVitGraph {
     bool patch_spatial_merge_2x2 = false;
     bool pos_embd_align_corners = true;
 
+    // Optional post-patchifier embedding RMSNorm (before layer 0)
+    bool has_pre_embd_norm = false;
+    const ggml_tensor* pre_embd_norm_w = nullptr;
+    float pre_embd_norm_eps = 1e-6f;
+
     std::vector<MatchedVitLayer> layers;
 
     // Optional Post-LayerNorm + 2x2 Spatial Merger (mm_0 + GELU + mm_1)
@@ -612,6 +628,9 @@ struct MatchedVitGraph {
     float post_ln_eps = 1e-6f;
 
     bool has_merger = false;
+    bool merger_interleave_2x2 = false; // True when 2x2 spatial interleave happens right before mm_0
+    uint32_t merger_grid_w = 0;
+    uint32_t merger_grid_h = 0;
     uint32_t merge_factor = 4; // 2x2 = 4
     const ggml_tensor* mm0_w = nullptr;
     const ggml_tensor* mm0_b = nullptr;
