@@ -2,7 +2,7 @@
 
 ## ⚠️ 本项目为99% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **62 款开源社区模型**（覆盖 LLM / MoE / VLM / Omni / Embedding / Rerank / ASR / TTS / Diffusion / ONNX）。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`**、**`OpenBMB/llama.cpp-omni`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **63 款开源社区模型**（覆盖 LLM / MoE / VLM / 全双工 Omni / Embedding / Rerank / ASR / TTS / Diffusion / ONNX）。
 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
@@ -19,8 +19,8 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ## 核心特性
 
-- **零改动对接多代上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v2/v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）、`sd-*`（文生图与音视频联合生成 Diffusion/DiT）及 `onnxruntime-ggml`（ONNX Runtime GGML EP）。
-- **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid GDN+FA / 3:1 SWA+NoPE 4-Norm / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ Linear-HC + GDP + Latent MoE（`MXFP4`）/ ViT / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
+- **零改动对接多代上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v2/v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）、`sd-*`（文生图与音视频联合生成 Diffusion/DiT）、`0xShug0/audio.cpp`（TTS/ASR/音乐）、`OpenBMB/llama.cpp-omni`（`MiniCPM-o 5.5` 单芯 64GB 实硅 `1Hz` 实时全双工 `< 805 ms` / `RTF 0.64–0.81`）及 `onnxruntime-ggml`（ONNX Runtime GGML EP）。
+- **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid 3D&4D GDN+FA / 3:1 SWA+NoPE 4-Norm / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ Linear-HC + GDP + Latent MoE（`MXFP4`）/ Loop Transformer（`NVFP4`）/ 2D&3D ViT & 流式 F16 KV-Cache 音频编码器 / 流式 DiT+Conformer+HiFT 声码器 / 跨步 per-token AdaLN & 直连 3×3 Conv2D / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
 - **双芯硬件 C2C AllReduce 与异步流水协同**：支持 SoC + PCIe EP 及多 PCIe EP 双芯 `TP=2` / `PP=2`；`TP=2` 具备硬件 CDMA C2C BF16 AllReduce + 单发射整图融合（实测 `Qwen3.5-4B 61.21 t/s`、`Qwen3.8-27B 11.26 t/s (1.86×)`、`Muse-Glimmer-1.5-30B 13.30 t/s (1.86×)`、`Qwen3.6-35B-A3B` `tg128 64.84 t/s / pp2048 2,116 t/s`、`Qwen4-35B-A3B` `tg128 43.50 t/s / pp2048 1,261 t/s`，`ar_pct=0.0%`）；`PP=2` 具备常驻双线程异步乒乓流水线与原生 HC+QSA+PLE 4-stream 支持（实测 `Qwen3.6` `pp8192 2,272.5 t/s` / `SPLIT=19,21` **`2,349.5 t/s`**、`Qwen4` `pp4096 1,214.5 t/s` / `SPLIT=18,22` **`1,244.7 t/s`**、`Qwen3-0.6B` `pp2048 10,306.9 t/s (2.28×)`），无 C2C 拓扑下无感回退 `DeviceLink`（`FORCE_HOST_XFER=1` 衰减 `<0.7%`）。
 - **零二次量化直通与 TPU+VPP 双堆协同**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_0` / `Q5_1` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `MXFP4` / `NVFP4` / `BF16` / `F16` 原生无损重排与 `TPU + VPP` 双 ION 堆无缝扩展（64GB 单芯实测 95B `NemoChonk-Nano-95B-A7B` `pp512 592.8 t/s / tg128 17.78 t/s`），全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
 - **高并发连续合批与极速 MoE**：支持 `B=1..8` 跨架构 Continuous Batching（16 无冲突 KV Tag、小批量转置 64-Lane `sMM2`、Unified KV 零串扰），Sparse MoE 具备片上迭代 Top-K + 硬件 `GDMA_gather` 1-Launch 解码与静态命令复用。
@@ -35,10 +35,10 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ### 第 1 步：下载并校验单一整合 `.deb` 包
 
-从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.3.0` 为例，升级新版只需替换 `VER`）：
+从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.4.0` 为例，升级新版只需替换 `VER`）：
 
 ```bash
-VER=1.3.0
+VER=1.4.0
 BASE_URL="https://github.com/zfsopv/cv84x6-gguf-jit/releases/download/v${VER}"
 
 curl -fL -C - -O "${BASE_URL}/cv84x6-gguf-jit_${VER}_arm64.deb"
@@ -135,7 +135,7 @@ cmake --build build-evb -j8
 ctest --test-dir build-evb --output-on-failure
 ```
 
-### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 31 组单测）
+### 3. 宿主机开发与回归测试（x86_64，无板卡可跑全部 34 组单测）
 
 ```bash
 # Release (-Werror)
