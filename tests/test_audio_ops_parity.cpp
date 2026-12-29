@@ -128,7 +128,7 @@ struct Suite {
         if (backend == cv.get()) {
             ASSERT_TRUE(ggml_backend_dev_supports_op(dev, y));
         }
-        auto* graph = ggml_new_graph_custom(f.ctx, 128, false);
+        auto* graph = ggml_new_graph_custom(f.ctx, 512, false);
         ggml_build_forward_expand(graph, y);
         std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> buf{
             ggml_backend_alloc_ctx_tensors(f.ctx, backend), ggml_backend_buffer_free};
@@ -631,6 +631,53 @@ int main(int argc, char** argv) {
         auto w = f.values(GGML_TYPE_Q8_0, 64, 38, 1, 1, 117, 0.5f);
         auto x = f.values(GGML_TYPE_F32, 64, 2, 1, 1, 118, 0.5f);
         return ggml_mul_mat(f.ctx, w, x);
+    }, 2e-2f);
+
+    // 5. Wave 1B fused audio graph parity: Unrolled masked LSTM (preserve_inactive=true),
+    //    shared-input linear projection batch, and AdaIN + Snake1D + Conv1D vocoder building block.
+    s.check_vs_cpu("Unrolled masked LSTM sequence (T=6, H_in=32, H=32, preserve_inactive)", [](Fixture& f) {
+        constexpr int T = 6, Hin = 32, H = 32;
+        auto x = f.values(GGML_TYPE_F32, Hin, T, 1, 1, 121, 0.3f);
+        auto w_ih = f.values(GGML_TYPE_F32, Hin, 4 * H, 1, 1, 122, 0.15f);
+        auto b_ih = f.values(GGML_TYPE_F32, 4 * H, 1, 1, 1, 123, 0.1f);
+        auto w_hh = f.values(GGML_TYPE_F32, H, 4 * H, 1, 1, 124, 0.12f);
+        auto h = f.values(GGML_TYPE_F32, H, 1, 1, 1, 125, 0.2f);
+        auto c = f.values(GGML_TYPE_F32, H, 1, 1, 1, 126, 0.2f);
+        auto m = f.data(ggml_new_tensor_2d(f.ctx, GGML_TYPE_F32, 1, T),
+                        std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f});
+        auto px = ggml_add(f.ctx, ggml_mul_mat(f.ctx, w_ih, x), b_ih);
+        ggml_tensor* seq = nullptr;
+        for (int t = 0; t < T; ++t) {
+            auto prev_h = h;
+            auto prev_c = c;
+            auto pxt = ggml_cont(f.ctx, ggml_view_2d(f.ctx, px, 4 * H, 1, px->nb[1], static_cast<size_t>(t) * px->nb[1]));
+            auto gates = ggml_add(f.ctx, pxt, ggml_mul_mat(f.ctx, w_hh, h));
+            auto ig = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], 0)));
+            auto fg = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], H * sizeof(float))));
+            auto cg = ggml_tanh(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], 2 * H * sizeof(float))));
+            auto og = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, gates, H, 1, gates->nb[1], 3 * H * sizeof(float))));
+            c = ggml_add(f.ctx, ggml_mul(f.ctx, fg, c), ggml_mul(f.ctx, ig, cg));
+            h = ggml_mul(f.ctx, og, ggml_tanh(f.ctx, c));
+            auto mt = ggml_cont(f.ctx, ggml_view_2d(f.ctx, m, 1, 1, m->nb[1], static_cast<size_t>(t) * m->nb[1]));
+            auto ah = ggml_repeat(f.ctx, mt, h);
+            auto ih = ggml_scale_bias(f.ctx, ah, -1.0f, 1.0f);
+            h = ggml_add(f.ctx, ggml_mul(f.ctx, h, ah), ggml_mul(f.ctx, prev_h, ih));
+            auto ac = ggml_repeat(f.ctx, mt, c);
+            auto ic = ggml_scale_bias(f.ctx, ac, -1.0f, 1.0f);
+            c = ggml_add(f.ctx, ggml_mul(f.ctx, c, ac), ggml_mul(f.ctx, prev_c, ic));
+            seq = seq ? ggml_concat(f.ctx, seq, h, 1) : h;
+        }
+        return seq;
+    }, 3e-2f);
+    s.check_vs_cpu("Shared-input multi-projection batch (4x MUL_MAT)", [](Fixture& f) {
+        auto pos = f.values(GGML_TYPE_F32, 64, 15, 1, 1, 131, 0.4f);
+        ggml_tensor* acc = nullptr;
+        for (int i = 0; i < 4; ++i) {
+            auto w = f.values(GGML_TYPE_F32, 64, 64, 1, 1, 132 + i, 0.2f);
+            auto y = ggml_mul_mat(f.ctx, w, pos);
+            acc = acc ? ggml_add(f.ctx, acc, y) : y;
+        }
+        return acc;
     }, 2e-2f);
 
     std::printf("Audio ops parity: %d passed, %d failed\n", s.passed, s.failed);

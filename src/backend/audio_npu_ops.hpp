@@ -5,6 +5,14 @@
 namespace cv84x6::backend {
 
 #ifdef CV84X6_ENABLE_BMLIB
+struct BackendContext;
+
+// Pure-topology whole-graph & mega-fused audio graph dispatcher.
+// Invoked from GraphDispatch::try_audio_encoder() before falling back to sd_exec.
+// Fast-rejects non-audio graphs (< 5 us). Returns true if the graph was handled
+// (setting out_status), false to let downstream matchers / sd_exec proceed.
+bool try_execute_audio_fused_graph(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status);
+
 // Pure-topology 1/2/4-core NPU execution for quantized GGML_OP_MUL_MAT_ID on
 // device-resident repacked MoE expert banks (both moe_sliced and legacy layouts).
 // Returns true if executed on NPU, false to fall back to CPU cleanly.

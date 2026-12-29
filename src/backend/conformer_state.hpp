@@ -150,13 +150,260 @@ struct StreamConfEncPlan {
     uint32_t stem1_ch = 0;
 };
 
+struct SharedInputLinearBatchPlan {
+    uint64_t hash = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    detail::StaticProgram prog;
+    WhisperPackedSlab wslab;
+    IonBuffer act_ion;
+    uint64_t off_in = 0;
+    std::vector<uint64_t> off_outs;
+    uint32_t M = 0;
+    uint32_t K = 0;
+    uint32_t K_pad = 0;
+    std::vector<uint32_t> Ns;
+    std::vector<uint32_t> N_pads;
+};
+
+struct RelPosConformerEncPlan {
+    uint64_t hash = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    std::vector<detail::StaticProgram> progs;
+    WhisperPackedSlab wslab;
+    IonBuffer conv_w_ion;
+    IonBuffer act_ion;
+    IonBuffer p_rel_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_stem_in = 0;
+    uint64_t off_enc_out = 0;
+    std::vector<uint64_t> off_stage_masks;
+    uint64_t off_keep_mask = 0;
+    uint64_t off_key_mask = 0;
+    std::vector<uint64_t> off_p_rels;
+    uint32_t in_frames = 0;
+    uint32_t in_feat = 0;
+    uint32_t S = 0;
+    uint32_t S_pad = 0;
+    uint32_t H = 0;
+    uint32_t n_layers = 0;
+    bool has_keep_mask = false;
+    bool has_key_mask = false;
+};
+
+struct AudioCausalKvShadow {
+    const void* ggml_k0_data = nullptr;
+    const void* ggml_v0_data = nullptr;
+    uint32_t n_layers = 0;
+    uint32_t batch = 1;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t max_seq = 0;
+    uint64_t half_kv_bytes = 0;   // bytes for K (or V) of 1 stream in 1 layer
+    uint64_t stream_stride = 0;   // 2 * half_kv_bytes (K+V for 1 stream in 1 layer)
+    uint64_t layer_stride = 0;    // batch * stream_stride
+    int32_t last_slot = -1;       // valid for batch == 1 fast-path coherence
+    IonBuffer kv_ion;
+    bool valid = false;
+};
+
+struct AudioCausalDecProg {
+    detail::StaticProgram prog;
+    IonBuffer act_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_in = 0;
+    uint64_t off_hidden_out = 0;
+    uint64_t off_logits_out = 0;
+    uint64_t off_rope_cos = 0;
+    uint64_t off_rope_sin = 0;
+    uint64_t off_attn_mask = 0;
+    uint32_t M = 0;
+    uint32_t kv_bucket = 0;
+    uint32_t vocab_pad = 0;
+};
+
+struct AudioCausalModelSlab {
+    WhisperPackedSlab wslab;
+    IonBuffer params_ion;
+    uint64_t off_inp_proj_b = 0;
+    struct LayerOffs {
+        uint64_t attn_nw = 0, attn_nb = 0;
+        uint64_t qkv_b = 0, q_b = 0, k_b = 0, v_b = 0, o_b = 0;
+        uint64_t q_nw = 0, k_nw = 0;
+        uint64_t ffn_nw = 0, ffn_nb = 0;
+        uint64_t gate_b = 0, up_b = 0, down_b = 0;
+    };
+    std::vector<LayerOffs> layer_offs;
+    uint64_t off_final_nw = 0, off_final_nb = 0;
+    uint64_t off_final2_nw = 0, off_final2_nb = 0;
+    uint64_t off_lm_head_b = 0;
+    RopeFreqTable rope_table;
+    bool has_rope_table = false;
+};
+
+struct AudioDitCfmPlan {
+    uint64_t hash = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+    std::vector<detail::StaticProgram> progs;
+    WhisperPackedSlab wslab;
+    IonBuffer params_ion;
+    IonBuffer act_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_in_merge = 0;      // [B*T, merge_in_dim] BF16
+    uint64_t off_x_btc = 0;         // [B*T, mel_dim] BF16 (for skip_linear concat)
+    uint64_t off_out_mel = 0;       // [B*T, mel_pad] BF16
+    uint64_t off_rope_cos = 0;
+    uint64_t off_rope_sin = 0;
+    uint64_t off_tail_mask = 0;
+    // Per-batch AdaRMSNorm scale/bias & WaveNet g & final mod offsets in dyn_ion
+    std::vector<uint64_t> off_dit_attn_s;
+    std::vector<uint64_t> off_dit_attn_b;
+    std::vector<uint64_t> off_dit_ffn_s;
+    std::vector<uint64_t> off_dit_ffn_b;
+    uint64_t off_dit_out_s = 0;
+    uint64_t off_dit_out_b = 0;
+    std::vector<uint64_t> off_wn_g;
+    uint64_t off_final_s = 0;
+    uint64_t off_final_b = 0;
+    // Cached host weights for tiny timestep MLPs (2x256->512->512 + 27 mod linears + wavenet_cond)
+    std::vector<float> t1_freqs, t1_w0, t1_b0, t1_w2, t1_b2;
+    std::vector<float> t2_freqs, t2_w0, t2_b0, t2_w2, t2_b2;
+    struct ModLin { std::vector<float> w, b; uint32_t in_d = 0, out_d = 0; };
+    std::vector<ModLin> dit_attn_mod;
+    std::vector<ModLin> dit_ffn_mod;
+    ModLin dit_out_mod;
+    ModLin wn_cond_mod;
+    ModLin final_mod;
+    uint32_t B = 0, T = 0, H = 0, mel_dim = 0, mel_pad = 0, merge_in_dim = 0, head_dim = 0;
+    RopeFreqTable rope_table;
+};
+
+struct AudioHybridStateShadow {
+    const void* ggml_gdn0_data = nullptr;
+    const void* ggml_k0_data = nullptr;
+    uint32_t n_gdn = 0;
+    uint32_t n_attn = 0;
+    uint32_t conv_dim = 0;
+    uint32_t gdn_heads = 0;
+    uint32_t gdn_head_dim = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t attn_head_dim = 0;
+    uint32_t max_seq = 0;
+    uint64_t gdn_conv_stride = 0;
+    uint64_t gdn_rec_stride = 0;
+    uint64_t kv_half_bytes = 0;
+    uint64_t kv_layer_stride = 0;
+    IonBuffer gdn_conv_ion;
+    IonBuffer gdn_rec_ion;
+    IonBuffer kv_ion;
+    int32_t last_pos = -1;
+    bool valid = false;
+};
+
+struct AudioHybridModelSlab {
+    WhisperPackedSlab wslab;
+    IonBuffer params_ion;
+    uint64_t off_iota_u32 = 0;
+    uint64_t off_out_norm_w = 0;
+    struct LayerOffs {
+        uint64_t attn_nw = 0;
+        uint64_t ffn_nw = 0;
+        uint64_t gdn_conv_w = 0;
+        uint64_t gdn_neg_a = 0;
+        uint64_t gdn_dt = 0;
+        uint64_t gdn_norm = 0;
+        uint64_t attn_temp = 0;
+        uint64_t router_nw = 0;
+        uint64_t router_bias = 0;
+    };
+    std::vector<LayerOffs> layer_offs;
+    RopeFreqTable rope_table;
+    bool has_rope_table = false;
+};
+
+struct AudioHybridProg {
+    detail::StaticProgram prog;
+    IonBuffer act_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_in_raw = 0;
+    uint64_t off_logits_out = 0;
+    uint64_t off_rope_cos = 0;
+    uint64_t off_rope_sin = 0;
+    uint64_t off_attn_mask = 0;
+    uint32_t kv_bucket = 0;
+    uint32_t out_pad = 0;
+};
+
+struct AudioUnrolledLstmPlan {
+    std::vector<detail::StaticProgram> progs;
+    IonBuffer w_ion;
+    IonBuffer params_ion;
+    IonBuffer act_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_in = 0;
+    uint64_t off_h0 = 0;
+    uint64_t off_c0 = 0;
+    uint64_t off_seq_out = 0;
+    uint64_t off_h_out = 0;
+    uint64_t off_c_out = 0;
+    uint64_t off_mask = 0;
+    // Extra fields for stacked BiLSTM + AdaLN duration predictor
+    uint64_t off_style = 0;
+    uint64_t off_dur_feat_out = 0;
+    uint64_t off_dur_logits_out = 0;
+    struct AdaMod { std::vector<float> w, b; uint32_t in_d = 0, out_d = 0; uint64_t off_g = 0, off_b = 0; };
+    std::vector<AdaMod> ada_mods;
+    uint32_t T = 0, H_in = 0, H = 0, style_dim = 0, dur_out_dim = 0, dur_out_pad = 0;
+};
+
+struct AudioVocoderGenPlan {
+    std::vector<detail::StaticProgram> progs;
+    IonBuffer w_ion;
+    IonBuffer params_ion;
+    IonBuffer act_ion;
+    IonBuffer scratch_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_dec_in = 0;
+    uint64_t off_cond_in = 0;
+    uint64_t off_out = 0;
+    struct AdaInHostLin {
+        std::vector<float> w, b;
+        uint32_t in_d = 0, C = 0;
+        uint64_t off_gamma = 0;
+        uint64_t off_beta = 0;
+    };
+    std::vector<AdaInHostLin> adains;
+    uint32_t T_dec = 0, C_dec = 0, T_cond = 0, C_cond = 0, T_out = 0, C_out = 0, style_dim = 0;
+};
+
 struct ConformerBackendState {
     std::unordered_map<uint64_t, ConformerStftPlan> stft_plans;
     std::unordered_map<uint64_t, ConformerEncPlan> enc_plans;
     std::deque<uint64_t> enc_plan_lru;
     std::unordered_map<uint64_t, StreamConfEncPlan> stream_enc_plans;
     std::deque<uint64_t> stream_enc_plan_lru;
+    std::unordered_map<uint64_t, SharedInputLinearBatchPlan> shared_lin_plans;
+    std::deque<uint64_t> shared_lin_lru;
+    std::unordered_map<uint64_t, RelPosConformerEncPlan> relpos_enc_plans;
+    std::deque<uint64_t> relpos_enc_lru;
+    std::unordered_map<uint64_t, AudioCausalModelSlab> audio_causal_slabs;
+    std::unordered_map<uint64_t, AudioCausalDecProg> audio_causal_progs;
+    std::deque<uint64_t> audio_causal_prog_lru;
+    std::unordered_map<uint64_t, AudioCausalKvShadow> audio_kv_shadows;
+    std::unordered_map<uint64_t, AudioDitCfmPlan> audio_dit_plans;
+    std::deque<uint64_t> audio_dit_lru;
+    std::unordered_map<uint64_t, AudioHybridModelSlab> audio_hybrid_slabs;
+    std::unordered_map<uint64_t, AudioHybridProg> audio_hybrid_progs;
+    std::deque<uint64_t> audio_hybrid_prog_lru;
+    std::unordered_map<uint64_t, AudioHybridStateShadow> audio_hybrid_shadows;
+    std::unordered_map<uint64_t, AudioUnrolledLstmPlan> audio_lstm_plans;
+    std::deque<uint64_t> audio_lstm_lru;
+    std::unordered_map<uint64_t, AudioVocoderGenPlan> audio_vocoder_plans;
+    std::deque<uint64_t> audio_vocoder_lru;
     static constexpr size_t kMaxEncPlans = 8;
+    static constexpr size_t kMaxAudioCausalProgs = 64;
 
     WhisperPackedSlab dec_wslab;
     std::vector<uint16_t> host_tok_embd_bf16;

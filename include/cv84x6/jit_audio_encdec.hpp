@@ -239,6 +239,9 @@ struct ConformerDwConvConfig {
     bool has_left_state = false;
     bool write_left_state = false;
 
+    // Optional per-timestep F32 row mask [S] applied right after Split-GLU before depthwise conv
+    bool has_row_mask = false;
+
     uint8_t tag_in = 4;
     uint8_t tag_out = 4;
     uint8_t tag_scratch = 4;   // Holds [(pad_left + S + pad_right), C] BF16
@@ -246,6 +249,7 @@ struct ConformerDwConvConfig {
     uint8_t tag_params = 9;    // F32 dw_bias / norm_w / norm_b
     uint8_t tag_state_in = 4;
     uint8_t tag_state_out = 4;
+    uint8_t tag_row_mask = 10;
 
     uint64_t offset_in = 0;
     uint64_t offset_out = 0;
@@ -256,9 +260,139 @@ struct ConformerDwConvConfig {
     uint64_t offset_norm_b = 0;
     uint64_t offset_state_in = 0;
     uint64_t offset_state_out = 0;
+    uint64_t offset_row_mask = 0;
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 1/2/4-Core Row-Wise Scalar Mask Multiply:
+//   out[r, c] = bf16(fp32(in[r, c]) * mask_f32[r])
+// Supports in-place (offset_out == offset_in). cols must be a positive multiple of 16.
+struct RowScaleMaskConfig {
+    uint32_t rows = 1;
+    uint32_t cols = 16;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint8_t tag_mask = 10;
+
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+    uint64_t offset_mask = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 1/2/4-Core Batched 2D BF16 Transpose:
+//   out[b, c, r] = in[b, r, c] for b in [0, batch)
+struct BatchedTranspose2dBf16Config {
+    uint32_t batch = 1;
+    uint32_t rows = 1;
+    uint32_t cols = 1;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 1/2/4-Core Per-Channel Affine Modulation:
+//   out[m, c] = bf16(fp32(in[m, c]) * scale_f32[c] + bias_f32[c])
+// Supports in-place (offset_out == offset_in). N must be a positive multiple of 16.
+struct ChannelAffineConfig {
+    uint32_t M = 1;
+    uint32_t N = 512;
+    bool has_scale = true;
+    bool has_bias = true;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint8_t tag_params = 10;
+
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+    uint64_t offset_scale = 0; // [N] F32
+    uint64_t offset_bias = 0;  // [N] F32
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 1/2/4-Core WaveNet Gated Activation with Per-Channel Conditioning Bias:
+//   Input: [M, 2*C] BF16 (first half tanh branch, second half sigmoid branch)
+//   Optional cond_bias: [2*C] F32 added before tanh/sigmoid
+//   Output: [M, C] BF16 = tanh(in[:, 0..C) + g[0..C)) * sigmoid(in[:, C..2C) + g[C..2C))
+struct WaveNetGatedActConfig {
+    uint32_t M = 1;
+    uint32_t C = 512; // Positive multiple of 16
+    bool has_cond_bias = true;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint8_t tag_cond = 10;
+
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+    uint64_t offset_cond = 0; // [2*C] F32
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Generic 1/2/4-Core Full-Sequence Transformer-XL Relative-Position Multi-Head Self-Attention:
+//   AC[h, i, j] = (Q[h, i] + pos_bias_u[h]) . K[h, j]
+//   BD[h, i, j] = (Q[h, i] + pos_bias_v[h]) . P_rel[h, (S - 1) - i + j]
+//   scores[h, i, j] = (AC + BD) * attn_scale + key_mask[j]
+//   out[h, i] = softmax(scores[h, i, :]) @ V[h, :]
+// Uses O(B_q + B_kv) LMEM sliding window over P_rel and double-buffered online FlashAttention.
+struct RelPosSelfAttnConfig {
+    uint32_t S = 1;              // Sequence length (>= 1)
+    uint32_t n_heads = 8;        // Number of attention heads (>= 1)
+    uint32_t head_dim = 128;     // Multiple of 8
+    float attn_scale = 0.0f;     // 0.0 -> 1/sqrt(head_dim)
+
+    // Optional row stride in elements for Q, K, V (0 -> n_heads * head_dim; e.g. 3*H for packed QKV)
+    uint32_t q_row_stride = 0;
+    uint32_t k_row_stride = 0;
+    uint32_t v_row_stride = 0;
+
+    bool has_pos_bias = true;    // Add pos_bias_u / pos_bias_v [n_heads, head_dim] F32 to Q
+    bool has_key_mask = false;   // Add [S_pad] F32 per-key mask (0 or -1e9f) to scores
+
+    uint8_t tag_act = 4;
+    uint64_t offset_q = 0;       // [S, H] BF16 (with q_row_stride)
+    uint64_t offset_k = 0;       // [S, H] BF16 (with k_row_stride)
+    uint64_t offset_v = 0;       // [S, H] BF16 (with v_row_stride)
+    uint64_t offset_p_rel = 0;   // [2*S - 1, H] BF16 (stride H)
+    uint64_t offset_k_hm = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
+    uint64_t offset_v_hm = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
+    uint64_t offset_p_hm = 0;    // Scratch [n_heads, P_pad, head_dim] BF16
+    uint64_t offset_out = 0;     // [S, H] BF16 (stride H)
+
+    uint8_t tag_p_rel = 4;       // Allows P_rel to live in a separate ION tag if desired
+    uint8_t tag_weights = 9;
+    uint64_t offset_pos_bias_u = 0; // [n_heads, head_dim] F32
+    uint64_t offset_pos_bias_v = 0; // [n_heads, head_dim] F32
+
+    uint8_t tag_dynamic = 10;
+    uint64_t offset_key_mask = 0;   // [S_pad] F32 when has_key_mask, or [1, B_kv] tail mask if S_pad > S
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+struct RelPosSelfAttnScratchPlan {
+    uint32_t s_pad = 0;
+    uint32_t p_pad = 0;
+    uint32_t b_q = 0;
+    uint32_t b_kv = 0;
+    uint64_t kv_bytes = 0;
+    uint64_t p_bytes = 0;
 };
 
 // Generic 1/2/4-Core Chunked Local Self-Attention with Blocked Relative Position Encoding,
@@ -426,6 +560,137 @@ uint32_t emit_scaled_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const Scale
 // Emit 1/2/4-core [C, H, W] -> [H, C, W] BF16 Permute (returns peak LMEM bytes/lane).
 uint32_t emit_permute_chw_to_hcw_4core(MultiCoreCmdBuffer& cmd_buf, const PermuteChwToHcwConfig& cfg);
 
+// Emit 1/2/4-core Row-Wise Scalar Mask Multiply (returns peak LMEM bytes/lane).
+uint32_t emit_row_scale_mask_4core(MultiCoreCmdBuffer& cmd_buf, const RowScaleMaskConfig& cfg);
+
+// Emit 1/2/4-core Batched 2D BF16 Transpose (returns peak LMEM bytes/lane).
+uint32_t emit_batched_transpose_2d_4core(MultiCoreCmdBuffer& cmd_buf, const BatchedTranspose2dBf16Config& cfg);
+
+// Emit 1/2/4-core Per-Channel Affine Modulation (returns peak LMEM bytes/lane).
+uint32_t emit_channel_affine_4core(MultiCoreCmdBuffer& cmd_buf, const ChannelAffineConfig& cfg);
+
+// Emit 1/2/4-core WaveNet Gated tanh*sigmoid Activation (returns peak LMEM bytes/lane).
+uint32_t emit_wavenet_gated_act_4core(MultiCoreCmdBuffer& cmd_buf, const WaveNetGatedActConfig& cfg);
+
+// ----------------------------------------------------------------------------
+// 13. AttnRes Weighted Source Mix (1/2/4-Core, M >= 1, S <= 32)
+//     w[m, 0..S-1] = softmax_s(scores[s][m, query_idx])
+//     out[m, h]    = sum_{s=0}^{S-1} w[m, s] * sources[s][m, h]
+// ----------------------------------------------------------------------------
+struct AttnResMixConfig {
+    uint32_t M = 1;
+    uint32_t H = 1024;            // Multiple of 16
+    uint32_t n_sources = 1;       // 1 .. 32
+    uint32_t n_queries = 23;      // Row stride of each scores[s] matrix [M, n_queries]
+    uint32_t query_idx = 0;       // Column index in [0, n_queries)
+
+    uint8_t tag_act = 4;
+    uint64_t offset_scores_base = 0;    // n_sources blocks, stride scores_src_stride ([M, n_queries] BF16)
+    uint64_t scores_src_stride = 0;     // Byte stride between consecutive score blocks
+    uint64_t offset_sources_base = 0;   // n_sources blocks, stride sources_src_stride ([M, H] BF16)
+    uint64_t sources_src_stride = 0;    // Byte stride between consecutive source blocks
+    uint64_t offset_out = 0;            // [M, H] BF16
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 14. Fused Unrolled LSTM Sequence (1/2/4-Core, BF16 W_hh, 1 Launch for T steps)
+//     Given pre-projected proj_x[T, 4*H] BF16 = X @ W_ih^T + b, initial (h, c),
+//     runs T recurrent steps (forward or reverse) completely on-chip in FP32:
+//       g = proj_x[t] + h @ W_hh^T
+//       i = sig(g[0..H]), f = sig(g[H..2H]), cand = tanh(g[2H..3H]), o = sig(g[3H..4H])
+//       c = f * c + i * cand;  h = o * tanh(c)
+//     Optional valid_mask[T] F32 (zero-out or preserve inactive state).
+// ----------------------------------------------------------------------------
+struct LstmSeqBf16Config {
+    uint32_t T = 1;               // Sequence length
+    uint32_t H = 256;             // Hidden size (multiple of 16)
+    bool reverse = false;
+    bool has_valid_mask = false;
+    bool preserve_inactive_state = false;
+
+    uint8_t tag_act = 4;
+    uint8_t tag_weight = 9;
+    uint8_t tag_mask = 10;
+
+    uint64_t offset_proj_x = 0;   // [T, 4*H] BF16
+    uint64_t offset_w_hh = 0;     // [4*H, H] BF16 (row-major [gate*H + h_out, h_in])
+    uint64_t offset_h_state = 0;  // [1, H] BF16 (in/out)
+    uint64_t offset_c_state = 0;  // [1, H] BF16 (in/out)
+    uint64_t offset_out_seq = 0;  // [T, out_row_stride] BF16
+    uint32_t out_row_stride = 0;  // 0 => H; set 2*H for direct BiLSTM concat
+    uint32_t out_col_offset = 0;  // 0 for fwd, H for rev
+    uint64_t offset_valid_mask = 0; // [T] F32 when has_valid_mask
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 15. 1D InstanceNorm + Per-Channel Affine (AdaIN, 1/2/4-Core, [C, T] BF16)
+//     Optional masked normalization with keep[T], norm[T] F32 masks:
+//       mean_c = mean_t(x[c,t] * norm[t])  (or mean_t(x[c,t]) when !has_mask)
+//       var_c  = mean_t((x[c,t] - mean_c)^2 * norm[t])
+//       y[c,t] = ((x[c,t] - mean_c) / sqrt(var_c + eps) * keep[t]) * gamma[c] + beta[c]
+//       (and * keep[t] when has_mask)
+// ----------------------------------------------------------------------------
+struct InstanceNorm1dAffineConfig {
+    uint32_t C = 512;             // Channels
+    uint32_t T = 256;             // Time frames
+    float eps = 1e-5f;
+    bool has_mask = false;
+    bool gamma_beta_bf16 = false; // False: F32 [C], True: BF16 [C]
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint8_t tag_params = 10;      // gamma [C], beta [C], optional keep [T], norm [T]
+    uint64_t offset_in = 0;       // [C, T] BF16
+    uint64_t offset_out = 0;      // [C, T] BF16
+    uint64_t offset_gamma = 0;    // [C] F32 or BF16
+    uint64_t offset_beta = 0;     // [C] F32 or BF16
+    uint64_t offset_keep = 0;     // [T] F32 (when has_mask)
+    uint64_t offset_norm = 0;     // [T] F32 (when has_mask)
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 16. Elementwise LeakyReLU (1/2/4-Core, [M, N] BF16, FP32 internal)
+//     out = max(x, 0) + negative_slope * min(x, 0). Supports in-place.
+// ----------------------------------------------------------------------------
+struct LeakyReluConfig {
+    uint32_t M = 1;
+    uint32_t N = 16;
+    float negative_slope = 0.01f;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Plan & emit 1/2/4-core Full-Sequence Transformer-XL RelPos Self-Attention (returns peak LMEM bytes/lane).
+RelPosSelfAttnScratchPlan plan_relpos_self_attn_scratch(uint32_t S, uint32_t n_heads, uint32_t head_dim);
+uint32_t emit_relpos_self_attn_4core(MultiCoreCmdBuffer& cmd_buf, const RelPosSelfAttnConfig& cfg);
+
+// Emit 1/2/4-core AttnRes Weighted Source Mix (returns peak LMEM bytes/lane).
+uint32_t emit_attnres_mix_4core(MultiCoreCmdBuffer& cmd_buf, const AttnResMixConfig& cfg);
+
+// Emit 1/2/4-core Fused Unrolled LSTM Sequence (returns peak LMEM bytes/lane).
+uint32_t emit_lstm_seq_bf16_4core(MultiCoreCmdBuffer& cmd_buf, const LstmSeqBf16Config& cfg);
+
+// Emit 1/2/4-core 1D InstanceNorm + Per-Channel Affine (AdaIN, returns peak LMEM bytes/lane).
+uint32_t emit_instance_norm_1d_4core(MultiCoreCmdBuffer& cmd_buf, const InstanceNorm1dAffineConfig& cfg);
+
+// Emit 1/2/4-core Elementwise LeakyReLU (returns peak LMEM bytes/lane).
+uint32_t emit_leaky_relu_4core(MultiCoreCmdBuffer& cmd_buf, const LeakyReluConfig& cfg);
+
 // Emit 1/2/4-core exact-FP32 STFT power spectrum + Mel filterbank projection.
 void emit_stft_mel_f32_4core(MultiCoreCmdBuffer& cmd_buf, const StftMelF32Config& cfg);
 
@@ -499,6 +764,12 @@ std::vector<float> cpu_ref_chunked_local_rpe_attn(
     float q_scale, float k_scale, float softcap,
     std::vector<float>* out_state_k = nullptr,
     std::vector<float>* out_state_v = nullptr);
+
+std::vector<float> cpu_ref_relpos_self_attn(
+    const float* q, const float* k, const float* v,
+    const float* p_rel, const float* pos_bias_u, const float* pos_bias_v,
+    const float* key_mask, uint32_t S, uint32_t n_heads, uint32_t head_dim,
+    float attn_scale = 0.0f);
 
 std::vector<float> cpu_ref_stft_mel_f32(const float* frames, uint32_t n_frames, uint32_t frame_size_pad,
                                         const float* w_re, const float* w_im, uint32_t n_fft_pad,

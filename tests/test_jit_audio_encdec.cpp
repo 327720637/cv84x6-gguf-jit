@@ -1865,6 +1865,411 @@ TEST_CASE(streaming_conformer_primitives_g2_g3_and_graph_matcher) {
     }
 }
 
+// ============================================================================
+// Audio.cpp Wave 1B Primitives: G2 + G3 + 1/2/4-Core Bit-Exact + NaN Poison
+// ============================================================================
+
+TEST_CASE(relpos_self_attn_g2_g3_multicore) {
+    struct Topo { uint32_t nc; uint32_t cs; };
+    const Topo topos[] = {{1, 0}, {2, 0}, {4, 0}};
+    const uint32_t S = 20, n_heads = 4, head_dim = 64, H = n_heads * head_dim;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(head_dim));
+
+    auto q_f = rand_vec(S * H, 701, -0.5f, 0.5f);
+    auto k_f = rand_vec(S * H, 702, -0.5f, 0.5f);
+    auto v_f = rand_vec(S * H, 703, -0.5f, 0.5f);
+    auto p_f = rand_vec((2u * S - 1u) * H, 704, -0.4f, 0.4f);
+    auto u_f = rand_vec(H, 705, -0.3f, 0.3f);
+    auto vb_f = rand_vec(H, 706, -0.3f, 0.3f);
+
+    auto q_bf = to_bf16(q_f), k_bf = to_bf16(k_f), v_bf = to_bf16(v_f), p_bf = to_bf16(p_f);
+    auto ref = cpu_ref_relpos_self_attn(
+        from_bf16(q_bf).data(), from_bf16(k_bf).data(), from_bf16(v_bf).data(),
+        from_bf16(p_bf).data(), u_f.data(), vb_f.data(), nullptr, S, n_heads, head_dim, scale);
+
+    const auto sp = plan_relpos_self_attn_scratch(S, n_heads, head_dim);
+    std::vector<uint16_t> baseline_bf;
+    for (const auto& tp : topos) {
+        const uint64_t off_q = 0;
+        const uint64_t off_k = align_up(S * H * 2ULL, 4096ULL);
+        const uint64_t off_v = off_k + align_up(S * H * 2ULL, 4096ULL);
+        const uint64_t off_p = off_v + align_up(S * H * 2ULL, 4096ULL);
+        const uint64_t off_khm = off_p + align_up((2u * S - 1u) * H * 2ULL, 4096ULL);
+        const uint64_t off_vhm = off_khm + align_up(sp.kv_bytes, 4096ULL);
+        const uint64_t off_phm = off_vhm + align_up(sp.kv_bytes, 4096ULL);
+        const uint64_t off_out = off_phm + align_up(sp.p_bytes, 4096ULL);
+        const uint64_t act_tot = off_out + align_up(S * H * 2ULL, 4096ULL);
+        const uint64_t off_u = 0, off_vb = align_up(H * 4ULL, 256ULL);
+        const uint64_t w_tot = off_vb + align_up(H * 4ULL, 256ULL);
+        const uint64_t dyn_tot = align_up(std::max<uint64_t>(sp.s_pad, sp.b_kv) * 4ULL, 4096ULL);
+
+        MultiCoreCmdBuffer cmd(tp.nc, tp.cs);
+        cmd.emit_all_cores_barrier(0x18u);
+        RelPosSelfAttnConfig cfg;
+        cfg.S = S; cfg.n_heads = n_heads; cfg.head_dim = head_dim; cfg.attn_scale = scale;
+        cfg.has_pos_bias = true; cfg.has_key_mask = false;
+        cfg.tag_act = 4; cfg.tag_p_rel = 4; cfg.tag_weights = 9; cfg.tag_dynamic = 10;
+        cfg.offset_q = off_q; cfg.offset_k = off_k; cfg.offset_v = off_v; cfg.offset_p_rel = off_p;
+        cfg.offset_k_hm = off_khm; cfg.offset_v_hm = off_vhm; cfg.offset_p_hm = off_phm;
+        cfg.offset_out = off_out; cfg.offset_pos_bias_u = off_u; cfg.offset_pos_bias_v = off_vb;
+        cfg.offset_key_mask = 0; cfg.emit_end_barrier = true; cfg.barrier_msg_id = 0x19u;
+        emit_relpos_self_attn_4core(cmd, cfg);
+        cmd.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+        IsaEmulator emu;
+        emu.alloc_region(4, act_tot, true, true);
+        emu.alloc_region(9, w_tot, false, true);
+        emu.alloc_region(10, dyn_tot, false, true);
+        emu.write_region(4, off_q, q_bf.data(), q_bf.size() * 2u);
+        emu.write_region(4, off_k, k_bf.data(), k_bf.size() * 2u);
+        emu.write_region(4, off_v, v_bf.data(), v_bf.size() * 2u);
+        emu.write_region(4, off_p, p_bf.data(), p_bf.size() * 2u);
+        emu.write_region(9, off_u, u_f.data(), u_f.size() * 4u);
+        emu.write_region(9, off_vb, vb_f.data(), vb_f.size() * 4u);
+        std::vector<float> tail_m(sp.b_kv, 0.0f);
+        const uint32_t valid_tail = S % sp.b_kv;
+        if (valid_tail > 0u) {
+            for (uint32_t j = valid_tail; j < sp.b_kv; ++j) tail_m[j] = -1e9f;
+        }
+        emu.write_region(10, 0, tail_m.data(), tail_m.size() * 4u);
+
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+        std::vector<uint16_t> got_bf(S * H);
+        emu.read_region(4, off_out, got_bf.data(), got_bf.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_bf), ref) >= 0.999);
+        if (baseline_bf.empty()) baseline_bf = got_bf;
+        else ASSERT_TRUE(got_bf == baseline_bf);
+    }
+}
+
+TEST_CASE(row_scale_mask_and_batched_transpose_g2_g3_multicore) {
+    struct Topo { uint32_t nc; uint32_t cs; };
+    const Topo topos[] = {{1, 0}, {2, 0}, {4, 0}};
+    const uint32_t rows = 19, cols = 64;
+    auto in_f = rand_vec(rows * cols, 711);
+    auto mask_f = rand_vec(rows, 712, 0.0f, 1.0f);
+    auto in_bf = to_bf16(in_f);
+    std::vector<float> ref_m(rows * cols);
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (uint32_t c = 0; c < cols; ++c) {
+            ref_m[r * cols + c] = bf16_to_f32(in_bf[r * cols + c]) * mask_f[r];
+        }
+    }
+    const uint32_t B = 6, R = 5, C = 13;
+    auto bt_in = to_bf16(rand_vec(B * R * C, 713));
+    std::vector<uint16_t> ref_bt(B * C * R);
+    for (uint32_t b = 0; b < B; ++b)
+        for (uint32_t r = 0; r < R; ++r)
+            for (uint32_t c = 0; c < C; ++c)
+                ref_bt[(b * C + c) * R + r] = bt_in[(b * R + r) * C + c];
+
+    std::vector<uint16_t> base_m, base_bt;
+    for (const auto& tp : topos) {
+        const uint64_t off_m = 0;
+        const uint64_t off_bt_in = align_up(rows * cols * 2ULL, 4096ULL);
+        const uint64_t off_bt_out = off_bt_in + align_up(B * R * C * 2ULL, 4096ULL);
+        const uint64_t act_tot = off_bt_out + align_up(B * C * R * 2ULL, 4096ULL);
+
+        MultiCoreCmdBuffer cmd(tp.nc, tp.cs);
+        cmd.emit_all_cores_barrier(0x18u);
+        RowScaleMaskConfig rc;
+        rc.rows = rows; rc.cols = cols; rc.tag_in = 4; rc.tag_out = 4; rc.tag_mask = 10;
+        rc.offset_in = off_m; rc.offset_out = off_m; rc.offset_mask = 0;
+        rc.emit_end_barrier = true; rc.barrier_msg_id = 0x19u;
+        emit_row_scale_mask_4core(cmd, rc);
+
+        BatchedTranspose2dBf16Config bc;
+        bc.batch = B; bc.rows = R; bc.cols = C; bc.tag_in = 4; bc.tag_out = 4;
+        bc.offset_in = off_bt_in; bc.offset_out = off_bt_out;
+        bc.emit_end_barrier = true; bc.barrier_msg_id = 0x1Au;
+        emit_batched_transpose_2d_4core(cmd, bc);
+        cmd.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+        IsaEmulator emu;
+        emu.alloc_region(4, act_tot, true, true);
+        emu.alloc_region(10, 4096u, false, true);
+        emu.write_region(4, off_m, in_bf.data(), in_bf.size() * 2u);
+        emu.write_region(4, off_bt_in, bt_in.data(), bt_in.size() * 2u);
+        emu.write_region(10, 0, mask_f.data(), mask_f.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> got_m(rows * cols), got_bt(B * C * R);
+        emu.read_region(4, off_m, got_m.data(), got_m.size() * 2u);
+        emu.read_region(4, off_bt_out, got_bt.data(), got_bt.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(got_m), ref_m) >= 0.9999);
+        ASSERT_TRUE(got_bt == ref_bt);
+        if (base_m.empty()) { base_m = got_m; base_bt = got_bt; }
+        else { ASSERT_TRUE(got_m == base_m); ASSERT_TRUE(got_bt == base_bt); }
+    }
+}
+
+TEST_CASE(channel_affine_wavenet_attnres_g2_g3_multicore) {
+    struct Topo { uint32_t nc; uint32_t cs; };
+    const Topo topos[] = {{1, 0}, {2, 0}, {4, 0}};
+    const uint32_t M = 10, N = 64;
+    auto x_bf = to_bf16(rand_vec(M * N, 721));
+    auto sc_f = rand_vec(N, 722, 0.5f, 1.5f);
+    auto bi_f = rand_vec(N, 723, -0.5f, 0.5f);
+    std::vector<float> ref_ca(M * N);
+    for (uint32_t m = 0; m < M; ++m)
+        for (uint32_t n = 0; n < N; ++n)
+            ref_ca[m * N + n] = bf16_to_f32(x_bf[m * N + n]) * sc_f[n] + bi_f[n];
+
+    auto wn_bf = to_bf16(rand_vec(M * 2u * N, 724));
+    auto wn_g = rand_vec(2u * N, 725, -0.5f, 0.5f);
+    std::vector<float> ref_wn(M * N);
+    for (uint32_t m = 0; m < M; ++m) {
+        for (uint32_t c = 0; c < N; ++c) {
+            const float a = bf16_to_f32(wn_bf[m * 2u * N + c]) + wn_g[c];
+            const float b = bf16_to_f32(wn_bf[m * 2u * N + N + c]) + wn_g[N + c];
+            ref_wn[m * N + c] = std::tanh(a) * (1.0f / (1.0f + std::exp(-b)));
+        }
+    }
+
+    const uint32_t AM = 3, AH = 64, NS = 5, NQ = 11, QI = 4;
+    const uint64_t sc_stride = align_up(AM * NQ * 2ULL, 256ULL);
+    const uint64_t src_stride = align_up(AM * AH * 2ULL, 256ULL);
+    std::vector<std::vector<uint16_t>> ar_scores(NS), ar_sources(NS);
+    for (uint32_t s = 0; s < NS; ++s) {
+        ar_scores[s] = to_bf16(rand_vec(AM * NQ, 730 + s, -1.5f, 1.5f));
+        ar_sources[s] = to_bf16(rand_vec(AM * AH, 740 + s, -1.0f, 1.0f));
+    }
+    std::vector<float> ref_ar(AM * AH, 0.0f);
+    for (uint32_t m = 0; m < AM; ++m) {
+        float mx = -1e30f;
+        std::vector<float> w(NS);
+        for (uint32_t s = 0; s < NS; ++s) { w[s] = bf16_to_f32(ar_scores[s][m * NQ + QI]); mx = std::max(mx, w[s]); }
+        float sum = 0.0f;
+        for (uint32_t s = 0; s < NS; ++s) { w[s] = std::exp(w[s] - mx); sum += w[s]; }
+        for (uint32_t s = 0; s < NS; ++s) w[s] /= sum;
+        for (uint32_t h = 0; h < AH; ++h)
+            for (uint32_t s = 0; s < NS; ++s)
+                ref_ar[m * AH + h] += w[s] * bf16_to_f32(ar_sources[s][m * AH + h]);
+    }
+
+    std::vector<uint16_t> b_ca, b_wn, b_ar;
+    for (const auto& tp : topos) {
+        const uint64_t off_ca = 0;
+        const uint64_t off_wn_in = align_up(M * N * 2ULL, 4096ULL);
+        const uint64_t off_wn_out = off_wn_in + align_up(M * 2u * N * 2ULL, 4096ULL);
+        const uint64_t off_ar_sc = off_wn_out + align_up(M * N * 2ULL, 4096ULL);
+        const uint64_t off_ar_src = off_ar_sc + align_up(NS * sc_stride, 4096ULL);
+        const uint64_t off_ar_out = off_ar_src + align_up(NS * src_stride, 4096ULL);
+        const uint64_t act_tot = off_ar_out + align_up(AM * AH * 2ULL, 4096ULL);
+        const uint64_t off_sc = 0, off_bi = align_up(N * 4ULL, 256ULL), off_wng = off_bi + align_up(N * 4ULL, 256ULL);
+        const uint64_t p_tot = off_wng + align_up(2u * N * 4ULL, 256ULL);
+
+        MultiCoreCmdBuffer cmd(tp.nc, tp.cs);
+        cmd.emit_all_cores_barrier(0x18u);
+        ChannelAffineConfig ca;
+        ca.M = M; ca.N = N; ca.has_scale = true; ca.has_bias = true;
+        ca.tag_in = 4; ca.tag_out = 4; ca.tag_params = 10;
+        ca.offset_in = off_ca; ca.offset_out = off_ca; ca.offset_scale = off_sc; ca.offset_bias = off_bi;
+        ca.emit_end_barrier = true; ca.barrier_msg_id = 0x19u;
+        emit_channel_affine_4core(cmd, ca);
+
+        WaveNetGatedActConfig wn;
+        wn.M = M; wn.C = N; wn.has_cond_bias = true;
+        wn.tag_in = 4; wn.tag_out = 4; wn.tag_cond = 10;
+        wn.offset_in = off_wn_in; wn.offset_out = off_wn_out; wn.offset_cond = off_wng;
+        wn.emit_end_barrier = true; wn.barrier_msg_id = 0x1Au;
+        emit_wavenet_gated_act_4core(cmd, wn);
+
+        AttnResMixConfig ar;
+        ar.M = AM; ar.H = AH; ar.n_sources = NS; ar.n_queries = NQ; ar.query_idx = QI;
+        ar.tag_act = 4; ar.offset_scores_base = off_ar_sc; ar.scores_src_stride = sc_stride;
+        ar.offset_sources_base = off_ar_src; ar.sources_src_stride = src_stride; ar.offset_out = off_ar_out;
+        ar.emit_end_barrier = true; ar.barrier_msg_id = 0x1Bu;
+        emit_attnres_mix_4core(cmd, ar);
+        cmd.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+        IsaEmulator emu;
+        emu.alloc_region(4, act_tot, true, true);
+        emu.alloc_region(10, p_tot, false, true);
+        emu.write_region(4, off_ca, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(4, off_wn_in, wn_bf.data(), wn_bf.size() * 2u);
+        for (uint32_t s = 0; s < NS; ++s) {
+            emu.write_region(4, off_ar_sc + s * sc_stride, ar_scores[s].data(), ar_scores[s].size() * 2u);
+            emu.write_region(4, off_ar_src + s * src_stride, ar_sources[s].data(), ar_sources[s].size() * 2u);
+        }
+        emu.write_region(10, off_sc, sc_f.data(), sc_f.size() * 4u);
+        emu.write_region(10, off_bi, bi_f.data(), bi_f.size() * 4u);
+        emu.write_region(10, off_wng, wn_g.data(), wn_g.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> g_ca(M * N), g_wn(M * N), g_ar(AM * AH);
+        emu.read_region(4, off_ca, g_ca.data(), g_ca.size() * 2u);
+        emu.read_region(4, off_wn_out, g_wn.data(), g_wn.size() * 2u);
+        emu.read_region(4, off_ar_out, g_ar.data(), g_ar.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(g_ca), ref_ca) >= 0.9999);
+        ASSERT_TRUE(cosine_sim(from_bf16(g_wn), ref_wn) >= 0.999);
+        ASSERT_TRUE(cosine_sim(from_bf16(g_ar), ref_ar) >= 0.999);
+        if (b_ca.empty()) { b_ca = g_ca; b_wn = g_wn; b_ar = g_ar; }
+        else { ASSERT_TRUE(g_ca == b_ca); ASSERT_TRUE(g_wn == b_wn); ASSERT_TRUE(g_ar == b_ar); }
+    }
+}
+
+TEST_CASE(lstm_seq_bf16_g2_g3_multicore) {
+    struct Topo { uint32_t nc; uint32_t cs; };
+    const Topo topos[] = {{1, 0}, {2, 0}, {4, 0}};
+    const uint32_t T = 7, H = 64;
+    auto px_bf = to_bf16(rand_vec(T * 4u * H, 751, -0.5f, 0.5f));
+    auto whh_bf = to_bf16(rand_vec(4u * H * H, 752, -0.15f, 0.15f));
+    auto h0_bf = to_bf16(rand_vec(H, 753, -0.3f, 0.3f));
+    auto c0_bf = to_bf16(rand_vec(H, 754, -0.3f, 0.3f));
+    std::vector<float> mask = {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 0.0f, 0.0f};
+
+    for (bool reverse : {false, true}) {
+        // CPU reference
+        std::vector<float> h = from_bf16(h0_bf), c = from_bf16(c0_bf);
+        auto px_f = from_bf16(px_bf), whh_f = from_bf16(whh_bf);
+        std::vector<float> ref_seq(T * H, 0.0f);
+        auto sig = [](float v) { return 1.0f / (1.0f + std::exp(-v)); };
+        for (uint32_t step = 0; step < T; ++step) {
+            const uint32_t t = reverse ? (T - 1u - step) : step;
+            std::vector<float> nh(H), nc(H);
+            for (uint32_t j = 0; j < H; ++j) {
+                float g[4] = {0, 0, 0, 0};
+                for (uint32_t k = 0; k < 4u; ++k) {
+                    float acc = px_f[t * 4u * H + k * H + j];
+                    for (uint32_t i = 0; i < H; ++i) acc += h[i] * whh_f[(k * H + j) * H + i];
+                    g[k] = acc;
+                }
+                const float ig = sig(g[0]), fg = sig(g[1]), cg = std::tanh(g[2]), og = sig(g[3]);
+                float cv = fg * c[j] + ig * cg;
+                float hv = og * std::tanh(cv);
+                const float m = mask[t];
+                nh[j] = m * hv + (1.0f - m) * h[j];
+                nc[j] = m * cv + (1.0f - m) * c[j];
+            }
+            h = nh; c = nc;
+            for (uint32_t j = 0; j < H; ++j) ref_seq[t * H + j] = h[j];
+        }
+
+        std::vector<uint16_t> base_seq, base_h, base_c;
+        for (const auto& tp : topos) {
+            const uint64_t off_px = 0;
+            const uint64_t off_h = align_up(T * 4u * H * 2ULL, 4096ULL);
+            const uint64_t off_c = off_h + 4096ULL;
+            const uint64_t off_out = off_c + 4096ULL;
+            const uint64_t act_tot = off_out + align_up(T * H * 2ULL, 4096ULL);
+            const uint64_t w_tot = align_up(4u * H * H * 2ULL, 4096ULL);
+
+            MultiCoreCmdBuffer cmd(tp.nc, tp.cs);
+            cmd.emit_all_cores_barrier(0x18u);
+            LstmSeqBf16Config lc;
+            lc.T = T; lc.H = H; lc.reverse = reverse;
+            lc.has_valid_mask = true; lc.preserve_inactive_state = true;
+            lc.tag_act = 4; lc.tag_weight = 9; lc.tag_mask = 10;
+            lc.offset_proj_x = off_px; lc.offset_w_hh = 0;
+            lc.offset_h_state = off_h; lc.offset_c_state = off_c;
+            lc.offset_out_seq = off_out; lc.offset_valid_mask = 0;
+            lc.emit_end_barrier = true; lc.barrier_msg_id = 0x19u;
+            emit_lstm_seq_bf16_4core(cmd, lc);
+            cmd.finalize();
+
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+            IsaEmulator emu;
+            emu.alloc_region(4, act_tot, true, true);
+            emu.alloc_region(9, w_tot, false, true);
+            emu.alloc_region(10, 4096u, false, true);
+            emu.write_region(4, off_px, px_bf.data(), px_bf.size() * 2u);
+            emu.write_region(4, off_h, h0_bf.data(), h0_bf.size() * 2u);
+            emu.write_region(4, off_c, c0_bf.data(), c0_bf.size() * 2u);
+            emu.write_region(9, 0, whh_bf.data(), whh_bf.size() * 2u);
+            emu.write_region(10, 0, mask.data(), mask.size() * 4u);
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+            std::vector<uint16_t> g_seq(T * H), g_h(H), g_c(H);
+            emu.read_region(4, off_out, g_seq.data(), g_seq.size() * 2u);
+            emu.read_region(4, off_h, g_h.data(), g_h.size() * 2u);
+            emu.read_region(4, off_c, g_c.data(), g_c.size() * 2u);
+            ASSERT_TRUE(cosine_sim(from_bf16(g_seq), ref_seq) >= 0.999);
+            ASSERT_TRUE(cosine_sim(from_bf16(g_h), h) >= 0.999);
+            ASSERT_TRUE(cosine_sim(from_bf16(g_c), c) >= 0.999);
+            if (base_seq.empty()) { base_seq = g_seq; base_h = g_h; base_c = g_c; }
+            else { ASSERT_TRUE(g_seq == base_seq); ASSERT_TRUE(g_h == base_h); ASSERT_TRUE(g_c == base_c); }
+        }
+    }
+}
+
+TEST_CASE(instance_norm_1d_and_leaky_relu_g2_g3_multicore) {
+    struct Topo { uint32_t nc; uint32_t cs; };
+    const Topo topos[] = {{1, 0}, {2, 0}, {4, 0}};
+    const uint32_t C = 24, T = 48;
+    const float eps = 1e-5f, slope = 0.1f;
+    auto x_bf = to_bf16(rand_vec(C * T, 761, -2.0f, 2.0f));
+    auto gamma = rand_vec(C, 762, 0.5f, 1.5f);
+    auto beta = rand_vec(C, 763, -0.5f, 0.5f);
+
+    std::vector<float> ref_in(C * T), ref_lr(C * T);
+    for (uint32_t c = 0; c < C; ++c) {
+        double mean = 0.0;
+        for (uint32_t t = 0; t < T; ++t) mean += bf16_to_f32(x_bf[c * T + t]);
+        mean /= T;
+        double var = 0.0;
+        for (uint32_t t = 0; t < T; ++t) {
+            const double d = bf16_to_f32(x_bf[c * T + t]) - mean;
+            var += d * d;
+        }
+        var /= T;
+        const float inv_std = 1.0f / std::sqrt(static_cast<float>(var) + eps);
+        for (uint32_t t = 0; t < T; ++t) {
+            const float xv = bf16_to_f32(x_bf[c * T + t]);
+            ref_in[c * T + t] = (xv - static_cast<float>(mean)) * inv_std * gamma[c] + beta[c];
+            ref_lr[c * T + t] = (xv >= 0.0f) ? xv : (xv * slope);
+        }
+    }
+
+    std::vector<uint16_t> b_in, b_lr;
+    for (const auto& tp : topos) {
+        const uint64_t off_in = 0;
+        const uint64_t off_in_out = align_up(C * T * 2ULL, 4096ULL);
+        const uint64_t off_lr_out = off_in_out + align_up(C * T * 2ULL, 4096ULL);
+        const uint64_t act_tot = off_lr_out + align_up(C * T * 2ULL, 4096ULL);
+        const uint64_t off_g = 0, off_b = align_up(C * 4ULL, 256ULL);
+        const uint64_t p_tot = off_b + align_up(C * 4ULL, 256ULL);
+
+        MultiCoreCmdBuffer cmd(tp.nc, tp.cs);
+        cmd.emit_all_cores_barrier(0x18u);
+        InstanceNorm1dAffineConfig ic;
+        ic.C = C; ic.T = T; ic.eps = eps; ic.has_mask = false;
+        ic.tag_in = 4; ic.tag_out = 4; ic.tag_params = 10;
+        ic.offset_in = off_in; ic.offset_out = off_in_out;
+        ic.offset_gamma = off_g; ic.offset_beta = off_b;
+        ic.emit_end_barrier = true; ic.barrier_msg_id = 0x19u;
+        emit_instance_norm_1d_4core(cmd, ic);
+
+        LeakyReluConfig lrc;
+        lrc.M = C; lrc.N = T; lrc.negative_slope = slope;
+        lrc.tag_in = 4; lrc.tag_out = 4;
+        lrc.offset_in = off_in; lrc.offset_out = off_lr_out;
+        lrc.emit_end_barrier = true; lrc.barrier_msg_id = 0x1Au;
+        emit_leaky_relu_4core(cmd, lrc);
+        cmd.finalize();
+
+        ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+        IsaEmulator emu;
+        emu.alloc_region(4, act_tot, true, true);
+        emu.alloc_region(10, p_tot, false, true);
+        emu.write_region(4, off_in, x_bf.data(), x_bf.size() * 2u);
+        emu.write_region(10, off_g, gamma.data(), gamma.size() * 4u);
+        emu.write_region(10, off_b, beta.data(), beta.size() * 4u);
+        ASSERT_TRUE(emu.execute(cmd, true).ok);
+
+        std::vector<uint16_t> g_in(C * T), g_lr(C * T);
+        emu.read_region(4, off_in_out, g_in.data(), g_in.size() * 2u);
+        emu.read_region(4, off_lr_out, g_lr.data(), g_lr.size() * 2u);
+        ASSERT_TRUE(cosine_sim(from_bf16(g_in), ref_in) >= 0.999);
+        ASSERT_TRUE(cosine_sim(from_bf16(g_lr), ref_lr) >= 0.9999);
+        if (b_in.empty()) { b_in = g_in; b_lr = g_lr; }
+        else { ASSERT_TRUE(g_in == b_in); ASSERT_TRUE(g_lr == b_lr); }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_audio_encdec");
 }

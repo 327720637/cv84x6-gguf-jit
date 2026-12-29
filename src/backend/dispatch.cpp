@@ -21,6 +21,7 @@
 #include "vision.hpp"
 #include "whisper.hpp"
 #include "conformer.hpp"
+#include "audio_npu_ops.hpp"
 #endif
 
 #include <algorithm>
@@ -594,6 +595,8 @@ Result GraphDispatch::try_audio_encoder() const {
             return GGML_STATUS_FAILED;
         }
     }
+    ggml_status af_st = GGML_STATUS_SUCCESS;
+    if (try_execute_audio_fused_graph(ctx, cgraph, af_st)) return af_st;
     return std::nullopt;
 }
 

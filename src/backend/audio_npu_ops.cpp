@@ -4,6 +4,9 @@
 
 #include "buffer.hpp"
 #include "common.hpp"
+#include "conformer.hpp"
+#include "conformer_state.hpp"
+#include "context.hpp"
 #include "conversion.hpp"
 #include "device.hpp"
 #include "fallback_view.hpp"
@@ -11,14 +14,20 @@
 #include "tensor.hpp"
 #include "weights.hpp"
 #include "workers.hpp"
+#include "cv84x6/jit_audio_encdec.hpp"
+#include "cv84x6/jit_diffusion_2d.hpp"
 #include "cv84x6/jit_matmul.hpp"
+#include "cv84x6/jit_moe.hpp"
+#include "cv84x6/jit_ops.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <deque>
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace cv84x6::backend {
@@ -929,6 +938,6353 @@ bool try_execute_float_linear_npu(const ggml_tensor* node) {
     if (direct_d) dv.commit_write();
     else store_f32_to_tensor(node, out_own);
     return true;
+}
+
+// ============================================================================
+// Phase 2A: Pure-Topology 1-Launch Audio Causal Decoder
+//   Accelerates Qwen3-TTS Talker (28L) + CodePredictor (5L) [Prefill & Decode]
+//   and IndexTTS-2.5 GPT-2 (24L, B=3 beam Decode & B=1 Prefill) in 1 launch/step.
+// ============================================================================
+namespace {
+
+inline int32_t ac_op_i32(const ggml_tensor* t, int idx) noexcept {
+    int32_t v = 0;
+    std::memcpy(&v, reinterpret_cast<const uint8_t*>(t->op_params) + static_cast<size_t>(idx) * sizeof(int32_t),
+                sizeof(int32_t));
+    return v;
+}
+
+inline float ac_op_f32(const ggml_tensor* t, int idx) noexcept {
+    float v = 0.0f;
+    std::memcpy(&v, reinterpret_cast<const uint8_t*>(t->op_params) + static_cast<size_t>(idx) * sizeof(float),
+                sizeof(float));
+    return v;
+}
+
+const ggml_tensor* ac_strip_views(const ggml_tensor* t, bool strip_cont = false) noexcept {
+    while (t) {
+        if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW ||
+            t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE) {
+            if (t->src[0]) {
+                t = t->src[0];
+                continue;
+            }
+            if (t->view_src) {
+                t = t->view_src;
+                continue;
+            }
+        }
+        if (strip_cont && (t->op == GGML_OP_CONT || t->op == GGML_OP_CPY) && t->src[0]) {
+            t = t->src[0];
+            continue;
+        }
+        break;
+    }
+    return t;
+}
+
+const ggml_tensor* ac_strip_reshape_cont(const ggml_tensor* t) noexcept {
+    while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_CONT) && t->src[0]) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+bool ac_is_leaf(const ggml_tensor* t) noexcept {
+    return t && t->op == GGML_OP_NONE;
+}
+
+const ggml_tensor* ac_extract_1d_leaf(const ggml_tensor* t) noexcept {
+    if (!t) return nullptr;
+    const ggml_tensor* u = t;
+    if (u->op == GGML_OP_REPEAT && u->src[0]) u = u->src[0];
+    u = ac_strip_views(u, true);
+    return ac_is_leaf(u) ? u : nullptr;
+}
+
+bool ac_match_unary(const ggml_tensor* n, ggml_unary_op uop, const ggml_tensor*& out_in) noexcept {
+    if (!n) return false;
+    n = ac_strip_reshape_cont(n);
+    if (!n || n->op != GGML_OP_UNARY || !n->src[0]) return false;
+    if (ggml_get_unary_op(n) != uop) return false;
+    out_in = n->src[0];
+    return true;
+}
+
+// Match RMSNorm or LayerNorm: [ADD(]MUL(RMS_NORM|NORM(x), w)[, b)]
+bool ac_match_norm(const ggml_tensor* node, const ggml_tensor*& out_x,
+                   const ggml_tensor*& out_w, const ggml_tensor*& out_b,
+                   float& out_eps, bool& out_is_layernorm) noexcept {
+    out_x = out_w = out_b = nullptr;
+    out_eps = 1e-6f;
+    out_is_layernorm = false;
+    if (!node) return false;
+    const ggml_tensor* cur = ac_strip_reshape_cont(node);
+    if (cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        if (const ggml_tensor* b1 = ac_extract_1d_leaf(cur->src[1])) {
+            out_b = b1;
+            cur = ac_strip_reshape_cont(cur->src[0]);
+        } else if (const ggml_tensor* b0 = ac_extract_1d_leaf(cur->src[0])) {
+            out_b = b0;
+            cur = ac_strip_reshape_cont(cur->src[1]);
+        } else {
+            return false;
+        }
+    }
+    if (!cur || cur->op != GGML_OP_MUL || !cur->src[0] || !cur->src[1]) return false;
+    const ggml_tensor* norm_n = nullptr;
+    if (const ggml_tensor* w1 = ac_extract_1d_leaf(cur->src[1])) {
+        out_w = w1;
+        norm_n = ac_strip_reshape_cont(cur->src[0]);
+    } else if (const ggml_tensor* w0 = ac_extract_1d_leaf(cur->src[0])) {
+        out_w = w0;
+        norm_n = ac_strip_reshape_cont(cur->src[1]);
+    } else {
+        return false;
+    }
+    if (!norm_n || !norm_n->src[0]) return false;
+    if (norm_n->op == GGML_OP_RMS_NORM) {
+        out_is_layernorm = false;
+    } else if (norm_n->op == GGML_OP_NORM) {
+        out_is_layernorm = true;
+    } else {
+        return false;
+    }
+    out_eps = ac_op_f32(norm_n, 0);
+    out_x = ac_strip_reshape_cont(norm_n->src[0]);
+    return out_x != nullptr;
+}
+
+bool ac_match_linear(const ggml_tensor* node, const ggml_tensor*& out_x,
+                     const ggml_tensor*& out_w, const ggml_tensor*& out_b) noexcept {
+    out_x = out_w = out_b = nullptr;
+    if (!node) return false;
+    const ggml_tensor* cur = ac_strip_reshape_cont(node);
+    if (cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        const ggml_tensor* b1 = ac_extract_1d_leaf(cur->src[1]);
+        const ggml_tensor* b0 = ac_extract_1d_leaf(cur->src[0]);
+        if (b1 && ac_strip_reshape_cont(cur->src[0])->op == GGML_OP_MUL_MAT) {
+            out_b = b1;
+            cur = ac_strip_reshape_cont(cur->src[0]);
+        } else if (b0 && ac_strip_reshape_cont(cur->src[1])->op == GGML_OP_MUL_MAT) {
+            out_b = b0;
+            cur = ac_strip_reshape_cont(cur->src[1]);
+        } else {
+            return false;
+        }
+    }
+    if (!cur || cur->op != GGML_OP_MUL_MAT || !cur->src[0] || !cur->src[1]) return false;
+    const ggml_tensor* w = ac_strip_reshape_cont(cur->src[0]);
+    if (!ac_is_leaf(w) || w->ne[2] != 1 || w->ne[3] != 1) return false;
+    out_w = w;
+    out_x = ac_strip_reshape_cont(cur->src[1]);
+    return out_x != nullptr;
+}
+
+struct MatchedAudioCausalLayer {
+    const ggml_tensor* attn_norm_w = nullptr;
+    const ggml_tensor* attn_norm_b = nullptr;
+    float attn_norm_eps = 1e-6f;
+    bool attn_is_ln = false;
+
+    const ggml_tensor* qkv_w = nullptr;
+    const ggml_tensor* qkv_b = nullptr;
+    const ggml_tensor* q_w = nullptr;
+    const ggml_tensor* q_b = nullptr;
+    const ggml_tensor* k_w = nullptr;
+    const ggml_tensor* k_b = nullptr;
+    const ggml_tensor* v_w = nullptr;
+    const ggml_tensor* v_b = nullptr;
+    const ggml_tensor* o_w = nullptr;
+    const ggml_tensor* o_b = nullptr;
+
+    const ggml_tensor* q_norm_w = nullptr;
+    const ggml_tensor* k_norm_w = nullptr;
+    float qk_norm_eps = 1e-6f;
+    bool has_rope = false;
+    RopeOpSpec rope;
+    float attn_scale = 0.0f;
+
+    // Static KV cache (decode mode via SET_ROWS)
+    const ggml_tensor* cache_k = nullptr;
+    const ggml_tensor* cache_v = nullptr;
+    // Prefill K/V post-RoPE graph nodes (for exporting K/V outputs or CPY destinations)
+    const ggml_tensor* k_post_node = nullptr;
+    const ggml_tensor* v_post_node = nullptr;
+    const ggml_tensor* k_export_dst = nullptr; // Either output tensor or CPY target view
+    const ggml_tensor* v_export_dst = nullptr;
+    const ggml_tensor* k_cpy_cache_base = nullptr; // Underlying cache_k if CPY into static cache view
+    const ggml_tensor* v_cpy_cache_base = nullptr;
+
+    const ggml_tensor* ffn_norm_w = nullptr;
+    const ggml_tensor* ffn_norm_b = nullptr;
+    float ffn_norm_eps = 1e-6f;
+    bool ffn_is_ln = false;
+    bool is_swiglu = true;
+    bool gelu_erf = false;
+    const ggml_tensor* gate_w = nullptr;
+    const ggml_tensor* gate_b = nullptr;
+    const ggml_tensor* up_w = nullptr;
+    const ggml_tensor* up_b = nullptr;
+    const ggml_tensor* down_w = nullptr;
+    const ggml_tensor* down_b = nullptr;
+    uint32_t ffn_size = 0;
+};
+
+struct MatchedAudioCausalGraph {
+    const ggml_tensor* input_emb = nullptr;       // Direct [H_in, M, B] F32 input
+    // Or token + pos embedding lookup: ADD(GET_ROWS(tok_emb, tok_ids), GET_ROWS(pos_emb, pos_ids))
+    const ggml_tensor* tok_emb_w = nullptr;
+    const ggml_tensor* tok_ids = nullptr;
+    const ggml_tensor* pos_emb_w = nullptr;
+    const ggml_tensor* pos_ids = nullptr;
+    // Optional input projection (e.g. CodePredictor small_to_mtp_projection 2048->1024)
+    const ggml_tensor* inp_proj_w = nullptr;
+    const ggml_tensor* inp_proj_b = nullptr;
+
+    const ggml_tensor* rope_positions = nullptr;
+    const ggml_tensor* cache_slots = nullptr;
+    const ggml_tensor* attention_mask = nullptr;
+
+    std::vector<MatchedAudioCausalLayer> layers;
+
+    const ggml_tensor* final_norm_w = nullptr;
+    const ggml_tensor* final_norm_b = nullptr;
+    float final_norm_eps = 1e-6f;
+    bool final_is_ln = false;
+    // Optional second final LayerNorm (IndexTTS-2.5 gpt.ln_f -> final_norm)
+    const ggml_tensor* final2_norm_w = nullptr;
+    const ggml_tensor* final2_norm_b = nullptr;
+    float final2_norm_eps = 1e-5f;
+    bool final2_is_ln = false;
+
+    const ggml_tensor* lm_head_w = nullptr;
+    const ggml_tensor* lm_head_b = nullptr;
+
+    const ggml_tensor* logits_out = nullptr;
+    const ggml_tensor* hidden_out = nullptr; // Optional second output (last_hidden)
+    bool slice_last_step = false;            // True if logits/hidden sliced to step M-1
+
+    bool is_static_cache = false;            // True if layers use SET_ROWS on persistent cache_k/v
+    uint32_t B = 1;
+    uint32_t M_seq = 1;                      // Sequence length per batch item
+    uint32_t H = 0;
+    uint32_t H_in = 0;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t vocab = 0;
+    uint32_t cache_steps = 0;
+    uint64_t slab_hash = 0;
+};
+
+bool match_audio_causal_decoder_graph(const ggml_cgraph* cgraph, MatchedAudioCausalGraph& out,
+                                      bool /*debug_log*/ = false) {
+    out = MatchedAudioCausalGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 40) return false;
+
+    // 1. Locate logits anchor: scan backward from n_nodes-1 for last Linear whose input is Norm (or Slice of Norm)
+    const ggml_tensor* logits_node = nullptr;
+    const ggml_tensor* lm_in = nullptr;
+    const ggml_tensor* lm_w = nullptr;
+    const ggml_tensor* lm_b = nullptr;
+
+    for (int i = n_nodes - 1; i >= std::max(0, n_nodes - 160); --i) {
+        const ggml_tensor* n = ggml_graph_node(cg, i);
+        if (!n) continue;
+        if (n->op != GGML_OP_MUL_MAT && n->op != GGML_OP_ADD && n->op != GGML_OP_RESHAPE) continue;
+        const ggml_tensor* cand_in = nullptr;
+        const ggml_tensor* cand_w = nullptr;
+        const ggml_tensor* cand_b = nullptr;
+        if (!ac_match_linear(n, cand_in, cand_w, cand_b)) continue;
+        // Must have GGML_TENSOR_FLAG_OUTPUT or be the very last node
+        const bool is_out = (i == n_nodes - 1) || ((n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
+        if (!is_out) continue;
+        // Check if cand_in (unwrapping optional Slice/View/Cont) is RMS_NORM or NORM
+        const ggml_tensor* probe = ac_strip_views(cand_in, true);
+        const ggml_tensor* nx = nullptr;
+        const ggml_tensor* nw = nullptr;
+        const ggml_tensor* nb = nullptr;
+        float neps = 0.0f;
+        bool nis_ln = false;
+        if (ac_match_norm(probe, nx, nw, nb, neps, nis_ln)) {
+            logits_node = n;
+            lm_in = cand_in;
+            lm_w = cand_w;
+            lm_b = cand_b;
+            break;
+        }
+    }
+    if (!logits_node || !lm_w || !lm_in) {
+        return false;
+    }
+
+    out.logits_out = logits_node;
+    out.lm_head_w = lm_w;
+    out.lm_head_b = lm_b;
+    out.vocab = static_cast<uint32_t>(lm_w->ne[1]);
+    out.H = static_cast<uint32_t>(lm_w->ne[0]);
+    if (out.H < 128u || (out.H % 16u) != 0 || out.vocab == 0) return false;
+
+    // Check if lm_in (or a view on lm_in's chain) is marked as hidden_out
+    const ggml_tensor* cur = lm_in;
+    auto check_hidden_out = [&](const ggml_tensor* t) {
+        if (t && (t->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 &&
+            t->ne[0] == static_cast<int64_t>(out.H)) {
+            out.hidden_out = t;
+        }
+    };
+    check_hidden_out(cur);
+    // Unwrap optional final slice (LastStep mode: VIEW with view_offs > 0 or ne[1] == 1)
+    {
+        const ggml_tensor* u = cur;
+        while (u && (u->op == GGML_OP_RESHAPE || u->op == GGML_OP_CONT || u->op == GGML_OP_VIEW)) {
+            check_hidden_out(u);
+            if (u->op == GGML_OP_VIEW) {
+                const ggml_tensor* src = u->src[0] ? u->src[0] : u->view_src;
+                if (src && u->ne[1] == 1 && src->ne[1] > 1) {
+                    out.slice_last_step = true;
+                }
+                u = src;
+            } else {
+                u = u->src[0];
+            }
+        }
+        cur = u;
+        check_hidden_out(cur);
+    }
+
+    // Match Final Norm (and optional double Final LayerNorm for IndexTTS-2.5)
+    const ggml_tensor* norm_x = nullptr;
+    if (!ac_match_norm(cur, norm_x, out.final_norm_w, out.final_norm_b, out.final_norm_eps, out.final_is_ln)) {
+        return false;
+    }
+    check_hidden_out(norm_x);
+    {
+        const ggml_tensor* prev_x = nullptr;
+        const ggml_tensor* prev_w = nullptr;
+        const ggml_tensor* prev_b = nullptr;
+        float prev_eps = 0.0f;
+        bool prev_is_ln = false;
+        if (ac_match_norm(norm_x, prev_x, prev_w, prev_b, prev_eps, prev_is_ln)) {
+            // Double final norm: first applied is prev (final_norm), second applied is cur (final2_norm)
+            out.final2_norm_w = out.final_norm_w;
+            out.final2_norm_b = out.final_norm_b;
+            out.final2_norm_eps = out.final_norm_eps;
+            out.final2_is_ln = out.final_is_ln;
+            out.final_norm_w = prev_w;
+            out.final_norm_b = prev_b;
+            out.final_norm_eps = prev_eps;
+            out.final_is_ln = prev_is_ln;
+            norm_x = prev_x;
+        }
+    }
+
+    // Also scan nodes near logits_node for any hidden_output view of cur/norm_x
+    if (!out.hidden_out) {
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor* n = ggml_graph_node(cg, i);
+            if (!n || n == logits_node) continue;
+            if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) continue;
+            if (n->ne[0] != static_cast<int64_t>(out.H)) continue;
+            if (ac_strip_views(n, true) == ac_strip_views(cur, true)) {
+                out.hidden_out = n;
+                break;
+            }
+        }
+    }
+
+    // Determine B and M_seq from norm_x ([H, M_seq, B] in GGML)
+    if (!norm_x || norm_x->ne[0] != static_cast<int64_t>(out.H)) return false;
+    out.M_seq = static_cast<uint32_t>(std::max<int64_t>(1, norm_x->ne[1]));
+    out.B = static_cast<uint32_t>(std::max<int64_t>(1, norm_x->ne[2]));
+    if (out.B > GqaAttentionConfig::kMaxTagStreams) return false;
+    if (out.M_seq > 1 && out.B > 1) return false;
+
+    // 2. Walk transformer decoder layers backward
+    std::vector<MatchedAudioCausalLayer> rev_layers;
+    rev_layers.reserve(32u);
+
+    auto match_one_layer = [&](const ggml_tensor* layer_out, const ggml_tensor*& out_prev_x,
+                               MatchedAudioCausalLayer& ly) -> bool {
+        const ggml_tensor* add2 = ac_strip_reshape_cont(layer_out);
+        if (!add2 || add2->op != GGML_OP_ADD || !add2->src[0] || !add2->src[1]) return false;
+
+        auto match_ffn = [&](const ggml_tensor* br, const ggml_tensor* exp_in) -> bool {
+            const ggml_tensor* mid = nullptr;
+            if (!ac_match_linear(br, mid, ly.down_w, ly.down_b)) return false;
+            mid = ac_strip_reshape_cont(mid);
+            const ggml_tensor* ffn_ln_out = nullptr;
+            if (mid->op == GGML_OP_GLU && mid->src[0] && mid->src[1]) {
+                // Fused split SwiGLU: ggml_swiglu_split(gate_lin, up_lin)
+                ly.is_swiglu = true;
+                const ggml_tensor* gx = nullptr;
+                const ggml_tensor* ux = nullptr;
+                if (!ac_match_linear(mid->src[0], gx, ly.gate_w, ly.gate_b)) return false;
+                if (!ac_match_linear(mid->src[1], ux, ly.up_w, ly.up_b)) return false;
+                if (ac_strip_reshape_cont(gx) != ac_strip_reshape_cont(ux)) return false;
+                ffn_ln_out = gx;
+                ly.ffn_size = static_cast<uint32_t>(ly.gate_w->ne[1]);
+            } else if (mid->op == GGML_OP_MUL && mid->src[0] && mid->src[1]) {
+                // SwiGLU: MUL(SILU(Linear(gate)), Linear(up))
+                ly.is_swiglu = true;
+                const ggml_tensor* gate_lin = nullptr;
+                const ggml_tensor* up_lin = nullptr;
+                if (ac_match_unary(mid->src[0], GGML_UNARY_OP_SILU, gate_lin)) {
+                    up_lin = mid->src[1];
+                } else if (ac_match_unary(mid->src[1], GGML_UNARY_OP_SILU, gate_lin)) {
+                    up_lin = mid->src[0];
+                } else {
+                    return false;
+                }
+                const ggml_tensor* gx = nullptr;
+                const ggml_tensor* ux = nullptr;
+                if (!ac_match_linear(gate_lin, gx, ly.gate_w, ly.gate_b)) return false;
+                if (!ac_match_linear(up_lin, ux, ly.up_w, ly.up_b)) return false;
+                if (ac_strip_reshape_cont(gx) != ac_strip_reshape_cont(ux)) return false;
+                ffn_ln_out = gx;
+                ly.ffn_size = static_cast<uint32_t>(ly.gate_w->ne[1]);
+            } else {
+                // Standard 2-linear GELU FFN: GELU/GELU_ERF(Linear(fc1))
+                ly.is_swiglu = false;
+                const ggml_tensor* fc1_out = nullptr;
+                if (ac_match_unary(mid, GGML_UNARY_OP_GELU, fc1_out)) {
+                    ly.gelu_erf = false;
+                } else if (ac_match_unary(mid, GGML_UNARY_OP_GELU_ERF, fc1_out)) {
+                    ly.gelu_erf = true;
+                } else {
+                    return false;
+                }
+                if (!ac_match_linear(fc1_out, ffn_ln_out, ly.up_w, ly.up_b)) return false;
+                ly.ffn_size = static_cast<uint32_t>(ly.up_w->ne[1]);
+            }
+            if (ly.ffn_size == 0 || (ly.ffn_size % 16u) != 0) return false;
+            const ggml_tensor* x_in = nullptr;
+            if (!ac_match_norm(ffn_ln_out, x_in, ly.ffn_norm_w, ly.ffn_norm_b,
+                               ly.ffn_norm_eps, ly.ffn_is_ln)) {
+                return false;
+            }
+            return ac_strip_reshape_cont(x_in) == ac_strip_reshape_cont(exp_in);
+        };
+
+        const ggml_tensor* post_attn = nullptr;
+        if (match_ffn(add2->src[1], add2->src[0])) {
+            post_attn = add2->src[0];
+        } else if (match_ffn(add2->src[0], add2->src[1])) {
+            post_attn = add2->src[1];
+        } else {
+            return false;
+        }
+
+        // Attention residual ADD(layer_in, attn_branch)
+        const ggml_tensor* add1 = ac_strip_reshape_cont(post_attn);
+        if (!add1 || add1->op != GGML_OP_ADD || !add1->src[0] || !add1->src[1]) return false;
+
+        auto match_attn = [&](const ggml_tensor* br, const ggml_tensor* exp_in) -> bool {
+            const ggml_tensor* ctx_in = nullptr;
+            if (!ac_match_linear(br, ctx_in, ly.o_w, ly.o_b)) return false;
+            const ggml_tensor* ctx_n = ac_strip_views(ctx_in, true);
+            if (!ctx_n) return false;
+
+            const ggml_tensor* q_src = nullptr;
+            const ggml_tensor* k_src = nullptr;
+            const ggml_tensor* v_src = nullptr;
+            const ggml_tensor* mask_src = nullptr;
+            uint32_t n_heads = 0;
+            uint32_t n_kv_heads = 0;
+            uint32_t head_dim = 0;
+
+            if (ctx_n->op == GGML_OP_FLASH_ATTN_EXT && ctx_n->src[0] && ctx_n->src[1] && ctx_n->src[2]) {
+                q_src = ctx_n->src[0];
+                k_src = ctx_n->src[1];
+                v_src = ctx_n->src[2];
+                mask_src = ctx_n->src[3];
+                ly.attn_scale = ac_op_f32(ctx_n, 0);
+                head_dim = static_cast<uint32_t>(q_src->ne[0]);
+                n_heads = static_cast<uint32_t>(q_src->ne[2]);
+                n_kv_heads = static_cast<uint32_t>(k_src->ne[2]);
+            } else if (ctx_n->op == GGML_OP_MUL_MAT && ctx_n->src[0] && ctx_n->src[1]) {
+                // Manual prefill causal attention: MUL_MAT(v_rep, SOFT_MAX([DIAG_MASK_INF(SCALE(]MUL_MAT(k_rep, q)[))]))
+                const ggml_tensor* sm = ac_strip_views(ctx_n->src[1], true);
+                const ggml_tensor* v_cand = ctx_n->src[0];
+                if (!sm || sm->op != GGML_OP_SOFT_MAX) {
+                    sm = ac_strip_views(ctx_n->src[0], true);
+                    v_cand = ctx_n->src[1];
+                }
+                if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
+                ly.attn_scale = ac_op_f32(sm, 0);
+                mask_src = sm->src[1];
+                v_src = v_cand;
+
+                const ggml_tensor* sc = ac_strip_views(sm->src[0], true);
+#ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
+                if (sc && sc->op == GGML_OP_DIAG_MASK_INF && sc->src[0]) {
+                    sc = ac_strip_views(sc->src[0], true);
+                }
+#endif
+                if (sc && sc->op == GGML_OP_SCALE && sc->src[0]) {
+                    const float sf = ac_op_f32(sc, 0);
+                    if (sf > 0.0f) ly.attn_scale = sf;
+                    sc = ac_strip_views(sc->src[0], true);
+                }
+                if (!sc || sc->op != GGML_OP_MUL_MAT || !sc->src[0] || !sc->src[1]) return false;
+                k_src = sc->src[0];
+                q_src = sc->src[1];
+                head_dim = static_cast<uint32_t>(q_src->ne[0]);
+                n_heads = static_cast<uint32_t>(q_src->ne[2]);
+
+                // Unwrap repeat_kv_heads if GQA repeated K/V via GGML_OP_REPEAT
+                auto unwrap_repeat_kv = [](const ggml_tensor* t) -> const ggml_tensor* {
+                    const ggml_tensor* u = ac_strip_views(t, true);
+                    if (u && u->op == GGML_OP_REPEAT && u->src[0]) {
+                        return ac_strip_views(u->src[0], true);
+                    }
+                    return u;
+                };
+                k_src = unwrap_repeat_kv(k_src);
+                v_src = unwrap_repeat_kv(v_src);
+                n_kv_heads = static_cast<uint32_t>(k_src->ne[1]);
+                // Check k_src shape: either [D, n_kv_heads, S, B] or [D, S, n_kv_heads, B]
+                if (k_src->ne[1] == static_cast<int64_t>(out.M_seq) &&
+                    k_src->ne[2] != static_cast<int64_t>(out.M_seq)) {
+                    n_kv_heads = static_cast<uint32_t>(k_src->ne[2]);
+                }
+            } else {
+                return false;
+            }
+
+            if (head_dim == 0 || (head_dim % 32u) != 0 || n_heads == 0 || n_kv_heads == 0 ||
+                (n_heads % n_kv_heads) != 0) {
+                return false;
+            }
+            if (out.n_heads == 0) {
+                out.n_heads = n_heads;
+                out.n_kv_heads = n_kv_heads;
+                out.head_dim = head_dim;
+            } else if (out.n_heads != n_heads || out.n_kv_heads != n_kv_heads || out.head_dim != head_dim) {
+                return false;
+            }
+
+            if (mask_src) {
+                if (!out.attention_mask) out.attention_mask = mask_src;
+                else if (out.attention_mask != mask_src) return false;
+            }
+
+            // Check if k_src / v_src come from GGML_OP_SET_ROWS (static KV cache decode)
+            const ggml_tensor* k_cur = ac_strip_views(k_src, true);
+            const ggml_tensor* v_cur = ac_strip_views(v_src, true);
+            if (k_cur && k_cur->op == GGML_OP_SET_ROWS && k_cur->src[0] && k_cur->src[1] && k_cur->src[2] &&
+                v_cur && v_cur->op == GGML_OP_SET_ROWS && v_cur->src[0] && v_cur->src[1] && v_cur->src[2]) {
+                out.is_static_cache = true;
+                ly.cache_k = ac_strip_views(k_cur->src[2], false);
+                ly.cache_v = ac_strip_views(v_cur->src[2], false);
+                const ggml_tensor* slots = k_cur->src[1];
+                if (!out.cache_slots) out.cache_slots = slots;
+                else if (out.cache_slots != slots) return false;
+                if (!ly.cache_k || !ly.cache_v || !ac_is_leaf(ly.cache_k) || !ac_is_leaf(ly.cache_v)) {
+                    return false;
+                }
+                const uint32_t cs = static_cast<uint32_t>(ly.cache_k->ne[2]);
+                if (out.cache_steps == 0) out.cache_steps = cs;
+                else if (out.cache_steps != cs) return false;
+                k_cur = ac_strip_views(k_cur->src[0], true);
+                v_cur = ac_strip_views(v_cur->src[0], true);
+            } else {
+                if (out.is_static_cache) return false;
+            }
+
+            // Save post-RoPE k/v nodes for prefill export matching
+            ly.k_post_node = k_cur;
+            ly.v_post_node = v_cur;
+
+            // Optional RoPE on Q and K
+            const ggml_tensor* q_cur = ac_strip_views(q_src, true);
+            if (q_cur && q_cur->op == GGML_OP_ROPE && q_cur->src[0] && q_cur->src[1] &&
+                k_cur && k_cur->op == GGML_OP_ROPE && k_cur->src[0] && k_cur->src[1]) {
+                ly.has_rope = true;
+                ly.rope.n_dims = ac_op_i32(q_cur, 1);
+                ly.rope.mode = ac_op_i32(q_cur, 2);
+                ly.rope.no_trunc = ac_op_i32(q_cur, 3);
+                ly.rope.n_ctx_orig = ac_op_i32(q_cur, 4);
+                ly.rope.freq_base = ac_op_f32(q_cur, 5);
+                ly.rope.freq_scale = ac_op_f32(q_cur, 6);
+                ly.rope.ext_factor = ac_op_f32(q_cur, 7);
+                ly.rope.attn_factor = ac_op_f32(q_cur, 8);
+                ly.rope.beta_fast = ac_op_f32(q_cur, 9);
+                ly.rope.beta_slow = ac_op_f32(q_cur, 10);
+                for (int si = 0; si < 4; ++si) ly.rope.sections[si] = ac_op_i32(q_cur, 11 + si);
+                ly.rope.pos = q_cur->src[1];
+                ly.rope.freq_factors = q_cur->src[2];
+                if (!out.rope_positions) out.rope_positions = q_cur->src[1];
+                else if (out.rope_positions != q_cur->src[1]) return false;
+                q_cur = ac_strip_views(q_cur->src[0], true);
+                k_cur = ac_strip_views(k_cur->src[0], true);
+            }
+
+            // Optional per-head QK-RMSNorm
+            {
+                const ggml_tensor* qnx = nullptr;
+                const ggml_tensor* qnw = nullptr;
+                const ggml_tensor* qnb = nullptr;
+                float qneps = 1e-6f;
+                bool qnis_ln = false;
+                if (ac_match_norm(q_cur, qnx, qnw, qnb, qneps, qnis_ln) && !qnis_ln && !qnb) {
+                    const ggml_tensor* knx = nullptr;
+                    const ggml_tensor* knw = nullptr;
+                    const ggml_tensor* knb = nullptr;
+                    float kneps = 1e-6f;
+                    bool knis_ln = false;
+                    if (!ac_match_norm(k_cur, knx, knw, knb, kneps, knis_ln) || knis_ln || knb) {
+                        return false;
+                    }
+                    ly.q_norm_w = qnw;
+                    ly.k_norm_w = knw;
+                    ly.qk_norm_eps = qneps;
+                    q_cur = ac_strip_views(qnx, true);
+                    k_cur = ac_strip_views(knx, true);
+                }
+            }
+
+            // Trace Q, K, V back to either fused QKV Linear or 3 separate Linears
+            const ggml_tensor* q_lin = ac_strip_views(q_cur, true);
+            const ggml_tensor* k_lin = ac_strip_views(k_cur, true);
+            const ggml_tensor* v_lin = ac_strip_views(v_cur, true);
+            const ggml_tensor* attn_ln_out = nullptr;
+            if (q_lin == k_lin && q_lin == v_lin) {
+                if (!ac_match_linear(q_lin, attn_ln_out, ly.qkv_w, ly.qkv_b)) return false;
+            } else {
+                const ggml_tensor* kx = nullptr;
+                const ggml_tensor* vx = nullptr;
+                if (!ac_match_linear(q_lin, attn_ln_out, ly.q_w, ly.q_b)) return false;
+                if (!ac_match_linear(k_lin, kx, ly.k_w, ly.k_b)) return false;
+                if (!ac_match_linear(v_lin, vx, ly.v_w, ly.v_b)) return false;
+                if (ac_strip_reshape_cont(kx) != ac_strip_reshape_cont(attn_ln_out) ||
+                    ac_strip_reshape_cont(vx) != ac_strip_reshape_cont(attn_ln_out)) {
+                    return false;
+                }
+            }
+
+            const ggml_tensor* x_in = nullptr;
+            if (!ac_match_norm(attn_ln_out, x_in, ly.attn_norm_w, ly.attn_norm_b,
+                               ly.attn_norm_eps, ly.attn_is_ln)) {
+                return false;
+            }
+            return ac_strip_reshape_cont(x_in) == ac_strip_reshape_cont(exp_in);
+        };
+
+        if (match_attn(add1->src[1], add1->src[0])) {
+            out_prev_x = add1->src[0];
+            return true;
+        }
+        if (match_attn(add1->src[0], add1->src[1])) {
+            out_prev_x = add1->src[1];
+            return true;
+        }
+        return false;
+    };
+
+    const ggml_tensor* cursor = norm_x;
+    while (cursor) {
+        MatchedAudioCausalLayer ly;
+        const ggml_tensor* prev_x = nullptr;
+        if (!match_one_layer(cursor, prev_x, ly)) {
+            break;
+        }
+        rev_layers.push_back(ly);
+        cursor = prev_x;
+    }
+    if (rev_layers.size() < 2u) return false;
+    out.layers.assign(rev_layers.rbegin(), rev_layers.rend());
+
+    // 3. Match input stem: optional input_proj Linear, then leaf input OR GET_ROWS(tok)+GET_ROWS(pos)
+    cursor = ac_strip_reshape_cont(cursor);
+    if (!ac_is_leaf(cursor)) {
+        const ggml_tensor* px = nullptr;
+        const ggml_tensor* pw = nullptr;
+        const ggml_tensor* pb = nullptr;
+        if (ac_match_linear(cursor, px, pw, pb)) {
+            out.inp_proj_w = pw;
+            out.inp_proj_b = pb;
+            cursor = ac_strip_reshape_cont(px);
+        }
+    }
+    if (ac_is_leaf(cursor) && cursor->type == GGML_TYPE_F32) {
+        out.input_emb = cursor;
+        out.H_in = static_cast<uint32_t>(cursor->ne[0]);
+    } else if (cursor && cursor->op == GGML_OP_ADD && cursor->src[0] && cursor->src[1]) {
+        const ggml_tensor* g0 = ac_strip_views(cursor->src[0], true);
+        const ggml_tensor* g1 = ac_strip_views(cursor->src[1], true);
+        if (g0 && g0->op == GGML_OP_GET_ROWS && g0->src[0] && g0->src[1] &&
+            g1 && g1->op == GGML_OP_GET_ROWS && g1->src[0] && g1->src[1]) {
+            const ggml_tensor* w0 = ac_strip_views(g0->src[0], true);
+            const ggml_tensor* i0 = ac_strip_views(g0->src[1], true);
+            const ggml_tensor* w1 = ac_strip_views(g1->src[0], true);
+            const ggml_tensor* i1 = ac_strip_views(g1->src[1], true);
+            if (ac_is_leaf(w0) && ac_is_leaf(i0) && ac_is_leaf(w1) && ac_is_leaf(i1)) {
+                out.tok_emb_w = w0;
+                out.tok_ids = i0;
+                out.pos_emb_w = w1;
+                out.pos_ids = i1;
+                out.H_in = out.H;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    // 4. For Prefill (!is_static_cache): match any KV export nodes (CPY into static cache or OUTPUT CONT)
+    if (!out.is_static_cache) {
+        std::unordered_map<const ggml_tensor*, std::pair<size_t, bool>> kv_map;
+        for (size_t il = 0; il < out.layers.size(); ++il) {
+            kv_map[out.layers[il].k_post_node] = {il, true};
+            kv_map[out.layers[il].v_post_node] = {il, false};
+        }
+        for (int i = 0; i < n_nodes; ++i) {
+            const ggml_tensor* n = ggml_graph_node(cg, i);
+            if (!n) continue;
+            if (n->op == GGML_OP_CPY && n->src[0] && n->src[1]) {
+                const ggml_tensor* src_base = ac_strip_views(n->src[0], true);
+                auto it = kv_map.find(src_base);
+                if (it != kv_map.end()) {
+                    auto& ly = out.layers[it->second.first];
+                    const ggml_tensor* dst_base = ac_strip_views(n->src[1], false);
+                    if (it->second.second) {
+                        ly.k_export_dst = n->src[1];
+                        ly.k_cpy_cache_base = dst_base;
+                    } else {
+                        ly.v_export_dst = n->src[1];
+                        ly.v_cpy_cache_base = dst_base;
+                    }
+                }
+            } else if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+                const ggml_tensor* base = ac_strip_views(n, true);
+                auto it = kv_map.find(base);
+                if (it != kv_map.end()) {
+                    auto& ly = out.layers[it->second.first];
+                    if (it->second.second) ly.k_export_dst = n;
+                    else ly.v_export_dst = n;
+                }
+            }
+        }
+    }
+
+    // 5. Compute structural weight slab hash
+    uint64_t h = 0x4155444341555331ULL;
+    h = mix_hash(h, (static_cast<uint64_t>(out.layers.size()) << 32) | out.H);
+    h = mix_hash(h, (static_cast<uint64_t>(out.n_heads) << 32) | (static_cast<uint64_t>(out.n_kv_heads) << 16) | out.head_dim);
+    h = mix_hash(h, (static_cast<uint64_t>(out.vocab) << 32) | out.H_in);
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.lm_head_w->data));
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.layers.front().o_w->data));
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.layers.back().o_w->data));
+    if (out.inp_proj_w) h = mix_hash(h, reinterpret_cast<uintptr_t>(out.inp_proj_w->data));
+    out.slab_hash = h;
+    return true;
+}
+
+// Helper: copy [steps, n_kv_heads, head_dim] from GGML cache tensor (shape [D, n_kv_heads, cache_steps, B])
+// into head-major BF16 kv_shadow [B, 2, n_kv_heads, max_seq, D] for stream `s` and layer `il`.
+void upload_ggml_kv_prefix_to_shadow(const ggml_tensor* ggml_cache, bool is_v,
+                                     AudioCausalKvShadow& sh, uint32_t il, uint32_t s,
+                                     uint32_t steps, bool mmap) {
+    if (steps == 0) return;
+    const uint32_t n_kvh = sh.n_kv_heads;
+    const uint32_t D = sh.head_dim;
+    const uint32_t cache_steps = static_cast<uint32_t>(ggml_cache->ne[2]);
+    const size_t row_elems = static_cast<size_t>(n_kvh) * D;
+    const size_t elem_size = (ggml_cache->type == GGML_TYPE_F32) ? 4u : 2u;
+    const size_t batch_byte_off = static_cast<size_t>(s) * cache_steps * row_elems * elem_size;
+    const size_t copy_bytes = static_cast<size_t>(steps) * row_elems * elem_size;
+
+    std::vector<uint8_t> raw(copy_bytes);
+    if (ggml_cache->buffer && !ggml_backend_buffer_is_host(ggml_cache->buffer)) {
+        BufferContext* bctx = find_buffer(ggml_cache->buffer);
+        if (bctx) {
+            bctx->read_raw(bctx->offset_of(ggml_cache) + batch_byte_off, raw.data(), copy_bytes);
+        } else {
+            return;
+        }
+    } else if (ggml_cache->data) {
+        std::memcpy(raw.data(), reinterpret_cast<const uint8_t*>(ggml_cache->data) + batch_byte_off, copy_bytes);
+    } else {
+        return;
+    }
+
+    const uint64_t kv_base = static_cast<uint64_t>(il) * sh.layer_stride +
+                             static_cast<uint64_t>(s) * sh.stream_stride +
+                             (is_v ? sh.half_kv_bytes : 0ULL);
+    uint8_t* mapped = (mmap && sh.kv_ion.valid()) ? static_cast<uint8_t*>(sh.kv_ion.map()) : nullptr;
+    std::vector<uint16_t> head_buf(static_cast<size_t>(steps) * D);
+
+    for (uint32_t h = 0; h < n_kvh; ++h) {
+        for (uint32_t t = 0; t < steps; ++t) {
+            uint16_t* dst = head_buf.data() + static_cast<size_t>(t) * D;
+            const size_t src_idx = (static_cast<size_t>(t) * n_kvh + h) * D;
+            if (ggml_cache->type == GGML_TYPE_F32) {
+                f32_to_bf16_vec(reinterpret_cast<const float*>(raw.data()) + src_idx, dst, D);
+            } else if (ggml_cache->type == GGML_TYPE_F16) {
+                const uint16_t* sp = reinterpret_cast<const uint16_t*>(raw.data()) + src_idx;
+                for (uint32_t d = 0; d < D; ++d) dst[d] = f32_to_bf16(f16_to_f32(sp[d]));
+            } else {
+                std::memcpy(dst, reinterpret_cast<const uint16_t*>(raw.data()) + src_idx, D * sizeof(uint16_t));
+            }
+        }
+        const uint64_t dst_off = kv_base + static_cast<uint64_t>(h) * sh.max_seq * D * 2ULL;
+        const size_t bytes = head_buf.size() * sizeof(uint16_t);
+        if (mapped) {
+            std::memcpy(mapped + dst_off, head_buf.data(), bytes);
+            sh.kv_ion.flush(static_cast<size_t>(dst_off), bytes);
+        } else {
+            sh.kv_ion.upload(head_buf.data(), bytes, static_cast<size_t>(dst_off));
+        }
+    }
+}
+
+// Helper: write back `n_rows` newly computed KV rows starting at `row_start` from kv_shadow -> GGML tensor
+void writeback_shadow_kv_to_ggml(const ggml_tensor* ggml_dst, bool is_v,
+                                 AudioCausalKvShadow& sh, uint32_t il, uint32_t s,
+                                 uint32_t src_row_start, uint32_t dst_row_start,
+                                 uint32_t n_rows, bool dst_is_head_major, bool mmap) {
+    if (!ggml_dst || n_rows == 0) return;
+    const uint32_t n_kvh = sh.n_kv_heads;
+    const uint32_t D = sh.head_dim;
+    const uint64_t kv_base = static_cast<uint64_t>(il) * sh.layer_stride +
+                             static_cast<uint64_t>(s) * sh.stream_stride +
+                             (is_v ? sh.half_kv_bytes : 0ULL);
+    const uint8_t* mapped = (mmap && sh.kv_ion.valid()) ? static_cast<const uint8_t*>(sh.kv_ion.map()) : nullptr;
+
+    std::vector<uint16_t> bf_tmp(static_cast<size_t>(n_rows) * D);
+    std::vector<float> f32_buf(static_cast<size_t>(n_rows) * n_kvh * D);
+    for (uint32_t h = 0; h < n_kvh; ++h) {
+        const uint64_t src_off = kv_base + (static_cast<uint64_t>(h) * sh.max_seq + src_row_start) * D * 2ULL;
+        const size_t bytes = static_cast<size_t>(n_rows) * D * 2u;
+        const uint16_t* sp = nullptr;
+        if (mapped) {
+            sh.kv_ion.invalidate(static_cast<size_t>(src_off), bytes);
+            sp = reinterpret_cast<const uint16_t*>(mapped + src_off);
+        } else {
+            sh.kv_ion.download(bf_tmp.data(), bytes, static_cast<size_t>(src_off));
+            sp = bf_tmp.data();
+        }
+        for (uint32_t r = 0; r < n_rows; ++r) {
+            float* out_p = dst_is_head_major
+                               ? (f32_buf.data() + (static_cast<size_t>(h) * n_rows + r) * D)
+                               : (f32_buf.data() + (static_cast<size_t>(r) * n_kvh + h) * D);
+            bf16_to_f32_vec(sp + static_cast<size_t>(r) * D, out_p, D);
+        }
+    }
+
+    if (dst_is_head_major) {
+        store_f32_to_tensor(ggml_dst, f32_buf);
+        return;
+    }
+
+    // Write contiguous [n_rows, n_kvh, D] into ggml_dst at batch `s`, row `dst_row_start`
+    const uint32_t cache_steps = (ggml_dst->ne[2] > 1) ? static_cast<uint32_t>(ggml_dst->ne[2]) : n_rows;
+    const size_t row_elems = static_cast<size_t>(n_kvh) * D;
+    const size_t elem_size = (ggml_dst->type == GGML_TYPE_F32) ? 4u : 2u;
+    const size_t byte_off = (static_cast<size_t>(s) * cache_steps + dst_row_start) * row_elems * elem_size;
+
+    std::vector<uint8_t> out_raw(f32_buf.size() * elem_size);
+    if (ggml_dst->type == GGML_TYPE_F32) {
+        std::memcpy(out_raw.data(), f32_buf.data(), out_raw.size());
+    } else if (ggml_dst->type == GGML_TYPE_F16) {
+        auto* p16 = reinterpret_cast<uint16_t*>(out_raw.data());
+        for (size_t i = 0; i < f32_buf.size(); ++i) p16[i] = f32_to_f16(f32_buf[i]);
+    } else {
+        f32_to_bf16_vec(f32_buf.data(), reinterpret_cast<uint16_t*>(out_raw.data()), f32_buf.size());
+    }
+
+    if (ggml_dst->buffer && !ggml_backend_buffer_is_host(ggml_dst->buffer)) {
+        BufferContext* bctx = find_buffer(ggml_dst->buffer);
+        if (bctx) {
+            bctx->write_raw(bctx->offset_of(ggml_dst) + byte_off, out_raw.data(), out_raw.size());
+        }
+    } else if (ggml_dst->data) {
+        std::memcpy(reinterpret_cast<uint8_t*>(ggml_dst->data) + byte_off, out_raw.data(), out_raw.size());
+    }
+}
+
+bool try_execute_audio_causal_decoder(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
+    MatchedAudioCausalGraph g;
+    if (!match_audio_causal_decoder_graph(cgraph, g, ctx.debug)) {
+        return false;
+    }
+
+    BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
+    if (!rt) return false;
+
+    ggml_backend_buffer_t w_ggml_buf = g.layers[0].o_w->buffer;
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
+    if (!wbuf) return false;
+
+    auto check_w = [&](const ggml_tensor* t) { return !t || t->buffer == w_ggml_buf; };
+    if (!check_w(g.lm_head_w) || !check_w(g.inp_proj_w)) return false;
+    for (const auto& ly : g.layers) {
+        if (!check_w(ly.qkv_w) || !check_w(ly.q_w) || !check_w(ly.k_w) || !check_w(ly.v_w) ||
+            !check_w(ly.o_w) || !check_w(ly.gate_w) || !check_w(ly.up_w) || !check_w(ly.down_w)) {
+            return false;
+        }
+    }
+
+    const uint32_t B = g.B;
+    const uint32_t M_seq = g.M_seq;
+    const uint32_t M_total = B * M_seq;
+    const uint32_t H = g.H;
+    const uint32_t D = g.head_dim;
+    const uint32_t n_heads = g.n_heads;
+    const uint32_t n_kv_heads = g.n_kv_heads;
+    const uint32_t q_dim = n_heads * D;
+    const uint32_t kv_dim = n_kv_heads * D;
+    // Check if lm_head_w is already in-place DQ2-repacked in wbuf (supports arbitrary N directly without re-repacking!)
+    bool lm_head_repacked_direct = false;
+    WhisperPackedMat lm_head_direct_mat;
+    {
+        const uint64_t lmoff = wbuf->offset_of(g.lm_head_w);
+        std::lock_guard<std::mutex> lk(wbuf->mu);
+        auto rit = wbuf->repacked_map.find(lmoff);
+        if (rit != wbuf->repacked_map.end()) {
+            const auto& meta = rit->second;
+            if (meta.orig_type == g.lm_head_w->type &&
+                meta.K == static_cast<uint32_t>(g.lm_head_w->ne[0]) &&
+                meta.N == g.vocab && meta.E == 1u) {
+                lm_head_repacked_direct = true;
+                lm_head_direct_mat.is_dq2 = true;
+                lm_head_direct_mat.weight_tag = kTagLayerWeights;
+                lm_head_direct_mat.K = meta.K;
+                lm_head_direct_mat.N_orig = meta.N;
+                lm_head_direct_mat.N_pad = meta.N;
+                lm_head_direct_mat.weight_bits = meta.weight_bits;
+                lm_head_direct_mat.group_size = meta.group_size;
+                lm_head_direct_mat.sym_zp_bf16 = meta.sym_zp_bf16;
+                lm_head_direct_mat.w_offset = meta.w_offset;
+                lm_head_direct_mat.w_hi_offset = (meta.weight_bits == 5u || meta.weight_bits == 6u)
+                                                     ? (meta.w_offset + static_cast<uint64_t>(meta.N) * (meta.K / 2u))
+                                                     : 0ULL;
+                lm_head_direct_mat.q_offset = meta.q_offset;
+            }
+        }
+    }
+    const uint32_t vocab_pad = lm_head_repacked_direct ? g.vocab : align_up_u32(g.vocab, 16u);
+    const bool mmap = ctx.opt_mmap_ion;
+
+    // 1. Read cache_slots & attention_mask to determine exact active kv_len and kv_bucket
+    std::vector<int32_t> slots(B, 0);
+    uint32_t max_active_len = M_seq;
+    if (g.is_static_cache) {
+        const auto raw_slots = fetch_tensor_i64_flat(g.cache_slots);
+        if (raw_slots.size() < B) return false;
+        for (uint32_t b = 0; b < B; ++b) {
+            int64_t sl = raw_slots[b];
+            if (B > 1 && g.cache_steps > 0) sl = sl % static_cast<int64_t>(g.cache_steps);
+            if (sl < 0 || sl >= static_cast<int64_t>(g.cache_steps)) return false;
+            slots[b] = static_cast<int32_t>(sl);
+            max_active_len = std::max(max_active_len, static_cast<uint32_t>(sl + 1));
+        }
+    }
+    const uint32_t kv_bucket = align_up_u32(std::max(1u, max_active_len), 64u);
+
+    // 2. Ensure AudioCausalModelSlab (weights + 1D F32 params + RoPE table)
+    auto& cs = get_conformer_state(ctx);
+    const uint64_t slab_key = mix_hash(g.slab_hash, wbuf->base_addr);
+    auto sit = cs.audio_causal_slabs.find(slab_key);
+    if (sit == cs.audio_causal_slabs.end()) {
+        AudioCausalModelSlab slab;
+        std::vector<std::pair<const ggml_tensor*, uint32_t>> wreqs;
+        wreqs.reserve(g.layers.size() * 7u + 3u);
+        if (g.inp_proj_w) wreqs.push_back({g.inp_proj_w, 0u});
+        for (const auto& ly : g.layers) {
+            if (ly.qkv_w) {
+                wreqs.push_back({ly.qkv_w, 0u});
+            } else {
+                wreqs.push_back({ly.q_w, 0u});
+                wreqs.push_back({ly.k_w, 0u});
+                wreqs.push_back({ly.v_w, 0u});
+            }
+            wreqs.push_back({ly.o_w, 0u});
+            if (ly.gate_w) wreqs.push_back({ly.gate_w, 0u});
+            wreqs.push_back({ly.up_w, 0u});
+            wreqs.push_back({ly.down_w, 0u});
+        }
+        if (!lm_head_repacked_direct) {
+            wreqs.push_back({g.lm_head_w, vocab_pad});
+        }
+        if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, wreqs, slab_key, slab.wslab)) {
+            return false;
+        }
+        if (lm_head_repacked_direct) {
+            const uint64_t lkey = wbuf->offset_of(g.lm_head_w) ^ (static_cast<uint64_t>(vocab_pad) << 40);
+            slab.wslab.entries.emplace(lkey, lm_head_direct_mat);
+        }
+
+        // Pack all 1D F32 weights (norms, QK-norms, biases) into slab.params_ion
+        struct Blob { uint64_t off = 0; std::vector<float> vals; };
+        std::vector<Blob> blobs;
+        uint64_t cur = 0;
+        auto stage = [&](const ggml_tensor* t, uint32_t pad_to = 0u) -> uint64_t {
+            if (!t) return 0ULL;
+            cur = align_up_sz(static_cast<size_t>(cur), 256u);
+            const uint64_t off = cur;
+            auto v = fetch_tensor_as_f32_flat(t);
+            if (pad_to > v.size()) v.resize(pad_to, 0.0f);
+            cur += v.size() * sizeof(float);
+            blobs.push_back({off, std::move(v)});
+            return off;
+        };
+
+        slab.off_inp_proj_b = stage(g.inp_proj_b);
+        slab.layer_offs.resize(g.layers.size());
+        for (size_t il = 0; il < g.layers.size(); ++il) {
+            const auto& ly = g.layers[il];
+            auto& lo = slab.layer_offs[il];
+            lo.attn_nw = stage(ly.attn_norm_w);
+            lo.attn_nb = stage(ly.attn_norm_b);
+            lo.qkv_b = stage(ly.qkv_b);
+            lo.q_b = stage(ly.q_b);
+            lo.k_b = stage(ly.k_b);
+            lo.v_b = stage(ly.v_b);
+            lo.o_b = stage(ly.o_b);
+            lo.q_nw = stage(ly.q_norm_w);
+            lo.k_nw = stage(ly.k_norm_w);
+            lo.ffn_nw = stage(ly.ffn_norm_w);
+            lo.ffn_nb = stage(ly.ffn_norm_b);
+            lo.gate_b = stage(ly.gate_b);
+            lo.up_b = stage(ly.up_b);
+            lo.down_b = stage(ly.down_b);
+        }
+        slab.off_final_nw = stage(g.final_norm_w);
+        slab.off_final_nb = stage(g.final_norm_b);
+        slab.off_final2_nw = stage(g.final2_norm_w);
+        slab.off_final2_nb = stage(g.final2_norm_b);
+        slab.off_lm_head_b = stage(g.lm_head_b, vocab_pad);
+
+        cur = align_up_sz(static_cast<size_t>(std::max<uint64_t>(cur, 4096ULL)), 4096u);
+        slab.params_ion = rt->alloc_ion(static_cast<size_t>(cur));
+        for (const auto& b : blobs) {
+            slab.params_ion.upload(b.vals.data(), b.vals.size() * sizeof(float), b.off);
+        }
+
+        if (g.layers[0].has_rope) {
+            std::vector<float> ff;
+            if (g.layers[0].rope.freq_factors) ff = fetch_tensor_as_f32_flat(g.layers[0].rope.freq_factors);
+            build_rope_freq_table(g.layers[0].rope, ff.empty() ? nullptr : ff.data(), D, slab.rope_table);
+            slab.has_rope_table = true;
+        }
+        sit = cs.audio_causal_slabs.emplace(slab_key, std::move(slab)).first;
+    }
+    auto& slab = sit->second;
+
+    // 3. Ensure device-resident BF16 KV Shadow Cache
+    const void* kv_key_k0 = g.is_static_cache
+                                ? g.layers[0].cache_k->data
+                                : (g.layers[0].k_cpy_cache_base ? g.layers[0].k_cpy_cache_base->data : nullptr);
+    const void* kv_key_v0 = g.is_static_cache
+                                ? g.layers[0].cache_v->data
+                                : (g.layers[0].v_cpy_cache_base ? g.layers[0].v_cpy_cache_base->data : nullptr);
+    const uint32_t need_max_seq = g.is_static_cache
+                                      ? align_up_u32(std::max(g.cache_steps, kv_bucket), 64u)
+                                      : (kv_key_k0
+                                             ? align_up_u32(std::max<uint32_t>(static_cast<uint32_t>(g.layers[0].k_cpy_cache_base->ne[2]), kv_bucket), 64u)
+                                             : align_up_u32(std::max(kv_bucket, 256u), 64u));
+    const uint64_t sh_key = kv_key_k0
+                                ? mix_hash(reinterpret_cast<uintptr_t>(kv_key_k0), reinterpret_cast<uintptr_t>(kv_key_v0))
+                                : mix_hash(0xCAFE0001ULL, slab_key);
+    auto& sh = cs.audio_kv_shadows[sh_key];
+    if (!sh.valid || sh.n_layers != g.layers.size() || sh.batch != B ||
+        sh.n_kv_heads != n_kv_heads || sh.head_dim != D || sh.max_seq < need_max_seq) {
+        rt->sync_if_inflight();
+        sh.ggml_k0_data = kv_key_k0;
+        sh.ggml_v0_data = kv_key_v0;
+        sh.n_layers = static_cast<uint32_t>(g.layers.size());
+        sh.batch = B;
+        sh.n_kv_heads = n_kv_heads;
+        sh.head_dim = D;
+        sh.max_seq = need_max_seq;
+        sh.half_kv_bytes = align_up_sz(static_cast<size_t>(n_kv_heads) * need_max_seq * D * sizeof(uint16_t), 4096u);
+        sh.stream_stride = 2ULL * sh.half_kv_bytes;
+        sh.layer_stride = static_cast<uint64_t>(B) * sh.stream_stride;
+        sh.kv_ion = rt->alloc_ion(static_cast<size_t>(sh.n_layers * sh.layer_stride));
+        // Zero-initialize KV shadow so padded slots [valid..kv_bucket) never hold ION NaN poison!
+        {
+            const size_t total_kv_bytes = static_cast<size_t>(sh.n_layers * sh.layer_stride);
+            uint8_t* kp = mmap ? static_cast<uint8_t*>(sh.kv_ion.map()) : nullptr;
+            if (kp) {
+                std::memset(kp, 0, total_kv_bytes);
+                sh.kv_ion.flush(0, total_kv_bytes);
+            } else {
+                std::vector<uint8_t> zeros(std::min<size_t>(total_kv_bytes, 4u * 1024u * 1024u), 0u);
+                for (size_t off = 0; off < total_kv_bytes; off += zeros.size()) {
+                    sh.kv_ion.upload(zeros.data(), std::min(zeros.size(), total_kv_bytes - off), off);
+                }
+            }
+        }
+        sh.last_slot = -1;
+        sh.valid = true;
+    }
+
+    // Sync KV prefix from GGML cache only when necessary
+    if (g.is_static_cache) {
+        const bool coherent_b1 = (B == 1u && sh.last_slot >= 0 && slots[0] == sh.last_slot + 1);
+        if (!coherent_b1) {
+            for (uint32_t il = 0; il < g.layers.size(); ++il) {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint32_t prefix = static_cast<uint32_t>(slots[b]);
+                    upload_ggml_kv_prefix_to_shadow(g.layers[il].cache_k, false, sh, il, b, prefix, mmap);
+                    upload_ggml_kv_prefix_to_shadow(g.layers[il].cache_v, true, sh, il, b, prefix, mmap);
+                }
+            }
+        }
+    }
+
+    // 4. Lookup or compile 1-Launch StaticProgram for (slab_key, M_seq, B, kv_bucket, sub256, max_seq, topology)
+    uint32_t sub256_key = 0;
+    if (g.is_static_cache) {
+        for (uint32_t b = 0; b < B; ++b) {
+            const uint32_t rem = static_cast<uint32_t>((static_cast<uint64_t>(slots[b]) * D * 2ULL) & 255ULL);
+            sub256_key = (sub256_key << 2) | (rem / 64u);
+        }
+    }
+    uint64_t pkey = mix_hash(slab_key, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
+    pkey = mix_hash(pkey, (static_cast<uint64_t>(M_seq) << 32) | (static_cast<uint64_t>(B) << 24) |
+                          (g.is_static_cache ? 1ULL : 0ULL) | (g.slice_last_step ? 2ULL : 0ULL));
+    pkey = mix_hash(pkey, (static_cast<uint64_t>(kv_bucket) << 32) | sh.max_seq);
+    pkey = mix_hash(pkey, sub256_key);
+
+    auto pit = cs.audio_causal_progs.find(pkey);
+    if (pit == cs.audio_causal_progs.end()) {
+        if (cs.audio_causal_progs.size() >= ConformerBackendState::kMaxAudioCausalProgs &&
+            !cs.audio_causal_prog_lru.empty()) {
+            rt->sync_if_inflight();
+            cs.audio_causal_progs.erase(cs.audio_causal_prog_lru.front());
+            cs.audio_causal_prog_lru.pop_front();
+        }
+
+        AudioCausalDecProg prog;
+        prog.M = M_total;
+        prog.kv_bucket = kv_bucket;
+        prog.vocab_pad = vocab_pad;
+
+        uint32_t max_ffn = 0;
+        for (const auto& ly : g.layers) max_ffn = std::max(max_ffn, ly.ffn_size);
+
+        uint64_t act_cur = 0;
+        auto alloc_bf16 = [&](uint64_t elems) {
+            const uint64_t off = act_cur;
+            act_cur += align_up_sz(static_cast<size_t>(std::max<uint64_t>(elems * 2ULL, 4096ULL)), 4096u);
+            return off;
+        };
+        const uint64_t off_raw_in = g.inp_proj_w ? alloc_bf16(static_cast<uint64_t>(M_total) * g.H_in) : 0ULL;
+        const uint64_t off_hidden = alloc_bf16(static_cast<uint64_t>(M_total) * H);
+        const uint64_t off_norm = alloc_bf16(static_cast<uint64_t>(M_total) * H);
+        const uint64_t off_proj_tmp = alloc_bf16(static_cast<uint64_t>(M_total) * H);
+        const uint64_t off_qkv = alloc_bf16(static_cast<uint64_t>(M_total) * (q_dim + 2u * kv_dim) + 512u);
+        const uint64_t off_attn_out = alloc_bf16(static_cast<uint64_t>(M_total) * q_dim);
+        const uint64_t off_gate = alloc_bf16(static_cast<uint64_t>(M_total) * max_ffn);
+        const uint64_t off_up = alloc_bf16(static_cast<uint64_t>(M_total) * max_ffn);
+        const uint32_t M_head = g.slice_last_step ? B : M_total;
+        const uint64_t off_logits = alloc_bf16(static_cast<uint64_t>(M_head) * vocab_pad);
+
+        prog.off_in = g.inp_proj_w ? off_raw_in : off_hidden;
+        prog.off_hidden_out = off_norm;
+        prog.off_logits_out = off_logits;
+        prog.act_ion = rt->alloc_ion(static_cast<size_t>(act_cur));
+        if (mmap) prog.act_ion.map();
+
+        uint64_t dyn_cur = 0;
+        if (slab.has_rope_table) {
+            const size_t cs_bytes = static_cast<size_t>(M_total) * (D / 2u) * sizeof(float);
+            prog.off_rope_cos = dyn_cur;
+            dyn_cur += align_up_sz(cs_bytes, 4096u);
+            prog.off_rope_sin = dyn_cur;
+            dyn_cur += align_up_sz(cs_bytes, 4096u);
+        }
+        prog.off_attn_mask = dyn_cur;
+        dyn_cur += align_up_sz(static_cast<size_t>(M_total) * kv_bucket * sizeof(float), 4096u);
+        prog.dyn_ion = rt->alloc_ion(static_cast<size_t>(std::max<uint64_t>(dyn_cur, 4096ULL)));
+        if (mmap) prog.dyn_ion.map();
+
+        constexpr uint8_t kTagAct = 4u;
+        constexpr uint8_t kTagKvRead = 5u;
+        constexpr uint8_t kTagKvWrite = 7u;
+        constexpr uint8_t kTagParams = 19u;
+        constexpr uint8_t kTagDyn = 10u;
+
+        uint16_t next_msg = 0x18u;
+        auto take_msg = [&]() -> uint16_t {
+            const uint16_t m = next_msg;
+            next_msg = (next_msg >= 0x26u) ? 0x18u : static_cast<uint16_t>(next_msg + 1u);
+            return m;
+        };
+
+        MultiCoreCmdBuffer cmd(rt->topology());
+        cmd.emit_all_cores_barrier(take_msg());
+
+        auto emit_ac_linear = [&](uint32_t M_rows, uint64_t in_off, uint64_t out_off,
+                                  const ggml_tensor* w_t, uint32_t N_pad_req,
+                                  uint64_t b_off, bool has_b,
+                                  MatMulPostAct post_act = MatMulPostAct::None) {
+            const auto& mat = find_whisper_mat(slab.wslab, wbuf, w_t, N_pad_req);
+            if (mat.is_dq2) {
+                Dq2MatMulConfig mm;
+                mm.M = M_rows;
+                mm.K = mat.K;
+                mm.N = mat.N_pad;
+                mm.group_size = mat.group_size;
+                mm.weight_bits = mat.weight_bits;
+                mm.weight_signed = false;
+                mm.sym_zp_bf16 = mat.sym_zp_bf16;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_off;
+                mm.tag_output = kTagAct;
+                mm.offset_output = out_off;
+                mm.tag_weight = mat.weight_tag;
+                mm.offset_weight = mat.w_offset;
+                mm.offset_weight_hi = mat.w_hi_offset;
+                mm.tag_scale_zp = mat.weight_tag;
+                mm.offset_scale_zp = mat.q_offset;
+                mm.emit_barriers = false;
+                emit_dq2_matmul_4core(cmd, mm);
+                cmd.emit_all_cores_barrier(take_msg());
+                if (has_b) {
+                    BiasAddConfig ba;
+                    ba.M = M_rows;
+                    ba.N = mat.N_pad;
+                    ba.tag_input = kTagAct;
+                    ba.offset_input = out_off;
+                    ba.tag_bias = kTagParams;
+                    ba.offset_bias = b_off;
+                    ba.tag_output = kTagAct;
+                    ba.offset_output = out_off;
+                    ba.emit_end_barrier = true;
+                    ba.barrier_msg_id = take_msg();
+                    emit_bias_add_4core(cmd, ba);
+                }
+                if (post_act == MatMulPostAct::GeluTanh || post_act == MatMulPostAct::GeluErf) {
+                    GeluConfig gc;
+                    gc.M = M_rows;
+                    gc.N = mat.N_pad;
+                    gc.gelu_erf = (post_act == MatMulPostAct::GeluErf);
+                    gc.tag_input = kTagAct;
+                    gc.tag_output = kTagAct;
+                    gc.offset_input = out_off;
+                    gc.offset_output = out_off;
+                    gc.emit_end_barrier = true;
+                    gc.barrier_msg_id = take_msg();
+                    emit_gelu_4core(cmd, gc);
+                }
+            } else {
+                Bf16MatMulConfig mm;
+                mm.M = M_rows;
+                mm.K = mat.K;
+                mm.N = mat.N_pad;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_off;
+                mm.tag_output = kTagAct;
+                mm.offset_output = out_off;
+                mm.tag_weight = mat.weight_tag;
+                mm.offset_weight = mat.w_offset;
+                mm.has_bias = has_b;
+                mm.tag_bias = kTagParams;
+                mm.offset_bias = b_off;
+                mm.post_act = post_act;
+                mm.emit_barriers = false;
+                emit_bf16_matmul_4core(cmd, mm);
+                cmd.emit_all_cores_barrier(take_msg());
+            }
+        };
+
+        auto emit_ac_multi_linear = [&](uint32_t M_rows, uint64_t in_off,
+                                        const std::vector<std::tuple<const ggml_tensor*, uint64_t, uint64_t, bool>>& projs) {
+            bool all_dq2 = true;
+            for (const auto& p : projs) {
+                if (!find_whisper_mat(slab.wslab, wbuf, std::get<0>(p)).is_dq2) {
+                    all_dq2 = false;
+                    break;
+                }
+            }
+            if (all_dq2 && projs.size() >= 2u) {
+                Dq2MultiMatMulConfig mm;
+                mm.M = M_rows;
+                mm.K = find_whisper_mat(slab.wslab, wbuf, std::get<0>(projs[0])).K;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_off;
+                mm.emit_barriers = false;
+                for (const auto& p : projs) {
+                    const auto& m = find_whisper_mat(slab.wslab, wbuf, std::get<0>(p));
+                    Dq2MultiProjSpec pr;
+                    pr.N = m.N_pad;
+                    pr.group_size = m.group_size;
+                    pr.weight_bits = m.weight_bits;
+                    pr.weight_signed = false;
+                    pr.sym_zp_bf16 = m.sym_zp_bf16;
+                    pr.tag_output = kTagAct;
+                    pr.offset_output = std::get<1>(p);
+                    pr.tag_weight = m.weight_tag;
+                    pr.offset_weight = m.w_offset;
+                    pr.offset_weight_hi = m.w_hi_offset;
+                    pr.tag_scale_zp = m.weight_tag;
+                    pr.offset_scale_zp = m.q_offset;
+                    pr.has_bias = std::get<3>(p);
+                    pr.tag_bias = kTagParams;
+                    pr.offset_bias = std::get<2>(p);
+                    mm.projs.push_back(pr);
+                }
+                emit_dq2_multi_matmul_4core(cmd, mm);
+                cmd.emit_all_cores_barrier(take_msg());
+            } else {
+                for (const auto& p : projs) {
+                    emit_ac_linear(M_rows, in_off, std::get<1>(p), std::get<0>(p), 0u,
+                                   std::get<2>(p), std::get<3>(p));
+                }
+            }
+        };
+
+        auto emit_ac_norm = [&](uint64_t in_off, uint64_t out_off, uint64_t w_off, uint64_t b_off,
+                                bool has_b, float eps, bool is_ln) {
+            if (is_ln) {
+                LayerNormConfig ln;
+                ln.M = M_total;
+                ln.hidden = H;
+                ln.eps = eps;
+                ln.has_bias = has_b;
+                ln.tag_input = kTagAct;
+                ln.offset_input = in_off;
+                ln.tag_weight = kTagParams;
+                ln.offset_weight = w_off;
+                ln.tag_bias = kTagParams;
+                ln.offset_bias = b_off;
+                ln.tag_output = kTagAct;
+                ln.offset_output = out_off;
+                ln.emit_end_barrier = true;
+                ln.barrier_msg_id = take_msg();
+                emit_layernorm_4core(cmd, ln);
+            } else {
+                RmsNormConfig rn;
+                rn.M = M_total;
+                rn.hidden = H;
+                rn.eps = eps;
+                rn.has_weight = true;
+                rn.tag_input = kTagAct;
+                rn.offset_input = in_off;
+                rn.tag_weight = kTagParams;
+                rn.offset_weight = w_off;
+                rn.tag_output = kTagAct;
+                rn.offset_output = out_off;
+                rn.emit_end_barrier = true;
+                rn.barrier_msg_id = take_msg();
+                emit_rmsnorm_4core(cmd, rn);
+            }
+        };
+
+        auto emit_ac_res_norm = [&](uint64_t a_off, uint64_t b_off, uint64_t h_out, uint64_t n_out,
+                                    uint64_t w_off, uint64_t bias_off, bool has_b, float eps, bool is_ln) {
+            if (is_ln) {
+                ResidualLayerNormConfig rln;
+                rln.M = M_total;
+                rln.hidden = H;
+                rln.eps = eps;
+                rln.has_bias = has_b;
+                rln.tag_a = kTagAct;
+                rln.offset_a = a_off;
+                rln.tag_b = kTagAct;
+                rln.offset_b = b_off;
+                rln.tag_weight = kTagParams;
+                rln.offset_weight = w_off;
+                rln.tag_bias = kTagParams;
+                rln.offset_bias = bias_off;
+                rln.tag_hidden_out = kTagAct;
+                rln.offset_hidden_out = h_out;
+                rln.tag_norm_out = kTagAct;
+                rln.offset_norm_out = n_out;
+                rln.emit_end_barrier = true;
+                rln.barrier_msg_id = take_msg();
+                emit_residual_layernorm_4core(cmd, rln);
+            } else {
+                ResidualRmsNormConfig rrn;
+                rrn.M = M_total;
+                rrn.hidden = H;
+                rrn.eps = eps;
+                rrn.tag_a = kTagAct;
+                rrn.offset_a = a_off;
+                rrn.tag_b = kTagAct;
+                rrn.offset_b = b_off;
+                rrn.tag_weight = kTagParams;
+                rrn.offset_weight = w_off;
+                rrn.tag_hidden_out = kTagAct;
+                rrn.offset_hidden_out = h_out;
+                rrn.tag_norm_out = kTagAct;
+                rrn.offset_norm_out = n_out;
+                rrn.emit_end_barrier = true;
+                rrn.barrier_msg_id = take_msg();
+                emit_residual_rmsnorm_4core(cmd, rrn);
+            }
+        };
+
+        // Optional input projection (e.g. CodePredictor 2048 -> 1024)
+        if (g.inp_proj_w) {
+            emit_ac_linear(M_total, off_raw_in, off_hidden, g.inp_proj_w, 0u,
+                           slab.off_inp_proj_b, g.inp_proj_b != nullptr);
+        }
+
+        // Layer 0 input norm
+        emit_ac_norm(off_hidden, off_norm, slab.layer_offs[0].attn_nw, slab.layer_offs[0].attn_nb,
+                     g.layers[0].attn_norm_b != nullptr, g.layers[0].attn_norm_eps, g.layers[0].attn_is_ln);
+
+        // Transformer layers 0 .. L-1
+        for (size_t il = 0; il < g.layers.size(); ++il) {
+            const auto& ly = g.layers[il];
+            const auto& lo = slab.layer_offs[il];
+
+            // QKV projection
+            const bool packed_qkv = (ly.qkv_w != nullptr);
+            uint64_t off_q = off_qkv;
+            uint64_t off_k = 0, off_v = 0;
+            uint32_t q_stride = 0, kv_stride = 0;
+            if (packed_qkv) {
+                emit_ac_linear(M_total, off_norm, off_qkv, ly.qkv_w, 0u, lo.qkv_b, ly.qkv_b != nullptr);
+                off_k = off_qkv + static_cast<uint64_t>(q_dim) * 2ULL;
+                off_v = off_qkv + static_cast<uint64_t>(q_dim + kv_dim) * 2ULL;
+                q_stride = q_dim + 2u * kv_dim;
+                kv_stride = q_stride;
+            } else {
+                off_k = off_qkv + align_up_sz(static_cast<size_t>(M_total) * q_dim * 2u, 256u);
+                off_v = off_k + align_up_sz(static_cast<size_t>(M_total) * kv_dim * 2u, 256u);
+                emit_ac_multi_linear(M_total, off_norm, {
+                    {ly.q_w, off_q, lo.q_b, ly.q_b != nullptr},
+                    {ly.k_w, off_k, lo.k_b, ly.k_b != nullptr},
+                    {ly.v_w, off_v, lo.v_b, ly.v_b != nullptr},
+                });
+            }
+
+            // Fused QK-Norm + RoPE + KV Cache Write + GQA Online FlashAttention
+            {
+                GqaAttentionConfig ga;
+                ga.M = M_total;
+                ga.kv_bucket = kv_bucket;
+                ga.max_seq = sh.max_seq;
+                ga.n_heads = n_heads;
+                ga.n_kv_heads = n_kv_heads;
+                ga.head_dim = D;
+                ga.rotary_dim = ly.has_rope ? static_cast<uint32_t>(ly.rope.n_dims) : 0u;
+                ga.has_rope = ly.has_rope;
+                ga.rope_interleaved = ly.has_rope && (ly.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                ga.attn_scale = ly.attn_scale;
+                ga.has_qk_norm = (ly.q_norm_w != nullptr && ly.k_norm_w != nullptr);
+                ga.rms_eps = ly.qk_norm_eps;
+                ga.n_streams = B;
+                ga.tag_q = kTagAct;
+                ga.tag_k = kTagAct;
+                ga.tag_v = kTagAct;
+                ga.tag_out = kTagAct;
+                ga.offset_q = off_q;
+                ga.offset_k = off_k;
+                ga.offset_v = off_v;
+                ga.offset_out = off_attn_out;
+                ga.q_row_stride_elems = q_stride;
+                ga.kv_row_stride_elems = kv_stride;
+                ga.tag_qk_norm_w = kTagParams;
+                ga.offset_q_norm_w = lo.q_nw;
+                ga.offset_k_norm_w = lo.k_nw;
+
+                const uint64_t lbase = static_cast<uint64_t>(il) * sh.layer_stride;
+                ga.tag_kv_k_read = kTagKvRead;
+                ga.tag_kv_v_read = kTagKvRead;
+                ga.offset_kv_k_read = lbase;
+                ga.offset_kv_v_read = lbase + sh.half_kv_bytes;
+                ga.kv_read_stream_stride = sh.stream_stride;
+
+                if (g.is_static_cache) {
+                    if (B == 1u) {
+                        ga.tag_kv_k_write = kTagKvWrite;
+                        ga.tag_kv_v_write = kTagKvWrite;
+                        ga.offset_kv_k_write = lbase;
+                        ga.offset_kv_v_write = lbase + sh.half_kv_bytes;
+                        ga.kv_write_sub256_offs[0] = static_cast<uint16_t>((static_cast<uint64_t>(slots[0]) * D * 2ULL) & 255ULL);
+                    } else {
+                        ga.per_token_kv_write = true;
+                        ga.offset_kv_k_write = lbase;
+                        ga.offset_kv_v_write = lbase + sh.half_kv_bytes;
+                        for (uint32_t b = 0; b < B && b < GqaAttentionConfig::kMaxTagStreams; ++b) {
+                            ga.kv_write_tags[b] = static_cast<uint8_t>(22u + b);
+                            ga.kv_write_sub256_offs[b] = static_cast<uint16_t>((static_cast<uint64_t>(slots[b]) * D * 2ULL) & 255ULL);
+                        }
+                    }
+                } else {
+                    // Prefill writes at pos 0 directly into kTagKvRead
+                    ga.tag_kv_k_write = kTagKvRead;
+                    ga.tag_kv_v_write = kTagKvRead;
+                    ga.offset_kv_k_write = lbase;
+                    ga.offset_kv_v_write = lbase + sh.half_kv_bytes;
+                }
+
+                ga.tag_rope_mask = kTagDyn;
+                ga.offset_rope_cos = prog.off_rope_cos;
+                ga.offset_rope_sin = prog.off_rope_sin;
+                ga.offset_attn_mask = prog.off_attn_mask;
+                ga.emit_end_barrier = true;
+                ga.barrier_msg_id = take_msg();
+                emit_gqa_attention_4core(cmd, ga);
+            }
+
+            // O projection + Fused Residual + Post-Norm
+            emit_ac_linear(M_total, off_attn_out, off_proj_tmp, ly.o_w, 0u, lo.o_b, ly.o_b != nullptr);
+            emit_ac_res_norm(off_hidden, off_proj_tmp, off_hidden, off_norm,
+                             lo.ffn_nw, lo.ffn_nb, ly.ffn_norm_b != nullptr, ly.ffn_norm_eps, ly.ffn_is_ln);
+
+            // FFN
+            if (ly.is_swiglu) {
+                emit_ac_multi_linear(M_total, off_norm, {
+                    {ly.gate_w, off_gate, lo.gate_b, ly.gate_b != nullptr},
+                    {ly.up_w, off_up, lo.up_b, ly.up_b != nullptr},
+                });
+                SwiGluConfig sg;
+                sg.M = M_total;
+                sg.ffn_size = ly.ffn_size;
+                sg.act = GluAct::Silu;
+                sg.tag_gate = kTagAct;
+                sg.offset_gate = off_gate;
+                sg.tag_up = kTagAct;
+                sg.offset_up = off_up;
+                sg.tag_output = kTagAct;
+                sg.offset_output = off_gate;
+                sg.emit_end_barrier = true;
+                sg.barrier_msg_id = take_msg();
+                emit_swiglu_4core(cmd, sg);
+                emit_ac_linear(M_total, off_gate, off_proj_tmp, ly.down_w, 0u, lo.down_b, ly.down_b != nullptr);
+            } else {
+                emit_ac_linear(M_total, off_norm, off_up, ly.up_w, 0u, lo.up_b, ly.up_b != nullptr,
+                               ly.gelu_erf ? MatMulPostAct::GeluErf : MatMulPostAct::GeluTanh);
+                emit_ac_linear(M_total, off_up, off_proj_tmp, ly.down_w, 0u, lo.down_b, ly.down_b != nullptr);
+            }
+
+            // Fuse Residual Add with NEXT layer's input norm OR Final Norm!
+            if (il + 1u < g.layers.size()) {
+                const auto& nly = g.layers[il + 1u];
+                const auto& nlo = slab.layer_offs[il + 1u];
+                emit_ac_res_norm(off_hidden, off_proj_tmp, off_hidden, off_norm,
+                                 nlo.attn_nw, nlo.attn_nb, nly.attn_norm_b != nullptr,
+                                 nly.attn_norm_eps, nly.attn_is_ln);
+            } else {
+                emit_ac_res_norm(off_hidden, off_proj_tmp, off_hidden, off_norm,
+                                 slab.off_final_nw, slab.off_final_nb, g.final_norm_b != nullptr,
+                                 g.final_norm_eps, g.final_is_ln);
+            }
+        }
+
+        // Optional second Final LayerNorm
+        if (g.final2_norm_w) {
+            emit_ac_norm(off_norm, off_norm, slab.off_final2_nw, slab.off_final2_nb,
+                         g.final2_norm_b != nullptr, g.final2_norm_eps, g.final2_is_ln);
+        }
+
+        // LM Head (LastStep slice if g.slice_last_step && B == 1 && M_seq > 1)
+        const uint64_t head_in_off = (g.slice_last_step && B == 1u && M_seq > 1u)
+                                         ? (off_norm + static_cast<uint64_t>(M_seq - 1u) * H * 2ULL)
+                                         : off_norm;
+        emit_ac_linear(M_head, head_in_off, off_logits, g.lm_head_w, vocab_pad,
+                       slab.off_lm_head_b, g.lm_head_b != nullptr);
+
+        cmd.finalize();
+        prog.prog = detail::StaticProgram::upload(*rt, cmd, mmap);
+        pit = cs.audio_causal_progs.emplace(pkey, std::move(prog)).first;
+        cs.audio_causal_prog_lru.push_back(pkey);
+    }
+    auto& prog = pit->second;
+
+    // 5. Stage per-step inputs (hidden/embedding + RoPE cos/sin + attention mask)
+    {
+        std::vector<float> inp_f32;
+        if (g.input_emb) {
+            inp_f32 = fetch_tensor_as_f32_flat(g.input_emb);
+        } else {
+            // GET_ROWS(tok_emb_w, tok_ids) + GET_ROWS(pos_emb_w, pos_ids)
+            const auto tids = fetch_tensor_i64_flat(g.tok_ids);
+            const auto pids = fetch_tensor_i64_flat(g.pos_ids);
+            if (tids.size() < M_total || pids.size() < M_total) return false;
+            inp_f32.resize(static_cast<size_t>(M_total) * H, 0.0f);
+            auto read_row = [&](const ggml_tensor* emb, int64_t row, float* dst, bool add) {
+                const size_t row_bytes = static_cast<size_t>(emb->nb[1]);
+                const size_t off = static_cast<size_t>(row) * row_bytes;
+                std::vector<uint8_t> raw(row_bytes);
+                if (emb->buffer && !ggml_backend_buffer_is_host(emb->buffer)) {
+                    BufferContext* bctx = find_buffer(emb->buffer);
+                    if (bctx) bctx->read_raw(bctx->offset_of(emb) + off, raw.data(), row_bytes);
+                } else if (emb->data) {
+                    std::memcpy(raw.data(), reinterpret_cast<const uint8_t*>(emb->data) + off, row_bytes);
+                }
+                std::vector<float> tmp(H, 0.0f);
+                if (emb->type == GGML_TYPE_F32) {
+                    std::memcpy(tmp.data(), raw.data(), H * sizeof(float));
+                } else if (emb->type == GGML_TYPE_F16) {
+                    const auto* p16 = reinterpret_cast<const uint16_t*>(raw.data());
+                    for (uint32_t j = 0; j < H; ++j) tmp[j] = f16_to_f32(p16[j]);
+                } else if (emb->type == GGML_TYPE_BF16) {
+                    bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(raw.data()), tmp.data(), H);
+                } else {
+                    // Quantized embedding row (e.g. Q8_0 / Q4_K)
+                    const auto* traits = ggml_get_type_traits(emb->type);
+                    if (traits && traits->to_float) {
+                        traits->to_float(raw.data(), tmp.data(), static_cast<int64_t>(H));
+                    }
+                }
+                if (add) {
+                    for (uint32_t j = 0; j < H; ++j) dst[j] += tmp[j];
+                } else {
+                    std::memcpy(dst, tmp.data(), H * sizeof(float));
+                }
+            };
+            for (uint32_t m = 0; m < M_total; ++m) {
+                read_row(g.tok_emb_w, tids[m], inp_f32.data() + static_cast<size_t>(m) * H, false);
+                read_row(g.pos_emb_w, pids[m], inp_f32.data() + static_cast<size_t>(m) * H, true);
+            }
+        }
+        upload_f32_as_bf16_slice(prog.act_ion, prog.off_in, inp_f32.data(), inp_f32.size(), mmap);
+    }
+
+    if (slab.has_rope_table) {
+        std::vector<int32_t> pos(M_total, 0);
+        if (g.rope_positions) {
+            const auto raw_pos = fetch_tensor_i64_flat(g.rope_positions);
+            for (uint32_t i = 0; i < M_total && i < raw_pos.size(); ++i) {
+                pos[i] = static_cast<int32_t>(raw_pos[i]);
+            }
+        } else {
+            for (uint32_t i = 0; i < M_total; ++i) pos[i] = static_cast<int32_t>(i);
+        }
+        const size_t cs_elems = static_cast<size_t>(M_total) * (D / 2u);
+        std::vector<float> cos_buf(cs_elems), sin_buf(cs_elems);
+        compute_ggml_rope_cos_sin_fast(slab.rope_table, pos.data(), M_total, cos_buf.data(), sin_buf.data());
+        prog.dyn_ion.upload(cos_buf.data(), cs_elems * sizeof(float), prog.off_rope_cos);
+        prog.dyn_ion.upload(sin_buf.data(), cs_elems * sizeof(float), prog.off_rope_sin);
+    }
+
+    {
+        std::vector<float> mask(static_cast<size_t>(M_total) * kv_bucket, -1e9f);
+        if (g.is_static_cache) {
+            if (g.attention_mask) {
+                const auto raw_m = fetch_tensor_as_f32_flat(g.attention_mask);
+                const uint32_t m_cols = static_cast<uint32_t>(g.attention_mask->ne[0]);
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint32_t lim = std::min(kv_bucket, m_cols);
+                    for (uint32_t j = 0; j < lim; ++j) {
+                        const float v = raw_m[static_cast<size_t>(b) * m_cols + j];
+                        mask[static_cast<size_t>(b) * kv_bucket + j] = (std::isfinite(v) && v > -1e9f) ? v : -1e9f;
+                    }
+                }
+            } else {
+                for (uint32_t b = 0; b < B; ++b) {
+                    for (int32_t j = 0; j <= slots[b]; ++j) {
+                        mask[static_cast<size_t>(b) * kv_bucket + j] = 0.0f;
+                    }
+                }
+            }
+        } else {
+            // Causal prefill mask [M_seq, kv_bucket]
+            for (uint32_t i = 0; i < M_seq; ++i) {
+                for (uint32_t j = 0; j <= i; ++j) {
+                    mask[static_cast<size_t>(i) * kv_bucket + j] = 0.0f;
+                }
+            }
+        }
+        prog.dyn_ion.upload(mask.data(), mask.size() * sizeof(float), prog.off_attn_mask);
+    }
+
+    // 6. Launch single 1-Launch NPU program!
+    {
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({prog.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+        req.inputs.push_back({sh.kv_ion.device_addr(), make_tagged_addr(5u, 0), 0});
+        if (g.is_static_cache) {
+            if (B == 1u) {
+                const uint64_t w_addr = (sh.kv_ion.device_addr() + static_cast<uint64_t>(slots[0]) * D * 2ULL) & ~255ULL;
+                req.inputs.push_back({w_addr, make_tagged_addr(7u, 0), 0});
+            } else {
+                for (uint32_t b = 0; b < B; ++b) {
+                    const uint64_t w_addr = (sh.kv_ion.device_addr() +
+                                             static_cast<uint64_t>(b) * sh.stream_stride +
+                                             static_cast<uint64_t>(slots[b]) * D * 2ULL) & ~255ULL;
+                    req.inputs.push_back({w_addr, make_tagged_addr(static_cast<uint8_t>(22u + b), 0), 0});
+                }
+            }
+        }
+        req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+        req.inputs.push_back({slab.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
+        req.inputs.push_back({slab.params_ion.device_addr(), make_tagged_addr(19u, 0), 0});
+        req.inputs.push_back({prog.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+        req.outputs.push_back({prog.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+        req.outputs.push_back({sh.kv_ion.device_addr(), make_tagged_addr(5u, 0), 0});
+        prog.prog.fill_request(req);
+        rt->launch_sync(req);
+        ctx.stats.multi_fullnet_launches++;
+    }
+
+    // 7. Read back logits (+ optional last_hidden) & sync updated KV rows to GGML tensors
+    {
+        const uint32_t M_head = g.slice_last_step ? B : M_total;
+        std::vector<float> logits_f32(static_cast<size_t>(M_head) * g.vocab);
+        if (vocab_pad == g.vocab) {
+            download_bf16_as_f32_slice(prog.act_ion, prog.off_logits_out, logits_f32.data(), logits_f32.size(), mmap);
+        } else {
+            std::vector<float> tmp_pad(static_cast<size_t>(M_head) * vocab_pad);
+            download_bf16_as_f32_slice(prog.act_ion, prog.off_logits_out, tmp_pad.data(), tmp_pad.size(), mmap);
+            for (uint32_t m = 0; m < M_head; ++m) {
+                std::memcpy(logits_f32.data() + static_cast<size_t>(m) * g.vocab,
+                            tmp_pad.data() + static_cast<size_t>(m) * vocab_pad,
+                            static_cast<size_t>(g.vocab) * sizeof(float));
+            }
+        }
+        store_f32_to_tensor(g.logits_out, logits_f32);
+
+        if (g.hidden_out) {
+            const uint32_t h_rows = static_cast<uint32_t>(ggml_nelements(g.hidden_out) / H);
+            const uint64_t h_off = (h_rows == 1u && M_total > 1u)
+                                       ? (prog.off_hidden_out + static_cast<uint64_t>(M_total - 1u) * H * 2ULL)
+                                       : prog.off_hidden_out;
+            std::vector<float> h_f32(static_cast<size_t>(h_rows) * H);
+            download_bf16_as_f32_slice(prog.act_ion, h_off, h_f32.data(), h_f32.size(), mmap);
+            store_f32_to_tensor(g.hidden_out, h_f32);
+        }
+    }
+
+    if (g.is_static_cache) {
+        for (uint32_t il = 0; il < g.layers.size(); ++il) {
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint32_t sl = static_cast<uint32_t>(slots[b]);
+                writeback_shadow_kv_to_ggml(g.layers[il].cache_k, false, sh, il, b, sl, sl, 1u, false, mmap);
+                writeback_shadow_kv_to_ggml(g.layers[il].cache_v, true, sh, il, b, sl, sl, 1u, false, mmap);
+            }
+        }
+        if (B == 1u) sh.last_slot = slots[0];
+    } else {
+        for (uint32_t il = 0; il < g.layers.size(); ++il) {
+            const auto& ly = g.layers[il];
+            if (ly.k_export_dst) {
+                const bool is_hm = (ly.k_cpy_cache_base == nullptr) &&
+                                   (ly.k_export_dst->ne[1] == static_cast<int64_t>(M_seq)) &&
+                                   (ly.k_export_dst->ne[2] == static_cast<int64_t>(n_kv_heads));
+                const ggml_tensor* target = ly.k_cpy_cache_base ? ly.k_cpy_cache_base : ly.k_export_dst;
+                writeback_shadow_kv_to_ggml(target, false, sh, il, 0u, 0u, 0u, M_seq, is_hm, mmap);
+            }
+            if (ly.v_export_dst) {
+                const bool is_hm = (ly.v_cpy_cache_base == nullptr) &&
+                                   (ly.v_export_dst->ne[1] == static_cast<int64_t>(M_seq)) &&
+                                   (ly.v_export_dst->ne[2] == static_cast<int64_t>(n_kv_heads));
+                const ggml_tensor* target = ly.v_cpy_cache_base ? ly.v_cpy_cache_base : ly.v_export_dst;
+                writeback_shadow_kv_to_ggml(target, true, sh, il, 0u, 0u, 0u, M_seq, is_hm, mmap);
+            }
+        }
+        if (B == 1u && kv_key_k0 != nullptr) {
+            sh.last_slot = static_cast<int32_t>(M_seq) - 1;
+        }
+    }
+
+    if (ctx.debug && ctx.stats.llm_fused_calls < 8) {
+        std::fprintf(stderr,
+                     "[cv84x6-audio] FUSED AudioCausalDecoder: L=%zu B=%u M=%u H=%u->%u heads=%u/%u D=%u kv=%u static=%d hid=%d slice=%d\n",
+                     g.layers.size(), B, M_seq, g.H_in, H, n_heads, n_kv_heads, D, kv_bucket,
+                     g.is_static_cache ? 1 : 0, g.hidden_out ? 1 : 0, g.slice_last_step ? 1 : 0);
+    }
+    ctx.stats.llm_fused_calls++;
+    out_status = GGML_STATUS_SUCCESS;
+    return true;
+}
+
+// ============================================================================
+// Phase 2B: Pure-Topology 1-Launch Audio U-Net DiT + WaveNet CFM Estimator
+//   Accelerates IndexTTS-2.5 S2Mel CFM (13L U-Net DiT + 8L WaveNet + Final)
+//   into 1 launch per Euler step (25 launches total vs ~14,000, 0 CPU fallbacks).
+// ============================================================================
+
+struct MatchedAdaRmsNorm {
+    const ggml_tensor* norm_w = nullptr;
+    float eps = 1e-5f;
+    const ggml_tensor* mod_w = nullptr;
+    const ggml_tensor* mod_b = nullptr;
+};
+
+struct MatchedDitLayer {
+    const ggml_tensor* skip_w = nullptr;
+    const ggml_tensor* skip_b = nullptr;
+    const ggml_tensor* skip_src = nullptr;
+    MatchedAdaRmsNorm attn_norm;
+    const ggml_tensor* qkv_w = nullptr;
+    const ggml_tensor* o_w = nullptr;
+    RopeOpSpec rope;
+    float attn_scale = 0.0f;
+    MatchedAdaRmsNorm ffn_norm;
+    const ggml_tensor* ffn_w1 = nullptr; // gate
+    const ggml_tensor* ffn_w3 = nullptr; // up
+    const ggml_tensor* ffn_w2 = nullptr; // down
+    uint32_t ffn_size = 0;
+};
+
+struct MatchedWaveNetLayer {
+    const ggml_tensor* in_w = nullptr;
+    const ggml_tensor* in_b = nullptr;
+    const ggml_tensor* res_skip_w = nullptr;
+    const ggml_tensor* res_skip_b = nullptr;
+    uint32_t kernel_size = 5;
+    uint32_t pad = 2;
+};
+
+struct MatchedAudioDitCfmGraph {
+    const ggml_tensor* x_bct = nullptr;
+    const ggml_tensor* prompt_bct = nullptr;
+    const ggml_tensor* cond_btc = nullptr;
+    const ggml_tensor* style_bc = nullptr;
+    const ggml_tensor* timestep_b = nullptr;
+    const ggml_tensor* positions = nullptr;
+    const ggml_tensor* output_bct = nullptr;
+
+    const ggml_tensor* t1_freqs = nullptr;
+    const ggml_tensor* t1_w0 = nullptr;
+    const ggml_tensor* t1_b0 = nullptr;
+    const ggml_tensor* t1_w2 = nullptr;
+    const ggml_tensor* t1_b2 = nullptr;
+    const ggml_tensor* t2_freqs = nullptr;
+    const ggml_tensor* t2_w0 = nullptr;
+    const ggml_tensor* t2_b0 = nullptr;
+    const ggml_tensor* t2_w2 = nullptr;
+    const ggml_tensor* t2_b2 = nullptr;
+
+    const ggml_tensor* cond_proj_w = nullptr;
+    const ggml_tensor* cond_proj_b = nullptr;
+    const ggml_tensor* cond_x_merge_w = nullptr;
+    const ggml_tensor* cond_x_merge_b = nullptr;
+
+    std::vector<MatchedDitLayer> dit_layers;
+    std::vector<int> skip_from_layer; // -1 if no skip, else source layer index
+
+    MatchedAdaRmsNorm dit_norm;
+    const ggml_tensor* skip_linear_w = nullptr;
+    const ggml_tensor* skip_linear_b = nullptr;
+    const ggml_tensor* conv1_w = nullptr;
+    const ggml_tensor* conv1_b = nullptr;
+    const ggml_tensor* res_proj_w = nullptr;
+    const ggml_tensor* res_proj_b = nullptr;
+
+    const ggml_tensor* wn_cond_w = nullptr;
+    const ggml_tensor* wn_cond_b = nullptr;
+    std::vector<MatchedWaveNetLayer> wn_layers;
+
+    const ggml_tensor* final_mod_w = nullptr;
+    const ggml_tensor* final_mod_b = nullptr;
+    float final_ln_eps = 1e-6f;
+    const ggml_tensor* final_lin_w = nullptr;
+    const ggml_tensor* final_lin_b = nullptr;
+    const ggml_tensor* conv2_w = nullptr;
+    const ggml_tensor* conv2_b = nullptr;
+
+    uint32_t B = 0, T = 0, H = 0, mel_dim = 0, style_dim = 0;
+    uint32_t n_heads = 0, head_dim = 0;
+    uint64_t hash = 0;
+};
+
+// Match Conv1d(w, x) [+ bias]: GGML_OP_MUL_MAT(IM2COL(w, x), w) or GGML_OP_CONV_1D
+bool ac_match_conv1d(const ggml_tensor* node, const ggml_tensor*& out_x,
+                     const ggml_tensor*& out_w, const ggml_tensor*& out_b,
+                     uint32_t& out_k) noexcept {
+    out_x = out_w = out_b = nullptr;
+    out_k = 1;
+    if (!node) return false;
+    auto unwrap_weight = [](const ggml_tensor* t) -> const ggml_tensor* {
+        for (int i = 0; i < 8 && t; ++i) {
+            if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT ||
+                t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_DUP ||
+                t->op == GGML_OP_CPY) {
+                t = t->src[0];
+            } else {
+                break;
+            }
+        }
+        return t;
+    };
+    const ggml_tensor* cur = ac_strip_reshape_cont(node);
+    if (cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        if (const ggml_tensor* b1 = ac_extract_1d_leaf(cur->src[1])) {
+            out_b = b1;
+            cur = ac_strip_reshape_cont(cur->src[0]);
+        } else if (const ggml_tensor* b0 = ac_extract_1d_leaf(cur->src[0])) {
+            out_b = b0;
+            cur = ac_strip_reshape_cont(cur->src[1]);
+        }
+    }
+    cur = ac_strip_views(cur, true);
+    if (!cur) return false;
+    if (cur->op == GGML_OP_MUL_MAT && cur->src[0] && cur->src[1]) {
+        const ggml_tensor* s0 = ac_strip_views(cur->src[0], true);
+        const ggml_tensor* s1 = ac_strip_views(cur->src[1], true);
+        const ggml_tensor* im2 = nullptr;
+        const ggml_tensor* wc = nullptr;
+        if (s0 && s0->op == GGML_OP_IM2COL && s0->src[0] && s0->src[1]) {
+            im2 = s0;
+            wc = unwrap_weight(s1);
+        } else if (s1 && s1->op == GGML_OP_IM2COL && s1->src[0] && s1->src[1]) {
+            im2 = s1;
+            wc = unwrap_weight(s0);
+        }
+        if (im2 && wc) {
+            const ggml_tensor* w = unwrap_weight(im2->src[0]);
+            if (!ac_is_leaf(w) || w != wc) return false;
+            out_w = w;
+            out_x = im2->src[1];
+            out_k = static_cast<uint32_t>(w->ne[0]);
+            return true;
+        }
+        // Per-tap 1x1 conv lowered to MUL_MAT directly
+        const ggml_tensor* w0 = unwrap_weight(s0);
+        if (ac_is_leaf(w0)) {
+            out_w = w0;
+            out_x = cur->src[1];
+            out_k = 1;
+            return true;
+        }
+    }
+    // Check batched CONCAT of per-batch Conv1d (batch > 1 in Conv1dModule!)
+    if (cur->op == GGML_OP_CONCAT && cur->src[0] && cur->src[1]) {
+        const ggml_tensor* x0 = nullptr;
+        const ggml_tensor* w0 = nullptr;
+        const ggml_tensor* b0 = nullptr;
+        uint32_t k0 = 1;
+        if (ac_match_conv1d(cur->src[0], x0, w0, b0, k0)) {
+            out_w = w0;
+            out_x = ac_strip_views(x0, false);
+            out_k = k0;
+            if (!out_b) out_b = b0;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ac_match_ada_rmsnorm(const ggml_tensor* node, const ggml_tensor*& out_x,
+                          const ggml_tensor*& out_emb, MatchedAdaRmsNorm& out) noexcept {
+    out_x = out_emb = nullptr;
+    if (!node) return false;
+    const ggml_tensor* add = ac_strip_reshape_cont(node);
+    if (!add || add->op != GGML_OP_ADD || !add->src[0] || !add->src[1]) return false;
+    const ggml_tensor* mul = ac_strip_reshape_cont(add->src[0]);
+    const ggml_tensor* bias_rep = add->src[1];
+    if (!mul || mul->op != GGML_OP_MUL) {
+        mul = ac_strip_reshape_cont(add->src[1]);
+        bias_rep = add->src[0];
+    }
+    if (!mul || mul->op != GGML_OP_MUL || !mul->src[0] || !mul->src[1]) return false;
+
+    auto trace_mod = [](const ggml_tensor* t, const ggml_tensor*& emb,
+                        const ggml_tensor*& mw, const ggml_tensor*& mb) -> bool {
+        const ggml_tensor* u = t;
+        if (u && u->op == GGML_OP_REPEAT && u->src[0]) u = u->src[0];
+        u = ac_strip_views(u, true);
+        return ac_match_linear(u, emb, mw, mb);
+    };
+    const ggml_tensor* emb_b = nullptr;
+    const ggml_tensor* mw_b = nullptr;
+    const ggml_tensor* mb_b = nullptr;
+    if (!trace_mod(bias_rep, emb_b, mw_b, mb_b)) return false;
+
+    const ggml_tensor* emb_w = nullptr;
+    const ggml_tensor* mw_w = nullptr;
+    const ggml_tensor* mb_w = nullptr;
+    const ggml_tensor* normed = nullptr;
+    if (trace_mod(mul->src[1], emb_w, mw_w, mb_w)) {
+        normed = mul->src[0];
+    } else if (trace_mod(mul->src[0], emb_w, mw_w, mb_w)) {
+        normed = mul->src[1];
+    } else {
+        return false;
+    }
+    if (mw_w != mw_b || ac_strip_reshape_cont(emb_w) != ac_strip_reshape_cont(emb_b)) return false;
+
+    const ggml_tensor* nb_unused = nullptr;
+    bool is_ln = false;
+    if (!ac_match_norm(normed, out_x, out.norm_w, nb_unused, out.eps, is_ln) || is_ln) return false;
+    out.mod_w = mw_w;
+    out.mod_b = mb_w;
+    out_emb = ac_strip_reshape_cont(emb_w);
+    return true;
+}
+
+bool ac_match_timestep_emb(const ggml_tensor* node, const ggml_tensor*& out_t,
+                           const ggml_tensor*& out_freqs, const ggml_tensor*& out_w0,
+                           const ggml_tensor*& out_b0, const ggml_tensor*& out_w2,
+                           const ggml_tensor*& out_b2) noexcept {
+    const ggml_tensor* silu_out = nullptr;
+    if (!ac_match_linear(node, silu_out, out_w2, out_b2)) return false;
+    const ggml_tensor* l0_out = nullptr;
+    if (!ac_match_unary(silu_out, GGML_UNARY_OP_SILU, l0_out)) return false;
+    const ggml_tensor* cat_in = nullptr;
+    if (!ac_match_linear(l0_out, cat_in, out_w0, out_b0)) return false;
+    const ggml_tensor* cat = ac_strip_views(cat_in, true);
+    if (!cat || cat->op != GGML_OP_CONCAT || !cat->src[0] || !cat->src[1]) return false;
+    const ggml_tensor* c0 = ac_strip_views(cat->src[0], true);
+    if (!c0 || (c0->op != GGML_OP_COS && c0->op != GGML_OP_SIN) || !c0->src[0]) return false;
+    const ggml_tensor* sc = ac_strip_views(c0->src[0], true);
+    if (sc && sc->op == GGML_OP_SCALE && sc->src[0]) sc = ac_strip_views(sc->src[0], true);
+    if (!sc || sc->op != GGML_OP_MUL || !sc->src[0] || !sc->src[1]) return false;
+    const ggml_tensor* a = ac_extract_1d_leaf(sc->src[0]);
+    const ggml_tensor* b = ac_extract_1d_leaf(sc->src[1]);
+    if (!a || !b) return false;
+    if (ggml_nelements(a) < ggml_nelements(b)) {
+        out_t = a;
+        out_freqs = b;
+    } else {
+        out_t = b;
+        out_freqs = a;
+    }
+    return true;
+}
+
+bool match_audio_dit_cfm_graph(const ggml_cgraph* cgraph, MatchedAudioDitCfmGraph& out) {
+    out = MatchedAudioDitCfmGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 800 || n_nodes > 3000) return false;
+    auto dbg = [&](const char*, const ggml_tensor* = nullptr) -> bool { return false; };
+
+    const ggml_tensor* last = ggml_graph_node(cg, n_nodes - 1);
+    if (!last || last->type != GGML_TYPE_F32 || last->ne[3] != 1) return dbg("last_type", last);
+    out.output_bct = last;
+    out.T = static_cast<uint32_t>(last->ne[0]);
+    out.mel_dim = static_cast<uint32_t>(last->ne[1]);
+    out.B = static_cast<uint32_t>(last->ne[2]);
+    if (out.B == 0 || out.B > 4u || out.T < 4u || out.mel_dim == 0 || (out.mel_dim % 16u) != 0) {
+        return dbg("dims", last);
+    }
+
+    // 1. conv2 (1x1 Conv1d: H -> mel_dim)
+    const ggml_tensor* pre_conv2 = nullptr;
+    uint32_t c2_k = 0;
+    if (!ac_match_conv1d(last, pre_conv2, out.conv2_w, out.conv2_b, c2_k) || c2_k != 1u) return dbg("conv2", last);
+    const ggml_tensor* final_out = ac_strip_views(pre_conv2, true);
+
+    // 2. cfm_final_layer: Linear(final_lin) <- ADD(MUL(NORM(hidden), add_one(scale)), shift)
+    const ggml_tensor* fl_mod = nullptr;
+    if (!ac_match_linear(final_out, fl_mod, out.final_lin_w, out.final_lin_b)) return dbg("final_lin", final_out);
+    out.H = static_cast<uint32_t>(out.final_lin_w->ne[0]);
+    if (out.H < 128u || (out.H % 16u) != 0) return dbg("H_align", out.final_lin_w);
+
+    fl_mod = ac_strip_reshape_cont(fl_mod);
+    if (!fl_mod || fl_mod->op != GGML_OP_ADD || !fl_mod->src[0] || !fl_mod->src[1]) return dbg("fl_add", fl_mod);
+    const ggml_tensor* fl_mul = ac_strip_reshape_cont(fl_mod->src[0]);
+    const ggml_tensor* fl_shift = fl_mod->src[1];
+    if (!fl_mul || fl_mul->op != GGML_OP_MUL) {
+        fl_mul = ac_strip_reshape_cont(fl_mod->src[1]);
+        fl_shift = fl_mod->src[0];
+    }
+    if (!fl_mul || fl_mul->op != GGML_OP_MUL || !fl_mul->src[0] || !fl_mul->src[1]) return dbg("fl_mul", fl_mul);
+
+    // Trace shift back to final_modulation(SiLU(t1))
+    const ggml_tensor* fl_silu = nullptr;
+    {
+        const ggml_tensor* sh_u = (fl_shift->op == GGML_OP_REPEAT && fl_shift->src[0]) ? fl_shift->src[0] : fl_shift;
+        sh_u = ac_strip_views(sh_u, true);
+        if (!ac_match_linear(sh_u, fl_silu, out.final_mod_w, out.final_mod_b)) return dbg("fl_mod_lin", sh_u);
+    }
+    const ggml_tensor* t1_node = nullptr;
+    if (!ac_match_unary(fl_silu, GGML_UNARY_OP_SILU, t1_node)) return dbg("fl_silu", fl_silu);
+    t1_node = ac_strip_reshape_cont(t1_node);
+    if (!ac_match_timestep_emb(t1_node, out.timestep_b, out.t1_freqs, out.t1_w0, out.t1_b0, out.t1_w2, out.t1_b2)) {
+        return dbg("t1_emb", t1_node);
+    }
+
+    const ggml_tensor* fl_norm = ac_strip_reshape_cont(fl_mul->src[0]);
+    if (!fl_norm || fl_norm->op != GGML_OP_NORM) fl_norm = ac_strip_reshape_cont(fl_mul->src[1]);
+    if (!fl_norm || fl_norm->op != GGML_OP_NORM || !fl_norm->src[0]) return dbg("fl_norm", fl_norm);
+    out.final_ln_eps = ac_op_f32(fl_norm, 0);
+
+    // 3. ADD(wavenet_out, Linear(res_projection, hidden_post_skip))
+    const ggml_tensor* post_wn_add = ac_strip_reshape_cont(fl_norm->src[0]);
+    if (!post_wn_add || post_wn_add->op != GGML_OP_ADD || !post_wn_add->src[0] || !post_wn_add->src[1]) return dbg("post_wn_add", post_wn_add);
+    const ggml_tensor* hidden_post_skip = nullptr;
+    const ggml_tensor* wn_out = nullptr;
+    if (ac_match_linear(post_wn_add->src[1], hidden_post_skip, out.res_proj_w, out.res_proj_b)) {
+        wn_out = ac_strip_views(post_wn_add->src[0], true);
+    } else if (ac_match_linear(post_wn_add->src[0], hidden_post_skip, out.res_proj_w, out.res_proj_b)) {
+        wn_out = ac_strip_views(post_wn_add->src[1], true);
+    } else {
+        return dbg("res_proj", post_wn_add);
+    }
+
+    // 4. Walk 8L WaveNet backward from wn_out (sum of skip outputs)
+    std::vector<MatchedWaveNetLayer> rev_wn;
+    const ggml_tensor* wn_acc = wn_out;
+    const ggml_tensor* wn_x_in_expected = nullptr;
+    const ggml_tensor* t2_node = nullptr;
+    while (wn_acc && wn_acc->op == GGML_OP_ADD && wn_acc->src[0] && wn_acc->src[1]) {
+        const ggml_tensor* skip_term = wn_acc->src[1];
+        const ggml_tensor* prev_acc = wn_acc->src[0];
+        const ggml_tensor* acts_in = nullptr;
+        MatchedWaveNetLayer wl;
+        uint32_t rk = 0;
+        if (!ac_match_conv1d(ac_strip_views(skip_term, true), acts_in, wl.res_skip_w, wl.res_skip_b, rk) || rk != 1u) {
+            break;
+        }
+        // acts_in = MUL(TANH(slice0(acts)), SIGMOID(slice1(acts)))
+        const ggml_tensor* mul_a = ac_strip_views(acts_in, true);
+        if (!mul_a || mul_a->op != GGML_OP_MUL || !mul_a->src[0] || !mul_a->src[1]) return false;
+        const ggml_tensor* tanh_in = nullptr;
+        if (!ac_match_unary(mul_a->src[0], GGML_UNARY_OP_TANH, tanh_in)) {
+            if (!ac_match_unary(mul_a->src[1], GGML_UNARY_OP_TANH, tanh_in)) return false;
+        }
+        const ggml_tensor* add_g = ac_strip_views(tanh_in, true);
+        if (!add_g || add_g->op != GGML_OP_ADD || !add_g->src[0] || !add_g->src[1]) return false;
+
+        // One side of add_g is Conv1d(in_layer, ReflectPad1d(x)), other side is g_l from wavenet_cond(t2)
+        const ggml_tensor* padded_x = nullptr;
+        const ggml_tensor* g_side = nullptr;
+        uint32_t ik = 0;
+        if (ac_match_conv1d(add_g->src[0], padded_x, wl.in_w, wl.in_b, ik) && ik > 1u) {
+            g_side = add_g->src[1];
+        } else if (ac_match_conv1d(add_g->src[1], padded_x, wl.in_w, wl.in_b, ik) && ik > 1u) {
+            g_side = add_g->src[0];
+        } else {
+            return false;
+        }
+        wl.kernel_size = ik;
+        wl.pad = (ik - 1u) / 2u;
+        if (!out.wn_cond_w) {
+            const ggml_tensor* gu = (g_side->op == GGML_OP_REPEAT && g_side->src[0]) ? g_side->src[0] : g_side;
+            const ggml_tensor* t2_raw = nullptr;
+            uint32_t gk = 0;
+            if (!ac_match_conv1d(ac_strip_views(gu, true), t2_raw, out.wn_cond_w, out.wn_cond_b, gk)) {
+                return false;
+            }
+            t2_node = ac_strip_views(t2_raw, true);
+        }
+        const ggml_tensor* pad_n = ac_strip_views(padded_x, true);
+        if (!pad_n || pad_n->op != GGML_OP_PAD_REFLECT_1D || !pad_n->src[0]) return false;
+        wn_x_in_expected = ac_strip_views(pad_n->src[0], true);
+        rev_wn.push_back(wl);
+        wn_acc = ac_strip_reshape_cont(prev_acc);
+    }
+    if (rev_wn.empty() || !t2_node) return false;
+    out.wn_layers.assign(rev_wn.rbegin(), rev_wn.rend());
+
+    const ggml_tensor* t2_ts = nullptr;
+    if (!ac_match_timestep_emb(t2_node, t2_ts, out.t2_freqs, out.t2_w0, out.t2_b0, out.t2_w2, out.t2_b2)) {
+        return false;
+    }
+    if (t2_ts != out.timestep_b) return false;
+
+    // Match conv1(hidden_post_skip)
+    {
+        const ggml_tensor* c1_x = nullptr;
+        if (!ac_match_linear(wn_x_in_expected, c1_x, out.conv1_w, out.conv1_b)) return false;
+        if (ac_strip_reshape_cont(c1_x) != ac_strip_reshape_cont(hidden_post_skip)) return false;
+    }
+
+    // 5. skip_linear(Concat(dit_norm_out, x_T))
+    const ggml_tensor* sl_in = nullptr;
+    if (!ac_match_linear(hidden_post_skip, sl_in, out.skip_linear_w, out.skip_linear_b)) return false;
+    const ggml_tensor* sl_cat = ac_strip_views(sl_in, true);
+    if (!sl_cat || sl_cat->op != GGML_OP_CONCAT || !sl_cat->src[0] || !sl_cat->src[1]) return false;
+    const ggml_tensor* dit_norm_out = sl_cat->src[0];
+    out.x_bct = ac_strip_views(sl_cat->src[1], true);
+    if (!ac_is_leaf(out.x_bct)) return false;
+
+    // 6. dit_norm = AdaRMSNorm(dit_out, t1)
+    const ggml_tensor* dit_cur = nullptr;
+    const ggml_tensor* dit_norm_emb = nullptr;
+    if (!ac_match_ada_rmsnorm(dit_norm_out, dit_cur, dit_norm_emb, out.dit_norm)) return false;
+    if (dit_norm_emb != t1_node) return false;
+
+    // 7. Walk 13 DiT layers backward
+    std::vector<MatchedDitLayer> rev_dit;
+    std::vector<const ggml_tensor*> rev_layer_outs;
+    while (dit_cur) {
+        const ggml_tensor* add2 = ac_strip_reshape_cont(dit_cur);
+        if (!add2 || add2->op != GGML_OP_ADD || !add2->src[0] || !add2->src[1]) break;
+
+        MatchedDitLayer dl;
+        // FFN branch: Linear(w2) <- MUL(SILU(Linear(w1)), Linear(w3)) <- AdaRMSNorm(h, t1)
+        auto match_dit_ffn = [&](const ggml_tensor* br, const ggml_tensor* exp_h) -> bool {
+            const ggml_tensor* mul = nullptr;
+            const ggml_tensor* b_unused = nullptr;
+            if (!ac_match_linear(br, mul, dl.ffn_w2, b_unused)) return false;
+            mul = ac_strip_reshape_cont(mul);
+            if (!mul || mul->op != GGML_OP_MUL || !mul->src[0] || !mul->src[1]) return false;
+            const ggml_tensor* g_lin = nullptr;
+            const ggml_tensor* u_lin = nullptr;
+            if (ac_match_unary(mul->src[0], GGML_UNARY_OP_SILU, g_lin)) u_lin = mul->src[1];
+            else if (ac_match_unary(mul->src[1], GGML_UNARY_OP_SILU, g_lin)) u_lin = mul->src[0];
+            else return false;
+            const ggml_tensor* gx = nullptr;
+            const ggml_tensor* ux = nullptr;
+            if (!ac_match_linear(g_lin, gx, dl.ffn_w1, b_unused)) return false;
+            if (!ac_match_linear(u_lin, ux, dl.ffn_w3, b_unused)) return false;
+            if (ac_strip_reshape_cont(gx) != ac_strip_reshape_cont(ux)) return false;
+            dl.ffn_size = static_cast<uint32_t>(dl.ffn_w1->ne[1]);
+            const ggml_tensor* h_in = nullptr;
+            const ggml_tensor* emb = nullptr;
+            if (!ac_match_ada_rmsnorm(gx, h_in, emb, dl.ffn_norm)) return false;
+            return emb == t1_node && ac_strip_reshape_cont(h_in) == ac_strip_reshape_cont(exp_h);
+        };
+
+        const ggml_tensor* post_attn = nullptr;
+        if (match_dit_ffn(add2->src[1], add2->src[0])) post_attn = add2->src[0];
+        else if (match_dit_ffn(add2->src[0], add2->src[1])) post_attn = add2->src[1];
+        else break;
+
+        // Attn branch: ADD(x, O(FLASH_ATTN_EXT(RoPE(Q), RoPE(K), V)))
+        const ggml_tensor* add1 = ac_strip_reshape_cont(post_attn);
+        if (!add1 || add1->op != GGML_OP_ADD || !add1->src[0] || !add1->src[1]) return false;
+
+        auto match_dit_attn = [&](const ggml_tensor* br, const ggml_tensor* exp_x) -> bool {
+            const ggml_tensor* ctx_in = nullptr;
+            const ggml_tensor* b_unused = nullptr;
+            if (!ac_match_linear(br, ctx_in, dl.o_w, b_unused)) return false;
+            const ggml_tensor* fa = ac_strip_views(ctx_in, true);
+            if (!fa || fa->op != GGML_OP_FLASH_ATTN_EXT || !fa->src[0] || !fa->src[1] || !fa->src[2]) return false;
+            dl.attn_scale = ac_op_f32(fa, 0);
+            const uint32_t hd = static_cast<uint32_t>(fa->src[0]->ne[0]);
+            const uint32_t nh = static_cast<uint32_t>(fa->src[0]->ne[2]);
+            if (out.n_heads == 0) {
+                out.n_heads = nh;
+                out.head_dim = hd;
+            } else if (out.n_heads != nh || out.head_dim != hd) {
+                return false;
+            }
+            const ggml_tensor* qr = ac_strip_views(fa->src[0], true);
+            const ggml_tensor* kr = ac_strip_views(fa->src[1], true);
+            const ggml_tensor* vr = ac_strip_views(fa->src[2], true);
+            if (!qr || qr->op != GGML_OP_ROPE || !kr || kr->op != GGML_OP_ROPE) return false;
+            dl.rope.n_dims = ac_op_i32(qr, 1);
+            dl.rope.mode = ac_op_i32(qr, 2);
+            dl.rope.no_trunc = ac_op_i32(qr, 3);
+            dl.rope.n_ctx_orig = ac_op_i32(qr, 4);
+            dl.rope.freq_base = ac_op_f32(qr, 5);
+            dl.rope.freq_scale = ac_op_f32(qr, 6);
+            dl.rope.ext_factor = ac_op_f32(qr, 7);
+            dl.rope.attn_factor = ac_op_f32(qr, 8);
+            dl.rope.beta_fast = ac_op_f32(qr, 9);
+            dl.rope.beta_slow = ac_op_f32(qr, 10);
+            if (!out.positions) out.positions = qr->src[1];
+            else if (out.positions != qr->src[1]) return false;
+
+            const ggml_tensor* qkv_q = ac_strip_views(qr->src[0], true);
+            const ggml_tensor* qkv_k = ac_strip_views(kr->src[0], true);
+            const ggml_tensor* qkv_v = ac_strip_views(vr, true);
+            if (!qkv_q || qkv_q != qkv_k || qkv_q != qkv_v) return false;
+            const ggml_tensor* an_out = nullptr;
+            if (!ac_match_linear(qkv_q, an_out, dl.qkv_w, b_unused)) return false;
+            const ggml_tensor* x_in = nullptr;
+            const ggml_tensor* emb = nullptr;
+            if (!ac_match_ada_rmsnorm(an_out, x_in, emb, dl.attn_norm)) return false;
+            return emb == t1_node && ac_strip_reshape_cont(x_in) == ac_strip_reshape_cont(exp_x);
+        };
+
+        const ggml_tensor* x_pre = nullptr;
+        if (match_dit_attn(add1->src[1], add1->src[0])) x_pre = add1->src[0];
+        else if (match_dit_attn(add1->src[0], add1->src[1])) x_pre = add1->src[1];
+        else return false;
+
+        // Optional U-Net skip_in: Linear(Concat(x_prev, skip_tensor))
+        const ggml_tensor* x_next = ac_strip_reshape_cont(x_pre);
+        {
+            const ggml_tensor* sk_in = nullptr;
+            const ggml_tensor* sk_w = nullptr;
+            const ggml_tensor* sk_b = nullptr;
+            if (ac_match_linear(x_next, sk_in, sk_w, sk_b) &&
+                sk_w->ne[0] == static_cast<int64_t>(2u * out.H) &&
+                sk_w->ne[1] == static_cast<int64_t>(out.H)) {
+                const ggml_tensor* sk_cat = ac_strip_views(sk_in, true);
+                if (sk_cat && sk_cat->op == GGML_OP_CONCAT && sk_cat->src[0] && sk_cat->src[1]) {
+                    dl.skip_w = sk_w;
+                    dl.skip_b = sk_b;
+                    dl.skip_src = ac_strip_reshape_cont(sk_cat->src[1]);
+                    x_next = ac_strip_reshape_cont(sk_cat->src[0]);
+                }
+            }
+        }
+
+        rev_layer_outs.push_back(ac_strip_reshape_cont(dit_cur));
+        rev_dit.push_back(dl);
+        dit_cur = x_next;
+    }
+
+    if (rev_dit.size() < 4u) return false;
+    out.dit_layers.assign(rev_dit.rbegin(), rev_dit.rend());
+    std::vector<const ggml_tensor*> layer_outs(rev_layer_outs.rbegin(), rev_layer_outs.rend());
+    out.skip_from_layer.assign(out.dit_layers.size(), -1);
+    for (size_t i = 0; i < out.dit_layers.size(); ++i) {
+        if (out.dit_layers[i].skip_src) {
+            int found = -1;
+            for (size_t j = 0; j < i; ++j) {
+                if (layer_outs[j] == out.dit_layers[i].skip_src) {
+                    found = static_cast<int>(j);
+                    break;
+                }
+            }
+            if (found < 0) return false;
+            out.skip_from_layer[i] = found;
+        }
+    }
+
+    // 8. cond_x_merge(Concat(Concat(Concat(x_T, prompt_T), cond_proj(cond_btc)), bcast(style_bc)))
+    const ggml_tensor* m_in = nullptr;
+    if (!ac_match_linear(dit_cur, m_in, out.cond_x_merge_w, out.cond_x_merge_b)) return false;
+    const ggml_tensor* cat3 = ac_strip_views(m_in, true);
+    if (!cat3 || cat3->op != GGML_OP_CONCAT || !cat3->src[0] || !cat3->src[1]) return false;
+    out.style_bc = ac_extract_1d_leaf(cat3->src[1]);
+    if (!out.style_bc) return false;
+    out.style_dim = static_cast<uint32_t>(out.style_bc->ne[0]);
+
+    const ggml_tensor* cat2 = ac_strip_views(cat3->src[0], true);
+    if (!cat2 || cat2->op != GGML_OP_CONCAT || !cat2->src[0] || !cat2->src[1]) return false;
+    if (!ac_match_linear(cat2->src[1], out.cond_btc, out.cond_proj_w, out.cond_proj_b)) return false;
+    out.cond_btc = ac_strip_views(out.cond_btc, true);
+    if (!ac_is_leaf(out.cond_btc)) return false;
+
+    const ggml_tensor* cat1 = ac_strip_views(cat2->src[0], true);
+    if (!cat1 || cat1->op != GGML_OP_CONCAT || !cat1->src[0] || !cat1->src[1]) return false;
+    if (ac_strip_views(cat1->src[0], true) != out.x_bct) return false;
+    out.prompt_bct = ac_strip_views(cat1->src[1], true);
+    if (!ac_is_leaf(out.prompt_bct)) return false;
+
+    uint64_t h = 0x44495443464D3031ULL;
+    h = mix_hash(h, (static_cast<uint64_t>(out.B) << 32) | out.T);
+    h = mix_hash(h, (static_cast<uint64_t>(out.H) << 32) | (static_cast<uint64_t>(out.mel_dim) << 16) | out.style_dim);
+    h = mix_hash(h, (static_cast<uint64_t>(out.dit_layers.size()) << 32) | out.wn_layers.size());
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.cond_x_merge_w->data));
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.final_lin_w->data));
+    out.hash = h;
+    return true;
+}
+
+// Small host helpers for timestep MLP & per-batch modulation vectors (B=2, < 0.15 ms total)
+void host_mod_linear(const float* in_bm, uint32_t B, const AudioDitCfmPlan::ModLin& m, float* out_bm) {
+    for (uint32_t b = 0; b < B; ++b) {
+        const float* x = in_bm + static_cast<size_t>(b) * m.in_d;
+        float* y = out_bm + static_cast<size_t>(b) * m.out_d;
+        for (uint32_t o = 0; o < m.out_d; ++o) {
+            const float* wr = m.w.data() + static_cast<size_t>(o) * m.in_d;
+            double acc = m.b.empty() ? 0.0 : static_cast<double>(m.b[o]);
+            for (uint32_t i = 0; i < m.in_d; ++i) acc += static_cast<double>(x[i]) * static_cast<double>(wr[i]);
+            y[o] = static_cast<float>(acc);
+        }
+    }
+}
+
+void host_timestep_emb(const float* ts_b, uint32_t B, const std::vector<float>& freqs,
+                       const std::vector<float>& w0, const std::vector<float>& b0,
+                       const std::vector<float>& w2, const std::vector<float>& b2,
+                       uint32_t H, std::vector<float>& out_bh) {
+    const uint32_t F = static_cast<uint32_t>(freqs.size());
+    std::vector<float> sincos(static_cast<size_t>(B) * 2u * F);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t i = 0; i < F; ++i) {
+            const float a = ts_b[b] * freqs[i] * 1000.0f;
+            sincos[static_cast<size_t>(b) * 2u * F + i] = std::cos(a);
+            sincos[static_cast<size_t>(b) * 2u * F + F + i] = std::sin(a);
+        }
+    }
+    std::vector<float> mid(static_cast<size_t>(B) * H);
+    AudioDitCfmPlan::ModLin m0{w0, b0, 2u * F, H};
+    AudioDitCfmPlan::ModLin m2{w2, b2, H, H};
+    host_mod_linear(sincos.data(), B, m0, mid.data());
+    for (float& v : mid) v = v / (1.0f + std::exp(-v));
+    out_bh.resize(static_cast<size_t>(B) * H);
+    host_mod_linear(mid.data(), B, m2, out_bh.data());
+}
+
+// Emit 1/2/4-core 2D BF16 block copy: dst[0..rows, dst_col_off..+cols] = src[0..rows, src_col_off..+cols]
+void emit_copy_2d_bf16_4core(MultiCoreCmdBuffer& cmd, uint32_t rows, uint32_t cols,
+                             uint8_t src_tag, uint64_t src_base, uint32_t src_stride, uint32_t src_col_off,
+                             uint8_t dst_tag, uint64_t dst_base, uint32_t dst_stride, uint32_t dst_col_off,
+                             uint16_t barrier_msg_id) {
+    const uint32_t nc = cmd.num_cores();
+    const uint32_t tm_max = std::min<uint32_t>(rows, 64u);
+    const uint32_t tn_max = std::min<uint32_t>(cols, 128u);
+    auto make_s2l = [](uint32_t c, uint32_t w, uint32_t stride, uint8_t tag, uint64_t off) {
+        const uint32_t c_str = ((w + 31u) / 32u) * 32u;
+        DmaTensorDesc d;
+        d.stride_enable = 1;
+        d.src_data_format = DmaFormat::Bf16;
+        d.src_nsize = 1;
+        d.src_csize = static_cast<uint16_t>(c);
+        d.src_hsize = 1;
+        d.src_wsize = static_cast<uint16_t>(w);
+        d.src_nstride = c * stride;
+        d.src_cstride = stride;
+        d.src_hstride = w;
+        d.src_wstride = 1;
+        d.dst_nsize = 1;
+        d.dst_csize = static_cast<uint16_t>(c);
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(w);
+        d.dst_nstride = ((c + 63u) / 64u) * c_str;
+        d.dst_cstride = c_str;
+        d.dst_hstride = w;
+        d.dst_wstride = 1;
+        d.src_addr = make_tagged_addr(tag, off);
+        d.dst_addr = make_lmem_dma_addr(0u);
+        return d;
+    };
+    auto make_l2s = [](uint32_t c, uint32_t w, uint32_t stride, uint8_t tag, uint64_t off) {
+        const uint32_t c_str = ((w + 31u) / 32u) * 32u;
+        DmaTensorDesc d;
+        d.stride_enable = 1;
+        d.src_data_format = DmaFormat::Bf16;
+        d.src_nsize = 1;
+        d.src_csize = static_cast<uint16_t>(c);
+        d.src_hsize = 1;
+        d.src_wsize = static_cast<uint16_t>(w);
+        d.src_nstride = ((c + 63u) / 64u) * c_str;
+        d.src_cstride = c_str;
+        d.src_hstride = w;
+        d.src_wstride = 1;
+        d.dst_nsize = 1;
+        d.dst_csize = static_cast<uint16_t>(c);
+        d.dst_hsize = 1;
+        d.dst_wsize = static_cast<uint16_t>(w);
+        d.dst_nstride = c * stride;
+        d.dst_cstride = stride;
+        d.dst_hstride = w;
+        d.dst_wstride = 1;
+        d.src_addr = make_lmem_dma_addr(0u);
+        d.dst_addr = make_tagged_addr(tag, off);
+        return d;
+    };
+    for (uint32_t c = 0; c < nc; ++c) {
+        const uint32_t r0 = (rows * c) / nc;
+        const uint32_t r1 = (rows * (c + 1u)) / nc;
+        if (r0 >= r1) continue;
+        auto& st = cmd.core(c);
+        for (uint32_t r = r0; r < r1; r += tm_max) {
+            const uint32_t cr = std::min(tm_max, r1 - r);
+            for (uint32_t col = 0; col < cols; col += tn_max) {
+                const uint32_t cc = std::min(tn_max, cols - col);
+                const uint64_t s_off = src_base + (static_cast<uint64_t>(r) * src_stride + src_col_off + col) * 2ULL;
+                const uint64_t d_off = dst_base + (static_cast<uint64_t>(r) * dst_stride + dst_col_off + col) * 2ULL;
+                st.emit_dma_tensor(make_s2l(cr, cc, src_stride, src_tag, s_off));
+                st.emit_dma_tensor(make_l2s(cr, cc, dst_stride, dst_tag, d_off));
+            }
+        }
+    }
+    cmd.emit_all_cores_barrier(barrier_msg_id);
+}
+
+bool try_execute_audio_dit_cfm(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
+    MatchedAudioDitCfmGraph g;
+    if (!match_audio_dit_cfm_graph(cgraph, g)) return false;
+
+    BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
+    if (!rt) return false;
+
+    ggml_backend_buffer_t w_ggml_buf = g.cond_x_merge_w->buffer;
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
+    if (!wbuf) return false;
+
+    auto check_w = [&](const ggml_tensor* t) { return !t || t->buffer == w_ggml_buf; };
+    if (!check_w(g.cond_proj_w) || !check_w(g.cond_x_merge_w) || !check_w(g.skip_linear_w) ||
+        !check_w(g.conv1_w) || !check_w(g.res_proj_w) || !check_w(g.final_lin_w)) {
+        return false;
+    }
+    for (const auto& dl : g.dit_layers) {
+        if (!check_w(dl.skip_w) || !check_w(dl.qkv_w) || !check_w(dl.o_w) ||
+            !check_w(dl.ffn_w1) || !check_w(dl.ffn_w3) || !check_w(dl.ffn_w2)) {
+            return false;
+        }
+    }
+
+    const uint32_t B = g.B;
+    const uint32_t T = g.T;
+    const uint32_t M_bt = B * T;
+    const uint32_t H = g.H;
+    const uint32_t mel_dim = g.mel_dim;
+    const uint32_t mel_pad = align_up_u32(mel_dim, 16u);
+    const uint32_t merge_in_dim = static_cast<uint32_t>(g.cond_x_merge_w->ne[0]);
+    const bool mmap = ctx.opt_mmap_ion;
+
+    auto& cs = get_conformer_state(ctx);
+    const uint64_t pkey = mix_hash(g.hash, wbuf->base_addr) ^
+                          (static_cast<uint64_t>(rt->num_cores()) << 56) ^
+                          (static_cast<uint64_t>(rt->core_start()) << 48);
+    auto pit = cs.audio_dit_plans.find(pkey);
+    if (pit == cs.audio_dit_plans.end()) {
+        if (cs.audio_dit_plans.size() >= ConformerBackendState::kMaxEncPlans && !cs.audio_dit_lru.empty()) {
+            rt->sync_if_inflight();
+            cs.audio_dit_plans.erase(cs.audio_dit_lru.front());
+            cs.audio_dit_lru.pop_front();
+        }
+
+        AudioDitCfmPlan plan;
+        plan.hash = g.hash;
+        plan.num_cores = rt->num_cores();
+        plan.core_start = rt->core_start();
+        plan.B = B;
+        plan.T = T;
+        plan.H = H;
+        plan.mel_dim = mel_dim;
+        plan.mel_pad = mel_pad;
+        plan.merge_in_dim = merge_in_dim;
+        plan.head_dim = g.head_dim;
+        build_rope_freq_table(g.dit_layers[0].rope, nullptr, g.head_dim, plan.rope_table);
+
+        // Cache tiny host weights for timestep MLPs & AdaRMSNorm/WaveNet modulations
+        auto load_mod = [&](const ggml_tensor* w, const ggml_tensor* b) {
+            AudioDitCfmPlan::ModLin m;
+            m.w = fetch_tensor_as_f32_flat(w);
+            if (b) m.b = fetch_tensor_as_f32_flat(b);
+            m.in_d = static_cast<uint32_t>(w->ne[0]);
+            m.out_d = static_cast<uint32_t>(w->ne[1]);
+            if (w->ne[0] == 1 && w->ne[1] > 1 && w->ne[2] > 1) {
+                // Conv1d 1x1 weight [1, C_in, C_out]
+                m.in_d = static_cast<uint32_t>(w->ne[1]);
+                m.out_d = static_cast<uint32_t>(w->ne[2]);
+            }
+            return m;
+        };
+        plan.t1_freqs = fetch_tensor_as_f32_flat(g.t1_freqs);
+        plan.t1_w0 = fetch_tensor_as_f32_flat(g.t1_w0);
+        plan.t1_b0 = fetch_tensor_as_f32_flat(g.t1_b0);
+        plan.t1_w2 = fetch_tensor_as_f32_flat(g.t1_w2);
+        plan.t1_b2 = fetch_tensor_as_f32_flat(g.t1_b2);
+        plan.t2_freqs = fetch_tensor_as_f32_flat(g.t2_freqs);
+        plan.t2_w0 = fetch_tensor_as_f32_flat(g.t2_w0);
+        plan.t2_b0 = fetch_tensor_as_f32_flat(g.t2_b0);
+        plan.t2_w2 = fetch_tensor_as_f32_flat(g.t2_w2);
+        plan.t2_b2 = fetch_tensor_as_f32_flat(g.t2_b2);
+        plan.dit_attn_mod.reserve(g.dit_layers.size());
+        plan.dit_ffn_mod.reserve(g.dit_layers.size());
+        for (const auto& dl : g.dit_layers) {
+            plan.dit_attn_mod.push_back(load_mod(dl.attn_norm.mod_w, dl.attn_norm.mod_b));
+            plan.dit_ffn_mod.push_back(load_mod(dl.ffn_norm.mod_w, dl.ffn_norm.mod_b));
+        }
+        plan.dit_out_mod = load_mod(g.dit_norm.mod_w, g.dit_norm.mod_b);
+        plan.wn_cond_mod = load_mod(g.wn_cond_w, g.wn_cond_b);
+        plan.final_mod = load_mod(g.final_mod_w, g.final_mod_b);
+
+        // 1. Build 2D linear weight slab
+        std::vector<std::pair<const ggml_tensor*, uint32_t>> wreqs;
+        wreqs.push_back({g.cond_proj_w, 0u});
+        wreqs.push_back({g.cond_x_merge_w, 0u});
+        for (const auto& dl : g.dit_layers) {
+            if (dl.skip_w) wreqs.push_back({dl.skip_w, 0u});
+            wreqs.push_back({dl.qkv_w, 0u});
+            wreqs.push_back({dl.o_w, 0u});
+            wreqs.push_back({dl.ffn_w1, 0u});
+            wreqs.push_back({dl.ffn_w3, 0u});
+            wreqs.push_back({dl.ffn_w2, 0u});
+        }
+        wreqs.push_back({g.skip_linear_w, 0u});
+        wreqs.push_back({g.conv1_w, 0u});
+        wreqs.push_back({g.res_proj_w, 0u});
+        wreqs.push_back({g.final_lin_w, 0u});
+        if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, wreqs, pkey, plan.wslab)) {
+            return false;
+        }
+
+        // 2. Pack biases, norm weights, WaveNet Conv1d weights, and conv2 weight into params_ion
+        struct Blob { uint64_t off = 0; std::vector<uint8_t> bytes; };
+        std::vector<Blob> blobs;
+        uint64_t pcur = 0;
+        auto stage_bytes = [&](const void* d, size_t nbytes) -> uint64_t {
+            pcur = align_up_sz(static_cast<size_t>(pcur), 256u);
+            const uint64_t off = pcur;
+            Blob b;
+            b.off = off;
+            b.bytes.resize(nbytes);
+            std::memcpy(b.bytes.data(), d, nbytes);
+            blobs.push_back(std::move(b));
+            pcur += nbytes;
+            return off;
+        };
+        auto stage_f32 = [&](const ggml_tensor* t, uint32_t pad_to = 0u) -> uint64_t {
+            if (!t) return 0ULL;
+            auto v = fetch_tensor_as_f32_flat(t);
+            if (pad_to > v.size()) v.resize(pad_to, 0.0f);
+            return stage_bytes(v.data(), v.size() * sizeof(float));
+        };
+
+        const uint64_t off_cond_proj_b = stage_f32(g.cond_proj_b);
+        const uint64_t off_merge_b = stage_f32(g.cond_x_merge_b);
+        const uint64_t off_skip_lin_b = stage_f32(g.skip_linear_b);
+        const uint64_t off_conv1_b = stage_f32(g.conv1_b);
+        const uint64_t off_res_proj_b = stage_f32(g.res_proj_b);
+        const uint64_t off_final_lin_b = stage_f32(g.final_lin_b);
+        const uint64_t off_dit_out_nw = stage_f32(g.dit_norm.norm_w);
+        std::vector<float> ones_h(H, 1.0f);
+        const uint64_t off_ones_h = stage_bytes(ones_h.data(), ones_h.size() * sizeof(float));
+
+        struct DitOffs { uint64_t skip_b = 0, attn_nw = 0, ffn_nw = 0; };
+        std::vector<DitOffs> doffs(g.dit_layers.size());
+        for (size_t i = 0; i < g.dit_layers.size(); ++i) {
+            doffs[i].skip_b = stage_f32(g.dit_layers[i].skip_b);
+            doffs[i].attn_nw = stage_f32(g.dit_layers[i].attn_norm.norm_w);
+            doffs[i].ffn_nw = stage_f32(g.dit_layers[i].ffn_norm.norm_w);
+        }
+
+        struct WnOffs { uint64_t in_w = 0, in_b = 0, rs_w = 0, rs_b = 0; uint32_t rs_out_c = 0; };
+        std::vector<WnOffs> woffs(g.wn_layers.size());
+        for (size_t i = 0; i < g.wn_layers.size(); ++i) {
+            const auto& wl = g.wn_layers[i];
+            auto iw = fetch_tensor_as_f32_flat(wl.in_w);
+            auto iw_p = pack_conv1d_weight_f32_to_bf16(iw.data(), wl.kernel_size, H, 2u * H);
+            woffs[i].in_w = stage_bytes(iw_p.data(), iw_p.size() * sizeof(uint16_t));
+            woffs[i].in_b = stage_f32(wl.in_b);
+            const uint32_t rs_oc = (i + 1u < g.wn_layers.size()) ? (2u * H) : H;
+            woffs[i].rs_out_c = rs_oc;
+            auto rw = fetch_tensor_as_f32_flat(wl.res_skip_w);
+            std::vector<uint16_t> rw_bf(rw.size());
+            f32_to_bf16_vec(rw.data(), rw_bf.data(), rw.size());
+            woffs[i].rs_w = stage_bytes(rw_bf.data(), rw_bf.size() * sizeof(uint16_t));
+            woffs[i].rs_b = stage_f32(wl.res_skip_b);
+        }
+        uint64_t off_conv2_w = 0, off_conv2_b = 0;
+        {
+            auto c2w = fetch_tensor_as_f32_flat(g.conv2_w);
+            std::vector<uint16_t> c2_bf(static_cast<size_t>(mel_pad) * H, 0u);
+            f32_to_bf16_vec(c2w.data(), c2_bf.data(), c2w.size());
+            off_conv2_w = stage_bytes(c2_bf.data(), c2_bf.size() * sizeof(uint16_t));
+            off_conv2_b = stage_f32(g.conv2_b, mel_pad);
+        }
+
+        pcur = align_up_sz(static_cast<size_t>(std::max<uint64_t>(pcur, 4096ULL)), 4096u);
+        plan.params_ion = rt->alloc_ion(static_cast<size_t>(pcur));
+        for (const auto& b : blobs) plan.params_ion.upload(b.bytes.data(), b.bytes.size(), b.off);
+
+        // 3. Plan activation ION scratch
+        const auto attn_sp = plan_joint_attention_scratch(T, T, g.n_heads, g.head_dim, false);
+        uint32_t max_ffn = 0;
+        for (const auto& dl : g.dit_layers) max_ffn = std::max(max_ffn, dl.ffn_size);
+
+        uint64_t act_cur = 0;
+        auto alloc_bf16 = [&](uint64_t elems) {
+            const uint64_t off = act_cur;
+            act_cur += align_up_sz(static_cast<size_t>(std::max<uint64_t>(elems * 2ULL, 4096ULL)), 4096u);
+            return off;
+        };
+        auto alloc_bytes = [&](uint64_t bytes) {
+            const uint64_t off = act_cur;
+            act_cur += align_up_sz(static_cast<size_t>(std::max<uint64_t>(bytes, 4096ULL)), 4096u);
+            return off;
+        };
+
+        const uint64_t off_cond_raw = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_cond_proj = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_in_merge = alloc_bf16(static_cast<uint64_t>(M_bt) * merge_in_dim);
+        const uint64_t off_x_btc = alloc_bf16(static_cast<uint64_t>(M_bt) * mel_dim);
+        const uint64_t off_hidden = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_norm = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_proj_tmp = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_skip_cat = alloc_bf16(static_cast<uint64_t>(M_bt) * 2u * H);
+        const uint64_t off_qkv = alloc_bf16(static_cast<uint64_t>(M_bt) * 3u * H);
+        const uint64_t off_attn_out = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_k_scr = alloc_bytes(attn_sp.k_scratch_bytes);
+        const uint64_t off_v_scr = alloc_bytes(attn_sp.v_scratch_bytes);
+        const uint64_t off_gate = alloc_bf16(static_cast<uint64_t>(M_bt) * std::max(max_ffn, 2u * H));
+        const uint64_t off_up = alloc_bf16(static_cast<uint64_t>(M_bt) * max_ffn);
+        const uint64_t off_wn_pad = alloc_bf16(static_cast<uint64_t>(B) * (T + 4u) * H);
+        const uint64_t off_wn_conv = alloc_bf16(static_cast<uint64_t>(M_bt) * 2u * H);
+        const uint64_t off_wn_act = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_wn_acc = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        const uint64_t off_out_mel = alloc_bf16(static_cast<uint64_t>(M_bt) * mel_pad);
+
+        std::vector<uint64_t> off_skips(g.dit_layers.size(), 0ULL);
+        for (size_t i = 0; i < g.dit_layers.size(); ++i) {
+            bool needed = false;
+            for (int sf : g.skip_from_layer) {
+                if (sf == static_cast<int>(i)) needed = true;
+            }
+            if (needed) off_skips[i] = alloc_bf16(static_cast<uint64_t>(M_bt) * H);
+        }
+
+        plan.off_in_merge = off_in_merge;
+        plan.off_x_btc = off_x_btc;
+        plan.off_out_mel = off_out_mel;
+        // Reuse off_cond_raw right after off_in_merge? Wait: upload cond_btc to off_cond_raw
+        // Let's pack x_T, prompt_T, style directly into off_in_merge on host, and copy cond_proj into col 2*mel_dim!
+        plan.act_ion = rt->alloc_ion(static_cast<size_t>(act_cur));
+        if (mmap) plan.act_ion.map();
+
+        // 4. Plan dyn_ion: RoPE cos/sin + tail mask + per-batch AdaRMSNorm/WaveNet/Final mod vectors
+        uint64_t dyn_cur = 0;
+        auto alloc_dyn_f32 = [&](size_t n) {
+            const uint64_t off = dyn_cur;
+            dyn_cur += align_up_sz(n * sizeof(float), 256u);
+            return off;
+        };
+        plan.off_tail_mask = alloc_dyn_f32(attn_sp.b_kv);
+        plan.off_rope_cos = alloc_dyn_f32(static_cast<size_t>(T) * (g.head_dim / 2u));
+        plan.off_rope_sin = alloc_dyn_f32(static_cast<size_t>(T) * (g.head_dim / 2u));
+        plan.off_dit_attn_s.resize(g.dit_layers.size());
+        plan.off_dit_attn_b.resize(g.dit_layers.size());
+        plan.off_dit_ffn_s.resize(g.dit_layers.size());
+        plan.off_dit_ffn_b.resize(g.dit_layers.size());
+        for (size_t i = 0; i < g.dit_layers.size(); ++i) {
+            plan.off_dit_attn_s[i] = alloc_dyn_f32(static_cast<size_t>(B) * H);
+            plan.off_dit_attn_b[i] = alloc_dyn_f32(static_cast<size_t>(B) * H);
+            plan.off_dit_ffn_s[i] = alloc_dyn_f32(static_cast<size_t>(B) * H);
+            plan.off_dit_ffn_b[i] = alloc_dyn_f32(static_cast<size_t>(B) * H);
+        }
+        plan.off_dit_out_s = alloc_dyn_f32(static_cast<size_t>(B) * H);
+        plan.off_dit_out_b = alloc_dyn_f32(static_cast<size_t>(B) * H);
+        plan.off_wn_g.resize(g.wn_layers.size());
+        for (size_t i = 0; i < g.wn_layers.size(); ++i) {
+            plan.off_wn_g[i] = alloc_dyn_f32(static_cast<size_t>(B) * 2u * H);
+        }
+        plan.off_final_s = alloc_dyn_f32(static_cast<size_t>(B) * H);
+        plan.off_final_b = alloc_dyn_f32(static_cast<size_t>(B) * H);
+        dyn_cur = align_up_sz(static_cast<size_t>(dyn_cur), 4096u);
+        plan.dyn_ion = rt->alloc_ion(static_cast<size_t>(dyn_cur));
+        if (mmap) plan.dyn_ion.map();
+
+        std::vector<float> tmask(attn_sp.b_kv, 0.0f);
+        if (attn_sp.s_kv_pad > T) {
+            const uint32_t valid_tail = T - (attn_sp.s_kv_pad - attn_sp.b_kv);
+            for (uint32_t j = valid_tail; j < attn_sp.b_kv; ++j) tmask[j] = -1e9f;
+        }
+        plan.dyn_ion.upload(tmask.data(), tmask.size() * sizeof(float), plan.off_tail_mask);
+
+        // 5. Emit entire 13L U-Net DiT + 8L WaveNet + Final Layer + Conv2 into 1-Launch StaticProgram!
+        constexpr uint8_t kTagAct = 4u;
+        constexpr uint8_t kTagParams = 19u;
+        constexpr uint8_t kTagDyn = 10u;
+        constexpr uint32_t kMaxChunkCmds = 350000u;
+        uint16_t next_msg = 0x18u;
+        auto take_msg = [&]() -> uint16_t {
+            const uint16_t m = next_msg;
+            next_msg = (next_msg >= 0x26u) ? 0x18u : static_cast<uint16_t>(next_msg + 1u);
+            return m;
+        };
+
+        MultiCoreCmdBuffer cmd(rt->topology());
+        cmd.emit_all_cores_barrier(take_msg());
+        auto flush_chunk = [&]() {
+            cmd.finalize();
+            plan.progs.push_back(detail::StaticProgram::upload(*rt, cmd, mmap));
+            cmd = MultiCoreCmdBuffer(rt->topology());
+            next_msg = 0x18u;
+            cmd.emit_all_cores_barrier(take_msg());
+        };
+        auto check_chunk = [&]() {
+            for (uint32_t c = 0; c < cmd.num_cores(); ++c) {
+                if (cmd.core(c).bdc_cmd_count() >= kMaxChunkCmds ||
+                    cmd.core(c).gdma_cmd_count() >= kMaxChunkCmds) {
+                    flush_chunk();
+                    break;
+                }
+            }
+        };
+
+        auto emit_dit_lin = [&](uint32_t M_r, uint64_t in_o, uint64_t out_o,
+                                const ggml_tensor* w_t, uint64_t b_o, bool has_b) {
+            const auto& mat = find_whisper_mat(plan.wslab, wbuf, w_t);
+            if (mat.is_dq2) {
+                Dq2MatMulConfig mm;
+                mm.M = M_r;
+                mm.K = mat.K;
+                mm.N = mat.N_pad;
+                mm.group_size = mat.group_size;
+                mm.weight_bits = mat.weight_bits;
+                mm.weight_signed = false;
+                mm.sym_zp_bf16 = mat.sym_zp_bf16;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_o;
+                mm.tag_output = kTagAct;
+                mm.offset_output = out_o;
+                mm.tag_weight = mat.weight_tag;
+                mm.offset_weight = mat.w_offset;
+                mm.offset_weight_hi = mat.w_hi_offset;
+                mm.tag_scale_zp = mat.weight_tag;
+                mm.offset_scale_zp = mat.q_offset;
+                mm.emit_barriers = false;
+                emit_dq2_matmul_4core(cmd, mm);
+                cmd.emit_all_cores_barrier(take_msg());
+                if (has_b) {
+                    BiasAddConfig ba;
+                    ba.M = M_r;
+                    ba.N = mat.N_pad;
+                    ba.tag_input = kTagAct;
+                    ba.offset_input = out_o;
+                    ba.tag_bias = kTagParams;
+                    ba.offset_bias = b_o;
+                    ba.tag_output = kTagAct;
+                    ba.offset_output = out_o;
+                    ba.emit_end_barrier = true;
+                    ba.barrier_msg_id = take_msg();
+                    emit_bias_add_4core(cmd, ba);
+                }
+            } else {
+                Bf16MatMulConfig mm;
+                mm.M = M_r;
+                mm.K = mat.K;
+                mm.N = mat.N_pad;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_o;
+                mm.tag_output = kTagAct;
+                mm.offset_output = out_o;
+                mm.tag_weight = mat.weight_tag;
+                mm.offset_weight = mat.w_offset;
+                mm.has_bias = has_b;
+                mm.tag_bias = kTagParams;
+                mm.offset_bias = b_o;
+                mm.emit_barriers = false;
+                emit_bf16_matmul_4core(cmd, mm);
+                cmd.emit_all_cores_barrier(take_msg());
+            }
+        };
+
+        auto emit_ada_rms = [&](uint64_t in_o, uint64_t out_o, uint64_t nw_o, float eps,
+                                uint64_t dyn_s_o, uint64_t dyn_b_o) {
+            RmsNormConfig rn;
+            rn.M = M_bt;
+            rn.hidden = H;
+            rn.eps = eps;
+            rn.has_weight = true;
+            rn.tag_input = kTagAct;
+            rn.offset_input = in_o;
+            rn.tag_weight = kTagParams;
+            rn.offset_weight = nw_o;
+            rn.tag_output = kTagAct;
+            rn.offset_output = out_o;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = take_msg();
+            emit_rmsnorm_4core(cmd, rn);
+
+            for (uint32_t b = 0; b < B; ++b) {
+                ChannelAffineConfig ca;
+                ca.M = T;
+                ca.N = H;
+                ca.has_scale = true;
+                ca.has_bias = true;
+                ca.tag_in = kTagAct;
+                ca.tag_out = kTagAct;
+                ca.tag_params = kTagDyn;
+                ca.offset_in = out_o + static_cast<uint64_t>(b) * T * H * 2ULL;
+                ca.offset_out = ca.offset_in;
+                ca.offset_scale = dyn_s_o + static_cast<uint64_t>(b) * H * 4ULL;
+                ca.offset_bias = dyn_b_o + static_cast<uint64_t>(b) * H * 4ULL;
+                ca.emit_end_barrier = (b + 1u == B);
+                ca.barrier_msg_id = take_msg();
+                emit_channel_affine_4core(cmd, ca);
+            }
+        };
+
+        // 5a. cond_projection(cond_btc) -> copy into merge_in[:, 2*mel_dim .. 2*mel_dim+H) -> cond_x_merge
+        emit_dit_lin(M_bt, off_cond_raw, off_cond_proj, g.cond_proj_w, off_cond_proj_b, g.cond_proj_b != nullptr);
+        emit_copy_2d_bf16_4core(cmd, M_bt, H,
+                                kTagAct, off_cond_proj, H, 0u,
+                                kTagAct, off_in_merge, merge_in_dim, 2u * mel_dim, take_msg());
+        emit_dit_lin(M_bt, off_in_merge, off_hidden, g.cond_x_merge_w, off_merge_b, g.cond_x_merge_b != nullptr);
+
+        // 5b. 13L U-Net DiT layers
+        for (size_t il = 0; il < g.dit_layers.size(); ++il) {
+            const auto& dl = g.dit_layers[il];
+            const auto& dof = doffs[il];
+
+            if (g.skip_from_layer[il] >= 0) {
+                const uint64_t sk_off = off_skips[static_cast<size_t>(g.skip_from_layer[il])];
+                emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, off_hidden, H, 0u,
+                                        kTagAct, off_skip_cat, 2u * H, 0u, take_msg());
+                emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, sk_off, H, 0u,
+                                        kTagAct, off_skip_cat, 2u * H, H, take_msg());
+                emit_dit_lin(M_bt, off_skip_cat, off_hidden, dl.skip_w, dof.skip_b, dl.skip_b != nullptr);
+            }
+
+            // Attention
+            emit_ada_rms(off_hidden, off_norm, dof.attn_nw, dl.attn_norm.eps,
+                         plan.off_dit_attn_s[il], plan.off_dit_attn_b[il]);
+            emit_dit_lin(M_bt, off_norm, off_qkv, dl.qkv_w, 0ULL, false);
+
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint64_t b_qkv = off_qkv + static_cast<uint64_t>(b) * T * 3u * H * 2ULL;
+                const uint64_t b_out = off_attn_out + static_cast<uint64_t>(b) * T * H * 2ULL;
+                JointAttentionConfig jac;
+                jac.S_q = T;
+                jac.S_kv = T;
+                jac.n_heads = g.n_heads;
+                jac.n_kv_heads = g.n_heads;
+                jac.head_dim = g.head_dim;
+                jac.rot_dim = static_cast<uint32_t>(dl.rope.n_dims);
+                jac.attn_scale = dl.attn_scale;
+                jac.has_qk_norm = false;
+                jac.apply_rope = true;
+                jac.rope_interleaved = (dl.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                jac.has_attn_mask = false;
+                jac.q_row_stride = 3u * H;
+                jac.k_row_stride = 3u * H;
+                jac.v_row_stride = 3u * H;
+                jac.tag_act = kTagAct;
+                jac.offset_q = b_qkv;
+                jac.offset_k = b_qkv + static_cast<uint64_t>(H) * 2ULL;
+                jac.offset_v = b_qkv + static_cast<uint64_t>(2u * H) * 2ULL;
+                jac.offset_k_scratch = off_k_scr;
+                jac.offset_v_scratch = off_v_scr;
+                jac.offset_out = b_out;
+                jac.tag_dynamic = kTagDyn;
+                jac.offset_q_cos = plan.off_rope_cos;
+                jac.offset_q_sin = plan.off_rope_sin;
+                jac.offset_tail_mask = plan.off_tail_mask;
+                jac.emit_end_barrier = true;
+                jac.barrier_msg_id = take_msg();
+                emit_joint_attention_4core(cmd, jac);
+            }
+
+            emit_dit_lin(M_bt, off_attn_out, off_proj_tmp, dl.o_w, 0ULL, false);
+            {
+                ResidualAddConfig ra;
+                ra.M = M_bt;
+                ra.hidden = H;
+                ra.tag_a = kTagAct;
+                ra.offset_a = off_hidden;
+                ra.tag_b = kTagAct;
+                ra.offset_b = off_proj_tmp;
+                ra.tag_output = kTagAct;
+                ra.offset_output = off_hidden;
+                ra.emit_end_barrier = true;
+                ra.barrier_msg_id = take_msg();
+                emit_residual_add_4core(cmd, ra);
+            }
+
+            // SwiGLU FFN
+            emit_ada_rms(off_hidden, off_norm, dof.ffn_nw, dl.ffn_norm.eps,
+                         plan.off_dit_ffn_s[il], plan.off_dit_ffn_b[il]);
+            {
+                const auto& m1 = find_whisper_mat(plan.wslab, wbuf, dl.ffn_w1);
+                const auto& m3 = find_whisper_mat(plan.wslab, wbuf, dl.ffn_w3);
+                if (m1.is_dq2 && m3.is_dq2) {
+                    Dq2MultiMatMulConfig mm;
+                    mm.M = M_bt;
+                    mm.K = m1.K;
+                    mm.tag_input = kTagAct;
+                    mm.offset_input = off_norm;
+                    mm.emit_barriers = false;
+                    auto add_p = [&](const WhisperPackedMat& m, uint64_t dst) {
+                        Dq2MultiProjSpec pr;
+                        pr.N = m.N_pad;
+                        pr.group_size = m.group_size;
+                        pr.weight_bits = m.weight_bits;
+                        pr.weight_signed = false;
+                        pr.sym_zp_bf16 = m.sym_zp_bf16;
+                        pr.tag_output = kTagAct;
+                        pr.offset_output = dst;
+                        pr.tag_weight = m.weight_tag;
+                        pr.offset_weight = m.w_offset;
+                        pr.offset_weight_hi = m.w_hi_offset;
+                        pr.tag_scale_zp = m.weight_tag;
+                        pr.offset_scale_zp = m.q_offset;
+                        mm.projs.push_back(pr);
+                    };
+                    add_p(m1, off_gate);
+                    add_p(m3, off_up);
+                    emit_dq2_multi_matmul_4core(cmd, mm);
+                    cmd.emit_all_cores_barrier(take_msg());
+                } else {
+                    emit_dit_lin(M_bt, off_norm, off_gate, dl.ffn_w1, 0ULL, false);
+                    emit_dit_lin(M_bt, off_norm, off_up, dl.ffn_w3, 0ULL, false);
+                }
+            }
+            {
+                SwiGluConfig sg;
+                sg.M = M_bt;
+                sg.ffn_size = dl.ffn_size;
+                sg.act = GluAct::Silu;
+                sg.tag_gate = kTagAct;
+                sg.offset_gate = off_gate;
+                sg.tag_up = kTagAct;
+                sg.offset_up = off_up;
+                sg.tag_output = kTagAct;
+                sg.offset_output = off_gate;
+                sg.emit_end_barrier = true;
+                sg.barrier_msg_id = take_msg();
+                emit_swiglu_4core(cmd, sg);
+            }
+            emit_dit_lin(M_bt, off_gate, off_proj_tmp, dl.ffn_w2, 0ULL, false);
+            {
+                ResidualAddConfig ra;
+                ra.M = M_bt;
+                ra.hidden = H;
+                ra.tag_a = kTagAct;
+                ra.offset_a = off_hidden;
+                ra.tag_b = kTagAct;
+                ra.offset_b = off_proj_tmp;
+                ra.tag_output = kTagAct;
+                ra.offset_output = off_hidden;
+                ra.emit_end_barrier = true;
+                ra.barrier_msg_id = take_msg();
+                emit_residual_add_4core(cmd, ra);
+            }
+
+            if (off_skips[il] != 0ULL) {
+                emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, off_hidden, H, 0u,
+                                        kTagAct, off_skips[il], H, 0u, take_msg());
+            }
+            check_chunk();
+        }
+
+        // 5c. Post-DiT AdaRMSNorm + skip_linear(Concat(hidden, x_btc)) -> hidden
+        emit_ada_rms(off_hidden, off_norm, off_dit_out_nw, g.dit_norm.eps, plan.off_dit_out_s, plan.off_dit_out_b);
+        const uint32_t sl_in_dim = H + mel_dim;
+        emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, off_norm, H, 0u,
+                                kTagAct, off_skip_cat, sl_in_dim, 0u, take_msg());
+        emit_copy_2d_bf16_4core(cmd, M_bt, mel_dim, kTagAct, off_x_btc, mel_dim, 0u,
+                                kTagAct, off_skip_cat, sl_in_dim, H, take_msg());
+        emit_dit_lin(M_bt, off_skip_cat, off_hidden, g.skip_linear_w, off_skip_lin_b, g.skip_linear_b != nullptr);
+
+        // 5d. conv1 -> 8L WaveNet
+        emit_dit_lin(M_bt, off_hidden, off_wn_act, g.conv1_w, off_conv1_b, g.conv1_b != nullptr);
+        // Place batch b's [T, H] at off_wn_pad + (b*(T+4) + 2)*H*2
+        for (uint32_t b = 0; b < B; ++b) {
+            emit_copy_2d_bf16_4core(cmd, T, H,
+                                    kTagAct, off_wn_act + static_cast<uint64_t>(b) * T * H * 2ULL, H, 0u,
+                                    kTagAct, off_wn_pad + (static_cast<uint64_t>(b) * (T + 4u) + 2u) * H * 2ULL, H, 0u,
+                                    take_msg());
+        }
+
+        for (size_t wi = 0; wi < g.wn_layers.size(); ++wi) {
+            const auto& wl = g.wn_layers[wi];
+            const auto& wo = woffs[wi];
+            const uint32_t pad = wl.pad; // 2
+
+            // ReflectPad1d(2, 2) per batch item + Conv1d(H -> 2*H, k=5)
+            for (uint32_t b = 0; b < B; ++b) {
+                const uint64_t b_pad = off_wn_pad + static_cast<uint64_t>(b) * (T + 2u * pad) * H * 2ULL;
+                const uint64_t b_data = b_pad + static_cast<uint64_t>(pad) * H * 2ULL;
+                for (uint32_t p = 0; p < pad; ++p) {
+                    const uint32_t src_l = pad - p;
+                    const uint32_t src_r = T - 2u - p;
+                    emit_copy_2d_bf16_4core(cmd, 1u, H, kTagAct, b_data + static_cast<uint64_t>(src_l) * H * 2ULL, H, 0u,
+                                            kTagAct, b_pad + static_cast<uint64_t>(p) * H * 2ULL, H, 0u, take_msg());
+                    emit_copy_2d_bf16_4core(cmd, 1u, H, kTagAct, b_data + static_cast<uint64_t>(src_r) * H * 2ULL, H, 0u,
+                                            kTagAct, b_pad + static_cast<uint64_t>(pad + T + p) * H * 2ULL, H, 0u, take_msg());
+                }
+                Conv1dConfig c1;
+                c1.L_in = T;
+                c1.C_in = H;
+                c1.C_out = 2u * H;
+                c1.kernel_size = wl.kernel_size;
+                c1.stride = 1u;
+                c1.padding = pad;
+                c1.dilation = 1u;
+                c1.tag_input = kTagAct;
+                c1.tag_output = kTagAct;
+                c1.tag_weight = kTagParams;
+                c1.tag_bias = kTagParams;
+                c1.offset_input = b_pad;
+                c1.offset_output = off_wn_conv + static_cast<uint64_t>(b) * T * 2u * H * 2ULL;
+                c1.offset_weight = wo.in_w;
+                c1.offset_bias = wo.in_b;
+                c1.auto_zero_pad_rows = false;
+                c1.has_bias = (wl.in_b != nullptr);
+                c1.post_act = MatMulPostAct::None;
+                c1.emit_barriers = true;
+                c1.start_msg_id = take_msg();
+                c1.end_msg_id = take_msg();
+                emit_conv1d_4core(cmd, c1);
+
+                WaveNetGatedActConfig wg;
+                wg.M = T;
+                wg.C = H;
+                wg.has_cond_bias = true;
+                wg.tag_in = kTagAct;
+                wg.tag_out = kTagAct;
+                wg.tag_cond = kTagDyn;
+                wg.offset_in = c1.offset_output;
+                wg.offset_out = off_wn_act + static_cast<uint64_t>(b) * T * H * 2ULL;
+                wg.offset_cond = plan.off_wn_g[wi] + static_cast<uint64_t>(b) * 2u * H * 4ULL;
+                wg.emit_end_barrier = true;
+                wg.barrier_msg_id = take_msg();
+                emit_wavenet_gated_act_4core(cmd, wg);
+            }
+
+            // 1x1 res_skip_layer: [B*T, H] -> [B*T, 2*H] (or [B*T, H] on last layer)
+            Bf16MatMulConfig rsm;
+            rsm.M = M_bt;
+            rsm.K = H;
+            rsm.N = wo.rs_out_c;
+            rsm.tag_input = kTagAct;
+            rsm.offset_input = off_wn_act;
+            rsm.tag_output = kTagAct;
+            rsm.offset_output = off_wn_conv;
+            rsm.tag_weight = kTagParams;
+            rsm.offset_weight = wo.rs_w;
+            rsm.has_bias = (wl.res_skip_b != nullptr);
+            rsm.tag_bias = kTagParams;
+            rsm.offset_bias = wo.rs_b;
+            rsm.emit_barriers = false;
+            emit_bf16_matmul_4core(cmd, rsm);
+            cmd.emit_all_cores_barrier(take_msg());
+
+            if (wi + 1u < g.wn_layers.size()) {
+                // Split res [0..H) and skip [H..2*H) from off_wn_conv [B*T, 2*H]
+                emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, off_wn_conv, 2u * H, 0u,
+                                        kTagAct, off_proj_tmp, H, 0u, take_msg());
+                for (uint32_t b = 0; b < B; ++b) {
+                    ResidualAddConfig ra;
+                    ra.M = T;
+                    ra.hidden = H;
+                    ra.tag_a = kTagAct;
+                    ra.offset_a = off_wn_pad + (static_cast<uint64_t>(b) * (T + 2u * pad) + pad) * H * 2ULL;
+                    ra.tag_b = kTagAct;
+                    ra.offset_b = off_proj_tmp + static_cast<uint64_t>(b) * T * H * 2ULL;
+                    ra.tag_output = kTagAct;
+                    ra.offset_output = ra.offset_a;
+                    ra.emit_end_barrier = (b + 1u == B);
+                    ra.barrier_msg_id = take_msg();
+                    emit_residual_add_4core(cmd, ra);
+                }
+                emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, off_wn_conv, 2u * H, H,
+                                        kTagAct, off_proj_tmp, H, 0u, take_msg());
+                if (wi == 0) {
+                    emit_copy_2d_bf16_4core(cmd, M_bt, H, kTagAct, off_proj_tmp, H, 0u,
+                                            kTagAct, off_wn_acc, H, 0u, take_msg());
+                } else {
+                    ResidualAddConfig ra;
+                    ra.M = M_bt;
+                    ra.hidden = H;
+                    ra.tag_a = kTagAct;
+                    ra.offset_a = off_wn_acc;
+                    ra.tag_b = kTagAct;
+                    ra.offset_b = off_proj_tmp;
+                    ra.tag_output = kTagAct;
+                    ra.offset_output = off_wn_acc;
+                    ra.emit_end_barrier = true;
+                    ra.barrier_msg_id = take_msg();
+                    emit_residual_add_4core(cmd, ra);
+                }
+            } else {
+                ResidualAddConfig ra;
+                ra.M = M_bt;
+                ra.hidden = H;
+                ra.tag_a = kTagAct;
+                ra.offset_a = off_wn_acc;
+                ra.tag_b = kTagAct;
+                ra.offset_b = off_wn_conv;
+                ra.tag_output = kTagAct;
+                ra.offset_output = off_wn_acc;
+                ra.emit_end_barrier = true;
+                ra.barrier_msg_id = take_msg();
+                emit_residual_add_4core(cmd, ra);
+            }
+            check_chunk();
+        }
+
+        // 5e. hidden = wn_acc + res_projection(hidden) -> Final Layer (unweighted LN + ChannelAffine + Linear) -> conv2
+        emit_dit_lin(M_bt, off_hidden, off_proj_tmp, g.res_proj_w, off_res_proj_b, g.res_proj_b != nullptr);
+        {
+            ResidualLayerNormConfig rln;
+            rln.M = M_bt;
+            rln.hidden = H;
+            rln.eps = g.final_ln_eps;
+            rln.has_bias = false;
+            rln.tag_a = kTagAct;
+            rln.offset_a = off_wn_acc;
+            rln.tag_b = kTagAct;
+            rln.offset_b = off_proj_tmp;
+            rln.tag_weight = kTagParams;
+            rln.offset_weight = off_ones_h;
+            rln.tag_hidden_out = kTagAct;
+            rln.offset_hidden_out = off_hidden;
+            rln.tag_norm_out = kTagAct;
+            rln.offset_norm_out = off_norm;
+            rln.emit_end_barrier = true;
+            rln.barrier_msg_id = take_msg();
+            emit_residual_layernorm_4core(cmd, rln);
+        }
+        for (uint32_t b = 0; b < B; ++b) {
+            ChannelAffineConfig ca;
+            ca.M = T;
+            ca.N = H;
+            ca.has_scale = true;
+            ca.has_bias = true;
+            ca.tag_in = kTagAct;
+            ca.tag_out = kTagAct;
+            ca.tag_params = kTagDyn;
+            ca.offset_in = off_norm + static_cast<uint64_t>(b) * T * H * 2ULL;
+            ca.offset_out = ca.offset_in;
+            ca.offset_scale = plan.off_final_s + static_cast<uint64_t>(b) * H * 4ULL;
+            ca.offset_bias = plan.off_final_b + static_cast<uint64_t>(b) * H * 4ULL;
+            ca.emit_end_barrier = (b + 1u == B);
+            ca.barrier_msg_id = take_msg();
+            emit_channel_affine_4core(cmd, ca);
+        }
+        emit_dit_lin(M_bt, off_norm, off_hidden, g.final_lin_w, off_final_lin_b, g.final_lin_b != nullptr);
+        {
+            Bf16MatMulConfig c2m;
+            c2m.M = M_bt;
+            c2m.K = H;
+            c2m.N = mel_pad;
+            c2m.tag_input = kTagAct;
+            c2m.offset_input = off_hidden;
+            c2m.tag_output = kTagAct;
+            c2m.offset_output = off_out_mel;
+            c2m.tag_weight = kTagParams;
+            c2m.offset_weight = off_conv2_w;
+            c2m.has_bias = (g.conv2_b != nullptr);
+            c2m.tag_bias = kTagParams;
+            c2m.offset_bias = off_conv2_b;
+            c2m.emit_barriers = false;
+            emit_bf16_matmul_4core(cmd, c2m);
+            cmd.emit_all_cores_barrier(take_msg());
+        }
+
+        cmd.finalize();
+        plan.progs.push_back(detail::StaticProgram::upload(*rt, cmd, mmap));
+        pit = cs.audio_dit_plans.emplace(pkey, std::move(plan)).first;
+        cs.audio_dit_lru.push_back(pkey);
+    }
+    auto& plan = pit->second;
+
+    // 6. Stage per-Euler-step inputs (x_bct, prompt_bct, cond_btc, style_bc, positions, timestep_b)
+    {
+        auto x_raw = fetch_tensor_as_f32_flat(g.x_bct);         // [B, mel, T]
+        auto pr_raw = fetch_tensor_as_f32_flat(g.prompt_bct);   // [B, mel, T]
+        auto cond_raw = fetch_tensor_as_f32_flat(g.cond_btc);   // [B, T, H]
+        auto sty_raw = fetch_tensor_as_f32_flat(g.style_bc);    // [B, style]
+
+        std::vector<uint16_t> merge_bf(static_cast<size_t>(M_bt) * merge_in_dim, 0u);
+        std::vector<uint16_t> x_btc_bf(static_cast<size_t>(M_bt) * mel_dim, 0u);
+        const uint32_t style_col = 2u * mel_dim + H;
+        for (uint32_t b = 0; b < B; ++b) {
+            std::vector<uint16_t> sty_bf(g.style_dim);
+            f32_to_bf16_vec(sty_raw.data() + static_cast<size_t>(b) * g.style_dim, sty_bf.data(), g.style_dim);
+            for (uint32_t t = 0; t < T; ++t) {
+                uint16_t* mr = merge_bf.data() + static_cast<size_t>(b * T + t) * merge_in_dim;
+                uint16_t* xr = x_btc_bf.data() + static_cast<size_t>(b * T + t) * mel_dim;
+                for (uint32_t c = 0; c < mel_dim; ++c) {
+                    const uint16_t xv = f32_to_bf16(x_raw[(static_cast<size_t>(b) * mel_dim + c) * T + t]);
+                    const uint16_t pv = f32_to_bf16(pr_raw[(static_cast<size_t>(b) * mel_dim + c) * T + t]);
+                    mr[c] = xv;
+                    mr[mel_dim + c] = pv;
+                    xr[c] = xv;
+                }
+                std::memcpy(mr + style_col, sty_bf.data(), g.style_dim * sizeof(uint16_t));
+            }
+        }
+        // off_cond_raw is at offset 0 of act_ion
+        upload_f32_as_bf16_slice(plan.act_ion, 0ULL, cond_raw.data(), cond_raw.size(), mmap);
+        upload_bf16_slice(plan.act_ion, plan.off_in_merge, merge_bf.data(), merge_bf.size(), mmap);
+        upload_bf16_slice(plan.act_ion, plan.off_x_btc, x_btc_bf.data(), x_btc_bf.size(), mmap);
+    }
+
+    {
+        auto raw_pos = fetch_tensor_i64_flat(g.positions);
+        std::vector<int32_t> pos(T, 0);
+        for (uint32_t i = 0; i < T && i < raw_pos.size(); ++i) pos[i] = static_cast<int32_t>(raw_pos[i]);
+        const size_t cs_elems = static_cast<size_t>(T) * (g.head_dim / 2u);
+        std::vector<float> cos_b(cs_elems), sin_b(cs_elems);
+        compute_ggml_rope_cos_sin_fast(plan.rope_table, pos.data(), T, cos_b.data(), sin_b.data());
+        plan.dyn_ion.upload(cos_b.data(), cs_elems * sizeof(float), plan.off_rope_cos);
+        plan.dyn_ion.upload(sin_b.data(), cs_elems * sizeof(float), plan.off_rope_sin);
+    }
+
+    // Compute tiny timestep MLPs & per-batch modulation vectors on host (< 0.15 ms) and upload to dyn_ion
+    {
+        auto ts_b = fetch_tensor_as_f32_flat(g.timestep_b);
+        std::vector<float> t1_bh, t2_bh;
+        host_timestep_emb(ts_b.data(), B, plan.t1_freqs, plan.t1_w0, plan.t1_b0, plan.t1_w2, plan.t1_b2, H, t1_bh);
+        host_timestep_emb(ts_b.data(), B, plan.t2_freqs, plan.t2_w0, plan.t2_b0, plan.t2_w2, plan.t2_b2, H, t2_bh);
+
+        std::vector<float> sb_buf(static_cast<size_t>(B) * 2u * H);
+        std::vector<float> s_out(static_cast<size_t>(B) * H), b_out(static_cast<size_t>(B) * H);
+        auto upload_mod_sb = [&](const AudioDitCfmPlan::ModLin& mod, uint64_t off_s, uint64_t off_b,
+                                 const float* emb_bh, bool shift_first_add_one) {
+            host_mod_linear(emb_bh, B, mod, sb_buf.data());
+            for (uint32_t b = 0; b < B; ++b) {
+                const float* row = sb_buf.data() + static_cast<size_t>(b) * 2u * H;
+                if (shift_first_add_one) {
+                    std::memcpy(b_out.data() + static_cast<size_t>(b) * H, row, H * sizeof(float));
+                    for (uint32_t i = 0; i < H; ++i) s_out[static_cast<size_t>(b) * H + i] = row[H + i] + 1.0f;
+                } else {
+                    std::memcpy(s_out.data() + static_cast<size_t>(b) * H, row, H * sizeof(float));
+                    std::memcpy(b_out.data() + static_cast<size_t>(b) * H, row + H, H * sizeof(float));
+                }
+            }
+            plan.dyn_ion.upload(s_out.data(), s_out.size() * sizeof(float), off_s);
+            plan.dyn_ion.upload(b_out.data(), b_out.size() * sizeof(float), off_b);
+        };
+
+        for (size_t i = 0; i < g.dit_layers.size(); ++i) {
+            upload_mod_sb(plan.dit_attn_mod[i], plan.off_dit_attn_s[i], plan.off_dit_attn_b[i], t1_bh.data(), false);
+            upload_mod_sb(plan.dit_ffn_mod[i], plan.off_dit_ffn_s[i], plan.off_dit_ffn_b[i], t1_bh.data(), false);
+        }
+        upload_mod_sb(plan.dit_out_mod, plan.off_dit_out_s, plan.off_dit_out_b, t1_bh.data(), false);
+
+        std::vector<float> t1_silu(t1_bh.size());
+        for (size_t i = 0; i < t1_bh.size(); ++i) t1_silu[i] = t1_bh[i] / (1.0f + std::exp(-t1_bh[i]));
+        upload_mod_sb(plan.final_mod, plan.off_final_s, plan.off_final_b, t1_silu.data(), true);
+
+        const uint32_t wn_total_c = plan.wn_cond_mod.out_d;
+        std::vector<float> wn_all(static_cast<size_t>(B) * wn_total_c);
+        host_mod_linear(t2_bh.data(), B, plan.wn_cond_mod, wn_all.data());
+        std::vector<float> gl_buf(static_cast<size_t>(B) * 2u * H);
+        for (size_t wi = 0; wi < g.wn_layers.size(); ++wi) {
+            for (uint32_t b = 0; b < B; ++b) {
+                std::memcpy(gl_buf.data() + static_cast<size_t>(b) * 2u * H,
+                            wn_all.data() + static_cast<size_t>(b) * wn_total_c + wi * 2u * H,
+                            2u * H * sizeof(float));
+            }
+            plan.dyn_ion.upload(gl_buf.data(), gl_buf.size() * sizeof(float), plan.off_wn_g[wi]);
+        }
+    }
+
+    // 7. Launch compiled chunk(s)
+    {
+        AsyncScopeGuard async_guard(*rt);
+        MultiFullnetRequest& req = ctx.launch_req;
+        for (size_t pi = 0; pi < plan.progs.size(); ++pi) {
+            req.reset_keep_capacity();
+            req.inputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+            req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+            if (plan.wslab.ion.valid()) {
+                req.inputs.push_back({plan.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
+            }
+            req.inputs.push_back({plan.params_ion.device_addr(), make_tagged_addr(19u, 0), 0});
+            req.inputs.push_back({plan.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+            req.outputs.push_back({plan.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+            plan.progs[pi].fill_request(req);
+            if (pi + 1u < plan.progs.size()) rt->launch_async(req);
+            else rt->launch_sync(req);
+            ctx.stats.multi_fullnet_launches++;
+        }
+        rt->sync_if_inflight();
+        async_guard.dismiss();
+    }
+
+    // 8. Download [B*T, mel_pad] BF16 -> transpose to [B, mel, T] F32
+    std::vector<float> out_btc(static_cast<size_t>(M_bt) * mel_pad);
+    download_bf16_as_f32_slice(plan.act_ion, plan.off_out_mel, out_btc.data(), out_btc.size(), mmap);
+    std::vector<float> out_bct(static_cast<size_t>(B) * mel_dim * T);
+    for (uint32_t b = 0; b < B; ++b) {
+        for (uint32_t t = 0; t < T; ++t) {
+            const float* sr = out_btc.data() + static_cast<size_t>(b * T + t) * mel_pad;
+            for (uint32_t c = 0; c < mel_dim; ++c) {
+                out_bct[(static_cast<size_t>(b) * mel_dim + c) * T + t] = sr[c];
+            }
+        }
+    }
+    store_f32_to_tensor(g.output_bct, out_bct);
+
+    if (ctx.debug && ctx.stats.llm_fused_calls < 12) {
+        std::fprintf(stderr, "[cv84x6-audio] FUSED AudioDitCfm: B=%u T=%u H=%u DiT=%zuL WN=%zuL chunks=%zu\n",
+                     B, T, H, g.dit_layers.size(), g.wn_layers.size(), plan.progs.size());
+    }
+    ctx.stats.llm_fused_calls++;
+    out_status = GGML_STATUS_SUCCESS;
+    return true;
+}
+
+// ============================================================================
+// Pure-Topology 1-Launch Audio Hybrid GDN + GQA-Attn + Latent-MoE + AttnRes
+// Decode Executor (e.g. ZONOS3-Mini 11L Hybrid Backbone: 9 GDN + 2 Attn + 10 MoE)
+// ============================================================================
+
+struct MatchedHybridLayer {
+    bool is_gdn = false;
+    bool is_moe = false;
+    const ggml_tensor* attn_norm_w = nullptr;
+    float attn_norm_eps = 1e-5f;
+    const ggml_tensor* ffn_norm_w = nullptr;
+    float ffn_norm_eps = 1e-5f;
+    const ggml_tensor* wo_w = nullptr;
+
+    // GDN mixer
+    const ggml_tensor* gdn_in_w = nullptr;
+    const ggml_tensor* gdn_conv_w = nullptr;
+    const ggml_tensor* gdn_a_log = nullptr;
+    const ggml_tensor* gdn_dt_bias = nullptr;
+    const ggml_tensor* gdn_norm_w = nullptr;
+    const ggml_tensor* gdn_state_tensor = nullptr;
+    const ggml_tensor* gdn_history_tensor = nullptr;
+    float gdn_norm_eps = 1e-5f;
+    uint32_t gdn_heads = 0;
+    uint32_t gdn_head_dim = 0;
+
+    // Global Attention mixer
+    const ggml_tensor* attn_gate_w = nullptr;
+    const ggml_tensor* wq_w = nullptr;
+    const ggml_tensor* wk_w = nullptr;
+    const ggml_tensor* wv_w = nullptr;
+    const ggml_tensor* attn_temp = nullptr;
+    const ggml_tensor* k_cache = nullptr;
+    const ggml_tensor* v_cache = nullptr;
+    float qk_norm_eps = 1e-6f;
+    float attn_scale = 0.0f;
+    uint32_t n_heads = 0;
+    uint32_t n_kv_heads = 0;
+    uint32_t head_dim = 0;
+    uint32_t kv_capacity = 0;
+    RopeOpSpec rope;
+
+    // Dense SwiGLU FFN
+    const ggml_tensor* ffn_gate_w = nullptr;
+    const ggml_tensor* ffn_up_w = nullptr;
+    const ggml_tensor* ffn_down_w = nullptr;
+    uint32_t dense_ffn_size = 0;
+
+    // Latent MoE FFN
+    const ggml_tensor* router_norm_w = nullptr;
+    float router_norm_eps = 1e-5f;
+    const ggml_tensor* router_w = nullptr;
+    const ggml_tensor* router_bias = nullptr;
+    const ggml_tensor* latent_down_w = nullptr;
+    const ggml_tensor* latent_up_w = nullptr;
+    const ggml_tensor* gate_exps_w = nullptr;
+    const ggml_tensor* up_exps_w = nullptr;
+    const ggml_tensor* down_exps_w = nullptr;
+    uint32_t latent_dim = 0;
+    uint32_t exp_ffn_size = 0;
+    uint32_t n_experts = 0;
+    uint32_t top_k = 0;
+};
+
+struct MatchedAudioHybridGraph {
+    const ggml_tensor* logits_out = nullptr;
+    const ggml_tensor* output_w = nullptr;
+    const ggml_tensor* output_norm_w = nullptr;
+    const ggml_tensor* attnres_q_w = nullptr;
+    const ggml_tensor* ids_tensor = nullptr;
+    const ggml_tensor* pos_tensor = nullptr;
+    const ggml_tensor* kv_rows_tensor = nullptr;
+    const ggml_tensor* attn_mask_tensor = nullptr;
+    std::vector<std::pair<const ggml_tensor*, size_t>> emb_tables; // (table, byte_off in ids_tensor)
+    std::vector<MatchedHybridLayer> layers;
+    float rms_eps = 1e-5f;
+    float logit_softcap = 0.0f;
+    uint32_t H = 0;
+    uint32_t n_queries = 0;
+    uint32_t out_vocab_total = 0;
+    uint64_t slab_hash = 0;
+};
+
+bool match_audio_hybrid_gdn_moe_graph(const ggml_cgraph* cgraph, MatchedAudioHybridGraph& out) {
+    out = MatchedAudioHybridGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 600 || n_nodes > 3500) return false;
+
+    auto hdbg = [&](const char*, const ggml_tensor* = nullptr, int = -1) -> bool { return false; };
+
+    const ggml_tensor* last = ggml_graph_node(cg, n_nodes - 1);
+    if (!last || last->type != GGML_TYPE_F32) return hdbg("last_type", last);
+    out.logits_out = last;
+
+    // 1. Optional logit softcap: SCALE(TANH(SCALE(logits, 1/cap)), cap)
+    const ggml_tensor* cur = ac_strip_reshape_cont(last);
+    if (cur && cur->op == GGML_OP_SCALE && cur->src[0]) {
+        const float cap = ac_op_f32(cur, 0);
+        const ggml_tensor* th = nullptr;
+        if (cap > 0.0f && ac_match_unary(cur->src[0], GGML_UNARY_OP_TANH, th)) {
+            th = ac_strip_reshape_cont(th);
+            if (th && th->op == GGML_OP_SCALE && th->src[0]) {
+                out.logit_softcap = cap;
+                cur = ac_strip_reshape_cont(th->src[0]);
+            }
+        }
+    }
+
+    // 2. Output projection: MUL_MAT(output_w, RMS_NORM(last_mixed) * output_norm_w)
+    const ggml_tensor* head_in = nullptr;
+    const ggml_tensor* b_unused = nullptr;
+    if (!ac_match_linear(cur, head_in, out.output_w, b_unused) || b_unused != nullptr) return hdbg("head_lin", cur);
+    // Currently focus on M == 1 decode (single-row head)
+    if (cur->ne[1] != 1 && (cur->ne[1] * cur->ne[2] != 1)) {
+        // Check flattened rows of head_in
+        const ggml_tensor* hi_s = ac_strip_reshape_cont(head_in);
+        if (!hi_s || ggml_nelements(hi_s) != out.output_w->ne[0]) return hdbg("m_ne1", hi_s);
+    }
+    out.H = static_cast<uint32_t>(out.output_w->ne[0]);
+    out.out_vocab_total = static_cast<uint32_t>(out.output_w->ne[1]);
+    if (out.H < 128u || (out.H % 64u) != 0) return hdbg("H_align", out.output_w);
+
+    const ggml_tensor* last_mixed = nullptr;
+    bool is_ln = false;
+    if (!ac_match_norm(head_in, last_mixed, out.output_norm_w, b_unused, out.rms_eps, is_ln) || is_ln) {
+        return hdbg("out_norm", head_in);
+    }
+
+    // 3. Match final AttnRes::mix -> collect ALL 2*L+1 sources & attnres_q_w
+    const ggml_tensor* add_cur = ac_strip_reshape_cont(last_mixed);
+    if (!add_cur || add_cur->op != GGML_OP_ADD || !add_cur->src[0] || !add_cur->src[1]) return hdbg("ar_add", add_cur);
+    const ggml_tensor* slice_n = ac_strip_views(add_cur->src[1], true);
+    if (!slice_n || slice_n->op != GGML_OP_MUL || !slice_n->src[0] || !slice_n->src[1]) return hdbg("ar_mul", slice_n);
+
+    const ggml_tensor* sources_cat = nullptr;
+    const ggml_tensor* weights_sm = nullptr;
+    for (int side = 0; side < 2; ++side) {
+        const ggml_tensor* s = ac_strip_views(slice_n->src[side], true);
+        if (s && s->op == GGML_OP_SOFT_MAX) weights_sm = s;
+        else if (s && s->op == GGML_OP_CONCAT) sources_cat = s;
+    }
+    if (!sources_cat || !weights_sm || !weights_sm->src[0]) return hdbg("ar_cat_sm", slice_n);
+
+    // Extract attnres_q_w from scores_cat behind weights_sm
+    {
+        const ggml_tensor* sc_cat = ac_strip_views(weights_sm->src[0], true);
+        while (sc_cat && sc_cat->op == GGML_OP_CONCAT && sc_cat->src[1]) {
+            const ggml_tensor* sc_item = ac_strip_views(sc_cat->src[1], true);
+            const ggml_tensor* sc_in = nullptr;
+            const ggml_tensor* qw = nullptr;
+            if (ac_match_linear(sc_item, sc_in, qw, b_unused)) {
+                out.attnres_q_w = qw;
+                break;
+            }
+            sc_cat = ac_strip_views(sc_cat->src[0], true);
+        }
+        if (!out.attnres_q_w || out.attnres_q_w->ne[0] != static_cast<int64_t>(out.H)) return hdbg("ar_qw", weights_sm->src[0]);
+        out.n_queries = static_cast<uint32_t>(out.attnres_q_w->ne[1]);
+    }
+
+    // Collect all sources in forward order from sources_cat
+    std::vector<const ggml_tensor*> rev_sources;
+    {
+        const ggml_tensor* s_cur = sources_cat;
+        while (s_cur && s_cur->op == GGML_OP_CONCAT && s_cur->src[0] && s_cur->src[1]) {
+            rev_sources.push_back(ac_strip_views(s_cur->src[1], true));
+            s_cur = ac_strip_views(s_cur->src[0], true);
+        }
+        if (s_cur) rev_sources.push_back(s_cur);
+    }
+    if (rev_sources.size() < 5u || (rev_sources.size() % 2u) != 1u) return hdbg("src_cnt", sources_cat, (int)rev_sources.size());
+    if (rev_sources.size() != out.n_queries) return hdbg("src_nq", sources_cat, (int)rev_sources.size());
+    std::vector<const ggml_tensor*> sources(rev_sources.rbegin(), rev_sources.rend());
+    const size_t n_layers = (sources.size() - 1u) / 2u;
+
+    // 4. Match initial embed: sources[0] = RMS_NORM(sum_c GET_ROWS(table_c, VIEW(ids_tensor, off_c)))
+    {
+        const ggml_tensor* emb_rn = ac_strip_reshape_cont(sources[0]);
+        if (!emb_rn || emb_rn->op != GGML_OP_RMS_NORM || !emb_rn->src[0]) return hdbg("emb_rn", sources[0]);
+        const ggml_tensor* e_cur = ac_strip_reshape_cont(emb_rn->src[0]);
+        // Only match pure decode embed (ADD chain of GET_ROWS, no prefill keep/cond MUL)
+        std::vector<std::pair<const ggml_tensor*, size_t>> rev_embs;
+        auto push_get_rows = [&](const ggml_tensor* n) -> bool {
+            n = ac_strip_reshape_cont(n);
+            if (!n || n->op != GGML_OP_GET_ROWS || !n->src[0] || !n->src[1]) return hdbg("emb_gr", n);
+            const ggml_tensor* tbl = ac_strip_views(n->src[0], true);
+            const ggml_tensor* idx = n->src[1];
+            if (!ac_is_leaf(tbl) || tbl->ne[0] != static_cast<int64_t>(out.H)) return hdbg("emb_tbl", tbl);
+            size_t byte_off = 0;
+            const ggml_tensor* base_ids = idx;
+            for (int hop = 0; hop < 4 && base_ids; ++hop) {
+                if (base_ids->op == GGML_OP_VIEW && base_ids->src[0]) {
+                    byte_off += base_ids->view_offs;
+                    base_ids = base_ids->src[0];
+                } else if ((base_ids->op == GGML_OP_CONT || base_ids->op == GGML_OP_RESHAPE) && base_ids->src[0]) {
+                    base_ids = base_ids->src[0];
+                } else {
+                    break;
+                }
+            }
+            if (!ac_is_leaf(base_ids) || base_ids->type != GGML_TYPE_I32) return hdbg("emb_ids", base_ids);
+            if (!out.ids_tensor) out.ids_tensor = base_ids;
+            else if (out.ids_tensor != base_ids) return hdbg("emb_ids_mm", base_ids);
+            if (idx->ne[0] != 1) return hdbg("emb_m1", idx); // M == 1 decode
+            rev_embs.push_back({tbl, byte_off});
+            return true;
+        };
+        while (e_cur && e_cur->op == GGML_OP_ADD && e_cur->src[0] && e_cur->src[1]) {
+            if (!push_get_rows(e_cur->src[1])) return false;
+            e_cur = ac_strip_reshape_cont(e_cur->src[0]);
+        }
+        if (!push_get_rows(e_cur)) return false;
+        out.emb_tables.assign(rev_embs.rbegin(), rev_embs.rend());
+    }
+
+    // 5. Match all L layers (each has mixer = sources[2*l+1] and ffn = sources[2*l+2])
+    out.layers.resize(n_layers);
+    for (size_t il = 0; il < n_layers; ++il) {
+        auto& ly = out.layers[il];
+
+        // --- 5a. Mixer ---
+        const ggml_tensor* mix_in = nullptr;
+        if (!ac_match_linear(sources[2u * il + 1u], mix_in, ly.wo_w, b_unused)) return hdbg("mix_wo", sources[2u * il + 1u], (int)il);
+        const ggml_tensor* mul_m = ac_strip_views(mix_in, true);
+        if (!mul_m || mul_m->op != GGML_OP_MUL || !mul_m->src[0] || !mul_m->src[1]) return hdbg("mix_mul", mul_m, (int)il);
+
+        // Check if GDN (one operand is SiLU(z), other is RMSNorm(VIEW(GATED_DELTA_NET)))
+        const ggml_tensor* z_in = nullptr;
+        const ggml_tensor* gdn_normed = nullptr;
+        if (ac_match_unary(mul_m->src[1], GGML_UNARY_OP_SILU, z_in)) {
+            gdn_normed = mul_m->src[0];
+        } else if (ac_match_unary(mul_m->src[0], GGML_UNARY_OP_SILU, z_in)) {
+            gdn_normed = mul_m->src[1];
+        }
+        if (z_in && gdn_normed) {
+            ly.is_gdn = true;
+            const ggml_tensor* gdn_view = nullptr;
+            bool gdn_is_ln = false;
+            if (!ac_match_norm(gdn_normed, gdn_view, ly.gdn_norm_w, b_unused, ly.gdn_norm_eps, gdn_is_ln) || gdn_is_ln) {
+                return hdbg("gdn_norm", gdn_normed, (int)il);
+            }
+            const ggml_tensor* gdn_node = ac_strip_views(gdn_view, true);
+            if (!gdn_node || gdn_node->op != GGML_OP_GATED_DELTA_NET || !gdn_node->src[0] ||
+                !gdn_node->src[1] || !gdn_node->src[2] || !gdn_node->src[3] ||
+                !gdn_node->src[4] || !gdn_node->src[5]) {
+                return hdbg("gdn_op", gdn_node, (int)il);
+            }
+            ly.gdn_head_dim = static_cast<uint32_t>(gdn_node->src[2]->ne[0]);
+            ly.gdn_heads = static_cast<uint32_t>(gdn_node->src[2]->ne[1]);
+            ly.gdn_state_tensor = ac_strip_views(gdn_node->src[5], false);
+            if (!ac_is_leaf(ly.gdn_state_tensor)) return hdbg("gdn_st", ly.gdn_state_tensor, (int)il);
+
+            // Trace z_in back to gdn_in_w and attn_norm_w
+            const ggml_tensor* gdn_mixed = ac_strip_views(z_in, true);
+            const ggml_tensor* gdn_norm_in = nullptr;
+            if (!ac_match_linear(gdn_mixed, gdn_norm_in, ly.gdn_in_w, b_unused)) return hdbg("gdn_in", gdn_mixed, (int)il);
+            const ggml_tensor* dummy_x = nullptr;
+            bool a_ln = false;
+            if (!ac_match_norm(gdn_norm_in, dummy_x, ly.attn_norm_w, b_unused, ly.attn_norm_eps, a_ln) || a_ln) {
+                return hdbg("gdn_anorm", gdn_norm_in, (int)il);
+            }
+
+            // Trace V -> SILU -> SSM_CONV(CONCAT(history, qkv), conv_w)
+            const ggml_tensor* v_src = ac_strip_views(gdn_node->src[2], true);
+            const ggml_tensor* ssm_n = nullptr;
+            if (!ac_match_unary(v_src, GGML_UNARY_OP_SILU, ssm_n)) return hdbg("gdn_vsilu", v_src, (int)il);
+            ssm_n = ac_strip_views(ssm_n, true);
+            if (!ssm_n || ssm_n->op != GGML_OP_SSM_CONV || !ssm_n->src[0] || !ssm_n->src[1]) return hdbg("gdn_ssm", ssm_n, (int)il);
+            ly.gdn_conv_w = ac_strip_views(ssm_n->src[1], true);
+            if (!ac_is_leaf(ly.gdn_conv_w)) return hdbg("gdn_cw", ly.gdn_conv_w, (int)il);
+            const ggml_tensor* win_cat = ac_strip_views(ssm_n->src[0], true);
+            if (!win_cat || win_cat->op != GGML_OP_CONCAT || !win_cat->src[0]) return hdbg("gdn_wcat", win_cat, (int)il);
+            ly.gdn_history_tensor = ac_strip_views(win_cat->src[0], false);
+            if (!ac_is_leaf(ly.gdn_history_tensor)) return hdbg("gdn_hist", ly.gdn_history_tensor, (int)il);
+
+            // Trace decay -> SCALE(MUL(SOFTPLUS(ADD(a, dt_bias)), EXP(a_log)), -1)
+            const ggml_tensor* dec_n = ac_strip_views(gdn_node->src[3], true);
+            if (!dec_n || dec_n->op != GGML_OP_SCALE || !dec_n->src[0]) return hdbg("gdn_dec", dec_n, (int)il);
+            const ggml_tensor* dm = ac_strip_views(dec_n->src[0], true);
+            if (!dm || dm->op != GGML_OP_MUL || !dm->src[0] || !dm->src[1]) return hdbg("gdn_dm", dm, (int)il);
+            const ggml_tensor* sp_n = nullptr;
+            const ggml_tensor* exp_n = nullptr;
+            if (ac_match_unary(dm->src[0], GGML_UNARY_OP_EXP, exp_n)) sp_n = dm->src[1];
+            else if (ac_match_unary(dm->src[1], GGML_UNARY_OP_EXP, exp_n)) sp_n = dm->src[0];
+            else return hdbg("gdn_exp", dm, (int)il);
+            ly.gdn_a_log = ac_strip_views(exp_n, true);
+            if (!ac_is_leaf(ly.gdn_a_log)) return hdbg("gdn_alog", ly.gdn_a_log, (int)il);
+            const ggml_tensor* sp_in = nullptr;
+            if (!ac_match_unary(sp_n, GGML_UNARY_OP_SOFTPLUS, sp_in)) {
+                // ggml_softplus may be GGML_OP_SOFTPLUS or UNARY
+                const ggml_tensor* spu = ac_strip_views(sp_n, true);
+                if (!spu || !spu->src[0]) return hdbg("gdn_sp", spu, (int)il);
+                sp_in = spu->src[0];
+            }
+            const ggml_tensor* dt_add = ac_strip_views(sp_in, true);
+            if (!dt_add || dt_add->op != GGML_OP_ADD || !dt_add->src[0] || !dt_add->src[1]) return hdbg("gdn_dtadd", dt_add, (int)il);
+            if (const ggml_tensor* d1 = ac_extract_1d_leaf(dt_add->src[1])) ly.gdn_dt_bias = d1;
+            else if (const ggml_tensor* d0 = ac_extract_1d_leaf(dt_add->src[0])) ly.gdn_dt_bias = d0;
+            else return hdbg("gdn_dt", dt_add, (int)il);
+        } else {
+            // Global Attention: MUL(attn_out, SIGMOID(Linear(attn_gate_w, x)))
+            ly.is_gdn = false;
+            const ggml_tensor* gate_lin = nullptr;
+            const ggml_tensor* attn_out = nullptr;
+            if (ac_match_unary(mul_m->src[1], GGML_UNARY_OP_SIGMOID, gate_lin)) {
+                attn_out = mul_m->src[0];
+            } else if (ac_match_unary(mul_m->src[0], GGML_UNARY_OP_SIGMOID, gate_lin)) {
+                attn_out = mul_m->src[1];
+            } else {
+                return hdbg("att_sig", mul_m, (int)il);
+            }
+            const ggml_tensor* attn_norm_out = nullptr;
+            if (!ac_match_linear(gate_lin, attn_norm_out, ly.attn_gate_w, b_unused)) return hdbg("att_glin", gate_lin, (int)il);
+            const ggml_tensor* dummy_x = nullptr;
+            bool a_ln = false;
+            if (!ac_match_norm(attn_norm_out, dummy_x, ly.attn_norm_w, b_unused, ly.attn_norm_eps, a_ln) || a_ln) {
+                return hdbg("att_anorm", attn_norm_out, (int)il);
+            }
+
+            // attn_out = MUL_MAT(vt, SOFT_MAX_EXT(MUL_MAT(k4, q4), mask, scale))
+            const ggml_tensor* sv_mm = ac_strip_views(attn_out, true);
+            if (!sv_mm || sv_mm->op != GGML_OP_MUL_MAT || !sv_mm->src[0] || !sv_mm->src[1]) return hdbg("att_sv", sv_mm, (int)il);
+            const ggml_tensor* vset = ac_strip_views(sv_mm->src[0], true);
+            const ggml_tensor* sm = ac_strip_views(sv_mm->src[1], true);
+            // GGML_OP_SET_ROWS(dst_cache, new_vals, indices): src[0]=new_vals, src[1]=indices, src[2]=dst_cache
+            if (!vset || vset->op != GGML_OP_SET_ROWS || !vset->src[0] || !vset->src[1] || !vset->src[2]) return hdbg("att_vset", vset, (int)il);
+            if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0] || !sm->src[1]) return hdbg("att_sm", sm, (int)il);
+            ly.attn_scale = ac_op_f32(sm, 0);
+            if (!out.attn_mask_tensor) out.attn_mask_tensor = sm->src[1];
+            else if (out.attn_mask_tensor != sm->src[1]) return hdbg("att_mask_mm", sm->src[1], (int)il);
+            if (!out.kv_rows_tensor) out.kv_rows_tensor = vset->src[1];
+            else if (out.kv_rows_tensor != vset->src[1]) return hdbg("att_kvr_mm", vset->src[1], (int)il);
+            ly.v_cache = ac_strip_views(vset->src[2], false);
+            if (!ac_is_leaf(ly.v_cache)) return hdbg("att_vc", ly.v_cache, (int)il);
+
+            const ggml_tensor* qk_mm = ac_strip_views(sm->src[0], true);
+            if (!qk_mm || qk_mm->op != GGML_OP_MUL_MAT || !qk_mm->src[0] || !qk_mm->src[1]) return hdbg("att_qk", qk_mm, (int)il);
+            const ggml_tensor* kset = ac_strip_views(qk_mm->src[0], true);
+            const ggml_tensor* q_rope = ac_strip_views(qk_mm->src[1], true);
+            if (!kset || kset->op != GGML_OP_SET_ROWS || !kset->src[0] || !kset->src[1] || !kset->src[2]) return hdbg("att_kset", kset, (int)il);
+            if (!q_rope || q_rope->op != GGML_OP_ROPE || !q_rope->src[0] || !q_rope->src[1]) return hdbg("att_qr", q_rope, (int)il);
+            ly.k_cache = ac_strip_views(kset->src[2], false);
+            if (!ac_is_leaf(ly.k_cache)) return hdbg("att_kc", ly.k_cache, (int)il);
+
+            const ggml_tensor* k_rope = ac_strip_views(kset->src[0], true);
+            if (!k_rope || k_rope->op != GGML_OP_ROPE || !k_rope->src[0]) return hdbg("att_kr", k_rope, (int)il);
+            if (!out.pos_tensor) out.pos_tensor = q_rope->src[1];
+            else if (out.pos_tensor != q_rope->src[1]) return hdbg("att_pos_mm", q_rope->src[1], (int)il);
+
+            ly.head_dim = static_cast<uint32_t>(ly.k_cache->ne[0]);
+            ly.kv_capacity = static_cast<uint32_t>(ly.k_cache->ne[1]);
+            ly.n_kv_heads = static_cast<uint32_t>(ly.k_cache->ne[2]);
+            ly.n_heads = static_cast<uint32_t>(q_rope->ne[1]);
+            ly.rope.n_dims = ac_op_i32(q_rope, 1);
+            ly.rope.mode = ac_op_i32(q_rope, 2);
+            ly.rope.no_trunc = ac_op_i32(q_rope, 3);
+            ly.rope.n_ctx_orig = ac_op_i32(q_rope, 4);
+            ly.rope.freq_base = ac_op_f32(q_rope, 5);
+            ly.rope.freq_scale = ac_op_f32(q_rope, 6);
+            ly.rope.ext_factor = ac_op_f32(q_rope, 7);
+            ly.rope.attn_factor = ac_op_f32(q_rope, 8);
+            ly.rope.beta_fast = ac_op_f32(q_rope, 9);
+            ly.rope.beta_slow = ac_op_f32(q_rope, 10);
+
+            // Q = MUL(RMS_NORM(wq @ x), attn_temp); K = RMS_NORM(wk @ x); V = wv @ x
+            const ggml_tensor* q_mul = ac_strip_views(q_rope->src[0], true);
+            if (!q_mul || q_mul->op != GGML_OP_MUL || !q_mul->src[0] || !q_mul->src[1]) return hdbg("att_qmul", q_mul, (int)il);
+            const ggml_tensor* q_rn = nullptr;
+            if (const ggml_tensor* t1 = ac_extract_1d_leaf(q_mul->src[1])) {
+                ly.attn_temp = t1;
+                q_rn = ac_strip_views(q_mul->src[0], true);
+            } else if (const ggml_tensor* t0 = ac_extract_1d_leaf(q_mul->src[0])) {
+                ly.attn_temp = t0;
+                q_rn = ac_strip_views(q_mul->src[1], true);
+            } else {
+                return hdbg("att_temp", q_mul, (int)il);
+            }
+            if (!q_rn || q_rn->op != GGML_OP_RMS_NORM || !q_rn->src[0]) return hdbg("att_qrn", q_rn, (int)il);
+            ly.qk_norm_eps = ac_op_f32(q_rn, 0);
+            const ggml_tensor* k_rn = ac_strip_views(k_rope->src[0], true);
+            if (!k_rn || k_rn->op != GGML_OP_RMS_NORM || !k_rn->src[0]) return hdbg("att_krn", k_rn, (int)il);
+            const ggml_tensor* qx = nullptr;
+            const ggml_tensor* kx = nullptr;
+            const ggml_tensor* vx = nullptr;
+            if (!ac_match_linear(ac_strip_views(q_rn->src[0], true), qx, ly.wq_w, b_unused)) return hdbg("att_wq", q_rn->src[0], (int)il);
+            if (!ac_match_linear(ac_strip_views(k_rn->src[0], true), kx, ly.wk_w, b_unused)) return hdbg("att_wk", k_rn->src[0], (int)il);
+            if (!ac_match_linear(ac_strip_views(vset->src[0], true), vx, ly.wv_w, b_unused)) return hdbg("att_wv", vset->src[0], (int)il);
+        }
+
+        // --- 5b. FFN (Dense SwiGLU or Latent MoE) ---
+        const ggml_tensor* ffn_node = sources[2u * il + 2u];
+        const ggml_tensor* ffn_mid = nullptr;
+        const ggml_tensor* ffn_last_w = nullptr;
+        if (!ac_match_linear(ffn_node, ffn_mid, ffn_last_w, b_unused)) return hdbg("ffn_last", ffn_node, (int)il);
+        const ggml_tensor* ffn_mid_u = ac_strip_views(ffn_mid, true);
+
+        // Check Dense SwiGLU: MUL(SILU(gate @ x), up @ x)
+        if (ffn_mid_u && ffn_mid_u->op == GGML_OP_MUL && ffn_mid_u->src[0] && ffn_mid_u->src[1]) {
+            const ggml_tensor* g_in = nullptr;
+            const ggml_tensor* u_in = nullptr;
+            if (ac_match_unary(ffn_mid_u->src[0], GGML_UNARY_OP_SILU, g_in)) u_in = ffn_mid_u->src[1];
+            else if (ac_match_unary(ffn_mid_u->src[1], GGML_UNARY_OP_SILU, g_in)) u_in = ffn_mid_u->src[0];
+            if (g_in && u_in) {
+                const ggml_tensor* gx = nullptr;
+                const ggml_tensor* ux = nullptr;
+                if (ac_match_linear(g_in, gx, ly.ffn_gate_w, b_unused) &&
+                    ac_match_linear(u_in, ux, ly.ffn_up_w, b_unused)) {
+                    ly.is_moe = false;
+                    ly.ffn_down_w = ffn_last_w;
+                    ly.dense_ffn_size = static_cast<uint32_t>(ly.ffn_gate_w->ne[1]);
+                    const ggml_tensor* dummy_x = nullptr;
+                    bool f_ln = false;
+                    if (!ac_match_norm(gx, dummy_x, ly.ffn_norm_w, b_unused, ly.ffn_norm_eps, f_ln) || f_ln) {
+                        return hdbg("dense_fnorm", gx, (int)il);
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // Otherwise match Latent MoE: latent_up @ sum_k(w_k * MUL_MAT_ID(down_exps, MUL(SILU(gate_exps), up_exps), ids))
+        ly.is_moe = true;
+        ly.latent_up_w = ffn_last_w;
+        ly.latent_dim = static_cast<uint32_t>(ly.latent_up_w->ne[0]);
+        if ((ly.latent_dim % 64u) != 0) return hdbg("moe_lat", ly.latent_up_w, (int)il);
+
+        // Walk combine (ADD chain or SUM_ROWS over weighted MUL_MAT_ID output)
+        const ggml_tensor* wmul = ffn_mid_u;
+        while (wmul && (wmul->op == GGML_OP_ADD || wmul->op == GGML_OP_SUM_ROWS) && wmul->src[0]) {
+            wmul = ac_strip_views(wmul->src[0], true);
+        }
+        if (!wmul || wmul->op != GGML_OP_MUL || !wmul->src[0] || !wmul->src[1]) return hdbg("moe_wmul", wmul, (int)il);
+        const ggml_tensor* down_id = ac_strip_views(wmul->src[0], true);
+        const ggml_tensor* route_w_node = ac_strip_views(wmul->src[1], true);
+        if (!down_id || down_id->op != GGML_OP_MUL_MAT_ID) {
+            down_id = ac_strip_views(wmul->src[1], true);
+            route_w_node = ac_strip_views(wmul->src[0], true);
+        }
+        if (!down_id || down_id->op != GGML_OP_MUL_MAT_ID || !down_id->src[0] || !down_id->src[1] || !down_id->src[2]) {
+            return hdbg("moe_down_id", down_id, (int)il);
+        }
+        ly.down_exps_w = ac_strip_views(down_id->src[0], true);
+        if (!ac_is_leaf(ly.down_exps_w)) return hdbg("moe_dw", ly.down_exps_w, (int)il);
+        ly.exp_ffn_size = static_cast<uint32_t>(ly.down_exps_w->ne[0]);
+        ly.n_experts = static_cast<uint32_t>(ly.down_exps_w->ne[2]);
+        ly.top_k = static_cast<uint32_t>(down_id->ne[1]);
+        if ((ly.exp_ffn_size % 64u) != 0 || ly.top_k == 0 || ly.top_k > 8u) return hdbg("moe_dims", ly.down_exps_w, (int)il);
+
+        // Match expert SwiGLU: MUL(SILU(MUL_MAT_ID(gate_exps)), MUL_MAT_ID(up_exps))
+        const ggml_tensor* emul = ac_strip_views(down_id->src[1], true);
+        if (!emul || emul->op != GGML_OP_MUL || !emul->src[0] || !emul->src[1]) return hdbg("moe_emul", emul, (int)il);
+        const ggml_tensor* eg_in = nullptr;
+        const ggml_tensor* eu_in = nullptr;
+        if (ac_match_unary(emul->src[0], GGML_UNARY_OP_SILU, eg_in)) eu_in = emul->src[1];
+        else if (ac_match_unary(emul->src[1], GGML_UNARY_OP_SILU, eg_in)) eu_in = emul->src[0];
+        else return hdbg("moe_esilu", emul, (int)il);
+        const ggml_tensor* gate_id = ac_strip_views(eg_in, true);
+        const ggml_tensor* up_id = ac_strip_views(eu_in, true);
+        if (!gate_id || gate_id->op != GGML_OP_MUL_MAT_ID || !gate_id->src[0] || !gate_id->src[1]) return hdbg("moe_gid", gate_id, (int)il);
+        if (!up_id || up_id->op != GGML_OP_MUL_MAT_ID || !up_id->src[0]) return hdbg("moe_uid", up_id, (int)il);
+        ly.gate_exps_w = ac_strip_views(gate_id->src[0], true);
+        ly.up_exps_w = ac_strip_views(up_id->src[0], true);
+        if (!ac_is_leaf(ly.gate_exps_w) || !ac_is_leaf(ly.up_exps_w)) return hdbg("moe_guw", ly.gate_exps_w, (int)il);
+
+        // Latent down linear & ffn_norm
+        const ggml_tensor* lat_in = nullptr;
+        if (!ac_match_linear(ac_strip_views(gate_id->src[1], true), lat_in, ly.latent_down_w, b_unused)) return hdbg("moe_latdn", gate_id->src[1], (int)il);
+        const ggml_tensor* dummy_x = nullptr;
+        bool f_ln = false;
+        if (!ac_match_norm(lat_in, dummy_x, ly.ffn_norm_w, b_unused, ly.ffn_norm_eps, f_ln) || f_ln) return hdbg("moe_fnorm", lat_in, (int)il);
+
+        // Trace routing ids -> ARGSORT_TOP_K([ADD(]MUL_MAT(router_w, RMS_NORM(x)*router_norm_w)[, bias)])
+        const ggml_tensor* ids_n = ac_strip_views(down_id->src[2], true);
+        if (!ids_n || (ids_n->op != GGML_OP_ARGSORT && ids_n->op != GGML_OP_TOP_K) || !ids_n->src[0]) return hdbg("moe_ids", ids_n, (int)il);
+        const ggml_tensor* sel_n = ac_strip_views(ids_n->src[0], true);
+        if (sel_n && sel_n->op == GGML_OP_ADD && sel_n->src[0] && sel_n->src[1]) {
+            if (const ggml_tensor* rb1 = ac_extract_1d_leaf(sel_n->src[1])) {
+                ly.router_bias = rb1;
+                sel_n = ac_strip_views(sel_n->src[0], true);
+            } else if (const ggml_tensor* rb0 = ac_extract_1d_leaf(sel_n->src[0])) {
+                ly.router_bias = rb0;
+                sel_n = ac_strip_views(sel_n->src[1], true);
+            }
+        }
+        const ggml_tensor* r_in = nullptr;
+        if (!ac_match_linear(sel_n, r_in, ly.router_w, b_unused)) return hdbg("moe_rlin", sel_n, (int)il);
+        bool r_ln = false;
+        if (!ac_match_norm(r_in, dummy_x, ly.router_norm_w, b_unused, ly.router_norm_eps, r_ln) || r_ln) return hdbg("moe_rnorm", r_in, (int)il);
+        (void)route_w_node;
+    }
+
+    uint64_t h = 0x48594247444E3031ULL;
+    h = mix_hash(h, (static_cast<uint64_t>(out.H) << 32) | out.out_vocab_total);
+    h = mix_hash(h, (static_cast<uint64_t>(out.layers.size()) << 32) | out.n_queries);
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.output_w->data));
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.attnres_q_w->data));
+    out.slab_hash = h;
+    return true;
+}
+
+bool try_execute_audio_hybrid_gdn_moe(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
+    MatchedAudioHybridGraph g;
+    if (!match_audio_hybrid_gdn_moe_graph(cgraph, g)) return false;
+    auto hfail = [&](const char*) -> bool { return false; };
+
+    BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
+    if (!rt) return false;
+
+    ggml_backend_buffer_t w_ggml_buf = g.output_w->buffer;
+    BufferContext* wbuf = find_buffer(w_ggml_buf);
+    if (!wbuf) return false;
+
+    // Collect MoE expert buffer (may be same as wbuf or a separate BufferContext)
+    ggml_backend_buffer_t moe_ggml_buf = nullptr;
+    BufferContext* moe_wbuf = nullptr;
+    uint32_t n_gdn = 0, n_attn = 0;
+    uint32_t gdn_heads = 0, gdn_head_dim = 0;
+    uint32_t n_kv_heads = 0, attn_head_dim = 0, kv_cap = 0;
+    const ggml_tensor* first_gdn_state = nullptr;
+    const ggml_tensor* first_k_cache = nullptr;
+    uint32_t max_experts = 0;
+
+    for (const auto& ly : g.layers) {
+        if (ly.is_gdn) {
+            if (!first_gdn_state) {
+                first_gdn_state = ly.gdn_state_tensor;
+                gdn_heads = ly.gdn_heads;
+                gdn_head_dim = ly.gdn_head_dim;
+            }
+            if ((gdn_heads % rt->num_cores()) != 0 || gdn_head_dim != ly.gdn_head_dim) return false;
+            n_gdn++;
+        } else {
+            if (!first_k_cache) {
+                first_k_cache = ly.k_cache;
+                n_kv_heads = ly.n_kv_heads;
+                attn_head_dim = ly.head_dim;
+                kv_cap = ly.kv_capacity;
+            }
+            if ((n_kv_heads % rt->num_cores()) != 0) return false;
+            n_attn++;
+        }
+        if (ly.is_moe) {
+            max_experts = std::max(max_experts, ly.n_experts);
+            if (!moe_ggml_buf) {
+                moe_ggml_buf = ly.gate_exps_w->buffer;
+                moe_wbuf = find_buffer(moe_ggml_buf);
+                if (!moe_wbuf) return false;
+            } else if (ly.gate_exps_w->buffer != moe_ggml_buf ||
+                       ly.up_exps_w->buffer != moe_ggml_buf ||
+                       ly.down_exps_w->buffer != moe_ggml_buf) {
+                return false;
+            }
+            // Verify all 3 expert banks have moe_sliced layout ready for on-chip GDMA_gather
+            std::lock_guard<std::mutex> lk(moe_wbuf->mu);
+            for (const ggml_tensor* et : {ly.gate_exps_w, ly.up_exps_w, ly.down_exps_w}) {
+                auto rit = moe_wbuf->repacked_map.find(moe_wbuf->offset_of(et));
+                if (rit == moe_wbuf->repacked_map.end() || !rit->second.moe_sliced.enabled()) {
+                    return hfail("moe_sliced");
+                }
+            }
+        }
+    }
+
+    const uint32_t H = g.H;
+    const uint32_t Q_pad = align_up_u32(g.n_queries, 16u);
+    const uint32_t out_pad = align_up_u32(g.out_vocab_total, 16u);
+    const bool mmap = ctx.opt_mmap_ion;
+
+    // 1. Read pos and kv_slot for this decode step
+    int32_t pos = 0;
+    if (g.pos_tensor) {
+        const auto pv = fetch_tensor_i64_flat(g.pos_tensor);
+        if (pv.empty()) return false;
+        pos = static_cast<int32_t>(pv[0]);
+    }
+    int32_t kv_slot = pos;
+    if (g.kv_rows_tensor && kv_cap > 0) {
+        const auto kvv = fetch_tensor_i64_flat(g.kv_rows_tensor);
+        if (!kvv.empty()) kv_slot = static_cast<int32_t>(kvv[0] % static_cast<int64_t>(kv_cap));
+    }
+    if (kv_slot < 0 || (kv_cap > 0 && static_cast<uint32_t>(kv_slot) >= kv_cap)) return false;
+    const uint32_t kv_bucket = align_up_u32(static_cast<uint32_t>(kv_slot + 1), 64u);
+
+    // 2. Ensure AudioHybridModelSlab (packed dense/DQ2 weights + 1D F32 params + RoPE table)
+    auto& cs = get_conformer_state(ctx);
+    const uint64_t slab_key = mix_hash(g.slab_hash, wbuf->base_addr);
+    auto sit = cs.audio_hybrid_slabs.find(slab_key);
+    if (sit == cs.audio_hybrid_slabs.end()) {
+        AudioHybridModelSlab slab;
+        std::vector<std::pair<const ggml_tensor*, uint32_t>> wreqs;
+        wreqs.push_back({g.attnres_q_w, Q_pad});
+        wreqs.push_back({g.output_w, out_pad});
+        for (const auto& ly : g.layers) {
+            wreqs.push_back({ly.wo_w, 0u});
+            if (ly.is_gdn) {
+                wreqs.push_back({ly.gdn_in_w, align_up_u32(static_cast<uint32_t>(ly.gdn_in_w->ne[1]), 16u)});
+            } else {
+                wreqs.push_back({ly.attn_gate_w, 0u});
+                wreqs.push_back({ly.wq_w, 0u});
+                wreqs.push_back({ly.wk_w, 0u});
+                wreqs.push_back({ly.wv_w, 0u});
+            }
+            if (ly.is_moe) {
+                wreqs.push_back({ly.router_w, 0u});
+                wreqs.push_back({ly.latent_down_w, 0u});
+                wreqs.push_back({ly.latent_up_w, 0u});
+            } else {
+                wreqs.push_back({ly.ffn_gate_w, 0u});
+                wreqs.push_back({ly.ffn_up_w, 0u});
+                wreqs.push_back({ly.ffn_down_w, 0u});
+            }
+        }
+        // Check if any weight is in wbuf->repacked_map with non-16-aligned N (e.g. gdn_in N=2056)
+        std::vector<std::pair<const ggml_tensor*, uint32_t>> slab_reqs;
+        std::vector<std::pair<uint64_t, WhisperPackedMat>> direct_mats;
+        for (const auto& [wt, npad] : wreqs) {
+            if (!wt) continue;
+            if (wt->buffer != w_ggml_buf) return false;
+            const uint32_t wN = static_cast<uint32_t>(wt->ne[1]);
+            const uint32_t wK = static_cast<uint32_t>(wt->ne[0]);
+            const uint32_t eff_pad = (npad >= wN && npad > 0) ? npad : align_up_u32(wN, 16u);
+            bool hit = false;
+            {
+                std::lock_guard<std::mutex> lk(wbuf->mu);
+                auto rit = wbuf->repacked_map.find(wbuf->offset_of(wt));
+                if (rit != wbuf->repacked_map.end() && rit->second.orig_type == wt->type &&
+                    rit->second.K == wK && rit->second.N == wN && rit->second.E == 1u) {
+                    const auto& m = rit->second;
+                    WhisperPackedMat dm;
+                    dm.is_dq2 = true;
+                    dm.weight_tag = kTagLayerWeights;
+                    dm.K = m.K;
+                    dm.N_orig = m.N;
+                    dm.N_pad = m.N;
+                    dm.weight_bits = m.weight_bits;
+                    dm.group_size = m.group_size;
+                    dm.sym_zp_bf16 = m.sym_zp_bf16;
+                    dm.w_offset = m.w_offset;
+                    dm.w_hi_offset = (m.weight_bits == 5u || m.weight_bits == 6u)
+                                         ? (m.w_offset + static_cast<uint64_t>(m.N) * (m.K / 2u))
+                                         : 0ULL;
+                    dm.q_offset = m.q_offset;
+                    const uint64_t dkey = wbuf->offset_of(wt) ^ (static_cast<uint64_t>(eff_pad) << 40);
+                    direct_mats.push_back({dkey, dm});
+                    hit = true;
+                }
+            }
+            if (!hit) slab_reqs.push_back({wt, eff_pad});
+        }
+        if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, slab_reqs, slab_key, slab.wslab)) {
+            return false;
+        }
+        for (const auto& [dk, dm] : direct_mats) {
+            slab.wslab.entries[dk] = dm;
+        }
+
+        // Pack 1D F32 params + iota_u32 + transposed gdn_conv + neg_a into params_ion
+        struct Blob { uint64_t off = 0; std::vector<uint8_t> bytes; };
+        std::vector<Blob> blobs;
+        uint64_t pcur = 0;
+        auto stage_raw = [&](const void* d, size_t nbytes) -> uint64_t {
+            pcur = align_up_sz(static_cast<size_t>(pcur), 256u);
+            const uint64_t off = pcur;
+            Blob b;
+            b.off = off;
+            b.bytes.resize(nbytes);
+            std::memcpy(b.bytes.data(), d, nbytes);
+            blobs.push_back(std::move(b));
+            pcur += nbytes;
+            return off;
+        };
+        auto stage_f32_t = [&](const ggml_tensor* t) -> uint64_t {
+            if (!t) return 0ULL;
+            auto v = fetch_tensor_as_f32_flat(t);
+            return stage_raw(v.data(), v.size() * sizeof(float));
+        };
+
+        if (max_experts > 0) {
+            std::vector<uint32_t> iota(max_experts);
+            for (uint32_t e = 0; e < max_experts; ++e) iota[e] = e;
+            slab.off_iota_u32 = stage_raw(iota.data(), iota.size() * sizeof(uint32_t));
+        }
+        slab.off_out_norm_w = stage_f32_t(g.output_norm_w);
+        slab.layer_offs.resize(g.layers.size());
+        for (size_t il = 0; il < g.layers.size(); ++il) {
+            const auto& ly = g.layers[il];
+            auto& lo = slab.layer_offs[il];
+            lo.attn_nw = stage_f32_t(ly.attn_norm_w);
+            lo.ffn_nw = stage_f32_t(ly.ffn_norm_w);
+            if (ly.is_gdn) {
+                // Transpose gdn_conv_w [conv_dim, 4] -> time-major [4, conv_dim] FP32
+                const uint32_t conv_dim = 3u * ly.gdn_heads * ly.gdn_head_dim;
+                auto cw_raw = fetch_tensor_as_f32_flat(ly.gdn_conv_w);
+                auto cw_tm = pack_dw_conv1d_weight_kc_to_time_major(cw_raw.data(), 4u, conv_dim);
+                lo.gdn_conv_w = stage_raw(cw_tm.data(), cw_tm.size() * sizeof(float));
+                // Precompute neg_a = -exp(A_log)
+                auto alog = fetch_tensor_as_f32_flat(ly.gdn_a_log);
+                for (float& v : alog) v = -std::exp(v);
+                lo.gdn_neg_a = stage_raw(alog.data(), alog.size() * sizeof(float));
+                lo.gdn_dt = stage_f32_t(ly.gdn_dt_bias);
+                lo.gdn_norm = stage_f32_t(ly.gdn_norm_w);
+            } else {
+                lo.attn_temp = stage_f32_t(ly.attn_temp);
+                if (!slab.has_rope_table) {
+                    build_rope_freq_table(ly.rope, nullptr, ly.head_dim, slab.rope_table);
+                    slab.has_rope_table = true;
+                }
+            }
+            if (ly.is_moe) {
+                lo.router_nw = stage_f32_t(ly.router_norm_w);
+                lo.router_bias = stage_f32_t(ly.router_bias);
+            }
+        }
+        pcur = align_up_sz(static_cast<size_t>(std::max<uint64_t>(pcur, 4096ULL)), 4096u);
+        slab.params_ion = rt->alloc_ion(static_cast<size_t>(pcur));
+        for (const auto& b : blobs) {
+            slab.params_ion.upload(b.bytes.data(), b.bytes.size(), b.off);
+        }
+        sit = cs.audio_hybrid_slabs.emplace(slab_key, std::move(slab)).first;
+    }
+    auto& slab = sit->second;
+
+    // 3. Ensure persistent device-resident GDN + KV state shadow
+    const uint32_t conv_dim = 3u * gdn_heads * gdn_head_dim;
+    const uint32_t need_max_seq = align_up_u32(std::max(kv_bucket, 512u), 64u);
+    const uint64_t sh_key = mix_hash(reinterpret_cast<uintptr_t>(first_gdn_state ? first_gdn_state->data : nullptr),
+                                     reinterpret_cast<uintptr_t>(first_k_cache ? first_k_cache->data : nullptr));
+    auto& sh = cs.audio_hybrid_shadows[sh_key];
+    if (!sh.valid || sh.n_gdn != n_gdn || sh.n_attn != n_attn || sh.max_seq < need_max_seq) {
+        rt->sync_if_inflight();
+        sh.ggml_gdn0_data = first_gdn_state ? first_gdn_state->data : nullptr;
+        sh.ggml_k0_data = first_k_cache ? first_k_cache->data : nullptr;
+        sh.n_gdn = n_gdn;
+        sh.n_attn = n_attn;
+        sh.conv_dim = conv_dim;
+        sh.gdn_heads = gdn_heads;
+        sh.gdn_head_dim = gdn_head_dim;
+        sh.n_kv_heads = n_kv_heads;
+        sh.attn_head_dim = attn_head_dim;
+        sh.max_seq = need_max_seq;
+        sh.gdn_conv_stride = align_up_sz(static_cast<size_t>(4u) * conv_dim * sizeof(float), 4096u);
+        sh.gdn_rec_stride = align_up_sz(static_cast<size_t>(gdn_heads) * gdn_head_dim * gdn_head_dim * sizeof(float), 4096u);
+        sh.kv_half_bytes = align_up_sz(static_cast<size_t>(n_kv_heads) * need_max_seq * attn_head_dim * sizeof(uint16_t), 4096u);
+        sh.kv_layer_stride = 2ULL * sh.kv_half_bytes;
+        auto alloc_zero_ion = [&](size_t bytes) {
+            IonBuffer b = rt->alloc_ion(std::max<size_t>(bytes, 4096u));
+            uint8_t* mp = mmap ? static_cast<uint8_t*>(b.map()) : nullptr;
+            if (mp) {
+                std::memset(mp, 0, b.size());
+                b.flush(0, b.size());
+            } else {
+                std::vector<uint8_t> z(std::min<size_t>(b.size(), 4u * 1024u * 1024u), 0u);
+                for (size_t off = 0; off < b.size(); off += z.size()) {
+                    b.upload(z.data(), std::min(z.size(), b.size() - off), off);
+                }
+            }
+            return b;
+        };
+        sh.gdn_conv_ion = alloc_zero_ion(static_cast<size_t>(n_gdn) * sh.gdn_conv_stride);
+        sh.gdn_rec_ion = alloc_zero_ion(static_cast<size_t>(n_gdn) * sh.gdn_rec_stride);
+        sh.kv_ion = alloc_zero_ion(static_cast<size_t>(n_attn) * sh.kv_layer_stride);
+        sh.last_pos = -1;
+        sh.valid = true;
+    }
+
+    // Sync GDN states + KV prefix from GGML state tensors whenever starting a new sequence (pos != last_pos + 1)
+    if (sh.last_pos < 0 || pos != sh.last_pos + 1) {
+        uint32_t gi = 0, ai = 0;
+        for (const auto& ly : g.layers) {
+            if (ly.is_gdn) {
+                // Sync gdn_history [3, conv_dim] -> conv_state rows [1..3, conv_dim]
+                auto hist = fetch_tensor_as_f32_flat(ly.gdn_history_tensor);
+                std::vector<float> cs_buf(4u * conv_dim, 0.0f);
+                for (uint32_t ch = 0; ch < conv_dim; ++ch) {
+                    cs_buf[1u * conv_dim + ch] = hist[static_cast<size_t>(ch) * 3u + 0u];
+                    cs_buf[2u * conv_dim + ch] = hist[static_cast<size_t>(ch) * 3u + 1u];
+                    cs_buf[3u * conv_dim + ch] = hist[static_cast<size_t>(ch) * 3u + 2u];
+                }
+                sh.gdn_conv_ion.upload(cs_buf.data(), cs_buf.size() * sizeof(float), gi * sh.gdn_conv_stride);
+                // Sync gdn_state [gdn_heads * D * D] FP32 directly (identical S_T[v, k] layout!)
+                auto st_f = fetch_tensor_as_f32_flat(ly.gdn_state_tensor);
+                sh.gdn_rec_ion.upload(st_f.data(), st_f.size() * sizeof(float), gi * sh.gdn_rec_stride);
+                gi++;
+            } else {
+                // Sync head-major GGML KV cache [head_dim, kv_capacity, n_kv_heads] -> sh.kv_ion BF16
+                if (kv_slot > 0) {
+                    const uint32_t prefix = static_cast<uint32_t>(kv_slot);
+                    auto upload_hm = [&](const ggml_tensor* ct, bool is_v) {
+                        const uint64_t kv_base = static_cast<uint64_t>(ai) * sh.kv_layer_stride +
+                                                 (is_v ? sh.kv_half_bytes : 0ULL);
+                        BufferContext* cb = (ct->buffer && !ggml_backend_buffer_is_host(ct->buffer))
+                                                ? find_buffer(ct->buffer)
+                                                : nullptr;
+                        std::vector<float> ftmp(static_cast<size_t>(prefix) * attn_head_dim);
+                        std::vector<uint16_t> btmp(ftmp.size());
+                        for (uint32_t h = 0; h < n_kv_heads; ++h) {
+                            const size_t src_off = static_cast<size_t>(h) * ly.kv_capacity * attn_head_dim * sizeof(float);
+                            const size_t nbytes = ftmp.size() * sizeof(float);
+                            if (cb) cb->read_raw(cb->offset_of(ct) + src_off, ftmp.data(), nbytes);
+                            else if (ct->data) std::memcpy(ftmp.data(), reinterpret_cast<const uint8_t*>(ct->data) + src_off, nbytes);
+                            f32_to_bf16_vec(ftmp.data(), btmp.data(), ftmp.size());
+                            const uint64_t dst_off = kv_base + static_cast<uint64_t>(h) * sh.max_seq * attn_head_dim * 2ULL;
+                            sh.kv_ion.upload(btmp.data(), btmp.size() * sizeof(uint16_t), dst_off);
+                        }
+                    };
+                    upload_hm(ly.k_cache, false);
+                    upload_hm(ly.v_cache, true);
+                }
+                ai++;
+            }
+        }
+    }
+
+    // 4. Lookup or compile 1-Launch StaticProgram for (slab_key, kv_bucket, sub256, max_seq, topology)
+    const uint16_t sub256 = (attn_head_dim > 0)
+                                ? static_cast<uint16_t>((static_cast<uint64_t>(kv_slot) * attn_head_dim * 2ULL) & 255ULL)
+                                : 0u;
+    uint64_t pkey = mix_hash(slab_key, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
+    pkey = mix_hash(pkey, (static_cast<uint64_t>(kv_bucket) << 32) | sh.max_seq);
+    pkey = mix_hash(pkey, sub256);
+
+    auto pit = cs.audio_hybrid_progs.find(pkey);
+    if (pit == cs.audio_hybrid_progs.end()) {
+        if (cs.audio_hybrid_progs.size() >= 32u && !cs.audio_hybrid_prog_lru.empty()) {
+            rt->sync_if_inflight();
+            cs.audio_hybrid_progs.erase(cs.audio_hybrid_prog_lru.front());
+            cs.audio_hybrid_prog_lru.pop_front();
+        }
+
+        AudioHybridProg prog;
+        prog.kv_bucket = kv_bucket;
+        prog.out_pad = out_pad;
+
+        uint32_t max_dense_ffn = 0, max_latent = 0, max_exp_ffn = 0, max_q_dim = 0, max_gdn_in = 0;
+        for (const auto& ly : g.layers) {
+            if (ly.is_gdn) {
+                max_gdn_in = std::max(max_gdn_in, align_up_u32(static_cast<uint32_t>(ly.gdn_in_w->ne[1]), 16u));
+            } else {
+                max_q_dim = std::max(max_q_dim, ly.n_heads * ly.head_dim);
+            }
+            if (ly.is_moe) {
+                max_latent = std::max(max_latent, ly.latent_dim);
+                max_exp_ffn = std::max(max_exp_ffn, ly.exp_ffn_size);
+            } else {
+                max_dense_ffn = std::max(max_dense_ffn, ly.dense_ffn_size);
+            }
+        }
+
+        uint64_t act_cur = 0;
+        auto alloc_b = [&](size_t bytes) {
+            const uint64_t off = act_cur;
+            act_cur += align_up_sz(std::max<size_t>(bytes, 4096u), 4096u);
+            return off;
+        };
+        const uint64_t src_stride = align_up_sz(static_cast<size_t>(H) * 2u, 256u);
+        const uint64_t sc_stride = align_up_sz(static_cast<size_t>(Q_pad) * 2u, 256u);
+        const uint64_t off_in_raw = alloc_b(static_cast<size_t>(H) * 2u);
+        const uint64_t off_sources = alloc_b(static_cast<size_t>(g.n_queries) * src_stride);
+        const uint64_t off_scores = alloc_b(static_cast<size_t>(g.n_queries) * sc_stride);
+        const uint64_t off_mixed = alloc_b(static_cast<size_t>(H) * 2u);
+        const uint64_t off_norm = alloc_b(static_cast<size_t>(H) * 2u);
+        const uint64_t off_gdn_in = alloc_b(static_cast<size_t>(std::max(max_gdn_in, 64u)) * 2u);
+        const uint64_t off_gdn_conv_buf = alloc_b(static_cast<size_t>(4u * std::max(conv_dim, 64u)) * 2u);
+        const uint64_t off_gdn_qkv_act = alloc_b(static_cast<size_t>(std::max(conv_dim, 64u)) * 4u);
+        const uint64_t off_gdn_gb = alloc_b(static_cast<size_t>(2u * std::max(gdn_heads, 4u)) * 4u);
+        const uint64_t off_gdn_o = alloc_b(static_cast<size_t>(std::max(gdn_heads * gdn_head_dim, 64u)) * 4u);
+        const uint64_t off_gdn_out = alloc_b(static_cast<size_t>(std::max(gdn_heads * gdn_head_dim, 64u)) * 2u);
+        const uint64_t off_q = alloc_b(static_cast<size_t>(std::max(max_q_dim, 64u)) * 2u);
+        const uint64_t off_k = alloc_b(static_cast<size_t>(std::max(n_kv_heads * attn_head_dim, 64u)) * 2u);
+        const uint64_t off_v = alloc_b(static_cast<size_t>(std::max(n_kv_heads * attn_head_dim, 64u)) * 2u);
+        const uint64_t off_agate = alloc_b(256u);
+        const uint64_t off_aout = alloc_b(static_cast<size_t>(std::max(max_q_dim, 64u)) * 2u);
+        const uint64_t off_dense_gate = alloc_b(static_cast<size_t>(std::max(max_dense_ffn, 64u)) * 2u);
+        const uint64_t off_dense_up = alloc_b(static_cast<size_t>(std::max(max_dense_ffn, 64u)) * 2u);
+        const uint64_t off_router_norm = alloc_b(static_cast<size_t>(H) * 2u);
+        const uint64_t off_router_scores = alloc_b(static_cast<size_t>(std::max(max_experts, 64u)) * 4u);
+        const uint64_t off_top_idx_eu = alloc_b(256u);
+        const uint64_t off_top_w_eu = alloc_b(256u);
+        const uint64_t off_latent = alloc_b(static_cast<size_t>(std::max(max_latent, 64u)) * 2u);
+        const uint64_t off_moe_swiglu = alloc_b(static_cast<size_t>(std::max(max_exp_ffn, 64u)) * 2u);
+        const uint64_t off_moe_out = alloc_b(static_cast<size_t>(std::max(max_latent, 64u)) * 2u);
+        const uint64_t off_logits = alloc_b(static_cast<size_t>(out_pad) * 2u);
+
+        prog.off_in_raw = off_in_raw;
+        prog.off_logits_out = off_logits;
+        prog.act_ion = rt->alloc_ion(static_cast<size_t>(act_cur));
+        if (mmap) prog.act_ion.map();
+
+        uint64_t dyn_cur = 0;
+        prog.off_rope_cos = dyn_cur;
+        dyn_cur += 4096ULL;
+        prog.off_rope_sin = dyn_cur;
+        dyn_cur += 4096ULL;
+        prog.off_attn_mask = dyn_cur;
+        dyn_cur += align_up_sz(static_cast<size_t>(kv_bucket) * sizeof(float), 4096u);
+        prog.dyn_ion = rt->alloc_ion(static_cast<size_t>(dyn_cur));
+        if (mmap) prog.dyn_ion.map();
+
+        constexpr uint8_t kTagAct = 4u;
+        constexpr uint8_t kTagKvRead = 5u;
+        constexpr uint8_t kTagKvWrite = 7u;
+        constexpr uint8_t kTagDyn = 10u;
+        constexpr uint8_t kTagGdnConv = 14u;
+        constexpr uint8_t kTagGdnRec = 15u;
+        constexpr uint8_t kTagMoEExps = 18u;
+        constexpr uint8_t kTagParams = 19u;
+        const uint8_t moe_tag = (moe_ggml_buf == w_ggml_buf) ? kTagLayerWeights : kTagMoEExps;
+
+        uint16_t next_msg = 0x18u;
+        auto take_msg = [&]() -> uint16_t {
+            const uint16_t m = next_msg;
+            next_msg = (next_msg >= 0x26u) ? 0x18u : static_cast<uint16_t>(next_msg + 1u);
+            return m;
+        };
+
+        MultiCoreCmdBuffer cmd(rt->topology());
+        cmd.emit_all_cores_barrier(take_msg());
+
+        auto emit_hyb_lin = [&](uint64_t in_off, uint64_t out_off, const ggml_tensor* wt, uint32_t n_pad_req = 0u) {
+            const auto& mat = find_whisper_mat(slab.wslab, wbuf, wt, n_pad_req);
+            if (mat.is_dq2) {
+                Dq2MatMulConfig mm;
+                mm.M = 1u;
+                mm.K = mat.K;
+                mm.N = mat.N_pad;
+                mm.group_size = mat.group_size;
+                mm.weight_bits = mat.weight_bits;
+                mm.weight_signed = false;
+                mm.sym_zp_bf16 = mat.sym_zp_bf16;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_off;
+                mm.tag_output = kTagAct;
+                mm.offset_output = out_off;
+                mm.tag_weight = mat.weight_tag;
+                mm.offset_weight = mat.w_offset;
+                mm.offset_weight_hi = mat.w_hi_offset;
+                mm.tag_scale_zp = mat.weight_tag;
+                mm.offset_scale_zp = mat.q_offset;
+                mm.emit_barriers = false;
+                emit_dq2_matmul_4core(cmd, mm);
+            } else {
+                Bf16MatMulConfig mm;
+                mm.M = 1u;
+                mm.K = mat.K;
+                mm.N = mat.N_pad;
+                mm.tag_input = kTagAct;
+                mm.offset_input = in_off;
+                mm.tag_output = kTagAct;
+                mm.offset_output = out_off;
+                mm.tag_weight = mat.weight_tag;
+                mm.offset_weight = mat.w_offset;
+                mm.emit_barriers = false;
+                emit_bf16_matmul_4core(cmd, mm);
+            }
+            cmd.emit_all_cores_barrier(take_msg());
+        };
+
+        auto emit_hyb_rmsnorm = [&](uint32_t M_rows, uint32_t dim, uint64_t in_off, uint64_t out_off,
+                                    uint64_t w_off, bool has_w, float eps) {
+            RmsNormConfig rn;
+            rn.M = M_rows;
+            rn.hidden = dim;
+            rn.eps = eps;
+            rn.has_weight = has_w;
+            rn.tag_input = kTagAct;
+            rn.offset_input = in_off;
+            rn.tag_weight = kTagParams;
+            rn.offset_weight = w_off;
+            rn.tag_output = kTagAct;
+            rn.offset_output = out_off;
+            rn.emit_end_barrier = true;
+            rn.barrier_msg_id = take_msg();
+            emit_rmsnorm_4core(cmd, rn);
+        };
+
+        // Helper: score source[slot] -> scores[slot], then mix sources[0..slot] for query_idx=slot -> off_mixed
+        auto emit_attnres_route = [&](uint32_t slot) {
+            const uint64_t src_off = off_sources + static_cast<uint64_t>(slot) * src_stride;
+            const uint64_t sc_off = off_scores + static_cast<uint64_t>(slot) * sc_stride;
+            // score = attnres_q @ unweighted_rmsnorm(source[slot])
+            emit_hyb_rmsnorm(1u, H, src_off, off_norm, 0ULL, false, g.rms_eps);
+            emit_hyb_lin(off_norm, sc_off, g.attnres_q_w, Q_pad);
+            if (slot == 0u) {
+                emit_copy_2d_bf16_4core(cmd, 1u, H, kTagAct, src_off, H, 0u, kTagAct, off_mixed, H, 0u, take_msg());
+            } else {
+                AttnResMixConfig am;
+                am.M = 1u;
+                am.H = H;
+                am.n_sources = slot + 1u;
+                am.n_queries = Q_pad;
+                am.query_idx = slot;
+                am.tag_act = kTagAct;
+                am.offset_scores_base = off_scores;
+                am.scores_src_stride = sc_stride;
+                am.offset_sources_base = off_sources;
+                am.sources_src_stride = src_stride;
+                am.offset_out = off_mixed;
+                am.emit_end_barrier = true;
+                am.barrier_msg_id = take_msg();
+                emit_attnres_mix_4core(cmd, am);
+            }
+        };
+
+        // Initial embed: sources[0] = unweighted_rmsnorm(in_raw)
+        emit_hyb_rmsnorm(1u, H, off_in_raw, off_sources, 0ULL, false, g.rms_eps);
+
+        uint32_t gdn_idx = 0, attn_idx = 0;
+        for (size_t il = 0; il < g.layers.size(); ++il) {
+            const auto& ly = g.layers[il];
+            const auto& lo = slab.layer_offs[il];
+
+            // --- Mixer ---
+            const uint32_t q_mix = static_cast<uint32_t>(2u * il);
+            emit_attnres_route(q_mix);
+            emit_hyb_rmsnorm(1u, H, off_mixed, off_norm, lo.attn_nw, true, ly.attn_norm_eps);
+
+            const uint64_t mix_dst_off = off_sources + static_cast<uint64_t>(2u * il + 1u) * src_stride;
+            if (ly.is_gdn) {
+                const uint32_t gdn_in_pad = align_up_u32(static_cast<uint32_t>(ly.gdn_in_w->ne[1]), 16u);
+                emit_hyb_lin(off_norm, off_gdn_in, ly.gdn_in_w, gdn_in_pad);
+                const uint32_t vd = ly.gdn_heads * ly.gdn_head_dim;
+                const uint32_t cd = 3u * vd;
+                GdnCoreConfig gc;
+                gc.M = 1u;
+                gc.num_k_heads = ly.gdn_heads;
+                gc.num_v_heads = ly.gdn_heads;
+                gc.head_dim = ly.gdn_head_dim;
+                gc.conv_kernel = 4u;
+                gc.rms_eps = ly.gdn_norm_eps;
+                gc.tag_act = kTagAct;
+                gc.offset_qkv = off_gdn_in;
+                gc.offset_z = off_gdn_in + static_cast<uint64_t>(cd) * 2ULL;
+                gc.offset_alpha = off_gdn_in + static_cast<uint64_t>(cd + vd) * 2ULL;
+                gc.offset_beta = off_gdn_in + static_cast<uint64_t>(cd + vd + ly.gdn_heads) * 2ULL;
+                gc.offset_conv_buf = off_gdn_conv_buf;
+                gc.offset_qkv_act = off_gdn_qkv_act;
+                gc.offset_gb_buf = off_gdn_gb;
+                gc.offset_o_buf = off_gdn_o;
+                gc.offset_out = off_gdn_out;
+                gc.tag_weights = kTagParams;
+                gc.offset_conv_w = lo.gdn_conv_w;
+                gc.offset_neg_a = lo.gdn_neg_a;
+                gc.offset_dt_bias = lo.gdn_dt;
+                gc.offset_ssm_norm = lo.gdn_norm;
+                gc.tag_conv_state = kTagGdnConv;
+                gc.tag_rec_state = kTagGdnRec;
+                gc.offset_conv_state = static_cast<uint64_t>(gdn_idx) * sh.gdn_conv_stride;
+                gc.offset_rec_state = static_cast<uint64_t>(gdn_idx) * sh.gdn_rec_stride;
+                gc.use_chunkwise_wy = false;
+                gc.emit_end_barrier = true;
+                gc.barrier_msg_id = take_msg();
+                emit_gdn_core_4core(cmd, gc);
+                emit_hyb_lin(off_gdn_out, mix_dst_off, ly.wo_w);
+                gdn_idx++;
+            } else {
+                // Global Attention: attn_gate, Q, K, V
+                emit_hyb_lin(off_norm, off_agate, ly.attn_gate_w);
+                emit_hyb_lin(off_norm, off_q, ly.wq_w);
+                emit_hyb_lin(off_norm, off_k, ly.wk_w);
+                emit_hyb_lin(off_norm, off_v, ly.wv_w);
+                // Q = RMSNorm(Q) * attn_temp[h]; K = RMSNorm(K)
+                emit_hyb_rmsnorm(ly.n_heads, ly.head_dim, off_q, off_q, 0ULL, false, ly.qk_norm_eps);
+                {
+                    RowScaleMaskConfig rs;
+                    rs.rows = ly.n_heads;
+                    rs.cols = ly.head_dim;
+                    rs.tag_in = kTagAct;
+                    rs.tag_out = kTagAct;
+                    rs.offset_in = off_q;
+                    rs.offset_out = off_q;
+                    rs.tag_mask = kTagParams;
+                    rs.offset_mask = lo.attn_temp;
+                    rs.emit_end_barrier = true;
+                    rs.barrier_msg_id = take_msg();
+                    emit_row_scale_mask_4core(cmd, rs);
+                }
+                emit_hyb_rmsnorm(ly.n_kv_heads, ly.head_dim, off_k, off_k, 0ULL, false, ly.qk_norm_eps);
+
+                GqaAttentionConfig ga;
+                ga.M = 1u;
+                ga.kv_bucket = kv_bucket;
+                ga.max_seq = sh.max_seq;
+                ga.n_heads = ly.n_heads;
+                ga.n_kv_heads = ly.n_kv_heads;
+                ga.head_dim = ly.head_dim;
+                ga.rotary_dim = static_cast<uint32_t>(ly.rope.n_dims);
+                ga.has_rope = true;
+                ga.rope_interleaved = (ly.rope.mode == GGML_ROPE_TYPE_NORMAL);
+                ga.attn_scale = ly.attn_scale;
+                ga.has_qk_norm = false;
+                ga.attn_output_gate = true;
+                ga.attn_output_gate_separate = true;
+                ga.attn_output_gate_per_head = true;
+                ga.offset_attn_gate = off_agate;
+                ga.tag_q = kTagAct;
+                ga.tag_k = kTagAct;
+                ga.tag_v = kTagAct;
+                ga.tag_out = kTagAct;
+                ga.offset_q = off_q;
+                ga.offset_k = off_k;
+                ga.offset_v = off_v;
+                ga.offset_out = off_aout;
+                const uint64_t lbase = static_cast<uint64_t>(attn_idx) * sh.kv_layer_stride;
+                ga.tag_kv_k_read = kTagKvRead;
+                ga.tag_kv_v_read = kTagKvRead;
+                ga.offset_kv_k_read = lbase;
+                ga.offset_kv_v_read = lbase + sh.kv_half_bytes;
+                ga.tag_kv_k_write = kTagKvWrite;
+                ga.tag_kv_v_write = kTagKvWrite;
+                ga.offset_kv_k_write = lbase;
+                ga.offset_kv_v_write = lbase + sh.kv_half_bytes;
+                ga.kv_write_sub256_offs[0] = sub256;
+                ga.tag_rope_mask = kTagDyn;
+                ga.offset_rope_cos = prog.off_rope_cos;
+                ga.offset_rope_sin = prog.off_rope_sin;
+                ga.offset_attn_mask = prog.off_attn_mask;
+                ga.emit_end_barrier = true;
+                ga.barrier_msg_id = take_msg();
+                emit_gqa_attention_4core(cmd, ga);
+                emit_hyb_lin(off_aout, mix_dst_off, ly.wo_w);
+                attn_idx++;
+            }
+
+            // --- FFN ---
+            const uint32_t q_ffn = static_cast<uint32_t>(2u * il + 1u);
+            emit_attnres_route(q_ffn);
+            emit_hyb_rmsnorm(1u, H, off_mixed, off_norm, lo.ffn_nw, true, ly.ffn_norm_eps);
+
+            const uint64_t ffn_dst_off = off_sources + static_cast<uint64_t>(2u * il + 2u) * src_stride;
+            if (!ly.is_moe) {
+                emit_hyb_lin(off_norm, off_dense_gate, ly.ffn_gate_w);
+                emit_hyb_lin(off_norm, off_dense_up, ly.ffn_up_w);
+                SwiGluConfig sg;
+                sg.M = 1u;
+                sg.ffn_size = ly.dense_ffn_size;
+                sg.act = GluAct::Silu;
+                sg.tag_gate = kTagAct;
+                sg.offset_gate = off_dense_gate;
+                sg.tag_up = kTagAct;
+                sg.offset_up = off_dense_up;
+                sg.tag_output = kTagAct;
+                sg.offset_output = off_dense_gate;
+                sg.emit_end_barrier = true;
+                sg.barrier_msg_id = take_msg();
+                emit_swiglu_4core(cmd, sg);
+                emit_hyb_lin(off_dense_gate, ffn_dst_off, ly.ffn_down_w);
+            } else {
+                // 1. Router norm + on-chip Top-K (SelectedSoftmax = SoftmaxWeight!)
+                emit_hyb_rmsnorm(1u, H, off_norm, off_router_norm, lo.router_nw, true, ly.router_norm_eps);
+                const auto& rmat = find_whisper_mat(slab.wslab, wbuf, ly.router_w, 0u);
+                MoeRouterTopKConfig rcfg;
+                rcfg.hidden_size = H;
+                rcfg.n_experts = ly.n_experts;
+                rcfg.top_k = ly.top_k;
+                rcfg.weight_is_quantized = rmat.is_dq2;
+                rcfg.weight_bits = rmat.weight_bits;
+                rcfg.group_size = rmat.group_size;
+                rcfg.sym_zp_bf16 = rmat.sym_zp_bf16;
+                rcfg.gating_func = MoeGatingFunc::SoftmaxWeight;
+                rcfg.normalize_weights = false;
+                rcfg.has_exp_probs_bias = (ly.router_bias != nullptr);
+                rcfg.tag_input = kTagAct;
+                rcfg.offset_input = off_router_norm;
+                rcfg.tag_weight = rmat.weight_tag;
+                rcfg.offset_weight = rmat.w_offset;
+                rcfg.tag_scale_zp = rmat.weight_tag;
+                rcfg.offset_scale_zp = rmat.q_offset;
+                rcfg.tag_aux = kTagParams;
+                rcfg.offset_iota_u32 = slab.off_iota_u32;
+                rcfg.offset_exp_probs_bias = lo.router_bias;
+                rcfg.tag_scratch = kTagAct;
+                rcfg.offset_router_scores = off_router_scores;
+                rcfg.offset_top_idx_eu = off_top_idx_eu;
+                rcfg.offset_top_w_eu = off_top_w_eu;
+                rcfg.emit_end_barrier = true;
+                uint16_t rmsg = take_msg();
+                emit_moe_router_topk_4core(cmd, rcfg, rmsg);
+                next_msg = (rmsg >= 0x26u) ? 0x18u : static_cast<uint16_t>(rmsg + 1u);
+
+                // 2. Latent down projection: [1, H] -> [1, latent_dim]
+                emit_hyb_lin(off_norm, off_latent, ly.latent_down_w);
+
+                // 3. On-chip sparse MoE FFN (DMA_gather on moe_sliced experts!)
+                RepackedTensorInfo mg, mu, md;
+                {
+                    std::lock_guard<std::mutex> lk(moe_wbuf->mu);
+                    mg = moe_wbuf->repacked_map.at(moe_wbuf->offset_of(ly.gate_exps_w));
+                    mu = moe_wbuf->repacked_map.at(moe_wbuf->offset_of(ly.up_exps_w));
+                    md = moe_wbuf->repacked_map.at(moe_wbuf->offset_of(ly.down_exps_w));
+                }
+                MoeFfnOnChipDecodeConfig mcfg;
+                mcfg.hidden_size = ly.latent_dim;
+                mcfg.ffn_exp_size = ly.exp_ffn_size;
+                mcfg.n_experts = ly.n_experts;
+                mcfg.top_k = ly.top_k;
+                mcfg.group_size = mg.group_size;
+                mcfg.gate_bits = mg.weight_bits;
+                mcfg.up_bits = mu.weight_bits;
+                mcfg.down_bits = md.weight_bits;
+                mcfg.gate_sym_zp = mg.sym_zp_bf16;
+                mcfg.up_sym_zp = mu.sym_zp_bf16;
+                mcfg.down_sym_zp = md.sym_zp_bf16;
+                mcfg.tag_weights = moe_tag;
+                mcfg.gate_sliced = mg.moe_sliced;
+                mcfg.up_sliced = mu.moe_sliced;
+                mcfg.down_sliced = md.moe_sliced;
+                mcfg.tag_routing = kTagAct;
+                mcfg.offset_top_idx_eu = off_top_idx_eu;
+                mcfg.offset_top_w_eu = off_top_w_eu;
+                mcfg.tag_act = kTagAct;
+                mcfg.offset_norm_x = off_latent;
+                mcfg.offset_hidden = off_latent;
+                mcfg.offset_out = off_moe_out;
+                mcfg.offset_moe_swiglu = off_moe_swiglu;
+                mcfg.fuse_residual_add = false;
+                mcfg.emit_start_barrier = false;
+                mcfg.emit_end_barrier = true;
+                uint16_t mmsg = take_msg();
+                emit_moe_ffn_decode_onchip_4core(cmd, mcfg, mmsg);
+                next_msg = (mmsg >= 0x26u) ? 0x18u : static_cast<uint16_t>(mmsg + 1u);
+
+                // 4. Latent up projection: [1, latent_dim] -> [1, H]
+                emit_hyb_lin(off_moe_out, ffn_dst_off, ly.latent_up_w);
+            }
+        }
+
+        // Final AttnRes mix (query_idx = 2*L) + Output RMSNorm + Output LM Head + Logit Softcap
+        emit_attnres_route(static_cast<uint32_t>(2u * g.layers.size()));
+        emit_hyb_rmsnorm(1u, H, off_mixed, off_norm, slab.off_out_norm_w, true, g.rms_eps);
+        emit_hyb_lin(off_norm, off_logits, g.output_w, out_pad);
+        if (g.logit_softcap > 0.0f) {
+            LogitSoftcapConfig lc;
+            lc.M = 1u;
+            lc.N = out_pad;
+            lc.cap = g.logit_softcap;
+            lc.tag_input = kTagAct;
+            lc.offset_input = off_logits;
+            lc.tag_output = kTagAct;
+            lc.offset_output = off_logits;
+            lc.emit_end_barrier = true;
+            lc.barrier_msg_id = take_msg();
+            emit_logit_softcap_4core(cmd, lc);
+        }
+
+        cmd.finalize();
+        prog.prog = detail::StaticProgram::upload(*rt, cmd, mmap);
+        pit = cs.audio_hybrid_progs.emplace(pkey, std::move(prog)).first;
+        cs.audio_hybrid_prog_lru.push_back(pkey);
+    }
+    auto& prog = pit->second;
+
+    // 5. Stage per-step inputs (sum of 11 embedding rows + RoPE cos/sin + attn_mask)
+    {
+        std::vector<float> emb_sum(H, 0.0f);
+        std::vector<float> row_tmp(H, 0.0f);
+        auto ids_raw = fetch_tensor_i64_flat(g.ids_tensor);
+        for (const auto& [tbl, byte_off] : g.emb_tables) {
+            const size_t idx_pos = byte_off / sizeof(int32_t);
+            if (idx_pos >= ids_raw.size()) return false;
+            const int64_t row = ids_raw[idx_pos];
+            const size_t row_bytes = static_cast<size_t>(tbl->nb[1]);
+            const size_t off = static_cast<size_t>(row) * row_bytes;
+            std::vector<uint8_t> raw(row_bytes);
+            if (tbl->buffer && !ggml_backend_buffer_is_host(tbl->buffer)) {
+                BufferContext* tb = find_buffer(tbl->buffer);
+                if (tb) tb->read_raw(tb->offset_of(tbl) + off, raw.data(), row_bytes);
+            } else if (tbl->data) {
+                std::memcpy(raw.data(), reinterpret_cast<const uint8_t*>(tbl->data) + off, row_bytes);
+            }
+            if (tbl->type == GGML_TYPE_F32) {
+                std::memcpy(row_tmp.data(), raw.data(), H * sizeof(float));
+            } else if (tbl->type == GGML_TYPE_F16) {
+                const auto* p16 = reinterpret_cast<const uint16_t*>(raw.data());
+                for (uint32_t j = 0; j < H; ++j) row_tmp[j] = f16_to_f32(p16[j]);
+            } else if (tbl->type == GGML_TYPE_BF16) {
+                bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(raw.data()), row_tmp.data(), H);
+            } else {
+                const auto* tr = ggml_get_type_traits(tbl->type);
+                if (tr && tr->to_float) tr->to_float(raw.data(), row_tmp.data(), static_cast<int64_t>(H));
+            }
+            for (uint32_t j = 0; j < H; ++j) emb_sum[j] += row_tmp[j];
+        }
+        upload_f32_as_bf16_slice(prog.act_ion, prog.off_in_raw, emb_sum.data(), H, mmap);
+
+        if (slab.has_rope_table) {
+            const size_t cs_elems = attn_head_dim / 2u;
+            std::vector<float> cos_b(cs_elems), sin_b(cs_elems);
+            compute_ggml_rope_cos_sin_fast(slab.rope_table, &pos, 1u, cos_b.data(), sin_b.data());
+            prog.dyn_ion.upload(cos_b.data(), cs_elems * sizeof(float), prog.off_rope_cos);
+            prog.dyn_ion.upload(sin_b.data(), cs_elems * sizeof(float), prog.off_rope_sin);
+        }
+
+        std::vector<float> mask(kv_bucket, -1e9f);
+        if (g.attn_mask_tensor) {
+            auto raw_m = fetch_tensor_as_f32_flat(g.attn_mask_tensor);
+            const uint32_t lim = std::min<uint32_t>(kv_bucket, static_cast<uint32_t>(raw_m.size()));
+            for (uint32_t j = 0; j < lim; ++j) {
+                mask[j] = (std::isfinite(raw_m[j]) && raw_m[j] > -1e9f) ? raw_m[j] : -1e9f;
+            }
+        } else {
+            for (int32_t j = 0; j <= kv_slot; ++j) mask[static_cast<size_t>(j)] = 0.0f;
+        }
+        prog.dyn_ion.upload(mask.data(), mask.size() * sizeof(float), prog.off_attn_mask);
+    }
+
+    // 6. Launch single 1-Launch NPU program for the ENTIRE 11L Hybrid GDN+Attn+MoE+AttnRes step!
+    {
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({prog.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+        req.inputs.push_back({sh.kv_ion.device_addr(), make_tagged_addr(5u, 0), 0});
+        const uint64_t kv_w_addr = (sh.kv_ion.device_addr() +
+                                    static_cast<uint64_t>(kv_slot) * attn_head_dim * 2ULL) & ~255ULL;
+        req.inputs.push_back({kv_w_addr, make_tagged_addr(7u, 0), 0});
+        req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+        req.inputs.push_back({prog.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+        req.inputs.push_back({slab.wslab.ion.device_addr(), make_tagged_addr(kTagWhisperPackW, 0), 0});
+        req.inputs.push_back({sh.gdn_conv_ion.device_addr(), make_tagged_addr(14u, 0), 0});
+        req.inputs.push_back({sh.gdn_rec_ion.device_addr(), make_tagged_addr(15u, 0), 0});
+        if (moe_wbuf && moe_ggml_buf != w_ggml_buf) {
+            req.inputs.push_back({moe_wbuf->base_addr, make_tagged_addr(18u, 0), 0});
+        }
+        req.inputs.push_back({slab.params_ion.device_addr(), make_tagged_addr(19u, 0), 0});
+        req.outputs.push_back({prog.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+        req.outputs.push_back({sh.kv_ion.device_addr(), make_tagged_addr(5u, 0), 0});
+        req.outputs.push_back({sh.gdn_conv_ion.device_addr(), make_tagged_addr(14u, 0), 0});
+        req.outputs.push_back({sh.gdn_rec_ion.device_addr(), make_tagged_addr(15u, 0), 0});
+        prog.prog.fill_request(req);
+        rt->launch_sync(req);
+        ctx.stats.multi_fullnet_launches++;
+    }
+    sh.last_pos = pos;
+
+    // 7. Read back logits [out_vocab_total]
+    std::vector<float> logits(g.out_vocab_total);
+    download_bf16_as_f32_slice(prog.act_ion, prog.off_logits_out, logits.data(), g.out_vocab_total, mmap);
+    store_f32_to_tensor(g.logits_out, logits);
+
+    if (ctx.debug && ctx.stats.llm_fused_calls < 16) {
+        std::fprintf(stderr, "[cv84x6-audio] FUSED AudioHybridGdnMoe: L=%zu (GDN=%u Attn=%u) H=%u pos=%d kv=%u (1 launch)\n",
+                     g.layers.size(), n_gdn, n_attn, H, pos, kv_bucket);
+    }
+    ctx.stats.llm_fused_calls++;
+    out_status = GGML_STATUS_SUCCESS;
+    return true;
+}
+
+// ============================================================================
+// Pure-Topology 1-Launch Audio Unrolled LSTM / BiLSTM + AdaLN Duration Family
+//   - Pattern A: Standalone unrolled LSTM (e.g. Kokoro shared_lstm: 192 -> 1 launch)
+//   - Pattern B: Stacked BiLSTM + AdaLN + style concat + duration head
+//                (e.g. Kokoro predictor_duration: 1,675 -> 1 launch)
+// ============================================================================
+
+struct MatchedUnrolledLstm {
+    const ggml_tensor* input_tc = nullptr; // [H_in, T]
+    const ggml_tensor* w_ih = nullptr;     // [H_in, 4*H]
+    const ggml_tensor* b_ih = nullptr;     // [4*H]
+    const ggml_tensor* w_hh = nullptr;     // [H, 4*H]
+    const ggml_tensor* h0 = nullptr;       // [H, 1]
+    const ggml_tensor* c0 = nullptr;       // [H, 1]
+    const ggml_tensor* valid_mask = nullptr; // optional [1, T]
+    const ggml_tensor* h_last = nullptr;
+    const ggml_tensor* c_last = nullptr;
+    bool reverse = false;
+    bool preserve_inactive = false;
+    uint32_t T = 0;
+    uint32_t H_in = 0;
+    uint32_t H = 0;
+};
+
+bool ac_match_unrolled_lstm_seq(const ggml_tensor* seq_node, MatchedUnrolledLstm& out) {
+    out = MatchedUnrolledLstm{};
+    if (!seq_node) return false;
+    // Collect steps[0..T-1] from CONCAT chain along row dim
+    std::vector<const ggml_tensor*> rev_steps;
+    const ggml_tensor* cur = ac_strip_reshape_cont(seq_node);
+    while (cur && cur->op == GGML_OP_CONCAT && cur->src[0] && cur->src[1]) {
+        rev_steps.push_back(ac_strip_reshape_cont(cur->src[1]));
+        cur = ac_strip_reshape_cont(cur->src[0]);
+    }
+    if (cur) rev_steps.push_back(cur);
+    if (rev_steps.size() < 2u || rev_steps.size() > 1024u) return false;
+    std::vector<const ggml_tensor*> steps(rev_steps.rbegin(), rev_steps.rend());
+    out.T = static_cast<uint32_t>(steps.size());
+
+    // Helper: parse one step's hidden node -> (o_gate_pre_sig, cell_node, prev_h_if_preserve, mask_slice)
+    auto parse_step_h = [&](const ggml_tensor* h_node,
+                            const ggml_tensor*& out_gate_add,
+                            const ggml_tensor*& out_cell,
+                            const ggml_tensor*& out_prev_h_from_mask,
+                            const ggml_tensor*& out_mask_base,
+                            bool& out_pres) -> bool {
+        out_gate_add = out_cell = out_prev_h_from_mask = out_mask_base = nullptr;
+        out_pres = false;
+        const ggml_tensor* hn = ac_strip_reshape_cont(h_node);
+        if (!hn) return false;
+        // Case 1: preserve_inactive_state: ADD(MUL(h_core, REPEAT(slice(mask))), MUL(prev_h, SCALE_BIAS(REPEAT(slice(mask)), -1, 1)))
+        if (hn->op == GGML_OP_ADD && hn->src[0] && hn->src[1]) {
+            const ggml_tensor* m0 = ac_strip_reshape_cont(hn->src[0]);
+            const ggml_tensor* m1 = ac_strip_reshape_cont(hn->src[1]);
+            if (m0 && m0->op == GGML_OP_MUL && m1 && m1->op == GGML_OP_MUL &&
+                m0->src[0] && m0->src[1] && m1->src[0] && m1->src[1]) {
+                auto find_rep_mask = [](const ggml_tensor* t) -> const ggml_tensor* {
+                    t = ac_strip_reshape_cont(t);
+                    if (t && t->op == GGML_OP_REPEAT && t->src[0]) {
+                        return ac_strip_views(t->src[0], true);
+                    }
+                    return nullptr;
+                };
+                if (const ggml_tensor* mb = find_rep_mask(m0->src[1])) {
+                    out_mask_base = mb;
+                    hn = ac_strip_reshape_cont(m0->src[0]);
+                    out_prev_h_from_mask = ac_strip_reshape_cont(m1->src[0]);
+                    out_pres = true;
+                } else if (const ggml_tensor* mb = find_rep_mask(m1->src[1])) {
+                    out_mask_base = mb;
+                    hn = ac_strip_reshape_cont(m1->src[0]);
+                    out_prev_h_from_mask = ac_strip_reshape_cont(m0->src[0]);
+                    out_pres = true;
+                }
+            }
+        }
+        // Case 2: zero-out inactive: MUL(h_core, REPEAT(slice(mask)))
+        if (!out_pres && hn && hn->op == GGML_OP_MUL && hn->src[0] && hn->src[1]) {
+            const ggml_tensor* s1 = ac_strip_reshape_cont(hn->src[1]);
+            const ggml_tensor* s0 = ac_strip_reshape_cont(hn->src[0]);
+            if (s1 && s1->op == GGML_OP_REPEAT && s1->src[0]) {
+                out_mask_base = ac_strip_views(s1->src[0], true);
+                hn = s0;
+            } else if (s0 && s0->op == GGML_OP_REPEAT && s0->src[0]) {
+                out_mask_base = ac_strip_views(s0->src[0], true);
+                hn = s1;
+            }
+        }
+        // Core: MUL(SIGMOID(slice(gate_add, 3H..4H)), TANH(cell))
+        if (!hn || hn->op != GGML_OP_MUL || !hn->src[0] || !hn->src[1]) return false;
+        const ggml_tensor* sig_in = nullptr;
+        const ggml_tensor* tanh_in = nullptr;
+        if (ac_match_unary(hn->src[0], GGML_UNARY_OP_SIGMOID, sig_in) &&
+            ac_match_unary(hn->src[1], GGML_UNARY_OP_TANH, tanh_in)) {
+            out_gate_add = ac_strip_views(sig_in, true);
+            out_cell = ac_strip_reshape_cont(tanh_in);
+            return out_gate_add && out_gate_add->op == GGML_OP_ADD && out_gate_add->src[0] && out_gate_add->src[1];
+        }
+        if (ac_match_unary(hn->src[1], GGML_UNARY_OP_SIGMOID, sig_in) &&
+            ac_match_unary(hn->src[0], GGML_UNARY_OP_TANH, tanh_in)) {
+            out_gate_add = ac_strip_views(sig_in, true);
+            out_cell = ac_strip_reshape_cont(tanh_in);
+            return out_gate_add && out_gate_add->op == GGML_OP_ADD && out_gate_add->src[0] && out_gate_add->src[1];
+        }
+        return false;
+    };
+
+    // Helper: extract (proj_x_base, prev_h, w_hh) from gate_add = ADD(slice(proj_x), MUL_MAT(w_hh, prev_h))
+    auto parse_gate_add = [&](const ggml_tensor* ga,
+                              const ggml_tensor*& proj_x_base,
+                              const ggml_tensor*& prev_h,
+                              const ggml_tensor*& w_hh) -> bool {
+        const ggml_tensor* b_u = nullptr;
+        if (ac_match_linear(ga->src[1], prev_h, w_hh, b_u) && !b_u) {
+            proj_x_base = ac_strip_views(ga->src[0], true);
+            return true;
+        }
+        if (ac_match_linear(ga->src[0], prev_h, w_hh, b_u) && !b_u) {
+            proj_x_base = ac_strip_views(ga->src[1], true);
+            return true;
+        }
+        return false;
+    };
+
+    // Helper: extract prev_c from cell_core = ADD(MUL(SIGMOID(f), prev_c), MUL(SIGMOID(i), TANH(cand)))
+    auto extract_prev_c = [&](const ggml_tensor* cell_n) -> const ggml_tensor* {
+        const ggml_tensor* c = ac_strip_reshape_cont(cell_n);
+        if (!c || c->op != GGML_OP_ADD || !c->src[0] || !c->src[1]) return nullptr;
+        const ggml_tensor* m0 = ac_strip_reshape_cont(c->src[0]);
+        if (m0 && m0->op == GGML_OP_MUL && m0->src[0] && m0->src[1]) {
+            const ggml_tensor* s_in = nullptr;
+            if (ac_match_unary(m0->src[0], GGML_UNARY_OP_SIGMOID, s_in)) return ac_strip_reshape_cont(m0->src[1]);
+            if (ac_match_unary(m0->src[1], GGML_UNARY_OP_SIGMOID, s_in)) return ac_strip_reshape_cont(m0->src[0]);
+        }
+        return nullptr;
+    };
+
+    // Inspect step 0 and step T-1 to determine direction (forward vs reverse)
+    const ggml_tensor* ga0 = nullptr; const ggml_tensor* c_s0 = nullptr;
+    const ggml_tensor* phm0 = nullptr; const ggml_tensor* mb0 = nullptr; bool pres0 = false;
+    if (!parse_step_h(steps[0], ga0, c_s0, phm0, mb0, pres0)) return false;
+
+    const ggml_tensor* px0 = nullptr; const ggml_tensor* ph0 = nullptr; const ggml_tensor* whh0 = nullptr;
+    if (!parse_gate_add(ga0, px0, ph0, whh0)) return false;
+
+    const ggml_tensor* gaL = nullptr; const ggml_tensor* c_sL = nullptr;
+    const ggml_tensor* phmL = nullptr; const ggml_tensor* mbL = nullptr; bool presL = false;
+    if (!parse_step_h(steps[out.T - 1u], gaL, c_sL, phmL, mbL, presL)) return false;
+    const ggml_tensor* pxL = nullptr; const ggml_tensor* phL = nullptr; const ggml_tensor* whhL = nullptr;
+    if (!parse_gate_add(gaL, pxL, phL, whhL)) return false;
+    if (px0 != pxL || whh0 != whhL) return false;
+
+    const ggml_tensor* ph0_u = ac_strip_reshape_cont(ph0);
+    const ggml_tensor* phL_u = ac_strip_reshape_cont(phL);
+    if (ac_is_leaf(ph0_u)) {
+        out.reverse = false;
+        out.h0 = ph0_u;
+        out.c0 = ac_strip_reshape_cont(extract_prev_c(c_s0));
+        out.h_last = steps[out.T - 1u];
+        out.c_last = c_sL;
+    } else if (ac_is_leaf(phL_u)) {
+        out.reverse = true;
+        out.h0 = phL_u;
+        out.c0 = ac_strip_reshape_cont(extract_prev_c(c_sL));
+        out.h_last = steps[0];
+        out.c_last = c_s0;
+    } else {
+        return false;
+    }
+    if (!ac_is_leaf(out.h0) || !ac_is_leaf(out.c0)) return false;
+    out.w_hh = whh0;
+    out.valid_mask = mb0;
+    out.preserve_inactive = pres0;
+
+    if (!ac_match_linear(px0, out.input_tc, out.w_ih, out.b_ih)) return false;
+    out.input_tc = ac_strip_reshape_cont(out.input_tc);
+    out.H = static_cast<uint32_t>(out.w_hh->ne[0]);
+    out.H_in = static_cast<uint32_t>(out.w_ih->ne[0]);
+    if (out.H == 0 || (out.H % 16u) != 0 || out.w_hh->ne[1] != static_cast<int64_t>(4u * out.H)) return false;
+    if (out.w_ih->ne[1] != static_cast<int64_t>(4u * out.H)) return false;
+
+    // Spot-check middle step to confirm uniform recurrence chain
+    if (out.T >= 3u) {
+        const ggml_tensor* gam = nullptr; const ggml_tensor* cm = nullptr;
+        const ggml_tensor* phmm = nullptr; const ggml_tensor* mbm = nullptr; bool presm = false;
+        if (!parse_step_h(steps[out.T / 2u], gam, cm, phmm, mbm, presm)) return false;
+        const ggml_tensor* pxm = nullptr; const ggml_tensor* phm = nullptr; const ggml_tensor* whhm = nullptr;
+        if (!parse_gate_add(gam, pxm, phm, whhm) || pxm != px0 || whhm != whh0) return false;
+    }
+    return true;
+}
+
+bool ac_match_unrolled_bilstm(const ggml_tensor* node,
+                              MatchedUnrolledLstm& out_fwd,
+                              MatchedUnrolledLstm& out_rev) {
+    const ggml_tensor* cat = ac_strip_reshape_cont(node);
+    if (!cat || cat->op != GGML_OP_CONCAT || !cat->src[0] || !cat->src[1]) return false;
+    if (!ac_match_unrolled_lstm_seq(cat->src[0], out_fwd)) return false;
+    if (!ac_match_unrolled_lstm_seq(cat->src[1], out_rev)) return false;
+    if (out_fwd.reverse || !out_rev.reverse) return false;
+    if (out_fwd.input_tc != out_rev.input_tc || out_fwd.T != out_rev.T || out_fwd.H != out_rev.H) return false;
+    return true;
+}
+
+// Helper: pack any GGML 2D weight [K, N] -> [N_pad, K] BF16 bytes
+std::vector<uint16_t> pack_2d_weight_to_bf16(const ggml_tensor* w, uint32_t N_pad = 0u) {
+    const uint32_t K = static_cast<uint32_t>(w->ne[0]);
+    const uint32_t N = static_cast<uint32_t>(w->ne[1]);
+    const uint32_t Np = (N_pad >= N && N_pad > 0) ? N_pad : align_up_u32(N, 16u);
+    auto wf = fetch_tensor_as_f32_flat(w);
+    std::vector<uint16_t> out(static_cast<size_t>(Np) * K, 0u);
+    f32_to_bf16_vec(wf.data(), out.data(), static_cast<size_t>(N) * K);
+    return out;
+}
+
+bool try_execute_audio_unrolled_lstm_family(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
+    if (!cgraph) return false;
+    const int n_nodes = ggml_graph_n_nodes(cgraph);
+    if (n_nodes < 100 || n_nodes > 25000) return false;
+
+    BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
+    if (!rt) return false;
+    const bool mmap = ctx.opt_mmap_ion;
+
+    // ------------------------------------------------------------------------
+    // Pattern A: Standalone Unrolled Single-Direction LSTM
+    //   Outputs in graph: sequence_out (CONCAT chain), optional hidden_out, cell_out
+    //   (e.g. Kokoro shared_lstm_forward / shared_lstm_reverse: 192 segs -> 1 launch)
+    // ------------------------------------------------------------------------
+    {
+        const ggml_tensor* seq_out = nullptr;
+        const ggml_tensor* h_out = nullptr;
+        const ggml_tensor* c_out = nullptr;
+        for (int i = n_nodes - 1; i >= std::max(0, n_nodes - 32); --i) {
+            const ggml_tensor* n = ggml_graph_node(cgraph, i);
+            if (!n) continue;
+            if (!seq_out && n->op == GGML_OP_CONCAT && n->ne[1] >= 4) {
+                seq_out = n;
+                break;
+            }
+        }
+        MatchedUnrolledLstm lm;
+        if (seq_out && ac_match_unrolled_lstm_seq(seq_out, lm) && ac_is_leaf(lm.input_tc)) {
+            // Confirm no post-sequence ops exist beyond h_last / c_last / final cell mask / seq_out
+            h_out = lm.h_last;
+            c_out = lm.c_last;
+            bool only_lstm = true;
+            for (int i = n_nodes - 1; i >= 0; --i) {
+                const ggml_tensor* n = ggml_graph_node(cgraph, i);
+                if (!n) continue;
+                if (n == seq_out) break;
+                if (n == lm.h_last) { h_out = n; continue; }
+                if (n == lm.c_last) { c_out = n; continue; }
+                const ggml_tensor* nu = ac_strip_reshape_cont(n);
+                if (nu == lm.h_last) { h_out = n; continue; }
+                if (nu == lm.c_last) { c_out = n; continue; }
+                if (nu == seq_out) { seq_out = n; continue; }
+                // Allow trailing final-step cell preserve_inactive mask chain (VIEW/REPEAT/SCALE/MUL/ADD)
+                const bool is_cell_mask_op =
+                    (n->op == GGML_OP_ADD || n->op == GGML_OP_MUL || n->op == GGML_OP_SCALE ||
+                     n->op == GGML_OP_REPEAT || n->op == GGML_OP_VIEW || n->op == GGML_OP_RESHAPE ||
+                     n->op == GGML_OP_CONT) &&
+                    ((n->ne[0] == static_cast<int64_t>(lm.H) && n->ne[1] == 1) ||
+                     (n->ne[0] == 1 && n->ne[1] == 1));
+                if (is_cell_mask_op) {
+                    if (i == n_nodes - 1 && n->ne[0] == static_cast<int64_t>(lm.H) && n->ne[1] == 1) {
+                        c_out = n;
+                    }
+                    continue;
+                }
+                only_lstm = false;
+                break;
+            }
+            if (only_lstm) {
+                auto& cs = get_conformer_state(ctx);
+                uint64_t pkey = 0x4C53544D30303031ULL;
+                pkey = mix_hash(pkey, (static_cast<uint64_t>(lm.T) << 32) | (static_cast<uint64_t>(lm.H_in) << 16) | lm.H);
+                pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
+                pkey = mix_hash(pkey, (lm.reverse ? 1ULL : 0ULL) | (lm.valid_mask ? 2ULL : 0ULL) |
+                                      (lm.preserve_inactive ? 4ULL : 0ULL));
+                pkey = mix_hash(pkey, reinterpret_cast<uintptr_t>(lm.w_ih->data));
+                pkey = mix_hash(pkey, reinterpret_cast<uintptr_t>(lm.w_hh->data));
+
+                auto pit = cs.audio_lstm_plans.find(pkey);
+                if (pit == cs.audio_lstm_plans.end()) {
+                    if (cs.audio_lstm_plans.size() >= 32u && !cs.audio_lstm_lru.empty()) {
+                        rt->sync_if_inflight();
+                        cs.audio_lstm_plans.erase(cs.audio_lstm_lru.front());
+                        cs.audio_lstm_lru.pop_front();
+                    }
+                    AudioUnrolledLstmPlan pl;
+                    pl.T = lm.T;
+                    pl.H_in = lm.H_in;
+                    pl.H = lm.H;
+
+                    auto w_ih_bf = pack_2d_weight_to_bf16(lm.w_ih, 4u * lm.H);
+                    auto w_hh_bf = pack_2d_weight_to_bf16(lm.w_hh, 4u * lm.H);
+                    const uint64_t off_w_ih = 0ULL;
+                    const uint64_t off_w_hh = align_up_sz(w_ih_bf.size() * 2u, 4096u);
+                    const size_t w_tot = align_up_sz(static_cast<size_t>(off_w_hh) + w_hh_bf.size() * 2u, 4096u);
+                    pl.w_ion = rt->alloc_ion(w_tot);
+                    pl.w_ion.upload(w_ih_bf.data(), w_ih_bf.size() * 2u, off_w_ih);
+                    pl.w_ion.upload(w_hh_bf.data(), w_hh_bf.size() * 2u, off_w_hh);
+
+                    if (lm.b_ih) {
+                        auto b_f = fetch_tensor_as_f32_flat(lm.b_ih);
+                        b_f.resize(4u * lm.H, 0.0f);
+                        pl.params_ion = rt->alloc_ion(align_up_sz(b_f.size() * 4u, 4096u));
+                        pl.params_ion.upload(b_f.data(), b_f.size() * 4u, 0u);
+                    } else {
+                        pl.params_ion = rt->alloc_ion(4096u);
+                    }
+
+                    uint64_t ac = 0;
+                    auto ab = [&](size_t bytes) {
+                        uint64_t o = ac;
+                        ac += align_up_sz(std::max<size_t>(bytes, 4096u), 4096u);
+                        return o;
+                    };
+                    pl.off_in = ab(static_cast<size_t>(lm.T) * lm.H_in * 2u);
+                    const uint64_t off_px = ab(static_cast<size_t>(lm.T) * 4u * lm.H * 2u);
+                    pl.off_h0 = ab(static_cast<size_t>(lm.H) * 2u);
+                    pl.off_c0 = ab(static_cast<size_t>(lm.H) * 2u);
+                    pl.off_seq_out = ab(static_cast<size_t>(lm.T) * lm.H * 2u);
+                    pl.off_h_out = pl.off_h0;
+                    pl.off_c_out = pl.off_c0;
+                    pl.act_ion = rt->alloc_ion(static_cast<size_t>(ac));
+                    if (mmap) pl.act_ion.map();
+
+                    pl.off_mask = 0ULL;
+                    pl.dyn_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(lm.T) * 4u, 4096u));
+                    if (mmap) pl.dyn_ion.map();
+
+                    MultiCoreCmdBuffer cmd(rt->topology());
+                    cmd.emit_all_cores_barrier(0x18u);
+                    {
+                        Bf16MatMulConfig mm;
+                        mm.M = lm.T;
+                        mm.K = lm.H_in;
+                        mm.N = 4u * lm.H;
+                        mm.tag_input = 4u;
+                        mm.offset_input = pl.off_in;
+                        mm.tag_output = 4u;
+                        mm.offset_output = off_px;
+                        mm.tag_weight = 11u;
+                        mm.offset_weight = off_w_ih;
+                        mm.has_bias = (lm.b_ih != nullptr);
+                        mm.tag_bias = 19u;
+                        mm.offset_bias = 0ULL;
+                        mm.emit_barriers = false;
+                        emit_bf16_matmul_4core(cmd, mm);
+                        cmd.emit_all_cores_barrier(0x19u);
+                    }
+                    {
+                        LstmSeqBf16Config lc;
+                        lc.T = lm.T;
+                        lc.H = lm.H;
+                        lc.reverse = lm.reverse;
+                        lc.has_valid_mask = (lm.valid_mask != nullptr);
+                        lc.preserve_inactive_state = lm.preserve_inactive;
+                        lc.tag_act = 4u;
+                        lc.tag_weight = 11u;
+                        lc.tag_mask = 10u;
+                        lc.offset_proj_x = off_px;
+                        lc.offset_w_hh = off_w_hh;
+                        lc.offset_h_state = pl.off_h0;
+                        lc.offset_c_state = pl.off_c0;
+                        lc.offset_out_seq = pl.off_seq_out;
+                        lc.offset_valid_mask = pl.off_mask;
+                        lc.emit_end_barrier = true;
+                        lc.barrier_msg_id = 0x1Au;
+                        emit_lstm_seq_bf16_4core(cmd, lc);
+                    }
+                    cmd.finalize();
+                    pl.progs.push_back(detail::StaticProgram::upload(*rt, cmd, mmap));
+                    pit = cs.audio_lstm_plans.emplace(pkey, std::move(pl)).first;
+                    cs.audio_lstm_lru.push_back(pkey);
+                }
+                auto& pl = pit->second;
+
+                auto in_f = fetch_tensor_as_f32_flat(lm.input_tc);
+                auto h0_f = fetch_tensor_as_f32_flat(lm.h0);
+                auto c0_f = fetch_tensor_as_f32_flat(lm.c0);
+                upload_f32_as_bf16_slice(pl.act_ion, pl.off_in, in_f.data(), in_f.size(), mmap);
+                upload_f32_as_bf16_slice(pl.act_ion, pl.off_h0, h0_f.data(), h0_f.size(), mmap);
+                upload_f32_as_bf16_slice(pl.act_ion, pl.off_c0, c0_f.data(), c0_f.size(), mmap);
+                if (lm.valid_mask) {
+                    auto mf = fetch_tensor_as_f32_flat(lm.valid_mask);
+                    pl.dyn_ion.upload(mf.data(), mf.size() * sizeof(float), pl.off_mask);
+                }
+
+                for (const auto& pr : pl.progs) {
+                    MultiFullnetRequest& req = ctx.launch_req;
+                    req.reset_keep_capacity();
+                    req.inputs.push_back({pl.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+                    req.inputs.push_back({pl.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+                    req.inputs.push_back({pl.w_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+                    req.inputs.push_back({pl.params_ion.device_addr(), make_tagged_addr(19u, 0), 0});
+                    req.outputs.push_back({pl.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+                    pr.fill_request(req);
+                    rt->launch_sync(req);
+                    ctx.stats.multi_fullnet_launches++;
+                }
+
+                std::vector<float> seq_f(static_cast<size_t>(lm.T) * lm.H);
+                download_bf16_as_f32_slice(pl.act_ion, pl.off_seq_out, seq_f.data(), seq_f.size(), mmap);
+                store_f32_to_tensor(seq_out, seq_f);
+                if (h_out) {
+                    std::vector<float> hf(lm.H);
+                    download_bf16_as_f32_slice(pl.act_ion, pl.off_h_out, hf.data(), hf.size(), mmap);
+                    store_f32_to_tensor(h_out, hf);
+                }
+                if (c_out) {
+                    std::vector<float> cf(lm.H);
+                    download_bf16_as_f32_slice(pl.act_ion, pl.off_c_out, cf.data(), cf.size(), mmap);
+                    store_f32_to_tensor(c_out, cf);
+                }
+                if (ctx.debug) {
+                    std::fprintf(stderr, "[cv84x6-audio] FUSED AudioUnrolledLstm: T=%u H_in=%u H=%u rev=%d (1 launch)\n",
+                                 lm.T, lm.H_in, lm.H, lm.reverse ? 1 : 0);
+                }
+                ctx.stats.llm_fused_calls++;
+                out_status = GGML_STATUS_SUCCESS;
+                return true;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------------
+    // Pattern B: Stacked BiLSTM + AdaLayerNorm + Style Concat + Duration Head
+    //   (e.g. Kokoro predictor_duration: 12,232 nodes / 1,675 segs -> 1 launch!)
+    // ------------------------------------------------------------------------
+    {
+        const ggml_tensor* dur_clamped = nullptr;
+        for (int i = n_nodes - 1; i >= std::max(0, n_nodes - 16); --i) {
+            const ggml_tensor* n = ggml_graph_node(cgraph, i);
+            if (!n) continue;
+            if (!dur_clamped && n->op == GGML_OP_CLAMP) { dur_clamped = n; break; }
+        }
+        if (dur_clamped && dur_clamped->src[0]) {
+            // Trace CLAMP <- ROUND <- DIV(SUM_ROWS(SIGMOID(Linear(dur_proj, BiLSTM_final))), speed)
+            const ggml_tensor* rnd = ac_strip_reshape_cont(dur_clamped->src[0]);
+            const ggml_tensor* div_n = (rnd && rnd->op == GGML_OP_UNARY && rnd->src[0])
+                                           ? ac_strip_reshape_cont(rnd->src[0])
+                                           : nullptr;
+            if (div_n && div_n->op == GGML_OP_DIV && div_n->src[0] && div_n->src[1]) {
+                const ggml_tensor* sum_n = ac_strip_reshape_cont(div_n->src[0]);
+                const ggml_tensor* speed_t = ac_strip_views(div_n->src[1], true);
+                const ggml_tensor* sig_in = nullptr;
+                const ggml_tensor* pred_h = nullptr;
+                const ggml_tensor* dur_w = nullptr;
+                const ggml_tensor* dur_b = nullptr;
+                MatchedUnrolledLstm fin_fwd, fin_rev;
+                if (sum_n && sum_n->op == GGML_OP_SUM_ROWS && sum_n->src[0] &&
+                    ac_is_leaf(speed_t) &&
+                    ac_match_unary(ac_strip_reshape_cont(sum_n->src[0]), GGML_UNARY_OP_SIGMOID, sig_in) &&
+                    ac_match_linear(sig_in, pred_h, dur_w, dur_b) &&
+                    ac_match_unrolled_bilstm(pred_h, fin_fwd, fin_rev)) {
+
+                    // Now walk backward through stacked (concat_with_style -> AdaLN -> BiLSTM) blocks!
+                    struct DurBlock {
+                        MatchedUnrolledLstm fwd, rev;
+                        const ggml_tensor* ada_w = nullptr;
+                        const ggml_tensor* ada_b = nullptr;
+                        float ada_eps = 1e-5f;
+                    };
+                    std::vector<DurBlock> rev_blocks;
+                    const ggml_tensor* cur_feat = ac_strip_reshape_cont(fin_fwd.input_tc);
+                    const ggml_tensor* dur_feat_out = cur_feat;
+                    const ggml_tensor* style_t = nullptr;
+                    const ggml_tensor* plbert_in = nullptr;
+
+                    while (cur_feat && cur_feat->op == GGML_OP_CONCAT && cur_feat->src[0] && cur_feat->src[1]) {
+                        const ggml_tensor* sty_rep = ac_strip_reshape_cont(cur_feat->src[1]);
+                        if (sty_rep && sty_rep->op == GGML_OP_REPEAT && sty_rep->src[0]) {
+                            const ggml_tensor* st = ac_strip_views(sty_rep->src[0], true);
+                            if (ac_is_leaf(st)) {
+                                if (!style_t) style_t = st;
+                                else if (style_t != st) break;
+                            }
+                        }
+                        const ggml_tensor* left = ac_strip_reshape_cont(cur_feat->src[0]);
+                        if (ac_is_leaf(left)) {
+                            plbert_in = left;
+                            break;
+                        }
+                        // Match AdaLayerNorm: ADD(MUL(NORM(bilstm_out), REPEAT(SCALE_BIAS(slice0(lin)))), REPEAT(slice1(lin)))
+                        if (!left || left->op != GGML_OP_ADD || !left->src[0] || !left->src[1]) break;
+                        const ggml_tensor* amul = ac_strip_reshape_cont(left->src[0]);
+                        const ggml_tensor* sh_rep = ac_strip_reshape_cont(left->src[1]);
+                        if (!amul || amul->op != GGML_OP_MUL || !amul->src[0] || !amul->src[1]) break;
+                        const ggml_tensor* anorm = ac_strip_reshape_cont(amul->src[0]);
+                        if (!anorm || anorm->op != GGML_OP_NORM || !anorm->src[0]) break;
+                        const ggml_tensor* sh_in = (sh_rep && sh_rep->op == GGML_OP_REPEAT && sh_rep->src[0])
+                                                       ? ac_strip_views(sh_rep->src[0], true)
+                                                       : nullptr;
+                        const ggml_tensor* ada_sty = nullptr;
+                        DurBlock blk;
+                        blk.ada_eps = ac_op_f32(anorm, 0);
+                        if (!sh_in || !ac_match_linear(sh_in, ada_sty, blk.ada_w, blk.ada_b)) break;
+                        if (!ac_match_unrolled_bilstm(anorm->src[0], blk.fwd, blk.rev)) break;
+                        cur_feat = ac_strip_reshape_cont(blk.fwd.input_tc);
+                        rev_blocks.push_back(blk);
+                    }
+
+                    if (plbert_in && style_t && !rev_blocks.empty()) {
+                        std::vector<DurBlock> blocks(rev_blocks.rbegin(), rev_blocks.rend());
+                        const uint32_t T = fin_fwd.T;
+                        const uint32_t H = fin_fwd.H; // 256 (BiLSTM out = 2*H = 512)
+                        const uint32_t H_bi = 2u * H;
+                        const uint32_t style_dim = static_cast<uint32_t>(style_t->ne[0]);
+                        const uint32_t H_cat = H_bi + style_dim;
+                        const uint32_t dur_out = static_cast<uint32_t>(dur_w->ne[1]);
+                        const uint32_t dur_pad = align_up_u32(dur_out, 16u);
+                        const float clamp_min = ac_op_f32(dur_clamped, 0);
+                        const float clamp_max = ac_op_f32(dur_clamped, 1);
+
+                        auto& cs = get_conformer_state(ctx);
+                        uint64_t pkey = 0x4455524C53544D31ULL;
+                        pkey = mix_hash(pkey, (static_cast<uint64_t>(T) << 32) | (static_cast<uint64_t>(H) << 16) | style_dim);
+                        pkey = mix_hash(pkey, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
+                        pkey = mix_hash(pkey, (static_cast<uint64_t>(blocks.size()) << 8) | (fin_fwd.valid_mask ? 1ULL : 0ULL));
+                        pkey = mix_hash(pkey, reinterpret_cast<uintptr_t>(dur_w->data));
+                        pkey = mix_hash(pkey, reinterpret_cast<uintptr_t>(blocks[0].fwd.w_ih->data));
+
+                        auto pit = cs.audio_lstm_plans.find(pkey);
+                        if (pit == cs.audio_lstm_plans.end()) {
+                            if (cs.audio_lstm_plans.size() >= 32u && !cs.audio_lstm_lru.empty()) {
+                                rt->sync_if_inflight();
+                                cs.audio_lstm_plans.erase(cs.audio_lstm_lru.front());
+                                cs.audio_lstm_lru.pop_front();
+                            }
+                            AudioUnrolledLstmPlan pl;
+                            pl.T = T;
+                            pl.H_in = static_cast<uint32_t>(plbert_in->ne[0]);
+                            pl.H = H;
+                            pl.style_dim = style_dim;
+                            pl.dur_out_dim = dur_out;
+                            pl.dur_out_pad = dur_pad;
+
+                            struct WBlob { uint64_t off; std::vector<uint16_t> data; };
+                            std::vector<WBlob> wblobs;
+                            uint64_t wc = 0;
+                            auto stage_w = [&](const ggml_tensor* t, uint32_t np = 0u) -> uint64_t {
+                                wc = align_up_sz(static_cast<size_t>(wc), 256u);
+                                const uint64_t o = wc;
+                                auto bf = pack_2d_weight_to_bf16(t, np);
+                                wc += bf.size() * 2ULL;
+                                wblobs.push_back({o, std::move(bf)});
+                                return o;
+                            };
+                            struct PBlob { uint64_t off; std::vector<float> data; };
+                            std::vector<PBlob> pblobs;
+                            uint64_t pc = 0;
+                            auto stage_b = [&](const ggml_tensor* t, uint32_t pad = 0u) -> uint64_t {
+                                if (!t) return 0ULL;
+                                pc = align_up_sz(static_cast<size_t>(pc), 256u);
+                                const uint64_t o = pc;
+                                auto vf = fetch_tensor_as_f32_flat(t);
+                                if (pad > vf.size()) vf.resize(pad, 0.0f);
+                                pc += vf.size() * 4ULL;
+                                pblobs.push_back({o, std::move(vf)});
+                                return o;
+                            };
+
+                            struct BiOffs { uint64_t f_ih, f_hh, f_b, r_ih, r_hh, r_b; };
+                            std::vector<BiOffs> blk_offs(blocks.size());
+                            for (size_t i = 0; i < blocks.size(); ++i) {
+                                blk_offs[i].f_ih = stage_w(blocks[i].fwd.w_ih, 4u * H);
+                                blk_offs[i].f_hh = stage_w(blocks[i].fwd.w_hh, 4u * H);
+                                blk_offs[i].f_b = stage_b(blocks[i].fwd.b_ih, 4u * H);
+                                blk_offs[i].r_ih = stage_w(blocks[i].rev.w_ih, 4u * H);
+                                blk_offs[i].r_hh = stage_w(blocks[i].rev.w_hh, 4u * H);
+                                blk_offs[i].r_b = stage_b(blocks[i].rev.b_ih, 4u * H);
+                            }
+                            BiOffs fin_offs;
+                            fin_offs.f_ih = stage_w(fin_fwd.w_ih, 4u * H);
+                            fin_offs.f_hh = stage_w(fin_fwd.w_hh, 4u * H);
+                            fin_offs.f_b = stage_b(fin_fwd.b_ih, 4u * H);
+                            fin_offs.r_ih = stage_w(fin_rev.w_ih, 4u * H);
+                            fin_offs.r_hh = stage_w(fin_rev.w_hh, 4u * H);
+                            fin_offs.r_b = stage_b(fin_rev.b_ih, 4u * H);
+                            const uint64_t off_dur_w = stage_w(dur_w, dur_pad);
+                            (void)dur_b;
+
+                            pl.w_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(wc, 4096ULL)), 4096u));
+                            for (const auto& b : wblobs) pl.w_ion.upload(b.data.data(), b.data.size() * 2u, b.off);
+
+                            // Stage unit gamma [H_bi] F32 for unweighted LayerNorm
+                            pc = align_up_sz(static_cast<size_t>(pc), 256u);
+                            const uint64_t off_ones = pc;
+                            std::vector<float> ones_v(H_bi, 1.0f);
+                            pc += ones_v.size() * 4ULL;
+                            pblobs.push_back({off_ones, std::move(ones_v)});
+
+                            pl.params_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(pc, 4096ULL)), 4096u));
+                            for (const auto& b : pblobs) pl.params_ion.upload(b.data.data(), b.data.size() * 4u, b.off);
+
+                            // Dyn ION: valid_mask[T] + per-block AdaLN gamma/beta + zero_hc[H]
+                            uint64_t dc = 0;
+                            pl.off_mask = dc;
+                            dc += align_up_sz(static_cast<size_t>(T) * 4u, 256u);
+                            pl.ada_mods.resize(blocks.size());
+                            for (size_t i = 0; i < blocks.size(); ++i) {
+                                auto& am = pl.ada_mods[i];
+                                am.in_d = style_dim;
+                                am.out_d = 2u * H_bi;
+                                am.w = fetch_tensor_as_f32_flat(blocks[i].ada_w);
+                                if (blocks[i].ada_b) am.b = fetch_tensor_as_f32_flat(blocks[i].ada_b);
+                                am.off_g = dc; dc += align_up_sz(static_cast<size_t>(H_bi) * 4u, 256u);
+                                am.off_b = dc; dc += align_up_sz(static_cast<size_t>(H_bi) * 4u, 256u);
+                            }
+                            const uint64_t off_zero_hc = dc;
+                            dc += align_up_sz(static_cast<size_t>(H) * 2u, 256u);
+                            pl.dyn_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(dc, 4096ULL)), 4096u));
+                            {
+                                std::vector<uint16_t> z(H, 0u);
+                                pl.dyn_ion.upload(z.data(), z.size() * 2u, off_zero_hc);
+                            }
+                            if (mmap) pl.dyn_ion.map();
+
+                            uint64_t ac = 0;
+                            auto ab = [&](size_t bytes) {
+                                uint64_t o = ac;
+                                ac += align_up_sz(std::max<size_t>(bytes, 4096u), 4096u);
+                                return o;
+                            };
+                            pl.off_in = ab(static_cast<size_t>(T) * H_cat * 2u); // host uploads [plbert | style]
+                            const uint64_t off_bi = ab(static_cast<size_t>(T) * H_bi * 2u);
+                            const uint64_t off_px = ab(static_cast<size_t>(T) * 4u * H * 2u);
+                            const uint64_t off_h_st = ab(static_cast<size_t>(H) * 2u);
+                            const uint64_t off_c_st = ab(static_cast<size_t>(H) * 2u);
+                            const uint64_t off_feat = ab(static_cast<size_t>(T) * H_cat * 2u);
+                            const uint64_t off_logits = ab(static_cast<size_t>(T) * dur_pad * 2u);
+                            pl.off_dur_feat_out = off_feat;
+                            pl.off_dur_logits_out = off_logits;
+                            pl.act_ion = rt->alloc_ion(static_cast<size_t>(ac));
+                            if (mmap) pl.act_ion.map();
+
+                            uint16_t next_msg = 0x18u;
+                            auto take_msg = [&]() -> uint16_t {
+                                uint16_t m = next_msg;
+                                next_msg = (next_msg >= 0x26u) ? 0x18u : static_cast<uint16_t>(next_msg + 1u);
+                                return m;
+                            };
+
+                            auto cmd_ptr = std::make_unique<MultiCoreCmdBuffer>(rt->topology());
+                            cmd_ptr->emit_all_cores_barrier(take_msg());
+                            auto maybe_flush_cmd = [&](uint32_t watermark) {
+                                uint32_t max_id = 0;
+                                for (uint32_t c = 0; c < rt->num_cores(); ++c) {
+                                    max_id = std::max(max_id, std::max(cmd_ptr->core(c).bdc_cmd_count(),
+                                                                       cmd_ptr->core(c).gdma_cmd_count()));
+                                }
+                                if (max_id >= watermark) {
+                                    cmd_ptr->finalize();
+                                    pl.progs.push_back(detail::StaticProgram::upload(*rt, *cmd_ptr, mmap));
+                                    cmd_ptr = std::make_unique<MultiCoreCmdBuffer>(rt->topology());
+                                    cmd_ptr->emit_all_cores_barrier(take_msg());
+                                }
+                            };
+
+                            auto emit_bilstm = [&](uint64_t in_off, uint32_t in_dim, uint64_t out_off,
+                                                   const BiOffs& bo, bool has_mask, bool has_fb, bool has_rb) {
+                                for (int dir = 0; dir < 2; ++dir) {
+                                    // Keep per-chunk cmd_id_dep strictly below 20-bit HW limit (1,048,575)
+                                    maybe_flush_cmd(500000u);
+                                    auto& cmd = *cmd_ptr;
+                                    // Reset h_state, c_state to zero
+                                    emit_copy_2d_bf16_4core(cmd, 1u, H, 10u, off_zero_hc, H, 0u, 4u, off_h_st, H, 0u, take_msg());
+                                    emit_copy_2d_bf16_4core(cmd, 1u, H, 10u, off_zero_hc, H, 0u, 4u, off_c_st, H, 0u, take_msg());
+                                    Bf16MatMulConfig mm;
+                                    mm.M = T;
+                                    mm.K = in_dim;
+                                    mm.N = 4u * H;
+                                    mm.tag_input = 4u;
+                                    mm.offset_input = in_off;
+                                    mm.tag_output = 4u;
+                                    mm.offset_output = off_px;
+                                    mm.tag_weight = 11u;
+                                    mm.offset_weight = (dir == 0) ? bo.f_ih : bo.r_ih;
+                                    mm.has_bias = (dir == 0) ? has_fb : has_rb;
+                                    mm.tag_bias = 19u;
+                                    mm.offset_bias = (dir == 0) ? bo.f_b : bo.r_b;
+                                    mm.emit_barriers = false;
+                                    emit_bf16_matmul_4core(cmd, mm);
+                                    cmd.emit_all_cores_barrier(take_msg());
+
+                                    LstmSeqBf16Config lc;
+                                    lc.T = T;
+                                    lc.H = H;
+                                    lc.reverse = (dir == 1);
+                                    lc.has_valid_mask = has_mask;
+                                    lc.preserve_inactive_state = false;
+                                    lc.tag_act = 4u;
+                                    lc.tag_weight = 11u;
+                                    lc.tag_mask = 10u;
+                                    lc.offset_proj_x = off_px;
+                                    lc.offset_w_hh = (dir == 0) ? bo.f_hh : bo.r_hh;
+                                    lc.offset_h_state = off_h_st;
+                                    lc.offset_c_state = off_c_st;
+                                    lc.offset_out_seq = out_off;
+                                    lc.out_row_stride = H_bi;
+                                    lc.out_col_offset = (dir == 0) ? 0u : H;
+                                    lc.offset_valid_mask = pl.off_mask;
+                                    lc.emit_end_barrier = true;
+                                    lc.barrier_msg_id = take_msg();
+                                    emit_lstm_seq_bf16_4core(cmd, lc);
+                                }
+                            };
+
+                            // Copy initial [plbert | style] into off_feat (so style tail [H_bi..H_cat) is already populated!)
+                            emit_copy_2d_bf16_4core(*cmd_ptr, T, H_cat, 4u, pl.off_in, H_cat, 0u, 4u, off_feat, H_cat, 0u, take_msg());
+
+                            for (size_t i = 0; i < blocks.size(); ++i) {
+                                emit_bilstm(off_feat, H_cat, off_bi, blk_offs[i],
+                                            blocks[i].fwd.valid_mask != nullptr,
+                                            blocks[i].fwd.b_ih != nullptr,
+                                            blocks[i].rev.b_ih != nullptr);
+                                // LayerNorm (unweighted) + AdaLN affine (gamma, beta from dyn_ion)
+                                {
+                                    LayerNormConfig ln;
+                                    ln.M = T;
+                                    ln.hidden = H_bi;
+                                    ln.eps = blocks[i].ada_eps;
+                                    ln.has_bias = false;
+                                    ln.tag_input = 4u;
+                                    ln.offset_input = off_bi;
+                                    ln.tag_weight = 19u;
+                                    ln.offset_weight = off_ones;
+                                    ln.tag_output = 4u;
+                                    ln.offset_output = off_bi;
+                                    ln.emit_end_barrier = true;
+                                    ln.barrier_msg_id = take_msg();
+                                    emit_layernorm_4core(*cmd_ptr, ln);
+                                }
+                                {
+                                    ChannelAffineConfig ca;
+                                    ca.M = T;
+                                    ca.N = H_bi;
+                                    ca.has_scale = true;
+                                    ca.has_bias = true;
+                                    ca.tag_in = 4u;
+                                    ca.tag_out = 4u;
+                                    ca.tag_params = 10u;
+                                    ca.offset_in = off_bi;
+                                    ca.offset_out = off_bi;
+                                    ca.offset_scale = pl.ada_mods[i].off_g;
+                                    ca.offset_bias = pl.ada_mods[i].off_b;
+                                    ca.emit_end_barrier = true;
+                                    ca.barrier_msg_id = take_msg();
+                                    emit_channel_affine_4core(*cmd_ptr, ca);
+                                }
+                                // Copy updated [T, H_bi] into left cols [0..H_bi) of off_feat (preserving style cols [H_bi..H_cat)!)
+                                emit_copy_2d_bf16_4core(*cmd_ptr, T, H_bi, 4u, off_bi, H_bi, 0u, 4u, off_feat, H_cat, 0u, take_msg());
+                            }
+
+                            // Final predictor BiLSTM + duration_proj Linear
+                            emit_bilstm(off_feat, H_cat, off_bi, fin_offs,
+                                        fin_fwd.valid_mask != nullptr,
+                                        fin_fwd.b_ih != nullptr,
+                                        fin_rev.b_ih != nullptr);
+                            {
+                                Bf16MatMulConfig mm;
+                                mm.M = T;
+                                mm.K = H_bi;
+                                mm.N = dur_pad;
+                                mm.tag_input = 4u;
+                                mm.offset_input = off_bi;
+                                mm.tag_output = 4u;
+                                mm.offset_output = off_logits;
+                                mm.tag_weight = 11u;
+                                mm.offset_weight = off_dur_w;
+                                mm.has_bias = false;
+                                mm.emit_barriers = false;
+                                emit_bf16_matmul_4core(*cmd_ptr, mm);
+                                cmd_ptr->emit_all_cores_barrier(take_msg());
+                            }
+
+                            cmd_ptr->finalize();
+                            pl.progs.push_back(detail::StaticProgram::upload(*rt, *cmd_ptr, mmap));
+                            pit = cs.audio_lstm_plans.emplace(pkey, std::move(pl)).first;
+                            cs.audio_lstm_lru.push_back(pkey);
+                        }
+                        auto& pl = pit->second;
+
+                        // Stage inputs: [plbert | repeated style] + valid_mask + AdaLN (1+scale, shift)
+                        auto pb_f = fetch_tensor_as_f32_flat(plbert_in);
+                        auto sty_f = fetch_tensor_as_f32_flat(style_t);
+                        std::vector<float> in_cat(static_cast<size_t>(T) * H_cat);
+                        for (uint32_t t = 0; t < T; ++t) {
+                            std::memcpy(in_cat.data() + static_cast<size_t>(t) * H_cat,
+                                        pb_f.data() + static_cast<size_t>(t) * H_bi,
+                                        static_cast<size_t>(H_bi) * sizeof(float));
+                            std::memcpy(in_cat.data() + static_cast<size_t>(t) * H_cat + H_bi,
+                                        sty_f.data(),
+                                        static_cast<size_t>(style_dim) * sizeof(float));
+                        }
+                        upload_f32_as_bf16_slice(pl.act_ion, pl.off_in, in_cat.data(), in_cat.size(), mmap);
+                        if (fin_fwd.valid_mask) {
+                            auto mf = fetch_tensor_as_f32_flat(fin_fwd.valid_mask);
+                            pl.dyn_ion.upload(mf.data(), mf.size() * sizeof(float), pl.off_mask);
+                        }
+                        for (const auto& am : pl.ada_mods) {
+                            std::vector<float> gamma(H_bi, 1.0f), beta(H_bi, 0.0f);
+                            for (uint32_t o = 0; o < H_bi; ++o) {
+                                float g = am.b.empty() ? 0.0f : am.b[o];
+                                float b = am.b.empty() ? 0.0f : am.b[H_bi + o];
+                                const float* wg = am.w.data() + static_cast<size_t>(o) * style_dim;
+                                const float* wb = am.w.data() + static_cast<size_t>(H_bi + o) * style_dim;
+                                for (uint32_t k = 0; k < style_dim; ++k) {
+                                    g += sty_f[k] * wg[k];
+                                    b += sty_f[k] * wb[k];
+                                }
+                                gamma[o] = g + 1.0f;
+                                beta[o] = b;
+                            }
+                            pl.dyn_ion.upload(gamma.data(), gamma.size() * sizeof(float), am.off_g);
+                            pl.dyn_ion.upload(beta.data(), beta.size() * sizeof(float), am.off_b);
+                        }
+
+                        for (const auto& pr : pl.progs) {
+                            MultiFullnetRequest& req = ctx.launch_req;
+                            req.reset_keep_capacity();
+                            req.inputs.push_back({pl.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+                            req.inputs.push_back({pl.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+                            req.inputs.push_back({pl.w_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+                            req.inputs.push_back({pl.params_ion.device_addr(), make_tagged_addr(19u, 0), 0});
+                            req.outputs.push_back({pl.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+                            pr.fill_request(req);
+                            rt->launch_sync(req);
+                            ctx.stats.multi_fullnet_launches++;
+                        }
+
+                        // Read back duration_features_tc & duration logits -> sigmoid/sum/div/round/clamp
+                        std::vector<float> feat_f(static_cast<size_t>(T) * H_cat);
+                        download_bf16_as_f32_slice(pl.act_ion, pl.off_dur_feat_out, feat_f.data(), feat_f.size(), mmap);
+                        store_f32_to_tensor(dur_feat_out, feat_f);
+
+                        std::vector<float> lo_pad(static_cast<size_t>(T) * dur_pad);
+                        download_bf16_as_f32_slice(pl.act_ion, pl.off_dur_logits_out, lo_pad.data(), lo_pad.size(), mmap);
+                        std::vector<float> dur_bias_f;
+                        if (dur_b) dur_bias_f = fetch_tensor_as_f32_flat(dur_b);
+                        const auto sp_v = fetch_tensor_as_f32_flat(speed_t);
+                        const float spd = sp_v.empty() ? 1.0f : sp_v[0];
+                        std::vector<float> durs(T, 1.0f);
+                        for (uint32_t t = 0; t < T; ++t) {
+                            double sum = 0.0;
+                            const float* row = lo_pad.data() + static_cast<size_t>(t) * dur_pad;
+                            for (uint32_t j = 0; j < dur_out; ++j) {
+                                const double logit = static_cast<double>(row[j]) +
+                                    (j < dur_bias_f.size() ? static_cast<double>(dur_bias_f[j]) : 0.0);
+                                sum += 1.0 / (1.0 + std::exp(-logit));
+                            }
+                            float v = std::round(static_cast<float>(sum) / spd);
+                            v = std::max(clamp_min, std::min(clamp_max, v));
+                            durs[t] = v;
+                        }
+                        store_f32_to_tensor(dur_clamped, durs);
+
+                        if (ctx.debug) {
+                            std::fprintf(stderr, "[cv84x6-audio] FUSED AudioDurationBiLstm: T=%u blocks=%zu H=%u (%zu launch%s)\n",
+                                         T, blocks.size(), H, pl.progs.size(), pl.progs.size() == 1u ? "" : "es");
+                        }
+                        ctx.stats.llm_fused_calls++;
+                        out_status = GGML_STATUS_SUCCESS;
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+// ============================================================================
+// Pure-Topology 1-Launch Multi-Stage AdaIN + Snake1D + Conv1D Vocoder Generator
+//   (e.g. Kokoro-82M decoder_generator: 89+ Conv1D + 140 MEAN + 57 SIN + 888 REPEAT -> 1 launch!)
+// ============================================================================
+
+struct MatchedAudioConv1dSpec {
+    const ggml_tensor* w = nullptr;
+    const ggml_tensor* b = nullptr;
+    uint32_t IC = 0, OC = 0, K = 1, stride = 1, pad = 0, dil = 1;
+};
+
+struct MatchedVocoderAdaIn {
+    const ggml_tensor* fc_w = nullptr;
+    const ggml_tensor* fc_b = nullptr;
+    float eps = 1e-5f;
+};
+
+struct MatchedVocoderResStep {
+    MatchedVocoderAdaIn adain1, adain2;
+    const ggml_tensor* alpha1 = nullptr;
+    const ggml_tensor* alpha2 = nullptr;
+    MatchedAudioConv1dSpec conv1, conv2;
+};
+
+struct MatchedVocoderStage {
+    MatchedAudioConv1dSpec noise_conv;
+    std::vector<MatchedVocoderResStep> noise_res;
+    MatchedAudioConv1dSpec up_phase_conv;
+    uint32_t up_stride = 1;
+    uint32_t up_out_channels = 0;
+    bool reflect_pad_left1 = false;
+    float pre_up_leaky_slope = 0.1f;
+    std::vector<std::vector<MatchedVocoderResStep>> resblocks;
+    float stage_avg_scale = 1.0f;
+};
+
+struct MatchedAudioVocoderGraph {
+    const ggml_tensor* decoder_x_in = nullptr;
+    const ggml_tensor* conditioning_in = nullptr;
+    const ggml_tensor* style_in = nullptr;
+    const ggml_tensor* output_bct = nullptr;
+    std::vector<MatchedVocoderStage> stages;
+    float post_leaky_slope = 0.01f;
+    MatchedAudioConv1dSpec conv_post;
+    uint64_t hash = 0;
+};
+
+bool ac_match_audio_conv1d_spec(const ggml_tensor* node, const ggml_tensor*& out_x,
+                                MatchedAudioConv1dSpec& out) noexcept {
+    out = MatchedAudioConv1dSpec{};
+    out_x = nullptr;
+    if (!node) return false;
+    auto unwrap_w = [](const ggml_tensor* t) -> const ggml_tensor* {
+        for (int i = 0; i < 8 && t; ++i) {
+            if (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW || t->op == GGML_OP_CONT ||
+                t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE || t->op == GGML_OP_DUP ||
+                t->op == GGML_OP_CPY) {
+                t = t->src[0];
+            } else break;
+        }
+        return t;
+    };
+    const ggml_tensor* cur = ac_strip_reshape_cont(node);
+    if (cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        if (const ggml_tensor* b1 = ac_extract_1d_leaf(cur->src[1])) {
+            out.b = b1;
+            cur = ac_strip_reshape_cont(cur->src[0]);
+        } else if (const ggml_tensor* b0 = ac_extract_1d_leaf(cur->src[0])) {
+            out.b = b0;
+            cur = ac_strip_reshape_cont(cur->src[1]);
+        }
+    }
+    cur = ac_strip_views(cur, true);
+    if (!cur || cur->op != GGML_OP_MUL_MAT || !cur->src[0] || !cur->src[1]) return false;
+    const ggml_tensor* s0 = ac_strip_views(cur->src[0], true);
+    const ggml_tensor* s1 = ac_strip_views(cur->src[1], true);
+    const ggml_tensor* im2 = nullptr;
+    const ggml_tensor* wc = nullptr;
+    auto is_im2 = [](const ggml_tensor* t) {
+        return t && (t->op == GGML_OP_IM2COL
+#ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
+                     || t->op == GGML_OP_IM2COL_FAST_1D
+#endif
+                    );
+    };
+    if (is_im2(s0) && s0->src[0] && s0->src[1]) { im2 = s0; wc = unwrap_w(s1); }
+    else if (is_im2(s1) && s1->src[0] && s1->src[1]) { im2 = s1; wc = unwrap_w(s0); }
+    if (!im2 || !wc) return false;
+    const ggml_tensor* w = unwrap_w(im2->src[0]);
+    if (!ac_is_leaf(w) || w != wc) return false;
+    out.w = w;
+    out.K = static_cast<uint32_t>(w->ne[0]);
+    out.IC = static_cast<uint32_t>(w->ne[1]);
+    out.OC = static_cast<uint32_t>(w->ne[2]);
+    out.stride = static_cast<uint32_t>(ac_op_i32(im2, 0));
+    out.pad = static_cast<uint32_t>(ac_op_i32(im2, 2));
+    out.dil = static_cast<uint32_t>(ac_op_i32(im2, 4));
+    out_x = ac_strip_reshape_cont(im2->src[1]);
+    return out.K > 0 && out.IC > 0 && out.OC > 0 && out.stride > 0 && out.dil > 0;
+}
+
+bool ac_match_snake1d_node(const ggml_tensor* node, const ggml_tensor*& out_x,
+                           const ggml_tensor*& out_alpha) noexcept {
+    out_x = out_alpha = nullptr;
+    const ggml_tensor* add = ac_strip_reshape_cont(node);
+    if (!add || add->op != GGML_OP_ADD || !add->src[0] || !add->src[1]) return false;
+    for (int side = 0; side < 2; ++side) {
+        const ggml_tensor* x_cand = ac_strip_reshape_cont(add->src[side]);
+        const ggml_tensor* frac = ac_strip_reshape_cont(add->src[1 - side]);
+        if (!frac || (frac->op != GGML_OP_DIV && frac->op != GGML_OP_MUL) || !frac->src[0] || !frac->src[1]) continue;
+        const ggml_tensor* sq = ac_strip_reshape_cont(frac->src[0]);
+        if (!sq || (sq->op != GGML_OP_SQR && sq->op != GGML_OP_MUL) || !sq->src[0]) continue;
+        const ggml_tensor* sn = ac_strip_reshape_cont(sq->src[0]);
+        if (!sn || sn->op != GGML_OP_SIN || !sn->src[0]) continue;
+        const ggml_tensor* ax = ac_strip_reshape_cont(sn->src[0]);
+        if (!ax || ax->op != GGML_OP_MUL || !ax->src[0] || !ax->src[1]) continue;
+        const ggml_tensor* a_leaf = ac_extract_1d_leaf(ax->src[1]);
+        const ggml_tensor* x_in = ac_strip_reshape_cont(ax->src[0]);
+        if (!a_leaf) {
+            a_leaf = ac_extract_1d_leaf(ax->src[0]);
+            x_in = ac_strip_reshape_cont(ax->src[1]);
+        }
+        if (a_leaf && x_in == x_cand) {
+            out_x = x_in;
+            out_alpha = a_leaf;
+            return true;
+        }
+    }
+    return false;
+}
+
+bool ac_match_adain_1d_node(const ggml_tensor* node, const ggml_tensor*& out_x,
+                            const ggml_tensor*& out_style, MatchedVocoderAdaIn& out) noexcept {
+    out = MatchedVocoderAdaIn{};
+    out_x = out_style = nullptr;
+    const ggml_tensor* add = ac_strip_reshape_cont(node);
+    if (!add || add->op != GGML_OP_ADD || !add->src[0] || !add->src[1]) return false;
+    const ggml_tensor* mul_g = ac_strip_reshape_cont(add->src[0]);
+    const ggml_tensor* beta_rep = ac_strip_reshape_cont(add->src[1]);
+    if (!mul_g || mul_g->op != GGML_OP_MUL) {
+        mul_g = ac_strip_reshape_cont(add->src[1]);
+        beta_rep = ac_strip_reshape_cont(add->src[0]);
+    }
+    if (!mul_g || mul_g->op != GGML_OP_MUL || !mul_g->src[0] || !mul_g->src[1]) return false;
+    const ggml_tensor* beta_v = (beta_rep && beta_rep->op == GGML_OP_REPEAT && beta_rep->src[0])
+                                    ? ac_strip_views(beta_rep->src[0], true)
+                                    : nullptr;
+    if (!beta_v || !ac_match_linear(beta_v, out_style, out.fc_w, out.fc_b)) return false;
+    out_style = ac_strip_views(out_style, true);
+
+    const ggml_tensor* div_n = ac_strip_reshape_cont(mul_g->src[0]);
+    if (!div_n || div_n->op != GGML_OP_DIV) div_n = ac_strip_reshape_cont(mul_g->src[1]);
+    if (!div_n || div_n->op != GGML_OP_DIV || !div_n->src[0] || !div_n->src[1]) return false;
+    const ggml_tensor* sub_n = ac_strip_reshape_cont(div_n->src[0]);
+    if (!sub_n || sub_n->op != GGML_OP_SUB || !sub_n->src[0]) return false;
+    out_x = ac_strip_reshape_cont(sub_n->src[0]);
+
+    const ggml_tensor* std_rep = ac_strip_reshape_cont(div_n->src[1]);
+    const ggml_tensor* sq_n = (std_rep && std_rep->op == GGML_OP_REPEAT && std_rep->src[0])
+                                  ? ac_strip_reshape_cont(std_rep->src[0])
+                                  : std_rep;
+    if (sq_n && sq_n->op == GGML_OP_SQRT && sq_n->src[0]) {
+        const ggml_tensor* sb = ac_strip_reshape_cont(sq_n->src[0]);
+        if (sb && sb->op == GGML_OP_SCALE) {
+            out.eps = ac_op_f32(sb, 1);
+        }
+    }
+    return out_x != nullptr && ac_is_leaf(out_style);
+}
+
+bool ac_match_vocoder_resblock(const ggml_tensor* node, const ggml_tensor*& out_x,
+                               const ggml_tensor*& style_ref,
+                               std::vector<MatchedVocoderResStep>& out_steps) {
+    out_steps.clear();
+    std::vector<MatchedVocoderResStep> rev;
+    const ggml_tensor* cur = ac_strip_reshape_cont(node);
+    while (cur && cur->op == GGML_OP_ADD && cur->src[0] && cur->src[1]) {
+        MatchedVocoderResStep st;
+        const ggml_tensor* br = cur->src[0];
+        const ggml_tensor* skip = cur->src[1];
+        const ggml_tensor* x1 = nullptr;
+        if (!ac_match_audio_conv1d_spec(br, x1, st.conv2)) {
+            br = cur->src[1];
+            skip = cur->src[0];
+            if (!ac_match_audio_conv1d_spec(br, x1, st.conv2)) break;
+        }
+        const ggml_tensor* x2 = nullptr;
+        if (!ac_match_snake1d_node(x1, x2, st.alpha2)) break;
+        const ggml_tensor* x3 = nullptr;
+        const ggml_tensor* sty2 = nullptr;
+        if (!ac_match_adain_1d_node(x2, x3, sty2, st.adain2)) break;
+        const ggml_tensor* x4 = nullptr;
+        if (!ac_match_audio_conv1d_spec(x3, x4, st.conv1)) break;
+        const ggml_tensor* x5 = nullptr;
+        if (!ac_match_snake1d_node(x4, x5, st.alpha1)) break;
+        const ggml_tensor* x6 = nullptr;
+        const ggml_tensor* sty1 = nullptr;
+        if (!ac_match_adain_1d_node(x5, x6, sty1, st.adain1)) break;
+        if (ac_strip_reshape_cont(x6) != ac_strip_reshape_cont(skip)) break;
+        if (!style_ref) style_ref = sty1;
+        else if (style_ref != sty1 || style_ref != sty2) break;
+        rev.push_back(st);
+        cur = ac_strip_reshape_cont(skip);
+    }
+    if (rev.empty()) return false;
+    out_steps.assign(rev.rbegin(), rev.rend());
+    out_x = cur;
+    return true;
+}
+
+bool match_audio_vocoder_generator(const ggml_cgraph* cgraph, MatchedAudioVocoderGraph& out) {
+    out = MatchedAudioVocoderGraph{};
+    if (!cgraph) return false;
+    auto* cg = const_cast<ggml_cgraph*>(cgraph);
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes < 500 || n_nodes > 12000) return false;
+
+    auto vdbg = [&](const char*, const ggml_tensor* = nullptr) -> bool { return false; };
+
+    const ggml_tensor* last = ggml_graph_node(cg, n_nodes - 1);
+    if (!last || last->type != GGML_TYPE_F32 || last->ne[2] != 1 || last->ne[3] != 1) return vdbg("last", last);
+    out.output_bct = last;
+
+    // 1. conv_post <- leaky_relu(current, 0.01)
+    const ggml_tensor* post_in = nullptr;
+    if (!ac_match_audio_conv1d_spec(last, post_in, out.conv_post)) return vdbg("conv_post", last);
+    const ggml_tensor* post_lr = ac_strip_reshape_cont(post_in);
+    if (!post_lr || post_lr->op != GGML_OP_LEAKY_RELU || !post_lr->src[0]) return vdbg("post_lr", post_lr);
+    out.post_leaky_slope = ac_op_f32(post_lr, 0);
+
+    // 2. Walk stages backward
+    std::vector<MatchedVocoderStage> rev_stages;
+    const ggml_tensor* cur = ac_strip_reshape_cont(post_lr->src[0]);
+    while (cur && cur->op == GGML_OP_SCALE && cur->src[0]) {
+        MatchedVocoderStage st;
+        st.stage_avg_scale = ac_op_f32(cur, 0);
+        // Collect parallel resblocks summed by ADD chain (stop once add_cur itself is a ResBlock)
+        std::vector<const ggml_tensor*> rev_rb_nodes;
+        const ggml_tensor* add_cur = ac_strip_reshape_cont(cur->src[0]);
+        while (add_cur && add_cur->op == GGML_OP_ADD && add_cur->src[0] && add_cur->src[1]) {
+            const ggml_tensor* tmp_x = nullptr;
+            MatchedAudioConv1dSpec tmp_c;
+            if (ac_match_audio_conv1d_spec(add_cur->src[0], tmp_x, tmp_c) ||
+                ac_match_audio_conv1d_spec(add_cur->src[1], tmp_x, tmp_c)) {
+                break;
+            }
+            rev_rb_nodes.push_back(add_cur->src[1]);
+            add_cur = ac_strip_reshape_cont(add_cur->src[0]);
+        }
+        if (add_cur) rev_rb_nodes.push_back(add_cur);
+        if (rev_rb_nodes.size() < 2u || rev_rb_nodes.size() > 6u) { vdbg("rb_cnt", add_cur); break; }
+
+        const ggml_tensor* stage_x = nullptr;
+        bool rb_ok = true;
+        st.resblocks.resize(rev_rb_nodes.size());
+        for (size_t j = 0; j < rev_rb_nodes.size(); ++j) {
+            const ggml_tensor* rbn = rev_rb_nodes[rev_rb_nodes.size() - 1u - j];
+            const ggml_tensor* rx = nullptr;
+            if (!ac_match_vocoder_resblock(rbn, rx, out.style_in, st.resblocks[j])) {
+                vdbg("rb_match", rbn);
+                rb_ok = false;
+                break;
+            }
+            if (!stage_x) stage_x = rx;
+            else if (stage_x != rx) { vdbg("rb_x_mismatch", rx); rb_ok = false; break; }
+        }
+        if (!rb_ok || !stage_x || stage_x->op != GGML_OP_ADD || !stage_x->src[0] || !stage_x->src[1]) {
+            vdbg("stage_x", stage_x);
+            break;
+        }
+
+        // stage_x = ADD(up_out, source_out)
+        const ggml_tensor* up_side = nullptr;
+        const ggml_tensor* src_side = nullptr;
+        const ggml_tensor* nconv_out = nullptr;
+        if (ac_match_vocoder_resblock(stage_x->src[1], nconv_out, out.style_in, st.noise_res)) {
+            src_side = stage_x->src[1];
+            up_side = stage_x->src[0];
+        } else if (ac_match_vocoder_resblock(stage_x->src[0], nconv_out, out.style_in, st.noise_res)) {
+            src_side = stage_x->src[0];
+            up_side = stage_x->src[1];
+        } else {
+            vdbg("noise_res", stage_x);
+            break;
+        }
+        (void)src_side;
+        const ggml_tensor* cond_cand = nullptr;
+        if (!ac_match_audio_conv1d_spec(nconv_out, cond_cand, st.noise_conv)) { vdbg("noise_conv", nconv_out); break; }
+        cond_cand = ac_strip_views(cond_cand, true);
+        if (!ac_is_leaf(cond_cand)) { vdbg("cond_leaf", cond_cand); break; }
+        if (!out.conditioning_in) out.conditioning_in = cond_cand;
+        else if (out.conditioning_in != cond_cand) { vdbg("cond_mismatch", cond_cand); break; }
+
+        // Match optional ReflectPadLeft1 -> PhaseShuffle Conv1d -> LeakyReLU
+        const ggml_tensor* up_n = ac_strip_reshape_cont(up_side);
+        if (up_n && up_n->op == GGML_OP_PAD_REFLECT_1D && up_n->src[0]) {
+            st.reflect_pad_left1 = true;
+            up_n = ac_strip_reshape_cont(up_n->src[0]);
+        }
+        // Phase shuffle: RESHAPE(CONT(PERMUTE(RESHAPE(phases, T, stride, OC, 1), 1, 0, 2, 3)))
+        const ggml_tensor* perm = up_n;
+        while (perm && (perm->op == GGML_OP_RESHAPE || perm->op == GGML_OP_CONT) && perm->src[0]) {
+            perm = perm->src[0];
+        }
+        if (!perm || perm->op != GGML_OP_PERMUTE || !perm->src[0]) { vdbg("up_perm", perm); break; }
+        const ggml_tensor* ph_r = perm->src[0]; // [T, stride, OC, 1]
+        st.up_stride = static_cast<uint32_t>(ph_r->ne[1]);
+        st.up_out_channels = static_cast<uint32_t>(ph_r->ne[2]);
+        const ggml_tensor* pre_up_lr = nullptr;
+        if (!ac_match_audio_conv1d_spec(ph_r, pre_up_lr, st.up_phase_conv)) { vdbg("up_phase_conv", ph_r); break; }
+        pre_up_lr = ac_strip_reshape_cont(pre_up_lr);
+        if (!pre_up_lr || pre_up_lr->op != GGML_OP_LEAKY_RELU || !pre_up_lr->src[0]) { vdbg("pre_up_lr", pre_up_lr); break; }
+        st.pre_up_leaky_slope = ac_op_f32(pre_up_lr, 0);
+
+        rev_stages.push_back(std::move(st));
+        cur = ac_strip_reshape_cont(pre_up_lr->src[0]);
+    }
+    if (rev_stages.empty() || !ac_is_leaf(cur) || !out.style_in || !out.conditioning_in) {
+        return vdbg("end_stages", cur);
+    }
+    out.decoder_x_in = cur;
+    out.stages.assign(rev_stages.rbegin(), rev_stages.rend());
+
+    uint64_t h = 0x564F4347454E3031ULL;
+    h = mix_hash(h, (static_cast<uint64_t>(out.decoder_x_in->ne[0]) << 32) | out.decoder_x_in->ne[1]);
+    h = mix_hash(h, (static_cast<uint64_t>(out.conditioning_in->ne[0]) << 32) | out.stages.size());
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.conv_post.w->data));
+    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.stages[0].up_phase_conv.w->data));
+    out.hash = h;
+    return true;
+}
+
+bool try_execute_audio_vocoder_generator(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
+    MatchedAudioVocoderGraph g;
+    if (!match_audio_vocoder_generator(cgraph, g)) return false;
+
+    BareRuntime* rt = ctx.dev_ctx ? ctx.dev_ctx->ensure_runtime() : nullptr;
+    if (!rt) return false;
+    const bool mmap = ctx.opt_mmap_ion;
+
+    auto& cs = get_conformer_state(ctx);
+    const uint64_t pkey = mix_hash(g.hash, (static_cast<uint64_t>(rt->num_cores()) << 8) | rt->core_start());
+    auto pit = cs.audio_vocoder_plans.find(pkey);
+    if (pit == cs.audio_vocoder_plans.end()) {
+        if (cs.audio_vocoder_plans.size() >= 8u && !cs.audio_vocoder_lru.empty()) {
+            rt->sync_if_inflight();
+            cs.audio_vocoder_plans.erase(cs.audio_vocoder_lru.front());
+            cs.audio_vocoder_lru.pop_front();
+        }
+
+        AudioVocoderGenPlan pl;
+        pl.T_dec = static_cast<uint32_t>(g.decoder_x_in->ne[0]);
+        pl.C_dec = static_cast<uint32_t>(g.decoder_x_in->ne[1]);
+        pl.T_cond = static_cast<uint32_t>(g.conditioning_in->ne[0]);
+        pl.C_cond = static_cast<uint32_t>(g.conditioning_in->ne[1]);
+        pl.T_out = static_cast<uint32_t>(g.output_bct->ne[0]);
+        pl.C_out = static_cast<uint32_t>(g.output_bct->ne[1]);
+        pl.style_dim = static_cast<uint32_t>(g.style_in->ne[0]);
+
+        struct WBlob { uint64_t off; std::vector<uint16_t> data; };
+        std::vector<WBlob> wblobs;
+        uint64_t wc = 0;
+        struct PBlob { uint64_t off; std::vector<float> data; };
+        std::vector<PBlob> pblobs;
+        uint64_t pc = 0;
+        uint64_t dc = 0;
+        uint64_t max_scratch = 4096ULL;
+
+        auto stage_conv = [&](const MatchedAudioConv1dSpec& cs_spec, uint32_t L_in,
+                              AudioConv1dConfig& out_cfg, AudioConv1dScratchPlan& out_sp) {
+            out_cfg = AudioConv1dConfig{};
+            out_cfg.N = 1u;
+            out_cfg.IC = cs_spec.IC;
+            out_cfg.L_in = L_in;
+            out_cfg.OC = cs_spec.OC;
+            out_cfg.K = cs_spec.K;
+            out_cfg.stride = cs_spec.stride;
+            out_cfg.pad_left = cs_spec.pad;
+            out_cfg.pad_right = cs_spec.pad;
+            out_cfg.dil = cs_spec.dil;
+            out_cfg.has_bias = (cs_spec.b != nullptr);
+            out_sp = plan_audio_conv1d_scratch(out_cfg);
+            max_scratch = std::max(max_scratch, out_sp.total_scratch_bytes);
+
+            // Pack weight [OC, IC, K] -> [oc_pad, k_pad] BF16 (dst[oc*k_pad + k*IC + ic])
+            auto wf = fetch_tensor_as_f32_flat(cs_spec.w);
+            std::vector<uint16_t> wb(static_cast<size_t>(out_sp.oc_pad) * out_sp.k_pad, 0u);
+            for (uint32_t oc = 0; oc < cs_spec.OC; ++oc) {
+                uint16_t* dst = wb.data() + static_cast<size_t>(oc) * out_sp.k_pad;
+                for (uint32_t ic = 0; ic < cs_spec.IC; ++ic) {
+                    for (uint32_t k = 0; k < cs_spec.K; ++k) {
+                        const size_t sidx = (static_cast<size_t>(oc) * cs_spec.IC + ic) * cs_spec.K + k;
+                        dst[static_cast<size_t>(k) * cs_spec.IC + ic] = f32_to_bf16(wf[sidx]);
+                    }
+                }
+            }
+            wc = align_up_sz(static_cast<size_t>(wc), 256u);
+            out_cfg.offset_weight = wc;
+            wc += wb.size() * 2ULL;
+            wblobs.push_back({out_cfg.offset_weight, std::move(wb)});
+
+            if (cs_spec.b) {
+                auto bf = fetch_tensor_as_f32_flat(cs_spec.b);
+                bf.resize(out_sp.oc_pad, 0.0f);
+                pc = align_up_sz(static_cast<size_t>(pc), 256u);
+                out_cfg.offset_bias = pc;
+                pc += bf.size() * 4ULL;
+                pblobs.push_back({out_cfg.offset_bias, std::move(bf)});
+            }
+        };
+
+        auto stage_snake = [&](const ggml_tensor* alpha_t, uint32_t C, uint64_t& off_a, uint64_t& off_inv) {
+            auto af = fetch_tensor_as_f32_flat(alpha_t);
+            af.resize(C, 1.0f);
+            std::vector<float> inv(C);
+            for (uint32_t c = 0; c < C; ++c) inv[c] = 1.0f / (af[c] + 1e-9f);
+            pc = align_up_sz(static_cast<size_t>(pc), 256u);
+            off_a = pc; pc += af.size() * 4ULL; pblobs.push_back({off_a, std::move(af)});
+            pc = align_up_sz(static_cast<size_t>(pc), 256u);
+            off_inv = pc; pc += inv.size() * 4ULL; pblobs.push_back({off_inv, std::move(inv)});
+        };
+
+        auto stage_adain = [&](const MatchedVocoderAdaIn& ad, uint32_t C, uint64_t& off_g, uint64_t& off_b) {
+            AudioVocoderGenPlan::AdaInHostLin hl;
+            hl.in_d = pl.style_dim;
+            hl.C = C;
+            hl.w = fetch_tensor_as_f32_flat(ad.fc_w);
+            if (ad.fc_b) hl.b = fetch_tensor_as_f32_flat(ad.fc_b);
+            dc = align_up_sz(static_cast<size_t>(dc), 256u);
+            off_g = dc; dc += static_cast<size_t>(C) * 4ULL;
+            dc = align_up_sz(static_cast<size_t>(dc), 256u);
+            off_b = dc; dc += static_cast<size_t>(C) * 4ULL;
+            hl.off_gamma = off_g;
+            hl.off_beta = off_b;
+            pl.adains.push_back(std::move(hl));
+        };
+
+        // Determine max activation buffer sizes across stages
+        uint64_t max_buf_elems = static_cast<uint64_t>(pl.C_dec) * pl.T_dec;
+        uint64_t max_phase_elems = 0;
+        {
+            uint32_t cur_T = pl.T_dec;
+            for (const auto& st : g.stages) {
+                const uint32_t ph_T = (cur_T + 2u * st.up_phase_conv.pad - st.up_phase_conv.dil * (st.up_phase_conv.K - 1u) - 1u) / st.up_phase_conv.stride + 1u;
+                max_phase_elems = std::max(max_phase_elems, static_cast<uint64_t>(st.up_phase_conv.OC) * ph_T);
+                cur_T = cur_T * st.up_stride + (st.reflect_pad_left1 ? 1u : 0u);
+                max_buf_elems = std::max(max_buf_elems, static_cast<uint64_t>(st.up_out_channels) * cur_T);
+            }
+            max_buf_elems = std::max(max_buf_elems, static_cast<uint64_t>(pl.C_out) * pl.T_out);
+        }
+
+        uint64_t ac = 0;
+        auto ab = [&](uint64_t elems) {
+            uint64_t o = ac;
+            ac += align_up_sz(static_cast<size_t>(std::max<uint64_t>(elems * 2ULL, 4096ULL)), 4096u);
+            return o;
+        };
+        pl.off_dec_in = ab(static_cast<uint64_t>(pl.C_dec) * pl.T_dec);
+        pl.off_cond_in = ab(static_cast<uint64_t>(pl.C_cond) * pl.T_cond);
+        const uint64_t off_cur = ab(max_buf_elems);
+        const uint64_t off_up_ph = ab(std::max(max_phase_elems, max_buf_elems));
+        const uint64_t off_x = ab(max_buf_elems);
+        const uint64_t off_src = ab(max_buf_elems);
+        const uint64_t off_rb_cur = ab(max_buf_elems);
+        const uint64_t off_rb_tmp = ab(max_buf_elems);
+        const uint64_t off_stage_sum = ab(max_buf_elems);
+        pl.off_out = ab(static_cast<uint64_t>(pl.C_out) * pl.T_out);
+
+        uint16_t next_msg = 0x18u;
+        auto take_msg = [&]() -> uint16_t {
+            uint16_t m = next_msg;
+            next_msg = (next_msg >= 0x26u) ? 0x18u : static_cast<uint16_t>(next_msg + 1u);
+            return m;
+        };
+
+        constexpr uint8_t kTagAct = 4u;
+        constexpr uint8_t kTagDyn = 10u;
+        constexpr uint8_t kTagW = 11u;
+        constexpr uint8_t kTagScr = 17u;
+        constexpr uint8_t kTagPar = 19u;
+
+        auto cmd_ptr = std::make_unique<MultiCoreCmdBuffer>(rt->topology());
+        cmd_ptr->emit_all_cores_barrier(take_msg());
+        auto maybe_flush_voc = [&](uint32_t watermark) {
+            uint32_t max_id = 0;
+            for (uint32_t c = 0; c < rt->num_cores(); ++c) {
+                max_id = std::max(max_id, std::max(cmd_ptr->core(c).bdc_cmd_count(),
+                                                   cmd_ptr->core(c).gdma_cmd_count()));
+            }
+            if (max_id >= watermark) {
+                cmd_ptr->finalize();
+                pl.progs.push_back(detail::StaticProgram::upload(*rt, *cmd_ptr, mmap));
+                cmd_ptr = std::make_unique<MultiCoreCmdBuffer>(rt->topology());
+                cmd_ptr->emit_all_cores_barrier(take_msg());
+            }
+        };
+
+        auto emit_conv_op = [&](const MatchedAudioConv1dSpec& sp_spec, uint32_t L_in,
+                                uint64_t in_off, uint64_t out_off) -> uint32_t {
+            AudioConv1dConfig cc;
+            AudioConv1dScratchPlan csp;
+            stage_conv(sp_spec, L_in, cc, csp);
+            cc.tag_in = kTagAct;
+            cc.tag_out = kTagAct;
+            cc.tag_scratch = kTagScr;
+            cc.tag_weight = kTagW;
+            cc.tag_bias = kTagPar;
+            cc.offset_in = in_off;
+            cc.offset_out = out_off;
+            cc.offset_nlc_in = 0ULL;
+            cc.offset_im2col = csp.nlc_in_bytes;
+            cc.offset_nlc_out = csp.nlc_in_bytes + csp.im2col_bytes;
+            cc.emit_end_barrier = true;
+            cc.barrier_msg_id = take_msg();
+            emit_audio_conv1d_4core(*cmd_ptr, cc);
+            return csp.L_out;
+        };
+
+        auto emit_add_op = [&](uint32_t C, uint32_t L, uint64_t a_off, uint64_t b_off, uint64_t o_off) {
+            ElemwiseBin2dConfig ec;
+            ec.op = DiffusionBinOp::Add;
+            ec.M = C;
+            ec.N = L;
+            ec.tag_a = kTagAct;
+            ec.tag_b = kTagAct;
+            ec.tag_out = kTagAct;
+            ec.offset_a = a_off;
+            ec.offset_b = b_off;
+            ec.offset_out = o_off;
+            ec.emit_end_barrier = true;
+            ec.barrier_msg_id = take_msg();
+            emit_elemwise_bin_4core(*cmd_ptr, ec);
+        };
+
+        auto emit_resblock_op = [&](const std::vector<MatchedVocoderResStep>& steps,
+                                    uint32_t C, uint32_t L, uint64_t in_off, uint64_t out_off) {
+            emit_copy_2d_bf16_4core(*cmd_ptr, C, L, kTagAct, in_off, L, 0u, kTagAct, out_off, L, 0u, take_msg());
+            for (const auto& step : steps) {
+                maybe_flush_voc(600000u);
+                uint64_t g1 = 0, b1 = 0, a1 = 0, ia1 = 0;
+                stage_adain(step.adain1, C, g1, b1);
+                stage_snake(step.alpha1, C, a1, ia1);
+                {
+                    InstanceNorm1dAffineConfig ic;
+                    ic.C = C; ic.T = L; ic.eps = step.adain1.eps; ic.has_mask = false;
+                    ic.tag_in = kTagAct; ic.tag_out = kTagAct; ic.tag_params = kTagDyn;
+                    ic.offset_in = out_off; ic.offset_out = off_rb_tmp;
+                    ic.offset_gamma = g1; ic.offset_beta = b1;
+                    ic.emit_end_barrier = true; ic.barrier_msg_id = take_msg();
+                    emit_instance_norm_1d_4core(*cmd_ptr, ic);
+                }
+                {
+                    Snake1dConfig sc;
+                    sc.N = 1u; sc.C = C; sc.L = L;
+                    sc.tag_in = kTagAct; sc.tag_out = kTagAct; sc.tag_aux = kTagPar;
+                    sc.offset_in = off_rb_tmp; sc.offset_out = off_rb_tmp;
+                    sc.offset_alpha = a1; sc.offset_inv_beta = ia1;
+                    sc.emit_end_barrier = true; sc.barrier_msg_id = take_msg();
+                    emit_snake_1d_4core(*cmd_ptr, sc);
+                }
+                emit_conv_op(step.conv1, L, off_rb_tmp, off_up_ph);
+
+                uint64_t g2 = 0, b2 = 0, a2 = 0, ia2 = 0;
+                stage_adain(step.adain2, C, g2, b2);
+                stage_snake(step.alpha2, C, a2, ia2);
+                {
+                    InstanceNorm1dAffineConfig ic;
+                    ic.C = C; ic.T = L; ic.eps = step.adain2.eps; ic.has_mask = false;
+                    ic.tag_in = kTagAct; ic.tag_out = kTagAct; ic.tag_params = kTagDyn;
+                    ic.offset_in = off_up_ph; ic.offset_out = off_rb_tmp;
+                    ic.offset_gamma = g2; ic.offset_beta = b2;
+                    ic.emit_end_barrier = true; ic.barrier_msg_id = take_msg();
+                    emit_instance_norm_1d_4core(*cmd_ptr, ic);
+                }
+                {
+                    Snake1dConfig sc;
+                    sc.N = 1u; sc.C = C; sc.L = L;
+                    sc.tag_in = kTagAct; sc.tag_out = kTagAct; sc.tag_aux = kTagPar;
+                    sc.offset_in = off_rb_tmp; sc.offset_out = off_rb_tmp;
+                    sc.offset_alpha = a2; sc.offset_inv_beta = ia2;
+                    sc.emit_end_barrier = true; sc.barrier_msg_id = take_msg();
+                    emit_snake_1d_4core(*cmd_ptr, sc);
+                }
+                emit_conv_op(step.conv2, L, off_rb_tmp, off_up_ph);
+                emit_add_op(C, L, out_off, off_up_ph, out_off);
+            }
+        };
+
+        // Copy decoder_x_in -> off_cur
+        emit_copy_2d_bf16_4core(*cmd_ptr, pl.C_dec, pl.T_dec, kTagAct, pl.off_dec_in, pl.T_dec, 0u,
+                                kTagAct, off_cur, pl.T_dec, 0u, take_msg());
+        uint32_t cur_C = pl.C_dec;
+        uint32_t cur_T = pl.T_dec;
+
+        for (size_t si = 0; si < g.stages.size(); ++si) {
+            maybe_flush_voc(600000u);
+            const auto& st = g.stages[si];
+            // 1. source = noise_res(noise_conv(conditioning_in))
+            const uint32_t src_T = emit_conv_op(st.noise_conv, pl.T_cond, pl.off_cond_in, off_rb_cur);
+            emit_resblock_op(st.noise_res, st.noise_conv.OC, src_T, off_rb_cur, off_src);
+
+            // 2. x = PhaseShuffle(Conv1d(LeakyReLU(cur, slope))) + optional ReflectPadLeft1 + source
+            {
+                LeakyReluConfig lrc;
+                lrc.M = cur_C; lrc.N = cur_T; lrc.negative_slope = st.pre_up_leaky_slope;
+                lrc.tag_in = kTagAct; lrc.tag_out = kTagAct;
+                lrc.offset_in = off_cur; lrc.offset_out = off_cur;
+                lrc.emit_end_barrier = true; lrc.barrier_msg_id = take_msg();
+                emit_leaky_relu_4core(*cmd_ptr, lrc);
+            }
+            const uint32_t ph_T = emit_conv_op(st.up_phase_conv, cur_T, off_cur, off_up_ph);
+            // Phase shuffle [OC, stride, ph_T] -> [OC, ph_T, stride] = [OC, ph_T * stride]
+            {
+                BatchedTranspose2dBf16Config bt;
+                bt.batch = st.up_out_channels;
+                bt.rows = st.up_stride;
+                bt.cols = ph_T;
+                bt.tag_in = kTagAct;
+                bt.tag_out = kTagAct;
+                bt.offset_in = off_up_ph;
+                bt.offset_out = st.reflect_pad_left1 ? off_rb_cur : off_x;
+                bt.emit_end_barrier = true;
+                bt.barrier_msg_id = take_msg();
+                emit_batched_transpose_2d_4core(*cmd_ptr, bt);
+            }
+            uint32_t next_T = ph_T * st.up_stride;
+            if (st.reflect_pad_left1) {
+                const uint32_t pad_T = next_T + 1u;
+                emit_copy_2d_bf16_4core(*cmd_ptr, st.up_out_channels, 1u, kTagAct, off_rb_cur, next_T, 1u,
+                                        kTagAct, off_x, pad_T, 0u, take_msg());
+                emit_copy_2d_bf16_4core(*cmd_ptr, st.up_out_channels, next_T, kTagAct, off_rb_cur, next_T, 0u,
+                                        kTagAct, off_x, pad_T, 1u, take_msg());
+                next_T = pad_T;
+            }
+            cur_C = st.up_out_channels;
+            cur_T = next_T;
+            emit_add_op(cur_C, cur_T, off_x, off_src, off_x);
+
+            // 3. Parallel ResBlocks summed & scaled by 1/3
+            for (size_t j = 0; j < st.resblocks.size(); ++j) {
+                emit_resblock_op(st.resblocks[j], cur_C, cur_T, off_x, off_rb_cur);
+                if (j == 0u) {
+                    emit_copy_2d_bf16_4core(*cmd_ptr, cur_C, cur_T, kTagAct, off_rb_cur, cur_T, 0u,
+                                            kTagAct, off_stage_sum, cur_T, 0u, take_msg());
+                } else {
+                    emit_add_op(cur_C, cur_T, off_stage_sum, off_rb_cur, off_stage_sum);
+                }
+            }
+            {
+                Scale2dConfig sc;
+                sc.rows = cur_C; sc.cols = cur_T; sc.scale = st.stage_avg_scale;
+                sc.tag_in = kTagAct; sc.tag_out = kTagAct;
+                sc.offset_in = off_stage_sum; sc.offset_out = off_cur;
+                sc.emit_end_barrier = true; sc.barrier_msg_id = take_msg();
+                emit_scale_4core(*cmd_ptr, sc);
+            }
+        }
+
+        // Final LeakyReLU(0.01) + conv_post
+        {
+            LeakyReluConfig lrc;
+            lrc.M = cur_C; lrc.N = cur_T; lrc.negative_slope = g.post_leaky_slope;
+            lrc.tag_in = kTagAct; lrc.tag_out = kTagAct;
+            lrc.offset_in = off_cur; lrc.offset_out = off_cur;
+            lrc.emit_end_barrier = true; lrc.barrier_msg_id = take_msg();
+            emit_leaky_relu_4core(*cmd_ptr, lrc);
+        }
+        emit_conv_op(g.conv_post, cur_T, off_cur, pl.off_out);
+
+        cmd_ptr->finalize();
+        pl.progs.push_back(detail::StaticProgram::upload(*rt, *cmd_ptr, mmap));
+
+        pl.w_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(wc, 4096ULL)), 4096u));
+        for (const auto& b : wblobs) pl.w_ion.upload(b.data.data(), b.data.size() * 2u, b.off);
+        pl.params_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(pc, 4096ULL)), 4096u));
+        for (const auto& b : pblobs) pl.params_ion.upload(b.data.data(), b.data.size() * 4u, b.off);
+        pl.act_ion = rt->alloc_ion(static_cast<size_t>(ac));
+        if (mmap) pl.act_ion.map();
+        pl.scratch_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(max_scratch), 4096u));
+        pl.dyn_ion = rt->alloc_ion(align_up_sz(static_cast<size_t>(std::max<uint64_t>(dc, 4096ULL)), 4096u));
+        if (mmap) pl.dyn_ion.map();
+
+        pit = cs.audio_vocoder_plans.emplace(pkey, std::move(pl)).first;
+        cs.audio_vocoder_lru.push_back(pkey);
+    }
+    auto& pl = pit->second;
+
+    // Upload decoder_x_in, conditioning_in, and all AdaIN (gamma, beta) computed from style_in
+    {
+        auto dec_f = fetch_tensor_as_f32_flat(g.decoder_x_in);
+        auto cond_f = fetch_tensor_as_f32_flat(g.conditioning_in);
+        auto sty_f = fetch_tensor_as_f32_flat(g.style_in);
+        upload_f32_as_bf16_slice(pl.act_ion, pl.off_dec_in, dec_f.data(), dec_f.size(), mmap);
+        upload_f32_as_bf16_slice(pl.act_ion, pl.off_cond_in, cond_f.data(), cond_f.size(), mmap);
+        for (const auto& ad : pl.adains) {
+            std::vector<float> gamma(ad.C), beta(ad.C);
+            for (uint32_t c = 0; c < ad.C; ++c) {
+                float g_v = ad.b.empty() ? 0.0f : ad.b[c];
+                float b_v = ad.b.empty() ? 0.0f : ad.b[ad.C + c];
+                const float* wg = ad.w.data() + static_cast<size_t>(c) * ad.in_d;
+                const float* wb = ad.w.data() + static_cast<size_t>(ad.C + c) * ad.in_d;
+                for (uint32_t k = 0; k < ad.in_d; ++k) {
+                    g_v += sty_f[k] * wg[k];
+                    b_v += sty_f[k] * wb[k];
+                }
+                gamma[c] = g_v + 1.0f;
+                beta[c] = b_v;
+            }
+            pl.dyn_ion.upload(gamma.data(), gamma.size() * sizeof(float), ad.off_gamma);
+            pl.dyn_ion.upload(beta.data(), beta.size() * sizeof(float), ad.off_beta);
+        }
+    }
+
+    // Launch NPU program chunk(s) for the ENTIRE Vocoder Generator (1 launch normally)!
+    for (const auto& pr : pl.progs) {
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pl.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+        req.inputs.push_back({pl.dyn_ion.device_addr(), make_tagged_addr(10u, 0), 0});
+        req.inputs.push_back({pl.w_ion.device_addr(), make_tagged_addr(11u, 0), 0});
+        req.inputs.push_back({pl.scratch_ion.device_addr(), make_tagged_addr(17u, 0), 0});
+        req.inputs.push_back({pl.params_ion.device_addr(), make_tagged_addr(19u, 0), 0});
+        req.outputs.push_back({pl.act_ion.device_addr(), make_tagged_addr(4u, 0), 0});
+        pr.fill_request(req);
+        rt->launch_sync(req);
+        ctx.stats.multi_fullnet_launches++;
+    }
+
+    std::vector<float> out_f(static_cast<size_t>(pl.C_out) * pl.T_out);
+    download_bf16_as_f32_slice(pl.act_ion, pl.off_out, out_f.data(), out_f.size(), mmap);
+    store_f32_to_tensor(g.output_bct, out_f);
+
+    if (ctx.debug) {
+        std::fprintf(stderr, "[cv84x6-audio] FUSED AudioVocoderGenerator: stages=%zu T=%u->%u C=%u->%u adains=%zu (%zu launch%s)\n",
+                     g.stages.size(), pl.T_dec, pl.T_out, pl.C_dec, pl.C_out, pl.adains.size(),
+                     pl.progs.size(), pl.progs.size() == 1u ? "" : "es");
+    }
+    ctx.stats.llm_fused_calls++;
+    out_status = GGML_STATUS_SUCCESS;
+    return true;
+}
+
+} // namespace
+
+bool try_execute_audio_fused_graph(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
+    if (!cgraph) return false;
+    const int n_nodes = ggml_graph_n_nodes(cgraph);
+    if (n_nodes < 4) return false;
+
+    // 1. Shared-input multi-projection batch (e.g. Conformer pos_graph: 24x MUL_MAT(W_l, pos_emb) -> CPY)
+    if (try_execute_shared_input_linear_batch(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    // 2. Full-sequence RelPos FastConformer encoder (e.g. Parakeet-TDT / NeMo FastConformer)
+    if (try_execute_relpos_conformer_encoder(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    // 3. 1-Launch Audio Causal Decoder (Qwen3-TTS Talker + CodePredictor, IndexTTS-2.5 GPT-2)
+    if (try_execute_audio_causal_decoder(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    // 4. 1-Launch Audio U-Net DiT + WaveNet CFM Estimator (IndexTTS-2.5 S2Mel)
+    if (try_execute_audio_dit_cfm(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    // 5. 1-Launch Audio Hybrid GDN + Global-Attn + Latent-MoE + AttnRes Decoder (ZONOS3-Mini)
+    if (try_execute_audio_hybrid_gdn_moe(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    // 6. 1-Launch Audio Unrolled LSTM / Stacked BiLSTM+AdaLN Duration Predictor (Kokoro-82M)
+    if (try_execute_audio_unrolled_lstm_family(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    // 7. 1-Launch Audio Multi-Stage AdaIN + Snake1D + Conv1D Vocoder Generator (Kokoro-82M)
+    if (try_execute_audio_vocoder_generator(ctx, cgraph, out_status)) {
+        return true;
+    }
+
+    return false;
 }
 
 } // namespace cv84x6::backend
