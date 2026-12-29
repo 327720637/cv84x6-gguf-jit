@@ -2,7 +2,7 @@
 
 ## ⚠️ 本项目为99% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **60 款开源社区模型**（覆盖 LLM / MoE / VLM / Omni / Embedding / Rerank / ASR / TTS / Diffusion / ONNX）。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **62 款开源社区模型**（覆盖 LLM / MoE / VLM / Omni / Embedding / Rerank / ASR / TTS / Diffusion / ONNX）。
 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
