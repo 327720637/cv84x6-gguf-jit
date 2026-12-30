@@ -1019,24 +1019,25 @@
 <a id="model-minicpm-o-55"></a>
 ### 3.13 OpenBMB MiniCPM-o 5.5（单芯 1Hz 实时全双工全模态 Omni — `OpenBMB/llama.cpp-omni`）
 
-- **规格与来源**：端到端全双工多模态架构（官方 Q4 全套 10 文件合计 `23.83 GiB`）：3D-state GDN + Sparse MoE 语言主干（`o5-llm-q4_k_m-dpo.gguf`, `19.71 GiB`, `E256/k8`）+ 27L SigLIP + 窗口 `vit_merger` 视觉塔（`mmproj-model-f16.gguf`）+ 24L Whisper-medium 流式语音编码器（`minicpmo-apm`, 持久化 F16 KV-Cache 单图融合）+ 20L Llama-768d 语音解码器（`o5-tts-F16.gguf`）+ 16L 流式 DiT/Conformer `Token2Mel` & `causal_hift` 24kHz 声码器；零改动对接公开版 [`OpenBMB/llama.cpp-omni`](https://github.com/OpenBMB/llama.cpp-omni)（`7908efa4`），64GB 单芯 EVB 全 10 文件全量常驻 NPU（`-ngl 99`，未设 `OMNI_VOC_DEVICE=cpu`）峰值 ION Heap 0 **`26.00 GiB`**（`< 34 GiB`，退出 **`0 B` 泄漏**）；来源：[HF](https://huggingface.co/openbmb/MiniCPM-o-5_5) · [HF GGUF](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf) · [GH](https://github.com/OpenBMB/llama.cpp-omni)。
+- **规格与来源**：端到端全双工多模态架构（官方 Q4 全套 10 文件合计 `23.83 GiB`）：3D-state GDN + Sparse MoE 语言主干（`o5-llm-q4_k_m-dpo.gguf`, `19.71 GiB`, `E256/k8`）+ 27L SigLIP + 窗口 `vit_merger` 视觉塔（`mmproj-model-f16.gguf`）+ 24L Whisper-medium 流式语音编码器（`minicpmo-apm`, 持久化 F16 KV-Cache 单图融合）+ 20L Llama-768d 语音解码器（`o5-tts-F16.gguf`）+ 16L 流式 DiT/Conformer `Token2Mel` & `causal_hift` 24kHz 声码器；对接公开版 [`OpenBMB/llama.cpp-omni`](https://github.com/OpenBMB/llama.cpp-omni)（`7908efa4`；`v1.4.1` 独立 `cv84x6-gguf-jit-omni` `.deb` 附加包内置多切片越界读修复补丁），64GB 单芯 EVB 全 10 文件全量常驻 NPU（`-ngl 99`，未设 `OMNI_VOC_DEVICE=cpu`）峰值 ION Heap 0 **`25.85–26.00 GiB`**（`< 34 GiB`，退出 **`0 B` 泄漏**）；来源：[HF](https://huggingface.co/openbmb/MiniCPM-o-5_5) · [HF GGUF](https://huggingface.co/openbmb/MiniCPM-o-5_5-gguf) · [GH](https://github.com/OpenBMB/llama.cpp-omni)。
 
-#### 条件 A：单芯 64GB EVB 4 核 — 全 5 模块 NPU 实测（`v1.4.0` / PR #145，最多 5 条）
+#### 条件 A：单芯 64GB EVB 4 核 — 全 5 模块 NPU 实测（`v1.4.0` → `v1.4.1`，最多 5 条）
 | 版本 | 模块 | 实硅耗时 / 速率 | NPU 接管 / 融合 | 精度与 `1/2/4` 核 + `1024 MiB` 投毒 |
 |---|---|---|---|---|
-| v1.4.0 | **LLM (`o5-llm-q4_k_m-dpo`, `-ngl 99`)** | **`pp96 646.20 t/s`** (`148.6 ms`) / **`tg32 44.14 t/s`** | `llm_fused=100%`, `fallback=0` | 4c/2c/投毒 greedy 逐 token 一致 |
-| v1.4.0 | **VPM (`mmproj-model-f16`)** | 稳态 **`175.7–194.5 ms`** (单 chunk 66 tok) | `vit_fused=100%`, `fallback=0` | 全双工中与 APM 并行隐藏 `55–69 ms` |
-| v1.4.0 | **流式 APM (`minicpmo-apm`)** | **1 图融合**：**`31.5–34.0 ms/s`** (2.28s) / **`53.0–55.3 ms/s`** (1s) | `120/120 JointAttention`（49 图→1 图） | 4 轮流式 KV 缓存 `Cos 0.99996–0.99972` |
-| v1.4.0 | **TTS (`o5-tts-F16`)** | **`201.55 t/s`** (`4.96 ms/tok`) | `llm_fused=100%` (`57/57`) | 较 CPU `16.25×`，误差 `< 0.04%` |
-| v1.4.0 | **流式 `Token2Mel` + `causal_hift`** | 联合 1s 单元 **`685 ms`**（稳态 **`~480–510 ms`**） | `240/240 FusedCfgDitBlock`, `720/720 Snake1D`, `0 NaN` | `1/2/4c` + 投毒 WAV **逐字节一致** (`wave_cos=1.000000`)；Whisper 100% 精准转写 |
+| **v1.4.1** | **全双工 LLM 3-tok / 独立 LLM (`-ngl 99`)** | **全双工 3-tok `85.1 ms` (`-27%~-39%`)**；独立 `pp96 640.9 / tg32 43.55 t/s` | `ONCHIP-1LAUNCH` 扩展至无 LM-head 路径，`fallback=0` | `1/2/4c` + `1024 MiB` 投毒 greedy 逐 token 一致 |
+| **v1.4.1** | **流式 `Token2Mel` + `causal_hift`** | **`unit1 1,104.4 / unit2 631.5 / final 524.3 ms`**（`-7.6%~-9.7%`）；`hift cpu_fb 145.7 ms (-35.7%)` | `628/720` `Snake1D` 融进 `AudioConv1D`，`Concat2D` `-94%`，`-892` launches (`-31.8%`) | `1/2/4c` + `1024 MiB` 投毒 WAV **bit-exact** (`cos=1.000000, max_pcm_diff=0`) |
+| **v1.4.1** | **流式 APM (`minicpmo-apm`, 1s)** | `cpu_fb 30.77 → 22.24 ms` (**`-27.7%`**)；**1 图融合** `31.5–55.3 ms/s` | `UNARY` fallback `20.79 → 3.76 ms`（`120/120 JointAttention`） | 4 轮流式 KV 缓存 `Cos 0.99996–0.99972` |
+| v1.4.0 | **VPM (`mmproj-model-f16`) & TTS (`o5-tts-F16`)** | VPM 单块 **`175.7–194.5 ms`** / 3 切片 **`433.5 ms`**；TTS **`201.55 t/s`** (`4.96 ms/tok`) | `vit_fused=100%`、`tts_causal=100%`，`fallback=0` | VPM 与 APM 并行隐藏 `55–69 ms`；TTS 较 CPU `16.25×` |
+| v1.4.0 | **首版全 NPU 基准（PR #145）** | 全双工 LLM 3-tok `117–140 ms`；T2W `unit1 1,215.3 / unit2 683.1 / final 580.9 ms` | `240/240 FusedCfgDitBlock`, `720/720 Snake1D`, `0 NaN` | Whisper 100% 精准转写；`0 B` 泄漏 |
 
-#### 条件 B：官方 `llama-omni-server` 端到端单工 / 1Hz 全双工 / O5 FC 实硅验证（`v1.4.0`，最多 5 条）
+#### 条件 B：官方 `llama-omni-server` 端到端单工 / 1Hz 全双工 / O5 FC 实硅验证（`v1.4.0` → `v1.4.1`，最多 5 条）
 | 版本 | 端到端场景 | 实硅单元耗时 | RTF | 融合统计 | 输出质量与系统健康 |
 |---|---|---:|---:|---|---|
-| v1.4.0 | **1Hz 全双工 `<\|listen\|>` 稳态单元** | **`593.0–675.4 ms`**（均值 **`639.6 ms`**） | **`0.64`** | `llm_fused 59/59 (100%)`, `fallback=0` | `VPM 176–195 \|\| APM 55–69` + `pp 177–198` + `tg 119–140 ms` |
-| v1.4.0 | **1Hz 全双工 `<\|speak\|>` 稳态单元** | **`771.3 ms`** | **`0.77`** | `tts_causal 39/39 (100%)`, `0 NaN` | 流式产出文本 + 24kHz WAV，Whisper 100% 精准识别 |
-| v1.4.0 | **O5 FC 工具调用全双工** | **`805.3 ms`** | **`0.81`** | `llm_fused 52/52 (100%)` | 实时流式触发 `response.spoken.delta` 与 `tool_call` |
-| v1.4.0 | **单工图文 / 语音 / TTS** | 图文 `3.14 s` / 语音 `2.37 s` / TTS 24kHz `0 NaN` | — | `llm_fused=100%`, `vit_fused=5/5` | 图像问答、语音理解与 Whisper 语音回译 100% 精准；退场 `0 B` 泄漏 |
+| **v1.4.1** | **1Hz 全双工 `<\|listen\|>` 稳态单元** | **`572.1–654.1 ms`**（omni `.deb` 解包均值 **`624.6 ms`**） | **`0.62`** | `llm_fused=100%`, `fallback=0`, 3-tok LLM `85.1 ms` | 无手动环境变量直跑 `cv84x6-gguf-jit-omni` `.deb` 通过 |
+| **v1.4.1** | **1Hz 全双工 `<\|speak\|>` 稳态单元** | **`unit#4 667.7 ms`**（`.deb` `681.4 ms`）；**`unit#5 1,488.7 ms`**（`-273.7 ms / -15.5%`） | **`0.67`** | `tts_causal=100%`, `0 NaN` | 流式产出文本 + 24kHz WAV，Whisper 精准识别 |
+| **v1.4.1** | **单工多切片 `540×960` 图文 / 语音 / TTS** | `540×960` 多切片 **`4.14–4.31 s`** / 语音 `2.49–2.58 s` / TTS 24kHz `0 NaN` | — | `vit_fused=100%`, `omni.cpp` 多切片补丁生效 | 修复 `vision_embed[i]` 越界读（`0 OOB / 0 NaN`），精准识别 16 层与运行方向；退场 `0 B` 泄漏 |
+| v1.4.0 | **O5 FC 工具调用全双工** | **`805.3 ms`**（`.deb` 复验 `get_weather` 全通） | **`0.81`** | `llm_fused 52/52 (100%)` | 实时流式触发 `response.spoken.delta` 与 `tool_call` |
+| v1.4.0 | **首版 1Hz 全双工基准（PR #145）** | `<\|listen\|>` 均值 `639.6 ms` / `<\|speak\|>` `771.3 ms` | `0.64 / 0.77` | 全 5 模块 100% NPU 接管，`0 B` 泄漏 | 单芯 64GB EVB 首次跑通 `< 880 ms` 实时全双工 |
 
 ---
 
