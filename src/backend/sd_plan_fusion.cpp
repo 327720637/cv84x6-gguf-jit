@@ -2930,34 +2930,125 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         }
     }
 
-    // 2f. Linear2D (+bias) + same-shape Elementwise2D(Add) -> 1 launch!
-    for (size_t se = 0; se < raw_segs.size(); ++se) {
-        if (merged[se] || raw_segs[se].kind != SdGraphSegment::Kind::AudioConv1D ||
-            raw_segs[se].conv1d_input_nlc || raw_segs[se].copy_src_4d.valid) {
-            continue;
+    // 2f. [Snake1D ->] AudioConv1D [-> Elementwise2D(Add | Elu | LeakyRelu | Relu)] -> 1 launch!
+    std::unordered_map<const ggml_tensor*, size_t> raw_elem_consumer;
+    raw_elem_consumer.reserve(raw_segs.size());
+    for (size_t s = 0; s < raw_segs.size(); ++s) {
+        if (merged[s] || raw_segs[s].kind != SdGraphSegment::Kind::Elementwise2D) continue;
+        const auto& e = raw_segs[s];
+        if (e.elem_kind == SdGraphSegment::ElemKind::Add &&
+            e.input && e.elem_b && !e.elem_b_col_bcast && !e.elem_b_scalar_bcast &&
+            e.elem_m > 0 && e.elem_n > 0) {
+            if (e.elem_a_stride == 0 && e.input) raw_elem_consumer.emplace(e.input, s);
+            if (e.elem_b_stride == 0 && e.elem_b) raw_elem_consumer.emplace(e.elem_b, s);
+        } else if ((e.elem_kind == SdGraphSegment::ElemKind::Elu ||
+                    e.elem_kind == SdGraphSegment::ElemKind::LeakyRelu ||
+                    e.elem_kind == SdGraphSegment::ElemKind::Relu) &&
+                   e.input) {
+            raw_elem_consumer.emplace(e.input, s);
         }
-        auto it_sn = seg_by_out.find(raw_segs[se].input);
-        if (it_sn == seg_by_out.end() || merged[it_sn->second]) continue;
-        const auto& sn = raw_segs[it_sn->second];
-        if (sn.kind != SdGraphSegment::Kind::Snake1D || uses[sn.output] != 1) continue;
+    }
+    for (size_t se = 0; se < raw_segs.size(); ++se) {
+        if (merged[se] || raw_segs[se].kind != SdGraphSegment::Kind::AudioConv1D) continue;
         auto& cv = raw_segs[se];
-        std::vector<int> cand_owned;
-        append_owned_sorted(cand_owned, sn.owned_nodes);
-        append_owned_sorted(cand_owned, cv.owned_nodes);
-        if (!is_merge_safe(cand_owned, cv.output)) continue;
+        bool fused_any = false;
         SdGraphSegment f = cv;
-        f.input = sn.input;
-        f.copy_src_4d = sn.copy_src_4d;
-        f.conv1d_pre_snake = true;
-        f.snake_alpha = sn.snake_alpha;
-        f.snake_beta = sn.snake_beta;
-        f.snake_exp_params = sn.snake_exp_params;
-        f.snake_inv_beta = sn.snake_inv_beta;
-        f.snake_eps = sn.snake_eps;
-        f.owned_nodes = std::move(cand_owned);
-        finalize_owned(f);
-        merged[it_sn->second] = merged[se] = 1u;
-        stage1.push_back(std::move(f));
+        std::vector<int> cand_owned = cv.owned_nodes;
+        size_t s_sn = raw_segs.size();
+        size_t s_post = raw_segs.size();
+
+        // Optional upstream Snake1D -> AudioConv1D
+        if (!cv.conv1d_input_nlc && !cv.copy_src_4d.valid) {
+            auto it_sn = seg_by_out.find(cv.input);
+            if (it_sn != seg_by_out.end() && !merged[it_sn->second]) {
+                const auto& sn = raw_segs[it_sn->second];
+                if (sn.kind == SdGraphSegment::Kind::Snake1D && uses[sn.output] == 1) {
+                    std::vector<int> test_owned;
+                    append_owned_sorted(test_owned, sn.owned_nodes);
+                    append_owned_sorted(test_owned, cand_owned);
+                    if (is_merge_safe(test_owned, cv.output)) {
+                        f.input = sn.input;
+                        f.copy_src_4d = sn.copy_src_4d;
+                        f.conv1d_pre_snake = true;
+                        f.snake_alpha = sn.snake_alpha;
+                        f.snake_beta = sn.snake_beta;
+                        f.snake_exp_params = sn.snake_exp_params;
+                        f.snake_inv_beta = sn.snake_inv_beta;
+                        f.snake_eps = sn.snake_eps;
+                        cand_owned = std::move(test_owned);
+                        s_sn = it_sn->second;
+                        fused_any = true;
+                    }
+                }
+            }
+        }
+
+        // Optional downstream Elementwise2D(Add | Elu | LeakyRelu | Relu)
+        if (!cv.conv1d_output_nlc && !cv.conv1d_clamp && uses[cv.output] == 1) {
+            auto it_pe = raw_elem_consumer.find(cv.output);
+            if (it_pe != raw_elem_consumer.end() && !merged[it_pe->second]) {
+                const auto& pe = raw_segs[it_pe->second];
+                if (pe.elem_kind == SdGraphSegment::ElemKind::Add) {
+                    const bool cv_is_a = (pe.input == cv.output && pe.elem_a_stride == 0);
+                    const bool cv_is_b = (!cv_is_a && pe.elem_b == cv.output && pe.elem_b_stride == 0);
+                    const ggml_tensor* res_t = cv_is_a ? pe.elem_b : (cv_is_b ? pe.input : nullptr);
+                    const uint32_t res_st = cv_is_a ? pe.elem_b_stride : pe.elem_a_stride;
+                    const uint64_t res_off = cv_is_a ? pe.elem_b_elem_off : pe.elem_a_elem_off;
+                    if (res_t && res_t != cv.output &&
+                        static_cast<uint64_t>(pe.elem_m) * pe.elem_n ==
+                            static_cast<uint64_t>(ggml_nelements(cv.output))) {
+                        std::vector<int> test_owned = cand_owned;
+                        append_owned_sorted(test_owned, pe.owned_nodes);
+                        if (is_merge_safe(test_owned, pe.output)) {
+                            f.output = pe.output;
+                            f.conv1d_residual = res_t;
+                            if (res_st > 0) {
+                                SdGraphSegment::Strided4dViewSpec vr;
+                                vr.base = res_t;
+                                vr.ne[0] = pe.elem_n;
+                                vr.ne[1] = pe.elem_m;
+                                vr.ne[2] = 1u;
+                                vr.ne[3] = 1u;
+                                vr.stride[0] = 1u;
+                                vr.stride[1] = res_st;
+                                vr.stride[2] = pe.elem_m * res_st;
+                                vr.stride[3] = pe.elem_m * res_st;
+                                vr.elem_off = res_off;
+                                vr.valid = true;
+                                f.conv1d_res_4d = vr;
+                            }
+                            cand_owned = std::move(test_owned);
+                            s_post = it_pe->second;
+                            fused_any = true;
+                        }
+                    }
+                } else if (pe.input == cv.output &&
+                           (pe.elem_kind == SdGraphSegment::ElemKind::Elu ||
+                            pe.elem_kind == SdGraphSegment::ElemKind::LeakyRelu ||
+                            pe.elem_kind == SdGraphSegment::ElemKind::Relu)) {
+                    std::vector<int> test_owned = cand_owned;
+                    append_owned_sorted(test_owned, pe.owned_nodes);
+                    if (is_merge_safe(test_owned, pe.output)) {
+                        f.output = pe.output;
+                        f.conv1d_has_post_elem = true;
+                        f.conv1d_post_elem = pe.elem_kind;
+                        f.conv1d_post_elem_param = pe.elem_scale;
+                        cand_owned = std::move(test_owned);
+                        s_post = it_pe->second;
+                        fused_any = true;
+                    }
+                }
+            }
+        }
+
+        if (fused_any) {
+            f.owned_nodes = std::move(cand_owned);
+            finalize_owned(f);
+            if (s_sn < raw_segs.size()) merged[s_sn] = 1u;
+            if (s_post < raw_segs.size()) merged[s_post] = 1u;
+            merged[se] = 1u;
+            stage1.push_back(std::move(f));
+        }
     }
 
     for (size_t se = 0; se < raw_segs.size(); ++se) {
@@ -3013,6 +3104,12 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
 
     // Helper: check if `branch_outs[0..k-1]` are exclusively consumed by a Concat2D(dim=1) chain
     // in exact order: c1 = concat(o0, o1), c2 = concat(c1, o2), ...
+    std::unordered_map<const ggml_tensor*, std::vector<size_t>> concat_dim1_by_in;
+    for (size_t s = 0; s < stage1.size(); ++s) {
+        if (stage1[s].kind == SdGraphSegment::Kind::Concat2D && stage1[s].concat_dim == 1 && stage1[s].input) {
+            concat_dim1_by_in[stage1[s].input].push_back(s);
+        }
+    }
     auto find_concat_dim1_chain = [&](const std::vector<const ggml_tensor*>& branch_outs,
                                       std::vector<size_t>& out_cat_segs,
                                       const ggml_tensor*& out_final) -> bool {
@@ -3023,14 +3120,13 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         for (size_t b = 1; b < branch_outs.size(); ++b) {
             if (use_count(branch_outs[b]) != 1) return false;
             size_t found = stage1.size();
-            for (size_t s = 0; s < stage1.size(); ++s) {
-                if (s1_merged[s] || stage1[s].kind != SdGraphSegment::Kind::Concat2D ||
-                    stage1[s].concat_dim != 1) {
-                    continue;
-                }
-                if (stage1[s].input == cur && stage1[s].concat_b == branch_outs[b]) {
-                    found = s;
-                    break;
+            auto cit = concat_dim1_by_in.find(cur);
+            if (cit != concat_dim1_by_in.end()) {
+                for (size_t s : cit->second) {
+                    if (!s1_merged[s] && stage1[s].concat_b == branch_outs[b]) {
+                        found = s;
+                        break;
+                    }
                 }
             }
             if (found == stage1.size()) return false;
@@ -3205,17 +3301,26 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     auto seg_has_post_gres = [](SdGraphSegment::Kind k) noexcept {
         return k == SdGraphSegment::Kind::FusedLinearGatedRes;
     };
+    std::unordered_map<const ggml_tensor*, std::vector<size_t>> lin_by_weight;
+    lin_by_weight.reserve(stage1.size());
     for (size_t a = 0; a < stage1.size(); ++a) {
-        if (s1_merged[a] || !is_batchable_linear(stage1[a].kind)) continue;
+        if (!s1_merged[a] && is_batchable_linear(stage1[a].kind) && stage1[a].weight) {
+            lin_by_weight[stage1[a].weight].push_back(a);
+        }
+    }
+    for (size_t a = 0; a < stage1.size(); ++a) {
+        if (s1_merged[a] || !is_batchable_linear(stage1[a].kind) || !stage1[a].weight) continue;
         const auto& sa = stage1[a];
+        const auto& w_cands = lin_by_weight[sa.weight];
+        if (w_cands.size() < 2u) continue;
         const bool a_glu = seg_has_glu(sa.kind);
         const bool a_pgr = seg_has_post_gres(sa.kind);
         const SdGraphSegment* adaln_ref = seg_has_adaln(sa.kind) ? &sa : nullptr;
         std::vector<size_t> grp{a};
-        for (size_t b = a + 1; b < stage1.size(); ++b) {
-            if (s1_merged[b] || !is_batchable_linear(stage1[b].kind)) continue;
+        for (size_t b : w_cands) {
+            if (b <= a || s1_merged[b]) continue;
             const auto& sb = stage1[b];
-            if (sb.weight != sa.weight || sb.bias != sa.bias) continue;
+            if (sb.bias != sa.bias) continue;
             if (seg_has_glu(sb.kind) != a_glu || seg_has_post_gres(sb.kind) != a_pgr) continue;
             if (a_glu && (sb.glu_act != sa.glu_act || sb.glu_swapped != sa.glu_swapped)) continue;
             if (seg_has_adaln(sb.kind)) {
@@ -3542,8 +3647,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         out_chunk = static_cast<uint32_t>(idx);
         return true;
     };
-    // Pre-index Concat2D and DirectCopy4D(cpy) by their primary source base tensor so Pass 3d
-    // runs in O(N) rather than O(N^2) on 10k-node graphs.
+    // Pre-index Concat2D, DirectCopy4D(cpy), and memory-reading nodes by root base tensor
+    // so Pass 3d runs in O(N) rather than O(N^2) on 10k-node graphs.
     std::unordered_map<const ggml_tensor*, std::vector<size_t>> concat_by_a_base;
     std::unordered_map<const ggml_tensor*, std::vector<size_t>> cpy_by_src_base;
     for (size_t si = 0; si < stage1.size(); ++si) {
@@ -3556,6 +3661,26 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             if (sg.copy_src_4d.base) cpy_by_src_base[sg.copy_src_4d.base].push_back(si);
         }
     }
+    struct BaseReader { int node_idx; const ggml_tensor* src; };
+    std::unordered_map<const ggml_tensor*, std::vector<BaseReader>> readers_by_base;
+    if (!cpy_by_src_base.empty()) {
+        for (int ni = 0; ni < n_nodes; ++ni) {
+            const ggml_tensor* nd = ggml_graph_node(cgraph, ni);
+            if (nd->op == GGML_OP_VIEW || nd->op == GGML_OP_RESHAPE ||
+                nd->op == GGML_OP_PERMUTE || nd->op == GGML_OP_NONE) continue;
+            for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                if (!nd->src[s]) continue;
+                const ggml_tensor* rb = nd->src[s];
+                while (rb->view_src) rb = rb->view_src;
+                if (rb->buffer && !ggml_backend_buffer_is_host(rb->buffer) &&
+                    !is_static_weight_buf(rb->buffer)) {
+                    readers_by_base[rb].push_back(BaseReader{ni, nd->src[s]});
+                }
+            }
+        }
+    }
+    std::vector<uint32_t> ao_stamp(static_cast<size_t>(n_nodes), 0u);
+    uint32_t cur_ao_stamp = 0u;
     for (size_t s_gr_mlp = 0; s_gr_mlp < stage1.size(); ++s_gr_mlp) {
         if (s1_merged[s_gr_mlp]) continue;
         const auto& gr_mlp = stage1[s_gr_mlp];
@@ -4197,11 +4322,16 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         for (size_t sid : trailing_seg_ids) append_owned_sorted(all_owned, stage1[sid].owned_nodes);
         // Iteratively absorb any internal zero-op VIEW/PERMUTE/RESHAPE bridge nodes whose consumers
         // all live inside `all_owned` (e.g., shared `v_heads` feeding both `v_total` and trailing `att_cache` CPY).
+        if (++cur_ao_stamp == 0u) {
+            std::fill(ao_stamp.begin(), ao_stamp.end(), 0u);
+            cur_ao_stamp = 1u;
+        }
+        const uint32_t ao_mark = cur_ao_stamp;
         {
-            std::unordered_set<int> ao_set(all_owned.begin(), all_owned.end());
+            for (int oi : all_owned) ao_stamp[static_cast<size_t>(oi)] = ao_mark;
             const int out_idx = idx_of[gr_mlp.output];
             std::function<bool(int, int, std::vector<int>&)> can_absorb = [&](int ni, int depth, std::vector<int>& chain) -> bool {
-                if (ao_set.count(ni)) return true;
+                if (ao_stamp[static_cast<size_t>(ni)] == ao_mark) return true;
                 if (depth > 8) return false;
                 const ggml_tensor* nd = ggml_graph_node(cgraph, ni);
                 if (nd->op != GGML_OP_VIEW && nd->op != GGML_OP_PERMUTE && nd->op != GGML_OP_RESHAPE) return false;
@@ -4223,11 +4353,15 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                     auto cit = consumers.find(on);
                     if (cit == consumers.end()) continue;
                     for (int ci : cit->second) {
-                        if (ao_set.count(ci)) continue;
+                        if (ao_stamp[static_cast<size_t>(ci)] == ao_mark) continue;
                         std::vector<int> chain;
                         if (can_absorb(ci, 0, chain)) {
                             for (int x : chain) {
-                                if (ao_set.insert(x).second) { all_owned.push_back(x); added = true; }
+                                if (ao_stamp[static_cast<size_t>(x)] != ao_mark) {
+                                    ao_stamp[static_cast<size_t>(x)] = ao_mark;
+                                    all_owned.push_back(x);
+                                    added = true;
+                                }
                             }
                         }
                     }
@@ -4244,7 +4378,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 const ggml_tensor* on = ggml_graph_node(cgraph, oi);
                 if (auto cit = consumers.find(on); cit != consumers.end()) {
                     for (int ci : cit->second) {
-                        if (!ao_set.count(ci)) { leaks = true; break; }
+                        if (ao_stamp[static_cast<size_t>(ci)] != ao_mark) { leaks = true; break; }
                     }
                 }
                 if (leaks) break;
@@ -4256,9 +4390,15 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         // Also ensure no node between gr_mlp.last_node_idx and trailing CPY reads the destination ION slice!
         const int exec_idx = gr_mlp.last_node_idx;
         if (!trailing_seg_ids.empty()) {
-            std::unordered_set<const ggml_tensor*> written_bases;
-            for (const auto& aw : att_writes) written_bases.insert(aw.dst.base);
-            if (has_cnn_write) written_bases.insert(cnn_dst.base);
+            std::vector<const ggml_tensor*> written_bases;
+            written_bases.reserve(att_writes.size() + 1u);
+            auto add_wb = [&](const ggml_tensor* b) {
+                if (b && std::find(written_bases.begin(), written_bases.end(), b) == written_bases.end()) {
+                    written_bases.push_back(b);
+                }
+            };
+            for (const auto& aw : att_writes) add_wb(aw.dst.base);
+            if (has_cnn_write) add_wb(cnn_dst.base);
             bool dst_hazard = false;
             int max_trail_idx = exec_idx;
             for (size_t sid : trailing_seg_ids) {
@@ -4315,24 +4455,23 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 }
                 return false;
             };
-            std::unordered_set<int> ao_set(all_owned.begin(), all_owned.end());
-            for (int ni = exec_idx + 1; ni < max_trail_idx && !dst_hazard; ++ni) {
-                if (ao_set.count(ni)) continue;
-                const ggml_tensor* nd = ggml_graph_node(cgraph, ni);
-                // Pure metadata ops (VIEW/RESHAPE/PERMUTE/NONE) do not read memory; check actual readers.
-                if (nd->op == GGML_OP_VIEW || nd->op == GGML_OP_RESHAPE ||
-                    nd->op == GGML_OP_PERMUTE || nd->op == GGML_OP_NONE) continue;
-                for (int s = 0; s < GGML_MAX_SRC; ++s) {
-                    if (!nd->src[s]) continue;
-                    const ggml_tensor* rb = nd->src[s];
-                    while (rb->view_src) rb = rb->view_src;
-                    if (!written_bases.count(rb)) continue;
+            for (const ggml_tensor* wb : written_bases) {
+                auto rit = readers_by_base.find(wb);
+                if (rit == readers_by_base.end()) continue;
+                const auto& rlist = rit->second;
+                auto it = std::upper_bound(rlist.begin(), rlist.end(), exec_idx,
+                                           [](int v, const BaseReader& r) { return v < r.node_idx; });
+                for (; it != rlist.end() && it->node_idx < max_trail_idx && !dst_hazard; ++it) {
+                    if (ao_stamp[static_cast<size_t>(it->node_idx)] == ao_mark) continue;
                     for (const auto& aw : att_writes) {
-                        if (check_dst_overlap(aw.dst, nd->src[s])) { dst_hazard = true; break; }
+                        if (aw.dst.base == wb && check_dst_overlap(aw.dst, it->src)) { dst_hazard = true; break; }
                     }
-                    if (!dst_hazard && has_cnn_write && check_dst_overlap(cnn_dst, nd->src[s])) dst_hazard = true;
-                    if (dst_hazard) break;
+                    if (!dst_hazard && has_cnn_write && cnn_dst.base == wb &&
+                        check_dst_overlap(cnn_dst, it->src)) {
+                        dst_hazard = true;
+                    }
                 }
+                if (dst_hazard) break;
             }
             if (dst_hazard) continue;
         }

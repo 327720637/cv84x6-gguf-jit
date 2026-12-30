@@ -215,16 +215,19 @@ struct SdGraphSegment {
     bool batch_concat_out = false;             // True when BatchedLinear2D/BatchedMlpBlock absorbs trailing Concat(dim=1)
     std::vector<BatchBranchSpec> batch_items;
 
-    // LayoutTransform2D (NCHW <-> NHWC, or 2D strided slice copy when lt_strided_copy=true)
+    // LayoutTransform2D (NCHW <-> NHWC, 2D strided slice copy, PadReflect1D, or AvgPool1D)
     uint32_t lt_n = 1;
     uint32_t lt_c = 0;
     uint32_t lt_h = 0;
     uint32_t lt_w = 0;
     bool lt_nchw_to_nhwc = true;
     bool lt_strided_copy = false;
+    bool lt_pad_reflect = false;
+    bool lt_avg_pool_1d = false;
+    bool lt_cpy_to_dst = false;
     uint64_t lt_src_elem_off = 0;
 
-    // Elementwise2D (Add / Mul / Sub / Scale / Unary)
+    // Elementwise2D (Add / Mul / Sub / Scale / Unary / Ext)
     enum class ElemKind : uint8_t {
         Add = 0,
         Mul = 1,
@@ -234,6 +237,11 @@ struct SdGraphSegment {
         LeakyRelu = 5,
         Elu = 6,
         Sub = 7,
+        Clamp = 8,
+        Exp = 9,
+        Abs = 10,
+        Neg = 11,
+        Relu = 12,
     };
     ElemKind elem_kind = ElemKind::Add;
     const ggml_tensor* elem_b = nullptr;
@@ -246,6 +254,8 @@ struct SdGraphSegment {
     bool elem_scale_sigmoid = false;      // Apply sigmoid(in) before scale/bias (ElemKind::Scale)
     float elem_scale = 1.0f;
     float elem_bias = 0.0f;
+    float elem_clamp_min = 0.0f;
+    float elem_clamp_max = 0.0f;
     UnaryActKind elem_unary = UnaryActKind::Silu;
     uint32_t elem_a_stride = 0;           // >0 when input is a 2D strided VIEW of base
     uint64_t elem_a_elem_off = 0;
@@ -299,6 +309,11 @@ struct SdGraphSegment {
     bool conv1d_input_nlc = false;
     bool conv1d_output_nlc = false;
     bool conv1d_pre_snake = false; // Fuse preceding Snake1D (+ optional strided view) into AudioConv1D launch
+    const ggml_tensor* conv1d_residual = nullptr; // Fuse trailing residual ADD (+ optional strided view) into AudioConv1D launch
+    Strided4dViewSpec conv1d_res_4d;
+    bool conv1d_has_post_elem = false; // Fuse trailing ELU / LeakyRelu into AudioConv1D launch
+    ElemKind conv1d_post_elem = ElemKind::Elu;
+    float conv1d_post_elem_param = 0.0f;
     uint32_t ct1d_stride = 1;
     uint32_t ct1d_crop_left = 0;
     uint32_t ct1d_crop_right = 0;

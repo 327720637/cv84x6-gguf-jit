@@ -20,6 +20,13 @@ void download_bf16_from_ion(IonBuffer& ion, uint64_t off, float* dst, size_t n, 
 void upload_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap);
 void stage_tensor_as_bf16(IonBuffer& ion, uint64_t off, const ggml_tensor* src, size_t n, bool mmap);
 void download_bf16_to_tensor(IonBuffer& ion, uint64_t off, const ggml_tensor* dst, size_t n, bool mmap);
+void emit_sd_ext_unary_4core(MultiCoreCmdBuffer& cmd_buf,
+                             uint32_t M, uint32_t N,
+                             uint8_t tag_in, uint64_t off_in,
+                             uint8_t tag_out, uint64_t off_out,
+                             SdGraphSegment::ElemKind kind,
+                             float param,
+                             float param2 = 0.0f);
 
 struct SegmentRun {
     BackendContext& ctx;

@@ -883,6 +883,39 @@ uint32_t emit_concat_dim0_4core(MultiCoreCmdBuffer& cmd_buf, const ConcatDim0Con
 uint32_t emit_strided_copy_2d_4core(MultiCoreCmdBuffer& cmd_buf, const StridedCopy2dConfig& cfg);
 uint32_t emit_strided_copy_4d_4core(MultiCoreCmdBuffer& cmd_buf, const StridedCopy4dConfig& cfg);
 uint32_t emit_cast_strided_4d_4core(MultiCoreCmdBuffer& cmd_buf, const CastStrided4dConfig& cfg);
+
+struct PadReflect1dConfig {
+    uint32_t rows = 1;
+    uint32_t L_in = 1;
+    uint32_t pad_left = 0;
+    uint32_t pad_right = 0;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+struct AvgPool1dConfig {
+    uint32_t C = 1;
+    uint32_t L_in = 1;
+    uint32_t kernel = 1;
+    uint32_t stride = 1;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 8;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_pad_reflect_1d_4core(MultiCoreCmdBuffer& cmd_buf, const PadReflect1dConfig& cfg);
+uint32_t emit_avg_pool_1d_4core(MultiCoreCmdBuffer& cmd_buf, const AvgPool1dConfig& cfg);
 struct RelPosBdPrepConfig {
     uint32_t S_q = 0;
     uint32_t S_kv = 0;

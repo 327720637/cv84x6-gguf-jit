@@ -1140,6 +1140,213 @@ TEST_CASE(causal_zero_pad_concat_snake_conv1d_upsample_repeat_parity) {
     ASSERT_TRUE(max_e <= 0.05f);
 }
 
+TEST_CASE(pad_reflect_1d_avg_pool_1d_transpose_cpy_ext_unary_parity) {
+    // Pure-topological parity test covering:
+    //   1) GGML_OP_PAD_REFLECT_1D (asymmetric & symmetric mirror pad)
+    //   2) GGML_OP_TRANSPOSE -> CONT and GGML_OP_PERMUTE(1,0,2,3) -> CPY
+    //   3) GGML_OP_POOL_1D (GGML_OP_POOL_AVG, k=5, s=5, p=0)
+    //   4) Extended unary ops (RELU, CLAMP, EXP, ABS, NEG)
+    //   5) Broadcast GGML_OP_REPEAT via 4D strided copy (src_hstride=0)
+    constexpr int T = 50, C = 32;
+
+    auto run_once = [&](bool use_npu) -> std::vector<float> {
+        XorShift rng;
+        std::vector<uint8_t> wmeta(64 * ggml_tensor_overhead());
+        std::vector<uint8_t> gmeta(1024 * ggml_tensor_overhead() + ggml_graph_overhead_custom(1024, false));
+        ggml_context* ctx_w = ggml_init({wmeta.size(), wmeta.data(), true});
+        ggml_context* ctx_g = ggml_init({gmeta.size(), gmeta.data(), true});
+
+        // Static linear weight so the graph is classified as a 2D/audio graph
+        ggml_tensor* w_lin = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, C, C);
+        std::vector<TensorInit> w_inits = {
+            make_init(w_lin, rand_f32(rng, static_cast<size_t>(C * C), -0.15f, 0.15f))
+        };
+
+        ggml_tensor* x_in = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, T, C);
+        ggml_tensor* b_in = ggml_new_tensor_4d(ctx_g, GGML_TYPE_F32, 10, 1, C, 1);
+        std::vector<TensorInit> g_inits = {
+            make_init(x_in, rand_f32(rng, static_cast<size_t>(T * C), -1.0f, 1.0f)),
+            make_init(b_in, rand_f32(rng, static_cast<size_t>(10 * C), -0.3f, 0.3f))
+        };
+
+        // 1. PAD_REFLECT_1D [50, 32] -> [66, 32] -> slice back to [50, 32]
+        ggml_tensor* pr = ggml_pad_reflect_1d(ctx_g, x_in, 8, 8);
+        ggml_tensor* pr_sl = ggml_cont(ctx_g, ggml_view_2d(ctx_g, pr, T, C, pr->nb[1], 8 * sizeof(float)));
+        // 2. TRANSPOSE -> CONT ([32, 50]) -> Linear -> RELU -> CLAMP -> EXP -> ABS -> NEG
+        ggml_tensor* tr = ggml_cont(ctx_g, ggml_transpose(ctx_g, pr_sl));
+        ggml_tensor* h = ggml_mul_mat(ctx_g, w_lin, tr);
+        h = ggml_relu(ctx_g, h);
+        h = ggml_clamp(ctx_g, h, 0.0f, 0.8f);
+        h = ggml_exp(ctx_g, h);
+        h = ggml_abs(ctx_g, ggml_neg(ctx_g, h));
+        // 3. PERMUTE(1,0,2,3) -> CPY -> POOL_1D(AVG, k=5, s=5) -> PERMUTE(1,0,2,3) -> CPY ([32, 10])
+        ggml_tensor* p1 = ggml_cpy(ctx_g, ggml_permute(ctx_g, h, 1, 0, 2, 3),
+                                   ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, h->ne[1], h->ne[0]));
+        ggml_tensor* pl = ggml_pool_1d(ctx_g, p1, GGML_OP_POOL_AVG, 5, 5, 0);
+        ggml_tensor* p2 = ggml_cpy(ctx_g, ggml_permute(ctx_g, pl, 1, 0, 2, 3),
+                                   ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, pl->ne[1], pl->ne[0]));
+        // 4. Broadcast REPEAT_4D ([10, 1, 32, 1] -> [10, 16, 32, 1]) + combine with pooled output
+        ggml_tensor* rep = ggml_repeat_4d(ctx_g, b_in, 10, 16, C, 1);
+        ggml_tensor* rep_sl = ggml_cont(ctx_g, ggml_view_2d(ctx_g, rep, 10, C, rep->nb[2], 0));
+        ggml_tensor* rep_t = ggml_cont(ctx_g, ggml_transpose(ctx_g, rep_sl));
+        ggml_tensor* out = ggml_add(ctx_g, p2, rep_t);
+
+        ggml_backend_t be = use_npu ? ggml_backend_dev_init(load_cv84x6_dev(), nullptr) : ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr);
+        if (!use_npu) ggml_backend_cpu_set_n_threads(be, 1);
+        auto out_v = exec_graph_on_backend(be, ctx_w, ctx_g, out, w_inits, g_inits);
+        ggml_backend_free(be);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+        return out_v;
+    };
+
+    auto ref = run_once(false);
+    auto got = run_once(true);
+    float max_e = 0.0f;
+    double cos = cosine_sim(ref, got, max_e);
+    ASSERT_TRUE(cos >= 0.999);
+    ASSERT_TRUE(max_e <= 0.05f);
+}
+
+TEST_CASE(audio_conv1d_fused_residual_and_post_act_parity) {
+    // Pure-topological parity test covering fused [Snake1D ->] AudioConv1D [-> ResidualAdd(strided) | ELU | LeakyRelu].
+    constexpr int T = 40, C = 32;
+
+    auto run_once = [&](bool use_npu) -> std::vector<float> {
+        XorShift rng;
+        std::vector<uint8_t> wmeta(128 * ggml_tensor_overhead());
+        std::vector<uint8_t> gmeta(2048 * ggml_tensor_overhead() + ggml_graph_overhead_custom(2048, false));
+        ggml_context* ctx_w = ggml_init({wmeta.size(), wmeta.data(), true});
+        ggml_context* ctx_g = ggml_init({gmeta.size(), gmeta.data(), true});
+
+        std::vector<TensorInit> w_inits;
+        auto add_w = [&](int64_t k, int64_t ic, int64_t oc) {
+            ggml_tensor* t = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, k, ic, oc);
+            w_inits.push_back(make_init(t, rand_f32(rng, static_cast<size_t>(k * ic * oc), -0.12f, 0.12f)));
+            return t;
+        };
+        auto add_1d = [&](int64_t n, float lo, float hi) {
+            ggml_tensor* t = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, n);
+            w_inits.push_back(make_init(t, rand_f32(rng, static_cast<size_t>(n), lo, hi)));
+            return t;
+        };
+
+        ggml_tensor* w1 = add_w(3, C, C); ggml_tensor* b1 = add_1d(C, -0.05f, 0.05f);
+        ggml_tensor* w2 = add_w(3, C, C); ggml_tensor* b2 = add_1d(C, -0.05f, 0.05f);
+        ggml_tensor* w3 = add_w(3, C, C); ggml_tensor* b3 = add_1d(C, -0.05f, 0.05f);
+        ggml_tensor* alpha = add_1d(C, 0.5f, 1.3f);
+
+        ggml_tensor* x_in = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, T, C, 1);
+        std::vector<TensorInit> g_inits = {
+            make_init(x_in, rand_f32(rng, static_cast<size_t>(T * C), -0.7f, 0.7f))
+        };
+
+        auto conv1d = [&](ggml_tensor* t, ggml_tensor* w, ggml_tensor* b) {
+            ggml_tensor* col = ggml_im2col(ctx_g, w, t, 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+            ggml_tensor* col2 = ggml_reshape_2d(ctx_g, col, col->ne[0], col->ne[1]);
+            ggml_tensor* w2d = ggml_reshape_2d(ctx_g, w, w->ne[0] * w->ne[1], w->ne[2]);
+            ggml_tensor* mm = ggml_mul_mat(ctx_g, col2, w2d);
+            ggml_tensor* y = ggml_reshape_3d(ctx_g, mm, mm->ne[0], w->ne[2], 1);
+            return ggml_add(ctx_g, y, ggml_reshape_3d(ctx_g, b, 1, b->ne[0], 1));
+        };
+
+        // 1. AudioConv1D -> ELU
+        ggml_tensor* c1 = ggml_elu(ctx_g, conv1d(x_in, w1, b1));
+        // 2. AudioConv1D -> LeakyRelu(0.1f)
+        ggml_tensor* c2 = ggml_leaky_relu(ctx_g, conv1d(c1, w2, b2), 0.1f, false);
+        // 3. Strided time_suffix -> Snake1D -> AudioConv1D -> Residual ADD(strided time_suffix of c2)
+        ggml_tensor* c2_crop = ggml_view_3d(ctx_g, c2, T - 4, C, 1, c2->nb[1], c2->nb[2], 4 * c2->nb[0]);
+        ggml_tensor* a_rep = ggml_repeat(ctx_g, ggml_reshape_3d(ctx_g, alpha, 1, C, 1), c2_crop);
+        ggml_tensor* s = ggml_sin(ctx_g, ggml_mul(ctx_g, c2_crop, a_rep));
+        ggml_tensor* sn = ggml_add(ctx_g, c2_crop, ggml_div(ctx_g, ggml_mul(ctx_g, s, s), ggml_scale_bias(ctx_g, a_rep, 1.0f, 1e-9f)));
+        ggml_tensor* c3 = conv1d(sn, w3, b3);
+        ggml_tensor* out = ggml_add(ctx_g, c3, c2_crop);
+
+        ggml_backend_t be = use_npu ? ggml_backend_dev_init(load_cv84x6_dev(), nullptr) : ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr);
+        if (!use_npu) ggml_backend_cpu_set_n_threads(be, 1);
+        auto out_v = exec_graph_on_backend(be, ctx_w, ctx_g, out, w_inits, g_inits);
+        ggml_backend_free(be);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+        return out_v;
+    };
+
+    auto ref = run_once(false);
+    auto got = run_once(true);
+    float max_e = 0.0f;
+    double cos = cosine_sim(ref, got, max_e);
+    ASSERT_TRUE(cos >= 0.999);
+    ASSERT_TRUE(max_e <= 0.05f);
+}
+
+TEST_CASE(structural_graph_plan_cache_rebind_parity) {
+    // Verifies pointer-independent structural graph plan caching across fresh ggml_contexts
+    // (> 64 nodes) with distinct input/weight buffers and values (no stale pointer reuse).
+    constexpr int T = 36, C = 32, LAYERS = 5;
+
+    auto run_pair = [&](bool use_npu, uint32_t seed) -> std::vector<float> {
+        XorShift rng;
+        rng.s = seed;
+        std::vector<uint8_t> wmeta(256 * ggml_tensor_overhead());
+        std::vector<uint8_t> gmeta(4096 * ggml_tensor_overhead() + ggml_graph_overhead_custom(4096, false));
+        ggml_context* ctx_w = ggml_init({wmeta.size(), wmeta.data(), true});
+        ggml_context* ctx_g = ggml_init({gmeta.size(), gmeta.data(), true});
+
+        std::vector<TensorInit> w_inits;
+        ggml_tensor* x_in = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, T, C, 1);
+        std::vector<TensorInit> g_inits = {
+            make_init(x_in, rand_f32(rng, static_cast<size_t>(T * C), -0.5f, 0.5f))
+        };
+
+        ggml_tensor* cur = x_in;
+        for (int l = 0; l < LAYERS; ++l) {
+            ggml_tensor* w = ggml_new_tensor_3d(ctx_w, GGML_TYPE_F32, 3, C, C);
+            ggml_tensor* b = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, C);
+            ggml_tensor* al = ggml_new_tensor_1d(ctx_w, GGML_TYPE_F32, C);
+            w_inits.push_back(make_init(w, rand_f32(rng, static_cast<size_t>(3 * C * C), -0.1f, 0.1f)));
+            w_inits.push_back(make_init(b, rand_f32(rng, static_cast<size_t>(C), -0.05f, 0.05f)));
+            w_inits.push_back(make_init(al, rand_f32(rng, static_cast<size_t>(C), 0.6f, 1.2f)));
+
+            ggml_tensor* a_rep = ggml_repeat(ctx_g, ggml_reshape_3d(ctx_g, al, 1, C, 1), cur);
+            ggml_tensor* s = ggml_sin(ctx_g, ggml_mul(ctx_g, cur, a_rep));
+            ggml_tensor* sn = ggml_add(ctx_g, cur, ggml_div(ctx_g, ggml_mul(ctx_g, s, s), ggml_scale_bias(ctx_g, a_rep, 1.0f, 1e-9f)));
+            ggml_tensor* col = ggml_im2col(ctx_g, w, sn, 1, 0, 1, 0, 1, 0, false, GGML_TYPE_F32);
+            ggml_tensor* col2 = ggml_reshape_2d(ctx_g, col, col->ne[0], col->ne[1]);
+            ggml_tensor* w2d = ggml_reshape_2d(ctx_g, w, w->ne[0] * w->ne[1], w->ne[2]);
+            ggml_tensor* mm = ggml_mul_mat(ctx_g, col2, w2d);
+            ggml_tensor* y = ggml_add(ctx_g, ggml_reshape_3d(ctx_g, mm, mm->ne[0], w->ne[2], 1),
+                                      ggml_reshape_3d(ctx_g, b, 1, C, 1));
+            cur = ggml_add(ctx_g, y, cur);
+        }
+
+        ggml_backend_t be = use_npu ? ggml_backend_dev_init(load_cv84x6_dev(), nullptr) : ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr);
+        if (!use_npu) ggml_backend_cpu_set_n_threads(be, 1);
+        auto out_v = exec_graph_on_backend(be, ctx_w, ctx_g, cur, w_inits, g_inits);
+        ggml_backend_free(be);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+        return out_v;
+    };
+
+    // Run 1 populates the structural graph plan cache; Run 2 hits & rebinds to fresh context/buffers!
+    auto ref1 = run_pair(false, 0x11112222u);
+    auto got1 = run_pair(true,  0x11112222u);
+    auto ref2 = run_pair(false, 0x33334444u);
+    auto got2 = run_pair(true,  0x33334444u);
+
+    float me1 = 0.0f, me2 = 0.0f;
+    ASSERT_TRUE(cosine_sim(ref1, got1, me1) >= 0.999);
+    ASSERT_TRUE(cosine_sim(ref2, got2, me2) >= 0.999);
+    ASSERT_TRUE(me1 <= 0.05f);
+    ASSERT_TRUE(me2 <= 0.05f);
+    // Confirm the two distinct runs actually produced distinct outputs (no stale buffer read)
+    float me_cross = 0.0f;
+    ASSERT_TRUE(cosine_sim(got1, got2, me_cross) < 0.95);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path/to/libggml-cv84x6.so>\n", argv[0]);

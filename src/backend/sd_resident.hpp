@@ -140,6 +140,8 @@ private:
     ggml_cgraph* cgraph_ = nullptr;
     bool mmap_ = true;
     int cur_node_idx_ = 0;
+    int last_reclaim_idx_ = -1;
+    bool has_aliased_slots_ = false;
 
     std::unordered_map<const ggml_tensor*, int> last_use_;
     std::unordered_map<const ggml_tensor*, uint8_t> is_sink_;

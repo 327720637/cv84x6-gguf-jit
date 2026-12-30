@@ -92,12 +92,15 @@ void sd_ar_cast(CoreCmdStream& st, TiuPrec dst_prec, TiuPrec src_prec, uint32_t 
     st.emit_ar(a);
 }
 
+} // namespace
+
 void emit_sd_ext_unary_4core(MultiCoreCmdBuffer& cmd_buf,
                              uint32_t M, uint32_t N,
                              uint8_t tag_in, uint64_t off_in,
                              uint8_t tag_out, uint64_t off_out,
                              SdGraphSegment::ElemKind kind,
-                             float param) {
+                             float param,
+                             float param2) {
     const uint32_t num_cores = cmd_buf.num_cores();
     const bool shard_n = ((N % (num_cores * 16u)) == 0);
     uint32_t c_start[kCoreNum] = {0}, c_len[kCoreNum] = {0};
@@ -175,12 +178,25 @@ void emit_sd_ext_unary_4core(MultiCoreCmdBuffer& cmd_buf,
                     sd_ar_const(st, ArEuType::Min, TiuPrec::Fp32, tm, tw, t1, x_f, sd_f32_bits(0.0f));
                     sd_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, t1, t1, sd_f32_bits(param));
                     sd_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, y_f, t0, t1);
-                } else { // Elu: max(x, 0) + (exp(min(x, 0)) - 1)
+                } else if (kind == SdGraphSegment::ElemKind::Elu) {
+                    // Elu: max(x, 0) + (exp(min(x, 0)) - 1)
                     sd_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tm, tw, t4, x_f, sd_f32_bits(0.0f));
                     sd_ar_const(st, ArEuType::Min, TiuPrec::Fp32, tm, tw, t3, x_f, sd_f32_bits(0.0f));
                     emit_lmem_fp32_exp(st, tm, tw, t3, y_f, t0, t1, t2);
                     sd_ar_const(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, y_f, y_f, sd_f32_bits(-1.0f));
                     sd_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, y_f, y_f, t4);
+                } else if (kind == SdGraphSegment::ElemKind::Clamp) {
+                    sd_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tm, tw, t0, x_f, sd_f32_bits(param));
+                    sd_ar_const(st, ArEuType::Min, TiuPrec::Fp32, tm, tw, y_f, t0, sd_f32_bits(param2));
+                } else if (kind == SdGraphSegment::ElemKind::Exp) {
+                    emit_lmem_fp32_exp(st, tm, tw, x_f, y_f, t0, t1, t2);
+                } else if (kind == SdGraphSegment::ElemKind::Abs) {
+                    sd_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, t0, x_f, sd_f32_bits(-1.0f));
+                    sd_ar_bin(st, ArEuType::Max, TiuPrec::Fp32, tm, tw, y_f, x_f, t0);
+                } else if (kind == SdGraphSegment::ElemKind::Neg) {
+                    sd_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, y_f, x_f, sd_f32_bits(-1.0f));
+                } else { // Relu
+                    sd_ar_const(st, ArEuType::Max, TiuPrec::Fp32, tm, tw, y_f, x_f, sd_f32_bits(0.0f));
                 }
                 sd_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, tw, bf_addr, y_f);
                 st.emit_dma_tensor(sd_l2s_2d(tm, tw, N, DmaFormat::Bf16,
@@ -190,8 +206,6 @@ void emit_sd_ext_unary_4core(MultiCoreCmdBuffer& cmd_buf,
     }
     cmd_buf.emit_all_cores_barrier(0x1A);
 }
-
-} // namespace
 
 bool SegmentRun::multiaxis_rope() {
     const uint32_t D = seg.rope_head_dim;
@@ -554,6 +568,85 @@ bool SegmentRun::glu() {
 }
 
 bool SegmentRun::layout_transform() {
+    if (seg.lt_pad_reflect) {
+        if (seg.lt_h == 0 || seg.lt_w == 0 || seg.pl >= seg.lt_w || seg.pr >= seg.lt_w) return false;
+        const uint32_t L_out = seg.lt_w + seg.pl + seg.pr;
+        if (seg.lt_w > 65535u || L_out > 65535u) return false;
+        uint64_t in_off = 0;
+        size_t in_el = 0;
+        if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
+        const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
+        const size_t out_elems = static_cast<size_t>(seg.lt_h) * L_out;
+        const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
+
+        PadReflect1dConfig cfg;
+        cfg.rows = seg.lt_h;
+        cfg.L_in = seg.lt_w;
+        cfg.pad_left = seg.pl;
+        cfg.pad_right = seg.pr;
+        cfg.tag_in = kTagSdIn;
+        cfg.offset_in = in_rem;
+        cfg.tag_out = kTagSdOut;
+        cfg.offset_out = 0;
+        cfg.emit_end_barrier = true;
+
+        uint64_t pk = hash_mix(0x9AD8EF01ULL, topo_hash);
+        pk = hash_mix(pk, (static_cast<uint64_t>(cfg.rows) << 32) | cfg.L_in);
+        pk = hash_mix(pk, (static_cast<uint64_t>(cfg.pad_left) << 32) |
+                              (static_cast<uint64_t>(cfg.pad_right) << 16) | in_rem);
+        auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+            emit_pad_reflect_1d_4core(cmd, cfg);
+        });
+
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
+        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+        prog.fill_request(req);
+        rt->launch_async(req);
+        ctx.stats.multi_fullnet_launches++;
+        st.stats.npu_layout_calls++;
+        return true;
+    }
+    if (seg.lt_avg_pool_1d) {
+        if (seg.lt_c == 0 || seg.lt_w == 0 || seg.lt_h == 0 || seg.sw == 0 || seg.lt_w < seg.lt_h) return false;
+        const uint32_t L_out = (seg.lt_w - seg.lt_h) / seg.sw + 1u;
+        uint64_t in_off = 0;
+        size_t in_el = 0;
+        if (!pool.ensure_input_bf16(seg.input, in_off, in_el)) return false;
+        const uint64_t in_base = in_off & ~255ULL, in_rem = in_off & 255ULL;
+        const size_t out_elems = static_cast<size_t>(seg.lt_c) * L_out;
+        const uint64_t out_off = pool.alloc_output_bf16(seg.output, out_elems);
+
+        AvgPool1dConfig cfg;
+        cfg.C = seg.lt_c;
+        cfg.L_in = seg.lt_w;
+        cfg.kernel = seg.lt_h;
+        cfg.stride = seg.sw;
+        cfg.tag_in = kTagSdIn;
+        cfg.offset_in = in_rem;
+        cfg.tag_out = kTagSdOut;
+        cfg.offset_out = 0;
+        cfg.emit_end_barrier = true;
+
+        uint64_t pk = hash_mix(0xA690011DULL, topo_hash);
+        pk = hash_mix(pk, (static_cast<uint64_t>(cfg.C) << 32) | cfg.L_in);
+        pk = hash_mix(pk, (static_cast<uint64_t>(cfg.kernel) << 32) |
+                              (static_cast<uint64_t>(cfg.stride) << 16) | in_rem);
+        auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
+            emit_avg_pool_1d_4core(cmd, cfg);
+        });
+
+        MultiFullnetRequest& req = ctx.launch_req;
+        req.reset_keep_capacity();
+        req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
+        req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
+        prog.fill_request(req);
+        rt->launch_async(req);
+        ctx.stats.multi_fullnet_launches++;
+        st.stats.npu_layout_calls++;
+        return true;
+    }
     if (seg.lt_strided_copy) {
         if (seg.lt_h == 0 || seg.lt_w == 0 || seg.lt_c < seg.lt_w) return false;
         uint64_t in_off = 0;
@@ -776,16 +869,24 @@ bool SegmentRun::elementwise() {
 
     if (seg.elem_kind == SdGraphSegment::ElemKind::Mish ||
         seg.elem_kind == SdGraphSegment::ElemKind::LeakyRelu ||
-        seg.elem_kind == SdGraphSegment::ElemKind::Elu) {
-        uint32_t pb = 0;
-        std::memcpy(&pb, &seg.elem_scale, 4);
+        seg.elem_kind == SdGraphSegment::ElemKind::Elu ||
+        seg.elem_kind == SdGraphSegment::ElemKind::Clamp ||
+        seg.elem_kind == SdGraphSegment::ElemKind::Exp ||
+        seg.elem_kind == SdGraphSegment::ElemKind::Abs ||
+        seg.elem_kind == SdGraphSegment::ElemKind::Neg ||
+        seg.elem_kind == SdGraphSegment::ElemKind::Relu) {
+        const float p1 = (seg.elem_kind == SdGraphSegment::ElemKind::Clamp) ? seg.elem_clamp_min : seg.elem_scale;
+        const float p2 = (seg.elem_kind == SdGraphSegment::ElemKind::Clamp) ? seg.elem_clamp_max : 0.0f;
+        uint32_t pb1 = 0, pb2 = 0;
+        std::memcpy(&pb1, &p1, 4);
+        std::memcpy(&pb2, &p2, 4);
         uint64_t pk = hash_mix(0xE0A20029ULL, topo_hash);
         pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | N);
-        pk = hash_mix(pk, (static_cast<uint64_t>(seg.elem_kind) << 32) | pb);
-        pk = hash_mix(pk, a_rem);
+        pk = hash_mix(pk, (static_cast<uint64_t>(seg.elem_kind) << 32) | pb1);
+        pk = hash_mix(pk, (static_cast<uint64_t>(pb2) << 16) | a_rem);
         auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
             emit_sd_ext_unary_4core(cmd, M, N, kTagSdIn, a_rem, kTagSdOut, 0,
-                                    seg.elem_kind, seg.elem_scale);
+                                    seg.elem_kind, p1, p2);
         });
         MultiFullnetRequest& req = ctx.launch_req;
         req.reset_keep_capacity();

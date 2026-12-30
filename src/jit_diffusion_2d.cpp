@@ -3705,6 +3705,114 @@ uint32_t emit_cast_strided_4d_4core(MultiCoreCmdBuffer& cmd_buf, const CastStrid
     return 0u;
 }
 
+uint32_t emit_pad_reflect_1d_4core(MultiCoreCmdBuffer& cmd_buf, const PadReflect1dConfig& cfg) {
+    if (cfg.rows == 0 || cfg.L_in == 0 || cfg.pad_left >= cfg.L_in || cfg.pad_right >= cfg.L_in) {
+        throw std::invalid_argument("PadReflect1dConfig: invalid dimensions or pad >= L_in");
+    }
+    const uint32_t L_out = cfg.L_in + cfg.pad_left + cfg.pad_right;
+    if (cfg.L_in > 65535u || L_out > 65535u) {
+        throw std::invalid_argument("PadReflect1dConfig: L_in/L_out exceeds 65535");
+    }
+    const uint32_t num_cores = cmd_buf.num_cores();
+    uint32_t r_start[kCoreNum] = {0}, r_len[kCoreNum] = {0};
+    partition_balanced(cfg.rows, num_cores, r_start, r_len);
+    constexpr uint32_t kMaxH = 32768u;
+
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        if (r_len[c] == 0) continue;
+        auto& st = cmd_buf.core(c);
+        for (uint32_t r = 0; r < r_len[c]; r += kMaxH) {
+            const uint32_t tr = std::min(kMaxH, r_len[c] - r);
+            const uint64_t row_base_in = static_cast<uint64_t>(r_start[c] + r) * cfg.L_in;
+            const uint64_t row_base_out = static_cast<uint64_t>(r_start[c] + r) * L_out;
+            auto emit_slice = [&](uint32_t src_col, uint32_t dst_col, uint32_t w) {
+                DmaTensorDesc d;
+                d.stride_enable = 1;
+                d.src_data_format = DmaFormat::Bf16;
+                d.src_nsize = 1; d.src_csize = 1;
+                d.src_hsize = static_cast<uint16_t>(tr); d.src_wsize = static_cast<uint16_t>(w);
+                d.src_nstride = tr * cfg.L_in; d.src_cstride = tr * cfg.L_in;
+                d.src_hstride = cfg.L_in; d.src_wstride = 1;
+                d.dst_nsize = 1; d.dst_csize = 1;
+                d.dst_hsize = static_cast<uint16_t>(tr); d.dst_wsize = static_cast<uint16_t>(w);
+                d.dst_nstride = tr * L_out; d.dst_cstride = tr * L_out;
+                d.dst_hstride = L_out; d.dst_wstride = 1;
+                d.src_addr = make_tagged_addr(cfg.tag_in, cfg.offset_in + (row_base_in + src_col) * 2ULL);
+                d.dst_addr = make_tagged_addr(cfg.tag_out, cfg.offset_out + (row_base_out + dst_col) * 2ULL);
+                st.emit_dma_tensor(d);
+            };
+            // Center copy
+            emit_slice(0u, cfg.pad_left, cfg.L_in);
+            // Left reflect: dst[j] = src[pad_left - j]
+            for (uint32_t j = 0; j < cfg.pad_left; ++j) {
+                emit_slice(cfg.pad_left - j, j, 1u);
+            }
+            // Right reflect: dst[pad_left + L_in + j] = src[L_in - 2 - j]
+            for (uint32_t j = 0; j < cfg.pad_right; ++j) {
+                emit_slice(cfg.L_in - 2u - j, cfg.pad_left + cfg.L_in + j, 1u);
+            }
+        }
+    }
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+    return 0u;
+}
+
+uint32_t emit_avg_pool_1d_4core(MultiCoreCmdBuffer& cmd_buf, const AvgPool1dConfig& cfg) {
+    if (cfg.C == 0 || cfg.L_in == 0 || cfg.kernel == 0 || cfg.stride == 0 ||
+        cfg.L_in < cfg.kernel || cfg.kernel > 256u) {
+        throw std::invalid_argument("AvgPool1dConfig: invalid dimensions");
+    }
+    const uint32_t L_out = (cfg.L_in - cfg.kernel) / cfg.stride + 1u;
+    const uint32_t num_cores = cmd_buf.num_cores();
+    uint32_t c_start[kCoreNum] = {0}, c_len[kCoreNum] = {0};
+    partition_balanced(cfg.C, num_cores, c_start, c_len);
+    const uint32_t max_c = *std::max_element(c_len, c_len + num_cores);
+
+    const uint32_t tc_cap = std::min<uint32_t>(std::max<uint32_t>(1u, max_c), 64u);
+    uint32_t cur = 0;
+    auto alloc = [&](uint32_t sz) { uint32_t a = cur; cur += align64(sz); return a; };
+    const uint32_t x_bf   = alloc(lmem_tensor_bytes(tc_cap, cfg.kernel, TiuPrec::Bf16));
+    const uint32_t x_f    = alloc(lmem_tensor_bytes(tc_cap, cfg.kernel, TiuPrec::Fp32));
+    const uint32_t sum_f  = alloc(lmem_tensor_bytes(tc_cap, 1u, TiuPrec::Fp32));
+    const uint32_t out_bf = alloc(lmem_tensor_bytes(tc_cap, 1u, TiuPrec::Bf16));
+    if (cur > kLaneSize) {
+        throw std::runtime_error("emit_avg_pool_1d_4core LMEM exceeds 256 KiB/lane");
+    }
+    const uint32_t inv_k_bits = f32_bits(1.0f / static_cast<float>(cfg.kernel));
+
+    for (uint32_t core = 0; core < num_cores; ++core) {
+        if (c_len[core] == 0) continue;
+        auto& st = cmd_buf.core(core);
+        for (uint32_t lc = 0; lc < c_len[core]; lc += tc_cap) {
+            const uint32_t tc = std::min(tc_cap, c_len[core] - lc);
+            const uint32_t c0 = c_start[core] + lc;
+            for (uint32_t o = 0; o < L_out; ++o) {
+                const uint64_t in_off = (static_cast<uint64_t>(c0) * cfg.L_in +
+                                         static_cast<uint64_t>(o) * cfg.stride) * 2ULL;
+                const uint64_t out_off = (static_cast<uint64_t>(c0) * L_out + o) * 2ULL;
+                st.emit_dma_tensor(make_s2l_2d(tc, cfg.kernel, cfg.L_in, DmaFormat::Bf16,
+                                               cfg.tag_in, cfg.offset_in + in_off, x_bf));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tc, cfg.kernel, x_f, x_bf);
+                if (cfg.kernel == 1u) {
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tc, 1u, out_bf, x_f);
+                } else {
+                    emit_reduce_w(st, ReduceEuType::Sum, TiuPrec::Fp32, tc, cfg.kernel, sum_f, x_f);
+                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tc, 1u, sum_f, sum_f, inv_k_bits);
+                    emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tc, 1u, out_bf, sum_f);
+                }
+                st.emit_dma_tensor(make_l2s_2d(tc, 1u, L_out, DmaFormat::Bf16,
+                                               out_bf, cfg.tag_out, cfg.offset_out + out_off));
+            }
+        }
+    }
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+    return cur;
+}
+
 uint32_t emit_relpos_bd_prep_4core(MultiCoreCmdBuffer& cmd_buf, const RelPosBdPrepConfig& cfg) {
     if (cfg.S_q == 0 || cfg.S_kv == 0 || cfg.Tp == 0 || cfg.S_pad < cfg.S_kv ||
         cfg.n_heads == 0 || cfg.head_dim == 0 || (cfg.head_dim % 8u) != 0 || cfg.head_dim > 256u) {

@@ -40,24 +40,30 @@ ResidentBf16Pool::ResidentBf16Pool(BareRuntime& rt, SdRuntimeState& st, ggml_cgr
         // while pre-sizing full diffusion graphs (n_nodes >= 64) from exact liveness peak to
         // eliminate mid-graph resident_ion reallocation + D2D copy + cache invalidation overhead.
         if (n_nodes >= 64 && !segs.empty()) {
-            struct LiveSpan { int start; int end; size_t bytes; };
-            std::vector<LiveSpan> spans;
-            spans.reserve(segs.size());
+            struct LiveEvent { int pos; int8_t delta_sign; size_t bytes; };
+            std::vector<LiveEvent> events;
+            events.reserve(segs.size() * 2u);
             for (const auto& s : segs) {
                 if (!s.output) continue;
                 const size_t b = align_up_sz(static_cast<size_t>(ggml_nelements(s.output)) * 2ULL, 4096u);
                 auto it = last_use_.find(s.output);
                 const int end_idx = (it != last_use_.end()) ? it->second : n_nodes;
-                spans.push_back(LiveSpan{s.last_node_idx, end_idx, b});
+                if (end_idx < s.last_node_idx) continue;
+                events.push_back(LiveEvent{s.last_node_idx, 1, b});
+                events.push_back(LiveEvent{end_idx, -1, b});
             }
-            size_t peak_live = 0;
-            for (const auto& s : segs) {
-                size_t live = 0;
-                const int idx = s.last_node_idx;
-                for (const auto& sp : spans) {
-                    if (sp.start <= idx && sp.end >= idx) live += sp.bytes;
+            std::sort(events.begin(), events.end(), [](const LiveEvent& a, const LiveEvent& b) {
+                if (a.pos != b.pos) return a.pos < b.pos;
+                return a.delta_sign > b.delta_sign; // Add before subtract for inclusive [start, end]
+            });
+            size_t live = 0, peak_live = 0;
+            for (const auto& ev : events) {
+                if (ev.delta_sign > 0) {
+                    live += ev.bytes;
+                    if (live > peak_live) peak_live = live;
+                } else {
+                    live -= ev.bytes;
                 }
-                if (live > peak_live) peak_live = live;
             }
             // Add 25% headroom for fragmentation/aliasing, capped at 2 GiB
             const size_t est = align_up_sz(peak_live + peak_live / 4u + (16ULL << 20), 4096u);
@@ -163,7 +169,8 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
         const ggml_tensor* seg_ins[] = {s.input, s.elem_b, s.concat_b, s.lin_residual, s.gres_residual,
                                         s.adaln_scale, s.adaln_shift, s.gres_gate,
                                         s.attn_q, s.attn_k, s.attn_v,
-                                        s.concat_a_4d.base, s.concat_b_4d.base, s.copy_src_4d.base};
+                                        s.concat_a_4d.base, s.concat_b_4d.base, s.copy_src_4d.base,
+                                        s.conv1d_residual, s.conv1d_res_4d.base};
         for (const ggml_tensor* t : seg_ins) extend_lu(t, u);
         if (s.cfg_dit) {
             extend_lu(s.cfg_dit->cond_in, u);
@@ -295,12 +302,14 @@ uint64_t ResidentBf16Pool::alloc_aux(size_t bytes) {
 }
 
 void ResidentBf16Pool::reclaim_dead_slots() {
+    if (cur_node_idx_ == last_reclaim_idx_) return;
+    last_reclaim_idx_ = cur_node_idx_;
     for (auto it = by_tensor_.begin(); it != by_tensor_.end(); ) {
         const auto& e = it->second;
         if (!e.is_sink && e.last_use_idx >= 0 && e.last_use_idx < cur_node_idx_) {
             // Never reclaim a parent slot while an alias or batched slice pointing into it is still live!
             bool has_live_child = false;
-            if (e.slot_bytes > 0) {
+            if (has_aliased_slots_ && e.slot_bytes > 0) {
                 const uint64_t lo = e.bf16_off;
                 const uint64_t hi = e.bf16_off + e.slot_bytes;
                 for (const auto& kv : by_tensor_) {
@@ -534,6 +543,7 @@ bool ResidentBf16Pool::try_propagate_alias(const ggml_tensor* node) {
     e.is_alias = true;
     e.is_sink = (is_sink_.find(node) != is_sink_.end());
     by_tensor_[node] = e;
+    has_aliased_slots_ = true;
     st_.stats.resident_aliases++;
     return true;
 }
@@ -668,6 +678,7 @@ uint64_t ResidentBf16Pool::alloc_batched_outputs_bf16(const std::vector<const gg
         e.is_sink = (i == 0) ? (any_sink || is_sink_.find(outs[i]) != is_sink_.end())
                              : (is_sink_.find(outs[i]) != is_sink_.end());
         by_tensor_[outs[i]] = e;
+        if (i > 0) has_aliased_slots_ = true;
         cur_off += static_cast<uint64_t>(elems_per_out[i]) * sizeof(uint16_t);
     }
     return base_off;
