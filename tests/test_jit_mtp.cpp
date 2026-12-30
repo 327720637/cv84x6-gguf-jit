@@ -342,7 +342,9 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
         ggml_tensor* d2t = nullptr;
 
         if (tc.use_d2t) {
-            d2t = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, draft_vocab);
+            // Exercise both SET_ROWS index types, including batched verification.
+            const auto index_type = tc.n_outputs > 1 ? GGML_TYPE_I64 : GGML_TYPE_I32;
+            d2t = ggml_new_tensor_1d(ctx, index_type, draft_vocab);
             ggml_tensor* fill_buf = ggml_fill(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, full_vocab, tc.n_outputs),
                                               -std::numeric_limits<float>::infinity());
             logits = ggml_set_rows(ctx, fill_buf,
@@ -466,6 +468,50 @@ TEST_CASE(match_mtp_graph_and_4core_jit) {
 // ============================================================================
 // 5. Trunk GDN rs_replay Speculative Rollback JIT & h_nextn_dev Capture
 // ============================================================================
+
+TEST_CASE(dense_draft_reduces_only_sharded_projections) {
+    for (uint32_t rows : {1u, 3u, 16u}) {
+        MtpGraphConfig cfg;
+        auto& lc = cfg.layer;
+        lc.M = cfg.prologue.M = rows;
+        lc.hidden_size = cfg.prologue.hidden_size = 1024;
+        lc.n_heads = 8;
+        lc.n_kv_heads = 2;
+        lc.head_dim = 64;
+        lc.rotary_dim = 32;
+        lc.ffn_size = 1536;
+        lc.max_seq = 2048;
+        lc.kv_bucket = 64;
+        lc.use_fused_res_norm = rows != 3;
+        cfg.lm_head_vocab = 4096;
+        cfg.fuse_lm_head = rows == 1;
+        const auto nl = plan_mtp_neuron_layout(rows, lc.hidden_size, lc.ffn_size,
+                                               lc.n_heads, lc.n_kv_heads, lc.head_dim);
+        cfg.prologue.offset_e_in = nl.e_in;
+        cfg.prologue.offset_h_in = nl.h_in;
+        cfg.prologue.offset_eh_concat = nl.eh_concat;
+        lc.neuron = nl.layer_neuron;
+        lc.rope_mask = plan_rope_mask_layout(rows, lc.rotary_dim, lc.kv_bucket);
+        ASSERT_TRUE(!jit_mtp_graph_4core(cfg).has_cdma());
+        cfg.reduce_ffn = true;
+        const auto one = jit_mtp_graph_4core(cfg);
+        ASSERT_TRUE(one.has_cdma());
+        cfg.reduce_attention = true;
+        const auto both = jit_mtp_graph_4core(cfg);
+        // Each finalized CDMA stream contains one chain end.
+        ASSERT_EQ(both.cdma().cmd_count() - 1u, 2u * (one.cdma().cmd_count() - 1u));
+        std::vector<MultiCoreCmdBuffer> parts;
+        const auto head = jit_mtp_graph_4core(cfg, kCoreNum, 0, &parts);
+        ASSERT_EQ(parts.size(), 2u);
+        ASSERT_TRUE(!head.has_cdma() && head.core(0).gdma_cmd_count() > 0u);
+        for (const auto& part : parts) {
+            ASSERT_TRUE(!part.has_cdma() && part.core(0).bdc_cmd_count() > 0u);
+        }
+        cfg.reduce_ffn = false;
+        const auto attn = jit_mtp_graph_4core(cfg);
+        ASSERT_EQ(attn.cdma().cmd_count(), one.cdma().cmd_count());
+    }
+}
 
 TEST_CASE(routed_draft_rows_and_core_groups) {
     for (uint32_t n : {1u, 3u, 8u, 23u, 32u}) {

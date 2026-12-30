@@ -22,6 +22,7 @@ struct LlmPlanExecConfig {
     std::vector<KvWriteRun> fa_kv_write_runs;
     bool fa_causal_suffix = false;
     bool share_recurrent_runs = false;
+    bool state_only_last = false; // final pipeline stage with no requested rows in this chunk
     uint32_t gdn_n_seqs = 1;
     uint64_t gdn_conv_slot_stride = 0;
     uint64_t gdn_rec_slot_stride = 0;

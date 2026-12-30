@@ -1,6 +1,8 @@
+#include "backend/dense_prefill_rows.hpp"
 #include "backend/multi/pp_policy.hpp"
 #include "backend/multi/sharding.hpp"
 #include "backend/multi/tp_plan_cache.hpp"
+#include "backend/multi/tp_prefill.hpp"
 #include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
 
@@ -11,6 +13,52 @@
 #include <vector>
 
 using namespace cv84x6::backend;
+
+TEST_CASE(prefill_selects_only_live_strips_and_retains_output_order) {
+    const std::vector<uint32_t> a{0, 1, 4, 5}, b{2, 3, 6, 7};
+    ASSERT_TRUE(!prefill_output_rows(a, {3, 7}));
+    ASSERT_TRUE(!prefill_output_rows(b, {0, 4}));
+    ASSERT_TRUE(!prefill_output_rows(a, {}));
+    ASSERT_TRUE(prefill_output_rows(a, {5, 7}));
+    ASSERT_TRUE(prefill_output_rows(b, {3, 3}));
+    const std::vector<int32_t> selected{6, 1, 6, 5, 3};
+    const PrefillOutputRows from_a{{1, 1}, {3, 3}};
+    const PrefillOutputRows from_b{{2, 0}, {2, 2}, {1, 4}};
+    PrefillOutputRows rows;
+    ASSERT_TRUE(prefill_output_rows(a, selected, &rows) && rows == from_a);
+    ASSERT_TRUE(prefill_output_rows(b, selected, &rows) && rows == from_b);
+    ASSERT_TRUE(!prefill_output_rows(b, {0, 4}, &rows) && rows.empty());
+}
+
+TEST_CASE(tp_prefill_requires_matching_projection_tiles_on_both_peers) {
+    ggml_tensor down{}, output{}, other{};
+    down.type = output.type = GGML_TYPE_Q4_K;
+    down.ne[0] = 3072;
+    output.ne[0] = 1536;
+    down.ne[1] = output.ne[1] = 4096;
+    other = output;
+    cv84x6::MatchedLlmGraph a;
+    a.hidden_size = 4096;
+    a.layers.resize(2);
+    a.layers[0].is_gdn = true;
+    a.layers[0].gdn_wout = &output;
+    a.layers[1].wo = &output;
+    for (auto& layer : a.layers) layer.w_down = &down;
+    auto b = a;
+    b.layers[1].wo = &other;
+    ASSERT_TRUE(tp_same_projection_tiles(a, b));
+    other.type = GGML_TYPE_Q6_K;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+    other = output;
+    other.ne[0] += 256;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+    b = a;
+    ++b.layers[0].gdn_num_v_heads;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+    b = a;
+    ++b.layers[1].ffn_size;
+    ASSERT_TRUE(!tp_same_projection_tiles(a, b));
+}
 
 TEST_CASE(tp_plan_cache_evicts_before_build_and_recovers_in_fifo_order) {
     TpPlanCache<std::shared_ptr<int>, 2> cache;

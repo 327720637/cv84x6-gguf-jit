@@ -8,13 +8,16 @@
 namespace cv84x6::backend {
 
 CachedMtpPlan MtpRequest::build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, bool fuse_lm_head,
-                                         const std::vector<KvWriteRun>& runs) {
+                                         const std::vector<KvWriteRun>& runs,
+                                         std::vector<detail::StaticProgram>* split) {
     MtpNeuronLayout mnl = plan_mtp_neuron_layout(
         cur_M, m.hidden_size, l.ffn_size, l.n_heads, l.n_kv_heads, l.head_dim, l.attn_output_gate);
     const uint32_t rotary_dim = (l.rope.n_dims > 0) ? static_cast<uint32_t>(l.rope.n_dims) : l.head_dim;
     RopeMaskLayout rlayout = plan_rope_mask_layout(cur_M, rotary_dim, kv_bucket);
 
     MtpGraphConfig gcfg;
+    gcfg.reduce_attention = reduce_attention;
+    gcfg.reduce_ffn = reduce_ffn;
     gcfg.prologue.M = cur_M;
     gcfg.prologue.hidden_size = m.hidden_size;
     gcfg.prologue.enorm_eps = m.enorm_eps;
@@ -139,7 +142,11 @@ CachedMtpPlan MtpRequest::build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, boo
         gcfg.offset_logits = 0;
     }
 
-    MultiCoreCmdBuffer cmd = jit_mtp_graph_4core(gcfg, rt->num_cores(), rt->core_start());
+    std::vector<MultiCoreCmdBuffer> parts;
+    auto cmd = jit_mtp_graph_4core(gcfg, rt->num_cores(), rt->core_start(), split ? &parts : nullptr);
+    for (const auto& part : parts) {
+        split->push_back(detail::StaticProgram::upload(*rt, part, ctx.opt_mmap_ion));
+    }
     CachedMtpPlan plan;
     plan.cmd = detail::StaticProgram::upload(*rt, cmd, ctx.opt_mmap_ion);
     plan.neuron_layout = mnl;

@@ -237,9 +237,21 @@ struct Bf16MatMulConfig {
 Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                                            uint32_t num_cores = kCoreNum);
 
+// Optional two-rank output exchange. Scratch is an unused M*N BF16
+// block in the output tag. If the matmul cannot pipeline its stores,
+// emitted stays false and the caller performs the ordinary reduction.
+struct C2cProjection {
+    uint64_t scratch;
+    uint32_t sequence;
+    bool emitted = false;
+};
+
 // Emit a complete 1/2/4-core dq2 W4/W5/W6/W8 BF16 MatMul into an existing MultiCoreCmdBuffer
 Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const Dq2MatMulConfig& cfg);
+Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
+                                          const Dq2MatMulConfig& cfg,
+                                          C2cProjection* exchange);
 
 // Emit a fused multi-projection shared-input 1/2/4-core quantized MatMul (returns peak LMEM bytes/lane)
 uint32_t emit_dq2_multi_matmul_4core(MultiCoreCmdBuffer& cmd_buf,

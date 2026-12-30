@@ -821,7 +821,8 @@ uint32_t emit_mtp_prologue_4core(MultiCoreCmdBuffer& cmd_buf,
 
 MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
                                        uint32_t num_cores,
-                                       uint32_t core_start) {
+                                       uint32_t core_start,
+                                       std::vector<MultiCoreCmdBuffer>* host_parts) {
     MultiCoreCmdBuffer cmd(num_cores, core_start);
     uint16_t msg = 0x18;
     auto next_msg = [&]() -> uint16_t {
@@ -844,9 +845,32 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
     lc.fuse_input_res_norm = false;
     lc.skip_end_residual = lc.use_fused_res_norm;
 
+    if ((cfg.reduce_attention || cfg.reduce_ffn) && cfg.is_moe) {
+        throw std::invalid_argument("dense projection reduction on routed draft");
+    }
+    uint32_t seq = 0;
+    auto reduce = [&] {
+        if (host_parts) {
+            cmd.finalize();
+            host_parts->push_back(std::move(cmd));
+            cmd = MultiCoreCmdBuffer(num_cores, core_start);
+            msg = 0x18;
+            return;
+        }
+        emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, lc.neuron.proj_tmp, lc.neuron.proj_tmp,
+                                     lc.M * lc.hidden_size, msg, seq, /*skip_start_barrier=*/true);
+    };
+    lc.skip_post_attn_res_norm = cfg.reduce_attention;
     emit_transformer_attn_and_resnorm_4core(cmd, lc, msg);
 
-    if (cfg.is_moe) {
+    if (cfg.reduce_attention || cfg.reduce_ffn) {
+        if (cfg.reduce_attention) reduce();
+        lc.ffn_starts_with_res_norm = cfg.reduce_attention;
+        lc.skip_end_residual = true;
+        emit_transformer_ffn_4core(cmd, lc, msg);
+        if (cfg.reduce_ffn) reduce();
+        lc.skip_end_residual = lc.use_fused_res_norm;
+    } else if (cfg.is_moe) {
         // This emitter includes the second residual. Only RMSNorm remains.
         if (cfg.router.M != lc.M || !cfg.experts.fuse_residual_add) {
             throw std::invalid_argument("invalid routed draft layer");

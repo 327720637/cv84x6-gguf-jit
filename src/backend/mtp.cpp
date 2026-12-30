@@ -1,12 +1,109 @@
 #include "mtp.hpp"
 #include "expert_gather.hpp"
 #include "mtp_request.hpp"
+#include "multi/tp_exec_internal.hpp"
+#include "multi/tp_rank_tensor.hpp"
 #include "sequence.hpp"
 
 #include <algorithm>
 #include <cstring>
 
 namespace cv84x6::backend {
+
+namespace {
+
+MatchedMtpGraph rank_draft(const MatchedMtpGraph& m, size_t rank) {
+    // Use the same views as a target layer, including the physical GQA
+    // and intermediate widths. The shared hidden-row store lives on rank 0.
+    MatchedLlmGraph graph;
+    graph.layers = m.layers;
+    graph.structural_hash = m.structural_hash;
+    const auto local = remap_matched_graph_for_rank(graph, rank, 0, 1, false, 0x4d5450ULL);
+    MatchedMtpGraph part = m;
+    part.layers = local.layers;
+    part.structural_hash = local.structural_hash;
+    auto bind = [](const ggml_tensor*& t, size_t r) {
+        t = remap_tensor_for_rank(t, r);
+        if (t && t->buffer) {
+            auto* buf = find_buffer(t->buffer);
+            if (buf && buf->multi) throw std::runtime_error("unplaced draft tensor: " + std::string(t->name));
+        }
+    };
+    bind(part.enorm_w, rank);
+    bind(part.hnorm_w, rank);
+    bind(part.eh_proj_w, rank);
+    bind(part.eh_proj_b, rank);
+    bind(part.shared_head_norm_w, rank);
+    bind(part.tok_embd_weight, rank);
+    part.h_nextn_src = nextn_store_on_rank_zero(part.h_nextn_src);
+    part.h_nextn_dev = nextn_store_on_rank_zero(part.h_nextn_dev);
+    bind(part.d2t_tensor, 0);
+    if (part.has_lm_head) {
+        bind(part.lm_head_w, rank);
+        bind(part.lm_head_b, rank);
+        part.draft_vocab_size = static_cast<uint32_t>(part.lm_head_w->ne[1]);
+    }
+    return part;
+}
+
+bool split_width(uint32_t full, uint32_t first, uint32_t second) {
+    if (first == full && second == full) return false;
+    if (!first || !second || first + second != full) throw std::invalid_argument("inconsistent draft shards");
+    return true;
+}
+
+ggml_status execute_tp_draft(BackendContext& ctx, const MatchedMtpGraph& m) {
+    if (ctx.dev_ctx->multi_mode != MultiChipMode::Tp || m.layers[0].is_moe ||
+        !ctx.ensure_multi_sub_ctxs() || ctx.multi_sub_ctxs.size() != 2) return GGML_STATUS_FAILED;
+    auto* group = ctx.dev_ctx->ensure_multi_group();
+    if (!group) return GGML_STATUS_FAILED;
+    const bool force_host = force_host_xfer_env();
+    ctx.multi_link.set_force_host_xfer(force_host);
+    const auto g0 = rank_draft(m, 0);
+    const auto g1 = rank_draft(m, 1);
+    const auto& l = m.layers[0];
+    const auto& a = g0.layers[0];
+    const auto& b = g1.layers[0];
+    const bool attn = split_width(l.n_heads, a.n_heads, b.n_heads);
+    const bool ffn = split_width(l.ffn_size, a.ffn_size, b.ffn_size);
+    if (m.has_lm_head && split_width(m.draft_vocab_size, g0.draft_vocab_size, g1.draft_vocab_size)) {
+        const uint32_t align = is_aligned_shardable(m.draft_vocab_size, 2) ? 16u : 1u;
+        if (m.draft_vocab_size % 2 || aligned_shard_len(m.draft_vocab_size, 2, 0, align) != g0.draft_vocab_size)
+            return GGML_STATUS_FAILED;
+    }
+    if ((attn && l.wo_b) || l.has_gated_ple || l.ffn_post_norm_w || l.out_scale ||
+        !a.n_kv_heads || !b.n_kv_heads) return GGML_STATUS_FAILED;
+
+    auto& sc0 = *ctx.multi_sub_ctxs[0];
+    auto& sc1 = *ctx.multi_sub_ctxs[1];
+    MtpRequest first{sc0, g0, sc0.dev_ctx->ensure_runtime(), ctx.profile};
+    MtpRequest second{sc1, g1, sc1.dev_ctx->ensure_runtime(), ctx.profile};
+    first.reduce_attention = second.reduce_attention = attn;
+    first.reduce_ffn = second.reduce_ffn = ffn;
+    if (force_host || !group->c2c_allreduce_ready()) {
+        first.host_link = second.host_link = &ctx.multi_link;
+    }
+    // The mapping indexes the gathered vocabulary, never a local head.
+    MtpRequest output{ctx, m, first.rt, ctx.profile};
+    if (!first.rt || !second.rt || !output.prepare_d2t(g0.d2t_tensor) ||
+        !first.prepare() || !second.prepare()) return GGML_STATUS_FAILED;
+
+    ctx.begin_logits_generation();
+    first.execute_chunks(&second, group);
+    first.publish_hidden();
+    if (m.has_lm_head && m.n_outputs) {
+        if (!first.fused_lm_ran || !second.fused_lm_ran) {
+            group->parallel_run([&](size_t rank) { (rank ? second : first).execute_head(); });
+        }
+        if (!first.fused_lm_ran || !second.fused_lm_ran) return GGML_STATUS_FAILED;
+        output.fused_lm_ran = true;
+        output.publish_logits(group, g0.draft_vocab_size);
+    }
+    ctx.stats.mtp_fused_calls++;
+    return GGML_STATUS_SUCCESS;
+}
+
+} // namespace
 
 ggml_status execute_matched_mtp_graph(BackendContext& ctx, const MatchedMtpGraph& m) {
     if (m.layers.empty()) return GGML_STATUS_FAILED;
@@ -16,12 +113,13 @@ ggml_status execute_matched_mtp_graph(BackendContext& ctx, const MatchedMtpGraph
     if (m.layers.size() != 1u || m.layers[0].is_gdn) {
         return GGML_STATUS_FAILED;
     }
+    if (ctx.dev_ctx->is_multi_virtual) return execute_tp_draft(ctx, m);
     const bool prof = ctx.profile;
     auto tp_tot0 = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     BareRuntime* rt = ctx.dev_ctx->ensure_runtime();
     if (!rt) return GGML_STATUS_FAILED;
     MtpRequest request{ctx, m, rt, prof};
-    if (!request.prepare()) return GGML_STATUS_FAILED;
+    if (!request.prepare_d2t(m.d2t_tensor) || !request.prepare()) return GGML_STATUS_FAILED;
     request.execute_chunks();
     request.publish_hidden();
     request.execute_head();
@@ -180,53 +278,56 @@ bool MtpRequest::prepare() {
     // Read optional inp_out_ids
     if (!input.prepare_output_ids(ctx, m)) return false;
 
-    // Read optional d2t vocab mapping (cached once per tensor)
-    if (m.has_d2t && m.d2t_tensor != nullptr) {
-        const size_t dv = m.draft_vocab_size;
-        if (m.d2t_tensor->buffer == nullptr || ggml_backend_buffer_is_host(m.d2t_tensor->buffer)) {
-            if (m.d2t_tensor->type == GGML_TYPE_I32) {
-                d2t_ptr = static_cast<const int32_t*>(m.d2t_tensor->data);
-            } else {
-                std::vector<int64_t> tmp(dv);
-                std::memcpy(tmp.data(), m.d2t_tensor->data, dv * sizeof(int64_t));
-                ctx.host_h_rows_buf.resize(dv);
-                for (size_t i = 0; i < dv; ++i) ctx.host_h_rows_buf[i] = static_cast<int32_t>(tmp[i]);
-                d2t_ptr = ctx.host_h_rows_buf.data();
-            }
-        } else {
-            auto* dbuf = find_buffer(m.d2t_tensor->buffer);
-            if (!dbuf) return false;
-            const uint64_t doff = dbuf->offset_of(m.d2t_tensor);
-            std::lock_guard<std::mutex> lk(dbuf->mu);
-            auto it = dbuf->d2t_host_cache.find(doff);
-            if (it == dbuf->d2t_host_cache.end()) {
-                std::vector<int32_t> vec(dv, 0);
-                if (m.d2t_tensor->type == GGML_TYPE_I32) {
-                    dbuf->read_raw(doff, vec.data(), dv * sizeof(int32_t));
-                } else {
-                    std::vector<int64_t> tmp(dv, 0);
-                    dbuf->read_raw(doff, tmp.data(), dv * sizeof(int64_t));
-                    for (size_t i = 0; i < dv; ++i) vec[i] = static_cast<int32_t>(tmp[i]);
-                }
-                it = dbuf->d2t_host_cache.emplace(doff, std::move(vec)).first;
-            }
-            d2t_ptr = it->second.data();
-        }
-    }
     return input.prepare_rows(ctx, m, m.hidden_size);
 }
 
-void MtpRequest::execute_chunks() {
-    const detail::AttentionMask mask_view(
-        ctx.host_kidxs_buf.data(), has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
-        has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr, max_seq, mask_cols, m.M, kv_rows_slices);
-    auto compute_max_active_kv = [&](uint32_t start, uint32_t count) {
-        return mask_view.last(count, [&](uint32_t i) { return start + i; });
-    };
-    auto fill_mask_rows = [&](uint32_t start, uint32_t count, uint32_t bucket, float* out) {
-        for (uint32_t i = 0; i < count; ++i) mask_view.fill(start + i, bucket, out + size_t(i) * bucket);
-    };
+bool MtpRequest::prepare_d2t(const ggml_tensor* ids) {
+    if (!m.has_d2t) return true;
+    const size_t count = m.draft_vocab_size;
+    if (!ids || ids->ne[0] != m.draft_vocab_size || !count ||
+        (ids->type != GGML_TYPE_I32 && ids->type != GGML_TYPE_I64)) return false;
 
+    // An I64 host view must survive prepare_rows(), which reuses the
+    // context's hidden-row indices while collecting recurrent inputs.
+    const bool host = !ids->buffer || ggml_backend_buffer_is_host(ids->buffer);
+    if (host && ids->type == GGML_TYPE_I32) {
+        d2t_ptr = static_cast<const int32_t*>(ids->data);
+        return d2t_ptr != nullptr;
+    }
+    const auto convert = [&](const std::vector<int64_t>& src, std::vector<int32_t>& dst) {
+        dst.resize(count);
+        for (size_t i = 0; i < count; ++i) dst[i] = static_cast<int32_t>(src[i]);
+    };
+    if (host) {
+        if (!ids->data) return false;
+        std::vector<int64_t> tmp(count);
+        std::memcpy(tmp.data(), ids->data, count * sizeof(int64_t));
+        convert(tmp, d2t_host);
+        d2t_ptr = d2t_host.data();
+        return true;
+    }
+    auto* buf = find_buffer(ids->buffer);
+    if (!buf) return false;
+    const uint64_t offset = buf->offset_of(ids);
+    std::lock_guard<std::mutex> lk(buf->mu);
+    auto it = buf->d2t_host_cache.find(offset);
+    if (it == buf->d2t_host_cache.end()) {
+        std::vector<int32_t> map(count);
+        if (ids->type == GGML_TYPE_I32) {
+            buf->read_raw(offset, map.data(), count * sizeof(int32_t));
+        } else {
+            std::vector<int64_t> tmp(count);
+            buf->read_raw(offset, tmp.data(), count * sizeof(int64_t));
+            convert(tmp, map);
+        }
+        it = buf->d2t_host_cache.emplace(offset, std::move(map)).first;
+    }
+    if (it->second.size() != count) return false;
+    d2t_ptr = it->second.data();
+    return true;
+}
+
+uint32_t MtpRequest::begin_chunks() {
     ctx.begin_logits_generation();
     ctx.last_mask_kv_bucket = 0;
 
@@ -238,191 +339,261 @@ void MtpRequest::execute_chunks() {
     if (!single_launch_draft) {
         collected_norm_bf16.assign(static_cast<size_t>(m.M) * m.hidden_size, 0);
     }
+    return chunk_cap;
+}
 
-    for (uint32_t c0 = 0; c0 < m.M; c0 += chunk_cap) {
-        const uint32_t cur_M = std::min(chunk_cap, m.M - c0);
-        const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
-            return ctx.host_kidxs_buf[c0 + i];
+CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
+    const detail::AttentionMask mask_view(
+        ctx.host_kidxs_buf.data(), has_kq_mask ? ctx.host_mask_f16.data() : nullptr,
+        has_kv_rows ? ctx.host_kv_rows_buf.data() : nullptr, max_seq, mask_cols, m.M, kv_rows_slices);
+    auto compute_max_active_kv = [&](uint32_t start, uint32_t count) {
+        return mask_view.last(count, [&](uint32_t i) { return start + i; });
+    };
+    auto fill_mask_rows = [&](uint32_t start, uint32_t count, uint32_t bucket, float* out) {
+        for (uint32_t i = 0; i < count; ++i) mask_view.fill(start + i, bucket, out + size_t(i) * bucket);
+    };
+
+    const uint32_t cur_M = std::min(chunk_cap, m.M - c0);
+    const auto runs = detail::kv_write_runs(cur_M, [&](uint32_t i) {
+        return ctx.host_kidxs_buf[c0 + i];
+    });
+    const bool single_contiguous = (runs.size() == 1u);
+    const uint32_t max_active_col = compute_max_active_kv(c0, cur_M);
+    const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u && !l.is_moe);
+    const bool fuse_lm_here = (c0 == 0u && cur_M == m.M && single_launch_draft);
+
+    uint64_t plan_key = m.structural_hash ^
+                        (static_cast<uint64_t>(cur_M) << 32) ^
+                        (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
+                        (static_cast<uint64_t>(fuse_lm_here ? 1u : 0u) << 48);
+    if (!single_contiguous) {
+        plan_key ^= 0x52554E53ULL;
+        for (const auto& r : runs) {
+            // Run order matters when a slot is reclaimed or the
+            // circular cache wraps during a mixed chunk.
+            plan_key = (plan_key ^ (uint64_t(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
+            plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
+        }
+    }
+
+    CachedMtpPlan* plan = nullptr;
+    if (host_link) {
+        auto* plans = ensure_tp_cache(ctx).draft_plans.get_or_build(plan_key, ctx.stats, 1u, [&](auto& rank) {
+            const auto writes = single_contiguous ? std::vector<KvWriteRun>{} : runs;
+            rank[0].tail = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, writes, &rank[0].before_reduce);
         });
-        const bool single_contiguous = (runs.size() == 1u);
-        const uint32_t max_active_col = compute_max_active_kv(c0, cur_M);
-        const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u && !l.is_moe);
-        const bool fuse_lm_here = (c0 == 0u && cur_M == m.M && single_launch_draft);
-
-        uint64_t plan_key = m.structural_hash ^
-                            (static_cast<uint64_t>(cur_M) << 32) ^
-                            (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
-                            (static_cast<uint64_t>(fuse_lm_here ? 1u : 0u) << 48);
-        if (!single_contiguous) {
-            plan_key ^= 0x52554E53ULL;
-            for (const auto& r : runs) {
-                // Run order matters when a slot is reclaimed or the
-                // circular cache wraps during a mixed chunk.
-                plan_key = (plan_key ^ (uint64_t(r.tok_start) << 32) ^ r.tok_len) * 0x94d049bb133111ebULL;
-                plan_key = (plan_key ^ r.cell_offset) * 0xbf58476d1ce4e5b9ULL;
-            }
-        }
-
-        CachedMtpPlan* plan = nullptr;
-        if (single_contiguous && (cur_M == 1u || cur_M == chunk_cap)) {
-            auto it = ctx.mtp_plans.find(plan_key);
-            if (it != ctx.mtp_plans.end()) {
-                plan = &it->second;
-                ctx.stats.plan_cache_hits++;
-            } else {
-                ctx.stats.plan_cache_misses++;
-                if (ctx.mtp_plans.size() >= BackendContext::kMaxMtpPlans && !ctx.mtp_lru.empty()) {
-                    uint64_t ev = ctx.mtp_lru.front();
-                    ctx.mtp_lru.pop_front();
-                    ctx.mtp_plans.erase(ev);
-                }
-                std::vector<KvWriteRun> empty_runs;
-                auto ins = ctx.mtp_plans.emplace(
-                    plan_key, build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, empty_runs));
-                ctx.mtp_lru.push_back(plan_key);
-                plan = &ins.first->second;
-            }
+        host_parts = &plans->front().before_reduce;
+        plan = &plans->front().tail;
+    } else if (single_contiguous && (cur_M == 1u || cur_M == chunk_cap)) {
+        auto it = ctx.mtp_plans.find(plan_key);
+        if (it != ctx.mtp_plans.end()) {
+            plan = &it->second;
+            ctx.stats.plan_cache_hits++;
         } else {
-            if (ctx.tail_mtp_key == plan_key && plan_key != 0 && ctx.tail_mtp_plan.chunk_M == cur_M) {
-                plan = &ctx.tail_mtp_plan;
-                ctx.stats.plan_cache_hits++;
-            } else {
-                ctx.stats.plan_cache_misses++;
-                std::vector<KvWriteRun> pass_runs = single_contiguous ? std::vector<KvWriteRun>{} : runs;
-                ctx.tail_mtp_plan = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, pass_runs);
-                ctx.tail_mtp_key = plan_key;
-                plan = &ctx.tail_mtp_plan;
+            ctx.stats.plan_cache_misses++;
+            if (ctx.mtp_plans.size() >= BackendContext::kMaxMtpPlans && !ctx.mtp_lru.empty()) {
+                uint64_t ev = ctx.mtp_lru.front();
+                ctx.mtp_lru.pop_front();
+                ctx.mtp_plans.erase(ev);
             }
+            std::vector<KvWriteRun> empty_runs;
+            auto ins = ctx.mtp_plans.emplace(
+                plan_key, build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, empty_runs));
+            ctx.mtp_lru.push_back(plan_key);
+            plan = &ins.first->second;
         }
-        last_nl = plan->neuron_layout;
-
-        ctx.ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
-        ctx.ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
-        if (plan->includes_lm_head) {
-            ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(cur_M) * m.draft_vocab_size * sizeof(uint16_t));
+    } else {
+        if (ctx.tail_mtp_key == plan_key && plan_key != 0 && ctx.tail_mtp_plan.chunk_M == cur_M) {
+            plan = &ctx.tail_mtp_plan;
+            ctx.stats.plan_cache_hits++;
+        } else {
+            ctx.stats.plan_cache_misses++;
+            std::vector<KvWriteRun> pass_runs = single_contiguous ? std::vector<KvWriteRun>{} : runs;
+            ctx.tail_mtp_plan = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, pass_runs);
+            ctx.tail_mtp_key = plan_key;
+            plan = &ctx.tail_mtp_plan;
         }
+    }
+    last_nl = plan->neuron_layout;
 
-        // Upload e_in & h_in into mapped neuron_ion
-        const size_t chunk_bytes = static_cast<size_t>(cur_M) * m.hidden_size * sizeof(uint16_t);
-        uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+    ctx.ensure_ion(ctx.neuron_ion, plan->neuron_layout.total_bytes);
+    ctx.ensure_ion(ctx.rope_mask_ion, plan->rope_layout.total_bytes);
+    if (plan->includes_lm_head) {
+        ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(cur_M) * m.draft_vocab_size * sizeof(uint16_t));
+    }
+
+    // Upload e_in & h_in into mapped neuron_ion
+    const size_t chunk_bytes = static_cast<size_t>(cur_M) * m.hidden_size * sizeof(uint16_t);
+    uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+    if (m_neu) {
+        auto* dst_e = reinterpret_cast<uint16_t*>(m_neu + plan->neuron_layout.e_in);
+        if (input.use_fused_e_get_rows) {
+            dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
+                                      m.hidden_size, m.tok_embd_scale, dst_e);
+        } else {
+            std::memcpy(dst_e, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
+        }
+        std::memcpy(m_neu + plan->neuron_layout.h_in,
+                    ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
+        const size_t e_off = static_cast<size_t>(plan->neuron_layout.e_in);
+        const size_t h_off = static_cast<size_t>(plan->neuron_layout.h_in);
+        const size_t lo = std::min(e_off, h_off);
+        const size_t hi = std::max(e_off, h_off) + chunk_bytes;
+        if (hi - lo <= 2u * chunk_bytes + 4096u) {
+            ctx.neuron_ion.flush(lo, hi - lo);
+        } else {
+            ctx.neuron_ion.flush(e_off, chunk_bytes);
+            ctx.neuron_ion.flush(h_off, chunk_bytes);
+        }
+    } else {
+        if (input.use_fused_e_get_rows) {
+            ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * m.hidden_size);
+            dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
+                                      m.hidden_size, m.tok_embd_scale, ctx.host_bf16_in.data());
+            ctx.neuron_ion.upload(ctx.host_bf16_in.data(), chunk_bytes, plan->neuron_layout.e_in);
+        } else {
+            ctx.neuron_ion.upload(ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size,
+                                  chunk_bytes, plan->neuron_layout.e_in);
+        }
+        ctx.neuron_ion.upload(ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size,
+                              chunk_bytes, plan->neuron_layout.h_in);
+    }
+
+    // Fill RoPE + Attention mask
+    std::vector<int32_t> chunk_pos;
+    const int32_t* chunk_pos_ptr = nullptr;
+    if (!mrope_used) {
+        chunk_pos_ptr = ctx.host_pos_buf.data() + c0;
+    } else {
+        chunk_pos.resize(4u * cur_M);
+        for (uint32_t ax = 0; ax < 4u; ++ax) {
+            std::memcpy(chunk_pos.data() + ax * cur_M,
+                        ctx.host_pos_buf.data() + ax * m.M + c0, cur_M * sizeof(int32_t));
+        }
+        chunk_pos_ptr = chunk_pos.data();
+    }
+    auto fill_rope_mask = [&](uint8_t* base_p) {
+        auto* cos_p = reinterpret_cast<float*>(base_p + plan->rope_layout.cos_off);
+        auto* sin_p = reinterpret_cast<float*>(base_p + plan->rope_layout.sin_off);
+        auto* mask_p = reinterpret_cast<float*>(base_p + plan->rope_layout.mask_off);
+        if (ctx.opt_incr_rope) {
+            compute_ggml_rope_cos_sin_fast(ctx.mtp_rope_table, chunk_pos_ptr, cur_M, cos_p, sin_p);
+        } else {
+            compute_ggml_rope_cos_sin(l.rope, chunk_pos_ptr, freq_factors_ptr, cur_M, l.head_dim, cos_p, sin_p);
+        }
+        fill_mask_rows(c0, cur_M, kv_bucket, mask_p);
+    };
+    uint8_t* m_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
+    if (m_rope) {
+        fill_rope_mask(m_rope);
+        ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
+    } else {
+        ctx.host_rope_buf.resize(plan->rope_layout.total_bytes);
+        fill_rope_mask(ctx.host_rope_buf.data());
+        ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+    }
+
+    // Launch 1 SINGLE 4-core MULTI_FULLNET for the entire MTP step!
+    const uint64_t kv_write_shift =
+        single_contiguous ? (runs[0].cell_offset * l.head_dim * 2ULL) : 0ULL;
+    MultiFullnetRequest& req = ctx.launch_req;
+    req.reset_keep_capacity();
+    req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
+    req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+    req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
+    req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
+    req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+    req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+    req.inputs.push_back({head_wbuf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
+    if (aux) {
+        req.inputs.push_back({aux->aux_ion.device_addr(), make_tagged_addr(13u, 0), 0});
+    }
+    if (plan->includes_lm_head) {
+        req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        fused_lm_ran = true;
+    }
+    plan->cmd.fill_request(req);
+    return plan;
+}
+
+void MtpRequest::finish_chunk(uint32_t c0, const CachedMtpPlan& plan) {
+    ctx.stats.multi_fullnet_launches++;
+    const uint32_t cur_M = plan.chunk_M;
+    const size_t chunk_bytes = static_cast<size_t>(cur_M) * m.hidden_size * sizeof(uint16_t);
+    if (l.is_moe) {
+        draft.M = cur_M;
+        const auto* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
         if (m_neu) {
-            auto* dst_e = reinterpret_cast<uint16_t*>(m_neu + plan->neuron_layout.e_in);
-            if (input.use_fused_e_get_rows) {
-                dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
-                                          m.hidden_size, m.tok_embd_scale, dst_e);
-            } else {
-                std::memcpy(dst_e, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
-            }
-            std::memcpy(m_neu + plan->neuron_layout.h_in,
-                        ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
-            const size_t e_off = static_cast<size_t>(plan->neuron_layout.e_in);
-            const size_t h_off = static_cast<size_t>(plan->neuron_layout.h_in);
-            const size_t lo = std::min(e_off, h_off);
-            const size_t hi = std::max(e_off, h_off) + chunk_bytes;
-            if (hi - lo <= 2u * chunk_bytes + 4096u) {
-                ctx.neuron_ion.flush(lo, hi - lo);
-            } else {
-                ctx.neuron_ion.flush(e_off, chunk_bytes);
-                ctx.neuron_ion.flush(h_off, chunk_bytes);
-            }
+            ctx.neuron_ion.invalidate(plan.score_offset, plan.guard_bytes);
+            check_route_guard(draft, reinterpret_cast<const float*>(m_neu + plan.score_offset),
+                              plan.score_bytes, plan.guard_bytes);
         } else {
-            if (input.use_fused_e_get_rows) {
-                ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * m.hidden_size);
-                dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
-                                          m.hidden_size, m.tok_embd_scale, ctx.host_bf16_in.data());
-                ctx.neuron_ion.upload(ctx.host_bf16_in.data(), chunk_bytes, plan->neuron_layout.e_in);
-            } else {
-                ctx.neuron_ion.upload(ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size,
-                                      chunk_bytes, plan->neuron_layout.e_in);
-            }
-            ctx.neuron_ion.upload(ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size,
-                                  chunk_bytes, plan->neuron_layout.h_in);
+            std::vector<float> guard(plan.guard_bytes / sizeof(float));
+            ctx.neuron_ion.download(guard.data(), plan.guard_bytes, plan.score_offset);
+            check_route_guard(draft, guard.data(), plan.score_bytes, plan.guard_bytes);
         }
+    }
 
-        // Fill RoPE + Attention mask
-        std::vector<int32_t> chunk_pos;
-        const int32_t* chunk_pos_ptr = nullptr;
-        if (!mrope_used) {
-            chunk_pos_ptr = ctx.host_pos_buf.data() + c0;
+    if (!single_launch_draft) {
+        const uint8_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (m_out) {
+            ctx.neuron_ion.invalidate(plan.neuron_layout.layer_neuron.norm, chunk_bytes);
+            std::memcpy(collected_norm_bf16.data() + static_cast<size_t>(c0) * m.hidden_size,
+                        m_out + plan.neuron_layout.layer_neuron.norm, chunk_bytes);
         } else {
-            chunk_pos.resize(4u * cur_M);
-            for (uint32_t ax = 0; ax < 4u; ++ax) {
-                std::memcpy(chunk_pos.data() + ax * cur_M,
-                            ctx.host_pos_buf.data() + ax * m.M + c0, cur_M * sizeof(int32_t));
-            }
-            chunk_pos_ptr = chunk_pos.data();
+            ctx.neuron_ion.download(collected_norm_bf16.data() + static_cast<size_t>(c0) * m.hidden_size,
+                                    chunk_bytes, plan.neuron_layout.layer_neuron.norm);
         }
-        auto fill_rope_mask = [&](uint8_t* base_p) {
-            auto* cos_p = reinterpret_cast<float*>(base_p + plan->rope_layout.cos_off);
-            auto* sin_p = reinterpret_cast<float*>(base_p + plan->rope_layout.sin_off);
-            auto* mask_p = reinterpret_cast<float*>(base_p + plan->rope_layout.mask_off);
-            if (ctx.opt_incr_rope) {
-                compute_ggml_rope_cos_sin_fast(ctx.mtp_rope_table, chunk_pos_ptr, cur_M, cos_p, sin_p);
+    }
+}
+
+void MtpRequest::execute_chunks(MtpRequest* peer, MultiDeviceGroup* group) {
+    const uint32_t cap = begin_chunks();
+    if (peer && (!group || peer->begin_chunks() != cap || m.M != peer->m.M)) {
+        throw std::invalid_argument("inconsistent parallel draft chunk sizes");
+    }
+    for (uint32_t c0 = 0; c0 < m.M; c0 += cap) {
+        // Build both requests before submitting either side of a collective.
+        const auto* plan = stage_chunk(c0, cap);
+        const auto* other = peer ? peer->stage_chunk(c0, cap) : nullptr;
+        auto start = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        if (peer) {
+            auto launch_pair = [&] {
+                rt->launch_async(ctx.launch_req);
+                peer->rt->launch_async(peer->ctx.launch_req);
+                rt->sync();
+                peer->rt->sync();
+            };
+            if (host_link) {
+                if (host_parts->size() != peer->host_parts->size()) {
+                    throw std::logic_error("inconsistent draft reduction count");
+                }
+                const std::vector<IonBuffer*> neurons{&ctx.neuron_ion, &peer->ctx.neuron_ion};
+                const size_t offsets[]{static_cast<size_t>(plan->neuron_layout.layer_neuron.proj_tmp),
+                                       static_cast<size_t>(other->neuron_layout.layer_neuron.proj_tmp)};
+                for (size_t i = 0; i < host_parts->size(); ++i) {
+                    (*host_parts)[i].fill_request(ctx.launch_req);
+                    (*peer->host_parts)[i].fill_request(peer->ctx.launch_req);
+                    launch_pair();
+                    host_link->allreduce_bf16_sum(neurons.data(), offsets, neurons.size(),
+                                                  static_cast<size_t>(plan->chunk_M) * m.hidden_size);
+                    ctx.stats.multi_fullnet_launches++;
+                    peer->ctx.stats.multi_fullnet_launches++;
+                }
+                plan->cmd.fill_request(ctx.launch_req);
+                other->cmd.fill_request(peer->ctx.launch_req);
             } else {
-                compute_ggml_rope_cos_sin(l.rope, chunk_pos_ptr, freq_factors_ptr, cur_M, l.head_dim, cos_p, sin_p);
+                ctx.launch_req.sccl = group->sccl_info(0);
+                peer->ctx.launch_req.sccl = group->sccl_info(1);
             }
-            fill_mask_rows(c0, cur_M, kv_bucket, mask_p);
-        };
-        uint8_t* m_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
-        if (m_rope) {
-            fill_rope_mask(m_rope);
-            ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
+            launch_pair();
         } else {
-            ctx.host_rope_buf.resize(plan->rope_layout.total_bytes);
-            fill_rope_mask(ctx.host_rope_buf.data());
-            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+            rt->launch_sync(ctx.launch_req);
         }
-
-        // Launch 1 SINGLE 4-core MULTI_FULLNET for the entire MTP step!
-        const uint64_t kv_write_shift =
-            single_contiguous ? (runs[0].cell_offset * l.head_dim * 2ULL) : 0ULL;
-        MultiFullnetRequest& req = ctx.launch_req;
-        req.reset_keep_capacity();
-        req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-        req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
-        req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
-        req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
-        req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
-        req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-        req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-        req.inputs.push_back({head_wbuf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
-        if (aux) {
-            req.inputs.push_back({aux->aux_ion.device_addr(), make_tagged_addr(13u, 0), 0});
-        }
-        if (plan->includes_lm_head) {
-            req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-            fused_lm_ran = true;
-        }
-        plan->cmd.fill_request(req);
-
-        auto tp_npu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        rt->launch_sync(req);
-        ctx.stats.multi_fullnet_launches++;
-        if (prof) mtp_npu_us_acc += us_since(tp_npu);
-        if (l.is_moe) {
-            draft.M = cur_M;
-            if (m_neu) {
-                ctx.neuron_ion.invalidate(plan->score_offset, plan->guard_bytes);
-                check_route_guard(draft, reinterpret_cast<const float*>(m_neu + plan->score_offset),
-                                  plan->score_bytes, plan->guard_bytes);
-            } else {
-                std::vector<float> guard(plan->guard_bytes / sizeof(float));
-                ctx.neuron_ion.download(guard.data(), plan->guard_bytes, plan->score_offset);
-                check_route_guard(draft, guard.data(), plan->score_bytes, plan->guard_bytes);
-            }
-        }
-
-        if (!single_launch_draft) {
-            const uint8_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-            if (m_out) {
-                ctx.neuron_ion.invalidate(plan->neuron_layout.layer_neuron.norm, chunk_bytes);
-                std::memcpy(collected_norm_bf16.data() + static_cast<size_t>(c0) * m.hidden_size,
-                            m_out + plan->neuron_layout.layer_neuron.norm, chunk_bytes);
-            } else {
-                ctx.neuron_ion.download(collected_norm_bf16.data() + static_cast<size_t>(c0) * m.hidden_size,
-                                        chunk_bytes, plan->neuron_layout.layer_neuron.norm);
-            }
-        }
+        if (prof) mtp_npu_us_acc += us_since(start);
+        finish_chunk(c0, *plan);
+        if (peer) peer->finish_chunk(c0, *other);
     }
 }
 

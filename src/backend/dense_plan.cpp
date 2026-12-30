@@ -361,6 +361,18 @@ CachedLlmPlan build_llm_plan(BackendContext& ctx, BareRuntime& rt, const Matched
             bindings.push_back(layer);
             invariant.push_back(fixed);
         };
+        // All rows still advance the attention cache or recurrent state.
+        // No following layer consumes the projections of a discarded tail.
+        if (is_last_layer && pcfg.state_only_last && !fuse_head && !has_active_deepstack &&
+            !tcfg.is_shortconv) {
+            if (l.is_gdn) {
+                append(LayerPart::Recurrent);
+            } else {
+                append(LayerPart::Qkv);
+                append(LayerPart::Attention);
+            }
+            continue;
+        }
         if (split_fa && !l.is_gdn) {
             append(LayerPart::Qkv);
             append(LayerPart::Attention);

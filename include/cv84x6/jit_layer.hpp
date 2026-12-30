@@ -460,17 +460,30 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                                                uint32_t num_cores = kCoreNum,
                                                uint32_t core_start = 0);
 
+// Update the terminal attention cache when no hidden row is observed.
+MultiCoreCmdBuffer jit_transformer_kv_update_4core(const TransformerLayerConfig& cfg,
+                                                   uint32_t num_cores = kCoreNum,
+                                                   uint32_t core_start = 0);
+
 // Emit Attention (FA or GDN) + ResidualAdd1 + Post-Attention RMSNorm (without FFN or finalize).
 // Shared cleanly by Dense layers and MoE Attention+Router fusion!
 void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
                                              const TransformerLayerConfig& cfg,
                                              uint16_t& msg);
+void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
+                                             const TransformerLayerConfig& cfg,
+                                             uint16_t& msg,
+                                             C2cProjection* exchange);
 
 // Emit Dense SwiGLU FFN + DownProj + ResidualAdd2 (without finalize).
 // Shared cleanly by standalone Dense layers and leading/mixed Dense layers in MoE graphs!
 void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
                                 const TransformerLayerConfig& cfg,
                                 uint16_t& msg);
+void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
+                                const TransformerLayerConfig& cfg,
+                                uint16_t& msg,
+                                C2cProjection* exchange);
 
 // Patch a template FA layer command buffer (generated with weights=0, kv_layer_offset=0)
 size_t patch_layer_cmd_buffer(MultiCoreCmdBuffer& cmd_buf,

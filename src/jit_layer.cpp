@@ -123,8 +123,9 @@ RopeMaskLayout plan_rope_mask_layout(uint32_t M, uint32_t head_dim, uint32_t kv_
 // A native BF16 projection uses the same patch role and slot as its DQ2
 // counterpart, but without a scale table. Keep the barrier schedule identical.
 template<class Next>
-static auto layer_projection(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg) {
-    return [&cmd, &cfg, next_msg](uint32_t K, uint32_t N, uint32_t bits, uint16_t sym_zp,
+static auto layer_projection(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg,
+                             C2cProjection* exchange = nullptr) {
+    return [&cmd, &cfg, next_msg, exchange](uint32_t K, uint32_t N, uint32_t bits, uint16_t sym_zp,
                                   uint64_t in_off, uint64_t out_off, uint64_t w_off, uint64_t q_off,
                                   uint32_t slot_id, bool end_barrier, uint8_t w_tag = kTagLayerWeights) {
         auto setup = [&](auto& mm) {
@@ -161,14 +162,17 @@ static auto layer_projection(MultiCoreCmdBuffer& cmd, const TransformerLayerConf
             const auto streams = std::max({cfg.gdn_n_seqs, cfg.shortconv_n_seqs, cfg.fa_n_streams});
             if (streams > 1 && cfg.M % streams == 0)
                 mm.rows_per_sequence = cfg.M / streams;
-            emit_dq2_matmul_4core(cmd, mm);
+            const bool output = slot_id == kSlotGdnOutProj || slot_id == kSlotDownProj ||
+                                (slot_id == kSlotOProj && !cfg.has_o_bias);
+            emit_dq2_matmul_4core(cmd, mm, output ? exchange : nullptr);
         }
         if (end_barrier) cmd.emit_all_cores_barrier(next_msg());
     };
 }
 
 template<class Next>
-static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg) {
+static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg,
+                              C2cProjection* exchange = nullptr) {
     const uint32_t q_dim = cfg.n_heads * cfg.head_dim;
     const bool sep_gate = cfg.attn_output_gate && cfg.attn_output_gate_separate;
     const uint32_t q_proj_dim = (cfg.attn_output_gate && !sep_gate) ? (q_dim * 2u) : q_dim;
@@ -236,7 +240,7 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
         emit_rmsnorm_4core(cmd, rn);
     }
 
-    const auto emit_linear = layer_projection(cmd, cfg, next_msg);
+    const auto emit_linear = layer_projection(cmd, cfg, next_msg, exchange);
 
 
     if (cfg.is_gdn) {
@@ -602,7 +606,8 @@ static void emit_layer_inputs(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
 }
 
 template<class Next>
-static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg) {
+static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg,
+                          bool write_only = false) {
     GqaAttentionConfig attn;
     attn.M = cfg.M;
     attn.kv_bucket = cfg.kv_bucket;
@@ -619,6 +624,7 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
     attn.has_v_norm = cfg.has_v_norm;
     attn.v_norm_eps = cfg.v_norm_eps;
     attn.skip_kv_write = cfg.fa_skip_kv_write;
+    attn.kv_write_only = write_only;
     attn.attn_output_gate = cfg.attn_output_gate;
     attn.attn_output_gate_separate = cfg.attn_output_gate_separate;
     attn.attn_output_gate_per_head = cfg.attn_output_gate_per_head;
@@ -698,9 +704,10 @@ static void emit_layer_fa(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig&
 }
 
 template<class Next>
-static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg) {
+static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerConfig& cfg, Next next_msg,
+                              C2cProjection* exchange = nullptr) {
     if (!cfg.is_gdn && !cfg.is_shortconv) {
-        const auto emit_linear = layer_projection(cmd, cfg, next_msg);
+        const auto emit_linear = layer_projection(cmd, cfg, next_msg, exchange);
         const uint32_t q_dim = cfg.n_heads * cfg.head_dim;
         // 4. O-proj: attn_out [M, q_dim] -> proj_tmp [M, hidden]
         emit_linear(q_dim, cfg.hidden_size, cfg.quant.o_bits, cfg.quant.o_sym_zp,
@@ -806,20 +813,34 @@ static void emit_layer_output(MultiCoreCmdBuffer& cmd, const TransformerLayerCon
 void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
                                              const TransformerLayerConfig& cfg,
                                              uint16_t& msg) {
+    emit_transformer_attn_and_resnorm_4core(cmd, cfg, msg, nullptr);
+}
+
+void emit_transformer_attn_and_resnorm_4core(MultiCoreCmdBuffer& cmd,
+                                             const TransformerLayerConfig& cfg,
+                                             uint16_t& msg,
+                                             C2cProjection* exchange) {
     auto next_msg = [&]() -> uint16_t {
         uint16_t m = msg;
         msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
         return m;
     };
 
-    emit_layer_inputs(cmd, cfg, next_msg);
+    emit_layer_inputs(cmd, cfg, next_msg, exchange);
     if (!cfg.is_gdn && !cfg.is_shortconv) emit_layer_fa(cmd, cfg, next_msg);
-    emit_layer_output(cmd, cfg, next_msg);
+    emit_layer_output(cmd, cfg, next_msg, exchange);
 }
 
 void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
                                 const TransformerLayerConfig& cfg,
                                 uint16_t& msg) {
+    emit_transformer_ffn_4core(cmd, cfg, msg, nullptr);
+}
+
+void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
+                                const TransformerLayerConfig& cfg,
+                                uint16_t& msg,
+                                C2cProjection* exchange) {
     auto next_msg = [&]() -> uint16_t {
         uint16_t m = msg;
         msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
@@ -868,7 +889,7 @@ void emit_transformer_ffn_4core(MultiCoreCmdBuffer& cmd,
         emit_residual_rmsnorm_4core(cmd, rrn);
     }
 
-    const auto emit_linear = layer_projection(cmd, cfg, next_msg);
+    const auto emit_linear = layer_projection(cmd, cfg, next_msg, exchange);
 
     // 7 + 8. Gate & Up projections + SwiGLU (fused in-LMEM when enabled!)
     if (cfg.use_fused_swiglu && (cfg.ffn_size % 64u) == 0 &&
@@ -1044,6 +1065,19 @@ MultiCoreCmdBuffer jit_transformer_layer_4core(const TransformerLayerConfig& cfg
                                                uint32_t num_cores,
                                                uint32_t core_start) {
     return detail::jit_layer_part_4core(cfg, detail::LayerPart::Whole, num_cores, core_start);
+}
+
+MultiCoreCmdBuffer jit_transformer_kv_update_4core(const TransformerLayerConfig& cfg,
+                                                   uint32_t num_cores, uint32_t core_start) {
+    if (cfg.is_gdn || cfg.is_shortconv || cfg.fa_skip_kv_write)
+        throw std::invalid_argument("KV updates require a writable attention cache");
+    MultiCoreCmdBuffer cmd(num_cores, core_start);
+    uint16_t msg = 0x18;
+    auto next_msg = [&]() { return msg++; };
+    emit_layer_inputs(cmd, cfg, next_msg);
+    emit_layer_fa(cmd, cfg, next_msg, /*write_only=*/true);
+    cmd.finalize();
+    return cmd;
 }
 
 MultiCoreCmdBuffer detail::jit_layer_part_4core(const TransformerLayerConfig& cfg, LayerPart part,

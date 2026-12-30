@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "tp_exec_internal.hpp"
+#include "tp_rank_tensor.hpp"
 #include "backend/conversion.hpp"
 #include "backend/multidomain.hpp"
 #include "backend/sampling.hpp"
@@ -262,6 +263,62 @@ void fill_tp_dense_layer_cfg(const BackendContext& sc,
     tcfg.weights = woff;
 }
 
+namespace {
+struct TpVocabSlices {
+    uint32_t vocab;
+    uint32_t ranks;
+    bool replicated;
+    uint32_t align = is_aligned_shardable(vocab, ranks, 16u) ? 16u : 1u;
+
+    uint32_t length(uint32_t rank) const {
+        if (replicated) return rank == 0 ? vocab : 0;
+        return aligned_shard_len(vocab, ranks, rank, align);
+    }
+    uint32_t offset(uint32_t rank) const {
+        return replicated ? 0 : aligned_shard_offset(vocab, ranks, rank, align);
+    }
+};
+} // namespace
+
+const uint16_t* gather_tp_logits(BackendContext& ctx, MultiDeviceGroup& group, uint32_t n_rows,
+                                 uint32_t full_vocab, uint32_t vocab_rank) {
+    const bool replicated_head = vocab_rank == full_vocab;
+    const TpVocabSlices slices{full_vocab, static_cast<uint32_t>(ctx.multi_sub_ctxs.size()), replicated_head};
+    // Gather full [n_rows, V] BF16 for host stochastic sampling tail
+    const size_t total_elems = static_cast<size_t>(n_rows) * full_vocab;
+    ctx.host_bf16_out.resize(total_elems);
+    auto gather_rank = [&](size_t r) {
+        auto& sc = *ctx.multi_sub_ctxs[r];
+        const uint32_t v_len = slices.length(r);
+        const uint32_t v_off = slices.offset(r);
+        if (v_len == 0u) return;
+        const size_t re = static_cast<size_t>(n_rows) * v_len;
+        const uint16_t* mapped = sc.opt_mmap_ion
+                                     ? static_cast<const uint16_t*>(sc.logits_ion.map())
+                                     : nullptr;
+        const uint16_t* src = nullptr;
+        if (mapped) {
+            sc.logits_ion.invalidate(0, re * sizeof(uint16_t));
+            src = mapped;
+        } else {
+            sc.host_bf16_out.resize(re);
+            sc.logits_ion.download(sc.host_bf16_out.data(), re * sizeof(uint16_t), 0);
+            src = sc.host_bf16_out.data();
+        }
+        for (uint32_t row = 0; row < n_rows; ++row) {
+            std::memcpy(ctx.host_bf16_out.data() + static_cast<size_t>(row) * full_vocab + v_off,
+                        src + static_cast<size_t>(row) * v_len,
+                        static_cast<size_t>(v_len) * sizeof(uint16_t));
+        }
+    };
+    if (replicated_head) {
+        gather_rank(0u);
+    } else {
+        group.parallel_run(gather_rank);
+    }
+    return ctx.host_bf16_out.data();
+}
+
 // Publish sharded BF16 logits residing in each multi_sub_ctxs[r]->logits_ion ([n_rows, len(r)]).
 void publish_tp_sharded_logits(BackendContext& ctx,
                                MultiDeviceGroup& group,
@@ -273,15 +330,7 @@ void publish_tp_sharded_logits(BackendContext& ctx,
     const uint32_t full_vocab = g.vocab_size;
     const bool replicated_head = (vocab_rank == full_vocab);
     const size_t active_ranks = replicated_head ? 1u : n_ranks;
-    const uint32_t split_align = is_aligned_shardable(full_vocab, static_cast<uint32_t>(n_ranks), 16u) ? 16u : 1u;
-    auto rank_vocab_len = [&](size_t r) -> uint32_t {
-        if (replicated_head) return (r == 0u) ? full_vocab : 0u;
-        return aligned_shard_len(full_vocab, static_cast<uint32_t>(n_ranks), static_cast<uint32_t>(r), split_align);
-    };
-    auto rank_vocab_off = [&](size_t r) -> uint32_t {
-        if (replicated_head) return 0u;
-        return aligned_shard_offset(full_vocab, static_cast<uint32_t>(n_ranks), static_cast<uint32_t>(r), split_align);
-    };
+    const TpVocabSlices slices{full_vocab, static_cast<uint32_t>(n_ranks), replicated_head};
 
     // 1. Fast parallel greedy sampling directly across active logits_ions (zero full-vocab gather!)
     const bool pure_greedy = !g.sampled_rows.empty() &&
@@ -296,8 +345,8 @@ void publish_tp_sharded_logits(BackendContext& ctx,
 
         auto scan_rank = [&](size_t r) {
             auto& sc = *ctx.multi_sub_ctxs[r];
-            const uint32_t v_len = rank_vocab_len(r);
-            const uint32_t v_off = rank_vocab_off(r);
+            const uint32_t v_len = slices.length(r);
+            const uint32_t v_off = slices.offset(r);
             if (v_len == 0u) return;
             const size_t rank_elems = static_cast<size_t>(n_rows) * v_len;
             const uint16_t* base = nullptr;
@@ -351,42 +400,11 @@ void publish_tp_sharded_logits(BackendContext& ctx,
             ctx.stats.backend_argmax_hits++;
         }
     } else if (g.sampling_tail.valid && ctx.opt_stoch_sampling && n_rows > 0) {
-        // Gather full [n_rows, V] BF16 for host stochastic sampling tail
-        const size_t total_elems = static_cast<size_t>(n_rows) * full_vocab;
-        ctx.host_bf16_out.resize(total_elems);
-        auto gather_rank = [&](size_t r) {
-            auto& sc = *ctx.multi_sub_ctxs[r];
-            const uint32_t v_len = rank_vocab_len(r);
-            const uint32_t v_off = rank_vocab_off(r);
-            if (v_len == 0u) return;
-            const size_t re = static_cast<size_t>(n_rows) * v_len;
-            const uint16_t* mapped = sc.opt_mmap_ion
-                                         ? static_cast<const uint16_t*>(sc.logits_ion.map())
-                                         : nullptr;
-            const uint16_t* src = nullptr;
-            if (mapped) {
-                sc.logits_ion.invalidate(0, re * sizeof(uint16_t));
-                src = mapped;
-            } else {
-                sc.host_bf16_out.resize(re);
-                sc.logits_ion.download(sc.host_bf16_out.data(), re * sizeof(uint16_t), 0);
-                src = sc.host_bf16_out.data();
-            }
-            for (uint32_t row = 0; row < n_rows; ++row) {
-                std::memcpy(ctx.host_bf16_out.data() + static_cast<size_t>(row) * full_vocab + v_off,
-                            src + static_cast<size_t>(row) * v_len,
-                            static_cast<size_t>(v_len) * sizeof(uint16_t));
-            }
-        };
-        if (replicated_head) {
-            gather_rank(0u);
-        } else {
-            group.parallel_run(gather_rank);
-        }
+        const auto* logits = gather_tp_logits(ctx, group, n_rows, full_vocab, vocab_rank);
         const uint32_t ridx = g.sampled_rows.empty()
                                   ? (n_rows - 1u)
                                   : std::min(g.sampled_rows[0].row_idx, n_rows - 1u);
-        const uint16_t* row_bf16 = ctx.host_bf16_out.data() + static_cast<size_t>(ridx) * full_vocab;
+        const uint16_t* row_bf16 = logits + static_cast<size_t>(ridx) * full_vocab;
         (void)is_moe_head;
         execute_bf16_sampling_chain(ctx, g, row_bf16, full_vocab);
         ctx.stats.backend_stoch_hits++;
@@ -619,7 +637,8 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
             rg.sampled_rows = g.sampled_rows;
             rg.sampling_tail = g.sampling_tail;
             rg.h_nextn_tensor = g.h_nextn_tensor;
-            rg.h_nextn_dev = g.h_nextn_dev;
+            rg.h_nextn_dev = nextn_store_on_rank_zero(g.h_nextn_dev);
+            rg.h_nextn_dev_idxs = g.h_nextn_dev_idxs;
             for (size_t i = 0; i < g.layers.size(); ++i) {
                 const auto& sl = g.layers[i];
                 auto& dl = rg.layers[i];
@@ -675,6 +694,7 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
         for (size_t r = 0; r < n_ranks; ++r) {
             gc.rank_g[r] = remap_matched_graph_for_rank(
                 g, r, 0, g.layers.size(), /*include_head=*/true, 0x54504558ULL);
+            gc.rank_g[r].h_nextn_dev = nextn_store_on_rank_zero(g.h_nextn_dev);
         }
     }
     if (env_int("CV84X6_TP_PROFILE", 0) >= 2 && g.M == 1u) {

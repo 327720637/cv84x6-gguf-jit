@@ -1,6 +1,6 @@
 #include "execute.hpp"
 #include "pp_internal.hpp"
-#include "sharding.hpp"
+#include "tp_rank_tensor.hpp"
 #include "backend/buffer.hpp"
 #include "backend/dense.hpp"
 #include "backend/dense_request.hpp"
@@ -21,13 +21,6 @@
 namespace cv84x6::backend {
 
 namespace {
-
-const ggml_tensor* remap_tensor_for_rank(const ggml_tensor* t, size_t rank) {
-    if (!t || !t->buffer) return t;
-    BufferContext* bc = find_buffer(t->buffer);
-    if (!bc || !bc->multi) return t;
-    return bc->multi->rank_tensor(t, bc->offset_of(t), rank);
-}
 
 MatchedLlmLayer remap_layer_for_rank(const MatchedLlmLayer& src, size_t rank) {
     MatchedLlmLayer l = src;
@@ -338,9 +331,11 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
                                                   : nullptr,
                                               batch.mask_cols);
     const uint32_t chunk_seqs = (batch.n_gdn_layers && !ck.contiguous) ? state.gdn_n_seqs : 1u;
+    const bool state_only = ck.contiguous && req.state_only_chunk(ck.tok_list);
     uint64_t plan_key = g.structural_hash ^
                         (static_cast<uint64_t>(cur_M) << 32) ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
+                        (static_cast<uint64_t>(state_only) << 59) ^
                         (static_cast<uint64_t>(causal) << 58) ^
                         detail::recurrent_plan_key(chunk_seqs, packed.view.rows, state.gdn_replay_n_pend,
                                                    state.gdn_replay_keep && ck.is_last,
@@ -361,6 +356,7 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
         pcfg.kv_bucket = kv_bucket;
         pcfg.max_seq = batch.max_seq;
         pcfg.fuse_head = false;
+        pcfg.state_only_last = state_only;
         pcfg.fa_causal_suffix = causal;
         pcfg.gdn_n_seqs = chunk_seqs;
         pcfg.index_streams = packed.view.rows;
@@ -461,7 +457,7 @@ void run_dense_pp_stage_chunk(DenseRequest& req, const PpChunkSpec& ck, uint32_t
     mreq.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     req.bind_recurrent(mreq);
     ctx.stats.multi_fullnet_launches += plan->launch_prefill(*req.rt, mreq, *req.wbuf0);
-    req.collect_chunk_hidden(plan, ck.tok_list, ck.contiguous, ck.c0, cur_M);
+    if (!state_only) req.collect_chunk_hidden(plan, ck.tok_list, ck.contiguous, ck.c0, cur_M);
 }
 
 // Run one micro-chunk through a MoE pipeline stage.

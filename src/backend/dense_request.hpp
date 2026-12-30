@@ -29,6 +29,7 @@ struct DenseRequest {
     void bind_recurrent(MultiFullnetRequest& req) const;
     ggml_status decode(bool is_single_seq_verify);
     ggml_status prefill();
+    bool state_only_chunk(const std::vector<uint32_t>& tokens) const;
     ggml_status prefill_equal_streams();
     ggml_status prefill_shared_kv();
     void write_chunk_hidden_contiguous(const CachedLlmPlan* plan, uint32_t c0, uint32_t cur_M);

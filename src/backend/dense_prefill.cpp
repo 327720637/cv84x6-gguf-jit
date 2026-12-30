@@ -1,10 +1,18 @@
 #include "dense_request.hpp"
+#include "dense_prefill_rows.hpp"
 #include "recurrent_move.hpp"
 
 #include <algorithm>
 #include <cstring>
 
 namespace cv84x6::backend {
+
+bool DenseRequest::state_only_chunk(const std::vector<uint32_t>& tokens) const {
+    // Stage handoffs, embeddings and draft catch-up need all hidden rows.
+    return g.has_lm_head && !ctx.stage_output_keep_in_ion && !g.final_hidden_tensor &&
+           !want_all_outputs && !state.gdn_is_replay && ctx.host_outids_buf.size() == g.n_outputs &&
+           !prefill_output_rows(tokens, ctx.host_outids_buf);
+}
 
 ggml_status DenseRequest::prefill() {
     // Prefill overwrites rope_mask_ion with multi-row mask -> invalidate decode incremental mask cache!
@@ -66,7 +74,9 @@ ggml_status DenseRequest::prefill_equal_streams() {
         const uint64_t chunk_rep_key = detail::recurrent_plan_key(
             state.gdn_n_seqs, 0, state.gdn_replay_n_pend, state.gdn_replay_keep && chunk_rep_last,
             chunk_rep_first ? state.gdn_replay_n_rep : nullptr);
+        const bool state_only = state_only_chunk(tok_list);
         uint64_t plan_key = g.structural_hash ^
+                            (static_cast<uint64_t>(state_only) << 59) ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
                             (static_cast<uint64_t>(batch.graph_fa_streams) << 44) ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
@@ -102,6 +112,7 @@ ggml_status DenseRequest::prefill_equal_streams() {
             pcfg.kv_bucket = kv_bucket;
             pcfg.max_seq = batch.max_seq;
             pcfg.fuse_head = false;
+            pcfg.state_only_last = state_only;
             pcfg.fa_n_streams = batch.graph_fa_streams;
             pcfg.fa_per_token_kv_write = per_stream_tags;
             pcfg.fa_per_stream_kv_read = true;
@@ -183,7 +194,7 @@ ggml_status DenseRequest::prefill_equal_streams() {
         if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
         auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        collect_chunk_hidden(plan, tok_list, /*contiguous=*/false, 0u, cur_M);
+        if (!state_only) collect_chunk_hidden(plan, tok_list, /*contiguous=*/false, 0u, cur_M);
         if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
     }
     return GGML_STATUS_SUCCESS;
@@ -239,6 +250,7 @@ ggml_status DenseRequest::prefill_shared_kv() {
             pcfg.kv_bucket = kv_bucket;
             pcfg.max_seq = batch.max_seq;
             pcfg.fuse_head = false;
+            pcfg.state_only_last = state_only_chunk(tok_list);
             pcfg.fa_kv_write_runs = runs;
             pcfg.index_streams = packed.view.rows;
             pcfg.fa_n_streams = std::max(1u, pcfg.index_streams);
@@ -297,7 +309,7 @@ ggml_status DenseRequest::prefill_shared_kv() {
             if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
             auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-            collect_chunk_hidden(plan, tok_list, /*contiguous=*/false, 0u, cur_M);
+            if (!pcfg.state_only_last) collect_chunk_hidden(plan, tok_list, /*contiguous=*/false, 0u, cur_M);
             if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
         }
 
@@ -349,7 +361,9 @@ ggml_status DenseRequest::prefill_shared_kv() {
         const uint32_t kv_write_sub256 = static_cast<uint32_t>(kv_write_shift_raw & 255ULL);
         const uint32_t kv_write_sub_cells =
             (batch.first_fa->head_dim > 0) ? (kv_write_sub256 / (batch.first_fa->head_dim * 2u)) : 0u;
+        const bool state_only = state_only_chunk(tok_list);
         auto bind_streams = [&](LlmPlanExecConfig& pcfg) {
+            pcfg.state_only_last = state_only;
             pcfg.gdn_n_seqs = chunk_seqs;
             pcfg.index_streams = packed.view.rows;
             pcfg.fa_n_streams = std::max(1u, pcfg.index_streams);
@@ -363,6 +377,7 @@ ggml_status DenseRequest::prefill_shared_kv() {
             }
         };
         uint64_t plan_key = g.structural_hash ^
+                            (static_cast<uint64_t>(state_only) << 59) ^
                             (static_cast<uint64_t>(cur_M) << 32) ^
                             (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                             (static_cast<uint64_t>(causal) << 58) ^
@@ -495,7 +510,7 @@ ggml_status DenseRequest::prefill_shared_kv() {
         if (prof) ctx.prof.pp_npu_us += us_since(tp_pnpu);
 
         auto tp_ppost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-        collect_chunk_hidden(plan, tok_list, /*contiguous=*/true, c0, cur_M);
+        if (!state_only) collect_chunk_hidden(plan, tok_list, /*contiguous=*/true, c0, cur_M);
         if (prof) ctx.prof.pp_post_us += us_since(tp_ppost);
         c0 += cur_M;
     }

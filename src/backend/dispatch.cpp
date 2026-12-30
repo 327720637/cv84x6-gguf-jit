@@ -271,6 +271,8 @@ Result GraphDispatch::try_mtp(const CachedCgraphMtpEntry* mcached) const {
                 }
                 return GGML_STATUS_SUCCESS;
             }
+            // The general fallback cannot read device-sharded weights.
+            if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) return st;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[cv84x6-ggml] fused MTP execution error: %s\n", e.what());
             return GGML_STATUS_FAILED;

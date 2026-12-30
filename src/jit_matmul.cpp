@@ -1340,8 +1340,128 @@ Dq2MatMulTilingInfo plan_dq2_matmul_tiling(const Dq2MatMulConfig& cfg,
                              std::to_string(cfg.N) + ")");
 }
 
+namespace {
+
+// The output is produced in parallel N stripes. Pack the four stores of
+// each stripe into the now dead normalization buffer, so the two ranks
+// can exchange contiguous BF16 values without a second matmul or K split.
+// All four GDMA streams issue the same number of equal-width stripes.
+struct ProjectionExchange {
+    MultiCoreCmdBuffer& cmd;
+    const Dq2MatMulConfig& cfg;
+    uint64_t scratch;
+    uint32_t sequence;
+    uint32_t core;
+    uint32_t tn;
+    uint32_t n_per_core;
+
+    struct Stripe {
+        uint32_t cols;
+        uint32_t elems;
+        uint64_t packed;
+        uint64_t l2;
+    };
+
+    Stripe stripe(uint32_t t) const {
+        const uint32_t cols = std::min(tn, n_per_core - t * tn);
+        const uint32_t elems = cfg.M * cols;
+        const auto before = uint64_t(t) * tn * kCoreNum * cfg.M;
+        const auto packed = make_tagged_addr(cfg.tag_output, scratch + before * 2u);
+        const auto l2 = kL2SramBaseAddr + (t & 1u) * (kL2SramSizeBytes / 2u);
+        return {cols, elems, packed, l2};
+    }
+
+    // Stage into one L2 half alongside BDC work and the previous exchange
+    // on the other half. A core owns its own slice until the GDMA barrier.
+    void stage(uint32_t t, uint32_t local) const {
+        auto& st = cmd.core(core);
+        const auto p = stripe(t);
+        const auto offset = core * p.elems * 2u;
+        auto store = make_l2s_y(cfg.M, p.cols, p.cols, local, cfg.tag_output, 0, 0, 0);
+        store.dst_addr = p.packed + offset;
+        st.emit_dma_tensor(store);
+        DmaGeneralDesc copy;
+        copy.src_addr = store.dst_addr;
+        copy.dst_addr = p.l2 + offset;
+        copy.src_wsize = p.elems;
+        st.emit_dma_general(copy);
+    }
+
+    void drain(uint32_t t) const {
+        auto& st = cmd.core(core);
+        const auto p = stripe(t);
+        const auto offset = core * p.elems * 2u;
+        DmaGeneralDesc copy;
+        copy.src_addr = p.l2 + offset;
+        copy.dst_addr = p.packed + offset;
+        copy.src_wsize = p.elems;
+        st.emit_dma_general(copy);
+        // DMA_general addresses L2, DMA_tensor restores the DDR stride.
+        auto unpack = make_l2s_y(cfg.M, p.cols, cfg.N, 0, cfg.tag_output, cfg.offset_output,
+                                  0, core * n_per_core + t * tn);
+        unpack.src_addr = copy.dst_addr;
+        unpack.src_nstride = unpack.src_hstride = 1;
+        unpack.src_cstride = p.cols;
+        st.emit_dma_tensor(unpack, PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+    }
+
+    uint8_t handshake(uint32_t t) const {
+        return static_cast<uint8_t>(kC2cCdmaSyncBase + 2u * ((sequence + t) & 1u));
+    }
+
+    void rendezvous(uint32_t t) const {
+        auto& st = cmd.core(core);
+        if (t && core == kCoreNum - 1u) st.emit_gdma_msg_sync(handshake(t - 1u) + 1u, 2u);
+        st.emit_gdma_msg_sync(kC2cGdmaBarrierBase + (t & 1u), kCoreNum);
+    }
+
+    // Called outside the per-core parallel region, after staging stripe t.
+    // One barrier confirms both that t is staged and that t-1 has arrived.
+    void advance(uint32_t t) const {
+        rendezvous(t);
+        if (core == kCoreNum - 1u) {
+            const auto p = stripe(t);
+            auto& cdma = cmd.cdma();
+            const auto sync = [&](uint8_t id) {
+                cdma.emit_nop();
+                cdma.emit_tx_send_msg(id, 2u);
+                cdma.emit_tx_wait_msg(id, 2u);
+                cdma.emit_nop();
+            };
+            cmd.core(core).emit_gdma_msg_sync(handshake(t), 2u);
+            sync(handshake(t));
+            CdmaSendDesc send;
+            send.n_elems = p.elems * kCoreNum;
+            send.src_addr = p.packed;
+            cdma.emit_send(send);
+            CdmaRecvDesc recv;
+            recv.n_elems = send.n_elems;
+            recv.dst_addr = p.l2;
+            cdma.emit_recv(recv);
+            sync(handshake(t) + 1u);
+        }
+        if (t) drain(t - 1u);
+        if ((t + 1u) * tn >= n_per_core) {
+            rendezvous(t + 1u);
+            drain(t);
+        } else if (t && (t + 2u) * tn > n_per_core) {
+            // A narrower tail moves L2 slice boundaries. Finish draining
+            // every core's old slice before reusing the same L2 half.
+            cmd.core(core).emit_msg_sync(0x18, 2u * kCoreNum);
+        }
+    }
+};
+
+} // namespace
+
 Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           const Dq2MatMulConfig& cfg) {
+    return emit_dq2_matmul_4core(cmd_buf, cfg, nullptr);
+}
+
+Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
+                                          const Dq2MatMulConfig& cfg,
+                                          C2cProjection* exchange) {
     const uint32_t num_cores = cmd_buf.num_cores();
     Dq2MatMulTilingInfo tiling = plan_dq2_matmul_tiling(cfg, num_cores);
     uint32_t max_core_n = *std::max_element(tiling.core_n_len, tiling.core_n_len + num_cores);
@@ -1362,6 +1482,17 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     const bool single_k = (tiling.tk == cfg.K);
     const uint32_t out_n_stride = (cfg.out_n_stride > 0) ? cfg.out_n_stride : cfg.N;
 
+    // All four cores must stage the same stripes and one entire row
+    // tile. Amortize packing and scattering over eight half-L2 transfers,
+    // or four when multiple streams share the same projection program.
+    const uint64_t min_output = (cfg.rows_per_sequence ? 2ull : 4ull) * kL2SramSizeBytes;
+    const bool reduce = exchange && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
+                        tiling.tm == cfg.M && (single_k || tiling.use_k_outer_resident_y) &&
+                        uint64_t(cfg.M) * cfg.N * 2u >= min_output &&
+                        max_core_n / tiling.tn >= 8u &&
+                        uint64_t(tiling.tn) * cfg.M * kCoreNum * 2u <= kL2SramSizeBytes / 2u &&
+                        max_core_n * kCoreNum == cfg.N && !cfg.out_n_offset && !cfg.out_n_stride;
+    if (exchange) exchange->emitted = reduce;
     if (cfg.emit_barriers) {
         cmd_buf.emit_all_cores_barrier(cfg.start_msg_id);
     }
@@ -1371,6 +1502,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t n_base = tiling.core_n_start[c];
         const uint32_t n_len = tiling.core_n_len[c];
         if (n_len == 0) continue;
+        const ProjectionExchange stripe{cmd_buf, cfg, reduce ? exchange->scratch : 0,
+                                        reduce ? exchange->sequence : 0, c, tiling.tn, n_len};
         const uint64_t core_w_off = cfg.offset_weight + (cfg.weight_per_core_sliced ? c * cfg.weight_core_stride : 0ULL);
         const uint64_t core_whi_off = plane1_base_off + (cfg.weight_per_core_sliced ? c * cfg.weight_hi_core_stride : 0ULL);
         const uint64_t core_q_off = cfg.offset_scale_zp + (cfg.weight_per_core_sliced ? c * cfg.scale_core_stride : 0ULL);
@@ -1450,6 +1583,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     uint32_t local_n_off = t_idx * tiling.tn;
                     uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
                     uint32_t buf = t_idx & 1u;
+                    if (reduce) return stripe.stage(t_idx, lmem.y_out_addr[buf]);
                     st.emit_dma_tensor(
                         make_l2s_y(tm, tn, out_n_stride, lmem.y_out_addr[buf],
                                    cfg.tag_output, cfg.offset_output,
@@ -1493,10 +1627,12 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                 lmem.y_out_addr[buf], /*accumulate=*/false));
                     }
                     st.parallel_end();
+                    if (reduce && t) stripe.advance(t - 1u);
                 }
 
                 // Epilogue: store final tile
                 store_n_tile(num_n_tiles - 1);
+                if (reduce) stripe.advance(num_n_tiles - 1u);
             }
         } else if (tiling.use_k_outer_resident_y) {
             // Generic K-Outer Resident-Y Multi-K Pipeline:
@@ -1554,6 +1690,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         uint32_t local_n_off = t_idx * tiling.tn;
                         uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
                         uint32_t y_slot_addr = lmem.y_all_base_addr + t_idx * lmem.y_all_slot_stride;
+                        if (reduce) return stripe.stage(t_idx, y_slot_addr);
                         st.emit_dma_tensor(
                             make_l2s_y(tm, tn, out_n_stride, y_slot_addr,
                                        cfg.tag_output, cfg.offset_output,
@@ -1592,9 +1729,11 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                         lmem.y_part_addr));
                         }
                         st.parallel_end();
+                        if (reduce && is_last_k && t) stripe.advance(t - 1u);
                     }
                     if (is_last_k) {
                         store_y_slot(num_n_tiles - 1);
+                        if (reduce) stripe.advance(num_n_tiles - 1u);
                     }
                 }
             }
@@ -1725,6 +1864,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         cmd_buf.emit_all_cores_barrier(cfg.end_msg_id);
     }
 
+    if (reduce) exchange->sequence += div_up(max_core_n, tiling.tn);
     return tiling;
 }
 

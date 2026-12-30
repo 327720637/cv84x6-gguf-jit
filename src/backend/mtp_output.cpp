@@ -1,5 +1,6 @@
 #include "sampling.hpp"
 #include "mtp_request.hpp"
+#include "multi/tp_exec_internal.hpp"
 #include "conversion.hpp"
 #include "sequence.hpp"
 
@@ -151,25 +152,33 @@ void MtpRequest::execute_head() {
     }
 }
 
-void MtpRequest::publish_logits() {
+void MtpRequest::publish_logits(MultiDeviceGroup* group, uint32_t vocab_rank) {
     // Materialize logits / d2t / TopK backend sampling / Greedy backend sampling!
     if (m.has_lm_head && fused_lm_ran && m.n_outputs > 0) {
         const size_t draft_elems = static_cast<size_t>(m.n_outputs) * m.draft_vocab_size;
+        // A plain logits tensor is backed by the pending ION entry below.
+        // Gather eagerly only for host sampling or draft-to-target remapping.
+        const bool need_values = m.has_d2t || !m.topk_rows.empty() || !m.sampled_rows.empty();
         const uint16_t* logits_bf16 = nullptr;
-        const uint16_t* mapped_l = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(ctx.logits_ion.map()) : nullptr;
-        if (mapped_l) {
-            ctx.logits_ion.invalidate(0, draft_elems * sizeof(uint16_t));
-            logits_bf16 = mapped_l;
-        } else {
-            ctx.host_bf16_out.resize(draft_elems);
-            ctx.logits_ion.download(ctx.host_bf16_out.data(), draft_elems * sizeof(uint16_t), 0);
-            logits_bf16 = ctx.host_bf16_out.data();
+        if (need_values && group) {
+            logits_bf16 = gather_tp_logits(ctx, *group, m.n_outputs, m.draft_vocab_size, vocab_rank);
+        } else if (need_values) {
+            const uint16_t* mapped_l = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(ctx.logits_ion.map()) : nullptr;
+            if (mapped_l) {
+                ctx.logits_ion.invalidate(0, draft_elems * sizeof(uint16_t));
+                logits_bf16 = mapped_l;
+            } else {
+                ctx.host_bf16_out.resize(draft_elems);
+                ctx.logits_ion.download(ctx.host_bf16_out.data(), draft_elems * sizeof(uint16_t), 0);
+                logits_bf16 = ctx.host_bf16_out.data();
+            }
         }
 
         if (!m.has_d2t && m.logits_tensor != nullptr && m.logits_tensor->buffer != nullptr) {
             if (auto* lb = find_buffer(m.logits_tensor->buffer)) {
                 PendingLogitsEntry pe;
-                pe.kind = PendingLogitsKind::ReadyIon;
+                pe.kind = group ? PendingLogitsKind::ReadyMultiIon : PendingLogitsKind::ReadyIon;
+                pe.multi_vocab_rank = vocab_rank;
                 pe.backend_ctx = &ctx;
                 pe.gen = ctx.pending_logits_gen;
                 pe.n_outputs = m.n_outputs;

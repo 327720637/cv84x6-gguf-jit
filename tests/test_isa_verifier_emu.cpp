@@ -992,11 +992,11 @@ TEST_CASE(g3_emu_gqa_attention_cb_vnorm_gate_and_kv_share) {
     }
 }
 
-TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
-    DetRng rng(0x369CF2581470ULL);
-    const uint32_t nk = 4, nv = 8, D = 128, ck = 4;
+static void check_multislot_gdn(DetRng& rng, uint32_t cores, uint32_t nk, uint32_t nv,
+                                uint32_t n_seqs, bool bf16) {
+    const uint32_t D = 128, ck = 4;
     const uint32_t key_dim = nk * D, val_dim = nv * D, conv_dim = 2u * key_dim + val_dim;
-    const uint32_t n_seqs = 2, M = n_seqs; // CB B=2 decode!
+    const uint32_t M = n_seqs;
 
     auto qkv_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * conv_dim, -0.4f, 0.4f));
     auto z_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * val_dim, -0.8f, 0.8f));
@@ -1008,6 +1008,10 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     auto ssm_norm = make_rand_f32(rng, D, 0.7f, 1.3f);
     auto conv_state = make_rand_f32(rng, n_seqs * ck * conv_dim, -0.2f, 0.2f);
     auto rec_state = make_rand_f32(rng, n_seqs * nv * D * D, -0.1f, 0.1f);
+
+    const auto rec_bf = f32_vec_to_bf16(rec_state);
+    if (bf16) rec_state = bf16_vec_to_f32(rec_bf);
+    std::vector<float> ref_rec(rec_state.size());
 
     // Pure FP32 reference for Gated DeltaNet
     auto qkv_f = bf16_vec_to_f32(qkv_bf16);
@@ -1067,6 +1071,7 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
                 }
                 o[vi] = static_cast<float>(ov);
             }
+            std::copy(S.begin(), S.end(), ref_rec.begin() + (s * nv + vh) * D * D);
             double ss = 0.0;
             for (uint32_t d = 0; d < D; ++d) ss += static_cast<double>(o[d]) * o[d];
             float rinv = 1.0f / std::sqrt(static_cast<float>(ss / D) + 1e-6f);
@@ -1092,9 +1097,10 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     gc.offset_dt_bias = gc.offset_neg_a + 256u;
     gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
     gc.conv_state_slot_stride = ck * conv_dim * 4u;
-    gc.rec_state_slot_stride = nv * D * D * 4u;
+    gc.rec_state_bf16 = bf16;
+    gc.rec_state_slot_stride = nv * D * D * (bf16 ? 2u : 4u);
 
-    MultiCoreCmdBuffer cmd(CoreTopology{0, 4, true});
+    MultiCoreCmdBuffer cmd(CoreTopology{0, cores, true});
     emit_gdn_core_4core(cmd, gc);
     cmd.finalize();
     ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
@@ -1114,7 +1120,8 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     emu.write_region(gc.tag_weights, gc.offset_dt_bias, dt_bias.data(), dt_bias.size() * 4u);
     emu.write_region(gc.tag_weights, gc.offset_ssm_norm, ssm_norm.data(), ssm_norm.size() * 4u);
     emu.write_region(gc.tag_conv_state, 0, conv_state.data(), conv_state.size() * 4u);
-    emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
+    if (bf16) emu.write_region(gc.tag_rec_state, 0, rec_bf.data(), rec_bf.size() * 2u);
+    else emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
 
     auto er = emu.execute(cmd, true);
     if (!er.ok) std::printf("  [EMU-FAIL] gdn_cb: %s\n", er.error.c_str());
@@ -1123,6 +1130,32 @@ TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
     std::vector<uint16_t> got(M * val_dim);
     emu.read_region(gc.tag_act, gc.offset_out, got.data(), got.size() * 2u);
     assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "gdn_multislot_cb");
+
+    std::vector<float> history(conv_state.size());
+    emu.read_region(gc.tag_conv_state, 0, history.data(), history.size() * 4u);
+    for (size_t s = 0; s < n_seqs; ++s) {
+        const size_t off = s * ck * conv_dim;
+        for (size_t i = conv_dim; i < (ck - 1u) * conv_dim; ++i)
+            ASSERT_EQ(history[off + i], conv_state[off + i + conv_dim]);
+        for (size_t i = 0; i < conv_dim; ++i)
+            ASSERT_EQ(history[off + (ck - 1u) * conv_dim + i], qkv_f[s * conv_dim + i]);
+    }
+    if (bf16) {
+        std::vector<uint16_t> state(rec_bf.size());
+        emu.read_region(gc.tag_rec_state, 0, state.data(), state.size() * 2u);
+        rec_state = bf16_vec_to_f32(state);
+    } else {
+        emu.read_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
+    }
+    assert_accuracy_ok(ref_rec, rec_state, 0.9995, "gdn_multislot_states");
+}
+
+TEST_CASE(g3_emu_gdn_core_decode_and_multislot_cb) {
+    DetRng rng(0x369CF2581470ULL);
+    const uint32_t D = 128, ck = 4;
+    check_multislot_gdn(rng, 4, 4, 8, 2, false);
+    check_multislot_gdn(rng, 2, 4, 12, 5, true);
+    check_multislot_gdn(rng, 1, 2, 2, 3, false);
 
     // Also verify M=1, n_seqs=1 LMEM-fused vectorized path across both 1-chip (nk=16,nv=32)
     // and TP=2 (nk=8,nv=16) topologies, checking output + updated conv_state[1..3] + rec_state!
@@ -2315,11 +2348,148 @@ TEST_CASE(g3_emu_mxfp4_matmul_and_swiglu_exact) {
     }
 }
 
+TEST_CASE(g3_emu_gdn_batched_recurrence_matches_every_slot) {
+    auto compare = [](uint32_t cores, uint32_t d, uint32_t ratio, uint32_t tokens,
+                      uint32_t slots, bool bf16, bool expect_grouped,
+                      int accepted = -1, bool keep = false) {
+        const uint32_t nk = 2u * cores, nv = nk * ratio;
+        const uint32_t m = slots * tokens, conv = (2u * nk + nv) * d, val = nv * d;
+        const auto nl = plan_neuron_layout(m, 256, 256, 4, 4, 64, false, nk, nv, d);
+        GdnCoreConfig gc;
+        gc.M = m;
+        gc.n_seqs = slots;
+        gc.num_k_heads = nk;
+        gc.num_v_heads = nv;
+        gc.head_dim = d;
+        gc.serial_short = true;
+        gc.slot_conv_w = kSlotGdnConvW;
+        gc.rec_state_bf16 = bf16;
+        gc.offset_qkv = nl.gdn_qkv;
+        gc.offset_z = nl.gdn_z;
+        gc.offset_alpha = nl.gdn_alpha;
+        gc.offset_beta = nl.gdn_beta;
+        gc.offset_conv_buf = nl.gdn_conv_buf;
+        gc.offset_qkv_act = nl.gdn_qkv_act;
+        gc.offset_gb_buf = nl.gdn_gb_buf;
+        gc.offset_o_buf = nl.gdn_o_buf;
+        gc.offset_out = nl.attn_out;
+        gc.offset_wy_const = nl.gdn_wy_const;
+        gc.offset_neg_a = align_up_sz(gc.conv_kernel * conv * 4u, 256u);
+        gc.offset_dt_bias = gc.offset_neg_a + 256u;
+        gc.offset_ssm_norm = gc.offset_dt_bias + 256u;
+        gc.gdn_is_replay = accepted >= 0;
+        gc.gdn_replay_keep = keep;
+        const uint32_t pending = gc.gdn_is_replay ? 8u : 0u;
+        gc.gdn_replay_n_pend = pending;
+        gc.spk_slot_stride = pending * nk * d * 4u;
+        gc.spv_slot_stride = pending * val * 4u;
+        gc.spgb_slot_stride = pending * nv * 8u;
+        for (uint32_t s = 0; s < slots && gc.gdn_is_replay; ++s) {
+            gc.gdn_replay_n_rep[s] = (static_cast<uint32_t>(accepted) + s) % (pending + 1u);
+        }
+        const uint32_t hist = gc.gdn_is_replay ? 3u + pending : gc.conv_kernel;
+        gc.conv_state_slot_stride = hist * conv * 4u + 256u;
+        gc.rec_state_slot_stride = nv * d * d * (bf16 ? 2u : 4u) + 256u;
+        size_t tap_loads[2]{};
+        auto run = [&](bool grouped, size_t& commands) {
+            const char* opt = gc.gdn_is_replay ? "CV84X6_NO_GDN_REPLAY_BATCH" :
+                              tokens <= 32 ? "CV84X6_NO_GDN_SERIAL_BATCH" : "CV84X6_NO_GDN_PREFILL_BATCH";
+            if (!grouped) setenv(opt, "1", 1);
+            MultiCoreCmdBuffer cmd(cores, 0);
+            const auto peak = emit_gdn_core_4core(cmd, gc);
+            unsetenv(opt);
+            cmd.finalize();
+            ASSERT_TRUE(peak <= kLaneSize);
+            ASSERT_TRUE(verify_cmd_buffer(cmd).ok);
+            commands = cmd.core(0).bdc_cmd_count() + cmd.core(0).gdma_cmd_count();
+            for (const auto& p : cmd.patch_table()) {
+                if (p.role == PatchRole::Weight && p.slot_id == kSlotGdnConvW) ++tap_loads[grouped];
+            }
+            IsaEmulator emu;
+            DetRng rng(0x351A6u);
+            emu.alloc_region(gc.tag_act, nl.total_bytes);
+            emu.alloc_region(gc.tag_weights, gc.offset_ssm_norm + d * 4u);
+            emu.alloc_region(gc.tag_conv_state, slots * gc.conv_state_slot_stride);
+            emu.alloc_region(gc.tag_rec_state, slots * gc.rec_state_slot_stride);
+            std::vector<uint8_t> masks;
+            fill_gdn_wy_constants(masks);
+            emu.write_region(gc.tag_act, gc.offset_wy_const, masks.data(), masks.size());
+            auto fill = [&](uint8_t tag, uint64_t off, size_t n, bool half, float lo, float hi) {
+                auto data = make_rand_f32(rng, n, lo, hi);
+                if (half) emu.write_region(tag, off, f32_vec_to_bf16(data).data(), n * 2u);
+                else emu.write_region(tag, off, data.data(), n * 4u);
+            };
+            fill(gc.tag_act, gc.offset_qkv, m * conv, true, -0.3f, 0.3f);
+            fill(gc.tag_act, gc.offset_z, m * val, true, -0.6f, 0.6f);
+            fill(gc.tag_act, gc.offset_alpha, m * nv, true, -0.4f, 0.4f);
+            fill(gc.tag_act, gc.offset_beta, m * nv, true, -0.4f, 0.4f);
+            fill(gc.tag_weights, gc.offset_conv_w, gc.conv_kernel * conv, false, -0.25f, 0.25f);
+            fill(gc.tag_weights, gc.offset_neg_a, nv, false, -0.35f, -0.05f);
+            fill(gc.tag_weights, gc.offset_dt_bias, nv, false, -0.15f, 0.15f);
+            fill(gc.tag_weights, gc.offset_ssm_norm, d, false, 0.7f, 1.3f);
+            const std::pair<uint8_t, uint64_t> extra[] = {
+                {gc.tag_replay_spk, slots * gc.spk_slot_stride},
+                {gc.tag_replay_spv, slots * gc.spv_slot_stride},
+                {gc.tag_replay_spgb, slots * gc.spgb_slot_stride},
+            };
+            for (const auto& [tag, size] : extra) {
+                if (!size) continue;
+                emu.alloc_region(tag, size);
+                fill(tag, 0, size / 4, false, -0.2f, 0.2f);
+            }
+            for (uint32_t i = 0; i < slots; ++i) {
+                fill(gc.tag_conv_state, i * gc.conv_state_slot_stride, hist * conv, false, -0.15f, 0.15f);
+                fill(gc.tag_rec_state, i * gc.rec_state_slot_stride, nv * d * d, bf16, -0.05f, 0.05f);
+            }
+            ASSERT_TRUE(emu.execute(cmd, true).ok);
+            // Include the poisoned padding between slots to catch an incorrect DDR pitch.
+            const size_t out_bytes = m * val * 2u;
+            const size_t conv_off = out_bytes + slots * gc.rec_state_slot_stride;
+            std::vector<uint8_t> result(conv_off + slots * gc.conv_state_slot_stride);
+            emu.read_region(gc.tag_conv_state, 0, result.data() + conv_off, slots * gc.conv_state_slot_stride);
+            emu.read_region(gc.tag_act, gc.offset_out, result.data(), out_bytes);
+            emu.read_region(gc.tag_rec_state, 0, result.data() + out_bytes, slots * gc.rec_state_slot_stride);
+            for (const auto& [tag, size] : extra) {
+                if (!size) continue;
+                const size_t pos = result.size();
+                result.resize(pos + size);
+                emu.read_region(tag, 0, result.data() + pos, size);
+            }
+            return result;
+        };
+        size_t before = 0, after = 0;
+        const auto ref = run(false, before);
+        const auto got = run(true, after);
+        ASSERT_TRUE(got == ref);
+        ASSERT_TRUE(expect_grouped ? after < before : after == before);
+        return tap_loads[1] > 0 && tap_loads[1] < tap_loads[0];
+    };
+    compare(1, 16, 1, 3, 2, false, true);
+    compare(2, 64, 2, 7, 3, true, true);
+    compare(4, 128, 3, 32, 1, true, true);
+    compare(1, 128, 4, 11, 2, false, true);
+    compare(1, 256, 4, 32, 1, true, false);
+    // Complete lane groups share four convolution taps across streams.
+    ASSERT_TRUE(compare(1, 16, 2, 16, 4, false, true));
+    ASSERT_TRUE(compare(2, 64, 1, 32, 5, true, true));
+    ASSERT_TRUE(!compare(1, 64, 1, 64, 3, false, true));
+    ASSERT_TRUE(compare(2, 128, 3, 64, 4, true, true));
+    compare(1, 128, 2, 128, 3, false, true);
+    compare(1, 64, 1, 65, 2, true, false);
+    // Verify, accept a prefix longer than the next packet, reject all and
+    // commit without keeping another speculative packet.
+    compare(1, 64, 2, 4, 3, false, true, 1, true);
+    compare(2, 128, 3, 1, 1, true, true, 5, true);
+    compare(1, 64, 1, 3, 1, true, true, 0, true);
+    compare(1, 128, 3, 5, 1, true, true, 8, false);
+    compare(2, 128, 2, 4, 2, true, true, 2, true);
+}
+
 TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
     DetRng rng(0x51A5E501ULL);
-    // 1. Fused GDN Stage 5 (RMSNormGated * SiLU(z) inside Stage 4 WY recurrence) at M=64, D=128
-    {
-        const uint32_t M = 64u, nk = 4u, nv = 8u, D = 128u, ck = 4u;
+    // Cover the last lane, a partial lane group, and a partial WY block.
+    for (uint32_t M : {64u, 79u}) {
+        const uint32_t nk = 4u, nv = M == 64u ? 8u : 12u, D = 128u, ck = 4u;
         const uint32_t key_dim = nk * D, val_dim = nv * D, conv_dim = 2u * key_dim + val_dim;
         auto qkv_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * conv_dim, -0.3f, 0.3f));
         auto z_bf16 = f32_vec_to_bf16(make_rand_f32(rng, M * val_dim, -0.6f, 0.6f));
@@ -2377,13 +2547,36 @@ TEST_CASE(g3_emu_gdn_prefill_fused_stage5_and_1pass_conv_parity) {
             emu.write_region(gc.tag_rec_state, 0, rec_state.data(), rec_state.size() * 4u);
             ASSERT_TRUE(emu.execute(cmd, true).ok);
 
+            // Check all four convolution taps against the unshifted input.
+            // The first three history rows make the same BF16 round trip
+            // as the staged projection. V is stored head-major without L2 norm.
+            const auto input = bf16_vec_to_f32(qkv_bf16);
+            const auto history = bf16_vec_to_f32(f32_vec_to_bf16(conv_state));
+            std::vector<float> values(M * val_dim);
+            emu.read_region(gc.tag_act, gc.offset_qkv_act + 2ull * key_dim * M * sizeof(float),
+                            values.data(), values.size() * sizeof(float));
+            for (uint32_t t = 0; t < M; ++t) {
+                for (uint32_t i = 0; i < val_dim; ++i) {
+                    const uint32_t ch = 2u * key_dim + i;
+                    float sum = 0;
+                    for (uint32_t tap = 0; tap < ck; ++tap) {
+                        const auto row = t + tap;
+                        const float x = row < 3 ? history[(row + 1u) * conv_dim + ch]
+                                                : input[(row - 3u) * conv_dim + ch];
+                        sum += x * conv_w[tap * conv_dim + ch];
+                    }
+                    const auto at = (i / D * M + t) * D + i % D;
+                    ASSERT_TRUE(std::fabs(values[at] - sum / (1.0f + std::exp(-sum))) < 1e-5f);
+                }
+            }
+
             std::vector<uint16_t> out(M * val_dim);
             emu.read_region(gc.tag_act, gc.offset_out, out.data(), out.size() * 2u);
             return out;
         };
 
-        const auto out_fused = run_gdn(/*no_fuse_out=*/false);
-        const auto out_split = run_gdn(/*no_fuse_out=*/true);
+        const auto out_fused = run_gdn(/*do_fuse=*/true);
+        const auto out_split = run_gdn(/*do_fuse=*/false);
         ASSERT_EQ(std::memcmp(out_fused.data(), out_split.data(), out_fused.size() * sizeof(uint16_t)), 0);
     }
 
@@ -2625,10 +2818,12 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
             }
             emu.alloc_region(10, rope_buf.size() + 256u);
 
-            if (cs.n_streams > 1u) {
+            if (cs.n_streams > 1u || cs.use_splitk) {
                 // Re-emit with single unified K/V buffer (Tag 5 holds K at 0 and V at v_base) so per_token_kv_write tags work identically to runtime
                 const uint64_t kv_sz = align_up_sz(k_cache_bf16.size() * 2u, 4096u);
-                ac.tag_kv_k_read = 5; ac.tag_kv_v_read = 5;
+                // Only tag 5 is bound, even for one active slot of a larger batch.
+                ac.per_stream_kv_read = true;
+                for (uint32_t s = 0; s < cs.n_streams; ++s) ac.kv_read_tags[s] = 5;
                 ac.offset_kv_k_read = 0; ac.offset_kv_v_read = kv_sz;
                 ac.offset_kv_k_write = 0; ac.offset_kv_v_write = kv_sz;
                 MultiCoreCmdBuffer ucmd(topo);
@@ -2641,7 +2836,12 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
                 uemu.alloc_region(5, kv_sz * 2u + 256u);
                 for (uint32_t s = 0; s < cs.n_streams; ++s) {
                     const uint64_t shift = static_cast<uint64_t>(pos_start + s) * cs.D * 2ULL;
-                    uemu.bind_alias_region(static_cast<uint8_t>(20u + s), 5, shift, kv_sz * 2u - shift);
+                    if (ac.per_token_kv_write) {
+                        uemu.bind_alias_region(ac.kv_write_tags[s], 5, shift, kv_sz * 2u - shift);
+                    } else {
+                        uemu.bind_alias_region(ac.tag_kv_k_write, 5, shift, kv_sz * 2u - shift);
+                        uemu.bind_alias_region(ac.tag_kv_v_write, 5, shift, kv_sz * 2u - shift);
+                    }
                 }
                 uemu.alloc_region(10, rope_buf.size() + 256u);
                 uemu.write_region(4, ac.offset_q, qkv_bf16.data(), qkv_bf16.size() * 2u);
@@ -2656,7 +2856,7 @@ TEST_CASE(per_head_scalar_attn_gate_and_fused_qkv_g2_g3) {
                 std::vector<uint16_t> got(cs.M * q_dim);
                 uemu.read_region(4, ac.offset_out, got.data(), got.size() * 2u);
                 assert_accuracy_ok(ref_out, bf16_vec_to_f32(got), 0.999, "per_head_gate_fused_qkv_cb");
-                continue;
+                if (cs.n_streams > 1u) continue;
             }
 
             emu.write_region(4, ac.offset_q, qkv_bf16.data(), qkv_bf16.size() * 2u);

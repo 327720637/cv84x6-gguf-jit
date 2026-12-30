@@ -6,6 +6,7 @@
 #include "tp_plan_cache.hpp"
 #include "backend/buffer.hpp"
 #include "backend/dense_request.hpp"
+#include "backend/plans.hpp"
 #include "backend/moe/request.hpp"
 #include "cv84x6/jit_c2c.hpp"
 
@@ -69,6 +70,13 @@ struct TpDenseRankPlan {
     std::vector<detail::StaticProgram> ffn_cmds;
     detail::StaticProgram head_cmd;
     std::vector<detail::StaticProgram> c2c_fused_segs;
+    struct BoundSegment {
+        ProgramPtr image;
+        detail::LayerBindings::Bases bases;
+        size_t layers;
+    };
+    std::vector<BoundSegment> c2c_segments;
+    ProgramPtr cache_update;
 
     // Pre-encoded PreparedLaunch payloads for zero-alloc decode (rebuilt only if ION addresses change)
     uint64_t prep_addrs_hash = 0;
@@ -201,9 +209,32 @@ struct TpCachedGraphEntry {
     std::vector<std::vector<uint64_t>> rank_gdn_conv4_layer_offs;
 };
 
+struct TpC2cSegment {
+    struct Layer {
+        DenseLayerTemplate shape;
+        detail::LayerBindings binding;
+        detail::LayerBindings::Bases origin;
+    };
+    std::vector<Layer> layers;
+    detail::LayerBindings::Usage usage;
+    ProgramPtr program;
+};
+
+struct TpC2cTemplates {
+    RecurrentTemplates::Key owner{};
+    std::vector<std::shared_ptr<const TpC2cSegment>> images;
+};
+
+struct TpDraftRankPlan {
+    std::vector<detail::StaticProgram> before_reduce;
+    CachedMtpPlan tail;
+};
+
 struct MultiTpCache {
     static constexpr size_t kMaxPlans = 24;
     TpPlanCache<TpDenseRankPlan, kMaxPlans> dense_plans;
+    TpPlanCache<TpDraftRankPlan, kMaxPlans> draft_plans;
+    std::vector<TpC2cTemplates> c2c_recurrent; // one owner per rank
     TpPlanCache<TpMoeRankPlan, kMaxPlans> moe_plans;
     TpPlanCache<TpPmoeRankPlan, kMaxPlans> pmoe_plans;
     std::vector<TpHeadRankPlan> head_plans;
@@ -288,6 +319,9 @@ void fill_tp_dense_layer_cfg(const BackendContext& sc,
                              bool fused_swiglu,
                              TransformerLayerConfig& tcfg,
                              uint64_t& out_gdn_conv_w_off);
+
+const uint16_t* gather_tp_logits(BackendContext& ctx, MultiDeviceGroup& group, uint32_t n_rows,
+                                 uint32_t full_vocab, uint32_t vocab_rank);
 
 void run_tp_sharded_prefill_head(BackendContext& ctx,
                                  MultiDeviceGroup& group,
