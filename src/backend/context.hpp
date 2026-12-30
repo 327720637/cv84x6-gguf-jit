@@ -8,6 +8,7 @@
 #include "cv84x6/jit_mtp.hpp"
 #ifdef CV84X6_ENABLE_BMLIB
 #include "plans.hpp"
+#include "vision_plan.hpp"
 #include "bounded_cache.hpp"
 #endif
 
@@ -248,6 +249,11 @@ struct BackendContext {
     CachedMtpPlan tail_mtp_plan;
     std::unordered_map<uint64_t, CachedVitPlan> vit_plans;
     std::deque<uint64_t> vit_lru;
+    IonBuffer vit_act_ion;
+    IonBuffer vit_dyn_ion;
+    IonBuffer vit_out_ion;
+    std::unordered_map<uint64_t, VitRunPlan> vit_run_plans;
+    std::unordered_map<uint64_t, std::vector<VitSharedProgramEntry>> vit_shared_programs;
     static constexpr size_t kMaxVisionAuxPlans = 32;
     std::unordered_map<uint64_t, CachedVisionAuxPlan> vision_aux_plans;
     std::deque<uint64_t> vision_aux_lru;

@@ -3,6 +3,9 @@
 #include "context.hpp"
 #include "cv84x6/vision.hpp"
 
+#include <array>
+#include <vector>
+
 namespace cv84x6::backend {
 
 struct VitLayout {
@@ -34,6 +37,59 @@ inline constexpr uint32_t kVitSlotKW   = 15u;
 inline constexpr uint32_t kVitSlotKB   = 16u;
 inline constexpr uint32_t kVitSlotVW   = 17u;
 inline constexpr uint32_t kVitSlotVB   = 18u;
+
+// Per-tensor tag + sub-256B remainder for single-layer template reuse across layers.
+// Dedicated user tags (disjoint from kTagActNeuron=4, kTagRopeMask=10, kTagLogitsOut=12)
+// allow one immutable uploaded StaticProgram to execute N layers via 256B-aligned tag bases.
+struct VitTagSlot {
+    uint8_t tag = 0;
+    uint16_t rem = 0; // byte_offset & 255
+};
+
+struct VitLinearTagOverride {
+    VitTagSlot w{};
+    VitTagSlot q{};
+    VitTagSlot b{};
+};
+
+struct VitLayerTagMap {
+    bool active = false;
+    VitTagSlot ln1_w{}, ln1_b{};
+    VitTagSlot qkv_w{}, qkv_q{}, qkv_b{};
+    VitTagSlot q_w{}, q_q{}, q_b{};
+    VitTagSlot k_w{}, k_q{}, k_b{};
+    VitTagSlot v_w{}, v_q{}, v_b{};
+    VitTagSlot q_norm_w{}, k_norm_w{};
+    VitTagSlot o_w{}, o_q{}, o_b{};
+    VitTagSlot attn_post_norm_w{};
+    VitTagSlot ln2_w{}, ln2_b{};
+    VitTagSlot gate_w{}, gate_q{}, gate_b{};
+    VitTagSlot fc1_w{}, fc1_q{}, fc1_b{};
+    VitTagSlot fc2_w{}, fc2_q{}, fc2_b{};
+    VitTagSlot ffn_post_norm_w{};
+    std::vector<VitReusableStep::TagBinding> bindings{};
+
+    std::array<uint16_t, VitReuseKey::kNumSlots> pack_slot_key() const noexcept {
+        auto enc = [](const VitTagSlot& s) -> uint16_t {
+            return static_cast<uint16_t>((uint16_t(s.tag) << 8) | (s.rem & 0xFFu));
+        };
+        return {
+            enc(ln1_w), enc(ln1_b),
+            enc(qkv_w), enc(qkv_q), enc(qkv_b),
+            enc(q_w), enc(q_q), enc(q_b),
+            enc(k_w), enc(k_q), enc(k_b),
+            enc(v_w), enc(v_q), enc(v_b),
+            enc(q_norm_w), enc(k_norm_w),
+            enc(o_w), enc(o_q), enc(o_b),
+            enc(attn_post_norm_w),
+            enc(ln2_w), enc(ln2_b),
+            enc(gate_w), enc(gate_q), enc(gate_b),
+            enc(fc1_w), enc(fc1_q), enc(fc1_b),
+            enc(fc2_w), enc(fc2_q), enc(fc2_b),
+            enc(ffn_post_norm_w),
+        };
+    }
+};
 
 struct VisionHalfPackHandle {
     uint64_t dev_addr = 0;
@@ -84,6 +140,10 @@ struct VitRequest {
     std::unordered_map<uint64_t, RepackedTensorInfo> vit_dq2{};
     VisionHalfPackHandle vit_pack{};
     CachedVitPlan* vplan = nullptr;
+    VitRunPlan* vrun = nullptr;
+    IonBuffer* act_ion = nullptr;
+    IonBuffer* dyn_ion = nullptr;
+    IonBuffer* out_ion = nullptr;
     uint8_t* act_mapped = nullptr;
 
     bool pack_weights(const ggml_tensor* ref_w);
@@ -98,12 +158,19 @@ struct VitRequest {
                          const MatchedVitClamp& cl, MatMulPostAct post_act,
                          bool fuse_residual, uint64_t res_off,
                          bool as_template, uint32_t w_slot, uint32_t b_slot,
-                         bool skip_in_clamp, uint16_t& msg) const;
+                         bool skip_in_clamp, uint16_t& msg,
+                         const VitLinearTagOverride* tag_ov = nullptr) const;
     VitLayout scratch_layout() const;
     void lookup_plan();
     MultiCoreCmdBuffer build_vit_block_cmd(const VitLayout& layout, size_t layer_idx,
                                            const MatchedVitLayer& l, bool as_template,
-                                           bool emit_start_barrier);
+                                           bool emit_start_barrier,
+                                           const VitLayerTagMap* tag_map = nullptr);
+    MultiCoreCmdBuffer build_vit_pre_qkv_cmd(const VitLayout& layout, const MatchedVitLayer& l);
+    MultiCoreCmdBuffer build_vit_attn_cmd(const VitLayout& layout, const MatchedVitLayer& l,
+                                          const VitTagSlot* qn_slot = nullptr,
+                                          const VitTagSlot* kn_slot = nullptr);
+    MultiCoreCmdBuffer build_vit_post_ffn_cmd(const VitLayout& layout, const MatchedVitLayer& l);
 };
 
 } // namespace cv84x6::backend

@@ -13,6 +13,7 @@
 #undef CV84X6_PP_C2C_CACHE_ONLY
 #include "test_framework.hpp"
 
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 #include "ggml.h"
@@ -24,6 +25,7 @@
 #include <cstring>
 #include <future>
 #include <memory>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -5635,6 +5637,437 @@ TEST_CASE(gdn_3d_state_and_pre_norm_output_crop_matching_and_fallback) {
         ggml_free(ctx);
     }
     ggml_backend_free(be);
+}
+
+TEST_CASE(vit_layer_template_reuse_multires_deepstack_eviction) {
+    if (g_plugin_path.empty()) return;
+    setenv("GGML_BACKEND_PATH", g_plugin_path.c_str(), 1);
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    ASSERT_TRUE(dev != nullptr);
+
+    struct ScopedEnv {
+        const char* name;
+        bool had_prev = false;
+        std::string prev;
+        ScopedEnv(const char* n, const char* val) : name(n) {
+            if (const char* cur = std::getenv(n)) {
+                had_prev = true;
+                prev = cur;
+            }
+            setenv(n, val, 1);
+        }
+        ~ScopedEnv() {
+            if (had_prev) setenv(name, prev.c_str(), 1);
+            else unsetenv(name);
+        }
+    };
+
+    auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b, float& max_abs) -> double {
+        ASSERT_EQ(a.size(), b.size());
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        max_abs = 0.0f;
+        for (size_t i = 0; i < a.size(); ++i) {
+            ASSERT_TRUE(std::isfinite(a[i]));
+            ASSERT_TRUE(std::isfinite(b[i]));
+            dot += static_cast<double>(a[i]) * b[i];
+            na += static_cast<double>(a[i]) * a[i];
+            nb += static_cast<double>(b[i]) * b[i];
+            max_abs = std::max(max_abs, std::fabs(a[i] - b[i]));
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / std::sqrt(na * nb)) : (max_abs == 0.0f ? 1.0 : 0.0);
+    };
+
+    auto fill_tensor = [](ggml_tensor* t, std::mt19937& rng, bool is_norm = false) {
+        const size_t n = static_cast<size_t>(ggml_nelements(t));
+        std::uniform_real_distribution<float> dist(is_norm ? 0.85f : -0.06f, is_norm ? 1.15f : 0.06f);
+        if (t->type == GGML_TYPE_F32) {
+            std::vector<float> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = dist(rng);
+            ggml_backend_tensor_set(t, v.data(), 0, n * sizeof(float));
+        } else if (t->type == GGML_TYPE_BF16) {
+            std::vector<uint16_t> v(n);
+            for (size_t i = 0; i < n; ++i) v[i] = f32_to_bf16(dist(rng));
+            ggml_backend_tensor_set(t, v.data(), 0, n * sizeof(uint16_t));
+        }
+    };
+
+    struct VitTestCfg {
+        int n_layers = 6;
+        int H = 256;
+        int ffn = 512;
+        int n_heads = 4;
+        int proj_dim = 320;
+        bool deepstack = false;
+        bool misalign_layers = false;
+        bool custom_rmsnorm_glu_qknorm = false;
+    };
+
+    // Build & execute one ViT graph on a backend and return output F32 vector
+    auto run_vit_graph = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft,
+                             const VitTestCfg& cfg,
+                             const std::vector<std::pair<int, int>>& grids,
+                             uint32_t seed) -> std::vector<std::vector<float>> {
+        const int H = cfg.H, ffn = cfg.ffn, n_heads = cfg.n_heads;
+        const int D = H / n_heads;
+        const int proj_dim = cfg.proj_dim;
+        ggml_context* wctx = ggml_init({8ULL * 1024ULL * 1024ULL, nullptr, true});
+        ASSERT_TRUE(wctx != nullptr);
+
+        struct LayerW {
+            ggml_tensor *ln1_w = nullptr, *ln1_b = nullptr;
+            ggml_tensor *qkv_w = nullptr, *qkv_b = nullptr;
+            ggml_tensor *q_w = nullptr, *k_w = nullptr, *v_w = nullptr;
+            ggml_tensor *q_norm_w = nullptr, *k_norm_w = nullptr;
+            ggml_tensor *o_w = nullptr, *o_b = nullptr, *attn_post_w = nullptr;
+            ggml_tensor *ln2_w = nullptr, *ln2_b = nullptr;
+            ggml_tensor *gate_w = nullptr, *fc1_w = nullptr, *fc1_b = nullptr;
+            ggml_tensor *fc2_w = nullptr, *fc2_b = nullptr, *ffn_post_w = nullptr;
+        };
+        ggml_tensor* misalign_blob = cfg.misalign_layers
+                                         ? ggml_new_tensor_1d(wctx, GGML_TYPE_F32, (cfg.n_layers + 2) * (H + 64))
+                                         : nullptr;
+        std::vector<LayerW> lw(cfg.n_layers);
+        for (int i = 0; i < cfg.n_layers; ++i) {
+            auto& l = lw[i];
+            if (cfg.misalign_layers) {
+                const size_t base_off = static_cast<size_t>(i) * (static_cast<size_t>(H) * sizeof(float) + 256u);
+                const size_t shift = static_cast<size_t>((i * 64) % 256);
+                l.ln1_w = ggml_view_1d(wctx, misalign_blob, H, base_off + shift);
+            } else {
+                l.ln1_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+            }
+            if (!cfg.custom_rmsnorm_glu_qknorm) {
+                l.ln1_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                l.qkv_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, 3 * H);
+                l.qkv_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, 3 * H);
+                l.o_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, H);
+                l.o_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                l.ln2_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                l.ln2_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                l.fc1_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, ffn);
+                l.fc1_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, ffn);
+                l.fc2_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, ffn, H);
+                l.fc2_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+            } else {
+                l.q_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, H);
+                l.k_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, H);
+                l.v_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, H);
+                l.q_norm_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, D);
+                l.k_norm_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, D);
+                l.o_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, H);
+                l.attn_post_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                l.ln2_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+                l.gate_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, ffn);
+                l.fc1_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H, ffn);
+                l.fc2_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, ffn, H);
+                l.ffn_post_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+            }
+        }
+        ggml_tensor* post_ln_w = cfg.custom_rmsnorm_glu_qknorm ? nullptr : ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* post_ln_b = cfg.custom_rmsnorm_glu_qknorm ? nullptr : ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* mm0_w = cfg.custom_rmsnorm_glu_qknorm ? nullptr : ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H * 4, H * 4);
+        ggml_tensor* mm0_b = cfg.custom_rmsnorm_glu_qknorm ? nullptr : ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H * 4);
+        ggml_tensor* mm1_w = cfg.custom_rmsnorm_glu_qknorm ? nullptr : ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H * 4, proj_dim);
+        ggml_tensor* mm1_b = cfg.custom_rmsnorm_glu_qknorm ? nullptr : ggml_new_tensor_1d(wctx, GGML_TYPE_F32, proj_dim);
+
+        struct DsW {
+            ggml_tensor *ln_w, *ln_b, *fc1_w, *fc1_b, *fc2_w, *fc2_b;
+        };
+        std::vector<DsW> dsw;
+        if (cfg.deepstack) {
+            dsw.resize(2);
+            for (auto& ds : dsw) {
+                ds.ln_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H * 4);
+                ds.ln_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H * 4);
+                ds.fc1_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H * 4, H * 4);
+                ds.fc1_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H * 4);
+                ds.fc2_w = ggml_new_tensor_2d(wctx, GGML_TYPE_BF16, H * 4, proj_dim);
+                ds.fc2_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, proj_dim);
+            }
+        }
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+        ASSERT_TRUE(wbuf != nullptr);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::mt19937 rng(seed);
+        if (misalign_blob) {
+            fill_tensor(misalign_blob, rng, true);
+        }
+        for (auto& l : lw) {
+            if (!cfg.misalign_layers) fill_tensor(l.ln1_w, rng, true);
+            if (!cfg.custom_rmsnorm_glu_qknorm) {
+                fill_tensor(l.ln1_b, rng);
+                fill_tensor(l.qkv_w, rng);
+                fill_tensor(l.qkv_b, rng);
+                fill_tensor(l.o_w, rng);
+                fill_tensor(l.o_b, rng);
+                fill_tensor(l.ln2_w, rng, true);
+                fill_tensor(l.ln2_b, rng);
+                fill_tensor(l.fc1_w, rng);
+                fill_tensor(l.fc1_b, rng);
+                fill_tensor(l.fc2_w, rng);
+                fill_tensor(l.fc2_b, rng);
+            } else {
+                fill_tensor(l.q_w, rng);
+                fill_tensor(l.k_w, rng);
+                fill_tensor(l.v_w, rng);
+                fill_tensor(l.q_norm_w, rng, true);
+                fill_tensor(l.k_norm_w, rng, true);
+                fill_tensor(l.o_w, rng);
+                fill_tensor(l.attn_post_w, rng, true);
+                fill_tensor(l.ln2_w, rng, true);
+                fill_tensor(l.gate_w, rng);
+                fill_tensor(l.fc1_w, rng);
+                fill_tensor(l.fc2_w, rng);
+                fill_tensor(l.ffn_post_w, rng, true);
+            }
+        }
+        if (post_ln_w) {
+            fill_tensor(post_ln_w, rng, true);
+            fill_tensor(post_ln_b, rng);
+            fill_tensor(mm0_w, rng);
+            fill_tensor(mm0_b, rng);
+            fill_tensor(mm1_w, rng);
+            fill_tensor(mm1_b, rng);
+        }
+        for (auto& ds : dsw) {
+            fill_tensor(ds.ln_w, rng, true);
+            fill_tensor(ds.ln_b, rng);
+            fill_tensor(ds.fc1_w, rng);
+            fill_tensor(ds.fc1_b, rng);
+            fill_tensor(ds.fc2_w, rng);
+            fill_tensor(ds.fc2_b, rng);
+        }
+
+        std::vector<std::vector<float>> results;
+        for (size_t gi = 0; gi < grids.size(); ++gi) {
+            const int gh = grids[gi].first;
+            const int gw = grids[gi].second;
+            const int S = gh * gw;
+            std::vector<uint8_t> gmem(16ULL * 1024ULL * 1024ULL, 0);
+            ggml_context* gctx = ggml_init({gmem.size(), gmem.data(), true});
+            ASSERT_TRUE(gctx != nullptr);
+
+            ggml_tensor* inp = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, H, S);
+            ggml_tensor* pos = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, S * 4);
+            ggml_tensor* inpL = inp;
+            int secs[4] = {D / 4, D / 4, D / 4, D / 4};
+            std::vector<ggml_tensor*> ds_outs;
+
+            for (int il = 0; il < cfg.n_layers; ++il) {
+                auto& l = lw[il];
+                if (!cfg.custom_rmsnorm_glu_qknorm) {
+                    ggml_tensor* cur = ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, inpL, 1e-6f), l.ln1_w), l.ln1_b);
+                    cur = ggml_add(gctx, ggml_mul_mat(gctx, l.qkv_w, cur), l.qkv_b);
+                    ggml_tensor* Q = ggml_view_3d(gctx, cur, D, n_heads, S, sizeof(float) * D, cur->nb[1], 0);
+                    ggml_tensor* K = ggml_view_3d(gctx, cur, D, n_heads, S, sizeof(float) * D, cur->nb[1], sizeof(float) * H);
+                    ggml_tensor* V = ggml_view_3d(gctx, cur, D, n_heads, S, sizeof(float) * D, cur->nb[1], sizeof(float) * 2 * H);
+                    Q = ggml_rope_multi(gctx, Q, pos, nullptr, D / 2, secs, GGML_ROPE_TYPE_VISION, 32768, 10000.0f, 1, 0, 1, 32, 1);
+                    K = ggml_rope_multi(gctx, K, pos, nullptr, D / 2, secs, GGML_ROPE_TYPE_VISION, 32768, 10000.0f, 1, 0, 1, 32, 1);
+                    ggml_tensor* fa = ggml_flash_attn_ext(
+                        gctx, ggml_permute(gctx, Q, 0, 2, 1, 3),
+                        ggml_permute(gctx, ggml_cast(gctx, K, GGML_TYPE_F16), 0, 2, 1, 3),
+                        ggml_permute(gctx, ggml_cast(gctx, V, GGML_TYPE_F16), 0, 2, 1, 3),
+                        nullptr, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+                    cur = ggml_reshape_2d(gctx, fa, H, S);
+                    cur = ggml_add(gctx, ggml_mul_mat(gctx, l.o_w, cur), l.o_b);
+                    inpL = ggml_add(gctx, cur, inpL);
+
+                    cur = ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, inpL, 1e-6f), l.ln2_w), l.ln2_b);
+                    cur = ggml_add(gctx, ggml_mul_mat(gctx, l.fc1_w, cur), l.fc1_b);
+                    cur = ggml_gelu(gctx, cur);
+                    cur = ggml_add(gctx, ggml_mul_mat(gctx, l.fc2_w, cur), l.fc2_b);
+                    inpL = ggml_add(gctx, inpL, cur);
+
+                    if (cfg.deepstack && (il == 1 || il == 3)) {
+                        auto& ds = dsw[il == 1 ? 0 : 1];
+                        ggml_tensor* x = ggml_reshape_3d(gctx, inpL, H * 4, S / 4, 1);
+                        x = ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, x, 1e-6f), ds.ln_w), ds.ln_b);
+                        x = ggml_add(gctx, ggml_mul_mat(gctx, ds.fc1_w, x), ds.fc1_b);
+                        x = ggml_gelu(gctx, x);
+                        x = ggml_add(gctx, ggml_mul_mat(gctx, ds.fc2_w, x), ds.fc2_b);
+                        ds_outs.push_back(x);
+                    }
+                } else {
+                    ggml_tensor* cur = ggml_mul(gctx, ggml_rms_norm(gctx, inpL, 1e-6f), l.ln1_w);
+                    ggml_tensor* Q = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, l.q_w, cur), D, n_heads, S);
+                    ggml_tensor* K = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, l.k_w, cur), D, n_heads, S);
+                    ggml_tensor* V = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, l.v_w, cur), D, n_heads, S);
+                    Q = ggml_mul(gctx, ggml_rms_norm(gctx, Q, 1e-6f), l.q_norm_w);
+                    K = ggml_mul(gctx, ggml_rms_norm(gctx, K, 1e-6f), l.k_norm_w);
+                    Q = ggml_rope_multi(gctx, Q, pos, nullptr, D / 2, secs, GGML_ROPE_TYPE_VISION, 32768, 10000.0f, 1, 0, 1, 32, 1);
+                    K = ggml_rope_multi(gctx, K, pos, nullptr, D / 2, secs, GGML_ROPE_TYPE_VISION, 32768, 10000.0f, 1, 0, 1, 32, 1);
+                    ggml_tensor* fa = ggml_flash_attn_ext(
+                        gctx, ggml_permute(gctx, Q, 0, 2, 1, 3),
+                        ggml_permute(gctx, ggml_cast(gctx, K, GGML_TYPE_F16), 0, 2, 1, 3),
+                        ggml_permute(gctx, ggml_cast(gctx, V, GGML_TYPE_F16), 0, 2, 1, 3),
+                        nullptr, 1.0f / std::sqrt(static_cast<float>(D)), 0.0f, 0.0f);
+                    cur = ggml_mul_mat(gctx, l.o_w, ggml_reshape_2d(gctx, fa, H, S));
+                    cur = ggml_mul(gctx, ggml_rms_norm(gctx, cur, 1e-6f), l.attn_post_w);
+                    inpL = ggml_add(gctx, inpL, cur);
+
+                    cur = ggml_mul(gctx, ggml_rms_norm(gctx, inpL, 1e-6f), l.ln2_w);
+                    ggml_tensor* g_proj = ggml_mul_mat(gctx, l.gate_w, cur);
+                    ggml_tensor* u_proj = ggml_mul_mat(gctx, l.fc1_w, cur);
+                    cur = ggml_mul(gctx, ggml_gelu(gctx, g_proj), u_proj);
+                    cur = ggml_mul_mat(gctx, l.fc2_w, cur);
+                    cur = ggml_mul(gctx, ggml_rms_norm(gctx, cur, 1e-6f), l.ffn_post_w);
+                    inpL = ggml_add(gctx, inpL, cur);
+                }
+            }
+
+            ggml_tensor* out_t = inpL;
+            if (!cfg.custom_rmsnorm_glu_qknorm) {
+                ggml_tensor* post = ggml_add(gctx, ggml_mul(gctx, ggml_norm(gctx, inpL, 1e-6f), post_ln_w), post_ln_b);
+                ggml_tensor* emb = ggml_reshape_3d(gctx, post, H * 4, S / 4, 1);
+                emb = ggml_add(gctx, ggml_mul_mat(gctx, mm0_w, emb), mm0_b);
+                emb = ggml_gelu(gctx, emb);
+                emb = ggml_add(gctx, ggml_mul_mat(gctx, mm1_w, emb), mm1_b);
+                out_t = emb;
+                if (cfg.deepstack) {
+                    for (auto* d : ds_outs) out_t = ggml_concat(gctx, out_t, d, 0);
+                }
+            }
+
+            ggml_cgraph* gf = ggml_new_graph_custom(gctx, 4096, false);
+            ggml_build_forward_expand(gf, out_t);
+            ggml_gallocr_t alloc = ggml_gallocr_new(buft);
+            ASSERT_TRUE(ggml_gallocr_alloc_graph(alloc, gf));
+
+            std::mt19937 irng(seed ^ static_cast<uint32_t>(gi * 97 + S));
+            std::uniform_real_distribution<float> idist(-0.5f, 0.5f);
+            std::vector<float> inp_v(static_cast<size_t>(S) * H);
+            for (float& x : inp_v) x = idist(irng);
+            ggml_backend_tensor_set(inp, inp_v.data(), 0, inp_v.size() * sizeof(float));
+
+            std::vector<int32_t> pos_v(static_cast<size_t>(S) * 4u, 0);
+            for (int s = 0; s < S; ++s) {
+                pos_v[s] = s / gw;
+                pos_v[S + s] = s % gw;
+            }
+            ggml_backend_tensor_set(pos, pos_v.data(), 0, pos_v.size() * sizeof(int32_t));
+
+            ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+
+            std::vector<float> got(static_cast<size_t>(ggml_nelements(out_t)), 0.0f);
+            ggml_backend_tensor_get(out_t, got.data(), 0, got.size() * sizeof(float));
+            results.push_back(std::move(got));
+
+            ggml_gallocr_free(alloc);
+            ggml_free(gctx);
+        }
+
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(wctx);
+        return results;
+    };
+
+    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    ASSERT_TRUE(cpu_be != nullptr);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    ggml_backend_buffer_type_t cv_buft = ggml_backend_dev_buffer_type(dev);
+
+    // 1. Standard 6L ViT: reuse mode vs CPU ref (Cos >= 0.9999) AND bit-exact vs inline 1-launch mode
+    {
+        VitTestCfg cfg;
+        const std::vector<std::pair<int, int>> grids = {{8, 8}, {8, 8}}; // cold + warm
+        auto ref = run_vit_graph(cpu_be, cpu_buft, cfg, grids, 1001u);
+
+        std::vector<std::vector<float>> out_reuse, out_inline;
+        {
+            ScopedEnv env("CV84X6_VIT_REUSE_THRESHOLD_MIB", "0");
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            ASSERT_TRUE(be != nullptr);
+            out_reuse = run_vit_graph(be, cv_buft, cfg, grids, 1001u);
+            ggml_backend_free(be);
+        }
+        {
+            ScopedEnv env("CV84X6_VIT_REUSE_THRESHOLD_MIB", "1024");
+            ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+            ASSERT_TRUE(be != nullptr);
+            out_inline = run_vit_graph(be, cv_buft, cfg, grids, 1001u);
+            ggml_backend_free(be);
+        }
+        for (size_t i = 0; i < grids.size(); ++i) {
+            float max_abs_ref = 0.0f, max_abs_inline = 0.0f;
+            const double c_ref = cos_sim(out_reuse[i], ref[i], max_abs_ref);
+            const double c_inl = cos_sim(out_reuse[i], out_inline[i], max_abs_inline);
+            ASSERT_TRUE(c_ref >= 0.9999);
+            ASSERT_TRUE(c_inl >= 0.999999 && max_abs_inline == 0.0f);
+        }
+    }
+
+    // 2. DeepStack 6L (3 segments + 2 DeepStack MLP branches) in reuse mode vs CPU ref
+    {
+        VitTestCfg cfg;
+        cfg.deepstack = true;
+        const std::vector<std::pair<int, int>> grids = {{8, 8}, {6, 10}};
+        auto ref = run_vit_graph(cpu_be, cpu_buft, cfg, grids, 2002u);
+        ScopedEnv env("CV84X6_VIT_REUSE_THRESHOLD_MIB", "0");
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(be != nullptr);
+        auto got = run_vit_graph(be, cv_buft, cfg, grids, 2002u);
+        ggml_backend_free(be);
+        for (size_t i = 0; i < grids.size(); ++i) {
+            float ma = 0.0f;
+            ASSERT_TRUE(cos_sim(got[i], ref[i], ma) >= 0.9999);
+        }
+    }
+
+    // 3. Asymmetric multi-resolution continuous switching + kMaxVitPlans (4) LRU eviction + post-eviction re-run
+    //    5 distinct patch counts (S=64, 60, 80, 96, 100) + asymmetric hit (10x6 == 60) + post-eviction re-run (8x8 == 64)
+    {
+        VitTestCfg cfg;
+        const std::vector<std::pair<int, int>> grids = {
+            {8, 8}, {6, 10}, {10, 6}, {8, 10}, {8, 12}, {10, 10}, {8, 8}
+        };
+        auto ref = run_vit_graph(cpu_be, cpu_buft, cfg, grids, 3003u);
+        ScopedEnv env("CV84X6_VIT_REUSE_THRESHOLD_MIB", "0");
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(be != nullptr);
+        auto got = run_vit_graph(be, cv_buft, cfg, grids, 3003u);
+        ggml_backend_free(be);
+        for (size_t i = 0; i < grids.size(); ++i) {
+            float ma = 0.0f;
+            ASSERT_TRUE(cos_sim(got[i], ref[i], ma) >= 0.9999);
+        }
+    }
+
+    // 4. Custom RMSNorm + Separate QKV + QK-Norm + GLU FFN + PostNorms in reuse mode vs CPU ref
+    {
+        VitTestCfg cfg;
+        cfg.custom_rmsnorm_glu_qknorm = true;
+        const std::vector<std::pair<int, int>> grids = {{6, 8}, {8, 6}};
+        auto ref = run_vit_graph(cpu_be, cpu_buft, cfg, grids, 4004u);
+        ScopedEnv env("CV84X6_VIT_REUSE_THRESHOLD_MIB", "0");
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(be != nullptr);
+        auto got = run_vit_graph(be, cv_buft, cfg, grids, 4004u);
+        ggml_backend_free(be);
+        for (size_t i = 0; i < grids.size(); ++i) {
+            float ma = 0.0f;
+            ASSERT_TRUE(cos_sim(got[i], ref[i], ma) >= 0.9999);
+        }
+    }
+
+    // 5. Misaligned per-layer weight offsets (forces Split-Attention shared fallback) vs CPU ref
+    {
+        VitTestCfg cfg;
+        cfg.misalign_layers = true;
+        const std::vector<std::pair<int, int>> grids = {{8, 8}};
+        auto ref = run_vit_graph(cpu_be, cpu_buft, cfg, grids, 5005u);
+        ScopedEnv env("CV84X6_VIT_REUSE_THRESHOLD_MIB", "0");
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(be != nullptr);
+        auto got = run_vit_graph(be, cv_buft, cfg, grids, 5005u);
+        ggml_backend_free(be);
+        float ma = 0.0f;
+        ASSERT_TRUE(cos_sim(got[0], ref[0], ma) >= 0.9999);
+    }
+
+    ggml_backend_free(cpu_be);
 }
 
 int main(int argc, char** argv) {

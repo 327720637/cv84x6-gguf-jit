@@ -311,8 +311,8 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
 }
 
 bool VitRequest::stage_inputs() {
-    act_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->act_ion.map()) : nullptr;
-    uint8_t* dyn_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(vplan->dyn_ion.map()) : nullptr;
+    act_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(act_ion->map()) : nullptr;
+    uint8_t* dyn_mapped = ctx.opt_mmap_ion ? static_cast<uint8_t*>(dyn_ion->map()) : nullptr;
 
     if (g.has_patch_embed) {
         // 1. Extract patches directly from raw_image [img_w, img_h, 3] F32 into BF16 [S, 3*P*P] (4-thread NEON!)
@@ -380,9 +380,9 @@ bool VitRequest::stage_inputs() {
             }
         });
         if (act_mapped) {
-            vplan->act_ion.flush(vplan->act_patch_in_off, patch_elems * sizeof(uint16_t));
+            act_ion->flush(vplan->act_patch_in_off, patch_elems * sizeof(uint16_t));
         } else {
-            vplan->act_ion.upload(dst_p, patch_elems * sizeof(uint16_t), vplan->act_patch_in_off);
+            act_ion->upload(dst_p, patch_elems * sizeof(uint16_t), vplan->act_patch_in_off);
         }
 
         // 2. Learned position embeddings (split-2D lookup tables or bilinear interpolation) into BF16 [S, H]
@@ -525,9 +525,9 @@ bool VitRequest::stage_inputs() {
             });
             }
             if (act_mapped) {
-                vplan->act_ion.flush(vplan->act_pos_res_off, pos_elems * sizeof(uint16_t));
+                act_ion->flush(vplan->act_pos_res_off, pos_elems * sizeof(uint16_t));
             } else {
-                vplan->act_ion.upload(pos_dst, pos_elems * sizeof(uint16_t), vplan->act_pos_res_off);
+                act_ion->upload(pos_dst, pos_elems * sizeof(uint16_t), vplan->act_pos_res_off);
             }
         }
     } else {
@@ -540,12 +540,12 @@ bool VitRequest::stage_inputs() {
         if (act_mapped) {
             f32_to_bf16_vec(ctx.host_f32_in.data(),
                             reinterpret_cast<uint16_t*>(act_mapped + vplan->act_hidden_off), in_elems);
-            vplan->act_ion.flush(vplan->act_hidden_off, in_elems * sizeof(uint16_t));
+            act_ion->flush(vplan->act_hidden_off, in_elems * sizeof(uint16_t));
         } else {
             ctx.host_bf16_in.resize(in_elems);
             f32_to_bf16_vec(ctx.host_f32_in.data(), ctx.host_bf16_in.data(), in_elems);
-            vplan->act_ion.upload(ctx.host_bf16_in.data(), in_elems * sizeof(uint16_t),
-                                  vplan->act_hidden_off);
+            act_ion->upload(ctx.host_bf16_in.data(), in_elems * sizeof(uint16_t),
+                            vplan->act_hidden_off);
         }
     }
 
@@ -601,63 +601,92 @@ bool VitRequest::stage_inputs() {
             tmask_p[k] = (valid_tail == 0 || k < valid_tail) ? 0.0f : -1e9f;
         }
     };
+    const size_t dyn_bytes = vrun ? vrun->dyn_bytes : dyn_ion->size();
     if (dyn_mapped) {
         fill_vit_dyn(dyn_mapped);
-        vplan->dyn_ion.flush(0, vplan->dyn_ion.size());
+        dyn_ion->flush(0, dyn_bytes);
     } else {
-        ctx.host_rope_buf.assign(vplan->dyn_ion.size(), 0);
+        ctx.host_rope_buf.assign(dyn_bytes, 0);
         fill_vit_dyn(ctx.host_rope_buf.data());
-        vplan->dyn_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+        dyn_ion->upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
     }
     return true;
 }
 
 ggml_status VitRequest::launch() {
-    // Launch ONE single MULTI_FULLNET for Patch-Embed + all ViT blocks + post_ln + merger!
     MultiFullnetRequest& req = ctx.launch_req;
-    req.reset_keep_capacity();
-    req.inputs.push_back({vplan->act_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
-    req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
-    req.inputs.push_back({vplan->dyn_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
-    if (g.has_patch_embed) {
-        req.inputs.push_back({patch_w_dev_addr, make_tagged_addr(16u, 0), 0});
-    }
-    if (vit_pack.dev_addr != 0) {
-        req.inputs.push_back({vit_pack.dev_addr, make_tagged_addr(17u, 0), 0});
-    }
-    if (conv_w_dev_addr != 0) {
-        req.inputs.push_back({conv_w_dev_addr, make_tagged_addr(18u, 0), 0});
-    }
-    req.outputs.push_back({vplan->out_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-    vplan->cmd.fill_request(req);
-
     auto tp_vnpu = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    rt->launch_sync(req);
-    ctx.stats.multi_fullnet_launches++;
+    if (vrun != nullptr && !vrun->steps.empty()) {
+        AsyncScopeGuard async_guard(*rt);
+        auto resolve_src = [&](VitReusableStep::Source src) -> uint64_t {
+            switch (src) {
+                case VitReusableStep::Source::Weights: return wbuf->base_addr;
+                case VitReusableStep::Source::HalfPack: return vit_pack.dev_addr;
+                case VitReusableStep::Source::PatchWeight: return patch_w_dev_addr;
+                case VitReusableStep::Source::ConvWeight: return conv_w_dev_addr;
+            }
+            return 0ULL;
+        };
+        for (const auto& step : vrun->steps) {
+            req.reset_keep_capacity();
+            req.inputs.push_back({act_ion->device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+            req.inputs.push_back({dyn_ion->device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+            for (const auto& tb : step.bindings) {
+                req.inputs.push_back({resolve_src(tb.source) + tb.offset,
+                                      make_tagged_addr(tb.tag, 0), 0});
+            }
+            req.outputs.push_back({out_ion->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+            step.program->fill_request(req);
+            rt->launch_async(req);
+            ctx.stats.multi_fullnet_launches++;
+        }
+        rt->sync_if_inflight();
+        async_guard.dismiss();
+    } else {
+        // Launch ONE single MULTI_FULLNET for Patch-Embed + all ViT blocks + post_ln + merger!
+        req.reset_keep_capacity();
+        req.inputs.push_back({act_ion->device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+        req.inputs.push_back({wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+        req.inputs.push_back({dyn_ion->device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+        if (g.has_patch_embed) {
+            req.inputs.push_back({patch_w_dev_addr, make_tagged_addr(16u, 0), 0});
+        }
+        if (vit_pack.dev_addr != 0) {
+            req.inputs.push_back({vit_pack.dev_addr, make_tagged_addr(17u, 0), 0});
+        }
+        if (conv_w_dev_addr != 0) {
+            req.inputs.push_back({conv_w_dev_addr, make_tagged_addr(18u, 0), 0});
+        }
+        req.outputs.push_back({out_ion->device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+        vplan->cmd.fill_request(req);
+
+        rt->launch_sync(req);
+        ctx.stats.multi_fullnet_launches++;
+    }
     if (prof) ctx.prof.vit_npu_us += us_since(tp_vnpu);
 
     auto tp_vpost = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     const size_t out_elems = static_cast<size_t>(out_tokens) * out_dim;
     ctx.host_f32_out.resize(out_elems);
     if (g.has_merger || g.has_pool_proj) {
-        const uint16_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(vplan->out_ion.map()) : nullptr;
+        const uint16_t* m_out = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(out_ion->map()) : nullptr;
         if (m_out) {
-            vplan->out_ion.invalidate(0, out_elems * sizeof(uint16_t));
+            out_ion->invalidate(0, out_elems * sizeof(uint16_t));
             bf16_to_f32_vec(m_out, ctx.host_f32_out.data(), out_elems);
         } else {
             ctx.host_bf16_out.resize(out_elems);
-            vplan->out_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t), 0);
+            out_ion->download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t), 0);
             bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), out_elems);
         }
     } else {
         if (act_mapped) {
-            vplan->act_ion.invalidate(vplan->act_out_off, out_elems * sizeof(uint16_t));
+            act_ion->invalidate(vplan->act_out_off, out_elems * sizeof(uint16_t));
             bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(act_mapped + vplan->act_out_off),
                             ctx.host_f32_out.data(), out_elems);
         } else {
             ctx.host_bf16_out.resize(out_elems);
-            vplan->act_ion.download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t),
-                                    vplan->act_out_off);
+            act_ion->download(ctx.host_bf16_out.data(), out_elems * sizeof(uint16_t),
+                              vplan->act_out_off);
             bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_out.data(), out_elems);
         }
     }

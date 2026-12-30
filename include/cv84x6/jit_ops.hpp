@@ -184,6 +184,7 @@ struct VisionAttentionConfig {
     uint64_t offset_out = 0;      // [S, H] BF16
 
     uint8_t tag_qk_norm_w = 9;
+    uint8_t tag_k_norm_w = 0;     // 0 = inherit tag_qk_norm_w
     uint64_t offset_q_norm_w = 0; // F32 [head_dim] (when has_qk_norm)
     uint64_t offset_k_norm_w = 0; // F32 [head_dim] (when has_qk_norm)
     uint32_t slot_q_norm_w = 0;

@@ -1,4 +1,5 @@
 #include "cv84x6/isa.hpp"
+#include "cv84x6/jit_ops.hpp"
 #include "cv84x6/jit_vision_ops.hpp"
 #ifdef CV84X6_HAS_GGML_PLAN
 #include "cv84x6/ggml_graph_plan.hpp"
@@ -600,12 +601,213 @@ void test_zyxt_4axis_mrope_parity() {
 
 } // namespace
 
+std::vector<float> ref_global_vision_attention(const std::vector<float>& qkv,
+                                               const std::vector<float>& cos_v,
+                                               const std::vector<float>& sin_v,
+                                               const std::vector<float>* qnw,
+                                               const std::vector<float>* knw,
+                                               uint32_t S, uint32_t n_heads, uint32_t D,
+                                               bool apply_rope, float scale, float eps) {
+    const uint32_t H = n_heads * D;
+    const uint32_t half_d = D / 2u;
+    std::vector<float> q(static_cast<size_t>(S) * H);
+    std::vector<float> k(static_cast<size_t>(S) * H);
+    std::vector<float> v(static_cast<size_t>(S) * H);
+    auto apply_norm_and_rope = [&](std::vector<float>& dst, const std::vector<float>* nw, uint32_t col_off) {
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t h = 0; h < n_heads; ++h) {
+                std::vector<double> tmp(D);
+                for (uint32_t d = 0; d < D; ++d) {
+                    tmp[d] = static_cast<double>(qkv[static_cast<size_t>(s) * (3u * H) + col_off + h * D + d]);
+                }
+                if (nw) {
+                    double ms = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) ms += tmp[d] * tmp[d];
+                    const double inv = 1.0 / std::sqrt(ms / static_cast<double>(D) + static_cast<double>(eps));
+                    for (uint32_t d = 0; d < D; ++d) tmp[d] *= inv * static_cast<double>((*nw)[d]);
+                }
+                if (apply_rope) {
+                    std::vector<double> rot(D);
+                    for (uint32_t d = 0; d < half_d; ++d) {
+                        const double c = static_cast<double>(cos_v[static_cast<size_t>(s) * half_d + d]);
+                        const double sn = static_cast<double>(sin_v[static_cast<size_t>(s) * half_d + d]);
+                        rot[d] = tmp[d] * c - tmp[d + half_d] * sn;
+                        rot[d + half_d] = tmp[d + half_d] * c + tmp[d] * sn;
+                    }
+                    tmp.swap(rot);
+                }
+                for (uint32_t d = 0; d < D; ++d) {
+                    dst[static_cast<size_t>(s) * H + h * D + d] = static_cast<float>(tmp[d]);
+                }
+            }
+        }
+    };
+    apply_norm_and_rope(q, qnw, 0u);
+    apply_norm_and_rope(k, knw, H);
+    for (uint32_t s = 0; s < S; ++s) {
+        for (uint32_t c = 0; c < H; ++c) {
+            v[static_cast<size_t>(s) * H + c] = qkv[static_cast<size_t>(s) * (3u * H) + 2u * H + c];
+        }
+    }
+    return ref_window_attention(q, k, v, S, S, n_heads, D, scale);
+}
+
+void test_large_tile_vision_attention_g2_g3() {
+    struct Case {
+        const char* name;
+        uint32_t S;
+        uint32_t n_heads;
+        uint32_t D;
+        bool apply_rope;
+        bool has_qk_norm;
+    };
+    const std::vector<Case> cases = {
+        {"vis_attn_S300_D64_rope_tail", 300, 4, 64, true, false},
+        {"vis_attn_S780_D64_Bq768_tail", 780, 4, 64, true, false},
+        {"vis_attn_S270_D64_sep_qknorm_tags", 270, 4, 64, true, true},
+        {"vis_attn_S140_D72_split_half_rope", 140, 4, 72, true, false},
+    };
+    for (const auto& tc : cases) {
+        const uint32_t S = tc.S;
+        const uint32_t H = tc.n_heads * tc.D;
+        const uint32_t half_d = tc.D / 2u;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(tc.D));
+        uint32_t s_pad = 0, b_kv = 0;
+        plan_vision_attention_scratch(S, tc.D, s_pad, b_kv);
+
+        std::mt19937 rng(0x56415454u ^ (S * 17u + tc.D * 3u));
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> qkv_f32(static_cast<size_t>(S) * 3u * H);
+        for (float& x : qkv_f32) x = dist(rng);
+        auto qkv_bf16 = to_bf16(qkv_f32);
+
+        std::vector<float> cos_v(static_cast<size_t>(S) * half_d);
+        std::vector<float> sin_v(static_cast<size_t>(S) * half_d);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t d = 0; d < half_d; ++d) {
+                const float th = static_cast<float>(s) * 0.03f / static_cast<float>(d + 1u);
+                cos_v[static_cast<size_t>(s) * half_d + d] = std::cos(th);
+                sin_v[static_cast<size_t>(s) * half_d + d] = std::sin(th);
+            }
+        }
+        std::vector<float> tmask(b_kv, 0.0f);
+        const uint32_t rem = S % b_kv;
+        if (rem != 0u) {
+            for (uint32_t k = rem; k < b_kv; ++k) tmask[k] = -1e9f;
+        }
+        std::vector<float> qnw(tc.D, 1.0f), knw(tc.D, 1.0f);
+        if (tc.has_qk_norm) {
+            for (uint32_t d = 0; d < tc.D; ++d) {
+                qnw[d] = 0.85f + 0.005f * static_cast<float>(d);
+                knw[d] = 1.15f - 0.004f * static_cast<float>(d);
+            }
+        }
+
+        auto ref = ref_global_vision_attention(
+            from_bf16(qkv_bf16), cos_v, sin_v,
+            tc.has_qk_norm ? &qnw : nullptr, tc.has_qk_norm ? &knw : nullptr,
+            S, tc.n_heads, tc.D, tc.apply_rope, scale, 1e-6f);
+
+        auto align4k = [](uint64_t b) { return (b + 4095ULL) & ~4095ULL; };
+        uint64_t cur = 0;
+        const uint64_t off_qkv = cur; cur += align4k(static_cast<uint64_t>(S) * 3u * H * 2ULL);
+        const uint64_t off_k_rot = cur; cur += align4k(static_cast<uint64_t>(tc.n_heads) * s_pad * tc.D * 2ULL);
+        const uint64_t off_v_pad = cur; cur += align4k(static_cast<uint64_t>(tc.n_heads) * s_pad * tc.D * 2ULL);
+        const uint64_t off_out = cur; cur += align4k(static_cast<uint64_t>(S) * H * 2ULL);
+        const uint64_t act_total = cur;
+
+        uint64_t dcur = 0;
+        const uint64_t off_cos = dcur; dcur += ((static_cast<uint64_t>(S) * half_d * 4ULL) + 255ULL) & ~255ULL;
+        const uint64_t off_sin = dcur; dcur += ((static_cast<uint64_t>(S) * half_d * 4ULL) + 255ULL) & ~255ULL;
+        const uint64_t off_tmask = dcur; dcur += ((static_cast<uint64_t>(b_kv) * 4ULL) + 255ULL) & ~255ULL;
+        const uint64_t dyn_total = align4k(dcur);
+
+        std::vector<uint16_t> out_4c;
+        for (uint32_t nc : {4u, 2u, 1u}) {
+            CoreTopology topo{0, nc};
+            MultiCoreCmdBuffer cmd(topo);
+            cmd.emit_all_cores_barrier(0x18);
+            VisionAttentionConfig va;
+            va.S = S;
+            va.S_kv = S;
+            va.n_heads = tc.n_heads;
+            va.head_dim = tc.D;
+            va.apply_rope = tc.apply_rope;
+            va.attn_scale = scale;
+            va.has_qk_norm = tc.has_qk_norm;
+            va.rms_eps = 1e-6f;
+            va.tag_act = 4;
+            va.offset_qkv = off_qkv;
+            va.offset_k_rot = off_k_rot;
+            va.offset_v_pad = off_v_pad;
+            va.offset_out = off_out;
+            va.tag_rope_mask = 10;
+            va.offset_rope_cos = off_cos;
+            va.offset_rope_sin = off_sin;
+            va.offset_tail_mask = off_tmask;
+            if (tc.has_qk_norm) {
+                va.tag_qk_norm_w = 14;
+                va.tag_k_norm_w = 15;
+                va.offset_q_norm_w = 64;
+                va.offset_k_norm_w = 128;
+            }
+            va.emit_end_barrier = true;
+            va.barrier_msg_id = 0x19;
+            const uint32_t peak = emit_vision_attention_4core(cmd, va);
+            require(peak > 0 && peak <= kLaneSize, "vision attention peak LMEM exceeds budget");
+            cmd.finalize();
+
+            auto vres = verify_cmd_buffer(cmd);
+            if (!vres.ok) {
+                std::cerr << "[FAIL] " << tc.name << " (" << nc << "c) G2 verify failed: "
+                          << (vres.errors.empty() ? "unknown" : vres.errors.front()) << "\n";
+                std::exit(1);
+            }
+
+            IsaEmulator emu;
+            emu.alloc_region(4, static_cast<size_t>(act_total), true, /*poison_nan=*/true);
+            emu.alloc_region(10, static_cast<size_t>(dyn_total), false, /*poison_nan=*/true);
+            emu.write_region(4, off_qkv, qkv_bf16.data(), qkv_bf16.size() * sizeof(uint16_t));
+            emu.write_region(10, off_cos, cos_v.data(), cos_v.size() * sizeof(float));
+            emu.write_region(10, off_sin, sin_v.data(), sin_v.size() * sizeof(float));
+            emu.write_region(10, off_tmask, tmask.data(), tmask.size() * sizeof(float));
+            if (tc.has_qk_norm) {
+                emu.alloc_region(14, 4096, false, /*poison_nan=*/true);
+                emu.alloc_region(15, 4096, false, /*poison_nan=*/true);
+                emu.write_region(14, 64, qnw.data(), qnw.size() * sizeof(float));
+                emu.write_region(15, 128, knw.data(), knw.size() * sizeof(float));
+            }
+            auto eres = emu.execute(cmd, /*poison_lmem=*/true);
+            if (!eres.ok) {
+                std::cerr << "[FAIL] " << tc.name << " (" << nc << "c) G3 emu failed: " << eres.error << "\n";
+                std::exit(1);
+            }
+            std::vector<uint16_t> got_bf16(static_cast<size_t>(S) * H);
+            emu.read_region(4, off_out, got_bf16.data(), got_bf16.size() * sizeof(uint16_t));
+            auto m = compare_f32(from_bf16(got_bf16), ref);
+            if (!m.all_finite || m.cos < 0.9999 || m.max_abs > 0.02f) {
+                std::cerr << "[FAIL] " << tc.name << " (" << nc << "c): finite=" << m.all_finite
+                          << " cos=" << m.cos << " max_abs=" << m.max_abs << "\n";
+                std::exit(1);
+            }
+            if (nc == 4u) {
+                out_4c = got_bf16;
+                std::cout << "[PASS] " << tc.name << " (peak_lmem=" << peak
+                          << "): cos=" << m.cos << " max_abs=" << m.max_abs << "\n";
+            } else {
+                require(got_bf16 == out_4c, "1/2/4-core vision attention output mismatch");
+            }
+        }
+    }
+}
+
 int main() {
     test_window_attention_case("win_attn_S16_W4_H16_D72", 16, 4, 16, 72);
     test_window_attention_case("win_attn_S128_W4_H16_D72", 128, 4, 16, 72);
     test_window_attention_case("win_attn_S72_W4_H8_D64_tail", 72, 4, 8, 64);
     test_window_attention_case("win_attn_S24_W8_H8_D64", 24, 8, 8, 64);
     test_window_attention_case("win_attn_S16_W1_H4_D64", 16, 1, 4, 64);
+    test_large_tile_vision_attention_g2_g3();
 #ifdef CV84X6_HAS_GGML_PLAN
     test_plan_dual_stage_16x_and_4x_vision_graphs();
     test_zyxt_4axis_mrope_parity();
