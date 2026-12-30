@@ -333,17 +333,22 @@ ggml_status execute_matched_vision_resampler(BackendContext& ctx, const MatchedV
         return GGML_STATUS_FAILED;
     }
     const bool shared_self_in = (r.q_in == r.k_in && r.k_in == r.v_in && r.num_queries == r.num_kv);
-    if ((r.pre_ln_w || r.gather_in_idx || r.attn_mask) && !shared_self_in) {
+    if ((r.pre_ln_w || r.gather_in_idx || r.attn_mask || r.window_size > 0u) && !shared_self_in) {
         return GGML_STATUS_FAILED;
     }
     if (r.pre_ln_w && (q_in_dim % 64u) != 0) {
         return GGML_STATUS_FAILED;
     }
 
-    // If a 2D self-attention mask is attached, verify at runtime that it is an exact
-    // uniform block-diagonal window mask (window size 1 <= W <= 64, S % W == 0).
-    uint32_t window_size = 0;
-    if (r.attn_mask != nullptr) {
+    // Either structural batched window self-attention (r.window_size > 0) or an attached
+    // 2D self-attention mask verified at runtime as a uniform block-diagonal window mask
+    // (window size 1 <= W <= 64, S % W == 0).
+    uint32_t window_size = r.window_size;
+    if (window_size > 0u) {
+        if (window_size > 64u || (r.num_queries % window_size) != 0) {
+            return GGML_STATUS_FAILED;
+        }
+    } else if (r.attn_mask != nullptr) {
         const uint32_t S = r.num_queries;
         const size_t mask_elems = static_cast<size_t>(S) * S;
         auto mask_val = [&](size_t idx, const float* mf32, const uint16_t* mf16) -> float {

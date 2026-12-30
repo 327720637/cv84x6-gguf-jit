@@ -502,6 +502,196 @@ void test_plan_dual_stage_16x_and_4x_vision_graphs() {
         std::cout << "[PASS] plan_vision_graph_segments 4x full-stack topology (" << n_nodes
                   << " nodes -> 2 segments, 1 suffix op)\n";
     }
+
+    // --- Part C: Grouped packed dual-stage 16x topology (CONCAT grouped ViT + batched window attn) ---
+    {
+        std::vector<uint8_t> mem(32u * 1024u * 1024u);
+        ggml_init_params params = {mem.size(), mem.data(), true};
+        ggml_context* ctx = ggml_init(params);
+        require(ctx != nullptr, "ggml_init failed");
+
+        const int64_t c0_in = 80, c1_in = 64, c2_in = 64;
+        const int64_t S_in = c0_in + c1_in + c2_in; // 208
+        const int64_t c0_ds = 20, c1_ds = 16, c2_ds = 16;
+        const int64_t S_ds = c0_ds + c1_ds + c2_ds; // 52
+        const int64_t S_out = 5 + 4 + 4;            // 13
+        const int64_t D = H / n_heads;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+
+        auto build_grouped_block = [&](ggml_tensor* inp, const std::vector<int64_t>& lens, int64_t total) {
+            auto* ln1_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* ln1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, inp, 1e-6f), ln1_w), ln1_b);
+            auto* qw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* qb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* kw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* kb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* vw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* vb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* ow = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* ob = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* Q3 = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, qw, cur), qb), D, n_heads, total);
+            auto* K3 = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, kw, cur), kb), D, n_heads, total);
+            auto* V3 = ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, vw, cur), vb), D, n_heads, total);
+
+            std::vector<ggml_tensor*> outs;
+            int64_t off = 0;
+            for (size_t i = 0; i < lens.size();) {
+                const int64_t L = lens[i];
+                size_t j = i + 1;
+                while (j < lens.size() && lens[j] == L) ++j;
+                const int64_t Bg = static_cast<int64_t>(j - i);
+                const int64_t toks = L * Bg;
+                auto slice4 = [&](ggml_tensor* t) {
+                    if (off == 0 && toks == total) {
+                        return ggml_reshape_4d(ctx, t, D, n_heads, L, Bg);
+                    }
+                    auto* v = ggml_view_3d(ctx, t, D, n_heads, toks, t->nb[1], t->nb[2],
+                                           static_cast<size_t>(off) * t->nb[2]);
+                    return ggml_reshape_4d(ctx, v, D, n_heads, L, Bg);
+                };
+                auto* q = ggml_permute(ctx, slice4(Q3), 0, 2, 1, 3);
+                auto* k = ggml_cast(ctx, ggml_permute(ctx, slice4(K3), 0, 2, 1, 3), GGML_TYPE_F16);
+                auto* v = ggml_cast(ctx, ggml_permute(ctx, slice4(V3), 0, 2, 1, 3), GGML_TYPE_F16);
+                auto* fa = ggml_flash_attn_ext(ctx, q, k, v, nullptr, scale, 0.0f, 0.0f);
+                outs.push_back(ggml_reshape_2d(ctx, fa, H, toks));
+                off += toks;
+                i = j;
+            }
+            ggml_tensor* attn = outs[0];
+            for (size_t k = 1; k < outs.size(); ++k) attn = ggml_concat(ctx, attn, outs[k], 1);
+            cur = ggml_add(ctx, ggml_mul_mat(ctx, ow, attn), ob);
+            auto* res1 = ggml_add(ctx, cur, inp);
+
+            auto* ln2_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* ln2_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, res1, 1e-6f), ln2_w), ln2_b);
+            auto* fc1_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, ffn);
+            auto* fc1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, ffn);
+            auto* fc2_w = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, ffn, H);
+            auto* fc2_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            cur = ggml_add(ctx, ggml_mul_mat(ctx, fc2_w, ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, fc1_w, cur), fc1_b))), fc2_b);
+            return ggml_add(ctx, res1, cur);
+        };
+
+        auto* raw_img = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, S_in * P, P, 3);
+        auto* patch_w = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, P, P, 3, H);
+        auto* patch_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        auto* pos_tbl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, 1024);
+        auto* pos_ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_in);
+        auto* conv = ggml_conv_2d(ctx, patch_w, raw_img, P, P, 0, 0, 1, 1);
+        conv = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, conv, S_in, H)));
+        conv = ggml_add(ctx, conv, patch_b);
+        auto* cur = ggml_add(ctx, conv, ggml_get_rows(ctx, pos_tbl, pos_ids));
+
+        // Stage 1: 2 grouped layers with heterogeneous [80, 64, 64]
+        cur = build_grouped_block(cur, {c0_in, c1_in, c2_in}, S_in);
+        cur = build_grouped_block(cur, {c0_in, c1_in, c2_in}, S_in);
+
+        // Stage 2: Batched window self-attention (W=4, Bg=S_in/4, no explicit mask)
+        {
+            auto* res = cur;
+            auto* ln_w = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* ln_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* w_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_in);
+            auto* iw_idx = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_in);
+            auto* wn = ggml_get_rows(ctx, ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), ln_w), ln_b), w_idx);
+            auto* qw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* qb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* kw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* kb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* vw = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* vb = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* ow = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+            auto* ob = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            auto* q4 = ggml_reshape_4d(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, qw, wn), qb), D, n_heads, S_in), D, n_heads, 4, S_in / 4);
+            auto* k4 = ggml_reshape_4d(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, kw, wn), kb), D, n_heads, S_in), D, n_heads, 4, S_in / 4);
+            auto* v4 = ggml_reshape_4d(ctx, ggml_reshape_3d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, vw, wn), vb), D, n_heads, S_in), D, n_heads, 4, S_in / 4);
+            auto* fa = ggml_flash_attn_ext(ctx, ggml_permute(ctx, q4, 0, 2, 1, 3),
+                                           ggml_cast(ctx, ggml_permute(ctx, k4, 0, 2, 1, 3), GGML_TYPE_F16),
+                                           ggml_cast(ctx, ggml_permute(ctx, v4, 0, 2, 1, 3), GGML_TYPE_F16),
+                                           nullptr, scale, 0.0f, 0.0f);
+            auto* o = ggml_add(ctx, ggml_mul_mat(ctx, ow, ggml_reshape_2d(ctx, fa, H, S_in)), ob);
+            cur = ggml_add(ctx, ggml_get_rows(ctx, o, iw_idx), res);
+        }
+
+        // Stage 3: 2x2 downsample + residual MLP
+        auto* i0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_ds);
+        auto* i1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_ds);
+        auto* i2 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_ds);
+        auto* i3 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_ds);
+        auto* p0 = ggml_get_rows(ctx, cur, i0);
+        auto* p1 = ggml_get_rows(ctx, cur, i1);
+        auto* p2 = ggml_get_rows(ctx, cur, i2);
+        auto* p3 = ggml_get_rows(ctx, cur, i3);
+        auto* cat = ggml_concat(ctx, ggml_concat(ctx, ggml_concat(ctx, p0, p1, 0), p2, 0), p3, 0);
+        auto* mean_r = ggml_scale(ctx, ggml_add(ctx, ggml_add(ctx, ggml_add(ctx, p0, p1), p2), p3), 0.25f);
+        auto* dln = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cat, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4 * H)),
+                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4 * H));
+        auto* dmlp = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 2 * ffn, H),
+                              ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4 * H, 2 * ffn), dln),
+                                                      ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 2 * ffn)))),
+                              ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        cur = ggml_add(ctx, dmlp, mean_r);
+
+        // Stage 4: 2 grouped layers with heterogeneous [20, 16, 16] + post_ln
+        cur = build_grouped_block(cur, {c0_ds, c1_ds, c2_ds}, S_ds);
+        cur = build_grouped_block(cur, {c0_ds, c1_ds, c2_ds}, S_ds);
+        cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H)),
+                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+
+        // Stage 5: Final 2x2 downsample MLP
+        auto* f0 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_out);
+        auto* f1 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_out);
+        auto* f2 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_out);
+        auto* f3 = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S_out);
+        auto* fcat = ggml_concat(ctx, ggml_concat(ctx, ggml_concat(ctx,
+            ggml_get_rows(ctx, cur, f0), ggml_get_rows(ctx, cur, f1), 0),
+            ggml_get_rows(ctx, cur, f2), 0), ggml_get_rows(ctx, cur, f3), 0);
+        auto* fln = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, fcat, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4 * H)),
+                             ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4 * H));
+        auto* fout = ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4 * H, proj_dim),
+                              ggml_gelu_erf(ctx, ggml_add(ctx, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 4 * H, 4 * H), fln),
+                                                          ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 4 * H)))),
+                              ggml_new_tensor_1d(ctx, GGML_TYPE_F32, proj_dim));
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_build_forward_expand(gf, fout);
+
+        std::vector<VisionGraphSegment> segs;
+        require(plan_vision_graph_segments(gf, segs), "grouped packed 16x graph failed to plan");
+        require(segs.size() == 5u, "grouped packed 16x graph must produce 5 segments");
+        require(segs[0].kind == VisionGraphSegment::Kind::VitStack && segs[0].vit.has_patch_embed, "seg[0] VitStack");
+        require(segs[0].vit.layers[0].attn_chunk_lens == std::vector<uint32_t>({80, 64, 64}), "seg[0] chunk_lens");
+        require(segs[1].kind == VisionGraphSegment::Kind::VisionResampler &&
+                segs[1].resampler.window_size == 4u && segs[1].resampler.attn_mask == nullptr &&
+                segs[1].resampler.num_queries == static_cast<uint32_t>(S_in), "seg[1] batched window W=4");
+        require(segs[2].kind == VisionGraphSegment::Kind::VisionMlp, "seg[2] VisionMlp");
+        require(segs[3].kind == VisionGraphSegment::Kind::VitStack && segs[3].vit.has_post_ln, "seg[3] VitStack");
+        require(segs[3].vit.layers[0].attn_chunk_lens == std::vector<uint32_t>({20, 16, 16}), "seg[3] chunk_lens");
+        require(segs[4].kind == VisionGraphSegment::Kind::VisionMlp, "seg[4] VisionMlp");
+
+        size_t total_owned = 0;
+        for (const auto& s : segs) total_owned += s.owned_nodes.size();
+        const int n_nodes = ggml_graph_n_nodes(gf);
+        require(total_owned == static_cast<size_t>(n_nodes), "100% of grouped packed nodes must be owned");
+
+        // Also verify uniform multi-chunk Bg=3 single 4D FLASH_ATTN_EXT populates chunk_lens (no cross-chunk leak)
+        auto* u_inp = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, 192);
+        auto* u_out = build_grouped_block(build_grouped_block(u_inp, {64, 64, 64}, 192), {64, 64, 64}, 192);
+        ggml_cgraph* ugf = ggml_new_graph_custom(ctx, 2048, false);
+        ggml_build_forward_expand(ugf, u_out);
+        MatchedVitGraph uvit;
+        require(match_vision_vit_graph(ugf, uvit), "uniform Bg=3 grouped ViT failed to match");
+        require(uvit.layers.size() == 2u &&
+                uvit.layers[0].attn_chunk_lens == std::vector<uint32_t>({64, 64, 64}) &&
+                uvit.layers[1].attn_chunk_lens == std::vector<uint32_t>({64, 64, 64}),
+                "uniform Bg=3 must emit chunk_lens={64,64,64}");
+
+        ggml_free(ctx);
+        std::cout << "[PASS] plan_vision_graph_segments grouped packed 16x topology (" << n_nodes
+                  << " nodes -> 5 segments, 0 fallback ops) + uniform Bg=3 chunk_lens check\n";
+    }
 }
 
 void test_zyxt_4axis_mrope_parity() {
@@ -801,6 +991,273 @@ void test_large_tile_vision_attention_g2_g3() {
     }
 }
 
+void test_chunked_block_diag_vision_attention_g2_g3() {
+    struct Case {
+        const char* name;
+        std::vector<uint32_t> chunks;
+        uint32_t n_heads;
+        uint32_t n_kv_heads;
+        uint32_t D;
+        bool apply_rope;
+        bool has_qk_norm;
+    };
+    const std::vector<Case> cases = {
+        {"chunked_vis_attn_66_64_64_D64_nope", {66, 64, 64}, 4, 4, 64, false, false},
+        {"chunked_vis_attn_136_128_128_D72_rope", {136, 128, 128}, 4, 4, 72, true, false},
+        {"chunked_vis_attn_64x3_D64_gqa_qknorm", {64, 64, 64}, 8, 4, 64, true, true},
+    };
+
+    for (const auto& tc : cases) {
+        uint32_t S = 0;
+        for (uint32_t cl : tc.chunks) S += cl;
+        const uint32_t H = tc.n_heads * tc.D;
+        const uint32_t H_kv = tc.n_kv_heads * tc.D;
+        const uint32_t gqa_ratio = tc.n_heads / tc.n_kv_heads;
+        const uint32_t half_d = tc.D / 2u;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(tc.D));
+
+        uint32_t max_pad = 0, b_kv = 0;
+        std::vector<uint32_t> ut;
+        plan_vision_attention_chunked_scratch(S, tc.chunks, tc.D, max_pad, b_kv, ut);
+
+        std::mt19937 rng(0x43484B31u ^ (S * 31u + tc.D));
+        std::uniform_real_distribution<float> dist(-0.5f, 0.5f);
+        std::vector<float> q_f32(static_cast<size_t>(S) * H);
+        std::vector<float> k_f32(static_cast<size_t>(S) * H_kv);
+        std::vector<float> v_f32(static_cast<size_t>(S) * H_kv);
+        for (float& x : q_f32) x = dist(rng);
+        for (float& x : k_f32) x = dist(rng);
+        for (float& x : v_f32) x = dist(rng);
+        auto q_bf16 = to_bf16(q_f32);
+        auto k_bf16 = to_bf16(k_f32);
+        auto v_bf16 = to_bf16(v_f32);
+
+        std::vector<float> cos_v(static_cast<size_t>(S) * half_d);
+        std::vector<float> sin_v(static_cast<size_t>(S) * half_d);
+        for (uint32_t s = 0; s < S; ++s) {
+            for (uint32_t d = 0; d < half_d; ++d) {
+                const float th = static_cast<float>(s) * 0.025f / static_cast<float>(d + 1u);
+                cos_v[static_cast<size_t>(s) * half_d + d] = std::cos(th);
+                sin_v[static_cast<size_t>(s) * half_d + d] = std::sin(th);
+            }
+        }
+        std::vector<float> qnw(tc.D, 1.0f), knw(tc.D, 1.0f);
+        if (tc.has_qk_norm) {
+            for (uint32_t d = 0; d < tc.D; ++d) {
+                qnw[d] = 0.9f + 0.004f * static_cast<float>(d);
+                knw[d] = 1.1f - 0.003f * static_cast<float>(d);
+            }
+        }
+
+        // Exact block-diagonal CPU reference (each chunk attends strictly to itself)
+        auto compute_chunked_ref = [&](const std::vector<float>& qv,
+                                       const std::vector<float>& kv,
+                                       const std::vector<float>& vv) {
+            std::vector<float> out(static_cast<size_t>(S) * H, 0.0f);
+            auto prep = [&](const std::vector<float>& in, uint32_t nh, const std::vector<float>* nw) {
+                std::vector<float> r(in.size());
+                for (uint32_t s = 0; s < S; ++s) {
+                    for (uint32_t h = 0; h < nh; ++h) {
+                        std::vector<double> tmp(tc.D);
+                        for (uint32_t d = 0; d < tc.D; ++d) {
+                            tmp[d] = static_cast<double>(in[static_cast<size_t>(s) * (nh * tc.D) + h * tc.D + d]);
+                        }
+                        if (nw) {
+                            double ms = 0.0;
+                            for (uint32_t d = 0; d < tc.D; ++d) ms += tmp[d] * tmp[d];
+                            const double inv = 1.0 / std::sqrt(ms / static_cast<double>(tc.D) + 1e-6);
+                            for (uint32_t d = 0; d < tc.D; ++d) tmp[d] *= inv * static_cast<double>((*nw)[d]);
+                        }
+                        if (tc.apply_rope) {
+                            std::vector<double> rot(tc.D);
+                            for (uint32_t d = 0; d < half_d; ++d) {
+                                const double c = static_cast<double>(cos_v[static_cast<size_t>(s) * half_d + d]);
+                                const double sn = static_cast<double>(sin_v[static_cast<size_t>(s) * half_d + d]);
+                                rot[d] = tmp[d] * c - tmp[d + half_d] * sn;
+                                rot[d + half_d] = tmp[d + half_d] * c + tmp[d] * sn;
+                            }
+                            tmp.swap(rot);
+                        }
+                        for (uint32_t d = 0; d < tc.D; ++d) {
+                            r[static_cast<size_t>(s) * (nh * tc.D) + h * tc.D + d] = static_cast<float>(tmp[d]);
+                        }
+                    }
+                }
+                return r;
+            };
+            auto qp = prep(qv, tc.n_heads, tc.has_qk_norm ? &qnw : nullptr);
+            auto kp = prep(kv, tc.n_kv_heads, tc.has_qk_norm ? &knw : nullptr);
+            uint32_t off = 0;
+            for (uint32_t L : tc.chunks) {
+                for (uint32_t h = 0; h < tc.n_heads; ++h) {
+                    const uint32_t kvh = h / gqa_ratio;
+                    for (uint32_t qi = 0; qi < L; ++qi) {
+                        std::vector<double> scores(L);
+                        double mx = -1e30;
+                        for (uint32_t ki = 0; ki < L; ++ki) {
+                            double dot = 0.0;
+                            for (uint32_t d = 0; d < tc.D; ++d) {
+                                dot += static_cast<double>(qp[static_cast<size_t>(off + qi) * H + h * tc.D + d]) *
+                                       static_cast<double>(kp[static_cast<size_t>(off + ki) * H_kv + kvh * tc.D + d]);
+                            }
+                            scores[ki] = dot * static_cast<double>(scale);
+                            if (scores[ki] > mx) mx = scores[ki];
+                        }
+                        double denom = 0.0;
+                        for (uint32_t ki = 0; ki < L; ++ki) {
+                            scores[ki] = std::exp(scores[ki] - mx);
+                            denom += scores[ki];
+                        }
+                        for (uint32_t d = 0; d < tc.D; ++d) {
+                            double acc = 0.0;
+                            for (uint32_t ki = 0; ki < L; ++ki) {
+                                acc += (scores[ki] / denom) *
+                                       static_cast<double>(vv[static_cast<size_t>(off + ki) * H_kv + kvh * tc.D + d]);
+                            }
+                            out[static_cast<size_t>(off + qi) * H + h * tc.D + d] = static_cast<float>(acc);
+                        }
+                    }
+                }
+                off += L;
+            }
+            return out;
+        };
+
+        auto ref = compute_chunked_ref(from_bf16(q_bf16), from_bf16(k_bf16), from_bf16(v_bf16));
+
+        auto align4k = [](uint64_t b) { return (b + 4095ULL) & ~4095ULL; };
+        uint64_t cur = 0;
+        const uint64_t off_q = cur; cur += align4k(static_cast<uint64_t>(S) * H * 2ULL);
+        const uint64_t off_k = cur; cur += align4k(static_cast<uint64_t>(S) * H_kv * 2ULL);
+        const uint64_t off_v = cur; cur += align4k(static_cast<uint64_t>(S) * H_kv * 2ULL);
+        const uint64_t off_k_rot = cur; cur += align4k(static_cast<uint64_t>(tc.n_heads) * max_pad * tc.D * 2ULL);
+        const uint64_t off_v_pad = cur; cur += align4k(static_cast<uint64_t>(tc.n_heads) * max_pad * tc.D * 2ULL);
+        const uint64_t off_out = cur; cur += align4k(static_cast<uint64_t>(S) * H * 2ULL);
+        const uint64_t act_total = cur;
+
+        const uint64_t tmask_slot_bytes = align_up(static_cast<uint64_t>(b_kv) * 4ULL, 256ULL);
+        uint64_t dcur = 0;
+        const uint64_t off_cos = dcur; dcur += ((static_cast<uint64_t>(S) * half_d * 4ULL) + 255ULL) & ~255ULL;
+        const uint64_t off_sin = dcur; dcur += ((static_cast<uint64_t>(S) * half_d * 4ULL) + 255ULL) & ~255ULL;
+        const uint64_t off_tmask = dcur;
+        dcur += std::max<size_t>(1u, ut.size()) * tmask_slot_bytes;
+        const uint64_t dyn_total = align4k(dcur);
+
+        auto run_emu = [&](uint32_t nc, const std::vector<uint16_t>& kb, const std::vector<uint16_t>& vb,
+                           uint32_t& out_peak) {
+            CoreTopology topo{0, nc};
+            MultiCoreCmdBuffer cmd(topo);
+            cmd.emit_all_cores_barrier(0x18);
+            VisionAttentionConfig va;
+            va.S = S;
+            va.S_kv = S;
+            va.n_heads = tc.n_heads;
+            va.n_kv_heads = tc.n_kv_heads;
+            va.head_dim = tc.D;
+            va.apply_rope = tc.apply_rope;
+            va.qkv_planar = true;
+            va.attn_scale = scale;
+            va.has_qk_norm = tc.has_qk_norm;
+            va.rms_eps = 1e-6f;
+            va.tag_act = 4;
+            va.offset_qkv = off_q;
+            va.offset_k_in = off_k;
+            va.offset_v_in = off_v;
+            va.offset_k_rot = off_k_rot;
+            va.offset_v_pad = off_v_pad;
+            va.offset_out = off_out;
+            va.tag_rope_mask = 10;
+            va.offset_rope_cos = off_cos;
+            va.offset_rope_sin = off_sin;
+            va.offset_tail_mask = off_tmask;
+            va.chunk_lens = tc.chunks;
+            if (tc.has_qk_norm) {
+                va.tag_qk_norm_w = 14;
+                va.tag_k_norm_w = 15;
+                va.offset_q_norm_w = 64;
+                va.offset_k_norm_w = 128;
+            }
+            va.emit_end_barrier = true;
+            va.barrier_msg_id = 0x19;
+            out_peak = emit_vision_attention_4core(cmd, va);
+            require(out_peak > 0 && out_peak <= kLaneSize, "chunked vision attention peak LMEM exceeds budget");
+            cmd.finalize();
+
+            auto vres = verify_cmd_buffer(cmd);
+            require(vres.ok, (std::string(tc.name) + " G2 verify failed").c_str());
+
+            IsaEmulator emu;
+            emu.alloc_region(4, static_cast<size_t>(act_total), true, /*poison_nan=*/true);
+            emu.alloc_region(10, static_cast<size_t>(dyn_total), false, /*poison_nan=*/true);
+            emu.write_region(4, off_q, q_bf16.data(), q_bf16.size() * sizeof(uint16_t));
+            emu.write_region(4, off_k, kb.data(), kb.size() * sizeof(uint16_t));
+            emu.write_region(4, off_v, vb.data(), vb.size() * sizeof(uint16_t));
+            emu.write_region(10, off_cos, cos_v.data(), cos_v.size() * sizeof(float));
+            emu.write_region(10, off_sin, sin_v.data(), sin_v.size() * sizeof(float));
+            for (size_t u = 0; u < ut.size(); ++u) {
+                std::vector<float> tm(b_kv, 0.0f);
+                for (uint32_t k = ut[u]; k < b_kv; ++k) tm[k] = -1e9f;
+                emu.write_region(10, off_tmask + u * tmask_slot_bytes, tm.data(), tm.size() * sizeof(float));
+            }
+            if (tc.has_qk_norm) {
+                emu.alloc_region(14, 4096, false, /*poison_nan=*/true);
+                emu.alloc_region(15, 4096, false, /*poison_nan=*/true);
+                emu.write_region(14, 64, qnw.data(), qnw.size() * sizeof(float));
+                emu.write_region(15, 128, knw.data(), knw.size() * sizeof(float));
+            }
+            auto eres = emu.execute(cmd, /*poison_lmem=*/true);
+            require(eres.ok, (std::string(tc.name) + " G3 emu failed: " + eres.error).c_str());
+            std::vector<uint16_t> got_bf16(static_cast<size_t>(S) * H);
+            emu.read_region(4, off_out, got_bf16.data(), got_bf16.size() * sizeof(uint16_t));
+            return got_bf16;
+        };
+
+        std::vector<uint16_t> out_4c;
+        uint32_t peak_4c = 0;
+        for (uint32_t nc : {4u, 2u, 1u}) {
+            uint32_t peak = 0;
+            auto got = run_emu(nc, k_bf16, v_bf16, peak);
+            auto m = compare_f32(from_bf16(got), ref);
+            require(m.all_finite && m.cos >= 0.9999 && m.max_abs <= 0.02f,
+                    (std::string(tc.name) + " accuracy mismatch").c_str());
+            if (nc == 4u) {
+                out_4c = got;
+                peak_4c = peak;
+            } else {
+                require(got == out_4c, (std::string(tc.name) + " 1/2/4-core parity mismatch").c_str());
+            }
+        }
+
+        // Negative cross-chunk isolation check: perturb chunk 1 K/V massively and verify chunks 0 & 2 are bit-exact
+        auto k_pert = k_f32;
+        auto v_pert = v_f32;
+        const uint32_t c0 = tc.chunks[0];
+        const uint32_t c1 = tc.chunks[1];
+        for (uint32_t r = c0; r < c0 + c1; ++r) {
+            for (uint32_t d = 0; d < H_kv; ++d) {
+                k_pert[static_cast<size_t>(r) * H_kv + d] = (d % 2 == 0) ? 25.0f : -25.0f;
+                v_pert[static_cast<size_t>(r) * H_kv + d] = (r % 2 == 0) ? 40.0f : -40.0f;
+            }
+        }
+        uint32_t p_dummy = 0;
+        auto got_pert = run_emu(4u, to_bf16(k_pert), to_bf16(v_pert), p_dummy);
+        for (uint32_t r = 0; r < c0; ++r) {
+            for (uint32_t d = 0; d < H; ++d) {
+                const size_t idx = static_cast<size_t>(r) * H + d;
+                require(got_pert[idx] == out_4c[idx], "cross-chunk leak into chunk 0!");
+            }
+        }
+        for (uint32_t r = c0 + c1; r < S; ++r) {
+            for (uint32_t d = 0; d < H; ++d) {
+                const size_t idx = static_cast<size_t>(r) * H + d;
+                require(got_pert[idx] == out_4c[idx], "cross-chunk leak into chunk 2!");
+            }
+        }
+        std::cout << "[PASS] " << tc.name << " (peak_lmem=" << peak_4c
+                  << ", unique_tails=" << ut.size() << "): 1/2/4-core bit-exact & 0 cross-chunk leak\n";
+    }
+}
+
 int main() {
     test_window_attention_case("win_attn_S16_W4_H16_D72", 16, 4, 16, 72);
     test_window_attention_case("win_attn_S128_W4_H16_D72", 128, 4, 16, 72);
@@ -808,6 +1265,7 @@ int main() {
     test_window_attention_case("win_attn_S24_W8_H8_D64", 24, 8, 8, 64);
     test_window_attention_case("win_attn_S16_W1_H4_D64", 16, 1, 4, 64);
     test_large_tile_vision_attention_g2_g3();
+    test_chunked_block_diag_vision_attention_g2_g3();
 #ifdef CV84X6_HAS_GGML_PLAN
     test_plan_dual_stage_16x_and_4x_vision_graphs();
     test_zyxt_4axis_mrope_parity();

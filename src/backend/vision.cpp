@@ -148,6 +148,7 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx, const MatchedVitGraph
 
     VitRequest request{ctx, g, rt, wbuf, prof};
     if (!request.pack_weights(ref_w)) return GGML_STATUS_FAILED;
+    if (!request.resolve_attention_masks()) return GGML_STATUS_FAILED;
     request.lookup_plan();
     if (prof) ctx.prof.vit_plan_us += us_since(tp_vplan);
     auto tp_vpre = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -306,6 +307,102 @@ bool VitRequest::pack_weights(const ggml_tensor* ref_w) {
     if (!vit_parts.empty()) {
         vit_pack = pack_vision_half_cached(*wbuf, *rt, vit_parts, ctx.opt_mmap_ion);
         if (vit_pack.dev_addr == 0) return false;
+    }
+    return true;
+}
+
+bool VitRequest::resolve_attention_masks() {
+    resolved_chunk_lens.assign(g.layers.size(), {});
+    std::unordered_map<const ggml_tensor*, std::vector<uint32_t>> parsed_masks;
+
+    auto parse_block_diag_mask = [&](const ggml_tensor* mask_t, std::vector<uint32_t>& out_chunks) -> bool {
+        out_chunks.clear();
+        if (!mask_t || !ggml_is_contiguous(mask_t) ||
+            mask_t->ne[0] != static_cast<int64_t>(S) || mask_t->ne[1] != static_cast<int64_t>(S) ||
+            mask_t->ne[2] != 1 || mask_t->ne[3] != 1) {
+            return false;
+        }
+        const size_t mask_elems = static_cast<size_t>(S) * S;
+        std::vector<float> mf32_buf;
+        std::vector<uint16_t> mf16_buf;
+        if (mask_t->type == GGML_TYPE_F32) {
+            mf32_buf.resize(mask_elems);
+            if (!read_tensor_to_host(mask_t, mf32_buf.data(), mask_elems * sizeof(float))) return false;
+        } else if (mask_t->type == GGML_TYPE_F16) {
+            mf16_buf.resize(mask_elems);
+            if (!read_tensor_to_host(mask_t, mf16_buf.data(), mask_elems * sizeof(uint16_t))) return false;
+        } else {
+            return false;
+        }
+        const float* mf32 = mf32_buf.empty() ? nullptr : mf32_buf.data();
+        const uint16_t* mf16 = mf16_buf.empty() ? nullptr : mf16_buf.data();
+        auto mask_val = [&](size_t idx) -> float {
+            return mf32 ? mf32[idx] : ggml_fp16_to_fp32(mf16[idx]);
+        };
+        auto is_masked_out = [](float v) -> bool {
+            return !std::isnan(v) && (v <= -1e4f || (std::isinf(v) && v < 0.0f));
+        };
+
+        uint32_t cursor = 0;
+        while (cursor < S) {
+            const size_t first_row = static_cast<size_t>(cursor) * S;
+            for (uint32_t c = 0; c < cursor; ++c) {
+                if (!is_masked_out(mask_val(first_row + c))) return false;
+            }
+            uint32_t end = cursor;
+            while (end < S && mask_val(first_row + end) == 0.0f) {
+                ++end;
+            }
+            if (end == cursor) return false;
+            for (uint32_t c = end; c < S; ++c) {
+                if (!is_masked_out(mask_val(first_row + c))) return false;
+            }
+            for (uint32_t r = cursor + 1u; r < end; ++r) {
+                const size_t roff = static_cast<size_t>(r) * S;
+                for (uint32_t c = 0; c < cursor; ++c) {
+                    if (!is_masked_out(mask_val(roff + c))) return false;
+                }
+                for (uint32_t c = cursor; c < end; ++c) {
+                    if (mask_val(roff + c) != 0.0f) return false;
+                }
+                for (uint32_t c = end; c < S; ++c) {
+                    if (!is_masked_out(mask_val(roff + c))) return false;
+                }
+            }
+            out_chunks.push_back(end - cursor);
+            cursor = end;
+        }
+        // Single full-sequence block [S] is equivalent to unmasked global attention.
+        if (out_chunks.size() == 1u && out_chunks[0] == S) {
+            out_chunks.clear();
+        }
+        return true;
+    };
+
+    for (size_t i = 0; i < g.layers.size(); ++i) {
+        const auto& l = g.layers[i];
+        if (l.is_conv2d_layer) continue;
+        if (!l.attn_chunk_lens.empty()) {
+            uint64_t sum = 0;
+            for (uint32_t cl : l.attn_chunk_lens) {
+                if (cl == 0) return false;
+                sum += cl;
+            }
+            if (sum != S) return false;
+            if (l.attn_chunk_lens.size() == 1u && l.attn_chunk_lens[0] == S) {
+                resolved_chunk_lens[i].clear();
+            } else {
+                resolved_chunk_lens[i] = l.attn_chunk_lens;
+            }
+        } else if (l.kq_mask != nullptr) {
+            auto it = parsed_masks.find(l.kq_mask);
+            if (it == parsed_masks.end()) {
+                std::vector<uint32_t> chunks;
+                if (!parse_block_diag_mask(l.kq_mask, chunks)) return false;
+                it = parsed_masks.emplace(l.kq_mask, std::move(chunks)).first;
+            }
+            resolved_chunk_lens[i] = it->second;
+        }
     }
     return true;
 }
@@ -595,10 +692,19 @@ bool VitRequest::stage_inputs() {
                 compute_ggml_rope_cos_sin_fast(ctx.vit_rope_table, ctx.host_pos_buf.data(), S, cos_p, sin_p);
             }
         }
-        auto* tmask_p = reinterpret_cast<float*>(base_buf + vplan->dyn_tmask_off);
-        const uint32_t valid_tail = S % vplan->b_kv;
-        for (uint32_t k = 0; k < vplan->b_kv; ++k) {
-            tmask_p[k] = (valid_tail == 0 || k < valid_tail) ? 0.0f : -1e9f;
+        if (vrun != nullptr && !vrun->tail_masks.empty()) {
+            for (const auto& tm : vrun->tail_masks) {
+                auto* tmask_p = reinterpret_cast<float*>(base_buf + tm.off);
+                for (uint32_t k = 0; k < tm.b_kv; ++k) {
+                    tmask_p[k] = (tm.valid_tail == 0 || k < tm.valid_tail) ? 0.0f : -1e9f;
+                }
+            }
+        } else {
+            auto* tmask_p = reinterpret_cast<float*>(base_buf + vplan->dyn_tmask_off);
+            const uint32_t valid_tail = S % vplan->b_kv;
+            for (uint32_t k = 0; k < vplan->b_kv; ++k) {
+                tmask_p[k] = (valid_tail == 0 || k < valid_tail) ? 0.0f : -1e9f;
+            }
         }
     };
     const size_t dyn_bytes = vrun ? vrun->dyn_bytes : dyn_ion->size();

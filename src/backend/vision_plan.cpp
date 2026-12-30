@@ -41,6 +41,8 @@ struct VitTemplateKey {
     uint8_t o_tag = 0;
     uint8_t fc1_tag = 0;
     uint8_t fc2_tag = 0;
+    uint64_t off_tmask = 0;
+    std::vector<uint32_t> chunk_lens{};
     bool operator==(const VitTemplateKey& o) const {
         return ffn_size == o.ffn_size && ln1_eps == o.ln1_eps && ln2_eps == o.ln2_eps &&
                attn_scale == o.attn_scale && has_rope == o.has_rope &&
@@ -51,7 +53,8 @@ struct VitTemplateKey {
                has_fc1_b == o.has_fc1_b && has_fc2_b == o.has_fc2_b &&
                fc1_gelu_erf == o.fc1_gelu_erf && qkv_tag == o.qkv_tag &&
                q_tag == o.q_tag && k_tag == o.k_tag && v_tag == o.v_tag &&
-               o_tag == o.o_tag && fc1_tag == o.fc1_tag && fc2_tag == o.fc2_tag;
+               o_tag == o.o_tag && fc1_tag == o.fc1_tag && fc2_tag == o.fc2_tag &&
+               off_tmask == o.off_tmask && chunk_lens == o.chunk_lens;
     }
 };
 
@@ -145,6 +148,20 @@ const RepackedTensorInfo* VitRequest::find_vit_dq2(const ggml_tensor* t) const {
 VitLayout VitRequest::scratch_layout() const {
     VitLayout layout;
     plan_vision_attention_scratch(S, D, layout.s_pad, layout.b_kv);
+    uint32_t max_kv_pad = 0;
+    bool any_attn_layer = false;
+    for (size_t i = 0; i < g.layers.size(); ++i) {
+        if (g.layers[i].is_conv2d_layer) continue;
+        any_attn_layer = true;
+        uint32_t sp = 0, bkv = 0;
+        std::vector<uint32_t> ut;
+        const auto& cl = (i < resolved_chunk_lens.size()) ? resolved_chunk_lens[i] : std::vector<uint32_t>{};
+        plan_vision_attention_chunked_scratch(S, cl, D, sp, bkv, ut);
+        if (sp > max_kv_pad) max_kv_pad = sp;
+    }
+    if (any_attn_layer && max_kv_pad > 0u) {
+        layout.s_pad = max_kv_pad;
+    }
 
     uint64_t cur = 0;
     auto alloc_bf16 = [&](uint64_t elems) {
@@ -189,13 +206,63 @@ VitLayout VitRequest::scratch_layout() const {
     };
     layout.off_cos = alloc_f32(static_cast<uint64_t>(S) * (D / 2u));
     layout.off_sin = alloc_f32(static_cast<uint64_t>(S) * (D / 2u));
-    layout.off_tmask = alloc_f32(layout.b_kv);
+    layout.off_tmask = dcur;
+    layout.layer_tmask_offs.assign(g.layers.size(), layout.off_tmask);
+
+    struct TmaskGroup {
+        std::vector<uint32_t> chunk_lens;
+        uint64_t base_off = 0;
+    };
+    std::vector<TmaskGroup> tmask_groups;
+    for (size_t i = 0; i < g.layers.size(); ++i) {
+        if (g.layers[i].is_conv2d_layer) continue;
+        const std::vector<uint32_t>& cl =
+            (i < resolved_chunk_lens.size()) ? resolved_chunk_lens[i] : std::vector<uint32_t>{};
+        uint64_t found_off = UINT64_MAX;
+        for (const auto& tg : tmask_groups) {
+            if (tg.chunk_lens == cl) {
+                found_off = tg.base_off;
+                break;
+            }
+        }
+        if (found_off == UINT64_MAX) {
+            uint32_t sp = 0, bkv = 0;
+            std::vector<uint32_t> ut;
+            plan_vision_attention_chunked_scratch(S, cl, D, sp, bkv, ut);
+            const uint64_t grp_off = dcur;
+            if (ut.empty()) {
+                const uint64_t slot_off = alloc_f32(bkv);
+                layout.tail_masks.push_back({slot_off, bkv, 0u});
+            } else {
+                for (uint32_t rem : ut) {
+                    const uint64_t slot_off = alloc_f32(bkv);
+                    layout.tail_masks.push_back({slot_off, bkv, rem});
+                }
+            }
+            tmask_groups.push_back({cl, grp_off});
+            found_off = grp_off;
+        }
+        layout.layer_tmask_offs[i] = found_off;
+    }
+    if (layout.tail_masks.empty()) {
+        const uint64_t slot_off = alloc_f32(layout.b_kv);
+        layout.tail_masks.push_back({slot_off, layout.b_kv, S % layout.b_kv});
+    }
     layout.dyn_total = align_up_sz(static_cast<size_t>(dcur), 4096u);
     return layout;
 }
 
 void VitRequest::lookup_plan() {
-    const uint64_t vit_key = g.structural_hash ^ (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
+    uint64_t vit_key = g.structural_hash ^ (static_cast<uint64_t>(S) * 0x9e3779b97f4a7c15ULL);
+    for (size_t i = 0; i < resolved_chunk_lens.size(); ++i) {
+        if (resolved_chunk_lens[i].empty()) continue;
+        vit_key ^= (static_cast<uint64_t>(i + 1u) << 32) | resolved_chunk_lens[i].size();
+        vit_key *= 1099511628211ULL;
+        for (uint32_t cl : resolved_chunk_lens[i]) {
+            vit_key ^= cl;
+            vit_key *= 1099511628211ULL;
+        }
+    }
     auto vit_it = ctx.vit_plans.find(vit_key);
     if (vit_it == ctx.vit_plans.end()) {
         ctx.stats.plan_cache_misses++;
@@ -214,12 +281,26 @@ void VitRequest::lookup_plan() {
         // Small images keep the single-launch fused path; large multi-layer plans automatically
         // switch to single-layer template reuse so vplan->cmd stays bounded to ~1 layer.
         const uint32_t b_q_est = std::min<uint32_t>(S, (D <= 64u) ? 768u : 256u);
-        const uint64_t est_attn_tiles = static_cast<uint64_t>(n_heads) *
-                                        static_cast<uint64_t>(div_up(S, std::max(1u, b_q_est))) *
-                                        static_cast<uint64_t>(div_up(S, std::max(1u, layout.b_kv)));
-        const uint64_t est_layer_bytes = est_attn_tiles * 1800ULL +
-                                         static_cast<uint64_t>(div_up(S, 128u)) * 65536ULL;
-        const uint64_t est_total_bytes = est_layer_bytes * static_cast<uint64_t>(g.layers.size());
+        uint64_t est_total_bytes = 0;
+        for (size_t i = 0; i < g.layers.size(); ++i) {
+            uint64_t layer_tiles = 0;
+            const auto& cl = (i < resolved_chunk_lens.size()) ? resolved_chunk_lens[i] : std::vector<uint32_t>{};
+            if (!cl.empty()) {
+                uint32_t sp = 0, bkv = 0;
+                std::vector<uint32_t> ut;
+                plan_vision_attention_chunked_scratch(S, cl, D, sp, bkv, ut);
+                for (uint32_t len : cl) {
+                    layer_tiles += static_cast<uint64_t>(div_up(len, std::max(1u, b_q_est))) *
+                                   static_cast<uint64_t>(div_up(len, std::max(1u, bkv)));
+                }
+            } else {
+                layer_tiles = static_cast<uint64_t>(div_up(S, std::max(1u, b_q_est))) *
+                              static_cast<uint64_t>(div_up(S, std::max(1u, layout.b_kv)));
+            }
+            const uint64_t est_attn_tiles = static_cast<uint64_t>(n_heads) * layer_tiles;
+            est_total_bytes += est_attn_tiles * 1800ULL +
+                               static_cast<uint64_t>(div_up(S, 128u)) * 65536ULL;
+        }
         const int thresh_mib = env_int("CV84X6_VIT_REUSE_THRESHOLD_MIB", 8);
         const uint64_t reuse_threshold_bytes =
             (thresh_mib <= 0) ? 0ULL : (static_cast<uint64_t>(thresh_mib) << 20);
@@ -384,6 +465,7 @@ void VitRequest::lookup_plan() {
         run_plan.act_bytes = static_cast<size_t>(layout.act_total);
         run_plan.dyn_bytes = static_cast<size_t>(layout.dyn_total);
         run_plan.out_bytes = out_bytes;
+        run_plan.tail_masks = layout.tail_masks;
 
         if (use_layer_reuse) {
             auto share_parallel = [&](const MultiCoreCmdBuffer& cmd) {
@@ -393,7 +475,7 @@ void VitRequest::lookup_plan() {
                         g_thread_pool(), [](size_t, const CoreCmdStream&, uint8_t*) {}));
             };
 
-            auto make_base_key = [&](const MatchedVitLayer& l, uint8_t kind) -> VitReuseKey {
+            auto make_base_key = [&](size_t layer_idx, const MatchedVitLayer& l, uint8_t kind) -> VitReuseKey {
                 VitReuseKey k;
                 k.num_cores = rt->num_cores();
                 k.core_start = rt->core_start();
@@ -417,7 +499,12 @@ void VitRequest::lookup_plan() {
                 k.off_ffn_up = layout.off_ffn_up;
                 k.off_cos = layout.off_cos;
                 k.off_sin = layout.off_sin;
-                k.off_tmask = layout.off_tmask;
+                k.off_tmask = (layer_idx < layout.layer_tmask_offs.size())
+                                  ? layout.layer_tmask_offs[layer_idx]
+                                  : layout.off_tmask;
+                if (layer_idx < resolved_chunk_lens.size()) {
+                    k.chunk_lens = resolved_chunk_lens[layer_idx];
+                }
                 k.is_rmsnorm = l.is_rmsnorm;
                 k.has_rope = l.has_rope;
                 k.rope_split_2d = l.rope_split_2d;
@@ -552,7 +639,7 @@ void VitRequest::lookup_plan() {
                     all_fit_tags = false;
                     break;
                 }
-                layer_keys[i] = make_base_key(l, /*kind=*/0u);
+                layer_keys[i] = make_base_key(i, l, /*kind=*/0u);
                 layer_keys[i].slot_tag_rem = layer_tags[i].pack_slot_key();
                 if (std::find(unique_keys.begin(), unique_keys.end(), layer_keys[i]) == unique_keys.end()) {
                     unique_keys.push_back(layer_keys[i]);
@@ -592,7 +679,7 @@ void VitRequest::lookup_plan() {
                         default_static_bindings(false, true, false),
                     });
 
-                    VitReuseKey akey = make_base_key(l, /*kind=*/1u);
+                    VitReuseKey akey = make_base_key(i, l, /*kind=*/1u);
                     std::vector<VitReusableStep::TagBinding> abindings;
                     VitTagSlot qn_slot{}, kn_slot{};
                     if (l.q_norm_w && l.k_norm_w) {
@@ -608,7 +695,7 @@ void VitRequest::lookup_plan() {
                     auto aprog = find_shared_vit_program(ctx.vit_shared_programs, akey);
                     if (!aprog) {
                         MultiCoreCmdBuffer acmd = build_vit_attn_cmd(
-                            layout, l,
+                            layout, i, l,
                             (l.q_norm_w && l.k_norm_w) ? &qn_slot : nullptr,
                             (l.q_norm_w && l.k_norm_w) ? &kn_slot : nullptr);
                         aprog = share_parallel(acmd);
@@ -730,6 +817,8 @@ void VitRequest::lookup_plan() {
                     tk.o_tag = vit_w_tag(l.o_w);
                     tk.fc1_tag = vit_w_tag(l.fc1_w);
                     tk.fc2_tag = vit_w_tag(l.fc2_w);
+                    tk.off_tmask = (i < layout.layer_tmask_offs.size()) ? layout.layer_tmask_offs[i] : layout.off_tmask;
+                    if (i < resolved_chunk_lens.size()) tk.chunk_lens = resolved_chunk_lens[i];
 
                     size_t tmpl_idx = SIZE_MAX;
                     for (const auto& kv : vit_templates) {

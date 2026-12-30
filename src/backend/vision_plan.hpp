@@ -88,6 +88,9 @@ struct VitReuseKey {
     static constexpr size_t kNumSlots = 32u;
     std::array<uint16_t, kNumSlots> slot_tag_rem{};
 
+    // Optional contiguous block-diagonal attention chunk lengths (empty => global attention).
+    std::vector<uint32_t> chunk_lens{};
+
     static uint32_t fbits(float v) noexcept {
         uint32_t u = 0;
         std::memcpy(&u, &v, sizeof(u));
@@ -128,7 +131,8 @@ struct VitReuseKey {
                v_norm_eps_bits == o.v_norm_eps_bits &&
                attn_post_norm_eps_bits == o.attn_post_norm_eps_bits &&
                ffn_post_norm_eps_bits == o.ffn_post_norm_eps_bits &&
-               clamps == o.clamps && quants == o.quants && slot_tag_rem == o.slot_tag_rem;
+               clamps == o.clamps && quants == o.quants && slot_tag_rem == o.slot_tag_rem &&
+               chunk_lens == o.chunk_lens;
     }
 
     uint64_t hash64() const noexcept {
@@ -170,6 +174,8 @@ struct VitReuseKey {
             mix((uint64_t(q.bits) << 32) | (uint64_t(q.group_size) << 16) | q.sym_zp);
         }
         for (uint16_t sr : slot_tag_rem) mix(sr);
+        mix(static_cast<uint64_t>(chunk_lens.size()));
+        for (uint32_t cl : chunk_lens) mix(cl);
         return h;
     }
 };
@@ -192,10 +198,16 @@ struct VitReusableStep {
 };
 
 struct VitRunPlan {
+    struct TailMaskFill {
+        uint64_t off = 0;
+        uint32_t b_kv = 0;
+        uint32_t valid_tail = 0;
+    };
     size_t act_bytes = 0;
     size_t dyn_bytes = 0;
     size_t out_bytes = 0;
     size_t unique_cmd_bytes = 0;
+    std::vector<TailMaskFill> tail_masks;
     std::vector<VitReusableStep> steps;
 };
 

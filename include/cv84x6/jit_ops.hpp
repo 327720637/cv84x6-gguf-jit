@@ -193,7 +193,12 @@ struct VisionAttentionConfig {
     uint8_t tag_rope_mask = 10;
     uint64_t offset_rope_cos = 0;   // [S, head_dim / 2] F32 (used when apply_rope == true)
     uint64_t offset_rope_sin = 0;   // [S, head_dim / 2] F32 (used when apply_rope == true)
-    uint64_t offset_tail_mask = 0;  // [1, B_kv_align] F32 (0 for valid tail slots, -1e9 for padded)
+    uint64_t offset_tail_mask = 0;  // [n_unique_tails, B_kv_align] F32 (0 for valid tail slots, -1e9 for padded)
+
+    // Optional contiguous block-diagonal attention chunk lengths (sum == S).
+    // Empty => standard global attention over [0..S).
+    // Non-empty => each chunk c attends strictly within its own contiguous token span.
+    std::vector<uint32_t> chunk_lens;
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
@@ -640,6 +645,13 @@ uint32_t emit_pos_embed_bilinear_4core(MultiCoreCmdBuffer& cmd_buf, const PosEmb
 // Helper: query the padded KV stride S_pad and tail_mask length used by emit_vision_attention_4core
 void plan_vision_attention_scratch(uint32_t S, uint32_t head_dim,
                                    uint32_t& out_s_pad, uint32_t& out_b_kv);
+
+// Helper: query the padded KV scratch stride, B_kv tile, and sorted unique non-zero tail lengths
+// for chunked block-diagonal vision attention (empty chunk_lens falls back to single chunk [S]).
+void plan_vision_attention_chunked_scratch(uint32_t S, const std::vector<uint32_t>& chunk_lens,
+                                           uint32_t head_dim,
+                                           uint32_t& out_max_chunk_pad, uint32_t& out_b_kv,
+                                           std::vector<uint32_t>& out_unique_tails);
 
 // Emit 4-core 2D Vision RoPE + Bidirectional Multi-Head Online FlashAttention
 uint32_t emit_vision_attention_4core(MultiCoreCmdBuffer& cmd_buf, const VisionAttentionConfig& cfg);

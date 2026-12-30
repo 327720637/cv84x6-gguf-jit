@@ -564,6 +564,8 @@ struct MatchedVitLayer {
     uint32_t n_kv_heads = 0;          // 0 or == n_heads for MHA; < n_heads for GQA
     uint32_t head_dim = 0;
     float attn_scale = 0.0f;
+    const ggml_tensor* kq_mask = nullptr;    // Optional explicit 2D [S, S] F16/F32 block-diagonal attention mask
+    std::vector<uint32_t> attn_chunk_lens;   // Optional structural grouped block-diagonal segment lengths (sum == S)
 
     const ggml_tensor* o_w = nullptr;
     const ggml_tensor* o_b = nullptr;
@@ -734,6 +736,7 @@ struct MatchedVisionResampler {
     uint32_t out_dim = 0;
     uint32_t n_heads = 0;
     uint32_t head_dim = 0;
+    uint32_t window_size = 0; // Structural batched window self-attention size (0 = none or infer from attn_mask)
     float attn_scale = 0.0f;
     int first_node_idx = 0;
     int last_node_idx = -1;

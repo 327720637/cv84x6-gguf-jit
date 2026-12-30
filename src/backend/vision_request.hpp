@@ -17,6 +17,8 @@ struct VitLayout {
     uint64_t act_total = 0;
     uint64_t off_cos = 0, off_sin = 0, off_tmask = 0;
     uint64_t dyn_total = 0;
+    std::vector<uint64_t> layer_tmask_offs{};
+    std::vector<VitRunPlan::TailMaskFill> tail_masks{};
 };
 
 inline constexpr uint32_t kVitSlotLn1W = 1u;
@@ -145,8 +147,10 @@ struct VitRequest {
     IonBuffer* dyn_ion = nullptr;
     IonBuffer* out_ion = nullptr;
     uint8_t* act_mapped = nullptr;
+    std::vector<std::vector<uint32_t>> resolved_chunk_lens{};
 
     bool pack_weights(const ggml_tensor* ref_w);
+    bool resolve_attention_masks();
     bool stage_inputs();
     ggml_status launch();
     uint8_t vit_w_tag(const ggml_tensor* t) const;
@@ -167,7 +171,8 @@ struct VitRequest {
                                            bool emit_start_barrier,
                                            const VitLayerTagMap* tag_map = nullptr);
     MultiCoreCmdBuffer build_vit_pre_qkv_cmd(const VitLayout& layout, const MatchedVitLayer& l);
-    MultiCoreCmdBuffer build_vit_attn_cmd(const VitLayout& layout, const MatchedVitLayer& l,
+    MultiCoreCmdBuffer build_vit_attn_cmd(const VitLayout& layout, size_t layer_idx,
+                                          const MatchedVitLayer& l,
                                           const VitTagSlot* qn_slot = nullptr,
                                           const VitTagSlot* kn_slot = nullptr);
     MultiCoreCmdBuffer build_vit_post_ffn_cmd(const VitLayout& layout, const MatchedVitLayer& l);

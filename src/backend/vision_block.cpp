@@ -270,7 +270,8 @@ MultiCoreCmdBuffer VitRequest::build_vit_pre_qkv_cmd(const VitLayout& layout, co
     return cmd;
 }
 
-MultiCoreCmdBuffer VitRequest::build_vit_attn_cmd(const VitLayout& layout, const MatchedVitLayer& l,
+MultiCoreCmdBuffer VitRequest::build_vit_attn_cmd(const VitLayout& layout, size_t layer_idx,
+                                                  const MatchedVitLayer& l,
                                                   const VitTagSlot* qn_slot,
                                                   const VitTagSlot* kn_slot) {
     MultiCoreCmdBuffer cmd(rt->topology());
@@ -316,7 +317,12 @@ MultiCoreCmdBuffer VitRequest::build_vit_attn_cmd(const VitLayout& layout, const
     va.tag_rope_mask = kTagRopeMask;
     va.offset_rope_cos = layout.off_cos;
     va.offset_rope_sin = layout.off_sin;
-    va.offset_tail_mask = layout.off_tmask;
+    va.offset_tail_mask = (layer_idx < layout.layer_tmask_offs.size())
+                              ? layout.layer_tmask_offs[layer_idx]
+                              : layout.off_tmask;
+    if (layer_idx < resolved_chunk_lens.size()) {
+        va.chunk_lens = resolved_chunk_lens[layer_idx];
+    }
     va.emit_end_barrier = true;
     va.barrier_msg_id = vit_next_msg(msg);
     emit_vision_attention_4core(cmd, va);
@@ -765,7 +771,12 @@ MultiCoreCmdBuffer VitRequest::build_vit_block_cmd(const VitLayout& layout, size
             va.tag_rope_mask = kTagRopeMask;
             va.offset_rope_cos = layout.off_cos;
             va.offset_rope_sin = layout.off_sin;
-            va.offset_tail_mask = layout.off_tmask;
+            va.offset_tail_mask = (layer_idx < layout.layer_tmask_offs.size())
+                                      ? layout.layer_tmask_offs[layer_idx]
+                                      : layout.off_tmask;
+            if (layer_idx < resolved_chunk_lens.size()) {
+                va.chunk_lens = resolved_chunk_lens[layer_idx];
+            }
             va.emit_end_barrier = true;
             va.barrier_msg_id = next_msg();
             emit_vision_attention_4core(cmd, va);
