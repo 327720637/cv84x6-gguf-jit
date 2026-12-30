@@ -1,6 +1,7 @@
 #include "request.hpp"
 #include "embedding_rows.hpp"
 #include "expert_gather.hpp"
+#include "qsa_pool.hpp"
 #include "recurrent_move.hpp"
 
 #include <algorithm>
@@ -126,7 +127,12 @@ void HcRequest::prepare_scratch() {
     if (dense_causal_suffix) {
         scratch.rope = plan_rope_mask_layout(M, graph.rotary_dim, kv_bucket_full, /*causal_suffix=*/true);
     } else {
-        const uint32_t mask_span = scratch.fast_decode && use_qsa_sparse ? scratch.qsa_sparse_kv_b : kv_bucket_full;
+        uint32_t mask_span = kv_bucket_full;
+        if (use_qsa_sparse) {
+            mask_span = scratch.fast_decode
+                            ? scratch.qsa_sparse_kv_b
+                            : detail::qsa_sparse_mask_span(M, kv_bucket_full, graph.qsa_top_k, graph.qsa_kpool);
+        }
         const uint32_t max_mask_cols = std::max({64u, scratch.half_R, mask_span, scratch.qsa_sparse_kv_b});
         scratch.rope = plan_rope_mask_layout(M, graph.rotary_dim, max_mask_cols);
     }

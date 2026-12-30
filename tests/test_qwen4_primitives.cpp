@@ -707,6 +707,51 @@ TEST_CASE(qsa_parallel_groups_match_serial_including_partial_last_group) {
     }
 }
 
+TEST_CASE(qsa_sparse_mask_span_bounds_long_context_scratch) {
+    // Dense QSA prefill (kv_bucket <= 16384 for M>=64, <= 4096 for M<64) keeps full width.
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 4096u, 2048u, 4u), 4096u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 16384u, 2048u, 4u), 16384u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(32u, 4096u, 2048u, 4u), 4096u);
+    // Transitional bucket where worst-case union (16448) >= 3/4 * 20480 (15360) stays full.
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 20480u, 2048u, 4u), 20480u);
+    // Long-context sparse QSA prefill (24K..128K) caps at worst-case 8-token union (16448),
+    // preventing O(M * 128K) rope_mask_ion bloat on 32GB DDR devices.
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 24576u, 2048u, 4u), 16448u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 65536u, 2048u, 4u), 16448u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 131072u, 2048u, 4u), 16448u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(2048u, 131072u, 2048u, 4u), 16448u);
+    // Small-batch (M<=8 -> n_group=1) caps at single-row aligned selection (2112).
+    ASSERT_EQ(detail::qsa_sparse_mask_span(4u, 131072u, 2048u, 4u), 2112u);
+    // Degenerate inputs preserve full width safely.
+    ASSERT_EQ(detail::qsa_sparse_mask_span(0u, 131072u, 2048u, 4u), 131072u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 131072u, 0u, 4u), 131072u);
+    ASSERT_EQ(detail::qsa_sparse_mask_span(512u, 131072u, 2048u, 1u), 131072u);
+
+    // Cross-check against actual qsa_select_top_k_groups + batch_qsa_groups on sparse width.
+    constexpr uint32_t M = 32u, kpool = 4u, top_k = 128u, n_kv = 8192u, n_pool = n_kv / kpool;
+    const uint32_t span = detail::qsa_sparse_mask_span(M, n_kv, top_k, kpool);
+    ASSERT_EQ(span, 1088u); // align_up(8 * (128 + 3), 64)
+    std::vector<float> scores(static_cast<size_t>(M) * n_pool);
+    std::vector<int32_t> pool_idxs(static_cast<size_t>(n_pool) * kpool);
+    std::vector<int32_t> tail_idxs(static_cast<size_t>(M) * (kpool - 1u));
+    std::mt19937 rng(3934);
+    for (auto& v : scores) v = static_cast<float>(rng() % 1000) * 0.01f;
+    for (uint32_t p = 0; p < n_pool; ++p)
+        for (uint32_t j = 0; j < kpool; ++j)
+            pool_idxs[p * kpool + j] = static_cast<int32_t>(p * kpool + j);
+    for (auto& v : tail_idxs) v = static_cast<int32_t>(rng() % n_kv);
+    auto groups = qsa_select_top_k_groups(scores.data(), pool_idxs.data(), tail_idxs.data(),
+                                          M, n_pool, kpool, top_k, n_kv, 8u);
+    const auto batches = detail::batch_qsa_groups(groups, n_kv, /*combine=*/true);
+    size_t mask_count = 0;
+    for (const auto& b : batches) {
+        ASSERT_TRUE(b.indexed);
+        ASSERT_TRUE(b.width <= span);
+        mask_count += static_cast<size_t>(b.count) * b.width * groups[b.first].tok_count;
+    }
+    ASSERT_TRUE(mask_count <= static_cast<size_t>(M) * span);
+}
+
 TEST_CASE(immutable_program_preserves_independent_command_streams) {
     for (const auto& topo : all_topologies()) {
         MultiCoreCmdBuffer cmd(topo);

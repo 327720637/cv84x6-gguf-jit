@@ -24,6 +24,30 @@ struct QsaBatch {
     bool indexed;
 };
 
+// Upper bound on per-row attention mask columns needed by sparse QSA prefill.
+// When dense QSA prefill is disabled (kv_bucket > dense_cap) and every group's
+// worst-case aligned union is strictly below the 3/4 gather threshold,
+// sparse_attention is guaranteed to take the indexed-gather path where total
+// queued or per-batch mask elements never exceed M * group_cap.
+inline uint32_t qsa_sparse_mask_span(uint32_t M, uint32_t kv_bucket,
+                                     uint32_t qsa_top_k, uint32_t qsa_kpool) {
+    const uint32_t dense_cap = (M >= 64u) ? 16384u : 4096u;
+    if (M == 0u || kv_bucket <= dense_cap || kv_bucket <= 4096u || qsa_kpool < 2u || qsa_top_k == 0u) {
+        return kv_bucket;
+    }
+    const uint32_t n_group = (M <= 8u) ? 1u : 8u;
+    const uint32_t eff_group = std::min(M, n_group);
+    const uint64_t top_k_pools = static_cast<uint64_t>(qsa_top_k / qsa_kpool);
+    const uint64_t per_tok = top_k_pools * qsa_kpool + (qsa_kpool - 1u);
+    const uint64_t raw_cap = static_cast<uint64_t>(eff_group) * per_tok;
+    const uint64_t group_cap = ((std::max<uint64_t>(64u, raw_cap) + 63u) / 64u) * 64u;
+    const uint64_t gather_thresh = (static_cast<uint64_t>(kv_bucket) * 3u) / 4u;
+    if (group_cap < gather_thresh) {
+        return static_cast<uint32_t>(group_cap);
+    }
+    return kv_bucket;
+}
+
 inline std::vector<QsaBatch> batch_qsa_groups(std::vector<QsaGroupSelection>& groups,
                                                uint32_t full_width, bool combine) {
     auto width = [=](const QsaGroupSelection& g) {
