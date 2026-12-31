@@ -414,11 +414,14 @@ struct TagAddressTable {
         cached_ptr.fill(nullptr);
         cached_avail.fill(0);
 
-        auto register_tag = [&](uint8_t tag, uint64_t phys) {
+        auto register_tag = [&](uint8_t tag, uint64_t phys, uint64_t explicit_limit = 0) {
             valid[tag] = true;
             base_phys[tag] = phys;
             cached_ptr[tag] = nullptr;
             ion.resolve_slice(phys, cached_ptr[tag], cached_avail[tag], &backing[tag]);
+            if (explicit_limit > 0 && cached_ptr[tag]) {
+                cached_avail[tag] = std::min(cached_avail[tag], explicit_limit);
+            }
         };
 
         if (req.coeff_start_addr != 0) register_tag(kTagCoeff, req.coeff_start_addr);
@@ -445,7 +448,11 @@ struct TagAddressTable {
                     err = "TensorBinding user_addr < compiled_addr offset";
                     return false;
                 }
-                register_tag(tag, tb.user_addr - comp_off);
+                const uint64_t explicit_limit =
+                    (tb.bytes > 0 && comp_off <= UINT64_MAX - tb.bytes)
+                        ? (comp_off + static_cast<uint64_t>(tb.bytes))
+                        : 0ULL;
+                register_tag(tag, tb.user_addr - comp_off, explicit_limit);
             }
             return true;
         };

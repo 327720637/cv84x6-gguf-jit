@@ -151,7 +151,7 @@ ggml_status HcRequest::publish_prefill() {
                             BufferContext* hb = nullptr;
                             RepackedTensorInfo hmeta;
                             if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
-                                throw std::runtime_error("cv84x6-qwen4: missing lm_head meta");
+                                throw std::runtime_error("cv84x6-hc: missing lm_head meta");
                             }
                             Dq2MatMulConfig lm;
                             lm.M = n_out;
@@ -301,7 +301,7 @@ bool HcRequest::publish_prefill_hc_rows_to_host(const uint16_t* hc_res_rows, uin
                         BufferContext* hb = nullptr;
                         RepackedTensorInfo hmeta;
                         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
-                            throw std::runtime_error("cv84x6-qwen4: missing lm_head meta");
+                            throw std::runtime_error("cv84x6-hc: missing lm_head meta");
                         }
                         Dq2MatMulConfig lm;
                         lm.M = n_out;

@@ -126,7 +126,7 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
                 RepackedTensorInfo mk, mv;
                 if (!resolve_weight_meta(l.ple.ple_key, tb, mk) ||
                     !resolve_weight_meta(l.ple.ple_value, tb, mv)) {
-                    throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
+                    throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
                 }
                 pc.key_bits = mk.weight_bits;
                 pc.key_sym_zp = mk.sym_zp_bf16;
@@ -193,7 +193,7 @@ CachedMoePrefillAttnPlan* HcRequest::prefill_plan(const HcPrefill& opts) {
                             BufferContext* tb = nullptr;
                             RepackedTensorInfo mk_m;
                             if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
-                                throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
+                                throw std::runtime_error("cv84x6-hc: missing indexer k_proj meta");
                             }
                             Dq2MatMulConfig mk;
                             mk.M = M; mk.K = g.hidden_size; mk.N = l.qsa.idx_head_dim;

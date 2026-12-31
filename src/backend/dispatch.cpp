@@ -275,6 +275,15 @@ Result GraphDispatch::try_mtp(const CachedCgraphMtpEntry* mcached) const {
             if (ctx.dev_ctx && ctx.dev_ctx->is_multi_virtual) return st;
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[cv84x6-ggml] fused MTP execution error: %s\n", e.what());
+#ifdef CV84X6_ENABLE_BMLIB
+            if (ctx.dev_ctx) {
+                if (ctx.dev_ctx->multi_group) {
+                    (void)ctx.dev_ctx->multi_group->sync_all_noexcept();
+                } else if (ctx.dev_ctx->rt && ctx.dev_ctx->rt->has_inflight()) {
+                    try { ctx.dev_ctx->rt->sync_if_inflight(); } catch (...) {}
+                }
+            }
+#endif
             return GGML_STATUS_FAILED;
         }
     }

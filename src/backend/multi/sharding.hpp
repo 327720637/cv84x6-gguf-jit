@@ -26,6 +26,16 @@ bool is_nextn_tensor_name(const char* name);
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
 bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
 
+struct GqaShardDecision {
+    bool valid = false;
+    uint32_t kv_group_rep = 1; // 1 = KvHeadSplit; >1 = group-replicated (== n_ranks means fully Replicated)
+    std::string reason;
+};
+
+// Validate whether global (n_heads, n_kv_heads) can be uniformly sharded across n_ranks
+// while preserving exact global Q -> KV head mapping on every rank.
+GqaShardDecision validate_tp_gqa_sharding(uint32_t n_heads, uint32_t n_kv_heads, uint32_t n_ranks);
+
 // Generic aligned 1D/column partitioning across `n_slices` ranks (zero vocab/model hardcoding).
 // When full_n >= n_slices * align and full_n % align == 0, splits full_n / align blocks evenly
 // with remainder blocks distributed to the first `rem` slices. Degenerates to exact equal split

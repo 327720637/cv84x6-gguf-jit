@@ -957,6 +957,221 @@ TEST_CASE(bottleneck_shared_kv_mtp_match_and_jit) {
     }
 }
 
+TEST_CASE(mtp_odd_slot_sub256_alignment_and_repacked_embd_parity) {
+    // Regression for:
+    //  1) Single-contiguous KV write odd-slot 256 B Tag alignment when head_dim=64 (128 B/slot)
+    //     and head_dim=128 across slots 0, 1, 2 and wraparound.
+    //  2) Device-resident repacked quantized token_embd.weight producing finite logits matching
+    //     a host-resident raw token_embd.weight reference.
+    ASSERT_TRUE(!g_plugin_path.empty());
+    ggml_backend_reg_t reg = ggml_backend_load(g_plugin_path.c_str());
+    ASSERT_TRUE(reg != nullptr);
+    ggml_backend_dev_t dev = ggml_backend_reg_dev_get(reg, 0);
+    ASSERT_TRUE(dev != nullptr);
+    ggml_backend_buffer_type_t dev_buft = ggml_backend_dev_buffer_type(dev);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_cpu_buffer_type();
+    ASSERT_TRUE(dev_buft != nullptr && cpu_buft != nullptr);
+
+    auto quantize_fill = [](ggml_tensor* t, uint32_t seed) {
+        const size_t nrows = static_cast<size_t>(t->ne[1]);
+        const size_t ncols = static_cast<size_t>(t->ne[0]);
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dist(-0.08f, 0.08f);
+        std::vector<float> f32(nrows * ncols);
+        for (float& v : f32) v = dist(rng);
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_set(t, f32.data(), 0, f32.size() * sizeof(float));
+            return;
+        }
+        ggml_quantize_init(t->type);
+        const auto* traits = ggml_get_type_traits(t->type);
+        ASSERT_TRUE(traits != nullptr && traits->from_float_ref != nullptr);
+        const size_t rb = ggml_row_size(t->type, ncols);
+        std::vector<uint8_t> raw(nrows * rb, 0);
+        for (size_t r = 0; r < nrows; ++r) {
+            traits->from_float_ref(f32.data() + r * ncols, raw.data() + r * rb, ncols);
+        }
+        ggml_backend_tensor_set(t, raw.data(), 0, raw.size());
+    };
+
+    auto run_mtp_seq = [&](int head_dim, bool dev_embd, bool tied_lm_head,
+                           const std::vector<int64_t>& cells) -> std::vector<float> {
+        const int H = head_dim * 8;
+        const int FFN = H * 2;
+        const int n_heads = 8;
+        const int n_kv_heads = 4;
+        const int rotary_dim = head_dim;
+        const int n_kv = 64;
+        const int vocab = 512;
+        const int M = 1;
+        const int q_dim = n_heads * head_dim;
+        const int kv_dim = n_kv_heads * head_dim;
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(backend != nullptr);
+
+        ggml_context* wctx = ggml_init({8U * 1024U * 1024U, nullptr, true});
+        ggml_context* ectx = ggml_init({4U * 1024U * 1024U, nullptr, true});
+        ggml_context* kctx = ggml_init({4U * 1024U * 1024U, nullptr, true});
+        ggml_context* ctx = ggml_init({16U * 1024U * 1024U, nullptr, true});
+        ASSERT_TRUE(wctx && ectx && kctx && ctx);
+
+        ggml_tensor* tok_embd_w = ggml_new_tensor_2d(dev_embd ? wctx : ectx, GGML_TYPE_Q3_K, H, vocab);
+        ggml_tensor* enorm_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* hnorm_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* eh_proj_w = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, 2 * H, H);
+        ggml_tensor* attn_norm_w = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* wq = ggml_new_tensor_2d(wctx, GGML_TYPE_Q6_K, H, q_dim * 2);
+        ggml_tensor* wk = ggml_new_tensor_2d(wctx, GGML_TYPE_Q6_K, H, kv_dim);
+        ggml_tensor* wv = ggml_new_tensor_2d(wctx, GGML_TYPE_Q6_K, H, kv_dim);
+        ggml_tensor* wo = ggml_new_tensor_2d(wctx, GGML_TYPE_Q6_K, q_dim, H);
+        ggml_tensor* q_nw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor* k_nw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, head_dim);
+        ggml_tensor* ffn_nw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* w_gate = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, H, FFN);
+        ggml_tensor* w_up = ggml_new_tensor_2d(wctx, GGML_TYPE_Q4_K, H, FFN);
+        ggml_tensor* w_down = ggml_new_tensor_2d(wctx, GGML_TYPE_Q6_K, FFN, H);
+        ggml_tensor* out_nw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* lm_head_w = tied_lm_head ? tok_embd_w : ggml_new_tensor_2d(wctx, GGML_TYPE_Q6_K, H, vocab);
+
+        ggml_tensor* k_cache = ggml_new_tensor_2d(kctx, GGML_TYPE_F16, kv_dim, n_kv);
+        ggml_tensor* v_cache = ggml_new_tensor_2d(kctx, GGML_TYPE_F16, kv_dim, n_kv);
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors_from_buft(wctx, dev_buft);
+        ASSERT_TRUE(wbuf != nullptr);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_t ebuf = dev_embd ? nullptr : ggml_backend_alloc_ctx_tensors_from_buft(ectx, cpu_buft);
+        if (ebuf) ggml_backend_buffer_set_usage(ebuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_t kbuf = ggml_backend_alloc_ctx_tensors_from_buft(kctx, dev_buft);
+        ASSERT_TRUE(kbuf != nullptr);
+        ggml_backend_buffer_clear(kbuf, 0);
+
+        // Deterministic non-zero weights (identical across dev_embd=true/false)
+        quantize_fill(tok_embd_w, 101u);
+        std::vector<float> ones_h(H, 1.0f), ones_d(head_dim, 1.0f);
+        ggml_backend_tensor_set(enorm_w, ones_h.data(), 0, ones_h.size() * sizeof(float));
+        ggml_backend_tensor_set(hnorm_w, ones_h.data(), 0, ones_h.size() * sizeof(float));
+        ggml_backend_tensor_set(attn_norm_w, ones_h.data(), 0, ones_h.size() * sizeof(float));
+        ggml_backend_tensor_set(ffn_nw, ones_h.data(), 0, ones_h.size() * sizeof(float));
+        ggml_backend_tensor_set(out_nw, ones_h.data(), 0, ones_h.size() * sizeof(float));
+        ggml_backend_tensor_set(q_nw, ones_d.data(), 0, ones_d.size() * sizeof(float));
+        ggml_backend_tensor_set(k_nw, ones_d.data(), 0, ones_d.size() * sizeof(float));
+        quantize_fill(eh_proj_w, 102u);
+        quantize_fill(wq, 103u);
+        quantize_fill(wk, 104u);
+        quantize_fill(wv, 105u);
+        quantize_fill(wo, 106u);
+        quantize_fill(w_gate, 107u);
+        quantize_fill(w_up, 108u);
+        quantize_fill(w_down, 109u);
+        if (!tied_lm_head) quantize_fill(lm_head_w, 110u);
+
+        ggml_tensor* inp_tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* h_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, M);
+        ggml_tensor* k_idxs = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, M);
+        ggml_tensor* kq_mask = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_kv, M, 1, 1);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_tensor* e_in = ggml_get_rows(ctx, tok_embd_w, inp_tokens);
+        ggml_tensor* e_norm = ggml_mul(ctx, ggml_rms_norm(ctx, e_in, 1e-6f), enorm_w);
+        ggml_tensor* h_norm = ggml_mul(ctx, ggml_rms_norm(ctx, h_in, 1e-6f), hnorm_w);
+        ggml_tensor* cur = ggml_mul_mat(ctx, eh_proj_w, ggml_concat(ctx, e_norm, h_norm, 0));
+        ggml_tensor* inpSA = cur;
+
+        cur = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), attn_norm_w);
+        ggml_tensor* q_full = ggml_mul_mat(ctx, wq, cur);
+        ggml_tensor* k_cur = ggml_mul_mat(ctx, wk, cur);
+        ggml_tensor* v_cur = ggml_mul_mat(ctx, wv, cur);
+        ggml_tensor* q_cur = ggml_view_3d(ctx, q_full, head_dim, n_heads, M,
+                                          sizeof(float) * head_dim * 2,
+                                          sizeof(float) * head_dim * 2 * n_heads, 0);
+        q_cur = ggml_mul(ctx, ggml_rms_norm(ctx, q_cur, 1e-6f), q_nw);
+        ggml_tensor* gate = ggml_cont_2d(ctx, ggml_view_3d(ctx, q_full, head_dim, n_heads, M,
+                                                           sizeof(float) * head_dim * 2,
+                                                           sizeof(float) * head_dim * 2 * n_heads,
+                                                           sizeof(float) * head_dim),
+                                         q_dim, M);
+        k_cur = ggml_mul(ctx, ggml_rms_norm(ctx, ggml_reshape_3d(ctx, k_cur, head_dim, n_kv_heads, M), 1e-6f), k_nw);
+        v_cur = ggml_reshape_3d(ctx, v_cur, head_dim, n_kv_heads, M);
+        q_cur = ggml_rope_ext(ctx, q_cur, inp_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NEOX,
+                              0, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        k_cur = ggml_rope_ext(ctx, k_cur, inp_pos, nullptr, rotary_dim, GGML_ROPE_TYPE_NEOX,
+                              0, 1000000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, k_cache, ggml_reshape_2d(ctx, k_cur, kv_dim, M), k_idxs));
+        ggml_build_forward_expand(gf, ggml_set_rows(ctx, v_cache, ggml_reshape_2d(ctx, v_cur, kv_dim, M), k_idxs));
+        ggml_tensor* fa = ggml_flash_attn_ext(
+            ctx, ggml_permute(ctx, q_cur, 0, 2, 1, 3),
+            ggml_permute(ctx, ggml_view_3d(ctx, k_cache, head_dim, n_kv_heads, n_kv, head_dim * 2, kv_dim * 2, 0), 0, 2, 1, 3),
+            ggml_permute(ctx, ggml_view_3d(ctx, v_cache, head_dim, n_kv_heads, n_kv, head_dim * 2, kv_dim * 2, 0), 0, 2, 1, 3),
+            kq_mask, 1.0f / std::sqrt(float(head_dim)), 0.0f, 0.0f);
+        cur = ggml_add(ctx, ggml_mul_mat(ctx, wo, ggml_mul(ctx, ggml_reshape_2d(ctx, fa, q_dim, M), ggml_sigmoid(ctx, gate))), inpSA);
+        ggml_tensor* inpFF = cur;
+        ggml_tensor* fn = ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), ffn_nw);
+        cur = ggml_add(ctx, ggml_mul_mat(ctx, w_down, ggml_swiglu_split(ctx, ggml_mul_mat(ctx, w_gate, fn), ggml_mul_mat(ctx, w_up, fn))), inpFF);
+        ggml_tensor* logits = ggml_mul_mat(ctx, lm_head_w, ggml_mul(ctx, ggml_rms_norm(ctx, cur, 1e-6f), out_nw));
+        ggml_build_forward_expand(gf, logits);
+
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ASSERT_TRUE(cbuf != nullptr);
+
+        std::vector<float> h_vec(H);
+        for (int i = 0; i < H; ++i) h_vec[i] = std::sin(static_cast<float>(i) * 0.03f) * 0.5f;
+        std::vector<float> last_logits(vocab, 0.0f);
+        for (size_t step = 0; step < cells.size(); ++step) {
+            const int32_t tok = static_cast<int32_t>((step * 17 + 5) % vocab);
+            const int32_t pos = static_cast<int32_t>(step);
+            const int64_t cell = cells[step];
+            std::vector<ggml_fp16_t> mask(n_kv, ggml_fp32_to_fp16(-INFINITY));
+            for (size_t j = 0; j <= step; ++j) mask[static_cast<size_t>(cells[j])] = ggml_fp32_to_fp16(0.0f);
+
+            ggml_backend_tensor_set(inp_tokens, &tok, 0, sizeof(tok));
+            ggml_backend_tensor_set(h_in, h_vec.data(), 0, h_vec.size() * sizeof(float));
+            ggml_backend_tensor_set(inp_pos, &pos, 0, sizeof(pos));
+            ggml_backend_tensor_set(k_idxs, &cell, 0, sizeof(cell));
+            ggml_backend_tensor_set(kq_mask, mask.data(), 0, mask.size() * sizeof(ggml_fp16_t));
+
+            ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+            ggml_backend_tensor_get(logits, last_logits.data(), 0, last_logits.size() * sizeof(float));
+            for (float v : last_logits) ASSERT_TRUE(std::isfinite(v));
+        }
+
+        ggml_backend_buffer_free(cbuf);
+        ggml_backend_buffer_free(kbuf);
+        if (ebuf) ggml_backend_buffer_free(ebuf);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(ctx);
+        ggml_free(kctx);
+        ggml_free(ectx);
+        ggml_free(wctx);
+        ggml_backend_free(backend);
+        return last_logits;
+    };
+
+    // 1. Odd/even/wraparound KV slots with head_dim=64 (128 B/slot) & head_dim=128 (256 B/slot)
+    const std::vector<int64_t> cells = {0, 1, 2, 63, 0};
+    for (int hd : {64, 128}) {
+        const auto ref_cpu_embd = run_mtp_seq(hd, /*dev_embd=*/false, /*tied_lm_head=*/false, cells);
+        const auto got_dev_embd = run_mtp_seq(hd, /*dev_embd=*/true,  /*tied_lm_head=*/false, cells);
+        ASSERT_EQ(ref_cpu_embd.size(), got_dev_embd.size());
+
+        float max_diff = 0.0f;
+        size_t ref_arg = 0, got_arg = 0;
+        for (size_t i = 0; i < ref_cpu_embd.size(); ++i) {
+            max_diff = std::max(max_diff, std::fabs(ref_cpu_embd[i] - got_dev_embd[i]));
+            if (ref_cpu_embd[i] > ref_cpu_embd[ref_arg]) ref_arg = i;
+            if (got_dev_embd[i] > got_dev_embd[got_arg]) got_arg = i;
+        }
+        ASSERT_EQ(ref_arg, got_arg);
+        ASSERT_TRUE(max_diff <= 0.05f);
+    }
+
+    // 2. Tied output/embedding repacked device weight (token_embd_w == lm_head_w)
+    const auto tied_logits = run_mtp_seq(64, /*dev_embd=*/true, /*tied_lm_head=*/true, {0, 1, 2});
+    ASSERT_TRUE(!tied_logits.empty());
+    for (float v : tied_logits) ASSERT_TRUE(std::isfinite(v));
+}
+
 int main(int argc, char** argv) {
     if (argc > 1) {
         g_plugin_path = argv[1];

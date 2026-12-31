@@ -66,6 +66,37 @@ void assert_close(const std::vector<float>& ref, const std::vector<float>& got, 
     ASSERT_TRUE(max_err <= tol);
 }
 
+void assert_close_bf16_rel(const std::vector<float>& ref, const std::vector<float>& got,
+                           float atol, float rtol, double min_cos, const char* tag) {
+    ASSERT_EQ(ref.size(), got.size());
+    float worst_excess = 0.0f;
+    size_t worst_idx = 0;
+    double dot = 0.0, n_ref = 0.0, n_got = 0.0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        ASSERT_TRUE(std::isfinite(got[i]));
+        const float err = std::fabs(ref[i] - got[i]);
+        const float limit = atol + rtol * std::fabs(ref[i]);
+        if (err - limit > worst_excess) {
+            worst_excess = err - limit;
+            worst_idx = i;
+        }
+        dot += static_cast<double>(ref[i]) * static_cast<double>(got[i]);
+        n_ref += static_cast<double>(ref[i]) * static_cast<double>(ref[i]);
+        n_got += static_cast<double>(got[i]) * static_cast<double>(got[i]);
+    }
+    const double denom = std::sqrt(n_ref * n_got);
+    const double cos_sim = (denom > 0.0) ? (dot / denom) : 1.0;
+    if (worst_excess > 0.0f || cos_sim < min_cos) {
+        std::fprintf(stderr,
+                     "[FAIL %s] idx=%zu ref=%g got=%g err=%g limit=%g cos=%.6f (min=%.6f)\n",
+                     tag, worst_idx, ref[worst_idx], got[worst_idx],
+                     std::fabs(ref[worst_idx] - got[worst_idx]),
+                     atol + rtol * std::fabs(ref[worst_idx]), cos_sim, min_cos);
+    }
+    ASSERT_TRUE(worst_excess <= 0.0f);
+    ASSERT_TRUE(cos_sim >= min_cos);
+}
+
 void run_graph_and_read(ggml_backend_dev_t dev, ggml_context* ctx, ggml_tensor* out,
                         const std::vector<std::pair<ggml_tensor*, std::vector<float>>>& f32_inputs,
                         const std::vector<std::pair<ggml_tensor*, std::vector<ggml_fp16_t>>>& f16_inputs,
@@ -1849,7 +1880,10 @@ TEST_CASE(sd_causal_vae_conv_scale_bias_adaln_and_prefix_kv_cpy) {
                 ref[s * FFN + j] = static_cast<float>(silu * u);
             }
         }
-        assert_close(ref, got, 5e-2f, "sd_token_major_v_and_dynamic_norm_glu");
+        // Multi-stage BF16 chain (FA -> LayerNorm -> MatMul -> quadratic SwiGLU) reaches
+        // |ref| ~ 13.7 where 1 BF16 ULP is 0.0625; check combined atol + BF16 rtol + cosine.
+        assert_close_bf16_rel(ref, got, 5e-2f, 1.5e-2f, 0.9999,
+                              "sd_token_major_v_and_dynamic_norm_glu");
         ggml_free(ctx);
     }
 }
@@ -2632,6 +2666,284 @@ TEST_CASE(sd_strided_mod_postln_rope_convtr_and_view_regressions) {
         assert_close(ref, got, 5e-2f, "sd_expanded_convtr1d_and_sibling_cont_residual");
         ggml_free(ctx);
     }
+}
+
+TEST_CASE(sd_norm_cache_key_sub256_offsets_and_epsilons) {
+    // Regression for Norm2D program cache key collisions between epsilon bits and
+    // sub-256 byte offset remainders (0/64/128/192 B) within the same graph.
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng{0xBEEF0008ULL};
+
+    std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+    ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+    ASSERT_TRUE(ctx != nullptr);
+
+    // Build 4 sub-tensors starting at 0, 64, 128, 192 byte remainders inside a single
+    // contiguous F32 buffer (dim=16 floats = 64 B per row; view rows at 0, 1, 2, 3),
+    // plus a second group with 4 distinct epsilons so both offset and epsilon must be distinct.
+    const uint32_t C = 64, N_rows = 4;
+    // Stride-aligned parent [16, 4 + 16] so row offsets 0, 1, 2, 3 give 0, 64, 128, 192 B
+    ggml_tensor* base = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 16, 20);
+    const float epsilons[4] = {1e-5f, 1e-4f, 1e-3f, 1e-2f};
+    ggml_tensor* outs[4] = {};
+    for (uint32_t k = 0; k < 4; ++k) {
+        const size_t byte_off = static_cast<size_t>(k) * 64u; // 0, 64, 128, 192 B
+        ggml_tensor* sl = ggml_view_2d(ctx, base, 16, 4, 16u * sizeof(float), byte_off);
+        outs[k] = ggml_rms_norm(ctx, sl, epsilons[k]);
+    }
+    ggml_tensor* sum01 = ggml_add(ctx, outs[0], outs[1]);
+    ggml_tensor* sum23 = ggml_add(ctx, outs[2], outs[3]);
+    ggml_tensor* combined = ggml_add(ctx, sum01, sum23);
+
+    auto base_v = rand_vec(rng, 16u * 20u, -2.0f, 2.0f);
+    auto qv = rand_vec(rng, C * N_rows, -2.0f, 2.0f);
+    auto kv = rand_vec(rng, C * N_rows, -2.0f, 2.0f);
+
+    std::vector<float> got_comb, got_qk;
+    run_graph_and_read(dev, ctx, combined, {{base, base_v}}, {}, got_comb);
+    ggml_free(ctx);
+
+    {
+        std::vector<uint8_t> mem2(8 * 1024 * 1024, 0);
+        ggml_context* ctx2 = ggml_init({mem2.size(), mem2.data(), true});
+        ASSERT_TRUE(ctx2 != nullptr);
+        ggml_tensor* q_in2 = ggml_new_tensor_2d(ctx2, GGML_TYPE_F32, C, N_rows);
+        ggml_tensor* k_in2 = ggml_new_tensor_2d(ctx2, GGML_TYPE_F32, C, N_rows);
+        ggml_tensor* q_n2 = ggml_rms_norm(ctx2, q_in2, 1e-5f);
+        ggml_tensor* k_n2 = ggml_rms_norm(ctx2, k_in2, 1e-2f);
+        ggml_tensor* qk_out2 = ggml_concat(ctx2, q_n2, k_n2, 1);
+        run_graph_and_read(dev, ctx2, qk_out2, {{q_in2, qv}, {k_in2, kv}}, {}, got_qk);
+        ggml_free(ctx2);
+    }
+
+    auto rms_ref = [](const float* src, uint32_t dim, uint32_t rows, float eps) {
+        std::vector<float> dst(dim * rows);
+        for (uint32_t r = 0; r < rows; ++r) {
+            double ss = 0.0;
+            for (uint32_t c = 0; c < dim; ++c) {
+                const double v = src[r * dim + c];
+                ss += v * v;
+            }
+            const float inv = 1.0f / std::sqrt(static_cast<float>(ss / dim) + eps);
+            for (uint32_t c = 0; c < dim; ++c) dst[r * dim + c] = src[r * dim + c] * inv;
+        }
+        return dst;
+    };
+
+    std::vector<float> ref_comb(16u * 4u, 0.0f);
+    for (uint32_t k = 0; k < 4; ++k) {
+        auto rk = rms_ref(base_v.data() + k * 16u, 16u, 4u, epsilons[k]);
+        for (size_t i = 0; i < ref_comb.size(); ++i) ref_comb[i] += rk[i];
+    }
+    assert_close(ref_comb, got_comb, 5e-2f, "sd_norm_cache_key_sub256_offsets_sum");
+
+    auto rq = rms_ref(qv.data(), C, N_rows, 1e-5f);
+    auto rk = rms_ref(kv.data(), C, N_rows, 1e-2f);
+    std::vector<float> ref_qk;
+    ref_qk.insert(ref_qk.end(), rq.begin(), rq.end());
+    ref_qk.insert(ref_qk.end(), rk.begin(), rk.end());
+    assert_close(ref_qk, got_qk, 3e-2f, "sd_norm_cache_key_qk_distinct_eps");
+}
+
+TEST_CASE(sd_hot_graph_same_ptr_conv_dilation_switch) {
+    // Regression: switching Conv1D dilation (1 <-> 2) while keeping identical tensor pointers
+    // and output shape must invalidate the cached SD graph plan and match CPU reference.
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng{0xBEEF0009ULL};
+
+    const int IC = 32, OC = 32, K = 3, L_in = 16;
+    const auto xv = rand_vec(rng, static_cast<size_t>(IC) * L_in, -0.75f, 0.75f);
+    auto wf = rand_vec(rng, static_cast<size_t>(OC) * IC * K, -0.25f, 0.25f);
+    std::vector<ggml_fp16_t> wh(wf.size());
+    for (size_t i = 0; i < wf.size(); ++i) {
+        wh[i] = ggml_fp32_to_fp16(wf[i]);
+        wf[i] = ggml_fp16_to_fp32(wh[i]);
+    }
+
+    auto conv1d_ref = [&](int pad, int dil) {
+        const int L_out = (L_in + 2 * pad - dil * (K - 1) - 1) + 1;
+        ASSERT_EQ(L_out, L_in);
+        std::vector<float> ref(static_cast<size_t>(OC) * L_out, 0.0f);
+        for (int oc = 0; oc < OC; ++oc) {
+            for (int t = 0; t < L_out; ++t) {
+                double acc = 0.0;
+                for (int ic = 0; ic < IC; ++ic) {
+                    for (int k = 0; k < K; ++k) {
+                        const int ti = t - pad + k * dil;
+                        if (ti < 0 || ti >= L_in) continue;
+                        acc += static_cast<double>(xv[static_cast<size_t>(ic) * L_in + ti]) *
+                               wf[(static_cast<size_t>(oc) * IC + ic) * K + k];
+                    }
+                }
+                ref[static_cast<size_t>(oc) * L_out + t] = static_cast<float>(acc);
+            }
+        }
+        return ref;
+    };
+
+    const auto ref_d1 = conv1d_ref(1, 1);
+    const auto ref_d2 = conv1d_ref(2, 2);
+
+    // Run both orders (1 -> 2 -> 1 and 2 -> 1 -> 2) on the same backend and identical graph pointers
+    for (int start_d : {1, 2}) {
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(backend != nullptr);
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ASSERT_TRUE(ctx != nullptr);
+
+        ggml_tensor* x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, L_in, IC, 1);
+        ggml_tensor* w = ggml_new_tensor_3d(ctx, GGML_TYPE_F16, K, IC, OC);
+        ggml_tensor* out = ggml_conv_1d(ctx, w, x, 1, start_d, start_d);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ASSERT_TRUE(buf != nullptr);
+
+        ggml_backend_tensor_set(x, xv.data(), 0, xv.size() * sizeof(float));
+        ggml_backend_tensor_set(w, wh.data(), 0, wh.size() * sizeof(ggml_fp16_t));
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 256, false);
+        ggml_build_forward_expand(gf, out);
+
+        // Locate the IM2COL node inside gf whose op_params hold stride/pad/dilation
+        ggml_tensor* im2col_node = nullptr;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor* n = ggml_graph_node(gf, i);
+            if (n && n->op == GGML_OP_IM2COL) {
+                im2col_node = n;
+                break;
+            }
+        }
+        ASSERT_TRUE(im2col_node != nullptr);
+
+        const int seq[3] = {start_d, (start_d == 1 ? 2 : 1), start_d};
+        for (int step = 0; step < 3; ++step) {
+            const int d = seq[step];
+            // Mutate padding (op_params[2]) and dilation (op_params[4]) in place on the SAME pointers
+            im2col_node->op_params[2] = d;
+            im2col_node->op_params[4] = d;
+            ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+
+            std::vector<float> got(static_cast<size_t>(ggml_nelements(out)));
+            ggml_backend_tensor_get(out, got.data(), 0, got.size() * sizeof(float));
+            assert_close(d == 1 ? ref_d1 : ref_d2, got, 5e-2f,
+                         d == 1 ? "sd_hot_conv_dilation_1" : "sd_hot_conv_dilation_2");
+        }
+
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        ggml_backend_free(backend);
+    }
+}
+
+TEST_CASE(sd_standalone_flash_attn_softcap_and_alibi_parity) {
+    // Regression: standalone FLASH_ATTN_EXT with non-zero logit_softcap or ALiBi max_bias
+    // must NOT be silently fused without applying those parameters; fallback must match CPU ref.
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng{0xBEEF0010ULL};
+
+    const int D = 64, NQ = 16, NKV = 16, NH = 4;
+    const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+    auto qv = rand_vec(rng, static_cast<size_t>(D) * NQ * NH, -1.5f, 1.5f);
+    auto kf = rand_vec(rng, static_cast<size_t>(D) * NKV * NH, -1.5f, 1.5f);
+    auto vf = rand_vec(rng, static_cast<size_t>(D) * NKV * NH, -1.0f, 1.0f);
+    std::vector<ggml_fp16_t> kh(kf.size()), vh(vf.size());
+    for (size_t i = 0; i < kf.size(); ++i) { kh[i] = ggml_fp32_to_fp16(kf[i]); kf[i] = ggml_fp16_to_fp32(kh[i]); }
+    for (size_t i = 0; i < vf.size(); ++i) { vh[i] = ggml_fp32_to_fp16(vf[i]); vf[i] = ggml_fp16_to_fp32(vh[i]); }
+    std::vector<float> mask_f(static_cast<size_t>(NKV) * NQ, 0.0f);
+    std::vector<ggml_fp16_t> mask_h(mask_f.size());
+    for (int iq = 0; iq < NQ; ++iq) {
+        for (int ik = 0; ik < NKV; ++ik) {
+            const float m = (ik <= iq) ? static_cast<float>(ik - iq) : -INFINITY;
+            mask_h[static_cast<size_t>(iq) * NKV + ik] = ggml_fp32_to_fp16(m);
+            mask_f[static_cast<size_t>(iq) * NKV + ik] = ggml_fp16_to_fp32(mask_h[static_cast<size_t>(iq) * NKV + ik]);
+        }
+    }
+
+    auto fa_ref = [&](bool use_mask, float max_bias, float softcap) {
+        std::vector<float> ref(static_cast<size_t>(D) * NH * NQ, 0.0f);
+        const uint32_t n_h_log2 = 1u << static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(NH))));
+        const float m0 = std::pow(2.0f, -max_bias / static_cast<float>(n_h_log2));
+        const float m1 = std::pow(2.0f, -(max_bias * 0.5f) / static_cast<float>(n_h_log2));
+        const float eff_scale = (softcap != 0.0f) ? (scale / softcap) : scale;
+        for (int h = 0; h < NH; ++h) {
+            const float slope = (max_bias > 0.0f)
+                                    ? (static_cast<uint32_t>(h) < n_h_log2
+                                           ? std::pow(m0, static_cast<float>(h + 1))
+                                           : std::pow(m1, static_cast<float>(2 * (h - static_cast<int>(n_h_log2)) + 1)))
+                                    : 1.0f;
+            for (int iq = 0; iq < NQ; ++iq) {
+                std::vector<float> sc(NKV, -INFINITY);
+                float ms = -INFINITY;
+                for (int ik = 0; ik < NKV; ++ik) {
+                    const float mv = use_mask ? (mask_f[static_cast<size_t>(iq) * NKV + ik] * slope) : 0.0f;
+                    if (std::isinf(mv) && mv < 0.0f) continue;
+                    double dot = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        dot += static_cast<double>(qv[(static_cast<size_t>(h) * NQ + iq) * D + d]) *
+                               kf[(static_cast<size_t>(h) * NKV + ik) * D + d];
+                    }
+                    float s = static_cast<float>(dot) * eff_scale;
+                    if (softcap != 0.0f) s = softcap * std::tanh(s);
+                    s += mv;
+                    sc[ik] = s;
+                    if (s > ms) ms = s;
+                }
+                double se = 0.0;
+                for (int ik = 0; ik < NKV; ++ik) {
+                    if (!std::isfinite(sc[ik])) { sc[ik] = 0.0f; continue; }
+                    sc[ik] = std::exp(sc[ik] - ms);
+                    se += sc[ik];
+                }
+                for (int d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (int ik = 0; ik < NKV; ++ik) {
+                        acc += (sc[ik] / se) * vf[(static_cast<size_t>(h) * NKV + ik) * D + d];
+                    }
+                    ref[(static_cast<size_t>(iq) * NH + h) * D + d] = static_cast<float>(acc);
+                }
+            }
+        }
+        return ref;
+    };
+
+    struct FaCase { bool use_mask; float max_bias; float softcap; float tol; const char* tag; };
+    const FaCase cases[] = {
+        {false, 0.0f, 0.0f,   2e-2f, "fa_default_nomask"},
+        {false, 0.0f, 0.125f, 1e-4f, "fa_softcap_0125_nomask"},
+        {true,  0.0f, 0.125f, 1e-4f, "fa_softcap_0125_mask"},
+        {true,  8.0f, 0.0f,   1e-4f, "fa_alibi_maxbias8_mask"},
+    };
+    std::vector<float> got_uncapped, got_capped;
+    for (const auto& tc : cases) {
+        std::vector<uint8_t> mem(8 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ggml_tensor* q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, D, NQ, NH, 1);
+        ggml_tensor* k = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, NKV, NH, 1);
+        ggml_tensor* v = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, D, NKV, NH, 1);
+        ggml_tensor* m = tc.use_mask ? ggml_new_tensor_4d(ctx, GGML_TYPE_F16, NKV, NQ, 1, 1) : nullptr;
+        ggml_tensor* fa = ggml_flash_attn_ext(ctx, q, k, v, m, scale, tc.max_bias, tc.softcap);
+
+        if (tc.max_bias != 0.0f || tc.softcap != 0.0f) {
+            ASSERT_TRUE(!ggml_backend_dev_supports_op(dev, fa));
+        }
+
+        std::vector<std::pair<ggml_tensor*, std::vector<ggml_fp16_t>>> f16s = {{k, kh}, {v, vh}};
+        if (m) f16s.push_back({m, mask_h});
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, fa, {{q, qv}}, f16s, got);
+        const auto ref = fa_ref(tc.use_mask, tc.max_bias, tc.softcap);
+        assert_close(ref, got, tc.tol, tc.tag);
+        if (!tc.use_mask && tc.softcap == 0.0f) got_uncapped = got;
+        if (!tc.use_mask && tc.softcap == 0.125f) got_capped = got;
+        ggml_free(ctx);
+    }
+
+    // Softcap=0.125 must produce a materially different result from softcap=0.0
+    float max_diff = 0.0f;
+    for (size_t i = 0; i < got_uncapped.size(); ++i) {
+        max_diff = std::max(max_diff, std::fabs(got_uncapped[i] - got_capped[i]));
+    }
+    ASSERT_TRUE(max_diff > 0.1f);
 }
 
 int main(int argc, char** argv) {

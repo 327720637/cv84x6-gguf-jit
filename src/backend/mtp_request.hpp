@@ -51,6 +51,7 @@ struct MtpRequest {
     void execute_chunks(MtpRequest* peer = nullptr, MultiDeviceGroup* group = nullptr);
     CachedMtpPlan build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, bool fuse_lm_head,
                                  const std::vector<KvWriteRun>& runs,
+                                 uint16_t kv_w_sub256 = 0,
                                  std::vector<detail::StaticProgram>* split = nullptr);
     void publish_hidden();
     void execute_head();

@@ -60,6 +60,7 @@ struct TpDenseRankPlan {
     bool ffn_only = false;
     bool includes_head = false;
     uint32_t vocab_rank = 0;
+    std::vector<uint8_t> ffn_replicated;
 
     // Full-TP (!ffn_only): attn_cmds[i] + ffn_cmds[i] per layer
     // FFN-only (ffn_only): attn_cmds[i] holds whole fused layer [Attn+ResNorm+FFN]
@@ -241,6 +242,7 @@ struct TpDraftRankPlan {
 struct TpDecodeHalfTpl {
     bool is_ffn = false;
     bool is_gdn = false;
+    bool skip_ar = false;
     DenseLayerTemplate shape;
     uint32_t M = 0;
     uint32_t fa_n_streams = 0;

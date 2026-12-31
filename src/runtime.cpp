@@ -159,9 +159,14 @@ struct IonSlabChunk {
     uint64_t base_addr = 0;
     size_t capacity = 0;
     size_t used_bytes = 0;
+    size_t live_slices = 0;
     int heap_id = 0;
     std::vector<IonSlabRange> free_ranges;
+    std::vector<IonSlabRange> quarantined_ranges;
 };
+
+using SimRegisterIonSliceFn = void (*)(bm_handle_t, uint64_t, uint64_t);
+using SimUnregisterIonSliceFn = void (*)(bm_handle_t, uint64_t);
 
 // Acquired before warmup. Constructor unwinding destroys its local buffers
 // first, and the final IonBuffer retains this owner until after unmap/free.
@@ -176,45 +181,154 @@ struct RuntimeDevice {
     std::mutex submit_mu;
     std::mutex slab_mu;
     std::vector<std::shared_ptr<IonSlabChunk>> slab_chunks;
+    std::vector<bm_device_mem_u64_t> quarantined_standalone;
+    size_t live_standalone_allocs = 0;
+    SimRegisterIonSliceFn sim_reg_slice = nullptr;
+    SimUnregisterIonSliceFn sim_unreg_slice = nullptr;
 
-    void sync_if_inflight_noexcept() noexcept {
-        if (inflight.load(std::memory_order_acquire) == 0u) return;
+    void init_sim_slice_hooks() noexcept {
+#if defined(__linux__)
+        void* s_reg = ::dlsym(RTLD_DEFAULT, "cv84x6_sim_register_ion_slice");
+        void* s_unreg = ::dlsym(RTLD_DEFAULT, "cv84x6_sim_unregister_ion_slice");
+        if (!s_reg || !s_unreg) {
+            for (const char* lib : {"libcv84x6_sim_bmlib.so", "libbmlib.so.0", "libbmlib.so"}) {
+                void* dl = ::dlopen(lib, RTLD_LAZY | RTLD_NOLOAD);
+                if (!dl) continue;
+                if (!s_reg) s_reg = ::dlsym(dl, "cv84x6_sim_register_ion_slice");
+                if (!s_unreg) s_unreg = ::dlsym(dl, "cv84x6_sim_unregister_ion_slice");
+                ::dlclose(dl);
+                if (s_reg && s_unreg) break;
+            }
+        }
+        if (s_reg && s_unreg) {
+            std::memcpy(&sim_reg_slice, &s_reg, sizeof(sim_reg_slice));
+            std::memcpy(&sim_unreg_slice, &s_unreg, sizeof(sim_unreg_slice));
+        }
+#endif
+    }
+
+    void notify_sim_slice_alloc(uint64_t addr, uint64_t size) noexcept {
+        if (sim_reg_slice && handle && size > 0) {
+            sim_reg_slice(handle, addr, size);
+        }
+    }
+
+    void notify_sim_slice_free(uint64_t addr) noexcept {
+        if (sim_unreg_slice && handle && addr != 0) {
+            sim_unreg_slice(handle, addr);
+        }
+    }
+
+    // Insert a reclaimed range into chunk->free_ranges (capacity pre-reserved at alloc time,
+    // so this never allocates or throws) and coalesce with adjacent free ranges.
+    static void insert_and_coalesce_free_range_noexcept(IonSlabChunk& chunk,
+                                                        size_t offset,
+                                                        size_t bytes) noexcept {
+        auto& ranges = chunk.free_ranges;
+        auto it = std::lower_bound(
+            ranges.begin(), ranges.end(), offset,
+            [](const IonSlabRange& r, size_t off) { return r.offset < off; });
+        it = ranges.insert(it, IonSlabRange{offset, bytes});
+
+        auto next = it + 1;
+        if (next != ranges.end() && it->offset + it->size == next->offset) {
+            it->size += next->size;
+            ranges.erase(next);
+        }
+        if (it != ranges.begin()) {
+            auto prev = it - 1;
+            if (prev->offset + prev->size == it->offset) {
+                prev->size += it->size;
+                ranges.erase(it);
+            }
+        }
+    }
+
+    // Reclaim any quarantined ION buffers/slices once a hardware sync has succeeded.
+    // Performs zero heap allocations (all capacities pre-reserved or swapped).
+    void reclaim_quarantined_noexcept() noexcept {
+        if (!handle) return;
+        std::vector<bm_device_mem_u64_t> standalone_to_free;
+        {
+            std::lock_guard<std::mutex> lk(slab_mu);
+            if (quarantined_standalone.empty()) {
+                bool any_q = false;
+                for (const auto& c : slab_chunks) {
+                    if (c && !c->quarantined_ranges.empty()) {
+                        any_q = true;
+                        break;
+                    }
+                }
+                if (!any_q) return;
+            }
+            standalone_to_free.swap(quarantined_standalone);
+            for (size_t i = 0; i < slab_chunks.size(); ) {
+                auto& c = slab_chunks[i];
+                if (!c || c->quarantined_ranges.empty()) {
+                    ++i;
+                    continue;
+                }
+                for (const auto& qr : c->quarantined_ranges) {
+                    notify_sim_slice_free(c->base_addr + static_cast<uint64_t>(qr.offset));
+                    insert_and_coalesce_free_range_noexcept(*c, qr.offset, qr.size);
+                    if (c->used_bytes >= qr.size) c->used_bytes -= qr.size;
+                    else c->used_bytes = 0;
+                }
+                c->quarantined_ranges.clear();
+                if (c->used_bytes == 0 && c->live_slices == 0 && c->capacity > 0) {
+                    bm_device_mem_u64_t mem = c->mem;
+                    c->capacity = 0;
+                    c->free_ranges.clear();
+                    slab_chunks.erase(slab_chunks.begin() + static_cast<ptrdiff_t>(i));
+                    bm_free_device_u64(handle, mem);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        for (const auto& mem : standalone_to_free) {
+            bm_free_device_u64(handle, mem);
+        }
+    }
+
+    // Drain in-flight work. Preserves inflight != 0 on sync failure so callers never
+    // mistake an unsynced/failed device for idle. On success, reclaims any quarantined ION.
+    bool sync_if_inflight_checked(bm_status_t* out_status = nullptr) noexcept {
+        if (out_status) *out_status = BM_SUCCESS;
+        if (inflight.load(std::memory_order_acquire) == 0u) return true;
         std::lock_guard<std::mutex> lk(submit_mu);
-        if (inflight.load(std::memory_order_relaxed) == 0u) return;
+        if (inflight.load(std::memory_order_relaxed) == 0u) return true;
+        bm_status_t st = BM_SUCCESS;
         if (handle) {
-            (void)bm_thread_sync_from_core(handle, sync_core_start);
+            st = bm_thread_sync_from_core(handle, sync_core_start);
+        }
+        if (out_status) *out_status = st;
+        if (st != BM_SUCCESS) {
+            return false;
         }
         inflight.store(0u, std::memory_order_release);
+        reclaim_quarantined_noexcept();
+        return true;
     }
 
     void release_slab_slice(const std::shared_ptr<IonSlabChunk>& chunk,
                             size_t offset,
-                            size_t bytes) noexcept {
+                            size_t bytes,
+                            bool synced) noexcept {
         if (!chunk || bytes == 0) return;
         bm_device_mem_u64_t mem_to_free{};
         bool should_free = false;
         {
             std::lock_guard<std::mutex> lk(slab_mu);
-            auto& ranges = chunk->free_ranges;
-            auto it = std::lower_bound(
-                ranges.begin(), ranges.end(), offset,
-                [](const IonSlabRange& r, size_t off) { return r.offset < off; });
-            it = ranges.insert(it, IonSlabRange{offset, bytes});
-
-            // Coalesce with next neighbor
-            auto next = it + 1;
-            if (next != ranges.end() && it->offset + it->size == next->offset) {
-                it->size += next->size;
-                ranges.erase(next);
+            if (chunk->live_slices > 0) --chunk->live_slices;
+            if (!synced) {
+                // Sync failed: quarantine slice so alloc_ion never reuses this address while
+                // DMA may still be active. Capacity was pre-reserved at allocation time.
+                chunk->quarantined_ranges.push_back(IonSlabRange{offset, bytes});
+                return;
             }
-            // Coalesce with previous neighbor
-            if (it != ranges.begin()) {
-                auto prev = it - 1;
-                if (prev->offset + prev->size == it->offset) {
-                    prev->size += it->size;
-                    ranges.erase(it);
-                }
-            }
+            notify_sim_slice_free(chunk->base_addr + static_cast<uint64_t>(offset));
+            insert_and_coalesce_free_range_noexcept(*chunk, offset, bytes);
 
             if (chunk->used_bytes >= bytes) {
                 chunk->used_bytes -= bytes;
@@ -222,7 +336,8 @@ struct RuntimeDevice {
                 chunk->used_bytes = 0;
             }
 
-            if (chunk->used_bytes == 0 && chunk->capacity > 0) {
+            if (chunk->used_bytes == 0 && chunk->live_slices == 0 &&
+                chunk->quarantined_ranges.empty() && chunk->capacity > 0) {
                 mem_to_free = chunk->mem;
                 chunk->capacity = 0;
                 chunk->free_ranges.clear();
@@ -240,24 +355,40 @@ struct RuntimeDevice {
         }
     }
 
-    ~RuntimeDevice() {
-        sync_if_inflight_noexcept();
+    void release_standalone_mem(const bm_device_mem_u64_t& mem, bool synced) noexcept {
+        if (!handle) return;
+        if (!synced) {
+            std::lock_guard<std::mutex> lk(slab_mu);
+            if (live_standalone_allocs > 0) --live_standalone_allocs;
+            // Capacity was pre-reserved at alloc_ion() time -> guaranteed noexcept, zero alloc.
+            quarantined_standalone.push_back(mem);
+            return;
+        }
         {
-            std::vector<bm_device_mem_u64_t> leftover;
-            {
-                std::lock_guard<std::mutex> lk(slab_mu);
-                for (auto& c : slab_chunks) {
-                    if (c && c->capacity > 0) {
-                        leftover.push_back(c->mem);
-                        c->capacity = 0;
-                    }
+            std::lock_guard<std::mutex> lk(slab_mu);
+            if (live_standalone_allocs > 0) --live_standalone_allocs;
+        }
+        bm_free_device_u64(handle, mem);
+    }
+
+    ~RuntimeDevice() {
+        const bool synced = sync_if_inflight_checked();
+        std::vector<std::shared_ptr<IonSlabChunk>> leftover_chunks;
+        std::vector<bm_device_mem_u64_t> leftover_standalone;
+        {
+            std::lock_guard<std::mutex> lk(slab_mu);
+            leftover_chunks.swap(slab_chunks);
+            leftover_standalone.swap(quarantined_standalone);
+        }
+        if (handle && synced) {
+            for (auto& c : leftover_chunks) {
+                if (c && c->capacity > 0) {
+                    bm_free_device_u64(handle, c->mem);
+                    c->capacity = 0;
                 }
-                slab_chunks.clear();
             }
-            if (handle) {
-                for (const auto& mem : leftover) {
-                    bm_free_device_u64(handle, mem);
-                }
+            for (const auto& mem : leftover_standalone) {
+                bm_free_device_u64(handle, mem);
             }
         }
         // Only release the module reference. Firmware must stay resident.
@@ -380,15 +511,18 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
 void IonBuffer::release() {
     // Invariant: drain in-flight NPU work before unmapping/freeing ION memory
     // so DMA engines never read/write released physical addresses.
+    // If sync fails, quarantine the allocation without throwing so neither the
+    // slab pool nor the driver can reuse the physical address while DMA may be active.
+    bool synced = true;
     if (device_ && size_ > 0) {
-        device_->sync_if_inflight_noexcept();
+        synced = device_->sync_if_inflight_checked();
     }
     unmap();
     if (device_ && size_ > 0) {
         if (slab_chunk_) {
-            device_->release_slab_slice(slab_chunk_, slab_offset_, size_);
+            device_->release_slab_slice(slab_chunk_, slab_offset_, size_, synced);
         } else {
-            bm_free_device_u64(device_->handle, as_bm_mem(mem_storage_));
+            device_->release_standalone_mem(as_bm_mem(mem_storage_), synced);
         }
     }
     slab_chunk_.reset();
@@ -534,8 +668,14 @@ void IonBuffer::zero_range(size_t offset, size_t bytes) {
         throw std::out_of_range("IonBuffer::zero_range exceeds allocated ION size");
     }
     // Drain in-flight NPU work before zeroing so device/CPU memset cannot race with
-    // queued asynchronous launches accessing this ION buffer.
-    device_->sync_if_inflight_noexcept();
+    // queued asynchronous launches accessing this ION buffer. Propagate sync failures
+    // without touching device memory or clearing in-flight state.
+    bm_status_t sst = BM_SUCCESS;
+    if (!device_->sync_if_inflight_checked(&sst)) {
+        throw std::runtime_error("bm_thread_sync_from_core(" +
+                                 std::to_string(device_->sync_core_start) +
+                                 ") failed before zero_range: status=" + std::to_string(sst));
+    }
     if (mapped_ptr_ != nullptr && bytes <= 64ULL * 1024ULL * 1024ULL) {
         std::memset(static_cast<uint8_t*>(mapped_ptr_) + offset, 0, bytes);
         flush(offset, bytes);
@@ -699,12 +839,13 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
         throw std::runtime_error("tpu_kernel_get_function(sg_api_multi_fullnet) failed");
     }
     func_id_ = static_cast<int32_t>(fn);
+    device_->init_sim_slice_hooks();
     device_->slab_pool_ready = true;
 }
 
 BareRuntime::~BareRuntime() {
     if (device_) {
-        device_->sync_if_inflight_noexcept();
+        (void)device_->sync_if_inflight_checked();
     }
 }
 
@@ -757,6 +898,18 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
             }
 
             if (best_chunk) {
+                // Pre-reserve free_ranges and quarantined_ranges BEFORE mutating chunk state
+                // so future noexcept release/quarantine never allocates or calls std::terminate.
+                const size_t next_live = best_chunk->live_slices + 1u;
+                const size_t req_free_cap = best_chunk->free_ranges.size() + next_live + 2u;
+                const size_t req_quar_cap = best_chunk->quarantined_ranges.size() + next_live + 2u;
+                if (best_chunk->free_ranges.capacity() < req_free_cap) {
+                    best_chunk->free_ranges.reserve(req_free_cap);
+                }
+                if (best_chunk->quarantined_ranges.capacity() < req_quar_cap) {
+                    best_chunk->quarantined_ranges.reserve(req_quar_cap);
+                }
+
                 auto& r = best_chunk->free_ranges[best_range_idx];
                 const size_t slice_off = r.offset;
                 if (r.size == alloc_sz) {
@@ -767,6 +920,7 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
                     r.size -= alloc_sz;
                 }
                 best_chunk->used_bytes += alloc_sz;
+                best_chunk->live_slices = next_live;
 
                 IonBuffer buf;
                 buf.device_ = device_;
@@ -776,24 +930,39 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
                 buf.heap_id_ = best_chunk->heap_id;
                 buf.dev_addr_ = best_chunk->base_addr + static_cast<uint64_t>(slice_off);
                 std::memcpy(buf.mem_storage_, &best_chunk->mem, sizeof(best_chunk->mem));
+                device_->notify_sim_slice_alloc(buf.dev_addr_, alloc_sz);
                 return buf;
             }
         }
 
         // No existing slab chunk had space: allocate a fresh 32 MiB backing slab chunk.
         // On tight DDR where 32 MiB cannot be allocated, gracefully fall back to direct alloc_sz.
+        struct RawIonGuard {
+            bm_handle_t handle = nullptr;
+            bm_device_mem_u64_t mem{};
+            bool active = false;
+            ~RawIonGuard() noexcept {
+                if (active && handle) bm_free_device_u64(handle, mem);
+            }
+            void release() noexcept { active = false; }
+        };
+
         bm_device_mem_u64_t slab_mem{};
         int slab_heap = 0;
         const bm_status_t slab_st = alloc_raw_ion(
             device_->handle, total_heaps_, ion_heap_mask_, explicit_heap_mask_,
             kIonSlabChunkBytes, heap_mask, slab_mem, slab_heap);
         if (slab_st == BM_SUCCESS) {
+            RawIonGuard slab_guard{device_->handle, slab_mem, true};
             auto chunk = std::make_shared<IonSlabChunk>();
             chunk->mem = slab_mem;
             chunk->base_addr = static_cast<uint64_t>(bm_mem_get_device_addr_u64(slab_mem));
             chunk->capacity = kIonSlabChunkBytes;
             chunk->used_bytes = alloc_sz;
+            chunk->live_slices = 1u;
             chunk->heap_id = slab_heap;
+            chunk->free_ranges.reserve(4u);
+            chunk->quarantined_ranges.reserve(4u);
             if (kIonSlabChunkBytes > alloc_sz) {
                 chunk->free_ranges.push_back(IonSlabRange{alloc_sz, kIonSlabChunkBytes - alloc_sz});
             }
@@ -801,6 +970,7 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
                 std::lock_guard<std::mutex> lk(device_->slab_mu);
                 device_->slab_chunks.push_back(chunk);
             }
+            slab_guard.release();
 
             IonBuffer buf;
             buf.device_ = device_;
@@ -810,9 +980,20 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
             buf.heap_id_ = slab_heap;
             buf.dev_addr_ = static_cast<uint64_t>(bm_mem_get_device_addr_u64(slab_mem));
             std::memcpy(buf.mem_storage_, &slab_mem, sizeof(slab_mem));
+            device_->notify_sim_slice_alloc(buf.dev_addr_, alloc_sz);
             return buf;
         }
     }
+
+    struct StandaloneIonGuard {
+        bm_handle_t handle = nullptr;
+        bm_device_mem_u64_t mem{};
+        bool active = false;
+        ~StandaloneIonGuard() noexcept {
+            if (active && handle) bm_free_device_u64(handle, mem);
+        }
+        void release() noexcept { active = false; }
+    };
 
     IonBuffer buf;
     bm_device_mem_u64_t mem{};
@@ -825,6 +1006,17 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
                                  " B, heap_mask=" + std::to_string(heap_mask) +
                                  ") failed: status=" + std::to_string(st));
     }
+    StandaloneIonGuard mem_guard{device_->handle, mem, true};
+    {
+        std::lock_guard<std::mutex> lk(device_->slab_mu);
+        const size_t next_live = device_->live_standalone_allocs + 1u;
+        const size_t req_cap = device_->quarantined_standalone.size() + next_live + 1u;
+        if (device_->quarantined_standalone.capacity() < req_cap) {
+            device_->quarantined_standalone.reserve(req_cap);
+        }
+        device_->live_standalone_allocs = next_live;
+    }
+    mem_guard.release();
     buf.device_ = device_;
     buf.size_ = alloc_sz;
     buf.heap_id_ = chosen_heap;
@@ -942,12 +1134,13 @@ void BareRuntime::launch_locked_async(int32_t fn_id, const void* args, size_t si
     if (device_->inflight.load(std::memory_order_relaxed) >= kMaxInflight) {
         bm_status_t sst = bm_thread_sync_from_core(
             device_->handle, static_cast<int>(topo_.core_start));
-        device_->inflight.store(0u, std::memory_order_release);
         if (sst != BM_SUCCESS) {
             throw std::runtime_error("bm_thread_sync_from_core(" +
                                      std::to_string(topo_.core_start) +
                                      ") failed: status=" + std::to_string(sst));
         }
+        device_->inflight.store(0u, std::memory_order_release);
+        device_->reclaim_quarantined_noexcept();
     }
     bm_status_t st = tpu_kernel_launch_from_multi_cores(
         device_->handle,
@@ -1003,11 +1196,12 @@ void BareRuntime::sync() {
     std::lock_guard<std::mutex> lk(device_->submit_mu);
     bm_status_t st = bm_thread_sync_from_core(
         device_->handle, static_cast<int>(topo_.core_start));
-    device_->inflight.store(0u, std::memory_order_release);
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_thread_sync_from_core(" + std::to_string(topo_.core_start) +
                                  ") failed: status=" + std::to_string(st));
     }
+    device_->inflight.store(0u, std::memory_order_release);
+    device_->reclaim_quarantined_noexcept();
 }
 
 void BareRuntime::sync_all() {
@@ -1663,7 +1857,29 @@ void MultiDeviceGroup::refresh_c2c_topology(bool force_host_xfer) {
 }
 
 void MultiDeviceGroup::sync_all() {
-    parallel_run([&](size_t r) { runtimes_[r]->sync_if_inflight(); });
+    try {
+        parallel_run([&](size_t r) { runtimes_[r]->sync_if_inflight(); });
+        faulted_.store(false, std::memory_order_release);
+    } catch (...) {
+        faulted_.store(true, std::memory_order_release);
+        throw;
+    }
+}
+
+bool MultiDeviceGroup::sync_all_noexcept(std::string* first_error) noexcept {
+    try {
+        parallel_run([&](size_t r) { runtimes_[r]->sync_if_inflight(); });
+        faulted_.store(false, std::memory_order_release);
+        return true;
+    } catch (const std::exception& e) {
+        faulted_.store(true, std::memory_order_release);
+        if (first_error) *first_error = e.what();
+        return false;
+    } catch (...) {
+        faulted_.store(true, std::memory_order_release);
+        if (first_error) *first_error = "unknown multi-device sync error";
+        return false;
+    }
 }
 
 } // namespace cv84x6

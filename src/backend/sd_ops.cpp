@@ -430,13 +430,14 @@ bool SegmentRun::norm() {
 
     uint32_t eps_bits = 0;
     std::memcpy(&eps_bits, &seg.eps, sizeof(eps_bits));
+    const uint64_t norm_flags = (seg.norm_rms ? 1ULL : 0ULL) |
+                                (seg.norm_w ? 2ULL : 0ULL) |
+                                ((!seg.norm_rms && seg.norm_b) ? 4ULL : 0ULL) |
+                                (has_strided_in ? 8ULL : 0ULL);
     uint64_t pk = hash_mix(0x20800022ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | H);
-    pk = hash_mix(pk, (static_cast<uint64_t>(eps_bits) << 8) |
-                          (seg.norm_rms ? 1ULL : 0ULL) |
-                          (seg.norm_w ? 2ULL : 0ULL) |
-                          ((!seg.norm_rms && seg.norm_b) ? 4ULL : 0ULL) |
-                          (has_strided_in ? 8ULL : 0ULL) | (in_rem << 16));
+    pk = hash_mix(pk, (static_cast<uint64_t>(eps_bits) << 32) | norm_flags);
+    pk = hash_mix(pk, (in_rem << 32) | static_cast<uint64_t>(b_off & 0xFFFFFFFFULL));
     if (has_strided_in) {
         const auto& vs = seg.copy_src_4d;
         pk = hash_mix(pk, (static_cast<uint64_t>(vs.ne[3]) << 48) | (static_cast<uint64_t>(vs.ne[2]) << 32) |
@@ -2105,9 +2106,12 @@ bool SegmentRun::fused_norm_linear(bool with_glu) {
     pk = hash_mix(pk, (seg.norm_rms ? 1ULL : 0ULL) | (has_nw ? 2ULL : 0ULL) | (has_nb ? 4ULL : 0ULL) |
                           (has_bias ? 8ULL : 0ULL) | (is_dq2 ? 16ULL : 0ULL) |
                           (with_glu ? ((static_cast<uint64_t>(seg.glu_act) << 6) | (seg.glu_swapped ? 32ULL : 0ULL)) : 0ULL));
-    pk = hash_mix(pk, (is_dq2 ? ((static_cast<uint64_t>(rmeta.weight_bits) << 48) | (static_cast<uint64_t>(rmeta.group_size) << 36) |
-                                 (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 20)) : 0ULL) |
-                          w_rem | (q_rem << 8) | (in_rem << 16));
+    pk = hash_mix(pk, is_dq2 ? ((static_cast<uint64_t>(rmeta.weight_bits) << 48) |
+                                (static_cast<uint64_t>(rmeta.group_size) << 32) |
+                                static_cast<uint64_t>(rmeta.sym_zp_bf16))
+                             : 0ULL);
+    pk = hash_mix(pk, w_rem | (q_rem << 8) | (in_rem << 16) |
+                          ((nb_off & 0xFFFFULL) << 24) | ((bias_off & 0xFFFFULL) << 40));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (seg.norm_rms) {

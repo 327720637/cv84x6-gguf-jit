@@ -75,7 +75,7 @@ bool HcRequest::project_fa(const HcPrefill& opts, size_t i) {
                         RepackedTensorInfo mq, mk;
                         if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
                             !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
-                            throw std::runtime_error("cv84x6-qwen4: missing indexer q/k proj meta");
+                            throw std::runtime_error("cv84x6-hc: missing indexer q/k proj meta");
                         }
                         qc.q_bits = mq.weight_bits;
                         qc.q_sym_zp = mq.sym_zp_bf16;
@@ -112,7 +112,7 @@ bool HcRequest::project_fa(const HcPrefill& opts, size_t i) {
                     BufferContext* tb = nullptr;
                     RepackedTensorInfo mk_m;
                     if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
-                        throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
+                        throw std::runtime_error("cv84x6-hc: missing indexer k_proj meta");
                     }
                     Dq2MatMulConfig mk;
                     mk.M = M;

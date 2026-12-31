@@ -310,8 +310,28 @@ run_c1_topo_probe() {
     echo "${exp_devs} device(s)" > "${detail}"
 }
 
+run_c1_graph_ut() {
+    local log="$1" detail="$2" ut="$3"
+    local bin="${BUILD_DIR}/${ut}"
+    [[ -x "${bin}" ]] || { echo "missing ${bin}" >&2; return 1; }
+    timeout -k 10 180 env LD_LIBRARY_PATH="${BASE_LD_PATH}" \
+        LD_PRELOAD="${SIM_SO}" \
+        CV84X6_SIM_TOPO=single_soc CV84X6_SIM_EXEC_MODE=full_cpu CV84X6_SIM_CUDA=0 \
+        "${bin}" "${PLUGIN_SO}" < /dev/null > "${log}" 2>&1
+    echo "PASS" > "${detail}"
+}
+
+if [[ ! -x "${BUILD_DIR}/test_sd_backend_graph" || ! -x "${BUILD_DIR}/test_omni_pipeline_ops" ]]; then
+    if [[ -f "${BUILD_DIR}/CMakeCache.txt" ]] && command -v cmake >/dev/null 2>&1; then
+        cmake --build "${BUILD_DIR}" -j"${JOBS}" --target test_sd_backend_graph test_omni_pipeline_ops
+    fi
+fi
+
 for ut in test_sim_topologies test_sim_isa test_sim_timing test_sim_e2e_bmlib test_sim_cuda_parity; do
     submit_case "C1" "ut:${ut}" run_c1_ut "${ut}"
+done
+for ut in test_sd_backend_graph test_omni_pipeline_ops; do
+    submit_case "C1" "ut:${ut}" run_c1_graph_ut "${ut}"
 done
 for topo in single_soc single_ep dual_c2c dual_pcie dual_pcie_sw quad_pcie_sw quad_pcie_cascade; do
     submit_case "C1" "probe:${topo}" run_c1_topo_probe "${topo}"

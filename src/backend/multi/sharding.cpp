@@ -159,7 +159,12 @@ void MultiBufferState::finalize_layout() {
     std::unordered_map<uint32_t, uint32_t> layer_gdn_qkvzdim;
     std::unordered_map<uint32_t, uint32_t> layer_gdn_ratio;
     std::unordered_map<uint32_t, uint32_t> layer_attn_head_dim;
+    std::unordered_map<uint32_t, uint32_t> layer_attn_q_dim;
+    std::unordered_map<uint32_t, uint32_t> layer_attn_o_dim;
+    std::unordered_map<uint32_t, ggml_type> layer_attn_o_type;
     std::unordered_map<uint32_t, uint32_t> layer_attn_kv_dim;
+    std::unordered_map<uint32_t, bool> layer_has_hc;
+    std::unordered_map<uint32_t, bool> layer_has_moe;
     std::unordered_map<uint32_t, uint32_t> layer_kv_group_rep;
     std::unordered_map<uint32_t, bool> layer_kv_unshardable;
     std::unordered_map<uint32_t, bool> layer_ffn_down_replicated;
@@ -169,23 +174,39 @@ void MultiBufferState::finalize_layout() {
     for (const auto& rec : registered) {
         if (rec.name == "output.weight") has_separate_output = true;
         if (rec.layer_idx.has_value()) {
+            const uint32_t li = *rec.layer_idx;
             if (rec.is_nextn) {
-                layer_is_nextn[*rec.layer_idx] = true;
+                layer_is_nextn[li] = true;
             }
             if (ends_with(rec.name, ".ssm_out.weight")) {
-                layer_gdn_vdim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[0]);
+                layer_gdn_vdim[li] = static_cast<uint32_t>(rec.ne[0]);
             }
             if (ends_with(rec.name, ".attn_qkv.weight")) {
-                layer_gdn_qkvdim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
+                layer_gdn_qkvdim[li] = static_cast<uint32_t>(rec.ne[1]);
             }
             if (ends_with(rec.name, ".attn_qkv_gate.weight")) {
-                layer_gdn_qkvzdim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
+                layer_gdn_qkvzdim[li] = static_cast<uint32_t>(rec.ne[1]);
             }
             if (ends_with(rec.name, ".attn_k_norm.weight") || ends_with(rec.name, ".attn_q_norm.weight")) {
-                layer_attn_head_dim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[0]);
+                layer_attn_head_dim[li] = static_cast<uint32_t>(rec.ne[0]);
+            }
+            if (ends_with(rec.name, ".attn_q.weight")) {
+                layer_attn_q_dim[li] = static_cast<uint32_t>(rec.ne[1]);
+            }
+            if (ends_with(rec.name, ".attn_output.weight")) {
+                layer_attn_o_dim[li] = static_cast<uint32_t>(rec.ne[0]);
+                layer_attn_o_type[li] = rec.type;
             }
             if (ends_with(rec.name, ".attn_k.weight") || ends_with(rec.name, ".attn_v.weight")) {
-                layer_attn_kv_dim[*rec.layer_idx] = static_cast<uint32_t>(rec.ne[1]);
+                layer_attn_kv_dim[li] = static_cast<uint32_t>(rec.ne[1]);
+            }
+            if (rec.name.find(".hc_attn_") != std::string::npos ||
+                rec.name.find(".hc_ffn_") != std::string::npos) {
+                layer_has_hc[li] = true;
+            }
+            if (ends_with(rec.name, ".ffn_down_exps.weight") ||
+                ends_with(rec.name, ".ffn_gate_up_exps.weight")) {
+                layer_has_moe[li] = true;
             }
         }
     }
@@ -210,21 +231,208 @@ void MultiBufferState::finalize_layout() {
     }
     const size_t n_layers = has_any_layer ? (static_cast<size_t>(max_layer) + 1u) : 0u;
 
-    // Resolve Auto mode: prefer TP when all layers shard cleanly, else PP.
+    // Analyze per-layer TP sharding feasibility once (used for both Auto->PP fallback and
+    // explicit TP pre-load validation so weights and KV caches share one persistent plan).
+    std::unordered_map<uint32_t, DeviceContext::TpLayerShardMeta> analyzed_meta;
+    std::string attn_reject_reason;
+    std::string moe_reject_reason;
+    bool all_layers_ffn_shardable = true;
+    bool all_layers_attn_shardable = true;
+
+    const uint32_t nr = static_cast<uint32_t>(n_ranks);
+    if (is_weights && (mode == MultiChipMode::Auto || mode == MultiChipMode::Tp)) {
+        auto ffn_pair_splittable = [&](const MultiTensorRecord& down_rec) -> bool {
+            if (!k_divisible_for_row_split(down_rec.type, down_rec.ne[0], nr)) return false;
+            const bool sub_blk = k_divisible_for_sub_block_row_split(down_rec.type, down_rec.ne[0], nr);
+            if (sub_blk) {
+                // Sub-block equal split requires gate/up to be equally divisible by nr too.
+                return (down_rec.ne[0] % static_cast<int64_t>(nr)) == 0;
+            }
+            return is_aligned_shardable(down_rec.ne[0], nr, 64u);
+        };
+
+        for (const auto& rec : registered) {
+            if (!rec.layer_idx.has_value() || rec.is_nextn || layer_is_nextn[*rec.layer_idx]) continue;
+            const uint32_t li = *rec.layer_idx;
+            auto& lm = analyzed_meta[li];
+            if (ends_with(rec.name, ".ffn_down.weight") && !ffn_pair_splittable(rec)) {
+                lm.ffn_replicated = true;
+                layer_ffn_down_replicated[li] = true;
+                all_layers_ffn_shardable = false;
+            } else if (ends_with(rec.name, ".ffn_down_exps.weight") && !ffn_pair_splittable(rec)) {
+                lm.moe_replicated = true;
+                layer_moe_down_replicated[li] = true;
+                all_layers_ffn_shardable = false;
+                if (moe_reject_reason.empty()) {
+                    moe_reject_reason = "layer " + std::to_string(li) + " MoE ffn_down_exps.weight (K=" +
+                                        std::to_string(rec.ne[0]) + ") cannot be row-sharded across TP=" +
+                                        std::to_string(nr);
+                }
+            } else if (ends_with(rec.name, ".ffn_down_shexp.weight") && !ffn_pair_splittable(rec)) {
+                lm.shexp_replicated = true;
+                layer_shexp_down_replicated[li] = true;
+                all_layers_ffn_shardable = false;
+                if (moe_reject_reason.empty()) {
+                    moe_reject_reason = "layer " + std::to_string(li) + " ffn_down_shexp.weight (K=" +
+                                        std::to_string(rec.ne[0]) + ") cannot be row-sharded across TP=" +
+                                        std::to_string(nr);
+                }
+            }
+        }
+        // Parallel dense+MoE or HC layers also require dense FFN to be sharded (they unconditionally AllReduce).
+        for (const auto& kv : layer_ffn_down_replicated) {
+            if (!kv.second) continue;
+            const uint32_t li = kv.first;
+            if ((layer_has_moe[li] || layer_has_hc[li]) && moe_reject_reason.empty()) {
+                moe_reject_reason = "layer " + std::to_string(li) +
+                                    " dense FFN in hybrid MoE/HC layer cannot be row-sharded across TP=" +
+                                    std::to_string(nr);
+            }
+        }
+
+        // Check Attention / GDN sharding for every non-NextN layer when !tp_ffn_only.
+        if (!tp_ffn_only) {
+            // 1) Standard GQA attention layers
+            for (const auto& kv : layer_attn_kv_dim) {
+                const uint32_t li = kv.first;
+                if (layer_is_nextn[li]) continue;
+                auto& lm = analyzed_meta[li];
+                const uint32_t kv_dim = kv.second;
+                const uint32_t o_dim = layer_attn_o_dim.count(li) ? layer_attn_o_dim[li] : 0u;
+                const uint32_t q_dim = layer_attn_q_dim.count(li) ? layer_attn_q_dim[li] : o_dim;
+                const ggml_type o_type = layer_attn_o_type.count(li) ? layer_attn_o_type[li] : GGML_TYPE_F32;
+
+                if (o_dim > 0u) {
+                    if ((o_dim % nr) != 0u || (q_dim % nr) != 0u ||
+                        !k_divisible_for_row_split(o_type, static_cast<int64_t>(o_dim), nr)) {
+                        all_layers_attn_shardable = false;
+                        if (attn_reject_reason.empty()) {
+                            attn_reject_reason = "layer " + std::to_string(li) +
+                                                 " attention projection (o_dim=" + std::to_string(o_dim) +
+                                                 ", q_dim=" + std::to_string(q_dim) +
+                                                 ") cannot be sharded across TP=" + std::to_string(nr);
+                        }
+                        continue;
+                    }
+                }
+
+                uint32_t hd = 0;
+                auto it_hd = layer_attn_head_dim.find(li);
+                if (it_hd != layer_attn_head_dim.end() && it_hd->second > 0u) {
+                    hd = it_hd->second;
+                }
+                if (hd > 0u) {
+                    if ((kv_dim % hd) != 0u || (o_dim > 0u && (o_dim % hd) != 0u)) {
+                        all_layers_attn_shardable = false;
+                        if (attn_reject_reason.empty()) {
+                            attn_reject_reason = "layer " + std::to_string(li) +
+                                                 " attention dims not divisible by head_dim=" + std::to_string(hd);
+                        }
+                        continue;
+                    }
+                    const uint32_t n_kv = kv_dim / hd;
+                    const uint32_t n_q = (o_dim > 0u) ? (o_dim / hd) : n_kv;
+                    lm.head_dim = hd;
+                    lm.global_n_heads = n_q;
+                    lm.global_n_kv_heads = n_kv;
+                    const GqaShardDecision dec = validate_tp_gqa_sharding(n_q, n_kv, nr);
+                    if (!dec.valid) {
+                        all_layers_attn_shardable = false;
+                        lm.kv_unshardable = true;
+                        if (attn_reject_reason.empty()) {
+                            attn_reject_reason = "layer " + std::to_string(li) + ": " + dec.reason;
+                        }
+                        continue;
+                    }
+                    lm.attn_sharded = true;
+                    lm.kv_group_rep = dec.kv_group_rep;
+                    lm.kv_unshardable = (dec.kv_group_rep >= nr);
+                    if (dec.kv_group_rep > 1u) {
+                        layer_kv_group_rep[li] = dec.kv_group_rep;
+                    }
+                } else {
+                    // No QK-norm weight: guard against sub-64 head splitting and non-uniform KV replication.
+                    if (o_dim > 0u && ((o_dim % kv_dim) != 0u || ((o_dim / nr) % 64u) != 0u)) {
+                        all_layers_attn_shardable = false;
+                        lm.kv_unshardable = true;
+                        if (attn_reject_reason.empty()) {
+                            attn_reject_reason = "layer " + std::to_string(li) +
+                                                 " attention dims (o_dim=" + std::to_string(o_dim) +
+                                                 ", kv_dim=" + std::to_string(kv_dim) +
+                                                 ") cannot be uniformly sharded across TP=" + std::to_string(nr);
+                        }
+                        continue;
+                    }
+                    if (kv_dim < nr * 64u) {
+                        if (kv_dim >= 64u && (kv_dim % 64u) == 0u) {
+                            const uint32_t n_kv_est = kv_dim / 64u;
+                            if ((nr % n_kv_est) == 0u) {
+                                lm.attn_sharded = true;
+                                lm.kv_group_rep = nr / n_kv_est;
+                                lm.kv_unshardable = (lm.kv_group_rep >= nr);
+                                if (lm.kv_group_rep > 1u) layer_kv_group_rep[li] = lm.kv_group_rep;
+                            } else {
+                                all_layers_attn_shardable = false;
+                                lm.kv_unshardable = true;
+                                if (attn_reject_reason.empty()) {
+                                    attn_reject_reason = "layer " + std::to_string(li) +
+                                                         " kv_dim=" + std::to_string(kv_dim) +
+                                                         " cannot be uniformly mapped to TP=" + std::to_string(nr);
+                                }
+                            }
+                        } else {
+                            all_layers_attn_shardable = false;
+                            lm.kv_unshardable = true;
+                            if (attn_reject_reason.empty()) {
+                                attn_reject_reason = "layer " + std::to_string(li) +
+                                                     " kv_dim=" + std::to_string(kv_dim) +
+                                                     " too small for TP=" + std::to_string(nr);
+                            }
+                        }
+                    } else if ((kv_dim % (nr * 64u)) != 0u) {
+                        all_layers_attn_shardable = false;
+                        lm.kv_unshardable = true;
+                        if (attn_reject_reason.empty()) {
+                            attn_reject_reason = "layer " + std::to_string(li) +
+                                                 " kv_dim=" + std::to_string(kv_dim) +
+                                                 " is not a multiple of TP*64 for TP=" + std::to_string(nr);
+                        }
+                    } else {
+                        lm.attn_sharded = true;
+                        lm.kv_group_rep = 1u;
+                    }
+                }
+            }
+            // 2) GDN recurrent layers
+            for (const auto& kv : layer_gdn_vdim) {
+                const uint32_t li = kv.first;
+                if (layer_is_nextn[li]) continue;
+                auto& lm = analyzed_meta[li];
+                lm.is_gdn = true;
+                const uint32_t vdim = kv.second;
+                const uint32_t ratio = layer_gdn_ratio.count(li) ? layer_gdn_ratio[li] : 1u;
+                const uint32_t kdim = (ratio > 0u) ? (vdim / ratio) : vdim;
+                if ((kdim % nr) != 0u || (vdim % nr) != 0u) {
+                    all_layers_attn_shardable = false;
+                    if (attn_reject_reason.empty()) {
+                        attn_reject_reason = "layer " + std::to_string(li) +
+                                             " GDN dims (k_dim=" + std::to_string(kdim) +
+                                             ", v_dim=" + std::to_string(vdim) +
+                                             ") not divisible by TP=" + std::to_string(nr);
+                    }
+                } else {
+                    lm.attn_sharded = true;
+                }
+            }
+        }
+    }
+
+    // Resolve Auto mode: prefer TP only when all layers shard cleanly, else PP.
     MultiChipMode resolved_mode = mode;
     if (resolved_mode == MultiChipMode::Auto) {
         bool tp_ok = (n_layers > 0);
         if (is_weights) {
-            for (const auto& rec : registered) {
-                if (!rec.layer_idx.has_value() || layer_is_nextn[*rec.layer_idx]) continue;
-                if (ends_with(rec.name, ".ffn_down.weight") ||
-                    ends_with(rec.name, ".ffn_down_exps.weight")) {
-                    if (!k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
-                        tp_ok = false;
-                        break;
-                    }
-                }
-            }
+            tp_ok = tp_ok && all_layers_ffn_shardable && all_layers_attn_shardable;
             vdev->resolved_auto_mode = tp_ok ? MultiChipMode::Tp : MultiChipMode::Pp;
         }
         resolved_mode = (vdev->resolved_auto_mode != MultiChipMode::None)
@@ -233,52 +441,31 @@ void MultiBufferState::finalize_layout() {
         mode = resolved_mode;
     }
 
-    // Resolve per-layer GQA KV-head group replication (when n_kv_heads < n_ranks) and
-    // FFN down-projection divisibility so paired gate/up projections never mismatch down.K.
-    if (resolved_mode == MultiChipMode::Tp && !tp_ffn_only) {
-        if (is_weights) {
-            for (const auto& kv : layer_attn_kv_dim) {
-                const uint32_t li = kv.first;
-                const uint32_t kv_dim = kv.second;
-                uint32_t hd = 0;
-                auto it_hd = layer_attn_head_dim.find(li);
-                if (it_hd != layer_attn_head_dim.end() && it_hd->second > 0) {
-                    hd = it_hd->second;
-                } else if (kv_dim / static_cast<uint32_t>(n_ranks) < 64u && kv_dim >= 64u && (kv_dim % 64u) == 0) {
-                    // Without QK-norm, minimum GQA head_dim is 64; guard against sub-head splitting.
-                    hd = 64u;
-                }
-                if (hd > 0 && (kv_dim % hd) == 0) {
-                    const uint32_t n_kv = kv_dim / hd;
-                    if (n_kv > 0 && n_kv < static_cast<uint32_t>(n_ranks)) {
-                        if ((static_cast<uint32_t>(n_ranks) % n_kv) == 0) {
-                            layer_kv_group_rep[li] = static_cast<uint32_t>(n_ranks) / n_kv;
-                        } else {
-                            layer_kv_unshardable[li] = true;
-                        }
-                    } else if (n_kv > static_cast<uint32_t>(n_ranks) && (n_kv % static_cast<uint32_t>(n_ranks)) != 0) {
-                        layer_kv_unshardable[li] = true;
-                    }
-                }
-            }
-            vdev->tp_kv_group_rep = layer_kv_group_rep;
-        } else {
-            layer_kv_group_rep = vdev->tp_kv_group_rep;
-        }
-    }
+    // Explicit TP validation BEFORE allocating/loading weights: reject unsupported GQA/GDN/MoE shapes
+    // instead of silently mis-sharding heads or overflowing KV caches.
     if (resolved_mode == MultiChipMode::Tp && is_weights) {
-        for (const auto& rec : registered) {
-            if (!rec.layer_idx.has_value() || rec.is_nextn) continue;
-            const uint32_t li = *rec.layer_idx;
-            if (ends_with(rec.name, ".ffn_down.weight") &&
-                !k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
-                layer_ffn_down_replicated[li] = true;
-            } else if (ends_with(rec.name, ".ffn_down_exps.weight") &&
-                       !k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
-                layer_moe_down_replicated[li] = true;
-            } else if (ends_with(rec.name, ".ffn_down_shexp.weight") &&
-                       !k_divisible_for_row_split(rec.type, rec.ne[0], static_cast<uint32_t>(n_ranks))) {
-                layer_shexp_down_replicated[li] = true;
+        if (!tp_ffn_only && !all_layers_attn_shardable) {
+            throw std::invalid_argument(
+                "Explicit CV84X6_MULTI_MODE=tp (n_ranks=" + std::to_string(nr) +
+                ") unsupported: " + attn_reject_reason +
+                " (use CV84X6_MULTI_MODE=pp, auto, or CV84X6_TP_FFN_ONLY=1)");
+        }
+        if (!moe_reject_reason.empty()) {
+            throw std::invalid_argument(
+                "Explicit CV84X6_MULTI_MODE=tp (n_ranks=" + std::to_string(nr) +
+                ") unsupported: " + moe_reject_reason +
+                " (use CV84X6_MULTI_MODE=pp or auto)");
+        }
+        vdev->tp_kv_group_rep = layer_kv_group_rep;
+        vdev->tp_layer_meta = analyzed_meta;
+    } else if (resolved_mode == MultiChipMode::Tp && !is_weights) {
+        layer_kv_group_rep = vdev->tp_kv_group_rep;
+        for (const auto& kv : vdev->tp_layer_meta) {
+            if (kv.second.kv_unshardable) {
+                layer_kv_unshardable[kv.first] = true;
+            }
+            if (kv.second.kv_group_rep > 1u) {
+                layer_kv_group_rep[kv.first] = kv.second.kv_group_rep;
             }
         }
     }
@@ -466,7 +653,17 @@ void MultiBufferState::finalize_layout() {
                          ends_with(rec.name, ".ffn_down_shexp.weight") ||
                          ends_with(rec.name, ".ffn_gate_exps.bias") || ends_with(rec.name, ".ffn_up_exps.bias")) &&
                         is_aligned_shardable(rec.ne[0], static_cast<uint32_t>(n_ranks), 64u))) {
-                pl.split_align = 64u;
+                const int64_t split_dim =
+                    (pl.kind == TensorShardKind::RowSplit)
+                        ? rec.ne[0]
+                        : (pl.kind == TensorShardKind::GateUpExpsSplit ? (rec.ne[1] / 2) : rec.ne[1]);
+                if ((split_dim % static_cast<int64_t>(n_ranks)) == 0 &&
+                    ((split_dim / static_cast<int64_t>(n_ranks)) % 64) != 0 &&
+                    ((split_dim / static_cast<int64_t>(n_ranks)) % 32) == 0) {
+                    pl.split_align = 32u;
+                } else {
+                    pl.split_align = 64u;
+                }
             }
             for (size_t r = 0; r < n_ranks; ++r) {
                 int64_t ne_local[4];

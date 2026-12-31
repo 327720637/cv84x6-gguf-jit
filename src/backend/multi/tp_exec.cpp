@@ -696,6 +696,41 @@ ggml_status execute_multi_tp_graph(BackendContext& ctx, const MatchedLlmGraph& g
                 g, r, 0, g.layers.size(), /*include_head=*/true, 0x54504558ULL);
             gc.rank_g[r].h_nextn_dev = nextn_store_on_rank_zero(g.h_nextn_dev);
         }
+        // Defense-in-depth runtime verification: ensure every TP attention layer preserves
+        // exact global Q->KV head pairing and matching KV cache slice widths across all ranks.
+        if (!ffn_only) {
+            for (size_t i = 0; i < g.layers.size(); ++i) {
+                const auto& gl = g.layers[i];
+                if (gl.is_gdn) continue;
+                const GqaShardDecision dec =
+                    validate_tp_gqa_sharding(gl.n_heads, gl.n_kv_heads, static_cast<uint32_t>(n_ranks));
+                if (!dec.valid) {
+                    std::fprintf(stderr, "[cv84x6-tp] ERROR: layer %zu %s\n", i, dec.reason.c_str());
+                    gc.rank_g.clear();
+                    return GGML_STATUS_FAILED;
+                }
+                const uint32_t exp_q = gl.n_heads / static_cast<uint32_t>(n_ranks);
+                const uint32_t n_kv_slices = static_cast<uint32_t>(n_ranks) / std::max<uint32_t>(1u, dec.kv_group_rep);
+                const uint32_t exp_kv = gl.n_kv_heads / n_kv_slices;
+                const int64_t exp_kv_ne0 = static_cast<int64_t>(exp_kv) * static_cast<int64_t>(gl.head_dim);
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    const auto& rl = gc.rank_g[r].layers[i];
+                    if (rl.n_heads != exp_q || rl.n_kv_heads != exp_kv ||
+                        (rl.k_cache && rl.k_cache->ne[0] != exp_kv_ne0) ||
+                        (rl.v_cache && rl.v_cache->ne[0] != exp_kv_ne0)) {
+                        std::fprintf(stderr,
+                                     "[cv84x6-tp] ERROR: layer %zu rank %zu sharding mismatch "
+                                     "(Q=%u/%u KV=%u/%u k_ne0=%lld v_ne0=%lld exp_kv_ne0=%lld)\n",
+                                     i, r, rl.n_heads, exp_q, rl.n_kv_heads, exp_kv,
+                                     rl.k_cache ? static_cast<long long>(rl.k_cache->ne[0]) : -1LL,
+                                     rl.v_cache ? static_cast<long long>(rl.v_cache->ne[0]) : -1LL,
+                                     static_cast<long long>(exp_kv_ne0));
+                        gc.rank_g.clear();
+                        return GGML_STATUS_FAILED;
+                    }
+                }
+            }
+        }
     }
     if (env_int("CV84X6_TP_PROFILE", 0) >= 2 && g.M == 1u) {
         tp_cache.remap_last_us += us_since(tp_rm0);

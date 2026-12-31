@@ -142,7 +142,7 @@ __attribute__((target("avx2,fma"))) void fa_q4_pv_avx2(const float* __restrict__
 } // namespace
 
 ggml_status flash_attention_fallback(const ggml_tensor* node) {
-    if (!supports_attention(node)) return unsupported_fallback(node);
+    if (!supports_attention_fallback_shape(node)) return unsupported_fallback(node);
     if (ggml_is_empty(node)) return GGML_STATUS_SUCCESS;
     // Exact FlashAttention fallback: Q [D, n_q, n_hq, B], K [D, n_kv, n_hkv, B_k],
     // V [D_v, n_kv, n_hkv, B_v], optional mask [m0, n_q_mask, m2, m3],
@@ -180,7 +180,16 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
     const size_t gqa = std::max<size_t>(1, n_hq / std::max<size_t>(1, n_hkv));
     const size_t rk3 = std::max<size_t>(1, B / std::max<size_t>(1, B_k));
     const size_t rv3 = std::max<size_t>(1, B / std::max<size_t>(1, B_v));
-    const float scale = op_param_f32(node, 0);
+    const float raw_scale = op_param_f32(node, 0);
+    const float max_bias = op_param_f32(node, 1);
+    const float logit_softcap = op_param_f32(node, 2);
+    const bool has_softcap = (logit_softcap != 0.0f);
+    const bool has_alibi = (max_bias != 0.0f);
+    const float scale = has_softcap ? (raw_scale / logit_softcap) : raw_scale;
+    const uint32_t n_head_log2 =
+        1u << static_cast<uint32_t>(std::floor(std::log2(static_cast<double>(std::max<size_t>(1u, n_hq)))));
+    const float alibi_m0 = has_alibi ? std::pow(2.0f, -max_bias / static_cast<float>(n_head_log2)) : 1.0f;
+    const float alibi_m1 = has_alibi ? std::pow(2.0f, -(max_bias * 0.5f) / static_cast<float>(n_head_log2)) : 1.0f;
     const size_t n_cols = has_kv_rows ? static_cast<size_t>(node->src[5]->ne[0]) : n_kv;
     const size_t kr1 = has_kv_rows ? static_cast<size_t>(std::max<int64_t>(1, node->src[5]->ne[1])) : 1;
     const size_t m0 = has_mask ? static_cast<size_t>(node->src[3]->ne[0]) : n_cols;
@@ -247,7 +256,7 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
         for (; d < n; ++d) dst_v[d] += p * vr[d];
     };
     std::vector<float> out(B * n_q * n_hq * D_v, 0.0f);
-    if (!has_mask && !has_kv_rows && !has_sinks && !has_bias && n_q >= 4u) {
+    if (!has_mask && !has_kv_rows && !has_sinks && !has_bias && !has_softcap && !has_alibi && n_q >= 4u) {
         const size_t q_blocks = (n_q + 3u) / 4u;
         const size_t total_blocks = B * n_hq * q_blocks;
         auto run_blocks = [&](size_t w_begin, size_t w_end) {
@@ -437,7 +446,7 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
             const int64_t* __restrict__ bbins = has_bias ? (bias_idxs.data() + flat_q * n_cols) : nullptr;
             float* __restrict__ dst = out.data() + ((b * n_q + iq) * n_hq + hq) * D_v;
 
-            if (!has_mask && !has_kv_rows && !has_sinks && !has_bias) {
+            if (!has_mask && !has_kv_rows && !has_sinks && !has_bias && !has_softcap && !has_alibi) {
                 float max_s = -std::numeric_limits<float>::infinity();
                 for (size_t ic = 0; ic < n_cols; ++ic) {
                     const float s = dot_f32(qr, kb + ic * D, D) * scale;
@@ -460,21 +469,31 @@ ggml_status flash_attention_fallback(const ggml_tensor* node) {
                 continue;
             }
 
+            const float slope = (max_bias > 0.0f)
+                                    ? (hq < n_head_log2
+                                           ? std::pow(alibi_m0, static_cast<float>(hq + 1u))
+                                           : std::pow(alibi_m1, static_cast<float>(2u * (hq - n_head_log2) + 1u)))
+                                    : 1.0f;
             float max_s = -std::numeric_limits<float>::infinity();
             active_ks.clear();
             for (size_t ic = 0; ic < n_cols; ++ic) {
                 float mv = (mr && ic < m0) ? mr[ic] : 0.0f;
-                if (mr && (mv <= -1e8f || (std::isinf(mv) && mv < 0.0f))) continue;
                 if (brow) {
                     const int64_t bin = bbins[ic];
                     if (bin < 0 || static_cast<size_t>(bin) >= n_bins) continue;
                     mv += brow[static_cast<size_t>(bin)];
-                    if (std::isinf(mv) && mv < 0.0f) continue;
                 }
+                mv *= slope;
+                if (mr && (mv <= -1e8f || (std::isinf(mv) && mv < 0.0f))) continue;
+                if (!mr && std::isinf(mv) && mv < 0.0f) continue;
                 const int64_t ik_i64 = krows ? krows[ic] : static_cast<int64_t>(ic);
                 if (ik_i64 < 0 || static_cast<size_t>(ik_i64) >= n_kv) continue;
                 const size_t ik = static_cast<size_t>(ik_i64);
-                const float s = dot_f32(qr, kb + ik * D, D) * scale + mv;
+                float s = dot_f32(qr, kb + ik * D, D) * scale;
+                if (has_softcap) {
+                    s = logit_softcap * std::tanh(s);
+                }
+                s += mv;
                 scores[active_ks.size()] = s;
                 active_ks.push_back(ik);
                 if (s > max_s) max_s = s;

@@ -34,12 +34,28 @@ void cv84x6_backend_synchronize(ggml_backend_t backend) {
 #ifdef CV84X6_ENABLE_BMLIB
     if (backend && backend->context) {
         auto* bctx = static_cast<BackendContext*>(backend->context);
-        bctx->drain_pp_async();
+        try {
+            bctx->drain_pp_async();
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] synchronize drain_pp_async error: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[cv84x6-ggml] synchronize drain_pp_async unknown error\n");
+        }
         if (bctx->dev_ctx) {
             if (bctx->dev_ctx->multi_group) {
-                bctx->dev_ctx->multi_group->sync_all();
+                std::string sync_err;
+                if (!bctx->dev_ctx->multi_group->sync_all_noexcept(&sync_err)) {
+                    std::fprintf(stderr, "[cv84x6-ggml] synchronize multi-device error: %s\n",
+                                 sync_err.c_str());
+                }
             } else if (bctx->dev_ctx->rt) {
-                bctx->dev_ctx->rt->sync_if_inflight();
+                try {
+                    bctx->dev_ctx->rt->sync_if_inflight();
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "[cv84x6-ggml] synchronize error: %s\n", e.what());
+                } catch (...) {
+                    std::fprintf(stderr, "[cv84x6-ggml] synchronize unknown error\n");
+                }
             }
         }
     }
@@ -74,8 +90,14 @@ void cv84x6_dev_event_synchronize(ggml_backend_dev_t dev, ggml_backend_event_t e
 #ifdef CV84X6_ENABLE_BMLIB
     if (dev && dev->context) {
         auto* dev_ctx = static_cast<DeviceContext*>(dev->context);
-        if (BareRuntime* rt = dev_ctx->ensure_runtime()) {
-            rt->sync_all();
+        try {
+            if (BareRuntime* rt = dev_ctx->ensure_runtime()) {
+                rt->sync_all();
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[cv84x6-ggml] event synchronize error: %s\n", e.what());
+        } catch (...) {
+            std::fprintf(stderr, "[cv84x6-ggml] event synchronize unknown error\n");
         }
     }
 #else
@@ -290,20 +312,27 @@ const ggml_backend_device_i g_cv84x6_device_i = {
     /* .event_synchronize    = */ cv84x6_dev_event_synchronize,
 };
 
-const ggml_backend_buffer_type_i g_cv84x6_buft_i = {
-    /* .get_name         = */ cv84x6_buft_get_name,
-    /* .alloc_buffer     = */ cv84x6_buft_alloc_buffer,
+ggml_backend_buffer_type_i make_cv84x6_buft_i() noexcept {
+    // Zero-initialize first so optional trailing fields across GGML API versions
+    // (v2/Omni is_host_addressable, v3/v4 alloc_buffer_n) default cleanly without
+    // triggering -Wmissing-field-initializers under -Wall -Wextra -Werror.
+    ggml_backend_buffer_type_i iface{};
+    iface.get_name = cv84x6_buft_get_name;
+    iface.alloc_buffer = cv84x6_buft_alloc_buffer;
 #if GGML_BACKEND_API_VERSION >= 3
-    /* .alloc_buffer_n   = */ nullptr,
+    iface.alloc_buffer_n = nullptr;
 #endif
-    /* .get_alignment    = */ cv84x6_buft_get_alignment,
-    /* .get_max_size     = */ cv84x6_buft_get_max_size,
-    /* .get_alloc_size   = */ cv84x6_buft_get_alloc_size,
+    iface.get_alignment = cv84x6_buft_get_alignment;
+    iface.get_max_size = cv84x6_buft_get_max_size;
+    iface.get_alloc_size = cv84x6_buft_get_alloc_size;
 #if GGML_BACKEND_API_VERSION >= 3
-    /* .get_alloc_size_n = */ nullptr,
+    iface.get_alloc_size_n = nullptr;
 #endif
-    /* .is_host          = */ cv84x6_buft_is_host,
-};
+    iface.is_host = cv84x6_buft_is_host;
+    return iface;
+}
+
+const ggml_backend_buffer_type_i g_cv84x6_buft_i = make_cv84x6_buft_i();
 
 struct RegistryState {
     std::vector<std::unique_ptr<DeviceSlot>> slots;
@@ -326,12 +355,12 @@ struct RegistryState {
 
 #ifdef CV84X6_ENABLE_BMLIB
         const std::vector<DeviceInfo> detected = enumerate_devices();
-        std::vector<int> selected;
+        std::vector<size_t> selected;
         try {
             if (multi_mode != MultiChipMode::None && !override_id.has_value()) {
-                selected = select_multi_device_indices(static_cast<int>(detected.size()), multi_devs_raw);
+                selected = select_multi_device_indices(detected, multi_devs_raw);
             } else {
-                selected = select_device_indices(static_cast<int>(detected.size()), override_id);
+                selected = select_device_indices(detected, override_id);
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[cv84x6-ggml] FATAL: %s\n", e.what());
@@ -341,8 +370,8 @@ struct RegistryState {
 
         if (multi_mode != MultiChipMode::None && selected.size() >= 2u) {
             auto slot = std::make_unique<DeviceSlot>();
-            slot->dev_ctx.dev_id = detected[static_cast<size_t>(selected[0])].dev_id;
-            slot->dev_ctx.mode = detected[static_cast<size_t>(selected[0])].mode;
+            slot->dev_ctx.dev_id = detected[selected[0]].dev_id;
+            slot->dev_ctx.mode = detected[selected[0]].mode;
             slot->dev_ctx.name = "CV84X6";
             slot->dev_ctx.is_multi_virtual = true;
             slot->dev_ctx.multi_mode = multi_mode;
@@ -356,8 +385,8 @@ struct RegistryState {
             slot->buft_obj.context = &slot->dev_ctx;
             slot->dev_ctx.buft = &slot->buft_obj;
 
-            for (int idx : selected) {
-                const DeviceInfo& info = detected[static_cast<size_t>(idx)];
+            for (size_t idx : selected) {
+                const DeviceInfo& info = detected[idx];
                 auto sub = std::make_unique<DeviceContext>();
                 sub->dev_id = info.dev_id;
                 sub->mode = info.mode;
@@ -371,8 +400,8 @@ struct RegistryState {
             slots.push_back(std::move(slot));
         } else {
             const bool multi_exposed = selected.size() > 1u;
-            for (int idx : selected) {
-                const DeviceInfo& info = detected[static_cast<size_t>(idx)];
+            for (size_t idx : selected) {
+                const DeviceInfo& info = detected[idx];
                 auto slot = std::make_unique<DeviceSlot>();
                 slot->dev_ctx.dev_id = info.dev_id;
                 slot->dev_ctx.mode = info.mode;

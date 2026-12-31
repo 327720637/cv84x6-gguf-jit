@@ -139,6 +139,12 @@ bool VirtualIonPool::free(uint64_t phys_addr) {
     auto it = allocs_.find(phys_addr);
     if (it == allocs_.end()) return false;
     VirtualIonAlloc* a = it->second.get();
+    // Drop any logical slice metadata belonging to this backing chunk.
+    slab_chunk_bases_.erase(a->phys_addr);
+    for (auto sl = logical_slices_.lower_bound(a->phys_addr);
+         sl != logical_slices_.end() && sl->first < a->phys_addr + a->size_bytes; ) {
+        sl = logical_slices_.erase(sl);
+    }
     for (auto m = vaddr_to_phys_.begin(); m != vaddr_to_phys_.end();) {
         if (m->second == phys_addr) m = vaddr_to_phys_.erase(m);
         else ++m;
@@ -279,6 +285,22 @@ bool VirtualIonPool::invalidate_range(uint64_t phys_addr, uint64_t offset, uint6
     return true;
 }
 
+void VirtualIonPool::register_logical_slice(uint64_t phys_addr, uint64_t size_bytes) {
+    if (size_bytes == 0) return;
+    std::lock_guard<std::mutex> lk(mu_);
+    VirtualIonAlloc* a = find_alloc_locked(phys_addr);
+    if (!a) return;
+    const uint64_t off = phys_addr - a->phys_addr;
+    if (size_bytes > a->size_bytes - off) return;
+    slab_chunk_bases_.insert(a->phys_addr);
+    logical_slices_[phys_addr] = size_bytes;
+}
+
+void VirtualIonPool::unregister_logical_slice(uint64_t phys_addr) {
+    std::lock_guard<std::mutex> lk(mu_);
+    logical_slices_.erase(phys_addr);
+}
+
 bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_write,
                              uint8_t*& out_ptr, uint64_t* out_generation, std::string& err,
                              uint64_t* out_alloc_base, uint64_t* out_alloc_id) const {
@@ -303,6 +325,30 @@ bool VirtualIonPool::resolve(uint64_t phys_addr, uint64_t size_bytes, bool is_wr
         err = oss.str();
         return false;
     }
+    if (slab_chunk_bases_.count(a->phys_addr) != 0u) {
+        auto sl = logical_slices_.upper_bound(phys_addr);
+        if (sl == logical_slices_.begin()) {
+            std::ostringstream oss;
+            oss << "Virtual ION slice OOB " << (is_write ? "write" : "read")
+                << " to unallocated slab gap phys_addr=0x" << std::hex << phys_addr
+                << " len=" << std::dec << size_bytes;
+            err = oss.str();
+            return false;
+        }
+        --sl;
+        const uint64_t sl_off = phys_addr - sl->first;
+        if (sl_off >= sl->second || size_bytes > sl->second - sl_off) {
+            std::ostringstream oss;
+            oss << "Virtual ION slice OOB " << (is_write ? "write" : "read")
+                << " phys_addr=0x" << std::hex << phys_addr
+                << " slice_base=0x" << sl->first
+                << " off=" << std::dec << sl_off
+                << " len=" << size_bytes
+                << " slice_size=" << sl->second;
+            err = oss.str();
+            return false;
+        }
+    }
     out_ptr = a->host_mem.data() + off;
     if (is_write) ++a->generation;
     if (out_generation) *out_generation = a->generation;
@@ -320,8 +366,17 @@ bool VirtualIonPool::resolve_slice(uint64_t phys_addr, uint8_t*& out_ptr, uint64
     VirtualIonAlloc* a = find_alloc_locked(phys_addr);
     if (!a) return false;
     const uint64_t off = phys_addr - a->phys_addr;
+    uint64_t avail = a->size_bytes - off;
+    if (slab_chunk_bases_.count(a->phys_addr) != 0u) {
+        auto sl = logical_slices_.upper_bound(phys_addr);
+        if (sl == logical_slices_.begin()) return false;
+        --sl;
+        const uint64_t sl_off = phys_addr - sl->first;
+        if (sl_off >= sl->second) return false;
+        avail = std::min(avail, sl->second - sl_off);
+    }
     out_ptr = a->host_mem.data() + off;
-    out_avail_bytes = a->size_bytes - off;
+    out_avail_bytes = avail;
     if (out_alloc) *out_alloc = a;
     return true;
 }

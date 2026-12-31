@@ -9,6 +9,7 @@ namespace cv84x6::backend {
 
 CachedMtpPlan MtpRequest::build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, bool fuse_lm_head,
                                          const std::vector<KvWriteRun>& runs,
+                                         uint16_t kv_w_sub256,
                                          std::vector<detail::StaticProgram>* split) {
     MtpNeuronLayout mnl = plan_mtp_neuron_layout(
         cur_M, m.hidden_size, l.ffn_size, l.n_heads, l.n_kv_heads, l.head_dim, l.attn_output_gate);
@@ -119,6 +120,7 @@ CachedMtpPlan MtpRequest::build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, boo
     lc.has_o_bias = (l.wo_b != nullptr);
     lc.attn_output_gate = l.attn_output_gate;
     lc.fa_kv_write_runs = runs;
+    lc.fa_kv_write_sub256_offs[0] = kv_w_sub256;
     lc.use_multi_proj = ctx.opt_multi_proj;
     lc.use_fused_swiglu = ctx.opt_fused_swiglu;
     lc.use_fused_res_norm = ctx.opt_fused_res_norm;

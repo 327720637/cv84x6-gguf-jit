@@ -481,6 +481,80 @@ TEST_CASE(e2e_quad_pcie_sw_ring_and_cascade_mitm_c2c_allreduce) {
     }
 }
 
+TEST_CASE(sim_pcie_slab_logical_slice_oob_detected) {
+    // PCIe slab sub-allocates small buffers out of a 32 MiB chunk; simulator must still
+    // catch GDMA writes that spill past a logical IonBuffer slice into an adjacent slice.
+    ::setenv("CV84X6_SIM_CUDA", "0", 1);
+    reset_sim("single_ep", "full_cpu", "0");
+
+    BareRuntime rt(0, "sim.so", CoreTopology{0, 1});
+    auto a = rt.alloc_ion(4096);
+    auto b = rt.alloc_ion(4096);
+    ASSERT_TRUE(a.valid() && b.valid());
+    // Both buffers are sub-allocated from the same PCIe 32 MiB slab
+    ASSERT_EQ(b.device_addr() - a.device_addr(), 4096ULL);
+
+    std::vector<uint8_t> guard_pat(4096, 0x5Au);
+    b.upload(guard_pat.data(), guard_pat.size(), 0);
+
+    // 1. In-bounds 4096-byte GDMA write to slice `a` succeeds cleanly
+    {
+        MultiCoreCmdBuffer cmd(1u, 0u);
+        DmaTensorDesc dma{};
+        dma.src_data_format = DmaFormat::Bf16;
+        dma.stride_enable = 1;
+        dma.src_nsize = 1; dma.src_csize = 16; dma.src_hsize = 1; dma.src_wsize = 128; // 4096 B
+        dma.dst_nsize = 1; dma.dst_csize = 16; dma.dst_hsize = 1; dma.dst_wsize = 128;
+        dma.src_nstride = 128; dma.src_cstride = 128; dma.src_hstride = 128; dma.src_wstride = 1;
+        dma.dst_nstride = 2048; dma.dst_cstride = 128; dma.dst_hstride = 128; dma.dst_wstride = 1;
+        dma.src_addr = make_lmem_dma_addr(0u);
+        dma.dst_addr = make_tagged_addr(4u, 0ULL);
+        cmd.core(0).emit_dma_tensor(dma);
+        cmd.finalize();
+
+        auto up = rt.upload_cmd_buffer(cmd);
+        MultiFullnetRequest req;
+        up.fill_request(req);
+        req.inputs.push_back({a.device_addr(), make_tagged_addr(4u, 0ULL), 0u});
+        rt.launch_async(req);
+        rt.sync();
+    }
+
+    // 2. Out-of-bounds 8192-byte GDMA write targeting slice `a` (spilling into `b`) MUST fail
+    {
+        MultiCoreCmdBuffer cmd(1u, 0u);
+        DmaTensorDesc dma{};
+        dma.src_data_format = DmaFormat::Bf16;
+        dma.stride_enable = 1;
+        dma.src_nsize = 1; dma.src_csize = 16; dma.src_hsize = 2; dma.src_wsize = 128; // 8192 B > 4096 B
+        dma.dst_nsize = 1; dma.dst_csize = 16; dma.dst_hsize = 2; dma.dst_wsize = 128;
+        dma.src_nstride = 256; dma.src_cstride = 256; dma.src_hstride = 128; dma.src_wstride = 1;
+        dma.dst_nstride = 4096; dma.dst_cstride = 256; dma.dst_hstride = 128; dma.dst_wstride = 1;
+        dma.src_addr = make_lmem_dma_addr(0u);
+        dma.dst_addr = make_tagged_addr(4u, 0ULL);
+        cmd.core(0).emit_dma_tensor(dma);
+        cmd.finalize();
+
+        auto up = rt.upload_cmd_buffer(cmd);
+        MultiFullnetRequest req;
+        up.fill_request(req);
+        req.inputs.push_back({a.device_addr(), make_tagged_addr(4u, 0ULL), 0u});
+        bool oob_threw = false;
+        try {
+            rt.launch_async(req);
+            rt.sync();
+        } catch (const std::runtime_error&) {
+            oob_threw = true;
+        }
+        ASSERT_TRUE(oob_threw);
+    }
+
+    // Adjacent slice `b` must remain completely untouched
+    std::vector<uint8_t> b_after(4096, 0);
+    b.download(b_after.data(), b_after.size(), 0);
+    ASSERT_EQ(std::memcmp(b_after.data(), guard_pat.data(), guard_pat.size()), 0);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {

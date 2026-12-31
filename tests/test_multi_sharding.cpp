@@ -860,4 +860,104 @@ TEST_CASE(sharded_memset_tensor_scales_range_for_tp_slices) {
     }
 }
 
+TEST_CASE(tp_row_split_quant_alignment_and_gqa_validation) {
+    // 1. Row-split quantization alignment across Q3_K/Q6_K/Q4_K and TP=2/3/4
+    const int64_t ne_512[4] = {512, 256, 1, 1};
+    const int64_t ne_768[4] = {768, 256, 1, 1};
+
+    // Q3_K uses split-plane 256-elem superblocks only (no sub-superblock slice)
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q3_K, ne_512, 2, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q3_K, ne_512, 3, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q3_K, ne_512, 4, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q3_K, ne_768, 2, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q3_K, ne_768, 3, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q3_K, ne_768, 4, false, true) ==
+                TensorShardKind::Replicated);
+
+    // Q6_K supports 32-elem sub-superblock slicing when K/n_ranks is 32-aligned
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q6_K, ne_512, 2, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q6_K, ne_512, 3, false, true) ==
+                TensorShardKind::Replicated);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q6_K, ne_512, 4, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q6_K, ne_768, 2, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q6_K, ne_768, 3, false, true) ==
+                TensorShardKind::RowSplit);
+    ASSERT_TRUE(classify_tp_weight_tensor("blk.0.ffn_down.weight", GGML_TYPE_Q6_K, ne_768, 4, false, true) ==
+                TensorShardKind::RowSplit);
+
+    // 2. GQA global head mapping validation across TP=2/3/4
+    {
+        // 6 Q / 3 KV: valid on TP=3 (2 Q / 1 KV per rank), invalid on TP=2 and TP=4
+        auto g63_tp2 = validate_tp_gqa_sharding(6u, 3u, 2u);
+        ASSERT_TRUE(!g63_tp2.valid);
+        auto g63_tp3 = validate_tp_gqa_sharding(6u, 3u, 3u);
+        ASSERT_TRUE(g63_tp3.valid);
+        ASSERT_EQ(g63_tp3.kv_group_rep, 1u);
+        auto g63_tp4 = validate_tp_gqa_sharding(6u, 3u, 4u);
+        ASSERT_TRUE(!g63_tp4.valid);
+
+        // 8 Q / 2 KV: valid on TP=2 (kv split) and TP=4 (2x KV replication), invalid on TP=3
+        auto g82_tp2 = validate_tp_gqa_sharding(8u, 2u, 2u);
+        ASSERT_TRUE(g82_tp2.valid);
+        ASSERT_EQ(g82_tp2.kv_group_rep, 1u);
+        auto g82_tp3 = validate_tp_gqa_sharding(8u, 2u, 3u);
+        ASSERT_TRUE(!g82_tp3.valid);
+        auto g82_tp4 = validate_tp_gqa_sharding(8u, 2u, 4u);
+        ASSERT_TRUE(g82_tp4.valid);
+        ASSERT_EQ(g82_tp4.kv_group_rep, 2u);
+
+        // MQA (8 Q / 1 KV): valid on TP=2 and TP=4 with full KV replication
+        auto mqa_tp2 = validate_tp_gqa_sharding(8u, 1u, 2u);
+        ASSERT_TRUE(mqa_tp2.valid);
+        ASSERT_EQ(mqa_tp2.kv_group_rep, 2u);
+        auto mqa_tp4 = validate_tp_gqa_sharding(8u, 1u, 4u);
+        ASSERT_TRUE(mqa_tp4.valid);
+        ASSERT_EQ(mqa_tp4.kv_group_rep, 4u);
+    }
+
+    // 3. Strict PP layer split validation rejects malformed/mismatched explicit splits
+    {
+        auto ok = cv84x6::parse_pp_layer_split_strict("1,3", 4u, 2u);
+        ASSERT_EQ(ok.size(), 2u);
+        ASSERT_EQ(ok[0], 1u);
+        ASSERT_EQ(ok[1], 3u);
+
+        for (const char* bad : {"1,2", "1,1,2", "0,4", "abc,2", "1,-1", "2,"}) {
+            bool threw = false;
+            try {
+                (void)cv84x6::parse_pp_layer_split_strict(bad, 4u, 2u);
+            } catch (const std::invalid_argument&) {
+                threw = true;
+            }
+            ASSERT_TRUE(threw);
+        }
+
+        // compute_weighted_layer_split rejects invalid explicit CV84X6_PP_SPLIT without silent fallback
+        std::vector<cv84x6::DeviceMode> modes = {cv84x6::DeviceMode::PcieEp, cv84x6::DeviceMode::PcieEp};
+        ::setenv("CV84X6_PP_SPLIT", "1,3", 1);
+        auto sp = cv84x6::compute_weighted_layer_split(4u, modes);
+        ASSERT_EQ(sp.size(), 2u);
+        ASSERT_EQ(sp[0], 1u);
+        ASSERT_EQ(sp[1], 3u);
+
+        ::setenv("CV84X6_PP_SPLIT", "1,2", 1);
+        bool threw = false;
+        try {
+            (void)cv84x6::compute_weighted_layer_split(4u, modes);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        ::unsetenv("CV84X6_PP_SPLIT");
+        ASSERT_TRUE(threw);
+    }
+}
+
 int main() { return test_fw::run_all("multi-chip sharding"); }

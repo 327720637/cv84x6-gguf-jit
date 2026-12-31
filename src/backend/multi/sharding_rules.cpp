@@ -63,6 +63,32 @@ bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks) {
     return false;
 }
 
+GqaShardDecision validate_tp_gqa_sharding(uint32_t n_heads, uint32_t n_kv_heads, uint32_t n_ranks) {
+    if (n_ranks <= 1u) {
+        return {true, 1u, {}};
+    }
+    if (n_heads == 0u || n_kv_heads == 0u || (n_heads % n_kv_heads) != 0u) {
+        return {false, 1u,
+                "invalid GQA head geometry (n_heads=" + std::to_string(n_heads) +
+                    ", n_kv_heads=" + std::to_string(n_kv_heads) + ")"};
+    }
+    if ((n_heads % n_ranks) != 0u) {
+        return {false, 1u,
+                "n_heads=" + std::to_string(n_heads) +
+                    " is not divisible by TP n_ranks=" + std::to_string(n_ranks)};
+    }
+    if ((n_kv_heads % n_ranks) == 0u) {
+        return {true, 1u, {}};
+    }
+    if ((n_ranks % n_kv_heads) == 0u) {
+        return {true, n_ranks / n_kv_heads, {}};
+    }
+    return {false, 1u,
+            "GQA n_heads=" + std::to_string(n_heads) + ", n_kv_heads=" +
+                std::to_string(n_kv_heads) + " cannot map uniformly to TP n_ranks=" +
+                std::to_string(n_ranks) + " without breaking global Q->KV head pairing"};
+}
+
 std::optional<uint32_t> parse_blk_layer_index(const char* name) {
     if (!name || std::strncmp(name, "blk.", 4) != 0) return std::nullopt;
     const char* p = name + 4;

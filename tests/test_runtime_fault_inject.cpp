@@ -70,6 +70,8 @@ struct Driver {
     bool allow_flush_inv = false;
     bool allow_memset = false;
     int fail_dma_dev = -1;
+    uint32_t fail_sync_dev_mask = 0;
+    uint32_t fail_request_dev_mask = 0;
     unsigned max_live_allocs = 0;         // 0 = unlimited; >0 simulates PCIe bmsophon EMFILE fd cap
     size_t max_single_alloc_bytes = 0;    // 0 = unlimited; >0 simulates tight free DDR cap
     unsigned sync_before_memset_count = 0;
@@ -122,6 +124,9 @@ bm_status_t bm_dev_request(bm_handle_t* h, int devid) {
     if (driver.multi_ctx) {
         std::lock_guard<std::mutex> lk(g_multi_mu);
         if (devid < 0 || devid >= 4) return BM_ERR_FAILURE;
+        if ((driver.fail_request_dev_mask & (1u << static_cast<unsigned>(devid))) != 0u) {
+            return BM_ERR_FAILURE;
+        }
         driver.check(!driver.multi_live[static_cast<size_t>(devid)]);
         driver.multi_live[static_cast<size_t>(devid)] = true;
         driver.multi_contexts[static_cast<size_t>(devid)].dev_id = devid;
@@ -181,12 +186,15 @@ bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, u
         if (driver.max_single_alloc_bytes > 0u && static_cast<size_t>(size) > driver.max_single_alloc_bytes) {
             return BM_ERR_FAILURE;
         }
+        const size_t saved_fault = test_fw::fail_after;
+        test_fw::fail_after = 0;
         const unsigned id = ++driver.allocations;
         const size_t sz = static_cast<size_t>(size);
         const uint64_t base = driver.next_multi_addr;
         driver.next_multi_addr += ((sz + 4095u) & ~static_cast<size_t>(4095u));
         driver.multi_mem[id].assign(sz, 0);
         driver.multi_addr[id] = base;
+        test_fw::fail_after = saved_fault;
         mem->opaque[0] = id;
         mem->opaque[1] = base;
         return BM_SUCCESS;
@@ -259,7 +267,12 @@ bm_status_t bm_thread_sync_from_core(bm_handle_t h, int) {
     if (driver.multi_ctx) {
         std::lock_guard<std::mutex> lk(g_multi_mu);
         ++driver.sync_calls;
-        return driver.fail == Fault::sync ? BM_ERR_FAILURE : BM_SUCCESS;
+        if (driver.fail == Fault::sync) return BM_ERR_FAILURE;
+        if (h && h->dev_id >= 0 && h->dev_id < 32 &&
+            (driver.fail_sync_dev_mask & (1u << static_cast<unsigned>(h->dev_id))) != 0u) {
+            return BM_ERR_FAILURE;
+        }
+        return BM_SUCCESS;
     }
     ++driver.sync_calls;
     return driver.fail == Fault::sync ? BM_ERR_FAILURE : BM_SUCCESS;
@@ -1716,6 +1729,233 @@ TEST_CASE(pcie_ion_slab_concurrent_alloc_release_tsan_safe) {
         ASSERT_EQ(driver.multi_mem.size(), 0u);
     }
     driver.verify();
+}
+
+TEST_CASE(async_sync_failure_blocks_zero_and_quarantines_ion_slice) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_dma = true;
+    driver.allow_memset = true;
+    driver.allow_launch = true;
+    driver.dev_count = 1;
+    driver.dev_soc_mode = {0, 0, 0, 0};
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        auto buf = rt.alloc_ion(4096);
+        std::vector<uint8_t> pat(4096, 0xA5);
+        buf.upload(pat.data(), pat.size(), 0);
+        const uint64_t addr0 = buf.device_addr();
+
+        cv84x6::MultiFullnetRequest req;
+        req.num_cores = 4;
+        for (uint32_t c = 0; c < 4; ++c) {
+            req.bdc_cmd_addrs[c] = 0x10000ULL + c * 4096ULL;
+            req.gdma_cmd_addrs[c] = 0x20000ULL + c * 4096ULL;
+            req.cmd_groups[c].push_back({1, 1, 128, 128});
+        }
+
+        // 1. Sync failure before zero_range must throw without zeroing or clearing inflight
+        driver.fail = Fault::sync;
+        rt.launch_async(req);
+        bool threw = false;
+        try {
+            buf.zero_range(0, 4096);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        ASSERT_TRUE(threw);
+        ASSERT_EQ(driver.memset_calls, 0u);
+        ASSERT_TRUE(rt.has_inflight());
+        std::vector<uint8_t> readback(4096, 0);
+        buf.download(readback.data(), readback.size(), 0);
+        ASSERT_EQ(readback[0], 0xA5u);
+
+        // 2. Destroying IonBuffer while sync fails must quarantine (no throw, no address reuse)
+        buf = cv84x6::IonBuffer{};
+        ASSERT_TRUE(rt.has_inflight());
+        auto next_buf = rt.alloc_ion(4096);
+        ASSERT_TRUE(next_buf.device_addr() != addr0);
+
+        // 3. Subsequent successful sync drains inflight and reclaims quarantined slices
+        driver.fail = Fault::none;
+        const unsigned syncs_before = driver.sync_calls;
+        rt.sync();
+        ASSERT_TRUE(driver.sync_calls > syncs_before);
+        ASSERT_TRUE(!rt.has_inflight());
+
+        // 4. Success path does not issue redundant extra sync when idle
+        const unsigned idle_syncs = driver.sync_calls;
+        next_buf.zero_range(0, 4096);
+        ASSERT_EQ(driver.sync_calls, idle_syncs);
+    }
+    driver.verify();
+}
+
+TEST_CASE(physical_device_id_mapping_with_gaps_and_order) {
+    // 1. Pure selection helpers with physical device ID gaps
+    auto make_dev = [](int id) {
+        cv84x6::DeviceInfo d;
+        d.dev_id = id;
+        return d;
+    };
+    const std::vector<cv84x6::DeviceInfo> no_zero = {make_dev(1), make_dev(2), make_dev(3)};
+    const std::vector<cv84x6::DeviceInfo> mid_gap = {make_dev(0), make_dev(2), make_dev(3)};
+
+    // Default returns all detected indices in order (first entry has physical dev_id=1)
+    auto def_nz = cv84x6::select_device_indices(no_zero, std::nullopt);
+    ASSERT_EQ(def_nz.size(), 3u);
+    ASSERT_EQ(no_zero[def_nz[0]].dev_id, 1);
+
+    // Explicit existing physical ID works; missing physical ID throws std::invalid_argument
+    auto pick_1 = cv84x6::select_device_indices(no_zero, 1);
+    ASSERT_EQ(pick_1.size(), 1u);
+    ASSERT_EQ(no_zero[pick_1[0]].dev_id, 1);
+    auto pick_last = cv84x6::select_device_indices(mid_gap, 3);
+    ASSERT_EQ(pick_last.size(), 1u);
+    ASSERT_EQ(mid_gap[pick_last[0]].dev_id, 3);
+    bool missing_threw = false;
+    try {
+        (void)cv84x6::select_device_indices(no_zero, 0);
+    } catch (const std::invalid_argument&) {
+        missing_threw = true;
+    }
+    ASSERT_TRUE(missing_threw);
+
+    // Multi-device selection preserves explicit order (e.g. reverse PP) and rejects gaps
+    auto rev = cv84x6::select_multi_device_indices(no_zero, std::string("3,2"));
+    ASSERT_EQ(rev.size(), 2u);
+    ASSERT_EQ(no_zero[rev[0]].dev_id, 3);
+    ASSERT_EQ(no_zero[rev[1]].dev_id, 2);
+
+    auto hole_tp = cv84x6::select_multi_device_indices(no_zero, std::string("1,2"));
+    ASSERT_EQ(hole_tp.size(), 2u);
+    ASSERT_EQ(no_zero[hole_tp[0]].dev_id, 1);
+    ASSERT_EQ(no_zero[hole_tp[1]].dev_id, 2);
+
+    bool mid_missing_threw = false;
+    try {
+        (void)cv84x6::select_multi_device_indices(mid_gap, std::string("0,1"));
+    } catch (const std::invalid_argument&) {
+        mid_missing_threw = true;
+    }
+    ASSERT_TRUE(mid_missing_threw);
+
+    // 2. enumerate_devices() skips unavailable device 0 while keeping true physical dev_ids
+    driver = {};
+    driver.multi_ctx = true;
+    driver.dev_count = 4;
+    driver.dev_soc_mode = {0, 0, 0, 0};
+    driver.fail_request_dev_mask = (1u << 0u);
+    auto detected = cv84x6::enumerate_devices();
+    ASSERT_EQ(detected.size(), 3u);
+    ASSERT_EQ(detected[0].dev_id, 1);
+    ASSERT_EQ(detected[1].dev_id, 2);
+    ASSERT_EQ(detected[2].dev_id, 3);
+    driver.verify();
+}
+
+TEST_CASE(multidevice_group_dual_sync_failure_drains_all_and_noexcept) {
+    for (uint32_t mask : {1u, 2u, 3u}) {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.allow_dma = true;
+        driver.allow_launch = true;
+        driver.dev_count = 2;
+        driver.dev_soc_mode = {0, 0, 0, 0};
+        {
+            cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 4});
+            cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 4});
+            cv84x6::MultiDeviceGroup group({&rt0, &rt1}, /*enable_c2c=*/false);
+            cv84x6::MultiFullnetRequest req;
+            req.num_cores = 4;
+            for (uint32_t c = 0; c < 4; ++c) {
+                req.bdc_cmd_addrs[c] = 0x10000ULL + c * 4096ULL;
+                req.gdma_cmd_addrs[c] = 0x20000ULL + c * 4096ULL;
+                req.cmd_groups[c].push_back({1, 1, 128, 128});
+            }
+
+            // 1. sync_all() drains both ranks, throws first error, and marks group faulted
+            driver.fail_sync_dev_mask = mask;
+            rt0.launch_async(req);
+            rt1.launch_async(req);
+            const unsigned syncs_before = driver.sync_calls;
+            bool threw = false;
+            try {
+                group.sync_all();
+            } catch (const std::runtime_error&) {
+                threw = true;
+            }
+            ASSERT_TRUE(threw);
+            ASSERT_TRUE(group.faulted());
+            // Both ranks must have been polled even when rank 0 failed first
+            ASSERT_TRUE(driver.sync_calls >= syncs_before + 2u);
+
+            // 2. sync_all_noexcept() never throws even when both ranks still fail
+            std::string err;
+            const bool ok_fail = group.sync_all_noexcept(&err);
+            ASSERT_TRUE(!ok_fail);
+            ASSERT_TRUE(!err.empty());
+            ASSERT_TRUE(group.faulted());
+
+            // 3. Clearing fault injection allows sync_all_noexcept() to succeed
+            driver.fail_sync_dev_mask = 0;
+            err.clear();
+            const bool ok_rec = group.sync_all_noexcept(&err);
+            ASSERT_TRUE(ok_rec);
+            ASSERT_TRUE(err.empty());
+            ASSERT_TRUE(!rt0.has_inflight());
+            ASSERT_TRUE(!rt1.has_inflight());
+        }
+        driver.verify();
+    }
+}
+
+TEST_CASE(pcie_slab_host_oom_zero_leak_and_noexcept_release) {
+    // 1. Inject std::bad_alloc at each heap allocation point during slab creation
+    for (size_t fail_at = 1; fail_at <= 8; ++fail_at) {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.allow_dma = true;
+        driver.dev_count = 1;
+        driver.dev_soc_mode = {0, 0, 0, 0};
+        {
+            cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+            bool caught_bad_alloc = false;
+            try {
+                test_fw::AllocationFault fault(fail_at);
+                auto buf = rt.alloc_ion(4096);
+                (void)buf;
+            } catch (const std::bad_alloc&) {
+                caught_bad_alloc = true;
+            }
+            // Regardless of whether allocation succeeded or threw bad_alloc, zero ION leaks
+            (void)caught_bad_alloc;
+        }
+        driver.verify();
+    }
+
+    // 2. Inject std::bad_alloc during IonBuffer release/return to slab -> must never terminate
+    {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.allow_dma = true;
+        driver.dev_count = 1;
+        driver.dev_soc_mode = {0, 0, 0, 0};
+        {
+            cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+            auto a = rt.alloc_ion(4096);
+            auto b = rt.alloc_ion(4096);
+            auto c = rt.alloc_ion(4096);
+            // Release middle slice under immediate OOM (creates split free interval without allocating)
+            {
+                test_fw::AllocationFault fault(1);
+                b = cv84x6::IonBuffer{};
+                a = cv84x6::IonBuffer{};
+                c = cv84x6::IonBuffer{};
+            }
+        }
+        driver.verify();
+    }
 }
 
 int main() { return test_fw::run_all("runtime fault injection"); }

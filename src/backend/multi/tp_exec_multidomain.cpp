@@ -44,7 +44,8 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                                                bool use_c2c,
                                                size_t n_ranks,
                                                uint32_t rank,
-                                               C2cTopologyKind c2c_topo) {
+                                               C2cTopologyKind c2c_topo,
+                                               const std::vector<bool>& ffn_replicated) {
     const auto& sg = md.g;
     BufferContext* wbuf = md.wbuf0;
     TpDenseRankPlan plan;
@@ -324,6 +325,7 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
         for (size_t i = 0; i < n_layers; ++i) {
             TransformerLayerConfig tcfg = make_layer_cfg(i);
             const bool is_first_in_seg = (seg_layers == 0u);
+            const bool ffn_rep = (i < ffn_replicated.size() && ffn_replicated[i]);
             tcfg.skip_start_barrier = (!is_first_in_seg) || (i == 0u && do_embd_norm);
             tcfg.fuse_input_res_norm = (i > 0u);
             if (ffn_only) {
@@ -333,10 +335,12 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                 tcfg.defer_ffn_post_norm = tcfg.has_ffn_post_norm;
                 emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
                 emit_transformer_ffn_4core(cmd, tcfg, msg);
-                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
-                                              plan.neuron_layout.proj_tmp,
-                                              plan.neuron_layout.proj_tmp,
-                                              ar_elems, msg, c2c_seq);
+                if (!ffn_rep) {
+                    emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                                  plan.neuron_layout.proj_tmp,
+                                                  plan.neuron_layout.proj_tmp,
+                                                  ar_elems, msg, c2c_seq);
+                }
                 emit_post_ar_ffn_norm(tcfg);
             } else {
                 TransformerLayerConfig acfg = tcfg;
@@ -353,10 +357,12 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
                 fcfg.skip_end_residual = true;
                 fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
                 emit_transformer_ffn_4core(cmd, fcfg, msg);
-                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
-                                              plan.neuron_layout.proj_tmp,
-                                              plan.neuron_layout.proj_tmp,
-                                              ar_elems, msg, c2c_seq);
+                if (!ffn_rep) {
+                    emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                                  plan.neuron_layout.proj_tmp,
+                                                  plan.neuron_layout.proj_tmp,
+                                                  ar_elems, msg, c2c_seq);
+                }
                 emit_post_ar_ffn_norm(fcfg);
             }
             ++seg_layers;
@@ -607,6 +613,12 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
         plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
     }
 
+    std::vector<bool> ffn_replicated(n_layers, false);
+    for (size_t i = 0; i < n_layers; ++i) {
+        ffn_replicated[i] =
+            (g.layers[i].w_down && md0.g.layers[i].w_down &&
+             md0.g.layers[i].w_down->ne[0] == g.layers[i].w_down->ne[0]);
+    }
     auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
         group.parallel_run([&](size_t r) {
             MultiDomainPlanReq mreq;
@@ -624,7 +636,8 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
             built[r] = build_tp_multidomain_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r]->rt, *rs[r],
                                                       mreq, ffn_only, use_c2c, n_ranks,
                                                       static_cast<uint32_t>(r),
-                                                      group.c2c_status().topology_kind);
+                                                      group.c2c_status().topology_kind,
+                                                      ffn_replicated);
         });
     });
 
@@ -738,13 +751,16 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
             rs[r]->rt->launch_async(req);
             ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
         }
-        for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+        group.sync_all();
         if (prof) {
             cache.prof.dec_npu_attn_us += us_since(t0);
             t0 = std::chrono::steady_clock::now();
         }
 
-        allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+        const bool ffn_rep = ffn_replicated[i];
+        if (!ffn_only || !ffn_rep) {
+            allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+        }
         if (prof) {
             if (ffn_only) cache.prof.dec_ar_ffn_us += us_since(t0);
             else {
@@ -761,12 +777,14 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
                 rs[r]->rt->launch_async(req);
                 ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
             }
-            for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+            group.sync_all();
             if (prof) {
                 cache.prof.dec_npu_ffn_us += us_since(t0);
                 t0 = std::chrono::steady_clock::now();
             }
-            allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+            if (!ffn_rep) {
+                allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+            }
             if (prof) cache.prof.dec_ar_ffn_us += us_since(t0);
         }
     }
@@ -782,7 +800,7 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
             rs[r]->rt->launch_async(req);
             ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
         }
-        for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+        group.sync_all();
         if (prof) {
             cache.prof.dec_npu_head_us += us_since(th0);
             th0 = std::chrono::steady_clock::now();
@@ -925,6 +943,12 @@ ggml_status execute_tp_multidomain_prefill(TpMdExecContext& exec) {
         std::vector<TpDenseRankPlan> temp_plans;
         std::vector<TpDenseRankPlan>* plans = nullptr;
         const bool use_cache = (all_single_contig && cur_tps == chunk_cap);
+        std::vector<bool> ffn_replicated(n_layers, false);
+        for (size_t i = 0; i < n_layers; ++i) {
+            ffn_replicated[i] =
+                (g.layers[i].w_down && md0.g.layers[i].w_down &&
+                 md0.g.layers[i].w_down->ne[0] == g.layers[i].w_down->ne[0]);
+        }
         auto build_chunk_plan = [&](size_t r) {
             MultiDomainPlanReq mreq;
             mreq.layer_begin = 0;
@@ -942,7 +966,8 @@ ggml_status execute_tp_multidomain_prefill(TpMdExecContext& exec) {
             return build_tp_multidomain_rank_plan(*ctx.multi_sub_ctxs[r], *rs[r]->rt, *rs[r],
                                                   mreq, ffn_only, use_c2c_pp, n_ranks,
                                                   static_cast<uint32_t>(r),
-                                                  group.c2c_status().topology_kind);
+                                                  group.c2c_status().topology_kind,
+                                                  ffn_replicated);
         };
         if (use_cache) {
             plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
@@ -1050,7 +1075,7 @@ ggml_status execute_tp_multidomain_prefill(TpMdExecContext& exec) {
                     rs[r]->rt->launch_async(req);
                     ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
                 }
-                for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
+                group.sync_all();
             }
         } else {
             std::vector<IonBuffer*> ar_bufs(n_ranks);
@@ -1058,14 +1083,17 @@ ggml_status execute_tp_multidomain_prefill(TpMdExecContext& exec) {
             const size_t proj_off = static_cast<size_t>((*plans)[0].neuron_layout.proj_tmp);
             const size_t ar_elems = static_cast<size_t>(cur_M) * g.hidden_size;
             for (size_t i = 0; i < n_layers; ++i) {
+                const bool ffn_rep = ffn_replicated[i];
                 for (size_t r = 0; r < n_ranks; ++r) {
                     MultiFullnetRequest req = make_md_pp_req(r);
                     (*plans)[r].attn_cmds[i].fill_request(req);
                     rs[r]->rt->launch_async(req);
                     ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
                 }
-                for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
-                allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+                group.sync_all();
+                if (!ffn_only || !ffn_rep) {
+                    allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+                }
                 if (!ffn_only) {
                     for (size_t r = 0; r < n_ranks; ++r) {
                         MultiFullnetRequest req;
@@ -1075,8 +1103,10 @@ ggml_status execute_tp_multidomain_prefill(TpMdExecContext& exec) {
                         rs[r]->rt->launch_async(req);
                         ctx.multi_sub_ctxs[r]->stats.multi_fullnet_launches++;
                     }
-                    for (size_t r = 0; r < n_ranks; ++r) rs[r]->rt->sync();
-                    allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+                    group.sync_all();
+                    if (!ffn_rep) {
+                        allreduce_same_off(ctx.multi_link, ar_bufs, proj_off, ar_elems);
+                    }
                 }
             }
         }

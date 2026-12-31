@@ -35,7 +35,20 @@ struct DeviceContext {
     std::vector<DeviceMode> multi_dev_modes;
     std::vector<std::unique_ptr<DeviceContext>> multi_sub_devs;
     std::vector<size_t> pp_stage_counts;
+    struct TpLayerShardMeta {
+        bool is_gdn = false;
+        bool attn_sharded = false;
+        bool kv_unshardable = false;
+        uint32_t kv_group_rep = 1;
+        uint32_t global_n_heads = 0;
+        uint32_t global_n_kv_heads = 0;
+        uint32_t head_dim = 0;
+        bool ffn_replicated = false;
+        bool moe_replicated = false;
+        bool shexp_replicated = false;
+    };
     std::unordered_map<uint32_t, uint32_t> tp_kv_group_rep;
+    std::unordered_map<uint32_t, TpLayerShardMeta> tp_layer_meta;
 #ifdef CV84X6_ENABLE_BMLIB
     std::unique_ptr<BareRuntime> rt;
     std::unique_ptr<MultiDeviceGroup> multi_group;

@@ -1474,6 +1474,56 @@ TEST_CASE(timing_dual_pcie_sw_scaling_and_quad_sw_report) {
     }
 }
 
+TEST_CASE(timing_pcie_switch_override_sensitivity_and_quad_small_nopp) {
+    auto p = load_default_profile(SimTopoKind::DualPcieSw);
+    const auto cfg = build_topology_config(SimTopoKind::DualPcieSw);
+    auto cdma_us = [&](const SimHwProfile& prof, size_t bytes, bool reduce) {
+        SimTimingEngine eng(prof, cfg);
+        SimDecodedCdma send{}, recv{};
+        send.kind = SimCdmaKind::Send;
+        recv.kind = SimCdmaKind::Recv;
+        send.send.src_data_format = recv.recv.dst_data_format = DmaFormat::Bf16;
+        send.send.n_elems = recv.recv.n_elems = static_cast<uint32_t>(bytes / 2u);
+        recv.recv.reduce_op = reduce ? CdmaReduceOp::Add : CdmaReduceOp::Nop;
+        auto r = eng.simulate_multi_chip_launch(2u, 4u, {{}, {}}, {{}, {}}, {{send, recv}, {send, recv}});
+        ASSERT_TRUE(r.valid);
+        return 1000.0 * r.interconnect_ms;
+    };
+
+    const double base_sr = cdma_us(p, 1u << 20, false);
+    const double base_ar = cdma_us(p, 1u << 20, true);
+
+    // Bandwidth and C2C latency overrides must visibly scale 1 MiB Switch SR/AR latency
+    auto p_bw = p;
+    ASSERT_TRUE(apply_profile_overrides(
+        R"({"pcie_sw_ep_bw_gbps":1.0,"pcie_sw_fabric_bw_gbps":2.0,"c2c_bw_gbps":1.0,"c2c_lat_us":9.0})", p_bw));
+    const double bw_sr = cdma_us(p_bw, 1u << 20, false);
+    const double bw_ar = cdma_us(p_bw, 1u << 20, true);
+    ASSERT_TRUE(bw_sr > base_sr * 4.0);
+    ASSERT_TRUE(bw_ar > base_ar * 4.0);
+
+    // Explicit pcie_sw_hop_lat_us override (+1.0 us) must shift 1 MiB SR/AR by +1.0 us
+    auto p_lat = p;
+    ASSERT_TRUE(apply_profile_overrides(R"({"pcie_sw_hop_lat_us":1.55})", p_lat));
+    ASSERT_NEAR(cdma_us(p_lat, 1u << 20, false) - base_sr, 1.0, 0.05);
+    ASSERT_NEAR(cdma_us(p_lat, 1u << 20, true) - base_ar, 1.0, 0.05);
+
+    // Quad Switch small-packet (<= 32 KiB) must respect pingpong=false (use nopp curve, not pp curve)
+    const auto q = load_default_profile(SimTopoKind::QuadPcieSw);
+    const auto& ic = q.hw.interconnect;
+    for (size_t n : {size_t(16384), size_t(32768)}) {
+        const double pp = ic.estimate_c2c_allreduce_us(n, true);
+        const double nopp = ic.estimate_c2c_allreduce_us(n, false);
+        const double exp_pp = 2.0 * InterconnectProfile::interp_curve_us(ic.c2c_sw_ar_pp_us, n);
+        const double exp_nopp = 2.0 * InterconnectProfile::interp_curve_us(ic.c2c_sw_ar_nopp_us, n);
+        ASSERT_NEAR(pp, exp_pp, 1e-4);
+        ASSERT_NEAR(nopp, exp_nopp, 1e-4);
+        ASSERT_TRUE(nopp > pp);
+    }
+    // Large packet (> 32 KiB) uses 3-step Ring formula with nopp > pp
+    ASSERT_TRUE(ic.estimate_c2c_allreduce_us(32772u, false) > ic.estimate_c2c_allreduce_us(32772u, true));
+}
+
 } // namespace
 
 int main() {

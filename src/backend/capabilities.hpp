@@ -19,6 +19,7 @@ bool readable_quant(const ggml_tensor* t);
 bool supports_indexer(const ggml_tensor* dst);
 bool supports_bilinear(const ggml_tensor* dst);
 bool supports_rope(const ggml_tensor* dst);
+bool supports_attention_fallback_shape(const ggml_tensor* dst);
 bool supports_attention(const ggml_tensor* dst);
 bool supports_gdn(const ggml_tensor* dst);
 

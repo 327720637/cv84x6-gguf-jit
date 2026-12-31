@@ -47,7 +47,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm, BufferContext* wbuf0, HcMixConf
     BufferContext* tb = nullptr;
     RepackedTensorInfo mi;
     if (!resolve_weight_meta(hm.w_up, tb, mi)) {
-        throw std::runtime_error("cv84x6-qwen4: missing hc_up repacked meta");
+        throw std::runtime_error("cv84x6-hc: missing hc_up repacked meta");
     }
     cfg.up_bits = mi.weight_bits;
     cfg.up_sym_zp = mi.sym_zp_bf16;
@@ -57,7 +57,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm, BufferContext* wbuf0, HcMixConf
 
     if (hm.w_down_inject != nullptr) {
         if (!resolve_weight_meta(hm.w_down_inject, tb, mi)) {
-            throw std::runtime_error("cv84x6-qwen4: missing hc_down_inject repacked meta");
+            throw std::runtime_error("cv84x6-hc: missing hc_down_inject repacked meta");
         }
         const uint64_t K = mi.K;
         const uint64_t row_w_bytes = (mi.weight_bits == 8u) ? K : (K / 2u);
@@ -76,7 +76,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm, BufferContext* wbuf0, HcMixConf
         cfg.offset_q_inject = mi.q_offset + static_cast<uint64_t>(hm.hc_low_rank) * row_q_bytes;
     } else {
         if (!resolve_weight_meta(hm.w_down, tb, mi)) {
-            throw std::runtime_error("cv84x6-qwen4: missing hc_down repacked meta");
+            throw std::runtime_error("cv84x6-hc: missing hc_down repacked meta");
         }
         cfg.down_bits = mi.weight_bits;
         cfg.down_sym_zp = mi.sym_zp_bf16;
@@ -85,7 +85,7 @@ void bind_hc_mix_weights(const MatchedHcMix& hm, BufferContext* wbuf0, HcMixConf
         cfg.offset_q_down = mi.q_offset;
         if (cfg.has_inject) {
             if (!resolve_weight_meta(hm.w_inject, tb, mi)) {
-                throw std::runtime_error("cv84x6-qwen4: missing hc_inject repacked meta");
+                throw std::runtime_error("cv84x6-hc: missing hc_inject repacked meta");
             }
             cfg.inject_bits = mi.weight_bits;
             cfg.inject_sym_zp = mi.sym_zp_bf16;
@@ -127,7 +127,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l
 
         if (l.gdn_wqkv_z != nullptr) {
             if (!resolve_weight_meta(l.gdn_wqkv_z, tb, mi)) {
-                throw std::runtime_error("cv84x6-qwen4: missing gdn_wqkv_z meta");
+                throw std::runtime_error("cv84x6-hc: missing gdn_wqkv_z meta");
             }
             const uint64_t row_w = (mi.weight_bits == 8u) ? mi.K : (mi.K / 2u);
             const uint64_t row_w_hi = (mi.weight_bits == 5u) ? (mi.K / 8u) : ((mi.weight_bits == 6u) ? (mi.K / 4u) : 0ULL);
@@ -156,7 +156,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l
             mm.projs.push_back(pz);
         } else {
             if (!resolve_weight_meta(l.gdn_wqkv, tb, mi)) {
-                throw std::runtime_error("cv84x6-qwen4: missing gdn_wqkv meta");
+                throw std::runtime_error("cv84x6-hc: missing gdn_wqkv meta");
             }
             Dq2MultiProjSpec pqkv;
             pqkv.N = conv_dim;
@@ -172,7 +172,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l
             mm.projs.push_back(pqkv);
 
             if (!resolve_weight_meta(l.gdn_wz, tb, mi)) {
-                throw std::runtime_error("cv84x6-qwen4: missing gdn_wz meta");
+                throw std::runtime_error("cv84x6-hc: missing gdn_wz meta");
             }
             Dq2MultiProjSpec pz;
             pz.N = val_dim;
@@ -190,7 +190,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l
 
         if (l.gdn_wbeta_alpha != nullptr) {
             if (!resolve_weight_meta(l.gdn_wbeta_alpha, tb, mi)) {
-                throw std::runtime_error("cv84x6-qwen4: missing gdn_wbeta_alpha meta");
+                throw std::runtime_error("cv84x6-hc: missing gdn_wbeta_alpha meta");
             }
             const uint64_t row_w = (mi.weight_bits == 8u) ? mi.K : (mi.K / 2u);
             const uint64_t row_w_hi = (mi.weight_bits == 5u) ? (mi.K / 8u) : ((mi.weight_bits == 6u) ? (mi.K / 4u) : 0ULL);
@@ -316,7 +316,7 @@ void emit_qwen4_gdn_attn_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer& l
     // 3. ssm_out projection -> nlayout.hidden
     {
         if (!resolve_weight_meta(l.gdn_wout, tb, mi)) {
-            throw std::runtime_error("cv84x6-qwen4: missing gdn_wout meta");
+            throw std::runtime_error("cv84x6-hc: missing gdn_wout meta");
         }
         Dq2MatMulConfig mo;
         mo.M = M;
@@ -347,7 +347,7 @@ void emit_qwen4_fa_qkv_proj_4core(MultiCoreCmdBuffer& cmd, const MatchedLlmLayer
     if (!resolve_weight_meta(l.wq, tb, mq) ||
         !resolve_weight_meta(l.wk, tb, mk) ||
         !resolve_weight_meta(l.wv, tb, mv)) {
-        throw std::runtime_error("cv84x6-qwen4: missing FA Q/K/V meta");
+        throw std::runtime_error("cv84x6-hc: missing FA Q/K/V meta");
     }
     Dq2MultiMatMulConfig mm;
     mm.M = M;
@@ -396,7 +396,7 @@ void emit_qwen4_post_attn_to_router_4core(MultiCoreCmdBuffer& cmd, const Matched
         BufferContext* tb = nullptr;
         RepackedTensorInfo mo;
         if (!resolve_weight_meta(l.wo, tb, mo)) {
-            throw std::runtime_error("cv84x6-qwen4: missing FA wo meta");
+            throw std::runtime_error("cv84x6-hc: missing FA wo meta");
         }
         Dq2MatMulConfig oc;
         oc.M = M;

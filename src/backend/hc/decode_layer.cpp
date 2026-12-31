@@ -68,7 +68,7 @@ void HcRequest::emit_layer_attn_stage(const HcDecodeConfig& opts, const std::vec
                     RepackedTensorInfo mq, mk;
                     if (!resolve_weight_meta(l.qsa.index_q_proj, tb, mq) ||
                         !resolve_weight_meta(l.qsa.index_k_proj, tb, mk)) {
-                        throw std::runtime_error("cv84x6-qwen4: missing indexer q/k proj meta");
+                        throw std::runtime_error("cv84x6-hc: missing indexer q/k proj meta");
                     }
                     qc.q_bits = mq.weight_bits;
                     qc.q_sym_zp = mq.sym_zp_bf16;
@@ -105,7 +105,7 @@ void HcRequest::emit_layer_attn_stage(const HcDecodeConfig& opts, const std::vec
                 BufferContext* tb = nullptr;
                 RepackedTensorInfo mk_m;
                 if (!resolve_weight_meta(l.qsa.index_k_proj, tb, mk_m)) {
-                    throw std::runtime_error("cv84x6-qwen4: missing indexer k_proj meta");
+                    throw std::runtime_error("cv84x6-hc: missing indexer k_proj meta");
                 }
                 Dq2MatMulConfig mk;
                 mk.M = M;
@@ -356,7 +356,7 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
                 RepackedTensorInfo mk, mv;
                 if (!resolve_weight_meta(ple.ple_key, tb, mk) ||
                     !resolve_weight_meta(ple.ple_value, tb, mv)) {
-                    throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
+                    throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
                 }
                 pc.key_bits = mk.weight_bits;
                 pc.key_sym_zp = mk.sym_zp_bf16;
@@ -465,7 +465,7 @@ void HcRequest::build_step(const HcDecodeConfig& opts, HcStages& parts, CachedMo
         BufferContext* hb = nullptr;
         RepackedTensorInfo hmeta;
         if (!resolve_weight_meta(g.lm_head_w, hb, hmeta)) {
-            throw std::runtime_error("cv84x6-qwen4: missing lm_head meta");
+            throw std::runtime_error("cv84x6-hc: missing lm_head meta");
         }
         Dq2MatMulConfig lm;
         lm.M = M;

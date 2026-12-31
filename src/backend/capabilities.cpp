@@ -168,7 +168,7 @@ bool supports_rope(const ggml_tensor* dst) {
            (!freq || (freq->type == GGML_TYPE_F32 && ggml_nelements(freq) >= rot / 2));
 }
 
-bool supports_attention(const ggml_tensor* dst) {
+bool supports_attention_fallback_shape(const ggml_tensor* dst) {
     const auto* q = dst->src[0];
     const auto* k = dst->src[1];
     const auto* v = dst->src[2];
@@ -180,7 +180,6 @@ bool supports_attention(const ggml_tensor* dst) {
     if (!q || !k || !v || dst->type != GGML_TYPE_F32 || q->type != GGML_TYPE_F32 ||
         (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_BF16) ||
         (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_BF16)) return false;
-    if (op_param_f32(dst, 1) != 0.0f || op_param_f32(dst, 2) != 0.0f) return false;
     if (sinks && (sinks->type != GGML_TYPE_F32 || !ggml_is_contiguous(sinks) ||
                   !shape_is(sinks, q->ne[2], 1))) return false;
     if ((bias != nullptr) != (bias_idxs != nullptr)) return false;
@@ -200,6 +199,11 @@ bool supports_attention(const ggml_tensor* dst) {
     return batches > 0 && k->ne[0] == q->ne[0] && k->ne[2] > 0 && q->ne[2] % k->ne[2] == 0 &&
            k->ne[3] == (rows ? 1 : batches) && shape_is(v, v->ne[0], k->ne[1], k->ne[2], k->ne[3]) &&
            shape_is(dst, v->ne[0], q->ne[2], q->ne[1], batches);
+}
+
+bool supports_attention(const ggml_tensor* dst) {
+    if (op_param_f32(dst, 1) != 0.0f || op_param_f32(dst, 2) != 0.0f) return false;
+    return supports_attention_fallback_shape(dst);
 }
 
 bool supports_gdn(const ggml_tensor* dst) {

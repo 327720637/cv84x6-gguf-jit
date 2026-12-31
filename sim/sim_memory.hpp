@@ -107,6 +107,11 @@ public:
     bool resolve_slice(uint64_t phys_addr, uint8_t*& out_ptr, uint64_t& out_avail_bytes,
                        const VirtualIonAlloc** out_alloc = nullptr) const;
 
+    // Optional logical sub-allocation slice bounds (used by slab allocators so simulator
+    // bounds checks catch sub-allocation overflows inside a 32 MiB slab chunk).
+    void register_logical_slice(uint64_t phys_addr, uint64_t size_bytes);
+    void unregister_logical_slice(uint64_t phys_addr);
+
     uint32_t total_heaps() const noexcept { return static_cast<uint32_t>(heaps_.size()); }
     bool query_heap_stat(uint32_t heap_id, uint64_t& total_bytes, uint64_t& avail_bytes,
                          uint64_t& used_bytes, uint64_t& start_addr) const;
@@ -126,6 +131,10 @@ private:
     std::vector<VirtualHeapRuntime> heaps_;
     // Ordered by base phys_addr for O(log N) interval lookup via upper_bound.
     std::map<uint64_t, std::unique_ptr<VirtualIonAlloc>> allocs_;
+    // Active logical slices registered within larger slab chunks (base -> size_bytes).
+    std::map<uint64_t, uint64_t> logical_slices_;
+    // Slab chunk base addresses that have registered logical slices.
+    std::unordered_set<uint64_t> slab_chunk_bases_;
     // One entry per successful mapping, including repeated or interior mappings.
     std::unordered_multimap<uintptr_t, uint64_t> vaddr_to_phys_;
 };

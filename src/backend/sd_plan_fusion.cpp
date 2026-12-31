@@ -626,6 +626,13 @@ void SegmentPlanner::match_attention_fused(int i, const ggml_tensor* n) {
     const uint32_t S_kv = static_cast<uint32_t>(n->src[1]->ne[1]);
     const uint32_t H_kv_raw = static_cast<uint32_t>(n->src[1]->ne[2]);
     float raw_scale = op_param_f32(n, 0);
+    const float max_bias = op_param_f32(n, 1);
+    const float logit_softcap = op_param_f32(n, 2);
+    // Reject fusion when unsupported FLASH_ATTN_EXT parameters (ALiBi max_bias or
+    // tanh logit_softcap) are active so execution falls back to exact CPU semantics.
+    if (max_bias != 0.0f || logit_softcap != 0.0f) {
+        return;
+    }
     if (raw_scale == 0.0f) raw_scale = 1.0f / std::sqrt(static_cast<float>(D));
 
     // Helper: trace a Q/K/V branch backwards through optional CPY/RESHAPE/SCALE/PE-RoPE/PERMUTE/QK-Norm/QKV-VIEW

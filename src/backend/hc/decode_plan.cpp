@@ -113,7 +113,7 @@ CachedMoeDecodePlan* HcRequest::decode_plan(uint64_t plan_key, const HcDecodeCon
                     RepackedTensorInfo mk, mv;
                     if (!resolve_weight_meta(ple.ple_key, tb, mk) ||
                         !resolve_weight_meta(ple.ple_value, tb, mv)) {
-                        throw std::runtime_error("cv84x6-qwen4: missing ple_key/ple_value meta");
+                        throw std::runtime_error("cv84x6-hc: missing ple_key/ple_value meta");
                     }
                     pc.key_bits = mk.weight_bits;
                     pc.key_sym_zp = mk.sym_zp_bf16;

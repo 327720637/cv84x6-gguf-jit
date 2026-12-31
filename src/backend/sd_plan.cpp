@@ -4551,6 +4551,11 @@ bool plan_diffusion_2d_segments(ggml_cgraph* cgraph, std::vector<SdGraphSegment>
         h = plan_hash_mix(h, static_cast<uint64_t>(static_cast<uint32_t>(ns.src_ref[0])) ^
                                  (static_cast<uint64_t>(static_cast<uint32_t>(ns.src_ref[1])) << 32));
         h = plan_hash_mix(h, static_cast<uint64_t>(ns.rel_data_off) ^ (static_cast<uint64_t>(ns.buf_id) << 48));
+        for (size_t w = 0; w + 1u < (GGML_MAX_OP_PARAMS / sizeof(int32_t)); w += 2u) {
+            const uint64_t pair = (static_cast<uint64_t>(static_cast<uint32_t>(ns.op_params[w])) << 32) |
+                                  static_cast<uint32_t>(ns.op_params[w + 1u]);
+            if (pair != 0ULL) h = plan_hash_mix(h, pair ^ (static_cast<uint64_t>(w) << 56));
+        }
     }
     h = plan_hash_mix(h, static_cast<uint64_t>(leaf_sigs.size()));
     for (const auto& ls : leaf_sigs) {

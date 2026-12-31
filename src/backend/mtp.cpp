@@ -34,7 +34,18 @@ MatchedMtpGraph rank_draft(const MatchedMtpGraph& m, size_t rank) {
     bind(part.eh_proj_w, rank);
     bind(part.eh_proj_b, rank);
     bind(part.shared_head_norm_w, rank);
-    bind(part.tok_embd_weight, rank);
+    if (part.tok_embd_weight && part.tok_embd_weight->buffer) {
+        auto* eb = find_buffer(part.tok_embd_weight->buffer);
+        bool keep_virtual = false;
+        if (eb && eb->multi) {
+            eb->multi->finalize_layout();
+            if (const auto* pl = eb->multi->find_placement(eb->offset_of(part.tok_embd_weight));
+                pl && pl->kind == TensorShardKind::ColSplit) {
+                keep_virtual = true;
+            }
+        }
+        if (!keep_virtual) bind(part.tok_embd_weight, rank);
+    }
     part.h_nextn_src = nextn_store_on_rank_zero(part.h_nextn_src);
     part.h_nextn_dev = nextn_store_on_rank_zero(part.h_nextn_dev);
     bind(part.d2t_tensor, 0);
@@ -380,12 +391,19 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
     const bool fuse_lm_here = (c0 == 0u && cur_M == m.M && single_launch_draft);
     const bool want_c2c_bcast = has_sccl && !host_link && !l.is_moe && cur_M <= 8u &&
                                 !env_flag("CV84X6_NO_C2C_BCAST");
+    const uint64_t raw_kv_write_shift =
+        single_contiguous ? (runs[0].cell_offset * l.head_dim * 2ULL) : 0ULL;
+    const uint64_t kv_write_shift = raw_kv_write_shift & ~255ULL;
+    const uint16_t kv_w_sub256 = static_cast<uint16_t>(raw_kv_write_shift & 255ULL);
 
     uint64_t plan_key = m.structural_hash ^
                         (static_cast<uint64_t>(cur_M) << 32) ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
                         (static_cast<uint64_t>(fuse_lm_here ? 1u : 0u) << 48) ^
                         (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 49);
+    if (single_contiguous && kv_w_sub256 != 0u) {
+        plan_key ^= (static_cast<uint64_t>(kv_w_sub256) * 0xbf58476d1ce4e5b9ULL);
+    }
     if (!single_contiguous) {
         plan_key ^= 0x52554E53ULL;
         for (const auto& r : runs) {
@@ -400,7 +418,8 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
     if (host_link) {
         auto* plans = ensure_tp_cache(ctx).draft_plans.get_or_build(plan_key, ctx.stats, 1u, [&](auto& rank) {
             const auto writes = single_contiguous ? std::vector<KvWriteRun>{} : runs;
-            rank[0].tail = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, writes, &rank[0].before_reduce);
+            rank[0].tail = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, writes, kv_w_sub256,
+                                          &rank[0].before_reduce);
         });
         host_parts = &plans->front().before_reduce;
         plan = &plans->front().tail;
@@ -418,7 +437,7 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
             }
             std::vector<KvWriteRun> empty_runs;
             auto ins = ctx.mtp_plans.emplace(
-                plan_key, build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, empty_runs));
+                plan_key, build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, empty_runs, kv_w_sub256));
             ctx.mtp_lru.push_back(plan_key);
             plan = &ins.first->second;
         }
@@ -429,7 +448,7 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
         } else {
             ctx.stats.plan_cache_misses++;
             std::vector<KvWriteRun> pass_runs = single_contiguous ? std::vector<KvWriteRun>{} : runs;
-            ctx.tail_mtp_plan = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, pass_runs);
+            ctx.tail_mtp_plan = build_mtp_plan(cur_M, kv_bucket, fuse_lm_here, pass_runs, kv_w_sub256);
             ctx.tail_mtp_key = plan_key;
             plan = &ctx.tail_mtp_plan;
         }
@@ -517,8 +536,7 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
     }
 
     // Launch 1 SINGLE 4-core MULTI_FULLNET for the entire MTP step!
-    const uint64_t kv_write_shift =
-        single_contiguous ? (runs[0].cell_offset * l.head_dim * 2ULL) : 0ULL;
+    // kv_write_shift is already aligned down to 256 B; sub-256 B remainder lives in kv_w_sub256.
     const uint64_t kv_w_addr = kv_buf->base_addr + kv_write_shift;
     if (plan->includes_lm_head) fused_lm_ran = true;
 
@@ -648,8 +666,7 @@ void MtpRequest::execute_chunks(MtpRequest* peer, MultiDeviceGroup* group) {
                 auto launch_pair = [&] {
                     rt->launch_async(ctx.launch_req);
                     peer->rt->launch_async(peer->ctx.launch_req);
-                    rt->sync();
-                    peer->rt->sync();
+                    group->sync_all();
                 };
                 if (host_parts->size() != peer->host_parts->size()) {
                     throw std::logic_error("inconsistent draft reduction count");
@@ -672,8 +689,7 @@ void MtpRequest::execute_chunks(MtpRequest* peer, MultiDeviceGroup* group) {
             } else {
                 rt->launch_async(plan->fused_prep);
                 peer->rt->launch_async(other->fused_prep);
-                rt->sync();
-                peer->rt->sync();
+                group->sync_all();
             }
         } else {
             rt->launch_sync(plan->fused_prep);

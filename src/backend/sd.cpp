@@ -161,8 +161,28 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
     std::shared_ptr<SdRuntimeState::CachedGraphPlan> cached_plan;
     {
         std::vector<SdRuntimeState::CachedGraphPlan::NodeSig> sigs;
+        std::vector<SdRuntimeState::CachedGraphPlan::LeafScalarSig> leaf_scalars;
         sigs.resize(static_cast<size_t>(std::max(0, n_nodes)));
         uint64_t sh = hash_mix(0x69A90001ULL, static_cast<uint64_t>(n_nodes));
+        auto record_scalar_leaf = [&](const ggml_tensor* t) {
+            if (!t || t->op != GGML_OP_NONE || t->type != GGML_TYPE_F32 ||
+                ggml_nelements(t) != 1 || !t->data) {
+                return;
+            }
+            for (const auto& existing : leaf_scalars) {
+                if (existing.ptr == t) return;
+            }
+            float fv = 0.0f;
+            if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+                ggml_backend_tensor_get(t, &fv, 0, sizeof(float));
+            } else {
+                std::memcpy(&fv, t->data, sizeof(float));
+            }
+            uint32_t bits = 0;
+            std::memcpy(&bits, &fv, sizeof(bits));
+            leaf_scalars.push_back({t, bits});
+            sh = hash_mix(sh, reinterpret_cast<uintptr_t>(t) ^ (static_cast<uint64_t>(bits) << 1));
+        };
         for (int i = 0; i < n_nodes; ++i) {
             const ggml_tensor* nd = ggml_graph_node(cgraph, i);
             auto& s = sigs[static_cast<size_t>(i)];
@@ -173,7 +193,13 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
             for (int d = 0; d < 4; ++d) {
                 s.ne[d] = nd->ne[d];
                 s.nb[d] = nd->nb[d];
-                s.src[d] = nd->src[d];
+            }
+            for (int k = 0; k < GGML_MAX_SRC; ++k) {
+                s.src[k] = nd->src[k];
+                if (nd->src[k]) {
+                    sh = hash_mix(sh, reinterpret_cast<uintptr_t>(nd->src[k]) ^ static_cast<uint64_t>(k));
+                    record_scalar_leaf(nd->src[k]);
+                }
             }
             s.view_src = nd->view_src;
             s.view_offs = nd->view_offs;
@@ -185,11 +211,17 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
                                   static_cast<uint32_t>(s.flags));
             sh = hash_mix(sh, static_cast<uint64_t>(s.ne[0]) ^ (static_cast<uint64_t>(s.ne[1]) << 17) ^
                                   reinterpret_cast<uintptr_t>(s.data));
+            for (size_t w = 0; w + 1u < SdRuntimeState::CachedGraphPlan::NodeSig::kOpParamsWords; w += 2u) {
+                const uint64_t pair = (static_cast<uint64_t>(static_cast<uint32_t>(s.op_params[w])) << 32) |
+                                      static_cast<uint32_t>(s.op_params[w + 1u]);
+                if (pair != 0ULL) sh = hash_mix(sh, pair ^ (static_cast<uint64_t>(w) << 56));
+            }
         }
         {
             std::lock_guard<std::mutex> lk(st.graph_plan_mutex);
             for (auto it = st.graph_plan_cache.begin(); it != st.graph_plan_cache.end(); ++it) {
-                if ((*it)->sig_hash == sh && (*it)->sigs == sigs) {
+                if ((*it)->sig_hash == sh && (*it)->sigs == sigs &&
+                    (*it)->leaf_scalars == leaf_scalars) {
                     cached_plan = *it;
                     if (it != st.graph_plan_cache.begin()) {
                         st.graph_plan_cache.erase(it);
@@ -203,6 +235,7 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
             auto plan = std::make_shared<SdRuntimeState::CachedGraphPlan>();
             plan->sig_hash = sh;
             plan->sigs = std::move(sigs);
+            plan->leaf_scalars = std::move(leaf_scalars);
             plan->matched = plan_diffusion_2d_segments(cgraph, plan->segs);
             if (plan->matched) {
                 plan->owner.assign(static_cast<size_t>(n_nodes), -1);

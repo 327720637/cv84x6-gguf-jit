@@ -377,6 +377,42 @@ inline std::vector<int> select_device_indices(int total_devices, std::optional<i
     return ids;
 }
 
+inline std::string format_detected_device_ids(const std::vector<DeviceInfo>& detected) {
+    std::string out;
+    for (size_t i = 0; i < detected.size(); ++i) {
+        if (i > 0u) out += ",";
+        out += std::to_string(detected[i].dev_id);
+    }
+    return out;
+}
+
+// Select indices into `detected` by matching physical `DeviceInfo.dev_id` (handles gaps when
+// an earlier physical device failed to open). Throws std::invalid_argument if requested ID is absent.
+inline std::vector<size_t> select_device_indices(const std::vector<DeviceInfo>& detected,
+                                                 std::optional<int> override_id) {
+    if (detected.empty()) {
+        if (override_id.has_value()) {
+            throw std::invalid_argument("CV84X6_DEVICE_ID=" + std::to_string(*override_id) +
+                                        " requested, but no CV84X6 devices detected");
+        }
+        return {};
+    }
+    if (override_id.has_value()) {
+        for (size_t i = 0; i < detected.size(); ++i) {
+            if (detected[i].dev_id == *override_id) {
+                return {i};
+            }
+        }
+        throw std::invalid_argument("CV84X6_DEVICE_ID=" + std::to_string(*override_id) +
+                                    " is unavailable (detected physical device IDs: [" +
+                                    format_detected_device_ids(detected) + "])");
+    }
+    std::vector<size_t> idxs;
+    idxs.reserve(detected.size());
+    for (size_t i = 0; i < detected.size(); ++i) idxs.push_back(i);
+    return idxs;
+}
+
 // Enumerate all physical CV84X6 devices (lightweight probe: no firmware load, no ION allocation).
 std::vector<DeviceInfo> enumerate_devices();
 
@@ -655,18 +691,14 @@ inline MultiChipMode parse_multi_mode_env() {
     return parse_multi_mode(raw);
 }
 
-// Parse comma-separated physical device list (e.g. "0,1" or "0,1,2,3").
-inline std::vector<int> parse_multi_devices(const std::string& raw, int total_devices) {
+// Parse comma-separated physical device IDs without assuming dense [0..N-1] numbering.
+inline std::vector<int> parse_multi_device_ids(const std::string& raw) {
     std::vector<int> ids;
     size_t pos = 0;
     while (pos < raw.size()) {
         size_t comma = raw.find(',', pos);
         if (comma == std::string::npos) comma = raw.size();
         const int id = parse_device_id(raw.substr(pos, comma - pos));
-        if (total_devices <= 0 || id < 0 || id >= total_devices) {
-            throw std::invalid_argument("CV84X6_MULTI_DEVICES id=" + std::to_string(id) +
-                                        " out of range [0.." + std::to_string(std::max(0, total_devices - 1)) + "]");
-        }
         for (int prev : ids) {
             if (prev == id) {
                 throw std::invalid_argument("Duplicate device id in CV84X6_MULTI_DEVICES: " +
@@ -678,6 +710,18 @@ inline std::vector<int> parse_multi_devices(const std::string& raw, int total_de
     }
     if (ids.empty()) {
         throw std::invalid_argument("CV84X6_MULTI_DEVICES cannot be empty");
+    }
+    return ids;
+}
+
+// Parse comma-separated physical device list (e.g. "0,1" or "0,1,2,3").
+inline std::vector<int> parse_multi_devices(const std::string& raw, int total_devices) {
+    std::vector<int> ids = parse_multi_device_ids(raw);
+    for (int id : ids) {
+        if (total_devices <= 0 || id < 0 || id >= total_devices) {
+            throw std::invalid_argument("CV84X6_MULTI_DEVICES id=" + std::to_string(id) +
+                                        " out of range [0.." + std::to_string(std::max(0, total_devices - 1)) + "]");
+        }
     }
     return ids;
 }
@@ -695,35 +739,112 @@ inline std::vector<int> select_multi_device_indices(int total_devices,
     return ids;
 }
 
+// Select indices into `detected` matching physical `DeviceInfo.dev_id`, preserving user order
+// (e.g. reverse PP order "3,2"). Throws std::invalid_argument if any requested physical ID is missing.
+inline std::vector<size_t> select_multi_device_indices(const std::vector<DeviceInfo>& detected,
+                                                       const std::optional<std::string>& multi_devs_raw) {
+    if (!multi_devs_raw.has_value()) {
+        std::vector<size_t> idxs;
+        idxs.reserve(detected.size());
+        for (size_t i = 0; i < detected.size(); ++i) idxs.push_back(i);
+        return idxs;
+    }
+    const std::vector<int> req_ids = parse_multi_device_ids(*multi_devs_raw);
+    std::vector<size_t> idxs;
+    idxs.reserve(req_ids.size());
+    for (int id : req_ids) {
+        bool found = false;
+        for (size_t i = 0; i < detected.size(); ++i) {
+            if (detected[i].dev_id == id) {
+                idxs.push_back(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            throw std::invalid_argument("CV84X6_MULTI_DEVICES physical device id=" +
+                                        std::to_string(id) + " is unavailable (detected physical device IDs: [" +
+                                        format_detected_device_ids(detected) + "])");
+        }
+    }
+    return idxs;
+}
+
+// Strictly validate an explicit CV84X6_PP_SPLIT specification (comma/colon-separated positive
+// integers whose item count equals n_devs and whose sum equals n_layers). Throws std::invalid_argument
+// with a diagnostic message on any format, count, zero-value, or layer-sum violation.
+inline std::vector<size_t> parse_pp_layer_split_strict(const std::string& raw,
+                                                       size_t n_layers,
+                                                       size_t n_devs) {
+    if (n_devs == 0 || n_layers == 0) {
+        throw std::invalid_argument("CV84X6_PP_SPLIT='" + raw +
+                                    "' cannot be applied with n_layers=" + std::to_string(n_layers) +
+                                    " n_devs=" + std::to_string(n_devs));
+    }
+    std::vector<size_t> counts;
+    size_t pos = 0;
+    size_t sum = 0;
+    while (pos <= raw.size()) {
+        size_t comma = raw.find_first_of(",:", pos);
+        const bool has_sep = (comma != std::string::npos);
+        if (!has_sep) comma = raw.size();
+        size_t b = pos, e = comma;
+        while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+        while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+        if (b >= e) {
+            throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                        "': empty segment");
+        }
+        size_t val = 0;
+        for (size_t i = b; i < e; ++i) {
+            if (raw[i] < '0' || raw[i] > '9') {
+                throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                            "': non-numeric token");
+            }
+            const size_t digit = static_cast<size_t>(raw[i] - '0');
+            if (val > (std::numeric_limits<size_t>::max() - digit) / 10u) {
+                throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                            "': integer overflow");
+            }
+            val = val * 10u + digit;
+        }
+        if (val == 0u) {
+            throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                        "': each stage must have at least 1 layer");
+        }
+        counts.push_back(val);
+        if (sum > std::numeric_limits<size_t>::max() - val) {
+            throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                        "': layer sum overflow");
+        }
+        sum += val;
+        if (!has_sep) break;
+        pos = comma + 1u;
+    }
+    if (counts.size() != n_devs) {
+        throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                    "': expected " + std::to_string(n_devs) +
+                                    " stage entries, got " + std::to_string(counts.size()));
+    }
+    if (sum != n_layers) {
+        throw std::invalid_argument("Invalid CV84X6_PP_SPLIT='" + raw +
+                                    "': stage layer sum " + std::to_string(sum) +
+                                    " does not equal model n_layers=" + std::to_string(n_layers));
+    }
+    return counts;
+}
+
 // Parse optional CV84X6_PP_SPLIT override (comma-separated positive integers summing to n_layers,
 // e.g. "21,19" for 40 layers on 2 chips). Returns empty vector if unset or invalid.
 inline std::vector<size_t> parse_pp_layer_split_str(const std::string& raw,
                                                     size_t n_layers,
                                                     size_t n_devs) {
     if (raw.empty() || n_devs == 0 || n_layers == 0) return {};
-    std::vector<size_t> counts;
-    size_t pos = 0;
-    size_t sum = 0;
-    while (pos < raw.size()) {
-        size_t comma = raw.find_first_of(",:", pos);
-        if (comma == std::string::npos) comma = raw.size();
-        size_t b = pos, e = comma;
-        while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
-        while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
-        if (b >= e) return {};
-        size_t val = 0;
-        for (size_t i = b; i < e; ++i) {
-            if (raw[i] < '0' || raw[i] > '9') return {};
-            val = val * 10u + static_cast<size_t>(raw[i] - '0');
-            if (val > n_layers) return {};
-        }
-        if (val == 0u) return {};
-        counts.push_back(val);
-        sum += val;
-        pos = (comma < raw.size()) ? (comma + 1u) : raw.size();
+    try {
+        return parse_pp_layer_split_strict(raw, n_layers, n_devs);
+    } catch (const std::invalid_argument&) {
+        return {};
     }
-    if (counts.size() != n_devs || sum != n_layers) return {};
-    return counts;
 }
 
 inline std::vector<size_t> parse_pp_layer_split_env(size_t n_layers, size_t n_devs) {
@@ -733,16 +854,19 @@ inline std::vector<size_t> parse_pp_layer_split_env(size_t n_layers, size_t n_de
 }
 
 // Compute balanced layer counts per pipeline stage for N devices.
-// Honors optional CV84X6_PP_SPLIT override when valid; otherwise heterogeneous SoC + PCIe EP
-// slightly favors SoC to eliminate straggler bubbles while homogeneous Nx PCIe EP splits evenly.
+// When CV84X6_PP_SPLIT is explicitly set (non-empty), strictly validates it and throws
+// std::invalid_argument on mismatch instead of silently falling back to auto-split.
+// Otherwise heterogeneous SoC + PCIe EP slightly favors SoC to eliminate straggler bubbles
+// while homogeneous Nx PCIe EP splits evenly.
 inline std::vector<size_t> compute_weighted_layer_split(size_t n_layers,
                                                         const std::vector<DeviceMode>& modes) {
     const size_t n_devs = modes.size();
     if (n_devs == 0) return {};
-    if (n_devs == 1) return {n_layers};
-    if (auto override_counts = parse_pp_layer_split_env(n_layers, n_devs); !override_counts.empty()) {
-        return override_counts;
+    const char* env_split = std::getenv("CV84X6_PP_SPLIT");
+    if (env_split && env_split[0] != '\0' && n_layers > 0) {
+        return parse_pp_layer_split_strict(env_split, n_layers, n_devs);
     }
+    if (n_devs == 1) return {n_layers};
 
     bool has_soc = false;
     bool has_ep = false;
@@ -1045,8 +1169,15 @@ public:
     // A callback must not submit recursively to this group.
     void parallel_run(const std::function<void(size_t rank)>& fn);
 
-    // Drain in-flight work on all devices in parallel.
+    // Drain in-flight work on all devices in parallel; rethrows the first error after all ranks complete.
     void sync_all();
+
+    // Non-throwing variant for C ABI boundaries (e.g. void backend synchronize callbacks).
+    // Attempts to sync every rank, updates group fault state, and returns true iff all ranks succeeded.
+    bool sync_all_noexcept(std::string* first_error = nullptr) noexcept;
+
+    bool faulted() const noexcept { return faulted_.load(std::memory_order_acquire); }
+    void clear_fault() noexcept { faulted_.store(false, std::memory_order_release); }
 
 private:
     struct WorkerState;
@@ -1055,6 +1186,7 @@ private:
     std::vector<BareRuntime*> runtimes_;
     DeviceLink link_;
     C2cTopologyStatus c2c_status_;
+    std::atomic<bool> faulted_{false};
     std::unique_ptr<WorkerState> state_;
     std::vector<std::thread> workers_;
 };

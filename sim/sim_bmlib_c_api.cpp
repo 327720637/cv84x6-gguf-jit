@@ -917,4 +917,20 @@ SIM_EXPORT double cv84x6_sim_record_interconnect(int src_dev, int dst_dev, uint6
         src_dev, dst_dev, bytes, is_direct_mmap != 0, is_allreduce != 0, concurrent_flows);
 }
 
+SIM_EXPORT void cv84x6_sim_register_ion_slice(bm_handle_t handle, uint64_t phys_addr, uint64_t size_bytes) try {
+    ChipAccess ch(handle);
+    if (!ch) return;
+    std::lock_guard<std::mutex> memory(ch->memory_mu);
+    if (ch->ion) ch->ion->register_logical_slice(phys_addr, size_bytes);
+} catch (...) {
+}
+
+SIM_EXPORT void cv84x6_sim_unregister_ion_slice(bm_handle_t handle, uint64_t phys_addr) try {
+    ChipAccess ch(handle);
+    if (!ch) return;
+    std::lock_guard<std::mutex> memory(ch->memory_mu);
+    if (ch->ion) ch->ion->unregister_logical_slice(phys_addr);
+} catch (...) {
+}
+
 } // extern "C"

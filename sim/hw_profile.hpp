@@ -503,8 +503,8 @@ struct InterconnectProfile {
             if (bytes <= 32768u) {
                 // 4-chip Switch small-packet 2-step Butterfly (Recursive Doubling) with L2 residency:
                 // Step 0: (0<->1, 2<->3) Add; Step 1: (0<->2, 1<->3) Add -> 2 non-blocking switch hops.
-                // c2c_sw_ar_pp_us already includes real-silicon switch forwarding overhead.
-                return 2.0 * interp_curve_us(c2c_sw_ar_pp_us, bytes);
+                // Both pp and nopp curves include real-silicon switch forwarding overhead.
+                return 2.0 * interp_curve_us(pingpong ? c2c_sw_ar_pp_us : c2c_sw_ar_nopp_us, bytes);
             }
             // 4-chip Switch Ring Reduce-Scatter (3 steps of N/4) + AllGather (3 steps of N/4):
             // 6 non-blocking 1-hop ring steps, total volume = 2*(N-1)/N = 1.5x payload per port.

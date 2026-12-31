@@ -118,31 +118,44 @@ struct SdRuntimeState {
 #ifdef CV84X6_ENABLE_BMLIB
     struct CachedGraphPlan {
         struct NodeSig {
+            static constexpr size_t kOpParamsWords = GGML_MAX_OP_PARAMS / sizeof(int32_t);
             const ggml_tensor* ptr = nullptr;
             int32_t op = 0;
             int32_t type = 0;
             int32_t flags = 0;
             int64_t ne[4] = {0, 0, 0, 0};
             size_t nb[4] = {0, 0, 0, 0};
-            const ggml_tensor* src[4] = {nullptr, nullptr, nullptr, nullptr};
+            const ggml_tensor* src[GGML_MAX_SRC] = {};
             const ggml_tensor* view_src = nullptr;
             size_t view_offs = 0;
             ggml_backend_buffer_t buffer = nullptr;
             void* data = nullptr;
-            int32_t op_params[4] = {0, 0, 0, 0};
+            int32_t op_params[kOpParamsWords] = {};
             bool operator==(const NodeSig& o) const noexcept {
-                return ptr == o.ptr && op == o.op && type == o.type && flags == o.flags &&
-                       ne[0] == o.ne[0] && ne[1] == o.ne[1] && ne[2] == o.ne[2] && ne[3] == o.ne[3] &&
-                       nb[0] == o.nb[0] && nb[1] == o.nb[1] && nb[2] == o.nb[2] && nb[3] == o.nb[3] &&
-                       src[0] == o.src[0] && src[1] == o.src[1] && src[2] == o.src[2] && src[3] == o.src[3] &&
-                       view_src == o.view_src && view_offs == o.view_offs &&
-                       buffer == o.buffer && data == o.data &&
-                       op_params[0] == o.op_params[0] && op_params[1] == o.op_params[1] &&
-                       op_params[2] == o.op_params[2] && op_params[3] == o.op_params[3];
+                if (ptr != o.ptr || op != o.op || type != o.type || flags != o.flags ||
+                    view_src != o.view_src || view_offs != o.view_offs ||
+                    buffer != o.buffer || data != o.data) {
+                    return false;
+                }
+                for (int d = 0; d < 4; ++d) {
+                    if (ne[d] != o.ne[d] || nb[d] != o.nb[d]) return false;
+                }
+                for (int s = 0; s < GGML_MAX_SRC; ++s) {
+                    if (src[s] != o.src[s]) return false;
+                }
+                return std::memcmp(op_params, o.op_params, sizeof(op_params)) == 0;
+            }
+        };
+        struct LeafScalarSig {
+            const ggml_tensor* ptr = nullptr;
+            uint32_t bits = 0;
+            bool operator==(const LeafScalarSig& o) const noexcept {
+                return ptr == o.ptr && bits == o.bits;
             }
         };
         uint64_t sig_hash = 0;
         std::vector<NodeSig> sigs;
+        std::vector<LeafScalarSig> leaf_scalars;
         bool matched = false;
         std::vector<SdGraphSegment> segs;
         std::vector<int> owner;

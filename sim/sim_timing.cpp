@@ -381,10 +381,34 @@ double SimTimingEngine::cdma_transfer_ns(uint64_t bytes, bool is_reduce, bool is
     double us = InterconnectProfile::interp_curve_us(curve, static_cast<size_t>(bytes));
     if (is_switch) {
         // Real-silicon PCIe Switch curves (c2c_sw_*) already include switch cut-through overhead.
-        // Only apply an explicit JSON profile override delta relative to switch_hop_overhead_us.
-        us = std::max(0.0, us + (profile_.pcie_sw_hop_lat_us - ic.switch_hop_overhead_us));
-    } else if (is_cascade && hops > 1u) {
-        us += static_cast<double>(hops - 1u) * profile_.pcie_cascade_hop_lat_us;
+        // Apply unity-at-default scaling for any explicit JSON profile override on EP/fabric/C2C
+        // bandwidth or C2C/switch hop latency so default anchor accuracy is preserved identically.
+        const double r_c2c = ic.c2c_sw_bidir_ar_peak_gbs / std::max(1e-6, profile_.c2c_bw_gbps);
+        const double r_ep  = ic.c2c_sw_uni_peak_gbs / std::max(1e-6, profile_.pcie_sw_ep_bw_gbps);
+        const double r_fab = ic.rc_shared_host_bw_gbs / std::max(1e-6, profile_.pcie_sw_fabric_bw_gbps);
+        const double max_r = std::max({r_c2c, r_ep, r_fab});
+        const double min_r = std::min({r_c2c, r_ep, r_fab});
+        const double bw_scale = (max_r > 1.0) ? max_r : ((min_r < 1.0) ? min_r : 1.0);
+        const double base_lat = std::min(us, ic.c2c_hop_fixed_lat_us + ic.switch_hop_overhead_us);
+        const double payload_us = std::max(0.0, us - base_lat);
+        const double lat_delta = (profile_.c2c_lat_us - ic.c2c_hop_fixed_lat_us) +
+                                 (profile_.pcie_sw_hop_lat_us - ic.switch_hop_overhead_us);
+        us = std::max(0.0, base_lat + lat_delta + payload_us * bw_scale);
+    } else {
+        const double r_c2c = ic.c2c_bidir_ar_peak_gbs / std::max(1e-6, profile_.c2c_bw_gbps);
+        const double r_cas = is_cascade
+                                 ? (ic.cascade_link_bw_gbs / std::max(1e-6, profile_.pcie_cascade_link_bw_gbps))
+                                 : 1.0;
+        const double max_r = std::max(r_c2c, r_cas);
+        const double min_r = std::min(r_c2c, r_cas);
+        const double bw_scale = (max_r > 1.0) ? max_r : ((min_r < 1.0) ? min_r : 1.0);
+        const double base_lat = std::min(us, ic.c2c_hop_fixed_lat_us);
+        const double payload_us = std::max(0.0, us - base_lat);
+        const double lat_delta = profile_.c2c_lat_us - ic.c2c_hop_fixed_lat_us;
+        us = std::max(0.0, base_lat + lat_delta + payload_us * bw_scale);
+        if (is_cascade && hops > 1u) {
+            us += static_cast<double>(hops - 1u) * profile_.pcie_cascade_hop_lat_us;
+        }
     }
     return us * 1e3;
 }
@@ -1439,6 +1463,23 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
                                               static_cast<uint32_t>(std::max(0, src_dev)),
                                               static_cast<uint32_t>(std::max(0, dst_dev)),
                                               flows, true);
+        if (topo_.kind == SimTopoKind::DualPcieSw) {
+            const double r_c2c = ic.c2c_sw_bidir_ar_peak_gbs / std::max(1e-6, profile_.c2c_bw_gbps);
+            const double r_ep  = ic.c2c_sw_uni_peak_gbs / std::max(1e-6, profile_.pcie_sw_ep_bw_gbps);
+            const double r_fab = ic.rc_shared_host_bw_gbs / std::max(1e-6, profile_.pcie_sw_fabric_bw_gbps);
+            const double max_r = std::max({r_c2c, r_ep, r_fab});
+            const double min_r = std::min({r_c2c, r_ep, r_fab});
+            const double bw_scale = (max_r > 1.0) ? max_r : ((min_r < 1.0) ? min_r : 1.0);
+            const double base_lat = std::min(dur_us, ic.c2c_hop_fixed_lat_us + ic.switch_hop_overhead_us);
+            const double lat_delta = (profile_.c2c_lat_us - ic.c2c_hop_fixed_lat_us) +
+                                     (profile_.pcie_sw_hop_lat_us - ic.switch_hop_overhead_us);
+            dur_us = std::max(0.0, base_lat + lat_delta + std::max(0.0, dur_us - base_lat) * bw_scale);
+        } else {
+            const double r_c2c = ic.c2c_bidir_ar_peak_gbs / std::max(1e-6, profile_.c2c_bw_gbps);
+            const double base_lat = std::min(dur_us, ic.c2c_hop_fixed_lat_us);
+            const double lat_delta = profile_.c2c_lat_us - ic.c2c_hop_fixed_lat_us;
+            dur_us = std::max(0.0, base_lat + lat_delta + std::max(0.0, dur_us - base_lat) * r_c2c);
+        }
         if (topo_.kind == SimTopoKind::DualPcieSw && dur_us >= 0.0 && std::isfinite(dur_us * 1e3)) {
             const double dur_ns = dur_us * 1e3;
             const int s_idx = std::clamp(src_dev, 0, 3);
@@ -1461,13 +1502,25 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
             if (!is_direct_mmap) {
                 const double host_copy_us = InterconnectProfile::interp_curve_us(
                     ic.c2c_sw_host_staging_copy_us, static_cast<size_t>(bytes));
-                const double eff_rc_bw = std::max(1.0, ic.rc_shared_host_bw_gbs * 0.85);
+                const double eff_rc_bw = std::max(1.0, profile_.pcie_sw_fabric_bw_gbps * 0.85);
                 const double rc_scale = (flows > 1u)
                                             ? std::max(1.0, (static_cast<double>(flows) * ic.switch_per_ep_host_dma_gbs) /
                                                                 eff_rc_bw)
                                             : 1.0;
                 dur_us = std::max(dur_us, host_copy_us * rc_scale);
             }
+        }
+        {
+            const double r_c2c = ic.c2c_sw_bidir_ar_peak_gbs / std::max(1e-6, profile_.c2c_bw_gbps);
+            const double r_ep  = ic.c2c_sw_uni_peak_gbs / std::max(1e-6, profile_.pcie_sw_ep_bw_gbps);
+            const double r_fab = ic.rc_shared_host_bw_gbs / std::max(1e-6, profile_.pcie_sw_fabric_bw_gbps);
+            const double max_r = std::max({r_c2c, r_ep, r_fab});
+            const double min_r = std::min({r_c2c, r_ep, r_fab});
+            const double bw_scale = (max_r > 1.0) ? max_r : ((min_r < 1.0) ? min_r : 1.0);
+            const double base_lat = std::min(dur_us, ic.c2c_hop_fixed_lat_us + ic.switch_hop_overhead_us);
+            const double lat_delta = (profile_.c2c_lat_us - ic.c2c_hop_fixed_lat_us) +
+                                     (profile_.pcie_sw_hop_lat_us - ic.switch_hop_overhead_us);
+            dur_us = std::max(0.0, base_lat + lat_delta + std::max(0.0, dur_us - base_lat) * bw_scale);
         }
         if (!(dur_us >= 0.0) || !std::isfinite(dur_us * 1e3)) return 0.0;
         const double dur_ns = dur_us * 1e3;
