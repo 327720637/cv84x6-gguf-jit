@@ -4,22 +4,25 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Runs inside a clean ubuntu:22.04 (--platform linux/arm64) Docker container:
-#   1. Verifies SHA256SUMS and confirms zero CI stub files were packaged into .deb.
-#   2. Validates preinst command-shadow rejection across all three suites
-#      (/usr/local/bin/llama-cli, /usr/local/bin/whisper-cli, /usr/local/bin/sd-cli).
-#   3. Validates smooth upgrade from legacy v1.0.0 dual packages
-#      (cv84x6-llama-cpp + libggml-cv84x6) with /data/llama-data/user_keep_test.gguf
-#      preserved and legacy packages automatically replaced/removed.
+#   1. Verifies SHA256SUMS / .sha256 and confirms zero CI stub files were packaged.
+#   2. Validates preinst command-shadow rejection across all four suites
+#      (llama-cli, whisper-cli, sd-cli, llama-omni-server).
+#   3. Validates smooth upgrade from legacy dual packages:
+#      - either real legacy v1.4.x dual .debs (--old-main-deb + --old-omni-deb)
+#      - or synthetic legacy cv84x6-llama-cpp + libggml-cv84x6 + cv84x6-gguf-jit-omni
+#      confirming legacy packages are automatically replaced/removed, old omni
+#      conffiles are cleaned up, and /data/llama-data/user_keep_test.gguf is preserved.
 #   4. Opens a clean login shell (bash -lc) with zero env and checks:
-#      - which llama-cli / whisper-cli / sd-cli -> /opt/sophon/cv84x6-gguf-jit/bin/*
+#      - 18 wrappers in /opt/sophon/cv84x6-gguf-jit/bin
+#      - which llama-cli / whisper-cli / sd-cli / llama-omni-server / llama-omni-cli
 #      - LLAMA_CACHE == /data/llama-data (mode 1777)
 #      - GGML_BACKEND_PATH == /opt/sophon/cv84x6-gguf-jit/libexec/llama/lib/libggml-cv84x6.so
-#      - /etc/environment.d/90-cv84x6-gguf-jit.conf
-#      - llama-cli --version, whisper-cli --help, sd-cli --help all exit 0 under QEMU arm64
-#   5. Verifies dual-ABI dlopen(RTLD_NOW) + dlsym(ggml_backend_init / ggml_backend_cv84x6_reg /
-#      ggml_backend_score) for both ABI v3 (llama + whisper) and ABI v4 (sd), plus wrapper
-#      ABI auto-switching (default v3 -> v4 for sd-cli, v4 -> v3 for llama/whisper) and
-#      respect for custom external GGML_BACKEND_PATH overrides.
+#      - /etc/environment.d/90-cv84x6-gguf-jit.conf & /usr/share/doc/cv84x6-gguf-jit/*
+#      - llama-cli --version, whisper-cli --help, sd-cli --help,
+#        llama-omni-server --help, llama-omni-cli --help all exit 0 under QEMU arm64
+#   5. Verifies 4-suite dlopen(RTLD_NOW) + dlsym (llama v3, whisper v3, sd v4, omni)
+#      plus wrapper ABI auto-switching, custom GGML_BACKEND_PATH preservation, and
+#      llama-omni-* default OMNI_O5_WARMUP_SPEECH=1 / =0 override.
 #   6. Runs apt-get purge cv84x6-gguf-jit and verifies /opt/sophon/cv84x6-gguf-jit and
 #      /etc/{profile.d,environment.d} configs are completely removed while
 #      /data/llama-data/user_keep_test.gguf remains intact.
@@ -28,6 +31,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEB_DIR="${DEB_DIR:-}"
 STUB_LIB="${STUB_LIB:-}"
+OLD_MAIN_DEB="${OLD_MAIN_DEB:-}"
+OLD_OMNI_DEB="${OLD_OMNI_DEB:-}"
 DOCKER_IMAGE="${DOCKER_IMAGE:-ubuntu:22.04}"
 DOCKER_PLATFORM="${DOCKER_PLATFORM:-linux/arm64}"
 INSTALL_PREFIX="${INSTALL_PREFIX:-/opt/sophon/cv84x6-gguf-jit}"
@@ -45,8 +50,12 @@ Required:
   --deb-dir DIR           Directory containing cv84x6-gguf-jit_*_arm64.deb and SHA256SUMS
 
 Optional:
-  --stub-lib PATH         Path to 22-symbol CI libbmlib.so.0 stub (if omitted,
+  --stub-lib PATH         Path to 25-symbol CI libbmlib.so.0 stub (if omitted,
                           built automatically via packaging/ci_bmlib_stub/build_stub.sh)
+  --old-main-deb PATH     Optional real legacy cv84x6-gguf-jit_*_arm64.deb (e.g. v1.4.2)
+                          to test real dual-deb -> unified single-deb in-place upgrade
+  --old-omni-deb PATH     Optional real legacy cv84x6-gguf-jit-omni_*_arm64.deb (e.g. v1.4.2)
+                          paired with --old-main-deb
   --image IMAGE           Docker base image (default: ${DOCKER_IMAGE})
   --platform PLATFORM     Docker platform (default: ${DOCKER_PLATFORM})
   --prefix DIR            Expected install prefix (default: ${INSTALL_PREFIX})
@@ -60,6 +69,8 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --deb-dir)           DEB_DIR="$2"; shift 2 ;;
         --stub-lib)          STUB_LIB="$2"; shift 2 ;;
+        --old-main-deb)      OLD_MAIN_DEB="$2"; shift 2 ;;
+        --old-omni-deb)      OLD_OMNI_DEB="$2"; shift 2 ;;
         --image)             DOCKER_IMAGE="$2"; shift 2 ;;
         --platform)          DOCKER_PLATFORM="$2"; shift 2 ;;
         --prefix)            INSTALL_PREFIX="$2"; shift 2 ;;
@@ -84,6 +95,13 @@ die() {
 DEB_DIR="$(cd "${DEB_DIR}" && pwd)"
 [ -f "${DEB_DIR}/SHA256SUMS" ] || die "Missing SHA256SUMS in ${DEB_DIR}"
 
+if [ -n "${OLD_MAIN_DEB}" ] || [ -n "${OLD_OMNI_DEB}" ]; then
+    [ -f "${OLD_MAIN_DEB}" ] || die "OLD_MAIN_DEB not found: ${OLD_MAIN_DEB}"
+    [ -f "${OLD_OMNI_DEB}" ] || die "OLD_OMNI_DEB not found: ${OLD_OMNI_DEB}"
+    OLD_MAIN_DEB="$(cd "$(dirname "${OLD_MAIN_DEB}")" && pwd)/$(basename "${OLD_MAIN_DEB}")"
+    OLD_OMNI_DEB="$(cd "$(dirname "${OLD_OMNI_DEB}")" && pwd)/$(basename "${OLD_OMNI_DEB}")"
+fi
+
 command -v docker >/dev/null 2>&1 || die "docker not found in PATH"
 
 TMP_WORK="$(mktemp -d "${TMPDIR:-/tmp}/cv84x6-qemu-test.XXXXXX")"
@@ -99,32 +117,49 @@ else
     STUB_LIB="$(cd "$(dirname "${STUB_LIB}")" && pwd)/$(basename "${STUB_LIB}")"
 fi
 
+shopt -s nullglob
+ARM64_DEBS=("${DEB_DIR}"/cv84x6-gguf-jit_*_arm64.deb)
+shopt -u nullglob
+[ "${#ARM64_DEBS[@]}" -eq 1 ] || die "Expected exactly 1 arm64 unified .deb in ${DEB_DIR}, found ${#ARM64_DEBS[@]}"
+PKG_BASE="$(basename "${ARM64_DEBS[0]}")"
+
 # Host-side SHA256SUMS & zero stub leakage check before launching container
 (
     cd "${DEB_DIR}"
-    sha256sum -c SHA256SUMS
+    if [ -f "${PKG_BASE}.sha256" ]; then
+        sha256sum -c "${PKG_BASE}.sha256"
+    fi
+    grep " ${PKG_BASE}$" SHA256SUMS | sha256sum -c -
 )
 
 if command -v dpkg-deb >/dev/null 2>&1; then
-    shopt -s nullglob
-    HOST_DEBS=("${DEB_DIR}"/*.deb)
-    shopt -u nullglob
-    [ "${#HOST_DEBS[@]}" -eq 1 ] || die "Expected exactly 1 unified .deb in ${DEB_DIR}, found ${#HOST_DEBS[@]}"
-    for deb in "${HOST_DEBS[@]}"; do
-        if dpkg-deb --contents "${deb}" | grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub'; then
-            die "CI stub leaked into release archive: $(basename "${deb}")"
-        fi
-    done
+    if dpkg-deb --contents "${ARM64_DEBS[0]}" | grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub'; then
+        die "CI stub leaked into release archive: ${PKG_BASE}"
+    fi
+fi
+
+EXTRA_DOCKER_MOUNTS=()
+HAS_REAL_OLD_DUAL=0
+if [ -n "${OLD_MAIN_DEB}" ] && [ -n "${OLD_OMNI_DEB}" ]; then
+    EXTRA_DOCKER_MOUNTS+=(
+        -v "${OLD_MAIN_DEB}:/work/old/old-main.deb:ro"
+        -v "${OLD_OMNI_DEB}:/work/old/old-omni.deb:ro"
+    )
+    HAS_REAL_OLD_DUAL=1
 fi
 
 echo "=== Starting G5 ARM64 QEMU unified-.deb container test (image=${DOCKER_IMAGE}, platform=${DOCKER_PLATFORM}) ==="
-echo "  DEB_DIR  = ${DEB_DIR}"
-echo "  STUB_LIB = ${STUB_LIB}"
+echo "  DEB_DIR           = ${DEB_DIR} (${PKG_BASE})"
+echo "  STUB_LIB          = ${STUB_LIB}"
+echo "  HAS_REAL_OLD_DUAL = ${HAS_REAL_OLD_DUAL}"
 
 docker run --rm \
     --platform "${DOCKER_PLATFORM}" \
     -v "${DEB_DIR}:/work/debs:ro" \
     -v "${STUB_LIB}:/work/stub/libbmlib.so.0:ro" \
+    "${EXTRA_DOCKER_MOUNTS[@]}" \
+    -e "PKG_BASE=${PKG_BASE}" \
+    -e "HAS_REAL_OLD_DUAL=${HAS_REAL_OLD_DUAL}" \
     -e "INSTALL_PREFIX=${INSTALL_PREFIX}" \
     -e "LLAMA_CACHE_DIR=${LLAMA_CACHE_DIR}" \
     -e "LIBSOPHON_LIB_DIR=${LIBSOPHON_LIB_DIR}" \
@@ -135,29 +170,31 @@ docker run --rm \
 echo "=== [1/6] Container environment, SHA256SUMS & zero stub leakage ==="
 uname -m
 test "$(uname -m)" = "aarch64"
-(cd /work/debs && sha256sum -c SHA256SUMS)
+(
+    cd /work/debs
+    if [ -f "${PKG_BASE}.sha256" ]; then
+        sha256sum -c "${PKG_BASE}.sha256"
+    fi
+    grep " ${PKG_BASE}$" SHA256SUMS | sha256sum -c -
+)
 
-shopt -s nullglob
-ALL_DEBS=(/work/debs/*.deb)
-PKG_CANDIDATES=(/work/debs/cv84x6-gguf-jit_*_arm64.deb)
-shopt -u nullglob
-test "${#ALL_DEBS[@]}" -eq 1
-test "${#PKG_CANDIDATES[@]}" -eq 1
-PKG_DEB="${PKG_CANDIDATES[0]}"
+PKG_DEB="/work/debs/${PKG_BASE}"
+test -f "${PKG_DEB}"
 echo "PKG_DEB=${PKG_DEB}"
 if dpkg-deb --contents "${PKG_DEB}" | grep -Eq "libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub"; then
     echo "ERROR: CI stub leaked into ${PKG_DEB}" >&2
     exit 1
 fi
-echo "PASS: Single unified .deb verified (SHA256SUMS OK, zero CI stub leakage)"
+echo "PASS: Single unified arm64 .deb verified (SHA256 OK, zero CI stub leakage)"
 
 if [ -n "${APT_MIRROR}" ]; then
     sed -i "s|http://ports.ubuntu.com/ubuntu-ports|${APT_MIRROR}|g" /etc/apt/sources.list
 fi
 apt-get update -qq
+rm -f /etc/dpkg/dpkg.cfg.d/excludes
 apt-get install -y -qq --no-install-recommends python3
 
-# Install local virtual sophon-soc-libsophon providing the 22-symbol ABI stub
+# Install local virtual sophon-soc-libsophon providing the 25-symbol ABI stub
 META_DIR="/tmp/virtual-libsophon"
 mkdir -p "${META_DIR}/DEBIAN" "${META_DIR}${LIBSOPHON_LIB_DIR}"
 install -m 0644 /work/stub/libbmlib.so.0 "${META_DIR}${LIBSOPHON_LIB_DIR}/libbmlib.so.0"
@@ -169,15 +206,15 @@ Architecture: arm64
 Maintainer: CI Verification <noreply@example.com>
 Section: libs
 Priority: optional
-Description: Virtual test-only sophon-soc-libsophon meta-package with 22-symbol ABI stub
+Description: Virtual test-only sophon-soc-libsophon meta-package with 25-symbol ABI stub
 EOF
 dpkg-deb --root-owner-group --build "${META_DIR}" /tmp/sophon-soc-libsophon_ci_arm64.deb
 dpkg -i /tmp/sophon-soc-libsophon_ci_arm64.deb
 rm -rf "${META_DIR}" /tmp/sophon-soc-libsophon_ci_arm64.deb
 
-echo "=== [2/6] Verify preinst command-shadow guard across all 3 suites ==="
+echo "=== [2/6] Verify preinst command-shadow guard across all 4 suites ==="
 mkdir -p /usr/local/bin
-for shadow_cmd in llama-cli whisper-cli sd-cli; do
+for shadow_cmd in llama-cli whisper-cli sd-cli llama-omni-server; do
     shadow_path="/usr/local/bin/${shadow_cmd}"
     printf "#!/bin/sh\necho fake-%s\n" "${shadow_cmd}" > "${shadow_path}"
     chmod 0755 "${shadow_path}"
@@ -201,19 +238,40 @@ for shadow_cmd in llama-cli whisper-cli sd-cli; do
     dpkg --purge cv84x6-gguf-jit >/dev/null 2>&1 || true
 done
 
-echo "=== [3/6] Verify smooth upgrade from legacy v1.0.0 dual packages ==="
-LEGACY_ROOT="/tmp/legacy-dual-debs"
-mkdir -p "${LEGACY_ROOT}/pkg1/DEBIAN" \
-         "${LEGACY_ROOT}/pkg1/opt/sophon/cv84x6-llama-cpp/bin" \
-         "${LEGACY_ROOT}/pkg1/etc/profile.d" \
-         "${LEGACY_ROOT}/pkg2/DEBIAN" \
-         "${LEGACY_ROOT}/pkg2/opt/sophon/cv84x6-llama-cpp/lib" \
-         "${LEGACY_ROOT}/pkg2/etc/profile.d"
+echo "=== [3/6] Verify smooth upgrade from legacy dual packages to unified single-deb ==="
+mkdir -p "${LLAMA_CACHE_DIR}"
+SENTINEL="${LLAMA_CACHE_DIR}/user_keep_test.gguf"
+printf "cv84x6-user-data-preservation-test-payload\n" > "${SENTINEL}"
+BEFORE_SHA="$(sha256sum "${SENTINEL}" | awk "{print \$1}")"
 
-printf "#!/bin/sh\necho legacy-llama\n" > "${LEGACY_ROOT}/pkg1/opt/sophon/cv84x6-llama-cpp/bin/llama-cli"
-chmod 0755 "${LEGACY_ROOT}/pkg1/opt/sophon/cv84x6-llama-cpp/bin/llama-cli"
-printf "# legacy profile\n" > "${LEGACY_ROOT}/pkg1/etc/profile.d/cv84x6-llama-cpp.sh"
-cat > "${LEGACY_ROOT}/pkg1/DEBIAN/control" <<EOF
+if [ "${HAS_REAL_OLD_DUAL}" = "1" ]; then
+    echo "--- Installing real legacy dual packages (/work/old/old-main.deb + /work/old/old-omni.deb) ---"
+    apt-get install -y /work/old/old-main.deb /work/old/old-omni.deb
+    echo "Installed legacy main: $(dpkg-query -W -f="\${Version}" cv84x6-gguf-jit)"
+    echo "Installed legacy omni: $(dpkg-query -W -f="\${Version}" cv84x6-gguf-jit-omni)"
+    test -f /etc/profile.d/cv84x6-gguf-jit-omni.sh
+    test -f /etc/environment.d/91-cv84x6-gguf-jit-omni.conf
+    # Smooth APT upgrade replacing dual packages with single unified package
+    apt-get install -y --allow-downgrades "${PKG_DEB}"
+    LEGACY_CHECK_PKGS=(cv84x6-gguf-jit-omni)
+else
+    echo "--- Installing synthetic legacy v1.0.0 dual + v1.4.2 omni packages ---"
+    LEGACY_ROOT="/tmp/legacy-dual-debs"
+    mkdir -p "${LEGACY_ROOT}/pkg1/DEBIAN" \
+             "${LEGACY_ROOT}/pkg1/opt/sophon/cv84x6-llama-cpp/bin" \
+             "${LEGACY_ROOT}/pkg1/etc/profile.d" \
+             "${LEGACY_ROOT}/pkg2/DEBIAN" \
+             "${LEGACY_ROOT}/pkg2/opt/sophon/cv84x6-llama-cpp/lib" \
+             "${LEGACY_ROOT}/pkg2/etc/profile.d" \
+             "${LEGACY_ROOT}/pkg3/DEBIAN" \
+             "${LEGACY_ROOT}/pkg3/opt/sophon/cv84x6-gguf-jit-omni/bin" \
+             "${LEGACY_ROOT}/pkg3/etc/profile.d" \
+             "${LEGACY_ROOT}/pkg3/etc/environment.d"
+
+    printf "#!/bin/sh\necho legacy-llama\n" > "${LEGACY_ROOT}/pkg1/opt/sophon/cv84x6-llama-cpp/bin/llama-cli"
+    chmod 0755 "${LEGACY_ROOT}/pkg1/opt/sophon/cv84x6-llama-cpp/bin/llama-cli"
+    printf "# legacy profile\n" > "${LEGACY_ROOT}/pkg1/etc/profile.d/cv84x6-llama-cpp.sh"
+    cat > "${LEGACY_ROOT}/pkg1/DEBIAN/control" <<EOF
 Package: cv84x6-llama-cpp
 Version: 1.0.0
 Architecture: arm64
@@ -223,9 +281,9 @@ Priority: optional
 Description: Legacy v1.0.0 dual-deb placeholder (cv84x6-llama-cpp)
 EOF
 
-printf "legacy-plugin\n" > "${LEGACY_ROOT}/pkg2/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so"
-printf "# legacy plugin profile\n" > "${LEGACY_ROOT}/pkg2/etc/profile.d/cv84x6-gguf-jit.sh"
-cat > "${LEGACY_ROOT}/pkg2/DEBIAN/control" <<EOF
+    printf "legacy-plugin\n" > "${LEGACY_ROOT}/pkg2/opt/sophon/cv84x6-llama-cpp/lib/libggml-cv84x6.so"
+    printf "# legacy plugin profile\n" > "${LEGACY_ROOT}/pkg2/etc/profile.d/cv84x6-gguf-jit.sh"
+    cat > "${LEGACY_ROOT}/pkg2/DEBIAN/control" <<EOF
 Package: libggml-cv84x6
 Version: 1.0.0
 Architecture: arm64
@@ -236,21 +294,37 @@ Depends: cv84x6-llama-cpp (>= 1.0.0), sophon-soc-libsophon
 Description: Legacy v1.0.0 dual-deb placeholder (libggml-cv84x6)
 EOF
 
-dpkg-deb --root-owner-group --build "${LEGACY_ROOT}/pkg1" "${LEGACY_ROOT}/cv84x6-llama-cpp_1.0.0_arm64.deb"
-dpkg-deb --root-owner-group --build "${LEGACY_ROOT}/pkg2" "${LEGACY_ROOT}/libggml-cv84x6_1.0.0_arm64.deb"
-apt-get install -y "${LEGACY_ROOT}/cv84x6-llama-cpp_1.0.0_arm64.deb" "${LEGACY_ROOT}/libggml-cv84x6_1.0.0_arm64.deb"
-rm -rf "${LEGACY_ROOT}"
+    printf "#!/bin/sh\necho legacy-omni\n" > "${LEGACY_ROOT}/pkg3/opt/sophon/cv84x6-gguf-jit-omni/bin/llama-omni-server"
+    chmod 0755 "${LEGACY_ROOT}/pkg3/opt/sophon/cv84x6-gguf-jit-omni/bin/llama-omni-server"
+    printf "# legacy omni profile\n" > "${LEGACY_ROOT}/pkg3/etc/profile.d/cv84x6-gguf-jit-omni.sh"
+    printf "PATH=\${PATH}:/opt/sophon/cv84x6-gguf-jit-omni/bin\n" > "${LEGACY_ROOT}/pkg3/etc/environment.d/91-cv84x6-gguf-jit-omni.conf"
+    cat > "${LEGACY_ROOT}/pkg3/DEBIAN/conffiles" <<EOF
+/etc/profile.d/cv84x6-gguf-jit-omni.sh
+/etc/environment.d/91-cv84x6-gguf-jit-omni.conf
+EOF
+    cat > "${LEGACY_ROOT}/pkg3/DEBIAN/control" <<EOF
+Package: cv84x6-gguf-jit-omni
+Version: 1.4.2
+Architecture: arm64
+Maintainer: CI Verification <noreply@example.com>
+Section: utils
+Priority: optional
+Depends: sophon-soc-libsophon
+Description: Legacy standalone omni package placeholder
+EOF
 
-# Create user model sentinel before upgrading from legacy dual-deb to unified single-deb
-mkdir -p "${LLAMA_CACHE_DIR}"
-SENTINEL="${LLAMA_CACHE_DIR}/user_keep_test.gguf"
-printf "cv84x6-user-data-preservation-test-payload\n" > "${SENTINEL}"
-BEFORE_SHA="$(sha256sum "${SENTINEL}" | awk "{print \$1}")"
+    dpkg-deb --root-owner-group --build "${LEGACY_ROOT}/pkg1" "${LEGACY_ROOT}/cv84x6-llama-cpp_1.0.0_arm64.deb"
+    dpkg-deb --root-owner-group --build "${LEGACY_ROOT}/pkg2" "${LEGACY_ROOT}/libggml-cv84x6_1.0.0_arm64.deb"
+    dpkg-deb --root-owner-group --build "${LEGACY_ROOT}/pkg3" "${LEGACY_ROOT}/cv84x6-gguf-jit-omni_1.4.2_arm64.deb"
+    apt-get install -y "${LEGACY_ROOT}/cv84x6-llama-cpp_1.0.0_arm64.deb" \
+                       "${LEGACY_ROOT}/libggml-cv84x6_1.0.0_arm64.deb" \
+                       "${LEGACY_ROOT}/cv84x6-gguf-jit-omni_1.4.2_arm64.deb"
+    rm -rf "${LEGACY_ROOT}"
+    apt-get install -y "${PKG_DEB}"
+    LEGACY_CHECK_PKGS=(cv84x6-llama-cpp libggml-cv84x6 cv84x6-gguf-jit-omni)
+fi
 
-# Smooth APT upgrade/replacement to unified cv84x6-gguf-jit
-apt-get install -y "${PKG_DEB}"
-
-for legacy_pkg in cv84x6-llama-cpp libggml-cv84x6; do
+for legacy_pkg in "${LEGACY_CHECK_PKGS[@]}"; do
     STATUS="$(dpkg-query -W -f="\${Status}\n" "${legacy_pkg}" 2>/dev/null || true)"
     case "${STATUS}" in
         *"install ok installed"*)
@@ -259,19 +333,27 @@ for legacy_pkg in cv84x6-llama-cpp libggml-cv84x6; do
             ;;
     esac
 done
+test ! -e /etc/profile.d/cv84x6-gguf-jit-omni.sh
+test ! -e /etc/environment.d/91-cv84x6-gguf-jit-omni.conf
 test -f "${SENTINEL}"
 UPGRADE_SHA="$(sha256sum "${SENTINEL}" | awk "{print \$1}")"
 test "${BEFORE_SHA}" = "${UPGRADE_SHA}"
-echo "PASS: Smooth upgrade replaced legacy dual packages and preserved ${SENTINEL} (sha256=${UPGRADE_SHA})"
+echo "PASS: Smooth upgrade replaced legacy packages, cleaned legacy omni conffiles, and preserved ${SENTINEL} (sha256=${UPGRADE_SHA})"
 
-echo "=== [4/6] Verify zero-env login shell (bash -lc), environment.d & 3-suite CLI execution ==="
+echo "=== [4/6] Verify zero-env login shell (bash -lc), 18 wrappers & 4-suite CLI execution ==="
+BIN_COUNT="$(find "${INSTALL_PREFIX}/bin" -mindepth 1 -maxdepth 1 | wc -l | tr -d "[:space:]")"
+test "${BIN_COUNT}" -eq 18
+test -f /usr/share/doc/cv84x6-gguf-jit/LICENSE.llama-cpp-omni
+test -f /usr/share/doc/cv84x6-gguf-jit/llama-cpp-omni-fixes.patch
+test -f /usr/share/doc/cv84x6-gguf-jit/README.upstream
+
 env -i HOME=/root USER=root TERM=xterm \
     PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
     INSTALL_PREFIX="${INSTALL_PREFIX}" \
     LLAMA_CACHE_DIR="${LLAMA_CACHE_DIR}" \
     bash -lc '\''
 set -euo pipefail
-for cmd in llama-cli whisper-cli sd-cli; do
+for cmd in llama-cli whisper-cli sd-cli llama-omni-server llama-omni-cli; do
     GOT="$(command -v "${cmd}")"
     EXP="${INSTALL_PREFIX}/bin/${cmd}"
     echo "which ${cmd} = ${GOT}"
@@ -305,8 +387,8 @@ with open("/etc/environment.d/90-cv84x6-gguf-jit.conf", "r", encoding="utf-8") a
             continue
         k, v = line.split("=", 1)
         env_map[k.strip()] = v.strip()
-assert env_map.get("LLAMA_CACHE") == cache_dir, f"Unexpected LLAMA_CACHE: {env_map}"
-assert env_map.get("GGML_BACKEND_PATH") == f"{prefix}/libexec/llama/lib/libggml-cv84x6.so", f"Unexpected GGML_BACKEND_PATH: {env_map}"
+assert env_map.get("LLAMA_CACHE") == cache_dir, "Unexpected LLAMA_CACHE: {}".format(env_map)
+assert env_map.get("GGML_BACKEND_PATH") == "{}/libexec/llama/lib/libggml-cv84x6.so".format(prefix), "Unexpected GGML_BACKEND_PATH: {}".format(env_map)
 print("PASS: /etc/environment.d/90-cv84x6-gguf-jit.conf parsed:", env_map)
 PY
 fi
@@ -319,23 +401,27 @@ printf "%s\n" "${WHISPER_HELP}" | sed -n "1,5p"
 echo "--- sd-cli --help (head) ---"
 SD_HELP="$(sd-cli --help 2>&1)"
 printf "%s\n" "${SD_HELP}" | sed -n "1,5p"
-echo "PASS: All 3 upstream suites executed cleanly under QEMU arm64"
+echo "--- llama-omni-server --help (head) ---"
+OMNI_SRV_HELP="$(llama-omni-server --help 2>&1)"
+printf "%s\n" "${OMNI_SRV_HELP}" | sed -n "1,5p"
+echo "--- llama-omni-cli --help (head) ---"
+OMNI_CLI_HELP="$(llama-omni-cli --help 2>&1)"
+printf "%s\n" "${OMNI_CLI_HELP}" | sed -n "1,5p"
+echo "PASS: All 4 upstream suites executed cleanly under QEMU arm64"
 '\''
 
-echo "=== [5/6] Verify dual-ABI dlopen(RTLD_NOW) + dlsym & wrapper ABI routing ==="
+echo "=== [5/6] Verify 4-suite dlopen(RTLD_NOW) + dlsym & wrapper ABI/warmup routing ==="
 # Test 5a: ABI v3 plugin (llama)
 python3 - "${INSTALL_PREFIX}/libexec/llama/lib/libggml-cv84x6.so" <<PY
 import ctypes, os, sys
 so_path = sys.argv[1]
 lib = ctypes.CDLL(so_path, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
-init_fn = getattr(lib, "ggml_backend_init")
-reg_fn = getattr(lib, "ggml_backend_cv84x6_reg")
-score_fn = getattr(lib, "ggml_backend_score")
-assert init_fn is not None and reg_fn is not None and score_fn is not None
-score_fn.restype = ctypes.c_int
-score_val = score_fn()
-assert score_val == 0, f"Expected ABI v3 score=0 against stub, got {score_val}"
-print(f"PASS: ABI v3 dlopen({so_path}, RTLD_NOW) + dlsym OK (stub score={score_val})")
+for fn in ("ggml_backend_init", "ggml_backend_cv84x6_reg", "ggml_backend_score"):
+    assert getattr(lib, fn) is not None
+lib.ggml_backend_score.restype = ctypes.c_int
+score_val = lib.ggml_backend_score()
+assert score_val == 0, "Expected ABI v3 score=0 against stub, got {}".format(score_val)
+print("PASS: ABI v3 dlopen({}, RTLD_NOW) + dlsym OK (stub score={})".format(so_path, score_val))
 PY
 
 # Test 5b: ABI v3 plugin loaded against whisper.cpp libggml-base.so.1
@@ -344,11 +430,10 @@ import ctypes, os, sys
 base_so, plugin_so = sys.argv[1], sys.argv[2]
 ctypes.CDLL(base_so, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
 lib = ctypes.CDLL(plugin_so, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
-score_fn = getattr(lib, "ggml_backend_score")
-score_fn.restype = ctypes.c_int
-score_val = score_fn()
-assert score_val == 0, f"Expected whisper ABI v3 score=0 against stub, got {score_val}"
-print(f"PASS: Whisper ABI v3 dlopen({plugin_so} on {base_so}) + dlsym OK (stub score={score_val})")
+lib.ggml_backend_score.restype = ctypes.c_int
+score_val = lib.ggml_backend_score()
+assert score_val == 0, "Expected whisper ABI v3 score=0 against stub, got {}".format(score_val)
+print("PASS: Whisper ABI v3 dlopen({} on {}) + dlsym OK (stub score={})".format(plugin_so, base_so, score_val))
 PY
 
 # Test 5c: ABI v4 plugin (stable-diffusion) in isolated process
@@ -356,19 +441,32 @@ python3 - "${INSTALL_PREFIX}/libexec/sd/lib/libggml-cv84x6.so" <<PY
 import ctypes, os, sys
 so_path = sys.argv[1]
 lib = ctypes.CDLL(so_path, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
-init_fn = getattr(lib, "ggml_backend_init")
-reg_fn = getattr(lib, "ggml_backend_cv84x6_reg")
-score_fn = getattr(lib, "ggml_backend_score")
-assert init_fn is not None and reg_fn is not None and score_fn is not None
-score_fn.restype = ctypes.c_int
-score_val = score_fn()
-assert score_val == 0, f"Expected ABI v4 score=0 against stub, got {score_val}"
-print(f"PASS: ABI v4 dlopen({so_path}, RTLD_NOW) + dlsym OK (stub score={score_val})")
+for fn in ("ggml_backend_init", "ggml_backend_cv84x6_reg", "ggml_backend_score"):
+    assert getattr(lib, fn) is not None
+lib.ggml_backend_score.restype = ctypes.c_int
+score_val = lib.ggml_backend_score()
+assert score_val == 0, "Expected ABI v4 score=0 against stub, got {}".format(score_val)
+print("PASS: ABI v4 dlopen({}, RTLD_NOW) + dlsym OK (stub score={})".format(so_path, score_val))
 PY
 
-# Test 5d: Wrapper ABI auto-switching & custom external override preservation
+# Test 5d: Omni plugin loaded against omni libggml-base.so.0 in isolated process
+python3 - "${INSTALL_PREFIX}/libexec/omni/lib/libggml-base.so.0" "${INSTALL_PREFIX}/libexec/omni/lib/libggml-cv84x6.so" <<PY
+import ctypes, os, sys
+base_so, plugin_so = sys.argv[1], sys.argv[2]
+ctypes.CDLL(base_so, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
+lib = ctypes.CDLL(plugin_so, mode=os.RTLD_NOW | os.RTLD_GLOBAL)
+for fn in ("ggml_backend_init", "ggml_backend_cv84x6_reg", "ggml_backend_score"):
+    assert getattr(lib, fn) is not None
+lib.ggml_backend_score.restype = ctypes.c_int
+score_val = lib.ggml_backend_score()
+assert score_val == 0, "Expected omni score=0 against stub, got {}".format(score_val)
+print("PASS: Omni dlopen({} on {}) + dlsym OK (stub score={})".format(plugin_so, base_so, score_val))
+PY
+
+# Test 5e: Wrapper ABI auto-switching, omni warmup defaults, & custom external override preservation
 V3_SO="${INSTALL_PREFIX}/libexec/llama/lib/libggml-cv84x6.so"
 V4_SO="${INSTALL_PREFIX}/libexec/sd/lib/libggml-cv84x6.so"
+OMNI_SO="${INSTALL_PREFIX}/libexec/omni/lib/libggml-cv84x6.so"
 CUSTOM_SO="/tmp/custom-external-backend.so"
 
 # Default v3 -> sd-cli must auto-switch to v4
@@ -385,19 +483,36 @@ if printf "%s\n" "${SD_CUSTOM_TRACE}" | grep -Fq "export GGML_BACKEND_PATH="; th
 fi
 echo "PASS: bin/sd-cli respected custom external GGML_BACKEND_PATH=${CUSTOM_SO}"
 
-# v4 -> llama-cli & whisper-cli must auto-switch back to v3; custom external must be preserved
+# v4 / omni -> llama-cli & whisper-cli must auto-switch back to v3; custom external must be preserved
 for v3_cmd in llama-cli whisper-cli; do
     flag="--version"
     [ "${v3_cmd}" = "whisper-cli" ] && flag="--help"
     TRACE_SW="$(GGML_BACKEND_PATH="${V4_SO}" sh -x "${INSTALL_PREFIX}/bin/${v3_cmd}" "${flag}" 2>&1 >/dev/null)"
     printf "%s\n" "${TRACE_SW}" | grep -Fq "export GGML_BACKEND_PATH=${V3_SO}"
+    TRACE_SW2="$(GGML_BACKEND_PATH="${OMNI_SO}" sh -x "${INSTALL_PREFIX}/bin/${v3_cmd}" "${flag}" 2>&1 >/dev/null)"
+    printf "%s\n" "${TRACE_SW2}" | grep -Fq "export GGML_BACKEND_PATH=${V3_SO}"
     TRACE_CU="$(GGML_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/${v3_cmd}" "${flag}" 2>&1 >/dev/null)"
     if printf "%s\n" "${TRACE_CU}" | grep -Fq "export GGML_BACKEND_PATH="; then
         echo "ERROR: bin/${v3_cmd} overwrote custom external GGML_BACKEND_PATH" >&2
         exit 1
     fi
 done
-echo "PASS: bin/llama-cli and bin/whisper-cli auto-switched v4->v3 and respected custom external override"
+echo "PASS: bin/llama-cli and bin/whisper-cli auto-switched v4/omni->v3 and respected custom override"
+
+# Omni wrappers: default OMNI_O5_WARMUP_SPEECH=1, OMNI_T2W_DEVICE=gpu:0, auto-route to omni plugin, respect =0 override
+for omni_cmd in llama-omni-server llama-omni-cli; do
+    TRACE_OMNI="$(GGML_BACKEND_PATH="${V3_SO}" sh -x "${INSTALL_PREFIX}/bin/${omni_cmd}" --help 2>&1 >/dev/null)"
+    printf "%s\n" "${TRACE_OMNI}" | grep -Fq "export GGML_BACKEND_PATH=${OMNI_SO}"
+    printf "%s\n" "${TRACE_OMNI}" | grep -Fq "export OMNI_T2W_DEVICE=gpu:0"
+    printf "%s\n" "${TRACE_OMNI}" | grep -Fq ": 1"
+    printf "%s\n" "${TRACE_OMNI}" | grep -Fq "export OMNI_O5_WARMUP_SPEECH"
+
+    TRACE_OMNI_OFF="$(OMNI_O5_WARMUP_SPEECH=0 OMNI_T2W_DEVICE=cpu CV84X6_OMNI_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/${omni_cmd}" --help 2>&1 >/dev/null)"
+    printf "%s\n" "${TRACE_OMNI_OFF}" | grep -Fq "export GGML_BACKEND_PATH=${CUSTOM_SO}"
+    printf "%s\n" "${TRACE_OMNI_OFF}" | grep -Fq "export OMNI_T2W_DEVICE=cpu"
+    printf "%s\n" "${TRACE_OMNI_OFF}" | grep -Fq ": 0"
+done
+echo "PASS: bin/llama-omni-server & bin/llama-omni-cli routing and OMNI_O5_WARMUP_SPEECH default/override verified"
 
 echo "=== [6/6] Verify clean apt-get purge & user data preservation ==="
 apt-get purge -y cv84x6-gguf-jit

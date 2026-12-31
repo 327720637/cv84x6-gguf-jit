@@ -1,0 +1,112 @@
+# Reproducible Ubuntu 16.04 (glibc 2.23) PCIe amd64 Builder Image for cv84x6-gguf-jit.
+#
+# SPDX-License-Identifier: Apache-2.0
+#
+# Targets Ubuntu 16.04 (GLIBC <= 2.23) with GCC 9 (C++17), CMake 3.28, Ninja,
+# patchelf 0.18, and a private OpenSSL 3.0 LTS compiled natively against glibc 2.23.
+# The resulting unified cv84x6-gguf-jit_<ver>_amd64.deb bundles private
+# libstdc++.so.6, libgcc_s.so.1, libssl.so.3, and libcrypto.so.3 so a single
+# package runs across Ubuntu 16.04 through 26.04 PCIe hosts.
+FROM ubuntu:16.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG CMAKE_VERSION=3.28.6
+# Use patchelf 0.17.2: patchelf 0.18.0 has a known regression (NixOS/patchelf#492) that
+# misaligns newly added PT_LOAD segments on 2 MiB-aligned Ubuntu 16.04 binutils ELFs.
+ARG PATCHELF_VERSION=0.17.2
+ARG OPENSSL_VERSION=3.0.16
+
+# 1. Base toolchain + GCC 9 (C++17) from ubuntu-toolchain-r/test built for xenial glibc 2.23
+RUN apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends \
+        software-properties-common \
+        ca-certificates \
+        curl \
+        git \
+        make \
+        ninja-build \
+        perl \
+        python3 \
+        dpkg-dev \
+        fakeroot \
+        binutils \
+        xz-utils \
+        patch \
+        pkg-config && \
+    add-apt-repository -y ppa:ubuntu-toolchain-r/test && \
+    apt-get update -qq && \
+    apt-get install -y -qq --no-install-recommends \
+        gcc-9 \
+        g++-9 && \
+    update-alternatives --install /usr/bin/gcc gcc /usr/bin/gcc-9 90 && \
+    update-alternatives --install /usr/bin/g++ g++ /usr/bin/g++-9 90 && \
+    update-alternatives --install /usr/bin/cc  cc  /usr/bin/gcc-9 90 && \
+    update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-9 90 && \
+    rm -rf /var/lib/apt/lists/*
+
+# 2. Modern CMake (official portable x86_64 binary, runs on glibc >= 2.17)
+RUN curl -fsSL "https://github.com/Kitware/CMake/releases/download/v${CMAKE_VERSION}/cmake-${CMAKE_VERSION}-linux-x86_64.tar.gz" \
+        -o /tmp/cmake.tar.gz && \
+    tar -xzf /tmp/cmake.tar.gz -C /usr/local --strip-components=1 && \
+    rm -f /tmp/cmake.tar.gz && \
+    cmake --version
+
+# 3. Modern patchelf built natively with g++-9 (avoids Ubuntu 16.04 patchelf 0.9 ELF bugs)
+RUN curl -fsSL "https://github.com/NixOS/patchelf/releases/download/${PATCHELF_VERSION}/patchelf-${PATCHELF_VERSION}.tar.gz" \
+        -o /tmp/patchelf.tar.gz && \
+    mkdir -p /tmp/patchelf-src && \
+    tar -xzf /tmp/patchelf.tar.gz -C /tmp/patchelf-src --strip-components=1 && \
+    cd /tmp/patchelf-src && \
+    ./configure --prefix=/usr/local && \
+    make -j"$(nproc)" && \
+    make install && \
+    rm -rf /tmp/patchelf.tar.gz /tmp/patchelf-src && \
+    patchelf --version
+
+# 4. Private OpenSSL 3.0 LTS compiled natively against Ubuntu 16.04 glibc 2.23
+RUN curl -fsSL "https://github.com/openssl/openssl/releases/download/openssl-${OPENSSL_VERSION}/openssl-${OPENSSL_VERSION}.tar.gz" \
+        -o /tmp/openssl.tar.gz && \
+    mkdir -p /tmp/openssl-src && \
+    tar -xzf /tmp/openssl.tar.gz -C /tmp/openssl-src --strip-components=1 && \
+    cd /tmp/openssl-src && \
+    ./Configure linux-x86_64 \
+        --prefix=/opt/pcie-openssl3 \
+        --libdir=lib \
+        shared \
+        no-tests \
+        '-Wl,-rpath,$$ORIGIN' && \
+    make -j"$(nproc)" build_libs && \
+    make install_dev && \
+    rm -rf /tmp/openssl.tar.gz /tmp/openssl-src
+
+# 5. Stage private runtime libraries bundle and verify GLIBC <= 2.23 at image build time
+RUN mkdir -p /opt/pcie-runtime-libs && \
+    cp -L /usr/lib/x86_64-linux-gnu/libstdc++.so.6 /opt/pcie-runtime-libs/libstdc++.so.6 && \
+    cp -L /lib/x86_64-linux-gnu/libgcc_s.so.1      /opt/pcie-runtime-libs/libgcc_s.so.1 && \
+    cp -L /opt/pcie-openssl3/lib/libssl.so.3       /opt/pcie-runtime-libs/libssl.so.3 && \
+    cp -L /opt/pcie-openssl3/lib/libcrypto.so.3    /opt/pcie-runtime-libs/libcrypto.so.3 && \
+    python3 - <<'PY'
+import re, subprocess, sys
+libs = [
+    "/opt/pcie-runtime-libs/libstdc++.so.6",
+    "/opt/pcie-runtime-libs/libgcc_s.so.1",
+    "/opt/pcie-runtime-libs/libssl.so.3",
+    "/opt/pcie-runtime-libs/libcrypto.so.3",
+]
+pat = re.compile(r"\bGLIBC_([0-9]+(?:\.[0-9]+)+)\b")
+limit = (2, 23)
+for p in libs:
+    out = subprocess.check_output(["readelf", "-V", p], universal_newlines=True)
+    vers = sorted(set(tuple(int(x) for x in v.split(".")) for v in pat.findall(out)))
+    mx = vers[-1] if vers else (0, 0)
+    print("Runtime lib {}: max GLIBC_{}".format(p, ".".join(str(x) for x in mx)))
+    if mx > limit:
+        sys.stderr.write("ERROR: {} exceeds GLIBC_2.23\n".format(p))
+        sys.exit(1)
+PY
+
+ENV PCIE_OPENSSL_DIR=/opt/pcie-openssl3 \
+    PCIE_RUNTIME_LIBS_DIR=/opt/pcie-runtime-libs \
+    PCIE_MAX_GLIBC=2.23
+
+WORKDIR /work

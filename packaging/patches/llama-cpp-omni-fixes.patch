@@ -1,0 +1,71 @@
+diff --git a/tools/omni/omni.cpp b/tools/omni/omni.cpp
+index 98715c8..593266f 100644
+--- a/tools/omni/omni.cpp
++++ b/tools/omni/omni.cpp
+@@ -6679,6 +6679,37 @@ struct omni_context * omni_init(struct common_params * params, int media_type, b
+                 if (ctx_omni->version == omni::OmniVersion::O45) { ctx_omni->token2wav_buffer = {4218, 4218, 4218}; }
+                 ctx_omni->token2wav_wav_idx = 0;
+                 print_with_timestamp("Token2Wav: initialized successfully\n");
++                const char * warmup_env = std::getenv("OMNI_O5_WARMUP_SPEECH");
++                const bool warmup_enabled = warmup_env && warmup_env[0] != '\0' &&
++                                            std::strcmp(warmup_env, "0") != 0 &&
++                                            std::strcmp(warmup_env, "false") != 0 &&
++                                            std::strcmp(warmup_env, "FALSE") != 0;
++                if (ctx_omni->version == omni::OmniVersion::O5 && duplex_mode && warmup_enabled) {
++                    const auto t_w0 = std::chrono::high_resolution_clock::now();
++                    if (ctx_omni->ctx_tts_llama && ctx_omni->emb_text_weight) {
++                        const int tts_d = llama_n_embd(llama_get_model(ctx_omni->ctx_tts_llama));
++                        std::vector<float> warm_emb((size_t) tts_d * 2u, 0.0f);
++                        (void) tts_emb_text(ctx_omni, ctx_omni->tts_audio_bos_token_id, warm_emb.data(), tts_d);
++                        int n_past_w = 0;
++                        (void) prefill_with_emb_tts(ctx_omni, params, warm_emb.data(), 2, params->n_batch, &n_past_w);
++                        (void) prefill_with_emb_tts(ctx_omni, params, warm_emb.data(), 1, params->n_batch, &n_past_w);
++                        if (llama_memory_t mem = llama_get_memory(ctx_omni->ctx_tts_llama)) {
++                            llama_memory_seq_rm(mem, 0, 0, -1);
++                        }
++                    }
++                    if (ctx_omni->token2wav_session) {
++                        ctx_omni->token2wav_session->set_fc_turn_start(ctx_omni->fc_mode);
++                        if (ctx_omni->token2wav_session->begin_turn()) {
++                            std::vector<int32_t> dummy_toks(28, 0);
++                            std::vector<float> dummy_pcm;
++                            (void) ctx_omni->token2wav_session->feed_unit(dummy_toks, false, false, dummy_pcm);
++                            (void) ctx_omni->token2wav_session->abort_turn();
++                        }
++                    }
++                    const double w_ms = std::chrono::duration<double, std::milli>(
++                        std::chrono::high_resolution_clock::now() - t_w0).count();
++                    print_with_timestamp("SpeechWarmup (O5): Talker + Token2Wav warmed in %.1f ms\n", w_ms);
++                }
+             } else {
+                 ctx_omni->token2wav_session.reset();
+                 print_with_timestamp("Token2Wav: initialization failed\n");
+@@ -7287,7 +7318,8 @@ void llm_thread_func(omni_context* ctx_omni, common_params* params){
+                     if (has_slices) {
+                         for (int i = 1; i < n_chunks; i++) {
+                             eval_string(ctx_omni, params, "<slice>", params->n_batch, &ctx_omni->n_past, false);
+-                            prefill_with_emb(ctx_omni, params, embeds->vision_embed[i].data(), tokens_per_chunk,
++                            const int slice_tokens = (int)embeds->vision_embed[i].size() / hidden_size;
++                            prefill_with_emb(ctx_omni, params, embeds->vision_embed[i].data(), slice_tokens,
+                                             params->n_batch, &ctx_omni->n_past);
+                             eval_string(ctx_omni, params, "</slice>", params->n_batch, &ctx_omni->n_past, false);
+                         }
+@@ -12265,10 +12297,17 @@ static O5FusedPrefill duplex_do_prefill_one_fused(omni_context * ctx_omni, commo
+     const int c_cols = (c_chunks > 1 && nvg > c_chunks) ? packet->vision_grid.back().second : 0;
+     const std::pair<int, int> sgrid = (c_chunks > 1 && nvg > 1) ? packet->vision_grid[1] : std::pair<int, int>{0, 0};
+     const int c_stok = c_chunks > 1 ? (int) packet->vision_embed[1].size() / hidden_size : 0;
++    bool all_slices_uniform = true;
++    for (int i = 1; i < c_chunks; ++i) {
++        if ((int) packet->vision_embed[i].size() / hidden_size != c_stok) {
++            all_slices_uniform = false;
++            break;
++        }
++    }
+     const bool canvas = slot && ctx_omni->version == omni::OmniVersion::O5 && has_vision &&
+                         llama_n_pos_per_embd(llama_get_model(ctx_omni->ctx_llama)) == 4 &&
+                         cgrid.first > 0 && cgrid.first * cgrid.second == c_thumb &&
+-                        (c_chunks == 1 || (c_rows * c_cols == c_chunks - 1 && sgrid.first > 0 &&
++                        (c_chunks == 1 || (all_slices_uniform && c_rows * c_cols == c_chunks - 1 && sgrid.first > 0 &&
+                                            sgrid.first * sgrid.second == c_stok));
+     if (canvas) {
+         {
