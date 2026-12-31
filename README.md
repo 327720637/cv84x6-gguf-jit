@@ -19,7 +19,7 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ## 核心特性
 
-- **零改动对接多代上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v2/v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）、`sd-*`（文生图与音视频联合生成 Diffusion/DiT）、`0xShug0/audio.cpp`（TTS/ASR/音乐）、`OpenBMB/llama.cpp-omni`（`MiniCPM-o 5.5` 单芯 64GB 实硅 `1Hz` 实时全双工 `<|listen|> ~625 ms` / `<|speak|> ~668 ms`，已提供独立零冲突 `cv84x6-gguf-jit-omni` `.deb` 附加包）及 `onnxruntime-ggml`（ONNX Runtime GGML EP）。
+- **零改动对接多代上游 GGML 前端**：通过原生 `GGML_BACKEND_PATH` 动态加载 GGML Backend API v2/v3/v4 外置插件 `libggml-cv84x6.so`，直接运行零改动上游 `llama-*`（LLM/VLM/Embedding/Rerank）、`whisper-*`（语音识别）、`sd-*`（文生图与音视频联合生成 Diffusion/DiT）、`0xShug0/audio.cpp`（TTS/ASR/音乐）、`OpenBMB/llama.cpp-omni`（`MiniCPM-o 5.5` 单芯 64GB 实硅 `1Hz` 实时全双工 `<|listen|> ~557–627 ms` / `<|speak|> ~652–767 ms` 全程 `< 880 ms`，提供独立零冲突 `cv84x6-gguf-jit-omni` `.deb` 附加包）及 `onnxruntime-ggml`（ONNX Runtime GGML EP）。
 - **纯拓扑通用图融合（零模型名硬编码）**：按 GGML DAG 拓扑自动识别 Dense / Hybrid 3D&4D GDN+FA / 3:1 SWA+NoPE 4-Norm / Sparse MoE / Qwen4（HC + QSA + 0-ION Host PLE）/ Linear-HC + GDP + Latent MoE（`MXFP4`）/ Loop Transformer（`NVFP4`）/ 2D&3D ViT & 流式 F16 KV-Cache 音频编码器 / 流式 DiT+Conformer+HiFT 声码器 / 跨步 per-token AdaLN & 直连 3×3 Conv2D / 音频分块 Conv2D & TDNN 声纹编码器 / Embedding & Rerank 池化图，稳定 `fallback=0`。
 - **双芯硬件 C2C AllReduce 与异步流水协同**：支持 SoC + PCIe EP 及多 PCIe EP 双芯 `TP=2` / `PP=2`；`TP=2` 具备硬件 CDMA C2C BF16 AllReduce + 单发射整图融合（实测 `Qwen3.5-4B 61.21 t/s`、`Qwen3.8-27B 11.26 t/s (1.86×)`、`Muse-Glimmer-1.5-30B 13.30 t/s (1.86×)`、`Qwen3.6-35B-A3B` `tg128 64.84 t/s / pp2048 2,116 t/s`、`Qwen4-35B-A3B` `tg128 43.50 t/s / pp2048 1,261 t/s`，`ar_pct=0.0%`）；`PP=2` 具备常驻双线程异步乒乓流水线与原生 HC+QSA+PLE 4-stream 支持（实测 `Qwen3.6` `pp8192 2,272.5 t/s` / `SPLIT=19,21` **`2,349.5 t/s`**、`Qwen4` `pp4096 1,214.5 t/s` / `SPLIT=18,22` **`1,244.7 t/s`**、`Qwen3-0.6B` `pp2048 10,306.9 t/s (2.28×)`），无 C2C 拓扑下无感回退 `DeviceLink`（`FORCE_HOST_XFER=1` 衰减 `<0.7%`）。
 - **零二次量化直通与 TPU+VPP 双堆协同**：自定义 CV84X6 ION 权重缓冲区支持 `Q4_0` / `Q4_1` / `Q4_K` / `Q5_0` / `Q5_1` / `Q5_K` / `Q6_K` / `Q8_0` / `Q3_K` / `IQ3_S` / `IQ4_NL` / `IQ4_XS` / `MXFP4` / `NVFP4` / `BF16` / `F16` 原生无损重排与 `TPU + VPP` 双 ION 堆无缝扩展（64GB 单芯实测 95B `NemoChonk-Nano-95B-A7B` `pp512 592.8 t/s / tg128 17.78 t/s`），全栈通过 `CV84X6_POISON_ION_MIB=1024` 脏显存投毒逐位一致校验。
@@ -35,10 +35,10 @@ CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 
 
 ### 第 1 步：下载并校验单一整合 `.deb` 包
 
-从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.4.1` 为例，升级新版只需替换 `VER`）：
+从 **[GitHub Releases](https://github.com/zfsopv/cv84x6-gguf-jit/releases)** 获取最新版本号（以下以当前正式版 `v1.4.2` 为例，升级新版只需替换 `VER`）：
 
 ```bash
-VER=1.4.1
+VER=1.4.2
 BASE_URL="https://github.com/zfsopv/cv84x6-gguf-jit/releases/download/v${VER}"
 
 curl -fL -C - -O "${BASE_URL}/cv84x6-gguf-jit_${VER}_arm64.deb"
@@ -110,10 +110,10 @@ curl -s http://127.0.0.1:18080/v1/chat/completions \
 
 ### 可选独立附加包：安装 `cv84x6-gguf-jit-omni` 运行 `MiniCPM-o 5.5` 全双工
 
-自 **`v1.4.1`** 起，Release 同步提供独立的 **`cv84x6-gguf-jit-omni_${VER}_arm64.deb`** 附加包，内置 `OpenBMB/llama.cpp-omni`（`7908efa4` + 多切片越界读修复补丁）的 `llama-omni-server` / `llama-omni-cli` 以及配套 ABI 的 `libggml-cv84x6.so`。该包完全隔离安装于 `/opt/sophon/cv84x6-gguf-jit-omni/`，**与主包 `0` 文件重叠，可单独安装也可与主包并存互不干扰**：
+自 **`v1.4.1`** 起，Release 同步提供独立的 **`cv84x6-gguf-jit-omni_${VER}_arm64.deb`** 附加包，内置 `OpenBMB/llama.cpp-omni`（`7908efa4` + 多切片越界读修复与默认 `OMNI_O5_WARMUP_SPEECH=1` 首帧语音预热补丁）的 `llama-omni-server` / `llama-omni-cli` 以及配套 ABI 的 `libggml-cv84x6.so`。该包完全隔离安装于 `/opt/sophon/cv84x6-gguf-jit-omni/`，**与主包 `0` 文件重叠，可单独安装也可与主包并存互不干扰**：
 
 ```bash
-VER=1.4.1
+VER=1.4.2
 BASE_URL="https://github.com/zfsopv/cv84x6-gguf-jit/releases/download/v${VER}"
 
 # 1. 下载校验并安装独立 omni 附加包（不覆盖主包全局 GGML_BACKEND_PATH）
@@ -123,7 +123,7 @@ sha256sum -c SHA256SUMS.omni
 sudo apt-get install -y "./cv84x6-gguf-jit-omni_${VER}_arm64.deb"
 source /etc/profile
 
-# 2. 零手动环境变量探活（包装脚本自动路由至 omni 配套插件并默认 OMNI_T2W_DEVICE=gpu:0）
+# 2. 零手动环境变量探活（包装脚本自动路由至 omni 配套插件并默认 OMNI_T2W_DEVICE=gpu:0 与 OMNI_O5_WARMUP_SPEECH=1）
 llama-omni-server --list-devices
 
 # 3. 单独卸载 omni 附加包（不影响主包与模型数据）
