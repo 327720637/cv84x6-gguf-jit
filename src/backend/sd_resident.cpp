@@ -465,12 +465,16 @@ void ResidentBf16Pool::invalidate_overlapping(const GgmlRange& r, const ggml_ten
     if (!r.valid()) return;
     for (auto it = by_tensor_.begin(); it != by_tensor_.end(); ) {
         if (it->first != keep_tensor && ranges_overlap(it->second.range, r)) {
-            if (it->second.is_sink && it->second.dirty_ggml && !it->second.is_alias) {
-                materialize_entry(it->second);
-            }
             const bool force_erase = (force_erase_tensor != nullptr &&
                                       (it->first == force_erase_tensor ||
                                        it->first == force_erase_tensor->view_src));
+            const bool fully_covered = (it->second.range.valid() &&
+                                        r.off <= it->second.range.off &&
+                                        r.off + r.bytes >= it->second.range.off + it->second.range.bytes);
+            if ((it->second.is_sink || (force_erase && !fully_covered)) &&
+                it->second.dirty_ggml && !it->second.is_alias) {
+                materialize_entry(it->second);
+            }
             // If this resident tensor is still live for a later fused NPU segment (ggml_gallocr
             // frequently reuses an earlier tensor's GGML buffer address once intermediate nodes
             // like PERMUTE/CONT finish, e.g. Q/K/V MUL_MATs before fused JointAttention), keep
@@ -629,7 +633,7 @@ bool ResidentBf16Pool::ensure_input_bf16(const ggml_tensor* t, uint64_t& out_bf1
 
 uint64_t ResidentBf16Pool::alloc_output_bf16(const ggml_tensor* out, size_t elems) {
     const GgmlRange r = ggml_range_of(out);
-    invalidate_overlapping(r, out, nullptr);
+    invalidate_overlapping(r, out, (out && out->view_src) ? out : nullptr);
     const size_t bytes = align_up_sz(std::max<size_t>(elems * sizeof(uint16_t), 256u), 256u);
     const uint64_t off = alloc_resident_slot(bytes, /*allow_recycle=*/true);
 
@@ -654,7 +658,8 @@ uint64_t ResidentBf16Pool::alloc_batched_outputs_bf16(const std::vector<const gg
     int max_lu = cur_node_idx_;
     bool any_sink = false;
     for (size_t i = 0; i < outs.size(); ++i) {
-        invalidate_overlapping(ggml_range_of(outs[i]), outs[i], nullptr);
+        invalidate_overlapping(ggml_range_of(outs[i]), outs[i],
+                               (outs[i] && outs[i]->view_src) ? outs[i] : nullptr);
         total_elems += elems_per_out[i];
         auto luit = last_use_.find(outs[i]);
         if (luit != last_use_.end() && luit->second > max_lu) max_lu = luit->second;

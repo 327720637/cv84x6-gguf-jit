@@ -944,7 +944,7 @@ bool SegmentRun::concat() {
                 out_is_f32 = false;
                 return true;
             }
-            if (v.base && v.base->type == GGML_TYPE_F32 && v.base->buffer &&
+            if (v.base && v.base->view_src == nullptr && v.base->type == GGML_TYPE_F32 && v.base->buffer &&
                 !ggml_backend_buffer_is_host(v.base->buffer)) {
                 if (auto* bctx = find_buffer(v.base->buffer)) {
                     if (bctx->ion.valid()) {
@@ -1152,7 +1152,7 @@ bool SegmentRun::direct_copy_4d() {
         if (pool.lookup_resident_bf16(vs.base, roff, rel)) {
             src_dev = pool.resident_ion().device_addr() + roff + vs.elem_off * sizeof(uint16_t);
             src_is_f32 = false;
-        } else if (vs.base && vs.base->type == GGML_TYPE_F32 && vs.base->buffer &&
+        } else if (vs.base && vs.base->view_src == nullptr && vs.base->type == GGML_TYPE_F32 && vs.base->buffer &&
                    !ggml_backend_buffer_is_host(vs.base->buffer)) {
             auto* bctx = find_buffer(vs.base->buffer);
             if (bctx && bctx->ion.valid()) {

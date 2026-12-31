@@ -1347,6 +1347,125 @@ TEST_CASE(structural_graph_plan_cache_rebind_parity) {
     ASSERT_TRUE(cosine_sim(got1, got2, me_cross) < 0.95);
 }
 
+TEST_CASE(inplace_clamp_followed_by_offset_view_cont_parity) {
+    // Reproduces the exact streaming vocoder tail pattern where an in-place GGML_OP_CLAMP
+    // (out->view_src == src[0], resident in resident_ion) is followed by an offset VIEW
+    // (whose flattened view_src skips past the in-place op back to the pre-clamp tensor)
+    // and CONT (matched by try_parse_2d_strided_view -> LayoutTransform2D strided copy).
+    constexpr int C = 16;
+    constexpr int T = 483; // C * T = 7728 >= 2048
+    constexpr int N = C * T;
+    constexpr int SKIP = 40;
+    constexpr int OUT_N = N - SKIP;
+
+    auto run_one = [&](bool use_npu) -> std::vector<float> {
+        XorShift rng;
+        rng.s = 0x55667788u;
+        std::vector<uint8_t> wmeta(64 * ggml_tensor_overhead());
+        std::vector<uint8_t> gmeta(512 * ggml_tensor_overhead() + ggml_graph_overhead_custom(512, false));
+        ggml_context* ctx_w = ggml_init({wmeta.size(), wmeta.data(), true});
+        ggml_context* ctx_g = ggml_init({gmeta.size(), gmeta.data(), true});
+
+        // Identity linear projection classifies the graph as an SD/audio NPU graph.
+        ggml_tensor* w_lin = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, C, C);
+        std::vector<float> eye(static_cast<size_t>(C * C), 0.0f);
+        for (int i = 0; i < C; ++i) eye[static_cast<size_t>(i * C + i)] = 1.0f;
+        std::vector<TensorInit> w_inits = { make_init(w_lin, std::move(eye)) };
+
+        ggml_tensor* x_in = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, C, T);
+        std::vector<TensorInit> g_inits = {
+            make_init(x_in, rand_f32(rng, static_cast<size_t>(N), -35.0f, 35.0f))
+        };
+
+        // Pre-clamp tensor computed on NPU -> resident in resident_ion with values in [-35, 35].
+        ggml_tensor* mm = ggml_mul_mat(ctx_g, w_lin, x_in);
+        ggml_tensor* pre = ggml_cont(ctx_g, ggml_reshape_2d(ctx_g, mm, N, 1));
+        ggml_tensor* clamped = ggml_clamp_inplace(ctx_g, pre, -0.99f, 0.99f);
+        ggml_tensor* tail = ggml_view_1d(ctx_g, clamped, OUT_N, static_cast<size_t>(SKIP) * sizeof(float));
+        ggml_tensor* out = ggml_cont(ctx_g, tail);
+
+        ggml_backend_t be = use_npu ? ggml_backend_dev_init(load_cv84x6_dev(), nullptr) : ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr);
+        if (!use_npu) ggml_backend_cpu_set_n_threads(be, 1);
+        auto out_v = exec_graph_on_backend(be, ctx_w, ctx_g, out, w_inits, g_inits);
+        ggml_backend_free(be);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+        return out_v;
+    };
+
+    auto ref = run_one(false);
+    auto got = run_one(true);
+    ASSERT_EQ(ref.size(), static_cast<size_t>(OUT_N));
+    ASSERT_EQ(got.size(), static_cast<size_t>(OUT_N));
+    float got_peak = 0.0f;
+    for (float v : got) got_peak = std::max(got_peak, std::fabs(v));
+    ASSERT_TRUE(got_peak <= 1.0f);
+    float max_e = 0.0f;
+    double cos = cosine_sim(ref, got, max_e);
+    ASSERT_TRUE(cos >= 0.9999);
+    ASSERT_TRUE(max_e <= 0.02f);
+}
+
+TEST_CASE(inplace_clamp_followed_by_4d_strided_view_cont_and_repeat_parity) {
+    // Covers try_parse_4d_strided_view (non-contiguous VIEW -> CONT) and GGML_OP_REPEAT
+    // downstream of an in-place GGML_OP_CLAMP whose flattened view_src points to pre-clamp data.
+    constexpr int W = 64, H = 40;
+    constexpr int CW = 32, CH = 36, OFF_X = 8, OFF_Y = 2;
+
+    auto run_one = [&](bool use_npu) -> std::vector<float> {
+        XorShift rng;
+        rng.s = 0x99AABBCCu;
+        std::vector<uint8_t> wmeta(64 * ggml_tensor_overhead());
+        std::vector<uint8_t> gmeta(512 * ggml_tensor_overhead() + ggml_graph_overhead_custom(512, false));
+        ggml_context* ctx_w = ggml_init({wmeta.size(), wmeta.data(), true});
+        ggml_context* ctx_g = ggml_init({gmeta.size(), gmeta.data(), true});
+
+        ggml_tensor* w_lin = ggml_new_tensor_2d(ctx_w, GGML_TYPE_F32, W, W);
+        std::vector<float> eye(static_cast<size_t>(W * W), 0.0f);
+        for (int i = 0; i < W; ++i) eye[static_cast<size_t>(i * W + i)] = 1.0f;
+        std::vector<TensorInit> w_inits = { make_init(w_lin, std::move(eye)) };
+
+        ggml_tensor* x_in = ggml_new_tensor_2d(ctx_g, GGML_TYPE_F32, W, H);
+        ggml_tensor* rep_like = ggml_new_tensor_3d(ctx_g, GGML_TYPE_F32, CW, CH, 2);
+        std::vector<TensorInit> g_inits = {
+            make_init(x_in, rand_f32(rng, static_cast<size_t>(W * H), -20.0f, 20.0f)),
+            make_init(rep_like, std::vector<float>(static_cast<size_t>(CW * CH * 2), 0.0f))
+        };
+
+        ggml_tensor* pre = ggml_mul_mat(ctx_g, w_lin, x_in);
+        ggml_tensor* clamped = ggml_clamp_inplace(ctx_g, pre, -0.99f, 0.99f);
+        // Strided 2D crop (non-contiguous -> DirectCopy4D via try_parse_4d_strided_view)
+        ggml_tensor* crop = ggml_view_2d(ctx_g, clamped, CW, CH, clamped->nb[1],
+                                         static_cast<size_t>(OFF_Y * W + OFF_X) * sizeof(float));
+        ggml_tensor* cont_crop = ggml_cont(ctx_g, crop);
+        // Repeat directly on strided view of in-place clamped tensor -> DirectCopy4D REPEAT
+        ggml_tensor* rep = ggml_repeat(ctx_g, crop, rep_like);
+        ggml_tensor* out = ggml_add(ctx_g, rep, ggml_reshape_3d(ctx_g, cont_crop, CW, CH, 1));
+
+        ggml_backend_t be = use_npu ? ggml_backend_dev_init(load_cv84x6_dev(), nullptr) : ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr);
+        if (!use_npu) ggml_backend_cpu_set_n_threads(be, 1);
+        auto out_v = exec_graph_on_backend(be, ctx_w, ctx_g, out, w_inits, g_inits);
+        ggml_backend_free(be);
+        ggml_free(ctx_g);
+        ggml_free(ctx_w);
+        return out_v;
+    };
+
+    auto ref = run_one(false);
+    auto got = run_one(true);
+    ASSERT_EQ(ref.size(), static_cast<size_t>(CW * CH * 2));
+    ASSERT_EQ(got.size(), static_cast<size_t>(CW * CH * 2));
+    float got_peak = 0.0f;
+    for (float v : got) got_peak = std::max(got_peak, std::fabs(v));
+    ASSERT_TRUE(got_peak <= 2.0f);
+    float max_e = 0.0f;
+    double cos = cosine_sim(ref, got, max_e);
+    ASSERT_TRUE(cos >= 0.9999);
+    ASSERT_TRUE(max_e <= 0.03f);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path/to/libggml-cv84x6.so>\n", argv[0]);

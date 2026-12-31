@@ -3282,6 +3282,42 @@ void SegmentPlanner::match_glu(int i, const ggml_tensor* n) {
 
 namespace {
 
+// Unwrap pure zero-data-movement metadata views (VIEW/RESHAPE/PERMUTE/TRANSPOSE)
+// along logical src[0] edges, stopping at any compute op (including in-place ops
+// like GGML_OP_CLAMP whose ggml_new_tensor_impl-flattened view_src skips past the op).
+bool unwrap_logical_view_base(const ggml_tensor* t, const ggml_tensor*& out_base,
+                              uint64_t& out_byte_offs) {
+    const ggml_tensor* base = t;
+    uint64_t total_offs = 0;
+    int guard = 0;
+    while (base && guard++ < 16) {
+        if (base->op == GGML_OP_VIEW && base->src[0]) {
+            size_t rel_bytes = 0;
+            std::memcpy(&rel_bytes, base->op_params, sizeof(rel_bytes));
+            total_offs += static_cast<uint64_t>(rel_bytes);
+            base = base->src[0];
+        } else if ((base->op == GGML_OP_RESHAPE ||
+                    base->op == GGML_OP_PERMUTE ||
+                    base->op == GGML_OP_TRANSPOSE) && base->src[0]) {
+            base = base->src[0];
+        } else if (base->op == GGML_OP_NONE && base->view_src) {
+            total_offs += static_cast<uint64_t>(base->view_offs);
+            base = base->view_src;
+        } else {
+            break;
+        }
+    }
+    if (!base || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) return false;
+    if (base->op == GGML_OP_VIEW || base->op == GGML_OP_RESHAPE ||
+        base->op == GGML_OP_PERMUTE || base->op == GGML_OP_TRANSPOSE) {
+        return false;
+    }
+    if (base->op == GGML_OP_NONE && base->view_src != nullptr) return false;
+    out_base = base;
+    out_byte_offs = total_offs;
+    return true;
+}
+
 bool try_parse_2d_strided_view(const ggml_tensor* v, const ggml_tensor*& out_base,
                                uint32_t& out_rows, uint32_t& out_cols,
                                uint32_t& out_stride, uint64_t& out_elem_off) {
@@ -3314,15 +3350,9 @@ bool try_parse_2d_strided_view(const ggml_tensor* v, const ggml_tensor*& out_bas
     if (cols == 0 || cols > 65535u || rows == 0 || (row_stride_b % sizeof(float)) != 0) return false;
     const uint32_t stride = static_cast<uint32_t>(row_stride_b / sizeof(float));
     if (stride < cols) return false;
-    // Walk view_src all the way to the root tensor (ggml_new_tensor_impl accumulates view_offs).
-    const ggml_tensor* base = v;
+    const ggml_tensor* base = nullptr;
     uint64_t total_offs = 0;
-    int guard = 0;
-    while (base && base->view_src && guard++ < 16) {
-        total_offs += static_cast<uint64_t>(base->view_offs);
-        base = base->view_src;
-    }
-    if (!base || base->view_src != nullptr || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) return false;
+    if (!unwrap_logical_view_base(v, base, total_offs)) return false;
     if ((total_offs % sizeof(float)) != 0) return false;
     const uint64_t elem_off = total_offs / sizeof(float);
     const uint64_t base_elems = static_cast<uint64_t>(ggml_nelements(base));
@@ -3514,14 +3544,9 @@ static bool try_parse_4d_strided_view(const ggml_tensor* t, SdGraphSegment::Stri
         out.ne[d] = static_cast<uint32_t>(t->ne[d]);
         out.stride[d] = static_cast<uint32_t>(st_el);
     }
-    const ggml_tensor* base = t;
+    const ggml_tensor* base = nullptr;
     uint64_t total_offs = 0;
-    int guard = 0;
-    while (base && base->view_src && guard++ < 16) {
-        total_offs += static_cast<uint64_t>(base->view_offs);
-        base = base->view_src;
-    }
-    if (!base || base->view_src != nullptr || base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base)) {
+    if (!unwrap_logical_view_base(t, base, total_offs)) {
         return false;
     }
     if ((total_offs % sizeof(float)) != 0) return false;
@@ -3643,15 +3668,9 @@ void SegmentPlanner::match_direct_copy_4d(int i, const ggml_tensor* n) {
                          : ((src->ne[d] == 1 && n->ne[d] > 1) ? 0u
                             : static_cast<uint32_t>(src->nb[d] / sizeof(float)));
         }
-        const ggml_tensor* base = src;
+        const ggml_tensor* base = nullptr;
         uint64_t total_offs = 0;
-        int guard = 0;
-        while (base && base->view_src && guard++ < 16) {
-            total_offs += static_cast<uint64_t>(base->view_offs);
-            base = base->view_src;
-        }
-        if (!base || base->view_src != nullptr || base->type != GGML_TYPE_F32 ||
-            !ggml_is_contiguous(base) || (total_offs % sizeof(float)) != 0) {
+        if (!unwrap_logical_view_base(src, base, total_offs) || (total_offs % sizeof(float)) != 0) {
             return;
         }
         s4.base = base;
@@ -3692,8 +3711,13 @@ void SegmentPlanner::match_direct_copy_4d(int i, const ggml_tensor* n) {
         }
         SdGraphSegment::Strided4dViewSpec s4, d4;
         if (!try_parse_4d_strided_view(n->src[0], s4) || !try_parse_4d_strided_view(n->src[1], d4)) return;
-        if (!d4.base || !d4.base->buffer || ggml_backend_buffer_is_host(d4.base->buffer)) return;
-        if (s4.base == d4.base) return; // Avoid in-place overlap hazard
+        if (!d4.base || d4.base->view_src != nullptr || !d4.base->buffer ||
+            ggml_backend_buffer_is_host(d4.base->buffer)) {
+            return;
+        }
+        const ggml_tensor* s4_root = s4.base;
+        for (int g = 0; s4_root && s4_root->view_src && g < 16; ++g) s4_root = s4_root->view_src;
+        if (s4.base == d4.base || s4_root == d4.base) return; // Avoid in-place overlap hazard
         SdGraphSegment seg;
         seg.kind = SdGraphSegment::Kind::DirectCopy4D;
         seg.input = s4.base;
