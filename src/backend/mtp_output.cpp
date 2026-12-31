@@ -156,21 +156,29 @@ void MtpRequest::publish_logits(MultiDeviceGroup* group, uint32_t vocab_rank) {
     // Materialize logits / d2t / TopK backend sampling / Greedy backend sampling!
     if (m.has_lm_head && fused_lm_ran && m.n_outputs > 0) {
         const size_t draft_elems = static_cast<size_t>(m.n_outputs) * m.draft_vocab_size;
-        // A plain logits tensor is backed by the pending ION entry below.
-        // Gather eagerly only for host sampling or draft-to-target remapping.
-        const bool need_values = m.has_d2t || !m.topk_rows.empty() || !m.sampled_rows.empty();
+        const bool need_full_d2t = m.has_d2t && d2t_ptr != nullptr && m.logits_tensor != nullptr &&
+                                   m.topk_rows.empty() && m.sampled_rows.empty();
+        // Fast parallel per-rank local TopK / Greedy directly on each rank's logits_ion
+        // (avoids full-vocab gather_tp_logits copy & single-threaded CPU scan on every draft step!)
+        const bool parallel_sharded_sample =
+            group && !need_full_d2t && (!m.topk_rows.empty() || !m.sampled_rows.empty()) &&
+            vocab_rank > 0 && vocab_rank < m.draft_vocab_size;
+
         const uint16_t* logits_bf16 = nullptr;
-        if (need_values && group) {
-            logits_bf16 = gather_tp_logits(ctx, *group, m.n_outputs, m.draft_vocab_size, vocab_rank);
-        } else if (need_values) {
-            const uint16_t* mapped_l = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(ctx.logits_ion.map()) : nullptr;
-            if (mapped_l) {
-                ctx.logits_ion.invalidate(0, draft_elems * sizeof(uint16_t));
-                logits_bf16 = mapped_l;
+        const bool need_values = need_full_d2t || !m.topk_rows.empty() || !m.sampled_rows.empty();
+        if (need_values && !parallel_sharded_sample) {
+            if (group) {
+                logits_bf16 = gather_tp_logits(ctx, *group, m.n_outputs, m.draft_vocab_size, vocab_rank);
             } else {
-                ctx.host_bf16_out.resize(draft_elems);
-                ctx.logits_ion.download(ctx.host_bf16_out.data(), draft_elems * sizeof(uint16_t), 0);
-                logits_bf16 = ctx.host_bf16_out.data();
+                const uint16_t* mapped_l = ctx.opt_mmap_ion ? static_cast<const uint16_t*>(ctx.logits_ion.map()) : nullptr;
+                if (mapped_l) {
+                    ctx.logits_ion.invalidate(0, draft_elems * sizeof(uint16_t));
+                    logits_bf16 = mapped_l;
+                } else {
+                    ctx.host_bf16_out.resize(draft_elems);
+                    ctx.logits_ion.download(ctx.host_bf16_out.data(), draft_elems * sizeof(uint16_t), 0);
+                    logits_bf16 = ctx.host_bf16_out.data();
+                }
             }
         }
 
@@ -190,8 +198,7 @@ void MtpRequest::publish_logits(MultiDeviceGroup* group, uint32_t vocab_rank) {
                 lb->host_shadows.erase(loff);
                 lb->pending_logits[loff] = std::move(pe);
             }
-        } else if (m.has_d2t && d2t_ptr != nullptr && m.logits_tensor != nullptr &&
-                   m.topk_rows.empty() && m.sampled_rows.empty()) {
+        } else if (need_full_d2t) {
             const size_t full_elems = static_cast<size_t>(m.n_outputs) * m.full_vocab_size;
             ctx.host_f32_out.resize(full_elems);
             apply_d2t_scatter_bf16_to_f32(logits_bf16, d2t_ptr, m.n_outputs,
@@ -199,6 +206,110 @@ void MtpRequest::publish_logits(MultiDeviceGroup* group, uint32_t vocab_rank) {
                                           ctx.host_f32_out.data());
             write_tensor_from_host(m.logits_tensor, ctx.host_f32_out.data(),
                                    full_elems * sizeof(float), /*keep_shadow=*/true);
+        }
+
+        if (parallel_sharded_sample) {
+            const size_t n_ranks = ctx.multi_sub_ctxs.size();
+            std::vector<std::vector<std::vector<SampleCand>>> rank_topk(
+                n_ranks, std::vector<std::vector<SampleCand>>(m.topk_rows.size()));
+            std::vector<std::vector<uint32_t>> rank_arg_id(
+                n_ranks, std::vector<uint32_t>(m.sampled_rows.size(), 0));
+            std::vector<std::vector<float>> rank_arg_val(
+                n_ranks, std::vector<float>(m.sampled_rows.size(), -1e30f));
+
+            group->parallel_run([&](size_t r) {
+                auto& sc = *ctx.multi_sub_ctxs[r];
+                const uint32_t v_off = static_cast<uint32_t>(r) * vocab_rank;
+                const uint32_t v_len = (v_off < m.draft_vocab_size)
+                                           ? std::min<uint32_t>(vocab_rank, m.draft_vocab_size - v_off)
+                                           : 0u;
+                if (v_len == 0u) return;
+                const size_t rank_elems = static_cast<size_t>(m.n_outputs) * v_len;
+                const uint16_t* base = nullptr;
+                const uint16_t* mapped = sc.opt_mmap_ion
+                                             ? static_cast<const uint16_t*>(sc.logits_ion.map())
+                                             : nullptr;
+                if (mapped) {
+                    sc.logits_ion.invalidate(0, rank_elems * sizeof(uint16_t));
+                    base = mapped;
+                } else {
+                    sc.host_bf16_out.resize(rank_elems);
+                    sc.logits_ion.download(sc.host_bf16_out.data(), rank_elems * sizeof(uint16_t), 0);
+                    base = sc.host_bf16_out.data();
+                }
+                for (size_t ti = 0; ti < m.topk_rows.size(); ++ti) {
+                    const uint32_t row = std::min(m.topk_rows[ti].row_idx, m.n_outputs - 1u);
+                    const uint16_t* rp = base + static_cast<size_t>(row) * v_len;
+                    const size_t k = static_cast<size_t>(std::max<int32_t>(1, m.topk_rows[ti].k));
+                    auto& out_c = rank_topk[r][ti];
+                    bf16_topk_neon(rp, v_len, std::min<size_t>(k, v_len), out_c);
+                    for (auto& c : out_c) c.id += static_cast<int32_t>(v_off);
+                }
+                for (size_t si = 0; si < m.sampled_rows.size(); ++si) {
+                    const uint32_t row = std::min(m.sampled_rows[si].row_idx, m.n_outputs - 1u);
+                    const uint16_t* rp = base + static_cast<size_t>(row) * v_len;
+                    const uint32_t lb = argmax_bf16_neon(rp, v_len);
+                    rank_arg_id[r][si] = v_off + lb;
+                    rank_arg_val[r][si] = (lb < v_len) ? bf16_to_f32(rp[lb]) : -1e30f;
+                }
+            });
+
+            std::vector<SampleCand> merged;
+            std::vector<int32_t> cand_ids;
+            std::vector<float> cand_logits;
+            for (size_t ti = 0; ti < m.topk_rows.size(); ++ti) {
+                const auto& tk = m.topk_rows[ti];
+                const size_t k = static_cast<size_t>(std::max<int32_t>(1, tk.k));
+                merged.clear();
+                for (size_t r = 0; r < n_ranks; ++r) {
+                    merged.insert(merged.end(), rank_topk[r][ti].begin(), rank_topk[r][ti].end());
+                }
+                std::sort(merged.begin(), merged.end(), [](const SampleCand& a, const SampleCand& b) {
+                    return (a.logit != b.logit) ? (a.logit > b.logit) : (a.id < b.id);
+                });
+                if (merged.size() > k) merged.resize(k);
+                cand_ids.resize(merged.size());
+                cand_logits.resize(merged.size());
+                for (size_t i = 0; i < merged.size(); ++i) {
+                    cand_ids[i] = merged[i].id;
+                    cand_logits[i] = merged[i].logit;
+                }
+                if (m.has_d2t && d2t_ptr != nullptr) {
+                    map_d2t_token_ids(cand_ids.data(), cand_ids.size(), d2t_ptr, m.draft_vocab_size);
+                }
+                if (tk.candidates_tensor != nullptr) {
+                    write_tensor_from_host(tk.candidates_tensor, cand_ids.data(),
+                                           cand_ids.size() * sizeof(int32_t), /*keep_shadow=*/true);
+                }
+                if (tk.logits_tensor != nullptr) {
+                    write_tensor_from_host(tk.logits_tensor, cand_logits.data(),
+                                           cand_logits.size() * sizeof(float), /*keep_shadow=*/true);
+                }
+                ctx.stats.backend_stoch_hits++;
+            }
+
+            for (size_t si = 0; si < m.sampled_rows.size(); ++si) {
+                const auto& sr = m.sampled_rows[si];
+                uint32_t best = rank_arg_id[0][si];
+                float max_l = rank_arg_val[0][si];
+                for (size_t r = 1; r < n_ranks; ++r) {
+                    if (rank_arg_val[r][si] > max_l) {
+                        max_l = rank_arg_val[r][si];
+                        best = rank_arg_id[r][si];
+                    }
+                }
+                int32_t tok = static_cast<int32_t>(best);
+                if (m.has_d2t && d2t_ptr != nullptr) {
+                    map_d2t_token_ids(&tok, 1u, d2t_ptr, m.draft_vocab_size);
+                }
+                if (sr.is_temp0_greedy) {
+                    if (sr.candidates) write_tensor_from_host(sr.candidates, &tok, sizeof(int32_t), true);
+                    if (sr.logits_tensor) write_tensor_from_host(sr.logits_tensor, &max_l, sizeof(float), true);
+                }
+                if (sr.token_tensor) write_tensor_from_host(sr.token_tensor, &tok, sizeof(int32_t), true);
+                ctx.stats.backend_argmax_hits++;
+            }
+            return;
         }
 
         // TopK-only backend sampling (used by llama.cpp common_speculative_impl_draft_mtp!)

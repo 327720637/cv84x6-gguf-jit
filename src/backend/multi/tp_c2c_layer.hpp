@@ -14,6 +14,12 @@ inline detail::LayerBindings unbind_tp_prefill_layer(TransformerLayerConfig& cfg
         : Bindings::attention(cfg.weights, cfg.kv_k_layer_offset, cfg.kv_v_layer_offset);
     if (cfg.is_gdn) {
         bindings.set(PatchRole::Weight, cfg.gdn_conv_w_tag, cfg.weights.conv_w, kSlotGdnConvW);
+        if (cfg.gdn_is_replay) {
+            bindings.set(PatchRole::Custom, kTagGdnSpk, cfg.gdn_spk_layer_offset, kSlotGdnSpk);
+            bindings.set(PatchRole::Custom, kTagGdnSpv, cfg.gdn_spv_layer_offset, kSlotGdnSpv);
+            bindings.set(PatchRole::Custom, kTagGdnSpgb, cfg.gdn_spgb_layer_offset, kSlotGdnSpgb);
+            cfg.gdn_spk_layer_offset = cfg.gdn_spv_layer_offset = cfg.gdn_spgb_layer_offset = 0;
+        }
         cfg.kv_bucket = 0;
         cfg.rope_mask = {};
     }

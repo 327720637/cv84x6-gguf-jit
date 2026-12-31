@@ -968,14 +968,28 @@ TEST_CASE(c2c_projection_reduces_partial_stripes_and_scatter) {
     for (auto& rank : ranks)
         ASSERT_EQ(std::memcmp(rank.region_data(mm.tag_output), expected.data(), bytes), 0);
 
-    // A second M tile would reuse the scratch while the exchange is live.
+    // Multi-M tiling (tm = M/2) now allocates disjoint packed scratch per M-tile
+    // and pipelines seamlessly across M-passes with bit-exact dual-rank parity.
     MultiCoreCmdBuffer split(kCoreNum, 0);
-    const auto before = exchange.sequence;
     mm.force_tm = mm.M / 2u;
-    emit_dq2_matmul_4core(split, mm, &exchange);
+    C2cProjection split_ex{bytes, 1u};
+    emit_dq2_matmul_4core(split, mm, &split_ex);
     split.finalize();
-    ASSERT_TRUE(!exchange.emitted && !split.has_cdma());
-    ASSERT_EQ(exchange.sequence, before);
+    ASSERT_TRUE(split_ex.emitted && split.has_cdma());
+    ASSERT_TRUE(verify_cmd_buffer(split).ok);
+    for (auto& rank : ranks) std::memset(rank.region_data(mm.tag_output), 0xff, bytes * 2u);
+    ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(ranks[0], ranks[1], split, split, true).ok);
+    for (auto& rank : ranks)
+        ASSERT_EQ(std::memcmp(rank.region_data(mm.tag_output), expected.data(), bytes), 0);
+
+    // Non-contiguous output stride stays ineligible and leaves sequence untouched.
+    MultiCoreCmdBuffer strided(kCoreNum, 0);
+    const auto before = split_ex.sequence;
+    mm.out_n_stride = mm.N + 64u;
+    emit_dq2_matmul_4core(strided, mm, &split_ex);
+    strided.finalize();
+    ASSERT_TRUE(!split_ex.emitted && !strided.has_cdma());
+    ASSERT_EQ(split_ex.sequence, before);
 }
 
 TEST_CASE(c2c_prefill_chunked_dual_rank_g3_bit_exact) {
@@ -3136,6 +3150,315 @@ TEST_CASE(c2c_prefill_32layer_hybrid_m11_and_m64_dual_rank_parity) {
                 ASSERT_TRUE(saw_nan);
             }
         }
+    }
+}
+
+TEST_CASE(c2c_single_core_copy_up_to_8192_elems) {
+    // Payloads up to 8192 BF16 elements (16 KiB, covering H=5120..8192) use
+    // Core 3 single-core DDR<->L2 staging with zero 4-core GDMA-only barriers.
+    for (uint32_t n_elems : {5120u, 8192u}) {
+        MultiCoreCmdBuffer cmd2(4, 0);
+        uint16_t msg = 0x18;
+        uint32_t seq = 0;
+        emit_c2c_allreduce_bf16_2chip(cmd2, kTagActNeuron, 0ULL, 0ULL, n_elems, msg, seq,
+                                      /*skip_start_barrier=*/true);
+        cmd2.finalize();
+        ASSERT_TRUE(verify_cmd_buffer(cmd2).ok);
+        // Core 0/1/2 only emit the ending all-cores barrier (2 GDMA sys cmds + chain_end = 3).
+        for (uint32_t c = 0; c < 3u; ++c) {
+            ASSERT_EQ(cmd2.core(c).gdma_cmd_count(), 3u);
+        }
+
+        // Dual-rank ISA emulation bit-exact check against BF16 addition reference
+        std::array<IsaEmulator, 2> emus;
+        std::vector<uint16_t> r0(n_elems), r1(n_elems), ref(n_elems);
+        for (uint32_t i = 0; i < n_elems; ++i) {
+            const float a = static_cast<float>((int(i % 29) - 14)) * 0.125f;
+            const float b = static_cast<float>((int((i * 7) % 31) - 15)) * 0.125f;
+            r0[i] = f32_to_bf16(a);
+            r1[i] = f32_to_bf16(b);
+            ref[i] = f32_to_bf16(bf16_to_f32(r0[i]) + bf16_to_f32(r1[i]));
+        }
+        const size_t bytes = static_cast<size_t>(n_elems) * sizeof(uint16_t);
+        std::memcpy(emus[0].alloc_region(kTagActNeuron, bytes), r0.data(), bytes);
+        std::memcpy(emus[1].alloc_region(kTagActNeuron, bytes), r1.data(), bytes);
+        ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(emus[0], emus[1], cmd2, cmd2, true).ok);
+        ASSERT_EQ(std::memcmp(emus[0].region_data(kTagActNeuron), ref.data(), bytes), 0);
+        ASSERT_EQ(std::memcmp(emus[1].region_data(kTagActNeuron), ref.data(), bytes), 0);
+
+        // 4-chip AllReduce also accepts up to 8192 elements on its single-core path
+        for (uint32_t rank = 0; rank < 4u; ++rank) {
+            MultiCoreCmdBuffer cmd4(4, 0);
+            uint16_t m4 = 0x18;
+            uint32_t s4 = 0;
+            emit_c2c_allreduce_bf16_nchip(cmd4, 4u, rank, C2cTopologyKind::QuadSwitch,
+                                          kTagActNeuron, 0ULL, 0ULL, n_elems, m4, s4, true);
+            cmd4.finalize();
+            ASSERT_TRUE(verify_cmd_buffer(cmd4).ok);
+            for (uint32_t c = 0; c < 3u; ++c) {
+                ASSERT_EQ(cmd4.core(c).gdma_cmd_count(), 3u);
+            }
+        }
+    }
+}
+
+TEST_CASE(c2c_appendable_layer_template_bit_exact) {
+    // Verify AppendableCoreTemplate + LayerBindings::apply + CdmaCmdStream::append_raw
+    // produces exact instruction counts and bit-exact dual-rank outputs vs direct emission
+    // across a multi-layer C2C decode sequence with input broadcast prologue.
+    constexpr uint32_t kM = 4u;
+    constexpr uint32_t kLayers = 4u;
+    constexpr uint32_t kH = 128u;
+    constexpr uint32_t kFfn = 256u;
+    constexpr uint32_t kHeads = 4u;
+    constexpr uint32_t kKvHeads = 1u;
+    constexpr uint32_t kHeadDim = 32u;
+    constexpr uint32_t kKvBucket = 64u;
+    constexpr uint32_t kMaxSeq = 64u;
+    constexpr uint32_t kGroupSize = 32u;
+
+    const NeuronLayout nl = plan_neuron_layout(kM, kH, kFfn, kHeads, kKvHeads, kHeadDim,
+                                               false, 0, 0, 0, false, false);
+    const RopeMaskLayout rl = plan_rope_mask_layout(kM, kHeadDim, kKvBucket);
+    const uint32_t q_dim = kHeads * kHeadDim;
+    const uint32_t kv_dim = kKvHeads * kHeadDim;
+
+    struct LayerImg {
+        std::array<LayerWeightOffsets, kLayers> woff{};
+        std::vector<uint8_t> weight_bytes;
+        uint64_t kv_stride_bytes = 0;
+        uint64_t kv_total_bytes = 0;
+    };
+    auto make_img = [&](uint32_t seed_base) -> LayerImg {
+        LayerImg img;
+        uint64_t cur = 0;
+        auto alloc = [&](size_t b) { uint64_t o = cur; cur += align_up_sz(b, 256u); return o; };
+        struct F32Fill { uint64_t off; uint32_t len; uint32_t seed; };
+        struct Q4Fill { uint64_t w, q; uint32_t N, K, seed; };
+        std::vector<F32Fill> f32s;
+        std::vector<Q4Fill> q4s;
+        auto add_q4 = [&](uint32_t N, uint32_t K, uint64_t& w, uint64_t& q, uint32_t s) {
+            w = alloc(size_t(N) * (K / 2u));
+            q = alloc(size_t(N) * (K / kGroupSize) * 4u);
+            q4s.push_back({w, q, N, K, s});
+        };
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            auto& w = img.woff[l];
+            w.attn_norm_w = alloc(kH * 4u); f32s.push_back({w.attn_norm_w, kH, 10u + l});
+            w.ffn_norm_w = alloc(kH * 4u);  f32s.push_back({w.ffn_norm_w, kH, 20u + l});
+            add_q4(q_dim, kH, w.q_w, w.q_q, seed_base + l * 31u + 1u);
+            add_q4(kv_dim, kH, w.k_w, w.k_q, seed_base + l * 31u + 2u);
+            add_q4(kv_dim, kH, w.v_w, w.v_q, seed_base + l * 31u + 3u);
+            add_q4(kH, q_dim, w.o_w, w.o_q, seed_base + l * 31u + 4u);
+            add_q4(kFfn, kH, w.gate_w, w.gate_q, seed_base + l * 31u + 5u);
+            add_q4(kFfn, kH, w.up_w, w.up_q, seed_base + l * 31u + 6u);
+            add_q4(kH, kFfn, w.down_w, w.down_q, seed_base + l * 31u + 7u);
+        }
+        img.weight_bytes.assign(cur, 0);
+        for (const auto& f : f32s) {
+            auto* p = reinterpret_cast<float*>(img.weight_bytes.data() + f.off);
+            for (uint32_t i = 0; i < f.len; ++i)
+                p[i] = 1.0f + 0.1f * std::sin(float((f.seed + i) * 13u));
+        }
+        for (const auto& q : q4s) {
+            uint8_t* wp = img.weight_bytes.data() + q.w;
+            auto* qp = reinterpret_cast<uint32_t*>(img.weight_bytes.data() + q.q);
+            for (uint32_t n = 0; n < q.N; ++n) {
+                for (uint32_t k = 0; k < q.K; k += 2u) {
+                    uint8_t q0 = uint8_t(6u + ((q.seed + n * 5u + k) % 5u));
+                    uint8_t q1 = uint8_t(6u + ((q.seed + n * 5u + k + 1u) % 5u));
+                    wp[size_t(n) * (q.K / 2u) + k / 2u] = uint8_t((q1 << 4) | (q0 & 0xFu));
+                }
+                for (uint32_t g = 0; g < q.K / kGroupSize; ++g) {
+                    qp[size_t(n) * (q.K / kGroupSize) + g] =
+                        pack_dq2_scale_zp(f32_to_bf16(0.04f), f32_to_bf16(-0.32f));
+                }
+            }
+        }
+        img.kv_stride_bytes = align_up_sz(uint64_t(kKvHeads) * kMaxSeq * kHeadDim * 2ULL, 4096u);
+        img.kv_total_bytes = img.kv_stride_bytes * kLayers;
+        return img;
+    };
+    const std::array<LayerImg, 2> imgs = {make_img(1000u), make_img(5000u)};
+
+    auto make_cfg = [&](size_t r, uint32_t l) {
+        TransformerLayerConfig tc;
+        tc.M = kM;
+        tc.kv_bucket = kKvBucket;
+        tc.max_seq = kMaxSeq;
+        tc.hidden_size = kH;
+        tc.ffn_size = kFfn;
+        tc.n_heads = kHeads;
+        tc.n_kv_heads = kKvHeads;
+        tc.head_dim = kHeadDim;
+        tc.rotary_dim = kHeadDim;
+        tc.rms_eps = 1e-6f;
+        tc.use_fused_swiglu = true;
+        tc.use_fused_res_norm = true;
+        tc.neuron = nl;
+        tc.rope_mask = rl;
+        tc.quant.group_size = kGroupSize;
+        tc.quant.q_bits = tc.quant.k_bits = tc.quant.v_bits = tc.quant.o_bits = 4u;
+        tc.quant.gate_bits = tc.quant.up_bits = tc.quant.down_bits = 4u;
+        tc.weights = imgs[r].woff[l];
+        tc.kv_k_layer_offset = uint64_t(l) * imgs[r].kv_stride_bytes;
+        tc.kv_v_layer_offset = uint64_t(l) * imgs[r].kv_stride_bytes;
+        tc.skip_start_barrier = true;
+        tc.fuse_input_res_norm = (l > 0u);
+        return tc;
+    };
+
+    auto emit_layer = [&](MultiCoreCmdBuffer& dst, const TransformerLayerConfig& tcfg,
+                          uint16_t& msg, uint32_t& seq) {
+        TransformerLayerConfig acfg = tcfg;
+        acfg.skip_post_attn_res_norm = true;
+        emit_transformer_attn_and_resnorm_4core(dst, acfg, msg);
+        emit_c2c_allreduce_bf16_2chip(dst, kTagActNeuron, nl.proj_tmp, nl.proj_tmp,
+                                      kM * kH, msg, seq);
+        TransformerLayerConfig fcfg = tcfg;
+        fcfg.skip_start_barrier = true;
+        fcfg.ffn_starts_with_res_norm = true;
+        fcfg.skip_end_residual = true;
+        emit_transformer_ffn_4core(dst, fcfg, msg);
+        emit_c2c_allreduce_bf16_2chip(dst, kTagActNeuron, nl.proj_tmp, nl.proj_tmp,
+                                      kM * kH, msg, seq);
+    };
+
+    auto build_direct = [&](size_t r) {
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        uint32_t seq = 0;
+        emit_c2c_broadcast_2chip(cmd, uint32_t(r), kTagActNeuron, nl.hidden, kM * kH * 2u, msg, seq, true);
+        emit_c2c_broadcast_2chip(cmd, uint32_t(r), kTagRopeMask, 0ULL, uint32_t(rl.total_bytes), msg, seq, true);
+        for (uint32_t l = 0; l < kLayers; ++l) emit_layer(cmd, make_cfg(r, l), msg, seq);
+        cmd.finalize();
+        return cmd;
+    };
+
+    auto build_templated = [&](size_t r) {
+        MultiCoreCmdBuffer cmd(4, 0);
+        uint16_t msg = 0x18;
+        uint32_t seq = 0;
+        emit_c2c_broadcast_2chip(cmd, uint32_t(r), kTagActNeuron, nl.hidden, kM * kH * 2u, msg, seq, true);
+        emit_c2c_broadcast_2chip(cmd, uint32_t(r), kTagRopeMask, 0ULL, uint32_t(rl.total_bytes), msg, seq, true);
+        struct Tpl {
+            bool fuse_in = false;
+            uint16_t start_msg = 0x18;
+            uint16_t end_msg = 0x18;
+            uint32_t seq_parity = 0;
+            uint32_t seq_delta = 0;
+            MultiCoreCmdBuffer raw;
+            std::array<AppendableCoreTemplate, kCoreNum> cores;
+        };
+        std::vector<Tpl> tpls;
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            TransformerLayerConfig unbound = make_cfg(r, l);
+            const auto binding = backend::unbind_tp_prefill_layer(unbound);
+            const uint16_t prev_last = static_cast<uint16_t>(
+                0x18u + ((msg >= 0x18u ? (msg - 0x18u) : 0u) + 17u) % 18u);
+            const uint16_t start_msg = (prev_last == 0x18u) ? uint16_t{0x19u} : uint16_t{0x18u};
+            const uint32_t seq_parity = seq & 1u;
+            Tpl* hit = nullptr;
+            for (auto& t : tpls) {
+                if (t.fuse_in == unbound.fuse_input_res_norm &&
+                    t.start_msg == start_msg && t.seq_parity == seq_parity) {
+                    hit = &t;
+                    break;
+                }
+            }
+            if (!hit) {
+                Tpl t;
+                t.fuse_in = unbound.fuse_input_res_norm;
+                t.start_msg = start_msg;
+                t.seq_parity = seq_parity;
+                t.raw = MultiCoreCmdBuffer(4, 0);
+                for (uint32_t c = 0; c < kCoreNum; ++c) t.raw.core(c).set_record_cmd_offsets(true);
+                uint16_t tm = start_msg;
+                uint32_t ts = seq_parity;
+                emit_layer(t.raw, unbound, tm, ts);
+                t.end_msg = tm;
+                t.seq_delta = ts - seq_parity;
+                for (uint32_t c = 0; c < kCoreNum; ++c) t.cores[c] = t.raw.core(c).extract_appendable_template();
+                tpls.push_back(std::move(t));
+                hit = &tpls.back();
+            }
+            for (uint32_t c = 0; c < kCoreNum; ++c) {
+                uint8_t* gp = cmd.core(c).append_appendable_template(hit->cores[c]);
+                if (gp) binding.apply(hit->raw.core(c), gp);
+            }
+            cmd.cdma().append_raw(hit->raw.cdma());
+            msg = hit->end_msg;
+            seq += hit->seq_delta;
+        }
+        // Only 2 templates compiled across 4 layers (layer 0 vs layers 1..3)!
+        ASSERT_EQ(tpls.size(), 2u);
+        cmd.finalize();
+        return cmd;
+    };
+
+    const std::array<MultiCoreCmdBuffer, 2> direct = {build_direct(0), build_direct(1)};
+    const std::array<MultiCoreCmdBuffer, 2> templated = {build_templated(0), build_templated(1)};
+    for (size_t r = 0; r < 2u; ++r) {
+        ASSERT_TRUE(verify_cmd_buffer(direct[r]).ok);
+        ASSERT_TRUE(verify_cmd_buffer(templated[r]).ok);
+        ASSERT_EQ(templated[r].cdma().cmd_count(), direct[r].cdma().cmd_count());
+        for (uint32_t c = 0; c < kCoreNum; ++c) {
+            ASSERT_EQ(templated[r].core(c).bdc_cmd_count(), direct[r].core(c).bdc_cmd_count());
+            ASSERT_EQ(templated[r].core(c).gdma_cmd_count(), direct[r].core(c).gdma_cmd_count());
+        }
+    }
+
+    auto init_emus = [&](std::array<IsaEmulator, 2>& emus) {
+        for (size_t r = 0; r < 2u; ++r) {
+            auto* neu = emus[r].alloc_region(kTagActNeuron, nl.total_bytes);
+            std::memset(neu, (r == 0u) ? 0 : 0xDE, nl.total_bytes);
+            if (r == 0u) {
+                auto* hp = reinterpret_cast<uint16_t*>(neu + nl.hidden);
+                for (uint32_t i = 0; i < kM * kH; ++i)
+                    hp[i] = f32_to_bf16(0.5f * std::sin(float(i) * 0.13f));
+            }
+            auto* rm = emus[r].alloc_region(kTagRopeMask, rl.total_bytes);
+            std::memset(rm, (r == 0u) ? 0 : 0xAD, rl.total_bytes);
+            if (r == 0u) {
+                auto* cos_p = reinterpret_cast<float*>(rm + rl.cos_off);
+                auto* sin_p = reinterpret_cast<float*>(rm + rl.sin_off);
+                auto* mask_p = reinterpret_cast<float*>(rm + rl.mask_off);
+                for (uint32_t m = 0; m < kM; ++m) {
+                    for (uint32_t d = 0; d < kHeadDim / 2u; ++d) {
+                        cos_p[m * (kHeadDim / 2u) + d] = std::cos(float(m + 1u) * 0.05f * float(d + 1u));
+                        sin_p[m * (kHeadDim / 2u) + d] = std::sin(float(m + 1u) * 0.05f * float(d + 1u));
+                    }
+                    for (uint32_t k = 0; k < kKvBucket; ++k)
+                        mask_p[m * kKvBucket + k] = (k <= m) ? 0.0f : -1e9f;
+                }
+            }
+            std::memcpy(emus[r].alloc_region(kTagLayerWeights, imgs[r].weight_bytes.size()),
+                        imgs[r].weight_bytes.data(), imgs[r].weight_bytes.size());
+            auto* kk = emus[r].alloc_region(kTagKvKRead, imgs[r].kv_total_bytes);
+            auto* kv = emus[r].alloc_region(kTagKvVRead, imgs[r].kv_total_bytes);
+            std::memset(kk, 0, imgs[r].kv_total_bytes);
+            std::memset(kv, 0, imgs[r].kv_total_bytes);
+            emus[r].bind_alias_region(kTagKvKWrite, kTagKvKRead, 0, imgs[r].kv_total_bytes, true);
+            emus[r].bind_alias_region(kTagKvVWrite, kTagKvVRead, 0, imgs[r].kv_total_bytes, true);
+        }
+    };
+
+    std::array<IsaEmulator, 2> emu_direct, emu_tpl;
+    init_emus(emu_direct);
+    init_emus(emu_tpl);
+    ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(emu_direct[0], emu_direct[1], direct[0], direct[1], true).ok);
+    ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(emu_tpl[0], emu_tpl[1], templated[0], templated[1], true).ok);
+
+    const size_t out_bytes = size_t(kM) * kH * sizeof(uint16_t);
+    for (size_t r = 0; r < 2u; ++r) {
+        ASSERT_EQ(std::memcmp(emu_tpl[r].region_data(kTagActNeuron) + nl.proj_tmp,
+                              emu_direct[r].region_data(kTagActNeuron) + nl.proj_tmp,
+                              out_bytes),
+                  0);
+        ASSERT_EQ(std::memcmp(emu_tpl[r].region_data(kTagActNeuron) + nl.hidden,
+                              emu_direct[r].region_data(kTagActNeuron) + nl.hidden,
+                              out_bytes),
+                  0);
     }
 }
 

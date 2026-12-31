@@ -31,9 +31,9 @@ void emit_c2c_allreduce_bf16_2chip(MultiCoreCmdBuffer& cmd,
     constexpr uint64_t kL2HalfBytes = kL2SramSizeBytes / 2u; // 512 KiB ping-pong slot size
     static_assert(static_cast<uint64_t>(kMaxChunkElems) * 2ULL <= kL2HalfBytes,
                   "C2C AllReduce tile exceeds half L2 SRAM capacity");
-    // For tiny decode payloads (<= 8 KiB), Core 3 alone stages DDR <-> L2 SRAM so both
-    // 4-core GDMA-only barriers around the CDMA exchange are completely eliminated!
-    constexpr uint32_t kSingleCoreCopyMaxElems = 4096u;
+    // For tiny decode payloads (<= 16 KiB, covering H up to 8192), Core 3 alone stages
+    // DDR <-> L2 SRAM so both 4-core GDMA-only barriers around CDMA are completely eliminated!
+    constexpr uint32_t kSingleCoreCopyMaxElems = 8192u;
 
     auto next_barrier_msg = [&]() -> uint16_t {
         // Keep all-cores barrier IDs strictly in [0x18, kC2cGdmaBarrierBase), disjoint from
@@ -850,7 +850,7 @@ void emit_c2c_allreduce_4chip(MultiCoreCmdBuffer& cmd,
 
     constexpr uint32_t kMaxChunkElems = static_cast<uint32_t>(kL2SramSizeBytes / 4u); // 262144 BF16 = 512 KiB
     constexpr uint64_t kL2HalfBytes = kL2SramSizeBytes / 2u;                           // 512 KiB ping-pong slot
-    constexpr uint32_t kSingleCoreCopyMaxElems = 4096u;
+    constexpr uint32_t kSingleCoreCopyMaxElems = 8192u;
     const uint16_t gdma_bar[2] = {
         kC2cGdmaBarrierBase,
         static_cast<uint16_t>(kC2cGdmaBarrierBase + 1u),

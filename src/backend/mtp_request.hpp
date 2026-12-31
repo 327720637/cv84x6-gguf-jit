@@ -39,6 +39,8 @@ struct MtpRequest {
     bool reduce_attention = false;
     bool reduce_ffn = false;
     DeviceLink* host_link = nullptr;
+    ScclInitInfo sccl_info{};
+    bool has_sccl = false;
     const std::vector<detail::StaticProgram>* host_parts = nullptr;
 
     bool prepare_d2t(const ggml_tensor* ids);

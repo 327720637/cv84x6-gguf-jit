@@ -87,6 +87,10 @@ struct CachedMtpPlan {
     uint32_t kv_bucket = 64;
     bool includes_lm_head = false;
     bool includes_post_proj = false;
+    bool c2c_bcast_inputs = false;
+    uint64_t prep_addrs_hash = 0;
+    PreparedLaunch fused_prep;
+    int32_t kv_w_input_idx = -1;
 };
 
 struct CachedVitPlan {

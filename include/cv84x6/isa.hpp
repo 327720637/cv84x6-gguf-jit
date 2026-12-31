@@ -800,6 +800,22 @@ struct CoreCmdTemplate {
     std::vector<CoreCmdReloc> relocs;
 };
 
+// Pre-extracted unfinalized per-core instruction slice that can be appended
+// bit-for-bit into a growing CoreCmdStream (shifting normal op deps, zero-dep
+// ops, and TiuSys/DmaSys MsgSync deps by current base_gdma_id / base_bdc_id).
+struct AppendableCoreTemplate {
+    std::vector<uint8_t> bdc_bytes;
+    std::vector<uint8_t> gdma_bytes;
+    uint32_t bdc_count = 0;
+    uint32_t gdma_count = 0;
+    std::vector<uint32_t> bdc_dep_offs;      // Normal BDC ops with dep_enable == 1
+    std::vector<uint32_t> bdc_zero_dep_offs; // Normal BDC ops with cmd_id_dep == 0
+    std::vector<uint32_t> bdc_sys_dep_offs;  // TiuSys SendMsg/WaitMsg (20-bit dep, no enable bit)
+    std::vector<uint32_t> gdma_dep_offs;     // Normal GDMA ops with dep_enable == 1
+    std::vector<uint32_t> gdma_zero_dep_offs;// Normal GDMA ops with cmd_id_dep == 0
+    std::vector<uint32_t> gdma_sys_dep_offs; // DmaSys SendMsg/WaitMsg (20-bit dep, no enable bit)
+};
+
 class CoreCmdStream {
 public:
     explicit CoreCmdStream(uint8_t core_id = 0) : core_id_(core_id) {}
@@ -876,6 +892,13 @@ public:
     void append_template(const CoreCmdTemplate& tpl,
                          const uint8_t* tags,
                          const uint64_t* bases);
+
+    // Extract an unfinalized AppendableCoreTemplate (requires set_record_cmd_offsets(true)).
+    AppendableCoreTemplate extract_appendable_template() const;
+
+    // Fast bit-exact append of an AppendableCoreTemplate; returns pointer to the
+    // newly appended GDMA bytes (for LayerBindings::apply address relocation).
+    uint8_t* append_appendable_template(const AppendableCoreTemplate& tpl);
 
     // Fast raw emit of a pre-encoded BDC/GDMA descriptor, auto-stamping current cmd_id_dep
     void emit_raw_bdc_dep(const uint8_t* bytes, size_t size) {
@@ -1048,6 +1071,16 @@ public:
     }
     uint32_t emit_send(const CdmaSendDesc& desc);
     uint32_t emit_recv(const CdmaRecvDesc& desc);
+
+    // Append raw unfinalized CDMA descriptors from another stream.
+    void append_raw(const CdmaCmdStream& src) {
+        assert(!finalized_ && !src.finalized_);
+        if (src.empty()) return;
+        const size_t off = buf_.size();
+        buf_.resize(off + src.buf_.size());
+        std::memcpy(buf_.data() + off, src.buf_.data(), src.buf_.size());
+        cmd_count_ += src.cmd_count_;
+    }
 
     // Emit sCDMA_sys::chain_end and zero-pad to kCmdAlignBytes (128B)
     void finalize();

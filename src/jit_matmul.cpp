@@ -1347,6 +1347,17 @@ namespace {
 // can exchange contiguous BF16 values without a second matmul or K split.
 // All four GDMA streams issue the same number of equal-width stripes.
 struct ProjectionExchange {
+    struct StripeSpec {
+        uint32_t m_off = 0;
+        uint32_t tm = 0;
+        uint32_t n_start = 0;      // First column in [0, n_per_core)
+        uint32_t cols = 0;         // Total columns across sub-tiles in this stripe
+        uint32_t elems = 0;        // tm * cols (per core)
+        uint32_t first_tile = 0;   // First N-tile index in [0, num_n_tiles)
+        uint32_t tile_count = 0;   // Number of coalesced N-tiles in this stripe
+        uint64_t packed_off = 0;   // Byte offset from `scratch`
+    };
+
     MultiCoreCmdBuffer& cmd;
     const Dq2MatMulConfig& cfg;
     uint64_t scratch;
@@ -1354,73 +1365,77 @@ struct ProjectionExchange {
     uint32_t core;
     uint32_t tn;
     uint32_t n_per_core;
+    const std::vector<StripeSpec>& stripes;
 
-    struct Stripe {
-        uint32_t cols;
-        uint32_t elems;
-        uint64_t packed;
-        uint64_t l2;
-    };
-
-    Stripe stripe(uint32_t t) const {
-        const uint32_t cols = std::min(tn, n_per_core - t * tn);
-        const uint32_t elems = cfg.M * cols;
-        const auto before = uint64_t(t) * tn * kCoreNum * cfg.M;
-        const auto packed = make_tagged_addr(cfg.tag_output, scratch + before * 2u);
-        const auto l2 = kL2SramBaseAddr + (t & 1u) * (kL2SramSizeBytes / 2u);
-        return {cols, elems, packed, l2};
+    uint64_t packed_addr(uint32_t s) const {
+        return make_tagged_addr(cfg.tag_output, scratch + stripes[s].packed_off);
     }
 
-    // Stage into one L2 half alongside BDC work and the previous exchange
-    // on the other half. A core owns its own slice until the GDMA barrier.
-    void stage(uint32_t t, uint32_t local) const {
+    uint64_t l2_addr(uint32_t s) const {
+        return kL2SramBaseAddr + (s & 1u) * (kL2SramSizeBytes / 2u);
+    }
+
+    // Stage one sub-tile (t_idx in [first_tile, first_tile + tile_count)) of stripe s
+    // into core's contiguous slice of p.packed and p.l2.
+    void stage_subtile(uint32_t s, uint32_t t_idx, uint32_t local) const {
         auto& st = cmd.core(core);
-        const auto p = stripe(t);
-        const auto offset = core * p.elems * 2u;
-        auto store = make_l2s_y(cfg.M, p.cols, p.cols, local, cfg.tag_output, 0, 0, 0);
-        store.dst_addr = p.packed + offset;
+        const auto& sp = stripes[s];
+        const uint32_t local_n_off = t_idx * tn;
+        const uint32_t cols = std::min(tn, n_per_core - local_n_off);
+        const uint32_t tile_elems = sp.tm * cols;
+        const uint64_t core_base = static_cast<uint64_t>(core) * sp.elems * 2u;
+        const uint64_t sub_off = static_cast<uint64_t>(local_n_off - sp.n_start) * sp.tm * 2u;
+
+        auto store = make_l2s_y(sp.tm, cols, cols, local, cfg.tag_output, 0, 0, 0);
+        store.dst_addr = packed_addr(s) + core_base + sub_off;
         st.emit_dma_tensor(store);
         DmaGeneralDesc copy;
         copy.src_addr = store.dst_addr;
-        copy.dst_addr = p.l2 + offset;
-        copy.src_wsize = p.elems;
+        copy.dst_addr = l2_addr(s) + core_base + sub_off;
+        copy.src_wsize = tile_elems;
         st.emit_dma_general(copy);
     }
 
-    void drain(uint32_t t) const {
+    void drain(uint32_t s) const {
         auto& st = cmd.core(core);
-        const auto p = stripe(t);
-        const auto offset = core * p.elems * 2u;
+        const auto& sp = stripes[s];
+        const uint64_t core_base = static_cast<uint64_t>(core) * sp.elems * 2u;
+        const uint64_t p_addr = packed_addr(s) + core_base;
         DmaGeneralDesc copy;
-        copy.src_addr = p.l2 + offset;
-        copy.dst_addr = p.packed + offset;
-        copy.src_wsize = p.elems;
+        copy.src_addr = l2_addr(s) + core_base;
+        copy.dst_addr = p_addr;
+        copy.src_wsize = sp.elems;
         st.emit_dma_general(copy);
-        // DMA_general addresses L2, DMA_tensor restores the DDR stride.
-        auto unpack = make_l2s_y(cfg.M, p.cols, cfg.N, 0, cfg.tag_output, cfg.offset_output,
-                                  0, core * n_per_core + t * tn);
-        unpack.src_addr = copy.dst_addr;
-        unpack.src_nstride = unpack.src_hstride = 1;
-        unpack.src_cstride = p.cols;
-        st.emit_dma_tensor(unpack, PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+        // DMA_general addresses L2, DMA_tensor restores the DDR stride per sub-tile.
+        for (uint32_t i = 0; i < sp.tile_count; ++i) {
+            const uint32_t t_idx = sp.first_tile + i;
+            const uint32_t local_n_off = t_idx * tn;
+            const uint32_t cols = std::min(tn, n_per_core - local_n_off);
+            const uint64_t sub_off = static_cast<uint64_t>(local_n_off - sp.n_start) * sp.tm * 2u;
+            auto unpack = make_l2s_y(sp.tm, cols, cfg.N, 0, cfg.tag_output, cfg.offset_output,
+                                     sp.m_off, core * n_per_core + local_n_off);
+            unpack.src_addr = p_addr + sub_off;
+            unpack.src_nstride = unpack.src_hstride = 1;
+            unpack.src_cstride = cols;
+            st.emit_dma_tensor(unpack, PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+        }
     }
 
-    uint8_t handshake(uint32_t t) const {
-        return static_cast<uint8_t>(kC2cCdmaSyncBase + 2u * ((sequence + t) & 1u));
+    uint8_t handshake(uint32_t s) const {
+        return static_cast<uint8_t>(kC2cCdmaSyncBase + 2u * ((sequence + s) & 1u));
     }
 
-    void rendezvous(uint32_t t) const {
+    void rendezvous(uint32_t s) const {
         auto& st = cmd.core(core);
-        if (t && core == kCoreNum - 1u) st.emit_gdma_msg_sync(handshake(t - 1u) + 1u, 2u);
-        st.emit_gdma_msg_sync(kC2cGdmaBarrierBase + (t & 1u), kCoreNum);
+        if (s && core == kCoreNum - 1u) st.emit_gdma_msg_sync(handshake(s - 1u) + 1u, 2u);
+        st.emit_gdma_msg_sync(kC2cGdmaBarrierBase + (s & 1u), kCoreNum);
     }
 
-    // Called outside the per-core parallel region, after staging stripe t.
-    // One barrier confirms both that t is staged and that t-1 has arrived.
-    void advance(uint32_t t) const {
-        rendezvous(t);
+    // Confirm stripe s is staged (and s-1 arrived), then launch CDMA for stripe s.
+    void kick_cdma(uint32_t s) const {
+        rendezvous(s);
         if (core == kCoreNum - 1u) {
-            const auto p = stripe(t);
+            const auto& sp = stripes[s];
             auto& cdma = cmd.cdma();
             const auto sync = [&](uint8_t id) {
                 cdma.emit_nop();
@@ -1428,29 +1443,59 @@ struct ProjectionExchange {
                 cdma.emit_tx_wait_msg(id, 2u);
                 cdma.emit_nop();
             };
-            cmd.core(core).emit_gdma_msg_sync(handshake(t), 2u);
-            sync(handshake(t));
+            cmd.core(core).emit_gdma_msg_sync(handshake(s), 2u);
+            sync(handshake(s));
             CdmaSendDesc send;
-            send.n_elems = p.elems * kCoreNum;
-            send.src_addr = p.packed;
+            send.n_elems = sp.elems * kCoreNum;
+            send.src_addr = packed_addr(s);
             cdma.emit_send(send);
             CdmaRecvDesc recv;
             recv.n_elems = send.n_elems;
-            recv.dst_addr = p.l2;
+            recv.dst_addr = l2_addr(s);
             cdma.emit_recv(recv);
-            sync(handshake(t) + 1u);
+            sync(handshake(s) + 1u);
         }
-        if (t) drain(t - 1u);
-        if ((t + 1u) * tn >= n_per_core) {
-            rendezvous(t + 1u);
-            drain(t);
-        } else if (t && (t + 2u) * tn > n_per_core) {
-            // A narrower tail moves L2 slice boundaries. Finish draining
-            // every core's old slice before reusing the same L2 half.
+    }
+
+    // Guard L2 slice boundary change when stripe (next_s) reuses the L2 half
+    // just freed by draining (drained_s) with a different per-core slice size.
+    void guard_l2_resize(uint32_t drained_s, uint32_t next_s) const {
+        if (next_s < stripes.size() && stripes[next_s].elems != stripes[drained_s].elems) {
             cmd.core(core).emit_msg_sync(0x18, 2u * kCoreNum);
         }
     }
+
+    // Synchronous advance used by single_k (stages s, kicks CDMA s, drains s-1).
+    void advance(uint32_t s) const {
+        kick_cdma(s);
+        if (s) drain(s - 1u);
+        if (s + 1u == stripes.size()) {
+            rendezvous(s + 1u);
+            drain(s);
+        } else if (s) {
+            guard_l2_resize(s - 1u, s + 1u);
+        }
+    }
 };
+
+std::vector<ProjectionExchange::StripeSpec> build_exchange_stripes(
+    uint32_t M, uint32_t tm_step, uint32_t n_per_core, uint32_t tn, uint32_t coalesce) {
+    std::vector<ProjectionExchange::StripeSpec> out;
+    const uint32_t num_n_tiles = div_up(n_per_core, tn);
+    uint64_t packed_off = 0;
+    for (uint32_t m_off = 0; m_off < M; m_off += tm_step) {
+        const uint32_t tm = std::min(tm_step, M - m_off);
+        for (uint32_t t0 = 0; t0 < num_n_tiles; t0 += coalesce) {
+            const uint32_t cnt = std::min(coalesce, num_n_tiles - t0);
+            const uint32_t n0 = t0 * tn;
+            const uint32_t cols = std::min(cnt * tn, n_per_core - n0);
+            const uint32_t elems = tm * cols;
+            out.push_back({m_off, tm, n0, cols, elems, t0, cnt, packed_off});
+            packed_off += static_cast<uint64_t>(elems) * kCoreNum * 2u;
+        }
+    }
+    return out;
+}
 
 } // namespace
 
@@ -1464,6 +1509,24 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           C2cProjection* exchange) {
     const uint32_t num_cores = cmd_buf.num_cores();
     Dq2MatMulTilingInfo tiling = plan_dq2_matmul_tiling(cfg, num_cores);
+    // When pipelining a multi-K projection over C2C (e.g. M=512, K=8704, N=5120),
+    // a single full-M k-outer pass with >=3 K-tiles leaves only the short final K-tile
+    // (<=25% of compute) to hide the entire C2C AllReduce. Splitting M in half (tm=M/2)
+    // halves Y_all & X LMEM so tk doubles (4 K-tiles -> 2 K-tiles, 50% compute on last K!),
+    // keeps X read at 1x, and overlaps M-pass 0's C2C tail completely with M-pass 1!
+    if (exchange && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
+        !cfg.force_tm && !cfg.force_tk && !cfg.force_tn && !cfg.rows_per_sequence &&
+        tiling.use_k_outer_resident_y && tiling.tm == cfg.M && cfg.M >= 512u &&
+        div_up(cfg.K, tiling.tk) >= 3u &&
+        uint64_t(cfg.M) * cfg.N * 2u >= 4ull * kL2SramSizeBytes) {
+        Dq2MatMulConfig half_cfg = cfg;
+        half_cfg.force_tm = cfg.M / 2u;
+        const auto half_t = plan_dq2_matmul_tiling(half_cfg, num_cores);
+        if (half_t.use_k_outer_resident_y && div_up(cfg.K, half_t.tk) <= 2u &&
+            uint64_t(half_t.tn) * half_t.tm * kCoreNum * 2u <= kL2SramSizeBytes / 2u) {
+            tiling = half_t;
+        }
+    }
     uint32_t max_core_n = *std::max_element(tiling.core_n_len, tiling.core_n_len + num_cores);
     LmemPlan lmem = layout_lmem(tiling.tm, tiling.tk, tiling.tn, max_core_n, cfg.K,
                                 cfg.group_size, cfg.weight_bits,
@@ -1482,16 +1545,42 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
     const bool single_k = (tiling.tk == cfg.K);
     const uint32_t out_n_stride = (cfg.out_n_stride > 0) ? cfg.out_n_stride : cfg.N;
 
-    // All four cores must stage the same stripes and one entire row
-    // tile. Amortize packing and scattering over eight half-L2 transfers,
-    // or four when multiple streams share the same projection program.
+    // All four cores must stage the same stripes. Single-K and multi-K both
+    // support multi-M (tm <= M) with disjoint packed scratch per M-tile and
+    // coalesced half-L2 stripes.
     const uint64_t min_output = (cfg.rows_per_sequence ? 2ull : 4ull) * kL2SramSizeBytes;
+    const uint32_t m_tiles_total = div_up(cfg.M, tiling.tm);
+    const uint32_t n_tiles_total = div_up(max_core_n, tiling.tn);
+    const uint64_t tile_bytes_all = uint64_t(tiling.tn) * tiling.tm * kCoreNum * 2u;
+    const bool path_ok = !tiling.use_decode_transpose_path;
     const bool reduce = exchange && num_cores == kCoreNum && cmd_buf.core_start() == 0 &&
-                        tiling.tm == cfg.M && (single_k || tiling.use_k_outer_resident_y) &&
+                        path_ok &&
                         uint64_t(cfg.M) * cfg.N * 2u >= min_output &&
-                        max_core_n / tiling.tn >= 8u &&
-                        uint64_t(tiling.tn) * cfg.M * kCoreNum * 2u <= kL2SramSizeBytes / 2u &&
+                        m_tiles_total * (max_core_n / tiling.tn) >= 8u &&
+                        tile_bytes_all > 0 && tile_bytes_all <= kL2SramSizeBytes / 2u &&
                         max_core_n * kCoreNum == cfg.N && !cfg.out_n_offset && !cfg.out_n_stride;
+
+    // Coalesce narrow tiles into larger L2 stripes to slash CDMA/barrier counts
+    // while keeping >= 8 stripes to hide tail latency.
+    uint32_t exchange_coalesce = 1u;
+    std::vector<ProjectionExchange::StripeSpec> exchange_stripes;
+    if (reduce) {
+        const uint32_t max_fit = static_cast<uint32_t>((kL2SramSizeBytes / 2u) / tile_bytes_all);
+        if (single_k && m_tiles_total == 1u) {
+            // C2C-bound single-K (e.g. o_proj/ssm_out): coalesce only very narrow
+            // stripes (<= 128 KiB -> 256 KiB) so first-stripe latency stays minimal.
+            if (tile_bytes_all <= kL2SramSizeBytes / 8u && max_fit >= 2u && n_tiles_total >= 16u) {
+                exchange_coalesce = 2u;
+            }
+        } else {
+            // Multi-K or multi-M (e.g. M=512/M=256 ffn_down): coalesce up to
+            // half-L2 (512 KiB) while keeping >= 10 stripes across all M-passes!
+            uint32_t c = std::min(max_fit, std::max(1u, (m_tiles_total * n_tiles_total) / 10u));
+            while (c > 1u && (n_tiles_total % c) != 0) --c;
+            exchange_coalesce = std::max(1u, c);
+        }
+        exchange_stripes = build_exchange_stripes(cfg.M, tiling.tm, max_core_n, tiling.tn, exchange_coalesce);
+    }
     if (exchange) exchange->emitted = reduce;
     if (cfg.emit_barriers) {
         cmd_buf.emit_all_cores_barrier(cfg.start_msg_id);
@@ -1503,7 +1592,8 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         const uint32_t n_len = tiling.core_n_len[c];
         if (n_len == 0) continue;
         const ProjectionExchange stripe{cmd_buf, cfg, reduce ? exchange->scratch : 0,
-                                        reduce ? exchange->sequence : 0, c, tiling.tn, n_len};
+                                        reduce ? exchange->sequence : 0, c, tiling.tn, n_len,
+                                        exchange_stripes};
         const uint64_t core_w_off = cfg.offset_weight + (cfg.weight_per_core_sliced ? c * cfg.weight_core_stride : 0ULL);
         const uint64_t core_whi_off = plane1_base_off + (cfg.weight_per_core_sliced ? c * cfg.weight_hi_core_stride : 0ULL);
         const uint64_t core_q_off = cfg.offset_scale_zp + (cfg.weight_per_core_sliced ? c * cfg.scale_core_stride : 0ULL);
@@ -1524,9 +1614,14 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             }
 
             const uint32_t num_n_tiles = div_up(n_len, tiling.tn);
+            const uint32_t stripes_per_m = div_up(num_n_tiles, exchange_coalesce);
+            const uint32_t num_stripes = static_cast<uint32_t>(exchange_stripes.size());
             const bool is_nvfp4 = is_nvfp4_weight(cfg.weight_bits, cfg.sym_zp_bf16, cfg.group_size);
             const bool expand_all = tiling.preload_all_scale_zp && cfg.sym_zp_bf16 && !is_nvfp4;
-            for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm) {
+            uint32_t m_idx = 0;
+            bool has_pending_drain = false;
+            uint32_t pending_drain_s = 0;
+            for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm, ++m_idx) {
                 const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
 
                 if (expand_all) {
@@ -1583,7 +1678,10 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                     uint32_t local_n_off = t_idx * tiling.tn;
                     uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
                     uint32_t buf = t_idx & 1u;
-                    if (reduce) return stripe.stage(t_idx, lmem.y_out_addr[buf]);
+                    if (reduce) {
+                        const uint32_t s = m_idx * stripes_per_m + (t_idx / exchange_coalesce);
+                        return stripe.stage_subtile(s, t_idx, lmem.y_out_addr[buf]);
+                    }
                     st.emit_dma_tensor(
                         make_l2s_y(tm, tn, out_n_stride, lmem.y_out_addr[buf],
                                    cfg.tag_output, cfg.offset_output,
@@ -1605,6 +1703,12 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                           : lmem.q_addr[buf];
 
                     st.parallel_begin();
+                    // Drain completed previous stripe inside parallel region (overlapped with BDC!)
+                    // before staging any subtile that could reuse the same L2 half on this core.
+                    if (has_pending_drain) {
+                        stripe.drain(pending_drain_s);
+                        has_pending_drain = false;
+                    }
                     if (t + 1 < num_n_tiles) load_n_tile(t + 1);
                     if (t > 0) store_n_tile(t - 1);
 
@@ -1627,21 +1731,61 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                 lmem.y_out_addr[buf], /*accumulate=*/false));
                     }
                     st.parallel_end();
-                    if (reduce && t) stripe.advance(t - 1u);
+                    if (reduce && t && (t % exchange_coalesce) == 0u) {
+                        const uint32_t s = m_idx * stripes_per_m + ((t - 1u) / exchange_coalesce);
+                        stripe.kick_cdma(s);
+                        if (s > 0u) {
+                            if (s + 1u < num_stripes &&
+                                exchange_stripes[s + 1u].elems != exchange_stripes[s - 1u].elems) {
+                                stripe.drain(s - 1u);
+                                stripe.guard_l2_resize(s - 1u, s + 1u);
+                            } else {
+                                has_pending_drain = true;
+                                pending_drain_s = s - 1u;
+                            }
+                        }
+                    }
                 }
 
-                // Epilogue: store final tile
+                // Epilogue for this M-tile: store final tile
+                if (has_pending_drain) {
+                    stripe.drain(pending_drain_s);
+                    has_pending_drain = false;
+                }
                 store_n_tile(num_n_tiles - 1);
-                if (reduce) stripe.advance(num_n_tiles - 1u);
+                if (reduce) {
+                    const uint32_t s = m_idx * stripes_per_m + ((num_n_tiles - 1u) / exchange_coalesce);
+                    stripe.kick_cdma(s);
+                    if (s > 0u) {
+                        if (s + 1u == num_stripes ||
+                            exchange_stripes[s + 1u].elems != exchange_stripes[s - 1u].elems) {
+                            stripe.drain(s - 1u);
+                            stripe.guard_l2_resize(s - 1u, s + 1u);
+                        } else {
+                            has_pending_drain = true;
+                            pending_drain_s = s - 1u;
+                        }
+                    }
+                    if (s + 1u == num_stripes) {
+                        stripe.rendezvous(num_stripes);
+                        stripe.drain(s);
+                    }
+                }
             }
         } else if (tiling.use_k_outer_resident_y) {
             // Generic K-Outer Resident-Y Multi-K Pipeline:
             // Loads X[tm, tk] ONCE per K-tile, streams all N-tiles with ping-pong W/Q,
-            // accumulates into Y_all[t] in LMEM, and overlaps L2S store on final K-tile!
+            // accumulates into Y_all[t] in LMEM, and overlaps L2S store (+ C2C exchange!)
+            // across stripes and across consecutive M-passes (when tm < M)!
             const uint32_t num_n_tiles = div_up(n_len, tiling.tn);
             const uint32_t num_k_tiles = div_up(cfg.K, tiling.tk);
+            const uint32_t stripes_per_m = div_up(num_n_tiles, exchange_coalesce);
+            const uint32_t num_stripes = static_cast<uint32_t>(exchange_stripes.size());
 
-            for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm) {
+            uint32_t m_idx = 0;
+            bool has_pending_drain = false;
+            uint32_t pending_drain_s = 0;
+            for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm, ++m_idx) {
                 const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
 
                 for (uint32_t k_idx = 0; k_idx < num_k_tiles; ++k_idx) {
@@ -1690,7 +1834,10 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         uint32_t local_n_off = t_idx * tiling.tn;
                         uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
                         uint32_t y_slot_addr = lmem.y_all_base_addr + t_idx * lmem.y_all_slot_stride;
-                        if (reduce) return stripe.stage(t_idx, y_slot_addr);
+                        if (reduce) {
+                            const uint32_t s = m_idx * stripes_per_m + (t_idx / exchange_coalesce);
+                            return stripe.stage_subtile(s, t_idx, y_slot_addr);
+                        }
                         st.emit_dma_tensor(
                             make_l2s_y(tm, tn, out_n_stride, y_slot_addr,
                                        cfg.tag_output, cfg.offset_output,
@@ -1706,6 +1853,11 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                         const uint32_t y_slot_addr = lmem.y_all_base_addr + t * lmem.y_all_slot_stride;
 
                         st.parallel_begin();
+                        // Overlap draining completed previous stripe with BDC!
+                        if (has_pending_drain) {
+                            stripe.drain(pending_drain_s);
+                            has_pending_drain = false;
+                        }
                         if (t + 1 < num_n_tiles) load_wn(t + 1);
                         if (is_last_k && t > 0) store_y_slot(t - 1);
 
@@ -1729,11 +1881,45 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                         lmem.y_part_addr));
                         }
                         st.parallel_end();
-                        if (reduce && is_last_k && t) stripe.advance(t - 1u);
+                        if (reduce && is_last_k && t && (t % exchange_coalesce) == 0u) {
+                            const uint32_t s = m_idx * stripes_per_m + ((t - 1u) / exchange_coalesce);
+                            stripe.kick_cdma(s);
+                            if (s > 0u) {
+                                if (s + 1u < num_stripes &&
+                                    exchange_stripes[s + 1u].elems != exchange_stripes[s - 1u].elems) {
+                                    stripe.drain(s - 1u);
+                                    stripe.guard_l2_resize(s - 1u, s + 1u);
+                                } else {
+                                    has_pending_drain = true;
+                                    pending_drain_s = s - 1u;
+                                }
+                            }
+                        }
                     }
                     if (is_last_k) {
+                        if (has_pending_drain) {
+                            stripe.drain(pending_drain_s);
+                            has_pending_drain = false;
+                        }
                         store_y_slot(num_n_tiles - 1);
-                        if (reduce) stripe.advance(num_n_tiles - 1u);
+                        if (reduce) {
+                            const uint32_t s = m_idx * stripes_per_m + ((num_n_tiles - 1u) / exchange_coalesce);
+                            stripe.kick_cdma(s);
+                            if (s > 0u) {
+                                if (s + 1u == num_stripes ||
+                                    exchange_stripes[s + 1u].elems != exchange_stripes[s - 1u].elems) {
+                                    stripe.drain(s - 1u);
+                                    stripe.guard_l2_resize(s - 1u, s + 1u);
+                                } else {
+                                    has_pending_drain = true;
+                                    pending_drain_s = s - 1u;
+                                }
+                            }
+                            if (s + 1u == num_stripes) {
+                                stripe.rendezvous(num_stripes);
+                                stripe.drain(s);
+                            }
+                        }
                     }
                 }
             }
@@ -1743,14 +1929,33 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
             // with ping-pong double buffering on (X_k, W_k, Q_k)!
             const uint32_t num_n_tiles = div_up(n_len, tiling.tn);
             const uint32_t num_k_tiles = div_up(cfg.K, tiling.tk);
+            const uint32_t num_m_tiles = div_up(cfg.M, tiling.tm);
+            const uint32_t stripes_per_m = div_up(num_n_tiles, exchange_coalesce);
+            const uint32_t total_tiles = num_m_tiles * num_n_tiles;
 
-            for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm) {
-                const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
+            if (reduce) {
+                const uint32_t num_stripes = static_cast<uint32_t>(exchange_stripes.size());
+                auto tile_stripe_idx = [&](uint32_t m_idx, uint32_t t) -> uint32_t {
+                    return m_idx * stripes_per_m + (t / exchange_coalesce);
+                };
+                auto is_stripe_end = [&](uint32_t t) -> bool {
+                    return ((t + 1u) % exchange_coalesce == 0u) || (t + 1u == num_n_tiles);
+                };
 
-                for (uint32_t t = 0; t < num_n_tiles; ++t) {
+                for (uint32_t flat = 0; flat < total_tiles; ++flat) {
+                    const uint32_t m_idx = flat / num_n_tiles;
+                    const uint32_t t = flat % num_n_tiles;
+                    const uint32_t m_off = m_idx * tiling.tm;
+                    const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
                     const uint32_t local_n_off = t * tiling.tn;
                     const uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
-                    const uint32_t y_buf = t & 1u;
+                    const uint32_t y_buf = flat & 1u;
+
+                    const bool has_prev = (flat > 0u);
+                    const uint32_t prev_m_idx = has_prev ? ((flat - 1u) / num_n_tiles) : 0u;
+                    const uint32_t prev_t = has_prev ? ((flat - 1u) % num_n_tiles) : 0u;
+                    const uint32_t prev_s = has_prev ? tile_stripe_idx(prev_m_idx, prev_t) : 0u;
+                    const bool prev_ends_stripe = has_prev && is_stripe_end(prev_t);
 
                     auto load_k_tile = [&](uint32_t k_idx) {
                         uint32_t k_off = k_idx * tiling.tk;
@@ -1787,24 +1992,20 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                             PatchRole::ScaleZp, PatchRole::None, cfg.patch_slot_id);
                     };
 
-                    load_k_tile(0);
+                    load_k_tile(0u);
                     for (uint32_t k_idx = 0; k_idx < num_k_tiles; ++k_idx) {
                         uint32_t k_off = k_idx * tiling.tk;
                         uint32_t tk = std::min(tiling.tk, cfg.K - k_off);
                         uint32_t kb = k_idx & 1u;
-                        bool accum = (k_idx > 0);
+                        bool accum = (k_idx > 0u);
 
                         st.parallel_begin();
-                        if (k_idx + 1 < num_k_tiles) load_k_tile(k_idx + 1);
-                        if (k_idx == 0 && t > 0) {
-                            // Overlap storing previous N-tile's Y with first K-tile compute
-                            uint32_t prev_off = (t - 1) * tiling.tn;
-                            uint32_t prev_tn = std::min(tiling.tn, n_len - prev_off);
-                            st.emit_dma_tensor(
-                                make_l2s_y(tm, prev_tn, out_n_stride, lmem.y_out_addr[(t - 1) & 1u],
-                                           cfg.tag_output, cfg.offset_output,
-                                           m_off, cfg.out_n_offset + n_base + prev_off),
-                                PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+                        if (k_idx + 1u < num_k_tiles) load_k_tile(k_idx + 1u);
+                        if (k_idx == 0u && has_prev) {
+                            stripe.stage_subtile(prev_s, prev_t, lmem.y_out_addr[(flat - 1u) & 1u]);
+                        }
+                        if (k_idx == 1u && prev_ends_stripe && prev_s > 0u) {
+                            stripe.drain(prev_s - 1u);
                         }
 
                         emit_dequant_weight_tile(st, tn, tk, cfg.group_size,
@@ -1813,49 +2014,150 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
                                                  lmem.u8_q_addr, lmem.q_addr[kb], lmem.dq_addr,
                                                  cfg.sym_zp_bf16, false,
                                                  w5_layout_for_k(cfg.K));
-                        if (tiling.use_decode_transpose_path) {
-                            if (!accum) {
-                                st.emit_mm2(make_mm2_nt(tn, tk, tm,
-                                                        lmem.dq_addr, lmem.x_addr[kb],
-                                                        lmem.y_t_addr, /*accumulate=*/false));
-                            } else {
-                                st.emit_mm2(make_mm2_nt(tn, tk, tm,
-                                                        lmem.dq_addr, lmem.x_addr[kb],
-                                                        lmem.y_part_addr, /*accumulate=*/false));
-                                st.emit_ar(make_bf16_add_2d(tn, tm,
-                                                            lmem.y_t_addr, lmem.y_t_addr,
-                                                            lmem.y_part_addr));
-                            }
-                            if (k_idx + 1 == num_k_tiles) {
-                                st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.y_t_addr, lmem.y_out_addr[y_buf]));
-                            }
+                        if (!accum) {
+                            st.emit_mm2(make_mm2_nt(tm, tk, tn,
+                                                    lmem.x_addr[kb], lmem.dq_addr,
+                                                    lmem.y_out_addr[y_buf], /*accumulate=*/false));
                         } else {
-                            if (!accum) {
-                                st.emit_mm2(make_mm2_nt(tm, tk, tn,
-                                                        lmem.x_addr[kb], lmem.dq_addr,
-                                                        lmem.y_out_addr[y_buf], /*accumulate=*/false));
-                            } else {
-                                st.emit_mm2(make_mm2_nt(tm, tk, tn,
-                                                        lmem.x_addr[kb], lmem.dq_addr,
-                                                        lmem.y_part_addr, /*accumulate=*/false));
-                                st.emit_ar(make_bf16_add_2d(tm, tn,
-                                                            lmem.y_out_addr[y_buf],
-                                                            lmem.y_out_addr[y_buf],
-                                                            lmem.y_part_addr));
-                            }
+                            st.emit_mm2(make_mm2_nt(tm, tk, tn,
+                                                    lmem.x_addr[kb], lmem.dq_addr,
+                                                    lmem.y_part_addr, /*accumulate=*/false));
+                            st.emit_ar(make_bf16_add_2d(tm, tn,
+                                                        lmem.y_out_addr[y_buf],
+                                                        lmem.y_out_addr[y_buf],
+                                                        lmem.y_part_addr));
                         }
                         st.parallel_end();
+                        if (k_idx == 0u && prev_ends_stripe) {
+                            stripe.kick_cdma(prev_s);
+                        } else if (k_idx == 1u && prev_ends_stripe && prev_s > 0u) {
+                            stripe.guard_l2_resize(prev_s - 1u, prev_s + 1u);
+                        }
                     }
                 }
+                // Epilogue: stage last tile, kick final CDMA, drain last two stripes
+                const uint32_t last_flat = total_tiles - 1u;
+                const uint32_t last_t = last_flat % num_n_tiles;
+                const uint32_t last_s = num_stripes - 1u;
+                stripe.stage_subtile(last_s, last_t, lmem.y_out_addr[last_flat & 1u]);
+                stripe.kick_cdma(last_s);
+                if (last_s > 0u) stripe.drain(last_s - 1u);
+                stripe.rendezvous(num_stripes);
+                stripe.drain(last_s);
+            } else {
+                for (uint32_t m_off = 0; m_off < cfg.M; m_off += tiling.tm) {
+                    const uint32_t tm = std::min(tiling.tm, cfg.M - m_off);
 
-                // Store last N-tile's Y
-                uint32_t last_off = (num_n_tiles - 1) * tiling.tn;
-                uint32_t last_tn = std::min(tiling.tn, n_len - last_off);
-                st.emit_dma_tensor(
-                    make_l2s_y(tm, last_tn, out_n_stride, lmem.y_out_addr[(num_n_tiles - 1) & 1u],
-                               cfg.tag_output, cfg.offset_output,
-                               m_off, cfg.out_n_offset + n_base + last_off),
-                    PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+                    for (uint32_t t = 0; t < num_n_tiles; ++t) {
+                        const uint32_t local_n_off = t * tiling.tn;
+                        const uint32_t tn = std::min(tiling.tn, n_len - local_n_off);
+                        const uint32_t y_buf = t & 1u;
+
+                        auto load_k_tile = [&](uint32_t k_idx) {
+                            uint32_t k_off = k_idx * tiling.tk;
+                            uint32_t tk = std::min(tiling.tk, cfg.K - k_off);
+                            uint32_t tk_p0 = plane0_k_bytes_for(tk, cfg.weight_bits);
+                            uint32_t k_p0_off = plane0_k_bytes_for(k_off, cfg.weight_bits);
+                            uint32_t tk_p1 = plane1_k_bytes_for(tk, cfg.weight_bits);
+                            uint32_t k_p1_off = plane1_k_bytes_for(k_off, cfg.weight_bits);
+                            uint32_t ng_tile = tk / cfg.group_size;
+                            uint32_t grp_off = k_off / cfg.group_size;
+                            uint32_t kb = k_idx & 1u;
+
+                            st.emit_dma_tensor(
+                                make_s2l_x(tm, tk, cfg.K, cfg.tag_input, cfg.offset_input,
+                                           m_off, k_off, lmem.x_addr[kb]),
+                                PatchRole::Input, PatchRole::None, cfg.patch_slot_id);
+                            st.emit_dma_tensor(
+                                make_s2l_weight(tn, tk_p0, K_p0,
+                                                cfg.tag_weight, core_w_off,
+                                                w_n_base + local_n_off, k_p0_off, lmem.w_addr[kb]),
+                                PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
+                            if (tk_p1 > 0) {
+                                st.emit_dma_tensor(
+                                    make_s2l_weight(tn, tk_p1, K_p1,
+                                                    cfg.tag_weight, core_whi_off,
+                                                    w_n_base + local_n_off, k_p1_off, lmem.w_hi_addr[kb]),
+                                    PatchRole::Weight, PatchRole::None, cfg.patch_slot_id);
+                            }
+                            st.emit_dma_tensor(
+                                make_s2l_scale_zp(tn, ng_tile, ng_total,
+                                                  cfg.tag_scale_zp, core_q_off,
+                                                  w_n_base + local_n_off, grp_off, lmem.q_addr[kb],
+                                                  cfg.sym_zp_bf16),
+                                PatchRole::ScaleZp, PatchRole::None, cfg.patch_slot_id);
+                        };
+
+                        load_k_tile(0);
+                        for (uint32_t k_idx = 0; k_idx < num_k_tiles; ++k_idx) {
+                            uint32_t k_off = k_idx * tiling.tk;
+                            uint32_t tk = std::min(tiling.tk, cfg.K - k_off);
+                            uint32_t kb = k_idx & 1u;
+                            bool accum = (k_idx > 0);
+
+                            st.parallel_begin();
+                            if (k_idx + 1 < num_k_tiles) load_k_tile(k_idx + 1);
+                            if (k_idx == 0 && t > 0) {
+                                // Overlap storing previous N-tile's Y with first K-tile compute
+                                uint32_t prev_off = (t - 1) * tiling.tn;
+                                uint32_t prev_tn = std::min(tiling.tn, n_len - prev_off);
+                                st.emit_dma_tensor(
+                                    make_l2s_y(tm, prev_tn, out_n_stride, lmem.y_out_addr[(t - 1) & 1u],
+                                               cfg.tag_output, cfg.offset_output,
+                                               m_off, cfg.out_n_offset + n_base + prev_off),
+                                    PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+                            }
+
+                            emit_dequant_weight_tile(st, tn, tk, cfg.group_size,
+                                                     cfg.weight_bits, cfg.weight_signed,
+                                                     lmem.w_addr[kb], lmem.w_hi_addr[kb],
+                                                     lmem.u8_q_addr, lmem.q_addr[kb], lmem.dq_addr,
+                                                     cfg.sym_zp_bf16, false,
+                                                     w5_layout_for_k(cfg.K));
+                            if (tiling.use_decode_transpose_path) {
+                                if (!accum) {
+                                    st.emit_mm2(make_mm2_nt(tn, tk, tm,
+                                                            lmem.dq_addr, lmem.x_addr[kb],
+                                                            lmem.y_t_addr, /*accumulate=*/false));
+                                } else {
+                                    st.emit_mm2(make_mm2_nt(tn, tk, tm,
+                                                            lmem.dq_addr, lmem.x_addr[kb],
+                                                            lmem.y_part_addr, /*accumulate=*/false));
+                                    st.emit_ar(make_bf16_add_2d(tn, tm,
+                                                                lmem.y_t_addr, lmem.y_t_addr,
+                                                                lmem.y_part_addr));
+                                }
+                                if (k_idx + 1 == num_k_tiles) {
+                                    st.emit_cw_bc(make_wc_ts_2d(tm, tn, lmem.y_t_addr, lmem.y_out_addr[y_buf]));
+                                }
+                            } else {
+                                if (!accum) {
+                                    st.emit_mm2(make_mm2_nt(tm, tk, tn,
+                                                            lmem.x_addr[kb], lmem.dq_addr,
+                                                            lmem.y_out_addr[y_buf], /*accumulate=*/false));
+                                } else {
+                                    st.emit_mm2(make_mm2_nt(tm, tk, tn,
+                                                            lmem.x_addr[kb], lmem.dq_addr,
+                                                            lmem.y_part_addr, /*accumulate=*/false));
+                                    st.emit_ar(make_bf16_add_2d(tm, tn,
+                                                                lmem.y_out_addr[y_buf],
+                                                                lmem.y_out_addr[y_buf],
+                                                                lmem.y_part_addr));
+                                }
+                            }
+                            st.parallel_end();
+                        }
+                    }
+
+                    // Store last N-tile's Y
+                    uint32_t last_off = (num_n_tiles - 1) * tiling.tn;
+                    uint32_t last_tn = std::min(tiling.tn, n_len - last_off);
+                    st.emit_dma_tensor(
+                        make_l2s_y(tm, last_tn, out_n_stride, lmem.y_out_addr[(num_n_tiles - 1) & 1u],
+                                   cfg.tag_output, cfg.offset_output,
+                                   m_off, cfg.out_n_offset + n_base + last_off),
+                        PatchRole::None, PatchRole::Output, cfg.patch_slot_id);
+                }
             }
         }
     }
@@ -1864,7 +2166,7 @@ Dq2MatMulTilingInfo emit_dq2_matmul_4core(MultiCoreCmdBuffer& cmd_buf,
         cmd_buf.emit_all_cores_barrier(cfg.end_msg_id);
     }
 
-    if (reduce) exchange->sequence += div_up(max_core_n, tiling.tn);
+    if (reduce) exchange->sequence += static_cast<uint32_t>(exchange_stripes.size());
     return tiling;
 }
 

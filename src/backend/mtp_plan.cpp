@@ -18,6 +18,13 @@ CachedMtpPlan MtpRequest::build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, boo
     MtpGraphConfig gcfg;
     gcfg.reduce_attention = reduce_attention;
     gcfg.reduce_ffn = reduce_ffn;
+    const bool want_c2c_bcast = has_sccl && !split && !l.is_moe && cur_M <= 8u &&
+                                !env_flag("CV84X6_NO_C2C_BCAST") &&
+                                rlayout.total_bytes <= 512u * 1024u &&
+                                (rlayout.total_bytes & 1u) == 0u;
+    gcfg.c2c_bcast_inputs = want_c2c_bcast;
+    gcfg.c2c_rank = has_sccl ? sccl_info.rank : 0u;
+    gcfg.rope_mask_bytes = want_c2c_bcast ? static_cast<uint32_t>(rlayout.total_bytes) : 0u;
     gcfg.prologue.M = cur_M;
     gcfg.prologue.hidden_size = m.hidden_size;
     gcfg.prologue.enorm_eps = m.enorm_eps;
@@ -154,6 +161,7 @@ CachedMtpPlan MtpRequest::build_mtp_plan(uint32_t cur_M, uint32_t kv_bucket, boo
     plan.chunk_M = cur_M;
     plan.kv_bucket = kv_bucket;
     plan.includes_lm_head = gcfg.fuse_lm_head;
+    plan.c2c_bcast_inputs = gcfg.c2c_bcast_inputs;
     if (l.is_moe) {
         plan.score_offset = gcfg.router.offset_router_scores;
         plan.score_bytes = gcfg.router.offset_top_w_eu - plan.score_offset;

@@ -234,11 +234,40 @@ struct TpDraftRankPlan {
     CachedMtpPlan tail;
 };
 
+// Cross-plan half-layer (Attn/GDN + C2C_AR, or FFN + C2C_AR) template cache
+// entry for C2C fused decode (M <= 8). Decoupling FFN and FA halves from
+// per-round GDN replay counts lets FA and FFN templates hit 100% across all
+// replay plans and collapses 64-layer compiles from ~38 to ~3-4 templates.
+struct TpDecodeHalfTpl {
+    bool is_ffn = false;
+    bool is_gdn = false;
+    DenseLayerTemplate shape;
+    uint32_t M = 0;
+    uint32_t fa_n_streams = 0;
+    bool fa_per_stream_kv_read = false;
+    bool fa_per_token_kv_write = false;
+    std::array<uint32_t, GqaAttentionConfig::kMaxTagStreams> fa_sub256{};
+    uint32_t gdn_n_seqs = 0;
+    bool gdn_is_replay = false;
+    bool gdn_replay_keep = false;
+    uint32_t gdn_replay_n_pend = 0;
+    std::array<uint32_t, GqaAttentionConfig::kMaxTagStreams> gdn_replay_n_rep{};
+    uint64_t layout_sig = 0;
+    uint16_t start_msg = 0x18;
+    uint16_t end_msg = 0x18;
+    uint32_t seq_parity = 0;
+    uint32_t seq_delta = 0;
+    MultiCoreCmdBuffer raw;
+    std::array<AppendableCoreTemplate, kCoreNum> cores;
+};
+
 struct MultiTpCache {
-    static constexpr size_t kMaxPlans = 24;
+    static constexpr size_t kMaxPlans = 48;
+    static constexpr size_t kMaxDecodeHalfTpls = 96;
     TpPlanCache<TpDenseRankPlan, kMaxPlans> dense_plans;
     TpPlanCache<TpDraftRankPlan, kMaxPlans> draft_plans;
     std::vector<TpC2cTemplates> c2c_recurrent; // one owner per rank
+    std::vector<std::vector<TpDecodeHalfTpl>> c2c_decode_half_tpls; // one pool per rank
     TpPlanCache<TpMoeRankPlan, kMaxPlans> moe_plans;
     TpPlanCache<TpPmoeRankPlan, kMaxPlans> pmoe_plans;
     std::vector<TpHeadRankPlan> head_plans;

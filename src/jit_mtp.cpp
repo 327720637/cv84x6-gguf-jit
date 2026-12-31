@@ -831,10 +831,34 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
         return m;
     };
 
+    uint32_t seq = 0;
+    const bool do_c2c_bcast = cfg.c2c_bcast_inputs && !host_parts;
+    if (do_c2c_bcast) {
+        const uint32_t in_h = cfg.prologue.in_hidden_size ? cfg.prologue.in_hidden_size
+                                                          : cfg.prologue.hidden_size;
+        const uint32_t row_bytes = cfg.prologue.M * in_h * static_cast<uint32_t>(sizeof(uint16_t));
+        if (cfg.prologue.offset_h_in == cfg.prologue.offset_e_in + row_bytes) {
+            emit_c2c_broadcast_2chip(cmd, cfg.c2c_rank, cfg.prologue.tag_act,
+                                     cfg.prologue.offset_e_in, 2u * row_bytes,
+                                     msg, seq, /*skip_start_barrier=*/true);
+        } else {
+            emit_c2c_broadcast_2chip(cmd, cfg.c2c_rank, cfg.prologue.tag_act,
+                                     cfg.prologue.offset_e_in, row_bytes,
+                                     msg, seq, /*skip_start_barrier=*/true);
+            emit_c2c_broadcast_2chip(cmd, cfg.c2c_rank, cfg.prologue.tag_act,
+                                     cfg.prologue.offset_h_in, row_bytes,
+                                     msg, seq, /*skip_start_barrier=*/true);
+        }
+        if (cfg.rope_mask_bytes > 0u) {
+            emit_c2c_broadcast_2chip(cmd, cfg.c2c_rank, kTagRopeMask, 0ULL,
+                                     cfg.rope_mask_bytes, msg, seq, /*skip_start_barrier=*/true);
+        }
+    }
+
     // 1. MTP Prologue -> layer.neuron.hidden
     MtpPrologueConfig pro = cfg.prologue;
     pro.offset_hidden_out = cfg.layer.neuron.hidden;
-    pro.emit_start_barrier = true;
+    pro.emit_start_barrier = !do_c2c_bcast;
     pro.emit_end_barrier = true;
     emit_mtp_prologue_4core(cmd, pro, msg);
 
@@ -848,7 +872,6 @@ MultiCoreCmdBuffer jit_mtp_graph_4core(const MtpGraphConfig& cfg,
     if ((cfg.reduce_attention || cfg.reduce_ffn) && cfg.is_moe) {
         throw std::invalid_argument("dense projection reduction on routed draft");
     }
-    uint32_t seq = 0;
     auto reduce = [&] {
         if (host_parts) {
             cmd.finalize();

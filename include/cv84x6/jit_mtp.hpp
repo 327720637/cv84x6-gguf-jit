@@ -197,6 +197,10 @@ struct MtpGraphConfig {
     // Sharded projections accumulate before the residual and shared head.
     bool reduce_attention = false;
     bool reduce_ffn = false;
+    // Optional 2-chip C2C broadcast of e_in, h_in, and rope_mask (rank 0 -> rank 1).
+    bool c2c_bcast_inputs = false;
+    uint32_t c2c_rank = 0;
+    uint32_t rope_mask_bytes = 0;
 };
 
 // Pass host_parts to end a launch before each host-side AllReduce. The

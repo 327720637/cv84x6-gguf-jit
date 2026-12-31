@@ -510,6 +510,23 @@ TEST_CASE(dense_draft_reduces_only_sharded_projections) {
         cfg.reduce_ffn = false;
         const auto attn = jit_mtp_graph_4core(cfg);
         ASSERT_EQ(attn.cdma().cmd_count(), one.cdma().cmd_count());
+
+        // 2-chip C2C input broadcast emits symmetric CDMA send/recv commands for
+        // e_in, h_in, and rope_mask ahead of the prologue when host_parts is null.
+        if (rows <= 8u) {
+            MtpGraphConfig bc0 = cfg;
+            bc0.reduce_attention = bc0.reduce_ffn = true;
+            bc0.c2c_bcast_inputs = true;
+            bc0.c2c_rank = 0u;
+            bc0.rope_mask_bytes = static_cast<uint32_t>(lc.rope_mask.total_bytes);
+            MtpGraphConfig bc1 = bc0;
+            bc1.c2c_rank = 1u;
+            const auto cmd0 = jit_mtp_graph_4core(bc0);
+            const auto cmd1 = jit_mtp_graph_4core(bc1);
+            ASSERT_TRUE(cmd0.has_cdma() && cmd1.has_cdma());
+            ASSERT_TRUE(cmd0.cdma().cmd_count() > both.cdma().cmd_count());
+            ASSERT_EQ(cmd0.cdma().cmd_count(), cmd1.cdma().cmd_count());
+        }
     }
 }
 

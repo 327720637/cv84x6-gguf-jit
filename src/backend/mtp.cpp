@@ -85,8 +85,18 @@ ggml_status execute_tp_draft(BackendContext& ctx, const MatchedMtpGraph& m) {
     }
     // The mapping indexes the gathered vocabulary, never a local head.
     MtpRequest output{ctx, m, first.rt, ctx.profile};
-    if (!first.rt || !second.rt || !output.prepare_d2t(g0.d2t_tensor) ||
-        !first.prepare() || !second.prepare()) return GGML_STATUS_FAILED;
+    if (!first.rt || !second.rt || !output.prepare_d2t(g0.d2t_tensor)) return GGML_STATUS_FAILED;
+    // Avoid thread-pool condvar wakeups on tiny M <= 8 draft steps when Rank 1
+    // only needs metadata and receives inputs via hardware C2C broadcast.
+    if (m.M <= 8u && !first.host_link) {
+        if (!first.prepare() || !second.prepare()) return GGML_STATUS_FAILED;
+    } else {
+        std::array<bool, 2> prep_ok{false, false};
+        group->parallel_run([&](size_t rank) {
+            prep_ok[rank] = (rank ? second : first).prepare();
+        });
+        if (!prep_ok[0] || !prep_ok[1]) return GGML_STATUS_FAILED;
+    }
 
     ctx.begin_logits_generation();
     first.execute_chunks(&second, group);
@@ -359,13 +369,23 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
     });
     const bool single_contiguous = (runs.size() == 1u);
     const uint32_t max_active_col = compute_max_active_kv(c0, cur_M);
-    const uint32_t kv_bucket = choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u && !l.is_moe);
+    // For single-layer dense speculative draft (cur_M <= 8), step KV buckets in
+    // 512-token increments (bounded by max_seq) to avoid 64->128->256->512 cold
+    // plan churn across a short generation while reading <= 1 MiB extra KV.
+    const uint32_t kv_bucket =
+        (cur_M <= 8u && !l.is_moe)
+            ? std::min(align_up(std::max<uint32_t>(max_active_col + 1u, 512u), 512u),
+                       align_up(max_seq, 64u))
+            : choose_kv_bucket(max_active_col + 1u, max_seq, cur_M > 16u && !l.is_moe);
     const bool fuse_lm_here = (c0 == 0u && cur_M == m.M && single_launch_draft);
+    const bool want_c2c_bcast = has_sccl && !host_link && !l.is_moe && cur_M <= 8u &&
+                                !env_flag("CV84X6_NO_C2C_BCAST");
 
     uint64_t plan_key = m.structural_hash ^
                         (static_cast<uint64_t>(cur_M) << 32) ^
                         (static_cast<uint64_t>(kv_bucket) * 0x9e3779b97f4a7c15ULL) ^
-                        (static_cast<uint64_t>(fuse_lm_here ? 1u : 0u) << 48);
+                        (static_cast<uint64_t>(fuse_lm_here ? 1u : 0u) << 48) ^
+                        (static_cast<uint64_t>(want_c2c_bcast ? 1u : 0u) << 49);
     if (!single_contiguous) {
         plan_key ^= 0x52554E53ULL;
         for (const auto& r : runs) {
@@ -422,87 +442,132 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
         ctx.ensure_ion(ctx.logits_ion, static_cast<size_t>(cur_M) * m.draft_vocab_size * sizeof(uint16_t));
     }
 
-    // Upload e_in & h_in into mapped neuron_ion
-    const size_t chunk_bytes = static_cast<size_t>(cur_M) * m.hidden_size * sizeof(uint16_t);
-    uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
-    if (m_neu) {
-        auto* dst_e = reinterpret_cast<uint16_t*>(m_neu + plan->neuron_layout.e_in);
-        if (input.use_fused_e_get_rows) {
-            dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
-                                      m.hidden_size, m.tok_embd_scale, dst_e);
+    const bool skip_host_inputs = plan->c2c_bcast_inputs && has_sccl && (sccl_info.rank > 0u);
+    if (!skip_host_inputs) {
+        // Upload e_in & h_in into mapped neuron_ion
+        const size_t chunk_bytes = static_cast<size_t>(cur_M) * m.hidden_size * sizeof(uint16_t);
+        uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+        if (m_neu) {
+            auto* dst_e = reinterpret_cast<uint16_t*>(m_neu + plan->neuron_layout.e_in);
+            if (input.use_fused_e_get_rows) {
+                dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
+                                          m.hidden_size, m.tok_embd_scale, dst_e);
+            } else {
+                std::memcpy(dst_e, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
+            }
+            std::memcpy(m_neu + plan->neuron_layout.h_in,
+                        ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
+            const size_t e_off = static_cast<size_t>(plan->neuron_layout.e_in);
+            const size_t h_off = static_cast<size_t>(plan->neuron_layout.h_in);
+            const size_t lo = std::min(e_off, h_off);
+            const size_t hi = std::max(e_off, h_off) + chunk_bytes;
+            if (hi - lo <= 2u * chunk_bytes + 4096u) {
+                ctx.neuron_ion.flush(lo, hi - lo);
+            } else {
+                ctx.neuron_ion.flush(e_off, chunk_bytes);
+                ctx.neuron_ion.flush(h_off, chunk_bytes);
+            }
         } else {
-            std::memcpy(dst_e, ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
+            if (input.use_fused_e_get_rows) {
+                ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * m.hidden_size);
+                dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
+                                          m.hidden_size, m.tok_embd_scale, ctx.host_bf16_in.data());
+                ctx.neuron_ion.upload(ctx.host_bf16_in.data(), chunk_bytes, plan->neuron_layout.e_in);
+            } else {
+                ctx.neuron_ion.upload(ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size,
+                                      chunk_bytes, plan->neuron_layout.e_in);
+            }
+            ctx.neuron_ion.upload(ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size,
+                                  chunk_bytes, plan->neuron_layout.h_in);
         }
-        std::memcpy(m_neu + plan->neuron_layout.h_in,
-                    ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size, chunk_bytes);
-        const size_t e_off = static_cast<size_t>(plan->neuron_layout.e_in);
-        const size_t h_off = static_cast<size_t>(plan->neuron_layout.h_in);
-        const size_t lo = std::min(e_off, h_off);
-        const size_t hi = std::max(e_off, h_off) + chunk_bytes;
-        if (hi - lo <= 2u * chunk_bytes + 4096u) {
-            ctx.neuron_ion.flush(lo, hi - lo);
-        } else {
-            ctx.neuron_ion.flush(e_off, chunk_bytes);
-            ctx.neuron_ion.flush(h_off, chunk_bytes);
-        }
-    } else {
-        if (input.use_fused_e_get_rows) {
-            ctx.host_bf16_in.resize(static_cast<size_t>(cur_M) * m.hidden_size);
-            dequant_embd_rows_to_bf16(m.tok_embd_weight, input.embd_gt, input.tok_ids_ptr + c0, cur_M,
-                                      m.hidden_size, m.tok_embd_scale, ctx.host_bf16_in.data());
-            ctx.neuron_ion.upload(ctx.host_bf16_in.data(), chunk_bytes, plan->neuron_layout.e_in);
-        } else {
-            ctx.neuron_ion.upload(ctx.host_bf16_in.data() + static_cast<size_t>(c0) * m.hidden_size,
-                                  chunk_bytes, plan->neuron_layout.e_in);
-        }
-        ctx.neuron_ion.upload(ctx.host_bf16_h_in.data() + static_cast<size_t>(c0) * m.hidden_size,
-                              chunk_bytes, plan->neuron_layout.h_in);
-    }
 
-    // Fill RoPE + Attention mask
-    std::vector<int32_t> chunk_pos;
-    const int32_t* chunk_pos_ptr = nullptr;
-    if (!mrope_used) {
-        chunk_pos_ptr = ctx.host_pos_buf.data() + c0;
-    } else {
-        chunk_pos.resize(4u * cur_M);
-        for (uint32_t ax = 0; ax < 4u; ++ax) {
-            std::memcpy(chunk_pos.data() + ax * cur_M,
-                        ctx.host_pos_buf.data() + ax * m.M + c0, cur_M * sizeof(int32_t));
-        }
-        chunk_pos_ptr = chunk_pos.data();
-    }
-    auto fill_rope_mask = [&](uint8_t* base_p) {
-        auto* cos_p = reinterpret_cast<float*>(base_p + plan->rope_layout.cos_off);
-        auto* sin_p = reinterpret_cast<float*>(base_p + plan->rope_layout.sin_off);
-        auto* mask_p = reinterpret_cast<float*>(base_p + plan->rope_layout.mask_off);
-        if (ctx.opt_incr_rope) {
-            compute_ggml_rope_cos_sin_fast(ctx.mtp_rope_table, chunk_pos_ptr, cur_M, cos_p, sin_p);
+        // Fill RoPE + Attention mask
+        std::vector<int32_t> chunk_pos;
+        const int32_t* chunk_pos_ptr = nullptr;
+        if (!mrope_used) {
+            chunk_pos_ptr = ctx.host_pos_buf.data() + c0;
         } else {
-            compute_ggml_rope_cos_sin(l.rope, chunk_pos_ptr, freq_factors_ptr, cur_M, l.head_dim, cos_p, sin_p);
+            chunk_pos.resize(4u * cur_M);
+            for (uint32_t ax = 0; ax < 4u; ++ax) {
+                std::memcpy(chunk_pos.data() + ax * cur_M,
+                            ctx.host_pos_buf.data() + ax * m.M + c0, cur_M * sizeof(int32_t));
+            }
+            chunk_pos_ptr = chunk_pos.data();
         }
-        fill_mask_rows(c0, cur_M, kv_bucket, mask_p);
-    };
-    uint8_t* m_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
-    if (m_rope) {
-        fill_rope_mask(m_rope);
-        ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
-    } else {
-        ctx.host_rope_buf.resize(plan->rope_layout.total_bytes);
-        fill_rope_mask(ctx.host_rope_buf.data());
-        ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+        auto fill_rope_mask = [&](uint8_t* base_p) {
+            auto* cos_p = reinterpret_cast<float*>(base_p + plan->rope_layout.cos_off);
+            auto* sin_p = reinterpret_cast<float*>(base_p + plan->rope_layout.sin_off);
+            auto* mask_p = reinterpret_cast<float*>(base_p + plan->rope_layout.mask_off);
+            if (ctx.opt_incr_rope) {
+                compute_ggml_rope_cos_sin_fast(ctx.mtp_rope_table, chunk_pos_ptr, cur_M, cos_p, sin_p);
+            } else {
+                compute_ggml_rope_cos_sin(l.rope, chunk_pos_ptr, freq_factors_ptr, cur_M, l.head_dim, cos_p, sin_p);
+            }
+            fill_mask_rows(c0, cur_M, kv_bucket, mask_p);
+        };
+        uint8_t* m_rope = ctx.opt_mmap_ion ? static_cast<uint8_t*>(ctx.rope_mask_ion.map()) : nullptr;
+        if (m_rope) {
+            fill_rope_mask(m_rope);
+            ctx.rope_mask_ion.flush(0, plan->rope_layout.total_bytes);
+        } else {
+            ctx.host_rope_buf.resize(plan->rope_layout.total_bytes);
+            fill_rope_mask(ctx.host_rope_buf.data());
+            ctx.rope_mask_ion.upload(ctx.host_rope_buf.data(), ctx.host_rope_buf.size(), 0);
+        }
     }
 
     // Launch 1 SINGLE 4-core MULTI_FULLNET for the entire MTP step!
     const uint64_t kv_write_shift =
         single_contiguous ? (runs[0].cell_offset * l.head_dim * 2ULL) : 0ULL;
+    const uint64_t kv_w_addr = kv_buf->base_addr + kv_write_shift;
+    if (plan->includes_lm_head) fused_lm_ran = true;
+
+    const bool use_prep = !host_link;
+    if (use_prep) {
+        const uint64_t ahash = ctx.neuron_ion.device_addr() ^
+                               (kv_buf->base_addr * 0x9e3779b97f4a7c15ULL) ^
+                               (wbuf0->base_addr * 0xbf58476d1ce4e5b9ULL) ^
+                               (ctx.rope_mask_ion.device_addr() * 0x94d049bb133111ebULL) ^
+                               (head_wbuf->base_addr * 0x517cc1b727220a95ULL) ^
+                               (aux ? aux->aux_ion.device_addr() : 0ULL) ^
+                               (plan->includes_lm_head ? ctx.logits_ion.device_addr() : 0ULL) ^
+                               (has_sccl ? ((static_cast<uint64_t>(sccl_info.rank) << 8) ^ static_cast<uint64_t>(sccl_info.enabled()) ^ 0x2545f4914f6cdd1dULL) : 0ULL);
+        if (plan->prep_addrs_hash != ahash || plan->fused_prep.empty()) {
+            plan->prep_addrs_hash = ahash;
+            MultiFullnetRequest& req = ctx.launch_req;
+            req.reset_keep_capacity();
+            req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
+            req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
+            req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
+            plan->kv_w_input_idx = static_cast<int32_t>(req.inputs.size());
+            req.inputs.push_back({kv_w_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
+            req.inputs.push_back({kv_w_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
+            req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
+            req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
+            req.inputs.push_back({head_wbuf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
+            if (aux) {
+                req.inputs.push_back({aux->aux_ion.device_addr(), make_tagged_addr(13u, 0), 0});
+            }
+            if (plan->includes_lm_head) {
+                req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
+            }
+            if (has_sccl) req.sccl = sccl_info;
+            plan->cmd.fill_request(req);
+            rt->prepare_launch(req, plan->fused_prep);
+        } else if (plan->kv_w_input_idx >= 0) {
+            plan->fused_prep.patch_input_addr(plan->kv_w_input_idx, kv_w_addr);
+            plan->fused_prep.patch_input_addr(plan->kv_w_input_idx + 1, kv_w_addr);
+        }
+        return plan;
+    }
+
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
     req.inputs.push_back({ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
     req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvKRead, 0), 0});
     req.inputs.push_back({kv_buf->base_addr, make_tagged_addr(kTagKvVRead, 0), 0});
-    req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvKWrite, 0), 0});
-    req.inputs.push_back({kv_buf->base_addr + kv_write_shift, make_tagged_addr(kTagKvVWrite, 0), 0});
+    req.inputs.push_back({kv_w_addr, make_tagged_addr(kTagKvKWrite, 0), 0});
+    req.inputs.push_back({kv_w_addr, make_tagged_addr(kTagKvVWrite, 0), 0});
     req.inputs.push_back({wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});
     req.inputs.push_back({ctx.rope_mask_ion.device_addr(), make_tagged_addr(kTagRopeMask, 0), 0});
     req.inputs.push_back({head_wbuf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
@@ -511,7 +576,6 @@ CachedMtpPlan* MtpRequest::stage_chunk(uint32_t c0, uint32_t chunk_cap) {
     }
     if (plan->includes_lm_head) {
         req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
-        fused_lm_ran = true;
     }
     plan->cmd.fill_request(req);
     return plan;
@@ -553,19 +617,40 @@ void MtpRequest::execute_chunks(MtpRequest* peer, MultiDeviceGroup* group) {
     if (peer && (!group || peer->begin_chunks() != cap || m.M != peer->m.M)) {
         throw std::invalid_argument("inconsistent parallel draft chunk sizes");
     }
+    if (peer && !host_link) {
+        sccl_info = group->sccl_info(0);
+        has_sccl = true;
+        peer->sccl_info = group->sccl_info(1);
+        peer->has_sccl = true;
+    }
     for (uint32_t c0 = 0; c0 < m.M; c0 += cap) {
-        // Build both requests before submitting either side of a collective.
-        const auto* plan = stage_chunk(c0, cap);
-        const auto* other = peer ? peer->stage_chunk(c0, cap) : nullptr;
+        // Build both requests in parallel before submitting either side of a collective.
+        CachedMtpPlan* plan = nullptr;
+        CachedMtpPlan* other = nullptr;
+        if (peer) {
+            if (m.M <= 8u && !host_link) {
+                plan = stage_chunk(c0, cap);
+                other = peer->stage_chunk(c0, cap);
+            } else {
+                std::array<CachedMtpPlan*, 2> staged{nullptr, nullptr};
+                group->parallel_run([&](size_t rank) {
+                    staged[rank] = (rank ? peer : this)->stage_chunk(c0, cap);
+                });
+                plan = staged[0];
+                other = staged[1];
+            }
+        } else {
+            plan = stage_chunk(c0, cap);
+        }
         auto start = prof ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (peer) {
-            auto launch_pair = [&] {
-                rt->launch_async(ctx.launch_req);
-                peer->rt->launch_async(peer->ctx.launch_req);
-                rt->sync();
-                peer->rt->sync();
-            };
             if (host_link) {
+                auto launch_pair = [&] {
+                    rt->launch_async(ctx.launch_req);
+                    peer->rt->launch_async(peer->ctx.launch_req);
+                    rt->sync();
+                    peer->rt->sync();
+                };
                 if (host_parts->size() != peer->host_parts->size()) {
                     throw std::logic_error("inconsistent draft reduction count");
                 }
@@ -583,13 +668,15 @@ void MtpRequest::execute_chunks(MtpRequest* peer, MultiDeviceGroup* group) {
                 }
                 plan->cmd.fill_request(ctx.launch_req);
                 other->cmd.fill_request(peer->ctx.launch_req);
+                launch_pair();
             } else {
-                ctx.launch_req.sccl = group->sccl_info(0);
-                peer->ctx.launch_req.sccl = group->sccl_info(1);
+                rt->launch_async(plan->fused_prep);
+                peer->rt->launch_async(other->fused_prep);
+                rt->sync();
+                peer->rt->sync();
             }
-            launch_pair();
         } else {
-            rt->launch_sync(ctx.launch_req);
+            rt->launch_sync(plan->fused_prep);
         }
         if (prof) mtp_npu_us_acc += us_since(start);
         finish_chunk(c0, *plan);

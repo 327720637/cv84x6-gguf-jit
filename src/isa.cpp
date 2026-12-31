@@ -873,6 +873,131 @@ void CoreCmdStream::append_template(const CoreCmdTemplate& tpl,
     }
 }
 
+AppendableCoreTemplate CoreCmdStream::extract_appendable_template() const {
+    assert(!finalized_);
+    assert(record_cmd_offsets_ && "extract_appendable_template requires set_record_cmd_offsets(true)");
+    AppendableCoreTemplate out;
+    out.bdc_bytes = bdc_bytes();
+    out.gdma_bytes = gdma_bytes();
+    out.bdc_count = bdc_id_;
+    out.gdma_count = gdma_id_;
+
+    out.bdc_dep_offs.reserve(bdc_cmd_offsets_.size());
+    for (uint32_t off : bdc_cmd_offsets_) {
+        uint64_t w = 0;
+        std::memcpy(&w, out.bdc_bytes.data() + off, sizeof(w));
+        const uint32_t tsk_typ = static_cast<uint32_t>((w >> 41) & 0xFu);
+        if (tsk_typ == 15u) {
+            const uint32_t eu_typ = static_cast<uint32_t>((w >> 45) & 0x1Fu);
+            if (eu_typ == static_cast<uint32_t>(SysEuType::SendMsg) ||
+                eu_typ == static_cast<uint32_t>(SysEuType::WaitMsg)) {
+                out.bdc_sys_dep_offs.push_back(off);
+            }
+        } else {
+            const uint32_t dep21 = static_cast<uint32_t>((w >> 17) & 0x1FFFFFu);
+            if ((dep21 & kCmdIdDepEnable) != 0u) {
+                out.bdc_dep_offs.push_back(off);
+            } else if (dep21 == 0u) {
+                out.bdc_zero_dep_offs.push_back(off);
+            }
+        }
+    }
+
+    out.gdma_dep_offs.reserve(gdma_cmd_offsets_.size());
+    for (uint32_t off : gdma_cmd_offsets_) {
+        const uint8_t b4 = out.gdma_bytes[off + 4u];
+        const uint8_t cmd_type = static_cast<uint8_t>(b4 & 0x1Fu);
+        const uint8_t sp_func = static_cast<uint8_t>((b4 >> 5) & 0x7u);
+        uint32_t w_dep = 0;
+        std::memcpy(&w_dep, out.gdma_bytes.data() + off + 8u, sizeof(w_dep));
+        if (cmd_type == 6u) {
+            if (sp_func == static_cast<uint8_t>(DmaSysSpFunc::SendMsg) ||
+                sp_func == static_cast<uint8_t>(DmaSysSpFunc::WaitMsg)) {
+                out.gdma_sys_dep_offs.push_back(off);
+            }
+        } else {
+            const uint32_t dep21 = w_dep & 0x1FFFFFu;
+            if ((dep21 & kCmdIdDepEnable) != 0u) {
+                out.gdma_dep_offs.push_back(off);
+            } else if (dep21 == 0u) {
+                out.gdma_zero_dep_offs.push_back(off);
+            }
+        }
+    }
+    return out;
+}
+
+uint8_t* CoreCmdStream::append_appendable_template(const AppendableCoreTemplate& tpl) {
+    assert(!finalized_);
+    assert(!in_parallel_);
+    const uint32_t base_bdc_id = bdc_id_;
+    const uint32_t base_gdma_id = gdma_id_;
+
+    if (!tpl.bdc_bytes.empty()) {
+        uint8_t* bp = alloc_bdc_bytes(tpl.bdc_bytes.size());
+        std::memcpy(bp, tpl.bdc_bytes.data(), tpl.bdc_bytes.size());
+        if (base_gdma_id != 0u) {
+            constexpr uint64_t kDep20Mask = 0xFFFFFULL << 17;
+            constexpr uint64_t kDep21Mask = 0x1FFFFFULL << 17;
+            for (uint32_t off : tpl.bdc_dep_offs) {
+                uint64_t w = 0;
+                std::memcpy(&w, bp + off, sizeof(w));
+                const uint32_t new_dep =
+                    (static_cast<uint32_t>((w >> 17) & 0xFFFFFu) + base_gdma_id) & 0xFFFFFu;
+                w = (w & ~kDep20Mask) | (static_cast<uint64_t>(new_dep) << 17);
+                std::memcpy(bp + off, &w, sizeof(w));
+            }
+            const uint64_t zero_dep_bits = static_cast<uint64_t>(make_op_dep(base_gdma_id)) << 17;
+            for (uint32_t off : tpl.bdc_zero_dep_offs) {
+                uint64_t w = 0;
+                std::memcpy(&w, bp + off, sizeof(w));
+                w = (w & ~kDep21Mask) | zero_dep_bits;
+                std::memcpy(bp + off, &w, sizeof(w));
+            }
+            for (uint32_t off : tpl.bdc_sys_dep_offs) {
+                uint64_t w = 0;
+                std::memcpy(&w, bp + off, sizeof(w));
+                const uint32_t new_dep =
+                    (static_cast<uint32_t>((w >> 17) & 0xFFFFFu) + base_gdma_id) & 0xFFFFFu;
+                w = (w & ~kDep20Mask) | (static_cast<uint64_t>(new_dep) << 17);
+                std::memcpy(bp + off, &w, sizeof(w));
+            }
+        }
+        bdc_id_ += tpl.bdc_count;
+    }
+
+    uint8_t* gp = nullptr;
+    if (!tpl.gdma_bytes.empty()) {
+        gp = alloc_gdma_bytes(tpl.gdma_bytes.size());
+        std::memcpy(gp, tpl.gdma_bytes.data(), tpl.gdma_bytes.size());
+        if (base_bdc_id != 0u) {
+            for (uint32_t off : tpl.gdma_dep_offs) {
+                uint32_t w = 0;
+                std::memcpy(&w, gp + off + 8u, sizeof(w));
+                const uint32_t new_dep = ((w & 0xFFFFFu) + base_bdc_id) & 0xFFFFFu;
+                w = (w & ~0xFFFFFu) | new_dep;
+                std::memcpy(gp + off + 8u, &w, sizeof(w));
+            }
+            const uint32_t zero_dep_bits = make_op_dep(base_bdc_id);
+            for (uint32_t off : tpl.gdma_zero_dep_offs) {
+                uint32_t w = 0;
+                std::memcpy(&w, gp + off + 8u, sizeof(w));
+                w = (w & ~0x1FFFFFu) | zero_dep_bits;
+                std::memcpy(gp + off + 8u, &w, sizeof(w));
+            }
+            for (uint32_t off : tpl.gdma_sys_dep_offs) {
+                uint32_t w = 0;
+                std::memcpy(&w, gp + off + 8u, sizeof(w));
+                const uint32_t new_dep = ((w & 0xFFFFFu) + base_bdc_id) & 0xFFFFFu;
+                w = (w & ~0xFFFFFu) | new_dep;
+                std::memcpy(gp + off + 8u, &w, sizeof(w));
+            }
+        }
+        gdma_id_ += tpl.gdma_count;
+    }
+    return gp;
+}
+
 void CoreCmdStream::finalize() {
     if (finalized_) return;
     assert(!in_parallel_);

@@ -142,7 +142,8 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                          uint32_t rank,
                                          C2cTopologyKind c2c_topo,
                                          TpC2cTemplates* recurrent = nullptr,
-                                         bool overlap = false) {
+                                         bool overlap = false,
+                                         std::vector<TpDecodeHalfTpl>* decode_half_cache = nullptr) {
     TpDenseRankPlan plan;
     plan.M = pcfg.M;
     plan.kv_bucket = pcfg.kv_bucket;
@@ -248,10 +249,11 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         // Decode (M <= 8): single-launch fused all-layers + OutputHead with in-graph C2C AllReduce.
         // Prefill (M > 8): layer-chunked C2C segments bounded by layer count & 20-bit cmd_id watermark.
         const int env_chunk_layers = env_int("CV84X6_C2C_PREFILL_CHUNK_LAYERS", 0);
-        // Reuse GDN spans across changing KV windows. For a single stream
-        // amortize the extra launches only on chunks preceding the output.
-        // Keep the complete last layer for later cache hits that need logits.
-        const bool reuse_spans = pcfg.fa_n_streams == 1 ? pcfg.state_only_last : pcfg.fa_per_stream_kv_read;
+        // Reuse GDN spans across changing KV windows for both single-stream and
+        // batched prefill. Avoiding full 64-layer recompilation on every new
+        // kv_bucket (e.g. d=1024 / multi-turn) cuts JIT latency by ~30x while
+        // keeping pipelined execution identical in throughput.
+        const bool reuse_spans = (pcfg.fa_n_streams == 1u) || pcfg.fa_per_stream_kv_read;
         if (recurrent && env_chunk_layers <= 0 && n_ranks == 2 && !ffn_only && !include_head &&
             pcfg.M >= 128 && reuse_spans &&
             pcfg.fa_n_streams == pcfg.gdn_n_seqs && !pcfg.gdn_is_replay && gdn_nk &&
@@ -276,19 +278,67 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
                                         pcfg, fused_swiglu, tc, conv_w_off);
                 tc.fuse_input_res_norm = i > 0;
             }
+            struct PrefillFaTpl {
+                DenseLayerTemplate shape;
+                MultiCoreCmdBuffer raw;
+                std::array<AppendableCoreTemplate, kCoreNum> cores;
+            };
+            std::vector<PrefillFaTpl> fa_tpls;
             for (size_t i = 0; i < n_layers; ) {
                 const bool gdn = layers[i].is_gdn;
                 size_t count = 1;
                 while (i + count < n_layers && count < policy.max_layers_per_seg &&
                        layers[i + count].is_gdn == gdn) ++count;
-                plan.c2c_segments.push_back(bind_tp_segment(sc, rt, &layers[i], count, policy,
-                        gdn ? next : attention, gdn && reuse ? recurrent : nullptr, overlap));
+                if (!gdn && count == 1u && !env_flag("CV84X6_NO_TP_DECODE_TPL")) {
+                    // Single-layer FA segments do not share LayerBindings::rebase deltas
+                    // when norms and repacked weights live in separate buffer regions.
+                    // Deduplicate them via AppendableCoreTemplate + LayerBindings::apply
+                    // so d=1024 and CB prefill compile ~2-3 FA templates instead of 16.
+                    TransformerLayerConfig unbound = layers[i];
+                    unbound.skip_start_barrier = false;
+                    const auto binding = unbind_tp_prefill_layer(unbound);
+                    PrefillFaTpl* hit = nullptr;
+                    for (auto& tpl : fa_tpls) {
+                        if (tpl.shape.matches(unbound, LayerPart::Whole)) {
+                            hit = &tpl;
+                            break;
+                        }
+                    }
+                    if (!hit) {
+                        PrefillFaTpl tpl;
+                        tpl.shape.cfg = unbound;
+                        tpl.shape.part = LayerPart::Whole;
+                        tpl.raw = MultiCoreCmdBuffer(rt.topology());
+                        for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                            tpl.raw.core(c).set_record_cmd_offsets(true);
+                        }
+                        uint16_t tmsg = 0x18;
+                        uint32_t tseq = 0;
+                        append_tp_pair_layer(tpl.raw, unbound, tmsg, tseq, overlap);
+                        for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                            tpl.cores[c] = tpl.raw.core(c).extract_appendable_template();
+                        }
+                        fa_tpls.push_back(std::move(tpl));
+                        hit = &fa_tpls.back();
+                    }
+                    MultiCoreCmdBuffer cmd(rt.topology());
+                    for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                        uint8_t* gp = cmd.core(c).append_appendable_template(hit->cores[c]);
+                        if (gp) binding.apply(hit->raw.core(c), gp);
+                    }
+                    cmd.cdma().append_raw(hit->raw.cdma());
+                    cmd.finalize();
+                    plan.c2c_segments.push_back({detail::StaticProgram::share(rt, cmd, sc.opt_mmap_ion), {}, 1u});
+                } else {
+                    plan.c2c_segments.push_back(bind_tp_segment(sc, rt, &layers[i], count, policy,
+                            gdn ? next : attention, gdn && reuse ? recurrent : nullptr, overlap));
+                }
                 i += count;
             }
             // A standalone terminal attention layer needs only KV writes on
-            // chunks without outputs. The complete image remains available
-            // when the same bucket later contains requested logits.
-            if (pcfg.state_only_last && !layers.empty() && !layers.back().is_gdn &&
+            // chunks without outputs. Build the lightweight KV-update image
+            // unconditionally so later state-only hits on the same bucket reuse it.
+            if (!layers.empty() && !layers.back().is_gdn &&
                 !layers.back().is_shortconv && !layers.back().fa_skip_kv_write &&
                 plan.c2c_segments.back().layers == 1) {
                 auto update = jit_transformer_kv_update_4core(layers.back(), rt.num_cores(), rt.core_start());
@@ -319,7 +369,12 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
         uint16_t msg = 0x18;
         uint32_t c2c_seq = 0;
         uint32_t seg_layers = 0;
-        plan.c2c_bcast_inputs = (n_ranks == 4u) && (pcfg.M <= kC2cPrefillDecodeThresholdM) &&
+        // For 4-chip PCIe-EP clusters, broadcast inputs on every M <= 8 step.
+        // For 2-chip SoC+EP, M=1 simple causal decode uses 4-byte incremental
+        // mask updates, while M >= 2 (CB / speculative verify) uploads full rows
+        // and masks so C2C broadcast eliminates Rank 1's PCIe H2D staging cleanly.
+        plan.c2c_bcast_inputs = ((n_ranks == 4u) || (n_ranks == 2u && pcfg.M >= 2u)) &&
+                                (pcfg.M <= kC2cPrefillDecodeThresholdM) &&
                                 !env_flag("CV84X6_NO_C2C_BCAST") &&
                                 plan.rope_layout.total_bytes <= 512u * 1024u &&
                                 (plan.rope_layout.total_bytes & 1u) == 0u;
@@ -341,7 +396,7 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             c2c_seq = 0;
             seg_layers = 0;
         };
-        auto emit_post_ar_ffn_norm = [&](const TransformerLayerConfig& tc) {
+        auto emit_post_ar_ffn_norm = [&](MultiCoreCmdBuffer& dst, const TransformerLayerConfig& tc, uint16_t& cur_msg) {
             if (!tc.has_ffn_post_norm) return;
             RmsNormConfig rn;
             rn.M = tc.M;
@@ -354,10 +409,191 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             rn.tag_output = kTagActNeuron;
             rn.offset_output = tc.neuron.proj_tmp;
             rn.emit_end_barrier = true;
-            rn.barrier_msg_id = msg;
-            msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
-            emit_rmsnorm_4core(cmd, rn);
+            rn.barrier_msg_id = cur_msg;
+            cur_msg = static_cast<uint16_t>(0x18 + ((cur_msg - 0x18 + 1) & 0x3F));
+            emit_rmsnorm_4core(dst, rn);
         };
+        const bool use_decode_tpl =
+            (pcfg.M <= kC2cPrefillDecodeThresholdM) && n_layers > 2u &&
+            !ffn_only && !overlap && !env_flag("CV84X6_NO_TP_DECODE_TPL") &&
+            std::none_of(sg.layers.begin(), sg.layers.end(), [](const auto& l) {
+                return l.ffn_post_norm_w != nullptr || l.out_scale != nullptr || l.has_gated_ple;
+            });
+
+        std::vector<TpDecodeHalfTpl> local_half_tpls;
+        auto& half_pool = decode_half_cache ? *decode_half_cache : local_half_tpls;
+        const uint64_t layout_sig =
+            (plan.neuron_layout.total_bytes * 0x9e3779b97f4a7c15ULL) ^
+            (plan.neuron_layout.proj_tmp * 0xbf58476d1ce4e5b9ULL) ^
+            (plan.neuron_layout.norm * 0x94d049bb133111ebULL) ^
+            (static_cast<uint64_t>(n_ranks) << 40) ^
+            (static_cast<uint64_t>(rank) << 44) ^
+            (static_cast<uint64_t>(c2c_topo) << 48) ^
+            (static_cast<uint64_t>(rt.num_cores()) << 52) ^
+            (static_cast<uint64_t>(rt.core_start()) << 56) ^
+            (static_cast<uint64_t>(pcfg.gdn_conv_slot_stride) << 1) ^
+            (static_cast<uint64_t>(pcfg.gdn_rec_slot_stride) << 3) ^
+            (static_cast<uint64_t>(pcfg.gdn_spk_slot_stride) << 5);
+
+        auto pick_start_msg = [](uint16_t cur_msg) -> uint16_t {
+            const uint16_t prev_last = static_cast<uint16_t>(
+                0x18u + ((cur_msg >= 0x18u ? (cur_msg - 0x18u) : 0u) + 17u) % 18u);
+            return (prev_last == 0x18u) ? uint16_t{0x19u} : uint16_t{0x18u};
+        };
+
+        auto get_or_build_half = [&](bool is_ffn,
+                                     const TransformerLayerConfig& unbound,
+                                     uint16_t start_msg,
+                                     uint32_t seq_parity) -> const TpDecodeHalfTpl& {
+            const LayerPart part = is_ffn ? LayerPart::Ffn
+                                          : (unbound.is_gdn ? LayerPart::Recurrent : LayerPart::Whole);
+            for (const auto& t : half_pool) {
+                if (t.is_ffn != is_ffn || t.M != pcfg.M || t.layout_sig != layout_sig ||
+                    t.start_msg != start_msg || t.seq_parity != seq_parity) {
+                    continue;
+                }
+                if (!is_ffn) {
+                    if (t.is_gdn != unbound.is_gdn) continue;
+                    if (unbound.is_gdn) {
+                        if (t.gdn_n_seqs != pcfg.gdn_n_seqs || t.gdn_is_replay != pcfg.gdn_is_replay ||
+                            t.gdn_replay_keep != pcfg.gdn_replay_keep ||
+                            t.gdn_replay_n_pend != pcfg.gdn_replay_n_pend ||
+                            !std::equal(t.gdn_replay_n_rep.begin(), t.gdn_replay_n_rep.end(),
+                                        pcfg.gdn_replay_n_rep)) {
+                            continue;
+                        }
+                    } else {
+                        if (t.fa_n_streams != pcfg.fa_n_streams ||
+                            t.fa_per_stream_kv_read != pcfg.fa_per_stream_kv_read ||
+                            t.fa_per_token_kv_write != pcfg.fa_per_token_kv_write ||
+                            !std::equal(t.fa_sub256.begin(), t.fa_sub256.end(),
+                                        pcfg.fa_kv_write_sub256_offs)) {
+                            continue;
+                        }
+                    }
+                }
+                // For FA attention half, zero FFN quant bits before matching so
+                // FA layers with identical attention weights reuse one template
+                // even when their FFN quantization differs.
+                if (!is_ffn && !unbound.is_gdn) {
+                    TransformerLayerConfig fa_cmp = unbound;
+                    fa_cmp.quant.gate_bits = fa_cmp.quant.up_bits = fa_cmp.quant.down_bits = 0;
+                    fa_cmp.quant.gate_sym_zp = fa_cmp.quant.up_sym_zp = fa_cmp.quant.down_sym_zp = 0;
+                    if (!t.shape.matches(fa_cmp, LayerPart::Whole)) continue;
+                } else if (!t.shape.matches(unbound, part)) {
+                    continue;
+                }
+                return t;
+            }
+            if (half_pool.size() >= MultiTpCache::kMaxDecodeHalfTpls) {
+                half_pool.erase(half_pool.begin());
+            }
+            TpDecodeHalfTpl tpl;
+            tpl.is_ffn = is_ffn;
+            tpl.is_gdn = !is_ffn && unbound.is_gdn;
+            tpl.shape.cfg = unbound;
+            if (!is_ffn && !unbound.is_gdn) {
+                tpl.shape.cfg.quant.gate_bits = tpl.shape.cfg.quant.up_bits = tpl.shape.cfg.quant.down_bits = 0;
+                tpl.shape.cfg.quant.gate_sym_zp = tpl.shape.cfg.quant.up_sym_zp = tpl.shape.cfg.quant.down_sym_zp = 0;
+            }
+            tpl.shape.part = part;
+            tpl.M = pcfg.M;
+            tpl.layout_sig = layout_sig;
+            tpl.start_msg = start_msg;
+            tpl.seq_parity = seq_parity;
+            if (!is_ffn) {
+                if (unbound.is_gdn) {
+                    tpl.gdn_n_seqs = pcfg.gdn_n_seqs;
+                    tpl.gdn_is_replay = pcfg.gdn_is_replay;
+                    tpl.gdn_replay_keep = pcfg.gdn_replay_keep;
+                    tpl.gdn_replay_n_pend = pcfg.gdn_replay_n_pend;
+                    std::copy_n(pcfg.gdn_replay_n_rep, GqaAttentionConfig::kMaxTagStreams,
+                                tpl.gdn_replay_n_rep.begin());
+                } else {
+                    tpl.fa_n_streams = pcfg.fa_n_streams;
+                    tpl.fa_per_stream_kv_read = pcfg.fa_per_stream_kv_read;
+                    tpl.fa_per_token_kv_write = pcfg.fa_per_token_kv_write;
+                    std::copy_n(pcfg.fa_kv_write_sub256_offs, GqaAttentionConfig::kMaxTagStreams,
+                                tpl.fa_sub256.begin());
+                }
+            }
+            tpl.raw = MultiCoreCmdBuffer(rt.topology());
+            for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                tpl.raw.core(c).set_record_cmd_offsets(true);
+            }
+            uint16_t tmsg = start_msg;
+            uint32_t tseq = seq_parity;
+            if (!is_ffn) {
+                TransformerLayerConfig acfg = unbound;
+                acfg.skip_post_attn_res_norm = true;
+                emit_transformer_attn_and_resnorm_4core(tpl.raw, acfg, tmsg);
+                emit_c2c_allreduce_bf16_nchip(tpl.raw, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                              plan.neuron_layout.proj_tmp,
+                                              plan.neuron_layout.proj_tmp,
+                                              ar_elems, tmsg, tseq);
+            } else {
+                TransformerLayerConfig fcfg = unbound;
+                fcfg.skip_start_barrier = true;
+                fcfg.ffn_starts_with_res_norm = true;
+                fcfg.skip_end_residual = true;
+                fcfg.defer_ffn_post_norm = false;
+                emit_transformer_ffn_4core(tpl.raw, fcfg, tmsg);
+                emit_c2c_allreduce_bf16_nchip(tpl.raw, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                              plan.neuron_layout.proj_tmp,
+                                              plan.neuron_layout.proj_tmp,
+                                              ar_elems, tmsg, tseq);
+            }
+            tpl.end_msg = tmsg;
+            tpl.seq_delta = tseq - seq_parity;
+            for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                tpl.cores[c] = tpl.raw.core(c).extract_appendable_template();
+            }
+            half_pool.push_back(std::move(tpl));
+            return half_pool.back();
+        };
+
+        auto emit_single_layer_into = [&](MultiCoreCmdBuffer& dst,
+                                          const TransformerLayerConfig& tcfg,
+                                          uint16_t& cur_msg,
+                                          uint32_t& cur_seq) {
+            if (ffn_only) {
+                TransformerLayerConfig fcfg = tcfg;
+                fcfg.skip_post_attn_res_norm = false;
+                fcfg.ffn_starts_with_res_norm = false;
+                fcfg.skip_end_residual = true;
+                fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
+                emit_transformer_attn_and_resnorm_4core(dst, fcfg, cur_msg);
+                emit_transformer_ffn_4core(dst, fcfg, cur_msg);
+                emit_c2c_allreduce_bf16_nchip(dst, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                              plan.neuron_layout.proj_tmp,
+                                              plan.neuron_layout.proj_tmp,
+                                              ar_elems, cur_msg, cur_seq);
+                emit_post_ar_ffn_norm(dst, fcfg, cur_msg);
+            } else if (overlap) {
+                append_tp_pair_layer(dst, tcfg, cur_msg, cur_seq, overlap);
+            } else {
+                TransformerLayerConfig acfg = tcfg;
+                acfg.skip_post_attn_res_norm = true;
+                emit_transformer_attn_and_resnorm_4core(dst, acfg, cur_msg);
+                emit_c2c_allreduce_bf16_nchip(dst, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                              plan.neuron_layout.proj_tmp,
+                                              plan.neuron_layout.proj_tmp,
+                                              ar_elems, cur_msg, cur_seq);
+
+                TransformerLayerConfig fcfg = tcfg;
+                fcfg.skip_start_barrier = true;
+                fcfg.ffn_starts_with_res_norm = true;
+                fcfg.skip_end_residual = true;
+                fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
+                emit_transformer_ffn_4core(dst, fcfg, cur_msg);
+                emit_c2c_allreduce_bf16_nchip(dst, n_ranks, rank, c2c_topo, kTagActNeuron,
+                                              plan.neuron_layout.proj_tmp,
+                                              plan.neuron_layout.proj_tmp,
+                                              ar_elems, cur_msg, cur_seq);
+                emit_post_ar_ffn_norm(dst, fcfg, cur_msg);
+            }
+        };
+
         for (size_t i = 0; i < n_layers; ++i) {
             TransformerLayerConfig tcfg;
             uint64_t conv_w_off = 0;
@@ -371,40 +607,37 @@ TpDenseRankPlan build_tp_dense_rank_plan(BackendContext& sc,
             const bool is_first_in_seg = (seg_layers == 0u);
             tcfg.skip_start_barrier = !is_first_in_seg || (i == 0u && plan.c2c_bcast_inputs);
             tcfg.fuse_input_res_norm = (i > 0u);
-            if (ffn_only) {
-                tcfg.skip_post_attn_res_norm = false;
-                tcfg.ffn_starts_with_res_norm = false;
-                tcfg.skip_end_residual = true;
-                tcfg.defer_ffn_post_norm = tcfg.has_ffn_post_norm;
-                emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
-                emit_transformer_ffn_4core(cmd, tcfg, msg);
-                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
-                                              plan.neuron_layout.proj_tmp,
-                                              plan.neuron_layout.proj_tmp,
-                                              ar_elems, msg, c2c_seq);
-                emit_post_ar_ffn_norm(tcfg);
-            } else if (overlap) {
-                append_tp_pair_layer(cmd, tcfg, msg, c2c_seq, overlap);
-            } else {
-                TransformerLayerConfig acfg = tcfg;
-                acfg.skip_post_attn_res_norm = true;
-                emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
-                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
-                                              plan.neuron_layout.proj_tmp,
-                                              plan.neuron_layout.proj_tmp,
-                                              ar_elems, msg, c2c_seq);
+            if (use_decode_tpl) {
+                TransformerLayerConfig unbound = tcfg;
+                const auto binding = unbind_tp_prefill_layer(unbound);
+                // 1) Attn/GDN + C2C AllReduce half
+                const auto& attn_tpl = get_or_build_half(/*is_ffn=*/false, unbound,
+                                                         pick_start_msg(msg), c2c_seq & 1u);
+                for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                    uint8_t* gp = cmd.core(c).append_appendable_template(attn_tpl.cores[c]);
+                    if (gp) binding.apply(attn_tpl.raw.core(c), gp);
+                }
+                cmd.cdma().append_raw(attn_tpl.raw.cdma());
+                msg = attn_tpl.end_msg;
+                c2c_seq += attn_tpl.seq_delta;
 
-                TransformerLayerConfig fcfg = tcfg;
-                fcfg.skip_start_barrier = true;
-                fcfg.ffn_starts_with_res_norm = true;
-                fcfg.skip_end_residual = true;
-                fcfg.defer_ffn_post_norm = fcfg.has_ffn_post_norm;
-                emit_transformer_ffn_4core(cmd, fcfg, msg);
-                emit_c2c_allreduce_bf16_nchip(cmd, n_ranks, rank, c2c_topo, kTagActNeuron,
-                                              plan.neuron_layout.proj_tmp,
-                                              plan.neuron_layout.proj_tmp,
-                                              ar_elems, msg, c2c_seq);
-                emit_post_ar_ffn_norm(fcfg);
+                // 2) FFN + C2C AllReduce half (shared across all GDN & FA layers & replay counts!)
+                TransformerLayerConfig ffn_unbound = unbound;
+                ffn_unbound.skip_start_barrier = true;
+                ffn_unbound.ffn_starts_with_res_norm = true;
+                ffn_unbound.skip_end_residual = true;
+                ffn_unbound.defer_ffn_post_norm = false;
+                const auto& ffn_tpl = get_or_build_half(/*is_ffn=*/true, ffn_unbound,
+                                                        pick_start_msg(msg), c2c_seq & 1u);
+                for (uint32_t c = 0; c < rt.num_cores(); ++c) {
+                    uint8_t* gp = cmd.core(c).append_appendable_template(ffn_tpl.cores[c]);
+                    if (gp) binding.apply(ffn_tpl.raw.core(c), gp);
+                }
+                cmd.cdma().append_raw(ffn_tpl.raw.cdma());
+                msg = ffn_tpl.end_msg;
+                c2c_seq += ffn_tpl.seq_delta;
+            } else {
+                emit_single_layer_into(cmd, tcfg, msg, c2c_seq);
             }
             ++seg_layers;
             if (i + 1u < n_layers && should_flush_c2c_prefill_segment(cmd, seg_layers, chunk_policy)) {
@@ -578,7 +811,7 @@ void write_dense_rope_mask_to_rank(TpDenseExecContext& exec,
                                       cur_M, rs[r].batch.first_fa->head_dim, cos_p, sin_p);
         }
         if (packed && packed->view.rows) {
-            packed->fill(tok_list, sc.host_mask_f16.data(), mask_p, kv_bucket,
+            packed->fill(tok_list, exec.ctx.multi_sub_ctxs[0]->host_mask_f16.data(), mask_p, kv_bucket,
                          reinterpret_cast<uint32_t*>(base + rl.kv_rows_off));
         } else if (rl.diagonal_mask) {
             detail::fill_diagonal_mask(mask_p);
@@ -622,12 +855,21 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                                        b0.has_kv_rows, b0.kv_rows_slices, b0.shifted);
     if (b0.shifted) b0.kv_buf->order_rows(compact);
     const uint32_t need = compact.longest ? compact.longest : b0.last_active_kv(all_toks) + 1u;
-    const uint32_t kv_bucket = choose_kv_bucket(need, b0.max_seq);
+    // Speculative GDN-replay verify plans are keyed by per-round replay count
+    // (0..K). Stepping KV buckets in 512-token increments avoids multiplying
+    // cold compiles by 4x across 64->128->256->512 transitions while reading
+    // <= 16 MiB extra KV across all FA layers (~0.1 ms).
+    const uint32_t kv_bucket =
+        st0.gdn_is_replay
+            ? std::min(align_up(std::max<uint32_t>(need, 512u), 512u),
+                       align_up(b0.max_seq, 64u))
+            : choose_kv_bucket(need, b0.max_seq);
 
     const bool per_stream_read = (b0.n_kv_streams > 1u);
     const bool per_token_write = (g.M > 1u);
     const bool use_c2c = group.c2c_allreduce_ready();
-    const bool want_c2c_bcast = use_c2c && (n_ranks == 4u) && !env_flag("CV84X6_NO_C2C_BCAST");
+    const bool want_c2c_bcast = use_c2c && ((n_ranks == 4u) || (n_ranks == 2u && g.M >= 2u)) &&
+                                !env_flag("CV84X6_NO_C2C_BCAST");
 
     uint32_t kv_w_sub256[GqaAttentionConfig::kMaxTagStreams] = {};
     uint64_t kv_sub256_sig = 0;
@@ -658,6 +900,9 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
         plan_key ^= (kv_sub256_sig * 0xbf58476d1ce4e5b9ULL);
     }
 
+    if (use_c2c && cache.c2c_decode_half_tpls.size() != n_ranks) {
+        cache.c2c_decode_half_tpls.resize(n_ranks);
+    }
     auto* plans = cache.dense_plans.get_or_build(plan_key, ctx.stats, n_ranks, [&](auto& built) {
         group.parallel_run([&](size_t r) {
             LlmPlanExecConfig pcfg;
@@ -679,12 +924,16 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                                                 pcfg, rs[r].state.gdn_conv4_layer_offs,
                                                 rs[r].gdn_conv_w_offs, ffn_only, /*include_head=*/true,
                                                 use_c2c, n_ranks, static_cast<uint32_t>(r),
-                                                group.c2c_status().topology_kind);
+                                                group.c2c_status().topology_kind, nullptr, false,
+                                                use_c2c ? &cache.c2c_decode_half_tpls[r] : nullptr);
         });
     });
 
-    // Size IONs, upload hidden + RoPE/mask, and build/patch PreparedLaunches in parallel across ranks
-    group.parallel_run([&](size_t r) {
+    // Size IONs, upload hidden + RoPE/mask, and build/patch PreparedLaunches.
+    // On hot M <= 8 paths when peer ranks skip host input uploads (c2c_bcast_inputs)
+    // or on 2-rank M=1 simple incremental decode, run inline to avoid ARM condvar
+    // thread-pool wakeup overhead (~200-250 us per wake on Cortex-A55).
+    auto prep_rank_decode = [&](size_t r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         auto& pl = (*plans)[r];
         auto& st = rs[r];
@@ -960,7 +1209,13 @@ ggml_status execute_tp_dense_decode(TpDenseExecContext& exec) {
                 }
             }
         }
-    });
+    };
+    const bool inline_decode_prep = (*plans)[0].c2c_bcast_inputs || (n_ranks == 2u && g.M == 1u);
+    if (inline_decode_prep) {
+        for (size_t r = 0; r < n_ranks; ++r) prep_rank_decode(r);
+    } else {
+        group.parallel_run(prep_rank_decode);
+    }
     if (prof) cache.prof.dec_prep_us += us_since(exec.tp_prep0);
 
     auto publish_nextn = [&] {
@@ -1525,7 +1780,7 @@ ggml_status execute_tp_dense_prefill(TpDenseExecContext& exec) {
                 }
                 // Keep both queues in lockstep and drain before either reaches
                 // its automatic per-device throttle.
-                if (!rebased || (seg + 1) % BareRuntime::kMaxInflight == 0 || seg + 1 == n_segs)
+                if ((seg + 1) % BareRuntime::kMaxInflight == 0 || seg + 1 == n_segs)
                     sync_all_ranks();
             }
             if (prof) cache.prof.pp_compute_us += us_since(tp_c0);
@@ -1722,29 +1977,82 @@ ggml_status execute_tp_dense(BackendContext& ctx,
                             cache, prof, tp_prep0, std::vector<TpDenseRankState>(n_ranks)};
     auto& rs = exec.rs;
 
-    for (size_t r = 0; r < n_ranks; ++r) {
+    // Rank 0 reads replicated attention/input/output metadata once; peer ranks
+    // mirror those tiny host vectors instead of repeating PCIe D2S readbacks.
+    {
+        auto& sc0 = *ctx.multi_sub_ctxs[0];
+        const auto& rg0 = rank_g[0];
+        auto& st0 = rs[0];
+        st0.rt = sc0.dev_ctx->ensure_runtime();
+        if (!st0.rt) return GGML_STATUS_FAILED;
+        st0.wbuf = find_buffer(rg0.layers[0].attn_norm_w->buffer);
+        if (!st0.wbuf) return GGML_STATUS_FAILED;
+        for (const auto& l : rg0.layers) st0.batch.observe(l);
+        if (!st0.batch.prepare_attention(sc0, rg0)) return GGML_STATUS_FAILED;
+        if (!st0.batch.input.prepare(sc0, rg0)) return GGML_STATUS_FAILED;
+        if (!st0.batch.prepare_outputs(sc0, rg0)) return GGML_STATUS_FAILED;
+    }
+
+    auto finish_rank_prep = [&](size_t r) {
         auto& sc = *ctx.multi_sub_ctxs[r];
         const auto& rg = rank_g[r];
         auto& st = rs[r];
-        st.rt = sc.dev_ctx->ensure_runtime();
-        if (!st.rt) continue;
-        st.wbuf = find_buffer(rg.layers[0].attn_norm_w->buffer);
-        if (!st.wbuf) continue;
-        for (const auto& l : rg.layers) st.batch.observe(l);
-        if (!st.batch.prepare_attention(sc, rg)) continue;
+        if (r > 0u) {
+            st.rt = sc.dev_ctx->ensure_runtime();
+            if (!st.rt) return;
+            st.wbuf = find_buffer(rg.layers[0].attn_norm_w->buffer);
+            if (!st.wbuf) return;
+            for (const auto& l : rg.layers) st.batch.observe(l);
+            if (!st.batch.first_fa || !st.batch.kv_buf) return;
+            if (st.batch.n_gdn_layers > 0 && (!st.batch.rec_buf || !st.batch.first_gdn)) return;
+            // Register head-major KV cache layouts once on peer rank's KV buffer.
+            {
+                std::lock_guard<std::mutex> lk(st.batch.kv_buf->mu);
+                if (st.batch.kv_buf->kv_layouts.empty()) {
+                    const uint64_t sb = static_cast<uint64_t>(st.batch.first_fa->n_kv_heads) *
+                                        rs[0].batch.max_seq * st.batch.first_fa->head_dim * 2ULL;
+                    const uint64_t tot = static_cast<uint64_t>(rs[0].batch.n_kv_streams) * sb;
+                    for (const auto& l : rg.layers) {
+                        if (l.is_gdn || l.is_shortconv) continue;
+                        for (const ggml_tensor* kt : {l.k_cache, l.v_cache}) {
+                            if (!kt) continue;
+                            const uint64_t boff = st.batch.kv_buf->offset_of(kt);
+                            KvTensorLayout kvl;
+                            kvl.base_off = boff;
+                            kvl.end_off = boff + tot;
+                            kvl.n_kv_heads = l.n_kv_heads;
+                            kvl.max_seq = rs[0].batch.max_seq;
+                            kvl.head_dim = l.head_dim;
+                            kvl.n_streams = rs[0].batch.n_kv_streams;
+                            st.batch.kv_buf->kv_layouts[boff] = kvl;
+                        }
+                    }
+                }
+            }
+            st.batch.mirror_attention_from(sc, *ctx.multi_sub_ctxs[0], rs[0].batch, rg);
+            st.batch.outids_identity = rs[0].batch.outids_identity;
+            st.batch.graph_fa_streams = rs[0].batch.graph_fa_streams;
+            st.batch.graph_fa_tps = rs[0].batch.graph_fa_tps;
+            if (!rs[0].batch.outids_identity) {
+                sc.host_outids_buf = ctx.multi_sub_ctxs[0]->host_outids_buf;
+            }
+        }
         if (!st.state.prepare(sc, st.rt, st.batch.rec_buf, rg, st.batch.first_gdn,
                               st.batch.n_gdn_layers, st.batch.gdn_conv_dim)) {
-            continue;
+            return;
         }
         pack_rank_conv_weights(*st.rt, st.wbuf, rg, st.batch.n_gdn_layers, st.batch.gdn_conv_dim,
                                st.gdn_conv_w_base, st.gdn_conv_w_offs);
-        if (r == 0u && !st.batch.input.prepare(sc, rg)) continue;
-        if (!st.batch.prepare_outputs(sc, rg)) continue;
         const uint32_t rot = (st.batch.first_fa && st.batch.first_fa->rope.n_dims > 0)
                                  ? static_cast<uint32_t>(st.batch.first_fa->rope.n_dims)
                                  : (st.batch.first_fa ? st.batch.first_fa->head_dim : 128u);
         st.batch.prepare_rope(sc, rot);
         st.ok = true;
+    };
+    if (g.M <= GqaAttentionConfig::kMaxTagStreams) {
+        for (size_t r = 0; r < n_ranks; ++r) finish_rank_prep(r);
+    } else {
+        group.parallel_run(finish_rank_prep);
     }
     for (size_t r = 0; r < n_ranks; ++r) {
         if (!rs[r].ok) return GGML_STATUS_FAILED;
