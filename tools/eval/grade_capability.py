@@ -10,10 +10,10 @@ import re
 import subprocess
 import sys
 import tempfile
-from transformers import AutoTokenizer
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-BF16_TOKENIZER_DIR = "/mnt/sda2/cv84x6_llm_server/build_qwen35/hf/qwen35-4b-bf16"
+REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
+DEFAULT_TOKENIZER_DIR = os.path.join(REPO_ROOT, "models", "qwen35-4b-bf16")
 
 
 def strip_think(text: str) -> str:
@@ -155,13 +155,19 @@ def eval_engine(suite, preds):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", default=os.path.join(SCRIPT_DIR, "capability_suite.json"))
+    ap.add_argument(
+        "--tokenizer-dir",
+        default=os.environ.get("CV84X6_EVAL_TOKENIZER_DIR", DEFAULT_TOKENIZER_DIR),
+        help="HuggingFace tokenizer directory (env: CV84X6_EVAL_TOKENIZER_DIR)",
+    )
     ap.add_argument("--bf16", required=True, help="Official BF16 output TSV")
     ap.add_argument("--fused4", required=True, help="v0.6.76 fused4 EVB output TSV")
     ap.add_argument("--gguf-jit", required=True, help="cv84x6-gguf-jit EVB output TSV")
     ap.add_argument("--out-json", default="/tmp/cv84x6_gguf_q35/capability_eval_summary.json")
     args = ap.parse_args()
 
-    tok = AutoTokenizer.from_pretrained(BF16_TOKENIZER_DIR)
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
     suite = json.load(open(args.suite, encoding="utf-8"))
 
     engines = {

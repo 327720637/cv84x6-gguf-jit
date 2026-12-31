@@ -4,6 +4,7 @@
        24 Math + 28 EN/ZH MCQ + 12 Python Code with unit tests + 6 Long-Context NIAH 2K/4K)
   2. tools/eval/ppl_corpus.txt & tools/eval/ppl_tokens.txt (exact 2,048-token EN+ZH continuous corpus)
 """
+import argparse
 import json
 import os
 import subprocess
@@ -11,7 +12,8 @@ import sys
 import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-BF16_TOKENIZER_DIR = "/mnt/sda2/cv84x6_llm_server/build_qwen35/hf/qwen35-4b-bf16"
+REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
+DEFAULT_TOKENIZER_DIR = os.path.join(REPO_ROOT, "models", "qwen35-4b-bf16")
 
 
 def build_math_items():
@@ -305,8 +307,21 @@ def build_ppl_corpus(tokenizer, target_tokens=2048):
 
 
 def main():
+    ap = argparse.ArgumentParser(description="Generate deterministic evaluation assets for CV84X6 GGUF JIT")
+    ap.add_argument(
+        "--tokenizer-dir",
+        default=os.environ.get("CV84X6_EVAL_TOKENIZER_DIR", DEFAULT_TOKENIZER_DIR),
+        help="HuggingFace tokenizer directory (env: CV84X6_EVAL_TOKENIZER_DIR)",
+    )
+    ap.add_argument(
+        "--out-dir",
+        default=SCRIPT_DIR,
+        help="Output directory for generated assets (default: tools/eval/)",
+    )
+    args = ap.parse_args()
+
     from transformers import AutoTokenizer
-    tok = AutoTokenizer.from_pretrained(BF16_TOKENIZER_DIR)
+    tok = AutoTokenizer.from_pretrained(args.tokenizer_dir)
 
     math_items = build_math_items()
     mcq_items = build_mcq_items()
@@ -325,7 +340,7 @@ def main():
         },
         "items": all_items,
     }
-    suite_path = os.path.join(SCRIPT_DIR, "capability_suite.json")
+    suite_path = os.path.join(args.out_dir, "capability_suite.json")
     with open(suite_path, "w", encoding="utf-8") as f:
         json.dump(suite, f, ensure_ascii=False, indent=2)
     print(f"Wrote {suite_path}: {suite['total_items']} items {suite['counts']}")
@@ -333,8 +348,8 @@ def main():
         print(f"  {it['id']}: approx {it['prompt_tokens_approx']} toks, depth={it['depth']}, expected={it['expected']}")
 
     corpus_text, ppl_toks = build_ppl_corpus(tok, target_tokens=2048)
-    corpus_path = os.path.join(SCRIPT_DIR, "ppl_corpus.txt")
-    tokens_path = os.path.join(SCRIPT_DIR, "ppl_tokens.txt")
+    corpus_path = os.path.join(args.out_dir, "ppl_corpus.txt")
+    tokens_path = os.path.join(args.out_dir, "ppl_tokens.txt")
     with open(corpus_path, "w", encoding="utf-8") as f:
         f.write(corpus_text)
     with open(tokens_path, "w", encoding="utf-8") as f:

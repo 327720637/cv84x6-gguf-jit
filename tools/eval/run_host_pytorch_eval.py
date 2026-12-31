@@ -17,9 +17,11 @@ import torch
 from safetensors import safe_open
 from transformers import AutoConfig, Qwen3_5ForConditionalGeneration
 
-BF16_DIR = "/mnt/sda2/cv84x6_llm_server/build_qwen35/hf/qwen35-4b-bf16"
-INTEL_INT4_DIR = "/mnt/sda2/cv84x6_llm_server/build_qwen35/hf/qwen35-4b-int4"
-GGUF_PATH = "/tmp/cv84x6_gguf_q35/Qwen3.5-4B-Q4_K_M.gguf"
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+REPO_ROOT = os.path.dirname(os.path.dirname(SCRIPT_DIR))
+DEFAULT_BF16_DIR = os.path.join(REPO_ROOT, "models", "qwen35-4b-bf16")
+DEFAULT_INTEL_INT4_DIR = os.path.join(REPO_ROOT, "models", "qwen35-4b-int4")
+DEFAULT_GGUF_PATH = os.path.join(REPO_ROOT, "models", "Qwen3.5-4B-Q4_K_M.gguf")
 EOS_IDS = {248044, 248046}  # <|endoftext|>, <|im_end|>
 
 
@@ -353,8 +355,23 @@ def load_gguf_into_pytorch(gguf_path, bf16_dir):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--mode", choices=["ppl-all", "ppl-gguf", "bf16-cap", "all"], default="all")
-    ap.add_argument("--ppl-tokens", default=os.path.join(os.path.dirname(__file__), "ppl_tokens.txt"))
-    ap.add_argument("--prompts-tsv", default=os.path.join(os.path.dirname(__file__), "capability_prompts.tsv"))
+    ap.add_argument(
+        "--bf16-dir",
+        default=os.environ.get("CV84X6_EVAL_BF16_DIR", DEFAULT_BF16_DIR),
+        help="Official BF16 model directory (env: CV84X6_EVAL_BF16_DIR)",
+    )
+    ap.add_argument(
+        "--intel-int4-dir",
+        default=os.environ.get("CV84X6_EVAL_INTEL_INT4_DIR", DEFAULT_INTEL_INT4_DIR),
+        help="Intel AutoRound INT4 model directory (env: CV84X6_EVAL_INTEL_INT4_DIR)",
+    )
+    ap.add_argument(
+        "--gguf-path",
+        default=os.environ.get("CV84X6_EVAL_GGUF_PATH", DEFAULT_GGUF_PATH),
+        help="GGUF model path (env: CV84X6_EVAL_GGUF_PATH)",
+    )
+    ap.add_argument("--ppl-tokens", default=os.path.join(SCRIPT_DIR, "ppl_tokens.txt"))
+    ap.add_argument("--prompts-tsv", default=os.path.join(SCRIPT_DIR, "capability_prompts.tsv"))
     ap.add_argument("--bf16-out-tsv", default="/tmp/cv84x6_gguf_q35/bf16_cap_out.tsv")
     ap.add_argument("--ppl-out-json", default="/tmp/cv84x6_gguf_q35/host_ppl_summary.json")
     ap.add_argument("--threads", type=int, default=16)
@@ -370,7 +387,7 @@ def main():
     if args.mode in ("ppl-all", "bf16-cap", "all"):
         print("=== Loading Official Qwen/Qwen3.5-4B BF16 ===", flush=True)
         m_bf16 = Qwen3_5ForConditionalGeneration.from_pretrained(
-            BF16_DIR, dtype=torch.bfloat16, low_cpu_mem_usage=True
+            args.bf16_dir, dtype=torch.bfloat16, low_cpu_mem_usage=True
         )
         m_bf16.eval()
         if args.mode in ("ppl-all", "all"):
@@ -387,11 +404,12 @@ def main():
         if args.mode in ("ppl-all", "all"):
             # 2. Intel AutoRound INT4 (PyTorch dequant)
             print("=== Loading Intel/Qwen3.5-4B-int4-AutoRound ===", flush=True)
-            m_int4 = load_intel_autoround(INTEL_INT4_DIR)
+            m_int4 = load_intel_autoround(args.intel_int4_dir)
             ref_npy = os.environ.get("CV84X6_INTEL_REF_32POS_NPY", "")
             intel_ref0 = np.load(ref_npy)[0] if ref_npy and os.path.exists(ref_npy) else None
             with torch.no_grad():
                 lg_i0 = m_int4(input_ids=torch.tensor([pos0_toks]), use_cache=False).logits[0, -1].float().numpy()
+            cos_i0 = None
             if intel_ref0 is not None:
                 cos_i0 = float(np.dot(intel_ref0, lg_i0) / (np.linalg.norm(intel_ref0) * np.linalg.norm(lg_i0)))
                 print(f"[Sanity] PyTorch Intel AutoRound vs logits_ref_32pos.npy pos0 cos={cos_i0:.6f}", flush=True)
@@ -403,7 +421,7 @@ def main():
 
         # 3. Unsloth Q4_K_M GGUF (PyTorch dequant) + verify exact match vs gguf_fp32_32pos.bin pos 0!
         print("=== Loading Unsloth Qwen3.5-4B-Q4_K_M.gguf into PyTorch ===", flush=True)
-        m_gguf = load_gguf_into_pytorch(GGUF_PATH, BF16_DIR)
+        m_gguf = load_gguf_into_pytorch(args.gguf_path, args.bf16_dir)
         ref0 = np.fromfile("/tmp/cv84x6_gguf_q35/gguf_fp32_32pos.bin", dtype=np.float32, count=248320)
         with torch.no_grad():
             lg0 = m_gguf(input_ids=torch.tensor([pos0_toks]), use_cache=False).logits[0, -1].float().numpy()

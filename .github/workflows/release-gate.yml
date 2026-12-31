@@ -37,7 +37,8 @@ jobs:
           for var in \
             LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT \
             WHISPER_CPP_REPO WHISPER_CPP_TAG WHISPER_CPP_COMMIT \
-            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT; do
+            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT \
+            OMNI_CPP_REPO OMNI_CPP_TAG OMNI_CPP_COMMIT; do
             echo "${var}=${!var}" >> "${GITHUB_ENV}"
             echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
           done
@@ -290,11 +291,11 @@ jobs:
             -j "$(nproc)"
 
   package-and-qemu-gate:
-    name: G5/G6 AArch64 Unified Single-.deb Build, QEMU Container Gate & Draft Release
+    name: G5/G6 AArch64 Unified Single-.deb Build & QEMU Container Gate
     needs: [host-gates, sim-fullstack-e2e]
     runs-on: ubuntu-22.04
     permissions:
-      contents: write
+      contents: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -308,10 +309,14 @@ jobs:
           for var in \
             LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT \
             WHISPER_CPP_REPO WHISPER_CPP_TAG WHISPER_CPP_COMMIT \
-            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT; do
+            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT \
+            OMNI_CPP_REPO OMNI_CPP_TAG OMNI_CPP_COMMIT; do
             echo "${var}=${!var}" >> "${GITHUB_ENV}"
             echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
           done
+          OMNI_PATCH_SHA="$(sha256sum packaging/patches/llama-cpp-omni-fixes.patch | awk '{print $1}')"
+          echo "OMNI_PATCH_SHA=${OMNI_PATCH_SHA}" >> "${GITHUB_ENV}"
+          echo "OMNI_PATCH_SHA=${OMNI_PATCH_SHA}" >> "${GITHUB_OUTPUT}"
           SAFE_REF_NAME="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
           echo "ARTIFACT_REF_NAME=${SAFE_REF_NAME}" >> "${GITHUB_OUTPUT}"
 
@@ -620,6 +625,59 @@ jobs:
           cmake --build "${SD_BUILD}" -j"$(nproc)" --target \
             ggml ggml-base ggml-cpu sd-cli sd-server
 
+      - name: Cache upstream llama.cpp-omni arm64 release build
+        id: cache-omni-arm64
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}/llama.cpp-omni
+            ${{ runner.temp }}/omni-build-aarch64
+          key: ${{ runner.os }}-ubuntu2204-omni-arm64-unified-${{ steps.upstream.outputs.OMNI_CPP_COMMIT }}-${{ steps.upstream.outputs.OMNI_PATCH_SHA }}-v1
+
+      - name: Fetch, patch, and cross-compile OpenBMB/llama.cpp-omni (arm64)
+        if: steps.cache-omni-arm64.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          OMNI_DIR="${RUNNER_TEMP}/llama.cpp-omni"
+          OMNI_BUILD="${RUNNER_TEMP}/omni-build-aarch64"
+          rm -rf "${OMNI_DIR}" "${OMNI_BUILD}"
+          git init "${OMNI_DIR}"
+          git -C "${OMNI_DIR}" remote add origin "${OMNI_CPP_REPO}"
+          git -C "${OMNI_DIR}" fetch --depth 1 origin "${OMNI_CPP_COMMIT}"
+          git -C "${OMNI_DIR}" checkout --detach FETCH_HEAD
+          git -C "${OMNI_DIR}" apply "${GITHUB_WORKSPACE}/packaging/patches/llama-cpp-omni-fixes.patch"
+          cmake -S "${OMNI_DIR}" -B "${OMNI_BUILD}" -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CXX_FLAGS="-fpermissive" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DGGML_BACKEND_DL=ON \
+            -DGGML_BACKEND_DIR="${INSTALL_PREFIX}/libexec/omni/lib" \
+            -DGGML_NATIVE=OFF \
+            -DGGML_CPU_ARM_ARCH=armv8.2-a+fp16+dotprod \
+            -DGGML_OPENMP=OFF \
+            -DLLAMA_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR=/usr \
+            -DOPENSSL_INCLUDE_DIR=/usr/include \
+            -DOPENSSL_SSL_LIBRARY=/usr/lib/aarch64-linux-gnu/libssl.so \
+            -DOPENSSL_CRYPTO_LIBRARY=/usr/lib/aarch64-linux-gnu/libcrypto.so \
+            -DLLAMA_BUILD_TESTS=OFF \
+            -DLLAMA_BUILD_EXAMPLES=OFF \
+            -DLLAMA_BUILD_TOOLS=ON \
+            -DLLAMA_BUILD_SERVER=ON \
+            -DLLAMA_BUILD_APP=OFF
+          cmake --build "${OMNI_BUILD}" -j"$(nproc)" --target \
+            ggml ggml-base ggml-cpu llama llama-common mtmd omni
+          # libomni.so references ggml-cpu threadpool helpers; link libggml-cpu.so
+          # into omni executables when GGML_BACKEND_DL=ON separates ggml-cpu.
+          cmake -S "${OMNI_DIR}" -B "${OMNI_BUILD}" \
+            -DCMAKE_EXE_LINKER_FLAGS="-L${OMNI_BUILD}/bin -Wl,--no-as-needed -lggml-cpu -Wl,--enable-new-dtags"
+          cmake --build "${OMNI_BUILD}" -j"$(nproc)" --target \
+            llama-omni-server llama-omni-cli
+
       - name: Cache ccache (release-aarch64)
         uses: actions/cache@v4
         with:
@@ -674,6 +732,26 @@ jobs:
             -DCV84X6_GGML_MAX_NAME=160 \
             -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
           cmake --build build-aarch64-v4 -j"$(nproc)" --target ggml-cv84x6
+
+      - name: Cross-compile Omni libggml-cv84x6.so (arm64, -Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          cmake -S . -B build-aarch64-omni -G Ninja \
+            -DCMAKE_SYSTEM_NAME=Linux \
+            -DCMAKE_SYSTEM_PROCESSOR=aarch64 \
+            -DCMAKE_C_COMPILER=aarch64-linux-gnu-gcc \
+            -DCMAKE_CXX_COMPILER=aarch64-linux-gnu-g++ \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCV84X6_BUILD_SIM=OFF \
+            -DCV84X6_ENABLE_BMLIB=ON \
+            -DCV84X6_BUILD_GGML_BACKEND=ON \
+            -DCV84X6_BUILD_TESTS=OFF \
+            -DCV84X6_SOPHON_DIR="${RUNNER_TEMP}/ci-bmlib-stub" \
+            -DCV84X6_LLAMA_CPP_DIR="${RUNNER_TEMP}/llama.cpp-omni" \
+            -DCV84X6_LLAMA_BUILD_DIR="${RUNNER_TEMP}/omni-build-aarch64" \
+            -DCMAKE_CXX_FLAGS="-Wall -Wextra -Werror"
+          cmake --build build-aarch64-omni -j"$(nproc)" --target ggml-cv84x6
           ccache --show-stats
 
       - name: Build unified arm64 .deb package & SHA256SUMS (static ELF/RUNPATH gates)
@@ -685,34 +763,49 @@ jobs:
           WHISPER_BUILD_DIR="${RUNNER_TEMP}/whisper-build-aarch64" \
           SD_CPP_DIR="${RUNNER_TEMP}/stable-diffusion.cpp" \
           SD_BUILD_DIR="${RUNNER_TEMP}/sd-build-aarch64" \
+          OMNI_SRC_DIR="${RUNNER_TEMP}/llama.cpp-omni" \
+          OMNI_BUILD_DIR="${RUNNER_TEMP}/omni-build-aarch64" \
           CV84X6_V3_BUILD_DIR="${PWD}/build-aarch64-v3" \
           CV84X6_V4_BUILD_DIR="${PWD}/build-aarch64-v4" \
-          OUT_DIR="${PWD}/out/deb" \
+          CV84X6_OMNI_BUILD_DIR="${PWD}/build-aarch64-omni" \
+          OUT_DIR="${PWD}/out/deb-arm64" \
             bash packaging/build_debs.sh
 
-      - name: Run G6 compliance, dual-ABI 25-symbol allowlist & stub-isolation gate
+      - name: Run G6 compliance, all-suite 25-symbol allowlist & stub-isolation gate (arm64)
         run: |
           set -euo pipefail
+          UNPACK_DIR="${RUNNER_TEMP}/unpacked-arm64"
+          rm -rf "${UNPACK_DIR}"
+          mkdir -p "${UNPACK_DIR}"
+          shopt -s nullglob
+          ARM64_DEBS=(out/deb-arm64/cv84x6-gguf-jit_*_arm64.deb)
+          shopt -u nullglob
+          test "${#ARM64_DEBS[@]}" -eq 1
+          dpkg-deb -x "${ARM64_DEBS[0]}" "${UNPACK_DIR}"
+          PREFIX_REL="${INSTALL_PREFIX#/}"
+          PLUGIN_FLAGS=(
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/llama/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/whisper/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/sd/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/omni/lib/libggml-cv84x6.so"
+          )
           if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
             bash tools/ci_compliance_check.sh \
               --mode release \
               --tag "${GITHUB_REF_NAME}" \
-              --plugin build-aarch64-v3/libggml-cv84x6.so \
-              --plugin build-aarch64-v4/libggml-cv84x6.so \
-              --deb-dir out/deb
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/deb-arm64
           elif [ -n "${{ inputs.tag }}" ]; then
             bash tools/ci_compliance_check.sh \
               --mode release \
               --tag "${{ inputs.tag }}" \
-              --plugin build-aarch64-v3/libggml-cv84x6.so \
-              --plugin build-aarch64-v4/libggml-cv84x6.so \
-              --deb-dir out/deb
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/deb-arm64
           else
             bash tools/ci_compliance_check.sh \
               --mode pr \
-              --plugin build-aarch64-v3/libggml-cv84x6.so \
-              --plugin build-aarch64-v4/libggml-cv84x6.so \
-              --deb-dir out/deb
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/deb-arm64
           fi
 
       - name: Set up QEMU arm64 binfmt for Docker
@@ -723,16 +816,215 @@ jobs:
       - name: Run G5 Ubuntu 22.04 arm64 QEMU unified-.deb container acceptance
         run: |
           bash packaging/test_debs_qemu.sh \
-            --deb-dir out/deb \
+            --deb-dir out/deb-arm64 \
             --stub-lib "${RUNNER_TEMP}/ci-bmlib-stub/lib/libbmlib.so.0"
 
-      - name: Upload unified .deb and SHA256SUMS workflow artifacts
+      - name: Upload unified arm64 .deb and checksums workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-deb-arm64-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
+          path: |
+            out/deb-arm64/*.deb
+            out/deb-arm64/*.deb.sha256
+            out/deb-arm64/SHA256SUMS
+          if-no-files-found: error
+
+  package-pcie-amd64-gate:
+    name: G5/G6 PCIe amd64 Unified Single-.deb Build & Multi-Distro Docker Gate
+    needs: [host-gates, sim-fullstack-e2e]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load pinned upstream manifest
+        id: upstream
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source packaging/upstream.env
+          for var in \
+            LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT \
+            WHISPER_CPP_REPO WHISPER_CPP_TAG WHISPER_CPP_COMMIT \
+            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT \
+            OMNI_CPP_REPO OMNI_CPP_TAG OMNI_CPP_COMMIT; do
+            echo "${var}=${!var}" >> "${GITHUB_ENV}"
+            echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
+          done
+          SAFE_REF_NAME="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "ARTIFACT_REF_NAME=${SAFE_REF_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Build unified PCIe amd64 .deb (Ubuntu 16.04 glibc <= 2.23) & SHA256SUMS
+        run: |
+          set -euo pipefail
+          bash packaging/build_pcie_debs.sh \
+            --out-dir "${PWD}/out/deb-amd64" \
+            --work-dir "${RUNNER_TEMP}/pcie-work" \
+            --keep-work \
+            --prefix "${INSTALL_PREFIX}" \
+            --jobs "$(nproc)"
+
+      - name: Run G6 compliance, all-suite 25-symbol allowlist & stub-isolation gate (amd64)
+        run: |
+          set -euo pipefail
+          UNPACK_DIR="${RUNNER_TEMP}/unpacked-amd64"
+          rm -rf "${UNPACK_DIR}"
+          mkdir -p "${UNPACK_DIR}"
+          shopt -s nullglob
+          AMD64_DEBS=(out/deb-amd64/cv84x6-gguf-jit_*_amd64.deb)
+          shopt -u nullglob
+          test "${#AMD64_DEBS[@]}" -eq 1
+          dpkg-deb -x "${AMD64_DEBS[0]}" "${UNPACK_DIR}"
+          PREFIX_REL="${INSTALL_PREFIX#/}"
+          PLUGIN_FLAGS=(
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/llama/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/whisper/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/sd/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_DIR}/${PREFIX_REL}/libexec/omni/lib/libggml-cv84x6.so"
+          )
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            bash tools/ci_compliance_check.sh \
+              --mode release \
+              --tag "${GITHUB_REF_NAME}" \
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/deb-amd64
+          elif [ -n "${{ inputs.tag }}" ]; then
+            bash tools/ci_compliance_check.sh \
+              --mode release \
+              --tag "${{ inputs.tag }}" \
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/deb-amd64
+          else
+            bash tools/ci_compliance_check.sh \
+              --mode pr \
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/deb-amd64
+          fi
+
+      - name: Run G5 PCIe amd64 Ubuntu 16.04 & 22.04 Docker container acceptance
+        run: |
+          set -euo pipefail
+          bash packaging/test_debs_pcie_docker.sh \
+            --deb-dir out/deb-amd64 \
+            --stub-lib "${RUNNER_TEMP}/pcie-work/build/ci-bmlib-stub/lib/libbmlib.so.0" \
+            --images "ubuntu:16.04 ubuntu:22.04"
+
+      - name: Upload unified amd64 .deb and checksums workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-deb-amd64-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
+          path: |
+            out/deb-amd64/*.deb
+            out/deb-amd64/*.deb.sha256
+            out/deb-amd64/SHA256SUMS
+          if-no-files-found: error
+
+  draft-release:
+    name: Dual-Arch Release Bundle Verification & Draft Release
+    needs: [host-gates, sim-fullstack-e2e, package-and-qemu-gate, package-pcie-amd64-gate]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Load pinned upstream manifest
+        id: upstream
+        run: |
+          set -euo pipefail
+          # shellcheck disable=SC1091
+          source packaging/upstream.env
+          for var in \
+            LLAMA_CPP_REPO LLAMA_CPP_TAG LLAMA_CPP_COMMIT \
+            WHISPER_CPP_REPO WHISPER_CPP_TAG WHISPER_CPP_COMMIT \
+            SD_CPP_REPO SD_CPP_TAG SD_CPP_COMMIT \
+            OMNI_CPP_REPO OMNI_CPP_TAG OMNI_CPP_COMMIT; do
+            echo "${var}=${!var}" >> "${GITHUB_ENV}"
+            echo "${var}=${!var}" >> "${GITHUB_OUTPUT}"
+          done
+          SAFE_REF_NAME="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "ARTIFACT_REF_NAME=${SAFE_REF_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download arm64 unified .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-deb-arm64-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
+          path: out/arm64
+
+      - name: Download amd64 unified .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-deb-amd64-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
+          path: out/amd64
+
+      - name: Verify dual-arch checksums, all 8 packaged plugins & combined SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir -p out/release
+          cp out/arm64/*.deb out/arm64/*.deb.sha256 out/release/
+          cp out/amd64/*.deb out/amd64/*.deb.sha256 out/release/
+          (
+            cd out/release
+            shopt -s nullglob
+            arm64_debs=(cv84x6-gguf-jit_*_arm64.deb)
+            amd64_debs=(cv84x6-gguf-jit_*_amd64.deb)
+            shopt -u nullglob
+            test "${#arm64_debs[@]}" -eq 1
+            test "${#amd64_debs[@]}" -eq 1
+            sha256sum -c "${arm64_debs[0]}.sha256"
+            sha256sum -c "${amd64_debs[0]}.sha256"
+            IFS=$'\n' sorted_debs=($(printf '%s\n' "${arm64_debs[0]}" "${amd64_debs[0]}" | LC_ALL=C sort))
+            unset IFS
+            sha256sum "${sorted_debs[@]}" > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+          UNPACK_ARM64="${RUNNER_TEMP}/release-arm64"
+          UNPACK_AMD64="${RUNNER_TEMP}/release-amd64"
+          rm -rf "${UNPACK_ARM64}" "${UNPACK_AMD64}"
+          mkdir -p "${UNPACK_ARM64}" "${UNPACK_AMD64}"
+          dpkg-deb -x out/release/cv84x6-gguf-jit_*_arm64.deb "${UNPACK_ARM64}"
+          dpkg-deb -x out/release/cv84x6-gguf-jit_*_amd64.deb "${UNPACK_AMD64}"
+          PREFIX_REL="${INSTALL_PREFIX#/}"
+          PLUGIN_FLAGS=(
+            --plugin "${UNPACK_ARM64}/${PREFIX_REL}/libexec/llama/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_ARM64}/${PREFIX_REL}/libexec/whisper/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_ARM64}/${PREFIX_REL}/libexec/sd/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_ARM64}/${PREFIX_REL}/libexec/omni/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_AMD64}/${PREFIX_REL}/libexec/llama/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_AMD64}/${PREFIX_REL}/libexec/whisper/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_AMD64}/${PREFIX_REL}/libexec/sd/lib/libggml-cv84x6.so"
+            --plugin "${UNPACK_AMD64}/${PREFIX_REL}/libexec/omni/lib/libggml-cv84x6.so"
+          )
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            bash tools/ci_compliance_check.sh \
+              --mode release \
+              --tag "${GITHUB_REF_NAME}" \
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/release
+          elif [ -n "${{ inputs.tag }}" ]; then
+            bash tools/ci_compliance_check.sh \
+              --mode release \
+              --tag "${{ inputs.tag }}" \
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/release
+          else
+            bash tools/ci_compliance_check.sh \
+              --mode pr \
+              "${PLUGIN_FLAGS[@]}" \
+              --deb-dir out/release
+          fi
+
+      - name: Upload combined dual-arch release artifacts
         uses: actions/upload-artifact@v4
         with:
           name: cv84x6-gguf-jit-deb-${{ steps.upstream.outputs.ARTIFACT_REF_NAME }}
           path: |
-            out/deb/*.deb
-            out/deb/SHA256SUMS
+            out/release/*.deb
+            out/release/*.deb.sha256
+            out/release/SHA256SUMS
           if-no-files-found: error
 
       - name: Create Draft GitHub Release (tag pushes only, no clobber)
@@ -752,21 +1044,22 @@ jobs:
 
           - Host GCC/Clang Release (\`-Werror\`) + ASan/UBSan/LSan: PASS
           - Full-Stack Simulator E2E Gate (C1–C7, real NPU ISA, 1/2/4-chip TP/PP/C2C/poison): PASS
-          - Unmodified upstream frontends bundled: \`llama.cpp ${LLAMA_CPP_TAG}\`, \`whisper.cpp ${WHISPER_CPP_TAG}\`, \`stable-diffusion.cpp ${SD_CPP_TAG}\`
-          - AArch64 cross-compile + dual-ABI (v3 & v4) 25-symbol \`libbmlib.so.0\` allowlist: PASS
-          - Unified single \`arm64\` \`.deb\` (\`cv84x6-gguf-jit\`) static ELF/RUNPATH/OpenSSL/isolation gates: PASS
-          - Ubuntu 22.04 \`linux/arm64\` QEMU container install/conflict/upgrade/zero-env/dual-ABI \`dlopen\`/purge-preserve gate: PASS
+          - Bundled upstream frontends: \`llama.cpp ${LLAMA_CPP_TAG}\`, \`whisper.cpp ${WHISPER_CPP_TAG}\`, \`stable-diffusion.cpp ${SD_CPP_TAG}\`, \`llama.cpp-omni ${OMNI_CPP_TAG}\` (minimal patch archived in package doc dir)
+          - Dual-arch builds (\`arm64\` + PCIe \`amd64\` glibc <= 2.23) + 3 plugin ABIs (v3/v4/omni) across all 4 suites: exact 25/25 \`libbmlib.so.0\` allowlist PASS
+          - Unified single \`.deb\` (\`cv84x6-gguf-jit\`) static ELF/RUNPATH/OpenSSL/GLIBC/isolation gates: PASS
+          - Ubuntu 22.04 \`linux/arm64\` QEMU container & PCIe \`linux/amd64\` Ubuntu 16.04/22.04 Docker 6-step lifecycle acceptance: PASS
 
           **Next step**: Complete the G7 on-device smoke check (\`tools/release_evb_smoke.sh\`) before publishing this draft release.
 
           ### SHA256SUMS
           \`\`\`
-          $(cat out/deb/SHA256SUMS)
+          $(cat out/release/SHA256SUMS)
           \`\`\`
           EOF
           gh release create "${TAG}" \
-            out/deb/*.deb \
-            out/deb/SHA256SUMS \
+            out/release/*.deb \
+            out/release/*.deb.sha256 \
+            out/release/SHA256SUMS \
             --draft \
             --title "${TAG}" \
             --notes-file "${NOTES_FILE}"

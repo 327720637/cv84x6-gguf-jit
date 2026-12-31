@@ -231,6 +231,55 @@ run_zero_env_shell() {
         bash -lc "set -euo pipefail; ${cmd}" < /dev/null
 }
 
+SMOKE_PROC_REGEX='^(llama-(cli|bench|batched-b|perplexit|omni-)|whisper-(cli|bench|ser)|sd-(cli|server)|cv84x6_silicon_)'
+
+read_proc_starttime() {
+    local pid="$1"
+    if [[ -r "/proc/${pid}/stat" ]]; then
+        awk -F') ' '{ split($NF, f, /[[:space:]]+/); print f[20] }' "/proc/${pid}/stat" 2>/dev/null || echo "0"
+    else
+        echo "0"
+    fi
+}
+
+# Snapshot matching smoke/inference processes with (pid, starttime, is_descendant, comm)
+# so pre-existing external processes are excluded while any process spawned/leaked by
+# this smoke run is reliably detected.
+snapshot_smoke_procs() {
+    local self_pid="$$"
+    local pid ppid comm is_desc st
+    while IFS=' ' read -r pid ppid comm is_desc; do
+        [[ -n "${pid}" ]] || continue
+        st="$(read_proc_starttime "${pid}")"
+        printf '%s %s %s %s\n' "${pid}" "${st}" "${is_desc}" "${comm}"
+    done < <(
+        ps -eo pid=,ppid=,comm= | awk -v self_pid="${self_pid}" -v pat="${SMOKE_PROC_REGEX}" '
+            {
+                p = $1 + 0; pp = $2 + 0; c = $3;
+                ppid_map[p] = pp;
+                comm_map[p] = c;
+                if (c ~ pat) {
+                    matched[++n] = p;
+                }
+            }
+            END {
+                for (i = 1; i <= n; i++) {
+                    p = matched[i];
+                    cur = p;
+                    desc = 0;
+                    for (hops = 0; hops < 64 && cur > 1; hops++) {
+                        if (ppid_map[cur] == self_pid) { desc = 1; break; }
+                        nxt = ppid_map[cur];
+                        if (nxt == "" || nxt == cur) break;
+                        cur = nxt;
+                    }
+                    print p, ppid_map[p], comm_map[p], desc;
+                }
+            }
+        '
+    )
+}
+
 echo "=== [G7] CV84X6 EVB Release Final Acceptance ==="
 echo "  WORK_DIR     = ${WORK_DIR}"
 echo "  SEED / ITERS = ${SEED} / ${ITERS} (poison=${POISON_MIB} MiB)"
@@ -240,6 +289,8 @@ echo "  mbox_fails_before = ${MBOX_BEFORE}, ion_alloc_before = ${ION_BEFORE}"
 [[ "$MBOX_BEFORE" == 0 && "$ION_BEFORE" == 0 ]] || fail "board not clean at start"
 mkdir -p -- "$WORK_DIR"
 WORK_DIR="$(mktemp -d "$WORK_DIR/g7.XXXXXXXX")"
+BASELINE_PROCS_FILE="${WORK_DIR}/baseline_procs.txt"
+snapshot_smoke_procs > "${BASELINE_PROCS_FILE}"
 
 # ----------------------------------------------------------------------------
 # G7-A: Deterministic Randomized Operator Combination Silicon Fuzz
@@ -477,9 +528,21 @@ fi
 # Final hardware & directory cleanup readback
 MBOX_AFTER="$(check_mbox_fails)"
 ION_ALLOC="$(read_ion_alloc_bytes)"
-# Check process names (Linux comm is limited to 15 bytes). Never print
-# arbitrary command lines or match a parent SSH command containing our flags.
-LEFTOVER_PROCS="$(ps -eo pid=,comm= | awk '$2 ~ /^(llama-(cli|bench|batched-b|perplexit)|whisper-(cli|bench|ser)|sd-(cli|server)|cv84x6_silicon_)/ {print $1, $2}')"
+# Check process names (Linux comm is limited to 15 bytes). Exclude pre-existing
+# external processes captured in BASELINE_PROCS_FILE unless they belong to this
+# run's process tree, while catching any newly spawned/leaked process from this run.
+AFTER_PROCS_FILE="${WORK_DIR}/after_procs.txt"
+snapshot_smoke_procs > "${AFTER_PROCS_FILE}"
+LEFTOVER_PROCS="$(awk -v base_file="${BASELINE_PROCS_FILE}" '
+    FILENAME == base_file { base[$1 ":" $2] = 1; next }
+    {
+        key = $1 ":" $2;
+        is_desc = $3;
+        if (is_desc == 1 || !(key in base)) {
+            print $1, $4;
+        }
+    }
+' "${BASELINE_PROCS_FILE}" "${AFTER_PROCS_FILE}")"
 EXECUTED_GATES="${#GATES[@]}"
 
 END_TS="$(date +%s)"

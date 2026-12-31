@@ -132,10 +132,37 @@ PKG_BASE="$(basename "${ARM64_DEBS[0]}")"
     grep " ${PKG_BASE}$" SHA256SUMS | sha256sum -c -
 )
 
-if command -v dpkg-deb >/dev/null 2>&1; then
-    if dpkg-deb --contents "${ARM64_DEBS[0]}" | grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub'; then
-        die "CI stub leaked into release archive: ${PKG_BASE}"
+audit_deb_no_stub() {
+    local deb_path="$1"
+    local deb_label="$2"
+    local listing_file err_file grep_rc
+    listing_file="$(mktemp "${TMP_WORK}/deb-contents.XXXXXX")"
+    err_file="${listing_file}.err"
+    if ! dpkg-deb --contents "${deb_path}" > "${listing_file}" 2>"${err_file}"; then
+        if [ -s "${err_file}" ]; then
+            cat "${err_file}" >&2
+        fi
+        rm -f "${listing_file}" "${err_file}"
+        die "Failed to list .deb archive contents (corrupt or unreadable): ${deb_label}"
     fi
+    if [ ! -s "${listing_file}" ]; then
+        rm -f "${listing_file}" "${err_file}"
+        die "Empty .deb archive listing (corrupt archive): ${deb_label}"
+    fi
+    set +e
+    grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub' "${listing_file}"
+    grep_rc=$?
+    set -e
+    rm -f "${listing_file}" "${err_file}"
+    if [ "${grep_rc}" -eq 0 ]; then
+        die "CI stub leaked into release archive: ${deb_label}"
+    elif [ "${grep_rc}" -ne 1 ]; then
+        die "Error scanning .deb archive listing for ${deb_label} (grep rc=${grep_rc})"
+    fi
+}
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+    audit_deb_no_stub "${ARM64_DEBS[0]}" "${PKG_BASE}"
 fi
 
 EXTRA_DOCKER_MOUNTS=()
@@ -181,8 +208,27 @@ test "$(uname -m)" = "aarch64"
 PKG_DEB="/work/debs/${PKG_BASE}"
 test -f "${PKG_DEB}"
 echo "PKG_DEB=${PKG_DEB}"
-if dpkg-deb --contents "${PKG_DEB}" | grep -Eq "libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub"; then
+DEB_LISTING_FILE="$(mktemp /tmp/deb-contents.XXXXXX)"
+if ! dpkg-deb --contents "${PKG_DEB}" > "${DEB_LISTING_FILE}"; then
+    rm -f "${DEB_LISTING_FILE}"
+    echo "ERROR: Failed to list .deb archive contents (corrupt or unreadable): ${PKG_DEB}" >&2
+    exit 1
+fi
+if [ ! -s "${DEB_LISTING_FILE}" ]; then
+    rm -f "${DEB_LISTING_FILE}"
+    echo "ERROR: Empty .deb archive listing (corrupt archive): ${PKG_DEB}" >&2
+    exit 1
+fi
+set +e
+grep -Eq "libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub" "${DEB_LISTING_FILE}"
+STUB_RC=$?
+set -e
+rm -f "${DEB_LISTING_FILE}"
+if [ "${STUB_RC}" -eq 0 ]; then
     echo "ERROR: CI stub leaked into ${PKG_DEB}" >&2
+    exit 1
+elif [ "${STUB_RC}" -ne 1 ]; then
+    echo "ERROR: Failed scanning .deb listing for ${PKG_DEB} (grep rc=${STUB_RC})" >&2
     exit 1
 fi
 echo "PASS: Single unified arm64 .deb verified (SHA256 OK, zero CI stub leakage)"

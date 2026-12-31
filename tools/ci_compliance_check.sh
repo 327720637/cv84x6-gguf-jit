@@ -20,30 +20,33 @@ TAG=""
 PLUGIN_SOS=()
 DEB_DIR=""
 ALLOWLIST="${REPO_ROOT}/packaging/ci_bmlib_stub/allowed_bmlib_symbols.txt"
+COMMIT_RANGE=""
 
 usage() {
     cat <<EOF
 Usage: $(basename "$0") [options]
 
 Options:
-  --mode pr|release   Compliance check mode (default: pr)
-  --tag TAG           Release Git tag (required in release mode, e.g. v1.0.0)
-  --plugin PATH       Path to cross-compiled libggml-cv84x6.so for ABI audit
-                      (may be specified multiple times, e.g. ABI v3 and ABI v4)
-  --deb-dir DIR       Directory containing built .deb archives to verify zero stub leakage
-  --allowlist PATH    Path to allowed_bmlib_symbols.txt (default: ${ALLOWLIST})
-  -h, --help          Show this help message
+  --mode pr|release      Compliance check mode (default: pr)
+  --tag TAG              Release Git tag (required in release mode, e.g. v1.0.0)
+  --plugin PATH          Path to cross-compiled libggml-cv84x6.so for ABI audit
+                         (may be specified multiple times, e.g. v3, v4, and omni)
+  --deb-dir DIR          Directory containing built .deb archives to verify zero stub leakage
+  --allowlist PATH       Path to allowed_bmlib_symbols.txt (default: ${ALLOWLIST})
+  --commit-range RANGE   Optional git commit range for PR commit-message ticket advisory
+  -h, --help             Show this help message
 EOF
 }
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --mode)      MODE="$2"; shift 2 ;;
-        --tag)       TAG="$2"; shift 2 ;;
-        --plugin)    PLUGIN_SOS+=("$2"); shift 2 ;;
-        --deb-dir)   DEB_DIR="$2"; shift 2 ;;
-        --allowlist) ALLOWLIST="$2"; shift 2 ;;
-        -h|--help)   usage; exit 0 ;;
+        --mode)         MODE="$2"; shift 2 ;;
+        --tag)          TAG="$2"; shift 2 ;;
+        --plugin)       PLUGIN_SOS+=("$2"); shift 2 ;;
+        --deb-dir)      DEB_DIR="$2"; shift 2 ;;
+        --allowlist)    ALLOWLIST="$2"; shift 2 ;;
+        --commit-range) COMMIT_RANGE="$2"; shift 2 ;;
+        -h|--help)      usage; exit 0 ;;
         *)
             echo "ERROR: Unknown argument: $1" >&2
             usage >&2
@@ -61,9 +64,15 @@ case "${MODE}" in
 esac
 
 FAILURES=0
+TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cv84x6-compliance.XXXXXX")"
+trap 'rm -rf "${TMP_DIR}"' EXIT
 
 pass() {
     echo "[PASS] $*"
+}
+
+warn() {
+    echo "[WARN] $*" >&2
 }
 
 fail() {
@@ -279,9 +288,7 @@ for rel in sorted(files_to_scan):
         if re_user_home.search(line):
             violations.append(f"{rel}:{lineno}: local user-home path leaked")
         if re_local_mnt.search(line):
-            # Legacy evaluation scripts under tools/eval/ contain historical /mnt/sda2 paths
-            if not (rel.startswith("tools/eval/") and "/mnt/sda2/" in line):
-                violations.append(f"{rel}:{lineno}: local mount path leaked")
+            violations.append(f"{rel}:{lineno}: local mount path leaked")
         if re_private_ip.search(line):
             violations.append(f"{rel}:{lineno}: private IPv4 address leaked")
         if re_secret.search(line):
@@ -310,6 +317,94 @@ else
 fi
 
 # ==============================================================================
+# Check 4b: Advisory check for internal ticket IDs in PR commit messages
+# ==============================================================================
+if [ "${MODE}" = "pr" ] || [ -n "${COMMIT_RANGE}" ]; then
+    python3 - "${REPO_ROOT}" "${COMMIT_RANGE}" <<'PY'
+import os
+import re
+import subprocess
+import sys
+
+repo_root = sys.argv[1]
+explicit_range = sys.argv[2]
+
+ALLOWED_TICKET_PREFIXES = {
+    "SHA", "ISO", "RFC", "CVE", "UTF", "GCC", "ABI", "API", "CPU", "NPU",
+    "DMA", "ARM", "AMD", "INT", "FP", "BF", "IEEE", "POSIX", "SPDX", "HTTP",
+    "LLVM", "SIMD", "NEON", "GGUF", "GGML", "CUDA", "ROCM", "DDR", "ION",
+    "LMEM", "GDMA", "TIU", "BDC", "QSA", "PLE", "MTP", "MOE", "VIT", "VLM",
+    "LLM", "KV", "CV", "BM", "SG", "CWE", "AES", "RSA", "TLS", "SSL",
+    "AVX", "SSE", "SVE", "SME", "FMA", "HBM", "PCI", "PCIE", "USB", "SSH",
+    "TCP", "UDP", "DNS", "JSON", "YAML", "HTML", "ANSI", "ASCII", "PR",
+}
+re_ticket = re.compile(r"\b([A-Z]{2,5})-([0-9]{3,})\b")
+
+def run_git(*args):
+    return subprocess.run(
+        ["git", "-C", repo_root, *args],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+
+if run_git("rev-parse", "--is-inside-work-tree").returncode != 0:
+    sys.exit(0)
+
+rev_args = []
+if explicit_range:
+    rev_args = [explicit_range]
+else:
+    base_ref = os.environ.get("GITHUB_BASE_REF", "")
+    candidates = []
+    if base_ref:
+        candidates.append(f"origin/{base_ref}")
+    candidates.extend(["origin/main", "main"])
+    head_sha = run_git("rev-parse", "HEAD").stdout.strip()
+    for ref in candidates:
+        mb = run_git("merge-base", ref, "HEAD")
+        if mb.returncode == 0:
+            base_sha = mb.stdout.strip()
+            if base_sha and base_sha != head_sha:
+                rev_args = [f"{base_sha}..HEAD"]
+                break
+    if not rev_args:
+        rev_args = ["-n", "1", "HEAD"]
+
+log_proc = run_git("log", "--format=%H%x1f%B%x1e", *rev_args)
+if log_proc.returncode != 0:
+    sys.exit(0)
+
+checked = 0
+advisories = []
+for record in log_proc.stdout.split("\x1e"):
+    record = record.strip("\n")
+    if not record or "\x1f" not in record:
+        continue
+    sha, msg = record.split("\x1f", 1)
+    checked += 1
+    seen = []
+    for m in re_ticket.finditer(msg):
+        if m.group(1) not in ALLOWED_TICKET_PREFIXES and m.group(0) not in seen:
+            seen.append(m.group(0))
+    if seen:
+        advisories.append((sha[:8], seen))
+
+if advisories:
+    for short_sha, ids in advisories:
+        print(
+            f"[WARN] Commit {short_sha} message contains internal ticket ID(s): "
+            f"{', '.join(ids)} — please strip internal ticket IDs from PR commit "
+            f"messages and merge title/body before merging to public main.",
+            file=sys.stderr,
+        )
+elif checked > 0:
+    print(f"[PASS] Checked {checked} commit message(s): zero internal ticket IDs")
+PY
+fi
+
+# ==============================================================================
 # Check 5: Optional libggml-cv84x6.so NEEDED & 25-symbol libbmlib ABI allowlist
 # ==============================================================================
 if [ "${#PLUGIN_SOS[@]}" -gt 0 ]; then
@@ -318,8 +413,6 @@ if [ "${#PLUGIN_SOS[@]}" -gt 0 ]; then
     elif ! command -v readelf >/dev/null 2>&1; then
         fail "readelf not found in PATH"
     else
-        TMP_DIR="$(mktemp -d)"
-        trap 'rm -rf "${TMP_DIR}"' EXIT
         grep -Ev '^[[:space:]]*(#|$)' "${ALLOWLIST}" | LC_ALL=C sort -u > "${TMP_DIR}/expected.txt"
         ALLOWED_NEEDED_RE='^(libggml-base\.so\.[01]|libbmlib\.so\.0|libc\.so\.6|libm\.so\.6|libstdc\+\+\.so\.6|libgcc_s\.so\.1|libpthread\.so\.0|libdl\.so\.2|ld-linux-aarch64\.so\.1|ld-linux-x86-64\.so\.2)$'
 
@@ -389,10 +482,32 @@ if [ -n "${DEB_DIR}" ]; then
         shopt -s nullglob
         for deb in "${DEB_DIR}"/*.deb; do
             DEB_COUNT=$((DEB_COUNT + 1))
-            if dpkg-deb --contents "${deb}" | grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub'; then
-                fail "CI bmlib stub artifact leaked into release package: $(basename "${deb}")"
+            deb_base="$(basename "${deb}")"
+            listing_file="$(mktemp "${TMP_DIR}/deb-contents.XXXXXX")"
+            err_file="${listing_file}.err"
+            if ! dpkg-deb --contents "${deb}" > "${listing_file}" 2>"${err_file}"; then
+                fail "Failed to list .deb archive contents (corrupt or unreadable): ${deb_base}"
+                if [ -s "${err_file}" ]; then
+                    sed 's/^/  /' "${err_file}" >&2
+                fi
                 DEB_OK=0
+            elif [ ! -s "${listing_file}" ]; then
+                fail "Empty .deb archive listing (corrupt archive): ${deb_base}"
+                DEB_OK=0
+            else
+                set +e
+                grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub' "${listing_file}"
+                grep_rc=$?
+                set -e
+                if [ "${grep_rc}" -eq 0 ]; then
+                    fail "CI bmlib stub artifact leaked into release package: ${deb_base}"
+                    DEB_OK=0
+                elif [ "${grep_rc}" -ne 1 ]; then
+                    fail "Failed scanning .deb archive listing for ${deb_base} (grep rc=${grep_rc})"
+                    DEB_OK=0
+                fi
             fi
+            rm -f "${listing_file}" "${err_file}"
         done
         shopt -u nullglob
         if [ "${DEB_COUNT}" -eq 0 ]; then

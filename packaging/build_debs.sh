@@ -1182,7 +1182,8 @@ PY
 # ==============================================================================
 # 11. Build unified .deb archive with root:root ownership & xz compression
 # ==============================================================================
-if dpkg-deb --help 2>&1 | grep -q -- '--root-owner-group'; then
+DPKG_DEB_HELP="$(dpkg-deb --help 2>&1 || true)"
+if [[ "${DPKG_DEB_HELP}" == *"--root-owner-group"* ]]; then
     dpkg-deb --root-owner-group -Zxz --build "${PKG_ROOT}" "${PKG_DEB}"
 elif command -v fakeroot >/dev/null 2>&1; then
     fakeroot dpkg-deb -Zxz --build "${PKG_ROOT}" "${PKG_DEB}"
@@ -1197,17 +1198,33 @@ echo ""
 echo "=== dpkg-deb --info $(basename "${PKG_DEB}") ==="
 dpkg-deb --info "${PKG_DEB}"
 echo "=== dpkg-deb --contents $(basename "${PKG_DEB}") ==="
-DEB_CONTENTS="$(dpkg-deb --contents "${PKG_DEB}")"
-printf '%s\n' "${DEB_CONTENTS}"
+DEB_LISTING_FILE="${WORK_DIR}/deb_contents.txt"
+if ! dpkg-deb --contents "${PKG_DEB}" > "${DEB_LISTING_FILE}"; then
+    die "Post-build audit FAILED: dpkg-deb --contents failed for ${PKG_DEB}"
+fi
+[ -s "${DEB_LISTING_FILE}" ] || die "Post-build audit FAILED: empty listing for ${PKG_DEB}"
+cat "${DEB_LISTING_FILE}"
 
 # Ensure zero leakage into /usr/bin, /usr/lib, or /etc/ld.so.conf.d
-if printf '%s\n' "${DEB_CONTENTS}" | grep -Eq '\./(usr/bin|usr/lib|etc/ld\.so\.conf\.d)/'; then
+set +e
+grep -Eq '\./(usr/bin|usr/lib|etc/ld\.so\.conf\.d)/' "${DEB_LISTING_FILE}"
+ISO_RC=$?
+set -e
+if [ "${ISO_RC}" -eq 0 ]; then
     die "Isolation gate FAILED for ${PKG_DEB}: forbidden system path detected"
+elif [ "${ISO_RC}" -ne 1 ]; then
+    die "Isolation gate FAILED for ${PKG_DEB}: error scanning archive listing (grep rc=${ISO_RC})"
 fi
 
 # Ensure zero CI stub leakage
-if printf '%s\n' "${DEB_CONTENTS}" | grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub'; then
+set +e
+grep -Eq 'libbmlib\.so|bmlib_runtime\.h|ci_bmlib_stub' "${DEB_LISTING_FILE}"
+STUB_RC=$?
+set -e
+if [ "${STUB_RC}" -eq 0 ]; then
     die "CI stub gate FAILED for ${PKG_DEB}: libbmlib stub leaked into release package"
+elif [ "${STUB_RC}" -ne 1 ]; then
+    die "CI stub gate FAILED for ${PKG_DEB}: error scanning archive listing (grep rc=${STUB_RC})"
 fi
 
 echo ""
