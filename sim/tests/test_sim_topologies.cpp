@@ -231,6 +231,137 @@ TEST_CASE(topo_dual_c2c_and_dual_pcie) {
     ASSERT_EQ(mat[0 * 2 + 1].send_port[0], -1);
 }
 
+TEST_CASE(topo_dual_pcie_sw_ep_matrix_ini_and_tiers) {
+    // 1. Canonical name and all documented aliases resolve to dual_pcie_sw
+    const auto k_canon = parse_topo_kind("dual_pcie_sw");
+    ASSERT_EQ(std::string(topo_name(k_canon)), std::string("dual_pcie_sw"));
+    ASSERT_TRUE(parse_topo_kind("2c_pcie_sw") == k_canon);
+    ASSERT_TRUE(parse_topo_kind("dual_sw") == k_canon);
+    ASSERT_TRUE(parse_topo_kind("pcie_sw_2") == k_canon);
+    ASSERT_TRUE(parse_topo_kind("DUAL-PCIE-SW") == k_canon);
+
+    // 2. All 3 DDR tiers (16G / 32G / 64G): 2 pure PCIe EPs, mmap disallowed, s2d/d2s + OOM clean
+    uint64_t prev_h0_total = 0;
+    for (const char* tier : {"16g", "32g", "64g"}) {
+        configure_topo_env("dual_pcie_sw", tier, "1");
+        int count = 0;
+        ASSERT_EQ(bm_dev_getcount(&count), BM_SUCCESS);
+        ASSERT_EQ(count, 2);
+
+        const char* ini_dir = std::getenv("TPU_C2C_INI_DIR");
+        ASSERT_TRUE(ini_dir != nullptr && ini_dir[0] != '\0');
+        ASSERT_TRUE(std::ifstream(std::string(ini_dir) + "/chip0.ini").good());
+        ASSERT_TRUE(std::ifstream(std::string(ini_dir) + "/chip1.ini").good());
+
+        for (int d = 0; d < 2; ++d) {
+            bm_handle_t h = nullptr;
+            ASSERT_EQ(bm_dev_request(&h, d), BM_SUCCESS);
+            struct bm_misc_info misc{};
+            ASSERT_EQ(bm_get_misc_info(h, &misc), BM_SUCCESS);
+            ASSERT_EQ(misc.pcie_soc_mode, 0);
+            ASSERT_EQ(misc.a53_enable, 0);
+            ASSERT_EQ(misc.tpu_core_num, 4);
+            ASSERT_EQ(misc.domain_bdf, (d + 1) * 0x0100);
+
+            unsigned int n_heaps = 0;
+            ASSERT_EQ(bm_get_gmem_total_heap_num(h, &n_heaps), BM_SUCCESS);
+            ASSERT_EQ(n_heaps, 2u);
+
+            bm_heap_stat_byte_t st0{}, st1{};
+            ASSERT_EQ(bm_get_gmem_heap_stat_byte_by_id(h, &st0, 0), BM_SUCCESS);
+            ASSERT_EQ(bm_get_gmem_heap_stat_byte_by_id(h, &st1, 1), BM_SUCCESS);
+            ASSERT_TRUE(st0.mem_total > 0 && st0.mem_avail == st0.mem_total);
+            ASSERT_TRUE(st1.mem_total > 0 && st1.mem_avail == st1.mem_total);
+            if (d == 0) {
+                ASSERT_TRUE(st0.mem_total > prev_h0_total);
+                prev_h0_total = st0.mem_total;
+            }
+
+            // PCIe EP strictly disallows mmap; s2d/d2s works cleanly
+            bm_device_mem_u64_t mem{};
+            ASSERT_EQ(bm_malloc_device_byte_u64(h, &mem, 4096), BM_SUCCESS);
+            unsigned long long vaddr = 0;
+            ASSERT_TRUE(bm_mem_mmap_device_mem_u64(h, &mem, &vaddr) != BM_SUCCESS);
+
+            std::vector<uint32_t> tx(256, 0xA55A0000u + static_cast<uint32_t>(d));
+            std::vector<uint32_t> rx(256, 0u);
+            ASSERT_EQ(bm_memcpy_s2d_partial_offset_u64(h, mem, tx.data(), 1024, 0), BM_SUCCESS);
+            ASSERT_EQ(bm_memcpy_d2s_partial_offset_u64(h, rx.data(), mem, 1024, 0), BM_SUCCESS);
+            ASSERT_EQ(rx[0], tx[0]);
+            ASSERT_EQ(rx[255], tx[255]);
+
+            // OOM boundary exceeding total capacity fails cleanly without crash or leak
+            bm_device_mem_u64_t oom{};
+            ASSERT_EQ(bm_malloc_device_byte_u64(h, &oom, st0.mem_total + st1.mem_total + 4096ULL),
+                      BM_ERR_FAILURE);
+
+            bm_free_device_u64(h, mem);
+            ASSERT_EQ(bm_get_gmem_heap_stat_byte_by_id(h, &st0, 0), BM_SUCCESS);
+            ASSERT_EQ(st0.mem_avail, st0.mem_total);
+            bm_dev_free(h);
+        }
+    }
+
+    // 3. Field-by-field real-silicon 2-chip PCIe Switch C2cPortInfoV2 matrix verification
+    configure_topo_env("dual_pcie_sw", "32g", "0");
+    ASSERT_EQ(tpuRtSetupTopology(), 0);
+    std::vector<SimC2cPortInfoV2Abi> mat(4);
+    ASSERT_EQ(tpuRtGetTopologyV2(reinterpret_cast<SimC2cPortInfoV2Abi**>(mat.data())), 0);
+
+    // Diagonal: no self-link
+    for (size_t d = 0; d < 2u; ++d) {
+        const auto& diag = mat[d * 2u + d];
+        ASSERT_EQ(diag.chip_num, 2u);
+        ASSERT_EQ(diag.pcie_link_num, 0u);
+        ASSERT_EQ(diag.send_port[0], -1);
+        ASSERT_EQ(diag.recv_port[0], -1);
+    }
+    // chip0 -> chip1: src_pcie_id=0, dst_pcie_id=0, send_port=0, recv_port=0
+    const auto& e01 = mat[0 * 2 + 1];
+    ASSERT_EQ(e01.chip_num, 2u);
+    ASSERT_EQ(e01.pcie_link_num, 1u);
+    ASSERT_EQ(e01.src_device_id[0], 0u);
+    ASSERT_EQ(e01.dst_device_id[0], 1u);
+    ASSERT_EQ(e01.src_pcie_id[0], 0u);
+    ASSERT_EQ(e01.dst_pcie_id[0], 0u);
+    ASSERT_EQ(e01.send_port[0], 0);
+    ASSERT_EQ(e01.recv_port[0], 0);
+
+    // chip1 -> chip0: src_pcie_id=0, dst_pcie_id=0, send_port=1, recv_port=1
+    const auto& e10 = mat[1 * 2 + 0];
+    ASSERT_EQ(e10.chip_num, 2u);
+    ASSERT_EQ(e10.pcie_link_num, 1u);
+    ASSERT_EQ(e10.src_device_id[0], 1u);
+    ASSERT_EQ(e10.dst_device_id[0], 0u);
+    ASSERT_EQ(e10.src_pcie_id[0], 0u);
+    ASSERT_EQ(e10.dst_pcie_id[0], 0u);
+    ASSERT_EQ(e10.send_port[0], 1);
+    ASSERT_EQ(e10.recv_port[0], 1);
+
+    // Cross-check with runtime C2C topology analyzer
+    const auto st = cv84x6::analyze_c2c_topology_matrix(
+        reinterpret_cast<const cv84x6::C2cPortInfoV2Abi*>(mat.data()), 2u, {0, 1});
+    ASSERT_TRUE(st.available);
+    ASSERT_EQ(st.max_hops, 1u);
+    ASSERT_EQ(st.direct_link_count, 2u);
+    ASSERT_EQ(st.port_0_to_1, 0);
+    ASSERT_EQ(st.port_1_to_0, 1);
+
+    // 4. Isolated VirtualC2cIniDir generation and cleanup
+    VirtualC2cIniDir ini;
+    const auto cfg = build_topology_config(k_canon);
+    ASSERT_TRUE(cfg.any_c2c_enabled());
+    ASSERT_EQ(cfg.route(0, 1).hop_count, 1u);
+    ASSERT_EQ(cfg.route(1, 0).hop_count, 1u);
+    ASSERT_TRUE(ini.setup(cfg, /*force_override=*/true));
+    const std::string dir = ini.dir_path();
+    ASSERT_TRUE(std::ifstream(dir + "/chip0.ini").good());
+    ASSERT_TRUE(std::ifstream(dir + "/chip1.ini").good());
+    ini.cleanup();
+    ASSERT_TRUE(!std::ifstream(dir + "/chip0.ini").good());
+    ASSERT_TRUE(!std::ifstream(dir + "/chip1.ini").good());
+}
+
 TEST_CASE(topo_invalid_column_cannot_alias_the_next_row) {
     const auto topo = build_topology_config(SimTopoKind::DualC2c);
     for (size_t id : {topo.num_devices(), SIZE_MAX}) {

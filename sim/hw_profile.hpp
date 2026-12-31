@@ -5,13 +5,14 @@
 // CV84X6 Real-Silicon Microarchitecture Hardware Calibration Profile
 // Pure C++17 header-only physical hardware model (zero model-name hardcoding).
 //
-// All single-chip (SoC & PCIe EP) and dual-chip (C2C & PCIe) parameters below
-// were measured directly on real CV84X6 ASIC hardware (TPU 1.0 GHz, 4 cores,
-// 16 NPU lanes/core, 256 KiB LMEM/lane, 1 MiB L2 SRAM, 4-ch LPDDR5X-8533,
-// 8-core ARM Cortex-A55 @ 2.3 GHz, PCIe Gen4 x4 EP @ 16 GT/s MPS 256B).
+// All single-chip (SoC & PCIe EP), dual-chip (direct C2C, PCIe, and PCIe Gen4
+// x4 Switch), and quad-chip parameters below are anchored to real CV84X6 ASIC
+// measurements (TPU 1.0 GHz, 4 cores, 16 NPU lanes/core, 256 KiB LMEM/lane,
+// 1 MiB L2 SRAM, 4-ch LPDDR5X-8533, 8-core ARM Cortex-A55 @ 2.3 GHz or x86_64
+// PCIe Gen4 x4 Switch host @ 16 GT/s, MPS 256B direct / 512B PCIe Switch).
 // Quad-chip PCIe Switch and PCIe Cascade topologies are modeled directly from
-// the measured single-hop PCIe Gen4 x4 / C2C silicon anchors and hardware port
-// specifications.
+// the measured single-hop PCIe Gen4 x4 Switch / direct C2C silicon anchors and
+// hardware port specifications.
 
 #include <algorithm>
 #include <array>
@@ -33,9 +34,10 @@ enum class HwTopologyKind : uint8_t {
     DualPcie        = 3, // 2x CV84X6 without C2C (PCIe Host-bounce / DirectMmapDma)
     QuadPcieSw      = 4, // 4x CV84X6 PCIe Gen4 Switch (star 1-hop switch fabric)
     QuadPcieCascade = 5, // 4x CV84X6 PCIe Gen4 Cascade / daisy-chain (0<->1<->2<->3)
+    DualPcieSw      = 6, // 2x CV84X6 PCIe Gen4 x4 EP behind 1-hop PCIe Switch
 };
 
-constexpr size_t kHwTopologyCount = 6;
+constexpr size_t kHwTopologyCount = 7;
 constexpr size_t kMaxProfileChips = 4;
 
 // Binary-compatible with libsophon c2c_port_info_v2 (exact 24 bytes).
@@ -351,50 +353,72 @@ struct LaunchAndHostProfile {
 struct InterconnectProfile {
     uint32_t n_chips = 1;
     bool has_hw_c2c = false;           // Hardware C2C CDMA links available
-    bool is_switch_topology = false;   // Star 1-hop PCIe Gen4 Switch (quad_pcie_sw)
+    bool is_switch_topology = false;   // 1-hop PCIe Gen4 Switch fabric (dual_pcie_sw / quad_pcie_sw)
     bool is_cascade_topology = false;  // Linear daisy-chain 0<->1<->2<->3 (quad_pcie_cascade)
     uint32_t max_hops = 0;             // 0 (single), 1 (dual/switch), 3 (quad cascade)
 
-    // PCIe Gen4 physical link spec (verified via lspci on CV84X6 EP 1f1c:1694):
-    //   Gen4 x4 = 16 GT/s x 4 lanes x (128/130) = 7.877 GB/s raw; MPS=256B, MRRS=512B
-    //   Measured C2C CDMA effective steady-state wire BW = 6.68 GB/s uni / 6.64 GB/s bidir (84.8% eff!)
+    // PCIe Gen4 physical link spec (verified on CV84X6 EP 1f1c:1694):
+    //   Gen4 x4 = 16 GT/s x 4 lanes x (128/130) = 7.877 GB/s raw.
+    //   Direct SoC+EP (MPS=256B, MRRS=512B): 6.68 GB/s uni / 6.64 GB/s bidir AR (84.8% eff).
+    //   PCIe Gen4 x4 Switch (MPS=512B, MRRS=512B, ExtTag+, RlxdOrd+, ACS off, direct P2P BAR4):
+    //     6.46 GB/s uni / 6.44 GB/s bidir AR / 12.90 GB/s full-duplex aggregate (96.7% of direct).
     uint32_t pcie_gen = 4;
     uint32_t pcie_lanes_per_ep = 4;
     uint32_t pcie_mps_bytes = 256;
+    uint32_t pcie_sw_mps_bytes = 512;
     uint32_t pcie_mrrs_bytes = 512;
 
-    // Hardware C2C CDMA single-hop parameters (measured on dual-chip silicon):
+    // Hardware C2C CDMA single-hop parameters (measured on direct dual-chip silicon):
     double c2c_hop_fixed_lat_us = 1.75;       // Fixed CDMA wire + msg_sync handshake latency per hop
     double c2c_uni_peak_gbs = 6.68;           // Unidirectional SendRecv steady BW (ping-pong ON)
     double c2c_bidir_ar_peak_gbs = 6.64;      // Bidirectional AllReduce steady BW (ping-pong ON)
     double c2c_nopp_ar_peak_gbs = 5.92;       // Bidirectional AllReduce steady BW (ping-pong OFF)
     double c2c_pingpong_tile_bytes = 524288.0; // 512 KiB x 2 L2 SRAM ping-pong slot
 
-    // Measured 2-chip C2C latency tables (us, steady-state excluding launch RTT) for 4KiB..8MiB:
+    // Hardware C2C CDMA single-hop parameters (measured on PCIe Gen4 x4 Switch silicon):
+    double c2c_sw_uni_peak_gbs = 6.46;        // 16 MiB unidirectional SendRecv steady BW through Switch
+    double c2c_sw_bidir_ar_peak_gbs = 6.44;   // 16 MiB bidirectional AllReduce steady BW through Switch
+    double c2c_sw_bidir_agg_peak_gbs = 12.90; // 16 MiB full-duplex aggregate BW (zero switch contention)
+    double c2c_sw_sccl_launch_2c_us = 250.0;  // 2-chip PCIe Switch synchronized SCCL launch+sync RTT
+    double c2c_sw_sccl_launch_4c_us = 266.0;  // 4-chip PCIe Switch synchronized SCCL launch+sync RTT
+
+    // Measured direct 2-chip C2C latency tables (us, steady-state excluding launch RTT) for 4KiB..8MiB:
     std::array<double, kLinkCurvePoints> c2c_ar_pp_us{};
     std::array<double, kLinkCurvePoints> c2c_sr_pp_us{};
     std::array<double, kLinkCurvePoints> c2c_ar_nopp_us{};
     std::array<double, kLinkCurvePoints> c2c_sr_nopp_us{};
 
-    // Measured 2-chip PCIe / Host DeviceLink latency tables (us) for 4KiB..8MiB:
-    std::array<double, kLinkCurvePoints> direct_mmap_copy_us{}; // SoC mmap <-> EP DMA
-    std::array<double, kLinkCurvePoints> direct_mmap_ar_us{};   // SoC+EP DirectMmapDma AllReduce
-    std::array<double, kLinkCurvePoints> host_staging_copy_us{}; // Pure EP d2s + s2d
-    std::array<double, kLinkCurvePoints> host_staging_ar_us{};   // Pure EP HostStaging AllReduce
+    // Measured PCIe Gen4 x4 Switch C2C latency tables (us, steady-state excluding launch RTT) for 4KiB..8MiB:
+    // Directly include switch cut-through forwarding latency and steady wire bandwidth (do NOT double-add
+    // switch_hop_overhead_us when interpolating these curves).
+    std::array<double, kLinkCurvePoints> c2c_sw_ar_pp_us{};
+    std::array<double, kLinkCurvePoints> c2c_sw_sr_pp_us{};
+    std::array<double, kLinkCurvePoints> c2c_sw_ar_nopp_us{};
+    std::array<double, kLinkCurvePoints> c2c_sw_sr_nopp_us{};
 
-    // Quad-chip Switch & Cascade physical parameters (anchored to Gen4 x4 silicon specs):
-    //   Switch: PEX88000 / Gen4 PCIe Switch cut-through latency ~0.15 us/hop; per-EP x4 = 6.68 GB/s
-    //           P2P wire (2.85 GB/s Host DMA), Root Complex uplink Gen4 x8 = 12.8 GB/s shared across 4 EPs.
+    // Measured 2-chip PCIe / Host DeviceLink latency tables (us) for 4KiB..8MiB:
+    std::array<double, kLinkCurvePoints> direct_mmap_copy_us{};         // SoC mmap <-> EP DMA
+    std::array<double, kLinkCurvePoints> direct_mmap_ar_us{};           // SoC+EP DirectMmapDma AllReduce
+    std::array<double, kLinkCurvePoints> host_staging_copy_us{};        // ARM SoC+EP HostStaging copy
+    std::array<double, kLinkCurvePoints> host_staging_ar_us{};          // ARM SoC+EP HostStaging AllReduce
+    std::array<double, kLinkCurvePoints> c2c_sw_host_staging_copy_us{}; // 2x EP PCIe Switch HostStaging copy
+    std::array<double, kLinkCurvePoints> c2c_sw_host_staging_ar_us{};   // 2x EP PCIe Switch x86 HostStaging AR
+
+    // Switch & Cascade physical parameters (anchored to real-silicon measurements):
+    //   Switch: small-packet cut-through delta vs direct link is +0.39..+0.68 us (mean ~0.55 us);
+    //           per-EP x4 P2P wire = 6.46 GB/s (6.44 GB/s bidir AR, 12.90 GB/s full-duplex agg);
+    //           x86_64 host single-thread BF16 add = 12.8 GB/s (2R+1W); RC Gen4 x8 uplink = 12.8 GB/s.
     //   Cascade: Chip0<->Chip1<->Chip2<->Chip3 linear chain, hop(i,j) = |i-j|,
     //            each cascade hop adds C2C relay latency + link sharing congestion when multiple
     //            flows traverse the same inter-chip link simultaneously.
-    double switch_hop_overhead_us = 0.15;     // PCIe Gen4 Switch cut-through forwarding latency
-    double switch_per_ep_p2p_gbs = 6.68;      // Per-EP full-duplex Gen4 x4 C2C P2P bandwidth
-    double switch_per_ep_host_dma_gbs = 2.85; // Per-EP Host<->EP DMA bandwidth (measured EP 2.82-2.95)
-    double rc_shared_host_bw_gbs = 12.8;      // Root Complex Gen4 x8 shared Host<->Switch cap (GB/s)
-    double cascade_per_hop_lat_us = 1.90;     // Per-hop C2C store-and-forward / CDMA relay latency
-    double cascade_link_bw_gbs = 6.64;        // Per adjacent cascade link full-duplex C2C BW
-    double cascade_multi_flow_eff = 0.92;     // Arbitration efficiency when >=2 flows share one link
+    double switch_hop_overhead_us = 0.55;      // Calibrated small-packet PCIe Switch cut-through delta
+    double switch_per_ep_p2p_gbs = 6.46;       // Measured per-EP Gen4 x4 C2C P2P wire bandwidth via Switch
+    double switch_per_ep_host_dma_gbs = 2.85;  // Per-EP Host<->EP DMA bandwidth (measured EP 2.82-2.95)
+    double pcie_sw_host_bf16_add_rw_gbs = 12.8; // x86_64 host single-thread BF16 add 2R+1W bandwidth
+    double rc_shared_host_bw_gbs = 12.8;       // Root Complex Gen4 x8 shared Host<->Switch cap (GB/s)
+    double cascade_per_hop_lat_us = 1.90;      // Per-hop C2C store-and-forward / CDMA relay latency
+    double cascade_link_bw_gbs = 6.64;         // Per adjacent cascade link full-duplex C2C BW
+    double cascade_multi_flow_eff = 0.92;      // Arbitration efficiency when >=2 flows share one link
 
     // 4x4 static hop matrix (0 on diagonal, 1..3 on connected pairs, 0xFF if unused chip index)
     std::array<std::array<uint8_t, kMaxProfileChips>, kMaxProfileChips> hop_matrix{};
@@ -421,6 +445,17 @@ struct InterconnectProfile {
         return curve.back();
     }
 
+    // Estimate single-hop hardware C2C SendRecv time (us, steady-state excluding launch RTT).
+    // On PCIe Switch topologies, interpolates directly on measured c2c_sw_sr_* without double-adding
+    // switch_hop_overhead_us.
+    double estimate_c2c_sendrecv_us(size_t bytes, bool pingpong = true) const noexcept {
+        if (bytes == 0u || n_chips <= 1u) return 0.0;
+        const auto& sr_curve = is_switch_topology
+                                   ? (pingpong ? c2c_sw_sr_pp_us : c2c_sw_sr_nopp_us)
+                                   : (pingpong ? c2c_sr_pp_us : c2c_sr_nopp_us);
+        return interp_curve_us(sr_curve, bytes);
+    }
+
     // Estimate point-to-point hardware C2C CDMA transfer time (us) between src_rank and dst_rank,
     // accounting for hop count and concurrent flows sharing the bottleneck link.
     double estimate_c2c_p2p_us(size_t bytes,
@@ -433,17 +468,20 @@ struct InterconnectProfile {
                                hop_matrix[src_rank][dst_rank] < 0xFEu)
                                   ? static_cast<uint32_t>(hop_matrix[src_rank][dst_rank])
                                   : 1u;
-        const double base_1hop = interp_curve_us(pingpong ? c2c_sr_pp_us : c2c_sr_nopp_us, bytes);
-        if (n_chips <= 2u || (!is_switch_topology && !is_cascade_topology)) {
-            return base_1hop;
-        }
+        const auto& sr_curve = is_switch_topology
+                                   ? (pingpong ? c2c_sw_sr_pp_us : c2c_sw_sr_nopp_us)
+                                   : (pingpong ? c2c_sr_pp_us : c2c_sr_nopp_us);
+        const double base_1hop = interp_curve_us(sr_curve, bytes);
         const uint32_t flows = std::max<uint32_t>(1u, concurrent_flows);
         if (is_switch_topology) {
-            // Star switch: every pair is 1 hop through switch (+0.15 us cut-through).
-            // Non-blocking crossbar unless multiple flows target the same egress port.
-            const double bw_scale = (flows > 1u) ? static_cast<double>(flows) : 1.0;
-            return switch_hop_overhead_us + c2c_hop_fixed_lat_us +
-                   std::max(0.0, base_1hop - c2c_hop_fixed_lat_us) * bw_scale;
+            // 1-hop PCIe Gen4 Switch fabric (dual_pcie_sw / quad_pcie_sw): c2c_sw_sr_* already
+            // captures real-silicon switch cut-through overhead and 6.46 GB/s wire bandwidth.
+            if (flows <= 1u) return base_1hop;
+            const double sw_fixed = c2c_hop_fixed_lat_us + switch_hop_overhead_us;
+            return sw_fixed + std::max(0.0, base_1hop - sw_fixed) * static_cast<double>(flows);
+        }
+        if (n_chips <= 2u || !is_cascade_topology) {
+            return base_1hop;
         }
         // Cascade daisy-chain: latency scales linearly with hop = |i - j|,
         // and bandwidth degrades proportionally to concurrent flows traversing the shared bottleneck link.
@@ -456,22 +494,23 @@ struct InterconnectProfile {
     double estimate_c2c_allreduce_us(size_t bytes, bool pingpong = true) const noexcept {
         if (bytes == 0u || n_chips <= 1u) return 0.0;
         if (n_chips == 2u) {
-            return interp_curve_us(pingpong ? c2c_ar_pp_us : c2c_ar_nopp_us, bytes);
+            const auto& ar_curve = is_switch_topology
+                                       ? (pingpong ? c2c_sw_ar_pp_us : c2c_sw_ar_nopp_us)
+                                       : (pingpong ? c2c_ar_pp_us : c2c_ar_nopp_us);
+            return interp_curve_us(ar_curve, bytes);
         }
         if (is_switch_topology) {
             if (bytes <= 32768u) {
                 // 4-chip Switch small-packet 2-step Butterfly (Recursive Doubling) with L2 residency:
-                // Step 0: (0<->1, 2<->3) Add; Step 1: (0<->2, 1<->3) Add -> strictly 2 non-blocking hops.
-                const double step_bf = interp_curve_us(c2c_ar_pp_us, bytes) + switch_hop_overhead_us;
-                return 2.0 * step_bf;
+                // Step 0: (0<->1, 2<->3) Add; Step 1: (0<->2, 1<->3) Add -> 2 non-blocking switch hops.
+                // c2c_sw_ar_pp_us already includes real-silicon switch forwarding overhead.
+                return 2.0 * interp_curve_us(c2c_sw_ar_pp_us, bytes);
             }
             // 4-chip Switch Ring Reduce-Scatter (3 steps of N/4) + AllGather (3 steps of N/4):
             // 6 non-blocking 1-hop ring steps, total volume = 2*(N-1)/N = 1.5x payload per port.
             const size_t slice_b = bytes / n_chips + (bytes % n_chips != 0);
-            const double step_rs = interp_curve_us(pingpong ? c2c_ar_pp_us : c2c_ar_nopp_us, slice_b) +
-                                   switch_hop_overhead_us;
-            const double step_ag = interp_curve_us(pingpong ? c2c_sr_pp_us : c2c_sr_nopp_us, slice_b) +
-                                   switch_hop_overhead_us;
+            const double step_rs = interp_curve_us(pingpong ? c2c_sw_ar_pp_us : c2c_sw_ar_nopp_us, slice_b);
+            const double step_ag = interp_curve_us(pingpong ? c2c_sw_sr_pp_us : c2c_sw_sr_nopp_us, slice_b);
             return static_cast<double>(n_chips - 1u) * (step_rs + step_ag);
         }
         // 4-chip Cascade: full-duplex 3-link Block-Pipelined (2N+1 rounds) for large payloads (>32 KiB)
@@ -492,21 +531,25 @@ struct InterconnectProfile {
     double estimate_host_allreduce_us(size_t bytes, bool allow_direct_mmap = true) const noexcept {
         if (bytes == 0u || n_chips <= 1u) return 0.0;
         if (n_chips == 2u) {
+            if (is_switch_topology) {
+                return interp_curve_us(c2c_sw_host_staging_ar_us, bytes);
+            }
             return interp_curve_us(allow_direct_mmap ? direct_mmap_ar_us : host_staging_ar_us, bytes);
         }
         // Quad-chip PCIe HostStaging AllReduce:
-        // All 4 EPs DMA d2s -> Host CPU NEON FP32-accum reduce -> DMA s2d broadcast.
+        // All 4 EPs DMA d2s -> Host CPU FP32-accum reduce -> DMA s2d broadcast.
         // Aggregate PCIe traffic = 2 * n_chips * bytes, throttled by min(n_chips * per_ep_dma, RC_shared).
         const double agg_ep_bw = std::min(static_cast<double>(n_chips) * switch_per_ep_host_dma_gbs,
                                           rc_shared_host_bw_gbs);
         if (!(agg_ep_bw > 0.) || !std::isfinite(agg_ep_bw)) return 0.;
-        const double dma_fixed_us = 25.5 * 2.0 + 40.0; // parallel d2s + s2d sync + thread wake
+        const double dma_fixed_us = is_switch_topology ? 160.0 : (25.5 * 2.0 + 40.0);
         const double dma_us = dma_fixed_us +
                               (static_cast<double>(bytes) * static_cast<double>(n_chips) * 2.0) /
                                   (agg_ep_bw * 1000.0);
-        // (n_chips - 1) sequential BF16 add passes on Host CPU (~2.95 GB/s effective 3x traffic)
+        // (n_chips - 1) sequential BF16 add passes on Host CPU (x86 Switch host vs ARM Cortex-A55)
+        const double host_add_gbs = is_switch_topology ? pcie_sw_host_bf16_add_rw_gbs : 2.95;
         const double reduce_us = (static_cast<double>(n_chips - 1u) * static_cast<double>(bytes) * 3.0) /
-                                 (2.95 * 1000.0);
+                                 (std::max(0.5, host_add_gbs) * 1000.0);
         // Cascade without C2C routes through upstream bridges: extra hop serialization penalty (~1.45x DMA)
         const double topo_dma_mul = is_cascade_topology ? 1.45 : 1.0;
         return dma_us * topo_dma_mul + reduce_us;
@@ -564,6 +607,32 @@ inline std::array<HwC2cPortInfoV2, 4> build_dual_c2c_topology_matrix() noexcept 
     m[1 * 2 + 0].dst_pcie_id[0] = 2u;
     m[1 * 2 + 0].send_port[0] = 0;
     m[1 * 2 + 0].recv_port[0] = 0;
+    return m;
+}
+
+// 2-chip PCIe Gen4 x4 Switch (2x EP behind PCIe Switch, peer BAR4 P2P forwarding):
+// Matches real hardware tpuRtGetTopologyV2 output verbatim:
+//   [0][1]: chip_num=2, links=1, src=0, dst=1, pcie 0->0, port 0/0
+//   [1][0]: chip_num=2, links=1, src=1, dst=0, pcie 0->0, port 1/1
+inline std::array<HwC2cPortInfoV2, 4> build_dual_pcie_sw_topology_matrix() noexcept {
+    std::array<HwC2cPortInfoV2, 4> m{};
+    m[0 * 2 + 1].chip_num = 2u;
+    m[0 * 2 + 1].pcie_link_num = 1u;
+    m[0 * 2 + 1].src_device_id[0] = 0u;
+    m[0 * 2 + 1].dst_device_id[0] = 1u;
+    m[0 * 2 + 1].src_pcie_id[0] = 0u;
+    m[0 * 2 + 1].dst_pcie_id[0] = 0u;
+    m[0 * 2 + 1].send_port[0] = 0;
+    m[0 * 2 + 1].recv_port[0] = 0;
+
+    m[1 * 2 + 0].chip_num = 2u;
+    m[1 * 2 + 0].pcie_link_num = 1u;
+    m[1 * 2 + 0].src_device_id[0] = 1u;
+    m[1 * 2 + 0].dst_device_id[0] = 0u;
+    m[1 * 2 + 0].src_pcie_id[0] = 0u;
+    m[1 * 2 + 0].dst_pcie_id[0] = 0u;
+    m[1 * 2 + 0].send_port[0] = 1;
+    m[1 * 2 + 0].recv_port[0] = 1;
     return m;
 }
 
@@ -713,17 +782,28 @@ inline LaunchAndHostProfile make_ep_host_profile() noexcept {
 
 inline InterconnectProfile make_base_interconnect() noexcept {
     InterconnectProfile ic;
-    // Measured real-silicon dual-chip C2C CDMA steady-state curves (4KiB..8MiB)
+    // Measured real-silicon direct dual-chip C2C CDMA steady-state curves (4KiB..8MiB)
     ic.c2c_ar_pp_us   = {2.37, 4.53, 12.57, 88.64, 322.82, 1263.25};
     ic.c2c_sr_pp_us   = {2.16, 4.20, 11.44, 83.68, 317.04, 1256.33};
     ic.c2c_ar_nopp_us = {2.34, 4.74, 12.31, 88.65, 356.48, 1416.89};
     ic.c2c_sr_nopp_us = {2.09, 4.53, 11.37, 83.19, 332.61, 1329.83};
 
+    // Measured real-silicon PCIe Gen4 x4 Switch (MPS=512B, MRRS=512B) C2C CDMA curves (4KiB..8MiB)
+    // Steady-state 16 MiB: 6.46 GB/s uni SR, 6.44 GB/s bidir AR, 12.90 GB/s full-duplex agg (96.7% direct).
+    ic.c2c_sw_sr_pp_us   = {2.55, 4.81, 12.42, 87.68, 329.81, 1302.08};
+    ic.c2c_sw_ar_pp_us   = {2.96, 5.21, 13.34, 92.26, 335.95, 1309.46};
+    // Non-ping-pong curves scaled by measured direct nopp/pp physical ratios
+    ic.c2c_sw_sr_nopp_us = {2.47, 5.19, 12.34, 87.17, 346.01, 1378.26};
+    ic.c2c_sw_ar_nopp_us = {2.92, 5.45, 13.06, 92.27, 370.98, 1468.72};
+
     // Measured real-silicon dual-chip PCIe / Host DeviceLink curves (4KiB..8MiB)
-    ic.direct_mmap_copy_us  = {30.84, 35.89, 55.62, 230.44,  833.89,  3339.47};
-    ic.direct_mmap_ar_us    = {66.28, 88.86, 147.92, 597.78, 2361.58,  9444.73};
-    ic.host_staging_copy_us = {31.94, 40.27, 66.04, 288.29, 1161.57,  3808.56};
-    ic.host_staging_ar_us   = {174.30, 201.98, 281.89, 1247.32, 5006.62, 20040.30};
+    ic.direct_mmap_copy_us         = {30.84, 35.89, 55.62, 230.44,  833.89,  3339.47};
+    ic.direct_mmap_ar_us           = {66.28, 88.86, 147.92, 597.78, 2361.58,  9444.73};
+    ic.host_staging_copy_us        = {31.94, 40.27, 66.04, 288.29, 1161.57,  3808.56};
+    ic.host_staging_ar_us          = {174.30, 201.98, 281.89, 1247.32, 5006.62, 20040.30};
+    // 2x pure PCIe EP behind Gen4 x4 Switch on x86_64 host (no mmap, MPS=512B, 12.8 GB/s CPU reduce)
+    ic.c2c_sw_host_staging_copy_us = {51.51, 61.52, 94.41, 370.00, 1385.00, 5680.00};
+    ic.c2c_sw_host_staging_ar_us   = {231.45, 250.78, 328.12, 1050.00, 3525.00, 13425.00};
 
     return ic;
 }
@@ -733,6 +813,7 @@ inline void configure_topology(HwProfile& p, HwTopologyKind kind) noexcept {
     p.kind = kind;
     p.interconnect.is_switch_topology = false;
     p.interconnect.is_cascade_topology = false;
+    p.interconnect.pcie_mps_bytes = 256u;
     for (auto& row : p.interconnect.hop_matrix) row.fill(0xFFu);
     switch (kind) {
         case HwTopologyKind::SingleSoc:
@@ -781,6 +862,21 @@ inline void configure_topology(HwProfile& p, HwTopologyKind kind) noexcept {
             p.interconnect.hop_matrix[1][1] = 0u;
             break;
 
+        case HwTopologyKind::DualPcieSw:
+            p.name = "dual_pcie_sw";
+            p.n_chips = 2u;
+            p.chip_is_soc = {false, false, false, false};
+            p.interconnect.n_chips = 2u;
+            p.interconnect.has_hw_c2c = true;
+            p.interconnect.is_switch_topology = true;
+            p.interconnect.pcie_mps_bytes = p.interconnect.pcie_sw_mps_bytes;
+            p.interconnect.max_hops = 1u;
+            p.interconnect.hop_matrix[0][0] = 0u;
+            p.interconnect.hop_matrix[0][1] = 1u;
+            p.interconnect.hop_matrix[1][0] = 1u;
+            p.interconnect.hop_matrix[1][1] = 0u;
+            break;
+
         case HwTopologyKind::QuadPcieSw:
             p.name = "quad_pcie_sw";
             p.n_chips = 4u;
@@ -788,6 +884,7 @@ inline void configure_topology(HwProfile& p, HwTopologyKind kind) noexcept {
             p.interconnect.n_chips = 4u;
             p.interconnect.has_hw_c2c = true;
             p.interconnect.is_switch_topology = true;
+            p.interconnect.pcie_mps_bytes = p.interconnect.pcie_sw_mps_bytes;
             p.interconnect.max_hops = 1u;
             for (uint32_t i = 0; i < 4u; ++i) {
                 for (uint32_t j = 0; j < 4u; ++j) {
@@ -824,6 +921,17 @@ inline HwProfile get_hw_profile(HwTopologyKind kind) noexcept {
     p.ep_host = detail::make_ep_host_profile();
     p.interconnect = detail::make_base_interconnect();
     detail::configure_topology(p, kind);
+    if (kind == HwTopologyKind::DualPcieSw || kind == HwTopologyKind::QuadPcieSw) {
+        const double sw_sccl_us = (kind == HwTopologyKind::DualPcieSw)
+                                      ? p.interconnect.c2c_sw_sccl_launch_2c_us
+                                      : p.interconnect.c2c_sw_sccl_launch_4c_us;
+        p.ep_host.sccl_init_extra_us = std::max(0.0, sw_sccl_us - p.ep_host.launch_rtt_4c_us);
+        p.ep_host.host_bf16_add_rw_gbs = p.interconnect.pcie_sw_host_bf16_add_rw_gbs;
+        p.ep_host.host_logits_argmax_ns_per_elem = 0.55;
+        p.ep_host.host_dynamic_jit_ns_per_byte = 0.25;
+        p.ep_host.host_cpu_prep_ns_per_byte = 0.35;
+        p.ep_host.host_decode_step_fixed_us = 60.0;
+    }
     return p;
 }
 
@@ -833,6 +941,10 @@ inline bool parse_hw_topology_kind(const char* name, HwTopologyKind& out) noexce
     if (std::strcmp(name, "single_ep") == 0)        { out = HwTopologyKind::SingleEp; return true; }
     if (std::strcmp(name, "dual_c2c") == 0)         { out = HwTopologyKind::DualC2c; return true; }
     if (std::strcmp(name, "dual_pcie") == 0)        { out = HwTopologyKind::DualPcie; return true; }
+    if (std::strcmp(name, "dual_pcie_sw") == 0 ||
+        std::strcmp(name, "2c_pcie_sw") == 0 ||
+        std::strcmp(name, "dual_sw") == 0 ||
+        std::strcmp(name, "pcie_sw_2") == 0)        { out = HwTopologyKind::DualPcieSw; return true; }
     if (std::strcmp(name, "quad_pcie_sw") == 0)     { out = HwTopologyKind::QuadPcieSw; return true; }
     if (std::strcmp(name, "quad_pcie_cascade") == 0){ out = HwTopologyKind::QuadPcieCascade; return true; }
     return false;

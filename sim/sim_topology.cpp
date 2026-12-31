@@ -111,6 +111,10 @@ SimTopologyConfig build_topology_config(SimTopoKind kind, SimMemTier tier, bool 
                                                    dual_all_ep ? 0x0100 : 0x0000));
             cfg.devices.push_back(make_device_spec(1, /*is_soc=*/false, tier, 0x0200));
             break;
+        case SimTopoKind::DualPcieSw:
+            cfg.devices.push_back(make_device_spec(0, /*is_soc=*/false, tier, 0x0100));
+            cfg.devices.push_back(make_device_spec(1, /*is_soc=*/false, tier, 0x0200));
+            break;
         case SimTopoKind::QuadPcieSw:
         case SimTopoKind::QuadPcieCascade:
             for (int d = 0; d < 4; ++d) {
@@ -164,6 +168,23 @@ SimTopologyConfig build_topology_config(SimTopoKind kind, SimMemTier tier, bool 
                 rt.has_c2c = false;
                 rt.hop_count = 1u;
                 rt.path_hops.push_back(0);
+            } else if (kind == SimTopoKind::DualPcieSw) {
+                // 2-chip PCIe Gen4 x4 Switch topology (2x pure EP, BAR4 P2P forwarding):
+                // Matches sim/hw_profile.hpp build_dual_pcie_sw_topology_matrix() verbatim
+                // (src_pcie_id=0, dst_pcie_id=0, chip0->1 port 0/0, chip1->0 port 1/1).
+                const auto hw_mat = build_dual_pcie_sw_topology_matrix();
+                const auto& hw_e = hw_mat[i * 2u + j];
+                entry.pcie_link_num = 1u;
+                entry.src_pcie_id[0] = hw_e.src_pcie_id[0];
+                entry.dst_pcie_id[0] = hw_e.dst_pcie_id[0];
+                entry.send_port[0] = hw_e.send_port[0];
+                entry.recv_port[0] = hw_e.recv_port[0];
+                rt.has_c2c = true;
+                rt.hop_count = 1u;
+                rt.send_port = hw_e.send_port[0];
+                rt.recv_port = hw_e.recv_port[0];
+                rt.path_hops.push_back(static_cast<int>(i));
+                rt.path_hops.push_back(static_cast<int>(j));
             } else if (kind == SimTopoKind::QuadPcieSw) {
                 // 4-chip PCIe Gen4 Switch star topology: every pair (i != j) connects
                 // through the central Switch in 1 logical hop; C2C matrix matches

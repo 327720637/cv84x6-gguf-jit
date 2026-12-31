@@ -375,10 +375,14 @@ double SimTimingEngine::cdma_transfer_ns(uint64_t bytes, bool is_reduce, bool is
                                          uint32_t hops) const noexcept {
     if (bytes == 0u) return 0.0;
     const auto& ic = profile_.hw.interconnect;
-    const auto& curve = is_reduce ? ic.c2c_ar_pp_us : ic.c2c_sr_pp_us;
+    const auto& curve = is_switch
+                            ? (is_reduce ? ic.c2c_sw_ar_pp_us : ic.c2c_sw_sr_pp_us)
+                            : (is_reduce ? ic.c2c_ar_pp_us : ic.c2c_sr_pp_us);
     double us = InterconnectProfile::interp_curve_us(curve, static_cast<size_t>(bytes));
     if (is_switch) {
-        us += profile_.pcie_sw_hop_lat_us;
+        // Real-silicon PCIe Switch curves (c2c_sw_*) already include switch cut-through overhead.
+        // Only apply an explicit JSON profile override delta relative to switch_hop_overhead_us.
+        us = std::max(0.0, us + (profile_.pcie_sw_hop_lat_us - ic.switch_hop_overhead_us));
     } else if (is_cascade && hops > 1u) {
         us += static_cast<double>(hops - 1u) * profile_.pcie_cascade_hop_lat_us;
     }
@@ -994,7 +998,8 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
     uint64_t total_cdma = 0;
     uint64_t total_sync = 0;
 
-    const bool is_switch_topo = (topo_.kind == SimTopoKind::QuadPcieSw);
+    const bool is_switch_topo = (topo_.kind == SimTopoKind::DualPcieSw ||
+                                 topo_.kind == SimTopoKind::QuadPcieSw);
     const bool is_cascade_topo = (topo_.kind == SimTopoKind::QuadPcieCascade);
     std::array<bool, 4> cascade_expect_inner = {false, false, false, false};
     std::array<bool, 4> cascade_just_did_inner = {false, false, false, false};
@@ -1213,8 +1218,8 @@ LaunchTimingSample SimTimingEngine::simulate_multi_chip_launch(
                 const uint64_t bb = static_cast<uint64_t>(sb.n_elems) *
                                     std::max<uint64_t>(1u, sim_dma_format_bits(sb.src_data_format) / 8u);
                 const bool is_red = (ra.reduce_op != CdmaReduceOp::Nop || rb.reduce_op != CdmaReduceOp::Nop);
-                const double xfer_ns = cdma_transfer_ns(std::max(ba, bb), is_red, /*is_switch=*/false,
-                                                        /*is_cascade=*/true, /*hops=*/1u);
+                const double xfer_ns = cdma_transfer_ns(std::max(ba, bb), is_red, is_switch_topo,
+                                                        is_cascade_topo, /*hops=*/1u);
                 const double start = std::max(ranks[a].t_cdma, ranks[b].t_cdma);
                 ranks[a].t_cdma = start + xfer_ns;
                 ranks[b].t_cdma = start + xfer_ns;
@@ -1427,13 +1432,23 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
     std::lock_guard<std::mutex> lk(mu_);
     const auto& ic = profile_.hw.interconnect;
 
-    if (topo_.kind == SimTopoKind::DualC2c && !is_direct_mmap) {
+    if ((topo_.kind == SimTopoKind::DualC2c || topo_.kind == SimTopoKind::DualPcieSw) && !is_direct_mmap) {
         dur_us = is_allreduce
                      ? ic.estimate_c2c_allreduce_us(static_cast<size_t>(bytes), true)
                      : ic.estimate_c2c_p2p_us(static_cast<size_t>(bytes),
                                               static_cast<uint32_t>(std::max(0, src_dev)),
                                               static_cast<uint32_t>(std::max(0, dst_dev)),
                                               flows, true);
+        if (topo_.kind == SimTopoKind::DualPcieSw && dur_us >= 0.0 && std::isfinite(dur_us * 1e3)) {
+            const double dur_ns = dur_us * 1e3;
+            const int s_idx = std::clamp(src_dev, 0, 3);
+            const int d_idx = std::clamp(dst_dev, 0, 3);
+            const double start = std::max({ep_link_clock_ns_[s_idx], ep_link_clock_ns_[d_idx], switch_fabric_clock_ns_});
+            const double finish = start + dur_ns;
+            ep_link_clock_ns_[s_idx] = finish;
+            ep_link_clock_ns_[d_idx] = finish;
+            switch_fabric_clock_ns_ = start + dur_ns / static_cast<double>(flows);
+        }
     } else if (topo_.kind == SimTopoKind::QuadPcieSw) {
         if (is_allreduce) {
             dur_us = ic.estimate_host_allreduce_us(static_cast<size_t>(bytes), false);
@@ -1445,13 +1460,13 @@ double SimTimingEngine::record_interconnect_transfer(int src_dev, int dst_dev, u
             // PCIe host-mediated copy fallback is slower than raw C2C P2P
             if (!is_direct_mmap) {
                 const double host_copy_us = InterconnectProfile::interp_curve_us(
-                    ic.host_staging_copy_us, static_cast<size_t>(bytes));
+                    ic.c2c_sw_host_staging_copy_us, static_cast<size_t>(bytes));
                 const double eff_rc_bw = std::max(1.0, ic.rc_shared_host_bw_gbs * 0.85);
                 const double rc_scale = (flows > 1u)
                                             ? std::max(1.0, (static_cast<double>(flows) * ic.switch_per_ep_host_dma_gbs) /
                                                                 eff_rc_bw)
                                             : 1.0;
-                dur_us = std::max(dur_us, host_copy_us * rc_scale + ic.switch_hop_overhead_us);
+                dur_us = std::max(dur_us, host_copy_us * rc_scale);
             }
         }
         if (!(dur_us >= 0.0) || !std::isfinite(dur_us * 1e3)) return 0.0;
@@ -1804,7 +1819,9 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
                     const uint32_t src_d = static_cast<uint32_t>(std::clamp(prev.dev_id, 0, 3));
                     const bool is_direct = (prev.kind == SimHostXferKind::Invalidate) && !force_host_xfer_env_;
                     const double link_us = InterconnectProfile::interp_curve_us(
-                        is_direct ? ic.direct_mmap_copy_us : ic.host_staging_copy_us,
+                        is_direct ? ic.direct_mmap_copy_us
+                                  : (ic.is_switch_topology ? ic.c2c_sw_host_staging_copy_us
+                                                           : ic.host_staging_copy_us),
                         static_cast<size_t>(bytes));
                     const double link_ms = link_us * 1e-3;
                     double producer_ready_ms = (dev_synced_clock_ms_[src_d] > 0.0)
@@ -1954,7 +1971,7 @@ void SimTimingEngine::observe_host_transfer(int dev_id, SimHostXferKind kind, ui
             } else if ((kind == SimHostXferKind::S2D || kind == SimHostXferKind::Flush) && !matches_other_d2s) {
                 const double cpu_prep_ms =
                     (last_phase_ == SimPhaseKind::Prefill && bytes >= 4096u)
-                        ? (static_cast<double>(bytes) * profile_.hw.soc_host.host_cpu_prep_ns_per_byte * 1e-6)
+                        ? (static_cast<double>(bytes) * profile_.hw.host_for_chip(d).host_cpu_prep_ns_per_byte * 1e-6)
                         : 0.0;
                 const double base_ms = std::max({host_cpu_clock_ms_, dev_synced_clock_ms_[d],
                                                  dev_last_readback_ready_ms_[d]});
@@ -2057,23 +2074,25 @@ void SimTimingEngine::commit_sample(const LaunchTimingSample& sample_in) {
     const bool prev_synced_dev = dev_synced_since_launch_[first];
     for (size_t r = first; r < limit; ++r) dev_synced_since_launch_[r] = false;
 
+    const auto& host_dispatch = profile_.hw.host_for_chip(static_cast<uint32_t>(std::min<size_t>(first, 3u)));
     const double dyn_jit_ms =
         static_cast<double>(sample.dynamic_jit_bytes) *
-        profile_.hw.soc_host.host_dynamic_jit_ns_per_byte * 1e-6;
+        host_dispatch.host_dynamic_jit_ns_per_byte * 1e-6;
 
     // Flush any buffered synchronous pre-launch Host<->Device staging transfers onto the
     // consuming launch's true phase (Prefill vs Decode) right before it begins.
     for (size_t r = first; r < limit; ++r) {
         if (pending_prelaunch_xfers_[r].empty()) continue;
         double t_cur = std::max(dev_clock_ms_[r], dev_input_ready_ms_[r]);
+        const auto& host_r = profile_.hw.host_for_chip(static_cast<uint32_t>(std::min<size_t>(r, 3u)));
         for (const auto& px : pending_prelaunch_xfers_[r]) {
             double cpu_prep_ms = 0.0;
             if (sample.phase == SimPhaseKind::Prefill &&
                 (px.kind == SimHostXferKind::S2D || px.kind == SimHostXferKind::Flush) &&
                 px.bytes >= 4096u) {
                 const double rate = px.is_cpu_fallback_return
-                                        ? (profile_.hw.soc_host.host_cpu_prep_ns_per_byte * 0.25)
-                                        : profile_.hw.soc_host.host_cpu_prep_ns_per_byte;
+                                        ? (host_r.host_cpu_prep_ns_per_byte * 0.25)
+                                        : host_r.host_cpu_prep_ns_per_byte;
                 // Buffers > 24 MiB exceed the Cortex-A55 L2/TLB streaming footprint.
                 const double stream_mult = (px.bytes > 24ULL * 1024ULL * 1024ULL) ? 1.50 : 1.0;
                 cpu_prep_ms = static_cast<double>(px.bytes) * rate * stream_mult * 1e-6;
@@ -2787,8 +2806,9 @@ SimTimingSummary SimTimingEngine::summarize(uint64_t override_prefill_tokens,
             double cpu_prep_ms = 0.0;
             if (px.bytes >= 4096u) {
                 const double stream_mult = (px.bytes > 24ULL * 1024ULL * 1024ULL) ? 1.50 : 1.0;
+                const uint32_t pd = static_cast<uint32_t>(std::clamp(px.dev_id, 0, 3));
                 cpu_prep_ms = static_cast<double>(px.bytes) *
-                              profile_.hw.soc_host.host_cpu_prep_ns_per_byte * stream_mult * 1e-6;
+                              profile_.hw.host_for_chip(pd).host_cpu_prep_ns_per_byte * stream_mult * 1e-6;
             }
             pre_first_launch_pp_ms += px.xfer_ms + cpu_prep_ms;
         }

@@ -346,7 +346,8 @@ TEST_CASE(timing_tp_c2c0_sync_vs_async_and_host_staging) {
 
 TEST_CASE(timing_host_allreduce_charges_the_whole_payload_once) {
     constexpr size_t tile = DeviceLink::kAllReduceChunkElems * sizeof(uint16_t);
-    for (auto kind : {SimTopoKind::DualPcie, SimTopoKind::QuadPcieSw, SimTopoKind::QuadPcieCascade}) {
+    for (auto kind : {SimTopoKind::DualPcie, SimTopoKind::DualPcieSw,
+                      SimTopoKind::QuadPcieSw, SimTopoKind::QuadPcieCascade}) {
         const auto topo = build_topology_config(kind, SimMemTier::Mem32G, true);
         const auto prof = load_default_profile(kind, true);
         SimTimingEngine eng(prof, topo);
@@ -1226,6 +1227,250 @@ TEST_CASE(timing_unfused_audio_dispatch_and_tag12_vocab_filter) {
 
         const auto sum = eng.summarize();
         ASSERT_EQ(sum.decode_tokens, 1u);
+    }
+}
+
+TEST_CASE(timing_pcie_switch_c2c_9point_silicon_calibration) {
+    // Measured PCIe Gen4 x4 Switch (MPS=512B, MRRS=512B) hardware C2C steady-state anchors (us)
+    struct SwAnchor {
+        size_t bytes;
+        double sr_us;
+        double ar_us;
+    };
+    const SwAnchor anchors[] = {
+        {4ULL * 1024ULL,              2.55,    2.96},
+        {10ULL * 1024ULL,             3.71,    4.12},
+        {16ULL * 1024ULL,             4.81,    5.21},
+        {64ULL * 1024ULL,            12.42,   13.34},
+        {512ULL * 1024ULL,           87.68,   92.26},
+        {1ULL * 1024ULL * 1024ULL,  167.98,  173.64},
+        {2ULL * 1024ULL * 1024ULL,  329.81,  335.95},
+        {8ULL * 1024ULL * 1024ULL, 1302.08, 1309.46},
+        {16ULL * 1024ULL * 1024ULL,2598.43, 2605.44},
+    };
+    auto rel_err = [](double got, double ref) { return std::abs(got - ref) / ref; };
+
+    const auto k_dual_sw = parse_topo_kind("dual_pcie_sw");
+    const auto p_dual_sw = load_default_profile(k_dual_sw);
+    const auto p_quad_sw = load_default_profile(SimTopoKind::QuadPcieSw);
+    const auto p_dual_dir = load_default_profile(SimTopoKind::DualC2c);
+
+    // 1. Verify analytical InterconnectProfile curves on both dual_pcie_sw and quad_pcie_sw (< 2.0%)
+    for (const auto& a : anchors) {
+        const double d_sr_fn = p_dual_sw.hw.interconnect.estimate_c2c_sendrecv_us(a.bytes, true);
+        const double d_sr = p_dual_sw.hw.interconnect.estimate_c2c_p2p_us(a.bytes, 0u, 1u, 1u, true);
+        const double d_ar = p_dual_sw.hw.interconnect.estimate_c2c_allreduce_us(a.bytes, true);
+        const double q_sr_fn = p_quad_sw.hw.interconnect.estimate_c2c_sendrecv_us(a.bytes, true);
+        const double q_sr = p_quad_sw.hw.interconnect.estimate_c2c_p2p_us(a.bytes, 0u, 1u, 1u, true);
+        ASSERT_NEAR(d_sr_fn, d_sr, 1e-9);
+        ASSERT_NEAR(q_sr_fn, q_sr, 1e-9);
+        ASSERT_TRUE(rel_err(d_sr, a.sr_us) < 0.02);
+        ASSERT_TRUE(rel_err(d_ar, a.ar_us) < 0.02);
+        ASSERT_TRUE(rel_err(q_sr, a.sr_us) < 0.02);
+    }
+
+    // 1b. Verify record_interconnect_transfer on dual_pcie_sw uses calibrated Switch curves
+    {
+        SimTimingEngine e_dsw(p_dual_sw, build_topology_config(k_dual_sw));
+        const double t_sr_1m = e_dsw.record_interconnect_transfer(0, 1, 1ULL << 20, false, false, 1u) * 1e3;
+        const double t_ar_1m = e_dsw.record_interconnect_transfer(0, 1, 1ULL << 20, false, true, 1u) * 1e3;
+        ASSERT_TRUE(rel_err(t_sr_1m, 167.98) < 0.02);
+        ASSERT_TRUE(rel_err(t_ar_1m, 173.64) < 0.02);
+    }
+
+    // 2. Verify SimTimingEngine 2-rank CDMA path (dual_pcie_sw) matches all 9 anchors (< 2.0%)
+    //    and has zero switch_hop_overhead_us double-counting
+    SimTimingEngine eng_dual_sw(p_dual_sw, build_topology_config(k_dual_sw));
+    SimTimingEngine eng_dual_dir(p_dual_dir, build_topology_config(SimTopoKind::DualC2c));
+    auto sim_2rank_cdma_us = [](SimTimingEngine& eng, size_t bytes, bool is_reduce) {
+        SimDecodedCdma send{}, recv{};
+        send.kind = SimCdmaKind::Send;
+        send.send.src_data_format = DmaFormat::Bf16;
+        send.send.n_elems = static_cast<uint32_t>(bytes / 2u);
+        recv.kind = SimCdmaKind::Recv;
+        recv.recv.dst_data_format = DmaFormat::Bf16;
+        recv.recv.n_elems = static_cast<uint32_t>(bytes / 2u);
+        recv.recv.reduce_op = is_reduce ? CdmaReduceOp::Add : CdmaReduceOp::Nop;
+        const auto smp = eng.simulate_multi_chip_launch(2u, 4u, {{}, {}}, {{}, {}},
+                                                        {{send, recv}, {send, recv}});
+        ASSERT_TRUE(smp.valid);
+        return smp.interconnect_ms * 1e3;
+    };
+
+    for (const auto& a : anchors) {
+        const double got_sr = sim_2rank_cdma_us(eng_dual_sw, a.bytes, false);
+        const double got_ar = sim_2rank_cdma_us(eng_dual_sw, a.bytes, true);
+        ASSERT_TRUE(rel_err(got_sr, a.sr_us) < 0.02);
+        ASSERT_TRUE(rel_err(got_ar, a.ar_us) < 0.02);
+    }
+
+    // 3. Verify dual_pcie_sw vs dual_c2c physical deltas (+0.39~0.68 us small-pkt, ~96.7% 16 MiB BW)
+    const double sr4_diff  = sim_2rank_cdma_us(eng_dual_sw, 4096u, false) -
+                             sim_2rank_cdma_us(eng_dual_dir, 4096u, false);
+    const double ar4_diff  = sim_2rank_cdma_us(eng_dual_sw, 4096u, true) -
+                             sim_2rank_cdma_us(eng_dual_dir, 4096u, true);
+    const double sr16_diff = sim_2rank_cdma_us(eng_dual_sw, 16384u, false) -
+                             sim_2rank_cdma_us(eng_dual_dir, 16384u, false);
+    const double ar16_diff = sim_2rank_cdma_us(eng_dual_sw, 16384u, true) -
+                             sim_2rank_cdma_us(eng_dual_dir, 16384u, true);
+    ASSERT_NEAR(sr4_diff, 0.39, 0.02);
+    ASSERT_NEAR(ar4_diff, 0.59, 0.02);
+    ASSERT_NEAR(sr16_diff, 0.61, 0.02);
+    ASSERT_NEAR(ar16_diff, 0.68, 0.02);
+
+    const double bw_sw_16m  = (16.0 * 1024.0 * 1024.0) / (sim_2rank_cdma_us(eng_dual_sw, 16u << 20, false) * 1e3);
+    const double bw_dir_16m = (16.0 * 1024.0 * 1024.0) / (sim_2rank_cdma_us(eng_dual_dir, 16u << 20, false) * 1e3);
+    const double bw_ratio = bw_sw_16m / bw_dir_16m;
+    ASSERT_NEAR(bw_ratio, 0.967, 0.01);
+
+    // 4. Synchronized SCCL Launch+Sync RTT calibrated to ~250 us on dual_pcie_sw vs ~213.6 us dual_c2c
+    ASSERT_NEAR(p_dual_sw.fw_launch_us(4u, 0u, true), 250.0, 2.0);
+    ASSERT_TRUE(p_dual_sw.fw_launch_us(4u, 0u, true) > p_dual_dir.fw_launch_us(4u, 1u, true));
+}
+
+TEST_CASE(timing_dual_pcie_sw_scaling_and_quad_sw_report) {
+    const auto k_dual_sw = parse_topo_kind("dual_pcie_sw");
+    const auto p_ep = load_default_profile(SimTopoKind::SingleEp);
+    const auto p_dual_sw = load_default_profile(k_dual_sw);
+    const auto p_quad_sw = load_default_profile(SimTopoKind::QuadPcieSw);
+
+    // 1. Dual PCIe Switch Host-Staging vs C2C=1 vs ARM Dual PCIe Host-Staging physical ordering
+    const double sw_c2c_10k = p_dual_sw.hw.interconnect.estimate_c2c_allreduce_us(10240u, true);
+    const double sw_hs_10k  = p_dual_sw.hw.interconnect.estimate_host_allreduce_us(10240u, false);
+    ASSERT_TRUE(sw_c2c_10k < sw_hs_10k * 0.05);
+
+    const auto p_arm_pcie = load_default_profile(SimTopoKind::DualPcie, true);
+    const double sw_hs_2p5m  = p_dual_sw.hw.interconnect.estimate_host_allreduce_us(2621440u, false);
+    const double arm_hs_2p5m = p_arm_pcie.hw.interconnect.estimate_host_allreduce_us(2621440u, false);
+    // x86 PCIe Switch host reduction is significantly faster than ARM Cortex-A55 on multi-MiB AR
+    ASSERT_TRUE(sw_hs_2p5m < arm_hs_2p5m * 0.80);
+
+    // 2. Synthetic decode scaling (d=0 & d=1024 KV footprint): dual_pcie_sw C2C=1 > C2C=0 > single_ep
+    auto run_synth_decode = [](const SimHwProfile& prof, const SimTopologyConfig& topo,
+                               bool use_c2c, uint32_t n_layers, uint32_t hidden_bytes,
+                               double single_layer_ms, uint32_t kv_kb_per_layer) {
+        SimTimingEngine eng(prof, topo);
+        const uint32_t n_devs = static_cast<uint32_t>(topo.num_devices());
+        const double layer_compute_ms = (single_layer_ms + static_cast<double>(kv_kb_per_layer) * 0.00025) /
+                                        static_cast<double>(n_devs);
+        if (n_devs == 1u) {
+            eng.notify_device_launch(0);
+            LaunchTimingSample s{};
+            s.dev_id = 0; s.num_cores = 4u; s.chip_count = 1u;
+            s.phase = SimPhaseKind::Decode;
+            s.tiu_flops = 1000000000ULL; s.ddr_bytes = 256ULL << 20;
+            s.bdc_cmds = 64; s.gdma_cmds = 64;
+            s.tiu_ms = layer_compute_ms * n_layers * 0.55;
+            s.gdma_ms = layer_compute_ms * n_layers * 0.95;
+            s.fw_ms = prof.fw_launch_us(4u, 0u, false) * 1e-3;
+            s.total_ms = layer_compute_ms * n_layers + s.fw_ms;
+            s.writes_logits_tag = true; s.logits_write_bytes = 248144u * 2u;
+            eng.commit_sample(s);
+            eng.notify_device_sync(0);
+        } else if (use_c2c) {
+            for (uint32_t r = 0; r < n_devs; ++r) eng.notify_device_launch(static_cast<int>(r));
+            LaunchTimingSample s{};
+            s.dev_id = 0; s.num_cores = 4u; s.chip_count = n_devs; s.is_multi_chip = true;
+            s.phase = SimPhaseKind::Decode;
+            s.tiu_flops = 1000000000ULL; s.ddr_bytes = 256ULL << 20;
+            s.bdc_cmds = 64; s.gdma_cmds = 64; s.cdma_cmds = n_layers * 4u;
+            s.tiu_ms = layer_compute_ms * n_layers * 0.55;
+            s.gdma_ms = layer_compute_ms * n_layers * 0.95;
+            s.interconnect_ms = static_cast<double>(n_layers * 2u) *
+                                prof.hw.interconnect.estimate_c2c_allreduce_us(hidden_bytes, true) * 1e-3;
+            s.fw_ms = prof.fw_launch_us(4u, 0u, true) * 1e-3;
+            s.total_ms = layer_compute_ms * n_layers + s.interconnect_ms + s.fw_ms;
+            s.writes_logits_tag = true; s.logits_write_bytes = 248144u * 2u;
+            eng.commit_sample(s);
+            for (uint32_t r = 0; r < n_devs; ++r) eng.notify_device_sync(static_cast<int>(r));
+        } else {
+            // C2C=0 Host-staging: 2 launches + 2 HostStaging ARs per layer
+            for (uint32_t l = 0; l < n_layers * 2u; ++l) {
+                for (uint32_t r = 0; r < n_devs; ++r) eng.notify_device_launch(static_cast<int>(r));
+                for (uint32_t r = 0; r < n_devs; ++r) {
+                    LaunchTimingSample s{};
+                    s.dev_id = static_cast<int>(r); s.num_cores = 4u; s.chip_count = 1u;
+                    s.phase = SimPhaseKind::Decode;
+                    s.tiu_flops = 30000000ULL; s.ddr_bytes = 8ULL << 20;
+                    s.bdc_cmds = 16; s.gdma_cmds = 16;
+                    s.tiu_ms = layer_compute_ms * 0.28;
+                    s.gdma_ms = layer_compute_ms * 0.48;
+                    s.fw_ms = prof.fw_launch_us(4u, r, false) * 1e-3;
+                    s.total_ms = layer_compute_ms * 0.50 + s.fw_ms;
+                    if (l + 1u == n_layers * 2u) {
+                        s.writes_logits_tag = true;
+                        s.logits_write_bytes = 248144u;
+                    }
+                    eng.commit_sample(s);
+                }
+                for (uint32_t r = 0; r < n_devs; ++r) eng.notify_device_sync(static_cast<int>(r));
+                for (uint32_t r = 0; r < n_devs; ++r)
+                    eng.observe_host_transfer(static_cast<int>(r), SimHostXferKind::D2S, hidden_bytes, true);
+                for (uint32_t r = 0; r < n_devs; ++r)
+                    eng.observe_host_transfer(static_cast<int>(r), SimHostXferKind::S2D, hidden_bytes, true);
+            }
+        }
+        return eng.summarize();
+    };
+
+    // 2a. 64-layer 27B-scale workload (d=0 & d=1024): C2C=1 ~1.97x single_ep, C2C=0 ~1.1x single_ep
+    for (uint32_t kv_kb : {0u, 1024u}) {
+        const auto s_ep = run_synth_decode(p_ep, build_topology_config(SimTopoKind::SingleEp),
+                                           false, 64u, 10240u, 2.64, kv_kb);
+        const auto s_c2c1 = run_synth_decode(p_dual_sw, build_topology_config(k_dual_sw),
+                                             true, 64u, 10240u, 2.64, kv_kb);
+        const auto s_c2c0 = run_synth_decode(p_dual_sw, build_topology_config(k_dual_sw),
+                                             false, 64u, 10240u, 2.64, kv_kb);
+        const double speedup_c2c1 = s_c2c1.predicted_decode_tps / s_ep.predicted_decode_tps;
+        const double speedup_c2c0 = s_c2c0.predicted_decode_tps / s_ep.predicted_decode_tps;
+        ASSERT_TRUE(speedup_c2c1 > 1.90 && speedup_c2c1 < 2.02);
+        ASSERT_TRUE(speedup_c2c0 > 1.05 && speedup_c2c0 < 1.25);
+        ASSERT_TRUE(s_c2c1.predicted_decode_tps > s_c2c0.predicted_decode_tps * 1.60);
+    }
+
+    // 2b. 32-layer 9B-scale workload (8 KiB AR): C2C=1 beats C2C=0 by ~2.0x-2.3x
+    {
+        const auto s9_c2c1 = run_synth_decode(p_dual_sw, build_topology_config(k_dual_sw),
+                                              true, 32u, 8192u, 1.72, 0u);
+        const auto s9_c2c0 = run_synth_decode(p_dual_sw, build_topology_config(k_dual_sw),
+                                              false, 32u, 8192u, 1.72, 0u);
+        const double ratio_9b = s9_c2c1.predicted_decode_tps / s9_c2c0.predicted_decode_tps;
+        ASSERT_TRUE(ratio_9b > 1.95 && ratio_9b < 2.35);
+    }
+
+    // 3. Quad PCIe Switch monotonicity across calibrated Switch curve + JSON & bilingual reports
+    const size_t q_sizes[] = {4096u, 16384u, 65536u, 524288u, 2097152u, 8388608u};
+    double prev_q_ar = 0.0;
+    for (size_t b : q_sizes) {
+        const double cur = p_quad_sw.hw.interconnect.estimate_c2c_allreduce_us(b, true);
+        ASSERT_TRUE(cur > prev_q_ar);
+        prev_q_ar = cur;
+    }
+    // 4-chip Switch Butterfly @ 16 KiB = exactly 2 x c2c_sw_ar_pp_us(16 KiB) = 10.42 us
+    ASSERT_NEAR(p_quad_sw.hw.interconnect.estimate_c2c_allreduce_us(16384u, true), 2.0 * 5.21, 0.01);
+    // 4-chip Switch Ring @ 2 MiB = 3 x (ar(512 KiB) + sr(512 KiB)) = 3 x (92.26 + 87.68) = 539.82 us
+    ASSERT_NEAR(p_quad_sw.hw.interconnect.estimate_c2c_allreduce_us(2097152u, true),
+                3.0 * (92.26 + 87.68), 0.05);
+
+    // JSON round-trip & zh/en reports for dual_pcie_sw and quad_pcie_sw
+    for (SimTopoKind tk : {k_dual_sw, SimTopoKind::QuadPcieSw}) {
+        SimTimingSummary sum{};
+        sum.topo = tk;
+        sum.exec_mode = SimExecMode::TimingOnly;
+        sum.total_launches = 4;
+        sum.prefill_tokens = 512;
+        sum.decode_tokens = 128;
+        sum.predicted_prefill_tps = 706.43;
+        sum.predicted_decode_tps = 11.58;
+        const std::string js = SimTimingEngine::to_json(sum);
+        SimTimingSummary parsed{};
+        std::string err;
+        ASSERT_TRUE(SimTimingEngine::from_json(js, parsed, &err));
+        ASSERT_TRUE(parsed.topo == tk);
+        const std::string zh = SimTimingEngine::format_report(parsed, "zh");
+        const std::string en = SimTimingEngine::format_report(parsed, "en");
+        ASSERT_TRUE(zh.find(topo_name(tk)) != std::string::npos);
+        ASSERT_TRUE(en.find(topo_name(tk)) != std::string::npos);
     }
 }
 

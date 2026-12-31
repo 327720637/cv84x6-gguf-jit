@@ -313,7 +313,7 @@ run_c1_topo_probe() {
 for ut in test_sim_topologies test_sim_isa test_sim_timing test_sim_e2e_bmlib test_sim_cuda_parity; do
     submit_case "C1" "ut:${ut}" run_c1_ut "${ut}"
 done
-for topo in single_soc single_ep dual_c2c dual_pcie quad_pcie_sw quad_pcie_cascade; do
+for topo in single_soc single_ep dual_c2c dual_pcie dual_pcie_sw quad_pcie_sw quad_pcie_cascade; do
     submit_case "C1" "probe:${topo}" run_c1_topo_probe "${topo}"
 done
 
@@ -419,7 +419,7 @@ if d.get("cuda_active") is not False:
 cdma = d["counters"]["cdma_cmds"]
 want_cdma = (
     "CV84X6_PP_C2C=1" in extra or
-    (parallel == "tp" and topo in ("dual_c2c", "quad_pcie_sw", "quad_pcie_cascade")
+    (parallel == "tp" and topo in ("dual_c2c", "dual_pcie_sw", "quad_pcie_sw", "quad_pcie_cascade")
      and "CV84X6_C2C_ALLREDUCE=0" not in extra
      and "CV84X6_FORCE_HOST_XFER=1" not in extra)
 )
@@ -477,6 +477,7 @@ if [[ "${TIER}" == "fast" ]]; then
     for arch in dense_gqa_4l uneven_vocab_moe_4l; do
         submit_case "C3" "${arch}:single_ep"      run_c3_compare "${arch}" single_ep "" 0 std
         submit_case "C3" "${arch}:tp2_c2c1"       run_c3_compare "${arch}" dual_c2c tp 0 std CV84X6_C2C_ALLREDUCE=1
+        submit_case "C3" "${arch}:tp2_sw_c2c1"    run_c3_compare "${arch}" dual_pcie_sw tp 0 std CV84X6_C2C_ALLREDUCE=1
         submit_case "C3" "${arch}:tp4_sw_poison"  run_c3_compare "${arch}" quad_pcie_sw tp 1 std CV84X6_C2C_ALLREDUCE=1
         submit_case "C3" "${arch}:pp4_sw_split"   run_c3_compare "${arch}" quad_pcie_sw pp 1 split
     done
@@ -485,6 +486,8 @@ else
         submit_case "C3" "${arch}:single_ep"       run_c3_compare "${arch}" single_ep "" 0 std
         submit_case "C3" "${arch}:tp2_c2c1"        run_c3_compare "${arch}" dual_c2c tp 0 std CV84X6_C2C_ALLREDUCE=1
         submit_case "C3" "${arch}:tp2_c2c0"        run_c3_compare "${arch}" dual_c2c tp 0 std CV84X6_C2C_ALLREDUCE=0
+        submit_case "C3" "${arch}:tp2_sw_c2c1"     run_c3_compare "${arch}" dual_pcie_sw tp 0 std CV84X6_C2C_ALLREDUCE=1
+        submit_case "C3" "${arch}:tp2_sw_c2c0"     run_c3_compare "${arch}" dual_pcie_sw tp 0 std CV84X6_C2C_ALLREDUCE=0
         submit_case "C3" "${arch}:tp2_pcie_host"   run_c3_compare "${arch}" dual_pcie tp 0 std CV84X6_FORCE_HOST_XFER=1
         submit_case "C3" "${arch}:pp2_async"       run_c3_compare "${arch}" dual_c2c pp 0 std
         submit_case "C3" "${arch}:pp2_sync"        run_c3_compare "${arch}" dual_c2c pp 0 std CV84X6_NO_PP_ASYNC=1
@@ -700,6 +703,7 @@ PY
 for arch in dense_gqa_4l uneven_vocab_moe_4l uneven_vocab_timing_4l; do
     submit_case "C6" "timing:${arch}:1c_soc"   run_c6_timing_case "${arch}" 1c_soc   single_soc ""
     submit_case "C6" "timing:${arch}:tp2_c2c1" run_c6_timing_case "${arch}" tp2_c2c1 dual_c2c tp
+    submit_case "C6" "timing:${arch}:tp2_sw"   run_c6_timing_case "${arch}" tp2_sw   dual_pcie_sw tp
     submit_case "C6" "timing:${arch}:tp4_sw"   run_c6_timing_case "${arch}" tp4_sw   quad_pcie_sw tp
     submit_case "C6" "timing:${arch}:tp4_cas"  run_c6_timing_case "${arch}" tp4_cas  quad_pcie_cascade tp
     submit_case "C6" "timing:${arch}:pp4_sw"   run_c6_timing_case "${arch}" pp4_sw   quad_pcie_sw pp

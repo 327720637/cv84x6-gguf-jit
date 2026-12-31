@@ -255,6 +255,95 @@ TEST_CASE(e2e_dual_c2c_hardware_cdma_allreduce) {
     }
 }
 
+TEST_CASE(e2e_dual_pcie_sw_hardware_cdma_and_host_staging) {
+    reset_sim("dual_pcie_sw", "full_cpu", "1");
+
+    BareRuntime rt0(0);
+    BareRuntime rt1(1);
+    ASSERT_TRUE(rt0.device_mode() == DeviceMode::PcieEp);
+    ASSERT_TRUE(rt1.device_mode() == DeviceMode::PcieEp);
+
+    MultiDeviceGroup grp({&rt0, &rt1}, /*force_host_xfer=*/false);
+    ASSERT_TRUE(grp.c2c_allreduce_ready());
+    ASSERT_EQ(grp.c2c_status().port_0_to_1, 0);
+    ASSERT_EQ(grp.c2c_status().port_1_to_0, 1);
+
+    constexpr uint32_t N = 2048;
+    std::vector<uint16_t> in0(N), in1(N), out0(N, 0), out1(N, 0);
+    for (uint32_t i = 0; i < N; ++i) {
+        in0[i] = f32_to_bf16(static_cast<float>(i % 11) * 0.25f);
+        in1[i] = f32_to_bf16(static_cast<float>((i + 3) % 9) * 0.5f);
+    }
+
+    IonBuffer d0 = rt0.alloc_ion(N * 2);
+    IonBuffer d1 = rt1.alloc_ion(N * 2);
+    d0.upload(in0.data(), N * 2);
+    d1.upload(in1.data(), N * 2);
+
+    // 1. Hardware C2C AllReduce through 2-chip PCIe Switch
+    MultiCoreCmdBuffer cmd0(kCoreNum, 0u), cmd1(kCoreNum, 0u);
+    uint16_t msg0 = 0, msg1 = 0;
+    uint32_t seq0 = 0, seq1 = 0;
+    emit_c2c_allreduce_bf16_2chip(cmd0, 4u, 0ULL, 0ULL, N, msg0, seq0);
+    emit_c2c_allreduce_bf16_2chip(cmd1, 4u, 0ULL, 0ULL, N, msg1, seq1);
+    cmd0.finalize();
+    cmd1.finalize();
+
+    auto up0 = rt0.upload_cmd_buffer(cmd0);
+    auto up1 = rt1.upload_cmd_buffer(cmd1);
+    IonBuffer cdma0 = rt0.alloc_ion(cmd0.cdma().size());
+    IonBuffer cdma1 = rt1.alloc_ion(cmd1.cdma().size());
+    cdma0.upload(cmd0.cdma().data(), cmd0.cdma().size());
+    cdma1.upload(cmd1.cdma().data(), cmd1.cdma().size());
+
+    MultiFullnetRequest req0, req1;
+    up0.fill_request(req0);
+    up1.fill_request(req1);
+    req0.inputs.push_back({d0.device_addr(), make_tagged_addr(4u, 0), N * 2});
+    req1.inputs.push_back({d1.device_addr(), make_tagged_addr(4u, 0), N * 2});
+    req0.sccl = ScclInitInfo{2u, 0u, 0u, 0u};
+    req1.sccl = ScclInitInfo{2u, 1u, 0u, 0u};
+    req0.cdma_cmd_addrs[0] = cdma0.device_addr();
+    req0.cdma_cmd_nums[0] = cmd0.cdma().cmd_count();
+    req1.cdma_cmd_addrs[0] = cdma1.device_addr();
+    req1.cdma_cmd_nums[0] = cmd1.cdma().cmd_count();
+
+    grp.parallel_run([&](size_t r) {
+        if (r == 0) rt0.launch_sync(req0);
+        else rt1.launch_sync(req1);
+    });
+
+    d0.download(out0.data(), N * 2);
+    d1.download(out1.data(), N * 2);
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint16_t exp = f32_to_bf16(bf16_to_f32(in0[i]) + bf16_to_f32(in1[i]));
+        ASSERT_EQ(out0[i], exp);
+        ASSERT_EQ(out1[i], exp);
+    }
+
+    // 2. HostStaging (C2C=0) AllReduce on 2x pure EP PCIe Switch (no mmap)
+    d0.upload(in0.data(), N * 2);
+    d1.upload(in1.data(), N * 2);
+    IonBuffer* bufs[2] = {&d0, &d1};
+    size_t offs[2] = {0, 0};
+    const auto path = grp.link().allreduce_bf16_sum(bufs, offs, 2u, N);
+    ASSERT_TRUE(path == TransferPath::HostStaging);
+    d0.download(out0.data(), N * 2);
+    for (uint32_t i = 0; i < N; ++i) {
+        const uint16_t exp = f32_to_bf16(bf16_to_f32(in0[i]) + bf16_to_f32(in1[i]));
+        ASSERT_EQ(out0[i], exp);
+    }
+
+    // 3. Report JSON preserves topology="dual_pcie_sw" and non-zero CDMA counter
+    char jbuf[8192] = {};
+    ASSERT_TRUE(cv84x6_sim_get_report_json(jbuf, sizeof(jbuf)) > 100u);
+    SimTimingSummary sum{};
+    std::string perr;
+    ASSERT_TRUE(SimTimingEngine::from_json(jbuf, sum, &perr));
+    ASSERT_TRUE(sum.topo == SimTopoKind::DualPcieSw);
+    ASSERT_TRUE(sum.total_cdma_cmds > 0u);
+}
+
 TEST_CASE(e2e_quad_pcie_sw_and_cascade_device_link_and_timing_only) {
     for (const char* topo : {"quad_pcie_sw", "quad_pcie_cascade"}) {
         reset_sim(topo, "timing_only", "0");

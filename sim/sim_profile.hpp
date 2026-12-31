@@ -20,6 +20,7 @@ enum class SimTopoKind : uint8_t {
     DualPcie = 3,        // 2x chips without C2C (PCIe HostStaging / DirectMmapDma)
     QuadPcieSw = 4,      // 4x PCIe Gen4 EP behind 1-hop star PCIe Switch
     QuadPcieCascade = 5, // 4x PCIe EP daisy-chain cascade (0 <-> 1 <-> 2 <-> 3)
+    DualPcieSw = 6,      // 2x PCIe Gen4 x4 EP behind 1-hop PCIe Switch
 };
 
 inline HwTopologyKind to_hw_topology_kind(SimTopoKind k) noexcept {
@@ -28,6 +29,7 @@ inline HwTopologyKind to_hw_topology_kind(SimTopoKind k) noexcept {
         case SimTopoKind::SingleEp:        return HwTopologyKind::SingleEp;
         case SimTopoKind::DualC2c:         return HwTopologyKind::DualC2c;
         case SimTopoKind::DualPcie:        return HwTopologyKind::DualPcie;
+        case SimTopoKind::DualPcieSw:      return HwTopologyKind::DualPcieSw;
         case SimTopoKind::QuadPcieSw:      return HwTopologyKind::QuadPcieSw;
         case SimTopoKind::QuadPcieCascade: return HwTopologyKind::QuadPcieCascade;
     }
@@ -64,6 +66,7 @@ inline const char* topo_name(SimTopoKind k) noexcept {
         case SimTopoKind::SingleEp:        return "single_ep";
         case SimTopoKind::DualC2c:         return "dual_c2c";
         case SimTopoKind::DualPcie:        return "dual_pcie";
+        case SimTopoKind::DualPcieSw:      return "dual_pcie_sw";
         case SimTopoKind::QuadPcieSw:      return "quad_pcie_sw";
         case SimTopoKind::QuadPcieCascade: return "quad_pcie_cascade";
     }
@@ -100,6 +103,9 @@ inline SimTopoKind parse_topo_kind(const std::string& raw) {
     if (s == "single_ep" || s == "ep" || s == "1c_ep") return SimTopoKind::SingleEp;
     if (s == "dual_c2c" || s == "2c_c2c" || s == "c2c") return SimTopoKind::DualC2c;
     if (s == "dual_pcie" || s == "2c_pcie") return SimTopoKind::DualPcie;
+    if (s == "dual_pcie_sw" || s == "2c_pcie_sw" || s == "dual_sw" || s == "pcie_sw_2") {
+        return SimTopoKind::DualPcieSw;
+    }
     if (s == "quad_pcie_sw" || s == "4c_pcie_sw" || s == "quad_sw") return SimTopoKind::QuadPcieSw;
     if (s == "quad_pcie_cascade" || s == "4c_pcie_cascade" || s == "quad_cascade") {
         return SimTopoKind::QuadPcieCascade;
@@ -216,9 +222,9 @@ struct SimHwProfile {
     double pcie_host_bw_gbps = 2.20;
     double pcie_host_lat_us = 31.94;
     double host_bf16_reduce_gbps = 2.95;
-    double pcie_sw_ep_bw_gbps = 6.68;
+    double pcie_sw_ep_bw_gbps = 6.46;
     double pcie_sw_fabric_bw_gbps = 12.8;
-    double pcie_sw_hop_lat_us = 0.15;
+    double pcie_sw_hop_lat_us = 0.55;
     double pcie_cascade_link_bw_gbps = 6.64;
     double pcie_cascade_hop_lat_us = 1.90;
 
@@ -258,9 +264,10 @@ struct SimHwProfile {
         host_per_layer_us = host0.host_graph_dispatch_us_per_layer;
         host_bf16_reduce_gbps = host0.host_bf16_add_rw_gbs;
 
-        c2c_bw_gbps = hw.interconnect.c2c_bidir_ar_peak_gbs;
+        c2c_bw_gbps = hw.interconnect.is_switch_topology ? hw.interconnect.c2c_sw_bidir_ar_peak_gbs
+                                                         : hw.interconnect.c2c_bidir_ar_peak_gbs;
         c2c_lat_us = hw.interconnect.c2c_hop_fixed_lat_us;
-        pcie_sw_ep_bw_gbps = hw.interconnect.switch_per_ep_p2p_gbs;
+        pcie_sw_ep_bw_gbps = hw.interconnect.c2c_sw_uni_peak_gbs;
         pcie_sw_fabric_bw_gbps = hw.interconnect.rc_shared_host_bw_gbs;
         pcie_sw_hop_lat_us = hw.interconnect.switch_hop_overhead_us;
         pcie_cascade_link_bw_gbps = hw.interconnect.cascade_link_bw_gbs;
