@@ -103,6 +103,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                 hist_ok[r] = 0u;
                 return;
             }
+            bool shadow_zeroed = false;
             {
                 std::lock_guard<std::mutex> lk(st.graph.rec_buf->mu);
                 if (sc.opt_mmap_ion && !st.graph.rec_buf->ion.is_mapped()) {
@@ -113,6 +114,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                     st.graph.rec_buf->gdn_conv4_shadow = st.rt->alloc_ion(total_conv4);
                     if (sc.opt_mmap_ion) st.graph.rec_buf->gdn_conv4_shadow.map();
                     st.graph.rec_buf->gdn_conv4_shadow.zero();
+                    shadow_zeroed = true;
                 } else if (sc.opt_mmap_ion && !st.graph.rec_buf->gdn_conv4_shadow.is_mapped()) {
                     st.graph.rec_buf->gdn_conv4_shadow.map();
                 }
@@ -160,6 +162,7 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         st.graph.rec_buf->ple_conv_shadow = st.rt->alloc_ion(total_ple);
                         if (sc.opt_mmap_ion) st.graph.rec_buf->ple_conv_shadow.map();
                         st.graph.rec_buf->ple_conv_shadow.zero();
+                        shadow_zeroed = true;
                     }
                     h.ple_conv_base = st.graph.rec_buf->ple_conv_shadow.device_addr();
                     const uint64_t p_boff = st.graph.rec_buf->offset_of(st.graph.first_ple->ple.ple_conv_states_all);
@@ -176,6 +179,9 @@ ggml_status execute_tp_hc(BackendContext& ctx,
                         st.graph.rec_buf->ple_conv_layouts[p_boff] = pcl;
                     }
                 }
+            }
+            if (shadow_zeroed) {
+                st.rt->sync_all();
             }
             if (!sync_recurrent_states(sc, *st.rt, *st.graph.rec_buf, rg, *st.graph.first_gdn, gdn_n_rows,
                                        h.gdn_conv4_slot_bytes, false, h.ple_conv_slot_bytes)) {

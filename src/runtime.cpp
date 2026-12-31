@@ -75,7 +75,93 @@ uint32_t resolve_env_heap_mask_or_zero() {
     return env_mask.has_value() ? *env_mask : 0u;
 }
 
+// On unmapped PCIe devices, every standalone bm_malloc_device_byte*_u64 creates a
+// kernel dma-buf file descriptor in the calling process. Sub-allocating small buffers
+// (<= 4 MiB) out of 32 MiB slab chunks prevents fd exhaustion (EMFILE) on large
+// multi-layer models without introducing any extra libbmlib symbols.
+constexpr size_t kIonSlabMaxAllocBytes = 4ULL * 1024ULL * 1024ULL;
+constexpr size_t kIonSlabChunkBytes = 32ULL * 1024ULL * 1024ULL;
+
+bm_status_t alloc_raw_ion(bm_handle_t handle,
+                          uint32_t total_heaps,
+                          uint32_t ion_heap_mask,
+                          bool explicit_heap_mask,
+                          size_t alloc_sz,
+                          uint32_t heap_mask,
+                          bm_device_mem_u64_t& out_mem,
+                          int& out_heap) {
+    out_mem = bm_device_mem_u64_t{};
+    out_heap = 0;
+    bm_status_t st = BM_ERR_FAILURE;
+
+    // Single-heap devices without an explicit override keep the legacy direct call.
+    const bool use_legacy_single = !explicit_heap_mask && total_heaps <= 1u &&
+                                   (heap_mask == 0u || heap_mask == 1u);
+    if (use_legacy_single) {
+        st = bm_malloc_device_byte_u64(handle, &out_mem,
+                                       static_cast<unsigned long long>(alloc_sz));
+        out_heap = 0;
+        return st;
+    }
+
+    const uint32_t valid_mask = (total_heaps >= 31u) ? 0x7FFFFFFFu : ((1u << total_heaps) - 1u);
+    const uint32_t eff_mask = (heap_mask == 0u ? ion_heap_mask : heap_mask) & valid_mask;
+    if (eff_mask == 0u) {
+        throw std::invalid_argument("alloc_ion_with_mask: empty effective heap mask");
+    }
+
+    // Prefer lower heap IDs first (heap 0 = TPU) and transparently overflow to higher heaps (heap 1 = VPP).
+    // When multiple heaps are active, pre-check available bytes so full heaps do not spam bmlib errors.
+    uint32_t skipped_mask = 0u;
+    for (uint32_t hid = 0; hid < total_heaps; ++hid) {
+        if ((eff_mask & (1u << hid)) == 0u) continue;
+        if (total_heaps >= 2u && (eff_mask & ~(1u << hid)) != 0u) {
+            bm_heap_stat_byte_t hst{};
+            const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(handle, &hst, hid);
+            if ((qst == BM_SUCCESS || (hst.mem_total > 0 && hst.mem_avail <= hst.mem_total)) &&
+                hst.mem_total > 0 && static_cast<size_t>(hst.mem_avail) < alloc_sz) {
+                skipped_mask |= (1u << hid);
+                continue;
+            }
+        }
+        st = bm_malloc_device_byte_heap_mask_u64(
+            handle, &out_mem, static_cast<int>(1u << hid),
+            static_cast<unsigned long long>(alloc_sz));
+        if (st == BM_SUCCESS) {
+            out_heap = static_cast<int>(hid);
+            return st;
+        }
+    }
+    if (st != BM_SUCCESS && skipped_mask != 0u) {
+        for (uint32_t hid = 0; hid < total_heaps; ++hid) {
+            if ((skipped_mask & (1u << hid)) == 0u) continue;
+            st = bm_malloc_device_byte_heap_mask_u64(
+                handle, &out_mem, static_cast<int>(1u << hid),
+                static_cast<unsigned long long>(alloc_sz));
+            if (st == BM_SUCCESS) {
+                out_heap = static_cast<int>(hid);
+                return st;
+            }
+        }
+    }
+    return st;
+}
+
 } // namespace
+
+struct IonSlabRange {
+    size_t offset = 0;
+    size_t size = 0;
+};
+
+struct IonSlabChunk {
+    bm_device_mem_u64_t mem{};
+    uint64_t base_addr = 0;
+    size_t capacity = 0;
+    size_t used_bytes = 0;
+    int heap_id = 0;
+    std::vector<IonSlabRange> free_ranges;
+};
 
 // Acquired before warmup. Constructor unwinding destroys its local buffers
 // first, and the final IonBuffer retains this owner until after unmap/free.
@@ -85,8 +171,11 @@ struct RuntimeDevice {
     int dev_id = 0;
     int sync_core_start = 0;
     bool supports_mmap = true;
+    bool slab_pool_ready = false;
     std::atomic<uint32_t> inflight{0};
     std::mutex submit_mu;
+    std::mutex slab_mu;
+    std::vector<std::shared_ptr<IonSlabChunk>> slab_chunks;
 
     void sync_if_inflight_noexcept() noexcept {
         if (inflight.load(std::memory_order_acquire) == 0u) return;
@@ -98,8 +187,79 @@ struct RuntimeDevice {
         inflight.store(0u, std::memory_order_release);
     }
 
+    void release_slab_slice(const std::shared_ptr<IonSlabChunk>& chunk,
+                            size_t offset,
+                            size_t bytes) noexcept {
+        if (!chunk || bytes == 0) return;
+        bm_device_mem_u64_t mem_to_free{};
+        bool should_free = false;
+        {
+            std::lock_guard<std::mutex> lk(slab_mu);
+            auto& ranges = chunk->free_ranges;
+            auto it = std::lower_bound(
+                ranges.begin(), ranges.end(), offset,
+                [](const IonSlabRange& r, size_t off) { return r.offset < off; });
+            it = ranges.insert(it, IonSlabRange{offset, bytes});
+
+            // Coalesce with next neighbor
+            auto next = it + 1;
+            if (next != ranges.end() && it->offset + it->size == next->offset) {
+                it->size += next->size;
+                ranges.erase(next);
+            }
+            // Coalesce with previous neighbor
+            if (it != ranges.begin()) {
+                auto prev = it - 1;
+                if (prev->offset + prev->size == it->offset) {
+                    prev->size += it->size;
+                    ranges.erase(it);
+                }
+            }
+
+            if (chunk->used_bytes >= bytes) {
+                chunk->used_bytes -= bytes;
+            } else {
+                chunk->used_bytes = 0;
+            }
+
+            if (chunk->used_bytes == 0 && chunk->capacity > 0) {
+                mem_to_free = chunk->mem;
+                chunk->capacity = 0;
+                chunk->free_ranges.clear();
+                should_free = true;
+                slab_chunks.erase(
+                    std::remove_if(slab_chunks.begin(), slab_chunks.end(),
+                                   [&](const std::shared_ptr<IonSlabChunk>& c) {
+                                       return c.get() == chunk.get();
+                                   }),
+                    slab_chunks.end());
+            }
+        }
+        if (should_free && handle) {
+            bm_free_device_u64(handle, mem_to_free);
+        }
+    }
+
     ~RuntimeDevice() {
         sync_if_inflight_noexcept();
+        {
+            std::vector<bm_device_mem_u64_t> leftover;
+            {
+                std::lock_guard<std::mutex> lk(slab_mu);
+                for (auto& c : slab_chunks) {
+                    if (c && c->capacity > 0) {
+                        leftover.push_back(c->mem);
+                        c->capacity = 0;
+                    }
+                }
+                slab_chunks.clear();
+            }
+            if (handle) {
+                for (const auto& mem : leftover) {
+                    bm_free_device_u64(handle, mem);
+                }
+            }
+        }
         // Only release the module reference. Firmware must stay resident.
         if (module) tpu_kernel_free_module(handle, module);
         if (handle) bm_dev_free(handle);
@@ -184,9 +344,11 @@ IonBuffer::~IonBuffer() {
 }
 
 IonBuffer::IonBuffer(IonBuffer&& other) noexcept
-    : device_(std::move(other.device_)), dev_addr_(other.dev_addr_), size_(other.size_),
+    : device_(std::move(other.device_)), slab_chunk_(std::move(other.slab_chunk_)),
+      slab_offset_(other.slab_offset_), dev_addr_(other.dev_addr_), size_(other.size_),
       heap_id_(other.heap_id_), mapped_ptr_(other.mapped_ptr_) {
     std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
+    other.slab_offset_ = 0;
     other.dev_addr_ = 0;
     other.size_ = 0;
     other.heap_id_ = 0;
@@ -198,11 +360,14 @@ IonBuffer& IonBuffer::operator=(IonBuffer&& other) noexcept {
     if (this != &other) {
         release();
         device_ = std::move(other.device_);
+        slab_chunk_ = std::move(other.slab_chunk_);
+        slab_offset_ = other.slab_offset_;
         dev_addr_ = other.dev_addr_;
         size_ = other.size_;
         heap_id_ = other.heap_id_;
         mapped_ptr_ = other.mapped_ptr_;
         std::memcpy(mem_storage_, other.mem_storage_, sizeof(mem_storage_));
+        other.slab_offset_ = 0;
         other.dev_addr_ = 0;
         other.size_ = 0;
         other.heap_id_ = 0;
@@ -220,8 +385,14 @@ void IonBuffer::release() {
     }
     unmap();
     if (device_ && size_ > 0) {
-        bm_free_device_u64(device_->handle, as_bm_mem(mem_storage_));
+        if (slab_chunk_) {
+            device_->release_slab_slice(slab_chunk_, slab_offset_, size_);
+        } else {
+            bm_free_device_u64(device_->handle, as_bm_mem(mem_storage_));
+        }
     }
+    slab_chunk_.reset();
+    slab_offset_ = 0;
     device_.reset();
     dev_addr_ = 0;
     size_ = 0;
@@ -240,7 +411,7 @@ bool IonBuffer::supports_mmap() const noexcept {
 
 void* IonBuffer::map() {
     if (!valid()) return nullptr;
-    if (!device_->supports_mmap) return nullptr;
+    if (!device_->supports_mmap || slab_chunk_ != nullptr) return nullptr;
     if (mapped_ptr_ != nullptr) return mapped_ptr_;
     unsigned long long vaddr = 0;
     bm_device_mem_u64_t mem = as_bm_mem(mem_storage_);
@@ -308,7 +479,7 @@ void IonBuffer::upload(const void* src, size_t bytes, size_t dst_offset) {
     bm_status_t st = bm_memcpy_s2d_partial_offset_u64(
         device_->handle, as_bm_mem(mem_storage_),
         const_cast<void*>(src), static_cast<unsigned long long>(bytes),
-        static_cast<unsigned long long>(dst_offset));
+        static_cast<unsigned long long>(slab_offset_ + dst_offset));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_memcpy_s2d_partial_offset_u64 failed: status=" + std::to_string(st));
     }
@@ -327,7 +498,8 @@ void IonBuffer::download(void* dst, size_t bytes, size_t src_offset) const {
     }
     bm_status_t st = bm_memcpy_d2s_partial_offset_u64(
         device_->handle, dst, as_bm_mem(mem_storage_),
-        static_cast<unsigned long long>(bytes), static_cast<unsigned long long>(src_offset));
+        static_cast<unsigned long long>(bytes),
+        static_cast<unsigned long long>(slab_offset_ + src_offset));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_memcpy_d2s_partial_offset_u64 failed: status=" + std::to_string(st));
     }
@@ -341,8 +513,8 @@ void IonBuffer::copy_from(const IonBuffer& src, size_t dst_offset, size_t src_of
     if (bytes == 0) return;
     bm_status_t st = bm_memcpy_d2d_byte_u64(
         device_->handle,
-        as_bm_mem(mem_storage_), static_cast<unsigned long long>(dst_offset),
-        as_bm_mem(src.mem_storage_), static_cast<unsigned long long>(src_offset),
+        as_bm_mem(mem_storage_), static_cast<unsigned long long>(slab_offset_ + dst_offset),
+        as_bm_mem(src.mem_storage_), static_cast<unsigned long long>(src.slab_offset_ + src_offset),
         static_cast<unsigned long long>(bytes));
     if (st != BM_SUCCESS) {
         throw std::runtime_error("bm_memcpy_d2d_byte_u64 failed: status=" + std::to_string(st));
@@ -361,6 +533,9 @@ void IonBuffer::zero_range(size_t offset, size_t bytes) {
     if (offset > size_ || bytes > size_ - offset) {
         throw std::out_of_range("IonBuffer::zero_range exceeds allocated ION size");
     }
+    // Drain in-flight NPU work before zeroing so device/CPU memset cannot race with
+    // queued asynchronous launches accessing this ION buffer.
+    device_->sync_if_inflight_noexcept();
     if (mapped_ptr_ != nullptr && bytes <= 64ULL * 1024ULL * 1024ULL) {
         std::memset(static_cast<uint8_t*>(mapped_ptr_) + offset, 0, bytes);
         flush(offset, bytes);
@@ -524,6 +699,7 @@ BareRuntime::BareRuntime(int dev_id, const std::string& fw_path, const CoreTopol
         throw std::runtime_error("tpu_kernel_get_function(sg_api_multi_fullnet) failed");
     }
     func_id_ = static_cast<int32_t>(fn);
+    device_->slab_pool_ready = true;
 }
 
 BareRuntime::~BareRuntime() {
@@ -545,59 +721,105 @@ IonBuffer BareRuntime::alloc_ion_with_mask(size_t bytes, uint32_t heap_mask) {
         throw std::overflow_error("alloc_ion aligned size overflow");
     }
     const size_t alloc_sz = align_up_sz(bytes, 4096u);
+    const uint32_t valid_mask = (total_heaps_ >= 31u) ? 0x7FFFFFFFu : ((1u << total_heaps_) - 1u);
+    const uint32_t eff_mask = (heap_mask == 0u ? ion_heap_mask_ : heap_mask) & valid_mask;
+    if (eff_mask == 0u) {
+        throw std::invalid_argument("alloc_ion_with_mask: empty effective heap mask");
+    }
+
+    if (!device_->supports_mmap && device_->slab_pool_ready && alloc_sz <= kIonSlabMaxAllocBytes) {
+        // Fast path: carve a 4 KiB-aligned slice from an existing slab chunk matching eff_mask
+        // (preferring lowest heap_id first, then best-fit free range).
+        {
+            std::lock_guard<std::mutex> lk(device_->slab_mu);
+            std::shared_ptr<IonSlabChunk> best_chunk;
+            size_t best_range_idx = 0;
+            size_t best_range_sz = std::numeric_limits<size_t>::max();
+            int best_heap = std::numeric_limits<int>::max();
+
+            for (const auto& chunk : device_->slab_chunks) {
+                if (!chunk || chunk->capacity < alloc_sz) continue;
+                const uint32_t hbit = (chunk->heap_id >= 0 && chunk->heap_id < 31)
+                                          ? (1u << static_cast<uint32_t>(chunk->heap_id))
+                                          : 0u;
+                if ((eff_mask & hbit) == 0u) continue;
+                if (chunk->heap_id > best_heap) continue;
+                for (size_t i = 0; i < chunk->free_ranges.size(); ++i) {
+                    const auto& r = chunk->free_ranges[i];
+                    if (r.size < alloc_sz) continue;
+                    if (chunk->heap_id < best_heap || r.size < best_range_sz) {
+                        best_chunk = chunk;
+                        best_range_idx = i;
+                        best_range_sz = r.size;
+                        best_heap = chunk->heap_id;
+                    }
+                }
+            }
+
+            if (best_chunk) {
+                auto& r = best_chunk->free_ranges[best_range_idx];
+                const size_t slice_off = r.offset;
+                if (r.size == alloc_sz) {
+                    best_chunk->free_ranges.erase(best_chunk->free_ranges.begin() +
+                                                  static_cast<std::ptrdiff_t>(best_range_idx));
+                } else {
+                    r.offset += alloc_sz;
+                    r.size -= alloc_sz;
+                }
+                best_chunk->used_bytes += alloc_sz;
+
+                IonBuffer buf;
+                buf.device_ = device_;
+                buf.slab_chunk_ = best_chunk;
+                buf.slab_offset_ = slice_off;
+                buf.size_ = alloc_sz;
+                buf.heap_id_ = best_chunk->heap_id;
+                buf.dev_addr_ = best_chunk->base_addr + static_cast<uint64_t>(slice_off);
+                std::memcpy(buf.mem_storage_, &best_chunk->mem, sizeof(best_chunk->mem));
+                return buf;
+            }
+        }
+
+        // No existing slab chunk had space: allocate a fresh 32 MiB backing slab chunk.
+        // On tight DDR where 32 MiB cannot be allocated, gracefully fall back to direct alloc_sz.
+        bm_device_mem_u64_t slab_mem{};
+        int slab_heap = 0;
+        const bm_status_t slab_st = alloc_raw_ion(
+            device_->handle, total_heaps_, ion_heap_mask_, explicit_heap_mask_,
+            kIonSlabChunkBytes, heap_mask, slab_mem, slab_heap);
+        if (slab_st == BM_SUCCESS) {
+            auto chunk = std::make_shared<IonSlabChunk>();
+            chunk->mem = slab_mem;
+            chunk->base_addr = static_cast<uint64_t>(bm_mem_get_device_addr_u64(slab_mem));
+            chunk->capacity = kIonSlabChunkBytes;
+            chunk->used_bytes = alloc_sz;
+            chunk->heap_id = slab_heap;
+            if (kIonSlabChunkBytes > alloc_sz) {
+                chunk->free_ranges.push_back(IonSlabRange{alloc_sz, kIonSlabChunkBytes - alloc_sz});
+            }
+            {
+                std::lock_guard<std::mutex> lk(device_->slab_mu);
+                device_->slab_chunks.push_back(chunk);
+            }
+
+            IonBuffer buf;
+            buf.device_ = device_;
+            buf.slab_chunk_ = std::move(chunk);
+            buf.slab_offset_ = 0;
+            buf.size_ = alloc_sz;
+            buf.heap_id_ = slab_heap;
+            buf.dev_addr_ = static_cast<uint64_t>(bm_mem_get_device_addr_u64(slab_mem));
+            std::memcpy(buf.mem_storage_, &slab_mem, sizeof(slab_mem));
+            return buf;
+        }
+    }
+
     IonBuffer buf;
     bm_device_mem_u64_t mem{};
     int chosen_heap = 0;
-    bm_status_t st = BM_ERR_FAILURE;
-
-    // Single-heap devices without an explicit override keep the legacy direct call.
-    const bool use_legacy_single = !explicit_heap_mask_ && total_heaps_ <= 1u &&
-                                   (heap_mask == 0u || heap_mask == 1u);
-    if (use_legacy_single) {
-        st = bm_malloc_device_byte_u64(device_->handle, &mem,
-                                       static_cast<unsigned long long>(alloc_sz));
-        chosen_heap = 0;
-    } else {
-        const uint32_t valid_mask = (total_heaps_ >= 31u) ? 0x7FFFFFFFu : ((1u << total_heaps_) - 1u);
-        const uint32_t eff_mask = (heap_mask == 0u ? ion_heap_mask_ : heap_mask) & valid_mask;
-        if (eff_mask == 0u) {
-            throw std::invalid_argument("alloc_ion_with_mask: empty effective heap mask");
-        }
-        // Prefer lower heap IDs first (heap 0 = TPU) and transparently overflow to higher heaps (heap 1 = VPP).
-        // When multiple heaps are active, pre-check available bytes so full heaps do not spam bmlib errors.
-        uint32_t skipped_mask = 0u;
-        for (uint32_t hid = 0; hid < total_heaps_; ++hid) {
-            if ((eff_mask & (1u << hid)) == 0u) continue;
-            if (total_heaps_ >= 2u && (eff_mask & ~(1u << hid)) != 0u) {
-                bm_heap_stat_byte_t hst{};
-                const bm_status_t qst = bm_get_gmem_heap_stat_byte_by_id(device_->handle, &hst, hid);
-                if ((qst == BM_SUCCESS || (hst.mem_total > 0 && hst.mem_avail <= hst.mem_total)) &&
-                    hst.mem_total > 0 && static_cast<size_t>(hst.mem_avail) < alloc_sz) {
-                    skipped_mask |= (1u << hid);
-                    continue;
-                }
-            }
-            st = bm_malloc_device_byte_heap_mask_u64(
-                device_->handle, &mem, static_cast<int>(1u << hid),
-                static_cast<unsigned long long>(alloc_sz));
-            if (st == BM_SUCCESS) {
-                chosen_heap = static_cast<int>(hid);
-                break;
-            }
-        }
-        if (st != BM_SUCCESS && skipped_mask != 0u) {
-            for (uint32_t hid = 0; hid < total_heaps_; ++hid) {
-                if ((skipped_mask & (1u << hid)) == 0u) continue;
-                st = bm_malloc_device_byte_heap_mask_u64(
-                    device_->handle, &mem, static_cast<int>(1u << hid),
-                    static_cast<unsigned long long>(alloc_sz));
-                if (st == BM_SUCCESS) {
-                    chosen_heap = static_cast<int>(hid);
-                    break;
-                }
-            }
-        }
-    }
+    const bm_status_t st = alloc_raw_ion(
+        device_->handle, total_heaps_, ion_heap_mask_, explicit_heap_mask_,
+        alloc_sz, heap_mask, mem, chosen_heap);
     if (st != BM_SUCCESS) {
         throw std::runtime_error("ION alloc (" + std::to_string(alloc_sz) +
                                  " B, heap_mask=" + std::to_string(heap_mask) +

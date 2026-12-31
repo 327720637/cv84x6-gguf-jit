@@ -498,6 +498,8 @@ void MultiBufferState::finalize_layout() {
                                      std::to_string(r));
         }
         bc->ion = rt->alloc_ion(alloc_sz);
+        bc->ion.zero();
+        rt->sync_all();
         bc->base_addr = bc->ion.device_addr();
         sub->active_ion_bytes.fetch_add(bc->ion.size());
 #else
@@ -1040,16 +1042,19 @@ void MultiBufferState::memset_tensor(const ggml_tensor* t,
     for (size_t r = 0; r < n_ranks; ++r) {
         if (pl->rank_off[r] == UINT64_MAX) continue;
         auto* rbuf = rank_bufs[r].get();
-        const size_t r_sz = std::min(size, pl->rank_alloc_size[r]);
-        const size_t r_off = (pl->kind == TensorShardKind::StageOwned || pl->kind == TensorShardKind::Replicated)
-                                 ? offset
-                                 : std::min(offset / n_slices, pl->rank_alloc_size[r] - r_sz);
+        const ShardedMemsetRange range = compute_sharded_memset_range(
+            pl->kind, n_slices, pl->rank_alloc_size[r], offset, size);
+        if (range.size == 0) continue;
+        const size_t r_off = range.offset;
+        const size_t r_sz = range.size;
 #ifdef CV84X6_ENABLE_BMLIB
+        if (rbuf->dev_ctx && rbuf->dev_ctx->rt) {
+            rbuf->dev_ctx->rt->sync_if_inflight();
+        }
+        bool did_device_zero = false;
         if (value == 0 && rbuf->ion.valid()) {
             rbuf->ion.zero_range(static_cast<size_t>(pl->rank_off[r] + r_off), r_sz);
-            if (rbuf->gdn_conv4_shadow.valid()) {
-                rbuf->gdn_conv4_shadow.zero();
-            }
+            did_device_zero = true;
         } else {
             std::vector<uint8_t> fill(std::min<size_t>(r_sz, 4ULL * 1024ULL * 1024ULL), value);
             size_t rem = r_sz;
@@ -1061,12 +1066,31 @@ void MultiBufferState::memset_tensor(const ggml_tensor* t,
                 rem -= chunk;
             }
         }
+        {
+            std::lock_guard<std::mutex> blk(rbuf->mu);
+            if (value == 0) {
+                if (rbuf->gdn_conv4_shadow.valid()) {
+                    rbuf->gdn_conv4_shadow.zero();
+                    did_device_zero = true;
+                }
+                if (rbuf->ple_conv_shadow.valid()) {
+                    rbuf->ple_conv_shadow.zero();
+                    did_device_zero = true;
+                }
+            }
+            rbuf->kv_positions.clear();
+        }
+        if (did_device_zero && rbuf->dev_ctx && rbuf->dev_ctx->rt) {
+            rbuf->dev_ctx->rt->sync_all();
+        }
 #else
         std::memset(rbuf->host_mem.data() + rbuf->host_align_pad + pl->rank_off[r] + r_off, value, r_sz);
+        {
+            std::lock_guard<std::mutex> blk(rbuf->mu);
+            rbuf->kv_positions.clear();
+        }
 #endif
         rbuf->clear_epoch.fetch_add(1u);
-        std::lock_guard<std::mutex> blk(rbuf->mu);
-        rbuf->kv_positions.clear();
     }
 }
 
@@ -1078,8 +1102,10 @@ void MultiBufferState::clear(uint8_t value) {
         if (rbuf->dev_ctx && rbuf->dev_ctx->rt) {
             rbuf->dev_ctx->rt->sync_if_inflight();
         }
+        bool did_device_zero = false;
         if (value == 0 && rbuf->ion.valid()) {
             rbuf->ion.zero();
+            did_device_zero = true;
         } else if (rbuf->ion.valid()) {
             std::vector<uint8_t> fill(std::min<size_t>(rbuf->size, 4ULL * 1024ULL * 1024ULL), value);
             size_t rem = rbuf->size;
@@ -1091,13 +1117,24 @@ void MultiBufferState::clear(uint8_t value) {
                 rem -= chunk;
             }
         }
-        std::lock_guard<std::mutex> blk(rbuf->mu);
-        rbuf->host_shadows.clear();
-        rbuf->pending_logits.clear();
-        rbuf->half_terms.reset();
-        rbuf->kv_positions.clear();
-        if (rbuf->gdn_conv4_shadow.valid()) rbuf->gdn_conv4_shadow.zero();
-        if (rbuf->ple_conv_shadow.valid()) rbuf->ple_conv_shadow.zero();
+        {
+            std::lock_guard<std::mutex> blk(rbuf->mu);
+            rbuf->host_shadows.clear();
+            rbuf->pending_logits.clear();
+            rbuf->half_terms.reset();
+            rbuf->kv_positions.clear();
+            if (rbuf->gdn_conv4_shadow.valid()) {
+                rbuf->gdn_conv4_shadow.zero();
+                did_device_zero = true;
+            }
+            if (rbuf->ple_conv_shadow.valid()) {
+                rbuf->ple_conv_shadow.zero();
+                did_device_zero = true;
+            }
+        }
+        if (did_device_zero && rbuf->dev_ctx && rbuf->dev_ctx->rt) {
+            rbuf->dev_ctx->rt->sync_all();
+        }
 #else
         std::memset(rbuf->host_mem.data(), value, rbuf->host_mem.size());
         std::lock_guard<std::mutex> blk(rbuf->mu);

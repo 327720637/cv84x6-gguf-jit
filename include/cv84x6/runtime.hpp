@@ -790,6 +790,7 @@ inline std::vector<size_t> compute_weighted_layer_split(size_t n_layers,
 
 class BareRuntime;
 struct RuntimeDevice;
+struct IonSlabChunk;
 
 // RAII ION device memory buffer (guarantees 100% ION release on normal or exception exit)
 class IonBuffer {
@@ -829,6 +830,8 @@ private:
     friend class BareRuntime;
     // A mapped or moved buffer may outlive the runtime that allocated it.
     std::shared_ptr<RuntimeDevice> device_;
+    std::shared_ptr<IonSlabChunk> slab_chunk_;
+    size_t slab_offset_ = 0;
     uint64_t dev_addr_ = 0;
     size_t size_ = 0;
     int heap_id_ = 0;

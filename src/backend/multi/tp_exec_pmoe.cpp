@@ -1149,7 +1149,8 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                 emit_output_head_4core(cmd, hc, msg);
 
                 cmd.finalize();
-                rp.c2c_fused_segs.push_back(detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion));
+                rp.c2c_fused_segs.push_back(TpProgramSlabBuilder::upload_single(
+                    *md.rt, std::move(cmd), sc.opt_mmap_ion, rp.cmd_slabs));
                 built[r] = std::move(rp);
             });
         });
@@ -1569,6 +1570,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                     rp.combine_cmds.resize(n_layers);
                 }
                 rp.dense_cmds.resize(n_layers);
+                TpProgramSlabBuilder slab_builder(*md.rt, sc.opt_mmap_ion, rp.cmd_slabs);
 
                 auto emit_layer_attn = [&](MultiCoreCmdBuffer& cmd, size_t li, uint16_t& msg, bool skip_start0) {
                     const uint32_t d = md.layer_domain[li];
@@ -1651,7 +1653,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                                                 rp.prefill_selection[i], rp.prefill_iota_offset, msg);
                         }
                         cmd.finalize();
-                        rp.attn_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
+                        slab_builder.add(std::move(cmd), rp.attn_cmds, i);
 
                         // All ranks launch DenseBranch_i async in parallel right after Router_i completes
                         // (overlaps Host routing & Wave-0 JIT with zero cross-rank skew in attn_cmds[i]!).
@@ -1660,7 +1662,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                             uint16_t dmsg = 0x18;
                             emit_tp_pmoe_dense_partial(dcmd, md, i, cur_M, pl, dmsg);
                             dcmd.finalize();
-                            rp.dense_cmds[i] = detail::StaticProgram::upload(*md.rt, dcmd, sc.opt_mmap_ion);
+                            slab_builder.add(std::move(dcmd), rp.dense_cmds, i);
                         }
                     } else {
                         // C2C=0 Cached Path
@@ -1677,7 +1679,7 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                             }
                             emit_layer_attn(cmd, i, msg, /*skip_start0=*/(i == 0u && include_embd_norm));
                             cmd.finalize();
-                            rp.attn_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
+                            slab_builder.add(std::move(cmd), rp.attn_cmds, i);
                         }
                         {
                             MultiCoreCmdBuffer cmd(md.rt->topology());
@@ -1690,21 +1692,21 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                                                     rp.prefill_selection[i], rp.prefill_iota_offset, msg);
                             }
                             cmd.finalize();
-                            rp.post_attn_router_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
+                            slab_builder.add(std::move(cmd), rp.post_attn_router_cmds, i);
                         }
                         if (l.is_parallel_dense_moe) {
                             MultiCoreCmdBuffer cmd(md.rt->topology());
                             uint16_t msg = 0x18;
                             emit_tp_pmoe_dense_partial(cmd, md, i, cur_M, pl, msg);
                             cmd.finalize();
-                            rp.dense_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
+                            slab_builder.add(std::move(cmd), rp.dense_cmds, i);
                         }
                         if (l.is_parallel_dense_moe || l.is_moe) {
                             MultiCoreCmdBuffer cmd(md.rt->topology());
                             uint16_t msg = 0x18;
                             emit_tp_pmoe_post_ar_combine(cmd, md, i, cur_M, pl, msg);
                             cmd.finalize();
-                            rp.combine_cmds[i] = detail::StaticProgram::upload(*md.rt, cmd, sc.opt_mmap_ion);
+                            slab_builder.add(std::move(cmd), rp.combine_cmds, i);
                         }
                     }
                 }
@@ -1720,8 +1722,9 @@ ggml_status execute_tp_pmoe(BackendContext& ctx,
                                                /*dense_already_reduced=*/overlap_dense_c2c);
                     emit_tp_pmoe_post_ar_combine(fcmd, md, n_layers - 1u, cur_M, pl, fmsg);
                     fcmd.finalize();
-                    rp.ffn_ar_combine_cmd = detail::StaticProgram::upload(*md.rt, fcmd, sc.opt_mmap_ion);
+                    slab_builder.add(std::move(fcmd), rp.ffn_ar_combine_cmd);
                 }
+                slab_builder.finish();
                 built[r] = std::move(rp);
             });
         });

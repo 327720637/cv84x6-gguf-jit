@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -84,6 +85,39 @@ TensorShardKind classify_tp_cache_tensor(const char* name,
                                          const int64_t ne[4],
                                          uint32_t n_ranks,
                                          bool ffn_only);
+
+struct ShardedMemsetRange {
+    size_t offset = 0;
+    size_t size = 0;
+};
+
+// Compute the per-rank byte range [offset, offset + size) for a virtual tensor
+// memset over [virt_offset, virt_offset + virt_size). Slice-sharded tensors
+// scale both offset and size by n_slices so partial-sequence clears never
+// spill into adjacent sequence slots.
+inline ShardedMemsetRange compute_sharded_memset_range(TensorShardKind kind,
+                                                       size_t n_slices,
+                                                       size_t rank_alloc_size,
+                                                       size_t virt_offset,
+                                                       size_t virt_size) noexcept {
+    if (rank_alloc_size == 0 || virt_size == 0) {
+        return {0u, 0u};
+    }
+    if (kind == TensorShardKind::StageOwned || kind == TensorShardKind::Replicated || n_slices <= 1u) {
+        if (virt_offset >= rank_alloc_size) return {0u, 0u};
+        return {virt_offset, std::min(virt_size, rank_alloc_size - virt_offset)};
+    }
+    const size_t r_off = virt_offset / n_slices;
+    if (r_off >= rank_alloc_size) return {0u, 0u};
+    const size_t end_virt = (virt_size > std::numeric_limits<size_t>::max() - virt_offset)
+                                ? std::numeric_limits<size_t>::max()
+                                : (virt_offset + virt_size);
+    const size_t r_end = (end_virt >= std::numeric_limits<size_t>::max() - (n_slices - 1u))
+                             ? rank_alloc_size
+                             : std::min(rank_alloc_size, (end_virt + n_slices - 1u) / n_slices);
+    if (r_end <= r_off) return {r_off, 0u};
+    return {r_off, r_end - r_off};
+}
 
 // Extract a contiguous K-block slice [k_start .. k_start + k_len) from each row of a 2D GGML
 // quantized or dense tensor (requires k_start and k_len aligned to ggml block_size).

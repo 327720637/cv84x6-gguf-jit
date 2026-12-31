@@ -264,12 +264,14 @@ void build_tp_moe_decode_rank_plan(TpMoeExecContext& exec,
         hc.skip_start_barrier = true;
         emit_output_head_4core(cmd, hc, msg);
         cmd.finalize();
-        pl.fused_cmd = detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion);
+        pl.fused_cmd = TpProgramSlabBuilder::upload_single(
+            *st.rt, std::move(cmd), sc.opt_mmap_ion, pl.cmd_slabs);
         return;
     }
 
     pl.attn_cmds.resize(n_layers);
     if (!ffn_only) pl.moe_cmds.resize(n_layers);
+    TpProgramSlabBuilder slab_builder(*st.rt, sc.opt_mmap_ion, pl.cmd_slabs);
 
     for (size_t i = 0; i < n_layers; ++i) {
         MoeAttnCbParams cb;
@@ -317,7 +319,7 @@ void build_tp_moe_decode_rank_plan(TpMoeExecContext& exec,
             emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
             emit_moe_body(cmd, msg);
             cmd.finalize();
-            pl.attn_cmds[i] = detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(cmd), pl.attn_cmds, i);
         } else {
             // Launch 1: Sharded Attn/GDN -> proj_tmp
             tcfg.skip_post_attn_res_norm = true;
@@ -325,7 +327,7 @@ void build_tp_moe_decode_rank_plan(TpMoeExecContext& exec,
             uint16_t msg = 0x18;
             emit_transformer_attn_and_resnorm_4core(acmd, tcfg, msg);
             acmd.finalize();
-            pl.attn_cmds[i] = detail::StaticProgram::upload(*st.rt, acmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(acmd), pl.attn_cmds, i);
 
             // Launch 2: Fused Post-Attn ResNorm + RouterTopK + Sharded MoE FFN -> hidden
             MultiCoreCmdBuffer mcmd(st.rt->topology());
@@ -350,14 +352,15 @@ void build_tp_moe_decode_rank_plan(TpMoeExecContext& exec,
             emit_residual_rmsnorm_4core(mcmd, rrn);
             emit_moe_body(mcmd, msg);
             mcmd.finalize();
-            pl.moe_cmds[i] = detail::StaticProgram::upload(*st.rt, mcmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(mcmd), pl.moe_cmds, i);
         }
     }
 
     // Sharded OutputHead (V/N per rank)
     OutputHeadConfig hc = make_moe_head_cfg();
     MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, st.rt->num_cores(), st.rt->core_start());
-    pl.head_cmd = detail::StaticProgram::upload(*st.rt, hcmd, sc.opt_mmap_ion);
+    slab_builder.add(std::move(hcmd), pl.head_cmd);
+    slab_builder.finish();
 }
 
 void run_tp_moe_c2c_probe(TpMoeExecContext& exec,

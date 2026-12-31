@@ -4,6 +4,7 @@
 #include "execute.hpp"
 #include "sharding.hpp"
 #include "tp_plan_cache.hpp"
+#include "tp_program_slab.hpp"
 #include "backend/buffer.hpp"
 #include "backend/dense_request.hpp"
 #include "backend/plans.hpp"
@@ -66,10 +67,11 @@ struct TpDenseRankPlan {
     // layer-chunked C2C segments for Prefill (M > 8) to stay well below the 20-bit cmd_id ceiling.
     bool c2c_fused = false;
     bool c2c_bcast_inputs = false;
-    std::vector<detail::StaticProgram> attn_cmds;
-    std::vector<detail::StaticProgram> ffn_cmds;
-    detail::StaticProgram head_cmd;
-    std::vector<detail::StaticProgram> c2c_fused_segs;
+    std::vector<IonBuffer> cmd_slabs;
+    std::vector<TpProgramRef> attn_cmds;
+    std::vector<TpProgramRef> ffn_cmds;
+    TpProgramRef head_cmd;
+    std::vector<TpProgramRef> c2c_fused_segs;
     struct BoundSegment {
         ProgramPtr image;
         detail::LayerBindings::Bases bases;
@@ -117,12 +119,13 @@ struct TpMoeRankPlan {
     bool c2c_prefill = false;
     std::vector<uint32_t> prefill_selection;
     size_t prefill_iota_offset = 0;
-    std::vector<detail::StaticProgram> attn_cmds;
-    std::vector<detail::StaticProgram> moe_cmds;
-    std::vector<detail::StaticProgram> shexp_cmds;
-    detail::StaticProgram ffn_ar_cmd;
-    detail::StaticProgram head_cmd;
-    detail::StaticProgram fused_cmd;
+    std::vector<IonBuffer> cmd_slabs;
+    std::vector<TpProgramRef> attn_cmds;
+    std::vector<TpProgramRef> moe_cmds;
+    std::vector<TpProgramRef> shexp_cmds;
+    TpProgramRef ffn_ar_cmd;
+    TpProgramRef head_cmd;
+    TpProgramRef fused_cmd;
 
     // Pre-encoded PreparedLaunch payloads for zero-alloc gather decode
     uint64_t prep_addrs_hash = 0;
@@ -164,11 +167,12 @@ struct TpPmoeRankPlan {
     int swa_sub_domain = -1;
     std::vector<uint32_t> prefill_selection;
     size_t prefill_iota_offset = 0;
-    std::vector<detail::StaticProgram> attn_cmds;
-    std::vector<detail::StaticProgram> post_attn_router_cmds;
-    std::vector<detail::StaticProgram> dense_cmds;
-    std::vector<detail::StaticProgram> combine_cmds;
-    detail::StaticProgram ffn_ar_combine_cmd;
+    std::vector<IonBuffer> cmd_slabs;
+    std::vector<TpProgramRef> attn_cmds;
+    std::vector<TpProgramRef> post_attn_router_cmds;
+    std::vector<TpProgramRef> dense_cmds;
+    std::vector<TpProgramRef> combine_cmds;
+    TpProgramRef ffn_ar_combine_cmd;
     std::array<IonBuffer, 2> moe_cdma_ion;
 };
 

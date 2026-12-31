@@ -282,9 +282,10 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
             msg = static_cast<uint16_t>(0x18 + ((msg - 0x18 + 1) & 0x3F));
             return m;
         };
+        TpProgramSlabBuilder slab_builder(rt, sc.opt_mmap_ion, plan.cmd_slabs);
         auto flush_seg = [&]() {
             cmd.finalize();
-            plan.c2c_fused_segs.push_back(detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion));
+            slab_builder.push_back(std::move(cmd), plan.c2c_fused_segs);
             cmd = MultiCoreCmdBuffer(rt.topology());
             msg = 0x18;
             c2c_seq = 0;
@@ -370,13 +371,15 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
         }
         if (seg_layers > 0u || plan.includes_head || plan.c2c_fused_segs.empty()) {
             cmd.finalize();
-            plan.c2c_fused_segs.push_back(detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion));
+            slab_builder.push_back(std::move(cmd), plan.c2c_fused_segs);
         }
+        slab_builder.finish();
         return plan;
     }
 
     plan.attn_cmds.resize(n_layers);
     if (!ffn_only) plan.ffn_cmds.resize(n_layers);
+    TpProgramSlabBuilder slab_builder(rt, sc.opt_mmap_ion, plan.cmd_slabs);
 
     for (size_t i = 0; i < n_layers; ++i) {
         TransformerLayerConfig tcfg = make_layer_cfg(i);
@@ -420,7 +423,7 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
             emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
             emit_transformer_ffn_4core(cmd, tcfg, msg);
             cmd.finalize();
-            plan.attn_cmds[i] = detail::StaticProgram::upload(rt, cmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(cmd), plan.attn_cmds, i);
         } else {
             MultiCoreCmdBuffer acmd(rt.topology());
             uint16_t msg = 0x18;
@@ -431,7 +434,7 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
             acfg.skip_post_attn_res_norm = true;
             emit_transformer_attn_and_resnorm_4core(acmd, acfg, msg);
             acmd.finalize();
-            plan.attn_cmds[i] = detail::StaticProgram::upload(rt, acmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(acmd), plan.attn_cmds, i);
 
             TransformerLayerConfig fcfg = tcfg;
             fcfg.skip_start_barrier = false;
@@ -442,15 +445,16 @@ TpDenseRankPlan build_tp_multidomain_rank_plan(BackendContext& sc,
             msg = 0x18;
             emit_transformer_ffn_4core(fcmd, fcfg, msg);
             fcmd.finalize();
-            plan.ffn_cmds[i] = detail::StaticProgram::upload(rt, fcmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(fcmd), plan.ffn_cmds, i);
         }
     }
 
     if (plan.includes_head) {
         OutputHeadConfig hc = make_head_cfg(/*apply_prev_ffn_post_norm=*/true);
         MultiCoreCmdBuffer hcmd = jit_output_head_4core(hc, rt.num_cores(), rt.core_start());
-        plan.head_cmd = detail::StaticProgram::upload(rt, hcmd, sc.opt_mmap_ion);
+        slab_builder.add(std::move(hcmd), plan.head_cmd);
     }
+    slab_builder.finish();
     return plan;
 }
 

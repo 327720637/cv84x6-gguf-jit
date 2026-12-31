@@ -3,6 +3,7 @@
 #include "backend/multi/sharding.hpp"
 #include "backend/multi/tp_plan_cache.hpp"
 #include "backend/multi/tp_prefill.hpp"
+#include "backend/multi/tp_program_slab.hpp"
 #include "cv84x6/runtime.hpp"
 #include "test_framework.hpp"
 
@@ -718,6 +719,145 @@ TEST_CASE(pmoe_tp2_tp4_attention_sharding_and_42l_ple_slice_alignment) {
     ASSERT_EQ(kPrefixPleDim, 6144u);
     ASSERT_EQ(kPrefixPleDim % 64u, 0u);
     ASSERT_EQ(kPrefixPleDim % 256u, 0u);
+}
+
+TEST_CASE(tp_program_slab_packs_64_layer_plan_into_bounded_slabs) {
+    // Simulate a 64-layer non-fused TP plan (64 attn + 64 ffn + 1 head = 129 programs).
+    constexpr size_t kNumProgs = 129u;
+    std::vector<cv84x6::MultiCoreCmdBuffer> cmds;
+    cmds.reserve(kNumProgs);
+    for (size_t i = 0; i < kNumProgs; ++i) {
+        cv84x6::MultiCoreCmdBuffer cmd(cv84x6::kCoreNum, 0u);
+        cmd.emit_all_cores_barrier(static_cast<uint16_t>(0x18u + (i & 0x0Fu)));
+        if (i == kNumProgs - 1u) {
+            cmd.cdma().emit_nop();
+            cmd.cdma().finalize();
+        }
+        cmd.finalize();
+        cmds.push_back(std::move(cmd));
+    }
+
+    // 1) Default 32 MiB slab budget packs all 129 programs into <= 2 slabs (1 slab here)
+    //    with 4096-byte page alignment, disjoint ranges, and bit-exact stream bytes.
+    TpProgramSlabPlan plan;
+    for (size_t i = 0; i < kNumProgs; ++i) {
+        ASSERT_EQ(plan.add(cmds[i], cv84x6::kCoreNum), i);
+    }
+    ASSERT_TRUE(plan.slab_bytes.size() >= 1u && plan.slab_bytes.size() <= 2u);
+    ASSERT_EQ(plan.entries.size(), kNumProgs);
+
+    std::vector<std::vector<uint8_t>> slab_mem(plan.slab_bytes.size());
+    std::vector<uint64_t> slab_bases(plan.slab_bytes.size(), 0ULL);
+    for (size_t s = 0; s < plan.slab_bytes.size(); ++s) {
+        ASSERT_TRUE(plan.slab_bytes[s] > 0u);
+        ASSERT_EQ(plan.slab_bytes[s] % 4096u, 0u);
+        ASSERT_TRUE(plan.slab_bytes[s] <= TpProgramSlabPlan::kDefaultMaxSlabBytes);
+        slab_mem[s].assign(plan.slab_bytes[s], 0u);
+        slab_bases[s] = 0x200000000ULL + static_cast<uint64_t>(s) * 0x10000000ULL;
+    }
+
+    // Uninitialized TpProgramRef rejects fill_request
+    TpProgramRef empty_ref;
+    ASSERT_TRUE(!empty_ref.valid());
+    bool threw = false;
+    try {
+        cv84x6::MultiFullnetRequest dummy;
+        empty_ref.fill_request(dummy);
+    } catch (const std::logic_error&) {
+        threw = true;
+    }
+    ASSERT_TRUE(threw);
+
+    for (size_t i = 0; i < kNumProgs; ++i) {
+        const auto& e = plan.entries[i];
+        ASSERT_EQ(e.slab_offset % 4096u, 0u);
+        ASSERT_TRUE(e.slab_offset + e.bytes <= plan.slab_bytes[e.slab_index]);
+        cv84x6::detail::StaticProgramLayout layout(cmds[i]);
+        layout.copy_to(cmds[i], slab_mem[e.slab_index].data() + e.slab_offset);
+
+        TpProgramRef ref = TpProgramSlabPlan::bind_entry(e, slab_bases[e.slab_index]);
+        ASSERT_TRUE(ref.valid());
+        cv84x6::MultiFullnetRequest req;
+        ref.fill_request(req);
+        ASSERT_EQ(req.num_cores, cv84x6::kCoreNum);
+        const uint64_t sbase = slab_bases[e.slab_index];
+        for (uint32_t c = 0; c < cv84x6::kCoreNum; ++c) {
+            ASSERT_EQ(req.bdc_cmd_addrs[c] % 4096u, 0u);
+            ASSERT_EQ(req.gdma_cmd_addrs[c] % 4096u, 0u);
+            const size_t b_off = static_cast<size_t>(req.bdc_cmd_addrs[c] - sbase);
+            const size_t g_off = static_cast<size_t>(req.gdma_cmd_addrs[c] - sbase);
+            ASSERT_TRUE(b_off + cmds[i].core(c).bdc_size() <= slab_mem[e.slab_index].size());
+            ASSERT_TRUE(g_off + cmds[i].core(c).gdma_size() <= slab_mem[e.slab_index].size());
+            if (cmds[i].core(c).bdc_size() > 0u) {
+                ASSERT_EQ(std::memcmp(slab_mem[e.slab_index].data() + b_off,
+                                      cmds[i].core(c).bdc_data(), cmds[i].core(c).bdc_size()), 0);
+            }
+            if (cmds[i].core(c).gdma_size() > 0u) {
+                ASSERT_EQ(std::memcmp(slab_mem[e.slab_index].data() + g_off,
+                                      cmds[i].core(c).gdma_data(), cmds[i].core(c).gdma_size()), 0);
+            }
+        }
+        if (i == kNumProgs - 1u) {
+            ASSERT_TRUE(req.cdma_cmd_nums[0] > 0u);
+            ASSERT_EQ(req.cdma_cmd_addrs[0] % 4096u, 0u);
+            const size_t c_off = static_cast<size_t>(req.cdma_cmd_addrs[0] - sbase);
+            ASSERT_EQ(std::memcmp(slab_mem[e.slab_index].data() + c_off,
+                                  cmds[i].cdma().data(), cmds[i].cdma().size()), 0);
+        } else {
+            ASSERT_EQ(req.cdma_cmd_nums[0], 0u);
+        }
+    }
+
+    // 2) Small per-slab cap (256 KiB) cleanly splits across multiple slabs without overflow.
+    TpProgramSlabPlan split_plan(256u * 1024u);
+    for (size_t i = 0; i < kNumProgs; ++i) {
+        split_plan.add(cmds[i], cv84x6::kCoreNum);
+    }
+    ASSERT_TRUE(split_plan.slab_bytes.size() > 1u);
+    for (size_t s : split_plan.slab_bytes) {
+        ASSERT_TRUE(s > 0u && s <= 256u * 1024u);
+        ASSERT_EQ(s % 4096u, 0u);
+    }
+}
+
+TEST_CASE(sharded_memset_tensor_scales_range_for_tp_slices) {
+    // Replicated / StageOwned preserve full virtual offset and size (clamped to rank_alloc_size).
+    {
+        auto r = compute_sharded_memset_range(TensorShardKind::Replicated, 2u, 4096u, 512u, 1024u);
+        ASSERT_EQ(r.offset, 512u);
+        ASSERT_EQ(r.size, 1024u);
+
+        auto oob = compute_sharded_memset_range(TensorShardKind::StageOwned, 2u, 4096u, 4096u, 64u);
+        ASSERT_EQ(oob.size, 0u);
+    }
+
+    // Slice-sharded caches (KvHeadSplit / GdnStateSplit) scale BOTH offset and size by n_slices
+    // so clearing one sequence slot never overwrites an adjacent live sequence slot.
+    {
+        // TP=2: virtual tensor 2048 B -> rank_alloc_size 1024 B. Clear second slot [512, 1024).
+        auto r = compute_sharded_memset_range(TensorShardKind::KvHeadSplit, 2u, 1024u, 512u, 512u);
+        ASSERT_EQ(r.offset, 256u);
+        ASSERT_EQ(r.size, 256u);
+
+        // Full virtual tensor clear [0, 2048) -> [0, 1024) on each rank.
+        auto full = compute_sharded_memset_range(TensorShardKind::GdnStateSplit, 2u, 1024u, 0u, 2048u);
+        ASSERT_EQ(full.offset, 0u);
+        ASSERT_EQ(full.size, 1024u);
+
+        // TP=4: virtual tensor 4096 B -> rank_alloc_size 1024 B. Clear slot 3 [3072, 4096).
+        auto tp4 = compute_sharded_memset_range(TensorShardKind::KvHeadSplit, 4u, 1024u, 3072u, 1024u);
+        ASSERT_EQ(tp4.offset, 768u);
+        ASSERT_EQ(tp4.size, 256u);
+
+        // Sub-slice odd length rounds up safely without exceeding rank_alloc_size or wrapping.
+        auto tiny = compute_sharded_memset_range(TensorShardKind::GdnStateSplit, 2u, 1024u, 0u, 1u);
+        ASSERT_EQ(tiny.offset, 0u);
+        ASSERT_EQ(tiny.size, 1u);
+
+        auto huge = compute_sharded_memset_range(TensorShardKind::KvHeadSplit, 2u, 1024u, 256u, SIZE_MAX);
+        ASSERT_EQ(huge.offset, 128u);
+        ASSERT_EQ(huge.size, 1024u - 128u);
+    }
 }
 
 int main() { return test_fw::run_all("multi-chip sharding"); }

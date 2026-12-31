@@ -74,6 +74,7 @@ void build_tp_moe_prefill_rank_plan(TpMoeExecContext& exec,
     pl.attn_cmds.resize(n_layers);
     if (!ffn_only && !use_c2c_prefill) pl.moe_cmds.resize(n_layers);
     pl.shexp_cmds.resize(n_layers);
+    TpProgramSlabBuilder slab_builder(*st.rt, sc.opt_mmap_ion, pl.cmd_slabs);
 
     const uint32_t ar_elems_plan = cur_M * rg.hidden_size;
     auto emit_router_with_select = [&](MultiCoreCmdBuffer& cmd, size_t li, uint16_t& msg) {
@@ -162,21 +163,21 @@ void build_tp_moe_prefill_rank_plan(TpMoeExecContext& exec,
                 }
             }
             acmd.finalize();
-            pl.attn_cmds[i] = detail::StaticProgram::upload(*st.rt, acmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(acmd), pl.attn_cmds, i);
         } else if (ffn_only) {
             MultiCoreCmdBuffer cmd(st.rt->topology());
             uint16_t msg = 0x18;
             emit_transformer_attn_and_resnorm_4core(cmd, tcfg, msg);
             if (rg.layers[i].is_moe && r == 0u) emit_router_with_select(cmd, i, msg);
             cmd.finalize();
-            pl.attn_cmds[i] = detail::StaticProgram::upload(*st.rt, cmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(cmd), pl.attn_cmds, i);
         } else {
             tcfg.skip_post_attn_res_norm = true;
             MultiCoreCmdBuffer acmd(st.rt->topology());
             uint16_t msg = 0x18;
             emit_transformer_attn_and_resnorm_4core(acmd, tcfg, msg);
             acmd.finalize();
-            pl.attn_cmds[i] = detail::StaticProgram::upload(*st.rt, acmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(acmd), pl.attn_cmds, i);
 
             MultiCoreCmdBuffer rcmd(st.rt->topology());
             msg = 0x18;
@@ -200,7 +201,7 @@ void build_tp_moe_prefill_rank_plan(TpMoeExecContext& exec,
             emit_residual_rmsnorm_4core(rcmd, rrn);
             if (rg.layers[i].is_moe && r == 0u) emit_router_with_select(rcmd, i, msg);
             rcmd.finalize();
-            pl.moe_cmds[i] = detail::StaticProgram::upload(*st.rt, rcmd, sc.opt_mmap_ion);
+            slab_builder.add(std::move(rcmd), pl.moe_cmds, i);
         }
 
         if (rg.layers[i].is_moe && st.layers_ptr->moe_w[i].has_shared && (!use_c2c_prefill || r == 0u)) {
@@ -209,7 +210,7 @@ void build_tp_moe_prefill_rank_plan(TpMoeExecContext& exec,
             MultiCoreCmdBuffer shc(st.rt->topology());
             emit_moe_shared_expert_prefill_4core(shc, scfg);
             shc.finalize();
-            pl.shexp_cmds[i] = detail::StaticProgram::upload(*st.rt, shc, sc.opt_mmap_ion);
+            slab_builder.add(std::move(shc), pl.shexp_cmds, i);
         }
     }
     if (use_c2c_prefill) {
@@ -234,8 +235,9 @@ void build_tp_moe_prefill_rank_plan(TpMoeExecContext& exec,
         ra.barrier_msg_id = amsg++;
         emit_residual_add_4core(arcmd, ra);
         arcmd.finalize();
-        pl.ffn_ar_cmd = detail::StaticProgram::upload(*st.rt, arcmd, sc.opt_mmap_ion);
+        slab_builder.add(std::move(arcmd), pl.ffn_ar_cmd);
     }
+    slab_builder.finish();
 }
 
 void run_tp_moe_prefill_waterfall_probe(TpMoeExecContext& exec,
@@ -339,7 +341,7 @@ void run_tp_moe_prefill_waterfall_probe(TpMoeExecContext& exec,
     const double t_router = run_both(rt_only, rr_in, false);
     // 3. SharedExp layer 0 (Rank 0 standalone)
     double t_sh = 0.0;
-    if (plans[0].shexp_cmds[0].storage.valid()) {
+    if (plans[0].shexp_cmds[0].valid()) {
         const double ts0 = now_tp_ms();
         MultiFullnetRequest sreq;
         sreq.inputs = {
@@ -918,7 +920,7 @@ ggml_status execute_tp_moe_prefill(TpMoeExecContext& exec) {
             pc.offset_shexp_swiglu = moe_base + pl.moe_scratch.shexp_swiglu;
             pc.offset_shexp_out = moe_base + pl.moe_scratch.shexp_out;
             pc.offset_shexp_gate_f = moe_base + pl.moe_scratch.shexp_gate_f;
-            pc.emit_shared_expert = !(mw.has_shared && ((use_c2c_prefill && r > 0u) || pl.shexp_cmds[li].storage.valid()));
+            pc.emit_shared_expert = !(mw.has_shared && ((use_c2c_prefill && r > 0u) || pl.shexp_cmds[li].valid()));
             pc.fuse_residual_add = (!use_c2c_prefill && r == 0u);
             pc.vectorize_scatter_64lane = !env_flag("CV84X6_MOE_NO_VEC_SCATTER");
             pc.cross_bucket_zero_bubble = !env_flag("CV84X6_MOE_NO_CB_ZEROBUBBLE");
@@ -989,7 +991,7 @@ ggml_status execute_tp_moe_prefill(TpMoeExecContext& exec) {
                 auto& st = rs[r];
                 const auto& pl = (*plans)[r];
                 const auto& mw = st.layers_ptr->moe_w[i];
-                if (mw.has_shared && pl.shexp_cmds[i].storage.valid()) {
+                if (mw.has_shared && pl.shexp_cmds[i].valid()) {
                     MultiFullnetRequest sreq;
                     sreq.inputs.push_back({sc.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0});
                     sreq.inputs.push_back({st.wbuf->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0});

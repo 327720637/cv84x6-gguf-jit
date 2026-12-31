@@ -68,12 +68,19 @@ struct Driver {
     // Multi-device mock state (only active when multi_ctx == true)
     bool multi_ctx = false;
     bool allow_flush_inv = false;
+    bool allow_memset = false;
     int fail_dma_dev = -1;
+    unsigned max_live_allocs = 0;         // 0 = unlimited; >0 simulates PCIe bmsophon EMFILE fd cap
+    size_t max_single_alloc_bytes = 0;    // 0 = unlimited; >0 simulates tight free DDR cap
+    unsigned sync_before_memset_count = 0;
+    unsigned memset_calls = 0;
     std::array<bm_context, 4> multi_contexts{{{0}, {1}, {2}, {3}}};
     std::array<bool, 4> multi_live{};
     std::array<bool, 4> multi_mod{};
     std::unordered_map<uint64_t, std::vector<uint8_t>> multi_mem;
+    std::unordered_map<uint64_t, uint64_t> multi_addr;
     std::unordered_map<uint64_t, bool> multi_mapped;
+    uint64_t next_multi_addr = 0x100000000ULL;
 
     void check(bool ok) { if (!ok) ++errors; }
     void handle(bm_handle_t h) {
@@ -168,9 +175,20 @@ bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, u
     if (driver.multi_ctx) {
         std::lock_guard<std::mutex> lk(g_multi_mu);
         ++driver.attempts;
+        if (driver.max_live_allocs > 0u && driver.multi_mem.size() >= driver.max_live_allocs) {
+            return BM_ERR_FAILURE;
+        }
+        if (driver.max_single_alloc_bytes > 0u && static_cast<size_t>(size) > driver.max_single_alloc_bytes) {
+            return BM_ERR_FAILURE;
+        }
         const unsigned id = ++driver.allocations;
-        driver.multi_mem[id].assign(static_cast<size_t>(size), 0);
+        const size_t sz = static_cast<size_t>(size);
+        const uint64_t base = driver.next_multi_addr;
+        driver.next_multi_addr += ((sz + 4095u) & ~static_cast<size_t>(4095u));
+        driver.multi_mem[id].assign(sz, 0);
+        driver.multi_addr[id] = base;
         mem->opaque[0] = id;
+        mem->opaque[1] = base;
         return BM_SUCCESS;
     }
     ++driver.attempts;
@@ -185,17 +203,20 @@ bm_status_t bm_malloc_device_byte_u64(bm_handle_t h, bm_device_mem_u64_t* mem, u
 bm_status_t bm_malloc_device_byte_heap_mask_u64(bm_handle_t h, bm_device_mem_u64_t* mem,
                                                 int heap_id_mask, unsigned long long size) {
     driver.handle(h);
-    ++driver.heap_mask_alloc_calls;
-    if (heap_id_mask <= 0) return BM_ERR_FAILURE;
-    int chosen = -1;
-    for (int hid = 0; hid < 4; ++hid) {
-        if ((heap_id_mask & (1 << hid)) != 0 && !driver.heap_oom[static_cast<size_t>(hid)]) {
-            chosen = hid;
-            break;
+    {
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        ++driver.heap_mask_alloc_calls;
+        if (heap_id_mask <= 0) return BM_ERR_FAILURE;
+        int chosen = -1;
+        for (int hid = 0; hid < 4; ++hid) {
+            if ((heap_id_mask & (1 << hid)) != 0 && !driver.heap_oom[static_cast<size_t>(hid)]) {
+                chosen = hid;
+                break;
+            }
         }
+        if (chosen < 0) return BM_ERR_FAILURE;
+        ++driver.heap_alloc_counts[static_cast<size_t>(chosen)];
     }
-    if (chosen < 0) return BM_ERR_FAILURE;
-    ++driver.heap_alloc_counts[static_cast<size_t>(chosen)];
     return bm_malloc_device_byte_u64(h, mem, size);
 }
 
@@ -204,6 +225,7 @@ void bm_free_device_u64(bm_handle_t h, bm_device_mem_u64_t mem) {
     if (driver.multi_ctx) {
         std::lock_guard<std::mutex> lk(g_multi_mu);
         driver.check(driver.multi_mem.erase(mem.opaque[0]) == 1u);
+        driver.multi_addr.erase(mem.opaque[0]);
         driver.multi_mapped.erase(mem.opaque[0]);
         ++driver.releases;
         return;
@@ -315,12 +337,39 @@ bm_status_t bm_mem_unmap_device_mem_u64(bm_handle_t h, void* ptr, unsigned long 
     return BM_SUCCESS;
 }
 
-unsigned long long bm_mem_get_device_addr_u64(bm_device_mem_u64_t m) { return m.opaque[0] * 4096; }
+unsigned long long bm_mem_get_device_addr_u64(bm_device_mem_u64_t m) {
+    return m.opaque[1] ? m.opaque[1] : (m.opaque[0] * 4096);
+}
 
 // Unused driver operations fail. The mapped transfer tests also rely on
 // the flush and invalidate failures below to exercise stack unwinding.
-bm_device_mem_t bm_mem_from_device(unsigned long long, unsigned int) { return {}; }
-bm_status_t bm_memset_device(bm_handle_t, int, bm_device_mem_t) { return BM_ERR_FAILURE; }
+bm_device_mem_t bm_mem_from_device(unsigned long long addr, unsigned int size) {
+    bm_device_mem_t m{};
+    m.opaque[0] = addr;
+    m.opaque[1] = size;
+    return m;
+}
+bm_status_t bm_memset_device(bm_handle_t h, int val, bm_device_mem_t mem) {
+    if (driver.multi_ctx && driver.allow_memset) {
+        driver.handle(h);
+        std::lock_guard<std::mutex> lk(g_multi_mu);
+        driver.sync_before_memset_count = driver.sync_calls;
+        ++driver.memset_calls;
+        const uint64_t addr = mem.opaque[0];
+        const size_t len = static_cast<size_t>(mem.opaque[1]);
+        for (const auto& kv : driver.multi_addr) {
+            const uint64_t id = kv.first;
+            const uint64_t base = kv.second;
+            auto& buf = driver.multi_mem.at(id);
+            if (addr >= base && addr + len <= base + buf.size()) {
+                std::memset(buf.data() + (addr - base), val & 0xFF, len);
+                return BM_SUCCESS;
+            }
+        }
+        return BM_ERR_FAILURE;
+    }
+    return BM_ERR_FAILURE;
+}
 bm_status_t bm_get_gmem_total_heap_num(bm_handle_t h, unsigned* n) {
     driver.handle(h);
     if (!driver.allow_dma || !n) return BM_ERR_FAILURE;
@@ -1472,6 +1521,199 @@ TEST_CASE(c2c_topology_4chip_switch_cascade_and_faults) {
         }
         driver.fail_dma_dev = -1;
         ASSERT_TRUE(dma_threw);
+    }
+    driver.verify();
+}
+
+TEST_CASE(pcie_ion_slab_avoids_fd_exhaustion_and_coalesces) {
+    // Simulates dual-chip PCIe EP (supports_mmap=false) under strict kernel dma-buf fd cap
+    // (max_live_allocs = 24), exercising 64-layer non-fused TP=2 C2C=0 plans across multiple
+    // KV buckets (516 simultaneous small command allocations + bucket eviction & reuse).
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_dma = true;
+    driver.allow_memset = true;
+    driver.dev_count = 2;
+    driver.dev_soc_mode = {0, 0, 0, 0};
+    driver.max_live_allocs = 24u;
+    {
+        cv84x6::BareRuntime rt0(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        cv84x6::BareRuntime rt1(1, "fw.so", cv84x6::CoreTopology{0, 4});
+        ASSERT_TRUE(!rt0.supports_mmap() && !rt1.supports_mmap());
+
+        // Allocate 2 full 64-layer TP=2 plans simultaneously: 2 ranks * 2 plans * 129 cmds = 516 buffers!
+        auto alloc_plan_cmds = [](cv84x6::BareRuntime& rt, uint8_t tag) {
+            std::vector<cv84x6::IonBuffer> cmds;
+            cmds.reserve(129);
+            for (size_t i = 0; i < 64; ++i) {
+                auto a = rt.alloc_ion(64u * 1024u);
+                std::vector<uint8_t> pa(4096, static_cast<uint8_t>(tag ^ (i * 3u + 1u)));
+                a.upload(pa.data(), pa.size(), 4096);
+                cmds.push_back(std::move(a));
+
+                auto f = rt.alloc_ion(32u * 1024u);
+                std::vector<uint8_t> pf(4096, static_cast<uint8_t>(tag ^ (i * 5u + 2u)));
+                f.upload(pf.data(), pf.size(), 0);
+                cmds.push_back(std::move(f));
+            }
+            cmds.push_back(rt.alloc_ion(48u * 1024u));
+            return cmds;
+        };
+
+        auto p0_r0 = alloc_plan_cmds(rt0, 0x10);
+        auto p0_r1 = alloc_plan_cmds(rt1, 0x20);
+        auto p1_r0 = alloc_plan_cmds(rt0, 0x30);
+        auto p1_r1 = alloc_plan_cmds(rt1, 0x40);
+
+        // Raw driver allocations must stay tiny despite 516 live IonBuffers
+        ASSERT_TRUE(driver.multi_mem.size() <= 8u);
+
+        // Verify slice isolation, bit-exact readback, and D2D copy across sub-allocated slices
+        std::vector<uint8_t> rd(4096, 0);
+        for (size_t i = 0; i < 64; ++i) {
+            p0_r0[2 * i].download(rd.data(), rd.size(), 4096);
+            ASSERT_EQ(rd[0], static_cast<uint8_t>(0x10 ^ (i * 3u + 1u)));
+            ASSERT_EQ(rd[4095], static_cast<uint8_t>(0x10 ^ (i * 3u + 1u)));
+            p1_r1[2 * i + 1].download(rd.data(), rd.size(), 0);
+            ASSERT_EQ(rd[0], static_cast<uint8_t>(0x40 ^ (i * 5u + 2u)));
+        }
+
+        // Cross-slice D2D copy within the same slab chunk must honor both src & dst slab offsets
+        p0_r0[1].copy_from(p0_r0[0], 4096, 4096, 4096);
+        p0_r0[1].download(rd.data(), rd.size(), 4096);
+        ASSERT_EQ(rd[0], static_cast<uint8_t>(0x10 ^ 1u));
+        // Neighboring slice [0, 4096) in p0_r0[1] must remain untouched
+        p0_r0[1].download(rd.data(), rd.size(), 0);
+        ASSERT_EQ(rd[0], static_cast<uint8_t>(0x10 ^ 2u));
+
+        // Zeroing one slice must NOT disturb its neighbor
+        p0_r0[0].zero_range(4096, 4096);
+        p0_r0[0].download(rd.data(), rd.size(), 4096);
+        ASSERT_EQ(rd[0], 0u);
+        p0_r0[1].download(rd.data(), rd.size(), 0);
+        ASSERT_EQ(rd[0], static_cast<uint8_t>(0x10 ^ 2u));
+
+        // Evict plan 0 (simulating KV bucket switch) and verify freed slices coalesce into a larger block
+        const size_t allocs_before = driver.allocations;
+        p0_r0.clear();
+        p0_r1.clear();
+        auto big_coalesced = rt0.alloc_ion(512u * 1024u);
+        ASSERT_EQ(driver.allocations, allocs_before); // Reused coalesced space from existing slab!
+        std::vector<uint8_t> pb(4096, 0xAB);
+        big_coalesced.upload(pb.data(), pb.size(), 0);
+        big_coalesced.download(rd.data(), rd.size(), 0);
+        ASSERT_EQ(rd[0], 0xABu);
+    }
+    driver.verify();
+}
+
+TEST_CASE(pcie_ion_slab_tight_ddr_fallback_and_heap_mask) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_dma = true;
+    driver.dev_count = 1;
+    driver.dev_soc_mode = {0, 0, 0, 0};
+    // Simulate < 32 MiB free DDR: 32 MiB slab chunk alloc fails, must fall back to exact 64 KiB direct alloc!
+    driver.max_single_alloc_bytes = 256u * 1024u;
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        auto b0 = rt.alloc_ion(64u * 1024u);
+        ASSERT_TRUE(b0.valid() && b0.heap_id() == 0);
+        std::array<uint8_t, 64> pat{};
+        pat.fill(0x5C);
+        b0.upload(pat.data(), pat.size(), 128);
+        std::array<uint8_t, 64> out{};
+        b0.download(out.data(), out.size(), 128);
+        ASSERT_TRUE(pat == out);
+
+        // Heap 0 OOM -> must overflow to heap 1 cleanly on PCIe EP too
+        driver.heap_oom[0] = true;
+        auto b1 = rt.alloc_ion(64u * 1024u);
+        ASSERT_TRUE(b1.valid() && b1.heap_id() == 1);
+    }
+    driver.verify();
+}
+
+TEST_CASE(ion_zero_range_drains_inflight_before_device_memset) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_dma = true;
+    driver.allow_memset = true;
+    driver.allow_launch = true;
+    driver.dev_count = 1;
+    driver.dev_soc_mode = {0, 0, 0, 0};
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        auto buf = rt.alloc_ion(8192);
+        std::vector<uint8_t> dirty(8192, 0x7F);
+        buf.upload(dirty.data(), dirty.size(), 0);
+
+        cv84x6::MultiFullnetRequest req;
+        req.num_cores = 4;
+        for (uint32_t c = 0; c < 4; ++c) {
+            req.bdc_cmd_addrs[c] = 0x10000ULL + c * 4096ULL;
+            req.gdma_cmd_addrs[c] = 0x20000ULL + c * 4096ULL;
+            req.cmd_groups[c].push_back({1, 1, 128, 128});
+        }
+        rt.launch_async(req);
+        const unsigned syncs_before = driver.sync_calls;
+        buf.zero_range(0, 4096);
+        ASSERT_TRUE(driver.memset_calls >= 1u);
+        ASSERT_TRUE(driver.sync_before_memset_count > syncs_before);
+
+        std::vector<uint8_t> out(8192, 0);
+        buf.download(out.data(), out.size(), 0);
+        ASSERT_EQ(out[0], 0u);
+        ASSERT_EQ(out[4095], 0u);
+        ASSERT_EQ(out[4096], 0x7Fu);
+    }
+    driver.verify();
+}
+
+TEST_CASE(pcie_ion_slab_concurrent_alloc_release_tsan_safe) {
+    driver = {};
+    driver.multi_ctx = true;
+    driver.allow_dma = true;
+    driver.allow_memset = true;
+    driver.dev_count = 1;
+    driver.dev_soc_mode = {0, 0, 0, 0};
+    driver.max_live_allocs = 16;
+    {
+        cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+        std::atomic<bool> failed{false};
+        std::vector<std::thread> threads;
+        for (int tid = 0; tid < 4; ++tid) {
+            threads.emplace_back([&, tid]() {
+                try {
+                    for (int iter = 0; iter < 32; ++iter) {
+                        const size_t sz = static_cast<size_t>(64 + ((tid * 7 + iter * 13) % 4) * 64) * 1024u;
+                        auto a = rt.alloc_ion(sz);
+                        auto b = rt.alloc_ion(sz);
+                        const uint8_t pat = static_cast<uint8_t>((tid * 31 + iter) | 1);
+                        std::vector<uint8_t> src(sz, pat);
+                        std::vector<uint8_t> dst(sz, 0);
+                        a.upload(src.data(), sz, 0);
+                        b.copy_from(a, 0, 0, sz);
+                        b.download(dst.data(), sz, 0);
+                        if (dst.front() != pat || dst.back() != pat) {
+                            failed.store(true);
+                            return;
+                        }
+                        a.zero_range(0, 4096);
+                        a.download(dst.data(), 4096, 0);
+                        if (dst[0] != 0u || dst[4095] != 0u) {
+                            failed.store(true);
+                            return;
+                        }
+                    }
+                } catch (...) {
+                    failed.store(true);
+                }
+            });
+        }
+        for (auto& t : threads) t.join();
+        ASSERT_TRUE(!failed.load());
+        ASSERT_EQ(driver.multi_mem.size(), 0u);
     }
     driver.verify();
 }

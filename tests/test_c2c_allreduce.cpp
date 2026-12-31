@@ -2726,6 +2726,419 @@ TEST_CASE(c2c_nchip_multichunk_bcast_and_msg_wrap) {
     }
 }
 
+TEST_CASE(c2c_prefill_32layer_hybrid_m11_and_m64_dual_rank_parity) {
+    // Audit 32-layer 3:1 GDN+FA hybrid prefill across M = 1, 2, 8, 9, 11, 64:
+    // 1) Policy resolution: M <= 8 stays single-launch (0), M > 8 defaults to 16L segments.
+    ASSERT_EQ(resolve_c2c_prefill_chunk_policy(1u, 32u, 0).max_layers_per_seg, 0u);
+    ASSERT_EQ(resolve_c2c_prefill_chunk_policy(2u, 32u, 0).max_layers_per_seg, 0u);
+    ASSERT_EQ(resolve_c2c_prefill_chunk_policy(8u, 32u, 0).max_layers_per_seg, 0u);
+    ASSERT_EQ(resolve_c2c_prefill_chunk_policy(9u, 32u, 0).max_layers_per_seg, 16u);
+    ASSERT_EQ(resolve_c2c_prefill_chunk_policy(11u, 32u, 0).max_layers_per_seg, 16u);
+    ASSERT_EQ(resolve_c2c_prefill_chunk_policy(64u, 32u, 0).max_layers_per_seg, 16u);
+
+    // 2) Full 32-layer 3:1 GDN+FA G2 ISA audit at M=11 for default (2x16L) and forced 1x32L.
+    {
+        constexpr uint32_t kLayers = 32u;
+        constexpr uint32_t kM = 11u;
+        constexpr uint32_t kH = 256u;
+        constexpr uint32_t kFfn = 512u;
+        constexpr uint32_t kHeads = 8u;
+        constexpr uint32_t kKvHeads = 2u;
+        constexpr uint32_t kHeadDim = 32u;
+        constexpr uint32_t kGdnK = 4u;
+        constexpr uint32_t kGdnV = 8u;
+        constexpr uint32_t kGdnHd = 32u;
+        constexpr uint32_t kKvBucket = 64u;
+
+        const NeuronLayout nl = plan_neuron_layout(kM, kH, kFfn, kHeads, kKvHeads, kHeadDim,
+                                                   /*attn_output_gate=*/true, kGdnK, kGdnV, kGdnHd,
+                                                   /*allocate_gate_up=*/false, false);
+        const RopeMaskLayout rl = plan_rope_mask_layout(kM, kHeadDim, kKvBucket);
+
+        std::vector<TensorBinding> binds = {
+            {0x100000000ULL, make_tagged_addr(kTagActNeuron, 0), 0},
+            {0x200000000ULL, make_tagged_addr(kTagLayerWeights, 0), 0},
+            {0x300000000ULL, make_tagged_addr(kTagRopeMask, 0), 0},
+            {0x310000000ULL, make_tagged_addr(kTagGdnConvState, 0), 0},
+            {0x320000000ULL, make_tagged_addr(kTagGdnRecState, 0), 0},
+            {0x330000000ULL, make_tagged_addr(16u, 0), 0},
+            {0x400000000ULL, make_tagged_addr(kTagKvKRead, 0), 0},
+            {0x410000000ULL, make_tagged_addr(kTagKvVRead, 0), 0},
+            {0x500000000ULL, make_tagged_addr(kTagKvKWrite, 0), 0},
+            {0x510000000ULL, make_tagged_addr(kTagKvVWrite, 0), 0},
+        };
+        VerifyOptions vopts;
+        vopts.strict_bindings = true;
+
+        for (int env_cl : {0, 1, 4, 8, 16, 32}) {
+            const auto policy = resolve_c2c_prefill_chunk_policy(kM, kLayers, env_cl);
+            MultiCoreCmdBuffer cmd(4, 0);
+            uint16_t msg = 0x18;
+            uint32_t c2c_seq = 0;
+            uint32_t seg_layers = 0;
+            size_t n_segs = 0;
+
+            auto flush_and_check = [&]() {
+                cmd.finalize();
+                VerifyReport rep = verify_cmd_buffer(cmd, binds, vopts);
+                ASSERT_TRUE(rep.ok);
+                ASSERT_EQ(rep.errors.size(), 0u);
+                for (uint32_t c = 0; c < kCoreNum; ++c) {
+                    ASSERT_TRUE(cmd.core(c).bdc_cmd_count() < 500000u);
+                    ASSERT_TRUE(cmd.core(c).gdma_cmd_count() < 200000u);
+                }
+                ++n_segs;
+                cmd = MultiCoreCmdBuffer(4, 0);
+                msg = 0x18;
+                c2c_seq = 0;
+                seg_layers = 0;
+            };
+
+            for (uint32_t i = 0; i < kLayers; ++i) {
+                const bool is_gdn = ((i % 4u) != 3u);
+                TransformerLayerConfig tcfg;
+                tcfg.M = kM;
+                tcfg.kv_bucket = kKvBucket;
+                tcfg.max_seq = 256u;
+                tcfg.hidden_size = kH;
+                tcfg.ffn_size = kFfn;
+                tcfg.n_heads = kHeads;
+                tcfg.n_kv_heads = kKvHeads;
+                tcfg.head_dim = kHeadDim;
+                tcfg.rotary_dim = kHeadDim;
+                tcfg.is_gdn = is_gdn;
+                tcfg.gdn_chunkwise_wy = true;
+                tcfg.gdn_num_k_heads = kGdnK;
+                tcfg.gdn_num_v_heads = kGdnV;
+                tcfg.gdn_head_dim = kGdnHd;
+                tcfg.gdn_conv_kernel = 4u;
+                tcfg.gdn_rec_state_bf16 = true;
+                tcfg.gdn_conv_w_tag = 16u;
+                tcfg.attn_output_gate = true;
+                tcfg.has_qk_norm = true;
+                tcfg.gdn_n_seqs = 1u;
+                tcfg.gdn_conv_slot_stride = 4096ULL;
+                tcfg.gdn_rec_slot_stride = 65536ULL;
+                tcfg.quant.is_gdn = is_gdn;
+                tcfg.quant.group_size = 32u;
+                tcfg.neuron = nl;
+                tcfg.rope_mask = rl;
+                tcfg.skip_start_barrier = (seg_layers > 0u);
+                tcfg.fuse_input_res_norm = (i > 0u);
+
+                TransformerLayerConfig acfg = tcfg;
+                acfg.skip_post_attn_res_norm = true;
+                emit_transformer_attn_and_resnorm_4core(cmd, acfg, msg);
+                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp,
+                                              kM * kH, msg, c2c_seq);
+
+                TransformerLayerConfig fcfg = tcfg;
+                fcfg.skip_start_barrier = true;
+                fcfg.ffn_starts_with_res_norm = true;
+                fcfg.skip_end_residual = true;
+                emit_transformer_ffn_4core(cmd, fcfg, msg);
+                emit_c2c_allreduce_bf16_2chip(cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp,
+                                              kM * kH, msg, c2c_seq);
+
+                ++seg_layers;
+                if (i + 1u < kLayers && should_flush_c2c_prefill_segment(cmd, seg_layers, policy)) {
+                    flush_and_check();
+                }
+            }
+            if (seg_layers > 0u) flush_and_check();
+            if (env_cl == 0 || env_cl == 16) ASSERT_EQ(n_segs, 2u);
+            else if (env_cl == 32) ASSERT_EQ(n_segs, 1u);
+            else if (env_cl == 1) ASSERT_EQ(n_segs, 32u);
+        }
+    }
+
+    // 3) G3 Dual-Rank bit-exact parity at M=11 (odd prefill length):
+    //    Verifies C2C=0 host reference == chunked C2C=1 == single-launch C2C=1 when KV cache
+    //    ION memory is zero-initialized, and confirms uninitialized NaN-poisoned KV slots
+    //    corrupt attention outputs if not zeroed on allocation.
+    {
+        constexpr uint32_t kM = 11u;
+        constexpr uint32_t kLayers = 4u;
+        constexpr uint32_t kH = 128u;
+        constexpr uint32_t kFfn = 256u;
+        constexpr uint32_t kHeads = 4u;
+        constexpr uint32_t kKvHeads = 1u;
+        constexpr uint32_t kHeadDim = 32u;
+        constexpr uint32_t kKvBucket = 64u;
+        constexpr uint32_t kMaxSeq = 64u;
+        constexpr uint32_t kGroupSize = 32u;
+
+        const NeuronLayout nl = plan_neuron_layout(kM, kH, kFfn, kHeads, kKvHeads, kHeadDim,
+                                                   false, 0, 0, 0, false, false);
+        const RopeMaskLayout rl = plan_rope_mask_layout(kM, kHeadDim, kKvBucket);
+        const uint32_t q_dim = kHeads * kHeadDim;
+        const uint32_t kv_dim = kKvHeads * kHeadDim;
+
+        struct RankImg {
+            std::array<LayerWeightOffsets, kLayers> woff{};
+            std::vector<uint8_t> weight_bytes;
+            uint64_t kv_stride = 0;
+            uint64_t kv_total = 0;
+        };
+        auto build_img = [&](uint32_t seed) -> RankImg {
+            RankImg img;
+            uint64_t cur = 0;
+            auto alloc_a = [&](size_t bytes) -> uint64_t {
+                const uint64_t off = cur;
+                cur += align_up_sz(bytes, 256u);
+                return off;
+            };
+            struct PF { uint64_t off; uint32_t len; uint32_t s; };
+            struct PQ { uint64_t w; uint64_t q; uint32_t N; uint32_t K; uint32_t s; };
+            std::vector<PF> fs;
+            std::vector<PQ> qs;
+            auto add_n = [&](uint32_t len, uint32_t s) {
+                uint64_t o = alloc_a(len * sizeof(float));
+                fs.push_back({o, len, s});
+                return o;
+            };
+            auto add_q = [&](uint32_t N, uint32_t K, uint64_t& w, uint64_t& q, uint32_t s) {
+                w = alloc_a(static_cast<size_t>(N) * (K / 2u));
+                q = alloc_a(static_cast<size_t>(N) * (K / kGroupSize) * sizeof(uint32_t));
+                qs.push_back({w, q, N, K, s});
+            };
+            for (uint32_t l = 0; l < kLayers; ++l) {
+                auto& w = img.woff[l];
+                w.attn_norm_w = add_n(kH, 11u + l * 7u);
+                w.ffn_norm_w  = add_n(kH, 23u + l * 7u);
+                w.q_norm_w    = add_n(kHeadDim, 37u + l * 7u);
+                w.k_norm_w    = add_n(kHeadDim, 41u + l * 7u);
+                const uint32_t rs = seed * 1000u + l * 31u;
+                add_q(q_dim, kH, w.q_w, w.q_q, rs + 1u);
+                add_q(kv_dim, kH, w.k_w, w.k_q, rs + 2u);
+                add_q(kv_dim, kH, w.v_w, w.v_q, rs + 3u);
+                add_q(kH, q_dim, w.o_w, w.o_q, rs + 4u);
+                add_q(kFfn, kH, w.gate_w, w.gate_q, rs + 5u);
+                add_q(kFfn, kH, w.up_w, w.up_q, rs + 6u);
+                add_q(kH, kFfn, w.down_w, w.down_q, rs + 7u);
+            }
+            img.weight_bytes.assign(align_up_sz(static_cast<size_t>(cur), 4096u), 0);
+            for (const auto& f : fs) {
+                auto* dst = reinterpret_cast<float*>(img.weight_bytes.data() + f.off);
+                for (uint32_t i = 0; i < f.len; ++i) {
+                    dst[i] = 1.0f + 0.1f * static_cast<float>(static_cast<int>((i * 5u + f.s) % 11u) - 5) / 5.0f;
+                }
+            }
+            for (const auto& q : qs) {
+                uint8_t* wp = img.weight_bytes.data() + q.w;
+                for (size_t i = 0; i < static_cast<size_t>(q.N) * (q.K / 2u); ++i) {
+                    wp[i] = static_cast<uint8_t>(((i * 3u + q.s) & 0xFu) | (((i * 7u + q.s + 1u) & 0xFu) << 4));
+                }
+                auto* qp = reinterpret_cast<uint32_t*>(img.weight_bytes.data() + q.q);
+                for (size_t g = 0; g < static_cast<size_t>(q.N) * (q.K / kGroupSize); ++g) {
+                    qp[g] = pack_dq2_scale_zp(f32_to_bf16(0.02f), f32_to_bf16(7.5f));
+                }
+            }
+            img.kv_stride = align_up_sz(static_cast<size_t>(kKvHeads) * kMaxSeq * kHeadDim * sizeof(uint16_t), 4096u);
+            img.kv_total = img.kv_stride * kLayers;
+            return img;
+        };
+
+        const std::array<RankImg, 2> imgs = {build_img(1u), build_img(2u)};
+        std::vector<uint16_t> init_hidden(static_cast<size_t>(kM) * kH);
+        for (size_t i = 0; i < init_hidden.size(); ++i) {
+            init_hidden[i] = f32_to_bf16(static_cast<float>(static_cast<int>((i * 19u + 3u) % 31u) - 15) * 0.05f);
+        }
+        std::vector<uint8_t> init_rm(static_cast<size_t>(rl.total_bytes), 0);
+        {
+            auto* cos_p = reinterpret_cast<float*>(init_rm.data() + rl.cos_off);
+            auto* sin_p = reinterpret_cast<float*>(init_rm.data() + rl.sin_off);
+            auto* mask_p = reinterpret_cast<float*>(init_rm.data() + rl.mask_off);
+            for (uint32_t m = 0; m < kM; ++m) {
+                for (uint32_t d = 0; d < kHeadDim / 2u; ++d) {
+                    const float ang = static_cast<float>(m) * 0.1f / static_cast<float>(1u + d);
+                    cos_p[m * (kHeadDim / 2u) + d] = std::cos(ang);
+                    sin_p[m * (kHeadDim / 2u) + d] = std::sin(ang);
+                }
+                for (uint32_t k = 0; k < kKvBucket; ++k) {
+                    mask_p[m * kKvBucket + k] = (k <= m) ? 0.0f : -1e9f;
+                }
+            }
+        }
+
+        auto make_cfg = [&](size_t r, uint32_t l) {
+            TransformerLayerConfig cfg;
+            cfg.M = kM;
+            cfg.kv_bucket = kKvBucket;
+            cfg.max_seq = kMaxSeq;
+            cfg.hidden_size = kH;
+            cfg.ffn_size = kFfn;
+            cfg.n_heads = kHeads;
+            cfg.n_kv_heads = kKvHeads;
+            cfg.head_dim = kHeadDim;
+            cfg.rotary_dim = kHeadDim;
+            cfg.has_qk_norm = true;
+            cfg.use_multi_proj = true;
+            cfg.use_fused_swiglu = true;
+            cfg.use_fused_res_norm = true;
+            cfg.use_k_outer_resident_y = true;
+            cfg.quant.group_size = kGroupSize;
+            cfg.neuron = nl;
+            cfg.rope_mask = rl;
+            cfg.weights = imgs[r].woff[l];
+            cfg.kv_k_layer_offset = l * imgs[r].kv_stride;
+            cfg.kv_v_layer_offset = l * imgs[r].kv_stride;
+            return cfg;
+        };
+
+        auto init_emus = [&](std::array<IsaEmulator, 2>& emus, bool poison_kv_nan) {
+            for (size_t r = 0; r < 2u; ++r) {
+                emus[r].clear_regions();
+                emus[r].alloc_region(kTagActNeuron, static_cast<size_t>(nl.total_bytes), true, true);
+                emus[r].write_region(kTagActNeuron, nl.hidden, init_hidden.data(),
+                                     init_hidden.size() * sizeof(uint16_t));
+                emus[r].alloc_region(kTagLayerWeights, imgs[r].weight_bytes.size(), false, false);
+                emus[r].write_region(kTagLayerWeights, 0, imgs[r].weight_bytes.data(),
+                                     imgs[r].weight_bytes.size());
+                emus[r].alloc_region(kTagRopeMask, init_rm.size(), false, false);
+                emus[r].write_region(kTagRopeMask, 0, init_rm.data(), init_rm.size());
+                auto* kr = emus[r].alloc_region(kTagKvKRead, static_cast<size_t>(imgs[r].kv_total), true, false);
+                auto* vr = emus[r].alloc_region(kTagKvVRead, static_cast<size_t>(imgs[r].kv_total), true, false);
+                if (poison_kv_nan) {
+                    // Simulate uninitialized ION DDR carrying stale BF16 qNaN (0x7FC0) in padded KV slots
+                    std::vector<uint16_t> nans(static_cast<size_t>(imgs[r].kv_total) / 2u, 0x7FC0u);
+                    std::memcpy(kr, nans.data(), static_cast<size_t>(imgs[r].kv_total));
+                    std::memcpy(vr, nans.data(), static_cast<size_t>(imgs[r].kv_total));
+                }
+                emus[r].bind_alias_region(kTagKvKWrite, kTagKvKRead, 0,
+                                          static_cast<size_t>(imgs[r].kv_total), true);
+                emus[r].bind_alias_region(kTagKvVWrite, kTagKvVRead, 0,
+                                          static_cast<size_t>(imgs[r].kv_total), true);
+            }
+        };
+
+        auto read_out = [&](const IsaEmulator& emu) {
+            const size_t n = static_cast<size_t>(kM) * kH;
+            std::vector<uint16_t> h(n), p(n);
+            emu.read_region(kTagActNeuron, nl.hidden, h.data(), n * sizeof(uint16_t));
+            emu.read_region(kTagActNeuron, nl.proj_tmp, p.data(), n * sizeof(uint16_t));
+            for (size_t i = 0; i < n; ++i) {
+                h[i] = f32_to_bf16(bf16_to_f32(h[i]) + bf16_to_f32(p[i]));
+            }
+            return h;
+        };
+
+        // Reference: C2C=0 host BF16 AllReduce with zero-initialized KV cache
+        std::array<IsaEmulator, 2> ref_emus;
+        init_emus(ref_emus, /*poison_kv_nan=*/false);
+        for (uint32_t l = 0; l < kLayers; ++l) {
+            for (size_t r = 0; r < 2u; ++r) {
+                TransformerLayerConfig acfg = make_cfg(r, l);
+                acfg.fuse_input_res_norm = (l > 0u);
+                acfg.skip_post_attn_res_norm = true;
+                MultiCoreCmdBuffer acmd(4, 0);
+                uint16_t msg = 0x18;
+                emit_transformer_attn_and_resnorm_4core(acmd, acfg, msg);
+                acmd.finalize();
+                ASSERT_TRUE(ref_emus[r].execute(acmd).ok);
+            }
+            const size_t n = static_cast<size_t>(kM) * kH;
+            std::vector<uint16_t> p0(n), p1(n);
+            ref_emus[0].read_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+            ref_emus[1].read_region(kTagActNeuron, nl.proj_tmp, p1.data(), n * sizeof(uint16_t));
+            for (size_t i = 0; i < n; ++i) p0[i] = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]));
+            ref_emus[0].write_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+            ref_emus[1].write_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+
+            for (size_t r = 0; r < 2u; ++r) {
+                TransformerLayerConfig fcfg = make_cfg(r, l);
+                fcfg.ffn_starts_with_res_norm = true;
+                fcfg.skip_end_residual = true;
+                MultiCoreCmdBuffer fcmd(4, 0);
+                uint16_t msg = 0x18;
+                emit_transformer_ffn_4core(fcmd, fcfg, msg);
+                fcmd.finalize();
+                ASSERT_TRUE(ref_emus[r].execute(fcmd).ok);
+            }
+            ref_emus[0].read_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+            ref_emus[1].read_region(kTagActNeuron, nl.proj_tmp, p1.data(), n * sizeof(uint16_t));
+            for (size_t i = 0; i < n; ++i) p0[i] = f32_to_bf16(bf16_to_f32(p0[i]) + bf16_to_f32(p1[i]));
+            ref_emus[0].write_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+            ref_emus[1].write_region(kTagActNeuron, nl.proj_tmp, p0.data(), n * sizeof(uint16_t));
+        }
+        const auto ref_out = read_out(ref_emus[0]);
+        for (uint16_t v : ref_out) {
+            ASSERT_TRUE(std::isfinite(bf16_to_f32(v)));
+        }
+
+        // Compare chunked (1L, 2L) and single-launch (4L) C2C=1 against C2C=0 host reference
+        for (int cl : {1, 2, 4}) {
+            const auto pol = resolve_c2c_prefill_chunk_policy(kM, kLayers, cl);
+            std::array<std::vector<std::unique_ptr<MultiCoreCmdBuffer>>, 2> segs;
+            for (size_t r = 0; r < 2u; ++r) {
+                auto cmd = std::make_unique<MultiCoreCmdBuffer>(4, 0);
+                uint16_t msg = 0x18;
+                uint32_t c2c_seq = 0;
+                uint32_t seg_layers = 0;
+                for (uint32_t l = 0; l < kLayers; ++l) {
+                    TransformerLayerConfig acfg = make_cfg(r, l);
+                    acfg.skip_start_barrier = (seg_layers > 0u);
+                    acfg.fuse_input_res_norm = (l > 0u);
+                    acfg.skip_post_attn_res_norm = true;
+                    emit_transformer_attn_and_resnorm_4core(*cmd, acfg, msg);
+                    emit_c2c_allreduce_bf16_2chip(*cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp,
+                                                  kM * kH, msg, c2c_seq);
+                    TransformerLayerConfig fcfg = make_cfg(r, l);
+                    fcfg.skip_start_barrier = true;
+                    fcfg.ffn_starts_with_res_norm = true;
+                    fcfg.skip_end_residual = true;
+                    emit_transformer_ffn_4core(*cmd, fcfg, msg);
+                    emit_c2c_allreduce_bf16_2chip(*cmd, kTagActNeuron, nl.proj_tmp, nl.proj_tmp,
+                                                  kM * kH, msg, c2c_seq);
+                    ++seg_layers;
+                    if (l + 1u < kLayers && should_flush_c2c_prefill_segment(*cmd, seg_layers, pol)) {
+                        cmd->finalize();
+                        segs[r].push_back(std::move(cmd));
+                        cmd = std::make_unique<MultiCoreCmdBuffer>(4, 0);
+                        msg = 0x18;
+                        c2c_seq = 0;
+                        seg_layers = 0;
+                    }
+                }
+                if (seg_layers > 0u) {
+                    cmd->finalize();
+                    segs[r].push_back(std::move(cmd));
+                }
+            }
+            ASSERT_EQ(segs[0].size(), segs[1].size());
+
+            std::array<IsaEmulator, 2> emus;
+            init_emus(emus, /*poison_kv_nan=*/false);
+            for (size_t s = 0; s < segs[0].size(); ++s) {
+                ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(
+                                emus[0], emus[1], *segs[0][s], *segs[1][s], true).ok);
+            }
+            const auto out0 = read_out(emus[0]);
+            const auto out1 = read_out(emus[1]);
+            ASSERT_EQ(out0.size(), ref_out.size());
+            ASSERT_EQ(std::memcmp(out0.data(), ref_out.data(), ref_out.size() * sizeof(uint16_t)), 0);
+            ASSERT_EQ(std::memcmp(out1.data(), ref_out.data(), ref_out.size() * sizeof(uint16_t)), 0);
+
+            // Prove stale unzeroed NaN KV slots propagate NaN (why MultiBufferState must zero ION)
+            if (cl == 4) {
+                std::array<IsaEmulator, 2> dirty_emus;
+                init_emus(dirty_emus, /*poison_kv_nan=*/true);
+                ASSERT_TRUE(IsaEmulator::execute_dual_rank_c2c(
+                                dirty_emus[0], dirty_emus[1], *segs[0][0], *segs[1][0], true).ok);
+                const auto dirty_out = read_out(dirty_emus[0]);
+                bool saw_nan = false;
+                for (uint16_t v : dirty_out) {
+                    if (!std::isfinite(bf16_to_f32(v))) {
+                        saw_nan = true;
+                        break;
+                    }
+                }
+                ASSERT_TRUE(saw_nan);
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("c2c allreduce");
 }
