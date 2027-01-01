@@ -424,10 +424,24 @@ ggml_status ShortConvRequest::run() {
         return true;
     };
 
+    const bool want_norm_out =
+        g.has_output_norm &&
+        ((g.output_norm_tensor != nullptr &&
+          (!g.has_lm_head || (g.output_norm_tensor->flags & GGML_TENSOR_FLAG_OUTPUT) != 0)) ||
+         (g.h_nextn_tensor != nullptr &&
+          (!g.has_lm_head || (g.h_nextn_tensor->flags & GGML_TENSOR_FLAG_OUTPUT) != 0)));
+    const bool need_all_hidden_for_norm =
+        want_norm_out &&
+        (!g.has_lm_head ||
+         (g.output_norm_tensor != nullptr && static_cast<uint32_t>(g.output_norm_tensor->ne[1]) == g.M &&
+          g.n_outputs != g.M) ||
+         (g.h_nextn_tensor != nullptr && static_cast<uint32_t>(g.h_nextn_tensor->ne[1]) == g.M &&
+          g.n_outputs != g.M));
+
     if (can_batched_decode) {
         uint32_t rel_row0 = 0;
         head_fused_directly = check_contig_head_in_range(0u, g.M, rel_row0);
-        if (!head_fused_directly && g.has_lm_head && g.n_outputs > 0) {
+        if ((!head_fused_directly && g.has_lm_head && g.n_outputs > 0) || need_all_hidden_for_norm) {
             all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
         }
         auto st = run_batched_decode(head_fused_directly, head_fused_directly ? g.n_outputs : 0u, rel_row0);
@@ -438,6 +452,9 @@ ggml_status ShortConvRequest::run() {
     if (single_chunk) {
         uint32_t rel_row0 = 0;
         head_fused_directly = check_contig_head_in_range(0u, g.M, rel_row0);
+        if (need_all_hidden_for_norm) {
+            all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
+        }
         auto st = run_chunk(0, g.M, sc_rs_head, head_fused_directly,
                             head_fused_directly ? g.n_outputs : 0u, rel_row0);
         if (st != GGML_STATUS_SUCCESS) return st;
@@ -451,6 +468,9 @@ ggml_status ShortConvRequest::run() {
     if (n_seqs == 1u && check_contig_head_in_range(last_t0, last_cm, tail_head_row0)) {
         head_fused_directly = true;
     } else if (g.has_lm_head && g.n_outputs > 0) {
+        all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
+    }
+    if (need_all_hidden_for_norm && all_hidden_bf16.empty()) {
         all_hidden_bf16.resize(static_cast<size_t>(g.M) * H);
     }
 
@@ -553,6 +573,66 @@ ggml_status ShortConvRequest::output() {
         hup.fill_request(hreq);
         rt->launch_sync(hreq);
         ctx.stats.multi_fullnet_launches++;
+        last_norm_ion_off = n_off;
+    }
+
+    // 5b. Deliver result_norm / t_embd when marked OUTPUT (e.g. embedding mode or audio/speech hidden state)
+    if (g.has_output_norm && g.output_norm_w) {
+        auto write_norm_target = [&](const ggml_tensor* dst) {
+            if (!dst) return;
+            const bool is_out = !g.has_lm_head || ((dst->flags & GGML_TENSOR_FLAG_OUTPUT) != 0);
+            if (!is_out) return;
+            const uint32_t dst_rows = static_cast<uint32_t>(dst->ne[1]);
+            if (dst_rows == 0 || static_cast<uint32_t>(dst->ne[0]) != H) return;
+            const size_t n_elems = static_cast<size_t>(dst_rows) * H;
+            ctx.host_f32_hnextn.resize(n_elems);
+            if (g.has_lm_head && g.n_outputs == dst_rows) {
+                const uint8_t* m_neu = ctx.opt_mmap_ion ? static_cast<const uint8_t*>(ctx.neuron_ion.map()) : nullptr;
+                if (m_neu) {
+                    ctx.neuron_ion.invalidate(last_norm_ion_off, n_elems * sizeof(uint16_t));
+                    bf16_to_f32_vec(reinterpret_cast<const uint16_t*>(m_neu + last_norm_ion_off),
+                                    ctx.host_f32_hnextn.data(), n_elems);
+                } else {
+                    ctx.host_bf16_out.resize(n_elems);
+                    ctx.neuron_ion.download(ctx.host_bf16_out.data(), n_elems * sizeof(uint16_t), last_norm_ion_off);
+                    bf16_to_f32_vec(ctx.host_bf16_out.data(), ctx.host_f32_hnextn.data(), n_elems);
+                }
+                if (std::fabs(g.logit_scale - 1.0f) > 1e-6f && std::fabs(g.logit_scale) > 1e-12f) {
+                    const float inv_s = 1.0f / g.logit_scale;
+                    for (size_t k = 0; k < n_elems; ++k) ctx.host_f32_hnextn[k] *= inv_s;
+                }
+            } else if (!all_hidden_bf16.empty() && all_hidden_bf16.size() >= static_cast<size_t>(g.M) * H) {
+                std::vector<float> gamma(H);
+                BufferContext* nbuf = (g.output_norm_w->buffer == wbuf0_hdl) ? wbuf0 : head_buf;
+                if (!nbuf) return;
+                nbuf->read_raw(nbuf->offset_of(g.output_norm_w), gamma.data(), H * sizeof(float));
+                for (uint32_t r = 0; r < dst_rows; ++r) {
+                    const uint32_t src_r = (dst_rows == g.M || !g.inp_out_ids)
+                                               ? r
+                                               : static_cast<uint32_t>(out_ids_host[r]);
+                    if (src_r >= g.M) continue;
+                    const uint16_t* src_p = all_hidden_bf16.data() + static_cast<size_t>(src_r) * H;
+                    float* dst_p = ctx.host_f32_hnextn.data() + static_cast<size_t>(r) * H;
+                    bf16_to_f32_vec(src_p, dst_p, H);
+                    double sum2 = 0.0;
+                    for (uint32_t k = 0; k < H; ++k) {
+                        const double v = static_cast<double>(dst_p[k]);
+                        sum2 += v * v;
+                    }
+                    const float inv = 1.0f / std::sqrt(static_cast<float>(sum2 / H) + g.output_norm_eps);
+                    for (uint32_t k = 0; k < H; ++k) {
+                        dst_p[k] = bf16_to_f32(f32_to_bf16(dst_p[k] * inv * gamma[k]));
+                    }
+                }
+            } else {
+                return;
+            }
+            write_tensor_from_host(dst, ctx.host_f32_hnextn.data(), n_elems * sizeof(float), /*keep_shadow=*/true);
+        };
+        write_norm_target(g.output_norm_tensor);
+        if (g.h_nextn_tensor != nullptr && g.h_nextn_tensor != g.output_norm_tensor) {
+            write_norm_target(g.h_nextn_tensor);
+        }
     }
 
     // 6. Deliver logits / backend sampling
@@ -747,6 +827,7 @@ ggml_status ShortConvRequest::run_batched_decode(bool fuse_head_here, uint32_t h
     plan.cmd.fill_request(req);
     rt->launch_sync(req);
     ctx.stats.multi_fullnet_launches++;
+    if (plan.includes_head) last_norm_ion_off = plan.off_norm;
 
     if (!all_hidden_bf16.empty()) {
         ctx.neuron_ion.download(all_hidden_bf16.data(),
@@ -935,6 +1016,7 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
     plan.cmd.fill_request(req);
     rt->launch_sync(req);
     ctx.stats.multi_fullnet_launches++;
+    if (plan.includes_head) last_norm_ion_off = plan.off_norm;
 
     if (!all_hidden_bf16.empty()) {
         ctx.neuron_ion.download(all_hidden_bf16.data() + static_cast<size_t>(tok_start) * H,

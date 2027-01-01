@@ -378,6 +378,93 @@ struct AudioVocoderGenPlan {
     uint32_t T_dec = 0, C_dec = 0, T_cond = 0, C_cond = 0, T_out = 0, C_out = 0, style_dim = 0;
 };
 
+struct AudioLfmModelSlab {
+    WhisperPackedSlab wslab;
+    IonBuffer aux_ion;     // 1D F32 norms/biases, time-major conv_dw, packed stem conv2d/dw2d weights
+    IonBuffer pad_w_ion;   // 64-aligned padded weights (DQ2 W8/BF16) for unaligned-N or 3D multi-slice heads
+    std::vector<WhisperPackedMat> head_cb_mats; // Per-codebook [K, vocab_pad] mats for 3D batched output head
+    struct LayerOffs {
+        uint64_t ln1_w = 0;
+        uint64_t attn_post_w = 0;
+        uint64_t ln2_w = 0;
+        uint64_t ffn_post_w = 0;
+        uint64_t q_nw = 0;
+        uint64_t k_nw = 0;
+        uint64_t conv_dw_w = 0;
+        WhisperPackedMat attn_gate_mat;
+        bool has_padded_gate = false;
+    };
+    std::vector<LayerOffs> layer_offs;
+    struct StemStageOffs {
+        bool is_dw = false;
+        uint64_t w_off = 0;
+        uint64_t b_off = 0;
+        uint64_t pw_w_off = 0;
+        uint64_t pw_b_off = 0;
+        uint32_t in_ch = 0;
+        uint32_t out_ch = 0;
+        uint32_t pw_k_pad = 0;
+        uint32_t pw_oc_pad = 0;
+        uint32_t k_pad = 0;
+        uint32_t oc_pad = 0;
+    };
+    std::vector<StemStageOffs> stem_offs;
+    uint64_t off_pre_enc_b = 0;
+    uint64_t off_post_ln_w = 0;
+    uint64_t off_mm0_w = 0;
+    uint64_t off_mm0_b = 0;
+    uint64_t off_mm1_b = 0;
+    uint64_t off_mm3_b = 0;
+    uint64_t off_proj_in_b = 0;
+    uint64_t off_head_norm_w = 0;
+    uint64_t off_out_proj_b = 0;
+    WhisperPackedMat out_proj_mat;
+    bool has_padded_out_proj = false;
+    // Host-side cached tables for tiny embedding/FSQ lookups (all_known / depthformer / codec prologue)
+    std::vector<float> host_embd_w;      // [n_cb, n_vocab, H]
+    std::vector<float> host_out_embd_w;  // [n_cb, n_vocab, H_backbone]
+    std::vector<float> host_mask_embd;   // [H]
+    std::vector<float> host_quant_cb;    // [n_vocab_q, n_lvl]
+    std::vector<float> host_quant_out_w; // [q_dim, n_cb * n_lvl]
+    std::vector<float> host_quant_out_b; // [q_dim]
+    std::vector<float> host_in_proj_w;   // [H, q_dim]
+    std::vector<float> host_in_proj_b;   // [H]
+    RopeFreqTable rope_table;
+    uint32_t H = 0;
+    uint32_t n_cb = 0;
+    uint32_t n_vocab = 0;
+    uint32_t vocab_pad = 0;
+    uint32_t out_dim = 0;
+    uint32_t out_dim_pad = 0;
+    uint32_t kv_prefix = 0;
+};
+
+struct AudioLfmProg {
+    std::vector<detail::StaticProgram> progs;
+    IonBuffer act_ion;
+    IonBuffer state_ion;
+    IonBuffer dyn_ion;
+    uint64_t off_in = 0;
+    uint64_t off_add_in = 0;
+    uint64_t off_out = 0;
+    uint64_t off_ds0_in = 0;
+    uint64_t off_ds1_in = 0;
+    uint64_t off_ds2_in = 0;
+    uint64_t off_rope_cos = 0;
+    uint64_t off_rope_sin = 0;
+    uint64_t off_mask = 0;
+    std::vector<uint64_t> conv_state_offs;
+    std::vector<uint64_t> k_state_offs;
+    std::vector<uint64_t> v_state_offs;
+    uint32_t S = 0;
+    uint32_t raw_frames = 0;
+    uint32_t ds1_t = 0;
+    uint32_t ds2_t = 0;
+    uint32_t kv_bucket = 0;
+    uint32_t num_cores = 0;
+    uint32_t core_start = 0;
+};
+
 struct ConformerBackendState {
     std::unordered_map<uint64_t, ConformerStftPlan> stft_plans;
     std::unordered_map<uint64_t, ConformerEncPlan> enc_plans;
@@ -402,6 +489,9 @@ struct ConformerBackendState {
     std::deque<uint64_t> audio_lstm_lru;
     std::unordered_map<uint64_t, AudioVocoderGenPlan> audio_vocoder_plans;
     std::deque<uint64_t> audio_vocoder_lru;
+    std::unordered_map<uint64_t, AudioLfmModelSlab> audio_lfm_slabs;
+    std::unordered_map<uint64_t, AudioLfmProg> audio_lfm_progs;
+    std::deque<uint64_t> audio_lfm_prog_lru;
     static constexpr size_t kMaxEncPlans = 8;
     static constexpr size_t kMaxAudioCausalProgs = 64;
 

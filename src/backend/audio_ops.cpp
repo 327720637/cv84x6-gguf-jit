@@ -6,6 +6,7 @@
 #include "fallback_ops.hpp"
 #include "fallback_view.hpp"
 #include "tensor.hpp"
+#include "weights.hpp"
 #include "workers.hpp"
 
 #include <algorithm>
@@ -20,6 +21,76 @@
 #endif
 
 namespace cv84x6::backend {
+
+bool try_supports_batched_3d_leaf_matmul(const ggml_tensor* op, bool& out_supported) {
+    if (!op || op->op != GGML_OP_MUL_MAT || op->type != GGML_TYPE_F32) return false;
+    if (!op->src[0] || !op->src[1] || op->src[2] != nullptr || op->src[3] != nullptr) return false;
+    const auto* w = op->src[0];
+    const auto* x = op->src[1];
+    if (w->op != GGML_OP_NONE || w->view_src != nullptr || !ggml_is_contiguous(w)) return false;
+    if (w->ne[2] < 2 || w->ne[3] != 1) return false;
+    if (x->type != GGML_TYPE_F32 || x->ne[1] != 1 || x->ne[3] != 1 || x->ne[0] != w->ne[0]) return false;
+    if (x->ne[2] < w->ne[2] || (x->ne[2] % w->ne[2]) != 0) return false;
+    const bool ok_dense = ((w->type == GGML_TYPE_BF16 || w->type == GGML_TYPE_F16 || w->type == GGML_TYPE_F32) &&
+                           w->ne[0] > 0 && w->ne[1] > 0);
+    const bool ok_q = is_repackable_weight(w);
+    if (ok_dense || ok_q) {
+        out_supported = true;
+        return true;
+    }
+    return false;
+}
+
+bool is_reshaped_3d_quant_get_rows(const ggml_tensor* op) {
+    if (!op || op->op != GGML_OP_GET_ROWS || op->type != GGML_TYPE_F32) return false;
+    if (!op->src[0] || !op->src[1] || op->src[1]->type != GGML_TYPE_I32) return false;
+    const auto* src0 = op->src[0];
+    const auto* idx = op->src[1];
+    if (src0->view_src == nullptr || src0->view_offs != 0 || !ggml_is_contiguous(src0)) return false;
+    if (src0->ne[2] < 2 || src0->ne[3] != 1) return false;
+    const auto* base = src0->view_src;
+    if (base->view_src != nullptr || !ggml_is_contiguous(base)) return false;
+    if (base->ne[0] != src0->ne[0] || base->ne[1] != src0->ne[1] * src0->ne[2] ||
+        base->ne[2] != 1 || base->ne[3] != 1) {
+        return false;
+    }
+    if (!is_repackable_weight(base)) return false;
+    if (idx->ne[2] != 1 || idx->ne[3] != 1 || idx->ne[1] != src0->ne[2]) return false;
+    return true;
+}
+
+bool try_supports_reshaped_3d_quant_get_rows(const ggml_tensor* op, bool& out_supported) {
+    if (!is_reshaped_3d_quant_get_rows(op)) return false;
+    out_supported = true;
+    return true;
+}
+
+ggml_status exec_reshaped_3d_quant_get_rows(const ggml_tensor* node) {
+    const auto* src0 = node->src[0];
+    const auto* base = src0->view_src;
+    const auto* idx = node->src[1];
+    const int64_t H = src0->ne[0];
+    const int64_t V = src0->ne[1];
+    const int64_t C = src0->ne[2];
+    const int64_t R = idx->ne[0];
+    auto tbl = fetch_tensor_as_f32_flat(base);
+    auto ids = fetch_tensor_i64_flat(idx);
+    if (tbl.size() < static_cast<size_t>(H * V * C) || ids.size() < static_cast<size_t>(R * C)) {
+        return GGML_STATUS_FAILED;
+    }
+    std::vector<float> out(static_cast<size_t>(H * R * C), 0.0f);
+    for (int64_t c = 0; c < C; ++c) {
+        for (int64_t r = 0; r < R; ++r) {
+            const int64_t row_i = ids[static_cast<size_t>(c * R + r)];
+            if (row_i < 0 || row_i >= V) return GGML_STATUS_FAILED;
+            const float* src_row = tbl.data() + static_cast<size_t>((c * V + row_i) * H);
+            float* dst_row = out.data() + static_cast<size_t>((c * R + r) * H);
+            std::memcpy(dst_row, src_row, static_cast<size_t>(H) * sizeof(float));
+        }
+    }
+    store_f32_to_tensor(node, out);
+    return GGML_STATUS_SUCCESS;
+}
 
 #ifdef CV84X6_GGML_HAS_AUDIO_EXT_OPS
 
@@ -1600,6 +1671,10 @@ ggml_status exec_audio_gated_delta_net(const ggml_tensor* node) {
 
 bool try_supports_audio_op(const ggml_tensor* op, bool& out_supported) {
     if (!op) return false;
+    if (try_supports_batched_3d_leaf_matmul(op, out_supported) ||
+        try_supports_reshaped_3d_quant_get_rows(op, out_supported)) {
+        return true;
+    }
     switch (op->op) {
         case GGML_OP_ADD1:
             out_supported = op->src[0] && op->src[1] && fallback_float(op->type) &&
@@ -2080,6 +2155,13 @@ bool try_execute_audio_single_op_fallback(const ggml_tensor* node, ggml_status& 
             }
             return false;
 
+        case GGML_OP_GET_ROWS:
+            if (is_reshaped_3d_quant_get_rows(node)) {
+                out_status = exec_reshaped_3d_quant_get_rows(node);
+                return true;
+            }
+            return false;
+
         default:
             return false;
     }
@@ -2087,11 +2169,16 @@ bool try_execute_audio_single_op_fallback(const ggml_tensor* node, ggml_status& 
 
 #else
 
-bool try_supports_audio_op(const ggml_tensor*, bool&) {
-    return false;
+bool try_supports_audio_op(const ggml_tensor* op, bool& out_supported) {
+    return try_supports_batched_3d_leaf_matmul(op, out_supported) ||
+           try_supports_reshaped_3d_quant_get_rows(op, out_supported);
 }
 
-bool try_execute_audio_single_op_fallback(const ggml_tensor*, ggml_status&) {
+bool try_execute_audio_single_op_fallback(const ggml_tensor* node, ggml_status& out_status) {
+    if (is_reshaped_3d_quant_get_rows(node)) {
+        out_status = exec_reshaped_3d_quant_get_rows(node);
+        return true;
+    }
     return false;
 }
 

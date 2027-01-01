@@ -77,6 +77,25 @@ struct BidirAttentionConfig {
     uint64_t offset_attn_mask = 0; // [S, kv_bucket] F32 or [n_heads, S, kv_bucket] F32 (0.0 visible, -1e9 masked)
     uint64_t attn_mask_head_stride = 0; // Byte stride between adjacent heads' masks (0 = broadcast 2D mask across heads)
 
+    // Optional streaming KV prefix (total KV length S_kv = kv_prefix + S):
+    //   Pre-rotated K_prefix / V_prefix live as planar [kv_prefix, n_kv_heads * head_dim] BF16
+    //   at (tag_kv_state, offset_k_state_in / offset_v_state_in).
+    //   When write_kv_state_out == true, trailing kv_prefix rows [S .. S + kv_prefix) of
+    //   [K_prefix | K_new] and [V_prefix | V_new] are written back in planar layout.
+    uint32_t kv_prefix = 0;
+    bool write_kv_state_out = false;
+    uint8_t tag_kv_state = 4;
+    uint64_t offset_k_state_in = 0;
+    uint64_t offset_v_state_in = 0;
+    uint64_t offset_k_state_out = 0;
+    uint64_t offset_v_state_out = 0;
+
+    // Optional per-head sigmoid gate on attention output:
+    //   gate logits [S, attn_gate_stride] BF16 in tag_act (attn_gate_stride == 0 -> n_heads).
+    bool has_attn_gate = false;
+    uint64_t offset_attn_gate = 0;
+    uint32_t attn_gate_stride = 0;
+
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
     uint16_t kv_ready_msg_id = 0x1A; // Used only when n_kv_heads < num_cores (shared KV sync)

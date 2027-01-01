@@ -72,6 +72,7 @@ struct ShortConvRequest {
     RepackedTensorInfo lm_meta{};
     bool lm_head_bf16 = false;
     bool head_fused_directly = false;
+    uint64_t last_norm_ion_off = 0;
 
     // Fixed tag map for this executor (all tags strictly in [4..29], pairwise disjoint):
     //   4 = ActNeuron, 9 = wbuf0, 10 = RopeMask, 11 = head_buf (lm_head), 12 = LogitsOut,

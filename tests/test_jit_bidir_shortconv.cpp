@@ -2901,6 +2901,213 @@ TEST_CASE(g3_local_mix_lerp_value_residual_scaled_residuals_and_relusqr) {
     }
 }
 
+TEST_CASE(bidir_attn_streaming_kv_prefix_and_gate_124_core) {
+    DetRng rng(2027010101ULL);
+    struct Case {
+        const char* name;
+        uint32_t S, kv_prefix, H_q, H_kv, D, gate_stride;
+        bool has_gate;
+    };
+    const Case cases[] = {
+        {"codec_swa_s6_p29", 6u, 29u, 8u, 2u, 64u, 64u, true},
+        {"depth_bidir_s12_p0", 12u, 0u, 32u, 8u, 32u, 64u, true},
+        {"enc_swa_s40_p31", 40u, 31u, 8u, 4u, 96u, 0u, false},
+    };
+
+    for (const auto& cs : cases) {
+        const uint32_t S = cs.S;
+        const uint32_t P = cs.kv_prefix;
+        const uint32_t S_kv = P + S;
+        const uint32_t H_q = cs.H_q;
+        const uint32_t H_kv = cs.H_kv;
+        const uint32_t D = cs.D;
+        const uint32_t gqa = H_q / H_kv;
+        const uint32_t q_dim = H_q * D;
+        const uint32_t kv_dim = H_kv * D;
+        uint32_t kv_bucket = 0, b_kv = 0;
+        plan_bidir_attention_scratch(S_kv, D, kv_bucket, b_kv);
+
+        const auto q_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * q_dim, -0.7f, 0.7f));
+        const auto k_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * kv_dim, -0.7f, 0.7f));
+        const auto v_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * kv_dim, -0.7f, 0.7f));
+        const auto kp_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(P) * kv_dim, -0.7f, 0.7f));
+        const auto vp_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(P) * kv_dim, -0.7f, 0.7f));
+        const auto q_nw = make_rand_f32(rng, D, 0.7f, 1.3f);
+        const auto k_nw = make_rand_f32(rng, D, 0.7f, 1.3f);
+        const uint32_t g_str = cs.has_gate ? cs.gate_stride : 0u;
+        const auto gate_bf = cs.has_gate
+                                 ? f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(S) * g_str, -2.5f, 2.5f))
+                                 : std::vector<uint16_t>{};
+
+        const uint32_t half_d = D / 2u;
+        std::vector<float> cos_b(static_cast<size_t>(S) * half_d), sin_b(static_cast<size_t>(S) * half_d);
+        for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t j = 0; j < half_d; ++j) {
+                const float ang = static_cast<float>(t + 5u) / std::pow(10000.0f, 2.0f * j / static_cast<float>(D));
+                cos_b[static_cast<size_t>(t) * half_d + j] = std::cos(ang);
+                sin_b[static_cast<size_t>(t) * half_d + j] = std::sin(ang);
+            }
+        }
+        std::vector<float> mask(static_cast<size_t>(S) * kv_bucket, -1e9f);
+        for (uint32_t q = 0; q < S; ++q) {
+            for (uint32_t k = 0; k < S_kv; ++k) {
+                // Causal SWA when P > 0, full bidirectional when P == 0
+                if (P == 0u || (k <= P + q && (P + q - k) <= P)) {
+                    mask[static_cast<size_t>(q) * kv_bucket + k] = 0.0f;
+                }
+            }
+        }
+
+        // Exact FP32 CPU reference
+        const float eps = 1e-5f;
+        const float scale = 1.0f / std::sqrt(static_cast<float>(D));
+        auto rms_neox = [&](const uint16_t* row_bf, const std::vector<float>& nw, uint32_t t) {
+            std::vector<float> x(D);
+            double s2 = 0.0;
+            for (uint32_t d = 0; d < D; ++d) { x[d] = bf16_to_f32(row_bf[d]); s2 += x[d] * x[d]; }
+            const float inv = 1.0f / std::sqrt(static_cast<float>(s2 / D) + eps);
+            for (uint32_t d = 0; d < D; ++d) x[d] = x[d] * inv * nw[d];
+            std::vector<float> r(D);
+            for (uint32_t j = 0; j < half_d; ++j) {
+                const float c = cos_b[static_cast<size_t>(t) * half_d + j];
+                const float s = sin_b[static_cast<size_t>(t) * half_d + j];
+                r[j] = x[j] * c - x[j + half_d] * s;
+                r[j + half_d] = x[j] * s + x[j + half_d] * c;
+            }
+            return r;
+        };
+        std::vector<float> k_all(static_cast<size_t>(S_kv) * kv_dim);
+        std::vector<float> v_all(static_cast<size_t>(S_kv) * kv_dim);
+        for (uint32_t p = 0; p < P; ++p) {
+            for (uint32_t i = 0; i < kv_dim; ++i) {
+                k_all[static_cast<size_t>(p) * kv_dim + i] = bf16_to_f32(kp_bf[static_cast<size_t>(p) * kv_dim + i]);
+                v_all[static_cast<size_t>(p) * kv_dim + i] = bf16_to_f32(vp_bf[static_cast<size_t>(p) * kv_dim + i]);
+            }
+        }
+        for (uint32_t t = 0; t < S; ++t) {
+            for (uint32_t kh = 0; kh < H_kv; ++kh) {
+                auto kr = rms_neox(k_bf.data() + static_cast<size_t>(t) * kv_dim + kh * D, k_nw, t);
+                for (uint32_t d = 0; d < D; ++d) {
+                    k_all[static_cast<size_t>(P + t) * kv_dim + kh * D + d] = kr[d];
+                    v_all[static_cast<size_t>(P + t) * kv_dim + kh * D + d] =
+                        bf16_to_f32(v_bf[static_cast<size_t>(t) * kv_dim + kh * D + d]);
+                }
+            }
+        }
+        std::vector<float> ref_out(static_cast<size_t>(S) * q_dim, 0.0f);
+        for (uint32_t qh = 0; qh < H_q; ++qh) {
+            const uint32_t kh = qh / gqa;
+            for (uint32_t t = 0; t < S; ++t) {
+                auto qr = rms_neox(q_bf.data() + static_cast<size_t>(t) * q_dim + qh * D, q_nw, t);
+                std::vector<float> sc(S_kv);
+                float mx = -1e30f;
+                for (uint32_t k = 0; k < S_kv; ++k) {
+                    double dot = 0.0;
+                    for (uint32_t d = 0; d < D; ++d) {
+                        dot += static_cast<double>(qr[d]) * k_all[static_cast<size_t>(k) * kv_dim + kh * D + d];
+                    }
+                    sc[k] = static_cast<float>(dot) * scale + mask[static_cast<size_t>(t) * kv_bucket + k];
+                    mx = std::max(mx, sc[k]);
+                }
+                double sum = 0.0;
+                for (uint32_t k = 0; k < S_kv; ++k) { sc[k] = std::exp(sc[k] - mx); sum += sc[k]; }
+                float g_mul = 1.0f;
+                if (cs.has_gate) {
+                    const float gv = bf16_to_f32(gate_bf[static_cast<size_t>(t) * g_str + qh]);
+                    g_mul = 1.0f / (1.0f + std::exp(-gv));
+                }
+                for (uint32_t d = 0; d < D; ++d) {
+                    double acc = 0.0;
+                    for (uint32_t k = 0; k < S_kv; ++k) {
+                        acc += (sc[k] / sum) * v_all[static_cast<size_t>(k) * kv_dim + kh * D + d];
+                    }
+                    ref_out[static_cast<size_t>(t) * q_dim + qh * D + d] = static_cast<float>(acc) * g_mul;
+                }
+            }
+        }
+
+        const uint64_t q_b = align_up(static_cast<uint64_t>(S) * q_dim * 2ULL, 4096ULL);
+        const uint64_t kv_b = align_up(static_cast<uint64_t>(S) * kv_dim * 2ULL, 4096ULL);
+        const uint64_t scr_b = align_up(static_cast<uint64_t>(H_kv) * kv_bucket * D * 2ULL, 4096ULL);
+        const uint64_t gate_b = cs.has_gate ? align_up(static_cast<uint64_t>(S) * g_str * 2ULL, 4096ULL) : 4096ULL;
+        const uint64_t st_b = align_up(std::max<uint64_t>(4096ULL, static_cast<uint64_t>(P) * kv_dim * 2ULL), 4096ULL);
+
+        const uint64_t off_q = 0, off_k = q_b, off_v = off_k + kv_b, off_gate = off_v + kv_b;
+        const uint64_t off_k_scr = off_gate + gate_b, off_v_scr = off_k_scr + scr_b;
+        const uint64_t off_out = off_v_scr + scr_b;
+        const uint64_t off_cos = 0, off_sin = align_up(cos_b.size() * 4ULL, 4096ULL);
+        const uint64_t off_mask = off_sin + align_up(sin_b.size() * 4ULL, 4096ULL);
+        const uint64_t off_qnw = 0, off_knw = align_up(D * 4ULL, 256ULL);
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            BidirAttentionConfig ba;
+            ba.S = S; ba.n_heads = H_q; ba.n_kv_heads = H_kv; ba.head_dim = D; ba.rotary_dim = D;
+            ba.attn_scale = scale;
+            ba.qkv_planar = true;
+            ba.apply_rope = true;
+            ba.rope_interleaved = false;
+            ba.qk_norm = BidirNormKind::RmsNorm;
+            ba.qk_norm_eps = eps;
+            ba.tag_act = kTagActNeuron;
+            ba.offset_q = off_q; ba.offset_k = off_k; ba.offset_v = off_v;
+            ba.offset_k_scratch = off_k_scr; ba.offset_v_scratch = off_v_scr;
+            ba.offset_out = off_out;
+            ba.tag_qk_norm_w = kTagLayerWeights;
+            ba.offset_q_norm_w = off_qnw; ba.offset_k_norm_w = off_knw;
+            ba.tag_rope_mask = kTagRopeMask;
+            ba.offset_rope_cos = off_cos; ba.offset_rope_sin = off_sin; ba.offset_attn_mask = off_mask;
+            ba.kv_prefix = P;
+            ba.write_kv_state_out = (P > 0u);
+            ba.tag_kv_state = 14u;
+            ba.offset_k_state_in = 0ULL; ba.offset_v_state_in = st_b;
+            ba.offset_k_state_out = 0ULL; ba.offset_v_state_out = st_b;
+            ba.has_attn_gate = cs.has_gate;
+            ba.offset_attn_gate = off_gate;
+            ba.attn_gate_stride = g_str;
+
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_bidir_attention_4core(cmd, ba);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(kTagActNeuron, static_cast<size_t>(off_out + q_b));
+            emu.alloc_region(kTagLayerWeights, 4096u);
+            emu.alloc_region(kTagRopeMask, static_cast<size_t>(off_mask + align_up(mask.size() * 4ULL, 4096ULL)));
+            if (P > 0u) emu.alloc_region(14u, static_cast<size_t>(2u * st_b));
+            emu.write_region(kTagActNeuron, off_q, q_bf.data(), q_bf.size() * 2u);
+            emu.write_region(kTagActNeuron, off_k, k_bf.data(), k_bf.size() * 2u);
+            emu.write_region(kTagActNeuron, off_v, v_bf.data(), v_bf.size() * 2u);
+            if (cs.has_gate) emu.write_region(kTagActNeuron, off_gate, gate_bf.data(), gate_bf.size() * 2u);
+            emu.write_region(kTagLayerWeights, off_qnw, q_nw.data(), q_nw.size() * 4u);
+            emu.write_region(kTagLayerWeights, off_knw, k_nw.data(), k_nw.size() * 4u);
+            emu.write_region(kTagRopeMask, off_cos, cos_b.data(), cos_b.size() * 4u);
+            emu.write_region(kTagRopeMask, off_sin, sin_b.data(), sin_b.size() * 4u);
+            emu.write_region(kTagRopeMask, off_mask, mask.data(), mask.size() * 4u);
+            if (P > 0u) {
+                emu.write_region(14u, 0ULL, kp_bf.data(), kp_bf.size() * 2u);
+                emu.write_region(14u, st_b, vp_bf.data(), vp_bf.size() * 2u);
+            }
+
+            run_emu_checked(emu, cmd, (std::string(cs.name) + "_" + std::to_string(nc) + "c").c_str());
+
+            std::vector<uint16_t> got_bf(static_cast<size_t>(S) * q_dim);
+            emu.read_region(kTagActNeuron, off_out, got_bf.data(), got_bf.size() * 2u);
+            assert_accuracy_ok(ref_out, bf16_to_f32_vec(got_bf), 0.9995, cs.name);
+
+            if (P > 0u) {
+                std::vector<uint16_t> got_k(static_cast<size_t>(P) * kv_dim);
+                std::vector<uint16_t> got_v(static_cast<size_t>(P) * kv_dim);
+                emu.read_region(14u, 0ULL, got_k.data(), got_k.size() * 2u);
+                emu.read_region(14u, st_b, got_v.data(), got_v.size() * 2u);
+                std::vector<float> ref_k(k_all.begin() + static_cast<ptrdiff_t>(S * kv_dim), k_all.end());
+                std::vector<float> ref_v(v_all.begin() + static_cast<ptrdiff_t>(S * kv_dim), v_all.end());
+                assert_accuracy_ok(ref_k, bf16_to_f32_vec(got_k), 0.9995, "k_state_out");
+                assert_accuracy_ok(ref_v, bf16_to_f32_vec(got_v), 0.9995, "v_state_out");
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_bidir_shortconv");
 }

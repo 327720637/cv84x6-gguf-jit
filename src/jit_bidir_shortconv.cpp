@@ -382,6 +382,8 @@ inline void emit_reduce_w(CoreCmdStream& st, ReduceEuType op, TiuPrec prec,
     r.res0_c = static_cast<uint16_t>(c);
     r.res0_h = 1;
     r.res0_w = 1;
+    r.opd0_n = static_cast<uint16_t>(n);
+    r.opd0_c = static_cast<uint16_t>(c);
     r.opd0_h = 1;
     r.opd0_w = static_cast<uint16_t>(w);
     r.res0_addr = dst;
@@ -768,10 +770,12 @@ uint32_t emit_bidir_attention_4core(MultiCoreCmdBuffer& cmd_buf, const BidirAtte
                                  ? cfg.attn_scale
                                  : (1.0f / std::sqrt(static_cast<float>(D)));
 
+    const uint32_t kv_prefix = cfg.kv_prefix;
+    const uint32_t S_kv = kv_prefix + S;
     uint32_t kv_bucket = 0, B_kv = 0;
-    plan_bidir_attention_scratch(S, D, kv_bucket, B_kv);
+    plan_bidir_attention_scratch(S_kv, D, kv_bucket, B_kv);
     const uint32_t num_kv_blocks = kv_bucket / B_kv;
-    const bool has_tail_pad = (kv_bucket > S);
+    const bool has_tail_pad = (kv_bucket > S_kv);
     const uint64_t kv_head_stride_bytes = static_cast<uint64_t>(kv_bucket) * D * 2ULL;
 
     // Partition heads across cores:
@@ -922,16 +926,31 @@ uint32_t emit_bidir_attention_4core(MultiCoreCmdBuffer& cmd_buf, const BidirAtte
         }
     }
 
-    // Phase A: Prepare K_rot and V_pad into [n_kv_heads, kv_bucket, D] BF16 scratch (+ zero-fill padded tail)
+    // Phase A: Prepare K_rot and V_pad into [n_kv_heads, kv_bucket, D] BF16 scratch (+ optional prefix & tail zero-fill)
     for (uint32_t c = 0; c < num_cores; ++c) {
         auto& st = cmd_buf.core(c);
         for (uint32_t kh : core_kv_heads[c]) {
             const uint64_t head_kv_off = static_cast<uint64_t>(kh) * kv_head_stride_bytes;
+            if (kv_prefix > 0u) {
+                for (uint32_t p_off = 0; p_off < kv_prefix; p_off += B_q) {
+                    const uint32_t tp = std::min(B_q, kv_prefix - p_off);
+                    const uint64_t st_in_off = (static_cast<uint64_t>(p_off) * kv_dim + kh * D) * 2ULL;
+                    const uint64_t dst_off = head_kv_off + static_cast<uint64_t>(p_off) * D * 2ULL;
+                    st.emit_dma_tensor(make_s2l_2d(tp, D, kv_dim, DmaFormat::Bf16,
+                                                   cfg.tag_kv_state, cfg.offset_k_state_in + st_in_off, qk_bf_addr));
+                    st.emit_dma_tensor(make_l2s_2d(tp, D, D, DmaFormat::Bf16,
+                                                   qk_bf_addr, cfg.tag_act, cfg.offset_k_scratch + dst_off));
+                    st.emit_dma_tensor(make_s2l_2d(tp, D, kv_dim, DmaFormat::Bf16,
+                                                   cfg.tag_kv_state, cfg.offset_v_state_in + st_in_off, qk_bf_addr));
+                    st.emit_dma_tensor(make_l2s_2d(tp, D, D, DmaFormat::Bf16,
+                                                   qk_bf_addr, cfg.tag_act, cfg.offset_v_scratch + dst_off));
+                }
+            }
             for (uint32_t m_off = 0; m_off < S; m_off += B_q) {
                 const uint32_t tm = std::min(B_q, S - m_off);
                 const uint64_t k_in_off = (static_cast<uint64_t>(m_off) * k_stride + kh * D) * 2ULL;
                 const uint64_t v_in_off = (static_cast<uint64_t>(m_off) * v_stride + kh * D) * 2ULL;
-                const uint64_t kv_dst_off = head_kv_off + static_cast<uint64_t>(m_off) * D * 2ULL;
+                const uint64_t kv_dst_off = head_kv_off + static_cast<uint64_t>(kv_prefix + m_off) * D * 2ULL;
 
                 // V -> scratch (with optional unweighted V-RMSNorm)
                 st.emit_dma_tensor(make_s2l_2d(tm, D, v_stride, DmaFormat::Bf16,
@@ -973,12 +992,27 @@ uint32_t emit_bidir_attention_4core(MultiCoreCmdBuffer& cmd_buf, const BidirAtte
                 st.emit_dma_tensor(make_l2s_2d(tm, D, D, DmaFormat::Bf16,
                                                qk_bf_addr, cfg.tag_act, cfg.offset_k_scratch + kv_dst_off));
             }
+            if (kv_prefix > 0u && cfg.write_kv_state_out) {
+                for (uint32_t p_off = 0; p_off < kv_prefix; p_off += B_q) {
+                    const uint32_t tp = std::min(B_q, kv_prefix - p_off);
+                    const uint64_t src_off = head_kv_off + static_cast<uint64_t>(S + p_off) * D * 2ULL;
+                    const uint64_t st_out_off = (static_cast<uint64_t>(p_off) * kv_dim + kh * D) * 2ULL;
+                    st.emit_dma_tensor(make_s2l_2d(tp, D, D, DmaFormat::Bf16,
+                                                   cfg.tag_act, cfg.offset_k_scratch + src_off, qk_bf_addr));
+                    st.emit_dma_tensor(make_l2s_2d(tp, D, kv_dim, DmaFormat::Bf16,
+                                                   qk_bf_addr, cfg.tag_kv_state, cfg.offset_k_state_out + st_out_off));
+                    st.emit_dma_tensor(make_s2l_2d(tp, D, D, DmaFormat::Bf16,
+                                                   cfg.tag_act, cfg.offset_v_scratch + src_off, qk_bf_addr));
+                    st.emit_dma_tensor(make_l2s_2d(tp, D, kv_dim, DmaFormat::Bf16,
+                                                   qk_bf_addr, cfg.tag_kv_state, cfg.offset_v_state_out + st_out_off));
+                }
+            }
             if (has_tail_pad) {
-                const uint32_t tail_rows = kv_bucket - S;
+                const uint32_t tail_rows = kv_bucket - S_kv;
                 const uint32_t zero_w_f32 = D / 2u;
                 for (uint32_t r_off = 0; r_off < tail_rows; r_off += B_q) {
                     const uint32_t zr = std::min(B_q, tail_rows - r_off);
-                    const uint64_t dst_off = head_kv_off + static_cast<uint64_t>(S + r_off) * D * 2ULL;
+                    const uint64_t dst_off = head_kv_off + static_cast<uint64_t>(S_kv + r_off) * D * 2ULL;
                     emit_ar_zero_f32(st, zr, zero_w_f32, qk_bf_addr);
                     st.emit_dma_tensor(make_l2s_2d(zr, D, D, DmaFormat::Bf16,
                                                    qk_bf_addr, cfg.tag_act, cfg.offset_k_scratch + dst_off));
@@ -1107,6 +1141,18 @@ uint32_t emit_bidir_attention_4core(MultiCoreCmdBuffer& cmd_buf, const BidirAtte
                 emit_rcp_pos_fp32(st, cur_bq, 1, alpha_addr, l_prev_addr);
                 emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, D,
                                 o_acc_addr, o_acc_addr, alpha_addr);
+                if (cfg.has_attn_gate) {
+                    const uint32_t g_stride = (cfg.attn_gate_stride > 0u) ? cfg.attn_gate_stride : H_q;
+                    const uint64_t g_off = cfg.offset_attn_gate +
+                                           (static_cast<uint64_t>(q_off) * g_stride + qh) * 2ULL;
+                    st.emit_dma_tensor(make_s2l_2d(cur_bq, 1u, g_stride, DmaFormat::Bf16,
+                                                   cfg.tag_act, g_off, m_blk_addr));
+                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, cur_bq, 1u, m_new_addr, m_blk_addr);
+                    emit_lmem_fp32_sigmoid(st, cur_bq, 1u, m_new_addr, alpha_addr,
+                                           l_blk_addr, col_t0_addr, col_t1_addr, col_t2_addr);
+                    emit_ar_bcast_w(st, ArEuType::Mul, TiuPrec::Fp32, cur_bq, D,
+                                    o_acc_addr, o_acc_addr, alpha_addr);
+                }
                 emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, cur_bq, D, pv_bf_addr, o_acc_addr);
                 st.emit_dma_tensor(make_l2s_2d(cur_bq, D, q_dim, DmaFormat::Bf16,
                                                pv_bf_addr, cfg.tag_act, cfg.offset_out + out_off));
