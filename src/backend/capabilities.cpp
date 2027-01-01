@@ -382,7 +382,7 @@ bool cv84x6_dev_supports_op(ggml_backend_dev_t dev, const ggml_tensor* op) {
                 const auto* w = op->src[0];
                 const bool aligned_nd = (w->ne[0] % 16) == 0 && (w->ne[1] % 16) == 0;
                 const bool unaligned_2d = w->op == GGML_OP_NONE && w->ne[2] == 1 && w->ne[3] == 1 &&
-                                          ggml_is_contiguous(w) && (w->ne[0] % 16) == 0 && w->ne[1] > 0;
+                                          ggml_is_contiguous(w) && w->ne[0] >= 16 && w->ne[1] > 0;
                 return aligned_nd || unaligned_2d;
             }
             if (op->src[0]->type == GGML_TYPE_F32 && op->src[0]->op == GGML_OP_NONE &&

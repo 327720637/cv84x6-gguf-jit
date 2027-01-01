@@ -8,9 +8,11 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace cv84x6;
@@ -3149,6 +3151,247 @@ TEST_CASE(sd_dual_mask_mod_reciprocal_bias_and_unaligned_vit_mlp) {
             }
         }
         assert_close(ref, got, 5e-2f, "sd_unaligned_vit_mlp_100");
+        ggml_free(ctx);
+    }
+}
+
+TEST_CASE(sd_unaligned_bf16_2d_matmul_and_mlp) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+    rng.s = 0xBF162D34201280ULL;
+
+    // 1. supports_op() positive & negative guard matrix for BF16 unaligned_2d
+    {
+        std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const struct { int64_t K; int64_t N; int64_t M; } accepted[] = {
+            {17, 29, 1}, {17, 29, 16}, {17, 29, 64},
+            {30, 50, 1}, {30, 50, 16}, {30, 50, 64},
+            {50, 64, 1}, {50, 64, 16}, {50, 64, 64},
+            {3420, 1280, 1}, {3420, 1280, 16}, {3420, 1280, 64},
+        };
+        for (const auto& c : accepted) {
+            ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, c.K, c.N);
+            ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.K, c.M);
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, ggml_mul_mat(ctx, w, x)));
+        }
+
+        // Negative guards: K < 16, 3D leaf, non-leaf intermediate, non-contiguous view
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            dev, ggml_mul_mat(ctx, ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 15, 64),
+                              ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 15, 4))));
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            dev, ggml_mul_mat(ctx, ggml_new_tensor_3d(ctx, GGML_TYPE_BF16, 30, 64, 2),
+                              ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 30, 4, 2))));
+        ggml_tensor* w_a = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 30, 64);
+        ggml_tensor* w_b = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 30, 64);
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            dev, ggml_mul_mat(ctx, ggml_add(ctx, w_a, w_b),
+                              ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 30, 4))));
+        ggml_tensor* w_base = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, 32, 64);
+        ggml_tensor* w_nc = ggml_view_2d(ctx, w_base, 30, 64, w_base->nb[1], 0);
+        ASSERT_TRUE(!ggml_is_contiguous(w_nc));
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            dev, ggml_mul_mat(ctx, w_nc, ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 30, 4))));
+        ggml_free(ctx);
+    }
+
+    auto make_bf16 = [&](size_t n, float lo, float hi, std::vector<float>& f_out) {
+        f_out = rand_vec(rng, n, lo, hi);
+        std::vector<ggml_bf16_t> b(n);
+        for (size_t j = 0; j < n; ++j) {
+            b[j] = ggml_fp32_to_bf16(f_out[j]);
+            f_out[j] = ggml_bf16_to_fp32(b[j]);
+        }
+        return b;
+    };
+
+    auto run_bf16_graph = [&](ggml_context* ctx, ggml_tensor* out,
+                              const std::vector<std::pair<ggml_tensor*, std::vector<float>>>& f32_inputs,
+                              const std::vector<std::pair<ggml_tensor*, std::vector<ggml_bf16_t>>>& bf16_inputs,
+                              std::vector<float>& out_vals,
+                              bool expect_zero_cpu_fb_on_npu) {
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 2048, false);
+        ggml_build_forward_expand(gf, out);
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ASSERT_TRUE(ggml_backend_dev_supports_op(dev, ggml_graph_node(gf, i)));
+        }
+
+        const char* prev_stats = std::getenv("CV84X6_GGML_STATS");
+        const bool had_stats = (prev_stats != nullptr);
+        const std::string saved_stats = had_stats ? prev_stats : "";
+        if (expect_zero_cpu_fb_on_npu) {
+            setenv("CV84X6_GGML_STATS", "1", 1);
+        }
+
+        ggml_backend_t backend = ggml_backend_dev_init(dev, nullptr);
+        ASSERT_TRUE(backend != nullptr);
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+        ASSERT_TRUE(buf != nullptr);
+
+        for (const auto& kv : f32_inputs) {
+            ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size() * sizeof(float));
+        }
+        for (const auto& kv : bf16_inputs) {
+            ggml_backend_tensor_set(kv.first, kv.second.data(), 0, kv.second.size() * sizeof(ggml_bf16_t));
+        }
+
+        ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+
+        out_vals.resize(static_cast<size_t>(ggml_nelements(out)));
+        ggml_backend_tensor_get(out, out_vals.data(), 0, out_vals.size() * sizeof(float));
+        ggml_backend_buffer_free(buf);
+
+        // Capture [cv84x6-sd] stats emitted during ggml_backend_free() to verify zero CPU fallback on NPU.
+        std::string stats_log;
+        int pipefd[2] = {-1, -1};
+        const bool capture = expect_zero_cpu_fb_on_npu && (pipe(pipefd) == 0);
+        int saved_stderr = -1;
+        if (capture) {
+            std::fflush(stderr);
+            saved_stderr = dup(STDERR_FILENO);
+            if (saved_stderr >= 0) {
+                dup2(pipefd[1], STDERR_FILENO);
+            }
+            close(pipefd[1]);
+        }
+        ggml_backend_free(backend);
+        if (capture) {
+            std::fflush(stderr);
+            if (saved_stderr >= 0) {
+                dup2(saved_stderr, STDERR_FILENO);
+                close(saved_stderr);
+            }
+            char tmp[512];
+            ssize_t nr = 0;
+            while ((nr = read(pipefd[0], tmp, sizeof(tmp))) > 0) {
+                stats_log.append(tmp, static_cast<size_t>(nr));
+            }
+            close(pipefd[0]);
+        }
+        if (had_stats) setenv("CV84X6_GGML_STATS", saved_stats.c_str(), 1);
+        else unsetenv("CV84X6_GGML_STATS");
+
+        if (expect_zero_cpu_fb_on_npu && !stats_log.empty()) {
+            const size_t sd_pos = stats_log.find("[cv84x6-sd]");
+            if (sd_pos != std::string::npos) {
+                auto parse_u64 = [&](const char* key) -> uint64_t {
+                    const size_t p = stats_log.find(key, sd_pos);
+                    if (p == std::string::npos) return 0ULL;
+                    return std::strtoull(stats_log.c_str() + p + std::strlen(key), nullptr, 10);
+                };
+                const uint64_t lin_bf16 = parse_u64("lin_bf16=");
+                const uint64_t fused = parse_u64("fused=");
+                const uint64_t cpu_fb = parse_u64("cpu_fb=");
+                if (lin_bf16 + fused > 0ULL) {
+                    ASSERT_EQ(cpu_fb, 0ULL);
+                }
+            }
+        }
+    };
+
+    // 2. Standalone unaligned BF16 Linear2D + bias: odd/even K and N across M={1, 16, 64}
+    const struct { uint32_t K; uint32_t N; uint32_t M; bool expect_npu; } lin_cases[] = {
+        {17, 29, 1, false}, {17, 29, 16, true}, {17, 29, 64, true},
+        {30, 50, 1, false}, {30, 50, 16, true}, {30, 50, 64, true},
+        {50, 64, 1, false}, {50, 64, 16, true}, {50, 64, 64, true},
+        {3420, 1280, 1, true}, {3420, 1280, 16, true}, {3420, 1280, 64, true},
+    };
+    for (const auto& c : lin_cases) {
+        std::vector<uint8_t> mem(4 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.K, c.M);
+        ggml_tensor* w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, c.K, c.N);
+        ggml_tensor* b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.N);
+        ggml_tensor* out = ggml_add(ctx, ggml_mul_mat(ctx, w, x), b);
+
+        auto xv = rand_vec(rng, static_cast<size_t>(c.M) * c.K, -0.5f, 0.5f);
+        std::vector<float> wf;
+        auto wb = make_bf16(static_cast<size_t>(c.N) * c.K, -0.15f, 0.15f, wf);
+        auto bv = rand_vec(rng, c.N, -0.2f, 0.2f);
+
+        std::vector<float> got;
+        run_bf16_graph(ctx, out, {{x, xv}, {b, bv}}, {{w, wb}}, got, c.expect_npu);
+
+        std::vector<float> ref(static_cast<size_t>(c.M) * c.N, 0.0f);
+        for (uint32_t m = 0; m < c.M; ++m) {
+            for (uint32_t n = 0; n < c.N; ++n) {
+                double acc = bv[n];
+                for (uint32_t k = 0; k < c.K; ++k) {
+                    acc += static_cast<double>(xv[static_cast<size_t>(m) * c.K + k]) *
+                           static_cast<double>(wf[static_cast<size_t>(n) * c.K + k]);
+                }
+                ref[static_cast<size_t>(m) * c.N + n] = static_cast<float>(acc);
+            }
+        }
+        assert_close_bf16_rel(ref, got, 3e-2f, 2e-2f, 0.9995, "sd_unaligned_bf16_linear");
+        ggml_free(ctx);
+    }
+
+    // 3. Full Dual-SwiGLU + FusedLinearResidual MLP with unaligned BF16 weights:
+    //    (a) Small boundary: H=64, FFN=50 (50 % 16 == 2) across M={1, 16, 64}
+    //    (b) Large vision-encoder shape: H=1280, FFN=3420 (3420 % 16 == 12) across M={1, 16, 64}
+    const struct { uint32_t H; uint32_t FFN; uint32_t M; bool expect_npu; } mlp_cases[] = {
+        {64, 50, 1, false}, {64, 50, 16, true}, {64, 50, 64, true},
+        {1280, 3420, 1, true}, {1280, 3420, 16, true}, {1280, 3420, 64, true},
+    };
+    for (const auto& c : mlp_cases) {
+        std::vector<uint8_t> mem(8 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, c.H, c.M);
+        ggml_tensor* w_g = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, c.H, c.FFN);
+        ggml_tensor* b_g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.FFN);
+        ggml_tensor* w_u = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, c.H, c.FFN);
+        ggml_tensor* b_u = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.FFN);
+        ggml_tensor* w_d = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, c.FFN, c.H);
+        ggml_tensor* b_d = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, c.H);
+
+        ggml_tensor* g = ggml_add(ctx, ggml_mul_mat(ctx, w_g, x), b_g);
+        ggml_tensor* u = ggml_add(ctx, ggml_mul_mat(ctx, w_u, x), b_u);
+        ggml_tensor* act = ggml_swiglu_split(ctx, g, u);
+        ggml_tensor* dn = ggml_add(ctx, ggml_mul_mat(ctx, w_d, act), b_d);
+        ggml_tensor* out = ggml_add(ctx, x, dn);
+
+        const float w_scale = (c.FFN >= 1024u) ? 0.04f : 0.15f;
+        auto xv = rand_vec(rng, static_cast<size_t>(c.M) * c.H, -0.5f, 0.5f);
+        std::vector<float> wgf, wuf, wdf;
+        auto wgb = make_bf16(static_cast<size_t>(c.FFN) * c.H, -w_scale, w_scale, wgf);
+        auto wub = make_bf16(static_cast<size_t>(c.FFN) * c.H, -w_scale, w_scale, wuf);
+        auto wdb = make_bf16(static_cast<size_t>(c.H) * c.FFN, -w_scale, w_scale, wdf);
+        auto bgv = rand_vec(rng, c.FFN, -0.1f, 0.1f);
+        auto buv = rand_vec(rng, c.FFN, -0.1f, 0.1f);
+        auto bdv = rand_vec(rng, c.H, -0.1f, 0.1f);
+
+        std::vector<float> got;
+        run_bf16_graph(ctx, out,
+                       {{x, xv}, {b_g, bgv}, {b_u, buv}, {b_d, bdv}},
+                       {{w_g, wgb}, {w_u, wub}, {w_d, wdb}},
+                       got, c.expect_npu);
+
+        std::vector<float> av(static_cast<size_t>(c.M) * c.FFN, 0.0f);
+        std::vector<float> ref(static_cast<size_t>(c.M) * c.H, 0.0f);
+        for (uint32_t m = 0; m < c.M; ++m) {
+            for (uint32_t f = 0; f < c.FFN; ++f) {
+                double ag = bgv[f], au = buv[f];
+                for (uint32_t h = 0; h < c.H; ++h) {
+                    const double xh = xv[static_cast<size_t>(m) * c.H + h];
+                    ag += xh * wgf[static_cast<size_t>(f) * c.H + h];
+                    au += xh * wuf[static_cast<size_t>(f) * c.H + h];
+                }
+                const float g_val = static_cast<float>(ag);
+                const float u_val = static_cast<float>(au);
+                av[static_cast<size_t>(m) * c.FFN + f] = (g_val / (1.0f + std::exp(-g_val))) * u_val;
+            }
+            for (uint32_t h = 0; h < c.H; ++h) {
+                double ad = bdv[h];
+                for (uint32_t f = 0; f < c.FFN; ++f) {
+                    ad += static_cast<double>(av[static_cast<size_t>(m) * c.FFN + f]) *
+                          wdf[static_cast<size_t>(h) * c.FFN + f];
+                }
+                ref[static_cast<size_t>(m) * c.H + h] = xv[static_cast<size_t>(m) * c.H + h] + static_cast<float>(ad);
+            }
+        }
+        assert_close_bf16_rel(ref, got, 5e-2f, 2.5e-2f, 0.999, "sd_unaligned_bf16_mlp");
         ggml_free(ctx);
     }
 }

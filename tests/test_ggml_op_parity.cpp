@@ -851,6 +851,45 @@ void attention(Suite& s) {
         auto x = f.values(GGML_TYPE_F32, 32, 3, 1, 1, 5);
         return ggml_mul_mat(f.ctx, w, x);
     });
+    for (int m : {1, 16, 64}) {
+        const std::string ms = std::to_string(m);
+        s.check("MUL_MAT BF16 unaligned 2D [17,29] M=" + ms, [=](Fixture& f) {
+            auto w = f.values(GGML_TYPE_BF16, 17, 29, 1, 1, 3, 0.25f);
+            auto x = f.values(GGML_TYPE_F32, 17, m, 1, 1, 7, 0.25f);
+            return ggml_mul_mat(f.ctx, w, x);
+        });
+        s.check("MUL_MAT BF16 unaligned 2D [30,50] M=" + ms, [=](Fixture& f) {
+            auto w = f.values(GGML_TYPE_BF16, 30, 50, 1, 1, 5, 0.25f);
+            auto x = f.values(GGML_TYPE_F32, 30, m, 1, 1, 11, 0.25f);
+            return ggml_mul_mat(f.ctx, w, x);
+        });
+        s.check("MUL_MAT BF16 unaligned 2D [50,64] M=" + ms, [=](Fixture& f) {
+            auto w = f.values(GGML_TYPE_BF16, 50, 64, 1, 1, 13, 0.25f);
+            auto x = f.values(GGML_TYPE_F32, 50, m, 1, 1, 17, 0.25f);
+            return ggml_mul_mat(f.ctx, w, x);
+        });
+    }
+    s.check("MUL_MAT BF16 unaligned 2D [3420,1280] M=1", [](Fixture& f) {
+        auto w = f.values(GGML_TYPE_BF16, 3420, 1280, 1, 1, 19, 0.0625f);
+        auto x = f.values(GGML_TYPE_F32, 3420, 1, 1, 1, 23, 0.0625f);
+        return ggml_mul_mat(f.ctx, w, x);
+    }, 1e-2f);
+    s.test("MUL_MAT BF16 unaligned_2d negative guards", [&] {
+        Fixture f;
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            s.dev, ggml_mul_mat(f.ctx, f.values(GGML_TYPE_BF16, 15, 32), f.values(GGML_TYPE_F32, 15, 4))));
+        auto non_leaf = ggml_add(f.ctx, f.values(GGML_TYPE_BF16, 30, 32, 1, 1, 1),
+                                 f.values(GGML_TYPE_BF16, 30, 32, 1, 1, 2));
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            s.dev, ggml_mul_mat(f.ctx, non_leaf, f.values(GGML_TYPE_F32, 30, 4))));
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            s.dev, ggml_mul_mat(f.ctx, f.values(GGML_TYPE_BF16, 30, 32, 2), f.values(GGML_TYPE_F32, 30, 4, 2))));
+        auto base = f.values(GGML_TYPE_BF16, 32, 32);
+        auto non_contig = ggml_view_2d(f.ctx, base, 30, 32, base->nb[1], 0);
+        ASSERT_TRUE(!ggml_is_contiguous(non_contig));
+        ASSERT_TRUE(!ggml_backend_dev_supports_op(
+            s.dev, ggml_mul_mat(f.ctx, non_contig, f.values(GGML_TYPE_F32, 30, 4))));
+    });
     for (auto type : {GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int gates : {1, 128}) {
             const std::string name = std::string("GATED_DELTA_NET D=128 ") + ggml_type_name(type) + " g=" + std::to_string(gates);
