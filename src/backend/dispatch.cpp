@@ -25,10 +25,12 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <optional>
 #include <exception>
 #include <mutex>
+#include <vector>
 
 namespace cv84x6::backend {
 
@@ -714,14 +716,16 @@ ggml_status GraphDispatch::run() const {
     // repeated ordinary decode graphs, preserving MTP priority on misses.
     const CachedCgraphMtpEntry* mcached = lookup_cgraph_mtp_cache(ctx, cgraph, n_nodes);
     const CachedCgraphLlmEntry* cached = mcached ? nullptr : lookup_cgraph_llm_cache(ctx, cgraph, n_nodes);
+    if (!cached) {
+        if (!mcached) {
+            if (auto status = try_audio_frontend()) return *status;
+        }
+    }
     if (!mcached && !cached && lookup_cgraph_sd_cache(ctx, cgraph, n_nodes)) {
         ggml_status sd_status = GGML_STATUS_SUCCESS;
         if (sd_exec::try_execute_diffusion_2d_graph(ctx, cgraph, sd_status)) return sd_status;
     }
     if (!cached) {
-        if (!mcached) {
-            if (auto status = try_audio_frontend()) return *status;
-        }
         if (auto status = try_mtp(mcached)) return *status;
     }
     if (auto status = try_llm(cached)) return *status;
@@ -790,7 +794,51 @@ ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cg
     ++ctx.stats.graph_calls;
     const int n_nodes = cgraph ? ggml_graph_n_nodes(cgraph) : 0;
     if (n_nodes == 0) return GGML_STATUS_SUCCESS;
-    return GraphDispatch{ctx, cgraph, n_nodes}.run();
+    const ggml_status status = GraphDispatch{ctx, cgraph, n_nodes}.run();
+    // Bump write_epoch on every BufferContext written by an executed non-view op
+    // so cached weight slabs / lookup tables immediately observe in-graph writes
+    // (including in-place ops, view aliases, fallback writes, and device writes).
+    std::array<BufferContext*, 8> bumped{};
+    size_t n_bumped = 0;
+    std::vector<BufferContext*> bumped_overflow;
+    auto mark_buf = [&](ggml_backend_buffer_t b) {
+        if (!b) return;
+        BufferContext* bc = find_buffer(b);
+        if (!bc) return;
+        for (size_t k = 0; k < n_bumped; ++k) {
+            if (bumped[k] == bc) return;
+        }
+        for (BufferContext* p : bumped_overflow) {
+            if (p == bc) return;
+        }
+        bc->write_epoch.fetch_add(1, std::memory_order_release);
+        if (b->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            b->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+            sd_exec::on_buffer_freed(b);
+        }
+        if (n_bumped < bumped.size()) {
+            bumped[n_bumped++] = bc;
+        } else {
+            bumped_overflow.push_back(bc);
+        }
+    };
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cgraph, i);
+        if (!nd) continue;
+        switch (nd->op) {
+            case GGML_OP_NONE:
+            case GGML_OP_VIEW:
+            case GGML_OP_RESHAPE:
+            case GGML_OP_PERMUTE:
+            case GGML_OP_TRANSPOSE:
+                continue;
+            default:
+                break;
+        }
+        mark_buf(nd->buffer);
+        if (nd->view_src) mark_buf(nd->view_src->buffer);
+    }
+    return status;
 } catch (const std::exception& e) {
     std::fprintf(stderr, "[cv84x6-ggml] graph execution failed: %s\n", e.what());
     return GGML_STATUS_FAILED;

@@ -289,10 +289,15 @@ class SmokeTests(unittest.TestCase):
                 "--work-dir", str(work),
             )
 
-            # Multi-device format (dev=0 and multi-digit dev) and legacy single-device format must pass.
+            # Real production format (float MiB + dev + heap, multi-heap) and legacy formats must pass.
             for line in (
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n",
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=12 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml]   ION heap 1: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=12 heap=0 with 0x7FFF7FFF\n",
                 "[cv84x6-ggml] poisoned and released 1024 MiB ION with 0x7FFF7FFF\n",
             ):
                 poison_line_file.write_text(line)
@@ -310,13 +315,18 @@ class SmokeTests(unittest.TestCase):
                 self.assertIn("PARTIAL DIAGNOSTIC EVB SMOKE COMPLETED (PARTIAL_PASS)", result.stdout)
                 self.assertIn("inference_gates = 1 (G7-B:hybrid)", result.stdout)
 
-            # Missing evidence, mismatched poison size, or malformed device tag must fail.
+            # Missing evidence, insufficient capacity, wrong fill value, malformed tags, or missing heap must fail.
             for bad_line in (
                 "",
-                "[cv84x6-ggml] poisoned and released 512 MiB ION on dev=0 with 0x7FFF7FFF\n",
-                "[cv84x6-ggml] poisoned and released 10240 MiB ION on dev=0 with 0x7FFF7FFF\n",
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=abc with 0x7FFF7FFF\n",
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x00000000\n",
+                "[cv84x6-ggml] poisoned and released 512.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 10240.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=abc heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=xyz with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x00000000\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml]   ION heap 1: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
             ):
                 poison_line_file.write_text(bad_line)
                 out = self.rejected(script, *common_args, env=env)
@@ -344,7 +354,7 @@ class SmokeTests(unittest.TestCase):
             work = Path(root).resolve()
             poison_line_file = work / "poison_line.txt"
             poison_line_file.write_text(
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
             )
             # Create a real executable named `llama-cli` (Linux comm == "llama-cli")
             # backed by `sleep` so both pre-existing and leaked process scenarios
@@ -508,7 +518,7 @@ class SmokeTests(unittest.TestCase):
             work = Path(root).resolve()
             poison_line_file = work / "poison.txt"
             poison_line_file.write_text(
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
             )
             script, _, _, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
             empty_dir = work / "empty_models"
@@ -560,6 +570,29 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(res_sh.returncode, 0, res_sh.stderr + res_sh.stdout)
             self.assertIn("fail 'ambiguous auto-discovery for model_llm:", res_sh.stdout)
 
+            # ggml-model-f16.gguf with llama metadata must classify as LLM (not Whisper),
+            # and paddleocr-embed.gguf with paddleocr metadata must exclusively classify as OCR.
+            d_ggml = Path(root).resolve() / "ggml_name"
+            d_ggml.mkdir()
+            self._write_minimal_gguf(d_ggml / "ggml-model-f16.gguf", "llama")
+            res_g = subprocess.run([sys.executable, "-c", py_disc, str(d_ggml), "0"],
+                                   capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_g.returncode, 0, res_g.stderr + res_g.stdout)
+            fg = json.loads(res_g.stdout.strip())
+            self.assertTrue(fg["model_llm"].endswith("ggml-model-f16.gguf"), fg)
+            self.assertEqual(fg["model_whisper"], "", fg)
+
+            d_ocr_emb = Path(root).resolve() / "ocr_embed_name"
+            d_ocr_emb.mkdir()
+            self._write_minimal_gguf(d_ocr_emb / "paddleocr-embed.gguf", "paddleocr")
+            self._write_minimal_gguf(d_ocr_emb / "mmproj.gguf", "clip")
+            res_oe = subprocess.run([sys.executable, "-c", py_disc, str(d_ocr_emb), "0"],
+                                    capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_oe.returncode, 0, res_oe.stderr + res_oe.stdout)
+            foe = json.loads(res_oe.stdout.strip())
+            self.assertTrue(foe["model_ocr"].endswith("paddleocr-embed.gguf"), foe)
+            self.assertEqual(foe["model_embed"], "", foe)
+
     def test_strict_stats_sd_whisper_and_ocr_assertions(self):
         py_stats = self._extract_heredoc("PY_STATS")
         py_sd = self._extract_heredoc("PY_SD")
@@ -609,18 +642,42 @@ class SmokeTests(unittest.TestCase):
             self.assertEqual(res_w_ok.returncode, 0, res_w_ok.stderr + res_w_ok.stdout)
             self.assertIn("grade=speech_keyword_verified", res_w_ok.stdout)
 
-            # 4. OCR returning "OK" across all 3 modes must fail; valid text/table/formula must pass.
+            # Timestamp-only Whisper output must fail; timestamp + real speech must pass.
+            w_ts_only = work / "whisper_ts_only.out"
+            w_ts_only.write_text("[00:00:00.000 --> 00:00:02.000]\n")
+            res_ts_bad = subprocess.run([sys.executable, "-c", py_whisper, str(w_ts_only), str(w_err), "1", ""],
+                                        capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_ts_bad.returncode, 0)
+            w_ts_ok = work / "whisper_ts_ok.out"
+            w_ts_ok.write_text("[00:00:00.000 --> 00:00:02.000] hello\n")
+            res_ts_ok = subprocess.run([sys.executable, "-c", py_whisper, str(w_ts_ok), str(w_err), "1", "hello"],
+                                       capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_ts_ok.returncode, 0, res_ts_ok.stderr + res_ts_ok.stdout)
+
+            # --whisper-expect must be forwarded in SSH REMOTE_ARGS and release-gate.yml.
+            smoke_src = SMOKE.read_text(encoding="utf-8")
+            wf_src = (SMOKE.parents[1] / ".github" / "workflows" / "release-gate.yml").read_text(encoding="utf-8")
+            self.assertIn('REMOTE_ARGS+=(--whisper-expect "${WHISPER_EXPECT}")', smoke_src)
+            self.assertIn("--whisper-expect", wf_src)
+
+            # 4. OCR returning "OK" or error/degenerate outputs across all 3 modes must fail; valid text/table/formula must pass.
             ocr_err = work / "ocr.err"
             ocr_err.write_text(
                 "[cv84x6-ggml-stats] graphs=2 llm_fused=1 mtp_fused=0 vit_fused=1 "
                 "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=1 multi_fullnet=2\n"
             )
-            for mode in ("text", "table", "formula"):
-                bad_out = work / f"ocr_{mode}_bad.out"
-                bad_out.write_text("OK\n")
-                res_bad = subprocess.run([sys.executable, "-c", py_ocr, mode, str(bad_out), str(ocr_err), "0"],
-                                         capture_output=True, text=True, timeout=15, check=False)
-                self.assertNotEqual(res_bad.returncode, 0, f"expected OCR {mode} 'OK' to fail")
+            bad_ocr_cases = {
+                "text": ["OK\n", "OCR TEST FAILED\n"],
+                "table": ["OK\n", "<table>404\n"],
+                "formula": ["OK\n", "ERROR - no result\n"],
+            }
+            for mode, samples in bad_ocr_cases.items():
+                for idx, content in enumerate(samples):
+                    bad_out = work / f"ocr_{mode}_bad_{idx}.out"
+                    bad_out.write_text(content)
+                    res_bad = subprocess.run([sys.executable, "-c", py_ocr, mode, str(bad_out), str(ocr_err), "0"],
+                                             capture_output=True, text=True, timeout=15, check=False)
+                    self.assertNotEqual(res_bad.returncode, 0, f"expected OCR {mode} {content!r} to fail")
 
             good_cases = {
                 "text": "CV84X6 OCR TEST STATUS PASS 2026\n",
@@ -641,10 +698,11 @@ class SmokeTests(unittest.TestCase):
         pcm = base64.b64encode(struct.pack("<4800f", *([0.125, -0.125] * 2400))).decode()
 
         class FakeClock:
-            def __init__(self, slow: int, bad_id: bool = False):
+            def __init__(self, slow: int, bad_id: bool = False, missing_id: bool = False):
                 self.t = 0.0
                 self.slow = slow
                 self.bad_id = bad_id
+                self.missing_id = missing_id
                 self.sent = []
             def monotonic(self):
                 return self.t
@@ -654,11 +712,10 @@ class SmokeTests(unittest.TestCase):
                 self.sent.append((d["input"]["input_id"], round(self.t, 2)))
             def on_recv(self):
                 self.t += 1.1 if len(self.sent) == self.slow else 0.01
-                return {
-                    "type": "response.output.delta",
-                    "kind": "listen",
-                    "input_id": "unrelated" if self.bad_id else self.sent[-1][0],
-                }
+                ev = {"type": "response.output.delta", "kind": "listen"}
+                if not self.missing_id:
+                    ev["input_id"] = "unrelated" if self.bad_id else self.sent[-1][0]
+                return ev
 
         class FakeWS:
             def __init__(self, clk):
@@ -670,8 +727,8 @@ class SmokeTests(unittest.TestCase):
             def close(self):
                 pass
 
-        def run_case(slow: int, bad_id: bool = False):
-            clk = FakeClock(slow, bad_id)
+        def run_case(slow: int, bad_id: bool = False, missing_id: bool = False):
+            clk = FakeClock(slow, bad_id, missing_id)
             ns = dict(
                 os=os, sys=sys, base64=base64, sid="mock", assets_dir="",
                 time=clk, ws=FakeWS(clk), fallback_wav="", fallback_img=os.devnull,
@@ -700,6 +757,186 @@ class SmokeTests(unittest.TestCase):
         self.assertFalse(ok_bad)
         self.assertIn("input_id mismatch", msg_bad)
 
+        ok_miss, msg_miss, _, _ = run_case(0, missing_id=True)
+        self.assertFalse(ok_miss)
+        self.assertIn("UNVERIFIED input_id correlation", msg_miss)
+
+    def test_wrapper_gate_rejects_all_four_bad_defaults(self):
+        src = SMOKE.read_text(encoding="utf-8")
+        lines = src.splitlines()
+        s = next(i for i, ln in enumerate(lines) if 'grep -Fq "exec \\"${PREFIX}/libexec/omni/bin/llama-omni-server\\""' in ln)
+        e = next(i for i in range(s, len(lines)) if '[[ "${wrap_rc}" -eq 0 ]]' in lines[i])
+        checker = "\n".join(lines[s:e + 1])
+
+        build_debs = (SMOKE.parents[1] / "packaging" / "build_debs.sh").read_text(encoding="utf-8")
+        m = re.search(r"write_omni_wrapper\(\)\s*\{.*?\n\}", build_debs, re.S)
+        self.assertIsNotNone(m)
+
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+            (w / "bin").mkdir()
+            (w / "libexec" / "omni" / "bin").mkdir(parents=True)
+            func_sh = w / "func.sh"
+            func_sh.write_text(m.group(0) + "\n")
+            gen_env = {
+                "PATH": "/usr/bin:/bin",
+                "INSTALL_PREFIX": str(w),
+                "PKG_BIN": str(w / "bin"),
+                "V3_PLUGIN_INSTALLED": str(w / "libexec/llama/lib/libggml-cv84x6.so"),
+                "WHISPER_PLUGIN_INSTALLED": str(w / "libexec/whisper/lib/libggml-cv84x6.so"),
+                "V4_PLUGIN_INSTALLED": str(w / "libexec/sd/lib/libggml-cv84x6.so"),
+                "OMNI_PLUGIN_INSTALLED": str(w / "libexec/omni/lib/libggml-cv84x6.so"),
+            }
+            subprocess.run(["bash", "-c", f"source '{func_sh}' && write_omni_wrapper llama-omni-server"],
+                           env=gen_env, check=True)
+            wrap_file = w / "bin" / "llama-omni-server"
+            orig_text = wrap_file.read_text(encoding="utf-8")
+
+            def run_check():
+                return subprocess.run(
+                    ["bash", "-euo", "pipefail", "-c", checker],
+                    env={"PATH": "/usr/bin:/bin", "PREFIX": str(w), "TMPDIR": str(w)},
+                    capture_output=True, text=True, timeout=15, check=False,
+                ).returncode
+
+            self.assertEqual(run_check(), 0)
+            mutations = [
+                ("warmup", "SPEECH:-1", "SPEECH:-0"),
+                ("device", "gpu:0", "gpu:1"),
+                ("backend", "libggml-cv84x6.so", "bad.so"),
+                ("override", 'export OMNI_O5_WARMUP_SPEECH="${OMNI_O5_WARMUP_SPEECH:-1}"', "export OMNI_O5_WARMUP_SPEECH=1"),
+            ]
+            for label, old, new in mutations:
+                mutated = orig_text.replace(old, new)
+                self.assertNotEqual(mutated, orig_text, label)
+                wrap_file.write_text(mutated, encoding="utf-8")
+                self.assertNotEqual(run_check(), 0, f"bad wrapper mutation {label!r} must fail")
+
+    def test_coverage_no_legacy_substitution_g7a_partial_and_multislice_evidence(self):
+        py_cov = self._extract_heredoc("PY_COV")
+        ids = (
+            "g7a_silicon_fuzz suite_zero_env llm_bench_poison embed_vector rerank_scoring "
+            "ocr_paddleocr_vl whisper_asr sd_diffusion omni_duplex_tts cleanup_readback"
+        ).split()
+
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+
+            def run_cov(overrides, all_suites=1, allow_skip_g7a=0, drop=()):
+                recs = {
+                    gid: {"id": gid, "status": "PASS", "metrics": {}}
+                    for gid in ids if gid not in drop
+                }
+                if "whisper_asr" in recs:
+                    recs["whisper_asr"]["metrics"] = {"grade": "speech_keyword_verified"}
+                if "omni_duplex_tts" in recs:
+                    recs["omni_duplex_tts"]["metrics"] = {
+                        "vision_540x960_slices_logged": 4,
+                        "vision_turn_whole_graph_fallback": 0,
+                    }
+                for gid, val in overrides.items():
+                    recs[gid] = val
+                ev = w / "events.jsonl"
+                ev.write_text("".join(json.dumps(r) + "\n" for r in recs.values()))
+                return subprocess.run(
+                    [sys.executable, "-c", py_cov, str(ev), str(all_suites), str(allow_skip_g7a)],
+                    capture_output=True, text=True, timeout=15, check=False,
+                )
+
+            # Complete full suite PASS
+            r_ok = run_cov({})
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertEqual(r_ok.stdout.strip(), "PASS")
+
+            # G7-A skipped under --allow-skip-g7a must NEVER claim full PASS (PARTIAL_PASS)
+            r_skip = run_cov({"g7a_silicon_fuzz": {"id": "g7a_silicon_fuzz", "status": "SKIPPED", "metrics": {}}},
+                             all_suites=1, allow_skip_g7a=1)
+            self.assertEqual(r_skip.returncode, 0, r_skip.stderr)
+            self.assertEqual(r_skip.stdout.strip(), "PARTIAL_PASS")
+
+            # Legacy g7b_hybrid cannot substitute for missing llm_bench_poison
+            r_leg = run_cov({"g7b_hybrid": {"id": "g7b_hybrid", "status": "PASS", "metrics": {}}},
+                            drop=("llm_bench_poison",))
+            self.assertNotEqual(r_leg.returncode, 0)
+            self.assertIn("llm_bench_poison=NOT_RUN", r_leg.stderr)
+
+            # Synthetic or non-keyword Whisper cannot pass --all-suites
+            for bad_grade in ("synthetic_audio_path_smoke", "speech_nonempty"):
+                r_w = run_cov({"whisper_asr": {"id": "whisper_asr", "status": "PASS", "metrics": {"grade": bad_grade}}})
+                self.assertNotEqual(r_w.returncode, 0, bad_grade)
+
+            # Unverified Omni multi-slice (<=1 slice or missing turn fallback) cannot pass --all-suites
+            for bad_omni in (
+                {"vision_540x960_slices_logged": 0, "vision_turn_whole_graph_fallback": None},
+                {"vision_540x960_slices_logged": 1, "vision_turn_whole_graph_fallback": 0},
+                {"vision_540x960_slices_logged": 4, "vision_turn_whole_graph_fallback": None},
+            ):
+                r_o = run_cov({"omni_duplex_tts": {"id": "omni_duplex_tts", "status": "PASS", "metrics": bad_omni}})
+                self.assertNotEqual(r_o.returncode, 0, bad_omni)
+
+    def test_deb_lifecycle_partial_install_cleanup_and_preexisting_guard(self):
+        src = SMOKE.read_text(encoding="utf-8")
+
+        def seg(start, end):
+            i = src.index(start)
+            return src[i:src.index(end, i)]
+
+        cleanup = seg("cleanup_on_exit() {", "\nSMOKE_PROC_REGEX=")
+        install = seg("    # Refuse to overwrite or later purge", "    run_four_suite_zero_env_gate\nelif")
+        purge = seg('if [[ "${INSTALLED_DEBS}" -eq 1 && "${PRE_EXISTING_PKG:-0}" == "0" ]]; then',
+                    "\n# Final hardware, dmesg")
+
+        def isolate(x):
+            return x.replace("/data/llama-data", '"$wd"').replace("/opt/sophon/", '"$wd"/opt/').replace("/etc/", '"$wd"/etc/')
+
+        preamble = r'''
+set -eu -o pipefail
+wd=$1
+PRE_EXISTING_PKG=$2
+PRE_EXISTING_PKG_VER=old
+MODE=$3
+PKG_DEB=fixture
+INSTALLED_DEBS=0
+RUN_SUCCEEDED=0
+PURGED_OK=0
+t0_deb=0
+CHILD_PIDS=()
+GATES=()
+state=absent
+if [[ "$PRE_EXISTING_PKG" == 1 ]]; then state=old; fi
+emit_reports() { echo "emit=$1 state=$state"; }
+record_gate() { echo "regular-gate=$4 state=$state"; }
+fail() { echo "failure $*" >&2; exit 2; }
+run_sudo() {
+    case "$*" in
+        *"apt-get install"*) state=new; if [[ "$MODE" == partial ]]; then state=unconfigured; return 100; fi;;
+        *"apt-get purge"*) state=absent;;
+        *) exit 70;;
+    esac
+}
+'''
+        code = (
+            preamble + isolate(cleanup) + "\ntrap cleanup_on_exit EXIT\n"
+            + install + '\nif [[ "$MODE" == fail ]]; then exit 32; fi\n'
+            + isolate(purge) + "\nRUN_SUCCEEDED=1\n"
+        )
+        for pre, mode, exp_rc, exp_state in (
+            (0, "fail", 32, "absent"),
+            (0, "partial", 100, "absent"),
+            (0, "success", 0, "absent"),
+            (1, "fail", 2, "old"),
+            (1, "partial", 2, "old"),
+            (1, "success", 2, "old"),
+        ):
+            with tempfile.TemporaryDirectory(dir=".") as tmp:
+                wd = str(Path(tmp).resolve())
+                proc = subprocess.run(
+                    ["bash", "-c", code, "fixture", wd, str(pre), mode],
+                    cwd=wd, env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(proc.returncode, exp_rc, (pre, mode, proc.stdout, proc.stderr))
+                self.assertIn(f"state={exp_state}", proc.stdout, (pre, mode, proc.stdout, proc.stderr))
+
     def test_unreadable_dmesg_marked_unverified_and_fails(self):
         stats_line = (
             "[cv84x6-ggml-stats] graphs=1 llm_fused=1 mtp_fused=0 vit_fused=0 "
@@ -709,7 +946,7 @@ class SmokeTests(unittest.TestCase):
             work = Path(root).resolve()
             poison_line_file = work / "poison.txt"
             poison_line_file.write_text(
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
             )
             script, model, fake_bin, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
             # Make dmesg fail (simulating dmesg_restrict=1 without privilege).

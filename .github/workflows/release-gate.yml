@@ -1142,6 +1142,7 @@ jobs:
           EVB_MMPROJ_OCR: ${{ vars.EVB_MMPROJ_OCR }}
           EVB_MODEL_WHISPER: ${{ vars.EVB_MODEL_WHISPER }}
           EVB_WHISPER_WAV: ${{ vars.EVB_WHISPER_WAV }}
+          EVB_WHISPER_EXPECT: ${{ vars.EVB_WHISPER_EXPECT }}
           EVB_MODEL_SD: ${{ vars.EVB_MODEL_SD }}
           EVB_SD_EXTRA_ARGS: ${{ vars.EVB_SD_EXTRA_ARGS }}
           EVB_MODEL_OMNI_DIR: ${{ vars.EVB_MODEL_OMNI_DIR }}
@@ -1189,6 +1190,7 @@ jobs:
           [ -n "${EVB_MMPROJ_OCR}" ]      && ARGS+=(--mmproj-ocr "${EVB_MMPROJ_OCR}")
           [ -n "${EVB_MODEL_WHISPER}" ]   && ARGS+=(--model-whisper "${EVB_MODEL_WHISPER}")
           [ -n "${EVB_WHISPER_WAV}" ]     && ARGS+=(--whisper-wav "${EVB_WHISPER_WAV}")
+          [ -n "${EVB_WHISPER_EXPECT}" ]  && ARGS+=(--whisper-expect "${EVB_WHISPER_EXPECT}")
           [ -n "${EVB_MODEL_SD}" ]        && ARGS+=(--model-sd "${EVB_MODEL_SD}")
           [ -n "${EVB_SD_EXTRA_ARGS}" ]   && ARGS+=(--sd-extra-args "${EVB_SD_EXTRA_ARGS}")
           [ -n "${EVB_MODEL_OMNI_DIR}" ]  && ARGS+=(--model-omni-dir "${EVB_MODEL_OMNI_DIR}")

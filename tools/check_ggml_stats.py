@@ -1,12 +1,25 @@
-"""Check every backend record in a model gate, including non-final contexts."""
+"""Check backend stats records and ION poison logs in EVB release smoke gates."""
 
 import argparse
+import math
 import re
 from collections import Counter
 
 MARKER = "[cv84x6-ggml-stats]"
 COUNTS = ("graphs", "llm_fused", "mtp_fused", "vit_fused", "fallback",
           "host_mock_matched", "cpu_fallback_ops", "multi_fullnet")
+
+INIT_RE = re.compile(
+    r"\[cv84x6-ggml\]\s+initialized BareRuntime\s+dev=([0-9]+)\b.*?\bheaps=([0-9]+)\s+heap_mask=0x([0-9A-Fa-f]+)"
+)
+HEAP_AVAIL_RE = re.compile(
+    r"\[cv84x6-ggml\]\s+ION heap\s+([0-9]+):\s+avail=([0-9]+(?:\.[0-9]+)?)\s+MiB\s*/\s*total=([0-9]+(?:\.[0-9]+)?)\s+MiB"
+)
+POISON_RE = re.compile(
+    r"poisoned and released\s+([0-9]+(?:\.[0-9]+)?)\s+MiB\s+ION"
+    r"(?:\s+on\s+dev=([0-9]+)(?:\s+heap=([0-9]+))?)?"
+    r"\s+with\s+(0x[0-9A-Fa-f]+)(?:\s|$)"
+)
 
 
 def check(mode, lines):
@@ -44,13 +57,91 @@ def check(mode, lines):
     return totals
 
 
+def check_poison(expected_mib, lines):
+    exp = float(expected_mib)
+    if not (math.isfinite(exp) and exp > 0.0):
+        raise ValueError(f"invalid expected poison MiB: {expected_mib}")
+
+    current_dev = 0
+    mask_heaps = {}
+    avail_heaps = {}
+    poisoned = []
+    poisoned_by_dev = {}
+
+    for lineno, line in enumerate(lines, 1):
+        m_init = INIT_RE.search(line)
+        if m_init:
+            current_dev = int(m_init.group(1))
+            hmask = int(m_init.group(3), 16)
+            mask_heaps[current_dev] = {h for h in range(32) if (hmask & (1 << h))}
+            continue
+
+        m_hp = HEAP_AVAIL_RE.search(line)
+        if m_hp:
+            hid = int(m_hp.group(1))
+            avail = float(m_hp.group(2))
+            avail_heaps.setdefault(current_dev, {})[hid] = avail
+            continue
+
+        if "poisoned and released" in line:
+            m_p = POISON_RE.search(line)
+            if not m_p:
+                raise ValueError(f"malformed ION poison log at line {lineno}: {line.strip()}")
+            mib = float(m_p.group(1))
+            dev_s = m_p.group(2)
+            heap_s = m_p.group(3)
+            pat = m_p.group(4).upper()
+            if pat != "0X7FFF7FFF":
+                raise ValueError(f"wrong ION poison pattern at line {lineno}: {pat} (expected 0x7FFF7FFF)")
+            if not math.isfinite(mib) or mib < exp - 0.15:
+                raise ValueError(f"insufficient ION poison size at line {lineno}: {mib:.1f} MiB < {exp:.1f} MiB")
+            if mib > exp + 0.15:
+                raise ValueError(f"mismatched ION poison size at line {lineno}: {mib:.1f} MiB != {exp:.1f} MiB")
+            dev = int(dev_s) if dev_s is not None else 0
+            heap = int(heap_s) if heap_s is not None else None
+            poisoned.append((dev, heap, mib, pat))
+            poisoned_by_dev.setdefault(dev, set()).add(heap)
+
+    if not poisoned:
+        raise ValueError("no evidence of ION poisoning")
+
+    # Verify every eligible announced heap on every initialized device was poisoned.
+    all_devs = set(avail_heaps.keys()) | set(mask_heaps.keys())
+    for dev in sorted(all_devs):
+        if dev in avail_heaps:
+            # device.cpp skips heaps with avail_bytes <= 64 MiB chunk; require all eligible heaps.
+            req_heaps = {h for h, avail in avail_heaps[dev].items() if avail > 64.0}
+        else:
+            req_heaps = set(mask_heaps.get(dev, set()))
+        if not req_heaps:
+            continue
+        seen = poisoned_by_dev.get(dev, set())
+        missing = sorted(h for h in req_heaps if h not in seen)
+        if missing:
+            raise ValueError(
+                f"incomplete ION poisoning on dev={dev}: missing heap(s) {missing} "
+                f"(expected {sorted(req_heaps)}, poisoned {sorted(x for x in seen if x is not None)})"
+            )
+
+    return poisoned
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("host_mock", "npu"))
+    parser.add_argument("mode", choices=("host_mock", "npu", "poison"))
     parser.add_argument("log", type=argparse.FileType(encoding="utf-8", errors="replace"))
+    parser.add_argument("--expected-mib", type=float, default=1024.0)
     args = parser.parse_args()
     try:
-        stats = check(args.mode, args.log)
+        if args.mode == "poison":
+            recs = check_poison(args.expected_mib, args.log)
+            summary = ", ".join(
+                f"dev={d}" + (f"/heap={h}" if h is not None else "") + f":{m:.1f}MiB"
+                for d, h, m, _ in recs
+            )
+            print(f"poison_ok expected_mib={args.expected_mib:.1f} records={len(recs)} [{summary}]")
+        else:
+            stats = check(args.mode, args.log)
+            print("mode=" + args.mode, *(f"{key}={stats[key]}" for key in COUNTS))
     except ValueError as error:
         parser.exit(1, f"FAIL [{args.log.name}] {error}\n")
-    print("mode=" + args.mode, *(f"{key}={stats[key]}" for key in COUNTS))

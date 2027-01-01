@@ -381,28 +381,52 @@ V4_SO="${INSTALL_PREFIX}/libexec/sd/lib/libggml-cv84x6.so"
 OMNI_SO="${INSTALL_PREFIX}/libexec/omni/lib/libggml-cv84x6.so"
 CUSTOM_SO="/tmp/custom-external-backend.so"
 
-# Omni wrapper default OMNI_O5_WARMUP_SPEECH=1, OMNI_T2W_DEVICE=gpu:0, and GGML_BACKEND_PATH routing
-for omni_cmd in llama-omni-server llama-omni-cli; do
-    TRACE_DEF="$(GGML_BACKEND_PATH="${V3_SO}" sh -x "${INSTALL_PREFIX}/bin/${omni_cmd}" --help 2>&1 >/dev/null)"
-    printf "%s\n" "${TRACE_DEF}" | grep -Fq "export GGML_BACKEND_PATH=${OMNI_SO}"
-    printf "%s\n" "${TRACE_DEF}" | grep -Fq "export OMNI_T2W_DEVICE=gpu:0"
-    printf "%s\n" "${TRACE_DEF}" | grep -Fq ": 1"
-    printf "%s\n" "${TRACE_DEF}" | grep -Fq "export OMNI_O5_WARMUP_SPEECH"
+# Probe actual child process environment exported by a wrapper without relying on
+# shell-specific `sh -x` trace formatting across dash/bash.
+probe_wrapper_env() {
+    local wrap_path="$1"
+    local exp_exec="$2"
+    shift 2
+    grep -Fq "exec \"${exp_exec}\" \"\$@\"" "${wrap_path}" || {
+        echo "ERROR: wrapper ${wrap_path} missing expected exec target ${exp_exec}" >&2
+        return 1
+    }
+    local probe_tmp out rc=0
+    probe_tmp="$(mktemp /tmp/cv84x6-wrap-probe.XXXXXX)"
+    sed "s|exec \"${exp_exec}\" \"\\\$@\"|exec env|" "${wrap_path}" > "${probe_tmp}"
+    chmod 0755 "${probe_tmp}"
+    out="$(env -i PATH=/usr/bin:/bin "$@" sh "${probe_tmp}")" || rc=$?
+    rm -f "${probe_tmp}"
+    [ "${rc}" -eq 0 ] || return "${rc}"
+    printf "%s\n" "${out}"
+}
 
-    TRACE_OFF="$(OMNI_O5_WARMUP_SPEECH=0 OMNI_T2W_DEVICE=cpu CV84X6_OMNI_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/${omni_cmd}" --help 2>&1 >/dev/null)"
-    printf "%s\n" "${TRACE_OFF}" | grep -Fq "export GGML_BACKEND_PATH=${CUSTOM_SO}"
-    printf "%s\n" "${TRACE_OFF}" | grep -Fq "export OMNI_T2W_DEVICE=cpu"
-    printf "%s\n" "${TRACE_OFF}" | grep -Fq ": 0"
+# Omni wrapper default OMNI_O5_WARMUP_SPEECH=1, OMNI_T2W_DEVICE=gpu:0, GGML_BACKEND_PATH routing & overrides
+for omni_cmd in llama-omni-server llama-omni-cli; do
+    ENV_DEF="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}")"
+    printf "%s\n" "${ENV_DEF}" | grep -Fxq "GGML_BACKEND_PATH=${OMNI_SO}"
+    printf "%s\n" "${ENV_DEF}" | grep -Fxq "OMNI_T2W_DEVICE=gpu:0"
+    printf "%s\n" "${ENV_DEF}" | grep -Fxq "OMNI_O5_WARMUP_SPEECH=1"
+
+    ENV_SW="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}" GGML_BACKEND_PATH="${V3_SO}")"
+    printf "%s\n" "${ENV_SW}" | grep -Fxq "GGML_BACKEND_PATH=${OMNI_SO}"
+    printf "%s\n" "${ENV_SW}" | grep -Fxq "OMNI_T2W_DEVICE=gpu:0"
+    printf "%s\n" "${ENV_SW}" | grep -Fxq "OMNI_O5_WARMUP_SPEECH=1"
+
+    ENV_OFF="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}" OMNI_O5_WARMUP_SPEECH=0 OMNI_T2W_DEVICE=cpu CV84X6_OMNI_BACKEND_PATH="${CUSTOM_SO}")"
+    printf "%s\n" "${ENV_OFF}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
+    printf "%s\n" "${ENV_OFF}" | grep -Fxq "OMNI_T2W_DEVICE=cpu"
+    printf "%s\n" "${ENV_OFF}" | grep -Fxq "OMNI_O5_WARMUP_SPEECH=0"
+
+    ENV_CU="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}" GGML_BACKEND_PATH="${CUSTOM_SO}")"
+    printf "%s\n" "${ENV_CU}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
 done
 
 # sd-cli auto-switch v3->v4 and custom override preservation
-TRACE_SD="$(GGML_BACKEND_PATH="${V3_SO}" sh -x "${INSTALL_PREFIX}/bin/sd-cli" --help 2>&1 >/dev/null)"
-printf "%s\n" "${TRACE_SD}" | grep -Fq "export GGML_BACKEND_PATH=${V4_SO}"
-TRACE_SD_CU="$(GGML_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/sd-cli" --help 2>&1 >/dev/null)"
-if printf "%s\n" "${TRACE_SD_CU}" | grep -Fq "export GGML_BACKEND_PATH="; then
-    echo "ERROR: sd-cli overwrote custom external GGML_BACKEND_PATH" >&2
-    exit 1
-fi
+ENV_SD="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/sd-cli" "${INSTALL_PREFIX}/libexec/sd/bin/sd-cli" GGML_BACKEND_PATH="${V3_SO}")"
+printf "%s\n" "${ENV_SD}" | grep -Fxq "GGML_BACKEND_PATH=${V4_SO}"
+ENV_SD_CU="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/sd-cli" "${INSTALL_PREFIX}/libexec/sd/bin/sd-cli" GGML_BACKEND_PATH="${CUSTOM_SO}")"
+printf "%s\n" "${ENV_SD_CU}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
 echo "PASS [5/6]: 4-suite dlopen & wrapper routing/warmup checks passed"
 
 echo "=== [6/6] Verify clean apt-get purge & user data preservation ==="

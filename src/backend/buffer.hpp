@@ -153,6 +153,7 @@ struct BufferContext {
     // Caller holds mu. Views may start *inside* a cached tensor, and GGML
     // reuses the same allocation for tensors with different extents.
     void invalidate_writes(uint64_t off, size_t len) {
+        write_epoch.fetch_add(1, std::memory_order_release);
         for (auto it = host_shadows.begin(); it != host_shadows.end();) {
             if (it->first < off + len && it->first + it->second.bytes.size() > off) {
                 it = host_shadows.erase(it);
@@ -192,6 +193,7 @@ struct BufferContext {
 
     void write_raw(uint64_t off, const void* src, size_t nbytes) {
         if (nbytes == 0) return;
+        write_epoch.fetch_add(1, std::memory_order_release);
 #ifdef CV84X6_ENABLE_BMLIB
         ion.upload(src, nbytes, static_cast<size_t>(off));
 #else

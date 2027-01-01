@@ -7354,8 +7354,35 @@ struct MatchedAudioLfmLayer {
     uint32_t ffn_size = 0;
 };
 
+// Prove that `outer` is a zero-offset contiguous RESHAPE alias of `inner`, sharing
+// the exact same backing storage, element type, element count, and element order.
+// Used because ggml_set_output(outer) propagates GGML_TENSOR_FLAG_OUTPUT down view_src.
+bool lfm_is_contiguous_reshape_alias(const ggml_tensor* outer, const ggml_tensor* inner) noexcept {
+    if (!outer || !inner || outer == inner) return false;
+    if (outer->type != inner->type || !ggml_is_contiguous(outer) || !ggml_is_contiguous(inner)) {
+        return false;
+    }
+    if (ggml_nelements(outer) != ggml_nelements(inner)) return false;
+    const ggml_tensor* cur = outer;
+    int hops = 0;
+    while (cur && cur != inner && hops < 8) {
+        if (cur->op != GGML_OP_RESHAPE || !cur->view_src || cur->view_offs != 0) return false;
+        if (cur->type != cur->view_src->type || !ggml_is_contiguous(cur) ||
+            !ggml_is_contiguous(cur->view_src) ||
+            ggml_nelements(cur) != ggml_nelements(cur->view_src)) {
+            return false;
+        }
+        if (cur->data && cur->view_src->data && cur->data != cur->view_src->data) return false;
+        if (cur->buffer && cur->view_src->buffer && cur->buffer != cur->view_src->buffer) return false;
+        cur = cur->view_src;
+        ++hops;
+    }
+    return cur == inner;
+}
+
 // Exact state_out VIEW matcher: verifies shape, strides, exact byte offset into
-// `src_cat`, and uniqueness among OUTPUT nodes in `cg`.
+// `src_cat`, and uniqueness among OUTPUT nodes in `cg` (allowing contiguous 0-offset
+// RESHAPE aliases such as reshape(cont(tail)) whose view_src inherited OUTPUT).
 const ggml_tensor* lfm_find_exact_state_out_view(
     ggml_cgraph* cg, int n_nodes, const ggml_tensor* src_cat,
     int64_t exp_ne0, int64_t exp_ne1, int64_t exp_ne2, int64_t exp_ne3,
@@ -7394,7 +7421,16 @@ const ggml_tensor* lfm_find_exact_state_out_view(
         }
         if (view_node->view_offs != exp_view_offs) return nullptr;
         if (ggml_nelements(n) != exp_ne0 * exp_ne1 * exp_ne2 * exp_ne3) return nullptr;
-        if (found != nullptr) return nullptr; // Must be unique
+        if (found != nullptr) {
+            if (lfm_is_contiguous_reshape_alias(n, found)) {
+                found = n; // Prefer outermost contiguous reshape alias
+                continue;
+            }
+            if (lfm_is_contiguous_reshape_alias(found, n)) {
+                continue; // Inner view_src inherited OUTPUT flag from found
+            }
+            return nullptr; // Distinct non-alias OUTPUT node on same window
+        }
         found = n;
     }
     return found;
@@ -7429,8 +7465,8 @@ bool lfm_add_tensor_key(AudioLfmSlabDesc& desc, const ggml_tensor* t, bool optio
     AudioLfmTensorKey tk;
     tk.buffer = t->buffer;
     tk.buffer_id = bc->buffer_id;
-    tk.write_epoch = bc->write_epoch.load(std::memory_order_relaxed);
-    tk.clear_epoch = bc->clear_epoch.load(std::memory_order_relaxed);
+    tk.write_epoch = bc->write_epoch.load(std::memory_order_acquire);
+    tk.clear_epoch = bc->clear_epoch.load(std::memory_order_acquire);
     tk.data_addr = reinterpret_cast<uintptr_t>(t->data);
     tk.type = static_cast<int32_t>(t->type);
     for (int d = 0; d < 4; ++d) {
@@ -7539,10 +7575,23 @@ bool lfm_verify_full_graph_coverage(
     }
 
     std::unordered_set<const ggml_tensor*> out_set;
-    out_set.reserve(covered_outputs.size() * 2u + 4u);
+    out_set.reserve(covered_outputs.size() * 4u + 8u);
     for (const ggml_tensor* o : covered_outputs) {
         if (!o || graph_nodes.count(o) == 0) return false;
         out_set.insert(o);
+        // ggml_set_output(o) propagates GGML_TENSOR_FLAG_OUTPUT down view_src.
+        // Mark exact contiguous 0-offset RESHAPE ancestors of `o` as covered aliases
+        // since writing `o` writes the identical byte range in identical element order.
+        const ggml_tensor* cur = o;
+        int hops = 0;
+        while (cur && cur->op == GGML_OP_RESHAPE && cur->view_src && hops < 8) {
+            if (!lfm_is_contiguous_reshape_alias(cur, cur->view_src)) break;
+            if (graph_nodes.count(cur->view_src) != 0) {
+                out_set.insert(cur->view_src);
+            }
+            cur = cur->view_src;
+            ++hops;
+        }
     }
 
     if (out_set.count(ggml_graph_node(cg, n_nodes - 1)) == 0) return false;
@@ -7613,7 +7662,29 @@ void lfm_evict_slab_locked(ConformerBackendState& cs, uint64_t slab_key) {
         cs.audio_lfm_slab_lru.end());
 }
 
+void lfm_evict_stale_slabs_locked(ConformerBackendState& cs) {
+    std::vector<uint64_t> stale_keys;
+    for (const auto& kv : cs.audio_lfm_slabs) {
+        bool stale = false;
+        for (const auto& tk : kv.second.desc.tensors) {
+            if (!tk.buffer) continue;
+            BufferContext* bc = find_buffer(tk.buffer);
+            if (!bc || bc->buffer_id != tk.buffer_id ||
+                bc->write_epoch.load(std::memory_order_acquire) != tk.write_epoch ||
+                bc->clear_epoch.load(std::memory_order_acquire) != tk.clear_epoch) {
+                stale = true;
+                break;
+            }
+        }
+        if (stale) stale_keys.push_back(kv.first);
+    }
+    for (uint64_t k : stale_keys) {
+        lfm_evict_slab_locked(cs, k);
+    }
+}
+
 void lfm_enforce_cache_budget_locked(ConformerBackendState& cs, uint64_t keep_slab_key) {
+    lfm_evict_stale_slabs_locked(cs);
     while (cs.audio_lfm_progs.size() > ConformerBackendState::kMaxAudioLfmProgs &&
            !cs.audio_lfm_prog_lru.empty()) {
         const uint64_t ev = cs.audio_lfm_prog_lru.front();
@@ -7654,12 +7725,159 @@ LiveConformerStates& live_conformer_states() {
 }
 
 // Match an optional RMSNorm(no bias) and return inner tensor + weight + eps.
+// Verifies unstripped MUL operands and RMS_NORM dim 0 agree with out_w->ne[0]
+// so axis-splitting reshapes around RMS_NORM (e.g. [H/2, 2*C]) are rejected.
 bool lfm_match_rmsnorm(const ggml_tensor* node, const ggml_tensor*& out_x,
                        const ggml_tensor*& out_w, float& out_eps) noexcept {
-    const ggml_tensor* b = nullptr;
-    bool is_ln = false;
-    if (!ac_match_norm(node, out_x, out_w, b, out_eps, is_ln)) return false;
-    return !is_ln && b == nullptr && out_w != nullptr;
+    out_x = out_w = nullptr;
+    out_eps = 1e-5f;
+    if (!node) return false;
+    const ggml_tensor* cur = ac_strip_reshape_cont(node);
+    if (!cur || cur->op != GGML_OP_MUL || !cur->src[0] || !cur->src[1]) return false;
+    const ggml_tensor* norm_arg = nullptr;
+    const ggml_tensor* w_arg = nullptr;
+    if (const ggml_tensor* w1 = ac_extract_1d_leaf(cur->src[1])) {
+        out_w = w1;
+        w_arg = cur->src[1];
+        norm_arg = cur->src[0];
+    } else if (const ggml_tensor* w0 = ac_extract_1d_leaf(cur->src[0])) {
+        out_w = w0;
+        w_arg = cur->src[0];
+        norm_arg = cur->src[1];
+    } else {
+        return false;
+    }
+    const ggml_tensor* norm_n = ac_strip_reshape_cont(norm_arg);
+    if (!norm_n || norm_n->op != GGML_OP_RMS_NORM || !norm_n->src[0]) return false;
+    const int64_t norm_dim = out_w->ne[0];
+    if (norm_dim <= 0 || norm_n->ne[0] != norm_dim || norm_arg->ne[0] != norm_dim ||
+        w_arg->ne[0] != norm_dim || cur->ne[0] != norm_dim || norm_n->src[0]->ne[0] != norm_dim) {
+        return false;
+    }
+    if (!ggml_is_contiguous(norm_n) || !ggml_is_contiguous(norm_arg) ||
+        !ggml_is_contiguous(w_arg) || !ggml_is_contiguous(norm_n->src[0])) {
+        return false;
+    }
+    for (int d = 1; d < 4; ++d) {
+        if (w_arg->ne[d] != 1 && w_arg->ne[d] != norm_arg->ne[d]) return false;
+    }
+    out_eps = ac_op_f32(norm_n, 0);
+    out_x = ac_strip_reshape_cont(norm_n->src[0]);
+    return out_x != nullptr && std::isfinite(out_eps) && out_eps >= 0.0f;
+}
+
+// Verify that an attention input tensor `t` (expected logical shape [D, seq, n_h, 1],
+// or [seq, D, n_h, 1] when `v_transposed` is true) maps every logical coordinate
+// (d, s, h) through an arbitrary chain of {PERMUTE, TRANSPOSE, RESHAPE, CONT, CPY}
+// strictly to linear element index `d + h * D + s * (D * n_h)` in the contiguous
+// source tensor `out_src`.
+bool lfm_verify_attn_3d_layout(const ggml_tensor* t,
+                               bool v_transposed,
+                               const ggml_tensor*& out_src,
+                               int64_t& out_D,
+                               int64_t& out_seq,
+                               int64_t& out_nh) noexcept {
+    out_src = nullptr;
+    out_D = out_seq = out_nh = 0;
+    if (!t || t->ne[0] <= 0 || t->ne[1] <= 0 || t->ne[2] <= 0 || t->ne[3] != 1) return false;
+    const int64_t D = v_transposed ? t->ne[1] : t->ne[0];
+    const int64_t S = v_transposed ? t->ne[0] : t->ne[1];
+    const int64_t H = t->ne[2];
+    const int64_t total = D * S * H;
+    if (total <= 0) return false;
+
+    auto is_float_type = [](ggml_type tp) noexcept {
+        return tp == GGML_TYPE_F32 || tp == GGML_TYPE_F16 || tp == GGML_TYPE_BF16;
+    };
+    if (!is_float_type(t->type)) return false;
+
+    const ggml_tensor* chain[16];
+    int depth = 0;
+    const ggml_tensor* cur = t;
+    while (cur && (cur->op == GGML_OP_PERMUTE || cur->op == GGML_OP_TRANSPOSE ||
+                   cur->op == GGML_OP_RESHAPE || cur->op == GGML_OP_CONT ||
+                   cur->op == GGML_OP_CPY)) {
+        if (depth >= 16) return false;
+        if (!cur->src[0] || !is_float_type(cur->type) || !is_float_type(cur->src[0]->type)) {
+            return false;
+        }
+        if (ggml_nelements(cur) != total || ggml_nelements(cur->src[0]) != total) return false;
+        if (cur->op == GGML_OP_CPY) {
+            if (cur->view_offs != 0) return false;
+        } else if (cur->op == GGML_OP_RESHAPE) {
+            if (cur->view_offs != 0 || !ggml_is_contiguous(cur) || !ggml_is_contiguous(cur->src[0])) {
+                return false;
+            }
+        } else if (cur->op == GGML_OP_PERMUTE || cur->op == GGML_OP_TRANSPOSE) {
+            if (cur->view_offs != 0 || cur->type != cur->src[0]->type) return false;
+        }
+        chain[depth++] = cur;
+        cur = cur->src[0];
+    }
+    if (!cur || !is_float_type(cur->type) || !ggml_is_contiguous(cur) || ggml_nelements(cur) != total) {
+        return false;
+    }
+
+    auto map_to_src_linear = [&](int64_t d, int64_t s, int64_t h, int64_t& out_lin) -> bool {
+        int64_t c0 = v_transposed ? s : d;
+        int64_t c1 = v_transposed ? d : s;
+        int64_t c2 = h;
+        int64_t c3 = 0;
+        for (int k = 0; k < depth; ++k) {
+            const ggml_tensor* u = chain[k];
+            const ggml_tensor* src = u->src[0];
+            if (u->op == GGML_OP_CONT || u->op == GGML_OP_CPY || u->op == GGML_OP_RESHAPE) {
+                int64_t lin = c0 + u->ne[0] * (c1 + u->ne[1] * (c2 + u->ne[2] * c3));
+                c0 = lin % src->ne[0]; lin /= src->ne[0];
+                c1 = lin % src->ne[1]; lin /= src->ne[1];
+                c2 = lin % src->ne[2]; lin /= src->ne[2];
+                c3 = lin;
+            } else if (u->op == GGML_OP_PERMUTE || u->op == GGML_OP_TRANSPOSE) {
+                const ggml_tensor* base = src;
+                int extra_skip = 0;
+                while (!ggml_is_contiguous(base) && k + 1 + extra_skip < depth &&
+                       (chain[k + 1 + extra_skip]->op == GGML_OP_PERMUTE ||
+                        chain[k + 1 + extra_skip]->op == GGML_OP_TRANSPOSE)) {
+                    base = chain[k + 1 + extra_skip]->src[0];
+                    ++extra_skip;
+                }
+                if (!ggml_is_contiguous(base) || base->type != u->type) return false;
+                const size_t es = ggml_type_size(base->type);
+                if (es == 0) return false;
+                const uint64_t boff = static_cast<uint64_t>(c0) * u->nb[0] +
+                                      static_cast<uint64_t>(c1) * u->nb[1] +
+                                      static_cast<uint64_t>(c2) * u->nb[2] +
+                                      static_cast<uint64_t>(c3) * u->nb[3];
+                if ((boff % es) != 0) return false;
+                int64_t lin = static_cast<int64_t>(boff / es);
+                if (lin < 0 || lin >= total) return false;
+                c0 = lin % base->ne[0]; lin /= base->ne[0];
+                c1 = lin % base->ne[1]; lin /= base->ne[1];
+                c2 = lin % base->ne[2]; lin /= base->ne[2];
+                c3 = lin;
+                k += extra_skip;
+            }
+        }
+        out_lin = c0 + cur->ne[0] * (c1 + cur->ne[1] * (c2 + cur->ne[2] * c3));
+        return out_lin >= 0 && out_lin < total;
+    };
+
+    auto check_pt = [&](int64_t d, int64_t s, int64_t h) -> bool {
+        int64_t got = -1;
+        const int64_t exp = d + h * D + s * (D * H);
+        return map_to_src_linear(d, s, h, got) && got == exp;
+    };
+    if (!check_pt(0, 0, 0)) return false;
+    if (D > 1 && (!check_pt(1, 0, 0) || !check_pt(D - 1, 0, 0))) return false;
+    if (H > 1 && (!check_pt(0, 0, 1) || !check_pt(0, 0, H - 1))) return false;
+    if (S > 1 && (!check_pt(0, 1, 0) || !check_pt(0, S - 1, 0))) return false;
+    if (!check_pt(D - 1, S - 1, H - 1)) return false;
+
+    out_src = cur;
+    out_D = D;
+    out_seq = S;
+    out_nh = H;
+    return true;
 }
 
 // Pure-topology backward match of one hybrid LFM2/LFM3 layer:
@@ -7803,7 +8021,33 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
                     return false;
                 }
                 const int64_t sc_seq = bx_cat->ne[0] - d_conv;
+                if (bcx->type != GGML_TYPE_F32 || !ggml_is_contiguous(bcx) ||
+                    bcx->ne[0] != 3 * H || bcx->ne[1] != sc_seq || bcx->ne[2] != 1 || bcx->ne[3] != 1) {
+                    return false;
+                }
                 const size_t row_b = ggml_row_size(bcx->type, H);
+                auto check_bcx_view = [&](const ggml_tensor* v) -> bool {
+                    if (!v || v->type != bcx->type) return false;
+                    if (v->ne[0] != H || v->ne[1] != sc_seq || v->ne[2] != 1 || v->ne[3] != 1) {
+                        return false;
+                    }
+                    if (v->nb[0] != bcx->nb[0]) return false;
+                    if (sc_seq > 1 && v->nb[1] != bcx->nb[1]) return false;
+                    return true;
+                };
+                if (!check_bcx_view(b_v) || !check_bcx_view(c_v) || !check_bcx_view(x_v)) {
+                    return false;
+                }
+                if (bx_mul->ne[0] != H || bx_mul->ne[1] != sc_seq || bx_mul->ne[2] != 1 || bx_mul->ne[3] != 1) {
+                    return false;
+                }
+                if (bx_t->ne[0] != sc_seq || bx_t->ne[1] != H || bx_t->ne[2] != 1 || bx_t->ne[3] != 1) {
+                    return false;
+                }
+                if (conv_cand->ne[0] != H || conv_cand->ne[1] != sc_seq ||
+                    conv_cand->ne[2] != 1 || conv_cand->ne[3] != 1) {
+                    return false;
+                }
                 if (c_v->view_offs != row_b) return false;
                 if (!((b_v->view_offs == 0 && x_v->view_offs == 2 * row_b) ||
                       (x_v->view_offs == 0 && b_v->view_offs == 2 * row_b))) {
@@ -7859,6 +8103,7 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
         const ggml_tensor* v_perm = nullptr;
         const ggml_tensor* kq_mask = nullptr;
         float attn_scale = 0.0f;
+        bool manual_v_transposed = false;
 
         if (attn_core && attn_core->op == GGML_OP_FLASH_ATTN_EXT &&
             attn_core->src[0] && attn_core->src[1] && attn_core->src[2]) {
@@ -7874,7 +8119,8 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
         } else if (attn_core && attn_core->op == GGML_OP_PERMUTE && attn_core->src[0]) {
             const ggml_tensor* kqv = ac_strip_reshape_cont(attn_core->src[0]);
             if (!kqv || kqv->op != GGML_OP_MUL_MAT || !kqv->src[0] || !kqv->src[1]) return false;
-            v_perm = ac_strip_reshape_cont(kqv->src[0]);
+            v_perm = kqv->src[0];
+            manual_v_transposed = true;
             const ggml_tensor* sm = ac_strip_reshape_cont(kqv->src[1]);
             if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
             if (sm->src[2] != nullptr || ac_op_f32(sm, 1) != 0.0f) return false;
@@ -7889,17 +8135,32 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
         }
         if (!(attn_scale > 0.0f && std::isfinite(attn_scale))) return false;
 
-        auto strip_perm_cast = [](const ggml_tensor* t) -> const ggml_tensor* {
-            while (t && (t->op == GGML_OP_PERMUTE || t->op == GGML_OP_CONT ||
-                         t->op == GGML_OP_CPY || t->op == GGML_OP_RESHAPE)) {
-                t = t->src[0];
+        const ggml_tensor* q_rope = nullptr;
+        const ggml_tensor* k_top = nullptr;
+        const ggml_tensor* v_top = nullptr;
+        int64_t q_D = 0, q_S = 0, q_nh = 0;
+        int64_t k_D = 0, k_S = 0, k_nh = 0;
+        int64_t v_D = 0, v_S = 0, v_nh = 0;
+        if (!lfm_verify_attn_3d_layout(q_perm, false, q_rope, q_D, q_S, q_nh)) return false;
+        if (!lfm_verify_attn_3d_layout(k_perm, false, k_top, k_D, k_S, k_nh)) return false;
+        if (!lfm_verify_attn_3d_layout(v_perm, manual_v_transposed, v_top, v_D, v_S, v_nh)) return false;
+        if (q_D != k_D || q_D != v_D || k_S != v_S || k_nh != v_nh) return false;
+        if (attn_core->op == GGML_OP_FLASH_ATTN_EXT) {
+            if (attn_core->ne[0] != q_D || attn_core->ne[1] != q_nh ||
+                attn_core->ne[2] != q_S || attn_core->ne[3] != 1) {
+                return false;
             }
-            return t;
-        };
-        const ggml_tensor* q_rope = strip_perm_cast(q_perm);
-        const ggml_tensor* k_top = strip_perm_cast(k_perm);
-        const ggml_tensor* v_top = strip_perm_cast(v_perm);
-        if (!q_rope || !k_top || !v_top) return false;
+        } else if (attn_core->op == GGML_OP_PERMUTE) {
+            const size_t es = ggml_type_size(attn_core->type);
+            if (es == 0 || attn_core->view_offs != 0 ||
+                attn_core->ne[0] != q_D || attn_core->ne[1] != q_nh ||
+                attn_core->ne[2] != q_S || attn_core->ne[3] != 1 ||
+                attn_core->nb[0] != es ||
+                (q_nh > 1 && attn_core->nb[1] != static_cast<size_t>(q_D * q_S) * es) ||
+                (q_S > 1 && attn_core->nb[2] != static_cast<size_t>(q_D) * es)) {
+                return false;
+            }
+        }
 
         // Optional streaming KV concat(state_in_{k,v}, new_{k,v}, dim=1)
         const ggml_tensor* st_in_k = nullptr;
@@ -8002,6 +8263,17 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
         const uint32_t n_heads = q_dim / d_head;
         const uint32_t n_kv_heads = kv_dim / d_head;
         if (n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0) return false;
+        if (q_D != static_cast<int64_t>(d_head) || q_nh != static_cast<int64_t>(n_heads) ||
+            k_nh != static_cast<int64_t>(n_kv_heads) ||
+            k_S != static_cast<int64_t>(kv_prefix) + q_S) {
+            return false;
+        }
+        if (q_rope->ne[0] != q_D || q_rope->ne[1] != q_nh || q_rope->ne[2] != q_S || q_rope->ne[3] != 1) {
+            return false;
+        }
+        if (k_rope->ne[0] != q_D || k_rope->ne[1] != k_nh || k_rope->ne[2] != q_S || k_rope->ne[3] != 1) {
+            return false;
+        }
         if (gate_w_cand && static_cast<uint32_t>(gate_w_cand->ne[1]) != n_heads) return false;
 
         ly.is_shortconv = false;
@@ -9528,6 +9800,9 @@ struct MatchedCodebookDepthformer {
     const ggml_tensor* h_state = nullptr;
     const ggml_tensor* inp_mask = nullptr;
     const ggml_tensor* positions = nullptr;
+    bool pos_is_arange = false;
+    float pos_arange_start = 0.0f;
+    float pos_arange_step = 1.0f;
     float mask_scale = -1.0f;
     float mask_bias = 1.0f;
     const ggml_tensor* proj_in_w = nullptr;
@@ -9599,10 +9874,33 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
     out.layers.assign(rev_layers.rbegin(), rev_layers.rend());
 
     // Validate consistent position tensor and RoPE parameters across all layers.
+    // Accepts either a leaf I32 position input or upstream cast(arange(start, stop, step), I32).
     out.positions = out.layers[0].positions;
-    if (!ac_is_leaf(out.positions) || out.positions->type != GGML_TYPE_I32 ||
+    if (!out.positions || out.positions->type != GGML_TYPE_I32 ||
         !ggml_is_contiguous(out.positions) || out.positions->ne[0] != out.n_cb ||
         ggml_nelements(out.positions) != out.n_cb) {
+        return false;
+    }
+    if (ac_is_leaf(out.positions)) {
+        out.pos_is_arange = false;
+    } else if (out.positions->op == GGML_OP_CPY && out.positions->src[0] &&
+               out.positions->src[0]->op == GGML_OP_ARANGE &&
+               out.positions->src[0]->type == GGML_TYPE_F32 &&
+               ggml_is_contiguous(out.positions->src[0]) &&
+               out.positions->src[0]->ne[0] == out.n_cb &&
+               ggml_nelements(out.positions->src[0]) == out.n_cb) {
+        const ggml_tensor* ar = out.positions->src[0];
+        const float start = ac_op_f32(ar, 0);
+        const float stop = ac_op_f32(ar, 1);
+        const float step = ac_op_f32(ar, 2);
+        if (!std::isfinite(start) || !std::isfinite(stop) || !std::isfinite(step) ||
+            step == 0.0f || !(stop > start)) {
+            return false;
+        }
+        out.pos_is_arange = true;
+        out.pos_arange_start = start;
+        out.pos_arange_step = step;
+    } else {
         return false;
     }
     for (size_t il = 1; il < out.layers.size(); ++il) {
@@ -9616,37 +9914,94 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
     // Input fusion: ADD(proj_in(h_state)+b, ADD(MUL(GET_ROWS(embd_w, inp_codes), inp_mask), MUL(REPEAT(mask_embd), SCALE(inp_mask,s,b))))
     const ggml_tensor* inp_add = ac_strip_reshape_cont(cur);
     if (!inp_add || inp_add->op != GGML_OP_ADD || !inp_add->src[0] || !inp_add->src[1]) return false;
+    if (inp_add->ne[0] != out.H || inp_add->ne[1] != out.n_cb ||
+        inp_add->ne[2] != 1 || inp_add->ne[3] != 1) {
+        return false;
+    }
 
     auto try_match_proj_and_tok = [&](const ggml_tensor* proj_cand, const ggml_tensor* tok_add_cand) -> bool {
+        if (!proj_cand || !tok_add_cand) return false;
+        if (proj_cand->ne[0] != out.H || proj_cand->ne[1] != out.n_cb ||
+            proj_cand->ne[2] != 1 || proj_cand->ne[3] != 1 || !ggml_is_contiguous(proj_cand)) {
+            return false;
+        }
         const ggml_tensor* hs = nullptr;
         if (!ac_match_linear(proj_cand, hs, out.proj_in_w, out.proj_in_b) || !out.proj_in_b) return false;
         if (!ac_is_leaf(hs) || out.proj_in_w->ne[1] != static_cast<int64_t>(out.H) * out.n_cb) return false;
         const ggml_tensor* ta = ac_strip_reshape_cont(tok_add_cand);
         if (!ta || ta->op != GGML_OP_ADD || !ta->src[0] || !ta->src[1]) return false;
+        if (ta->ne[0] != out.H || ta->ne[1] != out.n_cb || ta->ne[2] != 1 || ta->ne[3] != 1) {
+            return false;
+        }
         auto match_tok_msk = [&](const ggml_tensor* t_cand, const ggml_tensor* m_cand) -> bool {
             const ggml_tensor* tm = ac_strip_reshape_cont(t_cand);
             const ggml_tensor* mm = ac_strip_reshape_cont(m_cand);
-            if (!tm || tm->op != GGML_OP_MUL || !mm || mm->op != GGML_OP_MUL) return false;
-            const ggml_tensor* gr = ac_strip_reshape_cont(tm->src[0]);
-            const ggml_tensor* im = ac_strip_reshape_cont(tm->src[1]);
+            if (!tm || tm->op != GGML_OP_MUL || !tm->src[0] || !tm->src[1] ||
+                !mm || mm->op != GGML_OP_MUL || !mm->src[0] || !mm->src[1]) {
+                return false;
+            }
+            if (tm->ne[0] != out.H || tm->ne[1] != out.n_cb || tm->ne[2] != 1 || tm->ne[3] != 1 ||
+                mm->ne[0] != out.H || mm->ne[1] != out.n_cb || mm->ne[2] != 1 || mm->ne[3] != 1) {
+                return false;
+            }
+            // Validate actual MUL broadcast axes & strides BEFORE stripping reshapes.
+            const ggml_tensor* tok_arg = tm->src[0];
+            const ggml_tensor* mask_arg = tm->src[1];
+            const ggml_tensor* gr = ac_strip_reshape_cont(tok_arg);
             if (!gr || gr->op != GGML_OP_GET_ROWS) {
-                gr = ac_strip_reshape_cont(tm->src[1]);
-                im = ac_strip_reshape_cont(tm->src[0]);
+                tok_arg = tm->src[1];
+                mask_arg = tm->src[0];
+                gr = ac_strip_reshape_cont(tok_arg);
             }
             if (!gr || gr->op != GGML_OP_GET_ROWS || gr->src[0] != out.embd_w || !gr->src[1]) return false;
+            if (tok_arg->ne[0] != out.H || tok_arg->ne[1] != out.n_cb ||
+                tok_arg->ne[2] != 1 || tok_arg->ne[3] != 1 || !ggml_is_contiguous(tok_arg)) {
+                return false;
+            }
+            if (mask_arg->type != GGML_TYPE_F32 || !ggml_is_contiguous(mask_arg) ||
+                mask_arg->ne[0] != 1 || mask_arg->ne[1] != out.n_cb ||
+                mask_arg->ne[2] != 1 || mask_arg->ne[3] != 1) {
+                return false;
+            }
+            const ggml_tensor* im = ac_strip_reshape_cont(mask_arg);
             const ggml_tensor* codes = ac_strip_reshape_cont(gr->src[1]);
             if (!ac_is_leaf(codes) || codes->type != GGML_TYPE_I32 || codes->ne[0] != 1 || codes->ne[1] != out.n_cb) return false;
             if (out.has_fb && codes != out.fb.inp_codes) return false;
             if (!ac_is_leaf(im) || im->type != GGML_TYPE_F32 || im->ne[0] != 1 || im->ne[1] != out.n_cb) return false;
-            const ggml_tensor* rep = ac_strip_reshape_cont(mm->src[0]);
-            const ggml_tensor* sc = ac_strip_reshape_cont(mm->src[1]);
+
+            const ggml_tensor* fill_arg = mm->src[0];
+            const ggml_tensor* inv_arg = mm->src[1];
+            const ggml_tensor* rep = ac_strip_reshape_cont(fill_arg);
             if (!rep || rep->op != GGML_OP_REPEAT) {
-                rep = ac_strip_reshape_cont(mm->src[1]);
-                sc = ac_strip_reshape_cont(mm->src[0]);
+                fill_arg = mm->src[1];
+                inv_arg = mm->src[0];
+                rep = ac_strip_reshape_cont(fill_arg);
             }
             if (!rep || rep->op != GGML_OP_REPEAT || !ac_is_leaf(rep->src[0])) return false;
-            if (rep->src[0]->ne[0] != out.H || ggml_nelements(rep->src[0]) != out.H) return false;
-            if (!sc || sc->op != GGML_OP_SCALE || ac_strip_reshape_cont(sc->src[0]) != im) return false;
+            if (fill_arg->ne[0] != out.H || fill_arg->ne[1] != out.n_cb ||
+                fill_arg->ne[2] != 1 || fill_arg->ne[3] != 1 || !ggml_is_contiguous(fill_arg)) {
+                return false;
+            }
+            if (rep->ne[0] != out.H || rep->ne[1] != out.n_cb ||
+                rep->ne[2] != 1 || rep->ne[3] != 1 ||
+                rep->src[0]->ne[0] != out.H || rep->src[0]->ne[1] != 1 ||
+                rep->src[0]->ne[2] != 1 || rep->src[0]->ne[3] != 1 ||
+                !ggml_is_contiguous(rep->src[0])) {
+                return false;
+            }
+            if (inv_arg->type != GGML_TYPE_F32 || !ggml_is_contiguous(inv_arg) ||
+                inv_arg->ne[0] != 1 || inv_arg->ne[1] != out.n_cb ||
+                inv_arg->ne[2] != 1 || inv_arg->ne[3] != 1) {
+                return false;
+            }
+            const ggml_tensor* sc = ac_strip_reshape_cont(inv_arg);
+            if (!sc || sc->op != GGML_OP_SCALE || !sc->src[0] ||
+                sc->ne[0] != 1 || sc->ne[1] != out.n_cb || sc->ne[2] != 1 || sc->ne[3] != 1 ||
+                sc->src[0]->ne[0] != 1 || sc->src[0]->ne[1] != out.n_cb ||
+                sc->src[0]->ne[2] != 1 || sc->src[0]->ne[3] != 1 ||
+                ac_strip_reshape_cont(sc->src[0]) != im) {
+                return false;
+            }
             const float m_scale = ac_op_f32(sc, 0);
             const float m_bias = ac_op_f32(sc, 1);
             if (!std::isfinite(m_scale) || !std::isfinite(m_bias)) return false;
@@ -9670,10 +10025,11 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
     std::vector<const ggml_tensor*> cov_outs = {out.logits_out};
     if (out.has_fb) cov_outs.push_back(out.fb.fb_out);
     std::vector<const ggml_tensor*> exp_leaves = {
-        out.inp_codes, out.h_state, out.inp_mask, out.positions,
+        out.inp_codes, out.h_state, out.inp_mask,
         out.proj_in_w, out.proj_in_b, out.embd_w, out.mask_embd,
         out.norm_w, out.head_norm_w,
     };
+    if (!out.pos_is_arange) exp_leaves.push_back(out.positions);
     if (out.has_fb) exp_leaves.push_back(out.fb.out_embd_w);
     for (const auto& ly : out.layers) {
         exp_leaves.push_back(ly.ln1_w);
@@ -10103,9 +10459,17 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
     auto hs_f32 = fetch_tensor_as_f32_flat(g.h_state);
     auto codes = fetch_tensor_i64_flat(g.inp_codes);
     auto mask_f32 = fetch_tensor_as_f32_flat(g.inp_mask);
-    auto pos_i64 = fetch_tensor_i64_flat(g.positions);
-    if (hs_f32.size() < g.H_in || codes.size() < g.n_cb ||
-        mask_f32.size() < g.n_cb || pos_i64.size() < g.n_cb) {
+    std::vector<int32_t> pos32(g.n_cb, 0);
+    if (g.pos_is_arange) {
+        for (uint32_t i = 0; i < g.n_cb; ++i) {
+            pos32[i] = static_cast<int32_t>(g.pos_arange_start + static_cast<float>(i) * g.pos_arange_step);
+        }
+    } else {
+        auto pos_i64 = fetch_tensor_i64_flat(g.positions);
+        if (pos_i64.size() < g.n_cb) return false;
+        for (uint32_t i = 0; i < g.n_cb; ++i) pos32[i] = static_cast<int32_t>(pos_i64[i]);
+    }
+    if (hs_f32.size() < g.H_in || codes.size() < g.n_cb || mask_f32.size() < g.n_cb) {
         return false;
     }
     if (g.has_fb) {
@@ -10118,8 +10482,6 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
 
     // Upload dynamic RoPE cos/sin from actual g.positions tensor every call
     {
-        std::vector<int32_t> pos32(g.n_cb, 0);
-        for (uint32_t i = 0; i < g.n_cb; ++i) pos32[i] = static_cast<int32_t>(pos_i64[i]);
         const uint32_t half_d = slab.rope_table.out_pairs;
         std::vector<float> cos_b(static_cast<size_t>(g.n_cb) * half_d);
         std::vector<float> sin_b(static_cast<size_t>(g.n_cb) * half_d);
@@ -10280,11 +10642,21 @@ bool match_streaming_lfm_codec(ggml_cgraph* cg, MatchedStreamingLfmCodec& out) {
     if (!has_sc || !has_attn) return false;
 
     // Prologue: REPEAT(in_proj(quant_out(GET_ROWS(quant_cb, inp_codes)) + b) + b)
+    // Verify exact per-axis REPEAT semantics: source must be [H, 1, n_frames, 1] and
+    // target [H, n_fs, n_frames, 1] so each frame repeats contiguously (AABB, not ABAB).
     const ggml_tensor* rep = ac_strip_reshape_cont(cur);
     if (!rep || rep->op != GGML_OP_REPEAT || !rep->src[0]) return false;
+    if (!ggml_is_contiguous(rep) || !ggml_is_contiguous(rep->src[0]) ||
+        rep->ne[0] != out.H || rep->ne[3] != 1) {
+        return false;
+    }
     out.n_fs = static_cast<uint32_t>(rep->ne[1]);
     out.n_frames = static_cast<uint32_t>(rep->ne[2]);
     if (out.n_fs == 0 || out.n_frames == 0 || out.n_fs * out.n_frames != out.S) return false;
+    if (rep->src[0]->ne[0] != out.H || rep->src[0]->ne[1] != 1 ||
+        rep->src[0]->ne[2] != out.n_frames || rep->src[0]->ne[3] != 1) {
+        return false;
+    }
 
     const ggml_tensor* ip_in = nullptr;
     if (!ac_match_linear(rep->src[0], ip_in, out.in_proj_w, out.in_proj_b) || !out.in_proj_b) return false;

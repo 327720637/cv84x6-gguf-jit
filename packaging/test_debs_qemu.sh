@@ -515,48 +515,68 @@ V4_SO="${INSTALL_PREFIX}/libexec/sd/lib/libggml-cv84x6.so"
 OMNI_SO="${INSTALL_PREFIX}/libexec/omni/lib/libggml-cv84x6.so"
 CUSTOM_SO="/tmp/custom-external-backend.so"
 
+# Probe actual child process environment exported by a wrapper without relying on
+# shell-specific `sh -x` trace formatting across dash/bash.
+probe_wrapper_env() {
+    local wrap_path="$1"
+    local exp_exec="$2"
+    shift 2
+    grep -Fq "exec \"${exp_exec}\" \"\$@\"" "${wrap_path}" || {
+        echo "ERROR: wrapper ${wrap_path} missing expected exec target ${exp_exec}" >&2
+        return 1
+    }
+    local probe_tmp out rc=0
+    probe_tmp="$(mktemp /tmp/cv84x6-wrap-probe.XXXXXX)"
+    sed "s|exec \"${exp_exec}\" \"\\\$@\"|exec env|" "${wrap_path}" > "${probe_tmp}"
+    chmod 0755 "${probe_tmp}"
+    out="$(env -i PATH=/usr/bin:/bin "$@" sh "${probe_tmp}")" || rc=$?
+    rm -f "${probe_tmp}"
+    [ "${rc}" -eq 0 ] || return "${rc}"
+    printf "%s\n" "${out}"
+}
+
 # Default v3 -> sd-cli must auto-switch to v4
-SD_TRACE="$(GGML_BACKEND_PATH="${V3_SO}" sh -x "${INSTALL_PREFIX}/bin/sd-cli" --help 2>&1 >/dev/null)"
-printf "%s\n" "${SD_TRACE}" | grep -Fq "export GGML_BACKEND_PATH=${V4_SO}"
+ENV_SD="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/sd-cli" "${INSTALL_PREFIX}/libexec/sd/bin/sd-cli" GGML_BACKEND_PATH="${V3_SO}")"
+printf "%s\n" "${ENV_SD}" | grep -Fxq "GGML_BACKEND_PATH=${V4_SO}"
 echo "PASS: bin/sd-cli auto-switched GGML_BACKEND_PATH from default ABI v3 to ABI v4"
 
 # Custom external GGML_BACKEND_PATH -> sd-cli must NOT override it
-SD_CUSTOM_TRACE="$(GGML_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/sd-cli" --help 2>&1 >/dev/null)"
-if printf "%s\n" "${SD_CUSTOM_TRACE}" | grep -Fq "export GGML_BACKEND_PATH="; then
-    echo "ERROR: bin/sd-cli overwrote custom external GGML_BACKEND_PATH" >&2
-    printf "%s\n" "${SD_CUSTOM_TRACE}" >&2
-    exit 1
-fi
+ENV_SD_CU="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/sd-cli" "${INSTALL_PREFIX}/libexec/sd/bin/sd-cli" GGML_BACKEND_PATH="${CUSTOM_SO}")"
+printf "%s\n" "${ENV_SD_CU}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
 echo "PASS: bin/sd-cli respected custom external GGML_BACKEND_PATH=${CUSTOM_SO}"
 
 # v4 / omni -> llama-cli & whisper-cli must auto-switch back to v3; custom external must be preserved
 for v3_cmd in llama-cli whisper-cli; do
-    flag="--version"
-    [ "${v3_cmd}" = "whisper-cli" ] && flag="--help"
-    TRACE_SW="$(GGML_BACKEND_PATH="${V4_SO}" sh -x "${INSTALL_PREFIX}/bin/${v3_cmd}" "${flag}" 2>&1 >/dev/null)"
-    printf "%s\n" "${TRACE_SW}" | grep -Fq "export GGML_BACKEND_PATH=${V3_SO}"
-    TRACE_SW2="$(GGML_BACKEND_PATH="${OMNI_SO}" sh -x "${INSTALL_PREFIX}/bin/${v3_cmd}" "${flag}" 2>&1 >/dev/null)"
-    printf "%s\n" "${TRACE_SW2}" | grep -Fq "export GGML_BACKEND_PATH=${V3_SO}"
-    TRACE_CU="$(GGML_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/${v3_cmd}" "${flag}" 2>&1 >/dev/null)"
-    if printf "%s\n" "${TRACE_CU}" | grep -Fq "export GGML_BACKEND_PATH="; then
-        echo "ERROR: bin/${v3_cmd} overwrote custom external GGML_BACKEND_PATH" >&2
-        exit 1
-    fi
+    suite_dir="llama"
+    [ "${v3_cmd}" = "whisper-cli" ] && suite_dir="whisper"
+    ENV_SW="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${v3_cmd}" "${INSTALL_PREFIX}/libexec/${suite_dir}/bin/${v3_cmd}" GGML_BACKEND_PATH="${V4_SO}")"
+    printf "%s\n" "${ENV_SW}" | grep -Fxq "GGML_BACKEND_PATH=${V3_SO}"
+    ENV_SW2="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${v3_cmd}" "${INSTALL_PREFIX}/libexec/${suite_dir}/bin/${v3_cmd}" GGML_BACKEND_PATH="${OMNI_SO}")"
+    printf "%s\n" "${ENV_SW2}" | grep -Fxq "GGML_BACKEND_PATH=${V3_SO}"
+    ENV_CU="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${v3_cmd}" "${INSTALL_PREFIX}/libexec/${suite_dir}/bin/${v3_cmd}" GGML_BACKEND_PATH="${CUSTOM_SO}")"
+    printf "%s\n" "${ENV_CU}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
 done
 echo "PASS: bin/llama-cli and bin/whisper-cli auto-switched v4/omni->v3 and respected custom override"
 
 # Omni wrappers: default OMNI_O5_WARMUP_SPEECH=1, OMNI_T2W_DEVICE=gpu:0, auto-route to omni plugin, respect =0 override
 for omni_cmd in llama-omni-server llama-omni-cli; do
-    TRACE_OMNI="$(GGML_BACKEND_PATH="${V3_SO}" sh -x "${INSTALL_PREFIX}/bin/${omni_cmd}" --help 2>&1 >/dev/null)"
-    printf "%s\n" "${TRACE_OMNI}" | grep -Fq "export GGML_BACKEND_PATH=${OMNI_SO}"
-    printf "%s\n" "${TRACE_OMNI}" | grep -Fq "export OMNI_T2W_DEVICE=gpu:0"
-    printf "%s\n" "${TRACE_OMNI}" | grep -Fq ": 1"
-    printf "%s\n" "${TRACE_OMNI}" | grep -Fq "export OMNI_O5_WARMUP_SPEECH"
+    ENV_DEF="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}")"
+    printf "%s\n" "${ENV_DEF}" | grep -Fxq "GGML_BACKEND_PATH=${OMNI_SO}"
+    printf "%s\n" "${ENV_DEF}" | grep -Fxq "OMNI_T2W_DEVICE=gpu:0"
+    printf "%s\n" "${ENV_DEF}" | grep -Fxq "OMNI_O5_WARMUP_SPEECH=1"
 
-    TRACE_OMNI_OFF="$(OMNI_O5_WARMUP_SPEECH=0 OMNI_T2W_DEVICE=cpu CV84X6_OMNI_BACKEND_PATH="${CUSTOM_SO}" sh -x "${INSTALL_PREFIX}/bin/${omni_cmd}" --help 2>&1 >/dev/null)"
-    printf "%s\n" "${TRACE_OMNI_OFF}" | grep -Fq "export GGML_BACKEND_PATH=${CUSTOM_SO}"
-    printf "%s\n" "${TRACE_OMNI_OFF}" | grep -Fq "export OMNI_T2W_DEVICE=cpu"
-    printf "%s\n" "${TRACE_OMNI_OFF}" | grep -Fq ": 0"
+    ENV_OMNI="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}" GGML_BACKEND_PATH="${V3_SO}")"
+    printf "%s\n" "${ENV_OMNI}" | grep -Fxq "GGML_BACKEND_PATH=${OMNI_SO}"
+    printf "%s\n" "${ENV_OMNI}" | grep -Fxq "OMNI_T2W_DEVICE=gpu:0"
+    printf "%s\n" "${ENV_OMNI}" | grep -Fxq "OMNI_O5_WARMUP_SPEECH=1"
+
+    ENV_OMNI_OFF="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}" OMNI_O5_WARMUP_SPEECH=0 OMNI_T2W_DEVICE=cpu CV84X6_OMNI_BACKEND_PATH="${CUSTOM_SO}")"
+    printf "%s\n" "${ENV_OMNI_OFF}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
+    printf "%s\n" "${ENV_OMNI_OFF}" | grep -Fxq "OMNI_T2W_DEVICE=cpu"
+    printf "%s\n" "${ENV_OMNI_OFF}" | grep -Fxq "OMNI_O5_WARMUP_SPEECH=0"
+
+    ENV_OMNI_CU="$(probe_wrapper_env "${INSTALL_PREFIX}/bin/${omni_cmd}" "${INSTALL_PREFIX}/libexec/omni/bin/${omni_cmd}" GGML_BACKEND_PATH="${CUSTOM_SO}")"
+    printf "%s\n" "${ENV_OMNI_CU}" | grep -Fxq "GGML_BACKEND_PATH=${CUSTOM_SO}"
 done
 echo "PASS: bin/llama-omni-server & bin/llama-omni-cli routing and OMNI_O5_WARMUP_SPEECH default/override verified"
 
