@@ -700,6 +700,23 @@ TEST_CASE(sharding_uneven_mxfp4_exps_bias_and_attn_sinks_tp2) {
     ASSERT_EQ(aligned_shard_offset(2880u, 2u, 1u, 64u), 1472u);
     ASSERT_EQ(aligned_shard_len(64u, 2u, 0u, 1u), 32u);
     ASSERT_EQ(aligned_shard_len(64u, 2u, 1u, 1u), 32u);
+
+    // Non-sub-block FFN/MoE weights (e.g. MXFP4 ef=2880, Q5_0 ef=704) MUST keep 64-aligned uneven
+    // splits ([1472, 1408] / [384, 320]) so sliced MoE layouts (N % 64 == 0) remain enabled on all
+    // ranks, while sub-superblock K-quant down-projections (e.g. Q4_K K=2112 -> 1056) keep 32-aligned
+    // equal splits so repack_and_upload_row_k_slices can unpack evenly.
+    ASSERT_TRUE(!k_divisible_for_sub_block_row_split(GGML_TYPE_MXFP4, 2880, 2u));
+    ASSERT_EQ(choose_ffn_tp_split_align(2880, 2u, false), 64u);
+    ASSERT_EQ(aligned_shard_len(2880u, 2u, 0u, choose_ffn_tp_split_align(2880, 2u, false)), 1472u);
+    ASSERT_EQ(aligned_shard_len(2880u, 2u, 1u, choose_ffn_tp_split_align(2880, 2u, false)), 1408u);
+    ASSERT_TRUE(!k_divisible_for_sub_block_row_split(GGML_TYPE_Q5_0, 704, 2u));
+    ASSERT_EQ(choose_ffn_tp_split_align(704, 2u, false), 64u);
+    ASSERT_EQ(aligned_shard_len(704u, 2u, 0u, choose_ffn_tp_split_align(704, 2u, false)), 384u);
+    ASSERT_EQ(aligned_shard_len(704u, 2u, 1u, choose_ffn_tp_split_align(704, 2u, false)), 320u);
+    ASSERT_TRUE(k_divisible_for_sub_block_row_split(GGML_TYPE_Q4_K, 768, 8u));
+    ASSERT_EQ(choose_ffn_tp_split_align(768, 8u, true), 32u);
+    ASSERT_EQ(aligned_shard_len(768u, 8u, 0u, choose_ffn_tp_split_align(768, 8u, true)), 96u);
+    ASSERT_EQ(aligned_shard_len(768u, 8u, 7u, choose_ffn_tp_split_align(768, 8u, true)), 96u);
 }
 
 TEST_CASE(pmoe_tp2_tp4_attention_sharding_and_42l_ple_slice_alignment) {

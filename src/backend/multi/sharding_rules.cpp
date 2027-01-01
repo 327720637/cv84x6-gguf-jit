@@ -63,6 +63,24 @@ bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks) {
     return false;
 }
 
+uint32_t choose_ffn_tp_split_align(int64_t split_dim,
+                                   uint32_t n_ranks,
+                                   bool down_uses_sub_block_k_slice) {
+    // Sub-superblock K-quant down-projections (e.g. Q4_K/Q5_K/Q6_K/IQ3_S where
+    // K/n_ranks is 32-aligned but not 64-aligned) require equal 32-aligned splits
+    // so repack_and_upload_row_k_slices can unpack and slice evenly across ranks.
+    // All other FFN/MoE projections keep 64-aligned (4 cores * 16 lanes) splits so
+    // uneven odd-multiple-of-64 dimensions (e.g. 2880 -> [1472, 1408], 704 -> [384, 320])
+    // stay compatible with sliced MoE layouts (N % 64 == 0) and 4-core tiling.
+    if (down_uses_sub_block_k_slice && n_ranks > 1u &&
+        (split_dim % static_cast<int64_t>(n_ranks)) == 0 &&
+        ((split_dim / static_cast<int64_t>(n_ranks)) % 64) != 0 &&
+        ((split_dim / static_cast<int64_t>(n_ranks)) % 32) == 0) {
+        return 32u;
+    }
+    return 64u;
+}
+
 GqaShardDecision validate_tp_gqa_sharding(uint32_t n_heads, uint32_t n_kv_heads, uint32_t n_ranks) {
     if (n_ranks <= 1u) {
         return {true, 1u, {}};

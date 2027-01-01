@@ -663,13 +663,17 @@ ggml_status execute_tp_multidomain_decode(TpMdExecContext& exec) {
             const auto& dom = md.domains[d];
             if (per_stream_read) {
                 for (uint32_t s = 0; s < g.M; ++s) {
-                    const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s;
+                    const uint32_t strm = (dom.n_kv_streams > 1u)
+                                              ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s)
+                                              : 0u;
                     const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
                     req.inputs.push_back({rb, make_tagged_addr(MultiDomainRequest::kDomMsReadTags[d][s], 0), 0});
                     if (dom.has_owner) {
                         const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[s] % dom.max_seq);
                         const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                        req.inputs.push_back({wb, make_tagged_addr(MultiDomainRequest::kDomMsWriteTags[d][s], 0), 0});
+                        const uint8_t wtag = per_token_write ? MultiDomainRequest::kDomMsWriteTags[d][s]
+                                                             : MultiDomainRequest::kDomSingleWriteTags[d];
+                        req.inputs.push_back({wb, make_tagged_addr(wtag, 0), 0});
                     }
                 }
             } else {

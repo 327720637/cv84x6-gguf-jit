@@ -7032,6 +7032,309 @@ TEST_CASE(multidomain_non_identity_single_and_gt4_streams) {
     ggml_backend_free(cpu_be);
 }
 
+TEST_CASE(multidomain_moe_non_identity_single_and_gt4_streams) {
+    // Regression test for MultiDomainRequest MoE (pmoe_decode / pmoe_prefill) non-identity KV streams:
+    //   1) M=1 decode on non-zero stream slot (per_stream_read=true, per_token_write=false)
+    //      must bind kDomSingleWriteTags[d] (not kDomMsWriteTags[d][0]) so subsequent steps read valid KV.
+    //   2) M=5 decode across non-identity streams [1..5] (graph_fa_streams > 4, !use_stride_read)
+    //      must split into <=4-stream groups with fallback=0 and match CPU reference.
+    if (g_plugin_path.empty()) return;
+    setenv("GGML_BACKEND_PATH", g_plugin_path.c_str(), 1);
+    ggml_backend_load_all();
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    ASSERT_TRUE(dev != nullptr);
+    ggml_backend_t cv_be = ggml_backend_dev_init(dev, nullptr);
+    ASSERT_TRUE(cv_be != nullptr);
+    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    ASSERT_TRUE(cpu_be != nullptr);
+
+    const int H = 256, EF = 256, E = 4, K_TOP = 2, NH = 4, NKV = 2, D = 64, V = 128;
+    const int MAX_SWA = 64, MAX_FULL = 128, N_KV_STREAMS = 6;
+    const int Q_DIM = NH * D, KV_DIM = NKV * D;
+
+    auto cos_sim = [](const std::vector<float>& a, const std::vector<float>& b) -> double {
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0; i < a.size(); ++i) {
+            dot += double(a[i]) * double(b[i]);
+            na += double(a[i]) * double(a[i]);
+            nb += double(b[i]) * double(b[i]);
+        }
+        return (na > 0.0 && nb > 0.0) ? (dot / (std::sqrt(na) * std::sqrt(nb))) : 0.0;
+    };
+
+    auto make_q8_0 = [](const std::vector<float>& src) {
+        const size_t nb = src.size() / 32u;
+        std::vector<uint8_t> out(nb * 34u, 0);
+        for (size_t b = 0; b < nb; ++b) {
+            float amax = 0.0f;
+            for (size_t i = 0; i < 32u; ++i) amax = std::max(amax, std::fabs(src[b * 32u + i]));
+            const float d = amax / 127.0f;
+            const uint16_t d16 = ggml_fp32_to_fp16(d);
+            std::memcpy(out.data() + b * 34u, &d16, 2);
+            const float inv = (d > 0.0f) ? (1.0f / d) : 0.0f;
+            int8_t* qs = reinterpret_cast<int8_t*>(out.data() + b * 34u + 2u);
+            for (size_t i = 0; i < 32u; ++i) {
+                const int q = static_cast<int>(std::lround(src[b * 32u + i] * inv));
+                qs[i] = static_cast<int8_t>(std::clamp(q, -127, 127));
+            }
+        }
+        return out;
+    };
+
+    struct MoeWeights {
+        ggml_context* wctx = nullptr;
+        ggml_backend_buffer_t wbuf = nullptr;
+        ggml_context* kvctx = nullptr;
+        ggml_backend_buffer_t kvbuf = nullptr;
+        ggml_tensor* an[2] = {};
+        ggml_tensor* wq[2] = {};
+        ggml_tensor* wk[2] = {};
+        ggml_tensor* wv[2] = {};
+        ggml_tensor* wo[2] = {};
+        ggml_tensor* sinks[2] = {};
+        ggml_tensor* fn[2] = {};
+        ggml_tensor* rtr[2] = {};
+        ggml_tensor* wg[2] = {};
+        ggml_tensor* wu[2] = {};
+        ggml_tensor* wd[2] = {};
+        ggml_tensor* on = nullptr;
+        ggml_tensor* lm = nullptr;
+        ggml_tensor* kc[2] = {};
+        ggml_tensor* vc[2] = {};
+        ~MoeWeights() {
+            if (kvbuf) ggml_backend_buffer_free(kvbuf);
+            if (kvctx) ggml_free(kvctx);
+            if (wbuf) ggml_backend_buffer_free(wbuf);
+            if (wctx) ggml_free(wctx);
+        }
+    };
+
+    auto make_model = [&](ggml_backend_t be, uint32_t seed) {
+        auto mw = std::make_unique<MoeWeights>();
+        mw->wctx = ggml_init({8ULL * 1024ULL * 1024ULL, nullptr, true});
+        for (int il = 0; il < 2; ++il) {
+            mw->an[il] = ggml_new_tensor_1d(mw->wctx, GGML_TYPE_F32, H);
+            mw->wq[il] = ggml_new_tensor_2d(mw->wctx, GGML_TYPE_Q8_0, H, Q_DIM);
+            mw->wk[il] = ggml_new_tensor_2d(mw->wctx, GGML_TYPE_Q8_0, H, KV_DIM);
+            mw->wv[il] = ggml_new_tensor_2d(mw->wctx, GGML_TYPE_Q8_0, H, KV_DIM);
+            mw->wo[il] = ggml_new_tensor_2d(mw->wctx, GGML_TYPE_Q8_0, Q_DIM, H);
+            mw->sinks[il] = ggml_new_tensor_1d(mw->wctx, GGML_TYPE_F32, NH);
+            mw->fn[il] = ggml_new_tensor_1d(mw->wctx, GGML_TYPE_F32, H);
+            mw->rtr[il] = ggml_new_tensor_2d(mw->wctx, GGML_TYPE_F32, H, E);
+            mw->wg[il] = ggml_new_tensor_3d(mw->wctx, GGML_TYPE_Q8_0, H, EF, E);
+            mw->wu[il] = ggml_new_tensor_3d(mw->wctx, GGML_TYPE_Q8_0, H, EF, E);
+            mw->wd[il] = ggml_new_tensor_3d(mw->wctx, GGML_TYPE_Q8_0, EF, H, E);
+        }
+        mw->on = ggml_new_tensor_1d(mw->wctx, GGML_TYPE_F32, H);
+        mw->lm = ggml_new_tensor_2d(mw->wctx, GGML_TYPE_Q8_0, H, V);
+        mw->wbuf = ggml_backend_alloc_ctx_tensors(mw->wctx, be);
+        ggml_backend_buffer_set_usage(mw->wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::mt19937 rng(seed);
+        std::uniform_real_distribution<float> dw(-0.08f, 0.08f);
+        std::uniform_real_distribution<float> dn(0.9f, 1.1f);
+        auto fill = [&](ggml_tensor* t, bool is_norm) {
+            const size_t ne = static_cast<size_t>(ggml_nelements(t));
+            std::vector<float> v(ne);
+            for (float& x : v) x = is_norm ? dn(rng) : dw(rng);
+            if (t->type == GGML_TYPE_F32) {
+                ggml_backend_tensor_set(t, v.data(), 0, ne * sizeof(float));
+            } else {
+                auto q = make_q8_0(v);
+                ggml_backend_tensor_set(t, q.data(), 0, q.size());
+            }
+        };
+        for (int il = 0; il < 2; ++il) {
+            fill(mw->an[il], true);  fill(mw->wq[il], false); fill(mw->wk[il], false);
+            fill(mw->wv[il], false); fill(mw->wo[il], false); fill(mw->sinks[il], false);
+            fill(mw->fn[il], true);  fill(mw->rtr[il], false);
+            fill(mw->wg[il], false); fill(mw->wu[il], false); fill(mw->wd[il], false);
+        }
+        fill(mw->on, true); fill(mw->lm, false);
+
+        mw->kvctx = ggml_init({4ULL * 1024ULL * 1024ULL, nullptr, true});
+        const int max_s[2] = {MAX_SWA, MAX_FULL};
+        for (int il = 0; il < 2; ++il) {
+            mw->kc[il] = ggml_new_tensor_3d(mw->kvctx, GGML_TYPE_F16, KV_DIM, max_s[il], N_KV_STREAMS);
+            mw->vc[il] = ggml_new_tensor_3d(mw->kvctx, GGML_TYPE_F16, KV_DIM, max_s[il], N_KV_STREAMS);
+        }
+        mw->kvbuf = ggml_backend_alloc_ctx_tensors(mw->kvctx, be);
+        ggml_backend_buffer_clear(mw->kvbuf, 0);
+        return mw;
+    };
+
+    auto run_step = [&](ggml_backend_t be, ggml_backend_buffer_type_t buft, const MoeWeights& mw,
+                        int n_tps, int strm0, int n_strms,
+                        const std::vector<float>& inp_data,
+                        const std::vector<int32_t>& pos_data,
+                        const std::vector<int64_t>& kidx_swa,
+                        const std::vector<int64_t>& kidx_full,
+                        const std::vector<uint16_t>& mask_swa_f16,
+                        const std::vector<uint16_t>& mask_full_f16) -> std::vector<float> {
+        const int M = n_tps * n_strms;
+        const int max_s[2] = {MAX_SWA, MAX_FULL};
+        std::vector<uint8_t> gmem(16ULL * 1024ULL * 1024ULL, 0);
+        ggml_context* gctx = ggml_init({gmem.size(), gmem.data(), true});
+        ggml_tensor* inp = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* inp_pos = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, M);
+        ggml_tensor* ki[2] = {
+            ggml_new_tensor_1d(gctx, GGML_TYPE_I64, M),
+            ggml_new_tensor_1d(gctx, GGML_TYPE_I64, M),
+        };
+        ggml_tensor* msk[2] = {
+            ggml_new_tensor_4d(gctx, GGML_TYPE_F16, MAX_SWA, n_tps, 1, n_strms),
+            ggml_new_tensor_4d(gctx, GGML_TYPE_F16, MAX_FULL, n_tps, 1, n_strms),
+        };
+
+        ggml_cgraph* gf = ggml_new_graph_custom(gctx, 4096, false);
+        ggml_tensor* cur = inp;
+        for (int il = 0; il < 2; ++il) {
+            const float fbase = (il == 0) ? 10000.0f : 32000.0f;
+            ggml_tensor* prev = cur;
+            ggml_tensor* xn = ggml_mul(gctx, ggml_rms_norm(gctx, cur, 1e-5f), mw.an[il]);
+            ggml_tensor* q = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, mw.wq[il], xn), D, NH, M);
+            ggml_tensor* k = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, mw.wk[il], xn), D, NKV, M);
+            ggml_tensor* v = ggml_reshape_3d(gctx, ggml_mul_mat(gctx, mw.wv[il], xn), D, NKV, M);
+            q = ggml_rope_ext(gctx, q, inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, fbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+            k = ggml_rope_ext(gctx, k, inp_pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 0, fbase, 1.0f, 0.0f, 1.0f, 0.0f, 0.0f);
+
+            ggml_tensor* kf_dst = ggml_view_2d(gctx, mw.kc[il], KV_DIM, max_s[il] * N_KV_STREAMS, mw.kc[il]->nb[1], 0);
+            ggml_tensor* vf_dst = ggml_view_2d(gctx, mw.vc[il], KV_DIM, max_s[il] * N_KV_STREAMS, mw.vc[il]->nb[1], 0);
+            ggml_build_forward_expand(gf, ggml_set_rows(gctx, kf_dst, ggml_view_2d(gctx, k, KV_DIM, M, k->nb[2], 0), ki[il]));
+            ggml_build_forward_expand(gf, ggml_set_rows(gctx, vf_dst, ggml_view_2d(gctx, v, KV_DIM, M, v->nb[2], 0), ki[il]));
+
+            ggml_tensor* q4 = ggml_reshape_4d(gctx, q, D, NH, n_tps, n_strms);
+            const size_t s_off = static_cast<size_t>(strm0) * mw.kc[il]->nb[2];
+            ggml_tensor* kv4 = ggml_view_4d(gctx, mw.kc[il], D, NKV, max_s[il], n_strms,
+                                            sizeof(uint16_t) * D, mw.kc[il]->nb[1], mw.kc[il]->nb[2], s_off);
+            ggml_tensor* vv4 = ggml_view_4d(gctx, mw.vc[il], D, NKV, max_s[il], n_strms,
+                                            sizeof(uint16_t) * D, mw.vc[il]->nb[1], mw.vc[il]->nb[2], s_off);
+            ggml_tensor* fa = ggml_flash_attn_ext(gctx, ggml_permute(gctx, q4, 0, 2, 1, 3),
+                                                  ggml_permute(gctx, kv4, 0, 2, 1, 3),
+                                                  ggml_permute(gctx, vv4, 0, 2, 1, 3),
+                                                  msk[il], 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+            ggml_flash_attn_ext_set_sinks(fa, mw.sinks[il]);
+            ggml_tensor* ao = ggml_mul_mat(gctx, mw.wo[il], ggml_reshape_2d(gctx, fa, Q_DIM, M));
+            ggml_tensor* ffn_inp = ggml_add(gctx, ao, prev);
+
+            ggml_tensor* fn = ggml_mul(gctx, ggml_rms_norm(gctx, ffn_inp, 1e-5f), mw.fn[il]);
+            ggml_tensor* rlogits = ggml_mul_mat(gctx, mw.rtr[il], fn);
+            ggml_tensor* selected = ggml_view_2d(gctx, ggml_argsort(gctx, rlogits, GGML_SORT_ORDER_DESC),
+                                                 K_TOP, M, E * sizeof(int32_t), 0);
+            ggml_tensor* probs = ggml_soft_max(
+                gctx, ggml_reshape_2d(gctx, ggml_get_rows(gctx, ggml_reshape_3d(gctx, rlogits, 1, E, M), selected),
+                                      K_TOP, M));
+            ggml_tensor* weights = ggml_reshape_3d(gctx, probs, 1, K_TOP, M);
+            ggml_tensor* fn3 = ggml_reshape_3d(gctx, fn, H, 1, M);
+            ggml_tensor* g_exp = ggml_mul_mat_id(gctx, mw.wg[il], fn3, selected);
+            ggml_tensor* u_exp = ggml_mul_mat_id(gctx, mw.wu[il], fn3, selected);
+            ggml_tensor* act = ggml_swiglu_oai(gctx, g_exp, u_exp, 1.702f, 7.0f);
+            ggml_tensor* d_exp = ggml_mul(gctx, ggml_mul_mat_id(gctx, mw.wd[il], act, selected), weights);
+            ggml_tensor* e0 = ggml_view_2d(gctx, d_exp, H, M, d_exp->nb[2], 0);
+            ggml_tensor* e1 = ggml_view_2d(gctx, d_exp, H, M, d_exp->nb[2], d_exp->nb[1]);
+            cur = ggml_add(gctx, ggml_add(gctx, e0, e1), ffn_inp);
+        }
+        ggml_tensor* logits = ggml_mul_mat(gctx, mw.lm, ggml_mul(gctx, ggml_rms_norm(gctx, cur, 1e-5f), mw.on));
+        ggml_build_forward_expand(gf, logits);
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(buft);
+        ASSERT_TRUE(ggml_gallocr_alloc_graph(alloc, gf));
+        ggml_backend_tensor_set(inp, inp_data.data(), 0, inp_data.size() * sizeof(float));
+        ggml_backend_tensor_set(inp_pos, pos_data.data(), 0, pos_data.size() * sizeof(int32_t));
+        ggml_backend_tensor_set(ki[0], kidx_swa.data(), 0, kidx_swa.size() * sizeof(int64_t));
+        ggml_backend_tensor_set(ki[1], kidx_full.data(), 0, kidx_full.size() * sizeof(int64_t));
+        ggml_backend_tensor_set(msk[0], mask_swa_f16.data(), 0, mask_swa_f16.size() * sizeof(uint16_t));
+        ggml_backend_tensor_set(msk[1], mask_full_f16.data(), 0, mask_full_f16.size() * sizeof(uint16_t));
+
+        ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+        std::vector<float> out(static_cast<size_t>(M) * V, 0.0f);
+        ggml_backend_tensor_get(logits, out.data(), 0, out.size() * sizeof(float));
+        ggml_gallocr_free(alloc);
+        ggml_free(gctx);
+        return out;
+    };
+
+    auto make_mask = [](int cols, int n_tps, int n_strms, const std::vector<int>& vis_end) {
+        const uint16_t neg_inf = 0xFC00u;
+        std::vector<uint16_t> m(static_cast<size_t>(cols) * n_tps * n_strms, neg_inf);
+        for (int s = 0; s < n_strms; ++s) {
+            for (int t = 0; t < n_tps; ++t) {
+                const int row = s * n_tps + t;
+                const int end = vis_end[static_cast<size_t>(row)];
+                for (int c = 0; c <= end && c < cols; ++c) {
+                    m[static_cast<size_t>(row) * cols + c] = 0u;
+                }
+            }
+        }
+        return m;
+    };
+
+    auto mw_cpu = make_model(cpu_be, 20270102u);
+    auto mw_cv = make_model(cv_be, 20270102u);
+    ggml_backend_buffer_type_t cpu_buft = ggml_backend_get_default_buffer_type(cpu_be);
+    ggml_backend_buffer_type_t cv_buft = ggml_backend_get_default_buffer_type(cv_be);
+
+    std::mt19937 irng(9922u);
+    std::uniform_real_distribution<float> di(-0.5f, 0.5f);
+    auto rand_inp = [&](int M) {
+        std::vector<float> v(static_cast<size_t>(M) * H);
+        for (float& x : v) x = di(irng);
+        return v;
+    };
+
+    // Step 1: Prefill 3 tokens on non-zero slot 3
+    {
+        auto x = rand_inp(3);
+        std::vector<int32_t> pos = {0, 1, 2};
+        std::vector<int64_t> ks = {3 * MAX_SWA + 0, 3 * MAX_SWA + 1, 3 * MAX_SWA + 2};
+        std::vector<int64_t> kf = {3 * MAX_FULL + 0, 3 * MAX_FULL + 1, 3 * MAX_FULL + 2};
+        auto ms = make_mask(MAX_SWA, 3, 1, {0, 1, 2});
+        auto mf = make_mask(MAX_FULL, 3, 1, {0, 1, 2});
+        auto ref = run_step(cpu_be, cpu_buft, *mw_cpu, 3, 3, 1, x, pos, ks, kf, ms, mf);
+        auto got = run_step(cv_be, cv_buft, *mw_cv, 3, 3, 1, x, pos, ks, kf, ms, mf);
+        ASSERT_TRUE(cos_sim(got, ref) >= 0.998);
+    }
+    // Step 2: M=1 decode on slot 3 (per_stream_read=true, per_token_write=false!)
+    {
+        auto x = rand_inp(1);
+        std::vector<int32_t> pos = {3};
+        std::vector<int64_t> ks = {3 * MAX_SWA + 3};
+        std::vector<int64_t> kf = {3 * MAX_FULL + 3};
+        auto ms = make_mask(MAX_SWA, 1, 1, {3});
+        auto mf = make_mask(MAX_FULL, 1, 1, {3});
+        auto ref = run_step(cpu_be, cpu_buft, *mw_cpu, 1, 3, 1, x, pos, ks, kf, ms, mf);
+        auto got = run_step(cv_be, cv_buft, *mw_cv, 1, 3, 1, x, pos, ks, kf, ms, mf);
+        ASSERT_TRUE(cos_sim(got, ref) >= 0.998);
+    }
+    // Step 3: Second M=1 decode on slot 3 (reads KV written by Step 2 — catches wrong write tag!)
+    {
+        auto x = rand_inp(1);
+        std::vector<int32_t> pos = {4};
+        std::vector<int64_t> ks = {3 * MAX_SWA + 4};
+        std::vector<int64_t> kf = {3 * MAX_FULL + 4};
+        auto ms = make_mask(MAX_SWA, 1, 1, {4});
+        auto mf = make_mask(MAX_FULL, 1, 1, {4});
+        auto ref = run_step(cpu_be, cpu_buft, *mw_cpu, 1, 3, 1, x, pos, ks, kf, ms, mf);
+        auto got = run_step(cv_be, cv_buft, *mw_cv, 1, 3, 1, x, pos, ks, kf, ms, mf);
+        ASSERT_TRUE(cos_sim(got, ref) >= 0.998);
+    }
+    // Step 4: M=5 decode on 5 non-identity streams [1,2,3,4,5] (graph_fa_streams > 4 stream-group split!)
+    {
+        auto x = rand_inp(5);
+        std::vector<int32_t> pos = {0, 0, 5, 0, 0};
+        std::vector<int64_t> ks = {1 * MAX_SWA + 0, 2 * MAX_SWA + 0, 3 * MAX_SWA + 5, 4 * MAX_SWA + 0, 5 * MAX_SWA + 0};
+        std::vector<int64_t> kf = {1 * MAX_FULL + 0, 2 * MAX_FULL + 0, 3 * MAX_FULL + 5, 4 * MAX_FULL + 0, 5 * MAX_FULL + 0};
+        auto ms = make_mask(MAX_SWA, 1, 5, {0, 0, 5, 0, 0});
+        auto mf = make_mask(MAX_FULL, 1, 5, {0, 0, 5, 0, 0});
+        auto ref = run_step(cpu_be, cpu_buft, *mw_cpu, 1, 1, 5, x, pos, ks, kf, ms, mf);
+        auto got = run_step(cv_be, cv_buft, *mw_cv, 1, 1, 5, x, pos, ks, kf, ms, mf);
+        ASSERT_TRUE(cos_sim(got, ref) >= 0.998);
+    }
+
+    ggml_backend_free(cv_be);
+    ggml_backend_free(cpu_be);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

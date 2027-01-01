@@ -170,6 +170,9 @@ void MultiBufferState::finalize_layout() {
     std::unordered_map<uint32_t, bool> layer_ffn_down_replicated;
     std::unordered_map<uint32_t, bool> layer_moe_down_replicated;
     std::unordered_map<uint32_t, bool> layer_shexp_down_replicated;
+    std::unordered_map<uint32_t, bool> layer_ffn_down_sub_blk;
+    std::unordered_map<uint32_t, bool> layer_moe_down_sub_blk;
+    std::unordered_map<uint32_t, bool> layer_shexp_down_sub_blk;
     std::unordered_map<uint32_t, bool> layer_is_nextn;
     for (const auto& rec : registered) {
         if (rec.name == "output.weight") has_separate_output = true;
@@ -255,27 +258,36 @@ void MultiBufferState::finalize_layout() {
             if (!rec.layer_idx.has_value() || rec.is_nextn || layer_is_nextn[*rec.layer_idx]) continue;
             const uint32_t li = *rec.layer_idx;
             auto& lm = analyzed_meta[li];
-            if (ends_with(rec.name, ".ffn_down.weight") && !ffn_pair_splittable(rec)) {
-                lm.ffn_replicated = true;
-                layer_ffn_down_replicated[li] = true;
-                all_layers_ffn_shardable = false;
-            } else if (ends_with(rec.name, ".ffn_down_exps.weight") && !ffn_pair_splittable(rec)) {
-                lm.moe_replicated = true;
-                layer_moe_down_replicated[li] = true;
-                all_layers_ffn_shardable = false;
-                if (moe_reject_reason.empty()) {
-                    moe_reject_reason = "layer " + std::to_string(li) + " MoE ffn_down_exps.weight (K=" +
-                                        std::to_string(rec.ne[0]) + ") cannot be row-sharded across TP=" +
-                                        std::to_string(nr);
+            if (ends_with(rec.name, ".ffn_down.weight")) {
+                layer_ffn_down_sub_blk[li] = k_divisible_for_sub_block_row_split(rec.type, rec.ne[0], nr);
+                if (!ffn_pair_splittable(rec)) {
+                    lm.ffn_replicated = true;
+                    layer_ffn_down_replicated[li] = true;
+                    all_layers_ffn_shardable = false;
                 }
-            } else if (ends_with(rec.name, ".ffn_down_shexp.weight") && !ffn_pair_splittable(rec)) {
-                lm.shexp_replicated = true;
-                layer_shexp_down_replicated[li] = true;
-                all_layers_ffn_shardable = false;
-                if (moe_reject_reason.empty()) {
-                    moe_reject_reason = "layer " + std::to_string(li) + " ffn_down_shexp.weight (K=" +
-                                        std::to_string(rec.ne[0]) + ") cannot be row-sharded across TP=" +
-                                        std::to_string(nr);
+            } else if (ends_with(rec.name, ".ffn_down_exps.weight")) {
+                layer_moe_down_sub_blk[li] = k_divisible_for_sub_block_row_split(rec.type, rec.ne[0], nr);
+                if (!ffn_pair_splittable(rec)) {
+                    lm.moe_replicated = true;
+                    layer_moe_down_replicated[li] = true;
+                    all_layers_ffn_shardable = false;
+                    if (moe_reject_reason.empty()) {
+                        moe_reject_reason = "layer " + std::to_string(li) + " MoE ffn_down_exps.weight (K=" +
+                                            std::to_string(rec.ne[0]) + ") cannot be row-sharded across TP=" +
+                                            std::to_string(nr);
+                    }
+                }
+            } else if (ends_with(rec.name, ".ffn_down_shexp.weight")) {
+                layer_shexp_down_sub_blk[li] = k_divisible_for_sub_block_row_split(rec.type, rec.ne[0], nr);
+                if (!ffn_pair_splittable(rec)) {
+                    lm.shexp_replicated = true;
+                    layer_shexp_down_replicated[li] = true;
+                    all_layers_ffn_shardable = false;
+                    if (moe_reject_reason.empty()) {
+                        moe_reject_reason = "layer " + std::to_string(li) + " ffn_down_shexp.weight (K=" +
+                                            std::to_string(rec.ne[0]) + ") cannot be row-sharded across TP=" +
+                                            std::to_string(nr);
+                    }
                 }
             }
         }
@@ -653,17 +665,26 @@ void MultiBufferState::finalize_layout() {
                          ends_with(rec.name, ".ffn_down_shexp.weight") ||
                          ends_with(rec.name, ".ffn_gate_exps.bias") || ends_with(rec.name, ".ffn_up_exps.bias")) &&
                         is_aligned_shardable(rec.ne[0], static_cast<uint32_t>(n_ranks), 64u))) {
+                bool need_sub_blk_32 = false;
+                if (rec.layer_idx.has_value() && !rec.is_nextn) {
+                    const uint32_t li = *rec.layer_idx;
+                    if (ends_with(rec.name, ".ffn_gate.weight") || ends_with(rec.name, ".ffn_up.weight") ||
+                        ends_with(rec.name, ".ffn_down.weight")) {
+                        need_sub_blk_32 = layer_ffn_down_sub_blk[li];
+                    } else if (ends_with(rec.name, ".ffn_gate_exps.weight") || ends_with(rec.name, ".ffn_up_exps.weight") ||
+                               ends_with(rec.name, ".ffn_gate_up_exps.weight") || ends_with(rec.name, ".ffn_down_exps.weight") ||
+                               ends_with(rec.name, ".ffn_gate_exps.bias") || ends_with(rec.name, ".ffn_up_exps.bias")) {
+                        need_sub_blk_32 = layer_moe_down_sub_blk[li];
+                    } else if (ends_with(rec.name, ".ffn_gate_shexp.weight") || ends_with(rec.name, ".ffn_up_shexp.weight") ||
+                               ends_with(rec.name, ".ffn_down_shexp.weight")) {
+                        need_sub_blk_32 = layer_shexp_down_sub_blk[li];
+                    }
+                }
                 const int64_t split_dim =
                     (pl.kind == TensorShardKind::RowSplit)
                         ? rec.ne[0]
                         : (pl.kind == TensorShardKind::GateUpExpsSplit ? (rec.ne[1] / 2) : rec.ne[1]);
-                if ((split_dim % static_cast<int64_t>(n_ranks)) == 0 &&
-                    ((split_dim / static_cast<int64_t>(n_ranks)) % 64) != 0 &&
-                    ((split_dim / static_cast<int64_t>(n_ranks)) % 32) == 0) {
-                    pl.split_align = 32u;
-                } else {
-                    pl.split_align = 64u;
-                }
+                pl.split_align = choose_ffn_tp_split_align(split_dim, static_cast<uint32_t>(n_ranks), need_sub_blk_32);
             }
             for (size_t r = 0; r < n_ranks; ++r) {
                 int64_t ne_local[4];

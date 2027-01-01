@@ -25,6 +25,9 @@ std::optional<uint32_t> parse_cache_layer_index(const char* name);
 bool is_nextn_tensor_name(const char* name);
 bool k_divisible_for_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
 bool k_divisible_for_sub_block_row_split(ggml_type type, int64_t K, uint32_t n_ranks);
+uint32_t choose_ffn_tp_split_align(int64_t split_dim,
+                                   uint32_t n_ranks,
+                                   bool down_uses_sub_block_k_slice);
 
 struct GqaShardDecision {
     bool valid = false;

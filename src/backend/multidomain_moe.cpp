@@ -1141,13 +1141,16 @@ ggml_status MultiDomainRequest::pmoe_decode(bool decode_streams_identity) {
         const auto& dom = domains[d];
         if (per_stream_read) {
             for (uint32_t s = 0; s < g.M; ++s) {
-                const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s;
+                const uint32_t strm = (dom.n_kv_streams > 1u)
+                                          ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s)
+                                          : 0u;
                 const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
                 req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
                 if (dom.has_owner) {
                     const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[s] % dom.max_seq);
                     const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                    req.inputs.push_back({wb & ~255ULL, make_tagged_addr(kDomMsWriteTags[d][s], 0), 0});
+                    const uint8_t wtag = per_token_write ? kDomMsWriteTags[d][s] : kDomSingleWriteTags[d];
+                    req.inputs.push_back({wb & ~255ULL, make_tagged_addr(wtag, 0), 0});
                 }
             }
         } else {
@@ -1539,13 +1542,16 @@ ggml_status MultiDomainRequest::pmoe_union_decode(bool decode_streams_identity) 
             const auto& dom = domains[d];
             if (per_stream_read) {
                 for (uint32_t s = 0; s < g.M; ++s) {
-                    const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s;
+                    const uint32_t strm = (dom.n_kv_streams > 1u)
+                                              ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s)
+                                              : 0u;
                     const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
                     req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
                     if (dom.has_owner) {
                         const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[s] % dom.max_seq);
                         const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                        req.inputs.push_back({wb & ~255ULL, make_tagged_addr(kDomMsWriteTags[d][s], 0), 0});
+                        const uint8_t wtag = per_token_write ? kDomMsWriteTags[d][s] : kDomSingleWriteTags[d];
+                        req.inputs.push_back({wb & ~255ULL, make_tagged_addr(wtag, 0), 0});
                     }
                 }
             } else {
@@ -1766,9 +1772,11 @@ ggml_status MultiDomainRequest::pmoe_union_decode(bool decode_streams_identity) 
 void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok_list, uint32_t c0,
                                                 uint32_t cur_tps, uint32_t chunk_cap, bool allow_lru,
                                                 std::vector<float>& host_router_scores,
-                                                MultiCoreCmdBuffer& moe_cmd) {
+                                                MultiCoreCmdBuffer& moe_cmd,
+                                                uint32_t stream_begin, uint32_t chunk_streams) {
     const size_t n_layers = g.layers.size();
     const uint32_t cur_M = static_cast<uint32_t>(tok_list.size());
+    const uint32_t eff_streams = (chunk_streams > 0u) ? chunk_streams : graph_fa_streams;
     const bool wave_split_en = !env_flag("CV84X6_MOE_NO_WAVE_SPLIT");
     const size_t wave_div = static_cast<size_t>(std::clamp(env_int("CV84X6_MOE_WAVE_DIV", 4), 2, 16));
     const bool vec_s4 = !env_flag("CV84X6_MOE_NO_VEC_SCATTER");
@@ -1793,7 +1801,8 @@ void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok
             }
         } else {
             const uint32_t tps_total = g.M / graph_fa_streams;
-            for (uint32_t s = 0; s < graph_fa_streams && s < GqaAttentionConfig::kMaxTagStreams; ++s) {
+            for (uint32_t ls = 0; ls < eff_streams && ls < GqaAttentionConfig::kMaxTagStreams; ++ls) {
+                const uint32_t s = stream_begin + ls;
                 const uint32_t t0 = s * tps_total + c0;
                 const uint32_t strm = (domains[d].n_kv_streams > 1u)
                                           ? static_cast<uint32_t>(domains[d].k_idxs[t0] / domains[d].max_seq)
@@ -1802,7 +1811,7 @@ void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok
                 const uint64_t wb = domains[d].kv_buf->base_addr +
                                     static_cast<uint64_t>(strm) * domains[d].kv_stream_bytes +
                                     static_cast<uint64_t>(loc) * domains[d].head_dim * 2ULL;
-                dom_sub256[d][s] = static_cast<uint16_t>(wb & 255ULL);
+                dom_sub256[d][ls] = static_cast<uint16_t>(wb & 255ULL);
             }
         }
     }
@@ -1817,14 +1826,14 @@ void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok
     }
 
     const bool include_embd_norm = !ctx.use_stage_in_ion && g.has_embd_norm && input.use_fused_get_rows;
-    const uint32_t fa_streams = all_unified_kv ? 1u : graph_fa_streams;
-    const bool per_token_write = (!all_unified_kv && graph_fa_streams > 1u);
+    const uint32_t fa_streams = all_unified_kv ? 1u : eff_streams;
+    const bool per_token_write = (!all_unified_kv && eff_streams > 1u);
     const bool per_stream_read = (!all_unified_kv && !prefill_use_stride_read);
     const bool use_stride_read = (!all_unified_kv && prefill_use_stride_read);
 
     uint64_t plan_key = g.structural_hash ^ 0x504D5053ULL; // "PMPS" (split async dense_cmds)
     plan_key ^= (static_cast<uint64_t>(cur_M) << 32);
-    plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : graph_fa_streams) << 44);
+    plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : eff_streams) << 44);
     plan_key ^= (static_cast<uint64_t>(prefill_use_stride_read ? 1u : 0u) << 52);
     plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 53);
     for (size_t d = 0; d < domains.size(); ++d) {
@@ -1955,7 +1964,9 @@ void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok
         return built;
     };
 
-    const bool use_lru = allow_lru && all_single_contig && cur_tps == chunk_cap;
+    const bool use_lru = allow_lru &&
+                         ((all_single_contig && cur_tps == chunk_cap) ||
+                          (!all_unified_kv && cur_tps == 1u && eff_streams <= 4u));
     CachedParallelMoePrefillPlan* plan = nullptr;
     if (use_lru) {
         auto it = ctx.pmoe_prefill_plans.find(plan_key);
@@ -2020,7 +2031,8 @@ void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok
                 req.inputs.push_back({dom.kv_buf->base_addr, make_tagged_addr(kDomReadTags[d], 0), 0});
                 if (dom.has_owner) {
                     const uint32_t tps_total = g.M / graph_fa_streams;
-                    for (uint32_t s = 0; s < graph_fa_streams; ++s) {
+                    for (uint32_t ls = 0; ls < eff_streams; ++ls) {
+                        const uint32_t s = stream_begin + ls;
                         const uint32_t t0 = s * tps_total + c0;
                         const uint32_t strm = (dom.n_kv_streams > 1u)
                                                   ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq)
@@ -2029,23 +2041,26 @@ void MultiDomainRequest::run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok
                         const uint64_t wb = dom.kv_buf->base_addr +
                                             static_cast<uint64_t>(strm) * dom.kv_stream_bytes +
                                             static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                        const uint8_t wtag = (graph_fa_streams > 1u) ? kDomUnifiedWriteTags[d][s]
-                                                                     : kDomSingleWriteTags[d];
+                        const uint8_t wtag = (eff_streams > 1u) ? kDomUnifiedWriteTags[d][ls]
+                                                                : kDomSingleWriteTags[d];
                         req.inputs.push_back({wb & ~255ULL, make_tagged_addr(wtag, 0), 0});
                     }
                 }
             } else if (!all_unified_kv) {
                 const uint32_t tps_total = g.M / graph_fa_streams;
-                for (uint32_t s = 0; s < graph_fa_streams; ++s) {
+                for (uint32_t ls = 0; ls < eff_streams; ++ls) {
+                    const uint32_t s = stream_begin + ls;
                     const uint32_t t0 = s * tps_total + c0;
-                    const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq) : s;
+                    const uint32_t strm = (dom.n_kv_streams > 1u)
+                                              ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq) : s)
+                                              : 0u;
                     const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
-                    req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
+                    req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][ls], 0), 0});
                     if (dom.has_owner) {
                         const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[t0] % dom.max_seq);
                         const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                        const uint8_t wtag = (graph_fa_streams > 1u) ? kDomMsWriteTags[d][s]
-                                                                     : kDomSingleWriteTags[d];
+                        const uint8_t wtag = (eff_streams > 1u) ? kDomMsWriteTags[d][ls]
+                                                                : kDomSingleWriteTags[d];
                         req.inputs.push_back({wb & ~255ULL, make_tagged_addr(wtag, 0), 0});
                     }
                 }
@@ -2291,7 +2306,6 @@ ggml_status MultiDomainRequest::pmoe_prefill() {
             }
         }
         prefill_use_stride_read = streams_id;
-        if (!prefill_use_stride_read && graph_fa_streams > 4u) return GGML_STATUS_FAILED;
     }
 
     want_all_outputs = (g.inp_out_ids == nullptr && g.inp_prune_keep == nullptr) || need_h_nextn_all;
@@ -2304,26 +2318,33 @@ ggml_status MultiDomainRequest::pmoe_prefill() {
     // per 2048 tokens instead of 4x (512)! Configurable via CV84X6_PMOE_PREFILL_CHUNK.
     const uint32_t unified_cap = static_cast<uint32_t>(
         std::clamp(env_int("CV84X6_PMOE_PREFILL_CHUNK", 2048), 64, 2048));
-    const uint32_t chunk_cap = all_unified_kv ? unified_cap : std::max<uint32_t>(1u, 512u / graph_fa_streams);
+    const uint32_t total_streams = all_unified_kv ? 1u : graph_fa_streams;
+    const uint32_t stream_group_cap =
+        (!all_unified_kv && !prefill_use_stride_read) ? 4u : total_streams;
+    const uint32_t chunk_cap = all_unified_kv ? unified_cap : std::max<uint32_t>(1u, 512u / stream_group_cap);
     const uint32_t total_steps = all_unified_kv ? g.M : (g.M / graph_fa_streams);
     std::vector<float> host_router_scores;
     MultiCoreCmdBuffer moe_cmd(rt->topology());
 
-    for (uint32_t c0 = 0; c0 < total_steps; c0 += chunk_cap) {
-        const uint32_t cur_tps = std::min(chunk_cap, total_steps - c0);
-        const uint32_t cur_M = all_unified_kv ? cur_tps : (graph_fa_streams * cur_tps);
-        std::vector<uint32_t> tok_list;
-        tok_list.reserve(cur_M);
-        if (all_unified_kv) {
-            for (uint32_t i = 0; i < cur_M; ++i) tok_list.push_back(c0 + i);
-        } else {
-            const uint32_t tps_total = g.M / graph_fa_streams;
-            for (uint32_t s = 0; s < graph_fa_streams; ++s) {
-                for (uint32_t i = 0; i < cur_tps; ++i) tok_list.push_back(s * tps_total + c0 + i);
+    for (uint32_t s0 = 0; s0 < total_streams; s0 += stream_group_cap) {
+        const uint32_t cur_streams = std::min(stream_group_cap, total_streams - s0);
+        for (uint32_t c0 = 0; c0 < total_steps; c0 += chunk_cap) {
+            const uint32_t cur_tps = std::min(chunk_cap, total_steps - c0);
+            const uint32_t cur_M = all_unified_kv ? cur_tps : (cur_streams * cur_tps);
+            std::vector<uint32_t> tok_list;
+            tok_list.reserve(cur_M);
+            if (all_unified_kv) {
+                for (uint32_t i = 0; i < cur_M; ++i) tok_list.push_back(c0 + i);
+            } else {
+                const uint32_t tps_total = g.M / graph_fa_streams;
+                for (uint32_t ls = 0; ls < cur_streams; ++ls) {
+                    const uint32_t s = s0 + ls;
+                    for (uint32_t i = 0; i < cur_tps; ++i) tok_list.push_back(s * tps_total + c0 + i);
+                }
             }
+            run_pmoe_prefill_chunk(tok_list, c0, cur_tps, chunk_cap, /*allow_lru=*/true,
+                                   host_router_scores, moe_cmd, s0, cur_streams);
         }
-        run_pmoe_prefill_chunk(tok_list, c0, cur_tps, chunk_cap, /*allow_lru=*/true,
-                               host_router_scores, moe_cmd);
     }
 
     return output();

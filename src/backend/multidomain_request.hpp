@@ -159,7 +159,8 @@ struct MultiDomainRequest {
     ggml_status pmoe_prefill();
     void run_pmoe_prefill_chunk(const std::vector<uint32_t>& tok_list, uint32_t c0, uint32_t cur_tps,
                                 uint32_t chunk_cap, bool allow_lru,
-                                std::vector<float>& host_router_scores, MultiCoreCmdBuffer& moe_cmd);
+                                std::vector<float>& host_router_scores, MultiCoreCmdBuffer& moe_cmd,
+                                uint32_t stream_begin = 0u, uint32_t chunk_streams = 0u);
     ggml_status decode(bool decode_streams_identity);
     ggml_status prefill();
     void prefill_prefix();
