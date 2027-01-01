@@ -1174,7 +1174,8 @@ jobs:
           if [ -n "${EVB_FUZZ_BIN}" ]; then
             ARGS+=(--fuzz-bin "${EVB_FUZZ_BIN}")
           else
-            ARGS+=(--allow-skip-g7a)
+            echo "ERROR: EVB_FUZZ_BIN variable must be configured for full release EVB gate (G7-A cannot be silently waived)" >&2
+            exit 1
           fi
           if [ -n "${EVB_MODEL_DIR}" ]; then
             ARGS+=(--model-dir "${EVB_MODEL_DIR}")

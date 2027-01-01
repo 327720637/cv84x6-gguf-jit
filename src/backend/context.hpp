@@ -123,6 +123,7 @@ struct BackendContext {
     bool opt_interlayer_fusion = true;
     bool debug = false;
     bool print_stats = false;
+    bool per_graph_stats = false;
     bool profile = false;
     bool probed_onchip = false;
     bool probed_host = false;

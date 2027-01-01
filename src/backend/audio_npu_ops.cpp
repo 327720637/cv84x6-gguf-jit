@@ -7802,8 +7802,8 @@ bool lfm_verify_attn_3d_layout(const ggml_tensor* t,
             return false;
         }
         if (ggml_nelements(cur) != total || ggml_nelements(cur->src[0]) != total) return false;
-        if (cur->op == GGML_OP_CPY) {
-            if (cur->view_offs != 0) return false;
+        if (cur->op == GGML_OP_CPY || cur->op == GGML_OP_CONT) {
+            if (cur->view_offs != 0 || !ggml_is_contiguous(cur)) return false;
         } else if (cur->op == GGML_OP_RESHAPE) {
             if (cur->view_offs != 0 || !ggml_is_contiguous(cur) || !ggml_is_contiguous(cur->src[0])) {
                 return false;
@@ -7817,6 +7817,95 @@ bool lfm_verify_attn_3d_layout(const ggml_tensor* t,
     if (!cur || !is_float_type(cur->type) || !ggml_is_contiguous(cur) || ggml_nelements(cur) != total) {
         return false;
     }
+
+    // Fast O(depth) exact algebraic proof for standard affine chains:
+    //   [shape-preserving CONT/CPY/RESHAPE]* -> [at most one PERMUTE/TRANSPOSE group -> contiguous base]
+    //   -> [contiguous flat-index-preserving RESHAPE/CONT/CPY]* -> cur.
+    // Any chain outside this form (e.g. RESHAPE after materialized PERMUTE/CONT) falls through
+    // to full element-by-element verification so interior channel permutations can never slip past.
+    {
+        int perm_groups = 0;
+        const ggml_tensor* perm_top = nullptr;
+        bool algebraic_ok = true;
+        for (int k = 0; k < depth; ++k) {
+            const ggml_tensor* u = chain[k];
+            if (u->op == GGML_OP_PERMUTE || u->op == GGML_OP_TRANSPOSE) {
+                ++perm_groups;
+                if (perm_groups > 1) {
+                    algebraic_ok = false;
+                    break;
+                }
+                perm_top = u;
+                const ggml_tensor* base = u->src[0];
+                int extra_skip = 0;
+                while (!ggml_is_contiguous(base) && k + 1 + extra_skip < depth &&
+                       (chain[k + 1 + extra_skip]->op == GGML_OP_PERMUTE ||
+                        chain[k + 1 + extra_skip]->op == GGML_OP_TRANSPOSE)) {
+                    base = chain[k + 1 + extra_skip]->src[0];
+                    ++extra_skip;
+                }
+                if (!ggml_is_contiguous(base) || base->type != u->type) {
+                    algebraic_ok = false;
+                    break;
+                }
+                k += extra_skip;
+            } else {
+                // Before the permute group, require identical logical 4D shape so (c0,c1,c2,c3)
+                // enters perm_top verbatim. After the permute group, require contiguous src so
+                // flat linear indices are preserved identically to `cur`.
+                if (perm_groups == 0) {
+                    const ggml_tensor* src = u->src[0];
+                    if (u->ne[0] != t->ne[0] || u->ne[1] != t->ne[1] ||
+                        u->ne[2] != t->ne[2] || u->ne[3] != t->ne[3] ||
+                        src->ne[0] != t->ne[0] || src->ne[1] != t->ne[1] ||
+                        src->ne[2] != t->ne[2] || src->ne[3] != t->ne[3]) {
+                        algebraic_ok = false;
+                        break;
+                    }
+                } else if (!ggml_is_contiguous(u->src[0])) {
+                    algebraic_ok = false;
+                    break;
+                }
+            }
+        }
+        if (algebraic_ok) {
+            bool exact = false;
+            if (perm_groups == 0) {
+                exact = v_transposed ? (S == 1 || (D == 1 && H == 1))
+                                     : (S == 1 || H == 1);
+            } else {
+                const size_t es = ggml_type_size(perm_top->type);
+                if (es != 0 &&
+                    (perm_top->nb[0] % es) == 0 &&
+                    (perm_top->nb[1] % es) == 0 &&
+                    (perm_top->nb[2] % es) == 0) {
+                    const int64_t st0 = static_cast<int64_t>(perm_top->nb[0] / es);
+                    const int64_t st1 = static_cast<int64_t>(perm_top->nb[1] / es);
+                    const int64_t st2 = static_cast<int64_t>(perm_top->nb[2] / es);
+                    if (!v_transposed) {
+                        exact = (D == 1 || st0 == 1) &&
+                                (S == 1 || st1 == D * H) &&
+                                (H == 1 || st2 == D);
+                    } else {
+                        exact = (S == 1 || st0 == D * H) &&
+                                (D == 1 || st1 == 1) &&
+                                (H == 1 || st2 == D);
+                    }
+                }
+            }
+            if (!exact) return false;
+            out_src = cur;
+            out_D = D;
+            out_seq = S;
+            out_nh = H;
+            return true;
+        }
+    }
+
+    // Complex materialized reshape/permute chain: prove full element-wise equivalence
+    // exhaustively across every (d, s, h) coordinate; reject if too large to prove cheaply.
+    constexpr int64_t kMaxExhaustiveElems = 262144;
+    if (total > kMaxExhaustiveElems) return false;
 
     auto map_to_src_linear = [&](int64_t d, int64_t s, int64_t h, int64_t& out_lin) -> bool {
         int64_t c0 = v_transposed ? s : d;
@@ -7862,16 +7951,17 @@ bool lfm_verify_attn_3d_layout(const ggml_tensor* t,
         return out_lin >= 0 && out_lin < total;
     };
 
-    auto check_pt = [&](int64_t d, int64_t s, int64_t h) -> bool {
-        int64_t got = -1;
-        const int64_t exp = d + h * D + s * (D * H);
-        return map_to_src_linear(d, s, h, got) && got == exp;
-    };
-    if (!check_pt(0, 0, 0)) return false;
-    if (D > 1 && (!check_pt(1, 0, 0) || !check_pt(D - 1, 0, 0))) return false;
-    if (H > 1 && (!check_pt(0, 0, 1) || !check_pt(0, 0, H - 1))) return false;
-    if (S > 1 && (!check_pt(0, 1, 0) || !check_pt(0, S - 1, 0))) return false;
-    if (!check_pt(D - 1, S - 1, H - 1)) return false;
+    for (int64_t s = 0; s < S; ++s) {
+        for (int64_t h = 0; h < H; ++h) {
+            const int64_t base_exp = h * D + s * (D * H);
+            for (int64_t d = 0; d < D; ++d) {
+                int64_t got = -1;
+                if (!map_to_src_linear(d, s, h, got) || got != base_exp + d) {
+                    return false;
+                }
+            }
+        }
+    }
 
     out_src = cur;
     out_D = D;

@@ -57,19 +57,28 @@ bool SegmentRun::conv() {
     uint64_t w_dev_addr = 0;
     uint64_t q_scale_off = 0;
     SdRuntimeState::CachedWeight w_cw;
+    if (!is_static_weight_tensor(seg.weight)) {
+        pool.prepare_cpu_read(seg.weight);
+    }
     if (is_q8) {
         const ggml_tensor* w_base = seg.weight;
         while (w_base && w_base->view_src) w_base = w_base->view_src;
         ggml_backend_buffer_t w_buf = w_base ? w_base->buffer : seg.weight->buffer;
-        const uint64_t qwk = reinterpret_cast<uintptr_t>(seg.weight->data) ^
-                             (reinterpret_cast<uintptr_t>(w_buf) * 0x9e3779b97f4a7c15ULL) ^
-                             (static_cast<uint64_t>(OC) << 32) ^ (static_cast<uint64_t>(IC) << 16) ^
-                             (static_cast<uint64_t>(KH) << 8) ^ KW ^ 0xC02D0808ULL;
+        const bool cacheable = is_static_weight_tensor(seg.weight);
+        uint64_t qwk = 0;
         const uint64_t w_bytes = static_cast<uint64_t>(sp.oc_pad) * sp.k_pad;
         q_scale_off = align_up_sz(w_bytes, 256u);
         const uint64_t q_bytes = static_cast<uint64_t>(sp.oc_pad) * (sp.k_pad / 32u) * sizeof(uint32_t);
         const uint64_t total_bytes = align_up_sz(q_scale_off + q_bytes, 4096u);
-        w_cw = st.find_cached_weight(qwk);
+        if (cacheable) {
+            qwk = hash_mix(
+                reinterpret_cast<uintptr_t>(seg.weight->data) ^
+                (reinterpret_cast<uintptr_t>(w_buf) * 0x9e3779b97f4a7c15ULL) ^
+                (static_cast<uint64_t>(OC) << 32) ^ (static_cast<uint64_t>(IC) << 16) ^
+                (static_cast<uint64_t>(KH) << 8) ^ KW ^ 0xC02D0808ULL,
+                sd_buffer_version_key(w_buf));
+            w_cw = st.find_cached_weight(qwk);
+        }
         if (!w_cw.ion) {
             st.stats.weight_cache_misses++;
             auto w_f32 = fetch_tensor_as_f32_flat(seg.weight);
@@ -87,10 +96,14 @@ bool SegmentRun::conv() {
                 }
             }
             auto pw = repack_float_to_dq2_w8_g32(tap.data(), sp.oc_pad, sp.k_pad);
-            auto ion = std::make_shared<IonBuffer>(rt->alloc_ion(static_cast<size_t>(total_bytes)));
+            auto ion = cacheable
+                           ? std::make_shared<IonBuffer>(rt->alloc_ion(static_cast<size_t>(total_bytes)))
+                           : st.alloc_transient_weight(*rt, static_cast<size_t>(total_bytes), mmap);
             ion->upload(pw.weights.data(), pw.weights.size(), 0u);
             ion->upload(pw.scale_zp.data(), pw.scale_zp.size() * sizeof(uint32_t), static_cast<size_t>(q_scale_off));
-            st.insert_cached_weight(qwk, ion, 0ULL, w_buf, sp.oc_pad, sp.k_pad, total_bytes);
+            if (cacheable) {
+                st.insert_cached_weight(qwk, ion, 0ULL, w_buf, sp.oc_pad, sp.k_pad, total_bytes);
+            }
             w_cw = SdRuntimeState::CachedWeight{std::move(ion), 0ULL, w_buf, sp.oc_pad, sp.k_pad, total_bytes};
         } else {
             st.stats.weight_cache_hits++;
@@ -193,6 +206,9 @@ bool SegmentRun::conv3d() {
     const uint64_t in_rem = in_off & 255ULL;
 
     uint32_t oc_pad = 0, k_pad = 0;
+    if (!is_static_weight_tensor(seg.weight)) {
+        pool.prepare_cpu_read(seg.weight);
+    }
     auto w_cw = st.get_or_pack_conv3d_weight(*rt, seg.weight, IC, OC, KD, KH, KW, mmap, oc_pad, k_pad);
     const uint64_t w_slice_bytes =
         align_up_sz(static_cast<size_t>(oc_pad) * k_pad * sizeof(uint16_t), 256u);
@@ -484,6 +500,9 @@ bool SegmentRun::audio_conv1d() {
     if (sp.L_out == 0) return false;
 
     uint32_t oc_pad = 0, k_pad = 0;
+    if (!is_static_weight_tensor(seg.weight)) {
+        pool.prepare_cpu_read(seg.weight);
+    }
     auto w_cw = st.get_or_pack_conv_weight(*rt, seg.weight, IC, OC, /*KH=*/1u, /*KW=*/K, mmap, oc_pad, k_pad);
 
     const size_t out_elems = static_cast<size_t>(N) * OC * sp.L_out;
@@ -773,6 +792,9 @@ bool SegmentRun::conv_transpose_1d() {
     if (sp.L_out == 0) return false;
 
     uint32_t oc_total_pad = 0, k_pad = 0;
+    if (!is_static_weight_tensor(seg.weight)) {
+        pool.prepare_cpu_read(seg.weight);
+    }
     auto w_cw = st.get_or_pack_conv_transpose_1d_weight(*rt, seg.weight, K, OC, IC, cfg.stride, mmap,
                                                         oc_total_pad, k_pad, seg.ct1d_weight_ic_koc);
 
@@ -1179,10 +1201,21 @@ bool SegmentRun::resnet() {
         }
     }
 
-    const uint64_t wk = hash_mix(
+    if (!is_static_weight_tensor(seg.rn_c1_w)) pool.prepare_cpu_read(seg.rn_c1_w);
+    if (!is_static_weight_tensor(seg.rn_c2_w)) pool.prepare_cpu_read(seg.rn_c2_w);
+    if (seg.rn_sc_w && !is_static_weight_tensor(seg.rn_sc_w)) pool.prepare_cpu_read(seg.rn_sc_w);
+    const bool rn_cacheable = is_static_weight_tensor(seg.rn_c1_w) &&
+                              is_static_weight_tensor(seg.rn_c2_w) &&
+                              (!seg.rn_sc_w || is_static_weight_tensor(seg.rn_sc_w));
+    uint64_t wk = hash_mix(
         hash_mix(reinterpret_cast<uintptr_t>(seg.rn_c1_w->data),
                  reinterpret_cast<uintptr_t>(seg.rn_c2_w->data)),
         seg.rn_sc_w ? reinterpret_cast<uintptr_t>(seg.rn_sc_w->data) : 0x5151ULL);
+    if (rn_cacheable) {
+        wk = hash_mix(wk, sd_buffer_version_key(seg.rn_c1_w->buffer));
+        wk = hash_mix(wk, sd_buffer_version_key(seg.rn_c2_w->buffer));
+        if (seg.rn_sc_w) wk = hash_mix(wk, sd_buffer_version_key(seg.rn_sc_w->buffer));
+    }
 
     const uint32_t c1_oc_pad = align_up_u32(OC, 16u), c1_k_pad = align_up_u32(9u * IC, 16u);
     const uint32_t c2_oc_pad = align_up_u32(OC, 16u), c2_k_pad = align_up_u32(9u * OC, 16u);
@@ -1196,7 +1229,7 @@ bool SegmentRun::resnet() {
         w_total += align_up_sz(static_cast<size_t>(sc_oc_pad) * sc_k_pad * 2u, 256u);
     }
 
-    auto w_ion = st.find_cached_weight(wk).ion;
+    std::shared_ptr<IonBuffer> w_ion = rn_cacheable ? st.find_cached_weight(wk).ion : nullptr;
     if (!w_ion) {
         st.stats.weight_cache_misses++;
         std::vector<uint16_t> c1_w, c2_w, sc_w;
@@ -1204,7 +1237,9 @@ bool SegmentRun::resnet() {
                                          3, 3, IC, OC, c1_k_pad, c1_oc_pad, c1_w);
         repack_conv2d_weight_f32_to_bf16(fetch_tensor_as_f32_flat(seg.rn_c2_w).data(),
                                          3, 3, OC, OC, c2_k_pad, c2_oc_pad, c2_w);
-        w_ion = std::make_shared<IonBuffer>(rt->alloc_ion(align_up_sz(w_total, 4096u)));
+        w_ion = rn_cacheable
+                    ? std::make_shared<IonBuffer>(rt->alloc_ion(align_up_sz(w_total, 4096u)))
+                    : st.alloc_transient_weight(*rt, align_up_sz(w_total, 4096u), mmap);
         w_ion->upload(c1_w.data(), c1_w.size() * 2u, off_c1_w);
         w_ion->upload(c2_w.data(), c2_w.size() * 2u, off_c2_w);
         if (seg.rn_sc_w) {
@@ -1212,7 +1247,9 @@ bool SegmentRun::resnet() {
                                              1, 1, IC, OC, sc_k_pad, sc_oc_pad, sc_w);
             w_ion->upload(sc_w.data(), sc_w.size() * 2u, off_sc_w);
         }
-        st.insert_cached_weight(wk, w_ion, 0ULL, seg.rn_c1_w->buffer, OC, IC, align_up_sz(w_total, 4096u));
+        if (rn_cacheable) {
+            st.insert_cached_weight(wk, w_ion, 0ULL, seg.rn_c1_w->buffer, OC, IC, align_up_sz(w_total, 4096u));
+        }
     } else {
         st.stats.weight_cache_hits++;
     }

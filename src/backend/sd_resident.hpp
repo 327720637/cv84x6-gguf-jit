@@ -21,7 +21,7 @@ public:
     ResidentBf16Pool(BareRuntime& rt, SdRuntimeState& st, ggml_cgraph* cgraph,
                      const std::vector<int>& owner, const std::vector<SdGraphSegment>& segs, bool mmap,
                      SdRuntimeState::CachedGraphPlan* cached_plan = nullptr);
-    ~ResidentBf16Pool() = default;
+    ~ResidentBf16Pool();
 
     ResidentBf16Pool(const ResidentBf16Pool&) = delete;
     ResidentBf16Pool& operator=(const ResidentBf16Pool&) = delete;

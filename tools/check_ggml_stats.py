@@ -17,7 +17,7 @@ HEAP_AVAIL_RE = re.compile(
 )
 POISON_RE = re.compile(
     r"poisoned and released\s+([0-9]+(?:\.[0-9]+)?)\s+MiB\s+ION"
-    r"(?:\s+on\s+dev=([0-9]+)(?:\s+heap=([0-9]+))?)?"
+    r"\s+on\s+dev=([0-9]+)\s+heap=([0-9]+)"
     r"\s+with\s+(0x[0-9A-Fa-f]+)(?:\s|$)"
 )
 
@@ -93,26 +93,38 @@ def check_poison(expected_mib, lines):
             pat = m_p.group(4).upper()
             if pat != "0X7FFF7FFF":
                 raise ValueError(f"wrong ION poison pattern at line {lineno}: {pat} (expected 0x7FFF7FFF)")
-            if not math.isfinite(mib) or mib < exp - 0.15:
+            if not math.isfinite(mib) or mib < exp:
                 raise ValueError(f"insufficient ION poison size at line {lineno}: {mib:.1f} MiB < {exp:.1f} MiB")
             if mib > exp + 0.15:
                 raise ValueError(f"mismatched ION poison size at line {lineno}: {mib:.1f} MiB != {exp:.1f} MiB")
-            dev = int(dev_s) if dev_s is not None else 0
-            heap = int(heap_s) if heap_s is not None else None
+            dev = int(dev_s)
+            heap = int(heap_s)
             poisoned.append((dev, heap, mib, pat))
             poisoned_by_dev.setdefault(dev, set()).add(heap)
 
     if not poisoned:
         raise ValueError("no evidence of ION poisoning")
 
-    # Verify every eligible announced heap on every initialized device was poisoned.
-    all_devs = set(avail_heaps.keys()) | set(mask_heaps.keys())
-    for dev in sorted(all_devs):
-        if dev in avail_heaps:
-            # device.cpp skips heaps with avail_bytes <= 64 MiB chunk; require all eligible heaps.
-            req_heaps = {h for h, avail in avail_heaps[dev].items() if avail > 64.0}
-        else:
-            req_heaps = set(mask_heaps.get(dev, set()))
+    if not mask_heaps:
+        raise ValueError("missing BareRuntime device initialization log for ION poison verification")
+
+    unexpected_devs = sorted(d for d in poisoned_by_dev if d not in mask_heaps)
+    if unexpected_devs:
+        raise ValueError(
+            f"ION poison logged for uninitialized device(s) {unexpected_devs} "
+            f"(initialized devices: {sorted(mask_heaps.keys())})"
+        )
+
+    # Verify every eligible heap declared by (dev, heap_mask) on every initialized device was poisoned.
+    # Never shrink mask_heaps when per-heap avail lines are missing; only exempt a heap when an
+    # explicit ION heap avail record proves avail <= 64.0 MiB (below device.cpp poisonable chunk).
+    for dev in sorted(mask_heaps.keys()):
+        declared = set(mask_heaps[dev]) | set(avail_heaps.get(dev, {}).keys())
+        dev_avail = avail_heaps.get(dev, {})
+        req_heaps = {
+            h for h in declared
+            if not (h in dev_avail and dev_avail[h] <= 64.0)
+        }
         if not req_heaps:
             continue
         seen = poisoned_by_dev.get(dev, set())
@@ -120,7 +132,7 @@ def check_poison(expected_mib, lines):
         if missing:
             raise ValueError(
                 f"incomplete ION poisoning on dev={dev}: missing heap(s) {missing} "
-                f"(expected {sorted(req_heaps)}, poisoned {sorted(x for x in seen if x is not None)})"
+                f"(expected {sorted(req_heaps)}, poisoned {sorted(seen)})"
             )
 
     return poisoned

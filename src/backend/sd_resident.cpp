@@ -806,8 +806,16 @@ void ResidentBf16Pool::on_direct_device_write(const ggml_tensor* dst_base, uint6
         wr.bytes = byte_len;
         invalidate_overlapping(wr, nullptr, nullptr);
         direct_device_dirty_.push_back(wr);
+        bctx->write_epoch.fetch_add(1, std::memory_order_release);
         std::lock_guard<std::mutex> lk(bctx->mu);
         bctx->host_shadows.erase(root_off);
+    }
+}
+
+ResidentBf16Pool::~ResidentBf16Pool() {
+    if (st_.has_transient_weights()) {
+        rt_.sync_if_inflight();
+        st_.clear_transient_weights();
     }
 }
 
@@ -815,6 +823,7 @@ void ResidentBf16Pool::before_cpu_fallback(const ggml_tensor* node) {
     if (!node) return;
     if (st_.profile_enabled) st_.prof.cpu_fb_syncs++;
     sync_npu();
+    st_.clear_transient_weights();
     for (int s = 0; s < GGML_MAX_SRC; ++s) {
         prepare_cpu_read(node->src[s]);
     }
@@ -827,10 +836,23 @@ void ResidentBf16Pool::after_cpu_fallback(const ggml_tensor* node) {
         node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) return;
     invalidate_overlapping(ggml_range_of(node), nullptr, node);
     aux_f32_cache_.clear();
+    // Bump write_epoch immediately so any subsequent weight read in the SAME graph
+    // sees the updated storage version instead of hitting a stale cached weight pack.
+    auto bump_buf = [](ggml_backend_buffer_t b) {
+        if (!b || ggml_backend_buffer_is_host(b)) return;
+        if (auto* bc = find_buffer(b)) {
+            bc->write_epoch.fetch_add(1, std::memory_order_release);
+        }
+    };
+    bump_buf(node->buffer);
+    if (node->view_src && node->view_src->buffer != node->buffer) {
+        bump_buf(node->view_src->buffer);
+    }
 }
 
 void ResidentBf16Pool::finalize_graph() {
     sync_npu();
+    st_.clear_transient_weights();
     if (!cgraph_) return;
     const int n_nodes = ggml_graph_n_nodes(cgraph_);
     for (int i = 0; i < n_nodes; ++i) {

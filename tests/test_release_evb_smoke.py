@@ -283,22 +283,33 @@ class SmokeTests(unittest.TestCase):
 
             common_args = (
                 "--allow-skip-g7a",
+                "--allow-partial",
                 "--skip-deb-lifecycle",
                 "--poison-mib", "1024",
                 "--model-hybrid", str(model),
                 "--work-dir", str(work),
             )
 
-            # Real production format (float MiB + dev + heap, multi-heap) and legacy formats must pass.
-            for line in (
+            # Real production format (initialized BareRuntime + float MiB + dev + heap, multi-heap) must pass.
+            valid_two_heap = (
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
                 "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml]   ION heap 1: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF\n"
+            )
+            for line in (
+                valid_two_heap,
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=12 mode=PCIe EP mmap=0 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=12 heap=0 with 0x7FFF7FFF\n",
-                "[cv84x6-ggml] poisoned and released 1024 MiB ION with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml]   ION heap 1: avail=32.0 MiB / total=64.0 MiB\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
             ):
                 poison_line_file.write_text(line)
                 result = subprocess.run(
@@ -315,18 +326,42 @@ class SmokeTests(unittest.TestCase):
                 self.assertIn("PARTIAL DIAGNOSTIC EVB SMOKE COMPLETED (PARTIAL_PASS)", result.stdout)
                 self.assertIn("inference_gates = 1 (G7-B:hybrid)", result.stdout)
 
-            # Missing evidence, insufficient capacity, wrong fill value, malformed tags, or missing heap must fail.
+            # Without --allow-partial, PARTIAL_PASS must exit non-zero in formal release mode.
+            poison_line_file.write_text(valid_two_heap)
+            formal_args = tuple(a for a in common_args if a != "--allow-partial")
+            out_formal = self.rejected(script, *formal_args, env=env)
+            self.assertIn("incomplete release acceptance (PARTIAL_PASS)", out_formal)
+
+            # Missing evidence, insufficient capacity (including 1023.9 MiB), wrong fill value,
+            # missing dev/heap ids, missing BareRuntime init log, missing heap avail+poison,
+            # or uninitialized device must fail.
             for bad_line in (
                 "",
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
                 "[cv84x6-ggml] poisoned and released 512.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
+                "[cv84x6-ggml] poisoned and released 1023.9 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
                 "[cv84x6-ggml] poisoned and released 10240.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=abc heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=xyz with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x00000000\n",
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
                 "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml]   ION heap 1: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=2 heap=1 with 0x7FFF7FFF\n",
             ):
                 poison_line_file.write_text(bad_line)
                 out = self.rejected(script, *common_args, env=env)
@@ -354,6 +389,8 @@ class SmokeTests(unittest.TestCase):
             work = Path(root).resolve()
             poison_line_file = work / "poison_line.txt"
             poison_line_file.write_text(
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
             )
             # Create a real executable named `llama-cli` (Linux comm == "llama-cli")
@@ -368,6 +405,7 @@ class SmokeTests(unittest.TestCase):
             script, model, _, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
             common_args = (
                 "--allow-skip-g7a",
+                "--allow-partial",
                 "--skip-deb-lifecycle",
                 "--poison-mib", "1024",
                 "--model-hybrid", str(model),
@@ -882,7 +920,7 @@ class SmokeTests(unittest.TestCase):
             return src[i:src.index(end, i)]
 
         cleanup = seg("cleanup_on_exit() {", "\nSMOKE_PROC_REGEX=")
-        install = seg("    # Refuse to overwrite or later purge", "    run_four_suite_zero_env_gate\nelif")
+        install = seg("    # Refuse to overwrite, displace, or remove", "    run_four_suite_zero_env_gate\nelif")
         purge = seg('if [[ "${INSTALLED_DEBS}" -eq 1 && "${PRE_EXISTING_PKG:-0}" == "0" ]]; then',
                     "\n# Final hardware, dmesg")
 
@@ -895,7 +933,11 @@ wd=$1
 PRE_EXISTING_PKG=$2
 PRE_EXISTING_PKG_VER=old
 MODE=$3
+LEGACY_CONFLICT=${4:-}
 PKG_DEB=fixture
+DEB_CONFLICTS="cv84x6-gguf-jit-omni, cv84x6-llama-cpp, libggml-cv84x6"
+DEB_REPLACES="cv84x6-gguf-jit-omni, cv84x6-llama-cpp, libggml-cv84x6"
+DEB_BREAKS="cv84x6-gguf-jit-omni, cv84x6-llama-cpp, libggml-cv84x6"
 INSTALLED_DEBS=0
 RUN_SUCCEEDED=0
 PURGED_OK=0
@@ -904,12 +946,24 @@ CHILD_PIDS=()
 GATES=()
 state=absent
 if [[ "$PRE_EXISTING_PKG" == 1 ]]; then state=old; fi
+dpkg-query() {
+    if [[ -n "$LEGACY_CONFLICT" && "$3" == "$LEGACY_CONFLICT" ]]; then
+        if [[ "$2" == *Version* ]]; then echo "1.0.0"; else echo "install ok installed"; fi
+        return 0
+    fi
+    [[ "$3" == cv84x6-gguf-jit ]] || return 1
+    case "$state" in
+        absent) return 1;;
+        unconfigured) echo "install ok unpacked";;
+        old|new) if [[ "$2" == *Version* ]]; then echo "$state"; else echo "install ok installed"; fi;;
+    esac
+}
 emit_reports() { echo "emit=$1 state=$state"; }
 record_gate() { echo "regular-gate=$4 state=$state"; }
 fail() { echo "failure $*" >&2; exit 2; }
 run_sudo() {
     case "$*" in
-        *"apt-get install"*) state=new; if [[ "$MODE" == partial ]]; then state=unconfigured; return 100; fi;;
+        *"apt-get install --no-remove"*) state=new; if [[ "$MODE" == partial ]]; then state=unconfigured; return 100; fi;;
         *"apt-get purge"*) state=absent;;
         *) exit 70;;
     esac
@@ -937,6 +991,18 @@ run_sudo() {
                 self.assertEqual(proc.returncode, exp_rc, (pre, mode, proc.stdout, proc.stderr))
                 self.assertIn(f"state={exp_state}", proc.stdout, (pre, mode, proc.stdout, proc.stderr))
 
+        # Pre-existing legacy split packages must be blocked with rc=2 before apt-get runs.
+        for legacy_pkg in ("cv84x6-gguf-jit-omni", "cv84x6-llama-cpp", "libggml-cv84x6"):
+            with tempfile.TemporaryDirectory(dir=".") as tmp:
+                wd = str(Path(tmp).resolve())
+                proc = subprocess.run(
+                    ["bash", "-c", code, "fixture", wd, "0", "success", legacy_pkg],
+                    cwd=wd, env={"PATH": "/usr/bin:/bin"}, text=True, capture_output=True, check=False,
+                )
+                self.assertEqual(proc.returncode, 2, (legacy_pkg, proc.stdout, proc.stderr))
+                self.assertIn("state=absent", proc.stdout, (legacy_pkg, proc.stdout, proc.stderr))
+                self.assertIn(legacy_pkg, proc.stderr)
+
     def test_unreadable_dmesg_marked_unverified_and_fails(self):
         stats_line = (
             "[cv84x6-ggml-stats] graphs=1 llm_fused=1 mtp_fused=0 vit_fused=0 "
@@ -946,6 +1012,8 @@ run_sudo() {
             work = Path(root).resolve()
             poison_line_file = work / "poison.txt"
             poison_line_file.write_text(
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
                 "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
             )
             script, model, fake_bin, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
@@ -955,11 +1023,224 @@ run_sudo() {
             dmesg_bin.chmod(0o700)
 
             out = self.rejected(
-                script, "--allow-skip-g7a", "--skip-deb-lifecycle",
+                script, "--allow-skip-g7a", "--allow-partial", "--skip-deb-lifecycle",
                 "--poison-mib", "1024", "--model-hybrid", str(model), "--work-dir", str(work),
                 env=env,
             )
             self.assertIn("dmesg_new_errs  = UNVERIFIED", out)
+
+    def test_r3_bench_depth_coverage_discovery_ocr_aligned_and_omni_contracts(self):
+        # 1. B6: strict d=0 vs d=1024 bench parsing + required non-empty Whisper/Omni metrics + workflow G7-A guard
+        py_bench = self._extract_heredoc("PY_LLM_BENCH")
+        py_cov = self._extract_heredoc("PY_COV")
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+            d0 = w / "d0.log"
+            d1 = w / "d1024.log"
+            t_d0 = "| tiny | CV84X6 | pp512 | 118.79 ± 0.00 |\n| tiny | CV84X6 | tg128 | 10.50 ± 0.00 |\n"
+            t_d1024 = "| tiny | CV84X6 | pp512 @ d1024 | 114.13 ± 0.00 |\n| tiny | CV84X6 | tg128 @ d1024 | 15.43 ± 0.00 |\n"
+            t_d64 = "| tiny | CV84X6 | pp512 @ d64 | 118.79 ± 0.00 |\n| tiny | CV84X6 | tg128 @ d64 | 10.50 ± 0.00 |\n"
+            d0.write_text(t_d0)
+            d1.write_text(t_d1024)
+            r_ok = subprocess.run([sys.executable, "-c", py_bench, str(d0), str(d1), "0"],
+                                  capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertAlmostEqual(json.loads(r_ok.stdout)["d1024_tg128"], 15.43)
+            for bad_d1 in (t_d0, t_d64, t_d1024.splitlines()[0]):
+                d1.write_text(bad_d1)
+                r_bad = subprocess.run([sys.executable, "-c", py_bench, str(d0), str(d1), "0"],
+                                       capture_output=True, text=True, timeout=15, check=False)
+                self.assertNotEqual(r_bad.returncode, 0, bad_d1)
+
+            ids = (
+                "g7a_silicon_fuzz suite_zero_env llm_bench_poison embed_vector rerank_scoring "
+                "ocr_paddleocr_vl whisper_asr sd_diffusion omni_duplex_tts cleanup_readback"
+            ).split()
+            for tag in ("empty-omni", "no-whisper-metrics"):
+                rows = {i: {"id": i, "status": "PASS", "metrics": {}} for i in ids}
+                rows["whisper_asr"]["metrics"] = {"grade": "speech_keyword_verified"}
+                rows["omni_duplex_tts"]["metrics"] = {
+                    "vision_540x960_slices_logged": 2,
+                    "vision_turn_whole_graph_fallback": 0,
+                }
+                if tag == "empty-omni":
+                    rows["omni_duplex_tts"]["metrics"].clear()
+                else:
+                    del rows["whisper_asr"]["metrics"]
+                ev = w / f"{tag}.jsonl"
+                ev.write_text("".join(json.dumps(r) + "\n" for r in rows.values()))
+                r_cov = subprocess.run([sys.executable, "-c", py_cov, str(ev), "1", "0"],
+                                       capture_output=True, text=True, timeout=15, check=False)
+                self.assertNotEqual(r_cov.returncode, 0, tag)
+
+            wf_src = (SMOKE.parents[1] / ".github" / "workflows" / "release-gate.yml").read_text(encoding="utf-8")
+            self.assertNotIn("ARGS+=(--allow-skip-g7a)", wf_src)
+
+        # 2. M2: explicit reservation by (st_dev, st_ino), hardlink dedup, architecture precedence, unpaired OCR
+        src = SMOKE.read_text(encoding="utf-8")
+        fn = src[src.index("auto_discover_models() {"):src.index("# Dry-Run Mode (Hardware-Free CI")]
+        names = "MODEL_LLM MODEL_EMBED MODEL_RERANK MODEL_OCR MMPROJ_OCR MODEL_WHISPER MODEL_SD MODEL_OMNI_DIR".split()
+        probe = 'set -euo pipefail\nfail(){ echo "$*" >&2; exit 1; }\n' + fn + "\nauto_discover_models\n" + "\n".join(
+            f'echo "{k}=${k}"' for k in names
+        )
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+
+            def run_disc(mdir, **pre):
+                env = dict(PATH=os.environ["PATH"], DRY_RUN="0", MODEL_DIR=str(mdir), **dict.fromkeys(names, ""))
+                env.update({k: str(v) for k, v in pre.items()})
+                r = subprocess.run(["bash", "-c", probe], capture_output=True, text=True, env=env, timeout=15, check=False)
+                parsed = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+                return r.returncode, parsed, r.stderr
+
+            # Known non-OCR arch named paddleocr.gguf must NOT become OCR
+            dq = w / "qwen2vl"
+            dq.mkdir()
+            self._write_minimal_gguf(dq / "paddleocr.gguf", "qwen2vl")
+            self._write_minimal_gguf(dq / "mmproj.gguf", "clip")
+            rc_q, out_q, _ = run_disc(dq)
+            self.assertEqual(rc_q, 0)
+            self.assertEqual(out_q["MODEL_OCR"], "")
+
+            dw = w / "whisper"
+            dw.mkdir()
+            self._write_minimal_gguf(dw / "paddleocr.gguf", "whisper")
+            self._write_minimal_gguf(dw / "mmproj.gguf", "clip")
+            rc_w, out_w, _ = run_disc(dw)
+            self.assertEqual(rc_w, 0)
+            self.assertEqual(out_w["MODEL_OCR"], "")
+            self.assertTrue(out_w["MODEL_WHISPER"].endswith("paddleocr.gguf"))
+
+            # Explicit MODEL_EMBED and hardlink alias must not also be selected as MODEL_LLM
+            dd = w / "dense"
+            dd.mkdir()
+            m = dd / "dense.gguf"
+            self._write_minimal_gguf(m, "llama")
+            rc_e, out_e, _ = run_disc(dd, MODEL_EMBED=m)
+            self.assertEqual(rc_e, 0)
+            self.assertEqual(out_e["MODEL_LLM"], "")
+
+            alias = dd / "alias-embed.gguf"
+            alias.hardlink_to(m)
+            rc_h, out_h, _ = run_disc(dd)
+            self.assertEqual(rc_h, 0)
+            self.assertTrue(out_h["MODEL_EMBED"].endswith("alias-embed.gguf"))
+            self.assertEqual(out_h["MODEL_LLM"], "")
+            alias.unlink()
+
+            # Dense llama renamed sd1.5.gguf must follow parsed architecture -> LLM (not SD)
+            m_sd = dd / "sd1.5.gguf"
+            m.rename(m_sd)
+            rc_r, out_r, _ = run_disc(dd)
+            self.assertEqual(rc_r, 0)
+            self.assertEqual(out_r["MODEL_SD"], "")
+            self.assertTrue(out_r["MODEL_LLM"].endswith("sd1.5.gguf"))
+
+            # Unpaired paddleocr arch renamed reader.gguf must NEVER become LLM and must warn missing mmproj
+            do = w / "unpaired_ocr"
+            do.mkdir()
+            self._write_minimal_gguf(do / "reader.gguf", "paddleocr")
+            rc_o, out_o, err_o = run_disc(do)
+            self.assertEqual(rc_o, 0)
+            self.assertEqual(out_o["MODEL_LLM"], "")
+            self.assertEqual(out_o["MODEL_OCR"], "")
+            self.assertIn("missing mmproj", err_o)
+
+        # 3. M3: LaTeX aligned OCR formula normalization
+        py_ocr = self._extract_heredoc("PY_OCR")
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+            err = w / "ocr.err"
+            err.write_text("")
+            out = w / "ocr.out"
+            for ok_formula in (
+                r"\[\begin{aligned}A+B&=C\\E&=MC2\end{aligned}\]",
+                r"\begin{align*}A + B &= C\end{align*}",
+                "A+B=C",
+            ):
+                out.write_text(ok_formula + "\n")
+                r = subprocess.run([sys.executable, "-c", py_ocr, "formula", str(out), str(err), "0"],
+                                   capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(r.returncode, 0, (ok_formula, r.stdout, r.stderr))
+            for bad_formula in (r"\[x=y\]", "ERROR - no result"):
+                out.write_text(bad_formula + "\n")
+                r = subprocess.run([sys.executable, "-c", py_ocr, "formula", str(out), str(err), "0"],
+                                   capture_output=True, text=True, timeout=15, check=False)
+                self.assertNotEqual(r.returncode, 0, bad_formula)
+
+        # 4. M4: Omni upstream multi-slice log formats + delayed historical audio in 1 Hz duplex
+        vision_block = src.split("# 3. 540x960 Multi-Slice Vision Gate", 1)[1]
+        vision_block = vision_block[vision_block.index("log_pos_before_ms = "):vision_block.index("\nPY_OMNI\n")]
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+            log = w / "omni.log"
+            img = w / "img.png"
+            img.write_bytes(b"PNG")
+            for n in (2, 4):
+                zero = "[cv84x6-ggml-turn] graph=7 llm_fused=0 vit_fused=1 fallback=0 cpu_fallback_ops=0\n"
+                batch = f"encode: {n} slices batch-encoded in 8.00 ms\nencode: image encoded in 8.00 ms by vision ({n + 1} chunks, {(n + 1) * 64} total tokens, grid: 1x{n})\n"
+                serial = f"encode: {n} slice(s) encoded serially in 8.00 ms\n"
+                dbg = "".join(f"slice_image: slice {i}: x=0, y={i * 14}, size=14x14\n" for i in range(n))
+                for delta in (batch + zero, serial + zero, dbg + batch + zero):
+                    log.write_text("warmup\n")
+                    class _FV:
+                        def __init__(self, *a, **kw): pass
+                        def send_json(self, obj):
+                            if obj["type"] == "session.init":
+                                self.ev = {"type": "session.created", "session_id": "s"}
+                            else:
+                                with log.open("a") as fh:
+                                    fh.write(delta)
+                                self.ev = {"type": "response.done", "text": "image"}
+                        def recv_json(self, timeout): return self.ev
+                        def close(self): pass
+                    import contextlib, io
+                    ns = dict(os=os, base64=base64, json=json, sys=sys, re=re, srv_log_path=str(log),
+                              SimpleWS=_FV, port=0, close_session=lambda _: None, duplex_case_dir="",
+                              fallback_img=str(img), simplex_wav_info={"peak": 0.2},
+                              unit_wall_ms=[10] * 6, unit_intervals_s=[1] * 5, unit5_ms=10, unit5_max_ms=880)
+                    buf = io.StringIO()
+                    with contextlib.redirect_stdout(buf):
+                        exec(vision_block, ns)  # noqa: S102
+                    mo = json.loads(buf.getvalue())
+                    self.assertEqual(mo["vision_540x960_slices_logged"], n)
+                    self.assertEqual(mo["vision_turn_whole_graph_fallback"], 0)
+
+        duplex_block = src[src.index("duplex_case_dir = "):src.index("# 3. 540x960 Multi-Slice Vision Gate")]
+        pcm = base64.b64encode(struct.pack("<4800f", *([0.125, -0.125] * 2400))).decode()
+        for mode, expect_ok in (("lag", True), ("lag_unknown", False), ("old_done", False)):
+            class _LagClk:
+                t = 0.0
+                def __init__(self): self.sent = []; self.echoed = False
+                def monotonic(self): return self.t
+                def sleep(self, dt): self.t += dt
+                def event(self):
+                    self.t += 0.01
+                    if len(self.sent) == 1:
+                        return {"type": "response.done", "input_id": self.sent[0], "text": "Hello"}
+                    if len(self.sent) == 2 and not self.echoed:
+                        self.echoed = True
+                        if mode == "old_done":
+                            return {"type": "response.done", "input_id": self.sent[0]}
+                        return {
+                            "type": "response.output.delta", "kind": "audio",
+                            "input_id": self.sent[0] if mode == "lag" else "unknown", "audio": pcm,
+                        }
+                    return {"type": "response.output.delta", "kind": "listen", "input_id": self.sent[-1]}
+            clk = _LagClk()
+            class _LagWS:
+                def send_json(self, d): clk.sent.append(d["input"]["input_id"])
+                def recv_json(self, timeout): return clk.event()
+                def close(self): pass
+            ns = dict(os=os, sys=sys, base64=base64, sid="mock", assets_dir="", time=clk, ws=_LagWS(),
+                      fallback_wav="", fallback_img=os.devnull, wav_to_f32_b64=lambda _: pcm,
+                      close_session=lambda _: None, unit5_max_ms=880.0)
+            if expect_ok:
+                exec(duplex_block, ns)  # noqa: S102
+                self.assertEqual(ns["unit5_ms"], 10.0)
+            else:
+                with self.assertRaises(SystemExit):
+                    exec(duplex_block, ns)  # noqa: S102
 
 
 if __name__ == "__main__":

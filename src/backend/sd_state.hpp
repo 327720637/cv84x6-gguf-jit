@@ -3,6 +3,7 @@
 #include "sd.hpp"
 #include "sd_plan.hpp"
 #ifdef CV84X6_ENABLE_BMLIB
+#include "buffer.hpp"
 #include "context.hpp"
 #endif
 
@@ -44,12 +45,34 @@ inline uint32_t align_up_u32(uint32_t v, uint32_t a) noexcept {
 
 inline bool is_static_weight_tensor(const ggml_tensor* t) noexcept {
     if (!t) return false;
-    const ggml_tensor* base = t;
-    while (base->view_src) base = base->view_src;
-    return base->op == GGML_OP_NONE && base->buffer != nullptr &&
-           (base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            (base->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY &&
-             !ggml_backend_buffer_is_host(base->buffer)));
+    const ggml_tensor* cur = t;
+    while (cur) {
+        if (cur->op != GGML_OP_NONE &&
+            cur->op != GGML_OP_VIEW &&
+            cur->op != GGML_OP_RESHAPE &&
+            cur->op != GGML_OP_PERMUTE &&
+            cur->op != GGML_OP_TRANSPOSE) {
+            return false;
+        }
+        if (!cur->view_src) break;
+        cur = cur->view_src;
+    }
+    return cur && cur->op == GGML_OP_NONE && cur->buffer != nullptr &&
+           (cur->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+            (cur->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY &&
+             !ggml_backend_buffer_is_host(cur->buffer)));
+}
+
+inline uint64_t sd_buffer_version_key(ggml_backend_buffer_t buf) noexcept {
+    if (!buf || ggml_backend_buffer_is_host(buf)) return 0ULL;
+    if (auto* bctx = find_buffer(buf)) {
+        uint64_t x = bctx->buffer_id ^
+                     ((bctx->write_epoch.load(std::memory_order_acquire) + 0x9e3779b97f4a7c15ULL) * 0xbf58476d1ce4e5b9ULL);
+        x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+        return x ^ (x >> 31);
+    }
+    return 0ULL;
 }
 #endif
 
@@ -214,6 +237,11 @@ struct SdRuntimeState {
     void insert_cached_weight(uint64_t key, std::shared_ptr<IonBuffer> ion, uint64_t arena_off,
                               ggml_backend_buffer_t owner_buf, uint32_t oc_pad, uint32_t k_pad,
                               uint64_t bytes, uint64_t max_budget_bytes = kMaxSdWeightBytes);
+    // Allocate a non-cached transient weight ION buffer kept alive until the next NPU sync
+    // (used for computed / COMPUTE-buffer / mutable weights that must never reuse stale packs).
+    std::shared_ptr<IonBuffer> alloc_transient_weight(BareRuntime& rt, size_t payload_bytes, bool mmap);
+    bool has_transient_weights();
+    void clear_transient_weights();
     CachedWeight get_or_pack_conv_weight(BareRuntime& rt, const ggml_tensor* w, uint32_t IC,
                                          uint32_t OC, uint32_t KH, uint32_t KW, bool mmap,
                                          uint32_t& out_oc_pad, uint32_t& out_k_pad);
@@ -301,6 +329,7 @@ private:
     std::unordered_map<uint64_t, KvMirrorEntry> kv_mirror_cache;
     std::deque<uint64_t> weight_lru;
     std::unordered_map<ggml_backend_buffer_t, std::vector<WeightArena>> weight_arenas;
+    std::vector<std::shared_ptr<IonBuffer>> transient_weights;
     uint64_t weight_cache_bytes = 0;
 
     std::unordered_map<uint64_t, uint64_t> static_f32_cache;

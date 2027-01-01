@@ -330,7 +330,7 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
         }
 #endif
     }
-    ctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
+    ctx->write_epoch.fetch_add(1, std::memory_order_release);
     ctx->clear_epoch.fetch_add(1);
 }
 
@@ -338,7 +338,7 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
                               size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
-    ctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
+    ctx->write_epoch.fetch_add(1, std::memory_order_release);
     if (ctx->multi) {
         if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ctx->multi->registered.empty()) {
             materialize_virtual_single_backing(ctx);
@@ -909,7 +909,7 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
         sd_exec::on_buffer_freed(dst->buffer);
         audio_npu_on_buffer_freed(dst->buffer);
     }
-    dctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
+    dctx->write_epoch.fetch_add(1, std::memory_order_release);
     if (cross_dev) {
         static DeviceLink g_cross_dev_link;
         g_cross_dev_link.set_force_host_xfer(force_host_xfer_env());
@@ -1071,7 +1071,7 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     std::lock_guard<std::mutex> lk(ctx->mu);
     ctx->host_shadows.clear();
 #endif
-    ctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
+    ctx->write_epoch.fetch_add(1, std::memory_order_release);
     ctx->clear_epoch.fetch_add(1);
 }
 

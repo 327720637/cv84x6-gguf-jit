@@ -794,6 +794,10 @@ ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cg
     ++ctx.stats.graph_calls;
     const int n_nodes = cgraph ? ggml_graph_n_nodes(cgraph) : 0;
     if (n_nodes == 0) return GGML_STATUS_SUCCESS;
+    const uint64_t fb_before = ctx.stats.fallback_graph_calls;
+    const uint64_t cpu_fb_before = ctx.stats.cpu_fallback_ops;
+    const uint64_t llm_before = ctx.stats.llm_fused_calls;
+    const uint64_t vit_before = ctx.stats.vit_fused_calls;
     const ggml_status status = GraphDispatch{ctx, cgraph, n_nodes}.run();
     // Bump write_epoch on every BufferContext written by an executed non-view op
     // so cached weight slabs / lookup tables immediately observe in-graph writes
@@ -837,6 +841,17 @@ ggml_status cv84x6_backend_graph_compute(ggml_backend_t backend, ggml_cgraph* cg
         }
         mark_buf(nd->buffer);
         if (nd->view_src) mark_buf(nd->view_src->buffer);
+    }
+    if (ctx.per_graph_stats) {
+        std::fprintf(stderr,
+                     "[cv84x6-ggml-turn] graph=%llu llm_fused=%llu vit_fused=%llu "
+                     "fallback=%llu cpu_fallback_ops=%llu\n",
+                     static_cast<unsigned long long>(ctx.stats.graph_calls),
+                     static_cast<unsigned long long>(ctx.stats.llm_fused_calls - llm_before),
+                     static_cast<unsigned long long>(ctx.stats.vit_fused_calls - vit_before),
+                     static_cast<unsigned long long>(ctx.stats.fallback_graph_calls - fb_before),
+                     static_cast<unsigned long long>(ctx.stats.cpu_fallback_ops - cpu_fb_before));
+        std::fflush(stderr);
     }
     return status;
 } catch (const std::exception& e) {

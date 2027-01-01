@@ -1812,8 +1812,17 @@ TEST_CASE(streaming_codec_weight_switch_reload_and_shifted_state_view) {
             ggml_tensor* v = mm(wv, ln);
             ggml_tensor* kc = ggml_concat(ctx, ki, k, 1);
             ggml_tensor* vc = ggml_concat(ctx, vi, v, 1);
+            auto interior = [&](ggml_tensor* a, int nh, int ns, int first) {
+                ggml_tensor* v0 = ggml_reshape_4d(ctx, a, first, 8, D / (8 * first), nh * ns);
+                ggml_tensor* v1 = ggml_cont(ctx, ggml_permute(ctx, v0, 0, 2, 1, 3));
+                return ggml_reshape_3d(ctx, v1, D, nh, ns);
+            };
+            ggml_tensor* qa = (mode == "2qinner") ? interior(q, N, S, 2) : q;
+            ggml_tensor* ka = (mode == "2kinner") ? interior(kc, K, P + S, 2) : kc;
+            ggml_tensor* va = (mode == "2vinner") ? interior(vc, K, P + S, 2)
+                                                  : ((mode == "2vcontrol") ? interior(vc, K, P + S, 1) : vc);
             auto f16 = [&](ggml_tensor* t) { return perm(ggml_cast(ctx, ggml_reshape_3d(ctx, t, D, K, P + S), GGML_TYPE_F16)); };
-            ggml_tensor* fa = ggml_flash_attn_ext(ctx, perm(q), f16(kc), f16(vc), mask, 1.0f / std::sqrt(static_cast<float>(D)), 0, 0);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, perm(qa), f16(ka), f16(va), mask, 1.0f / std::sqrt(static_cast<float>(D)), 0, 0);
             ggml_tensor* mid = ggml_add(ctx, sc, mm(wo, rs(fa, H, S)));
             n = rn(mid, n2);
             ggml_tensor* out = ggml_add(ctx, mid, mm(down, ggml_swiglu_split(ctx, mm(gate, n), mm(up, n))));
@@ -2039,8 +2048,17 @@ TEST_CASE(streaming_encoder_weight_switch_shifted_view_and_left_pad) {
             ggml_tensor* v = mm(wv, ln);
             ggml_tensor* kc = ggml_concat(ctx, ki, k, 1);
             ggml_tensor* vc = ggml_concat(ctx, vi, v, 1);
+            auto interior = [&](ggml_tensor* a, int nh, int ns, int first) {
+                ggml_tensor* v0 = ggml_reshape_4d(ctx, a, first, 8, D / (8 * first), nh * ns);
+                ggml_tensor* v1 = ggml_cont(ctx, ggml_permute(ctx, v0, 0, 2, 1, 3));
+                return ggml_reshape_3d(ctx, v1, D, nh, ns);
+            };
+            ggml_tensor* qa = (mode == "2qinner") ? interior(q, N, S, 2) : q;
+            ggml_tensor* ka = (mode == "2kinner") ? interior(kc, K, P + S, 2) : kc;
+            ggml_tensor* va = (mode == "2vinner") ? interior(vc, K, P + S, 2)
+                                                  : ((mode == "2vcontrol") ? interior(vc, K, P + S, 1) : vc);
             auto f16 = [&](ggml_tensor* t) { return perm(ggml_cast(ctx, ggml_reshape_3d(ctx, t, D, K, P + S), GGML_TYPE_F16)); };
-            ggml_tensor* fa = ggml_flash_attn_ext(ctx, perm(q), f16(kc), f16(vc), mask, 1.0f / std::sqrt(static_cast<float>(D)), 0, 0);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, perm(qa), f16(ka), f16(va), mask, 1.0f / std::sqrt(static_cast<float>(D)), 0, 0);
             ggml_tensor* mid = ggml_add(ctx, sc, mm(wo, rs(fa, H, S)));
             n = rn(mid, n2);
             ggml_tensor* out = ggml_add(ctx, mid, mm(down, ggml_swiglu_split(ctx, mm(gate, n), mm(up, n))));
@@ -2279,9 +2297,18 @@ TEST_CASE(audio_depthformer_layout_guards_upstream_arange_and_inplace) {
                 ggml_tensor* x = rn(ggml_reshape_3d(ctx, mm(w, ln), D, nh, C), nw);
                 return ggml_rope_ext(ctx, x, pos, nullptr, D, GGML_ROPE_TYPE_NEOX, 512, 10000, 1, 0, 1, 32, 1);
             };
+            auto reorder = [&](ggml_tensor* x, int nh, int first) {
+                ggml_tensor* y = ggml_reshape_4d(ctx, x, first, 8, D / (8 * first), nh * C);
+                ggml_tensor* z = ggml_cont(ctx, ggml_permute(ctx, y, 0, 2, 1, 3));
+                return ggml_reshape_3d(ctx, z, D, nh, C);
+            };
             ggml_tensor* q = qp(wq, qn, N);
             ggml_tensor* k = qp(wk, kn, K);
             ggml_tensor* v = ggml_reshape_3d(ctx, mm(wv, ln), D, K, C);
+            if (mode == "q_inner") q = reorder(q, N, 2);
+            if (mode == "k_inner") k = reorder(k, K, 2);
+            if (mode == "v_inner") v = reorder(v, K, 2);
+            if (mode == "v_control") v = reorder(v, K, 1);
             ggml_tensor* qa = (mode == "q_axes") ? q : perm(q);
             ggml_tensor* ka = (mode == "k_axes") ? ggml_reshape_3d(ctx, ggml_cast(ctx, k, GGML_TYPE_F16), D, C, K)
                                                  : perm(ggml_cast(ctx, k, GGML_TYPE_F16));
@@ -2333,7 +2360,8 @@ TEST_CASE(audio_depthformer_layout_guards_upstream_arange_and_inplace) {
     };
 
     const std::vector<std::string> modes = {
-        "base", "upstream", "broadcast", "inv_axis", "q_axes", "k_axes", "v_axes", "norm_axis", "inplace_neg"
+        "base", "upstream", "broadcast", "inv_axis", "q_axes", "k_axes", "v_axes",
+        "q_inner", "k_inner", "v_inner", "v_control", "norm_axis", "inplace_neg"
     };
     auto cpu_res = run_depth_suite(false, modes);
     auto npu_res = run_depth_suite(true, modes);
@@ -2466,8 +2494,17 @@ TEST_CASE(audio_codec_repeat_axis_bcx_stride_and_inplace) {
             ggml_tensor* v = mm(wv, ln);
             ggml_tensor* kc = ggml_concat(ctx, ki, k, 1);
             ggml_tensor* vc = ggml_concat(ctx, vi, v, 1);
+            auto interior = [&](ggml_tensor* a, int nh, int ns, int first) {
+                ggml_tensor* v0 = ggml_reshape_4d(ctx, a, first, 8, D / (8 * first), nh * ns);
+                ggml_tensor* v1 = ggml_cont(ctx, ggml_permute(ctx, v0, 0, 2, 1, 3));
+                return ggml_reshape_3d(ctx, v1, D, nh, ns);
+            };
+            ggml_tensor* qa = (mode == "2qinner") ? interior(q, N, S, 2) : q;
+            ggml_tensor* ka = (mode == "2kinner") ? interior(kc, K, P + S, 2) : kc;
+            ggml_tensor* va = (mode == "2vinner") ? interior(vc, K, P + S, 2)
+                                                  : ((mode == "2vcontrol") ? interior(vc, K, P + S, 1) : vc);
             auto f16 = [&](ggml_tensor* t) { return perm(ggml_cast(ctx, ggml_reshape_3d(ctx, t, D, K, P + S), GGML_TYPE_F16)); };
-            ggml_tensor* fa = ggml_flash_attn_ext(ctx, perm(q), f16(kc), f16(vc), mask, 1.0f / std::sqrt(static_cast<float>(D)), 0, 0);
+            ggml_tensor* fa = ggml_flash_attn_ext(ctx, perm(qa), f16(ka), f16(va), mask, 1.0f / std::sqrt(static_cast<float>(D)), 0, 0);
             ggml_tensor* mid = ggml_add(ctx, sc, mm(wo, rs(fa, H, S)));
             n = rn(mid, n2);
             ggml_tensor* out = ggml_add(ctx, mid, mm(down, ggml_swiglu_split(ctx, mm(gate, n), mm(up, n))));
@@ -2521,7 +2558,9 @@ TEST_CASE(audio_codec_repeat_axis_bcx_stride_and_inplace) {
         return outs;
     };
 
-    const std::vector<std::string> modes = {"2", "2time", "2stride", "inplace_neg"};
+    const std::vector<std::string> modes = {
+        "2", "2time", "2stride", "2qinner", "2kinner", "2vinner", "2vcontrol", "inplace_neg"
+    };
     auto cpu_res = run_codec_suite(false, modes);
     auto npu_res = run_codec_suite(true, modes);
     for (size_t i = 0; i < modes.size(); ++i) {

@@ -39,6 +39,7 @@ BackendContext::BackendContext(DeviceContext& device) : dev_ctx(&device) {
     opt_interlayer_fusion = !env_flag("CV84X6_NO_INTERLAYER_FUSION");
     debug = env_flag("CV84X6_GGML_DEBUG");
     print_stats = env_flag("CV84X6_GGML_STATS");
+    per_graph_stats = env_flag("CV84X6_GGML_PER_GRAPH_STATS");
     profile = env_flag("CV84X6_GGML_PROFILE");
     if (profile) upload_profile.enabled = true;
 }
