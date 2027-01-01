@@ -163,11 +163,28 @@ void ResidentBf16Pool::compute_liveness(const std::vector<int>& owner,
         use_cnt[t]++;
         auto& lu = last_use_[t];
         if (u > lu) lu = u;
+        const ggml_tensor* anc = t->view_src;
+        if (!anc && t->op == GGML_OP_CONT && t->src[0] && ggml_is_contiguous(t->src[0])) {
+            anc = t->src[0];
+        }
+        int guard = 0;
+        while (anc && guard++ < 64) {
+            auto& alu = last_use_[anc];
+            if (u > alu) alu = u;
+            if (anc->view_src) {
+                anc = anc->view_src;
+            } else if (anc->op == GGML_OP_CONT && anc->src[0] && ggml_is_contiguous(anc->src[0])) {
+                anc = anc->src[0];
+            } else {
+                break;
+            }
+        }
     };
     for (const auto& s : segs) {
         const int u = s.last_node_idx;
         const ggml_tensor* seg_ins[] = {s.input, s.elem_b, s.concat_b, s.lin_residual, s.gres_residual,
-                                        s.adaln_scale, s.adaln_shift, s.gres_gate,
+                                        s.adaln_scale, s.adaln_scale1, s.adaln_shift, s.adaln_shift1,
+                                        s.adaln_mask, s.gres_gate, s.gres_gate1, s.gres_mask,
                                         s.attn_q, s.attn_k, s.attn_v,
                                         s.concat_a_4d.base, s.concat_b_4d.base, s.copy_src_4d.base,
                                         s.conv1d_residual, s.conv1d_res_4d.base};
@@ -295,6 +312,7 @@ uint64_t ResidentBf16Pool::alloc_aux(size_t bytes) {
             st_.ensure_aux_ion(rt_, grow, mmap_);
         }
         aux_cursor_ = 0;
+        aux_f32_cache_.clear();
     }
     const uint64_t off = aux_cursor_;
     aux_cursor_ += aligned;
@@ -701,6 +719,23 @@ bool ResidentBf16Pool::get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint3
     return st_.get_or_stage_pe_persistent(rt_, pe_leaf, tok_off, S, half_d, mmap_, out_cos_dev_addr);
 }
 
+bool ResidentBf16Pool::get_or_stage_f32_aux(const ggml_tensor* t, size_t n_elems, uint64_t& out_dev_addr) {
+    if (!t || n_elems == 0) return false;
+    auto it = aux_f32_cache_.find(t);
+    if (it != aux_f32_cache_.end()) {
+        out_dev_addr = it->second;
+        return true;
+    }
+    prepare_cpu_read(t);
+    auto v = fetch_tensor_as_f32_flat(t);
+    if (v.size() < n_elems) return false;
+    const uint64_t aux_off = alloc_aux(n_elems * sizeof(float));
+    upload_f32_to_ion(st_.aux_ion, aux_off, v.data(), n_elems, mmap_);
+    out_dev_addr = st_.aux_ion.device_addr() + aux_off;
+    aux_f32_cache_[t] = out_dev_addr;
+    return true;
+}
+
 void ResidentBf16Pool::prepare_cpu_read(const ggml_tensor* t) {
     if (!t) return;
     const GgmlRange tr = ggml_range_of(t);
@@ -791,6 +826,7 @@ void ResidentBf16Pool::after_cpu_fallback(const ggml_tensor* node) {
     if (node->op == GGML_OP_RESHAPE || node->op == GGML_OP_VIEW ||
         node->op == GGML_OP_PERMUTE || node->op == GGML_OP_TRANSPOSE) return;
     invalidate_overlapping(ggml_range_of(node), nullptr, node);
+    aux_f32_cache_.clear();
 }
 
 void ResidentBf16Pool::finalize_graph() {

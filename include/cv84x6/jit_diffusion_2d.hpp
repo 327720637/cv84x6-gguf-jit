@@ -63,6 +63,7 @@ struct AdaLnZeroConfig {
     bool has_scale = true;           // Modulate by (1 + scale) (if false, scale=0)
     bool has_shift = true;           // Add shift after scaling
     bool per_token_mod = false;      // False: [1, hidden]; True: [M, hidden]
+    bool dual_mask_mod = false;      // True: per-token masked blend of two 1D vectors: v(t) = v0 + mask[t]*(v1 - v0)
     bool mod_is_fp32 = true;         // True: scale/shift stored as F32; False: BF16
     uint32_t mod_row_stride = 0;     // 0 -> contiguous (hidden); >0 -> element stride per token row (e.g. coeff*hidden)
 
@@ -71,13 +72,17 @@ struct AdaLnZeroConfig {
     uint8_t tag_bias = 9;
     uint8_t tag_mod = 10;            // Dynamic per-step timestep modulation buffer (scale)
     uint8_t tag_shift = 0;           // 0 -> reuse tag_mod; non-zero -> separate resident shift tag
+    uint8_t tag_mask = 0;            // Tag holding [M] F32 mask when dual_mask_mod == true
     uint8_t tag_output = 4;
 
     uint64_t offset_input = 0;       // [M, hidden] BF16
     uint64_t offset_weight = 0;      // [hidden] F32
     uint64_t offset_bias = 0;        // [hidden] F32
-    uint64_t offset_scale = 0;       // [1 or M, hidden] F32 or BF16
-    uint64_t offset_shift = 0;       // [1 or M, hidden] F32 or BF16
+    uint64_t offset_scale = 0;       // [1 or M, hidden] F32 or BF16 (or branch-0 when dual_mask_mod)
+    uint64_t offset_shift = 0;       // [1 or M, hidden] F32 or BF16 (or branch-0 when dual_mask_mod)
+    uint64_t offset_scale1 = 0;      // [1, hidden] F32 or BF16 branch-1 (same tag_mod as offset_scale)
+    uint64_t offset_shift1 = 0;      // [1, hidden] F32 or BF16 branch-1 (same tag_shift as offset_shift)
+    uint64_t offset_mask = 0;        // [M] F32 per-token blend mask when dual_mask_mod == true
     uint64_t offset_output = 0;      // [M, hidden] BF16
 
     PatchRole weight_role = PatchRole::Weight;
@@ -100,17 +105,21 @@ struct GatedResidualConfig {
     uint32_t hidden = 1024;          // Multiple of 16
     bool apply_tanh = false;
     bool per_token_gate = false;     // False: [1, hidden]; True: [M, hidden]
+    bool dual_mask_gate = false;     // True: gate(t) = gate0 + mask[t] * (gate1 - gate0), mask is [M] F32
     bool gate_is_fp32 = true;        // True: gate in F32; False: BF16
     uint32_t gate_row_stride = 0;    // 0 -> contiguous (hidden); >0 -> element stride per token row (e.g. coeff*hidden)
 
     uint8_t tag_residual = 4;
     uint8_t tag_x = 4;
     uint8_t tag_gate = 10;
+    uint8_t tag_mask = 0;            // Tag holding [M] F32 mask when dual_mask_gate == true
     uint8_t tag_output = 4;
 
     uint64_t offset_residual = 0;    // [M, hidden] BF16
     uint64_t offset_x = 0;           // [M, hidden] BF16
-    uint64_t offset_gate = 0;        // [1 or M, hidden] F32 or BF16
+    uint64_t offset_gate = 0;        // [1 or M, hidden] F32 or BF16 (or branch-0 when dual_mask_gate)
+    uint64_t offset_gate1 = 0;       // [1, hidden] F32 or BF16 branch-1 (same tag_gate as offset_gate)
+    uint64_t offset_mask = 0;        // [M] F32 per-token blend mask when dual_mask_gate == true
     uint64_t offset_output = 0;      // [M, hidden] BF16 (may alias residual)
 
     bool emit_end_barrier = true;
@@ -914,6 +923,18 @@ struct AvgPool1dConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
+struct DdrZeroRectConfig {
+    uint32_t rows = 1;
+    uint32_t cols = 1;
+    uint32_t dst_row_stride = 0; // 0 -> cols
+    DmaFormat fmt = DmaFormat::Bf16;
+    uint8_t tag_out = 4;
+    uint64_t offset_out = 0;
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_ddr_zero_rect_4core(MultiCoreCmdBuffer& cmd_buf, const DdrZeroRectConfig& cfg);
 uint32_t emit_pad_reflect_1d_4core(MultiCoreCmdBuffer& cmd_buf, const PadReflect1dConfig& cfg);
 uint32_t emit_avg_pool_1d_4core(MultiCoreCmdBuffer& cmd_buf, const AvgPool1dConfig& cfg);
 struct RelPosBdPrepConfig {

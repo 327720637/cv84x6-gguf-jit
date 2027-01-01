@@ -521,24 +521,78 @@ bool SegmentRun::norm() {
 bool SegmentRun::glu() {
     const uint32_t ffn = static_cast<uint32_t>(seg.output->ne[0]);
     const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.output));
-    if (M == 0 || ffn == 0 || (ffn % 64u) != 0) return false;
+    const bool dual = (seg.glu_up_input != nullptr);
+    if (M == 0 || ffn == 0) return false;
+    if (!dual && (ffn % 64u) != 0) return false;
+    if (dual && (ffn < 16u || ffn > 65500u)) return false;
 
     uint64_t g_off = 0, u_off = 0;
     size_t g_el = 0, u_el = 0;
     if (!pool.ensure_input_bf16(seg.input, g_off, g_el)) return false;
-    const bool dual = (seg.glu_up_input != nullptr);
     if (dual && !pool.ensure_input_bf16(seg.glu_up_input, u_off, u_el)) return false;
     const uint64_t g_base = g_off & ~255ULL, g_rem = g_off & 255ULL;
     const uint64_t u_base = u_off & ~255ULL, u_rem = u_off & 255ULL;
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * ffn);
 
+    const uint32_t ffn_pad = dual ? align_up_u32(ffn, 16u) : ffn;
+    const bool need_pad = dual && (ffn_pad != ffn);
+    const size_t pad_plane_sz = need_pad ? align_up_sz(static_cast<size_t>(M) * ffn_pad * 2u, 256u) : 0u;
+    IonBuffer* sc_pad = need_pad ? &pool.scratch_ion(std::max<size_t>(3u * pad_plane_sz, 4096u)) : nullptr;
+
     uint64_t pk = hash_mix(0x61000023ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | ffn);
     pk = hash_mix(pk, (static_cast<uint64_t>(seg.glu_act) << 4) | (dual ? 1ULL : 0ULL) |
                           (seg.glu_swapped ? 2ULL : 0ULL) | (g_rem << 8) | (u_rem << 16));
+    if (need_pad) pk = hash_mix(pk, (static_cast<uint64_t>(ffn_pad) << 32) ^ pad_plane_sz);
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
-        if (dual) {
+        if (dual && need_pad) {
+            const uint64_t g_sc = 0;
+            const uint64_t u_sc = pad_plane_sz;
+            const uint64_t o_sc = 2u * pad_plane_sz;
+            StridedCopy4dConfig cp;
+            cp.N = 1u; cp.C = 1u; cp.H = M; cp.W = ffn;
+            cp.src_nstride = M * ffn; cp.src_cstride = M * ffn; cp.src_hstride = ffn;
+            cp.dst_nstride = M * ffn_pad; cp.dst_cstride = M * ffn_pad; cp.dst_hstride = ffn_pad;
+            cp.fmt = DmaFormat::Bf16;
+            cp.tag_in = kTagSdIn; cp.offset_in = g_rem;
+            cp.tag_out = kTagSdScratch; cp.offset_out = g_sc;
+            cp.emit_end_barrier = false;
+            emit_strided_copy_4d_4core(cmd, cp);
+
+            DdrZeroRectConfig zc;
+            zc.rows = M; zc.cols = ffn_pad - ffn; zc.dst_row_stride = ffn_pad;
+            zc.fmt = DmaFormat::Bf16;
+            zc.tag_out = kTagSdScratch; zc.offset_out = g_sc + static_cast<uint64_t>(ffn) * 2ULL;
+            zc.emit_end_barrier = false;
+            emit_ddr_zero_rect_4core(cmd, zc);
+
+            cp.tag_in = kTagSdIn2; cp.offset_in = u_rem;
+            cp.offset_out = u_sc;
+            emit_strided_copy_4d_4core(cmd, cp);
+
+            zc.offset_out = u_sc + static_cast<uint64_t>(ffn) * 2ULL;
+            zc.emit_end_barrier = true; zc.barrier_msg_id = 0x18;
+            emit_ddr_zero_rect_4core(cmd, zc);
+
+            SwiGluConfig sg;
+            sg.M = M; sg.ffn_size = ffn_pad; sg.act = seg.glu_act;
+            sg.tag_gate = kTagSdScratch; sg.offset_gate = g_sc;
+            sg.tag_up = kTagSdScratch; sg.offset_up = u_sc;
+            sg.tag_output = kTagSdScratch; sg.offset_output = o_sc;
+            sg.emit_end_barrier = true; sg.barrier_msg_id = 0x19;
+            emit_swiglu_4core(cmd, sg);
+
+            StridedCopy4dConfig unp;
+            unp.N = 1u; unp.C = 1u; unp.H = M; unp.W = ffn;
+            unp.src_nstride = M * ffn_pad; unp.src_cstride = M * ffn_pad; unp.src_hstride = ffn_pad;
+            unp.dst_nstride = M * ffn; unp.dst_cstride = M * ffn; unp.dst_hstride = ffn;
+            unp.fmt = DmaFormat::Bf16;
+            unp.tag_in = kTagSdScratch; unp.offset_in = o_sc;
+            unp.tag_out = kTagSdOut; unp.offset_out = 0ULL;
+            unp.emit_end_barrier = true; unp.barrier_msg_id = 0x1A;
+            emit_strided_copy_4d_4core(cmd, unp);
+        } else if (dual) {
             SwiGluConfig sg;
             sg.M = M; sg.ffn_size = ffn; sg.act = seg.glu_act;
             sg.tag_gate = kTagSdIn; sg.offset_gate = g_rem;
@@ -560,6 +614,7 @@ bool SegmentRun::glu() {
     req.reset_keep_capacity();
     req.inputs.push_back({pool.resident_ion().device_addr() + g_base, make_tagged_addr(kTagSdIn, 0), 0});
     if (dual) req.inputs.push_back({pool.resident_ion().device_addr() + u_base, make_tagged_addr(kTagSdIn2, 0), 0});
+    if (sc_pad) req.inputs.push_back({sc_pad->device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     req.outputs.push_back({pool.resident_ion().device_addr() + out_off, make_tagged_addr(kTagSdOut, 0), 0});
     prog.fill_request(req);
     rt->launch_async(req);
@@ -1591,17 +1646,22 @@ bool SegmentRun::fused_linear_residual() {
     SdRuntimeState::LinearBf16Binding wb_bf16;
     SdRuntimeState::LinearDq2Binding rmeta;
     const bool is_dq2 = bind_dq2_for_sd(st, *rt, mmap, seg.weight, rmeta);
+    bool need_pad_k = false;
     if (!is_dq2) {
         if (seg.weight->type != GGML_TYPE_BF16 && seg.weight->type != GGML_TYPE_F16 &&
             seg.weight->type != GGML_TYPE_F32) {
             return false;
         }
         wb_bf16 = st.bind_or_pack_linear_bf16(*rt, seg.weight, N_out, K, mmap);
-        if (!wb_bf16.valid() || wb_bf16.n_pad != N_out || wb_bf16.k_pad != K) return false;
+        if (!wb_bf16.valid() || wb_bf16.n_pad != N_out) return false;
+        need_pad_k = (wb_bf16.k_pad != K);
+        if (need_pad_k && wb_bf16.k_pad > 65535u) return false;
     }
 
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N_out);
-    IonBuffer* scratch_ptr = is_dq2 ? &pool.scratch_ion(align_up_sz(static_cast<size_t>(M) * N_out * 2u, 256u)) : nullptr;
+    const size_t sc_need = is_dq2 ? align_up_sz(static_cast<size_t>(M) * N_out * 2u, 256u)
+                                  : (need_pad_k ? align_up_sz(static_cast<size_t>(M) * wb_bf16.k_pad * 2u, 256u) : 0u);
+    IonBuffer* scratch_ptr = (sc_need > 0u) ? &pool.scratch_ion(std::max<size_t>(sc_need, 4096u)) : nullptr;
 
     uint64_t bias_dev_addr = 0;
     if (seg.bias) {
@@ -1620,17 +1680,38 @@ bool SegmentRun::fused_linear_residual() {
 
     uint64_t pk = hash_mix(0xF18E0033ULL, topo_hash);
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
-    pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 16) | (seg.bias ? 1ULL : 0ULL) | (is_dq2 ? 2ULL : 0ULL));
+    pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 16) | (seg.bias ? 1ULL : 0ULL) |
+                          (is_dq2 ? 2ULL : 0ULL) | (need_pad_k ? 4ULL : 0ULL));
     pk = hash_mix(pk, (is_dq2 ? ((static_cast<uint64_t>(rmeta.weight_bits) << 48) | (static_cast<uint64_t>(rmeta.group_size) << 36) |
-                                 (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 20)) : 0ULL) |
+                                 (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 20))
+                              : (need_pad_k ? (static_cast<uint64_t>(wb_bf16.k_pad) << 32) : 0ULL)) |
                           (w_rem << 8) | q_rem | (in_rem << 16) | (r_rem << 24));
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (!is_dq2) {
+            if (need_pad_k) {
+                StridedCopy4dConfig cp;
+                cp.N = 1u; cp.C = 1u; cp.H = M; cp.W = K;
+                cp.src_nstride = M * K; cp.src_cstride = M * K; cp.src_hstride = K;
+                cp.dst_nstride = M * wb_bf16.k_pad; cp.dst_cstride = M * wb_bf16.k_pad; cp.dst_hstride = wb_bf16.k_pad;
+                cp.fmt = DmaFormat::Bf16;
+                cp.tag_in = kTagSdIn; cp.offset_in = in_rem;
+                cp.tag_out = kTagSdScratch; cp.offset_out = 0ULL;
+                cp.emit_end_barrier = false;
+                emit_strided_copy_4d_4core(cmd, cp);
+
+                DdrZeroRectConfig zc;
+                zc.rows = M; zc.cols = wb_bf16.k_pad - K; zc.dst_row_stride = wb_bf16.k_pad;
+                zc.fmt = DmaFormat::Bf16;
+                zc.tag_out = kTagSdScratch; zc.offset_out = static_cast<uint64_t>(K) * 2ULL;
+                zc.emit_end_barrier = true; zc.barrier_msg_id = 0x18;
+                emit_ddr_zero_rect_4core(cmd, zc);
+            }
             // Native in-LMEM bias + residual add inside Bf16MatMul! (0 extra DDR pass!)
             Bf16MatMulConfig mm;
-            mm.M = M; mm.K = K; mm.N = N_out;
-            mm.tag_input = kTagSdIn; mm.offset_input = in_rem;
+            mm.M = M; mm.K = wb_bf16.k_pad; mm.N = N_out;
+            mm.tag_input = need_pad_k ? kTagSdScratch : kTagSdIn;
+            mm.offset_input = need_pad_k ? 0ULL : in_rem;
             mm.tag_output = kTagSdOut; mm.offset_output = 0;
             mm.tag_weight = kTagSdWeight; mm.offset_weight = w_rem;
             mm.has_bias = (seg.bias != nullptr);
@@ -1711,16 +1792,21 @@ bool SegmentRun::fused_adaln_linear() {
         if (!wb_bf16.valid() || wb_bf16.n_pad != N_out || wb_bf16.k_pad != K) return false;
     }
 
-    uint64_t sc_res_off = 0, sh_res_off = 0;
-    size_t sc_res_el = 0, sh_res_el = 0;
-    const bool strided_mod = (seg.adaln_mod_row_stride > 0u);
+    uint64_t sc_res_off = 0, sc1_res_off = 0, sh_res_off = 0, sh1_res_off = 0;
+    size_t sc_res_el = 0, sc1_res_el = 0, sh_res_el = 0, sh1_res_el = 0;
+    const bool dual_mask = (seg.adaln_mask != nullptr && seg.adaln_scale1 != nullptr &&
+                            (!seg.adaln_shift || seg.adaln_shift1 != nullptr));
+    const bool strided_mod = (!dual_mask && seg.adaln_mod_row_stride > 0u);
     const bool sc_is_res = strided_mod ? pool.ensure_input_bf16(seg.adaln_scale, sc_res_off, sc_res_el)
                                        : pool.lookup_resident_bf16(seg.adaln_scale, sc_res_off, sc_res_el);
+    const bool sc1_is_res = (!dual_mask) || pool.lookup_resident_bf16(seg.adaln_scale1, sc1_res_off, sc1_res_el);
     const bool sh_is_res = (!seg.adaln_shift) ||
                            (strided_mod ? pool.ensure_input_bf16(seg.adaln_shift, sh_res_off, sh_res_el)
                                         : pool.lookup_resident_bf16(seg.adaln_shift, sh_res_off, sh_res_el));
+    const bool sh1_is_res = (!dual_mask || !seg.adaln_shift) ||
+                            pool.lookup_resident_bf16(seg.adaln_shift1, sh1_res_off, sh1_res_el);
     if (strided_mod && (!sc_is_res || !sh_is_res)) return false;
-    const bool mod_resident = sc_is_res && sh_is_res;
+    const bool mod_resident = sc_is_res && sc1_is_res && sh_is_res && sh1_is_res;
 
     auto& scratch = pool.scratch_ion(align_up_sz(static_cast<size_t>(M) * K * 2u, 256u));
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N_out);
@@ -1732,9 +1818,10 @@ bool SegmentRun::fused_adaln_linear() {
     acfg.has_bias = (!seg.adaln_rms && seg.adaln_norm_b != nullptr);
     acfg.has_scale = true;
     acfg.has_shift = (seg.adaln_shift != nullptr);
-    acfg.per_token_mod = strided_mod || (ggml_nrows(seg.adaln_scale) == M && M > 1u);
+    acfg.per_token_mod = !dual_mask && (strided_mod || (ggml_nrows(seg.adaln_scale) == M && M > 1u));
+    acfg.dual_mask_mod = dual_mask;
     acfg.mod_is_fp32 = !mod_resident;
-    acfg.mod_row_stride = seg.adaln_mod_row_stride;
+    acfg.mod_row_stride = strided_mod ? seg.adaln_mod_row_stride : 0u;
     acfg.tag_input = kTagSdIn; acfg.offset_input = in_rem;
     acfg.tag_output = kTagSdScratch; acfg.offset_output = 0;
     acfg.tag_weight = kTagSdAux; acfg.tag_bias = kTagSdAux;
@@ -1746,24 +1833,34 @@ bool SegmentRun::fused_adaln_linear() {
     uint64_t mod_base = 0, mod_rem = 0, sh_base = 0, sh_rem = 0, aoff = 0, bias_off = 0;
     if (mod_resident) {
         const uint64_t sc_eff = sc_res_off + seg.adaln_scale_elem_off * sizeof(uint16_t);
-        mod_base = sc_eff & ~255ULL; mod_rem = sc_eff & 255ULL;
+        mod_base = dual_mask ? (std::min(sc_eff, sc1_res_off) & ~255ULL) : (sc_eff & ~255ULL);
+        mod_rem = sc_eff - mod_base;
         acfg.offset_scale = mod_rem;
+        if (dual_mask) acfg.offset_scale1 = sc1_res_off - mod_base;
         if (acfg.has_shift) {
             const uint64_t sh_eff = sh_res_off + seg.adaln_shift_elem_off * sizeof(uint16_t);
-            sh_base = sh_eff & ~255ULL; sh_rem = sh_eff & 255ULL;
+            sh_base = dual_mask ? (std::min(sh_eff, sh1_res_off) & ~255ULL) : (sh_eff & ~255ULL);
+            sh_rem = sh_eff - sh_base;
             acfg.offset_shift = sh_rem;
+            if (dual_mask) acfg.offset_shift1 = sh1_res_off - sh_base;
         }
     }
     const size_t mod_elems = acfg.per_token_mod ? (static_cast<size_t>(M) * K) : static_cast<size_t>(K);
     if (!mod_resident) {
         acfg.offset_scale = aoff; aoff += align_up_sz(mod_elems * sizeof(float), 256u);
-        if (acfg.has_shift) { acfg.offset_shift = aoff; aoff += align_up_sz(mod_elems * sizeof(float), 256u); }
+        if (dual_mask) { acfg.offset_scale1 = aoff; aoff += align_up_sz(K * sizeof(float), 256u); }
+        if (acfg.has_shift) {
+            acfg.offset_shift = aoff; aoff += align_up_sz(mod_elems * sizeof(float), 256u);
+            if (dual_mask) { acfg.offset_shift1 = aoff; aoff += align_up_sz(K * sizeof(float), 256u); }
+        }
     }
     if (acfg.has_weight) { acfg.offset_weight = aoff; aoff += align_up_sz(K * sizeof(float), 256u); }
     if (acfg.has_bias) { acfg.offset_bias = aoff; aoff += align_up_sz(K * sizeof(float), 256u); }
     if (seg.bias) { bias_off = aoff; aoff += align_up_sz(N_out * sizeof(float), 256u); }
 
     uint64_t aux_dev_addr = 0;
+    uint64_t mask_dev_addr = 0;
+    bool aux_uses_pool = false;
     if (aoff > 0) {
         bool cached = false;
         if (mod_resident) {
@@ -1783,29 +1880,55 @@ bool SegmentRun::fused_adaln_linear() {
             }
         }
         if (!cached) {
+            aux_uses_pool = true;
+            if (dual_mask) {
+                acfg.tag_mask = kTagSdAux;
+                acfg.offset_mask = aoff;
+                aoff += align_up_sz(static_cast<size_t>(M) * sizeof(float), 256u);
+            }
             const uint64_t aux_base = pool.alloc_aux(static_cast<size_t>(aoff));
             auto& aux_ion = pool.aux_ion();
+            auto fetch_mod = [&](const ggml_tensor* t, bool is_res, uint64_t res_off, size_t n_el) {
+                std::vector<float> v;
+                if (is_res) {
+                    pool.sync_npu(); v.resize(n_el);
+                    download_bf16_from_ion(pool.resident_ion(), res_off, v.data(), n_el, mmap);
+                } else { pool.prepare_cpu_read(t); v = fetch_tensor_as_f32_flat(t); }
+                return v;
+            };
             if (!mod_resident) {
-                std::vector<float> sc_f, sh_f;
-                if (sc_is_res) {
-                    pool.sync_npu(); sc_f.resize(mod_elems);
-                    download_bf16_from_ion(pool.resident_ion(), sc_res_off, sc_f.data(), mod_elems, mmap);
-                } else { pool.prepare_cpu_read(seg.adaln_scale); sc_f = fetch_tensor_as_f32_flat(seg.adaln_scale); }
+                auto sc_f = fetch_mod(seg.adaln_scale, sc_is_res, sc_res_off, mod_elems);
                 stage_f32_to_ion(aux_ion, aux_base + acfg.offset_scale, sc_f.data(), mod_elems, mmap);
+                if (dual_mask) {
+                    auto sc1_f = fetch_mod(seg.adaln_scale1, sc1_is_res, sc1_res_off, K);
+                    stage_f32_to_ion(aux_ion, aux_base + acfg.offset_scale1, sc1_f.data(), K, mmap);
+                }
                 if (acfg.has_shift) {
-                    if (sh_is_res) {
-                        pool.sync_npu(); sh_f.resize(mod_elems);
-                        download_bf16_from_ion(pool.resident_ion(), sh_res_off, sh_f.data(), mod_elems, mmap);
-                    } else { pool.prepare_cpu_read(seg.adaln_shift); sh_f = fetch_tensor_as_f32_flat(seg.adaln_shift); }
+                    auto sh_f = fetch_mod(seg.adaln_shift, sh_is_res, sh_res_off, mod_elems);
                     stage_f32_to_ion(aux_ion, aux_base + acfg.offset_shift, sh_f.data(), mod_elems, mmap);
+                    if (dual_mask) {
+                        auto sh1_f = fetch_mod(seg.adaln_shift1, sh1_is_res, sh1_res_off, K);
+                        stage_f32_to_ion(aux_ion, aux_base + acfg.offset_shift1, sh1_f.data(), K, mmap);
+                    }
                 }
             }
             if (acfg.has_weight) stage_f32_to_ion(aux_ion, aux_base + acfg.offset_weight, fetch_tensor_as_f32_flat(seg.adaln_norm_w).data(), K, mmap);
             if (acfg.has_bias) stage_f32_to_ion(aux_ion, aux_base + acfg.offset_bias, fetch_tensor_as_f32_flat(seg.adaln_norm_b).data(), K, mmap);
             if (seg.bias) stage_f32_to_ion(aux_ion, aux_base + bias_off, fetch_tensor_as_f32_flat(seg.bias).data(), N_out, mmap);
+            if (dual_mask) {
+                pool.prepare_cpu_read(seg.adaln_mask);
+                auto mf = fetch_tensor_as_f32_flat(seg.adaln_mask);
+                if (mf.size() < M) return false;
+                stage_f32_to_ion(aux_ion, aux_base + acfg.offset_mask, mf.data(), M, mmap);
+            }
             if (mmap && aux_ion.is_mapped()) aux_ion.flush(static_cast<size_t>(aux_base), static_cast<size_t>(aoff));
             aux_dev_addr = aux_ion.device_addr() + aux_base;
         }
+    }
+    if (dual_mask && !aux_uses_pool) {
+        if (!pool.get_or_stage_f32_aux(seg.adaln_mask, M, mask_dev_addr)) return false;
+        acfg.tag_mask = kTagSdIn2;
+        acfg.offset_mask = 0;
     }
 
     const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
@@ -1821,12 +1944,18 @@ bool SegmentRun::fused_adaln_linear() {
     pk = hash_mix(pk, (seg.adaln_rms ? 1ULL : 0ULL) | (acfg.has_weight ? 2ULL : 0ULL) |
                           (acfg.has_bias ? 4ULL : 0ULL) | (acfg.has_shift ? 8ULL : 0ULL) |
                           (acfg.per_token_mod ? 16ULL : 0ULL) | (mod_resident ? 32ULL : 0ULL) |
-                          (seg.bias ? 64ULL : 0ULL) | (is_dq2 ? 128ULL : 0ULL));
+                          (seg.bias ? 64ULL : 0ULL) | (is_dq2 ? 128ULL : 0ULL) |
+                          (dual_mask ? 256ULL : 0ULL));
     pk = hash_mix(pk, (is_dq2 ? ((static_cast<uint64_t>(rmeta.weight_bits) << 48) | (static_cast<uint64_t>(rmeta.group_size) << 36) |
                                  (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 20)) : 0ULL) |
-                          w_rem | (q_rem << 8) | (in_rem << 16) | (mod_rem << 24));
-    pk = hash_mix(pk, sh_rem);
+                          w_rem | (q_rem << 8) | (in_rem << 16) | ((mod_rem & 0xFFULL) << 24));
+    pk = hash_mix(pk, sh_rem ^ (bias_off << 16));
     if (acfg.mod_row_stride > 0u) pk = hash_mix(pk, acfg.mod_row_stride);
+    if (dual_mask) {
+        pk = hash_mix(pk, acfg.offset_scale ^ (acfg.offset_scale1 << 1));
+        pk = hash_mix(pk, acfg.offset_shift ^ (acfg.offset_shift1 << 1));
+        pk = hash_mix(pk, (static_cast<uint64_t>(acfg.tag_mask) << 48) ^ acfg.offset_mask);
+    }
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         emit_adaln_zero_4core(cmd, acfg);
@@ -1869,6 +1998,7 @@ bool SegmentRun::fused_adaln_linear() {
     MultiFullnetRequest& req = ctx.launch_req;
     req.reset_keep_capacity();
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
+    if (mask_dev_addr != 0) req.inputs.push_back({mask_dev_addr, make_tagged_addr(kTagSdIn2, 0), 0});
     req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     if (mod_resident) req.inputs.push_back({pool.resident_ion().device_addr() + mod_base, make_tagged_addr(kTagSdIn3, 0), 0});
     if (mod_resident && acfg.has_shift) req.inputs.push_back({pool.resident_ion().device_addr() + sh_base, make_tagged_addr(kTagSdIn4, 0), 0});
@@ -2236,48 +2366,94 @@ bool SegmentRun::fused_linear_gated_res() {
         if (!wb_bf16.valid() || wb_bf16.n_pad != N_out || wb_bf16.k_pad != K) return false;
     }
 
-    uint64_t g_res_off = 0;
-    size_t g_res_el = 0;
-    const bool strided_gate = (seg.gres_gate_row_stride > 0u);
-    const bool gate_resident = strided_gate ? pool.ensure_input_bf16(seg.gres_gate, g_res_off, g_res_el)
-                                            : pool.lookup_resident_bf16(seg.gres_gate, g_res_off, g_res_el);
-    if (strided_gate && !gate_resident) return false;
-    const bool per_tok_gate = strided_gate || (ggml_nrows(seg.gres_gate) == M && M > 1u);
+    uint64_t g_res_off = 0, g1_res_off = 0;
+    size_t g_res_el = 0, g1_res_el = 0;
+    const bool dual_mask = (seg.gres_mask != nullptr && seg.gres_gate1 != nullptr);
+    const bool strided_gate = (!dual_mask && seg.gres_gate_row_stride > 0u);
+    const bool g0_is_res = strided_gate ? pool.ensure_input_bf16(seg.gres_gate, g_res_off, g_res_el)
+                                        : pool.lookup_resident_bf16(seg.gres_gate, g_res_off, g_res_el);
+    const bool g1_is_res = (!dual_mask) || pool.lookup_resident_bf16(seg.gres_gate1, g1_res_off, g1_res_el);
+    if (strided_gate && !g0_is_res) return false;
+    const bool gate_resident = g0_is_res && g1_is_res;
+    const bool per_tok_gate = !dual_mask && (strided_gate || (ggml_nrows(seg.gres_gate) == M && M > 1u));
     const size_t g_elems = per_tok_gate ? (static_cast<size_t>(M) * N_out) : static_cast<size_t>(N_out);
 
     auto& scratch = pool.scratch_ion(align_up_sz(static_cast<size_t>(M) * N_out * 2u, 256u));
     const uint64_t out_off = pool.alloc_output_bf16(seg.output, static_cast<size_t>(M) * N_out);
 
     const bool has_bias = (seg.bias != nullptr);
-    uint64_t bias_off = 0, gate_aux_off = 0, aux_dev_addr = 0;
+    uint64_t bias_off = 0, gate_aux_off = 0, gate1_aux_off = 0, mask_aux_off = 0;
+    uint64_t aux_dev_addr = 0, mask_dev_addr = 0;
+    uint8_t mask_tag = 0;
+    bool aux_uses_pool = false;
     if (has_bias || !gate_resident) {
         bool cached = false;
-        if (has_bias && !gate_resident) {
-            cached = st.get_or_stage_static_f32_pair(*rt, seg.bias, seg.gres_gate, N_out, g_elems,
-                                                     0.0f, 1.0f, mmap, aux_dev_addr, gate_aux_off);
-        } else if (has_bias) {
+        if (!dual_mask) {
+            if (has_bias && !gate_resident) {
+                cached = st.get_or_stage_static_f32_pair(*rt, seg.bias, seg.gres_gate, N_out, g_elems,
+                                                         0.0f, 1.0f, mmap, aux_dev_addr, gate_aux_off);
+            } else if (has_bias) {
+                cached = st.get_or_stage_static_f32(*rt, seg.bias, N_out, mmap, aux_dev_addr);
+            } else {
+                cached = st.get_or_stage_static_f32(*rt, seg.gres_gate, g_elems, mmap, aux_dev_addr);
+                gate_aux_off = 0;
+            }
+        } else if (gate_resident && has_bias) {
             cached = st.get_or_stage_static_f32(*rt, seg.bias, N_out, mmap, aux_dev_addr);
-        } else {
-            cached = st.get_or_stage_static_f32(*rt, seg.gres_gate, g_elems, mmap, aux_dev_addr);
-            gate_aux_off = 0;
         }
         if (!cached) {
+            aux_uses_pool = true;
             uint64_t aoff = 0;
             if (has_bias) { bias_off = aoff; aoff += align_up_sz(N_out * sizeof(float), 256u); }
-            if (!gate_resident) { gate_aux_off = aoff; aoff += align_up_sz(g_elems * sizeof(float), 256u); }
+            if (!gate_resident) {
+                gate_aux_off = aoff; aoff += align_up_sz(g_elems * sizeof(float), 256u);
+                if (dual_mask) { gate1_aux_off = aoff; aoff += align_up_sz(N_out * sizeof(float), 256u); }
+            }
+            if (dual_mask) {
+                mask_tag = kTagSdAux;
+                mask_aux_off = aoff; aoff += align_up_sz(static_cast<size_t>(M) * sizeof(float), 256u);
+            }
             const uint64_t ab = pool.alloc_aux(static_cast<size_t>(aoff));
-            if (has_bias) pool.prepare_cpu_read(seg.bias);
-            if (!gate_resident) pool.prepare_cpu_read(seg.gres_gate);
-            if (has_bias) stage_f32_to_ion(pool.aux_ion(), ab + bias_off, fetch_tensor_as_f32_flat(seg.bias).data(), N_out, mmap);
-            if (!gate_resident) stage_f32_to_ion(pool.aux_ion(), ab + gate_aux_off, fetch_tensor_as_f32_flat(seg.gres_gate).data(), g_elems, mmap);
+            if (has_bias) {
+                pool.prepare_cpu_read(seg.bias);
+                stage_f32_to_ion(pool.aux_ion(), ab + bias_off, fetch_tensor_as_f32_flat(seg.bias).data(), N_out, mmap);
+            }
+            if (!gate_resident) {
+                auto fetch_g = [&](const ggml_tensor* t, bool is_res, uint64_t res_off, size_t n_el) {
+                    std::vector<float> v;
+                    if (is_res) {
+                        pool.sync_npu(); v.resize(n_el);
+                        download_bf16_from_ion(pool.resident_ion(), res_off, v.data(), n_el, mmap);
+                    } else { pool.prepare_cpu_read(t); v = fetch_tensor_as_f32_flat(t); }
+                    return v;
+                };
+                auto g0_f = fetch_g(seg.gres_gate, g0_is_res, g_res_off, g_elems);
+                stage_f32_to_ion(pool.aux_ion(), ab + gate_aux_off, g0_f.data(), g_elems, mmap);
+                if (dual_mask) {
+                    auto g1_f = fetch_g(seg.gres_gate1, g1_is_res, g1_res_off, N_out);
+                    stage_f32_to_ion(pool.aux_ion(), ab + gate1_aux_off, g1_f.data(), N_out, mmap);
+                }
+            }
+            if (dual_mask) {
+                pool.prepare_cpu_read(seg.gres_mask);
+                auto mf = fetch_tensor_as_f32_flat(seg.gres_mask);
+                if (mf.size() < M) return false;
+                stage_f32_to_ion(pool.aux_ion(), ab + mask_aux_off, mf.data(), M, mmap);
+            }
             if (mmap && pool.aux_ion().is_mapped()) pool.aux_ion().flush(static_cast<size_t>(ab), static_cast<size_t>(aoff));
             aux_dev_addr = pool.aux_ion().device_addr() + ab;
         }
     }
+    if (dual_mask && !aux_uses_pool) {
+        if (!pool.get_or_stage_f32_aux(seg.gres_mask, M, mask_dev_addr)) return false;
+        mask_tag = kTagSdIn4;
+        mask_aux_off = 0;
+    }
 
     const uint64_t g_eff = gate_resident ? (g_res_off + seg.gres_gate_elem_off * sizeof(uint16_t)) : 0ULL;
-    const uint64_t g_base = gate_resident ? (g_eff & ~255ULL) : 0ULL;
-    const uint64_t g_rem = gate_resident ? (g_eff & 255ULL) : 0ULL;
+    const uint64_t g_base = gate_resident ? (dual_mask ? (std::min(g_eff, g1_res_off) & ~255ULL) : (g_eff & ~255ULL)) : 0ULL;
+    const uint64_t g_rem = gate_resident ? (g_eff - g_base) : 0ULL;
+    const uint64_t g1_rem = (gate_resident && dual_mask) ? (g1_res_off - g_base) : 0ULL;
     const uint64_t w_base = is_dq2 ? rmeta.w_base : wb_bf16.base_addr;
     const uint64_t w_rem = is_dq2 ? rmeta.w_rem : wb_bf16.rem_bytes;
     const uint64_t q_base = is_dq2 ? rmeta.q_base : 0ULL;
@@ -2287,11 +2463,18 @@ bool SegmentRun::fused_linear_gated_res() {
     pk = hash_mix(pk, (static_cast<uint64_t>(M) << 32) | K);
     pk = hash_mix(pk, (static_cast<uint64_t>(N_out) << 16) | (has_bias ? 1ULL : 0ULL) |
                           (per_tok_gate ? 2ULL : 0ULL) | (seg.gres_tanh ? 4ULL : 0ULL) |
-                          (gate_resident ? 8ULL : 0ULL) | (is_dq2 ? 16ULL : 0ULL));
+                          (gate_resident ? 8ULL : 0ULL) | (is_dq2 ? 16ULL : 0ULL) |
+                          (dual_mask ? 32ULL : 0ULL));
     pk = hash_mix(pk, (is_dq2 ? ((static_cast<uint64_t>(rmeta.weight_bits) << 48) | (static_cast<uint64_t>(rmeta.group_size) << 36) |
                                  (static_cast<uint64_t>(rmeta.sym_zp_bf16) << 20)) : 0ULL) |
-                          w_rem | (q_rem << 8) | (in_rem << 16) | (r_rem << 24) | (g_rem << 32));
-    if (seg.gres_gate_row_stride > 0u) pk = hash_mix(pk, seg.gres_gate_row_stride);
+                          w_rem | (q_rem << 8) | (in_rem << 16) | (r_rem << 24) | ((g_rem & 0xFFULL) << 32));
+    if (seg.gres_gate_row_stride > 0u && !dual_mask) pk = hash_mix(pk, seg.gres_gate_row_stride);
+    if (dual_mask) {
+        const uint64_t off_g0 = gate_resident ? g_rem : gate_aux_off;
+        const uint64_t off_g1 = gate_resident ? g1_rem : gate1_aux_off;
+        pk = hash_mix(pk, off_g0 ^ (off_g1 << 1));
+        pk = hash_mix(pk, (static_cast<uint64_t>(mask_tag) << 48) ^ mask_aux_off ^ (bias_off << 16));
+    }
 
     auto& prog = st.get_or_build_program(*rt, pk, mmap, [&](MultiCoreCmdBuffer& cmd) {
         if (is_dq2) {
@@ -2333,12 +2516,18 @@ bool SegmentRun::fused_linear_gated_res() {
         gr.M = M; gr.hidden = N_out;
         gr.apply_tanh = seg.gres_tanh;
         gr.per_token_gate = per_tok_gate;
+        gr.dual_mask_gate = dual_mask;
         gr.gate_is_fp32 = !gate_resident;
-        gr.gate_row_stride = seg.gres_gate_row_stride;
+        gr.gate_row_stride = strided_gate ? seg.gres_gate_row_stride : 0u;
         gr.tag_residual = kTagSdIn2; gr.offset_residual = r_rem;
         gr.tag_x = kTagSdScratch; gr.offset_x = 0;
         gr.tag_gate = gate_resident ? kTagSdIn3 : kTagSdAux;
         gr.offset_gate = gate_resident ? g_rem : gate_aux_off;
+        if (dual_mask) {
+            gr.offset_gate1 = gate_resident ? g1_rem : gate1_aux_off;
+            gr.tag_mask = mask_tag;
+            gr.offset_mask = mask_aux_off;
+        }
         gr.tag_output = kTagSdOut; gr.offset_output = 0;
         gr.emit_end_barrier = true; gr.barrier_msg_id = 0x1B;
         emit_gated_residual_4core(cmd, gr);
@@ -2349,6 +2538,7 @@ bool SegmentRun::fused_linear_gated_res() {
     req.inputs.push_back({pool.resident_ion().device_addr() + in_base, make_tagged_addr(kTagSdIn, 0), 0});
     req.inputs.push_back({pool.resident_ion().device_addr() + r_base, make_tagged_addr(kTagSdIn2, 0), 0});
     if (gate_resident) req.inputs.push_back({pool.resident_ion().device_addr() + g_base, make_tagged_addr(kTagSdIn3, 0), 0});
+    if (mask_dev_addr != 0) req.inputs.push_back({mask_dev_addr, make_tagged_addr(kTagSdIn4, 0), 0});
     req.inputs.push_back({scratch.device_addr(), make_tagged_addr(kTagSdScratch, 0), 0});
     if (aux_dev_addr != 0) req.inputs.push_back({aux_dev_addr, make_tagged_addr(kTagSdAux, 0), 0});
     req.inputs.push_back({w_base, make_tagged_addr(kTagSdWeight, 0), 0});

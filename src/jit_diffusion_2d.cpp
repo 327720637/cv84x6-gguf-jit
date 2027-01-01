@@ -285,6 +285,35 @@ void emit_ar_bcast_c(CoreCmdStream& st, ArEuType op, TiuPrec prec,
     st.emit_ar(a);
 }
 
+void emit_ar_bcast_c_and_w(CoreCmdStream& st, ArEuType op, TiuPrec prec,
+                           uint32_t c, uint32_t w,
+                           uint32_t dst, uint32_t s0_lane_bc, uint32_t s1_col) {
+    const uint32_t eu = prec_eu_elems(prec);
+    const uint32_t slices = div_up(c, kNpuNum);
+    ArDesc a;
+    a.tsk_eu_typ = op;
+    a.tsk_opd_num = 2;
+    a.opt_res0_prec = prec;
+    a.opt_opd0_prec = prec;
+    a.opt_opd1_prec = prec;
+    a.short_opd0_str = ShortStride::UserStride;
+    a.short_opd1_str = ShortStride::UserStride;
+    a.res0_c = static_cast<uint16_t>(c);
+    a.res0_w = static_cast<uint16_t>(w);
+    a.res0_addr = dst;
+    a.opd0_addr = s0_lane_bc;
+    a.opd1_addr = s1_col;
+    a.opd0_n_str = 0;
+    a.opd0_c_str = 0;
+    a.opd0_h_str = 0;
+    a.opd0_w_str = 1;
+    a.opd1_n_str = slices * eu;
+    a.opd1_c_str = eu;
+    a.opd1_h_str = 0;
+    a.opd1_w_str = 0;
+    st.emit_ar(a);
+}
+
 void emit_ar_bcast_scalar(CoreCmdStream& st, ArEuType op, TiuPrec prec,
                           uint32_t c, uint32_t w,
                           uint32_t dst, uint32_t s0, uint32_t s1_scalar_bc) {
@@ -940,6 +969,9 @@ uint32_t emit_adaln_zero_4core(MultiCoreCmdBuffer& cmd_buf, const AdaLnZeroConfi
     if (cfg.M == 0 || cfg.hidden == 0 || (cfg.hidden % 16u) != 0) {
         throw std::invalid_argument("AdaLnZeroConfig: M > 0 and hidden must be multiple of 16");
     }
+    if (cfg.dual_mask_mod && cfg.per_token_mod) {
+        throw std::invalid_argument("AdaLnZeroConfig: dual_mask_mod and per_token_mod are mutually exclusive");
+    }
     const uint32_t num_cores = cmd_buf.num_cores();
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
     partition_balanced(cfg.M, num_cores, m_start, m_len);
@@ -959,6 +991,12 @@ uint32_t emit_adaln_zero_4core(MultiCoreCmdBuffer& cmd_buf, const AdaLnZeroConfi
         } else {
             if (cfg.has_scale) used += lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32);
             if (cfg.has_shift) used += lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32);
+            if (cfg.dual_mask_mod && (cfg.has_scale || cfg.has_shift)) {
+                if (cfg.has_scale) used += lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32);
+                if (cfg.has_shift) used += lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32);
+                used += lmem_tensor_bytes(tm, 1, TiuPrec::Fp32);
+                used += lmem_tensor_bytes(tm, cfg.hidden, TiuPrec::Fp32);
+            }
         }
         used += lmem_tensor_bytes(1, cfg.hidden, TiuPrec::Fp32); // staging row
         return used;
@@ -985,7 +1023,13 @@ uint32_t emit_adaln_zero_4core(MultiCoreCmdBuffer& cmd_buf, const AdaLnZeroConfi
                                ? alloc(lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32)) : 0u;
     const uint32_t sh_bc = (!cfg.per_token_mod && cfg.has_shift)
                                ? alloc(lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32)) : 0u;
-    const uint32_t mod_f = (cfg.per_token_mod && (cfg.has_scale || cfg.has_shift))
+    const uint32_t sc_d_bc = (cfg.dual_mask_mod && cfg.has_scale)
+                                 ? alloc(lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32)) : 0u;
+    const uint32_t sh_d_bc = (cfg.dual_mask_mod && cfg.has_shift)
+                                 ? alloc(lmem_tensor_bytes(kNpuNum, cfg.hidden, TiuPrec::Fp32)) : 0u;
+    const uint32_t mask_f = (cfg.dual_mask_mod && (cfg.has_scale || cfg.has_shift))
+                                ? alloc(lmem_tensor_bytes(tm_cap, 1, TiuPrec::Fp32)) : 0u;
+    const uint32_t mod_f = ((cfg.per_token_mod || cfg.dual_mask_mod) && (cfg.has_scale || cfg.has_shift))
                                ? alloc(lmem_tensor_bytes(tm_cap, cfg.hidden, TiuPrec::Fp32)) : 0u;
     const uint32_t mod_bf = (cfg.per_token_mod && !cfg.mod_is_fp32 && (cfg.has_scale || cfg.has_shift))
                                 ? alloc(lmem_tensor_bytes(tm_cap, cfg.hidden, TiuPrec::Bf16)) : 0u;
@@ -1010,27 +1054,33 @@ uint32_t emit_adaln_zero_4core(MultiCoreCmdBuffer& cmd_buf, const AdaLnZeroConfi
                                cfg.bias_role, PatchRole::None, cfg.bias_slot_id ? cfg.bias_slot_id : cfg.patch_slot_id);
             emit_lane_bcast(st, TiuPrec::Fp32, cfg.hidden, b_bc, stg0);
         }
-        if (!cfg.per_token_mod && cfg.has_scale) {
+        auto load_1d_mod = [&](uint8_t tag, uint64_t off, uint32_t dst_f32) {
             if (cfg.mod_is_fp32) {
                 st.emit_dma_tensor(make_s2l_2d(1, cfg.hidden, cfg.hidden, DmaFormat::Fp32,
-                                               cfg.tag_mod, cfg.offset_scale, stg0));
+                                               tag, off, dst_f32));
             } else {
                 st.emit_dma_tensor(make_s2l_2d(1, cfg.hidden, cfg.hidden, DmaFormat::Bf16,
-                                               cfg.tag_mod, cfg.offset_scale, x_bf));
-                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, cfg.hidden, stg0, x_bf);
+                                               tag, off, x_bf));
+                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, cfg.hidden, dst_f32, x_bf);
+            }
+        };
+        if (!cfg.per_token_mod && cfg.has_scale) {
+            load_1d_mod(cfg.tag_mod, cfg.offset_scale, stg0);
+            if (cfg.dual_mask_mod) {
+                load_1d_mod(cfg.tag_mod, cfg.offset_scale1, mod_f);
+                emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, 1, cfg.hidden, mod_f, mod_f, stg0);
+                emit_lane_bcast(st, TiuPrec::Fp32, cfg.hidden, sc_d_bc, mod_f);
             }
             emit_ar_const(st, ArEuType::Add, TiuPrec::Fp32, 1, cfg.hidden, stg0, stg0, f32_bits(1.0f));
             emit_lane_bcast(st, TiuPrec::Fp32, cfg.hidden, sc_bc, stg0);
         }
         const uint8_t tag_shift = cfg.tag_shift ? cfg.tag_shift : cfg.tag_mod;
         if (!cfg.per_token_mod && cfg.has_shift) {
-            if (cfg.mod_is_fp32) {
-                st.emit_dma_tensor(make_s2l_2d(1, cfg.hidden, cfg.hidden, DmaFormat::Fp32,
-                                               tag_shift, cfg.offset_shift, stg0));
-            } else {
-                st.emit_dma_tensor(make_s2l_2d(1, cfg.hidden, cfg.hidden, DmaFormat::Bf16,
-                                               tag_shift, cfg.offset_shift, x_bf));
-                emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, cfg.hidden, stg0, x_bf);
+            load_1d_mod(tag_shift, cfg.offset_shift, stg0);
+            if (cfg.dual_mask_mod) {
+                load_1d_mod(tag_shift, cfg.offset_shift1, mod_f);
+                emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, 1, cfg.hidden, mod_f, mod_f, stg0);
+                emit_lane_bcast(st, TiuPrec::Fp32, cfg.hidden, sh_d_bc, mod_f);
             }
             emit_lane_bcast(st, TiuPrec::Fp32, cfg.hidden, sh_bc, stg0);
         }
@@ -1054,8 +1104,18 @@ uint32_t emit_adaln_zero_4core(MultiCoreCmdBuffer& cmd_buf, const AdaLnZeroConfi
                                            x_f, g_bc, cfg.has_weight, red);
             }
 
+            if (cfg.dual_mask_mod && (cfg.has_scale || cfg.has_shift)) {
+                const uint64_t row_mask_off = static_cast<uint64_t>(m_start[c] + lm) * 4ULL;
+                st.emit_dma_tensor(make_s2l_2d(tm, 1, 1, DmaFormat::Fp32,
+                                               cfg.tag_mask, cfg.offset_mask + row_mask_off, mask_f));
+            }
+
             if (cfg.has_scale) {
-                if (!cfg.per_token_mod) {
+                if (cfg.dual_mask_mod) {
+                    emit_ar_bcast_c_and_w(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, mod_f, sc_d_bc, mask_f);
+                    emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, cfg.hidden, mod_f, mod_f, sc_bc);
+                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, x_f, x_f, mod_f);
+                } else if (!cfg.per_token_mod) {
                     emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, x_f, x_f, sc_bc);
                 } else {
                     if (cfg.mod_is_fp32) {
@@ -1072,7 +1132,11 @@ uint32_t emit_adaln_zero_4core(MultiCoreCmdBuffer& cmd_buf, const AdaLnZeroConfi
             }
 
             if (cfg.has_shift) {
-                if (!cfg.per_token_mod) {
+                if (cfg.dual_mask_mod) {
+                    emit_ar_bcast_c_and_w(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, mod_f, sh_d_bc, mask_f);
+                    emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, cfg.hidden, mod_f, mod_f, sh_bc);
+                    emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, cfg.hidden, x_f, x_f, mod_f);
+                } else if (!cfg.per_token_mod) {
                     emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, cfg.hidden, x_f, x_f, sh_bc);
                 } else {
                     if (cfg.mod_is_fp32) {
@@ -1107,6 +1171,9 @@ uint32_t emit_gated_residual_4core(MultiCoreCmdBuffer& cmd_buf, const GatedResid
     if (cfg.M == 0 || cfg.hidden == 0 || (cfg.hidden % 16u) != 0) {
         throw std::invalid_argument("GatedResidualConfig: M > 0 and hidden must be multiple of 16");
     }
+    if (cfg.dual_mask_gate && cfg.per_token_gate) {
+        throw std::invalid_argument("GatedResidualConfig: dual_mask_gate and per_token_gate are mutually exclusive");
+    }
     const uint32_t num_cores = cmd_buf.num_cores();
     uint32_t m_start[kCoreNum] = {0}, m_len[kCoreNum] = {0};
     partition_balanced(cfg.M, num_cores, m_start, m_len);
@@ -1116,7 +1183,13 @@ uint32_t emit_gated_residual_4core(MultiCoreCmdBuffer& cmd_buf, const GatedResid
     auto calc_lmem = [&](uint32_t tm) -> uint32_t {
         uint32_t used = 2u * lmem_tensor_bytes(tm, w_tile, TiuPrec::Bf16) +
                         2u * lmem_tensor_bytes(tm, w_tile, TiuPrec::Fp32);
-        if (!cfg.per_token_gate) {
+        if (cfg.dual_mask_gate) {
+            used += lmem_tensor_bytes(1, w_tile, TiuPrec::Fp32) +
+                    2u * lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32) +
+                    lmem_tensor_bytes(tm, 1, TiuPrec::Fp32) +
+                    lmem_tensor_bytes(tm, w_tile, TiuPrec::Fp32);
+            if (cfg.apply_tanh) used += 4u * lmem_tensor_bytes(tm, w_tile, TiuPrec::Fp32);
+        } else if (!cfg.per_token_gate) {
             used += lmem_tensor_bytes(1, w_tile, TiuPrec::Fp32) +
                     lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32);
             if (cfg.apply_tanh) used += 4u * lmem_tensor_bytes(1, w_tile, TiuPrec::Fp32);
@@ -1144,12 +1217,15 @@ uint32_t emit_gated_residual_4core(MultiCoreCmdBuffer& cmd_buf, const GatedResid
     const uint32_t x_f    = alloc(lmem_tensor_bytes(tm_cap, w_tile, TiuPrec::Fp32));
     const uint32_t g0     = !cfg.per_token_gate ? alloc(lmem_tensor_bytes(1, w_tile, TiuPrec::Fp32)) : 0u;
     const uint32_t g_bc   = !cfg.per_token_gate ? alloc(lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32)) : 0u;
-    const uint32_t g_tok  = cfg.per_token_gate ? alloc(lmem_tensor_bytes(tm_cap, w_tile, TiuPrec::Fp32)) : 0u;
+    const uint32_t g_d_bc = cfg.dual_mask_gate ? alloc(lmem_tensor_bytes(kNpuNum, w_tile, TiuPrec::Fp32)) : 0u;
+    const uint32_t mask_f = cfg.dual_mask_gate ? alloc(lmem_tensor_bytes(tm_cap, 1, TiuPrec::Fp32)) : 0u;
+    const uint32_t g_tok  = (cfg.per_token_gate || cfg.dual_mask_gate)
+                                ? alloc(lmem_tensor_bytes(tm_cap, w_tile, TiuPrec::Fp32)) : 0u;
     const uint32_t g_bf   = (cfg.per_token_gate && !cfg.gate_is_fp32)
                                 ? alloc(lmem_tensor_bytes(tm_cap, w_tile, TiuPrec::Bf16)) : 0u;
     uint32_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
     if (cfg.apply_tanh) {
-        const uint32_t tc = cfg.per_token_gate ? tm_cap : 1u;
+        const uint32_t tc = (cfg.per_token_gate || cfg.dual_mask_gate) ? tm_cap : 1u;
         t0 = alloc(lmem_tensor_bytes(tc, w_tile, TiuPrec::Fp32));
         t1 = alloc(lmem_tensor_bytes(tc, w_tile, TiuPrec::Fp32));
         t2 = alloc(lmem_tensor_bytes(tc, w_tile, TiuPrec::Fp32));
@@ -1167,15 +1243,22 @@ uint32_t emit_gated_residual_4core(MultiCoreCmdBuffer& cmd_buf, const GatedResid
             const uint32_t tw = std::min(w_tile, cfg.hidden - cw);
             if (!cfg.per_token_gate) {
                 const uint64_t g_off = static_cast<uint64_t>(cw) * (cfg.gate_is_fp32 ? 4ULL : 2ULL);
-                if (cfg.gate_is_fp32) {
-                    st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.hidden, DmaFormat::Fp32,
-                                                   cfg.tag_gate, cfg.offset_gate + g_off, g0));
-                } else {
-                    st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.hidden, DmaFormat::Bf16,
-                                                   cfg.tag_gate, cfg.offset_gate + g_off, x_bf));
-                    emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, tw, g0, x_bf);
-                }
-                if (cfg.apply_tanh) {
+                auto load_1d_g = [&](uint64_t base_off, uint32_t dst_f32) {
+                    if (cfg.gate_is_fp32) {
+                        st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.hidden, DmaFormat::Fp32,
+                                                       cfg.tag_gate, base_off + g_off, dst_f32));
+                    } else {
+                        st.emit_dma_tensor(make_s2l_2d(1, tw, cfg.hidden, DmaFormat::Bf16,
+                                                       cfg.tag_gate, base_off + g_off, x_bf));
+                        emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, 1, tw, dst_f32, x_bf);
+                    }
+                };
+                load_1d_g(cfg.offset_gate, g0);
+                if (cfg.dual_mask_gate) {
+                    load_1d_g(cfg.offset_gate1, g_tok);
+                    emit_ar_bin(st, ArEuType::Sub, TiuPrec::Fp32, 1, tw, g_tok, g_tok, g0);
+                    emit_lane_bcast(st, TiuPrec::Fp32, tw, g_d_bc, g_tok);
+                } else if (cfg.apply_tanh) {
                     emit_lmem_fp32_tanh(st, 1, tw, g0, g0, t0, t1, t2, t3);
                 }
                 emit_lane_bcast(st, TiuPrec::Fp32, tw, g_bc, g0);
@@ -1193,7 +1276,17 @@ uint32_t emit_gated_residual_4core(MultiCoreCmdBuffer& cmd_buf, const GatedResid
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, res_f, res_bf);
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, tw, x_f, x_bf);
 
-                if (!cfg.per_token_gate) {
+                if (cfg.dual_mask_gate) {
+                    const uint64_t row_mask_off = static_cast<uint64_t>(m_start[c] + lm) * 4ULL;
+                    st.emit_dma_tensor(make_s2l_2d(tm, 1, 1, DmaFormat::Fp32,
+                                                   cfg.tag_mask, cfg.offset_mask + row_mask_off, mask_f));
+                    emit_ar_bcast_c_and_w(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, g_tok, g_d_bc, mask_f);
+                    emit_ar_bcast_c(st, ArEuType::Add, TiuPrec::Fp32, tm, tw, g_tok, g_tok, g_bc);
+                    if (cfg.apply_tanh) {
+                        emit_lmem_fp32_tanh(st, tm, tw, g_tok, g_tok, t0, t1, t2, t3);
+                    }
+                    emit_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, x_f, x_f, g_tok);
+                } else if (!cfg.per_token_gate) {
                     emit_ar_bcast_c(st, ArEuType::Mul, TiuPrec::Fp32, tm, tw, x_f, x_f, g_bc);
                 } else {
                     const uint32_t g_stride = (cfg.gate_row_stride > 0u) ? cfg.gate_row_stride : cfg.hidden;
@@ -3557,6 +3650,34 @@ uint32_t emit_strided_copy_2d_4core(MultiCoreCmdBuffer& cmd_buf, const StridedCo
             d.src_addr = make_tagged_addr(cfg.tag_in, cfg.offset_in + s_off);
             d.dst_addr = make_tagged_addr(cfg.tag_out, cfg.offset_out + d_off);
             st.emit_dma_tensor(d);
+        }
+    }
+    if (cfg.emit_end_barrier) {
+        cmd_buf.emit_all_cores_barrier(cfg.barrier_msg_id);
+    }
+    return 0u;
+}
+
+uint32_t emit_ddr_zero_rect_4core(MultiCoreCmdBuffer& cmd_buf, const DdrZeroRectConfig& cfg) {
+    if (cfg.rows == 0 || cfg.cols == 0 || cfg.cols > 65535u) {
+        throw std::invalid_argument("DdrZeroRectConfig: invalid dimensions");
+    }
+    const uint32_t stride = (cfg.dst_row_stride > 0u) ? cfg.dst_row_stride : cfg.cols;
+    if (stride < cfg.cols) {
+        throw std::invalid_argument("DdrZeroRectConfig: dst_row_stride < cols");
+    }
+    const uint32_t eb = elem_bytes(cfg.fmt);
+    const uint32_t num_cores = cmd_buf.num_cores();
+    uint32_t r_start[kCoreNum] = {0}, r_len[kCoreNum] = {0};
+    partition_balanced(cfg.rows, num_cores, r_start, r_len);
+    constexpr uint32_t kMaxH = 32768u;
+    for (uint32_t core = 0; core < num_cores; ++core) {
+        if (r_len[core] == 0) continue;
+        auto& st = cmd_buf.core(core);
+        for (uint32_t hr = 0; hr < r_len[core]; hr += kMaxH) {
+            const uint32_t th = std::min(kMaxH, r_len[core] - hr);
+            const uint64_t off = cfg.offset_out + static_cast<uint64_t>(r_start[core] + hr) * stride * eb;
+            st.emit_dma_tensor(make_ddr_fill_const_2d(th, cfg.cols, stride, cfg.fmt, 0u, cfg.tag_out, off));
         }
     }
     if (cfg.emit_end_barrier) {

@@ -2361,10 +2361,13 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             for (size_t s = 0; s < raw_segs.size(); ++s) {
                 if (!alive[s] || raw_segs[s].owned_nodes.size() < 2u) continue;
                 const auto& seg = raw_segs[s];
-                const ggml_tensor* safe_inputs[12];
+                const ggml_tensor* safe_inputs[20];
                 size_t n_safe_inputs = 0;
                 auto add_if_res = [&](const ggml_tensor* t) {
-                    if (t && resident_outs.count(t) > 0 && n_safe_inputs < 12u) safe_inputs[n_safe_inputs++] = t;
+                    if (t && resident_outs.count(t) > 0 && n_safe_inputs < 20u) safe_inputs[n_safe_inputs++] = t;
+                };
+                auto add_uncond = [&](const ggml_tensor* t) {
+                    if (t && n_safe_inputs < 20u) safe_inputs[n_safe_inputs++] = t;
                 };
                 add_if_res(seg.input);
                 add_if_res(seg.attn_q);
@@ -2376,6 +2379,15 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 add_if_res(seg.glu_up_input);
                 add_if_res(seg.lin_residual);
                 add_if_res(seg.gres_residual);
+                add_if_res(seg.adaln_scale);
+                add_if_res(seg.adaln_scale1);
+                add_if_res(seg.adaln_shift);
+                add_if_res(seg.adaln_shift1);
+                add_if_res(seg.gres_gate);
+                add_if_res(seg.gres_gate1);
+                // NPU dual-mask kernels read adaln_mask/gres_mask directly and never read the absorbed REPEAT_4D node.
+                add_uncond(seg.adaln_mask_rep);
+                add_uncond(seg.gres_mask_rep);
                 if (has_deferral_hazard(seg.owned_nodes, safe_inputs, n_safe_inputs)) {
                     // Downgrade multi-node JointAttention to single-node raw FLASH_ATTN_EXT (0 deferral)
                     bool downgraded = false;
@@ -2419,6 +2431,29 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             if (alive[s]) kept.push_back(std::move(raw_segs[s]));
         }
         raw_segs = std::move(kept);
+    }
+
+    // Build final resident-safe tensor set (outputs of surviving raw_segs + contiguous metadata aliases)
+    // and absorbed dual-mask REPEAT_4D set so is_merge_safe_multi recognizes resident_ion-backed
+    // external inputs (immune to ggml_gallocr buffer reuse) during composite fusion.
+    std::unordered_set<const ggml_tensor*> merge_resident_safe;
+    merge_resident_safe.reserve(raw_segs.size() * 2u);
+    for (const auto& s : raw_segs) {
+        if (s.output && s.output->type == GGML_TYPE_F32 && ggml_is_contiguous(s.output)) {
+            merge_resident_safe.insert(s.output);
+        }
+        if (s.adaln_mask_rep) merge_resident_safe.insert(s.adaln_mask_rep);
+        if (s.gres_mask_rep) merge_resident_safe.insert(s.gres_mask_rep);
+    }
+    for (int k = 0; k < n_nodes; ++k) {
+        const ggml_tensor* kn = ggml_graph_node(cgraph, k);
+        if (!kn || !kn->src[0]) continue;
+        if ((kn->op == GGML_OP_RESHAPE || kn->op == GGML_OP_VIEW ||
+             kn->op == GGML_OP_PERMUTE || kn->op == GGML_OP_TRANSPOSE) &&
+            kn->type == GGML_TYPE_F32 && ggml_is_contiguous(kn) &&
+            merge_resident_safe.count(kn->src[0]) > 0) {
+            merge_resident_safe.insert(kn);
+        }
     }
 
     std::unordered_map<const ggml_tensor*, size_t> seg_by_out;
@@ -2513,6 +2548,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 if (!src || !src->data) continue;
                 const int sidx = node_index(src);
                 if (sidx >= 0 && own_stamp[static_cast<size_t>(sidx)] == cur_own_stamp) continue;
+                if (merge_resident_safe.count(src) > 0) continue;
                 if (src->buffer && src->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) continue;
                 const ggml_tensor* base = src;
                 while (base->view_src) base = base->view_src;
@@ -2730,6 +2766,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                     if (it_a != seg_by_out.end() && !merged[it_a->second] &&
                         raw_segs[it_a->second].kind == SdGraphSegment::Kind::AdaLNZero &&
                         raw_segs[it_a->second].adaln_mod_frames == 1u &&
+                        !raw_segs[it_a->second].adaln_mask &&
                         uses[raw_segs[it_a->second].output] == 2) {
                         const auto& ad = raw_segs[it_a->second];
                         std::vector<int> cand_owned = f.owned_nodes;
@@ -2762,6 +2799,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 raw_segs[it_l->second].kind == SdGraphSegment::Kind::Linear2D &&
                 uses[raw_segs[it_l->second].output] == 1) {
                 const auto& lin = raw_segs[it_l->second];
+                if ((lin.weight->ne[0] % 16) != 0 || (lin.weight->ne[1] % 16) != 0) continue;
                 SdGraphSegment f;
                 f.kind = SdGraphSegment::Kind::FusedLinearGlu;
                 f.input = lin.input;
@@ -2781,7 +2819,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 if (it_pre != seg_by_out.end() && !merged[it_pre->second] &&
                     uses[raw_segs[it_pre->second].output] == 1) {
                     const auto& pre = raw_segs[it_pre->second];
-                    if (pre.kind == SdGraphSegment::Kind::AdaLNZero && pre.adaln_mod_frames == 1u) {
+                    if (pre.kind == SdGraphSegment::Kind::AdaLNZero && pre.adaln_mod_frames == 1u &&
+                        !pre.adaln_mask) {
                         std::vector<int> cand_owned = f.owned_nodes;
                         append_owned_sorted(cand_owned, pre.owned_nodes);
                         if (is_merge_safe(cand_owned, f.output)) {
@@ -2823,7 +2862,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     // 2c. Linear2D + Norm2D(RMS) + GatedResidual (Z-Image Out/W2 post-norm + tanh gate) -> 1 launch!
     for (size_t sgr = 0; sgr < raw_segs.size(); ++sgr) {
         if (merged[sgr] || raw_segs[sgr].kind != SdGraphSegment::Kind::GatedResidual ||
-            raw_segs[sgr].gres_mod_frames != 1u) continue;
+            raw_segs[sgr].gres_mod_frames != 1u || raw_segs[sgr].gres_mask != nullptr) continue;
         const auto& gr = raw_segs[sgr];
         auto it_n = seg_by_out.find(gr.input);
         if (it_n == seg_by_out.end() || merged[it_n->second]) continue;
@@ -2832,7 +2871,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         auto it_l = seg_by_out.find(nm.input);
         if (it_l == seg_by_out.end() || merged[it_l->second]) continue;
         const auto& lin = raw_segs[it_l->second];
-        if (lin.kind != SdGraphSegment::Kind::Linear2D || uses[lin.output] != 1) continue;
+        if (lin.kind != SdGraphSegment::Kind::Linear2D || uses[lin.output] != 1 ||
+            (lin.weight->ne[0] % 16) != 0 || (lin.weight->ne[1] % 16) != 0) continue;
 
         SdGraphSegment f;
         f.kind = SdGraphSegment::Kind::FusedLinearNormGatedRes;
@@ -2865,7 +2905,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         auto it_l = seg_by_out.find(gr.input);
         if (it_l == seg_by_out.end() || merged[it_l->second]) continue;
         const auto& lin = raw_segs[it_l->second];
-        if (lin.kind != SdGraphSegment::Kind::Linear2D || uses[lin.output] != 1) continue;
+        if (lin.kind != SdGraphSegment::Kind::Linear2D || uses[lin.output] != 1 ||
+            (lin.weight->ne[0] % 16) != 0 || (lin.weight->ne[1] % 16) != 0) continue;
 
         SdGraphSegment f;
         f.kind = SdGraphSegment::Kind::FusedLinearGatedRes;
@@ -2875,6 +2916,9 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         f.bias = lin.bias;
         f.gres_residual = gr.gres_residual;
         f.gres_gate = gr.gres_gate;
+        f.gres_gate1 = gr.gres_gate1;
+        f.gres_mask = gr.gres_mask;
+        f.gres_mask_rep = gr.gres_mask_rep;
         f.gres_tanh = gr.gres_tanh;
         f.gres_gate_row_stride = gr.gres_gate_row_stride;
         f.gres_gate_elem_off = gr.gres_gate_elem_off;
@@ -2896,6 +2940,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         if (uses[pre.output] != 1) continue;
 
         if (pre.kind == SdGraphSegment::Kind::AdaLNZero && pre.adaln_mod_frames == 1u) {
+            if ((lin.weight->ne[0] % 16) != 0 || (lin.weight->ne[1] % 16) != 0) continue;
             SdGraphSegment f;
             f.kind = SdGraphSegment::Kind::FusedAdaLnLinear;
             f.input = pre.input;
@@ -2908,6 +2953,10 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             f.adaln_norm_b = pre.adaln_norm_b;
             f.adaln_scale = pre.adaln_scale;
             f.adaln_shift = pre.adaln_shift;
+            f.adaln_scale1 = pre.adaln_scale1;
+            f.adaln_shift1 = pre.adaln_shift1;
+            f.adaln_mask = pre.adaln_mask;
+            f.adaln_mask_rep = pre.adaln_mask_rep;
             f.adaln_mod_row_stride = pre.adaln_mod_row_stride;
             f.adaln_scale_elem_off = pre.adaln_scale_elem_off;
             f.adaln_shift_elem_off = pre.adaln_shift_elem_off;
@@ -2918,6 +2967,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             merged[it_pre->second] = merged[sl] = 1u;
             stage1.push_back(std::move(f));
         } else if (pre.kind == SdGraphSegment::Kind::Norm2D) {
+            if ((lin.weight->ne[0] % 16) != 0 || (lin.weight->ne[1] % 16) != 0) continue;
             SdGraphSegment f;
             f.kind = SdGraphSegment::Kind::FusedNormLinear;
             f.input = pre.input;
@@ -3081,6 +3131,7 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         if (s_lin == raw_segs.size()) continue;
 
         const auto& lin = raw_segs[s_lin];
+        if ((lin.weight->ne[1] % 16) != 0) continue;
         SdGraphSegment f;
         f.kind = SdGraphSegment::Kind::FusedLinearResidual;
         f.input = lin.input;
@@ -3161,18 +3212,20 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     };
     std::vector<MlpBranchCand> mlp_cands;
     for (size_t i = 0; i < stage1.size(); ++i) {
-        if (s1_merged[i] || stage1[i].kind != SdGraphSegment::Kind::FusedLinearGatedRes) continue;
+        if (s1_merged[i] || stage1[i].kind != SdGraphSegment::Kind::FusedLinearGatedRes ||
+            stage1[i].gres_mask != nullptr) continue;
         const auto& fc2 = stage1[i];
         auto it1 = s1_by_out.find(fc2.input);
         if (it1 == s1_by_out.end() || s1_merged[it1->second]) continue;
         const auto& fc1 = stage1[it1->second];
-        if (fc1.kind != SdGraphSegment::Kind::FusedAdaLnLinearGlu || use_count(fc1.output) != 1) continue;
+        if (fc1.kind != SdGraphSegment::Kind::FusedAdaLnLinearGlu || fc1.adaln_mask != nullptr ||
+            use_count(fc1.output) != 1) continue;
         auto it0 = s1_by_out.find(fc1.input);
         if (it0 == s1_by_out.end() || s1_merged[it0->second]) continue;
         const auto& pre = stage1[it0->second];
         const bool is_pre_lin_gr = (pre.kind == SdGraphSegment::Kind::FusedLinearGatedRes);
         const bool is_pre_gr = (pre.kind == SdGraphSegment::Kind::GatedResidual);
-        if ((!is_pre_lin_gr && !is_pre_gr) ||
+        if ((!is_pre_lin_gr && !is_pre_gr) || pre.gres_mask != nullptr ||
             fc2.gres_residual != pre.output || use_count(pre.output) != 2) {
             continue;
         }
@@ -3311,12 +3364,16 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     std::unordered_map<const ggml_tensor*, std::vector<size_t>> lin_by_weight;
     lin_by_weight.reserve(stage1.size());
     for (size_t a = 0; a < stage1.size(); ++a) {
-        if (!s1_merged[a] && is_batchable_linear(stage1[a].kind) && stage1[a].weight) {
+        if (!s1_merged[a] && is_batchable_linear(stage1[a].kind) && stage1[a].weight &&
+            !stage1[a].adaln_mask && !stage1[a].gres_mask &&
+            (stage1[a].weight->ne[0] % 16) == 0 && (stage1[a].weight->ne[1] % 16) == 0) {
             lin_by_weight[stage1[a].weight].push_back(a);
         }
     }
     for (size_t a = 0; a < stage1.size(); ++a) {
-        if (s1_merged[a] || !is_batchable_linear(stage1[a].kind) || !stage1[a].weight) continue;
+        if (s1_merged[a] || !is_batchable_linear(stage1[a].kind) || !stage1[a].weight ||
+            stage1[a].adaln_mask || stage1[a].gres_mask ||
+            (stage1[a].weight->ne[0] % 16) != 0 || (stage1[a].weight->ne[1] % 16) != 0) continue;
         const auto& sa = stage1[a];
         const auto& w_cands = lin_by_weight[sa.weight];
         if (w_cands.size() < 2u) continue;
@@ -3433,9 +3490,10 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     for (size_t s_fc2 = 0; s_fc2 < stage1.size(); ++s_fc2) {
         if (s1_merged[s_fc2]) continue;
         const auto& fc2 = stage1[s_fc2];
-        const bool fc2_gres = (fc2.kind == SdGraphSegment::Kind::FusedLinearGatedRes);
+        const bool fc2_gres = (fc2.kind == SdGraphSegment::Kind::FusedLinearGatedRes && !fc2.gres_mask);
         const bool fc2_res = (fc2.kind == SdGraphSegment::Kind::FusedLinearResidual);
-        if ((!fc2_gres && !fc2_res) || !is_bf16_linear_w(fc2.weight)) continue;
+        if ((!fc2_gres && !fc2_res) || !is_bf16_linear_w(fc2.weight) ||
+            (fc2.weight->ne[0] % 16) != 0 || (fc2.weight->ne[1] % 16) != 0) continue;
 
         bool mlp_use_glu = true;
         size_t s_fc1 = stage1.size();
@@ -5001,6 +5059,59 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
     for (size_t s = 0; s < stage1.size(); ++s) {
         if (!s1_merged[s]) out.push_back(std::move(stage1[s]));
     }
+
+    // Attach dead shared REPEAT_4D(RESHAPE_3D(mask_1d)) nodes to the first surviving segment in `out`
+    // that references them, ONLY when 100% of their consumers remain owned in `out`.
+    if (!masked_mod_repeats.empty() && !out.empty()) {
+        std::vector<uint8_t> final_owned(static_cast<size_t>(n_nodes), 0u);
+        for (const auto& s : out) {
+            for (int oi : s.owned_nodes) {
+                if (oi >= 0 && oi < n_nodes) final_owned[static_cast<size_t>(oi)] = 1u;
+            }
+        }
+        std::unordered_set<int> attached_reps;
+        for (const auto& pr : masked_mod_repeats) {
+            const int rep_i = pr.first;
+            const int rsh_i = pr.second;
+            if (rep_i < 0 || rep_i >= n_nodes || !attached_reps.insert(rep_i).second) continue;
+            if (final_owned[static_cast<size_t>(rep_i)]) continue;
+            const ggml_tensor* rn = ggml_graph_node(cgraph, rep_i);
+            if (!rn || (rn->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+            auto cit = consumers.find(rn);
+            if (cit == consumers.end() || cit->second.empty()) continue;
+            bool all_owned = true;
+            for (int cj : cit->second) {
+                if (cj < 0 || cj >= n_nodes || !final_owned[static_cast<size_t>(cj)]) {
+                    all_owned = false;
+                    break;
+                }
+            }
+            if (!all_owned) continue;
+            // Find the earliest surviving segment in `out` whose mask_rep matches `rn`.
+            size_t best_s = out.size();
+            int best_last = INT32_MAX;
+            for (size_t s = 0; s < out.size(); ++s) {
+                if ((out[s].adaln_mask_rep == rn || out[s].gres_mask_rep == rn) &&
+                    out[s].last_node_idx > rep_i && out[s].last_node_idx < best_last) {
+                    best_last = out[s].last_node_idx;
+                    best_s = s;
+                }
+            }
+            if (best_s < out.size()) {
+                out[best_s].owned_nodes.push_back(rep_i);
+                final_owned[static_cast<size_t>(rep_i)] = 1u;
+                if (rsh_i >= 0 && rsh_i < n_nodes && !final_owned[static_cast<size_t>(rsh_i)]) {
+                    const ggml_tensor* rsh_n = ggml_graph_node(cgraph, rsh_i);
+                    if (rsh_n && !(rsh_n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                        out[best_s].owned_nodes.push_back(rsh_i);
+                        final_owned[static_cast<size_t>(rsh_i)] = 1u;
+                    }
+                }
+                finalize_owned(out[best_s]);
+            }
+        }
+    }
+
     return !out.empty();
 }
 

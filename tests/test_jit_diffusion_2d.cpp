@@ -1821,6 +1821,183 @@ TEST_CASE(direct_conv3x3_strided_copy_sub_and_strided_mod_4core) {
     }
 }
 
+TEST_CASE(dual_mask_adaln_gated_res_and_ddr_zero_rect) {
+    DetRng rng(0xD0A10992ULL);
+
+    // 1. emit_ddr_zero_rect_4core: zero tail columns [K..k_pad) inside NaN-poisoned DDR rows (1/2/4 cores)
+    {
+        const uint32_t rows = 53, cols = 64, tail = 12, stride = cols + tail;
+        std::vector<uint16_t> init_buf(rows * stride, 0x7FC0u); // BF16 NaN poison everywhere
+        for (uint32_t r = 0; r < rows; ++r) {
+            for (uint32_t c = 0; c < cols; ++c) {
+                init_buf[r * stride + c] = f32_to_bf16(static_cast<float>((r * 7u + c) % 19u) - 9.0f);
+            }
+        }
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            DdrZeroRectConfig zc;
+            zc.rows = rows; zc.cols = tail; zc.dst_row_stride = stride;
+            zc.fmt = DmaFormat::Bf16;
+            zc.tag_out = 4; zc.offset_out = static_cast<uint64_t>(cols) * 2ULL;
+            MultiCoreCmdBuffer cmd(nc, 0);
+            emit_ddr_zero_rect_4core(cmd, zc);
+            IsaEmulator emu;
+            emu.alloc_region(4, init_buf.size() * 2u + 256u, true, true);
+            emu.write_region(4, 0, init_buf.data(), init_buf.size() * 2u);
+            verify_and_run(cmd, emu, ("ddr_zero_rect_" + std::to_string(nc) + "c").c_str());
+            std::vector<uint16_t> got(rows * stride);
+            emu.read_region(4, 0, got.data(), got.size() * 2u);
+            for (uint32_t r = 0; r < rows; ++r) {
+                for (uint32_t c = 0; c < cols; ++c) {
+                    ASSERT_EQ(got[r * stride + c], init_buf[r * stride + c]);
+                }
+                for (uint32_t c = cols; c < stride; ++c) {
+                    ASSERT_EQ(got[r * stride + c], static_cast<uint16_t>(0u));
+                }
+            }
+        }
+    }
+
+    // 2. emit_adaln_zero_4core with dual_mask_mod=true (LayerNorm & RMSNorm, FP32 & BF16 mod, 1/2/4 cores)
+    {
+        const uint32_t M = 53, H = 128;
+        auto x_bf = f32_to_bf16_v(make_rand_f32(rng, M * H, -1.5f, 1.5f));
+        auto sc0_f = make_rand_f32(rng, H, -0.5f, 0.5f);
+        auto sc1_f = make_rand_f32(rng, H, -0.5f, 0.5f);
+        auto sh0_f = make_rand_f32(rng, H, -0.4f, 0.4f);
+        auto sh1_f = make_rand_f32(rng, H, -0.4f, 0.4f);
+        auto sc0_bf = f32_to_bf16_v(sc0_f), sc1_bf = f32_to_bf16_v(sc1_f);
+        auto sh0_bf = f32_to_bf16_v(sh0_f), sh1_bf = f32_to_bf16_v(sh1_f);
+        std::vector<float> mask(M, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) {
+            mask[m] = (m < 20u) ? 0.0f : ((m < 40u) ? 1.0f : 0.35f);
+        }
+
+        for (bool mod_fp32 : {true, false}) {
+            for (DiffusionNormKind nk : {DiffusionNormKind::LayerNorm, DiffusionNormKind::RmsNorm}) {
+                auto sc0_q = mod_fp32 ? sc0_f : bf16_to_f32_v(sc0_bf);
+                auto sc1_q = mod_fp32 ? sc1_f : bf16_to_f32_v(sc1_bf);
+                auto sh0_q = mod_fp32 ? sh0_f : bf16_to_f32_v(sh0_bf);
+                auto sh1_q = mod_fp32 ? sh1_f : bf16_to_f32_v(sh1_bf);
+                std::vector<float> sc_blend(M * H), sh_blend(M * H);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t h = 0; h < H; ++h) {
+                        sc_blend[m * H + h] = sc0_q[h] + mask[m] * (sc1_q[h] - sc0_q[h]);
+                        sh_blend[m * H + h] = sh0_q[h] + mask[m] * (sh1_q[h] - sh0_q[h]);
+                    }
+                }
+                auto ref = cpu_ref_adaln_zero(bf16_to_f32_v(x_bf), nullptr, nullptr,
+                                              sc_blend.data(), sh_blend.data(),
+                                              M, H, nk, 1e-6f, /*per_token_mod=*/true);
+
+                for (uint32_t nc : {1u, 2u, 4u}) {
+                    const uint64_t mod_vec_bytes = align_up_sz(H * (mod_fp32 ? 4u : 2u), 256u);
+                    AdaLnZeroConfig ac;
+                    ac.M = M; ac.hidden = H; ac.eps = 1e-6f;
+                    ac.norm_kind = nk;
+                    ac.has_weight = false; ac.has_bias = false;
+                    ac.has_scale = true; ac.has_shift = true;
+                    ac.per_token_mod = false;
+                    ac.dual_mask_mod = true;
+                    ac.mod_is_fp32 = mod_fp32;
+                    ac.tag_input = 4; ac.offset_input = 0;
+                    ac.tag_mod = 5; ac.offset_scale = 0; ac.offset_scale1 = mod_vec_bytes;
+                    ac.tag_shift = 6; ac.offset_shift = 0; ac.offset_shift1 = mod_vec_bytes;
+                    ac.tag_mask = 7; ac.offset_mask = 0;
+                    ac.tag_output = 8; ac.offset_output = 0;
+                    MultiCoreCmdBuffer cmd(nc, 0);
+                    emit_adaln_zero_4core(cmd, ac);
+                    IsaEmulator emu;
+                    emu.alloc_region(4, x_bf.size() * 2u + 256u, false, true);
+                    emu.alloc_region(5, 2u * mod_vec_bytes + 256u, false, true);
+                    emu.alloc_region(6, 2u * mod_vec_bytes + 256u, false, true);
+                    emu.alloc_region(7, M * 4u + 256u, false, true);
+                    emu.alloc_region(8, x_bf.size() * 2u + 256u, true, true);
+                    emu.write_region(4, 0, x_bf.data(), x_bf.size() * 2u);
+                    if (mod_fp32) {
+                        emu.write_region(5, 0, sc0_f.data(), H * 4u);
+                        emu.write_region(5, mod_vec_bytes, sc1_f.data(), H * 4u);
+                        emu.write_region(6, 0, sh0_f.data(), H * 4u);
+                        emu.write_region(6, mod_vec_bytes, sh1_f.data(), H * 4u);
+                    } else {
+                        emu.write_region(5, 0, sc0_bf.data(), H * 2u);
+                        emu.write_region(5, mod_vec_bytes, sc1_bf.data(), H * 2u);
+                        emu.write_region(6, 0, sh0_bf.data(), H * 2u);
+                        emu.write_region(6, mod_vec_bytes, sh1_bf.data(), H * 2u);
+                    }
+                    emu.write_region(7, 0, mask.data(), M * 4u);
+                    verify_and_run(cmd, emu, ("dual_mask_adaln_" + std::to_string(nc) + "c").c_str());
+                    std::vector<uint16_t> got(M * H);
+                    emu.read_region(8, 0, got.data(), got.size() * 2u);
+                    assert_acc(ref, bf16_to_f32_v(got), 0.9995, "dual_mask_adaln");
+                }
+            }
+        }
+    }
+
+    // 3. emit_gated_residual_4core with dual_mask_gate=true (linear & tanh, FP32 & BF16 gate, 1/2/4 cores)
+    {
+        const uint32_t M = 53, H = 128;
+        auto res_bf = f32_to_bf16_v(make_rand_f32(rng, M * H, -1.5f, 1.5f));
+        auto x_bf = f32_to_bf16_v(make_rand_f32(rng, M * H, -1.2f, 1.2f));
+        auto g0_f = make_rand_f32(rng, H, -0.8f, 0.8f);
+        auto g1_f = make_rand_f32(rng, H, -0.8f, 0.8f);
+        auto g0_bf = f32_to_bf16_v(g0_f), g1_bf = f32_to_bf16_v(g1_f);
+        std::vector<float> mask(M, 0.0f);
+        for (uint32_t m = 0; m < M; ++m) mask[m] = (m % 3u == 0u) ? 0.0f : ((m % 3u == 1u) ? 1.0f : 0.6f);
+
+        for (bool gate_fp32 : {true, false}) {
+            for (bool use_tanh : {false, true}) {
+                auto g0_q = gate_fp32 ? g0_f : bf16_to_f32_v(g0_bf);
+                auto g1_q = gate_fp32 ? g1_f : bf16_to_f32_v(g1_bf);
+                std::vector<float> g_blend(M * H);
+                for (uint32_t m = 0; m < M; ++m) {
+                    for (uint32_t h = 0; h < H; ++h) {
+                        g_blend[m * H + h] = g0_q[h] + mask[m] * (g1_q[h] - g0_q[h]);
+                    }
+                }
+                auto ref = cpu_ref_gated_residual(bf16_to_f32_v(res_bf), bf16_to_f32_v(x_bf),
+                                                  g_blend.data(), M, H, use_tanh, /*per_token_gate=*/true);
+                for (uint32_t nc : {1u, 2u, 4u}) {
+                    const uint64_t g_vec_bytes = align_up_sz(H * (gate_fp32 ? 4u : 2u), 256u);
+                    GatedResidualConfig gc;
+                    gc.M = M; gc.hidden = H;
+                    gc.apply_tanh = use_tanh;
+                    gc.per_token_gate = false;
+                    gc.dual_mask_gate = true;
+                    gc.gate_is_fp32 = gate_fp32;
+                    gc.tag_residual = 4; gc.offset_residual = 0;
+                    gc.tag_x = 5; gc.offset_x = 0;
+                    gc.tag_gate = 6; gc.offset_gate = 0; gc.offset_gate1 = g_vec_bytes;
+                    gc.tag_mask = 7; gc.offset_mask = 0;
+                    gc.tag_output = 8; gc.offset_output = 0;
+                    MultiCoreCmdBuffer cmd(nc, 0);
+                    emit_gated_residual_4core(cmd, gc);
+                    IsaEmulator emu;
+                    emu.alloc_region(4, res_bf.size() * 2u + 256u, false, true);
+                    emu.alloc_region(5, x_bf.size() * 2u + 256u, false, true);
+                    emu.alloc_region(6, 2u * g_vec_bytes + 256u, false, true);
+                    emu.alloc_region(7, M * 4u + 256u, false, true);
+                    emu.alloc_region(8, x_bf.size() * 2u + 256u, true, true);
+                    emu.write_region(4, 0, res_bf.data(), res_bf.size() * 2u);
+                    emu.write_region(5, 0, x_bf.data(), x_bf.size() * 2u);
+                    if (gate_fp32) {
+                        emu.write_region(6, 0, g0_f.data(), H * 4u);
+                        emu.write_region(6, g_vec_bytes, g1_f.data(), H * 4u);
+                    } else {
+                        emu.write_region(6, 0, g0_bf.data(), H * 2u);
+                        emu.write_region(6, g_vec_bytes, g1_bf.data(), H * 2u);
+                    }
+                    emu.write_region(7, 0, mask.data(), M * 4u);
+                    verify_and_run(cmd, emu, ("dual_mask_gres_" + std::to_string(nc) + "c").c_str());
+                    std::vector<uint16_t> got(M * H);
+                    emu.read_region(8, 0, got.data(), got.size() * 2u);
+                    assert_acc(ref, bf16_to_f32_v(got), 0.9995, "dual_mask_gres");
+                }
+            }
+        }
+    }
+}
+
 int main() {
     return test_fw::run_all("test_jit_diffusion_2d");
 }

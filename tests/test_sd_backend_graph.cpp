@@ -2946,6 +2946,213 @@ TEST_CASE(sd_standalone_flash_attn_softcap_and_alibi_parity) {
     ASSERT_TRUE(max_diff > 0.1f);
 }
 
+TEST_CASE(sd_dual_mask_mod_reciprocal_bias_and_unaligned_vit_mlp) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    XorShift rng;
+
+    // 1. Dual-branch masked timestep modulation (zero_cond_t topology):
+    //    t_emb [H, 2] -> SILU -> Linear(6*H) -> 12 chunks -> masked blend via REPEAT_4D(RESHAPE(mask_1d))
+    //    -> LayerNorm1 + AdaLN + Linear(QKV, +bias)
+    //    -> reciprocal SCALE(1/32) -> Linear(Out) -> SCALE(32) + bias -> GatedResidual1
+    //    -> LayerNorm2 + AdaLN + Linear(FC1, +bias) -> GELU -> Linear(FC2, +bias) -> GatedResidual2
+    {
+        std::vector<uint8_t> mem(32 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t H = 64, M = 24, FFN = 128;
+        ggml_tensor* img = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, H, M, 1);
+        ggml_tensor* t_emb = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, 2);
+        ggml_tensor* mod_idx = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, M, 1);
+        ggml_tensor* w_mod = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, 6 * H);
+        ggml_tensor* b_mod = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 6 * H);
+        ggml_tensor* w_q = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+        ggml_tensor* b_q = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* w_out = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, H);
+        ggml_tensor* b_out = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* w_fc1 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, FFN);
+        ggml_tensor* b_fc1 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, FFN);
+        ggml_tensor* w_fc2 = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, FFN, H);
+        ggml_tensor* b_fc2 = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+
+        ggml_tensor* mod_p = ggml_add(ctx, ggml_mul_mat(ctx, w_mod, ggml_silu(ctx, t_emb)), b_mod);
+        ggml_tensor* mod_1d = ggml_reshape_1d(ctx, mod_p, ggml_nelements(mod_p));
+        ggml_tensor* idx_3d = ggml_reshape_3d(ctx, mod_idx, 1, M, 1);
+        ggml_tensor* idx_rep = ggml_repeat_4d(ctx, idx_3d, H, M, 1, 1);
+
+        ggml_tensor* mods[6];
+        for (int k = 0; k < 6; ++k) {
+            ggml_tensor* v0 = ggml_view_1d(ctx, mod_1d, H, static_cast<size_t>(k) * H * sizeof(float));
+            ggml_tensor* v1 = ggml_view_1d(ctx, mod_1d, H, static_cast<size_t>(k + 6) * H * sizeof(float));
+            ggml_tensor* m0 = ggml_sub(ctx, ggml_repeat(ctx, v0, idx_rep), ggml_mul(ctx, idx_rep, v0));
+            ggml_tensor* m1 = ggml_mul(ctx, idx_rep, v1);
+            mods[k] = ggml_add(ctx, m0, m1);
+        }
+
+        // Stream 1: AdaLN -> Q -> reciprocal-scale Out + bias -> GatedRes1
+        ggml_tensor* n1 = ggml_norm(ctx, img, 1e-6f);
+        ggml_tensor* h1 = ggml_add(ctx, ggml_add(ctx, n1, ggml_mul(ctx, n1, mods[1])), mods[0]);
+        ggml_tensor* q = ggml_add(ctx, ggml_mul_mat(ctx, w_q, h1), b_q);
+        ggml_tensor* qs = ggml_scale(ctx, q, 1.0f / 32.0f);
+        ggml_tensor* o_mm = ggml_mul_mat(ctx, w_out, qs);
+        ggml_tensor* o_proj = ggml_add(ctx, ggml_scale(ctx, o_mm, 32.0f), b_out);
+        ggml_tensor* img1 = ggml_add(ctx, img, ggml_mul(ctx, o_proj, mods[2]));
+
+        // Stream 2: AdaLN2 -> FC1 -> GELU -> FC2 -> GatedRes2
+        ggml_tensor* n2 = ggml_norm(ctx, img1, 1e-6f);
+        ggml_tensor* h2 = ggml_add(ctx, ggml_add(ctx, n2, ggml_mul(ctx, n2, mods[4])), mods[3]);
+        ggml_tensor* fc1 = ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, w_fc1, h2), b_fc1));
+        ggml_tensor* fc2 = ggml_add(ctx, ggml_mul_mat(ctx, w_fc2, fc1), b_fc2);
+        ggml_tensor* out = ggml_add(ctx, img1, ggml_mul(ctx, fc2, mods[5]));
+
+        auto img_v = rand_vec(rng, M * H, -1.0f, 1.0f);
+        auto temb_v = rand_vec(rng, 2 * H, -0.8f, 0.8f);
+        std::vector<float> mask_v(M, 0.0f);
+        for (uint32_t m = M / 2u; m < M; ++m) mask_v[m] = 1.0f;
+
+        auto make_f16 = [&](size_t n, float lo, float hi, std::vector<float>& f_out) {
+            f_out = rand_vec(rng, n, lo, hi);
+            std::vector<ggml_fp16_t> h(n);
+            for (size_t j = 0; j < n; ++j) {
+                h[j] = ggml_fp32_to_fp16(f_out[j]);
+                f_out[j] = ggml_fp16_to_fp32(h[j]);
+            }
+            return h;
+        };
+        std::vector<float> wf_mod, wf_q, wf_out, wf_fc1, wf_fc2;
+        auto wh_mod = make_f16(6 * H * H, -0.15f, 0.15f, wf_mod);
+        auto wh_q   = make_f16(H * H, -0.2f, 0.2f, wf_q);
+        auto wh_out = make_f16(H * H, -0.2f, 0.2f, wf_out);
+        auto wh_fc1 = make_f16(FFN * H, -0.15f, 0.15f, wf_fc1);
+        auto wh_fc2 = make_f16(H * FFN, -0.15f, 0.15f, wf_fc2);
+        auto bm_v = rand_vec(rng, 6 * H, -0.1f, 0.1f);
+        auto bq_v = rand_vec(rng, H, -0.1f, 0.1f);
+        auto bo_v = rand_vec(rng, H, -0.1f, 0.1f);
+        auto b1_v = rand_vec(rng, FFN, -0.1f, 0.1f);
+        auto b2_v = rand_vec(rng, H, -0.1f, 0.1f);
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out,
+                           {{img, img_v}, {t_emb, temb_v}, {mod_idx, mask_v},
+                            {b_mod, bm_v}, {b_q, bq_v}, {b_out, bo_v}, {b_fc1, b1_v}, {b_fc2, b2_v}},
+                           {{w_mod, wh_mod}, {w_q, wh_q}, {w_out, wh_out}, {w_fc1, wh_fc1}, {w_fc2, wh_fc2}},
+                           got);
+
+        // Exact FP32 CPU reference
+        auto matmul_b = [](const std::vector<float>& x, const std::vector<float>& w, const std::vector<float>& b,
+                           uint32_t m_rows, uint32_t k_in, uint32_t n_out) {
+            std::vector<float> y(m_rows * n_out, 0.0f);
+            for (uint32_t r = 0; r < m_rows; ++r) {
+                for (uint32_t c = 0; c < n_out; ++c) {
+                    double acc = b[c];
+                    for (uint32_t k = 0; k < k_in; ++k) acc += static_cast<double>(x[r * k_in + k]) * w[c * k_in + k];
+                    y[r * n_out + c] = static_cast<float>(acc);
+                }
+            }
+            return y;
+        };
+        std::vector<float> silu_t(2 * H);
+        for (size_t j = 0; j < silu_t.size(); ++j) silu_t[j] = temb_v[j] / (1.0f + std::exp(-temb_v[j]));
+        auto mp = matmul_b(silu_t, wf_mod, bm_v, 2, H, 6 * H);
+        auto blend_mod = [&](int k) {
+            std::vector<float> v(M * H);
+            for (uint32_t r = 0; r < M; ++r) {
+                for (uint32_t c = 0; c < H; ++c) {
+                    float a0 = mp[k * H + c];
+                    float a1 = mp[(6 + k) * H + c];
+                    v[r * H + c] = a0 + mask_v[r] * (a1 - a0);
+                }
+            }
+            return v;
+        };
+        auto sh1 = blend_mod(0), sc1 = blend_mod(1), gt1 = blend_mod(2);
+        auto sh2 = blend_mod(3), sc2 = blend_mod(4), gt2 = blend_mod(5);
+        auto h1_ref = cpu_ref_adaln_zero(img_v, nullptr, nullptr, sc1.data(), sh1.data(),
+                                         M, H, DiffusionNormKind::LayerNorm, 1e-6f, true);
+        auto q_ref = matmul_b(h1_ref, wf_q, bq_v, M, H, H);
+        auto o_ref = matmul_b(q_ref, wf_out, bo_v, M, H, H);
+        auto img1_ref = cpu_ref_gated_residual(img_v, o_ref, gt1.data(), M, H, false, true);
+        auto h2_ref = cpu_ref_adaln_zero(img1_ref, nullptr, nullptr, sc2.data(), sh2.data(),
+                                         M, H, DiffusionNormKind::LayerNorm, 1e-6f, true);
+        auto fc1_ref = matmul_b(h2_ref, wf_fc1, b1_v, M, H, FFN);
+        for (float& v : fc1_ref) {
+            const float c = 0.7978845608f;
+            v = 0.5f * v * (1.0f + std::tanh(c * (v + 0.044715f * v * v * v)));
+        }
+        auto fc2_ref = matmul_b(fc1_ref, wf_fc2, b2_v, M, FFN, H);
+        auto out_ref = cpu_ref_gated_residual(img1_ref, fc2_ref, gt2.data(), M, H, false, true);
+
+        assert_close(out_ref, got, 6e-2f, "sd_dual_mask_mod_and_reciprocal_bias_block");
+        ggml_free(ctx);
+    }
+
+    // 2. Unaligned dense BF16 MLP (H=64, FFN=100 where 100 % 16 == 4):
+    //    Linear2D(64->100, +b) x2 -> Dual SwiGLU(100) -> FusedLinearResidual(100->64, +b, +x)
+    {
+        std::vector<uint8_t> mem(16 * 1024 * 1024, 0);
+        ggml_context* ctx = ggml_init({mem.size(), mem.data(), true});
+        const uint32_t H = 64, FFN = 100, M = 19;
+        ggml_tensor* x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* w_g = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, FFN);
+        ggml_tensor* b_g = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, FFN);
+        ggml_tensor* w_u = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, H, FFN);
+        ggml_tensor* b_u = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, FFN);
+        ggml_tensor* w_d = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, FFN, H);
+        ggml_tensor* b_d = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+
+        ggml_tensor* g = ggml_add(ctx, ggml_mul_mat(ctx, w_g, x), b_g);
+        ggml_tensor* u = ggml_add(ctx, ggml_mul_mat(ctx, w_u, x), b_u);
+        ggml_tensor* act = ggml_swiglu_split(ctx, g, u);
+        ggml_tensor* dn = ggml_add(ctx, ggml_mul_mat(ctx, w_d, act), b_d);
+        ggml_tensor* out = ggml_add(ctx, x, dn);
+
+        auto xv = rand_vec(rng, M * H, -1.0f, 1.0f);
+        auto make_f16 = [&](size_t n, std::vector<float>& f_out) {
+            f_out = rand_vec(rng, n, -0.2f, 0.2f);
+            std::vector<ggml_fp16_t> h(n);
+            for (size_t j = 0; j < n; ++j) {
+                h[j] = ggml_fp32_to_fp16(f_out[j]);
+                f_out[j] = ggml_fp16_to_fp32(h[j]);
+            }
+            return h;
+        };
+        std::vector<float> wgf, wuf, wdf;
+        auto wgh = make_f16(FFN * H, wgf);
+        auto wuh = make_f16(FFN * H, wuf);
+        auto wdh = make_f16(H * FFN, wdf);
+        auto bgv = rand_vec(rng, FFN, -0.15f, 0.15f);
+        auto buv = rand_vec(rng, FFN, -0.15f, 0.15f);
+        auto bdv = rand_vec(rng, H, -0.15f, 0.15f);
+
+        std::vector<float> got;
+        run_graph_and_read(dev, ctx, out,
+                           {{x, xv}, {b_g, bgv}, {b_u, buv}, {b_d, bdv}},
+                           {{w_g, wgh}, {w_u, wuh}, {w_d, wdh}},
+                           got);
+
+        std::vector<float> gv(M * FFN), uv(M * FFN), av(M * FFN), ref(M * H);
+        for (uint32_t m = 0; m < M; ++m) {
+            for (uint32_t f = 0; f < FFN; ++f) {
+                double ag = bgv[f], au = buv[f];
+                for (uint32_t h = 0; h < H; ++h) {
+                    ag += static_cast<double>(xv[m * H + h]) * wgf[f * H + h];
+                    au += static_cast<double>(xv[m * H + h]) * wuf[f * H + h];
+                }
+                const float g_val = static_cast<float>(ag);
+                const float u_val = static_cast<float>(au);
+                av[m * FFN + f] = (g_val / (1.0f + std::exp(-g_val))) * u_val;
+            }
+            for (uint32_t h = 0; h < H; ++h) {
+                double ad = bdv[h];
+                for (uint32_t f = 0; f < FFN; ++f) {
+                    ad += static_cast<double>(av[m * FFN + f]) * wdf[h * FFN + f];
+                }
+                ref[m * H + h] = xv[m * H + h] + static_cast<float>(ad);
+            }
+        }
+        assert_close(ref, got, 5e-2f, "sd_unaligned_vit_mlp_100");
+        ggml_free(ctx);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

@@ -127,6 +127,10 @@ struct SdGraphSegment {
     const ggml_tensor* adaln_norm_b = nullptr;
     const ggml_tensor* adaln_scale = nullptr;
     const ggml_tensor* adaln_shift = nullptr;
+    const ggml_tensor* adaln_scale1 = nullptr;    // Dual-branch masked AdaLN branch-1 scale [H]
+    const ggml_tensor* adaln_shift1 = nullptr;    // Dual-branch masked AdaLN branch-1 shift [H]
+    const ggml_tensor* adaln_mask = nullptr;      // Per-token F32 blend mask [M] (0 -> branch-0, 1 -> branch-1)
+    const ggml_tensor* adaln_mask_rep = nullptr;  // Absorbed REPEAT_4D(RESHAPE(mask)) node (never read on NPU)
     uint32_t adaln_mod_frames = 1; // >1 when scale/shift are [H, 1, T, 1] per-frame broadcast
     uint32_t adaln_mod_row_stride = 0; // >0 when scale/shift are strided per-token views of a base tensor
     uint64_t adaln_scale_elem_off = 0;
@@ -134,6 +138,9 @@ struct SdGraphSegment {
 
     const ggml_tensor* gres_residual = nullptr;
     const ggml_tensor* gres_gate = nullptr;
+    const ggml_tensor* gres_gate1 = nullptr;      // Dual-branch masked GatedResidual branch-1 gate [H]
+    const ggml_tensor* gres_mask = nullptr;       // Per-token F32 blend mask [M]
+    const ggml_tensor* gres_mask_rep = nullptr;   // Absorbed REPEAT_4D(RESHAPE(mask)) node (never read on NPU)
     bool gres_tanh = false;
     uint32_t gres_mod_frames = 1;  // >1 when gate is [H, 1, T, 1] per-frame broadcast
     uint32_t gres_gate_row_stride = 0; // >0 when gate is a strided per-token view of a base tensor

@@ -55,6 +55,9 @@ public:
     bool get_or_stage_pe_cos_sin(const ggml_tensor* pe_leaf, uint32_t tok_off, uint32_t S, uint32_t half_d,
                                  uint64_t& out_cos_dev_addr);
 
+    // Stage a small F32 auxiliary tensor (e.g. per-token blend mask) once per graph into aux_ion.
+    bool get_or_stage_f32_aux(const ggml_tensor* t, size_t n_elems, uint64_t& out_dev_addr);
+
     // Must be called BEFORE reading a tensor on host CPU (materializes any overlapping dirty entry).
     void prepare_cpu_read(const ggml_tensor* t);
 
@@ -146,6 +149,7 @@ private:
     std::unordered_map<const ggml_tensor*, int> last_use_;
     std::unordered_map<const ggml_tensor*, uint8_t> is_sink_;
     std::unordered_map<const ggml_tensor*, ResidentEntry> by_tensor_;
+    std::unordered_map<const ggml_tensor*, uint64_t> aux_f32_cache_;
     std::vector<FreeBlock> free_blocks_;
     std::vector<GgmlRange> direct_device_dirty_;
     uint64_t resident_cursor_ = 0;

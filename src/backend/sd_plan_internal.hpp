@@ -54,6 +54,16 @@ struct PeRopeMatch {
     std::vector<int> owned;              // Exclusive nodes belonging to this RoPE subgraph
 };
 
+struct MaskedModPairMatch {
+    const ggml_tensor* v0 = nullptr;       // [H] F32 branch-0 modulation vector (mask == 0)
+    const ggml_tensor* v1 = nullptr;       // [H] F32 branch-1 modulation vector (mask == 1)
+    const ggml_tensor* mask_1d = nullptr;  // [M] F32 per-token blend mask
+    const ggml_tensor* rep_idx = nullptr;  // Shared REPEAT_4D([H, S, N, 1]) of mask_1d
+    int rep_node_idx = -1;
+    int rsh_node_idx = -1;
+    std::vector<int> owned;                // Exclusive 5 nodes: ADD, SUB, REPEAT(v0), MUL(idx,v0), MUL(idx,v1)
+};
+
 struct SegmentPlanner {
     ggml_cgraph* cgraph;
     int n_nodes;
@@ -63,6 +73,7 @@ struct SegmentPlanner {
     std::unordered_map<const ggml_tensor*, std::vector<int>> consumers;
     std::vector<uint8_t> claimed;
     std::vector<SdGraphSegment> raw_segs;
+    std::vector<std::pair<int, int>> masked_mod_repeats; // (rep_node_idx, optional rsh_node_idx)
     struct NodeBufInfo {
         const void* buf = nullptr;
         uint64_t lo = 0;
@@ -100,6 +111,8 @@ struct SegmentPlanner {
     void match_upscale(int i, const ggml_tensor* n);
     void match_adaln(int i, const ggml_tensor* n);
     void match_gated_residual(int i, const ggml_tensor* n);
+    bool try_match_masked_mod_pair(const ggml_tensor* t, uint32_t H, uint32_t M,
+                                   MaskedModPairMatch& out) const;
     void match_linear(int i, const ggml_tensor* n);
 
     // P1 lightweight NPU matchers (sd_plan.cpp)

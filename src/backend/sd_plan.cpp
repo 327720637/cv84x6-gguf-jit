@@ -199,11 +199,11 @@ bool SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
     owned.erase(std::unique(owned.begin(), owned.end()), owned.end());
     // Allow external NPU-read F32 computed activations to defer exact resident-producer
     // verification until merge_all() (after Pass 1a+1b+1c have claimed all producers).
-    const ggml_tensor* opt_res[12];
+    const ggml_tensor* opt_res[20];
     size_t n_opt_res = 0;
     auto maybe_add = [&](const ggml_tensor* t) {
         if (t && t->op != GGML_OP_NONE && t->type == GGML_TYPE_F32 && ggml_is_contiguous(t) &&
-            n_opt_res < 12u) {
+            n_opt_res < 20u) {
             opt_res[n_opt_res++] = t;
         }
     };
@@ -217,6 +217,14 @@ bool SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
     maybe_add(seg.glu_up_input);
     maybe_add(seg.lin_residual);
     maybe_add(seg.gres_residual);
+    maybe_add(seg.adaln_scale);
+    maybe_add(seg.adaln_scale1);
+    maybe_add(seg.adaln_shift);
+    maybe_add(seg.adaln_shift1);
+    maybe_add(seg.adaln_mask_rep);
+    maybe_add(seg.gres_gate);
+    maybe_add(seg.gres_gate1);
+    maybe_add(seg.gres_mask_rep);
     if (has_deferral_hazard(owned, opt_res, n_opt_res)) return false;
     seg.owned_nodes = std::move(owned);
     seg.last_node_idx = seg.owned_nodes.back();
@@ -2511,6 +2519,100 @@ void SegmentPlanner::match_upscale(int i, const ggml_tensor* n) {
     }
 }
 
+// Pure-topological matcher for masked dual-branch modulation selector:
+//   ADD(SUB(REPEAT(v0, idx), MUL(idx, v0)), MUL(idx, v1))
+// where idx = REPEAT_4D([RESHAPE_3D(]mask_1d[)], [H, S, N, 1]),
+//       v0, v1 are 1D contiguous [H] F32 vectors, and mask_1d is contiguous [M] F32.
+bool SegmentPlanner::try_match_masked_mod_pair(const ggml_tensor* t, uint32_t H, uint32_t M,
+                                               MaskedModPairMatch& out) const {
+    if (!t || t->op != GGML_OP_ADD || t->type != GGML_TYPE_F32 || !t->src[0] || !t->src[1]) return false;
+    if (t->ne[0] != static_cast<int64_t>(H) || static_cast<uint32_t>(ggml_nrows(t)) != M) return false;
+    int t_i = -1;
+    if (!is_unclaimed_node(t, t_i) || use_count(t) != 1) return false;
+
+    const ggml_tensor* sub0 = nullptr;
+    const ggml_tensor* mul1 = nullptr;
+    if (t->src[0]->op == GGML_OP_SUB && t->src[1]->op == GGML_OP_MUL) {
+        sub0 = t->src[0];
+        mul1 = t->src[1];
+    } else if (t->src[1]->op == GGML_OP_SUB && t->src[0]->op == GGML_OP_MUL) {
+        sub0 = t->src[1];
+        mul1 = t->src[0];
+    } else {
+        return false;
+    }
+    int sub0_i = -1, mul1_i = -1;
+    if (!is_unclaimed_node(sub0, sub0_i) || !is_unclaimed_node(mul1, mul1_i) ||
+        use_count(sub0) != 1 || use_count(mul1) != 1 ||
+        !sub0->src[0] || !sub0->src[1] || !mul1->src[0] || !mul1->src[1]) {
+        return false;
+    }
+
+    const ggml_tensor* rep0 = sub0->src[0];
+    const ggml_tensor* mul0 = sub0->src[1];
+    int rep0_i = -1, mul0_i = -1;
+    if (rep0->op != GGML_OP_REPEAT || mul0->op != GGML_OP_MUL ||
+        !is_unclaimed_node(rep0, rep0_i) || !is_unclaimed_node(mul0, mul0_i) ||
+        use_count(rep0) != 1 || use_count(mul0) != 1 ||
+        !rep0->src[0] || !mul0->src[0] || !mul0->src[1]) {
+        return false;
+    }
+
+    const ggml_tensor* v0 = rep0->src[0];
+    if (v0->type != GGML_TYPE_F32 || !ggml_is_contiguous(v0) ||
+        v0->ne[0] != static_cast<int64_t>(H) || ggml_nrows(v0) != 1) {
+        return false;
+    }
+    const ggml_tensor* idx_t = nullptr;
+    if (mul0->src[0] == v0) idx_t = mul0->src[1];
+    else if (mul0->src[1] == v0) idx_t = mul0->src[0];
+    else return false;
+    if (!idx_t || idx_t->op != GGML_OP_REPEAT || idx_t->type != GGML_TYPE_F32 ||
+        !ggml_are_same_shape(idx_t, t) || !idx_t->src[0]) {
+        return false;
+    }
+
+    const ggml_tensor* v1 = nullptr;
+    if (mul1->src[0] == idx_t) v1 = mul1->src[1];
+    else if (mul1->src[1] == idx_t) v1 = mul1->src[0];
+    else return false;
+    if (!v1 || v1->type != GGML_TYPE_F32 || !ggml_is_contiguous(v1) ||
+        v1->ne[0] != static_cast<int64_t>(H) || ggml_nrows(v1) != 1) {
+        return false;
+    }
+
+    int idx_i = -1;
+    if (!is_unclaimed_node(idx_t, idx_i)) return false;
+
+    const ggml_tensor* rsh = idx_t->src[0];
+    if (rsh->type != GGML_TYPE_F32 || rsh->ne[0] != 1 ||
+        static_cast<uint32_t>(ggml_nelements(rsh)) != M) {
+        return false;
+    }
+    const ggml_tensor* mask_1d = rsh;
+    int rsh_i = -1;
+    if (rsh->op == GGML_OP_RESHAPE && rsh->src[0] &&
+        rsh->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(rsh->src[0]) &&
+        static_cast<uint32_t>(ggml_nelements(rsh->src[0])) == M) {
+        int cand_rsh_i = -1;
+        if (is_unclaimed_node(rsh, cand_rsh_i) && use_count(rsh) == 1) {
+            rsh_i = cand_rsh_i;
+        }
+        mask_1d = rsh->src[0];
+    } else if (!ggml_is_contiguous(mask_1d)) {
+        return false;
+    }
+
+    out.v0 = v0;
+    out.v1 = v1;
+    out.mask_1d = mask_1d;
+    out.rep_idx = idx_t;
+    out.rep_node_idx = idx_i;
+    out.rsh_node_idx = rsh_i;
+    out.owned = {rep0_i, mul0_i, sub0_i, mul1_i, t_i};
+    return true;
+}
+
 void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
     if ((n->op == GGML_OP_NORM || n->op == GGML_OP_RMS_NORM) && n->src[0] &&
         n->type == GGML_TYPE_F32 && n->src[0]->type == GGML_TYPE_F32 &&
@@ -2595,9 +2697,33 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
 
             uint32_t mod_row_stride = 0;
             uint64_t sc_elem_off = 0, sh_elem_off = 0;
+            const ggml_tensor* scale1_t = nullptr;
+            const ggml_tensor* shift1_t = nullptr;
+            const ggml_tensor* mask_t = nullptr;
+            const ggml_tensor* mask_rep_t = nullptr;
+            int mask_rep_idx = -1;
+            int mask_rsh_idx = -1;
             if (mod_frames == 1u) {
                 const uint32_t M_rows = static_cast<uint32_t>(ggml_nrows(n->src[0]));
                 const uint32_t H_cols = static_cast<uint32_t>(n->src[0]->ne[0]);
+                MaskedModPairMatch sc_mp, sh_mp;
+                if (M_rows > 1u && try_match_masked_mod_pair(scale_t, H_cols, M_rows, sc_mp) &&
+                    (!shift_t || (try_match_masked_mod_pair(shift_t, H_cols, M_rows, sh_mp) &&
+                                  sh_mp.mask_1d == sc_mp.mask_1d &&
+                                  sh_mp.rep_idx == sc_mp.rep_idx))) {
+                    scale_t = sc_mp.v0;
+                    scale1_t = sc_mp.v1;
+                    mask_t = sc_mp.mask_1d;
+                    mask_rep_t = sc_mp.rep_idx;
+                    mask_rep_idx = sc_mp.rep_node_idx;
+                    mask_rsh_idx = sc_mp.rsh_node_idx;
+                    owned.insert(owned.end(), sc_mp.owned.begin(), sc_mp.owned.end());
+                    if (shift_t) {
+                        shift_t = sh_mp.v0;
+                        shift1_t = sh_mp.v1;
+                        owned.insert(owned.end(), sh_mp.owned.begin(), sh_mp.owned.end());
+                    }
+                }
                 auto unwrap_strided_mod = [&](const ggml_tensor* t, const ggml_tensor*& out_base,
                                               uint32_t& out_stride, uint64_t& out_off,
                                               std::vector<int>& extra_owned) -> bool {
@@ -2652,7 +2778,7 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
                 uint32_t sc_st = 0, sh_st = 0;
                 uint64_t sc_off = 0, sh_off = 0;
                 std::vector<int> mod_owned;
-                if (M_rows > 1u && unwrap_strided_mod(scale_t, sc_base, sc_st, sc_off, mod_owned)) {
+                if (!mask_t && M_rows > 1u && unwrap_strided_mod(scale_t, sc_base, sc_st, sc_off, mod_owned)) {
                     if (!shift_t) {
                         scale_t = sc_base;
                         mod_row_stride = sc_st;
@@ -2681,11 +2807,17 @@ void SegmentPlanner::match_adaln(int i, const ggml_tensor* n) {
             seg.adaln_norm_b = nb;
             seg.adaln_scale = scale_t;
             seg.adaln_shift = shift_t;
+            seg.adaln_scale1 = scale1_t;
+            seg.adaln_shift1 = shift1_t;
+            seg.adaln_mask = mask_t;
+            seg.adaln_mask_rep = mask_rep_t;
             seg.adaln_mod_frames = mod_frames;
             seg.adaln_mod_row_stride = mod_row_stride;
             seg.adaln_scale_elem_off = sc_elem_off;
             seg.adaln_shift_elem_off = sh_elem_off;
-            claim(seg, owned);
+            if (claim(seg, owned) && mask_rep_idx >= 0) {
+                masked_mod_repeats.push_back({mask_rep_idx, mask_rsh_idx});
+            }
         };
 
         auto is_scale_compat = [&](const ggml_tensor* scale_t, uint32_t& out_frames) -> bool {
@@ -2846,6 +2978,14 @@ void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
                     ggml_are_same_shape(an, mul_out) && (an->src[0] == mul_out || an->src[1] == mul_out)) {
                     const ggml_tensor* res_t = (an->src[0] == mul_out) ? an->src[1] : an->src[0];
                     if (res_t && res_t->type == GGML_TYPE_F32 && ggml_are_same_shape(res_t, mul_out)) {
+                        // Do not mis-claim masked dual-branch modulation selector
+                        // ADD(SUB(REPEAT(v0), MUL(idx, v0)), MUL(idx, v1)) as a GatedResidual!
+                        if (x_t->op == GGML_OP_REPEAT && x_t->src[0] && x_t->src[0]->ne[0] == 1 &&
+                            res_t->op == GGML_OP_SUB && res_t->src[0] && res_t->src[0]->op == GGML_OP_REPEAT &&
+                            res_t->src[1] && res_t->src[1]->op == GGML_OP_MUL &&
+                            (res_t->src[1]->src[0] == x_t || res_t->src[1]->src[1] == x_t)) {
+                            return;
+                        }
                         owned.push_back(add_idx);
                         bool use_tanh = false;
                         const ggml_tensor* raw_gate = g_t;
@@ -2869,7 +3009,26 @@ void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
                         }
                         uint32_t gate_row_stride = 0;
                         uint64_t gate_elem_off = 0;
-                        if (mod_frames == 1u && raw_gate && !ggml_is_contiguous(raw_gate) &&
+                        const ggml_tensor* gate1_t = nullptr;
+                        const ggml_tensor* mask_t = nullptr;
+                        const ggml_tensor* mask_rep_t = nullptr;
+                        int mask_rep_idx = -1;
+                        int mask_rsh_idx = -1;
+                        if (mod_frames == 1u) {
+                            const uint32_t M_rows = static_cast<uint32_t>(ggml_nrows(x_t));
+                            const uint32_t H_cols = static_cast<uint32_t>(x_t->ne[0]);
+                            MaskedModPairMatch g_mp;
+                            if (M_rows > 1u && try_match_masked_mod_pair(raw_gate, H_cols, M_rows, g_mp)) {
+                                raw_gate = g_mp.v0;
+                                gate1_t = g_mp.v1;
+                                mask_t = g_mp.mask_1d;
+                                mask_rep_t = g_mp.rep_idx;
+                                mask_rep_idx = g_mp.rep_node_idx;
+                                mask_rsh_idx = g_mp.rsh_node_idx;
+                                owned.insert(owned.end(), g_mp.owned.begin(), g_mp.owned.end());
+                            }
+                        }
+                        if (!mask_t && mod_frames == 1u && raw_gate && !ggml_is_contiguous(raw_gate) &&
                             raw_gate->type == GGML_TYPE_F32) {
                             const uint32_t M_rows = static_cast<uint32_t>(ggml_nrows(x_t));
                             const uint32_t H_cols = static_cast<uint32_t>(x_t->ne[0]);
@@ -2928,11 +3087,16 @@ void SegmentPlanner::match_gated_residual(int i, const ggml_tensor* n) {
                         seg.output = an;
                         seg.gres_residual = res_t;
                         seg.gres_gate = raw_gate;
+                        seg.gres_gate1 = gate1_t;
+                        seg.gres_mask = mask_t;
+                        seg.gres_mask_rep = mask_rep_t;
                         seg.gres_tanh = use_tanh;
                         seg.gres_mod_frames = mod_frames;
                         seg.gres_gate_row_stride = gate_row_stride;
                         seg.gres_gate_elem_off = gate_elem_off;
-                        claim(seg, owned);
+                        if (claim(seg, owned) && mask_rep_idx >= 0) {
+                            masked_mod_repeats.push_back({mask_rep_idx, mask_rsh_idx});
+                        }
                     }
                 }
             }
@@ -2966,7 +3130,7 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
                               (n->src[0]->type == GGML_TYPE_BF16 ||
                                n->src[0]->type == GGML_TYPE_F16 ||
                                n->src[0]->type == GGML_TYPE_F32) &&
-                              (K % 16u) == 0 && K >= 16u;
+                              K >= 16u && K <= 65500u && N_out <= 65500u;
         if ((is_dq2 || is_dense) && (M >= 4u || (static_cast<uint64_t>(N_out) * K >= 16384ULL))) {
             std::vector<int> owned = {i};
             if (n->src[0] != w_leaf) {
@@ -3004,8 +3168,9 @@ void SegmentPlanner::match_linear(int i, const ggml_tensor* n) {
                 }
             }
 
-            if (cur == n) {
-                // Absorb optional same-inner-dim RESHAPE before bias ADD (e.g. [Cout, T*B] -> [Cout, T, B])
+            // Absorb optional same-inner-dim RESHAPE before bias ADD (e.g. [Cout, T*B] -> [Cout, T, B])
+            // Applies both directly after MUL_MAT and after reciprocal SCALE(s)->MUL_MAT->SCALE(1/s).
+            {
                 int r_idx = find_single_consumer(cur, cur_idx);
                 if (r_idx >= 0) {
                     const ggml_tensor* rn = ggml_graph_node(cgraph, r_idx);
@@ -3260,9 +3425,14 @@ void SegmentPlanner::match_glu(int i, const ggml_tensor* n) {
         return;
     }
     const uint32_t ffn = static_cast<uint32_t>(n->ne[0]);
-    if (ffn == 0 || (ffn % 64u) != 0 || ggml_nrows(n) < 1) return;
-    const bool swapped = (op_param_i32(n, 1) != 0);
     const ggml_tensor* up_in = n->src[1];
+    if (ffn == 0 || ggml_nrows(n) < 1) return;
+    if (up_in) {
+        if (ffn < 16u || ffn > 65500u) return;
+    } else {
+        if ((ffn % 64u) != 0) return;
+    }
+    const bool swapped = (op_param_i32(n, 1) != 0);
     if (up_in && (up_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(up_in) ||
                   !ggml_are_same_shape(n->src[0], up_in))) {
         return;
@@ -4112,6 +4282,35 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
         }
     }
 
+    // Reserve dead shared REPEAT_4D(RESHAPE_3D(mask_1d)) nodes whose consumers were all claimed
+    // by dual-mask AdaLN/GatedResidual in Pass 1b, so Pass 1c cannot claim them as Upsample/Copy.
+    // merge_all() re-verifies full consumer ownership before attaching them to the first consumer.
+    for (const auto& pr : masked_mod_repeats) {
+        const int rep_i = pr.first;
+        const int rsh_i = pr.second;
+        if (rep_i < 0 || rep_i >= n_nodes || claimed[static_cast<size_t>(rep_i)]) continue;
+        const ggml_tensor* rn = ggml_graph_node(cgraph, rep_i);
+        if (!rn || (rn->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
+        auto cit = consumers.find(rn);
+        if (cit == consumers.end() || cit->second.empty()) continue;
+        bool all_claimed = true;
+        for (int cj : cit->second) {
+            if (cj < 0 || cj >= n_nodes || !claimed[static_cast<size_t>(cj)]) {
+                all_claimed = false;
+                break;
+            }
+        }
+        if (all_claimed) {
+            claimed[static_cast<size_t>(rep_i)] = 1u;
+            if (rsh_i >= 0 && rsh_i < n_nodes && !claimed[static_cast<size_t>(rsh_i)]) {
+                const ggml_tensor* rsh_n = ggml_graph_node(cgraph, rsh_i);
+                if (rsh_n && !(rsh_n->flags & GGML_TENSOR_FLAG_OUTPUT)) {
+                    claimed[static_cast<size_t>(rsh_i)] = 1u;
+                }
+            }
+        }
+    }
+
     // Pass 1b.5: Per-row / scalar broadcast MUL (absorbs SIGMOID + SCALE(alpha) head gating
     // before Pass 1c claims SIGMOID/SCALE standalone), and decomposed Mish
     // MUL(x, TANH(LOG(ADD(EXP(x), EXP(SUB(x, x)))))) -> 1-launch NPU Mish.
@@ -4318,8 +4517,15 @@ void visit_segment_tensor_ptrs(SdGraphSegment& seg, Fn&& fn) {
     fn(seg.adaln_norm_b);
     fn(seg.adaln_scale);
     fn(seg.adaln_shift);
+    fn(seg.adaln_scale1);
+    fn(seg.adaln_shift1);
+    fn(seg.adaln_mask);
+    fn(seg.adaln_mask_rep);
     fn(seg.gres_residual);
     fn(seg.gres_gate);
+    fn(seg.gres_gate1);
+    fn(seg.gres_mask);
+    fn(seg.gres_mask_rep);
     fn(seg.attn_q);
     fn(seg.attn_k);
     fn(seg.attn_v);
