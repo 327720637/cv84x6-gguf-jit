@@ -2997,6 +2997,12 @@ uint32_t emit_dq2_fused_swiglu_4core(MultiCoreCmdBuffer& cmd_buf,
             emit_mm_ar_clamp_f32(st, c_dim, w_dim, up_f, up_f, -lim, lim);
             emit_mm_ar_const(st, ArEuType::Add, TiuPrec::Fp32, c_dim, w_dim, up_f, up_f, one_u);
             detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
+        } else if (cfg.act == GluAct::ReluSqr) {
+            emit_mm_ar_const(st, ArEuType::Max, TiuPrec::Fp32, c_dim, w_dim, gate_f, gate_f, 0u);
+            emit_mm_ar_bin(st, ArEuType::Mul, TiuPrec::Fp32, c_dim, w_dim, gate_f, gate_f, gate_f);
+            emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);
+            add_bias(up_f, u_bias);
+            detail::multiply_to_bf16(st, c_dim, w_dim, o_bf, gate_f, up_f);
         } else {
             emit_lmem_fp32_sigmoid(st, c_dim, w_dim, gate_f, sig_f, tmp0, tmp1, tmp2, sig_f);
             emit_mm_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, c_dim, w_dim, up_f, u_bf);

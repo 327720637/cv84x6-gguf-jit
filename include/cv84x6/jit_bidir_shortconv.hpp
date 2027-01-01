@@ -342,6 +342,60 @@ uint32_t emit_parallel_dense_moe_4core(MultiCoreCmdBuffer& cmd_buf,
                                        const ParallelDenseMoeConfig& cfg,
                                        uint16_t& msg);
 
+// 1/2/4-Core Channel-Wise Linear Interpolation (Lerp):
+//   out[m, ch] = bf16(fp32(y_conv[m, ch]) + (fp32(y_attn[m, ch]) - fp32(y_conv[m, ch])) * mix_w[ch])
+struct LocalMixLerpConfig {
+    uint32_t M = 1;
+    uint32_t hidden = 768;       // Multiple of (num_cores * 16)
+
+    uint8_t tag_act = 4;
+    uint64_t offset_y_attn = 0;  // [M, hidden] BF16
+    uint64_t offset_y_conv = 0;  // [M, hidden] BF16
+    uint64_t offset_out = 0;     // [M, hidden] BF16 (may alias offset_y_attn or offset_y_conv)
+
+    uint8_t tag_weights = 9;
+    uint64_t offset_mix_w = 0;   // [hidden] FP32
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_local_mix_lerp_4core(MultiCoreCmdBuffer& cmd_buf, const LocalMixLerpConfig& cfg);
+
+// 1/2/4-Core Gated Cross-Layer Value Residual:
+//   Input z:      [M, z_stride] BF16 (z_stride >= n_kv * (1 + n_kv_0))
+//   Input v_in:   [M, n_kv * head_dim] BF16
+//   Input v0:     [M, n_kv_0 * head_dim] BF16 (anchor layer raw V projection)
+//   Weight lambda:[n_kv, n_kv_0] FP32 (row-major: head g, anchor head h)
+//   Output v_out: [M, n_kv * head_dim] BF16 (may alias v_in)
+//   Computation (FP32 internal):
+//     gate[m, g]     = gate_scale * sigmoid(z[m, g] * z_scale)
+//     mix[m, g, h]   = tanh(z[m, n_kv + g * n_kv_0 + h] * z_scale) + lambda[g, h]
+//     v_out[m, g, d] = bf16(gate[m, g] * v_in[m, g, d] + sum_{h=0..n_kv_0-1} mix[m, g, h] * v0[m, h, d])
+struct ValueResidualConfig {
+    uint32_t M = 1;
+    uint32_t n_kv = 12;
+    uint32_t n_kv_0 = 12;
+    uint32_t head_dim = 64;      // Multiple of 16
+    uint32_t z_stride = 156;     // Row stride of z in BF16 elements (>= n_kv * (1 + n_kv_0))
+    float z_scale = 1.0f;
+    float gate_scale = 2.0f;
+
+    uint8_t tag_act = 4;
+    uint64_t offset_v_in = 0;    // [M, n_kv * head_dim] BF16
+    uint64_t offset_v0 = 0;      // [M, n_kv_0 * head_dim] BF16
+    uint64_t offset_z = 0;       // [M, z_stride] BF16
+    uint64_t offset_v_out = 0;   // [M, n_kv * head_dim] BF16
+
+    uint8_t tag_lambda = 9;
+    uint64_t offset_lambda = 0;  // [n_kv, n_kv_0] FP32
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+uint32_t emit_value_residual_4core(MultiCoreCmdBuffer& cmd_buf, const ValueResidualConfig& cfg);
+
 // Pure CPU FP32 reference helpers for unit testing & G3 ISA emulation verification
 void cpu_ref_bidir_attention(const float* q, const float* k, const float* v,
                              const float* mask_f32, uint32_t S, uint32_t kv_bucket,
@@ -358,5 +412,12 @@ void cpu_ref_gated_conv2d_dw(const float* proj, const float* conv_w_tap_major,
                              uint32_t grid_h, uint32_t grid_w, uint32_t hidden,
                              uint32_t kh, uint32_t kw, bool has_spatial_conv,
                              float* out);
+
+void cpu_ref_local_mix_lerp(const float* y_attn, const float* y_conv, const float* mix_w,
+                            uint32_t M, uint32_t hidden, float* out);
+
+void cpu_ref_value_residual(const float* v_in, const float* v0, const float* z, const float* lambda,
+                            uint32_t M, uint32_t n_kv, uint32_t n_kv_0, uint32_t head_dim,
+                            uint32_t z_stride, float z_scale, float gate_scale, float* v_out);
 
 } // namespace cv84x6

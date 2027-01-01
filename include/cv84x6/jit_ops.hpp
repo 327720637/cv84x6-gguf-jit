@@ -18,6 +18,7 @@ enum class GluAct : uint8_t {
     GeluTanh = 1,
     GeluErf = 2,
     SwigluOai = 3,
+    ReluSqr = 4,
 };
 
 struct RmsNormConfig {
@@ -80,6 +81,8 @@ struct ResidualRmsNormConfig {
     uint32_t M = 1;
     uint32_t hidden = 1024;   // Multiple of 16
     float eps = 1e-6f;
+    float scale_a = 1.0f;     // Optional pre-add scalar multiplier on input A
+    float scale_b = 1.0f;     // Optional pre-add scalar multiplier on input B
 
     uint8_t tag_a = 4;
     uint8_t tag_b = 4;
@@ -105,6 +108,8 @@ struct ResidualLayerNormConfig {
     uint32_t M = 1;
     uint32_t hidden = 1024;   // Multiple of 16
     float eps = 1e-6f;
+    float scale_a = 1.0f;     // Optional pre-add scalar multiplier on input A
+    float scale_b = 1.0f;     // Optional pre-add scalar multiplier on input B
     bool has_bias = true;
 
     uint8_t tag_a = 4;
@@ -255,6 +260,8 @@ struct SwiGluConfig {
 struct ResidualAddConfig {
     uint32_t M = 1;
     uint32_t hidden = 1024;   // Multiple of (num_cores * 16)
+    float scale_a = 1.0f;     // Optional pre-add scalar multiplier on input A
+    float scale_b = 1.0f;     // Optional pre-add scalar multiplier on input B
 
     uint8_t tag_a = 4;
     uint8_t tag_b = 4;

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Upstream llama.cpp v1.2.0 Backend Plugin Automated Test Suite (Zero-Hardware CI)
+# Upstream llama.cpp v1.3.0 Backend Plugin Automated Test Suite (Zero-Hardware CI)
 #
 # Fixed CI contract:
 #   Inputs (env vars or CLI flags):
@@ -88,7 +88,7 @@ cleanup() {
 trap cleanup EXIT
 
 SUITE_START="$(date +%s)"
-echo "=== [Upstream Plugin CI] llama.cpp v1.2.0 Backend Verification ==="
+echo "=== [Upstream Plugin CI] llama.cpp v1.3.0 Backend Verification ==="
 echo "  PLUGIN_SO = ${PLUGIN_SO}"
 echo "  LLAMA_BIN = ${LLAMA_BIN}"
 
@@ -148,7 +148,7 @@ OPS_FILTER='RMS_NORM,ROPE,SOFT_MAX,SWIGLU,GEGLU,GEGLU_ERF,GET_ROWS,SET_ROWS'
 ARCHS_TMP="${WORK_TMP}/archs_tmp"
 mkdir -p "${ARCHS_TMP}"
 ARCHS_LOG="${WORK_TMP}/archs.log"
-ARCHS_REGEX='^(qwen2|qwen3|qwen3moe|qwen35|qwen35moe|llama|olmoe|gemma4|minicpm5_moe|nanbeige)$'
+ARCHS_REGEX='^(qwen2|qwen3|qwen3moe|qwen35|qwen35moe|llama|olmoe|gemma4|minicpm5_moe|nanbeige|aion|quark)$'
 
 MTMD_LOG="${WORK_TMP}/mtmd.log"
 MTMD_REGEX='^(mlp|qwen2vl_merger|qwen2\.5vl_merger|qwen3vl_merger|gemma4uv|minicpmv4_7)$'

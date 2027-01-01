@@ -41,6 +41,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
         runs_equal(it->second.dom_runs, params.dom_runs) &&
         it->second.num_cores == num_cores && it->second.core_start == core_start &&
         it->second.includes_head == params.fuse_head_here &&
+        it->second.apply_embd_norm == apply_embd_norm_on_npu &&
         it->second.head_M == params.head_M &&
         it->second.head_row_start == params.head_row_start) {
         ctx.stats.plan_cache_hits++;
@@ -59,10 +60,16 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
         const uint64_t off_q = alloc_a(static_cast<uint64_t>(params.cur_M) * max_q_dim * 2ULL);
         const uint64_t off_k = alloc_a(static_cast<uint64_t>(params.cur_M) * max_kv_dim * 2ULL);
         const uint64_t off_v = alloc_a(static_cast<uint64_t>(params.cur_M) * max_kv_dim * 2ULL);
+        const uint64_t off_v0 =
+            any_value_res ? alloc_a(static_cast<uint64_t>(params.cur_M) * v0_n_kv * v0_head_dim * 2ULL) : 0ULL;
+        const uint64_t off_vres_z =
+            any_value_res ? alloc_a(static_cast<uint64_t>(params.cur_M) * max_vres_z_padded * 2ULL) : 0ULL;
         const uint64_t off_attn_gate =
             any_attn_gate ? alloc_a(static_cast<uint64_t>(params.cur_M) * max_gate_dim * 2ULL) : 0ULL;
         const uint64_t off_attn_out = alloc_a(static_cast<uint64_t>(params.cur_M) * std::max(max_q_dim, H) * 2ULL);
         const uint64_t off_proj_tmp = alloc_a(static_cast<uint64_t>(params.cur_M) * H * 2ULL);
+        const uint64_t off_conv_tmp =
+            any_parallel_shortconv ? alloc_a(static_cast<uint64_t>(params.cur_M) * H * 2ULL) : 0ULL;
         const uint64_t off_ffn_act = alloc_a(static_cast<uint64_t>(params.cur_M) * max_ffn * 2ULL);
         const uint64_t act_total = acur;
 
@@ -88,14 +95,19 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
         };
         cmd.emit_all_cores_barrier(next_msg());
 
-        // Optional weightless input embd_norm on NPU
-        if (g.has_embd_norm) {
+        // Optional input embd_norm on NPU (weighted or weightless; skipped if already run in prefix)
+        if (apply_embd_norm_on_npu && g.has_embd_norm) {
             RmsNormConfig en;
             en.M = params.cur_M;
             en.hidden = H;
             en.eps = g.embd_norm_eps;
-            en.has_weight = false;
+            en.has_weight = (g.embd_norm_w != nullptr);
             en.tag_input = kTagActNeuron;
+            if (g.embd_norm_w != nullptr) {
+                if (g.embd_norm_w->buffer != wbuf0_hdl) return nullptr;
+                en.tag_weight = kTagLayerWeights;
+                en.offset_weight = wbuf0->offset_of(g.embd_norm_w);
+            }
             en.tag_output = kTagActNeuron;
             en.offset_input = off_hidden;
             en.offset_output = off_hidden;
@@ -171,7 +183,9 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 const bool has_sep_gate = (l.attn_output_gate && l.attn_gate_w != nullptr);
                 const uint32_t gate_dim = l.attn_output_gate_per_head ? l.n_heads : (l.n_heads * l.head_dim);
 
-                // Q, K, V (+ optional separate attn_gate) projections
+                // Q, K, V (+ optional separate attn_gate) projections.
+                // Value-residual anchor layer writes V directly to off_v0 (zero copy!).
+                const uint64_t v_buf_off = l.is_value_residual_anchor ? off_v0 : off_v;
                 RepackedTensorInfo qm{}, km{}, vm{}, gm_attn{};
                 BufferContext *qb = nullptr, *kb = nullptr, *vb = nullptr, *gb_attn = nullptr;
                 const bool can_multi =
@@ -210,7 +224,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                     };
                     mm.projs.push_back(make_spec(l.n_heads * l.head_dim, qm, off_q, l.wq_b));
                     mm.projs.push_back(make_spec(l.n_kv_heads * l.head_dim, km, off_k, l.wk_b));
-                    mm.projs.push_back(make_spec(l.n_kv_heads * l.head_dim, vm, off_v, l.wv_b));
+                    mm.projs.push_back(make_spec(l.n_kv_heads * l.head_dim, vm, v_buf_off, l.wv_b));
                     if (has_sep_gate) {
                         mm.projs.push_back(make_spec(gate_dim, gm_attn, off_attn_gate, l.attn_gate_b));
                     }
@@ -223,7 +237,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                         !emit_bidir_linear(cmd, wbuf0, *rt, l.wk, l.wk_b, params.cur_M,
                                            kTagActNeuron, off_norm, kTagActNeuron, off_k, kTagLayerWeights, msg, false) ||
                         !emit_bidir_linear(cmd, wbuf0, *rt, l.wv, l.wv_b, params.cur_M,
-                                           kTagActNeuron, off_norm, kTagActNeuron, off_v, kTagLayerWeights, msg,
+                                           kTagActNeuron, off_norm, kTagActNeuron, v_buf_off, kTagLayerWeights, msg,
                                            !has_sep_gate)) {
                         return nullptr;
                     }
@@ -235,7 +249,43 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                     }
                 }
 
-                // GQA FlashAttention (supports per-domain kv_bucket, per-head scalar attn_gate, and B=1..8 CB decode!)
+                // Optional cross-layer gated Value Residual: v' = gate * v + mix @ v0
+                if (l.has_value_residual) {
+                    Bf16MatMulConfig zm;
+                    zm.M = params.cur_M;
+                    zm.K = H;
+                    zm.N = vres_z_padded_dims[li];
+                    zm.tag_input = kTagActNeuron;
+                    zm.tag_output = kTagActNeuron;
+                    zm.tag_weight = 16u;
+                    zm.offset_input = off_norm;
+                    zm.offset_output = off_vres_z;
+                    zm.offset_weight = vres_z_layer_offs[li];
+                    zm.emit_barriers = false;
+                    emit_bf16_matmul_4core(cmd, zm);
+                    cmd.emit_all_cores_barrier(next_msg());
+
+                    ValueResidualConfig vr;
+                    vr.M = params.cur_M;
+                    vr.n_kv = l.n_kv_heads;
+                    vr.n_kv_0 = v0_n_kv;
+                    vr.head_dim = l.head_dim;
+                    vr.z_stride = vres_z_padded_dims[li];
+                    vr.z_scale = l.value_res_z_scale;
+                    vr.gate_scale = l.value_res_gate_scale;
+                    vr.tag_act = kTagActNeuron;
+                    vr.offset_v_in = v_buf_off;
+                    vr.offset_v0 = off_v0;
+                    vr.offset_z = off_vres_z;
+                    vr.offset_v_out = v_buf_off;
+                    vr.tag_lambda = kTagLayerWeights;
+                    vr.offset_lambda = wbuf0->offset_of(l.value_res_lambda_w);
+                    vr.emit_end_barrier = true;
+                    vr.barrier_msg_id = next_msg();
+                    emit_value_residual_4core(cmd, vr);
+                }
+
+                // GQA FlashAttention (supports per-domain kv_bucket, per-head attn_sinks, attn_gate, and B=1..8 CB decode!)
                 GqaAttentionConfig ga;
                 ga.M = params.cur_M;
                 ga.kv_bucket = params.dom_kv_buckets[di];
@@ -251,6 +301,12 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ga.has_v_norm = l.has_v_norm;
                 ga.v_norm_eps = l.v_norm_eps;
                 ga.rms_eps = l.qk_norm_eps;
+                ga.has_attn_sinks = (l.attn_sinks != nullptr);
+                ga.tag_attn_sinks = kTagLayerWeights;
+                if (ga.has_attn_sinks) {
+                    if (l.attn_sinks->buffer != wbuf0_hdl) return nullptr;
+                    ga.offset_attn_sinks = wbuf0->offset_of(l.attn_sinks);
+                }
                 ga.attn_output_gate = l.attn_output_gate;
                 ga.attn_output_gate_separate = has_sep_gate;
                 ga.attn_output_gate_per_head = (l.attn_output_gate && l.attn_output_gate_per_head);
@@ -266,7 +322,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ga.tag_out = kTagActNeuron;
                 ga.offset_q = off_q;
                 ga.offset_k = off_k;
-                ga.offset_v = off_v;
+                ga.offset_v = v_buf_off;
                 ga.offset_attn_gate = off_attn_gate;
                 ga.offset_out = off_attn_out;
                 ga.tag_qk_norm_w = kTagLayerWeights;
@@ -302,11 +358,62 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 ga.barrier_msg_id = next_msg();
                 emit_gqa_attention_4core(cmd, ga);
 
-                // O projection
+                // O projection -> off_proj_tmp
                 if (!emit_bidir_linear(cmd, wbuf0, *rt, l.wo, l.wo_b, params.cur_M,
                                        kTagActNeuron, off_attn_out, kTagActNeuron, off_proj_tmp,
                                        kTagLayerWeights, msg, true)) {
                     return nullptr;
+                }
+
+                // Optional parallel Gated ShortConv branch + channel-wise lerp(y_conv, y_attn, local_mix_w)
+                if (l.has_parallel_shortconv) {
+                    if (!l.local_mix_w || l.local_mix_w->buffer != wbuf0_hdl) return nullptr;
+                    if (!emit_bidir_linear(cmd, wbuf0, *rt, l.shortconv_in_proj, nullptr, params.cur_M,
+                                           kTagActNeuron, off_norm, kTagActNeuron, off_bcx,
+                                           kTagLayerWeights, msg, true)) {
+                        return nullptr;
+                    }
+                    GatedShortConvConfig sc;
+                    sc.hidden = H;
+                    sc.conv_kernel = l.shortconv_kernel;
+                    sc.n_seqs = params.sc_n_seqs;
+                    sc.n_seq_tokens = params.cur_M / std::max<uint32_t>(1u, params.sc_n_seqs);
+                    sc.has_state = (l.shortconv_states_all != nullptr);
+                    sc.tag_act = kTagActNeuron;
+                    sc.offset_bcx = off_bcx;
+                    sc.offset_out = off_attn_out;
+                    sc.tag_weights = 16u;
+                    sc.offset_conv_w = sc_w_layer_offs[li];
+                    sc.conv_w_role = PatchRole::None;
+                    sc.tag_conv_state = kTagGdnConvState;
+                    if (l.shortconv_states_all && rec_buf) {
+                        const uint64_t slot_stride = static_cast<uint64_t>(l.shortconv_states_all->nb[1]);
+                        sc.offset_conv_state = rec_buf->offset_of(l.shortconv_states_all);
+                        sc.conv_state_slot_stride = slot_stride;
+                    }
+                    sc.conv_state_role = PatchRole::None;
+                    sc.emit_end_barrier = true;
+                    sc.barrier_msg_id = next_msg();
+                    emit_gated_shortconv_4core(cmd, sc);
+
+                    if (!emit_bidir_linear(cmd, wbuf0, *rt, l.shortconv_out_proj, nullptr, params.cur_M,
+                                           kTagActNeuron, off_attn_out, kTagActNeuron, off_conv_tmp,
+                                           kTagLayerWeights, msg, true)) {
+                        return nullptr;
+                    }
+
+                    LocalMixLerpConfig lm_cfg;
+                    lm_cfg.M = params.cur_M;
+                    lm_cfg.hidden = H;
+                    lm_cfg.tag_act = kTagActNeuron;
+                    lm_cfg.offset_y_attn = off_proj_tmp;
+                    lm_cfg.offset_y_conv = off_conv_tmp;
+                    lm_cfg.offset_out = off_proj_tmp;
+                    lm_cfg.tag_weights = kTagLayerWeights;
+                    lm_cfg.offset_mix_w = wbuf0->offset_of(l.local_mix_w);
+                    lm_cfg.emit_end_barrier = true;
+                    lm_cfg.barrier_msg_id = next_msg();
+                    emit_local_mix_lerp_4core(cmd, lm_cfg);
                 }
             }
 
@@ -326,6 +433,8 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
                 rr.M = params.cur_M;
                 rr.hidden = H;
                 rr.eps = l.ffn_norm_eps;
+                rr.scale_a = l.attn_res_scale;
+                rr.scale_b = l.attn_branch_scale;
                 rr.tag_a = kTagActNeuron;
                 rr.tag_b = kTagActNeuron;
                 rr.tag_weight = kTagLayerWeights;
@@ -383,6 +492,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
             {
                 ResidualAddConfig ra;
                 ra.M = params.cur_M; ra.hidden = H;
+                ra.scale_a = l.ffn_res_scale; ra.scale_b = l.ffn_branch_scale;
                 ra.tag_a = kTagActNeuron; ra.tag_b = kTagActNeuron; ra.tag_output = kTagActNeuron;
                 ra.offset_a = off_hidden; ra.offset_b = off_proj_tmp; ra.offset_output = off_hidden;
                 ra.emit_end_barrier = true; ra.barrier_msg_id = next_msg();
@@ -465,6 +575,7 @@ const CachedShortConvLlmPlan* ShortConvRequest::lookup_plan(uint64_t pkey, const
         plan.num_cores = num_cores;
         plan.core_start = core_start;
         plan.includes_head = params.fuse_head_here;
+        plan.apply_embd_norm = apply_embd_norm_on_npu;
         plan.head_M = params.head_M;
         plan.head_row_start = params.head_row_start;
         plan.act_total_bytes = act_total;

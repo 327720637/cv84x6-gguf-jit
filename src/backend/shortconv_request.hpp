@@ -52,14 +52,23 @@ struct ShortConvRequest {
     const MatchedLlmLayer* first_sc = nullptr;
     uint32_t max_ffn = 0, max_q_dim = H, max_kv_dim = H, max_gate_dim = 0;
     bool any_attn_gate = false;
+    bool any_parallel_shortconv = false;
+    bool any_value_res = false;
+    uint32_t max_vres_z_padded = 0;
+    uint32_t v0_n_kv = 0;
+    uint32_t v0_head_dim = 0;
     bool all_unified_kv = true;
     uint64_t sc_w_base = 0;
     std::vector<uint64_t> sc_w_layer_offs{};
+    std::vector<uint64_t> vres_z_layer_offs{};
+    std::vector<uint32_t> vres_z_padded_dims{};
     uint32_t sc_n_seqs = 1, sc_rs_head = 0;
 
     std::vector<int32_t> pos_host{}, out_ids_host{};
     std::vector<uint16_t> full_inp_bf16{}, all_hidden_bf16{};
+    bool apply_embd_norm_on_npu = false;
     BufferContext* head_buf = wbuf0;
+    uint64_t lm_head_f32_base = 0;
     RepackedTensorInfo lm_meta{};
     bool lm_head_bf16 = false;
     bool head_fused_directly = false;

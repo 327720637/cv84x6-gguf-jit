@@ -238,6 +238,7 @@ struct MatchedLlmLayer {
     bool is_gdn = false;
     bool is_gdp = false;
     bool is_shortconv = false;
+    bool has_parallel_shortconv = false; // Parallel ShortConv + Attention mixed by local_mix_w
     bool is_moe = false;
     bool is_parallel_dense_moe = false;
     bool is_hc = false;
@@ -247,6 +248,8 @@ struct MatchedLlmLayer {
     float ffn_relu_cap_limit = 0.0f;
     bool has_full_qk_norm = false; // Full-width [q_dim]/[kv_dim] QK-Norm before head split
     bool qk_norm_post_rope = false; // Per-head QK-Norm applied after RoPE (RMSNorm(RoPE(x)))
+    bool is_value_residual_anchor = false; // Layer's raw V projection feeds downstream value residuals
+    bool has_value_residual = false;       // Layer blends raw V with gated anchor-layer V residual
 
     // Pre-attention RMSNorm (standard Pre-Norm) OR Hyper-Connections Mixers (when is_hc / is_linear_hc)
     const ggml_tensor* attn_norm_w = nullptr;
@@ -303,6 +306,17 @@ struct MatchedLlmLayer {
     const ggml_tensor* wo_b = nullptr;
     const ggml_tensor* attn_post_norm_w = nullptr; // Optional post-attention RMSNorm (4-Norm sandwich)
     float attn_post_norm_eps = 1e-6f;
+    float attn_res_scale = 1.0f;                   // Optional scale on residual stream before attn ADD
+    float attn_branch_scale = 1.0f;                // Optional scale on attn branch before attn ADD
+    const ggml_tensor* local_mix_w = nullptr;      // Optional [hidden] F32 lerp(y_conv, y_attn, local_mix_w)
+    const ggml_tensor* v_proj_tensor = nullptr;    // Raw V linear node (for value-residual anchor resolution)
+    const ggml_tensor* value_res_z_w = nullptr;    // [hidden, n_kv * (1 + n_kv_0)] F32/F16/BF16
+    const ggml_tensor* value_res_lambda_w = nullptr; // [n_kv_0, n_kv] F32
+    const ggml_tensor* value_res_v0_src = nullptr; // Anchor V source tensor before owner resolution
+    float value_res_z_scale = 1.0f;
+    float value_res_gate_scale = 2.0f;
+    int32_t value_res_owner_layer = -1;
+    uint32_t value_res_n_kv_0 = 0;
     MatchedQsaIndexer qsa;
 
     // GDN Linear Attention fields (when is_gdn)
@@ -354,6 +368,8 @@ struct MatchedLlmLayer {
     uint32_t ffn_size = 0;
     const ggml_tensor* ffn_post_norm_w = nullptr; // Optional post-FFN RMSNorm (4-Norm sandwich)
     float ffn_post_norm_eps = 1e-6f;
+    float ffn_res_scale = 1.0f;                   // Optional scale on residual stream before FFN ADD
+    float ffn_branch_scale = 1.0f;                // Optional scale on FFN branch before FFN ADD
 
     // Optional Gated Per-Layer Residual Input block
     bool has_gated_ple = false;
@@ -427,7 +443,10 @@ struct MatchedLlmGraph {
     const ggml_tensor* tok_embd_ids = nullptr;
     float tok_embd_scale = 1.0f;
     bool has_embd_norm = false;
+    const ggml_tensor* embd_norm_w = nullptr; // Optional [hidden] F32 weight when embd_norm is weighted
     float embd_norm_eps = 1e-6f;
+    bool has_value_residual = false;
+    bool has_scaled_residual = false;
     bool has_deepstack = false;
     bool deepstack_zero_padded = false;
 

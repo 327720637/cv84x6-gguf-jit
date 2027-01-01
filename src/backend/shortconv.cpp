@@ -14,7 +14,7 @@
 namespace cv84x6::backend {
 
 bool is_shortconv_or_embdnorm_llm(const MatchedLlmGraph& g) {
-    if (g.has_shortconv) return true;
+    if (g.has_shortconv || g.has_value_residual || g.has_scaled_residual) return true;
     if (is_multidomain_llm(g)) return false;
     for (const auto& l : g.layers) {
         if (l.attn_output_gate || !l.has_rope) return false;
@@ -47,13 +47,31 @@ bool ShortConvRequest::discover_domains() {
             return false;
         }
         max_ffn = std::max(max_ffn, l.ffn_size);
-        if (l.is_shortconv) {
+        if (l.is_shortconv || l.has_parallel_shortconv) {
             if (!first_sc) first_sc = &l;
             if (l.shortconv_states_all && !rec_buf) {
                 rec_buf = find_buffer(l.shortconv_states_all->buffer);
                 if (!rec_buf) return false;
             }
-            continue;
+            if (l.has_parallel_shortconv) {
+                any_parallel_shortconv = true;
+            }
+            if (l.is_shortconv) continue;
+        }
+        if (l.is_value_residual_anchor) {
+            v0_n_kv = l.n_kv_heads;
+            v0_head_dim = l.head_dim;
+        }
+        if (l.has_value_residual) {
+            if (!l.value_res_z_w || !l.value_res_lambda_w ||
+                l.value_res_z_w->buffer != wbuf0_hdl || l.value_res_lambda_w->buffer != wbuf0_hdl ||
+                l.value_res_z_w->type != GGML_TYPE_F32 || l.value_res_lambda_w->type != GGML_TYPE_F32) {
+                return false;
+            }
+            any_value_res = true;
+            const uint32_t z_dim = static_cast<uint32_t>(l.value_res_z_w->ne[1]);
+            const uint32_t z_pad = static_cast<uint32_t>(align_up(z_dim, 64u));
+            max_vres_z_padded = std::max(max_vres_z_padded, z_pad);
         }
         max_q_dim = std::max(max_q_dim, l.n_heads * l.head_dim);
         max_kv_dim = std::max(max_kv_dim, l.n_kv_heads * l.head_dim);
@@ -80,6 +98,9 @@ bool ShortConvRequest::discover_domains() {
                 dm.rope.freq_scale == l.rope.freq_scale &&
                 dm.rope.ext_factor == l.rope.ext_factor &&
                 dm.rope.attn_factor == l.rope.attn_factor &&
+                dm.rope.n_ctx_orig == l.rope.n_ctx_orig &&
+                dm.rope.beta_fast == l.rope.beta_fast &&
+                dm.rope.beta_slow == l.rope.beta_slow &&
                 dm.rope.freq_factors == l.rope.freq_factors) {
                 found = static_cast<int>(d);
                 break;
@@ -107,14 +128,26 @@ bool ShortConvRequest::discover_domains() {
 }
 
 bool ShortConvRequest::prepare_states() {
-    // 2. Pack transposed time-major shortconv conv_w [L_cache, H] F32 once into wbuf0->transposed_conv_w (Tag 16)
+    // 2. Pack transposed time-major shortconv conv_w [L_cache, H] F32 and BF16-converted
+    //    value_res_z [z_padded, H] weights once into wbuf0->transposed_conv_w (Tag 16)
     sc_w_layer_offs.assign(g.layers.size(), UINT64_MAX);
-    if (first_sc) {
+    vres_z_layer_offs.assign(g.layers.size(), UINT64_MAX);
+    vres_z_padded_dims.assign(g.layers.size(), 0u);
+    if (first_sc || any_value_res) {
         uint64_t total_b = 0;
         for (size_t i = 0; i < g.layers.size(); ++i) {
-            if (!g.layers[i].is_shortconv) continue;
-            sc_w_layer_offs[i] = total_b;
-            total_b = align_up(total_b + static_cast<uint64_t>(g.layers[i].shortconv_kernel) * H * sizeof(float), 256ULL);
+            const auto& l = g.layers[i];
+            if (l.is_shortconv || l.has_parallel_shortconv) {
+                sc_w_layer_offs[i] = total_b;
+                total_b = align_up(total_b + static_cast<uint64_t>(l.shortconv_kernel) * H * sizeof(float), 256ULL);
+            }
+            if (l.has_value_residual && l.value_res_z_w) {
+                const uint32_t z_dim = static_cast<uint32_t>(l.value_res_z_w->ne[1]);
+                const uint32_t z_pad = static_cast<uint32_t>(align_up(z_dim, 64u));
+                vres_z_layer_offs[i] = total_b;
+                vres_z_padded_dims[i] = z_pad;
+                total_b = align_up(total_b + static_cast<uint64_t>(z_pad) * H * sizeof(uint16_t), 256ULL);
+            }
         }
         const uint64_t pack_key = 0x5C00CAFE00000000ULL ^ g.structural_hash;
         std::lock_guard<std::mutex> lk(wbuf0->mu);
@@ -122,16 +155,25 @@ bool ShortConvRequest::prepare_states() {
         if (it_w == wbuf0->transposed_conv_w.end()) {
             std::vector<uint8_t> host_buf(std::max<uint64_t>(4096ULL, total_b), 0);
             for (size_t i = 0; i < g.layers.size(); ++i) {
-                if (!g.layers[i].is_shortconv) continue;
-                const auto* cw = g.layers[i].shortconv_conv_w;
-                const uint32_t K = g.layers[i].shortconv_kernel;
-                std::vector<float> raw(static_cast<size_t>(K) * H);
-                wbuf0->read_raw(wbuf0->offset_of(cw), raw.data(), raw.size() * sizeof(float));
-                float* dst = reinterpret_cast<float*>(host_buf.data() + sc_w_layer_offs[i]);
-                for (uint32_t ch = 0; ch < H; ++ch) {
-                    for (uint32_t k = 0; k < K; ++k) {
-                        dst[static_cast<size_t>(k) * H + ch] = raw[static_cast<size_t>(ch) * K + k];
+                const auto& l = g.layers[i];
+                if (l.is_shortconv || l.has_parallel_shortconv) {
+                    const auto* cw = l.shortconv_conv_w;
+                    const uint32_t K = l.shortconv_kernel;
+                    std::vector<float> raw(static_cast<size_t>(K) * H);
+                    wbuf0->read_raw(wbuf0->offset_of(cw), raw.data(), raw.size() * sizeof(float));
+                    float* dst = reinterpret_cast<float*>(host_buf.data() + sc_w_layer_offs[i]);
+                    for (uint32_t ch = 0; ch < H; ++ch) {
+                        for (uint32_t k = 0; k < K; ++k) {
+                            dst[static_cast<size_t>(k) * H + ch] = raw[static_cast<size_t>(ch) * K + k];
+                        }
                     }
+                }
+                if (l.has_value_residual && l.value_res_z_w) {
+                    const uint32_t z_dim = static_cast<uint32_t>(l.value_res_z_w->ne[1]);
+                    std::vector<float> raw_z(static_cast<size_t>(z_dim) * H);
+                    wbuf0->read_raw(wbuf0->offset_of(l.value_res_z_w), raw_z.data(), raw_z.size() * sizeof(float));
+                    uint16_t* dst = reinterpret_cast<uint16_t*>(host_buf.data() + vres_z_layer_offs[i]);
+                    f32_to_bf16_vec(raw_z.data(), dst, raw_z.size());
                 }
             }
             IonBuffer packed_ib = rt->alloc_ion(host_buf.size());
@@ -169,7 +211,7 @@ bool ShortConvRequest::prepare_states() {
                 MultiCoreCmdBuffer mcmd(rt->topology());
                 mcmd.emit_all_cores_barrier(0x18);
                 for (const auto& l : g.layers) {
-                    if (!l.is_shortconv || !l.shortconv_states_all) continue;
+                    if ((!l.is_shortconv && !l.has_parallel_shortconv) || !l.shortconv_states_all) continue;
                     const uint64_t pitch = static_cast<uint64_t>(l.shortconv_states_all->nb[1]);
                     move.emit(mcmd, 4, rec_buf->offset_of(l.shortconv_states_all),
                               rec_buf->ion.size(), pitch, pitch);
@@ -267,13 +309,15 @@ bool ShortConvRequest::stage_inputs() {
 
     // 5. Prepare full input embeddings [g.M, H] BF16
     full_inp_bf16.resize(static_cast<size_t>(g.M) * H);
-    if (g.has_fused_get_rows && g.tok_embd_weight && g.tok_embd_ids &&
+    apply_embd_norm_on_npu = false;
+    if (ctx.opt_fused_get_rows && g.has_fused_get_rows && g.tok_embd_weight && g.tok_embd_ids &&
         (g.tok_embd_weight->buffer == nullptr || ggml_backend_buffer_is_host(g.tok_embd_weight->buffer))) {
         std::vector<int32_t> tids(g.M);
         if (!read_tensor_to_host(g.tok_embd_ids, tids.data(), g.M * sizeof(int32_t))) return false;
         GgmlType gt{};
         if (!map_ggml_embd_type(g.tok_embd_weight->type, gt)) return false;
         dequant_embd_rows_to_bf16(g.tok_embd_weight, gt, tids.data(), g.M, H, g.tok_embd_scale, full_inp_bf16.data());
+        apply_embd_norm_on_npu = g.has_embd_norm;
     } else {
         std::vector<float> emb_f32(static_cast<size_t>(g.M) * H);
         if (!read_tensor_to_host(g.input_embd, emb_f32.data(), emb_f32.size() * sizeof(float))) {
@@ -292,6 +336,31 @@ bool ShortConvRequest::stage_inputs() {
             lm_meta.w_offset = head_buf->offset_of(g.lm_head_w);
             lm_meta.weight_bits = 16u;
             lm_meta.group_size = 32u;
+        } else if (g.lm_head_w->type == GGML_TYPE_F32) {
+            head_buf = find_buffer(g.lm_head_w->buffer);
+            if (!head_buf || (g.has_output_norm && g.output_norm_w->buffer != wbuf0_hdl)) return false;
+            const uint64_t f32_off = head_buf->offset_of(g.lm_head_w);
+            const uint64_t pack_key = 0xF32EAD0000000000ULL ^ f32_off;
+            std::lock_guard<std::mutex> lk(head_buf->mu);
+            auto it_h = head_buf->transposed_conv_w.find(pack_key);
+            if (it_h == head_buf->transposed_conv_w.end()) {
+                const size_t n_elems = static_cast<size_t>(g.vocab_size) * H;
+                std::vector<float> raw_f32(n_elems);
+                head_buf->read_raw(f32_off, raw_f32.data(), n_elems * sizeof(float));
+                std::vector<uint16_t> bf16_w(n_elems);
+                f32_to_bf16_vec(raw_f32.data(), bf16_w.data(), n_elems);
+                IonBuffer packed_ib = rt->alloc_ion(align_up(n_elems * sizeof(uint16_t), 4096ULL));
+                packed_ib.upload(bf16_w.data(), n_elems * sizeof(uint16_t), 0);
+                lm_head_f32_base = packed_ib.device_addr();
+                head_buf->transposed_conv_w.emplace(pack_key, std::move(packed_ib));
+            } else {
+                lm_head_f32_base = it_h->second.device_addr();
+            }
+            lm_head_bf16 = true;
+            lm_meta = {};
+            lm_meta.w_offset = 0ULL;
+            lm_meta.weight_bits = 16u;
+            lm_meta.group_size = 32u;
         } else if (!resolve_weight_meta(g.lm_head_w, head_buf, lm_meta)) {
             return false;
         }
@@ -304,7 +373,10 @@ ggml_status ShortConvRequest::run() {
     const uint32_t n_seqs = std::max<uint32_t>(1u, sc_n_seqs);
     const uint32_t seq_tokens = g.M / n_seqs;
     if (seq_tokens * n_seqs != g.M) return GGML_STATUS_FAILED;
-    const uint32_t chunk_cap = std::min<uint32_t>(seq_tokens, 256u);
+    uint32_t chunk_cap = std::min<uint32_t>(seq_tokens, 256u);
+    if (num_cores == 1u && any_value_res) {
+        chunk_cap = std::min<uint32_t>(chunk_cap, 128u);
+    }
     bool can_batched_decode =
         (n_seqs >= 2u && n_seqs <= GqaAttentionConfig::kMaxTagStreams &&
          seq_tokens == 1u && domains.size() <= 2u &&
@@ -473,7 +545,7 @@ ggml_status ShortConvRequest::output() {
         hreq.inputs = {
             {ctx.neuron_ion.device_addr(), make_tagged_addr(kTagActNeuron, 0), 0},
             {wbuf0->base_addr, make_tagged_addr(kTagLayerWeights, 0), 0},
-            {head_buf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0},
+            {(lm_head_f32_base != 0) ? lm_head_f32_base : head_buf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0},
         };
         hreq.outputs = {
             {ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0},
@@ -577,7 +649,8 @@ ggml_status ShortConvRequest::run_batched_decode(bool fuse_head_here, uint32_t h
     hash_mix(pkey, B);
     hash_mix(pkey, (static_cast<uint64_t>(num_cores) << 8) | core_start);
     hash_mix(pkey, (fuse_head_here ? 1ULL : 0ULL) | (static_cast<uint64_t>(head_M) << 1) |
-                       (static_cast<uint64_t>(head_row_start) << 24));
+                       (static_cast<uint64_t>(head_row_start) << 24) |
+                       (apply_embd_norm_on_npu ? (1ULL << 63) : 0ULL));
     for (size_t d = 0; d < domains.size(); ++d) {
         hash_mix(pkey, (static_cast<uint64_t>(d) << 32) | dom_kv_buckets[d]);
         hash_mix(pkey, (domains[d].n_kv_streams > 1u) ? domains[d].kv_stream_bytes : 0ULL);
@@ -666,7 +739,8 @@ ggml_status ShortConvRequest::run_batched_decode(bool fuse_head_here, uint32_t h
         req.inputs.push_back({sc_w_base, make_tagged_addr(16u, 0), 0});
     }
     if (plan.includes_head && head_buf) {
-        req.inputs.push_back({head_buf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
+        req.inputs.push_back({(lm_head_f32_base != 0) ? lm_head_f32_base : head_buf->base_addr,
+                              make_tagged_addr(kTagHeadWeights, 0), 0});
         req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     }
 
@@ -740,7 +814,8 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
     hash_mix(pkey, cur_M);
     hash_mix(pkey, (static_cast<uint64_t>(num_cores) << 8) | core_start);
     hash_mix(pkey, (fuse_head_here ? 1ULL : 0ULL) | (static_cast<uint64_t>(head_M) << 1) |
-                       (static_cast<uint64_t>(head_row_start) << 24));
+                       (static_cast<uint64_t>(head_row_start) << 24) |
+                       (apply_embd_norm_on_npu ? (1ULL << 63) : 0ULL));
     for (size_t d = 0; d < domains.size(); ++d) {
         hash_mix(pkey, (static_cast<uint64_t>(d) << 32) | dom_kv_buckets[d]);
     }
@@ -852,7 +927,8 @@ ggml_status ShortConvRequest::run_chunk(uint32_t tok_start, uint32_t cur_M, uint
         req.inputs.push_back({sc_w_base, make_tagged_addr(16u, 0), 0});
     }
     if (plan.includes_head && head_buf) {
-        req.inputs.push_back({head_buf->base_addr, make_tagged_addr(kTagHeadWeights, 0), 0});
+        req.inputs.push_back({(lm_head_f32_base != 0) ? lm_head_f32_base : head_buf->base_addr,
+                              make_tagged_addr(kTagHeadWeights, 0), 0});
         req.outputs.push_back({ctx.logits_ion.device_addr(), make_tagged_addr(kTagLogitsOut, 0), 0});
     }
 

@@ -23,7 +23,7 @@ option(CV84X6_BUILD_GGML_BACKEND "Build out-of-tree llama.cpp dynamic backend pl
 option(CV84X6_BUILD_SIM "Build CV84X6 full-stack simulator" OFF)
 
 set(CV84X6_SOPHON_DIR "/opt/sophon/libsophon-current" CACHE PATH "Path to libsophon installation on EVB")
-set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.2.0)")
+set(CV84X6_LLAMA_CPP_DIR "" CACHE PATH "Path to unmodified upstream llama.cpp source tree (v1.3.0)")
 set(CV84X6_LLAMA_BUILD_DIR "" CACHE PATH "Path to llama.cpp build directory (containing bin/libggml-base.so)")
 set(CV84X6_LOGITS_TEST_MODELS "" CACHE STRING "Optional list of local GGUF files for EVB logits readback tests")
 set(CV84X6_GGML_DIR "" CACHE PATH "Optional override path to ggml source tree (e.g. stable-diffusion.cpp/ggml)")

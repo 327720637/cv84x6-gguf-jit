@@ -278,6 +278,7 @@ float eval_glu_act(float v, GluAct act) {
         case GluAct::GeluTanh:  return 0.5f * v * (1.0f + std::tanh(0.7978845608028654f * (v + 0.044715f * v * v * v)));
         case GluAct::GeluErf:   return 0.5f * v * (1.0f + std::erff(v * 0.7071067811865475f));
         case GluAct::SwigluOai: return v / (1.0f + std::exp(-1.702f * v));
+        case GluAct::ReluSqr:   { const float r = std::max(0.0f, v); return r * r; }
     }
     return v;
 }
@@ -2627,6 +2628,276 @@ TEST_CASE(vision_attention_gqa_qk_norm_124_core) {
             ng += static_cast<double>(got[i]) * got[i];
         }
         ASSERT_TRUE(dot / std::sqrt(nr * ng + 1e-30) > 0.9995);
+    }
+}
+
+TEST_CASE(g3_local_mix_lerp_value_residual_scaled_residuals_and_relusqr) {
+    DetRng rng(0x5C01BEEFULL);
+
+    // 1. Channel-wise local_mix lerp (1/2/4 cores, bit-identical across core counts)
+    for (uint32_t M : {1u, 19u}) {
+        const uint32_t H = 256u;
+        const auto ya_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -1.2f, 1.2f));
+        const auto yc_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -1.2f, 1.2f));
+        const auto mw = make_rand_f32(rng, H, -0.5f, 1.5f);
+        const auto ya_f = bf16_to_f32_vec(ya_bf);
+        const auto yc_f = bf16_to_f32_vec(yc_bf);
+        std::vector<float> ref(static_cast<size_t>(M) * H, 0.0f);
+        cpu_ref_local_mix_lerp(ya_f.data(), yc_f.data(), mw.data(), M, H, ref.data());
+
+        std::vector<uint16_t> baseline_bf;
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            LocalMixLerpConfig cfg;
+            cfg.M = M;
+            cfg.hidden = H;
+            cfg.tag_act = 4u;
+            cfg.offset_y_attn = 0ULL;
+            cfg.offset_y_conv = align_up(static_cast<uint64_t>(M) * H * 2ULL, 4096ULL);
+            cfg.offset_out = cfg.offset_y_attn; // Test in-place aliasing
+            cfg.tag_weights = 9u;
+            cfg.offset_mix_w = 0ULL;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            cmd.emit_all_cores_barrier(0x18);
+            emit_local_mix_lerp_4core(cmd, cfg);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, static_cast<size_t>(cfg.offset_y_conv + align_up(static_cast<uint64_t>(M) * H * 2ULL, 4096ULL)));
+            emu.alloc_region(9u, 4096u);
+            emu.write_region(4u, cfg.offset_y_attn, ya_bf.data(), ya_bf.size() * 2u);
+            emu.write_region(4u, cfg.offset_y_conv, yc_bf.data(), yc_bf.size() * 2u);
+            emu.write_region(9u, 0ULL, mw.data(), mw.size() * 4u);
+            run_emu_checked(emu, cmd, "local_mix_lerp");
+
+            std::vector<uint16_t> got_bf(static_cast<size_t>(M) * H);
+            emu.read_region(4u, cfg.offset_out, got_bf.data(), got_bf.size() * 2u);
+            assert_accuracy_ok(ref, bf16_to_f32_vec(got_bf), 0.9995, "local_mix_lerp");
+            if (baseline_bf.empty()) {
+                baseline_bf = got_bf;
+            } else {
+                ASSERT_TRUE(baseline_bf == got_bf);
+            }
+        }
+    }
+
+    // 2. Gated cross-layer Value Residual (both n_kv=12 local and n_kv=4 global, 1/2/4 cores, bit-identical)
+    for (uint32_t n_kv : {12u, 4u}) {
+        for (uint32_t M : {1u, 19u}) {
+            const uint32_t n_kv_0 = 12u;
+            const uint32_t D = 64u;
+            const uint32_t z_dim = n_kv * (1u + n_kv_0);
+            const uint32_t z_stride = static_cast<uint32_t>(align_up(z_dim, 64u));
+            const float z_scale = 1.0f / std::sqrt(768.0f);
+            const float gate_scale = 2.0f;
+
+            const auto v_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * n_kv * D, -1.0f, 1.0f));
+            const auto v0_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * n_kv_0 * D, -1.0f, 1.0f));
+            const auto z_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * z_stride, -12.0f, 12.0f));
+            const auto lam = make_rand_f32(rng, static_cast<size_t>(n_kv) * n_kv_0, -0.5f, 0.5f);
+
+            const auto v_f = bf16_to_f32_vec(v_bf);
+            const auto v0_f = bf16_to_f32_vec(v0_bf);
+            const auto z_f = bf16_to_f32_vec(z_bf);
+            std::vector<float> ref(static_cast<size_t>(M) * n_kv * D, 0.0f);
+            cpu_ref_value_residual(v_f.data(), v0_f.data(), z_f.data(), lam.data(),
+                                   M, n_kv, n_kv_0, D, z_stride, z_scale, gate_scale, ref.data());
+
+            std::vector<uint16_t> baseline_bf;
+            for (uint32_t nc : {1u, 2u, 4u}) {
+                ValueResidualConfig cfg;
+                cfg.M = M;
+                cfg.n_kv = n_kv;
+                cfg.n_kv_0 = n_kv_0;
+                cfg.head_dim = D;
+                cfg.z_stride = z_stride;
+                cfg.z_scale = z_scale;
+                cfg.gate_scale = gate_scale;
+                cfg.tag_act = 4u;
+                cfg.offset_v_in = 0ULL;
+                cfg.offset_v0 = align_up(v_bf.size() * 2ULL, 4096ULL);
+                cfg.offset_z = cfg.offset_v0 + align_up(v0_bf.size() * 2ULL, 4096ULL);
+                cfg.offset_v_out = cfg.offset_v_in; // Test in-place aliasing
+                cfg.tag_lambda = 9u;
+                cfg.offset_lambda = 0ULL;
+
+                MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+                cmd.emit_all_cores_barrier(0x18);
+                emit_value_residual_4core(cmd, cfg);
+                cmd.finalize();
+
+                IsaEmulator emu;
+                emu.alloc_region(4u, static_cast<size_t>(cfg.offset_z + align_up(z_bf.size() * 2ULL, 4096ULL)));
+                emu.alloc_region(9u, 4096u);
+                emu.write_region(4u, cfg.offset_v_in, v_bf.data(), v_bf.size() * 2u);
+                emu.write_region(4u, cfg.offset_v0, v0_bf.data(), v0_bf.size() * 2u);
+                emu.write_region(4u, cfg.offset_z, z_bf.data(), z_bf.size() * 2u);
+                emu.write_region(9u, 0ULL, lam.data(), lam.size() * 4u);
+                run_emu_checked(emu, cmd, "value_residual");
+
+                std::vector<uint16_t> got_bf(v_bf.size());
+                emu.read_region(4u, cfg.offset_v_out, got_bf.data(), got_bf.size() * 2u);
+                assert_accuracy_ok(ref, bf16_to_f32_vec(got_bf), 0.999, "value_residual");
+                if (baseline_bf.empty()) {
+                    baseline_bf = got_bf;
+                } else {
+                    ASSERT_TRUE(baseline_bf == got_bf);
+                }
+            }
+        }
+    }
+
+    // 3. Scaled ResidualAdd & Scaled ResidualRmsNorm (1/2/4 cores)
+    for (uint32_t M : {1u, 17u}) {
+        const uint32_t H = 256u;
+        const float sa = std::sqrt(3.0f / 4.0f);
+        const float sb = std::sqrt(1.0f / 4.0f);
+        const auto a_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -1.5f, 1.5f));
+        const auto b_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * H, -1.5f, 1.5f));
+        const auto nw = make_rand_f32(rng, H, 0.5f, 1.5f);
+        const auto a_f = bf16_to_f32_vec(a_bf);
+        const auto b_f = bf16_to_f32_vec(b_bf);
+
+        std::vector<float> ref_sum(static_cast<size_t>(M) * H);
+        std::vector<float> ref_norm(static_cast<size_t>(M) * H);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::vector<float> row(H);
+            for (uint32_t h = 0; h < H; ++h) {
+                row[h] = sa * a_f[static_cast<size_t>(m) * H + h] + sb * b_f[static_cast<size_t>(m) * H + h];
+                ref_sum[static_cast<size_t>(m) * H + h] = row[h];
+            }
+            const auto rn = rmsnorm_1d(row, nw.data(), 1e-6f);
+            std::memcpy(ref_norm.data() + static_cast<size_t>(m) * H, rn.data(), H * sizeof(float));
+        }
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            ResidualRmsNormConfig rr;
+            rr.M = M;
+            rr.hidden = H;
+            rr.eps = 1e-6f;
+            rr.scale_a = sa;
+            rr.scale_b = sb;
+            rr.tag_a = 4u;
+            rr.tag_b = 4u;
+            rr.tag_weight = 9u;
+            rr.tag_hidden_out = 4u;
+            rr.tag_norm_out = 4u;
+            rr.offset_a = 0ULL;
+            rr.offset_b = align_up(a_bf.size() * 2ULL, 4096ULL);
+            rr.offset_hidden_out = rr.offset_b + align_up(b_bf.size() * 2ULL, 4096ULL);
+            rr.offset_norm_out = rr.offset_hidden_out + align_up(a_bf.size() * 2ULL, 4096ULL);
+            rr.offset_weight = 0ULL;
+
+            ResidualAddConfig ra;
+            ra.M = M;
+            ra.hidden = H;
+            ra.scale_a = sa;
+            ra.scale_b = sb;
+            ra.tag_a = 4u;
+            ra.tag_b = 4u;
+            ra.tag_output = 4u;
+            ra.offset_a = rr.offset_a;
+            ra.offset_b = rr.offset_b;
+            ra.offset_output = rr.offset_norm_out + align_up(a_bf.size() * 2ULL, 4096ULL);
+            ra.barrier_msg_id = 0x1A;
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            cmd.emit_all_cores_barrier(0x18);
+            emit_residual_rmsnorm_4core(cmd, rr);
+            emit_residual_add_4core(cmd, ra);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, static_cast<size_t>(ra.offset_output + align_up(a_bf.size() * 2ULL, 4096ULL)));
+            emu.alloc_region(9u, 4096u);
+            emu.write_region(4u, rr.offset_a, a_bf.data(), a_bf.size() * 2u);
+            emu.write_region(4u, rr.offset_b, b_bf.data(), b_bf.size() * 2u);
+            emu.write_region(9u, 0ULL, nw.data(), nw.size() * 4u);
+            run_emu_checked(emu, cmd, "scaled_residuals");
+
+            std::vector<uint16_t> h_bf(a_bf.size()), n_bf(a_bf.size()), r_bf(a_bf.size());
+            emu.read_region(4u, rr.offset_hidden_out, h_bf.data(), h_bf.size() * 2u);
+            emu.read_region(4u, rr.offset_norm_out, n_bf.data(), n_bf.size() * 2u);
+            emu.read_region(4u, ra.offset_output, r_bf.data(), r_bf.size() * 2u);
+            assert_accuracy_ok(ref_sum, bf16_to_f32_vec(h_bf), 0.9995, "scaled_res_rmsnorm_sum");
+            assert_accuracy_ok(ref_norm, bf16_to_f32_vec(n_bf), 0.9995, "scaled_res_rmsnorm_norm");
+            assert_accuracy_ok(ref_sum, bf16_to_f32_vec(r_bf), 0.9995, "scaled_res_add");
+        }
+    }
+
+    // 4. Fused DQ2 Gated ReLU^2 FFN (GluAct::ReluSqr, 1/2/4 cores)
+    for (uint32_t M : {1u, 9u}) {
+        const uint32_t K = 128u, N = 128u;
+        const auto x_bf = f32_to_bf16_vec(make_rand_f32(rng, static_cast<size_t>(M) * K, -0.8f, 0.8f));
+        const auto x_f = bf16_to_f32_vec(x_bf);
+        const auto gw = make_rand_dq2_weight(rng, N, K, 8u, 32u, kSymZpQ8_0);
+        const auto uw = make_rand_dq2_weight(rng, N, K, 8u, 32u, kSymZpQ8_0);
+        auto dequant_w8_sym = [](const Dq2PackedWeight& pw) {
+            std::vector<float> out(static_cast<size_t>(pw.N) * pw.K);
+            const uint32_t ng = pw.K / pw.group_size;
+            const float zp = bf16_to_f32(pw.sym_zp_bf16);
+            for (uint32_t n = 0; n < pw.N; ++n) {
+                for (uint32_t k = 0; k < pw.K; ++k) {
+                    const float sc = bf16_to_f32(pw.scale_bf16[static_cast<size_t>(n) * ng + k / pw.group_size]);
+                    out[static_cast<size_t>(n) * pw.K + k] =
+                        (static_cast<float>(pw.weights[static_cast<size_t>(n) * pw.K + k]) - zp) * sc;
+                }
+            }
+            return out;
+        };
+        const auto gw_f = dequant_w8_sym(gw);
+        const auto uw_f = dequant_w8_sym(uw);
+
+        std::vector<float> ref(static_cast<size_t>(M) * N);
+        for (uint32_t m = 0; m < M; ++m) {
+            std::vector<float> xm(x_f.begin() + static_cast<ptrdiff_t>(m * K),
+                                  x_f.begin() + static_cast<ptrdiff_t>((m + 1u) * K));
+            const auto gv = matvec_nt(xm, gw_f.data(), N, K);
+            const auto uv = matvec_nt(xm, uw_f.data(), N, K);
+            for (uint32_t n = 0; n < N; ++n) {
+                ref[static_cast<size_t>(m) * N + n] = eval_glu_act(gv[n], GluAct::ReluSqr) * uv[n];
+            }
+        }
+
+        for (uint32_t nc : {1u, 2u, 4u}) {
+            Dq2FusedSwiGluConfig fg;
+            fg.M = M;
+            fg.K = K;
+            fg.N = N;
+            fg.group_size = 32u;
+            fg.gate_bits = 8u;
+            fg.up_bits = 8u;
+            fg.gate_sym_zp_bf16 = kSymZpQ8_0;
+            fg.up_sym_zp_bf16 = kSymZpQ8_0;
+            fg.act = GluAct::ReluSqr;
+            fg.tag_input = 4u;
+            fg.tag_output = 4u;
+            fg.tag_weight = 9u;
+            fg.tag_scale_zp = 9u;
+            fg.offset_input = 0ULL;
+            fg.offset_output = align_up(x_bf.size() * 2ULL, 4096ULL);
+            fg.offset_gate_w = 0ULL;
+            fg.offset_gate_q = align_up(gw.weights.size(), 256ULL);
+            fg.offset_up_w = align_up(fg.offset_gate_q + gw.scale_bf16.size() * 2ULL, 256ULL);
+            fg.offset_up_q = align_up(fg.offset_up_w + uw.weights.size(), 256ULL);
+
+            MultiCoreCmdBuffer cmd(CoreTopology{0, nc});
+            cmd.emit_all_cores_barrier(0x18);
+            emit_dq2_fused_swiglu_4core(cmd, fg);
+            cmd.finalize();
+
+            IsaEmulator emu;
+            emu.alloc_region(4u, static_cast<size_t>(fg.offset_output + align_up(static_cast<uint64_t>(M) * N * 2ULL, 4096ULL)));
+            emu.alloc_region(9u, static_cast<size_t>(align_up(fg.offset_up_q + uw.scale_bf16.size() * 2ULL, 4096ULL)));
+            emu.write_region(4u, fg.offset_input, x_bf.data(), x_bf.size() * 2u);
+            upload_dq2_weight(emu, 9u, fg.offset_gate_w, 9u, fg.offset_gate_q, gw);
+            upload_dq2_weight(emu, 9u, fg.offset_up_w, 9u, fg.offset_up_q, uw);
+            run_emu_checked(emu, cmd, "dq2_fused_relusqr");
+
+            std::vector<uint16_t> y_bf(static_cast<size_t>(M) * N);
+            emu.read_region(4u, fg.offset_output, y_bf.data(), y_bf.size() * 2u);
+            assert_accuracy_ok(ref, bf16_to_f32_vec(y_bf), 0.999, "dq2_fused_relusqr");
+        }
     }
 }
 

@@ -356,10 +356,18 @@ Result GraphDispatch::try_llm(const CachedCgraphLlmEntry* cached) const {
             if (skip_get_rows) {
                 // Stop prefix BEFORE the GET_ROWS(tok_embd, inp_tokens) node!
                 const ggml_tensor* cur_e = llm.input_embd;
-                while (cur_e && (cur_e->op == GGML_OP_VIEW || cur_e->op == GGML_OP_RESHAPE ||
-                                 cur_e->op == GGML_OP_SCALE ||
-                                 (llm.has_embd_norm && cur_e->op == GGML_OP_RMS_NORM))) {
-                    cur_e = cur_e->src[0];
+                while (cur_e) {
+                    if (cur_e->op == GGML_OP_VIEW || cur_e->op == GGML_OP_RESHAPE ||
+                        cur_e->op == GGML_OP_SCALE ||
+                        (llm.has_embd_norm && cur_e->op == GGML_OP_RMS_NORM)) {
+                        cur_e = cur_e->src[0];
+                    } else if (llm.has_embd_norm && llm.embd_norm_w != nullptr &&
+                               cur_e->op == GGML_OP_MUL &&
+                               (cur_e->src[0] == llm.embd_norm_w || cur_e->src[1] == llm.embd_norm_w)) {
+                        cur_e = (cur_e->src[0] == llm.embd_norm_w) ? cur_e->src[1] : cur_e->src[0];
+                    } else {
+                        break;
+                    }
                 }
                 stop_target = cur_e ? cur_e : llm.input_embd;
             }

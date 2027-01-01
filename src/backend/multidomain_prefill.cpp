@@ -24,7 +24,6 @@ ggml_status MultiDomainRequest::prefill() {
             }
         }
         prefill_use_stride_read = streams_id;
-        if (!prefill_use_stride_read && graph_fa_streams > 4u) return GGML_STATUS_FAILED;
     }
 
     do_2seg_prune = (g.prune_before_layer > 0 &&
@@ -141,6 +140,8 @@ void MultiDomainRequest::prefill_prefix() {
 
     struct ChunkDesc {
         uint32_t c0 = 0;
+        uint32_t s0 = 0;
+        uint32_t cur_streams = 1;
         uint32_t cur_tps = 0;
         uint32_t cur_M = 0;
         std::vector<uint32_t> tok_list;
@@ -159,25 +160,34 @@ void MultiDomainRequest::prefill_prefix() {
 
     const uint32_t prefix_ple_layers = slice_prefix_ple ? static_cast<uint32_t>(seg1_end) : 0u;
     const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
+    const uint32_t total_streams = all_unified_kv ? 1u : graph_fa_streams;
+    const uint32_t stream_group_cap =
+        (!all_unified_kv && !prefill_use_stride_read) ? 4u : total_streams;
 
     std::vector<ChunkDesc> chunks;
-    chunks.reserve((total_steps + chunk_cap - 1u) / chunk_cap);
+    chunks.reserve(((total_steps + chunk_cap - 1u) / chunk_cap) *
+                   ((total_streams + stream_group_cap - 1u) / stream_group_cap));
     size_t non_lru_chunks = 0u;
 
-    for (uint32_t c0 = 0; c0 < total_steps; c0 += chunk_cap) {
-        ChunkDesc ck;
-        ck.c0 = c0;
-        ck.cur_tps = std::min(chunk_cap, total_steps - c0);
-        ck.cur_M = all_unified_kv ? ck.cur_tps : (graph_fa_streams * ck.cur_tps);
-        ck.tok_list.reserve(ck.cur_M);
-        if (all_unified_kv) {
-            for (uint32_t i = 0; i < ck.cur_M; ++i) ck.tok_list.push_back(c0 + i);
-        } else {
-            const uint32_t tps_total = g.M / graph_fa_streams;
-            for (uint32_t s = 0; s < graph_fa_streams; ++s) {
-                for (uint32_t i = 0; i < ck.cur_tps; ++i) ck.tok_list.push_back(s * tps_total + c0 + i);
+    for (uint32_t s0 = 0; s0 < total_streams; s0 += stream_group_cap) {
+        const uint32_t cur_streams = std::min(stream_group_cap, total_streams - s0);
+        for (uint32_t c0 = 0; c0 < total_steps; c0 += chunk_cap) {
+            ChunkDesc ck;
+            ck.c0 = c0;
+            ck.s0 = s0;
+            ck.cur_streams = cur_streams;
+            ck.cur_tps = std::min(chunk_cap, total_steps - c0);
+            ck.cur_M = all_unified_kv ? ck.cur_tps : (cur_streams * ck.cur_tps);
+            ck.tok_list.reserve(ck.cur_M);
+            if (all_unified_kv) {
+                for (uint32_t i = 0; i < ck.cur_M; ++i) ck.tok_list.push_back(c0 + i);
+            } else {
+                const uint32_t tps_total = g.M / graph_fa_streams;
+                for (uint32_t ls = 0; ls < cur_streams; ++ls) {
+                    const uint32_t s = s0 + ls;
+                    for (uint32_t i = 0; i < ck.cur_tps; ++i) ck.tok_list.push_back(s * tps_total + c0 + i);
+                }
             }
-        }
 
         std::vector<std::vector<KvWriteRun>> dom_runs(domains.size());
         ck.all_single_contig = all_unified_kv;
@@ -326,7 +336,7 @@ void MultiDomainRequest::prefill_prefix() {
 
         uint64_t plan_key = g.structural_hash ^ 0x4D505231ULL;
         plan_key ^= (static_cast<uint64_t>(ck.cur_M) << 32) ^ (static_cast<uint64_t>(seg1_end) << 44);
-        plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : graph_fa_streams) << 52);
+        plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : ck.cur_streams) << 52);
         plan_key ^= (static_cast<uint64_t>(prefill_use_stride_read ? 1u : 0u) << 56);
         plan_key ^= (static_cast<uint64_t>(include_embd_norm ? 1u : 0u) << 57);
         plan_key ^= (static_cast<uint64_t>(slice_prefix_ple ? 1u : 0u) << 58);
@@ -351,8 +361,8 @@ void MultiDomainRequest::prefill_prefix() {
         ck.mreq.layer_begin = 0;
         ck.mreq.layer_end = seg1_end;
         ck.mreq.cur_M = ck.cur_M;
-        ck.mreq.fa_n_streams = all_unified_kv ? 1u : graph_fa_streams;
-        ck.mreq.per_token_write = (!all_unified_kv && graph_fa_streams > 1u);
+        ck.mreq.fa_n_streams = all_unified_kv ? 1u : ck.cur_streams;
+        ck.mreq.per_token_write = (!all_unified_kv && ck.cur_streams > 1u);
         ck.mreq.per_stream_read = (!all_unified_kv && !prefill_use_stride_read);
         ck.mreq.use_stride_read = (!all_unified_kv && prefill_use_stride_read);
         ck.mreq.include_embd_norm = include_embd_norm;
@@ -369,11 +379,13 @@ void MultiDomainRequest::prefill_prefix() {
         ck.mreq.swa_sub_bkts = ck.swa_sub_bkts;
         ck.mreq.swa_sub_causal = std::move(swa_sub_causal);
 
-        ck.use_lru = ck.all_single_contig &&
-                     (ck.cur_tps == chunk_cap || ck.cur_tps == total_steps ||
-                      (ck.cur_tps >= 64u && (ck.cur_tps & 63u) == 0u));
+        ck.use_lru = (ck.all_single_contig &&
+                      (ck.cur_tps == chunk_cap || ck.cur_tps == total_steps ||
+                       (ck.cur_tps >= 64u && (ck.cur_tps & 63u) == 0u))) ||
+                     (!all_unified_kv && ck.cur_tps == 1u && ck.cur_streams <= 4u);
         if (!ck.use_lru) ++non_lru_chunks;
         chunks.push_back(std::move(ck));
+        }
     }
 
     auto prepare_chunk_inputs = [&](const ChunkDesc& ck, IonBuffer& neu_ion, IonBuffer& rope_ion) {
@@ -421,15 +433,18 @@ void MultiDomainRequest::prefill_prefix() {
                 }
             } else if (!all_unified_kv) {
                 const uint32_t tps_total = g.M / graph_fa_streams;
-                for (uint32_t s = 0; s < graph_fa_streams; ++s) {
+                for (uint32_t ls = 0; ls < ck.cur_streams; ++ls) {
+                    const uint32_t s = ck.s0 + ls;
                     const uint32_t t0 = s * tps_total + ck.c0;
-                    const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq) : s;
+                    const uint32_t strm = (dom.n_kv_streams > 1u)
+                                              ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[t0] / dom.max_seq) : s)
+                                              : 0u;
                     const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
-                    req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
+                    req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][ls], 0), 0});
                     if (dom.has_owner) {
                         const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[t0] % dom.max_seq);
                         const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                        const uint8_t wtag = (graph_fa_streams > 1u) ? kDomMsWriteTags[d][s] : kDomSingleWriteTags[d];
+                        const uint8_t wtag = (ck.cur_streams > 1u) ? kDomMsWriteTags[d][ls] : kDomSingleWriteTags[d];
                         req.inputs.push_back({wb, make_tagged_addr(wtag, 0), 0});
                     }
                 }
@@ -567,41 +582,46 @@ void MultiDomainRequest::prefill_prefix() {
 
 void MultiDomainRequest::prefill_suffix() {
     const uint32_t seg2_streams = all_unified_kv ? 1u : graph_fa_streams;
+    const uint32_t seg2_stream_cap =
+        (!all_unified_kv && !prefill_use_stride_read) ? 4u : seg2_streams;
     const uint32_t seg2_tps_total = post_prune_M / seg2_streams;
     const uint32_t env_cap = static_cast<uint32_t>(std::max(0, env_int("CV84X6_MD_PREFILL_CHUNK", 0)));
     const uint32_t base_cap = (env_cap > 0u) ? env_cap : 512u;
     const uint32_t seg2_cap = all_unified_kv ? base_cap : std::max<uint32_t>(1u, base_cap / seg2_streams);
     std::vector<uint16_t> seg2_out_bf16(static_cast<size_t>(post_prune_M) * g.hidden_size, 0);
 
-    for (uint32_t p0 = 0; p0 < seg2_tps_total; p0 += seg2_cap) {
-        const uint32_t cur_tps = std::min(seg2_cap, seg2_tps_total - p0);
-        const uint32_t cur_M = seg2_streams * cur_tps;
-        std::vector<uint32_t> p_list;
-        p_list.reserve(cur_M);
-        for (uint32_t s = 0; s < seg2_streams; ++s) {
-            for (uint32_t i = 0; i < cur_tps; ++i) p_list.push_back(s * seg2_tps_total + p0 + i);
-        }
+    for (uint32_t s0 = 0; s0 < seg2_streams; s0 += seg2_stream_cap) {
+        const uint32_t cur_streams = std::min(seg2_stream_cap, seg2_streams - s0);
+        for (uint32_t p0 = 0; p0 < seg2_tps_total; p0 += seg2_cap) {
+            const uint32_t cur_tps = std::min(seg2_cap, seg2_tps_total - p0);
+            const uint32_t cur_M = cur_streams * cur_tps;
+            std::vector<uint32_t> p_list;
+            p_list.reserve(cur_M);
+            for (uint32_t ls = 0; ls < cur_streams; ++ls) {
+                const uint32_t s = s0 + ls;
+                for (uint32_t i = 0; i < cur_tps; ++i) p_list.push_back(s * seg2_tps_total + p0 + i);
+            }
 
-        const auto dom_bkts = compute_dom_buckets(p_list, /*use_pruned_masks=*/true, /*use_256_align=*/false);
+            const auto dom_bkts = compute_dom_buckets(p_list, /*use_pruned_masks=*/true, /*use_256_align=*/false);
 
-        const bool suffix_recompute_ple = g.has_gated_ple && slice_prefix_ple;
-        const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
+            const bool suffix_recompute_ple = g.has_gated_ple && slice_prefix_ple;
+            const bool include_embd_norm = g.has_embd_norm && input.use_fused_get_rows;
 
-        uint64_t plan_key = g.structural_hash ^ 0x4D505232ULL;
-        plan_key ^= (static_cast<uint64_t>(cur_M) << 32) ^ (static_cast<uint64_t>(seg1_end) << 44);
-        plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : seg2_streams) << 52);
-        plan_key ^= (static_cast<uint64_t>(prefill_use_stride_read ? 1u : 0u) << 56);
-        plan_key ^= (static_cast<uint64_t>(suffix_recompute_ple ? 1u : 0u) << 57);
-        plan_key ^= (static_cast<uint64_t>((suffix_recompute_ple && include_embd_norm) ? 1u : 0u) << 58);
-        for (size_t d = 0; d < domains.size(); ++d) {
-            plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
-        }
+            uint64_t plan_key = g.structural_hash ^ 0x4D505232ULL;
+            plan_key ^= (static_cast<uint64_t>(cur_M) << 32) ^ (static_cast<uint64_t>(seg1_end) << 44);
+            plan_key ^= (static_cast<uint64_t>(all_unified_kv ? 0u : cur_streams) << 52);
+            plan_key ^= (static_cast<uint64_t>(prefill_use_stride_read ? 1u : 0u) << 56);
+            plan_key ^= (static_cast<uint64_t>(suffix_recompute_ple ? 1u : 0u) << 57);
+            plan_key ^= (static_cast<uint64_t>((suffix_recompute_ple && include_embd_norm) ? 1u : 0u) << 58);
+            for (size_t d = 0; d < domains.size(); ++d) {
+                plan_key = (plan_key ^ dom_bkts[d]) * 0x9e3779b97f4a7c15ULL;
+            }
 
-        MultiDomainPlanReq mreq;
-        mreq.layer_begin = seg1_end;
-        mreq.layer_end = g.layers.size();
-        mreq.cur_M = cur_M;
-        mreq.fa_n_streams = seg2_streams;
+            MultiDomainPlanReq mreq;
+            mreq.layer_begin = seg1_end;
+            mreq.layer_end = g.layers.size();
+            mreq.cur_M = cur_M;
+            mreq.fa_n_streams = cur_streams;
         mreq.per_token_write = false;
         mreq.per_stream_read = (!all_unified_kv && !prefill_use_stride_read);
         mreq.use_stride_read = (!all_unified_kv && prefill_use_stride_read);
@@ -677,12 +697,15 @@ void MultiDomainRequest::prefill_suffix() {
         for (size_t d = 0; d < domains.size(); ++d) {
             const auto& dom = domains[d];
             if (!all_unified_kv && !prefill_use_stride_read) {
-                for (uint32_t s = 0; s < seg2_streams; ++s) {
+                for (uint32_t ls = 0; ls < cur_streams; ++ls) {
+                    const uint32_t s = s0 + ls;
                     const uint32_t orig_m = std::min<uint32_t>(
                         static_cast<uint32_t>(std::max<int32_t>(0, prune_ids_host[s * seg2_tps_total + p0])), g.M - 1u);
-                    const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[orig_m] / dom.max_seq) : s;
+                    const uint32_t strm = (dom.n_kv_streams > 1u)
+                                              ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[orig_m] / dom.max_seq) : s)
+                                              : 0u;
                     const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
-                    req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
+                    req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][ls], 0), 0});
                 }
             } else {
                 req.inputs.push_back({dom.kv_buf->base_addr, make_tagged_addr(kDomReadTags[d], 0), 0});
@@ -711,6 +734,7 @@ void MultiDomainRequest::prefill_suffix() {
                 std::memcpy(seg2_out_bf16.data() + static_cast<size_t>(p_list[idx]) * g.hidden_size,
                             h_out.data() + static_cast<size_t>(idx) * g.hidden_size, h_row_bytes);
             }
+        }
         }
     }
 

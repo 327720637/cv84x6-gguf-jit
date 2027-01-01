@@ -259,6 +259,7 @@ struct CachedShortConvLlmPlan {
     uint32_t num_cores = 0;
     uint32_t core_start = 0;
     bool includes_head = false;
+    bool apply_embd_norm = false;
     uint32_t head_M = 0;
     uint32_t head_row_start = 0;
 

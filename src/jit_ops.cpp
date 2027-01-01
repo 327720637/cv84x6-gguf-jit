@@ -1634,6 +1634,12 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
                     if (ti > 0u) store_t(ti - 1u);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf[sl], tn);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, b_f, b_bf[sl], tn);
+                    if (cfg.scale_a != 1.0f) {
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, a_f, a_f, f32_bits(cfg.scale_a), tn);
+                    }
+                    if (cfg.scale_b != 1.0f) {
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, b_f, b_f, f32_bits(cfg.scale_b), tn);
+                    }
                     emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w_lane, a_f, a_f, b_f, tn);
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, h_bf[sl], a_f, tn);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, h_bf[sl], tn);
@@ -1682,6 +1688,12 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
                                                           cfg.tag_b, cfg.offset_b + row_off, b_bf));
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf, tn);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, b_f, b_bf, tn);
+                    if (cfg.scale_a != 1.0f) {
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, a_f, a_f, f32_bits(cfg.scale_a), tn);
+                    }
+                    if (cfg.scale_b != 1.0f) {
+                        emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, kNpuNum, w_lane, b_f, b_f, f32_bits(cfg.scale_b), tn);
+                    }
                     emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, kNpuNum, w_lane, a_f, a_f, b_f, tn);
                     emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, kNpuNum, w_lane, a_bf, a_f, tn);
                     emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, kNpuNum, w_lane, a_f, a_bf, tn);
@@ -1754,6 +1766,12 @@ uint32_t emit_residual_rmsnorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residual
                                            cfg.tag_b, cfg.offset_b + row_off_bytes, b_bf));
             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, cfg.hidden, a_f, a_bf);
             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, cfg.hidden, b_f, b_bf);
+            if (cfg.scale_a != 1.0f) {
+                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, a_f, a_f, f32_bits(cfg.scale_a));
+            }
+            if (cfg.scale_b != 1.0f) {
+                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, b_f, b_f, f32_bits(cfg.scale_b));
+            }
             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, cfg.hidden, a_f, a_f, b_f);
             // Round-trip through BF16 for exact parity with unfused ResidualAdd + RMSNorm
             // and overlap storing hidden_out while computing RMSNorm in LMEM!
@@ -1844,6 +1862,12 @@ uint32_t emit_residual_layernorm_4core(MultiCoreCmdBuffer& cmd_buf, const Residu
                                            cfg.tag_b, cfg.offset_b + row_off_bytes, b_bf));
             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, cfg.hidden, a_f, a_bf);
             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, cfg.hidden, b_f, b_bf);
+            if (cfg.scale_a != 1.0f) {
+                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, a_f, a_f, f32_bits(cfg.scale_a));
+            }
+            if (cfg.scale_b != 1.0f) {
+                emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, cfg.hidden, b_f, b_f, f32_bits(cfg.scale_b));
+            }
             emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, cfg.hidden, a_f, a_f, b_f);
             emit_ar_cast(st, TiuPrec::Bf16, TiuPrec::Fp32, tm, cfg.hidden, a_bf, a_f);
             emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, cfg.hidden, a_f, a_bf);
@@ -2852,6 +2876,12 @@ uint32_t emit_residual_add_4core(MultiCoreCmdBuffer& cmd_buf, const ResidualAddC
                                                cfg.tag_b, cfg.offset_b + byte_off, b_bf));
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, wt, a_f, a_bf);
                 emit_ar_cast(st, TiuPrec::Fp32, TiuPrec::Bf16, tm, wt, b_f, b_bf);
+                if (cfg.scale_a != 1.0f) {
+                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, wt, a_f, a_f, f32_bits(cfg.scale_a));
+                }
+                if (cfg.scale_b != 1.0f) {
+                    emit_ar_const(st, ArEuType::Mul, TiuPrec::Fp32, tm, wt, b_f, b_f, f32_bits(cfg.scale_b));
+                }
                 emit_ar_bin(st, ArEuType::Add, TiuPrec::Fp32, tm, wt, a_f, a_f, b_f);
                 if (cfg.has_out_scale) {
                     emit_ar_bcast_scalar(st, ArEuType::Mul, TiuPrec::Fp32, tm, wt, a_f, a_f, scale_bc_addr);

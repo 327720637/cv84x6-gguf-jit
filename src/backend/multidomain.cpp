@@ -41,6 +41,9 @@ bool is_multidomain_llm(const MatchedLlmGraph& g) {
                    l.rope.freq_scale != ref_fa->rope.freq_scale ||
                    l.rope.ext_factor != ref_fa->rope.ext_factor ||
                    l.rope.attn_factor != ref_fa->rope.attn_factor ||
+                   l.rope.n_ctx_orig != ref_fa->rope.n_ctx_orig ||
+                   l.rope.beta_fast != ref_fa->rope.beta_fast ||
+                   l.rope.beta_slow != ref_fa->rope.beta_slow ||
                    l.rope.freq_factors != ref_fa->rope.freq_factors) {
             return true;
         }
@@ -141,6 +144,9 @@ bool MultiDomainRequest::discover() {
                     domains[d].rope.freq_scale == l.rope.freq_scale &&
                     domains[d].rope.ext_factor == l.rope.ext_factor &&
                     domains[d].rope.attn_factor == l.rope.attn_factor &&
+                    domains[d].rope.n_ctx_orig == l.rope.n_ctx_orig &&
+                    domains[d].rope.beta_fast == l.rope.beta_fast &&
+                    domains[d].rope.beta_slow == l.rope.beta_slow &&
                     domains[d].rope.freq_factors == l.rope.freq_factors)) &&
                 mask_compat) {
                 found = static_cast<int>(d);
@@ -543,13 +549,16 @@ ggml_status MultiDomainRequest::decode(bool decode_streams_identity) {
         const auto& dom = domains[d];
         if (per_stream_read) {
             for (uint32_t s = 0; s < g.M; ++s) {
-                const uint32_t strm = dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s;
+                const uint32_t strm = (dom.n_kv_streams > 1u)
+                                          ? (dom.has_owner ? static_cast<uint32_t>(dom.k_idxs[s] / dom.max_seq) : s)
+                                          : 0u;
                 const uint64_t rb = dom.kv_buf->base_addr + static_cast<uint64_t>(strm) * dom.kv_stream_bytes;
                 req.inputs.push_back({rb, make_tagged_addr(kDomMsReadTags[d][s], 0), 0});
                 if (dom.has_owner) {
                     const uint32_t loc = static_cast<uint32_t>(dom.k_idxs[s] % dom.max_seq);
                     const uint64_t wb = rb + static_cast<uint64_t>(loc) * dom.head_dim * 2ULL;
-                    req.inputs.push_back({wb, make_tagged_addr(kDomMsWriteTags[d][s], 0), 0});
+                    const uint8_t wtag = per_token_write ? kDomMsWriteTags[d][s] : kDomSingleWriteTags[d];
+                    req.inputs.push_back({wb, make_tagged_addr(wtag, 0), 0});
                 }
             }
         } else {
