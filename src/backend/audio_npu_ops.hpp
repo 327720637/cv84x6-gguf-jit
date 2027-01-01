@@ -1,11 +1,20 @@
 #pragma once
 
 #include "ggml.h"
+#include "ggml-backend.h"
 
 namespace cv84x6::backend {
 
 #ifdef CV84X6_ENABLE_BMLIB
 struct BackendContext;
+struct ConformerBackendState;
+
+void register_conformer_state(ConformerBackendState* state);
+void unregister_conformer_state(ConformerBackendState* state);
+
+// Invalidate and reclaim cached audio model slabs/programs bound to a buffer
+// that is being freed or overwritten.
+void audio_npu_on_buffer_freed(ggml_backend_buffer_t buffer);
 
 // Pure-topology whole-graph & mega-fused audio graph dispatcher.
 // Invoked from GraphDispatch::try_audio_encoder() before falling back to sd_exec.

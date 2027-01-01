@@ -23,6 +23,11 @@ bool SegmentPlanner::index_graph() {
     for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* n = ggml_graph_node(cgraph, i);
         idx_of[n] = i;
+        // Treat every explicit GGML_TENSOR_FLAG_OUTPUT node as an extra external consumer
+        // so neither claim() nor secondary fusion passes can swallow it without writeback.
+        if ((n->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            uses[n]++;
+        }
         if (n->data) {
             const ggml_tensor* nb = root_base(n);
             auto& info = node_buf[static_cast<size_t>(i)];
@@ -44,7 +49,10 @@ bool SegmentPlanner::index_graph() {
             }
         }
     }
-    uses[ggml_graph_node(cgraph, n_nodes - 1)]++;
+    const ggml_tensor* last_node = ggml_graph_node(cgraph, n_nodes - 1);
+    if ((last_node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
+        uses[last_node]++;
+    }
 
     bool has_sd_op = false;
     n_weight_mm = 0;
@@ -197,6 +205,14 @@ static bool try_parse_4d_strided_view(const ggml_tensor* t, SdGraphSegment::Stri
 bool SegmentPlanner::claim(SdGraphSegment& seg, std::vector<int>& owned) {
     std::sort(owned.begin(), owned.end());
     owned.erase(std::unique(owned.begin(), owned.end()), owned.end());
+    // Reject any fusion claim that would swallow an explicit GGML_TENSOR_FLAG_OUTPUT
+    // intermediate node without materializing it.
+    for (int oi : owned) {
+        const ggml_tensor* on = ggml_graph_node(cgraph, oi);
+        if (on && on != seg.output && (on->flags & GGML_TENSOR_FLAG_OUTPUT) != 0) {
+            return false;
+        }
+    }
     // Allow external NPU-read F32 computed activations to defer exact resident-producer
     // verification until merge_all() (after Pass 1a+1b+1c have claimed all producers).
     const ggml_tensor* opt_res[20];
@@ -4282,9 +4298,10 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
         }
     }
 
-    // Reserve dead shared REPEAT_4D(RESHAPE_3D(mask_1d)) nodes whose consumers were all claimed
-    // by dual-mask AdaLN/GatedResidual in Pass 1b, so Pass 1c cannot claim them as Upsample/Copy.
-    // merge_all() re-verifies full consumer ownership before attaching them to the first consumer.
+    // Reserve dead shared REPEAT_4D(RESHAPE_3D(mask_1d)) nodes whose consumers were ALL
+    // absorbed by dual-mask AdaLN/GatedResidual segments in Pass 1b (never merely claimed
+    // by another op that still reads `rn`), so Pass 1c cannot claim them as Upsample/Copy.
+    // merge_all() re-verifies full consumer absorption before attaching them.
     for (const auto& pr : masked_mod_repeats) {
         const int rep_i = pr.first;
         const int rsh_i = pr.second;
@@ -4293,14 +4310,22 @@ bool SegmentPlanner::plan(std::vector<SdGraphSegment>& out) {
         if (!rn || (rn->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
         auto cit = consumers.find(rn);
         if (cit == consumers.end() || cit->second.empty()) continue;
-        bool all_claimed = true;
+        std::vector<uint8_t> absorbed_by_rn(static_cast<size_t>(n_nodes), 0u);
+        for (const auto& s : raw_segs) {
+            if (s.adaln_mask_rep == rn || s.gres_mask_rep == rn) {
+                for (int oi : s.owned_nodes) {
+                    if (oi >= 0 && oi < n_nodes) absorbed_by_rn[static_cast<size_t>(oi)] = 1u;
+                }
+            }
+        }
+        bool all_absorbed = true;
         for (int cj : cit->second) {
-            if (cj < 0 || cj >= n_nodes || !claimed[static_cast<size_t>(cj)]) {
-                all_claimed = false;
+            if (cj < 0 || cj >= n_nodes || !absorbed_by_rn[static_cast<size_t>(cj)]) {
+                all_absorbed = false;
                 break;
             }
         }
-        if (all_claimed) {
+        if (all_absorbed) {
             claimed[static_cast<size_t>(rep_i)] = 1u;
             if (rsh_i >= 0 && rsh_i < n_nodes && !claimed[static_cast<size_t>(rsh_i)]) {
                 const ggml_tensor* rsh_n = ggml_graph_node(cgraph, rsh_i);

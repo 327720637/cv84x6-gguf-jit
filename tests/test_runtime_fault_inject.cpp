@@ -1958,4 +1958,61 @@ TEST_CASE(pcie_slab_host_oom_zero_leak_and_noexcept_release) {
     }
 }
 
+TEST_CASE(quarantine_recovery_preserves_capacity_under_repeated_oom) {
+    // Regression: reclaiming quarantined standalone buffers after a sync failure
+    // must not drop pre-reserved quarantine vector capacity (e.g. via swap),
+    // otherwise a second sync failure under host OOM calls std::terminate.
+    enum class Mode { first, control, slab, mixed, retry };
+    const Mode modes[] = {Mode::first, Mode::control, Mode::slab, Mode::mixed, Mode::retry};
+
+    for (Mode mode : modes) {
+        driver = {};
+        driver.multi_ctx = true;
+        driver.allow_dma = true;
+        driver.allow_memset = true;
+        driver.allow_launch = true;
+        driver.dev_count = 1;
+        driver.dev_soc_mode = {0, 0, 0, 0};
+        {
+            cv84x6::BareRuntime rt(0, "fw.so", cv84x6::CoreTopology{0, 4});
+            cv84x6::MultiFullnetRequest req;
+            req.num_cores = 4;
+            for (uint32_t c = 0; c < 4; ++c) {
+                req.bdc_cmd_addrs[c] = 0x10000ULL + c * 4096ULL;
+                req.gdma_cmd_addrs[c] = 0x20000ULL + c * 4096ULL;
+                req.cmd_groups[c].push_back({1, 1, 128, 128});
+            }
+
+            constexpr size_t kStandaloneBytes = 5u * 1024u * 1024u;
+            constexpr size_t kSlabBytes = 4096u;
+            auto a = rt.alloc_ion(mode == Mode::mixed ? kSlabBytes : kStandaloneBytes);
+            auto b = rt.alloc_ion(mode == Mode::slab ? kSlabBytes : kStandaloneBytes);
+
+            if (mode != Mode::first) {
+                rt.launch_async(req);
+                driver.fail = Fault::sync;
+                a = cv84x6::IonBuffer{};
+                ASSERT_TRUE(rt.has_inflight());
+                driver.fail = Fault::none;
+                rt.sync_if_inflight();
+                ASSERT_TRUE(!rt.has_inflight());
+            }
+
+            rt.launch_async(req);
+            driver.fail = Fault::sync;
+            if (mode != Mode::control) {
+                test_fw::AllocationFault fault(1);
+                b = cv84x6::IonBuffer{};
+            } else {
+                b = cv84x6::IonBuffer{};
+            }
+            ASSERT_TRUE(rt.has_inflight());
+            driver.fail = Fault::none;
+            rt.sync_if_inflight();
+            ASSERT_TRUE(!rt.has_inflight());
+        }
+        driver.verify();
+    }
+}
+
 int main() { return test_fw::run_all("runtime fault injection"); }

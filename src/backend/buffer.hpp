@@ -58,9 +58,16 @@ struct GdnRecTensorLayout {
 // GGML owns the buffer. All offsets, repacked weights, mappings and KV
 // positions refer to this allocation, independent of any one graph.
 struct BufferContext {
+    static uint64_t next_buffer_id() noexcept {
+        static std::atomic<uint64_t> g_next_id{1u};
+        return g_next_id.fetch_add(1u, std::memory_order_relaxed);
+    }
+
     DeviceContext* dev_ctx = nullptr;
     size_t size = 0;
     uint64_t base_addr = 0;
+    uint64_t buffer_id = next_buffer_id();
+    std::atomic<uint64_t> write_epoch{0};
     std::atomic<uint64_t> clear_epoch{0};
     std::unique_ptr<MultiBufferState> multi; // Non-null for virtual multi-chip sharded buffers
 

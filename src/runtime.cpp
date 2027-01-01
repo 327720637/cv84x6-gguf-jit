@@ -245,23 +245,12 @@ struct RuntimeDevice {
     }
 
     // Reclaim any quarantined ION buffers/slices once a hardware sync has succeeded.
-    // Performs zero heap allocations (all capacities pre-reserved or swapped).
+    // Performs zero heap allocations and preserves reserved vector capacities so
+    // future noexcept release/quarantine paths remain OOM-safe across recovery cycles.
     void reclaim_quarantined_noexcept() noexcept {
         if (!handle) return;
-        std::vector<bm_device_mem_u64_t> standalone_to_free;
         {
             std::lock_guard<std::mutex> lk(slab_mu);
-            if (quarantined_standalone.empty()) {
-                bool any_q = false;
-                for (const auto& c : slab_chunks) {
-                    if (c && !c->quarantined_ranges.empty()) {
-                        any_q = true;
-                        break;
-                    }
-                }
-                if (!any_q) return;
-            }
-            standalone_to_free.swap(quarantined_standalone);
             for (size_t i = 0; i < slab_chunks.size(); ) {
                 auto& c = slab_chunks[i];
                 if (!c || c->quarantined_ranges.empty()) {
@@ -286,8 +275,22 @@ struct RuntimeDevice {
                 }
             }
         }
-        for (const auto& mem : standalone_to_free) {
-            bm_free_device_u64(handle, mem);
+        // Drain quarantined standalone allocations in fixed stack batches without
+        // swapping away quarantined_standalone's pre-reserved capacity.
+        bm_device_mem_u64_t batch[32];
+        for (;;) {
+            size_t count = 0;
+            {
+                std::lock_guard<std::mutex> lk(slab_mu);
+                while (!quarantined_standalone.empty() && count < 32u) {
+                    batch[count++] = quarantined_standalone.back();
+                    quarantined_standalone.pop_back();
+                }
+            }
+            if (count == 0u) break;
+            for (size_t i = 0; i < count; ++i) {
+                bm_free_device_u64(handle, batch[i]);
+            }
         }
     }
 

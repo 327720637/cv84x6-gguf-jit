@@ -3858,7 +3858,8 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                     auto it_cln = s1_by_out.find(mi.input);
                     if (it_cln != s1_by_out.end() && !s1_merged[it_cln->second] &&
                         stage1[it_cln->second].kind == SdGraphSegment::Kind::Norm2D &&
-                        use_count(stage1[it_cln->second].output) >= 1) {
+                        use_count(stage1[it_cln->second].output) == 1 &&
+                        (stage1[it_cln->second].output->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) {
                         const auto& cln = stage1[it_cln->second];
                         auto it_c1 = s1_by_out.find(cln.input);
                         if (it_c1 != s1_by_out.end() && !s1_merged[it_c1->second] &&
@@ -5079,14 +5080,25 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             if (!rn || (rn->flags & GGML_TENSOR_FLAG_OUTPUT)) continue;
             auto cit = consumers.find(rn);
             if (cit == consumers.end() || cit->second.empty()) continue;
-            bool all_owned = true;
+            // `rn` is dead ONLY if 100% of its consumers are absorbed inside surviving
+            // dual-mask segments that bypass `rn` (reading `mask_1d` directly). Any consumer
+            // owned by an ordinary Elementwise2D/etc. segment still reads `rn`!
+            std::vector<uint8_t> absorbed_by_rn(static_cast<size_t>(n_nodes), 0u);
+            for (const auto& s : out) {
+                if (s.adaln_mask_rep == rn || s.gres_mask_rep == rn) {
+                    for (int oi : s.owned_nodes) {
+                        if (oi >= 0 && oi < n_nodes) absorbed_by_rn[static_cast<size_t>(oi)] = 1u;
+                    }
+                }
+            }
+            bool all_absorbed = true;
             for (int cj : cit->second) {
-                if (cj < 0 || cj >= n_nodes || !final_owned[static_cast<size_t>(cj)]) {
-                    all_owned = false;
+                if (cj < 0 || cj >= n_nodes || !absorbed_by_rn[static_cast<size_t>(cj)]) {
+                    all_absorbed = false;
                     break;
                 }
             }
-            if (!all_owned) continue;
+            if (!all_absorbed) continue;
             // Find the earliest surviving segment in `out` whose mask_rep matches `rn`.
             size_t best_s = out.size();
             int best_last = INT32_MAX;

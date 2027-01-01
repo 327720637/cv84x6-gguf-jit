@@ -1,9 +1,11 @@
 #pragma once
 
+#include "audio_npu_ops.hpp"
 #include "conformer.hpp"
 #include "whisper_state.hpp"
 
 #include <deque>
+#include <mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -378,7 +380,40 @@ struct AudioVocoderGenPlan {
     uint32_t T_dec = 0, C_dec = 0, T_cond = 0, C_cond = 0, T_out = 0, C_out = 0, style_dim = 0;
 };
 
+struct AudioLfmTensorKey {
+    ggml_backend_buffer_t buffer = nullptr;
+    uint64_t buffer_id = 0;
+    uint64_t write_epoch = 0;
+    uint64_t clear_epoch = 0;
+    uintptr_t data_addr = 0;
+    int32_t type = 0;
+    int64_t ne[4] = {0, 0, 0, 0};
+    size_t nb[4] = {0, 0, 0, 0};
+
+    bool operator==(const AudioLfmTensorKey& o) const noexcept {
+        return buffer == o.buffer && buffer_id == o.buffer_id &&
+               write_epoch == o.write_epoch && clear_epoch == o.clear_epoch &&
+               data_addr == o.data_addr && type == o.type &&
+               ne[0] == o.ne[0] && ne[1] == o.ne[1] && ne[2] == o.ne[2] && ne[3] == o.ne[3] &&
+               nb[0] == o.nb[0] && nb[1] == o.nb[1] && nb[2] == o.nb[2] && nb[3] == o.nb[3];
+    }
+};
+
+struct AudioLfmSlabDesc {
+    uint32_t kind = 0; // 1=encoder, 2=depthformer, 3=codec
+    std::vector<AudioLfmTensorKey> tensors;
+    std::vector<uint64_t> params;
+    std::vector<ggml_backend_buffer_t> tracked_buffers;
+
+    bool operator==(const AudioLfmSlabDesc& o) const noexcept {
+        return kind == o.kind && params == o.params && tensors == o.tensors;
+    }
+};
+
 struct AudioLfmModelSlab {
+    AudioLfmSlabDesc desc;
+    uint64_t slab_id = 0;
+    size_t ion_bytes = 0;
     WhisperPackedSlab wslab;
     IonBuffer aux_ion;     // 1D F32 norms/biases, time-major conv_dw, packed stem conv2d/dw2d weights
     IonBuffer pad_w_ion;   // 64-aligned padded weights (DQ2 W8/BF16) for unaligned-N or 3D multi-slice heads
@@ -440,6 +475,9 @@ struct AudioLfmModelSlab {
 };
 
 struct AudioLfmProg {
+    uint64_t owner_slab_key = 0;
+    uint64_t owner_slab_id = 0;
+    size_t ion_bytes = 0;
     std::vector<detail::StaticProgram> progs;
     IonBuffer act_ion;
     IonBuffer state_ion;
@@ -489,11 +527,20 @@ struct ConformerBackendState {
     std::deque<uint64_t> audio_lstm_lru;
     std::unordered_map<uint64_t, AudioVocoderGenPlan> audio_vocoder_plans;
     std::deque<uint64_t> audio_vocoder_lru;
+    std::mutex audio_lfm_mu;
+    uint64_t next_audio_lfm_slab_id = 1u;
     std::unordered_map<uint64_t, AudioLfmModelSlab> audio_lfm_slabs;
+    std::deque<uint64_t> audio_lfm_slab_lru;
     std::unordered_map<uint64_t, AudioLfmProg> audio_lfm_progs;
     std::deque<uint64_t> audio_lfm_prog_lru;
+    static constexpr size_t kMaxAudioLfmSlabs = 8u;
+    static constexpr size_t kMaxAudioLfmProgs = 16u;
+    static constexpr size_t kMaxAudioLfmIonBytes = 256ULL * 1024ULL * 1024ULL;
     static constexpr size_t kMaxEncPlans = 8;
     static constexpr size_t kMaxAudioCausalProgs = 64;
+
+    ConformerBackendState() { register_conformer_state(this); }
+    ~ConformerBackendState() { unregister_conformer_state(this); }
 
     WhisperPackedSlab dec_wslab;
     std::vector<uint16_t> host_tok_embd_bf16;

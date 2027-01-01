@@ -1011,8 +1011,7 @@ jobs:
             test "${#amd64_debs[@]}" -eq 1
             sha256sum -c "${arm64_debs[0]}.sha256"
             sha256sum -c "${amd64_debs[0]}.sha256"
-            IFS=$'\n' sorted_debs=($(printf '%s\n' "${arm64_debs[0]}" "${amd64_debs[0]}" | LC_ALL=C sort))
-            unset IFS
+            mapfile -t sorted_debs < <(printf '%s\n' "${arm64_debs[0]}" "${amd64_debs[0]}" | LC_ALL=C sort)
             sha256sum "${sorted_debs[@]}" > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
@@ -1153,6 +1152,7 @@ jobs:
           mkdir -p out/evb-report
           ARGS=(
             --mode "${EVB_SMOKE_MODE}"
+            --all-suites
             --deb-dir "${PWD}/out/deb-arm64"
             --work-dir "${EVB_WORK_DIR}"
             --report-json "${PWD}/out/evb-report/evb_smoke_report.json"
@@ -1204,9 +1204,11 @@ jobs:
           if [ -f out/evb-report/evb_smoke_report.md ]; then
             cat out/evb-report/evb_smoke_report.md >> "${GITHUB_STEP_SUMMARY}"
           else
-            echo "## CV84X6 EVB Release Smoke Report" >> "${GITHUB_STEP_SUMMARY}"
-            echo "" >> "${GITHUB_STEP_SUMMARY}"
-            echo "No Markdown report file was produced (check runner logs above)." >> "${GITHUB_STEP_SUMMARY}"
+            {
+              echo "## CV84X6 EVB Release Smoke Report"
+              echo ""
+              echo "No Markdown report file was produced (check runner logs above)."
+            } >> "${GITHUB_STEP_SUMMARY}"
           fi
 
       - name: Upload EVB silicon JSON and Markdown report artifacts

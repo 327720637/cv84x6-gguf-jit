@@ -1,13 +1,18 @@
 """Exercise G7 failure modes without a board or elevated privileges."""
 
+import base64
 import ctypes
+import json
 import os
+import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
@@ -80,6 +85,10 @@ class SmokeTests(unittest.TestCase):
 
         self._install_isolated_ps(fake_bin, os.getpid())
 
+        dmesg_bin = fake_bin / "dmesg"
+        dmesg_bin.write_text("#!/usr/bin/env bash\nexit 0\n")
+        dmesg_bin.chmod(0o700)
+
         llama_cli = fake_bin / "llama-cli"
         llama_cli.write_text(
             "#!/usr/bin/env bash\n"
@@ -135,6 +144,7 @@ class SmokeTests(unittest.TestCase):
             'bash -lc "set -euo pipefail; ${cmd}"',
             'bash -c "set -euo pipefail; ${cmd}"',
         )
+        source = source.replace("run_sudo dmesg", f'"{fake_bin}/dmesg"')
         script.write_text(source)
 
         env = os.environ.copy()
@@ -297,7 +307,8 @@ class SmokeTests(unittest.TestCase):
                     env=env,
                 )
                 self.assertEqual(result.returncode, 0, f"expected PASS for {line!r}, got:\n{result.stdout}")
-                self.assertIn("ALL RELEASE EVB SMOKE GATES PASSED", result.stdout)
+                self.assertIn("PARTIAL DIAGNOSTIC EVB SMOKE COMPLETED (PARTIAL_PASS)", result.stdout)
+                self.assertIn("inference_gates = 1 (G7-B:hybrid)", result.stdout)
 
             # Missing evidence, mismatched poison size, or malformed device tag must fail.
             for bad_line in (
@@ -373,7 +384,7 @@ class SmokeTests(unittest.TestCase):
                 )
                 self.assertEqual(res.returncode, 0, f"pre-existing llama-cli caused false positive:\n{res.stdout}")
                 self.assertIn("leftover_procs  = none", res.stdout)
-                self.assertIn("ALL RELEASE EVB SMOKE GATES PASSED", res.stdout)
+                self.assertIn("PARTIAL DIAGNOSTIC EVB SMOKE COMPLETED (PARTIAL_PASS)", res.stdout)
             finally:
                 ext_proc.terminate()
                 try:
@@ -413,6 +424,305 @@ class SmokeTests(unittest.TestCase):
                         os.waitpid(leaked_pid, 0)
                     except (ValueError, ProcessLookupError, ChildProcessError):
                         pass
+
+    @staticmethod
+    def _extract_heredoc(tag: str) -> str:
+        text = SMOKE.read_text(encoding="utf-8")
+        m = re.search(rf"<<'{re.escape(tag)}'\n(.*?)\n{re.escape(tag)}\b", text, re.S)
+        if not m:
+            raise AssertionError(f"heredoc {tag!r} not found in {SMOKE}")
+        return m.group(1)
+
+    @staticmethod
+    def _write_minimal_gguf(path: Path, arch: str, extra_str_kv=None):
+        """Write a minimal GGUF v3 header containing general.architecture + optional string KV."""
+        kvs = [("general.architecture", arch)]
+        if extra_str_kv:
+            kvs.extend(extra_str_kv)
+        buf = bytearray(b"GGUF")
+        buf += struct.pack("<IQQ", 3, 0, len(kvs))
+        for k, v in kvs:
+            kb = k.encode("utf-8")
+            vb = v.encode("utf-8")
+            buf += struct.pack("<Q", len(kb)) + kb
+            buf += struct.pack("<I", 8)  # GGUF_TYPE_STRING
+            buf += struct.pack("<Q", len(vb)) + vb
+        path.write_bytes(bytes(buf))
+
+    @staticmethod
+    def _write_png(path: Path, width: int, height: int, rgb_fn):
+        def chunk(tag: bytes, data: bytes) -> bytes:
+            return (
+                struct.pack(">I", len(data))
+                + tag
+                + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+            )
+        rows = bytearray()
+        for y in range(height):
+            rows.append(0)  # filter type 0
+            for x in range(width):
+                r, g, b = rgb_fn(x, y)
+                rows.extend((r & 0xFF, g & 0xFF, b & 0xFF))
+        ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+        png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(rows))) + chunk(b"IEND", b"")
+        path.write_bytes(png)
+
+    def test_embedding_array_parser_and_truncation_rejection(self):
+        py_emb = self._extract_heredoc("PY_EMB")
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            work = Path(root).resolve()
+            # Valid 64-dim JSON array with cos(0,1) > cos(0,2)
+            v0 = [1.0, 0.2] + [0.05] * 62
+            v1 = [0.95, 0.25] + [0.05] * 62
+            v2 = [-0.5, 0.9] + [0.01] * 62
+            good_out = work / "array.out"
+            good_out.write_text(json.dumps([v0, v1, v2]))
+            res = subprocess.run([sys.executable, "-c", py_emb, str(good_out)],
+                                 capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            info = json.loads(res.stdout.strip())
+            self.assertEqual(info["dim"], 64)
+            self.assertGreater(info["cos_pos"], info["cos_neg"])
+
+            # Truncated default text output (16 dims) must be rejected.
+            bad_trunc = work / "trunc.out"
+            bad_trunc.write_text("embedding 0: " + " ".join(["0.1"] * 16) + " ...\n")
+            res_bad = subprocess.run([sys.executable, "-c", py_emb, str(bad_trunc)],
+                                     capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_bad.returncode, 0)
+
+            # Inverted semantic ranking (cos_pos <= cos_neg) must be rejected.
+            bad_rank = work / "bad_rank.out"
+            bad_rank.write_text(json.dumps([v0, v2, v1]))
+            res_rank = subprocess.run([sys.executable, "-c", py_emb, str(bad_rank)],
+                                      capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_rank.returncode, 0)
+
+    def test_empty_model_dir_and_all_suites_coverage_floor(self):
+        stats_line = (
+            "[cv84x6-ggml-stats] graphs=1 llm_fused=1 mtp_fused=0 vit_fused=0 "
+            "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=0 multi_fullnet=1"
+        )
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            work = Path(root).resolve()
+            poison_line_file = work / "poison.txt"
+            poison_line_file.write_text(
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n"
+            )
+            script, _, _, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
+            empty_dir = work / "empty_models"
+            empty_dir.mkdir()
+            for extra in ([], ["--all-suites"]):
+                out = self.rejected(
+                    script, "--allow-skip-g7a", "--skip-deb-lifecycle",
+                    "--model-dir", str(empty_dir), "--work-dir", str(work), *extra, env=env
+                )
+                self.assertNotIn("PASSED", out)
+
+    def test_auto_discovery_role_exclusivity_mmproj_and_ambiguity(self):
+        py_disc = self._extract_heredoc("PY_DISC")
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            models = Path(root).resolve() / "models"
+            (models / "vlm").mkdir(parents=True)
+            (models / "ocr").mkdir(parents=True)
+            # SD model must NOT be picked as LLM; plain VLM must NOT be picked as Omni;
+            # PaddleOCR must pair with paddleocr-mmproj.gguf, not aa-mmproj.gguf.
+            self._write_minimal_gguf(models / "sd-1.5.gguf", "sd1")
+            self._write_minimal_gguf(models / "vlm" / "model.gguf", "qwen2vl")
+            self._write_minimal_gguf(models / "vlm" / "mmproj.gguf", "clip")
+            self._write_minimal_gguf(models / "ocr" / "aa-mmproj.gguf", "clip")
+            self._write_minimal_gguf(models / "ocr" / "paddleocr.gguf", "paddleocr_vl")
+            self._write_minimal_gguf(models / "ocr" / "paddleocr-mmproj.gguf", "clip")
+
+            res = subprocess.run([sys.executable, "-c", py_disc, str(models), "1"],
+                                 capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            found = json.loads(res.stdout.strip())
+            self.assertEqual(found["model_llm"], "")
+            self.assertEqual(found["model_omni_dir"], "")
+            self.assertTrue(found["model_sd"].endswith("sd-1.5.gguf"), found)
+            self.assertTrue(found["model_ocr"].endswith("paddleocr.gguf"), found)
+            self.assertTrue(found["mmproj_ocr"].endswith("paddleocr-mmproj.gguf"), found)
+
+            # Ambiguous second LLM candidate must be flagged by PY_DISC and rejected by PY_SH in live mode.
+            self._write_minimal_gguf(models / "llama-a.gguf", "llama")
+            self._write_minimal_gguf(models / "llama-b.gguf", "qwen2")
+            res_amb = subprocess.run([sys.executable, "-c", py_disc, str(models), "0"],
+                                     capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_amb.returncode, 0, res_amb.stderr + res_amb.stdout)
+            amb_data = json.loads(res_amb.stdout.strip())
+            self.assertIn("ambiguities", amb_data)
+            self.assertIn("model_llm", amb_data["ambiguities"])
+            py_sh = self._extract_heredoc("PY_SH")
+            res_sh = subprocess.run([sys.executable, "-c", py_sh, res_amb.stdout.strip(), "0"],
+                                    capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_sh.returncode, 0, res_sh.stderr + res_sh.stdout)
+            self.assertIn("fail 'ambiguous auto-discovery for model_llm:", res_sh.stdout)
+
+    def test_strict_stats_sd_whisper_and_ocr_assertions(self):
+        py_stats = self._extract_heredoc("PY_STATS")
+        py_sd = self._extract_heredoc("PY_SD")
+        py_whisper = self._extract_heredoc("PY_WHISPER")
+        py_ocr = self._extract_heredoc("PY_OCR")
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            work = Path(root).resolve()
+            # 1. Missing [cv84x6-ggml-stats] must ALWAYS fail.
+            cpu_log = work / "cpu.log"
+            cpu_log.write_text("CPU only\n")
+            res_st = subprocess.run([sys.executable, "-c", py_stats, str(cpu_log), "0", "0", "1"],
+                                    capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_st.returncode, 0)
+
+            # 2. SD constant RGB(127,127,127) PNG must fail; textured PNG must pass.
+            sd_log = work / "sd.log"
+            sd_log.write_text("sampling completed\n")
+            const_png = work / "const.png"
+            self._write_png(const_png, 32, 32, lambda x, y: (127, 127, 127))
+            res_sd_bad = subprocess.run([sys.executable, "-c", py_sd, str(const_png), str(sd_log), "32", "32"],
+                                        capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_sd_bad.returncode, 0)
+
+            grad_png = work / "grad.png"
+            self._write_png(grad_png, 32, 32, lambda x, y: ((x * 7) % 256, (y * 7) % 256, ((x + y) * 5) % 256))
+            res_sd_ok = subprocess.run([sys.executable, "-c", py_sd, str(grad_png), str(sd_log), "32", "32"],
+                                       capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_sd_ok.returncode, 0, res_sd_ok.stderr + res_sd_ok.stdout)
+
+            # 3. Whisper missing stats or missing expected keyword must fail.
+            w_out = work / "whisper.out"
+            w_err = work / "whisper.err"
+            w_out.write_text("the quick brown fox\n")
+            w_err.write_text("CV84X6 backend loaded\n")
+            res_w_bad = subprocess.run([sys.executable, "-c", py_whisper, str(w_out), str(w_err), "1", ""],
+                                       capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_w_bad.returncode, 0)
+            w_err.write_text(
+                "[cv84x6-ggml-stats] graphs=2 llm_fused=0 mtp_fused=0 vit_fused=0 "
+                "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=0 multi_fullnet=2\n"
+            )
+            res_w_miss = subprocess.run([sys.executable, "-c", py_whisper, str(w_out), str(w_err), "1", "elephant"],
+                                        capture_output=True, text=True, timeout=15, check=False)
+            self.assertNotEqual(res_w_miss.returncode, 0)
+            res_w_ok = subprocess.run([sys.executable, "-c", py_whisper, str(w_out), str(w_err), "1", "brown fox"],
+                                      capture_output=True, text=True, timeout=15, check=False)
+            self.assertEqual(res_w_ok.returncode, 0, res_w_ok.stderr + res_w_ok.stdout)
+            self.assertIn("grade=speech_keyword_verified", res_w_ok.stdout)
+
+            # 4. OCR returning "OK" across all 3 modes must fail; valid text/table/formula must pass.
+            ocr_err = work / "ocr.err"
+            ocr_err.write_text(
+                "[cv84x6-ggml-stats] graphs=2 llm_fused=1 mtp_fused=0 vit_fused=1 "
+                "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=1 multi_fullnet=2\n"
+            )
+            for mode in ("text", "table", "formula"):
+                bad_out = work / f"ocr_{mode}_bad.out"
+                bad_out.write_text("OK\n")
+                res_bad = subprocess.run([sys.executable, "-c", py_ocr, mode, str(bad_out), str(ocr_err), "0"],
+                                         capture_output=True, text=True, timeout=15, check=False)
+                self.assertNotEqual(res_bad.returncode, 0, f"expected OCR {mode} 'OK' to fail")
+
+            good_cases = {
+                "text": "CV84X6 OCR TEST STATUS PASS 2026\n",
+                "table": "| ITEM | VAL | CORE |\n| --- | --- | --- |\n| NPU | 4 | 4 |\n",
+                "formula": "E = m * c^2 + A + B\n",
+            }
+            for mode, content in good_cases.items():
+                good_out = work / f"ocr_{mode}_ok.out"
+                good_out.write_text(content)
+                res_ok = subprocess.run([sys.executable, "-c", py_ocr, mode, str(good_out), str(ocr_err), "0"],
+                                        capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(res_ok.returncode, 0, res_ok.stderr + res_ok.stdout)
+                self.assertIn("whole_graph_fallback=0 cpu_fallback_ops=1", res_ok.stdout)
+
+    def test_omni_duplex_1based_unit5_cadence_and_input_id(self):
+        src = SMOKE.read_text(encoding="utf-8")
+        block = src[src.index("duplex_case_dir = "):src.index("# 3. 540x960 Multi-Slice Vision Gate")]
+        pcm = base64.b64encode(struct.pack("<4800f", *([0.125, -0.125] * 2400))).decode()
+
+        class FakeClock:
+            def __init__(self, slow: int, bad_id: bool = False):
+                self.t = 0.0
+                self.slow = slow
+                self.bad_id = bad_id
+                self.sent = []
+            def monotonic(self):
+                return self.t
+            def sleep(self, dt: float):
+                self.t += dt
+            def on_send(self, d):
+                self.sent.append((d["input"]["input_id"], round(self.t, 2)))
+            def on_recv(self):
+                self.t += 1.1 if len(self.sent) == self.slow else 0.01
+                return {
+                    "type": "response.output.delta",
+                    "kind": "listen",
+                    "input_id": "unrelated" if self.bad_id else self.sent[-1][0],
+                }
+
+        class FakeWS:
+            def __init__(self, clk):
+                self.clk = clk
+            def send_json(self, d):
+                self.clk.on_send(d)
+            def recv_json(self, timeout):
+                return self.clk.on_recv()
+            def close(self):
+                pass
+
+        def run_case(slow: int, bad_id: bool = False):
+            clk = FakeClock(slow, bad_id)
+            ns = dict(
+                os=os, sys=sys, base64=base64, sid="mock", assets_dir="",
+                time=clk, ws=FakeWS(clk), fallback_wav="", fallback_img=os.devnull,
+                wav_to_f32_b64=lambda _: pcm, close_session=lambda _: None, unit5_max_ms=880.0,
+            )
+            try:
+                exec(block, ns)  # noqa: S102
+                return True, ns["unit5_ms"], clk.sent, ns["unit_intervals_s"]
+            except SystemExit as exc:
+                return False, str(exc), clk.sent, ns.get("unit_intervals_s", [])
+
+        ok0, u5_0, sent0, iv0 = run_case(0)
+        self.assertTrue(ok0, u5_0)
+        self.assertEqual(u5_0, 10.0)
+        self.assertEqual([t for _, t in sent0], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0])
+        self.assertEqual(iv0, [1.0, 1.0, 1.0, 1.0, 1.0])
+
+        ok5, msg5, _, _ = run_case(5)
+        self.assertFalse(ok5)
+        self.assertIn("unit#5 latency 1100.0 ms", msg5)
+
+        ok6, u5_6, _, _ = run_case(6)
+        self.assertTrue(ok6, u5_6)
+
+        ok_bad, msg_bad, _, _ = run_case(0, bad_id=True)
+        self.assertFalse(ok_bad)
+        self.assertIn("input_id mismatch", msg_bad)
+
+    def test_unreadable_dmesg_marked_unverified_and_fails(self):
+        stats_line = (
+            "[cv84x6-ggml-stats] graphs=1 llm_fused=1 mtp_fused=0 vit_fused=0 "
+            "mode=npu fallback=0 host_mock_matched=0 cpu_fallback_ops=0 multi_fullnet=1"
+        )
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            work = Path(root).resolve()
+            poison_line_file = work / "poison.txt"
+            poison_line_file.write_text(
+                "[cv84x6-ggml] poisoned and released 1024 MiB ION on dev=0 with 0x7FFF7FFF\n"
+            )
+            script, model, fake_bin, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
+            # Make dmesg fail (simulating dmesg_restrict=1 without privilege).
+            dmesg_bin = fake_bin / "dmesg"
+            dmesg_bin.write_text("#!/usr/bin/env bash\necho 'dmesg: read kernel buffer failed: Operation not permitted' >&2\nexit 1\n")
+            dmesg_bin.chmod(0o700)
+
+            out = self.rejected(
+                script, "--allow-skip-g7a", "--skip-deb-lifecycle",
+                "--poison-mib", "1024", "--model-hybrid", str(model), "--work-dir", str(work),
+                env=env,
+            )
+            self.assertIn("dmesg_new_errs  = UNVERIFIED", out)
 
 
 if __name__ == "__main__":

@@ -7354,27 +7354,303 @@ struct MatchedAudioLfmLayer {
     uint32_t ffn_size = 0;
 };
 
-// Find an OUTPUT node whose underlying view/cont/reshape chain starts at `src_cat` with non-zero view_offs.
-const ggml_tensor* lfm_find_state_out_view(ggml_cgraph* cg, int n_nodes, const ggml_tensor* src_cat) {
-    if (!src_cat) return nullptr;
+// Exact state_out VIEW matcher: verifies shape, strides, exact byte offset into
+// `src_cat`, and uniqueness among OUTPUT nodes in `cg`.
+const ggml_tensor* lfm_find_exact_state_out_view(
+    ggml_cgraph* cg, int n_nodes, const ggml_tensor* src_cat,
+    int64_t exp_ne0, int64_t exp_ne1, int64_t exp_ne2, int64_t exp_ne3,
+    size_t exp_nb0, size_t exp_nb1, size_t exp_nb2, size_t exp_nb3,
+    size_t exp_view_offs) {
+    if (!cg || !src_cat) return nullptr;
+    const ggml_tensor* found = nullptr;
     for (int i = 0; i < n_nodes; ++i) {
         const ggml_tensor* n = ggml_graph_node(cg, i);
         if (!n || (n->flags & GGML_TENSOR_FLAG_OUTPUT) == 0) continue;
         const ggml_tensor* u = n;
-        bool saw_view = false;
+        const ggml_tensor* view_node = nullptr;
+        int view_count = 0;
         while (u) {
             if (u->op == GGML_OP_RESHAPE || u->op == GGML_OP_CONT) {
                 u = u->src[0];
             } else if (u->op == GGML_OP_VIEW) {
-                saw_view = true;
+                view_node = u;
+                ++view_count;
                 u = u->src[0] ? u->src[0] : u->view_src;
             } else {
                 break;
             }
         }
-        if (saw_view && u == src_cat) return n;
+        if (view_count != 1 || !view_node || u != src_cat) continue;
+        if (view_node->type != src_cat->type) return nullptr;
+        if (view_node->ne[0] != exp_ne0 || view_node->ne[1] != exp_ne1 ||
+            view_node->ne[2] != exp_ne2 || view_node->ne[3] != exp_ne3) {
+            return nullptr;
+        }
+        if (view_node->nb[0] != exp_nb0 ||
+            (exp_ne1 > 1 && view_node->nb[1] != exp_nb1) ||
+            (exp_ne2 > 1 && view_node->nb[2] != exp_nb2) ||
+            (exp_ne3 > 1 && view_node->nb[3] != exp_nb3)) {
+            return nullptr;
+        }
+        if (view_node->view_offs != exp_view_offs) return nullptr;
+        if (ggml_nelements(n) != exp_ne0 * exp_ne1 * exp_ne2 * exp_ne3) return nullptr;
+        if (found != nullptr) return nullptr; // Must be unique
+        found = n;
     }
-    return nullptr;
+    return found;
+}
+
+inline uint32_t lfm_f32_bits(float v) noexcept {
+    uint32_t u = 0;
+    std::memcpy(&u, &v, sizeof(u));
+    return u;
+}
+
+inline bool lfm_rope_specs_equal(const RopeOpSpec& a, const RopeOpSpec& b) noexcept {
+    return a.n_dims == b.n_dims && a.mode == b.mode && a.n_ctx_orig == b.n_ctx_orig &&
+           a.freq_factors == b.freq_factors &&
+           lfm_f32_bits(a.freq_base) == lfm_f32_bits(b.freq_base) &&
+           lfm_f32_bits(a.freq_scale) == lfm_f32_bits(b.freq_scale) &&
+           lfm_f32_bits(a.ext_factor) == lfm_f32_bits(b.ext_factor) &&
+           lfm_f32_bits(a.attn_factor) == lfm_f32_bits(b.attn_factor) &&
+           lfm_f32_bits(a.beta_fast) == lfm_f32_bits(b.beta_fast) &&
+           lfm_f32_bits(a.beta_slow) == lfm_f32_bits(b.beta_slow);
+}
+
+bool lfm_add_tensor_key(AudioLfmSlabDesc& desc, const ggml_tensor* t, bool optional_null = false) {
+    if (!t) {
+        if (!optional_null) return false;
+        desc.tensors.push_back(AudioLfmTensorKey{});
+        return true;
+    }
+    if (!t->data || !t->buffer) return false;
+    BufferContext* bc = find_buffer(t->buffer);
+    if (!bc) return false;
+    AudioLfmTensorKey tk;
+    tk.buffer = t->buffer;
+    tk.buffer_id = bc->buffer_id;
+    tk.write_epoch = bc->write_epoch.load(std::memory_order_relaxed);
+    tk.clear_epoch = bc->clear_epoch.load(std::memory_order_relaxed);
+    tk.data_addr = reinterpret_cast<uintptr_t>(t->data);
+    tk.type = static_cast<int32_t>(t->type);
+    for (int d = 0; d < 4; ++d) {
+        tk.ne[d] = t->ne[d];
+        tk.nb[d] = t->nb[d];
+    }
+    desc.tensors.push_back(tk);
+    if (std::find(desc.tracked_buffers.begin(), desc.tracked_buffers.end(), t->buffer) ==
+        desc.tracked_buffers.end()) {
+        desc.tracked_buffers.push_back(t->buffer);
+    }
+    return true;
+}
+
+void lfm_append_layer_desc(AudioLfmSlabDesc& desc, const MatchedAudioLfmLayer& ly, bool& ok) {
+    desc.params.push_back(ly.is_shortconv ? 1ULL : 0ULL);
+    desc.params.push_back(lfm_f32_bits(ly.ln1_eps));
+    desc.params.push_back(lfm_f32_bits(ly.attn_post_eps));
+    desc.params.push_back(lfm_f32_bits(ly.ln2_eps));
+    desc.params.push_back(lfm_f32_bits(ly.ffn_post_eps));
+    desc.params.push_back(ly.ffn_size);
+    ok = ok && lfm_add_tensor_key(desc, ly.ln1_w);
+    ok = ok && lfm_add_tensor_key(desc, ly.attn_post_w, true);
+    ok = ok && lfm_add_tensor_key(desc, ly.ln2_w);
+    ok = ok && lfm_add_tensor_key(desc, ly.ffn_gate_w);
+    ok = ok && lfm_add_tensor_key(desc, ly.ffn_up_w);
+    ok = ok && lfm_add_tensor_key(desc, ly.ffn_down_w);
+    ok = ok && lfm_add_tensor_key(desc, ly.ffn_post_w, true);
+    if (ly.is_shortconv) {
+        desc.params.push_back(ly.conv_kernel);
+        ok = ok && lfm_add_tensor_key(desc, ly.conv_pw1_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.conv_dw_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.conv_pw2_w);
+    } else {
+        desc.params.push_back(lfm_f32_bits(ly.qk_norm_eps));
+        desc.params.push_back(lfm_f32_bits(ly.attn_scale));
+        desc.params.push_back(ly.n_heads);
+        desc.params.push_back(ly.n_kv_heads);
+        desc.params.push_back(ly.head_dim);
+        desc.params.push_back(ly.kv_prefix);
+        desc.params.push_back(static_cast<uint64_t>(static_cast<uint32_t>(ly.rope.n_dims)));
+        desc.params.push_back(static_cast<uint64_t>(static_cast<uint32_t>(ly.rope.mode)));
+        desc.params.push_back(static_cast<uint64_t>(static_cast<uint32_t>(ly.rope.n_ctx_orig)));
+        desc.params.push_back(lfm_f32_bits(ly.rope.freq_base));
+        desc.params.push_back(lfm_f32_bits(ly.rope.freq_scale));
+        desc.params.push_back(lfm_f32_bits(ly.rope.ext_factor));
+        desc.params.push_back(lfm_f32_bits(ly.rope.attn_factor));
+        desc.params.push_back(lfm_f32_bits(ly.rope.beta_fast));
+        desc.params.push_back(lfm_f32_bits(ly.rope.beta_slow));
+        ok = ok && lfm_add_tensor_key(desc, ly.q_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.k_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.v_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.o_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.q_norm_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.k_norm_w);
+        ok = ok && lfm_add_tensor_key(desc, ly.attn_gate_w, true);
+    }
+}
+
+uint64_t lfm_hash_slab_desc(const AudioLfmSlabDesc& desc) noexcept {
+    uint64_t h = mix_hash(0xA0D101F3CAFEBABEULL, desc.kind);
+    h = mix_hash(h, desc.params.size());
+    for (uint64_t p : desc.params) h = mix_hash(h, p);
+    h = mix_hash(h, desc.tensors.size());
+    for (const auto& tk : desc.tensors) {
+        h = mix_hash(h, tk.buffer_id);
+        h = mix_hash(h, tk.write_epoch);
+        h = mix_hash(h, tk.clear_epoch);
+        h = mix_hash(h, tk.data_addr);
+        h = mix_hash(h, static_cast<uint64_t>(static_cast<uint32_t>(tk.type)));
+        for (int d = 0; d < 4; ++d) {
+            h = mix_hash(h, static_cast<uint64_t>(tk.ne[d]));
+            h = mix_hash(h, static_cast<uint64_t>(tk.nb[d]));
+        }
+    }
+    return h;
+}
+
+// Strict whole-graph equivalence guard: proves that (1) every expected leaf input is a
+// true graph leaf not computed by any node in `cg`, (2) every explicit OUTPUT node and
+// the final graph node are in `covered_outputs`, and (3) every node in `cg` is reachable
+// from `covered_outputs` without crossing `expected_leaves` (so no side branches,
+// preceding computations, or uncovered side effects exist).
+bool lfm_verify_full_graph_coverage(
+    ggml_cgraph* cg,
+    const std::vector<const ggml_tensor*>& covered_outputs,
+    const std::vector<const ggml_tensor*>& expected_leaves) {
+    if (!cg) return false;
+    const int n_nodes = ggml_graph_n_nodes(cg);
+    if (n_nodes <= 0 || covered_outputs.empty()) return false;
+
+    std::unordered_set<const ggml_tensor*> graph_nodes;
+    graph_nodes.reserve(static_cast<size_t>(n_nodes) * 2u);
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cg, i);
+        if (!nd) return false;
+        graph_nodes.insert(nd);
+    }
+
+    std::unordered_set<const ggml_tensor*> leaf_set;
+    leaf_set.reserve(expected_leaves.size() * 2u + 8u);
+    for (const ggml_tensor* lf : expected_leaves) {
+        if (!lf) continue;
+        if (!ac_is_leaf(lf) || graph_nodes.count(lf) != 0) return false;
+        leaf_set.insert(lf);
+    }
+
+    std::unordered_set<const ggml_tensor*> out_set;
+    out_set.reserve(covered_outputs.size() * 2u + 4u);
+    for (const ggml_tensor* o : covered_outputs) {
+        if (!o || graph_nodes.count(o) == 0) return false;
+        out_set.insert(o);
+    }
+
+    if (out_set.count(ggml_graph_node(cg, n_nodes - 1)) == 0) return false;
+    for (int i = 0; i < n_nodes; ++i) {
+        const ggml_tensor* nd = ggml_graph_node(cg, i);
+        if ((nd->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 && out_set.count(nd) == 0) {
+            return false;
+        }
+    }
+
+    // Walk backward from covered_outputs stopping at expected_leaves and verify every
+    // node in `cg` is reached and no unexpected leaf or uncomputed dependency slips in.
+    std::unordered_set<const ggml_tensor*> visited;
+    visited.reserve(static_cast<size_t>(n_nodes) * 2u);
+    std::vector<const ggml_tensor*> stack(covered_outputs.begin(), covered_outputs.end());
+    while (!stack.empty()) {
+        const ggml_tensor* cur = stack.back();
+        stack.pop_back();
+        if (!cur || !visited.insert(cur).second) continue;
+        if (leaf_set.count(cur) != 0) continue;
+        if (graph_nodes.count(cur) == 0) {
+            // Reached a tensor outside `cg` that was not declared in expected_leaves!
+            return false;
+        }
+        for (int s = 0; s < GGML_MAX_SRC; ++s) {
+            if (cur->src[s]) stack.push_back(cur->src[s]);
+        }
+        if (cur->view_src) stack.push_back(cur->view_src);
+    }
+
+    for (int i = 0; i < n_nodes; ++i) {
+        if (visited.count(ggml_graph_node(cg, i)) == 0) return false;
+    }
+    return true;
+}
+
+size_t lfm_slab_ion_bytes(const AudioLfmModelSlab& s) noexcept {
+    size_t b = 0;
+    if (s.wslab.ion.valid()) b += s.wslab.ion.size();
+    if (s.aux_ion.valid()) b += s.aux_ion.size();
+    if (s.pad_w_ion.valid()) b += s.pad_w_ion.size();
+    return b;
+}
+
+size_t lfm_prog_ion_bytes(const AudioLfmProg& p) noexcept {
+    size_t b = 0;
+    if (p.act_ion.valid()) b += p.act_ion.size();
+    if (p.state_ion.valid()) b += p.state_ion.size();
+    if (p.dyn_ion.valid()) b += p.dyn_ion.size();
+    return b;
+}
+
+void lfm_evict_slab_locked(ConformerBackendState& cs, uint64_t slab_key) {
+    for (auto pit = cs.audio_lfm_progs.begin(); pit != cs.audio_lfm_progs.end();) {
+        if (pit->second.owner_slab_key == slab_key) {
+            const uint64_t pk = pit->first;
+            pit = cs.audio_lfm_progs.erase(pit);
+            cs.audio_lfm_prog_lru.erase(
+                std::remove(cs.audio_lfm_prog_lru.begin(), cs.audio_lfm_prog_lru.end(), pk),
+                cs.audio_lfm_prog_lru.end());
+        } else {
+            ++pit;
+        }
+    }
+    cs.audio_lfm_slabs.erase(slab_key);
+    cs.audio_lfm_slab_lru.erase(
+        std::remove(cs.audio_lfm_slab_lru.begin(), cs.audio_lfm_slab_lru.end(), slab_key),
+        cs.audio_lfm_slab_lru.end());
+}
+
+void lfm_enforce_cache_budget_locked(ConformerBackendState& cs, uint64_t keep_slab_key) {
+    while (cs.audio_lfm_progs.size() > ConformerBackendState::kMaxAudioLfmProgs &&
+           !cs.audio_lfm_prog_lru.empty()) {
+        const uint64_t ev = cs.audio_lfm_prog_lru.front();
+        cs.audio_lfm_prog_lru.pop_front();
+        cs.audio_lfm_progs.erase(ev);
+    }
+    auto total_bytes = [&]() -> size_t {
+        size_t tot = 0;
+        for (const auto& kv : cs.audio_lfm_slabs) tot += kv.second.ion_bytes;
+        for (const auto& kv : cs.audio_lfm_progs) tot += kv.second.ion_bytes;
+        return tot;
+    };
+    while ((cs.audio_lfm_slabs.size() > ConformerBackendState::kMaxAudioLfmSlabs ||
+            total_bytes() > ConformerBackendState::kMaxAudioLfmIonBytes) &&
+           cs.audio_lfm_slab_lru.size() > 1u) {
+        uint64_t victim = 0;
+        bool found = false;
+        for (uint64_t k : cs.audio_lfm_slab_lru) {
+            if (k != keep_slab_key) {
+                victim = k;
+                found = true;
+                break;
+            }
+        }
+        if (!found) break;
+        lfm_evict_slab_locked(cs, victim);
+    }
+}
+
+struct LiveConformerStates {
+    std::mutex mu;
+    std::unordered_set<ConformerBackendState*> live;
+};
+
+LiveConformerStates& live_conformer_states() {
+    static LiveConformerStates s;
+    return s;
 }
 
 // Match an optional RMSNorm(no bias) and return inner tensor + weight + eps.
@@ -7492,8 +7768,14 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
                 if (!bx_cat || bx_cat->op != GGML_OP_CONCAT || !bx_cat->src[0] || !bx_cat->src[1]) {
                     return false;
                 }
+                if (op_param_i32(bx_cat, 0) != 0 || bx_cat->type != GGML_TYPE_F32 ||
+                    !ggml_is_contiguous(bx_cat)) {
+                    return false;
+                }
                 const ggml_tensor* st_in = ac_strip_reshape_cont(bx_cat->src[0]);
-                if (!ac_is_leaf(st_in)) return false;
+                if (!ac_is_leaf(st_in) || st_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(st_in)) {
+                    return false;
+                }
                 const ggml_tensor* bx_t = ac_strip_reshape_cont(bx_cat->src[1]);
                 if (!bx_t || bx_t->op != GGML_OP_TRANSPOSE || !bx_t->src[0]) return false;
                 const ggml_tensor* bx_mul = ac_strip_reshape_cont(bx_t->src[0]);
@@ -7512,6 +7794,15 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
                 if (!ac_match_linear(bcx, pw1_in, pw1_w, pw1_b) || pw1_b != nullptr) return false;
                 const int64_t H = out_w->ne[0];
                 if (pw1_w->ne[0] != H || pw1_w->ne[1] != 3 * H || dw_w->ne[1] != H) return false;
+                const int64_t d_conv = dw_w->ne[0] - 1;
+                if (st_in->ne[0] != d_conv || st_in->ne[1] != H || st_in->ne[2] != 1 || st_in->ne[3] != 1) {
+                    return false;
+                }
+                if (bx_cat->ne[1] != H || bx_cat->ne[2] != 1 || bx_cat->ne[3] != 1 ||
+                    bx_cat->ne[0] <= d_conv) {
+                    return false;
+                }
+                const int64_t sc_seq = bx_cat->ne[0] - d_conv;
                 const size_t row_b = ggml_row_size(bcx->type, H);
                 if (c_v->view_offs != row_b) return false;
                 if (!((b_v->view_offs == 0 && x_v->view_offs == 2 * row_b) ||
@@ -7528,7 +7819,11 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
                 ly.conv_pw2_w = out_w;
                 ly.conv_kernel = static_cast<uint32_t>(dw_w->ne[0]);
                 ly.state_in_conv = st_in;
-                ly.state_out_conv = lfm_find_state_out_view(cg, n_nodes, bx_cat);
+                ly.state_out_conv = lfm_find_exact_state_out_view(
+                    cg, n_nodes, bx_cat,
+                    d_conv, H, 1, 1,
+                    bx_cat->nb[0], bx_cat->nb[1], bx_cat->nb[2], bx_cat->nb[3],
+                    static_cast<size_t>(sc_seq) * bx_cat->nb[0]);
                 return true;
             };
             if (match_sc_pair(inner->src[0], inner->src[1]) || match_sc_pair(inner->src[1], inner->src[0])) {
@@ -7567,6 +7862,10 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
 
         if (attn_core && attn_core->op == GGML_OP_FLASH_ATTN_EXT &&
             attn_core->src[0] && attn_core->src[1] && attn_core->src[2]) {
+            if (attn_core->src[4] != nullptr) return false; // Attention sinks unsupported here
+            const float max_bias = ac_op_f32(attn_core, 1);
+            const float logit_softcap = ac_op_f32(attn_core, 2);
+            if (max_bias != 0.0f || logit_softcap != 0.0f) return false;
             q_perm = attn_core->src[0];
             k_perm = attn_core->src[1];
             v_perm = attn_core->src[2];
@@ -7578,6 +7877,7 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
             v_perm = ac_strip_reshape_cont(kqv->src[0]);
             const ggml_tensor* sm = ac_strip_reshape_cont(kqv->src[1]);
             if (!sm || sm->op != GGML_OP_SOFT_MAX || !sm->src[0]) return false;
+            if (sm->src[2] != nullptr || ac_op_f32(sm, 1) != 0.0f) return false;
             kq_mask = sm->src[1];
             attn_scale = ac_op_f32(sm, 0);
             const ggml_tensor* kq = ac_strip_reshape_cont(sm->src[0]);
@@ -7587,6 +7887,7 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
         } else {
             return false;
         }
+        if (!(attn_scale > 0.0f && std::isfinite(attn_scale))) return false;
 
         auto strip_perm_cast = [](const ggml_tensor* t) -> const ggml_tensor* {
             while (t && (t->op == GGML_OP_PERMUTE || t->op == GGML_OP_CONT ||
@@ -7610,37 +7911,73 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
         const ggml_tensor* v_lin = v_top;
         if (k_top->op == GGML_OP_CONCAT && v_top->op == GGML_OP_CONCAT &&
             k_top->src[0] && k_top->src[1] && v_top->src[0] && v_top->src[1]) {
+            if (op_param_i32(k_top, 0) != 1 || op_param_i32(v_top, 0) != 1) return false;
+            if (k_top->type != GGML_TYPE_F32 || v_top->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(k_top) || !ggml_is_contiguous(v_top)) {
+                return false;
+            }
             st_in_k = ac_strip_reshape_cont(k_top->src[0]);
             st_in_v = ac_strip_reshape_cont(v_top->src[0]);
             if (!ac_is_leaf(st_in_k) || !ac_is_leaf(st_in_v)) return false;
-            if (st_in_k->ne[1] != st_in_v->ne[1] || st_in_k->ne[0] != st_in_v->ne[0]) return false;
+            if (st_in_k->type != GGML_TYPE_F32 || st_in_v->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(st_in_k) || !ggml_is_contiguous(st_in_v)) {
+                return false;
+            }
+            if (st_in_k->ne[1] != st_in_v->ne[1] || st_in_k->ne[0] != st_in_v->ne[0] ||
+                st_in_k->ne[2] != 1 || st_in_k->ne[3] != 1 ||
+                st_in_v->ne[2] != 1 || st_in_v->ne[3] != 1) {
+                return false;
+            }
+            if (k_top->ne[0] != st_in_k->ne[0] || v_top->ne[0] != st_in_v->ne[0] ||
+                k_top->ne[1] != v_top->ne[1] || k_top->ne[1] <= st_in_k->ne[1] ||
+                k_top->ne[2] != 1 || k_top->ne[3] != 1 ||
+                v_top->ne[2] != 1 || v_top->ne[3] != 1) {
+                return false;
+            }
             kv_prefix = static_cast<uint32_t>(st_in_k->ne[1]);
-            st_out_k = lfm_find_state_out_view(cg, n_nodes, k_top);
-            st_out_v = lfm_find_state_out_view(cg, n_nodes, v_top);
+            const int64_t kv_new_s = k_top->ne[1] - st_in_k->ne[1];
+            st_out_k = lfm_find_exact_state_out_view(
+                cg, n_nodes, k_top,
+                st_in_k->ne[0], st_in_k->ne[1], 1, 1,
+                k_top->nb[0], k_top->nb[1], k_top->nb[2], k_top->nb[3],
+                static_cast<size_t>(kv_new_s) * k_top->nb[1]);
+            st_out_v = lfm_find_exact_state_out_view(
+                cg, n_nodes, v_top,
+                st_in_v->ne[0], st_in_v->ne[1], 1, 1,
+                v_top->nb[0], v_top->nb[1], v_top->nb[2], v_top->nb[3],
+                static_cast<size_t>(kv_new_s) * v_top->nb[1]);
             k_rope = ac_strip_reshape_cont(k_top->src[1]);
             v_lin = ac_strip_reshape_cont(v_top->src[1]);
         }
 
         if (!q_rope || q_rope->op != GGML_OP_ROPE || !k_rope || k_rope->op != GGML_OP_ROPE) return false;
         if (q_rope->src[1] != k_rope->src[1]) return false;
-        RopeOpSpec rspec;
-        rspec.pos = q_rope->src[1];
-        rspec.freq_factors = q_rope->src[2];
-        rspec.n_dims = op_param_i32(q_rope, 1);
-        rspec.mode = op_param_i32(q_rope, 2);
-        rspec.n_ctx_orig = op_param_i32(q_rope, 4);
-        rspec.freq_base = op_param_f32(q_rope, 5);
-        rspec.freq_scale = op_param_f32(q_rope, 6);
-        rspec.ext_factor = op_param_f32(q_rope, 7);
-        rspec.attn_factor = op_param_f32(q_rope, 8);
-        rspec.beta_fast = op_param_f32(q_rope, 9);
-        rspec.beta_slow = op_param_f32(q_rope, 10);
+        auto parse_rope = [](const ggml_tensor* rn) -> RopeOpSpec {
+            RopeOpSpec s;
+            s.pos = rn->src[1];
+            s.freq_factors = rn->src[2];
+            s.n_dims = op_param_i32(rn, 1);
+            s.mode = op_param_i32(rn, 2);
+            s.n_ctx_orig = op_param_i32(rn, 4);
+            s.freq_base = op_param_f32(rn, 5);
+            s.freq_scale = op_param_f32(rn, 6);
+            s.ext_factor = op_param_f32(rn, 7);
+            s.attn_factor = op_param_f32(rn, 8);
+            s.beta_fast = op_param_f32(rn, 9);
+            s.beta_slow = op_param_f32(rn, 10);
+            return s;
+        };
+        RopeOpSpec rspec = parse_rope(q_rope);
+        RopeOpSpec k_rspec = parse_rope(k_rope);
+        if (!lfm_rope_specs_equal(rspec, k_rspec)) return false;
         if ((rspec.mode & GGML_ROPE_TYPE_NEOX) == 0 || rspec.freq_factors != nullptr) return false;
 
         const ggml_tensor *qn_x = nullptr, *qn_w = nullptr, *kn_x = nullptr, *kn_w = nullptr;
         float qn_eps = 1e-5f, kn_eps = 1e-5f;
         if (!lfm_match_rmsnorm(q_rope->src[0], qn_x, qn_w, qn_eps)) return false;
         if (!lfm_match_rmsnorm(k_rope->src[0], kn_x, kn_w, kn_eps)) return false;
+        // BidirAttentionConfig uses a single shared qk_norm_eps; fall back if Q/K eps differ.
+        if (lfm_f32_bits(qn_eps) != lfm_f32_bits(kn_eps)) return false;
 
         const ggml_tensor *qx = nullptr, *qw = nullptr, *qb = nullptr;
         const ggml_tensor *kx = nullptr, *kw = nullptr, *kb = nullptr;
@@ -7657,9 +7994,11 @@ bool match_audio_lfm_layer_backward(ggml_cgraph* cg, int n_nodes,
 
         const uint32_t d_head = static_cast<uint32_t>(qn_w->ne[0]);
         if (d_head == 0 || (d_head % 16u) != 0 || kn_w->ne[0] != d_head) return false;
+        if (rspec.n_dims != static_cast<int32_t>(d_head)) return false;
         const uint32_t q_dim = static_cast<uint32_t>(qw->ne[1]);
         const uint32_t kv_dim = static_cast<uint32_t>(kw->ne[1]);
         if (q_dim % d_head != 0 || kv_dim % d_head != 0 || vw->ne[1] != kv_dim) return false;
+        if (st_in_k && st_in_k->ne[0] != static_cast<int64_t>(kv_dim)) return false;
         const uint32_t n_heads = q_dim / d_head;
         const uint32_t n_kv_heads = kv_dim / d_head;
         if (n_heads == 0 || n_kv_heads == 0 || (n_heads % n_kv_heads) != 0) return false;
@@ -8223,6 +8562,7 @@ struct MatchedStreamingLfmEncoder {
     const ggml_tensor* kq_mask = nullptr;
     uint32_t S = 0, H = 0, out_dim = 0, raw_frames = 0, n_mel = 0;
     uint64_t slab_hash = 0;
+    AudioLfmSlabDesc slab_desc;
 };
 
 bool match_streaming_lfm_encoder(ggml_cgraph* cg, MatchedStreamingLfmEncoder& out) {
@@ -8266,17 +8606,28 @@ bool match_streaming_lfm_encoder(ggml_cgraph* cg, MatchedStreamingLfmEncoder& ou
     out.layers.assign(rev_layers.rbegin(), rev_layers.rend());
 
     bool has_sc = false, has_attn = false;
+    const MatchedAudioLfmLayer* first_attn = nullptr;
     for (const auto& ly : out.layers) {
         if (ly.is_shortconv) {
             has_sc = true;
             if (!ly.state_in_conv || !ly.state_out_conv) return false;
         } else {
             has_attn = true;
-            if (!ly.positions || !ly.kq_mask || ly.kv_prefix == 0 || !ly.state_in_k || !ly.state_out_k) return false;
+            if (!ly.positions || !ly.kq_mask || ly.kv_prefix == 0 ||
+                !ly.state_in_k || !ly.state_in_v || !ly.state_out_k || !ly.state_out_v) {
+                return false;
+            }
             if (!out.positions) out.positions = ly.positions;
             else if (out.positions != ly.positions) return false;
             if (!out.kq_mask) out.kq_mask = ly.kq_mask;
             else if (out.kq_mask != ly.kq_mask) return false;
+            if (!first_attn) {
+                first_attn = &ly;
+            } else if (!lfm_rope_specs_equal(ly.rope, first_attn->rope) ||
+                       ly.head_dim != first_attn->head_dim ||
+                       ly.kv_prefix != first_attn->kv_prefix) {
+                return false;
+            }
         }
     }
     if (!has_sc || !has_attn) return false;
@@ -8301,6 +8652,11 @@ bool match_streaming_lfm_encoder(ggml_cgraph* cg, MatchedStreamingLfmEncoder& ou
             st.pw_b = ac_strip_reshape_cont(c_cur->src[1]);
             const ggml_tensor* pw = ac_strip_reshape_cont(c_cur->src[0]);
             if (!ac_is_leaf(st.pw_b) || !pw || pw->op != GGML_OP_CONV_2D || !pw->src[0] || !pw->src[1]) return false;
+            if (op_param_i32(pw, 0) != 1 || op_param_i32(pw, 1) != 1 ||
+                op_param_i32(pw, 2) != 0 || op_param_i32(pw, 3) != 0 ||
+                op_param_i32(pw, 4) != 1 || op_param_i32(pw, 5) != 1) {
+                return false;
+            }
             st.pw_w = ac_strip_reshape_cont(pw->src[0]);
             if (!ac_is_leaf(st.pw_w) || st.pw_w->ne[0] != 1 || st.pw_w->ne[1] != 1) return false;
             c_cur = ac_strip_reshape_cont(pw->src[1]);
@@ -8352,13 +8708,38 @@ bool match_streaming_lfm_encoder(ggml_cgraph* cg, MatchedStreamingLfmEncoder& ou
         }
         if (!ac_is_leaf(st.conv_w) || st.conv_w->ne[0] != 3 || st.conv_w->ne[1] != 3) return false;
         if (!pad || pad->op != GGML_OP_PAD || !pad->src[0]) return false;
+        // Stem expects strictly right-side zero padding of 1 along dim 0 (lp0=0, rp0=1, others=0).
+        if (op_param_i32(pad, 0) != 0 || op_param_i32(pad, 1) != 1 ||
+            op_param_i32(pad, 2) != 0 || op_param_i32(pad, 3) != 0 ||
+            op_param_i32(pad, 4) != 0 || op_param_i32(pad, 5) != 0 ||
+            op_param_i32(pad, 6) != 0 || op_param_i32(pad, 7) != 0) {
+            return false;
+        }
         const ggml_tensor* cat = ac_strip_reshape_cont(pad->src[0]);
         if (!cat || cat->op != GGML_OP_CONCAT || !cat->src[0] || !cat->src[1]) return false;
+        if (op_param_i32(cat, 0) != 0 || cat->type != GGML_TYPE_F32 || !ggml_is_contiguous(cat)) return false;
         st.state_in = ac_strip_reshape_cont(cat->src[0]);
-        if (!ac_is_leaf(st.state_in)) return false;
-        st.state_out = lfm_find_state_out_view(cg, n_nodes, cat);
-        if (!st.state_out) return false;
+        if (!ac_is_leaf(st.state_in) || st.state_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(st.state_in)) {
+            return false;
+        }
         out_prev = ac_strip_reshape_cont(cat->src[1]);
+        if (!out_prev || out_prev->ne[0] <= 0 || out_prev->ne[1] <= 0 || out_prev->ne[2] <= 0 ||
+            out_prev->ne[3] != 1) {
+            return false;
+        }
+        if (cat->src[0]->ne[0] != 1 || cat->src[0]->ne[1] != out_prev->ne[1] ||
+            cat->src[0]->ne[2] != out_prev->ne[2] || cat->src[0]->ne[3] != 1 ||
+            cat->ne[0] != out_prev->ne[0] + 1 || cat->ne[1] != out_prev->ne[1] ||
+            cat->ne[2] != out_prev->ne[2] || cat->ne[3] != 1) {
+            return false;
+        }
+        if (ggml_nelements(st.state_in) != out_prev->ne[1] * out_prev->ne[2]) return false;
+        st.state_out = lfm_find_exact_state_out_view(
+            cg, n_nodes, cat,
+            1, out_prev->ne[1], out_prev->ne[2], 1,
+            cat->nb[0], cat->nb[1], cat->nb[2], cat->nb[3],
+            static_cast<size_t>(cat->ne[0] - 1) * cat->nb[0]);
+        if (!st.state_out) return false;
         st.in_t = static_cast<uint32_t>(out_prev->ne[0]);
         st.in_f = static_cast<uint32_t>(out_prev->ne[1]);
         st.in_c = static_cast<uint32_t>(out_prev->ne[2]);
@@ -8381,14 +8762,83 @@ bool match_streaming_lfm_encoder(ggml_cgraph* cg, MatchedStreamingLfmEncoder& ou
     out.stem = {s0, s1, s2};
     lfm_find_pos_state(cg, n_nodes, out.S, out.state_in_pos, out.state_out_pos);
 
-    uint64_t h = 0x1F3AE4C0DE000001ULL;
-    h = mix_hash(h, out.layers.size());
-    h = mix_hash(h, out.H);
-    h = mix_hash(h, out.out_dim);
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.post_ln_w->data));
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.pre_enc_out_w->data));
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.mm3_w->data));
-    out.slab_hash = h;
+    // Verify 100% of cgraph nodes and explicit OUTPUT tensors are covered.
+    std::vector<const ggml_tensor*> cov_outs = {
+        out.output_tensor, s0.state_out, s1.state_out, s2.state_out
+    };
+    if (out.state_out_pos) cov_outs.push_back(out.state_out_pos);
+    std::vector<const ggml_tensor*> exp_leaves = {
+        out.input_raw, out.positions, out.kq_mask, out.state_in_pos,
+        out.pre_enc_out_w, out.pre_enc_out_b, out.post_ln_w,
+        out.mm0_w, out.mm0_b, out.mm1_w, out.mm1_b, out.mm3_w, out.mm3_b,
+        s0.conv_w, s0.conv_b, s0.state_in,
+        s1.conv_w, s1.conv_b, s1.pw_w, s1.pw_b, s1.state_in,
+        s2.conv_w, s2.conv_b, s2.pw_w, s2.pw_b, s2.state_in,
+    };
+    for (const auto& ly : out.layers) {
+        exp_leaves.push_back(ly.ln1_w);
+        exp_leaves.push_back(ly.attn_post_w);
+        exp_leaves.push_back(ly.ln2_w);
+        exp_leaves.push_back(ly.ffn_gate_w);
+        exp_leaves.push_back(ly.ffn_up_w);
+        exp_leaves.push_back(ly.ffn_down_w);
+        exp_leaves.push_back(ly.ffn_post_w);
+        if (ly.is_shortconv) {
+            cov_outs.push_back(ly.state_out_conv);
+            exp_leaves.push_back(ly.conv_pw1_w);
+            exp_leaves.push_back(ly.conv_dw_w);
+            exp_leaves.push_back(ly.conv_pw2_w);
+            exp_leaves.push_back(ly.state_in_conv);
+        } else {
+            cov_outs.push_back(ly.state_out_k);
+            cov_outs.push_back(ly.state_out_v);
+            exp_leaves.push_back(ly.q_w);
+            exp_leaves.push_back(ly.k_w);
+            exp_leaves.push_back(ly.v_w);
+            exp_leaves.push_back(ly.o_w);
+            exp_leaves.push_back(ly.q_norm_w);
+            exp_leaves.push_back(ly.k_norm_w);
+            exp_leaves.push_back(ly.attn_gate_w);
+            exp_leaves.push_back(ly.state_in_k);
+            exp_leaves.push_back(ly.state_in_v);
+        }
+    }
+    if (!lfm_verify_full_graph_coverage(cg, cov_outs, exp_leaves)) return false;
+
+    // Build complete slab descriptor covering every weight tensor, layout, buffer generation & scalar param.
+    AudioLfmSlabDesc desc;
+    desc.kind = 1u;
+    desc.params = {
+        out.layers.size(), out.H, out.out_dim, out.n_mel,
+        lfm_f32_bits(out.post_ln_eps), lfm_f32_bits(out.mm0_eps),
+    };
+    bool ok = true;
+    for (const auto& st : out.stem) {
+        desc.params.push_back(st.is_dw ? 1ULL : 0ULL);
+        desc.params.push_back(st.in_f);
+        desc.params.push_back(st.in_c);
+        desc.params.push_back(st.out_f);
+        desc.params.push_back(st.out_c);
+        ok = ok && lfm_add_tensor_key(desc, st.conv_w);
+        ok = ok && lfm_add_tensor_key(desc, st.conv_b);
+        ok = ok && lfm_add_tensor_key(desc, st.pw_w, true);
+        ok = ok && lfm_add_tensor_key(desc, st.pw_b, true);
+    }
+    ok = ok && lfm_add_tensor_key(desc, out.pre_enc_out_w);
+    ok = ok && lfm_add_tensor_key(desc, out.pre_enc_out_b);
+    ok = ok && lfm_add_tensor_key(desc, out.post_ln_w);
+    ok = ok && lfm_add_tensor_key(desc, out.mm0_w);
+    ok = ok && lfm_add_tensor_key(desc, out.mm0_b);
+    ok = ok && lfm_add_tensor_key(desc, out.mm1_w);
+    ok = ok && lfm_add_tensor_key(desc, out.mm1_b);
+    ok = ok && lfm_add_tensor_key(desc, out.mm3_w);
+    ok = ok && lfm_add_tensor_key(desc, out.mm3_b);
+    for (const auto& ly : out.layers) {
+        lfm_append_layer_desc(desc, ly, ok);
+    }
+    if (!ok) return false;
+    out.slab_hash = lfm_hash_slab_desc(desc);
+    out.slab_desc = std::move(desc);
     return true;
 }
 
@@ -8409,13 +8859,20 @@ bool try_execute_audio_streaming_lfm_encoder(BackendContext& ctx, ggml_cgraph* c
     if (!wbuf) return false;
 
     auto& cs = get_conformer_state(ctx);
-    const uint64_t slab_key = mix_hash(g.slab_hash, wbuf->base_addr);
+    std::lock_guard<std::mutex> cache_lk(cs.audio_lfm_mu);
+    const uint64_t slab_key = g.slab_hash;
     const bool mmap = ctx.opt_mmap_ion;
 
     // 1. Build/reuse persistent model slab (weights + stem conv weights + norms/biases + time-major conv_dw)
     auto sit = cs.audio_lfm_slabs.find(slab_key);
+    if (sit != cs.audio_lfm_slabs.end() && !(sit->second.desc == g.slab_desc)) {
+        lfm_evict_slab_locked(cs, slab_key);
+        sit = cs.audio_lfm_slabs.end();
+    }
     if (sit == cs.audio_lfm_slabs.end()) {
         AudioLfmModelSlab slab;
+        slab.desc = g.slab_desc;
+        slab.slab_id = cs.next_audio_lfm_slab_id++;
         slab.H = g.H;
         slab.out_dim = g.out_dim;
         slab.out_dim_pad = align_up_u32(g.out_dim, 64u);
@@ -8439,6 +8896,9 @@ bool try_execute_audio_streaming_lfm_encoder(BackendContext& ctx, ggml_cgraph* c
         }
         wreqs.push_back({g.mm1_w, 0u});
         wreqs.push_back({g.mm3_w, 0u});
+        for (const auto& wr : wreqs) {
+            if (!wr.first || wr.first->buffer != w_ggml_buf) return false;
+        }
         if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, wreqs, slab_key, slab.wslab)) return false;
 
         std::vector<uint8_t> aux_buf;
@@ -8549,22 +9009,29 @@ bool try_execute_audio_streaming_lfm_encoder(BackendContext& ctx, ggml_cgraph* c
         aux_buf.resize(align_up_sz(std::max<size_t>(aux_buf.size(), 4096u), 4096u), 0u);
         slab.aux_ion = rt->alloc_ion(aux_buf.size());
         slab.aux_ion.upload(aux_buf.data(), aux_buf.size(), 0);
+        slab.ion_bytes = lfm_slab_ion_bytes(slab);
         sit = cs.audio_lfm_slabs.emplace(slab_key, std::move(slab)).first;
+        cs.audio_lfm_slab_lru.push_back(slab_key);
+        lfm_enforce_cache_budget_locked(cs, slab_key);
     }
     const auto& slab = sit->second;
 
-    // 2. Build/reuse compiled program for (slab_key, raw_frames, S, num_cores, core_start)
+    // 2. Build/reuse compiled program for (slab_key, slab_id, raw_frames, S, num_cores, core_start)
     uint64_t pkey = mix_hash(slab_key, 0xE4C01F3AULL);
+    pkey = mix_hash(pkey, slab.slab_id);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(g.raw_frames) << 32) | g.S);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(nc) << 8) | rt->core_start());
 
     auto pit = cs.audio_lfm_progs.find(pkey);
     if (pit == cs.audio_lfm_progs.end()) {
-        if (cs.audio_lfm_progs.size() >= 16u && !cs.audio_lfm_prog_lru.empty()) {
+        if (cs.audio_lfm_progs.size() >= ConformerBackendState::kMaxAudioLfmProgs &&
+            !cs.audio_lfm_prog_lru.empty()) {
             cs.audio_lfm_progs.erase(cs.audio_lfm_prog_lru.front());
             cs.audio_lfm_prog_lru.pop_front();
         }
         AudioLfmProg prog;
+        prog.owner_slab_key = slab_key;
+        prog.owner_slab_id = slab.slab_id;
         prog.S = g.S;
         prog.raw_frames = g.raw_frames;
         prog.ds1_t = g.stem[1].in_t;
@@ -8810,8 +9277,10 @@ bool try_execute_audio_streaming_lfm_encoder(BackendContext& ctx, ggml_cgraph* c
 
         cmd.finalize();
         prog.progs.push_back(detail::StaticProgram::upload(*rt, cmd, mmap));
+        prog.ion_bytes = lfm_prog_ion_bytes(prog);
         pit = cs.audio_lfm_progs.emplace(pkey, std::move(prog)).first;
         cs.audio_lfm_prog_lru.push_back(pkey);
+        lfm_enforce_cache_budget_locked(cs, slab_key);
     }
     auto& prog = pit->second;
 
@@ -9038,7 +9507,11 @@ bool match_codebook_feedback_chain(const ggml_tensor* fb_node, MatchedCodebookFe
     const ggml_tensor* emb_leaf = ac_strip_reshape_cont(emb_3d);
     const ggml_tensor* codes = ac_strip_reshape_cont(gr->src[1]);
     if (!ac_is_leaf(emb_leaf) || !ac_is_leaf(codes) || codes->type != GGML_TYPE_I32) return false;
-    if (emb_3d->ne[2] < 2 || codes->ne[0] != 1 || codes->ne[1] != emb_3d->ne[2]) return false;
+    if (emb_3d->ne[2] < 2 || emb_3d->ne[3] != 1 || codes->ne[0] != 1 || codes->ne[1] != emb_3d->ne[2]) return false;
+    if (tr->ne[0] != emb_3d->ne[2] || tr->ne[1] != emb_3d->ne[0] ||
+        sr->ne[0] != 1 || sr->ne[1] != emb_3d->ne[0] || fb_node->ne[0] != emb_3d->ne[0]) {
+        return false;
+    }
     fb.out_embd_w = emb_leaf;
     fb.inp_codes = codes;
     fb.fb_out = fb_node;
@@ -9054,6 +9527,9 @@ struct MatchedCodebookDepthformer {
     const ggml_tensor* inp_codes = nullptr;
     const ggml_tensor* h_state = nullptr;
     const ggml_tensor* inp_mask = nullptr;
+    const ggml_tensor* positions = nullptr;
+    float mask_scale = -1.0f;
+    float mask_bias = 1.0f;
     const ggml_tensor* proj_in_w = nullptr;
     const ggml_tensor* proj_in_b = nullptr;
     const ggml_tensor* embd_w = nullptr; // 3D [H, n_vocab, n_cb]
@@ -9066,6 +9542,7 @@ struct MatchedCodebookDepthformer {
     const ggml_tensor* logits_out = nullptr;
     uint32_t H = 0, H_in = 0, n_cb = 0, n_vocab = 0;
     uint64_t slab_hash = 0;
+    AudioLfmSlabDesc slab_desc;
 };
 
 bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out) {
@@ -9121,7 +9598,22 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
     if (rev_layers.empty()) return false;
     out.layers.assign(rev_layers.rbegin(), rev_layers.rend());
 
-    // Input fusion: ADD(proj_in(h_state)+b, ADD(MUL(GET_ROWS(embd_w, inp_codes), inp_mask), MUL(REPEAT(mask_embd), SCALE(inp_mask,-1,1))))
+    // Validate consistent position tensor and RoPE parameters across all layers.
+    out.positions = out.layers[0].positions;
+    if (!ac_is_leaf(out.positions) || out.positions->type != GGML_TYPE_I32 ||
+        !ggml_is_contiguous(out.positions) || out.positions->ne[0] != out.n_cb ||
+        ggml_nelements(out.positions) != out.n_cb) {
+        return false;
+    }
+    for (size_t il = 1; il < out.layers.size(); ++il) {
+        if (out.layers[il].positions != out.positions ||
+            out.layers[il].head_dim != out.layers[0].head_dim ||
+            !lfm_rope_specs_equal(out.layers[il].rope, out.layers[0].rope)) {
+            return false;
+        }
+    }
+
+    // Input fusion: ADD(proj_in(h_state)+b, ADD(MUL(GET_ROWS(embd_w, inp_codes), inp_mask), MUL(REPEAT(mask_embd), SCALE(inp_mask,s,b))))
     const ggml_tensor* inp_add = ac_strip_reshape_cont(cur);
     if (!inp_add || inp_add->op != GGML_OP_ADD || !inp_add->src[0] || !inp_add->src[1]) return false;
 
@@ -9145,7 +9637,7 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
             const ggml_tensor* codes = ac_strip_reshape_cont(gr->src[1]);
             if (!ac_is_leaf(codes) || codes->type != GGML_TYPE_I32 || codes->ne[0] != 1 || codes->ne[1] != out.n_cb) return false;
             if (out.has_fb && codes != out.fb.inp_codes) return false;
-            if (!ac_is_leaf(im) || im->ne[0] != 1 || im->ne[1] != out.n_cb) return false;
+            if (!ac_is_leaf(im) || im->type != GGML_TYPE_F32 || im->ne[0] != 1 || im->ne[1] != out.n_cb) return false;
             const ggml_tensor* rep = ac_strip_reshape_cont(mm->src[0]);
             const ggml_tensor* sc = ac_strip_reshape_cont(mm->src[1]);
             if (!rep || rep->op != GGML_OP_REPEAT) {
@@ -9153,11 +9645,17 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
                 sc = ac_strip_reshape_cont(mm->src[0]);
             }
             if (!rep || rep->op != GGML_OP_REPEAT || !ac_is_leaf(rep->src[0])) return false;
+            if (rep->src[0]->ne[0] != out.H || ggml_nelements(rep->src[0]) != out.H) return false;
             if (!sc || sc->op != GGML_OP_SCALE || ac_strip_reshape_cont(sc->src[0]) != im) return false;
+            const float m_scale = ac_op_f32(sc, 0);
+            const float m_bias = ac_op_f32(sc, 1);
+            if (!std::isfinite(m_scale) || !std::isfinite(m_bias)) return false;
             out.inp_codes = codes;
             out.h_state = hs;
             out.inp_mask = im;
             out.mask_embd = rep->src[0];
+            out.mask_scale = m_scale;
+            out.mask_bias = m_bias;
             out.H_in = static_cast<uint32_t>(out.proj_in_w->ne[0]);
             return (out.H_in % 16u) == 0;
         };
@@ -9168,14 +9666,59 @@ bool match_codebook_depthformer(ggml_cgraph* cg, MatchedCodebookDepthformer& out
         return false;
     }
 
-    uint64_t h = 0xDE974F0200000002ULL;
-    h = mix_hash(h, out.layers.size());
-    h = mix_hash(h, out.H);
-    h = mix_hash(h, out.n_cb);
-    h = mix_hash(h, out.n_vocab);
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.embd_w->data));
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.proj_in_w->data));
-    out.slab_hash = h;
+    // Verify 100% of cgraph nodes and explicit OUTPUT tensors are covered.
+    std::vector<const ggml_tensor*> cov_outs = {out.logits_out};
+    if (out.has_fb) cov_outs.push_back(out.fb.fb_out);
+    std::vector<const ggml_tensor*> exp_leaves = {
+        out.inp_codes, out.h_state, out.inp_mask, out.positions,
+        out.proj_in_w, out.proj_in_b, out.embd_w, out.mask_embd,
+        out.norm_w, out.head_norm_w,
+    };
+    if (out.has_fb) exp_leaves.push_back(out.fb.out_embd_w);
+    for (const auto& ly : out.layers) {
+        exp_leaves.push_back(ly.ln1_w);
+        exp_leaves.push_back(ly.attn_post_w);
+        exp_leaves.push_back(ly.ln2_w);
+        exp_leaves.push_back(ly.ffn_gate_w);
+        exp_leaves.push_back(ly.ffn_up_w);
+        exp_leaves.push_back(ly.ffn_down_w);
+        exp_leaves.push_back(ly.ffn_post_w);
+        exp_leaves.push_back(ly.q_w);
+        exp_leaves.push_back(ly.k_w);
+        exp_leaves.push_back(ly.v_w);
+        exp_leaves.push_back(ly.o_w);
+        exp_leaves.push_back(ly.q_norm_w);
+        exp_leaves.push_back(ly.k_norm_w);
+        exp_leaves.push_back(ly.attn_gate_w);
+    }
+    if (!lfm_verify_full_graph_coverage(cg, cov_outs, exp_leaves)) return false;
+
+    // Complete slab descriptor covering every weight tensor, optional feedback table,
+    // head norm, layout, buffer lifecycle/generation, and scalar params.
+    AudioLfmSlabDesc desc;
+    desc.kind = 2u;
+    desc.params = {
+        out.layers.size(), out.H, out.H_in, out.n_cb, out.n_vocab,
+        out.has_fb ? 1ULL : 0ULL,
+        out.has_fb ? static_cast<uint64_t>(out.fb.H_out) : 0ULL,
+        out.has_fb ? static_cast<uint64_t>(out.fb.n_vocab) : 0ULL,
+        out.has_fb ? static_cast<uint64_t>(out.fb.n_cb) : 0ULL,
+        lfm_f32_bits(out.norm_eps), lfm_f32_bits(out.head_norm_eps),
+    };
+    bool ok = true;
+    ok = ok && lfm_add_tensor_key(desc, out.proj_in_w);
+    ok = ok && lfm_add_tensor_key(desc, out.proj_in_b);
+    ok = ok && lfm_add_tensor_key(desc, out.embd_w);
+    ok = ok && lfm_add_tensor_key(desc, out.mask_embd);
+    ok = ok && lfm_add_tensor_key(desc, out.norm_w);
+    ok = ok && lfm_add_tensor_key(desc, out.head_norm_w);
+    ok = ok && lfm_add_tensor_key(desc, out.has_fb ? out.fb.out_embd_w : nullptr, true);
+    for (const auto& ly : out.layers) {
+        lfm_append_layer_desc(desc, ly, ok);
+    }
+    if (!ok) return false;
+    out.slab_hash = lfm_hash_slab_desc(desc);
+    out.slab_desc = std::move(desc);
     return true;
 }
 
@@ -9185,22 +9728,51 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
     if (n_nodes <= 10) {
         const ggml_tensor* last = ggml_graph_node(cgraph, n_nodes - 1);
         MatchedCodebookFeedbackOnly fb;
-        if (match_codebook_feedback_chain(last, fb)) {
+        if (match_codebook_feedback_chain(last, fb) &&
+            lfm_verify_full_graph_coverage(cgraph, {fb.fb_out}, {fb.out_embd_w, fb.inp_codes})) {
             BufferContext* wbuf = find_buffer(fb.out_embd_w->buffer);
             if (!wbuf) return false;
+            const bool is_immutable_weights =
+                fb.out_embd_w->buffer &&
+                ggml_backend_buffer_get_usage(fb.out_embd_w->buffer) == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+            std::vector<float> fresh_tbl;
+            const std::vector<float>* tbl_ptr = nullptr;
             auto& cs = get_conformer_state(ctx);
-            const uint64_t fkey = mix_hash(0xFBE3BD0000000001ULL ^ reinterpret_cast<uintptr_t>(fb.out_embd_w->data),
-                                           wbuf->base_addr);
-            auto sit = cs.audio_lfm_slabs.find(fkey);
-            if (sit == cs.audio_lfm_slabs.end()) {
-                AudioLfmModelSlab slab;
-                slab.host_out_embd_w = fetch_tensor_as_f32_flat(fb.out_embd_w);
-                slab.n_cb = fb.n_cb;
-                slab.n_vocab = fb.n_vocab;
-                slab.H = fb.H_out;
-                sit = cs.audio_lfm_slabs.emplace(fkey, std::move(slab)).first;
+            std::unique_lock<std::mutex> cache_lk(cs.audio_lfm_mu, std::defer_lock);
+            if (is_immutable_weights) {
+                AudioLfmSlabDesc fdesc;
+                fdesc.kind = 4u;
+                fdesc.params = {fb.H_out, fb.n_vocab, fb.n_cb};
+                if (!lfm_add_tensor_key(fdesc, fb.out_embd_w)) return false;
+                const uint64_t fkey = lfm_hash_slab_desc(fdesc);
+                cache_lk.lock();
+                auto sit = cs.audio_lfm_slabs.find(fkey);
+                if (sit != cs.audio_lfm_slabs.end() && !(sit->second.desc == fdesc)) {
+                    lfm_evict_slab_locked(cs, fkey);
+                    sit = cs.audio_lfm_slabs.end();
+                }
+                if (sit == cs.audio_lfm_slabs.end()) {
+                    AudioLfmModelSlab slab;
+                    slab.desc = std::move(fdesc);
+                    slab.slab_id = cs.next_audio_lfm_slab_id++;
+                    slab.host_out_embd_w = fetch_tensor_as_f32_flat(fb.out_embd_w);
+                    slab.n_cb = fb.n_cb;
+                    slab.n_vocab = fb.n_vocab;
+                    slab.H = fb.H_out;
+                    sit = cs.audio_lfm_slabs.emplace(fkey, std::move(slab)).first;
+                    cs.audio_lfm_slab_lru.push_back(fkey);
+                    lfm_enforce_cache_budget_locked(cs, fkey);
+                }
+                tbl_ptr = &sit->second.host_out_embd_w;
+            } else {
+                // Mutable non-WEIGHTS buffer: read fresh every execution, never cache by address.
+                fresh_tbl = fetch_tensor_as_f32_flat(fb.out_embd_w);
+                tbl_ptr = &fresh_tbl;
             }
-            const auto& tbl = sit->second.host_out_embd_w;
+            const auto& tbl = *tbl_ptr;
+            const size_t expected_tbl_elems =
+                static_cast<size_t>(fb.n_cb) * fb.n_vocab * fb.H_out;
+            if (tbl.size() < expected_tbl_elems) return false;
             auto codes = fetch_tensor_i64_flat(fb.inp_codes);
             if (codes.size() < fb.n_cb) return false;
             std::vector<float> sum_fb(fb.H_out, 0.0f);
@@ -9211,19 +9783,23 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
                 for (uint32_t d = 0; d < fb.H_out; ++d) sum_fb[d] += row[d];
             }
             store_f32_to_tensor(fb.fb_out, sum_fb);
-            ctx.stats.llm_fused_calls++;
+            // Host CPU accumulation: never report as llm_fused!
+            ctx.stats.cpu_fallback_ops += static_cast<uint64_t>(n_nodes);
             out_status = GGML_STATUS_SUCCESS;
             return true;
         }
-        // Split feedback tail: RESHAPE(SUM_ROWS(CONT(TRANSPOSE(x)))) where x is [H, n_cb] F32 leaf
+        // Split feedback tail: RESHAPE(SUM_ROWS(CONT(TRANSPOSE(x)))) where x is [H, n_cb] F32 true leaf
         if (last && last->ne[1] == 1 && last->ne[2] == 1 && last->ne[3] == 1) {
             const ggml_tensor* sr = ac_strip_reshape_cont(last);
             if (sr && sr->op == GGML_OP_SUM_ROWS && sr->src[0]) {
                 const ggml_tensor* tr = ac_strip_reshape_cont(sr->src[0]);
                 if (tr && tr->op == GGML_OP_TRANSPOSE && tr->src[0]) {
                     const ggml_tensor* x = tr->src[0];
-                    if (x && x->type == GGML_TYPE_F32 && x->ne[0] == last->ne[0] &&
-                        x->ne[1] >= 2 && x->ne[2] == 1 && x->ne[3] == 1) {
+                    if (ac_is_leaf(x) && x->type == GGML_TYPE_F32 && x->ne[0] == last->ne[0] &&
+                        x->ne[1] >= 2 && x->ne[2] == 1 && x->ne[3] == 1 &&
+                        tr->ne[0] == x->ne[1] && tr->ne[1] == x->ne[0] &&
+                        sr->ne[0] == 1 && sr->ne[1] == x->ne[0] &&
+                        lfm_verify_full_graph_coverage(cgraph, {last}, {x})) {
                         const uint32_t H_out = static_cast<uint32_t>(x->ne[0]);
                         const uint32_t n_cb = static_cast<uint32_t>(x->ne[1]);
                         auto x_f32 = fetch_tensor_as_f32_flat(x);
@@ -9234,7 +9810,8 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
                                 for (uint32_t d = 0; d < H_out; ++d) sum_fb[d] += row[d];
                             }
                             store_f32_to_tensor(last, sum_fb);
-                            ctx.stats.llm_fused_calls++;
+                            // Host CPU accumulation: never report as llm_fused!
+                            ctx.stats.cpu_fallback_ops += static_cast<uint64_t>(n_nodes);
                             out_status = GGML_STATUS_SUCCESS;
                             return true;
                         }
@@ -9262,7 +9839,8 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
     if (!wbuf) return false;
 
     auto& cs = get_conformer_state(ctx);
-    const uint64_t slab_key = mix_hash(g.slab_hash, wbuf->base_addr);
+    std::lock_guard<std::mutex> cache_lk(cs.audio_lfm_mu);
+    const uint64_t slab_key = g.slab_hash;
     const bool mmap = ctx.opt_mmap_ion;
 
     constexpr uint8_t kTagAct = 4u;
@@ -9271,8 +9849,14 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
     constexpr uint8_t kTagAux = 19u;
 
     auto sit = cs.audio_lfm_slabs.find(slab_key);
+    if (sit != cs.audio_lfm_slabs.end() && !(sit->second.desc == g.slab_desc)) {
+        lfm_evict_slab_locked(cs, slab_key);
+        sit = cs.audio_lfm_slabs.end();
+    }
     if (sit == cs.audio_lfm_slabs.end()) {
         AudioLfmModelSlab slab;
+        slab.desc = g.slab_desc;
+        slab.slab_id = cs.next_audio_lfm_slab_id++;
         slab.H = g.H;
         slab.n_cb = g.n_cb;
         slab.n_vocab = g.n_vocab;
@@ -9292,6 +9876,9 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
             if (ly.attn_gate_w && (ly.attn_gate_w->ne[1] % 64) == 0) {
                 wreqs.push_back({ly.attn_gate_w, 0u});
             }
+        }
+        for (const auto& wr : wreqs) {
+            if (!wr.first || wr.first->buffer != w_ggml_buf) return false;
         }
         if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, wreqs, slab_key, slab.wslab)) return false;
 
@@ -9359,21 +9946,28 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
         pad_buf.resize(align_up_sz(std::max<size_t>(pad_buf.size(), 4096u), 4096u), 0u);
         slab.pad_w_ion = rt->alloc_ion(pad_buf.size());
         slab.pad_w_ion.upload(pad_buf.data(), pad_buf.size(), 0);
+        slab.ion_bytes = lfm_slab_ion_bytes(slab);
 
         sit = cs.audio_lfm_slabs.emplace(slab_key, std::move(slab)).first;
+        cs.audio_lfm_slab_lru.push_back(slab_key);
+        lfm_enforce_cache_budget_locked(cs, slab_key);
     }
     const auto& slab = sit->second;
 
     // 2. Build/reuse compiled 1-Launch program (S = n_cb is constant!)
     uint64_t pkey = mix_hash(slab_key, 0xDE974F00ULL);
+    pkey = mix_hash(pkey, slab.slab_id);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(nc) << 8) | rt->core_start());
     auto pit = cs.audio_lfm_progs.find(pkey);
     if (pit == cs.audio_lfm_progs.end()) {
-        if (cs.audio_lfm_progs.size() >= 16u && !cs.audio_lfm_prog_lru.empty()) {
+        if (cs.audio_lfm_progs.size() >= ConformerBackendState::kMaxAudioLfmProgs &&
+            !cs.audio_lfm_prog_lru.empty()) {
             cs.audio_lfm_progs.erase(cs.audio_lfm_prog_lru.front());
             cs.audio_lfm_prog_lru.pop_front();
         }
         AudioLfmProg prog;
+        prog.owner_slab_key = slab_key;
+        prog.owner_slab_id = slab.slab_id;
         prog.S = g.n_cb;
         prog.num_cores = nc;
         prog.core_start = rt->core_start();
@@ -9418,7 +10012,7 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
         prog.act_ion = rt->alloc_ion(static_cast<size_t>(acur));
         if (mmap) prog.act_ion.map();
 
-        // Constant RoPE cos/sin (pos = 0..n_cb-1) and bidirectional mask (0.0 for c<S, -1e9 for c>=S)
+        // Dyn ION: RoPE cos/sin uploaded dynamically from g.positions per call; bidirectional mask is constant.
         uint64_t dcur = 0;
         prog.off_rope_cos = dcur;
         dcur += align_up_sz(static_cast<size_t>(S) * (D / 2u) * sizeof(float), 4096u);
@@ -9427,17 +10021,11 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
         prog.off_mask = dcur;
         dcur += align_up_sz(static_cast<size_t>(S) * kv_bucket * sizeof(float), 4096u);
         prog.dyn_ion = rt->alloc_ion(static_cast<size_t>(std::max<uint64_t>(dcur, 4096ULL)));
-        std::vector<int32_t> pos32(S);
-        for (uint32_t i = 0; i < S; ++i) pos32[i] = static_cast<int32_t>(i);
-        std::vector<float> cos_b(static_cast<size_t>(S) * (D / 2u));
-        std::vector<float> sin_b(static_cast<size_t>(S) * (D / 2u));
-        compute_ggml_rope_cos_sin_fast(slab.rope_table, pos32.data(), S, cos_b.data(), sin_b.data());
+        if (mmap) prog.dyn_ion.map();
         std::vector<float> mask_pad(static_cast<size_t>(S) * kv_bucket, -1e9f);
         for (uint32_t q = 0; q < S; ++q) {
             for (uint32_t c = 0; c < S; ++c) mask_pad[static_cast<size_t>(q) * kv_bucket + c] = 0.0f;
         }
-        prog.dyn_ion.upload(cos_b.data(), cos_b.size() * sizeof(float), static_cast<size_t>(prog.off_rope_cos));
-        prog.dyn_ion.upload(sin_b.data(), sin_b.size() * sizeof(float), static_cast<size_t>(prog.off_rope_sin));
         prog.dyn_ion.upload(mask_pad.data(), mask_pad.size() * sizeof(float), static_cast<size_t>(prog.off_mask));
 
         uint16_t next_msg = 0x18u;
@@ -9504,16 +10092,51 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
 
         cmd.finalize();
         prog.progs.push_back(detail::StaticProgram::upload(*rt, cmd, mmap));
+        prog.ion_bytes = lfm_prog_ion_bytes(prog);
         pit = cs.audio_lfm_progs.emplace(pkey, std::move(prog)).first;
         cs.audio_lfm_prog_lru.push_back(pkey);
+        lfm_enforce_cache_budget_locked(cs, slab_key);
     }
     auto& prog = pit->second;
 
-    // 3. Stage h_state, tok+msk, and optional tiny fb on host
+    // 3. Stage h_state, dynamic RoPE positions, tok+msk, and optional tiny fb on host
     auto hs_f32 = fetch_tensor_as_f32_flat(g.h_state);
     auto codes = fetch_tensor_i64_flat(g.inp_codes);
     auto mask_f32 = fetch_tensor_as_f32_flat(g.inp_mask);
-    if (hs_f32.size() < g.H_in || codes.size() < g.n_cb || mask_f32.size() < g.n_cb) return false;
+    auto pos_i64 = fetch_tensor_i64_flat(g.positions);
+    if (hs_f32.size() < g.H_in || codes.size() < g.n_cb ||
+        mask_f32.size() < g.n_cb || pos_i64.size() < g.n_cb) {
+        return false;
+    }
+    if (g.has_fb) {
+        const size_t exp_fb_elems =
+            static_cast<size_t>(g.fb.n_cb) * g.fb.n_vocab * g.fb.H_out;
+        if (slab.host_out_embd_w.size() < exp_fb_elems) {
+            return false; // Never silently emit zero feedback when feedback table is missing
+        }
+    }
+
+    // Upload dynamic RoPE cos/sin from actual g.positions tensor every call
+    {
+        std::vector<int32_t> pos32(g.n_cb, 0);
+        for (uint32_t i = 0; i < g.n_cb; ++i) pos32[i] = static_cast<int32_t>(pos_i64[i]);
+        const uint32_t half_d = slab.rope_table.out_pairs;
+        std::vector<float> cos_b(static_cast<size_t>(g.n_cb) * half_d);
+        std::vector<float> sin_b(static_cast<size_t>(g.n_cb) * half_d);
+        compute_ggml_rope_cos_sin_fast(slab.rope_table, pos32.data(), g.n_cb, cos_b.data(), sin_b.data());
+        auto upload_f32_dyn = [&](uint64_t off, const std::vector<float>& v) {
+            const size_t bytes = v.size() * sizeof(float);
+            uint8_t* m = mmap ? static_cast<uint8_t*>(prog.dyn_ion.map()) : nullptr;
+            if (m) {
+                std::memcpy(m + off, v.data(), bytes);
+                prog.dyn_ion.flush(static_cast<size_t>(off), bytes);
+            } else {
+                prog.dyn_ion.upload(v.data(), bytes, static_cast<size_t>(off));
+            }
+        };
+        upload_f32_dyn(prog.off_rope_cos, cos_b);
+        upload_f32_dyn(prog.off_rope_sin, sin_b);
+    }
 
     upload_f32_as_bf16_slice(prog.act_ion, prog.off_in, hs_f32.data(), g.H_in, mmap);
 
@@ -9523,13 +10146,13 @@ bool try_execute_audio_codebook_depthformer(BackendContext& ctx, ggml_cgraph* cg
         const int64_t c = codes[cb];
         if (c < 0 || c >= static_cast<int64_t>(g.n_vocab)) return false;
         const float m = mask_f32[cb];
-        const float inv_m = 1.0f - m;
+        const float inv_m = m * g.mask_scale + g.mask_bias;
         const float* erow = slab.host_embd_w.data() + (static_cast<size_t>(cb) * g.n_vocab + static_cast<size_t>(c)) * g.H;
         float* dst = add_f32.data() + static_cast<size_t>(cb) * g.H;
         for (uint32_t d = 0; d < g.H; ++d) {
             dst[d] = erow[d] * m + slab.host_mask_embd[d] * inv_m;
         }
-        if (g.has_fb && !slab.host_out_embd_w.empty()) {
+        if (g.has_fb) {
             const float* frow = slab.host_out_embd_w.data() +
                                 (static_cast<size_t>(cb) * g.fb.n_vocab + static_cast<size_t>(c)) * g.fb.H_out;
             for (uint32_t d = 0; d < g.fb.H_out; ++d) sum_fb[d] += frow[d];
@@ -9595,6 +10218,7 @@ struct MatchedStreamingLfmCodec {
     const ggml_tensor* out_feats = nullptr;
     uint32_t n_frames = 0, n_fs = 0, S = 0, H = 0, out_dim = 0, n_cb = 0, n_lvl = 0;
     uint64_t slab_hash = 0;
+    AudioLfmSlabDesc slab_desc;
 };
 
 bool match_streaming_lfm_codec(ggml_cgraph* cg, MatchedStreamingLfmCodec& out) {
@@ -9629,17 +10253,28 @@ bool match_streaming_lfm_codec(ggml_cgraph* cg, MatchedStreamingLfmCodec& out) {
     out.layers.assign(rev_layers.rbegin(), rev_layers.rend());
 
     bool has_sc = false, has_attn = false;
+    const MatchedAudioLfmLayer* first_attn = nullptr;
     for (const auto& ly : out.layers) {
         if (ly.is_shortconv) {
             has_sc = true;
             if (!ly.state_in_conv || !ly.state_out_conv) return false;
         } else {
             has_attn = true;
-            if (!ly.positions || !ly.kq_mask || ly.kv_prefix == 0 || !ly.state_in_k || !ly.state_out_k) return false;
+            if (!ly.positions || !ly.kq_mask || ly.kv_prefix == 0 ||
+                !ly.state_in_k || !ly.state_in_v || !ly.state_out_k || !ly.state_out_v) {
+                return false;
+            }
             if (!out.positions) out.positions = ly.positions;
             else if (out.positions != ly.positions) return false;
             if (!out.kq_mask) out.kq_mask = ly.kq_mask;
             else if (out.kq_mask != ly.kq_mask) return false;
+            if (!first_attn) {
+                first_attn = &ly;
+            } else if (!lfm_rope_specs_equal(ly.rope, first_attn->rope) ||
+                       ly.head_dim != first_attn->head_dim ||
+                       ly.kv_prefix != first_attn->kv_prefix) {
+                return false;
+            }
         }
     }
     if (!has_sc || !has_attn) return false;
@@ -9667,13 +10302,67 @@ bool match_streaming_lfm_codec(ggml_cgraph* cg, MatchedStreamingLfmCodec& out) {
 
     lfm_find_pos_state(cg, n_nodes, out.S, out.state_in_pos, out.state_out_pos);
 
-    uint64_t h = 0xC0DEC1F300000003ULL;
-    h = mix_hash(h, out.layers.size());
-    h = mix_hash(h, out.H);
-    h = mix_hash(h, out.out_dim);
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.out_norm_w->data));
-    h = mix_hash(h, reinterpret_cast<uintptr_t>(out.out_proj_w->data));
-    out.slab_hash = h;
+    // Verify 100% of cgraph nodes and explicit OUTPUT tensors are covered.
+    std::vector<const ggml_tensor*> cov_outs = {out.out_feats};
+    if (out.state_out_pos) cov_outs.push_back(out.state_out_pos);
+    std::vector<const ggml_tensor*> exp_leaves = {
+        out.inp_codes, out.quant_cb_w, out.quant_out_w, out.quant_out_b,
+        out.in_proj_w, out.in_proj_b, out.state_in_pos, out.positions, out.kq_mask,
+        out.out_norm_w, out.out_proj_w, out.out_proj_b,
+    };
+    for (const auto& ly : out.layers) {
+        exp_leaves.push_back(ly.ln1_w);
+        exp_leaves.push_back(ly.attn_post_w);
+        exp_leaves.push_back(ly.ln2_w);
+        exp_leaves.push_back(ly.ffn_gate_w);
+        exp_leaves.push_back(ly.ffn_up_w);
+        exp_leaves.push_back(ly.ffn_down_w);
+        exp_leaves.push_back(ly.ffn_post_w);
+        if (ly.is_shortconv) {
+            cov_outs.push_back(ly.state_out_conv);
+            exp_leaves.push_back(ly.conv_pw1_w);
+            exp_leaves.push_back(ly.conv_dw_w);
+            exp_leaves.push_back(ly.conv_pw2_w);
+            exp_leaves.push_back(ly.state_in_conv);
+        } else {
+            cov_outs.push_back(ly.state_out_k);
+            cov_outs.push_back(ly.state_out_v);
+            exp_leaves.push_back(ly.q_w);
+            exp_leaves.push_back(ly.k_w);
+            exp_leaves.push_back(ly.v_w);
+            exp_leaves.push_back(ly.o_w);
+            exp_leaves.push_back(ly.q_norm_w);
+            exp_leaves.push_back(ly.k_norm_w);
+            exp_leaves.push_back(ly.attn_gate_w);
+            exp_leaves.push_back(ly.state_in_k);
+            exp_leaves.push_back(ly.state_in_v);
+        }
+    }
+    if (!lfm_verify_full_graph_coverage(cg, cov_outs, exp_leaves)) return false;
+
+    // Complete slab descriptor covering FSQ tables, projections, norms, all layer weights,
+    // buffer lifecycles/epochs, and structural parameters.
+    AudioLfmSlabDesc desc;
+    desc.kind = 3u;
+    desc.params = {
+        out.layers.size(), out.H, out.out_dim, out.n_cb, out.n_lvl, out.n_fs,
+        lfm_f32_bits(out.out_norm_eps),
+    };
+    bool ok = true;
+    ok = ok && lfm_add_tensor_key(desc, out.quant_cb_w);
+    ok = ok && lfm_add_tensor_key(desc, out.quant_out_w);
+    ok = ok && lfm_add_tensor_key(desc, out.quant_out_b);
+    ok = ok && lfm_add_tensor_key(desc, out.in_proj_w);
+    ok = ok && lfm_add_tensor_key(desc, out.in_proj_b);
+    ok = ok && lfm_add_tensor_key(desc, out.out_norm_w);
+    ok = ok && lfm_add_tensor_key(desc, out.out_proj_w);
+    ok = ok && lfm_add_tensor_key(desc, out.out_proj_b);
+    for (const auto& ly : out.layers) {
+        lfm_append_layer_desc(desc, ly, ok);
+    }
+    if (!ok) return false;
+    out.slab_hash = lfm_hash_slab_desc(desc);
+    out.slab_desc = std::move(desc);
     return true;
 }
 
@@ -9694,7 +10383,8 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
     if (!wbuf) return false;
 
     auto& cs = get_conformer_state(ctx);
-    const uint64_t slab_key = mix_hash(g.slab_hash, wbuf->base_addr);
+    std::lock_guard<std::mutex> cache_lk(cs.audio_lfm_mu);
+    const uint64_t slab_key = g.slab_hash;
     const bool mmap = ctx.opt_mmap_ion;
 
     constexpr uint8_t kTagAct = 4u;
@@ -9704,8 +10394,14 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
     constexpr uint8_t kTagAux = 19u;
 
     auto sit = cs.audio_lfm_slabs.find(slab_key);
+    if (sit != cs.audio_lfm_slabs.end() && !(sit->second.desc == g.slab_desc)) {
+        lfm_evict_slab_locked(cs, slab_key);
+        sit = cs.audio_lfm_slabs.end();
+    }
     if (sit == cs.audio_lfm_slabs.end()) {
         AudioLfmModelSlab slab;
+        slab.desc = g.slab_desc;
+        slab.slab_id = cs.next_audio_lfm_slab_id++;
         slab.H = g.H;
         slab.out_dim = g.out_dim;
         slab.out_dim_pad = align_up_u32(g.out_dim, 64u);
@@ -9731,6 +10427,9 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
         }
         if ((g.out_dim % 64u) == 0) {
             wreqs.push_back({g.out_proj_w, 0u});
+        }
+        for (const auto& wr : wreqs) {
+            if (!wr.first || wr.first->buffer != w_ggml_buf) return false;
         }
         if (!build_whisper_weight_slab(*rt, w_ggml_buf, wbuf, wreqs, slab_key, slab.wslab)) return false;
 
@@ -9810,22 +10509,29 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
         pad_buf.resize(align_up_sz(std::max<size_t>(pad_buf.size(), 4096u), 4096u), 0u);
         slab.pad_w_ion = rt->alloc_ion(pad_buf.size());
         slab.pad_w_ion.upload(pad_buf.data(), pad_buf.size(), 0);
+        slab.ion_bytes = lfm_slab_ion_bytes(slab);
 
         sit = cs.audio_lfm_slabs.emplace(slab_key, std::move(slab)).first;
+        cs.audio_lfm_slab_lru.push_back(slab_key);
+        lfm_enforce_cache_budget_locked(cs, slab_key);
     }
     const auto& slab = sit->second;
 
-    // 2. Build/reuse compiled 1-Launch program for (slab_key, S, nc, core_start)
+    // 2. Build/reuse compiled 1-Launch program for (slab_key, slab_id, S, nc, core_start)
     uint64_t pkey = mix_hash(slab_key, 0xC0DEC1F3ULL);
+    pkey = mix_hash(pkey, slab.slab_id);
     pkey = mix_hash(pkey, g.S);
     pkey = mix_hash(pkey, (static_cast<uint64_t>(nc) << 8) | rt->core_start());
     auto pit = cs.audio_lfm_progs.find(pkey);
     if (pit == cs.audio_lfm_progs.end()) {
-        if (cs.audio_lfm_progs.size() >= 16u && !cs.audio_lfm_prog_lru.empty()) {
+        if (cs.audio_lfm_progs.size() >= ConformerBackendState::kMaxAudioLfmProgs &&
+            !cs.audio_lfm_prog_lru.empty()) {
             cs.audio_lfm_progs.erase(cs.audio_lfm_prog_lru.front());
             cs.audio_lfm_prog_lru.pop_front();
         }
         AudioLfmProg prog;
+        prog.owner_slab_key = slab_key;
+        prog.owner_slab_id = slab.slab_id;
         prog.S = g.S;
         prog.num_cores = nc;
         prog.core_start = rt->core_start();
@@ -9940,8 +10646,10 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
 
         cmd.finalize();
         prog.progs.push_back(detail::StaticProgram::upload(*rt, cmd, mmap));
+        prog.ion_bytes = lfm_prog_ion_bytes(prog);
         pit = cs.audio_lfm_progs.emplace(pkey, std::move(prog)).first;
         cs.audio_lfm_prog_lru.push_back(pkey);
+        lfm_enforce_cache_budget_locked(cs, slab_key);
     }
     auto& prog = pit->second;
 
@@ -10120,6 +10828,40 @@ bool try_execute_audio_streaming_lfm_codec(BackendContext& ctx, ggml_cgraph* cgr
 }
 
 } // namespace
+
+void register_conformer_state(ConformerBackendState* state) {
+    if (!state) return;
+    auto& reg = live_conformer_states();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.live.insert(state);
+}
+
+void unregister_conformer_state(ConformerBackendState* state) {
+    if (!state) return;
+    auto& reg = live_conformer_states();
+    std::lock_guard<std::mutex> lk(reg.mu);
+    reg.live.erase(state);
+}
+
+void audio_npu_on_buffer_freed(ggml_backend_buffer_t buffer) {
+    if (!buffer) return;
+    auto& reg = live_conformer_states();
+    std::lock_guard<std::mutex> rlk(reg.mu);
+    for (ConformerBackendState* cs : reg.live) {
+        if (!cs) continue;
+        std::lock_guard<std::mutex> clk(cs->audio_lfm_mu);
+        std::vector<uint64_t> to_evict;
+        for (const auto& kv : cs->audio_lfm_slabs) {
+            const auto& bufs = kv.second.desc.tracked_buffers;
+            if (std::find(bufs.begin(), bufs.end(), buffer) != bufs.end()) {
+                to_evict.push_back(kv.first);
+            }
+        }
+        for (uint64_t sk : to_evict) {
+            lfm_evict_slab_locked(*cs, sk);
+        }
+    }
+}
 
 bool try_execute_audio_fused_graph(BackendContext& ctx, ggml_cgraph* cgraph, ggml_status& out_status) {
     if (!cgraph) return false;

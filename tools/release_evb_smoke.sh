@@ -94,6 +94,7 @@ G7-C Full 4-Suite Model & Discovery Options:
   --ocr-image-formula PATH      Optional formula OCR image (auto-generated synthetic PNG if omitted)
   --model-whisper PATH          Whisper ASR model path (.bin or .gguf)
   --whisper-wav PATH            Optional 16 kHz mono WAV for Whisper (auto-generated if omitted)
+  --whisper-expect STRING       Optional expected keyword/phrase in Whisper transcription
   --model-sd PATH               Diffusion model path for sd-cli
   --sd-extra-args STRING        Optional extra flags for sd-cli (e.g. "--vae ... --llm ...")
   --sd-width N                  Diffusion output width (default: 256)
@@ -172,6 +173,7 @@ OCR_IMAGE_TABLE=""
 OCR_IMAGE_FORMULA=""
 MODEL_WHISPER=""
 WHISPER_WAV=""
+WHISPER_EXPECT=""
 MODEL_SD=""
 SD_EXTRA_ARGS=""
 SD_WIDTH="256"
@@ -235,6 +237,7 @@ while [[ $# -gt 0 ]]; do
         --ocr-image-formula)  require_opt_arg "$1" "$#"; OCR_IMAGE_FORMULA="$2"; shift 2 ;;
         --model-whisper)      require_opt_arg "$1" "$#"; MODEL_WHISPER="$2"; shift 2 ;;
         --whisper-wav)        require_opt_arg "$1" "$#"; WHISPER_WAV="$2"; shift 2 ;;
+        --whisper-expect)     require_opt_arg "$1" "$#"; WHISPER_EXPECT="$2"; shift 2 ;;
         --model-sd)           require_opt_arg "$1" "$#"; MODEL_SD="$2"; shift 2 ;;
         --sd-extra-args)      require_opt_arg "$1" "$#"; SD_EXTRA_ARGS="$2"; shift 2 ;;
         --sd-width)           require_opt_arg "$1" "$#"; SD_WIDTH="$2"; shift 2 ;;
@@ -428,6 +431,7 @@ report = {
     "mode": report_mode,
     "dry_run": dry_run_flag == "1",
     "status": final_status,
+    "coverage_scope": "full" if final_status == "PASS" else ("planned" if dry_run_flag == "1" else "partial_or_failed"),
     "started_at": started_at,
     "finished_at": finished_at,
     "elapsed_seconds": int(elapsed_total),
@@ -510,6 +514,8 @@ PY_EMIT
 
 # ----------------------------------------------------------------------------
 # Auto-Discovery Helper (works on EVB local dirs or mock dirs in --dry-run)
+# Combines GGUF header metadata (general.architecture / clip.*) with strict
+# role separation, same-stem mmproj pairing, and ambiguity detection.
 # ----------------------------------------------------------------------------
 auto_discover_models() {
     local search_dirs="${MODEL_DIR:-/data/llama-data:/data/models}"
@@ -518,7 +524,69 @@ auto_discover_models() {
 import json
 import os
 import re
+import struct
 import sys
+
+def read_gguf_meta(path):
+    """Read key string/bool metadata from a GGUF v2/v3 header using stdlib only."""
+    meta = {}
+    try:
+        if os.path.getsize(path) < 24:
+            return meta
+        with open(path, "rb") as fh:
+            magic = fh.read(4)
+            if magic != b"GGUF":
+                return meta
+            version, _n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
+            if version not in (2, 3) or n_kv > 4096:
+                return meta
+            SCALAR_SIZES = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+            WANT = {
+                "general.architecture", "general.name", "general.type",
+                "clip.projector_type", "clip.has_vision_encoder", "clip.has_audio_encoder",
+            }
+            def read_str():
+                raw_len = fh.read(8)
+                if len(raw_len) < 8:
+                    raise EOFError
+                slen = struct.unpack("<Q", raw_len)[0]
+                if slen > 1 << 20:
+                    raise ValueError("string too large")
+                return fh.read(slen).decode("utf-8", errors="replace")
+            def skip_val(vtype):
+                if vtype in SCALAR_SIZES:
+                    fh.seek(SCALAR_SIZES[vtype], os.SEEK_CUR)
+                elif vtype == 8:
+                    raw_len = fh.read(8)
+                    slen = struct.unpack("<Q", raw_len)[0]
+                    fh.seek(slen, os.SEEK_CUR)
+                elif vtype == 9:
+                    hdr = fh.read(12)
+                    etype, count = struct.unpack("<IQ", hdr)
+                    if etype in SCALAR_SIZES:
+                        fh.seek(SCALAR_SIZES[etype] * count, os.SEEK_CUR)
+                    else:
+                        for _ in range(count):
+                            skip_val(etype)
+                else:
+                    raise ValueError(f"unknown gguf type {vtype}")
+            for _ in range(n_kv):
+                key = read_str()
+                vtype = struct.unpack("<I", fh.read(4))[0]
+                if key in WANT:
+                    if vtype == 8:
+                        meta[key] = read_str()
+                    elif vtype == 7:
+                        meta[key] = bool(struct.unpack("<B", fh.read(1))[0])
+                    else:
+                        skip_val(vtype)
+                else:
+                    skip_val(vtype)
+                if len(meta) >= len(WANT):
+                    break
+    except Exception:
+        pass
+    return meta
 
 raw_dirs = [d for d in sys.argv[1].split(":") if d]
 ggufs = []
@@ -536,18 +604,19 @@ for base in raw_dirs:
         if depth > 3:
             dirs[:] = []
             continue
-        fset = set(files)
         low_files = [f.lower() for f in files]
         has_omni_llm = any(
             (f.startswith("o5-llm") and f.endswith(".gguf")) or f == "model.gguf"
             for f in low_files
         )
-        has_omni_aux = any(
-            ("tts" in f or "vocoder" in f or "t2w" in f or "mmproj" in f)
+        # Strict Omni component check: must contain dedicated speech/TTS/vocoder/t2w/apm
+        # components, NOT just a plain VLM mmproj.gguf.
+        has_omni_speech = any(
+            any(k in f for k in ("tts", "vocoder", "t2w", "token2wav", "apm"))
             and (f.endswith(".gguf") or f.endswith(".bin"))
             for f in low_files
         )
-        if has_omni_llm and has_omni_aux:
+        if has_omni_llm and has_omni_speech:
             omni_dirs.append(root)
         for fname in sorted(files):
             full = os.path.join(root, fname)
@@ -559,85 +628,184 @@ for base in raw_dirs:
             elif low.endswith(".safetensors"):
                 safetensors.append(full)
 
-def pick_first(candidates, pred):
-    for p in candidates:
-        if pred(os.path.basename(p).lower(), p.lower()):
-            return p
+gguf_meta = {p: read_gguf_meta(p) for p in ggufs}
+
+def arch_of(p):
+    return str(gguf_meta.get(p, {}).get("general.architecture", "")).lower()
+
+def is_clip_mmproj(p):
+    b = os.path.basename(p).lower()
+    a = arch_of(p)
+    return "mmproj" in b or a == "clip" or "clip.projector_type" in gguf_meta.get(p, {})
+
+def in_any_omni_dir(p):
+    pl = os.path.abspath(p)
+    for od in omni_dirs:
+        od_abs = os.path.abspath(od)
+        if pl == od_abs or pl.startswith(od_abs + os.sep):
+            return True
+    return False
+
+SD_ARCHS = {
+    "sd", "sd1", "sd2", "sdxl", "sd3", "flux", "qwen_image", "z_image", "wan", "chroma", "ltx",
+}
+SD_NAME_RE = re.compile(
+    r"(^|[-_.])(sd|sd1|sd15|sd1\.5|sd2|sd3|sdxl|flux|z[-_]image|qwen[-_]image|diffusion|stable[-_]diffusion)([-_.]|$)"
+)
+OCR_NAME_RE = re.compile(r"(paddleocr|(^|[-_])ocr([-_.]|$))")
+WHISPER_NAME_RE = re.compile(r"(whisper|^ggml-)")
+
+assigned = set()
+ambiguities = {}
+
+def select_role(role, candidates):
+    uniq = [p for p in candidates if p not in assigned]
+    if len(uniq) > 1:
+        ambiguities[role] = uniq
+    if uniq:
+        chosen = uniq[0]
+        assigned.add(chosen)
+        return chosen
     return ""
 
-res = {
-    "model_llm": "",
-    "model_embed": "",
-    "model_rerank": "",
-    "model_ocr": "",
-    "mmproj_ocr": "",
-    "model_whisper": "",
-    "model_sd": "",
-    "model_omni_dir": omni_dirs[0] if omni_dirs else "",
-}
+# 1. Omni directory
+if len(omni_dirs) > 1:
+    ambiguities["model_omni_dir"] = list(omni_dirs)
+model_omni_dir = omni_dirs[0] if omni_dirs else ""
 
-res["model_embed"] = pick_first(
-    ggufs,
-    lambda b, _p: ("embed" in b or "bge" in b) and "mmproj" not in b and "rerank" not in b,
-)
-res["model_rerank"] = pick_first(
-    ggufs,
-    lambda b, _p: "rerank" in b and "mmproj" not in b,
-)
-res["model_ocr"] = pick_first(
-    ggufs,
-    lambda b, _p: ("paddleocr" in b or re.search(r"(^|[-_])ocr([-_.]|$)", b)) and "mmproj" not in b,
-)
-if res["model_ocr"]:
-    ocr_dir = os.path.dirname(res["model_ocr"])
-    same_dir_mmproj = [
-        p for p in ggufs
-        if os.path.dirname(p) == ocr_dir and "mmproj" in os.path.basename(p).lower()
+non_omni_ggufs = [p for p in ggufs if not in_any_omni_dir(p)]
+
+# 2. Embedding
+embed_cands = [
+    p for p in non_omni_ggufs
+    if not is_clip_mmproj(p)
+    and ("embed" in os.path.basename(p).lower() or "bge" in os.path.basename(p).lower() or "bert" in arch_of(p))
+    and "rerank" not in os.path.basename(p).lower()
+]
+model_embed = select_role("model_embed", embed_cands)
+
+# 3. Reranker
+rerank_cands = [
+    p for p in non_omni_ggufs
+    if not is_clip_mmproj(p) and "rerank" in os.path.basename(p).lower()
+]
+model_rerank = select_role("model_rerank", rerank_cands)
+
+# 4. OCR + stem-matched mmproj
+ocr_cands = [
+    p for p in non_omni_ggufs
+    if not is_clip_mmproj(p)
+    and ("paddleocr" in arch_of(p) or OCR_NAME_RE.search(os.path.basename(p).lower()))
+]
+model_ocr = ""
+mmproj_ocr = ""
+if len(ocr_cands) > 1:
+    ambiguities["model_ocr"] = list(ocr_cands)
+if ocr_cands:
+    cand_ocr = ocr_cands[0]
+    ocr_dir = os.path.dirname(cand_ocr)
+    ocr_stem = re.sub(r"\.gguf$", "", os.path.basename(cand_ocr), flags=re.IGNORECASE).lower()
+    ocr_base_tok = re.split(r"[-_.]", ocr_stem)[0] if ocr_stem else ""
+    same_dir_mm = [
+        p for p in non_omni_ggufs
+        if os.path.dirname(p) == ocr_dir and is_clip_mmproj(p)
     ]
-    if same_dir_mmproj:
-        res["mmproj_ocr"] = same_dir_mmproj[0]
-    else:
-        res["mmproj_ocr"] = pick_first(
-            ggufs,
-            lambda b, _p: "mmproj" in b and ("paddleocr" in b or "ocr" in b),
+    # Prefer exact stem prefix match (e.g. paddleocr.gguf -> paddleocr-mmproj.gguf)
+    stem_mm = [
+        p for p in same_dir_mm
+        if os.path.basename(p).lower().startswith(ocr_stem + "-")
+        or os.path.basename(p).lower().startswith(ocr_stem + "_")
+        or (ocr_base_tok and ocr_base_tok in os.path.basename(p).lower())
+    ]
+    if len(stem_mm) > 1:
+        ambiguities["mmproj_ocr"] = list(stem_mm)
+        mmproj_ocr = stem_mm[0]
+    elif len(stem_mm) == 1:
+        mmproj_ocr = stem_mm[0]
+    elif len(same_dir_mm) == 1:
+        # Only accept an unprefixed mmproj if it is the sole mmproj in the OCR directory
+        # and no conflicting stem exists.
+        if os.path.basename(same_dir_mm[0]).lower().startswith("mmproj"):
+            mmproj_ocr = same_dir_mm[0]
+    elif len(same_dir_mm) > 1:
+        ambiguities["mmproj_ocr"] = list(same_dir_mm)
+    if mmproj_ocr:
+        model_ocr = cand_ocr
+        assigned.add(model_ocr)
+        assigned.add(mmproj_ocr)
+
+# 5. Whisper
+whisper_cands = [
+    p for p in (bins + non_omni_ggufs)
+    if not is_clip_mmproj(p)
+    and (arch_of(p) == "whisper" or WHISPER_NAME_RE.search(os.path.basename(p).lower()))
+    and (p.lower().endswith(".bin") or p.lower().endswith(".gguf"))
+]
+model_whisper = select_role("model_whisper", whisper_cands)
+
+# 6. Diffusion / SD (mutually exclusive with LLM)
+sd_cands = [
+    p for p in (non_omni_ggufs + safetensors)
+    if not is_clip_mmproj(p)
+    and (
+        arch_of(p) in SD_ARCHS
+        or (
+            SD_NAME_RE.search(os.path.basename(p).lower())
+            and not any(x in os.path.basename(p).lower() for x in ("mmproj", "vae", "clip", "t5xxl", "umt5", "llm", "tokenizer"))
         )
-    if not res["mmproj_ocr"]:
-        res["model_ocr"] = ""
+    )
+]
+model_sd = select_role("model_sd", sd_cands)
 
-res["model_whisper"] = pick_first(
-    bins + ggufs,
-    lambda b, _p: ("whisper" in b or b.startswith("ggml-")) and (b.endswith(".bin") or b.endswith(".gguf")),
-)
-res["model_sd"] = pick_first(
-    ggufs + safetensors,
-    lambda b, _p: (
-        any(k in b for k in ("sd", "flux", "z-image", "qwen-image", "diffusion", "stable-diffusion"))
-        and not any(x in b for x in ("mmproj", "vae", "clip", "t5xxl", "umt5", "llm", "tokenizer"))
-    ),
-)
-
+# 7. LLM (strictly excludes SD, Whisper, OCR, Embed, Rerank, mmproj, and Omni files)
 EXCL_LLM = (
     "mmproj", "embed", "rerank", "bge", "ocr", "whisper", "flux",
     "z-image", "qwen-image", "diffusion", "stable-diffusion", "tts",
     "vocoder", "o5-llm", "tokenizer", "imatrix", "draft", "mtp", "vae",
 )
-res["model_llm"] = pick_first(
-    ggufs,
-    lambda b, p: (
-        not any(x in b for x in EXCL_LLM)
-        and (not res["model_omni_dir"] or not p.startswith(res["model_omni_dir"].lower() + os.sep))
-    ),
-)
+llm_cands = []
+for p in non_omni_ggufs:
+    if p in assigned or is_clip_mmproj(p):
+        continue
+    b = os.path.basename(p).lower()
+    a = arch_of(p)
+    if a in SD_ARCHS or a in ("clip", "whisper"):
+        continue
+    if SD_NAME_RE.search(b) or any(x in b for x in EXCL_LLM):
+        continue
+    # Do not mistake a generic VLM directory's model.gguf+mmproj for a plain text LLM when a
+    # sibling mmproj exists in the same directory unless no other LLM exists? Keep it eligible
+    # only if it's not in a directory with an unpaired sibling mmproj named model.gguf.
+    if b == "model.gguf":
+        d = os.path.dirname(p)
+        if any(os.path.dirname(q) == d and is_clip_mmproj(q) for q in non_omni_ggufs):
+            continue
+    llm_cands.append(p)
+model_llm = select_role("model_llm", llm_cands)
+
+res = {
+    "model_llm": model_llm,
+    "model_embed": model_embed,
+    "model_rerank": model_rerank,
+    "model_ocr": model_ocr,
+    "mmproj_ocr": mmproj_ocr,
+    "model_whisper": model_whisper,
+    "model_sd": model_sd,
+    "model_omni_dir": model_omni_dir,
+}
+if ambiguities:
+    res["ambiguities"] = ambiguities
 
 print(json.dumps(res))
 PY_DISC
 )"
-    eval "$(python3 - "${discovered_json}" <<'PY_SH'
+    eval "$(python3 - "${discovered_json}" "${DRY_RUN}" <<'PY_SH'
 import json
 import shlex
 import sys
 
 d = json.loads(sys.argv[1])
+dry_run = sys.argv[2] == "1"
 mapping = [
     ("MODEL_LLM", "model_llm"),
     ("MODEL_EMBED", "model_embed"),
@@ -648,7 +816,12 @@ mapping = [
     ("MODEL_SD", "model_sd"),
     ("MODEL_OMNI_DIR", "model_omni_dir"),
 ]
+amb = d.get("ambiguities") or {}
 for env_key, json_key in mapping:
+    if not dry_run and json_key in amb:
+        cands = ", ".join(amb[json_key])
+        print(f'if [[ -z "${{{env_key}}}" ]]; then fail {shlex.quote(f"ambiguous auto-discovery for {json_key}: {cands}")}; fi')
+        continue
     val = d.get(json_key, "")
     if val:
         print(f'if [[ -z "${{{env_key}}}" ]]; then {env_key}={shlex.quote(val)}; fi')
@@ -903,19 +1076,29 @@ if [[ "${MODE}" == "ssh" ]]; then
     REMOTE_RC=$?
     set -e
 
+    SCP_RC=0
     if [[ -n "${REPORT_JSON}" ]]; then
         mkdir -p "$(dirname -- "${REPORT_JSON}")"
-        timeout -k 10 30 "${SCP_PREFIX[@]}" "${SSH_TARGET}:${REMOTE_REPORT_JSON}" "${REPORT_JSON}" < /dev/null || true
+        if ! timeout -k 10 30 "${SCP_PREFIX[@]}" "${SSH_TARGET}:${REMOTE_REPORT_JSON}" "${REPORT_JSON}" < /dev/null; then
+            echo "FAIL [G7]: failed to copy remote JSON report ${REMOTE_REPORT_JSON} -> ${REPORT_JSON}" >&2
+            SCP_RC=1
+        fi
     fi
     if [[ -n "${REPORT_MD}" ]]; then
         mkdir -p "$(dirname -- "${REPORT_MD}")"
-        timeout -k 10 30 "${SCP_PREFIX[@]}" "${SSH_TARGET}:${REMOTE_REPORT_MD}" "${REPORT_MD}" < /dev/null || true
+        if ! timeout -k 10 30 "${SCP_PREFIX[@]}" "${SSH_TARGET}:${REMOTE_REPORT_MD}" "${REPORT_MD}" < /dev/null; then
+            echo "FAIL [G7]: failed to copy remote Markdown report ${REMOTE_REPORT_MD} -> ${REPORT_MD}" >&2
+            SCP_RC=1
+        fi
     fi
     # Clean staged remote scripts/reports dir after pulling back reports
     timeout -k 10 30 "${SSH_PREFIX[@]}" "${SSH_TARGET}" \
         "rm -rf '${WORK_DIR}/deb_stage' '${WORK_DIR}/reports' '${WORK_DIR}/release_evb_smoke.sh' '${WORK_DIR}/check_ggml_stats.py'" \
         < /dev/null || true
-    exit "${REMOTE_RC}"
+    if [[ "${REMOTE_RC}" -ne 0 ]]; then
+        exit "${REMOTE_RC}"
+    fi
+    exit "${SCP_RC}"
 fi
 
 # ============================================================================
@@ -933,17 +1116,25 @@ fi
 if [[ "${ALL_SUITES}" == "1" ]]; then
     missing_suites=()
     [[ -n "${MODEL_LLM}${MODEL_HYBRID}${MODEL_MOE}" ]] || missing_suites+=("llama(--model-llm)")
+    [[ -n "${MODEL_EMBED}" ]] || missing_suites+=("embed(--model-embed)")
+    [[ -n "${MODEL_RERANK}" ]] || missing_suites+=("rerank(--model-rerank)")
+    [[ -n "${MODEL_OCR}" && -n "${MMPROJ_OCR}" ]] || missing_suites+=("ocr(--model-ocr+--mmproj-ocr)")
     [[ -n "${MODEL_WHISPER}" ]] || missing_suites+=("whisper(--model-whisper)")
     [[ -n "${MODEL_SD}" ]] || missing_suites+=("sd(--model-sd)")
     [[ -n "${MODEL_OMNI_DIR}" ]] || missing_suites+=("omni(--model-omni-dir)")
     if [[ ${#missing_suites[@]} -gt 0 ]]; then
-        fail "--all-suites requires models for all 4 suites; missing: ${missing_suites[*]}"
+        fail "--all-suites requires models for all 4 suites and functional gates; missing: ${missing_suites[*]}"
     fi
 fi
 
 GATES=()
+INFERENCE_GATES=()
 CHILD_PIDS=()
 RUN_SUCCEEDED=0
+INSTALLED_DEBS=0
+PRE_EXISTING_PKG=0
+PRE_EXISTING_PKG_VER=""
+PURGED_OK=0
 
 run_sudo() {
     if [[ "$(id -u)" -eq 0 ]]; then
@@ -1084,6 +1275,23 @@ cleanup_on_exit() {
     for pid in "${CHILD_PIDS[@]:-}"; do
         [[ -n "${pid}" ]] && stop_child_pid "${pid}"
     done
+    # Restore initial package state on abnormal exit without purging pre-existing user installs.
+    if [[ "${INSTALLED_DEBS:-0}" == "1" && "${PURGED_OK:-0}" != "1" ]]; then
+        if [[ "${PRE_EXISTING_PKG:-0}" == "0" ]]; then
+            echo "[cleanup] purging newly installed cv84x6-gguf-jit after failed run" >&2
+            if run_sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y cv84x6-gguf-jit < /dev/null >&2; then
+                if [[ -d /opt/sophon/cv84x6-gguf-jit ]]; then
+                    echo "WARN [cleanup]: /opt/sophon/cv84x6-gguf-jit residual directory remains after purge" >&2
+                    rc=1
+                fi
+            else
+                echo "WARN [cleanup]: failed to purge cv84x6-gguf-jit on failure exit" >&2
+                rc=1
+            fi
+        else
+            echo "WARN [cleanup]: pre-existing cv84x6-gguf-jit (${PRE_EXISTING_PKG_VER:-unknown}) retained; not purging user installation" >&2
+        fi
+    fi
     if [[ "${RUN_SUCCEEDED}" != "1" ]]; then
         emit_reports "FAIL" "local" || true
     fi
@@ -1143,13 +1351,13 @@ check_npu_stats_general() {
     local log_path="$1"
     local require_vit="${2:-0}"
     local require_llm="${3:-0}"
-    local allow_missing="${4:-0}"
-    python3 - "${log_path}" "${require_vit}" "${require_llm}" "${allow_missing}" <<'PY_STATS'
+    local _unused_allow_missing="${4:-0}"
+    python3 - "${log_path}" "${require_vit}" "${require_llm}" "${_unused_allow_missing}" <<'PY_STATS'
 import re
 import sys
 from collections import Counter
 
-log_path, req_vit, req_llm, allow_missing = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])
+log_path, req_vit, req_llm = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 MARKER = "[cv84x6-ggml-stats]"
 COUNTS = ("graphs", "llm_fused", "mtp_fused", "vit_fused", "fallback",
           "host_mock_matched", "cpu_fallback_ops", "multi_fullnet")
@@ -1180,9 +1388,6 @@ with open(log_path, encoding="utf-8", errors="replace") as fh:
         totals.update(counts)
 
 if not found:
-    if allow_missing:
-        print("stats=not_emitted")
-        sys.exit(0)
     sys.exit(f"FAIL [{log_path}] no [cv84x6-ggml-stats] records found")
 if totals["graphs"] <= 0:
     sys.exit(f"FAIL [{log_path}] graphs == 0")
@@ -1192,7 +1397,10 @@ if req_vit and totals["vit_fused"] <= 0:
     sys.exit(f"FAIL [{log_path}] expected vit_fused > 0, got {totals['vit_fused']}")
 if req_llm and totals["llm_fused"] <= 0:
     sys.exit(f"FAIL [{log_path}] expected llm_fused > 0, got {totals['llm_fused']}")
-print("mode=npu " + " ".join(f"{k}={totals[k]}" for k in COUNTS))
+print(
+    "mode=npu whole_graph_fallback=" + str(totals["fallback"]) + " " +
+    " ".join(f"{k}={totals[k]}" for k in COUNTS)
+)
 PY_STATS
 }
 
@@ -1321,10 +1529,24 @@ run_four_suite_zero_env_gate() {
         timeout -k 5 30 stdbuf -oL -eL llama-omni-server --help >/dev/null
         timeout -k 5 30 stdbuf -oL -eL llama-omni-cli --help >/dev/null
 
-        # Verify omni wrapper defaults OMNI_O5_WARMUP_SPEECH=1 and OMNI_T2W_DEVICE=gpu:0
-        omni_trace="$(sh -x "${PREFIX}/bin/llama-omni-server" --help 2>&1 >/dev/null)"
-        grep -Fq "OMNI_O5_WARMUP_SPEECH=1" <<< "${omni_trace}"
-        grep -Fq "OMNI_T2W_DEVICE=gpu:0" <<< "${omni_trace}"
+        # Verify actual child environment passed by the omni wrapper (default=1 & explicit=0 override)
+        # without relying on fragile sh -x trace formatting across bash/dash.
+        grep -Fq "exec \"${PREFIX}/libexec/omni/bin/llama-omni-server\"" "${PREFIX}/bin/llama-omni-server"
+        probe_wrap="$(mktemp "${TMPDIR:-/tmp}/omni-wrap-probe.XXXXXX")"
+        sed "s|exec \"${PREFIX}/libexec/omni/bin/llama-omni-server\" \"\\\$@\"|exec env|" \
+            "${PREFIX}/bin/llama-omni-server" > "${probe_wrap}"
+        chmod 0755 "${probe_wrap}"
+        wrap_rc=0
+        {
+            omni_env_default="$(env -i PATH="/usr/bin:/bin" sh "${probe_wrap}")"
+            grep -Fxq "OMNI_O5_WARMUP_SPEECH=1" <<< "${omni_env_default}"
+            grep -Fxq "OMNI_T2W_DEVICE=gpu:0" <<< "${omni_env_default}"
+            grep -Fxq "GGML_BACKEND_PATH=${PREFIX}/libexec/omni/lib/libggml-cv84x6.so" <<< "${omni_env_default}"
+            omni_env_zero="$(env -i PATH="/usr/bin:/bin" OMNI_O5_WARMUP_SPEECH=0 sh "${probe_wrap}")"
+            grep -Fxq "OMNI_O5_WARMUP_SPEECH=0" <<< "${omni_env_zero}"
+        } || wrap_rc=$?
+        rm -f "${probe_wrap}"
+        [[ "${wrap_rc}" -eq 0 ]]
     '
 
     # Audit ALL 4 suite plugins for exact 25/25 unversioned libbmlib symbols, 0 libbmrt, 0 libgomp
@@ -1368,7 +1590,6 @@ run_four_suite_zero_env_gate() {
 # ----------------------------------------------------------------------------
 # G7-B.1: Unified Single .deb SHA256 Verify, Legacy Omni Metadata & Install
 # ----------------------------------------------------------------------------
-INSTALLED_DEBS=0
 if [[ "${SKIP_DEB_LIFECYCLE}" != "1" && -n "${DEB_DIR}" ]]; then
     echo ""
     echo "--- [G7-B.1] Single .deb SHA256 Verify, Legacy Omni Replacement Check & apt-get install ---"
@@ -1387,6 +1608,15 @@ if [[ "${SKIP_DEB_LIFECYCLE}" != "1" && -n "${DEB_DIR}" ]]; then
     (cd "$DEB_DIR" && sha256sum --strict -c SHA256SUMS)
     grep -Fxq "$(cd "$DEB_DIR" && sha256sum "${PKG_DEB##*/}")" "$DEB_DIR/SHA256SUMS" ||
         fail "candidate missing from SHA256SUMS"
+
+    # Snapshot pre-existing package installation state before mutating the host.
+    if command -v dpkg-query >/dev/null 2>&1; then
+        pre_st="$(dpkg-query -W -f='${Status}\n' cv84x6-gguf-jit 2>/dev/null || true)"
+        if [[ "${pre_st}" == "install ok installed" ]]; then
+            PRE_EXISTING_PKG=1
+            PRE_EXISTING_PKG_VER="$(dpkg-query -W -f='${Version}\n' cv84x6-gguf-jit 2>/dev/null || true)"
+        fi
+    fi
 
     # Verify package control metadata cleanly replaces legacy cv84x6-gguf-jit-omni
     DEB_REPLACES="$(dpkg-deb -f "${PKG_DEB}" Replaces)"
@@ -1517,6 +1747,7 @@ else:
 PY_BATCH
     python3 "$SCRIPT_DIR/check_ggml_stats.py" npu "$cb_log"
     GATES+=("G7-B:$tag")
+    INFERENCE_GATES+=("G7-B:$tag")
     record_gate "g7b_${tag}" "llama" "G7-B ${tag} Model Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${model_path}") poison bit-exact, PPL ok, CB B=8 & bench=${bench_metrics}" "${bench_metrics}"
     ACTIVE_GATE_ID=""
@@ -1611,6 +1842,7 @@ print(json.dumps(res))
 PY_LLM_BENCH
 )"
     GATES+=(G7-C:llm)
+    INFERENCE_GATES+=(llm_bench_poison)
     record_gate "llm_bench_poison" "llama" "LLM Regular + Context (d=0/d=1024) & Poison Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${model_path}") poison bit-exact, fallback=0, ${metrics_json}" "${metrics_json}"
     ACTIVE_GATE_ID=""
@@ -1618,7 +1850,7 @@ PY_LLM_BENCH
 }
 
 # ----------------------------------------------------------------------------
-# G7-C.2: Embedding Gate (finite vectors + semantic similarity ordering)
+# G7-C.2: Embedding Gate (full array JSON vectors + finite + norm + ordering)
 # ----------------------------------------------------------------------------
 run_embed_gate() {
     local model_path="$1"
@@ -1637,33 +1869,37 @@ run_embed_gate() {
 
     run_zero_env_shell "CV84X6_GGML_STATS=1 timeout -k 10 90 stdbuf -oL -eL llama-embedding \
         -m $(printf '%q' "${model_path}") -ngl 99 -c 512 -b 512 -ub 512 \
-        --embd-separator '|||' -p $(printf '%q' "${emb_prompt}") \
+        --embd-separator '|||' --embd-output-format array -p $(printf '%q' "${emb_prompt}") \
         > $(printf '%q' "${emb_out}") 2> $(printf '%q' "${emb_err}")"
 
     check_npu_stats_general "${emb_err}" 0 1 0
     local metrics_json
     metrics_json="$(python3 - "${emb_out}" <<'PY_EMB'
-import json, math, re, sys
+import json, math, sys
 
-vecs = {}
-with open(sys.argv[1], encoding="utf-8", errors="replace") as fh:
-    for line in fh:
-        m = re.match(r"^\s*embedding\s+(\d+):\s*(.+)$", line)
-        if not m:
-            continue
-        idx = int(m.group(1))
-        vals = [float(x) for x in m.group(2).strip().split()]
-        vecs[idx] = vals
+raw_txt = open(sys.argv[1], encoding="utf-8", errors="replace").read().strip()
+if not raw_txt:
+    sys.exit("FAIL: empty embedding output (expected --embd-output-format array JSON)")
 
-if not all(i in vecs for i in (0, 1, 2)):
-    sys.exit(f"FAIL: expected 3 embedding vectors (0,1,2), got keys {sorted(vecs.keys())}")
+# Locate JSON array payload (strictly reject truncated default text output)
+start_idx = raw_txt.find("[")
+if start_idx < 0:
+    sys.exit(f"FAIL: embedding output is not JSON array format: {raw_txt[:120]!r}")
+try:
+    parsed = json.loads(raw_txt[start_idx:])
+except json.JSONDecodeError as exc:
+    sys.exit(f"FAIL: invalid JSON array in embedding output: {exc}")
+
+if not isinstance(parsed, list) or len(parsed) != 3 or not all(isinstance(v, list) for v in parsed):
+    sys.exit(f"FAIL: expected JSON list of 3 embedding vectors, got type={type(parsed).__name__} len={len(parsed) if isinstance(parsed, list) else 'n/a'}")
+
+vecs = [[float(x) for x in v] for v in parsed]
 dim = len(vecs[0])
-if dim < 32 or any(len(vecs[i]) != dim for i in (0, 1, 2)):
-    sys.exit(f"FAIL: invalid embedding dimensions: {[len(vecs[i]) for i in (0, 1, 2)]}")
+if dim < 32 or any(len(v) != dim for v in vecs):
+    sys.exit(f"FAIL: invalid embedding dimensions: {[len(v) for v in vecs]}")
 
 norms = []
-for i in (0, 1, 2):
-    v = vecs[i]
+for i, v in enumerate(vecs):
     if not all(math.isfinite(x) for x in v):
         sys.exit(f"FAIL: non-finite value in embedding {i}")
     nrm = math.sqrt(sum(x * x for x in v))
@@ -1689,6 +1925,7 @@ print(json.dumps({
 PY_EMB
 )"
     GATES+=(G7-C:embed)
+    INFERENCE_GATES+=(embed_vector)
     record_gate "embed_vector" "llama" "Embedding Vector Finite & Ordering Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${model_path}") ${metrics_json}" "${metrics_json}"
     ACTIVE_GATE_ID=""
@@ -1783,6 +2020,7 @@ PY_RERANK
     check_npu_stats_general "${srv_log}" 0 1 0
 
     GATES+=(G7-C:rerank)
+    INFERENCE_GATES+=(rerank_scoring)
     record_gate "rerank_scoring" "llama" "Rerank Scoring Finite & Ordering Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${model_path}") ${metrics_json}" "${metrics_json}"
     ACTIVE_GATE_ID=""
@@ -1928,25 +2166,29 @@ run_ocr_gate() {
     local img_text="${OCR_IMAGE_TEXT}"
     local img_table="${OCR_IMAGE_TABLE}"
     local img_formula="${OCR_IMAGE_FORMULA}"
+    local is_custom_text="1" is_custom_table="1" is_custom_formula="1"
     if [[ -z "${img_text}" ]]; then
         img_text="${WORK_DIR}/ocr_text.png"
         generate_synthetic_png "text" "${img_text}" 512 160
+        is_custom_text="0"
     fi
     if [[ -z "${img_table}" ]]; then
         img_table="${WORK_DIR}/ocr_table.png"
         generate_synthetic_png "table" "${img_table}" 448 180
+        is_custom_table="0"
     fi
     if [[ -z "${img_formula}" ]]; then
         img_formula="${WORK_DIR}/ocr_formula.png"
         generate_synthetic_png "formula" "${img_formula}" 448 180
+        is_custom_formula="0"
     fi
 
-    local mode_spec mode_tag img_path prompt_str out_file err_file
+    local mode_spec mode_tag img_path prompt_str is_custom out_file err_file
     for mode_spec in \
-        "text|${img_text}|OCR:" \
-        "table|${img_table}|Table Recognition:" \
-        "formula|${img_formula}|Formula Recognition:"; do
-        IFS='|' read -r mode_tag img_path prompt_str <<< "${mode_spec}"
+        "text|${img_text}|OCR:|${is_custom_text}" \
+        "table|${img_table}|Table Recognition:|${is_custom_table}" \
+        "formula|${img_formula}|Formula Recognition:|${is_custom_formula}"; do
+        IFS='|' read -r mode_tag img_path prompt_str is_custom <<< "${mode_spec}"
         [[ -f "${img_path}" ]] || fail "OCR ${mode_tag} image not found: ${img_path}"
         out_file="${WORK_DIR}/ocr_${mode_tag}.out"
         err_file="${WORK_DIR}/ocr_${mode_tag}.err"
@@ -1957,23 +2199,59 @@ run_ocr_gate() {
             > $(printf '%q' "${out_file}") 2> $(printf '%q' "${err_file}")"
 
         check_npu_stats_general "${err_file}" 1 1 0
-        python3 - "${mode_tag}" "${out_file}" "${err_file}" <<'PY_OCR'
+        python3 - "${mode_tag}" "${out_file}" "${err_file}" "${is_custom}" <<'PY_OCR'
 import re, sys
 
 mode_tag, out_path, err_path = sys.argv[1:4]
+is_custom = int(sys.argv[4]) if len(sys.argv) > 4 else 0
 out_txt = open(out_path, encoding="utf-8", errors="replace").read().strip()
 err_txt = open(err_path, encoding="utf-8", errors="replace").read()
-if len(out_txt) < 2:
-    sys.exit(f"FAIL [ocr:{mode_tag}] empty OCR output")
+if len(out_txt) < 4:
+    sys.exit(f"FAIL [ocr:{mode_tag}] output too short/degenerate: {out_txt!r}")
 if re.search(r"\b(nan|-nan|inf|-inf)\b", out_txt, re.IGNORECASE):
     sys.exit(f"FAIL [ocr:{mode_tag}] NaN/Inf token in OCR output: {out_txt[:160]}")
 if re.search(r"\b(nan detected|embedding.*nan|non-finite)\b", err_txt, re.IGNORECASE):
     sys.exit(f"FAIL [ocr:{mode_tag}] NaN error in stderr")
-print(f"  [ocr:{mode_tag}] len={len(out_txt)} sample={out_txt[:80]!r}")
+
+upper = out_txt.upper()
+if mode_tag == "text":
+    if not is_custom:
+        tokens = ("CV84X6", "OCR", "TEST", "STATUS", "PASS", "2026")
+        hits = [t for t in tokens if t in upper]
+        if len(hits) < 2:
+            sys.exit(f"FAIL [ocr:text] fixed fixture missing expected text tokens (hits={hits}): {out_txt[:120]!r}")
+    elif len(re.findall(r"[A-Za-z0-9\u4e00-\u9fff]{2,}", out_txt)) < 2:
+        sys.exit(f"FAIL [ocr:text] insufficient recognized words in custom image output: {out_txt[:120]!r}")
+elif mode_tag == "table":
+    has_html_table = bool(re.search(r"<\s*(table|tr|td|th)\b", out_txt, re.IGNORECASE))
+    has_md_pipes = out_txt.count("|") >= 3
+    has_otsl = "<fcel>" in out_txt.lower() or "<ecel>" in out_txt.lower()
+    if not (has_html_table or has_md_pipes or has_otsl):
+        sys.exit(f"FAIL [ocr:table] missing table structure (<table>, markdown pipes, or OTSL): {out_txt[:120]!r}")
+    if not is_custom:
+        cell_hits = [t for t in ("ITEM", "VAL", "CORE", "4") if t in upper]
+        if not cell_hits:
+            sys.exit(f"FAIL [ocr:table] fixed fixture missing expected table cell tokens: {out_txt[:120]!r}")
+elif mode_tag == "formula":
+    has_math = bool(re.search(r"(=|\+|-|\^|\\frac|\\sum|\\int)", out_txt))
+    if not has_math:
+        sys.exit(f"FAIL [ocr:formula] missing mathematical operators/symbols: {out_txt[:120]!r}")
+    if not is_custom and not any(k in upper for k in ("A", "B", "C", "E", "M")):
+        sys.exit(f"FAIL [ocr:formula] fixed fixture missing expected formula variables: {out_txt[:120]!r}")
+
+# Parse stats separately so cpu_fallback_ops is never conflated with whole_graph fallback.
+cpu_fb_ops = 0
+for line in err_txt.splitlines():
+    m = re.search(r"\bcpu_fallback_ops=(\d+)", line)
+    if m:
+        cpu_fb_ops += int(m.group(1))
+grade = "custom_image_smoke" if is_custom else "fixed_fixture_verified"
+print(f"  [ocr:{mode_tag}] grade={grade} len={len(out_txt)} whole_graph_fallback=0 cpu_fallback_ops={cpu_fb_ops} sample={out_txt[:80]!r}")
 PY_OCR
     done
 
     GATES+=(G7-C:ocr)
+    INFERENCE_GATES+=(ocr_paddleocr_vl)
     record_gate "ocr_paddleocr_vl" "llama" "Dedicated Document OCR (PaddleOCR-VL-1.8) Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${model_path}") text/table/formula 0 NaN, vit_fused>0, fallback=0" '{"modes":["text","table","formula"],"fallback":0}'
     ACTIVE_GATE_ID=""
@@ -2036,30 +2314,62 @@ run_whisper_gate() {
         -m $(printf '%q' "${model_path}") -f $(printf '%q' "${wav_path}") \
         > $(printf '%q' "${w_out}") 2> $(printf '%q' "${w_err}")"
 
-    check_npu_stats_general "${w_err}" 0 0 1
-    python3 - "${w_out}" "${w_err}" "${require_nonempty_text}" <<'PY_WHISPER'
+    check_npu_stats_general "${w_err}" 0 0 0
+    python3 - "${w_out}" "${w_err}" "${require_nonempty_text}" "${WHISPER_EXPECT}" <<'PY_WHISPER'
 import re, sys
 
 out_txt = open(sys.argv[1], encoding="utf-8", errors="replace").read().strip()
 err_txt = open(sys.argv[2], encoding="utf-8", errors="replace").read()
 req_text = int(sys.argv[3])
+expect_kw = sys.argv[4].strip() if len(sys.argv) > 4 else ""
 
 if re.search(r"\b(nan|-nan|inf|-inf)\b", out_txt, re.IGNORECASE):
     sys.exit(f"FAIL [whisper] NaN/Inf in transcription output: {out_txt[:160]}")
 if re.search(r"(nan detected|non-finite|segmentation fault|aborted)", err_txt, re.IGNORECASE):
     sys.exit("FAIL [whisper] runtime numerical or crash error in stderr")
+
+# Require real [cv84x6-ggml-stats] execution counts (never accept mere "CV84X6" text match).
+graphs_tot = 0
+launches_tot = 0
+cpu_fb_ops = 0
+for line in err_txt.splitlines():
+    if "[cv84x6-ggml-stats]" not in line:
+        continue
+    m_g = re.search(r"\bgraphs=(\d+)", line)
+    m_m = re.search(r"\bmulti_fullnet=(\d+)", line)
+    m_f = re.search(r"\bfallback=(\d+)", line)
+    m_c = re.search(r"\bcpu_fallback_ops=(\d+)", line)
+    if m_f and int(m_f.group(1)) != 0:
+        sys.exit(f"FAIL [whisper] whole-graph fallback={m_f.group(1)}")
+    if m_g:
+        graphs_tot += int(m_g.group(1))
+    if m_m:
+        launches_tot += int(m_m.group(1))
+    if m_c:
+        cpu_fb_ops += int(m_c.group(1))
+if graphs_tot <= 0 or launches_tot <= 0:
+    sys.exit(f"FAIL [whisper] missing NPU execution counts (graphs={graphs_tot}, multi_fullnet={launches_tot})")
+
 if req_text and not re.search(r"[A-Za-z0-9\u4e00-\u9fff]", out_txt):
     sys.exit(f"FAIL [whisper] empty transcription for provided speech WAV: {out_txt!r}")
-if "CV84X6" not in err_txt and "CV84X6" not in out_txt and "[cv84x6-ggml-stats]" not in err_txt:
-    sys.exit("FAIL [whisper] no evidence of CV84X6 backend execution")
-print(f"  [whisper] output_len={len(out_txt)} sample={out_txt[:100]!r}")
+if expect_kw and expect_kw.lower() not in out_txt.lower():
+    sys.exit(f"FAIL [whisper] expected keyword {expect_kw!r} not found in transcription: {out_txt[:160]!r}")
+
+grade = "speech_keyword_verified" if (req_text and expect_kw) else ("speech_nonempty" if req_text else "synthetic_audio_path_smoke")
+print(f"  [whisper] grade={grade} graphs={graphs_tot} multi_fullnet={launches_tot} cpu_fallback_ops={cpu_fb_ops} output_len={len(out_txt)} sample={out_txt[:100]!r}")
 PY_WHISPER
 
     GATES+=(G7-C:whisper)
+    INFERENCE_GATES+=(whisper_asr)
+    local w_grade="synthetic_audio_path_smoke"
+    if [[ "${require_nonempty_text}" == "1" ]]; then
+        w_grade="speech_nonempty"
+        [[ -n "${WHISPER_EXPECT}" ]] && w_grade="speech_keyword_verified"
+    fi
     record_gate "whisper_asr" "whisper" "Whisper ASR Transcription Gate" "PASS" "$(( $(date +%s) - t0 ))" \
-        "$(basename "${model_path}") transcription passed (0 NaN)" "{}"
+        "$(basename "${model_path}") grade=${w_grade} transcription passed (0 NaN)" "{\"grade\":\"${w_grade}\"}"
     ACTIVE_GATE_ID=""
-    echo "[PASS] G7-C:whisper passed"
+    echo "[PASS] G7-C:whisper passed (grade=${w_grade})"
 }
 
 # ----------------------------------------------------------------------------
@@ -2089,10 +2399,10 @@ run_sd_gate() {
         -W ${SD_WIDTH} -H ${SD_HEIGHT} --steps ${SD_STEPS} --seed 42 \
         -o $(printf '%q' "${out_png}") > $(printf '%q' "${sd_log}") 2>&1"
 
-    check_npu_stats_general "${sd_log}" 0 0 1
+    check_npu_stats_general "${sd_log}" 0 0 0
     local metrics_json
     metrics_json="$(python3 - "${out_png}" "${sd_log}" "${SD_WIDTH}" "${SD_HEIGHT}" <<'PY_SD'
-import json, os, re, struct, sys, zlib
+import json, math, os, re, struct, sys, zlib
 
 png_path, log_path, exp_w, exp_h = sys.argv[1], sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 log_txt = open(log_path, encoding="utf-8", errors="replace").read()
@@ -2105,14 +2415,14 @@ if len(data) < 64 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
     sys.exit(f"FAIL [sd] invalid PNG file ({len(data)} bytes)")
 
 pos = 8
-w = h = None
+w = h = bit_depth = color_type = None
 idat = bytearray()
 while pos + 8 <= len(data):
     length, ctype = struct.unpack(">I4s", data[pos:pos + 8])
     payload = data[pos + 8:pos + 8 + length]
     pos += 12 + length
-    if ctype == b"IHDR" and len(payload) >= 8:
-        w, h = struct.unpack(">II", payload[:8])
+    if ctype == b"IHDR" and len(payload) >= 13:
+        w, h, bit_depth, color_type = struct.unpack(">IIBB", payload[:10])
     elif ctype == b"IDAT":
         idat.extend(payload)
     elif ctype == b"IEND":
@@ -2120,13 +2430,87 @@ while pos + 8 <= len(data):
 
 if w != exp_w or h != exp_h:
     sys.exit(f"FAIL [sd] PNG dimensions {w}x{h} != expected {exp_w}x{exp_h}")
+if bit_depth != 8 or color_type not in (0, 2, 4, 6):
+    sys.exit(f"FAIL [sd] unsupported PNG bit_depth={bit_depth} color_type={color_type}")
+channels = {0: 1, 2: 3, 4: 2, 6: 4}[color_type]
+bpp = channels
+stride = w * bpp
 raw = zlib.decompress(bytes(idat))
-if not raw or len(set(raw[:min(len(raw), 4096)])) <= 1:
-    sys.exit("FAIL [sd] PNG image payload is empty or constant")
-print(json.dumps({"width": w, "height": h, "png_bytes": len(data), "nan_errors": 0}))
+if len(raw) < h * (1 + stride):
+    sys.exit(f"FAIL [sd] truncated PNG scanline payload: {len(raw)} < {h * (1 + stride)}")
+
+def paeth(a, b, c):
+    p = a + b - c
+    pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    return b if pb <= pc else c
+
+# Unfilter PNG scanlines row-by-row and inspect real pixel variance (excluding filter bytes).
+prev_row = bytearray(stride)
+n_samples = 0
+sum_v = 0.0
+sum_sq = 0.0
+min_v = 255
+max_v = 0
+offset = 0
+for _ in range(h):
+    ftype = raw[offset]
+    offset += 1
+    row = bytearray(raw[offset:offset + stride])
+    offset += stride
+    if ftype == 0:
+        pass
+    elif ftype == 1:
+        for i in range(bpp, stride):
+            row[i] = (row[i] + row[i - bpp]) & 0xFF
+    elif ftype == 2:
+        for i in range(stride):
+            row[i] = (row[i] + prev_row[i]) & 0xFF
+    elif ftype == 3:
+        for i in range(stride):
+            left = row[i - bpp] if i >= bpp else 0
+            row[i] = (row[i] + ((left + prev_row[i]) >> 1)) & 0xFF
+    elif ftype == 4:
+        for i in range(stride):
+            left = row[i - bpp] if i >= bpp else 0
+            up = prev_row[i]
+            up_left = prev_row[i - bpp] if i >= bpp else 0
+            row[i] = (row[i] + paeth(left, up, up_left)) & 0xFF
+    else:
+        sys.exit(f"FAIL [sd] invalid PNG filter type {ftype}")
+    rgb_cols = 3 if channels >= 3 else 1
+    for px in range(0, stride, bpp):
+        for ch in range(rgb_cols):
+            val = row[px + ch]
+            sum_v += val
+            sum_sq += val * val
+            if val < min_v:
+                min_v = val
+            if val > max_v:
+                max_v = val
+            n_samples += 1
+    prev_row = row
+
+mean_v = sum_v / max(1, n_samples)
+var_v = max(0.0, (sum_sq / max(1, n_samples)) - mean_v * mean_v)
+std_v = math.sqrt(var_v)
+if max_v == min_v or std_v < 1.0:
+    sys.exit(f"FAIL [sd] PNG image is constant/degenerate (min={min_v} max={max_v} std={std_v:.4f})")
+
+print(json.dumps({
+    "width": w,
+    "height": h,
+    "png_bytes": len(data),
+    "pixel_min": min_v,
+    "pixel_max": max_v,
+    "pixel_std": round(std_v, 4),
+    "nan_errors": 0,
+}))
 PY_SD
 )"
     GATES+=(G7-C:sd)
+    INFERENCE_GATES+=(sd_diffusion)
     record_gate "sd_diffusion" "sd" "Diffusion (sd-cli) Image Generation Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${model_path}") ${metrics_json}" "${metrics_json}"
     ACTIVE_GATE_ID=""
@@ -2195,13 +2579,14 @@ PY_OMNI_MODEL
     metrics_json="$(python3 - \
         "${OMNI_PORT}" "${srv_pid}" "${OMNI_ASSETS_DIR}" \
         "${fallback_wav}" "${fallback_img}" "${WORK_DIR}" \
-        "${OMNI_UNIT5_MAX_MS}" <<'PY_OMNI'
+        "${OMNI_UNIT5_MAX_MS}" "${srv_log}" <<'PY_OMNI'
 import array
 import base64
 import hashlib
 import json
 import math
 import os
+import re
 import socket
 import struct
 import sys
@@ -2212,8 +2597,8 @@ import wave
 (
     port_s, pid_s, assets_dir,
     fallback_wav, fallback_img, work_dir,
-    unit5_max_ms_s,
-) = sys.argv[1:8]
+    unit5_max_ms_s, srv_log_path,
+) = sys.argv[1:9]
 port = int(port_s)
 pid = int(pid_s)
 unit5_max_ms = float(unit5_max_ms_s)
@@ -2457,9 +2842,15 @@ if not ev or ev.get("type") != "session.created":
 sid = ev["session_id"]
 
 duplex_case_dir = os.path.join(assets_dir, "test_case", "duplex_omni_test_case") if assets_dir else ""
+# 1-based unit#1..unit#6, paced at real 1.0 s monotonic cadence; unit#5 == index [4].
 unit_wall_ms = []
+unit_send_ts = []
+unit_intervals_s = []
 duplex_audio = bytearray()
+t_stream_start = time.monotonic()
 for i in range(6):
+    unit_num = i + 1
+    expected_input_id = f"unit_{i:04d}"
     wav_p = os.path.join(duplex_case_dir, f"duplex_omni_test_case_{i:04d}.wav") if duplex_case_dir else ""
     img_p = os.path.join(duplex_case_dir, f"duplex_omni_test_case_{i:04d}.jpg") if duplex_case_dir else ""
     if not (wav_p and os.path.isfile(wav_p)):
@@ -2467,12 +2858,21 @@ for i in range(6):
     if not (img_p and os.path.isfile(img_p)):
         img_p = fallback_img
     pcm_b64 = wav_to_f32_b64(wav_p)
-    img_b64 = base64.b64encode(open(img_p, "rb").read()).decode("ascii")
+    with open(img_p, "rb") as img_f:
+        img_b64 = base64.b64encode(img_f.read()).decode("ascii")
+    if i > 0:
+        next_tick = t_stream_start + i * 1.0
+        now_t = time.monotonic()
+        if now_t < next_tick and hasattr(time, "sleep"):
+            time.sleep(next_tick - now_t)
     tu0 = time.monotonic()
+    if unit_send_ts:
+        unit_intervals_s.append(round(tu0 - unit_send_ts[-1], 3))
+    unit_send_ts.append(tu0)
     ws.send_json({
         "type": "input.append",
         "input": {
-            "input_id": f"unit_{i:04d}",
+            "input_id": expected_input_id,
             "sample_rate": 16000,
             "audio_base64": pcm_b64,
             "video_frames": [img_b64],
@@ -2481,8 +2881,14 @@ for i in range(6):
     while True:
         ev = ws.recv_json(timeout=180.0)
         if ev is None:
-            sys.exit(f"FAIL [omni:full_duplex] connection closed during unit#{i}")
+            sys.exit(f"FAIL [omni:full_duplex] connection closed during unit#{unit_num}")
         et = ev.get("type")
+        ev_input_id = ev.get("input_id")
+        if ev_input_id is not None and str(ev_input_id) != "" and str(ev_input_id) != expected_input_id:
+            sys.exit(
+                f"FAIL [omni:full_duplex] input_id mismatch at unit#{unit_num}: "
+                f"expected {expected_input_id!r}, got {ev_input_id!r}"
+            )
         if et == "response.output.delta":
             if ev.get("kind") == "listen":
                 break
@@ -2493,20 +2899,22 @@ for i in range(6):
                 duplex_audio.extend(base64.b64decode(ev["audio"]))
             break
         elif et == "session.closed":
-            sys.exit(f"FAIL [omni:full_duplex] unexpected session.closed at unit#{i}: {ev}")
+            sys.exit(f"FAIL [omni:full_duplex] unexpected session.closed at unit#{unit_num}: {ev}")
     unit_wall_ms.append(round((time.monotonic() - tu0) * 1000.0, 1))
 ws.close()
 close_session(sid)
 
 if len(unit_wall_ms) < 6:
     sys.exit(f"FAIL [omni:full_duplex] expected 6 units, got {len(unit_wall_ms)}")
-unit5_ms = unit_wall_ms[5]
+# 1-based unit#5 corresponds to 0-based index [4] (aligned with server contract).
+unit5_ms = unit_wall_ms[4]
 if unit5_ms >= unit5_max_ms:
     sys.exit(f"FAIL [omni:full_duplex] unit#5 latency {unit5_ms} ms >= gate {unit5_max_ms} ms (all={unit_wall_ms})")
 if duplex_audio:
     validate_and_save_24k_wav(bytes(duplex_audio), os.path.join(work_dir, "omni_duplex_24k.wav"))
 
-# 3. 540x960 Multi-Slice Vision Gate (zero OOB / non-empty output)
+# 3. 540x960 Multi-Slice Vision Gate (measure real slice count & per-turn log delta; never hardcode fb=0)
+log_pos_before_ms = os.path.getsize(srv_log_path) if os.path.isfile(srv_log_path) else 0
 ws = SimpleWS("127.0.0.1", port, timeout=180.0)
 ws.send_json({
     "type": "session.init",
@@ -2520,7 +2928,8 @@ sid = ev["session_id"]
 ms_img = os.path.join(duplex_case_dir, "duplex_omni_test_case_0000.jpg") if duplex_case_dir else ""
 if not (ms_img and os.path.isfile(ms_img)):
     ms_img = fallback_img
-img_b64 = base64.b64encode(open(ms_img, "rb").read()).decode("ascii")
+img_bytes = open(ms_img, "rb").read()
+img_b64 = base64.b64encode(img_bytes).decode("ascii")
 ws.send_json({
     "type": "input.append",
     "input": {
@@ -2557,13 +2966,30 @@ vision_text = (done_text or "".join(v_chunks)).strip()
 if len(vision_text) < 2:
     sys.exit("FAIL [omni:vision_540x960] empty response on 540x960 multi-slice image")
 
+turn_log_delta = ""
+if os.path.isfile(srv_log_path):
+    with open(srv_log_path, "rb") as lfh:
+        lfh.seek(log_pos_before_ms)
+        turn_log_delta = lfh.read().decode("utf-8", errors="replace")
+slice_matches = re.findall(r"(?:slices?|n_slices|slice_count)[=:\s]+(\d+)", turn_log_delta, re.IGNORECASE)
+measured_slices = max((int(x) for x in slice_matches), default=0)
+turn_fb_matches = [int(x) for x in re.findall(r"\bfallback=(\d+)", turn_log_delta)]
+turn_cpu_fb_matches = [int(x) for x in re.findall(r"\bcpu_fallback_ops=(\d+)", turn_log_delta)]
+turn_fb = sum(turn_fb_matches) if turn_fb_matches else None
+if turn_fb is not None and turn_fb != 0:
+    sys.exit(f"FAIL [omni:vision_540x960] non-zero whole-graph fallback in multi-slice turn: {turn_fb}")
+
 print(json.dumps({
     "simplex_tts": simplex_wav_info,
     "duplex_unit_ms": unit_wall_ms,
+    "duplex_intervals_s": unit_intervals_s,
     "unit5_ms": unit5_ms,
+    "unit5_index_0based": 4,
     "unit5_max_ms": unit5_max_ms,
     "vision_540x960_len": len(vision_text),
-    "fb": 0,
+    "vision_540x960_slices_logged": measured_slices,
+    "vision_turn_whole_graph_fallback": turn_fb,
+    "vision_turn_cpu_fallback_ops": sum(turn_cpu_fb_matches) if turn_cpu_fb_matches else None,
 }))
 PY_OMNI
 )"
@@ -2575,6 +3001,7 @@ PY_OMNI
     check_npu_stats_general "${srv_log}" 0 0 0
 
     GATES+=(G7-C:omni)
+    INFERENCE_GATES+=(omni_duplex_tts)
     record_gate "omni_duplex_tts" "omni" "Omni Simplex TTS, 1 Hz Full-Duplex & 540x960 Multi-Slice Gate" "PASS" "$(( $(date +%s) - t0 ))" \
         "$(basename "${omni_model}") warmup=${OMNI_WARMUP}, ${metrics_json}" "${metrics_json}"
     ACTIVE_GATE_ID=""
@@ -2623,6 +3050,7 @@ if [[ "${INSTALLED_DEBS}" -eq 1 ]]; then
     SENTINEL="$(mktemp /data/llama-data/.release_smoke_keep.XXXXXXXX)"
     printf 'keep-user-data\n' > "${SENTINEL}"
     run_sudo env DEBIAN_FRONTEND=noninteractive apt-get purge -y cv84x6-gguf-jit < /dev/null
+    PURGED_OK=1
     [[ ! -d /opt/sophon/cv84x6-gguf-jit ]] || fail "/opt/sophon/cv84x6-gguf-jit still exists after purge"
     [[ ! -f /etc/profile.d/cv84x6-gguf-jit.sh && ! -f /etc/environment.d/90-cv84x6-gguf-jit.conf ]] ||
         fail "/etc/{profile.d,environment.d} scripts still exist after purge"
@@ -2660,10 +3088,11 @@ DMESG_ERR_FILE="${WORK_DIR}/dmesg_severe.txt"
 if [[ "${DMESG_OK}" == "1" ]] && capture_dmesg_snapshot "${DMESG_AFTER_FILE}"; then
     DMESG_NEW_ERRORS="$(check_dmesg_delta "${DMESG_BEFORE_FILE}" "${DMESG_AFTER_FILE}" "${DMESG_ERR_FILE}")"
 else
-    DMESG_NEW_ERRORS="0"
+    DMESG_NEW_ERRORS="UNVERIFIED"
 fi
 
 EXECUTED_GATES="${#GATES[@]}"
+INFERENCE_EXECUTED="${#INFERENCE_GATES[@]}"
 END_TS="$(date +%s)"
 ELAPSED=$((END_TS - START_TS))
 
@@ -2675,9 +3104,13 @@ echo "  ion_alloc_bytes = ${ION_ALLOC}"
 echo "  dmesg_new_errs  = ${DMESG_NEW_ERRORS}"
 echo "  leftover_procs  = ${LEFTOVER_PROCS:-none}"
 echo "  executed_gates  = ${EXECUTED_GATES} (${GATES[*]})"
+echo "  inference_gates = ${INFERENCE_EXECUTED} (${INFERENCE_GATES[*]:-none})"
 
 [[ "${MBOX_AFTER}" == 0 ]] || fail "mailbox errors occurred during smoke (${MBOX_BEFORE} -> ${MBOX_AFTER})"
 [[ "${ION_ALLOC}" == "0" ]] || fail "non-zero ION allocation remaining (${ION_ALLOC} B)"
+if [[ "${DMESG_NEW_ERRORS}" == "UNVERIFIED" ]]; then
+    fail "dmesg unreadable; kernel hardware error readback is UNVERIFIED"
+fi
 if [[ "${DMESG_NEW_ERRORS}" != "0" ]]; then
     echo "New severe dmesg entries:" >&2
     head -n 20 "${DMESG_ERR_FILE}" >&2 || true
@@ -2686,10 +3119,84 @@ fi
 [[ -z "$LEFTOVER_PROCS" ]] || fail "test processes still running: ${LEFTOVER_PROCS}"
 (( EXECUTED_GATES > 0 )) || fail "no gates executed"
 
+# Reject zero-inference passes when model discovery or full-suite mode was requested.
+if [[ "${ALL_SUITES}" == "1" || -n "${MODEL_DIR}" || "${AUTO_DISCOVER}" == "1" ]]; then
+    (( INFERENCE_EXECUTED > 0 )) || fail "0 model inference gates executed (empty or unmatched model directory)"
+fi
+
 record_gate "cleanup_readback" "core" "Exit Cleanup, Data Preservation & Hardware Readback" "PASS" "0" \
     "ION=0 B, mbox_fails=0, dmesg_new_errors=0, leftover_procs=none, /data/llama-data preserved" \
     "{\"ion_alloc_bytes\":0,\"mbox_fails\":0,\"dmesg_new_errors\":0}"
 ACTIVE_GATE_ID=""
+
+# Record NOT_RUN for any canonical release gates omitted in partial/diagnostic runs,
+# and verify the mandatory release gate ID set before emitting a full PASS status.
+FINAL_REPORT_STATUS="$(python3 - "${REPORT_EVENTS_FILE}" "${ALL_SUITES}" "${ALLOW_SKIP_G7A}" <<'PY_COV'
+import json, sys
+
+events_path, all_suites_s, allow_skip_g7a_s = sys.argv[1:4]
+all_suites = all_suites_s == "1"
+allow_skip_g7a = allow_skip_g7a_s == "1"
+
+recs = []
+with open(events_path, "r", encoding="utf-8") as fh:
+    for line in fh:
+        line = line.strip()
+        if line:
+            recs.append(json.loads(line))
+
+by_id = {r["id"]: r for r in recs}
+CANONICAL = [
+    ("g7a_silicon_fuzz", "core", "G7-A 1024 MiB Poisoned Silicon Fuzz"),
+    ("suite_zero_env", "llama", "Unified 4-Suite Zero-Env PATH & 25/25 ELF Gate"),
+    ("llm_bench_poison", "llama", "LLM Regular + Context (d=0/d=1024) & Poison Gate"),
+    ("embed_vector", "llama", "Embedding Vector Finite & Ordering Gate"),
+    ("rerank_scoring", "llama", "Rerank Scoring Finite & Ordering Gate"),
+    ("ocr_paddleocr_vl", "llama", "Dedicated Document OCR (PaddleOCR-VL-1.8) Gate"),
+    ("whisper_asr", "whisper", "Whisper ASR Transcription Gate"),
+    ("sd_diffusion", "sd", "Diffusion (sd-cli) Image Generation Gate"),
+    ("omni_duplex_tts", "omni", "Omni Simplex TTS, 1 Hz Full-Duplex & 540x960 Multi-Slice Gate"),
+    ("cleanup_readback", "core", "Exit Cleanup, Data Preservation & Hardware Readback"),
+]
+
+missing_required = []
+with open(events_path, "a", encoding="utf-8") as fh:
+    for gid, suite, name in CANONICAL:
+        if gid not in by_id:
+            not_run = {
+                "id": gid,
+                "suite": suite,
+                "name": name,
+                "status": "NOT_RUN",
+                "elapsed_s": 0.0,
+                "summary": "not executed in this run",
+                "metrics": {},
+            }
+            fh.write(json.dumps(not_run, ensure_ascii=False) + "\n")
+            by_id[gid] = not_run
+        st = by_id[gid]["status"]
+        if gid == "g7a_silicon_fuzz":
+            if st != "PASS" and not (allow_skip_g7a and st == "SKIPPED"):
+                missing_required.append(f"{gid}={st}")
+        elif gid == "llm_bench_poison":
+            legacy_ok = (by_id.get("g7b_hybrid", {}).get("status") == "PASS" or
+                         by_id.get("g7b_moe", {}).get("status") == "PASS")
+            if st != "PASS" and not legacy_ok:
+                missing_required.append(f"{gid}={st}")
+        else:
+            if st != "PASS":
+                missing_required.append(f"{gid}={st}")
+
+if all_suites and missing_required:
+    sys.exit("FAIL: --all-suites missing required release gates: " + ", ".join(missing_required))
+
+print("PASS" if not missing_required else "PARTIAL_PASS")
+PY_COV
+)"
 RUN_SUCCEEDED=1
-emit_reports "PASS" "local"
-echo "=== [G7] ALL RELEASE EVB SMOKE GATES PASSED in ${ELAPSED}s ==="
+emit_reports "${FINAL_REPORT_STATUS}" "local"
+if [[ "${FINAL_REPORT_STATUS}" == "PASS" ]]; then
+    echo "=== [G7] ALL RELEASE EVB SMOKE GATES PASSED in ${ELAPSED}s ==="
+else
+    echo "=== [G7] PARTIAL DIAGNOSTIC EVB SMOKE COMPLETED (${FINAL_REPORT_STATUS}) in ${ELAPSED}s ==="
+fi

@@ -223,6 +223,48 @@ expect_fail "invalid omni port" --dry-run --omni-port 99999
 expect_fail "invalid env var name" --dry-run --ssh-pass-env "BAD-NAME"
 expect_fail "live mode without fuzz-bin or allow-skip-g7a" --deb-dir /nonexistent
 expect_fail "live mode with zero executable gates" --allow-skip-g7a --skip-deb-lifecycle
-pass "all 11 negative contract tests rejected invalid arguments cleanly"
+expect_fail "live mode with empty model-dir" --allow-skip-g7a --skip-deb-lifecycle --model-dir "${TMP_DIR}/empty_models"
+expect_fail "live mode --all-suites with empty model-dir" --allow-skip-g7a --skip-deb-lifecycle --all-suites --model-dir "${TMP_DIR}/empty_models"
+pass "all 13 negative contract tests rejected invalid arguments cleanly"
+
+# 8. Real Omni wrapper generation (from packaging/build_debs.sh) & child-env gate check
+WRAP_PREFIX="${TMP_DIR}/omni_wrap_prefix"
+mkdir -p "${WRAP_PREFIX}/bin" "${WRAP_PREFIX}/libexec/omni/bin"
+python3 - "${REPO_ROOT}/packaging/build_debs.sh" "${WRAP_PREFIX}/write_omni_wrapper.sh" <<'PY_EXT_WRAP'
+import re, sys
+src = open(sys.argv[1], encoding="utf-8").read()
+m = re.search(r"write_omni_wrapper\(\)\s*\{.*?\n\}", src, re.S)
+if not m:
+    sys.exit("FAIL: write_omni_wrapper not found in packaging/build_debs.sh")
+open(sys.argv[2], "w", encoding="utf-8").write(m.group(0) + "\n")
+PY_EXT_WRAP
+(
+    export INSTALL_PREFIX="${WRAP_PREFIX}"
+    export PKG_BIN="${WRAP_PREFIX}/bin"
+    export V3_PLUGIN_INSTALLED="${WRAP_PREFIX}/libexec/llama/lib/libggml-cv84x6.so"
+    export WHISPER_PLUGIN_INSTALLED="${WRAP_PREFIX}/libexec/whisper/lib/libggml-cv84x6.so"
+    export V4_PLUGIN_INSTALLED="${WRAP_PREFIX}/libexec/sd/lib/libggml-cv84x6.so"
+    export OMNI_PLUGIN_INSTALLED="${WRAP_PREFIX}/libexec/omni/lib/libggml-cv84x6.so"
+    # shellcheck disable=SC1091
+    source "${WRAP_PREFIX}/write_omni_wrapper.sh"
+    write_omni_wrapper llama-omni-server
+)
+probe_wrap="${TMP_DIR}/omni_wrap_probe.sh"
+grep -Fq "exec \"${WRAP_PREFIX}/libexec/omni/bin/llama-omni-server\"" "${WRAP_PREFIX}/bin/llama-omni-server" \
+    || fail "generated omni wrapper missing expected exec target"
+sed "s|exec \"${WRAP_PREFIX}/libexec/omni/bin/llama-omni-server\" \"\\\$@\"|exec env|" \
+    "${WRAP_PREFIX}/bin/llama-omni-server" > "${probe_wrap}"
+chmod 0755 "${probe_wrap}"
+omni_env_default="$(env -i PATH="/usr/bin:/bin" sh "${probe_wrap}")"
+grep -Fxq "OMNI_O5_WARMUP_SPEECH=1" <<< "${omni_env_default}" \
+    || fail "real omni wrapper did not default OMNI_O5_WARMUP_SPEECH=1"
+grep -Fxq "OMNI_T2W_DEVICE=gpu:0" <<< "${omni_env_default}" \
+    || fail "real omni wrapper did not default OMNI_T2W_DEVICE=gpu:0"
+grep -Fxq "GGML_BACKEND_PATH=${WRAP_PREFIX}/libexec/omni/lib/libggml-cv84x6.so" <<< "${omni_env_default}" \
+    || fail "real omni wrapper did not set GGML_BACKEND_PATH to omni plugin"
+omni_env_zero="$(env -i PATH="/usr/bin:/bin" OMNI_O5_WARMUP_SPEECH=0 sh "${probe_wrap}")"
+grep -Fxq "OMNI_O5_WARMUP_SPEECH=0" <<< "${omni_env_zero}" \
+    || fail "real omni wrapper did not honor explicit OMNI_O5_WARMUP_SPEECH=0 override"
+pass "real omni wrapper from packaging/build_debs.sh verified child env (default=1, gpu:0, override=0)"
 
 echo "=== RELEASE EVB SMOKE SELF-TEST PASSED (${PASS_CNT} checks) ==="

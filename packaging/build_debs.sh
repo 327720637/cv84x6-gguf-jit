@@ -793,8 +793,7 @@ else
     esac
 fi
 export OMNI_T2W_DEVICE="\${OMNI_T2W_DEVICE:-gpu:0}"
-: "\${OMNI_O5_WARMUP_SPEECH:=1}"
-export OMNI_O5_WARMUP_SPEECH
+export OMNI_O5_WARMUP_SPEECH="\${OMNI_O5_WARMUP_SPEECH:-1}"
 exec "${INSTALL_PREFIX}/libexec/omni/bin/${cmd}" "\$@"
 EOF
     chmod 0755 "${out_path}"

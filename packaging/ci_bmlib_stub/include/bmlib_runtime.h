@@ -1,6 +1,6 @@
 /*
  * Clean-room minimal C ABI declarations for CI link-only cross-compilation
- * and symbol-resolution checks against libbmlib.so.0 (24 unversioned symbols).
+ * and symbol-resolution checks against libbmlib.so.0 (25 unversioned symbols).
  *
  * SPDX-License-Identifier: Apache-2.0
  *

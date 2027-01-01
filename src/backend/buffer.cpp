@@ -1,3 +1,4 @@
+#include "audio_npu_ops.hpp"
 #include "buffer.hpp"
 #include "common.hpp"
 #include "conversion.hpp"
@@ -167,6 +168,9 @@ namespace {
 
 void cv84x6_buffer_free(ggml_backend_buffer_t buffer) {
     sd_exec::on_buffer_freed(buffer);
+#ifdef CV84X6_ENABLE_BMLIB
+    audio_npu_on_buffer_freed(buffer);
+#endif
     g_buf_reg().remove(buffer);
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     delete ctx;
@@ -257,9 +261,11 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
     }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
         sd_exec::on_buffer_freed(buffer);
+        audio_npu_on_buffer_freed(buffer);
     }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         sd_exec::on_buffer_freed(buffer);
+        audio_npu_on_buffer_freed(buffer);
         std::lock_guard<std::mutex> lk(ctx->mu);
         ctx->half_terms.reset();
         ctx->bf16_converted_weights.clear();
@@ -324,6 +330,7 @@ void cv84x6_buffer_memset_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tens
         }
 #endif
     }
+    ctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
     ctx->clear_epoch.fetch_add(1);
 }
 
@@ -331,6 +338,7 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
                               size_t size) {
     auto* ctx = static_cast<BufferContext*>(buffer->context);
     if (size == 0) return;
+    ctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
     if (ctx->multi) {
         if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_COMPUTE || ctx->multi->registered.empty()) {
             materialize_virtual_single_backing(ctx);
@@ -379,6 +387,7 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
     }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
         sd_exec::on_buffer_freed(buffer);
+        audio_npu_on_buffer_freed(buffer);
     }
 #endif
     const uint64_t base_off = ctx->offset_of(tensor);
@@ -386,6 +395,7 @@ void cv84x6_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor* tensor,
 #ifdef CV84X6_ENABLE_BMLIB
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         sd_exec::on_buffer_freed(buffer);
+        audio_npu_on_buffer_freed(buffer);
     }
     if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && tensor->type == GGML_TYPE_F16) {
         std::lock_guard<std::mutex> lk(ctx->mu);
@@ -891,10 +901,15 @@ bool cv84x6_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor* s
     }
     if (dst->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
         sd_exec::on_buffer_freed(dst->buffer);
+        audio_npu_on_buffer_freed(dst->buffer);
         std::lock_guard<std::mutex> lk(dctx->mu);
         dctx->half_terms.reset();
         dctx->bf16_converted_weights.clear();
+    } else if (dst->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+        sd_exec::on_buffer_freed(dst->buffer);
+        audio_npu_on_buffer_freed(dst->buffer);
     }
+    dctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
     if (cross_dev) {
         static DeviceLink g_cross_dev_link;
         g_cross_dev_link.set_force_host_xfer(force_host_xfer_env());
@@ -1019,6 +1034,11 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     if (ctx->dev_ctx && ctx->dev_ctx->rt) {
         ctx->dev_ctx->rt->sync_if_inflight();
     }
+    if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
+        buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY) {
+        sd_exec::on_buffer_freed(buffer);
+        audio_npu_on_buffer_freed(buffer);
+    }
     if (value == 0 && ctx->ion.valid()) {
         ctx->ion.zero();
     } else if (ctx->ion.valid()) {
@@ -1051,6 +1071,7 @@ void cv84x6_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     std::lock_guard<std::mutex> lk(ctx->mu);
     ctx->host_shadows.clear();
 #endif
+    ctx->write_epoch.fetch_add(1, std::memory_order_relaxed);
     ctx->clear_epoch.fetch_add(1);
 }
 
