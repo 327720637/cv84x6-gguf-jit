@@ -4848,7 +4848,10 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             } else continue;
 
             const auto& ln = stage1[s_ln];
-            if (!ln.input || use_count(ln.output) != 1) continue;
+            if (!ln.input || use_count(ln.output) != 1 ||
+                !ggml_is_contiguous(ln.input) ||
+                ln.input->ne[0] != static_cast<int64_t>(H) ||
+                static_cast<uint32_t>(ggml_nrows(ln.input)) != M) continue;
             const ggml_tensor* x_in = ln.input;
 
             // sc_p1 <- ADD(scale_v, const_1.0)
@@ -4874,19 +4877,41 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             const int radd_i = cit_gmul->second[0];
             const ggml_tensor* radd = ggml_graph_node(cgraph, radd_i);
             if (claimed[static_cast<size_t>(radd_i)] || radd->op != GGML_OP_ADD ||
+                !ggml_is_contiguous(radd) ||
+                radd->ne[0] != x_in->ne[0] || radd->ne[1] != x_in->ne[1] ||
+                radd->ne[2] != x_in->ne[2] || radd->ne[3] != x_in->ne[3] ||
                 !((radd->src[0] == x_in && radd->src[1] == gmul) ||
                   (radd->src[1] == x_in && radd->src[0] == gmul))) continue;
 
-            // Extract shift_v, scale_v, gate_v as 3 exclusive VIEW slices of one Linear2D(3*H, H)
+            // Extract shift_v, scale_v, gate_v as 3 exclusive VIEW slices of one Linear2D(3*H, H).
+            // Verify contiguous [3*H, ...] base layout, exact 3*H row stride across outer dims,
+            // and chunk-aligned offsets so multi-row AdaLN/GatedResidual matches view semantics.
             auto extract_view_chunk = [&](const ggml_tensor* vt, const ggml_tensor*& out_base,
                                           uint32_t& out_idx, int& out_vi) -> bool {
                 if (!is_unclaimed_by_any(vt, out_vi) || vt->op != GGML_OP_VIEW ||
-                    use_count(vt) != 1 || !vt->src[0] || vt->ne[0] != static_cast<int64_t>(H) ||
-                    static_cast<uint32_t>(ggml_nrows(vt)) != M) return false;
+                    use_count(vt) != 1 || !vt->src[0] || vt->type != GGML_TYPE_F32 ||
+                    vt->ne[0] != static_cast<int64_t>(H) ||
+                    static_cast<uint32_t>(ggml_nrows(vt)) != M ||
+                    vt->nb[0] != sizeof(float)) return false;
                 const ggml_tensor* base = vt->src[0];
-                if (base->ne[0] != static_cast<int64_t>(3u * H) || static_cast<uint32_t>(ggml_nrows(base)) != M) return false;
-                if (vt->view_offs < base->view_offs) return false;
-                const size_t rel = vt->view_offs - base->view_offs;
+                if (base->type != GGML_TYPE_F32 || !ggml_is_contiguous(base) ||
+                    base->ne[0] != static_cast<int64_t>(3u * H) ||
+                    static_cast<uint32_t>(ggml_nrows(base)) != M ||
+                    vt->ne[1] != base->ne[1] || vt->ne[2] != base->ne[2] || vt->ne[3] != base->ne[3] ||
+                    base->ne[1] != x_in->ne[1] || base->ne[2] != x_in->ne[2] || base->ne[3] != x_in->ne[3]) {
+                    return false;
+                }
+                const ggml_tensor* expected_root = base->view_src ? base->view_src : base;
+                const size_t base_off = base->view_src ? base->view_offs : 0u;
+                if (vt->view_src != expected_root || vt->view_offs < base_off) return false;
+                const size_t row_bytes = static_cast<size_t>(3u * H) * sizeof(float);
+                if (vt->ne[1] > 1 && vt->nb[1] != row_bytes) return false;
+                if (vt->ne[2] > 1 && vt->nb[2] != static_cast<size_t>(vt->ne[1]) * row_bytes) return false;
+                if (vt->ne[3] > 1 &&
+                    vt->nb[3] != static_cast<size_t>(vt->ne[2]) * static_cast<size_t>(vt->ne[1]) * row_bytes) {
+                    return false;
+                }
+                const size_t rel = vt->view_offs - base_off;
                 const size_t chunk_bytes = static_cast<size_t>(H) * sizeof(float);
                 if ((rel % chunk_bytes) != 0) return false;
                 const uint32_t ci = static_cast<uint32_t>(rel / chunk_bytes);
@@ -4910,7 +4935,10 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
             if (ada.kind != SdGraphSegment::Kind::Linear2D || !is_bf16_linear_w(ada.weight) ||
                 ada.weight->ne[0] != static_cast<int64_t>(H) ||
                 ada.weight->ne[1] != static_cast<int64_t>(3u * H) ||
-                use_count(ada.output) != 3 || !ada.input) continue;
+                use_count(ada.output) != 3 || !ada.input ||
+                !ggml_is_contiguous(ada.input) ||
+                ada.input->ne[0] != static_cast<int64_t>(H) ||
+                static_cast<uint32_t>(ggml_nrows(ada.input)) != M) continue;
 
             std::vector<int> owned = {act_i, sh_add_i, sc_mul_i, sc_p1_i, gmul_i, radd_i, vi_sh, vi_sc, vi_gt};
             const size_t sids[] = {s_ada, s_ln, s_fc1, s_fc2};

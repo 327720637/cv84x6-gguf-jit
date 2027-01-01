@@ -128,10 +128,13 @@ BareRuntime* DeviceContext::ensure_runtime() {
                 if (candidate->query_ion_heaps(heaps)) {
                     for (const auto& hp : heaps) {
                         std::fprintf(stderr,
-                                     "[cv84x6-ggml]   ION heap %u: avail=%.1f MiB / total=%.1f MiB\n",
+                                     "[cv84x6-ggml]   ION heap %u: avail=%.1f MiB / total=%.1f MiB "
+                                     "avail_bytes=%llu total_bytes=%llu\n",
                                      hp.heap_id,
                                      static_cast<double>(hp.avail_bytes) / (1024.0 * 1024.0),
-                                     static_cast<double>(hp.total_bytes) / (1024.0 * 1024.0));
+                                     static_cast<double>(hp.total_bytes) / (1024.0 * 1024.0),
+                                     static_cast<unsigned long long>(hp.avail_bytes),
+                                     static_cast<unsigned long long>(hp.total_bytes));
                     }
                 }
             }
@@ -161,8 +164,11 @@ BareRuntime* DeviceContext::ensure_runtime() {
                     slabs.clear(); // Immediately release poisoned ION back to pool
                     if (env_flag("CV84X6_GGML_DEBUG")) {
                         std::fprintf(stderr,
-                                     "[cv84x6-ggml] poisoned and released %.1f MiB ION on dev=%d heap=%u with 0x7FFF7FFF\n",
-                                     static_cast<double>(target) / (1024.0 * 1024.0), dev_id, hp.heap_id);
+                                     "[cv84x6-ggml] poisoned and released %.1f MiB ION on dev=%d heap=%u "
+                                     "with 0x7FFF7FFF poison_bytes=%llu avail_bytes=%llu\n",
+                                     static_cast<double>(target) / (1024.0 * 1024.0), dev_id, hp.heap_id,
+                                     static_cast<unsigned long long>(target),
+                                     static_cast<unsigned long long>(hp.avail_bytes));
                     }
                 }
                 poison_done = true;

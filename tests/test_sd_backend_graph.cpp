@@ -3775,6 +3775,269 @@ TEST_CASE(sd_dynamic_conv_compute_scheduler_and_joined_invalidation) {
     }
 }
 
+TEST_CASE(sd_fused_adaln_mlp_multibuf_invalidation_and_multirow_stride) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    constexpr int H = 128;
+    constexpr int F = 256;
+
+    auto run_case = [&](int M, bool split_buf, bool via_graph_copy, bool compute_fc2,
+                        bool equal_edges, bool fixed_fc2, bool capture_stats,
+                        std::string* out_stats) {
+        int pipefd[2] = {-1, -1};
+        int saved_stderr = -1;
+        std::string saved_stats_env;
+        std::string saved_debug_env;
+        const char* prev_stats = std::getenv("CV84X6_GGML_STATS");
+        const char* prev_debug = std::getenv("CV84X6_GGML_DEBUG");
+        if (capture_stats) {
+            if (prev_stats) saved_stats_env = prev_stats;
+            if (prev_debug) saved_debug_env = prev_debug;
+            setenv("CV84X6_GGML_STATS", "1", 1);
+            setenv("CV84X6_GGML_DEBUG", "1", 1);
+            ASSERT_TRUE(pipe(pipefd) == 0);
+            std::fflush(stderr);
+            saved_stderr = dup(STDERR_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+        }
+
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr && cpu != nullptr);
+
+        auto mk_ctx = []() { return ggml_init({4u << 20, nullptr, true}); };
+        ggml_context* w_ctx = mk_ctx();
+        ggml_context* wb_ctx = split_buf ? mk_ctx() : w_ctx;
+        ggml_context* c_ctx = mk_ctx();
+
+        auto make_mat = [](ggml_context* wc, int k, int n) {
+            return ggml_new_tensor_2d(wc, GGML_TYPE_F16, k, n);
+        };
+        ggml_tensor* wa = make_mat(w_ctx, H, 3 * H);
+        ggml_tensor* w1 = make_mat(w_ctx, H, F);
+        ggml_tensor* w2 = make_mat(wb_ctx, F, H);
+        ggml_tensor* one = ggml_new_tensor_1d(w_ctx, GGML_TYPE_F32, 1);
+
+        ggml_backend_buffer_t b1 = ggml_backend_alloc_ctx_tensors(w_ctx, be);
+        ASSERT_TRUE(b1 != nullptr);
+        ggml_backend_buffer_set_usage(b1, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_t b2 = nullptr;
+        if (split_buf) {
+            b2 = ggml_backend_alloc_ctx_tensors(wb_ctx, be);
+            ASSERT_TRUE(b2 != nullptr);
+            ggml_backend_buffer_set_usage(
+                b2, compute_fc2 ? GGML_BACKEND_BUFFER_USAGE_COMPUTE : GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+            ASSERT_TRUE(w2->buffer != wa->buffer);
+        }
+
+        ggml_tensor* x = ggml_new_tensor_2d(c_ctx, GGML_TYPE_F32, H, M);
+        ggml_tensor* cond = ggml_dup_tensor(c_ctx, x);
+        ggml_tensor* new_w = ggml_dup_tensor(c_ctx, w2);
+        ggml_tensor* cpy = ggml_cpy(c_ctx, new_w, w2);
+        ggml_set_output(cpy);
+        ggml_cgraph* commit_gf = ggml_new_graph_custom(c_ctx, 16, false);
+        ggml_build_forward_expand(commit_gf, cpy);
+
+        ggml_tensor* ada = ggml_mul_mat(c_ctx, wa, cond);
+        auto part = [&](int idx) {
+            return ggml_view_2d(c_ctx, ada, H, M, ada->nb[1], static_cast<size_t>(idx) * H * sizeof(float));
+        };
+        ggml_tensor* shift = part(0);
+        ggml_tensor* scale = part(1);
+        ggml_tensor* gate = part(2);
+        ggml_tensor* ln = ggml_norm(c_ctx, x, 1e-5f);
+        ggml_tensor* mod = ggml_add(c_ctx, ggml_mul(c_ctx, ln, ggml_add(c_ctx, scale, one)), shift);
+        ggml_tensor* h = ggml_relu(c_ctx, ggml_mul_mat(c_ctx, w1, mod));
+        ggml_tensor* out = ggml_add(c_ctx, x, ggml_mul(c_ctx, ggml_mul_mat(c_ctx, w2, h), gate));
+        ggml_set_output(out);
+        ggml_cgraph* gf = ggml_new_graph_custom(c_ctx, 128, false);
+        ggml_build_forward_expand(gf, out);
+
+        ggml_backend_buffer_t cbuf = ggml_backend_alloc_ctx_tensors(c_ctx, be);
+        ASSERT_TRUE(cbuf != nullptr);
+        ggml_backend_buffer_set_usage(cbuf, GGML_BACKEND_BUFFER_USAGE_COMPUTE);
+
+        const float one_val = 1.0f;
+        ggml_backend_tensor_set(one, &one_val, 0, sizeof(float));
+
+        std::vector<float> xv(static_cast<size_t>(H * M), 1.0f);
+        std::vector<float> cv(static_cast<size_t>(H * M), 1.0f);
+        for (size_t i = 1; i < xv.size(); i += 2) xv[i] = -1.0f;
+        ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+        ggml_backend_tensor_set(cond, cv.data(), 0, ggml_nbytes(cond));
+
+        auto set_diag = [&](ggml_tensor* t, int sign, int row_off) {
+            std::vector<ggml_fp16_t> mat(static_cast<size_t>(ggml_nelements(t)), ggml_fp32_to_fp16(0.0f));
+            for (int i = 0; i < H; ++i) {
+                mat[static_cast<size_t>(i + row_off) * static_cast<size_t>(t->ne[0]) + static_cast<size_t>(i)] =
+                    ggml_fp32_to_fp16(static_cast<float>(sign));
+            }
+            ggml_backend_tensor_set(t, mat.data(), 0, ggml_nbytes(t));
+        };
+
+        if (equal_edges) {
+            std::vector<ggml_fp16_t> a(static_cast<size_t>(3 * H * H), ggml_fp32_to_fp16(0.0f));
+            for (int i = 0; i < 3 * H; ++i) {
+                a[static_cast<size_t>(i) * H + static_cast<size_t>(i % H)] =
+                    ggml_fp32_to_fp16((i / H == 1) ? 0.0f : 2.0f);
+            }
+            ggml_backend_tensor_set(wa, a.data(), 0, ggml_nbytes(wa));
+        } else {
+            set_diag(wa, 1, 2 * H);
+        }
+        set_diag(w1, 1, 0);
+
+        int last_sign = 0;
+        std::vector<float> got(xv.size(), 0.0f);
+        const int seq[6] = {1, 1, -1, -1, 1, 1};
+        for (int iter = 0; iter < 6; ++iter) {
+            const int sign = fixed_fc2 ? 1 : seq[iter];
+            if (sign != last_sign) {
+                if (via_graph_copy && last_sign != 0) {
+                    set_diag(new_w, sign, 0);
+                    ASSERT_EQ(ggml_backend_graph_compute(be, commit_gf), GGML_STATUS_SUCCESS);
+                    ggml_backend_synchronize(be);
+                } else {
+                    set_diag(w2, sign, 0);
+                }
+                last_sign = sign;
+            }
+            ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(be);
+            ggml_backend_tensor_get(out, got.data(), 0, ggml_nbytes(out));
+            for (size_t i = 0; i < got.size(); ++i) {
+                float z = xv[i] / std::sqrt(1.0f + 1e-5f);
+                if (equal_edges) z = (z + 2.0f) * 2.0f;
+                const float exp = xv[i] + std::max(0.0f, z) * static_cast<float>(sign);
+                ASSERT_TRUE(std::isfinite(got[i]));
+                ASSERT_TRUE(std::fabs(got[i] - exp) <= 0.02f);
+            }
+        }
+
+        ggml_backend_buffer_free(cbuf);
+        if (b2) ggml_backend_buffer_free(b2);
+        ggml_backend_buffer_free(b1);
+        ggml_free(c_ctx);
+        if (split_buf) ggml_free(wb_ctx);
+        ggml_free(w_ctx);
+        ggml_backend_free(be);
+        ggml_backend_free(cpu);
+
+        if (capture_stats) {
+            std::fflush(stderr);
+            dup2(saved_stderr, STDERR_FILENO);
+            close(saved_stderr);
+            std::string captured;
+            char buf[512];
+            ssize_t n = 0;
+            while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+                captured.append(buf, static_cast<size_t>(n));
+            }
+            close(pipefd[0]);
+            if (prev_stats) setenv("CV84X6_GGML_STATS", saved_stats_env.c_str(), 1);
+            else unsetenv("CV84X6_GGML_STATS");
+            if (prev_debug) setenv("CV84X6_GGML_DEBUG", saved_debug_env.c_str(), 1);
+            else unsetenv("CV84X6_GGML_DEBUG");
+            if (out_stats) *out_stats = std::move(captured);
+        }
+    };
+
+    // 1. Cross-buffer WEIGHTS direct mutation & CPY graph mutation invalidate multi-owner slab cache,
+    //    while unchanged iterations preserve multi-owner weight cache hits (w_hit == 3, w_miss == 3).
+    std::string split_stats;
+    run_case(/*M=*/1, /*split=*/true, /*graph_copy=*/false, /*compute=*/false,
+             /*equal_edges=*/false, /*fixed_fc2=*/false, /*capture_stats=*/true, &split_stats);
+    if (split_stats.find("mode=npu") != std::string::npos) {
+        ASSERT_TRUE(split_stats.find("w_hit=3 w_miss=3") != std::string::npos);
+    }
+
+    run_case(/*M=*/1, /*split=*/true, /*graph_copy=*/true, /*compute=*/false,
+             /*equal_edges=*/false, /*fixed_fc2=*/false, /*capture_stats=*/false, nullptr);
+    run_case(/*M=*/1, /*split=*/true, /*graph_copy=*/false, /*compute=*/true,
+             /*equal_edges=*/false, /*fixed_fc2=*/false, /*capture_stats=*/false, nullptr);
+
+    // 2. Multi-row AdaLN-Zero (M=2, M=3) must pass explicit 3*H row stride to modulation and gate ops,
+    //    producing exact parity on every row for both same-buffer and split-buffer weights.
+    std::string fixed_m2_stats;
+    run_case(/*M=*/2, /*split=*/true, /*graph_copy=*/false, /*compute=*/false,
+             /*equal_edges=*/false, /*fixed_fc2=*/true, /*capture_stats=*/true, &fixed_m2_stats);
+    if (fixed_m2_stats.find("mode=npu") != std::string::npos) {
+        ASSERT_TRUE(fixed_m2_stats.find("w_hit=5 w_miss=1") != std::string::npos);
+    }
+
+    run_case(/*M=*/2, /*split=*/false, /*graph_copy=*/false, /*compute=*/false,
+             /*equal_edges=*/true, /*fixed_fc2=*/true, /*capture_stats=*/false, nullptr);
+    run_case(/*M=*/3, /*split=*/true, /*graph_copy=*/false, /*compute=*/false,
+             /*equal_edges=*/false, /*fixed_fc2=*/true, /*capture_stats=*/false, nullptr);
+
+    // 3. Planner view stride guard: broadcast view (nb[1]==0) must NOT fuse as 3*H strided AdaLN
+    //    and must match CPU reference on every row via the fallback path.
+    {
+        constexpr int M = 2;
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr && cpu != nullptr);
+        auto run_broadcast = [&](ggml_backend_t backend) -> std::vector<float> {
+            ggml_context* c = ggml_init({4u << 20, nullptr, true});
+            ggml_tensor* wa = ggml_new_tensor_2d(c, GGML_TYPE_F16, H, 3 * H);
+            ggml_tensor* w1 = ggml_new_tensor_2d(c, GGML_TYPE_F16, H, F);
+            ggml_tensor* w2 = ggml_new_tensor_2d(c, GGML_TYPE_F16, F, H);
+            ggml_tensor* one = ggml_new_tensor_1d(c, GGML_TYPE_F32, 1);
+            ggml_tensor* x = ggml_new_tensor_2d(c, GGML_TYPE_F32, H, M);
+            ggml_tensor* cond = ggml_new_tensor_2d(c, GGML_TYPE_F32, H, M);
+            ggml_tensor* ada = ggml_mul_mat(c, wa, cond);
+            // Non-3H row stride (nb[1] == 0 broadcast row 0 to both rows)
+            auto bview = [&](int idx) {
+                return ggml_view_2d(c, ada, H, M, /*nb1=*/0, static_cast<size_t>(idx) * H * sizeof(float));
+            };
+            ggml_tensor* ln = ggml_norm(c, x, 1e-5f);
+            ggml_tensor* mod = ggml_add(c, ggml_mul(c, ln, ggml_add(c, bview(1), one)), bview(0));
+            ggml_tensor* h = ggml_relu(c, ggml_mul_mat(c, w1, mod));
+            ggml_tensor* out = ggml_add(c, x, ggml_mul(c, ggml_mul_mat(c, w2, h), bview(2)));
+            ggml_set_output(out);
+            ggml_cgraph* gf = ggml_new_graph_custom(c, 128, false);
+            ggml_build_forward_expand(gf, out);
+            ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(c, backend);
+            ASSERT_TRUE(buf != nullptr);
+
+            const float one_val = 1.0f;
+            ggml_backend_tensor_set(one, &one_val, 0, sizeof(float));
+            std::vector<float> xv(H * M, 1.0f), cv(H * M, 0.0f);
+            for (int i = 1; i < H * M; i += 2) xv[static_cast<size_t>(i)] = -1.0f;
+            for (int i = 0; i < H; ++i) {
+                cv[static_cast<size_t>(i)] = 1.0f;        // row 0: cond = 1
+                cv[static_cast<size_t>(H + i)] = -2.0f;   // row 1: cond = -2 (ignored due to nb1==0)
+            }
+            ggml_backend_tensor_set(x, xv.data(), 0, ggml_nbytes(x));
+            ggml_backend_tensor_set(cond, cv.data(), 0, ggml_nbytes(cond));
+            auto fill_diag = [&](ggml_tensor* t, int row_off) {
+                std::vector<ggml_fp16_t> mat(static_cast<size_t>(ggml_nelements(t)), ggml_fp32_to_fp16(0.0f));
+                for (int i = 0; i < H; ++i) {
+                    mat[static_cast<size_t>(i + row_off) * static_cast<size_t>(t->ne[0]) + static_cast<size_t>(i)] =
+                        ggml_fp32_to_fp16(1.0f);
+                }
+                ggml_backend_tensor_set(t, mat.data(), 0, ggml_nbytes(t));
+            };
+            fill_diag(wa, 2 * H);
+            fill_diag(w1, 0);
+            fill_diag(w2, 0);
+
+            ASSERT_EQ(ggml_backend_graph_compute(backend, gf), GGML_STATUS_SUCCESS);
+            ggml_backend_synchronize(backend);
+            std::vector<float> res(H * M, 0.0f);
+            ggml_backend_tensor_get(out, res.data(), 0, ggml_nbytes(out));
+            ggml_backend_buffer_free(buf);
+            ggml_free(c);
+            return res;
+        };
+        auto ref = run_broadcast(cpu);
+        auto got = run_broadcast(be);
+        assert_close(ref, got, 0.02f, "adaln_broadcast_view_fallback");
+        ggml_backend_free(be);
+        ggml_backend_free(cpu);
+    }
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

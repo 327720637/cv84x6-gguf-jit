@@ -3601,7 +3601,7 @@ bool SegmentRun::fused_vit_block() {
         return slab;
     };
 
-    const ggml_tensor* static_ts[] = {
+    const std::vector<const ggml_tensor*> static_ts = {
         has_n1_w ? seg.norm_w : nullptr,
         has_n1_b ? seg.norm_b : nullptr,
         has_qkv_b ? seg.bias : nullptr,
@@ -3615,26 +3615,10 @@ bool SegmentRun::fused_vit_block() {
         has_fc2_b ? seg.vit_fc2_b : nullptr,
         has_g2 ? seg.vit_gate2 : nullptr,
     };
-    bool all_static_weights = is_static_weight_tensor(seg.weight);
-    ggml_backend_buffer_t owner_buf = all_static_weights ? seg.weight->buffer : nullptr;
     uint64_t aux_key = hash_mix(0xF17B0041ULL, (static_cast<uint64_t>(M) << 32) | H);
     aux_key = hash_mix(aux_key, (static_cast<uint64_t>(sp_attn.b_kv) << 16) | tail_valid);
-    for (const ggml_tensor* t : static_ts) {
-        if (!t) {
-            aux_key = hash_mix(aux_key, 0ULL);
-            continue;
-        }
-        if (!is_static_weight_tensor(t)) all_static_weights = false;
-        const ggml_tensor* base = t;
-        while (base->view_src) base = base->view_src;
-        if (all_static_weights && owner_buf && base->buffer != owner_buf) all_static_weights = false;
-        aux_key = hash_mix(aux_key, reinterpret_cast<uintptr_t>(t->data) ^
-                                        (reinterpret_cast<uintptr_t>(base->buffer) * 0x9e3779b97f4a7c15ULL));
-    }
-
     uint64_t aux_dev_addr = 0;
-    if (!all_static_weights ||
-        !st.get_or_stage_static_f32_vec(*rt, aux_key, owner_buf, build_aux_slab, mmap, aux_dev_addr)) {
+    if (!st.get_or_stage_static_f32_slab(*rt, aux_key, static_ts, build_aux_slab, mmap, aux_dev_addr)) {
         auto slab = build_aux_slab();
         const uint64_t ab = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), ab, slab.data(), slab.size(), mmap);
@@ -4028,23 +4012,23 @@ bool SegmentRun::fused_cfg_dit_block() {
     const uint64_t woff_fc1  = alloc_w(static_cast<size_t>(FFN) * H);
     const uint64_t woff_fc2  = alloc_w(static_cast<size_t>(H) * FFN);
 
-    const ggml_tensor* w_list[] = {
-        sp.ada_w, sp.w_qkv, sp.w_q, sp.w_k, sp.w_v, sp.w_proj,
+    const std::vector<const ggml_tensor*> w_list = {
+        has_precomp_ada ? nullptr : sp.ada_w,
+        has_fused_qkv ? sp.w_qkv : nullptr,
+        has_fused_qkv ? nullptr : sp.w_q,
+        has_fused_qkv ? nullptr : sp.w_k,
+        has_fused_qkv ? nullptr : sp.w_v,
+        sp.w_proj,
         sp.has_conv ? sp.conv1_w : nullptr,
         sp.has_conv ? sp.conv2_w : nullptr,
-        sp.fc1_w, sp.fc2_w,
+        sp.fc1_w,
+        sp.fc2_w,
     };
-    const ggml_tensor* first_w = sp.ada_w ? sp.ada_w : (sp.w_qkv ? sp.w_qkv : sp.w_q);
-    ggml_backend_buffer_t w_owner = first_w ? first_w->buffer : nullptr;
     uint64_t w_key = hash_mix(0xCF6D1701ULL, (static_cast<uint64_t>(H) << 32) | FFN);
-    for (const ggml_tensor* wt : w_list) {
-        if (!wt) { w_key = hash_mix(w_key, 0ULL); continue; }
-        const ggml_tensor* wb = wt;
-        while (wb->view_src) wb = wb->view_src;
-        w_key = hash_mix(w_key, reinterpret_cast<uintptr_t>(wt->data) ^
-                                    (reinterpret_cast<uintptr_t>(wb->buffer) * 0x9e3779b97f4a7c15ULL));
-    }
-    auto w_slab = st.get_or_pack_bf16_slab(*rt, w_key, w_owner, static_cast<size_t>(w_cursor), mmap,
+    w_key = hash_mix(w_key, (static_cast<uint64_t>(N_ada) << 32) | (static_cast<uint64_t>(sp.conv_k) << 8) |
+                            (sp.has_conv ? 1ULL : 0ULL) | (has_fused_qkv ? 2ULL : 0ULL) |
+                            (has_precomp_ada ? 4ULL : 0ULL));
+    auto w_slab = st.get_or_pack_bf16_slab(*rt, w_key, w_list, static_cast<size_t>(w_cursor), mmap,
         [&](uint16_t* dst) {
             if (!has_precomp_ada) {
                 SdRuntimeState::pack_linear_bf16_into(sp.ada_w, N_ada, H, mmap, dst + woff_ada / 2u);
@@ -4282,29 +4266,31 @@ bool SegmentRun::fused_cfg_dit_block() {
         return slab;
     };
 
-    const ggml_tensor* static_ts[] = {
-        sp.ada_b, sp.norm1_w, sp.norm1_b, sp.b_qkv, sp.b_q, sp.b_k, sp.b_v,
-        sp.q_norm_w, sp.q_norm_b, sp.k_norm_w, sp.k_norm_b, sp.b_proj,
-        sp.has_conv ? sp.norm3_w : nullptr, sp.has_conv ? sp.norm3_b : nullptr,
-        sp.has_conv ? sp.conv1_b : nullptr, sp.has_conv ? sp.conv_norm_w : nullptr,
-        sp.has_conv ? sp.conv_norm_b : nullptr, sp.has_conv ? sp.conv2_b : nullptr,
-        sp.norm2_w, sp.norm2_b, sp.fc1_b, sp.fc2_b,
+    const std::vector<const ggml_tensor*> static_ts = {
+        sp.ada_b, sp.norm1_w, (!sp.norm1_rms ? sp.norm1_b : nullptr),
+        has_fused_qkv ? sp.b_qkv : nullptr,
+        has_fused_qkv ? nullptr : sp.b_q,
+        has_fused_qkv ? nullptr : sp.b_k,
+        has_fused_qkv ? nullptr : sp.b_v,
+        sp.has_qk_norm ? sp.q_norm_w : nullptr,
+        (sp.has_qk_norm && !sp.qk_norm_rms) ? sp.q_norm_b : nullptr,
+        sp.has_qk_norm ? sp.k_norm_w : nullptr,
+        (sp.has_qk_norm && !sp.qk_norm_rms) ? sp.k_norm_b : nullptr,
+        sp.b_proj,
+        sp.has_conv ? sp.norm3_w : nullptr,
+        (sp.has_conv && !sp.norm3_rms) ? sp.norm3_b : nullptr,
+        sp.has_conv ? sp.conv1_b : nullptr,
+        sp.has_conv ? sp.conv_norm_w : nullptr,
+        (sp.has_conv && !sp.conv_norm_rms) ? sp.conv_norm_b : nullptr,
+        sp.has_conv ? sp.conv2_b : nullptr,
+        sp.norm2_w, (!sp.norm2_rms ? sp.norm2_b : nullptr),
+        sp.fc1_b, sp.fc2_b,
     };
-    bool all_static = is_static_weight_tensor(first_w);
     uint64_t aux_key = hash_mix(0xCF6D1702ULL, (static_cast<uint64_t>(S_kv) << 32) | H);
     aux_key = hash_mix(aux_key, (static_cast<uint64_t>(sp_attn.b_kv) << 16) | tail_valid);
-    for (const ggml_tensor* t : static_ts) {
-        if (!t) { aux_key = hash_mix(aux_key, 0ULL); continue; }
-        if (!is_static_weight_tensor(t)) all_static = false;
-        const ggml_tensor* base = t;
-        while (base->view_src) base = base->view_src;
-        if (all_static && w_owner && base->buffer != w_owner) all_static = false;
-        aux_key = hash_mix(aux_key, reinterpret_cast<uintptr_t>(t->data) ^
-                                        (reinterpret_cast<uintptr_t>(base->buffer) * 0x9e3779b97f4a7c15ULL));
-    }
+    aux_key = hash_mix(aux_key, (static_cast<uint64_t>(FFN) << 32) | N_ada);
     uint64_t aux_dev_addr = 0;
-    if (!all_static ||
-        !st.get_or_stage_static_f32_vec(*rt, aux_key, w_owner, build_aux_slab, mmap, aux_dev_addr)) {
+    if (!st.get_or_stage_static_f32_slab(*rt, aux_key, static_ts, build_aux_slab, mmap, aux_dev_addr)) {
         auto slab = build_aux_slab();
         const uint64_t ab = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), ab, slab.data(), slab.size(), mmap);
@@ -4876,16 +4862,11 @@ bool SegmentRun::fused_post_ln_encoder_block() {
     const uint64_t woff_fc1  = alloc_w(static_cast<size_t>(FFN) * H);
     const uint64_t woff_fc2  = alloc_w(static_cast<size_t>(H) * FFN);
 
-    const ggml_tensor* w_list[] = {sp.w_q, sp.w_k, sp.w_v, sp.w_proj, sp.fc1_w, sp.fc2_w};
-    ggml_backend_buffer_t w_owner = sp.w_q->buffer;
-    uint64_t w_key = hash_mix(0x90571E01ULL, (static_cast<uint64_t>(H) << 32) | FFN);
-    for (const ggml_tensor* wt : w_list) {
-        const ggml_tensor* wb = wt;
-        while (wb->view_src) wb = wb->view_src;
-        w_key = hash_mix(w_key, reinterpret_cast<uintptr_t>(wt->data) ^
-                                    (reinterpret_cast<uintptr_t>(wb->buffer) * 0x9e3779b97f4a7c15ULL));
-    }
-    auto w_slab = st.get_or_pack_bf16_slab(*rt, w_key, w_owner, static_cast<size_t>(w_cursor), mmap,
+    const std::vector<const ggml_tensor*> w_list = {
+        sp.w_q, sp.w_k, sp.w_v, sp.w_proj, sp.fc1_w, sp.fc2_w,
+    };
+    const uint64_t w_key = hash_mix(0x90571E01ULL, (static_cast<uint64_t>(H) << 32) | FFN);
+    auto w_slab = st.get_or_pack_bf16_slab(*rt, w_key, w_list, static_cast<size_t>(w_cursor), mmap,
         [&](uint16_t* dst) {
             SdRuntimeState::pack_linear_bf16_into(sp.w_q,    H,   H,   mmap, dst + woff_q    / 2u);
             SdRuntimeState::pack_linear_bf16_into(sp.w_k,    H,   H,   mmap, dst + woff_k    / 2u);
@@ -4997,25 +4978,17 @@ bool SegmentRun::fused_post_ln_encoder_block() {
         return slab;
     };
 
-    const ggml_tensor* static_ts[] = {
-        sp.b_q, sp.b_k, sp.b_v, sp.b_proj, sp.norm1_w, sp.norm1_b,
-        sp.fc1_b, sp.fc2_b, sp.norm2_w, sp.norm2_b,
+    const std::vector<const ggml_tensor*> static_ts = {
+        sp.b_q, sp.b_k, sp.b_v, sp.b_proj,
+        sp.norm1_w, (!sp.norm1_rms ? sp.norm1_b : nullptr),
+        sp.fc1_b, sp.fc2_b,
+        sp.norm2_w, (!sp.norm2_rms ? sp.norm2_b : nullptr),
     };
-    bool all_static = is_static_weight_tensor(sp.w_q);
     uint64_t aux_key = hash_mix(0x90571E02ULL, (static_cast<uint64_t>(T) << 32) | H);
     aux_key = hash_mix(aux_key, (static_cast<uint64_t>(sp_attn.b_kv) << 16) | tail_valid);
-    for (const ggml_tensor* t : static_ts) {
-        if (!t) { aux_key = hash_mix(aux_key, 0ULL); continue; }
-        if (!is_static_weight_tensor(t)) all_static = false;
-        const ggml_tensor* base = t;
-        while (base->view_src) base = base->view_src;
-        if (all_static && w_owner && base->buffer != w_owner) all_static = false;
-        aux_key = hash_mix(aux_key, reinterpret_cast<uintptr_t>(t->data) ^
-                                        (reinterpret_cast<uintptr_t>(base->buffer) * 0x9e3779b97f4a7c15ULL));
-    }
+    aux_key = hash_mix(aux_key, FFN);
     uint64_t aux_dev_addr = 0;
-    if (!all_static ||
-        !st.get_or_stage_static_f32_vec(*rt, aux_key, w_owner, build_aux_slab, mmap, aux_dev_addr)) {
+    if (!st.get_or_stage_static_f32_slab(*rt, aux_key, static_ts, build_aux_slab, mmap, aux_dev_addr)) {
         auto slab = build_aux_slab();
         const uint64_t ab = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), ab, slab.data(), slab.size(), mmap);
@@ -5205,7 +5178,13 @@ bool SegmentRun::fused_adaln_mlp_stack() {
     const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.input));
     const uint32_t H = static_cast<uint32_t>(seg.input->ne[0]);
     const size_t K_layers = sp.layers.size();
-    if (M == 0 || H == 0 || (H % 16u) != 0 || !sp.cond_in) return false;
+    if (M == 0 || H == 0 || (H % 16u) != 0 || !sp.cond_in ||
+        seg.output->ne[0] != static_cast<int64_t>(H) ||
+        static_cast<uint32_t>(ggml_nrows(seg.output)) != M ||
+        sp.cond_in->ne[0] != static_cast<int64_t>(H) ||
+        static_cast<uint32_t>(ggml_nrows(sp.cond_in)) != M) {
+        return false;
+    }
 
     // 1. Pack ALL K_layers BF16 weights (W_ada, W_fc1, W_fc2) into ONE cached slab on kTagSdWeight!
     struct LayerWOff { uint64_t ada = 0, fc1 = 0, fc2 = 0; uint32_t ffn = 0; };
@@ -5216,26 +5195,34 @@ bool SegmentRun::fused_adaln_mlp_stack() {
         w_cursor += align_up_sz(elems * sizeof(uint16_t), 256u);
         return off;
     };
-    ggml_backend_buffer_t w_owner = sp.layers[0].ada_w->buffer;
     uint64_t w_key = hash_mix(0xAD41A001ULL, (static_cast<uint64_t>(K_layers) << 32) | H);
+    std::vector<const ggml_tensor*> w_tensors;
+    w_tensors.reserve(K_layers * 3u);
     uint32_t max_ffn = 0;
     for (size_t l = 0; l < K_layers; ++l) {
         const auto& ly = sp.layers[l];
+        if (!ly.ada_w || !ly.fc1_w || !ly.fc2_w ||
+            ly.shift_idx >= 3u || ly.scale_idx >= 3u || ly.gate_idx >= 3u) {
+            return false;
+        }
         const uint32_t FFN = static_cast<uint32_t>(ly.fc1_w->ne[1]);
-        if (FFN == 0 || (FFN % 16u) != 0) return false;
+        if (FFN == 0 || (FFN % 16u) != 0 ||
+            ly.ada_w->ne[0] != static_cast<int64_t>(H) || ly.ada_w->ne[1] != static_cast<int64_t>(3u * H) ||
+            ly.fc1_w->ne[0] != static_cast<int64_t>(H) ||
+            ly.fc2_w->ne[0] != static_cast<int64_t>(FFN) || ly.fc2_w->ne[1] != static_cast<int64_t>(H)) {
+            return false;
+        }
         max_ffn = std::max(max_ffn, FFN);
         woffs[l].ffn = FFN;
         woffs[l].ada = alloc_w(static_cast<size_t>(3u * H) * H);
         woffs[l].fc1 = alloc_w(static_cast<size_t>(FFN) * H);
         woffs[l].fc2 = alloc_w(static_cast<size_t>(H) * FFN);
-        for (const ggml_tensor* wt : {ly.ada_w, ly.fc1_w, ly.fc2_w}) {
-            const ggml_tensor* wb = wt;
-            while (wb->view_src) wb = wb->view_src;
-            w_key = hash_mix(w_key, reinterpret_cast<uintptr_t>(wt->data) ^
-                                        (reinterpret_cast<uintptr_t>(wb->buffer) * 0x9e3779b97f4a7c15ULL));
-        }
+        w_key = hash_mix(w_key, static_cast<uint64_t>(FFN));
+        w_tensors.push_back(ly.ada_w);
+        w_tensors.push_back(ly.fc1_w);
+        w_tensors.push_back(ly.fc2_w);
     }
-    auto w_slab = st.get_or_pack_bf16_slab(*rt, w_key, w_owner, static_cast<size_t>(w_cursor), mmap,
+    auto w_slab = st.get_or_pack_bf16_slab(*rt, w_key, w_tensors, static_cast<size_t>(w_cursor), mmap,
         [&](uint16_t* dst) {
             for (size_t l = 0; l < K_layers; ++l) {
                 const auto& ly = sp.layers[l];
@@ -5280,8 +5267,9 @@ bool SegmentRun::fused_adaln_mlp_stack() {
         aux_cursor += align_up_sz(elems * sizeof(float), 256u);
         return off;
     };
-    bool all_static = is_static_weight_tensor(sp.layers[0].ada_w);
     uint64_t aux_key = hash_mix(0xAD41A002ULL, (static_cast<uint64_t>(K_layers) << 32) | H);
+    std::vector<const ggml_tensor*> aux_tensors;
+    aux_tensors.reserve(K_layers * 5u);
     for (size_t l = 0; l < K_layers; ++l) {
         const auto& ly = sp.layers[l];
         aoffs[l].b_ada = alloc_aux_slot(ly.ada_b != nullptr, 3u * H);
@@ -5289,15 +5277,12 @@ bool SegmentRun::fused_adaln_mlp_stack() {
         aoffs[l].nb    = alloc_aux_slot(!ly.norm_rms && ly.norm_b != nullptr, H);
         aoffs[l].b_fc1 = alloc_aux_slot(ly.fc1_b != nullptr, woffs[l].ffn);
         aoffs[l].b_fc2 = alloc_aux_slot(ly.fc2_b != nullptr, H);
-        for (const ggml_tensor* t : {ly.ada_b, ly.norm_w, ly.norm_b, ly.fc1_b, ly.fc2_b}) {
-            if (!t) { aux_key = hash_mix(aux_key, 0ULL); continue; }
-            if (!is_static_weight_tensor(t)) all_static = false;
-            const ggml_tensor* base = t;
-            while (base->view_src) base = base->view_src;
-            if (all_static && w_owner && base->buffer != w_owner) all_static = false;
-            aux_key = hash_mix(aux_key, reinterpret_cast<uintptr_t>(t->data) ^
-                                            (reinterpret_cast<uintptr_t>(base->buffer) * 0x9e3779b97f4a7c15ULL));
-        }
+        aux_key = hash_mix(aux_key, static_cast<uint64_t>(woffs[l].ffn));
+        aux_tensors.push_back(ly.ada_b);
+        aux_tensors.push_back(ly.norm_w);
+        aux_tensors.push_back(!ly.norm_rms ? ly.norm_b : nullptr);
+        aux_tensors.push_back(ly.fc1_b);
+        aux_tensors.push_back(ly.fc2_b);
     }
     auto build_aux_slab = [&]() -> std::vector<float> {
         std::vector<float> slab(static_cast<size_t>(std::max<uint64_t>(aux_cursor, 256u) / sizeof(float)), 0.0f);
@@ -5317,8 +5302,7 @@ bool SegmentRun::fused_adaln_mlp_stack() {
         return slab;
     };
     uint64_t aux_dev_addr = 0;
-    if (!all_static ||
-        !st.get_or_stage_static_f32_vec(*rt, aux_key, w_owner, build_aux_slab, mmap, aux_dev_addr)) {
+    if (!st.get_or_stage_static_f32_slab(*rt, aux_key, aux_tensors, build_aux_slab, mmap, aux_dev_addr)) {
         auto slab = build_aux_slab();
         const uint64_t ab = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), ab, slab.data(), slab.size(), mmap);
@@ -5379,6 +5363,7 @@ bool SegmentRun::fused_adaln_mlp_stack() {
                 ac.has_scale = true; ac.has_shift = true;
                 ac.per_token_mod = (M > 1u);
                 ac.mod_is_fp32 = false;
+                ac.mod_row_stride = 3u * H;
                 ac.tag_input = x_in_tag; ac.offset_input = x_in_off;
                 ac.tag_output = kTagSdScratch; ac.offset_output = off_mod;
                 ac.tag_weight = kTagSdAux; ac.offset_weight = aoffs[l].nw;
@@ -5423,6 +5408,7 @@ bool SegmentRun::fused_adaln_mlp_stack() {
                 gr.M = M; gr.hidden = H;
                 gr.per_token_gate = (M > 1u);
                 gr.gate_is_fp32 = false;
+                gr.gate_row_stride = 3u * H;
                 gr.apply_tanh = false;
                 gr.tag_residual = x_in_tag; gr.offset_residual = x_in_off;
                 gr.tag_x = kTagSdScratch; gr.offset_x = off_mod;
@@ -5508,21 +5494,14 @@ bool SegmentRun::fused_norm_mlp_res() {
             put(has_b2, off_b2, seg.bias2, H);
             return s;
         };
-        const ggml_tensor* ts[] = { has_nw ? seg.norm_w : nullptr, has_nb ? seg.norm_b : nullptr,
-                                    has_b1 ? seg.bias : nullptr, has_b2 ? seg.bias2 : nullptr };
-        bool all_st = is_static_weight_tensor(seg.weight);
-        ggml_backend_buffer_t obuf = all_st ? seg.weight->buffer : nullptr;
-        uint64_t akey = hash_mix(0x4E4D4C50ULL, (static_cast<uint64_t>(H) << 32) | FFN);
-        for (const ggml_tensor* t : ts) {
-            if (!t) { akey = hash_mix(akey, 0ULL); continue; }
-            if (!is_static_weight_tensor(t)) all_st = false;
-            const ggml_tensor* base = t;
-            while (base->view_src) base = base->view_src;
-            if (all_st && obuf && base->buffer != obuf) all_st = false;
-            akey = hash_mix(akey, reinterpret_cast<uintptr_t>(t->data) ^
-                                      (reinterpret_cast<uintptr_t>(base->buffer) * 0x9e3779b97f4a7c15ULL));
-        }
-        if (!all_st || !st.get_or_stage_static_f32_vec(*rt, akey, obuf, build_aux, mmap, aux_dev_addr)) {
+        const std::vector<const ggml_tensor*> ts = {
+            has_nw ? seg.norm_w : nullptr,
+            has_nb ? seg.norm_b : nullptr,
+            has_b1 ? seg.bias : nullptr,
+            has_b2 ? seg.bias2 : nullptr,
+        };
+        const uint64_t akey = hash_mix(0x4E4D4C50ULL, (static_cast<uint64_t>(H) << 32) | FFN);
+        if (!st.get_or_stage_static_f32_slab(*rt, akey, ts, build_aux, mmap, aux_dev_addr)) {
             auto s = build_aux();
             const uint64_t ab = pool.alloc_aux(s.size() * sizeof(float));
             upload_f32_to_ion(pool.aux_ion(), ab, s.data(), s.size(), mmap);
@@ -5660,19 +5639,22 @@ bool SegmentRun::relpos_self_attn() {
         off_pb_u = 0;
         off_pb_v = align_up_sz(static_cast<size_t>(H) * sizeof(float), 256u);
         const size_t pb_elems = (off_pb_v + align_up_sz(static_cast<size_t>(H) * sizeof(float), 256u)) / sizeof(float);
-        uint64_t pb_key = hash_mix(0x52504249415301ULL, reinterpret_cast<uintptr_t>(seg.attn_pos_u->data));
-        pb_key = hash_mix(pb_key, reinterpret_cast<uintptr_t>(seg.attn_pos_v->data));
-        if (!st.get_or_stage_static_f32_vec(*rt, pb_key, seg.attn_pos_u->buffer,
-                [&]() -> std::vector<float> {
-                    std::vector<float> buf(pb_elems, 0.0f);
-                    auto bu = fetch_tensor_as_f32_flat(seg.attn_pos_u);
-                    auto bv = fetch_tensor_as_f32_flat(seg.attn_pos_v);
-                    std::memcpy(buf.data(), bu.data(), std::min(bu.size(), static_cast<size_t>(H)) * sizeof(float));
-                    std::memcpy(buf.data() + off_pb_v / sizeof(float), bv.data(),
-                                std::min(bv.size(), static_cast<size_t>(H)) * sizeof(float));
-                    return buf;
-                }, mmap, pb_dev_addr)) {
-            return false;
+        auto build_pb = [&]() -> std::vector<float> {
+            std::vector<float> buf(pb_elems, 0.0f);
+            auto bu = fetch_tensor_as_f32_flat(seg.attn_pos_u);
+            auto bv = fetch_tensor_as_f32_flat(seg.attn_pos_v);
+            std::memcpy(buf.data(), bu.data(), std::min(bu.size(), static_cast<size_t>(H)) * sizeof(float));
+            std::memcpy(buf.data() + off_pb_v / sizeof(float), bv.data(),
+                        std::min(bv.size(), static_cast<size_t>(H)) * sizeof(float));
+            return buf;
+        };
+        const std::vector<const ggml_tensor*> pb_ts = {seg.attn_pos_u, seg.attn_pos_v};
+        const uint64_t pb_key = hash_mix(0x52504249415301ULL, static_cast<uint64_t>(H));
+        if (!st.get_or_stage_static_f32_slab(*rt, pb_key, pb_ts, build_pb, mmap, pb_dev_addr)) {
+            auto buf = build_pb();
+            const uint64_t ab = pool.alloc_aux(buf.size() * sizeof(float));
+            upload_f32_to_ion(pool.aux_ion(), ab, buf.data(), buf.size(), mmap);
+            pb_dev_addr = pool.aux_ion().device_addr() + ab;
         }
     }
 

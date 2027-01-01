@@ -68,8 +68,11 @@ uint64_t tensor_static_key(const ggml_tensor* t) noexcept {
     k = hash_mix(k, reinterpret_cast<uintptr_t>(buf));
     k = hash_mix(k, sd_buffer_version_key(buf));
     k = hash_mix(k, total_view_offset(t));
-    k = hash_mix(k, static_cast<uint64_t>(ggml_nelements(t)));
-    k = hash_mix(k, static_cast<uint64_t>(t->type));
+    k = hash_mix(k, static_cast<uint64_t>(t->type) | (static_cast<uint64_t>(t->op) << 16));
+    for (int d = 0; d < 4; ++d) {
+        k = hash_mix(k, static_cast<uint64_t>(t->ne[d]));
+        k = hash_mix(k, static_cast<uint64_t>(t->nb[d]));
+    }
     return k;
 }
 
@@ -103,7 +106,7 @@ void SdRuntimeState::evict_weights_for_buffer(ggml_backend_buffer_t buf) {
     if (!buf) return;
     if (!weight_cache.empty()) {
         for (auto it = weight_cache.begin(); it != weight_cache.end(); ) {
-            if (it->second.owner_buf == buf) {
+            if (it->second.has_owner(buf)) {
                 weight_cache_bytes = (weight_cache_bytes >= it->second.bytes)
                                          ? (weight_cache_bytes - it->second.bytes)
                                          : 0ULL;
@@ -169,11 +172,22 @@ void SdRuntimeState::evict_weights_for_budget(uint64_t incoming_bytes, uint64_t 
 
 void SdRuntimeState::insert_cached_weight(uint64_t key, std::shared_ptr<IonBuffer> ion, uint64_t arena_off,
                                           ggml_backend_buffer_t owner_buf, uint32_t oc_pad, uint32_t k_pad,
-                                          uint64_t bytes, uint64_t max_budget_bytes) {
+                                          uint64_t bytes, uint64_t max_budget_bytes,
+                                          std::vector<ggml_backend_buffer_t> extra_owners) {
     std::lock_guard<std::mutex> lock(weight_mutex);
     evict_weights_for_budget(bytes, max_budget_bytes);
-    weight_cache.emplace(key, CachedWeight{std::move(ion), arena_off, owner_buf, oc_pad, k_pad, bytes});
-    weight_lru.push_back(key);
+    auto existing = weight_cache.find(key);
+    if (existing != weight_cache.end()) {
+        weight_cache_bytes = (weight_cache_bytes >= existing->second.bytes)
+                                 ? (weight_cache_bytes - existing->second.bytes)
+                                 : 0ULL;
+        existing->second = CachedWeight{std::move(ion), arena_off, owner_buf, oc_pad, k_pad, bytes,
+                                        std::move(extra_owners)};
+    } else {
+        weight_cache.emplace(key, CachedWeight{std::move(ion), arena_off, owner_buf, oc_pad, k_pad, bytes,
+                                               std::move(extra_owners)});
+        weight_lru.push_back(key);
+    }
     weight_cache_bytes += bytes;
 }
 
@@ -372,7 +386,7 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_conv_weight(BareRuntime
         prof.weight_pack_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
-    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_pad, out_k_pad, aligned};
+    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_pad, out_k_pad, aligned, {}};
 }
 
 SdRuntimeState::CachedWeight
@@ -486,7 +500,7 @@ SdRuntimeState::get_or_pack_conv3d_weight(BareRuntime& rt, const ggml_tensor* w,
         prof.weight_pack_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
-    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_pad, out_k_pad, aligned};
+    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_pad, out_k_pad, aligned, {}};
 }
 
 SdRuntimeState::CachedWeight
@@ -597,7 +611,7 @@ SdRuntimeState::get_or_pack_conv_transpose_1d_weight(BareRuntime& rt, const ggml
         prof.weight_pack_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
-    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_total_pad, out_k_pad, aligned};
+    return CachedWeight{std::move(ion), arena_off, w_buf, out_oc_total_pad, out_k_pad, aligned, {}};
 }
 
 SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w,
@@ -745,7 +759,7 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_linear_bf16(BareRuntime
         prof.weight_pack_ns += static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
-    return CachedWeight{std::move(ion), arena_off, w_buf, out_n_pad, out_k_pad, aligned};
+    return CachedWeight{std::move(ion), arena_off, w_buf, out_n_pad, out_k_pad, aligned, {}};
 }
 
 SdRuntimeState::LinearBf16Binding SdRuntimeState::bind_or_pack_linear_bf16(
@@ -945,6 +959,46 @@ void SdRuntimeState::register_static_f32_owner(ggml_backend_buffer_t buf) {
     if (std::find(static_f32_owners.begin(), static_f32_owners.end(), buf) == static_f32_owners.end()) {
         static_f32_owners.push_back(buf);
     }
+}
+
+bool SdRuntimeState::get_or_stage_static_f32_slab(BareRuntime& rt, uint64_t domain_key,
+                                                  const std::vector<const ggml_tensor*>& tensors,
+                                                  const std::function<std::vector<float>()>& build_fn,
+                                                  bool mmap, uint64_t& out_dev_addr) {
+    std::vector<ggml_backend_buffer_t> owners;
+    owners.reserve(tensors.size());
+    uint64_t key = domain_key;
+    for (size_t i = 0; i < tensors.size(); ++i) {
+        const ggml_tensor* t = tensors[i];
+        if (!t) {
+            key = hash_mix(key, 0xA5A5A5A500000000ULL | static_cast<uint64_t>(i));
+            continue;
+        }
+        if (!is_static_weight_tensor(t)) return false;
+        const ggml_tensor* base = root_base_tensor(t);
+        ggml_backend_buffer_t buf = base ? base->buffer : nullptr;
+        if (!buf) return false;
+        if (std::find(owners.begin(), owners.end(), buf) == owners.end()) {
+            owners.push_back(buf);
+        }
+        key = hash_mix(key, tensor_static_key(t));
+    }
+    std::lock_guard<std::mutex> lock(weight_mutex);
+    auto it = static_f32_cache.find(key);
+    if (it != static_f32_cache.end()) {
+        out_dev_addr = static_f32_ion.device_addr() + it->second;
+        return true;
+    }
+    auto v = build_fn();
+    if (v.empty()) return false;
+    const uint64_t off = alloc_static_f32(rt, v.size() * sizeof(float), mmap);
+    upload_f32_to_ion(static_f32_ion, off, v.data(), v.size(), mmap);
+    static_f32_cache.emplace(key, off);
+    for (ggml_backend_buffer_t ob : owners) {
+        register_static_f32_owner(ob);
+    }
+    out_dev_addr = static_f32_ion.device_addr() + off;
+    return true;
 }
 
 bool SdRuntimeState::get_or_stage_static_f32_vec(BareRuntime& rt, uint64_t key,
@@ -1242,14 +1296,38 @@ void SdRuntimeState::pack_conv1d_bf16_into(const ggml_tensor* w, uint32_t IC, ui
 }
 
 SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_bf16_slab(
-    BareRuntime& rt, uint64_t key, ggml_backend_buffer_t owner_buf, size_t total_bytes, bool mmap,
-    const std::function<void(uint16_t*)>& fill_fn) {
-    const bool cacheable = owner_buf != nullptr &&
-                           (owner_buf->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-                            (owner_buf->usage == GGML_BACKEND_BUFFER_USAGE_ANY &&
-                             !ggml_backend_buffer_is_host(owner_buf)));
+    BareRuntime& rt, uint64_t domain_key, const std::vector<const ggml_tensor*>& weight_tensors,
+    size_t total_bytes, bool mmap, const std::function<void(uint16_t*)>& fill_fn) {
+    bool cacheable = !weight_tensors.empty();
+    bool has_any_tensor = false;
+    std::vector<ggml_backend_buffer_t> owners;
+    owners.reserve(weight_tensors.size());
+    uint64_t key = hash_mix(domain_key, static_cast<uint64_t>(total_bytes));
+    for (size_t i = 0; i < weight_tensors.size(); ++i) {
+        const ggml_tensor* wt = weight_tensors[i];
+        if (!wt) {
+            key = hash_mix(key, 0x5A5A5A5A00000000ULL | static_cast<uint64_t>(i));
+            continue;
+        }
+        has_any_tensor = true;
+        if (!is_static_weight_tensor(wt)) {
+            cacheable = false;
+            continue;
+        }
+        const ggml_tensor* wb = root_base_tensor(wt);
+        ggml_backend_buffer_t buf = wb ? wb->buffer : nullptr;
+        if (!buf) {
+            cacheable = false;
+            continue;
+        }
+        if (std::find(owners.begin(), owners.end(), buf) == owners.end()) {
+            owners.push_back(buf);
+        }
+        key = hash_mix(key, tensor_static_key(wt));
+    }
+    if (!has_any_tensor || owners.empty()) cacheable = false;
+
     if (cacheable) {
-        key = hash_mix(key, sd_buffer_version_key(owner_buf));
         if (auto hit = find_cached_weight(key); hit.ion && hit.bytes >= total_bytes) {
             stats.weight_cache_hits++;
             return hit;
@@ -1262,8 +1340,27 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_bf16_slab(
     if (rt.query_ion_memory(free_b, total_b) && total_b >= (24ULL << 30)) max_budget = 8ULL << 30;
     std::shared_ptr<IonBuffer> ion;
     uint64_t arena_off = 0ULL;
+    ggml_backend_buffer_t primary_owner = cacheable ? owners[0] : nullptr;
+    std::vector<ggml_backend_buffer_t> extra_owners;
+    uint64_t tracked_bytes = static_cast<uint64_t>(total_bytes);
     if (cacheable) {
-        std::tie(ion, arena_off) = alloc_weight_slice(rt, owner_buf, total_bytes, mmap, max_budget);
+        if (owners.size() == 1u) {
+            std::tie(ion, arena_off) = alloc_weight_slice(rt, primary_owner, total_bytes, mmap, max_budget);
+        } else {
+            // Multi-owner slab: back with a dedicated ION allocation so eviction from any
+            // contributing buffer releases ION immediately without stranding slices in another
+            // buffer's bump arena.
+            const size_t alloc_sz = align_up_sz(std::max<size_t>(total_bytes, 256u), 4096u);
+            {
+                std::lock_guard<std::mutex> lock(weight_mutex);
+                evict_weights_for_budget(alloc_sz, max_budget);
+            }
+            ion = std::make_shared<IonBuffer>(rt.alloc_ion(alloc_sz));
+            if (mmap) ion->map();
+            arena_off = 0ULL;
+            tracked_bytes = static_cast<uint64_t>(alloc_sz);
+            extra_owners.assign(owners.begin() + 1, owners.end());
+        }
     } else {
         ion = alloc_transient_weight(rt, total_bytes, mmap);
     }
@@ -1283,9 +1380,9 @@ SdRuntimeState::CachedWeight SdRuntimeState::get_or_pack_bf16_slab(
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
     }
     if (cacheable) {
-        insert_cached_weight(key, ion, arena_off, owner_buf, 0u, 0u, total_bytes, max_budget);
+        insert_cached_weight(key, ion, arena_off, primary_owner, 0u, 0u, tracked_bytes, max_budget, extra_owners);
     }
-    return CachedWeight{ion, arena_off, owner_buf, 0u, 0u, total_bytes};
+    return CachedWeight{ion, arena_off, primary_owner, 0u, 0u, tracked_bytes, std::move(extra_owners)};
 }
 
 std::shared_ptr<IonBuffer> SdRuntimeState::get_or_alloc_kv_mirror(BareRuntime& rt, const ggml_tensor* base_t,

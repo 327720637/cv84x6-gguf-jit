@@ -9,16 +9,21 @@ MARKER = "[cv84x6-ggml-stats]"
 COUNTS = ("graphs", "llm_fused", "mtp_fused", "vit_fused", "fallback",
           "host_mock_matched", "cpu_fallback_ops", "multi_fullnet")
 
+MIB_BYTES = 1024 * 1024
+EXEMPT_AVAIL_BYTES = 64 * MIB_BYTES
+
 INIT_RE = re.compile(
     r"\[cv84x6-ggml\]\s+initialized BareRuntime\s+dev=([0-9]+)\b.*?\bheaps=([0-9]+)\s+heap_mask=0x([0-9A-Fa-f]+)"
 )
 HEAP_AVAIL_RE = re.compile(
     r"\[cv84x6-ggml\]\s+ION heap\s+([0-9]+):\s+avail=([0-9]+(?:\.[0-9]+)?)\s+MiB\s*/\s*total=([0-9]+(?:\.[0-9]+)?)\s+MiB"
+    r"(?:.*?\bavail_bytes=([0-9]+)\b)?"
 )
 POISON_RE = re.compile(
     r"poisoned and released\s+([0-9]+(?:\.[0-9]+)?)\s+MiB\s+ION"
     r"\s+on\s+dev=([0-9]+)\s+heap=([0-9]+)"
-    r"\s+with\s+(0x[0-9A-Fa-f]+)(?:\s|$)"
+    r"\s+with\s+(0x[0-9A-Fa-f]+)"
+    r"(?:(?:\s+poison_bytes=([0-9]+))?(?:\s+avail_bytes=([0-9]+))?)?(?:\s|$)"
 )
 
 
@@ -61,10 +66,13 @@ def check_poison(expected_mib, lines):
     exp = float(expected_mib)
     if not (math.isfinite(exp) and exp > 0.0):
         raise ValueError(f"invalid expected poison MiB: {expected_mib}")
+    expected_bytes = int(math.ceil(exp * MIB_BYTES))
+    max_allowed_bytes = expected_bytes + int(0.15 * MIB_BYTES)
 
     current_dev = 0
     mask_heaps = {}
     avail_heaps = {}
+    avail_bytes_by_dev = {}
     poisoned = []
     poisoned_by_dev = {}
 
@@ -81,6 +89,8 @@ def check_poison(expected_mib, lines):
             hid = int(m_hp.group(1))
             avail = float(m_hp.group(2))
             avail_heaps.setdefault(current_dev, {})[hid] = avail
+            if m_hp.group(4) is not None:
+                avail_bytes_by_dev.setdefault(current_dev, {})[hid] = int(m_hp.group(4))
             continue
 
         if "poisoned and released" in line:
@@ -91,14 +101,43 @@ def check_poison(expected_mib, lines):
             dev_s = m_p.group(2)
             heap_s = m_p.group(3)
             pat = m_p.group(4).upper()
+            p_bytes_s = m_p.group(5)
+            a_bytes_s = m_p.group(6)
             if pat != "0X7FFF7FFF":
                 raise ValueError(f"wrong ION poison pattern at line {lineno}: {pat} (expected 0x7FFF7FFF)")
             if not math.isfinite(mib) or mib < exp:
                 raise ValueError(f"insufficient ION poison size at line {lineno}: {mib:.1f} MiB < {exp:.1f} MiB")
             if mib > exp + 0.15:
                 raise ValueError(f"mismatched ION poison size at line {lineno}: {mib:.1f} MiB != {exp:.1f} MiB")
+            if p_bytes_s is not None:
+                p_bytes = int(p_bytes_s)
+                if p_bytes < expected_bytes:
+                    raise ValueError(
+                        f"insufficient ION poison size at line {lineno}: "
+                        f"poison_bytes={p_bytes} < expected_bytes={expected_bytes}"
+                    )
+                if p_bytes > max_allowed_bytes:
+                    raise ValueError(
+                        f"mismatched ION poison size at line {lineno}: "
+                        f"poison_bytes={p_bytes} > max_allowed_bytes={max_allowed_bytes}"
+                    )
+                if abs(mib - (p_bytes / float(MIB_BYTES))) > 0.06:
+                    raise ValueError(
+                        f"inconsistent ION poison log at line {lineno}: "
+                        f"{mib:.1f} MiB vs poison_bytes={p_bytes}"
+                    )
+            else:
+                # Legacy float-only log rounded to 0.1 MiB has +/-0.05 MiB uncertainty.
+                # Reject boundary records that cannot strictly prove >= expected_bytes.
+                if (mib - 0.05) < exp:
+                    raise ValueError(
+                        f"unverified ION poison size at line {lineno}: "
+                        f"legacy {mib:.1f} MiB log without poison_bytes cannot prove >= {expected_bytes} bytes"
+                    )
             dev = int(dev_s)
             heap = int(heap_s)
+            if a_bytes_s is not None:
+                avail_bytes_by_dev.setdefault(dev, {}).setdefault(heap, int(a_bytes_s))
             poisoned.append((dev, heap, mib, pat))
             poisoned_by_dev.setdefault(dev, set()).add(heap)
 
@@ -116,15 +155,23 @@ def check_poison(expected_mib, lines):
         )
 
     # Verify every eligible heap declared by (dev, heap_mask) on every initialized device was poisoned.
-    # Never shrink mask_heaps when per-heap avail lines are missing; only exempt a heap when an
-    # explicit ION heap avail record proves avail <= 64.0 MiB (below device.cpp poisonable chunk).
+    # Never shrink mask_heaps when per-heap avail lines are missing; only exempt a heap when exact
+    # integer avail_bytes <= 64 MiB (67108864 B) — or in legacy float-only logs when avail + 0.05 < 64.0.
     for dev in sorted(mask_heaps.keys()):
-        declared = set(mask_heaps[dev]) | set(avail_heaps.get(dev, {}).keys())
+        declared = (
+            set(mask_heaps[dev])
+            | set(avail_heaps.get(dev, {}).keys())
+            | set(avail_bytes_by_dev.get(dev, {}).keys())
+        )
         dev_avail = avail_heaps.get(dev, {})
-        req_heaps = {
-            h for h in declared
-            if not (h in dev_avail and dev_avail[h] <= 64.0)
-        }
+        dev_avail_b = avail_bytes_by_dev.get(dev, {})
+        def _is_exempt(h):
+            if h in dev_avail_b:
+                return dev_avail_b[h] <= EXEMPT_AVAIL_BYTES
+            if h in dev_avail:
+                return (dev_avail[h] + 0.05) < 64.0
+            return False
+        req_heaps = {h for h in declared if not _is_exempt(h)}
         if not req_heaps:
             continue
         seen = poisoned_by_dev.get(dev, set())

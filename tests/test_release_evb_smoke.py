@@ -290,26 +290,30 @@ class SmokeTests(unittest.TestCase):
                 "--work-dir", str(work),
             )
 
-            # Real production format (initialized BareRuntime + float MiB + dev + heap, multi-heap) must pass.
+            # Real production format (initialized BareRuntime + exact integer bytes + dev + heap, multi-heap) must pass.
             valid_two_heap = (
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
-                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
-                "[cv84x6-ggml]   ION heap 1: avail=12288.0 MiB / total=12288.0 MiB\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml]   ION heap 1: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n"
             )
             for line in (
                 valid_two_heap,
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
-                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n",
                 "[cv84x6-ggml] initialized BareRuntime dev=12 mode=PCIe EP mmap=0 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
-                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=12 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=12 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n",
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
-                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml]   ION heap 1: avail=64.0 MiB / total=64.0 MiB avail_bytes=67108864 total_bytes=67108864\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n",
+                "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
                 "[cv84x6-ggml]   ION heap 1: avail=32.0 MiB / total=64.0 MiB\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n",
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n",
             ):
                 poison_line_file.write_text(line)
                 result = subprocess.run(
@@ -390,8 +394,8 @@ class SmokeTests(unittest.TestCase):
             poison_line_file = work / "poison_line.txt"
             poison_line_file.write_text(
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
-                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n"
             )
             # Create a real executable named `llama-cli` (Linux comm == "llama-cli")
             # backed by `sleep` so both pre-existing and leaked process scenarios
@@ -720,7 +724,7 @@ class SmokeTests(unittest.TestCase):
             good_cases = {
                 "text": "CV84X6 OCR TEST STATUS PASS 2026\n",
                 "table": "| ITEM | VAL | CORE |\n| --- | --- | --- |\n| NPU | 4 | 4 |\n",
-                "formula": "E = m * c^2 + A + B\n",
+                "formula": "E = m * c^2\n",
             }
             for mode, content in good_cases.items():
                 good_out = work / f"ocr_{mode}_ok.out"
@@ -1013,8 +1017,8 @@ run_sudo() {
             poison_line_file = work / "poison.txt"
             poison_line_file.write_text(
                 "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=1 heap_mask=0x1\n"
-                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB\n"
-                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF\n"
+                "[cv84x6-ggml]   ION heap 0: avail=12288.0 MiB / total=12288.0 MiB avail_bytes=12884901888 total_bytes=12884901888\n"
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=12884901888\n"
             )
             script, model, fake_bin, env = self._prepare_smoke_fixture(work, stats_line, poison_line_file)
             # Make dmesg fail (simulating dmesg_restrict=1 without privilege).
@@ -1241,6 +1245,236 @@ run_sudo() {
             else:
                 with self.assertRaises(SystemExit):
                     exec(duplex_block, ns)  # noqa: S102
+
+    def test_exact_byte_poison_single_side_ocr_full_line_formula_and_per_event_omni(self):
+        # 1. Exact integer byte ION poison checks (reject rounded 1024.0 MiB when short by 4 KiB / 32 KiB,
+        #    reject legacy float-only boundary records, and enforce exact 64 MiB avail_bytes exemption).
+        from check_ggml_stats import check_poison
+        init2 = (
+            "[cv84x6-ggml] initialized BareRuntime dev=0 mode=SoC mmap=1 "
+            "cores=[0-3] (start=0 count=4 hw_base_msg_id=0) heaps=2 heap_mask=0x3\n"
+        )
+        h0 = (
+            "[cv84x6-ggml]   ION heap 0: avail=1200.0 MiB / total=1200.0 MiB "
+            "avail_bytes=1258291200 total_bytes=1258291200\n"
+        )
+        p0 = (
+            "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=0 "
+            "with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=1258291200\n"
+        )
+        # Exact 1024 MiB on both heaps -> PASS
+        ok_both = [
+            init2, h0,
+            "[cv84x6-ggml]   ION heap 1: avail=1088.0 MiB / total=1088.0 MiB avail_bytes=1140850688 total_bytes=1140850688\n",
+            p0,
+            "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=1140850688\n",
+        ]
+        self.assertEqual(len(check_poison(1024.0, ok_both)), 2)
+
+        # Exact 64 MiB exempt heap 1 -> PASS
+        ok_exempt = [
+            init2, h0,
+            "[cv84x6-ggml]   ION heap 1: avail=64.0 MiB / total=64.0 MiB avail_bytes=67108864 total_bytes=67108864\n",
+            p0,
+        ]
+        self.assertEqual(len(check_poison(1024.0, ok_exempt)), 1)
+
+        # Short by 4096 B, 32768 B, 65536 B, forged MiB vs poison_bytes, legacy float-only boundary,
+        # legacy 64.0 MiB avail boundary, and 64 MiB + 32 KiB non-exempt heap -> ALL REJECT
+        bad_poison_logs = [
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=1088.0 MiB / total=1088.0 MiB avail_bytes=1140846592 total_bytes=1140850688\n",
+                p0,
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=1073737728 avail_bytes=1140846592\n",
+            ],
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=1088.0 MiB / total=1088.0 MiB avail_bytes=1140817920 total_bytes=1140850688\n",
+                p0,
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=1073709056 avail_bytes=1140817920\n",
+            ],
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=1087.9 MiB / total=1088.0 MiB avail_bytes=1140785152 total_bytes=1140850688\n",
+                p0,
+                "[cv84x6-ggml] poisoned and released 1023.9 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=1073676288 avail_bytes=1140785152\n",
+            ],
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=1088.0 MiB / total=1088.0 MiB avail_bytes=1140850688 total_bytes=1140850688\n",
+                p0,
+                "[cv84x6-ggml] poisoned and released 1023.9 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=1073741824 avail_bytes=1140850688\n",
+            ],
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=1088.0 MiB / total=1088.0 MiB\n",
+                p0,
+                "[cv84x6-ggml] poisoned and released 1024.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF\n",
+            ],
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=64.0 MiB / total=64.0 MiB\n",
+                p0,
+            ],
+            [
+                init2, h0,
+                "[cv84x6-ggml]   ION heap 1: avail=64.0 MiB / total=65.0 MiB avail_bytes=67141632 total_bytes=68157440\n",
+                p0,
+                "[cv84x6-ggml] poisoned and released 0.0 MiB ION on dev=0 heap=1 with 0x7FFF7FFF poison_bytes=32768 avail_bytes=67141632\n",
+            ],
+        ]
+        for bad_log in bad_poison_logs:
+            with self.assertRaises(ValueError, msg=f"expected rejection for {bad_log}"):
+                check_poison(1024.0, bad_log)
+
+        # 2. Single-sided explicit OCR discovery: anchors to same directory without cross-directory mixing,
+        #    rejects missing/ambiguous partner, and preserves exclusivity against other roles.
+        src = SMOKE.read_text(encoding="utf-8")
+        fn = src[src.index("auto_discover_models() {"):src.index("# Dry-Run Mode (Hardware-Free CI")]
+        names = "MODEL_LLM MODEL_EMBED MODEL_RERANK MODEL_OCR MMPROJ_OCR MODEL_WHISPER MODEL_SD MODEL_OMNI_DIR".split()
+        probe = 'set -euo pipefail\nfail(){ echo "$*" >&2; exit 1; }\n' + fn + "\nauto_discover_models\n" + "\n".join(
+            f'echo "{k}=${k}"' for k in names
+        )
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+            dir_a = w / "A"
+            dir_a.mkdir()
+            m_a = dir_a / "doc-ocr.gguf"
+            mm_a = dir_a / "doc-ocr-mmproj.gguf"
+            self._write_minimal_gguf(m_a, "paddleocr")
+            self._write_minimal_gguf(mm_a, "clip")
+
+            def run_disc(mdir, **pre):
+                env = dict(PATH=os.environ["PATH"], DRY_RUN="0", MODEL_DIR=str(mdir), **dict.fromkeys(names, ""))
+                env.update({k: str(v) for k, v in pre.items()})
+                r = subprocess.run(["bash", "-c", probe], capture_output=True, text=True, env=env, timeout=15, check=False)
+                parsed = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+                return r.returncode, parsed, r.stderr
+
+            # Single directory: auto, explicit main, explicit mmproj, both -> all pair A/main + A/mmproj
+            for pre in ({}, {"MODEL_OCR": m_a}, {"MMPROJ_OCR": mm_a}, {"MODEL_OCR": m_a, "MMPROJ_OCR": mm_a}):
+                rc, out_m, err = run_disc(w, **pre)
+                self.assertEqual(rc, 0, (pre, err))
+                self.assertEqual((out_m["MODEL_OCR"], out_m["MMPROJ_OCR"]), (str(m_a), str(mm_a)), pre)
+                self.assertEqual(out_m["MODEL_LLM"], "")
+
+            # Two directories (A + B): full auto refuses ambiguity; single-sided explicit A pairs ONLY A (never B!)
+            dir_b = w / "B"
+            dir_b.mkdir()
+            self._write_minimal_gguf(dir_b / "other-ocr.gguf", "paddleocr")
+            self._write_minimal_gguf(dir_b / "mmproj.gguf", "clip")
+            rc_auto, _, err_auto = run_disc(w)
+            self.assertEqual(rc_auto, 1)
+            self.assertIn("ambiguous", err_auto)
+
+            for pre in ({"MODEL_OCR": m_a}, {"MMPROJ_OCR": mm_a}, {"MODEL_OCR": m_a, "MMPROJ_OCR": mm_a}):
+                rc, out_m, err = run_disc(w, **pre)
+                self.assertEqual(rc, 0, (pre, err))
+                self.assertEqual((out_m["MODEL_OCR"], out_m["MMPROJ_OCR"]), (str(m_a), str(mm_a)), pre)
+
+            # Missing partner in explicit anchor directory must fail cleanly
+            dir_c = w / "C"
+            dir_c.mkdir()
+            m_c = dir_c / "orphan-ocr.gguf"
+            self._write_minimal_gguf(m_c, "paddleocr")
+            rc_miss, _, err_miss = run_disc(w, MODEL_OCR=m_c)
+            self.assertEqual(rc_miss, 1, err_miss)
+
+        # 3. Full-line exact equation matching in OCR formula gate (no substring false positives).
+        py_ocr = self._extract_heredoc("PY_OCR")
+        with tempfile.TemporaryDirectory(dir=".") as root:
+            w = Path(root).resolve()
+            err_f = w / "ocr.err"
+            err_f.write_text("")
+            out_f = w / "ocr.out"
+            formula_cases = [
+                ("A+B=C", True),
+                ("E=MC^2", True),
+                (r"\[\begin{aligned}A+B&=C\\E&=MC2\end{aligned}\]", True),
+                (r"\begin{align*}A + B & = C \\ E & = m c^{2} \end{align*}", True),
+                ("A+B=C+1", False),
+                ("E=MC^{20}", False),
+                ("XA+B=CY", False),
+                (r"\[\begin{aligned}A+B&=C+1\\E&=MC20\end{aligned}\]", False),
+                ("E = m * c^2 + A + B", False),
+            ]
+            for text_val, expect_pass in formula_cases:
+                out_f.write_text(text_val + "\n")
+                r = subprocess.run([sys.executable, "-c", py_ocr, "formula", str(out_f), str(err_f), "0"],
+                                   capture_output=True, text=True, timeout=15, check=False)
+                self.assertEqual(r.returncode == 0, expect_pass, (text_val, r.stdout, r.stderr))
+
+        # 4. Per-event Omni full-duplex input_id correlation (rejects anonymous audio/listen/done
+        #    even after a correlated metrics/audio/text event).
+        duplex_block = src[src.index("duplex_case_dir = "):src.index("# 3. 540x960 Multi-Slice Vision Gate")]
+        pcm = base64.b64encode(struct.pack("<4800f", *([0.125, -0.125] * 2400))).decode()
+        event_cases = [
+            ("text", "current", "done", "current", True),
+            ("audio", "current", "done", "current", True),
+            ("audio", "old", "listen", "current", True),
+            ("audio", "unknown", "listen", "current", False),
+            ("audio", "old", "listen", "missing", False),
+            ("audio", "missing", "listen", "current", False),
+            ("audio", "current", "done", "missing", False),
+            ("text", "current", "done", "missing", False),
+            ("metrics", "current", "listen", "missing", False),
+            ("text", "current", "done", "old", False),
+        ]
+        for lead, first_id, final_ev, last_id, expect_ok in event_cases:
+            class _EvtClk:
+                t = 0.0
+                def __init__(self):
+                    self.sent = []
+                    self.echoed = False
+                def monotonic(self):
+                    return self.t
+                def sleep(self, dt):
+                    self.t += dt
+                def event(self):
+                    self.t += 0.01
+                    num = len(self.sent)
+                    now = self.sent[-1]
+                    if num == 1:
+                        return {"type": "response.done", "input_id": now, "text": "hello"}
+                    if num != 2:
+                        return {"type": "response.output.delta", "kind": "listen", "input_id": now}
+                    if not self.echoed:
+                        self.echoed = True
+                        if lead == "metrics":
+                            ev = {"type": "response.unit.metrics"}
+                        elif lead == "text":
+                            ev = {"type": "response.output.delta", "kind": "text", "text": "OK"}
+                        else:
+                            ev = {"type": "response.output.delta", "kind": "audio", "audio": pcm}
+                        ident = {"current": now, "old": self.sent[0], "missing": None, "unknown": "other-unit"}[first_id]
+                    else:
+                        if final_ev == "listen":
+                            ev = {"type": "response.output.delta", "kind": "listen"}
+                        else:
+                            ev = {"type": "response.done", "text": "OK"}
+                        ident = {"current": now, "missing": None, "old": self.sent[0]}[last_id]
+                    if ident is not None:
+                        ev["input_id"] = ident
+                    return ev
+            clk = _EvtClk()
+            class _EvtWS:
+                def send_json(self, d):
+                    clk.sent.append(d["input"]["input_id"])
+                def recv_json(self, timeout):
+                    return clk.event()
+                def close(self):
+                    pass
+            ns = dict(os=os, sys=sys, base64=base64, sid="mock", assets_dir="", time=clk, ws=_EvtWS(),
+                      fallback_wav="", fallback_img=os.devnull, wav_to_f32_b64=lambda _: pcm,
+                      close_session=lambda _: None, unit5_max_ms=880.0)
+            if expect_ok:
+                exec(duplex_block, ns)  # noqa: S102
+                self.assertEqual(ns["unit5_ms"], 10.0)
+            else:
+                with self.assertRaises(SystemExit) as ctx_err:
+                    exec(duplex_block, ns)  # noqa: S102
+                self.assertIn("input_id", str(ctx_err.exception))
 
 
 if __name__ == "__main__":

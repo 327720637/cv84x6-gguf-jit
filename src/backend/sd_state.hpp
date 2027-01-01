@@ -206,6 +206,15 @@ struct SdRuntimeState {
         uint32_t oc_pad = 0;
         uint32_t k_pad = 0;
         uint64_t bytes = 0;
+        std::vector<ggml_backend_buffer_t> extra_owners;
+        bool has_owner(ggml_backend_buffer_t buf) const noexcept {
+            if (!buf) return false;
+            if (owner_buf == buf) return true;
+            for (ggml_backend_buffer_t ob : extra_owners) {
+                if (ob == buf) return true;
+            }
+            return false;
+        }
         uint64_t device_addr() const noexcept { return ion ? (ion->device_addr() + arena_off) : 0ULL; }
     };
 
@@ -236,7 +245,8 @@ struct SdRuntimeState {
     void evict_weights_for_buffer(ggml_backend_buffer_t buf);
     void insert_cached_weight(uint64_t key, std::shared_ptr<IonBuffer> ion, uint64_t arena_off,
                               ggml_backend_buffer_t owner_buf, uint32_t oc_pad, uint32_t k_pad,
-                              uint64_t bytes, uint64_t max_budget_bytes = kMaxSdWeightBytes);
+                              uint64_t bytes, uint64_t max_budget_bytes = kMaxSdWeightBytes,
+                              std::vector<ggml_backend_buffer_t> extra_owners = {});
     // Allocate a non-cached transient weight ION buffer kept alive until the next NPU sync
     // (used for computed / COMPUTE-buffer / mutable weights that must never reuse stale packs).
     std::shared_ptr<IonBuffer> alloc_transient_weight(BareRuntime& rt, size_t payload_bytes, bool mmap);
@@ -259,7 +269,8 @@ struct SdRuntimeState {
     LinearBf16Binding bind_or_pack_linear_bf16(BareRuntime& rt, const ggml_tensor* w, uint32_t N,
                                                uint32_t K, bool mmap);
     LinearDq2Binding bind_or_pack_linear_dq2(BareRuntime& rt, const ggml_tensor* w, bool mmap);
-    CachedWeight get_or_pack_bf16_slab(BareRuntime& rt, uint64_t key, ggml_backend_buffer_t owner_buf,
+    CachedWeight get_or_pack_bf16_slab(BareRuntime& rt, uint64_t domain_key,
+                                       const std::vector<const ggml_tensor*>& weight_tensors,
                                        size_t total_bytes, bool mmap,
                                        const std::function<void(uint16_t*)>& fill_fn);
     static void pack_linear_bf16_into(const ggml_tensor* w, uint32_t N, uint32_t K, bool mmap, uint16_t* dst);
@@ -267,6 +278,10 @@ struct SdRuntimeState {
                                       bool mmap, uint16_t* dst);
 
     // Persistent static F32 aux cache (eliminates per-step/per-tile fetch + flush ioctls).
+    bool get_or_stage_static_f32_slab(BareRuntime& rt, uint64_t domain_key,
+                                      const std::vector<const ggml_tensor*>& tensors,
+                                      const std::function<std::vector<float>()>& build_fn,
+                                      bool mmap, uint64_t& out_dev_addr);
     bool get_or_stage_static_f32_vec(BareRuntime& rt, uint64_t key, ggml_backend_buffer_t owner_buf,
                                      const std::function<std::vector<float>()>& build_fn,
                                      bool mmap, uint64_t& out_dev_addr);

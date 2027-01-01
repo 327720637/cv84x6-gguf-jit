@@ -679,6 +679,10 @@ def file_id(p):
 assigned_ids = set()
 ambiguities = {}
 missing_mmproj_ocr = ""
+missing_ocr_pair = ""
+
+pre_model_ocr = os.environ.get("PRE_MODEL_OCR") or os.environ.get("MODEL_OCR") or ""
+pre_mmproj_ocr = os.environ.get("PRE_MMPROJ_OCR") or os.environ.get("MMPROJ_OCR") or ""
 
 for env_name in (
     "MODEL_LLM", "MODEL_EMBED", "MODEL_RERANK", "MODEL_OCR",
@@ -730,27 +734,31 @@ non_omni_ggufs = [p for p in ggufs if not in_any_omni_dir(p)]
 def is_ocr_arch(p):
     return "paddleocr" in arch_of(p)
 
-# 2. OCR + stem-matched mmproj (authoritative GGUF architecture first, unified (st_dev, st_ino) exclusive pool)
-ocr_cands = dedup_by_file_id([
-    p for p in non_omni_ggufs
-    if not is_assigned(p)
-    and not is_clip_mmproj(p)
-    and (is_ocr_arch(p) or (not arch_of(p) and OCR_NAME_RE.search(os.path.basename(p).lower())))
-])
-model_ocr = ""
-mmproj_ocr = ""
-if len(ocr_cands) > 1:
-    ambiguities["model_ocr"] = list(ocr_cands)
-if ocr_cands:
-    cand_ocr = ocr_cands[0]
-    ocr_dir = os.path.dirname(cand_ocr)
+# 2. OCR + stem-matched mmproj (treat (model_ocr, mmproj_ocr) as a coupled role pair;
+# explicit side stays exclusive against other roles and anchors same-directory partner lookup)
+def list_anchor_dir_ggufs(anchor_path):
+    anchor_dir = os.path.abspath(os.path.dirname(anchor_path))
+    pool = [p for p in non_omni_ggufs if os.path.abspath(os.path.dirname(p)) == anchor_dir]
+    if not pool and os.path.isdir(anchor_dir):
+        for fname in sorted(os.listdir(anchor_dir)):
+            if fname.lower().endswith(".gguf"):
+                full = os.path.join(anchor_dir, fname)
+                if full not in gguf_meta:
+                    gguf_meta[full] = read_gguf_meta(full)
+                pool.append(full)
+    return anchor_dir, pool
+
+def find_same_dir_mmproj(cand_ocr, pool):
+    ocr_dir = os.path.abspath(os.path.dirname(cand_ocr))
+    ocr_fid = file_id(cand_ocr)
     ocr_stem = re.sub(r"\.gguf$", "", os.path.basename(cand_ocr), flags=re.IGNORECASE).lower()
     ocr_base_tok = re.split(r"[-_.]", ocr_stem)[0] if ocr_stem else ""
     same_dir_mm = dedup_by_file_id([
-        p for p in non_omni_ggufs
-        if not is_assigned(p) and os.path.dirname(p) == ocr_dir and is_clip_mmproj(p)
+        p for p in pool
+        if file_id(p) != ocr_fid
+        and os.path.abspath(os.path.dirname(p)) == ocr_dir
+        and is_clip_mmproj(p)
     ])
-    # Prefer exact stem prefix match (e.g. paddleocr.gguf -> paddleocr-mmproj.gguf)
     stem_mm = [
         p for p in same_dir_mm
         if os.path.basename(p).lower().startswith(ocr_stem + "-")
@@ -758,29 +766,100 @@ if ocr_cands:
         or (ocr_base_tok and ocr_base_tok in os.path.basename(p).lower())
     ]
     if len(stem_mm) > 1:
-        ambiguities["mmproj_ocr"] = list(stem_mm)
-        mmproj_ocr = stem_mm[0]
-    elif len(stem_mm) == 1:
-        mmproj_ocr = stem_mm[0]
-    elif len(same_dir_mm) == 1:
-        # Only accept an unprefixed mmproj if it is the sole mmproj in the OCR directory
-        # and no conflicting stem exists.
+        return "", list(stem_mm)
+    if len(stem_mm) == 1:
+        return stem_mm[0], None
+    if len(same_dir_mm) == 1:
         if os.path.basename(same_dir_mm[0]).lower().startswith("mmproj"):
-            mmproj_ocr = same_dir_mm[0]
-    elif len(same_dir_mm) > 1:
-        ambiguities["mmproj_ocr"] = list(same_dir_mm)
-    if mmproj_ocr:
-        # Flag ambiguous cross-role naming when metadata architecture does not explicitly confirm OCR.
-        b_ocr = os.path.basename(cand_ocr).lower()
-        if not is_ocr_arch(cand_ocr) and ("embed" in b_ocr or "rerank" in b_ocr):
-            ambiguities["model_ocr"] = [cand_ocr]
-        model_ocr = cand_ocr
-        mark_assigned(model_ocr)
+            return same_dir_mm[0], None
+        return "", None
+    if len(same_dir_mm) > 1:
+        return "", list(same_dir_mm)
+    return "", None
+
+model_ocr = ""
+mmproj_ocr = ""
+if pre_model_ocr and pre_mmproj_ocr:
+    # Both sides explicitly provided; both inodes are already reserved in assigned_ids.
+    pass
+elif pre_model_ocr and not pre_mmproj_ocr:
+    anchor_dir, anchor_pool = list_anchor_dir_ggufs(pre_model_ocr)
+    matched_mm, amb_mm = find_same_dir_mmproj(pre_model_ocr, anchor_pool)
+    if amb_mm:
+        ambiguities["mmproj_ocr"] = amb_mm
+    elif matched_mm:
+        mmproj_ocr = matched_mm
         mark_assigned(mmproj_ocr)
-    elif is_ocr_arch(cand_ocr):
-        # Known dedicated OCR architecture without a paired mmproj must NEVER fall through to LLM.
-        missing_mmproj_ocr = cand_ocr
-        mark_assigned(cand_ocr)
+    else:
+        missing_ocr_pair = f"explicit --model-ocr has no unique same-directory mmproj in {anchor_dir}: {pre_model_ocr}"
+elif pre_mmproj_ocr and not pre_model_ocr:
+    anchor_dir, anchor_pool = list_anchor_dir_ggufs(pre_mmproj_ocr)
+    mm_fid = file_id(pre_mmproj_ocr)
+    mm_base = os.path.basename(pre_mmproj_ocr).lower()
+    same_dir_ocr = dedup_by_file_id([
+        p for p in anchor_pool
+        if file_id(p) != mm_fid
+        and not is_clip_mmproj(p)
+        and (is_ocr_arch(p) or (not arch_of(p) and OCR_NAME_RE.search(os.path.basename(p).lower())))
+    ])
+    if len(same_dir_ocr) > 1:
+        stem_ocr = []
+        for p in same_dir_ocr:
+            ostem = re.sub(r"\.gguf$", "", os.path.basename(p), flags=re.IGNORECASE).lower()
+            if mm_base.startswith(ostem + "-") or mm_base.startswith(ostem + "_"):
+                stem_ocr.append(p)
+        if len(stem_ocr) == 1:
+            same_dir_ocr = stem_ocr
+        else:
+            ambiguities["model_ocr"] = list(same_dir_ocr)
+    if len(same_dir_ocr) == 1 and "model_ocr" not in ambiguities:
+        cand_ocr = same_dir_ocr[0]
+        ostem = re.sub(r"\.gguf$", "", os.path.basename(cand_ocr), flags=re.IGNORECASE).lower()
+        obase = re.split(r"[-_.]", ostem)[0] if ostem else ""
+        if (
+            mm_base.startswith(ostem + "-")
+            or mm_base.startswith(ostem + "_")
+            or (obase and obase in mm_base)
+            or mm_base.startswith("mmproj")
+        ):
+            model_ocr = cand_ocr
+            mark_assigned(model_ocr)
+        else:
+            missing_ocr_pair = (
+                f"explicit --mmproj-ocr does not match OCR model in {anchor_dir}: "
+                f"{pre_mmproj_ocr} vs {cand_ocr}"
+            )
+    elif len(same_dir_ocr) == 0:
+        missing_ocr_pair = f"explicit --mmproj-ocr has no paired OCR model in {anchor_dir}: {pre_mmproj_ocr}"
+else:
+    ocr_cands = dedup_by_file_id([
+        p for p in non_omni_ggufs
+        if not is_assigned(p)
+        and not is_clip_mmproj(p)
+        and (is_ocr_arch(p) or (not arch_of(p) and OCR_NAME_RE.search(os.path.basename(p).lower())))
+    ])
+    if len(ocr_cands) > 1:
+        ambiguities["model_ocr"] = list(ocr_cands)
+    if ocr_cands:
+        cand_ocr = ocr_cands[0]
+        matched_mm, amb_mm = find_same_dir_mmproj(cand_ocr, non_omni_ggufs)
+        if amb_mm:
+            ambiguities["mmproj_ocr"] = amb_mm
+            mmproj_ocr = amb_mm[0]
+        elif matched_mm:
+            mmproj_ocr = matched_mm
+        if mmproj_ocr:
+            # Flag ambiguous cross-role naming when metadata architecture does not explicitly confirm OCR.
+            b_ocr = os.path.basename(cand_ocr).lower()
+            if not is_ocr_arch(cand_ocr) and ("embed" in b_ocr or "rerank" in b_ocr):
+                ambiguities["model_ocr"] = [cand_ocr]
+            model_ocr = cand_ocr
+            mark_assigned(model_ocr)
+            mark_assigned(mmproj_ocr)
+        elif is_ocr_arch(cand_ocr):
+            # Known dedicated OCR architecture without a paired mmproj must NEVER fall through to LLM.
+            missing_mmproj_ocr = cand_ocr
+            mark_assigned(cand_ocr)
 
 # 3. Embedding (never steals OCR/SD/Whisper architectures or already-assigned inodes)
 embed_cands = [
@@ -878,6 +957,8 @@ if ambiguities:
     res["ambiguities"] = ambiguities
 if missing_mmproj_ocr:
     res["missing_mmproj_ocr"] = missing_mmproj_ocr
+if missing_ocr_pair:
+    res["missing_ocr_pair"] = missing_ocr_pair
 
 print(json.dumps(res))
 PY_DISC
@@ -908,6 +989,9 @@ for env_key, json_key in mapping:
     val = d.get(json_key, "")
     if val:
         print(f'if [[ -z "${{{env_key}}}" ]]; then {env_key}={shlex.quote(val)}; fi')
+miss_pair = d.get("missing_ocr_pair") or ""
+if miss_pair and not dry_run:
+    print(f'fail {shlex.quote(miss_pair)}')
 miss_ocr = d.get("missing_mmproj_ocr") or ""
 if miss_ocr:
     print(f'if [[ -z "${{MODEL_OCR}}" && -z "${{MMPROJ_OCR}}" ]]; then echo {shlex.quote(f"WARN [discovery]: unpaired OCR model missing mmproj: {miss_ocr}")} >&2; fi')
@@ -2410,8 +2494,9 @@ elif mode_tag == "formula":
         sys.exit(f"FAIL [ocr:formula] missing equation or LaTeX math structure: {out_txt[:120]!r}")
     if not is_custom:
         def _line_matches_fixed(ln):
-            compact = re.sub(r"[\s{}]", "", ln.upper())
-            return bool(re.search(r"A\+B=C", compact) or re.search(r"E=M\*?C\^?2", compact))
+            compact = re.sub(r"\\(?:cdot|times)", "*", ln, flags=re.IGNORECASE)
+            compact = re.sub(r"[\s{}]", "", compact.upper())
+            return bool(re.fullmatch(r"A\+B=C", compact) or re.fullmatch(r"E=M\*?C\^?2", compact))
         if not any(_line_matches_fixed(ln) for ln in norm_lines):
             sys.exit(f"FAIL [ocr:formula] fixed fixture missing expected equation (A+B=C or E=mc^2): {out_txt[:120]!r}")
 
@@ -3074,42 +3159,80 @@ for i in range(6):
             "video_frames": [img_b64],
         },
     })
-    saw_unit_input_id = False
+    saw_unit_decision_id = False
     while True:
         ev = ws.recv_json(timeout=180.0)
         if ev is None:
             sys.exit(f"FAIL [omni:full_duplex] connection closed during unit#{unit_num}")
         et = ev.get("type")
         ev_kind = ev.get("kind")
-        ev_input_id = ev.get("input_id")
-        is_delayed_audio = (
-            et == "response.output.delta"
-            and ev_kind == "audio"
-            and ev_input_id is not None
-            and str(ev_input_id) in prior_input_ids
-        )
-        if ev_input_id is not None and str(ev_input_id) != "":
-            if str(ev_input_id) == expected_input_id:
-                saw_unit_input_id = True
-            elif is_delayed_audio:
-                pass
-            else:
+        raw_id = ev.get("input_id")
+        ev_id = "" if raw_id is None else str(raw_id)
+        if et == "session.closed":
+            sys.exit(f"FAIL [omni:full_duplex] unexpected session.closed at unit#{unit_num}: {ev}")
+        if et == "response.unit.metrics":
+            # Metrics events are telemetry only; they never establish decision correlation or close a unit.
+            if ev_id and ev_id != expected_input_id and ev_id not in prior_input_ids:
                 sys.exit(
-                    f"FAIL [omni:full_duplex] input_id mismatch at unit#{unit_num}: "
-                    f"expected {expected_input_id!r}, got {ev_input_id!r}"
+                    f"FAIL [omni:full_duplex] input_id mismatch on metrics at unit#{unit_num}: "
+                    f"expected {expected_input_id!r}, got {ev_id!r}"
                 )
+            continue
         if et == "response.output.delta":
             if ev_kind == "listen":
+                if not ev_id:
+                    sys.exit(
+                        f"FAIL [omni:full_duplex] UNVERIFIED input_id correlation: "
+                        f"missing input_id on listen decision at unit#{unit_num}"
+                    )
+                if ev_id != expected_input_id:
+                    sys.exit(
+                        f"FAIL [omni:full_duplex] input_id mismatch on listen decision at unit#{unit_num}: "
+                        f"expected {expected_input_id!r}, got {ev_id!r}"
+                    )
+                saw_unit_decision_id = True
                 break
-            if ev_kind == "audio" and ev.get("audio"):
-                duplex_audio.extend(base64.b64decode(ev["audio"]))
-        elif et == "response.done":
+            if ev_kind == "audio":
+                if not ev_id:
+                    sys.exit(
+                        f"FAIL [omni:full_duplex] UNVERIFIED input_id correlation: "
+                        f"missing input_id on audio delta at unit#{unit_num}"
+                    )
+                if ev_id != expected_input_id and ev_id not in prior_input_ids:
+                    sys.exit(
+                        f"FAIL [omni:full_duplex] input_id mismatch on audio delta at unit#{unit_num}: "
+                        f"expected {expected_input_id!r} or prior sent id, got {ev_id!r}"
+                    )
+                if ev.get("audio"):
+                    duplex_audio.extend(base64.b64decode(ev["audio"]))
+                continue
+            if ev_id and ev_id != expected_input_id and ev_id not in prior_input_ids:
+                sys.exit(
+                    f"FAIL [omni:full_duplex] input_id mismatch on delta({ev_kind}) at unit#{unit_num}: "
+                    f"expected {expected_input_id!r}, got {ev_id!r}"
+                )
+            continue
+        if et == "response.done":
+            if not ev_id:
+                sys.exit(
+                    f"FAIL [omni:full_duplex] UNVERIFIED input_id correlation: "
+                    f"missing input_id on response.done at unit#{unit_num}"
+                )
+            if ev_id != expected_input_id:
+                sys.exit(
+                    f"FAIL [omni:full_duplex] input_id mismatch on response.done at unit#{unit_num}: "
+                    f"expected {expected_input_id!r}, got {ev_id!r}"
+                )
             if ev.get("audio"):
                 duplex_audio.extend(base64.b64decode(ev["audio"]))
+            saw_unit_decision_id = True
             break
-        elif et == "session.closed":
-            sys.exit(f"FAIL [omni:full_duplex] unexpected session.closed at unit#{unit_num}: {ev}")
-    if not saw_unit_input_id:
+        if ev_id and ev_id != expected_input_id and ev_id not in prior_input_ids:
+            sys.exit(
+                f"FAIL [omni:full_duplex] input_id mismatch at unit#{unit_num}: "
+                f"expected {expected_input_id!r}, got {ev_id!r}"
+            )
+    if not saw_unit_decision_id:
         unit_id_missing.append(unit_num)
     prior_input_ids.add(expected_input_id)
     unit_wall_ms.append(round((time.monotonic() - tu0) * 1000.0, 1))
@@ -3257,6 +3380,8 @@ PY_OMNI
 [[ -n "${MODEL_RERANK}" ]] && run_rerank_gate "${MODEL_RERANK}"
 if [[ -n "${MODEL_OCR}" && -n "${MMPROJ_OCR}" ]]; then
     run_ocr_gate "${MODEL_OCR}" "${MMPROJ_OCR}"
+elif [[ -n "${MODEL_OCR}" || -n "${MMPROJ_OCR}" ]]; then
+    fail "incomplete OCR pair after discovery (MODEL_OCR='${MODEL_OCR}', MMPROJ_OCR='${MMPROJ_OCR}')"
 fi
 [[ -n "${MODEL_WHISPER}" ]] && run_whisper_gate "${MODEL_WHISPER}"
 [[ -n "${MODEL_SD}" ]] && run_sd_gate "${MODEL_SD}"

@@ -104,7 +104,7 @@ bool SegmentRun::conv() {
             if (cacheable) {
                 st.insert_cached_weight(qwk, ion, 0ULL, w_buf, sp.oc_pad, sp.k_pad, total_bytes);
             }
-            w_cw = SdRuntimeState::CachedWeight{std::move(ion), 0ULL, w_buf, sp.oc_pad, sp.k_pad, total_bytes};
+            w_cw = SdRuntimeState::CachedWeight{std::move(ion), 0ULL, w_buf, sp.oc_pad, sp.k_pad, total_bytes, {}};
         } else {
             st.stats.weight_cache_hits++;
         }
@@ -595,9 +595,10 @@ bool SegmentRun::audio_conv1d() {
             }
             return slab;
         };
-        const ggml_tensor* a_base = seg.snake_alpha;
-        while (a_base->view_src) a_base = a_base->view_src;
-        if (!st.get_or_stage_static_f32_vec(*rt, ak, a_base->buffer, build_slab, mmap, aux_dev_addr)) {
+        const std::vector<const ggml_tensor*> snake_ts = {
+            seg.snake_alpha, seg.snake_beta, cfg.has_bias ? seg.bias : nullptr,
+        };
+        if (!st.get_or_stage_static_f32_slab(*rt, ak, snake_ts, build_slab, mmap, aux_dev_addr)) {
             auto slab = build_slab();
             const uint64_t aux_off = pool.alloc_aux(slab.size() * sizeof(float));
             upload_f32_to_ion(pool.aux_ion(), aux_off, slab.data(), slab.size(), mmap);
@@ -812,10 +813,7 @@ bool SegmentRun::conv_transpose_1d() {
 
     uint64_t bias_dev_addr = 0;
     if (cfg.has_bias) {
-        const ggml_tensor* b_base = seg.bias;
-        while (b_base->view_src) b_base = b_base->view_src;
-        const uint64_t bk = hash_mix(reinterpret_cast<uintptr_t>(seg.bias->data),
-                                     (static_cast<uint64_t>(oc_total_pad) << 16) | (cfg.stride << 4) | 0xC7B1ULL);
+        const uint64_t bk = hash_mix(0xC7B10001ULL, (static_cast<uint64_t>(oc_total_pad) << 16) | (cfg.stride << 4));
         auto build_poly_bias = [&]() -> std::vector<float> {
             auto b_raw = fetch_tensor_as_f32_flat(seg.bias);
             std::vector<float> bp(oc_total_pad, 0.0f);
@@ -824,7 +822,8 @@ bool SegmentRun::conv_transpose_1d() {
             }
             return bp;
         };
-        if (!st.get_or_stage_static_f32_vec(*rt, bk, b_base->buffer, build_poly_bias, mmap, bias_dev_addr)) {
+        const std::vector<const ggml_tensor*> bias_ts = {seg.bias};
+        if (!st.get_or_stage_static_f32_slab(*rt, bk, bias_ts, build_poly_bias, mmap, bias_dev_addr)) {
             auto bp = build_poly_bias();
             const uint64_t aux_off = pool.alloc_aux(bp.size() * sizeof(float));
             upload_f32_to_ion(pool.aux_ion(), aux_off, bp.data(), bp.size(), mmap);
@@ -901,9 +900,8 @@ bool SegmentRun::snake_1d() {
         return slab;
     };
     uint64_t aux_dev_addr = 0;
-    const ggml_tensor* a_base = seg.snake_alpha;
-    while (a_base->view_src) a_base = a_base->view_src;
-    if (!st.get_or_stage_static_f32_vec(*rt, ak, a_base->buffer, build_slab, mmap, aux_dev_addr)) {
+    const std::vector<const ggml_tensor*> snake_ts = {seg.snake_alpha, seg.snake_beta};
+    if (!st.get_or_stage_static_f32_slab(*rt, ak, snake_ts, build_slab, mmap, aux_dev_addr)) {
         auto slab = build_slab();
         const uint64_t aux_off = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), aux_off, slab.data(), slab.size(), mmap);
@@ -1048,9 +1046,10 @@ bool SegmentRun::activation_1d() {
     };
 
     uint64_t aux_dev_addr = 0;
-    const ggml_tensor* a_base = seg.snake_alpha;
-    while (a_base->view_src) a_base = a_base->view_src;
-    if (!st.get_or_stage_static_f32_vec(*rt, ak, a_base->buffer, build_slab, mmap, aux_dev_addr)) {
+    const std::vector<const ggml_tensor*> act_ts = {
+        seg.snake_alpha, seg.snake_beta, seg.act1d_up_filter, seg.act1d_down_filter,
+    };
+    if (!st.get_or_stage_static_f32_slab(*rt, ak, act_ts, build_slab, mmap, aux_dev_addr)) {
         auto slab = build_slab();
         if (!filter_ok || slab.empty()) return false;
         const uint64_t aux_off = pool.alloc_aux(slab.size() * sizeof(float));
