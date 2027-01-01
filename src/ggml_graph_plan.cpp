@@ -5419,7 +5419,10 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                 if (match_linear(unwrap_single_view(act->src[0]), w0, b0, x0) && is_vit_w_type(w0->type)) {
                     const ggml_tensor* pre_merge = unwrap_single_view(x0);
                     // Detect optional post-norm 2x2 spatial interleave right before mm_0:
-                    //   cont_3d(H, S, 1) <- permute(0,2,1,3) <- reshape_4d(2*H, gw/2, 2, gh/2) <- cont_4d(2*H, gw/2, gh, 1)
+                    //   Form A: cont_3d(H, S, 1) <- permute(0,2,1,3) <- reshape_4d(2*H, gw/2, 2, gh/2) <- cont_4d(2*H, gw/2, gh, 1)
+                    //   Form B (pixel_unshuffle): cont_2d(4*H, S/4) <- permute(0,2,1,3)(4*H, gw/2, gh/2)
+                    //                             <- cont_3d(4*H, gh/2, gw/2) <- permute(0,2,1,3)(2*H, gh, gw/2)
+                    //                             <- reshape_3d(2*H, gw/2, gh) <- reshape_3d(H, gw, gh)
                     bool interleave_2x2 = false;
                     uint32_t il_gw = 0, il_gh = 0;
                     if (pre_merge && pre_merge->op == GGML_OP_CONT && pre_merge->src[0] &&
@@ -5443,6 +5446,34 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                                     il_gw = static_cast<uint32_t>(r4->ne[1] * 2);
                                     il_gh = static_cast<uint32_t>(r4->ne[3] * 2);
                                     pre_merge = pre_il;
+                                }
+                            }
+                        } else if (op_param_i32(perm, 0) == 0 && op_param_i32(perm, 1) == 2 &&
+                                   op_param_i32(perm, 2) == 1 && op_param_i32(perm, 3) == 3 &&
+                                   r4->op == GGML_OP_CONT && r4->src[0] &&
+                                   perm->ne[0] == pre_merge->ne[0] && perm->ne[1] > 0 && perm->ne[2] > 0 &&
+                                   perm->ne[3] == 1 && perm->ne[1] * perm->ne[2] == pre_merge->ne[1] &&
+                                   r4->ne[0] == perm->ne[0] && r4->ne[1] == perm->ne[2] &&
+                                   r4->ne[2] == perm->ne[1] && r4->ne[3] == 1) {
+                            const ggml_tensor* p1 = r4->src[0];
+                            if (p1->op == GGML_OP_PERMUTE && p1->src[0] &&
+                                op_param_i32(p1, 0) == 0 && op_param_i32(p1, 1) == 2 &&
+                                op_param_i32(p1, 2) == 1 && op_param_i32(p1, 3) == 3 &&
+                                p1->ne[0] * 2 == r4->ne[0] && p1->ne[1] == r4->ne[1] * 2 &&
+                                p1->ne[2] == r4->ne[2] && p1->ne[3] == 1) {
+                                const ggml_tensor* r1 = p1->src[0];
+                                if (r1->op == GGML_OP_RESHAPE && r1->src[0] &&
+                                    r1->ne[0] == p1->ne[0] && r1->ne[1] == p1->ne[2] &&
+                                    r1->ne[2] == p1->ne[1] && r1->ne[3] == 1) {
+                                    const ggml_tensor* pre_il = unwrap_single_view(r1->src[0]);
+                                    if (pre_il && pre_il->ne[0] * 4 == pre_merge->ne[0] &&
+                                        pre_il->ne[1] == (perm->ne[1] * 2) * (perm->ne[2] * 2) &&
+                                        pre_il->ne[2] == 1 && pre_il->ne[3] == 1) {
+                                        interleave_2x2 = true;
+                                        il_gw = static_cast<uint32_t>(perm->ne[1] * 2);
+                                        il_gh = static_cast<uint32_t>(perm->ne[2] * 2);
+                                        pre_merge = pre_il;
+                                    }
                                 }
                             }
                         }
@@ -5544,16 +5575,31 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         }
     }
 
-    // 2. Optional Post-LayerNorm
+    // 2. Optional Post-LayerNorm (supports 1 or 2 consecutive LayerNorms, e.g. vit post_ln + projector input_norm)
     {
         const ggml_tensor *x = nullptr, *w = nullptr, *b = nullptr;
         float eps = 1e-6f;
         if (match_layernorm_affine(cur, x, w, b, eps)) {
-            out.has_post_ln = true;
-            out.post_ln_w = w;
-            out.post_ln_b = b;
-            out.post_ln_eps = eps;
-            cur = unwrap_single_view(x);
+            const ggml_tensor* inner_cur = unwrap_single_view(x);
+            const ggml_tensor *x2 = nullptr, *w2 = nullptr, *b2 = nullptr;
+            float eps2 = 1e-6f;
+            if (match_layernorm_affine(inner_cur, x2, w2, b2, eps2)) {
+                out.has_post_ln = true;
+                out.post_ln_w = w2;
+                out.post_ln_b = b2;
+                out.post_ln_eps = eps2;
+                out.has_post_ln2 = true;
+                out.post_ln2_w = w;
+                out.post_ln2_b = b;
+                out.post_ln2_eps = eps;
+                cur = unwrap_single_view(x2);
+            } else {
+                out.has_post_ln = true;
+                out.post_ln_w = w;
+                out.post_ln_b = b;
+                out.post_ln_eps = eps;
+                cur = inner_cur;
+            }
         }
     }
 
@@ -6307,9 +6353,11 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
 
         auto match_pos_branch = [&](const ggml_tensor* node,
                                     const ggml_tensor*& out_pos,
-                                    bool& out_align_corners) -> bool {
+                                    bool& out_align_corners,
+                                    bool& out_antialias) -> bool {
             const ggml_tensor* n = strip_views(node, /*strip_cont=*/true);
             if (!n) return false;
+            out_antialias = false;
             if (n->op == GGML_OP_NONE && static_cast<uint32_t>(n->ne[0]) == out.hidden_size &&
                 static_cast<uint32_t>(n->ne[1]) == out.n_patches) {
                 out_pos = n;
@@ -6320,6 +6368,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
                 const int32_t mode = op_param_i32(n, 0);
                 if ((mode & 0xFF) != static_cast<int32_t>(GGML_SCALE_MODE_BILINEAR)) return false;
                 out_align_corners = (mode & static_cast<int32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS)) != 0;
+                out_antialias = (mode & static_cast<int32_t>(GGML_SCALE_FLAG_ANTIALIAS)) != 0;
                 const ggml_tensor* base = strip_views(n->src[0], /*strip_cont=*/true);
                 if (!base || base->op != GGML_OP_NONE ||
                     static_cast<uint32_t>(base->ne[0]) != out.hidden_size) {
@@ -6463,7 +6512,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         const ggml_tensor *img = nullptr, *w0 = nullptr, *w1 = nullptr, *pb = nullptr, *pe = nullptr;
         float in_sc = 1.0f, in_bi = 0.0f;
         uint32_t p = 0, gw = 0, gh = 0;
-        bool m2 = false, ac = true;
+        bool m2 = false, ac = true, aa = false;
         bool ok = false;
         bool get_rows_1d_pe = false;
         bool split_2d_pe = false;
@@ -6471,10 +6520,10 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
 
         if (patch_root && patch_root->op == GGML_OP_ADD && patch_root->src[0] && patch_root->src[1]) {
             if (match_patch_branch(patch_root->src[0], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
-                match_pos_branch(patch_root->src[1], pe, ac)) {
+                match_pos_branch(patch_root->src[1], pe, ac, aa)) {
                 ok = true;
             } else if (match_patch_branch(patch_root->src[1], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
-                       match_pos_branch(patch_root->src[0], pe, ac)) {
+                       match_pos_branch(patch_root->src[0], pe, ac, aa)) {
                 ok = true;
             } else if (match_patch_branch(patch_root->src[0], img, in_sc, in_bi, w0, w1, pb, p, gw, gh, m2) &&
                        match_pos_get_rows_1d(patch_root->src[1], pe, ids_1d)) {
@@ -6550,6 +6599,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
             out.grid_h = gh;
             out.patch_spatial_merge_2x2 = m2;
             out.pos_embd_align_corners = ac;
+            out.pos_embd_antialias = aa;
             if (pre_en_w != nullptr) {
                 out.has_pre_embd_norm = true;
                 out.pre_embd_norm_w = pre_en_w;
@@ -6590,6 +6640,7 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
         hash_combine(h, out.patch_size);
         hash_combine(h, out.patch_spatial_merge_2x2);
         hash_combine(h, out.pos_embd_align_corners);
+        hash_combine(h, out.pos_embd_antialias ? 1ULL : 0ULL);
         hash_combine(h, out.grid_w);
         hash_combine(h, out.grid_h);
     }
@@ -6599,6 +6650,9 @@ bool match_vision_vit_graph(const ggml_cgraph* cgraph, MatchedVitGraph& out, int
     weight(out.post_ln_w);
     weight(out.post_ln_b);
     scalar(out.post_ln_eps);
+    weight(out.post_ln2_w);
+    weight(out.post_ln2_b);
+    scalar(out.post_ln2_eps);
     weight(out.mm0_w);
     weight(out.mm0_b);
     weight(out.mm1_w);

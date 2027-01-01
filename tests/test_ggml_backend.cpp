@@ -7335,6 +7335,163 @@ TEST_CASE(multidomain_moe_non_identity_single_and_gt4_streams) {
     ggml_backend_free(cpu_be);
 }
 
+TEST_CASE(graph_match_vit_double_post_ln_pixel_unshuffle_antialias_pos) {
+    // Pure-topology test covering:
+    //  1) Conv2D patch embed + antialiased bilinear pos_embd upscale (GGML_SCALE_FLAG_ANTIALIAS)
+    //  2) Separate Q/K/V + head_dim=72 + GGML_ROPE_TYPE_VISION (sections={18,18,18,18}) + LayerNorm + GELU
+    //  3) Two consecutive Post-LayerNorms (post_ln eps=1e-6 -> input_norm eps=1e-5)
+    //  4) pixel_unshuffle / build_patch_merge_permute(scale_factor=2) 2x2 spatial interleave + 2-layer MLP
+    auto build_vit = [](uint32_t interp_flags, float post_ln2_eps, bool insert_pad, bool bad_perm,
+                        MatchedVitGraph& out) -> bool {
+        const int64_t D = 72, NH = 8, H = D * NH; // H = 576 (multiple of 64)
+        const int64_t FFN = 400; // multiple of 16, non-64-aligned
+        const int64_t P = 14, GW = 6, GH = 6, S = GW * GH, POS_SIDE = 8; // downscale 8x8 -> 6x6
+        const int64_t PROJ = 256;
+        const size_t mem_sz = 32u * 1024u * 1024u;
+        ggml_init_params p{mem_sz, nullptr, true};
+        ggml_context* ctx = ggml_init(p);
+
+        ggml_tensor* inp_raw = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, GW * P, GH * P, 3, 1);
+        ggml_tensor* patch_w = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, P, P, 3, H);
+        ggml_tensor* patch_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+        ggml_tensor* pos_tbl = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, H, POS_SIDE * POS_SIDE);
+        ggml_tensor* positions = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, S * 4);
+
+        // build_inp()
+        ggml_tensor* inp = ggml_conv_2d(ctx, patch_w, inp_raw, P, P, 0, 0, 1, 1);
+        inp = ggml_reshape_3d(ctx, inp, S, H, 1);
+        inp = ggml_cont(ctx, ggml_transpose(ctx, inp));
+        inp = ggml_add(ctx, inp, patch_b);
+
+        // resize_position_embeddings()
+        ggml_tensor* pos = ggml_reshape_3d(ctx, pos_tbl, H, POS_SIDE, POS_SIDE);
+        pos = ggml_permute(ctx, pos, 2, 0, 1, 3);
+        pos = ggml_interpolate(ctx, pos, GW, GH, H, 1, uint32_t(GGML_SCALE_MODE_BILINEAR) | interp_flags);
+        pos = ggml_permute(ctx, pos, 1, 2, 0, 3);
+        pos = ggml_cont_2d(ctx, pos, H, S);
+
+        ggml_tensor* cur = ggml_add(ctx, inp, pos);
+        cur = ggml_reshape_2d(ctx, cur, H, S);
+
+        int sects[4] = {int(D / 4), int(D / 4), int(D / 4), int(D / 4)};
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor* inpL = cur;
+            cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H)),
+                           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+
+            ggml_tensor* wq = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, H);
+            ggml_tensor* bq = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* wk = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, H);
+            ggml_tensor* bk = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* wv = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, H);
+            ggml_tensor* bv = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            ggml_tensor* wo = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, H);
+            ggml_tensor* bo = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+
+            ggml_tensor* q = ggml_reshape_4d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, wq, cur), bq), D, NH, S, 1);
+            ggml_tensor* k = ggml_reshape_4d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, wk, cur), bk), D, NH, S, 1);
+            ggml_tensor* v = ggml_reshape_4d(ctx, ggml_add(ctx, ggml_mul_mat(ctx, wv, cur), bv), D, NH, S, 1);
+            q = ggml_rope_multi(ctx, q, positions, nullptr, int(D / 2), sects, GGML_ROPE_TYPE_VISION,
+                                32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            k = ggml_rope_multi(ctx, k, positions, nullptr, int(D / 2), sects, GGML_ROPE_TYPE_VISION,
+                                32768, 10000.0f, 1.0f, 0.0f, 1.0f, 32.0f, 1.0f);
+            ggml_tensor* fa = ggml_flash_attn_ext(
+                ctx, ggml_permute(ctx, q, 0, 2, 1, 3),
+                ggml_permute(ctx, ggml_cast(ctx, k, GGML_TYPE_F16), 0, 2, 1, 3),
+                ggml_permute(ctx, ggml_cast(ctx, v, GGML_TYPE_F16), 0, 2, 1, 3),
+                nullptr, 1.0f / std::sqrt(float(D)), 0.0f, 0.0f);
+            cur = ggml_add(ctx, ggml_mul_mat(ctx, wo, ggml_reshape_2d(ctx, fa, H, S)), bo);
+            cur = ggml_add(ctx, cur, inpL);
+            inpL = cur;
+
+            cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H)),
+                           ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+            ggml_tensor* wu = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H, FFN);
+            ggml_tensor* bu = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, FFN);
+            ggml_tensor* wd = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, FFN, H);
+            ggml_tensor* bd = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H);
+            cur = ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, wu, cur), bu));
+            cur = ggml_add(ctx, ggml_mul_mat(ctx, wd, cur), bd);
+            cur = ggml_add(ctx, inpL, cur);
+        }
+
+        // First post-LN (inside build_vit) + 3D reshape
+        cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, 1e-6f), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H)),
+                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+        cur = ggml_reshape_3d(ctx, cur, H, S, 1);
+
+        // Second post-LN (projector input_norm)
+        cur = ggml_add(ctx, ggml_mul(ctx, ggml_norm(ctx, cur, post_ln2_eps), ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H)),
+                       ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H));
+
+        // build_patch_merge_permute(scale_factor=2)
+        int64_t gw = GW, gh = GH;
+        cur = ggml_reshape_3d(ctx, cur, H, gw, gh);
+        if (insert_pad) {
+            cur = ggml_pad(ctx, cur, 0, 2, 0, 0);
+            gw += 2;
+        }
+        cur = ggml_reshape_3d(ctx, cur, H * 2, gw / 2, gh);
+        cur = ggml_permute(ctx, cur, 0, 2, 1, 3);
+        cur = ggml_cont_3d(ctx, cur, H * 4, gh / 2, gw / 2);
+        if (bad_perm) {
+            cur = ggml_permute(ctx, cur, 0, 1, 2, 3);
+        } else {
+            cur = ggml_permute(ctx, cur, 0, 2, 1, 3);
+        }
+        cur = ggml_cont_2d(ctx, cur, H * 4, (gw / 2) * (gh / 2));
+
+        ggml_tensor* mm1_w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H * 4, H * 4);
+        ggml_tensor* mm1_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, H * 4);
+        ggml_tensor* mm2_w = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, H * 4, PROJ);
+        ggml_tensor* mm2_b = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, PROJ);
+        cur = ggml_gelu(ctx, ggml_add(ctx, ggml_mul_mat(ctx, mm1_w, cur), mm1_b));
+        cur = ggml_add(ctx, ggml_mul_mat(ctx, mm2_w, cur), mm2_b);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(ctx, 4096, false);
+        ggml_build_forward_expand(gf, cur);
+        const bool ok = match_vision_vit_graph(gf, out);
+        ggml_free(ctx);
+        return ok;
+    };
+
+    MatchedVitGraph vit;
+    ASSERT_TRUE(build_vit(uint32_t(GGML_SCALE_FLAG_ANTIALIAS), 1e-5f, false, false, vit));
+    ASSERT_TRUE(vit.has_patch_embed);
+    ASSERT_TRUE(vit.pos_embd_antialias);
+    ASSERT_TRUE(!vit.pos_embd_align_corners);
+    ASSERT_EQ(vit.patch_size, 14u);
+    ASSERT_EQ(vit.grid_w, 6u);
+    ASSERT_EQ(vit.grid_h, 6u);
+    ASSERT_EQ(vit.layers.size(), 2u);
+    ASSERT_EQ(vit.layers[0].head_dim, 72u);
+    ASSERT_EQ(vit.layers[0].ffn_size, 400u);
+    ASSERT_TRUE(vit.has_post_ln && vit.post_ln_w != nullptr && vit.post_ln_b != nullptr);
+    ASSERT_TRUE(vit.has_post_ln2 && vit.post_ln2_w != nullptr && vit.post_ln2_b != nullptr);
+    ASSERT_TRUE(std::fabs(vit.post_ln_eps - 1e-6f) < 1e-9f);
+    ASSERT_TRUE(std::fabs(vit.post_ln2_eps - 1e-5f) < 1e-9f);
+    ASSERT_TRUE(vit.has_merger && vit.merger_interleave_2x2 && !vit.mm0_gelu_erf);
+    ASSERT_EQ(vit.merger_grid_w, 6u);
+    ASSERT_EQ(vit.merger_grid_h, 6u);
+    ASSERT_EQ(vit.projection_dim, 256u);
+
+    // Structural hash must distinguish antialias and post_ln2_eps
+    MatchedVitGraph vit_no_aa;
+    ASSERT_TRUE(build_vit(0u, 1e-5f, false, false, vit_no_aa));
+    ASSERT_TRUE(!vit_no_aa.pos_embd_antialias);
+    ASSERT_TRUE(vit.structural_hash != vit_no_aa.structural_hash);
+
+    MatchedVitGraph vit_diff_eps;
+    ASSERT_TRUE(build_vit(uint32_t(GGML_SCALE_FLAG_ANTIALIAS), 1e-4f, false, false, vit_diff_eps));
+    ASSERT_TRUE(vit.structural_hash != vit_diff_eps.structural_hash);
+
+    // Negative counterexamples: padded unshuffle or mismatched permute must NOT match
+    MatchedVitGraph neg_pad;
+    ASSERT_TRUE(!build_vit(uint32_t(GGML_SCALE_FLAG_ANTIALIAS), 1e-5f, true, false, neg_pad));
+    MatchedVitGraph neg_perm;
+    ASSERT_TRUE(!build_vit(uint32_t(GGML_SCALE_FLAG_ANTIALIAS), 1e-5f, false, true, neg_perm));
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];

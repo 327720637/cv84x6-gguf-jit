@@ -145,6 +145,12 @@ ggml_status execute_matched_vit_graph(BackendContext& ctx, const MatchedVitGraph
             return GGML_STATUS_FAILED;
         }
     }
+    if ((g.post_ln_w && g.post_ln_w->buffer != ref_w->buffer) ||
+        (g.post_ln_b && g.post_ln_b->buffer != ref_w->buffer) ||
+        (g.post_ln2_w && g.post_ln2_w->buffer != ref_w->buffer) ||
+        (g.post_ln2_b && g.post_ln2_b->buffer != ref_w->buffer)) {
+        return GGML_STATUS_FAILED;
+    }
 
     VitRequest request{ctx, g, rt, wbuf, prof};
     if (!request.pack_weights(ref_w)) return GGML_STATUS_FAILED;
@@ -555,12 +561,51 @@ bool VitRequest::stage_inputs() {
             } else {
             const uint32_t n_side = static_cast<uint32_t>(std::lround(std::sqrt(static_cast<double>(g.pos_embd->ne[1]))));
             const bool ac = g.pos_embd_align_corners;
+            const bool aa = g.pos_embd_antialias;
             const float sx = ac
                                  ? ((g.grid_w > 1) ? static_cast<float>(n_side - 1) / static_cast<float>(g.grid_w - 1) : 0.0f)
                                  : (static_cast<float>(n_side) / static_cast<float>(g.grid_w));
             const float sy = ac
                                  ? ((g.grid_h > 1) ? static_cast<float>(n_side - 1) / static_cast<float>(g.grid_h - 1) : 0.0f)
                                  : (static_cast<float>(n_side) / static_cast<float>(g.grid_h));
+            struct AaTap {
+                uint32_t idx = 0;
+                float w = 0.0f;
+            };
+            std::vector<std::vector<AaTap>> aa_x_taps;
+            std::vector<std::vector<AaTap>> aa_y_taps;
+            if (aa && !(g.grid_w == n_side && g.grid_h == n_side)) {
+                auto build_aa_taps = [&](uint32_t dst_n, uint32_t src_n) {
+                    const float pixel_offset = ac ? 0.0f : 0.5f;
+                    const float sf = (ac && dst_n > 1u && src_n > 1u)
+                                         ? (static_cast<float>(dst_n - 1u) / static_cast<float>(src_n - 1u))
+                                         : (static_cast<float>(dst_n) / static_cast<float>(src_n));
+                    const float support = std::max(1.0f, 1.0f / sf);
+                    const float invscale = 1.0f / support;
+                    std::vector<std::vector<AaTap>> taps(dst_n);
+                    for (uint32_t i = 0; i < dst_n; ++i) {
+                        const float coord = (static_cast<float>(i) + pixel_offset) / sf;
+                        const int64_t c_min = std::max<int64_t>(static_cast<int64_t>(coord - support + pixel_offset), 0);
+                        const int64_t c_max = std::min<int64_t>(static_cast<int64_t>(coord + support + pixel_offset),
+                                                                static_cast<int64_t>(src_n));
+                        float sum_w = 0.0f;
+                        for (int64_t s = c_min; s < c_max; ++s) {
+                            const float w = std::max(1.0f - std::fabs((static_cast<float>(s) - coord + pixel_offset) * invscale), 0.0f);
+                            if (w > 0.0f) {
+                                taps[i].push_back({static_cast<uint32_t>(s), w});
+                                sum_w += w;
+                            }
+                        }
+                        if (sum_w > 0.0f) {
+                            const float inv_sum = 1.0f / sum_w;
+                            for (auto& t : taps[i]) t.w *= inv_sum;
+                        }
+                    }
+                    return taps;
+                };
+                aa_x_taps = build_aa_taps(g.grid_w, n_side);
+                aa_y_taps = build_aa_taps(g.grid_h, n_side);
+            }
             g_thread_pool().parallel_for(S, 16u, [&](size_t s_begin, size_t s_end) {
                 std::vector<float> tmp_row(H);
                 for (size_t s = s_begin; s < s_end; ++s) {
@@ -580,6 +625,27 @@ bool VitRequest::stage_inputs() {
                     if (g.grid_w == n_side && g.grid_h == n_side) {
                         const float* r = pe_data + static_cast<size_t>(gy * n_side + gx) * H;
                         f32_to_bf16_range(r, out_row, H);
+                    } else if (aa) {
+                        std::fill(tmp_row.begin(), tmp_row.end(), 0.0f);
+                        const auto& yt = aa_y_taps[gy];
+                        const auto& xt = aa_x_taps[gx];
+                        for (const auto& ty : yt) {
+                            const size_t y_off = static_cast<size_t>(ty.idx) * n_side;
+                            for (const auto& tx : xt) {
+                                const float wt = ty.w * tx.w;
+                                const float* p = pe_data + (y_off + tx.idx) * H;
+                                uint32_t h = 0;
+#if defined(__aarch64__)
+                                const float32x4_t vw = vdupq_n_f32(wt);
+                                for (; h + 4 <= H; h += 4) {
+                                    vst1q_f32(tmp_row.data() + h,
+                                              vmlaq_f32(vld1q_f32(tmp_row.data() + h), vld1q_f32(p + h), vw));
+                                }
+#endif
+                                for (; h < H; ++h) tmp_row[h] += wt * p[h];
+                            }
+                        }
+                        f32_to_bf16_range(tmp_row.data(), out_row, H);
                     } else {
                         float fy = ac ? (gy * sy) : ((gy + 0.5f) * sy - 0.5f);
                         float fx = ac ? (gx * sx) : ((gx + 0.5f) * sx - 0.5f);

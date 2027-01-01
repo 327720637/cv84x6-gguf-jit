@@ -380,6 +380,28 @@ void VitRequest::lookup_plan() {
                 emit_layernorm_4core(tail, ln);
                 cur_off = layout.off_norm;
             }
+            if (g.has_post_ln2) {
+                const uint64_t ln2_dst = (cur_off == layout.off_hidden) ? layout.off_norm : layout.off_hidden;
+                LayerNormConfig ln;
+                ln.M = S;
+                ln.hidden = H;
+                ln.eps = g.post_ln2_eps;
+                ln.has_bias = (g.post_ln2_b != nullptr);
+                ln.tag_input = kTagActNeuron;
+                ln.offset_input = cur_off;
+                ln.tag_weight = kTagLayerWeights;
+                ln.offset_weight = wbuf->offset_of(g.post_ln2_w);
+                ln.tag_bias = kTagLayerWeights;
+                ln.offset_bias = g.post_ln2_b ? wbuf->offset_of(g.post_ln2_b) : 0ULL;
+                ln.tag_output = kTagActNeuron;
+                ln.offset_output = ln2_dst;
+                ln.weight_role = PatchRole::None;
+                ln.bias_role = PatchRole::None;
+                ln.emit_end_barrier = true;
+                ln.barrier_msg_id = tmsg++;
+                emit_layernorm_4core(tail, ln);
+                cur_off = ln2_dst;
+            }
             if (g.has_merger) {
                 if (g.merger_interleave_2x2) {
                     const uint64_t il_dst = (cur_off == layout.off_hidden) ? layout.off_norm : layout.off_hidden;
@@ -456,7 +478,7 @@ void VitRequest::lookup_plan() {
         built.act_patch_in_off = layout.off_patch_in;
         built.act_pos_res_off = layout.off_pos_res;
         built.act_hidden_off = layout.off_hidden;
-        built.act_out_off = g.has_post_ln ? layout.off_norm : layout.off_hidden;
+        built.act_out_off = (g.has_post_ln != g.has_post_ln2) ? layout.off_norm : layout.off_hidden;
         built.dyn_cos_off = layout.off_cos;
         built.dyn_sin_off = layout.off_sin;
         built.dyn_tmask_off = layout.off_tmask;
@@ -711,7 +733,7 @@ void VitRequest::lookup_plan() {
                 }
             }
 
-            if (g.has_post_ln || g.has_merger || g.has_pool_proj) {
+            if (g.has_post_ln || g.has_post_ln2 || g.has_merger || g.has_pool_proj) {
                 MultiCoreCmdBuffer tail = build_tail(/*emit_start_barrier=*/true);
                 run_plan.steps.push_back({
                     detail::StaticProgram::share(*rt, tail, ctx.opt_mmap_ion),
@@ -869,7 +891,7 @@ void VitRequest::lookup_plan() {
                 }
             }
 
-            if (g.has_post_ln || g.has_merger || g.has_pool_proj) {
+            if (g.has_post_ln || g.has_post_ln2 || g.has_merger || g.has_pool_proj) {
                 owned_cmds.push_back(build_tail(/*emit_start_barrier=*/false));
                 ptrs.push_back(&owned_cmds.back());
                 patches.emplace_back();

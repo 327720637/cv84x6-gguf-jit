@@ -1204,12 +1204,59 @@ ggml_status upscale_fallback(const ggml_tensor* node) {
     auto src = fetch_tensor_as_f32_flat(node->src[0]);
     const int32_t mode = op_param_i32(node, 0);
     const bool align_corners = (mode & static_cast<int32_t>(GGML_SCALE_FLAG_ALIGN_CORNERS)) != 0;
+    const bool antialias = (mode & static_cast<int32_t>(GGML_SCALE_FLAG_ANTIALIAS)) != 0;
     const int64_t sw = node->src[0]->ne[0];
     const int64_t sh = node->src[0]->ne[1];
     const int64_t C = node->ne[2] * node->ne[3];
     const int64_t dw = node->ne[0];
     const int64_t dh = node->ne[1];
     std::vector<float> out(static_cast<size_t>(C * dh * dw), 0.0f);
+    if (antialias) {
+        const float pixel_offset = align_corners ? 0.0f : 0.5f;
+        const float sf0 = (align_corners && dw > 1 && sw > 1)
+                              ? (static_cast<float>(dw - 1) / static_cast<float>(sw - 1))
+                              : (static_cast<float>(dw) / static_cast<float>(sw));
+        const float sf1 = (align_corners && dh > 1 && sh > 1)
+                              ? (static_cast<float>(dh - 1) / static_cast<float>(sh - 1))
+                              : (static_cast<float>(dh) / static_cast<float>(sh));
+        const float support0 = std::max(1.0f, 1.0f / sf0);
+        const float invscale0 = 1.0f / support0;
+        const float support1 = std::max(1.0f, 1.0f / sf1);
+        const float invscale1 = 1.0f / support1;
+        auto triangle_filter = [](float v) -> float {
+            return std::max(1.0f - std::fabs(v), 0.0f);
+        };
+        for (int64_t c = 0; c < C; ++c) {
+            const float* sc = src.data() + static_cast<size_t>(c * sh * sw);
+            float* dc = out.data() + static_cast<size_t>(c * dh * dw);
+            for (int64_t y = 0; y < dh; ++y) {
+                const float fy = (static_cast<float>(y) + pixel_offset) / sf1;
+                const int64_t y_min = std::max<int64_t>(static_cast<int64_t>(fy - support1 + pixel_offset), 0);
+                const int64_t y_max = std::min<int64_t>(static_cast<int64_t>(fy + support1 + pixel_offset), sh);
+                for (int64_t x = 0; x < dw; ++x) {
+                    const float fx = (static_cast<float>(x) + pixel_offset) / sf0;
+                    const int64_t x_min = std::max<int64_t>(static_cast<int64_t>(fx - support0 + pixel_offset), 0);
+                    const int64_t x_max = std::min<int64_t>(static_cast<int64_t>(fx + support0 + pixel_offset), sw);
+                    float val = 0.0f;
+                    float total_weight = 0.0f;
+                    for (int64_t sy_i = y_min; sy_i < y_max; ++sy_i) {
+                        const float wy = triangle_filter((static_cast<float>(sy_i) - fy + pixel_offset) * invscale1);
+                        for (int64_t sx_i = x_min; sx_i < x_max; ++sx_i) {
+                            const float wx = triangle_filter((static_cast<float>(sx_i) - fx + pixel_offset) * invscale0);
+                            const float w = wx * wy;
+                            if (w <= 0.0f) continue;
+                            val += sc[sy_i * sw + sx_i] * w;
+                            total_weight += w;
+                        }
+                    }
+                    if (total_weight > 0.0f) val /= total_weight;
+                    dc[y * dw + x] = val;
+                }
+            }
+        }
+        store_f32_to_tensor(node, out);
+        return GGML_STATUS_SUCCESS;
+    }
     const float sx = align_corners
                          ? ((dw > 1) ? static_cast<float>(sw - 1) / static_cast<float>(dw - 1) : 0.0f)
                          : (static_cast<float>(sw) / static_cast<float>(dw));

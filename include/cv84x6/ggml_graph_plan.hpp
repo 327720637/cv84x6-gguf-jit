@@ -644,6 +644,7 @@ struct MatchedVitGraph {
     uint32_t grid_h = 0;
     bool patch_spatial_merge_2x2 = false;
     bool pos_embd_align_corners = true;
+    bool pos_embd_antialias = false;
 
     // Optional post-patchifier embedding RMSNorm (before layer 0)
     bool has_pre_embd_norm = false;
@@ -652,11 +653,16 @@ struct MatchedVitGraph {
 
     std::vector<MatchedVitLayer> layers;
 
-    // Optional Post-LayerNorm + 2x2 Spatial Merger (mm_0 + GELU + mm_1)
+    // Optional Post-LayerNorm(s) + 2x2 Spatial Merger (mm_0 + GELU + mm_1)
     bool has_post_ln = false;
     const ggml_tensor* post_ln_w = nullptr;
     const ggml_tensor* post_ln_b = nullptr;
     float post_ln_eps = 1e-6f;
+
+    bool has_post_ln2 = false;
+    const ggml_tensor* post_ln2_w = nullptr;
+    const ggml_tensor* post_ln2_b = nullptr;
+    float post_ln2_eps = 1e-6f;
 
     bool has_merger = false;
     bool merger_interleave_2x2 = false; // True when 2x2 spatial interleave happens right before mm_0

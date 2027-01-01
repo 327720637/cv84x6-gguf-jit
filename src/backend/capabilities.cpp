@@ -150,7 +150,7 @@ bool supports_bilinear(const ggml_tensor* dst) {
     const int32_t mode = op_param_i32(dst, 0);
     return x && x->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
            dst->ne[2] == x->ne[2] && dst->ne[3] == x->ne[3] &&
-           (mode & ~int32_t(GGML_SCALE_FLAG_ALIGN_CORNERS)) == GGML_SCALE_MODE_BILINEAR;
+           (mode & ~int32_t(GGML_SCALE_FLAG_ALIGN_CORNERS | GGML_SCALE_FLAG_ANTIALIAS)) == GGML_SCALE_MODE_BILINEAR;
 }
 
 bool supports_rope(const ggml_tensor* dst) {

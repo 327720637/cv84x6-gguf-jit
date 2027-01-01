@@ -521,11 +521,22 @@ void convolution(Suite& s) {
             return ggml_conv_2d_direct(f.ctx, k, x, 1, 2, 1, 1, 1, 1);
         });
     }
-    for (const uint32_t flag : {0u, uint32_t(GGML_SCALE_FLAG_ALIGN_CORNERS)}) {
-        s.check(flag ? "UPSCALE align corners" : "UPSCALE bilinear", [=](Fixture& f) {
+    for (const uint32_t flag : {0u, uint32_t(GGML_SCALE_FLAG_ALIGN_CORNERS),
+                                uint32_t(GGML_SCALE_FLAG_ANTIALIAS),
+                                uint32_t(GGML_SCALE_FLAG_ALIGN_CORNERS) | uint32_t(GGML_SCALE_FLAG_ANTIALIAS)}) {
+        const std::string tag = std::string("UPSCALE bilinear") +
+                                ((flag & uint32_t(GGML_SCALE_FLAG_ALIGN_CORNERS)) ? " align" : "") +
+                                ((flag & uint32_t(GGML_SCALE_FLAG_ANTIALIAS)) ? " antialias" : "");
+        s.check(tag + " up", [=](Fixture& f) {
             return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 2, 2), 7, 5, 2, 2,
                                     uint32_t(GGML_SCALE_MODE_BILINEAR) | flag);
         });
+        if (flag & uint32_t(GGML_SCALE_FLAG_ANTIALIAS)) {
+            s.check(tag + " down", [=](Fixture& f) {
+                return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 9, 7, 2, 1), 4, 3, 2, 1,
+                                        uint32_t(GGML_SCALE_MODE_BILINEAR) | flag);
+            });
+        }
     }
     s.check("UPSCALE nearest", [](Fixture& f) {
         return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 4, 3, 2, 2), 8, 6, 2, 2,
@@ -635,9 +646,9 @@ void selection(Suite& s) {
         y->ne[0] = 1;
         return y;
     });
-    s.reject("unsupported antialias", [](Fixture& f) {
+    s.reject("unsupported bicubic", [](Fixture& f) {
         return ggml_interpolate(f.ctx, f.values(GGML_TYPE_F32, 4, 6), 2, 3, 1, 1,
-                                uint32_t(GGML_SCALE_MODE_BILINEAR) | uint32_t(GGML_SCALE_FLAG_ANTIALIAS));
+                                uint32_t(GGML_SCALE_MODE_BICUBIC));
     });
 }
 
