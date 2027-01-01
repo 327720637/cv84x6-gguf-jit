@@ -72,6 +72,36 @@ jobs:
         run: |
           bash tools/ci_compliance_check.sh --mode pr
 
+  evb-smoke-contract:
+    name: G7 EVB Smoke Script Static & Dry-Run Contract Gate
+    needs: [changes]
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Ensure shellcheck is available
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+
+      - name: Static syntax, shellcheck (0 error) & --help / --dry-run contract gate
+        run: |
+          set -euo pipefail
+          bash -n tools/release_evb_smoke.sh
+          shellcheck -S error tools/release_evb_smoke.sh
+          bash tools/release_evb_smoke.sh --help >/dev/null
+          bash tools/release_evb_smoke.sh \
+            --dry-run \
+            --all-suites \
+            --allow-skip-g7a \
+            --report-json "${RUNNER_TEMP}/evb_dry_run.json" \
+            --report-md "${RUNNER_TEMP}/evb_dry_run.md"
+          bash tools/test_release_evb_smoke.sh --require-shellcheck
+
   host-gcc-g4-upstream:
     name: G1/G4 Host GCC Release (-Werror) + G4 + Upstream 6 Suites
     needs: [changes]
@@ -559,6 +589,7 @@ jobs:
     needs:
       - changes
       - compliance-fast
+      - evb-smoke-contract
       - host-gcc-g4-upstream
       - host-clang
       - host-sanitizers
@@ -578,6 +609,7 @@ jobs:
           RUN_UPSTREAM: ${{ needs.changes.outputs.run_upstream }}
           RES_CHANGES: ${{ needs.changes.result }}
           RES_COMPLIANCE: ${{ needs.compliance-fast.result }}
+          RES_EVB_SMOKE: ${{ needs.evb-smoke-contract.result }}
           RES_GCC: ${{ needs.host-gcc-g4-upstream.result }}
           RES_CLANG: ${{ needs.host-clang.result }}
           RES_SAN: ${{ needs.host-sanitizers.result }}
@@ -594,6 +626,7 @@ jobs:
             echo "| :--- | :--- | :---: |"
             echo "| \`changes\` | Smart path router | \`${RES_CHANGES}\` |"
             echo "| \`compliance-fast\` | G6 compliance (when AArch64 skipped) | \`${RES_COMPLIANCE}\` |"
+            echo "| \`evb-smoke-contract\` | G7 \`release_evb_smoke.sh\` syntax, \`shellcheck\`, \`--help\` & \`--dry-run\` 4-suite gate | \`${RES_EVB_SMOKE}\` |"
             echo "| \`host-gcc-g4-upstream\` | GCC Release (\`-Werror\`, \`SIM=ON\`) + CTest + G4 + Upstream 6 suites | \`${RES_GCC}\` |"
             echo "| \`host-clang\` | Clang Release (\`-Werror\`, \`SIM=ON\`) + CTest | \`${RES_CLANG}\` |"
             echo "| \`host-sanitizers\` | ASan+UBSan+LSan (\`SIM=ON\`) + TSan \`test_ggml_backend\` | \`${RES_SAN}\` |"
@@ -605,9 +638,14 @@ jobs:
             echo "FAIL: changes job did not succeed (${RES_CHANGES})" >&2
             exit 1
           fi
+          if [ "${RES_EVB_SMOKE}" != "success" ]; then
+            echo "FAIL: required evb-smoke-contract job did not succeed (${RES_EVB_SMOKE})" >&2
+            exit 1
+          fi
 
           for pair in \
             "compliance-fast:${RES_COMPLIANCE}" \
+            "evb-smoke-contract:${RES_EVB_SMOKE}" \
             "host-gcc-g4-upstream:${RES_GCC}" \
             "host-clang:${RES_CLANG}" \
             "host-sanitizers:${RES_SAN}" \

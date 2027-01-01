@@ -16,7 +16,7 @@
 | **G4** | 零硬件上游 `llama.cpp` 插件 E2E + 6 套官方后端测试 | 否（GitHub Actions） | `tools/gen_synthetic_gguf.py`、`tools/run_llama_e2e_ci.sh`、`tools/run_upstream_plugin_ci.sh` | 插件动态加载失败、GGML Backend API v3 符号断链、图匹配退化（`fallback>0`）、单算子 `op_params`/广播/视图回归、多后端调度器与采样链不兼容、核心架构/多模态投影器回归 |
 | **G5** | 双架构容器单 `.deb` 6 步验收（`arm64` QEMU + PCIe `amd64` Ubuntu 16.04/22.04） | 否（GitHub Actions + Docker/QEMU） | `packaging/test_debs_qemu.sh`、`packaging/test_debs_pcie_docker.sh`、`packaging/build_debs.sh`、`packaging/build_pcie_debs.sh`、`packaging/upstream.env` | `.deb` 依赖缺失、`GLIBC > 2.23`（amd64）、`RUNPATH`/`OpenSSL 3.0`/`GGML_BACKEND_DIR` 断链、4 套件（llama/whisper/sd/omni）`preinst` 命令冲突拦截失效、旧双包与旧 `cv84x6-gguf-jit-omni` 平滑替换失败、零 env 环境变量丢失、三套插件（v3/v4/omni）`dlopen` 或路由/预热开关故障、`apt purge` 误删 `/data/llama-data` |
 | **G6** | 仓库合规、卫生与三套插件 **25 符号**白名单 | 否（GitHub Actions） | `tools/ci_compliance_check.sh`、`packaging/ci_bmlib_stub/allowed_bmlib_symbols.txt` | `VERSION` 与 Tag 不一致、模型名硬编码、本地路径/私网 IP/凭据/内部单号泄露、任一插件（v3/v4/omni）引入 `libbmrt.so`/`libgomp.so` 或越权 `libbmlib` 符号、损坏 `.deb` 或长清单含 CI stub 渗入 |
-| **G7** | 极简实硅终审（随机算子 Fuzz + 轻量双架构真机冒烟） | **是（发版前 1–5 分钟）** | `tools/cv84x6_silicon_fuzz.cpp`、`tools/release_evb_smoke.sh` | 真机固件/DMA/缓存一致性异常、1/2/4 核物理绑核实硅故障、1024 MiB 真实 ION 脏显存回归、单一 `.deb` 真机安装/三套件零 env 探活与 `:8000` 服务共存回归、性能断崖 |
+| **G7** | 统一单包全 4 套件实硅终审（随机算子 Fuzz + 4 套件全功能与退场核验） | **是（发版前 1–5 分钟）** | `tools/cv84x6_silicon_fuzz.cpp`、`tools/release_evb_smoke.sh`、`.github/workflows/release-gate.yml`（可选 `evb-full-silicon-gate`） | 真机固件/DMA/缓存一致性异常、1/2/4 核物理绑核实硅故障、1024 MiB 真实 ION 脏显存回归、单一 `.deb` 替换旧 `cv84x6-gguf-jit-omni` 冲突、4 套件零 env 与 25/25 ELF 退化、LLM/Embed/Rerank/OCR/Whisper/SD/Omni 单双工功能或时延回归、`:8000` 共存/ION/dmesg 退场异常 |
 
 ---
 
@@ -140,14 +140,15 @@ bash tools/ci_compliance_check.sh --mode release --tag v1.4.2 \
 1. **`.github/workflows/ci.yml`（日常 PR 与 `main` 推送自动触发）**：
    - `changes`（Stage 0 智能路径路由）→ 按改动类型调度：
      - `compliance-fast`：文档类改动零编译快速 G6 合规门禁；
+     - `evb-smoke-contract`：每次 PR/推送自动执行 `tools/release_evb_smoke.sh` 的 `bash -n` 语法检查、`shellcheck -S error`（0 error）、`--help` 与 `--dry-run --all-suites` 4 套件契约校验及 `tools/test_release_evb_smoke.sh` 干跑自测；
      - `host-gcc-g4-upstream`：GCC Release（`-Werror`, `SIM=ON`）34/34 CTest → G4 `tools/run_llama_e2e_ci.sh` → 上游 6 套后端插件测试 `tools/run_upstream_plugin_ci.sh`；
      - `host-clang`：Clang Release（`-Werror`, `SIM=ON`）34/34 CTest；
      - `host-sanitizers`：GCC Debug ASan+UBSan+LSan（`-Werror`, `SIM=ON`）34/34 CTest + TSan `test_ggml_backend`；
      - `sim-fullstack-e2e`：基于 25 符号宿主机桩的真实 NPU ISA 全链路仿真 CI（C1–C7，含 SD 22/22 与 Omni 17/17）；
      - `aarch64-cross-compliance`：构建 25 符号桩 → AArch64 交叉编译 `libggml-cv84x6.so`（`SIM=OFF`, `-Werror`）→ G6 25 符号 ABI 与合规门禁；
-     - `ci-gate`：汇总所有必跑 Job 结果。
+     - `ci-gate`：汇总所有必跑 Job 结果（含 `evb-smoke-contract`）。
 2. **`.github/workflows/release-gate.yml`（推送 `v*` Tag 或手动 `workflow_dispatch` 触发）**：
-   - `host-gates`：读取 `packaging/upstream.env` 锁定版本执行全套宿主机门禁（34/34 CTest + G4 + 6 套上游插件测试）+ Release Tag 与 `VERSION` 一致性校验；
+   - `host-gates`：读取 `packaging/upstream.env` 锁定版本执行全套宿主机门禁（34/34 CTest + G4 + 6 套上游插件测试）、Release Tag 与 `VERSION` 一致性校验，以及 `tools/release_evb_smoke.sh --dry-run --all-suites` 全 4 套件检查项清单与 `shellcheck` 强校验；
    - `sim-fullstack-e2e`：真实 NPU ISA 全链路仿真 CI（C1–C7）；
    - `package-and-qemu-gate`（SoC `arm64` 前置门禁）：
      - 校验目标 Tag 不存在既有 Release（严禁覆盖）；
@@ -159,41 +160,70 @@ bash tools/ci_compliance_check.sh --mode release --tag v1.4.2 \
      - 运行 `packaging/build_pcie_debs.sh` 在 Ubuntu 16.04（`GLIBC <= 2.23`）Docker 构建器中构建 `cv84x6-gguf-jit_<VERSION>_amd64.deb`、`.sha256` 与 `SHA256SUMS`；
      - 解包 `.deb` 对全部 4 套件插件执行 G6 25/25 符号白名单与零 stub 校验，随后执行 G5 `packaging/test_debs_pcie_docker.sh`（`ubuntu:16.04` + `ubuntu:22.04` 双发行版 6 步容器验收）并上传产物；
    - `draft-release`（双架构合流终检与草稿发布）：
-     - 待 `host-gates`、`sim-fullstack-e2e`、`package-and-qemu-gate`、`package-pcie-amd64-gate` 全部通过后，汇合双架构 `.deb` 与 `.sha256`，生成统一 `SHA256SUMS`，复核两架构全部 8 份打包插件精确 25/25 `libbmlib` 与零 stub 泄露；若为 `v*` Tag 触发，则自动创建非覆盖 **`Draft` GitHub Release**，等待 G7 真机终审后人工 Publish。
+     - 待 `host-gates`、`sim-fullstack-e2e`、`package-and-qemu-gate`、`package-pcie-amd64-gate` 全部通过后，汇合双架构 `.deb` 与 `.sha256`，生成统一 `SHA256SUMS`，复核两架构全部 8 份打包插件精确 25/25 `libbmlib` 与零 stub 泄露；若为 `v*` Tag 触发，则自动创建非覆盖 **`Draft` GitHub Release**，等待 G7 真机终审后人工 Publish；
+   - `evb-full-silicon-gate`（可选实机 EVB Gate）：
+     - 仅在手动 `workflow_dispatch` 显式勾选 `run_evb_live: true` 时激活，调度到可配置 `evb_runner_label`（默认 `self-hosted-evb`）的 self-hosted EVB Runner；
+     - 自动下载本轮 `package-and-qemu-gate` 产出的 `arm64` 统一 `.deb` Artifact，全部 SSH 目标/口令与 EVB 模型路径均通过 GitHub Secrets / Repository Variables 注入（零硬编码），运行 `tools/release_evb_smoke.sh` 并将结构化 JSON/Markdown 报告上传为 Artifact 且写入 `GITHUB_STEP_SUMMARY`。
 
 ---
 
-## 4. G7 极简真机终审（EVB 发版最后一道闸）
+## 4. G7 统一单包全 4 套件实硅终审（EVB 发版最后一道闸）
 
-G1–G6 全部绿灯后，在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）上运行 `tools/release_evb_smoke.sh` 完成发版前最后确认（全程通常 **1–3 分钟**，目标 `<= 5 分钟`）：
+G1–G6 全部绿灯后，在真实 CV84X6 EVB（Ubuntu 22.04 `arm64`）上运行 `tools/release_evb_smoke.sh` 完成发版前全 4 套件实硅终审，并支持通过 `--report-json` / `--report-md` 输出结构化验收报告，以及通过 `--dry-run` 在无硬件宿主机/CI 上做契约自检。
 
-### 4.1 G7-A：确定性随机算子组合实硅 Fuzz（`cv84x6_silicon_fuzz`，约 1.5s，零模型下载）
-- 以固定种子（默认 `--seed 20261222 --iters 20 --poison-mib 1024`）在真实 NPU 上执行 **220 组随机化算子与拓扑组合**，覆盖 4 大算子族（DQ2 全位宽含尾列、BF16+PostAct/Fused GLU、GQA+GDN CB B=4、Sparse MoE `GDMA_gather`+PLE）与 5 种核宽拓扑（`[0]`、`[3]`、`[0,1]`、`[2,3]`、`[0,1,2,3]`）；
+### 4.1 G7-A：确定性随机算子组合实硅 Fuzz（`cv84x6_silicon_fuzz`，零模型下载）
+- 以固定种子（默认 `--seed 20261222 --iters 20 --poison-mib 1024`）在真实 NPU 上执行随机化算子与拓扑组合，覆盖 4 大算子族（DQ2 全位宽含尾列、BF16+PostAct/Fused GLU、GQA+GDN CB B=4、Sparse MoE `GDMA_gather`+PLE）与 5 种核宽拓扑（`[0]`、`[3]`、`[0,1]`、`[2,3]`、`[0,1,2,3]`）；
 - 分配前对 1024 MiB ION 写入 `0x7FFF7FFF` NaN 投毒载荷，强制断言：`Cos >= 0.999`、`0 NaN/Inf`、`ION leaked_delta = 0 B`、`mbox fails = 0`。
 
-### 4.2 G7-B：单一整合 `.deb` 生命周期 + 轻量复杂真机模型（约 65s）
-- 校验 `SHA256SUMS` 并执行 `apt-get install` 安装单一候选包 `cv84x6-gguf-jit_<VERSION>_arm64.deb`；
-- 在全新 `env -i bash -lc` 零手动环境变量下核查三套件 `PATH`（`llama-cli`、`whisper-cli`、`sd-cli`）、`GGML_BACKEND_PATH`、`LLAMA_CACHE=/data/llama-data`、双 ABI 插件 `readelf -d`（0 `libbmrt.so` / 0 `libgomp.so`）与 `llama-cli --list-devices` 发现 `CV84X6`、`whisper-cli --help`、`sd-cli --help`；
-- 在两类轻量且结构复杂的真实开源模型上执行真机端到端回归（推荐 **Hybrid GDN+FA**：`Qwen3.5-0.8B-Q4_K_M` 或 `Qwen3.5-4B-Q4_K_M`，叠加 **64-Expert Sparse MoE**：`OLMoE-1B-7B-0924-Instruct-Q4_K_M`）：
-  - 干净内存 vs `CV84X6_POISON_ION_MIB=1024` 贪心输出 **100% 逐字节一致**、`fallback = 0`；
-  - 短语料 PPL 无异常、`pp512` / `tg128` 吞吐达标（不低于预设防退化阈值）；
-  - `llama-batched-bench B=8` 连续合批 `fallback = 0`；
-- 校验同板既有服务（如 `--coexist-url http://127.0.0.1:8000/`）存活正常；
-- 写入 `/data/llama-data` 哨兵文件并执行 `apt-get purge -y cv84x6-gguf-jit`，核查 `/opt/sophon/cv84x6-gguf-jit` 与配置彻底清空、用户数据保留、临时目录删除、`ION used = 0 B`、`mbox fails = 0`。
+### 4.2 G7-B & G7-C：统一单包 4 套件全生命周期与全功能实测
+在完全兼容既有 `G7-B`（`--model-hybrid` / `--model-moe`、`--deb-dir`）的基础上，统一覆盖全部 4 套件 8 项实硅门禁（支持显式传参或 `--auto-discover` / `--model-dir` 自动发现板端模型）：
+1. **统一单包 4 套件零环境与 25/25 ELF 检查（`suite_zero_env`）**：
+   - 校验 `SHA256SUMS` 与 `.deb` 控制字段对旧 `cv84x6-gguf-jit-omni` 的无冲突替换声明，安装后确认旧独立 omni 包及 `/etc/{profile.d,environment.d}` 残留已清除；
+   - 在全新 `env -i ... bash -lc` 零手动环境变量下核查 `llama-cli` / `llama-bench` / `llama-embedding` / `llama-server` / `llama-mtmd-cli`、`whisper-cli`、`sd-cli`、`llama-omni-server` / `llama-omni-cli` 包装器均命中 `/opt/sophon/cv84x6-gguf-jit/bin/*`，`GGML_BACKEND_PATH` 与 `LLAMA_CACHE=/data/llama-data` 生效，且 `llama-omni-server` 默认导出 `OMNI_O5_WARMUP_SPEECH=1` 与 `OMNI_T2W_DEVICE=gpu:0`；
+   - 对全部 4 套件插件（`libexec/{llama,whisper,sd,omni}/lib/libggml-cv84x6.so`）逐一核验精确 **25/25 无版本 `libbmlib.so.0` 符号**与 **0 `libbmrt.so` / 0 `libgomp.so`**；
+2. **LLM 常规 + 上下文基准（`--model-llm`）**：实测 `d=0` 与 `d=1024` `pp512`/`tg128` 吞吐 + `1024 MiB` ION 投毒与干净内存贪心输出 100% 逐字节一致（`fallback=0`）；同时完整保留 `--model-hybrid` / `--model-moe`（PPL、`pp512`/`tg128`、CB `B=8`）；
+3. **Embedding & Rerank（`--model-embed` / `--model-rerank`）**：
+   - `llama-embedding` 校验向量维度合法、全元素有限（0 NaN/Inf）、L2 范数非零且正样本余弦相似度严格高于无关负样本（`fallback=0`）；
+   - `llama-server --reranking`（`/v1/rerank`）校验打分有限且相关文档排名严格领先无关文档（`fallback=0`）；
+4. **专职文档 OCR（`PaddleOCR-VL-1.8`，`--model-ocr` + `--mmproj-ocr`）**：通过 `llama-mtmd-cli --jinja` 依次验证文字（`OCR:`）、表格（`Table Recognition:`）与公式（`Formula Recognition:`）识别（未提供样例图时自动生成纯标准库高对比度测试 PNG），断言 0 NaN、非空输出、`vit_fused > 0`、`fallback=0`；
+5. **Whisper ASR（`--model-whisper`）**：通过 `whisper-cli` 验证音频转写完成、0 NaN/Inf 且确认命中 `CV84X6` 后端（支持 `--whisper-wav` 传入真实语音或自动生成 16 kHz PCM WAV）；
+6. **Diffusion（`sd-cli`，`--model-sd`）**：验证输出合法非空 PNG、尺寸与 `--sd-width`/`--sd-height` 一致、图像载荷非恒定且 0 NaN/Inf（多组件 DiT 可通过 `--sd-extra-args` 传入 `--llm`/`--vae`）；
+7. **Omni 全双工 & 单工 TTS（`llama-omni-server`，`--model-omni-dir`）**：在默认预热 `OMNI_O5_WARMUP_SPEECH=1` 下启动 `llama-omni-server`，通过纯标准库 WebSocket 客户端依次验证：
+   - **Simplex TTS**：产出合法 24 kHz WAV、`0 NaN/Inf`、`peak <= 1.0`、`rms > 0`；
+   - **1 Hz Full-Duplex**：6 单元流式会话，硬门禁断言 `unit#5 < 880 ms`（可通过 `--omni-unit5-max-ms` 调整）；
+   - **`540×960` 多切片图文**：无越界崩溃、非空输出、`fallback=0`（`fb=0`）；
+8. **完整退场核验（`cleanup_readback`）**：
+   - 保数据 `apt-get purge -y cv84x6-gguf-jit` 校验 `/opt/sophon/cv84x6-gguf-jit` 与 `/etc` 配置清空且 `/data/llama-data` 哨兵完好；
+   - 清理临时测试目录、核验 `--coexist-url` 服务 HTTP 200、`ION == 0 B`、`mbox fails == 0`、`dmesg` 无新增严重硬件报错且无残留测试进程。
 
-### 4.3 参数化执行示例（无任何硬编码主机/口令）
+### 4.3 参数化执行示例（零硬编码主机/口令/私有路径）
 
 ```bash
-# 方式 1：直接在 EVB 本机执行
+# 方式 0：无硬件宿主机 / CI 干跑与契约自测（零 SSH、零板卡访问）
+bash tools/release_evb_smoke.sh \
+  --dry-run --all-suites --allow-skip-g7a \
+  --report-json /tmp/evb_dry_run.json \
+  --report-md /tmp/evb_dry_run.md
+bash tools/test_release_evb_smoke.sh --require-shellcheck
+
+# 方式 1：直接在 EVB 本机执行统一单包全 4 套件实测
 bash tools/release_evb_smoke.sh \
   --mode local \
-  --fuzz-bin /path/to/build-evb/cv84x6_silicon_fuzz \
-  --deb-dir /path/to/out/deb \
-  --model-hybrid /path/to/Qwen3.5-4B-Q4_K_M.gguf \
-  --model-moe /path/to/olmoe-1b-7b-0924-instruct-q4_k_m.gguf \
-  --coexist-url http://127.0.0.1:8000/
+  --fuzz-bin /path/to/cv84x6_silicon_fuzz \
+  --deb-dir /path/to/out/deb-arm64 \
+  --model-llm /data/llama-data/Qwen3-4B-Q4_K_M.gguf \
+  --model-embed /data/llama-data/Qwen3-Embedding-0.6B-Q8_0.gguf \
+  --model-rerank /data/llama-data/Qwen3-Reranker-0.6B-Q8_0.gguf \
+  --model-ocr /data/llama-data/PaddleOCR-VL-1.8-GGUF.gguf \
+  --mmproj-ocr /data/llama-data/PaddleOCR-VL-1.8-GGUF-mmproj.gguf \
+  --model-whisper /data/llama-data/ggml-large-v3-turbo-q5_0.bin \
+  --model-sd /data/llama-data/sd-model.gguf \
+  --model-omni-dir /data/llama-data/minicpm-o-5_5 \
+  --coexist-url http://127.0.0.1:8000/ \
+  --report-json ./evb_smoke_report.json \
+  --report-md ./evb_smoke_report.md
 
-# 方式 2：从宿主机通过 SSH 调度到 EVB（凭据仅通过环境变量传入，绝不落盘）
+# 方式 2：从宿主机通过 SSH 调度到 EVB（亦支持 --auto-discover / --model-dir 自动发现模型）
 export EVB_SSH_PASS='***'
 export EVB_SUDO_PASS='***'
 bash tools/release_evb_smoke.sh \
@@ -202,12 +232,30 @@ bash tools/release_evb_smoke.sh \
   --ssh-port 22 \
   --ssh-pass-env EVB_SSH_PASS \
   --sudo-pass-env EVB_SUDO_PASS \
-  --fuzz-bin /path/to/build-evb/cv84x6_silicon_fuzz \
-  --deb-dir /path/to/out/deb \
-  --model-hybrid /path/to/Qwen3.5-4B-Q4_K_M.gguf \
-  --model-moe /path/to/olmoe-1b-7b-0924-instruct-q4_k_m.gguf \
-  --coexist-url http://127.0.0.1:8000/
+  --fuzz-bin /path/to/cv84x6_silicon_fuzz \
+  --deb-dir ./out/deb-arm64 \
+  --model-dir /data/llama-data \
+  --coexist-url http://127.0.0.1:8000/ \
+  --report-json ./evb_smoke_report.json \
+  --report-md ./evb_smoke_report.md
 ```
+
+### 4.4 通过 GitHub Actions `release-gate.yml` 触发实硅 EVB Gate
+
+在 GitHub 仓库 **Actions → Release Gate → Run workflow**（或 `gh workflow run release-gate.yml`）中手动触发时：
+
+| 输入参数 | 默认值 | 说明 |
+|---|---|---|
+| `tag` | `""` | 可选发布 Tag（如 `v1.5.0`），留空则按 PR 模式校验合规 |
+| `run_evb_live` | `false` | 勾选 `true` 后在 `package-and-qemu-gate` 产物构建完成时激活 `evb-full-silicon-gate` Job |
+| `evb_runner_label` | `self-hosted-evb` | 绑定到实机 EVB（或可直连 EVB 宿主机）的 self-hosted Runner 标签 |
+| `evb_smoke_mode` | `ssh` | `ssh`（由 Runner 通过 SSH 调度至 EVB）或 `local`（Runner 直接运行于 EVB 本机） |
+
+运行前在仓库 **Settings → Secrets and variables → Actions** 配置注入项（仓库源码零硬编码）：
+- **Secrets**：`EVB_SSH_TARGET`（`user@host`，`ssh` 模式必填）、`EVB_SSH_PASS`（可选）、`EVB_SUDO_PASS`（可选）；
+- **Variables**：`EVB_SSH_PORT`（默认 `22`）、`EVB_WORK_DIR`（默认 `/data/gguf_jit_rel_test`）、`EVB_FUZZ_BIN`、`EVB_MODEL_DIR`（或按需单独指定 `EVB_MODEL_LLM` / `EVB_MODEL_HYBRID` / `EVB_MODEL_MOE` / `EVB_MODEL_EMBED` / `EVB_MODEL_RERANK` / `EVB_MODEL_OCR` / `EVB_MMPROJ_OCR` / `EVB_MODEL_WHISPER` / `EVB_WHISPER_WAV` / `EVB_MODEL_SD` / `EVB_SD_EXTRA_ARGS` / `EVB_MODEL_OMNI_DIR` / `EVB_OMNI_ASSETS_DIR` / `EVB_COEXIST_URL`）。
+
+执行完成后，`evb-full-silicon-gate` 会自动将 Markdown 验收表写入 `GITHUB_STEP_SUMMARY`，并将完整 JSON + Markdown 报告打包上传为 `cv84x6-gguf-jit-evb-report-<ref>` Artifact。
 
 ---
 

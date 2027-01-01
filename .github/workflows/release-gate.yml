@@ -10,6 +10,24 @@ on:
         description: 'Optional tag to validate in release mode (leave empty for dry-run)'
         required: false
         default: ''
+      run_evb_live:
+        description: 'Run optional G7 live on-silicon 4-suite EVB gate on self-hosted runner'
+        type: boolean
+        required: false
+        default: false
+      evb_runner_label:
+        description: 'Self-hosted EVB runner label (used when run_evb_live is true)'
+        type: string
+        required: false
+        default: 'self-hosted-evb'
+      evb_smoke_mode:
+        description: 'EVB smoke execution mode when run_evb_live is true (ssh or local)'
+        type: choice
+        options:
+          - ssh
+          - local
+        required: false
+        default: 'ssh'
 
 permissions:
   contents: read
@@ -61,6 +79,23 @@ jobs:
           else
             bash tools/ci_compliance_check.sh --mode pr
           fi
+
+      - name: Validate G7 EVB full 4-suite smoke script (shellcheck & --dry-run checklist)
+        run: |
+          set -euo pipefail
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends shellcheck
+          fi
+          bash -n tools/release_evb_smoke.sh
+          shellcheck -S error tools/release_evb_smoke.sh
+          bash tools/release_evb_smoke.sh \
+            --dry-run \
+            --all-suites \
+            --allow-skip-g7a \
+            --report-json "${RUNNER_TEMP}/release_evb_dryrun.json" \
+            --report-md "${RUNNER_TEMP}/release_evb_dryrun.md"
+          bash tools/test_release_evb_smoke.sh --require-shellcheck
 
       - name: Cache upstream llama.cpp host build
         id: cache-llama-host
@@ -1063,3 +1098,123 @@ jobs:
             --draft \
             --title "${TAG}" \
             --notes-file "${NOTES_FILE}"
+
+  evb-full-silicon-gate:
+    name: G7 Optional On-Silicon Full 4-Suite EVB Gate
+    needs: [package-and-qemu-gate]
+    if: github.event_name == 'workflow_dispatch' && inputs.run_evb_live == true
+    runs-on: ${{ inputs.evb_runner_label || 'self-hosted-evb' }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute artifact ref name
+        id: meta
+        run: |
+          set -euo pipefail
+          SAFE_REF_NAME="$(printf '%s' "${GITHUB_REF_NAME}" | tr -c 'A-Za-z0-9._-' '-')"
+          echo "ARTIFACT_REF_NAME=${SAFE_REF_NAME}" >> "${GITHUB_OUTPUT}"
+
+      - name: Download unified arm64 .deb artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-deb-arm64-${{ steps.meta.outputs.ARTIFACT_REF_NAME }}
+          path: out/deb-arm64
+
+      - name: Run G7 full 4-suite on-silicon EVB smoke gate
+        env:
+          EVB_SMOKE_MODE: ${{ inputs.evb_smoke_mode || 'ssh' }}
+          EVB_SSH_TARGET: ${{ secrets.EVB_SSH_TARGET }}
+          EVB_SSH_PORT: ${{ vars.EVB_SSH_PORT || '22' }}
+          EVB_SSH_PASS: ${{ secrets.EVB_SSH_PASS }}
+          EVB_SUDO_PASS: ${{ secrets.EVB_SUDO_PASS }}
+          EVB_WORK_DIR: ${{ vars.EVB_WORK_DIR || '/data/gguf_jit_rel_test' }}
+          EVB_FUZZ_BIN: ${{ vars.EVB_FUZZ_BIN }}
+          EVB_MODEL_DIR: ${{ vars.EVB_MODEL_DIR }}
+          EVB_MODEL_HYBRID: ${{ vars.EVB_MODEL_HYBRID }}
+          EVB_MODEL_MOE: ${{ vars.EVB_MODEL_MOE }}
+          EVB_MODEL_LLM: ${{ vars.EVB_MODEL_LLM }}
+          EVB_MODEL_EMBED: ${{ vars.EVB_MODEL_EMBED }}
+          EVB_MODEL_RERANK: ${{ vars.EVB_MODEL_RERANK }}
+          EVB_MODEL_OCR: ${{ vars.EVB_MODEL_OCR }}
+          EVB_MMPROJ_OCR: ${{ vars.EVB_MMPROJ_OCR }}
+          EVB_MODEL_WHISPER: ${{ vars.EVB_MODEL_WHISPER }}
+          EVB_WHISPER_WAV: ${{ vars.EVB_WHISPER_WAV }}
+          EVB_MODEL_SD: ${{ vars.EVB_MODEL_SD }}
+          EVB_SD_EXTRA_ARGS: ${{ vars.EVB_SD_EXTRA_ARGS }}
+          EVB_MODEL_OMNI_DIR: ${{ vars.EVB_MODEL_OMNI_DIR }}
+          EVB_OMNI_ASSETS_DIR: ${{ vars.EVB_OMNI_ASSETS_DIR }}
+          EVB_COEXIST_URL: ${{ vars.EVB_COEXIST_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p out/evb-report
+          ARGS=(
+            --mode "${EVB_SMOKE_MODE}"
+            --deb-dir "${PWD}/out/deb-arm64"
+            --work-dir "${EVB_WORK_DIR}"
+            --report-json "${PWD}/out/evb-report/evb_smoke_report.json"
+            --report-md "${PWD}/out/evb-report/evb_smoke_report.md"
+          )
+          if [ "${EVB_SMOKE_MODE}" = "ssh" ]; then
+            if [ -z "${EVB_SSH_TARGET}" ]; then
+              echo "ERROR: EVB_SSH_TARGET secret must be configured when evb_smoke_mode=ssh" >&2
+              exit 1
+            fi
+            ARGS+=(--ssh-target "${EVB_SSH_TARGET}" --ssh-port "${EVB_SSH_PORT}")
+            [ -n "${EVB_SSH_PASS}" ] && ARGS+=(--ssh-pass-env EVB_SSH_PASS)
+            [ -n "${EVB_SUDO_PASS}" ] && ARGS+=(--sudo-pass-env EVB_SUDO_PASS)
+          else
+            [ -n "${EVB_SUDO_PASS}" ] && ARGS+=(--sudo-pass-env EVB_SUDO_PASS)
+          fi
+
+          if [ -n "${EVB_FUZZ_BIN}" ]; then
+            ARGS+=(--fuzz-bin "${EVB_FUZZ_BIN}")
+          else
+            ARGS+=(--allow-skip-g7a)
+          fi
+          if [ -n "${EVB_MODEL_DIR}" ]; then
+            ARGS+=(--model-dir "${EVB_MODEL_DIR}")
+          else
+            ARGS+=(--auto-discover)
+          fi
+          [ -n "${EVB_MODEL_HYBRID}" ]    && ARGS+=(--model-hybrid "${EVB_MODEL_HYBRID}")
+          [ -n "${EVB_MODEL_MOE}" ]       && ARGS+=(--model-moe "${EVB_MODEL_MOE}")
+          [ -n "${EVB_MODEL_LLM}" ]       && ARGS+=(--model-llm "${EVB_MODEL_LLM}")
+          [ -n "${EVB_MODEL_EMBED}" ]     && ARGS+=(--model-embed "${EVB_MODEL_EMBED}")
+          [ -n "${EVB_MODEL_RERANK}" ]    && ARGS+=(--model-rerank "${EVB_MODEL_RERANK}")
+          [ -n "${EVB_MODEL_OCR}" ]       && ARGS+=(--model-ocr "${EVB_MODEL_OCR}")
+          [ -n "${EVB_MMPROJ_OCR}" ]      && ARGS+=(--mmproj-ocr "${EVB_MMPROJ_OCR}")
+          [ -n "${EVB_MODEL_WHISPER}" ]   && ARGS+=(--model-whisper "${EVB_MODEL_WHISPER}")
+          [ -n "${EVB_WHISPER_WAV}" ]     && ARGS+=(--whisper-wav "${EVB_WHISPER_WAV}")
+          [ -n "${EVB_MODEL_SD}" ]        && ARGS+=(--model-sd "${EVB_MODEL_SD}")
+          [ -n "${EVB_SD_EXTRA_ARGS}" ]   && ARGS+=(--sd-extra-args "${EVB_SD_EXTRA_ARGS}")
+          [ -n "${EVB_MODEL_OMNI_DIR}" ]  && ARGS+=(--model-omni-dir "${EVB_MODEL_OMNI_DIR}")
+          [ -n "${EVB_OMNI_ASSETS_DIR}" ] && ARGS+=(--omni-assets-dir "${EVB_OMNI_ASSETS_DIR}")
+          [ -n "${EVB_COEXIST_URL}" ]     && ARGS+=(--coexist-url "${EVB_COEXIST_URL}")
+
+          bash tools/release_evb_smoke.sh "${ARGS[@]}"
+
+      - name: Publish EVB silicon report to job summary
+        if: always()
+        run: |
+          set -euo pipefail
+          if [ -f out/evb-report/evb_smoke_report.md ]; then
+            cat out/evb-report/evb_smoke_report.md >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "## CV84X6 EVB Release Smoke Report" >> "${GITHUB_STEP_SUMMARY}"
+            echo "" >> "${GITHUB_STEP_SUMMARY}"
+            echo "No Markdown report file was produced (check runner logs above)." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      - name: Upload EVB silicon JSON and Markdown report artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cv84x6-gguf-jit-evb-report-${{ steps.meta.outputs.ARTIFACT_REF_NAME }}
+          path: |
+            out/evb-report/*.json
+            out/evb-report/*.md
+          if-no-files-found: warn
