@@ -2,7 +2,7 @@
 
 ## ⚠️ 本项目为99% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`**、**`OpenBMB/llama.cpp-omni`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **63 款开源社区模型**（覆盖 LLM / MoE / VLM / 全双工 Omni / Embedding / Rerank / ASR / TTS / Diffusion / ONNX）。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`**、**`OpenBMB/llama.cpp-omni`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **69 款开源社区模型**（覆盖 LLM / MoE / VLM / 文档 OCR / 语音 S2S / 全双工 Omni / Embedding / Rerank / ASR / TTS / Diffusion 编辑与音视频生成 / ONNX）。
 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
@@ -136,7 +136,7 @@ llama-omni-server --list-devices
 
 ## 从源码构建
 
-### 1. 构建上游 `llama.cpp v1.2.0`（EVB aarch64，0 行源码改动）
+### 1. 构建上游 `llama.cpp v1.3.0`（EVB aarch64，0 行源码改动）
 
 > CV84X6 5.10 内核 `/proc/cpuinfo` 的 `Features` 字段为空，需显式开启 `ARMv8.2-A + FP16 + DotProd`。
 
@@ -326,11 +326,11 @@ bash tools/run_sim_selftest.sh --build-dir ./build-sim --llama-bin /path/to/llam
 include/cv84x6/   公共头文件（ISA、GGUF、运行时、通用/MoE/MTP/Qwen4/ViT/语音/扩散 JIT、GGML 后端接口）
 src/              纯 C++17 核心实现与模块化后端目录（src/backend/）
 sim/              可选无 EVB 全链路仿真器（Drop-in libcv84x6_sim_bmlib.so：6 拓扑、CUDA 加速核、9 引擎离散事件计时与实硅标定档位 sim/hw_profile.hpp）
-tests/            31 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双/四 Rank 仿真、HC PP=2/4 切分仿真、Q5_0/Q5_1/NVFP4、流式 Conformer 与 50-op 奇偶校验）
+tests/            34 组宿主机/板端 CTest 回归测试（含 G2 离线 ISA 静态审计、G3 开源软件 ISA 仿真器、C2C AllReduce 双/四 Rank 仿真、HC PP=2/4 切分仿真、Q5_0/Q5_1/NVFP4/MXFP4、流式 Conformer/ShortConv 与 50-op 奇偶校验）
 tools/            独立 CLI、G4 合成 GGUF E2E CI、上游 6 套插件测试、G6 合规门禁、G7 实硅 Fuzz/终审、无 EVB 仿真自测（run_sim_selftest.sh / run_sim_ci.sh）与评测工具
 docs/             Release 测试与无实机 CI 流程手册（docs/release-testing.md）及深度性能消融/审计报告
 .github/workflows GitHub Actions 无实机 CI（ci.yml）与发版门禁/ARM64 QEMU 单一 .deb 打包流水线（release-gate.yml）
-VERSION           唯一版本源（SemVer，当前 1.3.0）
+VERSION           唯一版本源（SemVer，当前 1.4.2）
 packaging/        上游锁定清单（upstream.env）、自动探测（check_upstream_releases.sh）、单一 arm64 .deb 打包（build_debs.sh）、25 符号洁净 CI stub（ci_bmlib_stub/）与 QEMU 验收（test_debs_qemu.sh）
 AGENTS.md         给 Code Agent 的仓库开发提示词、工程红线、经验沉淀契约与发版规范
 TODO.md           P0/P1/P2/P3 多前端与全类别模型生态适配路线图
