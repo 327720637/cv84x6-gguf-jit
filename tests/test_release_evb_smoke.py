@@ -1456,6 +1456,46 @@ run_sudo() {
             self.assertEqual(rc_x12, 0, err_x12)
             self.assertEqual((out_x12["MODEL_OCR"], out_x12["MMPROJ_OCR"]), (str(f_x12["a"]), str(f_x12["P"])))
 
+            # Multi-segment quantization suffixes (e.g. Q4_K_M, Q5_K_S, IQ4_XS) must pair in both
+            # directions while still refusing cross-version mismatches.
+            def run_custom_ocr_dir(tag, mains, projs, explicit_key=None, explicit_name=None):
+                sub = w / f"multi_quant_{tag}"
+                sub.mkdir()
+                created = {}
+                for nm in mains:
+                    p = sub / f"{nm}.gguf"
+                    self._write_minimal_gguf(p, "paddleocr")
+                    created[nm] = p
+                for nm in projs:
+                    p = sub / f"{nm}.gguf"
+                    self._write_minimal_gguf(p, "clip")
+                    created[nm] = p
+                kw = {explicit_key: created[explicit_name]} if explicit_key else {}
+                return run_disc(sub, **kw), created
+
+            for qtag in ("Q4_K_M", "Q5_K_S", "IQ4_XS"):
+                m_nm = f"PaddleOCR-VL-1.8-{qtag}"
+                for p_nm in ("PaddleOCR-VL-1.8-mmproj", "mmproj-PaddleOCR-VL-1.8-f16"):
+                    for side, ename in (("MODEL_OCR", m_nm), ("MMPROJ_OCR", p_nm)):
+                        (rc_q, out_q, err_q), created = run_custom_ocr_dir(
+                            f"{qtag}_{p_nm}_{side}", [m_nm], [p_nm], side, ename
+                        )
+                        self.assertEqual(rc_q, 0, (qtag, p_nm, side, err_q))
+                        self.assertEqual(
+                            (out_q["MODEL_OCR"], out_q["MMPROJ_OCR"]),
+                            (str(created[m_nm]), str(created[p_nm])),
+                        )
+
+            # Cross-version mismatch with multi-segment quant suffix must still be rejected.
+            (rc_xv, _, err_xv), _ = run_custom_ocr_dir(
+                "cross_ver_q4km",
+                ["PaddleOCR-VL-1.8-Q4_K_M"],
+                ["PaddleOCR-VL-1.80-mmproj"],
+                "MODEL_OCR",
+                "PaddleOCR-VL-1.8-Q4_K_M",
+            )
+            self.assertEqual(rc_xv, 1, err_xv)
+
         # 3. Full-line exact equation matching in OCR formula gate (no substring false positives).
         py_ocr = self._extract_heredoc("PY_OCR")
         with tempfile.TemporaryDirectory(dir=".") as root:

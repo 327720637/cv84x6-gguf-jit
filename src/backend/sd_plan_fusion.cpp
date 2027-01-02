@@ -2613,11 +2613,11 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
                 const ggml_tensor* a1 = gn2.input->src[1];
                 if (seg_by_out.count(a0) && is_temb_channel_broadcast(a1, c2.weight->ne[3], batch_n)) {
                     c1_out = a0;
-                    temb_t = peel_reshape_view(a1);
+                    temb_t = peel_identity_reshape(a1);
                     temb_add_idx = ait->second;
                 } else if (seg_by_out.count(a1) && is_temb_channel_broadcast(a0, c2.weight->ne[3], batch_n)) {
                     c1_out = a1;
-                    temb_t = peel_reshape_view(a0);
+                    temb_t = peel_identity_reshape(a0);
                     temb_add_idx = ait->second;
                 }
             }
@@ -4770,13 +4770,11 @@ bool SegmentPlanner::merge_all(std::vector<SdGraphSegment>& out) {
         std::vector<MatchedBlock> blocks;
 
         auto is_const_one = [&](const ggml_tensor* t) -> bool {
-            const ggml_tensor* leaf = peel_reshape_view(t);
-            if (!leaf || leaf->op != GGML_OP_NONE || leaf->type != GGML_TYPE_F32 ||
-                ggml_nelements(leaf) != 1 || !leaf->buffer || !is_static_weight_buf(leaf->buffer)) {
+            if (!is_static_f32_param_view(t, 1)) {
                 return false;
             }
             float v = 0.0f;
-            ggml_backend_tensor_get(leaf, &v, 0, sizeof(float));
+            ggml_backend_tensor_get(t, &v, 0, sizeof(float));
             return std::fabs(v - 1.0f) < 1e-5f;
         };
 

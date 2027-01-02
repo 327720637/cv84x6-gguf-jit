@@ -5,6 +5,7 @@
 #include "weights.hpp"
 #include "ggml-backend.h"
 
+#include <cstring>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -18,6 +19,17 @@ inline bool is_static_weight_buf(ggml_backend_buffer_t buf) noexcept {
            (usage == GGML_BACKEND_BUFFER_USAGE_ANY && !ggml_backend_buffer_is_host(buf));
 }
 
+inline const ggml_tensor* root_view_tensor(const ggml_tensor* t, uint64_t* out_offs = nullptr) noexcept {
+    uint64_t off = 0;
+    int guard = 0;
+    while (t && t->view_src && guard++ < 16) {
+        off += static_cast<uint64_t>(t->view_offs);
+        t = t->view_src;
+    }
+    if (out_offs) *out_offs = off;
+    return (t && t->view_src == nullptr) ? t : nullptr;
+}
+
 inline const ggml_tensor* peel_reshape_view(const ggml_tensor* t) {
     while (t && (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) && t->src[0]) {
         t = t->src[0];
@@ -25,20 +37,83 @@ inline const ggml_tensor* peel_reshape_view(const ggml_tensor* t) {
     return t;
 }
 
+// Unwrap pure zero-offset, full-extent, contiguous RESHAPE/VIEW aliases without ever
+// discarding a non-zero view offset or a narrowed logical subrange.
+inline const ggml_tensor* peel_identity_reshape(const ggml_tensor* t) noexcept {
+    int guard = 0;
+    while (t && guard++ < 16 &&
+           (t->op == GGML_OP_RESHAPE || t->op == GGML_OP_VIEW) &&
+           t->src[0]) {
+        const ggml_tensor* src = t->src[0];
+        if (t->type != src->type) break;
+        if (!ggml_is_contiguous(t) || !ggml_is_contiguous(src)) break;
+        if (ggml_nelements(t) != ggml_nelements(src)) break;
+        if (t->op == GGML_OP_VIEW) {
+            size_t rel_bytes = 0;
+            std::memcpy(&rel_bytes, t->op_params, sizeof(rel_bytes));
+            if (rel_bytes != 0u) break;
+        }
+        uint64_t t_off = 0, s_off = 0;
+        const ggml_tensor* t_root = root_view_tensor(t, &t_off);
+        const ggml_tensor* s_root = root_view_tensor(src, &s_off);
+        if (!t_root || t_root != s_root || t_off != s_off) break;
+        if (t->data && src->data && t->data != src->data) break;
+        t = src;
+    }
+    return t;
+}
+
+inline bool is_valid_contiguous_f32_view(const ggml_tensor* t, int64_t expected_elems) noexcept {
+    if (!t || expected_elems <= 0) return false;
+    if (t->type != GGML_TYPE_F32) return false;
+    if (ggml_nelements(t) != expected_elems) return false;
+    if (!ggml_is_contiguous(t)) return false;
+    uint64_t voff = 0;
+    const ggml_tensor* root = root_view_tensor(t, &voff);
+    if (!root) return false;
+    const size_t t_bytes = ggml_nbytes(t);
+    const size_t r_bytes = ggml_nbytes(root);
+    if (t_bytes > r_bytes || voff > static_cast<uint64_t>(r_bytes - t_bytes)) return false;
+    if (t->data && root->data) {
+        const uintptr_t t_addr = reinterpret_cast<uintptr_t>(t->data);
+        const uintptr_t r_addr = reinterpret_cast<uintptr_t>(root->data);
+        if (t_addr < r_addr || static_cast<uint64_t>(t_addr - r_addr) != voff) return false;
+    }
+    return true;
+}
+
+inline bool is_static_f32_param_view(const ggml_tensor* t, int64_t expected_elems,
+                                     const ggml_tensor** out_root = nullptr) noexcept {
+    if (!is_valid_contiguous_f32_view(t, expected_elems)) return false;
+    const ggml_tensor* leaf = peel_reshape_view(t);
+    if (!leaf || leaf->op != GGML_OP_NONE) return false;
+    const ggml_tensor* leaf_root = root_view_tensor(leaf);
+    const ggml_tensor* view_root = root_view_tensor(t);
+    if (!leaf_root || leaf_root != view_root || leaf_root->op != GGML_OP_NONE) return false;
+    if (!is_static_weight_buf(leaf_root->buffer)) return false;
+    if (out_root) *out_root = leaf_root;
+    return true;
+}
+
+inline bool same_tensor_slice(const ggml_tensor* a, const ggml_tensor* b) noexcept {
+    if (!a || !b) return false;
+    if (a->type != b->type || ggml_nelements(a) != ggml_nelements(b)) return false;
+    uint64_t oa = 0, ob = 0;
+    const ggml_tensor* ra = root_view_tensor(a, &oa);
+    const ggml_tensor* rb = root_view_tensor(b, &ob);
+    return ra != nullptr && ra == rb && oa == ob;
+}
+
 inline bool is_1d_channel_broadcast(const ggml_tensor* t, int64_t C) {
-    if (!t) return false;
-    const ggml_tensor* base = peel_reshape_view(t);
-    if (!base) return false;
-    if (ggml_nelements(t) != C) return false;
+    if (!is_valid_contiguous_f32_view(t, C)) return false;
     return (t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == 1) ||
            (t->ne[0] == C && t->ne[1] == 1 && t->ne[2] == 1 && t->ne[3] == 1);
 }
 
 inline bool is_temb_channel_broadcast(const ggml_tensor* t, int64_t C, int64_t N) {
     if (is_1d_channel_broadcast(t, C)) return true;
-    if (!t || N <= 1 || !peel_reshape_view(t)) return false;
-    return t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == N &&
-           ggml_nelements(t) == C * N;
+    if (!t || N <= 1 || !is_valid_contiguous_f32_view(t, C * N)) return false;
+    return t->ne[0] == 1 && t->ne[1] == 1 && t->ne[2] == C && t->ne[3] == N;
 }
 
 struct PeRopeMatch {

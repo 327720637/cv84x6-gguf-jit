@@ -857,7 +857,9 @@ bool SegmentRun::linear() {
     const uint32_t M = static_cast<uint32_t>(ggml_nrows(seg.input));
     if (M == 0 || K == 0 || N_out == 0) return false;
 
-    BufferContext* wbuf = find_buffer(seg.weight->buffer);
+    const ggml_tensor* w_root = seg.weight;
+    while (w_root && w_root->view_src) w_root = w_root->view_src;
+    BufferContext* wbuf = find_buffer((w_root && w_root->buffer) ? w_root->buffer : seg.weight->buffer);
     if (!wbuf) return false;
 
     uint64_t in_off = 0;

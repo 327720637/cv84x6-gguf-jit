@@ -72,11 +72,9 @@ bool SegmentRun::conv() {
         const uint64_t total_bytes = align_up_sz(q_scale_off + q_bytes, 4096u);
         if (cacheable) {
             qwk = hash_mix(
-                reinterpret_cast<uintptr_t>(seg.weight->data) ^
-                (reinterpret_cast<uintptr_t>(w_buf) * 0x9e3779b97f4a7c15ULL) ^
+                sd_tensor_static_key(seg.weight),
                 (static_cast<uint64_t>(OC) << 32) ^ (static_cast<uint64_t>(IC) << 16) ^
-                (static_cast<uint64_t>(KH) << 8) ^ KW ^ 0xC02D0808ULL,
-                sd_buffer_version_key(w_buf));
+                (static_cast<uint64_t>(KH) << 8) ^ KW ^ 0xC02D0808ULL);
             w_cw = st.find_cached_weight(qwk);
         }
         if (!w_cw.ion) {
@@ -132,6 +130,7 @@ bool SegmentRun::conv() {
     uint64_t bias_dev_addr = 0;
     if (cfg.has_bias) {
         if (!st.get_or_stage_static_f32(*rt, seg.bias, sp.oc_pad, mmap, bias_dev_addr)) {
+            pool.prepare_cpu_read(seg.bias);
             auto b_f32 = fetch_tensor_as_f32_flat(seg.bias);
             b_f32.resize(sp.oc_pad, 0.0f);
             const uint64_t aux_off = pool.alloc_aux(b_f32.size() * sizeof(float));
@@ -261,6 +260,7 @@ bool SegmentRun::conv3d() {
     uint64_t bias_dev_addr = 0;
     if (seg.bias != nullptr) {
         if (!st.get_or_stage_static_f32(*rt, seg.bias, oc_pad, mmap, bias_dev_addr)) {
+            pool.prepare_cpu_read(seg.bias);
             auto b_f32 = fetch_tensor_as_f32_flat(seg.bias);
             b_f32.resize(oc_pad, 0.0f);
             const uint64_t aux_off = pool.alloc_aux(b_f32.size() * sizeof(float));
@@ -1125,6 +1125,8 @@ bool SegmentRun::group_norm() {
         cfg.offset_weight = 0;
         if (!st.get_or_stage_static_f32_pair(*rt, seg.gn_gamma, seg.gn_beta, C, C, 1.0f, 0.0f,
                                              mmap, aux_dev_addr, cfg.offset_bias)) {
+            if (seg.gn_gamma) pool.prepare_cpu_read(seg.gn_gamma);
+            if (seg.gn_beta) pool.prepare_cpu_read(seg.gn_beta);
             cfg.offset_bias = align_up_sz(C * sizeof(float), 256u);
             const size_t need = cfg.offset_bias + align_up_sz(C * sizeof(float), 256u);
             const uint64_t aux_base = pool.alloc_aux(need);
@@ -1187,6 +1189,7 @@ bool SegmentRun::resnet() {
             temb_f32.resize(t_el);
             download_bf16_from_ion(pool.resident_ion(), t_off, temb_f32.data(), t_el, mmap);
         } else {
+            pool.prepare_cpu_read(seg.rn_temb);
             temb_f32 = fetch_tensor_as_f32_flat(seg.rn_temb);
         }
         if (temb_f32.size() == OC && N > 1u) {
@@ -1214,14 +1217,9 @@ bool SegmentRun::resnet() {
     ggml_backend_buffer_t c2_buf = root_buf_of(seg.rn_c2_w);
     ggml_backend_buffer_t sc_buf = seg.rn_sc_w ? root_buf_of(seg.rn_sc_w) : nullptr;
     uint64_t wk = hash_mix(
-        hash_mix(reinterpret_cast<uintptr_t>(seg.rn_c1_w->data),
-                 reinterpret_cast<uintptr_t>(seg.rn_c2_w->data)),
-        seg.rn_sc_w ? reinterpret_cast<uintptr_t>(seg.rn_sc_w->data) : 0x5151ULL);
-    if (rn_cacheable) {
-        wk = hash_mix(wk, sd_buffer_version_key(c1_buf));
-        wk = hash_mix(wk, sd_buffer_version_key(c2_buf));
-        if (seg.rn_sc_w) wk = hash_mix(wk, sd_buffer_version_key(sc_buf));
-    }
+        hash_mix(sd_tensor_static_key(seg.rn_c1_w),
+                 sd_tensor_static_key(seg.rn_c2_w)),
+        seg.rn_sc_w ? sd_tensor_static_key(seg.rn_sc_w) : 0x5151ULL);
 
     const uint32_t c1_oc_pad = align_up_u32(OC, 16u), c1_k_pad = align_up_u32(9u * IC, 16u);
     const uint32_t c2_oc_pad = align_up_u32(OC, 16u), c2_k_pad = align_up_u32(9u * OC, 16u);
@@ -1370,29 +1368,36 @@ bool SegmentRun::resnet() {
     const uint64_t aux_base = pool.alloc_aux(static_cast<size_t>(std::max<uint64_t>(aoff, 256u)));
     auto& aux_ion = pool.aux_ion();
     if (gn1_aff) {
+        if (seg.rn_gn1_w && !is_static_weight_tensor(seg.rn_gn1_w)) pool.prepare_cpu_read(seg.rn_gn1_w);
+        if (seg.rn_gn1_b && !is_static_weight_tensor(seg.rn_gn1_b)) pool.prepare_cpu_read(seg.rn_gn1_b);
         auto w1 = seg.rn_gn1_w ? fetch_tensor_as_f32_flat(seg.rn_gn1_w) : std::vector<float>(IC, 1.0f);
         auto b1 = seg.rn_gn1_b ? fetch_tensor_as_f32_flat(seg.rn_gn1_b) : std::vector<float>(IC, 0.0f);
         stage_f32_to_ion(aux_ion, aux_base + cfg.norm1.offset_weight, w1.data(), IC, mmap);
         stage_f32_to_ion(aux_ion, aux_base + cfg.norm1.offset_bias, b1.data(), IC, mmap);
     }
     if (cfg.conv1.has_bias) {
+        if (!is_static_weight_tensor(seg.rn_c1_b)) pool.prepare_cpu_read(seg.rn_c1_b);
         auto b = fetch_tensor_as_f32_flat(seg.rn_c1_b);
         b.resize(c1_oc_pad, 0.0f);
         stage_f32_to_ion(aux_ion, aux_base + cfg.conv1.offset_bias, b.data(), c1_oc_pad, mmap);
     }
     if (cfg.has_temb) stage_f32_to_ion(aux_ion, aux_base + cfg.offset_temb, temb_f32.data(), temb_f32.size(), mmap);
     if (gn2_aff) {
+        if (seg.rn_gn2_w && !is_static_weight_tensor(seg.rn_gn2_w)) pool.prepare_cpu_read(seg.rn_gn2_w);
+        if (seg.rn_gn2_b && !is_static_weight_tensor(seg.rn_gn2_b)) pool.prepare_cpu_read(seg.rn_gn2_b);
         auto w2 = seg.rn_gn2_w ? fetch_tensor_as_f32_flat(seg.rn_gn2_w) : std::vector<float>(OC, 1.0f);
         auto b2 = seg.rn_gn2_b ? fetch_tensor_as_f32_flat(seg.rn_gn2_b) : std::vector<float>(OC, 0.0f);
         stage_f32_to_ion(aux_ion, aux_base + cfg.norm2.offset_weight, w2.data(), OC, mmap);
         stage_f32_to_ion(aux_ion, aux_base + cfg.norm2.offset_bias, b2.data(), OC, mmap);
     }
     if (cfg.conv2.has_bias) {
+        if (!is_static_weight_tensor(seg.rn_c2_b)) pool.prepare_cpu_read(seg.rn_c2_b);
         auto b = fetch_tensor_as_f32_flat(seg.rn_c2_b);
         b.resize(c2_oc_pad, 0.0f);
         stage_f32_to_ion(aux_ion, aux_base + cfg.conv2.offset_bias, b.data(), c2_oc_pad, mmap);
     }
     if (cfg.has_shortcut && cfg.shortcut.has_bias) {
+        if (!is_static_weight_tensor(seg.rn_sc_b)) pool.prepare_cpu_read(seg.rn_sc_b);
         auto b = fetch_tensor_as_f32_flat(seg.rn_sc_b);
         b.resize(sc_oc_pad, 0.0f);
         stage_f32_to_ion(aux_ion, aux_base + cfg.shortcut.offset_bias, b.data(), sc_oc_pad, mmap);

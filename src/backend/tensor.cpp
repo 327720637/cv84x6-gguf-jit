@@ -50,9 +50,24 @@ void write_elem_from_f32(uint8_t* ptr, ggml_type tp, size_t idx, float v) {
     }
 }
 
+namespace {
+
+const ggml_tensor* root_base_of(const ggml_tensor* t, size_t* out_offs = nullptr) noexcept {
+    size_t off = 0;
+    int guard = 0;
+    while (t && t->view_src && guard++ < 16) {
+        off += t->view_offs;
+        t = t->view_src;
+    }
+    if (out_offs) *out_offs = off;
+    return t;
+}
+
+} // namespace
+
 // Helper to materialize any tensor (including strided views) to a contiguous host buffer
 std::vector<uint8_t> fetch_tensor_bytes(const ggml_tensor* t) {
-    const ggml_tensor* base = t->view_src ? t->view_src : t;
+    const ggml_tensor* base = root_base_of(t);
     size_t sz = ggml_nbytes(base);
     std::vector<uint8_t> buf(sz, 0);
     if (sz > 0 && !read_tensor_to_host(base, buf.data(), sz)) {
@@ -66,7 +81,8 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
     std::vector<float> out(ne, 0.0f);
     if (ne == 0) return out;
 
-    const ggml_tensor* base = t->view_src ? t->view_src : t;
+    size_t view_off = 0;
+    const ggml_tensor* base = root_base_of(t, &view_off);
     auto* bctx = (base->buffer && !ggml_backend_buffer_is_host(base->buffer))
                      ? find_buffer(base->buffer)
                      : nullptr;
@@ -194,7 +210,7 @@ std::vector<float> fetch_tensor_as_f32_flat(const ggml_tensor* t) {
     }
 
     auto raw = fetch_tensor_bytes(t);
-    const uint8_t* ptr = raw.data() + (t->view_src ? t->view_offs : 0u);
+    const uint8_t* ptr = raw.data() + view_off;
 
     if (ggml_is_contiguous(t)) {
         if (t->type == GGML_TYPE_F32) {
@@ -253,8 +269,10 @@ std::vector<int64_t> fetch_tensor_i64_flat(const ggml_tensor* t) {
     const size_t ne = static_cast<size_t>(ggml_nelements(t));
     std::vector<int64_t> out(ne, 0);
     if (ne == 0) return out;
+    size_t view_off = 0;
+    root_base_of(t, &view_off);
     auto raw = fetch_tensor_bytes(t);
-    const uint8_t* ptr = raw.data() + (t->view_src ? t->view_offs : 0u);
+    const uint8_t* ptr = raw.data() + view_off;
     if (t->type != GGML_TYPE_I32 && t->type != GGML_TYPE_I64) {
         throw std::invalid_argument("unsupported index type");
     }
@@ -299,9 +317,10 @@ void store_f32_to_tensor(const ggml_tensor* t, const std::vector<float>& vals) {
         return;
     }
     // Non-contiguous view store
-    const ggml_tensor* base = t->view_src ? t->view_src : t;
+    size_t view_off = 0;
+    const ggml_tensor* base = root_base_of(t, &view_off);
     auto raw = fetch_tensor_bytes(base);
-    uint8_t* ptr = raw.data() + (t->view_src ? t->view_offs : 0u);
+    uint8_t* ptr = raw.data() + view_off;
     size_t idx = 0;
     for (int64_t i3 = 0; i3 < t->ne[3]; ++i3) {
         for (int64_t i2 = 0; i2 < t->ne[2]; ++i2) {

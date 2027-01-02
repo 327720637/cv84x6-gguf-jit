@@ -748,7 +748,7 @@ def list_anchor_dir_ggufs(anchor_path):
                 pool.append(full)
     return anchor_dir, pool
 
-QUANT_TOKEN_RE = r"(?:f16|fp16|bf16|f32|fp32|q\d(?:_[a-z0-9]+)?)"
+QUANT_TOKEN_RE = r"(?:f16|fp16|bf16|f32|fp32|i?q\d(?:_[a-z0-9]+)*)"
 GENERIC_MMPROJ_RE = re.compile(rf"^mmproj(?:[-_.](?:model[-_.])?{QUANT_TOKEN_RE})?$")
 MMPROJ_SUFFIX_RE = re.compile(r"^(.+?)[-_]mmproj(?:[-_.].*)?$")
 MMPROJ_PREFIX_RE = re.compile(r"^mmproj[-_](.+)$")

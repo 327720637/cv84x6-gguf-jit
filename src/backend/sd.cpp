@@ -165,15 +165,25 @@ bool try_execute_diffusion_2d_graph(BackendContext& ctx, ggml_cgraph* cgraph, gg
         sigs.resize(static_cast<size_t>(std::max(0, n_nodes)));
         uint64_t sh = hash_mix(0x69A90001ULL, static_cast<uint64_t>(n_nodes));
         auto record_scalar_leaf = [&](const ggml_tensor* t) {
-            if (!t || t->op != GGML_OP_NONE || t->type != GGML_TYPE_F32 ||
-                ggml_nelements(t) != 1 || !t->data) {
+            if (!t || t->type != GGML_TYPE_F32 || ggml_nelements(t) != 1 ||
+                !ggml_is_contiguous(t) || !t->data) {
                 return;
             }
+            const ggml_tensor* root = t;
+            int guard = 0;
+            while (root && (root->op == GGML_OP_RESHAPE || root->op == GGML_OP_VIEW) &&
+                   root->src[0] && guard++ < 16) {
+                root = root->src[0];
+            }
+            if (!root || root->op != GGML_OP_NONE) return;
+            while (root->view_src && guard++ < 16) root = root->view_src;
+            if (!root || root->op != GGML_OP_NONE || root->view_src != nullptr) return;
             for (const auto& existing : leaf_scalars) {
                 if (existing.ptr == t) return;
             }
             float fv = 0.0f;
-            if (t->buffer && !ggml_backend_buffer_is_host(t->buffer)) {
+            ggml_backend_buffer_t rbuf = t->buffer ? t->buffer : root->buffer;
+            if (rbuf && !ggml_backend_buffer_is_host(rbuf)) {
                 ggml_backend_tensor_get(t, &fv, 0, sizeof(float));
             } else {
                 std::memcpy(&fv, t->data, sizeof(float));

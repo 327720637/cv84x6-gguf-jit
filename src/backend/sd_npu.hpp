@@ -12,6 +12,29 @@ inline uint64_t hash_mix(uint64_t h, uint64_t v) noexcept {
     return h;
 }
 
+#ifdef CV84X6_ENABLE_BMLIB
+inline uint64_t sd_tensor_static_key(const ggml_tensor* t) noexcept {
+    if (!t) return 0ULL;
+    const ggml_tensor* base = t;
+    uint64_t voff = 0;
+    while (base && base->view_src) {
+        voff += static_cast<uint64_t>(base->view_offs);
+        base = base->view_src;
+    }
+    ggml_backend_buffer_t buf = base ? base->buffer : nullptr;
+    uint64_t k = reinterpret_cast<uintptr_t>(t->data);
+    k = hash_mix(k, reinterpret_cast<uintptr_t>(buf));
+    k = hash_mix(k, sd_buffer_version_key(buf));
+    k = hash_mix(k, voff);
+    k = hash_mix(k, static_cast<uint64_t>(t->type) | (static_cast<uint64_t>(t->op) << 16));
+    for (int d = 0; d < 4; ++d) {
+        k = hash_mix(k, static_cast<uint64_t>(t->ne[d]));
+        k = hash_mix(k, static_cast<uint64_t>(t->nb[d]));
+    }
+    return k;
+}
+#endif
+
 void upload_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
 void stage_bf16_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
 void upload_f32_to_ion(IonBuffer& ion, uint64_t off, const float* src, size_t n, bool mmap);
