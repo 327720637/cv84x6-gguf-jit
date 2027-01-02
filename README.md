@@ -2,7 +2,7 @@
 
 ## ⚠️ 本项目为99% AI自维护，仅能对CI测试覆盖到的内容负责，如需要长期部署使用，请进行充分的测试以确保业务稳定！
 
-CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`**、**`OpenBMB/llama.cpp-omni`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **69 款开源社区模型**（覆盖 LLM / MoE / VLM / 文档 OCR / 语音 S2S / 全双工 Omni / Embedding / Rerank / ASR / TTS / Diffusion 编辑与音视频生成 / ONNX）。
+CV84X6（BM1684X2）原生硬件描述符 JIT 推理引擎与 **零侵入外置 GGML 动态后端插件（`libggml-cv84x6.so`）**，统一支持上游 **`llama.cpp`**、**`whisper.cpp`**、**`stable-diffusion.cpp`**、**`0xShug0/audio.cpp`**、**`OpenBMB/llama.cpp-omni`** 与 **`onnxruntime-ggml`**，已在真机实测通过 **73 款开源社区模型**（覆盖 LLM / MoE / VLM / 文档 OCR / 语音 S2S / 全双工 Omni / Embedding / Rerank / 离线与 320ms 流式 ASR / TTS / Diffusion 编辑与音视频生成 / ONNX）。
 
 **核心定位**：不依赖 `tpu-mlir`、不依赖 `libbmrt.so`、不修改内核驱动与 TPU协处理器固件、**0 行修改三大上游 GGML 前端源码**（并兼容 GGML Backend API v2/v3/v4），在板端直接读取开源社区原生 `.gguf`（及多模态 `mmproj.gguf`、Whisper 语音模型、Diffusion 权重与 ONNX 模型），现场 JIT 生成 `1/2/4` 核 TIU/GDMA/CDMA 硬件指令流，通过 `libbmlib` 直驱 `sg_api_multi_fullnet` 运行。
 
@@ -231,15 +231,15 @@ python3 tools/convert_campplus_to_gguf.py \
 ### 3. Embedding 与 Reranking 服务（4 核原生零回退）
 
 ```bash
-# 文本向量（推荐加 -kvu 启用 Unified KV，32 tok B=8 达 248.4 vec/s）
+# 文本向量（推荐加 -kvu 启用 Unified KV；0.6B/4B/8B 均原生零回退，0.6B B=8 达 248.4 vec/s、4B 达 39.88 vec/s、8B 达 22.87 vec/s）
 ./build-llama/bin/llama-server \
-  -m Qwen3-Embedding-0.6B-Q8_0.gguf \
-  -ngl 99 --embeddings --pooling last -kvu --port 18080
+  -m Qwen3-Embedding-4B-Q8_0.gguf \
+  -ngl 99 -fa on --embeddings --pooling last -c 4096 -b 4096 -ub 2048 -np 8 -kvu --port 18080
 
-# 语义重排（支持 Q8_0 与原生 BF16）
+# 语义重排（支持因果 Qwen3-Reranker 与双向 Cross-Encoder BGE-Reranker-v2-M3）
 ./build-llama/bin/llama-server \
-  -m Qwen3-Reranker-0.6B-bf16.gguf \
-  -ngl 99 --embeddings --pooling rank --port 18080
+  -m bge-reranker-v2-m3-Q8_0.gguf \
+  -ngl 99 -fa on --embeddings --reranking --pooling rank -c 8192 -b 8192 -ub 4096 -np 8 --port 18080
 
 # 多模态全能向量（WeMM-Embedding-Omni-0.9B）
 ./build-llama/bin/llama-server \

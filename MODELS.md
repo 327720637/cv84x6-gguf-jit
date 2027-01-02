@@ -69,7 +69,7 @@
 
 ---
 
-## 1. 总体模型总览（共 69 款已实测模型）
+## 1. 总体模型总览（共 73 款已实测模型）
 
 > 点击「模型」列跳转至独立专项小节。
 
@@ -120,30 +120,34 @@
 | 43 | [**WeMM-Embedding-Omni-0.9B**](#model-wemm-embedding-omni-09b) | Embedding | `llama.cpp` | Omni `LAST` + ViT | 0.9B | `Q8_0` (`1.18 GiB`) + ViT | [HF](https://huggingface.co/tencent/WeMM-Embedding-Omni-0.9B-GGUF) | SoC / 多模态 |
 | 44 | [**BGE-M3**](#model-bge-m3) | Embedding | `llama.cpp` | 24L Bidir BERT `CLS` | 568M | `Q8_0` (`605 MiB`) | [HF](https://huggingface.co/ggml-org/bge-m3-Q8_0-GGUF) | SoC / 切核 |
 | 45 | [**Nomic-Embed-Text-v1.5**](#model-nomic-embed-v15) | Embedding | `llama.cpp` | 12L Nomic-BERT `MEAN` | 137M | `Q8_0` (`139 MiB`) | [HF](https://huggingface.co/nomic-ai/nomic-embed-text-v1.5-GGUF) | SoC / 切核 |
-| 46 | [**Whisper-Tiny**](#model-whisper-tiny) | ASR | `whisper.cpp` | 4L Enc + 4L Dec | 39M | `F16/Q8_0` (`74/42 MiB`) | [HF](https://huggingface.co/ggerganov/whisper.cpp) | SoC |
-| 47 | [**Whisper-Base**](#model-whisper-base) | ASR | `whisper.cpp` | 6L Enc + 6L Dec | 74M | `F16/Q8_0` (`141/78 MiB`) | [HF](https://huggingface.co/ggerganov/whisper.cpp) | SoC |
-| 48 | [**Whisper-Large-v3-Turbo**](#model-whisper-large-v3-turbo) | ASR | `whisper.cpp` | 32L Enc + 4L Dec | 809M | `Q5_0/Q8_0` (`547/834 MiB`) | [HF](https://huggingface.co/ggerganov/whisper.cpp) | SoC / 切核 |
-| 49 | [**Qwen3-ASR-1.7B**](#model-qwen3-asr-17b) | ASR (LLM) | `llama.cpp` | `qwen3a` + Qwen3-1.7B | 1.7B+ | `Q8_0` (`2.00 GiB`) + `mmproj` | [HF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF) | SoC / 切核 |
-| 50 | [**CAM++**](#model-campplus) | 声纹识别 | `llama.cpp` | FCM + TDNN + StatsPool | ~7M | `F16` (`13.6 MiB`) | [HF: FunASR](https://huggingface.co/funasr/campplus) · [HF: Chatterbox](https://huggingface.co/ggml-org/chatterbox-GGUF) | SoC / 切核 |
-| 51 | [**Cohere Transcribe 2.0**](#model-cohere-transcribe-2) | ASR (Enc-Dec) | `llama.cpp` | `cohere_asr_v2` (48L Conformer + 8L RoPE/QK-Norm) | 2.1B | `Q8_0` (`2.11 GiB` 合计) | [HF](https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF) | SoC / 中英多时长 / 切核 |
-| 52 | [**Stable Diffusion 1.5**](#model-sd-15) | Diffusion T2I | `sd.cpp` | CLIP + 2D UNet + VAE | ~0.9B | `F16` (`1.99 GiB`) | [HF](https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF) | SoC / 切核 |
-| 53 | [**Z-Image-Turbo**](#model-z-image-turbo) | Diffusion T2I | `sd.cpp` | 6B DiT + Qwen3-4B + AE | 6B+ | `Q4_K_M` (`6.23 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) · [HF: VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell) | SoC / 切核 |
-| 54 | [**MiniMax-H3-Image**](#model-minimax-h3-image) | Diffusion T2I | `sd.cpp` | 50L DiT + 32B TE + 24L VAE | 50L+ | `UD-Q4_K_XL` (`30.74 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | SoC 冷/热/32G / 切核 |
-| 55 | [**MiniMax-H3 (T2VA)**](#model-minimax-h3-t2va) | Diffusion T2VA | `sd.cpp` | 50L FL2VA + 36L/Audio VAE | 50L+ | `Q4_K` (`33.07 GiB` 合计) | [HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) | SoC 冷/热/32G / 切核 |
-| 56 | [**Qwen-Image-2.1-Turbo**](#model-qwen-image-21-turbo) | Diffusion T2I / Edit / RGBA | `sd.cpp` | Prefix-DiT + Qwen3-VL-8B + 16×RGBA VAE | 7.1B+ | `Q4_K_M` (`10.30 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF) · [HF: TE](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | SoC 32G热/16G冷 / Edit / RGBA / 切核 |
-| 57 | [**FLUX.3 Image Klein**](#model-flux3-image-klein) | Diffusion T2I / Edit | `sd.cpp` | Flow-Map DiT + Qwen3-VL-4B + FLUX.2 VAE | 6B+ | `Q4_K_M` (`6.06 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/flux-3-image-klein-GGUF) · [HF: TE](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/flux2-dev) | SoC 16G全常驻 / Edit / 切核 |
-| 58 | [**Wan2.2-TI2V-5B**](#model-wan22-ti2v-5b) | Diffusion T2V / I2V | `sd.cpp` | 5B 3D DiT + UMT5-XXL (T5 RelBias) + 3D VAE | 5B+ | `Q4_K_M` (`7.91 GiB` 合计) | [HF: DiT/VAE](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF) · [HF: UMT5](https://huggingface.co/city96/umt5-xxl-encoder-gguf) | SoC 32G常驻/16G offload / T2V / I2V / 切核 |
-| 59 | [**Lightricks LTX-2.5**](#model-ltx-25) | Diffusion T2VA / I2VA | `sd.cpp` | 22B 跨音视频 DiT + Gemma4-12B TE + 3D/Audio VAE | 22B+12B | `Q4_K_M` (`22.74 GiB` 合计) | [HF](https://huggingface.co/unsloth/LTX-2.5-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/LTX-2.5-GGUF) | SoC 64G全常驻/32G offload / T2VA / I2VA / 切核 |
-| 60 | [**Qwen-Image-Edit-2511**](#model-qwen-image-edit-2511) | Diffusion Edit (多图指令编辑) | `sd.cpp` | 60L MMDiT (`zero_cond_t` 双分支掩码调制) + Qwen2.5-VL-7B TE/ViT + 16ch VAE | 20.4B+7B | `Q4_K_M` (`17.82 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Qwen-Image-Edit-2511-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen-Image-Edit-2511-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI) | SoC 64G常驻/32G offload / 单·双图编辑 / 切核 |
-| 61 | [**Kokoro-82M**](#model-kokoro-82m) | TTS | `audio.cpp` | 轻量端到端中文 TTS (`AudioConv1D`+BiLSTM) | 82M | `Q8_0` (`0.177 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 超长句 / 切核 / 投毒 |
-| 62 | [**Qwen3-TTS-12Hz-1.7B**](#model-qwen3-tts-17b) | LLM-TTS | `audio.cpp` | Qwen3 Talker + 12Hz Vocoder (`Snake1D`) | 1.7B | `Q8_0` (`2.624 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 切核 |
-| 63 | [**IndexTTS-2.5**](#model-indextts-25) | Voice Clone | `audio.cpp` | GPT + `wav2vec2bert` + S2Mel DiT + BigVGAN | 3.3B | `Q8_0` (`3.262 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 零样本克隆 / 切核 |
-| 64 | [**ACE-Step 1.5 Turbo**](#model-ace-step-15) | Music Diffusion | `audio.cpp` | Text + 8-Step DiT + Oobleck 48kHz Stereo VAE | ~5.8B | `Q8_0` (`5.761 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 切核 |
-| 65 | [**Zyphra ZONOS3-Mini**](#model-zonos3-mini) | 44.1kHz TTS / Clone | `audio.cpp` | 11L GDN+GQA+AttnRes+10L Latent MoE (`E64/k2`) + KEEP-2 | ~1.1B | `PTQ` (`1.08 GiB` 三件套) | [HF](https://huggingface.co/Zyphra/ZONOS3-Mini) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 流式 / 克隆 / 韵律 / 切核 |
-| 66 | [**Parakeet-TDT-0.6B-v3**](#model-parakeet-tdt-06b-v3) | 25-Lang ASR | `audio.cpp` | 24L FastConformer-TDT (词级时间戳) | 0.6B | `Q8_0` (`0.853 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 离线 / 长音频 / 流式 / 切核 |
-| 67 | [**BGE-Small-en-v1.5 (ONNX)**](#model-ort-bge-small) | ONNX Encoder | `ort-ggml` | 12L BERT (623 nodes) | 33M | `ONNX` (`127 MB`, F16/Q8_0) | [HF](https://huggingface.co/BAAI/bge-small-en-v1.5) | SoC |
-| 68 | [**Pocket-TTS-English (ONNX)**](#model-ort-pocket-tts) | ONNX TTS | `ort-ggml` | 2064-node 流式 `seq=1` | ~100M | `ONNX` (`434 MB`, F16/Q8_0) | [GH](https://github.com/thewh1teagle/onnxruntime-ggml) | SoC |
-| 69 | [**Silero-VAD (ONNX)**](#model-ort-silero-vad) | ONNX VAD | `ort-ggml` | 轻量 `If` 控制流 VAD | ~0.5M | `ONNX` (`2.2 MB`) | [GH](https://github.com/snakers4/silero-vad) | SoC |
+| 46 | [**Qwen3-Embedding-4B**](#model-qwen3-embedding-4b) | Embedding | `llama.cpp` | `qwen3` (36L Causal `LAST`, `d=2560`) | 4B | `Q8_0` (`3.99 GiB`) | [HF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) · [MS](https://www.modelscope.cn/models/Qwen/Qwen3-Embedding-4B-GGUF) | SoC (16G) / `-kvu` / 切核 |
+| 47 | [**Qwen3-Embedding-8B**](#model-qwen3-embedding-8b) | Embedding | `llama.cpp` | `qwen3` (36L Causal `LAST`, `d=4096`) | 8B | `Q8_0` (`7.49 GiB`) | [HF](https://huggingface.co/Qwen/Qwen3-Embedding-8B-GGUF) · [MS](https://www.modelscope.cn/models/Qwen/Qwen3-Embedding-8B-GGUF) | SoC (16G) / `-kvu` / 切核 |
+| 48 | [**BGE-Reranker-v2-M3**](#model-bge-reranker-v2-m3) | Reranker | `llama.cpp` | 24L Bidir XLM-RoBERTa `RANK` | 568M | `Q8_0` (`606 MiB`) | [HF](https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF) · [MS](https://www.modelscope.cn/models/gpustack/bge-reranker-v2-m3-GGUF) | SoC (16G) / 16 组重排 / 切核 |
+| 49 | [**Whisper-Tiny**](#model-whisper-tiny) | ASR | `whisper.cpp` | 4L Enc + 4L Dec | 39M | `F16/Q8_0` (`74/42 MiB`) | [HF](https://huggingface.co/ggerganov/whisper.cpp) | SoC |
+| 50 | [**Whisper-Base**](#model-whisper-base) | ASR | `whisper.cpp` | 6L Enc + 6L Dec | 74M | `F16/Q8_0` (`141/78 MiB`) | [HF](https://huggingface.co/ggerganov/whisper.cpp) | SoC |
+| 51 | [**Whisper-Large-v3-Turbo**](#model-whisper-large-v3-turbo) | ASR | `whisper.cpp` | 32L Enc + 4L Dec | 809M | `Q5_0/Q8_0` (`547/834 MiB`) | [HF](https://huggingface.co/ggerganov/whisper.cpp) | SoC / 切核 |
+| 52 | [**Qwen3-ASR-1.7B**](#model-qwen3-asr-17b) | ASR (LLM) | `llama.cpp` | `qwen3a` + Qwen3-1.7B | 1.7B+ | `Q8_0` (`2.00 GiB`) + `mmproj` | [HF](https://huggingface.co/ggml-org/Qwen3-ASR-1.7B-GGUF) | SoC / 切核 |
+| 53 | [**CAM++**](#model-campplus) | 声纹识别 | `llama.cpp` | FCM + TDNN + StatsPool | ~7M | `F16` (`13.6 MiB`) | [HF: FunASR](https://huggingface.co/funasr/campplus) · [HF: Chatterbox](https://huggingface.co/ggml-org/chatterbox-GGUF) | SoC / 切核 |
+| 54 | [**Cohere Transcribe 2.0**](#model-cohere-transcribe-2) | ASR (Enc-Dec) | `llama.cpp` | `cohere_asr_v2` (48L Conformer + 8L RoPE/QK-Norm) | 2.1B | `Q8_0` (`2.11 GiB` 合计) | [HF](https://huggingface.co/ggml-org/cohere-transcribe-2.0-GGUF) | SoC / 中英多时长 / 切核 |
+| 55 | [**Stable Diffusion 1.5**](#model-sd-15) | Diffusion T2I | `sd.cpp` | CLIP + 2D UNet + VAE | ~0.9B | `F16` (`1.99 GiB`) | [HF](https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF) | SoC / 切核 |
+| 56 | [**Z-Image-Turbo**](#model-z-image-turbo) | Diffusion T2I | `sd.cpp` | 6B DiT + Qwen3-4B + AE | 6B+ | `Q4_K_M` (`6.23 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Z-Image-Turbo-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF) · [HF: VAE](https://huggingface.co/black-forest-labs/FLUX.1-schnell) | SoC / 切核 |
+| 57 | [**MiniMax-H3-Image**](#model-minimax-h3-image) | Diffusion T2I | `sd.cpp` | 50L DiT + 32B TE + 24L VAE | 50L+ | `UD-Q4_K_XL` (`30.74 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/MiniMax-H3-Image-GGUF) · [HF: TE](https://huggingface.co/unsloth/MiniMax-H3-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/MiniMax-H3-Image) | SoC 冷/热/32G / 切核 |
+| 58 | [**MiniMax-H3 (T2VA)**](#model-minimax-h3-t2va) | Diffusion T2VA | `sd.cpp` | 50L FL2VA + 36L/Audio VAE | 50L+ | `Q4_K` (`33.07 GiB` 合计) | [HF](https://huggingface.co/unsloth/MiniMax-H3-GGUF) | SoC 冷/热/32G / 切核 |
+| 59 | [**Qwen-Image-2.1-Turbo**](#model-qwen-image-21-turbo) | Diffusion T2I / Edit / RGBA | `sd.cpp` | Prefix-DiT + Qwen3-VL-8B + 16×RGBA VAE | 7.1B+ | `Q4_K_M` (`10.30 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Qwen-Image-2.1-Turbo-GGUF) · [HF: TE](https://huggingface.co/Qwen/Qwen3-VL-8B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/Qwen-Image-2.1) | SoC 32G热/16G冷 / Edit / RGBA / 切核 |
+| 60 | [**FLUX.3 Image Klein**](#model-flux3-image-klein) | Diffusion T2I / Edit | `sd.cpp` | Flow-Map DiT + Qwen3-VL-4B + FLUX.2 VAE | 6B+ | `Q4_K_M` (`6.06 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/flux-3-image-klein-GGUF) · [HF: TE](https://huggingface.co/Qwen/Qwen3-VL-4B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/flux2-dev) | SoC 16G全常驻 / Edit / 切核 |
+| 61 | [**Wan2.2-TI2V-5B**](#model-wan22-ti2v-5b) | Diffusion T2V / I2V | `sd.cpp` | 5B 3D DiT + UMT5-XXL (T5 RelBias) + 3D VAE | 5B+ | `Q4_K_M` (`7.91 GiB` 合计) | [HF: DiT/VAE](https://huggingface.co/QuantStack/Wan2.2-TI2V-5B-GGUF) · [HF: UMT5](https://huggingface.co/city96/umt5-xxl-encoder-gguf) | SoC 32G常驻/16G offload / T2V / I2V / 切核 |
+| 62 | [**Lightricks LTX-2.5**](#model-ltx-25) | Diffusion T2VA / I2VA | `sd.cpp` | 22B 跨音视频 DiT + Gemma4-12B TE + 3D/Audio VAE | 22B+12B | `Q4_K_M` (`22.74 GiB` 合计) | [HF](https://huggingface.co/unsloth/LTX-2.5-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/LTX-2.5-GGUF) | SoC 64G全常驻/32G offload / T2VA / I2VA / 切核 |
+| 63 | [**Qwen-Image-Edit-2511**](#model-qwen-image-edit-2511) | Diffusion Edit (多图指令编辑) | `sd.cpp` | 60L MMDiT (`zero_cond_t` 双分支掩码调制) + Qwen2.5-VL-7B TE/ViT + 16ch VAE | 20.4B+7B | `Q4_K_M` (`17.82 GiB` 合计) | [HF: DiT](https://huggingface.co/unsloth/Qwen-Image-Edit-2511-GGUF) · [MS](https://www.modelscope.cn/models/unsloth/Qwen-Image-Edit-2511-GGUF) · [HF: TE](https://huggingface.co/unsloth/Qwen2.5-VL-7B-Instruct-GGUF) · [HF: VAE](https://huggingface.co/Comfy-Org/Qwen-Image_ComfyUI) | SoC 64G常驻/32G offload / 单·双图编辑 / 切核 |
+| 64 | [**Kokoro-82M**](#model-kokoro-82m) | TTS | `audio.cpp` | 轻量端到端中文 TTS (`AudioConv1D`+BiLSTM) | 82M | `Q8_0` (`0.177 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 超长句 / 切核 / 投毒 |
+| 65 | [**Qwen3-TTS-12Hz-1.7B**](#model-qwen3-tts-17b) | LLM-TTS | `audio.cpp` | Qwen3 Talker + 12Hz Vocoder (`Snake1D`) | 1.7B | `Q8_0` (`2.624 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 切核 |
+| 66 | [**IndexTTS-2.5**](#model-indextts-25) | Voice Clone | `audio.cpp` | GPT + `wav2vec2bert` + S2Mel DiT + BigVGAN | 3.3B | `Q8_0` (`3.262 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 零样本克隆 / 切核 |
+| 67 | [**ACE-Step 1.5 Turbo**](#model-ace-step-15) | Music Diffusion | `audio.cpp` | Text + 8-Step DiT + Oobleck 48kHz Stereo VAE | ~5.8B | `Q8_0` (`5.761 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 切核 |
+| 68 | [**Zyphra ZONOS3-Mini**](#model-zonos3-mini) | 44.1kHz TTS / Clone | `audio.cpp` | 11L GDN+GQA+AttnRes+10L Latent MoE (`E64/k2`) + KEEP-2 | ~1.1B | `PTQ` (`1.08 GiB` 三件套) | [HF](https://huggingface.co/Zyphra/ZONOS3-Mini) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 流式 / 克隆 / 韵律 / 切核 |
+| 69 | [**Parakeet-TDT-0.6B-v3**](#model-parakeet-tdt-06b-v3) | 25-Lang ASR | `audio.cpp` | 24L FastConformer-TDT (词级时间戳) | 0.6B | `Q8_0` (`0.853 GiB`) | [HF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 离线 / 长音频 / 流式 / 切核 |
+| 70 | [**Nemotron-3.5-ASR-Streaming-0.6B**](#model-nemotron-35-asr) | 121-Lang 流式 ASR | `audio.cpp` | 24L Cache-Aware FastConformer + 2L RNN-T | 0.6B | `Q8_0` (`888 MiB`) | [HF](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) · [HF GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp) | SoC / 离线 / 320ms 流式 / 切核 |
+| 71 | [**BGE-Small-en-v1.5 (ONNX)**](#model-ort-bge-small) | ONNX Encoder | `ort-ggml` | 12L BERT (623 nodes) | 33M | `ONNX` (`127 MB`, F16/Q8_0) | [HF](https://huggingface.co/BAAI/bge-small-en-v1.5) | SoC |
+| 72 | [**Pocket-TTS-English (ONNX)**](#model-ort-pocket-tts) | ONNX TTS | `ort-ggml` | 2064-node 流式 `seq=1` | ~100M | `ONNX` (`434 MB`, F16/Q8_0) | [GH](https://github.com/thewh1teagle/onnxruntime-ggml) | SoC |
+| 73 | [**Silero-VAD (ONNX)**](#model-ort-silero-vad) | ONNX VAD | `ort-ggml` | 轻量 `If` 控制流 VAD | ~0.5M | `ONNX` (`2.2 MB`) | [GH](https://github.com/snakers4/silero-vad) | SoC |
 
 ---
 
@@ -1250,6 +1254,81 @@
 
 ---
 
+<a id="model-qwen3-embedding-4b"></a>
+### 4.6 Qwen3-Embedding-4B
+
+- **规格与来源**：36L `qwen3` 因果文本向量（`LAST` 池化，`d=2560, ff=9728, H=32/8, ctx=40960`），`Qwen3-Embedding-4B-Q8_0.gguf`（`3.986 GiB`）；冷加载 `4.92 s`，`-kvu -c 4096 -np 8` 静态 / 峰值 ION **`4,895 / 5,307 MiB`**（16GB 单芯余量约 `9 GiB`；`-no-kvu -c 16384` 为 `6,623 / 6,644 MiB`）；来源：[HF](https://huggingface.co/Qwen/Qwen3-Embedding-4B-GGUF) · [MS](https://www.modelscope.cn/models/Qwen/Qwen3-Embedding-4B-GGUF)。
+
+#### 条件 A：单芯 SoC 4 核 — 多长度延迟、批吞吐与精度（`llama-server --embeddings --pooling last`，最多 5 条）
+| 版本 | KV 模式 | 32 tok (ms) | 512 tok (ms) | 2048 tok (ms) | B=1 (vec/s) | B=2 (vec/s) | B=4 (vec/s) | B=8 (vec/s) | vs 8c CPU | Cos 均值 | Cos 最小 | 投毒 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| PR #177 | 统一 KV (`-kvu`, `c=4096`) | **56.77** | **321.53** | **1,358.97** | **17.61** | **24.78** | **37.36** | **39.88** | **`235.2×`** (`B=8`) | **`0.999640`** | **`0.999512`** | PASS |
+| PR #177 | 分离 KV (`-no-kvu`, `c=16384`) | — | — | — | — | — | — | **18.41** | — | — | — | PASS |
+
+> **精度与加速注记**：同板 8 核 ARM CPU（`-t 8 -kvu`）单条 `32 tok` `6,372.37 ms`（NPU **`112.2×`**）、`512 tok` `94,740.48 ms`（NPU **`294.7×`**）、`32 tok B=8` `0.17 vec/s`（NPU **`235.2×`**）；`-kvu` 相对 `-no-kvu` 批吞吐提升 **`2.17×`**，12 条中英长短句余弦对齐全程 `fallback=0`。
+
+#### 条件 B：`1/2/4-Core` 动态切核（`-kvu -c 4096 -np 8`，最多 5 条）
+| 版本 | 负载口径 | 1 核 | 2 核 | 4 核 | 4c/1c | 一致性 |
+|---|---|---:|---:|---:|---:|---|
+| PR #177 | 单条 `32 tok` (`ms`) | 105.49 | 66.44 | **56.77** | `1.86×` | `2c==4c` 12 条 SHA-256 逐字节一致 |
+| PR #177 | 单条 `512 tok` (`ms`) | 813.34 | 457.93 | **321.53** | **`2.53×`** | `1c vs 4c` 11/12 `Cos=1.0`（最小 `0.999858`） |
+| PR #177 | 批处理 `32 tok B=8` (`vec/s`) | 17.57 | 29.34 | **39.88** | **`2.27×`** | `1024 MiB` 投毒 SHA-256 逐字节一致 |
+
+---
+
+<a id="model-qwen3-embedding-8b"></a>
+### 4.7 Qwen3-Embedding-8B
+
+- **规格与来源**：36L `qwen3` 因果文本向量（`LAST` 池化，`d=4096, ff=12288, H=32/8, ctx=40960`），`Qwen3-Embedding-8B-Q8_0.gguf`（`7.494 GiB`）；冷加载 `32.58 s`，`-kvu -c 4096 -np 8` 静态 / 峰值 ION **`8,575 / 9,074 MiB`**（16GB 单芯余量约 `5 GiB`；`-no-kvu -c 16384` 为 `10,303 / 10,329 MiB`）；来源：[HF](https://huggingface.co/Qwen/Qwen3-Embedding-8B-GGUF) · [MS](https://www.modelscope.cn/models/Qwen/Qwen3-Embedding-8B-GGUF)。
+
+#### 条件 A：单芯 SoC 4 核 — 多长度延迟、批吞吐与精度（`llama-server --embeddings --pooling last`，最多 5 条）
+| 版本 | KV 模式 | 32 tok (ms) | 512 tok (ms) | 2048 tok (ms) | B=1 (vec/s) | B=2 (vec/s) | B=4 (vec/s) | B=8 (vec/s) | `-kvu` 增益 | Cos 均值 | Cos 最小 | 投毒 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| PR #177 | 统一 KV (`-kvu`, `c=4096`) | **100.46** | **490.62** | **1,984.17** | **9.99** | **16.05** | **19.04** | **22.87** | **`2.21×`** | **`0.999667`** | **`0.999559`** | PASS |
+| PR #177 | 分离 KV (`-no-kvu`, `c=16384`) | — | — | — | — | — | — | **10.33** | 1.00× | — | — | PASS |
+
+> **精度基准注记**：受限单板 Linux OS 可用物理内存不足 `7.5 GiB`（其余划归 TPU ION），12 条中英长短句余弦精度以同版 `llama.cpp v1.3.0` Host CPU `Q8_0` 为参考对拍，全程 `fallback=0`。
+
+#### 条件 B：`1/2/4-Core` 动态切核（`-kvu -c 4096 -np 8`，最多 5 条）
+| 版本 | 负载口径 | 1 核 | 2 核 | 4 核 | 4c/1c | 一致性 |
+|---|---|---:|---:|---:|---:|---|
+| PR #177 | 单条 `32 tok` (`ms`) | 178.31 | 114.74 | **100.46** | `1.77×` | `2c==4c` 12 条 SHA-256 逐字节一致 |
+| PR #177 | 单条 `512 tok` (`ms`) | 1,345.18 | 745.88 | **490.62** | **`2.74×`** | `1c vs 4c` 11/12 `Cos=1.0`（最小 `0.999874`） |
+| PR #177 | 批处理 `32 tok B=8` (`vec/s`) | 10.20 | 17.00 | **22.87** | **`2.24×`** | `1024 MiB` 投毒 SHA-256 逐字节一致 |
+
+---
+
+<a id="model-bge-reranker-v2-m3"></a>
+### 4.8 BGE-Reranker-v2-M3
+
+- **规格与来源**：24L 双向 XLM-RoBERTa Post-Norm + Cross-Encoder `BidirPoolKind::Rank` 打分头（`1024d, 568M`，PR #177 修复重排 `Q8_0` 分类头解码与奇数序列分面 QKV 激活缓冲对齐），`bge-reranker-v2-m3-Q8_0.gguf`（`606.2 MiB`）；冷加载 `4.80–6.33 s`，静态 ION **`443 MiB`**（16GB / 32GB 单芯均余量充裕）；来源：[HF](https://huggingface.co/gpustack/bge-reranker-v2-m3-GGUF) · [MS](https://www.modelscope.cn/models/gpustack/bge-reranker-v2-m3-GGUF)。
+
+#### 条件 A：单芯 SoC 4 核 — `/v1/rerank` 多长度批吞吐与加速（`fallback=0`，最多 5 条）
+| 版本 | 长度 | B=1 延迟 (ms) | B=1 (pairs/s) | B=2 (pairs/s) | B=4 (pairs/s) | B=8 (pairs/s) | vs 8c CPU | 峰值 ION (MiB) | 投毒 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| PR #177 | `128 tok` | **44.74** | **22.35** | **32.23** | **36.87** | **33.12** | — | `1,222` | PASS |
+| PR #177 | `256 tok` | **60.58** | **16.51** | **19.14** | **17.31** | **12.54** | **`83.2×`** (`B=2`) | `2,577` | PASS |
+| PR #177 | `512 tok` | **103.46** | **9.67** | **8.15** | **5.93** | **3.93** | — | `7,844` | PASS |
+
+> **CPU 对照注记**：`256 tok` 下同板 8 核 ARM CPU 吞吐仅 `0.23–0.24 pairs/s`，4 核 NPU 在 `B=1/2/4/8` 分别加速 **`71.8× / 83.2× / 72.1× / 54.5×`**。
+
+#### 条件 B：重排精度对齐（vs 同板 8 核 ARM CPU `Q8_0`，16 组中英正负例与难负例，最多 5 条）
+| 版本 | 测试集 | 样本对 | rank_eq | Spearman | Pearson | 最大分差 | 均分差 | `1024 MiB` 投毒 |
+|---|---|---:|---|---:|---:|---:|---:|---|
+| PR #177 | 中文 RAG 组 (`zh_rag_arch`) | 8 | **`8/8`** | **`1.000000`** | **`0.999988`** | `0.052981` | — | PASS |
+| PR #177 | 英文系统组 (`en_systems_kv`) | 8 | **`8/8`** | **`1.000000`** | **`0.999997`** | `0.113332` | — | PASS |
+| PR #177 | 全部 16 组汇总 | 16 | **`16/16`** | **`0.994118`** | **`0.999982`** | `0.113332` | `0.028939` | SHA-256 逐字节一致 |
+
+#### 条件 C：`1/2/4-Core` 动态切核（`256 tok`，最多 5 条）
+| 版本 | 批大小 | 1 核 (pairs/s) | 2 核 (pairs/s) | 4 核 (pairs/s) | 4c/1c | 一致性 |
+|---|---|---:|---:|---:|---:|---|
+| PR #177 | `B=1` | 10.14 | 14.16 | **16.51** | `1.63×` | `2c==4c` SHA-256 逐字节一致 |
+| PR #177 | `B=2` | 9.46 | 14.64 | **19.14** | `2.02×` | `1c vs 4c` `rank_eq=16/16`, `Pearson=0.999997` |
+| PR #177 | `B=4` | 6.99 | 11.87 | **17.31** | `2.48×` | `max_abs_diff(1c,4c)=0.033611` |
+| PR #177 | `B=8` | 4.74 | 7.80 | **12.54** | **`2.65×`** | `fallback=0` |
+
+---
+
 ## 5. 语音识别与声纹识别模型（ASR / Speaker Verification — `whisper.cpp` & `llama.cpp`）
 
 > 零改动上游 `whisper.cpp` 与 `llama.cpp v1.2.0`（`libmtmd`），共用同一份 GGML Backend API v3 插件 `libggml-cv84x6.so`；全系 `fallback=0`、`1/2/4-core` 全通、`1024 MiB` 投毒逐字节一致。
@@ -1696,6 +1775,42 @@
 | v1.4.0 | EN `11.0s` `jfk.wav`（热 Enc / E2E） | `121.3 / 243.9` | `86.0 / 207.7` | **`68.6 / 211.6`** (`RTF 0.0192`) | **vs CPU E2E `220×` / Enc `672×`** | **`WER 0.00%`**；4c/2c/1c/投毒/CPU 5 路 SHA 全同 |
 | v1.4.0 | EN `30.0s`（热 Enc / E2E） | `294.8 / 662.8` | `190.6 / 513.1` | **`151.0 / 491.2`** (`RTF 0.0164`) | **Enc `28.8×` / E2E `9.93×`** vs PR #123 | 4c/1c Enc `1.95×`；3 核转写 SHA 100% 一致 |
 | PR #123 | EN `3.51s`（首跑基线） | `884.6` | `814.1` | `852.0` (`RTF 0.2431`) | `19.58×` (2c) | 5 路文本与词级时间戳 SHA-256 逐字节一致 |
+
+---
+
+<a id="model-nemotron-35-asr"></a>
+### 7.7 NVIDIA Nemotron-3.5-ASR-Streaming-0.6B（121 语种含中文 320 ms 流式 / 离线 ASR + 词级时间戳）
+
+- **规格与来源**：24L Cache-Aware FastConformer（`d=1024, ff=4096, H=8, conv_k=9` 因果深度卷积、`8×` 下采样 128-mel、`chunked_limited` `320 ms` 步长）+ 2L LSTM RNN-T 预测与联合解码器（`pred=640, joint=640, vocab=13,088`；PR #178 在零改动 `0xShug0/audio.cpp v0.9.9` 上实现全图 1-Launch 融合、`kTagStreamState` 零主机拷贝流式状态直连与 `gallocr` 别名视口输出消歧）；`nemotron-3.5-asr-streaming-0.6b-q8_0.gguf`（`887.5 MiB`）；峰值 NPU ION `1,142–1,617 MiB`，峰值 RSS `335.7–337.3 MiB`（较 8 核 ARM CPU `1,168–1,283 MiB` 降 `3.5×`）；来源：[HF](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) · [HF GGUF](https://huggingface.co/audio-cpp/audio.cpp-gguf) · [GH](https://github.com/0xShug0/audio.cpp)。
+
+#### 条件 A：单芯 SoC 4 核 — 多语种离线 ASR（`--words-out`，`fallback=0`，最多 5 条）
+| 版本 | 样本 | 时长 (s) | 热纯编码 (ms) | 热解码 (ms) | 4 核热 E2E (ms) | 8 核 CPU (ms) | E2E 加速 | 编码加速 | NPU RTF | vs CPU CER / WER |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| PR #178 | 中文短句 `zh_5s` | 4.20 | **26.2** | **52.8** | **86.9** | 10,533.5 | **`121.2×`** | **`384.7×`** | **0.0207** | **`CER 0.00%`**（24/24 词时间戳逐字节一致） |
+| PR #178 | 中文长句 `zh_15s` | 15.00 | **54.4** | **177.3** | **270.2** | 39,135.2 | **`144.8×`** | **`693.8×`** | **0.0180** | **`CER 0.00%`**（62/65 词 ≤1 帧） |
+| PR #178 | 中文长段 `zh_30s` | 30.00 | **89.2** | **306.8** | **460.2** | 87,173.6 | **`189.4×`** | **`948.2×`** | **0.0153** | 1 字差异（NPU 正确输出真值“停滞”，CPU 误识“停制”） |
+| PR #178 | 英文标准 `jfk` | 11.00 | **46.3** | **140.5** | **218.8** | 28,040.5 | **`128.2×`** | **`583.4×`** | **0.0199** | **`WER 0.00%`**（42/46 词 ≤1 帧） |
+| PR #178 | 英文长段 `en_30s` | 30.00 | **90.4** | **307.7** | **467.1** | 90,120.4 | **`192.9×`** | **`967.5×`** | **0.0156** | **`WER 0.00%`**（110/117 词 ≤1 帧） |
+
+> **扩展样本与回归注记**：同期还实测英文短句 `en_5s`（`5.50 s`，热编码 `30.9 ms` / `453.7×`、热 E2E `106.6 ms` / `136.0×`、`RTF 0.0194`、`WER 0.00%`）与中英混说 `zh_en_mix_10s`（`10.20 s`，热编码 `42.5 ms` / `589.9×`、热 E2E `174.2 ms` / `149.4×`、`RTF 0.0171`、`CER 0.00%`）；同版插件抽测 `Parakeet-TDT-0.6B-v3`（`jfk 11s`）热编码 `78.6 ms`（`590.7×`）、热 E2E `223.5 ms`（`RTF 0.0203`、`WER 0.00%`），零回归。
+
+#### 条件 B：单芯 SoC 4 核 — `320 ms` 原生 Cache-Aware 真流式（`--mode streaming`，`fallback=0`，最多 5 条）
+| 版本 | 样本 | 时长 (s) | 稳态块均 (ms) | 稳态 P95 (ms) | 稳态纯编码 (ms) | 稳态 RTF | 整段含冷编 (ms) | 8c CPU 流式 (ms) | 整段加速 | CER / WER |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| PR #178 | 中文短句 `zh_5s` | 4.20 | **34.32** | **36.21** | **20.44** | **0.107** | 1,310.9 | 48,820.6 | **`37.2×`** | **`CER 0.00%`** |
+| PR #178 | 中文长句 `zh_15s` | 15.00 | **34.00** | **36.53** | **20.43** | **0.106** | 2,560.8 | 152,605.4 | **`59.6×`** | **`CER 0.00%`** |
+| PR #178 | 英文短句 `en_5s` | 5.50 | **34.19** | **37.63** | **21.21** | **0.107** | 1,486.0 | 60,964.3 | **`41.0×`** | **`WER 0.00%`** |
+| PR #178 | 英文长句 `en_15s` | 15.50 | **34.08** | **37.62** | **20.78** | **0.107** | 2,565.9 | 155,644.0 | **`60.7×`** | **`WER 0.00%`** |
+| PR #178 | 英文标准 `jfk` | 11.00 | **33.90** | **37.22** | **20.60** | **0.106** | 2,086.8 | 123,677.1 | **`59.3×`** | **`WER 0.00%`** |
+
+> **流式热态注记**：首会话 Chunk 0 / Chunk 1 各触发 1 次形状 JIT 冷编译（约 `400 ms/次`），自 Chunk 2 起（`hot[2:]`）稳态单块耗时稳定在 **`33.90–34.32 ms`**（近 `10×` 快于 `320 ms` 实时预算）。
+
+#### 条件 C：`1/2/4-Core` 动态切核与 `1024 MiB` ION 投毒（最多 5 条）
+| 版本 | 场景 / 指标 | 1 核 (ms) | 2 核 (ms) | 4 核 (ms) | 4c/1c | 一致性 / 投毒 |
+|---|---|---:|---:|---:|---:|---|
+| PR #178 | 离线 `zh_5s` 热纯编码 | 54.65 | 33.43 | **26.20** | **`2.09×`** | 4c/2c/1c/投毒/CPU 5 路文本与词级 JSON SHA-256 逐字节一致 |
+| PR #178 | 离线 `zh_15s` 热纯编码 | 122.63 | 72.73 | **54.42** | **`2.25×`** | 4c/2c/1c/投毒 4 路文本与词级 JSON SHA-256 逐字节一致 |
+| PR #178 | 流式 `zh_5s` 稳态单块 (`320 ms`) | 48.88 | 38.06 | **34.32** | **`1.42×`** | 4c/2c/1c/投毒/CPU 5 路流式转写 SHA-256 逐字节一致（纯编码 `1.61×`） |
 
 ---
 
