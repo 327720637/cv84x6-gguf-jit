@@ -2,6 +2,7 @@
 #include "bidir_request.hpp"
 #include "bidir_linear.hpp"
 #include "conversion.hpp"
+#include "tensor.hpp"
 #include "workers.hpp"
 #include "embedding_rows.hpp"
 
@@ -89,41 +90,18 @@ void fill_bidir_mask_f32_from_ggml(const ggml_tensor* kq_mask, uint32_t S, uint3
 
 // Helper: emit a single linear projection (DQ2 quantized or BF16/F16) + optional F32 bias
 
-// Helper: dequantize a leaf tensor (host or device) into F32 vector for tiny prologue/head ops
+// Helper: dequantize a leaf tensor (host or device, including DQ2-repacked
+// weights in BufferContext::repacked_map) into an F32 vector for tiny
+// prologue/rank-head ops without letting C++ exceptions cross the GGML ABI.
 bool read_tensor_as_f32_host(const ggml_tensor* t, std::vector<float>& out) {
     if (!t) return false;
-    const size_t ne = static_cast<size_t>(ggml_nelements(t));
-    out.resize(ne);
-    if (t->type == GGML_TYPE_F32) {
-        return read_tensor_to_host(t, out.data(), ne * sizeof(float));
+    try {
+        out = fetch_tensor_as_f32_flat(t);
+        return out.size() == static_cast<size_t>(ggml_nelements(t));
+    } catch (...) {
+        out.clear();
+        return false;
     }
-    if (t->type == GGML_TYPE_F16) {
-        std::vector<uint16_t> raw(ne);
-        if (!read_tensor_to_host(t, raw.data(), ne * sizeof(uint16_t))) return false;
-        for (size_t i = 0; i < ne; ++i) out[i] = f16_to_f32(raw[i]);
-        return true;
-    }
-    if (t->type == GGML_TYPE_BF16) {
-        std::vector<uint16_t> raw(ne);
-        if (!read_tensor_to_host(t, raw.data(), ne * sizeof(uint16_t))) return false;
-        bf16_to_f32_vec(raw.data(), out.data(), ne);
-        return true;
-    }
-    // Quantized tiny rank/cls weight: read raw bytes and dequantize row-by-row via gguf.hpp helpers
-    GgmlType gt{};
-    if (!map_ggml_embd_type(t->type, gt)) return false;
-    const size_t nbytes = ggml_nbytes(t);
-    std::vector<uint8_t> raw(nbytes);
-    if (!read_tensor_to_host(t, raw.data(), nbytes)) return false;
-    const uint32_t ncols = static_cast<uint32_t>(t->ne[0]);
-    const uint32_t nrows = static_cast<uint32_t>(ggml_nrows(t));
-    std::vector<int32_t> iota(nrows);
-    for (uint32_t r = 0; r < nrows; ++r) iota[r] = static_cast<int32_t>(r);
-    std::vector<uint16_t> bf(static_cast<size_t>(nrows) * ncols);
-    detail::gather_embedding_rows(g_thread_pool(), raw.data(), nrows, t->nb[1], gt,
-                                  iota.data(), nrows, ncols, 1.0f, bf.data(), false);
-    bf16_to_f32_vec(bf.data(), out.data(), bf.size());
-    return true;
 }
 
 } // namespace

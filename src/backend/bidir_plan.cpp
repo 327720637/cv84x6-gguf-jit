@@ -87,9 +87,11 @@ const CachedBidirPlan* BidirRequest::lookup_plan() {
         };
         const uint64_t off_hidden = alloc_act(static_cast<uint64_t>(S) * H * 2ULL);
         const uint64_t off_norm = alloc_act(static_cast<uint64_t>(S) * H * 2ULL);
-        const uint64_t off_qkv = alloc_act(static_cast<uint64_t>(S) * (max_q_dim + 2u * max_kv_dim) * 2ULL);
-        const uint64_t off_k = off_qkv + align_up(static_cast<uint64_t>(S) * max_q_dim * 2ULL, 4096ULL);
-        const uint64_t off_v = off_k + align_up(static_cast<uint64_t>(S) * max_kv_dim * 2ULL, 4096ULL);
+        const uint64_t q_bytes = align_up(static_cast<uint64_t>(S) * max_q_dim * 2ULL, 4096ULL);
+        const uint64_t kv_bytes = align_up(static_cast<uint64_t>(S) * max_kv_dim * 2ULL, 4096ULL);
+        const uint64_t off_qkv = alloc_act(q_bytes + 2ULL * kv_bytes);
+        const uint64_t off_k = off_qkv + q_bytes;
+        const uint64_t off_v = off_k + kv_bytes;
         const uint64_t off_k_scr = alloc_act(static_cast<uint64_t>(max_n_kv) * kv_bucket * max_hd * 2ULL);
         const uint64_t off_v_scr = alloc_act(static_cast<uint64_t>(max_n_kv) * kv_bucket * max_hd * 2ULL);
         const uint64_t off_attn_out = alloc_act(static_cast<uint64_t>(S) * max_q_dim * 2ULL);

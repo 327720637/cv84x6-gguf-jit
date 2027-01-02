@@ -7492,6 +7492,237 @@ TEST_CASE(graph_match_vit_double_post_ln_pixel_unshuffle_antialias_pos) {
     ASSERT_TRUE(!build_vit(uint32_t(GGML_SCALE_FLAG_ANTIALIAS), 1e-5f, false, true, neg_perm));
 }
 
+TEST_CASE(bidir_rank_repacked_q8_and_planar_qkv_odd_seq) {
+    // Regression test for two cross-encoder BidirPoolKind::Rank defects:
+    //  1) Quantized Q8_0 cls_w repacked in-place inside device BufferContext must be
+    //     read via repacked_map/fetch_tensor_as_f32_flat instead of raw GGUF blocks
+    //     (which previously produced NaN).
+    //  2) Planar Q/K/V activation scratch allocation with odd S (S*H*2 not 4096B aligned)
+    //     must reserve align_up(S*q*2,4096) + 2*align_up(S*kv*2,4096) so off_v does not
+    //     overlap off_k_scr and corrupt the trailing sequence in a batch.
+    ASSERT_TRUE(!g_plugin_path.empty());
+    setenv("GGML_BACKEND_PATH", g_plugin_path.c_str(), 1);
+    ggml_backend_load_all();
+
+    ggml_backend_dev_t dev = ggml_backend_dev_by_name("CV84X6");
+    ASSERT_TRUE(dev != nullptr);
+    ggml_backend_t npu_be = ggml_backend_dev_init(dev, nullptr);
+    ASSERT_TRUE(npu_be != nullptr);
+    ggml_backend_t cpu_be = ggml_backend_cpu_init();
+    ASSERT_TRUE(cpu_be != nullptr);
+
+    constexpr int64_t H = 256;
+    constexpr int64_t F = 512;
+    constexpr int64_t S = 5; // Odd S: S*H*2 = 2560 B (not 4096B aligned)
+    constexpr int64_t n_heads = 4;
+    constexpr int64_t hd = H / n_heads;
+    constexpr int64_t n_seqs = 2; // seq0=[0,1], seq1=[2,3,4]
+
+    auto make_q8_0 = [](size_t ne, uint32_t seed, float scale) {
+        constexpr size_t blk_sz = 34; // fp16 d (2B) + 32 int8 qs
+        const size_t nblk = ne / 32u;
+        std::vector<uint8_t> raw(nblk * blk_sz, 0);
+        const uint16_t d16 = ggml_fp32_to_fp16(scale);
+        uint32_t st = seed;
+        for (size_t b = 0; b < nblk; ++b) {
+            uint8_t* p = raw.data() + b * blk_sz;
+            std::memcpy(p, &d16, sizeof(d16));
+            for (size_t j = 0; j < 32u; ++j) {
+                st = st * 1664525u + 1013904223u;
+                const int8_t q = static_cast<int8_t>(static_cast<int32_t>((st >> 24) & 63u) - 32);
+                p[2 + j] = static_cast<uint8_t>(q);
+            }
+        }
+        return raw;
+    };
+
+    auto make_f32 = [](size_t ne, uint32_t seed, float amp, float bias = 0.0f) {
+        std::vector<float> v(ne);
+        uint32_t st = seed;
+        for (size_t i = 0; i < ne; ++i) {
+            st = st * 1664525u + 1013904223u;
+            const float u = static_cast<float>(st >> 16) / 65535.0f;
+            v[i] = bias + (u * 2.0f - 1.0f) * amp;
+        }
+        return v;
+    };
+
+    const auto wq_raw = make_q8_0(H * H, 101u, 0.004f);
+    const auto wk_raw = make_q8_0(H * H, 102u, 0.004f);
+    const auto wv_raw = make_q8_0(H * H, 103u, 0.006f);
+    const auto wo_raw = make_q8_0(H * H, 104u, 0.004f);
+    const auto wup_raw = make_q8_0(H * F, 105u, 0.004f);
+    const auto wdn_raw = make_q8_0(F * H, 106u, 0.004f);
+    const auto cls_w_raw = make_q8_0(H * H, 107u, 0.005f);
+
+    const auto wq_b_v = make_f32(H, 201u, 0.05f);
+    const auto wk_b_v = make_f32(H, 202u, 0.05f);
+    const auto wv_b_v = make_f32(H, 203u, 0.05f);
+    const auto wo_b_v = make_f32(H, 204u, 0.05f);
+    const auto anw_v = make_f32(H, 205u, 0.1f, 1.0f);
+    const auto anb_v = make_f32(H, 206u, 0.05f);
+    const auto bup_v = make_f32(F, 207u, 0.05f);
+    const auto bdn_v = make_f32(H, 208u, 0.05f);
+    const auto fnw_v = make_f32(H, 209u, 0.1f, 1.0f);
+    const auto fnb_v = make_f32(H, 210u, 0.05f);
+    const auto cls_b_v = make_f32(H, 211u, 0.1f);
+    const auto cls_out_w_v = make_f32(H, 212u, 0.25f);
+    const auto cls_out_b_v = std::vector<float>{0.15f};
+
+    std::vector<float> x_vals = make_f32(H * S, 301u, 1.0f);
+    // Give seq1 tokens distinct sign/magnitude so seq0 and seq1 scores clearly differ
+    for (int64_t t = 2; t < S; ++t) {
+        for (int64_t h = 0; h < H; ++h) {
+            x_vals[static_cast<size_t>(t * H + h)] = -1.25f * x_vals[static_cast<size_t>(t * H + h)] + 0.35f;
+        }
+    }
+    const std::vector<int32_t> cls_ids_v = {0, 2};
+    // Block-diagonal 2-sequence F16 attention mask [S, S]: seq0={0,1}, seq1={2,3,4}
+    std::vector<ggml_fp16_t> mask_vals(S * S);
+    for (int64_t r = 0; r < S; ++r) {
+        for (int64_t c = 0; c < S; ++c) {
+            const bool same_seq = ((r < 2) == (c < 2));
+            mask_vals[static_cast<size_t>(r * S + c)] = ggml_fp32_to_fp16(same_seq ? 0.0f : -INFINITY);
+        }
+    }
+
+    auto run_on_backend = [&](ggml_backend_t be, bool check_match) -> std::vector<float> {
+        std::vector<uint8_t> wctx_mem(1024 * 1024, 0);
+        std::vector<uint8_t> gctx_mem(2 * 1024 * 1024, 0);
+        ggml_context* wctx = ggml_init(ggml_init_params{wctx_mem.size(), wctx_mem.data(), true});
+        ggml_context* gctx = ggml_init(ggml_init_params{gctx_mem.size(), gctx_mem.data(), true});
+        ASSERT_TRUE(wctx != nullptr && gctx != nullptr);
+
+        ggml_tensor* wq = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, H, H);
+        ggml_tensor* wq_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* wk = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, H, H);
+        ggml_tensor* wk_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* wv = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, H, H);
+        ggml_tensor* wv_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* wo = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, H, H);
+        ggml_tensor* wo_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* anw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* anb = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* wup = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, H, F);
+        ggml_tensor* bup = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, F);
+        ggml_tensor* wdn = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, F, H);
+        ggml_tensor* bdn = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* fnw = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* fnb = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* cls_w = ggml_new_tensor_2d(wctx, GGML_TYPE_Q8_0, H, H);
+        ggml_tensor* cls_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, H);
+        ggml_tensor* cls_out_w = ggml_new_tensor_2d(wctx, GGML_TYPE_F32, H, 1);
+        ggml_tensor* cls_out_b = ggml_new_tensor_1d(wctx, GGML_TYPE_F32, 1);
+
+        ggml_backend_buffer_t wbuf = ggml_backend_alloc_ctx_tensors(wctx, be);
+        ASSERT_TRUE(wbuf != nullptr);
+        ggml_backend_buffer_set_usage(wbuf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        ggml_backend_tensor_set(wq, wq_raw.data(), 0, wq_raw.size());
+        ggml_backend_tensor_set(wq_b, wq_b_v.data(), 0, wq_b_v.size() * sizeof(float));
+        ggml_backend_tensor_set(wk, wk_raw.data(), 0, wk_raw.size());
+        ggml_backend_tensor_set(wk_b, wk_b_v.data(), 0, wk_b_v.size() * sizeof(float));
+        ggml_backend_tensor_set(wv, wv_raw.data(), 0, wv_raw.size());
+        ggml_backend_tensor_set(wv_b, wv_b_v.data(), 0, wv_b_v.size() * sizeof(float));
+        ggml_backend_tensor_set(wo, wo_raw.data(), 0, wo_raw.size());
+        ggml_backend_tensor_set(wo_b, wo_b_v.data(), 0, wo_b_v.size() * sizeof(float));
+        ggml_backend_tensor_set(anw, anw_v.data(), 0, anw_v.size() * sizeof(float));
+        ggml_backend_tensor_set(anb, anb_v.data(), 0, anb_v.size() * sizeof(float));
+        ggml_backend_tensor_set(wup, wup_raw.data(), 0, wup_raw.size());
+        ggml_backend_tensor_set(bup, bup_v.data(), 0, bup_v.size() * sizeof(float));
+        ggml_backend_tensor_set(wdn, wdn_raw.data(), 0, wdn_raw.size());
+        ggml_backend_tensor_set(bdn, bdn_v.data(), 0, bdn_v.size() * sizeof(float));
+        ggml_backend_tensor_set(fnw, fnw_v.data(), 0, fnw_v.size() * sizeof(float));
+        ggml_backend_tensor_set(fnb, fnb_v.data(), 0, fnb_v.size() * sizeof(float));
+        ggml_backend_tensor_set(cls_w, cls_w_raw.data(), 0, cls_w_raw.size());
+        ggml_backend_tensor_set(cls_b, cls_b_v.data(), 0, cls_b_v.size() * sizeof(float));
+        ggml_backend_tensor_set(cls_out_w, cls_out_w_v.data(), 0, cls_out_w_v.size() * sizeof(float));
+        ggml_backend_tensor_set(cls_out_b, cls_out_b_v.data(), 0, cls_out_b_v.size() * sizeof(float));
+
+        ggml_tensor* x_in = ggml_new_tensor_2d(gctx, GGML_TYPE_F32, H, S);
+        ggml_tensor* kq_mask = ggml_new_tensor_2d(gctx, GGML_TYPE_F16, S, S);
+        ggml_tensor* cls_ids = ggml_new_tensor_1d(gctx, GGML_TYPE_I32, n_seqs);
+        ggml_set_input(x_in);
+        ggml_set_input(kq_mask);
+        ggml_set_input(cls_ids);
+
+        auto make_ln = [&](ggml_tensor* inp, ggml_tensor* lw, ggml_tensor* lb) {
+            ggml_tensor* y = ggml_norm(gctx, inp, 1e-5f);
+            y = ggml_mul(gctx, y, lw);
+            return ggml_add(gctx, y, lb);
+        };
+
+        ggml_tensor* cur = x_in;
+        ggml_tensor* q = ggml_add(gctx, ggml_mul_mat(gctx, wq, cur), wq_b);
+        ggml_tensor* k = ggml_add(gctx, ggml_mul_mat(gctx, wk, cur), wk_b);
+        ggml_tensor* v = ggml_add(gctx, ggml_mul_mat(gctx, wv, cur), wv_b);
+        q = ggml_permute(gctx, ggml_reshape_3d(gctx, q, hd, n_heads, S), 0, 2, 1, 3);
+        k = ggml_cast(gctx, ggml_permute(gctx, ggml_reshape_3d(gctx, k, hd, n_heads, S), 0, 2, 1, 3), GGML_TYPE_F16);
+        v = ggml_cast(gctx, ggml_permute(gctx, ggml_reshape_3d(gctx, v, hd, n_heads, S), 0, 2, 1, 3), GGML_TYPE_F16);
+        ggml_tensor* fa = ggml_flash_attn_ext(gctx, q, k, v, kq_mask, 1.0f / std::sqrt(static_cast<float>(hd)), 0.0f, 0.0f);
+        ggml_tensor* ao = ggml_add(gctx, ggml_mul_mat(gctx, wo, ggml_reshape_2d(gctx, fa, H, S)), wo_b);
+        cur = make_ln(ggml_add(gctx, ao, x_in), anw, anb);
+
+        ggml_tensor* res2 = cur;
+        ggml_tensor* ff = ggml_gelu(gctx, ggml_add(gctx, ggml_mul_mat(gctx, wup, cur), bup));
+        ff = ggml_add(gctx, ggml_mul_mat(gctx, wdn, ff), bdn);
+        cur = make_ln(ggml_add(gctx, ff, res2), fnw, fnb);
+
+        // Cross-Encoder Rank head: CLS -> Q8_0 cls_w + cls_b -> Tanh -> F32 cls_out_w + cls_out_b
+        ggml_tensor* pooled = ggml_get_rows(gctx, cur, cls_ids);
+        ggml_tensor* dense = ggml_tanh(gctx, ggml_add(gctx, ggml_mul_mat(gctx, cls_w, pooled), cls_b));
+        ggml_tensor* out = ggml_add(gctx, ggml_mul_mat(gctx, cls_out_w, dense), cls_out_b);
+        ggml_set_output(out);
+
+        ggml_cgraph* gf = ggml_new_graph_custom(gctx, 1024, false);
+        ggml_build_forward_expand(gf, out);
+
+        if (check_match) {
+            MatchedBidirEncoderGraph m;
+            ASSERT_TRUE(match_bidir_encoder_graph(gf, m));
+            ASSERT_EQ(m.S, static_cast<uint32_t>(S));
+            ASSERT_EQ(m.layers.size(), 1u);
+            ASSERT_EQ(static_cast<int>(m.pool_kind), static_cast<int>(BidirPoolKind::Rank));
+            ASSERT_EQ(m.cls_w, cls_w);
+            ASSERT_EQ(m.cls_out_w, cls_out_w);
+        }
+
+        ggml_gallocr_t alloc = ggml_gallocr_new(ggml_backend_get_default_buffer_type(be));
+        ASSERT_TRUE(alloc != nullptr);
+        ASSERT_TRUE(ggml_gallocr_alloc_graph(alloc, gf));
+
+        ggml_backend_tensor_set(x_in, x_vals.data(), 0, x_vals.size() * sizeof(float));
+        ggml_backend_tensor_set(kq_mask, mask_vals.data(), 0, mask_vals.size() * sizeof(ggml_fp16_t));
+        ggml_backend_tensor_set(cls_ids, cls_ids_v.data(), 0, cls_ids_v.size() * sizeof(int32_t));
+
+        ASSERT_EQ(ggml_backend_graph_compute(be, gf), GGML_STATUS_SUCCESS);
+
+        std::vector<float> scores(n_seqs, -999.0f);
+        ggml_backend_tensor_get(out, scores.data(), 0, scores.size() * sizeof(float));
+
+        ggml_gallocr_free(alloc);
+        ggml_backend_buffer_free(wbuf);
+        ggml_free(gctx);
+        ggml_free(wctx);
+        return scores;
+    };
+
+    const auto ref_scores = run_on_backend(cpu_be, false);
+    const auto npu_scores = run_on_backend(npu_be, true);
+
+    ASSERT_EQ(ref_scores.size(), static_cast<size_t>(n_seqs));
+    ASSERT_EQ(npu_scores.size(), static_cast<size_t>(n_seqs));
+    ASSERT_TRUE(std::fabs(ref_scores[0] - ref_scores[1]) > 1e-3f);
+    for (size_t i = 0; i < static_cast<size_t>(n_seqs); ++i) {
+        ASSERT_TRUE(std::isfinite(ref_scores[i]));
+        ASSERT_TRUE(std::isfinite(npu_scores[i]));
+        ASSERT_TRUE(std::fabs(npu_scores[i] - ref_scores[i]) < 0.05f);
+    }
+
+    ggml_backend_free(cpu_be);
+    ggml_backend_free(npu_be);
+}
+
 int main(int argc, char** argv) {
     if (argc >= 2) {
         g_plugin_path = argv[1];
