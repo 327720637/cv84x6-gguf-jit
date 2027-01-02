@@ -4038,6 +4038,219 @@ TEST_CASE(sd_fused_adaln_mlp_multibuf_invalidation_and_multirow_stride) {
     }
 }
 
+TEST_CASE(sd_host_weights_bias_invalidation_and_device_cache_hits) {
+    ggml_backend_dev_t dev = load_cv84x6_dev();
+    constexpr int H = 128;
+    constexpr int F = 256;
+
+    auto run_bias_case = [&](int M, bool single_cell, bool rebuild_graph, bool capture_stats,
+                             std::string* out_stats) {
+        int pipefd[2] = {-1, -1};
+        int saved_stderr = -1;
+        std::string saved_stats_env;
+        std::string saved_debug_env;
+        const char* prev_stats = std::getenv("CV84X6_GGML_STATS");
+        const char* prev_debug = std::getenv("CV84X6_GGML_DEBUG");
+        if (capture_stats) {
+            if (prev_stats) saved_stats_env = prev_stats;
+            if (prev_debug) saved_debug_env = prev_debug;
+            setenv("CV84X6_GGML_STATS", "1", 1);
+            setenv("CV84X6_GGML_DEBUG", "1", 1);
+            ASSERT_TRUE(pipe(pipefd) == 0);
+            std::fflush(stderr);
+            saved_stderr = dup(STDERR_FILENO);
+            dup2(pipefd[1], STDERR_FILENO);
+            close(pipefd[1]);
+        }
+
+        ggml_backend_t be = ggml_backend_dev_init(dev, nullptr);
+        ggml_backend_t cpu = ggml_backend_cpu_init();
+        ASSERT_TRUE(be != nullptr && cpu != nullptr);
+
+        auto mk_ctx = []() { return ggml_init({4u << 20, nullptr, true}); };
+        ggml_context* w_ctx = mk_ctx();
+        ggml_context* wb_ctx = mk_ctx();
+
+        auto make_mat = [](ggml_context* wc, int k, int n) {
+            return ggml_new_tensor_2d(wc, GGML_TYPE_F16, k, n);
+        };
+        ggml_tensor* wa = make_mat(w_ctx, H, 3 * H);
+        ggml_tensor* w1 = make_mat(w_ctx, H, F);
+        ggml_tensor* w2 = make_mat(w_ctx, F, H);
+        ggml_tensor* one = ggml_new_tensor_1d(w_ctx, GGML_TYPE_F32, 1);
+        ggml_tensor* b1 = ggml_new_tensor_1d(w_ctx, GGML_TYPE_F32, F);
+        ggml_tensor* b2 = ggml_new_tensor_1d(wb_ctx, GGML_TYPE_F32, H);
+
+        ggml_backend_buffer_t dev_buf = ggml_backend_alloc_ctx_tensors(w_ctx, be);
+        ggml_backend_buffer_type_t host_buft = ggml_backend_cpu_buffer_type();
+        ASSERT_TRUE(dev_buf != nullptr && ggml_backend_supports_buft(be, host_buft));
+        ggml_backend_buffer_t host_buf = ggml_backend_alloc_ctx_tensors_from_buft(wb_ctx, host_buft);
+        ASSERT_TRUE(host_buf != nullptr && ggml_backend_buffer_is_host(host_buf));
+        ggml_backend_buffer_set_usage(dev_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        ggml_backend_buffer_set_usage(host_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+        std::vector<float> xv(static_cast<size_t>(H * M), 0.0f);
+        std::vector<float> cv(static_cast<size_t>(H * M), 0.0f);
+        std::vector<float> zeros(static_cast<size_t>(F), 0.0f);
+        for (int i = 0; i < H * M; ++i) {
+            xv[static_cast<size_t>(i)] = (i % 2) ? -1.0f : 1.0f;
+            cv[static_cast<size_t>(i)] = static_cast<float>(1 + (i / H) % 4) * 0.5f;
+        }
+        const float one_val = 1.0f;
+        ggml_backend_tensor_set(one, &one_val, 0, sizeof(float));
+        ggml_backend_tensor_set(b1, zeros.data(), 0, ggml_nbytes(b1));
+        auto fill_diag = [&](ggml_tensor* t, int row_off) {
+            std::vector<ggml_fp16_t> mat(static_cast<size_t>(ggml_nelements(t)), ggml_fp32_to_fp16(0.0f));
+            for (int i = 0; i < H; ++i) {
+                mat[static_cast<size_t>(i + row_off) * static_cast<size_t>(t->ne[0]) + static_cast<size_t>(i)] =
+                    ggml_fp32_to_fp16(1.0f);
+            }
+            ggml_backend_tensor_set(t, mat.data(), 0, ggml_nbytes(t));
+        };
+        fill_diag(wa, 2 * H);
+        fill_diag(w1, 0);
+        fill_diag(w2, 0);
+
+        struct BuiltGraph {
+            ggml_context* c_ctx = nullptr;
+            ggml_tensor* x = nullptr;
+            ggml_tensor* cond = nullptr;
+            ggml_tensor* out = nullptr;
+            ggml_cgraph* gf = nullptr;
+            ggml_backend_sched_t sched = nullptr;
+        };
+        auto build_graph = [&]() -> BuiltGraph {
+            BuiltGraph bg;
+            bg.c_ctx = mk_ctx();
+            bg.x = ggml_new_tensor_2d(bg.c_ctx, GGML_TYPE_F32, H, M);
+            bg.cond = ggml_dup_tensor(bg.c_ctx, bg.x);
+            ggml_set_input(bg.x);
+            ggml_set_input(bg.cond);
+            ggml_tensor* ada = ggml_mul_mat(bg.c_ctx, wa, bg.cond);
+            auto part = [&](int idx) {
+                return ggml_view_2d(bg.c_ctx, ada, H, M, ada->nb[1],
+                                    static_cast<size_t>(idx) * H * sizeof(float));
+            };
+            ggml_tensor* ln = ggml_norm(bg.c_ctx, bg.x, 1e-5f);
+            ggml_tensor* mod = ggml_add(bg.c_ctx, ggml_mul(bg.c_ctx, ln, ggml_add(bg.c_ctx, part(1), one)), part(0));
+            ggml_tensor* h = ggml_relu(bg.c_ctx, ggml_add(bg.c_ctx, ggml_mul_mat(bg.c_ctx, w1, mod), b1));
+            ggml_tensor* biased = ggml_add(bg.c_ctx, ggml_mul_mat(bg.c_ctx, w2, h), b2);
+            bg.out = ggml_add(bg.c_ctx, bg.x, ggml_mul(bg.c_ctx, biased, part(2)));
+            ggml_set_output(bg.out);
+            bg.gf = ggml_new_graph_custom(bg.c_ctx, 128, false);
+            ggml_build_forward_expand(bg.gf, bg.out);
+
+            ggml_backend_t backends[2] = {be, cpu};
+            bg.sched = ggml_backend_sched_new(backends, nullptr, 2, 128, false, true);
+            ASSERT_TRUE(bg.sched != nullptr);
+            ASSERT_TRUE(ggml_backend_sched_alloc_graph(bg.sched, bg.gf));
+            const int n_nodes = ggml_graph_n_nodes(bg.gf);
+            int assigned = 0;
+            for (int i = 0; i < n_nodes; ++i) {
+                ggml_tensor* node = ggml_graph_node(bg.gf, i);
+                ASSERT_TRUE(ggml_backend_supports_op(be, node));
+                if (ggml_backend_sched_get_tensor_backend(bg.sched, node) == be) ++assigned;
+            }
+            ASSERT_EQ(assigned, n_nodes);
+            return bg;
+        };
+        auto destroy_graph = [](BuiltGraph& bg) {
+            if (bg.sched) ggml_backend_sched_free(bg.sched);
+            if (bg.c_ctx) ggml_free(bg.c_ctx);
+            bg = BuiltGraph{};
+        };
+
+        BuiltGraph shared_bg;
+        if (!rebuild_graph) shared_bg = build_graph();
+
+        constexpr int kCellCol = 62;
+        const int seq[6] = {1, 1, -1, -1, 1, 1};
+        int last_sign = 0;
+        std::vector<float> got(xv.size(), 0.0f);
+        for (int iter = 0; iter < 6; ++iter) {
+            const int sign = seq[iter];
+            std::vector<float> want(static_cast<size_t>(H), single_cell ? 0.5f : static_cast<float>(sign) * 0.5f);
+            if (single_cell) want[kCellCol] = static_cast<float>(sign) * 0.5f;
+            if (single_cell) {
+                if (last_sign == 0) {
+                    ggml_backend_tensor_set(b2, want.data(), 0, ggml_nbytes(b2));
+                } else if (last_sign != sign) {
+                    ggml_backend_tensor_set(b2, &want[kCellCol], static_cast<size_t>(kCellCol) * sizeof(float),
+                                            sizeof(float));
+                }
+            } else if (last_sign != sign) {
+                ggml_backend_tensor_set(b2, want.data(), 0, ggml_nbytes(b2));
+            }
+            last_sign = sign;
+
+            std::vector<float> readback(static_cast<size_t>(H), 0.0f);
+            ggml_backend_tensor_get(b2, readback.data(), 0, ggml_nbytes(b2));
+            ASSERT_TRUE(readback == want);
+
+            BuiltGraph local_bg;
+            BuiltGraph& bg = rebuild_graph ? (local_bg = build_graph()) : shared_bg;
+            ggml_backend_tensor_set(bg.x, xv.data(), 0, ggml_nbytes(bg.x));
+            ggml_backend_tensor_set(bg.cond, cv.data(), 0, ggml_nbytes(bg.cond));
+            ASSERT_EQ(ggml_backend_sched_graph_compute(bg.sched, bg.gf), GGML_STATUS_SUCCESS);
+            ggml_backend_sched_synchronize(bg.sched);
+            ggml_backend_tensor_get(bg.out, got.data(), 0, ggml_nbytes(bg.out));
+
+            for (size_t i = 0; i < got.size(); ++i) {
+                const float z = xv[i] / std::sqrt(1.0f + 1e-5f);
+                const float exp = xv[i] + cv[i] * (std::max(0.0f, z) + want[i % H]);
+                ASSERT_TRUE(std::isfinite(got[i]));
+                ASSERT_TRUE(std::fabs(got[i] - exp) <= 0.02f);
+            }
+            if (rebuild_graph) destroy_graph(local_bg);
+        }
+        if (!rebuild_graph) destroy_graph(shared_bg);
+
+        ggml_backend_buffer_free(host_buf);
+        ggml_backend_buffer_free(dev_buf);
+        ggml_free(wb_ctx);
+        ggml_free(w_ctx);
+        ggml_backend_free(be);
+        ggml_backend_free(cpu);
+
+        if (capture_stats) {
+            std::fflush(stderr);
+            dup2(saved_stderr, STDERR_FILENO);
+            close(saved_stderr);
+            std::string captured;
+            char buf[512];
+            ssize_t n = 0;
+            while ((n = read(pipefd[0], buf, sizeof(buf))) > 0) {
+                captured.append(buf, static_cast<size_t>(n));
+            }
+            close(pipefd[0]);
+            if (prev_stats) setenv("CV84X6_GGML_STATS", saved_stats_env.c_str(), 1);
+            else unsetenv("CV84X6_GGML_STATS");
+            if (prev_debug) setenv("CV84X6_GGML_DEBUG", saved_debug_env.c_str(), 1);
+            else unsetenv("CV84X6_GGML_DEBUG");
+            if (out_stats) *out_stats = std::move(captured);
+        }
+    };
+
+    // 1. M=3 whole-tensor host WEIGHTS F32 bias rewrite: must never reuse stale F32 slab while keeping
+    //    fused NPU execution (fused=6, cpu_fb=0) and static device weight cache hits (w_hit=5, w_miss=1).
+    std::string stats_m3;
+    run_bias_case(/*M=*/3, /*single_cell=*/false, /*rebuild_graph=*/false, /*capture_stats=*/true, &stats_m3);
+    if (stats_m3.find("mode=npu") != std::string::npos) {
+        ASSERT_TRUE(stats_m3.find("fused=6 ") != std::string::npos);
+        ASSERT_TRUE(stats_m3.find("cpu_fb=0") != std::string::npos);
+        ASSERT_TRUE(stats_m3.find("w_hit=5 w_miss=1") != std::string::npos);
+    }
+
+    // 2. M=1 whole-tensor host WEIGHTS F32 bias rewrite
+    run_bias_case(/*M=*/1, /*single_cell=*/false, /*rebuild_graph=*/false, /*capture_stats=*/false, nullptr);
+
+    // 3. Single-element 4-byte host WEIGHTS F32 bias overwrite (col=62, offset=248)
+    run_bias_case(/*M=*/3, /*single_cell=*/true, /*rebuild_graph=*/false, /*capture_stats=*/false, nullptr);
+
+    // 4. Rebuilding graph and scheduler on every call with retained backend and weight buffers
+    run_bias_case(/*M=*/3, /*single_cell=*/false, /*rebuild_graph=*/true, /*capture_stats=*/false, nullptr);
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "Usage: %s <path-to-libggml-cv84x6.so>\n", argv[0]);

@@ -1381,6 +1381,81 @@ run_sudo() {
             rc_miss, _, err_miss = run_disc(w, MODEL_OCR=m_c)
             self.assertEqual(rc_miss, 1, err_miss)
 
+            # Same-directory multi-version OCR pairing must never cross-pair sibling versions
+            # on first-token match in either direction (forward --model-ocr or reverse --mmproj-ocr).
+            def run_same_dir_case(label, layout, role, anchor):
+                d = w / f"multi_{label}"
+                d.mkdir()
+                fmap = {
+                    "a": d / "paddleocr-a.gguf",
+                    "b": d / "paddleocr-b.gguf",
+                    "A": d / "paddleocr-a-mmproj.gguf",
+                    "B": d / "paddleocr-b-mmproj.gguf",
+                    "P": d / "mmproj-paddleocr-a.gguf",
+                    "H": d / "paddleocr-a-mmproj-copy.gguf",
+                    "G": d / "mmproj.gguf",
+                    "W": d / "vision-mmproj.gguf",
+                }
+                for item in layout:
+                    if item == "H":
+                        os.link(fmap["A"], fmap["H"])
+                    else:
+                        self._write_minimal_gguf(fmap[item], "clip" if item.isupper() else "paddleocr")
+                pre = {role: fmap[anchor]} if anchor else {}
+                return run_disc(d, **pre), fmap
+
+            # Sole mmproj belongs to sibling B -> explicit --model-ocr A must fail
+            (rc_x1, _, err_x1), _ = run_same_dir_case("sole_mm_other", "abB", "MODEL_OCR", "a")
+            self.assertEqual(rc_x1, 1, err_x1)
+            self.assertIn("explicit", err_x1)
+
+            # Sole main belongs to sibling A -> explicit --mmproj-ocr B must fail
+            (rc_x2, _, err_x2), _ = run_same_dir_case("sole_main_other", "aAB", "MMPROJ_OCR", "B")
+            self.assertEqual(rc_x2, 1, err_x2)
+            self.assertIn("explicit", err_x2)
+
+            # Complete sibling B selected via explicit --mmproj-ocr B -> pairs bB
+            (rc_x3, out_x3, err_x3), f_x3 = run_same_dir_case("complete_b", "abB", "MMPROJ_OCR", "B")
+            self.assertEqual(rc_x3, 0, err_x3)
+            self.assertEqual((out_x3["MODEL_OCR"], out_x3["MMPROJ_OCR"]), (str(f_x3["b"]), str(f_x3["B"])))
+
+            # Both complete pairs in same dir: auto refuses ambiguity; single-sided explicit resolves exact pair symmetrically
+            (rc_x4, _, err_x4), _ = run_same_dir_case("both_auto", "abAB", "auto", None)
+            self.assertEqual(rc_x4, 1, err_x4)
+            self.assertIn("ambiguous", err_x4)
+
+            (rc_x5, out_x5, err_x5), f_x5 = run_same_dir_case("both_main", "abAB", "MODEL_OCR", "a")
+            self.assertEqual(rc_x5, 0, err_x5)
+            self.assertEqual((out_x5["MODEL_OCR"], out_x5["MMPROJ_OCR"]), (str(f_x5["a"]), str(f_x5["A"])))
+
+            (rc_x6, out_x6, err_x6), f_x6 = run_same_dir_case("both_proj", "abAB", "MMPROJ_OCR", "A")
+            self.assertEqual(rc_x6, 0, err_x6)
+            self.assertEqual((out_x6["MODEL_OCR"], out_x6["MMPROJ_OCR"]), (str(f_x6["a"]), str(f_x6["A"])))
+
+            # Hardlink dedup, unique generic mmproj, competing-sibling generic refusal, other-family refusal, prefix form
+            (rc_x7, out_x7, err_x7), f_x7 = run_same_dir_case("hardlink", "aAH", "MODEL_OCR", "a")
+            self.assertEqual(rc_x7, 0, err_x7)
+            self.assertTrue(os.path.samefile(out_x7["MMPROJ_OCR"], f_x7["A"]))
+
+            (rc_x8, out_x8, err_x8), f_x8 = run_same_dir_case("generic_ok", "aG", "MODEL_OCR", "a")
+            self.assertEqual(rc_x8, 0, err_x8)
+            self.assertEqual((out_x8["MODEL_OCR"], out_x8["MMPROJ_OCR"]), (str(f_x8["a"]), str(f_x8["G"])))
+
+            (rc_x9, _, err_x9), _ = run_same_dir_case("generic_sibling_conflict", "abG", "MODEL_OCR", "a")
+            self.assertEqual(rc_x9, 1, err_x9)
+
+            (rc_x10, _, err_x10), _ = run_same_dir_case("other_family", "aW", "MODEL_OCR", "a")
+            self.assertEqual(rc_x10, 1, err_x10)
+            self.assertIn("explicit", err_x10)
+
+            (rc_x11, out_x11, err_x11), f_x11 = run_same_dir_case("prefix_main", "abP", "MODEL_OCR", "a")
+            self.assertEqual(rc_x11, 0, err_x11)
+            self.assertEqual((out_x11["MODEL_OCR"], out_x11["MMPROJ_OCR"]), (str(f_x11["a"]), str(f_x11["P"])))
+
+            (rc_x12, out_x12, err_x12), f_x12 = run_same_dir_case("prefix_proj", "abP", "MMPROJ_OCR", "P")
+            self.assertEqual(rc_x12, 0, err_x12)
+            self.assertEqual((out_x12["MODEL_OCR"], out_x12["MMPROJ_OCR"]), (str(f_x12["a"]), str(f_x12["P"])))
+
         # 3. Full-line exact equation matching in OCR formula gate (no substring false positives).
         py_ocr = self._extract_heredoc("PY_OCR")
         with tempfile.TemporaryDirectory(dir=".") as root:

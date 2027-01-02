@@ -1206,14 +1206,21 @@ bool SegmentRun::resnet() {
     const bool rn_cacheable = is_static_weight_tensor(seg.rn_c1_w) &&
                               is_static_weight_tensor(seg.rn_c2_w) &&
                               (!seg.rn_sc_w || is_static_weight_tensor(seg.rn_sc_w));
+    auto root_buf_of = [](const ggml_tensor* t) -> ggml_backend_buffer_t {
+        while (t && t->view_src) t = t->view_src;
+        return t ? t->buffer : nullptr;
+    };
+    ggml_backend_buffer_t c1_buf = root_buf_of(seg.rn_c1_w);
+    ggml_backend_buffer_t c2_buf = root_buf_of(seg.rn_c2_w);
+    ggml_backend_buffer_t sc_buf = seg.rn_sc_w ? root_buf_of(seg.rn_sc_w) : nullptr;
     uint64_t wk = hash_mix(
         hash_mix(reinterpret_cast<uintptr_t>(seg.rn_c1_w->data),
                  reinterpret_cast<uintptr_t>(seg.rn_c2_w->data)),
         seg.rn_sc_w ? reinterpret_cast<uintptr_t>(seg.rn_sc_w->data) : 0x5151ULL);
     if (rn_cacheable) {
-        wk = hash_mix(wk, sd_buffer_version_key(seg.rn_c1_w->buffer));
-        wk = hash_mix(wk, sd_buffer_version_key(seg.rn_c2_w->buffer));
-        if (seg.rn_sc_w) wk = hash_mix(wk, sd_buffer_version_key(seg.rn_sc_w->buffer));
+        wk = hash_mix(wk, sd_buffer_version_key(c1_buf));
+        wk = hash_mix(wk, sd_buffer_version_key(c2_buf));
+        if (seg.rn_sc_w) wk = hash_mix(wk, sd_buffer_version_key(sc_buf));
     }
 
     const uint32_t c1_oc_pad = align_up_u32(OC, 16u), c1_k_pad = align_up_u32(9u * IC, 16u);
@@ -1247,7 +1254,11 @@ bool SegmentRun::resnet() {
             w_ion->upload(sc_w.data(), sc_w.size() * 2u, off_sc_w);
         }
         if (rn_cacheable) {
-            st.insert_cached_weight(wk, w_ion, 0ULL, seg.rn_c1_w->buffer, OC, IC, align_up_sz(w_total, 4096u));
+            std::vector<ggml_backend_buffer_t> extra_owners;
+            if (c2_buf && c2_buf != c1_buf) extra_owners.push_back(c2_buf);
+            if (sc_buf && sc_buf != c1_buf && sc_buf != c2_buf) extra_owners.push_back(sc_buf);
+            st.insert_cached_weight(wk, w_ion, 0ULL, c1_buf, OC, IC, align_up_sz(w_total, 4096u),
+                                    kMaxSdWeightBytes, std::move(extra_owners));
         }
     } else {
         st.stats.weight_cache_hits++;

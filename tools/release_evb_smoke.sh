@@ -748,33 +748,110 @@ def list_anchor_dir_ggufs(anchor_path):
                 pool.append(full)
     return anchor_dir, pool
 
+QUANT_TOKEN_RE = r"(?:f16|fp16|bf16|f32|fp32|q\d(?:_[a-z0-9]+)?)"
+GENERIC_MMPROJ_RE = re.compile(rf"^mmproj(?:[-_.](?:model[-_.])?{QUANT_TOKEN_RE})?$")
+MMPROJ_SUFFIX_RE = re.compile(r"^(.+?)[-_]mmproj(?:[-_.].*)?$")
+MMPROJ_PREFIX_RE = re.compile(r"^mmproj[-_](.+)$")
+TRAILING_QUANT_RE = re.compile(rf"[-_.]{QUANT_TOKEN_RE}$")
+
+def file_stem(p):
+    return re.sub(r"\.gguf$", "", os.path.basename(p), flags=re.IGNORECASE).lower()
+
+def strip_quant_suffix(stem):
+    return TRAILING_QUANT_RE.sub("", stem)
+
+def is_generic_mmproj(p):
+    return bool(GENERIC_MMPROJ_RE.match(file_stem(p)))
+
+def mmproj_owner_stem(p):
+    ms = file_stem(p)
+    if GENERIC_MMPROJ_RE.match(ms):
+        return ""
+    m = MMPROJ_SUFFIX_RE.match(ms)
+    if m:
+        return m.group(1)
+    m = MMPROJ_PREFIX_RE.match(ms)
+    if m:
+        return m.group(1)
+    return ""
+
+def is_ocr_candidate(p):
+    return not is_clip_mmproj(p) and (
+        is_ocr_arch(p) or (not arch_of(p) and OCR_NAME_RE.search(os.path.basename(p).lower()))
+    )
+
 def find_same_dir_mmproj(cand_ocr, pool):
     ocr_dir = os.path.abspath(os.path.dirname(cand_ocr))
     ocr_fid = file_id(cand_ocr)
-    ocr_stem = re.sub(r"\.gguf$", "", os.path.basename(cand_ocr), flags=re.IGNORECASE).lower()
-    ocr_base_tok = re.split(r"[-_.]", ocr_stem)[0] if ocr_stem else ""
+    ocr_stem = file_stem(cand_ocr)
+    ocr_base = strip_quant_suffix(ocr_stem)
     same_dir_mm = dedup_by_file_id([
         p for p in pool
         if file_id(p) != ocr_fid
         and os.path.abspath(os.path.dirname(p)) == ocr_dir
         and is_clip_mmproj(p)
     ])
-    stem_mm = [
+    sibling_ocr = dedup_by_file_id([
+        p for p in pool
+        if file_id(p) != ocr_fid
+        and os.path.abspath(os.path.dirname(p)) == ocr_dir
+        and is_ocr_candidate(p)
+    ])
+    sibling_stems = {file_stem(p) for p in sibling_ocr}
+    # 1. Exact full-stem pairing (<stem>-mmproj*.gguf, <stem>_mmproj*.gguf, mmproj-<stem>.gguf)
+    exact_mm = [p for p in same_dir_mm if mmproj_owner_stem(p) == ocr_stem]
+    if len(exact_mm) > 1:
+        return "", list(exact_mm)
+    if len(exact_mm) == 1:
+        return exact_mm[0], None
+    # 2. Quant-stripped stem pairing, excluding projectors owned by another sibling OCR model
+    q_mm = [
         p for p in same_dir_mm
-        if os.path.basename(p).lower().startswith(ocr_stem + "-")
-        or os.path.basename(p).lower().startswith(ocr_stem + "_")
-        or (ocr_base_tok and ocr_base_tok in os.path.basename(p).lower())
+        if mmproj_owner_stem(p)
+        and mmproj_owner_stem(p) not in sibling_stems
+        and strip_quant_suffix(mmproj_owner_stem(p)) == ocr_base
     ]
-    if len(stem_mm) > 1:
-        return "", list(stem_mm)
-    if len(stem_mm) == 1:
-        return stem_mm[0], None
-    if len(same_dir_mm) == 1:
-        if os.path.basename(same_dir_mm[0]).lower().startswith("mmproj"):
-            return same_dir_mm[0], None
+    if len(q_mm) > 1:
+        return "", list(q_mm)
+    if len(q_mm) == 1:
+        return q_mm[0], None
+    # 3. Generic unnamed projector (e.g. mmproj.gguf) only when unique and no sibling OCR model competes
+    if not sibling_ocr:
+        generic_mm = [p for p in same_dir_mm if is_generic_mmproj(p)]
+        if len(generic_mm) > 1:
+            return "", list(generic_mm)
+        if len(generic_mm) == 1 and len(same_dir_mm) == 1:
+            return generic_mm[0], None
+    return "", None
+
+def find_same_dir_ocr(cand_mm, pool):
+    mm_dir = os.path.abspath(os.path.dirname(cand_mm))
+    mm_fid = file_id(cand_mm)
+    owner = mmproj_owner_stem(cand_mm)
+    same_dir_ocr = dedup_by_file_id([
+        p for p in pool
+        if file_id(p) != mm_fid
+        and os.path.abspath(os.path.dirname(p)) == mm_dir
+        and is_ocr_candidate(p)
+    ])
+    if owner:
+        exact_ocr = [p for p in same_dir_ocr if file_stem(p) == owner]
+        if len(exact_ocr) > 1:
+            return "", list(exact_ocr)
+        if len(exact_ocr) == 1:
+            return exact_ocr[0], None
+        owner_base = strip_quant_suffix(owner)
+        q_ocr = [p for p in same_dir_ocr if strip_quant_suffix(file_stem(p)) == owner_base]
+        if len(q_ocr) > 1:
+            return "", list(q_ocr)
+        if len(q_ocr) == 1:
+            return q_ocr[0], None
         return "", None
-    if len(same_dir_mm) > 1:
-        return "", list(same_dir_mm)
+    if is_generic_mmproj(cand_mm):
+        if len(same_dir_ocr) > 1:
+            return "", list(same_dir_ocr)
+        if len(same_dir_ocr) == 1:
+            return same_dir_ocr[0], None
     return "", None
 
 model_ocr = ""
@@ -794,43 +871,17 @@ elif pre_model_ocr and not pre_mmproj_ocr:
         missing_ocr_pair = f"explicit --model-ocr has no unique same-directory mmproj in {anchor_dir}: {pre_model_ocr}"
 elif pre_mmproj_ocr and not pre_model_ocr:
     anchor_dir, anchor_pool = list_anchor_dir_ggufs(pre_mmproj_ocr)
-    mm_fid = file_id(pre_mmproj_ocr)
-    mm_base = os.path.basename(pre_mmproj_ocr).lower()
-    same_dir_ocr = dedup_by_file_id([
-        p for p in anchor_pool
-        if file_id(p) != mm_fid
-        and not is_clip_mmproj(p)
-        and (is_ocr_arch(p) or (not arch_of(p) and OCR_NAME_RE.search(os.path.basename(p).lower())))
-    ])
-    if len(same_dir_ocr) > 1:
-        stem_ocr = []
-        for p in same_dir_ocr:
-            ostem = re.sub(r"\.gguf$", "", os.path.basename(p), flags=re.IGNORECASE).lower()
-            if mm_base.startswith(ostem + "-") or mm_base.startswith(ostem + "_"):
-                stem_ocr.append(p)
-        if len(stem_ocr) == 1:
-            same_dir_ocr = stem_ocr
-        else:
-            ambiguities["model_ocr"] = list(same_dir_ocr)
-    if len(same_dir_ocr) == 1 and "model_ocr" not in ambiguities:
-        cand_ocr = same_dir_ocr[0]
-        ostem = re.sub(r"\.gguf$", "", os.path.basename(cand_ocr), flags=re.IGNORECASE).lower()
-        obase = re.split(r"[-_.]", ostem)[0] if ostem else ""
-        if (
-            mm_base.startswith(ostem + "-")
-            or mm_base.startswith(ostem + "_")
-            or (obase and obase in mm_base)
-            or mm_base.startswith("mmproj")
-        ):
-            model_ocr = cand_ocr
-            mark_assigned(model_ocr)
-        else:
-            missing_ocr_pair = (
-                f"explicit --mmproj-ocr does not match OCR model in {anchor_dir}: "
-                f"{pre_mmproj_ocr} vs {cand_ocr}"
-            )
-    elif len(same_dir_ocr) == 0:
-        missing_ocr_pair = f"explicit --mmproj-ocr has no paired OCR model in {anchor_dir}: {pre_mmproj_ocr}"
+    matched_ocr, amb_ocr = find_same_dir_ocr(pre_mmproj_ocr, anchor_pool)
+    if amb_ocr:
+        ambiguities["model_ocr"] = amb_ocr
+    elif matched_ocr:
+        model_ocr = matched_ocr
+        mark_assigned(model_ocr)
+    else:
+        missing_ocr_pair = (
+            f"explicit --mmproj-ocr has no matching same-directory OCR model in {anchor_dir}: "
+            f"{pre_mmproj_ocr}"
+        )
 else:
     ocr_cands = dedup_by_file_id([
         p for p in non_omni_ggufs

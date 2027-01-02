@@ -43,6 +43,15 @@ inline uint32_t align_up_u32(uint32_t v, uint32_t a) noexcept {
     return ((v + a - 1u) / a) * a;
 }
 
+inline bool is_trackable_static_weight_buffer(ggml_backend_buffer_t buf) noexcept {
+    if (!buf || ggml_backend_buffer_is_host(buf)) return false;
+    if (buf->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+        buf->usage != GGML_BACKEND_BUFFER_USAGE_ANY) {
+        return false;
+    }
+    return find_buffer(buf) != nullptr;
+}
+
 inline bool is_static_weight_tensor(const ggml_tensor* t) noexcept {
     if (!t) return false;
     const ggml_tensor* cur = t;
@@ -57,10 +66,7 @@ inline bool is_static_weight_tensor(const ggml_tensor* t) noexcept {
         if (!cur->view_src) break;
         cur = cur->view_src;
     }
-    return cur && cur->op == GGML_OP_NONE && cur->buffer != nullptr &&
-           (cur->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS ||
-            (cur->buffer->usage == GGML_BACKEND_BUFFER_USAGE_ANY &&
-             !ggml_backend_buffer_is_host(cur->buffer)));
+    return cur && cur->op == GGML_OP_NONE && is_trackable_static_weight_buffer(cur->buffer);
 }
 
 inline uint64_t sd_buffer_version_key(ggml_backend_buffer_t buf) noexcept {

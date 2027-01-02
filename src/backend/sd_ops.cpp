@@ -5303,6 +5303,9 @@ bool SegmentRun::fused_adaln_mlp_stack() {
     };
     uint64_t aux_dev_addr = 0;
     if (!st.get_or_stage_static_f32_slab(*rt, aux_key, aux_tensors, build_aux_slab, mmap, aux_dev_addr)) {
+        for (const ggml_tensor* t : aux_tensors) {
+            if (t) pool.prepare_cpu_read(t);
+        }
         auto slab = build_aux_slab();
         const uint64_t ab = pool.alloc_aux(slab.size() * sizeof(float));
         upload_f32_to_ion(pool.aux_ion(), ab, slab.data(), slab.size(), mmap);

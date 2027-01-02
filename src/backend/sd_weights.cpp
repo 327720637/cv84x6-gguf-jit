@@ -1005,9 +1005,7 @@ bool SdRuntimeState::get_or_stage_static_f32_vec(BareRuntime& rt, uint64_t key,
                                                 ggml_backend_buffer_t owner_buf,
                                                 const std::function<std::vector<float>()>& build_fn,
                                                 bool mmap, uint64_t& out_dev_addr) {
-    if (!owner_buf ||
-        (owner_buf->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-         !(owner_buf->usage == GGML_BACKEND_BUFFER_USAGE_ANY && !ggml_backend_buffer_is_host(owner_buf)))) {
+    if (!is_trackable_static_weight_buffer(owner_buf)) {
         return false;
     }
     key = hash_mix(key, sd_buffer_version_key(owner_buf));
