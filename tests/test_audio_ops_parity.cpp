@@ -2,6 +2,7 @@
 #include "test_framework.hpp"
 
 #include "ggml.h"
+#include "ggml-alloc.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
 
@@ -719,6 +720,118 @@ int main(int argc, char** argv) {
         }
         return acc;
     }, 2e-2f);
+
+    // 6. Causal asymmetric 2D depthwise conv + RNN-T Joint & Predictor+Joint (with gallocr aliased outputs)
+    s.check_vs_cpu("Causal asymmetric PAD + CONV_2D_DW (k=3, s=2, pad_l=2, pad_r=1)", [](Fixture& f) {
+        auto x = f.values(GGML_TYPE_F32, 16, 9, 32, 1, 151, 0.4f);
+        auto w = f.values(GGML_TYPE_F32, 3, 3, 1, 32, 152, 0.2f);
+        auto xp = ggml_pad_ext(f.ctx, x, 2, 1, 2, 1, 0, 0, 0, 0);
+        return ggml_conv_2d_dw_direct(f.ctx, w, xp, 2, 2, 0, 0, 1, 1);
+    }, 3e-2f);
+    s.check_vs_cpu("RNN-T Joint graph (ADD -> ReLU -> Q8_0 Linear + bias)", [](Fixture& f) {
+        constexpr int D = 64, V = 128;
+        auto enc = f.values(GGML_TYPE_F32, D, 1, 1, 1, 161, 0.4f);
+        auto dec = f.values(GGML_TYPE_F32, D, 1, 1, 1, 162, 0.4f);
+        auto jw = f.values(GGML_TYPE_Q8_0, D, V, 1, 1, 163, 0.25f);
+        auto jb = f.values(GGML_TYPE_F32, V, 1, 1, 1, 164, 0.1f);
+        auto j = ggml_relu(f.ctx, ggml_add(f.ctx, enc, dec));
+        return ggml_add(f.ctx, ggml_mul_mat(f.ctx, jw, j), jb);
+    }, 3e-2f);
+    s.test("RNN-T 2L LSTM Predictor + Joint (gallocr dual-output logits & dec_cache parity)", [&]() {
+        constexpr int D = 64, V = 128;
+        auto run_pred = [&](ggml_backend_t backend, std::vector<float>& out_logits,
+                            std::vector<float>& out_dec, std::vector<float>& out_h1) {
+            Fixture f(8 * 1024 * 1024);
+            auto tok = f.data(ggml_new_tensor_1d(f.ctx, GGML_TYPE_I32, 1), std::vector<int32_t>{7});
+            auto enc = f.values(GGML_TYPE_F32, D, 1, 1, 1, 171, 0.3f);
+            auto emb_w = f.values(GGML_TYPE_F16, D, V, 1, 1, 172, 0.25f);
+            auto h0 = f.values(GGML_TYPE_F32, D, 1, 1, 1, 173, 0.2f);
+            auto c0 = f.values(GGML_TYPE_F32, D, 1, 1, 1, 174, 0.2f);
+            auto h1 = f.values(GGML_TYPE_F32, D, 1, 1, 1, 175, 0.2f);
+            auto c1 = f.values(GGML_TYPE_F32, D, 1, 1, 1, 176, 0.2f);
+            ggml_set_input(tok); ggml_set_input(enc);
+            ggml_set_input(h0); ggml_set_input(c0); ggml_set_input(h1); ggml_set_input(c1);
+
+            auto w_ih0 = f.values(GGML_TYPE_F32, D, 4 * D, 1, 1, 177, 0.12f);
+            auto b_ih0 = f.values(GGML_TYPE_F32, 4 * D, 1, 1, 1, 178, 0.05f);
+            auto w_hh0 = f.values(GGML_TYPE_F32, D, 4 * D, 1, 1, 179, 0.12f);
+            auto b_hh0 = f.values(GGML_TYPE_F32, 4 * D, 1, 1, 1, 180, 0.05f);
+            auto w_ih1 = f.values(GGML_TYPE_F32, D, 4 * D, 1, 1, 181, 0.12f);
+            auto b_ih1 = f.values(GGML_TYPE_F32, 4 * D, 1, 1, 1, 182, 0.05f);
+            auto w_hh1 = f.values(GGML_TYPE_F32, D, 4 * D, 1, 1, 183, 0.12f);
+            auto b_hh1 = f.values(GGML_TYPE_F32, 4 * D, 1, 1, 1, 184, 0.05f);
+            auto dp_w = f.values(GGML_TYPE_Q8_0, D, D, 1, 1, 185, 0.2f);
+            auto dp_b = f.values(GGML_TYPE_F32, D, 1, 1, 1, 186, 0.05f);
+            auto j_w = f.values(GGML_TYPE_Q8_0, D, V, 1, 1, 187, 0.2f);
+            auto j_b = f.values(GGML_TYPE_F32, V, 1, 1, 1, 188, 0.05f);
+
+            // Allocate weights in a separate buffer to mimic real model loading
+            ggml_context* wctx = f.ctx;
+            (void)wctx;
+            auto build_lstm = [&](Tensor x_in, Tensor hi, Tensor ci,
+                                  Tensor wih, Tensor bih, Tensor whh, Tensor bhh,
+                                  Tensor& ho, Tensor& co) {
+                auto pi = ggml_add(f.ctx, ggml_mul_mat(f.ctx, wih, x_in), bih);
+                auto ph = ggml_add(f.ctx, ggml_mul_mat(f.ctx, whh, hi), bhh);
+                auto g = ggml_add(f.ctx, pi, ph);
+                auto ig = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, g, D, 1, g->nb[1], 0)));
+                auto fg = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, g, D, 1, g->nb[1], D * sizeof(float))));
+                auto cg = ggml_tanh(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, g, D, 1, g->nb[1], 2 * D * sizeof(float))));
+                auto og = ggml_sigmoid(f.ctx, ggml_cont(f.ctx, ggml_view_2d(f.ctx, g, D, 1, g->nb[1], 3 * D * sizeof(float))));
+                co = ggml_add(f.ctx, ggml_mul(f.ctx, fg, ci), ggml_mul(f.ctx, ig, cg));
+                ho = ggml_mul(f.ctx, og, ggml_tanh(f.ctx, co));
+            };
+            Tensor x = ggml_reshape_2d(f.ctx, ggml_get_rows(f.ctx, emb_w, tok), D, 1);
+            Tensor ho0 = nullptr, co0 = nullptr, ho1 = nullptr, co1 = nullptr;
+            build_lstm(x, h0, c0, w_ih0, b_ih0, w_hh0, b_hh0, ho0, co0);
+            build_lstm(ho0, h1, c1, w_ih1, b_ih1, w_hh1, b_hh1, ho1, co1);
+            Tensor dec_raw = ggml_add(f.ctx, ggml_mul_mat(f.ctx, dp_w, ho1), dp_b);
+            Tensor dec_out = ggml_reshape_2d(f.ctx, dec_raw, D, 1);
+            Tensor joint = ggml_relu(f.ctx, ggml_add(f.ctx, enc, dec_out));
+            Tensor log_raw = ggml_add(f.ctx, ggml_mul_mat(f.ctx, j_w, joint), j_b);
+            Tensor log_out = ggml_reshape_2d(f.ctx, log_raw, V, 1);
+            ggml_set_output(log_out);
+            ggml_set_output(dec_out);
+            ggml_set_output(ho1);
+            ggml_set_output(co1);
+            if (backend == s.cpu.get()) {
+                // On CPU reference, protect view_src so gallocr does not alias dec_raw with log_raw
+                ggml_set_output(dec_raw);
+                ggml_set_output(log_raw);
+            }
+            auto* g = ggml_new_graph_custom(f.ctx, 256, false);
+            ggml_build_forward_expand(g, log_out);
+            ggml_build_forward_expand(g, dec_out);
+            ggml_build_forward_expand(g, ho1);
+            ggml_build_forward_expand(g, co1);
+
+            // Allocate weight tensors first, then gallocr for the graph
+            std::unique_ptr<ggml_backend_buffer, decltype(&ggml_backend_buffer_free)> wbuf{
+                ggml_backend_alloc_ctx_tensors(f.ctx, backend), ggml_backend_buffer_free};
+            ASSERT_TRUE(wbuf);
+            for (const auto& input : f.inputs) {
+                ggml_backend_tensor_set(input.first, input.second.data(), 0, input.second.size());
+            }
+            ASSERT_EQ(ggml_backend_graph_compute(backend, g), GGML_STATUS_SUCCESS);
+            out_logits.resize(V);
+            out_dec.resize(D);
+            out_h1.resize(D);
+            ggml_backend_tensor_get(log_out, out_logits.data(), 0, V * sizeof(float));
+            ggml_backend_tensor_get(dec_out, out_dec.data(), 0, D * sizeof(float));
+            ggml_backend_tensor_get(ho1, out_h1.data(), 0, D * sizeof(float));
+        };
+        std::vector<float> cpu_log, cpu_dec, cpu_h1, cv_log, cv_dec, cv_h1;
+        run_pred(s.cpu.get(), cpu_log, cpu_dec, cpu_h1);
+        run_pred(s.cv.get(), cv_log, cv_dec, cv_h1);
+        auto max_diff = [](const std::vector<float>& a, const std::vector<float>& b) {
+            float m = 0.0f;
+            for (size_t i = 0; i < a.size(); ++i) m = std::max(m, std::fabs(a[i] - b[i]));
+            return m;
+        };
+        ASSERT_TRUE(max_diff(cpu_log, cv_log) < 5e-2f);
+        ASSERT_TRUE(max_diff(cpu_dec, cv_dec) < 5e-2f);
+        ASSERT_TRUE(max_diff(cpu_h1, cv_h1) < 5e-2f);
+    });
 
     std::printf("Audio ops parity: %d passed, %d failed\n", s.passed, s.failed);
     return s.failed == 0 ? 0 : 1;

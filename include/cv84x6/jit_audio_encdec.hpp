@@ -183,6 +183,11 @@ struct Conv2dDwConfig {
     uint32_t stride_w = 2;
     uint32_t pad_h = 1;
     uint32_t pad_w = 1;
+    // Optional asymmetric padding (-1 falls back to symmetric pad_h / pad_w)
+    int32_t pad_top = -1;
+    int32_t pad_bottom = -1;
+    int32_t pad_left = -1;
+    int32_t pad_right = -1;
     uint32_t dil_h = 1;
     uint32_t dil_w = 1;
 
@@ -351,7 +356,8 @@ struct WaveNetGatedActConfig {
 //   out[h, i] = softmax(scores[h, i, :]) @ V[h, :]
 // Uses O(B_q + B_kv) LMEM sliding window over P_rel and double-buffered online FlashAttention.
 struct RelPosSelfAttnConfig {
-    uint32_t S = 1;              // Sequence length (>= 1)
+    uint32_t S = 1;              // Query sequence length (>= 1)
+    uint32_t S_kv = 0;           // Key/Value sequence length (0 -> S; > S for prefix KV cache)
     uint32_t n_heads = 8;        // Number of attention heads (>= 1)
     uint32_t head_dim = 128;     // Multiple of 8
     float attn_scale = 0.0f;     // 0.0 -> 1/sqrt(head_dim)
@@ -361,26 +367,37 @@ struct RelPosSelfAttnConfig {
     uint32_t k_row_stride = 0;
     uint32_t v_row_stride = 0;
 
-    bool has_pos_bias = true;    // Add pos_bias_u / pos_bias_v [n_heads, head_dim] F32 to Q
-    bool has_key_mask = false;   // Add [S_pad] F32 per-key mask (0 or -1e9f) to scores
+    bool has_pos_bias = true;     // Add pos_bias_u / pos_bias_v [n_heads, head_dim] F32 to Q
+    bool has_key_mask = false;    // Add [S_pad] F32 per-key mask (0 or -1e9f) to scores
+    bool has_attn_mask_2d = false;// Add [S, S_pad] F32 2D mask (at offset_key_mask) to scores
+    bool has_kv_prefix = false;   // Prepend [n_heads, S_kv - S, D] prefix K/V before current K/V
+    bool write_kv_prefix = false; // Write tail [n_heads, S_kv - S, D] of [prefix|curr] to next prefix
+    bool kv_prefix_is_f32 = false;// True: prefix K/V in/out are F32 (cast on-chip); False: BF16
 
     uint8_t tag_act = 4;
     uint64_t offset_q = 0;       // [S, H] BF16 (with q_row_stride)
     uint64_t offset_k = 0;       // [S, H] BF16 (with k_row_stride)
     uint64_t offset_v = 0;       // [S, H] BF16 (with v_row_stride)
-    uint64_t offset_p_rel = 0;   // [2*S - 1, H] BF16 (stride H)
+    uint64_t offset_p_rel = 0;   // [2*S_kv - 1, H] BF16 (stride H)
     uint64_t offset_k_hm = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
     uint64_t offset_v_hm = 0;    // Scratch [n_heads, S_pad, head_dim] BF16
     uint64_t offset_p_hm = 0;    // Scratch [n_heads, P_pad, head_dim] BF16
     uint64_t offset_out = 0;     // [S, H] BF16 (stride H)
 
     uint8_t tag_p_rel = 4;       // Allows P_rel to live in a separate ION tag if desired
+    uint8_t tag_kv_prefix_in = 4;
+    uint8_t tag_kv_prefix_out = 4;
+    uint64_t offset_kv_k_prefix_in = 0;  // [n_heads, S_prefix, head_dim] BF16 or F32
+    uint64_t offset_kv_v_prefix_in = 0;  // [n_heads, S_prefix, head_dim] BF16 or F32
+    uint64_t offset_kv_k_prefix_out = 0; // [n_heads, S_prefix, head_dim] BF16 or F32
+    uint64_t offset_kv_v_prefix_out = 0; // [n_heads, S_prefix, head_dim] BF16 or F32
+
     uint8_t tag_weights = 9;
     uint64_t offset_pos_bias_u = 0; // [n_heads, head_dim] F32
     uint64_t offset_pos_bias_v = 0; // [n_heads, head_dim] F32
 
     uint8_t tag_dynamic = 10;
-    uint64_t offset_key_mask = 0;   // [S_pad] F32 when has_key_mask, or [1, B_kv] tail mask if S_pad > S
+    uint64_t offset_key_mask = 0;   // [S_pad] F32 when has_key_mask, [S, S_pad] F32 when has_attn_mask_2d, or [1, B_kv] tail mask
 
     bool emit_end_barrier = true;
     uint16_t barrier_msg_id = 0x18;
@@ -675,9 +692,56 @@ struct LeakyReluConfig {
     uint16_t barrier_msg_id = 0x18;
 };
 
-// Plan & emit 1/2/4-core Full-Sequence Transformer-XL RelPos Self-Attention (returns peak LMEM bytes/lane).
-RelPosSelfAttnScratchPlan plan_relpos_self_attn_scratch(uint32_t S, uint32_t n_heads, uint32_t head_dim);
+// ----------------------------------------------------------------------------
+// 17. Elementwise AudioConvAct (SiLU / GELU / ReLU, 1/2/4-Core, [M, N] BF16)
+// ----------------------------------------------------------------------------
+struct AudioActConfig {
+    uint32_t M = 1;
+    uint32_t N = 16;
+    AudioConvAct act = AudioConvAct::Silu;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// ----------------------------------------------------------------------------
+// 18. Generic 1/2/4-Core Strided 2D Copy / F32<->BF16 Cast / Zero-Fill
+//     Copies [rows, cols] with independent src/dst row strides and optional
+//     on-chip FP32 <-> BF16 conversion (or zero-fill when zero_fill == true).
+// ----------------------------------------------------------------------------
+struct CastCopy2dConfig {
+    uint32_t rows = 1;
+    uint32_t cols = 1;
+    uint32_t src_stride = 0; // 0 -> cols (in elements)
+    uint32_t dst_stride = 0; // 0 -> cols (in elements)
+    bool src_is_f32 = false;
+    bool dst_is_f32 = false;
+    bool zero_fill = false;
+
+    uint8_t tag_in = 4;
+    uint8_t tag_out = 4;
+    uint64_t offset_in = 0;
+    uint64_t offset_out = 0;
+
+    bool emit_end_barrier = true;
+    uint16_t barrier_msg_id = 0x18;
+};
+
+// Plan & emit 1/2/4-core Full-Sequence or Prefix-Cached Transformer-XL RelPos Self-Attention (returns peak LMEM bytes/lane).
+RelPosSelfAttnScratchPlan plan_relpos_self_attn_scratch(uint32_t S, uint32_t n_heads, uint32_t head_dim,
+                                                        uint32_t S_kv = 0);
 uint32_t emit_relpos_self_attn_4core(MultiCoreCmdBuffer& cmd_buf, const RelPosSelfAttnConfig& cfg);
+
+// Emit 1/2/4-core elementwise AudioConvAct (SiLU/ReLU/GELU, returns peak LMEM bytes/lane).
+uint32_t emit_audio_act_4core(MultiCoreCmdBuffer& cmd_buf, const AudioActConfig& cfg);
+
+// Emit 1/2/4-core strided 2D copy / F32<->BF16 cast / zero-fill (returns peak LMEM bytes/lane).
+uint32_t emit_cast_copy_2d_4core(MultiCoreCmdBuffer& cmd_buf, const CastCopy2dConfig& cfg);
 
 // Emit 1/2/4-core AttnRes Weighted Source Mix (returns peak LMEM bytes/lane).
 uint32_t emit_attnres_mix_4core(MultiCoreCmdBuffer& cmd_buf, const AttnResMixConfig& cfg);
